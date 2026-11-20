@@ -164,7 +164,7 @@ function pipeEvents(reply: FastifyReply, tasks: PgTasks, id: string, after: numb
         }
         cursor = event.seq;
       }
-      await pause(400, undefined, { signal: stop.signal });
+      if (events.length < 100) await pause(400, undefined, { signal: stop.signal });
     }
   })().catch(error => {
     if (!stop.signal.aborted) reply.log.error(error);
