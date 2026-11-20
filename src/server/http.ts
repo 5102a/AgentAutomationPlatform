@@ -14,6 +14,7 @@ import type { TaskDecision } from '@aap/sdk';
 import type { Source } from '../mv/source.ts';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import { readRsi } from '../rsi/store.ts';
+import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { PgTasks, TaskConflict, TaskMissing } from '../postgres/tasks.ts';
 
@@ -26,6 +27,7 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
   const workflow = mvWorkflow();
+  const roadmap = new PgRoadmap(tasks.pool);
   const planInput = (targetSeconds: number) => ({ targetSeconds, sourceRef: source.sourceRef });
   const app = fastify({
     bodyLimit: 16384, logger: true,
@@ -71,6 +73,7 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
   }));
 
   app.get(`${prefix}/rsi`, async (_, reply) => reply.header('cache-control', 'no-store').send(await readRsi(tasks.pool)));
+  app.get(`${prefix}/aap/roadmap`, async (_, reply) => reply.header('cache-control', 'no-store').send(await roadmap.snapshot()));
   app.get(`${prefix}/workflows`, async () => [{ id: workflow.key, title: 'ACP 短片', inputSchema: clipInput }]);
   app.get(`${prefix}/tasks`, async (_, reply) => reply.header('cache-control', 'no-store').send(await tasks.list()));
   app.post<{ Body: Submit }>(`${prefix}/tasks`, { schema: { body: submitBody } }, async (request, reply) => {

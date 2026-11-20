@@ -3,7 +3,7 @@ import { readFile } from 'node:fs/promises';
 import type { Pool } from 'pg';
 
 export async function migrate(pool: Pool) {
-  const files = ['001_tasks.sql', '002_generic_plans.sql', '003_rsi.sql'];
+  const files = ['001_tasks.sql', '002_generic_plans.sql', '003_rsi.sql', '004_aap_roadmap.sql'];
   const scripts = await Promise.all(files.map(file => readFile(new URL(`../../migrations/${file}`, import.meta.url), 'utf8')));
   const db = await pool.connect();
   try {
