@@ -16,6 +16,163 @@ const workflow: Workflow = {
   deliveryStep: 'verify',
 };
 
+test('cross-task dependencies wait for delivered upstream versions and reject cycles', {
+  skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const schema = `aap_test_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const opened: pg.Pool[] = [];
+  const connect = () => {
+    const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+    opened.push(pool);
+    return new PgTasks(pool);
+  };
+  const close = async () => {
+    const pools = opened.splice(0);
+    await Promise.all(pools.map(pool => pool.end()));
+  };
+  const downstream = connect();
+  const worker = connect();
+  const single: Workflow = {
+    key: 'test.single.v1',
+    steps: [{ key: 'work', capability: 'test.work', needs: [] }],
+    deliveryStep: 'work',
+  };
+  try {
+    await migrate(downstream.pool);
+    const upstream = randomUUID();
+    const child = randomUUID();
+    await downstream.submit(upstream, { title: 'Upstream', input: {} }, single);
+    await downstream.submit(child, { title: 'Downstream', input: {} }, single);
+    await downstream.bind(child, 1, [{ taskId: upstream, version: 1 }]);
+    assert.deepEqual(await downstream.dependencies(child, 1), [{ taskId: upstream, version: 1 }]);
+
+    const upstreamJob = await worker.claim(4000);
+    assert.ok(upstreamJob);
+    assert.equal(upstreamJob.taskId, upstream);
+    const sha = 'b'.repeat(64);
+    assert.equal(await worker.finish(upstreamJob, { output: { artifactId: randomUUID(), sha256: sha } }), true);
+    // Upstream is review, not formally delivered: the downstream must not preempt it.
+    assert.equal(await worker.claim(4000), null);
+
+    // Replanning the not-yet-delivered upstream creates version 2; the old
+    // version-1 binding must not be mistaken for the new upstream version.
+    assert.equal(await downstream.replan(upstream, 1, single, () => ({ revised: true })), 2);
+    const revision = await worker.claim(4000);
+    assert.ok(revision);
+    assert.equal(revision.taskId, upstream);
+    assert.equal(revision.version, 2);
+    const revisedSha = 'd'.repeat(64);
+    await worker.finish(revision, { output: { artifactId: randomUUID(), sha256: revisedSha } });
+    assert.equal(await worker.decide(upstream, { version: 2, sha256: revisedSha, decision: 'accept' }), 'delivered');
+    // The child still binds upstream version 1, so it remains blocked.
+    assert.equal(await worker.claim(4000), null);
+
+    // Rebinding to the delivered version releases the downstream task.
+    await downstream.bind(child, 1, [{ taskId: upstream, version: 2 }]);
+    const downstreamJob = await worker.claim(4000);
+    assert.ok(downstreamJob);
+    assert.equal(downstreamJob.taskId, child);
+    assert.equal(await worker.finish(downstreamJob, { output: { artifactId: randomUUID(), sha256: 'c'.repeat(64) } }), true);
+
+    // Concurrent reverse edges must serialise: exactly one topology update wins.
+    const left = randomUUID();
+    const right = randomUUID();
+    await downstream.submit(left, { title: 'Left', input: {} }, single);
+    await downstream.submit(right, { title: 'Right', input: {} }, single);
+    const outcomes = await Promise.allSettled([
+      downstream.bind(left, 1, [{ taskId: right, version: 1 }]),
+      worker.bind(right, 1, [{ taskId: left, version: 1 }]),
+    ]);
+    assert.equal(outcomes.filter(outcome => outcome.status === 'fulfilled').length, 1);
+    const failures = outcomes.filter((outcome): outcome is PromiseRejectedResult => outcome.status === 'rejected');
+    assert.equal(failures.length, 1);
+    assert.ok(failures[0].reason instanceof TaskConflict);
+  } finally {
+    await close();
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
+
+test('delegation receipts survive reconnects and stale parent leases cannot delegate', {
+  skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const schema = `aap_test_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const opened: pg.Pool[] = [];
+  const connect = () => {
+    const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+    opened.push(pool);
+    return new PgTasks(pool);
+  };
+  const close = async () => {
+    const pools = opened.splice(0);
+    await Promise.all(pools.map(pool => pool.end()));
+  };
+  const one = connect();
+  const two = connect();
+  const single: Workflow = {
+    key: 'test.single.v1',
+    steps: [{ key: 'work', capability: 'test.work', needs: [] }],
+    deliveryStep: 'work',
+  };
+  try {
+    await migrate(one.pool);
+    const parent = randomUUID();
+    await one.submit(parent, { title: 'Parent', input: {} }, single);
+    const claimed = await one.claim(4000);
+    assert.ok(claimed);
+    assert.equal(claimed.taskId, parent);
+
+    const request = { key: 'delegate-1', title: 'Child', input: { n: 1 } };
+    const [first, replay] = await Promise.all([
+      one.delegate(claimed, request, single),
+      two.delegate(claimed, request, single),
+    ]);
+    assert.equal([first, replay].filter(result => result.created).length, 1);
+    assert.equal(first.id, replay.id);
+    await assert.rejects(two.delegate(claimed, { ...request, input: { n: 2 } }, single), TaskConflict);
+    assert.equal((await one.delegations(parent)).length, 1);
+
+    // Recycle the parent lease: the old attempt may no longer delegate.
+    await one.pool.query(
+      "UPDATE steps SET lease_until=clock_timestamp() - interval '1 second' WHERE id=$1", [claimed.stepId]);
+    const recovered = await two.claim(4000);
+    assert.ok(recovered);
+    assert.equal(recovered.stepId, claimed.stepId);
+    assert.equal(recovered.attempt, 2);
+    await assert.rejects(one.delegate(claimed, { key: 'delegate-stale', title: 'Stale', input: {} }, single), TaskConflict);
+    const second = await two.delegate(recovered, { key: 'delegate-2', title: 'Second child', input: {} }, single);
+    assert.equal(second.created, true);
+    assert.equal(await two.finish(recovered, { output: { artifactId: randomUUID(), sha256: 'a'.repeat(64) } }), true);
+
+    // Reopen the database connection: receipts and links remain queryable.
+    await close();
+    const reopened = connect();
+    const links = await reopened.delegations(parent);
+    assert.deepEqual(links.map(link => link.key), ['delegate-1', 'delegate-2']);
+    assert.equal(links[0].childTaskId, first.id);
+    assert.equal(links[1].childTaskId, second.id);
+
+    const childJob = await reopened.claim(4000);
+    assert.ok(childJob);
+    assert.ok(childJob.taskId === first.id || childJob.taskId === second.id);
+    const sha = 'f'.repeat(64);
+    assert.equal(await reopened.finish(childJob, { output: { artifactId: randomUUID(), sha256: sha } }), true);
+    assert.equal(await reopened.decide(childJob.taskId, { version: 1, sha256: sha, decision: 'accept' }), 'delivered');
+    const child = await reopened.snapshot(childJob.taskId);
+    assert.equal(child.task.status, 'delivered');
+    assert.ok(child.events.some(item => item.kind === 'task.submitted'));
+  } finally {
+    await close();
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
+
 test('two workers preserve task versions, lease fencing and immutable acceptance on PostgreSQL', {
   skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
 }, async () => {

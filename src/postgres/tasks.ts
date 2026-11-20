@@ -1,6 +1,7 @@
+import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
 import type { TaskDecision, TaskDetail, TaskEvent, TaskStatus, TaskStep, TaskSummary } from '@aap/sdk';
-import { planSteps, type Claim, type JsonObject, type StepSpec, type WorkQueue } from '@aap/core';
+import { planSteps, type Claim, type JsonObject, type JsonValue, type StepSpec, type WorkQueue } from '@aap/core';
 
 export interface Workflow {
   key: string;
@@ -8,8 +9,22 @@ export interface Workflow {
   deliveryStep: string;
 }
 
+export interface TaskUpstream {
+  taskId: string;
+  version: number;
+}
+
+export interface DelegationRequest {
+  key: string;
+  title: string;
+  input: JsonObject;
+}
+
 export class TaskConflict extends Error {}
 export class TaskMissing extends Error {}
+
+// 92614001 is the migration lock and 92614002 is held by the RSI process; graph edits own 92614004.
+const GRAPH_LOCK = 92614004;
 
 interface TaskRow {
   id: string;
@@ -27,6 +42,11 @@ const runnable = `
     SELECT 1 FROM dependencies d JOIN steps u ON u.id=d.upstream_id
     WHERE d.step_id=s.id AND u.status <> 'done'
   )`;
+const taskReady = `NOT EXISTS (
+  SELECT 1 FROM task_dependencies d JOIN tasks u ON u.id=d.upstream_id
+  WHERE d.task_id=t.id AND d.version=t.version
+    AND (u.status <> 'delivered' OR u.version <> d.upstream_version)
+)`;
 
 async function lockTask(db: PoolClient, id: string) {
   const { rows: [task] } = await db.query<TaskRow>('SELECT * FROM tasks WHERE id=$1 FOR UPDATE', [id]);
@@ -43,6 +63,22 @@ async function event(db: PoolClient, id: string, version: number, kind: string, 
     [id, cursor.event_seq, version, kind, data]);
 }
 
+async function insertTask(db: PoolClient, id: string, fields: { title: string; input: JsonObject }, workflow: Workflow) {
+  const { rows: [created] } = await db.query<TaskRow>(`
+    INSERT INTO tasks(id, title, workflow) VALUES ($1,$2,$3)
+    ON CONFLICT (id) DO NOTHING RETURNING *
+  `, [id, fields.title, workflow.key]);
+  if (!created) {
+    const existing = await db.query(
+      'SELECT 1 FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=1 WHERE t.id=$1 AND t.title=$2 AND t.workflow=$3 AND p.input=$4::jsonb',
+      [id, fields.title, workflow.key, fields.input]);
+    if (!existing.rowCount) throw new TaskConflict('这次派单的请求 ID 已绑定另一组输入。');
+    return { created: false, task: null };
+  }
+  await addPlan(db, created, workflow, fields.input);
+  return { created: true, task: created };
+}
+
 async function addPlan(db: PoolClient, task: TaskRow, workflow: Workflow, input: JsonObject) {
   const steps = planSteps(workflow.steps);
   if (steps.at(-1)?.key !== workflow.deliveryStep) throw new Error('验收步骤必须位于计划末尾。');
@@ -55,6 +91,43 @@ async function addPlan(db: PoolClient, task: TaskRow, workflow: Workflow, input:
       await db.query('INSERT INTO dependencies VALUES ($1,$2)', [step.id, upstream]);
     }
   }
+}
+
+async function assertAcyclic(db: PoolClient, taskId: string, version: number) {
+  const { rows } = await db.query(`
+    WITH RECURSIVE reach(task_id, version) AS (
+      SELECT d.upstream_id, d.upstream_version FROM task_dependencies d
+      WHERE d.task_id=$1 AND d.version=$2
+      UNION
+      SELECT d.upstream_id, d.upstream_version FROM reach r
+      JOIN task_dependencies d ON d.task_id=r.task_id AND d.version=r.version
+    )
+    SELECT 1 FROM reach WHERE task_id=$1 AND version=$2 LIMIT 1
+  `, [taskId, version]);
+  if (rows.length) throw new TaskConflict('任务依赖会形成环。');
+}
+
+async function addUpstreams(db: PoolClient, taskId: string, version: number, upstreams: readonly TaskUpstream[]) {
+  const seen = new Set<string>();
+  for (const upstream of upstreams) {
+    if (upstream.taskId === taskId) throw new TaskConflict('任务不能依赖自己。');
+    if (seen.has(upstream.taskId)) throw new TaskConflict('同一上游任务只能绑定一个版本。');
+    if (!Number.isInteger(upstream.version) || upstream.version < 1) throw new TaskConflict('上游任务版本无效。');
+    seen.add(upstream.taskId);
+    const { rowCount } = await db.query('SELECT 1 FROM plans WHERE task_id=$1 AND version=$2',
+      [upstream.taskId, upstream.version]);
+    if (!rowCount) throw new TaskConflict('上游任务的版本不存在。');
+    await db.query(`
+      INSERT INTO task_dependencies(task_id, version, upstream_id, upstream_version) VALUES ($1,$2,$3,$4)
+      ON CONFLICT DO NOTHING
+    `, [taskId, version, upstream.taskId, upstream.version]);
+  }
+  await assertAcyclic(db, taskId, version);
+}
+
+function upstreamData(upstreams: readonly TaskUpstream[]): JsonObject {
+  const list: JsonValue[] = upstreams.map(upstream => ({ taskId: upstream.taskId, version: upstream.version }));
+  return { upstreams: list };
 }
 
 function delivery(output: JsonObject | null) {
@@ -90,25 +163,16 @@ export class PgTasks implements WorkQueue {
     const title = fields.title.trim();
     if (!title) throw new TaskConflict('任务名称不能为空。');
     return this.transaction(async db => {
-      const { rows: [created] } = await db.query<TaskRow>(`
-        INSERT INTO tasks(id, title, workflow) VALUES ($1,$2,$3)
-        ON CONFLICT (id) DO NOTHING RETURNING *
-      `, [id, title, workflow.key]);
-      if (!created) {
-        const existing = await db.query(
-          'SELECT 1 FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=1 WHERE t.id=$1 AND t.title=$2 AND t.workflow=$3 AND p.input=$4::jsonb',
-          [id, title, workflow.key, fields.input]);
-        if (!existing.rowCount) throw new TaskConflict('这次派单的请求 ID 已绑定另一组输入。');
-        return { id, created: false };
-      }
-      await addPlan(db, created, workflow, fields.input);
-      await event(db, id, created.version, 'task.submitted', { input: fields.input });
-      return { id, created: true };
+      const result = await insertTask(db, id, { title, input: fields.input }, workflow);
+      if (result.task) await event(db, id, result.task.version, 'task.submitted', { input: fields.input });
+      return { id, created: result.created };
     });
   }
 
-  async replan(id: string, expectedVersion: number, workflow: Workflow, revise: (previous: JsonObject) => JsonObject) {
+  async replan(id: string, expectedVersion: number, workflow: Workflow,
+    revise: (previous: JsonObject) => JsonObject, upstreams?: readonly TaskUpstream[]) {
     return this.transaction(async db => {
+      await db.query(`SELECT pg_advisory_xact_lock(${GRAPH_LOCK})`);
       const task = await lockTask(db, id);
       if (task.version !== expectedVersion || task.status === 'delivered') {
         throw new TaskConflict('任务版本已变化或任务已交付。');
@@ -116,6 +180,10 @@ export class PgTasks implements WorkQueue {
       if (task.workflow !== workflow.key) throw new TaskConflict('当前版本缺少原计划的工作流。');
       const { rows: [previous] } = await db.query<{ input: JsonObject }>(
         'SELECT input FROM plans WHERE task_id=$1 AND version=$2', [id, task.version]);
+      const { rows: bound } = await db.query<{ upstream_id: string; upstream_version: number }>(`
+        SELECT upstream_id, upstream_version FROM task_dependencies
+        WHERE task_id=$1 AND version=$2 ORDER BY upstream_id
+      `, [id, task.version]);
       const input = revise(previous.input);
       await db.query(`
         UPDATE steps SET status='superseded', lease_until=NULL
@@ -124,15 +192,98 @@ export class PgTasks implements WorkQueue {
       const version = task.version + 1;
       await db.query("UPDATE tasks SET version=$2, status='queued' WHERE id=$1", [id, version]);
       await addPlan(db, { ...task, version }, workflow, input);
-      await event(db, id, version, 'task.replanned', { previousVersion: task.version, input });
+      const next = upstreams ?? bound.map(row => ({ taskId: row.upstream_id, version: row.upstream_version }));
+      await addUpstreams(db, id, version, next);
+      await event(db, id, version, 'task.replanned', { previousVersion: task.version, input, ...upstreamData(next) });
       return version;
     });
+  }
+
+  async bind(id: string, expectedVersion: number, upstreams: readonly TaskUpstream[]) {
+    return this.transaction(async db => {
+      await db.query(`SELECT pg_advisory_xact_lock(${GRAPH_LOCK})`);
+      const task = await lockTask(db, id);
+      if (task.version !== expectedVersion) throw new TaskConflict('任务版本已变化。');
+      if (task.status !== 'queued') throw new TaskConflict('只有尚未开始执行的任务可以调整跨任务依赖。');
+      await db.query('DELETE FROM task_dependencies WHERE task_id=$1 AND version=$2', [id, expectedVersion]);
+      await addUpstreams(db, id, expectedVersion, upstreams);
+      await event(db, id, expectedVersion, 'task.bound', upstreamData(upstreams));
+      return upstreams;
+    });
+  }
+
+  async dependencies(id: string, version: number) {
+    const { rows } = await this.pool.query<{ taskId: string; version: number }>(`
+      SELECT upstream_id AS "taskId", upstream_version AS version FROM task_dependencies
+      WHERE task_id=$1 AND version=$2 ORDER BY upstream_id
+    `, [id, version]);
+    return rows;
+  }
+
+  async delegate(parent: Claim, request: DelegationRequest, workflow: Workflow) {
+    const title = request.title.trim();
+    if (!title) throw new TaskConflict('任务名称不能为空。');
+    if (!request.key || request.key.length > 200) throw new TaskConflict('委派缺少有效的幂等键。');
+    const params = { title, workflow: workflow.key, input: request.input };
+    return this.transaction(async db => {
+      await db.query('SELECT pg_advisory_xact_lock(92614003, hashtext($1::text))', [request.key]);
+      const { rows: [existing] } = await db.query<{
+        child_task_id: string; parent_task_id: string; parent_version: number; parent_step_id: string; same: boolean;
+      }>(`
+        SELECT child_task_id, parent_task_id, parent_version, parent_step_id, request = $2::jsonb AS same
+        FROM task_delegations WHERE idempotency_key=$1
+      `, [request.key, params]);
+      if (existing) {
+        if (!existing.same || existing.parent_task_id !== parent.taskId ||
+            existing.parent_version !== parent.version || existing.parent_step_id !== parent.stepId) {
+          throw new TaskConflict('这次委派的幂等键已绑定另一组输入或另一父任务。');
+        }
+        return { id: existing.child_task_id, created: false };
+      }
+      const { rows: [parentRow] } = await db.query<{
+        version: number; status: TaskStatus; step: string; attempt: number; live: boolean;
+      }>(`
+        SELECT t.version, t.status, s.status AS step, s.attempt,
+          COALESCE(s.lease_until > clock_timestamp(), false) AS live
+        FROM tasks t JOIN steps s ON s.task_id=t.id AND s.version=t.version
+        WHERE t.id=$1 AND s.id=$2
+        FOR UPDATE OF t, s
+      `, [parent.taskId, parent.stepId]);
+      if (!parentRow || parentRow.version !== parent.version || parentRow.status !== 'running' ||
+          parentRow.step !== 'running' || parentRow.attempt !== parent.attempt || !parentRow.live) {
+        throw new TaskConflict('父任务领取凭证已失效，不能发起新委派。');
+      }
+      const id = randomUUID();
+      const created = await insertTask(db, id, { title, input: request.input }, workflow);
+      if (!created.task) throw new TaskConflict('子任务创建失败。');
+      await event(db, id, created.task.version, 'task.submitted', { input: request.input });
+      await db.query(`
+        INSERT INTO task_delegations(
+          idempotency_key, parent_task_id, parent_version, parent_step_id, parent_attempt, child_task_id, request
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+      `, [request.key, parent.taskId, parent.version, parent.stepId, parent.attempt, id, params]);
+      await event(db, parent.taskId, parent.version, 'task.delegated', {
+        key: request.key, childTaskId: id, stepId: parent.stepId, attempt: parent.attempt,
+      });
+      return { id, created: true };
+    });
+  }
+
+  async delegations(parentTaskId: string) {
+    const { rows } = await this.pool.query<{
+      key: string; childTaskId: string; parentVersion: number; parentStepId: string; attempt: number; at: string;
+    }>(`
+      SELECT idempotency_key AS key, child_task_id AS "childTaskId", parent_version AS "parentVersion",
+        parent_step_id AS "parentStepId", parent_attempt AS attempt, created_at AS at
+      FROM task_delegations WHERE parent_task_id=$1 ORDER BY created_at, idempotency_key
+    `, [parentTaskId]);
+    return rows;
   }
 
   async claim(leaseMs: number, backendId = 'local'): Promise<Claim | null> {
     return this.transaction(async db => {
       const { rows: [task] } = await db.query<TaskRow>(`
-        SELECT t.* FROM tasks t WHERE t.status IN ('queued','running') AND EXISTS (
+        SELECT t.* FROM tasks t WHERE t.status IN ('queued','running') AND ${taskReady} AND EXISTS (
           SELECT 1 FROM steps s WHERE s.task_id=t.id AND s.version=t.version AND ${runnable}
         ) ORDER BY t.created_at, t.id LIMIT 1 FOR UPDATE OF t SKIP LOCKED
       `);
