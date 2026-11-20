@@ -50,6 +50,8 @@ const task = await client.getTask(id);
 
 `@aap/core` 提供规划函数、`WorkQueue`、`ExecutionBackend` 和 Worker 循环。存储与执行器分别接入对应接口，UIG 只消费公开 SDK。Agent 开发入口见 AGENTS.md。
 
+除任务接口外，SDK 还提供两个只读视图：`getRoadmap()` 读取既有的 `/api/v1/aap/roadmap`（阶段号、状态、Git 基线与当前尝试），`getObservability()` 读取 `/api/v1/observability`（任务状态计数、路线图阶段、工作单/会话/基线关联与最新已知失败的类型）。两者都只读。观测视图仅返回状态、关联标识和失败类型。工作台仅用它们渲染一个精简状态区，导航到 `/rsi.html` 查看自迭代阶段。
+
 ## 执行后端
 
 默认 `local`。需要 Herdr 时，启动独立的 Herdr Core，将 `AAP_EXECUTION_BACKEND` 设为 `herdr`，并将 `AAP_HERDR_ENDPOINT` 指向 Core 的本机命名管道或 Unix socket。重启 Worker 后生效，Trace 会记录领单时使用的执行器。

@@ -29,7 +29,7 @@ h2 { font-size: 17px; line-height: 1.4; }
 .layout { max-width: 1432px; margin: auto; padding: 26px 34px 36px; display: grid; grid-template-columns: minmax(252px, 316px) minmax(0, 1fr); gap: 20px; align-items: start; }
 .sidebar, main { display: grid; min-width: 0; gap: 17px; }
 .panel { background: #fff; border: 1px solid var(--line); border-radius: 14px; }
-.compose, .list, .work, .trace, .empty { padding: 21px; }
+.compose, .list, .status-panel, .work, .trace, .empty { padding: 21px; }
 .compose form { display: grid; gap: 13px; }
 .source { margin: 15px 0; padding: 11px 12px; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; border-radius: 9px; background: #eef4ee; }
 .source .mini-label { grid-column: 1 / -1; }
@@ -80,6 +80,12 @@ video { background: #10281f; border-radius: 7px; display: block; width: 100%; ma
 .trace pre { margin: 0 0 9px; padding: 8px 10px; background: #f4f7f3; font-size: 12px; border-radius: 7px; white-space: pre-wrap; overflow-wrap: anywhere; }
 .event-time, .event-version { color: var(--muted); font-variant-numeric: tabular-nums; }
 .event-version { margin-left: auto; }
+.status-list { display: grid; gap: 7px; margin: 12px 0; }
+.status-list div { display: flex; justify-content: space-between; gap: 10px; font-size: 13px; }
+.status-list dt { color: var(--muted); }
+.status-list dd { margin: 0; font-weight: 650; }
+.status-panel p { margin-top: 8px; }
+.status-panel a { display: inline-block; margin-top: 9px; font-size: 13px; }
 .notice { padding: 10px 12px; border-radius: 8px; background: #fae9e4; color: #7e2d25; }
 .empty p { color: var(--muted); }
 @media (max-width: 760px) {

@@ -67,3 +67,77 @@ export interface Workbench {
   source: { title: string; aspect: string; confirmedAt: string };
   tasks: TaskSummary[];
 }
+
+export type PhaseStatus = 'pending' | 'running' | 'failed' | 'passed';
+export type RoadmapAttemptStatus = 'running' | 'failed' | 'passed';
+
+// Read-only roadmap snapshot: phase numbers, Git baselines and the current
+// attempt. It intentionally carries no prompts, source paths or stack traces.
+export interface RoadmapPhase {
+  phaseNo: number;
+  title: string;
+  status: PhaseStatus;
+  previousPhaseNo: number | null;
+  baseSha: string | null;
+  candidateSha: string | null;
+  updatedAt: string;
+}
+
+export interface RoadmapAttempt {
+  id: string;
+  phaseNo: number;
+  status: RoadmapAttemptStatus;
+  baseSha: string;
+  candidateSha: string | null;
+  threadId: string | null;
+  checks: Record<string, boolean> | null;
+  reason: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface RoadmapSnapshot {
+  phases: RoadmapPhase[];
+  active: RoadmapAttempt | null;
+  attempts: RoadmapAttempt[];
+}
+
+// Compact, read-only platform state for programmatic and workbench use. Every
+// field is derived from persisted tasks, roadmap phases and Trace events.
+export interface ObservabilityWorkOrder {
+  stage: string;
+  state: string;
+  workOrder: string | null;
+  threadId: string | null;
+  baseSha: string;
+  candidateSha: string | null;
+  updatedAt: string;
+}
+
+export interface ObservabilityFailure {
+  source: 'task' | 'roadmap';
+  at: string;
+  kind: string;
+  taskId?: string;
+  version?: number;
+  phaseNo?: number;
+}
+
+export interface Observability {
+  generatedAt: string;
+  tasks: { total: number; byStatus: Record<TaskStatus, number> };
+  roadmap: Array<{
+    phaseNo: number;
+    status: PhaseStatus;
+    baseSha: string | null;
+    candidateSha: string | null;
+  }>;
+  activePhase: {
+    phaseNo: number;
+    attemptId: string;
+    status: RoadmapAttemptStatus;
+    threadId: string | null;
+  } | null;
+  workOrders: ObservabilityWorkOrder[];
+  latestFailure: ObservabilityFailure | null;
+}

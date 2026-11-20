@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createClient, type TaskDetail, type TaskStatus, type TaskStep, type Workbench } from '@aap/sdk';
+import { createClient, type Observability, type TaskDetail, type TaskStatus, type TaskStep, type Workbench } from '@aap/sdk';
 import './style.css';
 
 const client = createClient();
@@ -29,6 +29,7 @@ function Status({ status }: { status: TaskStatus }) {
 
 function App() {
   const [board, setBoard] = useState<Workbench | null>(null);
+  const [status, setStatus] = useState<Observability | null>(null);
   const [selected, select] = useState(() => new URLSearchParams(location.search).get('task'));
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [title, setTitle] = useState('');
@@ -50,11 +51,23 @@ function App() {
     }
   }
 
+  async function refreshStatus(signal?: AbortSignal) {
+    try {
+      setStatus(await client.getObservability(signal));
+    } catch {
+      // The main board keeps its own connection indicator; this stays a quiet read.
+    }
+  }
+
   useEffect(() => {
     const controller = new AbortController();
     void refreshBoard(controller.signal);
+    void refreshStatus(controller.signal);
     const timer = setInterval(() => void refreshBoard(controller.signal), 3500);
-    return () => { controller.abort(); clearInterval(timer); };
+    const statusTimer = setInterval(() => void refreshStatus(controller.signal), 7000);
+    return () => {
+      controller.abort(); clearInterval(timer); clearInterval(statusTimer);
+    };
   }, []);
 
   useEffect(() => {
@@ -176,6 +189,24 @@ function App() {
               </button>
             </li>)}
           </ul> : <p className="muted">派单后在这里查看进度。</p>}
+        </section>
+        <section className="panel status-panel" aria-label="平台状态">
+          <h2>平台状态</h2>
+          {status ? <>
+            <dl className="status-list">
+              <div><dt>任务</dt><dd>{status.tasks.total} 个</dd></div>
+              <div><dt>阶段</dt><dd>
+                {status.roadmap.filter(phase => phase.status === 'passed').length} / {status.roadmap.length} 已通过
+              </dd></div>
+              <div><dt>工作单</dt><dd>{status.workOrders.length} 个</dd></div>
+              {status.activePhase && <div><dt>进行中</dt><dd>阶段 {status.activePhase.phaseNo}</dd></div>}
+            </dl>
+            {status.latestFailure
+              ? <p className="muted">最近失败：{status.latestFailure.kind}
+                {status.latestFailure.version ? ` · v${status.latestFailure.version}` : ''}</p>
+              : <p className="muted">尚无已知失败。</p>}
+            <a href="/rsi.html">查看自迭代阶段</a>
+          </> : <p className="muted">读取中。</p>}
         </section>
       </aside>
 

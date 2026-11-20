@@ -1,5 +1,6 @@
 import type {
-  CreateTask, ReplanTask, TaskDecision, TaskDetail, TaskStatus, TaskSummary, Workbench, WorkflowInfo,
+  CreateTask, Observability, ReplanTask, RoadmapSnapshot, TaskDecision, TaskDetail, TaskStatus,
+  TaskSummary, Workbench, WorkflowInfo,
 } from './types.ts';
 
 export type * from './types.ts';
@@ -45,6 +46,9 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
     listWorkflows: (signal?: AbortSignal) => request<WorkflowInfo[]>('/workflows', { signal }),
     listTasks: (signal?: AbortSignal) => request<TaskSummary[]>('/tasks', { signal }),
     getWorkbench: (signal?: AbortSignal) => request<Workbench>('/workbench', { signal }),
+    // Read-only programmatic views over the existing roadmap and Trace state.
+    getRoadmap: (signal?: AbortSignal) => request<RoadmapSnapshot>('/aap/roadmap', { signal }),
+    getObservability: (signal?: AbortSignal) => request<Observability>('/observability', { signal }),
     createTask: (input: CreateTask, idempotencyKey: string) => post<{ id: string }>('/tasks', input, idempotencyKey),
     getTask: (id: string, signal?: AbortSignal) => request<TaskDetail>(taskPath(id), { signal }),
     replanTask: (id: string, input: ReplanTask) => post<{ version: number }>(taskPath(id) + '/replan', input),

@@ -6,9 +6,10 @@ import { migrate } from '../src/postgres/migrate.ts';
 import { promoteRsi, readRsi, readRsiStage, seedRsi } from '../src/rsi/store.ts';
 import {
   claimReview, createRsiEvaluator, finishReview, recipeById, recipeForStage,
-  reviewEvidenceOf, reviewRecipes, runTrustedReview, verifyReview,
+  reviewEvidenceOf, reviewRecipes, runTrustedReview, stageWorkOrder, verifyReview,
   verifyReviewEvidence, workOrderKey, type ReviewReceipt, type TrustedEvaluator,
 } from '../src/rsi/review.ts';
+import { stages } from '../src/rsi/plan.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -40,6 +41,15 @@ test('真实 Trace 生成稳定去重工作单，配方必须已登记', () => {
   for (const existing of ['01-cursor-query', '02-drain-backlog']) {
     assert.ok(reviewRecipes.some(recipe => recipe.stages.includes(existing)));
   }
+});
+
+test('全部工作单已登记且阶段号与工作单 id 对应', () => {
+  assert.equal(stages.length, 10);
+  assert.equal(new Set(stages.map(stage => stage.id)).size, stages.length);
+  assert.equal(stages.at(-1)?.id, '10-aap-phase-08');
+  assert.equal(stageWorkOrder('09-aap-phase-07'), 'aap-phase-07');
+  assert.equal(stageWorkOrder('10-aap-phase-08'), 'aap-phase-08');
+  assert.equal(recipeForStage('10-aap-phase-08', 'roadmap')?.id, 'aap-roadmap-v1');
 });
 
 function receipt(overrides: Partial<ReviewReceipt> = {}): ReviewReceipt {

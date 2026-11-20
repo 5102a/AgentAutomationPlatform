@@ -8,6 +8,7 @@ export const stages = [
   { id: '07-aap-phase-05', title: 'AAP 第五阶段真实 Trace 自迭代与独立评测' },
   { id: '08-aap-phase-06', title: 'AAP 第六阶段 ACP 与非 ACP 业务真实交付' },
   { id: '09-aap-phase-07', title: 'AAP 第七阶段 SDK、观测与备份恢复' },
+  { id: '10-aap-phase-08', title: 'AAP 第八阶段发布包、隔离在途回滚与全架构联验' },
 ] as const;
 export type StageId = typeof stages[number]['id'];
 
@@ -59,3 +60,5 @@ export const aapPhase05Brief = "实施 AAP 第五阶段「真实 Trace 驱动的
 export const aapPhase06Brief = "实施 AAP 第六阶段「ACP 与非 ACP 业务真实本地交付」。你是 DeepSeek 开发执行者，当前隔离工作树只做第六阶段，基线已通过第五阶段独立验收；第五阶段候选未通过或未等于当前 HEAD 时不得派发本工作单。先读 AGENTS.md、README.md、packages/sdk/src/index.ts、src/server/http.ts、src/postgres/tasks.ts 和现有工作流定义，确认真实已有实现再动手。\n\n目标：让 ACP 与非 ACP 两类业务都通过正常的 SDK/API/Worker 路径完成真实本地交付。复用现有工作流输入 Schema、持久任务、步骤租约、产物边界与验收回执，不新造绕过入口。旧 ACP 任务必须保持兼容，继续走 ACP 权威的成片确认、发布与付款边界。不得付费、不得公开发布、不得访问用户数据或生产环境。补最小隔离 PostgreSQL 回归，覆盖两类业务的正常派单、幂等重放与重启恢复。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、真实付费或公开发布。不得执行测试、登录或触发真实外部副作用。只用 Read/Edit/Write，Windows 后台命令一律不做。完成后报告改动文件与验证方法，勿自动提交。";
 
 export const aapPhase07Brief = "实施 AAP 第七阶段「SDK、可观测性与备份恢复」。你是 DeepSeek 开发执行者，当前隔离工作树只做第七阶段，基线已通过第六阶段独立验收；第六阶段候选未通过或未等于当前 HEAD 时不得派发本工作单。先读 AGENTS.md、README.md、packages/sdk/src、apps/uig 入口和现有 Trace 与事件存储，确认真实已有实现再动手。\n\n目标：让程序接入与可观测性在既有任务内核之上闭环，并提供可验证的备份与恢复。保持 SDK 独立可用，工作流发现、派单、读快照与事件继续只走公开接口，不把领域逻辑复制到 UI。可观测性使用现有任务事件与 Trace，补齐必要的状态与错误视图，不新增通用 shell 或公网写入入口。备份恢复必须显式、可核对，不破坏已交付产物与幂等回执。新增迁移不得改动既有迁移文件。补最小隔离 PostgreSQL 回归，覆盖派单幂等、事件游标与恢复后状态一致。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、真实付费或公开发布。不得执行测试、登录或触发真实外部副作用。只用 Read/Edit/Write，Windows 后台命令一律不做。完成后报告改动文件与验证方法，勿自动提交。";
+
+export const aapPhase08Brief = "实施 AAP 第八阶段「发布包、隔离在途回滚与全架构联验」。你是 DeepSeek 开发执行者，当前隔离工作树只做第八阶段，基线已通过第七阶段独立验收；第七阶段候选未通过或未等于当前 HEAD 时不得派发本工作单。先读 AGENTS.md、README.md、packages/core、packages/sdk、src/server 与现有迁移，确认真实已有实现再动手。\n\n目标：产出可核对的发布包（版本、迁移列表与内容摘要、构建入口）；在隔离环境演示在途任务的回滚，不破坏已交付产物、幂等回执、租约与 Trace 历史，恢复后状态一致；对全架构做联验（核心、SDK、服务、工作台、执行器与观测）并保留真实可核对证据。不得引入绕过既有租约、版本与验收回执的旁路。备份/恢复脚本属于另一独立执行单，本工作单不得修改或重写它们。新增迁移不得改动既有迁移文件。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、真实付费或公开发布。不得执行测试、登录或触发真实外部副作用。只用 Read/Edit/Write，Windows 后台命令一律不做。完成后报告改动文件与验证方法，勿自动提交。";

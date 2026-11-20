@@ -12,6 +12,7 @@ import type { TaskDecision } from '@aap/sdk';
 import type { Source } from '../mv/source.ts';
 import { artifactExtension, artifactFile, fileSha256 } from '../artifacts.ts';
 import { readRsi } from '../rsi/store.ts';
+import { readObservability } from './observability.ts';
 import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
@@ -87,6 +88,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
 
   app.get(`${prefix}/rsi`, async (_, reply) => reply.header('cache-control', 'no-store').send(await readRsi(tasks.pool)));
   app.get(`${prefix}/aap/roadmap`, async (_, reply) => reply.header('cache-control', 'no-store').send(await roadmap.snapshot()));
+  app.get(`${prefix}/observability`, async (_, reply) =>
+    reply.header('cache-control', 'no-store').send(await readObservability(tasks.pool)));
   app.get(`${prefix}/workflows`, async () =>
     workflows.map(({ id, title, inputSchema }) => ({ id, title, inputSchema })));
   app.get(`${prefix}/tasks`, async (_, reply) => reply.header('cache-control', 'no-store').send(await tasks.list()));

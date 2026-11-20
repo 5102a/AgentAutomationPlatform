@@ -25,6 +25,7 @@ const PHASE05_CHECKS = ['traceRetained', 'pathBound', 'receiptBound'] as const;
 const AAP_STAGES = [
   '03-aap-phase-01', '04-aap-phase-02', '05-aap-phase-03',
   '06-aap-phase-04', '07-aap-phase-05', '08-aap-phase-06', '09-aap-phase-07',
+  '10-aap-phase-08',
 ] as const;
 
 // The stage row's trace-derived work order is its dedupe key. Evaluations and
@@ -34,6 +35,7 @@ const AUTHORITATIVE_WORK_ORDERS: Readonly<Record<string, string>> = {
   '07-aap-phase-05': 'aap-phase-05',
   '08-aap-phase-06': 'aap-phase-06',
   '09-aap-phase-07': 'aap-phase-07',
+  '10-aap-phase-08': 'aap-phase-08',
 };
 
 export function stageWorkOrder(stage: string): string {
