@@ -1,0 +1,36 @@
+{
+  "name": "agent-automation-platform",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=26.13.1 <27"
+  },
+  "packageManager": "pnpm@11.22.0",
+  "scripts": {
+    "check": "tsc -p tsconfig.json",
+    "build": "tsc --build tsconfig.build.json && vite build --config apps/uig/vite.config.ts",
+    "test": "node --test tests/core.test.ts tests/postgres.test.ts",
+    "migrate": "node --env-file-if-exists=.env dist/server/main.js migrate",
+    "api": "node --env-file-if-exists=.env dist/server/main.js api",
+    "worker": "node --env-file-if-exists=.env dist/server/main.js worker"
+  },
+  "dependencies": {
+    "@aap/core": "workspace:*",
+    "@aap/sdk": "workspace:*",
+    "@fastify/static": "10.1.12",
+    "fastify": "5.12.8",
+    "pg": "8.23.1",
+    "typebox": "1.4.7"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.6",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.3.0",
+    "@types/react-dom": "19.3.0",
+    "@vitejs/plugin-react": "6.3.0",
+    "playwright-core": "1.65.1",
+    "typescript": "6.0.3",
+    "vite": "8.3.8"
+  }
+}

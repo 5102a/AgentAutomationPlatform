@@ -1,0 +1,53 @@
+import { resolve } from 'node:path';
+import pg from 'pg';
+import { work } from '@aap/core';
+import { readSource } from '../mv/source.ts';
+import { mvCapabilities } from '../mv/workflow.ts';
+import { migrate } from '../postgres/migrate.ts';
+import { PgTasks } from '../postgres/tasks.ts';
+import { createApi } from './http.ts';
+
+const mode = process.argv[2];
+const connectionString = process.env.AAP_DATABASE_URL;
+if (!connectionString || !['migrate', 'api', 'worker'].includes(mode)) {
+  throw new Error('请设置 AAP_DATABASE_URL 并选择 migrate、api 或 worker。');
+}
+const pool = new pg.Pool({ connectionString, max: 8, connectionTimeoutMillis: 5000 });
+const stop = new AbortController();
+process.once('SIGINT', () => stop.abort());
+process.once('SIGTERM', () => stop.abort());
+if (process.env.AAP_MANAGED === '1') {
+  process.stdin.once('end', () => stop.abort());
+  process.stdin.resume();
+}
+pool.on('error', error => console.error('postgres idle client', error.message));
+
+try {
+  if (mode === 'migrate') {
+    await migrate(pool);
+    console.log('Database migration verified');
+  } else {
+    const runRoot = process.env.AAP_ACP_RUN_ROOT;
+    if (!runRoot) throw new Error('请配置 AAP_ACP_RUN_ROOT 指向已确认成片的 ACP 运行目录。');
+    const source = await readSource(runRoot, process.env.AAP_SOURCE_TITLE ?? 'ACP 母片');
+    const artifactDir = resolve(process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts');
+    const tasks = new PgTasks(pool);
+    if (mode === 'api') {
+      const port = Number(process.env.AAP_PORT ?? 8786);
+      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
+      const app = await createApi(tasks, source, { port, artifactDir, uiDir: resolve('dist/uig') });
+      await app.listen({ host: '127.0.0.1', port });
+      if (!stop.signal.aborted) {
+        await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
+      }
+      await app.close();
+    } else {
+      console.log('Worker listening for task steps');
+      await work(tasks, mvCapabilities(source, artifactDir, {
+        ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
+      }), stop.signal);
+    }
+  }
+} finally {
+  await pool.end();
+}

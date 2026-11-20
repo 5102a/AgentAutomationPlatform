@@ -1,0 +1,6 @@
+.local/
+.env
+node_modules/
+dist/
+test-results/
+__pycache__/
