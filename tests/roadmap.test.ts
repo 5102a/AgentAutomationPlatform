@@ -103,7 +103,11 @@ test('roadmap persists phases, fences attempts and advances only on independent 
     const bound = (binds.find(result => result.status === 'fulfilled') as PromiseFulfilledResult<Awaited<ReturnType<PgRoadmap['bindCandidate']>>>).value;
     assert.ok(bound.candidateSha === candidate || bound.candidateSha === sha('d'));
     const boundSha = bound.candidateSha as string;
-    await assert.rejects(two.bindCandidate(1, running, 'thread-3', candidate), RoadmapConflict);
+    const replayed = await two.bindCandidate(1, running, 'thread-3', boundSha);
+    assert.equal(replayed.candidateSha, boundSha);
+    await assert.rejects(two.attachThread(1, running, 'thread-1'), RoadmapConflict);
+    const otherCandidate = boundSha === candidate ? sha('d') : candidate;
+    await assert.rejects(two.bindCandidate(1, running, 'thread-3', otherCandidate), RoadmapConflict);
 
     const different = boundSha === candidate ? sha('d') : candidate;
     const receipts = await Promise.allSettled([
@@ -117,9 +121,8 @@ test('roadmap persists phases, fences attempts and advances only on independent 
       }),
     ]);
     assert.equal(receipts.filter(result => result.status === 'fulfilled').length, 1);
-    const rejected = receipts.find(result => result.status === 'rejected');
-    assert.ok(rejected && rejected.status === 'rejected');
-    assert.ok(rejected.reason instanceof RoadmapConflict);
+    const rejectedReceipt = receipts.filter(result => result.status === 'rejected')[0];
+    assert.ok(rejectedReceipt && rejectedReceipt.reason instanceof RoadmapConflict);
 
     const passed = await one.finish(1, running, {
       baseSha: base1, candidateSha: boundSha, threadId: 'thread-3',
@@ -150,9 +153,8 @@ test('roadmap persists phases, fences attempts and advances only on independent 
       two.claim(2, `phase-2-${randomUUID()}`, boundSha),
     ]);
     assert.equal(runs.filter(result => result.status === 'fulfilled').length, 1);
-    const loser = runs.find(result => result.status === 'rejected');
-    assert.ok(loser && loser.status === 'rejected');
-    assert.ok(loser.reason instanceof RoadmapConflict);
+    const failedRun = runs.filter(result => result.status === 'rejected')[0];
+    assert.ok(failedRun && failedRun.reason instanceof RoadmapConflict);
 
     const last = (await restarted.snapshot()).active;
     assert.ok(last && last.phaseNo === 2);

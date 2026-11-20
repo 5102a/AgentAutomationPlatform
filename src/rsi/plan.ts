@@ -2,6 +2,7 @@ export const stages = [
   { id: '01-cursor-query', title: '重连只读取事件游标' },
   { id: '02-drain-backlog', title: '积压事件连续分页' },
   { id: '03-aap-phase-01', title: 'AAP 全项目任务清单持久化' },
+  { id: '04-aap-phase-02', title: 'AAP 第二阶段通用任务内核' },
 ] as const;
 export type StageId = typeof stages[number]['id'];
 
@@ -41,3 +42,5 @@ export function expectedChanges(stage: StageId, baseline: Record<string, string>
 }
 
 export const aapRoadmapBrief = "实施 AAP 第一阶段「全项目任务清单持久化」。你是 DeepSeek 开发执行者，当前工作树只做第一阶段。先读 AGENTS.md、src/rsi/runner.ts、src/rsi/store.ts、migrations、tests/postgres.test.ts 和 src/server/http.ts。\n\n将八个阶段登记成可持久恢复的有序路线图，阶段完成须由独立评测证据驱动。顺序是：\n1 全项目任务清单、依赖、基线、回执与重启续跑\n2 通用任务内核、跨任务依赖、动态委派和恢复\n3 T3 Code/Herdr/本地执行契约、统一 DeepSeek 与 AsterGate\n4 权限、预算、幂等、撤权与对账\n5 真实 Trace 驱动的隔离自迭代和独立评测\n6 ACP 与非 ACP 业务真实交付\n7 UIG、SDK、可观测性、备份与恢复\n8 发布、在途回滚与架构总验收\n\n实现要求：\n- 建立 PostgreSQL 迁移和小的服务端仓储模块，持久化全部阶段、每阶段依赖、工作单/执行尝试、当前基线 SHA、T3 会话、候选 SHA、评测证据、错误与时间。使用唯一约束与事务行锁保护同阶段并发，稳定工作单 ID 实现同请求重放。阻止后续阶段因重启、重复回执或旧候选提前开始。\n- 支持用上一项已通过独立验收的候选作为下一阶段基线。失败保留尝试和证据，下一次修复用新的尝试，限制同一时刻可运行的阶段，不能清空失败或用同一个 ID 覆盖历史。基线、候选和评测结果必须绑定同一次尝试。初始状态全部待办（可将第一阶段显示为当前，但不要伪造验收）。已有两次 SSE 改动历史仍留在 rsi_stages。\n- 提供 GET /api/v1/aap/roadmap 只读入口，返回阶段、当前激活工作及尝试记录。API 沿用现有本机 Host 校验。不要增加通用 shell 或公网写入接口。\n- 写隔离 PostgreSQL 回归用例，至少确保预置顺序/依赖、第一阶段评测前禁止推进、错 SHA 不得晋级、重复与并发回执、失败重试留档、重建仓储对象后从原队列恢复、第二阶段只继承已验证基线。独立评测由监督进程运行。\n- 复用现有 PgTasks/RSI 约定和 migrate 文件列表。允许修改 migrations/004_aap_roadmap.sql、src/postgres/migrate.ts、src/rsi 下新的 roadmap.ts、src/server/http.ts、新的 tests/roadmap.test.ts 和 README.md。优先小实现，别改任务原行为或做第二阶段的执行。勿自动提交。\n- Windows 只用 Read/Edit/Write，禁 shell、外部网络/MCP、另派 Agent、执行测试、登录与部署。不要读取 .env 或其他工作树。完成后报告调用点与验证方法。";
+
+export const aapPhase02Brief = "实施 AAP 第二阶段「通用任务内核」。你是 DeepSeek 开发执行者，当前隔离工作树只做第二阶段，基线已通过第一阶段独立验收。先读 AGENTS.md、packages/core/src/index.ts、src/postgres/tasks.ts 和 tests/postgres.test.ts，确认真实已有实现再动手。\n\n目标：复用已有 PgTasks 和 @aap/core，补齐跨任务依赖与动态委派。要求全部在数据库事务内完成：委派去重（稳定幂等键）、依赖循环校验（拒绝自环与间接环）、防陈旧回执（版本/租约不符不得采纳）、重启后从持久状态恢复。可能需新增迁移，但不得改动既有迁移文件。补隔离 PostgreSQL 回归测试，覆盖并发派发、循环拒绝、陈旧回执和重启恢复。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、访问用户数据或生产环境，也不得执行测试或登录。只用 Read/Edit/Write，Windows 后台命令一律不做。优先小实现，保持既有 PgTasks 行为兼容。完成后报告改动文件与验证方法，勿自动提交。";

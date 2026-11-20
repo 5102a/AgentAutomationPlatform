@@ -313,6 +313,11 @@ export class PgRoadmap {
         throw new RoadmapConflict('候选必须由该尝试已绑定的 T3 会话提交。');
       }
       if (attempt.candidate_sha !== null) {
+        if (attempt.candidate_sha === candidate) {
+          await db.query('COMMIT');
+          open = false;
+          return attemptOf(attempt);
+        }
         throw new RoadmapConflict('该尝试已经绑定候选，不能再次绑定或覆盖。');
       }
       if (candidate === attempt.base_sha) {

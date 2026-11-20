@@ -4,8 +4,20 @@ import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
 import { promoteRsi, nextRsiStage, readRsi } from '../src/rsi/store.ts';
+import { aapPhase02Brief, stages } from '../src/rsi/plan.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
+
+test('第二阶段工作单已注册且约束为只读小实现', () => {
+  assert.equal(stages.at(-1)?.id, '04-aap-phase-02');
+  assert.equal(new Set(stages.map(stage => stage.id)).size, stages.length);
+  for (const rule of ['禁止', 'Shell', 'Read/Edit/Write', '循环', '陈旧']) {
+    assert.ok(aapPhase02Brief.includes(rule), rule);
+  }
+  assert.ok(aapPhase02Brief.includes('第二阶段'));
+  assert.ok(!aapPhase02Brief.includes('01-cursor-query'));
+});
+
 test('阶段仅在精确候选通过独立评测后自动推进', {skip: !url}, async () => {
   const schema = 'aap_rsi_test_' + randomUUID().replaceAll('-', '');
   const admin = new pg.Pool({connectionString:url});

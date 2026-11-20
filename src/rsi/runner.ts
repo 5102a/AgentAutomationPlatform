@@ -4,7 +4,8 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { aapPhase02Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
 import { nextRsiStage, promoteRsi, readRsi, type RsiRow } from './store.ts';
 
 const exec = promisify(execFile);
@@ -12,6 +13,7 @@ const model = 'deepseek-v4.1-flash';
 const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(AAP_|PG|DATABASE_URL|GIT_|NODE_OPTIONS)/i.test(key)));
 const shaPattern = /^[a-f0-9]{40}$/;
+const phase02 = { id: '04-aap-phase-02', phaseNo: 2, workOrderId: 'aap-phase-02' } as const;
 
 async function command(path: string, args: string[], cwd: string, env = safeEnv, timeout = 30000) {
   if (!isAbsolute(path)) throw new Error('要求配置绝对执行路径');
@@ -46,6 +48,33 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
   const block = (row: RsiRow, reason: string) => pool.query(
     "UPDATE rsi_stages SET state='blocked', evidence=$2, updated_at=now() WHERE stage=$1",
     [row.stage, { reason, model }]);
+  const roadmap = new PgRoadmap(pool);
+
+  // Phase 2 starts only after phase 1 passed on exactly the current HEAD.
+  async function seedPhase02(source: RsiRow) {
+    const snapshot = await roadmap.snapshot();
+    const first = snapshot.phases.find(phase => phase.phaseNo === 1);
+    if (!first || first.status !== 'passed' || !first.candidateSha) return false;
+    const head = await git(['rev-parse', 'HEAD']);
+    if (head !== first.candidateSha) return false;
+    await pool.query(
+      'INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
+      [phase02.id, first.candidateSha, source.trace]);
+    return true;
+  }
+
+  async function phase02Attempt(row: RsiRow, attach?: string) {
+    const snapshot = await roadmap.snapshot();
+    // Reuse the in-flight attempt so restarts never duplicate the work order.
+    const active = snapshot.active?.phaseNo === phase02.phaseNo ? snapshot.active : null;
+    const history = snapshot.attempts.filter(attempt => attempt.phaseNo === phase02.phaseNo);
+    const id = active?.id ?? (history.some(attempt => attempt.id === phase02.workOrderId)
+      ? `${phase02.workOrderId}-r${history.length}`
+      : phase02.workOrderId);
+    const attempt = await roadmap.claim(phase02.phaseNo, id, row.base_sha);
+    if (attach) return roadmap.attachThread(phase02.phaseNo, attempt.id, attach);
+    return attempt;
+  }
 
   async function seed(previous: RsiRow | undefined) {
     const next = nextRsiStage(previous);
@@ -58,6 +87,14 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
       ) ORDER BY t.updated_at DESC LIMIT 1
     `)).rows[0];
     if (!trace) return;
+    if (next.id === phase02.id) {
+      // Phase 2 also needs the passed roadmap candidate to equal the current HEAD.
+      const first = (await roadmap.snapshot()).phases.find(phase => phase.phaseNo === 1);
+      if (!first || first.status !== 'passed' || !first.candidateSha) return;
+      if (await git(['rev-parse', 'HEAD']) !== first.candidateSha) return;
+      await pool.query('INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [next.id,first.candidateSha,trace]);
+      return;
+    }
     const base = next.id === '03-aap-phase-01' || !previous ? await git(['rev-parse', 'HEAD']) : previous.candidate_sha;
     if (!base || !shaPattern.test(base)) throw new Error('无效的阶段基线');
     await pool.query('INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [next.id,base,trace]);
@@ -65,8 +102,22 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
 
   async function tick() {
     const row = (await readRsi(pool)).at(-1);
+    if (row && row.stage === '03-aap-phase-01' && row.state === 'blocked') {
+      await seedPhase02(row);
+      return;
+    }
     if (!row || row.state === 'approved') return seed(row);
     if (row.state === 'review') {
+      if (row.stage === phase02.id) {
+        // Only the supervisor's independent roadmap result may promote phase 2.
+        const second = (await roadmap.snapshot()).phases.find(phase => phase.phaseNo === phase02.phaseNo);
+        const candidate = second?.candidateSha;
+        if (second?.status !== 'passed' || !candidate || (row.candidate_sha && row.candidate_sha !== candidate)) return;
+        if (row.candidate_sha !== candidate) {
+          await pool.query("UPDATE rsi_stages SET candidate_sha=$2, updated_at=now() WHERE stage=$1", [row.stage, candidate]);
+        }
+        return promoteRsi(pool, row.stage, candidate);
+      }
       const candidate = row.candidate_sha;
       if (!candidate || !shaPattern.test(candidate) || await git(['rev-parse', candidate + '^']) !== row.base_sha) {
         return block(row, '候选提交与阶段基线不符');
@@ -94,28 +145,74 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
       const project = /(?:Added|Existing) project ([0-9a-f-]{36})/i.exec(registered)?.[1]
         ?? /\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i.exec(registered)?.[1];
       if (!project) throw new Error('没有收到 T3 项目标识');
-      const instructions = row.stage === '03-aap-phase-01' ? aapRoadmapBrief : edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
+      const instructions = row.stage === '03-aap-phase-01' ? aapRoadmapBrief
+        : row.stage === phase02.id ? aapPhase02Brief
+        : edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
       const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(row.trace)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
+      let resumed = false;
+      if (row.stage === phase02.id) {
+        // Claim before creating a T3 session, then resume the same session after a restart.
+        const attempt = await phase02Attempt(row);
+        if (attempt.status !== 'running') return;
+        if (attempt.threadId) {
+          await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, attempt.threadId]);
+          resumed = true;
+        }
+      }
+      if (resumed) return;
       await pool.query("UPDATE rsi_stages SET state='dispatching', project_id=$2, updated_at=now() WHERE stage=$1", [row.stage,project]);
-      const launch = JSON.parse(await t3(['thread','start','--json','--title',title,'--provider',provider,'--model',model,'--option','effort=high',project,prompt],cwd));
+      const effort = row.stage === phase02.id ? 'medium' : 'high';
+      const launch = JSON.parse(await t3(['thread','start','--json','--title',title,'--provider',provider,'--model',model,'--option',`effort=${effort}`,project,prompt],cwd));
       if (typeof launch.threadId !== 'string') throw new Error('未收到 T3 会话标识');
       await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage,launch.threadId]);
+      if (row.stage === phase02.id) {
+        // Persist the real session first; reconciliation retries this binding on restart.
+        await phase02Attempt(row, launch.threadId).catch(error => {
+          if (!(error instanceof RoadmapConflict)) throw error;
+        });
+      }
     } else if (row.state === 'dispatching' || row.state === 'running') {
       const list = await threads(row.project_id!,cwd);
       const matches = list.filter(t => row.thread_id ? t.threadId === row.thread_id : t.title === title);
-      if (matches.length !== 1) return block(row,'未能唯一确认派单回执，保留现场以供核对。');
+      if (matches.length !== 1) {
+        // Never re-dispatch while an earlier request may still exist; wait for reconciliation.
+        if (row.stage === phase02.id && row.state === 'dispatching') return;
+        return block(row,'未能唯一确认派单回执，保留现场以供核对。');
+      }
       const thread = matches[0];
-      if (thread.model !== model || thread.providerInstanceId !== provider) return block(row,'T3 模型或执行入口不符');
+      if (row.stage === phase02.id && thread.title !== title) {
+        return block(row,'T3 会话标题与工作单不符');
+      }
+      if (thread.model !== model || thread.providerInstanceId !== provider) {
+        // Keep the dispatching record so reconciliation can adopt the same order later.
+        if (row.stage === phase02.id && row.state === 'dispatching') return;
+        return block(row,'T3 模型或执行入口不符');
+      }
+      if (row.stage === phase02.id) {
+        await phase02Attempt(row, thread.threadId).catch(error => {
+          if (!(error instanceof RoadmapConflict)) throw error;
+        });
+      }
       if (thread.status === 'completed') {
         await pool.query("UPDATE rsi_stages SET state='evaluating',thread_id=$2,evidence=$3,updated_at=now() WHERE stage=$1", [row.stage,thread.threadId,{model,link:thread.link}]);
       } else if (['running','pending','queued','starting','waiting'].includes(thread.status) && Date.now() - row.updated_at.getTime() < 20 * 60_000) {
         if (row.state === 'dispatching') await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2 WHERE stage=$1", [row.stage,thread.threadId]);
+      } else if (row.stage === phase02.id) {
+        // Never rewrite a real in-flight attempt because of a supervisor restart or timeout.
+        return;
       } else {
         await block(row,`T3 会话需要处理（${thread.status}），当前阶段暂停`);
       }
     } else {
       // Development work orders use a separate code review before running candidate tests.
       if (row.stage === '03-aap-phase-01') return;
+      // Phase 2 candidates wait for the supervisor's independent roadmap evaluation.
+      if (row.stage === phase02.id) {
+        const second = (await roadmap.snapshot()).phases.find(phase => phase.phaseNo === phase02.phaseNo);
+        if (second?.status !== 'passed' || !second.candidateSha) return;
+        await pool.query("UPDATE rsi_stages SET state='review', candidate_sha=$2, updated_at=now() WHERE stage=$1", [row.stage, second.candidateSha]);
+        return;
+      }
       const files = [...new Set(edits(row.stage).map(edit => edit.file))];
       const expected = expectedChanges(row.stage, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
       const names = (await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').sort();
@@ -135,7 +232,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
       await symlink(join(root,'node_modules'),join(evaluation,'node_modules'),'junction');
       const env = { ...safeEnv, AAP_TEST_DATABASE_URL:testDb };
       await command(process.execPath,[join(root,'node_modules/typescript/lib/tsc.js'),'-p','tsconfig.json'],evaluation,env,120000);
-      const result = await command(process.execPath,['--test','tests/core.test.ts','tests/postgres.test.ts'],evaluation,env,120000);
+      const result = await command(process.execPath,['--test','--test-isolation=none','tests/core.test.ts','tests/postgres.test.ts'],evaluation,env,120000);
       const benchmark = await command(process.execPath,[join(root,'scripts/rsi-eval.mjs'),evaluation,row.stage,row.trace.taskId,row.trace.cursor.toString()],root,env,30000);
       await git(['add','--',...files],evaluation);
       await git(['-c','user.name=AAP RSI','-c','user.email=aap-rsi@localhost','commit','-m',title],evaluation);
@@ -155,7 +252,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
         await tick();
       } catch (error) {
         const stage = (await readRsi(pool)).at(-1);
-        if (stage && ['queued','running','evaluating'].includes(stage.state)) {
+        if (stage && stage.stage !== phase02.id && ['queued','running','evaluating'].includes(stage.state)) {
           // Exec errors may include environment, paths and full prompts.
           const reason = error instanceof Error && !('cmd' in error) ? error.message : '外部命令失败，阶段已暂停，请检查隔离工作树和 T3 会话。';
           await block(stage,reason);
