@@ -1,0 +1,356 @@
+// The only model the RSI executors may use, in the bare form shared by the
+// cross-executor contract, T3 and real CLI output. Anything else must fail
+// loudly; there is no model or provider fallback.
+export const DEEPSEEK_MODEL = 'deepseek-v4.1-flash';
+
+// Pi/OMP only accept provider-qualified model ids, so their argv carries this
+// exact form. The contract, T3 and Claude/Codex keep the bare model.
+const QUALIFIED_DEEPSEEK_MODEL = `opendesign-go/${DEEPSEEK_MODEL}`;
+
+// Fixed local harness allowlist. No other harness and no model fallback.
+export const SUPPORTED_HARNESSES = ['claude-code', 'codex', 'pi', 'omp'] as const;
+export type HarnessId = typeof SUPPORTED_HARNESSES[number];
+
+export interface HarnessSpec {
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly effort?: string;
+}
+
+export function assertHarness(spec: HarnessSpec): void {
+  if (!SUPPORTED_HARNESSES.includes(spec.harness)) {
+    throw new Error('不支持的本地执行 harness。');
+  }
+  if (spec.model !== DEEPSEEK_MODEL) {
+    throw new Error(`执行 harness 必须显式使用 ${DEEPSEEK_MODEL}，禁止模型回退。`);
+  }
+}
+
+// Normal, fixed invocation per harness. The prompt stays one argv element and is
+// never interpreted as a command. Claude/Codex keep their configured profile and
+// pin the bare contract model. Pi/OMP require the provider-qualified form in argv,
+// even though the contract stays bare. OMP is run non-interactively, so --print is
+// mandatory.
+export function harnessCommand(spec: HarnessSpec, prompt: string): string[] {
+  assertHarness(spec);
+  switch (spec.harness) {
+    case 'claude-code':
+      return ['claude', '--model', spec.model, '--print', '--permission-mode', 'acceptEdits', prompt];
+    case 'codex':
+      return ['codex', 'exec', '--model', spec.model, prompt];
+    case 'pi':
+      return ['pi', '--model', QUALIFIED_DEEPSEEK_MODEL, '--print', prompt];
+    case 'omp':
+      return ['omp', '--model', QUALIFIED_DEEPSEEK_MODEL, '--print', prompt];
+    default:
+      throw new Error('不支持的本地执行 harness。');
+  }
+}
+
+// Injected restricted argv runner. It receives a full argv (program included),
+// never a shell string. Test doubles implement this interface.
+export interface RunOptions {
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly timeout?: number;
+}
+
+export type RunCommand = (argv: readonly string[], options: RunOptions) => Promise<string>;
+
+export type ExecutionState = 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+
+const telemetry: Readonly<Record<string, ExecutionState>> = {
+  queued: 'queued',
+  pending: 'queued',
+  starting: 'running',
+  waiting: 'running',
+  running: 'running',
+  // Herdr agent_status values. A live agent is running, never completed; only an
+  // explicit done may be promoted to completed. Unknown stays unknown.
+  idle: 'running',
+  working: 'running',
+  blocked: 'running',
+  done: 'completed',
+  completed: 'completed',
+  failed: 'failed',
+  error: 'failed',
+  cancelled: 'cancelled',
+  canceled: 'cancelled',
+};
+
+// Unknown telemetry is reported as unknown; it is never guessed into success.
+export function telemetryState(raw: string): ExecutionState {
+  return telemetry[raw.trim().toLowerCase()] ?? 'unknown';
+}
+
+export interface WorkOrder {
+  readonly id: string;
+  readonly stage: string;
+  readonly title: string;
+  readonly label: string;
+  readonly cwd: string;
+  readonly prompt: string;
+  readonly projectId?: string;
+  readonly sessionId?: string;
+}
+
+export interface ExecutionIdentity {
+  readonly workOrderId: string;
+  readonly stage: string;
+  readonly title: string;
+  readonly label: string;
+  readonly sessionId: string;
+  readonly model: string;
+  readonly provider: string;
+  readonly projectId?: string;
+}
+
+export interface StartReceipt {
+  readonly status: 'started' | 'reused' | 'unknown';
+  readonly reason?: string;
+  readonly sessionId?: string;
+  readonly projectId?: string;
+  readonly identity?: ExecutionIdentity;
+}
+
+export interface InspectReceipt {
+  readonly status: ExecutionState;
+  readonly reason?: string;
+  readonly sessionId?: string;
+  readonly rawStatus?: string;
+  readonly link?: string;
+  readonly identity?: ExecutionIdentity;
+}
+
+export type CancelReceipt =
+  | { readonly status: 'cancelled'; readonly sessionId: string }
+  | { readonly status: 'unsupported'; readonly reason: string }
+  | { readonly status: 'unknown'; readonly reason: string; readonly sessionId?: string };
+
+export interface AgentExecutor {
+  readonly id: string;
+  start(order: WorkOrder, spec: HarnessSpec): Promise<StartReceipt>;
+  inspect(order: WorkOrder): Promise<InspectReceipt>;
+  cancel(order: WorkOrder): Promise<CancelReceipt>;
+}
+
+export function matchesWorkOrder(identity: ExecutionIdentity | undefined, order: WorkOrder): boolean {
+  return identity !== undefined &&
+    identity.workOrderId === order.id &&
+    identity.stage === order.stage &&
+    identity.label === order.label;
+}
+
+// Reconcile an external receipt against the session id persisted by the Runner.
+// A different live session is not silently accepted for the same work order.
+export async function reconcileSession(
+  executor: AgentExecutor,
+  order: WorkOrder,
+): Promise<InspectReceipt> {
+  const receipt = await executor.inspect(order);
+  if (order.sessionId && receipt.sessionId && receipt.sessionId !== order.sessionId) {
+    return {
+      status: 'unknown',
+      reason: '外部会话与持久记录不一致，保留现场以供核对。',
+      sessionId: receipt.sessionId,
+    };
+  }
+  return receipt;
+}
+
+export interface LocalConfig {
+  readonly run: RunCommand;
+  readonly harness: HarnessId;
+  readonly model?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly timeout?: number;
+}
+
+// Restricted argv execution for the four local harnesses. The runtime injects the
+// transport, so no shell string is ever built and the prompt stays one argv element.
+// Local execution has no observable session, so inspect reports unknown instead of
+// manufacturing success from an empty run.
+export function createLocalExecutor(config: LocalConfig): AgentExecutor {
+  const model = config.model ?? DEEPSEEK_MODEL;
+  assertHarness({ harness: config.harness, model });
+  const sessionId = `local-${config.harness}`;
+  return {
+    id: sessionId,
+    async start(order, spec) {
+      assertHarness(spec);
+      if (spec.harness !== config.harness) throw new Error('本地执行 harness 与配置不符。');
+      await config.run(harnessCommand({ harness: spec.harness, model }, order.prompt), {
+        cwd: order.cwd,
+        ...(config.env ? { env: config.env } : {}),
+        timeout: config.timeout ?? 30000,
+      });
+      return {
+        status: 'started',
+        sessionId,
+        identity: {
+          workOrderId: order.id,
+          stage: order.stage,
+          title: order.title,
+          label: order.label,
+          sessionId,
+          model,
+          provider: config.harness,
+        },
+      };
+    },
+    async inspect() {
+      return { status: 'unknown', reason: '本地 harness 为一次性 argv 执行，没有可观测会话状态。' };
+    },
+    async cancel() {
+      return { status: 'unsupported', reason: '本地 harness 为一次性 argv 执行，没有取消入口。' };
+    },
+  };
+}
+
+interface T3Thread {
+  threadId: string;
+  title: string;
+  status: string;
+  model: string;
+  providerInstanceId: string;
+  link?: string;
+}
+
+export interface T3Config {
+  readonly run: RunCommand;
+  readonly executable: string;
+  readonly cli: string;
+  readonly provider: string;
+  readonly model?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly timeout?: number;
+  // Persist the project id before a session is created, so a restart never
+  // manufactures a second project for the same work order.
+  readonly onProject?: (order: WorkOrder, projectId: string) => Promise<void>;
+}
+
+const projectPattern = /(?:Added|Existing) project ([0-9a-f-]{36})/i;
+const uuidPattern = /\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i;
+
+// Thin adapter over the existing T3 Code CLI surface. The RSI Runner keeps the
+// stage gate, isolated Git worktree and persistent DB state machine; this adapter
+// only normalises project registration, thread start/list and honest cancel.
+export function createT3Executor(config: T3Config): AgentExecutor {
+  if (config.model !== undefined && config.model !== DEEPSEEK_MODEL) {
+    throw new Error(`T3 执行器只允许 ${DEEPSEEK_MODEL}，禁止模型回退。`);
+  }
+  const model = DEEPSEEK_MODEL;
+  const base = [config.executable, config.cli];
+  const call = (args: readonly string[], cwd: string) => config.run([...base, ...args], {
+    cwd,
+    ...(config.env ? { env: config.env } : {}),
+    timeout: config.timeout ?? 30000,
+  });
+
+  const identity = (order: WorkOrder, threadId: string, projectId?: string): ExecutionIdentity => ({
+    workOrderId: order.id,
+    stage: order.stage,
+    title: order.title,
+    label: order.label,
+    sessionId: threadId,
+    model,
+    provider: config.provider,
+    ...(projectId ? { projectId } : {}),
+  });
+
+  // Identity of an observed thread carries the thread's real model/provider, so the
+  // Runner's gate can reject a mismatching external receipt instead of trusting config.
+  const observed = (order: WorkOrder, thread: T3Thread, projectId?: string): ExecutionIdentity => ({
+    ...identity(order, thread.threadId, projectId),
+    title: thread.title,
+    model: thread.model,
+    provider: thread.providerInstanceId,
+  });
+
+  const threads = async (projectId: string, cwd: string) =>
+    JSON.parse(await call(['thread', 'list', '--json', '--project', projectId], cwd)) as T3Thread[];
+
+  return {
+    id: 't3',
+    async start(order, spec) {
+      assertHarness(spec);
+      if (spec.harness !== 'claude-code') throw new Error('T3 适配器只承载 Claude Code harness。');
+      let projectId = order.projectId;
+      if (!projectId) {
+        const registered = await call(['project', 'add', '--title', order.title, order.cwd], order.cwd);
+        projectId = projectPattern.exec(registered)?.[1] ?? uuidPattern.exec(registered)?.[1];
+        if (!projectId) return { status: 'unknown', reason: '没有收到 T3 项目标识' };
+        await config.onProject?.(order, projectId);
+      }
+      if (order.sessionId) {
+        // Restart adoption: inspect the recorded session, never dispatch a second one.
+        const list = await threads(projectId, order.cwd);
+        const matches = list.filter(thread => thread.threadId === order.sessionId);
+        if (matches.length !== 1) {
+          return {
+            status: 'unknown',
+            projectId,
+            sessionId: order.sessionId,
+            reason: '未能唯一确认原 T3 会话，保留现场不重派。',
+          };
+        }
+        const thread = matches[0];
+        // Adoption still has to prove it is the same work order on the exact model.
+        if (thread.title !== order.title || thread.model !== model || thread.providerInstanceId !== config.provider) {
+          return {
+            status: 'unknown',
+            projectId,
+            sessionId: thread.threadId,
+            reason: '原 T3 会话的标题、模型或执行入口与工作单不符。',
+          };
+        }
+        return {
+          status: 'reused',
+          projectId,
+          sessionId: thread.threadId,
+          identity: observed(order, thread, projectId),
+        };
+      }
+      const launch = JSON.parse(await call([
+        'thread', 'start', '--json', '--title', order.title,
+        '--provider', config.provider, '--model', model,
+        '--option', `effort=${spec.effort ?? 'high'}`, projectId, order.prompt,
+      ], order.cwd)) as { threadId?: unknown };
+      if (typeof launch.threadId !== 'string') throw new Error('未收到 T3 会话标识');
+      return {
+        status: 'started',
+        projectId,
+        sessionId: launch.threadId,
+        identity: identity(order, launch.threadId, projectId),
+      };
+    },
+    async inspect(order) {
+      if (!order.projectId) {
+        return { status: 'unknown', reason: '缺少 T3 项目标识，无法对账原会话。' };
+      }
+      const list = await threads(order.projectId, order.cwd);
+      const matches = list.filter(thread => order.sessionId
+        ? thread.threadId === order.sessionId
+        : thread.title === order.title);
+      if (matches.length !== 1) {
+        return { status: 'unknown', reason: '未能唯一确认派单回执，保留现场以供核对。' };
+      }
+      const thread = matches[0];
+      return {
+        status: telemetryState(thread.status),
+        sessionId: thread.threadId,
+        rawStatus: thread.status,
+        ...(thread.link ? { link: thread.link } : {}),
+        identity: observed(order, thread, order.projectId),
+      };
+    },
+    async cancel(order) {
+      if (!order.sessionId) {
+        return { status: 'unsupported', reason: 'T3 会话缺少标识，无法执行取消。' };
+      }
+      // T3 Code exposes no public cancel entry. Do not report a cancellation that
+      // did not happen; the Runner must keep reconciling the old session.
+      return { status: 'unsupported', reason: 'T3 Code 没有公开取消入口，保留原会话对账。' };
+    },
+  };
+}

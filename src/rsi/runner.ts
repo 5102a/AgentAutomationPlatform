@@ -4,20 +4,29 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { aapPhase02Brief, aapPhase03Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
+import {
+  DEEPSEEK_MODEL, assertHarness, createT3Executor, reconcileSession,
+  type AgentExecutor, type ExecutionIdentity, type HarnessSpec, type WorkOrder,
+} from './executor.ts';
 import { nextRsiStage, promoteRsi, readRsi, type RsiRow } from './store.ts';
 
 const exec = promisify(execFile);
-const model = 'deepseek-v4.1-flash';
+const model = DEEPSEEK_MODEL;
+// The launcher injects the absolute interpreter that started this AAP role.
+const pythonw = process.env.AAP_RSI_PYTHONW ?? '';
+const launcherScript = join(process.cwd(), 'scripts', 'windows.pyw');
 const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(AAP_|PG|DATABASE_URL|GIT_|NODE_OPTIONS)/i.test(key)));
 const shaPattern = /^[a-f0-9]{40}$/;
 // AAP phases advance only from the supervisor's passed roadmap candidate.
-// Both run on the configured Claude Code T3 provider with the explicit DeepSeek model.
+// The default runtime uses the configured Claude Code T3 provider with the explicit
+// DeepSeek model; an injected adapter supplies its own fixed harness and provider.
 const aapPhases = [
   { stage: '04-aap-phase-02', phaseNo: 2, workOrderId: 'aap-phase-02', effort: 'medium', brief: aapPhase02Brief },
   { stage: '05-aap-phase-03', phaseNo: 3, workOrderId: 'aap-phase-03', effort: 'medium', brief: aapPhase03Brief },
+  { stage: '06-aap-phase-04', phaseNo: 4, workOrderId: 'aap-phase-04', effort: 'medium', brief: aapPhase04Brief },
 ] as const;
 type AapPhase = typeof aapPhases[number];
 const aapPhase = (stage: string) => aapPhases.find(phase => phase.stage === stage);
@@ -27,39 +36,101 @@ const nextAapPhase = (stage: string) => {
   return index < 0 ? undefined : aapPhases[index + 1];
 };
 
+// On Windows every external command goes through the local launcher's exec-argv mode:
+// Python owns the child timeout and CREATE_NO_WINDOW, so no console opens and the Python
+// deadline fires before Node kills the launcher. Unix keeps the direct execFile path.
+function launch(path: string, args: string[], cwd: string, timeout: number) {
+  if (process.platform !== 'win32') return { program: path, argv: args, timeout };
+  if (!isAbsolute(pythonw)) throw new Error('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe');
+  return {
+    program: pythonw,
+    argv: [launcherScript, 'exec-argv', String(timeout / 1000), cwd, path, ...args],
+    timeout: timeout + 15000,
+  };
+}
+
 async function command(path: string, args: string[], cwd: string, env = safeEnv, timeout = 30000) {
   if (!isAbsolute(path)) throw new Error('要求配置绝对执行路径');
-  const { stdout } = await exec(path, args, { cwd, env, timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+  const { program, argv, timeout: deadline } = launch(path, args, cwd, timeout);
+  const { stdout } = await exec(program, argv, { cwd, env, timeout: deadline, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
   return stdout.trim();
 }
 
-type Thread = { threadId: string; title: string; status: string; model: string; providerInstanceId: string; link?: string };
+export interface RsiRunOptions {
+  // Inject an adapter with its fixed harness and expected provider. Normal operation
+  // omits them and keeps using the audited T3 Code adapter built from the environment.
+  readonly executor?: AgentExecutor;
+  readonly harness?: HarnessSpec;
+  readonly expectedProvider?: string;
+}
 
-export async function runRsi(pool: Pool, signal: AbortSignal) {
+export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOptions = {}) {
   const root = await realpath(process.cwd());
   const rsiRoot = join(root, '.local', 'rsi');
   await mkdir(rsiRoot, { recursive: true });
   const hooks = join(rsiRoot, 'empty-hooks');
   await mkdir(hooks, { recursive: true });
   const gitPath = process.env.AAP_RSI_GIT ?? '';
-  const t3Path = process.env.AAP_RSI_T3_EXE ?? '';
-  const t3Cli = process.env.AAP_RSI_T3_CLI ?? '';
-  const provider = process.env.AAP_RSI_T3_PROVIDER ?? '';
   const testDb = process.env.AAP_TEST_DATABASE_URL;
+  if (!testDb || testDb === process.env.AAP_DATABASE_URL ||
+      (process.env.AAP_DATABASE_URL !== undefined &&
+        new URL(testDb).pathname === new URL(process.env.AAP_DATABASE_URL).pathname)) {
+    throw new Error('RSI 需要独立测试数据库');
+  }
   const t3Env = { ...safeEnv, T3CODE_HOME: process.env.AAP_RSI_T3_HOME,
     ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1' };
-  if (!isAbsolute(t3Cli) || !provider || !testDb || testDb === process.env.AAP_DATABASE_URL ||
-      new URL(testDb).pathname === new URL(process.env.AAP_DATABASE_URL!).pathname) {
+  const t3Provider = process.env.AAP_RSI_T3_PROVIDER ?? '';
+  // The DeepSeek pin is never relaxed. An injected adapter must not inherit T3's
+  // provider: without expectedProvider the provider comparison is simply skipped.
+  const harness = options.harness ?? { harness: 'claude-code' as const, model };
+  assertHarness(harness);
+  const expectedProvider = options.expectedProvider ?? (options.executor ? undefined : t3Provider);
+  if (!options.executor && (!isAbsolute(process.env.AAP_RSI_T3_CLI ?? '') || !t3Provider)) {
     throw new Error('RSI 需要 T3 Code 配置和独立测试数据库');
   }
   const git = (args: string[], cwd = root) => command(gitPath, ['-c', `core.hooksPath=${hooks}`, '-c', 'commit.gpgsign=false', ...args], cwd);
-  const t3 = (args: string[], cwd: string) => command(t3Path, [t3Cli, ...args], cwd, t3Env);
   const checkout = (stage: StageId) => join(rsiRoot, stage);
-  const threads = async (project: string, cwd: string) =>
-    JSON.parse(await t3(['thread', 'list', '--json', '--project', project], cwd)) as Thread[];
+  // The Runner keeps the stage gate, isolated Git worktree and DB state machine; only
+  // the project/thread calls are normalised behind the adapter contract.
+  const executor = options.executor ?? createT3Executor({
+    run: async (argv, runOptions) => {
+      const [program, ...args] = argv;
+      return command(program, args, runOptions.cwd, (runOptions.env ?? t3Env) as NodeJS.ProcessEnv,
+        runOptions.timeout ?? 30000);
+    },
+    executable: process.env.AAP_RSI_T3_EXE ?? '',
+    cli: process.env.AAP_RSI_T3_CLI ?? '',
+    provider: t3Provider,
+    env: t3Env,
+    // Persist the project id before a session exists, so a restart never registers a second one.
+    // Once the id is durable and the external session is about to start, the attempt becomes
+    // dispatching; without a project the stage stays queued and a later tick retries instead
+    // of reconciling against a project that was never created.
+    onProject: async (order, projectId) => {
+      await pool.query(
+        "UPDATE rsi_stages SET project_id=$2, state=CASE WHEN state='queued' THEN 'dispatching' ELSE state END, updated_at=now() WHERE stage=$1",
+        [order.stage, projectId]);
+    },
+  });
+  const workOrder = (row: RsiRow, cwd: string, prompt: string): WorkOrder => ({
+    id: aapPhase(row.stage)?.workOrderId ?? row.stage,
+    stage: row.stage,
+    title: `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`,
+    label: `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`,
+    cwd,
+    prompt,
+    ...(row.project_id ? { projectId: row.project_id } : {}),
+    ...(row.thread_id ? { sessionId: row.thread_id } : {}),
+  });
   const block = (row: RsiRow, reason: string) => pool.query(
     "UPDATE rsi_stages SET state='blocked', evidence=$2, updated_at=now() WHERE stage=$1",
     [row.stage, { reason, model }]);
+  // Identity checks go through the adapter contract only: stable work-order id, title,
+  // pinned DeepSeek model, and the expected provider when this runtime declares one.
+  const identityMismatch = (identity: ExecutionIdentity, order: WorkOrder) =>
+    identity.workOrderId !== order.id || identity.title !== order.title ||
+    identity.model !== model ||
+    (expectedProvider !== undefined && identity.provider !== expectedProvider);
   const roadmap = new PgRoadmap(pool);
 
   // A phase starts only after the previous roadmap phase passed on exactly the current HEAD.
@@ -155,74 +226,98 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
         permissions:{ allow:['Read','Edit','Write'], deny:['Bash','PowerShell','Agent','WebFetch','WebSearch','Skill','Glob','Grep','NotebookEdit','mcp__t3-code__*','mcp__t3-code-direct__*'] },
       }));
       // Never manufacture a second project for a stage whose history already records one.
-      let project = row.project_id;
-      if (!project) {
-        const registered = await t3(['project','add','--title',title,cwd],cwd);
-        project = /(?:Added|Existing) project ([0-9a-f-]{36})/i.exec(registered)?.[1]
-          ?? /\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i.exec(registered)?.[1] ?? null;
-        if (!project) throw new Error('没有收到 T3 项目标识');
-      }
       const instructions = row.stage === '03-aap-phase-01' ? aapRoadmapBrief
         : def?.brief ?? edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
       const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(row.trace)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
-      let resumed = false;
+      let resume = row.thread_id ?? undefined;
       if (def) {
+        // Never dispatch until the previous phase passed and its exact candidate still
+        // equals the current HEAD. A stale queued row must wait instead of starting.
+        const snapshot = await roadmap.snapshot();
+        const previous = snapshot.phases.find(phase => phase.phaseNo === def.phaseNo - 1);
+        const head = await git(['rev-parse', 'HEAD']);
+        if (previous?.status !== 'passed' || !previous.candidateSha ||
+            previous.candidateSha !== row.base_sha || head !== row.base_sha) return;
         // Claim before creating a T3 session, then resume the same session after a restart.
         const attempt = await phaseAttempt(def, row);
         if (attempt.status !== 'running') return;
-        if (attempt.threadId) {
-          await pool.query("UPDATE rsi_stages SET state='running',project_id=$3,thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, attempt.threadId, project]);
-          resumed = true;
+        resume = attempt.threadId ?? resume;
+      }
+      const order = workOrder(row, cwd, prompt);
+      if (resume) {
+        // History already records a session: verify and adopt it instead of dispatching another.
+        if (order.projectId || options.executor) {
+          const view = await reconcileSession(executor, { ...order, sessionId: resume });
+          if (view.status === 'unknown' || view.sessionId !== resume) return;
+          if (view.identity && identityMismatch(view.identity, order)) {
+            return block(row,'会话的工作单标识、标题、模型或执行入口不符');
+          }
         }
+        await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, resume]);
+        if (def) {
+          await phaseAttempt(def, row, resume).catch(error => {
+            if (!(error instanceof RoadmapConflict)) throw error;
+          });
+        }
+        return;
       }
-      if (!resumed && row.thread_id) {
-        // History already records a session: adopt it instead of dispatching another.
-        await pool.query("UPDATE rsi_stages SET state='running',project_id=$3,thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, row.thread_id, project]);
-        resumed = true;
+      if (row.project_id || options.executor) {
+        // A durable project id (T3) or an injected adapter that reconciles by work-order
+        // id must be marked dispatching before the external call. T3 without a project
+        // is still marked by onProject as soon as the real id is saved.
+        await pool.query("UPDATE rsi_stages SET state='dispatching', updated_at=now() WHERE stage=$1", [row.stage]);
       }
-      if (resumed) return;
-      await pool.query("UPDATE rsi_stages SET state='dispatching', project_id=$2, updated_at=now() WHERE stage=$1", [row.stage,project]);
-      const effort = def?.effort ?? 'high';
-      const launch = JSON.parse(await t3(['thread','start','--json','--title',title,'--provider',provider,'--model',model,'--option',`effort=${effort}`,project,prompt],cwd));
-      if (typeof launch.threadId !== 'string') throw new Error('未收到 T3 会话标识');
-      await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage,launch.threadId]);
+      const receipt = await executor.start(order, options.harness ?? { ...harness, effort: def?.effort ?? 'high' });
+      if (receipt.status === 'unknown' || !receipt.sessionId) {
+        if (receipt.projectId) {
+          // Bind the real project and let the next tick reconcile the same work order;
+          // never dispatch a second session while an earlier request may exist.
+          await pool.query("UPDATE rsi_stages SET project_id=$2, updated_at=now() WHERE stage=$1", [row.stage, receipt.projectId]);
+          return;
+        }
+        // An injected adapter has already persisted dispatching and reconciles by the
+        // stable work-order id, so the next tick must be allowed to adopt the receipt.
+        if (options.executor) return;
+        return block(row, receipt.reason ?? '未收到唯一派单回执，保留现场以供核对。');
+      }
+      await pool.query("UPDATE rsi_stages SET state='running',project_id=$3,thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, receipt.sessionId, receipt.projectId ?? row.project_id ?? null]);
       if (def) {
         // Persist the real session first; reconciliation retries this binding on restart.
-        await phaseAttempt(def, row, launch.threadId).catch(error => {
+        await phaseAttempt(def, row, receipt.sessionId).catch(error => {
           if (!(error instanceof RoadmapConflict)) throw error;
         });
       }
     } else if (row.state === 'dispatching' || row.state === 'running') {
-      const list = await threads(row.project_id!,cwd);
-      const matches = list.filter(t => row.thread_id ? t.threadId === row.thread_id : t.title === title);
-      if (matches.length !== 1) {
+      const order = workOrder(row, cwd, '');
+      const receipt = await reconcileSession(executor, order);
+      if (receipt.status === 'unknown' || !receipt.sessionId) {
         // Never re-dispatch while an earlier request may still exist; wait for reconciliation.
         if (def && row.state === 'dispatching') return;
-        return block(row,'未能唯一确认派单回执，保留现场以供核对。');
+        return block(row, receipt.reason ?? '未能唯一确认派单回执，保留现场以供核对。');
       }
-      const thread = matches[0];
-      if (def && thread.title !== title) {
-        return block(row,'T3 会话标题与工作单不符');
+      const thread = receipt.identity;
+      if (thread && thread.title !== order.title) {
+        return block(row,'会话标题与工作单不符');
       }
-      if (thread.model !== model || thread.providerInstanceId !== provider) {
+      if (thread && identityMismatch(thread, order)) {
         // Keep the dispatching record so reconciliation can adopt the same order later.
         if (def && row.state === 'dispatching') return;
-        return block(row,'T3 模型或执行入口不符');
+        return block(row,'会话的工作单标识、模型或执行入口不符');
       }
       if (def) {
-        await phaseAttempt(def, row, thread.threadId).catch(error => {
+        await phaseAttempt(def, row, receipt.sessionId).catch(error => {
           if (!(error instanceof RoadmapConflict)) throw error;
         });
       }
-      if (thread.status === 'completed') {
-        await pool.query("UPDATE rsi_stages SET state='evaluating',thread_id=$2,evidence=$3,updated_at=now() WHERE stage=$1", [row.stage,thread.threadId,{model,link:thread.link}]);
-      } else if (['running','pending','queued','starting','waiting'].includes(thread.status) && Date.now() - row.updated_at.getTime() < 20 * 60_000) {
-        if (row.state === 'dispatching') await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2 WHERE stage=$1", [row.stage,thread.threadId]);
+      if (receipt.status === 'completed') {
+        await pool.query("UPDATE rsi_stages SET state='evaluating',thread_id=$2,evidence=$3,updated_at=now() WHERE stage=$1", [row.stage,receipt.sessionId,{model,link:receipt.link}]);
+      } else if ((receipt.status === 'running' || receipt.status === 'queued') && Date.now() - row.updated_at.getTime() < 20 * 60_000) {
+        if (row.state === 'dispatching') await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2 WHERE stage=$1", [row.stage,receipt.sessionId]);
       } else if (def) {
         // Never rewrite a real in-flight attempt because of a supervisor restart or timeout.
         return;
       } else {
-        await block(row,`T3 会话需要处理（${thread.status}），当前阶段暂停`);
+        await block(row,`T3 会话需要处理（${receipt.rawStatus ?? receipt.status}），当前阶段暂停`);
       }
     } else if (def) {
       // AAP candidates wait for the supervisor's independent roadmap evaluation.

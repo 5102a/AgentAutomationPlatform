@@ -9,6 +9,28 @@ import traceback
 from pathlib import Path
 from urllib.parse import urlsplit
 
+# Internal argv executor used by the RSI Runner. It runs before any launcher file,
+# .env, or log handling and never parses a shell string: timeout, cwd, absolute
+# executable and argv arrive as separate arguments. The child inherits this
+# process environment and standard handles; stdin stays closed.
+if len(sys.argv) > 1 and sys.argv[1] == "exec-argv":
+    try:
+        if len(sys.argv) < 5:
+            raise ValueError("exec-argv requires timeout, cwd, executable and argv")
+        deadline, cwd, executable = float(sys.argv[2]), sys.argv[3], sys.argv[4]
+        if not os.path.isabs(executable):
+            raise ValueError("exec-argv requires an absolute executable")
+        if deadline <= 0:
+            raise ValueError("exec-argv requires a positive timeout")
+        completed = subprocess.run([executable, *sys.argv[5:]], cwd=cwd,
+                                   stdin=subprocess.DEVNULL,
+                                   creationflags=subprocess.CREATE_NO_WINDOW,
+                                   timeout=deadline)
+        sys.exit(completed.returncode)
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(1)
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".local"
 LOCAL.mkdir(exist_ok=True)
@@ -20,6 +42,9 @@ ENV = os.environ | {
     "PATHEXT": ".COM;.EXE;.BAT;.CMD",
     "PYTHONUTF8": "1",
 }
+# AAP roles and the RSI Runner route external commands through this interpreter.
+if sys.executable:
+    ENV["AAP_RSI_PYTHONW"] = str(Path(sys.executable).resolve())
 NODE = LOCAL / "node-v26.13.1-win-x64" / "node.exe"
 NODE = str(NODE) if NODE.is_file() else shutil.which("node.exe", path=ENV["PATH"])
 PG = LOCAL / "pgsql" / "bin"
@@ -116,7 +141,8 @@ with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
             run(node(ROOT / "node_modules/typescript/lib/tsc.js", "--build", "tsconfig.build.json"), log, check=True)
             run(node(ROOT / "node_modules/vite/bin/vite.js", "build", "--config", "apps/uig/vite.config.ts"), log, check=True)
         elif mode == "test":
-            run(node("--test", "tests/core.test.ts", "tests/postgres.test.ts", "tests/rsi.test.ts"), log, check=True)
+            run(node("--test", "--test-isolation=none", "tests/core.test.ts", "tests/postgres.test.ts",
+                     "tests/rsi.test.ts", "tests/executor.test.ts", "tests/herdr-batch.test.ts", "tests/roadmap.test.ts"), log, check=True)
         elif mode == "browser-test":
             run(node("tests/browser.e2e.ts"), log, check=True)
         else:

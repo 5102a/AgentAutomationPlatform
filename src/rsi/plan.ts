@@ -4,6 +4,7 @@ export const stages = [
   { id: '03-aap-phase-01', title: 'AAP 全项目任务清单持久化' },
   { id: '04-aap-phase-02', title: 'AAP 第二阶段通用任务内核' },
   { id: '05-aap-phase-03', title: 'AAP 第三阶段执行契约与适配器' },
+  { id: '06-aap-phase-04', title: 'AAP 第四阶段决策权限、预算与对账' },
 ] as const;
 export type StageId = typeof stages[number]['id'];
 
@@ -47,3 +48,5 @@ export const aapRoadmapBrief = "实施 AAP 第一阶段「全项目任务清单�
 export const aapPhase02Brief = "实施 AAP 第二阶段「通用任务内核」。你是 DeepSeek 开发执行者，当前隔离工作树只做第二阶段，基线已通过第一阶段独立验收。先读 AGENTS.md、packages/core/src/index.ts、src/postgres/tasks.ts 和 tests/postgres.test.ts，确认真实已有实现再动手。\n\n目标：复用已有 PgTasks 和 @aap/core，补齐跨任务依赖与动态委派。要求全部在数据库事务内完成：委派去重（稳定幂等键）、依赖循环校验（拒绝自环与间接环）、防陈旧回执（版本/租约不符不得采纳）、重启后从持久状态恢复。可能需新增迁移，但不得改动既有迁移文件。补隔离 PostgreSQL 回归测试，覆盖并发派发、循环拒绝、陈旧回执和重启恢复。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、访问用户数据或生产环境，也不得执行测试或登录。只用 Read/Edit/Write，Windows 后台命令一律不做。优先小实现，保持既有 PgTasks 行为兼容。完成后报告改动文件与验证方法，勿自动提交。";
 
 export const aapPhase03Brief = "实施 AAP 第三阶段「执行契约与适配器」。你是 DeepSeek 开发执行者，当前隔离工作树只做第三阶段，基线已通过第二阶段独立验收。先读 AGENTS.md、packages/core/src/index.ts 和 src/rsi/runner.ts，确认真实已有契约再动手，不要扩展阅读。\n\n目标：复用 packages/core 的 ExecutionBackend 与这套 RSI runner，抽出隔离的 AgentExecutor 接口：派单、查状态、恢复、取消与回执，并按工作单幂等。T3 只作为该接口的适配器，现有 runner 派单与对账行为保持兼容。Herdr 优先 headless server + CLI JSON，不依赖桌面；Windows 本地命名管道 API 可作为补充。原生 Claude Code、Codex、Pi、OMP 组合执行时统一显式指定 DeepSeek（模型 deepseek-v4.1-flash，effort medium），并保留可替换的本地执行入口、AsterGate 路由能力以及身份与版本回执。所有 Windows 进程走已验证的 pythonw + subprocess.CREATE_NO_WINDOW 隐藏链（绝对程序路径、参数列表），不得仅依赖 windowsHide，也不得弹出后台控制台。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、在候选里安装或检索凭据、用户会话或全局 hooks、读取 .env、访问用户数据或生产环境，也不得执行测试或登录。只用 Read/Edit/Write，Windows 后台命令一律不做。验证由监督进程独立完成，你不得自行运行或提交。改动集中在核心契约、RSI adapters 和小型单元测试；禁止 UI 改动与领域真实副作用。优先小实现，保持既有行为兼容。完成后报告改动文件与验证方法，勿自动提交。";
+
+export const aapPhase04Brief = "实施 AAP 第四阶段「决策权限、预算与对账」。你是 DeepSeek 开发执行者，当前隔离工作树只做第四阶段，基线已通过第三阶段独立验收；阶段三候选未通过或未等于当前 HEAD 时不得派发本工作单。先读 AGENTS.md、src/rsi/runner.ts、src/rsi/roadmap.ts、src/postgres/tasks.ts 和 migrations，确认真实已有实现再动手。\n\n目标：为每个决定建立可审计的决策权限（谁可批准、晋级、付款、发布）；实现预算占用与结算，事务内预留、幂等扣减、失败释放，禁止超占；使用稳定幂等键保证重复派单与回执只生效一次；提供撤权入口，撤权后立即阻止新的副作用；为取消、超时、外部回执不明等不确定外部操作建立持久对账账本，只能按唯一外部标识收敛，不得猜测成功或重复执行。保留 ACP 未确认承载边界：ACP 的成片确认、发布与付款仍走 ACP 权威入口，本阶段只做账本与授权边界；真实侧效应必须经显式授权，不得自行提交、迁移、付费或发布。新增迁移不得改动既有迁移文件，补隔离 PostgreSQL 测试覆盖并发占用、幂等重放、撤权与不确定回执对账。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、访问用户数据或生产环境；不得执行测试、登录或触发真实外部操作。只用 Read/Edit/Write，Windows 后台命令一律不做。优先小实现，保持既有行为兼容。完成后报告改动文件与验证方法，勿自动提交。";

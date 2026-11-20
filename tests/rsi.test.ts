@@ -4,12 +4,12 @@ import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
 import { promoteRsi, nextRsiStage, readRsi } from '../src/rsi/store.ts';
-import { aapPhase02Brief, aapPhase03Brief, stages } from '../src/rsi/plan.ts';
+import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, stages } from '../src/rsi/plan.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 
 test('第二阶段工作单已注册且约束为只读小实现', () => {
-  assert.equal(stages.at(-2)?.id, '04-aap-phase-02');
+  assert.equal(stages.find(stage => stage.id === '04-aap-phase-02')?.id, '04-aap-phase-02');
   assert.equal(new Set(stages.map(stage => stage.id)).size, stages.length);
   for (const rule of ['禁止', 'Shell', 'Read/Edit/Write', '循环', '陈旧']) {
     assert.ok(aapPhase02Brief.includes(rule), rule);
@@ -19,14 +19,29 @@ test('第二阶段工作单已注册且约束为只读小实现', () => {
 });
 
 test('第三阶段工作单已注册且只描述执行契约', () => {
-  assert.deepEqual(stages.slice(-3).map(stage => stage.id),
-    ['03-aap-phase-01', '04-aap-phase-02', '05-aap-phase-03']);
+  assert.deepEqual(stages.slice(-4).map(stage => stage.id),
+    ['03-aap-phase-01', '04-aap-phase-02', '05-aap-phase-03', '06-aap-phase-04']);
   for (const rule of ['禁止', 'Shell', 'Read/Edit/Write', 'Claude Code', 'DeepSeek', 'Herdr', '幂等', '隐藏', '监督进程']) {
     assert.ok(aapPhase03Brief.includes(rule), rule);
   }
   assert.ok(aapPhase03Brief.includes('第三阶段'));
   assert.ok(aapPhase03Brief.includes('ExecutionBackend'));
   assert.ok(!aapPhase03Brief.includes('01-cursor-query'));
+});
+
+test('第四阶段工作单已注册且只描述权限预算与对账', () => {
+  assert.equal(stages.at(-1)?.id, '06-aap-phase-04');
+  for (const rule of ['第四阶段', '决策权限', '预算', '结算', '幂等', '撤权', '对账', 'ACP', '授权', '禁止', 'Shell', 'Read/Edit/Write']) {
+    assert.ok(aapPhase04Brief.includes(rule), rule);
+  }
+  assert.ok(!aapPhase04Brief.includes('01-cursor-query'));
+});
+
+test('阶段三通过后按描述符推进到第四阶段，之后不再派单', () => {
+  const previous = { stage: '05-aap-phase-03', state: 'approved', candidate_sha: 'c'.repeat(40) } as unknown as Parameters<typeof nextRsiStage>[0];
+  assert.equal(nextRsiStage(previous)?.id, '06-aap-phase-04');
+  const fourth = { stage: '06-aap-phase-04', state: 'approved', candidate_sha: 'd'.repeat(40) } as unknown as Parameters<typeof nextRsiStage>[0];
+  assert.equal(nextRsiStage(fourth), undefined);
 });
 
 test('阶段仅在精确候选通过独立评测后自动推进', {skip: !url}, async () => {
