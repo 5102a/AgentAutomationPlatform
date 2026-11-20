@@ -56,6 +56,12 @@ export interface TaskDetail {
   delivery: { sha256: string; previewUrl: string } | null;
 }
 
+export interface WorkflowInfo {
+  id: string;
+  title: string;
+  inputSchema: JsonObject;
+}
+
 export interface Workbench {
   workflow: string;
   source: { title: string; aspect: string; confirmedAt: string };

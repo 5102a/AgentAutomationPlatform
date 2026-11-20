@@ -1,6 +1,8 @@
 import { resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
-import { work } from '@aap/core';
+import { localBackend, work } from '@aap/core';
+import { herdrBackend } from '../execution/herdr.ts';
 import { readSource } from '../mv/source.ts';
 import { mvCapabilities } from '../mv/workflow.ts';
 import { migrate } from '../postgres/migrate.ts';
@@ -29,7 +31,8 @@ try {
   } else {
     const runRoot = process.env.AAP_ACP_RUN_ROOT;
     if (!runRoot) throw new Error('请配置 AAP_ACP_RUN_ROOT 指向已确认成片的 ACP 运行目录。');
-    const source = await readSource(runRoot, process.env.AAP_SOURCE_TITLE ?? 'ACP 母片');
+    const title = process.env.AAP_SOURCE_TITLE ?? 'ACP 母片';
+    const source = await readSource(runRoot, title);
     const artifactDir = resolve(process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts');
     const tasks = new PgTasks(pool);
     if (mode === 'api') {
@@ -42,10 +45,17 @@ try {
       }
       await app.close();
     } else {
-      console.log('Worker listening for task steps');
-      await work(tasks, mvCapabilities(source, artifactDir, {
+      const name = process.env.AAP_EXECUTION_BACKEND ?? 'local';
+      if (name !== 'local' && name !== 'herdr') throw new Error('AAP_EXECUTION_BACKEND 只支持 local 或 herdr。');
+      const options = {
+        runRoot: resolve(runRoot), title, artifactDir,
         ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
-      }), stop.signal);
+      };
+      const backend = name === 'herdr'
+        ? await herdrBackend(process.env.AAP_HERDR_ENDPOINT ?? '', fileURLToPath(new URL('./step.js', import.meta.url)), options)
+        : localBackend(mvCapabilities(source, artifactDir, options));
+      console.log(JSON.stringify({ event: 'worker.started', backend: backend.id }));
+      await work(tasks, backend, stop.signal);
     }
   }
 } finally {

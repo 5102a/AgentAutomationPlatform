@@ -129,7 +129,7 @@ export class PgTasks implements WorkQueue {
     });
   }
 
-  async claim(leaseMs: number): Promise<Claim | null> {
+  async claim(leaseMs: number, backendId = 'local'): Promise<Claim | null> {
     return this.transaction(async db => {
       const { rows: [task] } = await db.query<TaskRow>(`
         SELECT t.* FROM tasks t WHERE t.status IN ('queued','running') AND EXISTS (
@@ -153,7 +153,7 @@ export class PgTasks implements WorkQueue {
       await db.query("UPDATE tasks SET status='running' WHERE id=$1", [task.id]);
       const upstreams = Object.fromEntries(dependencies.map(row => [row.key, { stepId: row.id, output: row.output }]));
       await event(db, task.id, task.version, step.attempt === 1 ? 'step.claimed' : 'step.reclaimed', {
-        key: step.key, stepId: step.id, attempt: step.attempt, upstreamIds: dependencies.map(row => row.id),
+        key: step.key, stepId: step.id, attempt: step.attempt, backend: backendId, upstreamIds: dependencies.map(row => row.id),
       });
       return {
         taskId: task.id, stepId: step.id, key: step.key, capability: step.capability,

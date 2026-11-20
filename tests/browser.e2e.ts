@@ -78,6 +78,9 @@ try {
     const taskUrl = `${origin}/api/v1/tasks/${id}`;
     const client = createClient({ baseUrl: origin });
     const detail = () => client.getTask(id);
+    const [workflow] = await client.listWorkflows();
+    assert.equal(workflow.id, 'mv.excerpt.v1');
+    assert.equal(workflow.inputSchema.type, 'object');
     const sameTask = await client.createTask({
       workflow: 'mv.excerpt.v1', title: '桌面闭环验收', input: { targetSeconds: 30 },
     }, id);
@@ -97,7 +100,8 @@ try {
     const first = await detail();
     assert.equal(first.task.status, 'review');
     assert.equal(first.steps[0].attempt, 2);
-    assert.ok(first.events.some(event => event.kind === 'step.reclaimed'));
+    assert.ok(first.events.some(event => event.kind === 'step.reclaimed' &&
+      event.data.backend === (process.env.AAP_EXECUTION_BACKEND ?? 'local')));
     assert.equal(first.steps.find(step => step.key === 'select')?.output?.seconds, 27.767);
 
     assert.ok(first.delivery);

@@ -3,7 +3,7 @@ import { Type, type Static } from 'typebox';
 export const uuid = Type.String({ pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$' });
 const seconds = Type.Integer({ minimum: 20, maximum: 35 });
 const version = Type.Integer({ minimum: 1, maximum: 999999 });
-const clipInput = Type.Object({ targetSeconds: seconds }, { additionalProperties: false });
+export const clipInput = Type.Object({ targetSeconds: seconds }, { additionalProperties: false });
 export const submitBody = Type.Object({
   workflow: Type.String({ minLength: 1, maxLength: 100 }),
   title: Type.String({ minLength: 1, maxLength: 100 }),

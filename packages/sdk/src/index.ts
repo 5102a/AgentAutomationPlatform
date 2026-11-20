@@ -1,5 +1,5 @@
 import type {
-  CreateTask, ReplanTask, TaskDecision, TaskDetail, TaskStatus, TaskSummary, Workbench,
+  CreateTask, ReplanTask, TaskDecision, TaskDetail, TaskStatus, TaskSummary, Workbench, WorkflowInfo,
 } from './types.ts';
 
 export type * from './types.ts';
@@ -42,6 +42,7 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
   }
 
   return {
+    listWorkflows: (signal?: AbortSignal) => request<WorkflowInfo[]>('/workflows', { signal }),
     listTasks: (signal?: AbortSignal) => request<TaskSummary[]>('/tasks', { signal }),
     getWorkbench: (signal?: AbortSignal) => request<Workbench>('/workbench', { signal }),
     createTask: (input: CreateTask, idempotencyKey: string) => post<{ id: string }>('/tasks', input, idempotencyKey),

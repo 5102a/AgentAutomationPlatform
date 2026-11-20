@@ -25,13 +25,14 @@ PostgreSQL 可由外部本机实例提供。当前工作区的便携运行时位
 | `src/postgres` | 持久调度、事务、历史与回执。计划输入为 JSONB，可以绑定其他领域的任务输入。 |
 | `src/mv` | 读取 ACP 冻结版本、选择完整歌词片段、独立渲染与检查。 |
 | `src/server` | 本机 API、SSE、HTTP Range 预览与装配。 |
+| `src/execution` | 可选的 Herdr 执行适配器。工作台和核心包独立于其协议。 |
 | `apps/uig` | 工作台。独立构建静态产物，业务调用只走 SDK。 |
 
 任务版本与步骤租约在提交时再次核对。旧回执进入 Trace。下游按已完成步骤的 ID 读取固定输入。同一个派单请求 ID 可以安全重试，改计划会创建新版本。单机产物按步骤 ID 原子落盘，验收回执和交付决定都核对实际文件的 SHA-256。技术检查包含时长、画幅、帧率、全片解码和音轨电平，看片与最终决定由人完成。
 
 ## 程序接入
 
-`@aap/sdk` 提供派单、读取任务、改计划、验收和事件地址。安装构建后的 SDK 压缩包即可使用。动作重试时沿用原请求 ID。
+`@aap/sdk` 提供工作流与输入 Schema 发现、派单、读取任务、改计划、验收和事件地址。安装构建后的 SDK 压缩包即可使用。动作重试时沿用原请求 ID。
 
 ```ts
 import { randomUUID } from 'node:crypto';
@@ -47,7 +48,13 @@ const { id } = await client.createTask({
 const task = await client.getTask(id);
 ```
 
-`@aap/core` 提供规划函数、`WorkQueue` 接口与 Worker 循环。替换存储时实现队列接口，新增能力时注册函数。UI 只消费公开 SDK。
+`@aap/core` 提供规划函数、`WorkQueue`、`ExecutionBackend` 和 Worker 循环。存储与执行器分别接入对应接口，UIG 只消费公开 SDK。Agent 开发入口见 AGENTS.md。
+
+## 执行后端
+
+默认 `local`。需要 Herdr 时，启动独立的 Herdr Core，将 `AAP_EXECUTION_BACKEND` 设为 `herdr`，并将 `AAP_HERDR_ENDPOINT` 指向 Core 的本机命名管道或 Unix socket。重启 Worker 后生效，Trace 会记录领单时使用的执行器。
+
+Herdr 适配器使用 `machine.exec` 和直接参数列表，结构化输入通过标准输入传递。Worker 继续持有任务租约，Core 管理本地子进程。运行服务和程序接入可以在 Herdr 桌面端关闭时使用。
 
 ## 验证
 
@@ -58,4 +65,4 @@ pythonw.exe scripts/windows.pyw test
 pythonw.exe scripts/windows.pyw browser-test
 ```
 
-首版是单用户、单机试点。数据库之外的动作仅包含只读母片和本地渲染。后续阶段包含 T3 Code、AsterGate、ACP 付费与发布账本、独立 RSI 发布流程。
+首版是单用户、单机试点。数据库之外的动作仅包含只读母片和本地渲染。T3 Code 已用于隔离自改进的首轮候选。持续接单的 T3 执行适配、AsterGate、ACP 付费和发布账本，以及自动晋级流程属于后续阶段。

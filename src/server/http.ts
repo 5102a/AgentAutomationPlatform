@@ -8,7 +8,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import {
-  decisionBody, replanBody, submitBody, uuid, type Replan, type Submit,
+  clipInput, decisionBody, replanBody, submitBody, uuid, type Replan, type Submit,
 } from '../contracts.ts';
 import type { TaskDecision } from '@aap/sdk';
 import type { Source } from '../mv/source.ts';
@@ -25,7 +25,7 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
   const workflow = mvWorkflow();
-  const clipInput = (targetSeconds: number) => ({ targetSeconds, sourceRef: source.sourceRef });
+  const planInput = (targetSeconds: number) => ({ targetSeconds, sourceRef: source.sourceRef });
   const app = fastify({
     bodyLimit: 16384, logger: true,
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
@@ -69,12 +69,13 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
     tasks: await tasks.list(),
   }));
 
+  app.get(`${prefix}/workflows`, async () => [{ id: workflow.key, title: 'ACP 短片', inputSchema: clipInput }]);
   app.get(`${prefix}/tasks`, async (_, reply) => reply.header('cache-control', 'no-store').send(await tasks.list()));
   app.post<{ Body: Submit }>(`${prefix}/tasks`, { schema: { body: submitBody } }, async (request, reply) => {
     if (request.body.workflow !== workflow.key) return reply.code(400).send({ message: '当前服务未注册该工作流。' });
     const key = request.headers['idempotency-key'];
     if (!Check(uuid, key)) return reply.code(400).send({ message: '派单缺少有效的 Idempotency-Key。' });
-    const task = await tasks.submit(key, { title: request.body.title, input: clipInput(request.body.input.targetSeconds) }, workflow);
+    const task = await tasks.submit(key, { title: request.body.title, input: planInput(request.body.input.targetSeconds) }, workflow);
     return reply.code(task.created ? 201 : 200).send({ id: task.id });
   });
   app.get<{ Params: { id: string } }>(`${prefix}/tasks/:id`, { schema: { params: idParams } },
@@ -84,7 +85,7 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
     schema: { params: idParams, body: replanBody },
   }, async request => ({ version: await tasks.replan(request.params.id, request.body.version, workflow, old => {
     if (old.sourceRef !== source.sourceRef) throw new TaskConflict('原计划冻结的 ACP 母片不可用。');
-    return clipInput(request.body.input.targetSeconds);
+    return planInput(request.body.input.targetSeconds);
   }) }));
 
   app.post<{ Params: { id: string }; Body: TaskDecision }>(`${prefix}/tasks/:id/decision`, {
