@@ -16,6 +16,20 @@ pythonw.exe scripts/windows.pyw stop
 
 PostgreSQL 可由外部本机实例提供。当前工作区的便携运行时位于 `.local`，用户数据与编译文件使用独立目录。`stop` 会关闭本启动器管理的进程。
 
+## 本机发布与回滚
+
+从干净已构建提交打包一个不可变发行，校验清单和每文件 SHA-256，再切换或回滚。发行只含运行需要的 `dist/`、`migrations/`、固定 `@aap/core`、`@aap/sdk` 编译产物和同一 `pnpm-lock.yaml`，不含 `.env`、数据目录或模型凭据；全程不访问远端，已存在的发行目录不会被覆盖。
+
+```text
+pythonw.exe scripts/windows.pyw release pack --sha <40位提交SHA>
+pythonw.exe scripts/windows.pyw release verify
+pythonw.exe scripts/windows.pyw release activate --sha <40位提交SHA>
+pythonw.exe scripts/windows.pyw release rollback
+pythonw.exe scripts/windows.pyw release status
+```
+
+`activate` 先校验目标发行再原子写 `.local/releases/active.json`，保留旧发行和 `.local/releases/history.jsonl` 审计。`rollback` 只移动该受控指针。`start` 读取并校验活动发行，失败即拒绝启动；没有活动发行时仍启动原默认构建。发行启动会设置 `AAP_RELEASE_SHA`，`GET /api/v1/version` 与 SDK 的 `getRelease()` 返回实际版本 SHA，可用它核对运行的发行。切换与回滚不触碰数据库、用户文件、PostgreSQL 身份和在途工单；未知派单回执仍走既有对账，只有精确会话才结算。通过第八阶段后八阶段路线图不再派发新工作单。
+
 ## 模块
 
 | 模块 | 职责 |
@@ -50,7 +64,7 @@ const task = await client.getTask(id);
 
 `@aap/core` 提供规划函数、`WorkQueue`、`ExecutionBackend` 和 Worker 循环。存储与执行器分别接入对应接口，UIG 只消费公开 SDK。Agent 开发入口见 AGENTS.md。
 
-除任务接口外，SDK 还提供两个只读视图：`getRoadmap()` 读取既有的 `/api/v1/aap/roadmap`（阶段号、状态、Git 基线与当前尝试），`getObservability()` 读取 `/api/v1/observability`（任务状态计数、路线图阶段、工作单/会话/基线关联与最新已知失败的类型）。两者都只读。观测视图仅返回状态、关联标识和失败类型。工作台仅用它们渲染一个精简状态区，导航到 `/rsi.html` 查看自迭代阶段。
+除任务接口外，SDK 还提供三个只读视图：`getRoadmap()` 读取既有的 `/api/v1/aap/roadmap`（阶段号、状态、Git 基线与当前尝试），`getObservability()` 读取 `/api/v1/observability`（任务状态计数、路线图阶段、工作单/会话/基线关联与最新已知失败的类型），`getRelease()` 读取 `/api/v1/version`（当前实际运行的已验证发行 SHA，无活动发行时为 `null`）。三者都只读。观测视图仅返回状态、关联标识和失败类型。工作台仅用它们渲染一个精简状态区，导航到 `/rsi.html` 查看自迭代阶段。
 
 ## 执行后端
 

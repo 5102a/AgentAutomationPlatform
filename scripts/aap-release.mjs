@@ -1,0 +1,516 @@
+#!/usr/bin/env node
+// 本机发布链：从已构建的干净提交打包、校验、切换与回滚。
+// 只操作本机受控目录，不访问远端，不覆盖已验证版本，不触碰数据库和用户数据。
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import {
+  cp, lstat, mkdir, open, readFile, readdir, rename, rm, symlink, writeFile,
+} from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+// Git 只读取实际提交和干净状态，外部 GIT_ 环境不得改变目标仓库。
+const gitEnv = Object.fromEntries(Object.entries(process.env)
+  .filter(([key]) => !/^GIT_/i.test(key)));
+
+const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const SHA = /^[a-f0-9]{40}$/;
+const DIGEST = /^[a-f0-9]{64}$/;
+const MANAGED_ROOTS = ['dist', 'migrations', 'packages'];
+const TOP_FILES = ['package.json', 'pnpm-lock.yaml'];
+// 只复制运行需要的内容；.env、数据目录、模型凭据一律不进入发行。
+const SOURCES = [
+  ['dist', 'dist'],
+  ['packages/core/dist', 'packages/core/dist'],
+  ['packages/core/package.json', 'packages/core/package.json'],
+  ['packages/sdk/dist', 'packages/sdk/dist'],
+  ['packages/sdk/package.json', 'packages/sdk/package.json'],
+  ['migrations', 'migrations'],
+  ['package.json', 'package.json'],
+  ['pnpm-lock.yaml', 'pnpm-lock.yaml'],
+];
+
+export function releasesRoot(root = ROOT) {
+  return join(root, '.local', 'releases');
+}
+
+function activePath(root) {
+  return join(releasesRoot(root), 'active.json');
+}
+
+function historyPath(root) {
+  return join(releasesRoot(root), 'history.jsonl');
+}
+
+async function exists(path) {
+  return lstat(path).then(() => true, () => false);
+}
+
+async function assertPlainTree(path) {
+  const info = await lstat(path);
+  if (info.isSymbolicLink()) throw new Error(`发行源包含链接（${path}）。`);
+  if (info.isFile()) return;
+  if (!info.isDirectory()) throw new Error(`发行源包含非普通文件（${path}）。`);
+  for (const item of await readdir(path, { withFileTypes: true })) {
+    await assertPlainTree(join(path, item.name));
+  }
+}
+
+// Windows 上 Git 必须经过已验证的无控制台 pythonw 启动器；Unix 直接 execFile。
+// 两条路径都只传参数数组，从不解析 shell 字符串。
+async function runGit(root, cwd, args) {
+  const git = process.env.AAP_RSI_GIT ?? '';
+  if (!isAbsolute(git)) throw new Error('AAP_RSI_GIT 须指向绝对 Git 路径。');
+  const deadline = 30000;
+  if (process.platform !== 'win32') {
+    const { stdout } = await exec(git, args, {
+      cwd, env: gitEnv, timeout: deadline, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
+    });
+    return stdout.trim();
+  }
+  const pythonw = process.env.AAP_RSI_PYTHONW ?? '';
+  if (!isAbsolute(pythonw)) throw new Error('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe。');
+  const launcher = join(root, 'scripts', 'windows.pyw');
+  const info = await lstat(launcher).catch(() => null);
+  if (!info || !info.isFile()) throw new Error('缺少已验证的 Windows 启动器 scripts/windows.pyw。');
+  const { stdout } = await exec(pythonw, [
+    launcher, 'exec-argv', String(deadline / 1000), cwd, git, ...args,
+  ], {
+    cwd, env: gitEnv, timeout: deadline + 15000, windowsHide: true, maxBuffer: 4 * 1024 * 1024,
+  });
+  return stdout.trim();
+}
+
+// 共享已安装依赖来自当前受控根，其锁必须与发行锁逐字节一致。
+// @aap 在发行内固定复制，这里只确认共享根存在实际安装包，不把它当作发行副本。
+async function assertSharedRoot(root, lockSha256) {
+  if (typeof lockSha256 !== 'string' || !DIGEST.test(lockSha256)) {
+    throw new Error('发行依赖锁摘要无效。');
+  }
+  const installed = join(root, 'node_modules');
+  const info = await lstat(installed).catch(() => null);
+  if (!info || !info.isDirectory() || info.isSymbolicLink()) {
+    throw new Error('缺少共享运行根已安装依赖 node_modules。');
+  }
+  const rootLock = await sha256File(join(root, 'pnpm-lock.yaml')).catch(() => null);
+  if (rootLock !== lockSha256) {
+    throw new Error('共享运行根的依赖锁与发行不一致。');
+  }
+  for (const pkg of ['core', 'sdk']) {
+    const target = join(installed, '@aap', pkg);
+    const stat = await lstat(target).catch(() => null);
+    if (!stat || !(stat.isDirectory() || stat.isSymbolicLink())) {
+      throw new Error(`共享运行根缺少已安装 @aap/${pkg}。`);
+    }
+    const raw = await readFile(join(target, 'package.json'), 'utf8').catch(() => null);
+    let meta;
+    try {
+      meta = raw === null ? null : JSON.parse(raw);
+    } catch {
+      throw new Error(`共享运行根的 @aap/${pkg} 包清单无效。`);
+    }
+    if (!meta || meta.name !== `@aap/${pkg}`) {
+      throw new Error(`共享运行根的 @aap/${pkg} 不是实际安装包。`);
+    }
+  }
+}
+
+async function sha256File(path) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(path)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+function safeRelative(value) {
+  if (typeof value !== 'string' || value.length === 0 || value.length > 1024) {
+    throw new Error('发行清单路径无效。');
+  }
+  if (value.includes('\\') || value.startsWith('/') || /^[A-Za-z]:/.test(value)) {
+    throw new Error('发行清单路径无效。');
+  }
+  const parts = value.split('/');
+  if (parts.some(part => part === '' || part === '.' || part === '..')) {
+    throw new Error('发行清单路径越界。');
+  }
+  return value;
+}
+
+async function walk(dir) {
+  const out = [];
+  for (const item of await readdir(dir, { withFileTypes: true })) {
+    const path = join(dir, item.name);
+    if (item.isSymbolicLink()) throw new Error(`发行包含链接（${item.name}）。`);
+    if (item.isDirectory()) out.push(...await walk(path));
+    else if (item.isFile()) out.push(path);
+    else throw new Error(`发行包含非普通文件（${item.name}）。`);
+  }
+  return out;
+}
+
+async function fileEntry(root, path) {
+  const info = await lstat(path);
+  if (!info.isFile() || info.isSymbolicLink()) throw new Error(`发行条目不是普通文件（${path}）。`);
+  return {
+    path: relative(root, path).split(sep).join('/'),
+    sha256: await sha256File(path),
+    bytes: info.size,
+  };
+}
+
+async function manifestFiles(root) {
+  const files = [];
+  for (const name of [...MANAGED_ROOTS, ...TOP_FILES]) {
+    const path = join(root, name);
+    const info = await lstat(path).catch(() => null);
+    if (!info) throw new Error(`缺少已构建产物：${name}`);
+    const paths = info.isDirectory() ? await walk(path) : [path];
+    for (const file of paths) files.push(await fileEntry(root, file));
+  }
+  return files.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+// 第三方依赖按同一锁复用根目录已安装副本；只有 @aap 编译产物被固定复制。
+// 这样回滚不会引用当前源码的 SDK/core，也不会复制凭据或数据目录。
+async function linkDependencies(root, staging) {
+  const installed = join(root, 'node_modules');
+  const info = await lstat(installed).catch(() => null);
+  if (!info || !info.isDirectory() || info.isSymbolicLink()) {
+    throw new Error('缺少共享运行根已安装依赖 node_modules。');
+  }
+  const target = join(staging, 'node_modules');
+  await mkdir(target, { recursive: true });
+  for (const item of await readdir(installed, { withFileTypes: true })) {
+    if (!item.isDirectory() && !item.isSymbolicLink()) continue;
+    if (item.name === '@aap' || item.name.startsWith('.')) continue;
+    const source = join(installed, item.name);
+    const link = join(target, item.name);
+    if (!await exists(source)) continue;
+    await symlink(source, link, process.platform === 'win32' ? 'junction' : 'dir');
+  }
+}
+
+async function writeFileAtomic(path, text) {
+  const temp = `${path}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(temp, text, 'utf8');
+  const handle = await open(temp, 'r+');
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await rename(temp, path);
+}
+
+async function appendHistory(root, entry) {
+  await mkdir(releasesRoot(root), { recursive: true });
+  const line = `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`;
+  const handle = await open(historyPath(root), 'a');
+  try {
+    await handle.writeFile(line, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** 从指定检出的已构建产物打包一个不可变发行目录。已存在的发行永不覆盖。 */
+export async function packRelease({ root = ROOT, sha, source = root } = {}) {
+  if (typeof sha !== 'string' || !SHA.test(sha)) {
+    throw new Error('发行需要 40 位小写 Git SHA。');
+  }
+  const checkout = resolve(source);
+  const checkoutInfo = await lstat(checkout).catch(() => null);
+  if (!checkoutInfo || !checkoutInfo.isDirectory() || checkoutInfo.isSymbolicLink()) {
+    throw new Error('发行源不是可打包的目录。');
+  }
+  // 打包的是提交本身：源检出的 HEAD 必须正好是该 SHA 且没有未提交变化。
+  const head = await runGit(root, checkout, ['rev-parse', 'HEAD']);
+  if (head !== sha) throw new Error(`发行 SHA 与源检出 HEAD 不符（${head}）。`);
+  const dirty = await runGit(root, checkout, ['status', '--porcelain', '--untracked-files=all']);
+  if (dirty) throw new Error('发行源检出不是干净状态。');
+  const releases = releasesRoot(root);
+  const target = join(releases, sha);
+  if (await exists(target)) throw new Error(`发行 ${sha} 已存在，不覆盖已验证版本。`);
+  await mkdir(releases, { recursive: true });
+  const staging = join(releases, `.staging-${sha}-${randomUUID()}`);
+  await mkdir(staging, { recursive: true });
+  try {
+    for (const [from, to] of SOURCES) {
+      const path = join(checkout, from);
+      if (!await exists(path)) throw new Error(`缺少已构建产物：${from}`);
+      // 先拒绝源中的链接，再以不跟随链接的方式复制。
+      await assertPlainTree(path);
+      await cp(path, join(staging, to), { recursive: true, dereference: false });
+    }
+    // 固定 core/sdk 运行时副本，回滚时不会静默引用当前源码包。
+    // 只取包清单和编译产物，不跟随工作区里可能存在的依赖链接。
+    await mkdir(join(staging, 'node_modules', '@aap'), { recursive: true });
+    for (const pkg of ['core', 'sdk']) {
+      const target = join(staging, 'node_modules', '@aap', pkg);
+      await mkdir(target, { recursive: true });
+      await cp(join(staging, 'packages', pkg, 'dist'), join(target, 'dist'), {
+        recursive: true, dereference: false,
+      });
+      await cp(join(staging, 'packages', pkg, 'package.json'), join(target, 'package.json'));
+    }
+    await linkDependencies(root, staging);
+    const files = await manifestFiles(staging);
+    const entry = {
+      main: 'dist/server/main.js',
+      ui: 'dist/uig/index.html',
+      migrations: 'migrations',
+      core: 'packages/core/dist/index.js',
+      sdk: 'packages/sdk/dist/index.js',
+    };
+    for (const key of [entry.main, entry.ui, entry.core, entry.sdk]) {
+      if (!files.some(file => file.path === key)) throw new Error(`构建产物缺少入口：${key}`);
+    }
+    const lock = files.find(file => file.path === 'pnpm-lock.yaml');
+    if (!lock) throw new Error('发行需要同一依赖锁 pnpm-lock.yaml。');
+    await assertSharedRoot(root, lock.sha256);
+    const manifest = {
+      version: 1,
+      sha,
+      createdAt: new Date().toISOString(),
+      node: '>=26.13.1 <27',
+      entry,
+      dependencyLock: { path: lock.path, sha256: lock.sha256 },
+      files,
+    };
+    await writeFileAtomic(join(staging, 'release.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    await rename(staging, target);
+    await appendHistory(root, { event: 'release.packed', sha });
+    return manifest;
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** 校验发行清单、相对路径、每文件 SHA-256 和固定 core/sdk 编译产物。 */
+export async function verifyRelease({ root = ROOT, sha } = {}) {
+  if (typeof sha !== 'string' || !SHA.test(sha)) throw new Error('发行 SHA 无效。');
+  const folder = join(releasesRoot(root), sha);
+  let raw;
+  try {
+    raw = await readFile(join(folder, 'release.json'), 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') throw new Error('发行清单不存在。');
+    throw error;
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(raw);
+  } catch {
+    throw new Error('发行清单不是有效 JSON。');
+  }
+  if (!manifest || manifest.version !== 1 || manifest.sha !== sha) {
+    throw new Error('发行清单与 SHA 不符。');
+  }
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+    throw new Error('发行清单缺少文件摘要。');
+  }
+  const declared = new Map();
+  for (const item of manifest.files) {
+    if (!item || typeof item !== 'object') throw new Error('发行清单文件项无效。');
+    const key = safeRelative(item.path);
+    if (declared.has(key)) throw new Error('发行清单包含重复文件。');
+    if (typeof item.sha256 !== 'string' || !DIGEST.test(item.sha256) ||
+        !Number.isSafeInteger(item.bytes) || item.bytes < 0) {
+      throw new Error(`发行清单文件摘要无效（${key}）。`);
+    }
+    const path = join(folder, ...key.split('/'));
+    const info = await lstat(path).catch(() => null);
+    if (!info || !info.isFile() || info.isSymbolicLink()) {
+      throw new Error(`发行文件缺失或不是普通文件（${key}）。`);
+    }
+    if (info.size !== item.bytes || await sha256File(path) !== item.sha256) {
+      throw new Error(`发行文件被篡改（${key}）。`);
+    }
+    declared.set(key, item);
+  }
+  const entry = manifest.entry;
+  if (!entry || typeof entry !== 'object') throw new Error('发行清单缺少入口。');
+  for (const name of ['main', 'ui', 'core', 'sdk']) {
+    const key = safeRelative(entry[name]);
+    if (!declared.has(key)) throw new Error(`发行入口不在清单内（${name}）。`);
+  }
+  const migrations = safeRelative(entry.migrations);
+  if (![...declared.keys()].some(key => key.startsWith(`${migrations}/`))) {
+    throw new Error('发行清单缺少数据库迁移。');
+  }
+  // 受控目录只允许清单内的普通文件，额外文件视为篡改。
+  const actual = await manifestFiles(folder);
+  if (actual.length !== declared.size) throw new Error('发行文件集合与清单不符。');
+  for (const item of actual) {
+    if (!declared.has(item.path)) throw new Error(`发行包含清单外文件（${item.path}）。`);
+  }
+  for (const item of await readdir(folder, { withFileTypes: true })) {
+    if (['release.json', 'node_modules', ...MANAGED_ROOTS].includes(item.name)) continue;
+    if (!TOP_FILES.includes(item.name) || !item.isFile()) {
+      throw new Error(`发行根目录包含清单外条目（${item.name}）。`);
+    }
+  }
+  for (const pkg of ['core', 'sdk']) {
+    const source = `packages/${pkg}`;
+    const target = join(folder, 'node_modules', '@aap', pkg);
+    const info = await lstat(target).catch(() => null);
+    if (!info || !info.isDirectory() || info.isSymbolicLink()) {
+      throw new Error(`发行缺少固定 ${pkg} 编译产物。`);
+    }
+    const expected = new Map([...declared]
+      .filter(([key]) => key.startsWith(`${source}/`))
+      .map(([key, item]) => [key.slice(source.length + 1), item]));
+    // 固定副本只包含包清单和 dist，清单外条目由 walk 拒绝。
+    const seen = new Set();
+    for (const file of await walk(target)) {
+      const key = relative(target, file).split(sep).join('/');
+      const item = expected.get(key);
+      if (!item) throw new Error(`${pkg} 编译产物包含清单外文件（${key}）。`);
+      if (await sha256File(file) !== item.sha256) {
+        throw new Error(`${pkg} 编译产物被篡改（${key}）。`);
+      }
+      seen.add(key);
+    }
+    if (seen.size !== expected.size) throw new Error(`${pkg} 编译产物与清单不符。`);
+  }
+  const lock = declared.get('pnpm-lock.yaml');
+  if (!lock || !manifest.dependencyLock ||
+      manifest.dependencyLock.path !== lock.path ||
+      manifest.dependencyLock.sha256 !== lock.sha256) {
+    throw new Error('发行依赖锁与清单不符。');
+  }
+  await assertSharedRoot(root, lock.sha256);
+  return { manifest, folder, files: declared };
+}
+
+/** 读取受控活动指针；仅文件不存在时返回 null，由启动器使用原默认构建。 */
+export async function readActive({ root = ROOT } = {}) {
+  let raw;
+  try {
+    raw = await readFile(activePath(root), 'utf8');
+  } catch (error) {
+    // 只有确实没有活动指针才允许默认启动；损坏或权限问题直接拒绝。
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  let pointer;
+  try {
+    pointer = JSON.parse(raw);
+  } catch {
+    throw new Error('活动发行指针不是有效 JSON。');
+  }
+  if (!pointer || pointer.version !== 1 || !SHA.test(pointer.sha ?? '')) {
+    throw new Error('活动发行指针格式无效。');
+  }
+  if (pointer.previousSha !== null && pointer.previousSha !== undefined &&
+      !SHA.test(pointer.previousSha)) {
+    throw new Error('活动发行前一版本无效。');
+  }
+  return pointer;
+}
+
+async function writeActive(root, pointer) {
+  await mkdir(releasesRoot(root), { recursive: true });
+  await writeFileAtomic(activePath(root), `${JSON.stringify(pointer, null, 2)}\n`);
+}
+
+/** 校验后切换活动指针；旧发行和审计记录保留。 */
+export async function activateRelease({ root = ROOT, sha } = {}) {
+  await verifyRelease({ root, sha });
+  const current = await readActive({ root });
+  if (current?.sha === sha) return current;
+  const pointer = {
+    version: 1,
+    sha,
+    previousSha: current?.sha ?? null,
+    activatedAt: new Date().toISOString(),
+  };
+  await writeActive(root, pointer);
+  await appendHistory(root, { event: 'release.activated', sha, previousSha: pointer.previousSha });
+  return pointer;
+}
+
+/** 回滚到前一已验证发行，仍只移动本机受控指针。 */
+export async function rollbackRelease({ root = ROOT } = {}) {
+  const current = await readActive({ root });
+  if (!current) throw new Error('没有活动发行，无法回滚。');
+  if (!current.previousSha) throw new Error('没有可回滚的前一发行。');
+  await verifyRelease({ root, sha: current.previousSha });
+  const pointer = {
+    version: 1,
+    sha: current.previousSha,
+    previousSha: current.sha,
+    activatedAt: new Date().toISOString(),
+  };
+  await writeActive(root, pointer);
+  await appendHistory(root, { event: 'release.rolledback', sha: pointer.sha, from: current.sha });
+  return pointer;
+}
+
+async function listReleases(root) {
+  const entries = await readdir(releasesRoot(root), { withFileTypes: true }).catch(() => []);
+  const releases = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !SHA.test(entry.name)) continue;
+    const verified = await verifyRelease({ root, sha: entry.name })
+      .then(() => true, () => false);
+    releases.push({ sha: entry.name, verified });
+  }
+  return releases.sort((a, b) => a.sha.localeCompare(b.sha));
+}
+
+export async function releaseStatus({ root = ROOT } = {}) {
+  const active = await readActive({ root });
+  return { active, previous: active?.previousSha ?? null, releases: await listReleases(root) };
+}
+
+function usage() {
+  return [
+    '用法：node scripts/aap-release.mjs <命令>',
+    '  pack --sha <40位SHA> [--source <检出>]  从该检出的已构建产物打包不可变发行（默认当前）',
+    '  verify [--sha <SHA>]   校验发行清单与每文件 SHA-256',
+    '  activate --sha <SHA>   校验后切换活动发行',
+    '  rollback               回滚到前一已验证发行',
+    '  status                 显示活动版本、前一版本和发行列表',
+  ].join('\n');
+}
+
+async function main() {
+  const [command, ...rest] = process.argv.slice(2);
+  const flag = name => {
+    const index = rest.indexOf(name);
+    return index >= 0 ? rest[index + 1] : undefined;
+  };
+  const sha = flag('--sha');
+  if (command === 'pack') {
+    const source = flag('--source');
+    const manifest = await packRelease({ sha, ...(source ? { source } : {}) });
+    console.log(JSON.stringify({ packed: manifest.sha, files: manifest.files.length }));
+  } else if (command === 'verify') {
+    const target = sha ?? (await readActive())?.sha;
+    if (!target) throw new Error('没有活动发行，请提供 --sha。');
+    const result = await verifyRelease({ sha: target });
+    console.log(JSON.stringify({ verified: result.manifest.sha, files: result.files.size }));
+  } else if (command === 'activate') {
+    if (!sha) throw new Error('activate 需要 --sha。');
+    console.log(JSON.stringify(await activateRelease({ sha })));
+  } else if (command === 'rollback') {
+    console.log(JSON.stringify(await rollbackRelease()));
+  } else if (command === 'status') {
+    console.log(JSON.stringify(await releaseStatus(), null, 2));
+  } else {
+    console.log(usage());
+    if (command && command !== 'help' && command !== '--help') process.exitCode = 1;
+  }
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  main().catch(error => {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  });
+}

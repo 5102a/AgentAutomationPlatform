@@ -1,12 +1,14 @@
 """Project-local Windows launcher. Double-click to start."""
+import json
 import msvcrt
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 import traceback
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
 # Internal argv executor used by the RSI Runner. It runs before any launcher file,
@@ -105,14 +107,81 @@ NODE = str(NODE) if NODE.is_file() else shutil.which("node.exe", path=ENV["PATH"
 PG = LOCAL / "pgsql" / "bin"
 PGDATA = LOCAL / "postgres"
 MAIN = ROOT / "dist" / "server" / "main.js"
+RELEASES = LOCAL / "releases"
+ACTIVE = RELEASES / "active.json"
+SHA40 = re.compile(r"^[a-f0-9]{40}$")
+
+
+def release_file(folder, name):
+    if not isinstance(name, str) or not name:
+        raise RuntimeError("Release manifest path is invalid")
+    if "\\" in name or name.startswith("/") or re.match(r"^[A-Za-z]:", name):
+        raise RuntimeError("Release manifest path is invalid")
+    parts = PurePosixPath(name).parts
+    if not parts or any(part in ("", ".", "..") for part in parts):
+        raise RuntimeError("Release manifest path escapes its root")
+    path = folder.joinpath(*parts)
+    try:
+        path.resolve().relative_to(folder.resolve())
+    except ValueError:
+        raise RuntimeError("Release manifest path escapes its root") from None
+    if path.is_symlink() or not path.is_file():
+        raise RuntimeError(f"Release file is missing or not a plain file: {name}")
+    return path
+
+
+def active_release(log):
+    """Verify and return the active release, or None to keep the default build."""
+    try:
+        pointer = json.loads(ACTIVE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception:
+        raise RuntimeError("Active release pointer is not valid JSON") from None
+    if not isinstance(pointer, dict) or type(pointer.get("version")) is not int \
+            or pointer.get("version") != 1:
+        raise RuntimeError("Active release pointer has an unknown version")
+    sha = pointer.get("sha")
+    if not isinstance(sha, str) or not SHA40.match(sha):
+        raise RuntimeError("Active release SHA is invalid")
+    previous = pointer.get("previousSha")
+    if previous is not None and (not isinstance(previous, str) or not SHA40.match(previous)):
+        raise RuntimeError("Active release previous SHA is invalid")
+    # The root Node CLI owns release verification, including runtime
+    # node_modules/@aap/core, node_modules/@aap/sdk and the shared lock. Run it
+    # before any release code so a bad release never starts.
+    if not NODE:
+        raise RuntimeError("Node.js 26 LTS is required")
+    verifier = ROOT / "scripts" / "aap-release.mjs"
+    if not verifier.is_file():
+        raise RuntimeError("Release verifier is missing")
+    verified = run([NODE, verifier, "verify", "--sha", sha], log)
+    if verified.returncode != 0:
+        raise RuntimeError(f"Active release failed verification: {sha}")
+    folder = RELEASES / sha
+    try:
+        manifest = json.loads((folder / "release.json").read_text(encoding="utf-8"))
+    except Exception:
+        raise RuntimeError("Active release manifest is missing or unreadable") from None
+    if not isinstance(manifest, dict) or type(manifest.get("version")) is not int \
+            or manifest.get("version") != 1 or manifest.get("sha") != sha:
+        raise RuntimeError("Active release manifest does not match its SHA")
+    entry = manifest.get("entry")
+    if not isinstance(entry, dict):
+        raise RuntimeError("Active release manifest has no entry points")
+    main = release_file(folder, entry.get("main"))
+    ui = release_file(folder, entry.get("ui"))
+    return {"sha": sha, "folder": folder, "manifest": manifest, "main": main, "ui": ui}
+
 
 def run(args, log, **kwargs):
     return subprocess.run(args, cwd=ROOT, env=ENV, stdin=subprocess.DEVNULL,
                           stdout=log, stderr=subprocess.STDOUT,
                           creationflags=subprocess.CREATE_NO_WINDOW, **kwargs)
 
-def start(args, log, *, managed=False):
-    return subprocess.Popen(args, cwd=ROOT, env=ENV | ({"AAP_MANAGED": "1"} if managed else {}),
+def start(args, log, *, managed=False, cwd=ROOT, extra_env=None):
+    env = ENV | (extra_env or {}) | ({"AAP_MANAGED": "1"} if managed else {})
+    return subprocess.Popen(args, cwd=cwd, env=env,
                             stdin=subprocess.PIPE if managed else subprocess.DEVNULL,
                             stdout=log, stderr=subprocess.STDOUT,
                             creationflags=subprocess.CREATE_NO_WINDOW)
@@ -120,11 +189,31 @@ def start(args, log, *, managed=False):
 def node(*args):
     if not NODE:
         raise RuntimeError("Node.js 26 LTS is required")
-    return [NODE, "--env-file=.env", *map(str, args)]
+    # Always load the project configuration from an absolute path so children
+    # started in another working directory keep the same runtime settings.
+    return [NODE, f"--env-file={ROOT / '.env'}", *map(str, args)]
+
+def env_settings():
+    settings = {}
+    try:
+        lines = (ROOT / ".env").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError:
+        return settings
+    for line in lines:
+        if line and not line.startswith("#") and "=" in line:
+            key, value = line.split("=", 1)
+            settings[key.strip()] = value.strip().strip('"').strip("'")
+    return settings
+
+def absolute_setting(name, settings):
+    """Keep a configured path absolute when the child runs in another cwd."""
+    value = os.environ.get(name) or settings.get(name)
+    if not value:
+        return None
+    path = Path(value)
+    return str(path if path.is_absolute() else ROOT / path)
 
 def serve(log):
-    if not MAIN.is_file():
-        raise RuntimeError("Run build before starting the workbench")
     with (LOCAL / "launcher.lock").open("a+b") as lock:
         lock.seek(0)
         try:
@@ -133,14 +222,26 @@ def serve(log):
             print("Workbench is already running", file=log, flush=True)
             return
         STOP.unlink(missing_ok=True)
+        # A normal start consumes the verified active release pointer first, so a
+        # valid release can start without a default dist build. The root Node
+        # CLI verifies the full release before any release code runs.
+        release = active_release(log)
+        if release:
+            main = release["main"]
+            ENV["AAP_RELEASE_SHA"] = release["sha"]
+            ENV["AAP_RELEASE_ROOT"] = str(release["folder"])
+            print(f"Starting release {release['sha']}", file=log, flush=True)
+        else:
+            main = MAIN
+            if not main.is_file():
+                raise RuntimeError("Run build before starting the workbench")
         core = []
         database = None
         logs = []
         try:
+            settings = env_settings()
             if (PGDATA / "PG_VERSION").is_file() and (PG / "postgres.exe").is_file():
-                settings = dict(line.split("=", 1) for line in (ROOT / ".env").read_text(encoding="utf-8").splitlines()
-                                if line and not line.startswith("#") and "=" in line)
-                address = urlsplit(settings["AAP_DATABASE_URL"].strip().strip('"'))
+                address = urlsplit(settings["AAP_DATABASE_URL"])
                 if address.hostname != "127.0.0.1" or not address.port:
                     raise RuntimeError("The portable PostgreSQL instance requires an explicit loopback port")
                 running = run([PG / "pg_ctl.exe", "status", "-D", PGDATA], log).returncode == 0
@@ -157,13 +258,26 @@ def serve(log):
                     time.sleep(0.2)
                 else:
                     raise RuntimeError("PostgreSQL did not become ready")
-            run(node(MAIN, "migrate"), log, check=True, timeout=30)
-            settings = (ROOT / ".env").read_text(encoding="utf-8").splitlines()
-            roles = ("api", "worker", "rsi") if "AAP_RSI_ENABLED=1" in settings else ("api", "worker")
+            run(node(main, "migrate"), log, check=True, timeout=30)
+            roles = ("api", "worker", "rsi") if settings.get("AAP_RSI_ENABLED") == "1" else ("api", "worker")
             for role in roles:
                 logs.append((LOCAL / f"{role}.log").open("ab"))
-                core.append(start(node(MAIN, role), logs[-1], managed=True))
-            print("Workbench services started", file=log, flush=True)
+                if role == "api" and release:
+                    # The release API must resolve its own dist/uig, while worker
+                    # and RSI keep the repository cwd for media scripts and Git.
+                    api_env = {"AAP_UI_DIR": str(release["ui"].parent)}
+                    for name in ("AAP_DATA_DIR", "AAP_ACP_RUN_ROOT"):
+                        value = absolute_setting(name, settings)
+                        if value:
+                            api_env[name] = value
+                    core.append(start(node(main, role), logs[-1], managed=True,
+                                      cwd=release["folder"], extra_env=api_env))
+                else:
+                    core.append(start(node(main, role), logs[-1], managed=True))
+            if not release:
+                print("Workbench services started", file=log, flush=True)
+            else:
+                print(f"Workbench services started on release {release['sha']}", file=log, flush=True)
             while not STOP.exists():
                 if any(child.poll() is not None for child in core):
                     raise RuntimeError("Workbench process exited. See api.log and worker.log.")

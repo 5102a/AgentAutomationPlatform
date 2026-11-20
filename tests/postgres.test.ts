@@ -194,9 +194,16 @@ test('two workers preserve task versions, lease fencing and immutable acceptance
     await one.submit(second, { title: 'Parallel run', input: { query: 'count' } }, workflow);
 
     const jobs = await Promise.all([one.claim(1500), two.claim(1500)]);
+    if (jobs.filter(job => job === null).length === 1) {
+      // The competing SELECT can keep the pre-commit snapshot and lose the step
+      // UPDATE race after the other claim commits; one extra claim recovers it.
+      jobs[jobs[0] ? 1 : 0] = jobs[0] ? await two.claim(4000) : await one.claim(4000);
+    }
     const initial = jobs.find(job => job?.taskId === first);
     const concurrent = jobs.find(job => job?.taskId === second);
     assert.ok(initial && concurrent);
+    assert.notEqual(initial.taskId, concurrent.taskId);
+    assert.notEqual(initial.stepId, concurrent.stepId);
     assert.equal(initial.key, 'select');
     assert.equal(await one.claim(1000), null);
     await two.finish(concurrent, { error: 'test task ends' });

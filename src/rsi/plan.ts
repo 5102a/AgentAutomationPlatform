@@ -12,6 +12,12 @@ export const stages = [
 ] as const;
 export type StageId = typeof stages[number]['id'];
 
+// 第八阶段是当前八阶段路线图的终点。通过后不再派发新阶段，也不新增阶段。
+export const ROADMAP_FINAL_PHASE = 8;
+export function roadmapComplete(phaseNo: number) {
+  return phaseNo >= ROADMAP_FINAL_PHASE;
+}
+
 const tasks = 'src/postgres/tasks.ts';
 const http = 'src/server/http.ts';
 const method = `  async eventCursor(id: string): Promise<number> {

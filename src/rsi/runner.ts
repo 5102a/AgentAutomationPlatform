@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapPhase08Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapPhase08Brief, aapRoadmapBrief, edits, expectedChanges, canonical, roadmapComplete, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
 import { PgLedger } from '../postgres/ledger.ts';
 import { createLedgerExecutor } from './ledger-executor.ts';
@@ -388,6 +388,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     const row = (await readRsi(pool)).at(-1);
     const def = row ? aapPhase(row.stage) : undefined;
     const following = row ? nextAapPhase(row.stage) : undefined;
+    // 第八阶段已通过就停止派发，接入新路线图前不再开工单。
+    if (row && def && roadmapComplete(def.phaseNo) && row.state === 'approved') return;
     if (row && following && (row.state === 'approved' || row.state === 'blocked')) {
       // The old work order may be approved, or blocked as a fallback candidate; the roadmap decides.
       await seedPhase(row, following);

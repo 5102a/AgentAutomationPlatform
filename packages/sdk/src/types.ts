@@ -68,6 +68,12 @@ export interface Workbench {
   tasks: TaskSummary[];
 }
 
+// 只读发行回执。release 为 null 表示当前服务使用默认构建、没有活动发行。
+// SDK 只用它核对实际运行版本，不提供切换或回滚写入入口。
+export interface ReleaseInfo {
+  release: string | null;
+}
+
 export type PhaseStatus = 'pending' | 'running' | 'failed' | 'passed';
 export type RoadmapAttemptStatus = 'running' | 'failed' | 'passed';
 

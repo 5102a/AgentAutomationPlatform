@@ -43,7 +43,7 @@ try {
     if (mode === 'api') {
       const port = Number(process.env.AAP_PORT ?? 8786);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
-      const app = await createApi(tasks, source, { port, artifactDir, uiDir: resolve('dist/uig') });
+      const app = await createApi(tasks, source, { port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig') });
       await app.listen({ host: '127.0.0.1', port });
       if (!stop.signal.aborted) {
         await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));

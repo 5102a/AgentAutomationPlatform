@@ -83,6 +83,8 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
     }
 
     // The HTTP route serves the same snapshot through the SDK client, read-only.
+    const previousRelease = process.env.AAP_RELEASE_SHA;
+    process.env.AAP_RELEASE_SHA = 'a'.repeat(40);
     const app = await createApi(tasks, null, { port: 8786, artifactDir: uiDir, uiDir });
     try {
       const reply = await app.inject({ method: 'GET', url: '/api/v1/observability',
@@ -95,11 +97,22 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
       assert.equal(body.tasks.total, 2);
       assert.equal(body.latestFailure.kind, 'step.failed');
       assert.ok(!reply.body.includes('secret'));
+      // 版本回执只读，并与启动器注入的已验证发行 SHA 一致。
+      const version = await app.inject({ method: 'GET', url: '/api/v1/version',
+        headers: { host: '127.0.0.1:8786' } });
+      assert.equal(version.statusCode, 200);
+      assert.deepEqual(JSON.parse(version.body), { release: 'a'.repeat(40) });
+      assert.equal(version.headers['cache-control'], 'no-store');
       // No write route was added for observability.
       const write = await app.inject({ method: 'POST', url: '/api/v1/observability',
         headers: { host: '127.0.0.1:8786' }, payload: {} });
       assert.ok(write.statusCode >= 400);
+      const releaseWrite = await app.inject({ method: 'POST', url: '/api/v1/version',
+        headers: { host: '127.0.0.1:8786' }, payload: {} });
+      assert.ok(releaseWrite.statusCode >= 400);
     } finally {
+      if (previousRelease === undefined) delete process.env.AAP_RELEASE_SHA;
+      else process.env.AAP_RELEASE_SHA = previousRelease;
       await app.close();
     }
   } finally {

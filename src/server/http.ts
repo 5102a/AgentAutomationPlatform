@@ -26,6 +26,9 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
 }) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
+  // 发行启动器注入已验证的发行 SHA；未设活动发行时保持为空，不伪造版本。
+  const releaseSha = typeof process.env.AAP_RELEASE_SHA === 'string' &&
+    /^[a-f0-9]{40}$/.test(process.env.AAP_RELEASE_SHA) ? process.env.AAP_RELEASE_SHA : null;
   const workflow = mvWorkflow();
   const summary = jsonlWorkflow();
   // The ACP workflow is only registered when a confirmed source is configured.
@@ -76,8 +79,11 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   app.get(`${prefix}/health`, async () => {
     const ready = await tasks.pool.query('SELECT 1 FROM schema_migrations WHERE version=2');
     if (!ready.rowCount) throw new Error('数据库需要先迁移。');
-    return { ok: true };
+    return { ok: true, release: releaseSha };
   });
+  // 只读版本回执：启动器用它确认实际运行的发行 SHA，与数据库身份无关。
+  app.get(`${prefix}/version`, async (_, reply) =>
+    reply.header('cache-control', 'no-store').send({ release: releaseSha }));
   app.get(`${prefix}/workbench`, async (_, reply) => reply.header('cache-control', 'no-store').send({
     workflow: workflow.key,
     source: source

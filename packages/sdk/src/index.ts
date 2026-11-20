@@ -1,5 +1,5 @@
 import type {
-  CreateTask, Observability, ReplanTask, RoadmapSnapshot, TaskDecision, TaskDetail, TaskStatus,
+  CreateTask, Observability, ReleaseInfo, ReplanTask, RoadmapSnapshot, TaskDecision, TaskDetail, TaskStatus,
   TaskSummary, Workbench, WorkflowInfo,
 } from './types.ts';
 
@@ -49,6 +49,7 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
     // Read-only programmatic views over the existing roadmap and Trace state.
     getRoadmap: (signal?: AbortSignal) => request<RoadmapSnapshot>('/aap/roadmap', { signal }),
     getObservability: (signal?: AbortSignal) => request<Observability>('/observability', { signal }),
+    getRelease: (signal?: AbortSignal) => request<ReleaseInfo>('/version', { signal }),
     createTask: (input: CreateTask, idempotencyKey: string) => post<{ id: string }>('/tasks', input, idempotencyKey),
     getTask: (id: string, signal?: AbortSignal) => request<TaskDetail>(taskPath(id), { signal }),
     replanTask: (id: string, input: ReplanTask) => post<{ version: number }>(taskPath(id) + '/replan', input),
