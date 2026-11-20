@@ -84,19 +84,30 @@ async function runGit(root, cwd, args) {
   return stdout.trim();
 }
 
-// 共享已安装依赖来自当前受控根，其锁必须与发行锁逐字节一致。
+// 共享已安装依赖来自当前受控根，其锁的依赖内容必须与发行锁相同。
+// 发行清单依旧按原始字节和 SHA-256 校验每个文件；这里读取两份锁文本时
+// 把 CRLF 规范为 LF，只消除 Git 行尾差异，其它内容差异仍然拒绝。
 // @aap 在发行内固定复制，这里只确认共享根存在实际安装包，不把它当作发行副本。
-async function assertSharedRoot(root, lockSha256) {
-  if (typeof lockSha256 !== 'string' || !DIGEST.test(lockSha256)) {
-    throw new Error('发行依赖锁摘要无效。');
+async function normalizedLockText(path) {
+  const raw = await readFile(path, 'utf8').catch(error => {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  });
+  return raw === null ? null : raw.replace(/\r\n/g, '\n');
+}
+
+async function assertSharedRoot(root, releaseLock) {
+  if (typeof releaseLock !== 'string' || releaseLock.length === 0) {
+    throw new Error('发行依赖锁路径无效。');
   }
   const installed = join(root, 'node_modules');
   const info = await lstat(installed).catch(() => null);
   if (!info || !info.isDirectory() || info.isSymbolicLink()) {
     throw new Error('缺少共享运行根已安装依赖 node_modules。');
   }
-  const rootLock = await sha256File(join(root, 'pnpm-lock.yaml')).catch(() => null);
-  if (rootLock !== lockSha256) {
+  const expected = await normalizedLockText(releaseLock);
+  const rootLock = await normalizedLockText(join(root, 'pnpm-lock.yaml')).catch(() => null);
+  if (expected === null || rootLock !== expected) {
     throw new Error('共享运行根的依赖锁与发行不一致。');
   }
   for (const pkg of ['core', 'sdk']) {
@@ -270,7 +281,7 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
     }
     const lock = files.find(file => file.path === 'pnpm-lock.yaml');
     if (!lock) throw new Error('发行需要同一依赖锁 pnpm-lock.yaml。');
-    await assertSharedRoot(root, lock.sha256);
+    await assertSharedRoot(root, join(staging, ...lock.path.split('/')));
     const manifest = {
       version: 1,
       sha,
@@ -383,7 +394,7 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
       manifest.dependencyLock.sha256 !== lock.sha256) {
     throw new Error('发行依赖锁与清单不符。');
   }
-  await assertSharedRoot(root, lock.sha256);
+  await assertSharedRoot(root, join(folder, ...lock.path.split('/')));
   return { manifest, folder, files: declared };
 }
 
