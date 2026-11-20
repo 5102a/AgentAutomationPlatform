@@ -1,0 +1,161 @@
+import { execFile } from 'node:child_process';
+import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve } from 'node:path';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import type { Pool } from 'pg';
+import { edits, expectedChanges, stages, syntax, type StageId } from './plan.ts';
+import { readRsi, type RsiRow } from './store.ts';
+
+const exec = promisify(execFile);
+const model = 'deepseek-v4.1-flash';
+const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+  !/^(AAP_|PG|DATABASE_URL|GIT_|NODE_OPTIONS)/i.test(key)));
+const shaPattern = /^[a-f0-9]{40}$/;
+
+async function command(path: string, args: string[], cwd: string, env = safeEnv, timeout = 30000) {
+  if (!isAbsolute(path)) throw new Error('要求配置绝对执行路径');
+  const { stdout } = await exec(path, args, { cwd, env, timeout, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
+  return stdout.trim();
+}
+
+type Thread = { threadId: string; title: string; status: string; model: string; providerInstanceId: string; link?: string };
+
+export async function runRsi(pool: Pool, signal: AbortSignal) {
+  const root = await realpath(process.cwd());
+  const rsiRoot = join(root, '.local', 'rsi');
+  await mkdir(rsiRoot, { recursive: true });
+  const hooks = join(rsiRoot, 'empty-hooks');
+  await mkdir(hooks, { recursive: true });
+  const gitPath = process.env.AAP_RSI_GIT ?? '';
+  const t3Path = process.env.AAP_RSI_T3_EXE ?? '';
+  const t3Cli = process.env.AAP_RSI_T3_CLI ?? '';
+  const provider = process.env.AAP_RSI_T3_PROVIDER ?? '';
+  const testDb = process.env.AAP_TEST_DATABASE_URL;
+  const t3Env = { ...safeEnv, T3CODE_HOME: process.env.AAP_RSI_T3_HOME,
+    ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1' };
+  if (!isAbsolute(t3Cli) || !provider || !testDb || testDb === process.env.AAP_DATABASE_URL ||
+      new URL(testDb).pathname === new URL(process.env.AAP_DATABASE_URL!).pathname) {
+    throw new Error('RSI 需要 T3 Code 配置和独立测试数据库');
+  }
+  const git = (args: string[], cwd = root) => command(gitPath, ['-c', `core.hooksPath=${hooks}`, '-c', 'commit.gpgsign=false', ...args], cwd);
+  const t3 = (args: string[], cwd: string) => command(t3Path, [t3Cli, ...args], cwd, t3Env);
+  const checkout = (stage: StageId) => join(rsiRoot, stage);
+  const threads = async (project: string, cwd: string) =>
+    JSON.parse(await t3(['thread', 'list', '--json', '--project', project], cwd)) as Thread[];
+  const block = (row: RsiRow, reason: string) => pool.query(
+    "UPDATE rsi_stages SET state='blocked', evidence=$2, updated_at=now() WHERE stage=$1",
+    [row.stage, { reason, model }]);
+
+  async function seed(previous: RsiRow | undefined) {
+    const next = stages[previous ? stages.findIndex(x => x.id === previous.stage) + 1 : 0];
+    if (!next || (previous && previous.state !== 'approved')) return;
+    const trace = previous?.trace ?? (await pool.query<RsiRow['trace']>(`
+      SELECT t.id AS "taskId", t.version, t.event_seq AS cursor,
+             ARRAY(SELECT kind FROM task_events e WHERE e.task_id=t.id AND e.version=t.version ORDER BY e.seq DESC LIMIT 24) AS events
+      FROM tasks t WHERE status IN ('review','delivered') AND EXISTS (
+        SELECT 1 FROM task_events e WHERE e.task_id=t.id AND e.version=t.version AND e.kind='task.review'
+      ) ORDER BY t.updated_at DESC LIMIT 1
+    `)).rows[0];
+    if (!trace) return;
+    const base = previous?.candidate_sha ?? await git(['rev-parse', 'HEAD']);
+    if (!shaPattern.test(base)) throw new Error('无效的阶段基线');
+    await pool.query('INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [next.id,base,trace]);
+  }
+
+  async function tick() {
+    const row = (await readRsi(pool)).at(-1);
+    if (!row || row.state === 'approved') return seed(row);
+    if (['review','rejected','blocked'].includes(row.state)) return;
+    const cwd = checkout(row.stage);
+    const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
+    if (row.state === 'queued') {
+      const exists = await realpath(cwd).catch(() => null);
+      if (!exists) await git(['worktree','add','--detach',cwd,row.base_sha]);
+      if (relative(rsiRoot, await realpath(cwd)) !== row.stage ||
+          await git(['rev-parse','HEAD'],cwd) !== row.base_sha ||
+          await git(['status','--porcelain','--untracked-files=all'],cwd)) {
+        throw new Error('工作树并非干净的阶段基线');
+      }
+      await mkdir(join(cwd,'.claude'),{recursive:true});
+      await writeFile(join(cwd,'.claude','settings.local.json'), JSON.stringify({
+        disableAllHooks:true, enableAllProjectMcpServers:false,
+        permissions:{ allow:['Read','Edit','Write'], deny:['Bash','PowerShell','Agent','WebFetch','WebSearch','Skill','Glob','Grep','NotebookEdit','mcp__t3-code__*','mcp__t3-code-direct__*'] },
+      }));
+      const registered = await t3(['project','add','--title',title,cwd],cwd);
+      const project = /(?:Added|Existing) project ([0-9a-f-]{36})/i.exec(registered)?.[1]
+        ?? /\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i.exec(registered)?.[1];
+      if (!project) throw new Error('没有收到 T3 项目标识');
+      const instructions = edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
+      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，按给定的受限补丁替换原文，保留其余内容。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(row.trace)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
+      await pool.query("UPDATE rsi_stages SET state='dispatching', project_id=$2, updated_at=now() WHERE stage=$1", [row.stage,project]);
+      const launch = JSON.parse(await t3(['thread','start','--json','--title',title,'--provider',provider,'--model',model,'--option','effort=high',project,prompt],cwd));
+      if (typeof launch.threadId !== 'string') throw new Error('未收到 T3 会话标识');
+      await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage,launch.threadId]);
+    } else if (row.state === 'dispatching' || row.state === 'running') {
+      const list = await threads(row.project_id!,cwd);
+      const matches = list.filter(t => row.thread_id ? t.threadId === row.thread_id : t.title === title);
+      if (matches.length !== 1) return block(row,'未能唯一确认派单回执，保留现场以供核对。');
+      const thread = matches[0];
+      if (thread.model !== model || thread.providerInstanceId !== provider) return block(row,'T3 模型或执行入口不符');
+      if (thread.status === 'completed') {
+        await pool.query("UPDATE rsi_stages SET state='evaluating',thread_id=$2,evidence=$3,updated_at=now() WHERE stage=$1", [row.stage,thread.threadId,{model,link:thread.link}]);
+      } else if (['running','pending','queued','starting'].includes(thread.status) && Date.now() - row.updated_at.getTime() < 20 * 60_000) {
+        if (row.state === 'dispatching') await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2 WHERE stage=$1", [row.stage,thread.threadId]);
+      } else {
+        await block(row,`T3 会话需要处理（${thread.status}），当前阶段暂停`);
+      }
+    } else {
+      const files = [...new Set(edits(row.stage).map(edit => edit.file))];
+      const expected = expectedChanges(row.stage, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
+      const names = (await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').sort();
+      if (JSON.stringify(names) !== JSON.stringify([...files].sort()) ||
+          await git(['ls-files','--others','--exclude-standard'],cwd) ||
+          relative(cwd,await realpath(cwd))) throw new Error('候选改动超出范围');
+      for (const file of files) {
+        const path = join(cwd,file);
+        if (relative(cwd,await realpath(path)).replaceAll('\\','/') !== file || syntax(await readFile(path,'utf8')) !== syntax(expected[file])) {
+          throw new Error(`候选未通过受限补丁检查（${file}）`);
+        }
+      }
+      // Test in a separate clean checkout with the verified patch materialized in canonical form.
+      const evaluation = join(rsiRoot,`${row.stage}-verified`);
+      await git(['worktree','add','--detach',evaluation,row.base_sha]);
+      for (const file of files) await writeFile(join(evaluation,file), expected[file] + '\n');
+      await symlink(join(root,'node_modules'),join(evaluation,'node_modules'),'junction');
+      const env = { ...safeEnv, AAP_TEST_DATABASE_URL:testDb };
+      await command(process.execPath,[join(root,'node_modules/typescript/lib/tsc.js'),'-p','tsconfig.json'],evaluation,env,120000);
+      const result = await command(process.execPath,['--test','tests/core.test.ts','tests/postgres.test.ts'],evaluation,env,120000);
+      const benchmark = await command(process.execPath,[join(root,'scripts/rsi-eval.mjs'),evaluation,row.stage,row.trace.taskId,row.trace.cursor.toString()],root,env,30000);
+      await git(['add','--',...files],evaluation);
+      await git(['-c','user.name=AAP RSI','-c','user.email=aap-rsi@localhost','commit','-m',title],evaluation);
+      const candidate = await git(['rev-parse','HEAD'],evaluation);
+      const diff = await git(['diff',row.base_sha,candidate,'--']);
+      await pool.query("UPDATE rsi_stages SET state='review', candidate_sha=$2, evidence=$3, updated_at=now() WHERE stage=$1", [row.stage,candidate,{...row.evidence, checks:JSON.parse(benchmark.split('\n').find(line => line.startsWith('RSI_RESULT '))!.slice(11)), tests:result.split('\n').filter(line => /pass|fail|skip/.test(line)).slice(-8),diff}]);
+    }
+  }
+
+  const owner = await pool.connect();
+  try {
+    const {rows:[lock]} = await owner.query('SELECT pg_try_advisory_lock(92614002) AS locked');
+    if (!lock.locked) throw new Error('已有自迭代 Worker');
+    owner.on('error', () => process.exit(1));
+    while (!signal.aborted) {
+      try {
+        await tick();
+      } catch (error) {
+        const stage = (await readRsi(pool)).at(-1);
+        if (stage && ['queued','running','evaluating'].includes(stage.state)) {
+          // Exec errors may include environment, paths and full prompts.
+          const reason = error instanceof Error && !('cmd' in error) ? error.message : '外部命令失败，阶段已暂停，请检查隔离工作树和 T3 会话。';
+          await block(stage,reason);
+        }
+        console.error('RSI tick failed', error instanceof Error ? error.name : 'unknown');
+      }
+      await sleep(2500, undefined, { signal }).catch(() => {});
+    }
+  } finally {
+    await owner.query('SELECT pg_advisory_unlock(92614002)').catch(() => {});
+    owner.release();
+  }
+}

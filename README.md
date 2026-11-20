@@ -66,3 +66,9 @@ pythonw.exe scripts/windows.pyw browser-test
 ```
 
 首版是单用户、单机试点。数据库之外的动作仅包含只读母片和本地渲染。T3 Code 已用于隔离自改进的首轮候选。持续接单的 T3 执行适配、AsterGate、ACP 付费和发布账本，以及自动晋级流程属于后续阶段。
+
+## 受控自迭代
+
+开启 `AAP_RSI_ENABLED=1` 后，服务从已到达送审阶段的任务 Trace 中读取事件类型和游标，按维护计划派给 T3 Code 中的 DeepSeek V4.1 Flash。用独立工作树和独立测试库评测，工作台的「自迭代阶段」展示候选差异。只有确认当前候选 SHA 后，下一阶段才以该提交为基线。批准记录在数据库中，现有服务部署独立管理。当前计划是重连仅查询游标、积压连续分页。
+
+首次运行需配置 `AAP_RSI_GIT`、`AAP_RSI_T3_EXE`、`AAP_RSI_T3_CLI`（T3 安装目录中的 CLI 脚本）、`AAP_RSI_T3_HOME`、`AAP_RSI_T3_PROVIDER` 和独立的 `AAP_TEST_DATABASE_URL`。构建后沿用 Windows 无控制台启动方式。

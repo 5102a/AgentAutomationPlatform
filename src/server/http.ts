@@ -13,6 +13,7 @@ import {
 import type { TaskDecision } from '@aap/sdk';
 import type { Source } from '../mv/source.ts';
 import { artifactName, fileSha256 } from '../artifacts.ts';
+import { decideRsi, readRsi } from '../rsi/store.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { PgTasks, TaskConflict, TaskMissing } from '../postgres/tasks.ts';
 
@@ -68,6 +69,20 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
     source: { title: source.title, aspect: source.aspect, confirmedAt: source.confirmedAt },
     tasks: await tasks.list(),
   }));
+
+  app.get(`${prefix}/rsi`, async (_, reply) => reply.header('cache-control', 'no-store').send(await readRsi(tasks.pool)));
+  app.post<{ Params: { stage: string }; Body: { candidate: string; decision: 'approve' | 'reject' } }>(
+    `${prefix}/rsi/:stage/decision`, { schema: {
+      params: Type.Object({stage: Type.String({pattern:'^[a-z0-9-]{1,64}$'})}),
+      body: Type.Object({
+        candidate: Type.String({pattern:'^[0-9a-f]{40}$'}),
+        decision: Type.Union([Type.Literal('approve'), Type.Literal('reject')]),
+      }, {additionalProperties:false}),
+    }}, async (request, reply) => {
+      const applied = await decideRsi(tasks.pool, request.params.stage, request.body.candidate, request.body.decision === 'approve');
+      if (!applied) return reply.code(409).send({message:'候选已变化或尚未通过独立评测。'});
+      return {ok:true};
+    });
 
   app.get(`${prefix}/workflows`, async () => [{ id: workflow.key, title: 'ACP 短片', inputSchema: clipInput }]);
   app.get(`${prefix}/tasks`, async (_, reply) => reply.header('cache-control', 'no-store').send(await tasks.list()));

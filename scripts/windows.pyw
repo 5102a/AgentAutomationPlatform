@@ -78,7 +78,9 @@ def serve(log):
                 else:
                     raise RuntimeError("PostgreSQL did not become ready")
             run(node(MAIN, "migrate"), log, check=True, timeout=30)
-            for role in ("api", "worker"):
+            settings = (ROOT / ".env").read_text(encoding="utf-8").splitlines()
+            roles = ("api", "worker", "rsi") if "AAP_RSI_ENABLED=1" in settings else ("api", "worker")
+            for role in roles:
                 logs.append((LOCAL / f"{role}.log").open("ab"))
                 core.append(start(node(MAIN, role), logs[-1], managed=True))
             print("Workbench services started", file=log, flush=True)

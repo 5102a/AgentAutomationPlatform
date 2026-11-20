@@ -137,6 +137,7 @@ function App() {
   return <>
     <header className="top">
       <div className="top-inner">
+        <a href="/rsi.html">自迭代阶段</a>
         <span className="brand"><span className="brand-mark" aria-hidden="true"><i/><i/><i/></span>Agent 自动化平台</span>
         <span className={connected ? 'connection live' : 'connection'}><i/>{connected ? '本机已连接' : '等待连接'}</span>
       </div>
