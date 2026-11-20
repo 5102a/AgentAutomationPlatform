@@ -142,7 +142,8 @@ with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
             run(node(ROOT / "node_modules/vite/bin/vite.js", "build", "--config", "apps/uig/vite.config.ts"), log, check=True)
         elif mode == "test":
             run(node("--test", "--test-isolation=none", "tests/core.test.ts", "tests/postgres.test.ts",
-                     "tests/rsi.test.ts", "tests/executor.test.ts", "tests/herdr-batch.test.ts", "tests/roadmap.test.ts"), log, check=True)
+                     "tests/rsi.test.ts", "tests/executor.test.ts", "tests/herdr-batch.test.ts",
+                     "tests/roadmap.test.ts", "tests/ledger.test.ts", "tests/ledger-executor.test.ts"), log, check=True)
         elif mode == "browser-test":
             run(node("tests/browser.e2e.ts"), log, check=True)
         else:

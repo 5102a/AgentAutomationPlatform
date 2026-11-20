@@ -4,8 +4,10 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
+import { PgLedger } from '../postgres/ledger.ts';
+import { createLedgerExecutor } from './ledger-executor.ts';
 import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, reconcileSession,
   type AgentExecutor, type ExecutionIdentity, type HarnessSpec, type WorkOrder,
@@ -27,6 +29,7 @@ const aapPhases = [
   { stage: '04-aap-phase-02', phaseNo: 2, workOrderId: 'aap-phase-02', effort: 'medium', brief: aapPhase02Brief },
   { stage: '05-aap-phase-03', phaseNo: 3, workOrderId: 'aap-phase-03', effort: 'medium', brief: aapPhase03Brief },
   { stage: '06-aap-phase-04', phaseNo: 4, workOrderId: 'aap-phase-04', effort: 'medium', brief: aapPhase04Brief },
+  { stage: '07-aap-phase-05', phaseNo: 5, workOrderId: 'aap-phase-05', effort: 'medium', brief: aapPhase05Brief },
 ] as const;
 type AapPhase = typeof aapPhases[number];
 const aapPhase = (stage: string) => aapPhases.find(phase => phase.stage === stage);
@@ -110,6 +113,30 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       await pool.query(
         "UPDATE rsi_stages SET project_id=$2, state=CASE WHEN state='queued' THEN 'dispatching' ELSE state END, updated_at=now() WHERE stage=$1",
         [order.stage, projectId]);
+    },
+  });
+  // The ledger gates stages from AAP phase 5 onward. Each work order can reserve
+  // exactly one integer execution unit; historical stages keep the direct path.
+  const engine = createLedgerExecutor({
+    executor,
+    ledger: new PgLedger(pool),
+    expectedProvider,
+    binding: async order => {
+      const phase = aapPhase(order.stage);
+      if (!phase || phase.phaseNo < 5) return null;
+      const { rows: [row] } = await pool.query<{ base_sha: string }>(
+        'SELECT base_sha FROM rsi_stages WHERE stage=$1', [order.stage]);
+      if (!row || !shaPattern.test(row.base_sha)) throw new Error('缺少可绑定的阶段基线');
+      return {
+        key: `aap-rsi:${order.id}:${row.base_sha}:execute`,
+        authorizationId: `aap-rsi:${order.id}`,
+        subject: order.id,
+        action: 'rsi.execute',
+        scope: `repo:${root}:stage:${order.stage}:base:${row.base_sha}`,
+        budgetAccount: `aap-rsi:${order.id}`,
+        amountMinor: 1,
+        externalRequestId: `aap-rsi:${order.id}:${row.base_sha}:start`,
+      };
     },
   });
   const workOrder = (row: RsiRow, cwd: string, prompt: string): WorkOrder => ({
@@ -247,7 +274,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       if (resume) {
         // History already records a session: verify and adopt it instead of dispatching another.
         if (order.projectId || options.executor) {
-          const view = await reconcileSession(executor, { ...order, sessionId: resume });
+          const view = await reconcileSession(engine, { ...order, sessionId: resume });
           if (view.status === 'unknown' || view.sessionId !== resume) return;
           if (view.identity && identityMismatch(view.identity, order)) {
             return block(row,'会话的工作单标识、标题、模型或执行入口不符');
@@ -267,7 +294,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         // is still marked by onProject as soon as the real id is saved.
         await pool.query("UPDATE rsi_stages SET state='dispatching', updated_at=now() WHERE stage=$1", [row.stage]);
       }
-      const receipt = await executor.start(order, options.harness ?? { ...harness, effort: def?.effort ?? 'high' });
+      const receipt = await engine.start(order, options.harness ?? { ...harness, effort: def?.effort ?? 'high' });
       if (receipt.status === 'unknown' || !receipt.sessionId) {
         if (receipt.projectId) {
           // Bind the real project and let the next tick reconcile the same work order;
@@ -275,9 +302,14 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
           await pool.query("UPDATE rsi_stages SET project_id=$2, updated_at=now() WHERE stage=$1", [row.stage, receipt.projectId]);
           return;
         }
-        // An injected adapter has already persisted dispatching and reconciles by the
-        // stable work-order id, so the next tick must be allowed to adopt the receipt.
-        if (options.executor) return;
+        // The start call may have been accepted even though it returned an error code, and
+        // the in-memory row is stale. Re-read what is durable before treating the stage as
+        // unstarted: a dispatching stage with a project id, or an injected adapter that
+        // reconciles by the stable work-order id, must stay reconcilable. Keep dispatching
+        // and let the next tick adopt the existing session instead of starting or blocking.
+        const { rows: [current] } = await pool.query<Pick<RsiRow, 'state' | 'project_id'>>(
+          'SELECT state, project_id FROM rsi_stages WHERE stage=$1', [row.stage]);
+        if (current?.state === 'dispatching' && (current.project_id || options.executor)) return;
         return block(row, receipt.reason ?? '未收到唯一派单回执，保留现场以供核对。');
       }
       await pool.query("UPDATE rsi_stages SET state='running',project_id=$3,thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, receipt.sessionId, receipt.projectId ?? row.project_id ?? null]);
@@ -289,7 +321,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       }
     } else if (row.state === 'dispatching' || row.state === 'running') {
       const order = workOrder(row, cwd, '');
-      const receipt = await reconcileSession(executor, order);
+      const receipt = await reconcileSession(engine, order);
       if (receipt.status === 'unknown' || !receipt.sessionId) {
         // Never re-dispatch while an earlier request may still exist; wait for reconciliation.
         if (def && row.state === 'dispatching') return;
