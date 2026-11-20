@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { edits, expectedChanges, syntax, type StageId } from './plan.ts';
+import { edits, expectedChanges, canonical, type StageId } from './plan.ts';
 import { nextRsiStage, readRsi, type RsiRow } from './store.ts';
 
 const exec = promisify(execFile);
@@ -114,7 +114,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
           relative(cwd,await realpath(cwd))) throw new Error('候选改动超出范围');
       for (const file of files) {
         const path = join(cwd,file);
-        if (relative(cwd,await realpath(path)).replaceAll('\\','/') !== file || syntax(await readFile(path,'utf8')) !== syntax(expected[file])) {
+        if (relative(cwd,await realpath(path)).replaceAll('\\','/') !== file || canonical(await readFile(path,'utf8')) !== canonical(expected[file])) {
           throw new Error(`候选未通过受限补丁检查（${file}）`);
         }
       }

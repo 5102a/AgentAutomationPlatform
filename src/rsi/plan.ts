@@ -1,5 +1,3 @@
-import { createPrinter, createScanner, createSourceFile, ScriptTarget, SyntaxKind } from 'typescript';
-
 export const stages = [
   { id: '01-cursor-query', title: '重连只读取事件游标' },
   { id: '02-drain-backlog', title: '积压事件连续分页' },
@@ -27,15 +25,8 @@ export function edits(stage: StageId) {
   ];
 }
 
-// Execute candidate code only after comparing complete sources against this trusted patch.
-export function syntax(source: string) {
-  const parsed = createSourceFile('candidate.ts', source, ScriptTarget.Latest, true);
-  const scanner = createScanner(ScriptTarget.Latest, true, undefined, createPrinter({ removeComments: true }).printFile(parsed));
-  const tokens = [];
-  for (let kind = scanner.scan(); kind !== SyntaxKind.EndOfFileToken; kind = scanner.scan()) {
-    tokens.push([kind, kind === SyntaxKind.StringLiteral ? scanner.getTokenValue() : scanner.getTokenText()]);
-  }
-  return JSON.stringify(tokens);
+export function canonical(source: string) {
+  return source.replaceAll('\r\n', '\n').trimEnd();
 }
 
 export function expectedChanges(stage: StageId, baseline: Record<string, string>) {
