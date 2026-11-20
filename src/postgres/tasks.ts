@@ -258,6 +258,13 @@ export class PgTasks implements WorkQueue {
     }, true);
   }
 
+  async eventCursor(id: string): Promise<number> {
+    const { rows: [row] } = await this.pool.query<{ event_seq: number }>(
+      'SELECT event_seq FROM tasks WHERE id=$1', [id]);
+    if (!row) throw new TaskMissing('任务不存在。');
+    return row.event_seq;
+  }
+
   async eventsAfter(id: string, seq: number) {
     return (await this.pool.query<TaskEvent>(`
       SELECT seq,kind,version,data,at FROM task_events WHERE task_id=$1 AND seq>$2 ORDER BY seq LIMIT 100
