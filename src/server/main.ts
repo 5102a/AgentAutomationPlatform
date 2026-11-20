@@ -5,6 +5,7 @@ import { localBackend, work } from '@aap/core';
 import { herdrBackend } from '../execution/herdr.ts';
 import { readSource } from '../mv/source.ts';
 import { mvCapabilities } from '../mv/workflow.ts';
+import { jsonlCapabilities } from '../local/workflow.ts';
 import { migrate } from '../postgres/migrate.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { createApi } from './http.ts';
@@ -33,9 +34,10 @@ try {
     await runRsi(pool, stop.signal);
   } else {
     const runRoot = process.env.AAP_ACP_RUN_ROOT;
-    if (!runRoot) throw new Error('请配置 AAP_ACP_RUN_ROOT 指向已确认成片的 ACP 运行目录。');
+    // ACP is optional: without AAP_ACP_RUN_ROOT the API/Worker still serve the
+    // non-ACP workflow. Configured machines keep the exact existing behaviour.
     const title = process.env.AAP_SOURCE_TITLE ?? 'ACP 母片';
-    const source = await readSource(runRoot, title);
+    const source = runRoot ? await readSource(runRoot, title) : null;
     const artifactDir = resolve(process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts');
     const tasks = new PgTasks(pool);
     if (mode === 'api') {
@@ -51,12 +53,17 @@ try {
       const name = process.env.AAP_EXECUTION_BACKEND ?? 'local';
       if (name !== 'local' && name !== 'herdr') throw new Error('AAP_EXECUTION_BACKEND 只支持 local 或 herdr。');
       const options = {
-        runRoot: resolve(runRoot), title, artifactDir,
+        // Only ACP capabilities read this root; non-ACP steps never touch it.
+        runRoot: resolve(runRoot ?? '.'), title, artifactDir,
         ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
       };
+      const capabilities = new Map([
+        ...(source ? mvCapabilities(source, artifactDir, options) : []),
+        ...jsonlCapabilities(artifactDir),
+      ]);
       const backend = name === 'herdr'
         ? await herdrBackend(process.env.AAP_HERDR_ENDPOINT ?? '', fileURLToPath(new URL('./step.js', import.meta.url)), options)
-        : localBackend(mvCapabilities(source, artifactDir, options));
+        : localBackend(capabilities);
       console.log(JSON.stringify({ event: 'worker.started', backend: backend.id }));
       await work(tasks, backend, stop.signal);
     }

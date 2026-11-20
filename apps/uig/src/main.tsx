@@ -7,7 +7,10 @@ const client = createClient();
 const states: Record<TaskStatus, string> = {
   queued: '待执行', running: '进行中', review: '待你验收', delivered: '已交付', rejected: '已退回', failed: '失败',
 };
-const stepNames: Record<string, string> = { select: '选段依据', cut: '本地剪辑', verify: '独立技术验收' };
+const stepNames: Record<string, string> = {
+  select: '选段依据', cut: '本地剪辑', verify: '独立技术验收',
+  parse: '解析输入', summarize: '生成汇总',
+};
 const stepStates: Record<TaskStep['status'], string> = {
   queued: '等待', running: '执行中', done: '完成', failed: '失败', superseded: '已改派',
 };
@@ -126,10 +129,12 @@ function App() {
 
   function replan(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!detail) return;
+    if (!detail || !isClip) return;
     const { task } = detail;
     void mutation(() => client.replanTask(task.id, { version: task.version, input: { targetSeconds: revisionTarget } }));
   }
+
+  const isClip = detail?.task.workflow === 'mv.excerpt.v1';
 
   const currentSteps = detail?.steps.filter(step => step.version === detail.task.version) ?? [];
   const receipt = currentSteps.find(step => step.key === 'verify')?.output;
@@ -179,7 +184,7 @@ function App() {
         {detail ? <>
           <section className="panel work">
             <div className="work-heading">
-              <div><div className="mini-label">计划 v{detail.task.version} · 目标 {numeric(detail.task.input.targetSeconds)} 秒</div>
+              <div><div className="mini-label">计划 v{detail.task.version}{isClip ? ` · 目标 ${numeric(detail.task.input.targetSeconds)} 秒` : ''}</div>
                 <h1>{detail.task.title}</h1></div>
               <Status status={detail.task.status} />
             </div>
@@ -194,7 +199,7 @@ function App() {
               </li>)}
             </ol>
 
-            {detail.delivery && receipt && <div className="result">
+            {detail.delivery && receipt && isClip && <div className="result">
               <video key={detail.delivery.previewUrl} src={detail.delivery.previewUrl} controls playsInline preload="metadata" aria-label="短片预览" />
               <div className="evidence">
                 <h2>技术验收</h2>
@@ -216,7 +221,22 @@ function App() {
               </div>
             </div>}
 
-            {detail.task.status !== 'delivered' && <details className="replan">
+            {detail.delivery && !isClip && <div className="result">
+              <div className="evidence">
+                <h2>汇总交付</h2>
+                <p className="muted">已生成可核对的 JSON 汇总。</p>
+                <a href={detail.delivery.previewUrl} download="summary.json">下载汇总</a>
+                {detail.task.status === 'review' && <>
+                  <p>核对汇总后确认是否交付。</p>
+                  <div className="decisions">
+                    <button className="primary" disabled={busy} onClick={() => decide('accept')}>通过并交付</button>
+                    <button disabled={busy} onClick={() => decide('reject')}>退回</button>
+                  </div>
+                </>}
+              </div>
+            </div>}
+
+            {detail.task.status !== 'delivered' && isClip && <details className="replan">
               <summary>修改计划</summary>
               <form onSubmit={replan}>
                 <label>新的目标时长（秒）

@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
-import { link, mkdir, mkdtemp, open, rmdir, stat, unlink } from 'node:fs/promises';
-import { basename, join } from 'node:path';
+import { link, mkdir, mkdtemp, open, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
@@ -10,6 +11,7 @@ import type { Capability, Claim } from '@aap/core';
 import { chooseRange, type Source } from './source.ts';
 
 const execute = promisify(execFile);
+const mediaTimeout = 150000;
 const checksum = Type.String({ pattern: '^[a-f0-9]{64}$' });
 const selectionSchema = Type.Object({
   id: Type.String(), start: Type.Number({ minimum: 0 }), end: Type.Number(),
@@ -44,15 +46,75 @@ export function mvWorkflow() {
 
 async function tool(exe: string, argv: string[], signal: AbortSignal, label: string) {
   try {
-    return await execute(exe, argv, {
-      windowsHide: true, signal: AbortSignal.any([signal, AbortSignal.timeout(150000)]),
-      encoding: 'utf8', maxBuffer: 512 * 1024,
-    });
+    return await (process.platform === 'win32'
+      ? mediaTool(exe, argv, signal)
+      : execute(exe, argv, {
+        windowsHide: true, signal: AbortSignal.any([signal, AbortSignal.timeout(mediaTimeout)]),
+        encoding: 'utf8', maxBuffer: 512 * 1024,
+      }));
   } catch (error) {
     if (signal.aborted) throw signal.reason;
     console.error(JSON.stringify({ event: 'media.tool_failed', tool: basename(exe), stage: label,
       stderr: (error as { stderr?: string }).stderr?.slice(-2500) }));
     throw new Error(`${label}失败。请检查 FFmpeg、源素材和服务日志。`);
+  }
+}
+
+// Windows cannot run media tools directly: even windowsHide leaves no way to stop
+// the real FFmpeg child without orphaning it. The launcher owns the child and polls
+// this marker, which is the only event Node writes. A normal exec-argv call stays
+// unchanged for all existing commands.
+export function mediaArgv(
+  script: string, executable: string, argv: readonly string[], cwd: string, marker: string,
+) {
+  // Every element stays a separate argument: no shell string, no joined command line.
+  const parts = [script, 'media-argv', String(mediaTimeout / 1000), cwd, marker, executable, ...argv];
+  if (!isAbsolute(script) || !isAbsolute(executable) || !isAbsolute(marker)) {
+    throw new Error('媒体工具要求绝对脚本、程序和取消标记路径。');
+  }
+  if (!parts.every(part => part.length > 0)) {
+    throw new Error('媒体工具参数必须是各自独立的非空参数。');
+  }
+  return parts;
+}
+
+async function mediaTool(exe: string, argv: string[], signal: AbortSignal) {
+  signal.throwIfAborted();
+  if (!isAbsolute(exe)) throw new Error('媒体工具需要绝对程序路径。');
+  const pythonw = process.env.AAP_RSI_PYTHONW ?? '';
+  const script = resolve('scripts', 'windows.pyw');
+  if (!isAbsolute(pythonw)) throw new Error('Windows 媒体工具需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe。');
+  const dir = await mkdtemp(join(tmpdir(), 'aap-media-'));
+  const marker = join(dir, 'cancel');
+  let markerWrite = Promise.resolve();
+  let markerError: unknown;
+  const cancel = () => {
+    // The marker is the only event Node signals; the launcher polls it and owns the
+    // real media child. A failed write stays an error instead of a silent cancel.
+    markerWrite = writeFile(marker, 'cancel').catch(error => { markerError = error; });
+  };
+  signal.addEventListener('abort', cancel, { once: true });
+  if (signal.aborted) cancel();
+  try {
+    // Make an early cancellation visible before the launcher starts the real child.
+    await markerWrite;
+    const result = await execute(pythonw, mediaArgv(script, exe, argv, process.cwd(), marker), {
+      windowsHide: true, timeout: mediaTimeout + 15000, encoding: 'utf8', maxBuffer: 512 * 1024,
+    });
+    await markerWrite;
+    signal.throwIfAborted();
+    return result;
+  } catch (error) {
+    await markerWrite;
+    if (signal.aborted && markerError) throw markerError;
+    throw error;
+  } finally {
+    signal.removeEventListener('abort', cancel);
+    await markerWrite;
+    await unlink(marker).catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+    });
+    await rmdir(dir);
   }
 }
 

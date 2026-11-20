@@ -4,7 +4,7 @@ import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
 import { promoteRsi, nextRsiStage, readRsi } from '../src/rsi/store.ts';
-import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, stages } from '../src/rsi/plan.ts';
+import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, stages } from '../src/rsi/plan.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 
@@ -20,7 +20,7 @@ test('第二阶段工作单已注册且约束为只读小实现', () => {
 
 test('第三阶段工作单已注册且只描述执行契约', () => {
   assert.deepEqual(stages.slice(3).map(stage => stage.id),
-    ['04-aap-phase-02', '05-aap-phase-03', '06-aap-phase-04', '07-aap-phase-05', '08-aap-phase-06']);
+    ['04-aap-phase-02', '05-aap-phase-03', '06-aap-phase-04', '07-aap-phase-05', '08-aap-phase-06', '09-aap-phase-07']);
   for (const rule of ['禁止', 'Shell', 'Read/Edit/Write', 'Claude Code', 'DeepSeek', 'Herdr', '幂等', '隐藏', '监督进程']) {
     assert.ok(aapPhase03Brief.includes(rule), rule);
   }
@@ -48,14 +48,22 @@ test('第五阶段工作单已注册且只描述真实 Trace 自迭代与独立�
 });
 
 test('第六阶段工作单已注册且只做真实本地交付', () => {
-  assert.equal(stages.at(-1)?.id, '08-aap-phase-06');
+  assert.equal(stages.at(-2)?.id, '08-aap-phase-06');
   for (const rule of ['第六阶段', 'ACP', '非 ACP', 'SDK', 'Worker', '兼容', '禁止', '付费', '发布', 'Read/Edit/Write']) {
     assert.ok(aapPhase06Brief.includes(rule), rule);
   }
   assert.ok(!aapPhase06Brief.includes('01-cursor-query'));
 });
 
-test('阶段三通过后按描述符推进到第四、第五、第六阶段，之后不再派单', () => {
+test('第七阶段工作单已登记且以第六阶段验收与 HEAD 为门禁', () => {
+  assert.equal(stages.at(-1)?.id, '09-aap-phase-07');
+  for (const rule of ['第七阶段', '第六阶段', 'HEAD', 'SDK', '备份', '恢复', 'Trace', '禁止', 'Read/Edit/Write']) {
+    assert.ok(aapPhase07Brief.includes(rule), rule);
+  }
+  assert.ok(!aapPhase07Brief.includes('01-cursor-query'));
+});
+
+test('阶段三通过后按描述符推进到第四至第七阶段，之后不再派单', () => {
   const previous = { stage: '05-aap-phase-03', state: 'approved', candidate_sha: 'c'.repeat(40) } as unknown as Parameters<typeof nextRsiStage>[0];
   assert.equal(nextRsiStage(previous)?.id, '06-aap-phase-04');
   const fourth = { stage: '06-aap-phase-04', state: 'approved', candidate_sha: 'd'.repeat(40) } as unknown as Parameters<typeof nextRsiStage>[0];
@@ -63,7 +71,9 @@ test('阶段三通过后按描述符推进到第四、第五、第六阶段，�
   const fifth = { stage: '07-aap-phase-05', state: 'approved', candidate_sha: 'e'.repeat(40) } as unknown as Parameters<typeof nextRsiStage>[0];
   assert.equal(nextRsiStage(fifth)?.id, '08-aap-phase-06');
   const sixth = { stage: '08-aap-phase-06', state: 'approved', candidate_sha: 'f'.repeat(40) } as unknown as Parameters<typeof nextRsiStage>[0];
-  assert.equal(nextRsiStage(sixth), undefined);
+  assert.equal(nextRsiStage(sixth)?.id, '09-aap-phase-07');
+  const seventh = { stage: '09-aap-phase-07', state: 'approved', candidate_sha: 'a'.repeat(40) } as unknown as Parameters<typeof nextRsiStage>[0];
+  assert.equal(nextRsiStage(seventh), undefined);
 });
 
 test('阶段仅在权威已通过评测且绑定精确候选后自动推进', {skip: !url}, async () => {

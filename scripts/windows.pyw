@@ -31,6 +31,61 @@ if len(sys.argv) > 1 and sys.argv[1] == "exec-argv":
         traceback.print_exc(file=sys.stderr)
         sys.exit(1)
 
+# Cancellable media variant: the same restricted argv contract, plus a marker path
+# that Node creates in its own temporary directory. This process owns the real
+# ffmpeg/ffprobe child and stops it on cancel or timeout. The child inherits this
+# process stdout/stderr, so both streams stay separate and existing receipts
+# (volume uses stderr) keep working. No shell string is ever parsed.
+if len(sys.argv) > 1 and sys.argv[1] == "media-argv":
+    try:
+        if len(sys.argv) < 6:
+            raise ValueError("media-argv requires timeout, cwd, marker and executable")
+        deadline, cwd, marker = float(sys.argv[2]), sys.argv[3], sys.argv[4]
+        executable = sys.argv[5]
+        if not os.path.isabs(executable):
+            raise ValueError("media-argv requires an absolute executable")
+        if not os.path.isabs(marker):
+            raise ValueError("media-argv requires an absolute cancel marker")
+        if deadline <= 0:
+            raise ValueError("media-argv requires a positive timeout")
+        cancelled = os.path.exists(marker)
+        if cancelled:
+            sys.stderr.write("media-argv cancelled before start\n")
+            sys.exit(124)
+        started = time.monotonic()
+        timed_out = False
+        child = subprocess.Popen([executable, *sys.argv[6:]], cwd=cwd,
+                                 stdin=subprocess.DEVNULL,
+                                 creationflags=subprocess.CREATE_NO_WINDOW)
+        while child.poll() is None:
+            if os.path.exists(marker):
+                cancelled = True
+                break
+            if time.monotonic() - started >= deadline:
+                timed_out = True
+                break
+            time.sleep(0.2)
+        if child.poll() is None:
+            # End the real media child, never just this launcher process.
+            child.terminate()
+            try:
+                child.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+        if cancelled:
+            sys.stderr.write("media-argv cancelled\n")
+            sys.exit(124)
+        if timed_out:
+            sys.stderr.write("media-argv timed out\n")
+            sys.exit(124)
+        sys.exit(child.returncode)
+    except SystemExit:
+        raise
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(1)
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".local"
 LOCAL.mkdir(exist_ok=True)
@@ -142,7 +197,7 @@ with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
             run(node(ROOT / "node_modules/vite/bin/vite.js", "build", "--config", "apps/uig/vite.config.ts"), log, check=True)
         elif mode == "test":
             run(node("--test", "--test-isolation=none", "tests/core.test.ts", "tests/postgres.test.ts",
-                     "tests/rsi.test.ts", "tests/executor.test.ts", "tests/herdr-batch.test.ts",
+                     "tests/delivery.test.ts", "tests/rsi.test.ts", "tests/executor.test.ts", "tests/herdr-batch.test.ts",
                      "tests/roadmap.test.ts", "tests/ledger.test.ts", "tests/ledger-executor.test.ts"), log, check=True)
         elif mode == "browser-test":
             run(node("tests/browser.e2e.ts"), log, check=True)

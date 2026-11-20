@@ -1,36 +1,47 @@
 import fastify, { type FastifyReply } from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { once } from 'node:events';
-import { stat } from 'node:fs/promises';
-import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import {
-  clipInput, decisionBody, replanBody, submitBody, uuid, type Replan, type Submit,
+  clipInput, decisionBody, jsonlInput, replanBody, submitBody, uuid, type Replan, type Submit,
 } from '../contracts.ts';
 import type { TaskDecision } from '@aap/sdk';
 import type { Source } from '../mv/source.ts';
-import { artifactName, fileSha256 } from '../artifacts.ts';
+import { artifactExtension, artifactFile, fileSha256 } from '../artifacts.ts';
 import { readRsi } from '../rsi/store.ts';
 import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
+import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { PgTasks, TaskConflict, TaskMissing } from '../postgres/tasks.ts';
 
 const idParams = Type.Object({ id: uuid });
 const prefix = '/api/v1';
 
-export async function createApi(tasks: PgTasks, source: Source, options: {
+export async function createApi(tasks: PgTasks, source: Source | null, options: {
   port: number; artifactDir: string; uiDir: string;
 }) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
   const workflow = mvWorkflow();
+  const summary = jsonlWorkflow();
+  // The ACP workflow is only registered when a confirmed source is configured.
+  // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflow.
+  const workflows = [
+    ...(source ? [{ id: workflow.key, title: 'ACP 短片', inputSchema: clipInput, flow: workflow,
+      accepts: (input: unknown) => Check(clipInput, input) }] : []),
+    { id: summary.key, title: '本地 JSON 行汇总', inputSchema: jsonlInput, flow: summary,
+      accepts: acceptsJsonlInput },
+  ];
   const roadmap = new PgRoadmap(tasks.pool);
-  const planInput = (targetSeconds: number) => ({ targetSeconds, sourceRef: source.sourceRef });
+  const planInput = (targetSeconds: number) => {
+    if (!source) throw new TaskConflict('当前服务未配置 ACP 母片。');
+    return { targetSeconds, sourceRef: source.sourceRef };
+  };
   const app = fastify({
-    bodyLimit: 16384, logger: true,
+    bodyLimit: 262144, logger: true,
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
 
@@ -68,19 +79,29 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
   });
   app.get(`${prefix}/workbench`, async (_, reply) => reply.header('cache-control', 'no-store').send({
     workflow: workflow.key,
-    source: { title: source.title, aspect: source.aspect, confirmedAt: source.confirmedAt },
+    source: source
+      ? { title: source.title, aspect: source.aspect, confirmedAt: source.confirmedAt }
+      : { title: '', aspect: '', confirmedAt: '' },
     tasks: await tasks.list(),
   }));
 
   app.get(`${prefix}/rsi`, async (_, reply) => reply.header('cache-control', 'no-store').send(await readRsi(tasks.pool)));
   app.get(`${prefix}/aap/roadmap`, async (_, reply) => reply.header('cache-control', 'no-store').send(await roadmap.snapshot()));
-  app.get(`${prefix}/workflows`, async () => [{ id: workflow.key, title: 'ACP 短片', inputSchema: clipInput }]);
+  app.get(`${prefix}/workflows`, async () =>
+    workflows.map(({ id, title, inputSchema }) => ({ id, title, inputSchema })));
   app.get(`${prefix}/tasks`, async (_, reply) => reply.header('cache-control', 'no-store').send(await tasks.list()));
   app.post<{ Body: Submit }>(`${prefix}/tasks`, { schema: { body: submitBody } }, async (request, reply) => {
-    if (request.body.workflow !== workflow.key) return reply.code(400).send({ message: '当前服务未注册该工作流。' });
+    const selected = workflows.find(item => item.id === request.body.workflow);
+    if (!selected) return reply.code(400).send({ message: '当前服务未注册该工作流。' });
+    if (!selected.accepts(request.body.input)) {
+      return reply.code(400).send({ message: '请求参数或内容格式无效。' });
+    }
     const key = request.headers['idempotency-key'];
     if (!Check(uuid, key)) return reply.code(400).send({ message: '派单缺少有效的 Idempotency-Key。' });
-    const task = await tasks.submit(key, { title: request.body.title, input: planInput(request.body.input.targetSeconds) }, workflow);
+    const input = selected.id === workflow.key
+      ? planInput((request.body.input as { targetSeconds: number }).targetSeconds)
+      : request.body.input;
+    const task = await tasks.submit(key, { title: request.body.title, input }, selected.flow);
     return reply.code(task.created ? 201 : 200).send({ id: task.id });
   });
   app.get<{ Params: { id: string } }>(`${prefix}/tasks/:id`, { schema: { params: idParams } },
@@ -88,10 +109,20 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
 
   app.post<{ Params: { id: string }; Body: Replan }>(`${prefix}/tasks/:id/replan`, {
     schema: { params: idParams, body: replanBody },
-  }, async request => ({ version: await tasks.replan(request.params.id, request.body.version, workflow, old => {
-    if (old.sourceRef !== source.sourceRef) throw new TaskConflict('原计划冻结的 ACP 母片不可用。');
-    return planInput(request.body.input.targetSeconds);
-  }) }));
+  }, async request => {
+    const current = (await tasks.snapshot(request.params.id)).task.workflow;
+    const selected = workflows.find(item => item.id === current);
+    if (!selected) throw new TaskConflict('当前服务未注册该工作流。');
+    if (!selected.accepts(request.body.input)) throw new TaskConflict('请求参数或内容格式无效。');
+    return { version: await tasks.replan(request.params.id, request.body.version, selected.flow, old => {
+      if (selected.id === workflow.key) {
+        if (!source) throw new TaskConflict('当前服务未配置 ACP 母片。');
+        if (old.sourceRef !== source.sourceRef) throw new TaskConflict('原计划冻结的 ACP 母片不可用。');
+        return planInput((request.body.input as { targetSeconds: number }).targetSeconds);
+      }
+      return request.body.input;
+    }) };
+  });
 
   app.post<{ Params: { id: string }; Body: TaskDecision }>(`${prefix}/tasks/:id/decision`, {
     schema: { params: idParams, body: decisionBody },
@@ -101,8 +132,9 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
       if (!receipt || receipt.sha256 !== request.body.sha256) {
         throw new TaskConflict('决定必须绑定当前待验收产物。');
       }
-      const path = join(options.artifactDir, artifactName(receipt.artifactId));
-      const actual = await fileSha256(path).catch(() => null);
+      const file = await artifactFile(options.artifactDir, receipt.artifactId,
+        artifactExtension(receipt.workflow));
+      const actual = file ? await fileSha256(file.path).catch(() => null) : null;
       if (actual !== receipt.sha256) throw new TaskConflict('交付文件缺失或发生变化，需重新生成并验收。');
     }
     return { status: await tasks.decide(request.params.id, request.body) };
@@ -112,12 +144,21 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
     schema: { params: Type.Object({ id: uuid, version: Type.String({ pattern: '^[1-9][0-9]{0,5}$' }) }) },
   }, async (request, reply) => {
     const accepted = await tasks.artifact(request.params.id, Number(request.params.version));
-    if (!accepted) throw new TaskMissing('当前任务没有这版可预览的短片。');
-    const name = artifactName(accepted.artifactId);
-    if (!await stat(join(options.artifactDir, name)).then(file => file.isFile(), () => false)) {
+    if (!accepted) throw new TaskMissing('当前任务没有这版可预览的交付物。');
+    // The persisted workflow fixes the extension; never pick another same-id file.
+    const file = await artifactFile(options.artifactDir, accepted.artifactId,
+      artifactExtension(accepted.workflow));
+    if (!file) throw new TaskMissing('产物文件已不可用。');
+    const actual = await fileSha256(file.path).catch(() => null);
+    if (actual !== accepted.sha256) {
+      throw new TaskConflict('产物文件与当前验收回执不一致，需重新生成并验收。');
+    }
+    // Reject any unexpected resolved name before it reaches the static root.
+    if (file.name !== `${accepted.artifactId}.${file.extension}`) {
       throw new TaskMissing('产物文件已不可用。');
     }
-    return reply.header('cache-control', 'no-store').sendFile(name, options.artifactDir);
+    const type = file.extension === 'json' ? 'application/json; charset=utf-8' : 'video/mp4';
+    return reply.header('cache-control', 'no-store').type(type).sendFile(file.name, options.artifactDir);
   });
 
   app.get<{ Params: { id: string }; Querystring: { after?: string } }>(`${prefix}/tasks/:id/events`, {

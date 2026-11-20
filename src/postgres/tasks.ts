@@ -130,11 +130,11 @@ function upstreamData(upstreams: readonly TaskUpstream[]): JsonObject {
   return { upstreams: list };
 }
 
-function delivery(output: JsonObject | null) {
+function delivery(output: JsonObject | null, workflow: string) {
   const id = output?.artifactId;
   const sha = output?.sha256;
   if (typeof id !== 'string' || typeof sha !== 'string') return null;
-  return { artifactId: id, sha256: sha };
+  return { artifactId: id, sha256: sha, workflow };
 }
 
 export class PgTasks implements WorkQueue {
@@ -347,7 +347,7 @@ export class PgTasks implements WorkQueue {
               ON s.task_id=p.task_id AND s.version=p.version AND s.key=p.delivery_step
             WHERE p.task_id=$1 AND p.version=$2 AND s.status='done'
           `, [task.id, claim.version]);
-          const verified = delivery(receipt?.output ?? null);
+          const verified = delivery(receipt?.output ?? null, task.workflow);
           await db.query('UPDATE tasks SET status=$2 WHERE id=$1', [task.id, verified ? 'review' : 'failed']);
           await event(db, task.id, claim.version, verified ? 'task.review' : 'task.invalid_receipt',
             verified ?? { error: '验收步骤没有返回产物版本。' });
@@ -423,12 +423,12 @@ export class PgTasks implements WorkQueue {
   }
 
   async artifact(id: string, version: number, db: Pool | PoolClient = this.pool) {
-    const { rows: [receipt] } = await db.query<{ output: JsonObject }>(`
-      SELECT s.output FROM tasks t
+    const { rows: [receipt] } = await db.query<{ output: JsonObject; workflow: string }>(`
+      SELECT s.output, t.workflow FROM tasks t
       JOIN plans p ON p.task_id=t.id AND p.version=t.version
       JOIN steps s ON s.task_id=p.task_id AND s.version=p.version AND s.key=p.delivery_step
       WHERE t.id=$1 AND t.version=$2 AND t.status IN ('review','delivered','rejected') AND s.status='done'
     `, [id, version]);
-    return delivery(receipt?.output ?? null);
+    return delivery(receipt?.output ?? null, receipt?.workflow ?? '');
   }
 }

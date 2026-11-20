@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
 import { PgLedger } from '../postgres/ledger.ts';
 import { createLedgerExecutor } from './ledger-executor.ts';
@@ -39,6 +39,7 @@ const aapPhases = [
   { stage: '06-aap-phase-04', phaseNo: 4, workOrderId: 'aap-phase-04', effort: 'medium', brief: aapPhase04Brief },
   { stage: '07-aap-phase-05', phaseNo: 5, workOrderId: 'aap-phase-05', effort: 'medium', brief: aapPhase05Brief },
   { stage: '08-aap-phase-06', phaseNo: 6, workOrderId: 'aap-phase-06', effort: 'medium', brief: aapPhase06Brief },
+  { stage: '09-aap-phase-07', phaseNo: 7, workOrderId: 'aap-phase-07', effort: 'medium', brief: aapPhase07Brief },
 ] as const;
 type AapPhase = typeof aapPhases[number];
 const aapPhase = (stage: string) => aapPhases.find(phase => phase.stage === stage);

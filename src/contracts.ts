@@ -4,12 +4,18 @@ export const uuid = Type.String({ pattern: '^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}
 const seconds = Type.Integer({ minimum: 20, maximum: 35 });
 const version = Type.Integer({ minimum: 1, maximum: 999999 });
 export const clipInput = Type.Object({ targetSeconds: seconds }, { additionalProperties: false });
+// Raw JSON Lines stay strings so the domain parser is the only place that decides
+// what an accepted line is. Size and line limits are enforced before any work.
+export const jsonlInput = Type.Object({
+  lines: Type.Array(Type.String({ minLength: 1, maxLength: 1024 }), { minItems: 1, maxItems: 200 }),
+}, { additionalProperties: false });
+export const workflowInput = Type.Union([clipInput, jsonlInput]);
 export const submitBody = Type.Object({
   workflow: Type.String({ minLength: 1, maxLength: 100 }),
   title: Type.String({ minLength: 1, maxLength: 100 }),
-  input: clipInput,
+  input: workflowInput,
 }, { additionalProperties: false });
-export const replanBody = Type.Object({ version, input: clipInput }, { additionalProperties: false });
+export const replanBody = Type.Object({ version, input: workflowInput }, { additionalProperties: false });
 export const decisionBody = Type.Object({
   version,
   sha256: Type.String({ pattern: '^[a-f0-9]{64}$' }),
