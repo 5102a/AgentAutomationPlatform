@@ -4,8 +4,8 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { edits, expectedChanges, stages, syntax, type StageId } from './plan.ts';
-import { readRsi, type RsiRow } from './store.ts';
+import { edits, expectedChanges, syntax, type StageId } from './plan.ts';
+import { nextRsiStage, readRsi, type RsiRow } from './store.ts';
 
 const exec = promisify(execFile);
 const model = 'deepseek-v4.1-flash';
@@ -48,8 +48,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
     [row.stage, { reason, model }]);
 
   async function seed(previous: RsiRow | undefined) {
-    const next = stages[previous ? stages.findIndex(x => x.id === previous.stage) + 1 : 0];
-    if (!next || (previous && previous.state !== 'approved')) return;
+    const next = nextRsiStage(previous);
+    if (!next) return;
     const trace = previous?.trace ?? (await pool.query<RsiRow['trace']>(`
       SELECT t.id AS "taskId", t.version, t.event_seq AS cursor,
              ARRAY(SELECT kind FROM task_events e WHERE e.task_id=t.id AND e.version=t.version ORDER BY e.seq DESC LIMIT 24) AS events
@@ -58,8 +58,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
       ) ORDER BY t.updated_at DESC LIMIT 1
     `)).rows[0];
     if (!trace) return;
-    const base = previous?.candidate_sha ?? await git(['rev-parse', 'HEAD']);
-    if (!shaPattern.test(base)) throw new Error('无效的阶段基线');
+    const base = previous ? previous.candidate_sha : await git(['rev-parse', 'HEAD']);
+    if (!base || !shaPattern.test(base)) throw new Error('无效的阶段基线');
     await pool.query('INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [next.id,base,trace]);
   }
 
@@ -100,7 +100,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
       if (thread.model !== model || thread.providerInstanceId !== provider) return block(row,'T3 模型或执行入口不符');
       if (thread.status === 'completed') {
         await pool.query("UPDATE rsi_stages SET state='evaluating',thread_id=$2,evidence=$3,updated_at=now() WHERE stage=$1", [row.stage,thread.threadId,{model,link:thread.link}]);
-      } else if (['running','pending','queued','starting'].includes(thread.status) && Date.now() - row.updated_at.getTime() < 20 * 60_000) {
+      } else if (['running','pending','queued','starting','waiting'].includes(thread.status) && Date.now() - row.updated_at.getTime() < 20 * 60_000) {
         if (row.state === 'dispatching') await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2 WHERE stage=$1", [row.stage,thread.threadId]);
       } else {
         await block(row,`T3 会话需要处理（${thread.status}），当前阶段暂停`);

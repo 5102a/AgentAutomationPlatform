@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import type { StageId } from './plan.ts';
+import { stages, type StageId } from './plan.ts';
 
 export interface RsiRow {
   stage: StageId;
@@ -24,4 +24,10 @@ export async function decideRsi(pool: Pool, stage: string, candidate: string, ap
     WHERE stage=$1 AND candidate_sha=$2 AND state IN ('review',$3)
   `, [stage, candidate, state]);
   return rowCount === 1;
+}
+
+export function nextRsiStage(previous?: RsiRow) {
+  if (!previous) return stages[0];
+  if (previous.state !== 'approved' || !previous.candidate_sha) return;
+  return stages[stages.findIndex(stage => stage.id === previous.stage) + 1];
 }

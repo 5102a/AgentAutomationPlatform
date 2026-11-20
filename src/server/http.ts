@@ -79,6 +79,7 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
         decision: Type.Union([Type.Literal('approve'), Type.Literal('reject')]),
       }, {additionalProperties:false}),
     }}, async (request, reply) => {
+      if (request.headers.origin !== origin) return reply.code(403).send({message:'请在本机工作台确认晋级。'});
       const applied = await decideRsi(tasks.pool, request.params.stage, request.body.candidate, request.body.decision === 'approve');
       if (!applied) return reply.code(409).send({message:'候选已变化或尚未通过独立评测。'});
       return {ok:true};

@@ -116,7 +116,7 @@ with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
             run(node(ROOT / "node_modules/typescript/lib/tsc.js", "--build", "tsconfig.build.json"), log, check=True)
             run(node(ROOT / "node_modules/vite/bin/vite.js", "build", "--config", "apps/uig/vite.config.ts"), log, check=True)
         elif mode == "test":
-            run(node("--test", "tests/core.test.ts", "tests/postgres.test.ts"), log, check=True)
+            run(node("--test", "tests/core.test.ts", "tests/postgres.test.ts", "tests/rsi.test.ts"), log, check=True)
         elif mode == "browser-test":
             run(node("tests/browser.e2e.ts"), log, check=True)
         else:
