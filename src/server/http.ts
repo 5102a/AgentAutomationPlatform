@@ -122,9 +122,9 @@ export async function createApi(tasks: PgTasks, source: Source, options: {
       after: Type.Optional(Type.String({ pattern: '^[0-9]{1,10}$' })),
     }, { additionalProperties: false }) },
   }, async (request, reply) => {
-    const current = await tasks.snapshot(request.params.id);
+    const current = await tasks.eventCursor(request.params.id);
     const last = request.headers['last-event-id'] ?? request.query.after ?? '0';
-    if (typeof last !== 'string' || !/^\d{1,10}$/.test(last) || Number(last) > current.cursor) {
+    if (typeof last !== 'string' || !/^\d{1,10}$/.test(last) || Number(last) > current) {
       return reply.code(400).send({ message: '事件游标无效，请重新读取任务快照。' });
     }
     pipeEvents(reply, tasks, request.params.id, Number(last));
@@ -151,7 +151,7 @@ function pipeEvents(reply: FastifyReply, tasks: PgTasks, id: string, after: numb
         }
         cursor = event.seq;
       }
-      await pause(400, undefined, { signal: stop.signal });
+      if (events.length < 100) await pause(400, undefined, { signal: stop.signal });
     }
   })().catch(error => {
     if (!stop.signal.aborted) reply.log.error(error);
