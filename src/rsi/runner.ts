@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
 import { nextRsiStage, promoteRsi, readRsi, type RsiRow } from './store.ts';
 
 const exec = promisify(execFile);
@@ -58,7 +58,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
       ) ORDER BY t.updated_at DESC LIMIT 1
     `)).rows[0];
     if (!trace) return;
-    const base = previous ? previous.candidate_sha : await git(['rev-parse', 'HEAD']);
+    const base = next.id === '03-aap-phase-01' || !previous ? await git(['rev-parse', 'HEAD']) : previous.candidate_sha;
     if (!base || !shaPattern.test(base)) throw new Error('无效的阶段基线');
     await pool.query('INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [next.id,base,trace]);
   }
@@ -94,8 +94,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
       const project = /(?:Added|Existing) project ([0-9a-f-]{36})/i.exec(registered)?.[1]
         ?? /\b([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\b/i.exec(registered)?.[1];
       if (!project) throw new Error('没有收到 T3 项目标识');
-      const instructions = edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
-      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，按给定的受限补丁替换原文，保留其余内容。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(row.trace)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
+      const instructions = row.stage === '03-aap-phase-01' ? aapRoadmapBrief : edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
+      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(row.trace)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
       await pool.query("UPDATE rsi_stages SET state='dispatching', project_id=$2, updated_at=now() WHERE stage=$1", [row.stage,project]);
       const launch = JSON.parse(await t3(['thread','start','--json','--title',title,'--provider',provider,'--model',model,'--option','effort=high',project,prompt],cwd));
       if (typeof launch.threadId !== 'string') throw new Error('未收到 T3 会话标识');
@@ -114,6 +114,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
         await block(row,`T3 会话需要处理（${thread.status}），当前阶段暂停`);
       }
     } else {
+      // Development work orders use a separate code review before running candidate tests.
+      if (row.stage === '03-aap-phase-01') return;
       const files = [...new Set(edits(row.stage).map(edit => edit.file))];
       const expected = expectedChanges(row.stage, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
       const names = (await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').sort();
