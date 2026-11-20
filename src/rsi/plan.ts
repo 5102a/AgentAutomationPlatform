@@ -6,6 +6,7 @@ export const stages = [
   { id: '05-aap-phase-03', title: 'AAP 第三阶段执行契约与适配器' },
   { id: '06-aap-phase-04', title: 'AAP 第四阶段决策权限、预算与对账' },
   { id: '07-aap-phase-05', title: 'AAP 第五阶段真实 Trace 自迭代与独立评测' },
+  { id: '08-aap-phase-06', title: 'AAP 第六阶段 ACP 与非 ACP 业务真实交付' },
 ] as const;
 export type StageId = typeof stages[number]['id'];
 
@@ -52,4 +53,6 @@ export const aapPhase03Brief = "实施 AAP 第三阶段「执行契约与适配�
 
 export const aapPhase04Brief = "实施 AAP 第四阶段「决策权限、预算与对账」。你是 DeepSeek 开发执行者，当前隔离工作树只做第四阶段，基线已通过第三阶段独立验收；阶段三候选未通过或未等于当前 HEAD 时不得派发本工作单。先读 AGENTS.md、src/rsi/runner.ts、src/rsi/roadmap.ts、src/postgres/tasks.ts 和 migrations，确认真实已有实现再动手。\n\n目标：为每个决定建立可审计的决策权限（谁可批准、晋级、付款、发布）；实现预算占用与结算，事务内预留、幂等扣减、失败释放，禁止超占；使用稳定幂等键保证重复派单与回执只生效一次；提供撤权入口，撤权后立即阻止新的副作用；为取消、超时、外部回执不明等不确定外部操作建立持久对账账本，只能按唯一外部标识收敛，不得猜测成功或重复执行。保留 ACP 未确认承载边界：ACP 的成片确认、发布与付款仍走 ACP 权威入口，本阶段只做账本与授权边界；真实侧效应必须经显式授权，不得自行提交、迁移、付费或发布。新增迁移不得改动既有迁移文件，补隔离 PostgreSQL 测试覆盖并发占用、幂等重放、撤权与不确定回执对账。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、访问用户数据或生产环境；不得执行测试、登录或触发真实外部操作。只用 Read/Edit/Write，Windows 后台命令一律不做。优先小实现，保持既有行为兼容。完成后报告改动文件与验证方法，勿自动提交。";
 
-export const aapPhase05Brief = "实施 AAP 第五阶段「真实 Trace 驱动的隔离自迭代与独立评测」。你是 DeepSeek 开发执行者，当前隔离工作树只做第五阶段工作单的定义与闭环，不实现阶段五的运行时功能，基线已通过第四阶段独立验收；第四阶段候选未通过或未等于当前 HEAD 时不得派发本工作单。\n\n目标：从真实 Trace 取证并稳定去重，形成可复现的工作单；DeepSeek 通过可替换执行器只在 Git 隔离目录中修改本工作单允许的文件范围；独立评测必须使用可信测试入口，与开发工作树和凭据隔离，并记录基线 SHA、候选 SHA 和评测回执；只有全部规则通过才晋级，失败保留尝试与证据并留档，重启后按持久状态精确恢复，未知外部操作只沿 inspect 对账且不得重发，并尊重第四阶段的权限、预算、撤权和账本。接入既有 aapPhases 自动晋级，只有阶段四通过且候选等于 HEAD 才派单。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、真实业务副作用、访问用户数据或生产环境；不得执行测试、登录或触发真实外部操作。只用 Read/Edit/Write，Windows 后台命令一律不做。完成后报告改动文件与验证方法，勿自动提交。";
+export const aapPhase05Brief = "实施 AAP 第五阶段「真实 Trace 驱动的隔离自迭代与独立评测」。你是 DeepSeek 开发执行者，当前隔离工作树只做第五阶段的运行时闭环，基线已通过第四阶段独立验收；第四阶段候选未通过或未等于当前 HEAD 时不得派发本工作单。\n\n目标：从真实 Trace 取证并稳定去重，形成可复现的工作单；DeepSeek 通过可替换执行器只在 Git 隔离目录中修改本工作单允许的文件范围；独立评测必须使用可信测试入口，与开发工作树和凭据隔离，并记录基线 SHA、候选 SHA 和评测回执；只有全部规则通过才晋级，失败保留尝试与证据并留档，重启后按持久状态精确恢复，未知外部操作只沿 inspect 对账且不得重发，并尊重第四阶段的权限、预算、撤权和账本。接入既有 aapPhases 自动晋级，只有阶段四通过且候选等于 HEAD 才派单。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、真实业务副作用、访问用户数据或生产环境；不得执行测试、登录或触发真实外部操作。只用 Read/Edit/Write，Windows 后台命令一律不做。完成后报告改动文件与验证方法，勿自动提交。";
+
+export const aapPhase06Brief = "实施 AAP 第六阶段「ACP 与非 ACP 业务真实本地交付」。你是 DeepSeek 开发执行者，当前隔离工作树只做第六阶段，基线已通过第五阶段独立验收；第五阶段候选未通过或未等于当前 HEAD 时不得派发本工作单。先读 AGENTS.md、README.md、packages/sdk/src/index.ts、src/server/http.ts、src/postgres/tasks.ts 和现有工作流定义，确认真实已有实现再动手。\n\n目标：让 ACP 与非 ACP 两类业务都通过正常的 SDK/API/Worker 路径完成真实本地交付。复用现有工作流输入 Schema、持久任务、步骤租约、产物边界与验收回执，不新造绕过入口。旧 ACP 任务必须保持兼容，继续走 ACP 权威的成片确认、发布与付款边界。不得付费、不得公开发布、不得访问用户数据或生产环境。补最小隔离 PostgreSQL 回归，覆盖两类业务的正常派单、幂等重放与重启恢复。\n\n严格禁止：Shell、PowerShell、外部网络/MCP、子 Agent、下载、部署、读取 .env 或凭据、真实付费或公开发布。不得执行测试、登录或触发真实外部副作用。只用 Read/Edit/Write，Windows 后台命令一律不做。完成后报告改动文件与验证方法，勿自动提交。";

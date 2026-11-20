@@ -142,7 +142,7 @@ test('roadmap persists phases, fences attempts and advances only on independent 
     assert.deepEqual(afterRestart.attempts.map(attempt => attempt.id), [first, running]);
     assert.deepEqual(afterRestart.attempts.map(attempt => attempt.status), ['failed', 'passed']);
 
-    await assert.rejects(restarted.claim(2, 'bad-base', sha('d')), RoadmapConflict);
+    await assert.rejects(restarted.claim(2, 'bad-base', different), RoadmapConflict);
     await assert.rejects(restarted.finish(1, first, {
       baseSha: base1, candidateSha: boundSha, threadId: 'thread-1',
       passed: true, checks: { unit: true, browser: true }, reason: 'done',

@@ -10,7 +10,7 @@
   "scripts": {
     "check": "tsc -p tsconfig.json",
     "build": "tsc --build tsconfig.build.json && vite build --config apps/uig/vite.config.ts",
-    "test": "node --test --test-isolation=none tests/core.test.ts tests/postgres.test.ts tests/rsi.test.ts tests/roadmap.test.ts tests/ledger.test.ts tests/ledger-executor.test.ts tests/executor.test.ts tests/herdr-batch.test.ts",
+    "test": "node --test --test-isolation=none tests/core.test.ts tests/postgres.test.ts tests/rsi.test.ts tests/rsi-review.test.ts tests/roadmap.test.ts tests/ledger.test.ts tests/ledger-executor.test.ts tests/executor.test.ts tests/herdr-batch.test.ts",
     "migrate": "node --env-file-if-exists=.env dist/server/main.js migrate",
     "api": "node --env-file-if-exists=.env dist/server/main.js api",
     "worker": "node --env-file-if-exists=.env dist/server/main.js worker"

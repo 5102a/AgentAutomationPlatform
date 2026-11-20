@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, realpath, symlink, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve } from 'node:path';
+import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
+import { aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapRoadmapBrief, edits, expectedChanges, canonical, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
 import { PgLedger } from '../postgres/ledger.ts';
 import { createLedgerExecutor } from './ledger-executor.ts';
@@ -12,7 +12,12 @@ import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, reconcileSession,
   type AgentExecutor, type ExecutionIdentity, type HarnessSpec, type WorkOrder,
 } from './executor.ts';
-import { nextRsiStage, promoteRsi, readRsi, type RsiRow } from './store.ts';
+import { nextRsiStage, promoteRsi, readRsi, readRsiStage, seedRsi, type RsiRow } from './store.ts';
+import {
+  claimReview, createRsiEvaluator, finishReview, latestReview, readReview,
+  recipeForStage, reviewEvidenceOf, runTrustedReview, stageWorkOrder, workOrderKey,
+  type ReviewRecord, type TrustedEvaluator,
+} from './review.ts';
 
 const exec = promisify(execFile);
 const model = DEEPSEEK_MODEL;
@@ -22,6 +27,9 @@ const launcherScript = join(process.cwd(), 'scripts', 'windows.pyw');
 const safeEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
   !/^(AAP_|PG|DATABASE_URL|GIT_|NODE_OPTIONS)/i.test(key)));
 const shaPattern = /^[a-f0-9]{40}$/;
+// A trusted evaluator crash is archived with this fixed, non-sensitive reason so the
+// same frozen candidate can be verified once more without leaking process details.
+const evaluatorFailure = '可信评测入口运行失败，评测未完成。';
 // AAP phases advance only from the supervisor's passed roadmap candidate.
 // The default runtime uses the configured Claude Code T3 provider with the explicit
 // DeepSeek model; an injected adapter supplies its own fixed harness and provider.
@@ -30,6 +38,7 @@ const aapPhases = [
   { stage: '05-aap-phase-03', phaseNo: 3, workOrderId: 'aap-phase-03', effort: 'medium', brief: aapPhase03Brief },
   { stage: '06-aap-phase-04', phaseNo: 4, workOrderId: 'aap-phase-04', effort: 'medium', brief: aapPhase04Brief },
   { stage: '07-aap-phase-05', phaseNo: 5, workOrderId: 'aap-phase-05', effort: 'medium', brief: aapPhase05Brief },
+  { stage: '08-aap-phase-06', phaseNo: 6, workOrderId: 'aap-phase-06', effort: 'medium', brief: aapPhase06Brief },
 ] as const;
 type AapPhase = typeof aapPhases[number];
 const aapPhase = (stage: string) => aapPhases.find(phase => phase.stage === stage);
@@ -65,6 +74,9 @@ export interface RsiRunOptions {
   readonly executor?: AgentExecutor;
   readonly harness?: HarnessSpec;
   readonly expectedProvider?: string;
+  // Injected trusted evaluator. Normal operation uses the fixed rsi-eval script;
+  // a candidate can never choose or alter the evaluator.
+  readonly evaluator?: TrustedEvaluator;
 }
 
 export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOptions = {}) {
@@ -159,6 +171,170 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     identity.model !== model ||
     (expectedProvider !== undefined && identity.provider !== expectedProvider);
   const roadmap = new PgRoadmap(pool);
+  // The trusted evaluator is fixed by the supervisor. Candidates cannot choose the
+  // script, its argv or the nonce, and cannot fabricate a passing receipt.
+  const evaluator = options.evaluator ?? createRsiEvaluator({
+    node: process.execPath,
+    script: join(root, 'scripts', 'rsi-eval.mjs'),
+    run: (argv, runOptions) => {
+      const [program, ...args] = argv;
+      return command(program, args, runOptions.cwd,
+        (runOptions.env ?? safeEnv) as NodeJS.ProcessEnv, runOptions.timeout ?? 30000);
+    },
+    cwd: root,
+    env: { ...safeEnv, AAP_TEST_DATABASE_URL: testDb },
+    timeout: 30000,
+  });
+  const stableWorkOrder = (row: RsiRow) => row.work_order ?? stageWorkOrder(row.stage);
+
+  // A development candidate may only be evaluated after its exact bytes match the
+  // fixed expected content of the registered stage, in a clean independent
+  // checkout whose parent is the known stage baseline. The same full check runs
+  // on restart, so a resumed evaluation can never accept a changed tree.
+  async function verifyCandidate(stage: StageId, base: string, candidate: string, dir: string) {
+    const resolved = await realpath(dir).catch(() => null);
+    if (!resolved || relative(rsiRoot, resolved) !== `${stage}-verified`) {
+      throw new Error('候选不是受控的独立检出');
+    }
+    if (await git(['rev-parse', 'HEAD'], dir) !== candidate) {
+      throw new Error('候选检出的 HEAD 与候选 SHA 不符');
+    }
+    if (await git(['rev-parse', `${candidate}^`], dir) !== base) {
+      throw new Error('候选提交的 Git 父 SHA 与阶段基线不符');
+    }
+    if (await git(['status', '--porcelain', '--untracked-files=all'], dir)) {
+      throw new Error('候选检出不是干净状态');
+    }
+    const files = [...new Set(edits(stage).map(edit => edit.file))];
+    const expected = expectedChanges(stage, Object.fromEntries(await Promise.all(
+      files.map(async file => [file, await git(['show', `${base}:${file}`])]))));
+    const changed = (await git(['diff', '--name-only', base, candidate, '--'], dir))
+      .split('\n').filter(Boolean).sort();
+    if (JSON.stringify(changed) !== JSON.stringify([...files].sort())) {
+      throw new Error('候选改动超出允许路径');
+    }
+    for (const file of files) {
+      const path = join(dir, file);
+      const real = await realpath(path).catch(() => null);
+      if (!real || !real.startsWith(resolved + sep) ||
+          relative(resolved, real).replaceAll('\\', '/') !== file) {
+        throw new Error(`候选路径越界（${file}）`);
+      }
+      if (canonical(await readFile(path, 'utf8')) !== canonical(expected[file])) {
+        throw new Error(`候选未通过受限补丁检查（${file}）`);
+      }
+    }
+    return expected;
+  }
+
+  // Persist the review attempt and let promoteRsi see exactly the bound evidence.
+  async function applyReview(
+    row: RsiRow,
+    candidate: string,
+    record: ReviewRecord,
+    field = 'review',
+  ) {
+    const review = reviewEvidenceOf(record);
+    await pool.query("UPDATE rsi_stages SET review_id=$3, updated_at=now(), evidence=COALESCE(evidence,'{}'::jsonb) || $4::jsonb WHERE stage=$1 AND candidate_sha=$2",
+      [row.stage, candidate, record.id, JSON.stringify({ [field]: review, checks: record.checks ?? {} })]);
+  }
+
+  // Only an evaluator runtime failure qualifies for the single automatic re-check.
+  // Explicit false checks are a candidate defect and stay archived for development.
+  const retryableReview = (record: ReviewRecord | null) =>
+    record?.state === 'failed' && record.reason === evaluatorFailure && record.attempt < 2;
+
+  // Independent evaluation of a frozen candidate directory through the registered
+  // trusted evaluator. A restart resumes the same review attempt; a failure is
+  // archived and the stage waits for an explicit new attempt.
+  async function evaluate(row: RsiRow, candidate: string, candidateDir: string) {
+    const workOrder = stableWorkOrder(row);
+    const recipe = recipeForStage(row.stage, evaluator.id);
+    if (!recipe) return false;
+    const claim = await claimReview(pool, {
+      stage: row.stage, workOrder, recipeId: recipe.id, evaluator: evaluator.id,
+      baseSha: row.base_sha, candidateSha: candidate,
+    });
+    if (claim.state === 'passed') {
+      await applyReview(row, candidate, claim);
+      return true;
+    }
+    let record = claim;
+    if (claim.state === 'running') {
+      let outcome: Awaited<ReturnType<typeof runTrustedReview>> | undefined;
+      try {
+        outcome = await runTrustedReview(evaluator, {
+          recipe, stage: row.stage, trace: row.trace, workOrder,
+          baseSha: row.base_sha, candidateSha: candidate, candidateDir, attemptId: claim.id,
+        }, {
+          stage: row.stage, workOrder, baseSha: row.base_sha, candidateSha: candidate,
+          recipeId: recipe.id, evaluator: evaluator.id,
+        });
+      } catch {
+        // Persist the failed attempt with a fixed reason only; evaluator errors may
+        // contain paths, environment or candidate output.
+        record = await finishReview(pool, claim.id, {
+          passed: false, checks: {}, receipt: {}, reason: evaluatorFailure,
+        });
+      }
+      if (outcome) {
+        record = await finishReview(pool, claim.id, {
+          passed: outcome.passed,
+          checks: outcome.receipt?.checks ?? {},
+          receipt: outcome.receipt ? { ...outcome.receipt } : {},
+          ...(outcome.reason ? { reason: outcome.reason } : {}),
+        });
+      }
+    }
+    if (record.state !== 'passed') {
+      // Keep the failed attempt and its evidence; do not auto-promote or re-dispatch.
+      // The first receipt stays referenced even after a single automatic re-check.
+      await pool.query("UPDATE rsi_stages SET review_id=COALESCE(review_id,$3), updated_at=now(), evidence=COALESCE(evidence,'{}'::jsonb) || $4::jsonb WHERE stage=$1 AND candidate_sha=$2",
+        [row.stage, candidate, record.id, JSON.stringify({ review: reviewEvidenceOf(record) })]);
+      return false;
+    }
+    await applyReview(row, candidate, record);
+    return true;
+  }
+
+  // AAP candidates are judged by the supervisor's independent roadmap. The review
+  // record binds that verdict to the exact stage, work order, baseline and candidate,
+  // and only the real checks persisted on a passed roadmap attempt are accepted.
+  async function reviewRoadmap(row: RsiRow, candidate: string, field = 'review') {
+    const workOrder = stableWorkOrder(row);
+    const recipe = recipeForStage(row.stage, 'roadmap');
+    if (!recipe) return null;
+    const def = aapPhase(row.stage);
+    const snapshot = await roadmap.snapshot();
+    const phase = snapshot.phases.find(item => item.phaseNo === def?.phaseNo);
+    const passedAttempt = snapshot.attempts
+      .filter(item => item.phaseNo === def?.phaseNo && item.status === 'passed' &&
+        item.candidateSha === candidate)
+      .at(-1);
+    // Never fabricate a verdict: a passed attempt with real checks must exist.
+    if (!def || phase?.status !== 'passed' || phase.candidateSha !== candidate ||
+        !passedAttempt || !passedAttempt.checks ||
+        Object.keys(passedAttempt.checks).length === 0 ||
+        Object.values(passedAttempt.checks).some(value => !value)) return null;
+    const claim = await claimReview(pool, {
+      stage: row.stage, workOrder, recipeId: recipe.id, evaluator: 'roadmap',
+      baseSha: row.base_sha, candidateSha: candidate,
+    });
+    const record = claim.state === 'running'
+      ? await finishReview(pool, claim.id, {
+        passed: true,
+        checks: passedAttempt.checks,
+        receipt: {
+          recipeId: recipe.id, evaluator: 'roadmap', workOrder,
+          baseSha: row.base_sha, candidateSha: candidate, stage: row.stage,
+          attemptId: claim.id, checks: passedAttempt.checks,
+          source: 'roadmap', roadmapAttempt: passedAttempt.id,
+        },
+      })
+      : claim;
+    if (record.state === 'passed') await applyReview(row, candidate, record, field);
+    return record;
+  }
 
   // A phase starts only after the previous roadmap phase passed on exactly the current HEAD.
   async function seedPhase(source: RsiRow, target: AapPhase) {
@@ -167,9 +343,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     if (!previous || previous.status !== 'passed' || !previous.candidateSha) return false;
     const head = await git(['rev-parse', 'HEAD']);
     if (head !== previous.candidateSha) return false;
-    await pool.query(
-      'INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
-      [target.stage, previous.candidateSha, source.trace]);
+    await seedRsi(pool, target.stage, previous.candidateSha, source.trace);
     return true;
   }
 
@@ -205,7 +379,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     }
     const base = next.id === '03-aap-phase-01' || !previous ? await git(['rev-parse', 'HEAD']) : previous.candidate_sha;
     if (!base || !shaPattern.test(base)) throw new Error('无效的阶段基线');
-    await pool.query('INSERT INTO rsi_stages(stage,base_sha,trace) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING', [next.id,base,trace]);
+    await seedRsi(pool, next.id, base, trace);
   }
 
   async function tick() {
@@ -227,6 +401,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         if (row.candidate_sha !== candidate) {
           await pool.query("UPDATE rsi_stages SET candidate_sha=$2, updated_at=now() WHERE stage=$1", [row.stage, candidate]);
         }
+        // Bind the roadmap verdict to the exact work order/baseline/candidate first.
+        await reviewRoadmap(row, candidate);
         return promoteRsi(pool, row.stage, candidate);
       }
       const candidate = row.candidate_sha;
@@ -237,6 +413,47 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       return;
     }
     if (['rejected','blocked'].includes(row.state)) return;
+    if (row.state === 'evaluating' && !def && row.candidate_sha) {
+      // Restart after the candidate was frozen: re-verify the complete diff and
+      // exact bytes before resuming the same review attempt.
+      const frozen = join(rsiRoot, `${row.stage}-verified`);
+      if (!await realpath(frozen).catch(() => null)) return;
+      if (!['01-cursor-query', '02-drain-backlog'].includes(row.stage)) return;
+      try {
+        await verifyCandidate(row.stage as StageId, row.base_sha, row.candidate_sha, frozen);
+      } catch (error) {
+        return block(row, error instanceof Error ? error.message : '候选复验失败');
+      }
+      const binding = {
+        stage: row.stage, workOrder: stableWorkOrder(row),
+        baseSha: row.base_sha, candidateSha: row.candidate_sha,
+      };
+      // A non-retryable failed attempt must never claim a third automatic attempt.
+      const prior = await latestReview(pool, binding);
+      if (prior?.state === 'failed' && !retryableReview(prior)) {
+        return block(row, prior.reason ?? '独立评测未通过，保留证据等待开发修复。');
+      }
+      const reviewed = await evaluate(row, row.candidate_sha, frozen);
+      const receipt = await latestReview(pool, binding);
+      if (!reviewed && retryableReview(receipt)) {
+        // Keep the frozen candidate and the first receipt; the next tick re-verifies
+        // the locked candidate and baseline before running the single re-check.
+        await pool.query("UPDATE rsi_stages SET evidence=COALESCE(evidence,'{}'::jsonb) || $3::jsonb, updated_at=now() WHERE stage=$1 AND candidate_sha=$2",
+          [row.stage, row.candidate_sha, JSON.stringify({
+            review: receipt ? reviewEvidenceOf(receipt) : undefined,
+            checks: receipt?.checks ?? {},
+            reason: receipt?.reason ?? evaluatorFailure,
+          })]);
+        return;
+      }
+      await pool.query("UPDATE rsi_stages SET state=$3, evidence=COALESCE(evidence,'{}'::jsonb) || $4::jsonb, updated_at=now() WHERE stage=$1 AND candidate_sha=$2",
+        [row.stage, row.candidate_sha, reviewed ? 'review' : 'blocked', JSON.stringify({
+          review: receipt ? reviewEvidenceOf(receipt) : undefined,
+          checks: receipt?.checks ?? {},
+          ...(reviewed ? {} : { reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。' }),
+        })]);
+      return;
+    }
     const cwd = checkout(row.stage);
     const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
     if (row.state === 'queued') {
@@ -355,36 +572,79 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       // AAP candidates wait for the supervisor's independent roadmap evaluation.
       const phase = (await roadmap.snapshot()).phases.find(item => item.phaseNo === def.phaseNo);
       if (phase?.status !== 'passed' || !phase.candidateSha) return;
+      const incumbent = await pool.query<{ candidate_sha: string | null }>(
+        'SELECT candidate_sha FROM rsi_stages WHERE stage=$1', [row.stage]);
+      if (!incumbent.rows[0]) throw new Error('阶段记录丢失');
+      if (incumbent.rows[0].candidate_sha && incumbent.rows[0].candidate_sha !== phase.candidateSha) return;
       await pool.query("UPDATE rsi_stages SET state='review', candidate_sha=$2, updated_at=now() WHERE stage=$1", [row.stage, phase.candidateSha]);
     } else {
-      // Development work orders use a separate code review before running candidate tests.
-      if (row.stage === '03-aap-phase-01') return;
-      const files = [...new Set(edits(row.stage).map(edit => edit.file))];
-      const expected = expectedChanges(row.stage, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
-      const names = (await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').sort();
+      // Development work orders use a fixed expected patch. Only the exact bytes of
+      // the registered files may change; unknown development stages are never run
+      // automatically on this machine.
+      if (row.stage === '03-aap-phase-01' || !['01-cursor-query', '02-drain-backlog'].includes(row.stage)) return;
+      const stageId = row.stage as StageId;
+      const files = [...new Set(edits(stageId).map(edit => edit.file))];
+      const expected = expectedChanges(stageId, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
+      const names = (await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').filter(Boolean).sort();
       if (JSON.stringify(names) !== JSON.stringify([...files].sort()) ||
           await git(['ls-files','--others','--exclude-standard'],cwd) ||
           relative(cwd,await realpath(cwd))) throw new Error('候选改动超出范围');
+      // Every edited path must resolve to the declared relative path inside the work tree.
+      const realCwd = await realpath(cwd);
       for (const file of files) {
         const path = join(cwd,file);
-        if (relative(cwd,await realpath(path)).replaceAll('\\','/') !== file || canonical(await readFile(path,'utf8')) !== canonical(expected[file])) {
+        const resolved = await realpath(path).catch(() => null);
+        if (!resolved || !resolved.startsWith(realCwd + sep) ||
+            relative(realCwd, resolved).replaceAll('\\','/') !== file) {
+          throw new Error(`候选路径越界（${file}）`);
+        }
+        if (canonical(await readFile(path,'utf8')) !== canonical(expected[file])) {
           throw new Error(`候选未通过受限补丁检查（${file}）`);
         }
       }
-      // Test in a separate clean checkout with the verified patch materialized in canonical form.
-      const evaluation = join(rsiRoot,`${row.stage}-verified`);
-      await git(['worktree','add','--detach',evaluation,row.base_sha]);
-      for (const file of files) await writeFile(join(evaluation,file), expected[file] + '\n');
-      await symlink(join(root,'node_modules'),join(evaluation,'node_modules'),'junction');
-      const env = { ...safeEnv, AAP_TEST_DATABASE_URL:testDb };
-      await command(process.execPath,[join(root,'node_modules/typescript/lib/tsc.js'),'-p','tsconfig.json'],evaluation,env,120000);
-      const result = await command(process.execPath,['--test','--test-isolation=none','tests/core.test.ts','tests/postgres.test.ts'],evaluation,env,120000);
-      const benchmark = await command(process.execPath,[join(root,'scripts/rsi-eval.mjs'),evaluation,row.stage,row.trace.taskId,row.trace.cursor.toString()],root,env,30000);
-      await git(['add','--',...files],evaluation);
-      await git(['-c','user.name=AAP RSI','-c','user.email=aap-rsi@localhost','commit','-m',title],evaluation);
-      const candidate = await git(['rev-parse','HEAD'],evaluation);
-      const diff = await git(['diff',row.base_sha,candidate,'--']);
-      await pool.query("UPDATE rsi_stages SET state='review', candidate_sha=$2, evidence=$3, updated_at=now() WHERE stage=$1", [row.stage,candidate,{...row.evidence, checks:JSON.parse(benchmark.split('\n').find(line => line.startsWith('RSI_RESULT '))!.slice(11)), tests:result.split('\n').filter(line => /pass|fail|skip/.test(line)).slice(-8),diff}]);
+      // Freeze the verified candidate into an independent directory, then commit it
+      // so the evaluation is bound to an immutable SHA rather than the live work tree.
+      const frozen = join(rsiRoot,`${row.stage}-verified`);
+      await git(['worktree','remove','--force',frozen]).catch(() => {});
+      await rm(frozen, { recursive: true, force: true }).catch(() => {});
+      await git(['worktree','add','--detach',frozen,row.base_sha]);
+      for (const file of files) await writeFile(join(frozen,file), expected[file] + '\n');
+      await git(['add','--',...files],frozen);
+      await git(['-c','user.name=AAP RSI','-c','user.email=aap-rsi@localhost','commit','-m',title],frozen);
+      const candidate = await git(['rev-parse','HEAD'],frozen);
+      if (!shaPattern.test(candidate)) throw new Error('冻结候选的 Git 基线不符');
+      // Re-verify the full independent checkout, exact bytes and known parent SHA
+      // before any candidate code is allowed to run.
+      await verifyCandidate(stageId, row.base_sha, candidate, frozen);
+      const diff = await git(['diff',row.base_sha,candidate,'--'],frozen);
+      await pool.query("UPDATE rsi_stages SET state='evaluating', candidate_sha=$2, updated_at=now() WHERE stage=$1", [row.stage, candidate]);
+      // The supervisor-owned evaluator decides. An unregistered recipe keeps the
+      // stage waiting with its evidence; a failed attempt stays archived.
+      const reviewed = await evaluate(row, candidate, frozen);
+      const receipt = await latestReview(pool, {
+        stage: row.stage, workOrder: stableWorkOrder(row),
+        baseSha: row.base_sha, candidateSha: candidate,
+      });
+      if (!reviewed && retryableReview(receipt)) {
+        // Keep the first receipt and the frozen candidate; the restart path re-verifies
+        // the locked candidate and baseline before the single automatic re-check.
+        await pool.query("UPDATE rsi_stages SET state='evaluating', evidence=$2, updated_at=now() WHERE stage=$1",
+          [row.stage, {...row.evidence, diff,
+            review: receipt ? reviewEvidenceOf(receipt) : undefined,
+            checks: receipt?.checks ?? {},
+            reason: receipt?.reason ?? evaluatorFailure}]);
+        return;
+      }
+      if (!reviewed) {
+        await pool.query("UPDATE rsi_stages SET state='blocked', evidence=$2, updated_at=now() WHERE stage=$1",
+          [row.stage, {...row.evidence, diff, review: receipt ? reviewEvidenceOf(receipt) : undefined,
+            reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。'}]);
+        return;
+      }
+      await pool.query("UPDATE rsi_stages SET state='review', evidence=$2, updated_at=now() WHERE stage=$1",
+        [row.stage, {...row.evidence, diff,
+          checks: receipt?.checks ?? {},
+          review: receipt ? reviewEvidenceOf(receipt) : undefined}]);
     }
   }
 
