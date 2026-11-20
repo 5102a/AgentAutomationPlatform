@@ -1,7 +1,7 @@
 const phases = document.querySelector('#phases');
 const feedback = document.querySelector('#feedback');
 let previous = '';
-const labels = {queued:'已排队', dispatching:'派单中', running:'执行中', evaluating:'评测中', review:'待确认', approved:'已晋级', rejected:'已退回', blocked:'已暂停'};
+const labels = {queued:'已排队', dispatching:'派单中', running:'执行中', evaluating:'评测中', review:'评测通过，自动晋级中', approved:'已自动晋级', rejected:'已退回', blocked:'已暂停'};
 function field(container, tag, value) {
   const el = document.createElement(tag);
   el.textContent = value;
@@ -28,19 +28,6 @@ async function refresh() {
         field(card,'p','候选 ' + row.candidate_sha);
         field(card,'pre',JSON.stringify(row.evidence.checks,null,2));
         field(field(card,'details',''),'summary','查看候选差异').parentElement.append(field(document.createElement('div'),'pre',row.evidence.diff));
-      }
-      if (row.state !== 'review') continue;
-      for (const [decision,label] of [['approve','确认晋级'],['reject','退回候选']]) {
-        const button = field(card,'button',label);
-        button.onclick = async () => {
-          if (!window.confirm(label + ' ' + row.candidate_sha.slice(0,12) + '？')) return;
-          const response = await fetch('/api/v1/rsi/' + row.stage + '/decision', {
-            method:'POST', headers:{'Content-Type':'application/json'},
-            body: JSON.stringify({candidate:row.candidate_sha,decision}),
-          }).catch(() => null);
-          feedback.textContent = response?.ok ? '决定已记录。' : '决定未记录，请刷新后重试。';
-          await refresh();
-        };
       }
     }
   } catch (error) {

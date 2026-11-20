@@ -17,12 +17,12 @@ export async function readRsi(pool: Pool) {
   return (await pool.query<RsiRow>('SELECT * FROM rsi_stages ORDER BY stage')).rows;
 }
 
-export async function decideRsi(pool: Pool, stage: string, candidate: string, approve: boolean) {
-  const state = approve ? 'approved' : 'rejected';
+export async function promoteRsi(pool: Pool, stage: string, candidate: string) {
   const {rowCount} = await pool.query(`
-    UPDATE rsi_stages SET state=$3, updated_at=now()
-    WHERE stage=$1 AND candidate_sha=$2 AND state IN ('review',$3)
-  `, [stage, candidate, state]);
+    UPDATE rsi_stages SET state='approved', updated_at=now(),
+      evidence=evidence || jsonb_build_object('promotion', 'automatic')
+    WHERE stage=$1 AND candidate_sha=$2 AND state='review' AND evidence ? 'checks'
+  `, [stage, candidate]);
   return rowCount === 1;
 }
 

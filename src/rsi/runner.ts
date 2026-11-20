@@ -5,7 +5,7 @@ import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
 import { edits, expectedChanges, canonical, type StageId } from './plan.ts';
-import { nextRsiStage, readRsi, type RsiRow } from './store.ts';
+import { nextRsiStage, promoteRsi, readRsi, type RsiRow } from './store.ts';
 
 const exec = promisify(execFile);
 const model = 'deepseek-v4.1-flash';
@@ -66,7 +66,15 @@ export async function runRsi(pool: Pool, signal: AbortSignal) {
   async function tick() {
     const row = (await readRsi(pool)).at(-1);
     if (!row || row.state === 'approved') return seed(row);
-    if (['review','rejected','blocked'].includes(row.state)) return;
+    if (row.state === 'review') {
+      const candidate = row.candidate_sha;
+      if (!candidate || !shaPattern.test(candidate) || await git(['rev-parse', candidate + '^']) !== row.base_sha) {
+        return block(row, '候选提交与阶段基线不符');
+      }
+      await promoteRsi(pool, row.stage, candidate);
+      return;
+    }
+    if (['rejected','blocked'].includes(row.state)) return;
     const cwd = checkout(row.stage);
     const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
     if (row.state === 'queued') {
