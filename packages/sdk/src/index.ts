@@ -1,7 +1,8 @@
 import type {
   ApprovalDecisionRequest, ApprovalView, CreateTask, DecisionInboxView, Improvement, Observability,
-  ReleaseInfo, ReplanTask, RoadmapSnapshot, SharedContextView, TaskDecision, TaskDetail, TaskStatus,
-  TaskSummary, TaskTreeView, Workbench, WorkflowInfo, WriteSharedContextRequest,
+  ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot, RoutingDecisionView,
+  SharedContextView, TaskDecision, TaskDetail, TaskStatus, TaskSummary, TaskTreeView, Workbench,
+  WorkflowInfo, WriteSharedContextRequest,
 } from './types.ts';
 
 export type * from './types.ts';
@@ -67,6 +68,17 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
       post<ApprovalView>(approvalPath(id) + '/decision', input),
     getDecisionInbox: (signal?: AbortSignal) => request<DecisionInboxView>('/inbox', { signal }),
     replanTask: (id: string, input: ReplanTask) => post<{ version: number }>(taskPath(id) + '/replan', input),
+    getRerunPlan: (id: string, fromVersion?: number, signal?: AbortSignal) => {
+      const qs = fromVersion !== undefined ? '?' + new URLSearchParams({ fromVersion: String(fromVersion) }) : '';
+      return request<RerunPlanView>(taskPath(id) + '/rerun-plan' + qs, { signal });
+    },
+    triggerRerun: (id: string, fromVersion: number) =>
+      post<RerunOutcomeView>(taskPath(id) + '/rerun', { fromVersion }),
+    getRoutingDecision: (id: string, projectId: string, signal?: AbortSignal) =>
+      request<RoutingDecisionView>(
+        taskPath(id) + '/routing?' + new URLSearchParams({ projectId }),
+        { signal },
+      ),
     decideTask: (id: string, input: TaskDecision) => post<{ status: TaskStatus }>(taskPath(id) + '/decision', input),
     eventsUrl: (id: string, after: number) => root + taskPath(id) + '/events?' + new URLSearchParams({ after: String(after) }),
   };

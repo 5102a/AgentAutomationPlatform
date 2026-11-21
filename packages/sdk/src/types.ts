@@ -265,3 +265,71 @@ export interface DecisionInboxView {
   pendingReviews: TaskSummary[];
   totalPending: number;
 }
+
+export type RerunSkipReason =
+  | 'delivered'
+  | 'rejected'
+  | 'already-replanned'
+  | 'in-flight'
+  | 'upstream-skipped';
+
+export interface RerunPlanItemView {
+  taskId: string;
+  version: number;
+  bindsVersion: number;
+  depth: number;
+}
+
+export interface RerunPlanView {
+  taskId: string;
+  fromVersion: number;
+  items: RerunPlanItemView[];
+}
+
+export interface RerunPlannedEntryView extends RerunPlanItemView {
+  toVersion?: number;
+  reason?: RerunSkipReason;
+}
+
+export interface RerunOutcomeView {
+  taskId: string;
+  fromVersion: number;
+  planned: RerunPlannedEntryView[];
+  rerun: RerunPlannedEntryView[];
+  skipped: RerunPlannedEntryView[];
+}
+
+export type RoutingProfileId = 'economy' | 'balanced' | 'deep';
+
+export interface RoutingRejectionView {
+  profile: RoutingProfileId;
+  reason: string;
+}
+
+export interface RoutedSubtaskView {
+  key: string;
+  profile: RoutingProfileId;
+  modelTier: 'light' | 'standard' | 'frontier';
+  rule: string;
+  estimatedCostMinor: number;
+  estimatedSteps: number;
+  requiredDepth: number;
+  rejected: RoutingRejectionView[];
+}
+
+export interface RoutingDecisionView {
+  planKey: string;
+  rootTaskId: string;
+  taskId: string;
+  taskVersion: number;
+  projectId: string;
+  profile: RoutingProfileId;
+  rule: string;
+  totalCostMinor: number;
+  totalSteps: number;
+  decisionDigest: string;
+  subtasks: RoutedSubtaskView[];
+  contextId: string;
+  contextVersion: number;
+  createdAt: string;
+}

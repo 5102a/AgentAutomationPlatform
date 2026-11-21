@@ -11,6 +11,7 @@ import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
 import { PgApprovals } from '../postgres/approvals.ts';
 import { PgSharedContext } from '../postgres/context.ts';
 import { migrate } from '../postgres/migrate.ts';
+import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { createApi } from './http.ts';
 import { runRsi } from '../rsi/runner.ts';
@@ -46,12 +47,13 @@ try {
     const tasks = new PgTasks(pool);
     const contexts = new PgSharedContext(pool);
     const approvals = new PgApprovals(pool);
+    const rerun = new PgRerun(pool, tasks);
     if (mode === 'api') {
       const port = Number(process.env.AAP_PORT ?? 8786);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
       const app = await createApi(tasks, source, {
         port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
-        contexts, approvals,
+        contexts, approvals, rerun,
       });
       await app.listen({ host: '127.0.0.1', port });
       if (!stop.signal.aborted) {
@@ -70,7 +72,7 @@ try {
       const capabilities = new Map([
         ...(source ? mvCapabilities(source, artifactDir, options) : []),
         ...jsonlCapabilities(artifactDir),
-        ...leadOrchestrateCapabilities({ tasks, contexts, approvals, artifactDir }),
+        ...leadOrchestrateCapabilities({ tasks, contexts, approvals, rerun, artifactDir }),
         ...(llmBriefEnabled ? llmBriefCapabilities({
           artifactDir,
           ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),

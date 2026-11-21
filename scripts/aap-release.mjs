@@ -46,12 +46,24 @@ export function releasesRoot(root = ROOT) {
   return join(root, '.local', 'releases');
 }
 
+export function uigReleasesRoot(root = ROOT) {
+  return join(releasesRoot(root), 'uig');
+}
+
 function activePath(root) {
   return join(releasesRoot(root), 'active.json');
 }
 
 function historyPath(root) {
   return join(releasesRoot(root), 'history.jsonl');
+}
+
+function uigActivePath(root) {
+  return join(releasesRoot(root), 'uig-active.json');
+}
+
+function uigHistoryPath(root) {
+  return join(releasesRoot(root), 'uig-history.jsonl');
 }
 
 async function exists(path) {
@@ -582,6 +594,250 @@ export async function releaseStatus({ root = ROOT } = {}) {
   return { active, previous: active?.previousSha ?? null, releases: await listReleases(root) };
 }
 
+// ---------------------------------------------------------------------------
+// 独立 UIG 不可变发行通道（M2 / v11e）
+// 与主发行完全分离目录、清单与活动指针：回滚 UIG 不影响后端主发行，
+// 回滚主发行亦不影响已激活的独立 UIG 发行；未激活独立 UIG 时自动回退主发行内置 dist/uig。
+// ---------------------------------------------------------------------------
+
+async function appendUigHistory(root, entry) {
+  await mkdir(releasesRoot(root), { recursive: true });
+  const line = `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`;
+  const handle = await open(uigHistoryPath(root), 'a');
+  try {
+    await handle.writeFile(line, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+/** 从指定检出的已构建 dist/uig 打包独立不可变 UIG 发行。已存在同摘要目录永不覆盖。 */
+export async function packUigRelease({ root = ROOT, source = root, sha } = {}) {
+  if (sha !== undefined && (typeof sha !== 'string' || !SHA.test(sha))) {
+    throw new Error('UIG 发行来源 SHA 必须是 40 位小写 Git SHA。');
+  }
+  const checkout = resolve(source);
+  const uigSource = join(checkout, 'dist', 'uig');
+  const sourceInfo = await lstat(uigSource).catch(() => null);
+  if (!sourceInfo || !sourceInfo.isDirectory() || sourceInfo.isSymbolicLink()) {
+    throw new Error('缺少已构建的独立 UIG 产物目录：dist/uig');
+  }
+  await assertPlainTree(uigSource);
+
+  const uigRoot = uigReleasesRoot(root);
+  await mkdir(uigRoot, { recursive: true });
+  const staging = join(uigRoot, `.staging-uig-${randomUUID()}`);
+  await mkdir(join(staging, 'dist'), { recursive: true });
+  try {
+    await cp(uigSource, join(staging, 'dist', 'uig'), { recursive: true, dereference: false });
+    const rawPaths = await walk(join(staging, 'dist', 'uig'));
+    if (rawPaths.length === 0) throw new Error('dist/uig 目录为空，拒绝打包。');
+    const files = [];
+    for (const file of rawPaths) files.push(await fileEntry(staging, file));
+    files.sort((a, b) => a.path.localeCompare(b.path));
+    if (!files.some(item => item.path === UIG_ENTRY)) {
+      throw new Error(`独立 UIG 产物缺少入口：${UIG_ENTRY}`);
+    }
+    const meta = computeUigMetadata(files);
+    const target = join(uigRoot, meta.bundleSha256);
+    if (await exists(target)) {
+      throw new Error(`独立 UIG 发行 ${meta.bundleSha256} 已存在，不覆盖已验证版本。`);
+    }
+    const manifest = {
+      version: 1,
+      kind: 'uig',
+      bundleSha256: meta.bundleSha256,
+      sourceSha: sha ?? null,
+      createdAt: new Date().toISOString(),
+      entry: meta.entry,
+      fileCount: meta.fileCount,
+      files,
+    };
+    await writeFileAtomic(join(staging, 'uig-release.json'), `${JSON.stringify(manifest, null, 2)}\n`);
+    await rename(staging, target);
+    await appendUigHistory(root, {
+      event: 'uig.packed',
+      bundleSha256: manifest.bundleSha256,
+      sourceSha: manifest.sourceSha,
+    });
+    return manifest;
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+/** 校验独立 UIG 发行目录的清单、每文件 SHA-256、无清单外文件以及整体 bundleSha256。 */
+export async function verifyUigRelease({ root = ROOT, bundleSha256 } = {}) {
+  if (typeof bundleSha256 !== 'string' || !DIGEST.test(bundleSha256)) {
+    throw new Error('独立 UIG 发行需要 64 位小写 SHA-256 bundleSha256。');
+  }
+  const folder = join(uigReleasesRoot(root), bundleSha256);
+  let raw;
+  try {
+    raw = await readFile(join(folder, 'uig-release.json'), 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') throw new Error('独立 UIG 发行清单不存在。');
+    throw error;
+  }
+  let manifest;
+  try {
+    manifest = JSON.parse(raw);
+  } catch {
+    throw new Error('独立 UIG 发行清单不是有效 JSON。');
+  }
+  if (!manifest || manifest.version !== 1 || manifest.kind !== 'uig' ||
+      manifest.bundleSha256 !== bundleSha256) {
+    throw new Error('独立 UIG 发行清单与摘要不符。');
+  }
+  if (manifest.sourceSha !== null && manifest.sourceSha !== undefined &&
+      (typeof manifest.sourceSha !== 'string' || !SHA.test(manifest.sourceSha))) {
+    throw new Error('独立 UIG 发行来源 SHA 无效。');
+  }
+  if (manifest.entry !== UIG_ENTRY) {
+    throw new Error(`独立 UIG 发行入口无效（${String(manifest.entry)}）。`);
+  }
+  if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
+    throw new Error('独立 UIG 发行清单缺少文件摘要。');
+  }
+
+  const declared = new Map();
+  for (const item of manifest.files) {
+    if (!item || typeof item !== 'object') throw new Error('独立 UIG 发行文件项无效。');
+    const key = safeRelative(item.path);
+    if (!key.startsWith(UIG_PREFIX)) throw new Error(`独立 UIG 发行路径越界（${key}）。`);
+    if (declared.has(key)) throw new Error('独立 UIG 发行清单包含重复文件。');
+    if (typeof item.sha256 !== 'string' || !DIGEST.test(item.sha256) ||
+        !Number.isSafeInteger(item.bytes) || item.bytes < 0) {
+      throw new Error(`独立 UIG 发行文件摘要无效（${key}）。`);
+    }
+    const path = join(folder, ...key.split('/'));
+    const info = await lstat(path).catch(() => null);
+    if (!info || !info.isFile() || info.isSymbolicLink()) {
+      throw new Error(`独立 UIG 发行文件缺失或不是普通文件（${key}）。`);
+    }
+    if (info.size !== item.bytes || await sha256File(path) !== item.sha256) {
+      throw new Error(`独立 UIG 发行文件被篡改（${key}）。`);
+    }
+    declared.set(key, item);
+  }
+  if (!declared.has(UIG_ENTRY)) {
+    throw new Error(`独立 UIG 发行缺少入口文件（${UIG_ENTRY}）。`);
+  }
+
+  // 顶层只允许 uig-release.json 和 dist/；dist/ 下只允许 uig/；dist/uig/ 下不得含清单外文件。
+  for (const entry of await readdir(folder, { withFileTypes: true })) {
+    if (entry.name === 'uig-release.json' && entry.isFile()) continue;
+    if (entry.name === 'dist' && entry.isDirectory()) continue;
+    throw new Error(`独立 UIG 发行根目录包含清单外条目（${entry.name}）。`);
+  }
+  for (const entry of await readdir(join(folder, 'dist'), { withFileTypes: true })) {
+    if (entry.name === 'uig' && entry.isDirectory()) continue;
+    throw new Error(`独立 UIG 发行 dist 目录包含清单外条目（${entry.name}）。`);
+  }
+  const actualPaths = await walk(join(folder, 'dist', 'uig'));
+  const actual = [];
+  for (const file of actualPaths) actual.push(await fileEntry(folder, file));
+  if (actual.length !== declared.size) {
+    throw new Error('独立 UIG 发行文件集合与清单不符。');
+  }
+  for (const item of actual) {
+    if (!declared.has(item.path)) {
+      throw new Error(`独立 UIG 发行包含清单外文件（${item.path}）。`);
+    }
+  }
+  const computed = computeUigMetadata(actual);
+  if (computed.fileCount !== manifest.fileCount || computed.bundleSha256 !== bundleSha256) {
+    throw new Error('独立 UIG 发行汇总摘要不符。');
+  }
+  return { manifest, folder, uiDir: join(folder, 'dist', 'uig'), files: declared };
+}
+
+/** 读取独立 UIG 活动指针；仅文件不存在时返回 null（回退至主发行内置 dist/uig）。 */
+export async function readActiveUig({ root = ROOT } = {}) {
+  let raw;
+  try {
+    raw = await readFile(uigActivePath(root), 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  let pointer;
+  try {
+    pointer = JSON.parse(raw);
+  } catch {
+    throw new Error('独立 UIG 活动指针不是有效 JSON。');
+  }
+  if (!pointer || pointer.version !== 1 || !DIGEST.test(pointer.bundleSha256 ?? '')) {
+    throw new Error('独立 UIG 活动指针格式无效。');
+  }
+  if (pointer.previousBundleSha256 !== null && pointer.previousBundleSha256 !== undefined &&
+      !DIGEST.test(pointer.previousBundleSha256)) {
+    throw new Error('独立 UIG 前一活动摘要无效。');
+  }
+  return pointer;
+}
+
+/** 校验后激活独立 UIG 发行指针，绝不改动主发行指针。 */
+export async function activateUigRelease({ root = ROOT, bundleSha256 } = {}) {
+  const verified = await verifyUigRelease({ root, bundleSha256 });
+  const current = await readActiveUig({ root });
+  if (current?.bundleSha256 === bundleSha256) return current;
+  const pointer = {
+    version: 1,
+    bundleSha256,
+    sourceSha: verified.manifest.sourceSha ?? null,
+    previousBundleSha256: current?.bundleSha256 ?? null,
+    activatedAt: new Date().toISOString(),
+  };
+  await mkdir(releasesRoot(root), { recursive: true });
+  await writeFileAtomic(uigActivePath(root), `${JSON.stringify(pointer, null, 2)}\n`);
+  await appendUigHistory(root, {
+    event: 'uig.activated',
+    bundleSha256,
+    previousBundleSha256: pointer.previousBundleSha256,
+  });
+  return pointer;
+}
+
+/** 回滚独立 UIG 指针到前一已验证 UIG 发行，绝不改动主发行指针。 */
+export async function rollbackUigRelease({ root = ROOT } = {}) {
+  const current = await readActiveUig({ root });
+  if (!current) throw new Error('没有活动独立 UIG 发行，无法回滚。');
+  if (!current.previousBundleSha256) throw new Error('没有可回滚的前一独立 UIG 发行。');
+  const verified = await verifyUigRelease({ root, bundleSha256: current.previousBundleSha256 });
+  const pointer = {
+    version: 1,
+    bundleSha256: current.previousBundleSha256,
+    sourceSha: verified.manifest.sourceSha ?? null,
+    previousBundleSha256: current.bundleSha256,
+    activatedAt: new Date().toISOString(),
+  };
+  await mkdir(releasesRoot(root), { recursive: true });
+  await writeFileAtomic(uigActivePath(root), `${JSON.stringify(pointer, null, 2)}\n`);
+  await appendUigHistory(root, {
+    event: 'uig.rolledback',
+    bundleSha256: pointer.bundleSha256,
+    from: current.bundleSha256,
+  });
+  return pointer;
+}
+
+export async function uigReleaseStatus({ root = ROOT } = {}) {
+  const active = await readActiveUig({ root });
+  const entries = await readdir(uigReleasesRoot(root), { withFileTypes: true }).catch(() => []);
+  const releases = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !DIGEST.test(entry.name)) continue;
+    const verified = await verifyUigRelease({ root, bundleSha256: entry.name })
+      .then(() => true, () => false);
+    releases.push({ bundleSha256: entry.name, verified });
+  }
+  releases.sort((a, b) => a.bundleSha256.localeCompare(b.bundleSha256));
+  return { active, previous: active?.previousBundleSha256 ?? null, releases };
+}
+
 function usage() {
   return [
     '用法：node scripts/aap-release.mjs <命令>',
@@ -590,6 +846,11 @@ function usage() {
     '  activate --sha <SHA>   校验后切换活动发行',
     '  rollback               回滚到前一已验证发行',
     '  status                 显示活动版本、前一版本和发行列表',
+    '  uig-pack [--sha <40位SHA>] [--source <检出>]  独立打包 dist/uig 不可变发行',
+    '  uig-verify [--bundle <64位SHA>]               校验独立 UIG 发行',
+    '  uig-activate --bundle <64位SHA>               校验后激活独立 UIG 指针',
+    '  uig-rollback                                  回滚独立 UIG 指针（不影响主发行）',
+    '  uig-status                                    显示独立 UIG 活动版本与发行列表',
   ].join('\n');
 }
 
@@ -600,6 +861,7 @@ async function main() {
     return index >= 0 ? rest[index + 1] : undefined;
   };
   const sha = flag('--sha');
+  const bundle = flag('--bundle');
   if (command === 'pack') {
     const source = flag('--source');
     const manifest = await packRelease({ sha, ...(source ? { source } : {}) });
@@ -616,6 +878,22 @@ async function main() {
     console.log(JSON.stringify(await rollbackRelease()));
   } else if (command === 'status') {
     console.log(JSON.stringify(await releaseStatus(), null, 2));
+  } else if (command === 'uig-pack') {
+    const source = flag('--source');
+    const manifest = await packUigRelease({ ...(sha ? { sha } : {}), ...(source ? { source } : {}) });
+    console.log(JSON.stringify({ packedUig: manifest.bundleSha256, files: manifest.fileCount }));
+  } else if (command === 'uig-verify') {
+    const target = bundle ?? (await readActiveUig())?.bundleSha256;
+    if (!target) throw new Error('没有活动独立 UIG 发行，请提供 --bundle。');
+    const result = await verifyUigRelease({ bundleSha256: target });
+    console.log(JSON.stringify({ verifiedUig: result.manifest.bundleSha256, files: result.files.size }));
+  } else if (command === 'uig-activate') {
+    if (!bundle) throw new Error('uig-activate 需要 --bundle。');
+    console.log(JSON.stringify(await activateUigRelease({ bundleSha256: bundle })));
+  } else if (command === 'uig-rollback') {
+    console.log(JSON.stringify(await rollbackUigRelease()));
+  } else if (command === 'uig-status') {
+    console.log(JSON.stringify(await uigReleaseStatus(), null, 2));
   } else {
     console.log(usage());
     if (command && command !== 'help' && command !== '--help') process.exitCode = 1;

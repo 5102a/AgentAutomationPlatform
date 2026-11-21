@@ -10,8 +10,9 @@ import {
   clipInput, decisionBody, jsonlInput, replanBody, submitBody, uuid, workflowInput, type Replan, type Submit,
 } from '../contracts.ts';
 import type {
-  ApprovalDecisionRequest, ApprovalView, DecisionInboxView, SharedContextView, TaskDecision,
-  TaskDelegationEdge, TaskSummary, TaskTreeNode, TaskTreeView, WriteSharedContextRequest,
+  ApprovalDecisionRequest, ApprovalView, DecisionInboxView, RerunOutcomeView, RerunPlanView,
+  RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskSummary,
+  TaskTreeNode, TaskTreeView, WriteSharedContextRequest,
 } from '@aap/sdk';
 import type { Source } from '../mv/source.ts';
 import { artifactExtension, artifactFile, fileSha256 } from '../artifacts.ts';
@@ -31,6 +32,7 @@ import {
 import {
   ContextAccessDenied, ContextMissing, PgSharedContext, type SharedContextRecord,
 } from '../postgres/context.ts';
+import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks, TaskConflict, TaskMissing, type Workflow } from '../postgres/tasks.ts';
 
 const idParams = Type.Object({ id: uuid });
@@ -67,6 +69,15 @@ const approvalDecisionBody = Type.Object({
   decision: Type.Union([Type.Literal('approved'), Type.Literal('rejected'), Type.Literal('cancelled')]),
   decisionBy: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
   decisionNote: Type.Optional(Type.Union([Type.String({ maxLength: 2000 }), Type.Null()])),
+}, { additionalProperties: false });
+const rerunPlanQuery = Type.Object({
+  fromVersion: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,5}$' })),
+}, { additionalProperties: false });
+const rerunTriggerBody = Type.Object({
+  fromVersion: Type.Integer({ minimum: 1, maximum: 1_000_000 }),
+}, { additionalProperties: false });
+const routingQuery = Type.Object({
+  projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
 }, { additionalProperties: false });
 
 type TaskContextsQuery = Static<typeof taskContextsQuery>;
@@ -270,6 +281,7 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   workflows?: readonly RegisteredWorkflow[];
   contexts?: PgSharedContext;
   approvals?: PgApprovals;
+  rerun?: PgRerun;
 }) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
@@ -282,6 +294,7 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   const leadOrchestrate = leadOrchestrateWorkflow();
   const contexts = options.contexts ?? new PgSharedContext(tasks.pool);
   const approvals = options.approvals ?? new PgApprovals(tasks.pool);
+  const rerun = options.rerun ?? new PgRerun(tasks.pool, tasks);
   // The ACP workflow is only registered when a confirmed source is configured.
   // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflows.
   const workflows: RegisteredWorkflow[] = [
@@ -520,6 +533,89 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     return { version: await tasks.replan(request.params.id, request.body.version, selected.flow,
       old => selected.prepare?.(request.body.input, old) ?? request.body.input, undefined, request.body.goal) };
   });
+
+  app.get<{ Params: { id: string }; Querystring: { fromVersion?: string } }>(
+    `${prefix}/tasks/:id/rerun-plan`,
+    { schema: { params: idParams, querystring: rerunPlanQuery } },
+    async (request, reply) => {
+      const detail = await tasks.snapshot(request.params.id);
+      const fromVersion = request.query.fromVersion !== undefined
+        ? Number(request.query.fromVersion)
+        : detail.task.version;
+      const plan = await rerun.planDownstream(request.params.id, fromVersion);
+      const view: RerunPlanView = {
+        taskId: plan.taskId,
+        fromVersion: plan.fromVersion,
+        items: plan.items.map(item => ({
+          taskId: item.taskId,
+          version: item.version,
+          bindsVersion: item.bindsVersion,
+          depth: item.depth,
+        })),
+      };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
+
+  app.post<{ Params: { id: string }; Body: { fromVersion: number } }>(
+    `${prefix}/tasks/:id/rerun`,
+    { schema: { params: idParams, body: rerunTriggerBody } },
+    async (request, reply) => {
+      const outcome = await rerun.recomputeDownstream(request.params.id, request.body.fromVersion);
+      const view: RerunOutcomeView = {
+        taskId: outcome.taskId,
+        fromVersion: outcome.fromVersion,
+        planned: outcome.planned.map(item => ({ ...item })),
+        rerun: outcome.rerun.map(item => ({ ...item })),
+        skipped: outcome.skipped.map(item => ({ ...item })),
+      };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
+
+  app.get<{ Params: { id: string }; Querystring: { projectId: string } }>(
+    `${prefix}/tasks/:id/routing`,
+    { schema: { params: idParams, querystring: routingQuery } },
+    async (request, reply) => {
+      const detail = await tasks.snapshot(request.params.id);
+      const deps = await tasks.dependencies(request.params.id, detail.task.version);
+      const records = await contexts.readAuthorizedContexts(
+        {
+          taskId: request.params.id,
+          projectId: request.query.projectId.trim(),
+          authorizedUpstreamTaskIds: deps.map(dep => dep.taskId),
+        },
+        {
+          scope: 'task',
+          scopeId: request.params.id,
+          key: 'routing_decision',
+          latestOnly: true,
+        },
+      );
+      const latest = records[0];
+      if (!latest) throw new ContextMissing('当前任务尚未记录路由决策。');
+      const payload = latest.payload as Record<string, unknown>;
+      const view: RoutingDecisionView = {
+        planKey: String(payload.planKey ?? ''),
+        rootTaskId: String(payload.rootTaskId ?? latest.scopeId),
+        taskId: String(payload.taskId ?? latest.scopeId),
+        taskVersion: Number(payload.taskVersion ?? detail.task.version),
+        projectId: latest.projectId,
+        profile: payload.profile as RoutingDecisionView['profile'],
+        rule: String(payload.rule ?? ''),
+        totalCostMinor: Number(payload.totalCostMinor ?? 0),
+        totalSteps: Number(payload.totalSteps ?? 0),
+        decisionDigest: String(payload.decisionDigest ?? ''),
+        subtasks: Array.isArray(payload.subtasks)
+          ? (payload.subtasks as RoutingDecisionView['subtasks'])
+          : [],
+        contextId: latest.id,
+        contextVersion: latest.version,
+        createdAt: latest.createdAt,
+      };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
 
   app.post<{ Params: { id: string }; Body: TaskDecision }>(`${prefix}/tasks/:id/decision`, {
     schema: { params: idParams, body: decisionBody },

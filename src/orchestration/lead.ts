@@ -10,7 +10,15 @@ import { workflowInput } from '../contracts.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { ApprovalConflict, type ApprovalRecord, type PgApprovals } from '../postgres/approvals.ts';
 import type { PgSharedContext } from '../postgres/context.ts';
+import type { PgRerun } from '../postgres/rerun.ts';
 import { TaskConflict, type PgTasks, type Workflow } from '../postgres/tasks.ts';
+import {
+  MAX_ROUTING_COST_MINOR,
+  MAX_ROUTING_STEPS,
+  routePlan,
+  type RoutingBudget,
+  type RoutingDecision,
+} from './router.ts';
 
 export const LEAD_ORCHESTRATE_WORKFLOW_ID = 'agent.lead-orchestrate.v1';
 export const DEFAULT_MAX_DELEGATION_DEPTH = 2;
@@ -31,6 +39,14 @@ const leadSubtaskSchema = Type.Object({
   workflow: Type.Literal('local.jsonl-summary.v1'),
   input: workflowInput,
   needs: Type.Optional(Type.Array(subtaskKeySchema, { minItems: 0, maxItems: MAX_ORCHESTRATED_SUBTASKS - 1 })),
+  requiredDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_DELEGATION_DEPTH })),
+  deepIntent: Type.Optional(Type.Boolean()),
+}, { additionalProperties: false });
+
+const leadBudgetSchema = Type.Object({
+  maxCostMinor: Type.Integer({ minimum: 1, maximum: MAX_ROUTING_COST_MINOR }),
+  maxSteps: Type.Integer({ minimum: 1, maximum: MAX_ROUTING_STEPS }),
+  maxDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_DELEGATION_DEPTH })),
 }, { additionalProperties: false });
 
 export const leadOrchestrateInput = Type.Object({
@@ -40,6 +56,7 @@ export const leadOrchestrateInput = Type.Object({
   approvalTitle: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
   approvalReason: Type.Optional(Type.String({ minLength: 1, maxLength: 1000, pattern: '\\S' })),
   maxDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_DELEGATION_DEPTH })),
+  budget: Type.Optional(leadBudgetSchema),
 }, { additionalProperties: false });
 
 export type LeadOrchestrateInput = Static<typeof leadOrchestrateInput>;
@@ -51,6 +68,8 @@ export interface NormalizedLeadSubtask {
   readonly workflow: 'local.jsonl-summary.v1';
   readonly input: JsonObject;
   readonly needs: readonly string[];
+  readonly requiredDepth?: number;
+  readonly deepIntent?: boolean;
 }
 
 export interface ParsedLeadOrchestrateInput {
@@ -61,6 +80,8 @@ export interface ParsedLeadOrchestrateInput {
   readonly approvalTitle?: string;
   readonly approvalReason?: string;
   readonly maxDepth: number;
+  readonly budget: RoutingBudget;
+  readonly routing: RoutingDecision;
   readonly planDigest: string;
 }
 
@@ -68,6 +89,7 @@ export interface LeadOrchestrateCapabilityOptions {
   readonly tasks: PgTasks;
   readonly contexts: PgSharedContext;
   readonly approvals: PgApprovals;
+  readonly rerun?: PgRerun;
   readonly artifactDir: string;
 }
 
@@ -101,6 +123,10 @@ const decomposeOutputSchema = Type.Object({
   planDigest: checksumSchema,
   planContextId: Type.String({ minLength: 1, maxLength: 200 }),
   planContextVersion: Type.Integer({ minimum: 1 }),
+  routingDecisionDigest: checksumSchema,
+  routingProfile: Type.Union([Type.Literal('economy'), Type.Literal('balanced'), Type.Literal('deep')]),
+  routingContextId: Type.String({ minLength: 1, maxLength: 200 }),
+  routingContextVersion: Type.Integer({ minimum: 1 }),
   currentDepth: Type.Integer({ minimum: 0 }),
   maxDepth: Type.Integer({ minimum: 1, maximum: MAX_DELEGATION_DEPTH }),
   requireApproval: Type.Boolean(),
@@ -262,6 +288,8 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
       workflow: subtask.workflow,
       input: subtask.input,
       needs: subtask.needs ? [...subtask.needs] : [],
+      ...(subtask.requiredDepth !== undefined ? { requiredDepth: subtask.requiredDepth } : {}),
+      ...(subtask.deepIntent !== undefined ? { deepIntent: subtask.deepIntent } : {}),
     };
   });
 
@@ -270,21 +298,42 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
   const approvalTitle = input.approvalTitle?.trim();
   const approvalReason = input.approvalReason?.trim();
 
+  const budget: RoutingBudget = {
+    maxCostMinor: input.budget?.maxCostMinor ?? Math.max(200, ordered.length * 100),
+    maxSteps: input.budget?.maxSteps ?? Math.max(8, ordered.length * 2),
+    maxDepth: input.budget?.maxDepth ?? maxDepth,
+  };
+
   const digestSource: JsonObject = {
     projectId,
     maxDepth,
     requireApproval,
+    ...(input.budget ? { budget: { ...budget } } : {}),
     subtasks: ordered.map(item => ({
       key: item.key,
       title: item.title,
       workflow: item.workflow,
       input: item.input,
       needs: [...item.needs],
+      ...(item.requiredDepth !== undefined ? { requiredDepth: item.requiredDepth } : {}),
+      ...(item.deepIntent !== undefined ? { deepIntent: item.deepIntent } : {}),
     })),
   };
   const planDigest = createHash('sha256')
     .update(canonicalJson(digestSource), 'utf8')
     .digest('hex');
+
+  const routing = routePlan({
+    planKey: `${projectId}:${planDigest.slice(0, 16)}`,
+    budget,
+    subtasks: ordered.map(item => ({
+      key: item.key,
+      capabilities: [item.workflow],
+      inputUnits: Math.min(1_000_000, Buffer.byteLength(canonicalJson(item.input), 'utf8')),
+      ...(item.requiredDepth !== undefined ? { requiredDepth: item.requiredDepth } : {}),
+      ...(item.deepIntent !== undefined ? { deepIntent: item.deepIntent } : {}),
+    })),
+  });
 
   return {
     projectId,
@@ -294,6 +343,8 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
     ...(approvalTitle !== undefined ? { approvalTitle } : {}),
     ...(approvalReason !== undefined ? { approvalReason } : {}),
     maxDepth,
+    budget,
+    routing,
     planDigest,
   };
 }
@@ -422,7 +473,7 @@ export async function advanceLeadApprovalStep(
 }
 
 export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOptions): Map<string, Capability> {
-  const { tasks, contexts, approvals } = options;
+  const { tasks, contexts, approvals, rerun } = options;
   const dir = resolve(options.artifactDir);
   const childWorkflow = jsonlWorkflow();
 
@@ -445,10 +496,13 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       visibility: 'project_shared',
       payload: {
         schema: 'lead-orchestration-plan-v1',
+        rootTaskId: claim.taskId,
         taskId: claim.taskId,
         taskVersion: claim.version,
         projectId: parsed.projectId,
         planDigest: parsed.planDigest,
+        routingDecisionDigest: parsed.routing.decisionDigest,
+        routingProfile: parsed.routing.profile,
         currentDepth,
         maxDepth: parsed.maxDepth,
         requireApproval: parsed.requireApproval,
@@ -464,11 +518,48 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       },
     });
 
+    const routingRecord = await contexts.writeContext({
+      scope: 'task',
+      scopeId: claim.taskId,
+      projectId: parsed.projectId,
+      key: 'routing_decision',
+      authorTaskId: claim.taskId,
+      visibility: 'project_shared',
+      payload: {
+        schema: 'lead-routing-decision-v1',
+        rootTaskId: claim.taskId,
+        taskId: claim.taskId,
+        taskVersion: claim.version,
+        projectId: parsed.projectId,
+        planKey: parsed.routing.planKey,
+        planDigest: parsed.planDigest,
+        profile: parsed.routing.profile,
+        rule: parsed.routing.rule,
+        totalCostMinor: parsed.routing.totalCostMinor,
+        totalSteps: parsed.routing.totalSteps,
+        decisionDigest: parsed.routing.decisionDigest,
+        subtasks: parsed.routing.subtasks.map(item => ({
+          key: item.key,
+          profile: item.profile,
+          modelTier: item.modelTier,
+          rule: item.rule,
+          estimatedCostMinor: item.estimatedCostMinor,
+          estimatedSteps: item.estimatedSteps,
+          requiredDepth: item.requiredDepth,
+          rejected: item.rejected.map(rej => ({ profile: rej.profile, reason: rej.reason })),
+        })),
+      },
+    });
+
     return {
       projectId: parsed.projectId,
       planDigest: parsed.planDigest,
       planContextId: planRecord.id,
       planContextVersion: planRecord.version,
+      routingDecisionDigest: parsed.routing.decisionDigest,
+      routingProfile: parsed.routing.profile,
+      routingContextId: routingRecord.id,
+      routingContextVersion: routingRecord.version,
       currentDepth,
       maxDepth: parsed.maxDepth,
       requireApproval: parsed.requireApproval,
@@ -608,7 +699,7 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       await approvals.assertApproved(delegated.approvalId, claim.taskId);
     }
 
-    // 独立核对共享上下文中的拆解计划记录。
+    // 独立核对共享上下文中的拆解计划与路由决策记录。
     const planContext = await contexts.assertCanReadContext(
       { taskId: claim.taskId, projectId: parsed.projectId },
       decomposed.planContextId,
@@ -619,6 +710,18 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       || planContext.payload.planDigest !== parsed.planDigest
     ) {
       throw new Error('验收失败：共享上下文中的 orchestration_plan 与当前计划版本不匹配。');
+    }
+
+    const routingContext = await contexts.assertCanReadContext(
+      { taskId: claim.taskId, projectId: parsed.projectId },
+      decomposed.routingContextId,
+    );
+    if (
+      routingContext.key !== 'routing_decision'
+      || routingContext.version !== decomposed.routingContextVersion
+      || routingContext.payload.decisionDigest !== parsed.routing.decisionDigest
+    ) {
+      throw new Error('验收失败：共享上下文中的 routing_decision 与当前路由摘要不匹配。');
     }
 
     // 独立核对所有委派子任务记录与跨任务依赖绑定。
@@ -667,74 +770,99 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
 
     const receipt: JsonObject = {
       schema: 'lead-orchestrate-receipt-v1',
+      rootTaskId: claim.taskId,
       taskId: claim.taskId,
       taskVersion: claim.version,
       projectId: parsed.projectId,
       planDigest: parsed.planDigest,
+      routingDecisionDigest: parsed.routing.decisionDigest,
+      routingProfile: parsed.routing.profile,
       approvalId: delegated.approvalId,
       planContextId: decomposed.planContextId,
       planContextVersion: decomposed.planContextVersion,
+      routingContextId: decomposed.routingContextId,
+      routingContextVersion: decomposed.routingContextVersion,
       childTaskIds: [...delegated.childTaskIds],
       subtasks: subtaskReceipts,
     };
 
-    await mkdir(dir, { recursive: true });
-    const artifactId = claim.stepId;
-    const outputPath = join(dir, artifactName(artifactId, 'json'));
-    const rendered = `${JSON.stringify(receipt, null, 2)}\n`;
-    await materialize(outputPath, rendered, signal);
+    const writeDelivery = async () => {
+      await mkdir(dir, { recursive: true });
+      const artifactId = claim.stepId;
+      const outputPath = join(dir, artifactName(artifactId, 'json'));
+      const rendered = `${JSON.stringify(receipt, null, 2)}\n`;
+      await materialize(outputPath, rendered, signal);
 
-    const sha256 = await fileSha256(outputPath, signal);
-    const bytes = (await stat(outputPath)).size;
-    if (bytes < 1) {
-      throw new Error('验收失败：树状编排回执产物为空文件。');
-    }
+      const sha256 = await fileSha256(outputPath, signal);
+      const bytes = (await stat(outputPath)).size;
+      if (bytes < 1) {
+        throw new Error('验收失败：树状编排回执产物为空文件。');
+      }
 
-    // 幂等写入交接摘要到共享上下文，避免同步骤重试造成无意义版本膨胀。
-    const existingHandoffs = await contexts.readAuthorizedContexts(
-      { taskId: claim.taskId, projectId: parsed.projectId },
-      { scope: 'task', scopeId: claim.taskId, key: 'handoff_summary', latestOnly: true },
-    );
-    const latestHandoff = existingHandoffs[0];
-    const handoffRecord = latestHandoff
-      && latestHandoff.payload.taskVersion === claim.version
-      && latestHandoff.payload.artifactId === artifactId
-      && latestHandoff.payload.sha256 === sha256
-      ? latestHandoff
-      : await contexts.writeContext({
-        scope: 'task',
-        scopeId: claim.taskId,
-        projectId: parsed.projectId,
-        key: 'handoff_summary',
-        authorTaskId: claim.taskId,
-        visibility: 'project_shared',
-        payload: {
-          schema: 'lead-handoff-summary-v1',
-          taskId: claim.taskId,
-          taskVersion: claim.version,
+      // 幂等写入交接摘要到共享上下文，避免同步骤重试造成无意义版本膨胀。
+      const existingHandoffs = await contexts.readAuthorizedContexts(
+        { taskId: claim.taskId, projectId: parsed.projectId },
+        { scope: 'task', scopeId: claim.taskId, key: 'handoff_summary', latestOnly: true },
+      );
+      const latestHandoff = existingHandoffs[0];
+      const handoffRecord = latestHandoff
+        && latestHandoff.payload.taskVersion === claim.version
+        && latestHandoff.payload.artifactId === artifactId
+        && latestHandoff.payload.sha256 === sha256
+        ? latestHandoff
+        : await contexts.writeContext({
+          scope: 'task',
+          scopeId: claim.taskId,
           projectId: parsed.projectId,
-          planDigest: parsed.planDigest,
-          approvalId: delegated.approvalId,
-          planContextVersion: decomposed.planContextVersion,
-          childTaskIds: [...delegated.childTaskIds],
-          artifactId,
-          sha256,
-          bytes,
-        },
-      });
+          key: 'handoff_summary',
+          authorTaskId: claim.taskId,
+          visibility: 'project_shared',
+          payload: {
+            schema: 'lead-handoff-summary-v1',
+            rootTaskId: claim.taskId,
+            taskId: claim.taskId,
+            taskVersion: claim.version,
+            projectId: parsed.projectId,
+            planDigest: parsed.planDigest,
+            routingDecisionDigest: parsed.routing.decisionDigest,
+            routingProfile: parsed.routing.profile,
+            approvalId: delegated.approvalId,
+            planContextVersion: decomposed.planContextVersion,
+            childTaskIds: [...delegated.childTaskIds],
+            artifactId,
+            sha256,
+            bytes,
+          },
+        });
+
+      return { artifactId, sha256, bytes, handoffRecord };
+    };
+
+    const { artifactId, sha256, bytes, handoffRecord } = rerun
+      ? await rerun.withResource(
+        `lead-handoff/${parsed.projectId}/${claim.taskId}`,
+        { taskId: claim.taskId, version: claim.version },
+        30_000,
+        writeDelivery,
+      )
+      : await writeDelivery();
 
     return {
       artifactId,
       sha256,
       bytes,
+      rootTaskId: claim.taskId,
       projectId: parsed.projectId,
       planDigest: parsed.planDigest,
+      routingDecisionDigest: parsed.routing.decisionDigest,
+      routingProfile: parsed.routing.profile,
       approvalId: delegated.approvalId,
       childTaskIds: [...delegated.childTaskIds],
       planContextVersion: decomposed.planContextVersion,
+      routingContextVersion: decomposed.routingContextVersion,
       handoffContextId: handoffRecord.id,
       handoffContextVersion: handoffRecord.version,
-      checks: ['委派深度', '子任务DAG无环', '人工审批门禁', '委派记录核对', '共享上下文回执', '产物哈希'],
+      checks: ['委派深度', '路由决策摘要', '子任务DAG无环', '人工审批门禁', '委派记录核对', '共享上下文回执', '产物哈希'],
     };
   };
 

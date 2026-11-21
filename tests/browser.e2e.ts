@@ -10,6 +10,9 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import pg from 'pg';
 import { createClient } from '@aap/sdk';
+import { advanceLeadApprovalStep, LEAD_ORCHESTRATE_WORKFLOW_ID } from '../src/orchestration/lead.ts';
+import { PgApprovals } from '../src/postgres/approvals.ts';
+import { PgTasks } from '../src/postgres/tasks.ts';
 
 const database = process.env.AAP_TEST_DATABASE_URL;
 const chrome = process.env.AAP_CHROME;
@@ -69,7 +72,7 @@ try {
     page.on('pageerror', error => pageErrors.push(error.message));
     await page.goto(origin);
     await page.getByText('本机已连接').waitFor();
-    await page.getByLabel('任务名称').fill('桌面闭环验收');
+    await page.getByLabel('任务名称', { exact: true }).fill('桌面闭环验收');
     await page.getByLabel('目标时长（秒）', { exact: true }).fill('30');
     await page.getByRole('button', { name: '派发短片任务' }).click();
     await page.getByRole('heading', { name: '桌面闭环验收', exact: true }).waitFor();
@@ -159,8 +162,91 @@ try {
     await page.getByRole('button', { name: '通过并交付' }).click();
     await page.getByRole('main').getByText('已交付', { exact: true }).waitFor();
     assert.equal((await detail()).task.status, 'delivered');
-    assert.deepEqual(pageErrors, []);
-    console.log(JSON.stringify({ result: 'browser passed', recoveredAttempts: first.steps[0].attempt, media, versions: [1, 2] }));
+
+    // M1/M2 UIG「待我决定」聚合收件箱 + 树状任务审批续跑 + 任务树决策效率基线采集
+    const scopedPool = new pg.Pool({ connectionString: scoped.toString() });
+    try {
+      const leadId = randomUUID();
+      const approvalTitle = '批准浏览器闭环树状委派';
+      await client.createTask({
+        workflow: LEAD_ORCHESTRATE_WORKFLOW_ID,
+        title: '浏览器决策闭环编排',
+        input: {
+          projectId: 'proj-browser-e2e',
+          requireApproval: true,
+          approvalTitle,
+          approvalReason: '验证 UIG 待我决定收件箱一键审批与任务树联动',
+          maxDepth: 2,
+          subtasks: [
+            {
+              key: 'extract',
+              title: '浏览器子任务-提取',
+              workflow: 'local.jsonl-summary.v1',
+              input: { lines: ['{"k":1}', '{"k":2}'] },
+            },
+            {
+              key: 'aggregate',
+              title: '浏览器子任务-聚合',
+              workflow: 'local.jsonl-summary.v1',
+              input: { lines: ['{"total":3}'] },
+              needs: ['extract'],
+            },
+          ],
+        },
+      }, leadId);
+
+      // 等待 Worker 执行到 delegate 产生 pending 审批项
+      await until(async () => {
+        const inbox = await client.getDecisionInbox();
+        return inbox.pendingApprovals.some(item => item.taskId === leadId);
+      });
+
+      const approvalStart = performance.now();
+      const inboxSection = page.locator('#decision-inbox');
+      const approvalCard = inboxSection.locator('.inbox-card', { hasText: approvalTitle });
+      await approvalCard.waitFor({ timeout: 15000 });
+      await approvalCard.getByRole('button', { name: '批准' }).click();
+      await inboxSection.getByText(`已批准「${approvalTitle}」`).waitFor({ timeout: 15000 });
+      const approvalDecisionMs = Math.round(performance.now() - approvalStart);
+
+      // 批准后推进主任务进入 v2，让运行中的 Worker 自动委派并跑至 review
+      const pgTasks = new PgTasks(scopedPool);
+      const pgApprovals = new PgApprovals(scopedPool);
+      const advanced = await advanceLeadApprovalStep(pgTasks, pgApprovals, leadId);
+      assert.equal(advanced.version, 2);
+
+      await until(async () => (await client.getTask(leadId)).task.status === 'review');
+
+      const reviewStart = performance.now();
+      const reviewCard = inboxSection.locator('.inbox-review-card', { hasText: '浏览器决策闭环编排' });
+      await reviewCard.waitFor({ timeout: 15000 });
+      await reviewCard.click();
+      await page.locator('main').getByText('浏览器子任务-提取').first().waitFor({ timeout: 15000 });
+      await page.locator('main').getByText('浏览器子任务-聚合').first().waitFor({ timeout: 15000 });
+      await page.getByRole('button', { name: '通过并交付' }).click();
+      await page.getByRole('main').getByText('已交付', { exact: true }).waitFor({ timeout: 15000 });
+      const reviewDecisionMs = Math.round(performance.now() - reviewStart);
+
+      assert.equal((await client.getTask(leadId)).task.status, 'delivered');
+      const uigBaseline = {
+        approvalClicks: 1,
+        approvalDecisionMs,
+        reviewClicks: 2,
+        reviewDecisionMs,
+        totalDecisionClicks: 3,
+        totalDecisionMs: approvalDecisionMs + reviewDecisionMs,
+      };
+      assert.deepEqual(pageErrors, []);
+      console.log(JSON.stringify({
+        result: 'browser passed',
+        recoveredAttempts: first.steps[0].attempt,
+        media,
+        versions: [1, 2],
+        uigBaseline,
+      }));
+    } finally {
+      await scopedPool.end();
+    }
   } finally {
     await browser.close();
   }

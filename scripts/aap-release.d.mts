@@ -42,7 +42,27 @@ export interface ReleasePointer {
   activatedAt: string;
 }
 
+export interface UigReleaseManifest {
+  version: 1;
+  kind: 'uig';
+  bundleSha256: string;
+  sourceSha: string | null;
+  createdAt: string;
+  entry: string;
+  fileCount: number;
+  files: ReleaseFile[];
+}
+
+export interface UigReleasePointer {
+  version: 1;
+  bundleSha256: string;
+  sourceSha: string | null;
+  previousBundleSha256: string | null;
+  activatedAt: string;
+}
+
 export function releasesRoot(root?: string): string;
+export function uigReleasesRoot(root?: string): string;
 export function computeUigMetadata(
   files: Iterable<Pick<ReleaseFile, 'path' | 'sha256'>>,
 ): ReleaseUigMetadata;
@@ -57,4 +77,17 @@ export function releaseStatus(options?: { root?: string }): Promise<{
   active: ReleasePointer | null;
   previous: string | null;
   releases: Array<{ sha: string; verified: boolean }>;
+}>;
+export function packUigRelease(options?: { root?: string; source?: string; sha?: string }):
+  Promise<UigReleaseManifest>;
+export function verifyUigRelease(options?: { root?: string; bundleSha256?: string }):
+  Promise<{ manifest: UigReleaseManifest; folder: string; uiDir: string; files: Map<string, ReleaseFile> }>;
+export function readActiveUig(options?: { root?: string }): Promise<UigReleasePointer | null>;
+export function activateUigRelease(options?: { root?: string; bundleSha256?: string }):
+  Promise<UigReleasePointer>;
+export function rollbackUigRelease(options?: { root?: string }): Promise<UigReleasePointer>;
+export function uigReleaseStatus(options?: { root?: string }): Promise<{
+  active: UigReleasePointer | null;
+  previous: string | null;
+  releases: Array<{ bundleSha256: string; verified: boolean }>;
 }>;

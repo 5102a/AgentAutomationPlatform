@@ -360,7 +360,9 @@ PGDATA = LOCAL / "postgres"
 MAIN = ROOT / "dist" / "server" / "main.js"
 RELEASES = LOCAL / "releases"
 ACTIVE = RELEASES / "active.json"
+UIG_ACTIVE = RELEASES / "uig-active.json"
 SHA40 = re.compile(r"^[a-f0-9]{40}$")
+SHA64 = re.compile(r"^[a-f0-9]{64}$")
 
 
 def release_file(folder, name):
@@ -425,6 +427,33 @@ def active_release(log):
     return {"sha": sha, "folder": folder, "manifest": manifest, "main": main, "ui": ui}
 
 
+def active_uig_release(log):
+    """Verify and return the active standalone UIG bundle, or None to fall back to bundled dist/uig."""
+    try:
+        pointer = json.loads(UIG_ACTIVE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return None
+    except Exception:
+        raise RuntimeError("Active UIG release pointer is not valid JSON") from None
+    if not isinstance(pointer, dict) or type(pointer.get("version")) is not int \
+            or pointer.get("version") != 1:
+        raise RuntimeError("Active UIG release pointer has an unknown version")
+    bundle = pointer.get("bundleSha256")
+    if not isinstance(bundle, str) or not SHA64.match(bundle):
+        raise RuntimeError("Active UIG bundle SHA-256 is invalid")
+    if not NODE:
+        raise RuntimeError("Node.js 26 LTS is required")
+    verifier = ROOT / "scripts" / "aap-release.mjs"
+    if not verifier.is_file():
+        raise RuntimeError("Release verifier is missing")
+    verified = run([NODE, verifier, "uig-verify", "--bundle", bundle], log)
+    if verified.returncode != 0:
+        raise RuntimeError(f"Active UIG release failed verification: {bundle}")
+    folder = RELEASES / "uig" / bundle
+    ui = release_file(folder, "dist/uig/index.html")
+    return {"bundleSha256": bundle, "folder": folder, "ui": ui}
+
+
 def run(args, log, **kwargs):
     return subprocess.run(args, cwd=ROOT, env=ENV, stdin=subprocess.DEVNULL,
                           stdout=log, stderr=subprocess.STDOUT,
@@ -477,6 +506,7 @@ def serve(log):
         # valid release can start without a default dist build. The root Node
         # CLI verifies the full release before any release code runs.
         release = active_release(log)
+        uig_release = active_uig_release(log)
         if release:
             main = release["main"]
             ENV["AAP_RELEASE_SHA"] = release["sha"]
@@ -486,6 +516,8 @@ def serve(log):
             main = MAIN
             if not main.is_file():
                 raise RuntimeError("Run build before starting the workbench")
+        if uig_release:
+            print(f"Using standalone UIG release {uig_release['bundleSha256']}", file=log, flush=True)
         core = []
         database = None
         logs = []
@@ -514,15 +546,19 @@ def serve(log):
             for role in roles:
                 logs.append((LOCAL / f"{role}.log").open("ab"))
                 if role == "api" and release:
-                    # The release API must resolve its own dist/uig, while worker
-                    # and RSI keep the repository cwd for media scripts and Git.
-                    api_env = {"AAP_UI_DIR": str(release["ui"].parent)}
+                    # The release API must resolve its own dist/uig (or standalone verified UIG),
+                    # while worker and RSI keep the repository cwd for media scripts and Git.
+                    ui_parent = uig_release["ui"].parent if uig_release else release["ui"].parent
+                    api_env = {"AAP_UI_DIR": str(ui_parent)}
                     for name in ("AAP_DATA_DIR", "AAP_ACP_RUN_ROOT"):
                         value = absolute_setting(name, settings)
                         if value:
                             api_env[name] = value
                     core.append(start(node(main, role), logs[-1], managed=True,
                                       cwd=release["folder"], extra_env=api_env))
+                elif role == "api" and uig_release:
+                    core.append(start(node(main, role), logs[-1], managed=True,
+                                      extra_env={"AAP_UI_DIR": str(uig_release["ui"].parent)}))
                 else:
                     core.append(start(node(main, role), logs[-1], managed=True))
             if not release:
