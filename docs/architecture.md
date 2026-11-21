@@ -36,6 +36,8 @@ flowchart LR
 | 执行与领域能力 | 本地 Worker 与可替换执行后端。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) |
 | UIG | SDK 消费端和展示层。流程卡片可替换成未来通用组件或图，不改变执行契约。[工作台](../apps/uig/src/main.tsx) · [自迭代视图](../apps/uig/src/improvements-view.tsx) |
 | RSI | Trace 选题、隔离执行、独立评测、对账和自动验收。[选题](../src/rsi/continuous.ts) · [运行器](../src/rsi/runner.ts) · [评测](../src/rsi/review.ts) · [T3](../src/rsi/executor.ts) |
+| RSI 策略与沙箱 | 角色模型策略、双作用域可变层与不可自改 TCB 清单。[策略红线](../src/rsi/policy.ts) · [本地 LLM Proxy](../src/rsi/llm-proxy.ts) · [闭卷 Prompt 与只读 Harness 根](../src/rsi/runner.ts) |
+| RSI 试验与归档 | 双模式试验、逐题评测与纪元预算仓储；Dev 与 Held-out/OOD 的物理分舱与单向信息流。[试验仓储](../src/rsi/experiments.ts) · [归档守卫](../src/rsi/archive.ts) · [试验迁移](../migrations/009_rsi_experiments.sql) |
 | 发行 | 版本打包、校验、指针切换与回滚。[发行脚本](../scripts/aap-release.mjs) · [Windows 启动器](../scripts/windows.pyw) |
 
 共享事实进入 PostgreSQL。产物字节独立保存，按哈希验收。Agent 私有草稿留在执行会话，跨 Agent 交接把结果和版本写进任务记录。项目知识、静态规则和验收摘要进 Git。
@@ -56,3 +58,15 @@ flowchart LR
 选题使用真实 Trace，当前登记了 SSE 心跳与产物预览缓存。执行器与规则库分层，生产 T3 使用 DeepSeek V4.1 Flash High。允许同隔离工作区、同配置的相关修正续派，以新的运行 ID 对账。隔离基线与候选按同一可信规则评测，基线对照有效、至少一项目标检查从失败变为通过、且候选通过全部登记检查时，系统才自动登记验收。发布从已验收候选另行打包并核对活动发行，便于保留旧版和回滚。
 
 通用优化目标已进入工作区，证据、执行范围和独立评测由登记的能力提供。开放式动态组队、任意领域的实际受理和独立 UIG 生产发布仍属于[目标架构](roadmap.md)。
+
+## RSI 策略、试验与归档
+
+v6 把 RSI 的运行约束拆成四个可独立核对的模块，它们都留在服务端，不进公共包，也不被 UIG 直接引用。
+
+- [策略与 TCB 红线](../src/rsi/policy.ts)：四个角色各自的 harness、模型、provider 与费率；Mode A 熔断与 Mode B 异构判定；`general` / `repo-aap` 两个可变层的作用域判定；永久不可自改的 TCB 路径清单与非法路径的保守拒绝。
+- [本地 LLM Proxy](../src/rsi/llm-proxy.ts)：沙箱凭据隔离的唯一通道。真实上游 Key 只留在宿主进程，沙箱拿到一次性 Token 与回环地址；代理做会话校验、模型白名单、预算限制与权威 usage 计量，遥测缺失时 fail-closed。
+- [试验仓储](../src/rsi/experiments.ts)与[试验迁移](../migrations/009_rsi_experiments.sql)：试验持有顶层预算池，候选承载预注册 Change Manifest 与事后校准矩阵，逐题评测按唯一绑定可断点续跑，基线按 `(base_sha, bench_version, model_spec, compute_tier)` 缓存，纪元 Holdout 预算消耗即计数、封存后拒绝再评。
+- [归档守卫](../src/rsi/archive.ts)：Dev 归档对 Digester 与 Proposer 可读；Held-out 与 OOD 明细只进 `_restricted/<partition>/`，对外只有固定字段的低比特聚合判决 `summaries/<partition>/`，任何明细键在写入前即被拒绝。
+
+[运行器](../src/rsi/runner.ts)在 v6 中另有两项纯函数入口：`runtimeHarnessRoot` 在发行模式下把 Harness 根解析到只读的 `AAP_RELEASE_ROOT`，`buildBlindPrompt` 为下一代 Track B 生成不含任何评测断言与盲测题面的闭卷 Prompt，并要求候选先提交 Change Manifest 预注册目标根因与预期影响域。详见[工程 Harness 的 v6 能力](harness.md#七v6-安全与运行能力)。
+

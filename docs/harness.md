@@ -105,3 +105,49 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - Skill 的权威入口一律使用仓库相对链接，只用 Read/Edit/Write/Glob/Grep 即可从入口定位调用方。
 - Skill 中的验证命令仍以本页第五节的入口为准，不得用其它命令替代。
 - 白名单、禁止事项与边界红线优先于本页正文；两者冲突时按更严格的一侧执行。
+
+## 七、v6 安全与运行能力
+
+本节记录 v6 引入、Wave 1 已合流、Wave 2 收口的能力。它们全部由源码与发行脚本本身实现，不依赖运行状态即可核对。
+
+### 双作用域可变层
+
+自改进只能落在两个可变层，作用域互不重叠，且永远不包含 TCB 路径：
+
+| 作用域 | 允许的仓库相对路径 | 用途 |
+| --- | --- | --- |
+| `general` | `harness/general/` | 与具体产品无关、可整体挂载到外部微仓的通用脚手架 |
+| `repo-aap` | `harness/repo-aap/`、`.agents/skills/` | 只服务于本仓基准的工程资产与 Skills |
+
+作用域判定与依赖红线的代码入口见[可变层与 TCB 策略](../src/rsi/policy.ts)。运行时按 [AAP_RELEASE_ROOT](operations.md#发行根与只读加载)解析只读 Harness 根：发行模式下加载随发行包绑定的 `harness/` 与 `.agents/skills/`，避免回滚时源码层与发行层被撕裂成两代。
+
+### 不可自改 TCB 清单
+
+[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，包括评测脚本、发行脚本、Windows 启动器、RSI 运行器与策略自身、PostgreSQL 账本与迁移入口，以及 `migrations/`、`.claude/` 两个目录前缀。
+
+- `isTcbProtected` 对非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）一律按受保护处理，宁可多拦不可漏拦；Windows 与 mac 按小写比较。
+- v6+ 新一代自主实验与进化通道默认要求候选变更集完全落在可变层，触碰 TCB 即拒绝。历史已登记的 `13/14/15` scoped 阶段通过显式的兼容开关保持向后兼容，默认值始终是最严格的一侧。
+
+### TCB Local LLM Proxy
+
+沙箱不持有真实模型凭据，只拿到一次性会话 Token 与本机回环地址。[本地 LLM Proxy](../src/rsi/llm-proxy.ts)是唯一出网通道：
+
+- 校验会话 Token（定长常量时间比较）、模型白名单与请求/成本预算，任一不满足即 403/429，且不回退到任意模型。
+- 按上游权威 `usage` 计量成本，同时兼容 OpenAI 与 Anthropic 两种形态；成功响应缺少权威 usage 时 `telemetryValid` 置 false 并保持，绝不按零成本放行。
+- 沙箱环境由 `sanitizedSandboxEnv` 生成：剥离 `AAP_`、`PG`、`DATABASE_URL`、`GIT_`、`NODE_OPTIONS`、各家 Key/Token/Secret，只保留启动子进程必需的系统变量，并把模型入口指向代理。
+
+### Windows 进程树强杀
+
+除无控制台之外，长驻子进程还必须可整棵回收。[Windows 启动器](../scripts/windows.pyw)的 `tree-argv` 模式在 Win32 Job Object 内启动子进程：
+
+- 先以挂起状态创建进程，`AssignProcessToJobObject` 成功后才恢复执行；取消标记或超时到达时用 `TerminateJobObject` 结束整棵树，而不是只杀直接子进程。
+- 取消与超时各自有独立退出语义，`taskkill /T` 不作为等价替代。回归用例见[进程树测试](../tests/windows-tree.test.ts)。
+
+### 发行 v2 与 v1 回滚兼容
+
+[发行脚本](../scripts/aap-release.mjs)的 v2 在 v1 的受控根之外追加 `harness/` 与 `.agents/skills/`，并由清单逐文件登记 SHA-256。
+
+- v2 清单只把实际存在的可变层写入 `entry.harness` / `entry.skills`，两者都可能缺省；清单未声明的根仍按 v1 的受控集合校验。
+- v1 发行始终按自己的根集合校验，因此历史 v1 发行可以在 v2 之后继续 `verify`、`activate` 与 `rollback`。回滚只移动本机活动指针，不改写任何发行目录。
+- 类型声明见[发行类型](../scripts/aap-release.d.mts)；操作顺序见[操作手册](operations.md#发布与回滚)。
+

@@ -218,7 +218,7 @@ test('v2 manifests verify both variable layers while v1 manifests keep their old
 
     const manifest = await writeReleaseVersion(root, sha('f'), 2);
     const current = await verifyRelease({ root, sha: sha('f') });
-    const entry = current.manifest.entry as Record<string, string | undefined>;
+    const entry = current.manifest.entry;
     assert.equal(current.manifest.version, 2);
     assert.equal(entry.harness, 'harness');
     assert.equal(entry.skills, '.agents/skills');

@@ -5,7 +5,7 @@ import { localBackend, type Claim } from '@aap/core';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
@@ -17,6 +17,7 @@ import {
 } from '../src/rsi/review.ts';
 import { heartbeatStage, previewCacheStage, stages, continuousTopics, harnessContextStage, harnessGuardrailsStage, harnessSkillsStage, isPatchStage, isScopedStage, isPathAllowed, scopedTopic } from '../src/rsi/plan.ts';
 import { continuousWorkOrders, loadImprovementGoal, readContinuousRsi, selectImprovementTrace } from '../src/rsi/continuous.ts';
+import { assertMutableChangeSet, buildBlindPrompt, runtimeHarnessRoot } from '../src/rsi/runner.ts';
 import { PgTasks } from '../src/postgres/tasks.ts';
 import { createApi } from '../src/server/http.ts';
 
@@ -575,4 +576,85 @@ test('通用目标通过已注册工作流运行，并与版本、幂等及 Trac
     await admin.end();
     await rm(dir, { recursive: true, force: true });
   }
+});
+
+/* ------------------------------------------------- v6-D runtime guardrails */
+
+test('发行模式下只读加载发行根，否则回退仓库根', () => {
+  const repoRoot = resolve('repo-root');
+  const releaseRoot = resolve('release-root');
+  // 绝对路径才视为发行根，否则回退。
+  assert.equal(runtimeHarnessRoot(repoRoot, { AAP_RELEASE_ROOT: releaseRoot }), releaseRoot);
+  assert.equal(runtimeHarnessRoot(repoRoot, {}), repoRoot);
+  assert.equal(runtimeHarnessRoot(repoRoot, { AAP_RELEASE_ROOT: undefined }), repoRoot);
+  for (const bad of ['', '   ', 'relative/release', './release']) {
+    assert.equal(runtimeHarnessRoot(repoRoot, { AAP_RELEASE_ROOT: bad }), repoRoot, bad);
+  }
+});
+
+test('可变变更集放行可变层并拒绝任何 TCB 红线', () => {
+  assert.doesNotThrow(() => assertMutableChangeSet([
+    'harness/general/tools/snapshot.mjs',
+    'harness/general/prompts/digest.md',
+  ]));
+  assert.doesNotThrow(() => assertMutableChangeSet([
+    'harness/repo-aap/README.md',
+    '.agents/skills/db-migration/SKILL.md',
+  ]));
+  assert.doesNotThrow(() => assertMutableChangeSet([]));
+  for (const file of [
+    'src/rsi/runner.ts', 'src/rsi/policy.ts', 'scripts/rsi-eval.mjs',
+    'scripts/aap-release.mjs', 'migrations/009_rsi_experiments.sql', '.claude/settings.json',
+    '../escape.md', 'C:/Windows/win.ini',
+  ]) {
+    assert.throws(() => assertMutableChangeSet(['harness/general/ok.md', file]),
+      /不可自改 TCB 红线/, file);
+  }
+  // 历史已登记的 scoped 阶段保留向后兼容，但只有显式选择才生效。
+  assert.doesNotThrow(() => assertMutableChangeSet(
+    ['src/rsi/runner.ts'], { allowLegacyScoped: true }));
+});
+
+test('闭卷 Prompt 不泄露评测断言、失败项或盲测题面', () => {
+  const prompt = buildBlindPrompt({
+    cwd: 'E:/work/rsi/track-b',
+    objective: '让开发 Agent 自己维护工程 Harness 的上下文导航',
+    constraints: ['只改可变层', '不新增依赖'],
+    devDiagnosisSummary: 'Dev 根因：新 Agent 在 docs/ 入口停在第二层后无法定位模块边界。',
+    allowedLayer: 'repo-aap',
+  });
+  // 任何断言明细、失败检查项或盲测题面关键字都不得出现。
+  for (const leaked of [
+    'checks', 'failedChecks', 'acceptance', 'heldout', 'hold-out', 'ood', 'assert',
+    'traceRetained', 'pathBound', 'skillsFrontmatterValid',
+  ]) {
+    assert.equal(prompt.toLowerCase().includes(leaked.toLowerCase()), false, leaked);
+  }
+  assert.ok(prompt.includes('E:/work/rsi/track-b'));
+  assert.ok(prompt.includes('让开发 Agent 自己维护工程 Harness 的上下文导航'));
+  assert.ok(prompt.includes('只改可变层'));
+  assert.ok(prompt.includes('Dev 根因'));
+  // 允许层边界与预注册要求必须明示。
+  assert.ok(prompt.includes('harness/repo-aap/'));
+  assert.ok(prompt.includes('.agents/skills/'));
+  assert.ok(prompt.includes('Change Manifest'));
+
+  const general = buildBlindPrompt({
+    cwd: '/work/rsi/track-b',
+    objective: '让通用脚手架可跨仓复用',
+    devDiagnosisSummary: '',
+    allowedLayer: 'general',
+  });
+  assert.ok(general.includes('harness/general/'));
+  assert.equal(general.includes('.agents/skills/'), false);
+  assert.ok(general.includes('Change Manifest'));
+  assert.throws(() => buildBlindPrompt({
+    cwd: '', objective: 'x', devDiagnosisSummary: '', allowedLayer: 'general',
+  }), /工作树/);
+  assert.throws(() => buildBlindPrompt({
+    cwd: '/x', objective: '', devDiagnosisSummary: '', allowedLayer: 'general',
+  }), /目标/);
+  assert.throws(() => buildBlindPrompt({
+    cwd: '/x', objective: 'y', devDiagnosisSummary: '', allowedLayer: 'other' as never,
+  }), /可变层/);
 });

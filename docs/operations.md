@@ -81,6 +81,23 @@ pythonw.exe scripts/windows.pyw release status
 
 回滚使用同样的停机、切换、启动顺序，切换步骤改为 `release rollback`。批准与发行记录加到[验收历史](history/releases.md)。
 
+### 发行 v2 与 v1 兼容
+
+[发行脚本](../scripts/aap-release.mjs)当前产出 v2 清单：在 v1 的受控根（`dist`、`migrations`、`packages`）之外，追加 `harness/` 与 `.agents/skills/` 两个可变 Harness 层，并逐文件登记 SHA-256。
+
+- 两个可变层只在源检出中实际存在且非空时才进入发行，并在 `entry.harness` / `entry.skills` 中声明；缺省即表示该层未随本次发行打包。
+- v1 清单始终按自己的受控根集合校验。历史 v1 发行在 v2 之后仍可 `verify`、`activate` 与 `rollback`，因此升级到 v2 不要求重打旧版本。
+- 回滚只移动本机活动指针，不改写任何发行目录；已存在的发行永不覆盖。类型声明见[发行类型](../scripts/aap-release.d.mts)。
+- Windows 启动器在激活后注入 `AAP_RELEASE_SHA` 与 `AAP_RELEASE_ROOT`，服务与 Worker 都从同一发行目录解析入口。
+
+### 发行根与只读加载
+
+发行运行状态下，[运行器](../src/rsi/runner.ts)的 `runtimeHarnessRoot` 把 Harness 根解析为 `AAP_RELEASE_ROOT`（非空绝对路径时才生效，否则回退仓库根）。这意味着：
+
+- 发行模式下 `harness/` 与 `.agents/skills/` 从随包绑定的不可变目录只读加载，不会在回滚后混用当前源码里的另一代可变层。
+- 该变量由启动器写入，不要手工把它指向相对路径或空串；非绝对路径会被忽略并回退到仓库根，只影响解析结果，不改变发行校验。
+- 计划在发行根上改动缓存或产物时，写入 `.local/` 或独立数据目录，不要写回发行目录：清单校验会把任何清单外文件或改动过的字节视为篡改。
+
 [心跳回放](evidence/replay/verify-live-sse.mjs)和[预览回放](evidence/replay/verify-live-preview.mjs)只读访问本机生产 API，绑定真实任务 ID、游标和发行 SHA，结果写到指定路径。参数与调用方式见[回放说明](evidence/replay/README.md)。
 
 ## 备份与迁移到新环境

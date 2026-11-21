@@ -12,6 +12,7 @@ import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, reconcileSession,
   type AgentExecutor, type ExecutionIdentity, type HarnessSpec, type WorkOrder,
 } from './executor.ts';
+import { isTcbProtected } from './policy.ts';
 import { loadImprovementGoal, readContinuousRsi, selectImprovementTrace } from './continuous.ts';
 import { canContinueT3 } from './t3-session.ts';
 import { nextRsiStage, promoteRsi, readRsi, readRsiStage, seedRsi, type RsiRow } from './store.ts';
@@ -70,6 +71,105 @@ async function command(path: string, args: string[], cwd: string, env = safeEnv,
   const { program, argv, timeout: deadline } = launch(path, args, cwd, timeout);
   const { stdout } = await exec(program, argv, { cwd, env, timeout: deadline, windowsHide: true, maxBuffer: 4 * 1024 * 1024 });
   return stdout.trim();
+}
+
+// 运行时只读 Harness 根解析。
+//
+// 发行模式下启动器会注入绝对路径 AAP_RELEASE_ROOT（发行包目录）。随发行包绑定
+// 的 harness/ 与 .agents/skills/ 属于该不可变目录，只读加载可以避免回滚时源码
+// 与发行层被撕裂成两代。非空绝对路径之外的任何取值（未设置、空串、相对路径、
+// 盘符相对形式）一律回退到仓库根，绝不猜测调用方意图。
+export function runtimeHarnessRoot(
+  repoRoot: string,
+  env: Readonly<Record<string, string | undefined>> = process.env,
+): string {
+  const releaseRoot = env.AAP_RELEASE_ROOT;
+  if (typeof releaseRoot === 'string' && releaseRoot.trim() !== '' && isAbsolute(releaseRoot)) {
+    return releaseRoot;
+  }
+  return repoRoot;
+}
+
+// TCB 保护红线校验。
+//
+// v6+ 新一代自主实验/进化通道（Track A / Track B）默认要求候选变更集完全落在
+// 可变层，任何 TCB 路径都直接拒绝。历史已登记的 13/14/15 scoped 阶段由调用方
+// 显式传 allowLegacyScoped，保持向后兼容；默认值永远是最严格的一侧。
+export function assertMutableChangeSet(
+  files: readonly string[],
+  options?: { allowLegacyScoped?: boolean },
+): void {
+  if (options?.allowLegacyScoped) return;
+  for (const file of files) {
+    if (isTcbProtected(file)) {
+      throw new Error(`候选触碰不可自改 TCB 红线（${file}）`);
+    }
+  }
+}
+
+// 防开卷考试的闭卷 Prompt。
+//
+// 下一代 Track B（Meta-Level Harness RSI）一律闭卷：候选只能看到工作树路径、
+// 高层目标、约束、脱敏后的 Dev 根因摘要与允许修改的可变层边界。任何评测断言
+// 明细（scopedRecipe.checks）、goal.acceptance、failedChecks 或 Held-out/OOD
+// 题面都不得进入 Prompt，否则等于把答案连同题目一起交给候选。
+export interface BlindPromptInput {
+  readonly cwd: string;
+  readonly objective: string;
+  readonly constraints?: readonly string[];
+  readonly devDiagnosisSummary: string;
+  readonly allowedLayer: 'general' | 'repo-aap';
+}
+
+const BLIND_LAYER_PATHS: Readonly<Record<BlindPromptInput['allowedLayer'], readonly string[]>> = {
+  general: ['harness/general/'],
+  'repo-aap': ['harness/repo-aap/', '.agents/skills/'],
+};
+
+const MANIFEST_HEADING = 'Change Manifest';
+
+export function buildBlindPrompt(input: BlindPromptInput): string {
+  if (typeof input.cwd !== 'string' || input.cwd.trim() === '') {
+    throw new Error('闭卷 Prompt 需要工作树路径。');
+  }
+  if (typeof input.objective !== 'string' || input.objective.trim() === '') {
+    throw new Error('闭卷 Prompt 需要高层目标。');
+  }
+  if (typeof input.devDiagnosisSummary !== 'string') {
+    throw new Error('闭卷 Prompt 的 Dev 根因摘要必须是字符串。');
+  }
+  const layer = BLIND_LAYER_PATHS[input.allowedLayer];
+  if (!layer) throw new Error('允许修改的可变层必须是 general 或 repo-aap。');
+  const constraints = (input.constraints ?? [])
+    .filter(item => typeof item === 'string' && item.trim() !== '')
+    .map(item => `- ${item.trim()}`);
+  const diagnosis = input.devDiagnosisSummary.trim() === ''
+    ? '（未提供可用的 Dev 根因摘要）'
+    : input.devDiagnosisSummary.trim();
+  return [
+    '你执行 AAP 工程 Harness 的闭卷改进阶段。本次评测处于盲测状态：',
+    '你不会收到、也不得索取任何评测断言、检查项名称、失败检查项或盲测题面。',
+    '',
+    `工作树：${input.cwd}`,
+    '',
+    '高层目标：',
+    input.objective.trim(),
+    '',
+    '约束：',
+    ...(constraints.length ? constraints : ['- （无额外约束）']),
+    '',
+    'Dev 根因摘要（已脱敏，仅供定位）：',
+    diagnosis,
+    '',
+    `允许修改的可变层（其他路径一律不得改动，TCB 红线永不放开）：${layer.join('、')}`,
+    '',
+    `开工前必须先提交 ${MANIFEST_HEADING}：以预注册方式写明目标根因（你判断的真实缺陷及其证据）`
+      + `与预期影响域（计划改动的可变层路径、预期副作用边界）。${MANIFEST_HEADING} 一经提交即固定，`
+      + '后续改动不得悄悄扩大影响域；如与预注册不符，须在结论中显式说明偏差原因。',
+    '',
+    '只使用 Read/Edit/Write/Glob/Grep，禁止 Shell、后台命令、MCP、子 Agent、部署与读取凭据。',
+    '完成后简要说明改动文件、预注册的影响域与实际结果，勿自行提交。',
+  ].join('\n');
 }
 
 export interface RsiRunOptions {
