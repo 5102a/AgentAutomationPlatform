@@ -333,3 +333,179 @@ export interface RoutingDecisionView {
   contextVersion: number;
   createdAt: string;
 }
+
+// ---------------------------------------------------------------------------
+// 全链路 Trace 钻取（M3 / v12 板块 ③）只读视图。
+//
+// 字段与服务端 `src/postgres/trace-tree.ts` 的只读投影严格一一对应；SDK 只声明
+// 契约，不引用服务端源码。数组按服务端确定性顺序返回，调用方不需要再排序。
+// ---------------------------------------------------------------------------
+
+/** 账本外部操作状态。与 `src/postgres/ledger.ts` 的 OperationStatus 同值集合。 */
+export type TraceTreeOperationStatus = 'reserved' | 'dispatching' | 'unknown' | 'succeeded' | 'released';
+
+export interface TraceTreeRoutingView {
+  profile: string;
+  rule: string;
+  decisionDigest: string;
+  totalCostMinor: number;
+  totalSteps: number;
+}
+
+export interface TraceTreeApprovalView {
+  id: string;
+  kind: ApprovalKind;
+  title: string;
+  status: ApprovalStatus;
+  decisionBy: string | null;
+  createdAt: string;
+  decidedAt: string | null;
+}
+
+export interface TraceTreeExternalReceiptView {
+  key: string;
+  externalRequestId: string | null;
+  authorizationId: string;
+  action: string;
+  scope: string;
+  status: TraceTreeOperationStatus;
+  reservedMinor: number;
+  settledMinor: number | null;
+  receiptId: string | null;
+  updatedAt: string;
+}
+
+export interface TraceTreeCostSummaryView {
+  estimatedRoutingCostMinor: number;
+  ledgerReservedMinor: number;
+  ledgerSettledMinor: number;
+  externalOperationCount: number;
+  approvalCount: number;
+  pendingApprovalCount: number;
+}
+
+export interface TraceTreeCodeArtifactsView {
+  commitSha: string | null;
+  branch: string | null;
+  reviewReadyToMerge: boolean | null;
+  p0Count: number | null;
+}
+
+export interface TraceTreeNodeView {
+  taskId: string;
+  parentTaskId: string | null;
+  depth: number;
+  title: string;
+  workflow: string;
+  status: TaskStatus;
+  version: number;
+  goal: GoalSpec | null;
+  delivery: { artifactId: string; sha256: string; summary: string | null } | null;
+  /** 当前计划版本的步骤数。 */
+  stepCount: number;
+  /** 该任务全部版本的追加事件数。 */
+  eventCount: number;
+  createdAt: string;
+  updatedAt: string;
+  routing: TraceTreeRoutingView | null;
+  codeArtifacts: TraceTreeCodeArtifactsView;
+  approvals: readonly TraceTreeApprovalView[];
+  operationKeys: readonly string[];
+}
+
+export interface TraceTreeSnapshotView {
+  rootTaskId: string;
+  nodes: readonly TraceTreeNodeView[];
+  externalReceipts: readonly TraceTreeExternalReceiptView[];
+  costSummary: TraceTreeCostSummaryView;
+}
+
+/** 全链路 Trace 钻取的读取选项；缺省由服务端使用内置上限。 */
+export interface TraceTreeOptions {
+  maxDepth?: number;
+  maxNodes?: number;
+}
+
+// ---------------------------------------------------------------------------
+// 分级自动放行策略（M3 / v12 板块 ②）只读/写入视图。
+//
+// 硬红线（不可逆外部副作用永久豁免）由服务端代码常量强制，任何策略行都无法放开；
+// 这里的类型只描述可审计的策略面。
+// ---------------------------------------------------------------------------
+
+export type AutoReleaseDecision =
+  | 'auto_approved'
+  | 'manual_required'
+  | 'blocked_irreversible'
+  | 'blocked_frozen';
+
+export interface AutoReleasePolicyView {
+  workflow: string;
+  enabled: boolean;
+  minConsecutivePasses: number;
+  maxCostMinor: number;
+  requireCleanVerification: boolean;
+  emergencyFreeze: boolean;
+  updatedBy: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AutoReleaseAuditView {
+  id: string;
+  taskId: string;
+  taskVersion: number;
+  workflow: string;
+  decision: AutoReleaseDecision;
+  reason: string;
+  consecutivePasses: number;
+  estimatedCostMinor: number;
+  createdAt: string;
+}
+
+/** 写入单个工作流策略的请求体；`workflow` 由路径参数决定。 */
+export interface UpsertAutoReleasePolicy {
+  enabled?: boolean;
+  minConsecutivePasses: number;
+  /** 单位：分（minor units），非负安全整数。 */
+  maxCostMinor: number;
+  requireCleanVerification?: boolean;
+  /** 缺省时新建为 `false`；更新时保持既有值，避免普通编辑静默解除熔断。 */
+  emergencyFreeze?: boolean;
+  updatedBy: string;
+}
+
+/** 一键熔断 / 解除熔断的回执。 */
+export interface AutoReleaseFreezeState {
+  globalFreeze: boolean;
+  updatedCount: number;
+}
+
+export interface AutoReleasePolicyList {
+  globalFreeze: boolean;
+  policies: AutoReleasePolicyView[];
+}
+
+export interface AutoReleaseAuditList {
+  entries: AutoReleaseAuditView[];
+}
+
+/** 一次自动放行评估的结果；`status` 是评估后的任务状态（未放行保持 `review`）。 */
+export interface AutoReleaseEvaluationView {
+  taskId: string;
+  taskVersion: number;
+  workflow: string;
+  allowed: boolean;
+  decision: AutoReleaseDecision;
+  reason: string;
+  consecutivePasses: number;
+  estimatedCostMinor: number;
+  auditId: string;
+  status: TaskStatus;
+}
+
+/** 自动放行审计的只读查询条件。 */
+export interface AutoPolicyAuditQuery {
+  taskId?: string;
+  limit?: number;
+}

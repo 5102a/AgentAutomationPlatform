@@ -1,5 +1,6 @@
 import fastify, { type FastifyReply } from 'fastify';
 import type { JsonObject } from '@aap/core';
+import type { Pool } from 'pg';
 import fastifyStatic from '@fastify/static';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -10,10 +11,20 @@ import {
   clipInput, decisionBody, jsonlInput, replanBody, submitBody, uuid, workflowInput, type Replan, type Submit,
 } from '../contracts.ts';
 import type {
-  ApprovalDecisionRequest, ApprovalView, DecisionInboxView, RerunOutcomeView, RerunPlanView,
-  RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskSummary,
-  TaskTreeNode, TaskTreeView, WriteSharedContextRequest,
+  ApprovalDecisionRequest, ApprovalView, AutoReleaseAuditList, AutoReleaseEvaluationView,
+  AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView, DecisionInboxView,
+  RerunOutcomeView, RerunPlanView,
+  RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStatus, TaskSummary,
+  TaskTreeNode, TaskTreeView, TraceTreeOptions, UpsertAutoReleasePolicy, WriteSharedContextRequest,
 } from '@aap/sdk';
+import {
+  acceptsCodeReviewInput, acceptsCodeWorktreeInput,
+  codeReviewInput, codeReviewWorkflow, codeWorktreeInput, codeWorktreeWorkflow,
+} from '../orchestration/code-workflow.ts';
+import {
+  AutoPolicyError, isIrreversibleSideEffect, type AutoReleasePolicy, type PgAutoPolicy,
+} from '../postgres/auto-policy.ts';
+import type { PgTraceTree } from '../postgres/trace-tree.ts';
 import type { Source } from '../mv/source.ts';
 import { artifactExtension, artifactFile, fileSha256 } from '../artifacts.ts';
 import { readRsi } from '../rsi/store.ts';
@@ -83,6 +94,44 @@ const rerunTriggerBody = Type.Object({
 const routingQuery = Type.Object({
   projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
 }, { additionalProperties: false });
+const traceTreeQuery = Type.Object({
+  maxDepth: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,3}$' })),
+  maxNodes: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,4}$' })),
+}, { additionalProperties: false });
+// 路径与查询参数都必须是「非空白且不含 NUL / 控制字符」的文本。PostgreSQL 的
+// text 列会直接拒绝 NUL（22021），若不在这里拦下，非法入参会以 500 的形式泄漏。
+const SAFE_TEXT = '^[^\\u0000-\\u001f\\u007f\\s](?:[^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u001f\\u007f\\s])?$';
+const safeText = (maxLength: number) => Type.String({ minLength: 1, maxLength, pattern: SAFE_TEXT });
+const autoPolicyWorkflowParams = Type.Object({
+  workflow: safeText(200),
+});
+// 数字范围与 `src/postgres/auto-policy.ts` 的 integer(...) 约束保持一致，
+// 让非法入参在 HTTP 边界就被拒收，而不是等仓储层抛 AutoPolicyError。
+// PUT 是全量替换：`enabled` 必须显式给出。仓储层对缺省值按 false 处理，若这里允许
+// 省略，一次「只改阈值」的编辑会静默停用既有自动放行策略，调用方很难察觉。
+const autoPolicyBody = Type.Object({
+  enabled: Type.Boolean(),
+  minConsecutivePasses: Type.Integer({ minimum: 1, maximum: 100 }),
+  maxCostMinor: Type.Integer({ minimum: 0, maximum: 2147483647 }),
+  requireCleanVerification: Type.Optional(Type.Boolean()),
+  emergencyFreeze: Type.Optional(Type.Boolean()),
+  updatedBy: safeText(200),
+}, { additionalProperties: false });
+const autoPolicyFreezeBody = Type.Object({
+  updatedBy: safeText(200),
+  reason: Type.Optional(Type.Union([Type.String({ maxLength: 2000 }), Type.Null()])),
+}, { additionalProperties: false });
+const autoPolicyUnfreezeBody = Type.Object({
+  updatedBy: safeText(200),
+}, { additionalProperties: false });
+const autoPolicyAuditQuery = Type.Object({
+  taskId: Type.Optional(safeText(200)),
+  limit: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,3}$' })),
+}, { additionalProperties: false });
+// Trace 钻取的深度与节点上限与仓储层常量一致（MAX_DEPTH_LIMIT / MAX_NODE_LIMIT）。
+const TRACE_MAX_DEPTH_LIMIT = 64;
+const TRACE_MAX_NODE_LIMIT = 5000;
+const AUTO_POLICY_AUDIT_MAX_LIMIT = 1000;
 
 type TaskContextsQuery = Static<typeof taskContextsQuery>;
 type ApprovalsQuery = Static<typeof approvalsQuery>;
@@ -260,6 +309,74 @@ function hasSqlState(error: unknown): boolean {
   );
 }
 
+// 自动放行策略错误按语义分档：命中不可逆硬红线、或在全局熔断期间试图逐行解冻，
+// 都是“策略状态冲突”（409）；其余（名/数值/布尔类型不合法）是入参错误（400）。
+// 只按固定措辞匹配，不把仓储层内部实现暴露给调用方。
+function autoPolicyStatusOf(message: string): 400 | 409 {
+  return /永久豁免自动放行|全局一键熔断生效中/.test(message) ? 409 : 400;
+}
+
+// 与 `src/postgres/auto-policy.ts` 的 POLICY_LOCK 同一把单参 advisory lock。
+// 自动放行入口要「读熔断状态 + 落 decide」原子完成，必须和 freezeAll / unfreezeAll
+// 争同一把锁；数字重复写在两处是被文件白名单逼出来的，改动其中一处必须同步另一处。
+const AUTO_POLICY_LOCK = 92614012;
+
+// 严格的成本证据解析：只认非负安全整数。结构不符或脏数据返回 0，
+// 绝不把原始 payload 当成预算数字。
+function costMinorOf(payload: unknown): number {
+  if (!isPlainObject(payload)) return 0;
+  const raw = payload.totalCostMinor;
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= 2147483647 ? raw : 0;
+}
+
+/**
+ * 在专用连接上持 auto-policy 的 advisory lock 执行一段逻辑，结束（含异常）即释放。
+ *
+ * `freezeAll` / `unfreezeAll` 用 `pg_advisory_xact_lock(92614012)`，与会话级
+ * `pg_advisory_lock(92614012)` 共用同一锁空间，因此这里能真正把「读熔断状态 + 落
+ * decide」与熔断提交串行化。解锁失败意味着连接可能仍持锁，直接销毁而不是还回池里。
+ */
+async function withAutoPolicyLock<T>(pool: Pool, run: () => Promise<T>): Promise<T> {
+  const db = await pool.connect();
+  let locked = false;
+  try {
+    await db.query('SELECT pg_advisory_lock($1)', [AUTO_POLICY_LOCK]);
+    locked = true;
+    return await run();
+  } finally {
+    if (locked) {
+      await db.query('SELECT pg_advisory_unlock($1)', [AUTO_POLICY_LOCK]).catch(() => {
+        // 连接状态未知：置为不可用，让 pool 直接销毁它，避免泄漏一把永久锁。
+        db.release(true);
+        locked = false;
+      });
+    }
+    if (locked) db.release();
+  }
+}
+
+
+/**
+ * 任务的预估成本（分）：取该任务当前版本最新的 `routing_decision.totalCostMinor`。
+ *
+ * 没有路由决策的任务（例如纯本地 JSONL 汇总）确实不产生路由成本，返回 0；
+ * 有路由决策时则用真实预估值，这样策略里的 `maxCostMinor` 才是有效门禁，
+ * 审计里的 `estimated_cost_minor` 也才有真实数字。
+ */
+async function estimateCostMinor(pool: Pool, taskId: string, version: number): Promise<number> {
+  const [task] = (await pool.query<{ payload: unknown }>(`
+    SELECT payload FROM shared_contexts
+    WHERE key = 'routing_decision' AND (
+      (scope = 'task' AND scope_id = $1::text) OR payload->>'rootTaskId' = $1
+    )
+    ORDER BY CASE WHEN payload->>'taskVersion' = $2 THEN 0 ELSE 1 END,
+      created_at DESC, version DESC, id ASC
+    LIMIT 1
+  `, [taskId, String(version)])).rows;
+  return costMinorOf(task?.payload);
+}
+
+
 async function buildTaskTreeNode(
   tasks: PgTasks,
   taskId: string,
@@ -365,6 +482,13 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   contexts?: PgSharedContext;
   approvals?: PgApprovals;
   rerun?: PgRerun;
+  traceTree?: PgTraceTree;
+  autoPolicy?: PgAutoPolicy;
+  /**
+   * 是否对外暴露受控编码 / 只读评审工作流。默认关闭：没有配置 git 基线与 T3 执行的
+   * 隔离环境不应接单，因此派单入口与发现列表都不出现这两条工作流。
+   */
+  enableCodeWorkflows?: boolean;
 }) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
@@ -378,6 +502,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   const contexts = options.contexts ?? new PgSharedContext(tasks.pool);
   const approvals = options.approvals ?? new PgApprovals(tasks.pool);
   const rerun = options.rerun ?? new PgRerun(tasks.pool, tasks);
+  const traceTree = options.traceTree ?? null;
+  const autoPolicy = options.autoPolicy ?? null;
   // The ACP workflow is only registered when a confirmed source is configured.
   // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflows.
   const workflows: RegisteredWorkflow[] = [
@@ -395,6 +521,18 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       title: '主 Agent 树状编排', inputSchema: leadOrchestrateInput, flow: leadOrchestrate,
       accepts: acceptsLeadOrchestrateInput,
     },
+    // 受控编码与只读交叉评审只有在显式开启时才暴露：隔离环境没有 git 基线与
+    // T3 执行入口，静默接单只会把任务卡在执行期失败。
+    ...(options.enableCodeWorkflows === true ? [
+      {
+        title: '受控隔离编码', inputSchema: codeWorktreeInput, flow: codeWorktreeWorkflow(),
+        accepts: acceptsCodeWorktreeInput,
+      },
+      {
+        title: '只读交叉评审', inputSchema: codeReviewInput, flow: codeReviewWorkflow(),
+        accepts: acceptsCodeReviewInput,
+      },
+    ] : []),
     ...(options.workflows ?? []),
   ];
   const registry = new Map(workflows.map(item => [item.flow.key, item]));
@@ -414,7 +552,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     }
     const caller = request.headers.origin;
     const localSdk = caller === undefined && request.headers['x-aap-client'] === 'sdk';
-    if (request.method === 'POST' && caller !== origin && !localSdk) {
+    // PUT 与 POST 同为写入口，受同一条本机来源约束。
+    if ((request.method === 'POST' || request.method === 'PUT') && caller !== origin && !localSdk) {
       return reply.code(403).send({ message: '写入请求须来自本机工作台或 SDK。' });
     }
   });
@@ -429,6 +568,11 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     if (error instanceof ContextAccessDenied) {
       return reply.code(403).send({ message: error.message });
     }
+    // 自动放行策略的错误分两类：入参非法是 400，策略冲突（不可逆硬豁免、熔断期间
+    // 逐行解冻）是 409。两条都不允许落到 500，也不泄露内部细节。
+    if (error instanceof AutoPolicyError) {
+      return reply.code(autoPolicyStatusOf(error.message)).send({ message: error.message });
+    }
     if (error && typeof error === 'object' && 'statusCode' in error &&
         typeof error.statusCode === 'number' && error.statusCode < 500) {
       return reply.code(error.statusCode).send({ message: '请求参数或内容格式无效。' });
@@ -442,6 +586,12 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   app.get(`${prefix}/health`, async () => {
     const ready = await tasks.pool.query('SELECT 1 FROM schema_migrations WHERE version=2');
     if (!ready.rowCount) throw new Error('数据库需要先迁移。');
+    // 自动放行策略依赖 013 的三张表：装配了该仓储却没迁移到位时，健康检查必须
+    // 如实失败，而不是等到第一次请求才落 500。
+    if (autoPolicy) {
+      const migrated = await tasks.pool.query('SELECT 1 FROM schema_migrations WHERE version=13');
+      if (!migrated.rowCount) throw new Error('数据库需要先迁移到 013 才能提供自动放行策略。');
+    }
     return { ok: true, release: releaseSha };
   });
   // 只读版本回执：启动器用它确认实际运行的发行 SHA，与数据库身份无关。
@@ -702,6 +852,232 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
         contextId: latest.id,
         contextVersion: latest.version,
         createdAt: latest.createdAt,
+      };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // ③ 全链路 Trace 钻取（只读）
+  //
+  // 未注入仓储时返回 503：这类能力依赖既有账本与共享上下文，凭空编造空树只会
+  // 让调用方误以为链路完整。任务不存在与非 UUID 都由仓储统一抛 TaskMissing → 404。
+  // -------------------------------------------------------------------------
+  app.get<{ Params: { id: string }; Querystring: { maxDepth?: string; maxNodes?: string } }>(
+    `${prefix}/tasks/:id/trace-tree`,
+    { schema: { params: idParams, querystring: traceTreeQuery } },
+    async (request, reply) => {
+      if (!traceTree) return reply.code(503).send({ message: '当前服务未装配 Trace 钻取仓储。' });
+      const options: TraceTreeOptions = {
+        ...(request.query.maxDepth !== undefined ? { maxDepth: Number(request.query.maxDepth) } : {}),
+        ...(request.query.maxNodes !== undefined ? { maxNodes: Number(request.query.maxNodes) } : {}),
+      };
+      if ((options.maxDepth ?? 1) > TRACE_MAX_DEPTH_LIMIT) {
+        return reply.code(400).send({ message: `maxDepth 不能超过 ${TRACE_MAX_DEPTH_LIMIT}。` });
+      }
+      if ((options.maxNodes ?? 1) > TRACE_MAX_NODE_LIMIT) {
+        return reply.code(400).send({ message: `maxNodes 不能超过 ${TRACE_MAX_NODE_LIMIT}。` });
+      }
+      const snapshot = await traceTree.readTraceTree(request.params.id, options);
+      return reply.header('cache-control', 'no-store').send(snapshot);
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // ② 分级自动放行策略：策略面、逐行策略、一键熔断与审计回读。
+  // -------------------------------------------------------------------------
+  const requirePolicies = (reply: FastifyReply): PgAutoPolicy | null => {
+    if (!autoPolicy) {
+      void reply.code(503).send({ message: '当前服务未装配自动放行策略仓储。' });
+      return null;
+    }
+    return autoPolicy;
+  };
+
+  app.get(`${prefix}/auto-policies`, async (_, reply) => {
+    const policies = requirePolicies(reply);
+    if (!policies) return reply;
+    const [control, items] = await Promise.all([policies.readControl(), policies.listPolicies()]);
+    const view: AutoReleasePolicyList = { globalFreeze: control.globalFreeze, policies: items };
+    return reply.header('cache-control', 'no-store').send(view);
+  });
+
+  app.put<{ Params: { workflow: string }; Body: UpsertAutoReleasePolicy }>(
+    `${prefix}/auto-policies/:workflow`,
+    { schema: { params: autoPolicyWorkflowParams, body: autoPolicyBody } },
+    async (request, reply) => {
+      const policies = requirePolicies(reply);
+      if (!policies) return reply;
+      const workflow = request.params.workflow.trim();
+      // 代码级硬红线先于写库：不可逆工作流永远不能出现 enabled: true 的策略行。
+      // 仓储层同样会拒绝，这里提前给出 409，避免把“写进去了再报错”暴露给调用方。
+      if (request.body.enabled === true && isIrreversibleSideEffect({ workflow })) {
+        throw new AutoPolicyError(
+          `工作流 ${workflow} 涉及不可逆外部副作用，永久豁免自动放行，不能设为 enabled: true。`,
+        );
+      }
+      const policy: AutoReleasePolicy = await policies.upsertPolicy({
+        workflow,
+        enabled: request.body.enabled,
+        minConsecutivePasses: request.body.minConsecutivePasses,
+        maxCostMinor: request.body.maxCostMinor,
+        ...(request.body.requireCleanVerification === undefined
+          ? {} : { requireCleanVerification: request.body.requireCleanVerification }),
+        ...(request.body.emergencyFreeze === undefined
+          ? {} : { emergencyFreeze: request.body.emergencyFreeze }),
+        updatedBy: request.body.updatedBy.trim(),
+      });
+      const view: AutoReleasePolicyView = { ...policy };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
+
+  app.post<{ Body: { updatedBy: string; reason?: string | null } }>(
+    `${prefix}/auto-policies/freeze`,
+    { schema: { body: autoPolicyFreezeBody } },
+    async (request, reply) => {
+      const policies = requirePolicies(reply);
+      if (!policies) return reply;
+      const outcome = await policies.freezeAll(request.body.updatedBy.trim(), request.body.reason ?? null);
+      const view: AutoReleaseFreezeState = {
+        globalFreeze: outcome.control.globalFreeze,
+        updatedCount: outcome.affectedPolicies,
+      };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
+
+  app.post<{ Body: { updatedBy: string } }>(
+    `${prefix}/auto-policies/unfreeze`,
+    { schema: { body: autoPolicyUnfreezeBody } },
+    async (request, reply) => {
+      const policies = requirePolicies(reply);
+      if (!policies) return reply;
+      const outcome = await policies.unfreezeAll(request.body.updatedBy.trim());
+      const view: AutoReleaseFreezeState = {
+        globalFreeze: outcome.control.globalFreeze,
+        updatedCount: outcome.affectedPolicies,
+      };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
+
+  app.get<{ Querystring: { taskId?: string; limit?: string } }>(
+    `${prefix}/auto-policies/audit`,
+    { schema: { querystring: autoPolicyAuditQuery } },
+    async (request, reply) => {
+      const policies = requirePolicies(reply);
+      if (!policies) return reply;
+      const limit = request.query.limit === undefined ? undefined : Number(request.query.limit);
+      if (limit !== undefined && limit > AUTO_POLICY_AUDIT_MAX_LIMIT) {
+        return reply.code(400).send({ message: `limit 不能超过 ${AUTO_POLICY_AUDIT_MAX_LIMIT}。` });
+      }
+      const entries = await policies.listAudit(
+        request.query.taskId?.trim(),
+        limit,
+      );
+      const view: AutoReleaseAuditList = { entries };
+      return reply.header('cache-control', 'no-store').send(view);
+    },
+  );
+
+  // -------------------------------------------------------------------------
+  // ② 对处于 review 的任务触发一次受控自动放行评估。
+  //
+  // 关键约束：只有 `allowed === true` 才自动执行 accept；其余一律保持 review。
+  // 外部副作用与生产发版在仓储层已被硬红线拦下（blocked_irreversible），这里再按
+  // 工作流与审批证据做一次独立核验——红线不能只靠一层。
+  // -------------------------------------------------------------------------
+  app.post<{ Params: { id: string } }>(
+    `${prefix}/tasks/:id/auto-release`,
+    { schema: { params: idParams } },
+    async (request, reply) => {
+      const policies = requirePolicies(reply);
+      if (!policies) return reply;
+      const id = request.params.id;
+      const detail = await tasks.snapshot(id);
+      const { workflow: taskWorkflow, status, version } = detail.task;
+      if (status !== 'review') {
+        return reply.code(409).send({
+          message: `只有处于 review 状态的任务可以走自动放行评估，当前状态为 ${status}。`,
+        });
+      }
+      const receipt = await tasks.artifact(id, version);
+      if (!receipt) throw new TaskConflict('当前任务没有可放行的交付产物。');
+      // 与人工验收入口同一套完整性门禁：产物文件必须仍在且字节一致。自动放行
+      // 跳过的是点击，不是证据；文件缺失或被替换时绝不能自动交付。
+      const file = await artifactFile(options.artifactDir, receipt.artifactId,
+        artifactExtension(receipt.workflow));
+      const actual = file ? await fileSha256(file.path).catch(() => null) : null;
+      if (actual !== receipt.sha256) {
+        return reply.code(409).send({ message: '交付文件缺失或已变化，不能自动放行，需重新生成并人工验收。' });
+      }
+      // 外部副作用的证据只看该任务版本自己的审批记录，且只认 `external_action`：
+      // 它代表对外权威写、对外发布或 Webhook 投递，属于设计里的硬红线。刻意不看
+      // `budget`——预算审批本身可逆，把它算成外部副作用会让本可自动放行的低风险
+      // 任务永久落回人工，红线会因为误标而失去意义。
+      const taskApprovals = (await approvals.listByTask(id)).filter(item => item.taskVersion === version);
+      const externalApproval = taskApprovals.find(item => item.kind === 'external_action');
+      const hasExternalSideEffect = externalApproval !== undefined;
+      // 真实预估成本：没有它，策略里的 maxCostMinor 就是死配置，审计里的成本也恒为 0。
+      const estimatedCostMinor = await estimateCostMinor(tasks.pool, id, version);
+
+      const verdict = await policies.evaluateAutoRelease({
+        taskId: id,
+        taskVersion: version,
+        workflow: taskWorkflow,
+        verificationPassed: true,
+        hasExternalSideEffect,
+        estimatedCostMinor,
+        ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
+      });
+
+      // 入口级独立复核只作为最后一道防线：仓储层已覆盖不可逆红线、熔断与限次，
+      // 若两层结论不一致就是一种必须暴露的不一致，而不是“照旧交付”。
+      const entryBlocked = isIrreversibleSideEffect({
+        workflow: taskWorkflow,
+        ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
+        actions: taskApprovals.map(item => item.kind),
+      });
+      if (verdict.allowed && entryBlocked) {
+        return reply.code(409).send({
+          message: `自动放行判定与入口级不可逆复核不一致（工作流 ${taskWorkflow}），已按人工审批处理，请核对策略表。`,
+        });
+      }
+
+      // 「读熔断状态 → 落 decide」必须原子完成：否则 freezeAll 在两者之间提交后，
+      // 一次已经放行的 accept 仍会落地，违背“一键收紧立即生效”。
+      //
+      // 这里在专用连接上持同一把 advisory lock（freezeAll / unfreezeAll 用的是
+      // `pg_advisory_xact_lock`，与会话级锁共用同一锁空间），使熔断提交必须等本次
+      // 放行结束；解锁失败时直接销毁连接，避免把仍持锁的会话还回池里。
+      let frozenDuringRelease = false;
+      let finalStatus: TaskStatus = status;
+      if (verdict.allowed) {
+        finalStatus = await withAutoPolicyLock(tasks.pool, async () => {
+          const control = await policies.readControl();
+          if (control.globalFreeze) {
+            frozenDuringRelease = true;
+            return status;
+          }
+          return tasks.decide(id, { version, sha256: receipt.sha256, decision: 'accept' });
+        });
+      }
+      if (frozenDuringRelease) {
+        return reply.code(409).send({ message: '全局一键熔断在评估期间生效，本次放行已中止，保持人工审批。' });
+      }
+      const allowed = verdict.allowed;
+      const view: AutoReleaseEvaluationView = {
+        taskId: id,
+        taskVersion: version,
+        workflow: taskWorkflow,
+        allowed,
+        decision: verdict.decision,
+        reason: verdict.reason,
+        consecutivePasses: verdict.consecutivePasses,
+        estimatedCostMinor: verdict.estimatedCostMinor,
+        auditId: verdict.auditId,
+        status: finalStatus,
       };
       return reply.header('cache-control', 'no-store').send(view);
     },

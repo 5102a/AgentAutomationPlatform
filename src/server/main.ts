@@ -1,4 +1,9 @@
-import { resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { localBackend, work } from '@aap/core';
@@ -8,13 +13,229 @@ import { mvCapabilities } from '../mv/workflow.ts';
 import { jsonlCapabilities } from '../local/workflow.ts';
 import { llmBriefCapabilities } from '../local/llm-workflow.ts';
 import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
+import {
+  DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, codeReviewCapabilities,
+  codeWorktreeCapabilities, type CodeReviewExecutor, type CodeWorkflowExecutor,
+} from '../orchestration/code-workflow.ts';
 import { PgApprovals } from '../postgres/approvals.ts';
+import { PgAutoPolicy } from '../postgres/auto-policy.ts';
 import { PgSharedContext } from '../postgres/context.ts';
 import { migrate } from '../postgres/migrate.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks } from '../postgres/tasks.ts';
+import { PgTraceTree } from '../postgres/trace-tree.ts';
+import {
+  DEEPSEEK_MODEL, assertHarness, createT3Executor, type AgentExecutor, type HarnessSpec, type WorkOrder,
+} from '../rsi/executor.ts';
 import { createApi } from './http.ts';
 import { runRsi } from '../rsi/runner.ts';
+const exec = promisify(execFile);
+
+// Windows 上所有外部命令都必须走本机启动器：它用 CREATE_NO_WINDOW 持有真实子进程，
+// 保证后台不弹控制台，超时也由 Python 侧先于 Node 触发。POSIX 直接 execFile。
+// 两条分支都接 AbortSignal：租约失效或进程收到 SIGINT 时，子进程必须立刻结束，
+// 而不是拖到整个超时窗口耗尽。
+function argvRunner(pythonw: string | undefined) {
+  return async (
+    argv: readonly string[],
+    options: { cwd: string; timeout?: number; signal?: AbortSignal },
+  ): Promise<string> => {
+    options.signal?.throwIfAborted();
+    const [program, ...args] = argv;
+    if (!program) throw new Error('执行 argv 为空。');
+    const timeout = options.timeout ?? 30_000;
+    const post = { cwd: options.cwd, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' } as const;
+    try {
+      if (process.platform === 'win32') {
+        if (!pythonw || !isAbsolute(pythonw)) throw new Error('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe 路径。');
+        const launcher = resolve('scripts', 'windows.pyw');
+        const { stdout } = await exec(pythonw, [
+          launcher, 'exec-argv', String(timeout / 1000), options.cwd, program, ...args,
+        ], { ...post, timeout: timeout + 15_000, ...(options.signal ? { signal: options.signal } : {}) });
+        return stdout.trim();
+      }
+      const { stdout } = await exec(program, [...args], {
+        ...post, timeout, ...(options.signal ? { signal: options.signal } : {}),
+      });
+      return stdout.trim();
+    } catch (error) {
+      // 取消时抛出取消原因本身，让上层看到「已取消」而不是一条伪造的命令失败。
+      if (options.signal?.aborted) throw options.signal.reason ?? error;
+      throw error;
+    }
+  };
+}
+
+// Optional positive-millisecond override: unset or invalid falls back to the
+// default so a NaN never reaches the execution chain.
+function positiveMs(raw: string | undefined, fallback: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  return Number.isFinite(value) && value >= 1 ? value : fallback;
+}
+
+// The Windows launcher (`scripts/windows.pyw exec-argv`) only accepts an absolute
+// executable, and Windows cannot spawn a `.cmd` shim without a shell. Resolve the
+// real binary once at startup so neither path can silently pick a wrapper:
+// explicit `AAP_CODE_CLAUDE_BIN` first, then the real executable that the global
+// npm `claude` shim points at, then a plain PATH lookup on POSIX.
+function resolveHarnessBinary(env: NodeJS.ProcessEnv): string {
+  const declared = env.AAP_CODE_CLAUDE_BIN;
+  if (declared !== undefined && declared.trim() !== '') {
+    if (!isAbsolute(declared.trim())) throw new Error('AAP_CODE_CLAUDE_BIN 必须是绝对路径。');
+    return declared.trim();
+  }
+  const win = process.platform === 'win32';
+  const dirs = (env.PATH ?? env.Path ?? '')
+    .split(win ? ';' : ':')
+    .map(dir => dir.trim())
+    .filter(dir => dir !== '');
+  const relative = win
+    // npm 全局安装的 `claude.cmd` 只是个转发壳，真正可执行文件在这里。
+    ? [join('claude.exe'), join('node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe')]
+    : ['claude'];
+  for (const dir of dirs) {
+    for (const suffix of relative) {
+      const candidate = isAbsolute(suffix) ? suffix : resolve(dir, suffix);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  throw new Error('未找到 claude 可执行文件：请设置 AAP_CODE_CLAUDE_BIN 指向绝对路径。');
+}
+
+/**
+ * 生产执行器：受控编码与只读评审都由本机 `claude-code` harness 承载。
+ *
+ * - 编码走 T3 适配器：隔离工作树的正确性由 git 证据判定，外部会话只需给出可对账的
+ *   执行回执，因此用 T3 的 project/thread 语义（可续派、可对账）而不是一次性 argv。
+ * - 评审走 headless 一次性 `claude --print --permission-mode plan`：评审结论是严格
+ *   结构化 JSON，必须从标准输出读回，T3 适配器不返回普通文本。
+ *
+ * 两条路径共用同一个 argv 执行器，因此在 Windows 上都经 `scripts/windows.pyw
+ * exec-argv` 启动（`claude` 在 Windows 上是 .cmd 包装器，不能直接 execFile），
+ * 由 Python 侧持有 CREATE_NO_WINDOW 子进程与超时，`windowsHide` 保持开启。
+ * 模型与 harness 都不允许回退：`assertHarness` 要求显式 `deepseek-v4.1-flash`。
+ */
+const REVIEW_INSTRUCTION = [
+  '你是只读交叉代码评审器。只能阅读给定的 git diff 与改动文件列表，不得修改任何文件。',
+  '只输出一个 JSON 对象，不要输出任何额外文字或代码围栏，结构必须严格为：',
+  '{"schema":"code-review-v1","targetCommitSha":"<40位>","baseSha":"<40位>",',
+  '"readyToMerge":true|false,"p0Findings":[{"file":"...","reason":"..."}],',
+  '"p1Findings":[{"file":"...","reason":"..."}],"summary":"..."}',
+  'P0 指阻断合流的正确性、安全或数据破坏问题；只要存在 P0，readyToMerge 必须为 false。',
+].join('\n');
+
+function jsonObjectOf(text: string): unknown {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('评审器没有返回 JSON 结论。');
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    throw new Error('评审器返回的 JSON 结论无法解析。');
+  }
+}
+
+function createCodeExecutors(env: NodeJS.ProcessEnv): {
+  codeExecutor: CodeWorkflowExecutor;
+  reviewExecutor: CodeReviewExecutor;
+} {
+  const executable = env.AAP_RSI_T3_EXE ?? '';
+  const cli = env.AAP_RSI_T3_CLI ?? '';
+  const provider = env.AAP_RSI_T3_PROVIDER ?? '';
+  if (!isAbsolute(executable) || !isAbsolute(cli) || provider === '') {
+    throw new Error('受控编码需要 AAP_RSI_T3_EXE、AAP_RSI_T3_CLI 绝对路径与 AAP_RSI_T3_PROVIDER。');
+  }
+  const run = argvRunner(env.AAP_RSI_PYTHONW);
+  const harnessBinary = resolveHarnessBinary(env);
+  const spec: HarnessSpec = { harness: DEFAULT_CODE_HARNESS, model: DEEPSEEK_MODEL, effort: DEFAULT_CODE_EFFORT };
+  assertHarness(spec);
+  const executor: AgentExecutor = createT3Executor({ run, executable, cli, provider, model: DEEPSEEK_MODEL });
+  // 编码会话由 T3 异步承载；轮询间隔与一次检查的 argv 预算都设上限，
+  // 避免长时间轮询里单次调用卡住整条链。
+  const pollMs = 5_000;
+  const pause = (ms: number, signal: AbortSignal) => new Promise<void>((done, fail) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener('abort', onAbort);
+      done();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      fail(signal.reason ?? new Error('受控编码已取消。'));
+    };
+    signal.addEventListener('abort', onAbort, { once: true });
+  });
+
+  return {
+    codeExecutor: async request => {
+      const session = `code-worktree:${request.branch}`;
+      const workOrder: WorkOrder = {
+        id: session,
+        stage: 'code-worktree',
+        title: `受控编码 ${request.branch}`,
+        label: `受控编码 ${request.branch}`,
+        cwd: request.worktreePath,
+        prompt: request.prompt,
+      };
+      const started = await executor.start(workOrder, spec);
+      if (started.status === 'unknown') {
+        throw new Error(`受控编码会话未能确认：${started.reason ?? '外部会话状态未知'}`);
+      }
+      if (!started.projectId || !started.sessionId) {
+        throw new Error('受控编码会话缺少项目或会话标识，拒绝在无对账依据时推进。');
+      }
+      const bound: WorkOrder = { ...workOrder, projectId: started.projectId, sessionId: started.sessionId };
+      // T3 会话是异步的：必须等到终态，否则后续的 git 证据校验会读到空改动并把
+      // 一次仍在运行的编码误判为失败。
+      const deadline = Date.now() + request.timeoutMs;
+      for (;;) {
+        request.signal.throwIfAborted();
+        const receipt = await executor.inspect(bound);
+        if (receipt.status === 'completed') return;
+        if (receipt.status === 'failed' || receipt.status === 'cancelled') {
+          throw new Error(`受控编码会话以 ${receipt.status} 结束${receipt.reason ? `：${receipt.reason}` : '。'}`);
+        }
+        if (Date.now() >= deadline) {
+          throw new Error('受控编码会话超时未收敛，保留隔离工作树现场供对账。');
+        }
+        await pause(pollMs, request.signal);
+      }
+    },
+    reviewExecutor: async request => {
+      request.signal.throwIfAborted();
+      // diff 可达数十万字符，直接塞进 argv 会撞上 Windows 的 32k 命令行上限。
+      // 把它落到仓库外的临时目录里，只把绝对路径交给评审器（只读、随机目录，
+      // 评审结束后立即删除）；tmp 目录仍在本机、与仓库分离，不污染工作树。
+      const staging = await mkdtemp(join(tmpdir(), 'aap-code-review-'));
+      const diffPath = join(staging, 'diff.patch');
+      try {
+        await writeFile(diffPath, request.diff, 'utf8');
+        const prompt = [
+          REVIEW_INSTRUCTION,
+          '',
+          `baseSha: ${request.baseSha}`,
+          `targetCommitSha: ${request.targetCommitSha}`,
+          `改动文件：${request.changedFiles.length ? request.changedFiles.join(', ') : '（无）'}`,
+          ...(request.checklist.length
+            ? ['评审关注点：', ...request.checklist.map(item => `- ${item}`)]
+            : []),
+          '',
+          `完整 git diff 位于 ${diffPath}，请只读取该文件，不要修改任何文件。`,
+        ].join('\n');
+        const stdout = await run([
+          harnessBinary, '--model', DEEPSEEK_MODEL, '--print', '--permission-mode', 'plan', prompt,
+        ], { cwd: request.repoRoot, timeout: request.timeoutMs, signal: request.signal });
+        // 结论必须过严格结构校验：区间绑定、P0 与 readyToMerge 互斥都在这里查死。
+        return assertCodeReviewOutcome(jsonObjectOf(stdout), {
+          baseSha: request.baseSha,
+          targetCommitSha: request.targetCommitSha,
+        });
+      } finally {
+        await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+  };
+}
 
 const mode = process.argv[2];
 const connectionString = process.env.AAP_DATABASE_URL;
@@ -48,12 +269,19 @@ try {
     const contexts = new PgSharedContext(pool);
     const approvals = new PgApprovals(pool);
     const rerun = new PgRerun(pool, tasks);
+    // ③ 全链路 Trace 钻取与 ② 分级自动放行策略：两侧都要装配，api 提供读写入口，
+    // worker 侧只在自动放行评估入口使用同一份仓储，保证判定口径一致。
+    const traceTree = new PgTraceTree(pool);
+    const autoPolicy = new PgAutoPolicy(pool);
+    // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
+    // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
+    const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
     if (mode === 'api') {
       const port = Number(process.env.AAP_PORT ?? 8786);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
       const app = await createApi(tasks, source, {
         port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
-        contexts, approvals, rerun,
+        contexts, approvals, rerun, traceTree, autoPolicy, enableCodeWorkflows: codeWorkflowEnabled,
       });
       await app.listen({ host: '127.0.0.1', port });
       if (!stop.signal.aborted) {
@@ -69,6 +297,14 @@ try {
         ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
       };
       const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
+      // 受控编码的隔离工作树与只读评审都以仓库根为基线；执行入口默认 claude-code +
+      // deepseek-v4.1-flash + medium，Windows 上原生启动器要求绝对 pythonw 路径。
+      const repoRoot = process.env.AAP_CODE_REPO_ROOT
+        ? resolve(process.env.AAP_CODE_REPO_ROOT)
+        : resolve('.');
+      // 生产执行器只在开启时构造：缺少 T3 配置要在启动期就报错，而不是等到第一个
+      // 编码任务被领取后才发现无法执行。
+      const codeExecutors = codeWorkflowEnabled ? createCodeExecutors(process.env) : null;
       const capabilities = new Map([
         ...(source ? mvCapabilities(source, artifactDir, options) : []),
         ...jsonlCapabilities(artifactDir),
@@ -77,6 +313,18 @@ try {
           artifactDir,
           ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),
           ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
+        }) : []),
+        // 编码执行与验证门禁是两个量级的时长：会话给 30 分钟，登记检查项给 10 分钟
+        // （`check` / `build` 在真实仓库上就跑这么久），都可用环境变量覆盖。
+        ...(codeExecutors ? codeWorktreeCapabilities({
+          artifactDir, repoRoot, contexts,
+          codeExecutor: codeExecutors.codeExecutor,
+          executeTimeoutMs: positiveMs(process.env.AAP_CODE_EXECUTE_TIMEOUT_MS, 30 * 60_000),
+        }) : []),
+        ...(codeExecutors ? codeReviewCapabilities({
+          artifactDir, repoRoot, contexts,
+          reviewExecutor: codeExecutors.reviewExecutor,
+          reviewTimeoutMs: positiveMs(process.env.AAP_CODE_REVIEW_TIMEOUT_MS, 30 * 60_000),
         }) : []),
       ]);
       const backend = name === 'herdr'
