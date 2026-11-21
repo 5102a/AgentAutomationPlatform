@@ -513,7 +513,7 @@
   },
   "m2FinalVerification": {
     "milestone": "M2 / v11 全板块最终验收与双通道不可变上线",
-    "sha": "PENDING",
+    "sha": "3878e0a4bf0b9fdcb4c3c1611b4a0dc0149f91e5",
     "sections": {
       "orchestration": {
         "status": "passed",
@@ -668,6 +668,46 @@
           1,
           2
         ]
+      }
+    },
+    "release": {
+      "main": {
+        "packed": true,
+        "files": 189,
+        "verified": true,
+        "activated": true,
+        "previousSha": "c81f0ba57c999d9443f843ab3a6fe96d2df41cbc",
+        "activatedAt": "2026-11-21T17:44:57.054Z"
+      },
+      "uig": {
+        "bundleSha256": "ed7e727887ad47a6203f748839a435ad950f2a1cbf29cba79f998c985955224f",
+        "files": 6,
+        "sourceSha": "3878e0a4bf0b9fdcb4c3c1611b4a0dc0149f91e5",
+        "sourceAnchored": true,
+        "verified": true,
+        "activated": true,
+        "activatedAt": "2026-11-21T17:45:10.908Z"
+      },
+      "live": {
+        "health": {
+          "status": 200,
+          "body": {
+            "ok": true,
+            "release": "3878e0a4bf0b9fdcb4c3c1611b4a0dc0149f91e5"
+          }
+        },
+        "version": {
+          "status": 200,
+          "body": {
+            "release": "3878e0a4bf0b9fdcb4c3c1611b4a0dc0149f91e5"
+          }
+        },
+        "home": {
+          "status": 200,
+          "contentType": "text/html; charset=utf-8",
+          "sha256": "53883268f00e14ff85dd04084dc1f3123016ce96cfc5ab9aa26d1a0cef7fe28c",
+          "matchesUigBundle": true
+        }
       }
     }
   }
