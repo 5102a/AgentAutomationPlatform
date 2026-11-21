@@ -1,17 +1,30 @@
 import { createHash } from 'node:crypto';
 import { link, mkdir, mkdtemp, open, readFile, rmdir, stat, unlink } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import type { Capability, Claim, JsonObject, JsonValue } from '@aap/core';
 import type { GoalSpec } from '@aap/sdk';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import { workflowInput } from '../contracts.ts';
+import { acceptsLlmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { ApprovalConflict, type ApprovalRecord, type PgApprovals } from '../postgres/approvals.ts';
-import type { PgSharedContext } from '../postgres/context.ts';
+import type { PgSharedContext, SharedContextRecord } from '../postgres/context.ts';
 import type { PgRerun } from '../postgres/rerun.ts';
 import { TaskConflict, type PgTasks, type Workflow } from '../postgres/tasks.ts';
+import {
+  CODE_REVIEW_DELIVERY_SCHEMA,
+  CODE_REVIEW_WORKFLOW_ID,
+  CODE_WORKTREE_DELIVERY_SCHEMA,
+  CODE_WORKTREE_WORKFLOW_ID,
+  acceptsCodeReviewInput,
+  acceptsCodeWorktreeInput,
+  codeReviewWorkflow,
+  codeWorktreeWorkflow,
+  parseCodeReviewInput,
+  parseCodeWorktreeInput,
+} from './code-workflow.ts';
 import {
   MAX_ROUTING_COST_MINOR,
   MAX_ROUTING_STEPS,
@@ -24,8 +37,22 @@ export const LEAD_ORCHESTRATE_WORKFLOW_ID = 'agent.lead-orchestrate.v1';
 export const DEFAULT_MAX_DELEGATION_DEPTH = 2;
 export const MAX_DELEGATION_DEPTH = 3;
 export const MAX_ORCHESTRATED_SUBTASKS = 5;
+export const MAX_SELF_HOSTING_FIX_ROUNDS = 2;
 export const APPROVAL_PENDING_PREFIX = 'APPROVAL_PENDING:';
 export const APPROVAL_REJECTED_PREFIX = 'APPROVAL_REJECTED:';
+
+// 受控多工作流白名单（M3 / v12e）。这是编排层唯一承认的子工作流集合：
+// 每一项都必须有对应的严格校验器与计划工厂，未登记的工作流在入参阶段即拒绝。
+export const LEAD_SUBTASK_WORKFLOWS = [
+  'local.jsonl-summary.v1',
+  'local.llm-brief.v1',
+  'agent.code-worktree.v1',
+  'agent.code-review.v1',
+] as const;
+export type LeadSubtaskWorkflow = typeof LEAD_SUBTASK_WORKFLOWS[number];
+
+// 路由选型的基准能力标签：编排层按「每次委派」而不是「子任务领域工作流」计成本。
+const ROUTING_BASELINE_CAPABILITY = 'local.jsonl-summary.v1';
 
 const subtaskKeySchema = Type.String({
   minLength: 1,
@@ -36,7 +63,7 @@ const subtaskKeySchema = Type.String({
 const leadSubtaskSchema = Type.Object({
   key: subtaskKeySchema,
   title: Type.String({ minLength: 1, maxLength: 100, pattern: '\\S' }),
-  workflow: Type.Literal('local.jsonl-summary.v1'),
+  workflow: Type.Union(LEAD_SUBTASK_WORKFLOWS.map(id => Type.Literal(id))),
   input: workflowInput,
   needs: Type.Optional(Type.Array(subtaskKeySchema, { minItems: 0, maxItems: MAX_ORCHESTRATED_SUBTASKS - 1 })),
   requiredDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_DELEGATION_DEPTH })),
@@ -49,6 +76,16 @@ const leadBudgetSchema = Type.Object({
   maxDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_DELEGATION_DEPTH })),
 }, { additionalProperties: false });
 
+// 受控自举交付核验选项。省略时 M1/M2 行为逐字节不变。
+const leadSelfHostingSchema = Type.Object({
+  // 开启后，每个代码子任务的提交都必须有 readyToMerge=true 且 P0=0 的独立评审。
+  requireCleanReviews: Type.Optional(Type.Boolean()),
+  // 定向返工轮次上限；仅作回执声明，返工本身仍由调用方按失败项重新派单。
+  maxFixRounds: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_SELF_HOSTING_FIX_ROUNDS })),
+  // 合流目标仓库（绝对路径）；只做声明与一致性核对，不在这里执行合流。
+  mergeTargetRepo: Type.Optional(Type.String({ minLength: 1, maxLength: 1000, pattern: '\\S' })),
+}, { additionalProperties: false });
+
 export const leadOrchestrateInput = Type.Object({
   projectId: Type.String({ minLength: 1, maxLength: 120, pattern: '\\S' }),
   subtasks: Type.Array(leadSubtaskSchema, { minItems: 1, maxItems: MAX_ORCHESTRATED_SUBTASKS }),
@@ -57,6 +94,7 @@ export const leadOrchestrateInput = Type.Object({
   approvalReason: Type.Optional(Type.String({ minLength: 1, maxLength: 1000, pattern: '\\S' })),
   maxDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_DELEGATION_DEPTH })),
   budget: Type.Optional(leadBudgetSchema),
+  selfHosting: Type.Optional(leadSelfHostingSchema),
 }, { additionalProperties: false });
 
 export type LeadOrchestrateInput = Static<typeof leadOrchestrateInput>;
@@ -65,11 +103,17 @@ export type LeadSubtaskSpec = Static<typeof leadSubtaskSchema>;
 export interface NormalizedLeadSubtask {
   readonly key: string;
   readonly title: string;
-  readonly workflow: 'local.jsonl-summary.v1';
+  readonly workflow: LeadSubtaskWorkflow;
   readonly input: JsonObject;
   readonly needs: readonly string[];
   readonly requiredDepth?: number;
   readonly deepIntent?: boolean;
+}
+
+export interface NormalizedSelfHostingOptions {
+  readonly requireCleanReviews: boolean;
+  readonly maxFixRounds?: number;
+  readonly mergeTargetRepo?: string;
 }
 
 export interface ParsedLeadOrchestrateInput {
@@ -83,6 +127,8 @@ export interface ParsedLeadOrchestrateInput {
   readonly budget: RoutingBudget;
   readonly routing: RoutingDecision;
   readonly planDigest: string;
+  // 仅在显式声明时出现；省略时整份输入与 M1/M2 完全等价。
+  readonly selfHosting?: NormalizedSelfHostingOptions;
 }
 
 export interface LeadOrchestrateCapabilityOptions {
@@ -255,8 +301,61 @@ function topologicalOrder(subtasks: readonly NormalizedLeadSubtask[]): Normalize
 }
 
 /**
+ * 按子任务所选工作流派发对应的严格校验器。
+ *
+ * 这里刻意复用各工作流自己的 `accepts*`：编排层不复制、不放宽任何领域规则，
+ * 路径越界、TCB 触碰、非法 baseRef、非法模型与区间都由子工作流自己判死。
+ */
+export function acceptsLeadSubtaskInput(workflow: LeadSubtaskWorkflow, input: unknown): boolean {
+  switch (workflow) {
+    case 'local.jsonl-summary.v1':
+      return acceptsJsonlInput(input);
+    case 'local.llm-brief.v1':
+      return acceptsLlmBriefInput(input);
+    case 'agent.code-worktree.v1':
+      return acceptsCodeWorktreeInput(input);
+    case 'agent.code-review.v1':
+      return acceptsCodeReviewInput(input);
+    default:
+      return false;
+  }
+}
+
+function subtaskWorkflowOf(value: string): LeadSubtaskWorkflow {
+  const found = LEAD_SUBTASK_WORKFLOWS.find(id => id === value);
+  if (!found) throw new Error(`子任务工作流 ${value} 不在受控白名单内。`);
+  return found;
+}
+
+// 合流目标仓库只接受绝对路径：相对路径的解析结果取决于 Worker 的工作目录，
+// 会让同一份计划在另一台机器上指向别处。绝对路径同样是 fail-closed 的。
+function normalizeMergeTargetRepo(raw: string | undefined): string | undefined {
+  if (raw === undefined) return undefined;
+  const text = raw.trim();
+  if (text === '') throw new Error('selfHosting.mergeTargetRepo 不能为空。');
+  if (!isAbsolute(text)) throw new Error('selfHosting.mergeTargetRepo 必须是绝对路径。');
+  return text;
+}
+
+function parseSelfHosting(raw: Static<typeof leadSelfHostingSchema> | undefined): NormalizedSelfHostingOptions | undefined {
+  if (raw === undefined) return undefined;
+  const mergeTargetRepo = normalizeMergeTargetRepo(raw.mergeTargetRepo);
+  const requireCleanReviews = raw.requireCleanReviews ?? false;
+  const maxFixRounds = raw.maxFixRounds;
+  if (maxFixRounds !== undefined
+      && (!Number.isSafeInteger(maxFixRounds) || maxFixRounds < 1 || maxFixRounds > MAX_SELF_HOSTING_FIX_ROUNDS)) {
+    throw new Error(`selfHosting.maxFixRounds 必须是 1 至 ${MAX_SELF_HOSTING_FIX_ROUNDS} 之间的整数。`);
+  }
+  return {
+    requireCleanReviews,
+    ...(maxFixRounds !== undefined ? { maxFixRounds } : {}),
+    ...(mergeTargetRepo !== undefined ? { mergeTargetRepo } : {}),
+  };
+}
+
+/**
  * 严格领域解析：与 HTTP 边界 `acceptsLeadOrchestrateInput` 共享同一套校验规则。
- * 校验项目标识、子任务上限、每个子任务输入、最大深度及 DAG 无环。
+ * 校验项目标识、子任务上限、每个子任务按所选工作流的输入、最大深度及 DAG 无环。
  */
 export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrateInput {
   if (!Check(leadOrchestrateInput, input)) {
@@ -273,19 +372,39 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
   if (input.subtasks.length < 1 || input.subtasks.length > MAX_ORCHESTRATED_SUBTASKS) {
     throw new Error(`subtasks 数量必须在 1 至 ${MAX_ORCHESTRATED_SUBTASKS} 之间。`);
   }
+  const selfHosting = parseSelfHosting(input.selfHosting);
 
   const normalized: NormalizedLeadSubtask[] = input.subtasks.map(subtask => {
     const title = subtask.title.trim();
     if (!title) {
       throw new Error(`子任务 ${subtask.key} 的标题不能为空。`);
     }
-    if (!acceptsJsonlInput(subtask.input)) {
-      throw new Error(`子任务 ${subtask.key} 的输入不符合 local.jsonl-summary.v1 校验规则。`);
+    const workflow = subtaskWorkflowOf(subtask.workflow);
+    if (!acceptsLeadSubtaskInput(workflow, subtask.input)) {
+      throw new Error(`子任务 ${subtask.key} 的输入不符合 ${workflow} 校验规则。`);
+    }
+    if (workflow === CODE_WORKTREE_WORKFLOW_ID) {
+      // 跨项目越权：编码子任务必须与主任务同一项目，否则隔离工作树会拿另一份
+      // 项目上下文去改本项目的代码。
+      const parsed = parseCodeWorktreeInput(subtask.input);
+      if (parsed.projectId !== projectId) {
+        throw new Error(
+          `子任务 ${subtask.key} 的 projectId（${parsed.projectId}）与主任务 projectId（${projectId}）不一致，拒绝跨项目编码。`,
+        );
+      }
+    }
+    if (workflow === CODE_REVIEW_WORKFLOW_ID) {
+      const parsed = parseCodeReviewInput(subtask.input);
+      if (parsed.projectId !== projectId) {
+        throw new Error(
+          `子任务 ${subtask.key} 的 projectId（${parsed.projectId}）与主任务 projectId（${projectId}）不一致，拒绝跨项目评审。`,
+        );
+      }
     }
     return {
       key: subtask.key,
       title,
-      workflow: subtask.workflow,
+      workflow,
       input: subtask.input,
       needs: subtask.needs ? [...subtask.needs] : [],
       ...(subtask.requiredDepth !== undefined ? { requiredDepth: subtask.requiredDepth } : {}),
@@ -309,6 +428,7 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
     maxDepth,
     requireApproval,
     ...(input.budget ? { budget: { ...budget } } : {}),
+    ...(selfHosting ? { selfHosting: { ...selfHosting } } : {}),
     subtasks: ordered.map(item => ({
       key: item.key,
       title: item.title,
@@ -326,9 +446,13 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
   const routing = routePlan({
     planKey: `${projectId}:${planDigest.slice(0, 16)}`,
     budget,
+    // 委派时承载子任务负载的永远是「一个子任务 = 一条委派任务」，工作流只决定
+    // 那条任务内部怎么走；路由器认的是委派这一层的成本档位，不认领域工作流。
+    // 因此这里统一按最基础的能力选型，代码/评审子任务另有严格的领域校验与
+    // 自举评审门禁，不靠路由档位兜底。
     subtasks: ordered.map(item => ({
       key: item.key,
-      capabilities: [item.workflow],
+      capabilities: [ROUTING_BASELINE_CAPABILITY],
       inputUnits: Math.min(1_000_000, Buffer.byteLength(canonicalJson(item.input), 'utf8')),
       ...(item.requiredDepth !== undefined ? { requiredDepth: item.requiredDepth } : {}),
       ...(item.deepIntent !== undefined ? { deepIntent: item.deepIntent } : {}),
@@ -346,6 +470,7 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
     budget,
     routing,
     planDigest,
+    ...(selfHosting ? { selfHosting } : {}),
   };
 }
 
@@ -372,6 +497,95 @@ export function leadOrchestrateWorkflow(): Workflow {
     ],
     deliveryStep: 'verify',
   };
+}
+
+/**
+ * 主任务终验必须等到的子任务：只有代码子任务会交接出可合流的提交，也只有它们
+ * 需要被独立交叉评审；纯分析/摘要子任务的终验不依赖下游读回，保持 M1/M2 的
+ * 既有节奏。
+ */
+export function leadVerifyGateTargets(
+  childTaskIds: readonly string[],
+  childWorkflows: readonly string[],
+): string[] {
+  return childTaskIds.filter((_, index) => childWorkflows[index] === CODE_WORKTREE_WORKFLOW_ID);
+}
+
+/**
+ * 解除主任务终验对代码子任务的等待边。
+ *
+ * 子任务验收失败时永远停在 `failed`，等待边会让主任务永远不可领取——这既不
+ * 可见也不可诊断。因此终验的「阻断」由显式的自举评审门禁负责（它会把原因写进
+ * `self_hosting_review_gate` 并让主任务失败），等待边只负责「等交付真正跑完」这
+ * 一件事，在汇总前解除。
+ */
+export async function releaseLeadVerifyGate(tasks: PgTasks, taskId: string, version: number): Promise<void> {
+  const span = leadOrchestrateWorkflow().steps.length;
+  const { rows } = await tasks.pool.query<{ id: string }>(`
+    SELECT id FROM steps WHERE task_id=$1 AND version=$2 ORDER BY position
+  `, [taskId, version]);
+  const verifyStep = rows[span - 1];
+  if (!verifyStep) return;
+  // 解除终验上的全部「跨任务等待边」，绝不碰计划内的 decompose / delegate 依赖。
+  await tasks.pool.query(`
+    DELETE FROM dependencies d
+    USING steps u
+    WHERE d.step_id=$1 AND u.id=d.upstream_id AND u.task_id <> $2
+  `, [verifyStep.id, taskId]);
+}
+
+/**
+ * 把主任务终验绑定到代码子任务上：`verify` 只有在这些子任务 `delivered` 且版本
+ * 校验通过后才可被领取，验证时汇总到的必然是已验收的真实提交，而不是执行中途
+ * 尚不存在的交付。
+ *
+ * 步骤级 `dependencies` 只存在于 PostgreSQL 侧，`packages/core` 的计划器只认
+ * `needs`，因此这里用可选依赖写入，不改变核心计划。
+ *
+ * 重新绑定是幂等的：先解掉本终验步骤之前绑定的全部等待边再按当前子任务重绑。
+ * 因此代码子任务执行失败后，操作员按既有重跑流程重跑该子任务、再重规划主任务，
+ * 就能让终验重新等到一份真实交付，而不会被旧的失败边永久卡住。
+ */
+export async function bindLeadVerifyGate(
+  tasks: PgTasks,
+  taskId: string,
+  version: number,
+  childTaskIds: readonly string[],
+  childWorkflows: readonly string[],
+): Promise<void> {
+  if (childTaskIds.length !== childWorkflows.length) return;
+  const gated = leadVerifyGateTargets(childTaskIds, childWorkflows);
+  if (gated.length === 0) return;
+  const span = leadOrchestrateWorkflow().steps.length;
+  const { rows } = await tasks.pool.query<{ id: string }>(`
+    SELECT id FROM steps WHERE task_id=$1 AND version=$2 ORDER BY position
+  `, [taskId, version]);
+  const verifyStep = rows[span - 1];
+  if (!verifyStep) throw new Error('找不到主任务的终验步骤，无法建立受控自举等待边。');
+  // 上游必须解析到真实步骤：子任务声明了代码工作流却没产生对应提案时，
+  // 说明终验没有可信上游，直接失败而不是静默跳过等待。
+  const upstreamStepIds: string[] = [];
+  for (const childTaskId of gated) {
+    const { rows: [upstream] } = await tasks.pool.query<{ id: string }>(`
+      SELECT s.id FROM steps s JOIN plans p ON p.task_id=s.task_id AND p.version=s.version
+      WHERE s.task_id=$1 AND s.version=(SELECT version FROM tasks WHERE id=$1)
+        AND s.key=p.delivery_step LIMIT 1
+    `, [childTaskId]);
+    if (!upstream) throw new Error(`代码子任务 ${childTaskId} 没有可等待的终验步骤，拒绝建立自举等待边。`);
+    upstreamStepIds.push(upstream.id);
+  }
+  // 只清掉「跨任务等待边」（本终验步骤的上游全部属于同一计划内的步骤），
+  // 绝不碰计划内的 decompose / delegate 依赖。
+  await tasks.pool.query(`
+    DELETE FROM dependencies d
+    USING steps u
+    WHERE d.step_id=$1 AND u.id=d.upstream_id AND u.task_id <> $2
+  `, [verifyStep.id, taskId]);
+  await tasks.pool.query(`
+    INSERT INTO dependencies(step_id, upstream_id)
+    SELECT $1, value FROM unnest($2::uuid[]) AS value
+    ON CONFLICT (step_id, upstream_id) DO NOTHING
+  `, [verifyStep.id, upstreamStepIds]);
 }
 
 async function readDelegationDepth(tasks: PgTasks, taskId: string): Promise<number> {
@@ -472,10 +686,251 @@ export async function advanceLeadApprovalStep(
   return { version, approvalId: approved.id };
 }
 
+/**
+ * 子任务工作流 → 计划工厂。委派时按子任务自己的 `workflow` 取计划，
+ * 绝不把不同工作流的步骤混进同一条计划。
+ */
+export function leadSubtaskWorkflowPlan(workflow: LeadSubtaskWorkflow): Workflow {
+  switch (workflow) {
+    case 'local.jsonl-summary.v1':
+      return jsonlWorkflow();
+    case 'local.llm-brief.v1':
+      return llmBriefWorkflow();
+    case 'agent.code-worktree.v1':
+      return codeWorktreeWorkflow();
+    case 'agent.code-review.v1':
+      return codeReviewWorkflow();
+    default:
+      throw new Error(`子任务工作流 ${String(workflow)} 没有可用的计划工厂。`);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 受控自举交付核验（M3 / v12e）
+// ---------------------------------------------------------------------------
+
+interface SelfHostingCommit {
+  readonly key: string;
+  readonly taskId: string;
+  /** 子任务在拆解计划里的拓扑序号；合流顺序即按它排列。 */
+  readonly order: number;
+  readonly commitSha: string;
+  readonly branch: string;
+  readonly baseSha: string;
+  readonly changedFiles: readonly string[];
+  readonly readyToMerge: boolean;
+  readonly p0Count: number;
+  readonly reviewTaskId: string | null;
+}
+
+interface SelfHostingBlocker {
+  readonly key: string;
+  readonly taskId: string;
+  readonly code: string;
+  readonly detail: string;
+}
+
+export interface SelfHostingCommits {
+  /** 按子任务拓扑序排列的已通过评审提交；可直接传给 `mergeVerifiedCommits`。 */
+  readonly commitShas: readonly string[];
+  readonly allReviewsReady: boolean;
+  readonly blockers: readonly SelfHostingBlocker[];
+  readonly commits: readonly SelfHostingCommit[];
+}
+
+function textField(payload: Record<string, unknown>, key: string): string | null {
+  const value = payload[key];
+  if (typeof value !== 'string') return null;
+  const text = value.trim();
+  return text === '' ? null : text;
+}
+
+function booleanField(payload: Record<string, unknown>, key: string): boolean | null {
+  const value = payload[key];
+  return typeof value === 'boolean' ? value : null;
+}
+
+function integerField(payload: Record<string, unknown>, key: string): number | null {
+  const value = payload[key];
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : null;
+}
+
+function changedFilesOf(payload: Record<string, unknown>): string[] | null {
+  const value = payload.changedFiles;
+  if (!Array.isArray(value)) return null;
+  const files: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string' || item.trim() === '') return null;
+    files.push(item);
+  }
+  return files;
+}
+
+/**
+ * 汇总代码子任务的编码与评审交付，按子任务拓扑序给出确定性结果。
+ *
+ * 纯读取：只读共享上下文快照，不写任何状态、不改任务版本。缺交付、缺评审、
+ * 评审未放行或有 P0 都进 `blockers`，`allReviewsReady` 因此只会被证明为 true。
+ *
+ * @param contexts 共享上下文仓储
+ * @param taskId 主任务（根任务）ID
+ * @param projectId 主任务所属项目；子任务交付必须同项目
+ * @param options.scopeIds 只统计这些子任务（按给定顺序即拓扑序输出）；省略时
+ *   统计本任务可见的全部同项目交付并按记录版本排序
+ */
+export async function collectSelfHostingCommits(
+  contexts: PgSharedContext,
+  taskId: string,
+  projectId: string,
+  options: { readonly scopeIds?: readonly string[] } = {},
+): Promise<SelfHostingCommits> {
+  const records = await contexts.readAuthorizedContexts(
+    { taskId, projectId },
+    { scope: 'task', key: 'code_worktree_delivery', latestOnly: true, limit: 200 },
+  );
+  const reviews = await contexts.readAuthorizedContexts(
+    { taskId, projectId },
+    { scope: 'task', key: 'code_review_delivery', latestOnly: true, limit: 200 },
+  );
+  const scopeIds = options.scopeIds ? new Set(options.scopeIds) : null;
+  const orderOf = new Map<string, number>();
+  options.scopeIds?.forEach((id, index) => { if (!orderOf.has(id)) orderOf.set(id, index); });
+
+  // 评审按 targetCommitSha 关联，而不是按评审任务归属过滤：交叉评审本来就是
+  // 独立任务（可以在后续波次、甚至由另一个根任务派发），只要它审的是本项目里
+  // 本次计划产出的提交，就必须被计入。反过来，任何审不到本次提交的评审都不会
+  // 影响结论。
+  const reviewByTarget = new Map<string, { record: SharedContextRecord; readyToMerge: boolean; p0Count: number }>();
+  for (const record of reviews) {
+    if (record.projectId !== projectId) continue;
+    const target = textField(record.payload, 'targetCommitSha');
+    const readyToMerge = booleanField(record.payload, 'readyToMerge');
+    const p0Count = integerField(record.payload, 'p0Count');
+    if (!target || readyToMerge === null || p0Count === null) continue;
+    if (textField(record.payload, 'schema') !== CODE_REVIEW_DELIVERY_SCHEMA) continue;
+    // 每个提交只认一条评审：按版本升序覆盖，最后写入的最新结论为准，结果确定。
+    const previous = reviewByTarget.get(target);
+    if (previous && previous.record.version > record.version) continue;
+    reviewByTarget.set(target, { record, readyToMerge, p0Count });
+  }
+
+  const ordered = [...records]
+    .filter(record => record.projectId === projectId)
+    .filter(record => !scopeIds || scopeIds.has(record.scopeId))
+    .sort((left, right) => {
+      const leftOrder = orderOf.get(left.scopeId);
+      const rightOrder = orderOf.get(right.scopeId);
+      if (leftOrder !== undefined && rightOrder !== undefined) return leftOrder - rightOrder;
+      return (left.version - right.version) || left.id.localeCompare(right.id);
+    });
+
+  const commits: SelfHostingCommit[] = [];
+  const blockers: SelfHostingBlocker[] = [];
+  for (const [position, record] of ordered.entries()) {
+    const payload = record.payload;
+    const taskName = textField(payload, 'taskId') ?? record.authorTaskId ?? record.scopeId;
+    const order = orderOf.get(record.scopeId) ?? position;
+    if (textField(payload, 'schema') !== CODE_WORKTREE_DELIVERY_SCHEMA) {
+      blockers.push({
+        key: record.scopeId, taskId: taskName, code: 'delivery_schema_invalid',
+        detail: `编码交付记录 ${record.id} 的 schema 不是 ${CODE_WORKTREE_DELIVERY_SCHEMA}。`,
+      });
+      continue;
+    }
+    const commitSha = textField(payload, 'commitSha');
+    const branch = textField(payload, 'branch');
+    const baseSha = textField(payload, 'baseSha');
+    const changedFiles = changedFilesOf(payload);
+    if (!commitSha || !branch || !baseSha || !changedFiles) {
+      blockers.push({
+        key: record.scopeId, taskId: taskName, code: 'delivery_incomplete',
+        detail: `编码交付记录 ${record.id} 缺少 commitSha / branch / baseSha / changedFiles。`,
+      });
+      continue;
+    }
+    const review = reviewByTarget.get(commitSha);
+    commits.push({
+      key: record.scopeId,
+      taskId: taskName,
+      order,
+      commitSha,
+      branch,
+      baseSha,
+      changedFiles,
+      readyToMerge: review?.readyToMerge ?? false,
+      p0Count: review?.p0Count ?? 0,
+      reviewTaskId: review ? review.record.scopeId : null,
+    });
+  }
+
+  for (const commit of commits) {
+    if (commit.reviewTaskId === null) {
+      blockers.push({
+        key: commit.key, taskId: commit.taskId, code: 'review_missing',
+        detail: `提交 ${commit.commitSha} 没有任何 code_review_delivery 评审交付。`,
+      });
+      continue;
+    }
+    if (!commit.readyToMerge) {
+      blockers.push({
+        key: commit.key, taskId: commit.taskId, code: 'review_not_ready',
+        detail: `提交 ${commit.commitSha} 的评审未放行合流（readyToMerge=false）。`,
+      });
+    }
+    if (commit.p0Count > 0) {
+      blockers.push({
+        key: commit.key, taskId: commit.taskId, code: 'review_p0',
+        detail: `提交 ${commit.commitSha} 的评审存在 ${commit.p0Count} 个 P0 阻断项。`,
+      });
+    }
+  }
+
+  const allReviewsReady = commits.length > 0
+    && blockers.length === 0
+    && commits.every(commit => commit.readyToMerge && commit.p0Count === 0 && commit.reviewTaskId !== null);
+
+  return {
+    commitShas: commits.filter(commit => commit.readyToMerge && commit.p0Count === 0).map(commit => commit.commitSha),
+    allReviewsReady,
+    blockers,
+    commits,
+  };
+}
+
+/**
+ * 幂等写自举证据到共享上下文：最新一条记录与待写内容规范化后完全一致时复用，
+ * 避免同步骤重试把版本号刷上去。与 `handoff_summary` 的写法保持一致。
+ */
+async function writeSelfHostingContext(
+  contexts: PgSharedContext,
+  taskId: string,
+  projectId: string,
+  key: string,
+  payload: JsonObject,
+): Promise<{ id: string; version: number }> {
+  const existing = await contexts.readAuthorizedContexts(
+    { taskId, projectId },
+    { scope: 'task', scopeId: taskId, key, latestOnly: true },
+  );
+  const latest = existing[0];
+  if (latest && canonicalJson(latest.payload as JsonValue) === canonicalJson(payload)) {
+    return { id: latest.id, version: latest.version };
+  }
+  const record = await contexts.writeContext({
+    scope: 'task',
+    scopeId: taskId,
+    projectId,
+    key,
+    authorTaskId: taskId,
+    visibility: 'project_shared',
+    payload,
+  });
+  return { id: record.id, version: record.version };
+}
+
 export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOptions): Map<string, Capability> {
   const { tasks, contexts, approvals, rerun } = options;
   const dir = resolve(options.artifactDir);
-  const childWorkflow = jsonlWorkflow();
 
   const decompose: Capability = async (claim, signal) => {
     signal.throwIfAborted();
@@ -622,9 +1077,34 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
     const childTaskIdsByKey = new Map<string, string>();
     const childTaskIds: string[] = [];
 
+    // 返工必须复用原有代码子任务：隔离工作树与分支是以「标签 + 子任务 ID」为
+    // 身份创建的，换一个新子任务去改同一批文件只会在同一条分支上撞车
+    // （同名分支已存在于其它提交）。因此按「同 key、同工作流、同输入」找回既有
+    // 委派；找不到时才新建。
+    const previousDelegations = (await tasks.delegations(claim.taskId)).filter(item => item.parentVersion < claim.version);
+    const reusableByKey = new Map<string, string>();
+    for (const previous of previousDelegations) {
+      const subtaskKey = previous.key.slice(previous.key.lastIndexOf(':') + 1);
+      if (!reusableByKey.has(subtaskKey)) reusableByKey.set(subtaskKey, previous.childTaskId);
+    }
+
     for (const subtask of parsed.ordered) {
       signal.throwIfAborted();
       const delegationKey = `lead:${claim.taskId}:v${claim.version}:${subtask.key}`;
+      const reusableId = reusableByKey.get(subtask.key);
+      if (reusableId !== undefined) {
+        const existing = await tasks.snapshot(reusableId).catch(() => null);
+        const matches = existing !== null
+          && existing.task.workflow === subtask.workflow
+          && canonicalJson(existing.task.input) === canonicalJson(subtask.input);
+        if (matches) {
+          childTaskIdsByKey.set(subtask.key, reusableId);
+          childTaskIds.push(reusableId);
+          continue;
+        }
+      }
+      // 每个子任务按自己声明的工作流建计划：受控多工作流白名单里每一项都有
+      // 唯一对应的计划工厂，绝不把异流步骤混进同一条计划。
       const delegated = await tasks.delegate(
         claim,
         {
@@ -633,7 +1113,7 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
           input: subtask.input,
           ...(parentGoal ? { goal: parentGoal } : {}),
         },
-        childWorkflow,
+        leadSubtaskWorkflowPlan(subtask.workflow),
       );
       childTaskIdsByKey.set(subtask.key, delegated.id);
       childTaskIds.push(delegated.id);
@@ -660,6 +1140,15 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       children[key] = id;
     }
 
+    // 代码子任务必须先交付，主任务终验才能被领取：否则「有编码子任务」的计划会
+    // 在子任务还在 execute 时就开始汇总，看到的永远是尚未存在的交付。
+    await bindLeadVerifyGate(
+      tasks,
+      claim.taskId,
+      claim.version,
+      childTaskIds,
+      parsed.ordered.map(item => item.workflow),
+    );
     return {
       projectId: parsed.projectId,
       planDigest: parsed.planDigest,
@@ -673,6 +1162,9 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
   const verify: Capability = async (claim, signal) => {
     signal.throwIfAborted();
     const parsed = parseLeadOrchestrateInput(claim.input);
+    // 能领取到终验说明代码子任务已经跑完（等待边已放行）；先解除等待边，避免
+    // 本次验收失败后主任务被永远卡在不可领取的状态里。
+    await releaseLeadVerifyGate(tasks, claim.taskId, claim.version);
     const decomposed = claim.upstreams.decompose?.output;
     const delegated = claim.upstreams.delegate?.output;
 
@@ -725,18 +1217,45 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
     }
 
     // 独立核对所有委派子任务记录与跨任务依赖绑定。
+    //
+    // 返工会复用上一版本的子任务（同一隔离工作树与分支不能被第二个子任务重建），
+    // 这类复用不会在 `task_delegations` 里留下本版本的新行。因此核对口径是：
+    // 优先取本版本的委派行，其次接受「与 delegate 回执一致、且同 key 同工作流
+    // 同输入」的更早版本委派行；两者都不符合即失败。
     const persistedDelegations = await tasks.delegations(claim.taskId);
     const delegationByKey = new Map(
       persistedDelegations
         .filter(item => item.parentVersion === claim.version)
         .map(item => [item.key, item]),
     );
+    const earlierByKey = new Map<string, { childTaskId: string; parentVersion: number }>();
+    for (const item of persistedDelegations) {
+      if (item.parentVersion >= claim.version) continue;
+      const subtaskKey = item.key.slice(item.key.lastIndexOf(':') + 1);
+      const previous = earlierByKey.get(subtaskKey);
+      if (!previous || item.parentVersion > previous.parentVersion) {
+        earlierByKey.set(subtaskKey, { childTaskId: item.childTaskId, parentVersion: item.parentVersion });
+      }
+    }
 
     const subtaskReceipts: JsonObject[] = [];
     for (const [index, subtask] of parsed.ordered.entries()) {
       const expectedKey = `lead:${claim.taskId}:v${claim.version}:${subtask.key}`;
-      const record = delegationByKey.get(expectedKey);
       const expectedChildId = delegated.children[subtask.key];
+      let record = delegationByKey.get(expectedKey);
+      if (!record && expectedChildId) {
+        const earlier = earlierByKey.get(subtask.key);
+        if (earlier && earlier.childTaskId === expectedChildId) {
+          record = {
+            key: expectedKey,
+            childTaskId: earlier.childTaskId,
+            parentVersion: earlier.parentVersion,
+            parentStepId: '',
+            attempt: 0,
+            at: '',
+          };
+        }
+      }
       if (!record || !expectedChildId || record.childTaskId !== expectedChildId || delegated.childTaskIds[index] !== expectedChildId) {
         throw new Error(`验收失败：子任务 ${subtask.key} 的委派记录缺失或不一致。`);
       }
@@ -768,6 +1287,101 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       });
     }
 
+    // ------------------------------------------------------------------
+    // 受控自举交付核验（M3 / v12e）
+    //
+    // 只在编排里真的出现代码类子任务时才生效：M1/M2 的纯分析计划完全不进入
+    // 这一段，回执字节保持不变。一旦进入，所有判断都是 fail-closed：
+    // 缺交付、缺评审、评审未放行或有 P0 都会写入阻断原因并显式拒绝交付。
+    // ------------------------------------------------------------------
+    const codeSubtasks = parsed.ordered.filter(item => item.workflow === CODE_WORKTREE_WORKFLOW_ID);
+    const reviewSubtaskCount = parsed.ordered.filter(item => item.workflow === CODE_REVIEW_WORKFLOW_ID).length;
+    // 只统计本计划里的代码子任务（按计划拓扑序），不吸纳任何无关任务写在同项目
+    // 其它任务作用域下的交付，避免用别人的提交凑数。
+    const codeChildIds = codeSubtasks
+      .map(item => delegated.children[item.key])
+      .filter((id): id is string => typeof id === 'string');
+    let selfHostingReceipt: JsonObject | undefined;
+    if (codeSubtasks.length > 0) {
+      const collected = await collectSelfHostingCommits(contexts, claim.taskId, parsed.projectId, {
+        scopeIds: codeChildIds,
+      });
+      const requireCleanReviews = parsed.selfHosting?.requireCleanReviews === true;
+      const blockers = [...collected.blockers];
+      // 声明了编码子任务却拿不到对应提交，无论是否开启严格评审门禁都是硬缺口。
+      if (collected.commits.length < codeChildIds.length) {
+        blockers.push({
+          key: 'self-hosting', taskId: claim.taskId, code: 'delivery_missing',
+          detail: `声明了 ${codeChildIds.length} 个编码子任务，只汇总到 ${collected.commits.length} 份已通过编码交付。`,
+        });
+      }
+      const blocking = requireCleanReviews
+        ? blockers.length > 0
+        : blockers.some(blocker => blocker.code === 'delivery_missing'
+          || blocker.code === 'delivery_incomplete'
+          || blocker.code === 'delivery_schema_invalid');
+
+      selfHostingReceipt = {
+        schema: 'lead-self-hosting-summary-v1',
+        rootTaskId: claim.taskId,
+        taskId: claim.taskId,
+        taskVersion: claim.version,
+        projectId: parsed.projectId,
+        requireCleanReviews,
+        ...(parsed.selfHosting?.maxFixRounds !== undefined
+          ? { maxFixRounds: parsed.selfHosting.maxFixRounds } : {}),
+        ...(parsed.selfHosting?.mergeTargetRepo !== undefined
+          ? { mergeTargetRepo: parsed.selfHosting.mergeTargetRepo } : {}),
+        codeSubtaskCount: codeSubtasks.length,
+        reviewSubtaskCount,
+        commitCount: collected.commits.length,
+        commits: collected.commits.map(commit => ({
+          key: commit.key,
+          taskId: commit.taskId,
+          order: commit.order,
+          commitSha: commit.commitSha,
+          branch: commit.branch,
+          baseSha: commit.baseSha,
+          changedFiles: [...commit.changedFiles],
+          readyToMerge: commit.readyToMerge,
+          p0Count: commit.p0Count,
+          reviewTaskId: commit.reviewTaskId,
+        })),
+        commitShas: [...collected.commitShas],
+        allReviewsReady: collected.allReviewsReady && blocking === false,
+        blockers: blockers.map(blocker => ({ ...blocker })),
+      };
+
+      if (blocking) {
+        const reason = blockers.map(blocker => `${blocker.code}:${blocker.detail}`).join('；');
+        // 阻断原因写进共享上下文，便于返工重跑时按同一份证据定向修复。
+        await writeSelfHostingContext(contexts, claim.taskId, parsed.projectId, 'self_hosting_review_gate', {
+          schema: 'lead-self-hosting-review-gate-v1',
+          rootTaskId: claim.taskId,
+          taskId: claim.taskId,
+          taskVersion: claim.version,
+          projectId: parsed.projectId,
+          requireCleanReviews,
+          passed: false,
+          codeSubtaskCount: codeSubtasks.length,
+          reviewSubtaskCount,
+          commitShas: [...collected.commitShas],
+          allReviewsReady: false,
+          blockers: blockers.map(blocker => ({ ...blocker })),
+          reason,
+        });
+        throw new Error(`验收失败：自举编码交付未通过评审门禁（${reason}）。`);
+      }
+
+      await writeSelfHostingContext(
+        contexts,
+        claim.taskId,
+        parsed.projectId,
+        'lead_self_hosting_summary',
+        { ...selfHostingReceipt },
+      );
+    }
+
     const receipt: JsonObject = {
       schema: 'lead-orchestrate-receipt-v1',
       rootTaskId: claim.taskId,
@@ -784,6 +1398,7 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       routingContextVersion: decomposed.routingContextVersion,
       childTaskIds: [...delegated.childTaskIds],
       subtasks: subtaskReceipts,
+      ...(selfHostingReceipt ? { selfHosting: selfHostingReceipt } : {}),
     };
 
     const writeDelivery = async () => {
@@ -862,7 +1477,17 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       routingContextVersion: decomposed.routingContextVersion,
       handoffContextId: handoffRecord.id,
       handoffContextVersion: handoffRecord.version,
-      checks: ['委派深度', '路由决策摘要', '子任务DAG无环', '人工审批门禁', '委派记录核对', '共享上下文回执', '产物哈希'],
+      ...(selfHostingReceipt
+        ? {
+          // 已通过评审的确定性提交列表，可直接传给 `mergeVerifiedCommits`。
+          commitShas: [...(selfHostingReceipt.commitShas as JsonValue[])],
+          allReviewsReady: selfHostingReceipt.allReviewsReady === true,
+        }
+        : {}),
+      checks: [
+        '委派深度', '路由决策摘要', '子任务DAG无环', '人工审批门禁', '委派记录核对', '共享上下文回执', '产物哈希',
+        ...(codeSubtasks.length > 0 ? ['受控自举评审门禁'] : []),
+      ],
     };
   };
 
