@@ -283,6 +283,19 @@ export interface BusinessGateDecision {
   readonly metrics: Readonly<Record<string, unknown>>;
 }
 
+/** 明确放行的裁决枚举：`approved` 必须同时满足 `passed` 与其中之一。 */
+export const APPROVED_GATE_VERDICTS = [
+  'pareto_quality_gain',
+  'pareto_cost_reduction',
+  'beat_1_5x_matched_compute',
+] as const satisfies readonly GateVerdict[];
+
+export type ApprovedGateVerdict = (typeof APPROVED_GATE_VERDICTS)[number];
+
+export function isApprovedGateVerdict(verdict: GateVerdict): verdict is ApprovedGateVerdict {
+  return (APPROVED_GATE_VERDICTS as readonly GateVerdict[]).includes(verdict);
+}
+
 function isUsableObservation(observation: TaskObservation): boolean {
   return (
     observation.telemetryValid === true &&
@@ -345,7 +358,10 @@ export function evaluateBusinessCandidateGate(input: BusinessGateInput): Busines
 
   const result = evaluateStatisticalGate(input);
   return {
-    approved: result.passed,
+    // 双条件收紧：统计门禁自身 passed 为真 **且** 裁决属于明确放行枚举。
+    // rejected_anchor_unstable / rejected_ood_regression / rejected_as_test_time_scaling
+    // 等拒绝裁决即使上游 passed 出现异常也不会被放行。
+    approved: result.passed === true && isApprovedGateVerdict(result.verdict),
     verdict: result.verdict,
     checks: result.checks,
     metrics: result.metrics,

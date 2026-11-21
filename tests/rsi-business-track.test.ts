@@ -5,10 +5,12 @@ import { basename, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import {
+  APPROVED_GATE_VERDICTS,
   BUSINESS_SCOPE_LAYER,
   DEFAULT_BUSINESS_BRIEF_POLICY_PATH,
   auditBusinessCandidate,
   evaluateBusinessCandidateGate,
+  isApprovedGateVerdict,
   loadBusinessBriefPolicy,
   parseBusinessBriefPolicy,
   type BusinessGateInput,
@@ -409,4 +411,41 @@ test('缺少观测集时抛错而不是静默放行', () => {
     () => evaluateBusinessCandidateGate(input as unknown as BusinessGateInput),
     /oodCandidate/,
   );
+});
+
+test('approved 必须同时满足 passed 与放行裁决枚举', () => {
+  // 放行枚举是显式白名单，与统计门禁的通过裁决一致。
+  assert.deepEqual([...APPROVED_GATE_VERDICTS], [
+    'pareto_quality_gain',
+    'pareto_cost_reduction',
+    'beat_1_5x_matched_compute',
+  ]);
+  for (const verdict of APPROVED_GATE_VERDICTS) {
+    assert.equal(isApprovedGateVerdict(verdict), true, verdict);
+  }
+  for (const verdict of [
+    'rejected_anchor_unstable',
+    'rejected_ood_regression',
+    'rejected_as_test_time_scaling',
+    'rejected_over_1_5x',
+    'rejected_no_significant_gain',
+    'rejected_telemetry_invalid',
+    'rejected_sample_size',
+    'rejected_compute_creep',
+  ] as const) {
+    assert.equal(isApprovedGateVerdict(verdict), false, verdict);
+  }
+
+  // 锚点漂移：基线与候选同为 16 题 × 3 轮（配对完整），候选把 4 道 3/3 稳定题
+  // 打到 1/3，其余检查全过（matched 本会放行），裁决仍必须是拒绝且 approved 严格为 false。
+  const anchorUnstable = evaluateBusinessCandidateGate(gateInput({
+    anchorBaseline: build('a', rep(3, 16)),
+    anchorCandidate: build('a', [1, 1, 1, 1, ...rep(3, 12)]),
+  }));
+  assert.equal(anchorUnstable.checks.sampleSizesValid, true);
+  assert.equal(anchorUnstable.checks.anchorStable, false);
+  assert.equal(anchorUnstable.verdict, 'rejected_anchor_unstable');
+  assert.equal(anchorUnstable.approved, false);
+  // 不变量：approved 当且仅当裁决属于放行枚举。
+  assert.equal(anchorUnstable.approved, isApprovedGateVerdict(anchorUnstable.verdict));
 });

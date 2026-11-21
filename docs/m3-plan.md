@@ -32,7 +32,7 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 
 - 输入用 TypeBox 严格 schema（`additionalProperties: false`）：`projectId`、`title`、`goal`、`baseSha`（`^[a-f0-9]{40}$`）、`allowlist`（仓库相对路径或目录前缀，1–32 条）、`verify`（登记在册的验证配方 ID）、`budget`。`allowlist` 与 `verify` 均为必填，缺省直接 schema 拒绝。
 - 执行：在仓库外的 `.local/worktrees/<taskId>/` 建 detached worktree，复用 [runner.ts](../src/rsi/runner.ts) 已验证的 `git worktree add --detach` 与 `-c core.hooksPath=… -c commit.gpgsign=false` 形态；随后复用 `createT3Executor`（[executor.ts](../src/rsi/executor.ts)）以 `claude-code` harness 承载。
-- **前置放宽（必须显式记账）**：T3 适配器当前硬断言 `effort === 'high'` 且 argv 固定 `--option effort=high`，直接传 `medium` 会抛错。v12a 需把断言改为登记档位集合（`high` / `medium`）并让 argv 取实际档位，默认 `medium`，`high` 只给显式声明深度意图的子任务。`src/rsi/executor.ts` 在 TCB 清单内，此项只能由人工计划工单落地，RSI 自身不得自改。
+- **前置放宽（必须显式记账）**：T3 适配器原先硬断言 `effort === 'high'` 且 argv 固定 `--option effort=high`，直接传 `medium` 会抛错。v12a/Wave 1.5 已把断言改为登记档位集合 `low` / `medium` / `high` / `xhigh` / `max` 并让 argv 取实际档位；集合外（含大小写变体与空串）在任何副作用之前直接拒绝。适配器未传时仍默认 `high` 以兼容历史回执；编码工作流 `agent.code-worktree.v1` 自身默认 `medium`，`high` 只给显式声明深度意图的子任务。`src/rsi/executor.ts` 在 TCB 清单内，此项只能由人工计划工单落地，RSI 自身不得自改。
 - 白名单文件校验：改动集由 `git status --porcelain --untracked-files=all` 与 `git diff --name-only <baseSha>` 合并去重；每个路径必须命中工单 `allowlist`，且必须同时通过 `isTcbProtected`（复用 [policy.ts](../src/rsi/policy.ts)，不新建第二套路径判定）。任一不符即 fail-closed：不提交、不产出 SHA、不进入评审。
 - 受控验证门禁：`verify` 只接受登记配方（`check` / `build` / `test` / `docs-check` / `harness-check` 及其组合），不接受任意 shell 字符串。配方全绿才允许提交；任一非零退出即失败并保留工作树现场供对账。
 - 产出：`{ worktreePath, commitSha, changedFiles, verifyReceipts, artifactSha256 }`。`commitSha` 必须等于 `git rev-parse HEAD`，父提交必须等于 `baseSha`（单提交，不夹带历史）；否则判失败。
@@ -104,7 +104,7 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 
 | 工单 | 板块 | 允许改动/新建白名单 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v12a-code-worktree` | ① | `src/orchestration/code-worktree.ts`、`src/rsi/executor.ts`、`tests/code-worktree.test.ts` | 隔离 worktree + 严格输入 schema + `allowlist` 与 `isTcbProtected` 双重判定 + 登记配方门禁 + 单提交 SHA；T3 适配器 `effort` 放宽为 `high` / `medium`；越白名单改动 fail-closed 且不留提交；回归覆盖「越界文件拒绝」「验证失败不提交」「父提交不等于 baseSha 拒绝」 |
+| `v12a-code-worktree` | ① | `src/orchestration/code-worktree.ts`、`src/rsi/executor.ts`、`tests/code-worktree.test.ts` | 隔离 worktree + 严格输入 schema + `allowlist` 与 `isTcbProtected` 双重判定 + 登记配方门禁 + 单提交 SHA；T3 适配器 `effort` 放宽为登记档位集合 `low` / `medium` / `high` / `xhigh` / `max`（默认 `high`，集合外拒绝）；越白名单改动 fail-closed 且不留提交；回归覆盖「越界文件拒绝」「验证失败不提交」「父提交不等于 baseSha 拒绝」 |
 | `v12b-code-review` | ① | `src/orchestration/code-review.ts`、`tests/code-review.test.ts` | 只读评审，复用 `auditCandidateDiff` 四项硬规则 + allowlist 判定；输出严格 P0/P1 JSON；`needs-fix` 不自动改代码；回归覆盖「P0 阻断」「P1 不阻断」「自由文本不出结论」「只读：工作树与任务状态零变化」 |
 | `v12c-auto-release-policy` | ② | `migrations/013_auto_release_policies.sql`、`src/postgres/migrate.ts`、`src/postgres/auto-policy.ts`、`tests/auto-policy.test.ts` | 只追加迁移并登记；策略表 + 决策审计表 + 单行熔断；五条硬红线为代码常量；隔离 PG 回归覆盖「全策略开启且未冻结时，外部副作用任务仍强制人工」「冻结后全量 manual」「缺历史 fail-closed」「决策表拒绝 UPDATE/DELETE」 |
 | `v12d-trace-tree` | ③ | `src/postgres/trace-tree.ts`、`tests/trace-tree.test.ts` | 只读投影；`rootTaskId` / `decisionDigest` / `operationKey` / 产物 SHA 回读；缺失进 `gaps` 不编造；节点与深度上限显式报错；回归覆盖「链路完整」「三类 gap 如实标注」「只读无写入」 |

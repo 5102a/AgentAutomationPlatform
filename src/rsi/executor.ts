@@ -16,6 +16,22 @@ const QUALIFIED_DEEPSEEK_MODEL = `opendesign-go/${DEEPSEEK_MODEL}`;
 export const SUPPORTED_HARNESSES = ['claude-code', 'codex', 'pi', 'omp'] as const;
 export type HarnessId = typeof SUPPORTED_HARNESSES[number];
 
+// Registered reasoning tiers for the T3 adapter. 'high' stays the default so the
+// historical contract and every existing receipt keep their meaning; the wider
+// set exists so a caller with an explicit intent (e.g. bootstrapping on 'medium')
+// can ask for a tier by name. Anything outside the set is rejected, never clamped.
+export const T3_EFFORT_TIERS = ['low', 'medium', 'high', 'xhigh', 'max'] as const;
+export type T3EffortTier = typeof T3_EFFORT_TIERS[number];
+export const DEFAULT_T3_EFFORT: T3EffortTier = 'high';
+
+function resolveT3Effort(effort: string | undefined): T3EffortTier {
+  if (effort === undefined) return DEFAULT_T3_EFFORT;
+  if (!(T3_EFFORT_TIERS as readonly string[]).includes(effort)) {
+    throw new Error(`T3 思考强度只允许 ${T3_EFFORT_TIERS.join(' / ')}，实际为 ${effort}。`);
+  }
+  return effort as T3EffortTier;
+}
+
 export interface HarnessSpec {
   readonly harness: HarnessId;
   readonly model: string;
@@ -488,7 +504,9 @@ export function createT3Executor(config: T3Config): AgentExecutor {
     async start(order, spec) {
       assertHarness(spec);
       if (spec.harness !== 'claude-code') throw new Error('T3 适配器只承载 Claude Code harness。');
-      if ((spec.effort ?? 'high') !== 'high') throw new Error('T3 思考强度只允许 High。');
+      // Resolve once, before any side effect: an unregistered tier must fail here
+      // rather than after a project has been registered or a session started.
+      const effort = resolveT3Effort(spec.effort);
       if (order.continuation) {
         const { receipt, canSend, marker } = await continuationView(order);
         const bound = { projectId: order.projectId, sessionId: order.continuation.sessionId };
@@ -538,7 +556,7 @@ export function createT3Executor(config: T3Config): AgentExecutor {
       const launch = JSON.parse(await call([
         'thread', 'start', '--json', '--title', order.title,
         '--provider', config.provider, '--model', model,
-        '--option', 'effort=high', projectId, order.prompt,
+        '--option', `effort=${effort}`, projectId, order.prompt,
       ], order.cwd)) as { threadId?: unknown };
       if (typeof launch.threadId !== 'string') throw new Error('未收到 T3 会话标识');
       return {

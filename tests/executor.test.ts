@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { resolve } from 'node:path';
 import { test } from 'node:test';
 import {
-  DEEPSEEK_MODEL, SUPPORTED_HARNESSES, assertHarness, createLocalExecutor,
-  createT3Executor, harnessCommand, matchesWorkOrder, reconcileSession,
+  DEEPSEEK_MODEL, DEFAULT_T3_EFFORT, SUPPORTED_HARNESSES, T3_EFFORT_TIERS, assertHarness,
+  createLocalExecutor, createT3Executor, harnessCommand, matchesWorkOrder, reconcileSession,
   telemetryState, type ExecutionIdentity, type RunCommand, type WorkOrder,
 } from '../src/rsi/executor.ts';
 
@@ -116,7 +116,12 @@ test('T3 适配器注册项目、派单并持久化真实会话', async () => {
     run, executable: t3Program, cli: resolve('bin/cli.js'), provider: 'claude-code-t3',
     onProject: async (_order, projectId) => { persisted = projectId; },
   });
-  await assert.rejects(executor.start(order, { harness: 'claude-code', model: DEEPSEEK_MODEL, effort: 'medium' }), /High/);
+  // 未登记的档位必须在任何副作用（注册项目、开会话）之前就失败。
+  await assert.rejects(
+    executor.start(order, { harness: 'claude-code', model: DEEPSEEK_MODEL, effort: 'ultra' }),
+    /T3 思考强度只允许/,
+  );
+  assert.equal(calls.length, 0);
   const receipt = await executor.start(order, { harness: 'claude-code', model: DEEPSEEK_MODEL });
   assert.equal(persisted, '11111111-2222-3333-4444-555555555555');
   assert.equal(receipt.status, 'started');
@@ -124,8 +129,42 @@ test('T3 适配器注册项目、派单并持久化真实会话', async () => {
   const threadCall = calls[1];
   assert.equal(threadCall[threadCall.indexOf('--model') + 1], DEEPSEEK_MODEL);
   assert.equal(threadCall[threadCall.indexOf('--provider') + 1], 'claude-code-t3');
+  // 未传 effort 时保持历史默认 high。
   assert.equal(threadCall[threadCall.indexOf('--option') + 1], 'effort=high');
   assert.equal(threadCall.at(-1), order.prompt);
+});
+
+test('T3 适配器登记档位集合内透传 effort，集合外直接拒绝', async () => {
+  const launch = (effort?: string) => {
+    const { run, calls } = recorder([() => JSON.stringify({ threadId: 'thread-9' })]);
+    const executor = createT3Executor({
+      run, executable: t3Program, cli: resolve('bin/cli.js'), provider: 'claude-code-t3',
+    });
+    const spec = { harness: 'claude-code' as const, model: DEEPSEEK_MODEL,
+      ...(effort === undefined ? {} : { effort }) };
+    return { executor, calls, spec };
+  };
+
+  // 每个登记档位都原样出现在 argv，不被静默夹取或降级。
+  for (const effort of T3_EFFORT_TIERS) {
+    const { executor, calls, spec } = launch(effort);
+    const receipt = await executor.start({ ...order, projectId: 'project-1' }, spec);
+    assert.equal(receipt.status, 'started', effort);
+    const argv = calls.at(-1)!;
+    assert.equal(argv[argv.indexOf('--option') + 1], `effort=${effort}`, effort);
+  }
+  assert.equal(DEFAULT_T3_EFFORT, 'high');
+
+  // 未登记档位（含空串与大小写变体）直接抛错，且不产生任何 CLI 调用。
+  for (const effort of ['ultra', '', 'HIGH', 'medium ', 'high,low']) {
+    const { executor, calls, spec } = launch(effort);
+    await assert.rejects(
+      executor.start({ ...order, projectId: 'project-1' }, spec),
+      /T3 思考强度只允许/,
+      effort,
+    );
+    assert.equal(calls.length, 0, effort);
+  }
 });
 
 test('相关工作单只续派到可核对的原 High 会话，旧运行不能冒领回执', async () => {
