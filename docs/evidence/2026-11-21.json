@@ -1,6 +1,6 @@
 {
   "schemaVersion": 1,
-  "recordedAt": "2026-11-21T02:36:08.759Z",
+  "recordedAt": "2026-11-22T02:00:00.000Z",
   "environment": "local production, local isolated test PostgreSQL",
   "sources": {
     "production": [
@@ -509,6 +509,166 @@
     "archivedReplays": {
       "sse": true,
       "preview": true
+    }
+  },
+  "m2FinalVerification": {
+    "milestone": "M2 / v11 全板块最终验收与双通道不可变上线",
+    "sha": "PENDING",
+    "sections": {
+      "orchestration": {
+        "status": "passed",
+        "items": [
+          "动态组队路由：三档 profile + 可复现 decisionDigest，超预算/能力缺失 fail-closed",
+          "精准下游重跑：受影响下游全部新建版本，未受影响下游版本号不变",
+          "根未前进护栏：同根版本重跑返回 409，不产生空重跑",
+          "共享资源写序仲裁锁：并发写入按确定顺序，租约失效后可再获取",
+          "编排 API/SDK：GET /api/v1/tasks/:id/routing、GET .../rerun-plan、POST .../rerun、GET .../events",
+          "POST /api/v1/approvals/:id/decision 生产自动续跑真闭环：UIG 只点一次「批准」，运行中 Worker 自行续跑委派并推进主任务 v2 → review，全程无测试后门"
+        ],
+        "evidence": {
+          "browserLeadVersion": 2,
+          "browserRecoveredAttempts": 2,
+          "approvalClicks": 1
+        }
+      },
+      "externalAuthority": {
+        "status": "passed",
+        "environment": "本机 Git 裸仓 + 本机 loopback HMAC Webhook，临时隔离 schema",
+        "git": {
+          "targetRef": "refs/aap/ops/live-git-1",
+          "receiptId": "ea46ee23ce9d9621ab9756904598e815ffc717b1",
+          "artifactSha256": "d7a902644cfb9777ecf7aebee140f6f4f4106734bd4b25148db7609f9e3cc7df",
+          "lsRemoteMatchesReceipt": true,
+          "replay": {
+            "status": "succeeded",
+            "reused": true,
+            "refsUnchanged": true
+          },
+          "revokedAttempt": {
+            "status": "blocked_ledger",
+            "externalRefCreated": false
+          },
+          "budget": {
+            "capMinor": 500,
+            "reservedMinor": 0,
+            "spentMinor": 120
+          }
+        },
+        "webhook": {
+          "firstDispatch": {
+            "status": "unknown",
+            "reservedAfterTimeout": 50
+          },
+          "reconcile": {
+            "status": "succeeded",
+            "receiptId": "wh-live-rcpt-1"
+          },
+          "postCount": 1,
+          "getCount": 1,
+          "budget": {
+            "capMinor": 500,
+            "reservedMinor": 0,
+            "spentMinor": 50
+          }
+        }
+      },
+      "uig": {
+        "status": "passed",
+        "releaseChannel": {
+          "commands": [
+            "uig-pack",
+            "uig-verify",
+            "uig-activate",
+            "uig-status"
+          ],
+          "anchoring": "打包前强制 HEAD === sha 且工作树干净；目录不可覆盖"
+        },
+        "rsiIter1": {
+          "review": {
+            "mode": "B-physical-blind",
+            "reviewer": "gemini-4-neon",
+            "subject": "deepseek-v4.1-flash diff",
+            "blocked": false,
+            "findings": []
+          },
+          "uigBaseline": {
+            "approvalClicks": 1,
+            "approvalDecisionMs": 874,
+            "reviewClicks": 2,
+            "reviewDecisionMs": 1199,
+            "totalDecisionClicks": 3,
+            "totalDecisionMs": 2073,
+            "pageErrors": []
+          }
+        }
+      },
+      "epoch": {
+        "status": "passed",
+        "epochId": "epoch-002",
+        "manifestSha256": "8f711003307d49ea3907d4d5ffdb1c93f53f321fcd640ca8cd32d7c2562f89a8",
+        "taskCount": 52,
+        "layers": {
+          "dev": 6,
+          "anchor": 10,
+          "holdout": 20,
+          "ood": 16
+        },
+        "budgets": {
+          "epoch-001": {
+            "usedEvals": 2,
+            "maxEvals": 20,
+            "sealed": false
+          },
+          "epoch-002": {
+            "usedEvals": 0,
+            "maxEvals": 20,
+            "sealed": false
+          }
+        },
+        "anchorComparison": {
+          "pairedTaskCount": 52,
+          "pairingComplete": true,
+          "telemetryAllValid": true,
+          "netGainMean": 1,
+          "verifiedNetGeneralization": true,
+          "idempotentRecheckConsistent": true
+        },
+        "observationSource": "deterministic-reference-solution-control",
+        "observationSourceNote": "Baseline_0 侧为未应用参考解的 epoch-002 快照，Incumbent 侧为应用该题 referencePatch 后的快照，均为真实 sandbox + 宿主机独占回执，每题 3 次，全程未调用外部模型。该对照只验证题库判别力与配对落库链路，不代表两个提交上 Task-Agent 的实际运行表现。"
+      }
+    },
+    "gates": {
+      "build": "passed",
+      "typecheck": "passed",
+      "docsCheck": {
+        "markdown": 14,
+        "links": 531,
+        "passed": true
+      },
+      "harnessCheck": {
+        "migrations": 12,
+        "links": 573,
+        "passed": true
+      },
+      "regression": {
+        "files": 30,
+        "passed": 218,
+        "failed": 0,
+        "skipped": 0
+      },
+      "browserE2E": {
+        "passed": true,
+        "recoveredAttempts": 2,
+        "media": {
+          "duration": 27.791667,
+          "width": 1080,
+          "height": 1920
+        },
+        "versions": [
+          1,
+          2
+        ]
+      }
     }
   }
 }
