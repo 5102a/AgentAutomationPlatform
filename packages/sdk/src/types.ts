@@ -173,3 +173,95 @@ export interface Improvement {
   readonly reason: string | null;
   readonly updatedAt: string;
 }
+
+export type ContextScope = 'task' | 'project';
+export type ContextVisibility = 'scoped' | 'project_shared';
+
+export interface SharedContextView {
+  id: string;
+  scope: ContextScope;
+  scopeId: string;
+  projectId: string;
+  key: string;
+  version: number;
+  authorTaskId: string | null;
+  payload: JsonObject;
+  visibility: ContextVisibility;
+  createdAt: string;
+}
+
+export interface WriteSharedContextRequest {
+  scope: ContextScope;
+  scopeId: string;
+  projectId: string;
+  key: string;
+  authorTaskId?: string | null;
+  payload: JsonObject;
+  visibility?: ContextVisibility;
+}
+
+export type ApprovalKind = 'external_action' | 'budget' | 'direction' | 'delivery';
+export type ApprovalStatus = 'pending' | 'approved' | 'rejected' | 'cancelled';
+
+export interface ApprovalView {
+  id: string;
+  idempotencyKey: string;
+  taskId: string;
+  taskVersion: number;
+  kind: ApprovalKind;
+  title: string;
+  reason: string;
+  payload: JsonObject;
+  status: ApprovalStatus;
+  decisionBy: string | null;
+  decisionNote: string | null;
+  decidedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ApprovalDecisionRequest {
+  decision: 'approved' | 'rejected' | 'cancelled';
+  decisionBy?: string;
+  decisionNote?: string | null;
+}
+
+export interface TaskDependencyView {
+  taskId: string;
+  version: number;
+}
+
+export interface TaskDelegationEdge {
+  key: string;
+  childTaskId: string;
+  parentVersion: number;
+  parentStepId: string;
+  attempt: number;
+  at: string;
+}
+
+export interface TaskTreeNode {
+  task: TaskSummary;
+  delivery: { sha256: string; previewUrl: string } | null;
+  steps: TaskStep[];
+  dependencies: TaskDependencyView[];
+  delegation: TaskDelegationEdge | null;
+  children: TaskTreeNode[];
+}
+
+export interface TaskTreeView {
+  root: TaskTreeNode;
+  task: TaskSummary;
+  dependencies: TaskDependencyView[];
+  delegations: TaskDelegationEdge[];
+  children: TaskTreeNode[];
+  totalTasks: number;
+  maxDepth: number;
+}
+
+export interface DecisionInboxView {
+  generatedAt: string;
+  pendingApprovals: ApprovalView[];
+  pendingReviews: TaskSummary[];
+  totalPending: number;
+}

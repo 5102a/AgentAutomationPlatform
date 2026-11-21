@@ -1,6 +1,7 @@
 import type {
-  CreateTask, Improvement, Observability, ReleaseInfo, ReplanTask, RoadmapSnapshot, TaskDecision, TaskDetail, TaskStatus,
-  TaskSummary, Workbench, WorkflowInfo,
+  ApprovalDecisionRequest, ApprovalView, CreateTask, DecisionInboxView, Improvement, Observability,
+  ReleaseInfo, ReplanTask, RoadmapSnapshot, SharedContextView, TaskDecision, TaskDetail, TaskStatus,
+  TaskSummary, TaskTreeView, Workbench, WorkflowInfo, WriteSharedContextRequest,
 } from './types.ts';
 
 export type * from './types.ts';
@@ -20,6 +21,7 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
   const root = origin + '/api/v1';
   const http = options.fetch ?? globalThis.fetch;
   const taskPath = (id: string) => `/tasks/${encodeURIComponent(id)}`;
+  const approvalPath = (id: string) => `/approvals/${encodeURIComponent(id)}`;
 
   async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const reply = await http(root + path, init);
@@ -53,6 +55,17 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
     getRelease: (signal?: AbortSignal) => request<ReleaseInfo>('/version', { signal }),
     createTask: (input: CreateTask, idempotencyKey: string) => post<{ id: string }>('/tasks', input, idempotencyKey),
     getTask: (id: string, signal?: AbortSignal) => request<TaskDetail>(taskPath(id), { signal }),
+    getTaskTree: (id: string, signal?: AbortSignal) => request<TaskTreeView>(taskPath(id) + '/tree', { signal }),
+    listTaskContexts: (id: string, projectId: string, signal?: AbortSignal) =>
+      request<SharedContextView[]>(
+        taskPath(id) + '/contexts?' + new URLSearchParams({ projectId }),
+        { signal },
+      ),
+    writeSharedContext: (input: WriteSharedContextRequest) => post<SharedContextView>('/contexts', input),
+    listApprovals: (signal?: AbortSignal) => request<ApprovalView[]>('/approvals', { signal }),
+    decideApproval: (id: string, input: ApprovalDecisionRequest) =>
+      post<ApprovalView>(approvalPath(id) + '/decision', input),
+    getDecisionInbox: (signal?: AbortSignal) => request<DecisionInboxView>('/inbox', { signal }),
     replanTask: (id: string, input: ReplanTask) => post<{ version: number }>(taskPath(id) + '/replan', input),
     decideTask: (id: string, input: TaskDecision) => post<{ status: TaskStatus }>(taskPath(id) + '/decision', input),
     eventsUrl: (id: string, after: number) => root + taskPath(id) + '/events?' + new URLSearchParams({ after: String(after) }),

@@ -6,6 +6,10 @@ import { herdrBackend } from '../execution/herdr.ts';
 import { readSource } from '../mv/source.ts';
 import { mvCapabilities } from '../mv/workflow.ts';
 import { jsonlCapabilities } from '../local/workflow.ts';
+import { llmBriefCapabilities } from '../local/llm-workflow.ts';
+import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
+import { PgApprovals } from '../postgres/approvals.ts';
+import { PgSharedContext } from '../postgres/context.ts';
 import { migrate } from '../postgres/migrate.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { createApi } from './http.ts';
@@ -40,10 +44,15 @@ try {
     const source = runRoot ? await readSource(runRoot, title) : null;
     const artifactDir = resolve(process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts');
     const tasks = new PgTasks(pool);
+    const contexts = new PgSharedContext(pool);
+    const approvals = new PgApprovals(pool);
     if (mode === 'api') {
       const port = Number(process.env.AAP_PORT ?? 8786);
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
-      const app = await createApi(tasks, source, { port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig') });
+      const app = await createApi(tasks, source, {
+        port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
+        contexts, approvals,
+      });
       await app.listen({ host: '127.0.0.1', port });
       if (!stop.signal.aborted) {
         await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
@@ -57,9 +66,16 @@ try {
         runRoot: resolve(runRoot ?? '.'), title, artifactDir,
         ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
       };
+      const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
       const capabilities = new Map([
         ...(source ? mvCapabilities(source, artifactDir, options) : []),
         ...jsonlCapabilities(artifactDir),
+        ...leadOrchestrateCapabilities({ tasks, contexts, approvals, artifactDir }),
+        ...(llmBriefEnabled ? llmBriefCapabilities({
+          artifactDir,
+          ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),
+          ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
+        }) : []),
       ]);
       const backend = name === 'herdr'
         ? await herdrBackend(process.env.AAP_HERDR_ENDPOINT ?? '', fileURLToPath(new URL('./step.js', import.meta.url)), options)

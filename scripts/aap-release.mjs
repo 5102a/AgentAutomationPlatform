@@ -23,6 +23,8 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const MANAGED_ROOTS_V1 = ['dist', 'migrations', 'packages'];
 const MANAGED_ROOTS_V2 = ['dist', 'migrations', 'packages', 'harness', '.agents'];
 const TOP_FILES = ['package.json', 'pnpm-lock.yaml'];
+const UIG_PREFIX = 'dist/uig/';
+const UIG_ENTRY = 'dist/uig/index.html';
 // 可变层只取这两个来源；.env、.local、.claude 在任何深度都不进入发行。
 const VARIABLE_SOURCES = [
   ['harness', 'harness'],
@@ -200,6 +202,60 @@ async function manifestRoots(manifest) {
     [...declared].some(key => key === name || key.startsWith(`${name}/`)));
 }
 
+// 从已登记文件集合汇总 dist/uig/ 的确定性元数据，用于独立前端产物校验。
+export function computeUigMetadata(files) {
+  const uigFiles = [];
+  const seen = new Set();
+  for (const item of files) {
+    if (!item || typeof item !== 'object') throw new Error('发行清单文件项无效。');
+    const key = safeRelative(item.path);
+    if (!key.startsWith(UIG_PREFIX)) continue;
+    if (seen.has(key)) throw new Error(`UIG 清单包含重复文件（${key}）。`);
+    if (typeof item.sha256 !== 'string' || !DIGEST.test(item.sha256)) {
+      throw new Error(`UIG 文件摘要无效（${key}）。`);
+    }
+    seen.add(key);
+    uigFiles.push({ path: key, sha256: item.sha256 });
+  }
+  uigFiles.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const hash = createHash('sha256');
+  for (const item of uigFiles) {
+    hash.update(`${item.path}\0${item.sha256}\n`);
+  }
+  return {
+    entry: UIG_ENTRY,
+    fileCount: uigFiles.length,
+    bundleSha256: hash.digest('hex'),
+  };
+}
+
+// v2 清单若声明 uig 元数据，则基于磁盘实算结果核对入口、文件数量与整体摘要；
+// 历史 v1 及不含 uig 的早期 v2 清单直接跳过，保持向下兼容。
+function verifyUigMetadata(manifest, entry, declared, actual) {
+  if (manifest.version !== 2 || manifest.uig === undefined) return;
+  const uig = manifest.uig;
+  if (!uig || typeof uig !== 'object' || Array.isArray(uig)) {
+    throw new Error('发行清单 UIG 元数据无效。');
+  }
+  const uigEntry = safeRelative(uig.entry);
+  if (uigEntry !== UIG_ENTRY || uigEntry !== entry.ui || !declared.has(uigEntry)) {
+    throw new Error(`发行清单 UIG 入口无效（${uigEntry}）。`);
+  }
+  if (!Number.isSafeInteger(uig.fileCount) || uig.fileCount <= 0) {
+    throw new Error('发行清单 UIG 文件计数无效。');
+  }
+  if (typeof uig.bundleSha256 !== 'string' || !DIGEST.test(uig.bundleSha256)) {
+    throw new Error('发行清单 UIG 摘要格式无效。');
+  }
+  const computed = computeUigMetadata(actual);
+  if (computed.fileCount !== uig.fileCount) {
+    throw new Error(`发行 UIG 文件数量与清单不符（预期 ${uig.fileCount}，实际 ${computed.fileCount}）。`);
+  }
+  if (computed.bundleSha256 !== uig.bundleSha256) {
+    throw new Error('发行 UIG 产物摘要不符（dist/uig/）。');
+  }
+}
+
 // 第三方依赖按同一锁复用根目录已安装副本；只有 @aap 编译产物被固定复制。
 // 这样回滚不会引用当前源码的 SDK/core，也不会复制凭据或数据目录。
 async function linkDependencies(root, staging) {
@@ -275,7 +331,7 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
     }
     const entry = {
       main: 'dist/server/main.js',
-      ui: 'dist/uig/index.html',
+      ui: UIG_ENTRY,
       migrations: 'migrations',
       core: 'packages/core/dist/index.js',
       sdk: 'packages/sdk/dist/index.js',
@@ -315,12 +371,14 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
     const lock = files.find(file => file.path === 'pnpm-lock.yaml');
     if (!lock) throw new Error('发行需要同一依赖锁 pnpm-lock.yaml。');
     await assertSharedRoot(root, join(staging, ...lock.path.split('/')));
+    const uig = computeUigMetadata(files);
     const manifest = {
       version: 2,
       sha,
       createdAt: new Date().toISOString(),
       node: '>=26.13.1 <27',
       entry,
+      uig,
       dependencyLock: { path: lock.path, sha256: lock.sha256 },
       files,
     };
@@ -409,6 +467,7 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
       throw new Error(`发行根目录包含清单外条目（${item.name}）。`);
     }
   }
+  verifyUigMetadata(manifest, entry, declared, actual);
   for (const pkg of ['core', 'sdk']) {
     const source = `packages/${pkg}`;
     const target = join(folder, 'node_modules', '@aap', pkg);

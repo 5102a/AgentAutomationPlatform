@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join, sep } from 'node:path';
 import { test } from 'node:test';
 import {
-  activateRelease, packRelease, readActive, releaseStatus, releasesRoot, rollbackRelease,
-  verifyRelease,
+  activateRelease, computeUigMetadata, packRelease, readActive, releaseStatus, releasesRoot,
+  rollbackRelease, verifyRelease,
 } from '../scripts/aap-release.mjs';
 
 const sha = (c: string) => c.repeat(40);
@@ -286,6 +286,210 @@ test('rollback from a v2 release returns to the untouched v1 release', async () 
       await readFile(join(releasesRoot(root), sha('3'), 'harness', 'general', 'memory', 'entries.json'), 'utf8'),
       variableFiles['harness/general/memory/entries.json'],
     );
+  } finally {
+    await dispose(root);
+  }
+});
+
+// v2 独立 UIG 元数据回归用的静态资源样例。
+const uigAssetFiles: Record<string, string> = {
+  'dist/uig/assets/app.js': 'console.log("uig");\n',
+  'dist/uig/assets/app.css': 'body { color: #111; }\n',
+};
+
+async function writeV2ReleaseWithUig(
+  root: string,
+  shaValue: string,
+  extraFiles: Record<string, string> = uigAssetFiles,
+) {
+  const folder = join(releasesRoot(root), shaValue);
+  const contents = { ...files, ...variableFiles, ...extraFiles };
+  const put = async (path: string, text: string) => {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text, 'utf8');
+  };
+  for (const [path, text] of Object.entries(contents)) {
+    await put(join(folder, ...path.split('/')), text);
+  }
+  for (const pkg of ['core', 'sdk']) {
+    const source = `packages/${pkg}/`;
+    for (const [path, text] of Object.entries(files)) {
+      if (!path.startsWith(source)) continue;
+      const target = join(folder, 'node_modules', '@aap', pkg, ...path.slice(source.length).split('/'));
+      await put(target, text);
+    }
+  }
+  const manifestFiles = Object.keys(contents).sort().map(path => ({
+    path,
+    sha256: digest(contents[path]),
+    bytes: Buffer.byteLength(contents[path]),
+  }));
+  const uig = computeUigMetadata(manifestFiles);
+  const manifest = {
+    version: 2 as const,
+    sha: shaValue,
+    createdAt: new Date().toISOString(),
+    node: '>=26.13.1 <27',
+    entry: {
+      main: 'dist/server/main.js',
+      ui: 'dist/uig/index.html',
+      migrations: 'migrations',
+      core: 'packages/core/dist/index.js',
+      sdk: 'packages/sdk/dist/index.js',
+      harness: 'harness',
+      skills: '.agents/skills',
+    },
+    uig,
+    dependencyLock: { path: 'pnpm-lock.yaml', sha256: digest(files['pnpm-lock.yaml']) },
+    files: manifestFiles,
+  };
+  await writeFile(join(folder, 'release.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return manifest;
+}
+
+test('v2 release uig metadata computes deterministic fileCount and bundleSha256', async () => {
+  const root = await fixture();
+  try {
+    const manifest = await writeV2ReleaseWithUig(root, sha('7'));
+    assert.equal(manifest.uig.entry, 'dist/uig/index.html');
+    assert.equal(manifest.uig.fileCount, 3);
+    assert.match(manifest.uig.bundleSha256, /^[a-f0-9]{64}$/);
+
+    // 独立按排序路径与 SHA-256 汇总核对确定性，乱序或附带非 dist/uig/ 文件均不影响结果。
+    const expectedHash = createHash('sha256')
+      .update(`dist/uig/assets/app.css\0${digest(uigAssetFiles['dist/uig/assets/app.css'])}\n`)
+      .update(`dist/uig/assets/app.js\0${digest(uigAssetFiles['dist/uig/assets/app.js'])}\n`)
+      .update(`dist/uig/index.html\0${digest(files['dist/uig/index.html'])}\n`)
+      .digest('hex');
+    assert.equal(manifest.uig.bundleSha256, expectedHash);
+
+    const reversed = computeUigMetadata([
+      ...manifest.files.slice().reverse(),
+      { path: 'dist/uig-legacy/ignored.js', sha256: digest('ignored\n') },
+    ]);
+    assert.deepEqual(reversed, manifest.uig);
+
+    const verified = await verifyRelease({ root, sha: sha('7') });
+    assert.deepEqual(verified.manifest.uig, manifest.uig);
+  } finally {
+    await dispose(root);
+  }
+});
+
+test('tampering or missing assets under dist/uig is rejected by verifyRelease', async () => {
+  const root = await fixture();
+  const targetSha = sha('8');
+  const folder = join(releasesRoot(root), targetSha);
+  const reset = async () => {
+    await rm(folder, { recursive: true, force: true });
+    return writeV2ReleaseWithUig(root, targetSha);
+  };
+  try {
+    // 1. 篡改 dist/uig/index.html。
+    await reset();
+    await writeFile(join(folder, 'dist', 'uig', 'index.html'), '<!doctype html><title>BAD</title>\n', 'utf8');
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /篡改.*dist\/uig\/index\.html/);
+    await assert.rejects(activateRelease({ root, sha: targetSha }), /篡改.*dist\/uig\/index\.html/);
+    assert.equal(await readActive({ root }), null);
+
+    // 2. 篡改 dist/uig/ 下 JS 与 CSS 静态资源。
+    await reset();
+    await writeFile(join(folder, 'dist', 'uig', 'assets', 'app.js'), 'console.log("bad");\n', 'utf8');
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /篡改.*dist\/uig\/assets\/app\.js/);
+
+    await reset();
+    await writeFile(join(folder, 'dist', 'uig', 'assets', 'app.css'), 'body { color: red; }\n', 'utf8');
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /篡改.*dist\/uig\/assets\/app\.css/);
+
+    // 3. 缺失 dist/uig/ 下静态资源或出现清单外资源。
+    await reset();
+    await rm(join(folder, 'dist', 'uig', 'assets', 'app.css'));
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /缺失.*dist\/uig\/assets\/app\.css/);
+
+    await reset();
+    await writeFile(join(folder, 'dist', 'uig', 'assets', 'extra.js'), 'export {};\n', 'utf8');
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /文件集合与清单不符/);
+
+    // 4. 即使同步改写 files 列表，未匹配 uig.bundleSha256 或 uig.fileCount 仍被 uig 校验拒绝。
+    const baseManifest = await reset();
+    const tamperedJs = 'console.log("repacked-without-uig-update");\n';
+    await writeFile(join(folder, 'dist', 'uig', 'assets', 'app.js'), tamperedJs, 'utf8');
+    const updatedFiles = baseManifest.files.map(item => (
+      item.path === 'dist/uig/assets/app.js'
+        ? { ...item, sha256: digest(tamperedJs), bytes: Buffer.byteLength(tamperedJs) }
+        : item
+    ));
+    await writeFile(
+      join(folder, 'release.json'),
+      `${JSON.stringify({ ...baseManifest, files: updatedFiles }, null, 2)}\n`,
+      'utf8',
+    );
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /UIG 产物摘要不符/);
+
+    const countManifest = await reset();
+    await writeFile(
+      join(folder, 'release.json'),
+      `${JSON.stringify({ ...countManifest, uig: { ...countManifest.uig, fileCount: 2 } }, null, 2)}\n`,
+      'utf8',
+    );
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /UIG 文件数量与清单不符/);
+
+    const badEntryManifest = await reset();
+    await writeFile(
+      join(folder, 'release.json'),
+      `${JSON.stringify({ ...badEntryManifest, uig: { ...badEntryManifest.uig, entry: 'dist/server/main.js' } }, null, 2)}\n`,
+      'utf8',
+    );
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /UIG 入口无效/);
+
+    const nullUigManifest = await reset();
+    await writeFile(
+      join(folder, 'release.json'),
+      `${JSON.stringify({ ...nullUigManifest, uig: null }, null, 2)}\n`,
+      'utf8',
+    );
+    await assert.rejects(verifyRelease({ root, sha: targetSha }), /UIG 元数据无效/);
+  } finally {
+    await dispose(root);
+  }
+});
+
+test('legacy v1 and early v2 releases without uig field remain verifiable and rollbackable', async () => {
+  const root = await fixture();
+  try {
+    await writeReleaseVersion(root, sha('4'), 1);
+    await writeReleaseVersion(root, sha('5'), 2);
+    const withUig = await writeV2ReleaseWithUig(root, sha('6'));
+
+    const v1 = await verifyRelease({ root, sha: sha('4') });
+    assert.equal(v1.manifest.version, 1);
+    assert.equal(v1.manifest.uig, undefined);
+
+    const earlyV2 = await verifyRelease({ root, sha: sha('5') });
+    assert.equal(earlyV2.manifest.version, 2);
+    assert.equal(earlyV2.manifest.uig, undefined);
+
+    const currentV2 = await verifyRelease({ root, sha: sha('6') });
+    assert.equal(currentV2.manifest.version, 2);
+    assert.deepEqual(currentV2.manifest.uig, withUig.uig);
+
+    // 从含 uig 的新 v2 回滚到不含 uig 的早期 v2（如 v6-v9）。
+    await activateRelease({ root, sha: sha('5') });
+    await activateRelease({ root, sha: sha('6') });
+    const rolledToEarlyV2 = await rollbackRelease({ root });
+    assert.equal(rolledToEarlyV2.sha, sha('5'));
+    assert.equal((await readActive({ root }))?.sha, sha('5'));
+
+    // 从含 uig 的新 v2 回滚到历史 v1。
+    await activateRelease({ root, sha: sha('4') });
+    await activateRelease({ root, sha: sha('6') });
+    const rolledToV1 = await rollbackRelease({ root });
+    assert.equal(rolledToV1.sha, sha('4'));
+    assert.equal((await readActive({ root }))?.sha, sha('4'));
+
+    const status = await releaseStatus({ root });
+    assert.equal(status.releases.length, 3);
+    assert.ok(status.releases.every(item => item.verified));
   } finally {
     await dispose(root);
   }

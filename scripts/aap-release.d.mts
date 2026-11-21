@@ -16,12 +16,21 @@ export interface ReleaseEntry {
   skills?: string;
 }
 
+// v2 可选的独立 UIG 产物元数据：基于 dist/uig/ 下全部已登记文件的排序路径与 SHA-256
+// 确定性汇总计算；历史 v1 及不含 uig 字段的早期 v2 清单不强制要求。
+export interface ReleaseUigMetadata {
+  entry: string;
+  fileCount: number;
+  bundleSha256: string;
+}
+
 export interface ReleaseManifest {
   version: 1 | 2;
   sha: string;
   createdAt: string;
   node: string;
   entry: ReleaseEntry;
+  uig?: ReleaseUigMetadata;
   dependencyLock: { path: string; sha256: string };
   files: ReleaseFile[];
 }
@@ -34,6 +43,9 @@ export interface ReleasePointer {
 }
 
 export function releasesRoot(root?: string): string;
+export function computeUigMetadata(
+  files: Iterable<Pick<ReleaseFile, 'path' | 'sha256'>>,
+): ReleaseUigMetadata;
 export function packRelease(options?: { root?: string; sha?: string; source?: string }):
   Promise<ReleaseManifest>;
 export function verifyRelease(options?: { root?: string; sha?: string }):

@@ -4,12 +4,15 @@ import fastifyStatic from '@fastify/static';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
-import { Type } from 'typebox';
+import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import {
-  clipInput, decisionBody, jsonlInput, replanBody, submitBody, uuid, type Replan, type Submit,
+  clipInput, decisionBody, jsonlInput, replanBody, submitBody, uuid, workflowInput, type Replan, type Submit,
 } from '../contracts.ts';
-import type { TaskDecision } from '@aap/sdk';
+import type {
+  ApprovalDecisionRequest, ApprovalView, DecisionInboxView, SharedContextView, TaskDecision,
+  TaskDelegationEdge, TaskSummary, TaskTreeNode, TaskTreeView, WriteSharedContextRequest,
+} from '@aap/sdk';
 import type { Source } from '../mv/source.ts';
 import { artifactExtension, artifactFile, fileSha256 } from '../artifacts.ts';
 import { readRsi } from '../rsi/store.ts';
@@ -18,10 +21,60 @@ import { readObservability } from './observability.ts';
 import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
+import { acceptsLlmBriefInput, llmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
+import {
+  acceptsLeadOrchestrateInput, leadOrchestrateInput, leadOrchestrateWorkflow,
+} from '../orchestration/lead.ts';
+import {
+  ApprovalConflict, ApprovalMissing, PgApprovals, type ApprovalKind, type ApprovalRecord, type ApprovalStatus,
+} from '../postgres/approvals.ts';
+import {
+  ContextAccessDenied, ContextMissing, PgSharedContext, type SharedContextRecord,
+} from '../postgres/context.ts';
 import { PgTasks, TaskConflict, TaskMissing, type Workflow } from '../postgres/tasks.ts';
 
 const idParams = Type.Object({ id: uuid });
+const approvalIdParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }) });
+const taskContextItemParams = Type.Object({
+  id: uuid,
+  contextId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+});
+const taskContextsQuery = Type.Object({
+  projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+  scope: Type.Optional(Type.Union([Type.Literal('task'), Type.Literal('project')])),
+  scopeId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  key: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  latestOnly: Type.Optional(Type.Union([Type.Literal('true'), Type.Literal('false')])),
+  contextId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+}, { additionalProperties: false });
+const taskContextSingleQuery = Type.Object({
+  projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+}, { additionalProperties: false });
+const writeContextBody = Type.Object({
+  scope: Type.Union([Type.Literal('task'), Type.Literal('project')]),
+  scopeId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+  projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+  key: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
+  authorTaskId: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }), Type.Null()])),
+  payload: workflowInput,
+  visibility: Type.Optional(Type.Union([Type.Literal('scoped'), Type.Literal('project_shared')])),
+}, { additionalProperties: false });
+const approvalsQuery = Type.Object({
+  status: Type.Optional(Type.Union([Type.Literal('pending'), Type.Literal('all')])),
+  taskId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+}, { additionalProperties: false });
+const approvalDecisionBody = Type.Object({
+  decision: Type.Union([Type.Literal('approved'), Type.Literal('rejected'), Type.Literal('cancelled')]),
+  decisionBy: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  decisionNote: Type.Optional(Type.Union([Type.String({ maxLength: 2000 }), Type.Null()])),
+}, { additionalProperties: false });
+
+type TaskContextsQuery = Static<typeof taskContextsQuery>;
+type ApprovalsQuery = Static<typeof approvalsQuery>;
+
 const prefix = '/api/v1';
+const MAX_TREE_DEPTH = 10;
+const FORBIDDEN_CONTEXT_KEYS = ['_private', 'scratchpad'] as const;
 
 export interface RegisteredWorkflow {
   readonly title: string;
@@ -31,9 +84,192 @@ export interface RegisteredWorkflow {
   readonly prepare?: (input: JsonObject, previous?: JsonObject) => JsonObject;
 }
 
+function isoString(value: Date | string): string {
+  return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
+}
+
+function asContextView(record: SharedContextRecord): SharedContextView {
+  return {
+    id: record.id,
+    scope: record.scope,
+    scopeId: record.scopeId,
+    projectId: record.projectId,
+    key: record.key,
+    version: record.version,
+    authorTaskId: record.authorTaskId,
+    payload: record.payload as JsonObject,
+    visibility: record.visibility,
+    createdAt: record.createdAt,
+  };
+}
+
+function asApprovalView(record: ApprovalRecord): ApprovalView {
+  return {
+    id: record.id,
+    idempotencyKey: record.idempotencyKey,
+    taskId: record.taskId,
+    taskVersion: record.taskVersion,
+    kind: record.kind,
+    title: record.title,
+    reason: record.reason,
+    payload: record.payload as JsonObject,
+    status: record.status,
+    decisionBy: record.decisionBy,
+    decisionNote: record.decisionNote,
+    decidedAt: record.decidedAt,
+    createdAt: record.createdAt,
+    updatedAt: record.updatedAt,
+  };
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function assertValidContextPayload(payload: unknown): boolean {
+  if (!isPlainObject(payload)) return false;
+  for (const forbidden of FORBIDDEN_CONTEXT_KEYS) {
+    if (Object.hasOwn(payload, forbidden)) {
+      throw new ContextAccessDenied(`共享上下文 payload 严禁包含顶层私有草稿字段 ${forbidden}。`);
+    }
+  }
+  const seen = new Set<object>();
+  const walk = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      if (seen.has(value)) return;
+      seen.add(value);
+      for (const item of value) walk(item);
+      seen.delete(value);
+      return;
+    }
+    if (isPlainObject(value)) {
+      if (seen.has(value)) return;
+      if (Object.hasOwn(value, 'privateDraft') && value.privateDraft === true) {
+        throw new ContextAccessDenied('共享上下文严禁写入包含 privateDraft: true 的私有草稿。');
+      }
+      seen.add(value);
+      for (const item of Object.values(value)) walk(item);
+      seen.delete(value);
+    }
+  };
+  walk(payload);
+  return true;
+}
+
+function hasSqlState(error: unknown): boolean {
+  return Boolean(
+    error && typeof error === 'object' && 'code' in error &&
+    typeof (error as { code?: unknown }).code === 'string' &&
+    /^[0-9A-Z]{5}$/.test((error as { code: string }).code),
+  );
+}
+
+async function buildTaskTreeNode(
+  tasks: PgTasks,
+  taskId: string,
+  delegation: TaskDelegationEdge | null,
+  visited: Set<string>,
+  depth: number,
+): Promise<{ node: TaskTreeNode; totalTasks: number; maxDepth: number }> {
+  visited.add(taskId);
+  const detail = await tasks.snapshot(taskId);
+  const [dependencies, delegations] = await Promise.all([
+    tasks.dependencies(taskId, detail.task.version),
+    tasks.delegations(taskId),
+  ]);
+  const children: TaskTreeNode[] = [];
+  let totalTasks = 1;
+  let maxDepth = depth;
+  if (depth < MAX_TREE_DEPTH) {
+    for (const edge of delegations) {
+      if (visited.has(edge.childTaskId)) continue;
+      const edgeView: TaskDelegationEdge = {
+        key: edge.key,
+        childTaskId: edge.childTaskId,
+        parentVersion: edge.parentVersion,
+        parentStepId: edge.parentStepId,
+        attempt: edge.attempt,
+        at: isoString(edge.at as Date | string),
+      };
+      const childResult = await buildTaskTreeNode(tasks, edge.childTaskId, edgeView, visited, depth + 1);
+      children.push(childResult.node);
+      totalTasks += childResult.totalTasks;
+      if (childResult.maxDepth > maxDepth) maxDepth = childResult.maxDepth;
+    }
+  }
+  const node: TaskTreeNode = {
+    task: detail.task,
+    delivery: detail.delivery,
+    steps: detail.steps,
+    dependencies,
+    delegation,
+    children,
+  };
+  return { node, totalTasks, maxDepth };
+}
+
+async function listAllApprovals(approvals: PgApprovals): Promise<ApprovalView[]> {
+  interface ApprovalRow {
+    id: string;
+    idempotency_key: string;
+    task_id: string;
+    task_version: number;
+    kind: ApprovalKind;
+    title: string;
+    reason: string;
+    payload: JsonObject;
+    status: ApprovalStatus;
+    decision_by: string | null;
+    decision_note: string | null;
+    decided_at: Date | string | null;
+    created_at: Date | string;
+    updated_at: Date | string;
+  }
+  const { rows } = await approvals.pool.query<ApprovalRow>(`
+    SELECT *
+    FROM approval_requests
+    ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC, id ASC
+    LIMIT 200
+  `);
+  return rows.map(row => ({
+    id: row.id,
+    idempotencyKey: row.idempotency_key,
+    taskId: row.task_id,
+    taskVersion: row.task_version,
+    kind: row.kind,
+    title: row.title,
+    reason: row.reason,
+    payload: row.payload,
+    status: row.status,
+    decisionBy: row.decision_by,
+    decisionNote: row.decision_note,
+    decidedAt: row.decided_at === null ? null : isoString(row.decided_at),
+    createdAt: isoString(row.created_at),
+    updatedAt: isoString(row.updated_at),
+  }));
+}
+
+async function listReviewTasks(tasks: PgTasks): Promise<TaskSummary[]> {
+  const { rows } = await tasks.pool.query<Omit<TaskSummary, 'updatedAt'> & { updatedAt: Date | string }>(`
+    SELECT t.id, t.title, t.workflow, t.status, t.version, p.input, p.goal, t.updated_at AS "updatedAt"
+    FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version
+    WHERE t.status='review'
+    ORDER BY t.updated_at DESC, t.id
+    LIMIT 100
+  `);
+  return rows.map(row => ({
+    ...row,
+    updatedAt: isoString(row.updatedAt),
+  }));
+}
+
 export async function createApi(tasks: PgTasks, source: Source | null, options: {
   port: number; artifactDir: string; uiDir: string;
   workflows?: readonly RegisteredWorkflow[];
+  contexts?: PgSharedContext;
+  approvals?: PgApprovals;
 }) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
@@ -42,8 +278,12 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     /^[a-f0-9]{40}$/.test(process.env.AAP_RELEASE_SHA) ? process.env.AAP_RELEASE_SHA : null;
   const workflow = mvWorkflow();
   const summary = jsonlWorkflow();
+  const llmBrief = llmBriefWorkflow();
+  const leadOrchestrate = leadOrchestrateWorkflow();
+  const contexts = options.contexts ?? new PgSharedContext(tasks.pool);
+  const approvals = options.approvals ?? new PgApprovals(tasks.pool);
   // The ACP workflow is only registered when a confirmed source is configured.
-  // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflow.
+  // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflows.
   const workflows: RegisteredWorkflow[] = [
     ...(source ? [{
       title: 'ACP 短片', inputSchema: clipInput, flow: workflow,
@@ -54,6 +294,11 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       },
     }] : []),
     { title: '本地 JSON 行汇总', inputSchema: jsonlInput, flow: summary, accepts: acceptsJsonlInput },
+    { title: '受控 LLM 摘要', inputSchema: llmBriefInput, flow: llmBrief, accepts: acceptsLlmBriefInput },
+    {
+      title: '主 Agent 树状编排', inputSchema: leadOrchestrateInput, flow: leadOrchestrate,
+      accepts: acceptsLeadOrchestrateInput,
+    },
     ...(options.workflows ?? []),
   ];
   const registry = new Map(workflows.map(item => [item.flow.key, item]));
@@ -79,8 +324,15 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   });
 
   app.setErrorHandler((error, request, reply) => {
-    if (error instanceof TaskConflict) return reply.code(409).send({ message: error.message });
-    if (error instanceof TaskMissing) return reply.code(404).send({ message: error.message });
+    if (error instanceof TaskConflict || error instanceof ApprovalConflict) {
+      return reply.code(409).send({ message: error.message });
+    }
+    if (error instanceof TaskMissing || error instanceof ApprovalMissing || error instanceof ContextMissing) {
+      return reply.code(404).send({ message: error.message });
+    }
+    if (error instanceof ContextAccessDenied) {
+      return reply.code(403).send({ message: error.message });
+    }
     if (error && typeof error === 'object' && 'statusCode' in error &&
         typeof error.statusCode === 'number' && error.statusCode < 500) {
       return reply.code(error.statusCode).send({ message: '请求参数或内容格式无效。' });
@@ -130,6 +382,133 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   });
   app.get<{ Params: { id: string } }>(`${prefix}/tasks/:id`, { schema: { params: idParams } },
     async (request, reply) => reply.header('cache-control', 'no-store').send(await tasks.snapshot(request.params.id)));
+
+  app.get<{ Params: { id: string } }>(`${prefix}/tasks/:id/tree`, { schema: { params: idParams } },
+    async (request, reply) => {
+      const { node, totalTasks, maxDepth } = await buildTaskTreeNode(tasks, request.params.id, null, new Set(), 0);
+      const delegations = node.children
+        .map(child => child.delegation)
+        .filter((item): item is TaskDelegationEdge => item !== null);
+      const view: TaskTreeView = {
+        root: node,
+        task: node.task,
+        dependencies: node.dependencies,
+        delegations,
+        children: node.children,
+        totalTasks,
+        maxDepth,
+      };
+      return reply.header('cache-control', 'no-store').send(view);
+    });
+
+  app.get<{ Params: { id: string }; Querystring: TaskContextsQuery }>(`${prefix}/tasks/:id/contexts`, {
+    schema: { params: idParams, querystring: taskContextsQuery },
+  }, async (request, reply) => {
+    const detail = await tasks.snapshot(request.params.id);
+    const deps = await tasks.dependencies(request.params.id, detail.task.version);
+    const principal = {
+      taskId: request.params.id,
+      projectId: request.query.projectId.trim(),
+      authorizedUpstreamTaskIds: deps.map(dep => dep.taskId),
+    };
+    if (request.query.contextId !== undefined) {
+      const record = await contexts.assertCanReadContext(principal, request.query.contextId.trim());
+      return reply.header('cache-control', 'no-store').send([asContextView(record)]);
+    }
+    const records = await contexts.readAuthorizedContexts(principal, {
+      ...(request.query.scope !== undefined ? { scope: request.query.scope } : {}),
+      ...(request.query.scopeId !== undefined ? { scopeId: request.query.scopeId.trim() } : {}),
+      ...(request.query.key !== undefined ? { key: request.query.key.trim() } : {}),
+      ...(request.query.latestOnly !== undefined ? { latestOnly: request.query.latestOnly === 'true' } : {}),
+    });
+    return reply.header('cache-control', 'no-store').send(records.map(asContextView));
+  });
+
+  app.get<{ Params: { id: string; contextId: string }; Querystring: { projectId: string } }>(
+    `${prefix}/tasks/:id/contexts/:contextId`,
+    { schema: { params: taskContextItemParams, querystring: taskContextSingleQuery } },
+    async (request, reply) => {
+      const detail = await tasks.snapshot(request.params.id);
+      const deps = await tasks.dependencies(request.params.id, detail.task.version);
+      const record = await contexts.assertCanReadContext(
+        {
+          taskId: request.params.id,
+          projectId: request.query.projectId.trim(),
+          authorizedUpstreamTaskIds: deps.map(dep => dep.taskId),
+        },
+        request.params.contextId.trim(),
+      );
+      return reply.header('cache-control', 'no-store').send(asContextView(record));
+    },
+  );
+
+  app.post<{ Body: WriteSharedContextRequest }>(`${prefix}/contexts`, {
+    schema: { body: writeContextBody },
+  }, async (request, reply) => {
+    if (!assertValidContextPayload(request.body.payload)) {
+      return reply.code(400).send({ message: '共享上下文 payload 必须是纯 JSON 对象。' });
+    }
+    if (request.body.scope === 'project' && request.body.scopeId.trim() !== request.body.projectId.trim()) {
+      return reply.code(400).send({ message: '项目级共享上下文的 scopeId 必须与 projectId 一致。' });
+    }
+    try {
+      const record = await contexts.writeContext({
+        scope: request.body.scope,
+        scopeId: request.body.scopeId.trim(),
+        projectId: request.body.projectId.trim(),
+        key: request.body.key.trim(),
+        authorTaskId: request.body.authorTaskId ?? null,
+        payload: request.body.payload,
+        ...(request.body.visibility !== undefined ? { visibility: request.body.visibility } : {}),
+      });
+      return reply.code(201).header('cache-control', 'no-store').send(asContextView(record));
+    } catch (error) {
+      if (error instanceof ContextAccessDenied) throw error;
+      if (error instanceof Error && !hasSqlState(error)) {
+        return reply.code(400).send({ message: error.message });
+      }
+      throw error;
+    }
+  });
+
+  app.get<{ Querystring: ApprovalsQuery }>(`${prefix}/approvals`, {
+    schema: { querystring: approvalsQuery },
+  }, async (request, reply) => {
+    let items: ApprovalView[];
+    if (request.query.taskId !== undefined) {
+      items = (await approvals.listByTask(request.query.taskId.trim())).map(asApprovalView);
+    } else if (request.query.status === 'pending') {
+      items = (await approvals.listPending()).map(asApprovalView);
+    } else {
+      items = await listAllApprovals(approvals);
+    }
+    return reply.header('cache-control', 'no-store').send(items);
+  });
+
+  app.post<{ Params: { id: string }; Body: ApprovalDecisionRequest }>(`${prefix}/approvals/:id/decision`, {
+    schema: { params: approvalIdParams, body: approvalDecisionBody },
+  }, async (request, reply) => {
+    const record = await approvals.decideApproval(request.params.id.trim(), {
+      status: request.body.decision,
+      decisionBy: request.body.decisionBy?.trim() || 'operator',
+      decisionNote: request.body.decisionNote ?? null,
+    });
+    return reply.header('cache-control', 'no-store').send(asApprovalView(record));
+  });
+
+  app.get(`${prefix}/inbox`, async (_, reply) => {
+    const [pendingApprovals, pendingReviews] = await Promise.all([
+      approvals.listPending(),
+      listReviewTasks(tasks),
+    ]);
+    const inbox: DecisionInboxView = {
+      generatedAt: new Date().toISOString(),
+      pendingApprovals: pendingApprovals.map(asApprovalView),
+      pendingReviews,
+      totalPending: pendingApprovals.length + pendingReviews.length,
+    };
+    return reply.header('cache-control', 'no-store').send(inbox);
+  });
 
   app.post<{ Params: { id: string }; Body: Replan }>(`${prefix}/tasks/:id/replan`, {
     schema: { params: idParams, body: replanBody },

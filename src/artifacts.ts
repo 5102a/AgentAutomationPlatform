@@ -12,10 +12,10 @@ export function artifactName(id: string, extension: ArtifactExtension = 'mp4') {
   return `${id}.${extension}`;
 }
 
-// The persisted task workflow decides the deliverable format. Unknown/legacy
-// tasks keep the historical ACP .mp4 path instead of probing the directory.
+// 持久化的工作流决定交付物扩展名：ACP 短片保持 .mp4，其余工作流
+// （包括 local.jsonl-summary.v1、local.llm-brief.v1、agent.lead-orchestrate.v1）统一使用 .json。
 export function artifactExtension(workflow: string): ArtifactExtension {
-  return workflow === 'local.jsonl-summary.v1' ? 'json' : 'mp4';
+  return workflow === '' || workflow === 'mv.excerpt.v1' ? 'mp4' : 'json';
 }
 
 export async function fileSha256(path: string, signal?: AbortSignal) {
