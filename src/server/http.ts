@@ -24,7 +24,8 @@ import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { acceptsLlmBriefInput, llmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
 import {
-  acceptsLeadOrchestrateInput, leadOrchestrateInput, leadOrchestrateWorkflow,
+  acceptsLeadOrchestrateInput, advanceLeadApprovalStep, LEAD_ORCHESTRATE_WORKFLOW_ID,
+  leadOrchestrateInput, leadOrchestrateWorkflow,
 } from '../orchestration/lead.ts';
 import {
   ApprovalConflict, ApprovalMissing, PgApprovals, type ApprovalKind, type ApprovalRecord, type ApprovalStatus,
@@ -70,11 +71,14 @@ const approvalDecisionBody = Type.Object({
   decisionBy: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
   decisionNote: Type.Optional(Type.Union([Type.String({ maxLength: 2000 }), Type.Null()])),
 }, { additionalProperties: false });
+// 版本号上限与 `contracts.ts` 的 `version` 保持一致：1..999999。
+// /rerun-plan 的 query 与 /rerun 的 body 必须接受同一合法范围。
+const MAX_VERSION = 999_999;
 const rerunPlanQuery = Type.Object({
-  fromVersion: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,5}$' })),
+  fromVersion: Type.Optional(Type.String({ pattern: `^[1-9][0-9]{0,5}$` })),
 }, { additionalProperties: false });
 const rerunTriggerBody = Type.Object({
-  fromVersion: Type.Integer({ minimum: 1, maximum: 1_000_000 }),
+  fromVersion: Type.Integer({ minimum: 1, maximum: MAX_VERSION }),
 }, { additionalProperties: false });
 const routingQuery = Type.Object({
   projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
@@ -137,6 +141,85 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
   const proto = Object.getPrototypeOf(value);
   return proto === Object.prototype || proto === null;
+}
+
+const ROUTING_PROFILES = ['economy', 'balanced', 'deep'] as const;
+const ROUTING_MODEL_TIERS = ['light', 'standard', 'frontier'] as const;
+
+function isFiniteNonNegative(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0;
+}
+
+function isNonEmptyText(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isProfileId(value: unknown): value is RoutingDecisionView['profile'] {
+  return typeof value === 'string' && (ROUTING_PROFILES as readonly string[]).includes(value);
+}
+
+function isModelTier(value: unknown): boolean {
+  return typeof value === 'string' && (ROUTING_MODEL_TIERS as readonly string[]).includes(value);
+}
+
+function isRoutedSubtask(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return isNonEmptyText(value.key)
+    && isProfileId(value.profile)
+    && isModelTier(value.modelTier)
+    && isNonEmptyText(value.rule)
+    && isFiniteNonNegative(value.estimatedCostMinor)
+    && isFiniteNonNegative(value.estimatedSteps)
+    && isFiniteNonNegative(value.requiredDepth)
+    && Array.isArray(value.rejected)
+    && value.rejected.every(rejected =>
+      isPlainObject(rejected) && isProfileId(rejected.profile) && isNonEmptyText(rejected.reason));
+}
+
+/**
+ * 把共享上下文里的 `routing_decision` 记录校验并映射为对外契约视图。
+ *
+ * 历史记录可能来自旧版本或人工写入，因此这里按 `lead-routing-decision-v1` 的
+ * 基本结构逐字段核对，绝不把存储内容盲转型后直接返回；不符合契约即 409。
+ */
+function routingDecisionOf(
+  record: SharedContextRecord,
+  taskVersion: number,
+): Omit<RoutingDecisionView, 'projectId' | 'contextId' | 'contextVersion' | 'createdAt'> {
+  const payload = record.payload;
+  const invalid = (detail: string): never => {
+    throw new TaskConflict(
+      `任务 ${record.scopeId} 的路由决策记录 ${record.id} 不符合 lead-routing-decision-v1 契约：${detail}`,
+    );
+  };
+  if (!isPlainObject(payload)) return invalid('payload 必须是 JSON 对象。');
+  if (payload.schema !== 'lead-routing-decision-v1') return invalid('schema 必须为 lead-routing-decision-v1。');
+  if (!isNonEmptyText(payload.planKey)) return invalid('planKey 必须是非空字符串。');
+  if (!isNonEmptyText(payload.rootTaskId)) return invalid('rootTaskId 必须是非空字符串。');
+  if (!isNonEmptyText(payload.taskId)) return invalid('taskId 必须是非空字符串。');
+  if (!isProfileId(payload.profile)) return invalid('profile 必须是 economy、balanced 或 deep 之一。');
+  if (!isNonEmptyText(payload.rule)) return invalid('rule 必须是非空字符串。');
+  if (!isFiniteNonNegative(payload.totalCostMinor)) return invalid('totalCostMinor 必须是有限非负数。');
+  if (!isFiniteNonNegative(payload.totalSteps)) return invalid('totalSteps 必须是有限非负数。');
+  if (!isNonEmptyText(payload.decisionDigest)) return invalid('decisionDigest 必须是非空字符串。');
+  const taskVersionOfPayload = payload.taskVersion === undefined ? taskVersion : payload.taskVersion;
+  if (!Number.isSafeInteger(taskVersionOfPayload) || (taskVersionOfPayload as number) < 1) {
+    return invalid('taskVersion 必须是大于等于 1 的整数。');
+  }
+  if (!Array.isArray(payload.subtasks)) return invalid('subtasks 必须是数组。');
+  if (!payload.subtasks.every(isRoutedSubtask)) return invalid('subtasks 的每一项都必须包含合法的路由字段。');
+  return {
+    planKey: payload.planKey,
+    rootTaskId: payload.rootTaskId,
+    taskId: payload.taskId,
+    taskVersion: taskVersionOfPayload as number,
+    profile: payload.profile,
+    rule: payload.rule,
+    totalCostMinor: payload.totalCostMinor,
+    totalSteps: payload.totalSteps,
+    decisionDigest: payload.decisionDigest,
+    subtasks: payload.subtasks as RoutingDecisionView['subtasks'],
+  };
 }
 
 function assertValidContextPayload(payload: unknown): boolean {
@@ -506,6 +589,25 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       decisionBy: request.body.decisionBy?.trim() || 'operator',
       decisionNote: request.body.decisionNote ?? null,
     });
+    // 树状编排审批门禁：批准后必须由服务端把主任务推进到可重入的新计划版本，
+    // 否则 Worker 释放租约后无人续跑，任务会永久停在被审批阻断的状态。
+    //
+    // 只有「direction」审批才携带编排门禁语义；其它类型（例如后续的发布类审批）
+    // 批准后不改动任务版本。续跑只用审批记录自身的 taskId，不信任请求体。
+    if (record.status === 'approved' && record.kind === 'direction') {
+      // 该任务若不是树状编排工作流，则不是编排门禁，保持既有行为。
+      // 用 TaskMissing 兜底：审批绑定的任务已被清理时只保留审批结果，不制造 500。
+      const detail = await tasks.snapshot(record.taskId).catch(error => {
+        if (error instanceof TaskMissing) return null;
+        throw error;
+      });
+      if (detail && detail.task.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID) {
+        // 幂等：重复提交同一批准时任务早已越过签发版本，此时不改动版本。
+        if (detail.task.status !== 'delivered' && detail.task.version <= record.taskVersion) {
+          await advanceLeadApprovalStep(tasks, approvals, record.taskId);
+        }
+      }
+    }
     return reply.header('cache-control', 'no-store').send(asApprovalView(record));
   });
 
@@ -594,21 +696,9 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       );
       const latest = records[0];
       if (!latest) throw new ContextMissing('当前任务尚未记录路由决策。');
-      const payload = latest.payload as Record<string, unknown>;
       const view: RoutingDecisionView = {
-        planKey: String(payload.planKey ?? ''),
-        rootTaskId: String(payload.rootTaskId ?? latest.scopeId),
-        taskId: String(payload.taskId ?? latest.scopeId),
-        taskVersion: Number(payload.taskVersion ?? detail.task.version),
+        ...routingDecisionOf(latest, detail.task.version),
         projectId: latest.projectId,
-        profile: payload.profile as RoutingDecisionView['profile'],
-        rule: String(payload.rule ?? ''),
-        totalCostMinor: Number(payload.totalCostMinor ?? 0),
-        totalSteps: Number(payload.totalSteps ?? 0),
-        decisionDigest: String(payload.decisionDigest ?? ''),
-        subtasks: Array.isArray(payload.subtasks)
-          ? (payload.subtasks as RoutingDecisionView['subtasks'])
-          : [],
         contextId: latest.id,
         contextVersion: latest.version,
         createdAt: latest.createdAt,

@@ -269,16 +269,36 @@ test('树状主 Agent 编排端到端：工作流发现、人工审批阻断与�
     assert.equal(approved.status, 'approved');
     assert.equal(approved.decisionBy, 'human-lead');
 
+    // 批准即由服务端自动推进主任务进入可重入新版本，无需任何外部手工续跑
+    const afterApproval = await client.getTask(leadId);
+    assert.equal(afterApproval.task.version, 2, '批准后主任务应自动升到 v2');
+    assert.ok(
+      afterApproval.task.status === 'queued' || afterApproval.task.status === 'running',
+      `批准后主任务应恢复排队或运行，实际 ${afterApproval.task.status}`,
+    );
+    assert.ok(
+      afterApproval.events.some(event => event.kind === 'task.replanned' && event.version === 2),
+      '自动续跑必须留下 task.replanned 事件',
+    );
+
     // 终态不可篡改：改判为 rejected 必须返回 409
     await assert.rejects(
       client.decideApproval(approvalId, { decision: 'rejected', decisionBy: 'human-lead' }),
       (error: unknown) => error instanceof ApiError && error.status === 409,
     );
 
-    // 批准后推进主任务进入可重入新版本，并完成全部步骤与交付
-    const advanced = await advanceLeadApprovalStep(tasks, approvals, leadId);
-    assert.equal(advanced.approvalId, approvalId);
-    assert.equal(advanced.version, 2);
+    // 重复提交同一批准决定保持幂等：不报错，也不重复推进版本
+    const replay = await client.decideApproval(approvalId, {
+      decision: 'approved',
+      decisionBy: 'human-lead',
+      decisionNote: '计划与依赖关系已核对，允许委派执行',
+    });
+    assert.equal(replay.status, 'approved');
+    assert.equal((await client.getTask(leadId)).task.version, 2, '重复批准不得造成版本膨胀');
+
+    // 服务端已自动续跑，此处仅核对审批与任务的绑定关系保持不变
+    const taskApprovals = await client.listApprovals();
+    assert.ok(taskApprovals.some(item => item.id === approvalId && item.taskId === leadId && item.status === 'approved'));
 
     // 驱动队列直至主任务进入 review（期间若有子任务被领取也可顺带推进或仅观察顺序）
     let guard = 0;

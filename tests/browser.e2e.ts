@@ -10,9 +10,7 @@ import { setTimeout as pause } from 'node:timers/promises';
 import { chromium } from 'playwright-core';
 import pg from 'pg';
 import { createClient } from '@aap/sdk';
-import { advanceLeadApprovalStep, LEAD_ORCHESTRATE_WORKFLOW_ID } from '../src/orchestration/lead.ts';
-import { PgApprovals } from '../src/postgres/approvals.ts';
-import { PgTasks } from '../src/postgres/tasks.ts';
+import { LEAD_ORCHESTRATE_WORKFLOW_ID } from '../src/orchestration/lead.ts';
 
 const database = process.env.AAP_TEST_DATABASE_URL;
 const chrome = process.env.AAP_CHROME;
@@ -164,8 +162,7 @@ try {
     assert.equal((await detail()).task.status, 'delivered');
 
     // M1/M2 UIG「待我决定」聚合收件箱 + 树状任务审批续跑 + 任务树决策效率基线采集
-    const scopedPool = new pg.Pool({ connectionString: scoped.toString() });
-    try {
+    {
       const leadId = randomUUID();
       const approvalTitle = '批准浏览器闭环树状委派';
       await client.createTask({
@@ -209,11 +206,14 @@ try {
       await inboxSection.getByText(`已批准「${approvalTitle}」`).waitFor({ timeout: 15000 });
       const approvalDecisionMs = Math.round(performance.now() - approvalStart);
 
-      // 批准后推进主任务进入 v2，让运行中的 Worker 自动委派并跑至 review
-      const pgTasks = new PgTasks(scopedPool);
-      const pgApprovals = new PgApprovals(scopedPool);
-      const advanced = await advanceLeadApprovalStep(pgTasks, pgApprovals, leadId);
-      assert.equal(advanced.version, 2);
+      // 批准由服务端自动推进主任务进入 v2：UIG 只点一次「批准」，
+      // 不调用任何测试侧后门，运行中的 Worker 应自行续跑委派并跑至 review。
+      await until(async () => {
+        const snapshot = await client.getTask(leadId);
+        return snapshot.task.version === 2
+          && (snapshot.task.status === 'queued' || snapshot.task.status === 'running'
+            || snapshot.task.status === 'review');
+      });
 
       await until(async () => (await client.getTask(leadId)).task.status === 'review');
 
@@ -244,8 +244,6 @@ try {
         versions: [1, 2],
         uigBaseline,
       }));
-    } finally {
-      await scopedPool.end();
     }
   } finally {
     await browser.close();

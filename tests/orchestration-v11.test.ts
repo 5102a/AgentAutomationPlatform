@@ -195,6 +195,174 @@ test('v11d 端到端：主 Agent 编排写入路由决策并经 SDK 回读 + 上
     const idempotent = await client.triggerRerun(ingestNode.task.id, 1);
     assert.deepEqual(idempotent.rerun, []);
     assert.equal((await client.getTask(mergeNode.task.id)).task.version, 2);
+
+    // 4. /rerun-plan 与 /rerun 的 fromVersion 上界必须一致：1..999999
+    await assert.rejects(
+      client.getRerunPlan(ingestNode.task.id, 1_000_000),
+      (err: unknown) => err instanceof ApiError && err.status === 400,
+    );
+    await assert.rejects(
+      client.triggerRerun(ingestNode.task.id, 1_000_000),
+      (err: unknown) => err instanceof ApiError && err.status === 400,
+    );
+    // 上界内的合法版本通过 schema 校验，只是该版本不存在 -> 404（而非 400）
+    await assert.rejects(
+      client.getRerunPlan(ingestNode.task.id, 999_999),
+      (err: unknown) => err instanceof ApiError && err.status === 404,
+    );
+
+    // 5. GET /tasks/:id/routing 契约校验：不合法记录返回 409，不得盲转型
+    // 先以同一项目写入一条结构非法的 routing_decision（模拟历史/人工脏数据），
+    // 该任务此后唯一的该 key 记录即这条。
+    const dirtyId = randomUUID();
+    await tasks.submit(dirtyId, { title: '脏路由记录任务', input: { lines: ['{"dirty":1}'] } }, jsonlWorkflow());
+    await contexts.writeContext({
+      scope: 'task',
+      scopeId: dirtyId,
+      projectId,
+      key: 'routing_decision',
+      authorTaskId: dirtyId,
+      visibility: 'project_shared',
+      payload: { schema: 'lead-routing-decision-v1', profile: 'turbo', rule: 'x' },
+    });
+    await assert.rejects(
+      client.getRoutingDecision(dirtyId, projectId),
+      (err: unknown) => err instanceof ApiError && err.status === 409,
+    );
+  } finally {
+    if (app) await app.close();
+    await pool.end();
+    await rm(tempRoot, { recursive: true, force: true });
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
+
+test('v11e 端到端：POST /approvals/:id/decision 批准后服务端自动续跑树状编排主任务', { skip }, async () => {
+  const schema = `aap_v11e_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const tempRoot = await mkdtemp(join(tmpdir(), 'aap-v11e-'));
+  const artifactDir = join(tempRoot, 'artifacts');
+  const uiDir = join(tempRoot, 'ui');
+  await Promise.all([
+    mkdir(artifactDir, { recursive: true }),
+    mkdir(uiDir, { recursive: true }),
+  ]);
+  const port = 8787;
+  const authority = `127.0.0.1:${port}`;
+  let app: Awaited<ReturnType<typeof createApi>> | null = null;
+
+  try {
+    await migrate(pool);
+    const tasks = new PgTasks(pool);
+    const contexts = new PgSharedContext(pool);
+    const approvals = new PgApprovals(pool);
+    const rerun = new PgRerun(pool, tasks);
+    app = await createApi(tasks, null, { port, artifactDir, uiDir, contexts, approvals, rerun });
+    const client = createClient({
+      baseUrl: `http://${authority}`,
+      fetch: injectFetch(app, authority),
+    });
+    const capabilities = new Map([
+      ...jsonlCapabilities(artifactDir),
+      ...leadOrchestrateCapabilities({ tasks, contexts, approvals, rerun, artifactDir }),
+    ]);
+    const backend = localBackend(capabilities);
+
+    // 1. 派发 requireApproval 的树状编排任务并执行到 delegate 挂起
+    const leadId = randomUUID();
+    const projectId = 'proj-v11-approval';
+    const approvalTitle = '批准自动续跑回归';
+    await client.createTask({
+      workflow: LEAD_ORCHESTRATE_WORKFLOW_ID,
+      title: '审批自动续跑回归',
+      input: {
+        projectId,
+        requireApproval: true,
+        approvalTitle,
+        maxDepth: 2,
+        subtasks: [
+          { key: 'a', title: '子任务甲', workflow: 'local.jsonl-summary.v1', input: { lines: ['{"a":1}'] } },
+          {
+            key: 'b', title: '子任务乙', workflow: 'local.jsonl-summary.v1',
+            input: { lines: ['{"b":2}'] }, needs: ['a'],
+          },
+        ],
+      },
+    }, leadId);
+
+    // 只驱动到出现 pending 审批为止（decompose + 被审批阻断的 delegate）
+    let approvalId: string | null = null;
+    for (let i = 0; i < 10 && approvalId === null; i += 1) {
+      const pending = await approvals.listPending();
+      const match = pending.find(item => item.taskId === leadId && item.kind === 'direction');
+      if (match) {
+        approvalId = match.id;
+        break;
+      }
+      const claim = await tasks.claim(4000);
+      if (!claim) continue;
+      let result: { output: JsonObject } | { error: string };
+      try {
+        result = { output: await backend.execute(claim, AbortSignal.timeout(5000)) };
+      } catch (error) {
+        result = { error: error instanceof Error ? error.message : 'step failed' };
+      }
+      await tasks.finish(claim, result);
+    }
+    assert.ok(approvalId, '未批准前必须产生 pending direction 审批');
+    const blocked = await client.getTask(leadId);
+    assert.equal(blocked.task.version, 1, '未批准前不应推进版本');
+    assert.deepEqual(await tasks.delegations(leadId), [], '未批准前不得产生任何委派子任务');
+
+    // 2. 仅通过 HTTP 批准，不做任何手工 advanceLeadApprovalStep 调用
+    const decided = await client.decideApproval(approvalId, {
+      decision: 'approved',
+      decisionBy: 'regression-operator',
+      decisionNote: '验证批准后服务端自动续跑',
+    });
+    assert.equal(decided.status, 'approved');
+
+    // 3. 批准请求返回时主任务必须已被服务端自动推进
+    const afterApproval = await client.getTask(leadId);
+    assert.equal(afterApproval.task.version, 2, '批准后主任务应自动变为 v2');
+    assert.ok(
+      afterApproval.task.status === 'queued' || afterApproval.task.status === 'running',
+      `批准后主任务应恢复 queued/running，实际 ${afterApproval.task.status}`,
+    );
+    assert.ok(
+      afterApproval.events.some(event => event.kind === 'task.replanned' && event.version === 2),
+      '自动续跑必须留下 task.replanned 事件',
+    );
+
+    // 4. 重复批准保持幂等：不报错、不再升版本
+    const replay = await client.decideApproval(approvalId, {
+      decision: 'approved',
+      decisionBy: 'regression-operator',
+      decisionNote: '验证批准后服务端自动续跑',
+    });
+    assert.equal(replay.status, 'approved');
+    assert.equal((await client.getTask(leadId)).task.version, 2);
+
+    // 5. 继续驱动队列，确认自动推进后确实能委派子任务并跑到 review
+    for (let i = 0; i < 20; i += 1) {
+      const snap = await client.getTask(leadId);
+      if (snap.task.status === 'review') break;
+      const claim = await tasks.claim(4000);
+      assert.ok(claim, '主任务验收前应有可执行步骤');
+      let output: JsonObject;
+      try {
+        output = await backend.execute(claim, AbortSignal.timeout(5000));
+      } catch (error) {
+        // 子任务步骤失败由 finish 记录，主任务仅在自身步骤失败时才落 failed。
+        await tasks.finish(claim, { error: error instanceof Error ? error.message : 'step failed' });
+        continue;
+      }
+      await tasks.finish(claim, { output });
+    }
+    assert.equal((await client.getTask(leadId)).task.status, 'review');
   } finally {
     if (app) await app.close();
     await pool.end();
