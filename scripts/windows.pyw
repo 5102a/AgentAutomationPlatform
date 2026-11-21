@@ -321,6 +321,8 @@ with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
             run(node(ROOT / "scripts/aap-backup.mjs", mode, *sys.argv[2:]), log, check=True)
         elif mode == "docs-check":
             run([NODE, ROOT / "scripts/check-docs.mjs"], log, check=True)
+        elif mode == "harness-check":
+            run([NODE, ROOT / "scripts/check-harness.mjs"], log, check=True)
         elif mode == "browser-test":
             run(node("tests/browser.e2e.ts"), log, check=True)
         else:

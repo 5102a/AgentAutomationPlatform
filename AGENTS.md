@@ -6,7 +6,7 @@
 
 1. 从[原始意图](docs/history/original-plan.md)和[当前路线](docs/roadmap.md)确认目标、非目标和验收边界。
 2. 用[工程 Harness 与上下文地图](docs/harness.md)按任务类型确定读取顺序、模块边界和验证命令；需要更细的模块归属时看[架构与代码入口](docs/architecture.md)，并检查线上 SHA 与工作区是否一致。
-3. 按[操作手册](docs/operations.md)执行，依据[工作方法](docs/agent-workflow.md)留下可复现回执和最新状态。更新受影响的文档，运行 `docs-check`。
+3. 按[操作手册](docs/operations.md)执行，依据[工作方法](docs/agent-workflow.md)留下可复现回执和最新状态。更新受影响的文档，运行 `docs-check` 与 `harness-check`。
 
 ## 工程入口
 
@@ -31,5 +31,6 @@
 
 - Windows 后台命令用 `pythonw.exe scripts/windows.pyw` 或经验证的等效隐藏入口。检查整条子进程链。Node 设 `windowsHide: true`，原生命令用绝对程序路径及参数列表，保留 `PATHEXT`、`ComSpec` 和 System32。禁止弹出后台控制台及改变用户终端配置。
 - `build` 先编译两个包及服务，独立构建 UIG。`test` 跑核心和真实 PostgreSQL 测试。数据库测试使用显式的 `AAP_TEST_DATABASE_URL`。`browser-test` 使用临时浏览器配置、隔离 schema 和可清理产物目录。
+- `docs-check` 校验文档链接；`harness-check` 运行 [scripts/check-harness.mjs](scripts/check-harness.mjs)，静态核对文档入口、Skills frontmatter、依赖红线（core 零第三方依赖、UIG 只走 SDK）与迁移登记。两者任一报错都先修复再交付，回归见 [tests/harness.test.ts](tests/harness.test.ts)。
 - 自改进从一条真实 Trace 选一个可验证的问题。对基线创建隔离工作树，保留补丁和测试结果。实际提交、迁移、付费、发布与授权各自遵循所在领域的决定规则。
 - 本项目的工作台验收只影响平台自己的任务。ACP 的成片确认、发布和付款由 ACP 的权威入口处理。

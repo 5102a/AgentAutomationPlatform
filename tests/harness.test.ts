@@ -1,0 +1,95 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { cp, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { basename, join, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { test } from 'node:test';
+
+const root = fileURLToPath(new URL('../', import.meta.url));
+const script = join(root, 'scripts', 'check-harness.mjs');
+
+// 构建产物、运行时目录、Git 元数据和环境文件都不属于静态契约；测试副本也不需要它们。
+const SKIP_NAMES = new Set(['.git', '.local', 'node_modules', 'dist', 'test-results', '__pycache__']);
+const skipEntry = (name: string) => SKIP_NAMES.has(name) || name === '.env' || name.startsWith('.env.');
+
+interface Run {
+  code: number;
+  output: string;
+}
+
+// 统一通过 execFile 启动并固定 windowsHide，避免在 Windows 上弹出控制台。
+function runHarness(target: string): Promise<Run> {
+  return new Promise<Run>(resolve => {
+    execFile(process.execPath, [script, '--root', target], { windowsHide: true, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        const output = `${stdout}${stderr}`;
+        if (!error) return resolve({ code: 0, output });
+        // 退出码非零时 Node 给出数字 code；启动失败等其它错误一律按失败处理。
+        const code = typeof error.code === 'number' ? error.code : 1;
+        resolve({ code, output: `${output}${error.message}` });
+      });
+  });
+}
+
+// 复制仓库的可校验区域。目标目录由 cp 新建，避免“目标已存在时合并还是嵌套”的平台差异。
+async function copyRepository(): Promise<{ base: string; root: string }> {
+  const base = await mkdtemp(join(tmpdir(), 'aap-harness-'));
+  const target = join(base, 'repo');
+  await cp(root, target, {
+    recursive: true,
+    force: true,
+    filter: source => !skipEntry(basename(source)),
+  });
+  return { base, root: target };
+}
+
+// 与 release 测试一致：只删除本次 mkdtemp 在临时根内创建的目录。
+async function dispose(folder: string): Promise<void> {
+  const base = await realpath(tmpdir());
+  const actual = await realpath(folder);
+  const inside = actual !== base &&
+    actual.startsWith(base.endsWith(sep) ? base : `${base}${sep}`);
+  if (!inside || !basename(actual).startsWith('aap-harness-')) {
+    throw new Error(`拒绝清理非本次临时目录：${actual}`);
+  }
+  await rm(actual, { recursive: true, force: true });
+}
+
+test('guardrail passes on the current repository', async () => {
+  const result = await runHarness(root);
+  assert.equal(result.code, 0, result.output);
+  assert.match(result.output, /工程 Harness 检查通过/);
+});
+
+test('guardrail rejects a third-party import injected into core', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    await writeFile(join(folder, 'packages', 'core', 'src', 'violation.ts'),
+      "import pg from 'pg';\nexport const client = pg;\n", 'utf8');
+    const result = await runHarness(folder);
+    assert.notEqual(result.code, 0, result.output);
+    assert.match(result.output, /packages\/core\/src\/violation\.ts/);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects a Skill whose frontmatter no longer names its directory', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const skill = join(folder, '.agents', 'skills', 'add-workflow', 'SKILL.md');
+    const source = await readFile(skill, 'utf8');
+    // 只改 name，保留其余正文，确认失败来自 frontmatter 校验而非链接或正文。
+    const broken = source.replace(/^name: .*$/m, 'name: wrong-skill');
+    assert.notEqual(broken, source);
+    await writeFile(skill, broken, 'utf8');
+    const result = await runHarness(folder);
+    assert.notEqual(result.code, 0, result.output);
+    assert.match(result.output, /name 必须等于目录名/);
+  } finally {
+    await dispose(base);
+  }
+});

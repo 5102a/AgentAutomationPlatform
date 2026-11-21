@@ -41,4 +41,4 @@
 失败、回滚或未验项目 · 后续是否涉及发布
 ```
 
-检查文档入口和库内链接可运行 `pythonw.exe scripts/windows.pyw docs-check`。
+检查文档入口和库内链接可运行 `pythonw.exe scripts/windows.pyw docs-check`。再运行 `pythonw.exe scripts/windows.pyw harness-check` 核对 Skills frontmatter、依赖红线与迁移登记；脚本见[工程护栏](../scripts/check-harness.mjs)，回归见[harness 测试](../tests/harness.test.ts)。

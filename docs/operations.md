@@ -56,9 +56,12 @@ const stream = aap.eventsUrl(id, task.cursor);
 pythonw.exe scripts/windows.pyw test
 pythonw.exe scripts/windows.pyw browser-test
 pythonw.exe scripts/windows.pyw docs-check
+pythonw.exe scripts/windows.pyw harness-check
 ```
 
 `test` 与 [package.json 的 test 清单](../package.json)一致。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+
+`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线，以及迁移序号和登记一致性。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
 ## 发布与回滚
 

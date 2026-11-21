@@ -1,0 +1,343 @@
+// 工程 Harness 静态护栏。只使用 node:* 标准库，零外部依赖，不执行任何项目代码。
+// 依次校验：文档入口与库内链接、Skills frontmatter、core 依赖红线、UIG 依赖红线、
+// 数据库迁移序号与登记一致性。全部通过时打印中文摘要并以 0 退出，否则列出违规项并以 1 退出。
+import { readFile, readdir, stat } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const DEFAULT_ROOT = fileURLToPath(new URL('../', import.meta.url));
+const REQUIRED_ENTRIES = ['AGENTS.md', 'CLAUDE.md', 'docs/README.md', 'docs/harness.md'];
+const RELATIVE_FROM_SOURCE = /^(?:node:|\.{1,2}\/)/;
+const FORBIDDEN_UIG_BARE = /^(?:pg|fastify)(?:\/|$)/;
+const SKIP_DIRECTORIES = new Set(['.git', '.local', 'node_modules', 'dist']);
+
+function parseRoot(argv) {
+  let root = DEFAULT_ROOT;
+  for (let index = 0; index < argv.length; index += 1) {
+    const arg = argv[index];
+    if (arg === '--root') {
+      const value = argv[index + 1];
+      if (!value) throw new Error('--root 需要目录参数');
+      root = value;
+      index += 1;
+    } else if (arg.startsWith('--root=')) {
+      const value = arg.slice('--root='.length);
+      if (!value) throw new Error('--root 需要目录参数');
+      root = value;
+    } else {
+      throw new Error(`未知参数：${arg}`);
+    }
+  }
+  return resolve(root);
+}
+
+async function exists(path) {
+  try {
+    await stat(path);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// 违规项统一用 / 分隔，跨平台可读且可被测试稳定匹配。
+function shownPath(root, path) {
+  return relative(root, path).split(sep).join('/');
+}
+
+// 环境文件（.env、.env.*）由运行环境拥有，可能不出现在受控副本中。它们仍要满足
+// 仓库相对路径与不越界的要求，但不强制在磁盘上存在。
+function environmentOwned(pathname) {
+  const name = pathname.split(/[\\/]/).pop() ?? '';
+  return name === '.env' || name.startsWith('.env.');
+}
+
+// 只读遍历，跳过构建产物与运行时目录，避免把机器状态当成仓库契约。
+async function walk(directory, accept, found = []) {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return found;
+  }
+  for (const entry of entries) {
+    if (SKIP_DIRECTORIES.has(entry.name)) continue;
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) await walk(path, accept, found);
+    else if (entry.isFile() && accept(entry.name)) found.push(path);
+  }
+  return found;
+}
+
+function prose(source) {
+  let fenced = false;
+  return source.split(/\r?\n/).flatMap((line, index) => {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      fenced = !fenced;
+      return [];
+    }
+    return fenced ? [] : [{ line, number: index + 1 }];
+  });
+}
+
+function headings(source) {
+  const seen = new Map();
+  return new Set(prose(source).flatMap(({ line }) => {
+    const heading = /^#{1,6}\s+(.+?)\s*$/.exec(line)?.[1];
+    if (!heading) return [];
+    const slug = heading.toLowerCase().replace(/[^\p{L}\p{M}\p{N} _-]/gu, '').replace(/\s/g, '-');
+    const previous = seen.get(slug) ?? 0;
+    seen.set(slug, previous + 1);
+    return [previous === 0 ? slug : `${slug}-${previous}`];
+  }));
+}
+
+// 只解析本仓库使用的简单 frontmatter：顶格键值行、可选引号与缩进续行，
+// 不引入 YAML 依赖。无法识别时返回 null，由调用方报告为违规。
+function frontmatter(source) {
+  const lines = source.split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') return null;
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end < 0) return null;
+  const fields = new Map();
+  let current = null;
+  for (const line of lines.slice(1, end)) {
+    if (!line.trim() || line.trimStart().startsWith('#')) continue;
+    if (/^\s/.test(line)) {
+      // 缩进续行并入上一个键；折叠/块标量只取正文，不解释 YAML 语义。
+      if (!current) return null;
+      const text = line.trim();
+      if (text !== '>' && text !== '|') {
+        const merged = fields.get(current);
+        fields.set(current, merged ? `${merged} ${text}` : text);
+      }
+      continue;
+    }
+    const match = /^([A-Za-z0-9_-]+):\s*(.*)$/.exec(line);
+    if (!match) return null;
+    current = match[1];
+    let value = match[2].trim();
+    if (/^(['"]).*\1$/.test(value)) value = value.slice(1, -1);
+    if (value === '>' || value === '|') value = '';
+    fields.set(current, value);
+  }
+  return fields;
+}
+
+// 静态 import / export from 以及副作用导入；动态 import 不在静态红线范围内。
+// tempered 片段遇到下一条 import/export 或语句分隔符 `;` 即停止，避免把函数体等
+// 无关文本里的 from 误判为导入，同时仍能匹配跨行书写的一条导入。
+function specifiers(source) {
+  const found = new Set();
+  for (const pattern of [
+    /\b(?:import|export)\b(?:(?!;|\b(?:import|export)\b)[^'"])*?\bfrom\s*(['"])([^'"\n]+)\1/g,
+    /\bimport\s*(['"])([^'"\n]+)\1/g,
+  ]) {
+    for (const match of source.matchAll(pattern)) found.add(match[2]);
+  }
+  return [...found];
+}
+
+async function checkRequired(root, report) {
+  let count = 0;
+  for (const name of REQUIRED_ENTRIES) {
+    if (await exists(join(root, name))) count += 1;
+    else report(`入口文件缺失：${name}`);
+  }
+  return count;
+}
+
+async function checkLinks(root, report) {
+  const files = [];
+  for (const name of ['README.md', 'AGENTS.md']) {
+    const path = join(root, name);
+    if (await exists(path)) files.push(path);
+  }
+  files.push(...await walk(join(root, 'docs'), name => name.endsWith('.md')));
+  files.push(...await walk(join(root, '.agents', 'skills'), name => name === 'SKILL.md'));
+  const source = new Map();
+  for (const file of files) source.set(file, await readFile(file, 'utf8'));
+  let links = 0;
+  for (const [file, body] of source) {
+    const shown = shownPath(root, file) || file;
+    for (const { line, number } of prose(body)) {
+      for (const match of line.matchAll(/\[[^\]\n]+\]\((<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\)/g)) {
+        const target = match[1].replace(/^<|>$/g, '');
+        if (/^(?:https?:\/\/|mailto:)/i.test(target)) continue;
+        try {
+          const [pathname, fragment] = target.split('#', 2).map(decodeURIComponent);
+          if (isAbsolute(pathname) || /^[a-z]:|^\\|^\/\//i.test(pathname)) {
+            throw new Error('必须使用仓库相对链接');
+          }
+          const destination = pathname ? resolve(dirname(file), pathname) : file;
+          const fromRoot = relative(root, destination);
+          if (fromRoot === '..' || fromRoot.startsWith('..' + sep) || isAbsolute(fromRoot)) {
+            throw new Error('链接超出仓库根目录');
+          }
+          if (!environmentOwned(pathname) && !await exists(destination)) {
+            throw new Error('目标不存在');
+          }
+          if (fragment && destination.endsWith('.md')) {
+            const markdown = source.get(destination) ?? await readFile(destination, 'utf8');
+            if (!headings(markdown).has(fragment)) throw new Error('Markdown 锚点不存在');
+          }
+          links += 1;
+        } catch (error) {
+          report(`${shown}:${number} 链接 ${target}（${error.message}）`);
+        }
+      }
+    }
+  }
+  return links;
+}
+
+async function checkSkills(root, report) {
+  const base = join(root, '.agents', 'skills');
+  let entries;
+  try {
+    entries = await readdir(base, { withFileTypes: true });
+  } catch {
+    report('.agents/skills 目录不存在');
+    return 0;
+  }
+  const names = entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+  if (!names.length) report('.agents/skills 下没有任何 Skill 目录');
+  let count = 0;
+  for (const name of names) {
+    const shown = `.agents/skills/${name}/SKILL.md`;
+    const source = await readFile(join(base, name, 'SKILL.md'), 'utf8').catch(() => null);
+    if (source === null) {
+      report(`${shown} 不存在`);
+      continue;
+    }
+    const fields = frontmatter(source);
+    if (!fields) {
+      report(`${shown} 缺少合法的 YAML frontmatter`);
+      continue;
+    }
+    if (fields.get('name') !== name) report(`${shown} 的 name 必须等于目录名 ${name}`);
+    const description = (fields.get('description') ?? '').trim();
+    if (description.length < 10) report(`${shown} 的 description 至少需要 10 个字符`);
+    count += 1;
+  }
+  return count;
+}
+
+async function checkCore(root, report) {
+  const manifest = await readFile(join(root, 'packages', 'core', 'package.json'), 'utf8').catch(() => null);
+  if (manifest === null) {
+    report('packages/core/package.json 不存在');
+  } else {
+    try {
+      const dependencies = JSON.parse(manifest).dependencies;
+      if (dependencies && Object.keys(dependencies).length) {
+        report('packages/core/package.json 不得声明第三方 dependencies');
+      }
+    } catch {
+      report('packages/core/package.json 不是合法 JSON');
+    }
+  }
+  const files = await walk(join(root, 'packages', 'core', 'src'), name => name.endsWith('.ts'));
+  for (const file of files) {
+    const shown = shownPath(root, file);
+    for (const specifier of specifiers(await readFile(file, 'utf8'))) {
+      if (RELATIVE_FROM_SOURCE.test(specifier)) continue;
+      report(`${shown} 静态导入 ${specifier}，core 只允许 node: 标准库或包内相对路径`);
+    }
+  }
+  return files.length;
+}
+
+async function checkUig(root, report) {
+  const serviceRoot = join(root, 'src');
+  const files = await walk(join(root, 'apps', 'uig', 'src'),
+    name => name.endsWith('.ts') || name.endsWith('.tsx'));
+  for (const file of files) {
+    const shown = shownPath(root, file);
+    for (const specifier of specifiers(await readFile(file, 'utf8'))) {
+      if (specifier.startsWith('node:')) continue;
+      if (specifier.startsWith('.') || isAbsolute(specifier)) {
+        const target = relative(serviceRoot, resolve(dirname(file), specifier));
+        if (target !== '..' && !target.startsWith('..' + sep) && !isAbsolute(target)) {
+          report(`${shown} 导入 ${specifier}，UIG 不得依赖服务端 src/ 源码`);
+        }
+        continue;
+      }
+      if (FORBIDDEN_UIG_BARE.test(specifier)) {
+        report(`${shown} 导入 ${specifier}，UIG 不得直接使用数据库或 HTTP 服务端依赖`);
+      } else if (specifier === 'src' || specifier.startsWith('src/')) {
+        report(`${shown} 导入 ${specifier}，UIG 不得依赖服务端 src/ 源码`);
+      }
+    }
+  }
+  return files.length;
+}
+
+async function checkMigrations(root, report) {
+  let entries;
+  try {
+    entries = await readdir(join(root, 'migrations'), { withFileTypes: true });
+  } catch {
+    report('migrations 目录不存在');
+    return 0;
+  }
+  const files = entries
+    .filter(entry => entry.isFile() && entry.name.endsWith('.sql'))
+    .map(entry => entry.name)
+    .sort();
+  if (!files.length) report('migrations 下没有任何 SQL 迁移');
+  let previous = 0;
+  for (const name of files) {
+    const prefix = /^(\d+)_[^/]*\.sql$/.exec(name)?.[1];
+    if (!prefix) {
+      report(`migrations/${name} 缺少数字序号前缀`);
+      continue;
+    }
+    const version = Number(prefix);
+    if (version <= previous) report(`migrations/${name} 的序号必须严格递增`);
+    previous = version;
+  }
+  const source = await readFile(join(root, 'src', 'postgres', 'migrate.ts'), 'utf8').catch(() => null);
+  if (source === null) {
+    report('src/postgres/migrate.ts 不存在，无法核对迁移登记');
+    return files.length;
+  }
+  const registered = new Set();
+  for (const match of source.matchAll(/['"]([^'"]+\.sql)['"]/g)) registered.add(match[1]);
+  for (const name of files) {
+    if (!registered.has(name)) report(`migrations/${name} 未在 src/postgres/migrate.ts 的 files 数组中登记`);
+  }
+  for (const name of registered) {
+    if (!files.includes(name)) report(`src/postgres/migrate.ts 登记的 ${name} 在 migrations/ 下不存在`);
+  }
+  return files.length;
+}
+
+async function main() {
+  const root = parseRoot(process.argv.slice(2));
+  const violations = [];
+  const report = message => violations.push(message);
+  const required = await checkRequired(root, report);
+  const links = await checkLinks(root, report);
+  const skills = await checkSkills(root, report);
+  const coreFiles = await checkCore(root, report);
+  const uigFiles = await checkUig(root, report);
+  const migrations = await checkMigrations(root, report);
+  if (violations.length) {
+    console.error(`工程 Harness 检查失败：${violations.length} 项违规。`);
+    for (const item of violations) console.error(`- ${item}`);
+    process.exitCode = 1;
+    return;
+  }
+  console.log(
+    `工程 Harness 检查通过：入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
+    + `core 源文件 ${coreFiles} 个、UIG 源文件 ${uigFiles} 个、迁移 ${migrations} 份。`,
+  );
+}
+
+try {
+  await main();
+} catch (error) {
+  console.error(`工程 Harness 检查中断：${error.message}`);
+  process.exitCode = 1;
+}
