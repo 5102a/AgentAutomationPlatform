@@ -170,7 +170,7 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       throw new TaskMissing('产物文件已不可用。');
     }
     const type = file.extension === 'json' ? 'application/json; charset=utf-8' : 'video/mp4';
-    return reply.header('cache-control', 'no-store').type(type).sendFile(file.name, options.artifactDir);
+    return reply.header('cache-control', 'no-store').type(type).sendFile(file.name, options.artifactDir, { cacheControl: false });
   });
 
   app.get<{ Params: { id: string }; Querystring: { after?: string } }>(`${prefix}/tasks/:id/events`, {
