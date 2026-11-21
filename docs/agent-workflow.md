@@ -1,6 +1,8 @@
 # Agent 工作方法与信息维护
 
-[知识库入口](README.md) · [现行架构](architecture.md) · [操作手册](operations.md)
+[知识库入口](README.md) · [工程 Harness 与上下文地图](harness.md) · [现行架构](architecture.md) · [操作手册](operations.md)
+
+先按[工程 Harness 与上下文地图](harness.md)的任务类型读取顺序定位入口，再回到本页核对改动位置与沉淀方式。
 
 ## 接手一项任务
 

@@ -1,11 +1,14 @@
 # AAP 项目知识库
 
-[项目首页](../README.md) · [Agent 开发入口](../AGENTS.md)
+[项目首页](../README.md) · [Agent 开发入口](../AGENTS.md) · [工程 Harness 与上下文地图](harness.md)
 
 这里保存 AAP 的原始设计、现行契约、操作方法和验收证据。新 Agent 只需检出仓库即可理解项目。使用模型、数据库或 ACP 能力时，再按运行手册连接相应环境。
 
+先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。
+
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
+| 按任务类型定位入口与边界 | [工程 Harness 与上下文地图](harness.md) | [Agent 工作方法](agent-workflow.md)、[现行架构](architecture.md) |
 | 理解系统和边界 | [现行架构](architecture.md) | [最初的方案](history/original-plan.md)、[路线与差距](roadmap.md) |
 | 派单、接入 SDK、运行或恢复 | [操作手册](operations.md) | [SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |

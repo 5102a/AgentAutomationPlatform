@@ -1,6 +1,6 @@
 # 现行架构
 
-[知识库入口](README.md) · [原始 v2 方案](history/original-plan.md) · [路线与差距](roadmap.md)
+[知识库入口](README.md) · [工程 Harness 与上下文地图](harness.md) · [原始 v2 方案](history/original-plan.md) · [路线与差距](roadmap.md)
 
 AAP 是通用任务自动化平台。工作台提供派单、查看、预览和验收，SDK 提供程序入口。可以接入不同领域的执行能力，每个任务都用任务 ID、版本和事件游标关联实际产物。RSI 根据真实 Trace 生成受限的代码改进，通过独立评测后登记候选。
 
