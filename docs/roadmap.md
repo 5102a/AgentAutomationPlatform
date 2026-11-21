@@ -1,6 +1,6 @@
 # 历史路线与当前差距
 
-[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [发布验收证据](history/releases.md)
+[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [发布验收证据](history/releases.md)
 
 ## 最初的方向
 
@@ -42,6 +42,6 @@
   - **板块 ④ UIG 独立发版 + Iter 1**：独立不可变通道（打包前强制 `HEAD === sha` + 干净树）已激活；Iter 1 加固版经跨家族 Mode B 物理盲审（`blocked: false, findings: []`）并在真实浏览器闭环实测产出 `uigBaseline`（`approvalDecisionMs: 874`、`reviewDecisionMs: 1199`、`totalDecisionMs: 2073`、`pageErrors: []`）。
   - **板块 ⑤ `epoch-002` 纪元轮换**：52 题参数变体题库（`manifestSha256: 8f711003…89a8`）健康探针全绿并落库；`epoch-001` `2/20` 未封存、`epoch-002` `0/20`，`anchor_comparison` 幂等复核一致。**观测来源如实标注为确定性参考解对照**（`deterministic-reference-solution-control`），只证明题库判别力与配对落库链路，不代表 Task-Agent 实际运行表现。
   - **门禁**：30 份回归 `218/218` 通过、`docs-check` / `harness-check` 全绿、隔离 `browser-test` 通过；双通道不可变发行上线，线上 `GET /api/v1/version` 与 `GET /api/v1/health` 精确返回 v11 SHA。
-- **M3（v12 · 规划待推进）**：业务 Task-Agent Harness 双子轨并行进化、低风险可逆任务分级自动放行、全链路统一 Trace 钻取视图与目标中态总验收（Mid-State GA）。大纲见[M2 详细设计第五节](m2-plan.md#五m3v12细化大纲)。
+- **M3（v12 · 规划待推进）**：主题是目标中态总验收（Mid-State GA）+ **M4 自举前置能力**——研发任务可由 AAP 自身跑端到端交付，外部总控只做高层拆解、全局统筹与异常 Backup。五大板块为①自主研发与交叉评审闭环（`agent.code-worktree.v1` / `agent.code-review.v1` / 放开 `agent.lead-orchestrate.v1` 子工作流白名单）、②低风险可逆任务分级自动放行（`013_auto_release_policies.sql`，不可逆外部副作用永久豁免）、③全链路统一 Trace 钻取、④业务 Task-Agent Harness 子轨上线、⑤自举试跑与并发恢复压测加 v12 双通道上线。文件互斥波次、验收门禁与 M4 自举边界见[M3（v12）详细设计](m3-plan.md)。
 
 按可验证的目标推进。可复用同一任务内核、持久化契约及追踪，再为新能力补齐独立验收样本。
