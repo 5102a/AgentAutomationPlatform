@@ -9,7 +9,7 @@
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
 | 按任务类型定位入口与边界 | [工程 Harness 与上下文地图](harness.md) | [Agent 工作方法](agent-workflow.md)、[现行架构](architecture.md) |
-| 理解系统和边界 | [现行架构](architecture.md) | [最初的方案](history/original-plan.md)、[路线与差距](roadmap.md) |
+| 理解系统和边界 | [现行架构](architecture.md) | [最初的方案](history/original-plan.md)、[路线与差距](roadmap.md)、[目标中态规划](midstate-plan.md) |
 | 派单、接入 SDK、运行或恢复 | [操作手册](operations.md) | [SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
