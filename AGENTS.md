@@ -16,6 +16,17 @@
 - `apps/uig` 只依赖 SDK。保持派单、查看、预览、验收四个入口。
 - 新执行器实现 `ExecutionBackend`，在服务入口配置。Herdr 协议、管道和子进程细节留在 `src/execution`。执行输出通过 Worker 提交，由任务版本和租约决定能否采纳。
 
+## 仓库级 Skills 索引
+
+高频工程作业已固化为可被 AI 直接加载的 Skill。进入对应任务前先读该 Skill，再按其中点名的源码入口动手。
+
+| 作业 | Skill | 适用场景 |
+| --- | --- | --- |
+| 新增工作流 | [add-workflow](.agents/skills/add-workflow/SKILL.md) | 注册工作流、输入 Schema、步骤能力与产物验收 |
+| 新增 RSI 选题 | [add-rsi-topic](.agents/skills/add-rsi-topic/SKILL.md) | 真实 Trace 取证、允许路径、可信评测配方与晋级 |
+| 发版与回滚 | [release-and-rollback](.agents/skills/release-and-rollback/SKILL.md) | 打包、校验、停机、激活、回滚与版本核对 |
+| 数据库迁移 | [db-migration](.agents/skills/db-migration/SKILL.md) | 只追加迁移、版本登记、摘要冲突与数据兼容 |
+
 ## 验证与迭代
 
 - Windows 后台命令用 `pythonw.exe scripts/windows.pyw` 或经验证的等效隐藏入口。检查整条子进程链。Node 设 `windowsHide: true`，原生命令用绝对程序路径及参数列表，保留 `PATHEXT`、`ComSpec` 和 System32。禁止弹出后台控制台及改变用户终端配置。

@@ -76,3 +76,21 @@ pnpm check:docs                                # node scripts/check-docs.mjs
 - 文档校验脚本见[check-docs](../scripts/check-docs.mjs)；RSI 独立评测由监督进程运行[评测脚本](../scripts/rsi-eval.mjs)，开发 Agent 只提交候选、不自行执行或提交。
 - 发布只从已验收候选打包：[操作手册](operations.md)记录停机、激活、启动与回滚顺序，证据追加到[发布历史](history/releases.md)。
 - 范围外的既有契约保持不动：任务版本、租约、幂等键、产物 SHA 验收与 ACP 权威边界以[现行架构](architecture.md)和[决策记录](decisions.md)为准。
+
+## 六、仓库级 Skills 索引
+
+高频工程作业已固化为可被 AI 直接加载的 Skill。第一层与本页第二节确认「做什么、边界在哪」，第三层展开具体源码前，先读对应 Skill 的触发条件、权威入口、操作规范、验证命令与红线。
+
+| 作业 | Skill | 触发条件 | 主要权威入口 |
+| --- | --- | --- | --- |
+| 新增工作流 | [add-workflow](../.agents/skills/add-workflow/SKILL.md) | 新领域交付、新步骤链或新执行能力要出现在工作流发现中 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts)、[JSONL 工作流](../src/local/workflow.ts) |
+| 新增 RSI 选题 | [add-rsi-topic](../.agents/skills/add-rsi-topic/SKILL.md) | 从一条真实 Trace 登记选题、调整受控范围或评测配方 | [选题目录](../src/rsi/plan.ts)、[选题器](../src/rsi/continuous.ts)、[可信评测](../src/rsi/review.ts) |
+| 发版与回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md) | 已验收候选要打包上线，或需要核对、回滚活动发行 | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw)、[操作手册](operations.md) |
+| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/008_goal_specs.sql)、[任务仓储](../src/postgres/tasks.ts) |
+
+使用约定：
+
+- 每个 Skill 与本页第一节的任务路线一一对应；先按任务类型读本页，再进入 Skill 看分步规范。
+- Skill 的权威入口一律使用仓库相对链接，只用 Read/Edit/Write/Glob/Grep 即可从入口定位调用方。
+- Skill 中的验证命令仍以本页第五节的入口为准，不得用其它命令替代。
+- 白名单、禁止事项与边界红线优先于本页正文；两者冲突时按更严格的一侧执行。

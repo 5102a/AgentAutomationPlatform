@@ -13,6 +13,7 @@
 | 派单、接入 SDK、运行或恢复 | [操作手册](operations.md) | [SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
+| 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 
 ## 从理解到使用，再到迭代
 
