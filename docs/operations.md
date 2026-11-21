@@ -50,6 +50,14 @@ const stream = aap.eventsUrl(id, task.cursor);
 - 对在途任务先看工单、T3 会话或运行 ID 与数据库账本。已进入 `dispatching` 或结果未知时先查原请求。确认同一执行回执后恢复，不补发一条新的请求来替换未知结果。
 - `approved` 对应独立验收通过。部署从已验收的候选另行走发行流程。
 
+### 盲测基准与统计门禁运维
+
+v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：[基准类型](../src/rsi/bench-types.ts)、[盲测沙箱](../src/rsi/bench-sandbox.ts)、[盲测调度](../src/rsi/bench-runner.ts)与[统计门禁](../src/rsi/stats-gate.ts)，对应回归测试为[盲测沙箱测试](../tests/rsi-bench.test.ts)与[统计门禁测试](../tests/rsi-stats-gate.test.ts)（均已登记在 `package.json` 的 `test` 清单末尾）。
+
+- **仓库外四层题库与完整性校验**：盲测题库放在仓库外，按 Dev（`dev`）、LLM Frozen Anchor（`anchor`）、Epochal Holdout（`holdout`）与 External OOD（`ood`）四层管理。`manifest.json` 必须逐文件登记除清单外全部题库文件的 SHA-256；所有题目快照目录必须彻底去除 `.git`（文件与目录）以防泄漏未来修复历史，断言脚本与参考解不得位于快照目录内。每次运行套件前 `verifyBenchManifest` 会重新校验清单与摘要；依赖升级或定期巡检时运行 `runBaselineHealthProbe`，核对 AAP 仓内 `pnpm-lock.yaml`（LF 归一化）的 `lockSha256` 漂移，并验证带参考解的题目满足「未打补丁不通过、打参考解后通过」。
+- **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数固定 `pgConcurrency=1`（保护便携 PG 的 `max_connections=24`）、`nonPgConcurrency=2~3`（上限 3，受上游 LLM RPM 约束）。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
+- **统计门禁与无偏基线更新**：Dev 入闸要求 0 回归且净修好 ≥ 1 题或有效成本降幅 ≥ 15%；晋级门禁按 `taskId` 聚类聚合后执行确定性配对 Bootstrap 与 Ladder 自适应阈值，按三维成本执行离散 `1.0x/1.5x` 保守 Compute-Matching（`within_1x` 需质量显著增益或非劣下成本降 ≥ 15% 且 P50 墙钟不劣化；`between_1x_1_5x` 须显著击败 `1.5x` 基线；超过 `1.5x` 直接拒收）与相对 `Baseline_0` 的 `2.0x` 绝对包络（防跨代 Compute Creep），并同步校验 Anchor 稳定（$N \ge 10$）与 External OOD 非劣（$N \ge 16$）。候选晋级后必须用 `extractUnbiasedBaseline` 仅提取独立 `runIndex` 2..4 更新基线缓存，避免 $k=1$ 早停偏置；`computeManifestCalibration` 仅作事后诊断不拦截。详细契约见[工程 Harness v7 章节](harness.md#八v7-盲测沙箱与统计门禁)。
+
 ## 验证
 
 ```text

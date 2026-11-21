@@ -38,6 +38,7 @@ flowchart LR
 | RSI | Trace 选题、隔离执行、独立评测、对账和自动验收。[选题](../src/rsi/continuous.ts) · [运行器](../src/rsi/runner.ts) · [评测](../src/rsi/review.ts) · [T3](../src/rsi/executor.ts) |
 | RSI 策略与沙箱 | 角色模型策略、双作用域可变层与不可自改 TCB 清单。[策略红线](../src/rsi/policy.ts) · [本地 LLM Proxy](../src/rsi/llm-proxy.ts) · [闭卷 Prompt 与只读 Harness 根](../src/rsi/runner.ts) |
 | RSI 试验与归档 | 双模式试验、逐题评测与纪元预算仓储；Dev 与 Held-out/OOD 的物理分舱与单向信息流。[试验仓储](../src/rsi/experiments.ts) · [归档守卫](../src/rsi/archive.ts) · [试验迁移](../migrations/009_rsi_experiments.sql) |
+| RSI 盲测与统计门禁 | 仓库外四层盲测契约、SHA-256 锁与去 `.git` 沙箱、宿主机独占回执、分车道调度与统计门禁。[基准类型](../src/rsi/bench-types.ts) · [盲测沙箱](../src/rsi/bench-sandbox.ts) · [盲测调度](../src/rsi/bench-runner.ts) · [统计门禁](../src/rsi/stats-gate.ts) |
 | 发行 | 版本打包、校验、指针切换与回滚。[发行脚本](../scripts/aap-release.mjs) · [Windows 启动器](../scripts/windows.pyw) |
 
 共享事实进入 PostgreSQL。产物字节独立保存，按哈希验收。Agent 私有草稿留在执行会话，跨 Agent 交接把结果和版本写进任务记录。项目知识、静态规则和验收摘要进 Git。
@@ -69,4 +70,15 @@ v6 把 RSI 的运行约束拆成四个可独立核对的模块，它们都留在
 - [归档守卫](../src/rsi/archive.ts)：Dev 归档对 Digester 与 Proposer 可读；Held-out 与 OOD 明细只进 `_restricted/<partition>/`，对外只有固定字段的低比特聚合判决 `summaries/<partition>/`，任何明细键在写入前即被拒绝。
 
 [运行器](../src/rsi/runner.ts)在 v6 中另有两项纯函数入口：`runtimeHarnessRoot` 在发行模式下把 Harness 根解析到只读的 `AAP_RELEASE_ROOT`，`buildBlindPrompt` 为下一代 Track B 生成不含任何评测断言与盲测题面的闭卷 Prompt，并要求候选先提交 Change Manifest 预注册目标根因与预期影响域。详见[工程 Harness 的 v6 能力](harness.md#七v6-安全与运行能力)。
+
+## RSI 盲测沙箱与统计门禁
+
+v7 在 v6 的策略与试验仓储之上新增仓库外四层盲测沙箱、分车道异步调度与统计学晋级门禁，四个模块全部留在服务端 `src/rsi/`：
+
+- [基准类型](../src/rsi/bench-types.ts)：强类型定义四层盲测套件（Dev / LLM Frozen Anchor / Epochal Holdout / External OOD）、`1.0x/1.5x` 计算档位、`pg`/`non-pg` 资源车道、`BenchManifest` 与宿主机独占回执 `HostExclusiveVerdict`。
+- [盲测沙箱](../src/rsi/bench-sandbox.ts)：`verifyBenchManifest` 对仓库外题库执行全量文件 SHA-256 校验与去 `.git` 历史检查（拒绝未登记文件、符号链接及混入快照的断言脚本/参考解）；`prepareTaskSandbox` 按 `domain` 与 `scopeLayer` 挂载双作用域 Overlay（`external-ood` 题目只挂 `harness/general`，绝不挂载 `harness/repo-aap` 与 `.agents/skills`）；`evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占回执并刻意丢弃 `stdout`/`stderr` 防伪造，缺回执或异常一律 fail-closed；`runBaselineHealthProbe` 核对 `pnpm-lock.yaml` 的 `lockSha256` 锁漂移与参考解红绿翻转。
+- [盲测调度](../src/rsi/bench-runner.ts)：`createConcurrencyGate` 按 `pg`（固定 `pgConcurrency=1`，保护便携 PG `max_connections=24`）与 `non-pg`（建议 `nonPgConcurrency=2~3`，上限 3，受上游 LLM RPM 约束）双车道独立限流；每题独立分配一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，执行完毕立即 `close()` 冻结权威遥测后再进入宿主机打分；支持基于[试验仓储](../src/rsi/experiments.ts)持久化记录断点续跑与 `AbortSignal` 优雅收尾。
+- [统计门禁](../src/rsi/stats-gate.ts)：零第三方依赖的确定性门禁引擎。`aggregateByTask` 按 `taskId` 聚合防伪重复，配合固定种子 `pairedClusterBootstrap` 与随 $M \cdot T$ 收紧的 `ladderThreshold` 评估 Holdout、Anchor 与 External OOD；三维成本采用离散 `1.0x/1.5x` 保守 Compute-Matching（超越 `1.0x` 必须显著击败 `1.5x` 基线，超过 `1.5x` 直接拒收），叠加相对创世基线 `Baseline_0` 的 `2.0x` 绝对包络防跨代 Compute Creep；另提供 Tier 1 Dev 零回归入闸、`extractUnbiasedBaseline`（仅取独立 `runIndex` 2..4 更新基线缓存）与仅作诊断的 `computeManifestCalibration`。
+
+详细约束见[工程 Harness 的 v7 能力](harness.md#八v7-盲测沙箱与统计门禁)，日常巡检与恢复步骤见[操作手册](operations.md#盲测基准与统计门禁运维)。
 

@@ -151,3 +151,52 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - v1 发行始终按自己的根集合校验，因此历史 v1 发行可以在 v2 之后继续 `verify`、`activate` 与 `rollback`。回滚只移动本机活动指针，不改写任何发行目录。
 - 类型声明见[发行类型](../scripts/aap-release.d.mts)；操作顺序见[操作手册](operations.md#发布与回滚)。
 
+## 八、v7 盲测沙箱与统计门禁
+
+本节记录 v7 合流的仓库外四层盲测沙箱与统计学门禁能力，所有入口均在服务端 `src/rsi/` 下，不进入公共包，也不被 UIG 直接引用。运维与排障步骤见[操作手册](operations.md#盲测基准与统计门禁运维)，系统归属见[现行架构](architecture.md#rsi-盲测沙箱与统计门禁)。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| 盲测契约 | 四层题库套件、资源车道、指标与宿主机独占回执类型 | [基准类型](../src/rsi/bench-types.ts) | [盲测沙箱测试](../tests/rsi-bench.test.ts) |
+| 盲测沙箱 | 清单 SHA-256 校验、去 `.git` 检查、双作用域 Overlay 挂载、宿主机独占打分与基线健康探针 | [盲测沙箱](../src/rsi/bench-sandbox.ts) | [盲测沙箱测试](../tests/rsi-bench.test.ts) |
+| 盲测调度 | 分车道信号量并发控制、一次性 Proxy 遥测冻结、断点续跑与中止收尾 | [盲测调度](../src/rsi/bench-runner.ts) | [盲测沙箱测试](../tests/rsi-bench.test.ts) |
+| 统计门禁 | 题目级聚类 Bootstrap、Ladder 自适应阈值、三维离散 Compute-Matching 与基线无偏更新 | [统计门禁](../src/rsi/stats-gate.ts) | [统计门禁测试](../tests/rsi-stats-gate.test.ts) |
+
+### 仓库外四层盲测与完整性锁
+
+仓库外题库划分为四层套件（`BenchSuite`）：
+
+- **Dev（`dev`）**：供 Digester 与 Proposer 可见的开发集，用于 Tier 1 快速入闸（0 回归，且净修好 ≥ 1 题或有效成本降幅 ≥ 15%）。
+- **LLM Frozen Anchor（`anchor`）**：换代与核心能力稳定锚定集（最小样本 $N \ge 10$，`runIndex` 1..3），基线 3/3 稳定通过的题在候选 $k=3$ 中通过次数不得跌至 $\le 1$，且 95% CI 上界 $\ge 0$ 或均值降幅 $\le 5\%$。
+- **Epochal Holdout（`holdout`）**：纪元盲测集（最小样本 $N \ge 20$，`runIndex` 1..3 参与门禁，`runIndex` 2..4 用于无偏基线缓存更新），明细仅留宿主机，对外只输出低比特聚合判决。
+- **External OOD（`ood`）**：外部独立微仓盲测集（最小样本 $N \ge 16$），要求单侧 90% 置信下界 $\ge -0.05$ 且无显著回归（$p < 0.10$）。
+
+完整性与防泄漏要求由[盲测沙箱](../src/rsi/bench-sandbox.ts)强制执行：
+
+- **SHA-256 锁**：`verifyBenchManifest` 校验 `manifest.json` 中除自身外全部题库文件的 64 位小写 SHA-256，拒绝未登记文件、越界路径与符号链接，并返回清单规范化 JSON 的 SHA-256。
+- **去 `.git` 历史**：题目快照目录严禁包含任何 `.git` 文件或目录（大小写不敏感），防止沙箱通过 `git log` 等方式读取未来修复历史；物化沙箱时同样跳过 `.git` 并排除断言脚本与参考解。
+- **双作用域 Overlay 挂载**：`prepareTaskSandbox` 始终挂载存在的 `harness/general`；仅当 `domain === 'aap-internal'` 且 `scopeLayer === 'repo-aap'` 时挂载 `harness/repo-aap` 与 `.agents/skills`；`external-ood` 题目绝不挂载后两者，防止污染外部微仓。
+- **基线健康探针**：`runBaselineHealthProbe` 核对 AAP 仓内题目登记的 `lockSha256`（LF 归一化后的 `pnpm-lock.yaml` SHA-256）以发现锁漂移，并对带参考解的题目验证「未打补丁不通过、打参考解后通过」。
+
+### 宿主机独占回执与分车道并发保护
+
+- **宿主机独占回执防 stdout 伪造**：断言脚本留在宿主机题库目录、严禁拷入沙箱。`evaluateTaskIsolated` 在与沙箱路径完全隔离的宿主机临时目录创建 `verdict.json`，以最小安全系统环境（`safeSystemEnv`）和 `windowsHide: true` 运行断言脚本并刻意丢弃 `stdout`/`stderr`，只采信该独占回执文件且校验 `taskId` 与布尔 `passed`。无回执、格式不符、异常退出或超时一律 fail-closed（`passed = false`）。
+- **单题一次性 Proxy 与遥测冻结**：[盲测调度](../src/rsi/bench-runner.ts)为每题签发独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束即 `close()` 冻结权威 token 与 `effectiveCost` 遥测，随后的宿主机打分阶段不再有任何模型出口；遥测缺失或非法时标记 `failClosed`，上层统计门禁一律拒收。
+- **分车道并发保护**：`createConcurrencyGate` 为 `pg` 与 `non-pg` 建立两条独立 FIFO 信号量车道，互不占用名额。`pgConcurrency` 强制为 `1`（`MAX_PG_CONCURRENCY = 1`），保护便携 PostgreSQL 的 `max_connections = 24`；`nonPgConcurrency` 建议 `2~3`（校验范围 `1..3`，受上游 LLM RPM 约束）。
+- **断点续跑与中止收尾**：接入 `BenchRunStore` 时自动复用已持久化的 `completed` 题目；收到 `AbortSignal` 后停止派发新题，在途题目在 `abortGraceMs`（默认 5000ms，短于 `windows.pyw` 停机窗口）内收尾。
+
+### 题目级聚类统计与保守 Compute-Matching 门禁
+
+[统计门禁](../src/rsi/stats-gate.ts)纯 TypeScript 实现、零第三方依赖、完全确定性，输出布尔 `checks` 与完整数值 `metrics`（任何缺失、非有限或遥测无效输入均 fail-closed）：
+
+- **题目级聚类 Bootstrap**：`aggregateByTask` 按 `taskId` 聚合多次运行并拒绝重复 `(taskId, runIndex)` 伪重复观测，保证自由度严格等于题目数 $N$ 而非 $N \times k$。`pairedClusterBootstrap` 使用固定种子 `mulberry32`（默认 4000 次重采样）计算配对差值的 95% 双侧置信区间、单侧 90% 下界与符号翻转置换检验单侧 $p$ 值。
+- **Ladder 自适应阈值**：`ladderThreshold` 按 $\tau = c \cdot \sqrt{\ln(\max(2, M \cdot T)) / N}$（默认 $c = 0.08$）随分支数 $M$ 与纪元查询次数 $T$ 单调收紧，抑制多次探索导致的过拟合。
+- **离散 `1.0x/1.5x` 保守 Compute-Matching**：按三维成本（均值 `effectiveCost`、均值 `steps`、P50/P95 `wallMs`，默认墙钟容差 10%）分档判定：
+  - **`within_1x`（三维相对 `1.0x` 基线均 $\le 1.0\times$）**：相对 `1.0x` 取得严格增益（95% CI 下界 $> 0$ 且均值 $\ge \tau$）判 `pareto_quality_gain`；或满足质量非劣（单侧 90% 下界 $\ge -0.02$）、有效成本降幅 $\ge 15\%$ 且 P50 墙钟不劣化判 `pareto_cost_reduction`。
+  - **`between_1x_1_5x`（任一维度超过 `1.0x` 且全部 $\le 1.5\times$）**：必须相对 `1.5x` 基线取得严格增益才判 `beat_1_5x_matched_compute`，否则判 `rejected_as_test_time_scaling`。
+  - **`over_1_5x`（任一维度 $> 1.5\times$ 或无效）**：直接判 `rejected_over_1_5x`。
+- **`2.0x Baseline_0` 绝对包络**：候选相对创世基线 `Baseline_0` 的平均 `effectiveCost` 与 P95 墙钟（含容差）均不得超过 `2.0x`，否则判 `rejected_compute_creep`，防止多代叠加造成 Compute Creep。
+- **无偏基线更新与诊断校准**：`extractUnbiasedBaseline` 仅提取独立于 $k=1$ 早停轮的 `runIndex` 2、3、4 更新 `rsi_baseline_cache`（缺任意一轮即拒绝）；`computeManifestCalibration` 对照预测与实测 Fix/Regression 输出诊断混淆矩阵（`diagnosticOnly: true`），不作拦截门禁。
+
