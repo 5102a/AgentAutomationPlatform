@@ -80,6 +80,12 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 
 ### Wave 2（两路，依赖 Wave 1 接口）
 
+Wave 1 交付后，Wave 2 只需按以下接口对接，不再改 Wave 1 的模块内部：
+
+- `router.ts`：`routePlan(input)` 返回 `RoutingDecision`（含 `profile`、`rule`、`rejected`、`decisionDigest`），`selectReplacement(previous, failure)` 至多替换一次。编排层在 `decompose` 阶段调用一次并把决策写入共享上下文 `routing_decision`。
+- `rerun.ts`：`PgRerun.planDownstream(taskId, fromVersion)` 与 `recomputeDownstream(...)` 返回 `{ planned, rerun, skipped }`；`acquireResource` / `releaseResource` / `withResource` 以 `(resourceKey, owner)` 为粒度。
+- `authority-adapters.ts`：`createGitAuthorityAdapter(options)` 与 `createWebhookAuthorityAdapter(options)` 都实现既有 `ExternalActionAdapter`，可直接传给 `createGuardedExternalExecutor`。
+
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
 | `v11d-orchestration-api` | ①+② | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`tests/orchestration-v11.test.ts` | 编排工作流接入路由选型与重跑/锁；新增 `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、路由决策回读端点；SDK 同步；端到端覆盖「上游重交 → 只重跑受影响下游」 |
