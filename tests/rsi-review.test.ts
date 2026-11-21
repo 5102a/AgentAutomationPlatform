@@ -15,7 +15,7 @@ import {
   reviewEvidenceOf, reviewRecipes, runTrustedReview, stageWorkOrder, verifyReview,
   verifyReviewEvidence, workOrderKey, type ReviewReceipt, type TrustedEvaluator,
 } from '../src/rsi/review.ts';
-import { heartbeatStage, previewCacheStage, stages } from '../src/rsi/plan.ts';
+import { heartbeatStage, previewCacheStage, stages, continuousTopics, harnessContextStage, harnessGuardrailsStage, harnessSkillsStage, isPatchStage, isScopedStage, isPathAllowed, scopedTopic } from '../src/rsi/plan.ts';
 import { continuousWorkOrders, loadImprovementGoal, readContinuousRsi, selectImprovementTrace } from '../src/rsi/continuous.ts';
 import { PgTasks } from '../src/postgres/tasks.ts';
 import { createApi } from '../src/server/http.ts';
@@ -35,6 +35,113 @@ const stage = '07-aap-phase-05';
 const base = 'a'.repeat(40);
 const candidate = 'b'.repeat(40);
 const workOrder = workOrderKey(stage, trace);
+
+test('工程 Harness 持续选题已登记，受控范围与补丁阶段互斥', () => {
+  const scoped = [harnessContextStage, harnessSkillsStage, harnessGuardrailsStage] as const;
+  for (const scopedStage of scoped) {
+    assert.ok(continuousTopics.some(topic => topic.id === scopedStage), scopedStage);
+    assert.equal(isScopedStage(scopedStage), true);
+    assert.equal(isPatchStage(scopedStage), false);
+    assert.equal(scopedTopic(scopedStage).brief.includes('白名单'), true);
+  }
+  // The two existing patch topics stay patches and are never scoped.
+  for (const patchStage of [heartbeatStage, previewCacheStage]) {
+    assert.equal(isPatchStage(patchStage), true, patchStage);
+    assert.equal(isScopedStage(patchStage), false, patchStage);
+  }
+  assert.equal(isPatchStage('01-cursor-query'), true);
+  assert.equal(isPatchStage('02-drain-backlog'), true);
+  assert.equal(isScopedStage('01-cursor-query'), false);
+  assert.equal(isScopedStage('unknown-stage'), false);
+  assert.equal(isPatchStage(harnessContextStage), false);
+});
+
+test('受控白名单只接受规范化仓库相对路径', () => {
+  const scopedStage = harnessSkillsStage;
+  // Exact file and directory prefix are allowed.
+  assert.equal(isPathAllowed(scopedStage, 'AGENTS.md'), true);
+  assert.equal(isPathAllowed(scopedStage, 'docs/README.md'), true);
+  assert.equal(isPathAllowed(scopedStage, '.agents/skills/add-workflow/SKILL.md'), true);
+  assert.equal(isPathAllowed(scopedStage, '.agents/skills/deep/nested/SKILL.md'), true);
+  // Out-of-scope, escaping and non-normalized paths are rejected.
+  for (const path of [
+    '', 'src/rsi/runner.ts', '.agents/skills/', 'docs/harness.md/../AGENTS.md',
+    './AGENTS.md', 'AGENTS.md/./x', '/etc/passwd', 'C:/Windows/win.ini',
+    'C:\\Windows\\win.ini', 'docs\\README.md', '../AGENTS.md', '.claude/settings.local.json',
+    '.claude/hooks/payload.sh',
+  ]) {
+    assert.equal(isPathAllowed(scopedStage, path), false, path);
+  }
+  // A patch stage has no scoped allowlist at all.
+  assert.equal(isPathAllowed(heartbeatStage, 'AGENTS.md'), false);
+  assert.equal(isPathAllowed('01-cursor-query', 'docs/README.md'), false);
+});
+
+test('新 Harness 配方已登记且要求真实基线改进', () => {
+  const cases = [
+    { stage: harnessContextStage, id: 'harness-context-v1', improvements: ['harnessDocPresent', 'contextNavigationLinked', 'moduleBoundariesCovered'] },
+    { stage: harnessSkillsStage, id: 'harness-skills-v1', improvements: ['skillsFrontmatterValid', 'coreSkillsComplete', 'skillsIndexed'] },
+    { stage: harnessGuardrailsStage, id: 'harness-guardrails-v1', improvements: ['guardrailRunsClean', 'guardrailCatchesViolations', 'launcherAndPkgWired', 'harnessTestPasses'] },
+  ];
+  for (const item of cases) {
+    const recipe = recipeForStage(item.stage, 'rsi-eval');
+    assert.equal(recipe?.id, item.id);
+    assert.deepEqual(recipe?.improvements, item.improvements);
+    const checks = Object.fromEntries(recipe!.checks.map(check => [check, true]));
+    const binding = { stage: item.stage, workOrder: item.stage, baseSha: base, candidateSha: candidate,
+      recipeId: recipe!.id, evaluator: 'rsi-eval' as const };
+    const receiptOf = (baselineChecks?: Record<string, boolean>): ReviewReceipt => ({
+      ...binding, checks, at: new Date().toISOString(),
+      ...(baselineChecks ? { baselineChecks } : {}),
+    });
+    const expectedReview = { ...binding };
+    // No baseline receipt at all: the candidate cannot claim an improvement.
+    assert.match(verifyReview(receiptOf(), expectedReview) ?? '', /基线评测回执/);
+    // A baseline that already passed every improvement check proves no delta.
+    assert.match(verifyReview(receiptOf(checks), expectedReview) ?? '', /未证明比基线有改进/);
+    const [first] = item.improvements;
+    // A baseline where one improvement check failed proves the delta; a passing
+    // candidate then clears the whole receipt.
+    const improving = { ...checks, [first]: false };
+    assert.equal(verifyReview(receiptOf(improving), expectedReview), null,
+      '基线对照确有改进时通过');
+    // Every non-improvement check must already pass in the baseline, otherwise the
+    // replay cannot establish a trustworthy control.
+    const control = recipe!.checks.find(check => !item.improvements.includes(check))!;
+    assert.match(verifyReview(receiptOf({ ...improving, [control]: false }), expectedReview) ?? '', /对照检查/);
+    // A missing baseline entry is also an incomplete replay.
+    const missing = new Map(Object.entries(improving));
+    missing.delete(control);
+    assert.match(verifyReview(receiptOf(Object.fromEntries(missing)), expectedReview) ?? '', /对照检查/);
+    // A candidate that regresses any check can never be accepted.
+    for (const check of recipe!.checks) {
+      assert.match(verifyReview({ ...receiptOf(improving), checks: { ...checks, [check]: false } }, expectedReview) ?? '',
+        /未通过项/, check);
+    }
+  }
+});
+
+test('目标配置可登记工程 Harness 选题', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'aap-harness-goal-'));
+  try {
+    const file = join(dir, 'goal.json');
+    const profile = {
+      objective: '让开发 Agent 自主维护工程 Harness',
+      constraints: ['只改白名单文件'],
+      topics: [harnessContextStage, harnessSkillsStage, harnessGuardrailsStage],
+    };
+    await writeFile(file, JSON.stringify(profile));
+    assert.deepEqual(await loadImprovementGoal(file), profile);
+    // A tie to the patch topics keeps both families selectable in one policy.
+    const mixed = { ...profile, topics: [previewCacheStage, harnessContextStage] };
+    await writeFile(file, JSON.stringify(mixed));
+    assert.deepEqual(await loadImprovementGoal(file), mixed);
+    await writeFile(file, JSON.stringify({ ...profile, topics: ['99-unknown'] }));
+    await assert.rejects(loadImprovementGoal(file), /已登记/);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
 
 test('真实 Trace 生成稳定去重工作单，配方必须已登记', () => {
   assert.equal(workOrderKey(stage, trace), workOrderKey(stage, { ...trace, events: [...trace.events] }));

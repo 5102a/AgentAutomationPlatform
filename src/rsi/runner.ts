@@ -1,10 +1,10 @@
 import { execFile } from 'node:child_process';
-import { mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { continuousTopics, isContinuousStage, isPatchStage, aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapPhase08Brief, aapRoadmapBrief, edits, expectedChanges, canonical, roadmapComplete, type StageId } from './plan.ts';
+import { continuousTopics, isContinuousStage, isPatchStage, isPathAllowed, isScopedStage, scopedTopic, aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapPhase08Brief, aapRoadmapBrief, edits, expectedChanges, canonical, roadmapComplete, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
 import { PgLedger } from '../postgres/ledger.ts';
 import { createLedgerExecutor } from './ledger-executor.ts';
@@ -86,10 +86,17 @@ export interface RsiRunOptions {
 export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOptions = {}) {
   const root = await realpath(process.cwd());
   const goalFile = process.env.AAP_RSI_GOAL_FILE;
-  const policy = goalFile ? await loadImprovementGoal(resolve(root, goalFile)).catch(() => {
-    console.error('RSI 优化目标配置无效，暂停选取新工单。');
-    return null;
-  }) : undefined;
+  type GoalPolicy = Awaited<ReturnType<typeof loadImprovementGoal>>;
+  let policy: GoalPolicy | null | undefined;
+  // The goal file is re-read on every tick so editing the topics needs no code
+  // change. An unreadable policy pauses new work orders instead of guessing.
+  const refreshPolicy = async () => {
+    if (!goalFile) return;
+    policy = await loadImprovementGoal(resolve(root, goalFile)).catch(() => {
+      console.error('RSI 优化目标配置无效，暂停选取新工单。');
+      return null;
+    });
+  };
   const rsiRoot = join(root, '.local', 'rsi');
   await mkdir(rsiRoot, { recursive: true });
   const hooks = join(rsiRoot, 'empty-hooks');
@@ -164,7 +171,18 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     },
   });
   const repairPending = (row: RsiRow) => isContinuousStage(row.stage) && row.evidence?.repair === true;
-  const workOrder = (row: RsiRow, cwd: string, prompt: string): WorkOrder => {
+  // Evidence stores the last independent checks and reason so a repair order can
+  // name exactly what failed instead of repeating a generic message.
+  const failedCheckNames = (row: RsiRow) => {
+    const stored = row.evidence?.failedChecks;
+    if (Array.isArray(stored)) return stored.filter((name): name is string => typeof name === 'string');
+    const checks = row.evidence?.checks;
+    if (!checks || typeof checks !== 'object' || Array.isArray(checks)) return [];
+    return Object.entries(checks as Record<string, unknown>)
+      .filter(([, passed]) => passed === false).map(([name]) => name);
+  };
+  const failedReasonOf = (row: RsiRow) =>
+    typeof row.evidence?.reason === 'string' ? row.evidence.reason : '独立评测未通过。';  const workOrder = (row: RsiRow, cwd: string, prompt: string): WorkOrder => {
     const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
     const repair = repairPending(row);
     return {
@@ -197,12 +215,12 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     run: (argv, runOptions) => {
       const [program, ...args] = argv;
       return command(program, args, runOptions.cwd,
-        (runOptions.env ?? safeEnv) as NodeJS.ProcessEnv, runOptions.timeout ?? 30000);
+        (runOptions.env ?? safeEnv) as NodeJS.ProcessEnv, runOptions.timeout ?? 90000);
     },
     cwd: root,
     env: { ...safeEnv, AAP_TEST_DATABASE_URL: testDb,
       AAP_RSI_REPLAY_ARTIFACTS: resolve(root, process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts') },
-    timeout: 30000,
+    timeout: 90000,
   });
   const stableWorkOrder = (row: RsiRow) => row.work_order ?? stageWorkOrder(row.stage);
 
@@ -210,6 +228,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
   // fixed expected content of the registered stage, in a clean independent
   // checkout whose parent is the known stage baseline. The same full check runs
   // on restart, so a resumed evaluation can never accept a changed tree.
+  // A scoped candidate is open-ended inside its allowlist: every changed path must
+  // be allowed and no surviving file may escape the checkout through a symlink.
   async function verifyCandidate(stage: StageId, base: string, candidate: string, dir: string) {
     const resolved = await realpath(dir).catch(() => null);
     if (!resolved || relative(rsiRoot, resolved) !== `${stage}-verified`) {
@@ -224,11 +244,28 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     if (await git(['status', '--porcelain', '--untracked-files=all'], dir)) {
       throw new Error('候选检出不是干净状态');
     }
+    const changed = (await git(['diff', '--name-only', base, candidate, '--'], dir))
+      .split('\n').filter(Boolean).sort();
+    if (isScopedStage(stage)) {
+      if (!changed.length || changed.some(file => !isPathAllowed(stage, file))) {
+        throw new Error('候选改动超出允许路径');
+      }
+      for (const file of changed) {
+        const path = join(dir, file);
+        const info = await lstat(path).catch(() => null);
+        if (!info) continue;
+        if (info.isSymbolicLink() || !info.isFile()) throw new Error(`候选路径越界（${file}）`);
+        const real = await realpath(path).catch(() => null);
+        if (!real || !real.startsWith(resolved + sep) ||
+            relative(resolved, real).replaceAll('\\', '/') !== file) {
+          throw new Error(`候选路径越界（${file}）`);
+        }
+      }
+      return;
+    }
     const files = [...new Set(edits(stage).map(edit => edit.file))];
     const expected = expectedChanges(stage, Object.fromEntries(await Promise.all(
       files.map(async file => [file, await git(['show', `${base}:${file}`])]))));
-    const changed = (await git(['diff', '--name-only', base, candidate, '--'], dir))
-      .split('\n').filter(Boolean).sort();
     if (JSON.stringify(changed) !== JSON.stringify([...files].sort())) {
       throw new Error('候选改动超出允许路径');
     }
@@ -423,6 +460,9 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
   let currentStage: RsiRow | undefined;
   async function tick() {
     currentStage = undefined;
+    // Re-read the local goal file every tick: editing topics takes effect without
+    // a code change, and an invalid file pauses new selection.
+    await refreshPolicy();
     const previous = (await readRsi(pool)).at(-1);
     const final = previous ? aapPhase(previous.stage) : undefined;
     let row = previous;
@@ -439,6 +479,20 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         const base = process.env.AAP_RELEASE_SHA ?? await git(['rev-parse', 'HEAD']);
         if (!shaPattern.test(base)) throw new Error('无效的自迭代基线');
         for (const topic of eligible) {
+          if (isScopedStage(topic.id)) {
+            // A scoped topic has no fixed patch anchors: its acceptance is the
+            // registered eval recipe, so only a real trace and that recipe gate it.
+            const trace = await selectImprovementTrace(pool, topic.id);
+            if (!trace) continue;
+            const recipe = recipeForStage(topic.id, evaluator.id);
+            if (!recipe) continue;
+            await seedRsi(pool, topic.id, base, trace, {
+              objective: policy?.objective ?? topic.title,
+              acceptance: recipe.checks,
+              ...(policy?.constraints ? { constraints: policy.constraints } : {}),
+            });
+            break;
+          }
           const patch = edits(topic.id);
           const files = [...new Set(patch.map(edit => edit.file))];
           const source = Object.fromEntries(await Promise.all(files.map(async file =>
@@ -496,12 +550,15 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       return;
     }
     if (['rejected','blocked'].includes(row.state)) return;
+    // Shared by the restart-recovery and dispatch branches below.
+    const cwd = checkout(row.stage);
+    const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
     if (row.state === 'evaluating' && !def && row.candidate_sha) {
       // Restart after the candidate was frozen: re-verify the complete diff and
       // exact bytes before resuming the same review attempt.
       const frozen = join(rsiRoot, `${row.stage}-verified`);
       if (!await realpath(frozen).catch(() => null)) return block(row, '独立评测工作树丢失。');
-      if (!isPatchStage(row.stage)) return;
+      if (!isPatchStage(row.stage) && !isScopedStage(row.stage)) return;
       try {
         await verifyCandidate(row.stage as StageId, row.base_sha, row.candidate_sha, frozen);
       } catch (error) {
@@ -529,6 +586,22 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
           })]);
         return;
       }
+      const failedNames = receipt ? Object.entries(receipt.checks ?? {})
+        .filter(([, passed]) => !passed).map(([name]) => name) : [];
+      if (!reviewed && isScopedStage(row.stage) && !repairPending(row) && row.thread_id && row.project_id &&
+          executor.id === 't3' &&
+          await canContinueT3({ ...workOrder(row, cwd, ''), continuation: { sessionId: row.thread_id, title } },
+            t3Env.T3CODE_HOME ?? '', t3Provider)) {
+        // A restarted evaluation of a scoped candidate gets the same single repair in
+        // the original work tree, carrying the exact failed checks.
+        await pool.query("UPDATE rsi_stages SET state='queued', candidate_sha=NULL, evidence=COALESCE(evidence,'{}'::jsonb) || $3::jsonb, updated_at=now() WHERE stage=$1 AND candidate_sha=$2",
+          [row.stage, row.candidate_sha, JSON.stringify({
+            repair: true, review: receipt ? reviewEvidenceOf(receipt) : undefined,
+            checks: receipt?.checks ?? {}, failedChecks: failedNames,
+            reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。',
+          })]);
+        return;
+      }
       await pool.query("UPDATE rsi_stages SET state=$3, evidence=COALESCE(evidence,'{}'::jsonb) || $4::jsonb, updated_at=now() WHERE stage=$1 AND candidate_sha=$2",
         [row.stage, row.candidate_sha, reviewed ? 'review' : 'blocked', JSON.stringify({
           review: receipt ? reviewEvidenceOf(receipt) : undefined,
@@ -537,35 +610,58 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         })]);
       return;
     }
-    const cwd = checkout(row.stage);
-    const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
-    const repair = repairPending(row);
+    const pending = repairPending(row);
+    const failedChecks = failedCheckNames(row);
+    const failedReason = failedReasonOf(row);
     const orderId = workOrder(row, cwd, '').id;
     const operation = isContinuousStage(row.stage) && row.state === 'dispatching'
       ? await ledger.operation(executionKey(orderId, row.base_sha)) : null;
     const readyToStart = row.state === 'queued' || (isContinuousStage(row.stage) &&
       row.state === 'dispatching' && (!operation || operation.status === 'reserved') &&
-      (repair || (!row.thread_id && !row.project_id)));
+      (pending || (!row.thread_id && !row.project_id)));
     if (readyToStart) {
       const exists = await realpath(cwd).catch(() => null);
       if (!exists) await git(['worktree','add','--detach',cwd,row.base_sha]);
       if (relative(rsiRoot, await realpath(cwd)) !== row.stage ||
           await git(['rev-parse','HEAD'],cwd) !== row.base_sha ||
-          (!repair && await git(['status','--porcelain','--untracked-files=all'],cwd))) {
+          (!pending && await git(['status','--porcelain','--untracked-files=all'],cwd))) {
         throw new Error('工作树并非干净的阶段基线');
       }
       await mkdir(join(cwd,'.claude'),{recursive:true});
+      const sandboxDeny = ['Bash','PowerShell','Agent','WebFetch','WebSearch','Skill','NotebookEdit','mcp__t3-code__*','mcp__t3-code-direct__*'];
+      // A scoped topic must read and edit a directory tree, so Glob/Grep stay available;
+      // every external side effect stays denied.
       await writeFile(join(cwd,'.claude','settings.local.json'), JSON.stringify({
         disableAllHooks:true, enableAllProjectMcpServers:false,
-        permissions:{ allow:['Read','Edit','Write'], deny:['Bash','PowerShell','Agent','WebFetch','WebSearch','Skill','Glob','Grep','NotebookEdit','mcp__t3-code__*','mcp__t3-code-direct__*'] },
+        permissions:{ allow: isScopedStage(row.stage) ? ['Read','Edit','Write','Glob','Grep'] : ['Read','Edit','Write'],
+          deny: isScopedStage(row.stage) ? sandboxDeny : [...sandboxDeny.slice(0, 7), 'Glob', 'Grep', ...sandboxDeny.slice(7)] },
       }));
+      const scoped = isScopedStage(row.stage) ? scopedTopic(row.stage) : undefined;
+      const scopedRecipe = scoped ? recipeForStage(row.stage, evaluator.id) : undefined;
+      // A scoped work order states its allowlist and the exact independent checks so
+      // the agent knows what "done" means before it edits anything.
+      const scopedInstructions = scoped ? `${scoped.brief}\n\n允许修改的仓库相对路径白名单（其他文件一律不得改动）：\n${
+        scoped.allowedPaths.map(allowed => allowed.endsWith('/') ? `${allowed}（该目录下任意相对子路径）` : allowed).join('\n')}\n\n独立评测检查项（全部通过才算完成）：${
+        scopedRecipe?.checks.join('、') ?? '（未登记）'}` : undefined;
       // Never manufacture a second project for a stage whose history already records one.
       const instructions = row.stage === '03-aap-phase-01' ? aapRoadmapBrief
-        : def?.brief ?? edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
+        : def?.brief ?? scopedInstructions
+        ?? edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
       const { preview: _preview, ...traceReference } = row.trace;
       const goalBrief = row.goal ? `\n优化任务目标及约束\n${JSON.stringify(row.goal)}\n` : '';
-      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(traceReference)}${goalBrief}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
-      let resume = repair ? undefined : row.thread_id ?? undefined;
+      // Scoped stages need Glob/Grep to navigate docs and skill trees, so their prompt
+      // states the wider read surface while keeping every external side effect denied.
+      const scopeLines = scoped
+        ? '可用 Read/Edit/Write/Glob/Grep，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只修改白名单内的仓库相对路径，其他文件一律不得改动。'
+        : '仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换。';
+      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。${scopeLines}数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(traceReference)}${goalBrief}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
+      // A scoped repair repeats the allowlist and names the failed independent checks,
+      // so the same session can fix exactly what the evaluator rejected.
+      const repairLead = !pending ? ''
+        : scoped ? `上次独立评测未通过，请在当前工作树针对性修复。\n未通过的检查项：${
+          failedChecks.length ? failedChecks.join('、') : '（未记录）'}\n原因：${failedReason}\n严禁修改白名单外的任何文件。`
+        : '上次改动未匹配监督进程登记的精确补丁。请在当前工作树修正并重新核对下方要求。';
+      let resume = pending ? undefined : row.thread_id ?? undefined;
       if (def) {
         // Never dispatch until the previous phase passed and its exact candidate still
         // equals the current HEAD. A stale queued row must wait instead of starting.
@@ -579,7 +675,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         if (attempt.status !== 'running') return;
         resume = attempt.threadId ?? resume;
       }
-      const order = workOrder(row, cwd, repair ? `上次改动未匹配监督进程登记的精确补丁。请在当前工作树修正并重新核对下方要求。\n\n${prompt}` : prompt);
+      const order = workOrder(row, cwd, pending ? `${repairLead}\n\n${prompt}` : prompt);
       if (resume) {
         // History already records a session: verify and adopt it instead of dispatching another.
         if (order.projectId || options.executor) {
@@ -670,36 +766,74 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       if (incumbent.rows[0].candidate_sha && incumbent.rows[0].candidate_sha !== phase.candidateSha) return;
       await pool.query("UPDATE rsi_stages SET state='review', candidate_sha=$2, updated_at=now() WHERE stage=$1", [row.stage, phase.candidateSha]);
     } else {
-      // Development work orders use a fixed expected patch. Only the exact bytes of
-      // the registered files may change; unknown development stages are never run
-      // automatically on this machine.
-      if (!isPatchStage(row.stage)) return;
+      // Patch work orders use a fixed expected patch and only exact bytes may change.
+      // A scoped work order may change any allowlisted path; either way unknown
+      // development stages are never run automatically on this machine.
+      if (!isPatchStage(row.stage) && !isScopedStage(row.stage)) return;
       const stageId = row.stage as StageId;
-      const files = [...new Set(edits(stageId).map(edit => edit.file))];
-      const expected = expectedChanges(stageId, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
-      const names = (await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').filter(Boolean).sort();
-      if (JSON.stringify(names) !== JSON.stringify([...files].sort()) ||
-          await git(['ls-files','--others','--exclude-standard'],cwd) ||
-          relative(cwd,await realpath(cwd))) throw new Error('候选改动超出范围');
-      // Every edited path must resolve to the declared relative path inside the work tree.
+      const scopedStage = isScopedStage(row.stage);
       const realCwd = await realpath(cwd);
-      for (const file of files) {
-        const path = join(cwd,file);
-        const resolved = await realpath(path).catch(() => null);
-        if (!resolved || !resolved.startsWith(realCwd + sep) ||
-            relative(realCwd, resolved).replaceAll('\\','/') !== file) {
-          throw new Error(`候选路径越界（${file}）`);
-        }
-        if (canonical(await readFile(path,'utf8')) !== canonical(expected[file])) {
-          if (isContinuousStage(row.stage) && !repair && row.thread_id && row.project_id && executor.id === 't3' &&
-              await canContinueT3({ ...workOrder(row, cwd, ''), continuation: { sessionId: row.thread_id, title } },
-                t3Env.T3CODE_HOME ?? '', t3Provider)) {
-            await pool.query("UPDATE rsi_stages SET state='queued', evidence=COALESCE(evidence,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE stage=$1",
-              [row.stage, { repair: true, firstFailure: '候选未通过受限补丁检查' }]);
-            return;
+      // The local sandbox configuration is written by this runner, not by the agent,
+      // so it is excluded from the candidate change set and never committed.
+      const localConfig = (file: string) => file === '.claude/settings.local.json' || file.startsWith('.claude/');
+      const changed = scopedStage ? [...new Set([
+        ...(await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').filter(Boolean),
+        ...(await git(['ls-files','--others','--exclude-standard'],cwd)).split('\n').filter(Boolean),
+      ])].filter(file => !localConfig(file)).sort() : [];
+      // A scoped candidate must change at least one allowlisted file and nothing else.
+      let scopedProblem: string | null = !scopedStage ? null
+        : !changed.length ? '候选没有任何改动'
+        : changed.some(file => !isPathAllowed(row.stage, file)) ? '候选改动超出允许路径'
+        : null;
+      let patchProblem: string | null = null;
+      let files: string[] = [];
+      let expected: Record<string, string> = {};
+      if (!scopedStage) {
+        files = [...new Set(edits(stageId).map(edit => edit.file))];
+        expected = expectedChanges(stageId, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
+        const names = (await git(['diff','--name-only',row.base_sha,'--'],cwd)).split('\n').filter(Boolean).sort();
+        if (JSON.stringify(names) !== JSON.stringify([...files].sort()) ||
+            await git(['ls-files','--others','--exclude-standard'],cwd) ||
+            relative(cwd, realCwd)) patchProblem = '候选改动超出范围';
+        // Every edited path must resolve to the declared relative path inside the work tree.
+        for (const file of files) {
+          if (patchProblem) break;
+          const path = join(cwd,file);
+          const resolved = await realpath(path).catch(() => null);
+          if (!resolved || !resolved.startsWith(realCwd + sep) ||
+              relative(realCwd, resolved).replaceAll('\\','/') !== file) {
+            patchProblem = `候选路径越界（${file}）`;
+            break;
           }
-          throw new Error(`候选未通过受限补丁检查（${file}）`);
+          if (canonical(await readFile(path,'utf8')) !== canonical(expected[file])) {
+            patchProblem = `候选未通过受限补丁检查（${file}）`;
+          }
         }
+      } else {
+        // Any surviving scoped path must still resolve inside the work tree as a plain file.
+        for (const file of changed) {
+          const info = await lstat(join(cwd, file)).catch(() => null);
+          if (!info) continue;
+          const resolved = await realpath(join(cwd, file)).catch(() => null);
+          if (info.isSymbolicLink() || !info.isFile() || !resolved ||
+              !resolved.startsWith(realCwd + sep) ||
+              relative(realCwd, resolved).replaceAll('\\','/') !== file) {
+            scopedProblem = scopedProblem ?? `候选路径越界（${file}）`;
+          }
+        }
+      }
+      const problem = patchProblem ?? scopedProblem;
+      if (problem) {
+        // The same T3 High session may repair its own work tree once; afterwards the
+        // stage is blocked with its full evidence instead of guessing.
+        if (isContinuousStage(row.stage) && !pending && row.thread_id && row.project_id && executor.id === 't3' &&
+            await canContinueT3({ ...workOrder(row, cwd, ''), continuation: { sessionId: row.thread_id, title } },
+              t3Env.T3CODE_HOME ?? '', t3Provider)) {
+          await pool.query("UPDATE rsi_stages SET state='queued', evidence=COALESCE(evidence,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE stage=$1",
+            [row.stage, { repair: true, firstFailure: problem }]);
+          return;
+        }
+        throw new Error(problem);
       }
       // Freeze the verified candidate into an independent directory, then commit it
       // so the evaluation is bound to an immutable SHA rather than the live work tree.
@@ -707,12 +841,28 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       await git(['worktree','remove','--force',frozen]).catch(() => {});
       await rm(frozen, { recursive: true, force: true }).catch(() => {});
       await git(['worktree','add','--detach',frozen,row.base_sha]);
-      for (const file of files) await writeFile(join(frozen,file), expected[file] + '\n');
-      await git(['add','--',...files],frozen);
+      if (scopedStage) {
+        // Copy or remove exactly the verified allowlisted paths; never the local sandbox.
+        const baseTree = new Set((await git(['ls-tree','-r','--name-only',row.base_sha],frozen)).split('\n').filter(Boolean));
+        for (const file of changed) {
+          const target = join(frozen, file);
+          const source = join(cwd, file);
+          if (await lstat(source).then(info => info.isFile()).catch(() => false)) {
+            await mkdir(dirname(target), { recursive: true });
+            await writeFile(target, await readFile(source));
+          } else if (baseTree.has(file)) {
+            await rm(target, { force: true });
+          }
+        }
+        await git(['add','-A','--',...changed],frozen);
+      } else {
+        for (const file of files) await writeFile(join(frozen,file), expected[file] + '\n');
+        await git(['add','--',...files],frozen);
+      }
       await git(['-c','user.name=AAP RSI','-c','user.email=aap-rsi@localhost','commit','-m',title],frozen);
       const candidate = await git(['rev-parse','HEAD'],frozen);
       if (!shaPattern.test(candidate)) throw new Error('冻结候选的 Git 基线不符');
-      // Re-verify the full independent checkout, exact bytes and known parent SHA
+      // Re-verify the independent checkout, changed scope and known parent SHA
       // before any candidate code is allowed to run.
       await verifyCandidate(stageId, row.base_sha, candidate, frozen);
       const diff = await git(['diff',row.base_sha,candidate,'--'],frozen);
@@ -735,9 +885,23 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
             reason: receipt?.reason ?? evaluatorFailure}]);
         return;
       }
+      const failedNames = receipt ? Object.entries(receipt.checks ?? {})
+        .filter(([, passed]) => !passed).map(([name]) => name) : [];
+      if (!reviewed && scopedStage && !pending && row.thread_id && row.project_id && executor.id === 't3' &&
+          await canContinueT3({ ...workOrder(row, cwd, ''), continuation: { sessionId: row.thread_id, title } },
+            t3Env.T3CODE_HOME ?? '', t3Provider)) {
+        // A scoped candidate whose independent checks failed may be repaired once, in
+        // the same work tree and session, with the exact failed checks as evidence.
+        await pool.query("UPDATE rsi_stages SET state='queued', candidate_sha=NULL, evidence=$2, updated_at=now() WHERE stage=$1 AND candidate_sha=$3",
+          [row.stage, {...row.evidence, diff, repair: true, review: receipt ? reviewEvidenceOf(receipt) : undefined,
+            checks: receipt?.checks ?? {}, failedChecks: failedNames,
+            reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。'}, candidate]);
+        return;
+      }
       if (!reviewed) {
         await pool.query("UPDATE rsi_stages SET state='blocked', evidence=$2, updated_at=now() WHERE stage=$1",
           [row.stage, {...row.evidence, diff, review: receipt ? reviewEvidenceOf(receipt) : undefined,
+            checks: receipt?.checks ?? {}, ...(failedNames.length ? { failedChecks: failedNames } : {}),
             reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。'}]);
         return;
       }

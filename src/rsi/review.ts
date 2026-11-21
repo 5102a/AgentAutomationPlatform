@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import { heartbeatStage, previewCacheStage } from './plan.ts';
+import { harnessContextStage, harnessGuardrailsStage, harnessSkillsStage, heartbeatStage, previewCacheStage } from './plan.ts';
 
 export type ReviewEvaluatorKind = 'rsi-eval' | 'roadmap';
 export type ReviewState = 'running' | 'failed' | 'passed';
@@ -81,6 +81,33 @@ export const reviewRecipes: readonly RegisteredRecipe[] = [
     evaluator: 'rsi-eval',
     checks: ['headNoStore', 'rangeNoStore', 'headContract', 'rangeContract', 'missingVersion', 'integrityGuard'],
     improvements: ['headNoStore', 'rangeNoStore'],
+  },
+  {
+    id: 'harness-context-v1',
+    stages: [harnessContextStage],
+    evaluator: 'rsi-eval',
+    checks: [
+      'docsLinksValid', 'existingContractsIntact', 'harnessDocPresent',
+      'contextNavigationLinked', 'moduleBoundariesCovered',
+    ],
+    improvements: ['harnessDocPresent', 'contextNavigationLinked', 'moduleBoundariesCovered'],
+  },
+  {
+    id: 'harness-skills-v1',
+    stages: [harnessSkillsStage],
+    evaluator: 'rsi-eval',
+    checks: ['docsLinksValid', 'harnessDocPresent', 'skillsFrontmatterValid', 'coreSkillsComplete', 'skillsIndexed'],
+    improvements: ['skillsFrontmatterValid', 'coreSkillsComplete', 'skillsIndexed'],
+  },
+  {
+    id: 'harness-guardrails-v1',
+    stages: [harnessGuardrailsStage],
+    evaluator: 'rsi-eval',
+    checks: [
+      'docsLinksValid', 'skillsFrontmatterValid', 'guardrailRunsClean',
+      'guardrailCatchesViolations', 'launcherAndPkgWired', 'harnessTestPasses',
+    ],
+    improvements: ['guardrailRunsClean', 'guardrailCatchesViolations', 'launcherAndPkgWired', 'harnessTestPasses'],
   },
   {
     id: 'phase05-independent-v1',

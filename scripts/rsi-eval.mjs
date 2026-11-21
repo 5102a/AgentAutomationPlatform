@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
-import { appendFile, copyFile, mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
+import { appendFile, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // Independent, supervisor-owned evaluation. argv is fixed by the Runner; the
@@ -20,7 +21,397 @@ assert.ok(id, 'trace task id is required');
 const marker = 'RSI_RESULT ';
 const emit = checks => console.log(marker + JSON.stringify({ checks }));
 
-if (stage === '07-aap-phase-05') {
+// ---------------------------------------------------------------------------
+// Trusted harness evaluators. They run inside this supervisor-owned script and
+// never execute or trust a candidate-provided checker. Missing files mean a
+// false check, never a crash: the same script must evaluate a baseline that
+// lacks the harness artifacts and a candidate that has them.
+// ---------------------------------------------------------------------------
+const exists = async path => lstat(path).then(() => true).catch(() => false);
+const textOf = async path => readFile(path, 'utf8').catch(() => null);
+
+// Markdown files that must be readable, and the ones whose links get validated.
+async function markdownIn(directory) {
+  const entries = await readdir(directory, { withFileTypes: true }).catch(() => []);
+  const found = await Promise.all(entries.map(async entry => {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) return markdownIn(path);
+    return entry.isFile() && entry.name.endsWith('.md') ? [path] : [];
+  }));
+  return found.flat();
+}
+
+function proseLines(source) {
+  let fenced = false;
+  return source.split(/\r?\n/).flatMap((line, index) => {
+    if (/^\s*(?:```|~~~)/.test(line)) {
+      fenced = !fenced;
+      return [];
+    }
+    return fenced ? [] : [{ line, number: index + 1 }];
+  });
+}
+
+function headingSlugs(source) {
+  const seen = new Map();
+  return new Set(proseLines(source).flatMap(({ line }) => {
+    const heading = /^#{1,6}\s+(.+?)\s*$/.exec(line)?.[1];
+    if (!heading) return [];
+    const slug = heading.toLowerCase().replace(/[^\p{L}\p{M}\p{N} _-]/gu, '').replace(/\s/g, '-');
+    const previous = seen.get(slug) ?? 0;
+    seen.set(slug, previous + 1);
+    return [previous === 0 ? slug : `${slug}-${previous}`];
+  }));
+}
+
+const linkPattern = /\[[^\]\n]+\]\((<[^>\n]+>|[^)\s]+)(?:\s+"[^"\n]*")?\)/g;
+function linkTargets(source) {
+  return proseLines(source).flatMap(({ line, number }) => [...line.matchAll(linkPattern)]
+    .map(match => ({ target: match[1].replace(/^<|>$/g, ''), number })));
+}
+
+// Resolve a link inside the candidate. Absolute paths, drive letters and anything
+// escaping the candidate root are invalid. A local Markdown target must exist and
+// its #fragment, when present, must match a real heading slug.
+async function checkLinks(candidate, files) {
+  const root = resolve(candidate);
+  const known = new Map(await Promise.all(files.map(async file =>
+    [resolve(file), await readFile(file, 'utf8').catch(() => '')])));
+  for (const [file, body] of known) {
+    for (const { target, number } of linkTargets(body)) {
+      if (/^(?:https?:\/\/|mailto:)/i.test(target)) continue;
+      try {
+        const [pathname, fragment] = target.split('#', 2).map(decodeURIComponent);
+        if (isAbsolute(pathname) || /^[a-z]:|^\\/i.test(pathname)) throw new Error('需要仓库相对链接');
+        const destination = pathname ? resolve(dirname(file), pathname) : file;
+        const fromRoot = relative(root, destination);
+        if (fromRoot === '..' || fromRoot.startsWith('..' + sep) || isAbsolute(fromRoot)) {
+          throw new Error('链接超出仓库');
+        }
+        await lstat(destination).catch(() => { throw new Error('目标不存在'); });
+        if (fragment && destination.endsWith('.md')) {
+          const markdown = known.get(destination) ?? await readFile(destination, 'utf8');
+          if (!headingSlugs(markdown).has(fragment)) throw new Error('标题锚点不存在');
+        }
+      } catch (error) {
+        throw new Error(`${relative(root, file)}:${number} ${target}（${error.message}）`);
+      }
+    }
+  }
+}
+
+async function documentLinksValid(candidate, { skills = false } = {}) {
+  try {
+    const root = resolve(candidate);
+    const base = [join(root, 'README.md'), join(root, 'AGENTS.md'), ...await markdownIn(join(root, 'docs'))];
+    const extra = skills ? await markdownIn(join(root, '.agents', 'skills')) : [];
+    const files = [...new Set([...base, ...extra])];
+    const present = [];
+    for (const file of files) if (await exists(file)) present.push(file);
+    await checkLinks(root, present);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Parse the top --- ... --- block as minimal YAML: name and description only.
+function frontmatter(source) {
+  const lines = source.split(/\r?\n/);
+  if (lines[0]?.trim() !== '---') return null;
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === '---');
+  if (end < 1) return null;
+  const fields = {};
+  for (const line of lines.slice(1, end)) {
+    const match = /^([A-Za-z][\w-]*):\s*(.*)$/.exec(line);
+    if (match) fields[match[1]] = match[2].trim().replace(/^['"]|['"]$/g, '');
+  }
+  return fields;
+}
+
+// A Skill is valid when the header names its own directory, describes it in at
+// least 10 characters, and its body links at least one real relative file.
+async function skillValid(file, dirName) {
+  try {
+    const source = await textOf(file);
+    if (source === null) return false;
+    const fields = frontmatter(source);
+    if (!fields || fields.name !== dirName) return false;
+    if (typeof fields.description !== 'string' || fields.description.trim().length < 10) return false;
+    const root = resolve(file, '..', '..', '..', '..');
+    for (const { target } of linkTargets(source)) {
+      if (/^(?:https?:\/\/|mailto:|#)/i.test(target)) continue;
+      const [pathname] = target.split('#', 1).map(decodeURIComponent);
+      if (!pathname || isAbsolute(pathname) || /^[a-z]:|^\\/i.test(pathname)) continue;
+      const destination = resolve(dirname(file), pathname);
+      const fromRoot = relative(root, destination);
+      if (fromRoot === '..' || fromRoot.startsWith('..' + sep)) continue;
+      if (await exists(destination)) return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+async function skillDirectories(candidate) {
+  const base = join(candidate, '.agents', 'skills');
+  const entries = await readdir(base, { withFileTypes: true }).catch(() => []);
+  return entries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+}
+
+async function allSkillsValid(candidate) {
+  try {
+    const dirs = await skillDirectories(candidate);
+    if (!dirs.length) return false;
+    for (const dir of dirs) {
+      if (!await skillValid(join(candidate, '.agents', 'skills', dir, 'SKILL.md'), dir)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+const CORE_SKILLS = ['add-workflow', 'add-rsi-topic', 'release-and-rollback', 'db-migration'];
+
+async function coreSkillsComplete(candidate) {
+  try {
+    for (const dir of CORE_SKILLS) {
+      if (!await skillValid(join(candidate, '.agents', 'skills', dir, 'SKILL.md'), dir)) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// A Markdown file links to every SKILL.md through a relative link, not a bare mention.
+async function linksToSkills(source, file) {
+  if (!source) return false;
+  try {
+    const root = resolve(candidate);
+    const linked = new Set();
+    for (const { target } of linkTargets(source)) {
+      if (/^(?:https?:\/\/|mailto:|#)/i.test(target)) continue;
+      const [pathname] = target.split('#', 1).map(decodeURIComponent);
+      if (!pathname || isAbsolute(pathname) || /^[a-z]:|^\\/i.test(pathname)) continue;
+      const destination = resolve(dirname(file), pathname);
+      const fromRoot = relative(root, destination);
+      if (fromRoot === '..' || fromRoot.startsWith('..' + sep)) continue;
+      linked.add(destination.replaceAll('\\', '/'));
+    }
+    return CORE_SKILLS.every(dir =>
+      linked.has(resolve(candidate, '.agents', 'skills', dir, 'SKILL.md').replaceAll('\\', '/')));
+  } catch {
+    return false;
+  }
+}
+
+function runFile(program, args, options) {
+  return new Promise(resolvePromise => {
+    execFile(program, args, { ...options, windowsHide: true }, (error, stdout, stderr) =>
+      resolvePromise({ code: error ? (typeof error.code === 'number' ? error.code : 1) : 0, stdout, stderr }));
+  });
+}
+
+async function copyTree(source, target, skip) {
+  const entries = await readdir(source, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (skip(entry.name)) continue;
+    const from = join(source, entry.name);
+    const to = join(target, entry.name);
+    const info = await lstat(from).catch(() => null);
+    if (!info || info.isSymbolicLink()) continue;
+    if (info.isDirectory()) {
+      await mkdir(to, { recursive: true });
+      await copyTree(from, to, skip);
+    } else if (info.isFile()) {
+      await mkdir(dirname(to), { recursive: true });
+      await copyFile(from, to);
+    }
+  }
+}
+
+// Never copy local runtime state or any environment/credential file into the
+// temporary control copy: the guardrail only needs source, docs and metadata.
+const COPY_SKIP = name => name === 'node_modules' || name === '.git' || name === '.local' ||
+  name === 'dist' || name === 'test-results' || name === '__pycache__' ||
+  name === '.env' || name.startsWith('.env.');
+
+// The candidate's own guardrail must pass on an untouched copy and fail on each
+// injected violation. A copy that is not link-complete is not a control, so the
+// clean baseline run is required before the injections count.
+async function guardrailCatchesViolations(candidate) {
+  const script = join(candidate, 'scripts', 'check-harness.mjs');
+  if (!await exists(script)) return false;
+  const temporary = await mkdtemp(join(tmpdir(), 'aap-rsi-harness-'));
+  try {
+    // Copy the whole tree (minus heavy/ignored directories) so every document link
+    // the guardrail validates still has a real target inside the copy.
+    await copyTree(candidate, temporary, COPY_SKIP);
+    const copied = join(temporary, 'scripts', 'check-harness.mjs');
+    if (!await exists(copied)) {
+      await mkdir(dirname(copied), { recursive: true });
+      await copyFile(script, copied);
+    }
+    const run = () => runFile(process.execPath, [copied, '--root', temporary],
+      { cwd: temporary, timeout: 25000 });
+    // The untouched copy must be clean, otherwise a later non-zero proves nothing.
+    if ((await run()).code !== 0) return false;
+
+    const violation = join(temporary, 'packages', 'core', 'src', '__rsi_violation.ts');
+    await mkdir(dirname(violation), { recursive: true });
+    await writeFile(violation, "import pg from 'pg'; export const x = pg;\n");
+    const injected = await run();
+    await rm(violation, { force: true });
+    if (injected.code === 0) return false;
+
+    const skill = join(temporary, '.agents', 'skills', 'add-workflow', 'SKILL.md');
+    const body = await textOf(skill);
+    if (body === null) return false;
+    // Remove the leading frontmatter block: the guardrail must reject it.
+    await writeFile(skill, body.replace(/^---\r?\n[\s\S]*?\r?\n---\r?\n?/, ''));
+    const broken = await run();
+    if (broken.code === 0) return false;
+    return true;
+  } catch {
+    return false;
+  } finally {
+    await rm(temporary, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+async function launcherAndPkgWired(candidate) {
+  try {
+    const pkg = JSON.parse(await readFile(join(candidate, 'package.json'), 'utf8'));
+    const scripts = pkg?.scripts;
+    if (!scripts || scripts['check:harness'] !== 'node scripts/check-harness.mjs') return false;
+    if (typeof scripts.test !== 'string' || !scripts.test.includes('tests/harness.test.ts')) return false;
+    const launcher = await textOf(join(candidate, 'scripts', 'windows.pyw'));
+    return launcher !== null && launcher.includes('harness-check') && launcher.includes('check-harness.mjs');
+  } catch {
+    return false;
+  }
+}
+
+async function harnessTestPasses(candidate) {
+  try {
+    const test = join(candidate, 'tests', 'harness.test.ts');
+    if (!await exists(test)) return false;
+    // The candidate test file exists, so it runs under the same Node interpreter.
+    const result = await runFile(process.execPath, ['--test', 'tests/harness.test.ts'],
+      { cwd: candidate, timeout: 25000 });
+    return result.code === 0;
+  } catch {
+    return false;
+  }
+}
+
+const harnessDocPresent = async () => {
+  const doc = await textOf(join(candidate, 'docs', 'harness.md'));
+  return doc !== null && doc.trim().length >= 400;
+};
+
+const MODULE_PATHS = [
+  'packages/core/src/index.ts', 'packages/sdk/src/index.ts', 'apps/uig/src/main.tsx',
+  'src/postgres/tasks.ts', 'src/rsi/runner.ts', 'src/server/http.ts',
+];
+// A module boundary is covered when the doc both names the path and links it, and
+// the doc states the Windows and migration contracts the harness relies on.
+function moduleBoundariesCovered(doc) {
+  if (!doc) return false;
+  const linked = new Set(linkTargets(doc).map(({ target }) => target.split('#', 1)[0]));
+  const allLinked = MODULE_PATHS.every(path => [...linked].some(link =>
+    link === path || link.endsWith(`/${path}`) || link === `./${path}`));
+  const subsystems = ['src/postgres', 'src/rsi', 'src/server'];
+  return allLinked && /Windows/.test(doc) && /迁移/.test(doc) &&
+    /packages\/core/.test(doc) && /packages\/sdk/.test(doc) && /apps\/uig/.test(doc) &&
+    subsystems.every(prefix => [...linked].some(link => link.includes(prefix)));
+}
+
+async function contextNavigationLinked() {
+  const agents = await textOf(join(candidate, 'AGENTS.md'));
+  const docs = await textOf(join(candidate, 'docs', 'README.md'));
+  const claude = await textOf(join(candidate, 'CLAUDE.md'));
+  const linked = (source, dir) => {
+    if (source === null) return false;
+    try {
+      return linkTargets(source).some(({ target }) => {
+        const [pathname] = target.split('#');
+        if (!pathname || isAbsolute(pathname) || /^[a-z]:|^\\/i.test(pathname)) return false;
+        return resolve(dir, decodeURIComponent(pathname)) === resolve(candidate, 'docs', 'harness.md');
+      });
+    } catch {
+      return false;
+    }
+  };
+  return linked(agents, candidate) && linked(docs, join(candidate, 'docs')) &&
+    claude !== null && claude.includes('@AGENTS.md');
+}
+
+async function existingContractsIntact() {
+  try {
+    const pkg = JSON.parse(await readFile(join(candidate, 'package.json'), 'utf8'));
+    if (!pkg || typeof pkg !== 'object' || typeof pkg.name !== 'string') return false;
+  } catch {
+    return false;
+  }
+  return await exists(join(candidate, 'src','server','http.ts')) &&
+    await exists(join(candidate, 'packages','core','src','index.ts')) &&
+    (await readdir(join(candidate, 'migrations')).catch(() => [])).some(file => file.endsWith('.sql'));
+}
+
+async function skillsIndexed() {
+  const agents = join(candidate, 'AGENTS.md');
+  const docs = join(candidate, 'docs', 'harness.md');
+  return linksToSkills(await textOf(agents), agents) && linksToSkills(await textOf(docs), docs);
+}
+
+async function guardrailRunsClean() {
+  try {
+    const script = join(candidate, 'scripts', 'check-harness.mjs');
+    if (!await exists(script)) return false;
+    return (await runFile(process.execPath, [script, '--root', candidate],
+      { cwd: candidate, timeout: 25000 })).code === 0;
+  } catch {
+    return false;
+  }
+}
+
+async function skillsFrontmatterValid() {
+  return allSkillsValid(candidate);
+}
+
+if (stage === '13-harness-context') {
+  // Baseline comparison: a base without docs/harness.md still yields a stable
+  // receipt here, so the improving candidate can prove the delta.
+  const doc = await textOf(join(candidate, 'docs', 'harness.md'));
+  emit({
+    docsLinksValid: await documentLinksValid(candidate),
+    existingContractsIntact: await existingContractsIntact(),
+    harnessDocPresent: await harnessDocPresent(),
+    contextNavigationLinked: await contextNavigationLinked(),
+    moduleBoundariesCovered: moduleBoundariesCovered(doc),
+  });
+} else if (stage === '14-harness-skills') {
+  emit({
+    docsLinksValid: await documentLinksValid(candidate, { skills: true }),
+    harnessDocPresent: await harnessDocPresent(),
+    skillsFrontmatterValid: await skillsFrontmatterValid(),
+    coreSkillsComplete: await coreSkillsComplete(candidate),
+    skillsIndexed: await skillsIndexed(),
+  });
+} else if (stage === '15-harness-guardrails') {
+  emit({
+    docsLinksValid: await documentLinksValid(candidate, { skills: true }),
+    skillsFrontmatterValid: await skillsFrontmatterValid(),
+    guardrailRunsClean: await guardrailRunsClean(),
+    guardrailCatchesViolations: await guardrailCatchesViolations(candidate),
+    launcherAndPkgWired: await launcherAndPkgWired(candidate),
+    harnessTestPasses: await harnessTestPasses(candidate),
+  });
+} else if (stage === '07-aap-phase-05') {
   // Registered recipe for phase 5. The candidate is never imported or executed
   // here: the proof is read statically from the frozen source files.
   const review = await readFile(join(candidate, 'src/rsi/review.ts'), 'utf8');

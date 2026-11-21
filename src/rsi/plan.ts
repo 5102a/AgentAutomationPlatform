@@ -12,20 +12,113 @@ export const stages = [
 ] as const;
 export const heartbeatStage = '11-sse-heartbeat';
 export const previewCacheStage = '12-preview-cache';
+export const harnessContextStage = '13-harness-context';
+export const harnessSkillsStage = '14-harness-skills';
+export const harnessGuardrailsStage = '15-harness-guardrails';
 export const continuousTopics = [
-  { id: heartbeatStage, title: 'SSE 空闲连接缺少心跳', evidence: 'task-review' },
-  { id: previewCacheStage, title: '产物预览的禁止缓存响应头被覆盖', evidence: 'public-preview' },
+  { id: heartbeatStage, title: 'SSE 空闲连接缺少心跳', evidence: 'task-review', mode: 'patch' },
+  { id: previewCacheStage, title: '产物预览的禁止缓存响应头被覆盖', evidence: 'public-preview', mode: 'patch' },
+  { id: harnessContextStage, title: '优化工程上下文与模块导航结构', evidence: 'task-review', mode: 'scoped' },
+  { id: harnessSkillsStage, title: '构建仓库级 AI Skills 体系', evidence: 'task-review', mode: 'scoped' },
+  { id: harnessGuardrailsStage, title: '建立可执行工程 Harness 护栏检查', evidence: 'task-review', mode: 'scoped' },
 ] as const;
 export const continuousStages = continuousTopics.map(topic => topic.id);
 export type ContinuousStage = typeof continuousStages[number];
+export type ScopedStage = typeof harnessContextStage | typeof harnessSkillsStage | typeof harnessGuardrailsStage;
 export type StageId = typeof stages[number]['id'] | ContinuousStage;
 
 export function isContinuousStage(stage: string): stage is ContinuousStage {
   return continuousStages.some(id => id === stage);
 }
 
+// A controlled, open-ended topic: the agent may edit any path inside the registered
+// allowlist, but nothing else. Patch topics keep their exact expected bytes.
+export function isScopedStage(stage: string): stage is ScopedStage {
+  return stage === harnessContextStage || stage === harnessSkillsStage || stage === harnessGuardrailsStage;
+}
+
 export function isPatchStage(stage: string): stage is StageId {
-  return stage === '01-cursor-query' || stage === '02-drain-backlog' || isContinuousStage(stage);
+  return stage === '01-cursor-query' || stage === '02-drain-backlog' ||
+    stage === heartbeatStage || stage === previewCacheStage;
+}
+
+export interface ScopedTopicSpec {
+  // Entries ending in '/' allow every relative path below that directory; the
+  // others are exact relative file paths.
+  readonly allowedPaths: readonly string[];
+  readonly brief: string;
+}
+
+const harnessContextBrief = `优化工程上下文与模块导航结构。你是 DeepSeek 开发执行者，当前隔离工作树只做工程 Harness 选题 13-harness-context，基线已通过独立评测。先读 AGENTS.md、README.md、docs/README.md、docs/architecture.md、docs/agent-workflow.md，确认真实已有的文档结构再动手。
+
+目标：为后续开发 Agent 构建 AI 友好的工程上下文与模块导航，让新 Agent 检出仓库后能按任务类型直接找到正确源码入口和边界。要求：
+1 新建 docs/harness.md 作为工程 Harness 总览与上下文地图，正文不少于 400 字，必须包含五个部分：① 分层上下文读取顺序，按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型分别说明先读什么；② 核心模块边界与依赖红线；③ Windows 无控制台执行契约；④ 数据库迁移不可变契约；⑤ 常用验证与发布命令速查。
+2 模块边界部分必须使用真实存在的仓库相对 Markdown 链接覆盖 packages/core/src/index.ts、packages/sdk/src/index.ts、apps/uig/src/main.tsx、src/postgres/tasks.ts、src/rsi/runner.ts、src/server/http.ts，并明确写出：packages/core 零第三方运行时依赖；apps/uig 只依赖 @aap/sdk；src/execution 隔离外部协议；src/mv 只读 ACP 素材。
+3 Windows 部分写出 pythonw.exe scripts/windows.pyw、CREATE_NO_WINDOW 与 windowsHide: true 的完整隐藏进程链要求。
+4 迁移部分写明既有迁移文件不可修改，结构变更只能追加新迁移并在 src/postgres/migrate.ts 登记。
+5 更新 AGENTS.md 与 docs/README.md 的导航入口，使 docs/harness.md 可从这两处直接到达；确认 CLAUDE.md 仍指向 @AGENTS.md，不要改变其指向。
+6 保持既有文档与源码链接全部有效，不得新增死链、绝对路径链接或越界链接。
+
+只允许修改下列白名单内的仓库相对路径，不得改动源码、脚本、测试或迁移。验证由监督进程独立完成，你不得自行运行命令或提交。完成后报告改动文件与验证方法，勿自行提交。`;
+
+const harnessSkillsBrief = `构建仓库级 AI Skills 体系。你是 DeepSeek 开发执行者，当前隔离工作树只做工程 Harness 选题 14-harness-skills。先读 AGENTS.md、docs/README.md、docs/harness.md、docs/agent-workflow.md、src/server/http.ts、src/rsi/plan.ts，确认真实入口与文档风格再动手。
+
+目标：把仓库里反复用到的操作固化为可被 AI 直接加载的 Skills。要求：
+1 在 .agents/skills/ 下创建四个 Skill 目录与文件：.agents/skills/add-workflow/SKILL.md、.agents/skills/add-rsi-topic/SKILL.md、.agents/skills/release-and-rollback/SKILL.md、.agents/skills/db-migration/SKILL.md。
+2 每个 SKILL.md 第一行必须是 ---，随后是标准 YAML frontmatter：name 必须与所在目录名完全一致，description 为至少 10 个字符的中文触发说明，再以单独一行 --- 结束。
+3 每个 SKILL.md 正文必须包含：触发条件、权威源码入口、分步操作规范、验证命令、禁止事项与边界红线。权威源码入口必须使用从该 SKILL.md 所在目录出发的真实相对 Markdown 链接（例如 ../../../src/server/http.ts），禁止死链与绝对路径，每个文件至少包含一个有效相对文件链接。
+4 更新 AGENTS.md 和 docs/harness.md，增加「仓库级 Skills 索引」章节，用有效相对链接指向上述全部四个 SKILL.md。
+5 保持既有文档链接有效，不新增死链或绝对路径链接。
+
+只允许修改下列白名单内的仓库相对路径，不得改动源码、脚本、测试或迁移。验证由监督进程独立完成，你不得自行运行命令或提交。完成后报告改动文件与验证方法，勿自行提交。`;
+
+const harnessGuardrailsBrief = `建立可执行的工程 Harness 护栏检查。你是 DeepSeek 开发执行者，当前隔离工作树只做工程 Harness 选题 15-harness-guardrails。先读 AGENTS.md、package.json、scripts/check-docs.mjs、scripts/windows.pyw、src/postgres/migrate.ts、docs/operations.md、tests/release.test.ts，确认真实结构再动手。
+
+目标：把工程约束变成可执行、可回归的静态检查。要求：
+1 新建 scripts/check-harness.mjs，只使用 node:* 标准库，零外部依赖，支持可选参数 --root <目录>（默认项目根目录）。依次检查：① AGENTS.md、CLAUDE.md、docs/README.md、docs/harness.md 存在，且 README.md、AGENTS.md、docs/**/*.md 与 .agents/skills/**/SKILL.md 中所有库内相对链接和 Markdown 锚点有效，拒绝绝对路径与越界链接；② .agents/skills/*/SKILL.md 均具备合法 YAML frontmatter，name 等于目录名，description 非空且至少 10 个字符；③ packages/core/package.json 不含 dependencies（或为空对象），且 packages/core/src/**/*.ts 的静态 import/export from 只允许 node:* 或 ./、../ 相对路径；④ apps/uig/src/**/*.{ts,tsx} 不得导入 src/ 路径或 pg、fastify；⑤ migrations/*.sql 序号前缀递增且全部在 src/postgres/migrate.ts 中登记；⑥ 全部通过时打印中文摘要并以退出码 0 退出，任一失败时打印中文违规项并以非 0 退出码退出。
+2 在 package.json 的 scripts 中增加 "check:harness": "node scripts/check-harness.mjs"，并在 scripts.test 中追加 tests/harness.test.ts，保留原有全部测试文件。
+3 在 scripts/windows.pyw 的 mode 分支中新增 elif mode == "harness-check": run([NODE, ROOT / "scripts/check-harness.mjs"], log, check=True)。
+4 新建 tests/harness.test.ts，使用 node:test 与 node:assert/strict，spawn/execFile 必须带 windowsHide: true；验证 scripts/check-harness.mjs 在本仓库以退出码 0 结束，并至少覆盖两个负向用例：在临时目录副本中给 packages/core/src 注入外部包 import，以及破坏 Skill frontmatter，断言脚本返回非 0 退出码并清理临时目录。
+5 更新 docs/harness.md、docs/operations.md 与 AGENTS.md，补充 harness-check 校验入口说明，保持全部链接有效。
+
+只允许修改下列白名单内的仓库相对路径，不得改动其他源码。验证由监督进程独立完成，你不得自行运行命令或提交。完成后报告改动文件与验证方法，勿自行提交。`;
+
+const scopedSpecs: Readonly<Record<ScopedStage, ScopedTopicSpec>> = {
+  [harnessContextStage]: {
+    allowedPaths: [
+      'AGENTS.md', 'CLAUDE.md', 'README.md', 'docs/README.md', 'docs/architecture.md',
+      'docs/agent-workflow.md', 'docs/harness.md',
+    ],
+    brief: harnessContextBrief,
+  },
+  [harnessSkillsStage]: {
+    allowedPaths: ['.agents/skills/', 'AGENTS.md', 'docs/README.md', 'docs/harness.md', 'docs/agent-workflow.md'],
+    brief: harnessSkillsBrief,
+  },
+  [harnessGuardrailsStage]: {
+    allowedPaths: [
+      'scripts/check-harness.mjs', 'scripts/windows.pyw', 'package.json', 'tests/harness.test.ts',
+      'docs/harness.md', 'docs/operations.md', 'docs/agent-workflow.md', 'AGENTS.md',
+    ],
+    brief: harnessGuardrailsBrief,
+  },
+};
+
+export function scopedTopic(stage: ScopedStage): ScopedTopicSpec {
+  return scopedSpecs[stage];
+}
+
+// Only normalized, repository-relative paths can match a scoped allowlist. Any
+// escape attempt (absolute path, drive letter, backslash, '.'/'..' segment, empty
+// segment) and the local sandbox configuration are rejected before matching.
+export function isPathAllowed(stage: string, relativePath: string): boolean {
+  if (!isScopedStage(stage) || !relativePath) return false;
+  if (relativePath.includes('\\') || relativePath.startsWith('/') ||
+      /^[A-Za-z]:/.test(relativePath) || relativePath.startsWith('.claude/')) return false;
+  if (relativePath.split('/').some(part => part === '' || part === '.' || part === '..')) return false;
+  return scopedSpecs[stage].allowedPaths.some(allowed => allowed.endsWith('/')
+    ? relativePath.startsWith(allowed) && relativePath.length > allowed.length
+    : relativePath === allowed);
 }
 
 // 第八阶段是当前八阶段路线图的终点。通过后不再派发新阶段，也不新增阶段。

@@ -11,6 +11,13 @@ const checkLabels: Record<string, string> = {
   headNoStore: '预览 HEAD 禁止缓存', rangeNoStore: '预览 Range 禁止缓存',
   headContract: '预览元数据', rangeContract: 'Range 字节与状态', missingVersion: '缺失版本返回 404',
   integrityGuard: '内容变更返回 409',
+  docsLinksValid: '库内文档链接有效', existingContractsIntact: '既有契约未被破坏',
+  harnessDocPresent: '工程 Harness 总览存在', contextNavigationLinked: '上下文导航已接入',
+  moduleBoundariesCovered: '模块边界与依赖红线',
+  skillsFrontmatterValid: 'Skills 元数据合法', coreSkillsComplete: '核心 Skills 齐备',
+  skillsIndexed: 'Skills 索引可导航',
+  guardrailRunsClean: '护栏检查通过', guardrailCatchesViolations: '护栏能拦截违规',
+  launcherAndPkgWired: '启动器与脚本已接线', harnessTestPasses: '护栏测试通过',
 };
 const phases = [
   { label: '自动选题', done: '已选题' },
