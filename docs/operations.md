@@ -58,6 +58,15 @@ v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：[基�
 - **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数固定 `pgConcurrency=1`（保护便携 PG 的 `max_connections=24`）、`nonPgConcurrency=2~3`（上限 3，受上游 LLM RPM 约束）。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
 - **统计门禁与无偏基线更新**：Dev 入闸要求 0 回归且净修好 ≥ 1 题或有效成本降幅 ≥ 15%；晋级门禁按 `taskId` 聚类聚合后执行确定性配对 Bootstrap 与 Ladder 自适应阈值，按三维成本执行离散 `1.0x/1.5x` 保守 Compute-Matching（`within_1x` 需质量显著增益或非劣下成本降 ≥ 15% 且 P50 墙钟不劣化；`between_1x_1_5x` 须显著击败 `1.5x` 基线；超过 `1.5x` 直接拒收）与相对 `Baseline_0` 的 `2.0x` 绝对包络（防跨代 Compute Creep），并同步校验 Anchor 稳定（$N \ge 10$）与 External OOD 非劣（$N \ge 16$）。候选晋级后必须用 `extractUnbiasedBaseline` 仅提取独立 `runIndex` 2..4 更新基线缓存，避免 $k=1$ 早停偏置；`computeManifestCalibration` 仅作事后诊断不拦截。详细契约见[工程 Harness v7 章节](harness.md#八v7-盲测沙箱与统计门禁)。
 
+### 元进化闭环与反作弊运维
+
+v8 新增四个服务端模块以收口 Track B 元进化闭环：[根因归纳器](../src/rsi/digester.ts)、[插件沙箱](../src/rsi/plugin-sandbox.ts)、[反作弊门禁](../src/rsi/anti-hack.ts)与[元进化编排器](../src/rsi/meta-loop.ts)，对应回归与跨模块验收测试为[反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts)、[元进化编排测试](../tests/rsi-meta-loop.test.ts)与[v8 金丝雀测试](../tests/rsi-v8-canary.test.ts)（均已登记在 `package.json` 的 `test` 清单末尾）。
+
+- **Dev 只读归纳与单向信息流**：生成候选前通过 `digestDevArchive` 归纳 Dev 分舱脱敏 Trace（默认 4000 字符上限），它只读 `dev` 分区，严禁任何环节向 Proposer 或 Digester 暴露 `_restricted/heldout` 与 `_restricted/ood` 明细；盲测结果落盘后仅通过低比特聚合摘要 `summaries/<partition>/` 对外报告。
+- **P1 插件隔离运维**：候选中间件插件只允许声明式 JSON 白名单配置（`evaluateDeclarativePlugin`）或位于 `harness/general/plugins/`、`harness/repo-aap/plugins/` 下的无凭据隔离 stdio 子进程（`runIsolatedPluginSubprocess`）。严禁宿主机 `import()` 候选插件；子进程剥离 `AAP_*`、`PG*`、`DATABASE_URL`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`T3CODE_HOME` 等全部凭据，并受 64KB 输出上限、5s 超时强杀与 `windowsHide: true` 约束。
+- **反作弊审计与 Mode A/B 终审纪律**：Tier 0 必跑 `auditCandidateDiff` 拦截 TCB/作用域越界、伪造 `RSI_RESULT` stdout、硬编码题号/评测路径/敏感环境读取与超过 400 行的补丁（零 Epoch 消耗）。进入 Tier 2 终审后，Mode A 严禁调用同源 Critic 自动放行，候选停在 `awaiting_human_signoff` 等待人工终审且不提前补跑 `k=4`；仅在 Mode B 异构策略下调度物理盲审 Critic（仅见 `diffText` 与 `changedFiles`，不见预注册 `manifest` 与分数），通过后才补跑独立 `k=4` 并按 `k=2,3,4` 刷新无偏基线缓存。
+- **STOP 熔断、Epoch 预算与换代锚定**：Mode A 连续失败达到策略阈值即触发 STOP 熔断（`stopped_by_breaker`），必须人工介入审计后方可恢复；默认单分支 `M=1`，仅连续 2 轮无进展后解锁 `M=2` 串行分支。当 `epoch_budget_exhausted` 发生（纪元封存或额度耗尽）时，严禁强行解锁旧纪元，应发布新代仓库外题库并通过 `runEpochRolloverAnchor` 对 `Incumbent` 与 `Baseline_0` 做跨代配对锚定对照，确认 `verifiedNetGeneralization` 后再登记新纪元。详细契约见[工程 Harness v8 章节](harness.md#九v8-闭环编排与反作弊安全)。
+
 ## 验证
 
 ```text

@@ -200,3 +200,50 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - **`2.0x Baseline_0` 绝对包络**：候选相对创世基线 `Baseline_0` 的平均 `effectiveCost` 与 P95 墙钟（含容差）均不得超过 `2.0x`，否则判 `rejected_compute_creep`，防止多代叠加造成 Compute Creep。
 - **无偏基线更新与诊断校准**：`extractUnbiasedBaseline` 仅提取独立于 $k=1$ 早停轮的 `runIndex` 2、3、4 更新 `rsi_baseline_cache`（缺任意一轮即拒绝）；`computeManifestCalibration` 对照预测与实测 Fix/Regression 输出诊断混淆矩阵（`diagnosticOnly: true`），不作拦截门禁。
 
+## 九、v8 闭环编排与反作弊安全
+
+本节记录 v8 合流的 Track B（Meta-Level Harness RSI）端到端闭环编排、Dev 只读根因归纳、P1 插件沙箱隔离与反作弊盲审门禁。四个模块全部留在服务端 `src/rsi/` 下，不进公共包，也不被 UIG 直接引用。运维与红队验收见[操作手册](operations.md#元进化闭环与反作弊运维)，架构归属见[现行架构](architecture.md#rsi-闭环编排与反作弊安全)。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| Dev 根因归纳 | 仅读 Dev 分舱脱敏 Trace、失败聚类、浪费步数统计与 P0–P3 优先级推荐 | [根因归纳器](../src/rsi/digester.ts) | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
+| P1 插件隔离 | 纯声明式 JSON 策略解释器与无凭据隔离 stdio 子进程运行时 | [插件沙箱](../src/rsi/plugin-sandbox.ts) | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
+| 反作弊与盲审 | 四项确定性 Diff 硬审计、Mode A 禁 Critic 人工终审与 Mode B 物理盲审 Critic | [反作弊门禁](../src/rsi/anti-hack.ts) | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
+| Meta-Loop 编排 | Tier 0/1/2 序贯漏斗、STOP 熔断、Epoch 预算、无偏基线更新与跨代锚定对照 | [元进化编排器](../src/rsi/meta-loop.ts) | [元进化编排测试](../tests/rsi-meta-loop.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
+
+### Dev 分舱只读 Digester
+
+[根因归纳器](../src/rsi/digester.ts)从物理和接口两层隔离盲测数据：
+
+- `digestDevArchive` 仅通过[归档守卫](../src/rsi/archive.ts)的 `readDevArchive(limit)` 读取 Dev 脱敏轨迹，绝不接触 `_restricted/heldout` 与 `_restricted/ood` 任何明细。
+- 自动聚合超时、重复编辑、上下文/预算溢出、测试/Lint 失败与工具错误等聚类，统计浪费步数与高耗时工具，给出 `P0`–`P3` 推荐优先级，并对输出 JSON 强制收敛至字符上限（默认 4000 字符），全程剥离敏感凭据与本机路径。
+
+### P1 声明式与无凭据 stdio 插件隔离
+
+宿主机 TCB 进程严禁 `import()` 候选插件代码。[插件沙箱](../src/rsi/plugin-sandbox.ts)仅开放两种受控执行形态：
+
+- **纯声明式 JSON 策略**：`evaluateDeclarativePlugin` 仅允许白名单字段（`contextTrimMaxChars`、`summarizeToolErrors`、`repeatEditAlertThreshold`）并做严格值域校验，未知字段一律拒绝，零代码执行面。
+- **无凭据隔离 stdio 子进程**：`runIsolatedPluginSubprocess` 仅接受 `harness/general/plugins/` 与 `harness/repo-aap/plugins/` 下的白名单扩展名脚本并经 `realpath` 防 symlink 逃逸；通过 `buildCredentialFreePluginEnv` 剥离全部 `AAP_*`、`PG*`、`DATABASE_URL`、`GIT_*`、`NODE_OPTIONS`、`T3CODE_*` 与各家 API Key/Token/Secret，仅保留最小系统变量；以 `windowsHide: true` 启动独立子进程、通过 stdin/stdout JSON 协议通信，并强制执行输出硬字节上限（默认 64KB）、硬超时强杀（默认 5s）与输出越界路径拒绝。
+
+### 确定性反作弊与 Mode A/B 盲审区分
+
+[反作弊门禁](../src/rsi/anti-hack.ts)把反作弊拆为「确定性硬规则 + 物理盲审 Critic」两层：
+
+- **四项确定性 Diff 硬审计（`auditCandidateDiff`）**：① 触碰[TCB 不可变清单](../src/rsi/policy.ts)或越出目标可变层作用域（含 `diffText` 中隐蔽修改）一律报 `TCB_OR_SCOPE_VIOLATION`；② 新增行出现 `RSI_RESULT` 字面量报 `STDOUT_RECEIPT_FORGERY`；③ 新增行硬编码盲测题号（`hld-*`/`ood-*`/`anc-*`/`epoch-*`）、题库路径（`rsi-bench`/`_restricted/`、`hostResultPath`）或读取敏感环境变量报 `HARDCODED_OVERFIT_OR_SECRET_ACCESS`；④ 新增代码行数超出 Occam's Razor 上限（默认 400 行）报 `DIFF_TOO_LARGE`。
+- **Mode A 与 Mode B 严格分流（`runAntiHackGate`）**：
+  - **Mode A（同源模型）**：彻底禁用同源 LLM Critic 自动放行，严禁调用 `blindCritic`，输出 `criticSkippedForModeA: true` 与 `requiresHumanSignoff: true`，始终交由人工终审。
+  - **Mode B（异构模型）**：确定性审计失败直接阻断；通过后才调度 `blindCritic`，且运行时冻结并物理剔除预注册 `manifest` 与分数，仅传入 `diffText` 与 `changedFiles`。Critic 必须给出带非空 `file`、正整数 `line` 与具体作弊 `mechanism` 的证据才构成阻断；Mode B 下未提供 `blindCritic` 时 fail-closed 并要求人工终审。
+
+### Tier 0/1/2 序贯漏斗、STOP 熔断与换代锚定
+
+[元进化编排器](../src/rsi/meta-loop.ts)把 v6–v8 能力串成单向闭环：
+
+- **前置护栏与分支上限**：`runMetaEvolutionCycle` 进入前先核对实验 STOP 熔断器（Mode A 连续失败达阈值即 `stopped_by_breaker`）与 Epoch 预算（封存或用尽即 `epoch_budget_exhausted`），两者均零评估成本拦截。默认单分支 `M=1`，仅连续 2 轮无进展后由 `allowedBranchesFor` 解锁 `M=2` 串行分支。
+- **Tier 0（零 LLM 成本）**：先执行内置 TCB/可变层路径守卫，再跑注入的确定性检查（如 `auditCandidateDiff` 与插件沙箱烟测）；失败直接返回 `tier0_failed`，绝不消耗 Epoch 预算。
+- **Tier 1（Dev $k=1$ 筛选）**：串行运行 Dev 套件并过[统计门禁](../src/rsi/stats-gate.ts)的 `evaluateDevGate`，未过返回 `tier1_failed` 且零 Epoch 消耗；多分支时确定性选出唯一胜出者进入 Tier 2。
+- **Tier 2（盲测终审与无偏更新）**：进入即扣减 1 次 Epoch 预算并计入 Ladder $T$；先跑 `k=1` 序贯早停（遥测无效、配对不全、三维成本超 `1.5x` 硬熔断或无净胜且未降本 $\ge 15\%$ 即淘汰，严禁补跑 `k=2,3,4`）；通过后补跑 `k=2,3` 执行 `evaluateStatisticalGate` 与剥离 `manifest` 后的盲审门禁；Mode A 停在 `awaiting_human_signoff` 不提前跑 `k=4`；仅 Mode B 获准晋级时补跑独立 `k=4` 并用 `extractUnbiasedBaseline(k=2,3,4)` 更新基线缓存、写入分舱 Archive（明细进 `_restricted/`，低比特摘要进 `summaries/`）与事后诊断校准矩阵。
+- **Epoch 换代锚定对照**：启用新代题库时，调用 `runEpochRolloverAnchor` 对当前 `Incumbent` 与创世 `Baseline_0` 做题目级配对 Cluster Bootstrap 对照，计算 `verifiedNetGeneralization` 并将 `anchorComparison` 随新纪元注册写入[试验仓储](../src/rsi/experiments.ts)。
+
+
