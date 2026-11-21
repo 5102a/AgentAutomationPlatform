@@ -1,12 +1,14 @@
 # Agent 自动化平台
 
-本机任务工作台。首个流程用 ACP 已确认的整片，生成一条可预览、可验收的短片。派单后，选段、剪辑和技术验收分别作为持久任务执行。短片通过技术检查后进入人工验收。
+AAP 是通用任务自动化平台，提供持久派单、领域执行、Trace、验收和隔离自迭代。ACP 短片和非 ACP 的 JSONL 汇总是两条已验证的工作流。
+
+[项目知识库](docs/README.md) · [Agent 开发指南](AGENTS.md) · [原始方案与评审](docs/history/original-plan.md) · [当前架构](docs/architecture.md) · [操作手册](docs/operations.md) · [发布及验收证据](docs/history/releases.md)
 
 ## 本机启动
 
 本机试点访问 http://127.0.0.1:8786。双击 `scripts/windows.pyw` 可启动已有构建。脚本用隐藏进程启动项目的服务，日志写入 `.local`。已有项目 PostgreSQL 启用口令认证，只在回环地址监听。
 
-从干净工作区准备 Node.js 26 LTS、pnpm 11.22、PostgreSQL 18、FFmpeg 与 ffprobe。按 `.env.example` 配置 `.env`，将 ACP 运行路径设为包含人工确认回执与整句选段的整片目录。安装 `pnpm install --frozen-lockfile --ignore-scripts`。首次打开前通过 Python 的无控制台入口构建。
+从干净工作区准备 Node.js 26.13.1–26.x、pnpm 11.22.0、PostgreSQL 18、FFmpeg 与 ffprobe。按 `.env.example` 配置 `.env`，将 ACP 运行路径设为包含人工确认回执与整句选段的整片目录。安装 `pnpm install --frozen-lockfile --ignore-scripts`。首次打开前通过 Python 的无控制台入口构建。
 
 ```text
 pythonw.exe scripts/windows.pyw build
@@ -22,13 +24,13 @@ PostgreSQL 可由外部本机实例提供。当前工作区的便携运行时位
 
 ```text
 pythonw.exe scripts/windows.pyw release pack --sha <40位提交SHA>
-pythonw.exe scripts/windows.pyw release verify
+pythonw.exe scripts/windows.pyw release verify --sha <40位提交SHA>
 pythonw.exe scripts/windows.pyw release activate --sha <40位提交SHA>
 pythonw.exe scripts/windows.pyw release rollback
 pythonw.exe scripts/windows.pyw release status
 ```
 
-`activate` 先校验目标发行再原子写 `.local/releases/active.json`，保留旧发行和 `.local/releases/history.jsonl` 审计。`rollback` 只移动该受控指针。`start` 读取并校验活动发行，失败即拒绝启动；没有活动发行时仍启动原默认构建。发行启动会设置 `AAP_RELEASE_SHA`，`GET /api/v1/version` 与 SDK 的 `getRelease()` 返回实际版本 SHA，可用它核对运行的发行。切换与回滚不触碰数据库、用户文件、PostgreSQL 身份和在途工单；未知派单回执仍走既有对账，只有精确会话才结算。第八阶段通过后关闭原路线图派单，持续自迭代使用独立的工作单与确认队列。
+`activate` 先校验目标发行再原子写 `.local/releases/active.json`，保留旧发行和 `.local/releases/history.jsonl` 审计。`rollback` 只移动该受控指针。`start` 读取并校验活动发行，失败即拒绝启动；没有活动发行时仍启动原默认构建。发行启动会设置 `AAP_RELEASE_SHA`，`GET /api/v1/version` 与 SDK 的 `getRelease()` 返回实际版本 SHA，可用它核对运行的发行。切换与回滚不触碰数据库、用户文件、PostgreSQL 身份和在途工单；未知派单回执仍走既有对账，只有精确会话才结算。第八阶段通过后关闭原路线图派单，持续自迭代使用独立的工单、自动验收和发行记录。
 
 ## 模块
 
@@ -45,6 +47,8 @@ pythonw.exe scripts/windows.pyw release status
 任务版本与步骤租约在提交时再次核对。旧回执进入 Trace。下游按已完成步骤的 ID 读取固定输入。同一个派单请求 ID 可以安全重试，改计划会创建新版本。单机产物按步骤 ID 原子落盘，验收回执和交付决定都核对实际文件的 SHA-256。技术检查包含时长、画幅、帧率、全片解码和音轨电平，看片与最终决定由人完成。
 
 ## 程序接入
+
+普通任务可提交通用 `goal`，包含 `objective`（目标）、`acceptance`（验收条件）和可选 `constraints`（约束）。目标与任务版本一起保存，写入 Trace，并随步骤租约交给执行器。重规划时省略 `goal` 会沿用原目标。工作台的「新建通用目标任务」可从已注册工作流中选择执行能力。业务输入的校验由所选工作流负责，普通任务的产物验收仍由执行能力和当前工作流负责。
 
 `@aap/sdk` 提供工作流与输入 Schema 发现、派单、读取任务、改计划、验收和事件地址。安装构建后的 SDK 压缩包即可使用。动作重试时沿用原请求 ID。
 
@@ -86,6 +90,8 @@ pythonw.exe scripts/windows.pyw browser-test
 ## 受控自迭代
 
 开启 `AAP_RSI_ENABLED=1` 后，八阶段验收完成即进入持续自迭代。以 PostgreSQL 中真实的 `task.review` Trace 为输入，当前登记 SSE 空闲心跳和任务产物预览缓存两个选题。调度器按登记顺序选取未处理且基线可复现的问题，预览选题从真实送审 Trace 获取产物并探测线上响应头。每个配方对应一个持久工单，保留 Trace 版本与游标、基线、会话、候选和独立评测回执。设置 `AAP_RSI_CONTINUOUS=0` 可暂停持续派单。
+
+可通过 `AAP_RSI_GOAL_FILE` 指定本地主机上的目标配置文件，字段为 `objective`、可选 `constraints` 和按优先级排列的 `topics`。`topics` 使用已登记的选题 ID，例如 `11-sse-heartbeat`、`12-preview-cache`。派单时封存目标与独立评测的验收项，已派工单继续按原快照运行。新增选题时登记对应的 Trace 证据、受控执行范围和独立评测，调度器沿用同一套目标、去重和晋级逻辑。
 
 T3 Code 固定使用 DeepSeek V4.1 Flash，思考强度 High。初稿仅改了允许的文件但内容未通过精确补丁检查时，可对同一工作树、同一 High 会话续派一次修正，按新运行 ID 独立对账。工作台「自迭代进度」和 `@aap/sdk` 的 `listImprovements()` 展示候选、改动和评测。用同一条 Trace 独立回放基线和候选，只有候选通过全部检查、基线对照检查有效且目标指标确有改进时才自动验收。自动验收绑定候选 SHA 与评测回执。版本发布有独立入口。
 

@@ -16,6 +16,7 @@ export const stepRequest = Type.Object({
     capability: Type.String({ minLength: 1 }),
     version: Type.Integer({ minimum: 1 }), attempt: Type.Integer({ minimum: 1 }),
     input: jsonObject,
+    goal: Type.Optional(jsonObject),
     upstreams: Type.Record(Type.String(), Type.Object({ stepId: uuid, output: jsonObject })),
   }),
 });

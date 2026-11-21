@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { localBackend, type Claim } from '@aap/core';
+import { Type } from 'typebox';
+import { Check } from 'typebox/value';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -13,7 +16,7 @@ import {
   verifyReviewEvidence, workOrderKey, type ReviewReceipt, type TrustedEvaluator,
 } from '../src/rsi/review.ts';
 import { heartbeatStage, previewCacheStage, stages } from '../src/rsi/plan.ts';
-import { continuousWorkOrders, readContinuousRsi, selectImprovementTrace } from '../src/rsi/continuous.ts';
+import { continuousWorkOrders, loadImprovementGoal, readContinuousRsi, selectImprovementTrace } from '../src/rsi/continuous.ts';
 import { PgTasks } from '../src/postgres/tasks.ts';
 import { createApi } from '../src/server/http.ts';
 
@@ -372,7 +375,18 @@ test('持续自迭代跨连接去重，只自动验收有基线改进证据的�
       const next = await selectImprovementTrace(restarted, previewCacheStage, probe('public, max-age=0'));
       assert.equal(next?.preview?.cacheControl, 'public, max-age=0');
       assert.equal(next?.cursor, source.cursor);
-      await seedRsi(restarted, previewCacheStage, candidate, next!);
+      const profileFile = join(dir, 'goal.json');
+      const profile = { objective: '保护任务交付物的隐私与完整性', constraints: ['只读生产产物'], topics: [previewCacheStage] };
+      await writeFile(profileFile, JSON.stringify(profile));
+      assert.deepEqual(await loadImprovementGoal(profileFile), profile);
+      await writeFile(profileFile, JSON.stringify({ ...profile, topics: ['unregistered'] }));
+      await assert.rejects(loadImprovementGoal(profileFile), /已登记/);
+      const goal = { objective: profile.objective, constraints: profile.constraints, acceptance: recipeForStage(previewCacheStage)!.checks };
+      await seedRsi(restarted, previewCacheStage, candidate, next!, goal);
+      assert.deepEqual((await readRsiStage(pool, previewCacheStage))?.goal, goal);
+      assert.equal((await seedRsi(pool, previewCacheStage, candidate, next!, goal)).stage, previewCacheStage);
+      await assert.rejects(seedRsi(pool, previewCacheStage, candidate, next!, { ...goal, objective: '不同优化目标' }), /不同的优化目标/);
+      assert.deepEqual((await continuousWorkOrders(pool)).find(item => item.stage === previewCacheStage)?.goal, goal);
       assert.deepEqual((await readContinuousRsi(pool)).map(row => [row.stage, row.state]), [
         [heartbeatStage, 'approved'], [previewCacheStage, 'queued'],
       ]);
@@ -383,6 +397,74 @@ test('持续自迭代跨连接去重，只自动验收有基线改进证据的�
     await pool.end();
     await restarted.end();
     await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('通用目标通过已注册工作流运行，并与版本、幂等及 Trace 绑定', { skip }, async () => {
+  const schema = `aap_goal_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const dir = await mkdtemp(join(tmpdir(), 'aap-goal-contract-'));
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await migrate(pool);
+    const tasks = new PgTasks(pool);
+    const inputSchema = Type.Object({ records: Type.Array(Type.String(), { minItems: 1 }) }, { additionalProperties: false });
+    const flow = { key: 'records.audit.v1', steps: [{ key: 'audit', capability: 'records.audit', needs: [] }], deliveryStep: 'audit' };
+    const app = await createApi(tasks, null, { port: 8786, uiDir: dir, artifactDir: dir, workflows: [
+      { flow, title: '记录检查', inputSchema, accepts: input => Check(inputSchema, input) },
+    ] });
+    try {
+      const headers = { host: '127.0.0.1:8786', 'x-aap-client': 'sdk', 'idempotency-key': randomUUID() };
+      const list = await app.inject({ method: 'GET', url: '/api/v1/workflows', headers });
+      assert.ok(list.json().some((item: { id: string }) => item.id === flow.key));
+      const input = { records: ['A', 'B'] };
+      const goal = { objective: '检查交接记录', acceptance: ['返回记录条数'], constraints: ['只处理输入记录'] };
+      const payload = { workflow: flow.key, title: '交接记录检查', input, goal };
+      const submit = (body: unknown) => app.inject({ method: 'POST', url: '/api/v1/tasks', headers, payload: body as object });
+      assert.equal((await submit({ ...payload, input: { lines: ['{}'] } })).statusCode, 400);
+      assert.equal((await submit({ ...payload, goal: { ...goal, objective: '   ' } })).statusCode, 400);
+      const created = await submit(payload);
+      assert.equal(created.statusCode, 201);
+      const { id } = created.json();
+      assert.equal((await submit(payload)).statusCode, 200);
+      assert.equal((await submit({ ...payload, goal: { ...goal, objective: '换一个目标' } })).statusCode, 409);
+      const claim = await tasks.claim(4000);
+      assert.ok(claim);
+      assert.equal(claim.taskId, id);
+      assert.deepEqual(claim.goal, goal);
+      assert.deepEqual(claim.input, input);
+      const backend = localBackend(new Map([['records.audit', async (work: Claim) => {
+        assert.deepEqual(work.goal, goal);
+        const count = (work.input.records as string[]).length;
+        return { count, artifactId: work.stepId, sha256: candidate };
+      }]]));
+      assert.equal(await tasks.finish(claim, { output: await backend.execute(claim, new AbortController().signal) }), true);
+      const done = await tasks.snapshot(id);
+      assert.equal(done.task.status, 'review');
+      assert.equal(done.steps[0].output?.count, 2);
+      assert.deepEqual(done.task.goal, goal);
+      assert.deepEqual(done.events[0].data.goal, goal);
+      const replan = (version: number, changedGoal?: typeof goal) => app.inject({ method: 'POST',
+        url: `/api/v1/tasks/${id}/replan`, headers,
+        payload: { version, input, ...(changedGoal ? { goal: changedGoal } : {}) } });
+      assert.equal((await replan(1)).statusCode, 200);
+      assert.deepEqual((await tasks.snapshot(id)).task.goal, goal);
+      const newGoal = { ...goal, objective: '重新检查记录' };
+      assert.equal((await replan(2, newGoal)).statusCode, 200);
+      const replanned = await tasks.snapshot(id);
+      assert.equal(replanned.task.version, 3);
+      assert.deepEqual(replanned.task.goal, newGoal);
+      assert.deepEqual(replanned.events[0].data.goal, goal);
+      assert.deepEqual((await tasks.claim(4000))?.goal, newGoal);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     await admin.end();
     await rm(dir, { recursive: true, force: true });
   }

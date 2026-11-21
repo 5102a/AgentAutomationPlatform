@@ -1,6 +1,12 @@
 # Agent 开发指南
 
-始终用中文沟通。读 README.md 和要修改的模块入口，定位所有调用方后再改。
+始终用中文沟通。先读 [项目知识库](docs/README.md) 和要修改的模块入口，定位所有调用方后再改。
+
+## 接手顺序
+
+1. 从[原始意图](docs/history/original-plan.md)和[当前路线](docs/roadmap.md)确认目标、非目标和验收边界。
+2. 用[架构与代码入口](docs/architecture.md)找到权威实现，检查线上 SHA 与工作区是否一致。
+3. 按[操作手册](docs/operations.md)执行，依据[工作方法](docs/agent-workflow.md)留下可复现回执和最新状态。更新受影响的文档，运行 `docs-check`。
 
 ## 工程入口
 

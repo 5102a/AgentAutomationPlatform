@@ -12,7 +12,7 @@ import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, reconcileSession,
   type AgentExecutor, type ExecutionIdentity, type HarnessSpec, type WorkOrder,
 } from './executor.ts';
-import { readContinuousRsi, selectImprovementTrace } from './continuous.ts';
+import { loadImprovementGoal, readContinuousRsi, selectImprovementTrace } from './continuous.ts';
 import { canContinueT3 } from './t3-session.ts';
 import { nextRsiStage, promoteRsi, readRsi, readRsiStage, seedRsi, type RsiRow } from './store.ts';
 import {
@@ -85,6 +85,11 @@ export interface RsiRunOptions {
 
 export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOptions = {}) {
   const root = await realpath(process.cwd());
+  const goalFile = process.env.AAP_RSI_GOAL_FILE;
+  const policy = goalFile ? await loadImprovementGoal(resolve(root, goalFile)).catch(() => {
+    console.error('RSI 优化目标配置无效，暂停选取新工单。');
+    return null;
+  }) : undefined;
   const rsiRoot = join(root, '.local', 'rsi');
   await mkdir(rsiRoot, { recursive: true });
   const hooks = join(rsiRoot, 'empty-hooks');
@@ -426,7 +431,10 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       const stored = await readContinuousRsi(pool);
       row = stored.find(order => !['approved', 'rejected', 'blocked'].includes(order.state));
       if (!row) {
-        const eligible = continuousTopics.filter(topic => !stored.some(order => order.stage === topic.id));
+        if (policy === null) return;
+        const priorities = policy
+          ? policy.topics.map(id => continuousTopics.find(topic => topic.id === id)!) : continuousTopics;
+        const eligible = priorities.filter(topic => !stored.some(order => order.stage === topic.id));
         if (!eligible.length) return;
         const base = process.env.AAP_RELEASE_SHA ?? await git(['rev-parse', 'HEAD']);
         if (!shaPattern.test(base)) throw new Error('无效的自迭代基线');
@@ -440,7 +448,13 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
               source[edit.file].split(edit.before).length !== 2)) continue;
           const trace = await selectImprovementTrace(pool, topic.id);
           if (!trace) continue;
-          await seedRsi(pool, topic.id, base, trace);
+          const recipe = recipeForStage(topic.id, evaluator.id);
+          if (!recipe) continue;
+          await seedRsi(pool, topic.id, base, trace, {
+            objective: policy?.objective ?? topic.title,
+            acceptance: recipe.checks,
+            ...(policy?.constraints ? { constraints: policy.constraints } : {}),
+          });
           break;
         }
         return;
@@ -549,7 +563,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       const instructions = row.stage === '03-aap-phase-01' ? aapRoadmapBrief
         : def?.brief ?? edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
       const { preview: _preview, ...traceReference } = row.trace;
-      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(traceReference)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
+      const goalBrief = row.goal ? `\n优化任务目标及约束\n${JSON.stringify(row.goal)}\n` : '';
+      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(traceReference)}${goalBrief}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
       let resume = repair ? undefined : row.thread_id ?? undefined;
       if (def) {
         // Never dispatch until the previous phase passed and its exact candidate still

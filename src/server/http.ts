@@ -1,4 +1,5 @@
 import fastify, { type FastifyReply } from 'fastify';
+import type { JsonObject } from '@aap/core';
 import fastifyStatic from '@fastify/static';
 import { once } from 'node:events';
 import { PassThrough } from 'node:stream';
@@ -17,13 +18,22 @@ import { readObservability } from './observability.ts';
 import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
-import { PgTasks, TaskConflict, TaskMissing } from '../postgres/tasks.ts';
+import { PgTasks, TaskConflict, TaskMissing, type Workflow } from '../postgres/tasks.ts';
 
 const idParams = Type.Object({ id: uuid });
 const prefix = '/api/v1';
 
+export interface RegisteredWorkflow {
+  readonly title: string;
+  readonly inputSchema: object;
+  readonly flow: Workflow;
+  readonly accepts: (input: unknown) => boolean;
+  readonly prepare?: (input: JsonObject, previous?: JsonObject) => JsonObject;
+}
+
 export async function createApi(tasks: PgTasks, source: Source | null, options: {
   port: number; artifactDir: string; uiDir: string;
+  workflows?: readonly RegisteredWorkflow[];
 }) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
@@ -34,17 +44,21 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   const summary = jsonlWorkflow();
   // The ACP workflow is only registered when a confirmed source is configured.
   // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflow.
-  const workflows = [
-    ...(source ? [{ id: workflow.key, title: 'ACP 短片', inputSchema: clipInput, flow: workflow,
-      accepts: (input: unknown) => Check(clipInput, input) }] : []),
-    { id: summary.key, title: '本地 JSON 行汇总', inputSchema: jsonlInput, flow: summary,
-      accepts: acceptsJsonlInput },
+  const workflows: RegisteredWorkflow[] = [
+    ...(source ? [{
+      title: 'ACP 短片', inputSchema: clipInput, flow: workflow,
+      accepts: (input: unknown) => Check(clipInput, input),
+      prepare: (input: JsonObject, previous?: JsonObject) => {
+        if (previous && previous.sourceRef !== source.sourceRef) throw new TaskConflict('原计划冻结的 ACP 母片不可用。');
+        return { targetSeconds: input.targetSeconds, sourceRef: source.sourceRef };
+      },
+    }] : []),
+    { title: '本地 JSON 行汇总', inputSchema: jsonlInput, flow: summary, accepts: acceptsJsonlInput },
+    ...(options.workflows ?? []),
   ];
+  const registry = new Map(workflows.map(item => [item.flow.key, item]));
+  if (registry.size !== workflows.length) throw new Error('工作流注册 ID 重复。');
   const roadmap = new PgRoadmap(tasks.pool);
-  const planInput = (targetSeconds: number) => {
-    if (!source) throw new TaskConflict('当前服务未配置 ACP 母片。');
-    return { targetSeconds, sourceRef: source.sourceRef };
-  };
   const app = fastify({
     bodyLimit: 262144, logger: true,
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
@@ -100,20 +114,18 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   app.get(`${prefix}/observability`, async (_, reply) =>
     reply.header('cache-control', 'no-store').send(await readObservability(tasks.pool)));
   app.get(`${prefix}/workflows`, async () =>
-    workflows.map(({ id, title, inputSchema }) => ({ id, title, inputSchema })));
+    workflows.map(({ flow, title, inputSchema }) => ({ id: flow.key, title, inputSchema })));
   app.get(`${prefix}/tasks`, async (_, reply) => reply.header('cache-control', 'no-store').send(await tasks.list()));
   app.post<{ Body: Submit }>(`${prefix}/tasks`, { schema: { body: submitBody } }, async (request, reply) => {
-    const selected = workflows.find(item => item.id === request.body.workflow);
+    const selected = registry.get(request.body.workflow);
     if (!selected) return reply.code(400).send({ message: '当前服务未注册该工作流。' });
     if (!selected.accepts(request.body.input)) {
       return reply.code(400).send({ message: '请求参数或内容格式无效。' });
     }
     const key = request.headers['idempotency-key'];
     if (!Check(uuid, key)) return reply.code(400).send({ message: '派单缺少有效的 Idempotency-Key。' });
-    const input = selected.id === workflow.key
-      ? planInput((request.body.input as { targetSeconds: number }).targetSeconds)
-      : request.body.input;
-    const task = await tasks.submit(key, { title: request.body.title, input }, selected.flow);
+    const input = selected.prepare?.(request.body.input) ?? request.body.input;
+    const task = await tasks.submit(key, { title: request.body.title, input, goal: request.body.goal }, selected.flow);
     return reply.code(task.created ? 201 : 200).send({ id: task.id });
   });
   app.get<{ Params: { id: string } }>(`${prefix}/tasks/:id`, { schema: { params: idParams } },
@@ -123,17 +135,11 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     schema: { params: idParams, body: replanBody },
   }, async request => {
     const current = (await tasks.snapshot(request.params.id)).task.workflow;
-    const selected = workflows.find(item => item.id === current);
+    const selected = registry.get(current);
     if (!selected) throw new TaskConflict('当前服务未注册该工作流。');
     if (!selected.accepts(request.body.input)) throw new TaskConflict('请求参数或内容格式无效。');
-    return { version: await tasks.replan(request.params.id, request.body.version, selected.flow, old => {
-      if (selected.id === workflow.key) {
-        if (!source) throw new TaskConflict('当前服务未配置 ACP 母片。');
-        if (old.sourceRef !== source.sourceRef) throw new TaskConflict('原计划冻结的 ACP 母片不可用。');
-        return planInput((request.body.input as { targetSeconds: number }).targetSeconds);
-      }
-      return request.body.input;
-    }) };
+    return { version: await tasks.replan(request.params.id, request.body.version, selected.flow,
+      old => selected.prepare?.(request.body.input, old) ?? request.body.input, undefined, request.body.goal) };
   });
 
   app.post<{ Params: { id: string }; Body: TaskDecision }>(`${prefix}/tasks/:id/decision`, {

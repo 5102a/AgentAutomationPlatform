@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import type { TaskDecision, TaskDetail, TaskEvent, TaskStatus, TaskStep, TaskSummary } from '@aap/sdk';
+import type { GoalSpec, TaskDecision, TaskDetail, TaskEvent, TaskStatus, TaskStep, TaskSummary } from '@aap/sdk';
 import { planSteps, type Claim, type JsonObject, type JsonValue, type StepSpec, type WorkQueue } from '@aap/core';
 
 export interface Workflow {
@@ -18,6 +18,14 @@ export interface DelegationRequest {
   key: string;
   title: string;
   input: JsonObject;
+  goal?: GoalSpec;
+}
+
+type SubmitFields = Pick<DelegationRequest, 'title' | 'input' | 'goal'>;
+
+function goalData(goal?: GoalSpec | null): JsonObject {
+  return goal ? { goal: { objective: goal.objective, acceptance: [...goal.acceptance],
+    ...(goal.constraints ? { constraints: [...goal.constraints] } : {}) } } : {};
 }
 
 export class TaskConflict extends Error {}
@@ -35,7 +43,7 @@ interface TaskRow {
   workflow: string;
 }
 
-const summary = `t.id, t.title, t.workflow, t.status, t.version, p.input, t.updated_at AS "updatedAt"`;
+const summary = `t.id, t.title, t.workflow, t.status, t.version, p.input, p.goal, t.updated_at AS "updatedAt"`;
 const runnable = `
   (s.status='queued' OR (s.status='running' AND s.lease_until <= clock_timestamp()))
   AND NOT EXISTS (
@@ -63,27 +71,27 @@ async function event(db: PoolClient, id: string, version: number, kind: string, 
     [id, cursor.event_seq, version, kind, data]);
 }
 
-async function insertTask(db: PoolClient, id: string, fields: { title: string; input: JsonObject }, workflow: Workflow) {
+async function insertTask(db: PoolClient, id: string, fields: SubmitFields, workflow: Workflow) {
   const { rows: [created] } = await db.query<TaskRow>(`
     INSERT INTO tasks(id, title, workflow) VALUES ($1,$2,$3)
     ON CONFLICT (id) DO NOTHING RETURNING *
   `, [id, fields.title, workflow.key]);
   if (!created) {
     const existing = await db.query(
-      'SELECT 1 FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=1 WHERE t.id=$1 AND t.title=$2 AND t.workflow=$3 AND p.input=$4::jsonb',
-      [id, fields.title, workflow.key, fields.input]);
+      'SELECT 1 FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=1 WHERE t.id=$1 AND t.title=$2 AND t.workflow=$3 AND p.input=$4::jsonb AND p.goal IS NOT DISTINCT FROM $5::jsonb',
+      [id, fields.title, workflow.key, fields.input, fields.goal ?? null]);
     if (!existing.rowCount) throw new TaskConflict('这次派单的请求 ID 已绑定另一组输入。');
     return { created: false, task: null };
   }
-  await addPlan(db, created, workflow, fields.input);
+  await addPlan(db, created, workflow, fields.input, fields.goal);
   return { created: true, task: created };
 }
 
-async function addPlan(db: PoolClient, task: TaskRow, workflow: Workflow, input: JsonObject) {
+async function addPlan(db: PoolClient, task: TaskRow, workflow: Workflow, input: JsonObject, goal?: GoalSpec | null) {
   const steps = planSteps(workflow.steps);
   if (steps.at(-1)?.key !== workflow.deliveryStep) throw new Error('验收步骤必须位于计划末尾。');
-  await db.query('INSERT INTO plans(task_id, version, input, delivery_step) VALUES ($1,$2,$3,$4)',
-    [task.id, task.version, input, workflow.deliveryStep]);
+  await db.query('INSERT INTO plans(task_id, version, input, delivery_step, goal) VALUES ($1,$2,$3,$4,$5)',
+    [task.id, task.version, input, workflow.deliveryStep, goal ?? null]);
   for (const [position, step] of steps.entries()) {
     await db.query('INSERT INTO steps(id, task_id, version, key, capability, position) VALUES ($1,$2,$3,$4,$5,$6)',
       [step.id, task.id, task.version, step.key, step.capability, position]);
@@ -159,18 +167,18 @@ export class PgTasks implements WorkQueue {
     }
   }
 
-  async submit(id: string, fields: { title: string; input: JsonObject }, workflow: Workflow) {
+  async submit(id: string, fields: SubmitFields, workflow: Workflow) {
     const title = fields.title.trim();
     if (!title) throw new TaskConflict('任务名称不能为空。');
     return this.transaction(async db => {
-      const result = await insertTask(db, id, { title, input: fields.input }, workflow);
-      if (result.task) await event(db, id, result.task.version, 'task.submitted', { input: fields.input });
+      const result = await insertTask(db, id, { ...fields, title }, workflow);
+      if (result.task) await event(db, id, result.task.version, 'task.submitted', { input: fields.input, ...goalData(fields.goal) });
       return { id, created: result.created };
     });
   }
 
   async replan(id: string, expectedVersion: number, workflow: Workflow,
-    revise: (previous: JsonObject) => JsonObject, upstreams?: readonly TaskUpstream[]) {
+    revise: (previous: JsonObject) => JsonObject, upstreams?: readonly TaskUpstream[], goal?: GoalSpec) {
     return this.transaction(async db => {
       await db.query(`SELECT pg_advisory_xact_lock(${GRAPH_LOCK})`);
       const task = await lockTask(db, id);
@@ -178,8 +186,8 @@ export class PgTasks implements WorkQueue {
         throw new TaskConflict('任务版本已变化或任务已交付。');
       }
       if (task.workflow !== workflow.key) throw new TaskConflict('当前版本缺少原计划的工作流。');
-      const { rows: [previous] } = await db.query<{ input: JsonObject }>(
-        'SELECT input FROM plans WHERE task_id=$1 AND version=$2', [id, task.version]);
+      const { rows: [previous] } = await db.query<{ input: JsonObject; goal: GoalSpec | null }>(
+        'SELECT input, goal FROM plans WHERE task_id=$1 AND version=$2', [id, task.version]);
       const { rows: bound } = await db.query<{ upstream_id: string; upstream_version: number }>(`
         SELECT upstream_id, upstream_version FROM task_dependencies
         WHERE task_id=$1 AND version=$2 ORDER BY upstream_id
@@ -191,10 +199,11 @@ export class PgTasks implements WorkQueue {
       `, [id, task.version]);
       const version = task.version + 1;
       await db.query("UPDATE tasks SET version=$2, status='queued' WHERE id=$1", [id, version]);
-      await addPlan(db, { ...task, version }, workflow, input);
+      const nextGoal = goal ?? previous.goal;
+      await addPlan(db, { ...task, version }, workflow, input, nextGoal);
       const next = upstreams ?? bound.map(row => ({ taskId: row.upstream_id, version: row.upstream_version }));
       await addUpstreams(db, id, version, next);
-      await event(db, id, version, 'task.replanned', { previousVersion: task.version, input, ...upstreamData(next) });
+      await event(db, id, version, 'task.replanned', { previousVersion: task.version, input, ...goalData(nextGoal), ...upstreamData(next) });
       return version;
     });
   }
@@ -224,7 +233,7 @@ export class PgTasks implements WorkQueue {
     const title = request.title.trim();
     if (!title) throw new TaskConflict('任务名称不能为空。');
     if (!request.key || request.key.length > 200) throw new TaskConflict('委派缺少有效的幂等键。');
-    const params = { title, workflow: workflow.key, input: request.input };
+    const params = { title, workflow: workflow.key, input: request.input, ...goalData(request.goal) };
     return this.transaction(async db => {
       await db.query('SELECT pg_advisory_xact_lock(92614003, hashtext($1::text))', [request.key]);
       const { rows: [existing] } = await db.query<{
@@ -254,9 +263,9 @@ export class PgTasks implements WorkQueue {
         throw new TaskConflict('父任务领取凭证已失效，不能发起新委派。');
       }
       const id = randomUUID();
-      const created = await insertTask(db, id, { title, input: request.input }, workflow);
+      const created = await insertTask(db, id, { title, input: request.input, goal: request.goal }, workflow);
       if (!created.task) throw new TaskConflict('子任务创建失败。');
-      await event(db, id, created.task.version, 'task.submitted', { input: request.input });
+      await event(db, id, created.task.version, 'task.submitted', { input: request.input, ...goalData(request.goal) });
       await db.query(`
         INSERT INTO task_delegations(
           idempotency_key, parent_task_id, parent_version, parent_step_id, parent_attempt, child_task_id, request
@@ -296,8 +305,8 @@ export class PgTasks implements WorkQueue {
         ) RETURNING id, key, capability, attempt
       `, [task.id, task.version, leaseMs]);
       if (!step) return null;
-      const { rows: [plan] } = await db.query<{ input: JsonObject }>(
-        'SELECT input FROM plans WHERE task_id=$1 AND version=$2', [task.id, task.version]);
+      const { rows: [plan] } = await db.query<{ input: JsonObject; goal: JsonObject | null }>(
+        'SELECT input, goal FROM plans WHERE task_id=$1 AND version=$2', [task.id, task.version]);
       const { rows: dependencies } = await db.query<{ id: string; key: string; output: JsonObject }>(`
         SELECT u.id,u.key,u.output FROM dependencies d JOIN steps u ON u.id=d.upstream_id WHERE d.step_id=$1
       `, [step.id]);
@@ -309,6 +318,7 @@ export class PgTasks implements WorkQueue {
       return {
         taskId: task.id, stepId: step.id, key: step.key, capability: step.capability,
         version: task.version, attempt: step.attempt, input: plan.input, upstreams,
+        ...(plan.goal ? { goal: plan.goal } : {}),
       };
     });
   }

@@ -1,14 +1,22 @@
 export type JsonValue = null | boolean | string | number | JsonValue[] | JsonObject;
 export type JsonObject = { [key: string]: JsonValue };
 
+export interface GoalSpec {
+  readonly objective: string;
+  readonly acceptance: readonly string[];
+  readonly constraints?: readonly string[];
+}
+
 export interface CreateTask {
   workflow: string;
   title: string;
   input: JsonObject;
+  goal?: GoalSpec;
 }
 export interface ReplanTask {
   version: number;
   input: JsonObject;
+  goal?: GoalSpec;
 }
 export interface TaskDecision {
   version: number;
@@ -26,6 +34,7 @@ export interface TaskSummary {
   status: TaskStatus;
   version: number;
   input: JsonObject;
+  goal?: GoalSpec | null;
   updatedAt: string;
 }
 
@@ -151,6 +160,7 @@ export interface Observability {
 export interface Improvement {
   readonly stage: string;
   readonly title: string;
+  readonly goal?: GoalSpec | null;
   readonly status: 'queued' | 'dispatching' | 'running' | 'evaluating' | 'review' | 'approved' | 'rejected' | 'blocked';
   readonly baseSha: string;
   readonly candidateSha: string | null;

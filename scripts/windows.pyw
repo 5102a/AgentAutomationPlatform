@@ -3,6 +3,7 @@ import json
 import msvcrt
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -310,9 +311,16 @@ with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
             run(node(ROOT / "node_modules/typescript/lib/tsc.js", "--build", "tsconfig.build.json"), log, check=True)
             run(node(ROOT / "node_modules/vite/bin/vite.js", "build", "--config", "apps/uig/vite.config.ts"), log, check=True)
         elif mode == "test":
-            run(node("--test", "--test-isolation=none", "tests/core.test.ts", "tests/postgres.test.ts",
-                     "tests/delivery.test.ts", "tests/rsi.test.ts", "tests/executor.test.ts", "tests/herdr-batch.test.ts",
-                     "tests/roadmap.test.ts", "tests/ledger.test.ts", "tests/ledger-executor.test.ts"), log, check=True)
+            argv = shlex.split(json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]["test"])
+            if argv[:2] != ["node", "--test"]:
+                raise RuntimeError("package.json test must use the Node test runner")
+            run(node(*argv[1:]), log, check=True)
+        elif mode == "release":
+            run(node(ROOT / "scripts/aap-release.mjs", *sys.argv[2:]), log, check=True)
+        elif mode in ("backup", "restore"):
+            run(node(ROOT / "scripts/aap-backup.mjs", mode, *sys.argv[2:]), log, check=True)
+        elif mode == "docs-check":
+            run([NODE, ROOT / "scripts/check-docs.mjs"], log, check=True)
         elif mode == "browser-test":
             run(node("tests/browser.e2e.ts"), log, check=True)
         else:

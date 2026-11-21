@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createClient, type Observability, type TaskDetail, type TaskStatus, type TaskStep, type Workbench } from '@aap/sdk';
+import { createClient, type CreateTask, type Observability, type TaskDetail, type TaskStatus, type TaskStep, type Workbench } from '@aap/sdk';
 import { Improvements } from './improvements.tsx';
+import { GoalTaskForm } from './goal-task.tsx';
 import './style.css';
 
 const client = createClient();
@@ -124,7 +125,10 @@ function App() {
   function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!board) return;
-    const body = { workflow: board.workflow, title: (title || defaultTitle).trim(), input: { targetSeconds: target } };
+    dispatch({ workflow: board.workflow, title: (title || defaultTitle).trim(), input: { targetSeconds: target } });
+  }
+
+  function dispatch(body: CreateTask) {
     const payload = JSON.stringify(body);
     if (pendingRequest.current?.payload !== payload) pendingRequest.current = { key: crypto.randomUUID(), payload };
     const key = pendingRequest.current.key;
@@ -179,6 +183,7 @@ function App() {
             </label>
             <button className="primary full" type="submit" disabled={busy || !connected}>派发短片任务</button>
           </form>
+          <GoalTaskForm disabled={busy || !connected} dispatch={dispatch} />
         </section>
         <section className="panel list">
           <h2>最近任务</h2>
@@ -221,6 +226,12 @@ function App() {
                 <h1>{detail.task.title}</h1></div>
               <Status status={detail.task.status} />
             </div>
+
+            {detail.task.goal && <section aria-label="任务目标">
+              <p><strong>{detail.task.goal.objective}</strong></p>
+              <ul>{detail.task.goal.acceptance.map((criterion, index) => <li key={index}>{criterion}</li>)}</ul>
+              {detail.task.goal.constraints && <p className="muted">{detail.task.goal.constraints.join(' · ')}</p>}
+            </section>}
 
             <ol className="steps" aria-label="执行步骤">
               {currentSteps.map(step => <li key={step.id} data-state={step.status}>

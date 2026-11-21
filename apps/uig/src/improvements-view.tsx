@@ -53,6 +53,7 @@ export function ImprovementsView({ orders, error }: {
     {!orders && !error && <p className="muted">读取中…</p>}
     {orders?.map(order => <article className="improvement-item" key={order.stage}>
       <div className="work-heading"><h3>{order.title}</h3><span className={`status ${order.status === 'approved' ? 'delivered' : order.status}`}>{labels[order.status]}</span></div>
+      {order.goal && order.goal.objective !== order.title && <p className="muted">{order.goal.objective}</p>}
       <ImprovementFlow status={order.status} candidateSha={order.candidateSha} />
       <div className="improvement-details">
         <section className="improvement-evidence">

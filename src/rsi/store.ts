@@ -1,3 +1,4 @@
+import type { GoalSpec } from '@aap/sdk';
 import type { Pool } from 'pg';
 import { continuousStages, isContinuousStage, stages, type StageId } from './plan.ts';
 import {
@@ -11,6 +12,7 @@ export interface RsiRow {
   updated_at: Date;
   base_sha: string;
   trace: TraceReference;
+  goal: GoalSpec | null;
   project_id: string | null;
   thread_id: string | null;
   candidate_sha: string | null;
@@ -24,7 +26,7 @@ export interface RsiRow {
 }
 
 export const rsiColumns = `
-  stage, state, updated_at, base_sha, trace, project_id, thread_id, candidate_sha,
+  stage, state, updated_at, base_sha, trace, goal, project_id, thread_id, candidate_sha,
   evidence, work_order, dedupe_key, review_id
 `;
 
@@ -59,16 +61,22 @@ export async function seedRsi(
   stage: string,
   baseSha: string,
   trace: TraceReference,
+  goal?: GoalSpec,
 ): Promise<RsiRow> {
   const dedupe = workOrderKey(stage, trace);
   const workOrder = stageWorkOrder(stage);
   await pool.query(
-    'INSERT INTO rsi_stages(stage,base_sha,trace,work_order,dedupe_key) VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING',
-    [stage, baseSha, trace, workOrder, dedupe]);
+    'INSERT INTO rsi_stages(stage,base_sha,trace,work_order,dedupe_key,goal) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING',
+    [stage, baseSha, trace, workOrder, dedupe, goal ?? null]);
   const row = await readRsiStage(pool, stage);
   if (!row) throw new Error('阶段工作单创建失败。');
   if (row.dedupe_key !== null && row.dedupe_key !== dedupe) {
     throw new Error('同一阶段已绑定不同的真实 Trace 工作单。');
+  }
+  if (goal && (!row.goal || goal.objective !== row.goal.objective ||
+      JSON.stringify(goal.acceptance) !== JSON.stringify(row.goal.acceptance) ||
+      JSON.stringify(goal.constraints ?? []) !== JSON.stringify(row.goal.constraints ?? []))) {
+    throw new Error('同一阶段已绑定不同的优化目标。');
   }
   if (row.base_sha !== baseSha) {
     throw new Error('同一阶段工作单的基线不一致。');

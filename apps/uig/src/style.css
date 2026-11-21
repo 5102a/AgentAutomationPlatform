@@ -32,6 +32,9 @@ h2 { font-size: 17px; line-height: 1.4; }
 .panel { background: #fff; border: 1px solid var(--line); border-radius: 14px; }
 .compose, .list, .status-panel, .work, .trace, .empty { padding: 21px; }
 .compose form { display: grid; gap: 13px; }
+.goal-form { border-top: 1px solid var(--line); margin-top: 14px; padding-top: 12px; }
+.goal-form form { margin-top: 12px; }
+.goal-form select, .goal-form textarea { width: 100%; min-width: 0; padding: 8px 10px; border: 1px solid var(--line); border-radius: 7px; background: white; color: var(--ink); font: inherit; }
 .source { margin: 15px 0; padding: 11px 12px; display: grid; grid-template-columns: 1fr auto; gap: 2px 8px; align-items: center; border-radius: 9px; background: #eef4ee; }
 .source .mini-label { grid-column: 1 / -1; }
 .mini-label, .aspect, .muted, small { color: var(--muted); font-size: 13px; }

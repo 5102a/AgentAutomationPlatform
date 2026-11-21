@@ -1,8 +1,26 @@
+import { readFile } from 'node:fs/promises';
 import type { Improvement } from '@aap/sdk';
+import { Type } from 'typebox';
+import { Check } from 'typebox/value';
+import { goalBody } from '../contracts.ts';
 import type { Pool } from 'pg';
-import { continuousStages, continuousTopics, previewCacheStage, type ContinuousStage } from './plan.ts';
+import { continuousStages, continuousTopics, isContinuousStage, type ContinuousStage } from './plan.ts';
 import type { TraceReference } from './review.ts';
 import { rsiColumns, type RsiRow } from './store.ts';
+
+const policySchema = Type.Object({
+  objective: goalBody.properties.objective,
+  constraints: goalBody.properties.constraints,
+  topics: Type.Array(Type.String(), { minItems: 1, uniqueItems: true }),
+}, { additionalProperties: false });
+
+export async function loadImprovementGoal(file: string) {
+  const policy: unknown = JSON.parse(await readFile(file, 'utf8'));
+  if (!Check(policySchema, policy) || !policy.topics.every(isContinuousStage)) {
+    throw new Error('优化目标配置无效，topics 必须使用已登记的选题 ID。');
+  }
+  return policy;
+}
 
 export async function selectImprovementTrace(
   pool: Pool,
@@ -12,7 +30,7 @@ export async function selectImprovementTrace(
       method: 'HEAD', signal: AbortSignal.timeout(5000), redirect: 'error',
     }),
 ): Promise<TraceReference | undefined> {
-  const preview = stage === previewCacheStage;
+  const preview = continuousTopics.find(topic => topic.id === stage)?.evidence === 'public-preview';
   const { rows } = await pool.query<TraceReference & {
     artifactId: string | null; sha256: string | null; workflow: string;
   }>(`
@@ -46,7 +64,7 @@ export async function readContinuousRsi(pool: Pool) {
 
 export async function continuousWorkOrders(pool: Pool) {
   const { rows } = await pool.query<Omit<Improvement, 'title'>>(`
-    SELECT s.stage, s.state AS status, s.base_sha AS "baseSha", s.candidate_sha AS "candidateSha", s.trace,
+    SELECT s.stage, s.goal, s.state AS status, s.base_sha AS "baseSha", s.candidate_sha AS "candidateSha", s.trace,
            s.thread_id AS "sessionId", r.id AS "reviewId", r.checks,
            r.receipt->'baselineChecks' AS "baselineChecks",
            s.evidence->>'diff' AS diff, s.evidence->>'reason' AS reason,

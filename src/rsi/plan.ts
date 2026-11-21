@@ -13,8 +13,8 @@ export const stages = [
 export const heartbeatStage = '11-sse-heartbeat';
 export const previewCacheStage = '12-preview-cache';
 export const continuousTopics = [
-  { id: heartbeatStage, title: 'SSE 空闲连接缺少心跳' },
-  { id: previewCacheStage, title: '产物预览的禁止缓存响应头被覆盖' },
+  { id: heartbeatStage, title: 'SSE 空闲连接缺少心跳', evidence: 'task-review' },
+  { id: previewCacheStage, title: '产物预览的禁止缓存响应头被覆盖', evidence: 'public-preview' },
 ] as const;
 export const continuousStages = continuousTopics.map(topic => topic.id);
 export type ContinuousStage = typeof continuousStages[number];

@@ -39,6 +39,7 @@ export interface Claim {
   version: number;
   attempt: number;
   input: JsonObject;
+  goal?: JsonObject;
   upstreams: Record<string, { stepId: string; output: JsonObject }>;
 }
 

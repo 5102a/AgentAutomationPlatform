@@ -1,0 +1,514 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-11-21T02:36:08.759Z",
+  "environment": "local production, local isolated test PostgreSQL",
+  "sources": {
+    "production": [
+      "GET /api/v1/version",
+      "GET /api/v1/aap/roadmap",
+      "GET /api/v1/aap/improvements",
+      "GET /api/v1/workflows"
+    ],
+    "archived": "摘录本机阶段验收、发布验收、模型对账与构建测试回执；去除业务标识、真实媒体和模型会话标识。"
+  },
+  "production": {
+    "release": "6fa7ed3d094abd2e25e03d64709bfafa7f623b9a",
+    "workflows": [
+      "mv.excerpt.v1",
+      "local.jsonl-summary.v1"
+    ]
+  },
+  "roadmap": [
+    {
+      "phaseNo": 1,
+      "title": "任务清单持久化",
+      "status": "passed",
+      "baseline": "19efdcfe9da6e1289d74314387328b32ad36c657",
+      "candidate": "9e1f3f0707d109ba06cb6383b88aee15a247adc7",
+      "checks": {
+        "oracle": true,
+        "typecheck": true,
+        "apiUpgrade": true,
+        "regression": true,
+        "commitVerified": true,
+        "runtimeRestart": true,
+        "databaseRecovery": true,
+        "liveTraceVerified": true
+      },
+      "verifiedAt": "2026-11-20T19:02:15.437Z"
+    },
+    {
+      "phaseNo": 2,
+      "title": "任务内核",
+      "status": "passed",
+      "baseline": "9e1f3f0707d109ba06cb6383b88aee15a247adc7",
+      "candidate": "0bcf46b5c50a5b28cb304a3fd5ff4da64ea36e91",
+      "checks": {
+        "typecheck": true,
+        "regression": true,
+        "commitVerified": true,
+        "runtimeRestart": true,
+        "databaseUpgrade": true,
+        "databaseRecovery": true,
+        "workerAndConcurrency": true,
+        "unchangedBusinessTask": true
+      },
+      "verifiedAt": "2026-11-20T19:20:56.501Z"
+    },
+    {
+      "phaseNo": 3,
+      "title": "执行适配",
+      "status": "passed",
+      "baseline": "0bcf46b5c50a5b28cb304a3fd5ff4da64ea36e91",
+      "candidate": "28398f540084e35e6b027d10a59e5895b2cc89e0",
+      "checks": {
+        "tests": true,
+        "realHerdr": true,
+        "typecheck": true,
+        "t3LostReceipt": true,
+        "commitVerified": true,
+        "hiddenLauncher": true,
+        "runtimeRestart": true,
+        "databaseCompatibility": true,
+        "unchangedBusinessTask": true
+      },
+      "verifiedAt": "2026-11-20T19:51:08.987Z"
+    },
+    {
+      "phaseNo": 4,
+      "title": "权限与预算",
+      "status": "passed",
+      "baseline": "28398f540084e35e6b027d10a59e5895b2cc89e0",
+      "candidate": "24bd1b52eb878270efa6eafab8db24300f6ff0df",
+      "checks": {
+        "tests": true,
+        "typecheck": true,
+        "runnerLedger": true,
+        "commitVerified": true,
+        "runtimeRestart": true,
+        "grantRevocation": true,
+        "ledgerConcurrency": true,
+        "databaseCompatibility": true,
+        "unchangedBusinessTask": true,
+        "externalReconciliation": true
+      },
+      "verifiedAt": "2026-11-20T20:10:08.197Z"
+    },
+    {
+      "phaseNo": 5,
+      "title": "Trace 自迭代",
+      "status": "passed",
+      "baseline": "24bd1b52eb878270efa6eafab8db24300f6ff0df",
+      "candidate": "848c79d637319875ef76479a16ce4fc73c7c05ae",
+      "checks": {
+        "tests": true,
+        "trueTrace": true,
+        "typecheck": true,
+        "normalRunner": true,
+        "authorityBound": true,
+        "commitVerified": true,
+        "runtimeRestart": true,
+        "singleDispatch": true,
+        "failedReviewRetained": true,
+        "independentBenchmark": true,
+        "restartWithLostReply": true,
+        "databaseCompatibility": true,
+        "unchangedBusinessTask": true,
+        "wrongBaselineRejected": true,
+        "unlinkedEvidenceRejected": true
+      },
+      "verifiedAt": "2026-11-20T20:45:03.489Z"
+    },
+    {
+      "phaseNo": 6,
+      "title": "业务交付",
+      "status": "passed",
+      "baseline": "848c79d637319875ef76479a16ce4fc73c7c05ae",
+      "candidate": "b13ea230d64f676a003f9436c412d0b579a449d8",
+      "checks": {
+        "tests": true,
+        "typecheck": true,
+        "acpRealSdk": true,
+        "mediaCancel": true,
+        "stage07Gate": true,
+        "nonAcpRealSdk": true,
+        "commitVerified": true,
+        "runtimeRestart": true,
+        "realRoleRestart": true,
+        "exactEightPhases": true,
+        "nonAcpStandalone": true,
+        "invalidAtBoundary": true,
+        "sameArtifactReceipt": true,
+        "unchangedBusinessTask": true
+      },
+      "verifiedAt": "2026-11-20T21:07:31.407Z"
+    },
+    {
+      "phaseNo": 7,
+      "title": "SDK 与观测",
+      "status": "passed",
+      "baseline": "b13ea230d64f676a003f9436c412d0b579a449d8",
+      "candidate": "ae1b5f3cbeded80c767ec2d9e707145799e2a34d",
+      "checks": {
+        "tests": true,
+        "typecheck": true,
+        "workbench": true,
+        "stage08Gate": true,
+        "artifactDigest": true,
+        "auditPreserved": true,
+        "commitVerified": true,
+        "failureCleanup": true,
+        "independentSdk": true,
+        "runtimeRestart": true,
+        "tamperRejected": true,
+        "exactEightPhases": true,
+        "readOnlyRedaction": true,
+        "realDatabaseRestore": true,
+        "unchangedBusinessTask": true,
+        "concurrentSingleRestore": true
+      },
+      "verifiedAt": "2026-11-20T21:22:45.336Z"
+    },
+    {
+      "phaseNo": 8,
+      "title": "发布总验收",
+      "status": "passed",
+      "baseline": "ae1b5f3cbeded80c767ec2d9e707145799e2a34d",
+      "candidate": "82561360a86121b498d078e49138cc59b691b697",
+      "checks": {
+        "tests": true,
+        "typecheck": true,
+        "packVerified": true,
+        "apiContinuity": true,
+        "allPriorStages": true,
+        "commitVerified": true,
+        "runtimeRestart": true,
+        "tamperRejected": true,
+        "liveVersionMatches": true,
+        "oneLaunchOneReceipt": true,
+        "sameExternalSession": true,
+        "realDeepSeekInFlight": true,
+        "realReleaseProcesses": true,
+        "unchangedBusinessTask": true,
+        "tamperedRuntimeRefused": true
+      },
+      "verifiedAt": "2026-11-20T21:46:14.870Z"
+    }
+  ],
+  "phase8Rollback": {
+    "realReleaseProcesses": true,
+    "externalDeepSeek": true,
+    "runningWhenSwitched": true,
+    "continuedAfterRollback": true,
+    "launches": 1,
+    "settlement": 1,
+    "tamperedReleaseRejected": true,
+    "tamperedRuntimeStartupRejected": true,
+    "dependencyContentStillChecked": true,
+    "apiContinuity": true
+  },
+  "releaseHistory": [
+    {
+      "at": "2026-11-20T21:46:10.450Z",
+      "event": "release.packed",
+      "sha": "ae1b5f3cbeded80c767ec2d9e707145799e2a34d"
+    },
+    {
+      "at": "2026-11-20T21:46:11.451Z",
+      "event": "release.packed",
+      "sha": "82561360a86121b498d078e49138cc59b691b697"
+    },
+    {
+      "at": "2026-11-20T21:46:12.031Z",
+      "event": "release.activated",
+      "sha": "ae1b5f3cbeded80c767ec2d9e707145799e2a34d",
+      "previousSha": null
+    },
+    {
+      "at": "2026-11-20T21:46:12.209Z",
+      "event": "release.activated",
+      "sha": "82561360a86121b498d078e49138cc59b691b697",
+      "previousSha": "ae1b5f3cbeded80c767ec2d9e707145799e2a34d"
+    },
+    {
+      "at": "2026-11-21T01:55:56.708Z",
+      "event": "release.packed",
+      "sha": "e0025b0b525fb1b5c500cfac6216be9027b26366"
+    },
+    {
+      "at": "2026-11-21T01:56:14.201Z",
+      "event": "release.activated",
+      "sha": "e0025b0b525fb1b5c500cfac6216be9027b26366",
+      "previousSha": "82561360a86121b498d078e49138cc59b691b697"
+    },
+    {
+      "at": "2026-11-21T02:02:24.142Z",
+      "event": "release.packed",
+      "sha": "525f31f5234102a11b64afdbc42f726aae6e81b8"
+    },
+    {
+      "at": "2026-11-21T02:03:02.092Z",
+      "event": "release.activated",
+      "sha": "525f31f5234102a11b64afdbc42f726aae6e81b8",
+      "previousSha": "e0025b0b525fb1b5c500cfac6216be9027b26366"
+    },
+    {
+      "at": "2026-11-21T02:10:54.046Z",
+      "event": "release.packed",
+      "sha": "3be81e3ebaace947fa3723ec0be2555514e9c0d6"
+    },
+    {
+      "at": "2026-11-21T02:10:55.269Z",
+      "event": "release.activated",
+      "sha": "3be81e3ebaace947fa3723ec0be2555514e9c0d6",
+      "previousSha": "525f31f5234102a11b64afdbc42f726aae6e81b8"
+    },
+    {
+      "at": "2026-11-21T02:16:04.679Z",
+      "event": "release.packed",
+      "sha": "6fa7ed3d094abd2e25e03d64709bfafa7f623b9a"
+    },
+    {
+      "at": "2026-11-21T02:16:05.813Z",
+      "event": "release.activated",
+      "sha": "6fa7ed3d094abd2e25e03d64709bfafa7f623b9a",
+      "previousSha": "3be81e3ebaace947fa3723ec0be2555514e9c0d6"
+    }
+  ],
+  "selfIteration": {
+    "heartbeat": {
+      "activeRelease": "e0025b0b525fb1b5c500cfac6216be9027b26366",
+      "sourceTrace": {
+        "version": 1,
+        "cursor": 8,
+        "kind": "task.review"
+      },
+      "dispatch": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high",
+        "turns": 1,
+        "ledgerStates": [
+          "succeeded"
+        ]
+      },
+      "evaluation": {
+        "recipe": "sse-heartbeat-v2",
+        "baseline": "e0025b0b525fb1b5c500cfac6216be9027b26366",
+        "candidate": "525f31f5234102a11b64afdbc42f726aae6e81b8",
+        "checks": {
+          "replayed": true,
+          "idleHeartbeat": true,
+          "missingStatus": true,
+          "heartbeatIsComment": true,
+          "invalidCursorStatus": true
+        },
+        "baselineChecks": {
+          "replayed": true,
+          "idleHeartbeat": false,
+          "missingStatus": true,
+          "heartbeatIsComment": false,
+          "invalidCursorStatus": true
+        }
+      },
+      "acceptance": {
+        "status": "approved",
+        "decision": "automatic",
+        "at": "2026-11-21T01:57:14.531Z"
+      }
+    },
+    "previewCache": {
+      "activeRelease": "3be81e3ebaace947fa3723ec0be2555514e9c0d6",
+      "sourceTrace": {
+        "version": 1,
+        "cursor": 8,
+        "kind": "task.review"
+      },
+      "dispatch": {
+        "model": "deepseek-v4.1-flash",
+        "effort": "high",
+        "turns": 1,
+        "ledgerStates": [
+          "succeeded"
+        ]
+      },
+      "evaluation": {
+        "recipe": "preview-no-store-v1",
+        "baseline": "3be81e3ebaace947fa3723ec0be2555514e9c0d6",
+        "candidate": "6fa7ed3d094abd2e25e03d64709bfafa7f623b9a",
+        "checks": {
+          "headNoStore": true,
+          "headContract": true,
+          "rangeNoStore": true,
+          "rangeContract": true,
+          "integrityGuard": true,
+          "missingVersion": true
+        },
+        "baselineChecks": {
+          "headNoStore": false,
+          "headContract": true,
+          "rangeNoStore": false,
+          "rangeContract": true,
+          "integrityGuard": true,
+          "missingVersion": true
+        }
+      },
+      "acceptance": {
+        "status": "approved",
+        "decision": "automatic",
+        "at": "2026-11-21T02:11:32.046Z"
+      }
+    },
+    "relatedTurn": {
+      "model": "deepseek-v4.1-flash",
+      "effort": "high",
+      "sameSession": true,
+      "differentWorktreeRefused": true,
+      "sends": 1,
+      "settledByRun": true,
+      "replay": "reused"
+    }
+  },
+  "productionVerification": {
+    "heartbeat": {
+      "release": "525f31f5234102a11b64afdbc42f726aae6e81b8",
+      "previous": "e0025b0b525fb1b5c500cfac6216be9027b26366",
+      "trace": {
+        "version": 1,
+        "cursor": 8
+      },
+      "checks": {
+        "priorIdleHeartbeats": [],
+        "firstIdleHeartbeatMs": 5302,
+        "recurringIdleHeartbeatIntervalMs": 5257,
+        "heartbeatOnlyComment": true,
+        "eventsOnIdle": 0,
+        "firstStreamDisconnected": true,
+        "resumeFrom": 7,
+        "replayed": [
+          {
+            "id": 8,
+            "kind": "task.review",
+            "version": 1
+          }
+        ],
+        "errors": {
+          "missing": 404,
+          "futureCursor": 400,
+          "invalidCursor": 400
+        },
+        "traceUnchanged": true,
+        "regressions": {
+          "passed": 59,
+          "failed": 0
+        }
+      },
+      "verifiedAt": "2026-11-21T02:03:14.266Z"
+    },
+    "previewCache": {
+      "release": "6fa7ed3d094abd2e25e03d64709bfafa7f623b9a",
+      "previous": "3be81e3ebaace947fa3723ec0be2555514e9c0d6",
+      "trace": {
+        "version": 1,
+        "cursor": 8
+      },
+      "head": {
+        "status": 200,
+        "before": "public, max-age=0",
+        "after": "no-store"
+      },
+      "ranges": [
+        {
+          "request": "bytes=0-63",
+          "status": 206,
+          "cacheControl": "no-store",
+          "bytes": 64
+        },
+        {
+          "request": "bytes=64-127",
+          "status": 206,
+          "cacheControl": "no-store",
+          "bytes": 64
+        },
+        {
+          "request": "bytes=10665688-10665751",
+          "status": 206,
+          "cacheControl": "no-store",
+          "bytes": 64
+        },
+        {
+          "request": "bytes=-64",
+          "status": 206,
+          "cacheControl": "no-store",
+          "bytes": 64
+        }
+      ],
+      "rangeBytesUnchanged": true,
+      "versionAndRangeErrors": {
+        "missingHead": 404,
+        "missingRange": 404,
+        "invalidVersion": 400,
+        "outOfBounds": 416
+      },
+      "integrity": {
+        "traceHashMatched": true,
+        "productionArtifactUnchanged": true,
+        "tamperedCopyStatus": 409,
+        "copyChecks": {
+          "headNoStore": true,
+          "rangeNoStore": true,
+          "headContract": true,
+          "rangeContract": true,
+          "missingVersion": true,
+          "integrityGuard": true
+        }
+      },
+      "regressions": {
+        "passed": 59,
+        "failed": 0
+      },
+      "verifiedAt": "2026-11-21T02:16:07.627Z"
+    }
+  },
+  "workspaceVerification": {
+    "genericGoal": {
+      "status": "validated-in-workspace-only",
+      "testCount": 60,
+      "failed": 0,
+      "browser": {
+        "passed": true,
+        "workflow": "local.jsonl-summary.v1",
+        "status": "review",
+        "goal": {
+          "objective": "确认交接记录的输入规模",
+          "acceptance": [
+            "输出记录条数和字段覆盖"
+          ],
+          "constraints": [
+            "只处理传入记录"
+          ]
+        },
+        "traceCursor": 8
+      },
+      "migration": "008_goal_specs.sql"
+    }
+  },
+  "archiveVerification": {
+    "docs": "已校验 11 份 Markdown 和 135 个库内链接。",
+    "missingTargetRejected": true,
+    "offlinePrototype": {
+      "variants": 3,
+      "passed": true
+    },
+    "windowsLauncher": {
+      "releaseVerified": "6fa7ed3d094abd2e25e03d64709bfafa7f623b9a",
+      "tests": {
+        "passed": 60,
+        "failed": 0
+      }
+    },
+    "archivedReplays": {
+      "sse": true,
+      "preview": true
+    }
+  }
+}
