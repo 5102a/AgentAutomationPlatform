@@ -1174,73 +1174,91 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
       throw new Error('验收输入与冻结的 prepare / execute 回执不一致。');
     }
     const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
-    // 重新核对隔离工作树仍处于执行回执声明的提交，避免验收期间被替换。
-    const head = await resolveCommit(executed.worktreePath, 'HEAD', git);
-    if (head !== executed.headSha) {
-      throw new Error('隔离工作树当前提交与执行回执不一致，拒绝验收。');
-    }
-    if (!await isWorkTreeClean(executed.worktreePath, git)) {
-      throw new Error('隔离工作树在验收时不干净，拒绝交付。');
-    }
-    const changedFiles = await changedFilesBetween(executed.worktreePath, executed.baseSha, executed.headSha, git);
-    if (canonical(changedFiles) !== canonical(executed.changedFiles)) {
-      throw new Error('验收时的改动清单与执行回执不一致。');
-    }
-    assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
-
-    const runCheck = options.checkRunner ?? defaultCheckRunner(prepared.repoRoot, checkTimeoutMs);
-    const checksPassed: VerifyCheck[] = [];
-    for (const check of prepared.verifyChecks) {
-      await runCheck(check, executed.worktreePath, signal);
-      checksPassed.push(check);
-    }
-
-    const receipt: JsonObject = {
-      schema: CODE_WORKTREE_DELIVERY_SCHEMA,
-      projectId: parsed.projectId,
-      baseSha: executed.baseSha,
-      commitSha: executed.headSha,
-      branch: executed.branch,
-      worktreePath: executed.worktreePath,
-      changedFiles: [...executed.changedFiles],
-      checksPassed,
-      verifiedAt: now(),
+    // 未通过验收的隔离工作树没有保留价值：失败时统一清理，绝不在主仓留下孤儿
+    // 分支或工作树。验收成功则按 cleanupOnVerify 决定保留或清理。
+    const cleanupOnVerifyFailure = async (error: unknown): Promise<never> => {
+      try {
+        await cleanupWorktree(prepared.repoRoot, executed.worktreePath, executed.branch, git);
+      } catch (cleanupError) {
+        throw new Error(
+          `${(error as Error)?.message ?? '验收失败'}；且清理失败：${truncate(String(cleanupError))}`,
+        );
+      }
+      throw error;
     };
-    await mkdir(dir, { recursive: true });
-    const artifactId = claim.stepId;
-    const outputPath = join(dir, artifactName(artifactId, 'json'));
-    await materialize(outputPath, renderDelivery(receipt), signal);
-    const sha256 = await fileSha256(outputPath, signal);
-    const bytes = (await stat(outputPath)).size;
-    if (bytes < 1) throw new Error('验收失败：隔离编码交付产物为空文件。');
 
-    const contexts = options.contexts;
-    const context = contexts ? await writeDeliveryContext(contexts, {
-      taskId: claim.taskId,
-      projectId: parsed.projectId,
-      key: 'code_worktree_delivery',
-      payload: { ...receipt, artifactId, sha256 },
-    }) : null;
+    try {
+      // 重新核对隔离工作树仍处于执行回执声明的提交，避免验收期间被替换。
+      const head = await resolveCommit(executed.worktreePath, 'HEAD', git);
+      if (head !== executed.headSha) {
+        throw new Error('隔离工作树当前提交与执行回执不一致，拒绝验收。');
+      }
+      if (!await isWorkTreeClean(executed.worktreePath, git)) {
+        throw new Error('隔离工作树在验收时不干净，拒绝交付。');
+      }
+      const changedFiles = await changedFilesBetween(executed.worktreePath, executed.baseSha, executed.headSha, git);
+      if (canonical(changedFiles) !== canonical(executed.changedFiles)) {
+        throw new Error('验收时的改动清单与执行回执不一致。');
+      }
+      assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
 
-    if (prepared.cleanupOnVerify) {
-      await cleanupWorktree(prepared.repoRoot, executed.worktreePath, executed.branch, git);
+      const runCheck = options.checkRunner ?? defaultCheckRunner(prepared.repoRoot, checkTimeoutMs);
+      const checksPassed: VerifyCheck[] = [];
+      for (const check of prepared.verifyChecks) {
+        await runCheck(check, executed.worktreePath, signal);
+        checksPassed.push(check);
+      }
+
+      const receipt: JsonObject = {
+        schema: CODE_WORKTREE_DELIVERY_SCHEMA,
+        projectId: parsed.projectId,
+        baseSha: executed.baseSha,
+        commitSha: executed.headSha,
+        branch: executed.branch,
+        worktreePath: executed.worktreePath,
+        changedFiles: [...executed.changedFiles],
+        checksPassed,
+        verifiedAt: now(),
+      };
+      await mkdir(dir, { recursive: true });
+      const artifactId = claim.stepId;
+      const outputPath = join(dir, artifactName(artifactId, 'json'));
+      await materialize(outputPath, renderDelivery(receipt), signal);
+      const sha256 = await fileSha256(outputPath, signal);
+      const bytes = (await stat(outputPath)).size;
+      if (bytes < 1) throw new Error('验收失败：隔离编码交付产物为空文件。');
+
+      const contexts = options.contexts;
+      const context = contexts ? await writeDeliveryContext(contexts, {
+        taskId: claim.taskId,
+        projectId: parsed.projectId,
+        key: 'code_worktree_delivery',
+        payload: { ...receipt, artifactId, sha256 },
+      }) : null;
+
+      // 交付物落盘成功之后再清理；清理失败必须暴露，不能报告成已交付。
+      if (prepared.cleanupOnVerify) {
+        await cleanupWorktree(prepared.repoRoot, executed.worktreePath, executed.branch, git);
+      }
+
+      return {
+        artifactId,
+        sha256,
+        bytes,
+        schema: CODE_WORKTREE_DELIVERY_SCHEMA,
+        projectId: parsed.projectId,
+        baseSha: executed.baseSha,
+        commitSha: executed.headSha,
+        branch: executed.branch,
+        worktreePath: executed.worktreePath,
+        changedFiles: [...executed.changedFiles],
+        checksPassed,
+        worktreeRemoved: prepared.cleanupOnVerify,
+        ...(context ? { contextId: context.id, contextVersion: context.version } : {}),
+      };
+    } catch (error) {
+      throw await cleanupOnVerifyFailure(signal.aborted ? signal.reason : error);
     }
-
-    return {
-      artifactId,
-      sha256,
-      bytes,
-      schema: CODE_WORKTREE_DELIVERY_SCHEMA,
-      projectId: parsed.projectId,
-      baseSha: executed.baseSha,
-      commitSha: executed.headSha,
-      branch: executed.branch,
-      worktreePath: executed.worktreePath,
-      changedFiles: [...executed.changedFiles],
-      checksPassed,
-      worktreeRemoved: prepared.cleanupOnVerify,
-      ...(context ? { contextId: context.id, contextVersion: context.version } : {}),
-    };
   };
 
   return new Map<string, Capability>([

@@ -257,6 +257,22 @@ test('agent.code-worktree.v1 越界或触碰 TCB 的改动被拦截并清理隔�
       /工作区不干净/,
     );
     assert.deepEqual(await git(root, ['branch', '--list', 'aap/code/*']), '');
+
+    // 验收检查失败：隔离工作树与临时分支同样被清理，不留孤儿。
+    const failingCheck = codeWorktreeCapabilities({
+      artifactDir, repoRoot: root, worktreeRoot, gitBinary,
+      codeExecutor: fileExecutor({ [allowedFile]: 'export const value = 5;\n' }),
+      checkRunner: async () => { throw new Error('检查未通过'); },
+    });
+    await assert.rejects(
+      runWorkflow(codeWorktreeWorkflow(), failingCheck, worktreeInput('proj-failcheck', { verifyChecks: ['check'] })),
+      /检查未通过/,
+    );
+    assert.deepEqual(await git(root, ['branch', '--list', 'aap/code/*']), '');
+    assert.equal(
+      (await git(root, ['worktree', 'list', '--porcelain'])).split('\n').filter(line => line.startsWith('worktree ')).length,
+      1,
+    );
   } finally {
     await rm(root, { recursive: true, force: true });
     await rm(artifactDir, { recursive: true, force: true });
