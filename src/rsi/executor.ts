@@ -1,3 +1,8 @@
+import { mkdir, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute } from 'node:path';
+import { sanitizedSandboxEnv, type ProxySessionHandle, type ProxyTelemetry } from './llm-proxy.ts';
+import { assertRoleHarness, type RoleModelPolicy, type RsiRole } from './policy.ts';
+
 // The only model the RSI executors may use, in the bare form shared by the
 // cross-executor contract, T3 and real CLI output. Anything else must fail
 // loudly; there is no model or provider fallback.
@@ -15,6 +20,8 @@ export interface HarnessSpec {
   readonly harness: HarnessId;
   readonly model: string;
   readonly effort?: string;
+  // Role-level model policy targets; absent means the legacy single-model contract.
+  readonly role?: RsiRole;
 }
 
 export function assertHarness(spec: HarnessSpec): void {
@@ -33,15 +40,22 @@ export function assertHarness(spec: HarnessSpec): void {
 // mandatory.
 export function harnessCommand(spec: HarnessSpec, prompt: string): string[] {
   assertHarness(spec);
+  return commandFor(spec, prompt);
+}
+
+// The fixed argv shape without the single-model assertion. Role-bound executors
+// validate the policy first, then reuse the same argv contract.
+function commandFor(spec: HarnessSpec, prompt: string): string[] {
+  const qualified = spec.model === DEEPSEEK_MODEL ? QUALIFIED_DEEPSEEK_MODEL : spec.model;
   switch (spec.harness) {
     case 'claude-code':
       return ['claude', '--model', spec.model, '--print', '--permission-mode', 'acceptEdits', prompt];
     case 'codex':
       return ['codex', 'exec', '--model', spec.model, prompt];
     case 'pi':
-      return ['pi', '--model', QUALIFIED_DEEPSEEK_MODEL, '--print', prompt];
+      return ['pi', '--model', qualified, '--print', prompt];
     case 'omp':
-      return ['omp', '--model', QUALIFIED_DEEPSEEK_MODEL, '--print', prompt];
+      return ['omp', '--model', qualified, '--print', prompt];
     default:
       throw new Error('不支持的本地执行 harness。');
   }
@@ -122,6 +136,20 @@ export interface InspectReceipt {
   readonly rawStatus?: string;
   readonly link?: string;
   readonly identity?: ExecutionIdentity;
+  readonly telemetry?: ExecutionTelemetry;
+}
+
+// Authoritative accounting for one headless run. It is a projection of the TCB
+// proxy's telemetry, never a guess from the harness's own output.
+export interface ExecutionTelemetry {
+  readonly uncachedInputTokens: number;
+  readonly cachedInputTokens: number;
+  readonly outputTokens: number;
+  readonly effectiveCost: number;
+  readonly steps: number;
+  readonly toolCalls: number;
+  readonly wallMs: number;
+  readonly telemetryValid: boolean;
 }
 
 export type CancelReceipt =
@@ -158,6 +186,162 @@ export async function reconcileSession(
     };
   }
   return receipt;
+}
+
+export interface HeadlessConfig {
+  readonly run: RunCommand;
+  readonly harness: HarnessId;
+  readonly model?: string;
+  // Role-level policy. When present, the role binding is authoritative and the
+  // legacy single-model assertHarness path is not used.
+  readonly policy?: RoleModelPolicy;
+  readonly role?: RsiRole;
+  // Provider of the external harness, used only for the role binding check.
+  readonly provider?: string;
+  readonly env?: Readonly<Record<string, string | undefined>>;
+  readonly timeout?: number;
+  // Absolute marker path owned by the caller. Writing it releases the Win32
+  // process tree through scripts/windows.pyw; the executor never guesses.
+  readonly cancelMarkerPath?: (order: WorkOrder) => string;
+  // Starts the TCB local LLM proxy for one work order. The sandbox receives only
+  // the loopback URL and the one-shot session token.
+  readonly proxyFactory?: (order: WorkOrder) => Promise<ProxySessionHandle>;
+}
+
+// The harness output does not expose a turn or tool-call count, so those fields
+// are derived only from authoritative proxy traffic.
+function executionTelemetry(
+  proxied: ProxyTelemetry | undefined,
+  steps: number,
+): ExecutionTelemetry {
+  if (!proxied) {
+    // Without the TCB proxy there is no authoritative usage or cost evidence.
+    return {
+      uncachedInputTokens: 0,
+      cachedInputTokens: 0,
+      outputTokens: 0,
+      effectiveCost: 0,
+      steps,
+      toolCalls: 0,
+      wallMs: 0,
+      telemetryValid: false,
+    };
+  }
+  return {
+    uncachedInputTokens: proxied.uncachedInputTokens,
+    cachedInputTokens: proxied.cachedInputTokens,
+    outputTokens: proxied.outputTokens,
+    effectiveCost: proxied.effectiveCost,
+    steps,
+    toolCalls: 0,
+    wallMs: proxied.wallMs,
+    telemetryValid: proxied.telemetryValid,
+  };
+}
+
+/**
+ * Headless executor for one role. It keeps the fixed argv contract, validates the
+ * role binding before anything runs, routes every model call through the TCB
+ * proxy and reports the proxy's authoritative telemetry. Cancellation is a marker
+ * file, which lets the Windows tree runner end the whole process tree.
+ */
+export function createHeadlessExecutor(config: HeadlessConfig): AgentExecutor {
+  const model = config.model ?? DEEPSEEK_MODEL;
+  if (!SUPPORTED_HARNESSES.includes(config.harness)) {
+    throw new Error('不支持的本地执行 harness。');
+  }
+  if (config.policy) {
+    if (!config.role) throw new Error('角色模型策略必须同时指明执行角色。');
+    if (!config.policy.roles[config.role]) {
+      throw new Error(`角色 ${config.role} 未绑定模型策略，拒绝执行。`);
+    }
+  } else {
+    assertHarness({ harness: config.harness, model });
+  }
+  const sessionId = (order: WorkOrder) => `headless-${order.id}`;
+  const runs = new Map<string, ExecutionTelemetry>();
+  const proxies = new Map<string, ProxySessionHandle>();
+
+  return {
+    id: 'headless',
+
+    async start(order, spec): Promise<StartReceipt> {
+      const role = spec.role ?? config.role;
+      if (config.policy) {
+        if (!role) throw new Error('角色模型策略必须同时指明执行角色。');
+        assertRoleHarness(role, spec, config.policy, config.provider);
+      } else {
+        assertHarness(spec);
+      }
+      if (spec.harness !== config.harness) throw new Error('无头执行 harness 与配置不符。');
+
+      const proxy = config.proxyFactory ? await config.proxyFactory(order) : undefined;
+      if (proxy) proxies.set(order.id, proxy);
+      const env = proxy
+        ? sanitizedSandboxEnv(config.env ?? {}, proxy)
+        : config.env;
+      let proxied: ProxyTelemetry | undefined;
+      let steps = 0;
+      try {
+        await config.run(commandFor(spec, order.prompt), {
+          cwd: order.cwd,
+          ...(env ? { env } : {}),
+          timeout: config.timeout ?? 30000,
+        });
+        proxied = proxy?.telemetry();
+        // One upstream request is one observed model turn; nothing else is claimed.
+        steps = proxied?.requests ?? 0;
+      } finally {
+        if (proxy) {
+          await proxy.close().catch(() => undefined);
+          proxies.delete(order.id);
+        }
+      }
+      runs.set(order.id, executionTelemetry(proxied, steps));
+      return {
+        status: 'started',
+        sessionId: sessionId(order),
+        identity: {
+          workOrderId: order.id,
+          stage: order.stage,
+          title: order.title,
+          label: order.label,
+          sessionId: sessionId(order),
+          model: spec.model,
+          provider: config.provider ?? config.harness,
+        },
+      };
+    },
+
+    async inspect(order) {
+      const telemetry = runs.get(order.id);
+      return {
+        status: 'unknown',
+        reason: '无头 harness 为一次性 argv 执行，没有可观测会话状态。',
+        ...(telemetry ? { telemetry } : {}),
+      };
+    },
+
+    async cancel(order): Promise<CancelReceipt> {
+      const path = config.cancelMarkerPath?.(order);
+      if (!path) {
+        return { status: 'unsupported', reason: '无头执行未配置取消标记，没有取消入口。' };
+      }
+      if (!isAbsolute(path)) {
+        return { status: 'unknown', reason: '取消标记必须是绝对路径，取消未执行。' };
+      }
+      try {
+        await mkdir(dirname(path), { recursive: true });
+        await writeFile(path, 'cancel\n', 'utf8');
+      } catch {
+        return { status: 'unknown', reason: '写入取消标记失败，取消结果未知。' };
+      }
+      // The proxy token dies with the run, so a cancelled order cannot keep billing.
+      proxies.get(order.id)?.revoke();
+      proxies.delete(order.id);
+      return { status: 'cancelled', sessionId: sessionId(order) };
+    },
+  };
 }
 
 export interface LocalConfig {

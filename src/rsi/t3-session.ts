@@ -3,7 +3,12 @@ import { isAbsolute, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { DEEPSEEK_MODEL, type WorkOrder } from './executor.ts';
 
-export async function canContinueT3(order: WorkOrder, home: string, provider: string) {
+export async function canContinueT3(
+  order: WorkOrder,
+  home: string,
+  provider: string,
+  expectedModel: string = DEEPSEEK_MODEL,
+) {
   if (!order.continuation || !order.projectId || !isAbsolute(home)) return false;
   try {
     // shortcut: T3 CLI hides model options, switch to its public read API when it exposes them.
@@ -24,7 +29,7 @@ export async function canContinueT3(order: WorkOrder, home: string, provider: st
     if (!row || typeof row.root !== 'string' || typeof row.selection !== 'string') return false;
     const selection = JSON.parse(row.selection);
     const effort = selection.options?.filter((item: { id: string }) => item.id === 'effort');
-    return selection.model === DEEPSEEK_MODEL && selection.instanceId === provider &&
+    return selection.model === expectedModel && selection.instanceId === provider &&
       effort?.length === 1 && effort[0].value === 'high' &&
       await realpath(typeof row.tree === 'string' ? row.tree : row.root) === await realpath(order.cwd);
   } catch {

@@ -1,4 +1,5 @@
 """Project-local Windows launcher. Double-click to start."""
+import ctypes
 import json
 import msvcrt
 import os
@@ -89,6 +90,255 @@ if len(sys.argv) > 1 and sys.argv[1] == "media-argv":
         traceback.print_exc(file=sys.stderr)
         sys.exit(1)
 
+# Process-tree variant: the same restricted argv contract as media-argv, but the
+# child is created suspended inside a Win32 Job Object with KILL_ON_JOB_CLOSE, so
+# it is attached to the job before its first instruction ever runs. Cancel or
+# timeout then terminates the whole parent/child/grandchild tree; taskkill /T
+# sweeps any straggler. No shell string is parsed and no console window opens.
+if len(sys.argv) > 1 and sys.argv[1] == "tree-argv":
+    try:
+        if len(sys.argv) < 6:
+            raise ValueError("tree-argv requires timeout, cwd, marker and executable")
+        deadline, cwd, marker = float(sys.argv[2]), sys.argv[3], sys.argv[4]
+        executable = sys.argv[5]
+        if not os.path.isabs(executable):
+            raise ValueError("tree-argv requires an absolute executable")
+        if not os.path.isabs(marker):
+            raise ValueError("tree-argv requires an absolute cancel marker")
+        if deadline <= 0:
+            raise ValueError("tree-argv requires a positive timeout")
+        if os.name != "nt":
+            raise RuntimeError("tree-argv requires Windows job objects")
+        if os.path.exists(marker):
+            sys.stderr.write("tree-argv cancelled before start\n")
+            sys.exit(124)
+
+        CREATE_SUSPENDED = 0x00000004
+        CREATE_NO_WINDOW = 0x08000000
+        STARTF_USESTDHANDLES = 0x00000100
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
+        JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+        WAIT_OBJECT_0 = 0
+        WAIT_TIMEOUT = 0x00000102
+
+        class _IoCounters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_uint64) for name in (
+                "ReadOperationCount", "WriteOperationCount", "OtherOperationCount",
+                "ReadTransferCount", "WriteTransferCount", "OtherTransferCount",
+            )]
+
+        class _BasicLimits(ctypes.Structure):
+            _fields_ = [
+                ("PerProcessUserTimeLimit", ctypes.c_int64),
+                ("PerJobUserTimeLimit", ctypes.c_int64),
+                ("LimitFlags", ctypes.c_uint32),
+                ("MinimumWorkingSetSize", ctypes.c_size_t),
+                ("MaximumWorkingSetSize", ctypes.c_size_t),
+                ("ActiveProcessLimit", ctypes.c_uint32),
+                ("Affinity", ctypes.c_size_t),
+                ("PriorityClass", ctypes.c_uint32),
+                ("SchedulingClass", ctypes.c_uint32),
+            ]
+
+        class _ExtendedLimits(ctypes.Structure):
+            _fields_ = [
+                ("BasicLimitInformation", _BasicLimits),
+                ("IoInfo", _IoCounters),
+                ("ProcessMemoryLimit", ctypes.c_size_t),
+                ("JobMemoryLimit", ctypes.c_size_t),
+                ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                ("PeakJobMemoryUsed", ctypes.c_size_t),
+            ]
+
+        class _StartupInfo(ctypes.Structure):
+            _fields_ = [
+                ("cb", ctypes.c_uint32),
+                ("lpReserved", ctypes.c_wchar_p),
+                ("lpDesktop", ctypes.c_wchar_p),
+                ("lpTitle", ctypes.c_wchar_p),
+                ("dwX", ctypes.c_uint32),
+                ("dwY", ctypes.c_uint32),
+                ("dwXSize", ctypes.c_uint32),
+                ("dwYSize", ctypes.c_uint32),
+                ("dwXCountChars", ctypes.c_uint32),
+                ("dwYCountChars", ctypes.c_uint32),
+                ("dwFillAttribute", ctypes.c_uint32),
+                ("dwFlags", ctypes.c_uint32),
+                ("wShowWindow", ctypes.c_uint16),
+                ("cbReserved2", ctypes.c_uint16),
+                ("lpReserved2", ctypes.c_void_p),
+                ("hStdInput", ctypes.c_void_p),
+                ("hStdOutput", ctypes.c_void_p),
+                ("hStdError", ctypes.c_void_p),
+            ]
+
+        class _ProcessInformation(ctypes.Structure):
+            _fields_ = [
+                ("hProcess", ctypes.c_void_p),
+                ("hThread", ctypes.c_void_p),
+                ("dwProcessId", ctypes.c_uint32),
+                ("dwThreadId", ctypes.c_uint32),
+            ]
+
+        # 64 位句柄一律声明为 c_void_p 并显式给出 restype/argtypes，避免指针被截断成 int32。
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        kernel32.CreateJobObjectW.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p]
+        kernel32.CreateJobObjectW.restype = ctypes.c_void_p
+        kernel32.SetInformationJobObject.argtypes = [
+            ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32,
+        ]
+        kernel32.SetInformationJobObject.restype = ctypes.c_int
+        kernel32.AssignProcessToJobObject.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        kernel32.AssignProcessToJobObject.restype = ctypes.c_int
+        kernel32.TerminateJobObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.TerminateJobObject.restype = ctypes.c_int
+        kernel32.TerminateProcess.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.TerminateProcess.restype = ctypes.c_int
+        kernel32.CloseHandle.argtypes = [ctypes.c_void_p]
+        kernel32.CloseHandle.restype = ctypes.c_int
+        kernel32.ResumeThread.argtypes = [ctypes.c_void_p]
+        kernel32.ResumeThread.restype = ctypes.c_uint32
+        kernel32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        kernel32.WaitForSingleObject.restype = ctypes.c_uint32
+        kernel32.GetExitCodeProcess.argtypes = [
+            ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32),
+        ]
+        kernel32.GetExitCodeProcess.restype = ctypes.c_int
+        kernel32.GetStdHandle.argtypes = [ctypes.c_uint32]
+        kernel32.GetStdHandle.restype = ctypes.c_void_p
+        kernel32.GetCurrentProcess.argtypes = []
+        kernel32.GetCurrentProcess.restype = ctypes.c_void_p
+        kernel32.DuplicateHandle.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+            ctypes.c_uint32, ctypes.c_int, ctypes.c_uint32,
+        ]
+        kernel32.DuplicateHandle.restype = ctypes.c_int
+        kernel32.CreateProcessW.argtypes = [
+            ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_void_p, ctypes.c_void_p,
+            ctypes.c_int, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_wchar_p,
+            ctypes.c_void_p, ctypes.c_void_p,
+        ]
+        kernel32.CreateProcessW.restype = ctypes.c_int
+
+        def fail(message):
+            raise OSError(ctypes.get_last_error(), message)
+
+        def inheritable(handle):
+            # 显式复制一份可继承句柄；原句柄可能属于父进程且不可继承。
+            if not handle or handle in (-1, 0xFFFFFFFFFFFFFFFF):
+                return None
+            copy = ctypes.c_void_p()
+            if not kernel32.DuplicateHandle(
+                    kernel32.GetCurrentProcess(), handle, kernel32.GetCurrentProcess(),
+                    ctypes.byref(copy), 0, 1, 0x00000002):
+                return None
+            return copy
+
+        job = process = thread = stdin_device = None
+        inherited = []
+        assigned = finished = False
+        try:
+            limits = _ExtendedLimits()
+            limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+            job = kernel32.CreateJobObjectW(None, None)
+            if not job:
+                fail("tree-argv could not create a job object")
+            if not kernel32.SetInformationJobObject(
+                    job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits),
+                    ctypes.sizeof(limits)):
+                fail("tree-argv could not configure the job object")
+            # 子进程 stdin 接 NUL；stdout/stderr 留在本启动器继承的管道上，调用方回执不变。
+            stdin_device = open(os.devnull, "rb")
+            os.set_inheritable(stdin_device.fileno(), True)
+            startup = _StartupInfo()
+            startup.cb = ctypes.sizeof(_StartupInfo)
+            startup.dwFlags = STARTF_USESTDHANDLES
+            startup.hStdInput = msvcrt.get_osfhandle(stdin_device.fileno())
+            stdout = kernel32.GetStdHandle(ctypes.c_uint32(-11).value)
+            stderr = kernel32.GetStdHandle(ctypes.c_uint32(-12).value)
+            # 每个可继承副本都由本进程持有并在 finally 关闭，避免句柄泄漏。
+            out_copy, err_copy = inheritable(stdout), inheritable(stderr)
+            inherited.extend(handle for handle in (out_copy, err_copy) if handle)
+            startup.hStdOutput = out_copy or startup.hStdInput
+            startup.hStdError = err_copy or startup.hStdInput
+            command = ctypes.create_unicode_buffer(
+                subprocess.list2cmdline([executable, *sys.argv[6:]]))
+            info = _ProcessInformation()
+            # CREATE_SUSPENDED：先进入作业对象，再放行第一条指令，彻底消除派生前逃逸竞态。
+            if not kernel32.CreateProcessW(
+                    executable, command, None, None, 1,
+                    CREATE_SUSPENDED | CREATE_NO_WINDOW, None, cwd,
+                    ctypes.byref(startup), ctypes.byref(info)):
+                fail("tree-argv could not start the child")
+            process, thread = info.hProcess, info.hThread
+            if not kernel32.AssignProcessToJobObject(job, process):
+                fail("tree-argv could not attach the child to its job")
+            assigned = True
+            if kernel32.ResumeThread(thread) == 0xFFFFFFFF:
+                fail("tree-argv could not resume the child")
+            kernel32.CloseHandle(thread)
+            thread = None
+            started = time.monotonic()
+            cancelled = timed_out = False
+            while True:
+                state = kernel32.WaitForSingleObject(process, 100)
+                if state == WAIT_OBJECT_0:
+                    break
+                if state != WAIT_TIMEOUT:
+                    fail("tree-argv could not wait for the child")
+                if os.path.exists(marker):
+                    cancelled = True
+                    break
+                if time.monotonic() - started >= deadline:
+                    timed_out = True
+                    break
+            if cancelled or timed_out:
+                # 作业对象回收整棵父子孙树，taskkill /T 兜底，最后才确认子进程退出。
+                kernel32.TerminateJobObject(job, 1)
+                kernel32.CloseHandle(job)
+                job = None
+                taskkill = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "taskkill.exe"
+                if taskkill.is_file():
+                    subprocess.run(
+                        [str(taskkill), "/PID", str(info.dwProcessId), "/T", "/F"],
+                        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        creationflags=subprocess.CREATE_NO_WINDOW)
+                if kernel32.WaitForSingleObject(process, 5000) != WAIT_OBJECT_0:
+                    kernel32.TerminateProcess(process, 1)
+                    kernel32.WaitForSingleObject(process, 5000)
+                finished = True
+                sys.stderr.write("tree-argv cancelled\n" if cancelled
+                                 else "tree-argv timed out\n")
+                sys.exit(124)
+            code = ctypes.c_uint32(0)
+            if not kernel32.GetExitCodeProcess(process, ctypes.byref(code)):
+                fail("tree-argv could not read the child exit code")
+            # 正常退出也要关闭作业对象，让任何残留后台孙进程随作业一起回收。
+            finished = True
+            sys.exit(code.value)
+        finally:
+            if not finished:
+                if assigned and job:
+                    kernel32.TerminateJobObject(job, 1)
+                elif process:
+                    kernel32.TerminateProcess(process, 1)
+            if job:
+                kernel32.CloseHandle(job)
+            if thread:
+                kernel32.CloseHandle(thread)
+            if process:
+                kernel32.CloseHandle(process)
+            for handle in inherited:
+                kernel32.CloseHandle(handle)
+            if stdin_device is not None:
+                stdin_device.close()
+    except SystemExit:
+        raise
+    except Exception:
+        traceback.print_exc(file=sys.stderr)
+        sys.exit(1)
+
 ROOT = Path(__file__).resolve().parents[1]
 LOCAL = ROOT / ".local"
 LOCAL.mkdir(exist_ok=True)
@@ -165,7 +415,7 @@ def active_release(log):
     except Exception:
         raise RuntimeError("Active release manifest is missing or unreadable") from None
     if not isinstance(manifest, dict) or type(manifest.get("version")) is not int \
-            or manifest.get("version") != 1 or manifest.get("sha") != sha:
+            or manifest.get("version") not in (1, 2) or manifest.get("sha") != sha:
         raise RuntimeError("Active release manifest does not match its SHA")
     entry = manifest.get("entry")
     if not isinstance(entry, dict):

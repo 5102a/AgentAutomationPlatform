@@ -19,8 +19,15 @@ const gitEnv = Object.fromEntries(Object.entries(process.env)
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
-const MANAGED_ROOTS = ['dist', 'migrations', 'packages'];
+// v1 只覆盖构建产物；v2 追加可变 Harness 层。历史 v1 发行始终按自己的根集合校验。
+const MANAGED_ROOTS_V1 = ['dist', 'migrations', 'packages'];
+const MANAGED_ROOTS_V2 = ['dist', 'migrations', 'packages', 'harness', '.agents'];
 const TOP_FILES = ['package.json', 'pnpm-lock.yaml'];
+// 可变层只取这两个来源；.env、.local、.claude 在任何深度都不进入发行。
+const VARIABLE_SOURCES = [
+  ['harness', 'harness'],
+  ['.agents/skills', '.agents/skills'],
+];
 // 只复制运行需要的内容；.env、数据目录、模型凭据一律不进入发行。
 const SOURCES = [
   ['dist', 'dist'],
@@ -171,9 +178,9 @@ async function fileEntry(root, path) {
   };
 }
 
-async function manifestFiles(root) {
+async function manifestFiles(root, managedRoots) {
   const files = [];
-  for (const name of [...MANAGED_ROOTS, ...TOP_FILES]) {
+  for (const name of [...managedRoots, ...TOP_FILES]) {
     const path = join(root, name);
     const info = await lstat(path).catch(() => null);
     if (!info) throw new Error(`缺少已构建产物：${name}`);
@@ -181,6 +188,16 @@ async function manifestFiles(root) {
     for (const file of paths) files.push(await fileEntry(root, file));
   }
   return files.sort((a, b) => a.path.localeCompare(b.path));
+}
+
+// v2 清单可能只声明 harness 或 .agents 中的一个；只把实际声明的根纳入比对，
+// 其余根仍按 v1 的受控集合处理。入口指向的根若没有任何登记文件，由入口检查拒绝。
+async function manifestRoots(manifest) {
+  const declared = new Set((manifest.files ?? [])
+    .map(item => (typeof item?.path === 'string' ? item.path : ''))
+    .filter(Boolean));
+  return MANAGED_ROOTS_V2.filter(name => MANAGED_ROOTS_V1.includes(name) ||
+    [...declared].some(key => key === name || key.startsWith(`${name}/`)));
 }
 
 // 第三方依赖按同一锁复用根目录已安装副本；只有 @aap 编译产物被固定复制。
@@ -256,6 +273,29 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       await assertPlainTree(path);
       await cp(path, join(staging, to), { recursive: true, dereference: false });
     }
+    const entry = {
+      main: 'dist/server/main.js',
+      ui: 'dist/uig/index.html',
+      migrations: 'migrations',
+      core: 'packages/core/dist/index.js',
+      sdk: 'packages/sdk/dist/index.js',
+    };
+    // 可变 Harness 层按存在情况纳入；空目录不进发行，避免清单外空根。
+    const variableRoots = [];
+    for (const [from, to] of VARIABLE_SOURCES) {
+      const path = join(checkout, from);
+      if (!await exists(path)) continue;
+      await assertPlainTree(path);
+      if (!(await walk(path)).length) continue;
+      await cp(path, join(staging, to), { recursive: true, dereference: false });
+      if (to === 'harness') {
+        entry.harness = 'harness';
+        variableRoots.push('harness');
+      } else {
+        entry.skills = '.agents/skills';
+        variableRoots.push('.agents');
+      }
+    }
     // 固定 core/sdk 运行时副本，回滚时不会静默引用当前源码包。
     // 只取包清单和编译产物，不跟随工作区里可能存在的依赖链接。
     await mkdir(join(staging, 'node_modules', '@aap'), { recursive: true });
@@ -268,14 +308,7 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       await cp(join(staging, 'packages', pkg, 'package.json'), join(target, 'package.json'));
     }
     await linkDependencies(root, staging);
-    const files = await manifestFiles(staging);
-    const entry = {
-      main: 'dist/server/main.js',
-      ui: 'dist/uig/index.html',
-      migrations: 'migrations',
-      core: 'packages/core/dist/index.js',
-      sdk: 'packages/sdk/dist/index.js',
-    };
+    const files = await manifestFiles(staging, [...MANAGED_ROOTS_V1, ...variableRoots]);
     for (const key of [entry.main, entry.ui, entry.core, entry.sdk]) {
       if (!files.some(file => file.path === key)) throw new Error(`构建产物缺少入口：${key}`);
     }
@@ -283,7 +316,7 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
     if (!lock) throw new Error('发行需要同一依赖锁 pnpm-lock.yaml。');
     await assertSharedRoot(root, join(staging, ...lock.path.split('/')));
     const manifest = {
-      version: 1,
+      version: 2,
       sha,
       createdAt: new Date().toISOString(),
       node: '>=26.13.1 <27',
@@ -318,9 +351,12 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
   } catch {
     throw new Error('发行清单不是有效 JSON。');
   }
-  if (!manifest || manifest.version !== 1 || manifest.sha !== sha) {
+  if (!manifest || (manifest.version !== 1 && manifest.version !== 2) ||
+      manifest.sha !== sha) {
     throw new Error('发行清单与 SHA 不符。');
   }
+  const managedRoots = manifest.version === 1
+    ? MANAGED_ROOTS_V1 : await manifestRoots(manifest);
   if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
     throw new Error('发行清单缺少文件摘要。');
   }
@@ -353,14 +389,22 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
   if (![...declared.keys()].some(key => key.startsWith(`${migrations}/`))) {
     throw new Error('发行清单缺少数据库迁移。');
   }
+  // v2 声明的可变层入口同样必须指向清单内文件。
+  for (const [name, key] of [['harness', entry.harness], ['skills', entry.skills]]) {
+    if (key === undefined) continue;
+    const root = safeRelative(key);
+    if (![...declared.keys()].some(path => path.startsWith(`${root}/`))) {
+      throw new Error(`发行入口不在清单内（${name}）。`);
+    }
+  }
   // 受控目录只允许清单内的普通文件，额外文件视为篡改。
-  const actual = await manifestFiles(folder);
+  const actual = await manifestFiles(folder, managedRoots);
   if (actual.length !== declared.size) throw new Error('发行文件集合与清单不符。');
   for (const item of actual) {
     if (!declared.has(item.path)) throw new Error(`发行包含清单外文件（${item.path}）。`);
   }
   for (const item of await readdir(folder, { withFileTypes: true })) {
-    if (['release.json', 'node_modules', ...MANAGED_ROOTS].includes(item.name)) continue;
+    if (['release.json', 'node_modules', ...managedRoots].includes(item.name)) continue;
     if (!TOP_FILES.includes(item.name) || !item.isFile()) {
       throw new Error(`发行根目录包含清单外条目（${item.name}）。`);
     }

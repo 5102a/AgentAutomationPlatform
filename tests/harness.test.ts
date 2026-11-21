@@ -93,3 +93,60 @@ test('guardrail rejects a Skill whose frontmatter no longer names its directory'
     await dispose(base);
   }
 });
+
+test('guardrail rejects product-specific paths leaking into the general harness layer', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    assert.match(baseline.output, /通用层文件 \d+ 个、通用 Memory 条目 0 条/);
+    // 通用层不得出现 AAP 专属前缀，否则无法原样挂载到外部独立微仓。
+    await writeFile(join(folder, 'harness', 'general', 'bad-tool.txt'),
+      '参见 src/rsi/plan.ts 的实现。\n', 'utf8');
+    const result = await runHarness(folder);
+    assert.notEqual(result.code, 0, result.output);
+    assert.match(result.output, /harness\/general\/bad-tool\.txt/);
+    assert.match(result.output, /通用层不得实体化/);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects over-capacity or entity-bearing general memory entries', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const memory = join(folder, 'harness', 'general', 'memory', 'entries.json');
+    // 具体源码路径属于实体化内容，必须去实体化后再登记。
+    await writeFile(memory, JSON.stringify({
+      version: 1,
+      maxEntries: 20,
+      maxChars: 6000,
+      entries: [{ id: 'leak', pattern: '修改 src/server/http.ts', guidance: '同步验证。' }],
+    }), 'utf8');
+    const leaked = await runHarness(folder);
+    assert.notEqual(leaked.code, 0, leaked.output);
+    assert.match(leaked.output, /具体源码文件路径/);
+
+    // 超过 20 条同样拒绝，容量上限属于硬约束。
+    await writeFile(memory, JSON.stringify({
+      version: 1,
+      maxEntries: 20,
+      maxChars: 6000,
+      entries: Array.from({ length: 21 }, (_, index) => ({
+        id: `entry-${index}`, pattern: '通用模式', guidance: '通用做法。',
+      })),
+    }), 'utf8');
+    const crowded = await runHarness(folder);
+    assert.notEqual(crowded.code, 0, crowded.output);
+    assert.match(crowded.output, /不得超过 20/);
+
+    // 恢复合法内容后重新通过，证明失败来自新增条目本身。
+    await writeFile(memory, JSON.stringify({
+      version: 1, maxEntries: 20, maxChars: 6000, entries: [],
+    }), 'utf8');
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+  } finally {
+    await dispose(base);
+  }
+});

@@ -1,6 +1,7 @@
 // 工程 Harness 静态护栏。只使用 node:* 标准库，零外部依赖，不执行任何项目代码。
 // 依次校验：文档入口与库内链接、Skills frontmatter、core 依赖红线、UIG 依赖红线、
-// 数据库迁移序号与登记一致性。全部通过时打印中文摘要并以 0 退出，否则列出违规项并以 1 退出。
+// 数据库迁移序号与登记一致性、通用可变层作用域、通用 Memory 容量与去实体化。
+// 全部通过时打印中文摘要并以 0 退出，否则列出违规项并以 1 退出。
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -10,6 +11,15 @@ const REQUIRED_ENTRIES = ['AGENTS.md', 'CLAUDE.md', 'docs/README.md', 'docs/harn
 const RELATIVE_FROM_SOURCE = /^(?:node:|\.{1,2}\/)/;
 const FORBIDDEN_UIG_BARE = /^(?:pg|fastify)(?:\/|$)/;
 const SKIP_DIRECTORIES = new Set(['.git', '.local', 'node_modules', 'dist']);
+// 通用可变层悬载到外部独立 OOD 微仓时必须无实体：不得出现 AAP 专属路径前缀。
+const GENERAL_FORBIDDEN = ['src/rsi/', 'src/server/', 'src/postgres/', 'apps/uig/', '.agents/skills/'];
+const MEMORY_MAX_ENTRIES = 20;
+const MEMORY_MAX_CHARS = 6000;
+const MEMORY_ENTRY_MAX_CHARS = 400;
+const MEMORY_SOURCE_PATH =
+  /\b(?:src|packages|apps|migrations|scripts|tests)\/[A-Za-z0-9_./-]+\.(?:ts|tsx|js|mjs|sql|pyw)\b/;
+const MEMORY_TASK_UUID = /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i;
+const MEMORY_DRIVE_PATH = /[A-Za-z]:\\/;
 
 function parseRoot(argv) {
   let root = DEFAULT_ROOT;
@@ -313,6 +323,97 @@ async function checkMigrations(root, report) {
   return files.length;
 }
 
+// 通用可变层只放与具体产品无关的脚手架；出现 AAP 专属路径就说明实体化污染。
+async function checkGeneralHarnessScope(root, report) {
+  const base = join(root, 'harness', 'general');
+  const info = await stat(base).catch(() => null);
+  if (!info || !info.isDirectory()) return 0;
+  const files = [];
+  for (const path of await walk(base, () => true)) {
+    if (path.endsWith('.gitkeep')) continue;
+    if (path.endsWith('.git')) continue;
+    files.push(path);
+  }
+  for (const file of files) {
+    const shown = shownPath(root, file);
+    const source = await readFile(file, 'utf8').catch(() => null);
+    if (source === null) continue;
+    for (const token of GENERAL_FORBIDDEN) {
+      if (source.includes(token)) {
+        report(`${shown} 引用了 AAP 专属路径 ${token}，通用层不得实体化`);
+      }
+    }
+  }
+  return files.length;
+}
+
+// 通用层 Memory 必须容量受限、结构固定且去实体化，才能跨仓复用而不泄漏具体任务。
+async function checkGeneralMemory(root, report) {
+  const path = join(root, 'harness', 'general', 'memory', 'entries.json');
+  const shown = 'harness/general/memory/entries.json';
+  let raw;
+  try {
+    raw = await readFile(path, 'utf8');
+  } catch (error) {
+    if (error && error.code === 'ENOENT') return 0;
+    report(`${shown} 无法读取：${error.message}`);
+    return 0;
+  }
+  let data;
+  try {
+    data = JSON.parse(raw);
+  } catch {
+    report(`${shown} 不是合法 JSON`);
+    return 0;
+  }
+  if (!data || typeof data !== 'object' || !Array.isArray(data.entries)) {
+    report(`${shown} 缺少 entries 数组`);
+    return 0;
+  }
+  const entries = data.entries;
+  if (entries.length > MEMORY_MAX_ENTRIES) {
+    report(`${shown} 条目数为 ${entries.length}，不得超过 ${MEMORY_MAX_ENTRIES}`);
+  }
+  let total = 0;
+  entries.forEach((entry, index) => {
+    const at = `${shown} 第 ${index + 1} 条`;
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+      report(`${at} 必须是对象`);
+      return;
+    }
+    const fields = ['id', 'pattern', 'guidance'];
+    const values = {};
+    for (const name of fields) {
+      const value = entry[name];
+      if (typeof value !== 'string' || !value.trim()) {
+        report(`${at} 缺少非空字符串 ${name}`);
+        return;
+      }
+      values[name] = value;
+    }
+    const chars = fields.reduce((sum, name) => sum + [...values[name]].length, 0);
+    total += chars;
+    if (chars > MEMORY_ENTRY_MAX_CHARS) {
+      report(`${at} 共 ${chars} 字符，单条不得超过 ${MEMORY_ENTRY_MAX_CHARS}`);
+    }
+    for (const name of ['pattern', 'guidance']) {
+      if (MEMORY_SOURCE_PATH.test(values[name])) {
+        report(`${at} 的 ${name} 含具体源码文件路径，需去实体化`);
+      }
+      if (MEMORY_TASK_UUID.test(values[name])) {
+        report(`${at} 的 ${name} 含任务 UUID，需去实体化`);
+      }
+      if (MEMORY_DRIVE_PATH.test(values[name])) {
+        report(`${at} 的 ${name} 含具体盘符路径，需去实体化`);
+      }
+    }
+  });
+  if (total > MEMORY_MAX_CHARS) {
+    report(`${shown} 总字符数 ${total}，不得超过 ${MEMORY_MAX_CHARS}`);
+  }
+  return entries.length;
+}
+
 async function main() {
   const root = parseRoot(process.argv.slice(2));
   const violations = [];
@@ -323,6 +424,8 @@ async function main() {
   const coreFiles = await checkCore(root, report);
   const uigFiles = await checkUig(root, report);
   const migrations = await checkMigrations(root, report);
+  const generalFiles = await checkGeneralHarnessScope(root, report);
+  const generalEntries = await checkGeneralMemory(root, report);
   if (violations.length) {
     console.error(`工程 Harness 检查失败：${violations.length} 项违规。`);
     for (const item of violations) console.error(`- ${item}`);
@@ -331,7 +434,8 @@ async function main() {
   }
   console.log(
     `工程 Harness 检查通过：入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
-    + `core 源文件 ${coreFiles} 个、UIG 源文件 ${uigFiles} 个、迁移 ${migrations} 份。`,
+    + `core 源文件 ${coreFiles} 个、UIG 源文件 ${uigFiles} 个、迁移 ${migrations} 份、`
+    + `通用层文件 ${generalFiles} 个、通用 Memory 条目 ${generalEntries} 条。`,
   );
 }
 

@@ -40,12 +40,15 @@ export interface LedgerExecutorConfig {
   // Null for historical stages, which keep their original reconciliation path.
   readonly binding: (order: WorkOrder) => Promise<LedgerBinding | null>;
   readonly expectedProvider?: string;
+  // The exact model the settled session must prove. Defaults to DEEPSEEK_MODEL.
+  readonly expectedModel?: string;
 }
 
 function identityAccepted(
   identity: ExecutionIdentity | undefined,
   order: WorkOrder,
   expectedProvider: string | undefined,
+  expectedModel: string,
 ) {
   // A session without provider identity cannot prove the work order, model or
   // entry point, so it is never settled.
@@ -53,7 +56,7 @@ function identityAccepted(
     matchesWorkOrder(identity, order) &&
     (!order.continuation || Boolean(identity.runId)) &&
     identity.title === order.title &&
-    identity.model === DEEPSEEK_MODEL &&
+    identity.model === expectedModel &&
     (expectedProvider === undefined || identity.provider === expectedProvider);
 }
 
@@ -88,6 +91,7 @@ function startReceiptFrom(order: WorkOrder, receipt: InspectReceipt): StartRecei
  */
 export function createLedgerExecutor(config: LedgerExecutorConfig): AgentExecutor {
   const { executor, ledger } = config;
+  const expectedModel = config.expectedModel ?? DEEPSEEK_MODEL;
 
   async function note(binding: LedgerBinding, reason: string) {
     await ledger.markUnknown(binding.key, reason).catch(() => undefined);
@@ -107,7 +111,7 @@ export function createLedgerExecutor(config: LedgerExecutorConfig): AgentExecuto
   async function reconcile(order: WorkOrder, binding: LedgerBinding, view?: InspectReceipt): Promise<InspectReceipt> {
     const receipt = view ?? await executor.inspect(order);
     if (receipt.status === 'unknown' || !receipt.sessionId) return receipt;
-    if (!identityAccepted(receipt.identity, order, config.expectedProvider)) {
+    if (!identityAccepted(receipt.identity, order, config.expectedProvider, expectedModel)) {
       const reason = '外部会话身份、模型或执行入口与工作单不符';
       await note(binding, reason);
       return { ...receipt, status: 'unknown', reason };
@@ -197,7 +201,7 @@ export function createLedgerExecutor(config: LedgerExecutorConfig): AgentExecuto
       if (
         observed.status === 'unknown' ||
         observed.sessionId !== receipt.sessionId ||
-        !identityAccepted(observed.identity, order, config.expectedProvider)
+        !identityAccepted(observed.identity, order, config.expectedProvider, expectedModel)
       ) {
         const reason = observed.status === 'unknown'
           ? observed.reason ?? '未能唯一确认派单会话，保留现场。'

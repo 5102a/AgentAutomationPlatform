@@ -167,6 +167,9 @@ export interface ReviewReceipt {
   readonly evaluator: string;
   readonly checks: Record<string, boolean>;
   readonly baselineChecks?: Record<string, boolean>;
+  // Optional peer metrics (for example RSI bench aggregates). They never take
+  // part in the boolean check gate and are stored alongside the receipt.
+  readonly metrics?: Record<string, unknown>;
   readonly at: string;
   readonly stage?: string;
   readonly attemptId?: string;
@@ -288,6 +291,14 @@ export interface StoredReviewEvidence {
   readonly state: string;
   readonly checks?: Record<string, boolean>;
   readonly baselineChecks?: Record<string, boolean>;
+  readonly metrics?: Record<string, unknown>;
+}
+
+// Metrics are a peer of the boolean checks: they are carried through evidence
+// unchanged but never relax the checks gate.
+function metricsOf(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
 }
 
 export function verifyReviewEvidence(
@@ -676,6 +687,7 @@ export async function finishReview(
 }
 
 export function reviewEvidenceOf(record: ReviewRecord): StoredReviewEvidence {
+  const metrics = metricsOf(record.receipt?.metrics);
   return {
     recipe: record.recipeId,
     evaluator: record.evaluator,
@@ -685,5 +697,6 @@ export function reviewEvidenceOf(record: ReviewRecord): StoredReviewEvidence {
     state: record.state,
     ...(record.checks ? { checks: record.checks } : {}),
     ...(record.receipt?.baselineChecks ? { baselineChecks: checksOf(record.receipt.baselineChecks) } : {}),
+    ...(metrics ? { metrics } : {}),
   };
 }
