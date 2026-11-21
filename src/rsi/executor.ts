@@ -92,6 +92,7 @@ export interface WorkOrder {
   readonly prompt: string;
   readonly projectId?: string;
   readonly sessionId?: string;
+  readonly continuation?: { readonly sessionId: string; readonly title: string };
 }
 
 export interface ExecutionIdentity {
@@ -103,6 +104,7 @@ export interface ExecutionIdentity {
   readonly model: string;
   readonly provider: string;
   readonly projectId?: string;
+  readonly runId?: string;
 }
 
 export interface StartReceipt {
@@ -227,6 +229,7 @@ export interface T3Config {
   // Persist the project id before a session is created, so a restart never
   // manufactures a second project for the same work order.
   readonly onProject?: (order: WorkOrder, projectId: string) => Promise<void>;
+  readonly canContinue?: (order: WorkOrder) => Promise<boolean>;
 }
 
 const projectPattern = /(?:Added|Existing) project ([0-9a-f-]{36})/i;
@@ -270,11 +273,48 @@ export function createT3Executor(config: T3Config): AgentExecutor {
   const threads = async (projectId: string, cwd: string) =>
     JSON.parse(await call(['thread', 'list', '--json', '--project', projectId], cwd)) as T3Thread[];
 
+  async function continuationView(order: WorkOrder) {
+    const source = order.continuation!;
+    const unknown: InspectReceipt = { status: 'unknown', sessionId: source.sessionId,
+      reason: '未能确认此工单的同会话运行，保留现场对账。' };
+    if (!order.projectId || (order.sessionId && order.sessionId !== source.sessionId)) return { receipt: unknown };
+    const { thread, messages } = JSON.parse(await call([
+      'thread', 'show', '--json', '--messages', '20', source.sessionId,
+    ], order.cwd)) as {
+      thread?: T3Thread & { projectId?: string; latestRunId?: string };
+      messages?: { role: string; runId: string; text: string }[];
+    };
+    if (!thread || thread.threadId !== source.sessionId || thread.projectId !== order.projectId ||
+        thread.title !== source.title || thread.model !== model || thread.providerInstanceId !== config.provider ||
+        !Array.isArray(messages)) return { receipt: unknown };
+    const marker = `AAP work order: ${order.id}\n`;
+    const sent = messages.filter(message => message.role === 'user' && message.text.startsWith(marker));
+    const runId = thread.latestRunId;
+    if (sent.length === 1 && runId && sent[0].runId === runId) return {
+      receipt: {
+        status: telemetryState(thread.status), sessionId: source.sessionId, rawStatus: thread.status,
+        identity: { ...identity(order, source.sessionId, order.projectId), runId },
+      } satisfies InspectReceipt,
+    };
+    return { receipt: unknown, canSend: sent.length === 0 && telemetryState(thread.status) === 'completed', marker };
+  }
+
   return {
     id: 't3',
     async start(order, spec) {
       assertHarness(spec);
       if (spec.harness !== 'claude-code') throw new Error('T3 适配器只承载 Claude Code harness。');
+      if ((spec.effort ?? 'high') !== 'high') throw new Error('T3 思考强度只允许 High。');
+      if (order.continuation) {
+        const { receipt, canSend, marker } = await continuationView(order);
+        const bound = { projectId: order.projectId, sessionId: order.continuation.sessionId };
+        if (receipt.identity && receipt.status !== 'unknown') return { ...bound, status: 'reused', identity: receipt.identity };
+        if (!canSend || !await config.canContinue?.(order)) {
+          return { ...bound, status: 'unknown', reason: '无法核对原 High 会话与隔离工作树，续派暂停。' };
+        }
+        await call(['thread', 'send', '--json', bound.sessionId, marker + order.prompt], order.cwd);
+        return { ...bound, status: 'started' };
+      }
       let projectId = order.projectId;
       if (!projectId) {
         const registered = await call(['project', 'add', '--title', order.title, order.cwd], order.cwd);
@@ -314,7 +354,7 @@ export function createT3Executor(config: T3Config): AgentExecutor {
       const launch = JSON.parse(await call([
         'thread', 'start', '--json', '--title', order.title,
         '--provider', config.provider, '--model', model,
-        '--option', `effort=${spec.effort ?? 'high'}`, projectId, order.prompt,
+        '--option', 'effort=high', projectId, order.prompt,
       ], order.cwd)) as { threadId?: unknown };
       if (typeof launch.threadId !== 'string') throw new Error('未收到 T3 会话标识');
       return {
@@ -325,6 +365,7 @@ export function createT3Executor(config: T3Config): AgentExecutor {
       };
     },
     async inspect(order) {
+      if (order.continuation) return (await continuationView(order)).receipt;
       if (!order.projectId) {
         return { status: 'unknown', reason: '缺少 T3 项目标识，无法对账原会话。' };
       }

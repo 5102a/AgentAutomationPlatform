@@ -51,6 +51,7 @@ function identityAccepted(
   // entry point, so it is never settled.
   return identity !== undefined &&
     matchesWorkOrder(identity, order) &&
+    (!order.continuation || Boolean(identity.runId)) &&
     identity.title === order.title &&
     identity.model === DEEPSEEK_MODEL &&
     (expectedProvider === undefined || identity.provider === expectedProvider);
@@ -83,7 +84,7 @@ function startReceiptFrom(order: WorkOrder, receipt: InspectReceipt): StartRecei
  *
  * One integer execution unit is reserved and dispatched before the provider is
  * called. A persisted or uncertain request is only inspected, never re-sent.
- * Settlement uses the real provider session id as its receipt.
+ * Follow-up turns settle by run id because they share the original session id.
  */
 export function createLedgerExecutor(config: LedgerExecutorConfig): AgentExecutor {
   const { executor, ledger } = config;
@@ -92,10 +93,10 @@ export function createLedgerExecutor(config: LedgerExecutorConfig): AgentExecuto
     await ledger.markUnknown(binding.key, reason).catch(() => undefined);
   }
 
-  async function settle(binding: LedgerBinding, sessionId: string) {
+  async function settle(binding: LedgerBinding, receiptId: string) {
     return ledger.settle(binding.key, {
       externalRequestId: binding.externalRequestId,
-      receiptId: sessionId,
+      receiptId,
       outcome: 'succeeded',
       amountMinor: binding.amountMinor,
     });
@@ -111,7 +112,7 @@ export function createLedgerExecutor(config: LedgerExecutorConfig): AgentExecuto
       await note(binding, reason);
       return { ...receipt, status: 'unknown', reason };
     }
-    await settle(binding, receipt.sessionId);
+    await settle(binding, receipt.identity?.runId ?? receipt.sessionId);
     return receipt;
   }
 
@@ -211,7 +212,7 @@ export function createLedgerExecutor(config: LedgerExecutorConfig): AgentExecuto
         };
       }
       try {
-        await settle(binding, receipt.sessionId);
+        await settle(binding, observed.identity?.runId ?? receipt.sessionId);
       } catch {
         // The real session exists but the execution unit is not settled. Keep
         // the reservation and let the next inspect converge it.

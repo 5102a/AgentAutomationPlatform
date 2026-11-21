@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
@@ -9,7 +12,10 @@ import {
   reviewEvidenceOf, reviewRecipes, runTrustedReview, stageWorkOrder, verifyReview,
   verifyReviewEvidence, workOrderKey, type ReviewReceipt, type TrustedEvaluator,
 } from '../src/rsi/review.ts';
-import { stages } from '../src/rsi/plan.ts';
+import { heartbeatStage, stages } from '../src/rsi/plan.ts';
+import { continuousWorkOrders, selectHeartbeatTrace } from '../src/rsi/continuous.ts';
+import { PgTasks } from '../src/postgres/tasks.ts';
+import { createApi } from '../src/server/http.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -280,4 +286,92 @@ test('注入可信评测器时真实工作单经评测门禁后才晋级', async
   }, expected);
   assert.equal(blocked.passed, false);
   assert.match(blocked.reason ?? '', /未通过/);
+});
+
+test('持续自迭代跨连接去重，只自动验收有基线改进证据的候选', { skip }, async () => {
+  const schema = `aap_continuous_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const restarted = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const dir = await mkdtemp(join(tmpdir(), 'aap-reviews-'));
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await migrate(pool);
+    assert.equal(await selectHeartbeatTrace(pool), undefined);
+    const tasks = new PgTasks(pool);
+    const task = await tasks.submit(randomUUID(), { title: 'SSE 任务', input: {} }, {
+      key: 'aap.test.v1', steps: [{ key: 'run', capability: 'test.run', needs: [] }], deliveryStep: 'run',
+    });
+    const job = await tasks.claim(10000);
+    assert.ok(job);
+    assert.equal(await tasks.finish(job, { output: { artifactId: randomUUID(), sha256: 'a'.repeat(64) } }), true);
+    const source = await selectHeartbeatTrace(pool);
+    assert.ok(source);
+    assert.equal(source.taskId, task.id);
+    assert.equal(source.version, 1);
+    assert.equal(source.events[0], 'task.review');
+    const [order, repeat] = await Promise.all([
+      seedRsi(pool, heartbeatStage, base, source), seedRsi(restarted, heartbeatStage, base, source),
+    ]);
+    assert.equal(order.work_order, repeat.work_order);
+    assert.equal((await continuousWorkOrders(restarted)).length, 1);
+    assert.equal((await readRsi(pool)).length, 0, 'continuous work cannot become a legacy roadmap stage');
+    await pool.query("UPDATE rsi_stages SET state='review', candidate_sha=$2 WHERE stage=$1", [heartbeatStage, candidate]);
+    const recipe = recipeForStage(heartbeatStage)!;
+    const binding = { stage: heartbeatStage, workOrder: heartbeatStage, baseSha: base, candidateSha: candidate,
+      recipeId: recipe.id, evaluator: recipe.evaluator };
+    const legacyBinding = { ...binding, recipeId: 'sse-heartbeat-v1' };
+    const legacy = await claimReview(pool, legacyBinding);
+    const checks = Object.fromEntries(recipe.checks.map(check => [check, true]));
+    await finishReview(pool, legacy.id, {
+      passed: true, checks, receipt: { ...legacyBinding, attemptId: legacy.id, checks },
+    });
+    await pool.query('UPDATE rsi_stages SET review_id=$2 WHERE stage=$1', [heartbeatStage, legacy.id]);
+    assert.equal(await promoteRsi(pool, heartbeatStage, candidate), false);
+
+    const review = await claimReview(pool, binding);
+    assert.notEqual(review.id, legacy.id);
+    assert.equal((await claimReview(restarted, binding)).id, review.id);
+    const format = (baselineChecks?: Record<string, boolean>) => ({
+      passed: true, checks, receipt: { ...binding, attemptId: review.id, checks, baselineChecks },
+    });
+    await assert.rejects(finishReview(pool, review.id, format()), /缺少同一 Trace/);
+    await assert.rejects(finishReview(pool, review.id, format(checks)), /未证明比基线有改进/);
+    await assert.rejects(finishReview(pool, review.id, format({ ...checks, idleHeartbeat: false, replayed: false })), /对照检查/);
+    const baseline = { ...checks, idleHeartbeat: false, heartbeatIsComment: false };
+    const regression = { ...checks, replayed: false };
+    await assert.rejects(finishReview(pool, review.id, {
+      passed: true, checks: regression, receipt: { ...binding, attemptId: review.id, checks: regression, baselineChecks: baseline },
+    }), /未通过项/);
+    await finishReview(pool, review.id, format(baseline));
+    await pool.query('UPDATE rsi_stages SET review_id=$2 WHERE stage=$1', [heartbeatStage, review.id]);
+    assert.equal(await promoteRsi(pool, heartbeatStage, 'c'.repeat(40)), false);
+    const promotions = await Promise.all([promoteRsi(pool, heartbeatStage, candidate), promoteRsi(restarted, heartbeatStage, candidate)]);
+    assert.deepEqual(promotions.sort(), [false, true]);
+    assert.equal((await readRsiStage(pool, heartbeatStage))?.evidence?.promotion, 'automatic');
+    assert.equal((await readRsiStage(pool, heartbeatStage))?.review_id, review.id);
+
+    const app = await createApi(tasks, null, { port: 8786, uiDir: dir, artifactDir: dir });
+    try {
+      const headers = { host: '127.0.0.1:8786', 'x-aap-client': 'sdk' };
+      const queue = await app.inject({ method: 'GET', url: '/api/v1/aap/improvements', headers });
+      assert.equal(queue.statusCode, 200);
+      assert.equal(queue.json()[0].reviewId, review.id);
+      assert.equal(queue.json()[0].status, 'approved');
+      assert.deepEqual(queue.json()[0].baselineChecks, baseline);
+      const obsolete = await app.inject({
+        method: 'POST', url: `/api/v1/aap/improvements/${heartbeatStage}/decision`, headers,
+        payload: { candidateSha: candidate, reviewId: review.id, outcome: 'approved' },
+      });
+      assert.equal(obsolete.statusCode, 404);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    await pool.end();
+    await restarted.end();
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+    await rm(dir, { recursive: true, force: true });
+  }
 });

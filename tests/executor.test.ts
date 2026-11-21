@@ -116,14 +116,44 @@ test('T3 适配器注册项目、派单并持久化真实会话', async () => {
     run, executable: t3Program, cli: resolve('bin/cli.js'), provider: 'claude-code-t3',
     onProject: async (_order, projectId) => { persisted = projectId; },
   });
-  const receipt = await executor.start(order, { harness: 'claude-code', model: DEEPSEEK_MODEL, effort: 'medium' });
+  await assert.rejects(executor.start(order, { harness: 'claude-code', model: DEEPSEEK_MODEL, effort: 'medium' }), /High/);
+  const receipt = await executor.start(order, { harness: 'claude-code', model: DEEPSEEK_MODEL });
   assert.equal(persisted, '11111111-2222-3333-4444-555555555555');
   assert.equal(receipt.status, 'started');
   assert.equal(receipt.sessionId, 'thread-9');
   const threadCall = calls[1];
   assert.equal(threadCall[threadCall.indexOf('--model') + 1], DEEPSEEK_MODEL);
   assert.equal(threadCall[threadCall.indexOf('--provider') + 1], 'claude-code-t3');
+  assert.equal(threadCall[threadCall.indexOf('--option') + 1], 'effort=high');
   assert.equal(threadCall.at(-1), order.prompt);
+});
+
+test('相关工作单只续派到可核对的原 High 会话，旧运行不能冒领回执', async () => {
+  const followUp = { ...order, id: 'repair', projectId: 'project-1', sessionId: 'thread-1',
+    continuation: { sessionId: 'thread-1', title: '初稿' } };
+  const marker = 'AAP work order: repair\n';
+  const detail = (latestRunId: string, sent?: string) => JSON.stringify({
+    thread: { threadId: 'thread-1', projectId: 'project-1', title: '初稿', status: 'completed',
+      model: DEEPSEEK_MODEL, providerInstanceId: 'claude-code-t3', latestRunId },
+    messages: sent ? [{ role: 'user', runId: sent, text: marker + order.prompt }] : [],
+  });
+  const { run, calls } = recorder([
+    () => detail('initial'), () => detail('initial'), () => '{}',
+    () => detail('turn-2', 'turn-2'), () => detail('turn-2', 'turn-2'),
+    () => detail('another', 'turn-2'),
+  ]);
+  const executor = createT3Executor({
+    run, executable: t3Program, cli: resolve('bin/cli.js'), provider: 'claude-code-t3',
+    canContinue: async candidate => candidate.cwd === order.cwd,
+  });
+  const spec = { harness: 'claude-code' as const, model: DEEPSEEK_MODEL };
+  assert.equal((await executor.inspect(followUp)).status, 'unknown');
+  assert.equal((await executor.start(followUp, spec)).status, 'started');
+  assert.equal((await executor.inspect(followUp)).identity?.runId, 'turn-2');
+  assert.equal((await executor.start(followUp, spec)).status, 'reused');
+  assert.equal((await executor.start(followUp, spec)).status, 'unknown');
+  assert.deepEqual(calls.filter(args => args.includes('send')).map(args => args.slice(-2)),
+    [['thread-1', marker + order.prompt]]);
 });
 
 test('重启时采纳原 T3 会话而不重派', async () => {

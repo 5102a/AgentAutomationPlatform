@@ -1,7 +1,7 @@
 import type { Pool } from 'pg';
-import { stages, type StageId } from './plan.ts';
+import { heartbeatStage, stages, type StageId } from './plan.ts';
 import {
-  checksOf, recipeById, stageWorkOrder, workOrderKey,
+  checkImprovement, checksOf, recipeById, recipeForStage, stageWorkOrder, workOrderKey,
   type TraceReference,
 } from './review.ts';
 
@@ -30,7 +30,7 @@ export const rsiColumns = `
 
 export async function readRsi(pool: Pool) {
   return (await pool.query<RsiRow>(
-    `SELECT ${rsiColumns} FROM rsi_stages ORDER BY stage`)).rows;
+    `SELECT ${rsiColumns} FROM rsi_stages WHERE stage <> $1 ORDER BY stage`, [heartbeatStage])).rows;
 }
 
 export async function readRsiStage(pool: Pool, stage: string) {
@@ -112,7 +112,9 @@ export async function promoteRsi(pool: Pool, stage: string, candidate: string) {
     base_sha: string;
     candidate_sha: string;
     checks: unknown;
-  }>(`SELECT id, stage, work_order, recipe, evaluator, state, base_sha, candidate_sha, checks
+    baseline: unknown;
+  }>(`SELECT id, stage, work_order, recipe, evaluator, state, base_sha, candidate_sha, checks,
+           receipt->'baselineChecks' AS baseline
       FROM rsi_reviews WHERE id=$1`, [row.review_id]);
   if (!review || review.state !== 'passed') return false;
   if (review.stage !== row.stage || review.work_order !== row.work_order ||
@@ -123,6 +125,8 @@ export async function promoteRsi(pool: Pool, stage: string, candidate: string) {
   if (!recipe || !recipe.stages.includes(stage) || recipe.evaluator !== review.evaluator) {
     return false;
   }
+  if (stage === heartbeatStage && recipe.id !== recipeForStage(stage)?.id) return false;
+  if (checkImprovement(recipe, review.baseline)) return false;
   let checks: Record<string, boolean>;
   try {
     checks = checksOf(review.checks);
@@ -135,7 +139,7 @@ export async function promoteRsi(pool: Pool, stage: string, candidate: string) {
   }
   const { rowCount } = await pool.query(`
     UPDATE rsi_stages AS s SET state='approved', updated_at=now(),
-      evidence=COALESCE(s.evidence,'{}'::jsonb) || jsonb_build_object('promotion', 'automatic')
+      evidence=COALESCE(s.evidence,'{}'::jsonb) || jsonb_build_object('promotion', 'automatic', 'reason', NULL::text)
     FROM rsi_reviews AS r
     WHERE s.stage=$1 AND s.candidate_sha=$2 AND s.state='review'
       AND s.review_id=$3 AND s.work_order=$4 AND s.base_sha=$5

@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
 import { createClient, type Observability, type TaskDetail, type TaskStatus, type TaskStep, type Workbench } from '@aap/sdk';
+import { Improvements } from './improvements.tsx';
 import './style.css';
 
 const client = createClient();
@@ -155,7 +156,7 @@ function App() {
   return <>
     <header className="top">
       <div className="top-inner">
-        <a href="/rsi.html">自迭代阶段</a>
+        <a href="#improvements">自迭代进度</a>
         <span className="brand"><span className="brand-mark" aria-hidden="true"><i/><i/><i/></span>Agent 自动化平台</span>
         <span className={connected ? 'connection live' : 'connection'}><i/>{connected ? '本机已连接' : '等待连接'}</span>
       </div>
@@ -212,6 +213,7 @@ function App() {
 
       <main aria-label="任务详情">
         {notice && <p role="alert" className="notice">{notice}</p>}
+        <Improvements />
         {detail ? <>
           <section className="panel work">
             <div className="work-heading">

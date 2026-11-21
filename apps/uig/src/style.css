@@ -18,6 +18,7 @@ h1, h2, p { margin: 0; }
 h1 { font-size: clamp(24px, 3vw, 34px); line-height: 1.2; margin-top: .24em; overflow-wrap: anywhere; }
 h2 { font-size: 17px; line-height: 1.4; }
 .top { background: #18362e; color: #f2f8f3; }
+.top a { color: #e1f3e6; }
 .top-inner { margin: auto; max-width: 1432px; min-height: 66px; padding: 0 34px; display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .brand { display: inline-flex; align-items: center; gap: 12px; font-size: 17px; font-weight: 690; }
 .brand-mark { display: inline-grid; width: 29px; height: 29px; place-content: center; grid-template-columns: repeat(3, 3px); gap: 3px; align-items: center; background: #d6e8dc; border-radius: 7px; }

@@ -4,7 +4,7 @@ import { DEEPSEEK_MODEL, type AgentExecutor, type ExecutionIdentity, type Harnes
 import { createLedgerExecutor, type ExecutionLedger, type LedgerBinding, type SettleRequest } from '../src/rsi/ledger-executor.ts';
 import type { LedgerOperation, LedgerRequest } from '../src/postgres/ledger.ts';
 
-const spec: HarnessSpec = { harness: 'claude-code', model: DEEPSEEK_MODEL, effort: 'medium' };
+const spec: HarnessSpec = { harness: 'claude-code', model: DEEPSEEK_MODEL, effort: 'high' };
 const binding: LedgerBinding = {
   key: 'aap-rsi:aap-phase-05:base:execute',
   authorizationId: 'aap-rsi:aap-phase-05',
@@ -149,6 +149,21 @@ test('reserve and dispatch precede start and the real session settles one unit',
     ledger.calls.filter((call) => !call.startsWith('settle:')),
     ['openBudget', 'grant', 'reserve', 'dispatch'],
   );
+});
+
+test('a follow-up needs a distinct provider run receipt on its original session', async () => {
+  const ledger = fakeLedger();
+  const executor = fakeExecutor({
+    async inspect() {
+      return { status: 'completed', sessionId: 'session-1', identity: { ...identity(), runId: 'turn-2' } };
+    },
+  });
+  const followUp = { ...order, continuation: { sessionId: 'session-1', title: 'initial' } };
+  assert.equal((await engine(ledger, executor).start(followUp, spec)).status, 'started');
+  assert.deepEqual(ledger.calls.filter(call => call.startsWith('settle:')), ['settle:turn-2']);
+  const unbound = fakeLedger();
+  assert.equal((await engine(unbound, fakeExecutor()).start(followUp, spec)).status, 'unknown');
+  assert.ok(!unbound.calls.some(call => call.startsWith('settle:')));
 });
 
 test('an already dispatched request is inspected, never started again', async () => {

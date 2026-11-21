@@ -28,7 +28,7 @@ pythonw.exe scripts/windows.pyw release rollback
 pythonw.exe scripts/windows.pyw release status
 ```
 
-`activate` 先校验目标发行再原子写 `.local/releases/active.json`，保留旧发行和 `.local/releases/history.jsonl` 审计。`rollback` 只移动该受控指针。`start` 读取并校验活动发行，失败即拒绝启动；没有活动发行时仍启动原默认构建。发行启动会设置 `AAP_RELEASE_SHA`，`GET /api/v1/version` 与 SDK 的 `getRelease()` 返回实际版本 SHA，可用它核对运行的发行。切换与回滚不触碰数据库、用户文件、PostgreSQL 身份和在途工单；未知派单回执仍走既有对账，只有精确会话才结算。通过第八阶段后八阶段路线图不再派发新工作单。
+`activate` 先校验目标发行再原子写 `.local/releases/active.json`，保留旧发行和 `.local/releases/history.jsonl` 审计。`rollback` 只移动该受控指针。`start` 读取并校验活动发行，失败即拒绝启动；没有活动发行时仍启动原默认构建。发行启动会设置 `AAP_RELEASE_SHA`，`GET /api/v1/version` 与 SDK 的 `getRelease()` 返回实际版本 SHA，可用它核对运行的发行。切换与回滚不触碰数据库、用户文件、PostgreSQL 身份和在途工单；未知派单回执仍走既有对账，只有精确会话才结算。第八阶段通过后关闭原路线图派单，持续自迭代使用独立的工作单与确认队列。
 
 ## 模块
 
@@ -81,10 +81,14 @@ pythonw.exe scripts/windows.pyw test
 pythonw.exe scripts/windows.pyw browser-test
 ```
 
-首版是单用户、单机试点。数据库之外的动作仅包含只读母片和本地渲染。T3 Code 已用于隔离自改进的首轮候选。持续接单的 T3 执行适配、AsterGate、ACP 付费和发布账本，以及自动晋级流程属于后续阶段。
+当前是单用户、单机试点。ACP 的成片确认、发布和付款由 ACP 权威入口处理。
 
 ## 受控自迭代
 
-开启 `AAP_RSI_ENABLED=1` 后，服务从已到达送审阶段的任务 Trace 中读取事件类型和游标，按维护计划派给 T3 Code 中的 DeepSeek V4.1 Flash。用独立工作树和独立测试库评测，工作台的「自迭代阶段」展示候选差异。独立评测通过后，平台自动绑定候选 SHA 并将其作为下一阶段基线。批准记录在数据库中，现有服务部署独立管理。当前计划是重连仅查询游标、积压连续分页。
+开启 `AAP_RSI_ENABLED=1` 后，八阶段验收完成即进入持续自迭代。以 PostgreSQL 中真实的 `task.review` Trace 为输入，第一个登记配方检查 SSE 空闲心跳缺失。每个配方对应一个持久工单，保留 Trace 版本与游标、基线、会话、候选和独立评测回执。设置 `AAP_RSI_CONTINUOUS=0` 可暂停持续派单。
+
+T3 Code 固定使用 DeepSeek V4.1 Flash，思考强度 High。初稿仅改了允许的文件但内容未通过精确补丁检查时，可对同一工作树、同一 High 会话续派一次修正，按新运行 ID 独立对账。工作台「自迭代进度」和 `@aap/sdk` 的 `listImprovements()` 展示候选、改动和评测。用同一条 Trace 独立回放基线和候选，只有候选通过全部检查、基线对照检查有效且目标指标确有改进时才自动验收。自动验收绑定候选 SHA 与评测回执。版本发布有独立入口。
+
+工作台的自迭代总览由 `apps/uig/src/improvements-view.tsx` 和 `improvements.css` 渲染。组件通过 SDK 的工单快照接入。替换组件库或样式时从这两个文件入手。流程图可在 `ImprovementFlow` 位置复用现有工单快照。拓扑图需要的节点与边可经 SDK 接入。
 
 首次运行需配置 `AAP_RSI_GIT`、`AAP_RSI_T3_EXE`、`AAP_RSI_T3_CLI`（T3 安装目录中的 CLI 脚本）、`AAP_RSI_T3_HOME`、`AAP_RSI_T3_PROVIDER` 和独立的 `AAP_TEST_DATABASE_URL`。构建后沿用 Windows 无控制台启动方式。

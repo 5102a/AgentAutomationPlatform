@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
+import { heartbeatStage } from './plan.ts';
 
 export type ReviewEvaluatorKind = 'rsi-eval' | 'roadmap';
 export type ReviewState = 'running' | 'failed' | 'passed';
@@ -16,6 +17,8 @@ export interface RegisteredRecipe {
   readonly stages: readonly string[];
   readonly evaluator: ReviewEvaluatorKind;
   readonly checks: readonly string[];
+  readonly improvements?: readonly string[];
+  readonly supersedes?: string;
 }
 
 const SSE_CHECKS = [
@@ -56,6 +59,20 @@ export const reviewRecipes: readonly RegisteredRecipe[] = [
     stages: ['02-drain-backlog'],
     evaluator: 'rsi-eval',
     checks: SSE_CHECKS,
+  },
+  {
+    id: 'sse-heartbeat-v2',
+    stages: [heartbeatStage],
+    evaluator: 'rsi-eval',
+    checks: ['replayed', 'idleHeartbeat', 'heartbeatIsComment', 'missingStatus', 'invalidCursorStatus'],
+    improvements: ['idleHeartbeat', 'heartbeatIsComment'],
+    supersedes: 'sse-heartbeat-v1',
+  },
+  {
+    id: 'sse-heartbeat-v1',
+    stages: [heartbeatStage],
+    evaluator: 'rsi-eval',
+    checks: ['replayed', 'idleHeartbeat', 'heartbeatIsComment', 'missingStatus', 'invalidCursorStatus'],
   },
   {
     id: 'phase05-independent-v1',
@@ -114,6 +131,7 @@ export interface ReviewReceipt {
   readonly candidateSha: string;
   readonly evaluator: string;
   readonly checks: Record<string, boolean>;
+  readonly baselineChecks?: Record<string, boolean>;
   readonly at: string;
   readonly stage?: string;
   readonly attemptId?: string;
@@ -127,6 +145,7 @@ export interface ReviewEvaluationInput {
   readonly baseSha: string;
   readonly candidateSha: string;
   readonly candidateDir: string;
+  readonly baselineDir?: string;
   readonly attemptId?: string;
 }
 
@@ -176,6 +195,21 @@ function recipeForExpectation(expected: ReviewExpectation) {
   return { recipe } as const;
 }
 
+export function checkImprovement(recipe: RegisteredRecipe, baselineChecks: unknown): string | null {
+  if (!recipe.improvements) return null;
+  let baseline: Record<string, boolean>;
+  try {
+    baseline = checksOf(baselineChecks);
+  } catch {
+    return '缺少同一 Trace 的基线评测回执。';
+  }
+  if (recipe.checks.some(check => baseline[check] === undefined) ||
+      recipe.checks.some(check => !recipe.improvements!.includes(check) && baseline[check] !== true)) {
+    return '基线回放不完整或对照检查未通过。';
+  }
+  return recipe.improvements.some(check => baseline[check] === false) ? null : '候选未证明比基线有改进。';
+}
+
 export function verifyReview(receipt: ReviewReceipt, expected: ReviewExpectation): string | null {
   const { recipe, reason: recipeReason } = recipeForExpectation(expected);
   if (!recipe) return recipeReason ?? '未登记可信评测配方。';
@@ -197,7 +231,7 @@ export function verifyReview(receipt: ReviewReceipt, expected: ReviewExpectation
   for (const check of recipe.checks) {
     if (checks[check] !== true) return `独立评测缺少通过证明（${check}）。`;
   }
-  return null;
+  return checkImprovement(recipe, receipt.baselineChecks);
 }
 
 function canonicalJson(value: unknown): string {
@@ -218,6 +252,7 @@ export interface StoredReviewEvidence {
   readonly candidateSha: string;
   readonly state: string;
   readonly checks?: Record<string, boolean>;
+  readonly baselineChecks?: Record<string, boolean>;
 }
 
 export function verifyReviewEvidence(
@@ -257,6 +292,7 @@ export function verifyReviewEvidence(
     baseSha: evidence.baseSha,
     candidateSha: evidence.candidateSha,
     checks: evidence.checks,
+    ...(evidence.baselineChecks ? { baselineChecks: evidence.baselineChecks } : {}),
     at: '',
   }, {
     stage: expected.stage,
@@ -300,30 +336,35 @@ export function createRsiEvaluator(config: RsiEvaluatorConfig): TrustedEvaluator
     id: 'rsi-eval',
     async evaluate(input) {
       const marker = 'RSI_RESULT ';
-      const stdout = await config.run([
-        config.node,
-        config.script,
-        input.candidateDir,
-        input.stage,
-        input.trace.taskId,
-        String(input.trace.cursor),
-      ], {
-        cwd: config.cwd ?? process.cwd(),
-        ...(config.env ? { env: { ...config.env } } : {}),
-        timeout: config.timeout ?? 30000,
-      });
-      const line = stdout.split(/\r?\n/).filter(item => item.startsWith(marker)).at(-1);
-      if (!line) throw new Error('未收到绑定工作单的独立评测回执。');
-      let payload: unknown;
-      try {
-        payload = JSON.parse(line.slice(marker.length));
-      } catch {
-        throw new Error('独立评测回执不是有效 JSON。');
-      }
-      if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
-        throw new Error('独立评测回执格式错误。');
-      }
-      const checks = checksOf((payload as { checks?: unknown }).checks);
+      const replay = async (checkout: string) => {
+        const stdout = await config.run([
+          config.node,
+          config.script,
+          checkout,
+          input.stage,
+          input.trace.taskId,
+          String(input.trace.cursor),
+          String(input.trace.version),
+        ], {
+          cwd: config.cwd ?? process.cwd(),
+          ...(config.env ? { env: { ...config.env } } : {}),
+          timeout: config.timeout ?? 30000,
+        });
+        const line = stdout.split(/\r?\n/).filter(item => item.startsWith(marker)).at(-1);
+        if (!line) throw new Error('未收到绑定工作单的独立评测回执。');
+        let payload: unknown;
+        try {
+          payload = JSON.parse(line.slice(marker.length));
+        } catch {
+          throw new Error('独立评测回执不是有效 JSON。');
+        }
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          throw new Error('独立评测回执格式错误。');
+        }
+        return checksOf((payload as { checks?: unknown }).checks);
+      };
+      const baselineChecks = input.baselineDir ? await replay(input.baselineDir) : undefined;
+      const checks = await replay(input.candidateDir);
       return {
         recipeId: input.recipe.id,
         workOrder: input.workOrder,
@@ -331,6 +372,7 @@ export function createRsiEvaluator(config: RsiEvaluatorConfig): TrustedEvaluator
         candidateSha: input.candidateSha,
         evaluator: 'rsi-eval',
         checks,
+        ...(baselineChecks ? { baselineChecks } : {}),
         at: new Date().toISOString(),
         stage: input.stage,
         ...(input.attemptId ? { attemptId: input.attemptId } : {}),
@@ -460,7 +502,11 @@ export async function claimReview(pool: Pool, input: ReviewClaim): Promise<Revie
       WHERE stage=$1 AND work_order=$2 AND base_sha=$3 AND candidate_sha=$4
       ORDER BY attempt DESC LIMIT 1 FOR UPDATE
     `, [input.stage, input.workOrder, input.baseSha, input.candidateSha]);
-    if (latest && (latest.state === 'passed' || latest.state === 'running')) {
+    if (latest && recipe.supersedes === latest.recipe && latest.state === 'running') {
+      await db.query("UPDATE rsi_reviews SET state='failed', reason=$2, updated_at=now() WHERE id=$1",
+        [latest.id, '评测配方升级，改用基线和候选的对照评测。']);
+    }
+    if (latest && recipe.supersedes !== latest.recipe && (latest.state === 'passed' || latest.state === 'running')) {
       // A binding may only ever use one registered recipe. A different recipe on
       // the same binding is a conflict, never a silent continuation.
       if (latest.recipe !== recipe.id || latest.evaluator !== input.evaluator) {
@@ -569,6 +615,8 @@ export async function finishReview(
     for (const check of recipe.checks) {
       if (resultChecks[check] !== true) throw new Error(`独立评测缺少通过证明（${check}）。`);
     }
+    const comparison = checkImprovement(recipe, receipt.baselineChecks);
+    if (comparison) throw new Error(comparison);
   }
   const { rows: [updated] } = await pool.query<ReviewRow>(`
     UPDATE rsi_reviews
@@ -600,5 +648,6 @@ export function reviewEvidenceOf(record: ReviewRecord): StoredReviewEvidence {
     candidateSha: record.candidateSha,
     state: record.state,
     ...(record.checks ? { checks: record.checks } : {}),
+    ...(record.receipt?.baselineChecks ? { baselineChecks: checksOf(record.receipt.baselineChecks) } : {}),
   };
 }

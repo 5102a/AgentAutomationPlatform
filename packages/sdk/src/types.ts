@@ -147,3 +147,19 @@ export interface Observability {
   workOrders: ObservabilityWorkOrder[];
   latestFailure: ObservabilityFailure | null;
 }
+
+export interface Improvement {
+  readonly stage: string;
+  readonly title: string;
+  readonly status: 'queued' | 'dispatching' | 'running' | 'evaluating' | 'review' | 'approved' | 'rejected' | 'blocked';
+  readonly baseSha: string;
+  readonly candidateSha: string | null;
+  readonly trace: { readonly taskId: string; readonly version: number; readonly cursor: number; readonly events: readonly string[] };
+  readonly sessionId: string | null;
+  readonly reviewId: string | null;
+  readonly checks: Record<string, boolean> | null;
+  readonly baselineChecks?: Record<string, boolean> | null;
+  readonly diff: string | null;
+  readonly reason: string | null;
+  readonly updatedAt: string;
+}

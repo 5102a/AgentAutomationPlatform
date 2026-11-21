@@ -1,0 +1,33 @@
+.improvements {
+  --improvement-surface: #f4f7f3;
+  --improvement-current: #fcf0d3;
+  --improvement-current-text: #754c05;
+  --improvement-stopped: #fae9e4;
+  --improvement-stopped-text: #8f3029;
+}
+.improvements > .muted, .improvements > .notice { margin-top: 12px; }
+.improvement-item { display: grid; gap: 13px; padding-top: 14px; margin-top: 13px; border-top: 1px solid var(--line); min-width: 0; container-type: inline-size; }
+.improvement-item h3, .improvement-item h4 { margin: 0; }
+.improvement-item h3 { font-size: 17px; overflow-wrap: anywhere; }
+.improvement-item h4 { font-size: 14px; }
+.improvement-flow { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; list-style: none; margin: 0; padding: 0; }
+.improvement-flow li { display: grid; gap: 4px; padding: 9px 10px; border: 1px solid var(--line); border-radius: 8px; background: var(--improvement-surface); font-size: 13px; }
+.improvement-flow li span { color: var(--muted); }
+.improvement-flow [data-state="done"] span { color: var(--green); }
+.improvement-flow [data-state="current"] { background: var(--improvement-current); color: var(--improvement-current-text); }
+.improvement-flow [data-state="stopped"] { background: var(--improvement-stopped); color: var(--improvement-stopped-text); }
+.improvement-flow [aria-current] span { color: inherit; }
+.improvement-details { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.improvement-evidence { display: grid; align-content: start; gap: 7px; padding: 11px 12px; border: 1px solid var(--line); border-radius: 8px; overflow-wrap: anywhere; }
+.improvement-evidence dl { display: flex; flex-wrap: wrap; gap: 9px 16px; margin: 0; font-size: 13px; }
+.improvement-evidence dt { color: var(--muted); font-size: 12px; }
+.improvement-evidence dd { margin: 2px 0 0; }
+.improvement-checks { display: grid; gap: 3px; list-style: none; margin: 0; padding: 0; font-size: 13px; }
+.improvement-checks li { display: flex; justify-content: space-between; gap: 8px; }
+.improvement-checks strong { color: var(--green); text-align: end; }
+.improvement-checks [data-passed="false"] { color: var(--improvement-stopped-text); }
+.improvement-item pre { overflow: auto; max-height: 24rem; padding: 10px; margin: 8px 0 0; background: var(--improvement-surface); border-radius: 7px; }
+@container (max-width: 460px) {
+  .improvement-flow { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .improvement-details { grid-template-columns: 1fr; }
+}
