@@ -1,0 +1,1572 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { link, mkdir, mkdtemp, open, readFile, realpath, rm, rmdir, stat, unlink } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import { Type, type Static } from 'typebox';
+import { Check } from 'typebox/value';
+import type { Capability, Claim, JsonObject } from '@aap/core';
+import { artifactName, fileSha256 } from '../artifacts.ts';
+import type { PgSharedContext } from '../postgres/context.ts';
+import type { Workflow } from '../postgres/tasks.ts';
+import { DEEPSEEK_MODEL, SUPPORTED_HARNESSES, assertHarness, harnessCommand, type HarnessId } from '../rsi/executor.ts';
+import { TCB_IMMUTABLE_PATHS, isTcbProtected } from '../rsi/policy.ts';
+
+// M3 v12a：受控隔离编码、只读交叉评审与无冲突合流。
+//
+// 三条红线贯穿本模块：
+// 1. 任何子进程都是 execFile + 参数数组 + windowsHide，绝不拼接 shell 字符串；
+// 2. 任何越界路径、TCB 触碰、脏工作区、非 40 位提交都 fail-closed，绝不猜测意图；
+// 3. 交付物原子落盘（临时文件 fsync 后 hard link），同内容幂等复用，异内容拒绝覆盖。
+
+export const CODE_WORKTREE_WORKFLOW_ID = 'agent.code-worktree.v1';
+export const CODE_REVIEW_WORKFLOW_ID = 'agent.code-review.v1';
+export const CODE_WORKTREE_DELIVERY_SCHEMA = 'code-worktree-delivery-v1';
+export const CODE_REVIEW_DELIVERY_SCHEMA = 'code-review-delivery-v1';
+export const CODE_REVIEW_RESULT_SCHEMA = 'code-review-v1';
+export const DEFAULT_CODE_BASE_REF = 'HEAD';
+export const DEFAULT_CODE_HARNESS: HarnessId = 'claude-code';
+export const DEFAULT_CODE_EFFORT = 'medium';
+export const MAX_PROMPT_CHARS = 8000;
+export const MAX_ALLOWED_PATHS = 50;
+export const MAX_CHANGED_FILES = 2000;
+export const MAX_REVIEW_DIFF_CHARS = 400_000;
+export const MAX_REVIEW_FINDINGS = 200;
+export const MAX_CHECKLIST_ITEMS = 20;
+
+const DEFAULT_GIT_TIMEOUT_MS = 120_000;
+const DEFAULT_CHECK_TIMEOUT_MS = 600_000;
+const DEFAULT_COMMAND_TIMEOUT_MS = 120_000;
+const MAX_COMMAND_BYTES = 16 * 1024 * 1024;
+const MAX_STDERR_CHARS = 800;
+
+const SHA40_PATTERN = '^[a-f0-9]{40}$';
+// 安全标识：首字符必须是字母或数字，其余只允许字母数字与 . _ -，杜绝路径片段与
+// 以 - 开头的 git flag 注入。
+const LABEL_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';
+const sha40 = Type.String({ pattern: SHA40_PATTERN });
+const label = Type.String({ minLength: 1, maxLength: 64, pattern: LABEL_PATTERN });
+const relativePath = Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' });
+
+export const VERIFY_CHECKS = ['check', 'docs-check', 'harness-check', 'build'] as const;
+export type VerifyCheck = typeof VERIFY_CHECKS[number];
+
+const verifyCheck = Type.Union([
+  Type.Literal('check'),
+  Type.Literal('docs-check'),
+  Type.Literal('harness-check'),
+  Type.Literal('build'),
+]);
+
+export const codeWorktreeInput = Type.Object({
+  projectId: Type.String({ minLength: 1, maxLength: 120, pattern: '\\S' }),
+  worktreeLabel: label,
+  baseRef: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  prompt: Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, pattern: '\\S' }),
+  allowedPaths: Type.Array(relativePath, { minItems: 1, maxItems: MAX_ALLOWED_PATHS }),
+  verifyChecks: Type.Optional(Type.Array(verifyCheck, { minItems: 0, maxItems: VERIFY_CHECKS.length })),
+  harness: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
+  model: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
+  effort: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
+  cleanupOnVerify: Type.Optional(Type.Boolean()),
+}, { additionalProperties: false });
+
+export type CodeWorktreeInput = Static<typeof codeWorktreeInput>;
+
+export const codeReviewInput = Type.Object({
+  projectId: Type.String({ minLength: 1, maxLength: 120, pattern: '\\S' }),
+  targetCommitSha: sha40,
+  baseSha: sha40,
+  allowedPaths: Type.Array(relativePath, { minItems: 1, maxItems: MAX_ALLOWED_PATHS }),
+  checklist: Type.Optional(Type.Array(
+    Type.String({ minLength: 1, maxLength: 300, pattern: '\\S' }),
+    { minItems: 0, maxItems: MAX_CHECKLIST_ITEMS },
+  )),
+}, { additionalProperties: false });
+
+export type CodeReviewInput = Static<typeof codeReviewInput>;
+
+export interface ParsedCodeWorktreeInput {
+  readonly projectId: string;
+  readonly worktreeLabel: string;
+  readonly baseRef: string;
+  readonly prompt: string;
+  readonly promptSha256: string;
+  readonly allowedPaths: readonly string[];
+  readonly verifyChecks: readonly VerifyCheck[];
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly effort: string;
+  readonly cleanupOnVerify: boolean;
+  readonly inputSha256: string;
+}
+
+export interface ParsedCodeReviewInput {
+  readonly projectId: string;
+  readonly targetCommitSha: string;
+  readonly baseSha: string;
+  readonly allowedPaths: readonly string[];
+  readonly checklist: readonly string[];
+  readonly inputSha256: string;
+}
+
+const findingSchema = Type.Object({
+  file: Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' }),
+  reason: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
+}, { additionalProperties: false });
+
+export const codeReviewOutcomeSchema = Type.Object({
+  schema: Type.Literal(CODE_REVIEW_RESULT_SCHEMA),
+  targetCommitSha: sha40,
+  baseSha: sha40,
+  readyToMerge: Type.Boolean(),
+  p0Findings: Type.Array(findingSchema, { minItems: 0, maxItems: MAX_REVIEW_FINDINGS }),
+  p1Findings: Type.Array(findingSchema, { minItems: 0, maxItems: MAX_REVIEW_FINDINGS }),
+  summary: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
+}, { additionalProperties: false });
+
+export interface CodeReviewFinding {
+  readonly file: string;
+  readonly reason: string;
+}
+
+export interface CodeReviewOutcome {
+  readonly schema: typeof CODE_REVIEW_RESULT_SCHEMA;
+  readonly targetCommitSha: string;
+  readonly baseSha: string;
+  readonly readyToMerge: boolean;
+  readonly p0Findings: readonly CodeReviewFinding[];
+  readonly p1Findings: readonly CodeReviewFinding[];
+  readonly summary: string;
+}
+
+export interface CodeExecuteRequest {
+  readonly worktreePath: string;
+  readonly branch: string;
+  readonly baseSha: string;
+  readonly prompt: string;
+  readonly allowedPaths: readonly string[];
+  readonly harness: HarnessId;
+  readonly model: string;
+  readonly effort: string;
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+}
+
+export type CodeWorkflowExecutor = (request: CodeExecuteRequest) => Promise<void>;
+
+export interface CodeReviewRequest {
+  readonly repoRoot: string;
+  readonly baseSha: string;
+  readonly targetCommitSha: string;
+  readonly diff: string;
+  readonly changedFiles: readonly string[];
+  readonly checklist: readonly string[];
+  readonly timeoutMs: number;
+  readonly signal: AbortSignal;
+}
+
+export type CodeReviewExecutor = (request: CodeReviewRequest) => Promise<CodeReviewOutcome>;
+
+function errorCode(error: unknown): string | undefined {
+  if (error && typeof error === 'object' && 'code' in error) {
+    const code = (error as { code?: unknown }).code;
+    return typeof code === 'string' ? code : undefined;
+  }
+  return undefined;
+}
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function canonical(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(item => canonical(item)).join(',')}]`;
+  if (value && typeof value === 'object') {
+    const entries: string[] = [];
+    for (const key of Object.keys(value).sort()) {
+      const item = (value as Record<string, unknown>)[key];
+      if (item !== undefined) entries.push(`${JSON.stringify(key)}:${canonical(item)}`);
+    }
+    return `{${entries.join(',')}}`;
+  }
+  return JSON.stringify(value) ?? 'null';
+}
+
+function sha256Text(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+function stdoutOf(value: unknown): string {
+  return typeof value === 'string' ? value : String(value);
+}
+
+function truncate(text: string, limit = MAX_STDERR_CHARS): string {
+  const trimmed = text.trim();
+  return trimmed.length <= limit ? trimmed : `${trimmed.slice(0, limit)}…`;
+}
+
+// 原子落盘：写临时文件并 fsync 后 hard link 到目标路径；同内容幂等复用，异内容拒绝覆盖。
+async function materialize(path: string, content: string, signal?: AbortSignal): Promise<void> {
+  const existing = await readFile(path, 'utf8').catch((error: unknown) => {
+    if (errorCode(error) === 'ENOENT') return null;
+    throw error;
+  });
+  if (existing !== null) {
+    if (existing !== content) throw new Error('同名产物已存在且内容不同，拒绝覆盖已确认的交付物。');
+    return;
+  }
+  const dir = dirname(path);
+  await mkdir(dir, { recursive: true });
+  const stagedDir = await mkdtemp(join(dir, '.code-workflow-'));
+  const staged = join(stagedDir, 'delivery.json');
+  try {
+    const file = await open(staged, 'w');
+    try {
+      await file.writeFile(content, 'utf8');
+      await file.sync();
+    } finally {
+      await file.close();
+    }
+    signal?.throwIfAborted();
+    await link(staged, path).catch((error: unknown) => {
+      if (errorCode(error) !== 'EEXIST') throw error;
+    });
+  } finally {
+    await unlink(staged).catch((error: unknown) => {
+      if (errorCode(error) !== 'ENOENT') throw error;
+    });
+    await rmdir(stagedDir);
+  }
+  if (await readFile(path, 'utf8') !== content) {
+    throw new Error('同名产物已存在且内容不同，拒绝覆盖已确认的交付物。');
+  }
+}
+
+function requireSha40(value: unknown, labelText: string): string {
+  if (typeof value !== 'string' || !new RegExp(SHA40_PATTERN).test(value)) {
+    throw new Error(`${labelText}必须是 40 位小写十六进制提交 SHA。`);
+  }
+  return value;
+}
+
+// TCB 红线的根形式：去掉末尾 / 的精确文件路径比较没有意义，这里只保留可用于
+// 「白名单条目是否会覆盖受保护路径」判断的形式。
+const TCB_ROOTS: readonly string[] = TCB_IMMUTABLE_PATHS.map(path => path.replace(/\/$/, '').toLowerCase());
+
+// 归一化白名单条目。目录条目保留末尾 / 作为前缀匹配；其余一律返回小写精确路径。
+// 任何非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段）都直接拒绝，绝不猜测意图。
+function normalizeAllowedPath(raw: unknown, index: number): string {
+  if (typeof raw !== 'string') throw new Error(`allowedPaths[${index}] 必须是字符串。`);
+  const text = raw.trim();
+  if (text === '') throw new Error(`allowedPaths[${index}] 不能为空。`);
+  if (text.includes('\0')) throw new Error(`allowedPaths[${index}] 不能包含空字节。`);
+  if (text.includes('\\')) throw new Error(`allowedPaths[${index}] 必须使用 / 分隔，不能包含反斜杠。`);
+  if (text.startsWith('/') || text.startsWith('//')) {
+    throw new Error(`allowedPaths[${index}] 必须是仓库相对路径，不能是绝对路径。`);
+  }
+  if (/^[A-Za-z]:/.test(text)) throw new Error(`allowedPaths[${index}] 不能带盘符。`);
+  const directory = text.endsWith('/');
+  const body = directory ? text.slice(0, -1) : text;
+  if (body === '') throw new Error(`allowedPaths[${index}] 不能是仓库根目录本身。`);
+  const segments = body.split('/');
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+    throw new Error(`allowedPaths[${index}] 含有空段、. 或 ..，拒绝越界路径。`);
+  }
+  const normalized = segments.join('/').toLowerCase();
+  // TCB 红线在入参阶段就拦下，绝不留到执行期才发现。两条判据：
+  // 1. 条目自身就落在受保护区域内（例如 .claude/settings.json）；
+  // 2. 条目会覆盖到某个受保护路径（例如 migrations 覆盖 migrations/ 与
+  //    src/rsi 覆盖 src/rsi/policy.ts）。宁可多拦不可漏拦。
+  if (isTcbProtected(normalized) || TCB_ROOTS.some(root => root === normalized || root.startsWith(`${normalized}/`))) {
+    throw new Error(`allowedPaths[${index}] 命中不可自改的 TCB 红线（${normalized}），拒绝接收。`);
+  }
+  return directory ? `${normalized}/` : normalized;
+}
+
+function normalizeGitPath(path: string): string {
+  const text = path.trim();
+  if (text === '' || text.includes('\\') || text.includes('\0') ||
+      text.startsWith('/') || /^[A-Za-z]:/.test(text)) {
+    throw new Error(`Git 返回的改动路径非法（${truncate(text, 200)}），拒绝继续。`);
+  }
+  const segments = text.split('/');
+  if (segments.some(segment => segment === '' || segment === '.' || segment === '..')) {
+    throw new Error(`Git 返回的改动路径含有越界片段（${truncate(text, 200)}），拒绝继续。`);
+  }
+  return segments.join('/');
+}
+
+function matchesAllowedPaths(file: string, allowedPaths: readonly string[]): boolean {
+  const normalized = file.toLowerCase();
+  return allowedPaths.some(entry =>
+    entry.endsWith('/')
+      ? normalized.startsWith(entry) && normalized.length > entry.length
+      : normalized === entry);
+}
+
+// 每个改动文件都必须同时满足：落在白名单内，且不在 TCB 红线之内。越界与
+// TCB 各自报错，便于调用方与测试稳定区分两类 fail-closed 原因。
+function assertAllowedChangeSet(changedFiles: readonly string[], allowedPaths: readonly string[]): void {
+  for (const file of changedFiles) {
+    if (isTcbProtected(file)) {
+      throw new Error(`改动触碰不可自改的 TCB 红线（${file}），拒绝交付。`);
+    }
+    if (!matchesAllowedPaths(file, allowedPaths)) {
+      throw new Error(`改动越出 allowedPaths 白名单（${file}），拒绝交付。`);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Git 执行层：全部走 execFile + 参数数组，保留标准系统 env，剔除 GIT_* 污染。
+// ---------------------------------------------------------------------------
+
+const exec = promisify(execFile);
+
+export interface GitRunOptions {
+  readonly gitBinary?: string;
+  readonly timeoutMs?: number;
+  readonly signal?: AbortSignal;
+}
+
+// Windows 上原生命令要求绝对程序路径。优先取显式注入，其次环境变量，再
+// 次标准安装位置，最后才回退到 PATH（仅作为最后的便利分支）。
+export function defaultGitBinary(env: Readonly<Record<string, string | undefined>> = process.env): string {
+  for (const name of ['AAP_CODE_GIT', 'AAP_RSI_GIT'] as const) {
+    const candidate = env[name];
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
+  }
+  return 'git';
+}
+
+// 继承标准系统 env（PATH、PATHEXT、ComSpec、System32 等），但剔除 GIT_*：否则
+// 外部环境里的 GIT_DIR / GIT_WORK_TREE 会把命令指向别处。禁止交互式凭据提示。
+function gitEnvironment(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.toUpperCase().startsWith('GIT_')) continue;
+    env[key] = value;
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+
+export async function runGit(
+  repoRoot: string,
+  args: readonly string[],
+  options: GitRunOptions = {},
+): Promise<string> {
+  const binary = options.gitBinary ?? defaultGitBinary();
+  try {
+    const { stdout } = await exec(binary, ['-c', 'commit.gpgsign=false', ...args], {
+      cwd: repoRoot,
+      env: gitEnvironment(),
+      windowsHide: true,
+      timeout: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+      maxBuffer: MAX_COMMAND_BYTES,
+      encoding: 'utf8',
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    return stdoutOf(stdout).trim();
+  } catch (error) {
+    if (options.signal?.aborted) throw options.signal.reason;
+    const stderr = (error as { stderr?: unknown }).stderr;
+    const detail = typeof stderr === 'string' && stderr.trim() !== ''
+      ? `：${truncate(stderr)}`
+      : '';
+    throw new Error(`Git 命令 ${args[0] ?? ''} 执行失败${detail}`);
+  }
+}
+
+// 仓库根必须是同一条真实路径，绝不接受符号链接或工作树指向别处。
+export async function assertGitRepoRoot(
+  repoRoot: string,
+  options: GitRunOptions = {},
+): Promise<string> {
+  if (typeof repoRoot !== 'string' || repoRoot.trim() === '') {
+    throw new Error('repoRoot 必须是非空目录路径。');
+  }
+  const root = await realpath(resolve(repoRoot)).catch(() => null);
+  if (!root || !(await stat(root).then(info => info.isDirectory(), () => false))) {
+    throw new Error('repoRoot 不存在或不是目录。');
+  }
+  const top = await realpath(await runGit(root, ['rev-parse', '--show-toplevel'], options)).catch(() => null);
+  if (!top || !await samePath(top, root)) {
+    throw new Error('repoRoot 不是 Git 仓库根目录，拒绝在不受控位置执行。');
+  }
+  return top;
+}
+
+export async function resolveCommit(
+  repoRoot: string,
+  ref: string,
+  options: GitRunOptions = {},
+): Promise<string> {
+  // --end-of-options 让 git 永不把 ref 当作 flag；返回值必须正好是 40 位小写 SHA。
+  const sha = await runGit(
+    repoRoot,
+    ['rev-parse', '--verify', '--end-of-options', `${ref}^{commit}`],
+    options,
+  );
+  return requireSha40(sha, `引用 ${truncate(ref, 80)} 解析出的提交`);
+}
+
+export async function isWorkTreeClean(repoRoot: string, options: GitRunOptions = {}): Promise<boolean> {
+  const status = await runGit(repoRoot, ['status', '--porcelain', '--untracked-files=all'], options);
+  return status === '';
+}
+
+// 改动文件清单：禁用改名检测，让删除侧与新增侧都出现在清单里，白名单核对
+// 不会因为一次纯改名而漏掉被删掉的受保护路径。
+export async function changedFilesBetween(
+  repoRoot: string,
+  baseSha: string,
+  targetSha: string,
+  options: GitRunOptions = {},
+): Promise<string[]> {
+  const output = await runGit(
+    repoRoot,
+    ['diff', '--name-only', '--no-renames', '-z', `${baseSha}..${targetSha}`],
+    options,
+  );
+  return output.split('\0')
+    .map(entry => entry.trim())
+    .filter(entry => entry !== '')
+    .map(normalizeGitPath);
+}
+
+// ---------------------------------------------------------------------------
+// 输入解析：HTTP 边界与 Worker 共用同一套严格解析。
+// ---------------------------------------------------------------------------
+
+function normalizePrompt(raw: string): string {
+  if (raw.includes('\0')) throw new Error('prompt 不允许包含空字节。');
+  const prompt = raw.trim();
+  if (prompt === '') throw new Error('prompt 不能为空或仅包含空白字符。');
+  return prompt;
+}
+
+function normalizeBaseRef(raw: string | undefined): string {
+  const ref = (raw ?? DEFAULT_CODE_BASE_REF).trim();
+  if (ref === '') throw new Error('baseRef 不能为空。');
+  if (ref.startsWith('-')) throw new Error('baseRef 不能以 - 开头，拒绝 git flag 注入。');
+  if ([' ', '\t', '\r', '\n', '\0', '\\', ':', '?', '*', '[', '~', '^'].some(bad => ref.includes(bad)) ||
+      ref.includes('..')) {
+    throw new Error(`baseRef（${truncate(ref, 80)}）含有 Git 不接受或不安全的字符，拒绝执行。`);
+  }
+  if (!/^[A-Za-z0-9._/@-]+$/.test(ref)) {
+    throw new Error(`baseRef（${truncate(ref, 80)}）不是安全的引用名。`);
+  }
+  return ref;
+}
+
+function uniqueAllowedPaths(raw: readonly string[]): string[] {
+  const seen = new Set<string>();
+  const paths: string[] = [];
+  raw.forEach((entry, index) => {
+    const normalized = normalizeAllowedPath(entry, index);
+    if (seen.has(normalized)) return;
+    seen.add(normalized);
+    paths.push(normalized);
+  });
+  return paths;
+}
+
+export function parseCodeWorktreeInput(input: unknown): ParsedCodeWorktreeInput {
+  if (!isPlainRecord(input)) throw new Error('受控编码输入必须是 JSON 对象。');
+  if (!Check(codeWorktreeInput, input)) {
+    throw new Error('受控编码输入包含未声明字段或不符合 Schema 约束。');
+  }
+  const projectId = (input.projectId as string).trim();
+  const worktreeLabel = (input.worktreeLabel as string).trim();
+  if (!new RegExp(LABEL_PATTERN).test(worktreeLabel)) {
+    throw new Error('worktreeLabel 必须是安全的单段标识（字母数字 . _ -，且不以符号开头）。');
+  }
+  const baseRef = normalizeBaseRef(input.baseRef as string | undefined);
+  const prompt = normalizePrompt(input.prompt as string);
+  const allowedPaths = uniqueAllowedPaths((input.allowedPaths as readonly string[]) ?? []);
+  if (allowedPaths.length === 0) throw new Error('allowedPaths 至少需要一个有效条目。');
+
+  const verifyChecks: VerifyCheck[] = [];
+  for (const check of (input.verifyChecks as readonly string[] | undefined) ?? []) {
+    if (!VERIFY_CHECKS.includes(check as VerifyCheck)) {
+      throw new Error(`verifyChecks 含未登记检查项（${truncate(String(check), 80)}），拒绝任意命令。`);
+    }
+    if (!verifyChecks.includes(check as VerifyCheck)) verifyChecks.push(check as VerifyCheck);
+  }
+
+  const harness = ((input.harness as string | undefined) ?? DEFAULT_CODE_HARNESS).trim() as HarnessId;
+  if (!SUPPORTED_HARNESSES.includes(harness)) {
+    throw new Error('harness 必须是受支持的本地执行入口。');
+  }
+  const model = ((input.model as string | undefined) ?? DEEPSEEK_MODEL).trim();
+  // 与 assertHarness 共用同一条单模型约束：任何模型回退都在这里被拒。
+  assertHarness({ harness, model });
+  const effort = ((input.effort as string | undefined) ?? DEFAULT_CODE_EFFORT).trim();
+  if (effort === '') throw new Error('effort 必须是非空字符串。');
+  const cleanupOnVerify = input.cleanupOnVerify === true;
+
+  const canonicalPayload: JsonObject = {
+    projectId,
+    worktreeLabel,
+    baseRef,
+    prompt,
+    allowedPaths,
+    verifyChecks,
+    harness,
+    model,
+    effort,
+    cleanupOnVerify,
+  };
+
+  return {
+    projectId,
+    worktreeLabel,
+    baseRef,
+    prompt,
+    promptSha256: sha256Text(prompt),
+    allowedPaths,
+    verifyChecks,
+    harness,
+    model,
+    effort,
+    cleanupOnVerify,
+    inputSha256: sha256Text(canonical(canonicalPayload)),
+  };
+}
+
+export function acceptsCodeWorktreeInput(input: unknown): boolean {
+  if (!Check(codeWorktreeInput, input)) return false;
+  try {
+    parseCodeWorktreeInput(input);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function parseCodeReviewInput(input: unknown): ParsedCodeReviewInput {
+  if (!isPlainRecord(input)) throw new Error('代码评审输入必须是 JSON 对象。');
+  if (!Check(codeReviewInput, input)) {
+    throw new Error('代码评审输入包含未声明字段或不符合 Schema 约束。');
+  }
+  const projectId = (input.projectId as string).trim();
+  const targetCommitSha = requireSha40(input.targetCommitSha, 'targetCommitSha');
+  const baseSha = requireSha40(input.baseSha, 'baseSha');
+  if (targetCommitSha === baseSha) {
+    throw new Error('targetCommitSha 不能与 baseSha 相同，评审区间为空。');
+  }
+  const allowedPaths = uniqueAllowedPaths((input.allowedPaths as readonly string[]) ?? []);
+  if (allowedPaths.length === 0) throw new Error('allowedPaths 至少需要一个有效条目。');
+  const checklist: string[] = [];
+  for (const item of (input.checklist as readonly string[] | undefined) ?? []) {
+    const text = item.trim();
+    if (text === '') throw new Error('checklist 条目不能为空。');
+    if (!checklist.includes(text)) checklist.push(text);
+  }
+
+  const canonicalPayload: JsonObject = {
+    projectId,
+    targetCommitSha,
+    baseSha,
+    allowedPaths,
+    checklist,
+  };
+
+  return {
+    projectId,
+    targetCommitSha,
+    baseSha,
+    allowedPaths,
+    checklist,
+    inputSha256: sha256Text(canonical(canonicalPayload)),
+  };
+}
+
+export function acceptsCodeReviewInput(input: unknown): boolean {
+  if (!Check(codeReviewInput, input)) return false;
+  try {
+    parseCodeReviewInput(input);
+  } catch {
+    return false;
+  }
+  return true;
+}
+
+// ---------------------------------------------------------------------------
+// 默认执行器：全部固定 argv，绝不拼 shell，绝不猜模型。
+// ---------------------------------------------------------------------------
+
+// 生产默认编码执行器：在隔离 worktree 内以固定 argv 启动本地 harness，工作目录
+// 就是隔离工作树；prompt 始终是单个 argv 元素。
+export function createHarnessCodeExecutor(options: {
+  readonly gitBinary?: string;
+  readonly commandTimeoutMs?: number;
+} = {}): CodeWorkflowExecutor {
+  return async request => {
+    request.signal.throwIfAborted();
+    if (request.harness !== DEFAULT_CODE_HARNESS && !SUPPORTED_HARNESSES.includes(request.harness)) {
+      throw new Error('不支持的本地执行 harness。');
+    }
+    assertHarness({ harness: request.harness, model: request.model });
+    const argv = harnessCommand(
+      { harness: request.harness, model: request.model, effort: request.effort },
+      request.prompt,
+    );
+    const [program, ...args] = argv;
+    if (!program) throw new Error('本地 harness argv 为空。');
+    await runCommand(program, args, request.worktreePath, {
+      timeoutMs: request.timeoutMs,
+      signal: request.signal,
+    });
+  };
+}
+
+async function runCommand(
+  program: string,
+  args: readonly string[],
+  cwd: string,
+  options: { readonly timeoutMs: number; readonly signal?: AbortSignal },
+): Promise<string> {
+  try {
+    const { stdout } = await exec(program, [...args], {
+      cwd,
+      env: process.env,
+      windowsHide: true,
+      timeout: options.timeoutMs,
+      maxBuffer: MAX_COMMAND_BYTES,
+      encoding: 'utf8',
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    return stdoutOf(stdout);
+  } catch (error) {
+    if (options.signal?.aborted) throw options.signal.reason;
+    const stderr = (error as { stderr?: unknown }).stderr;
+    const detail = typeof stderr === 'string' && stderr.trim() !== '' ? `：${truncate(stderr)}` : '';
+    throw new Error(`${program.split(/[\\/]/).pop() ?? program} 执行失败${detail}`);
+  }
+}
+
+// 固定检查程序与参数数组。用运行本进程的 node 直接跑脚本，规避 Windows 上
+// .cmd/.ps1 需要 shell 的问题；没有任何用户可控的命令字符串。
+//
+// 检查要验证的是隔离工作树里的改动，所以脚本取自工作树（其根目录由脚本自身
+// 位置推导）；解释器与 node_modules 里的二进制取自主仓安装，因为隔离工作树
+// 不携带依赖。
+export function verifyCheckCommand(
+  check: VerifyCheck,
+  worktreePath: string,
+  installRoot: string,
+): readonly string[][] {
+  const tsc = join(installRoot, 'node_modules', 'typescript', 'bin', 'tsc');
+  const vite = join(installRoot, 'node_modules', 'vite', 'bin', 'vite.js');
+  switch (check) {
+    case 'check':
+      return [[process.execPath, tsc, '-p', 'tsconfig.json']];
+    case 'docs-check':
+      return [[process.execPath, join(worktreePath, 'scripts', 'check-docs.mjs')]];
+    case 'harness-check':
+      return [[process.execPath, join(worktreePath, 'scripts', 'check-harness.mjs')]];
+    case 'build':
+      return [
+        [process.execPath, tsc, '--build', 'tsconfig.build.json'],
+        [process.execPath, vite, 'build', '--config', 'apps/uig/vite.config.ts'],
+      ];
+    default:
+      throw new Error('未登记的检查项，拒绝执行任意命令。');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 只读交叉评审：固定只读 argv，输出必须是严格结构化结论。
+// ---------------------------------------------------------------------------
+
+function extractJsonObject(text: string): unknown {
+  const start = text.indexOf('{');
+  const end = text.lastIndexOf('}');
+  if (start < 0 || end <= start) throw new Error('评审器没有返回 JSON 结论。');
+  try {
+    return JSON.parse(text.slice(start, end + 1));
+  } catch {
+    throw new Error('评审器返回的 JSON 结论无法解析。');
+  }
+}
+
+// 严格校验评审结论：Schema 之外还要把区间绑定、P0 强制阻断与空字段一并查死。
+export function assertCodeReviewOutcome(
+  value: unknown,
+  expected: { readonly baseSha: string; readonly targetCommitSha: string },
+): CodeReviewOutcome {
+  if (!Check(codeReviewOutcomeSchema, value)) {
+    throw new Error('评审结论不符合 code-review-v1 结构约束。');
+  }
+  const outcome = value as CodeReviewOutcome;
+  if (outcome.targetCommitSha !== expected.targetCommitSha) {
+    throw new Error('评审结论的 targetCommitSha 与冻结区间不一致。');
+  }
+  if (outcome.baseSha !== expected.baseSha) {
+    throw new Error('评审结论的 baseSha 与冻结区间不一致。');
+  }
+  for (const finding of [...outcome.p0Findings, ...outcome.p1Findings]) {
+    if (finding.file.trim() === '' || finding.reason.trim() === '') {
+      throw new Error('评审结论包含空的 file 或 reason。');
+    }
+  }
+  if (outcome.p0Findings.length > 0 && outcome.readyToMerge) {
+    throw new Error('评审结论含 P0 却声明可合流，拒绝放行。');
+  }
+  return outcome;
+}
+
+const REVIEW_SYSTEM_INSTRUCTION = [
+  '你是只读交叉代码评审器。你只能阅读给定的 git diff 与改动文件列表，不得修改任何文件。',
+  '只输出一个 JSON 对象，不要输出任何额外文字或代码围栏，结构必须严格为：',
+  '{"schema":"code-review-v1","targetCommitSha":"<40位>","baseSha":"<40位>",',
+  '"readyToMerge":true|false,"p0Findings":[{"file":"...","reason":"..."}],',
+  '"p1Findings":[{"file":"...","reason":"..."}],"summary":"..."}',
+  'P0 指阻断合流的正确性、安全或数据破坏问题；只要存在 P0，readyToMerge 必须为 false。',
+].join('\n');
+
+// 生产默认只读评审器：claude-code plan 模式下 --print 一次，工作目录就是主仓，
+// 但 plan 模式不允许写文件。结论仍要经过 assertCodeReviewOutcome 的严格校验。
+export function createHarnessReviewExecutor(options: {
+  readonly model?: string;
+  readonly commandTimeoutMs?: number;
+} = {}): CodeReviewExecutor {
+  const model = (options.model ?? DEEPSEEK_MODEL).trim();
+  assertHarness({ harness: 'claude-code', model });
+  return async request => {
+    request.signal.throwIfAborted();
+    const prompt = [
+      REVIEW_SYSTEM_INSTRUCTION,
+      '',
+      `baseSha: ${request.baseSha}`,
+      `targetCommitSha: ${request.targetCommitSha}`,
+      `改动文件：${request.changedFiles.length ? request.changedFiles.join(', ') : '（无）'}`,
+      ...(request.checklist.length
+        ? ['评审关注点：', ...request.checklist.map(item => `- ${item}`)]
+        : []),
+      '',
+      'git diff：',
+      request.diff,
+    ].join('\n');
+    const stdout = await runCommand('claude', [
+      '--model', model, '--print', '--permission-mode', 'plan', prompt,
+    ], request.repoRoot, {
+      timeoutMs: request.timeoutMs ?? options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+      signal: request.signal,
+    });
+    return assertCodeReviewOutcome(extractJsonObject(stdout), {
+      baseSha: request.baseSha,
+      targetCommitSha: request.targetCommitSha,
+    });
+  };
+}
+
+// ---------------------------------------------------------------------------
+// 工作流定义
+// ---------------------------------------------------------------------------
+
+export function codeWorktreeWorkflow(): Workflow {
+  return {
+    key: CODE_WORKTREE_WORKFLOW_ID,
+    steps: [
+      { key: 'prepare', capability: 'agent.code-worktree.prepare', needs: [] },
+      { key: 'execute', capability: 'agent.code-worktree.execute', needs: ['prepare'] },
+      { key: 'verify', capability: 'agent.code-worktree.verify', needs: ['prepare', 'execute'] },
+    ],
+    deliveryStep: 'verify',
+  };
+}
+
+export function codeReviewWorkflow(): Workflow {
+  return {
+    key: CODE_REVIEW_WORKFLOW_ID,
+    steps: [
+      { key: 'prepare', capability: 'agent.code-review.prepare', needs: [] },
+      { key: 'review', capability: 'agent.code-review.review', needs: ['prepare'] },
+      { key: 'verify', capability: 'agent.code-review.verify', needs: ['prepare', 'review'] },
+    ],
+    deliveryStep: 'verify',
+  };
+}
+
+const checksum = Type.String({ pattern: '^[a-f0-9]{64}$' });
+
+const prepareOutputSchema = Type.Object({
+  projectId: Type.String({ minLength: 1, maxLength: 120 }),
+  worktreeLabel: Type.String({ minLength: 1, maxLength: 64 }),
+  baseRef: Type.String({ minLength: 1, maxLength: 200 }),
+  baseSha: sha40,
+  repoRoot: Type.String({ minLength: 1 }),
+  promptSha256: checksum,
+  inputSha256: checksum,
+  allowedPaths: Type.Array(Type.String({ minLength: 1, maxLength: 512 }), { minItems: 1 }),
+  verifyChecks: Type.Array(verifyCheck, { minItems: 0 }),
+  cleanupOnVerify: Type.Boolean(),
+}, { additionalProperties: false });
+
+type PrepareOutput = Static<typeof prepareOutputSchema>;
+
+const executeOutputSchema = Type.Object({
+  baseSha: sha40,
+  headSha: sha40,
+  branch: Type.String({ minLength: 1, maxLength: 200 }),
+  worktreePath: Type.String({ minLength: 1 }),
+  changedFiles: Type.Array(Type.String({ minLength: 1, maxLength: 512 }), { minItems: 1 }),
+  inputSha256: checksum,
+}, { additionalProperties: false });
+
+type ExecuteOutput = Static<typeof executeOutputSchema>;
+
+const reviewPrepareOutputSchema = Type.Object({
+  projectId: Type.String({ minLength: 1, maxLength: 120 }),
+  baseSha: sha40,
+  targetCommitSha: sha40,
+  repoRoot: Type.String({ minLength: 1 }),
+  changedFiles: Type.Array(Type.String({ minLength: 1, maxLength: 512 }), { minItems: 0 }),
+  diffSha256: checksum,
+  inputSha256: checksum,
+  checklist: Type.Array(Type.String({ minLength: 1, maxLength: 300 }), { minItems: 0 }),
+}, { additionalProperties: false });
+
+type ReviewPrepareOutput = Static<typeof reviewPrepareOutputSchema>;
+
+const reviewOutputSchema = Type.Object({
+  outcome: codeReviewOutcomeSchema,
+  outcomeSha256: checksum,
+  reviewRepoClean: Type.Literal(true),
+}, { additionalProperties: false });
+
+type ReviewOutput = Static<typeof reviewOutputSchema>;
+
+// 生产默认检查执行器；单测可注入 fake，但生产路径永远只跑登记项。
+export type CodeCheckRunner = (
+  check: VerifyCheck,
+  worktreePath: string,
+  signal: AbortSignal,
+) => Promise<void>;
+
+function defaultCheckRunner(repoRoot: string, timeoutMs: number): CodeCheckRunner {
+  return async (check, worktreePath, signal) => {
+    // 二进制与依赖取自主仓安装，脚本与源码取自隔离工作树。
+    for (const [program, ...args] of verifyCheckCommand(check, worktreePath, repoRoot)) {
+      await runCommand(program, args, worktreePath, { timeoutMs, signal });
+    }
+  };
+}
+
+function requireUpstream<T>(schema: unknown, output: JsonObject | undefined, message: string): T {
+  if (!Check(schema as Parameters<typeof Check>[0], output)) throw new Error(message);
+  return output as T;
+}
+
+// 规范化交付 JSON：固定 key 顺序、两空格缩进与结尾换行，保证字节稳定可复现。
+function renderDelivery(payload: JsonObject): string {
+  return `${JSON.stringify(payload, null, 2)}\n`;
+}
+
+export interface CodeWorktreeCapabilityOptions {
+  readonly artifactDir: string;
+  readonly repoRoot: string;
+  // 隔离工作树与分支的落点；缺省时放在 artifactDir 同级的 .code-worktrees。
+  readonly worktreeRoot?: string;
+  readonly contexts?: PgSharedContext;
+  readonly gitBinary?: string;
+  readonly codeExecutor?: CodeWorkflowExecutor;
+  readonly checkRunner?: CodeCheckRunner;
+  readonly gitTimeoutMs?: number;
+  readonly executeTimeoutMs?: number;
+  readonly checkTimeoutMs?: number;
+  readonly now?: () => string;
+}
+
+export interface CodeReviewCapabilityOptions {
+  readonly artifactDir: string;
+  readonly repoRoot: string;
+  readonly contexts?: PgSharedContext;
+  readonly gitBinary?: string;
+  readonly reviewExecutor?: CodeReviewExecutor;
+  readonly gitTimeoutMs?: number;
+  readonly reviewTimeoutMs?: number;
+  readonly maxDiffChars?: number;
+  readonly now?: () => string;
+}
+
+// ---------------------------------------------------------------------------
+// 受控隔离编码工作流
+// ---------------------------------------------------------------------------
+
+function requireDirectory(value: string, labelText: string): string {
+  if (typeof value !== 'string' || value.trim() === '') {
+    throw new Error(`${labelText} 必须是非空目录路径。`);
+  }
+  return resolve(value);
+}
+
+function requirePositiveMs(value: number | undefined, fallback: number, labelText: string): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value) || value < 1) throw new Error(`${labelText} 必须是正数毫秒。`);
+  return value;
+}
+
+interface WorktreeEntry {
+  readonly path: string;
+  readonly branch?: string;
+}
+
+async function listWorktrees(root: string, options: GitRunOptions): Promise<WorktreeEntry[]> {
+  const output = await runGit(root, ['worktree', 'list', '--porcelain'], options);
+  const entries: WorktreeEntry[] = [];
+  let current: { path?: string; branch?: string } = {};
+  for (const line of output.split(/\r?\n/)) {
+    if (line.startsWith('worktree ')) {
+      if (current.path) entries.push({ path: current.path, ...(current.branch ? { branch: current.branch } : {}) });
+      current = { path: line.slice('worktree '.length).trim() };
+    } else if (line.startsWith('branch ')) {
+      current.branch = line.slice('branch '.length).trim().replace(/^refs\/heads\//, '');
+    }
+  }
+  if (current.path) entries.push({ path: current.path, ...(current.branch ? { branch: current.branch } : {}) });
+  return entries;
+}
+
+async function samePath(left: string, right: string): Promise<boolean> {
+  const [a, b] = await Promise.all([
+    realpath(left).catch(() => resolve(left)),
+    realpath(right).catch(() => resolve(right)),
+  ]);
+  // Windows 文件系统大小写不敏感，路径比较统一按小写，宁可多拦不可漏拦。
+  return comparablePath(a) === comparablePath(b);
+}
+
+// 仅 Windows 折叠大小写；POSIX 路径大小写敏感，不能误判为同一目录。
+function comparablePath(path: string): string {
+  return process.platform === 'win32' ? path.toLowerCase() : path;
+}
+
+// 失败时清理隔离工作树与临时分支，绝不在主仓留下半截状态。清理自身失败也要
+// 报出来，不吞掉。
+async function cleanupWorktree(
+  root: string,
+  worktreePath: string,
+  branch: string,
+  options: GitRunOptions,
+): Promise<void> {
+  const problems: string[] = [];
+  await runGit(root, ['worktree', 'remove', '--force', worktreePath], options)
+    .catch(error => { problems.push(truncate(String(error))); });
+  await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
+  await runGit(root, ['worktree', 'prune'], options).catch(() => undefined);
+  await runGit(root, ['branch', '-D', branch], options)
+    .catch(error => { problems.push(truncate(String(error))); });
+  await runGit(root, ['worktree', 'prune'], options).catch(() => undefined);
+  if (problems.length > 0) {
+    throw new Error(`隔离工作树清理未完全成功：${problems.join('；')}`);
+  }
+}
+
+async function writeDeliveryContext(
+  contexts: PgSharedContext,
+  input: {
+    taskId: string;
+    projectId: string;
+    key: string;
+    payload: Record<string, unknown>;
+  },
+): Promise<{ id: string; version: number }> {
+  const existing = await contexts.readAuthorizedContexts(
+    { taskId: input.taskId, projectId: input.projectId },
+    { scope: 'task', scopeId: input.taskId, key: input.key, latestOnly: true },
+  );
+  const latest = existing[0];
+  if (latest && canonical(latest.payload) === canonical(input.payload)) {
+    return { id: latest.id, version: latest.version };
+  }
+  const record = await contexts.writeContext({
+    scope: 'task',
+    scopeId: input.taskId,
+    projectId: input.projectId,
+    key: input.key,
+    authorTaskId: input.taskId,
+    visibility: 'project_shared',
+    payload: input.payload,
+  });
+  return { id: record.id, version: record.version };
+}
+
+export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions): Map<string, Capability> {
+  const dir = requireDirectory(options.artifactDir, 'artifactDir');
+  const declaredRoot = requireDirectory(options.repoRoot, 'repoRoot');
+  const worktreeRoot = options.worktreeRoot
+    ? requireDirectory(options.worktreeRoot, 'worktreeRoot')
+    : resolve(dir, '..', '.code-worktrees');
+  const gitTimeoutMs = requirePositiveMs(options.gitTimeoutMs, DEFAULT_GIT_TIMEOUT_MS, 'gitTimeoutMs');
+  const executeTimeoutMs = requirePositiveMs(options.executeTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, 'executeTimeoutMs');
+  const checkTimeoutMs = requirePositiveMs(options.checkTimeoutMs, DEFAULT_CHECK_TIMEOUT_MS, 'checkTimeoutMs');
+  const now = options.now ?? (() => new Date().toISOString());
+
+  const prepare: Capability = async (claim, signal) => {
+    signal.throwIfAborted();
+    const parsed = parseCodeWorktreeInput(claim.input);
+    const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
+    const root = await assertGitRepoRoot(declaredRoot, git);
+    const baseSha = await resolveCommit(root, parsed.baseRef, git);
+    if (!await isWorkTreeClean(root, git)) {
+      throw new Error('主仓工作区不干净，拒绝在不受控的基线上创建隔离工作树。');
+    }
+    const prepared: PrepareOutput = {
+      projectId: parsed.projectId,
+      worktreeLabel: parsed.worktreeLabel,
+      baseRef: parsed.baseRef,
+      baseSha,
+      repoRoot: root,
+      promptSha256: parsed.promptSha256,
+      inputSha256: parsed.inputSha256,
+      allowedPaths: [...parsed.allowedPaths],
+      verifyChecks: [...parsed.verifyChecks],
+      cleanupOnVerify: parsed.cleanupOnVerify,
+    };
+    return prepared as unknown as JsonObject;
+  };
+
+  const execute: Capability = async (claim, signal) => {
+    signal.throwIfAborted();
+    const parsed = parseCodeWorktreeInput(claim.input);
+    const prepared = requireUpstream<PrepareOutput>(
+      prepareOutputSchema,
+      claim.upstreams.prepare?.output,
+      '隔离编码执行需要与冻结输入一致的 prepare 回执。',
+    );
+    if (prepared.inputSha256 !== parsed.inputSha256 || prepared.promptSha256 !== parsed.promptSha256) {
+      throw new Error('下游执行与 prepare 冻结的输入摘要不一致。');
+    }
+    const root = await assertGitRepoRoot(prepared.repoRoot, { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs });
+    const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
+    if (!await isWorkTreeClean(root, git)) {
+      throw new Error('主仓工作区在执行前变得不干净，拒绝继续。');
+    }
+    if (await resolveCommit(root, prepared.baseRef, git) !== prepared.baseSha) {
+      // 允许 baseRef 指向更早的提交，但绝不允许它已漂移到别处影响隔离基线。
+      throw new Error('baseRef 已漂移，与 prepare 冻结的 baseSha 不一致。');
+    }
+
+    const branch = `aap/code/${prepared.worktreeLabel}-${prepared.baseSha.slice(0, 12)}`;
+    const worktreePath = join(worktreeRoot, `${prepared.worktreeLabel}-${claim.taskId.slice(0, 8)}`);
+    await mkdir(worktreeRoot, { recursive: true });
+
+    let created = false;
+    const entries = await listWorktrees(root, git);
+    const registered = entries.find(entry =>
+      comparablePath(resolve(entry.path)) === comparablePath(resolve(worktreePath)));
+    if (registered) {
+      if (registered.branch !== branch) {
+        throw new Error('同名隔离工作树已登记到其它分支，拒绝复用。');
+      }
+      if (await resolveCommit(worktreePath, 'HEAD', git) !== prepared.baseSha) {
+        throw new Error('已存在的隔离工作树不在冻结基线，拒绝复用。');
+      }
+    } else {
+      if (await stat(worktreePath).then(() => true, () => false)) {
+        throw new Error('隔离工作树目标目录已存在且未登记，拒绝覆盖。');
+      }
+      const branchExists = await runGit(root, ['rev-parse', '--verify', '--quiet', `refs/heads/${branch}`], git)
+        .then(sha => sha, () => null);
+      if (branchExists !== null) {
+        if (branchExists !== prepared.baseSha) {
+          throw new Error('同名分支已存在于其它提交，拒绝覆盖已有历史。');
+        }
+        await runGit(root, ['worktree', 'add', worktreePath, branch], git);
+      } else {
+        await runGit(root, ['worktree', 'add', '-b', branch, worktreePath, prepared.baseSha], git);
+      }
+      created = true;
+    }
+
+    // 只清理一次：清理动作由这里统一负责，内部错误不再重复触发清理。清理自身
+    // 失败时把两条原因一并报出，绝不吞掉现场。
+    const failAfterCleanup = async (error: unknown): Promise<never> => {
+      if (!created) throw error;
+      try {
+        await cleanupWorktree(root, worktreePath, branch, git);
+      } catch (cleanupError) {
+        throw new Error(
+          `${(error as Error)?.message ?? '隔离执行失败'}；且清理失败：${truncate(String(cleanupError))}`,
+        );
+      }
+      throw error;
+    };
+
+    try {
+      const executor = options.codeExecutor ?? createHarnessCodeExecutor({ gitBinary: options.gitBinary });
+      await executor({
+        worktreePath,
+        branch,
+        baseSha: prepared.baseSha,
+        prompt: parsed.prompt,
+        allowedPaths: prepared.allowedPaths,
+        harness: parsed.harness,
+        model: parsed.model,
+        effort: parsed.effort,
+        timeoutMs: executeTimeoutMs,
+        signal,
+      });
+      signal.throwIfAborted();
+
+      // 工作区必须干净：未提交的改动不属于已确认的交付。
+      if (!await isWorkTreeClean(worktreePath, git)) {
+        throw new Error('隔离执行结束后工作区不干净（存在未提交改动），拒绝交付。');
+      }
+      const headSha = await resolveCommit(worktreePath, 'HEAD', git);
+      if (headSha === prepared.baseSha) {
+        throw new Error('隔离执行没有产生有效的新提交，拒绝交付。');
+      }
+      const ancestor = await runGit(
+        worktreePath,
+        ['merge-base', '--is-ancestor', prepared.baseSha, headSha],
+        git,
+      ).then(() => true, () => false);
+      if (!ancestor) {
+        throw new Error('新提交不是冻结基线的后继，拒绝交付。');
+      }
+      const changedFiles = await changedFilesBetween(worktreePath, prepared.baseSha, headSha, git);
+      if (changedFiles.length === 0) {
+        throw new Error('隔离执行没有产生任何文件改动，拒绝交付。');
+      }
+      if (changedFiles.length > MAX_CHANGED_FILES) {
+        throw new Error(`改动文件数超过上限 ${MAX_CHANGED_FILES}，拒绝交付。`);
+      }
+      assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
+
+      const executed: ExecuteOutput = {
+        baseSha: prepared.baseSha,
+        headSha,
+        branch,
+        worktreePath: await realpath(worktreePath).catch(() => worktreePath),
+        changedFiles,
+        inputSha256: prepared.inputSha256,
+      };
+      return executed as unknown as JsonObject;
+    } catch (error) {
+      throw await failAfterCleanup(signal.aborted ? signal.reason : error);
+    }
+  };
+
+  const verify: Capability = async (claim, signal) => {
+    signal.throwIfAborted();
+    const parsed = parseCodeWorktreeInput(claim.input);
+    const prepared = requireUpstream<PrepareOutput>(
+      prepareOutputSchema,
+      claim.upstreams.prepare?.output,
+      '验收需要与冻结输入一致的 prepare 回执。',
+    );
+    const executed = requireUpstream<ExecuteOutput>(
+      executeOutputSchema,
+      claim.upstreams.execute?.output,
+      '验收需要与 execute 一致的完整执行回执。',
+    );
+    if (prepared.inputSha256 !== parsed.inputSha256 ||
+        executed.inputSha256 !== prepared.inputSha256 ||
+        executed.baseSha !== prepared.baseSha) {
+      throw new Error('验收输入与冻结的 prepare / execute 回执不一致。');
+    }
+    const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
+    // 重新核对隔离工作树仍处于执行回执声明的提交，避免验收期间被替换。
+    const head = await resolveCommit(executed.worktreePath, 'HEAD', git);
+    if (head !== executed.headSha) {
+      throw new Error('隔离工作树当前提交与执行回执不一致，拒绝验收。');
+    }
+    if (!await isWorkTreeClean(executed.worktreePath, git)) {
+      throw new Error('隔离工作树在验收时不干净，拒绝交付。');
+    }
+    const changedFiles = await changedFilesBetween(executed.worktreePath, executed.baseSha, executed.headSha, git);
+    if (canonical(changedFiles) !== canonical(executed.changedFiles)) {
+      throw new Error('验收时的改动清单与执行回执不一致。');
+    }
+    assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
+
+    const runCheck = options.checkRunner ?? defaultCheckRunner(prepared.repoRoot, checkTimeoutMs);
+    const checksPassed: VerifyCheck[] = [];
+    for (const check of prepared.verifyChecks) {
+      await runCheck(check, executed.worktreePath, signal);
+      checksPassed.push(check);
+    }
+
+    const receipt: JsonObject = {
+      schema: CODE_WORKTREE_DELIVERY_SCHEMA,
+      projectId: parsed.projectId,
+      baseSha: executed.baseSha,
+      commitSha: executed.headSha,
+      branch: executed.branch,
+      worktreePath: executed.worktreePath,
+      changedFiles: [...executed.changedFiles],
+      checksPassed,
+      verifiedAt: now(),
+    };
+    await mkdir(dir, { recursive: true });
+    const artifactId = claim.stepId;
+    const outputPath = join(dir, artifactName(artifactId, 'json'));
+    await materialize(outputPath, renderDelivery(receipt), signal);
+    const sha256 = await fileSha256(outputPath, signal);
+    const bytes = (await stat(outputPath)).size;
+    if (bytes < 1) throw new Error('验收失败：隔离编码交付产物为空文件。');
+
+    const contexts = options.contexts;
+    const context = contexts ? await writeDeliveryContext(contexts, {
+      taskId: claim.taskId,
+      projectId: parsed.projectId,
+      key: 'code_worktree_delivery',
+      payload: { ...receipt, artifactId, sha256 },
+    }) : null;
+
+    if (prepared.cleanupOnVerify) {
+      await cleanupWorktree(prepared.repoRoot, executed.worktreePath, executed.branch, git);
+    }
+
+    return {
+      artifactId,
+      sha256,
+      bytes,
+      schema: CODE_WORKTREE_DELIVERY_SCHEMA,
+      projectId: parsed.projectId,
+      baseSha: executed.baseSha,
+      commitSha: executed.headSha,
+      branch: executed.branch,
+      worktreePath: executed.worktreePath,
+      changedFiles: [...executed.changedFiles],
+      checksPassed,
+      worktreeRemoved: prepared.cleanupOnVerify,
+      ...(context ? { contextId: context.id, contextVersion: context.version } : {}),
+    };
+  };
+
+  return new Map<string, Capability>([
+    ['agent.code-worktree.prepare', prepare],
+    ['agent.code-worktree.execute', execute],
+    ['agent.code-worktree.verify', verify],
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// 只读交叉评审工作流
+// ---------------------------------------------------------------------------
+
+// 评审 diff 上限：先检查字节数再取文本，超过上限就 fail-closed，绝不截断后
+// 假装审完了全部改动。
+async function readDiff(repoRoot: string, baseSha: string, targetSha: string, git: GitRunOptions, maxChars: number): Promise<string> {
+  const diff = await runGit(
+    repoRoot,
+    ['diff', '--no-renames', '--no-color', '--no-ext-diff', '--unified=3', `${baseSha}..${targetSha}`],
+    git,
+  );
+  if (diff.length > maxChars) {
+    throw new Error(`评审 diff 超过 ${maxChars} 字符上限，拒绝截断评审。`);
+  }
+  return diff;
+}
+
+export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Map<string, Capability> {
+  const dir = requireDirectory(options.artifactDir, 'artifactDir');
+  const declaredRoot = requireDirectory(options.repoRoot, 'repoRoot');
+  const gitTimeoutMs = requirePositiveMs(options.gitTimeoutMs, DEFAULT_GIT_TIMEOUT_MS, 'gitTimeoutMs');
+  const reviewTimeoutMs = requirePositiveMs(options.reviewTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, 'reviewTimeoutMs');
+  const maxDiffChars = options.maxDiffChars ?? MAX_REVIEW_DIFF_CHARS;
+  if (!Number.isSafeInteger(maxDiffChars) || maxDiffChars < 1) {
+    throw new Error('maxDiffChars 必须是正整数。');
+  }
+  const now = options.now ?? (() => new Date().toISOString());
+
+  const prepare: Capability = async (claim, signal) => {
+    signal.throwIfAborted();
+    const parsed = parseCodeReviewInput(claim.input);
+    const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
+    const root = await assertGitRepoRoot(declaredRoot, git);
+    // 两个端点都必须是当前仓库可达的真实提交；目标必须是基线的后继。
+    for (const sha of [parsed.baseSha, parsed.targetCommitSha]) {
+      if (await resolveCommit(root, sha, git).then(value => value, () => null) !== sha) {
+        throw new Error(`提交 ${sha} 不在当前仓库中，拒绝评审。`);
+      }
+    }
+    const ancestor = await runGit(root, ['merge-base', '--is-ancestor', parsed.baseSha, parsed.targetCommitSha], git)
+      .then(() => true, () => false);
+    if (!ancestor) {
+      throw new Error('baseSha 不是 targetCommitSha 的祖先，评审区间无效。');
+    }
+    if (!await isWorkTreeClean(root, git)) {
+      throw new Error('主仓工作区不干净，拒绝在脏状态下进行只读评审。');
+    }
+    const changedFiles = await changedFilesBetween(root, parsed.baseSha, parsed.targetCommitSha, git);
+    if (changedFiles.length === 0) throw new Error('评审区间没有任何改动。');
+    if (changedFiles.length > MAX_CHANGED_FILES) {
+      throw new Error(`评审区间改动文件数超过上限 ${MAX_CHANGED_FILES}。`);
+    }
+    const diff = await readDiff(root, parsed.baseSha, parsed.targetCommitSha, git, maxDiffChars);
+
+    const prepared: ReviewPrepareOutput = {
+      projectId: parsed.projectId,
+      baseSha: parsed.baseSha,
+      targetCommitSha: parsed.targetCommitSha,
+      repoRoot: root,
+      changedFiles,
+      diffSha256: sha256Text(diff),
+      inputSha256: parsed.inputSha256,
+      checklist: [...parsed.checklist],
+    };
+    return prepared as unknown as JsonObject;
+  };
+
+  const review: Capability = async (claim, signal) => {
+    signal.throwIfAborted();
+    const parsed = parseCodeReviewInput(claim.input);
+    const prepared = requireUpstream<ReviewPrepareOutput>(
+      reviewPrepareOutputSchema,
+      claim.upstreams.prepare?.output,
+      '评审需要与冻结输入一致的 prepare 回执。',
+    );
+    if (prepared.inputSha256 !== parsed.inputSha256 ||
+        prepared.baseSha !== parsed.baseSha ||
+        prepared.targetCommitSha !== parsed.targetCommitSha) {
+      throw new Error('评审步骤与 prepare 冻结的区间不一致。');
+    }
+    const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
+    if (!await isWorkTreeClean(prepared.repoRoot, git)) {
+      throw new Error('主仓工作区在评审前变得不干净，拒绝只读评审。');
+    }
+    const diff = await readDiff(prepared.repoRoot, prepared.baseSha, prepared.targetCommitSha, git, maxDiffChars);
+    if (sha256Text(diff) !== prepared.diffSha256) {
+      throw new Error('评审区间的 diff 已变化，与 prepare 冻结的摘要不一致。');
+    }
+    const changedFiles = await changedFilesBetween(prepared.repoRoot, prepared.baseSha, prepared.targetCommitSha, git);
+    if (canonical(changedFiles) !== canonical(prepared.changedFiles)) {
+      throw new Error('评审区间的改动清单已变化，与 prepare 冻结版本不一致。');
+    }
+    // 白名单核对：评审既检查白名单内的改动，也把越界改动作为 P0 呈现给调用方。
+    const outOfScope = changedFiles.filter(file => !matchesAllowedPaths(file, parsed.allowedPaths));
+
+    const executor = options.reviewExecutor ?? createHarnessReviewExecutor({ commandTimeoutMs: reviewTimeoutMs });
+    const outcome = await executor({
+      repoRoot: prepared.repoRoot,
+      baseSha: prepared.baseSha,
+      targetCommitSha: prepared.targetCommitSha,
+      diff,
+      changedFiles,
+      checklist: prepared.checklist,
+      timeoutMs: reviewTimeoutMs,
+      signal,
+    });
+    signal.throwIfAborted();
+    const validated = assertCodeReviewOutcome(outcome, {
+      baseSha: prepared.baseSha,
+      targetCommitSha: prepared.targetCommitSha,
+    });
+    // 评审期间主仓不得产生任何脏改动；否则评审证据已经失效。
+    if (!await isWorkTreeClean(prepared.repoRoot, git)) {
+      throw new Error('评审期间主仓产生了脏改动，评审证据失效，拒绝交付。');
+    }
+    if (outOfScope.length > 0) {
+      throw new Error(`评审区间存在越界改动（${outOfScope.slice(0, 5).join(', ')}），拒绝交付。`);
+    }
+
+    const reviewOutput: ReviewOutput = {
+      outcome: {
+        schema: validated.schema,
+        targetCommitSha: validated.targetCommitSha,
+        baseSha: validated.baseSha,
+        readyToMerge: validated.readyToMerge,
+        p0Findings: validated.p0Findings.map(finding => ({ file: finding.file, reason: finding.reason })),
+        p1Findings: validated.p1Findings.map(finding => ({ file: finding.file, reason: finding.reason })),
+        summary: validated.summary,
+      },
+      outcomeSha256: sha256Text(canonical({
+        schema: validated.schema,
+        targetCommitSha: validated.targetCommitSha,
+        baseSha: validated.baseSha,
+        readyToMerge: validated.readyToMerge,
+        p0Findings: validated.p0Findings,
+        p1Findings: validated.p1Findings,
+        summary: validated.summary,
+      })),
+      reviewRepoClean: true,
+    };
+    return reviewOutput as unknown as JsonObject;
+  };
+
+  const verify: Capability = async (claim, signal) => {
+    signal.throwIfAborted();
+    const parsed = parseCodeReviewInput(claim.input);
+    const prepared = requireUpstream<ReviewPrepareOutput>(
+      reviewPrepareOutputSchema,
+      claim.upstreams.prepare?.output,
+      '评审验收需要与冻结输入一致的 prepare 回执。',
+    );
+    const reviewed = requireUpstream<ReviewOutput>(
+      reviewOutputSchema,
+      claim.upstreams.review?.output,
+      '评审验收需要与 review 一致的完整结论。',
+    );
+    if (prepared.inputSha256 !== parsed.inputSha256) {
+      throw new Error('评审验收输入与 prepare 冻结摘要不一致。');
+    }
+    const validated = assertCodeReviewOutcome(reviewed.outcome, {
+      baseSha: prepared.baseSha,
+      targetCommitSha: prepared.targetCommitSha,
+    });
+    // P0 存在即不可合流，验收层再挡一次，绝不依赖评审器自觉。
+    if (validated.p0Findings.length > 0 && validated.readyToMerge) {
+      throw new Error('评审结论含 P0 却声明可合流，拒绝验收。');
+    }
+
+    const receipt: JsonObject = {
+      schema: CODE_REVIEW_DELIVERY_SCHEMA,
+      projectId: parsed.projectId,
+      baseSha: prepared.baseSha,
+      targetCommitSha: prepared.targetCommitSha,
+      readyToMerge: validated.readyToMerge,
+      p0Count: validated.p0Findings.length,
+      p1Count: validated.p1Findings.length,
+      findings: {
+        p0: validated.p0Findings.map(finding => ({ file: finding.file, reason: finding.reason })),
+        p1: validated.p1Findings.map(finding => ({ file: finding.file, reason: finding.reason })),
+      },
+      changedFiles: [...prepared.changedFiles],
+      summary: validated.summary,
+      reviewOutcomeSha256: reviewed.outcomeSha256,
+      verifiedAt: now(),
+    };
+    await mkdir(dir, { recursive: true });
+    const artifactId = claim.stepId;
+    const outputPath = join(dir, artifactName(artifactId, 'json'));
+    await materialize(outputPath, renderDelivery(receipt), signal);
+    const sha256 = await fileSha256(outputPath, signal);
+    const bytes = (await stat(outputPath)).size;
+    if (bytes < 1) throw new Error('验收失败：交叉评审交付产物为空文件。');
+
+    const contexts = options.contexts;
+    const context = contexts ? await writeDeliveryContext(contexts, {
+      taskId: claim.taskId,
+      projectId: parsed.projectId,
+      key: 'code_review_delivery',
+      payload: { ...receipt, artifactId, sha256 },
+    }) : null;
+
+    return {
+      artifactId,
+      sha256,
+      bytes,
+      schema: CODE_REVIEW_DELIVERY_SCHEMA,
+      projectId: parsed.projectId,
+      baseSha: prepared.baseSha,
+      targetCommitSha: prepared.targetCommitSha,
+      readyToMerge: validated.readyToMerge,
+      p0Count: validated.p0Findings.length,
+      p1Count: validated.p1Findings.length,
+      changedFiles: [...prepared.changedFiles],
+      ...(context ? { contextId: context.id, contextVersion: context.version } : {}),
+    };
+  };
+
+  return new Map<string, Capability>([
+    ['agent.code-review.prepare', prepare],
+    ['agent.code-review.review', review],
+    ['agent.code-review.verify', verify],
+  ]);
+}
+
+// ---------------------------------------------------------------------------
+// 受控无冲突合流：要么全部落地，要么回到 expectedBaseSha，绝不留半截脏状态。
+// ---------------------------------------------------------------------------
+
+export class CodeMergeConflictError extends Error {
+  readonly conflictCommitSha: string;
+  readonly rolledBackTo: string;
+
+  constructor(conflictCommitSha: string, rolledBackTo: string, detail?: string) {
+    const suffix = detail ? `：${detail}` : '';
+    super(`合流在提交 ${conflictCommitSha} 发生冲突，已中止并回滚到 ${rolledBackTo}${suffix}`);
+    this.name = 'CodeMergeConflictError';
+    this.conflictCommitSha = conflictCommitSha;
+    this.rolledBackTo = rolledBackTo;
+  }
+}
+
+export interface MergeVerifiedCommitsOptions {
+  readonly repoRoot: string;
+  readonly commits: readonly string[];
+  readonly expectedBaseSha: string;
+  readonly gitBinary?: string;
+  readonly timeoutMs?: number;
+}
+
+export interface MergeVerifiedCommitsResult {
+  readonly baseSha: string;
+  readonly headSha: string;
+  readonly mergedCommits: readonly string[];
+}
+
+/**
+ * 依次 cherry-pick 已验收提交。前置条件（干净工作区、HEAD 正好在 expectedBaseSha）
+ * 任一不满足即拒绝；任何一步冲突都会中止 cherry-pick 并把整棵工作树重置回
+ * expectedBaseSha，然后抛出 CodeMergeConflictError，绝不留下半截脏状态。
+ */
+export async function mergeVerifiedCommits(
+  options: MergeVerifiedCommitsOptions,
+): Promise<MergeVerifiedCommitsResult> {
+  if (!Array.isArray(options.commits) || options.commits.length === 0) {
+    throw new Error('合流至少需要一个提交。');
+  }
+  const commits = options.commits.map((sha, index) => requireSha40(sha, `commits[${index}]`));
+  // 同一提交重复合流没有意义，而且会在中途制造一个必然失败的 cherry-pick。
+  if (new Set(commits).size !== commits.length) {
+    throw new Error('commits 不允许包含重复提交。');
+  }
+  const expectedBaseSha = requireSha40(options.expectedBaseSha, 'expectedBaseSha');
+  const timeoutMs = requirePositiveMs(options.timeoutMs, DEFAULT_GIT_TIMEOUT_MS, 'timeoutMs');
+  const root = await assertGitRepoRoot(options.repoRoot, { gitBinary: options.gitBinary, timeoutMs });
+  const git = { gitBinary: options.gitBinary, timeoutMs } as const;
+
+  const preflight = async (message: string) => {
+    if (!await isWorkTreeClean(root, git)) throw new Error(message);
+  };
+  await preflight('合流前工作区不干净，拒绝合流。');
+  if (await resolveCommit(root, 'HEAD', git) !== expectedBaseSha) {
+    throw new Error('合流前 HEAD 不在 expectedBaseSha，拒绝合流。');
+  }
+
+  const rollback = async (): Promise<void> => {
+    await runGit(root, ['cherry-pick', '--abort'], git).catch(() => undefined);
+    await runGit(root, ['reset', '--hard', expectedBaseSha], git).catch(() => undefined);
+    await runGit(root, ['clean', '-fd'], git).catch(() => undefined);
+  };
+
+  const merged: string[] = [];
+  for (const sha of commits) {
+    try {
+      await runGit(root, ['cherry-pick', sha], git);
+    } catch (error) {
+      const detail = (error as Error)?.message;
+      await rollback();
+      // 回滚后再确认一次：必须正好回到 expectedBaseSha 且工作区干净。
+      const head = await resolveCommit(root, 'HEAD', git).catch(() => null);
+      if (head !== expectedBaseSha || !await isWorkTreeClean(root, git).catch(() => false)) {
+        throw new Error(`合流冲突后回滚未完成，工作树需要人工介入（期望 ${expectedBaseSha}，实际 ${head ?? '未知'}）。`);
+      }
+      throw new CodeMergeConflictError(sha, expectedBaseSha, truncate(detail ?? ''));
+    }
+    // cherry-pick 之后工作区必须保持干净，防止被外部改动污染下一次合流。
+    if (!await isWorkTreeClean(root, git)) {
+      await rollback();
+      throw new Error('某次 cherry-pick 之后工作区变脏，已回滚到 expectedBaseSha。');
+    }
+    merged.push(sha);
+  }
+
+  return {
+    baseSha: expectedBaseSha,
+    headSha: await resolveCommit(root, 'HEAD', git),
+    mergedCommits: merged,
+  };
+}
+
