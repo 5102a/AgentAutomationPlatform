@@ -8,6 +8,9 @@ const labels: Record<Improvement['status'], string> = {
 const checkLabels: Record<string, string> = {
   replayed: 'Trace 回放', idleHeartbeat: '空闲心跳', heartbeatIsComment: '心跳不改变事件游标',
   missingStatus: '缺失任务返回 404', invalidCursorStatus: '无效游标返回 400',
+  headNoStore: '预览 HEAD 禁止缓存', rangeNoStore: '预览 Range 禁止缓存',
+  headContract: '预览元数据', rangeContract: 'Range 字节与状态', missingVersion: '缺失版本返回 404',
+  integrityGuard: '内容变更返回 409',
 };
 const phases = [
   { label: '自动选题', done: '已选题' },

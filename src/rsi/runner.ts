@@ -4,7 +4,7 @@ import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import type { Pool } from 'pg';
-import { heartbeatStage, aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapPhase08Brief, aapRoadmapBrief, edits, expectedChanges, canonical, roadmapComplete, type StageId } from './plan.ts';
+import { continuousTopics, isContinuousStage, isPatchStage, aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapPhase08Brief, aapRoadmapBrief, edits, expectedChanges, canonical, roadmapComplete, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
 import { PgLedger } from '../postgres/ledger.ts';
 import { createLedgerExecutor } from './ledger-executor.ts';
@@ -12,7 +12,7 @@ import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, reconcileSession,
   type AgentExecutor, type ExecutionIdentity, type HarnessSpec, type WorkOrder,
 } from './executor.ts';
-import { selectHeartbeatTrace } from './continuous.ts';
+import { readContinuousRsi, selectImprovementTrace } from './continuous.ts';
 import { canContinueT3 } from './t3-session.ts';
 import { nextRsiStage, promoteRsi, readRsi, readRsiStage, seedRsi, type RsiRow } from './store.ts';
 import {
@@ -142,7 +142,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     expectedProvider,
     binding: async order => {
       const phase = aapPhase(order.stage);
-      if (order.stage !== heartbeatStage && (!phase || phase.phaseNo < 5)) return null;
+      if (!isContinuousStage(order.stage) && (!phase || phase.phaseNo < 5)) return null;
       const { rows: [row] } = await pool.query<{ base_sha: string }>(
         'SELECT base_sha FROM rsi_stages WHERE stage=$1', [order.stage]);
       if (!row || !shaPattern.test(row.base_sha)) throw new Error('缺少可绑定的阶段基线');
@@ -158,7 +158,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       };
     },
   });
-  const repairPending = (row: RsiRow) => row.stage === heartbeatStage && row.evidence?.repair === true;
+  const repairPending = (row: RsiRow) => isContinuousStage(row.stage) && row.evidence?.repair === true;
   const workOrder = (row: RsiRow, cwd: string, prompt: string): WorkOrder => {
     const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
     const repair = repairPending(row);
@@ -195,7 +195,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         (runOptions.env ?? safeEnv) as NodeJS.ProcessEnv, runOptions.timeout ?? 30000);
     },
     cwd: root,
-    env: { ...safeEnv, AAP_TEST_DATABASE_URL: testDb },
+    env: { ...safeEnv, AAP_TEST_DATABASE_URL: testDb,
+      AAP_RSI_REPLAY_ARTIFACTS: resolve(root, process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts') },
     timeout: 30000,
   });
   const stableWorkOrder = (row: RsiRow) => row.work_order ?? stageWorkOrder(row.stage);
@@ -414,27 +415,38 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     await seedRsi(pool, next.id, base, trace);
   }
 
+  let currentStage: RsiRow | undefined;
   async function tick() {
+    currentStage = undefined;
     const previous = (await readRsi(pool)).at(-1);
     const final = previous ? aapPhase(previous.stage) : undefined;
     let row = previous;
     if (previous?.state === 'approved' && final && roadmapComplete(final.phaseNo)) {
       if (process.env.AAP_RSI_CONTINUOUS === '0') return;
-      row = await readRsiStage(pool, heartbeatStage);
+      const stored = await readContinuousRsi(pool);
+      row = stored.find(order => !['approved', 'rejected', 'blocked'].includes(order.state));
       if (!row) {
-        const trace = await selectHeartbeatTrace(pool);
-        if (!trace) return;
+        const eligible = continuousTopics.filter(topic => !stored.some(order => order.stage === topic.id));
+        if (!eligible.length) return;
         const base = process.env.AAP_RELEASE_SHA ?? await git(['rev-parse', 'HEAD']);
         if (!shaPattern.test(base)) throw new Error('无效的自迭代基线');
-        const source = canonical(await git(['show', `${base}:src/server/http.ts`]));
-        // A baseline that already contains the fix cannot seed the recipe.
-        if (source.includes(': heartbeat') ||
-            edits(heartbeatStage).some(edit => source.split(edit.before).length !== 2)) return;
-        await seedRsi(pool, heartbeatStage, base, trace);
+        for (const topic of eligible) {
+          const patch = edits(topic.id);
+          const files = [...new Set(patch.map(edit => edit.file))];
+          const source = Object.fromEntries(await Promise.all(files.map(async file =>
+            [file, canonical(await git(['show', `${base}:${file}`]))])));
+          // Skip a fix already present in the active release or a recipe whose anchors have drifted.
+          if (patch.some(edit => source[edit.file].includes(edit.after) ||
+              source[edit.file].split(edit.before).length !== 2)) continue;
+          const trace = await selectImprovementTrace(pool, topic.id);
+          if (!trace) continue;
+          await seedRsi(pool, topic.id, base, trace);
+          break;
+        }
         return;
       }
-      if (['approved', 'rejected', 'blocked'].includes(row.state)) return;
     }
+    currentStage = row;
     const def = row ? aapPhase(row.stage) : undefined;
     const following = row ? nextAapPhase(row.stage) : undefined;
     if (row && following && (row.state === 'approved' || row.state === 'blocked')) {
@@ -461,7 +473,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         return block(row, '候选提交与阶段基线不符');
       }
       const approved = await promoteRsi(pool, row.stage, candidate);
-      if (!approved && row.stage === heartbeatStage) {
+      if (!approved && isContinuousStage(row.stage)) {
         const oldReview = row.review_id ? await readReview(pool, row.review_id) : null;
         if (oldReview?.recipeId === recipeForStage(row.stage)?.id) return block(row, '候选评测回执与当前工单不符。');
         await pool.query("UPDATE rsi_stages SET state='evaluating', updated_at=now() WHERE stage=$1 AND state='review' AND candidate_sha=$2",
@@ -475,7 +487,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       // exact bytes before resuming the same review attempt.
       const frozen = join(rsiRoot, `${row.stage}-verified`);
       if (!await realpath(frozen).catch(() => null)) return block(row, '独立评测工作树丢失。');
-      if (!['01-cursor-query', '02-drain-backlog', heartbeatStage].includes(row.stage)) return;
+      if (!isPatchStage(row.stage)) return;
       try {
         await verifyCandidate(row.stage as StageId, row.base_sha, row.candidate_sha, frozen);
       } catch (error) {
@@ -515,9 +527,9 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     const title = `AAP RSI ${row.stage} ${row.base_sha.slice(0, 8)}`;
     const repair = repairPending(row);
     const orderId = workOrder(row, cwd, '').id;
-    const operation = row.stage === heartbeatStage && row.state === 'dispatching'
+    const operation = isContinuousStage(row.stage) && row.state === 'dispatching'
       ? await ledger.operation(executionKey(orderId, row.base_sha)) : null;
-    const readyToStart = row.state === 'queued' || (row.stage === heartbeatStage &&
+    const readyToStart = row.state === 'queued' || (isContinuousStage(row.stage) &&
       row.state === 'dispatching' && (!operation || operation.status === 'reserved') &&
       (repair || (!row.thread_id && !row.project_id)));
     if (readyToStart) {
@@ -536,7 +548,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       // Never manufacture a second project for a stage whose history already records one.
       const instructions = row.stage === '03-aap-phase-01' ? aapRoadmapBrief
         : def?.brief ?? edits(row.stage).map(edit => `文件 ${edit.file}\n原文\n${edit.before}\n替换为\n${edit.after}`).join('\n\n');
-      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(row.trace)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
+      const { preview: _preview, ...traceReference } = row.trace;
+      const prompt = `你执行 AAP 自迭代的单一阶段。工作树 ${cwd}。仅用 Read/Edit/Write，禁止 Shell、后台命令、MCP、子 Agent、部署和读取凭据。只编辑下列指定文件，若工作单给出精确替换则按原文替换，否则按文件范围和验收要求实施。数据库及回归测试由独立主进程执行。阶段真实 Trace 保留了任务 ID、事件游标及事件类型，供定位上下文，配方属于后端维护计划。\n${JSON.stringify(traceReference)}\n\n${instructions}\n\n完成后简要说明，勿自行提交。`;
       let resume = repair ? undefined : row.thread_id ?? undefined;
       if (def) {
         // Never dispatch until the previous phase passed and its exact candidate still
@@ -605,7 +618,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       const receipt = await reconcileSession(engine, order);
       if (receipt.status === 'unknown' || !receipt.sessionId) {
         // Never re-dispatch while an earlier request may still exist; wait for reconciliation.
-        if ((def || row.stage === heartbeatStage) && row.state === 'dispatching') return;
+        if ((def || isContinuousStage(row.stage)) && row.state === 'dispatching') return;
         return block(row, receipt.reason ?? '未能唯一确认派单回执，保留现场以供核对。');
       }
       const thread = receipt.identity;
@@ -645,7 +658,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       // Development work orders use a fixed expected patch. Only the exact bytes of
       // the registered files may change; unknown development stages are never run
       // automatically on this machine.
-      if (!['01-cursor-query', '02-drain-backlog', heartbeatStage].includes(row.stage)) return;
+      if (!isPatchStage(row.stage)) return;
       const stageId = row.stage as StageId;
       const files = [...new Set(edits(stageId).map(edit => edit.file))];
       const expected = expectedChanges(stageId, Object.fromEntries(await Promise.all(files.map(async file => [file, await git(['show',`${row.base_sha}:${file}`])]))));
@@ -663,7 +676,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
           throw new Error(`候选路径越界（${file}）`);
         }
         if (canonical(await readFile(path,'utf8')) !== canonical(expected[file])) {
-          if (row.stage === heartbeatStage && !repair && row.thread_id && row.project_id && executor.id === 't3' &&
+          if (isContinuousStage(row.stage) && !repair && row.thread_id && row.project_id && executor.id === 't3' &&
               await canContinueT3({ ...workOrder(row, cwd, ''), continuation: { sessionId: row.thread_id, title } },
                 t3Env.T3CODE_HOME ?? '', t3Provider)) {
             await pool.query("UPDATE rsi_stages SET state='queued', evidence=COALESCE(evidence,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE stage=$1",
@@ -729,7 +742,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       try {
         await tick();
       } catch (error) {
-        const stage = await readRsiStage(pool, heartbeatStage) ?? (await readRsi(pool)).at(-1);
+        const stage = currentStage;
         if (stage && !aapPhase(stage.stage) && ['queued','running','evaluating'].includes(stage.state)) {
           // Exec errors may include environment, paths and full prompts.
           const reason = error instanceof Error && !('cmd' in error) ? error.message : '外部命令失败，阶段已暂停，请检查隔离工作树和 T3 会话。';

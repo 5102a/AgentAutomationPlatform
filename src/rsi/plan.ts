@@ -11,7 +11,22 @@ export const stages = [
   { id: '10-aap-phase-08', title: 'AAP 第八阶段发布包、隔离在途回滚与全架构联验' },
 ] as const;
 export const heartbeatStage = '11-sse-heartbeat';
-export type StageId = typeof stages[number]['id'] | typeof heartbeatStage;
+export const previewCacheStage = '12-preview-cache';
+export const continuousTopics = [
+  { id: heartbeatStage, title: 'SSE 空闲连接缺少心跳' },
+  { id: previewCacheStage, title: '产物预览的禁止缓存响应头被覆盖' },
+] as const;
+export const continuousStages = continuousTopics.map(topic => topic.id);
+export type ContinuousStage = typeof continuousStages[number];
+export type StageId = typeof stages[number]['id'] | ContinuousStage;
+
+export function isContinuousStage(stage: string): stage is ContinuousStage {
+  return continuousStages.some(id => id === stage);
+}
+
+export function isPatchStage(stage: string): stage is StageId {
+  return stage === '01-cursor-query' || stage === '02-drain-backlog' || isContinuousStage(stage);
+}
 
 // 第八阶段是当前八阶段路线图的终点。通过后不再派发新阶段，也不新增阶段。
 export const ROADMAP_FINAL_PHASE = 8;
@@ -31,6 +46,11 @@ const method = `  async eventCursor(id: string): Promise<number> {
 `;
 
 export function edits(stage: StageId) {
+  if (stage === previewCacheStage) return [{
+    file: http,
+    before: "return reply.header('cache-control', 'no-store').type(type).sendFile(file.name, options.artifactDir);",
+    after: "return reply.header('cache-control', 'no-store').type(type).sendFile(file.name, options.artifactDir, { cacheControl: false });",
+  }];
   if (stage === heartbeatStage) return [
     { file: http, before: '    let cursor = after;\n', after: '    let cursor = after;\n    let heartbeatAt = Date.now() + 5000;\n' },
     {

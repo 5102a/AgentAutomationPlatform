@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
 import type { Pool, PoolClient } from 'pg';
-import { heartbeatStage } from './plan.ts';
+import { heartbeatStage, previewCacheStage } from './plan.ts';
 
 export type ReviewEvaluatorKind = 'rsi-eval' | 'roadmap';
 export type ReviewState = 'running' | 'failed' | 'passed';
@@ -10,6 +10,7 @@ export interface TraceReference {
   readonly version: number;
   readonly cursor: number;
   readonly events: readonly string[];
+  readonly preview?: { readonly artifactId: string; readonly sha256: string; readonly workflow: string; readonly cacheControl: string };
 }
 
 export interface RegisteredRecipe {
@@ -73,6 +74,13 @@ export const reviewRecipes: readonly RegisteredRecipe[] = [
     stages: [heartbeatStage],
     evaluator: 'rsi-eval',
     checks: ['replayed', 'idleHeartbeat', 'heartbeatIsComment', 'missingStatus', 'invalidCursorStatus'],
+  },
+  {
+    id: 'preview-no-store-v1',
+    stages: [previewCacheStage],
+    evaluator: 'rsi-eval',
+    checks: ['headNoStore', 'rangeNoStore', 'headContract', 'rangeContract', 'missingVersion', 'integrityGuard'],
+    improvements: ['headNoStore', 'rangeNoStore'],
   },
   {
     id: 'phase05-independent-v1',
@@ -345,6 +353,7 @@ export function createRsiEvaluator(config: RsiEvaluatorConfig): TrustedEvaluator
           input.trace.taskId,
           String(input.trace.cursor),
           String(input.trace.version),
+          ...(input.trace.preview ? [JSON.stringify(input.trace.preview)] : []),
         ], {
           cwd: config.cwd ?? process.cwd(),
           ...(config.env ? { env: { ...config.env } } : {}),

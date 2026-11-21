@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:net';
 import { once } from 'node:events';
-import { readFile } from 'node:fs/promises';
-import { join, resolve } from 'node:path';
+import { appendFile, copyFile, mkdtemp, open, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { isAbsolute, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
 // Independent, supervisor-owned evaluation. argv is fixed by the Runner; the
@@ -12,7 +13,7 @@ import { pathToFileURL } from 'node:url';
 // baseline, candidate SHA, stage, attempt) are added by the trusted evaluator
 // wrapper from its persisted input, never from candidate output. A candidate
 // readable nonce is therefore not treated as a security boundary.
-const [candidate, stage, id, cursorText, versionText] = process.argv.slice(2);
+const [candidate, stage, id, cursorText, versionText, previewText] = process.argv.slice(2);
 const cursor = Number(cursorText);
 assert.ok(Number.isInteger(cursor) && cursor >= 0, 'trace cursor must be a non-negative integer');
 assert.ok(id, 'trace task id is required');
@@ -33,6 +34,63 @@ if (stage === '07-aap-phase-05') {
   const receiptBound = store.includes('promoteRsi') && review.includes('finishReview') &&
     runner.includes('claimReview') && store.includes("state='review'");
   emit({ traceRetained, pathBound, receiptBound });
+} else if (stage === '12-preview-cache') {
+  const recorded = JSON.parse(previewText);
+  assert.match(recorded.artifactId, /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i);
+  assert.match(recorded.sha256, /^[0-9a-f]{64}$/);
+  assert.match(recorded.cacheControl, /\bpublic\b/i);
+  const artifactRoot = process.env.AAP_RSI_REPLAY_ARTIFACTS;
+  assert.ok(artifactRoot && isAbsolute(artifactRoot));
+  const { createApi } = await import(pathToFileURL(join(candidate, 'src/server/http.ts')));
+  const version = Number(versionText);
+  const json = recorded.workflow === 'local.jsonl-summary.v1';
+  const filename = recorded.artifactId + (json ? '.json' : '.mp4');
+  const temporary = await mkdtemp(join(tmpdir(), 'aap-preview-review-'));
+  let app;
+  try {
+    // Replay uses a disposable copy of the exact artifact bound to the real Trace.
+    const copy = join(temporary, filename);
+    await copyFile(join(artifactRoot, filename), copy);
+    const { size } = await stat(copy);
+    assert.ok(size > 0);
+    const length = Math.min(size, 16);
+    const file = await open(copy, 'r');
+    const expected = Buffer.alloc(length);
+    try {
+      assert.equal((await file.read(expected, 0, length, 0)).bytesRead, length);
+    } finally {
+      await file.close();
+    }
+    const store = { artifact: async (task, rev) =>
+      task === id && rev === version ? recorded : null };
+    const port = 8786;
+    app = await createApi(store, null, { port, artifactDir: temporary, uiDir: resolve('dist/uig') });
+    const prefix = `/api/v1/tasks/${id}/preview/`;
+    const host = '127.0.0.1:' + port;
+    const header = await app.inject({ method: 'HEAD', url: prefix + version, headers: { host } });
+    const range = await app.inject({
+      method: 'GET', url: prefix + version, headers: { host, range: `bytes=0-${length - 1}` },
+    });
+    const missing = await app.inject({ method: 'HEAD', url: prefix + (version + 1), headers: { host } });
+    await appendFile(copy, Buffer.from([0]));
+    const tampered = await app.inject({ method: 'HEAD', url: prefix + version, headers: { host } });
+    const noStore = response => String(response.headers['cache-control']).split(',').map(v => v.trim().toLowerCase()).includes('no-store');
+    const type = response => String(response.headers['content-type']).split(';')[0] ===
+      (json ? 'application/json' : 'video/mp4');
+    emit({
+      headNoStore: noStore(header),
+      rangeNoStore: noStore(range),
+      headContract: header.statusCode === 200 && type(header) && Number(header.headers['content-length']) === size &&
+        header.rawPayload.length === 0 && header.headers['accept-ranges'] === 'bytes',
+      rangeContract: range.statusCode === 206 && type(range) && range.rawPayload.equals(expected) &&
+        range.headers['content-range'] === `bytes 0-${length - 1}/${size}`,
+      missingVersion: missing.statusCode === 404,
+      integrityGuard: tampered.statusCode === 409,
+    });
+  } finally {
+    await app?.close();
+    await rm(temporary, { recursive: true, force: true });
+  }
 } else {
   // The two existing SSE recipes stay exactly as before. Real checks are emitted;
   // the wrapping evaluator binds them to the persisted run row.

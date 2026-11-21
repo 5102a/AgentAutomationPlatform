@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { heartbeatStage, stages, type StageId } from './plan.ts';
+import { continuousStages, isContinuousStage, stages, type StageId } from './plan.ts';
 import {
   checkImprovement, checksOf, recipeById, recipeForStage, stageWorkOrder, workOrderKey,
   type TraceReference,
@@ -10,7 +10,7 @@ export interface RsiRow {
   state: string;
   updated_at: Date;
   base_sha: string;
-  trace: { taskId: string; version: number; cursor: number; events: string[] };
+  trace: TraceReference;
   project_id: string | null;
   thread_id: string | null;
   candidate_sha: string | null;
@@ -30,7 +30,7 @@ export const rsiColumns = `
 
 export async function readRsi(pool: Pool) {
   return (await pool.query<RsiRow>(
-    `SELECT ${rsiColumns} FROM rsi_stages WHERE stage <> $1 ORDER BY stage`, [heartbeatStage])).rows;
+    `SELECT ${rsiColumns} FROM rsi_stages WHERE NOT (stage = ANY($1::text[])) ORDER BY stage`, [continuousStages])).rows;
 }
 
 export async function readRsiStage(pool: Pool, stage: string) {
@@ -125,7 +125,7 @@ export async function promoteRsi(pool: Pool, stage: string, candidate: string) {
   if (!recipe || !recipe.stages.includes(stage) || recipe.evaluator !== review.evaluator) {
     return false;
   }
-  if (stage === heartbeatStage && recipe.id !== recipeForStage(stage)?.id) return false;
+  if (isContinuousStage(stage) && recipe.id !== recipeForStage(stage)?.id) return false;
   if (checkImprovement(recipe, review.baseline)) return false;
   let checks: Record<string, boolean>;
   try {

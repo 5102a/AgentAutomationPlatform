@@ -12,8 +12,8 @@ import {
   reviewEvidenceOf, reviewRecipes, runTrustedReview, stageWorkOrder, verifyReview,
   verifyReviewEvidence, workOrderKey, type ReviewReceipt, type TrustedEvaluator,
 } from '../src/rsi/review.ts';
-import { heartbeatStage, stages } from '../src/rsi/plan.ts';
-import { continuousWorkOrders, selectHeartbeatTrace } from '../src/rsi/continuous.ts';
+import { heartbeatStage, previewCacheStage, stages } from '../src/rsi/plan.ts';
+import { continuousWorkOrders, readContinuousRsi, selectImprovementTrace } from '../src/rsi/continuous.ts';
 import { PgTasks } from '../src/postgres/tasks.ts';
 import { createApi } from '../src/server/http.ts';
 
@@ -297,7 +297,7 @@ test('持续自迭代跨连接去重，只自动验收有基线改进证据的�
   try {
     await admin.query(`CREATE SCHEMA "${schema}"`);
     await migrate(pool);
-    assert.equal(await selectHeartbeatTrace(pool), undefined);
+    assert.equal(await selectImprovementTrace(pool, heartbeatStage), undefined);
     const tasks = new PgTasks(pool);
     const task = await tasks.submit(randomUUID(), { title: 'SSE 任务', input: {} }, {
       key: 'aap.test.v1', steps: [{ key: 'run', capability: 'test.run', needs: [] }], deliveryStep: 'run',
@@ -305,7 +305,7 @@ test('持续自迭代跨连接去重，只自动验收有基线改进证据的�
     const job = await tasks.claim(10000);
     assert.ok(job);
     assert.equal(await tasks.finish(job, { output: { artifactId: randomUUID(), sha256: 'a'.repeat(64) } }), true);
-    const source = await selectHeartbeatTrace(pool);
+    const source = await selectImprovementTrace(pool, heartbeatStage);
     assert.ok(source);
     assert.equal(source.taskId, task.id);
     assert.equal(source.version, 1);
@@ -364,6 +364,18 @@ test('持续自迭代跨连接去重，只自动验收有基线改进证据的�
         payload: { candidateSha: candidate, reviewId: review.id, outcome: 'approved' },
       });
       assert.equal(obsolete.statusCode, 404);
+      const probe = (value: string) => async (pathname: string) => {
+        assert.equal(pathname, `/api/v1/tasks/${source.taskId}/preview/${source.version}`);
+        return new Response(null, { headers: { 'cache-control': value } });
+      };
+      assert.equal(await selectImprovementTrace(restarted, previewCacheStage, probe('no-store')), undefined);
+      const next = await selectImprovementTrace(restarted, previewCacheStage, probe('public, max-age=0'));
+      assert.equal(next?.preview?.cacheControl, 'public, max-age=0');
+      assert.equal(next?.cursor, source.cursor);
+      await seedRsi(restarted, previewCacheStage, candidate, next!);
+      assert.deepEqual((await readContinuousRsi(pool)).map(row => [row.stage, row.state]), [
+        [heartbeatStage, 'approved'], [previewCacheStage, 'queued'],
+      ]);
     } finally {
       await app.close();
     }
