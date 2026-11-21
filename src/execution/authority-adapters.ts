@@ -627,9 +627,17 @@ export async function createGitAuthorityAdapter(
     );
   }
 
-  const envGit = typeof process.env.AAP_RSI_GIT === 'string' && isAbsolute(process.env.AAP_RSI_GIT.trim())
-    ? process.env.AAP_RSI_GIT.trim()
-    : undefined;
+  // fail-closed：AAP_RSI_GIT 一旦被显式设置就代表「必须走这个受控 git」。设成空串或
+  // 相对路径（例如误写成 "git"）时绝不静默回落 PATH 中的 git——那会绕过受控包装器，
+  // 直接在这里拒绝，让配置错误在构造期暴露而不是在真实写入时才发现。
+  const rawEnvGit = process.env.AAP_RSI_GIT;
+  const envGitValue = typeof rawEnvGit === 'string' ? rawEnvGit.trim() : '';
+  if (envGitValue.length > 0 && !isAbsolute(envGitValue)) {
+    throw new ExternalActionValidationError(
+      `AAP_RSI_GIT 必须是绝对值路径（当前为 ${envGitValue}）；留空才使用 PATH 中的 git。`,
+    );
+  }
+  const envGit = envGitValue.length > 0 ? envGitValue : undefined;
   const winDefaultGit =
     process.platform === 'win32' && existsSync('C:\\Program Files\\Git\\cmd\\git.exe')
       ? 'C:\\Program Files\\Git\\cmd\\git.exe'

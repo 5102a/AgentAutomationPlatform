@@ -5,6 +5,7 @@ import {
   type CreateTask,
   type DecisionInboxView,
   type Observability,
+  type RoutingDecisionView,
   type SharedContextView,
   type TaskDetail,
   type TaskStatus,
@@ -68,6 +69,7 @@ function App() {
   const [treeLoading, setTreeLoading] = useState(false);
   const [treeError, setTreeError] = useState('');
   const [contexts, setContexts] = useState<SharedContextView[]>([]);
+  const [routing, setRouting] = useState<RoutingDecisionView | null>(null);
   const [title, setTitle] = useState('');
   const [target, setTarget] = useState(30);
   const [revisionTarget, setRevisionTarget] = useState(30);
@@ -107,16 +109,58 @@ function App() {
 
   useEffect(() => {
     const controller = new AbortController();
-    void refreshBoard(controller.signal);
-    void refreshInbox(controller.signal);
+    // UIG RSI Iter 1：本机工作台把看板与收件箱的同步压到 900ms，让审批与终验的发现延迟
+    // 落在人手可感知的区间内（旧版 3500ms 明显滞后）。900ms 轮询只有配上下面三条约束才成立：
+    // 后台标签页零轮询、慢响应不叠加、回到前台立即补一次。
+    const SYNC_INTERVAL_MS = 900;
+    let boardInFlight = false;
+    let inboxInFlight = false;
+
+    // in-flight 去重：慢响应（或事件回调并发触发）在上一轮未返回时直接跳过，
+    // 避免请求叠加把队列打满、把界面推成乱序旧快照。
+    const syncBoard = async () => {
+      if (boardInFlight) return;
+      boardInFlight = true;
+      try {
+        await refreshBoard(controller.signal);
+      } finally {
+        boardInFlight = false;
+      }
+    };
+    const syncInbox = async () => {
+      if (inboxInFlight) return;
+      inboxInFlight = true;
+      try {
+        await refreshInbox(controller.signal);
+      } finally {
+        inboxInFlight = false;
+      }
+    };
+    const syncNow = () => {
+      if (document.hidden) return;
+      void syncBoard();
+      void syncInbox();
+    };
+
+    // 定时器照常走，但后台标签页直接跳过，避免不可见的页面继续烧本机服务。
+    const timer = setInterval(syncNow, SYNC_INTERVAL_MS);
+    const statusTimer = setInterval(() => {
+      if (!document.hidden) void refreshStatus(controller.signal);
+    }, 7000);
+    // 回到前台立即同步一次，用户切回来时看到的是最新状态而不是上一轮快照。
+    const onVisible = () => { if (!document.hidden) syncNow(); };
+    window.addEventListener('focus', onVisible);
+    document.addEventListener('visibilitychange', onVisible);
+
+    void syncBoard();
+    void syncInbox();
     void refreshStatus(controller.signal);
-    const timer = setInterval(() => {
-      void refreshBoard(controller.signal);
-      void refreshInbox(controller.signal);
-    }, 3500);
-    const statusTimer = setInterval(() => void refreshStatus(controller.signal), 7000);
     return () => {
-      controller.abort(); clearInterval(timer); clearInterval(statusTimer);
+      window.removeEventListener('focus', onVisible);
+      document.removeEventListener('visibilitychange', onVisible);
+      clearInterval(timer);
+      clearInterval(statusTimer);
+      controller.abort();
     };
   }, []);
 
@@ -128,6 +172,7 @@ function App() {
     setDetail(null);
     setTree(null);
     setContexts([]);
+    setRouting(null);
     setTreeError('');
     setTreeLoading(Boolean(selected));
     setNotice('');
@@ -175,8 +220,17 @@ function App() {
                 setTreeError(error instanceof Error ? error.message : '共享上下文暂时无法读取。');
               }
             });
+          // 动态路由摘要按项目授权上下文读取；未记录路由决策的任务返回 404，静默不展示。
+          void client.getRoutingDecision(selected, projectId, controller.signal)
+            .then(decision => {
+              if (!controller.signal.aborted) setRouting(decision);
+            })
+            .catch(() => {
+              if (!controller.signal.aborted) setRouting(null);
+            });
         } else {
           setContexts([]);
+          setRouting(null);
         }
         if (!stream) {
           stream = new EventSource(client.eventsUrl(selected, cursor));
@@ -335,6 +389,10 @@ function App() {
               <ul>{detail.task.goal.acceptance.map((criterion, index) => <li key={index}>{criterion}</li>)}</ul>
               {detail.task.goal.constraints && <p className="muted">{detail.task.goal.constraints.join(' · ')}</p>}
             </section>}
+
+            {routing && <p className="mini-label" aria-label="动态路由摘要">
+              路由档位：{routing.profile}（{routing.rule}） · 预估成本 {routing.totalCostMinor} · 步数 {routing.totalSteps} · 摘要 {routing.decisionDigest.slice(0, 12)}
+            </p>}
 
             <ol className="steps" aria-label="执行步骤">
               {currentSteps.map(step => <li key={step.id} data-state={step.status}>

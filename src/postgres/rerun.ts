@@ -230,6 +230,9 @@ export class PgRerun {
    * 重跑受影响的下游。
    *
    * 语义（写进代码即契约）：
+   * - 上游（根任务）当前版本必须已越过 `fromVersion`，否则说明上游根本没有产出新版本，
+   *   此时重跑只会把在途下游重新绑回同一个旧版本并静默 `superseded` 掉它们的执行进度，
+   *   因此直接抛 `TaskConflict` 拒绝；
    * - 执行任何 `replan` 之前，先预检所有待重跑下游的工作流是否已登记重跑规则，避免半截提交；
    * - `delivered` / `rejected` / `in-flight` 下游不自动重跑并标记跳过原因；
    * - 若某深层下游的全部受牵连直接上游均被跳过，则该下游也标记 `upstream-skipped` 不产生幽灵版本；
@@ -241,15 +244,22 @@ export class PgRerun {
     const rerun: RerunPlannedEntry[] = [];
     const skipped: RerunPlannedEntry[] = [];
 
+    // fail-closed：上游根任务当前版本必须已前进。版本未前进意味着没有新产物可传播，
+    // 继续执行只会把下游重绑回同一 `fromVersion` 并 superseded 在途步骤，直接拒绝。
+    const { rows: [rootState] } = await this.pool.query<{ version: number }>(
+      'SELECT version FROM tasks WHERE id=$1', [plan.taskId]);
+    if (!rootState) throw new TaskMissing('被重交的任务不存在。');
+    if (rootState.version <= plan.fromVersion) {
+      throw new TaskConflict(
+        `上游任务版本尚未前进（当前 v${rootState.version}，被重交版本 v${plan.fromVersion}），无需重跑下游。`,
+      );
+    }
+
     // 改绑用的「上游新版本」映射。重跑根若已前进到新版本（典型的重交时序），
     // 以它当前版本入表；triggered 记录所有「已发生上游变化」的节点（含根）。
     const advanced = new Map<string, number>();
     const triggered = new Set<string>([plan.taskId]);
-    const { rows: [rootState] } = await this.pool.query<{ version: number }>(
-      'SELECT version FROM tasks WHERE id=$1', [plan.taskId]);
-    if (rootState && rootState.version !== plan.fromVersion) {
-      advanced.set(plan.taskId, rootState.version);
-    }
+    advanced.set(plan.taskId, rootState.version);
 
     const ordered = [...plan.items].sort((a, b) => a.depth - b.depth || (a.taskId < b.taskId ? -1 : 1));
 

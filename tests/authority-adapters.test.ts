@@ -157,8 +157,19 @@ async function repoSnapshot(barePath: string, prefix = ''): Promise<string[]> {
   return lines.sort();
 }
 
-function gitOptions(fixture: GitFixture, overrides: Partial<GitAuthorityAdapterOptions> = {}): GitAuthorityAdapterOptions {
-  return {
+/**
+ * Absolute path of the real git executable. The Git adapter really spawns this
+ * binary at construction time to probe the bare repo, so the happy path needs a
+ * working one; on Windows the standard install location is what the adapter
+ * itself falls back to.
+ */
+function resolveGitExecutable(): string {
+  return process.platform === 'win32'
+    ? 'C:\\Program Files\\Git\\cmd\\git.exe'
+    : '/usr/bin/git';
+}
+
+function gitOptions(fixture: GitFixture, overrides: Partial<GitAuthorityAdapterOptions> = {}): GitAuthorityAdapterOptions {  return {
     bareRepoPath: fixture.barePath,
     remoteRefPrefix: 'refs/aap/ops',
     mode: 'live',
@@ -390,6 +401,48 @@ test('git adapter rejects relative paths, non-bare repositories and symlinks', a
     for (const [label, bareRepoPath] of acceptedVariants) {
       const variant = await createGitAuthorityAdapter({ bareRepoPath, mode: 'live' });
       assert.equal(variant.bareRepoPath, fixture.barePath, `${label} must resolve to the canonical repo`);
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 2b. Git: AAP_RSI_GIT fail-closed — a set-but-relative value never falls back to PATH
+// ---------------------------------------------------------------------------
+
+test('git adapter fails closed when AAP_RSI_GIT is set but not an absolute path', async () => {
+  await withGitFixture(async fixture => {
+    const original = process.env.AAP_RSI_GIT;
+    const restore = () => {
+      if (original === undefined) delete process.env.AAP_RSI_GIT;
+      else process.env.AAP_RSI_GIT = original;
+    };
+    try {
+      // 显式设置但非绝对路径：必须拒绝，绝不静默回落 PATH 中的 git（否则绕过受控包装器）。
+      for (const illegal of ['git', 'cmd/git.exe', '  git  ']) {
+        process.env.AAP_RSI_GIT = illegal;
+        await assert.rejects(
+          () => createGitAuthorityAdapter(gitOptions(fixture)),
+          (error: unknown) => {
+            assert.ok(error instanceof ExternalActionValidationError, `AAP_RSI_GIT=${illegal} 必须抛校验错误`);
+            assert.match((error as Error).message, /AAP_RSI_GIT/);
+            return true;
+          },
+        );
+      }
+
+      // 空白值等同未设置，允许使用 PATH 中的 git（不抛错）。
+      process.env.AAP_RSI_GIT = '   ';
+      const fallback = await createGitAuthorityAdapter(gitOptions(fixture));
+      assert.equal(fallback.bareRepoPath, fixture.barePath);
+
+      // 合法绝对路径会被采纳为实际 gitPath。用真实 git 可执行文件的绝对路径，
+      // 因为构造期确实要用它探测裸仓。
+      process.env.AAP_RSI_GIT = resolveGitExecutable();
+      const accepted = await createGitAuthorityAdapter(gitOptions(fixture));
+      assert.equal(isAbsolute(accepted.gitPath), true);
+      assert.equal(accepted.gitPath, resolveGitExecutable());
+    } finally {
+      restore();
     }
   });
 });
