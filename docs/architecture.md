@@ -33,10 +33,11 @@ flowchart LR
 | 任务内核 | 步骤计划、租约循环和执行接口。[Core](../packages/core/src/index.ts) |
 | HTTP 和程序接入 | Fastify、工作流发现、请求校验和 SSE。[HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) · [协议类型](../packages/sdk/src/types.ts) |
 | 持久状态 | 任务、计划版本、依赖、委派、步骤、游标、账本、评测、外置共享上下文与人工审批。[PgTasks](../src/postgres/tasks.ts) · [迁移](../migrations/) · [上下文与审批迁移](../migrations/010_shared_context_and_approvals.sql) · [账本](../src/postgres/ledger.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
-| 执行与领域能力 | 本地 Worker、可替换执行后端、受控外部副作用受理、业务侧 LLM 试点与树状主 Agent 编排。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) · [主 Agent 树状编排](../src/orchestration/lead.ts) |
-| UIG | SDK 消费端和展示层，承载「待我决定」聚合收件箱（审批与终验）与任务树视图；不改变执行契约。[工作台](../apps/uig/src/main.tsx) · [自迭代视图](../apps/uig/src/improvements-view.tsx) |
+| 执行与领域能力 | 本地 Worker、可替换执行后端、受控外部副作用受理、业务侧 LLM 试点与树状主 Agent 编排。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) · [真实外部权威适配器](../src/execution/authority-adapters.ts) · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) · [主 Agent 树状编排](../src/orchestration/lead.ts) |
+| 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁。[动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) · [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql) |
+| UIG | SDK 消费端和展示层，承载「待我决定」聚合收件箱（审批与终验）与任务树视图；不改变执行契约；v11 起可经独立不可变发行通道上线与回滚。[工作台](../apps/uig/src/main.tsx) · [自迭代视图](../apps/uig/src/improvements-view.tsx) · [独立发版通道](../scripts/aap-release.mjs) |
 | RSI | Trace 选题、隔离执行、独立评测、对账和自动验收。[选题](../src/rsi/continuous.ts) · [运行器](../src/rsi/runner.ts) · [评测](../src/rsi/review.ts) · [T3](../src/rsi/executor.ts) |
-| RSI 策略与沙箱 | 角色模型策略、双作用域可变层与不可自改 TCB 清单。[策略红线](../src/rsi/policy.ts) · [本地 LLM Proxy](../src/rsi/llm-proxy.ts) · [闭卷 Prompt 与只读 Harness 根](../src/rsi/runner.ts) |
+| RSI 策略与沙箱 | 角色模型策略、四作用域可变层与不可自改 TCB 清单。[策略红线](../src/rsi/policy.ts) · [本地 LLM Proxy](../src/rsi/llm-proxy.ts) · [闭卷 Prompt 与只读 Harness 根](../src/rsi/runner.ts) · [作用域扩展迁移](../migrations/012_rsi_scope_layers.sql) |
 | RSI 试验与归档 | 双模式试验、逐题评测与纪元预算仓储；Dev 与 Held-out/OOD 的物理分舱与单向信息流。[试验仓储](../src/rsi/experiments.ts) · [归档守卫](../src/rsi/archive.ts) · [试验迁移](../migrations/009_rsi_experiments.sql) |
 | RSI 盲测与统计门禁 | 仓库外四层盲测契约、SHA-256 锁与去 `.git` 沙箱、宿主机独占回执、分车道调度与统计门禁。[基准类型](../src/rsi/bench-types.ts) · [盲测沙箱](../src/rsi/bench-sandbox.ts) · [盲测调度](../src/rsi/bench-runner.ts) · [统计门禁](../src/rsi/stats-gate.ts) |
 | RSI 闭环编排与反作弊 | Dev 只读根因归纳、P1 声明式/无凭据子进程插件隔离、确定性反作弊与 Mode A/B 盲审、Tier 0/1/2 元进化漏斗与换代锚定。[根因归纳器](../src/rsi/digester.ts) · [插件沙箱](../src/rsi/plugin-sandbox.ts) · [反作弊门禁](../src/rsi/anti-hack.ts) · [元进化编排器](../src/rsi/meta-loop.ts) |
@@ -59,13 +60,13 @@ flowchart LR
 
 选题使用真实 Trace，当前登记了 SSE 心跳与产物预览缓存。执行器与规则库分层，生产 T3 使用 DeepSeek V4.1 Flash High。允许同隔离工作区、同配置的相关修正续派，以新的运行 ID 对账。隔离基线与候选按同一可信规则评测，基线对照有效、至少一项目标检查从失败变为通过、且候选通过全部登记检查时，系统才自动登记验收。发布从已验收候选另行打包并核对活动发行，便于保留旧版和回滚。
 
-通用优化目标已进入工作区，证据、执行范围和独立评测由登记的能力提供。开放式动态组队、任意领域的实际受理和独立 UIG 生产发布仍属于[目标架构](roadmap.md)。
+通用优化目标已进入工作区，证据、执行范围和独立评测由登记的能力提供。M2（v11）已把动态组队、精准重跑与真实外部权威写入接入运行态；独立 UIG 生产发布通道与 RSI 四作用域扩展见[下文](#v11-动态协作与-uig-独立发版)。开放式第三方插件生态与多机集群仍属于[目标架构](roadmap.md)。
 
 ## RSI 策略、试验与归档
 
 v6 把 RSI 的运行约束拆成四个可独立核对的模块，它们都留在服务端，不进公共包，也不被 UIG 直接引用。
 
-- [策略与 TCB 红线](../src/rsi/policy.ts)：四个角色各自的 harness、模型、provider 与费率；Mode A 熔断与 Mode B 异构判定；`general` / `repo-aap` 两个可变层的作用域判定；永久不可自改的 TCB 路径清单与非法路径的保守拒绝。
+- [策略与 TCB 红线](../src/rsi/policy.ts)：四个角色各自的 harness、模型、provider 与费率；Mode A 熔断与 Mode B 异构判定；v11 起四个可变层 `general` / `repo-aap` / `uig` / `business` 的作用域判定（`uig → apps/uig/src/`，`business → harness/business/`）；永久不可自改的 v8–v11 纵深 TCB 路径清单与非法路径的保守拒绝。
 - [本地 LLM Proxy](../src/rsi/llm-proxy.ts)：沙箱凭据隔离的唯一通道。真实上游 Key 只留在宿主进程，沙箱拿到一次性 Token 与回环地址；代理做会话校验、模型白名单、预算限制与权威 usage 计量，遥测缺失时 fail-closed。
 - [试验仓储](../src/rsi/experiments.ts)与[试验迁移](../migrations/009_rsi_experiments.sql)：试验持有顶层预算池，候选承载预注册 Change Manifest 与事后校准矩阵，逐题评测按唯一绑定可断点续跑，基线按 `(base_sha, bench_version, model_spec, compute_tier)` 缓存，纪元 Holdout 预算消耗即计数、封存后拒绝再评。
 - [归档守卫](../src/rsi/archive.ts)：Dev 归档对 Digester 与 Proposer 可读；Held-out 与 OOD 明细只进 `_restricted/<partition>/`，对外只有固定字段的低比特聚合判决 `summaries/<partition>/`，任何明细键在写入前即被拒绝。
@@ -105,5 +106,18 @@ M1（v10）在单机底座与 Track B 元进化之上打通目标中态五大板
 - **UIG 决策聚合与独立前端产物摘要**：UIG 仅经 `@aap/sdk` 承接「待我决定」聚合收件箱（汇总待审批请求与待终验任务）与任务树视图；[发行脚本](../scripts/aap-release.mjs)（类型见 [发行类型](../scripts/aap-release.d.mts)）在 v2 清单追加独立 `uig` 元数据（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`），对 `dist/uig/` 全量文件做确定性摘要校验并向下兼容历史 v1 与不含 `uig` 的早期 v2 回滚。
 
 详细契约见[工程 Harness 的 v10 能力](harness.md#十v10-中态骨架与协同能力)，日常运维与验证步骤见[操作手册](operations.md#v10-中态协同与外部受理运维)。
+
+## v11 动态协作与 UIG 独立发版
+
+M2（v11）把 M1 的一次性演示变成动态、可重入、双轨自迭代的运行态。新增模块同样遵守 `packages/core` 零第三方依赖与 `apps/uig` 仅消费 `@aap/sdk` 的红线，结构变更只追加迁移 `011`、`012`。
+
+- **动态组队路由器**：[router.ts](../src/orchestration/router.ts) 是纯函数选型模块，不碰数据库、不发起执行。`ROUTING_PROFILES` 登记 `economy` / `balanced` / `deep` 三档（含 `modelTier` 与单任务成本上限），`routePlan` 对整份计划做计划级校验、`routeSubtask` 对单个子任务选型、`selectReplacement` 在失败时至多替换一次（`MAX_REPLACEMENTS_PER_SUBTASK = 1`，`budget_exceeded` 严禁升档）。每次选型给出由规范化输入计算的 `decisionDigest`，同输入同摘要；超预算、缺能力、非法输入一律抛 `RoutingBudgetError` 显式失败，绝不静默降档或回退到最贵档。编排层在 `decompose` 阶段调用一次，并把含 `rootTaskId` 与 `decisionDigest` 的决策写入共享上下文 `routing_decision`，`verify` 阶段回读比对摘要。
+- **精准下游重跑与共享资源写序仲裁锁**：[011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql) 只追加 `shared_resource_locks` 表（按 `resource_key` 粒度、`(owner_task_id, owner_version)` 记录持有者、`lease_until` 表达租约）。[rerun.ts](../src/postgres/rerun.ts) 的 `PgRerun` 提供 `planDownstream`（沿 `task_dependencies` 只探测真正绑定旧版本的下游，深度上限 `MAX_RERUN_DEPTH = 10`，超限显式抛 `TaskConflict`）与 `recomputeDownstream`（经既有 `replan` 产生新版本，前置校验全部候选工作流避免半截重跑，中段被跳过时更深下游标 `upstream-skipped` 不产生幽灵版本，返回确定性排序的 `{ planned, rerun, skipped }`）；资源锁提供 `acquireResource` / `releaseResource` / `withResource`，可续租、过期抢占、幂等释放，咨询锁域独占 `92614011`（与共享上下文 `92614009`、审批 `92614010` 分离）。
+- **真实外部权威适配器**：[authority-adapters.ts](../src/execution/authority-adapters.ts) 在不改 `PgLedger` 四步状态机的前提下新增两个 `ExternalActionAdapter`。`createGitAuthorityAdapter`（默认 `dry-run`，live 仅写绝对路径本机裸仓的受限 ref 命名空间，`inspect()` 核对回读 commit 与请求目标一致否则返 `unknown` 禁止误结算）与 `createWebhookAuthorityAdapter`（默认 `dry-run`，live 仅 `https:` 或回环端点，HMAC-SHA256 签名 + `Idempotency-Key`）。超时/未知回执严谨重发，只走只读 `reconcile` 对账；撤权后 `reserve` 在触碰外部系统前被拒。
+- **RSI 四作用域扩展与 TCB 纵深清单**：[012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 把 `rsi_candidates.scope_layer` 从 `general` / `repo-aap` 扩展到 `uig` / `business`（业务子轨留给 M3）。[policy.ts](../src/rsi/policy.ts) 同步补齐 `general` / `repo-aap` / `uig` / `business` 四作用域判定与 v8–v11 纵深 `TCB_IMMUTABLE_PATHS` 清单（新增 `src/postgres/rerun.ts`、`src/execution/authority-adapters.ts` 等），任何越界或 TCB 命中即拒绝。
+- **编排 API / SDK 扩展**：[HTTP](../src/server/http.ts) 与 [SDK](../packages/sdk/src/index.ts) 新增 `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、`GET /api/v1/tasks/:id/routing`，SDK 对应 `getRerunPlan` / `triggerRerun` / `getRoutingDecision`；路由决策视图以 `rootTaskId` 与 `decisionDigest` 作为跨层关联键（类型见 [SDK 类型](../packages/sdk/src/types.ts)）。
+- **UIG 独立不可变发版通道**：[发行脚本](../scripts/aap-release.mjs) 新增 `uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status` 子命令，产物落在 `.local/releases/uig/<bundleSha256>/`，指针落在 `.local/releases/uig-active.json`，与主发行 `active.json` 互不牵连（无独立指针时回退主发行内置 `dist/uig`）；[Windows 启动器](../scripts/windows.pyw) 启动前校验并优先加载已验证的独立 UIG 发行。主发行与 UIG 发行可各自独立激活与回滚。
+
+对应回归测试见[工程 Harness 的 v11 能力](harness.md#十一v11m2动态协作与-uig-独立发版能力)。
 
 

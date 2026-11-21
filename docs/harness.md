@@ -15,6 +15,7 @@
 | 扩展 RSI 选题 | [选题目录](../src/rsi/plan.ts)、[选择器](../src/rsi/continuous.ts) | [运行器](../src/rsi/runner.ts)、[可信评测](../src/rsi/review.ts) | 先有真实 Trace 证据，再写受控执行范围和独立评测；基线必须可复现 |
 | 改动 UIG | [工作台入口](../apps/uig/src/main.tsx) | [SDK 客户端](../packages/sdk/src/index.ts)、[自迭代视图](../apps/uig/src/improvements-view.tsx) | 业务调用只走 SDK；保持派单、查看、预览、验收四个入口，聚合「待我决定」收件箱与任务树视图 |
 | 树状编排与外部受理 | [主 Agent 树状编排](../src/orchestration/lead.ts)、[外部副作用受理](../src/execution/external-action.ts) | [共享上下文](../src/postgres/context.ts)、[人工审批](../src/postgres/approvals.ts)、[受控 LLM 摘要](../src/local/llm-workflow.ts) | 共享上下文拒收私有草稿并强制两级权限隔离；外部副作用先过审批再进 `PgLedger` 四步状态机；业务 LLM 强制经 TCB Local LLM Proxy 且缺遥测 fail-closed |
+| 动态组队与精准重跑 | [动态组队路由器](../src/orchestration/router.ts)、[重跑与资源锁](../src/postgres/rerun.ts) | [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql)、[真实外部权威适配器](../src/execution/authority-adapters.ts) | 路由只能从已注册 profile 选，超预算/缺能力 fail-closed；重跑只重建绑定旧版本的下游，资源锁跨步骤必须带租约 |
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
 
 ## 二、核心模块边界与依赖红线
@@ -27,6 +28,7 @@
 | 持久状态 | 任务、版本、依赖、租约、游标、账本、外置共享上下文与人工审批 | [PgTasks](../src/postgres/tasks.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
 | 执行隔离 | Herdr 外部协议与受控外部副作用受理适配层 | [Herdr](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) |
 | 树状编排与业务 LLM | 主 Agent 树状拆解委派与业务侧受控 LLM 工作流试点 | [主 Agent 树状编排](../src/orchestration/lead.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) |
+| 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁 | [动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
 | 自迭代 | Trace 选题、隔离执行、对账与自动验收 | [运行器](../src/rsi/runner.ts) |
 | 工作台 | 展示层，只消费公开 SDK | [UIG](../apps/uig/src/main.tsx) |
@@ -99,7 +101,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 | 新增工作流 | [add-workflow](../.agents/skills/add-workflow/SKILL.md) | 新领域交付、新步骤链或新执行能力要出现在工作流发现中 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts)、[JSONL 工作流](../src/local/workflow.ts) |
 | 新增 RSI 选题 | [add-rsi-topic](../.agents/skills/add-rsi-topic/SKILL.md) | 从一条真实 Trace 登记选题、调整受控范围或评测配方 | [选题目录](../src/rsi/plan.ts)、[选题器](../src/rsi/continuous.ts)、[可信评测](../src/rsi/review.ts) |
 | 发版与回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md) | 已验收候选要打包上线，或需要核对、回滚活动发行 | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw)、[操作手册](operations.md) |
-| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/010_shared_context_and_approvals.sql)、[任务仓储](../src/postgres/tasks.ts) |
+| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/012_rsi_scope_layers.sql)、[任务仓储](../src/postgres/tasks.ts) |
 
 使用约定：
 
@@ -112,20 +114,22 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 本节记录 v6 引入、Wave 1 已合流、Wave 2 收口的能力。它们全部由源码与发行脚本本身实现，不依赖运行状态即可核对。
 
-### 双作用域可变层
+### 四作用域可变层
 
-自改进只能落在两个可变层，作用域互不重叠，且永远不包含 TCB 路径：
+自改进只能落在下列四个可变层，作用域互不重叠，且永远不包含 TCB 路径（v11 由 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 扩展登记）：
 
 | 作用域 | 允许的仓库相对路径 | 用途 |
 | --- | --- | --- |
 | `general` | `harness/general/` | 与具体产品无关、可整体挂载到外部微仓的通用脚手架 |
 | `repo-aap` | `harness/repo-aap/`、`.agents/skills/` | 只服务于本仓基准的工程资产与 Skills |
+| `uig` | `apps/uig/src/` | 工作台受控自迭代（`apps/uig` 仅依赖 `@aap/sdk` 的红线仍由 `harness-check` 守卫） |
+| `business` | `harness/business/` | 预留给 M3 业务 Task-Agent Harness 子轨 |
 
-作用域判定与依赖红线的代码入口见[可变层与 TCB 策略](../src/rsi/policy.ts)。运行时按 [AAP_RELEASE_ROOT](operations.md#发行根与只读加载)解析只读 Harness 根：发行模式下加载随发行包绑定的 `harness/` 与 `.agents/skills/`，避免回滚时源码层与发行层被撕裂成两代。
+作用域判定与依赖红线的代码入口见[可变层与 TCB 策略](../src/rsi/policy.ts)（`HarnessScopeLayer`、`isMutableHarnessPath`）。运行时按 [AAP_RELEASE_ROOT](operations.md#发行根与只读加载)解析只读 Harness 根：发行模式下加载随发行包绑定的 `harness/` 与 `.agents/skills/`，避免回滚时源码层与发行层被撕裂成两代。
 
 ### 不可自改 TCB 清单
 
-[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，包括评测脚本、发行脚本、Windows 启动器、RSI 运行器与策略自身、PostgreSQL 账本与迁移入口，以及 `migrations/`、`.claude/` 两个目录前缀。
+[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。
 
 - `isTcbProtected` 对非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）一律按受保护处理，宁可多拦不可漏拦；Windows 与 mac 按小写比较。
 - v6+ 新一代自主实验与进化通道默认要求候选变更集完全落在可变层，触碰 TCB 即拒绝。历史已登记的 `13/14/15` scoped 阶段通过显式的兼容开关保持向后兼容，默认值始终是最严格的一侧。
@@ -285,5 +289,31 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - [lead.ts](../src/orchestration/lead.ts) 定义 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`）：校验项目标识、子任务上限与 DAG 无环、核对递归委派深度上限并将拆解计划写入共享上下文；启用 `requireApproval` 时在 `delegate` 签发 `direction` 审批后立即抛 `LeadApprovalPendingError` 释放 Worker 租约，人工批准后经 `advanceLeadApprovalStep` 安全重规划续跑，最终在 `verify` 独立核对委派记录、跨任务依赖、共享上下文与 JSON 回执 SHA-256。
 - [HTTP](../src/server/http.ts) 与 [SDK](../packages/sdk/src/index.ts) 暴露任务树（`/api/v1/tasks/:id/tree`）、共享上下文（`/api/v1/tasks/:id/contexts`、`/api/v1/contexts`）、审批（`/api/v1/approvals`、`/api/v1/approvals/:id/decision`）与「待我决定」聚合收件箱（`/api/v1/inbox`），UIG 仅通过 `@aap/sdk` 消费，保持零直连服务端红线。
 - [发行脚本](../scripts/aap-release.mjs)（[发行类型](../scripts/aap-release.d.mts)）在 v2 清单追加 `uig` 字段（`entry`、`fileCount`、`bundleSha256`），由 `computeUigMetadata` 按 `dist/uig/` 排序路径与文件 SHA-256 确定性汇总；校验时任何前端静态资源篡改、缺失、多余或摘要不符均被拒绝，历史 v1 与不含 `uig` 的早期 v2 发行跳过该校验以保证向下兼容回滚。
+
+## 十一、v11（M2）动态协作与 UIG 独立发版能力
+
+本节记录 M2（v11）合流的动态组队路由、精准下游重跑、真实外部权威适配器、RSI 四作用域扩展与 UIG 独立不可变发版通道，全部遵循现有依赖红线，结构变更只追加迁移 `011`、`012`。系统归属见[现行架构](architecture.md#v11-动态协作与-uig-独立发版)，落地设计与波次见[M2 详细设计](m2-plan.md)。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| 动态组队路由器 | `ROUTING_PROFILES` 三档 profile、预算/深度包络、失败替换至多一次、确定性 `decisionDigest` | [router.ts](../src/orchestration/router.ts) | [路由测试](../tests/router.test.ts) |
+| 精准重跑与资源锁 | `planDownstream` / `recomputeDownstream` 只重建绑定旧版本的下游；`acquireResource` / `releaseResource` / `withResource` 带租约的写序锁（锁域 `92614011`） | [011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql) · [rerun.ts](../src/postgres/rerun.ts) | [重跑与锁测试](../tests/rerun-locks.test.ts) |
+| 真实外部权威适配器 | `createGitAuthorityAdapter`（本机裸仓受限 ref）与 `createWebhookAuthorityAdapter`（HTTPS/回环 + HMAC-SHA256 + `Idempotency-Key`），复用 `PgLedger` 四步状态机与 `unknown` 只读对账 | [authority-adapters.ts](../src/execution/authority-adapters.ts) | [权威适配器测试](../tests/authority-adapters.test.ts) |
+| 编排 API / SDK | `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、`GET /api/v1/tasks/:id/routing`，以 `rootTaskId` / `decisionDigest` 关联路由决策 | [HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) · [SDK 类型](../packages/sdk/src/types.ts) | [v11 编排测试](../tests/orchestration-v11.test.ts) |
+| RSI 四作用域 | `general` / `repo-aap` / `uig` / `business` 作用域判定与 v8–v11 纵深 TCB 清单 | [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) · [policy.ts](../src/rsi/policy.ts) | [发行与 UIG 轨道测试](../tests/release-uig-track.test.ts) |
+| UIG 独立发版通道 | `uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status`，产物 `.local/releases/uig/<bundleSha256>/`，指针 `.local/releases/uig-active.json` | [发行脚本](../scripts/aap-release.mjs) · [Windows 启动器](../scripts/windows.pyw) | [发行与 UIG 轨道测试](../tests/release-uig-track.test.ts) |
+
+### 关键红线
+
+- **路由 fail-closed**：只能从已注册 profile 选，超预算或能力缺失显式抛 `RoutingBudgetError`，禁止静默降档、禁止隐式回退最贵档；同输入必须同 `decisionDigest`。编排层把决策写入共享上下文 `routing_decision`，`verify` 阶段回读比对摘要。
+- **重跑不越界**：`planDownstream` 深度上限 10（超限显式 `TaskConflict`），中段节点被跳过时更深下游标 `upstream-skipped` 不产生幽灵版本，所有候选工作流前置校验避免半截重跑；资源锁跨 Worker 步骤必须带租约，失租自动失效，与既有 `92614009`（共享上下文）/`92614010`（审批）咨询锁域分离。
+- **外部写入零重发**：两个适配器默认 `dry-run`；live 下 Git 只写绝对路径本机裸仓的受限 ref、Webhook 只接受 `https:` 或回环端点；超时/未知回执一律 `unknown`，只走只读 `reconcile`，撤权后 `reserve` 在触碰外部系统前被拒。
+- **UIG 双通道独立**：独立 UIG 发行与主发行各自激活、各自回滚，产物目录不可覆盖（已存在的 `bundleSha256` 拒绝重写）；无独立指针时回退主发行内置 `dist/uig`。
+
+### Windows 浏览器/进程树验收前置
+
+- [浏览器端到端](../tests/browser.e2e.ts) 与 [进程树测试](../tests/windows-tree.test.ts) 在 Windows 下都需 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`（`windows.pyw` 启动时自动注入）；浏览器验收另需 `AAP_TEST_DATABASE_URL`、`AAP_CHROME` 与已构建的 API/UIG。[browser.e2e.ts](../tests/browser.e2e.ts) 建立「待我决定」审批 + 任务树验收的浏览器端决策基线，使用临时浏览器配置、隔离 schema 与可清理产物目录。
 
 
