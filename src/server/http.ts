@@ -199,6 +199,7 @@ function pipeEvents(reply: FastifyReply, tasks: PgTasks, id: string, after: numb
   stream.write('retry: 1000\n: connected\n\n');
   void (async () => {
     let cursor = after;
+    let heartbeatAt = Date.now() + 5000;
     while (!stop.signal.aborted && Date.now() < deadline) {
       const events = await tasks.eventsAfter(id, cursor);
       for (const event of events) {
@@ -206,6 +207,15 @@ function pipeEvents(reply: FastifyReply, tasks: PgTasks, id: string, after: numb
           await once(stream, 'drain', { signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2000)]) });
         }
         cursor = event.seq;
+      }
+      const now = Date.now();
+      if (events.length) {
+        heartbeatAt = now + 5000;
+      } else if (!stop.signal.aborted && now >= heartbeatAt && now < deadline) {
+        if (!stream.write(': heartbeat\n\n')) {
+          await once(stream, 'drain', { signal: AbortSignal.any([stop.signal, AbortSignal.timeout(2000)]) });
+        }
+        heartbeatAt = now + 5000;
       }
       if (events.length < 100) await pause(400, undefined, { signal: stop.signal });
     }
