@@ -1,0 +1,116 @@
+# AAP M2（v11）详细设计与并行波次
+
+[目标中态规划（M1–M3）](midstate-plan.md) · [当前路线](roadmap.md) · [现行架构](architecture.md) · [工程 Harness](harness.md) · [操作手册](operations.md)
+
+本文是 [M2（v11）](midstate-plan.md) 的落地设计与工单表。M1（v10）已交付的骨架以源码为准：[树状编排](../src/orchestration/lead.ts)、[共享上下文](../src/postgres/context.ts)、[人工审批](../src/postgres/approvals.ts)、[外部副作用受理](../src/execution/external-action.ts)、[受控 LLM 试点](../src/local/llm-workflow.ts)。
+
+## 一、M2 主题与验收边界
+
+M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收」能跑通。M2 要把一次性演示变成**动态、可重入、双轨自迭代**的运行态，五块各自独立验收：
+
+| 板块 | 必须达成的可验证结果 |
+| --- | --- |
+| ① 动态组队路由 | 主 Agent 不再写死子任务工作流；按任务画像在**成本 / 能力 / 深度预算**之间选出模型档与执行形态，选中结果可解释、可复现、可失败替换 |
+| ② 重跑与写序锁 | 上游从 `v3 → v4` 后，只有**受影响的下游**被精准重建；同一共享资源的并发写入按确定顺序仲裁，不出现交叉污染 |
+| ③ 真实外部权威写入 | 至少一条真实外部写链路（非 dry-run）完成「审批 → 账本四步 → 权威回执 → 撤权实测 → 超时 unknown 只读对账」 |
+| ④ UIG 独立发版与首轮自迭代 | UIG 有独立不可变发版与回滚通道；UIG RSI 轨道完成一轮真实浏览器评测驱动的候选晋级 |
+| ⑤ 纪元轮换锚定 | `Epoch-001 → Epoch-002` 完成一次换代，`Incumbent vs Baseline_0` 跨代锚定对照落库 |
+
+不做的事（留 M3 / 终态）：多机 Worker 集群、高可用 PG、零停机跨版本迁移、开放式第三方插件生态、优化器自演进。
+
+### 本轮已确认的边界决定
+
+1. **外部权威系统** = 本机 Git 裸仓真实写动作 + 通用 HTTPS Webhook 权威适配器。零第三方凭据、零外网依赖，撤权与对账可完整实测；换真实端点只改配置。
+2. **UIG 自迭代** = 新增 `uig` 可变层（`apps/uig/src/`），纳入 RSI 作用域与反作弊/盲审同一套门禁，靠独立发版/回滚兜底。
+3. 本轮执行到：落设计 + 启动 Wave 1 三路。
+
+## 二、关键设计
+
+### 2.1 动态组队路由器（板块 ①）
+
+新增 `src/orchestration/router.ts`，只做**纯函数选型**，不碰数据库、不发起执行：
+
+- 输入：子任务画像（`key`、`needs`、`input` 规模、声明的 `intent`）、可用能力目录、预算包络（`maxCostMinor`、`maxDepth`、`maxSteps`）、以及已发生的失败记录。
+- 输出：`RoutingDecision` —— 选中的 `profile`（如 `economy` / `balanced` / `deep`）、命中的规则名、以及被否决的候选与原因。**每次选型必须给出可复现的 `decisionDigest`**，由规范化输入算出，便于回归与事后解释。
+- 失败替换：同一子任务在同一计划版本内最多替换一次；替换必须写入共享上下文 `routing_decision` 记录，且被否决原因不得只写「失败」，要写具体信号（超时、预算超限、能力缺失）。
+
+红线：路由只能从**已注册**的 profile 里选，禁止隐式回退到「最贵的那档」；缺遥测/缺目录一律 fail-closed 报错而不是猜。
+
+### 2.2 上游重交精准重跑 + 写序仲裁锁（板块 ②）
+
+两件事，必须分开实现与验收：
+
+1. **影响域重跑**：新增 `src/postgres/rerun.ts`（或并入 `tasks.ts` 的受控方法），提供 `recomputeDownstream(taskId, fromVersion, toVersion)`。语义：
+   - 只沿 `task_dependencies` 反向遍历**真正绑定到旧版本**的下游；
+   - 未绑定旧版本、或已交付且未声明依赖的下游**不动**；
+   - 重跑通过既有 `replan` 产生新版本，不复用旧版本行；
+   - 结果以确定性列表返回（排序稳定），可被 `GET` 端点回读。
+2. **共享资源写序仲裁锁**：在只追加迁移中新增资源锁表（`shared_resource_locks`），以 `(resourceKey)` 为粒度、`(ownerTaskId, version)` 为持有者，获取/释放均幂等；持锁跨越 Worker 步骤边界时必须带租约，失租自动失效。锁与现有咨询锁域分离（现占 `92614001..92614010`，M2 从 `92614011` 起）。
+
+### 2.3 真实外部权威写入（板块 ③）
+
+在现有 `ExternalActionAdapter` 契约下新增两个适配器，**不改四步状态机**：
+
+- `createGitAuthorityAdapter`：真实 `git` 写动作（`push` 到本机裸仓、打 tag）。仅接受绝对路径与本机裸仓；调用方必须传 `artifactSha256`，适配器在派发前独立校验；`reconcile` 用 `git ls-remote` / 裸仓引用回读，绝不重发。
+- `createWebhookAuthorityAdapter`：HTTPS 或 `127.0.0.1` 端点，HMAC-SHA256 签名 + `Idempotency-Key`；2xx 视为成功并要求回执体含权威 `receiptId`；超时/5xx/网络错误一律 `unknown`，只走只读 `reconcile`。
+
+验收必须包含：真实撤权后 `reserve` 被拒、超时进入 `unknown` 后二次调用只做对账、终态回执 `settle` 与账本余额一致。
+
+### 2.4 UIG 独立发版 + 首轮自迭代（板块 ④）
+
+- **独立发版通道**：`aap-release` 增加 UIG 独立打包/校验/激活/回滚子命令，产物与主发行分目录、各自摘要；主发行缺少 UIG 时仍可启动（回退到内置 `dist/uig`）。
+- **`uig` 可变层**：`src/rsi/policy.ts` 的作用域表增加 `uig → ['apps/uig/src/']`，并保持 TCB 清单优先、`apps/uig` 只允许 `@aap/sdk` 的红线由 `harness-check` 继续守。
+- **首轮自迭代**：新增 UIG 选题与评测配方，评测指标=浏览器端到端决策耗时（同一隔离 schema、可清理产物），候选必须由跨家族盲审通过后才能晋级。
+
+### 2.5 纪元轮换（板块 ⑤）
+
+`runEpochRolloverAnchor` 已实现却无生产调用方。M2 要补的是**运维入口与真实数据**：`epoch-002` 题库登记、`Incumbent` 与 `Baseline_0` 在新代题库上的配对观测、锚定结果落 `rsi_epoch_budgets.anchor_comparison`、以及 `usedEvals` 与封存状态一致。题库本身不进入仓库（沿用 `.local/rsi-bench/` 的外部约定）。
+
+## 三、并行波次与工单
+
+沿用 M1 的**文件互斥**原则。白名单之外一律不改；跨白名单需要时，先在该波次内提出，由收口波次统一处理。
+
+### Wave 1（三路完全文件互斥并行）
+
+| 工单 | 板块 | 允许改动/新建白名单 | 核心契约与独立验收 |
+| --- | --- | --- | --- |
+| `v11a-router` | ① | `src/orchestration/router.ts`、`tests/router.test.ts` | 纯函数选型：三档 profile、预算/深度包络、失败替换至多一次、`decisionDigest` 确定性、非法输入 fail-closed；零数据库依赖；回归覆盖「同输入同摘要」「超预算不静默降档」「能力缺失报错」 |
+| `v11b-rerun-locks` | ② | `migrations/011_rerun_and_resource_locks.sql`、`src/postgres/migrate.ts`、`src/postgres/rerun.ts`、`tests/rerun-locks.test.ts` | 只追加迁移；`recomputeDownstream` 只重建绑定旧版本的下游且顺序稳定；资源锁幂等获取、租约失效自动释放、并发互斥；隔离 PG 回归全绿 |
+| `v11c-authority-adapters` | ③ | `src/execution/authority-adapters.ts`、`tests/authority-adapters.test.ts` | Git 裸仓与 Webhook 两适配器，复用既有四步状态机；真实撤权拒绝、超时 `unknown` 二次调用只对账、HMAC 与幂等键校验；真实 `git` 与本机回环 HTTP 实测 |
+
+### Wave 2（两路，依赖 Wave 1 接口）
+
+| 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
+| --- | --- | --- | --- |
+| `v11d-orchestration-api` | ①+② | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`tests/orchestration-v11.test.ts` | 编排工作流接入路由选型与重跑/锁；新增 `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、路由决策回读端点；SDK 同步；端到端覆盖「上游重交 → 只重跑受影响下游」 |
+| `v11e-uig-release-track` | ④ | `scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`src/rsi/policy.ts`、`tests/release-uig-track.test.ts` | UIG 独立打包/校验/激活/回滚；`uig` 可变层纳入作用域判定；主发行与 UIG 发行独立摘要、互不回滚；回归覆盖篡改拒绝与双通道回滚 |
+
+### Wave 3（收口、真实证据与上线）
+
+1. 登记全部 v11 测试到 `package.json`；
+2. 跑成 `epoch-002` 轮换锚定（板块 ⑤）并留下回执；
+3. UIG RSI 首轮候选经跨家族盲审晋级，走 UIG 独立发版；
+4. 真实外部权威写入一次端到端实测（含撤权与 unknown 对账）；
+5. 同步 `architecture.md`、`harness.md`、`operations.md`、`roadmap.md`、`history/releases.md`，跑 `build`/`test`/`browser-test`/`docs-check`/`harness-check`，经 `aap-release` 不可变打包上线 **v11**。
+
+## 四、M2 验收门禁（Definition of Done）
+
+1. 路由决策可复现：同输入同 `decisionDigest`，超预算与能力缺失均显式失败。
+2. 上游 `v3 → v4` 后，受影响下游全部新版本重建，未受影响下游版本号不变。
+3. 共享资源并发写入无交叉污染，锁在租约失效后自动可再获取。
+4. 至少一条真实外部写入完成「审批 → 派发 → 回执 → 撤权 → unknown 对账」全链。
+5. UIG 独立发行可打包、校验、激活、回滚，且主发行与 UIG 发行互不牵连。
+6. `epoch-002` 锚定对照落库，`usedEvals`/封存状态自洽。
+7. `docs-check`、`harness-check`、全量回归与隔离 `browser-test` 全绿。
+8. 线上 `GET /api/v1/health` 与 `GET /api/v1/version` 精确返回已校验的 v11 SHA。
+
+## 五、M3（v12）细化大纲
+
+M3 是目标中态总验收（Mid-State GA），在 M2 的双轨与动态协作之上收口：
+
+1. **业务 Task-Agent Harness 子轨上线**：与 Coding Harness 共享盲测/统计/反作弊门禁，但题库、指标与预算独立；两条轨道互不污染作用域。
+2. **低风险可逆任务分级自动放行**：同类任务连续达标后按规则自动交付，规则本身入 TCB 或独立策略表，可审计、可一键收紧；高风险任务仍强制人工。
+3. **全链路统一 Trace 钻取**：目标 → Agent 树 → 模型/Token/缓存成本 → 外部回执 → 产物 SHA 一条链可回读，UIG 提供只读钻取视图。
+4. **多单耦合并发 + 审批休眠恢复 + 停机/回滚在途收敛长期压测**，产出中态总验收回执。
+
+详细拆解在 M2 收口后补充到本文档的 M3 章节，避免与 M2 实现细节互相锁定。

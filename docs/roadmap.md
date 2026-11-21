@@ -1,6 +1,6 @@
 # 历史路线与当前差距
 
-[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [发布验收证据](history/releases.md)
+[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [发布验收证据](history/releases.md)
 
 ## 最初的方向
 
@@ -33,10 +33,10 @@
 
 ## M1–M3 目标中态进度摘要
 
-详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)：
+详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)，M2 的落地设计、文件互斥波次与验收门禁见[M2（v11）详细设计](m2-plan.md)：
 
 - **M1（v10 · 全板块中态骨架）**：外置共享上下文与人工审批（[010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)、[context.ts](../src/postgres/context.ts)、[approvals.ts](../src/postgres/approvals.ts)）、外部副作用四步状态机受理（[external-action.ts](../src/execution/external-action.ts)）、受控 LLM 业务试点（[llm-workflow.ts](../src/local/llm-workflow.ts)）、主 Agent 树状编排与协同 API/SDK（[lead.ts](../src/orchestration/lead.ts)）、`aap-release` v2 独立 `uig` 摘要校验及 UIG 决策聚合/任务树链路与全量测试/文档已完成集成；真实复合树状试点实跑、Track B 第 2 轮自主进化试跑与不可变发版上线按 M1 总验收门禁收口。
-- **M2（v11 · 规划待推进）**：动态组队路由器、上游重交精准触发下游重跑与写序仲裁锁、真实外部权威写接口实测、UIG 独立发版/回滚与 UIG RSI 首轮进化、`Epoch-001 → Epoch-002` 纪元轮换锚定。
-- **M3（v12 · 规划待推进）**：业务 Task-Agent Harness 双子轨并行进化、低风险可逆任务分级自动放行、全链路统一 Trace 钻取视图与目标中态总验收（Mid-State GA）。
+- **M2（v11 · 设计中，Wave 1 已启动）**：已确认外部权威系统取本机 Git 裸仓 + 通用 Webhook、UIG 自迭代以新增 `uig` 可变层承载。三路互斥工单：动态组队路由器（`src/orchestration/router.ts`）、上游精确重跑与共享资源写序仲裁锁（`011_*.sql` + `src/postgres/rerun.ts`）、真实外部权威适配器（`src/execution/authority-adapters.ts`）；随后接入编排 API/SDK 与 UIG 独立发版/RSI 轨道，最后完成 `Epoch-001 → Epoch-002` 纪元轮换锚定。
+- **M3（v12 · 规划待推进）**：业务 Task-Agent Harness 双子轨并行进化、低风险可逆任务分级自动放行、全链路统一 Trace 钻取视图与目标中态总验收（Mid-State GA）。大纲见[M2 详细设计第五节](m2-plan.md#五m3v12细化大纲)。
 
 按可验证的目标推进。可复用同一任务内核、持久化契约及追踪，再为新能力补齐独立验收样本。
