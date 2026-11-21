@@ -86,17 +86,30 @@ function experimentInput(overrides: Partial<CreateExperimentInput> = {}): Create
   };
 }
 
-test('全部九份迁移已登记且 009 幂等应用', { skip }, async () => {
+test('迁移序列连续递增登记且 009 幂等应用', { skip }, async () => {
   const f = await fixture();
   const pool = f.connect();
   try {
     await migrate(pool);
+    const first = await pool.query<{ version: number; sha256: string }>(
+      'SELECT version, sha256 FROM schema_migrations ORDER BY version');
     await migrate(pool);
     const { rows } = await pool.query<{ version: number; sha256: string }>(
       'SELECT version, sha256 FROM schema_migrations ORDER BY version');
-    assert.deepEqual(rows.map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9]);
-    assert.match(rows.at(-1)!.sha256, /^[0-9a-f]{64}$/);
-    // 009 新建的五张表全部可查询，且既有表不受影响。
+    assert.deepEqual(rows, first.rows);
+    const versions = rows.map(row => row.version);
+    assert.ok(versions.length >= 9, `应至少登记 9 份迁移，实际 ${versions.length}`);
+    assert.deepEqual(
+      versions,
+      Array.from({ length: versions.length }, (_, index) => index + 1),
+    );
+    const migration9 = rows.find(row => row.version === 9);
+    assert.ok(migration9, '应包含迁移 9（009_rsi_experiments.sql）');
+    assert.match(migration9.sha256, /^[0-9a-f]{64}$/);
+    for (const row of rows) {
+      assert.match(row.sha256, /^[0-9a-f]{64}$/);
+    }
+    // 009 新建的表全部可查询，且既有表不受影响。
     for (const table of [
       'rsi_experiments', 'rsi_candidates', 'rsi_bench_runs',
       'rsi_baseline_cache', 'rsi_epoch_budgets', 'rsi_stages', 'rsi_reviews',

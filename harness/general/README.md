@@ -23,6 +23,16 @@ node tools/env-snapshot.mjs [targetDir]
 node tools/env-snapshot.mjs [targetDir] --json
 ```
 
+## P1 声明式隔离插件
+
+`plugins/error-summarizer.json` 是纯声明式 JSON 策略配置，由固定白名单解释器直接执行，零代码执行面、零外部依赖，可无损挂载到任意独立仓库，用于抑制工具或测试冗长报错堆栈导致的上下文膨胀与重复失败编辑循环。
+
+- **策略字段**：
+  - `contextTrimMaxChars`（`12000`）：超出上限时确定性截断上下文并追加 `...[truncated]` 标记。
+  - `summarizeToolErrors`（`true`）：提取每条工具报错首行、压缩空白、限制长度并去重。
+  - `repeatEditAlertThreshold`（`3`）：同一文件编辑次数达到阈值时产出重复编辑告警，及时阻断盲目重试。
+- **安全边界**：仅包含解释器白名单声明字段，不引入可执行脚本，也不依赖任何特定仓库的目录结构或环境变量。
+
 ## Memory
 
 `memory/entries.json` 用于沉淀可跨仓复用的经验条目，受以下硬约束：
