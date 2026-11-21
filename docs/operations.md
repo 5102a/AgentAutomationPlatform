@@ -78,6 +78,24 @@ M1（v10）新增外置共享上下文、一等公民人工审批、外部副作
 - **外部副作用受理与只读对账**：[external-action.ts](../src/execution/external-action.ts) 要求先经 `ApprovalGate` 校验，再通过 `PgLedger` 四步状态机执行；一旦超时或返回未知状态（`unknown`），严禁重发第二次外部写请求，只允许调用只读 `reconcile` 查证回执后结算或释放。内置 ACP 权威动作适配器默认以零网络 `dry-run` 沙箱运行，不影响 `src/mv/` 的只读边界。
 - **业务侧 LLM 试点开关与脱敏回流**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`，Worker 仅在显式配置 `AAP_LLM_BRIEF_ENABLED=1`（可选 `AAP_LLM_BRIEF_MODEL`、`AAP_LLM_ARCHIVE_ROOT`）时注册能力。执行强制经本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发，缺失权威 `usage` 或触发预算熔断一律 fail-closed；脱敏 Trace 仅回流至 Dev Archive `dev/` 分舱，严禁触碰 `_restricted/`。详细契约见[工程 Harness v10 章节](harness.md#十v10-中态骨架与协同能力)。
 
+### v11 编排重跑、UIG 独立发版与纪元轮换运维
+
+M2（v11）在既有单发行通道之外新增 UIG 独立发行、编排只读/重跑端点与 `epoch-002` 纪元轮换运维，对应回归测试（[编排 v11 测试](../tests/orchestration-v11.test.ts)、[UIG 独立发行测试](../tests/release-uig-track.test.ts)）已登记在 [package.json](../package.json) 的 `test` 清单末尾。
+
+- **编排只读与重跑端点**：`GET /api/v1/tasks/:id/rerun-plan?fromVersion=<n>` 只读返回受影响下游的确定性计划（`taskId`、`version`、`bindsVersion`、`depth`）；`POST /api/v1/tasks/:id/rerun` 以 `{ "fromVersion": <n> }` 触发精准重跑，返回 `planned` / `rerun` / `skipped` 三段；`GET /api/v1/tasks/:id/routing?projectId=<id>` 回读任务写入共享上下文的 `routing_decision`（`profile`、`rule`、`decisionDigest`、`rootTaskId` 等）。SDK 对应 `getRerunPlan`、`triggerRerun`、`getRoutingDecision`。重跑只重建真正绑定旧版本的下游，未绑定、已交付且未声明依赖的下游不动；中段节点被跳过时更深下游显式标 `upstream-skipped`，不产生幽灵版本（[rerun.ts](../src/postgres/rerun.ts)）。
+- **UIG 独立发版与双通道回滚**：[发行脚本](../scripts/aap-release.mjs)的 UIG 子命令从已构建的 `dist/uig` 打包独立不可变发行，产物落在 `.local/releases/uig/<bundleSha256>/`（含 `uig-release.json` 与逐文件 SHA-256），活动指针为 `.local/releases/uig-active.json`。它与主发行 `active.json` 完全分离：回滚 UIG 不改动后端主发行，回滚主发行也不影响已激活的独立 UIG；指针缺失或校验失败时，启动器回退主发行内置 `dist/uig`；同摘要目录永不覆盖，事件追加到 `.local/releases/uig-history.jsonl`。命令见下方清单，切换指针后需重启服务生效。
+- **`epoch-002` 纪元轮换校验**：新代题库登记、`Incumbent` 与 `Baseline_0` 的配对锚定对照写入 `rsi_epoch_budgets.anchor_comparison` 后，核对三件事：`manifest_sha256` 与仓库外 `manifest.json` 的规范化摘要一致；旧纪元保持原有 `used_evals`（`epoch-001` 为 `2/20`）且未封存，新纪元 `used_evals` 从 `0/20` 起计；`anchor_comparison` 的 `pairedTaskCount`、`pairingComplete`、`telemetryAllValid` 与 `verifiedNetGeneralization` 自洽。配对观测的来源必须如实标注：确定性参考解对照（`deterministic-reference-solution-control`）只度量题库判别力与配对可复现性，不得当成两个提交上 Task-Agent 的实跑结论。
+
+```text
+pythonw.exe scripts/windows.pyw release uig-pack --sha <完整提交SHA>
+pythonw.exe scripts/windows.pyw release uig-verify --bundle <64位bundleSha256>
+pythonw.exe scripts/windows.pyw release uig-activate --bundle <64位bundleSha256>
+pythonw.exe scripts/windows.pyw release uig-status
+pythonw.exe scripts/windows.pyw release uig-rollback
+```
+
+`uig-verify` 省略 `--bundle` 时校验当前活动指针指向的发行；`uig-rollback` 只回切指针到前一已验证的独立 UIG 发行，不动主发行指针。
+
 ## 验证
 
 ```text
@@ -87,7 +105,7 @@ pythonw.exe scripts/windows.pyw docs-check
 pythonw.exe scripts/windows.pyw harness-check
 ```
 
-`test` 与 [package.json 的 test 清单](../package.json)一致（共 25 份回归测试，含 v10 新增的共享上下文与审批、外部副作用受理、受控 LLM 试点及树状编排测试）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+`test` 与 [package.json 的 test 清单](../package.json)一致（共 30 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
 
 `harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线，以及迁移序号和登记一致性。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
@@ -107,7 +125,7 @@ pythonw.exe scripts/windows.pyw start
 pythonw.exe scripts/windows.pyw release status
 ```
 
-回滚使用同样的停机、切换、启动顺序，切换步骤改为 `release rollback`。批准与发行记录加到[验收历史](history/releases.md)。
+回滚使用同样的停机、切换、启动顺序，切换步骤改为 `release rollback`。批准与发行记录加到[验收历史](history/releases.md)。前端产物另有独立通道，见下文「v11 编排重跑、UIG 独立发版与纪元轮换运维」：UIG 的打包、激活与回滚只动 `.local/releases/uig-active.json`，不需要停后端服务，但切换后要重启以让服务重新解析 UI 目录。
 
 ### 发行 v2 与 v1 兼容
 
@@ -117,7 +135,7 @@ pythonw.exe scripts/windows.pyw release status
 - v10 在 v2 清单中追加独立 `uig` 产物元数据（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`），由 `computeUigMetadata` 基于 `dist/uig/` 下全部排序文件与 SHA-256 确定性汇总；`verify` 时若 `dist/uig/` 任意资源被篡改、缺失、多出或与 `uig.fileCount` / `uig.bundleSha256` 不符即拒绝激活；历史 v1 与不含 `uig` 字段的早期 v2 发行（如 v6–v9）跳过该项校验，保持完全向下兼容与可回滚（回归见[发行测试](../tests/release.test.ts)）。
 - v1 清单始终按自己的受控根集合校验。历史 v1 发行在 v2 之后仍可 `verify`、`activate` 与 `rollback`，因此升级到 v2 不要求重打旧版本。
 - 回滚只移动本机活动指针，不改写任何发行目录；已存在的发行永不覆盖。类型声明见[发行类型](../scripts/aap-release.d.mts)。
-- Windows 启动器在激活后注入 `AAP_RELEASE_SHA` 与 `AAP_RELEASE_ROOT`，服务与 Worker 都从同一发行目录解析入口。
+- Windows 启动器在激活后注入 `AAP_RELEASE_SHA` 与 `AAP_RELEASE_ROOT`，服务与 Worker 都从同一发行目录解析入口。v11 起前端入口另有独立来源：存在已校验的活动独立 UIG 发行时，启动器解析 `.local/releases/uig-active.json` 并把该目录作为 UI 来源；指针缺失或校验失败则回退主发行内置 `dist/uig`。两者互不牵连，主发行回滚不会带走已激活的独立 UIG。
 
 ### 发行根与只读加载
 

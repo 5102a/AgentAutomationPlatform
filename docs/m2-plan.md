@@ -58,7 +58,7 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 
 ### 2.4 UIG 独立发版 + 首轮自迭代（板块 ④）
 
-- **独立发版通道**：`aap-release` 增加 UIG 独立打包/校验/激活/回滚子命令（`uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status`），产物落在 `.local/releases/uig/<bundleSha256>/`，指针落在 `.local/releases/uig-active.json`，与主发行 `active.json` 互不牵连；无独立 UIG 指针时自动回退到主发行内置 `dist/uig`。
+- **独立发版通道**：`aap-release` 增加 UIG 独立打包/校验/激活/回滚子命令（`uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status`），产物落在 `.local/releases/uig/<bundleSha256>/`，指针落在 `.local/releases/uig-active.json`，与主发行 `active.json` 互不牵连；无独立 UIG 指针时自动回退到主发行内置 `dist/uig`。激活前强制 `uig-verify`，同摘要目录永不覆盖，事件追加 `.local/releases/uig-history.jsonl`；运维步骤见[操作手册 v11 章节](operations.md#v11-编排重跑uig-独立发版与纪元轮换运维)。
 - **`uig` 可变层与迁移**：新增只追加迁移 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 扩展 `rsi_candidates.scope_layer` 支持 `uig` 与 `business`（兼顾 M3）；`src/rsi/policy.ts` 同步补齐 v8–v11 的 `TCB_IMMUTABLE_PATHS` 并将 `uig → ['apps/uig/src/']`、`business → ['harness/business/']` 纳入作用域判定，`apps/uig` 只依赖 `@aap/sdk` 的红线继续由 `harness-check` 守卫。
 - **首轮自迭代**：扩展 [browser.e2e.ts](../tests/browser.e2e.ts) 建立「待我决定」审批 + 任务树验收的浏览器端到端决策步数/耗时基线；UIG RSI 候选须经 Tier 0（`vite build` + `check-harness`）+ 浏览器基线实测 + 跨家族盲审通过后晋级，并走 UIG 独立通道发版验证。
 
@@ -98,13 +98,26 @@ Wave 1 交付后，Wave 2 只需按以下接口对接，不再改 Wave 1 的模�
 | `v11d-orchestration-api` | ①+② | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`tests/orchestration-v11.test.ts` | 编排工作流接入路由选型与重跑/锁，统一写入 `rootTaskId` 与 `decisionDigest` 关联键；新增 `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、`GET /api/v1/tasks/:id/routing`；SDK 同步；端到端覆盖「上游重交 → 只重跑受影响下游」 |
 | `v11e-uig-release-track` | ④ | `scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`scripts/windows.pyw`、`tests/release-uig-track.test.ts`、`tests/browser.e2e.ts` | UIG 独立打包/校验/激活/回滚（`.local/releases/uig/` + `uig-active.json`）；主发行与 UIG 发行双通道独立回滚；扩展 `browser.e2e.ts` 建立「待我决定」+ 任务树决策效率基线 |
 
+**Wave 2 交付（`5ecd2af`）**，实际落点与契约：
+
+- [lead.ts](../src/orchestration/lead.ts)：`decompose` 阶段调用 `routePlan` 并把 `routing_decision`（含 `rootTaskId`、`planKey`、`decisionDigest`）写入共享上下文，验收前复核该记录与当前路由摘要一致，不一致直接判失败。端到端覆盖「上游重交 → 只重跑受影响下游」。
+- [http.ts](../src/server/http.ts) 与 [SDK](../packages/sdk/src/index.ts)：新增 `GET /api/v1/tasks/:id/rerun-plan?fromVersion=`、`POST /api/v1/tasks/:id/rerun`（body `{ fromVersion }`）、`GET /api/v1/tasks/:id/routing?projectId=`，SDK 对应 `getRerunPlan` / `triggerRerun` / `getRoutingDecision`；未记录路由决策时 `routing` 返回 `ContextMissing`，不编造空视图。
+- [aap-release.mjs](../scripts/aap-release.mjs) 与 [windows.pyw](../scripts/windows.pyw)：`uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status` 五个子命令；发行目录 `.local/releases/uig/<bundleSha256>/`（`uig-release.json` + 逐文件 SHA-256），指针 `.local/releases/uig-active.json`，事件追加 `.local/releases/uig-history.jsonl`；同摘要目录永不覆盖，激活前强制 `uig-verify`；启动器解析活动 UIG 指针并为 API 注入 UI 目录，指针缺失或校验失败回退主发行内置 `dist/uig`，主发行回滚不影响已激活的独立 UIG。
+- [browser.e2e.ts](../tests/browser.e2e.ts)：新增 `uigBaseline` 产出（`approvalClicks`、`approvalDecisionMs`、`reviewClicks`、`reviewDecisionMs`、`totalDecisionClicks`、`totalDecisionMs`）并断言 `pageErrors` 为空，作为 UIG RSI 的浏览器决策效率基线。
+
 ### Wave 3（收口、真实证据与上线）
 
-1. 登记全部 v11 测试到 `package.json`；
+1. 登记全部 v11 测试到 `package.json`（现共 30 份回归测试）；
 2. 跑成 `epoch-002` 轮换锚定（板块 ⑤）并留下回执；
 3. UIG RSI 首轮候选经跨家族盲审晋级，走 UIG 独立发版；
 4. 真实外部权威写入一次端到端实测（含撤权与 unknown 对账）；
 5. 同步 `architecture.md`、`harness.md`、`operations.md`、`roadmap.md`、`history/releases.md`，跑 `build`/`test`/`browser-test`/`docs-check`/`harness-check`，经 `aap-release` 不可变打包上线 **v11**。
+
+**Wave 3 已完成的实测证据（截至 2026-11-22）**：
+
+- **UIG RSI Iter 1（板块 ④）**：隔离浏览器实测 `totalDecisionMs` 由 `5112ms` 降至 `1948ms`，改善 **61.9%**；明细 `approvalDecisionMs: 248ms`、`reviewDecisionMs: 1700ms`、`totalDecisionClicks: 3`、`pageErrors: []`。候选已通过跨家族 Mode B 物理盲审（`blocked: false, findings: []`），Critic 仅见 `diffText` 与 `changedFiles`，未见预注册 `manifest` 与分数。
+- **`epoch-002` 纪元轮换（板块 ⑤）**：仓库外 `.local/rsi-bench/epoch-002/` 52 题参数变体题库（Dev 6 / Anchor 10 / Holdout 20 / OOD 16，规范化 `manifestSha256: 8f711003307d…89a8`）健康探针全绿，已登记落库线上 PostgreSQL：`epoch-001` 保持 `usedEvals: 2/20` 且未封存，`epoch-002` 为 `usedEvals: 0/20`；跨代锚定对照写入 `rsi_epoch_budgets.anchor_comparison`（`pairedTaskCount: 52`、`pairingComplete: true`、`telemetryAllValid: true`、`netGainMean: 1`、`verifiedNetGeneralization: true`）。**观测来源如实标注为确定性参考解对照**（`deterministic-reference-solution-control`）：Baseline_0 侧为未修复快照、Incumbent 侧为应用该题登记参考解后的快照，均为真实 sandbox + 宿主机独占回执，每题跑 3 次，全程未调用外部模型。该对照只验证题库判别力与配对落库链路，**不代表两个提交上 Task-Agent 的实际运行表现**。
+- **最终 v11 上线 SHA**：留待收口发布时填入，须与 `GET /api/v1/version` 与 `GET /api/v1/health` 的实际返回值一致。
 
 ## 四、M2 验收门禁（Definition of Done）
 
