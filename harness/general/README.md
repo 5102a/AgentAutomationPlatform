@@ -9,6 +9,20 @@
 - 这里的内容必须能原样复制到任意独立微仓而不泄漏上下文，因此 `checkGeneralHarnessScope` 会拒绝出现平台专属路径前缀的文件。
 - 打包发行时本层随其余产物一起进入不可变目录；回滚只移动活动指针，不改写本层内容。
 
+## 确定性工具
+
+`tools/env-snapshot.mjs` 提供零外部依赖、只读、去凭据的跨仓项目环境快照能力，可在任意独立仓库中直接运行，用于将目录结构、运行时与包脚本摘要预注入到初始上下文，减少重复探索。
+
+- **安全契约**：仅使用 Node.js 内置模块，只输出相对正斜杠路径，忽略 `.git`/`node_modules`/`dist`/`build`/`.local`/`coverage`/`.next`/`.turbo` 等噪声目录，跳过 `.env`、`*.pem`、`*.key`、`*secret*`、`*password*` 等敏感文件，仅从 `package.json` 提取 `name`、`type`、`engines`、`scripts` 键名与依赖计数。
+- **确定性与预算**：按字典序输出，并在超出 `maxOutputChars`（默认 `4000`）时确定性截断目录树并标记 `truncated: true`。
+- **导出 API**：`collectEnvSnapshot(rootDir, options?)` 与 `formatSnapshotMarkdown(snapshot)`。
+- **CLI 示例**：
+
+```text
+node tools/env-snapshot.mjs [targetDir]
+node tools/env-snapshot.mjs [targetDir] --json
+```
+
 ## Memory
 
 `memory/entries.json` 用于沉淀可跨仓复用的经验条目，受以下硬约束：
