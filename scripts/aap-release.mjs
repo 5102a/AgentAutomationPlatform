@@ -105,6 +105,26 @@ async function runGit(root, cwd, args) {
   return stdout.trim();
 }
 
+// 来源必须能证明自己对应某个提交，而不是工作区里的临时改动。
+// 先看检出根目录的 .git（git worktree 里它是文件），再用 rev-parse 覆盖子目录来源。
+async function insideGitWorkTree(root, checkout) {
+  if (await exists(join(checkout, '.git'))) return true;
+  try {
+    return (await runGit(root, checkout, ['rev-parse', '--is-inside-work-tree'])) === 'true';
+  } catch (error) {
+    // 不在仓库内是正常分支；缺 AAP_RSI_GIT、启动器不可用这类失败必须暴露，
+    // 否则无法证明来源的工作区会被静默当作合法发行打包。
+    if (/^fatal: (not a git repository|this operation must be run in a work tree)/im
+      .test(String(error?.stderr ?? ''))) return false;
+    throw new Error(`UIG 发行源 Git 探测失败：${String(error?.stderr ?? '').trim() || error?.message}`);
+  }
+}
+
+async function assertCleanCheckout(root, checkout) {
+  const dirty = await runGit(root, checkout, ['status', '--porcelain', '--untracked-files=all']);
+  if (dirty) throw new Error('UIG 发行源检出不是干净状态。');
+}
+
 // 共享已安装依赖来自当前受控根，其锁的依赖内容必须与发行锁相同。
 // 发行清单依旧按原始字节和 SHA-256 校验每个文件；这里读取两份锁文本时
 // 把 CRLF 规范为 LF，只消除 Git 行尾差异，其它内容差异仍然拒绝。
@@ -618,9 +638,23 @@ export async function packUigRelease({ root = ROOT, source = root, sha } = {}) {
     throw new Error('UIG 发行来源 SHA 必须是 40 位小写 Git SHA。');
   }
   const checkout = resolve(source);
-  const uigSource = join(checkout, 'dist', 'uig');
-  const sourceInfo = await lstat(uigSource).catch(() => null);
+  const sourceInfo = await lstat(checkout).catch(() => null);
   if (!sourceInfo || !sourceInfo.isDirectory() || sourceInfo.isSymbolicLink()) {
+    throw new Error('UIG 发行源不是可打包的目录。');
+  }
+  // 与主发行同一证据标准：声明了 SHA 就必须是检出 HEAD 本身；
+  // 省略 SHA 时，只要来源在 Git 工作区内就同样拒绝未提交改动，避免把脏工作区伪装成发行。
+  const anchored = await insideGitWorkTree(root, checkout);
+  if (sha !== undefined) {
+    if (!anchored) throw new Error('UIG 发行来源不是 Git 工作区，无法锚定 SHA。');
+    const head = await runGit(root, checkout, ['rev-parse', 'HEAD'])
+      .catch(() => { throw new Error('UIG 发行来源没有可锚定的提交（HEAD）。'); });
+    if (head !== sha) throw new Error(`UIG 发行 SHA 与源检出 HEAD 不符（${head}）。`);
+  }
+  if (anchored) await assertCleanCheckout(root, checkout);
+  const uigSource = join(checkout, 'dist', 'uig');
+  const uigInfo = await lstat(uigSource).catch(() => null);
+  if (!uigInfo || !uigInfo.isDirectory() || uigInfo.isSymbolicLink()) {
     throw new Error('缺少已构建的独立 UIG 产物目录：dist/uig');
   }
   await assertPlainTree(uigSource);
@@ -835,7 +869,16 @@ export async function uigReleaseStatus({ root = ROOT } = {}) {
     releases.push({ bundleSha256: entry.name, verified });
   }
   releases.sort((a, b) => a.bundleSha256.localeCompare(b.bundleSha256));
-  return { active, previous: active?.previousBundleSha256 ?? null, releases };
+  // sourceSha 为 null 表示旧版本或未指定 --sha 打包，来源未锚定；
+  // 已有字段保持不变，只追加显式提示，避免静默把无来源发行当作可追溯版本。
+  const sourceAnchored = active?.sourceSha !== null && active?.sourceSha !== undefined;
+  return {
+    active,
+    previous: active?.previousBundleSha256 ?? null,
+    sourceAnchored,
+    sourceNotice: sourceAnchored ? null : '来源未锚定',
+    releases,
+  };
 }
 
 function usage() {
@@ -846,11 +889,11 @@ function usage() {
     '  activate --sha <SHA>   校验后切换活动发行',
     '  rollback               回滚到前一已验证发行',
     '  status                 显示活动版本、前一版本和发行列表',
-    '  uig-pack [--sha <40位SHA>] [--source <检出>]  独立打包 dist/uig 不可变发行',
-    '  uig-verify [--bundle <64位SHA>]               校验独立 UIG 发行',
+    '  uig-pack [--sha <40位SHA>] [--source <检出>] [--root <根>]  独立打包 dist/uig 不可变发行',
+    '  uig-verify [--bundle <64位SHA>] [--root <根>]               校验独立 UIG 发行',
     '  uig-activate --bundle <64位SHA>               校验后激活独立 UIG 指针',
     '  uig-rollback                                  回滚独立 UIG 指针（不影响主发行）',
-    '  uig-status                                    显示独立 UIG 活动版本与发行列表',
+    '  uig-status [--root <根>]                      显示独立 UIG 活动版本与发行列表',
   ].join('\n');
 }
 
@@ -862,6 +905,9 @@ async function main() {
   };
   const sha = flag('--sha');
   const bundle = flag('--bundle');
+  // --root 只改变受控目录位置，越界拒绝仍由各库函数负责。
+  const rootFlag = flag('--root');
+  const rootOptions = rootFlag === undefined ? {} : { root: resolve(rootFlag) };
   if (command === 'pack') {
     const source = flag('--source');
     const manifest = await packRelease({ sha, ...(source ? { source } : {}) });
@@ -880,20 +926,22 @@ async function main() {
     console.log(JSON.stringify(await releaseStatus(), null, 2));
   } else if (command === 'uig-pack') {
     const source = flag('--source');
-    const manifest = await packUigRelease({ ...(sha ? { sha } : {}), ...(source ? { source } : {}) });
+    const manifest = await packUigRelease({
+      ...rootOptions, ...(sha ? { sha } : {}), ...(source ? { source } : {}),
+    });
     console.log(JSON.stringify({ packedUig: manifest.bundleSha256, files: manifest.fileCount }));
   } else if (command === 'uig-verify') {
-    const target = bundle ?? (await readActiveUig())?.bundleSha256;
+    const target = bundle ?? (await readActiveUig(rootOptions))?.bundleSha256;
     if (!target) throw new Error('没有活动独立 UIG 发行，请提供 --bundle。');
-    const result = await verifyUigRelease({ bundleSha256: target });
+    const result = await verifyUigRelease({ ...rootOptions, bundleSha256: target });
     console.log(JSON.stringify({ verifiedUig: result.manifest.bundleSha256, files: result.files.size }));
   } else if (command === 'uig-activate') {
     if (!bundle) throw new Error('uig-activate 需要 --bundle。');
-    console.log(JSON.stringify(await activateUigRelease({ bundleSha256: bundle })));
+    console.log(JSON.stringify(await activateUigRelease({ ...rootOptions, bundleSha256: bundle })));
   } else if (command === 'uig-rollback') {
-    console.log(JSON.stringify(await rollbackUigRelease()));
+    console.log(JSON.stringify(await rollbackUigRelease(rootOptions)));
   } else if (command === 'uig-status') {
-    console.log(JSON.stringify(await uigReleaseStatus(), null, 2));
+    console.log(JSON.stringify(await uigReleaseStatus(rootOptions), null, 2));
   } else {
     console.log(usage());
     if (command && command !== 'help' && command !== '--help') process.exitCode = 1;

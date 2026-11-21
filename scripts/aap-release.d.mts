@@ -89,5 +89,9 @@ export function rollbackUigRelease(options?: { root?: string }): Promise<UigRele
 export function uigReleaseStatus(options?: { root?: string }): Promise<{
   active: UigReleasePointer | null;
   previous: string | null;
+  // 活动指针没有 sourceSha 时为 false，表示来源未锚定到具体提交；
+  // 此时 sourceNotice 给出可直接展示的提示文本，历史字段保持不变。
+  sourceAnchored: boolean;
+  sourceNotice: string | null;
   releases: Array<{ bundleSha256: string; verified: boolean }>;
 }>;

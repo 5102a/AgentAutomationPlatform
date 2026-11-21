@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import {
   activateRelease,
@@ -29,7 +32,73 @@ const skipPg = !dbUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL d
 const sha = (c: string) => c.repeat(40);
 const digest = (text: string) => createHash('sha256').update(text).digest('hex');
 
-async function makeWorkspaceWithUig(
+// 锚定用例与发行脚本用同一套证据标准：来源必须是真实提交且工作区干净。
+// 脚本要求 AAP_RSI_GIT（Windows 另需 AAP_RSI_PYTHONW）为绝对路径，缺失时跳过，
+// 不让用例在没有 Git 的环境里给出"通过"的假结论。
+const gitBin = process.env.AAP_RSI_GIT ?? '';
+const pythonwBin = process.env.AAP_RSI_PYTHONW ?? '';
+const gitToolsReady = isAbsolute(gitBin) && existsSync(gitBin) &&
+  (process.platform !== 'win32' || (isAbsolute(pythonwBin) && existsSync(pythonwBin)));
+const skipGit = gitToolsReady
+  ? false
+  : 'Set AAP_RSI_GIT（Windows 另需 AAP_RSI_PYTHONW）to absolute executables';
+
+const LAUNCHER = fileURLToPath(new URL('../scripts/windows.pyw', import.meta.url));
+
+function runGitTool(args: string[], cwd: string): Promise<string> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    execFile(gitBin, args, {
+      cwd,
+      // 与脚本一致：外部 GIT_ 环境不得改变测试仓库的行为。
+      env: {
+        ...Object.fromEntries(Object.entries(process.env).filter(([key]) => !/^GIT_/i.test(key))),
+        GIT_TERMINAL_PROMPT: '0',
+      },
+      timeout: 60_000,
+      windowsHide: true,
+      shell: false,
+      encoding: 'utf8',
+    }, (error, stdout) => {
+      if (error) rejectPromise(error);
+      else resolvePromise(stdout);
+    });
+  });
+}
+
+// runGit 只借受控根里的启动器隐藏控制台，从仓库原样复制一份，
+// 使临时发行根具备与线上相同的可信启动器；来源检出仍是独立临时仓库。
+async function seedLauncher(root: string): Promise<void> {
+  if (process.platform !== 'win32') return;
+  const target = join(root, 'scripts', 'windows.pyw');
+  await mkdir(dirname(target), { recursive: true });
+  await writeFile(target, await readFile(LAUNCHER));
+}
+
+// 干净临时 Git 仓库：提交后的 HEAD 即合法来源 SHA，工作区无未提交改动。
+async function makeGitSource(
+  root: string,
+  subdir: string,
+  uigFiles: Record<string, string>,
+): Promise<{ dir: string; head: string }> {
+  const dir = join(root, subdir);
+  await mkdir(dir, { recursive: true });
+  for (const [rel, body] of Object.entries(uigFiles)) {
+    const full = join(dir, ...rel.split('/'));
+    await mkdir(dirname(full), { recursive: true });
+    await writeFile(full, body, 'utf8');
+  }
+  await runGitTool(['init', '-q'], dir);
+  await runGitTool(['add', '--', '.'], dir);
+  await runGitTool([
+    '-c', 'user.email=aap-test@example.invalid',
+    '-c', 'user.name=AAP UIG Test',
+    '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'uig fixture',
+  ], dir);
+  return { dir, head: (await runGitTool(['rev-parse', 'HEAD'], dir)).trim() };
+}
+
+async function makePlainSource(
   root: string,
   subdir: string,
   uigFiles: Record<string, string>,
@@ -41,6 +110,12 @@ async function makeWorkspaceWithUig(
     await writeFile(full, body, 'utf8');
   }
   return dir;
+}
+
+// 独立 UIG 发行目录数量：被拒绝的打包不得留下任何已落盘发行。
+async function countUigReleases(root: string): Promise<number> {
+  const entries = await readdir(uigReleasesRoot(root), { withFileTypes: true }).catch(() => []);
+  return entries.filter(entry => entry.isDirectory() && !entry.name.startsWith('.')).length;
 }
 
 async function seedMainRelease(root: string, shaValue: string): Promise<void> {
@@ -98,33 +173,36 @@ async function seedMainRelease(root: string, shaValue: string): Promise<void> {
   await writeFile(join(folder, 'release.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
 }
 
-test('UIG 独立发行通道：打包、校验、激活、篡改拦截与双通道独立回滚', async () => {
+test('UIG 独立发行通道：打包、校验、激活、篡改拦截与双通道独立回滚', { skip: skipGit }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'aap-uig-track-'));
   try {
+    await seedLauncher(root);
     // 准备主发行两版与独立 UIG 两版。
     await seedMainRelease(root, sha('a'));
     await seedMainRelease(root, sha('b'));
     await activateRelease({ root, sha: sha('a') });
     await activateRelease({ root, sha: sha('b') });
 
-    const srcV1 = await makeWorkspaceWithUig(root, 'src-v1', {
+    const v1 = await makeGitSource(root, 'src-v1', {
       'dist/uig/index.html': '<!doctype html><title>UIG v1</title>\n',
       'dist/uig/assets/app.js': 'console.log("v1");\n',
     });
-    const srcV2 = await makeWorkspaceWithUig(root, 'src-v2', {
+    const v2 = await makeGitSource(root, 'src-v2', {
       'dist/uig/index.html': '<!doctype html><title>UIG v2</title>\n',
       'dist/uig/assets/app.js': 'console.log("v2");\n',
       'dist/uig/assets/app.css': '.inbox { gap: 8px; }\n',
     });
 
-    const uig1 = await packUigRelease({ root, source: srcV1, sha: sha('a') });
-    const uig2 = await packUigRelease({ root, source: srcV2, sha: sha('b') });
+    const uig1 = await packUigRelease({ root, source: v1.dir, sha: v1.head });
+    const uig2 = await packUigRelease({ root, source: v2.dir, sha: v2.head });
     assert.notEqual(uig1.bundleSha256, uig2.bundleSha256);
     assert.equal(uig1.fileCount, 2);
     assert.equal(uig2.fileCount, 3);
+    // 打包结果记录来源提交，激活后状态可追溯。
+    assert.equal(uig1.sourceSha, v1.head);
 
     // 不可变性：重复打包同一产物拒绝覆盖。
-    await assert.rejects(packUigRelease({ root, source: srcV1, sha: sha('a') }), /已存在/);
+    await assert.rejects(packUigRelease({ root, source: v1.dir, sha: v1.head }), /已存在/);
 
     const verified2 = await verifyUigRelease({ root, bundleSha256: uig2.bundleSha256 });
     assert.equal(verified2.manifest.bundleSha256, uig2.bundleSha256);
@@ -150,6 +228,10 @@ test('UIG 独立发行通道：打包、校验、激活、篡改拦截与双通�
     assert.equal(status.active?.bundleSha256, uig1.bundleSha256);
     assert.equal(status.releases.length, 2);
     assert.ok(status.releases.every(item => item.verified));
+    // 带 --sha 打包并激活的发行来源已锚定，状态不再给出未锚定提示。
+    assert.equal(status.active?.sourceSha, v1.head);
+    assert.equal(status.sourceAnchored, true);
+    assert.equal(status.sourceNotice, null);
 
     // 篡改 UIG 资源或注入清单外文件均被 verifyUigRelease 与 activateUigRelease 拒绝。
     const jsPath = join(uigReleasesRoot(root), uig2.bundleSha256, 'dist', 'uig', 'assets', 'app.js');
@@ -207,6 +289,89 @@ test('uig 可变层纳入反作弊与 Mode B 盲审门禁：允许 apps/uig/src/
   });
   assert.equal(blocked.passed, false);
   assert.ok(blocked.deterministic.violations.some(v => v.code === 'TCB_OR_SCOPE_VIOLATION'));
+});
+
+test('packUigRelease 拒绝与 HEAD 不符的来源 SHA（脏改动不得伪装成合法提交）', { skip: skipGit }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-uig-anchor-'));
+  try {
+    await seedLauncher(root);
+    const source = await makePlainSource(root, 'src-plain', {
+      'dist/uig/index.html': '<!doctype html><title>UIG plain</title>\n',
+    });
+    const v1 = await makeGitSource(root, 'src-v1', {
+      'dist/uig/index.html': '<!doctype html><title>UIG v1</title>\n',
+    });
+    const v2 = await makeGitSource(root, 'src-v2', {
+      'dist/uig/index.html': '<!doctype html><title>UIG v2</title>\n',
+    });
+    const other = (await runGitTool(['rev-parse', 'HEAD'], v2.dir)).trim();
+    assert.notEqual(other, v1.head);
+
+    // 1. 合法格式但不是源检出 HEAD 的 SHA 一律拒绝，且不产生任何发行目录。
+    await assert.rejects(
+      packUigRelease({ root, source: v1.dir, sha: other }),
+      /HEAD 不符/,
+    );
+    assert.equal(await countUigReleases(root), 0);
+    // 尚未提交的 40 位伪 SHA 同样无法通过：它必然不等于 HEAD。
+    await assert.rejects(packUigRelease({ root, source: v1.dir, sha: sha('f') }), /HEAD 不符/);
+
+    // 2. 非 Git 工作区无法证明来源，带 --sha 直接拒绝，不允许按裸目录打包。
+    await assert.rejects(packUigRelease({ root, source: source, sha: v1.head }), /不是 Git 工作区/);
+    // 省略 --sha 的非 Git 目录仍然允许（兼容历史手工打包），但状态明示来源未锚定。
+    const plain = await packUigRelease({ root, source });
+    assert.equal(plain.sourceSha, null);
+    const activated = await activateUigRelease({ root, bundleSha256: plain.bundleSha256 });
+    assert.equal(activated.sourceSha, null);
+    const status = await uigReleaseStatus({ root });
+    assert.equal(status.sourceAnchored, false);
+    assert.equal(status.sourceNotice, '来源未锚定');
+    // 向后兼容：原有字段形状不变。
+    assert.equal(status.previous, null);
+    assert.equal(status.releases.length, 1);
+    assert.deepEqual(status.releases[0], { bundleSha256: plain.bundleSha256, verified: true });
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+test('packUigRelease 拒绝脏工作区：未提交改动或未跟踪文件即使 HEAD 一致也不打包', { skip: skipGit }, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-uig-dirty-'));
+  try {
+    await seedLauncher(root);
+    const source = await makeGitSource(root, 'src-dirty', {
+      'dist/uig/index.html': '<!doctype html><title>UIG v1</title>\n',
+      'dist/uig/assets/app.js': 'console.log("v1");\n',
+    });
+
+    // 1. 已跟踪文件被改写：HEAD 未变，但内容不再等于提交。
+    await writeFile(join(source.dir, 'dist', 'uig', 'index.html'),
+      '<!doctype html><title>UIG dirty</title>\n', 'utf8');
+    await assert.rejects(
+      packUigRelease({ root, source: source.dir, sha: source.head }),
+      /不是干净状态/,
+    );
+    // 省略 --sha 的同一份脏源头同样拒绝：不能把改动当成未锚定发行绕过。
+    await assert.rejects(packUigRelease({ root, source: source.dir }), /不是干净状态/);
+    assert.equal(await countUigReleases(root), 0);
+
+    // 2. 恢复改动后仅剩未跟踪文件，也必须拒绝（--untracked-files=all）。
+    await runGitTool(['checkout', '--', '.'], source.dir);
+    assert.equal((await runGitTool(['status', '--porcelain'], source.dir)).trim(), '');
+    await writeFile(join(source.dir, 'dist', 'uig', 'assets', 'extra.js'), 'export {};\n', 'utf8');
+    await assert.rejects(
+      packUigRelease({ root, source: source.dir, sha: source.head }),
+      /不是干净状态/,
+    );
+
+    // 3. 清理未跟踪文件后同一提交可以正常打包，证明拒绝来自脏状态而非其它前置。
+    await rm(join(source.dir, 'dist', 'uig', 'assets', 'extra.js'));
+    const packed = await packUigRelease({ root, source: source.dir, sha: source.head });
+    assert.equal(packed.sourceSha, source.head);
+    assert.equal(packed.fileCount, 2);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
 });
 
 test('012 迁移允许在真实 PostgreSQL 中登记 scope_layer=uig 与 business 候选', { skip: skipPg }, async () => {
