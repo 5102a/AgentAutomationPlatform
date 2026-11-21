@@ -164,6 +164,8 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/postgres/approvals.ts',
   'src/postgres/context.ts',
   'src/postgres/rerun.ts',
+  'src/postgres/auto-policy.ts',
+  'src/orchestration/code-workflow.ts',
   'src/execution/external-action.ts',
   'src/execution/authority-adapters.ts',
   'migrations/',

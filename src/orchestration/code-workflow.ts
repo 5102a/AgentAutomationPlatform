@@ -1,7 +1,10 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { link, mkdir, mkdtemp, open, readFile, realpath, rm, rmdir, stat, unlink } from 'node:fs/promises';
-import { dirname, join, resolve } from 'node:path';
+import { accessSync, constants, statSync } from 'node:fs';
+import { link, mkdir, mkdtemp, open, readFile, realpath, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
@@ -9,6 +12,7 @@ import type { Capability, Claim, JsonObject } from '@aap/core';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import type { PgSharedContext } from '../postgres/context.ts';
 import type { Workflow } from '../postgres/tasks.ts';
+import { safeSystemEnv } from '../rsi/bench-sandbox.ts';
 import { DEEPSEEK_MODEL, SUPPORTED_HARNESSES, assertHarness, harnessCommand, type HarnessId } from '../rsi/executor.ts';
 import { TCB_IMMUTABLE_PATHS, isTcbProtected } from '../rsi/policy.ts';
 
@@ -31,6 +35,9 @@ export const MAX_PROMPT_CHARS = 8000;
 export const MAX_ALLOWED_PATHS = 50;
 export const MAX_CHANGED_FILES = 2000;
 export const MAX_REVIEW_DIFF_CHARS = 400_000;
+// 评审任务整份经临时文件交付，篇幅上限只受内存与模型上下文约束，不再受 Windows
+// argv 32KB 限制。
+export const MAX_REVIEW_PROMPT_CHARS = 1_500_000;
 export const MAX_REVIEW_FINDINGS = 200;
 export const MAX_CHECKLIST_ITEMS = 20;
 
@@ -321,10 +328,28 @@ function assertAllowedChangeSet(changedFiles: readonly string[], allowedPaths: r
 }
 
 // ---------------------------------------------------------------------------
-// Git 执行层：全部走 execFile + 参数数组，保留标准系统 env，剔除 GIT_* 污染。
+// 受控子进程执行层。
+//
+// 三条硬约束：
+// 1. Windows 上一律经本地启动器的 exec-argv 隐藏入口启动（Python 持有超时与
+//    CREATE_NO_WINDOW），POSIX 直接 execFile；任何情况下都设 windowsHide。
+// 2. 程序一律是校验过存在的绝对路径；找不到就 fail-closed，绝不传裸名。
+// 3. 编码与评审子进程的环境只保留操作系统运行必需变量与显式白名单凭据，
+//    数据库口令、平台密钥与 T3/Postgres/Git 变量一律不得进入。
 // ---------------------------------------------------------------------------
 
 const exec = promisify(execFile);
+const WINDOWS_LAUNCHER = fileURLToPath(new URL('../../scripts/windows.pyw', import.meta.url));
+// 受控 env 只透传显式配置的 ANTHROPIC_* 凭据，其余一律不继承。
+const HARNESS_ENV_ALLOWLIST = [
+  'ANTHROPIC_BASE_URL', 'ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'ANTHROPIC_MODEL',
+] as const;
+const HARNESS_ENV_PATTERN = /^ANTHROPIC_[A-Z0-9_]+$/;
+const SAFE_EXTRA_ENV = [
+  'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
+] as const;
+// 敏感变量：任何继承 process.env 的信任边界内命令都必须剔除。
+const SENSITIVE_ENV = /^(AAP_|PG|DATABASE_URL|T3CODE_|GIT_|NODE_OPTIONS)/i;
 
 export interface GitRunOptions {
   readonly gitBinary?: string;
@@ -332,26 +357,239 @@ export interface GitRunOptions {
   readonly signal?: AbortSignal;
 }
 
-// Windows 上原生命令要求绝对程序路径。优先取显式注入，其次环境变量，再
-// 次标准安装位置，最后才回退到 PATH（仅作为最后的便利分支）。
-export function defaultGitBinary(env: Readonly<Record<string, string | undefined>> = process.env): string {
-  for (const name of ['AAP_CODE_GIT', 'AAP_RSI_GIT'] as const) {
-    const candidate = env[name];
-    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate.trim();
-  }
-  return 'git';
+export interface SanitizedEnvBase {
+  readonly [name: string]: string | undefined;
 }
 
-// 继承标准系统 env（PATH、PATHEXT、ComSpec、System32 等），但剔除 GIT_*：否则
-// 外部环境里的 GIT_DIR / GIT_WORK_TREE 会把命令指向别处。禁止交互式凭据提示。
-function gitEnvironment(): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = {};
-  for (const [key, value] of Object.entries(process.env)) {
-    if (key.toUpperCase().startsWith('GIT_')) continue;
+export function isExecutableFile(path: string): boolean {
+  if (typeof path !== 'string' || path === '') return false;
+  try {
+    if (!statSync(path).isFile()) return false;
+  } catch {
+    return false;
+  }
+  if (process.platform === 'win32') return true;
+  try {
+    accessSync(path, constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function environmentPath(env: SanitizedEnvBase): string[] {
+  const raw = env.PATH ?? env.Path ?? env.path ?? '';
+  return String(raw)
+    .split(delimiter)
+    .map(entry => entry.trim())
+    .filter(entry => entry !== '');
+}
+
+// 本地受控命令（git、构建与检查工具）继承系统环境，但剔除凭据类变量：GIT_*
+// 会把命令指向别处或触发交互式凭据，AAP_/PG/DATABASE_URL/T3CODE_ 是平台密钥。
+export function toolingEnvironment(base: SanitizedEnvBase = process.env): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(base)) {
+    if (value === undefined) continue;
+    if (SENSITIVE_ENV.test(key)) continue;
     env[key] = value;
   }
   env.GIT_TERMINAL_PROMPT = '0';
   return env;
+}
+
+// 编码与评审子进程的环境：只保留操作系统运行必需变量（safeSystemEnv 白名单），
+// 再按 ANTHROPIC_* 白名单透传显式凭据。数据库密码与平台密钥绝不进入 agent。
+export function buildSanitizedHarnessEnv(
+  base: SanitizedEnvBase = process.env,
+  extra: Readonly<Record<string, string | undefined>> = {},
+): Record<string, string> {
+  const env = safeSystemEnv(base);
+  for (const name of SAFE_EXTRA_ENV) {
+    const value = base[name];
+    if (typeof value === 'string' && value !== '') env[name] = value;
+  }
+  for (const name of HARNESS_ENV_ALLOWLIST) {
+    const value = base[name];
+    if (typeof value === 'string' && value !== '') env[name] = value;
+  }
+  for (const [name, value] of Object.entries(extra)) {
+    if (!HARNESS_ENV_PATTERN.test(name)) {
+      throw new Error(`注入的 harness 环境变量 ${name} 不在 ANTHROPIC_* 白名单内，拒绝透传。`);
+    }
+    if (typeof value !== 'string' || value === '') {
+      throw new Error(`注入的 harness 环境变量 ${name} 必须是非空字符串。`);
+    }
+    env[name] = value;
+  }
+  return env;
+}
+
+// 校验 .cmd/.bat 垫片只能作为转发器：解析出它指向的真实 .exe，绝不让 cmd.exe
+// 解释任何参数（否则 prompt 里的 shell 元字符会被当成命令）。
+const SHIM_TARGET = /["'](?:%~dp0|%dp0%)\\+(?:\.\.\\)*([^"'\r\n]+?\.(?:exe|com))["']/i;
+
+async function resolveShimTarget(shim: string): Promise<string> {
+  const text = await readFile(shim, 'utf8').catch(() => '');
+  const match = SHIM_TARGET.exec(text);
+  const name = shim.split(/[\\/]/).pop() ?? shim;
+  if (!match) {
+    throw new Error(`无法解析 .cmd 启动器 ${name} 的真实可执行文件；请用 AAP_CODE_HARNESS_BIN 指定绝对 .exe 路径。`);
+  }
+  const target = resolve(dirname(shim), match[1].replace(/\\/g, sep));
+  if (!isExecutableFile(target)) {
+    throw new Error(`启动器 ${name} 指向的可执行文件不存在：${truncate(target, 200)}`);
+  }
+  return target;
+}
+
+export interface HarnessExecutableOptions {
+  readonly env?: SanitizedEnvBase;
+  readonly override?: string;
+}
+
+// 解析 harness 的绝对可执行文件。显式覆盖优先，其次在 PATH 中按扩展名顺序查找；
+// 任何一步失败都抛错，绝不回退到裸名让 Node 或 cmd 隐式解析。
+export async function resolveHarnessExecutable(
+  name: string,
+  options: HarnessExecutableOptions = {},
+): Promise<string> {
+  const env = options.env ?? process.env;
+  const override = (options.override ?? env.AAP_CODE_HARNESS_BIN ?? '').trim();
+  if (override !== '') {
+    if (!isAbsolute(override)) {
+      throw new Error(`AAP_CODE_HARNESS_BIN 必须是绝对路径（当前为 ${truncate(override, 200)}）。`);
+    }
+    if (!isExecutableFile(override)) {
+      throw new Error(`AAP_CODE_HARNESS_BIN 指向的可执行文件不存在：${truncate(override, 200)}`);
+    }
+    return override;
+  }
+  if (isAbsolute(name)) {
+    if (!isExecutableFile(name)) throw new Error(`harness 可执行文件不存在：${truncate(name, 200)}`);
+    return name;
+  }
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/.test(name)) {
+    throw new Error(`harness 程序名非法（${truncate(name, 80)}），只允许字母数字与 . _ -。`);
+  }
+  // Windows 上 .exe 优先；.cmd/.bat 垫片只作为转发器解析，bare 名（npm 的 sh 脚本）
+  // 无法被 CreateProcess 直接执行，不参与解析。
+  const candidates = process.platform === 'win32'
+    ? [`${name}.exe`, `${name}.cmd`, `${name}.bat`]
+    : [name];
+  for (const dir of environmentPath(env)) {
+    for (const candidate of candidates) {
+      const full = join(dir, candidate);
+      if (!isExecutableFile(full)) continue;
+      if (/\.(cmd|bat)$/i.test(full)) return resolveShimTarget(full);
+      return full;
+    }
+  }
+  throw new Error(`PATH 中找不到 ${name} 的绝对可执行文件；请用 AAP_CODE_HARNESS_BIN 指定绝对路径。`);
+}
+
+export function assertAbsolutePythonw(pythonw: string): string {
+  if (typeof pythonw !== 'string' || !isAbsolute(pythonw)) {
+    throw new Error('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe');
+  }
+  if (!isExecutableFile(pythonw)) {
+    throw new Error(`AAP_RSI_PYTHONW 指向的文件不存在：${truncate(pythonw, 200)}`);
+  }
+  return pythonw;
+}
+
+// Windows 隐藏启动入口：复用 RSI Runner 的 pythonw + scripts/windows.pyw exec-argv
+// 契约（超时、cwd、绝对程序与参数各自独立，绝不拼 shell 字符串）。
+export function requireHiddenLauncher(
+  env: SanitizedEnvBase = process.env,
+): { readonly pythonw: string; readonly launcher: string } {
+  const pythonw = assertAbsolutePythonw((env.AAP_RSI_PYTHONW ?? '').trim());
+  if (!isExecutableFile(WINDOWS_LAUNCHER)) {
+    throw new Error(`本地启动器不存在：${truncate(WINDOWS_LAUNCHER, 200)}`);
+  }
+  return { pythonw, launcher: WINDOWS_LAUNCHER };
+}
+
+// Git 绝对路径解析：显式注入 > AAP_CODE_GIT > AAP_RSI_GIT > PATH。显式注入或
+// 环境变量不是绝对路径时 fail-closed；PATH 里找不到绝对 git 同样抛错，绝不回退
+// 到裸名 'git'。
+export function defaultGitBinary(env: SanitizedEnvBase = process.env): string {
+  for (const name of ['AAP_CODE_GIT', 'AAP_RSI_GIT'] as const) {
+    const raw = env[name];
+    if (raw === undefined || raw.trim() === '') continue;
+    const candidate = raw.trim();
+    if (!isAbsolute(candidate)) {
+      throw new Error(`${name} 必须是绝对路径（当前为 ${truncate(candidate, 200)}）。`);
+    }
+    if (!isExecutableFile(candidate)) {
+      throw new Error(`${name} 指向的 Git 可执行文件不存在：${truncate(candidate, 200)}`);
+    }
+    return candidate;
+  }
+  const names = process.platform === 'win32' ? ['git.exe', 'git.cmd', 'git.bat'] : ['git'];
+  for (const dir of environmentPath(env)) {
+    for (const name of names) {
+      const full = join(dir, name);
+      if (isExecutableFile(full)) return full;
+    }
+  }
+  throw new Error('找不到绝对 Git 可执行文件；请用 AAP_RSI_GIT 指定绝对路径。');
+}
+
+export interface HiddenRunOptions {
+  readonly program: string;
+  readonly args: readonly string[];
+  readonly cwd: string;
+  readonly env?: Readonly<Record<string, string>>;
+  readonly timeoutMs: number;
+  readonly signal?: AbortSignal;
+  readonly maxBytes?: number;
+  // 失败信息里的命令名；缺省取程序文件名。
+  readonly label?: string;
+  // Windows 隐藏启动器解释器；缺省取 AAP_RSI_PYTHONW（仅供测试注入）。
+  readonly pythonw?: string;
+}
+
+// 唯一的外部命令执行入口：绝对程序 + 参数数组 + 隐藏窗口，失败时只暴露截断后的
+// stderr，绝不把整份 env 带进错误信息。
+export async function runHiddenCommand(options: HiddenRunOptions): Promise<string> {
+  const { program } = options;
+  if (!isAbsolute(program)) throw new Error('要求配置绝对执行路径');
+  if (!isExecutableFile(program)) throw new Error(`子进程可执行文件不存在：${truncate(program, 200)}`);
+  const env = options.env ?? toolingEnvironment();
+  let launcherProgram = program;
+  let launcherArgs = [...options.args];
+  let deadline = options.timeoutMs;
+  if (process.platform === 'win32') {
+    const hidden = options.pythonw !== undefined
+      ? { pythonw: assertAbsolutePythonw(options.pythonw), launcher: WINDOWS_LAUNCHER }
+      : requireHiddenLauncher();
+    if (!isExecutableFile(hidden.launcher)) {
+      throw new Error(`本地启动器不存在：${truncate(hidden.launcher, 200)}`);
+    }
+    launcherProgram = hidden.pythonw;
+    launcherArgs = [hidden.launcher, 'exec-argv', String(options.timeoutMs / 1000), options.cwd, program, ...options.args];
+    // Python 持有真实超时；Node 侧留出启动器收尾的余量。
+    deadline = options.timeoutMs + 15000;
+  }
+  try {
+    const { stdout } = await exec(launcherProgram, launcherArgs, {
+      cwd: options.cwd,
+      env,
+      windowsHide: true,
+      timeout: deadline,
+      maxBuffer: options.maxBytes ?? MAX_COMMAND_BYTES,
+      encoding: 'utf8',
+      ...(options.signal ? { signal: options.signal } : {}),
+    });
+    return stdoutOf(stdout);
+  } catch (error) {
+    if (options.signal?.aborted) throw options.signal.reason;
+    const stderr = (error as { stderr?: unknown }).stderr;
+    const detail = typeof stderr === 'string' && stderr.trim() !== '' ? `：${truncate(stderr)}` : '';
+    const name = options.label ?? program.split(/[\\/]/).pop() ?? program;
+    throw new Error(`${name} 执行失败${detail}`);
+  }
 }
 
 export async function runGit(
@@ -360,25 +598,16 @@ export async function runGit(
   options: GitRunOptions = {},
 ): Promise<string> {
   const binary = options.gitBinary ?? defaultGitBinary();
-  try {
-    const { stdout } = await exec(binary, ['-c', 'commit.gpgsign=false', ...args], {
-      cwd: repoRoot,
-      env: gitEnvironment(),
-      windowsHide: true,
-      timeout: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
-      maxBuffer: MAX_COMMAND_BYTES,
-      encoding: 'utf8',
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    return stdoutOf(stdout).trim();
-  } catch (error) {
-    if (options.signal?.aborted) throw options.signal.reason;
-    const stderr = (error as { stderr?: unknown }).stderr;
-    const detail = typeof stderr === 'string' && stderr.trim() !== ''
-      ? `：${truncate(stderr)}`
-      : '';
-    throw new Error(`Git 命令 ${args[0] ?? ''} 执行失败${detail}`);
-  }
+  const output = await runHiddenCommand({
+    program: binary,
+    args: ['-c', 'commit.gpgsign=false', ...args],
+    cwd: repoRoot,
+    env: toolingEnvironment(),
+    timeoutMs: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
+    label: `Git 命令 ${args[0] ?? ''}`,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+  return output.trim();
 }
 
 // 仓库根必须是同一条真实路径，绝不接受符号链接或工作树指向别处。
@@ -601,10 +830,13 @@ export function acceptsCodeReviewInput(input: unknown): boolean {
 // ---------------------------------------------------------------------------
 
 // 生产默认编码执行器：在隔离 worktree 内以固定 argv 启动本地 harness，工作目录
-// 就是隔离工作树；prompt 始终是单个 argv 元素。
+// 就是隔离工作树；prompt 始终是单个 argv 元素。harness 程序解析为绝对路径，
+// 环境只带系统必需变量与 ANTHROPIC_* 白名单凭据。
 export function createHarnessCodeExecutor(options: {
   readonly gitBinary?: string;
   readonly commandTimeoutMs?: number;
+  readonly harnessBinary?: string;
+  readonly env?: SanitizedEnvBase;
 } = {}): CodeWorkflowExecutor {
   return async request => {
     request.signal.throwIfAborted();
@@ -618,9 +850,19 @@ export function createHarnessCodeExecutor(options: {
     );
     const [program, ...args] = argv;
     if (!program) throw new Error('本地 harness argv 为空。');
-    await runCommand(program, args, request.worktreePath, {
+    const base = options.env ?? process.env;
+    const executable = await resolveHarnessExecutable(program, {
+      env: base,
+      ...(options.harnessBinary ? { override: options.harnessBinary } : {}),
+    });
+    await runHiddenCommand({
+      program: executable,
+      args,
+      cwd: request.worktreePath,
+      env: buildSanitizedHarnessEnv(base),
       timeoutMs: request.timeoutMs,
       signal: request.signal,
+      label: program,
     });
   };
 }
@@ -631,23 +873,14 @@ async function runCommand(
   cwd: string,
   options: { readonly timeoutMs: number; readonly signal?: AbortSignal },
 ): Promise<string> {
-  try {
-    const { stdout } = await exec(program, [...args], {
-      cwd,
-      env: process.env,
-      windowsHide: true,
-      timeout: options.timeoutMs,
-      maxBuffer: MAX_COMMAND_BYTES,
-      encoding: 'utf8',
-      ...(options.signal ? { signal: options.signal } : {}),
-    });
-    return stdoutOf(stdout);
-  } catch (error) {
-    if (options.signal?.aborted) throw options.signal.reason;
-    const stderr = (error as { stderr?: unknown }).stderr;
-    const detail = typeof stderr === 'string' && stderr.trim() !== '' ? `：${truncate(stderr)}` : '';
-    throw new Error(`${program.split(/[\\/]/).pop() ?? program} 执行失败${detail}`);
-  }
+  return runHiddenCommand({
+    program,
+    args,
+    cwd,
+    env: toolingEnvironment(),
+    timeoutMs: options.timeoutMs,
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
 }
 
 // 固定检查程序与参数数组。用运行本进程的 node 直接跑脚本，规避 Windows 上
@@ -730,14 +963,30 @@ const REVIEW_SYSTEM_INSTRUCTION = [
   'P0 指阻断合流的正确性、安全或数据破坏问题；只要存在 P0，readyToMerge 必须为 false。',
 ].join('\n');
 
-// 生产默认只读评审器：claude-code plan 模式下 --print 一次，工作目录就是主仓，
-// 但 plan 模式不允许写文件。结论仍要经过 assertCodeReviewOutcome 的严格校验。
-export function createHarnessReviewExecutor(options: {
+const REVIEW_PROMPT_FILE = 'review-prompt.txt';
+// 长 prompt 绝不作为 argv 传递：Windows CreateProcess 的命令行上限 32KB，超长 diff
+// 会以 ENAMETOOLONG 失败。评审任务整份写进隔离临时目录里的文件，argv 只携带一个
+// 固定短指令，模型在该目录内读取任务文件。
+const REVIEW_ARGV_INSTRUCTION = [
+  `只读评审任务已写入当前工作目录的 ${REVIEW_PROMPT_FILE}。`,
+  '请读取该文件并严格按其中的要求执行，最终只输出一个 JSON 对象。',
+].join('\n');
+
+export interface HarnessReviewExecutorOptions {
   readonly model?: string;
   readonly commandTimeoutMs?: number;
-} = {}): CodeReviewExecutor {
+  readonly harnessBinary?: string;
+  readonly env?: SanitizedEnvBase;
+  readonly maxPromptChars?: number;
+}
+
+// 生产默认只读评审器：claude-code plan 模式下 --print 一次。工作目录是一个新建的
+// 空临时目录（评测结束后递归清理），绝不是主仓；plan 模式不允许写文件。评审任务
+// 经临时文件承载，避免 argv 长度上限。环境只保留系统必需变量与 ANTHROPIC_* 白名单。
+export function createHarnessReviewExecutor(options: HarnessReviewExecutorOptions = {}): CodeReviewExecutor {
   const model = (options.model ?? DEEPSEEK_MODEL).trim();
   assertHarness({ harness: 'claude-code', model });
+  const maxPromptChars = options.maxPromptChars ?? MAX_REVIEW_PROMPT_CHARS;
   return async request => {
     request.signal.throwIfAborted();
     const prompt = [
@@ -753,16 +1002,35 @@ export function createHarnessReviewExecutor(options: {
       'git diff：',
       request.diff,
     ].join('\n');
-    const stdout = await runCommand('claude', [
-      '--model', model, '--print', '--permission-mode', 'plan', prompt,
-    ], request.repoRoot, {
-      timeoutMs: request.timeoutMs ?? options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
-      signal: request.signal,
+    if (prompt.length > maxPromptChars) {
+      throw new Error(`评审任务超过 ${maxPromptChars} 字符上限，拒绝截断评审。`);
+    }
+    const base = options.env ?? process.env;
+    const executable = await resolveHarnessExecutable('claude', {
+      env: base,
+      ...(options.harnessBinary ? { override: options.harnessBinary } : {}),
     });
-    return assertCodeReviewOutcome(extractJsonObject(stdout), {
-      baseSha: request.baseSha,
-      targetCommitSha: request.targetCommitSha,
-    });
+    // 每次评审一个独立的空临时目录：既不把 cwd 放在主仓，也保证评审器读不到别的
+    // 工作痕迹；无论成败都递归删除。
+    const sandbox = await mkdtemp(join(tmpdir(), 'aap-code-review-'));
+    try {
+      await writeFile(join(sandbox, REVIEW_PROMPT_FILE), prompt, { encoding: 'utf8', mode: 0o600 });
+      const stdout = await runHiddenCommand({
+        program: executable,
+        args: ['--model', model, '--print', '--permission-mode', 'plan', REVIEW_ARGV_INSTRUCTION],
+        cwd: sandbox,
+        env: buildSanitizedHarnessEnv(base),
+        timeoutMs: request.timeoutMs ?? options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
+        signal: request.signal,
+        label: 'claude',
+      });
+      return assertCodeReviewOutcome(extractJsonObject(stdout), {
+        baseSha: request.baseSha,
+        targetCommitSha: request.targetCommitSha,
+      });
+    } finally {
+      await rm(sandbox, { recursive: true, force: true }).catch(() => undefined);
+    }
   };
 }
 
@@ -876,6 +1144,7 @@ export interface CodeWorktreeCapabilityOptions {
   readonly worktreeRoot?: string;
   readonly contexts?: PgSharedContext;
   readonly gitBinary?: string;
+  readonly harnessBinary?: string;
   readonly codeExecutor?: CodeWorkflowExecutor;
   readonly checkRunner?: CodeCheckRunner;
   readonly gitTimeoutMs?: number;
@@ -889,6 +1158,7 @@ export interface CodeReviewCapabilityOptions {
   readonly repoRoot: string;
   readonly contexts?: PgSharedContext;
   readonly gitBinary?: string;
+  readonly harnessBinary?: string;
   readonly reviewExecutor?: CodeReviewExecutor;
   readonly gitTimeoutMs?: number;
   readonly reviewTimeoutMs?: number;
@@ -948,20 +1218,73 @@ function comparablePath(path: string): string {
   return process.platform === 'win32' ? path.toLowerCase() : path;
 }
 
+// 隔离工作树分支名与目录名一律由本模块生成：分支携带 12 位基线 SHA，目录名携带
+// 任务 ID 前缀。清理前用同一条正则回验，任何外部拼出来的名字都拒绝删除。
+const CODE_BRANCH_PATTERN = /^aap\/code\/[A-Za-z0-9][A-Za-z0-9._-]{0,63}-[a-f0-9]{12}$/;
+const CODE_WORKTREE_DIR_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}-[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+export function codeBranchName(worktreeLabel: string, baseSha: string): string {
+  return `aap/code/${worktreeLabel}-${baseSha.slice(0, 12)}`;
+}
+
+export function codeWorktreeDirName(worktreeLabel: string, taskId: string): string {
+  return `${worktreeLabel}-${taskId.slice(0, 8)}`;
+}
+
+// 删除前强校验目标路径严格位于 worktreeRoot 之下：不等于根、不逃逸到外部目录，
+// 也不接受 worktreeRoot 之外的任何同级路径。字面路径与 realpath 各校验一次，
+// 后者防 symlink 逃逸；目录已被删掉时以字面路径为准。
+export async function assertConfinedWorktree(worktreeRoot: string, worktreePath: string): Promise<string> {
+  const root = resolve(worktreeRoot);
+  const target = resolve(worktreePath);
+  const inside = (parent: string, child: string): boolean => {
+    const rel = relative(parent, child);
+    if (rel === '') return false;
+    if (isAbsolute(rel) || rel.startsWith('..')) return false;
+    if (rel.split(/[\\/]/).some(segment => segment === '..')) return false;
+    return true;
+  };
+  if (!inside(root, target)) {
+    throw new Error(`拒绝删除 worktreeRoot 之外的目录（${truncate(worktreePath, 200)}）。`);
+  }
+  const realRoot = await realpath(root).catch(() => root);
+  const realTarget = await realpath(target).catch(() => null);
+  if (realTarget !== null && !inside(realRoot, realTarget)) {
+    throw new Error(`拒绝删除指向 worktreeRoot 之外的目录（${truncate(worktreePath, 200)}）。`);
+  }
+  return target;
+}
+
+export function assertCodeBranchName(branch: string): string {
+  if (typeof branch !== 'string' || !CODE_BRANCH_PATTERN.test(branch)) {
+    throw new Error(`拒绝删除非受控前缀的隔离分支（${truncate(String(branch), 200)}）。`);
+  }
+  return branch;
+}
+
 // 失败时清理隔离工作树与临时分支，绝不在主仓留下半截状态。清理自身失败也要
-// 报出来，不吞掉。
+// 报出来，不吞掉。目录与分支名先过强校验，不符直接抛错、绝不删除。
 async function cleanupWorktree(
   root: string,
+  worktreeRoot: string,
   worktreePath: string,
   branch: string,
   options: GitRunOptions,
 ): Promise<void> {
+  const target = await assertConfinedWorktree(worktreeRoot, worktreePath);
+  const branchName = assertCodeBranchName(branch);
+  if (!CODE_WORKTREE_DIR_PATTERN.test(target.split(/[\\/]/).pop() ?? '')) {
+    throw new Error(`拒绝删除非受控命名的隔离工作树目录（${truncate(worktreePath, 200)}）。`);
+  }
+  if (await samePath(root, target)) {
+    throw new Error('拒绝把主仓目录当作隔离工作树删除。');
+  }
   const problems: string[] = [];
-  await runGit(root, ['worktree', 'remove', '--force', worktreePath], options)
+  await runGit(root, ['worktree', 'remove', '--force', '--', target], options)
     .catch(error => { problems.push(truncate(String(error))); });
-  await rm(worktreePath, { recursive: true, force: true }).catch(() => undefined);
+  await rm(target, { recursive: true, force: true }).catch(() => undefined);
   await runGit(root, ['worktree', 'prune'], options).catch(() => undefined);
-  await runGit(root, ['branch', '-D', branch], options)
+  await runGit(root, ['branch', '-D', '--', branchName], options)
     .catch(error => { problems.push(truncate(String(error))); });
   await runGit(root, ['worktree', 'prune'], options).catch(() => undefined);
   if (problems.length > 0) {
@@ -1054,8 +1377,8 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
       throw new Error('baseRef 已漂移，与 prepare 冻结的 baseSha 不一致。');
     }
 
-    const branch = `aap/code/${prepared.worktreeLabel}-${prepared.baseSha.slice(0, 12)}`;
-    const worktreePath = join(worktreeRoot, `${prepared.worktreeLabel}-${claim.taskId.slice(0, 8)}`);
+    const branch = codeBranchName(prepared.worktreeLabel, prepared.baseSha);
+    const worktreePath = join(worktreeRoot, codeWorktreeDirName(prepared.worktreeLabel, claim.taskId));
     await mkdir(worktreeRoot, { recursive: true });
 
     let created = false;
@@ -1091,7 +1414,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
     const failAfterCleanup = async (error: unknown): Promise<never> => {
       if (!created) throw error;
       try {
-        await cleanupWorktree(root, worktreePath, branch, git);
+        await cleanupWorktree(root, worktreeRoot, worktreePath, branch, git);
       } catch (cleanupError) {
         throw new Error(
           `${(error as Error)?.message ?? '隔离执行失败'}；且清理失败：${truncate(String(cleanupError))}`,
@@ -1101,7 +1424,10 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
     };
 
     try {
-      const executor = options.codeExecutor ?? createHarnessCodeExecutor({ gitBinary: options.gitBinary });
+      const executor = options.codeExecutor ?? createHarnessCodeExecutor({
+        ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
+        ...(options.harnessBinary ? { harnessBinary: options.harnessBinary } : {}),
+      });
       await executor({
         worktreePath,
         branch,
@@ -1178,7 +1504,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
     // 分支或工作树。验收成功则按 cleanupOnVerify 决定保留或清理。
     const cleanupOnVerifyFailure = async (error: unknown): Promise<never> => {
       try {
-        await cleanupWorktree(prepared.repoRoot, executed.worktreePath, executed.branch, git);
+        await cleanupWorktree(prepared.repoRoot, worktreeRoot, executed.worktreePath, executed.branch, git);
       } catch (cleanupError) {
         throw new Error(
           `${(error as Error)?.message ?? '验收失败'}；且清理失败：${truncate(String(cleanupError))}`,
@@ -1238,7 +1564,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
 
       // 交付物落盘成功之后再清理；清理失败必须暴露，不能报告成已交付。
       if (prepared.cleanupOnVerify) {
-        await cleanupWorktree(prepared.repoRoot, executed.worktreePath, executed.branch, git);
+        await cleanupWorktree(prepared.repoRoot, worktreeRoot, executed.worktreePath, executed.branch, git);
       }
 
       return {
@@ -1364,7 +1690,10 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
     // 白名单核对：评审既检查白名单内的改动，也把越界改动作为 P0 呈现给调用方。
     const outOfScope = changedFiles.filter(file => !matchesAllowedPaths(file, parsed.allowedPaths));
 
-    const executor = options.reviewExecutor ?? createHarnessReviewExecutor({ commandTimeoutMs: reviewTimeoutMs });
+    const executor = options.reviewExecutor ?? createHarnessReviewExecutor({
+      commandTimeoutMs: reviewTimeoutMs,
+      ...(options.harnessBinary ? { harnessBinary: options.harnessBinary } : {}),
+    });
     const outcome = await executor({
       repoRoot: prepared.repoRoot,
       baseSha: prepared.baseSha,

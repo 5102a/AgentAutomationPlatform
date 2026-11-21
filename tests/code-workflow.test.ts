@@ -1,25 +1,36 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
 import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { localBackend, planSteps, type Capability, type Claim, type JsonObject } from '@aap/core';
 import { artifactName, fileSha256 } from '../src/artifacts.ts';
+import { isTcbProtected } from '../src/rsi/policy.ts';
 import {
   CODE_REVIEW_WORKFLOW_ID,
   CODE_WORKTREE_WORKFLOW_ID,
   CodeMergeConflictError,
   acceptsCodeReviewInput,
   acceptsCodeWorktreeInput,
+  assertCodeBranchName,
+  assertConfinedWorktree,
+  buildSanitizedHarnessEnv,
+  codeBranchName,
   codeReviewCapabilities,
   codeReviewWorkflow,
   codeWorktreeCapabilities,
+  codeWorktreeDirName,
   codeWorktreeWorkflow,
+  defaultGitBinary,
   mergeVerifiedCommits,
   parseCodeWorktreeInput,
+  requireHiddenLauncher,
+  resolveHarnessExecutable,
+  runHiddenCommand,
+  toolingEnvironment,
   type CodeReviewOutcome,
   type CodeWorkflowExecutor,
 } from '../src/orchestration/code-workflow.ts';
@@ -460,4 +471,266 @@ test('工作流标识稳定且步骤顺序固定', () => {
   assert.equal(codeReviewWorkflow().key, CODE_REVIEW_WORKFLOW_ID);
   assert.equal(codeReviewWorkflow().deliveryStep, 'verify');
   assert.deepEqual(codeReviewWorkflow().steps.map(step => step.key), ['prepare', 'review', 'verify']);
+});
+
+/* ------------------------------------------------- 子进程启动、环境与清理边界 */
+
+// Windows 上任何外部程序都必须经启动器隐藏入口；缺 AAP_RSI_PYTHONW 时 fail-closed，
+// 绝不回退到可能弹出控制台的直接 execFile。
+test('隐藏启动入口缺绝对 AAP_RSI_PYTHONW 时 fail-closed', async () => {
+  assert.throws(() => requireHiddenLauncher({}), /AAP_RSI_PYTHONW/);
+  assert.throws(() => requireHiddenLauncher({ AAP_RSI_PYTHONW: 'pythonw.exe' }), /AAP_RSI_PYTHONW/);
+  assert.throws(
+    () => requireHiddenLauncher({ AAP_RSI_PYTHONW: join(tmpdir(), 'aap-missing-pythonw.exe') }),
+    /AAP_RSI_PYTHONW 指向的文件不存在/,
+  );
+  // 相对程序路径在任何平台都必须先被拒。
+  await assert.rejects(
+    runHiddenCommand({ program: 'node', args: ['-v'], cwd: tmpdir(), timeoutMs: 10_000 }),
+    /绝对执行路径/,
+  );
+  if (process.platform === 'win32') {
+    await assert.rejects(
+      runHiddenCommand({
+        program: process.execPath, args: ['-v'], cwd: tmpdir(), timeoutMs: 10_000, pythonw: '',
+      }),
+      /AAP_RSI_PYTHONW/,
+    );
+  }
+});
+
+// 真实子进程回执：子进程只拿到系统变量与 ANTHROPIC_* 白名单，敏感变量必须缺席。
+test('编码子进程环境剥离数据库口令、平台密钥与 T3/Postgres 变量', async t => {
+  if (process.platform === 'win32' && !process.env.AAP_RSI_PYTHONW) {
+    t.skip('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe');
+    return;
+  }
+  const sandbox = await mkdtemp(join(tmpdir(), 'aap-code-env-'));
+  const secretNames = [
+    'AAP_DATABASE_URL', 'AAP_RSI_TOKEN', 'PGPASSWORD', 'PGHOST', 'DATABASE_URL',
+    'T3CODE_TOKEN', 'GIT_DIR', 'NODE_OPTIONS',
+  ] as const;
+  const saved = new Map(secretNames.map(name => [name, process.env[name]]));
+  try {
+    for (const name of secretNames) process.env[name] = `secret-${name}`;
+    const declared = buildSanitizedHarnessEnv({
+      ...process.env,
+      ANTHROPIC_MODEL: 'deepseek-v4.1-flash',
+    });
+    for (const name of secretNames) {
+      assert.equal(declared[name], undefined, `${name} 不得进入 harness 子进程`);
+    }
+    assert.ok(declared.PATH, '系统 PATH 必须保留');
+    assert.equal(declared.ANTHROPIC_MODEL, 'deepseek-v4.1-flash');
+    // 白名单之外的注入一律拒绝，避免调用方借此把数据库口令透传进去。
+    assert.throws(
+      () => buildSanitizedHarnessEnv(process.env, { PGPASSWORD: 'leak' }),
+      /ANTHROPIC_\* 白名单/,
+    );
+
+    const probePath = join(sandbox, 'probe.cjs');
+    const probeLines = [
+      'process.stdout.write(JSON.stringify({',
+      ...secretNames.map(name => `  ${JSON.stringify(name)}: process.env.${name} ?? null,`),
+      '  anthropic: process.env.ANTHROPIC_MODEL ?? null,',
+      '  cwd: process.cwd(),',
+      '}))',
+    ];
+    await writeFile(probePath, probeLines.join('\n'), 'utf8');
+    const stdout = await runHiddenCommand({
+      program: process.execPath,
+      args: [probePath],
+      cwd: sandbox,
+      env: declared,
+      timeoutMs: 120_000,
+    });
+    const probe = JSON.parse(stdout) as Record<string, unknown>;
+    for (const name of secretNames) assert.equal(probe[name], null, `${name} 出现在子进程环境里`);
+    assert.equal(probe.anthropic, 'deepseek-v4.1-flash');
+    assert.equal(
+      (await realpath(String(probe.cwd))).toLowerCase(),
+      (await realpath(sandbox)).toLowerCase(),
+    );
+    // 工具类命令（git、构建、检查）同样剔除凭据，但保留 GIT_TERMINAL_PROMPT。
+    const tooling = toolingEnvironment({ ...declared, GIT_DIR: '/tmp/leak' });
+    assert.equal(tooling.GIT_DIR, undefined);
+    assert.equal(tooling.GIT_TERMINAL_PROMPT, '0');
+    assert.ok(tooling.PATH);
+  } finally {
+    for (const [name, value] of saved) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    await rm(sandbox, { recursive: true, force: true });
+  }
+});
+
+// harness 程序解析：只有绝对文件可执行，.cmd 垫片必须解析到真实 .exe，绝不留裸名。
+test('harness 程序解析只接受绝对路径，缺失与非转发垫片一律拒收', async () => {
+  await assert.rejects(
+    resolveHarnessExecutable('aap-no-such-harness-binary', { env: { PATH: '' } }),
+    /AAP_CODE_HARNESS_BIN/,
+  );
+  await assert.rejects(
+    resolveHarnessExecutable('claude', { override: './claude.exe' }),
+    /AAP_CODE_HARNESS_BIN 必须是绝对路径/,
+  );
+  await assert.rejects(
+    resolveHarnessExecutable('claude', { override: join(tmpdir(), 'aap-missing-claude-12345.exe') }),
+    /可执行文件不存在/,
+  );
+  await assert.rejects(
+    resolveHarnessExecutable('../claude', { env: { PATH: '' } }),
+    /程序名非法/,
+  );
+  const fakeBin = await mkdtemp(join(tmpdir(), 'aap-fake-bin-'));
+  try {
+    const real = process.platform === 'win32'
+      ? join(fakeBin, 'aap-fake-harness.exe')
+      : join(fakeBin, 'aap-fake-harness');
+    await writeFile(real, 'binary', 'utf8');
+    if (process.platform !== 'win32') await chmod(real, 0o755);
+    const resolved = await resolveHarnessExecutable('aap-fake-harness', { env: { PATH: fakeBin } });
+    assert.equal(resolved.toLowerCase(), real.toLowerCase());
+
+    if (process.platform === 'win32') {
+      // .cmd 垫片：只作为转发器解析到真实 .exe；目标缺失或无法解析都必须报错。
+      await rm(real, { force: true });
+      const target = join(fakeBin, 'shim-target.exe');
+      await writeFile(target, 'MZ', 'utf8');
+      await writeFile(join(fakeBin, 'aap-shim.cmd'), '@ECHO off\r\n"%dp0%\\shim-target.exe" %*\r\n', 'utf8');
+      assert.equal(
+        (await resolveHarnessExecutable('aap-shim', { env: { PATH: fakeBin } })).toLowerCase(),
+        target.toLowerCase(),
+      );
+      await rm(target, { force: true });
+      await assert.rejects(resolveHarnessExecutable('aap-shim', { env: { PATH: fakeBin } }),
+        /可执行文件不存在/);
+      // 无法解析目标的垫片（例如直接 call 另一个命令）不允许由 cmd.exe 解释参数。
+      await writeFile(join(fakeBin, 'aap-call.cmd'), '@ECHO off\r\nCALL other-thing %*\r\n', 'utf8');
+      await assert.rejects(resolveHarnessExecutable('aap-call', { env: { PATH: fakeBin } }),
+        /AAP_CODE_HARNESS_BIN/);
+      // npm 的裸 sh 垫片不能交给 CreateProcess 执行。
+      await writeFile(join(fakeBin, 'aap-bare'), '#!/bin/sh\n', 'utf8');
+      await assert.rejects(resolveHarnessExecutable('aap-bare', { env: { PATH: fakeBin } }),
+        /AAP_CODE_HARNESS_BIN/);
+    } else {
+      // POSIX：没有可执行位就不是程序，必须 fail-closed。
+      await chmod(real, 0o644);
+      await assert.rejects(resolveHarnessExecutable('aap-fake-harness', { env: { PATH: fakeBin } }),
+        /AAP_CODE_HARNESS_BIN/);
+    }
+  } finally {
+    await rm(fakeBin, { recursive: true, force: true });
+  }
+});
+
+// Git 绝对路径：显式变量非绝对即拒，PATH 里找不到也拒，绝不回退裸名 'git'。
+test('defaultGitBinary 绝不回退裸名 git', async () => {
+  assert.throws(() => defaultGitBinary({ AAP_RSI_GIT: 'git' }), /必须是绝对路径/);
+  assert.throws(() => defaultGitBinary({ AAP_CODE_GIT: 'relative/git.exe' }), /必须是绝对路径/);
+  assert.throws(
+    () => defaultGitBinary({ AAP_RSI_GIT: join(tmpdir(), 'aap-missing-git-12345.exe') }),
+    /Git 可执行文件不存在/,
+  );
+  const emptyPath = await mkdtemp(join(tmpdir(), 'aap-empty-git-'));
+  try {
+    assert.throws(() => defaultGitBinary({ PATH: emptyPath }), /找不到绝对 Git/);
+  } finally {
+    await rm(emptyPath, { recursive: true, force: true });
+  }
+  // 合法绝对路径原样使用（真实文件）。
+  assert.equal(defaultGitBinary({ AAP_RSI_GIT: gitBinary }), gitBinary);
+});
+
+// 清理守卫：worktreeRoot 之外、worktreeRoot 自身、非受控分支名一律拒绝。
+test('cleanupWorktree 守卫拒绝越界目录与非受控分支名', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'aap-wt-root-'));
+  const outside = await mkdtemp(join(tmpdir(), 'aap-wt-outside-'));
+  try {
+    const inner = join(root, codeWorktreeDirName('feature-work', randomUUID()));
+    await mkdir(inner);
+    assert.equal(await assertConfinedWorktree(root, inner), resolve(inner));
+    await assert.rejects(assertConfinedWorktree(root, root), /worktreeRoot 之外/);
+    await assert.rejects(assertConfinedWorktree(root, outside), /worktreeRoot 之外/);
+    await assert.rejects(assertConfinedWorktree(root, join(root, '..', 'escape')), /worktreeRoot 之外/);
+    await assert.rejects(
+      assertConfinedWorktree(root, `${inner}${sep}..${sep}..${sep}escape`),
+      /worktreeRoot 之外/,
+    );
+
+    const sha12 = 'a'.repeat(12);
+    const good = codeBranchName('feature-work', `${sha12}${'b'.repeat(28)}`);
+    assert.equal(good, `aap/code/feature-work-${sha12}`);
+    assert.equal(assertCodeBranchName(good), good);
+    for (const bad of [
+      'main', 'aap/code', 'aap/code/', 'aap/code/label', 'aap/code/label-shortsha',
+      'aap/code/label-AAAAAAAAAAAA', 'aap/code/-label-aaaaaaaaaaaa',
+      'aap/other/label-aaaaaaaaaaaa', 'refs/heads/aap/code/label-aaaaaaaaaaaa',
+      'aap/code/label-aaaaaaaaaaaa/../escape', 'aap/code/label-aaaaaaaaaaaa extra',
+      '--force', '',
+    ]) {
+      assert.throws(() => assertCodeBranchName(bad), /非受控前缀的隔离分支/, bad);
+    }
+    // 目录名由模块生成，形如 <label>-<任务 ID 前 8 位>。
+    assert.equal(codeWorktreeDirName('feature-work', 'abcdefgh-1234-5678'), 'feature-work-abcdefgh');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('cleanupOnVerify 成功后清理隔离工作树与分支，守卫不动外部目录', async () => {
+  const { root, baseSha } = await createRepo({
+    'README.md': 'baseline\n',
+    [allowedFile]: 'export const value = 1;\n',
+  });
+  const artifactDir = await mkdtemp(join(tmpdir(), 'aap-code-artifacts-'));
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-code-wt-'));
+  const outside = await mkdtemp(join(tmpdir(), 'aap-code-outside-'));
+  try {
+    await writeFile(join(outside, 'keep.txt'), 'keep\n', 'utf8');
+    const capabilities = codeWorktreeCapabilities({
+      artifactDir, repoRoot: root, worktreeRoot, gitBinary,
+      codeExecutor: fileExecutor({ [allowedFile]: 'export const value = 2;\n' }),
+      checkRunner: async () => undefined,
+    });
+    const outputs = await runWorkflow(
+      codeWorktreeWorkflow(),
+      capabilities,
+      worktreeInput('proj-clean', { cleanupOnVerify: true, verifyChecks: ['check'] }),
+    );
+    const verified = outputs.get('verify')!;
+    assert.equal(verified.worktreeRemoved, true);
+    // 分支与工作树都已删除，主仓仍是冻结基线且干净。
+    assert.equal(await git(root, ['branch', '--list', 'aap/code/*']), '');
+    const entries = (await git(root, ['worktree', 'list', '--porcelain']))
+      .split('\n').filter(line => line.startsWith('worktree '));
+    assert.equal(entries.length, 1);
+    assert.equal(await git(root, ['rev-parse', 'HEAD']), baseSha);
+    assert.equal(await git(root, ['status', '--porcelain', '--untracked-files=all']), '');
+    // 守卫不会越过 worktreeRoot 动外部目录。
+    await assert.rejects(assertConfinedWorktree(worktreeRoot, join(outside, 'keep.txt')), /worktreeRoot 之外/);
+    assert.equal(await readFile(join(outside, 'keep.txt'), 'utf8'), 'keep\n');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(artifactDir, { recursive: true, force: true });
+    await rm(worktreeRoot, { recursive: true, force: true });
+    await rm(outside, { recursive: true, force: true });
+  }
+});
+
+test('TCB 红线覆盖自动放行策略与工作树沙箱本身', () => {
+  assert.equal(isTcbProtected('src/postgres/auto-policy.ts'), true);
+  assert.equal(isTcbProtected('src/orchestration/code-workflow.ts'), true);
+  assert.equal(isTcbProtected('SRC/Postgres/Auto-Policy.ts'), true);
+  assert.equal(isTcbProtected('src/orchestration/code-workflow.ts.bak'), false);
+  assert.equal(isTcbProtected('src/orchestration/lead.ts'), false);
+  // 入参阶段同样拦下这两条红线：精确文件与覆盖它的目录条目。
+  assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', {
+    allowedPaths: ['src/postgres/auto-policy.ts'],
+  })), false);
+  assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', {
+    allowedPaths: ['src/orchestration/'],
+  })), false);
 });
