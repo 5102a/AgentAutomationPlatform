@@ -1,8 +1,21 @@
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { createClient, type CreateTask, type Observability, type TaskDetail, type TaskStatus, type TaskStep, type Workbench } from '@aap/sdk';
+import {
+  createClient,
+  type CreateTask,
+  type DecisionInboxView,
+  type Observability,
+  type SharedContextView,
+  type TaskDetail,
+  type TaskStatus,
+  type TaskStep,
+  type TaskTreeView as TaskTreeData,
+  type Workbench,
+} from '@aap/sdk';
+import { DecisionInbox } from './decision-inbox.tsx';
 import { Improvements } from './improvements.tsx';
 import { GoalTaskForm } from './goal-task.tsx';
+import { TaskTreeView } from './task-tree-view.tsx';
 import './style.css';
 
 const client = createClient();
@@ -12,6 +25,8 @@ const states: Record<TaskStatus, string> = {
 const stepNames: Record<string, string> = {
   select: '选段依据', cut: '本地剪辑', verify: '独立技术验收',
   parse: '解析输入', summarize: '生成汇总',
+  decompose: '拆解编排计划', delegate: '委派子任务',
+  prepare: '准备模型输入', execute: '受控模型执行',
 };
 const stepStates: Record<TaskStep['status'], string> = {
   queued: '等待', running: '执行中', done: '完成', failed: '失败', superseded: '已改派',
@@ -19,11 +34,24 @@ const stepStates: Record<TaskStep['status'], string> = {
 const eventNames: Record<string, string> = {
   'task.submitted': '已接单', 'step.claimed': '领取步骤', 'step.reclaimed': '接手过期租约',
   'step.completed': '步骤完成', 'step.failed': '步骤失败', 'step.late_receipt': '旧回执已留档',
-  'task.replanned': '计划更新', 'task.review': '等待人工验收', 'task.decided': '已记录验收决定',
+  'task.replanned': '计划更新', 'task.bound': '已绑定上游依赖', 'task.delegated': '已委派子任务',
+  'task.review': '等待人工验收', 'task.decided': '已记录验收决定',
   'task.invalid_receipt': '验收回执无效',
 };
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
 const numeric = (number: unknown) => typeof number === 'number' ? number.toFixed(3).replace(/\.?0+$/, '') : '—';
+
+function extractProjectId(detail: TaskDetail | null): string | null {
+  if (!detail) return null;
+  const fromInput = detail.task.input.projectId;
+  if (typeof fromInput === 'string' && fromInput.trim()) return fromInput.trim();
+  for (const step of detail.steps) {
+    if (step.version !== detail.task.version) continue;
+    const fromOutput = step.output?.projectId;
+    if (typeof fromOutput === 'string' && fromOutput.trim()) return fromOutput.trim();
+  }
+  return null;
+}
 
 function Status({ status }: { status: TaskStatus }) {
   return <span className={`status ${status}`}>{states[status]}</span>;
@@ -32,8 +60,14 @@ function Status({ status }: { status: TaskStatus }) {
 function App() {
   const [board, setBoard] = useState<Workbench | null>(null);
   const [status, setStatus] = useState<Observability | null>(null);
+  const [inbox, setInbox] = useState<DecisionInboxView | null>(null);
+  const [inboxError, setInboxError] = useState('');
   const [selected, select] = useState(() => new URLSearchParams(location.search).get('task'));
   const [detail, setDetail] = useState<TaskDetail | null>(null);
+  const [tree, setTree] = useState<TaskTreeData | null>(null);
+  const [treeLoading, setTreeLoading] = useState(false);
+  const [treeError, setTreeError] = useState('');
+  const [contexts, setContexts] = useState<SharedContextView[]>([]);
   const [title, setTitle] = useState('');
   const [target, setTarget] = useState(30);
   const [revisionTarget, setRevisionTarget] = useState(30);
@@ -53,6 +87,16 @@ function App() {
     }
   }
 
+  async function refreshInbox(signal?: AbortSignal) {
+    try {
+      const next = await client.getDecisionInbox(signal);
+      setInbox(next);
+      setInboxError('');
+    } catch {
+      if (!signal?.aborted) setInboxError('待决收件箱暂时无法读取。');
+    }
+  }
+
   async function refreshStatus(signal?: AbortSignal) {
     try {
       setStatus(await client.getObservability(signal));
@@ -64,8 +108,12 @@ function App() {
   useEffect(() => {
     const controller = new AbortController();
     void refreshBoard(controller.signal);
+    void refreshInbox(controller.signal);
     void refreshStatus(controller.signal);
-    const timer = setInterval(() => void refreshBoard(controller.signal), 3500);
+    const timer = setInterval(() => {
+      void refreshBoard(controller.signal);
+      void refreshInbox(controller.signal);
+    }, 3500);
     const statusTimer = setInterval(() => void refreshStatus(controller.signal), 7000);
     return () => {
       controller.abort(); clearInterval(timer); clearInterval(statusTimer);
@@ -78,6 +126,10 @@ function App() {
 
   useEffect(() => {
     setDetail(null);
+    setTree(null);
+    setContexts([]);
+    setTreeError('');
+    setTreeLoading(Boolean(selected));
     setNotice('');
     if (!selected) return;
     const url = new URL(location.href);
@@ -87,18 +139,52 @@ function App() {
     let stream: EventSource | undefined;
     let cursor = -1;
     const pull = async () => {
-      try {
-        const next = await client.getTask(selected, controller.signal);
-        if (controller.signal.aborted || next.cursor < cursor) return;
+      const [detailResult, treeResult] = await Promise.allSettled([
+        client.getTask(selected, controller.signal),
+        client.getTaskTree(selected, controller.signal),
+      ]);
+      if (controller.signal.aborted) return;
+
+      if (treeResult.status === 'fulfilled') {
+        setTree(treeResult.value);
+        setTreeError('');
+        setTreeLoading(false);
+      } else {
+        setTreeError(treeResult.reason instanceof Error ? treeResult.reason.message : '任务树暂时无法读取。');
+        setTreeLoading(false);
+      }
+
+      if (detailResult.status === 'fulfilled') {
+        const next = detailResult.value;
+        if (next.cursor < cursor) return;
         cursor = next.cursor;
         setDetail(next);
-        setBoard(previous => previous && ({ ...previous, tasks: previous.tasks.map(task => task.id === next.task.id ? next.task : task) }));
+        setBoard(previous => previous && ({
+          ...previous,
+          tasks: previous.tasks.map(task => task.id === next.task.id ? next.task : task),
+        }));
+        const projectId = extractProjectId(next);
+        if (projectId) {
+          void client.listTaskContexts(selected, projectId, controller.signal)
+            .then(items => {
+              if (!controller.signal.aborted) setContexts(items);
+            })
+            .catch(error => {
+              if (!controller.signal.aborted) {
+                setContexts([]);
+                setTreeError(error instanceof Error ? error.message : '共享上下文暂时无法读取。');
+              }
+            });
+        } else {
+          setContexts([]);
+        }
         if (!stream) {
           stream = new EventSource(client.eventsUrl(selected, cursor));
           stream.onmessage = () => void pull();
         }
-      } catch (error) {
-        if (!controller.signal.aborted) setNotice(String(error instanceof Error ? error.message : error));
+      } else {
+        const error = detailResult.reason;
+        setNotice(String(error instanceof Error ? error.message : error));
       }
     };
     void pull();
@@ -114,12 +200,17 @@ function App() {
     setNotice('');
     try {
       await run();
-      await refreshBoard();
+      await Promise.all([refreshBoard(), refreshInbox()]);
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '操作失败。');
     } finally {
       setBusy(false);
     }
+  }
+
+  async function decideApproval(approvalId: string, decision: 'approved' | 'rejected') {
+    await client.decideApproval(approvalId, { decision, decisionBy: 'operator' });
+    await Promise.all([refreshInbox(), refreshBoard()]);
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -153,6 +244,7 @@ function App() {
   }
 
   const isClip = detail?.task.workflow === 'mv.excerpt.v1';
+  const currentProjectId = extractProjectId(detail);
 
   const currentSteps = detail?.steps.filter(step => step.version === detail.task.version) ?? [];
   const receipt = currentSteps.find(step => step.key === 'verify')?.output;
@@ -160,12 +252,23 @@ function App() {
   return <>
     <header className="top">
       <div className="top-inner">
-        <a href="#improvements">自迭代进度</a>
+        <nav className="top-nav" aria-label="快捷导航">
+          <a href="#decision-inbox">待我决定{inbox ? ` (${inbox.totalPending})` : ''}</a>
+          <a href="#improvements">自迭代进度</a>
+        </nav>
         <span className="brand"><span className="brand-mark" aria-hidden="true"><i/><i/><i/></span>Agent 自动化平台</span>
         <span className={connected ? 'connection live' : 'connection'}><i/>{connected ? '本机已连接' : '等待连接'}</span>
       </div>
     </header>
     <div className="layout">
+      <DecisionInbox
+        inbox={inbox}
+        onApprove={id => decideApproval(id, 'approved')}
+        onReject={id => decideApproval(id, 'rejected')}
+        onSelectTask={select}
+        selectedTaskId={selected}
+        error={inboxError}
+      />
       <aside className="sidebar" aria-label="派单与任务列表">
         <section className="panel compose">
           <h2>新建任务</h2>
@@ -291,6 +394,15 @@ function App() {
               </form>
             </details>}
           </section>
+          <TaskTreeView
+            tree={tree}
+            contexts={contexts}
+            onSelectTask={select}
+            selectedTaskId={selected}
+            projectId={currentProjectId}
+            loading={treeLoading}
+            error={treeError}
+          />
           <section className="panel trace">
             <h2>任务 Trace</h2>
             <ol>

@@ -23,12 +23,20 @@
 
 ## 后续演进
 
-| 能力 | 当前可用 | 目标与缺口 |
+| 能力 | 当前可用 | 目标与缺口（M2/M3 及终态） |
 | --- | --- | --- |
-| 通用目标与新领域 | 通用内核已经跑通 ACP 短片和 JSONL 汇总。工作区新增任务目标快照、注册工作流扩展点和 RSI 目标配置，已隔离验证 | 通用目标上线后验证数据库升级与真实 SDK/UI 链路。接新领域要登记执行能力与验收 |
-| 动态 Agent 组织 | 跨任务依赖、委派、幂等和 Worker 租约已验证；v6–v9 已落地 `RoleModelPolicy`、TCB Local LLM Proxy、Dev 只读 Digester、Mode A/B 跨家族异构物理盲审 Critic、P1 声明式/无凭据 stdio 子进程插件隔离与 Win32 Job Object 进程树清理，并完成首轮跨家族闭环编排 | 通用主 Agent 长期动态组队路由、多领域共享上下文权限细分，以及结合 ACP 外部真实付费/发布受理点的跨域多 Agent 试点仍待真实生产长期验证 |
-| RSI 策略 | v6–v9 已落地双轨 RSI（平台规则 + 双作用域 Mutable Harness Layer 进化）、仓库外四层盲测（Dev/Anchor/Holdout/OOD，`epoch-001` 52 题）与 OOD 沙箱隔离、题目级聚类统计/Ladder 门禁/离散两档（`1.0x`/`1.5x`）Compute-Matching、确定性反作弊与 STOP 熔断器、脱敏分舱 Archive 与 `k=4` 无偏基线更新，已完成 4 类红队拦截与首轮 P0 工具自主晋级 | 多 Epoch 长期真实线上任务压测与纪元轮换、更多业务域信号扩展、UIG 独立迭代及优化器自身演进仍待长期生产实跑验证 |
-| 外部副作用 | 账本支持预算预占、撤权、幂等和对账。ACP 试点为本地只读素材及导出 | ACP 真实付费、成片确认、发布等动作的受理点要逐项去权威系统验证 |
-| 发布与恢复 | v6–v9 已升级并多次实发 `aap-release` v2（支持可变 Harness 层不可变打包与校验），验证旧版 v1 回滚兼容、只追加迁移 `009_rsi_experiments.sql` 与回滚时的在途会话/账本收敛 | 多机分布式运行、多 Epoch 长期并发负载下的发布切换、独立 UIG 发布与复杂跨版本迁移仍需独立验证 |
+| 通用目标与新领域 | 通用内核已跑通 ACP 短片、JSONL 汇总与任务目标快照；**M1（v10）** 已新增业务侧受控 LLM 工作流试点 `local.llm-brief.v1`（[llm-workflow.ts](../src/local/llm-workflow.ts)，强制走 [本地 LLM Proxy](../src/rsi/llm-proxy.ts)、权威 `usage` 计量 fail-closed 与 Dev Archive 脱敏回流） | **M2/M3 待推进**：业务 Task-Agent Harness 独立自迭代子轨、低风险可逆任务分级自动放行，以及更多业务领域能力登记与真实生产长期验证 |
+| 动态 Agent 组织 | 跨任务依赖、委派、幂等和 Worker 租约已验证；v6–v9 落地策略、代理、盲测与反作弊闭环；**M1（v10）** 已打通只追加迁移 [010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)、外置共享上下文两级权限隔离（[context.ts](../src/postgres/context.ts)）、一等公民人工审批门禁（[approvals.ts](../src/postgres/approvals.ts)）、主 Agent 树状编排工作流 `agent.lead-orchestrate.v1`（[lead.ts](../src/orchestration/lead.ts)，支持 DAG 无环校验、深度上限、审批暂停释放租约与重入续跑）及任务树/上下文/审批/收件箱 API 与 SDK | **M2/M3 待推进**：动态组队路由器（按成本/能力/深度预算选模型与失败替换）、上游重交版本（`v3 → v4`）精准触发受影响下游重跑、共享资源写序仲裁锁，以及多单耦合并发与审批休眠恢复长期压测 |
+| RSI 策略 | v6–v9 已落地双轨 RSI（平台规则 + 双作用域 Mutable Harness Layer 进化）、仓库外四层盲测（`epoch-001` 52 题）与 OOD 隔离、聚类统计/Ladder/离散两档 Compute-Matching、反作弊与无偏基线更新；**M1（v10）** 补齐业务侧 LLM 脱敏 Trace 回流 Dev Archive 通道并全量登记 v10 回归测试 | **M2/M3 待推进**：`Epoch-001 → Epoch-002` 首次纪元轮换与 `Incumbent vs Baseline_0` 跨代锚定、UIG RSI 独立轨道首轮真实自迭代（浏览器评测决策耗时）、业务 Task-Agent Harness 双子轨并行进化，以及终态（M4+）受控优化器自身演进 |
+| 外部副作用 | 账本支持预算预占、撤权、幂等和对账，ACP 试点保留本地只读素材及导出边界；**M1（v10）** 已落地统一外部副作用受理适配器（[external-action.ts](../src/execution/external-action.ts)），强制前置人工审批门禁 + `PgLedger` 四步状态机（超时/未知严禁重发，仅走只读 `reconcile`）与默认 `dry-run` 沙箱化 ACP 权威动作适配器 | **M2/M3 待推进**：对接至少 1 个真实外部权威写接口（ACP 权威成片确认/发布/付费或真实 Webhook/Git 动作），完成真实撤权、异常超时与终态对账的线上实测 |
+| UIG、发布与恢复 | v6–v9 实发 `aap-release` v2（可变 Harness 层打包）并验证 v1 回滚兼容；**M1（v10）** 在 [发行脚本](../scripts/aap-release.mjs)（[发行类型](../scripts/aap-release.d.mts)）v2 清单追加独立 `uig` 摘要校验（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`，向下兼容历史 v1 与早期 v2 回滚），并贯通 UIG「待我决定」聚合收件箱与任务树视图的 SDK/工作台入口 | **M2/M3 待推进**：UIG 独立不可变发版/回滚通道、全链路统一 Trace 钻取视图（目标 → Agent 树 → 成本 → 外部回执 → 产物 SHA）、多单并发停机/回滚在途收敛压测；多机分布式 Worker、高可用 PostgreSQL 与零停机跨版本迁移留待终态（M4 / v13+） |
+
+## M1–M3 目标中态进度摘要
+
+详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)：
+
+- **M1（v10 · 全板块中态骨架）**：外置共享上下文与人工审批（[010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)、[context.ts](../src/postgres/context.ts)、[approvals.ts](../src/postgres/approvals.ts)）、外部副作用四步状态机受理（[external-action.ts](../src/execution/external-action.ts)）、受控 LLM 业务试点（[llm-workflow.ts](../src/local/llm-workflow.ts)）、主 Agent 树状编排与协同 API/SDK（[lead.ts](../src/orchestration/lead.ts)）、`aap-release` v2 独立 `uig` 摘要校验及 UIG 决策聚合/任务树链路与全量测试/文档已完成集成；真实复合树状试点实跑、Track B 第 2 轮自主进化试跑与不可变发版上线按 M1 总验收门禁收口。
+- **M2（v11 · 规划待推进）**：动态组队路由器、上游重交精准触发下游重跑与写序仲裁锁、真实外部权威写接口实测、UIG 独立发版/回滚与 UIG RSI 首轮进化、`Epoch-001 → Epoch-002` 纪元轮换锚定。
+- **M3（v12 · 规划待推进）**：业务 Task-Agent Harness 双子轨并行进化、低风险可逆任务分级自动放行、全链路统一 Trace 钻取视图与目标中态总验收（Mid-State GA）。
 
 按可验证的目标推进。可复用同一任务内核、持久化契约及追踪，再为新能力补齐独立验收样本。

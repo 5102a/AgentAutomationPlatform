@@ -13,7 +13,8 @@
 | 新增工作流 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts) | [SDK 工作流发现](../packages/sdk/src/index.ts)、[步骤契约](../src/execution/step-contract.ts) | 输入 Schema、能力名、交付步骤与验收要一起登记；业务输入校验由所选工作流负责 |
 | 修改任务契约 | [任务状态与计划](../src/postgres/tasks.ts)、[公共类型](../packages/sdk/src/types.ts) | [核心计划与租约](../packages/core/src/index.ts)、[迁移目录](../migrations/) | 旧版本计划与在途租约仍要可读；改结构只能追加迁移 |
 | 扩展 RSI 选题 | [选题目录](../src/rsi/plan.ts)、[选择器](../src/rsi/continuous.ts) | [运行器](../src/rsi/runner.ts)、[可信评测](../src/rsi/review.ts) | 先有真实 Trace 证据，再写受控执行范围和独立评测；基线必须可复现 |
-| 改动 UIG | [工作台入口](../apps/uig/src/main.tsx) | [SDK 客户端](../packages/sdk/src/index.ts)、[自迭代视图](../apps/uig/src/improvements-view.tsx) | 业务调用只走 SDK；保持派单、查看、预览、验收四个入口 |
+| 改动 UIG | [工作台入口](../apps/uig/src/main.tsx) | [SDK 客户端](../packages/sdk/src/index.ts)、[自迭代视图](../apps/uig/src/improvements-view.tsx) | 业务调用只走 SDK；保持派单、查看、预览、验收四个入口，聚合「待我决定」收件箱与任务树视图 |
+| 树状编排与外部受理 | [主 Agent 树状编排](../src/orchestration/lead.ts)、[外部副作用受理](../src/execution/external-action.ts) | [共享上下文](../src/postgres/context.ts)、[人工审批](../src/postgres/approvals.ts)、[受控 LLM 摘要](../src/local/llm-workflow.ts) | 共享上下文拒收私有草稿并强制两级权限隔离；外部副作用先过审批再进 `PgLedger` 四步状态机；业务 LLM 强制经 TCB Local LLM Proxy 且缺遥测 fail-closed |
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
 
 ## 二、核心模块边界与依赖红线
@@ -21,10 +22,11 @@
 | 模块 | 责任 | 权威入口 |
 | --- | --- | --- |
 | 任务内核 | 步骤计划、Worker 循环与执行接口 | [Core](../packages/core/src/index.ts) |
-| 程序接入 | 工作流发现、派单、快照、事件和只读视图 | [SDK](../packages/sdk/src/index.ts) |
+| 程序接入 | 工作流发现、派单、快照、事件、任务树、上下文、审批与收件箱 | [SDK](../packages/sdk/src/index.ts) |
 | HTTP 边界 | 路由、请求校验、SSE 与静态装配 | [HTTP](../src/server/http.ts) |
-| 持久状态 | 任务、版本、依赖、租约、游标与账本 | [PgTasks](../src/postgres/tasks.ts) |
-| 执行隔离 | Herdr 等外部协议的适配层 | [Herdr](../src/execution/herdr.ts) |
+| 持久状态 | 任务、版本、依赖、租约、游标、账本、外置共享上下文与人工审批 | [PgTasks](../src/postgres/tasks.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
+| 执行隔离 | Herdr 外部协议与受控外部副作用受理适配层 | [Herdr](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) |
+| 树状编排与业务 LLM | 主 Agent 树状拆解委派与业务侧受控 LLM 工作流试点 | [主 Agent 树状编排](../src/orchestration/lead.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
 | 自迭代 | Trace 选题、隔离执行、对账与自动验收 | [运行器](../src/rsi/runner.ts) |
 | 工作台 | 展示层，只消费公开 SDK | [UIG](../apps/uig/src/main.tsx) |
@@ -97,7 +99,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 | 新增工作流 | [add-workflow](../.agents/skills/add-workflow/SKILL.md) | 新领域交付、新步骤链或新执行能力要出现在工作流发现中 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts)、[JSONL 工作流](../src/local/workflow.ts) |
 | 新增 RSI 选题 | [add-rsi-topic](../.agents/skills/add-rsi-topic/SKILL.md) | 从一条真实 Trace 登记选题、调整受控范围或评测配方 | [选题目录](../src/rsi/plan.ts)、[选题器](../src/rsi/continuous.ts)、[可信评测](../src/rsi/review.ts) |
 | 发版与回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md) | 已验收候选要打包上线，或需要核对、回滚活动发行 | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw)、[操作手册](operations.md) |
-| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/008_goal_specs.sql)、[任务仓储](../src/postgres/tasks.ts) |
+| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/010_shared_context_and_approvals.sql)、[任务仓储](../src/postgres/tasks.ts) |
 
 使用约定：
 
@@ -148,6 +150,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 [发行脚本](../scripts/aap-release.mjs)的 v2 在 v1 的受控根之外追加 `harness/` 与 `.agents/skills/`，并由清单逐文件登记 SHA-256。
 
 - v2 清单只把实际存在的可变层写入 `entry.harness` / `entry.skills`，两者都可能缺省；清单未声明的根仍按 v1 的受控集合校验。
+- v10 在 v2 清单中追加可选的独立 `uig` 产物元数据（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`），按 `dist/uig/` 排序路径与文件摘要确定性汇总校验；历史 v1 与不含 `uig` 字段的早期 v2 发行跳过该项校验，继续保持完全向下兼容与可回滚。
 - v1 发行始终按自己的根集合校验，因此历史 v1 发行可以在 v2 之后继续 `verify`、`activate` 与 `rollback`。回滚只移动本机活动指针，不改写任何发行目录。
 - 类型声明见[发行类型](../scripts/aap-release.d.mts)；操作顺序见[操作手册](operations.md#发布与回滚)。
 
@@ -245,5 +248,42 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - **Tier 1（Dev $k=1$ 筛选）**：串行运行 Dev 套件并过[统计门禁](../src/rsi/stats-gate.ts)的 `evaluateDevGate`，未过返回 `tier1_failed` 且零 Epoch 消耗；多分支时确定性选出唯一胜出者进入 Tier 2。
 - **Tier 2（盲测终审与无偏更新）**：进入即扣减 1 次 Epoch 预算并计入 Ladder $T$；先跑 `k=1` 序贯早停（遥测无效、配对不全、三维成本超 `1.5x` 硬熔断或无净胜且未降本 $\ge 15\%$ 即淘汰，严禁补跑 `k=2,3,4`）；通过后补跑 `k=2,3` 执行 `evaluateStatisticalGate` 与剥离 `manifest` 后的盲审门禁；Mode A 停在 `awaiting_human_signoff` 不提前跑 `k=4`；仅 Mode B 获准晋级时补跑独立 `k=4` 并用 `extractUnbiasedBaseline(k=2,3,4)` 更新基线缓存、写入分舱 Archive（明细进 `_restricted/`，低比特摘要进 `summaries/`）与事后诊断校准矩阵。
 - **Epoch 换代锚定对照**：启用新代题库时，调用 `runEpochRolloverAnchor` 对当前 `Incumbent` 与创世 `Baseline_0` 做题目级配对 Cluster Bootstrap 对照，计算 `verifiedNetGeneralization` 并将 `anchorComparison` 随新纪元注册写入[试验仓储](../src/rsi/experiments.ts)。
+
+## 十、v10 中态骨架与协同能力
+
+本节记录 M1（v10）合流的五大板块中态骨架能力，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线。运维步骤见[操作手册](operations.md#v10-中态协同与外部受理运维)，系统归属见[现行架构](architecture.md#v10-中态骨架与协同能力)。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| 共享上下文与人工审批 | `shared_contexts` 两级权限隔离、禁私有草稿与 `approval_requests` 幂等终态审批门禁 | [010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql) · [context.ts](../src/postgres/context.ts) · [approvals.ts](../src/postgres/approvals.ts) | [上下文与审批测试](../tests/context-approvals.test.ts) |
+| 外部副作用受理层 | 前置人工审批门禁 + `PgLedger` 四步状态机与受控 ACP 权威动作适配器（默认 `dry-run`） | [external-action.ts](../src/execution/external-action.ts) | [外部副作用测试](../tests/external-action.test.ts) |
+| 业务侧 LLM 试点 | `local.llm-brief.v1` 经 TCB Local LLM Proxy 转发、权威遥测 fail-closed 与 Dev Trace 脱敏回流 | [llm-workflow.ts](../src/local/llm-workflow.ts) | [LLM 工作流测试](../tests/llm-workflow.test.ts) |
+| 树状主 Agent 编排 | `agent.lead-orchestrate.v1` 拆解/审批门禁/委派/验收，及任务树、上下文、审批与收件箱 API/SDK | [lead.ts](../src/orchestration/lead.ts) · [HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) | [树状编排测试](../tests/orchestration.test.ts) |
+| UIG 决策聚合与独立摘要 | 仅经 `@aap/sdk` 承接「待我决定」收件箱与任务树视图；`aap-release` v2 校验 `uig.fileCount` 与 `uig.bundleSha256` | [工作台](../apps/uig/src/main.tsx) · [发行脚本](../scripts/aap-release.mjs) · [发行类型](../scripts/aap-release.d.mts) | [发行测试](../tests/release.test.ts) |
+
+### 外置共享上下文与一等公民人工审批红线
+
+- **只追加表结构**：[010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql) 追加 `shared_contexts` 与 `approval_requests`，已在[迁移入口](../src/postgres/migrate.ts)按序登记，绝不修改 `001`–`009`。
+- **两级权限围栏与私有草稿阻断**：[context.ts](../src/postgres/context.ts) 的 `PgSharedContext` 强制写入纯 JSON 对象并拒收顶层 `_private`、`scratchpad` 或任意深度的 `privateDraft: true`；读取仅允许同项目 `project` 作用域、本任务、`project_shared` 可见记录或显式授权的上游任务 ID，越权统一抛 `ContextAccessDenied`。
+- **幂等建单与不可变终态**：[approvals.ts](../src/postgres/approvals.ts) 的 `PgApprovals` 按 `idempotency_key` 幂等创建审批请求，终态（`approved` / `rejected` / `cancelled`）一经落库不可改写；`assertApproved` 校验任务归属与 `approved` 状态，作为外部副作用与编排委派的硬门禁。
+
+### 外部副作用四步状态机与零重发红线
+
+- [external-action.ts](../src/execution/external-action.ts) 的 `createGuardedExternalExecutor` 强制按序执行：① 契约预校验；② 默认开启的人工审批硬门禁（未批零触碰账本、零派发）；③ `PgLedger` 四步状态机（`reserve` 预留预算 → `dispatch` 持久化派发意图 → 单次外部调用 → 按权威 `receiptId` 执行 `settle` 或异常时 `markUnknown`）。
+- 操作一旦登账进入 `dispatching` / `unknown` / 终态，严禁重发第二次外部请求，重复调用自动转入只读 `reconcile`（`adapter.inspect`）对账收敛。`createAcpAuthorityAdapter` 默认运行在零网络 `dry-run` 沙箱模式，`live` 模式仅接受 `https://` 或 `http://127.0.0.1` 端点且不触碰 `src/mv/`。
+
+### 业务侧 LLM 工作流代理与遥测红线
+
+- [llm-workflow.ts](../src/local/llm-workflow.ts) 定义 `local.llm-brief.v1`（`prepare → execute → verify`），与 HTTP 边界共享 `parseLlmBriefInput` / `acceptsLlmBriefInput`（不做静默截断）。
+- `execute` 强制通过本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发请求，禁止直连非回环上游；上游缺失权威 `usage`、`telemetryValid !== true`、预算超限（HTTP 429）或会话吊销一律 fail-closed，绝不产出零成本伪造结果。
+- `verify` 原子落盘 JSON 交付物并核对 SHA-256，可选调用 `exportSanitizedBusinessTrace` 将脱敏摘要写入 Dev Archive（仅写 `dev/` 分舱，绝不触碰 `_restricted/`）。
+
+### 树状主 Agent 编排、UIG 收件箱与发行 v2 UIG 摘要
+
+- [lead.ts](../src/orchestration/lead.ts) 定义 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`）：校验项目标识、子任务上限与 DAG 无环、核对递归委派深度上限并将拆解计划写入共享上下文；启用 `requireApproval` 时在 `delegate` 签发 `direction` 审批后立即抛 `LeadApprovalPendingError` 释放 Worker 租约，人工批准后经 `advanceLeadApprovalStep` 安全重规划续跑，最终在 `verify` 独立核对委派记录、跨任务依赖、共享上下文与 JSON 回执 SHA-256。
+- [HTTP](../src/server/http.ts) 与 [SDK](../packages/sdk/src/index.ts) 暴露任务树（`/api/v1/tasks/:id/tree`）、共享上下文（`/api/v1/tasks/:id/contexts`、`/api/v1/contexts`）、审批（`/api/v1/approvals`、`/api/v1/approvals/:id/decision`）与「待我决定」聚合收件箱（`/api/v1/inbox`），UIG 仅通过 `@aap/sdk` 消费，保持零直连服务端红线。
+- [发行脚本](../scripts/aap-release.mjs)（[发行类型](../scripts/aap-release.d.mts)）在 v2 清单追加 `uig` 字段（`entry`、`fileCount`、`bundleSha256`），由 `computeUigMetadata` 按 `dist/uig/` 排序路径与文件 SHA-256 确定性汇总；校验时任何前端静态资源篡改、缺失、多余或摘要不符均被拒绝，历史 v1 与不含 `uig` 的早期 v2 发行跳过该校验以保证向下兼容回滚。
 
 

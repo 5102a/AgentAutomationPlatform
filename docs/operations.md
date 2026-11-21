@@ -43,6 +43,8 @@ const stream = aap.eventsUrl(id, task.cursor);
 
 重试保留原请求幂等键。查询任务用 `GET /api/v1/tasks/:id`，事件使用 `GET /api/v1/tasks/:id/events?after=<cursor>`。支持用 `Last-Event-ID` 断线续读。提交交付决定前绑定当前版本和对应产物 SHA。已上线的版本、路线图、候选分别看 `GET /api/v1/version`、`GET /api/v1/aap/roadmap`、`GET /api/v1/aap/improvements`。
 
+M1（v10）新增的协同与治理端点同样走 `@aap/sdk` 与本机 API：任务树看 `GET /api/v1/tasks/:id/tree`，受权共享上下文读写走 `GET /api/v1/tasks/:id/contexts` 与 `POST /api/v1/contexts`，人工审批与决策提交走 `GET /api/v1/approvals` 与 `POST /api/v1/approvals/:id/decision`，UIG「待我决定」聚合收件箱统一读取 `GET /api/v1/inbox`（同时汇总待审批请求与待终验任务）。
+
 ## 运行和恢复 RSI
 
 - 开启 `AAP_RSI_ENABLED=1` 时使用已登记的 Trace 规则。设置 `AAP_RSI_CONTINUOUS=0` 可暂停持续迭代。T3 配置见 [.env.example](../.env.example)。配置值应使用经核验的实际本机路径及 provider。
@@ -67,6 +69,15 @@ v8 新增四个服务端模块以收口 Track B 元进化闭环：[根因归纳�
 - **反作弊审计与 Mode A/B 终审纪律**：Tier 0 必跑 `auditCandidateDiff` 拦截 TCB/作用域越界、伪造 `RSI_RESULT` stdout、硬编码题号/评测路径/敏感环境读取与超过 400 行的补丁（零 Epoch 消耗）。进入 Tier 2 终审后，Mode A 严禁调用同源 Critic 自动放行，候选停在 `awaiting_human_signoff` 等待人工终审且不提前补跑 `k=4`；仅在 Mode B 异构策略下调度物理盲审 Critic（仅见 `diffText` 与 `changedFiles`，不见预注册 `manifest` 与分数），通过后才补跑独立 `k=4` 并按 `k=2,3,4` 刷新无偏基线缓存。
 - **STOP 熔断、Epoch 预算与换代锚定**：Mode A 连续失败达到策略阈值即触发 STOP 熔断（`stopped_by_breaker`），必须人工介入审计后方可恢复；默认单分支 `M=1`，仅连续 2 轮无进展后解锁 `M=2` 串行分支。当 `epoch_budget_exhausted` 发生（纪元封存或额度耗尽）时，严禁强行解锁旧纪元，应发布新代仓库外题库并通过 `runEpochRolloverAnchor` 对 `Incumbent` 与 `Baseline_0` 做跨代配对锚定对照，确认 `verifiedNetGeneralization` 后再登记新纪元。详细契约见[工程 Harness v8 章节](harness.md#九v8-闭环编排与反作弊安全)。
 
+### v10 中态协同与外部受理运维
+
+M1（v10）新增外置共享上下文、一等公民人工审批、外部副作用四步状态机、业务侧受控 LLM 工作流与树状主 Agent 编排，对应回归测试（[上下文与审批测试](../tests/context-approvals.test.ts)、[外部副作用测试](../tests/external-action.test.ts)、[LLM 工作流测试](../tests/llm-workflow.test.ts)、[树状编排测试](../tests/orchestration.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾。
+
+- **共享上下文与审批迁移**：启动前执行 `migrate` 自动应用只追加迁移 [010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)（新增 `shared_contexts` 与 `approval_requests`）。[context.ts](../src/postgres/context.ts) 阻断未授权跨单读与私有草稿字段（`_private`、`scratchpad`、`privateDraft: true`）；[approvals.ts](../src/postgres/approvals.ts) 保证终态不可篡改，审批未通过时严禁人工绕过数据库放行。
+- **树状编排与审批暂停续跑**：[lead.ts](../src/orchestration/lead.ts) 提供 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`）。当任务启用 `requireApproval` 时，委派步骤登记 `direction` 审批后立即释放 Worker 租约，不在执行器内阻塞占用连接；操作者在 UIG「待我决定」聚合收件箱（`GET /api/v1/inbox`）或通过 `POST /api/v1/approvals/:id/decision` 批准后，由 `advanceLeadApprovalStep` / 重规划推进版本续跑委派与独立验收，并可在任务树视图（`GET /api/v1/tasks/:id/tree`）核对子任务与跨任务依赖。
+- **外部副作用受理与只读对账**：[external-action.ts](../src/execution/external-action.ts) 要求先经 `ApprovalGate` 校验，再通过 `PgLedger` 四步状态机执行；一旦超时或返回未知状态（`unknown`），严禁重发第二次外部写请求，只允许调用只读 `reconcile` 查证回执后结算或释放。内置 ACP 权威动作适配器默认以零网络 `dry-run` 沙箱运行，不影响 `src/mv/` 的只读边界。
+- **业务侧 LLM 试点开关与脱敏回流**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`，Worker 仅在显式配置 `AAP_LLM_BRIEF_ENABLED=1`（可选 `AAP_LLM_BRIEF_MODEL`、`AAP_LLM_ARCHIVE_ROOT`）时注册能力。执行强制经本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发，缺失权威 `usage` 或触发预算熔断一律 fail-closed；脱敏 Trace 仅回流至 Dev Archive `dev/` 分舱，严禁触碰 `_restricted/`。详细契约见[工程 Harness v10 章节](harness.md#十v10-中态骨架与协同能力)。
+
 ## 验证
 
 ```text
@@ -76,7 +87,7 @@ pythonw.exe scripts/windows.pyw docs-check
 pythonw.exe scripts/windows.pyw harness-check
 ```
 
-`test` 与 [package.json 的 test 清单](../package.json)一致。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+`test` 与 [package.json 的 test 清单](../package.json)一致（共 25 份回归测试，含 v10 新增的共享上下文与审批、外部副作用受理、受控 LLM 试点及树状编排测试）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
 
 `harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线，以及迁移序号和登记一致性。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
@@ -103,6 +114,7 @@ pythonw.exe scripts/windows.pyw release status
 [发行脚本](../scripts/aap-release.mjs)当前产出 v2 清单：在 v1 的受控根（`dist`、`migrations`、`packages`）之外，追加 `harness/` 与 `.agents/skills/` 两个可变 Harness 层，并逐文件登记 SHA-256。
 
 - 两个可变层只在源检出中实际存在且非空时才进入发行，并在 `entry.harness` / `entry.skills` 中声明；缺省即表示该层未随本次发行打包。
+- v10 在 v2 清单中追加独立 `uig` 产物元数据（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`），由 `computeUigMetadata` 基于 `dist/uig/` 下全部排序文件与 SHA-256 确定性汇总；`verify` 时若 `dist/uig/` 任意资源被篡改、缺失、多出或与 `uig.fileCount` / `uig.bundleSha256` 不符即拒绝激活；历史 v1 与不含 `uig` 字段的早期 v2 发行（如 v6–v9）跳过该项校验，保持完全向下兼容与可回滚（回归见[发行测试](../tests/release.test.ts)）。
 - v1 清单始终按自己的受控根集合校验。历史 v1 发行在 v2 之后仍可 `verify`、`activate` 与 `rollback`，因此升级到 v2 不要求重打旧版本。
 - 回滚只移动本机活动指针，不改写任何发行目录；已存在的发行永不覆盖。类型声明见[发行类型](../scripts/aap-release.d.mts)。
 - Windows 启动器在激活后注入 `AAP_RELEASE_SHA` 与 `AAP_RELEASE_ROOT`，服务与 Worker 都从同一发行目录解析入口。

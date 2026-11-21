@@ -32,15 +32,15 @@ flowchart LR
 | --- | --- |
 | 任务内核 | 步骤计划、租约循环和执行接口。[Core](../packages/core/src/index.ts) |
 | HTTP 和程序接入 | Fastify、工作流发现、请求校验和 SSE。[HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) · [协议类型](../packages/sdk/src/types.ts) |
-| 持久状态 | 任务、计划版本、依赖、委派、步骤、游标、账本和评测。[PgTasks](../src/postgres/tasks.ts) · [迁移](../migrations/) · [账本](../src/postgres/ledger.ts) |
-| 执行与领域能力 | 本地 Worker 与可替换执行后端。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) |
-| UIG | SDK 消费端和展示层。流程卡片可替换成未来通用组件或图，不改变执行契约。[工作台](../apps/uig/src/main.tsx) · [自迭代视图](../apps/uig/src/improvements-view.tsx) |
+| 持久状态 | 任务、计划版本、依赖、委派、步骤、游标、账本、评测、外置共享上下文与人工审批。[PgTasks](../src/postgres/tasks.ts) · [迁移](../migrations/) · [上下文与审批迁移](../migrations/010_shared_context_and_approvals.sql) · [账本](../src/postgres/ledger.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
+| 执行与领域能力 | 本地 Worker、可替换执行后端、受控外部副作用受理、业务侧 LLM 试点与树状主 Agent 编排。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) · [主 Agent 树状编排](../src/orchestration/lead.ts) |
+| UIG | SDK 消费端和展示层，承载「待我决定」聚合收件箱（审批与终验）与任务树视图；不改变执行契约。[工作台](../apps/uig/src/main.tsx) · [自迭代视图](../apps/uig/src/improvements-view.tsx) |
 | RSI | Trace 选题、隔离执行、独立评测、对账和自动验收。[选题](../src/rsi/continuous.ts) · [运行器](../src/rsi/runner.ts) · [评测](../src/rsi/review.ts) · [T3](../src/rsi/executor.ts) |
 | RSI 策略与沙箱 | 角色模型策略、双作用域可变层与不可自改 TCB 清单。[策略红线](../src/rsi/policy.ts) · [本地 LLM Proxy](../src/rsi/llm-proxy.ts) · [闭卷 Prompt 与只读 Harness 根](../src/rsi/runner.ts) |
 | RSI 试验与归档 | 双模式试验、逐题评测与纪元预算仓储；Dev 与 Held-out/OOD 的物理分舱与单向信息流。[试验仓储](../src/rsi/experiments.ts) · [归档守卫](../src/rsi/archive.ts) · [试验迁移](../migrations/009_rsi_experiments.sql) |
 | RSI 盲测与统计门禁 | 仓库外四层盲测契约、SHA-256 锁与去 `.git` 沙箱、宿主机独占回执、分车道调度与统计门禁。[基准类型](../src/rsi/bench-types.ts) · [盲测沙箱](../src/rsi/bench-sandbox.ts) · [盲测调度](../src/rsi/bench-runner.ts) · [统计门禁](../src/rsi/stats-gate.ts) |
 | RSI 闭环编排与反作弊 | Dev 只读根因归纳、P1 声明式/无凭据子进程插件隔离、确定性反作弊与 Mode A/B 盲审、Tier 0/1/2 元进化漏斗与换代锚定。[根因归纳器](../src/rsi/digester.ts) · [插件沙箱](../src/rsi/plugin-sandbox.ts) · [反作弊门禁](../src/rsi/anti-hack.ts) · [元进化编排器](../src/rsi/meta-loop.ts) |
-| 发行 | 版本打包、校验、指针切换与回滚。[发行脚本](../scripts/aap-release.mjs) · [Windows 启动器](../scripts/windows.pyw) |
+| 发行 | 版本打包、校验（含 v2 独立 `uig.bundleSha256` / `uig.fileCount` 摘要）、指针切换与回滚。[发行脚本](../scripts/aap-release.mjs) · [发行类型](../scripts/aap-release.d.mts) · [Windows 启动器](../scripts/windows.pyw) |
 
 共享事实进入 PostgreSQL。产物字节独立保存，按哈希验收。Agent 私有草稿留在执行会话，跨 Agent 交接把结果和版本写进任务记录。项目知识、静态规则和验收摘要进 Git。
 
@@ -93,5 +93,17 @@ v8 在 v6 策略/归档与 v7 盲测/统计门禁之上补齐 Track B（Meta-Lev
 - [元进化编排器](../src/rsi/meta-loop.ts)：`runMetaEvolutionCycle` 按序编排前置 STOP 熔断与 Epoch 预算检查、默认 `M=1`（连续 2 轮无进展解锁 `M=2` 串行）的 Tier 0 确定性门禁、Tier 1 Dev 筛选、Tier 2 扣预算 → `k=1` 序贯早停 → `k=2,3` 统计门禁与盲审门禁 → 仅 Mode B 获准晋级时补跑 `k=4` 更新无偏基线缓存并落盘分舱 Archive 与诊断校准；另提供 `runEpochRolloverAnchor` 在 Epoch 换代时对 `Incumbent` 与 `Baseline_0` 做跨代锚定对照并登记新纪元。
 
 详细契约见[工程 Harness 的 v8 能力](harness.md#九v8-闭环编排与反作弊安全)，日常运维与红队金丝雀校验见[操作手册](operations.md#元进化闭环与反作弊运维)。
+
+## v10 中态骨架与协同能力
+
+M1（v10）在单机底座与 Track B 元进化之上打通目标中态五大板块骨架，全部服务端模块遵守 `packages/core` 零第三方依赖与 `apps/uig` 仅消费 `@aap/sdk` 的红线：
+
+- **外置共享上下文与一等公民人工审批**：只追加迁移 [010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql) 新增 `shared_contexts` 与 `approval_requests` 表；[context.ts](../src/postgres/context.ts)（`PgSharedContext`）实施 `task` / `project` 两级权限围栏，阻断未授权跨单读与私有草稿写入（`_private`、`scratchpad`、`privateDraft: true`）；[approvals.ts](../src/postgres/approvals.ts)（`PgApprovals`）按 `idempotency_key` 幂等建单，终态不可篡改，并提供 `assertApproved` 硬门禁。
+- **统一外部副作用受理层**：[external-action.ts](../src/execution/external-action.ts) 抽象 `ExternalActionAdapter`、`createGuardedExternalExecutor` 与 `createAcpAuthorityAdapter`；前置强制人工审批校验，再走 `PgLedger` 四步状态机（`reserve → dispatch → 外部调用 → settle/markUnknown`），超时或未知回执严禁重发、仅允许只读 `reconcile` 对账收敛；ACP 适配器默认运行于零网络 `dry-run` 沙箱，不触碰 `src/mv/`。
+- **业务侧受控 LLM 工作流试点**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`（`prepare → execute → verify`），强制经本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发并按权威 `usage` 计量，缺失遥测或预算超限一律 fail-closed，原子落盘 JSON 产物按 SHA-256 验收，并支持 `exportSanitizedBusinessTrace` 将脱敏业务摘要回流至 Dev Archive（仅写 `dev/`，绝不触碰 `_restricted/`）。
+- **树状主 Agent 编排与协同 API/SDK**：[lead.ts](../src/orchestration/lead.ts) 实现 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`），在拆解阶段校验子任务 DAG 无环与委派深度上限并将计划写入共享上下文，委派阶段可选触发 `direction` 审批并释放 Worker 租约等待人工决定（批准后经 `advanceLeadApprovalStep` 重入续跑），最终独立核对委派记录、跨任务依赖、共享上下文与回执哈希。[HTTP](../src/server/http.ts) 与 [SDK](../packages/sdk/src/index.ts) 同步装配任务树（`/api/v1/tasks/:id/tree`）、共享上下文（`/api/v1/tasks/:id/contexts`、`/api/v1/contexts`）、审批（`/api/v1/approvals`、`/api/v1/approvals/:id/decision`）与决策聚合收件箱（`/api/v1/inbox`）端点。
+- **UIG 决策聚合与独立前端产物摘要**：UIG 仅经 `@aap/sdk` 承接「待我决定」聚合收件箱（汇总待审批请求与待终验任务）与任务树视图；[发行脚本](../scripts/aap-release.mjs)（类型见 [发行类型](../scripts/aap-release.d.mts)）在 v2 清单追加独立 `uig` 元数据（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`），对 `dist/uig/` 全量文件做确定性摘要校验并向下兼容历史 v1 与不含 `uig` 的早期 v2 回滚。
+
+详细契约见[工程 Harness 的 v10 能力](harness.md#十v10-中态骨架与协同能力)，日常运维与验证步骤见[操作手册](operations.md#v10-中态协同与外部受理运维)。
 
 
