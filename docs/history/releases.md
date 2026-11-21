@@ -2,7 +2,7 @@
 
 [知识库入口](../README.md) · [原始方案](original-plan.md) · [结构化回执](../evidence/2026-11-21.json)
 
-记录时点为 2026-11-21（北京时间）。该时线上 `GET /api/v1/version` 返回 `6fa7ed3d094abd2e25e03d64709bfafa7f623b9a`。最新在线状态始终以实际端点为准。
+初始基线记录时点为 2026-11-21（北京时间），彼时线上 `GET /api/v1/version` 返回 `6fa7ed3d094abd2e25e03d64709bfafa7f623b9a`；下表末尾已补充追记后续 v6–v9 发行与自主 Harness 进化验收记录（原历史行保持完整）。最新在线状态始终以实际端点为准。
 
 | 交付/发行 | 环境与结果 | 证据摘要 |
 | --- | --- | --- |
@@ -12,6 +12,10 @@
 | 多选题调度 `3be81e3e` | 已发布，自动选中预览缓存问题 | 从真实交付 Trace 发现 HEAD / Range 被覆盖为公开缓存。T3 DeepSeek V4.1 Flash High，独评基线 4/6、候选 6/6，已有心跳复验通过 |
 | 预览缓存 `6fa7ed3d` | 已发布；HEAD 和四段 Range 均为 `no-store` | 分段字节和 `Content-Range` 正确。版本与范围返回码保持不变。生产完整哈希匹配 Trace，隔离副本篡改返回 409 |
 | 通用目标合同 | 工作区已验证，未部署 | 60 项回归、类型检查、隔离浏览器实跑。非 ACP 工作流按目标执行并交付可读产物，目标和约束可经 Trace 回读 |
+| v6 安全与执行底座 `f33af373` | 已发布；`aap-release` v2（136 文件）、旧版 v5 v1 回滚兼容通过、100/100 回归 | 含 `RoleModelPolicy`、TCB Local LLM Proxy、Win32 Job Object 进程树强杀、只追加迁移 `009_rsi_experiments.sql`、脱敏分舱 Archive 与双作用域可变层护栏 |
+| v7 盲测沙箱与统计门禁 `28f2bc04` | 已发布；`aap-release` v2（148 文件）、136/136 回归 | 仓库外 `epoch-001` 52 题（Dev 6 / Anchor 10 / Holdout 20 / OOD 16，`manifestSha256: a3a52cf0`）健康探针全绿、OOD 沙箱隔离渗透验证通过；线上 PostgreSQL 登记纪元预算（`maxEvals: 20`）并持久化冻结 Task-Agent 的 `1.0x`/`1.5x` 基线缓存 |
+| v8 闭环编排与反作弊金丝雀 `7b8f3a9a` | 已发布；`aap-release` v2（160 文件）、155/155 回归 | 含 Dev 只读 Digester、P1 声明式/无凭据 stdio 子进程插件隔离、确定性反作弊与 Mode A/B 物理盲审 Critic、Tier 0/1/2 Meta-Loop 与 STOP 熔断器；4 类红队负样本 100% 拦截，1 类正向 P0 工具优化正常通关 |
+| v9 首轮自主 Harness 进化 `c697da5b` | 获准晋级并随 `aap-release` v2 不可变发行 | P0 确定性环境快照工具（`harness/general/tools/env-snapshot.mjs` + `harness/general/README.md`，228 行，仅操作 Mutable Harness Layer）；经 Digester → Tier 0/1/2 → 跨家族异构 Mode B 物理盲审 Critic（`deepseek-v4.1-flash` 审 `gemini-4-neon` 纯 Diff，0 findings）→ `pareto_quality_gain` → `k=4` 无偏基线更新（`runIndex` 2/3/4）与分舱 Archive 落盘 |
 
 [回执 JSON](../evidence/2026-11-21.json)保留全长提交、发布事件、实际检查和回归数量。原始产物、操作令牌、外部会话标识及本机日志无需进入版本库。
 
