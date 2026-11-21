@@ -13,7 +13,7 @@ import type { PgLedger } from '../postgres/ledger.ts';
 export type ExperimentTrack = 'object' | 'meta';
 export type ExperimentMode = 'mode-a' | 'mode-b';
 export type ExperimentStatus = 'running' | 'paused_stop' | 'completed' | 'failed' | 'revoked';
-export type CandidateScopeLayer = 'general' | 'repo-aap';
+export type CandidateScopeLayer = 'general' | 'repo-aap' | 'uig' | 'business';
 export type CandidatePriorityTier = 'P0' | 'P1' | 'P2' | 'P3';
 export type CandidateStatus =
   | 'queued' | 'running' | 'tier0_failed' | 'tier1_failed' | 'tier2_running'
@@ -143,7 +143,7 @@ export interface BaselineCacheQuery {
 
 const EXPERIMENT_TRACKS: readonly ExperimentTrack[] = ['object', 'meta'];
 const EXPERIMENT_MODES: readonly ExperimentMode[] = ['mode-a', 'mode-b'];
-const CANDIDATE_SCOPES: readonly CandidateScopeLayer[] = ['general', 'repo-aap'];
+const CANDIDATE_SCOPES: readonly CandidateScopeLayer[] = ['general', 'repo-aap', 'uig', 'business'];
 const CANDIDATE_TIERS: readonly CandidatePriorityTier[] = ['P0', 'P1', 'P2', 'P3'];
 const BENCH_SUITES: readonly BenchSuite[] = ['dev', 'anchor', 'holdout', 'ood'];
 const COMPUTE_TIERS: readonly ComputeTier[] = ['1.0x', '1.5x'];

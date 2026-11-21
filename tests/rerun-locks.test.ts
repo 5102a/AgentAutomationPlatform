@@ -333,3 +333,64 @@ test('jsonlWorkflow 的交付步骤与重跑重建一致，确保重跑不会换
   assert.equal(workflow.deliveryStep, 'verify');
   assert.deepEqual(workflow.steps.map(step => step.key), ['parse', 'summarize', 'verify']);
 });
+
+test('A→B→C 中段 B 已交付被跳过时，C 必须标记 upstream-skipped 且不产生幽灵版本', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const a = await createTask(f.tasks, 'A');
+    await complete(f.tasks, a, f.artifactDir);
+    await deliver(f.tasks, a);
+
+    const b = await createTask(f.tasks, 'B');
+    await f.tasks.bind(b, 1, [{ taskId: a, version: 1 }]);
+    await complete(f.tasks, b, f.artifactDir);
+    await deliver(f.tasks, b);
+
+    const c = await createTask(f.tasks, 'C');
+    await f.tasks.bind(c, 1, [{ taskId: b, version: 1 }]);
+
+    const outcome = await f.rerun.recomputeDownstream(a, 1);
+    assert.deepEqual(outcome.rerun, [], '中段 B 被跳过时 C 不得产生幽灵重跑版本');
+    assert.equal(outcome.skipped.find(item => item.taskId === b)?.reason, 'delivered');
+    assert.equal(outcome.skipped.find(item => item.taskId === c)?.reason, 'upstream-skipped');
+    assert.equal((await f.tasks.snapshot(c)).task.version, 1);
+  } finally {
+    await f.close();
+  }
+});
+
+test('下游依赖链超过 MAX_RERUN_DEPTH（10）时显式抛 TaskConflict，不静默截断', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const chain: string[] = [];
+    for (let i = 0; i <= 11; i += 1) {
+      const id = await createTask(f.tasks, `Node-${i}`);
+      chain.push(id);
+      if (i > 0) {
+        await f.tasks.bind(id, 1, [{ taskId: chain[i - 1], version: 1 }]);
+      }
+    }
+    await assert.rejects(f.rerun.planDownstream(chain[0], 1), error =>
+      error instanceof TaskConflict && /超过上限/.test(error.message));
+  } finally {
+    await f.close();
+  }
+});
+
+test('链中深层节点含未知工作流时前置拦截，前置节点不产生半截重跑', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const a = await createTask(f.tasks, 'A');
+    const b = await createTask(f.tasks, 'B');
+    const c = await createTask(f.tasks, 'C');
+    await f.tasks.bind(b, 1, [{ taskId: a, version: 1 }]);
+    await f.tasks.bind(c, 1, [{ taskId: b, version: 1 }]);
+    await f.pools[0].query("UPDATE tasks SET workflow='unknown.workflow.v1' WHERE id=$1", [c]);
+
+    await assert.rejects(f.rerun.recomputeDownstream(a, 1), /未登记自动重跑规则/);
+    assert.equal((await f.tasks.snapshot(b)).task.version, 1, 'B 不得留下半截重跑版本');
+    assert.equal((await f.tasks.snapshot(c)).task.version, 1);
+  } finally {
+    await f.close();
+  }
+});

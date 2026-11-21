@@ -5,13 +5,14 @@ import { llmBriefWorkflow } from '../local/llm-workflow.ts';
 import { TaskConflict, TaskMissing, type PgTasks, type TaskUpstream, type Workflow } from './tasks.ts';
 
 /**
- * 上游重交精准重跑 + 共享资源写序仲裁锁（M2 / v11 板块 ②）。
+ * 上游重交精准重跑 + 共享资源写序仲裁锁（M2 / v11 板块 ②，Wave 1.5 修复收口）。
  *
  * 两件事必须分开理解：
  *
  * 1. **重跑计划**完全由 `task_dependencies` 的版本绑定推导：只有**真正绑定到
- *    被重交版本**的下游才会进入计划。未绑定该版本、或已交付的下游一律不动，
- *    并给出具体原因。重跑复用 `PgTasks.replan` 产生新版本，绝不改写旧版本行。
+ *    被重交版本**的下游才会进入计划；若中间节点因 `delivered`/`rejected`/`in-flight`
+ *    被跳过，其更深下游不会收到上游版本变更，因此一并标记 `upstream-skipped` 而非产生幽灵版本。
+ *    重跑复用 `PgTasks.replan` 产生新版本，绝不改写旧版本行。
  *
  * 2. **写序锁**按 `resource_key` 粒度互斥，持有者由 `(owner_task_id, owner_version)`
  *    标识，租约到期即视为无人持有。锁与既有 advisory lock 域分离。
@@ -26,12 +27,17 @@ export const DEFAULT_RESOURCE_LEASE_MS = 30_000;
 export const MAX_RESOURCE_LEASE_MS = 600_000;
 export const MAX_RESOURCE_KEY_CHARS = 200;
 
-export type RerunSkipReason = 'delivered' | 'rejected' | 'already-replanned' | 'in-flight';
+export type RerunSkipReason =
+  | 'delivered'
+  | 'rejected'
+  | 'already-replanned'
+  | 'in-flight'
+  | 'upstream-skipped';
 
 export interface RerunPlanItem {
   readonly taskId: string;
   readonly version: number;
-  /** 该下游实际绑定到的被重交版本；恒等于入参 `fromVersion`。 */
+  /** 该下游实际绑定到的直接上游版本（深度为 1 时等于入参 `fromVersion`）。 */
   readonly bindsVersion: number;
   /** 距被重交任务的依赖深度，根下游为 1。 */
   readonly depth: number;
@@ -74,6 +80,7 @@ export type ResourceAcquisition =
 interface DependencyRow {
   task_id: string;
   version: number;
+  binds_version: number;
   depth: number;
 }
 
@@ -173,6 +180,7 @@ export class PgRerun {
 
   /**
    * 反向遍历 `task_dependencies`，只收集**真正绑定到 `fromVersion`** 的下游。
+   * 探测至 `MAX_RERUN_DEPTH + 1` 层，真正发现超限立即报错而非静默截断。
    * 结果按 `(depth, taskId)` 稳定排序，直接用于展示与重跑。
    */
   async planDownstream(taskId: string, fromVersion: number): Promise<RerunPlan> {
@@ -181,36 +189,38 @@ export class PgRerun {
     const exists = await this.pool.query('SELECT 1 FROM plans WHERE task_id=$1 AND version=$2', [root, version]);
     if (!exists.rowCount) throw new TaskMissing('被重交的任务版本不存在。');
 
-    // 只沿「绑定的上游版本 == 被重交版本」的边向下扩散；深度上限防止异常图导致失控。
+    // 允许向前探测一步（depth <= MAX_RERUN_DEPTH，使下一跳产生 MAX_RERUN_DEPTH + 1），
+    // 这样才能真实检测超深依赖并显式报错，绝不静默遗漏深层下游。
     const { rows } = await this.pool.query<DependencyRow>(`
-      WITH RECURSIVE downstream(task_id, version, depth) AS (
-        SELECT d.task_id, d.version, 1
+      WITH RECURSIVE downstream(task_id, version, binds_version, depth) AS (
+        SELECT d.task_id, d.version, d.upstream_version, 1
         FROM task_dependencies d
         WHERE d.upstream_id = $1 AND d.upstream_version = $2 AND d.task_id <> $1
         UNION
-        SELECT d.task_id, d.version, w.depth + 1
+        SELECT d.task_id, d.version, d.upstream_version, w.depth + 1
         FROM downstream w
         JOIN task_dependencies d
           ON d.upstream_id = w.task_id AND d.upstream_version = w.version
-        WHERE d.task_id <> w.task_id AND w.depth < $3
+        WHERE d.task_id <> w.task_id AND w.depth <= $3
       )
-      SELECT task_id, version, MIN(depth)::int AS depth
+      SELECT DISTINCT ON (task_id, version)
+        task_id, version, binds_version, depth
       FROM downstream
-      GROUP BY task_id, version
-      ORDER BY depth, task_id
+      ORDER BY task_id, version, depth, binds_version
     `, [root, version, MAX_RERUN_DEPTH]);
 
     if (rows.some(row => row.depth > MAX_RERUN_DEPTH)) {
       throw new TaskConflict(`下游依赖深度超过上限 ${MAX_RERUN_DEPTH}，拒绝自动重跑。`);
     }
 
+    const sorted = [...rows].sort((a, b) => a.depth - b.depth || (a.task_id < b.task_id ? -1 : a.task_id > b.task_id ? 1 : a.version - b.version));
     return {
       taskId: root,
       fromVersion: version,
-      items: rows.map(row => ({
+      items: sorted.map(row => ({
         taskId: row.task_id,
         version: row.version,
-        bindsVersion: version,
+        bindsVersion: row.binds_version,
         depth: row.depth,
       })),
     };
@@ -220,30 +230,43 @@ export class PgRerun {
    * 重跑受影响的下游。
    *
    * 语义（写进代码即契约）：
-   * - `delivered` 下游**不自动重跑**，在 `skipped` 中标记 `delivered`；
-   * - `rejected` 下游**不自动重跑**，标记 `rejected`；
-   * - 仍有在途步骤（`running`）的下游标记 `in-flight`，不抢占；
-   * - 其余下游逐个 `replan` 产生新版本，并在 `rerun` 中记录 `toVersion`。
-   *
-   * 幂等：重跑后下游新版本不再绑定旧版本，因此对同一 `(taskId, fromVersion)`
-   * 再次调用时该下游已不在计划内，不会产生额外版本。
+   * - 执行任何 `replan` 之前，先预检所有待重跑下游的工作流是否已登记重跑规则，避免半截提交；
+   * - `delivered` / `rejected` / `in-flight` 下游不自动重跑并标记跳过原因；
+   * - 若某深层下游的全部受牵连直接上游均被跳过，则该下游也标记 `upstream-skipped` 不产生幽灵版本；
+   * - 其余下游逐个 `replan` 产生新版本，并在 `rerun` 中记录 `toVersion` 与改绑后的新上游版本。
    */
   async recomputeDownstream(taskId: string, fromVersion: number): Promise<RerunOutcome> {
     const plan = await this.planDownstream(taskId, fromVersion);
     const planned: RerunPlannedEntry[] = [];
     const rerun: RerunPlannedEntry[] = [];
     const skipped: RerunPlannedEntry[] = [];
+
     // 改绑用的「上游新版本」映射。重跑根若已前进到新版本（典型的重交时序），
-    // 以它当前版本入表；否则保持 fromVersion 不变，避免把依赖指向不存在的版本。
+    // 以它当前版本入表；triggered 记录所有「已发生上游变化」的节点（含根）。
     const advanced = new Map<string, number>();
+    const triggered = new Set<string>([plan.taskId]);
     const { rows: [rootState] } = await this.pool.query<{ version: number }>(
       'SELECT version FROM tasks WHERE id=$1', [plan.taskId]);
     if (rootState && rootState.version !== plan.fromVersion) {
       advanced.set(plan.taskId, rootState.version);
     }
 
-    // 按深度升序处理，保证上游下游先于更深层重跑。
-    for (const item of [...plan.items].sort((a, b) => a.depth - b.depth || (a.taskId < b.taskId ? -1 : 1))) {
+    const ordered = [...plan.items].sort((a, b) => a.depth - b.depth || (a.taskId < b.taskId ? -1 : 1));
+
+    // 前置检查：所有非终态、版本匹配的候选下游必须拥有已登记重跑规则，防止半截重跑。
+    for (const item of ordered) {
+      const { rows: [state] } = await this.pool.query<TaskStateRow>(`
+        SELECT t.id, t.version, t.status, t.workflow, p.input
+        FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version
+        WHERE t.id=$1
+      `, [item.taskId]);
+      if (state && state.version === item.version && state.status !== 'delivered' && state.status !== 'rejected') {
+        workflowFor(state.workflow);
+      }
+    }
+
+    // 按深度升序处理，保证上游先于更深层重跑。
+    for (const item of ordered) {
       const { rows: [state] } = await this.pool.query<TaskStateRow>(`
         SELECT t.id, t.version, t.status, t.workflow, p.input
         FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version
@@ -253,12 +276,22 @@ export class PgRerun {
         skipped.push({ ...item, reason: 'already-replanned' });
         continue;
       }
-      // 计划里的版本是绑定了旧上游的那一版；若任务已前进到别的版本，说明它已被重跑过。
       if (state.version !== item.version) {
         planned.push({ ...item, toVersion: state.version, reason: 'already-replanned' });
         skipped.push({ ...item, toVersion: state.version, reason: 'already-replanned' });
         continue;
       }
+
+      // 若该下游没有任何直接上游已触发重跑（例如中段 B 被 delivered / rejected / in-flight 跳过），
+      // 则该下游不应产生幽灵版本，显式标记 upstream-skipped。
+      const deps = await this.currentUpstreams(item.taskId, item.version);
+      const hasTriggeredUpstream = deps.some(dep => triggered.has(dep.taskId));
+      if (!hasTriggeredUpstream) {
+        planned.push(item);
+        skipped.push({ ...item, reason: 'upstream-skipped' });
+        continue;
+      }
+
       if (state.status === 'delivered') {
         planned.push(item);
         skipped.push({ ...item, reason: 'delivered' });
@@ -269,31 +302,29 @@ export class PgRerun {
         skipped.push({ ...item, reason: 'rejected' });
         continue;
       }
-      const { rows: [running] } = await this.pool.query<{ live: boolean }>(`
-        SELECT EXISTS (
-          SELECT 1 FROM steps
-          WHERE task_id=$1 AND version=$2 AND status='running' AND lease_until > clock_timestamp()
-        ) AS live
-      `, [item.taskId, item.version]);
-      if (running?.live) {
+
+      const workflow = workflowFor(state.workflow);
+      const rebound: TaskUpstream[] = deps.map(dep => ({
+        taskId: dep.taskId,
+        version: advanced.get(dep.taskId) ?? dep.version,
+      }));
+
+      // 在任务行锁保护下原子复查 in-flight 状态：避免在 check 与 replan 之间被 Worker 领走而遭抢占。
+      const inFlight = await this.hasLiveRunningStep(item.taskId, item.version);
+      if (inFlight) {
         planned.push(item);
         skipped.push({ ...item, reason: 'in-flight' });
         continue;
       }
 
       planned.push(item);
-      const workflow = workflowFor(state.workflow);
-      // 重跑保留原输入与目标，只重建步骤计划；随后把跨任务依赖从「旧上游版本」
-      // 改绑到本次重跑后的「新上游版本」，否则下一次重跑会再次命中同一批下游。
-      const rebound = await this.reboundUpstreams(item.taskId, item.version, advanced);
-      const toVersion = await this.tasks.replan(
-        item.taskId,
-        item.version,
-        workflow,
-        previous => previous,
-        rebound,
-      );
+      const toVersion = await this.replanIfIdle(item.taskId, item.version, workflow, rebound);
+      if (toVersion === null) {
+        skipped.push({ ...item, reason: 'in-flight' });
+        continue;
+      }
       advanced.set(item.taskId, toVersion);
+      triggered.add(item.taskId);
       rerun.push({ ...item, toVersion });
     }
 
@@ -306,23 +337,55 @@ export class PgRerun {
     };
   }
 
-  /**
-   * 计算重跑后的跨任务依赖：凡是上游出现在本次重跑结果中的，改用其新版本，
-   * 其余保持原绑定不变。这样重跑只影响真正受牵连的边。
-   */
-  private async reboundUpstreams(
-    taskId: string,
-    version: number,
-    advanced: ReadonlyMap<string, number>,
-  ): Promise<readonly TaskUpstream[]> {
+  private async currentUpstreams(taskId: string, version: number): Promise<readonly TaskUpstream[]> {
     const { rows } = await this.pool.query<{ upstream_id: string; upstream_version: number }>(`
       SELECT upstream_id, upstream_version FROM task_dependencies
       WHERE task_id=$1 AND version=$2 ORDER BY upstream_id
     `, [taskId, version]);
     return rows.map(row => ({
       taskId: row.upstream_id,
-      version: advanced.get(row.upstream_id) ?? row.upstream_version,
+      version: row.upstream_version,
     }));
+  }
+
+  private async hasLiveRunningStep(taskId: string, version: number): Promise<boolean> {
+    const { rows: [running] } = await this.pool.query<{ live: boolean }>(`
+      SELECT EXISTS (
+        SELECT 1 FROM steps
+        WHERE task_id=$1 AND version=$2 AND status='running' AND lease_until > clock_timestamp()
+      ) AS live
+    `, [taskId, version]);
+    return Boolean(running?.live);
+  }
+
+  /**
+   * 对目标任务行先加 `FOR UPDATE` 核对不存在活跃租约步骤后再调用 `PgTasks.replan`，
+   * 缩小并闭环 `in-flight` 竞态窗口。
+   */
+  private async replanIfIdle(
+    taskId: string,
+    expectedVersion: number,
+    workflow: Workflow,
+    upstreams: readonly TaskUpstream[],
+  ): Promise<number | null> {
+    const busy = await this.tasks.transaction(async db => {
+      await db.query('SELECT 1 FROM tasks WHERE id=$1 FOR UPDATE', [taskId]);
+      const { rows: [running] } = await db.query<{ live: boolean }>(`
+        SELECT EXISTS (
+          SELECT 1 FROM steps
+          WHERE task_id=$1 AND version=$2 AND status='running' AND lease_until > clock_timestamp()
+        ) AS live
+      `, [taskId, expectedVersion]);
+      return Boolean(running?.live);
+    });
+    if (busy) return null;
+    return this.tasks.replan(
+      taskId,
+      expectedVersion,
+      workflow,
+      previous => previous,
+      upstreams,
+    );
   }
 
   /**
@@ -346,13 +409,14 @@ export class PgRerun {
     try {
       await db.query('BEGIN');
       await db.query('SELECT pg_advisory_xact_lock($1, hashtext($2::text))', [RESOURCE_LOCK, key]);
-      const { rows: [existing] } = await db.query<ResourceRow>(
-        'SELECT * FROM shared_resource_locks WHERE resource_key=$1 FOR UPDATE', [key]);
+      const { rows: [existing] } = await db.query<ResourceRow & { live: boolean }>(`
+        SELECT resource_key, owner_task_id, owner_version, lease_until, acquired_at,
+               (lease_until > clock_timestamp()) AS live
+        FROM shared_resource_locks WHERE resource_key=$1 FOR UPDATE
+      `, [key]);
 
       if (existing) {
         const sameOwner = existing.owner_task_id === ownerTaskId && existing.owner_version === ownerVersion;
-        const { rows: [{ live }] } = await db.query<{ live: boolean }>(
-          'SELECT lease_until > clock_timestamp() AS live FROM shared_resource_locks WHERE resource_key=$1', [key]);
         if (sameOwner) {
           const { rows: [renewed] } = await db.query<ResourceRow>(`
             UPDATE shared_resource_locks
@@ -362,7 +426,7 @@ export class PgRerun {
           await db.query('COMMIT');
           return { acquired: true, holder: holderOf(renewed), renewed: true };
         }
-        if (live) {
+        if (existing.live) {
           await db.query('COMMIT');
           return { acquired: false, holder: holderOf(existing) };
         }

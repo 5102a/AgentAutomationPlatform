@@ -7,6 +7,7 @@ import {
   ROUTING_PROFILES,
   routePlan,
   routeSubtask,
+  RoutingBudgetError,
   routingInputSchema,
   selectReplacement,
   type RoutingProfileId,
@@ -25,11 +26,12 @@ function plan(overrides: Record<string, unknown> = {}) {
   };
 }
 
-test('三档 profile 齐备且能力集单调递增', () => {
+test('三档 profile 齐备、含 modelTier 且能力集单调递增', () => {
   const ids: RoutingProfileId[] = ['economy', 'balanced', 'deep'];
   for (const id of ids) {
     const profile = ROUTING_PROFILES[id];
     assert.equal(profile.id, id);
+    assert.ok(['light', 'standard', 'frontier'].includes(profile.modelTier));
     assert.ok(profile.maxCostMinor > 0);
     assert.ok(profile.maxSteps > 0);
     assert.ok(profile.capabilities.length > 0);
@@ -41,18 +43,36 @@ test('三档 profile 齐备且能力集单调递增', () => {
   for (const capability of bal) assert.ok(deep.has(capability), 'deep 必须覆盖 balanced 的能力');
 });
 
-test('按成本与能力选出最低可行档，并在 rejected 中给出具体原因', () => {
-  // maxDepth=2 只有 balanced/deep 满足；economy 的 maxDepth=1 会被显式否决。
+test('宽松预算 maxDepth=2 不会强迫简单子任务升档，按最低可行成本选 economy', () => {
   const decision = routePlan(plan());
   assert.equal(decision.subtasks.length, 1);
   const [routed] = decision.subtasks;
   assert.equal(routed.key, 'extract');
-  assert.equal(routed.profile, 'balanced');
+  assert.equal(routed.profile, 'economy');
+  assert.equal(routed.modelTier, 'light');
   assert.equal(routed.rule, 'budget-fit');
-  // 否决原因必须具体：economy 因深度不足被拒，而不是被静默跳过。
-  assert.ok(routed.rejected.some(item =>
-    item.profile === 'economy' && item.reason.startsWith('depth_insufficient:1<2')), JSON.stringify(routed.rejected));
+  assert.equal(routed.requiredDepth, 1);
   assert.match(decision.decisionDigest, /^[a-f0-9]{64}$/);
+});
+
+test('子任务声明 requiredDepth=2 时拒绝 economy 并给出 depth_insufficient 具体原因', () => {
+  const decision = routePlan(plan({
+    subtasks: [{ key: 'nested', capabilities: ['local.jsonl-summary.v1'], inputUnits: 500, requiredDepth: 2 }],
+  }));
+  const [routed] = decision.subtasks;
+  assert.equal(routed.profile, 'balanced');
+  assert.equal(routed.modelTier, 'standard');
+  assert.ok(routed.rejected.some(item =>
+    item.profile === 'economy' && item.reason === 'depth_insufficient:1<2'), JSON.stringify(routed.rejected));
+
+  // 子任务 requiredDepth 超过预算 maxDepth 时显式 fail-closed 报错。
+  assert.throws(
+    () => routePlan(plan({
+      budget: { maxCostMinor: 200, maxSteps: 8, maxDepth: 1 },
+      subtasks: [{ key: 'too-deep', capabilities: ['local.jsonl-summary.v1'], inputUnits: 100, requiredDepth: 2 }],
+    })),
+    RoutingBudgetError,
+  );
 });
 
 test('deepIntent 优先选 deep 档，且理由是 deep-intent', () => {
@@ -61,10 +81,11 @@ test('deepIntent 优先选 deep 档，且理由是 deep-intent', () => {
     budget: { maxCostMinor: 400, maxSteps: 8, maxDepth: 3 },
   }), 'reason');
   assert.equal(routed.profile, 'deep');
+  assert.equal(routed.modelTier, 'frontier');
   assert.equal(routed.rule, 'deep-intent');
 });
 
-test('同输入两次调用的 decisionDigest 完全一致', () => {
+test('同输入两次调用的 decisionDigest 完全一致，顺序变化改变摘要', () => {
   const input = plan({
     subtasks: [
       { key: 'b', capabilities: ['local.jsonl-summary.v1'], inputUnits: 10 },
@@ -74,7 +95,6 @@ test('同输入两次调用的 decisionDigest 完全一致', () => {
   const first = routePlan(input);
   const second = routePlan(JSON.parse(JSON.stringify(input)));
   assert.equal(first.decisionDigest, second.decisionDigest);
-  // 子任务顺序变化必须改变摘要（顺序是语义的一部分）。
   const reordered = routePlan({
     ...input,
     subtasks: [...input.subtasks].reverse(),
@@ -82,41 +102,57 @@ test('同输入两次调用的 decisionDigest 完全一致', () => {
   assert.notEqual(first.decisionDigest, reordered.decisionDigest);
 });
 
-test('预算不足时不静默降档：显式记录 budget-exceeded 并保留能力档位', () => {
-  const decision = routePlan(plan({
-    budget: { maxCostMinor: 1, maxSteps: 2, maxDepth: 1 },
-    subtasks: [{ key: 'heavy', capabilities: ['local.jsonl-summary.v1'], inputUnits: 100000 }],
-  }));
-  const [routed] = decision.subtasks;
-  assert.ok(routed.rule.startsWith('budget-exceeded:'), `实际 rule=${routed.rule}`);
-  assert.ok(decision.rule.startsWith('budget-exceeded:heavy'));
-  // 每一档的成本都超出 1 minor 预算，且必须逐档给出具体数字而非笼统失败。
-  const reasons = routed.rejected.map(item => item.reason).join('|');
-  assert.match(reasons, /budget_exceeded:\d+>1/);
-  assert.equal(routed.rejected.length, 3, '三个档位都应留下具体否决原因');
-  // 显式降档记录不能改变「能力仍被满足」这一事实：选中的档必须支持声明能力。
-  assert.ok(ROUTING_PROFILES[routed.profile].capabilities.includes('local.jsonl-summary.v1'));
+test('单任务超预算与计划级总成本/总步数超预算均显式 fail-closed 抛错', () => {
+  // 1. 单任务超预算：必须抛 RoutingBudgetError 并附带每档具体否决信号。
+  let caught: unknown = null;
+  try {
+    routePlan(plan({
+      budget: { maxCostMinor: 1, maxSteps: 2, maxDepth: 1 },
+      subtasks: [{ key: 'heavy', capabilities: ['local.jsonl-summary.v1'], inputUnits: 100000 }],
+    }));
+  } catch (error) {
+    caught = error;
+  }
+  assert.ok(caught instanceof RoutingBudgetError, '单任务超预算必须抛出 RoutingBudgetError');
+  assert.equal(caught.rejected.length, 3, '三个档位都应留下具体否决原因');
+  assert.match(caught.rejected.map(r => r.reason).join('|'), /budget_exceeded:\d+>1|profile_cost_exceeded/);
+
+  // 2. 计划级总成本超预算：每个子任务单独都 <= 40，但 4 个加总 = 160 > 100，必须显式拦截。
+  assert.throws(
+    () => routePlan(plan({
+      budget: { maxCostMinor: 100, maxSteps: 8, maxDepth: 2 },
+      subtasks: [
+        { key: 's1', capabilities: ['local.jsonl-summary.v1'], inputUnits: 80000 }, // eco cost = 40
+        { key: 's2', capabilities: ['local.jsonl-summary.v1'], inputUnits: 80000 }, // eco cost = 40
+        { key: 's3', capabilities: ['local.jsonl-summary.v1'], inputUnits: 80000 }, // eco cost = 40
+      ],
+    })),
+    error => error instanceof RoutingBudgetError && /总估算成本/.test(error.message),
+  );
+
+  // 3. 计划级总步数超预算：3 个子任务各 1 步，但 maxSteps = 2，必须显式拦截。
+  assert.throws(
+    () => routePlan(plan({
+      budget: { maxCostMinor: 500, maxSteps: 2, maxDepth: 2 },
+      subtasks: [
+        { key: 's1', capabilities: ['local.jsonl-summary.v1'], inputUnits: 10 },
+        { key: 's2', capabilities: ['local.jsonl-summary.v1'], inputUnits: 10 },
+        { key: 's3', capabilities: ['local.jsonl-summary.v1'], inputUnits: 10 },
+      ],
+    })),
+    error => error instanceof RoutingBudgetError && /总估算步数/.test(error.message),
+  );
 });
 
-test('步数超预算时给出 steps_exceeded 而非只有成本原因', () => {
+test('能力缺失记录 capability_missing；全部档位均不支持时整体抛错', () => {
   const routed = routeSubtask(plan({
-    budget: { maxCostMinor: 1000, maxSteps: 1, maxDepth: 1 },
-    subtasks: [{
-      key: 'multi',
-      capabilities: ['local.llm-brief.v1'],
-      inputUnits: 10,
-    }],
-  }), 'multi');
-  // local.llm-brief.v1 让步数=1，但 economy 不支持该能力；balanced/deep 步数均为 1，
-  // 因此这里应当正常路由，不应出现 steps_exceeded。
-  assert.ok(!routed.rejected.some(item => item.reason.startsWith('steps_exceeded')));
-  assert.ok(ROUTING_PROFILES[routed.profile].capabilities.includes('local.llm-brief.v1'));
+    budget: { maxCostMinor: 1000, maxSteps: 2, maxDepth: 2 },
+    subtasks: [{ key: 'llm', capabilities: ['local.llm-brief.v1'], inputUnits: 10 }],
+  }), 'llm');
+  assert.equal(routed.profile, 'balanced');
   assert.ok(routed.rejected.some(item =>
-    item.profile === 'economy' && item.reason.startsWith('capability_missing:local.llm-brief.v1')),
-  'economy 缺该能力时必须留下 capability_missing 原因');
-});
+    item.profile === 'economy' && item.reason === 'capability_missing:local.llm-brief.v1'));
 
-test('能力缺失时整体失败，不返回部分决策', () => {
   assert.throws(
     () => routePlan(plan({
       subtasks: [{ key: 'unknown', capabilities: ['workflow.not-registered.v1'], inputUnits: 1 }],
@@ -125,15 +161,19 @@ test('能力缺失时整体失败，不返回部分决策', () => {
   );
 });
 
-test('失败替换至多一次，第二次抛错', () => {
+test('失败替换至多一次、受预算约束，且 budget_exceeded 严禁升档', () => {
+  const subtask = { key: 'extract', capabilities: ['local.jsonl-summary.v1'], inputUnits: 20000 };
   const first = selectReplacement(
-    { key: 'extract', from: 'economy', replacements: 0 },
+    { key: 'extract', from: 'economy', replacements: 0, subtask },
     { key: 'extract', signal: 'timeout', detail: '超过 90s' },
+    { maxCostMinor: 50, maxSteps: 4, maxDepth: 2 },
   );
   assert.equal(first.from, 'economy');
   assert.equal(first.to, 'balanced');
+  assert.equal(first.modelTier, 'standard');
   assert.match(first.decisionDigest, /^[a-f0-9]{64}$/);
 
+  // 第二次替换必须抛错。
   assert.throws(
     () => selectReplacement(
       { key: 'extract', from: 'balanced', replacements: MAX_REPLACEMENTS_PER_SUBTASK },
@@ -141,16 +181,30 @@ test('失败替换至多一次，第二次抛错', () => {
     ),
     /已替换过一次/,
   );
-});
 
-test('不可换档修复的信号直接拒绝，最高档无档可升也拒绝', () => {
+  // 升档后超出预算包络必须抛 RoutingBudgetError。
   assert.throws(
     () => selectReplacement(
-      { key: 'extract', from: 'economy', replacements: 0 },
-      { key: 'extract', signal: 'capability_missing' },
+      { key: 'extract', from: 'economy', replacements: 0, subtask },
+      { key: 'extract', signal: 'timeout' },
+      { maxCostMinor: 10, maxSteps: 4, maxDepth: 2 },
     ),
-    /不可通过换档修复/,
+    RoutingBudgetError,
   );
+
+  // budget_exceeded / capability_missing / validation_failed 均不可通过升档修复。
+  for (const signal of ['budget_exceeded', 'capability_missing', 'validation_failed'] as const) {
+    assert.throws(
+      () => selectReplacement(
+        { key: 'extract', from: 'economy', replacements: 0 },
+        { key: 'extract', signal },
+      ),
+      /不可通过升档替换修复/,
+    );
+  }
+});
+
+test('最高档无档可升及子任务 key 不匹配直接拒绝', () => {
   assert.throws(
     () => selectReplacement(
       { key: 'extract', from: 'deep', replacements: 0 },
@@ -168,23 +222,17 @@ test('不可换档修复的信号直接拒绝，最高档无档可升也拒绝',
 });
 
 test('非法输入全部 fail-closed', () => {
-  // 未知字段
   assert.throws(() => parseRoutingInput({ ...plan(), extra: true }), /Schema/);
-  // 负预算
   assert.throws(() => parseRoutingInput(plan({ budget: { maxCostMinor: -1, maxSteps: 8, maxDepth: 2 } })), /Schema/);
-  // 非有限数字（JSON 无法表示，但直接构造对象可以）
   assert.throws(
     () => parseRoutingInput(plan({ budget: { maxCostMinor: Number.POSITIVE_INFINITY, maxSteps: 8, maxDepth: 2 } })),
     /Schema/,
   );
-  // 小数步数预算
   assert.throws(() => parseRoutingInput(plan({ budget: { maxCostMinor: 100, maxSteps: 1.5, maxDepth: 2 } })), /Schema/);
-  // 空能力集合
   assert.throws(
     () => parseRoutingInput(plan({ subtasks: [{ key: 'a', capabilities: [], inputUnits: 1 }] })),
     /Schema|至少声明一个能力/,
   );
-  // 重复 key
   assert.throws(
     () => parseRoutingInput(plan({
       subtasks: [
@@ -194,7 +242,6 @@ test('非法输入全部 fail-closed', () => {
     })),
     /重复/,
   );
-  // 重复能力
   assert.throws(
     () => parseRoutingInput(plan({
       subtasks: [{ key: 'a', capabilities: ['local.jsonl-summary.v1', 'local.jsonl-summary.v1'], inputUnits: 1 }],

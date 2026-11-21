@@ -994,6 +994,71 @@ test('revoked authorization is refused by reserve with zero external calls', { s
   }
 });
 
+test('Git inspect() 遇到目标 ref 指向不同 commit 时返回 unknown，绝不误结算账本', { skip: skipPg }, async () => {
+  const git = await gitFixture();
+  const f = await pgFixture();
+  try {
+    const ledger = f.connect();
+    await migrate(ledger.pool);
+    await ledger.openBudget('acct-git-mismatch', 300);
+    await ledger.grant({
+      authorizationId: 'auth-git-mismatch',
+      subject: 'agent-worker',
+      action: 'git.push-ref',
+      scope: 'repo:aap-bare',
+      budgetAccount: 'acct-git-mismatch',
+    });
+
+    const adapter = await createGitAuthorityAdapter(gitOptions(git, { mode: 'live' }));
+    const req = makeRequest({
+      key: 'git-mismatch-op',
+      externalRequestId: 'git-mismatch-req',
+      authorizationId: 'auth-git-mismatch',
+      budgetAccount: 'acct-git-mismatch',
+      amountMinor: 50,
+      payload: {
+        artifactSha256: 'b'.repeat(64),
+        sourceRef: 'refs/heads/main',
+        commitIsh: git.commit,
+      },
+    });
+
+    // 模拟外部状态：账本已登账 dispatching/unknown，但裸仓目标 ref 实际指向了 otherCommit。
+    await ledger.reserve({
+      key: req.key,
+      authorizationId: req.authorizationId,
+      subject: req.subject,
+      action: req.action,
+      scope: req.scope,
+      budgetAccount: req.budgetAccount,
+      amountMinor: req.amountMinor,
+    });
+    await ledger.dispatch(req.key, req.externalRequestId);
+    await ledger.markUnknown(req.key, 'simulated timeout');
+    await runTool('git', [`--git-dir=${git.barePath}`, 'update-ref', `refs/aap/ops/${req.externalRequestId}`, git.otherCommit], git.barePath);
+
+    const executor = createGuardedExternalExecutor({
+      ledger,
+      adapter,
+      approvalGate: approvedGate,
+    });
+    const reconciled = await executor.reconcile(req);
+    assert.equal(reconciled.status, 'unknown', 'ref 指向不匹配 commit 时绝不能误判成功');
+    assert.match(reconciled.reason ?? '', /不一致/);
+    const op = await ledger.operation(req.key);
+    assert.equal(op?.status, 'unknown', '账本必须保留 unknown 而非被误结算为 succeeded');
+    assert.deepEqual(await ledger.budget('acct-git-mismatch'), {
+      account: 'acct-git-mismatch',
+      capMinor: 300,
+      reservedMinor: 50,
+      spentMinor: 0,
+    });
+  } finally {
+    await f.teardown();
+    await rm(git.root, { recursive: true, force: true });
+  }
+});
+
 // ---------------------------------------------------------------------------
 // PgLedger fixture (isolated schema per test, mirrors tests/external-action.test.ts)
 // ---------------------------------------------------------------------------

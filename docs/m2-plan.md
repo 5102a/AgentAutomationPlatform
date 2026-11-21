@@ -58,9 +58,9 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 
 ### 2.4 UIG 独立发版 + 首轮自迭代（板块 ④）
 
-- **独立发版通道**：`aap-release` 增加 UIG 独立打包/校验/激活/回滚子命令，产物与主发行分目录、各自摘要；主发行缺少 UIG 时仍可启动（回退到内置 `dist/uig`）。
-- **`uig` 可变层**：`src/rsi/policy.ts` 的作用域表增加 `uig → ['apps/uig/src/']`，并保持 TCB 清单优先、`apps/uig` 只允许 `@aap/sdk` 的红线由 `harness-check` 继续守。
-- **首轮自迭代**：新增 UIG 选题与评测配方，评测指标=浏览器端到端决策耗时（同一隔离 schema、可清理产物），候选必须由跨家族盲审通过后才能晋级。
+- **独立发版通道**：`aap-release` 增加 UIG 独立打包/校验/激活/回滚子命令（`uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status`），产物落在 `.local/releases/uig/<bundleSha256>/`，指针落在 `.local/releases/uig-active.json`，与主发行 `active.json` 互不牵连；无独立 UIG 指针时自动回退到主发行内置 `dist/uig`。
+- **`uig` 可变层与迁移**：新增只追加迁移 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 扩展 `rsi_candidates.scope_layer` 支持 `uig` 与 `business`（兼顾 M3）；`src/rsi/policy.ts` 同步补齐 v8–v11 的 `TCB_IMMUTABLE_PATHS` 并将 `uig → ['apps/uig/src/']`、`business → ['harness/business/']` 纳入作用域判定，`apps/uig` 只依赖 `@aap/sdk` 的红线继续由 `harness-check` 守卫。
+- **首轮自迭代**：扩展 [browser.e2e.ts](../tests/browser.e2e.ts) 建立「待我决定」审批 + 任务树验收的浏览器端到端决策步数/耗时基线；UIG RSI 候选须经 Tier 0（`vite build` + `check-harness`）+ 浏览器基线实测 + 跨家族盲审通过后晋级，并走 UIG 独立通道发版验证。
 
 ### 2.5 纪元轮换（板块 ⑤）
 
@@ -78,13 +78,12 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 | `v11b-rerun-locks` | ② | `migrations/011_rerun_and_resource_locks.sql`、`src/postgres/migrate.ts`、`src/postgres/rerun.ts`、`tests/rerun-locks.test.ts` | 只追加迁移；`recomputeDownstream` 只重建绑定旧版本的下游且顺序稳定；资源锁幂等获取、租约失效自动释放、并发互斥；隔离 PG 回归全绿 |
 | `v11c-authority-adapters` | ③ | `src/execution/authority-adapters.ts`、`tests/authority-adapters.test.ts` | Git 裸仓与 Webhook 两适配器，复用既有四步状态机；真实撤权拒绝、超时 `unknown` 二次调用只对账、HMAC 与幂等键校验；真实 `git` 与本机回环 HTTP 实测 |
 
-**Wave 1 已交付（2026-11-21）**，实际契约与验收结果：
+**Wave 1 + Wave 1.5 修复收口（2026-11-21）**，实际契约与验收结果：
 
-- [router.ts](../src/orchestration/router.ts)：`ROUTING_PROFILES` 三档（`economy` / `balanced` / `deep`）、`parseRoutingInput` / `acceptsRoutingInput`、`routePlan` / `routeSubtask`、`selectReplacement`。否决原因一律给具体信号（`capability_missing:<caps>`、`budget_exceeded:<need>><limit>`、`steps_exceeded`、`depth_insufficient`）；无法同时满足能力与预算时选最低可用档并把计划级 `rule` 记为 `budget-exceeded:<keys>`，不静默降档。`decisionDigest` 由规范化输入与选中结果确定性计算。[测试](../tests/router.test.ts) 11 条。
-- [rerun.ts](../src/postgres/rerun.ts) 与 [011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql)：`planDownstream` 只沿**真实绑定到该版本**的 `task_dependencies` 反向遍历（深度上限 10）；`recomputeDownstream` 复用 `PgTasks.replan` 产生新版本，并把下游依赖改绑到上游新版本（否则同一版本会被重复命中）；`delivered` / `rejected` / `in-flight` 显式跳过并记录原因。资源锁按 `resource_key` 互斥，支持续租、租约过期抢占、幂等释放与 `withResource` 兜底释放，咨询锁域 `92614011`。[测试](../tests/rerun-locks.test.ts) 10 条。
-- [authority-adapters.ts](../src/execution/authority-adapters.ts)：`createGitAuthorityAdapter`（默认 `dry-run`，live 仅写本机裸仓 ref；绝对路径、逐组件符号链接、裸仓标记与 `git` 自检；`execFile` + `shell: false` + `windowsHide: true` + 显式超时）与 `createWebhookAuthorityAdapter`（默认 `dry-run`，live 仅 `https:` 或回环，HMAC-SHA256 + `Idempotency-Key`；2xx 缺 `receiptId` 一律 `unknown`）。两者都实现既有 `ExternalActionAdapter`，**未改动四步状态机**。[测试](../tests/authority-adapters.test.ts) 8 条，含真实 `PgLedger` 的「超时 → unknown → 只对账零重发」与撤权拦截。
-
-收口验证：`pnpm check`、构建、`docs-check`（449 链接）、`harness-check`（491 链接、11 份迁移）与全量回归 **203/203** 通过（`windows-tree` 需启动器注入的 `AAP_RSI_PYTHONW`，属环境前置）。
+- [router.ts](../src/orchestration/router.ts)：`ROUTING_PROFILES` 三档（`economy` / `balanced` / `deep`，附 `modelTier` 与单任务成本上限）、`parseRoutingInput` / `acceptsRoutingInput`、`routePlan` / `routeSubtask`、`selectReplacement`。Wave 1.5 修正了四项关键语义：① 计划级 `totalCostMinor` / `totalSteps` 与单任务均强制 fail-closed（超预算抛 `RoutingBudgetError`，不静默放行）；② 深度按子任务自身 `requiredDepth`（默认 1）判定，`budget.maxDepth` 严格作为上限而非最小要求；③ `selectReplacement` 严禁对 `budget_exceeded` 升档且升档校验预算包络；④ 否决原因一律给出具体信号。[测试](../tests/router.test.ts)全覆盖。
+- [rerun.ts](../src/postgres/rerun.ts) 与 [011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql)：`planDownstream` 探测至 `MAX_RERUN_DEPTH + 1`（超 10 层显式抛 `TaskConflict`，不静默截断）；`recomputeDownstream` 前置校验所有候选工作流避免半截重跑，中段节点被跳过（`delivered`/`rejected`/`in-flight`）时其更深下游显式标 `upstream-skipped` 不产生幽灵版本，并用行锁复查收敛 `in-flight` 竞态；资源锁支持续租、过期抢占、幂等释放（锁域 `92614011`）。[测试](../tests/rerun-locks.test.ts)全覆盖。
+- [authority-adapters.ts](../src/execution/authority-adapters.ts)：`createGitAuthorityAdapter`（默认 `dry-run`，live 仅写本机裸仓 ref；Wave 1.5 修复 `inspect()` 必须核对回读 commit 与请求目标一致否则返 `unknown` 禁止误结算，并优先解析绝对 `gitPath`）与 `createWebhookAuthorityAdapter`（默认 `dry-run`，live 仅 `https:` 或回环，HMAC-SHA256 + `Idempotency-Key`）。[测试](../tests/authority-adapters.test.ts)全覆盖。
+- [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 与 [policy.ts](../src/rsi/policy.ts)：补齐 v8–v11 `TCB_IMMUTABLE_PATHS` 纵深清单，并将 `rsi_candidates.scope_layer` 扩展至 `general` / `repo-aap` / `uig` / `business`。
 
 ### Wave 2（两路，依赖 Wave 1 接口）
 
@@ -96,8 +95,8 @@ Wave 1 交付后，Wave 2 只需按以下接口对接，不再改 Wave 1 的模�
 
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v11d-orchestration-api` | ①+② | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`tests/orchestration-v11.test.ts` | 编排工作流接入路由选型与重跑/锁；新增 `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、路由决策回读端点；SDK 同步；端到端覆盖「上游重交 → 只重跑受影响下游」 |
-| `v11e-uig-release-track` | ④ | `scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`src/rsi/policy.ts`、`tests/release-uig-track.test.ts` | UIG 独立打包/校验/激活/回滚；`uig` 可变层纳入作用域判定；主发行与 UIG 发行独立摘要、互不回滚；回归覆盖篡改拒绝与双通道回滚 |
+| `v11d-orchestration-api` | ①+② | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`tests/orchestration-v11.test.ts` | 编排工作流接入路由选型与重跑/锁，统一写入 `rootTaskId` 与 `decisionDigest` 关联键；新增 `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、`GET /api/v1/tasks/:id/routing`；SDK 同步；端到端覆盖「上游重交 → 只重跑受影响下游」 |
+| `v11e-uig-release-track` | ④ | `scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`scripts/windows.pyw`、`tests/release-uig-track.test.ts`、`tests/browser.e2e.ts` | UIG 独立打包/校验/激活/回滚（`.local/releases/uig/` + `uig-active.json`）；主发行与 UIG 发行双通道独立回滚；扩展 `browser.e2e.ts` 建立「待我决定」+ 任务树决策效率基线 |
 
 ### Wave 3（收口、真实证据与上线）
 
@@ -122,9 +121,9 @@ Wave 1 交付后，Wave 2 只需按以下接口对接，不再改 Wave 1 的模�
 
 M3 是目标中态总验收（Mid-State GA），在 M2 的双轨与动态协作之上收口：
 
-1. **业务 Task-Agent Harness 子轨上线**：与 Coding Harness 共享盲测/统计/反作弊门禁，但题库、指标与预算独立；两条轨道互不污染作用域。
-2. **低风险可逆任务分级自动放行**：同类任务连续达标后按规则自动交付，规则本身入 TCB 或独立策略表，可审计、可一键收紧；高风险任务仍强制人工。
-3. **全链路统一 Trace 钻取**：目标 → Agent 树 → 模型/Token/缓存成本 → 外部回执 → 产物 SHA 一条链可回读，UIG 提供只读钻取视图。
+1. **业务 Task-Agent Harness 子轨上线**：与 Coding Harness 共享盲测/统计/反作弊门禁，但题库、指标与预算独立；复用迁移 `012` 已预留的 `business` 作用域（`harness/business/`），与 Coding / UIG 轨道互不污染。
+2. **低风险可逆任务分级自动放行**：同类纯本地/可逆任务连续达标后按规则自动交付，规则入 TCB 或独立策略表，可审计、可一键收紧；**硬红线：任何涉及不可逆外部副作用（支付、对外发布、外部权威写）的任务永久豁免自动放行，仍强制人工审批**。
+3. **全链路统一 Trace 钻取**：基于 M2 编排层预埋的 `rootTaskId` / `decisionDigest` / `operationKey` 关联键，打通「目标 → Agent 树 → 模型/Token/缓存成本 → 外部回执 → 产物 SHA」回读链，UIG 提供只读钻取视图。
 4. **多单耦合并发 + 审批休眠恢复 + 停机/回滚在途收敛长期压测**，产出中态总验收回执。
 
 详细拆解在 M2 收口后补充到本文档的 M3 章节，避免与 M2 实现细节互相锁定。

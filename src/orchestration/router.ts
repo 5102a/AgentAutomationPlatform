@@ -3,25 +3,31 @@ import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 
 /**
- * 动态组队路由器（M2 / v11 板块 ①）。
+ * 动态组队路由器（M2 / v11 板块 ①，Wave 1.5 修复收口）。
  *
  * 本模块是**纯函数**：不连接数据库、不发起网络请求、不读写文件、不读取环境变量。
  * 它只把「子任务画像 + 预算包络 + 可用能力目录」映射成一个可复现的路由决策，
  * 由编排层（`src/orchestration/lead.ts`）在执行阶段调用并持久化结果。
  *
- * 三条不可妥协的语义：
- * 1. 预算/深度/步数任一超限时，要么显式降档并在 `rule` 中写明，要么直接失败，
- *    **绝不**静默回退到最贵档；
- * 2. 子任务声明的能力不在任何 profile 中时必须报错，禁止猜测；
- * 3. 同一子任务在同一计划版本内最多替换一次，第二次替换必须失败。
+ * 四条不可妥协的语义：
+ * 1. 单项与计划级总成本/总步数/深度均严格受预算包络约束，超预算一律显式抛错
+ *    fail-closed，**绝不**静默放行超预算计划或隐式回退到最贵档；
+ * 2. 深度检查按子任务自身 `requiredDepth`（默认 1，含编排能力默认 2）判断，
+ *    `budget.maxDepth` 是允许的最大深度上限而非最小要求，避免宽松预算反而强迫升档；
+ * 3. 子任务声明的能力不在任何 profile 中时必须报错，禁止猜测；
+ * 4. 同一子任务在同一计划版本内最多替换一次；`budget_exceeded` / `validation_failed`
+ *    / `capability_missing` 禁止通过升档掩盖，升档替换同样受预算包络约束。
  */
 
 export type RoutingProfileId = 'economy' | 'balanced' | 'deep';
 
 export interface RoutingProfile {
   readonly id: RoutingProfileId;
+  /** 模型档位标签（由执行层映射到受控 RoleModelPolicy / 模型目录）。 */
+  readonly modelTier: 'light' | 'standard' | 'frontier';
   /** 该档相对基准成本的系数；`balanced` 固定为 1。 */
   readonly costFactor: number;
+  /** 单子任务在该档允许的最大估算成本上限（minor units）。 */
   readonly maxCostMinor: number;
   readonly maxSteps: number;
   readonly maxDepth: number;
@@ -31,6 +37,7 @@ export interface RoutingProfile {
 export const ROUTING_PROFILES: Readonly<Record<RoutingProfileId, RoutingProfile>> = {
   economy: {
     id: 'economy',
+    modelTier: 'light',
     costFactor: 0.5,
     maxCostMinor: 50,
     maxSteps: 2,
@@ -39,6 +46,7 @@ export const ROUTING_PROFILES: Readonly<Record<RoutingProfileId, RoutingProfile>
   },
   balanced: {
     id: 'balanced',
+    modelTier: 'standard',
     costFactor: 1,
     maxCostMinor: 120,
     maxSteps: 4,
@@ -47,6 +55,7 @@ export const ROUTING_PROFILES: Readonly<Record<RoutingProfileId, RoutingProfile>
   },
   deep: {
     id: 'deep',
+    modelTier: 'frontier',
     costFactor: 2,
     maxCostMinor: 400,
     maxSteps: 8,
@@ -62,6 +71,16 @@ export const MAX_ROUTING_STEPS = 64;
 export const MAX_ROUTING_COST_MINOR = 1_000_000;
 export const MAX_REPLACEMENTS_PER_SUBTASK = 1;
 export const MAX_ROUTING_DEPTH = 3;
+
+export class RoutingBudgetError extends Error {
+  readonly rejected: readonly RoutingRejection[];
+
+  constructor(message: string, rejected: readonly RoutingRejection[] = []) {
+    super(message);
+    this.name = 'RoutingBudgetError';
+    this.rejected = rejected;
+  }
+}
 
 const subtaskKeySchema = Type.String({
   minLength: 1,
@@ -79,6 +98,8 @@ const subtaskSchema = Type.Object({
   }),
   /** 输入规模提示，用于成本估算；单位由调用方定义（例如行数、字符数）。 */
   inputUnits: Type.Integer({ minimum: 0, maximum: 1_000_000 }),
+  /** 子任务自身所需最小委派深度（默认 1，含树状编排能力时默认 2）。 */
+  requiredDepth: Type.Optional(Type.Integer({ minimum: 1, maximum: MAX_ROUTING_DEPTH })),
   /** 是否需要深任务能力（例如多轮推理）。 */
   deepIntent: Type.Optional(Type.Boolean()),
 }, { additionalProperties: false });
@@ -98,6 +119,7 @@ export const routingInputSchema = Type.Object({
 
 export type RoutingInput = Static<typeof routingInputSchema>;
 export type RoutingSubtask = Static<typeof subtaskSchema>;
+export type RoutingBudget = Static<typeof budgetSchema>;
 
 export interface RoutingRejection {
   readonly profile: RoutingProfileId;
@@ -108,16 +130,18 @@ export interface RoutingRejection {
 export interface RoutedSubtask {
   readonly key: string;
   readonly profile: RoutingProfileId;
+  readonly modelTier: RoutingProfile['modelTier'];
   readonly rule: string;
   readonly estimatedCostMinor: number;
   readonly estimatedSteps: number;
+  readonly requiredDepth: number;
   readonly rejected: readonly RoutingRejection[];
 }
 
 export interface RoutingDecision {
   readonly planKey: string;
   readonly subtasks: readonly RoutedSubtask[];
-  /** 计划级总成本估算；必须落在预算包络内。 */
+  /** 计划级总成本估算；强制落在预算包络内。 */
   readonly totalCostMinor: number;
   readonly totalSteps: number;
   readonly profile: RoutingProfileId;
@@ -141,7 +165,9 @@ export interface RoutingReplacement {
   readonly key: string;
   readonly from: RoutingProfileId;
   readonly to: RoutingProfileId;
+  readonly modelTier: RoutingProfile['modelTier'];
   readonly signal: RoutingFailureSignal;
+  readonly detail?: string;
   readonly decisionDigest: string;
 }
 
@@ -170,9 +196,14 @@ function profileSupports(profile: RoutingProfile, capability: string): boolean {
   return profile.capabilities.includes(capability);
 }
 
+function effectiveRequiredDepth(subtask: RoutingSubtask): number {
+  if (subtask.requiredDepth !== undefined) return subtask.requiredDepth;
+  return subtask.capabilities.includes('agent.lead-orchestrate.v1') ? 2 : 1;
+}
+
 /** 估算单个子任务在指定档位下的步数与成本；纯算术，不读取任何外部状态。 */
 function estimate(profile: RoutingProfile, subtask: RoutingSubtask): { steps: number; costMinor: number } {
-  const steps = Math.min(profile.maxSteps, Math.max(1, subtask.capabilities.length));
+  const steps = Math.max(1, subtask.capabilities.length);
   const baseUnits = Math.max(1, subtask.inputUnits);
   // 单位成本基准 1 minor / 1000 input units，再乘档位系数；向上取整避免低估。
   const rawCost = Math.ceil((baseUnits / 1000) * profile.costFactor) * steps;
@@ -218,13 +249,20 @@ export function acceptsRoutingInput(input: unknown): boolean {
  * 为单个子任务选档。
  *
  * 规则顺序（先到先得，第一条命中即为 `rule`）：
- * 1. `deep-intent`：声明 `deepIntent` 且 `deep` 档满足能力 -> deep；
- * 2. `budget-fit`：从低到高取第一个「能力齐备 + 步数/成本不超预算」的档；
- * 3. 若没有任何档位同时满足能力与预算，则按能力优先选最低可用档，
- *    并在 `rule` 中记为 `budget-exceeded:<profile>`（显式记录，不静默）。
- * 能力完全缺失时直接报错。
+ * 1. 若子任务所需深度 `requiredDepth > budget.maxDepth`，直接 fail-closed 报错；
+ * 2. 逐档检查能力、档位步数/成本上限与预算包络（记录每档具体否决信号）；
+ * 3. `deep-intent`：声明 `deepIntent` 且 `deep` 档可行 -> deep；
+ * 4. `budget-fit`：从低到高取第一个「能力齐备 + 步数/成本/深度均满足」的档；
+ * 5. 若无任何档位可行，抛出 `RoutingBudgetError`（显式失败，绝不静默放行）。
  */
-function routeOne(subtask: RoutingSubtask, budget: RoutingInput['budget']): RoutedSubtask {
+function routeOne(subtask: RoutingSubtask, budget: RoutingBudget): RoutedSubtask {
+  const requiredDepth = effectiveRequiredDepth(subtask);
+  if (requiredDepth > budget.maxDepth) {
+    throw new RoutingBudgetError(
+      `子任务 ${subtask.key} 需要深度 ${requiredDepth}，超过预算允许的最大深度 ${budget.maxDepth}。`,
+    );
+  }
+
   const rejected: RoutingRejection[] = [];
   const capable = PROFILE_ORDER.filter(id => {
     const profile = ROUTING_PROFILES[id];
@@ -243,43 +281,65 @@ function routeOne(subtask: RoutingSubtask, budget: RoutingInput['budget']): Rout
   const feasible = capable.filter(id => {
     const profile = ROUTING_PROFILES[id];
     const { steps, costMinor } = estimate(profile, subtask);
+    if (steps > profile.maxSteps) {
+      rejected.push({ profile: id, reason: `profile_steps_exceeded:${steps}>${profile.maxSteps}` });
+      return false;
+    }
     if (steps > budget.maxSteps) {
       rejected.push({ profile: id, reason: `steps_exceeded:${steps}>${budget.maxSteps}` });
+      return false;
+    }
+    if (costMinor > profile.maxCostMinor) {
+      rejected.push({ profile: id, reason: `profile_cost_exceeded:${costMinor}>${profile.maxCostMinor}` });
       return false;
     }
     if (costMinor > budget.maxCostMinor) {
       rejected.push({ profile: id, reason: `budget_exceeded:${costMinor}>${budget.maxCostMinor}` });
       return false;
     }
-    if (profile.maxDepth < budget.maxDepth) {
-      rejected.push({ profile: id, reason: `depth_insufficient:${profile.maxDepth}<${budget.maxDepth}` });
+    if (profile.maxDepth < requiredDepth) {
+      rejected.push({ profile: id, reason: `depth_insufficient:${profile.maxDepth}<${requiredDepth}` });
       return false;
     }
     return true;
   });
 
   if (subtask.deepIntent === true && feasible.includes('deep')) {
-    const { steps, costMinor } = estimate(ROUTING_PROFILES.deep, subtask);
-    return { key: subtask.key, profile: 'deep', rule: 'deep-intent', estimatedCostMinor: costMinor, estimatedSteps: steps, rejected };
+    const profile = ROUTING_PROFILES.deep;
+    const { steps, costMinor } = estimate(profile, subtask);
+    return {
+      key: subtask.key,
+      profile: 'deep',
+      modelTier: profile.modelTier,
+      rule: 'deep-intent',
+      estimatedCostMinor: costMinor,
+      estimatedSteps: steps,
+      requiredDepth,
+      rejected,
+    };
   }
 
   if (feasible.length > 0) {
     const chosen = feasible[0];
-    const { steps, costMinor } = estimate(ROUTING_PROFILES[chosen], subtask);
-    return { key: subtask.key, profile: chosen, rule: 'budget-fit', estimatedCostMinor: costMinor, estimatedSteps: steps, rejected };
+    const profile = ROUTING_PROFILES[chosen];
+    const { steps, costMinor } = estimate(profile, subtask);
+    return {
+      key: subtask.key,
+      profile: chosen,
+      modelTier: profile.modelTier,
+      rule: 'budget-fit',
+      estimatedCostMinor: costMinor,
+      estimatedSteps: steps,
+      requiredDepth,
+      rejected,
+    };
   }
 
-  // 没有档位同时满足能力与预算：能力优先选最低可用档，但必须显式记录超预算。
-  const fallback = capable[0];
-  const { steps, costMinor } = estimate(ROUTING_PROFILES[fallback], subtask);
-  return {
-    key: subtask.key,
-    profile: fallback,
-    rule: `budget-exceeded:${fallback}`,
-    estimatedCostMinor: costMinor,
-    estimatedSteps: steps,
+  const details = rejected.map(item => `${item.profile}(${item.reason})`).join('; ');
+  throw new RoutingBudgetError(
+    `子任务 ${subtask.key} 无任何档位满足预算或深度约束：${details}`,
     rejected,
-  };
+  );
 }
 
 function highestProfile(ids: readonly RoutingProfileId[]): RoutingProfileId {
@@ -291,16 +351,29 @@ function highestProfile(ids: readonly RoutingProfileId[]): RoutingProfileId {
 }
 
 /**
- * 计划级路由。所有子任务都必须路由成功；任一子任务能力缺失即整体失败，
- * 不返回「部分成功」的决策，避免调用方误用不完整结果。
+ * 计划级路由。所有子任务单项与计划整体（总成本、总步数、深度）都必须落在预算包络内；
+ * 任一子任务能力缺失或预算超限即整体 fail-closed 抛错，不返回超预算决策。
  */
 export function routePlan(input: unknown): RoutingDecision {
   const parsed = parseRoutingInput(input);
   const routed = parsed.subtasks.map(subtask => routeOne(subtask, parsed.budget));
   const totalCostMinor = routed.reduce((sum, item) => sum + item.estimatedCostMinor, 0);
   const totalSteps = routed.reduce((sum, item) => sum + item.estimatedSteps, 0);
+
+  if (totalCostMinor > parsed.budget.maxCostMinor) {
+    throw new RoutingBudgetError(
+      `计划 ${parsed.planKey} 总估算成本 ${totalCostMinor} 超过预算上限 ${parsed.budget.maxCostMinor}。`,
+    );
+  }
+  if (totalSteps > parsed.budget.maxSteps) {
+    throw new RoutingBudgetError(
+      `计划 ${parsed.planKey} 总估算步数 ${totalSteps} 超过预算上限 ${parsed.budget.maxSteps}。`,
+    );
+  }
+
   const profile = highestProfile(routed.map(item => item.profile));
-  const overBudget = routed.filter(item => item.rule.startsWith('budget-exceeded:')).map(item => item.key);
+  const hasDeepIntent = routed.some(item => item.rule === 'deep-intent');
+  const planRule = hasDeepIntent ? 'deep-intent' : 'budget-fit';
 
   const decision = {
     planKey: parsed.planKey,
@@ -308,13 +381,16 @@ export function routePlan(input: unknown): RoutingDecision {
     subtasks: routed.map(item => ({
       key: item.key,
       profile: item.profile,
+      modelTier: item.modelTier,
       rule: item.rule,
       estimatedCostMinor: item.estimatedCostMinor,
       estimatedSteps: item.estimatedSteps,
+      requiredDepth: item.requiredDepth,
     })),
     totalCostMinor,
     totalSteps,
     profile,
+    rule: planRule,
   };
 
   return {
@@ -323,7 +399,7 @@ export function routePlan(input: unknown): RoutingDecision {
     totalCostMinor,
     totalSteps,
     profile,
-    rule: overBudget.length > 0 ? `budget-exceeded:${overBudget.join(',')}` : 'budget-fit',
+    rule: planRule,
     decisionDigest: digestOf(decision),
   };
 }
@@ -338,12 +414,18 @@ export function routeSubtask(input: unknown, key: string): RoutedSubtask {
 /**
  * 失败替换：同一子任务在同一计划版本内至多替换一次。
  *
- * `previous` 必须是该子任务**已经替换过**的结果（`from`）时才会再做一次替换；
- * 第二次调用直接失败。替换只能升档，不能降档到更弱的档位，避免用降级掩盖失败。
+ * - `budget_exceeded`、`validation_failed`、`capability_missing` 不可通过升档掩盖，直接拒绝；
+ * - 升档替换时若提供 `budget` / `subtask`，必须核对目标档位仍在预算与档位上限内，避免替换击穿预算。
  */
 export function selectReplacement(
-  previous: { readonly key: string; readonly from: RoutingProfileId; readonly replacements: number },
+  previous: {
+    readonly key: string;
+    readonly from: RoutingProfileId;
+    readonly replacements: number;
+    readonly subtask?: RoutingSubtask;
+  },
   failure: RoutingFailure,
+  budget?: RoutingBudget,
 ): RoutingReplacement {
   if (previous.replacements >= MAX_REPLACEMENTS_PER_SUBTASK) {
     fail(`子任务 ${previous.key} 已替换过一次，不允许再次替换。`);
@@ -351,18 +433,39 @@ export function selectReplacement(
   if (failure.key !== previous.key) {
     fail(`替换失败信号属于子任务 ${failure.key}，与 ${previous.key} 不匹配。`);
   }
-  if (failure.signal === 'validation_failed' || failure.signal === 'capability_missing') {
-    fail(`子任务 ${previous.key} 的失败信号 ${failure.signal} 不可通过换档修复，需人工处理。`);
+  if (
+    failure.signal === 'validation_failed'
+    || failure.signal === 'capability_missing'
+    || failure.signal === 'budget_exceeded'
+  ) {
+    fail(`子任务 ${previous.key} 的失败信号 ${failure.signal} 不可通过升档替换修复，需人工处理或调整预算。`);
   }
   const fromIndex = PROFILE_ORDER.indexOf(previous.from);
   const to = PROFILE_ORDER[Math.min(PROFILE_ORDER.length - 1, fromIndex + 1)];
   if (to === previous.from) {
     fail(`子任务 ${previous.key} 已在最高档 ${previous.from}，没有更高档位可替换。`);
   }
+
+  const targetProfile = ROUTING_PROFILES[to];
+  if (budget && previous.subtask) {
+    const { steps, costMinor } = estimate(targetProfile, previous.subtask);
+    if (costMinor > budget.maxCostMinor || costMinor > targetProfile.maxCostMinor) {
+      throw new RoutingBudgetError(
+        `子任务 ${previous.key} 升档至 ${to} 后估算成本 ${costMinor} 超过预算或档位上限（budget=${budget.maxCostMinor}, profile=${targetProfile.maxCostMinor}）。`,
+      );
+    }
+    if (steps > budget.maxSteps || steps > targetProfile.maxSteps) {
+      throw new RoutingBudgetError(
+        `子任务 ${previous.key} 升档至 ${to} 后步数 ${steps} 超过预算上限 ${budget.maxSteps}。`,
+      );
+    }
+  }
+
   const payload = {
     key: previous.key,
     from: previous.from,
     to,
+    modelTier: targetProfile.modelTier,
     signal: failure.signal,
     detail: failure.detail ?? null,
   };
@@ -370,6 +473,7 @@ export function selectReplacement(
     key: previous.key,
     from: previous.from,
     to,
+    modelTier: targetProfile.modelTier,
     signal: failure.signal,
     ...(failure.detail !== undefined ? { detail: failure.detail } : {}),
     decisionDigest: digestOf(payload),

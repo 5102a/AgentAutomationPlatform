@@ -131,16 +131,23 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   assert.equal(isTcbProtected('docs/README.md'), false);
 });
 
-test('可变层作用域只允许 general 与 repo-aap 各自的路径', () => {
+test('可变层作用域严格隔离 general / repo-aap / uig / business', () => {
   assert.equal(isMutableHarnessPath('harness/general/prompts/a.md', 'general'), true);
   assert.equal(isMutableHarnessPath('harness/general/a.md', 'repo-aap'), false);
   assert.equal(isMutableHarnessPath('harness/repo-aap/a.md', 'repo-aap'), true);
   assert.equal(isMutableHarnessPath('.agents/skills/add-workflow/SKILL.md', 'repo-aap'), true);
   assert.equal(isMutableHarnessPath('.agents/skills/add-workflow/SKILL.md', 'general'), false);
   assert.equal(isMutableHarnessPath('harness/repo-aap/a.md', 'general'), false);
+  assert.equal(isMutableHarnessPath('apps/uig/src/decision-inbox.tsx', 'uig'), true);
+  assert.equal(isMutableHarnessPath('apps/uig/src/decision-inbox.tsx', 'general'), false);
+  assert.equal(isMutableHarnessPath('apps/uig/src/decision-inbox.tsx', 'repo-aap'), false);
+  assert.equal(isMutableHarnessPath('harness/business/prompts/brief.md', 'business'), true);
+  assert.equal(isMutableHarnessPath('harness/business/prompts/brief.md', 'uig'), false);
   // Never a TCB path, whatever the layer.
-  for (const layer of ['general', 'repo-aap'] as const) {
+  for (const layer of ['general', 'repo-aap', 'uig', 'business'] as const) {
     assert.equal(isMutableHarnessPath('src/rsi/policy.ts', layer), false);
+    assert.equal(isMutableHarnessPath('src/rsi/anti-hack.ts', layer), false);
+    assert.equal(isMutableHarnessPath('src/execution/authority-adapters.ts', layer), false);
     assert.equal(isMutableHarnessPath('../harness/general/a.md', layer), false);
     assert.equal(isMutableHarnessPath('harness/general/../repo-aap/a.md', layer), false);
     assert.equal(isMutableHarnessPath('C:/harness/general/a.md', layer), false);

@@ -141,6 +141,7 @@ export function canAutoApproveWithCritic(policy: RoleModelPolicy): boolean {
 export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'scripts/rsi-eval.mjs',
   'scripts/aap-release.mjs',
+  'scripts/aap-release.d.mts',
   'scripts/windows.pyw',
   'scripts/check-harness.mjs',
   'src/rsi/runner.ts',
@@ -152,8 +153,19 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/rsi/llm-proxy.ts',
   'src/rsi/experiments.ts',
   'src/rsi/archive.ts',
+  'src/rsi/anti-hack.ts',
+  'src/rsi/meta-loop.ts',
+  'src/rsi/bench-runner.ts',
+  'src/rsi/stats-gate.ts',
+  'src/rsi/plugin-sandbox.ts',
+  'src/rsi/digester.ts',
   'src/postgres/ledger.ts',
   'src/postgres/migrate.ts',
+  'src/postgres/approvals.ts',
+  'src/postgres/context.ts',
+  'src/postgres/rerun.ts',
+  'src/execution/external-action.ts',
+  'src/execution/authority-adapters.ts',
   'migrations/',
   '.claude/',
 ];
@@ -188,12 +200,15 @@ export function isTcbProtected(relativePath: string): boolean {
 }
 
 // 自改进只能落在受限的可变层：general 训练通用 harness 资产，repo-aap 训练本仓库
-// 资产。任何越界、任何 TCB 命中都直接拒绝。
-export type HarnessScopeLayer = 'general' | 'repo-aap';
+// 资产，uig 承载工作台受控自迭代，business 预留给 M3 业务 Task-Agent Harness 子轨。
+// 任何越界、任何 TCB 命中都直接拒绝。
+export type HarnessScopeLayer = 'general' | 'repo-aap' | 'uig' | 'business';
 
 const MUTABLE_PREFIXES: Readonly<Record<HarnessScopeLayer, readonly string[]>> = {
   general: ['harness/general/'],
   'repo-aap': ['harness/repo-aap/', '.agents/skills/'],
+  uig: ['apps/uig/src/'],
+  business: ['harness/business/'],
 };
 
 export function isMutableHarnessPath(relativePath: string, layer: HarnessScopeLayer): boolean {

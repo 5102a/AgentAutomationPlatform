@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { createHmac } from 'node:crypto';
+import { existsSync } from 'node:fs';
 import { lstat, realpath } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import {
@@ -626,10 +627,17 @@ export async function createGitAuthorityAdapter(
     );
   }
 
+  const envGit = typeof process.env.AAP_RSI_GIT === 'string' && isAbsolute(process.env.AAP_RSI_GIT.trim())
+    ? process.env.AAP_RSI_GIT.trim()
+    : undefined;
+  const winDefaultGit =
+    process.platform === 'win32' && existsSync('C:\\Program Files\\Git\\cmd\\git.exe')
+      ? 'C:\\Program Files\\Git\\cmd\\git.exe'
+      : undefined;
   const gitPath =
     typeof options.gitPath === 'string' && options.gitPath.trim().length > 0
       ? options.gitPath.trim()
-      : 'git';
+      : envGit ?? winDefaultGit ?? 'git';
   if (gitPath.includes('\0')) {
     throw new ExternalActionValidationError('gitPath 含非法字符。');
   }
@@ -811,6 +819,12 @@ export async function createGitAuthorityAdapter(
       return {
         status: 'pending',
         reason: `引用 ${target.ref} 尚无提交对象，等待权威回执。`,
+      };
+    }
+    if (read.commit !== target.commitIsh) {
+      return {
+        status: 'unknown',
+        reason: `对账回读引用 ${target.ref} 指向 ${read.commit}，与请求目标 ${target.commitIsh} 不一致，禁止按成功结算。`,
       };
     }
     return {
