@@ -58,9 +58,14 @@ async function fixture(): Promise<Fixture> {
   };
 }
 
-async function submit(f: Fixture, title: string, goal?: { objective: string; acceptance: string[]; constraints?: string[] }) {
+async function submit(
+  f: Fixture,
+  title: string,
+  goal?: { objective: string; acceptance: string[]; constraints?: string[] },
+  input?: JsonObject,
+) {
   const id = randomUUID();
-  await f.tasks.submit(id, { title, input: { seed: title }, ...(goal ? { goal } : {}) }, workflow);
+  await f.tasks.submit(id, { title, input: input ?? { seed: title }, ...(goal ? { goal } : {}) }, workflow);
   return id;
 }
 
@@ -394,12 +399,24 @@ test('readTraceTree 遵守深度与节点上限，非法选项直接报错', { s
     assert.deepEqual(full.nodes.map(node => [node.taskId, node.depth]), [
       [root, 0], [child, 1], [grandchild, 2],
     ]);
+    // 完整链路没有任何缺口，也不得凭空标 truncated。
+    assert.equal(full.truncated, false);
+    assert.deepEqual(full.gaps, []);
 
     const shallow = await f.tree.readTraceTree(root, { maxDepth: 1 });
     assert.deepEqual(shallow.nodes.map(node => node.taskId), [root, child]);
+    // 截断绝不静默：深度用满且确有更下层子任务时必须置 truncated 并如实记录缺口。
+    assert.equal(shallow.truncated, true);
+    assert.deepEqual(shallow.gaps.map(gap => [gap.kind, gap.taskId]), [
+      ['depth_truncated', child],
+    ]);
 
     const single = await f.tree.readTraceTree(root, { maxNodes: 1 });
     assert.deepEqual(single.nodes.map(node => node.taskId), [root]);
+    assert.equal(single.truncated, true);
+    assert.deepEqual(single.gaps.map(gap => [gap.kind, gap.taskId]), [
+      ['nodes_truncated', root],
+    ]);
     assert.deepEqual(single.externalReceipts, []);
     assert.deepEqual(single.costSummary, {
       estimatedRoutingCostMinor: 0,
@@ -412,6 +429,10 @@ test('readTraceTree 遵守深度与节点上限，非法选项直接报错', { s
 
     await assert.rejects(f.tree.readTraceTree(root, { maxDepth: 0 }), /最大深度/);
     await assert.rejects(f.tree.readTraceTree(root, { maxNodes: 1.5 }), /节点上限/);
+    // 高基数防护：超过硬上限的请求直接拒绝，不做无界扫描。
+    await assert.rejects(f.tree.readTraceTree(root, { maxDepth: 17 }), /最大深度/);
+    await assert.rejects(f.tree.readTraceTree(root, { maxNodes: 201 }), /节点上限/);
+    await assert.rejects(f.tree.readTraceTree(root, { maxNodes: 5000 }), /节点上限/);
   } finally {
     await f.teardown();
   }
@@ -437,6 +458,8 @@ test('readTraceTree 对无共享上下文与无外部操作的任务优雅返回
     assert.deepEqual(node.operationKeys, []);
     assert.equal(node.stepCount, 1);
     assert.equal(node.eventCount, 1);
+    assert.equal(snapshot.truncated, false);
+    assert.deepEqual(snapshot.gaps, []);
     assert.deepEqual(snapshot.externalReceipts, []);
     assert.deepEqual(snapshot.costSummary, {
       estimatedRoutingCostMinor: 0,
@@ -449,6 +472,238 @@ test('readTraceTree 对无共享上下文与无外部操作的任务优雅返回
 
     await assert.rejects(f.tree.readTraceTree(randomUUID()), TaskMissing);
     await assert.rejects(f.tree.readTraceTree('not-a-task-id'), TaskMissing);
+  } finally {
+    await f.teardown();
+  }
+});
+
+// 缺口如实记录：非法路由载荷、查无账本记录的 operationKey 必须进 gaps，绝不当成「没有」。
+test('readTraceTree 把非法路由载荷与缺失账本记录如实记进 gaps，不编造空对象', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const root = await submit(f, '缺口根');
+    const rootClaim = await f.tasks.claim(4000);
+    assert.ok(rootClaim);
+    assert.equal(rootClaim.taskId, root);
+    assert.equal(await f.tasks.finish(rootClaim, {
+      output: { artifactId: 'artifact-gap-root', sha256: sha('gap-root') },
+    }), true);
+
+    // 唯一一条 routing_decision 结构非法：路由摘要必须为空，同时留下 invalid_routing_payload 缺口。
+    await f.context.writeContext({
+      scope: 'task',
+      scopeId: root,
+      projectId: 'proj-gap',
+      key: 'routing_decision',
+      authorTaskId: root,
+      visibility: 'project_shared',
+      payload: { schema: 'lead-routing-decision-v1', rootTaskId: root, profile: 'balanced' },
+    });
+    // 一个合法的操作键（有账本记录）与一个只在上下文里声明的操作键（查无记录）。
+    const authorization = {
+      authorizationId: 'gap-auth-1',
+      subject: 'agent',
+      action: 'acp.confirm-cut',
+      scope: 'acp:gap-1',
+      budgetAccount: 'gap-acct',
+    };
+    await f.ledger.openBudget('gap-acct', 500);
+    await f.ledger.grant(authorization);
+    await f.ledger.reserve({ ...authorization, key: 'op-gap-known', amountMinor: 70 });
+    await f.context.writeContext({
+      scope: 'task',
+      scopeId: root,
+      projectId: 'proj-gap',
+      key: 'handoff_summary',
+      authorTaskId: root,
+      visibility: 'project_shared',
+      payload: {
+        schema: 'lead-handoff-summary-v1',
+        rootTaskId: root,
+        operationKeys: ['op-gap-known', 'op-gap-phantom'],
+      },
+    });
+
+    const snapshot = await f.tree.readTraceTree(root);
+    const node = snapshot.nodes[0]!;
+    assert.equal(node.routing, null);
+    assert.deepEqual(node.operationKeys, ['op-gap-known', 'op-gap-phantom']);
+
+    // 缺口按 kind / taskId / detail 确定性排序。
+    assert.deepEqual(snapshot.gaps.map(gap => [gap.kind, gap.taskId]), [
+      ['invalid_routing_payload', root],
+      ['missing_ledger_operation', root],
+    ]);
+    assert.match(snapshot.gaps[0]!.detail, /routing_decision/);
+    assert.equal(
+      snapshot.gaps[1]!.detail,
+      '声明的 operationKey op-gap-phantom 在 ledger_operations 中查无记录。',
+    );
+    // 只有查无记录的那个键不被采信；账本里有记录的照常回执。
+    assert.deepEqual(snapshot.externalReceipts.map(receipt => receipt.key), ['op-gap-known']);
+    // 非截断类缺口不改 truncated 语义。
+    assert.equal(snapshot.truncated, false);
+    // 回读稳定：同一份状态得到逐字节相同的 gaps。
+    assert.equal(JSON.stringify((await f.tree.readTraceTree(root)).gaps), JSON.stringify(snapshot.gaps));
+  } finally {
+    await f.teardown();
+  }
+});
+
+// 高基数无界读防护：单节点事件数超过受控窗口时只回读最新窗口，事件总数仍精确，且如实记缺口。
+test('readTraceTree 对高基数事件只回读受控窗口并把窗口缺口写进 gaps', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const root = await submit(f, '事件洪泛根');
+    // 260 条事件里只有最早那条声明 operationKey：它落在最新 200 条窗口之外。
+    for (let index = 0; index < 260; index += 1) {
+      await appendEvent(f, root, 1, 'flood', index === 0 ? { operationKey: 'op-oldest' } : { index });
+    }
+
+    const snapshot = await f.tree.readTraceTree(root);
+    const node = snapshot.nodes[0]!;
+    // 事件总数用 COUNT(*) 精确统计，不受窗口影响。
+    assert.equal(node.eventCount, 261);
+    assert.deepEqual(node.operationKeys, []);
+    assert.equal(snapshot.truncated, true);
+    assert.deepEqual(snapshot.gaps, [{
+      kind: 'events_truncated',
+      taskId: root,
+      detail: '共 261 条事件，只回读了最新 200 条事件负载里的 operationKey。',
+    }]);
+    assert.deepEqual(snapshot.externalReceipts, []);
+  } finally {
+    await f.teardown();
+  }
+});
+
+// P1-8：别的项目伪造 payload.rootTaskId 与 operationKey，绝不能注入当前树的回执与成本。
+test('readTraceTree 不采信跨项目或未归属的 rootTaskId 声明', { skip }, async () => {
+  const f = await fixture();
+  try {
+    // 服务端落库的 rootTaskId 与 projectId 是权威来源：伪造上下文改不动它们。
+    const root = await submit(f, '隔离根', undefined, { seed: 'isolated', projectId: 'proj-mine' });
+    const rootClaim = await f.tasks.claim(4000);
+    assert.ok(rootClaim);
+    assert.equal(rootClaim.taskId, root);
+    assert.equal(await f.tasks.finish(rootClaim, {
+      output: { artifactId: 'artifact-isolated', sha256: sha('isolated') },
+    }), true);
+    // 抢跑注入：别的项目把 scope_id 写成当前根任务 ID，并故意抢在真实上下文之前落库，
+    // 试图成为「最早写入」的归属证据。总以为真的项目会先落库？这里就让它后落库。
+    await f.context.writeContext({
+      scope: 'task',
+      scopeId: root,
+      projectId: 'proj-foreign-prepopulated',
+      key: 'handoff_summary',
+      authorTaskId: root,
+      visibility: 'project_shared',
+      payload: { operationKey: 'op-prepopulated' },
+    });
+    // 当前树真正的项目归属，以及一条真实账本记录。
+    await f.context.writeContext({
+      scope: 'task',
+      scopeId: root,
+      projectId: 'proj-mine',
+      key: 'handoff_summary',
+      authorTaskId: root,
+      visibility: 'project_shared',
+      payload: { schema: 'lead-handoff-summary-v1', rootTaskId: root, operationKey: 'op-mine-1' },
+    });
+    const mine = {
+      authorizationId: 'iso-auth-mine',
+      subject: 'agent',
+      action: 'acp.confirm-cut',
+      scope: 'acp:mine',
+      budgetAccount: 'iso-acct-mine',
+    };
+    await f.ledger.openBudget('iso-acct-mine', 1000);
+    await f.ledger.grant(mine);
+    await f.ledger.reserve({ ...mine, key: 'op-mine-1', amountMinor: 120 });
+
+    // 另一项目：伪造 rootTaskId=当前根任务，携带自己的 operationKey 与账本金额。
+    const foreign = {
+      authorizationId: 'iso-auth-foreign',
+      subject: 'agent',
+      action: 'acp.confirm-cut',
+      scope: 'acp:foreign',
+      budgetAccount: 'iso-acct-foreign',
+    };
+    await f.ledger.openBudget('iso-acct-foreign', 9999);
+    await f.ledger.grant(foreign);
+    await f.ledger.reserve({ ...foreign, key: 'op-foreign-1', amountMinor: 5000 });
+    await f.context.writeContext({
+      scope: 'task',
+      scopeId: randomUUID(),
+      projectId: 'proj-foreign',
+      key: 'handoff_summary',
+      authorTaskId: root,
+      visibility: 'project_shared',
+      payload: {
+        schema: 'lead-handoff-summary-v1',
+        rootTaskId: root,
+        operationKey: 'op-foreign-1',
+        codeArtifacts: { commitSha: 'f'.repeat(40), branch: 'feat/foreign' },
+      },
+    });
+    // 同一项目里的另一个无关任务同样伪造 rootTaskId：它虽然同项目，但并不归属本树。
+    await f.context.writeContext({
+      scope: 'task',
+      scopeId: randomUUID(),
+      projectId: 'proj-mine',
+      key: 'handoff_summary',
+      authorTaskId: root,
+      visibility: 'project_shared',
+      payload: {
+        schema: 'lead-handoff-summary-v1',
+        rootTaskId: root,
+        operationKey: 'op-foreign-1',
+        codeArtifacts: { commitSha: 'e'.repeat(40), branch: 'feat/same-project-stranger' },
+      },
+    });
+    // 最阴的一种：别的项目直接把 scope_id 写成当前根任务 ID，想混进「节点自己写的上下文」。
+    await f.context.writeContext({
+      scope: 'task',
+      scopeId: root,
+      projectId: 'proj-foreign-scope',
+      key: 'handoff_summary',
+      authorTaskId: root,
+      visibility: 'project_shared',
+      payload: {
+        schema: 'lead-handoff-summary-v1',
+        rootTaskId: root,
+        operationKey: 'op-foreign-scope-1',
+        codeArtifacts: { commitSha: 'd'.repeat(40), branch: 'feat/foreign-scope' },
+      },
+    });
+
+    const snapshot = await f.tree.readTraceTree(root);
+    const node = snapshot.nodes[0]!;
+    assert.deepEqual(node.operationKeys, ['op-mine-1']);
+    assert.deepEqual(node.codeArtifacts, {
+      commitSha: null, branch: null, reviewReadyToMerge: null, p0Count: null,
+    });
+    assert.deepEqual(snapshot.externalReceipts.map(receipt => receipt.key), ['op-mine-1']);
+    assert.deepEqual(snapshot.costSummary, {
+      estimatedRoutingCostMinor: 0,
+      ledgerReservedMinor: 120,
+      ledgerSettledMinor: 0,
+      externalOperationCount: 1,
+      approvalCount: 0,
+      pendingApprovalCount: 0,
+    });
+    // 泄露断言：伪造键与伪造提交 SHA 一个字都不能出现在序列化结果里。
+    const serialized = JSON.stringify(snapshot);
+    for (const forbidden of [
+      'op-foreign-1', 'op-foreign-scope-1', 'op-prepopulated',
+      'f'.repeat(40), 'e'.repeat(40), 'd'.repeat(40),
+      'feat/foreign', 'feat/foreign-scope', 'feat/same-project-stranger',
+    ]) {
+      assert.equal(serialized.includes(forbidden), false, forbidden);
+    }
+    // 被拒采信的未归属声明如实进 gaps，而不是静默消失。
+    assert.deepEqual(snapshot.gaps.map(gap => gap.kind), ['unattributed_context']);
+    assert.equal(snapshot.truncated, false);
   } finally {
     await f.teardown();
   }

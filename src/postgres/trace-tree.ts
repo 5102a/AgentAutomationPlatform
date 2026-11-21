@@ -75,18 +75,49 @@ export interface TraceTreeNode {
   readonly operationKeys: readonly string[];
 }
 
+/**
+ * Trace 链路里没能完整回读的环节。缺失一律如实记录，绝不静默丢弃，
+ * 也绝不为缺口编造空对象。
+ */
+export interface TraceTreeGap {
+  readonly kind:
+    | 'depth_truncated'
+    | 'nodes_truncated'
+    | 'contexts_truncated'
+    | 'events_truncated'
+    | 'operation_keys_truncated'
+    | 'unattributed_context'
+    | 'invalid_routing_payload'
+    | 'missing_ledger_operation';
+  /** 缺口所属任务；深度/节点截断记在最后一个被保留的父任务上。 */
+  readonly taskId?: string;
+  readonly detail: string;
+}
+
 export interface TraceTreeSnapshot {
   readonly rootTaskId: string;
   readonly nodes: readonly TraceTreeNode[];
   readonly externalReceipts: readonly TraceTreeExternalReceipt[];
   readonly costSummary: TraceTreeCostSummary;
+  /** 是否存在任何 `*_truncated` 缺口：为 true 时 `nodes` 只是真实树的受控子集。 */
+  readonly truncated: boolean;
+  /** 未采信或未能回读的环节，按 kind / taskId / detail 确定性排序。 */
+  readonly gaps: readonly TraceTreeGap[];
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_MAX_DEPTH = 8;
+/** 深度硬顶：调用方只能在此范围内收窄，超限直接拒绝而不是扫描更深。 */
+const MAX_TRACE_DEPTH = 16;
 const DEFAULT_MAX_NODES = 200;
-const MAX_DEPTH_LIMIT = 64;
-const MAX_NODE_LIMIT = 5000;
+/** 节点数硬顶：高基数任务树必须显式截断并记缺口，不允许无界展开。 */
+const MAX_TRACE_NODES = 200;
+/** 每个节点最多回读的最新事件条数；事件总数仍用 COUNT(*) 精确统计。 */
+const MAX_EVENTS_PER_NODE = 200;
+/** 单次读取共享上下文的行数硬顶，超出部分如实进 `contexts_truncated` 缺口。 */
+const MAX_CONTEXT_ROWS = 2000;
+/** 每个节点最多采纳的 operationKey 数量，防止不可信载荷放大账本查询。 */
+const MAX_OPERATION_KEYS_PER_NODE = 50;
 const KEY_DEPTH_LIMIT = 8;
 const IN_FLIGHT: readonly OperationStatus[] = ['reserved', 'dispatching', 'unknown'];
 
@@ -146,9 +177,15 @@ interface DeliveryRow {
 }
 
 interface ContextRow {
+  id: string;
+  scope: 'task' | 'project';
   scopeId: string;
+  projectId: string;
   key: string;
   payload: unknown;
+  /** 只用于按「最新优先」合并两组来源；不进入任何对外字段。 */
+  createdAt: Date;
+  version: number;
 }
 
 interface ApprovalRow {
@@ -301,6 +338,38 @@ function collectOperationKeys(value: unknown, into: Set<string>, depth = 0): voi
   }
 }
 
+function compareGaps(left: TraceTreeGap, right: TraceTreeGap): number {
+  return compare(left.kind, right.kind)
+    || compare(left.taskId ?? '', right.taskId ?? '')
+    || compare(left.detail, right.detail);
+}
+
+/**
+ * 每个节点最早写入的那条任务级上下文所属的项目：节点真正的归属方总是最先落库，
+ * 后到的跨项目写入改不动它。用于没有权威项目来源时的兜底锚定。
+ * 只在拿不到更可靠的锚点时才用 —— 「最早」终究只是时序证据，不是服务端授权。
+ */
+function earliestProjectByNode(rows: readonly ContextRow[]): Map<string, string> {
+  const earliest = new Map<string, ContextRow>();
+  for (const row of rows) {
+    const current = earliest.get(row.scopeId);
+    if (current === undefined
+        || compare(iso(row.createdAt), iso(current.createdAt)) < 0
+        || (iso(row.createdAt) === iso(current.createdAt) && row.id < current.id)) {
+      earliest.set(row.scopeId, row);
+    }
+  }
+  return new Map([...earliest].map(([taskId, row]) => [taskId, row.projectId]));
+}
+
+const TRUNCATION_KINDS: readonly TraceTreeGap['kind'][] = [
+  'depth_truncated',
+  'nodes_truncated',
+  'contexts_truncated',
+  'events_truncated',
+  'operation_keys_truncated',
+];
+
 /**
  * 全链路只读 Trace 钻取聚合仓储。
  *
@@ -312,6 +381,10 @@ function collectOperationKeys(value: unknown, into: Set<string>, depth = 0): voi
  * 只读保证：整次读取运行在 `REPEATABLE READ READ ONLY` 事务里，只发 SELECT，
  * 任何写操作都会被 PostgreSQL 拒绝；共享上下文只抽取白名单字段，绝不透出
  * 私有草稿、原始 payload 或敏感凭据。
+ *
+ * 完整性保证：深度/节点/上下文行/事件/操作键的每一处受控上界都会在
+ * `gaps` 里留下对应缺口并置 `truncated = true`，绝不静默截断；结构非法的
+ * 路由决策与被声明却查无记录的 `operationKey` 同样如实记缺口。
  */
 export class PgTraceTree {
   readonly pool: Pool;
@@ -329,8 +402,8 @@ export class PgTraceTree {
       throw new TaskMissing('任务不存在。');
     }
     const rootId = rootTaskId;
-    const maxDepth = optionInteger(options.maxDepth, DEFAULT_MAX_DEPTH, MAX_DEPTH_LIMIT, '最大深度');
-    const maxNodes = optionInteger(options.maxNodes, DEFAULT_MAX_NODES, MAX_NODE_LIMIT, '节点上限');
+    const maxDepth = optionInteger(options.maxDepth, DEFAULT_MAX_DEPTH, MAX_TRACE_DEPTH, '最大深度');
+    const maxNodes = optionInteger(options.maxNodes, DEFAULT_MAX_NODES, MAX_TRACE_NODES, '节点上限');
 
     const db = await this.pool.connect();
     try {
@@ -338,9 +411,11 @@ export class PgTraceTree {
       const { rows: [root] } = await db.query<{ id: string }>('SELECT id FROM tasks WHERE id=$1', [rootId]);
       if (!root) throw new TaskMissing('任务不存在。');
 
-      const refs = await this.walkTree(db, rootId, maxDepth, maxNodes);
+      const walk = await this.walkTree(db, rootId, maxDepth, maxNodes);
+      const refs = walk.refs;
       const ids = refs.map(ref => ref.taskId);
       const nodeIds = new Set(ids);
+      const gaps: TraceTreeGap[] = [...walk.gaps];
 
       const { rows: taskRows } = await db.query<TaskRow>(`
         SELECT t.id, t.title, t.workflow, t.status, t.version, p.goal,
@@ -362,13 +437,91 @@ export class PgTraceTree {
       `, [ids]);
       const deliveryByTask = new Map(deliveryRows.map(row => [row.taskId, row.output]));
 
-      // 该任务自身写入的上下文，以及显式以本根任务为 rootTaskId 的上下文。
-      const { rows: contextRows } = await db.query<ContextRow>(`
-        SELECT scope_id AS "scopeId", key, payload
+      // 共享上下文携带 project_id，但它由写入方自报，不能单靠自己证明归属。锚点优先级：
+      // ① 根任务持久化计划里登记的 projectId（服务端落库，最可信）；
+      // ② 否则用各节点最早写入的上下文所属项目（节点真正的归属方总是最先落库）；
+      // ③ 两者都拿不到时不认任何只凭 payload.rootTaskId 的关联（fail-closed）。
+      const { rows: [rootPlan] } = await db.query<{ projectId: unknown }>(`
+        SELECT p.input->>'projectId' AS "projectId"
+        FROM plans p WHERE p.task_id=$1 AND p.version=(SELECT version FROM tasks WHERE id=$1)
+      `, [rootId]);
+      const planProjectId = typeof rootPlan?.projectId === 'string' && rootPlan.projectId.length > 0
+        ? rootPlan.projectId
+        : null;
+
+      const { rows: ownContextRowsRaw } = await db.query<ContextRow>(`
+        SELECT id, scope, scope_id AS "scopeId", project_id AS "projectId", key, payload,
+          created_at AS "createdAt", version
         FROM shared_contexts
-        WHERE (scope='task' AND scope_id = ANY($1::text[])) OR payload->>'rootTaskId' = $2
+        WHERE scope='task' AND scope_id = ANY($1::text[])
         ORDER BY created_at DESC, version DESC, id ASC
-      `, [ids, rootId]);
+        LIMIT $2
+      `, [ids, MAX_CONTEXT_ROWS + 1]);
+      const ownTruncated = ownContextRowsRaw.length > MAX_CONTEXT_ROWS;
+      const ownContextRowsUnfiltered = ownTruncated
+        ? ownContextRowsRaw.slice(0, MAX_CONTEXT_ROWS)
+        : ownContextRowsRaw;
+      const ownContextRows = ownContextRowsUnfiltered.filter(row => nodeIds.has(row.scopeId));
+
+      const nodeProjectAnchor = earliestProjectByNode(ownContextRows);
+      const rootProjectId = planProjectId ?? nodeProjectAnchor.get(rootId) ?? null;
+      // 锚点确定后，本树节点自己写的记录也只认同项目的那些：别的项目把 scope_id 写成
+      // 某个节点 ID，同样进不来。完全拿不到锚点（既无计划登记、根节点也无任何自有上下文）
+      // 时才退到「按各节点自己最早写入的项目归属」兜底。
+      const sameProject = (row: ContextRow): boolean => rootProjectId === null
+        ? nodeProjectAnchor.get(row.scopeId) === row.projectId
+        : row.projectId === rootProjectId;
+      const trustedOwnRows = ownContextRows.filter(sameProject);
+
+      const linkedRowsFound: ContextRow[] = rootProjectId === null ? [] : (await db.query<ContextRow>(`
+        SELECT id, scope, scope_id AS "scopeId", project_id AS "projectId", key, payload,
+          created_at AS "createdAt", version
+        FROM shared_contexts
+        WHERE payload->>'rootTaskId' = $1
+          AND project_id = $2
+          AND NOT (scope='task' AND scope_id = ANY($3::text[]))
+        ORDER BY created_at DESC, version DESC, id ASC
+        LIMIT $4
+      `, [rootId, rootProjectId, ids, MAX_CONTEXT_ROWS + 1])).rows;
+      // 光同项目还不够：记录必须本来就归属本树（某个树节点的任务级上下文），或属于本项目的
+      // 项目级上下文。否则同项目里另一个任务只要把 rootTaskId 写成当前根任务，就能把它的
+      // operationKey 与代码关联注入本树 —— 这类记录一律丢弃。
+      const grounded = linkedRowsFound.filter(row =>
+        sameProject(row) && (row.scope === 'project' ? row.scopeId === row.projectId : nodeIds.has(row.scopeId)));
+      // 同项目里被丢弃的 「只声明 rootTaskId、本身不归属本树」记录同样要留痕：它们可能正是
+      // 伪造注入的载荷，静默忽略会让调用方以为整棵树都被核对过。
+      const orphanRootClaims = linkedRowsFound.filter(row =>
+        row.scope === 'task' && !nodeIds.has(row.scopeId));
+      if (orphanRootClaims.length > 0) {
+        gaps.push({
+          kind: 'unattributed_context',
+          taskId: rootId,
+          detail: `有 ${orphanRootClaims.length} 条共享上下文只在载荷里声明 rootTaskId 为根任务、` +
+            '而其 scope_id 不属于本树（scope_id 分别为 ' +
+            `${[...new Set(orphanRootClaims.map(row => row.scopeId))].sort(compare).join(', ')}），已拒绝采信。`,
+        });
+      }
+      const linkedRowsRaw = grounded;
+
+      const linkedTruncated = linkedRowsFound.length > MAX_CONTEXT_ROWS;
+      // 同一条记录可能既按 scope_id 命中又按 rootTaskId 命中，按 id 去重后再统一排序，
+      // 「最新一条 routing_decision」才不会被拼接顺序左右。
+      const seenContextIds = new Set<string>();
+      const contextRows: ContextRow[] = [
+        ...trustedOwnRows,
+        ...(linkedTruncated ? linkedRowsRaw.slice(0, MAX_CONTEXT_ROWS) : linkedRowsRaw),
+      ]
+        .filter(row => (seenContextIds.has(row.id) ? false : (seenContextIds.add(row.id), true)))
+        .sort((left, right) =>
+          compare(iso(right.createdAt), iso(left.createdAt))
+          || right.version - left.version
+          || compare(left.id, right.id));
+      if (ownTruncated || linkedTruncated) {
+        gaps.push({
+          kind: 'contexts_truncated',
+          detail: `共享上下文命中超过 ${MAX_CONTEXT_ROWS} 行，只读取了最新的 ${MAX_CONTEXT_ROWS} 行。`,
+        });
+      }
 
       const { rows: approvalRows } = await db.query<ApprovalRow>(`
         SELECT id, task_id AS "taskId", kind, title, status, decision_by AS "decisionBy",
@@ -378,11 +531,19 @@ export class PgTraceTree {
         ORDER BY created_at ASC, id ASC
       `, [ids]);
 
+      // 每个节点只取最新 MAX_EVENTS_PER_NODE 条事件回读 operationKey：走 (task_id, seq)
+      // 主键反向索引的 LATERAL 上界扫描，避免高基数事件把整棵树撑爆内存。
+      // 事件总量仍来自上面 taskRows 的 COUNT(*)，两者不等即记 events_truncated。
       const { rows: eventRows } = await db.query<EventRow>(`
-        SELECT task_id AS "taskId", data FROM task_events
-        WHERE task_id = ANY($1::uuid[])
-        ORDER BY task_id, seq
-      `, [ids]);
+        SELECT t.id AS "taskId", e.data
+        FROM unnest($1::uuid[]) AS t(id)
+        CROSS JOIN LATERAL (
+          SELECT data FROM task_events
+          WHERE task_id = t.id
+          ORDER BY seq DESC
+          LIMIT $2
+        ) AS e
+      `, [ids, MAX_EVENTS_PER_NODE]);
 
       const drafts = new Map<string, NodeDraft>();
       for (const ref of refs) {
@@ -412,7 +573,8 @@ export class PgTraceTree {
         });
       }
 
-      // 每个节点只认最新一条 routing_decision；更旧或结构非法的记录不参与回填。
+      // 每个节点只认最新一条 routing_decision；更旧或结构非法的记录不参与回填，
+      // 但结构非法的记录必须留下一条 invalid_routing_payload 缺口。
       const routingResolved = new Set<string>();
       for (const row of contextRows) {
         const owner = nodeIds.has(row.scopeId)
@@ -423,10 +585,18 @@ export class PgTraceTree {
         if (!draft) continue;
         if (row.key === 'routing_decision' && !routingResolved.has(owner)) {
           const routing = routingOf(row.payload);
-          // 结构非法的历史记录跳过，继续找下一条合法决策，而不是把摘要判成空。
           if (routing !== null) {
             routingResolved.add(owner);
             draft.routing = routing;
+          } else if (!gaps.some(gap =>
+            gap.kind === 'invalid_routing_payload' && gap.taskId === owner)) {
+            // 只记该节点最新的一条非法记录，历史重复不放大缺口数量。
+            gaps.push({
+              kind: 'invalid_routing_payload',
+              taskId: owner,
+              detail: `routing_decision 上下文 ${row.id} 的载荷结构不符合 lead-routing-decision-v1，已跳过；` +
+                '若无更早的合法决策，该节点路由摘要保持为空。',
+            });
           }
         }
         applyCodeArtifacts(row.payload, draft);
@@ -456,6 +626,32 @@ export class PgTraceTree {
           createdAt: iso(row.createdAt),
           decidedAt: row.decidedAt === null ? null : iso(row.decidedAt),
         });
+      }
+
+      // 事件窗口与操作键数量的受控上界都要留痕，不能让未读部分看起来像不存在。
+      const sampledByTask = new Map<string, number>();
+      for (const row of eventRows) {
+        sampledByTask.set(row.taskId, (sampledByTask.get(row.taskId) ?? 0) + 1);
+      }
+      for (const draft of drafts.values()) {
+        const sampledEvents = sampledByTask.get(draft.taskId) ?? 0;
+        if (draft.eventCount > sampledEvents) {
+          gaps.push({
+            kind: 'events_truncated',
+            taskId: draft.taskId,
+            detail: `共 ${draft.eventCount} 条事件，只回读了最新 ${sampledEvents} 条事件负载里的 operationKey。`,
+          });
+        }
+        if (draft.operationKeys.size > MAX_OPERATION_KEYS_PER_NODE) {
+          const declaredCount = draft.operationKeys.size;
+          const kept = [...draft.operationKeys].sort(compare).slice(0, MAX_OPERATION_KEYS_PER_NODE);
+          gaps.push({
+            kind: 'operation_keys_truncated',
+            taskId: draft.taskId,
+            detail: `声明了 ${declaredCount} 个 operationKey，只对照账本回读了最小的 ${kept.length} 个。`,
+          });
+          draft.operationKeys = new Set(kept);
+        }
       }
 
       const nodes = [...drafts.values()]
@@ -493,6 +689,18 @@ export class PgTraceTree {
       for (const node of nodes) for (const key of node.operationKeys) declaredKeys.add(key);
       const operations = await this.readOperations(db, [...declaredKeys].sort(compare));
 
+      const ledgerKeys = new Set(operations.map(row => row.key));
+      for (const node of nodes) {
+        for (const key of node.operationKeys) {
+          if (ledgerKeys.has(key)) continue;
+          gaps.push({
+            kind: 'missing_ledger_operation',
+            taskId: node.taskId,
+            detail: `声明的 operationKey ${key} 在 ledger_operations 中查无记录。`,
+          });
+        }
+      }
+
       const externalReceipts: TraceTreeExternalReceipt[] = operations.map(row => ({
         key: row.key,
         externalRequestId: row.externalRequestId,
@@ -518,6 +726,7 @@ export class PgTraceTree {
       const pendingApprovalCount = nodes.reduce(
         (sum, node) => sum + node.approvals.filter(item => item.status === 'pending').length, 0);
 
+      const sortedGaps = gaps.sort(compareGaps);
       await db.query('COMMIT');
       return {
         rootTaskId: rootId,
@@ -531,6 +740,8 @@ export class PgTraceTree {
           approvalCount,
           pendingApprovalCount,
         },
+        truncated: sortedGaps.some(gap => TRUNCATION_KINDS.includes(gap.kind)),
+        gaps: sortedGaps,
       };
     } catch (error) {
       await db.query('ROLLBACK').catch(() => undefined);
@@ -540,13 +751,42 @@ export class PgTraceTree {
     }
   }
 
-  /** 确定性广度优先：同层按父任务顺序、父任务内按委派时间与子任务 ID 排序。 */
-  private async walkTree(db: PoolClient, rootId: string, maxDepth: number, maxNodes: number) {
+  /**
+   * 确定性广度优先：同层按父任务顺序、父任务内按委派时间与子任务 ID 排序。
+   * 触达上限时不静默返回子集，而是同时给出缺口：节点数用满记 `nodes_truncated`，
+   * 深度用满时用一次带索引的存在性探测确认是否真的还有被丢弃的下层节点。
+   */
+  private async walkTree(
+    db: PoolClient,
+    rootId: string,
+    maxDepth: number,
+    maxNodes: number,
+  ): Promise<{ refs: NodeRef[]; gaps: TraceTreeGap[] }> {
     const refs: NodeRef[] = [{ taskId: rootId, parentTaskId: null, depth: 0 }];
+    const gaps: TraceTreeGap[] = [];
     const visited = new Set<string>([rootId]);
     let frontier = [rootId];
     let depth = 0;
-    while (frontier.length > 0 && refs.length < maxNodes && depth < maxDepth) {
+    let nodeLimited: string | null = null;
+    while (frontier.length > 0 && nodeLimited === null) {
+      if (depth >= maxDepth) {
+        // 深度已用满：只做一次带索引的存在性探测，确认真有被丢弃的下层子任务。
+        const { rows: probe } = await db.query<{ parentTaskId: string }>(
+          `SELECT parent_task_id AS "parentTaskId" FROM task_delegations
+           WHERE parent_task_id = ANY($1::uuid[])
+           ORDER BY parent_task_id
+           LIMIT 1`,
+          [frontier],
+        );
+        if (probe.length > 0) {
+          gaps.push({
+            kind: 'depth_truncated',
+            taskId: probe[0]!.parentTaskId,
+            detail: `达到最大深度 ${maxDepth}，仍有更深层的子任务未展开。`,
+          });
+        }
+        break;
+      }
       const { rows } = await db.query<DelegationRow>(`
         SELECT parent_task_id AS "parentTaskId", child_task_id AS "childTaskId"
         FROM task_delegations
@@ -563,17 +803,27 @@ export class PgTraceTree {
       for (const parent of frontier) {
         for (const child of childrenOf.get(parent) ?? []) {
           if (visited.has(child)) continue;
-          if (refs.length >= maxNodes) break;
+          if (refs.length >= maxNodes) {
+            nodeLimited = parent;
+            break;
+          }
           visited.add(child);
           refs.push({ taskId: child, parentTaskId: parent, depth: depth + 1 });
           next.push(child);
         }
-        if (refs.length >= maxNodes) break;
+        if (nodeLimited !== null) break;
       }
       frontier = next;
       depth += 1;
     }
-    return refs;
+    if (nodeLimited !== null) {
+      gaps.push({
+        kind: 'nodes_truncated',
+        taskId: nodeLimited,
+        detail: `达到节点上限 ${maxNodes}，${nodeLimited} 之后仍有子任务未纳入。`,
+      });
+    }
+    return { refs, gaps };
   }
 
   private async readOperations(db: PoolClient, keys: readonly string[]) {
