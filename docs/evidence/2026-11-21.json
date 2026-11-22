@@ -1595,5 +1595,253 @@
       "action": "本次不改代码（工作区须保持干净、候选已验收并上线）；登记为后续发行体系待修项：建议 rollback 对共享根锁漂移给出可配置的显式豁免或独立的锁快照校验，而非直接拒绝",
       "notAffected": "当前上线版本 6feb70ac… 的 pack/verify/activate 全部通过，线上 10 项探针全绿，本次发布本身不受影响"
     }
+  },
+  "m6_5FinalVerification": {
+    "milestone": "M6.5 / v16 全景架构与 RSI 安全加固双通道不可变发布、生产库迁移 016 升级与全量线上探针复核",
+    "sha": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346",
+    "previousSha": "6feb70ac089166ff20d520d71940b797e3fcea02",
+    "releaseSha": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346",
+    "uigBundleSha256": "e443f2bc408a88d965af3c2fa9e486bb23a5044691a449480c05dfec0ca80cd0",
+    "uigPreviousBundleSha256": "384fa31670e0966d506877f3e2e4d041748dfa4c8f65c62a68aaf82e23924209",
+    "releaseManifestSha256": "9fe1affa8e2b93c74ee2e8b06a9e6a9374dad03bf87a13c6426849f94da0cb9d",
+    "sourceAnchored": true,
+    "provenance": "本会话（2026-11-23 北京时间）执行的双通道不可变发布、生产库迁移 016 只追加升级与线上复核实测。主发行与 UIG 独立通道的 pack/verify/activate、优雅停机与隐藏启动序列、10 项线上 HTTP 探针、生产库 schema_migrations 与 pg_indexes 只读核对、release status 22/22 回滚验真、迁移摘要逐份比对，均为本次发布后直接读取的实测值，未引用任何既往回执数字。候选 3d9b9bb815a45cf4de9b10fb4b3d8b313077c346 在本次发布前已完成 51 套件 596/596 与 browser.e2e.ts 全绿（发布前置门禁）。本次发布后另在干净工作区复跑同一份 51 套件清单，读数见 fullRegression，与前置门禁一致。",
+    "fullRegression": {
+      "suites": 51,
+      "tests": 596,
+      "passed": 596,
+      "failed": 0,
+      "skipped": 0,
+      "todo": 0,
+      "cancelled": 0,
+      "durationMs": 398123.0636,
+      "command": "node --env-file=.env --test --test-isolation=none <package.json scripts.test 的 51 份清单>",
+      "baseline": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346（发布后、本回执改动之前的工作区）",
+      "note": "显式 --env-file=.env 注入 AAP_TEST_DATABASE_URL，避免 pnpm test 不读 .env 造成的假全绿"
+    },
+    "docGates": {
+      "docsCheck": "18 份 Markdown / 1244 个库内链接，退出码 0",
+      "harnessCheck": "入口 4 / 库内链接 1286 / Skill 4 / core 源文件 4 / UIG 源文件 71 / 迁移 16 份（零停机静态门禁通过）/ 通用层 4 / 业务层 4，退出码 0"
+    },
+    "dualChannelRelease": {
+      "main": {
+        "files": 241,
+        "pack": "ok",
+        "verify": "ok",
+        "activate": "ok"
+      },
+      "uig": {
+        "files": 14,
+        "pack": "ok",
+        "verify": "ok",
+        "activate": "ok"
+      },
+      "verifyWhileServing": {
+        "files": 241,
+        "result": "ok",
+        "note": "服务运行并完成全部探针后重跑 release verify --sha 仍逐文件通过"
+      },
+      "releaseRootHasLocal": false,
+      "portReleasedBeforeActivate": true,
+      "launcherPid": 50760,
+      "launcherDetached": true,
+      "childProcesses": [
+        "migrate",
+        "api",
+        "worker-1",
+        "worker-2",
+        "rsi"
+      ],
+      "childProcessIds": {
+        "api": 36048,
+        "worker1": 7916,
+        "worker2": 40988,
+        "rsi": 56076
+      },
+      "note": "启动经 PowerShell Start-Process -WindowStyle Hidden 完全脱离父 shell（父进程 60680 已退出），启动器 50760 与 4 个常驻发行子进程（migrate 为一次性子进程，api/worker×2/rsi 常驻）在全部探针结束后仍在运行"
+    },
+    "migrationUpgrade": {
+      "migration": "016_dev_tracks_sort_indexes.sql",
+      "registeredVersion": 16,
+      "registeredSha256": "a00bb28ee804e69ca37644a1568fa8fb39f9f7c4b47efa2e047b6c5624f04216",
+      "fileSha256LfNormalized": "a00bb28ee804e69ca37644a1568fa8fb39f9f7c4b47efa2e047b6c5624f04216",
+      "schemaMigrationsCount": 16,
+      "schemaMigrationsVersions": [
+        1,
+        2,
+        3,
+        4,
+        5,
+        6,
+        7,
+        8,
+        9,
+        10,
+        11,
+        12,
+        13,
+        14,
+        15,
+        16
+      ],
+      "digestMatch": "16/16 份迁移按 migrate.ts 的 LF 归一化口径逐份复算，与 schema_migrations 登记摘要全部一致",
+      "newIndexes": [
+        "CREATE INDEX idx_dev_tracks_updated_created ON public.dev_tracks USING btree (updated_at DESC, created_at DESC)",
+        "CREATE INDEX idx_integration_batches_updated_created ON public.integration_batches USING btree (updated_at DESC, created_at DESC)"
+      ],
+      "applyPath": "由 windows.pyw start 的 migrate 子进程在服务拉起前执行，日志 \"Database migration verified\"",
+      "rollbackCostZero": true,
+      "note": "016 只对 015 既有两表新增索引，不建表、不加列、不改约束；015 的前缀索引原样保留，旧版进程迁移后照常读写"
+    },
+    "liveProbes": {
+      "health": {
+        "status": 200,
+        "ok": true,
+        "release": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346"
+      },
+      "version": {
+        "status": 200,
+        "release": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346",
+        "uig": {
+          "bundleSha256": "e443f2bc408a88d965af3c2fa9e486bb23a5044691a449480c05dfec0ca80cd0",
+          "previousBundleSha256": "384fa31670e0966d506877f3e2e4d041748dfa4c8f65c62a68aaf82e23924209",
+          "sourceSha": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346",
+          "activatedAt": "2026-11-22T19:55:11.642Z"
+        }
+      },
+      "observability": {
+        "status": 200,
+        "databasePool": {
+          "totalCount": 1,
+          "idleCount": 1,
+          "waitingCount": 0,
+          "poolMax": 32,
+          "pgMaxConnections": 200
+        },
+        "tasks": {
+          "total": 7,
+          "byStatus": {
+            "queued": 2,
+            "running": 0,
+            "review": 4,
+            "delivered": 1,
+            "rejected": 0,
+            "failed": 0
+          }
+        },
+        "note": "poolMax 32 为 api 模式默认值（未设 AAP_PG_POOL_MAX）；pgMaxConnections 200 来自 .env 的 AAP_PG_MAX_CONNECTIONS"
+      },
+      "workers": {
+        "status": 200,
+        "summary": {
+          "total": 10,
+          "active": 2,
+          "draining": 0,
+          "stopped": 8,
+          "alive": 2
+        },
+        "liveWorkerIds": [
+          "boynextdoor-50760-1",
+          "boynextdoor-50760-2"
+        ],
+        "maxConcurrency": 16,
+        "releaseSha": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346",
+        "staleAfterMs": 30000,
+        "gracefulDrain": {
+          "previousWorkerIds": [
+            "boynextdoor-40412-1",
+            "boynextdoor-40412-2"
+          ],
+          "drainedAt": "2026-11-22T19:55:02.904Z",
+          "alive": false,
+          "status": "stopped"
+        },
+        "note": "在线 2 台均为 v16；另 8 行为历史停机记录（v13/v14/v15，alive: false、status: stopped），属正常保留"
+      },
+      "workflows": {
+        "status": 200,
+        "count": 5,
+        "ids": [
+          "mv.excerpt.v1",
+          "local.jsonl-summary.v1",
+          "local.llm-brief.v1",
+          "agent.lead-orchestrate.v1",
+          "plugin.compliance-audit.v1"
+        ]
+      },
+      "plugins": {
+        "status": 200,
+        "count": 1,
+        "rejected": [],
+        "containsComplianceAudit": true
+      },
+      "rsiOptimizerTracks": {
+        "status": 200,
+        "tracks": [
+          "general",
+          "repo-aap",
+          "uig",
+          "business"
+        ],
+        "allocationSchema": "multi-track-allocation-v1",
+        "allocationDigest": "4f0a5c42e0d7a16517e2f75e20585b5c8790ce3c048ea29097b85e0c98b7af4d",
+        "digestStableAcrossRuns": 3,
+        "selectedTrack": "general"
+      },
+      "devTracks": {
+        "status": 200,
+        "total": 0,
+        "stableReleaseSha": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346"
+      },
+      "integrations": {
+        "status": 200,
+        "total": 0,
+        "stableReleaseSha": "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346"
+      },
+      "home": {
+        "status": 200,
+        "bytes": 888,
+        "sha256": "3f04c9a3464b65ae06354321b8a18eb888bd646aa6c3e1b9dad3f2823ccab991",
+        "matchesUigBundle": true,
+        "themeColorMeta": "#070B12",
+        "colorScheme": "dark",
+        "modulepreloadCount": 5,
+        "containsThreeOrFactoryPreload": false,
+        "note": "逐字节等于已激活 UIG 发行 e443f2bc… 的 dist/uig/index.html；three/factory/topology 为按需懒加载 chunk，不在首屏预载"
+      },
+      "servedAssets": {
+        "/assets/index-CVhsrEDR.js": 200,
+        "/assets/factory-scene-CgrV3yTq.js": 200,
+        "/assets/topology-screen-HTqD7PKF.js": 200,
+        "/assets/factory-screen-CYbpkc17.js": 200,
+        "oldV14AssetIndex_KgjsdYgI": 404
+      }
+    },
+    "rollbackChannelAudit": {
+      "mainReleasesTotal": 22,
+      "mainReleasesVerified": 22,
+      "unverifiedShas": [],
+      "spotChecks": {
+        "868f8cbbf1817631ddb1c6ba6ac8b53faf647126": true,
+        "c556dfb644dee3be9ff6ecf48345705fa82875c7": true,
+        "6feb70ac089166ff20d520d71940b797e3fcea02": true,
+        "3d9b9bb815a45cf4de9b10fb4b3d8b313077c346": true
+      },
+      "uigPreviousBundleVerified": {
+        "bundleSha256": "384fa31670e0966d506877f3e2e4d041748dfa4c8f65c62a68aaf82e23924209",
+        "files": 14,
+        "result": "ok"
+      },
+      "uigReleasesTotal": 6,
+      "uigReleasesVerified": 6,
+      "pointerVerdict": "主发行 active=3d9b9bb…、previousSha=6feb70a…；UIG active=e443f2bc…、previousBundleSha256=384fa316…，双通道回滚目标均正确保留",
+      "note": "21 → 22 的增量即本次 v16；v15 期间登记的「共享根锁漂移导致历史主发行 verified: false」已由 d9a6efe 改为按后端运行时依赖指纹 + 传递闭包核对而根治"
+    },
+    "postReleaseFinding": {
+      "severity": "none",
+      "blocking": false,
+      "title": "本次无新增发行缺陷；v15 登记的共享根锁漂移已在 v16 前修复",
+      "detail": "v15 回执登记的 assertSharedRoot 整份 pnpm-lock.yaml 逐字节比对问题，已由 commit d9a6efe （fix(release,harness): scope shared-root lock check to runtime deps）改为只比后端运行时依赖与传递闭包，解析失败仍逐级 fail-closed。本次 release status 22/22 verified 即为该修复的直接实证。"
+    }
   }
 }
