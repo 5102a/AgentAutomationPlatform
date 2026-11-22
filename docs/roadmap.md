@@ -1,6 +1,6 @@
 # 历史路线与当前差距
 
-[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [M4（v13）详细设计](m4-plan.md) · [发布验收证据](history/releases.md)
+[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [M4（v13）详细设计](m4-plan.md) · [M5（v14）详细设计](m5-plan.md) · [发布验收证据](history/releases.md)
 
 ## 最初的方向
 
@@ -33,7 +33,7 @@
 
 ## M1–M4 目标中态进度摘要
 
-详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)，M2 的落地设计、文件互斥波次与验收门禁见[M2（v11）详细设计](m2-plan.md)，M3 的落地设计、实际落地对照与验收门禁见[M3（v12）详细设计](m3-plan.md)，M4 的多 Worker、零停机迁移、域插件与受控优化器见[M4（v13）详细设计](m4-plan.md)（其第九节给出逐项实际落地对照）。
+详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)，M2 的落地设计、文件互斥波次与验收门禁见[M2（v11）详细设计](m2-plan.md)，M3 的落地设计、实际落地对照与验收门禁见[M3（v12）详细设计](m3-plan.md)，M4 的多 Worker、零停机迁移、域插件与受控优化器见[M4（v13）详细设计](m4-plan.md)（其第九节给出逐项实际落地对照），M5 的高并发底座、多版本并行开发与集成合流门禁见[M5（v14）详细设计](m5-plan.md)。
 
 - **M1（v10 · 已验收上线 `c81f0ba5`）**：外置共享上下文与人工审批（[010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)、[context.ts](../src/postgres/context.ts)、[approvals.ts](../src/postgres/approvals.ts)）、外部副作用四步状态机受理（[external-action.ts](../src/execution/external-action.ts)）、受控 LLM 业务试点（[llm-workflow.ts](../src/local/llm-workflow.ts)）、主 Agent 树状编排与协同 API/SDK（[lead.ts](../src/orchestration/lead.ts)）、`aap-release` v2 独立 `uig` 摘要校验、UIG「待我决定」收件箱与任务树视图，以及 Track B `epoch-001` 第 2 轮 P1 插件晋级已全部交付并完成 `aap-release` 不可变发行验证（174/174 回归）；遗留的浏览器决策耗时基线在 M2 Wave 2 同步补齐。
 - **M2（v11 · 已验收上线 `3878e0a4`）**：外部权威系统取本机 Git 裸仓 + 通用 Webhook，UIG 自迭代靠新增 `uig` 可变层承载。Wave 1 / 1.5 收口（`7ea2300`）交付动态组队路由器（[router.ts](../src/orchestration/router.ts)）、上游精确重跑与共享资源写序仲裁锁（[011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql)、[rerun.ts](../src/postgres/rerun.ts)）、真实外部权威适配器（[authority-adapters.ts](../src/execution/authority-adapters.ts)）与 `scope_layer` 扩展迁移（[012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql)）加 TCB 纵深清单加固；Wave 2（`5ecd2af`）交付编排路由/重跑 API 与 SDK、UIG 独立发版通道及浏览器决策基线。Wave 3 已落全部五板块实测证据（终版）：
@@ -56,6 +56,11 @@
   - **④ 多轨受控优化器（已落地，纯函数）**：[optimizer-policy.ts](../src/rsi/optimizer-policy.ts) 的 `readMultiTrackSnapshot` + `planNextTrackAllocation`（单轨 STOP 不连坐，确定性 `digest`）+ `auditOptimizerProposal`（七类零放宽拒绝码，阈值放宽强制人工审批）。**不新增表**，只读既有 `rsi_experiments` / `rsi_epoch_budgets`。
   - **⑤ HTTP/SDK 与 UIG（已落地）**：六条端点 `GET/POST /api/v1/workers*`、`GET /api/v1/plugins`、`GET /api/v1/rsi/optimizer/tracks`、`POST /api/v1/rsi/optimizer/audit-proposal` + SDK 六个方法；UIG 单面板 [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx) 默认折叠零请求、三块独立三态 fail-closed，经真实浏览器实测 `pageErrors` 为空。
   - **门禁（本收口波次实测，细节见 [M4 详细设计第九节](m4-plan.md#九实际落地对照v13-wave-11523-收口后核对)）**：`build` / `check` / `migration-check` / `docs-check` / `harness-check` 全绿，43 份已登记回归 `469/469`（0 失败 0 跳过，`durationMs` 197666），隔离 `browser-test` 指标取自同一 SHA 的 Wave 3B 实测；**已上线**：`aap-release` 双通道打包/校验/激活、生产库 `014` 迁移落地、历史 v12 回滚复验与线上 8 项只读探测全部完成，回执已写入 `docs/history/releases.md` 与 `docs/evidence/`。
+- **M5（v14 · 设计已立项）**：主题是「稳定线上控制面 + 多需求并行隔离开发与独立预览试跑 + 集成合流再整合 + 上线前全量回归硬门禁 + 不可变双通道发版与秒级回滚」的完整并发自举迭代闭环，核心原则是「非必须串行一律最大化并行」，只保留集成合流写 `main`、数据库 `migrate`、发行指针切换与同一外部副作用 `PgLedger` 状态机四类串行操作。四个板块与文件互斥工单表见[M5（v14）详细设计](m5-plan.md)：
+  - **① 高并发本地底座**：便携 PG 参数化（`AAP_PG_MAX_CONNECTIONS` 默认 200、`AAP_PG_SHARED_BUFFERS` 默认 256MB）、`AAP_WORKER_COUNT` 多 Worker 进程与独立日志、服务连接池按模式计算（api 32 / worker `max(32, min(100, 并发+12))` / 上限 128）、领单空转抖动防惊群，盲测并发上限提到 `pg 16` / `non-pg 40`。
+  - **② 多版本并行开发与隔离试跑**：只追加迁移 `015` 的 `dev_tracks` / `integration_batches` 两表（零修改旧表，兼容 v13 回滚）、`PgDevTracks` 状态机与准入守卫（仅 `verified` 且 `readyToMerge && p0 = 0` 可进集成）、`track-preview.ts` 的动态端口 + 独立 schema `aap_preview_<shortId>` + 独立产物目录隔离试跑。
+  - **③ 集成合流与上线前门禁**：`integration.ts`（入 TCB）以 `integration:main` 资源锁串行仲裁，在隔离集成工作树按序 `cherry-pick`，冲突时 ≤2 轮受控再整合并强制再评审，合流提交必须跑通 `build` / `check` / `migration-check` / `docs-check` / `harness-check` / 全量回归（0 fail、0 skip），全绿后以 `git update-ref` 的旧值比较原子推进 `main` 并产出 `ready_for_release`；**绝不自动激活**。
+  - **④ HTTP/SDK 与 UIG**：六条新路由（`GET/POST /dev-tracks`、预览启停、`GET/POST /integrations`）与对应 SDK 强类型方法；UIG 新增 `dev-tracks-panel.tsx`，仅经 `@aap/sdk`、默认折叠零请求、三块独立三态 fail-closed。
 
 
 按可验证的目标推进。可复用同一任务内核、持久化契约及追踪，再为新能力补齐独立验收样本。
