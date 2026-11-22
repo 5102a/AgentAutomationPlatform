@@ -113,6 +113,7 @@ M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trac
 | `AAP_CODE_HARNESS_BIN` | 覆盖 harness 可执行文件绝对路径（PATH 里的 `.cmd` 包装器无法解析时使用）；`src/orchestration/code-workflow.ts` 与生产评审执行器都优先读它 | 由 PATH 解析 |
 | `AAP_CODE_CLAUDE_BIN` | `claude` 可执行文件绝对路径的兼容旧名；未设 `AAP_CODE_HARNESS_BIN` 时生效，两者都设时 `AAP_CODE_HARNESS_BIN` 优先 | 由 PATH 解析 |
 | `AAP_RSI_T3_EXE` / `AAP_RSI_T3_CLI` / `AAP_RSI_T3_PROVIDER` | T3 适配器三件套；开启总开关后**任一缺失即启动期报错** | 无 |
+| `AAP_CODE_LAUNCHER` | `scripts/windows.pyw` 的绝对路径覆盖。发行包按 `aap-release` 的 `SOURCES`（`dist` / `packages` / `migrations` / `package.json`）**不含 `scripts/`**，从发行目录向上查找必然落空；发行部署必须显式指向宿主机上已验证的那一份，否则开启编码工作流后第一次编码即失败。非绝对路径或文件不存在一律启动期 fail-closed | 源码运行时按包根向上查找 |
 | `AAP_RSI_PYTHONW` | Windows 原生启动器绝对路径 | 无 |
 
 - 开启总开关前先确认上表后四项齐备：`createCodeExecutors` 在启动期校验，缺一直接抛错，不会等到第一个编码任务被领取才发现。
