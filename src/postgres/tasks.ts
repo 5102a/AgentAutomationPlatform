@@ -31,8 +31,47 @@ function goalData(goal?: GoalSpec | null): JsonObject {
 export class TaskConflict extends Error {}
 export class TaskMissing extends Error {}
 
+/**
+ * 步骤级「延期等待」标记。
+ *
+ * 编排层的终验在派发返工/复审子任务后必须**交还租约**而不是失败：它既不产出
+ * 交付也不报错，只是等新子任务真正跑完再被重新领取。能力层用
+ * `stepDeferral(reason, waitTaskIds)` 生成的消息表达这次延期，`finish` 识别后把
+ * 该步骤退回 `queued`、释放租约，并把「还要等哪些任务」写进该步骤的 `output`
+ * 作为闸门；Worker 循环随后只在闸门真正放行后才重新领取它，因此既不空转，
+ * 也不会把主任务错误地推进到终态。闸门只是步骤行上的一个标记，随该步骤下一次
+ * 正常完成/失败自动消失，绝不留下需要单独清理的表。
+ */
+export const STEP_DEFER_PREFIX = 'task.defer:';
+
+interface StepDeferralPayload {
+  readonly reason: string;
+  readonly waitTaskIds: readonly string[];
+}
+
+/** 生成一条延期消息；`waitTaskIds` 是放行前必须落定的子任务。 */
+export function stepDeferral(reason: string, waitTaskIds: readonly string[] = []): string {
+  const payload: StepDeferralPayload = { reason, waitTaskIds: [...new Set(waitTaskIds)] };
+  return `${STEP_DEFER_PREFIX}${JSON.stringify(payload)}`;
+}
+
+function parseDeferral(message: string): StepDeferralPayload {
+  const raw = message.slice(STEP_DEFER_PREFIX.length);
+  try {
+    const parsed = JSON.parse(raw) as Partial<StepDeferralPayload>;
+    const waitTaskIds = Array.isArray(parsed.waitTaskIds)
+      ? parsed.waitTaskIds.filter((id): id is string => typeof id === 'string' && id !== '')
+      : [];
+    return { reason: typeof parsed.reason === 'string' ? parsed.reason : '', waitTaskIds };
+  } catch {
+    return { reason: raw, waitTaskIds: [] };
+  }
+}
+
 // 92614001 is the migration lock and 92614002 is held by the RSI process; graph edits own 92614004.
-const GRAPH_LOCK = 92614004;
+// 编排层的步骤级等待边（自举终验门禁）同样是对任务图的编辑，必须持有同一把锁，
+// 否则与并发 replan 之间存在「读旧步骤 → 插入已被取代的边」的竞态窗口。
+export const GRAPH_LOCK = 92614004;
 
 interface TaskRow {
   id: string;
@@ -49,6 +88,19 @@ const runnable = `
   AND NOT EXISTS (
     SELECT 1 FROM dependencies d JOIN steps u ON u.id=d.upstream_id
     WHERE d.step_id=s.id AND u.status <> 'done'
+  )
+  AND NOT EXISTS (
+    -- 延期闸门：被延期的步骤在它等着的子任务落定前不得被重新领取，否则会空转。
+    -- 闸门只认「明确放行」：等着的任务已交付，或已进入不可再前进的终态，或已完成
+    -- 全部步骤（此时交付回执已经写好、只因没人验收而停在 review）。
+    SELECT 1 FROM jsonb_array_elements_text(COALESCE(s.output->'waitTaskIds', '[]'::jsonb)) AS w(id)
+    JOIN tasks wt ON wt.id::text = w.id
+    WHERE NOT (
+      wt.status IN ('delivered','rejected','failed')
+      OR (wt.status='review' AND NOT EXISTS (
+        SELECT 1 FROM steps ws WHERE ws.task_id=wt.id AND ws.version=wt.version AND ws.status<>'done'
+      ))
+    )
   )`;
 const taskReady = `NOT EXISTS (
   SELECT 1 FROM task_dependencies d JOIN tasks u ON u.id=d.upstream_id
@@ -69,6 +121,57 @@ async function event(db: PoolClient, id: string, version: number, kind: string, 
   `, [id]);
   await db.query('INSERT INTO task_events(task_id, seq, version, kind, data) VALUES ($1,$2,$3,$4,$5)',
     [id, cursor.event_seq, version, kind, data]);
+}
+
+// 只有主 Agent 编排的终验步骤会被绑定到子任务的交付步骤上（见
+// `src/orchestration/lead.ts` 的 `bindLeadVerifyGate`）。解除等待边时必须逐条
+// 回验这条边的身份，绝不因为「有一条跨任务边」就放行任意工作流。
+const LEAD_WORKFLOW_KEY = 'agent.lead-orchestrate.v1';
+const LEAD_VERIFY_STEP_KEY = 'verify';
+
+/**
+ * 上游步骤进入终态 `failed` 时，解除等它的编排终验等待边。
+ *
+ * `runnable` 要求所有上游 `done`，而上游只可能停在 `failed` 永不再前进；不解除
+ * 这条边，等待它的编排终验就永远不可领取，主任务会永久卡在 `running`（P0-3）。
+ *
+ * 解除只发生在「依赖方仍是未被领取的编排终验步骤（queued + 该计划版本的
+ * delivery_step）」这一种情形；提交/验收中或已完成的步骤一律不动。解除后终验
+ * 立刻可领取，进去读到子任务的失败状态并写出结构化失败回执。
+ *
+ * 失败上游是复用的旧子任务时同样成立：被 rebind 的边同样指向它，重试的新子任务
+ * 走自己的边，不会把旧失败重新绑回来。
+ */
+async function unblockWaitingLeads(db: PoolClient, failedTaskId: string, failedVersion: number,
+  failedStepId: string, failedStepKey: string) {
+  // 走到这里的等待边有两种：直接指向失败的交付步骤，或（历史数据/人工改图）
+  // 指向该任务里任何一行步骤。失败任务的任何一步都不可能再变 done，因此按
+  // 「失败任务 + 未被领取的编排终验」整体解除，绝不逐条猜是哪一步。
+  const { rows } = await db.query<{ id: string; task_id: string; version: number; key: string }>(`
+    SELECT DISTINCT s.id, s.task_id, s.version, s.key
+    FROM dependencies d
+    JOIN steps u ON u.id=d.upstream_id
+    JOIN steps s ON s.id=d.step_id
+    WHERE u.task_id=$1 AND s.status='queued'
+  `, [failedTaskId]);
+  const leads = rows.filter(row => row.task_id !== failedTaskId && row.key === LEAD_VERIFY_STEP_KEY);
+  for (const lead of leads) {
+    const { rows: [owner] } = await db.query<{ workflow: string; delivery_step: string }>(`
+      SELECT t.workflow, p.delivery_step FROM tasks t
+      JOIN plans p ON p.task_id=t.id AND p.version=$2
+      WHERE t.id=$1
+    `, [lead.task_id, lead.version]);
+    if (!owner || owner.workflow !== LEAD_WORKFLOW_KEY || owner.delivery_step !== LEAD_VERIFY_STEP_KEY) continue;
+    const removed = await db.query(`
+      DELETE FROM dependencies d USING steps u
+      WHERE d.step_id=$1 AND u.id=d.upstream_id AND u.task_id=$2
+      RETURNING d.upstream_id
+    `, [lead.id, failedTaskId]);
+    await event(db, lead.task_id, lead.version, 'subtask_failed_unblocked', {
+      failedTaskId, failedVersion, failedStepKey, failedStepId, unblockedStepId: lead.id,
+      removedUpstreamIds: removed.rows.map(row => (row as { upstream_id: string }).upstream_id),
+    });
+  }
 }
 
 async function insertTask(db: PoolClient, id: string, fields: SubmitFields, workflow: Workflow) {
@@ -125,6 +228,14 @@ async function addUpstreams(db: PoolClient, taskId: string, version: number, ups
     const { rowCount } = await db.query('SELECT 1 FROM plans WHERE task_id=$1 AND version=$2',
       [upstream.taskId, upstream.version]);
     if (!rowCount) throw new TaskConflict('上游任务的版本不存在。');
+    // 已失败的上游版本永不再前进，绑定它等于给自己制造一条永远不可领取的边
+    // （P0-3 的根因）。等待该版本的调用方必须改绑到重试产生的新版本。
+    const { rows: [failed] } = await db.query(`
+      SELECT 1 FROM steps WHERE task_id=$1 AND version=$2 AND status='failed' LIMIT 1
+    `, [upstream.taskId, upstream.version]);
+    if (failed) {
+      throw new TaskConflict(`上游任务 ${upstream.taskId} v${upstream.version} 已有失败步骤，拒绝绑定到不可完成的等待边。`);
+    }
     await db.query(`
       INSERT INTO task_dependencies(task_id, version, upstream_id, upstream_version) VALUES ($1,$2,$3,$4)
       ON CONFLICT DO NOTHING
@@ -213,7 +324,12 @@ export class PgTasks implements WorkQueue {
       await db.query(`SELECT pg_advisory_xact_lock(${GRAPH_LOCK})`);
       const task = await lockTask(db, id);
       if (task.version !== expectedVersion) throw new TaskConflict('任务版本已变化。');
-      if (task.status !== 'queued') throw new TaskConflict('只有尚未开始执行的任务可以调整跨任务依赖。');
+      // 执行中/待执行的步骤同样会受这条跨任务边牵制（例如编排终验要等上游交付），
+      // 因此不只限于 queued：running 且无人持租的步骤也允许调整上游。已越过的
+      // 步骤（done / failed / superseded）一律拒绝，避免改写既有历史。
+      if (task.status !== 'queued' && task.status !== 'running' && task.status !== 'failed') {
+        throw new TaskConflict('只有尚未越过执行的任务可以调整跨任务依赖。');
+      }
       await db.query('DELETE FROM task_dependencies WHERE task_id=$1 AND version=$2', [id, expectedVersion]);
       await addUpstreams(db, id, expectedVersion, upstreams);
       await event(db, id, expectedVersion, 'task.bound', upstreamData(upstreams));
@@ -323,6 +439,37 @@ export class PgTasks implements WorkQueue {
     });
   }
 
+  /**
+   * 把本次领取退回到「等待」：步骤回到 `queued`、租约释放、任务回到 `queued`。
+   *
+   * 只对仍持有本次租约的领取生效（与 `finish` 同一条竞争口径）；被抢占的旧
+   * 领取返回 false 并记 `step.late_receipt`，绝不覆盖别人已经劝进的状态。
+   */
+  private async defer(claim: Claim, deferral: StepDeferralPayload) {
+    return this.transaction(async db => {
+      const task = await lockTask(db, claim.taskId);
+      // 闸门写进该步骤的 output：`runnable` 直接按它判定，下一轮正常完成时被
+      // 交付回执整体替换，失败时被清空，天然自愈。
+      const gate: JsonObject = { waitTaskIds: [...deferral.waitTaskIds] };
+      const updated = task.version === claim.version && task.status === 'running' && (await db.query(`
+        UPDATE steps SET status='queued', output=$4, error=NULL, lease_until=NULL
+        WHERE id=$1 AND attempt=$2 AND task_id=$3 AND status='running' AND lease_until>clock_timestamp()
+      `, [claim.stepId, claim.attempt, task.id, gate])).rowCount === 1;
+      if (!updated) {
+        await event(db, task.id, claim.version, 'step.late_receipt', {
+          key: claim.key, stepId: claim.stepId, attempt: claim.attempt, deferred: deferral.reason,
+        });
+        return false;
+      }
+      await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [task.id]);
+      await event(db, task.id, claim.version, 'step.deferred', {
+        key: claim.key, stepId: claim.stepId, attempt: claim.attempt,
+        reason: deferral.reason, waitTaskIds: [...deferral.waitTaskIds],
+      });
+      return true;
+    });
+  }
+
   async renew(claim: Claim, leaseMs: number) {
     const result = await this.pool.query(`
       UPDATE steps SET lease_until=clock_timestamp() + $3::int * interval '1 millisecond'
@@ -332,7 +479,12 @@ export class PgTasks implements WorkQueue {
   }
 
   async finish(claim: Claim, result: { output: JsonObject } | { error: string }) {
-    return this.transaction(async db => {
+    // 延期等待不是失败：交还租约、把步骤退回可领取状态，等待闸门留在表里，
+    // 直到真正的前置任务产生结果后才再次被领取。
+    if ('error' in result && result.error.startsWith(STEP_DEFER_PREFIX)) {
+      return this.defer(claim, parseDeferral(result.error));
+    }
+    const finished = await this.transaction(async db => {
       const task = await lockTask(db, claim.taskId);
       const data = { key: claim.key, stepId: claim.stepId, attempt: claim.attempt, ...result };
       const completed = 'output' in result;
@@ -348,6 +500,9 @@ export class PgTasks implements WorkQueue {
       await event(db, task.id, claim.version, completed ? 'step.completed' : 'step.failed', data);
       if (!completed) {
         await db.query("UPDATE tasks SET status='failed' WHERE id=$1", [task.id]);
+        // 失败步骤永不再前进：先把等它的编排终验等待边解掉，主任务才能进入
+        // 终验并显式失败，而不是永久卡在 running。
+        await unblockWaitingLeads(db, task.id, claim.version, claim.stepId, claim.key);
       } else {
         const { rows: [pending] } = await db.query(
           "SELECT 1 FROM steps WHERE task_id=$1 AND version=$2 AND status<>'done' LIMIT 1", [task.id, claim.version]);
@@ -365,6 +520,17 @@ export class PgTasks implements WorkQueue {
       }
       return true;
     });
+    return finished;
+  }
+
+  /**
+   * 记录一条任务事件（调用方自带连接与事务）。
+   *
+   * 供编排层在持有 `GRAPH_LOCK` 的图编辑事务里补写回执事件，保证「改图」与
+   * 「记账」在同一事务里提交：要么都可见，要么都不可见。
+   */
+  async recordEvent(db: PoolClient, taskId: string, version: number, kind: string, data: JsonObject = {}) {
+    await event(db, taskId, version, kind, data);
   }
 
   /**

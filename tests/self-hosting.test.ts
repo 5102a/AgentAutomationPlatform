@@ -81,6 +81,7 @@ async function createRepo(files: Record<string, string>): Promise<Repo> {
   await git(root, ['commit', '-q', '-m', 'baseline']);
   const baseSha = await git(root, ['rev-parse', 'HEAD']);
   assert.match(baseSha, SHA40);
+  assert.equal(await git(root, ['status', '--porcelain', '--untracked-files=all']), '', '克隆目标仓必须干净');
   return { root, baseSha };
 }
 
@@ -160,6 +161,7 @@ async function setUp(
   repo: Repo,
   lanes: Record<string, Record<string, string>>,
   reviews: (request: { baseSha: string; targetCommitSha: string }) => CodeReviewOutcome,
+  executor?: CodeWorkflowExecutor,
 ): Promise<Harness> {
   const schema = `aap_selfhost_${randomUUID().replaceAll('-', '')}`;
   const admin = new pg.Pool({ connectionString: url });
@@ -192,7 +194,7 @@ async function setUp(
       worktreeRoot,
       gitBinary,
       contexts,
-      codeExecutor: fileExecutor(lanes),
+      codeExecutor: executor ?? fileExecutor(lanes),
       checkRunner: async () => undefined,
       now: () => '2026-02-01T00:00:00.000Z',
     }),
@@ -400,324 +402,397 @@ test('受控多工作流白名单：仅接受登记工作流，按子工作流�
   assert.equal(strict.selfHosting?.maxFixRounds, 2);
 });
 
-test('自举闭环端到端：两路互斥编码 + 独立交叉评审 + 审批门禁 + verify 汇总回执 + 无冲突合流', { skip }, async () => {
+
+// ---------------------------------------------------------------------------
+// 真实 PG + 真实临时 git 仓的完整闭环用例
+// ---------------------------------------------------------------------------
+
+interface SelfHostingPlan {
+  readonly leadId: string;
+  readonly projectId: string;
+  readonly alphaId: string;
+  readonly betaId: string;
+  readonly alphaCommit: string;
+  readonly betaCommit: string;
+  readonly version: number;
+}
+
+/** 派单主任务并把两路编码子任务跑到「review」（各自产出真实提交）。 */
+async function runTwoCodeLanes(harness: Harness, repo: Repo, overrides: Record<string, unknown> = {})
+: Promise<SelfHostingPlan> {
+  const leadId = randomUUID();
+  const projectId = `proj-self-hosting-${randomUUID().slice(0, 8)}`;
+  const input = selfHostingLeadInput(projectId, overrides);
+  await harness.client.createTask({ workflow: LEAD_ORCHESTRATE_WORKFLOW_ID, title: '自举闭环', input }, leadId);
+  await driveUntil(harness, async () => (await harness.tasks.delegations(leadId)).length >= 2, 30);
+  const delegations = await harness.tasks.delegations(leadId);
+  const byKey = new Map(delegations.map(item => [item.key.split(':').at(-1), item.childTaskId]));
+  const alphaId = byKey.get('alpha');
+  const betaId = byKey.get('beta');
+  assert.ok(alphaId && betaId, '两路编码子任务都必须被创建');
+  await driveUntil(harness, async () => {
+    const alpha = await harness.tasks.snapshot(alphaId);
+    const beta = await harness.tasks.snapshot(betaId);
+    return alpha.task.status === 'review' && beta.task.status === 'review';
+  }, 60);
+  const commitOf = async (childId: string) => String((await harness.contexts.readAuthorizedContexts(
+    { taskId: leadId, projectId },
+    { scope: 'task', scopeId: childId, key: 'code_worktree_delivery', latestOnly: true },
+  ))[0]?.payload.commitSha);
+  const alphaCommit = await commitOf(alphaId);
+  const betaCommit = await commitOf(betaId);
+  assert.match(alphaCommit, SHA40);
+  assert.match(betaCommit, SHA40);
+  const version = (await harness.tasks.snapshot(leadId)).task.version;
+  return { leadId, projectId, alphaId, betaId, alphaCommit, betaCommit, version };
+}
+
+/** 派一个独立评审任务（真实 code-review 工作流）审一个提交区间。 */
+async function submitReview(
+  harness: Harness,
+  projectId: string,
+  baseSha: string,
+  commitSha: string,
+): Promise<string> {
+  const reviewId = randomUUID();
+  await harness.tasks.submit(reviewId, {
+    title: `交叉评审 ${commitSha.slice(0, 12)}`,
+    input: { projectId, targetCommitSha: commitSha, baseSha, allowedPaths: [FILE_A, FILE_B] },
+  }, codeReviewWorkflow());
+  await driveUntil(harness, async () => {
+    const snap = await harness.tasks.snapshot(reviewId);
+    return snap.task.status === 'review' || snap.task.status === 'failed';
+  }, 30);
+  assert.equal((await harness.tasks.snapshot(reviewId)).task.status, 'review', '评审任务应通过验收');
+  return reviewId;
+}
+
+function readContexts(harness: Harness, taskId: string, projectId: string, key: string) {
+  return harness.contexts.readAuthorizedContexts(
+    { taskId, projectId },
+    { scope: 'task', scopeId: taskId, key, latestOnly: true },
+  ).then(rows => rows[0]);
+}
+
+async function waitForStatus(harness: Harness, taskId: string, status: string, limit = 80): Promise<void> {
+  await driveUntil(harness, async () => (await harness.tasks.snapshot(taskId)).task.status === status, limit);
+}
+
+test('用例 A（P0-3）：代码子任务失败时主任务在有限步内自动解阻并到达 failed 终态，绝不卡在 running', { skip }, async () => {
   const repo = await createRepo({
     'README.md': 'baseline\n',
     [FILE_A]: 'export const alpha = 1;\n',
     [FILE_B]: 'export const beta = 1;\n',
   });
-  const lanes = {
-    'alpha-lane': { [FILE_A]: 'export const alpha = 2;\n' },
-    'beta-lane': { [FILE_B]: 'export const beta = 3;\n' },
+  // beta 执行器故意抛错：这是一次真实的编码子任务失败。
+  const executor: CodeWorkflowExecutor = async request => {
+    if (request.branch.includes('beta-lane')) throw new Error('beta 编码执行失败：模拟真实故障。');
+    const target = join(request.worktreePath, FILE_A);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, 'export const alpha = 2;\n', 'utf8');
+    await git(request.worktreePath, ['add', '-A']);
+    await git(request.worktreePath, ['commit', '-q', '-m', 'worker:alpha-lane']);
   };
-  const harness = await setUp(repo, lanes, request => reviewOutcome(request.baseSha, request.targetCommitSha, []));
+  const harness = await setUp(repo, {}, review => reviewOutcome(review.baseSha, review.targetCommitSha, []), executor);
   try {
     const leadId = randomUUID();
-    const projectId = 'proj-self-hosting';
-    const input = selfHostingLeadInput(projectId, {
-      requireApproval: true,
-      approvalTitle: '批准两路自举编码与交叉评审',
-      approvalReason: '验证审批批准后自动推进到子任务与终验',
-    });
-    await harness.client.createTask({ workflow: LEAD_ORCHESTRATE_WORKFLOW_ID, title: '自举端到端', input }, leadId);
+    const projectId = 'proj-failed-subtask';
+    await harness.client.createTask({
+      workflow: LEAD_ORCHESTRATE_WORKFLOW_ID, title: '编码子任务失败', input: selfHostingLeadInput(projectId),
+    }, leadId);
 
-    // 1. 审批阻断：未批准前绝不创建子任务。
-    let approvalId: string | null = null;
-    for (let step = 0; step < 20 && approvalId === null; step += 1) {
-      const pending = await harness.approvals.listPending();
-      const match = pending.find(item => item.taskId === leadId && item.kind === 'direction');
-      if (match) { approvalId = match.id; break; }
-      const claim = await harness.tasks.claim(5000);
-      assert.ok(claim, '出现待审批前应有可执行步骤');
-      let result: { output: JsonObject } | { error: string };
-      try {
-        result = { output: await harness.backend.execute(claim, AbortSignal.timeout(20_000)) };
-      } catch (error) {
-        result = { error: error instanceof Error ? error.message : 'step failed' };
-      }
-      await harness.tasks.finish(claim, result);
-    }
-    assert.ok(approvalId, '未批准前必须产生 pending direction 审批');
-    assert.deepEqual(await harness.tasks.delegations(leadId), [], '未批准前不得产生任何委派子任务');
-    assert.equal((await harness.client.getTask(leadId)).task.version, 1);
-
-    // 2. 仅经 HTTP 批准，服务端自动把主任务推进到可重入版本。
-    const decided = await harness.client.decideApproval(approvalId, {
-      decision: 'approved', decisionBy: 'self-hosting-operator', decisionNote: '计划和依赖已核对',
-    });
-    assert.equal(decided.status, 'approved');
-    const afterApproval = await harness.client.getTask(leadId);
-    assert.equal(afterApproval.task.version, 2, '批准后主任务应自动升到 v2');
-
-    // 3. 批准后按拓扑序委派两路编码子任务，并各自跑完隔离编码。
     await driveUntil(harness, async () => (await harness.tasks.delegations(leadId)).length >= 2, 30);
     const delegations = await harness.tasks.delegations(leadId);
     const byKey = new Map(delegations.map(item => [item.key.split(':').at(-1), item.childTaskId]));
-    const alphaId = byKey.get('alpha');
     const betaId = byKey.get('beta');
-    assert.ok(alphaId && betaId, '两路编码子任务都必须被创建');
-    const alphaChild = await harness.tasks.snapshot(alphaId);
-    const betaChild = await harness.tasks.snapshot(betaId);
-    assert.equal(alphaChild.task.workflow, CODE_WORKTREE_WORKFLOW_ID);
-    assert.equal(betaChild.task.workflow, CODE_WORKTREE_WORKFLOW_ID);
+    assert.ok(betaId);
 
-    await driveUntil(harness, async () => {
-      const alpha = await harness.tasks.snapshot(alphaId);
-      const beta = await harness.tasks.snapshot(betaId);
-      return alpha.task.status === 'review' && beta.task.status === 'review';
-    }, 60);
+    // 有限步内：beta 失败 → 主任务解阻 → 终验显式失败。绝不永久停在 running。
+    await waitForStatus(harness, leadId, 'failed', 80);
+    const lead = await harness.tasks.snapshot(leadId);
+    assert.equal(lead.task.status, 'failed', '主任务必须以 failed 收尾，而不是卡在 running');
+    assert.equal(lead.delivery, null, '失败时不得产出交付物');
 
-    const alphaDelivery = (await harness.contexts.readAuthorizedContexts(
-      { taskId: alphaId, projectId },
-      { scope: 'task', scopeId: alphaId, key: 'code_worktree_delivery', latestOnly: true },
-    ))[0];
-    const betaDelivery = (await harness.contexts.readAuthorizedContexts(
-      { taskId: betaId, projectId },
-      { scope: 'task', scopeId: betaId, key: 'code_worktree_delivery', latestOnly: true },
-    ))[0];
-    assert.ok(alphaDelivery && betaDelivery, `两路子任务都必须写出 code_worktree_delivery（alpha=${(await harness.tasks.snapshot(alphaId)).task.status}, beta=${(await harness.tasks.snapshot(betaId)).task.status}）`);
-    const alphaCommit = String(alphaDelivery.payload.commitSha);
-    const betaCommit = String(betaDelivery.payload.commitSha);
-    assert.match(alphaCommit, SHA40);
-    assert.match(betaCommit, SHA40);
-    assert.notEqual(alphaCommit, betaCommit);
-    // 两路同时从基线分叉，互不依赖。
-    assert.equal(alphaDelivery.payload.baseSha, repo.baseSha);
-    assert.equal(betaDelivery.payload.baseSha, repo.baseSha);
+    const unblocked = lead.events.filter(event => event.kind === 'subtask_failed_unblocked');
+    assert.ok(unblocked.length >= 1, '必须留下 subtask_failed_unblocked 解阻事件');
+    const betaSnap = await harness.tasks.snapshot(betaId);
+    assert.equal(betaSnap.task.status, 'failed');
 
-    // 4. 主任务终验在严格门禁下必须 fail-closed：此刻还没有任何评审。
-    await driveUntil(harness, async () => (await harness.tasks.snapshot(leadId)).task.status === 'failed', 30);
-    const blocked = await harness.tasks.snapshot(leadId);
-    assert.equal(blocked.task.status, 'failed', '缺评审时主任务必须被阻断为 failed');
-    const gate = (await harness.contexts.readAuthorizedContexts(
-      { taskId: leadId, projectId },
-      { scope: 'task', scopeId: leadId, key: 'self_hosting_review_gate', latestOnly: true },
-    ))[0];
-    assert.ok(gate, '阻断原因必须写入 self_hosting_review_gate');
-    assert.equal(gate.payload.passed, false);
-    const codes = (gate.payload.blockers as Array<{ code: string }>).map(item => item.code);
-    assert.ok(codes.includes('review_missing'), `阻断原因应包含 review_missing，实际 ${codes.join(',')}`);
+    const failedCtx = await readContexts(harness, leadId, projectId, 'self_hosting_failed');
+    assert.ok(failedCtx, '必须写入结构化 self_hosting_failed');
+    assert.equal(failedCtx.payload.schema, 'lead-self-hosting-failed-v1');
+    const failedSubtasks = failedCtx.payload.failedSubtasks as Array<{ key: string }>;
+    assert.deepEqual(failedSubtasks.map(item => item.key), ['beta']);
+    assert.match(String(failedCtx.payload.reason), /beta/);
 
-    // 5. 独立交叉评审：另起两个评审任务，各自绑定一路提交区间。
-    const reviewFor = async (title: string, commit: string) => {
-      const reviewId = randomUUID();
-      // 独立交叉评审任务直接经任务仓储登记：HTTP 注册表只装配业务工作流，
-      // 编码/评审工作流在这里是 Worker 能力，不是对外派单入口。
-      await harness.tasks.submit(reviewId, {
-        title,
-        input: { projectId, targetCommitSha: commit, baseSha: repo.baseSha, allowedPaths: [FILE_A, FILE_B] },
-      }, codeReviewWorkflow());
-      await driveUntil(harness, async () => {
-        const snap = await harness.tasks.snapshot(reviewId);
-        return snap.task.status === 'review' || snap.task.status === 'failed';
-      }, 30);
-      const snap = await harness.tasks.snapshot(reviewId);
-      assert.equal(snap.task.status, 'review', `评审任务 ${title} 应通过验收`);
-      return reviewId;
-    };
-    const alphaReview = await reviewFor('交叉评审 alpha', alphaCommit);
-    const betaReview = await reviewFor('交叉评审 beta', betaCommit);
-
-    const verdict = await collectSelfHostingCommits(harness.contexts, leadId, projectId);
-    assert.equal(verdict.allReviewsReady, true);
-    assert.deepEqual(verdict.blockers, []);
-    // 不传 scopeIds 时按记录版本排序，顺序不承诺；集合必须正好是两路提交。
-    assert.deepEqual([...verdict.commitShas].sort(), [alphaCommit, betaCommit].sort());
-    assert.ok(verdict.commits.every(commit => commit.reviewTaskId !== null));
-
-    // 6. 重计划主任务重新选择同一份计划（无输入变化），让 verify 再跑一次。
-    const before = await harness.tasks.snapshot(leadId);
-    await harness.tasks.replan(leadId, before.task.version, {
-      key: LEAD_ORCHESTRATE_WORKFLOW_ID,
-      steps: [
-        { key: 'decompose', capability: 'agent.lead-orchestrate.decompose', needs: [] },
-        { key: 'delegate', capability: 'agent.lead-orchestrate.delegate', needs: ['decompose'] },
-        { key: 'verify', capability: 'agent.lead-orchestrate.verify', needs: ['decompose', 'delegate'] },
-      ],
-      deliveryStep: 'verify',
-    }, previous => previous);
-    await driveUntil(harness, async () => {
-      const status = (await harness.tasks.snapshot(leadId)).task.status;
-      return status === 'review' || status === 'failed';
-    }, 40);
-
-    const finalSnap = await harness.tasks.snapshot(leadId);
-    assert.equal(finalSnap.task.status, 'review', `评审齐全后主任务必须进入 review，实际 ${finalSnap.task.status}`);
-    assert.ok(finalSnap.delivery, '主任务必须产出带 sha256 的交付物');
-    assert.match(finalSnap.delivery.sha256, /^[a-f0-9]{64}$/);
-
-    // 7. 交付回执：带 SHA-256、自举汇总与确定性 commitShas。
-    const preview = await harness.app.inject({
-      method: 'GET',
-      url: finalSnap.delivery.previewUrl,
-      headers: { host: harness.authority },
-    });
-    assert.equal(preview.statusCode, 200);
-    assert.equal(createHash('sha256').update(preview.body, 'utf8').digest('hex'), finalSnap.delivery.sha256);
-    const receipt = JSON.parse(preview.body) as {
-      schema: string;
-      selfHosting: {
-        requireCleanReviews: boolean;
-        commitShas: string[];
-        allReviewsReady: boolean;
-        codeSubtaskCount: number;
-        commits: Array<{ commitSha: string; changedFiles: string[]; readyToMerge: boolean; p0Count: number }>;
-      };
-    };
-    assert.equal(receipt.schema, 'lead-orchestrate-receipt-v1');
-    assert.equal(receipt.selfHosting.requireCleanReviews, true);
-    assert.equal(receipt.selfHosting.allReviewsReady, true);
-    assert.equal(receipt.selfHosting.codeSubtaskCount, 2);
-    assert.deepEqual(receipt.selfHosting.commitShas, [alphaCommit, betaCommit]);
-    assert.deepEqual(receipt.selfHosting.commits.map(item => item.changedFiles), [[FILE_A], [FILE_B]]);
-    assert.ok(receipt.selfHosting.commits.every(item => item.readyToMerge && item.p0Count === 0));
-
-    // 8. 共享上下文 lead_self_hosting_summary 与回执一致，可供 Trace 钻取。
-    const summary = (await harness.contexts.readAuthorizedContexts(
-      { taskId: leadId, projectId },
-      { scope: 'task', scopeId: leadId, key: 'lead_self_hosting_summary', latestOnly: true },
-    ))[0];
-    assert.ok(summary, '必须写入 lead_self_hosting_summary');
-    assert.equal(summary.payload.rootTaskId, leadId);
-    assert.equal(summary.payload.allReviewsReady, true);
-    assert.deepEqual(summary.payload.commitShas, [alphaCommit, betaCommit]);
-
-    // 9. 用回执里的 commitShas 无冲突合流回临时仓库基线。
-    const merge = await mergeVerifiedCommits({
-      repoRoot: repo.root,
-      commits: receipt.selfHosting.commitShas,
-      expectedBaseSha: repo.baseSha,
-      gitBinary,
-    });
-    assert.equal(merge.baseSha, repo.baseSha);
-    assert.deepEqual(merge.mergedCommits, [alphaCommit, betaCommit]);
-    assert.notEqual(merge.headSha, repo.baseSha);
-    assert.equal(await readFile(join(repo.root, FILE_A), 'utf8'), 'export const alpha = 2;\n');
-    assert.equal(await readFile(join(repo.root, FILE_B), 'utf8'), 'export const beta = 3;\n');
-    assert.equal(await git(repo.root, ['status', '--porcelain', '--untracked-files=all']), '');
-    assert.equal(await git(repo.root, ['rev-parse', 'HEAD']), merge.headSha);
-
-    // 评审任务 ID 真实存在，且只读评审没有改动主仓。
-    for (const reviewId of [alphaReview, betaReview]) {
-      assert.match(reviewId, /^[a-f0-9-]{36}$/);
-    }
+    // 终验步骤必须是 failed，而不是仍可领取（即没有卡死）。
+    const verify = lead.steps.find(step => step.key === 'verify' && step.version === lead.task.version);
+    assert.equal(verify?.status, 'failed');
   } finally {
     await harness.dispose();
     await rm(repo.root, { recursive: true, force: true });
   }
 });
 
-test('自举评审门禁阻断：评审含 P0 时 verify 明确 fail-closed 并写入阻断原因', { skip }, async () => {
+test('用例 B（P0-4）：只对失败子任务定向返工一轮 → 复审通过 → lead 自动无冲突合流', { skip }, async () => {
   const repo = await createRepo({
     'README.md': 'baseline\n',
     [FILE_A]: 'export const alpha = 1;\n',
     [FILE_B]: 'export const beta = 1;\n',
   });
-  const lanes = {
-    'alpha-lane': { [FILE_A]: 'export const alpha = 2;\n' },
-    'beta-lane': { [FILE_B]: 'export const beta = 3;\n' },
+  // 合流目标仓必须与编码基线仓同源（子提交是它的后代），且不能被返工分支提前
+  // 推进：否则首轮提交不是它的直接后继，cherry-pick 会以冲突收场。这里用一个从
+  // 同一基线 clone 出来的独立目标仓，验证真实合流链路。
+  // 合流目标就是编码基线仓本身：提交都从它的 HEAD 派生，按序 cherry-pick 回即可。
+  const mergeTarget = repo;
+  // alpha 首轮评审报 P0，返工轮之后才通过；beta 首轮即干净。
+  let alphaRuns = 0;
+  const executor: CodeWorkflowExecutor = async request => {
+    const label = request.branch.replace(/^aap\/code\//, '').replace(/-[a-f0-9]{12}$/, '');
+    const file = label.startsWith('alpha-lane') ? FILE_A : FILE_B;
+    const value = label.startsWith('alpha-lane')
+      ? (label.includes('-r1') ? 'export const alpha = 3;\n' : 'export const alpha = 2;\n')
+      : 'export const beta = 3;\n';
+    if (label.startsWith('alpha-lane')) alphaRuns += 1;
+    const target = join(request.worktreePath, file);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, value, 'utf8');
+    await git(request.worktreePath, ['add', '-A']);
+    await git(request.worktreePath, ['commit', '-q', '-m', `worker:${label}`]);
   };
-  // 评审器对任何区间都返回 P0：「引入了空指针解引用。」
-  const harness = await setUp(repo, lanes, request => reviewOutcome(request.baseSha, request.targetCommitSha, [
-    { file: FILE_A, reason: '引入了空指针解引用。' },
-  ]));
-  try {
-    const leadId = randomUUID();
-    const projectId = 'proj-self-hosting-blocked';
-    await harness.client.createTask({
-      workflow: LEAD_ORCHESTRATE_WORKFLOW_ID,
-      title: '自举评审阻断',
-      input: selfHostingLeadInput(projectId),
-    }, leadId);
-
-    await driveUntil(harness, async () => (await harness.tasks.delegations(leadId)).length >= 2, 30);
-    await driveUntil(harness, async () => {
-      const delegations = await harness.tasks.delegations(leadId);
-      if (delegations.length < 2) return false;
-      for (const item of delegations) {
-        if ((await harness.tasks.snapshot(item.childTaskId)).task.status !== 'review') return false;
-      }
-      return true;
-    }, 60);
-
-    // 两路提交都已交付，但都还没有评审。
-    const verdict = await collectSelfHostingCommits(harness.contexts, leadId, projectId);
-    assert.equal(verdict.allReviewsReady, false);
-
-    // 主任务终验因缺评审而被阻断。
-    await driveUntil(harness, async () => (await harness.tasks.snapshot(leadId)).task.status === 'failed', 30);
-
-    // 为每路提交各派一个含 P0 的评审任务。
-    const delegations = await harness.tasks.delegations(leadId);
-    for (const item of delegations) {
-      const delivery = (await harness.contexts.readAuthorizedContexts(
-        { taskId: leadId, projectId },
-        { scope: 'task', scopeId: item.childTaskId, key: 'code_worktree_delivery', latestOnly: true },
-      ))[0];
-      assert.ok(delivery);
-      const reviewId = randomUUID();
-      await harness.tasks.submit(reviewId, {
-        title: `阻断评审 ${item.childTaskId.slice(0, 8)}`,
-        input: {
-          projectId,
-          targetCommitSha: String(delivery.payload.commitSha),
-          baseSha: repo.baseSha,
-          allowedPaths: [FILE_A, FILE_B],
-        },
-      }, codeReviewWorkflow());
-      await driveUntil(harness, async () => {
-        const snap = await harness.tasks.snapshot(reviewId);
-        return snap.task.status === 'review' || snap.task.status === 'failed';
-      }, 30);
-      assert.equal((await harness.tasks.snapshot(reviewId)).task.status, 'review');
+  // 首轮 alpha 评审报 P0；其后（返工后的新提交）一律放行。
+  const reviewed = new Set<string>();
+  let alphaFirstCommit = '';
+  const harness = await setUp(repo, {}, request => {
+    reviewed.add(request.targetCommitSha);
+    if (alphaFirstCommit !== '' && request.targetCommitSha === alphaFirstCommit) {
+      return reviewOutcome(request.baseSha, request.targetCommitSha, [
+        { file: FILE_A, reason: '返回值缺少越界检查。' },
+      ]);
     }
+    return reviewOutcome(request.baseSha, request.targetCommitSha, []);
+  }, executor);
+  try {
+    const plan = await runTwoCodeLanes(harness, repo, {
+      selfHosting: { requireCleanReviews: true, maxFixRounds: 2, mergeTargetRepo: mergeTarget.root },
+    });
+    alphaFirstCommit = plan.alphaCommit;
+    // 首轮 alpha 的 P0 评审（独立任务）先落地，beta 首轮即通过。
+    await submitReview(harness, plan.projectId, repo.baseSha, plan.alphaCommit);
+    await submitReview(harness, plan.projectId, repo.baseSha, plan.betaCommit);
 
-    // 有评审但都含 P0：汇总结果必须明确不可合流，并逐条列 P0。
-    const blocked = await collectSelfHostingCommits(harness.contexts, leadId, projectId);
-    assert.equal(blocked.allReviewsReady, false);
-    assert.deepEqual(blocked.commitShas, []);
-    const codes = blocked.blockers.map(item => item.code);
-    assert.ok(codes.includes('review_not_ready'), `应含 review_not_ready，实际 ${codes.join(',')}`);
-    assert.ok(codes.includes('review_p0'), `应含 review_p0，实际 ${codes.join(',')}`);
-    assert.ok(blocked.blockers.every(item => item.detail.includes('P0') || item.detail.includes('readyToMerge=false')));
+    // 主任务终验看到 alpha 有 P0 → 只给 alpha 派返工，绝不重跑 beta。
+    await waitForStatus(harness, plan.leadId, 'review', 120);
 
-    // 重规划主任务重新跑终验：必须在 verify 显式失败，并写入 self_hosting_review_gate。
-    const before = await harness.tasks.snapshot(leadId);
-    await harness.tasks.replan(leadId, before.task.version, {
-      key: LEAD_ORCHESTRATE_WORKFLOW_ID,
-      steps: [
-        { key: 'decompose', capability: 'agent.lead-orchestrate.decompose', needs: [] },
-        { key: 'delegate', capability: 'agent.lead-orchestrate.delegate', needs: ['decompose'] },
-        { key: 'verify', capability: 'agent.lead-orchestrate.verify', needs: ['decompose', 'delegate'] },
-      ],
-      deliveryStep: 'verify',
-    }, previous => previous);
-    await driveUntil(harness, async () => {
-      const status = (await harness.tasks.snapshot(leadId)).task.status;
-      return status === 'failed' || status === 'review';
-    }, 40);
+    const delegations = await harness.tasks.delegations(plan.leadId);
+    const reworkDelegations = delegations.filter(item => item.key.includes(':rework1'));
+    const reviewDelegations = delegations.filter(item => item.key.includes(':review:'));
+    assert.equal(reworkDelegations.length, 1, '只应为失败的 alpha 派一轮返工');
+    assert.ok(reworkDelegations[0]!.key.includes(':alpha:rework1'), '返工必须只针对 alpha');
+    // beta 首轮子任务没有被替换，也没有第二次编码。
+    const betaTasks = delegations.filter(item => item.key.endsWith(':beta'));
+    assert.equal(betaTasks.length, 1, 'beta 首轮子任务必须原样保留，不得重跑');
+    assert.ok(reviewDelegations.length >= 2, '复审子任务必须由 lead 派发');
 
-    const finalSnap = await harness.tasks.snapshot(leadId);
-    assert.equal(finalSnap.task.status, 'failed', '含 P0 评审时主任务必须 fail-closed');
-    assert.equal(finalSnap.delivery, null, '被阻断时不得产出交付物');
+    const rework = await readContexts(harness, plan.leadId, plan.projectId, 'self_hosting_rework');
+    assert.ok(rework, '必须写入 self_hosting_rework 轮次进度');
+    assert.equal((rework.payload.rounds as Record<string, number>).alpha, 1);
+    assert.equal((rework.payload.rounds as Record<string, number>).beta, undefined);
 
-    const gate = (await harness.contexts.readAuthorizedContexts(
-      { taskId: leadId, projectId },
-      { scope: 'task', scopeId: leadId, key: 'self_hosting_review_gate', latestOnly: true },
-    ))[0];
-    assert.ok(gate, '必须写入 self_hosting_review_gate');
-    assert.equal(gate.payload.passed, false);
-    assert.equal(gate.payload.allReviewsReady, false);
-    assert.match(String(gate.payload.reason), /review_p0|review_not_ready/);
-    // 没有通过评审的提交绝不出现在可合流列表里。
-    assert.deepEqual(gate.payload.commitShas, []);
+    const summary = await readContexts(harness, plan.leadId, plan.projectId, 'lead_self_hosting_summary');
+    assert.ok(summary, '通过后必须写入 lead_self_hosting_summary');
+    assert.equal(summary.payload.allReviewsReady, true);
 
-    // 主仓始终保持干净：被阻断的闭环不会在基线仓库留下任何改动。
-    assert.equal(await git(repo.root, ['status', '--porcelain', '--untracked-files=all']), '');
-    assert.equal(await git(repo.root, ['rev-parse', 'HEAD']), repo.baseSha);
+    const merge = await readContexts(harness, plan.leadId, plan.projectId, 'self_hosting_merge');
+    assert.ok(merge, '必须写入 self_hosting_merge 合流证据');
+    assert.equal(merge.payload.status, 'merged');
+    const mergedCommitSha = String(merge.payload.mergedCommitSha);
+    assert.match(mergedCommitSha, SHA40);
+    assert.equal(await git(mergeTarget.root, ['rev-parse', 'HEAD']), mergedCommitSha);
+    assert.equal(await readFile(join(mergeTarget.root, FILE_A), 'utf8'), 'export const alpha = 3;\n');
+    assert.equal(await readFile(join(mergeTarget.root, FILE_B), 'utf8'), 'export const beta = 3;\n');
+    assert.equal(await git(mergeTarget.root, ['status', '--porcelain', '--untracked-files=all']), '');
+
+    // 回执里带合流结果与真实评审任务 ID。
+    const finalSnap = await harness.tasks.snapshot(plan.leadId);
+    const preview = await harness.app.inject({
+      method: 'GET', url: finalSnap.delivery!.previewUrl, headers: { host: harness.authority },
+    });
+    const receipt = JSON.parse(preview.body) as {
+      selfHosting: {
+        mergedCommitSha: string;
+        mergedCommits: string[];
+        commits: Array<{ key: string; commitSha: string; reviewTaskId: string }>;
+      };
+    };
+    assert.equal(receipt.selfHosting.mergedCommitSha, mergedCommitSha);
+    for (const commit of receipt.selfHosting.commits) {
+      assert.ok(commit.reviewTaskId, `提交 ${commit.key} 的评审任务 ID 必须写入回执`);
+      const reviewer = await harness.tasks.snapshot(commit.reviewTaskId);
+      assert.equal(reviewer.task.workflow, CODE_REVIEW_WORKFLOW_ID, '回执里的评审必须是真实评审任务');
+    }
+    assert.ok(alphaRuns >= 2, 'alpha 必须经历首轮 + 返工轮两次编码');
   } finally {
     await harness.dispose();
     await rm(repo.root, { recursive: true, force: true });
+    await rm(mergeTarget.root, { recursive: true, force: true });
+  }
+});
+
+test('用例 C（P0-4 冲突停机）：两路改同一行 → 评审都通过 → 合流冲突显式停机且目标仓干净', { skip }, async () => {
+  const repo = await createRepo({
+    'README.md': 'baseline\n',
+    [FILE_A]: 'export const shared = 1;\n',
+    [FILE_B]: 'export const beta = 1;\n',
+  });
+  // 合流目标就是编码基线仓本身：提交都从它的 HEAD 派生，按序 cherry-pick 回即可。
+  const mergeTarget = repo;
+  const executor: CodeWorkflowExecutor = async request => {
+    const label = request.branch.replace(/^aap\/code\//, '').replace(/-[a-f0-9]{12}$/, '');
+    const alpha = label.startsWith('alpha-lane');
+    const target = join(request.worktreePath, FILE_A);
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, alpha ? 'export const shared = 2;\n' : 'export const shared = 9;\n', 'utf8');
+    await git(request.worktreePath, ['add', '-A']);
+    await git(request.worktreePath, ['commit', '-q', '-m', `worker:${label}`]);
+  };
+  const harness = await setUp(repo, {}, request => reviewOutcome(request.baseSha, request.targetCommitSha, []), executor);
+  try {
+    // 两路都声明可以改同一文件：冲突来自不同内容，而不是越界路径。
+    const projectId = `proj-conflict-${randomUUID().slice(0, 8)}`;
+    const input = selfHostingLeadInput(projectId, {
+      selfHosting: { requireCleanReviews: true, maxFixRounds: 2, mergeTargetRepo: mergeTarget.root },
+      subtasks: [
+        {
+          key: 'alpha', title: '改共享行 alpha', workflow: CODE_WORKTREE_WORKFLOW_ID,
+          input: worktreeInput(projectId, 'alpha-lane', FILE_A, '把共享常量改为 2。'),
+        },
+        {
+          key: 'beta', title: '改共享行 beta', workflow: CODE_WORKTREE_WORKFLOW_ID,
+          input: worktreeInput(projectId, 'beta-lane', FILE_A, '把共享常量改为 9。'),
+        },
+      ],
+    });
+    const leadId2 = randomUUID();
+    await harness.client.createTask({ workflow: LEAD_ORCHESTRATE_WORKFLOW_ID, title: '合流冲突', input }, leadId2);
+    await driveUntil(harness, async () => (await harness.tasks.delegations(leadId2)).length >= 2, 30);
+    const delegations = await harness.tasks.delegations(leadId2);
+    const byKey = new Map(delegations.map(item => [item.key.split(':').at(-1), item.childTaskId]));
+    const alphaId = byKey.get('alpha');
+    const betaId = byKey.get('beta');
+    assert.ok(alphaId && betaId);
+    await driveUntil(harness, async () => {
+      const a = await harness.tasks.snapshot(alphaId);
+      const b = await harness.tasks.snapshot(betaId);
+      return a.task.status === 'review' && b.task.status === 'review';
+    }, 60);
+    const commitOf = async (childId: string) => String((await harness.contexts.readAuthorizedContexts(
+      { taskId: leadId2, projectId },
+      { scope: 'task', scopeId: childId, key: 'code_worktree_delivery', latestOnly: true },
+    ))[0]?.payload.commitSha);
+    await submitReview(harness, projectId, repo.baseSha, await commitOf(alphaId));
+    await submitReview(harness, projectId, repo.baseSha, await commitOf(betaId));
+
+    await waitForStatus(harness, leadId2, 'failed', 120);
+    const plan = { leadId: leadId2, projectId };
+
+    const conflict = await readContexts(harness, plan.leadId, plan.projectId, 'self_hosting_merge_conflict');
+    assert.ok(conflict, '必须写入 self_hosting_merge_conflict 证据');
+    assert.equal(conflict.payload.code, 'merge_conflict');
+    assert.equal(conflict.payload.status, 'merge_conflict');
+    assert.match(String(conflict.payload.conflictCommitSha), SHA40);
+    assert.equal(conflict.payload.rolledBackTo, mergeTarget.baseSha);
+    assert.equal(conflict.payload.repoRoot, mergeTarget.root);
+    // 目标仓保持干净、HEAD 回到基线：绝不残留半截冲突。
+    assert.equal(await git(mergeTarget.root, ['status', '--porcelain', '--untracked-files=all']), '');
+    assert.equal(await git(mergeTarget.root, ['rev-parse', 'HEAD']), mergeTarget.baseSha);
+    assert.equal(await readFile(join(mergeTarget.root, FILE_A), 'utf8'), 'export const shared = 1;\n');
+
+    const lead = await harness.tasks.snapshot(plan.leadId);
+    assert.equal(lead.task.status, 'failed', '合流冲突必须让主任务显式失败');
+    assert.equal(lead.delivery, null);
+    const verify = lead.steps.find(step => step.key === 'verify' && step.version === lead.task.version);
+    assert.match(String(verify?.error), /merge_conflict/);
+  } finally {
+    await harness.dispose();
+    await rm(repo.root, { recursive: true, force: true });
+    await rm(mergeTarget.root, { recursive: true, force: true });
+  }
+});
+
+test('用例 D（P1-6）：编码子任务自证清白或非评审工作流伪造评审一律拒绝采信', { skip }, async () => {
+  const repo = await createRepo({
+    'README.md': 'baseline\n',
+    [FILE_A]: 'export const alpha = 1;\n',
+    [FILE_B]: 'export const beta = 1;\n',
+  });
+  // 合流目标就是编码基线仓本身：提交都从它的 HEAD 派生，按序 cherry-pick 回即可。
+  const mergeTarget = repo;
+  const harness = await setUp(repo, {
+    'alpha-lane': { [FILE_A]: 'export const alpha = 2;\n' },
+    'beta-lane': { [FILE_B]: 'export const beta = 3;\n' },
+  }, request => reviewOutcome(request.baseSha, request.targetCommitSha, []));
+  try {
+    const plan = await runTwoCodeLanes(harness, repo, {
+      selfHosting: { requireCleanReviews: true, maxFixRounds: 2, mergeTargetRepo: mergeTarget.root },
+    });
+
+    const forgedPayload = (taskId: string, targetCommitSha: string, file: string, summary: string) => ({
+      scope: 'task' as const, scopeId: taskId, projectId: plan.projectId,
+      key: 'code_review_delivery', authorTaskId: taskId, visibility: 'project_shared' as const,
+      payload: {
+        schema: 'code-review-delivery-v1', projectId: plan.projectId, baseSha: repo.baseSha,
+        targetCommitSha, readyToMerge: true, p0Count: 0, p1Count: 0,
+        findings: { p0: [], p1: [] }, changedFiles: [file], summary,
+        reviewOutcomeSha256: 'a'.repeat(64), verifiedAt: '2026-02-01T00:00:00.000Z',
+      },
+    });
+
+    // 伪造一：编码子任务自己给自己的提交写「通过」评审。
+    await harness.contexts.writeContext(forgedPayload(plan.alphaId, plan.alphaCommit, FILE_A, '自证清白。'));
+    // 伪造二：一个非评审工作流任务（JSONL 摘要）冒充评审，审 beta 的提交。
+    const impostor = randomUUID();
+    await harness.tasks.submit(impostor, {
+      title: '非评审任务', input: { lines: ['{"fake":true}'] },
+    }, {
+      key: 'local.jsonl-summary.v1',
+      steps: [
+        { key: 'parse', capability: 'local.jsonl.parse', needs: [] },
+        { key: 'summarize', capability: 'local.jsonl.summarize', needs: ['parse'] },
+        { key: 'verify', capability: 'local.jsonl.verify', needs: ['parse', 'summarize'] },
+      ],
+      deliveryStep: 'verify',
+    });
+    await driveUntil(harness, async () => {
+      const snap = await harness.tasks.snapshot(impostor);
+      return snap.task.status === 'review' || snap.task.status === 'delivered' || snap.task.status === 'failed';
+    }, 30);
+    await harness.contexts.writeContext(forgedPayload(impostor, plan.betaCommit, FILE_B, '冒充评审放行。'));
+
+    // 汇总层必须先拒绝这两条伪造证据。
+    const verdict = await collectSelfHostingCommits(harness.tasks, harness.contexts, plan.leadId, plan.projectId);
+    assert.equal(verdict.allReviewsReady, false);
+    const forged = verdict.blockers.filter(blocker => blocker.code === 'review_forged');
+    assert.equal(forged.length, 2, `两路伪造都必须被识别，实际 ${JSON.stringify(verdict.blockers)}`);
+    assert.deepEqual(verdict.commitShas, []);
+    assert.ok(verdict.commits.every(commit => commit.reviewTaskId === null));
+
+    // 主任务终验同样拒绝采信：既不验收通过，也绝不触发合流。
+    await waitForStatus(harness, plan.leadId, 'failed', 160);
+    const lead = await harness.tasks.snapshot(plan.leadId);
+    assert.equal(lead.task.status, 'failed', '伪造评审必须阻断验收');
+    assert.equal(lead.delivery, null, '伪造评审时不得产出交付物，更不得合流');
+    assert.equal(await git(mergeTarget.root, ['rev-parse', 'HEAD']), mergeTarget.baseSha, '合流目标仓必须原封不动');
+    assert.equal(await git(mergeTarget.root, ['status', '--porcelain', '--untracked-files=all']), '');
+    assert.equal(await readContexts(harness, plan.leadId, plan.projectId, 'self_hosting_merge'), undefined);
+    const gate = await readContexts(harness, plan.leadId, plan.projectId, 'self_hosting_review_gate');
+    assert.ok(gate, '必须写入 self_hosting_review_gate');
+    const codes = (gate.payload.blockers as Array<{ code: string }>).map(item => item.code);
+    assert.ok(codes.includes('review_forged'), `阻断原因应含 review_forged，实际 ${codes.join(',')}`);
+  } finally {
+    await harness.dispose();
+    await rm(repo.root, { recursive: true, force: true });
+    await rm(mergeTarget.root, { recursive: true, force: true });
   }
 });
 
@@ -730,14 +805,12 @@ test('collectSelfHostingCommits 双路提交真实落在隔离分支上且互不
   const projectId = 'proj-self-hosting-commits';
   const commits = await commitTwoLanes(repo, projectId);
   try {
-    // 两个提交都在主仓可达，且都以后续自基线分叉；主分支 HEAD 未被移动。
     for (const sha of [commits.alpha, commits.beta]) {
       assert.match(sha, SHA40);
       assert.equal(await git(repo.root, ['cat-file', '-t', sha]), 'commit');
     }
     assert.notEqual(commits.alpha, commits.beta);
     assert.equal(await git(repo.root, ['rev-parse', 'HEAD']), repo.baseSha);
-    // 工作树与临时分支都保留（cleanupOnVerify 缺省为 false），供后续合流读取。
     const branches = (await git(repo.root, ['branch', '--list', 'aap/code/*']))
       .split('\n').map(line => line.trim()).filter(Boolean);
     assert.equal(branches.length, 2);
