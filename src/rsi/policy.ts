@@ -181,6 +181,10 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/plugins/registry.ts',
   'src/rsi/optimizer-policy.ts',
   'src/orchestration/code-workflow.ts',
+  // M5（v14c）：集成合流与上线前全量回归门禁本身。它是 AAP 里唯一写 `main` 的入口，
+  // 一个能改它的候选就能绕过「隔离合流 + 再整合强制再评审 + 六项全量回归 + CAS 推进」
+  // 的全部门禁，直接把任意代码推进生产分支。因此它必须比其它源码更早被钉死。
+  'src/orchestration/integration.ts',
   'src/execution/external-action.ts',
   'src/execution/authority-adapters.ts',
   // M4 Wave 3A（P1-11）：开放领域插件目录 `plugins/<id>/`（`plugin.json` 清单 +

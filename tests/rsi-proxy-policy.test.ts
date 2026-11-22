@@ -142,6 +142,15 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   assert.equal(isTcbProtected('plugin/compliance-audit/run.mjs'), false);
   assert.equal(isTcbProtected('plugins.md'), false);
   assert.equal(isTcbProtected('harness/general/plugins/ok.mjs'), false);
+  // M5（v14c）：集成合流与上线前全量回归门禁本身在 TCB 内。它是 AAP 里唯一写 `main`
+  // 的入口，候选若能改它，就能绕过「隔离合流 + 再整合强制再评审 + 六项全量回归 +
+  // CAS 推进」的全部门禁，把任意代码推进生产分支。
+  assert.equal(isTcbProtected('src/orchestration/integration.ts'), true);
+  assert.equal(isTcbProtected('SRC/Orchestration/Integration.ts'), true);
+  assert.equal(isTcbProtected('./src/orchestration/integration.ts'), true);
+  // 同目录的其它编排模块没有被连带保护（它们不在信任边界上）。
+  assert.equal(isTcbProtected('src/orchestration/lead.ts'), false);
+  assert.equal(isTcbProtected('src/orchestration/integration-extra.ts'), false);
   // Case-insensitive on Windows.
   assert.equal(isTcbProtected('SRC/RSI/Executor.ts'), true);
   // Escapes and absolute forms are all protected.
