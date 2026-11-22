@@ -1,5 +1,6 @@
 import type { Pool, PoolClient } from 'pg';
 import type { GoalSpec, TaskStatus } from '@aap/sdk';
+import { CODE_REVIEW_WORKFLOW_ID } from '../orchestration/code-workflow.ts';
 import type { ApprovalKind, ApprovalStatus } from './approvals.ts';
 import type { OperationStatus } from './ledger.ts';
 import { TaskMissing } from './tasks.ts';
@@ -188,6 +189,8 @@ interface ContextRow {
   projectId: string;
   key: string;
   payload: unknown;
+  /** 写入方自报的任务 ID；评审证据的身份核验依赖它与 scope_id 一致。 */
+  authorTaskId: string | null;
   /** 只用于按「最新优先」合并两组来源；不进入任何对外字段。 */
   createdAt: Date;
   version: number;
@@ -316,6 +319,56 @@ function applyCodeArtifacts(source: unknown, into: CodeArtifactsDraft): void {
     }
     if (into.p0Count === null) into.p0Count = nonNegativeInteger(scope.p0Count);
   }
+}
+
+/**
+ * 一条可关联到编码节点的评审结论：`agent.code-review.v1` 的 verify 步骤把
+ * `code_review_delivery` 写进**评审任务自己的**任务级上下文，字段为
+ * `targetCommitSha` / `readyToMerge` / `p0Count`（不是编码交付里的
+ * `reviewReadyToMerge`）。它和编码交付是两条独立记录，所以只按同一 payload
+ * 读 `reviewReadyToMerge` 永远读不到（Dogfood-3）。
+ */
+interface ReviewEvidence {
+  readonly targetCommitSha: string;
+  readonly readyToMerge: boolean;
+  readonly p0Count: number;
+  /** 评审任务 ID：用于排除编码子任务给自己写「通过」的自证记录。 */
+  readonly authorTaskId: string | null;
+  readonly scopeId: string;
+  readonly createdAt: string;
+  readonly version: number;
+  readonly id: string;
+}
+
+/**
+ * 只从符合 `code-review-delivery-v1` 形状的载荷里抽评审结论；`targetCommitSha`
+ * 必须是 40 位小写十六进制，`readyToMerge` 必须是布尔，`p0Count` 必须是非负整数。
+ * 任一不符即返回 null —— 残缺记录不能被猜成「评审通过」。
+ */
+function reviewEvidenceOf(row: ContextRow): ReviewEvidence | null {
+  if (!isPlain(row.payload)) return null;
+  const target = exactText(row.payload.targetCommitSha, 40);
+  if (target === null || !/^[0-9a-f]{40}$/.test(target)) return null;
+  const ready = row.payload.readyToMerge;
+  const p0 = nonNegativeInteger(row.payload.p0Count);
+  if (typeof ready !== 'boolean' || p0 === null) return null;
+  return {
+    targetCommitSha: target,
+    readyToMerge: ready,
+    p0Count: p0,
+    authorTaskId: typeof row.authorTaskId === 'string' && row.authorTaskId !== '' ? row.authorTaskId : null,
+    scopeId: row.scopeId,
+    createdAt: iso(row.createdAt),
+    version: row.version,
+    id: row.id,
+  };
+}
+
+// 最新优先：createdAt DESC → version DESC → id ASC，与上下文合并排序同型。
+function compareEvidence(left: ReviewEvidence, right: ReviewEvidence): number {
+  return compare(right.createdAt, left.createdAt)
+    || right.version - left.version
+    || compare(left.id, right.id);
 }
 
 // 操作键可能声明在事件负载或共享上下文的任意嵌套层里；只在已知键名下取字符串，
@@ -456,7 +509,7 @@ export class PgTraceTree {
 
       const { rows: ownContextRowsRaw } = await db.query<ContextRow>(`
         SELECT id, scope, scope_id AS "scopeId", project_id AS "projectId", key, payload,
-          created_at AS "createdAt", version
+          author_task_id AS "authorTaskId", created_at AS "createdAt", version
         FROM shared_contexts
         WHERE scope='task' AND scope_id = ANY($1::text[])
         ORDER BY created_at DESC, version DESC, id ASC
@@ -480,7 +533,7 @@ export class PgTraceTree {
 
       const linkedRowsFound: ContextRow[] = rootProjectId === null ? [] : (await db.query<ContextRow>(`
         SELECT id, scope, scope_id AS "scopeId", project_id AS "projectId", key, payload,
-          created_at AS "createdAt", version
+          author_task_id AS "authorTaskId", created_at AS "createdAt", version
         FROM shared_contexts
         WHERE payload->>'rootTaskId' = $1
           AND project_id = $2
@@ -612,6 +665,75 @@ export class PgTraceTree {
       for (const [taskId, output] of deliveryByTask) {
         const draft = drafts.get(taskId);
         if (draft) applyCodeArtifacts(output, draft);
+      }
+
+      // 编码交付与评审结算是两条独立记录：编码任务写 `commitSha`，评审任务按
+      // `targetCommitSha` 写 `readyToMerge` / `p0Count`。只读同一个 payload 时，
+      // 编码节点上的 `reviewReadyToMerge` / `p0Count` 永远是 null（Dogfood-3）。
+      //
+      // 因此按「同项目 + 目标提交」把评审证据取回来：
+      // - 先收本树节点自己写的记录（评审任务若在树内，其任务级上下文已在 contextRows 里）；
+      // - 再按项目与目标提交补查树外的评审任务。补查带 join tasks 的**身份核验**：
+      //   任务必须真实存在、工作流是 `agent.code-review.v1`、已通过验收，且
+      //   `author_task_id = scope_id`——编码子任务给自己写「通过」不会被采信。
+      //   项目过滤与树的锚点一致，跨项目记录进不来。
+      // 只做 SELECT，仍在原来的 READ ONLY 事务里。
+      const inTreeReviewEvidence: ReviewEvidence[] = [];
+      for (const row of contextRows) {
+        // 只把评审结论回填给「本身就是评审任务」的节点：编码任务在自己的上下文里
+        // 伪造一条 code_review_delivery 不能给自己加「通过」。
+        const draft = drafts.get(row.scopeId);
+        if (!draft || draft.workflow !== CODE_REVIEW_WORKFLOW_ID) continue;
+        if (row.key !== 'code_review_delivery' || row.scope !== 'task') continue;
+        const found = reviewEvidenceOf(row);
+        if (!found) continue;
+        inTreeReviewEvidence.push(found);
+        if (draft.reviewReadyToMerge === null) draft.reviewReadyToMerge = found.readyToMerge;
+        if (draft.p0Count === null) draft.p0Count = found.p0Count;
+      }
+
+      const commitShas = [...new Set([...drafts.values()]
+        .map(draft => draft.commitSha)
+        .filter((sha): sha is string => sha !== null))]
+        .sort(compare);
+      const { rows: reviewRows } = rootProjectId === null || commitShas.length === 0
+        ? { rows: [] as ContextRow[] }
+        : await db.query<ContextRow>(`
+          SELECT c.id, c.scope, c.scope_id AS "scopeId", c.project_id AS "projectId",
+            c.key, c.payload, c.author_task_id AS "authorTaskId",
+            c.created_at AS "createdAt", c.version
+          FROM shared_contexts c
+          JOIN tasks t ON t.id::text = c.scope_id
+          WHERE c.key = 'code_review_delivery'
+            AND c.scope = 'task'
+            AND c.project_id = $1
+            AND c.author_task_id = c.scope_id
+            AND t.workflow = $2
+            AND t.status IN ('review', 'delivered')
+            AND c.payload->>'targetCommitSha' = ANY($3::text[])
+          ORDER BY c.created_at DESC, c.version DESC, c.id ASC
+          LIMIT $4
+        `, [rootProjectId, CODE_REVIEW_WORKFLOW_ID, commitShas, MAX_CONTEXT_ROWS]);
+
+      // 同一提交可能有多条候选（返工前后、伪造或旧结论）：按最新优先取第一条合法证据。
+      const evidenceByCommit = new Map<string, ReviewEvidence>();
+      for (const candidate of [
+        ...inTreeReviewEvidence,
+        ...reviewRows.map(row => reviewEvidenceOf(row)).filter((item): item is ReviewEvidence => item !== null),
+      ]) {
+        const current = evidenceByCommit.get(candidate.targetCommitSha);
+        // 同一提交在树内与补查结果里可能同现一条记录，按 id 去重后再按「最新优先」比较。
+        if (current && current.id === candidate.id) continue;
+        if (!current || compareEvidence(candidate, current) < 0) {
+          evidenceByCommit.set(candidate.targetCommitSha, candidate);
+        }
+      }
+      for (const draft of drafts.values()) {
+        if (draft.commitSha === null) continue;
+        const evidence = evidenceByCommit.get(draft.commitSha);
+        if (!evidence) continue;
+        if (draft.reviewReadyToMerge === null) draft.reviewReadyToMerge = evidence.readyToMerge;
+        if (draft.p0Count === null) draft.p0Count = evidence.p0Count;
       }
 
       for (const row of eventRows) {

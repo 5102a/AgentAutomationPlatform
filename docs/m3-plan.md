@@ -4,7 +4,7 @@
 
 本文是 [M3（v12）](midstate-plan.md) 的落地设计与文件互斥工单表。M2（v11）已交付的动态组队路由、精准重跑、写序仲裁锁、真实外部权威写入、UIG 独立发版通道与纪元轮换以源码为准：[router.ts](../src/orchestration/router.ts)、[rerun.ts](../src/postgres/rerun.ts)、[authority-adapters.ts](../src/execution/authority-adapters.ts)、[aap-release.mjs](../scripts/aap-release.mjs)。
 
-> **阅读顺序**：第一、二节保留 M3 立项时的原始设计（含当时的字段与路由命名），第三至五节保留工单与验收门禁。**凡与源码冲突，一律以[第六节「实际落地对照」](#六实际落地对照v12-wave-1--2-收口后核对)为准**——那里逐条列出设计稿与实际代码的差异、证据文件与当前未落地项。本节所述状态截至提交 `292fc51`（分支 `t3/m3-v12-docs-sync` 的基线）。
+> **阅读顺序**：第一、二节保留 M3 立项时的原始设计（含当时的字段与路由命名），第三至五节保留工单与验收门禁。**凡与源码冲突，一律以[第六节「实际落地对照」](#六实际落地对照v12-wave-1--2-收口后核对)为准**——那里逐条列出设计稿与实际代码的差异、证据文件与当前未落地项。本节所述状态截至提交 `292fc51`（分支 `t3/m3-v12-docs-sync` 的基线）；v12 合流与收口（8 个文件互斥提交 cherry-pick 加上 Dogfood 接线修复）后的最终状态以第六节与 `main` HEAD 为准。
 
 ## 一、M3 主题与验收边界
 
@@ -123,7 +123,7 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 - 响应顶层字段为 `{ rootTaskId, nodes, externalReceipts, costSummary, truncated, gaps }`——**没有** `root` 与 `links`；边关系体现在每个节点的 `parentTaskId` / `depth` 上。
 - 节点字段：`taskId`、`parentTaskId`、`depth`、`title`、`workflow`、`status`、`version`、`goal`、`delivery{artifactId, sha256, summary}`、`stepCount`、`eventCount`、`createdAt`、`updatedAt`、`routing`（`profile` / `rule` / `decisionDigest` / `totalCostMinor` / `totalSteps`）、`codeArtifacts{commitSha, branch, reviewReadyToMerge, p0Count}`、`approvals[]`、`operationKeys[]`；外部回执汇总在顶层 `externalReceipts[]`（`status` 取 `reserved` / `dispatching` / `unknown` / `succeeded` / `released`）。
 - **gap 类型全集（8 个，全部下划线命名）**：`depth_truncated`、`nodes_truncated`、`contexts_truncated`、`events_truncated`、`operation_keys_truncated`、`unattributed_context`、`invalid_routing_payload`、`missing_ledger_operation`。前五项是截断类，任一出现即把 `truncated` 置为 `true`；其余三项只进 `gaps`。设计稿里的 `missing-routing-decision` / `missing-operation` / `artifact-missing` 三个连字符名称**未采用**。
-- **上限语义是「两段式」**：调用方传入的 `maxDepth` / `maxNodes` 超硬顶时**抛错拒绝**（深度硬顶 `MAX_TRACE_DEPTH = 16` 与节点硬顶 `MAX_TRACE_NODES = 200`，默认 `8` / `200`）；树本身撞到这两个上限时**截断并记 `*_truncated` 缺口**，绝不静默截断。HTTP 层另设更宽的请求上限（`maxDepth ≤ 64`、`maxNodes ≤ 5000`，超出返回 400），但 17–64 / 201–5000 这段能过 HTTP 校验、到仓储仍会抛错并被通用错误处理器映射成 500——实际可用区间是 1..16 / 1..200。另有 `MAX_EVENTS_PER_NODE = 200`、`MAX_CONTEXT_ROWS = 2000`、`MAX_OPERATION_KEYS_PER_NODE = 50`、`KEY_DEPTH_LIMIT = 8` 四个内部上限。
+- **上限语义是「两段式」**：调用方传入的 `maxDepth` / `maxNodes` 超硬顶时**抛错拒绝**（深度硬顶 `MAX_TRACE_DEPTH = 16` 与节点硬顶 `MAX_TRACE_NODES = 200`，默认 `8` / `200`）；树本身撞到这两个上限时**截断并记 `*_truncated` 缺口**，绝不静默截断。HTTP 边界直接复用这两个导出常量（`TRACE_MAX_DEPTH_LIMIT = MAX_TRACE_DEPTH`、`TRACE_MAX_NODE_LIMIT = MAX_TRACE_NODES`），超限在边界返回 **400**，不再落到仓储映射成 500；实际可用区间就是 1..16 / 1..200。另有 `MAX_EVENTS_PER_NODE = 200`、`MAX_CONTEXT_ROWS = 2000`、`MAX_OPERATION_KEYS_PER_NODE = 50`、`KEY_DEPTH_LIMIT = 8` 四个内部上限。评审结论按 `targetCommitSha` 从同项目内真实 `agent.code-review.v1` 任务写入的 `code_review_delivery` 跨上下文回填到编码节点的 `reviewReadyToMerge` / `p0Count`，并做身份核验。
 - 任务不存在或非 UUID 由仓储抛 `TaskMissing` → HTTP 404；未注入仓储时 `GET /api/v1/tasks/:id/trace-tree` 返回 503，不返回空树。
 
 ### 2.4 业务 Task-Agent Harness 子轨（板块 ④）
@@ -175,7 +175,7 @@ Wave 1 交付后，Wave 2 只按接口对接，不改 Wave 1 模块内部。下�
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
 | `v12e-orchestration-api` | ①+④ | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`src/rsi/business-track.ts`、`harness/business/`、`tests/orchestration-m3.test.ts` | 两段串行：先放开子工作流白名单并接入「并行开发 → 并行评审 → 限次返工 → 合流 → 回归」阶段机，再接业务子轨登记与 `harness-check` 结构守卫；新增 `GET /api/v1/tasks/:id/trace-tree`、`GET /api/v1/auto-release/policies`、`POST /api/v1/auto-release/freeze` 与 SDK 对应方法；端到端覆盖「一次真实开发闭环」与「合流冲突落 `merge_conflict`」。**实际**：拆成两次提交（`1fd2a7e` 编排 + `813cc6b` API/SDK）；自动放行端点真实路径为 `/api/v1/auto-policies`、`/api/v1/auto-policies/:workflow`、`/api/v1/auto-policies/freeze`、`/api/v1/auto-policies/unfreeze`、`/api/v1/auto-policies/audit`、`POST /api/v1/tasks/:id/auto-release`；回归文件为 `tests/self-hosting.test.ts` 与 `tests/m3-api-sdk.test.ts`（未创建 `orchestration-m3.test.ts`） |
-| `v12f-uig-trace-view` | ③ | `apps/uig/src/`、`tests/browser.e2e.ts` | 仅经 `@aap/sdk` 实现只读 Trace 钻取面板（目标 → 任务树/worktree SHA/评审结论 → 路由与成本 → 外部回执 → 产物 SHA，`gaps` 显式可见）；浏览器实测断言 `pageErrors` 为空并产出钻取耗时基线。**实际**：**未落地**——`apps/uig/src/` 在 v12 期间无改动，`getTraceTree` 等 SDK 方法已就绪但 UIG 尚无钻取面板；该项转入 v12 收口与 UIG 验收待办 |
+| `v12f-uig-trace-view` | ③ | `apps/uig/src/`、`tests/browser.e2e.ts` | 仅经 `@aap/sdk` 实现只读 Trace 钻取面板（目标 → 任务树/worktree SHA/评审结论 → 路由与成本 → 外部回执 → 产物 SHA，`gaps` 显式可见）；浏览器实测断言 `pageErrors` 为空并产出钻取耗时基线。**实际**：**已落地**——`apps/uig/src/trace-drilldown.tsx`（只读 Trace 钻取）与 `apps/uig/src/auto-policy-panel.tsx`（自动放行控制面板：熔断/解冻 + 审计回读）、共享文案 `labels.ts`；`tests/browser.e2e.ts` 增量覆盖钻取与放行面板，产出 `traceDrilldown` / `autoPolicy` 指标。经跨家族 Mode B 盲审与真实浏览器实测 |
 | `v12g-concurrency-stress` | ⑤ | `tests/concurrency-m3.test.ts`、`tests/support/` | ≥3 根任务耦合并发（含审批暂停/恢复）、Worker 停机重启在途收敛、回滚期间在途不被误杀；断言租约零丢失、零重复派发、`unknown` 全收敛。**实际**：文件为 `tests/midstate-stress.test.ts`（`concurrency-m3.test.ts` 未创建），四个压测用例覆盖并发 + 写序锁、审批休眠 → 重启 → 批量恢复、级联重跑与在途保护、停机收敛 + 全局熔断 |
 
 ### Wave 3（收口、真实自举试跑与上线）
@@ -189,9 +189,9 @@ Wave 1 交付后，Wave 2 只按接口对接，不改 Wave 1 模块内部。下�
 **截至 `292fc51` 的实际进度**：
 
 - 第 1 项已完成：`package.json` 的 `test` 从 30 份扩到 **37 份**，新增 `code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress` 七个文件。
-- 第 2、3、4 项的**机制与回归**已就位（`tests/self-hosting.test.ts` 四条自举用例、`tests/midstate-stress.test.ts` 四个压测用例、`tests/rsi-business-track.test.ts` 门禁用例），但「真实」自举试跑、真实并发/停机回执与真实业务候选晋级尚未留证；`self-hosting.test.ts` 与 `midstate-stress.test.ts` 的多数用例在未设 `AAP_TEST_DATABASE_URL` 时 skip。
-- 第 5 项进行中：本页与 `architecture.md` / `harness.md` / `operations.md` / `roadmap.md` / `README.md` 已按 `292fc51` 同步；`history/releases.md` 与 `docs/evidence/` 的 v12 行待最终发版后填入真实线上 SHA。
-- `docs/m3-plan.md` 原定的 `v12f-uig-trace-view` 未落地，需在 v12 收口前补上或明确降级为 M4 前置项。
+- 第 4 项已完成候选晋级：`business-epoch-001` 业务子轨候选（候选档策略 + checklist）已通过四层门禁与跨家族 Mode B 盲审，落入 `harness/business/`，`manifestSha256` 固定为可复现值；模块本身仍未接入服务装配。
+- 第 2、3 项的**机制与回归**已就位（`tests/self-hosting.test.ts` 四条自举用例、`tests/midstate-stress.test.ts` 四个压测用例、`tests/rsi-business-track.test.ts` 门禁用例），但「真实」自举试跑、真实并发/停机回执尚未留证；`self-hosting.test.ts` 与 `midstate-stress.test.ts` 的多数用例在未设 `AAP_TEST_DATABASE_URL` 时 skip。
+- 第 5 项进行中：本页与 `architecture.md` / `harness.md` / `operations.md` / `roadmap.md` / `README.md` 已按合流后状态同步（含 `v12f` UIG 面板已落地、`lead.ts` 返工/合流/身份核验/图锁、`auto-policy.ts` 锁序与整域红线、`http.ts` Trace 上限 400、`main.ts` 执行器 env 注入）；`history/releases.md` 与 `docs/evidence/` 的 v12 行待最终发版后填入真实线上 SHA。
 
 ## 四、M3 验收门禁（Definition of Done）
 
@@ -239,7 +239,7 @@ M3 之后，AAP 成为自己的研发执行方。边界如下：
 | Trace 钻取返回 `{ root, nodes, links, gaps }` | 返回 `{ rootTaskId, nodes, externalReceipts, costSummary, truncated, gaps }`；gap 为 8 个下划线枚举 | `TraceTreeSnapshot` |
 | Trace 上限「超限报错而不是截断」 | 两段式：入参超硬顶报错（`maxDepth ≤ 16`、`maxNodes ≤ 200`），树撞上限截断并记 `*_truncated` | `optionInteger` / `TRUNCATION_KINDS` |
 | 业务子轨并入 `v12e` 一起上线 | `business-track.ts` 与 `harness/business/` 已落地并有回归，但**未接入服务装配**，无 HTTP 端点与环境变量开关 | [main.ts](../src/server/main.ts) 无 business 引用 |
-| `v12f-uig-trace-view` 交付 UIG 钻取面板 | **未落地**；SDK 已提供 `getTraceTree`，UIG 无面板 | `apps/uig/src/` 在 `3878e0a4..292fc51` 无改动 |
+| `v12f-uig-trace-view` 交付 UIG 钻取面板 | **已落地**：`trace-drilldown.tsx` + `auto-policy-panel.tsx` + `labels.ts`，仅经 `@aap/sdk`，经 Mode B 盲审与真实浏览器实测 | `apps/uig/src/` 新增三文件，`tests/browser.e2e.ts` 覆盖 |
 | `v12g` 测试文件 `tests/concurrency-m3.test.ts` | 实际为 [midstate-stress.test.ts](../tests/midstate-stress.test.ts) | `package.json` test 清单 |
 | `v12e` 测试文件 `tests/orchestration-m3.test.ts` | 实际为 [self-hosting.test.ts](../tests/self-hosting.test.ts) 与 [m3-api-sdk.test.ts](../tests/m3-api-sdk.test.ts) | 同上 |
 | 自动化开关命名 | **不存在** `AAP_CODE_WORKFLOW_HARNESS` 这个变量，也没有 `/api/v1/auto-release/*` 路由；真实变量与路由见下两行与[操作手册](operations.md#m3-受控编码trace-钻取与自动放行运维) | [main.ts](../src/server/main.ts) / [http.ts](../src/server/http.ts) |

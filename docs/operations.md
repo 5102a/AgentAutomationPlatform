@@ -110,12 +110,13 @@ M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trac
 | `AAP_CODE_REPO_ROOT` | 隔离工作树与交付回执的 git 基线仓库根（绝对或相对路径，内部 `resolve`） | `resolve('.')` |
 | `AAP_CODE_EXECUTE_TIMEOUT_MS` | 单次编码会话超时 | `30 * 60_000` |
 | `AAP_CODE_REVIEW_TIMEOUT_MS` | 单次评审会话超时 | `30 * 60_000` |
-| `AAP_CODE_HARNESS_BIN` | 覆盖 harness 可执行文件绝对路径（PATH 里的 `.cmd` 包装器无法解析时使用） | 由 PATH 解析 |
-| `AAP_CODE_CLAUDE_BIN` | Windows 上 `claude` 可执行文件绝对路径 | 由 PATH 解析 |
+| `AAP_CODE_HARNESS_BIN` | 覆盖 harness 可执行文件绝对路径（PATH 里的 `.cmd` 包装器无法解析时使用）；`src/orchestration/code-workflow.ts` 与生产评审执行器都优先读它 | 由 PATH 解析 |
+| `AAP_CODE_CLAUDE_BIN` | `claude` 可执行文件绝对路径的兼容旧名；未设 `AAP_CODE_HARNESS_BIN` 时生效，两者都设时 `AAP_CODE_HARNESS_BIN` 优先 | 由 PATH 解析 |
 | `AAP_RSI_T3_EXE` / `AAP_RSI_T3_CLI` / `AAP_RSI_T3_PROVIDER` | T3 适配器三件套；开启总开关后**任一缺失即启动期报错** | 无 |
 | `AAP_RSI_PYTHONW` | Windows 原生启动器绝对路径 | 无 |
 
 - 开启总开关前先确认上表后四项齐备：`createCodeExecutors` 在启动期校验，缺一直接抛错，不会等到第一个编码任务被领取才发现。
+- **三条接线必须同时到位**（真实自举试跑暴露、已在 v12 收口修复）：① 生产编码执行器传给 `createT3Executor` 的环境显式注入 `ELECTRON_RUN_AS_NODE=1` 与 `T3CODE_DESKTOP_CLI_LAUNCHER=1`，否则 T3 以 GUI 身份启动、无 stdout、约 5 秒即退出，报错只有一条被截断的 pythonw 命令行；② 只读评审器复用 `code-workflow.ts` 导出的 `HEADLESS_REVIEW_FLAGS`（含 `--setting-sources ""`、`--no-session-persistence`、`--disable-slash-commands`、`--permission-prompts none`、`--permission-mode plan`），避免加载真实用户 `HOME` 的全局 hooks 导致评审挂死；③ `claude` 可执行文件解析同时兼容 `AAP_CODE_HARNESS_BIN` / `AAP_CODE_CLAUDE_BIN`，避免只设一个时另一条路径静默走 PATH。
 - [.env.example](../.env.example) 目前**尚未列出** M3 新增变量，照本表手工加入本机 `.env` 即可；模板补齐属于后续代码改动，不在本次文档同步范围。
 - 隔离工作树落在 `AAP_DATA_DIR` 的 `artifacts/` 同级 `.code-worktrees/`（`artifactDir` 的兄弟目录），分支名 `aap/code/<label>-<baseSha 前 12 位>`。**验收失败一律清理现场**（`cleanupOnVerifyFailure`，错在哪都不留半截目录）；验收成功时由工单里的 `cleanupOnVerify` 决定保留还是清理，`worktreeRemoved` 回执字段如实记录。需要排查失败现场时，改看失败前落在 `artifactDir` 的交付与产物文件，而不是工作树。
 - 评审还会独立核对两件事：评审期间主仓不得出现脏改动（否则评审证据失效），以及 `baseSha..targetCommitSha` 之间不得存在越界改动。两者任一不满足即拒绝交付。
@@ -139,16 +140,17 @@ M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trac
 GET /api/v1/tasks/:id/trace-tree?maxDepth=<1..16>&maxNodes=<1..200>
 ```
 
-- **注意上界按层层校验**：仓储硬顶是 `maxDepth ≤ 16`、`maxNodes ≤ 200`（HTTP 的 `TRACE_MAX_DEPTH_LIMIT = 64` / `TRACE_MAX_NODE_LIMIT = 5000` 只是更宽的外层护栏）。`maxDepth` / `maxNodes` 取 17–64 / 201–5000 时能过 HTTP 校验，但传到仓储会抛 `Error`，当前错误处理器没有为它单独映射，最终以 **500** 返回。排障时按 1..16 / 1..200 取值，遇到 500 先怀疑是这两个参数越过了仓储硬顶。
+- **注意上界按层层校验**：仓储硬顶是 `maxDepth ≤ 16`、`maxNodes ≤ 200`，HTTP 边界直接复用仓储导出的 `MAX_TRACE_DEPTH = 16` / `MAX_TRACE_NODES = 200`（[http.ts](../src/server/http.ts) 的 `TRACE_MAX_DEPTH_LIMIT` / `TRACE_MAX_NODE_LIMIT` 就是这两个常量，不再另写一份数字）。`maxDepth` / `maxNodes` 超出硬顶时在 HTTP 边界即返回 **400**，不会落到仓储再被映射成 500；实际可用区间就是 1..16 / 1..200。
 
 - 返回 `{ rootTaskId, nodes, externalReceipts, costSummary, truncated, gaps }`。每个节点带 `routing`（`profile` / `rule` / `decisionDigest` / `totalCostMinor` / `totalSteps`）、`codeArtifacts`（`commitSha` / `branch` / `reviewReadyToMerge` / `p0Count`）、`approvals`、`operationKeys` 与 `delivery.sha256`。
+- **评审结论跨上下文回填**：编码节点写 `commitSha`，评审结论写在独立的 `code_review_delivery` 上下文里（由同项目内真实的 `agent.code-review.v1` 任务写入，字段为 `targetCommitSha` / `readyToMerge` / `p0Count`）。`readTraceTree` 按 `targetCommitSha === node.codeArtifacts.commitSha` 把最新一条合法结论回填到编码节点的 `reviewReadyToMerge` / `p0Count`；补查带「任务存在 + 工作流是评审 + 已通过验收 + `author_task_id = scope_id`」的身份核验，编码子任务给自己写「通过」与跨项目记录都进不来。同一提交有多条候选时取最新优先。
 - **先看 `truncated` 与 `gaps`**：`truncated: true` 表示 `nodes` 只是受控子集，不能当成完整链路；`gaps[].kind` 只有八种（`depth_truncated` / `nodes_truncated` / `contexts_truncated` / `events_truncated` / `operation_keys_truncated` / `unattributed_context` / `invalid_routing_payload` / `missing_ledger_operation`）。仓储内部默认深度 8、节点 200，硬顶分别是 16 与 200。
 - 任务不存在或非 UUID 返回 404；服务未装配仓储返回 503（不返回空树）。SDK 对应 `getTraceTree(id, { maxDepth?, maxNodes? })` 与 `TraceTreeSnapshotView`。
 - 排查顺序建议：`rootTaskId` → `nodes[].parentTaskId` / `depth`（树形）→ `routing.decisionDigest`（与 `GET /api/v1/tasks/:id/routing` 对账）→ `codeArtifacts.commitSha` + `reviewReadyToMerge` → `externalReceipts[].status`（`reserved` / `dispatching` / `unknown` / `succeeded` / `released`）→ `delivery.sha256`（与产物文件实算比对）。
 
 **业务子轨**
 
-- `business` 作用域目录为 [harness/business/](../harness/business/README.md)，当前只有 README 与 `policies/default-brief-policy.json`。`src/rsi/business-track.ts` 已实现策略解析、补丁审计与统计门禁复接，但**尚未接入 `src/server`**：没有 HTTP 端点，也没有专用环境变量。
+- `business` 作用域目录为 [harness/business/](../harness/business/README.md)，当前有 README、`policies/structured-brief-policy.json`（候选档，`maxBulletCount: 7` / `maxSummaryChars: 1600`）与 `checklists/structured-brief-checklist.md`；`business-epoch-001` 业务子轨候选已通过四层门禁（确定性补丁审计 + 统计门禁的锚定 / Holdout 配对 / OOD 非劣 / 成本包络）与跨家族 Mode B 盲审后落入本目录。`src/rsi/business-track.ts` 已实现策略解析、补丁审计与统计门禁复接，但**尚未接入 `src/server`**：没有 HTTP 端点，也没有专用环境变量。
 - 静态守卫：`node scripts/check-harness.mjs` 的 `checkBusinessHarnessScope` 禁止 `harness/business/` 内出现 `src/`、`packages/`、`apps/uig/`、`.agents/skills/` 前缀；摘要里单独打印业务层文件数。
 - 题库与预算（`.local/rsi-bench/business-epoch-001/` 与独立 `rsi_epoch_budgets` 行）须在跑真实晋级前另行布置，尚未登记。
 

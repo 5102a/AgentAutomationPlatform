@@ -136,7 +136,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 ### 不可自改 TCB 清单
 
-[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。v12（M3）再补入 `src/postgres/auto-policy.ts` 与 `src/orchestration/code-workflow.ts`——这两者承载放行红线与编码/评审门禁，一旦可被 RSI 自改，红线即可被自我解除。`src/rsi/business-track.ts` **不在**清单内：它只做作用域内资产与门禁复接，本身仍属可变层范围。
+[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。v12（M3）再补入 `src/postgres/auto-policy.ts` 与 `src/orchestration/code-workflow.ts`——这两者承载放行红线与编码/评审门禁，一旦可被 RSI 自改，红线即可被自我解除。`TCB_IMMUTABLE_PATHS` 也已收录 `scripts/check-docs.mjs` 与 `scripts/check-harness.mjs`：它们是验收判据本身，任何候选只要改得动这两份脚本，就能把自己改成「永远通过」。`src/rsi/business-track.ts` **不在**清单内：它只做作用域内资产与门禁复接，本身仍属可变层范围。
 
 - `isTcbProtected` 对非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）一律按受保护处理，宁可多拦不可漏拦；Windows 与 mac 按小写比较。
 - v6+ 新一代自主实验与进化通道默认要求候选变更集完全落在可变层，触碰 TCB 即拒绝。历史已登记的 `13/14/15` scoped 阶段通过显式的兼容开关保持向后兼容，默认值始终是最严格的一侧。
@@ -318,6 +318,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - **重跑不越界**：`planDownstream` 深度上限 10（超限显式 `TaskConflict`），中段节点被跳过时更深下游标 `upstream-skipped` 不产生幽灵版本，所有候选工作流前置校验避免半截重跑；资源锁跨 Worker 步骤必须带租约，失租自动失效，与既有 `92614009`（共享上下文）/`92614010`（审批）咨询锁域分离。
 - **外部写入零重发**：两个适配器默认 `dry-run`；live 下 Git 只写绝对路径本机裸仓的受限 ref、Webhook 只接受 `https:` 或回环端点；超时/未知回执一律 `unknown`，只走只读 `reconcile`，撤权后 `reserve` 在触碰外部系统前被拒。
 - **UIG 双通道独立**：独立 UIG 发行与主发行各自激活、各自回滚，产物目录不可覆盖（已存在的 `bundleSha256` 拒绝重写）；无独立指针时回退主发行内置 `dist/uig`。
+- **UIG v12f 面板**：`trace-drilldown.tsx` 与 `auto-policy-panel.tsx` 只经 `@aap/sdk` 读取 Trace 与自动放行数据，`truncated` / `gaps` 在钻取视图里显式呈现；[browser.e2e.ts](../tests/browser.e2e.ts) 在真实浏览器中断言 `pageErrors` 为空并产出 `traceDrilldown` / `autoPolicy` 指标。
 
 ### Windows 浏览器/进程树验收前置
 
@@ -356,10 +357,11 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 | 模块 | 责任 | 权威入口 | 回归测试 |
 | --- | --- | --- | --- |
 | 编码与评审 | `agent.code-worktree.v1`（隔离 worktree + 白名单 + 登记配方 + 从冻结基线派生的提交 SHA）与 `agent.code-review.v1`（只读、`code-review-v1` 严格 JSON）、`mergeVerifiedCommits` 带回滚合流、Windows 无窗口执行与凭据剥离 | [code-workflow.ts](../src/orchestration/code-workflow.ts) | [编码与评审批次测试](../tests/code-workflow.test.ts) |
-| 编排自举核验 | 子工作流白名单、按拓扑序汇总交付与评审、`self_hosting_review_gate` 阻断、返工复用既有委派 | [lead.ts](../src/orchestration/lead.ts) | [自举闭环测试](../tests/self-hosting.test.ts) |
-| 分级自动放行 | 策略/熔断/审计三表、不可逆硬红线、单事务原子放行（锁 `(92614012, 1)`） | [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) · [auto-policy.ts](../src/postgres/auto-policy.ts) | [自动放行策略测试](../tests/auto-policy.test.ts) |
-| Trace 钻取 | `REPEATABLE READ READ ONLY` 只读投影、路由/成本/编码/审批/外部回执/产物 SHA、`truncated` + `gaps` 透传 | [trace-tree.ts](../src/postgres/trace-tree.ts) | [Trace 钻取测试](../tests/trace-tree.test.ts) · [API/SDK 测试](../tests/m3-api-sdk.test.ts) |
-| 业务子轨 | `business` 作用域的声明式策略解析与门禁复接（`auditCandidateDiff` + `evaluateStatisticalGate` 收紧） | [business-track.ts](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) | [业务子轨测试](../tests/rsi-business-track.test.ts) |
+| 编排自举核验 | 子工作流白名单、按拓扑序汇总交付与评审、评审身份核验（`review_forged`）、`stepDeferral` 自动补派复审、限次定向返工（≤2 轮）、`mergeVerifiedCommits` 顺序合流与 `self_hosting_merge_conflict` 停机、`GRAPH_LOCK` 图锁 | [lead.ts](../src/orchestration/lead.ts) | [自举闭环测试](../tests/self-hosting.test.ts) |
+| 分级自动放行 | 策略/熔断/审计三表、不可逆硬红线（整域 + 动作族前缀）、先会话锁再 `REPEATABLE READ` 的单事务原子放行（锁 `(92614012, 1)`）、`workflow_mismatch` 校验 | [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) · [auto-policy.ts](../src/postgres/auto-policy.ts) | [自动放行策略测试](../tests/auto-policy.test.ts) |
+| Trace 钻取 | `REPEATABLE READ READ ONLY` 只读投影、路由/成本/编码/审批/外部回执/产物 SHA、按 `targetCommitSha` 跨上下文关联评审结论、`truncated` + `gaps` 透传 | [trace-tree.ts](../src/postgres/trace-tree.ts) | [Trace 钻取测试](../tests/trace-tree.test.ts) · [API/SDK 测试](../tests/m3-api-sdk.test.ts) |
+| 业务子轨 | `business` 作用域的声明式策略解析与门禁复接（`auditCandidateDiff` + `evaluateStatisticalGate` 收紧）；`business-epoch-001` 候选已过四层门禁与 Mode B 盲审落入 `harness/business/` | [business-track.ts](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) | [业务子轨测试](../tests/rsi-business-track.test.ts) |
+| UIG 钻取与放行面板 | 仅经 `@aap/sdk` 的只读 Trace 钻取（`gaps` 显式可见）与自动放行控制面板（熔断/解冻 + 审计回读） | [trace-drilldown.tsx](../apps/uig/src/trace-drilldown.tsx) · [auto-policy-panel.tsx](../apps/uig/src/auto-policy-panel.tsx) | [浏览器端到端](../tests/browser.e2e.ts) |
 | T3 思考档位 | 登记档位集合 `low` / `medium` / `high` / `xhigh` / `max`，集合外拒绝，适配器默认 `high` | [executor.ts](../src/rsi/executor.ts) | [执行器测试](../tests/executor.test.ts) |
 | 并发与恢复压测 | 多单耦合、审批休眠 → 重启 → 恢复、级联重跑与在途保护、停机收敛 + 全局熔断 | [midstate-stress.test.ts](../tests/midstate-stress.test.ts) | 同上 |
 
@@ -369,17 +371,19 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - **白名单双重判定**：`allowedPaths`（1–50 条）逐条比对改动集，并同时过 `isTcbProtected`；任一不符即 fail-closed，不提交、不产出 SHA、不进入评审。验收失败时无条件清理隔离工作树与分支（`cleanupOnVerifyFailure`），成功时才由 `cleanupOnVerify` 决定保留或清理。
 - **验证配方**：`VERIFY_CHECKS = ['check', 'docs-check', 'harness-check', 'build']`，**不含 `test`**；`verifyCheckCommand` 对未知配方直接抛错，argv 由固定程序路径拼装。
 - **基线派生**：`commitSha` 必须等于 `git rev-parse HEAD`，且 `HEAD` 必须从 `baseSha` 派生、隔离工作区干净；否则判失败。基线约束是「后继关系」而不是「父提交必须等于 `baseSha`」，因此一次执行提交多个提交是允许的。
-- **评审只读**：以 `--permission-mode plan` 调用，评审器只读 diff 文件；结论必须是 `code-review-v1`，`assertCodeReviewOutcome` 校验区间绑定并强制「有 P0 必然 `readyToMerge: false`」。
+- **评审只读**：以 `--permission-mode plan` 调用，评审器只读 diff 文件；生产评审执行器不只带 plan 模式，而是完整复用 `headlessReviewArgs` 的 `HEADLESS_REVIEW_FLAGS`（`--no-session-persistence`、`--setting-sources ""`、`--disable-slash-commands`、`--permission-prompts none`、`--permission-mode plan`），并把 cwd 设成新建空临时目录——缺 `--setting-sources ""` 时评审器会加载真实用户 `HOME` 里的全局 hooks 并挂到外层超时（真实自举试跑复现）。结论必须是 `code-review-v1`，`assertCodeReviewOutcome` 校验区间绑定并强制「有 P0 必然 `readyToMerge: false`」。
 - **合流可回滚**：`mergeVerifiedCommits` 要求工作区干净且 `HEAD === expectedBaseSha`，按序 `cherry-pick`；任一步失败即 `cherry-pick --abort` + `reset --hard` + `clean -fd` 回滚到基线，再抛 `CodeMergeConflictError`；回滚后再核对一次 HEAD 与清洁度，不满足则要求人工介入。
-- **凭据与产物**：`buildSanitizedHarnessEnv` 剥离敏感环境变量；交付物原子落盘（临时文件 + fsync + hard link），同内容幂等复用、异内容拒绝覆盖。
+- **凭据与产物**：`buildSanitizedHarnessEnv` 剥离敏感环境变量；生产编码执行器的 `buildProductionCodeEnv` 在此之上再剔除 `AAP_*` / `PG*` / `DATABASE_URL` / `T3CODE_*` / `GIT_*`，然后显式注入 `ELECTRON_RUN_AS_NODE=1` / `T3CODE_DESKTOP_CLI_LAUNCHER=1`（T3 CLI 需以 Electron-as-Node 启动，缺这两项会在约 5 秒内以 GUI 身份静默退出）；`buildReviewCodeEnv` 再剔除 T3 客户端键与 Electron 标志。交付物原子落盘（临时文件 + fsync + hard link），同内容幂等复用、异内容拒绝覆盖。
 
 ### 自动放行判定链
 
-判定严格按序、fail-closed：不可逆硬红线（`isIrreversibleSideEffect`）→ 策略未启用 → 全局/逐行熔断 → 验收未通过 → 超预算（`max_cost_minor`）→ 连续达标不足（`min_consecutive_passes`）→ 放行。其中「连续达标」由 `consecutiveDelivered` 计算：同一 workflow 下排除本任务、回溯至多 200 条终态任务，从头连续数 `delivered`，遇 `rejected` / `failed` / `cancelled` 立即中断。结果枚举固定为 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen`，每次判定（含拒绝）都写一条只追加审计。硬红线由代码常量给出（`IRREVERSIBLE_PREFIXES`、`IRREVERSIBLE_PREFIX_ADDITIONS`、`IRREVERSIBLE_APPROVAL_KINDS` 与 ACP / Git 权威动作族），策略表写 `enabled: true` 也覆盖不了；`PUT /api/v1/auto-policies/:workflow` 对不可逆工作流直接 409。
+判定严格按序、fail-closed：不可逆硬红线（`isIrreversibleSideEffect`）→ 策略未启用 → 全局/逐行熔断 → 验收未通过 → 超预算（`max_cost_minor`）→ 连续达标不足（`min_consecutive_passes`）→ 放行。其中「连续达标」由 `consecutiveDelivered` 计算：同一 workflow 下排除本任务、回溯至多 200 条终态任务，从头连续数 `delivered`，遇 `rejected` / `failed` / `cancelled` 立即中断。结果枚举固定为 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen`，每次判定（含拒绝）都写一条只追加审计。硬红线由代码常量给出：整域命名空间 `IRREVERSIBLE_NAMESPACES`（`acp` / `git` / `webhook` / `external` / `release` / `ledger` / `payment` 及生产适配器默认动作自动并入的域名）、动作族前缀 `IRREVERSIBLE_PREFIXES`（`release.activate` / `release.rollback` / `release.publish` / `release.deploy` / `aap.release` / `aap-release` / `uig.activate` / `uig.rollback`）、`IRREVERSIBLE_APPROVAL_KINDS` 与 ACP / Git 权威动作族，策略表写 `enabled: true` 也覆盖不了；`PUT /api/v1/auto-policies/:workflow` 对不可逆工作流直接 409。放行的锁顺序是「先会话级 `pg_advisory_lock(92614012, 1)`，再 `BEGIN ISOLATION LEVEL REPEATABLE READ`」——在 RR 事务内先取锁会先建快照再阻塞，拿到锁时快照已过期；真实工作流以任务表为准，与调用方自报不一致即 `workflow_mismatch` fail-closed。
 
 ### 业务子轨
 
 `business` 作用域由 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 的 `scope_layer` 约束与 [policy.ts](../src/rsi/policy.ts) 的 `business → ['harness/business/']` 共同界定。[business-track.ts](../src/rsi/business-track.ts) 的 `loadBusinessBriefPolicy` 先作用域校验再 `realpath` 复核；`parseBusinessBriefPolicy` 只接受五个白名单字段；`auditBusinessCandidate` 传入 `scopeLayer: 'business'` 复用 `auditCandidateDiff`；`evaluateBusinessCandidateGate` 在 `evaluateStatisticalGate` 之上追加 `passed === true` 且 verdict 属于三个批准值。该模块**尚未接入服务装配**，也没有专用环境变量；题库与预算需另行在仓库外布置。
+
+`business-epoch-001` 候选（`policies/structured-brief-policy.json` 候选档 + `checklists/structured-brief-checklist.md`）已通过四层门禁（确定性补丁审计 + 统计门禁的锚定 / Holdout 配对 / OOD 非劣 / 成本包络）与跨家族 Mode B 盲审后落入 `harness/business/`；`README.md` 里的 `manifestSha256` 已固定为可复现值。
 
 ### 复用与验证速查
 

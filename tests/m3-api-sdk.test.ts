@@ -18,7 +18,11 @@ import { PgRerun } from '../src/postgres/rerun.ts';
 import { PgTasks, type Workflow } from '../src/postgres/tasks.ts';
 import { PgTraceTree, MAX_TRACE_DEPTH, MAX_TRACE_NODES } from '../src/postgres/trace-tree.ts';
 import { createApi } from '../src/server/http.ts';
-import { buildProductionCodeEnv, buildReviewCodeEnv, resolveWindowsLauncher } from '../src/server/main.ts';
+import {
+  buildProductionCodeEnv, buildProductionReviewArgv, buildReviewCodeEnv,
+  resolveHarnessBinary, resolveWindowsLauncher,
+} from '../src/server/main.ts';
+import { HEADLESS_REVIEW_FLAGS } from '../src/orchestration/code-workflow.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -317,6 +321,114 @@ test('v12e3 windows.pyw 启动器解析不依赖 process.cwd()', async () => {
     );
   } finally {
     await rm(isolated, { recursive: true, force: true });
+  }
+});
+
+// Dogfood-1/2/5：真实自举试跑暴露的三处接线，单测逐项钉死，避免再次「配置看起来齐全却静默失败」。
+test('v12 收口 生产编码侧显式注入 T3 Electron 启动变量，且绝不泄漏数据库密钥', () => {
+  const base: NodeJS.ProcessEnv = {
+    PATH: 'C:\\Windows\\System32',
+    SystemRoot: 'C:\\Windows',
+    AAP_DATABASE_URL: 'postgres://user:supersecret@localhost/aap',
+    AAP_TEST_DATABASE_URL: 'postgres://user:supersecret@localhost/aap_test',
+    DATABASE_URL: 'postgres://user:supersecret@localhost/other',
+    PGPASSWORD: 'hunter2',
+    PGUSER: 'admin',
+    // 生产 T3 编码器只认同项目内显式配置，不能靠父进程隐式设定。
+    ELECTRON_RUN_AS_NODE: '0',
+    T3CODE_DESKTOP_CLI_LAUNCHER: '0',
+    AAP_RSI_T3_HOME: 'C:\\t3\\home',
+  };
+  const env = buildProductionCodeEnv(base);
+  // 编码器必须以 Electron-as-Node 启动 T3 CLI；缺这两项时 T3 会以 GUI 身份启动、
+  // 无 stdout、约 5 秒退出，错误信息只有一条被截断的 pythonw 命令行（Dogfood-1）。
+  assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(env.T3CODE_DESKTOP_CLI_LAUNCHER, '1');
+  assert.equal(env.T3CODE_HOME, 'C:\\t3\\home');
+  // 显式注入不得把数据库口令或平台密钥捎带进来。
+  for (const forbidden of [
+    'AAP_DATABASE_URL', 'AAP_TEST_DATABASE_URL', 'DATABASE_URL', 'PGPASSWORD', 'PGUSER',
+  ]) {
+    assert.equal(Object.hasOwn(env, forbidden), false, `${forbidden} 绝不能进入编码子进程环境`);
+  }
+  const serialized = JSON.stringify(env);
+  for (const secret of ['supersecret', 'hunter2']) {
+    assert.equal(serialized.includes(secret), false, `${secret} 绝不能出现在编码子进程环境里`);
+  }
+
+  // 评审侧必须同时剔除 T3 客户端键与 Electron 启动标志：它是一次性 headless 调用。
+  const reviewEnv = buildReviewCodeEnv(base);
+  for (const forbidden of [
+    'T3CODE_HOME', 'T3CODE_DESKTOP_CLI_LAUNCHER', 'ELECTRON_RUN_AS_NODE',
+    'AAP_DATABASE_URL', 'AAP_TEST_DATABASE_URL', 'DATABASE_URL', 'PGPASSWORD',
+  ]) {
+    assert.equal(Object.hasOwn(reviewEnv, forbidden), false, `${forbidden} 绝不能进入评审子进程环境`);
+  }
+  assert.equal(JSON.stringify(reviewEnv).includes('supersecret'), false);
+});
+
+test('v12 收口 生产评审 argv 复用无头隔离标志，绝不继承用户 HOME 的全局 hooks', () => {
+  const argv = buildProductionReviewArgv('C:\\stage\\review-prompt.txt', 'C:\\stage\\diff.patch');
+  // 与仓储层逐项同源：顺序和内容都由 headlessReviewArgs 决定。
+  assert.deepEqual(argv.slice(0, HEADLESS_REVIEW_FLAGS.length), [...HEADLESS_REVIEW_FLAGS]);
+  const sourcesAt = argv.indexOf('--setting-sources');
+  assert.ok(sourcesAt >= 0, '必须带 --setting-sources');
+  assert.equal(argv[sourcesAt + 1], '', '--setting-sources 必须显式传空串，否则会加载全局 hooks');
+  assert.ok(argv.includes('--no-session-persistence'), '评审不得落盘会话');
+  assert.ok(argv.includes('--disable-slash-commands'), '评审不得解析 skills/commands');
+  const modeAt = argv.indexOf('--permission-mode');
+  assert.ok(modeAt >= 0);
+  assert.equal(argv[modeAt + 1], 'plan', '评审必须只读 plan 模式');
+  const promptsAt = argv.indexOf('--permission-prompts');
+  assert.ok(promptsAt >= 0);
+  assert.equal(argv[promptsAt + 1], 'none');
+  assert.ok(argv.includes('--print'));
+  assert.equal(argv[argv.indexOf('--model') + 1], 'deepseek-v4.1-flash');
+  // 提示词是最后一个 argv 元素，且只含两个临时绝对路径，绝不含主仓路径。
+  const instruction = argv.at(-1)!;
+  assert.match(instruction, /review-prompt\.txt/);
+  assert.match(instruction, /diff\.patch/);
+});
+
+test('v12 收口 harness 可执行文件兼容 AAP_CODE_HARNESS_BIN 与 AAP_CODE_CLAUDE_BIN 两个变量名', async () => {
+  const fakeBin = await mkdtemp(join(tmpdir(), 'aap-harness-alias-'));
+  try {
+    const real = join(fakeBin, process.platform === 'win32' ? 'claude.exe' : 'claude');
+    await writeFile(real, 'binary', 'utf8');
+    // 两个变量名任一显式给出都必须被采纳，且解析到同一个绝对文件。
+    assert.equal(
+      resolveHarnessBinary({ AAP_CODE_HARNESS_BIN: real }).toLowerCase(),
+      real.toLowerCase(),
+    );
+    assert.equal(
+      resolveHarnessBinary({ AAP_CODE_CLAUDE_BIN: real }).toLowerCase(),
+      real.toLowerCase(),
+    );
+    // 两个都给出时 AAP_CODE_HARNESS_BIN 优先（与 code-workflow.ts 口径一致）。
+    const other = join(fakeBin, process.platform === 'win32' ? 'other.exe' : 'other');
+    await writeFile(other, 'binary', 'utf8');
+    assert.equal(
+      resolveHarnessBinary({ AAP_CODE_HARNESS_BIN: real, AAP_CODE_CLAUDE_BIN: other }).toLowerCase(),
+      real.toLowerCase(),
+    );
+    // 显式变量不是绝对路径即 fail-closed，绝不回退到 PATH。
+    assert.throws(
+      () => resolveHarnessBinary({ AAP_CODE_HARNESS_BIN: './claude.exe', PATH: fakeBin }),
+      /AAP_CODE_HARNESS_BIN 必须是绝对路径/,
+    );
+    assert.throws(
+      () => resolveHarnessBinary({ AAP_CODE_CLAUDE_BIN: 'claude.exe', PATH: fakeBin }),
+      /AAP_CODE_CLAUDE_BIN 必须是绝对路径/,
+    );
+    // 两个变量都不设时才走 PATH 解析。
+    assert.equal(resolveHarnessBinary({ PATH: fakeBin }).toLowerCase(), real.toLowerCase());
+    // 完全找不到时错误信息同时点名两个变量名，避免排障走错方向。
+    assert.throws(
+      () => resolveHarnessBinary({ PATH: join(fakeBin, 'nope') }),
+      /AAP_CODE_HARNESS_BIN 或 AAP_CODE_CLAUDE_BIN/,
+    );
+  } finally {
+    await rm(fakeBin, { recursive: true, force: true });
   }
 });
 

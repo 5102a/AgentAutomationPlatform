@@ -63,9 +63,10 @@ async function submit(
   title: string,
   goal?: { objective: string; acceptance: string[]; constraints?: string[] },
   input?: JsonObject,
+  flow: Workflow = workflow,
 ) {
   const id = randomUUID();
-  await f.tasks.submit(id, { title, input: input ?? { seed: title }, ...(goal ? { goal } : {}) }, workflow);
+  await f.tasks.submit(id, { title, input: input ?? { seed: title }, ...(goal ? { goal } : {}) }, flow);
   return id;
 }
 
@@ -577,7 +578,186 @@ test('readTraceTree 对高基数事件只回读受控窗口并把窗口缺口写
   }
 });
 
-// P1-8：别的项目伪造 payload.rootTaskId 与 operationKey，绝不能注入当前树的回执与成本。
+// Dogfood-3：评审结算是独立上下文（按 targetCommitSha 关联），必须正确回填到编码节点。
+test('readTraceTree 按 targetCommitSha 把独立评审上下文回填到编码节点，跨项目不混入', { skip }, async () => {
+  const f = await fixture();
+  const reviewerWorkflow: Workflow = {
+    key: 'agent.code-review.v1',
+    steps: [{ key: 'work', capability: 'review.work', needs: [] }],
+    deliveryStep: 'work',
+  };
+  try {
+    const projectId = 'proj-self-hosting';
+    const commitSha = 'a'.repeat(39) + '1';
+    const commitShaB = 'c'.repeat(39) + '2';
+
+    // 根任务：同项目内先落一条任务级上下文，锚定整棵树的项目归属。
+    const root = await submit(f, '自举根', undefined, { projectId });
+    await f.context.writeContext({
+      scope: 'task', scopeId: root, projectId,
+      key: 'handoff_summary', authorTaskId: root, visibility: 'project_shared',
+      payload: { schema: 'lead-handoff-summary-v1', rootTaskId: root },
+    });
+    const rootClaim = await f.tasks.claim(4000);
+    assert.ok(rootClaim);
+    assert.equal(rootClaim.taskId, root);
+
+    // 子任务 A：编码任务，交付 code_worktree_delivery 携带 commitSha（无评审字段）。
+    const codeChildA = (await f.tasks.delegate(rootClaim, {
+      key: 'code-1', title: '编码子任务A', input: { projectId },
+    }, workflow)).id;
+    // 子任务 B：编码任务，交付带 commitShaB，对应评审任务不在树内（验证按项目补查）。
+    const codeChildB = (await f.tasks.delegate(rootClaim, {
+      key: 'code-2', title: '编码子任务B', input: { projectId },
+    }, workflow)).id;
+    // 子任务 C：树内评审任务，工作流必须是 agent.code-review.v1。
+    const reviewChild = (await f.tasks.delegate(rootClaim, {
+      key: 'review-1', title: '树内评审', input: { projectId, targetCommitSha: commitSha },
+    }, reviewerWorkflow)).id;
+    // 子任务 D：无评审的编码任务，用于确认回填只按精确 SHA 命中。
+    const bareCode = (await f.tasks.delegate(rootClaim, {
+      key: 'code-3', title: '无评审编码', input: { projectId },
+    }, workflow)).id;
+    assert.equal(await f.tasks.finish(rootClaim, {
+      output: { artifactId: 'artifact-root', sha256: sha('root') },
+    }), true);
+
+    // 编码子任务 A 完成，写 code_worktree_delivery（commitSha）。
+    const claimA = await f.tasks.claim(4000);
+    assert.equal(claimA?.taskId, codeChildA);
+    assert.equal(await f.tasks.finish(claimA!, {
+      output: { artifactId: 'artifact-code-a', sha256: sha('code-a') },
+    }), true);
+    await f.context.writeContext({
+      scope: 'task', scopeId: codeChildA, projectId,
+      key: 'code_worktree_delivery', authorTaskId: codeChildA, visibility: 'project_shared',
+      payload: {
+        schema: 'code-worktree-delivery-v1', projectId, commitSha, branch: 'feat/dogfood-a',
+        baseSha: '0'.repeat(40), changedFiles: ['src/a.ts'], checksPassed: [],
+      },
+    });
+    // 编码子任务 B 完成，写 commitShaB。
+    const claimB = await f.tasks.claim(4000);
+    assert.equal(claimB?.taskId, codeChildB);
+    assert.equal(await f.tasks.finish(claimB!, {
+      output: { artifactId: 'artifact-code-b', sha256: sha('code-b') },
+    }), true);
+    await f.context.writeContext({
+      scope: 'task', scopeId: codeChildB, projectId,
+      key: 'code_worktree_delivery', authorTaskId: codeChildB, visibility: 'project_shared',
+      payload: {
+        schema: 'code-worktree-delivery-v1', projectId, commitSha: commitShaB, branch: 'feat/dogfood-b',
+        baseSha: '0'.repeat(40), changedFiles: ['src/b.ts'], checksPassed: [],
+      },
+    });
+
+    // 树内评审任务完成并交付，写 code_review_delivery（按 targetCommitSha 关联，无 commitSha）。
+    const reviewClaim = await f.tasks.claim(4000);
+    assert.equal(reviewClaim?.taskId, reviewChild);
+    assert.equal(await f.tasks.finish(reviewClaim!, {
+      output: { artifactId: 'artifact-review', sha256: sha('review') },
+    }), true);
+    assert.equal(await f.tasks.decide(reviewChild, {
+      version: 1, sha256: sha('review'), decision: 'accept',
+    }), 'delivered');
+    await f.context.writeContext({
+      scope: 'task', scopeId: reviewChild, projectId,
+      key: 'code_review_delivery', authorTaskId: reviewChild, visibility: 'project_shared',
+      payload: {
+        schema: 'code-review-delivery-v1', projectId, baseSha: '0'.repeat(40),
+        targetCommitSha: commitSha, readyToMerge: true, p0Count: 0, p1Count: 1,
+        findings: { p0: [], p1: [] }, changedFiles: ['src/a.ts'],
+      },
+    });
+
+    // 无评审编码子任务先收口，避免它的可运行步骤抢在下面树外评审之前被领取。
+    const bareClaim = await f.tasks.claim(4000);
+    assert.equal(bareClaim?.taskId, bareCode);
+    assert.equal(await f.tasks.finish(bareClaim!, {
+      output: { artifactId: 'artifact-bare', sha256: sha('bare') },
+    }), true);
+
+    // 子任务 B 的评审是独立根任务（不在本树内）：验证按「同项目 + targetCommitSha」补查。
+    const outsideReview = await submit(f, '树外评审', undefined,
+      { projectId, targetCommitSha: commitShaB }, reviewerWorkflow);
+    const outsideClaim = await f.tasks.claim(4000);
+    assert.equal(outsideClaim?.taskId, outsideReview);
+    assert.equal(await f.tasks.finish(outsideClaim!, {
+      output: { artifactId: 'artifact-review-b', sha256: sha('review-b') },
+    }), true);
+    assert.equal(await f.tasks.decide(outsideReview, {
+      version: 1, sha256: sha('review-b'), decision: 'accept',
+    }), 'delivered');
+    await f.context.writeContext({
+      scope: 'task', scopeId: outsideReview, projectId,
+      key: 'code_review_delivery', authorTaskId: outsideReview, visibility: 'project_shared',
+      payload: {
+        schema: 'code-review-delivery-v1', projectId, baseSha: '0'.repeat(40),
+        targetCommitSha: commitShaB, readyToMerge: false, p0Count: 2, p1Count: 0,
+        findings: { p0: [{ file: 'b.ts', reason: 'real' }], p1: [] }, changedFiles: ['src/b.ts'],
+      },
+    });
+
+    // 跨项目评审：同 targetCommitSha、声称通过，但属于别项目——绝不能混入。
+    const foreignReview = randomUUID();
+    await f.pool.query(`
+      INSERT INTO tasks(id, title, workflow, status)
+      VALUES ($1::uuid, '外项目评审', 'agent.code-review.v1', 'delivered')
+    `, [foreignReview]);
+    await f.context.writeContext({
+      scope: 'task', scopeId: foreignReview, projectId: 'proj-foreign',
+      key: 'code_review_delivery', authorTaskId: foreignReview, visibility: 'project_shared',
+      payload: {
+        schema: 'code-review-delivery-v1', projectId: 'proj-foreign', baseSha: '0'.repeat(40),
+        targetCommitSha: commitShaB, readyToMerge: true, p0Count: 0, p1Count: 0,
+        findings: { p0: [], p1: [] }, changedFiles: [],
+      },
+    });
+    // 同项目、同提交，但写入方不是评审任务（工作流不符）：身份核验必须拒绝。
+    const fakeReviewer = randomUUID();
+    await f.pool.query(`
+      INSERT INTO tasks(id, title, workflow, status)
+      VALUES ($1::uuid, '伪装评审', 'trace.single.v1', 'delivered')
+    `, [fakeReviewer]);
+    await f.context.writeContext({
+      scope: 'task', scopeId: fakeReviewer, projectId,
+      key: 'code_review_delivery', authorTaskId: fakeReviewer, visibility: 'project_shared',
+      payload: {
+        schema: 'code-review-delivery-v1', projectId, baseSha: '0'.repeat(40),
+        targetCommitSha: commitShaB, readyToMerge: true, p0Count: 0, p1Count: 0,
+        findings: { p0: [], p1: [] }, changedFiles: [],
+      },
+    });
+
+    const snapshot = await f.tree.readTraceTree(root);
+    // 路径 1（树内评审）：编码 A 的结论来自树内评审上下文。
+    const nodeA = snapshot.nodes.find(node => node.taskId === codeChildA)!;
+    assert.equal(nodeA.codeArtifacts.commitSha, commitSha);
+    assert.equal(nodeA.codeArtifacts.reviewReadyToMerge, true);
+    assert.equal(nodeA.codeArtifacts.p0Count, 0);
+    // 评审任务自身的节点同样保留结论。
+    const reviewNode = snapshot.nodes.find(node => node.taskId === reviewChild)!;
+    assert.equal(reviewNode.codeArtifacts.reviewReadyToMerge, true);
+    assert.equal(reviewNode.codeArtifacts.p0Count, 0);
+    // 路径 2（树外评审，按项目+目标提交补查）：编码 B 拿到真实的不通过结论。
+    const nodeB = snapshot.nodes.find(node => node.taskId === codeChildB)!;
+    assert.equal(nodeB.codeArtifacts.commitSha, commitShaB);
+    assert.equal(nodeB.codeArtifacts.reviewReadyToMerge, false);
+    assert.equal(nodeB.codeArtifacts.p0Count, 2);
+    // 跨项目「通过」与工作流不符的「通过」都不得把结论抬成 true。
+    assert.equal(JSON.stringify(snapshot).includes('proj-foreign'), false);
+    assert.equal(nodeB.codeArtifacts.reviewReadyToMerge, false);
+    // 无评审的编码节点保持空结论，不凭空继承别的提交的评审。
+    const bareNode = snapshot.nodes.find(node => node.taskId === bareCode)!;
+    assert.deepEqual(bareNode.codeArtifacts, {
+      commitSha: null, branch: null, reviewReadyToMerge: null, p0Count: null,
+    });
+    // 只读保证：回读稳定。
+    assert.equal(JSON.stringify((await f.tree.readTraceTree(root)).nodes), JSON.stringify(snapshot.nodes));
+  } finally {
+    await f.teardown();
+  }
+});
 test('readTraceTree 不采信跨项目或未归属的 rootTaskId 声明', { skip }, async () => {
   const f = await fixture();
   try {

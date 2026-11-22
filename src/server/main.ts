@@ -15,7 +15,8 @@ import { llmBriefCapabilities } from '../local/llm-workflow.ts';
 import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
 import {
   DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, buildSanitizedHarnessEnv,
-  codeReviewCapabilities, codeWorktreeCapabilities, type CodeReviewExecutor, type CodeWorkflowExecutor,
+  codeReviewCapabilities, codeWorktreeCapabilities, headlessReviewArgs,
+  type CodeReviewExecutor, type CodeWorkflowExecutor,
 } from '../orchestration/code-workflow.ts';
 import { PgApprovals } from '../postgres/approvals.ts';
 import { PgAutoPolicy } from '../postgres/auto-policy.ts';
@@ -150,12 +151,19 @@ function positiveMs(raw: string | undefined, fallback: number): number {
 // The Windows launcher (`scripts/windows.pyw exec-argv`) only accepts an absolute
 // executable, and Windows cannot spawn a `.cmd` shim without a shell. Resolve the
 // real binary once at startup so neither path can silently pick a wrapper:
-// explicit `AAP_CODE_CLAUDE_BIN` first, then the real executable that the global
-// npm `claude` shim points at, then a plain PATH lookup on POSIX.
-function resolveHarnessBinary(env: NodeJS.ProcessEnv): string {
-  const declared = env.AAP_CODE_CLAUDE_BIN;
-  if (declared !== undefined && declared.trim() !== '') {
-    if (!isAbsolute(declared.trim())) throw new Error('AAP_CODE_CLAUDE_BIN 必须是绝对路径。');
+// explicit `AAP_CODE_HARNESS_BIN` first (the name `code-workflow.ts` uses),
+// then the older `AAP_CODE_CLAUDE_BIN` alias, then the real executable that the
+// global npm `claude` shim points at, then a plain PATH lookup on POSIX.
+//
+// The two variable names existed side by side in v12 (Dogfood-5): the harness
+// resolver read only `AAP_CODE_CLAUDE_BIN`, so an operator who configured
+// `AAP_CODE_HARNESS_BIN` still got a PATH lookup — and vice versa. Reading both,
+// in one fixed order, keeps one operator-visible name from silently winning.
+export function resolveHarnessBinary(env: NodeJS.ProcessEnv): string {
+  for (const name of ['AAP_CODE_HARNESS_BIN', 'AAP_CODE_CLAUDE_BIN'] as const) {
+    const declared = env[name];
+    if (declared === undefined || declared.trim() === '') continue;
+    if (!isAbsolute(declared.trim())) throw new Error(`${name} 必须是绝对路径。`);
     return declared.trim();
   }
   const win = process.platform === 'win32';
@@ -173,7 +181,7 @@ function resolveHarnessBinary(env: NodeJS.ProcessEnv): string {
       if (existsSync(candidate)) return candidate;
     }
   }
-  throw new Error('未找到 claude 可执行文件：请设置 AAP_CODE_CLAUDE_BIN 指向绝对路径。');
+  throw new Error('未找到 claude 可执行文件：请设置 AAP_CODE_HARNESS_BIN 或 AAP_CODE_CLAUDE_BIN 指向绝对路径。');
 }
 
 /**
@@ -207,6 +215,26 @@ function jsonObjectOf(text: string): unknown {
   } catch {
     throw new Error('评审器返回的 JSON 结论无法解析。');
   }
+}
+
+/**
+ * 生产只读评审的完整 argv（不含可执行文件本身）。
+ *
+ * 必须是**一个**被导出的纯函数：argv 尾部与 `code-workflow.ts` 的
+ * `createHarnessReviewExecutor` 共用 `headlessReviewArgs`，单测在这里逐项核对
+ * `--setting-sources ""`、只读 plan 模式与会话不落盘，而不是等到真实评审在用户
+ * HOME 的全局 hook 上挂死才发现（Dogfood-2）。
+ */
+export function buildProductionReviewArgv(
+  promptPath: string,
+  diffPath: string,
+): string[] {
+  return [
+    ...headlessReviewArgs(
+      DEEPSEEK_MODEL,
+      `请读取 ${promptPath} 作为评审指令，并按其要求只读取 ${diffPath}。`,
+    ),
+  ];
 }
 
 export function createCodeExecutors(env: NodeJS.ProcessEnv): {
@@ -310,9 +338,14 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
         // prompt 同样落在临时目录里，argv 里只留固定指令与两个绝对路径，
         // 避免超长 prompt 撞命令行上限。
         await writeFile(promptPath, prompt, 'utf8');
+        // argv 尾部复用 `code-workflow.ts` 的 `headlessReviewArgs`，不在这里另写一份。
+        // 少了 `--setting-sources ""`，评审器会加载真实用户 HOME 里的全局 hooks
+        // 并在 SessionStart hook 上挂到外层超时（Dogfood-2）；少了
+        // `--no-session-persistence` / `--disable-slash-commands`，一次本应无副作用
+        // 的只读评审就会落盘会话并解析 skills。`HEADLESS_REVIEW_FLAGS` 单测逐项锁定。
         const stdout = await reviewRun([
-          harnessBinary, '--model', DEEPSEEK_MODEL, '--print', '--permission-mode', 'plan',
-          `请读取 ${promptPath} 作为评审指令，并按其要求只读取 ${diffPath}。`,
+          harnessBinary,
+          ...buildProductionReviewArgv(promptPath, diffPath),
         ], { cwd: staging, timeout: request.timeoutMs, signal: request.signal });
         // 结论必须过严格结构校验：区间绑定、P0 与 readyToMerge 互斥都在这里查死。
         return assertCodeReviewOutcome(jsonObjectOf(stdout), {
