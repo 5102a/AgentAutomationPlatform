@@ -59,6 +59,28 @@ function shownPath(root, path) {
   return relative(root, path).split(sep).join('/');
 }
 
+// 路径守卫只看文本内容，因此匹配前先把规避写法归一：
+// - 反斜杠按分隔符处理，Windows 写法 `src\rsi\policy.ts`、`apps\uig\src` 不得被放过；
+// - NFKC 把全角/兼容字符折回 ASCII，`ｓｒｃ／ｒｓｉ` 这类写法同样命中；
+// - 重复分隔符折叠成一个，`src//rsi/` 与 `src/rsi/` 等价；
+// - 统一小写，大小写翻转不能成为绕过手段。
+// 只做这些等价变换，不删除任何码位：删字符会把「文件里本来就有的零宽字符」和
+// 「攻击者插入的」混为一谈，也让守卫无法解释自己匹配到了什么。
+function normalizedForScope(source) {
+  return source
+    .replace(/\\/g, '/')
+    .normalize('NFKC')
+    .replace(/\/{2,}/g, '/')
+    .toLowerCase();
+}
+
+// 二进制载荷不参与文本判定就等于盲区：通用层与业务层只应承载纯文本、脚本或 JSON。
+// NUL 字节与 UTF-8 解码出的替换字符都按二进制处理——后者是 Node 在 decode 时对
+// 非法字节序列的明确标记，出现在本层说明文件根本不是可读文本。
+function binaryPayload(source) {
+  return source.includes('\0') || source.includes('�');
+}
+
 // 环境文件（.env、.env.*）由运行环境拥有，可能不出现在受控副本中。它们仍要满足
 // 仓库相对路径与不越界的要求，但不强制在磁盘上存在。
 function environmentOwned(pathname) {
@@ -327,9 +349,17 @@ async function checkMigrations(root, report) {
   return files.length;
 }
 
-// 通用可变层只放与具体产品无关的脚手架；出现 AAP 专属路径就说明实体化污染。
-async function checkGeneralHarnessScope(root, report) {
-  const base = join(root, 'harness', 'general');
+// 两个作用域层共用同一套判定：读不到或读到二进制载荷都必须显式报违规，
+// 匹配禁用前缀前先把内容归一（反斜杠、兼容字符、重复分隔符、大小写都不得成为绕过）。
+function matchesForbidden(source, token) {
+  return normalizedForScope(source).includes(token.toLowerCase());
+}
+
+const GENERAL_SCOPE_LABEL = '通用层';
+const BUSINESS_SCOPE_LABEL = '业务层';
+
+async function checkHarnessScope(root, { dir, forbidden, label, report }) {
+  const base = join(root, dir);
   const info = await stat(base).catch(() => null);
   if (!info || !info.isDirectory()) return 0;
   const files = [];
@@ -338,43 +368,46 @@ async function checkGeneralHarnessScope(root, report) {
     if (path.endsWith('.git')) continue;
     files.push(path);
   }
+  const business = label === BUSINESS_SCOPE_LABEL;
   for (const file of files) {
     const shown = shownPath(root, file);
-    const source = await readFile(file, 'utf8').catch(() => null);
-    if (source === null) continue;
-    for (const token of GENERAL_FORBIDDEN) {
-      if (source.includes(token)) {
-        report(`${shown} 引用了 AAP 专属路径 ${token}，通用层不得实体化`);
+    let source;
+    try {
+      source = await readFile(file, 'utf8');
+    } catch (error) {
+      // 读不到 ≠ 通过：一个打不开的文件会让护栏整段失效。
+      const reason = error && typeof error === 'object' && 'code' in error ? error.code : '未知错误';
+      report(`${shown} 无法读取（${reason}），${label}只允许可读的纯文本、脚本或 JSON`);
+      continue;
+    }
+    if (binaryPayload(source)) {
+      // 二进制载荷不参与文本判定就等于盲区：直接判违规，而不是跳过。
+      report(`${shown} 含二进制载荷（NUL 或非法 UTF-8 字节），${label}只允许纯文本、脚本或 JSON`);
+      continue;
+    }
+    for (const token of forbidden) {
+      if (matchesForbidden(source, token)) {
+        report(business
+          ? `${shown} 引用了平台实现路径 ${token}，业务层不得引用平台源码`
+          : `${shown} 引用了 AAP 专属路径 ${token}，通用层不得实体化`);
       }
     }
   }
   return files.length;
 }
 
+async function checkGeneralHarnessScope(root, report) {
+  return checkHarnessScope(root, {
+    dir: join('harness', 'general'), forbidden: GENERAL_FORBIDDEN, label: GENERAL_SCOPE_LABEL, report,
+  });
+}
+
 // 业务可变层与 Coding / UIG 轨道物理隔离：层内不得出现平台实现路径，
 // 否则「业务轨只承载业务资产」这条边界就退化成口头约定。
 async function checkBusinessHarnessScope(root, report) {
-  const base = join(root, 'harness', 'business');
-  const info = await stat(base).catch(() => null);
-  if (!info || !info.isDirectory()) return 0;
-  const files = [];
-  for (const path of await walk(base, () => true)) {
-    if (path.endsWith('.gitkeep')) continue;
-    if (path.endsWith('.git')) continue;
-    files.push(path);
-  }
-  for (const file of files) {
-    const shown = shownPath(root, file);
-    const source = await readFile(file, 'utf8').catch(() => null);
-    // 二进制或不可读文件不参与文本判定；本层只应承载纯文本与 JSON。
-    if (source === null) continue;
-    for (const token of BUSINESS_FORBIDDEN) {
-      if (source.includes(token)) {
-        report(`${shown} 引用了平台实现路径 ${token}，业务层不得引用平台源码`);
-      }
-    }
-  }
-  return files.length;
+  return checkHarnessScope(root, {
+    dir: join('harness', 'business'), forbidden: BUSINESS_FORBIDDEN, label: BUSINESS_SCOPE_LABEL, report,
+  });
 }
 
 // 通用层 Memory 必须容量受限、结构固定且去实体化，才能跨仓复用而不泄漏具体任务。

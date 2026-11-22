@@ -1,8 +1,8 @@
 import { execFile } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
@@ -14,8 +14,8 @@ import { jsonlCapabilities } from '../local/workflow.ts';
 import { llmBriefCapabilities } from '../local/llm-workflow.ts';
 import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
 import {
-  DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, codeReviewCapabilities,
-  codeWorktreeCapabilities, type CodeReviewExecutor, type CodeWorkflowExecutor,
+  DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, buildSanitizedHarnessEnv,
+  codeReviewCapabilities, codeWorktreeCapabilities, type CodeReviewExecutor, type CodeWorkflowExecutor,
 } from '../orchestration/code-workflow.ts';
 import { PgApprovals } from '../postgres/approvals.ts';
 import { PgAutoPolicy } from '../postgres/auto-policy.ts';
@@ -31,11 +31,82 @@ import { createApi } from './http.ts';
 import { runRsi } from '../rsi/runner.ts';
 const exec = promisify(execFile);
 
+/**
+ * 本地启动器 `scripts/windows.pyw` 的绝对路径。
+ *
+ * 不能依赖 `process.cwd()`：API/Worker 的 cwd 是可配置的（发行启动会把它切到
+ * 发行目录），一旦从别处启动就会解析到一个不存在（或更糟：别人放置的）脚本。
+ * 这里以本模块位置为锚点向上查找，兼容源码运行（`src/server/main.ts`）与编译后
+ * 运行（`dist/server/main.js`）；找不到时 fail-closed 报错，绝不回退到相对路径。
+ *
+ * 查找在**包根**（含 `package.json` 的目录）即停：没有这条边界，发行目录里的
+ * `dist/server/main.js` 会一路爬到外层仓库根，悄悄借用另一份启动器，跨发行混用
+ * 版本还没有任何提示。
+ */
+export function resolveWindowsLauncher(moduleUrl: string): string {
+  const candidates: string[] = [];
+  let directory = dirname(fileURLToPath(moduleUrl));
+  for (let depth = 0; depth < 8; depth += 1) {
+    candidates.push(join(directory, 'scripts', 'windows.pyw'));
+    const isPackageRoot = existsSync(join(directory, 'package.json'));
+    const parent = dirname(directory);
+    if (isPackageRoot || parent === directory) break;
+    directory = parent;
+  }
+  const found = candidates.find(candidate => existsSync(candidate));
+  if (!found) {
+    throw new Error(`找不到本地启动器 scripts/windows.pyw（自 ${dirname(fileURLToPath(moduleUrl))} 向上查找到包根 ${candidates.length} 层）。`);
+  }
+  return found;
+}
+
+/**
+ * 生产编码 / 评审子进程的环境变量：只保留操作系统运行必需项与显式凭据白名单。
+ *
+ * 关键点是不能把 `process.env` 全量透传——那会把 `AAP_DATABASE_URL`、
+ * `AAP_TEST_DATABASE_URL`、`PG*` 口令与平台密钥一起交给一个能读文件、能跑命令的
+ * agent（v12 Wave 2 P0-2）。守卫在这里再加一层：即使 `buildSanitizedHarnessEnv`
+ * 将来放松了白名单，这些键也不会出现在返回值里。
+ */
+const HARNESS_FORBIDDEN_ENV = /^(AAP_|PG|DATABASE_URL$|PGPASSWORD$|T3CODE_|GIT_)/i;
+
+export function buildProductionCodeEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env = buildSanitizedHarnessEnv(base);
+  for (const name of Object.keys(env)) {
+    if (HARNESS_FORBIDDEN_ENV.test(name)) delete env[name];
+  }
+  // T3 客户端需要自己的 home 与 CLI 启动标志；它们来自显式平台配置，不是数据库凭据。
+  const t3Home = base.AAP_RSI_T3_HOME;
+  if (typeof t3Home === 'string' && t3Home.trim() !== '') env.T3CODE_HOME = t3Home.trim();
+  env.ELECTRON_RUN_AS_NODE = '1';
+  env.T3CODE_DESKTOP_CLI_LAUNCHER = '1';
+  // 子进程不得交互式索要 Git 凭据。
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+
+/**
+ * 只读评审子进程的环境：与编码同一份清洗结果，但去掉 T3 客户端配置。
+ *
+ * 评审是一次性 headless `claude`，不需要 T3 的 home 与 Electron 启动标志；
+ * 把这些键留在一个能任意读文件的 agent 环境里，只会给「顺着 home 找配置」这条
+ * 路径留下不必要的入口。
+ */
+export function buildReviewCodeEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const { T3CODE_HOME: _home, ELECTRON_RUN_AS_NODE: _electron, T3CODE_DESKTOP_CLI_LAUNCHER: _cli, ...env } =
+    buildProductionCodeEnv(base);
+  return env;
+}
+
 // Windows 上所有外部命令都必须走本机启动器：它用 CREATE_NO_WINDOW 持有真实子进程，
 // 保证后台不弹控制台，超时也由 Python 侧先于 Node 触发。POSIX 直接 execFile。
 // 两条分支都接 AbortSignal：租约失效或进程收到 SIGINT 时，子进程必须立刻结束，
 // 而不是拖到整个超时窗口耗尽。
-function argvRunner(pythonw: string | undefined) {
+//
+// 子进程环境一律由调用方显式给出（`buildProductionCodeEnv` 的产物），绝不隐式继承
+// `process.env`：编码与评审是能读文件、能跑命令的 agent，数据库口令与平台密钥
+// 不能出现在它的环境里。
+function argvRunner(pythonw: string | undefined, env: Readonly<Record<string, string>>) {
   return async (
     argv: readonly string[],
     options: { cwd: string; timeout?: number; signal?: AbortSignal },
@@ -44,11 +115,13 @@ function argvRunner(pythonw: string | undefined) {
     const [program, ...args] = argv;
     if (!program) throw new Error('执行 argv 为空。');
     const timeout = options.timeout ?? 30_000;
-    const post = { cwd: options.cwd, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8' } as const;
+    const post = {
+      cwd: options.cwd, env, windowsHide: true, maxBuffer: 16 * 1024 * 1024, encoding: 'utf8',
+    } as const;
     try {
       if (process.platform === 'win32') {
         if (!pythonw || !isAbsolute(pythonw)) throw new Error('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe 路径。');
-        const launcher = resolve('scripts', 'windows.pyw');
+        const launcher = resolveWindowsLauncher(import.meta.url);
         const { stdout } = await exec(pythonw, [
           launcher, 'exec-argv', String(timeout / 1000), options.cwd, program, ...args,
         ], { ...post, timeout: timeout + 15_000, ...(options.signal ? { signal: options.signal } : {}) });
@@ -136,7 +209,7 @@ function jsonObjectOf(text: string): unknown {
   }
 }
 
-function createCodeExecutors(env: NodeJS.ProcessEnv): {
+export function createCodeExecutors(env: NodeJS.ProcessEnv): {
   codeExecutor: CodeWorkflowExecutor;
   reviewExecutor: CodeReviewExecutor;
 } {
@@ -146,11 +219,18 @@ function createCodeExecutors(env: NodeJS.ProcessEnv): {
   if (!isAbsolute(executable) || !isAbsolute(cli) || provider === '') {
     throw new Error('受控编码需要 AAP_RSI_T3_EXE、AAP_RSI_T3_CLI 绝对路径与 AAP_RSI_T3_PROVIDER。');
   }
-  const run = argvRunner(env.AAP_RSI_PYTHONW);
+  // 子进程环境在这里一次性构造：编码（T3 适配器）与评审（headless claude）各自一份，
+  // 都来自同一套清洗规则，任何一条路径都不会拿到 `process.env` 的全量拷贝。
+  // 评审再进一步去掉 T3 客户端配置：它是一次性 headless 调用，不需要那些键。
+  const childEnv = buildProductionCodeEnv(env);
+  const run = argvRunner(env.AAP_RSI_PYTHONW, childEnv);
+  const reviewRun = argvRunner(env.AAP_RSI_PYTHONW, buildReviewCodeEnv(env));
   const harnessBinary = resolveHarnessBinary(env);
   const spec: HarnessSpec = { harness: DEFAULT_CODE_HARNESS, model: DEEPSEEK_MODEL, effort: DEFAULT_CODE_EFFORT };
   assertHarness(spec);
-  const executor: AgentExecutor = createT3Executor({ run, executable, cli, provider, model: DEEPSEEK_MODEL });
+  const executor: AgentExecutor = createT3Executor({
+    run, executable, cli, provider, model: DEEPSEEK_MODEL, env: childEnv,
+  });
   // 编码会话由 T3 异步承载；轮询间隔与一次检查的 argv 预算都设上限，
   // 避免长时间轮询里单次调用卡住整条链。
   const pollMs = 5_000;
@@ -204,10 +284,15 @@ function createCodeExecutors(env: NodeJS.ProcessEnv): {
     reviewExecutor: async request => {
       request.signal.throwIfAborted();
       // diff 可达数十万字符，直接塞进 argv 会撞上 Windows 的 32k 命令行上限。
-      // 把它落到仓库外的临时目录里，只把绝对路径交给评审器（只读、随机目录，
-      // 评审结束后立即删除）；tmp 目录仍在本机、与仓库分离，不污染工作树。
+      // 把它落到仓库外的临时目录里，只把绝对路径交给评审器。
+      //
+      // 这个临时目录同时充当评审子进程的 **cwd**：绝不以活主仓根目录
+      // `request.repoRoot` 作为 cwd，否则评审器只要读一下 `./.env` 就能拿到主仓的
+      // 数据库口令与平台密钥（v12 Wave 2 P0-2）。评审只需要 diff 与文件清单，
+      // 仓库内容不应出现在它的可见范围里。writability 也只限该临时目录。
       const staging = await mkdtemp(join(tmpdir(), 'aap-code-review-'));
       const diffPath = join(staging, 'diff.patch');
+      const promptPath = join(staging, 'review-prompt.txt');
       try {
         await writeFile(diffPath, request.diff, 'utf8');
         const prompt = [
@@ -222,9 +307,13 @@ function createCodeExecutors(env: NodeJS.ProcessEnv): {
           '',
           `完整 git diff 位于 ${diffPath}，请只读取该文件，不要修改任何文件。`,
         ].join('\n');
-        const stdout = await run([
-          harnessBinary, '--model', DEEPSEEK_MODEL, '--print', '--permission-mode', 'plan', prompt,
-        ], { cwd: request.repoRoot, timeout: request.timeoutMs, signal: request.signal });
+        // prompt 同样落在临时目录里，argv 里只留固定指令与两个绝对路径，
+        // 避免超长 prompt 撞命令行上限。
+        await writeFile(promptPath, prompt, 'utf8');
+        const stdout = await reviewRun([
+          harnessBinary, '--model', DEEPSEEK_MODEL, '--print', '--permission-mode', 'plan',
+          `请读取 ${promptPath} 作为评审指令，并按其要求只读取 ${diffPath}。`,
+        ], { cwd: staging, timeout: request.timeoutMs, signal: request.signal });
         // 结论必须过严格结构校验：区间绑定、P0 与 readyToMerge 互斥都在这里查死。
         return assertCodeReviewOutcome(jsonObjectOf(stdout), {
           baseSha: request.baseSha,
@@ -237,103 +326,131 @@ function createCodeExecutors(env: NodeJS.ProcessEnv): {
   };
 }
 
-const mode = process.argv[2];
-const connectionString = process.env.AAP_DATABASE_URL;
-if (!connectionString || !['migrate', 'api', 'worker', 'rsi'].includes(mode)) {
-  throw new Error('请设置 AAP_DATABASE_URL 并选择 migrate、api、worker 或 rsi。');
-}
-const pool = new pg.Pool({ connectionString, max: 8, connectionTimeoutMillis: 5000 });
-const stop = new AbortController();
-process.once('SIGINT', () => stop.abort());
-process.once('SIGTERM', () => stop.abort());
-if (process.env.AAP_MANAGED === '1') {
-  process.stdin.once('end', () => stop.abort());
-  process.stdin.resume();
-}
-pool.on('error', error => console.error('postgres idle client', error.message));
-
-try {
-  if (mode === 'migrate') {
-    await migrate(pool);
-    console.log('Database migration verified');
-  } else if (mode === 'rsi') {
-    await runRsi(pool, stop.signal);
-  } else {
-    const runRoot = process.env.AAP_ACP_RUN_ROOT;
-    // ACP is optional: without AAP_ACP_RUN_ROOT the API/Worker still serve the
-    // non-ACP workflow. Configured machines keep the exact existing behaviour.
-    const title = process.env.AAP_SOURCE_TITLE ?? 'ACP 母片';
-    const source = runRoot ? await readSource(runRoot, title) : null;
-    const artifactDir = resolve(process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts');
-    const tasks = new PgTasks(pool);
-    const contexts = new PgSharedContext(pool);
-    const approvals = new PgApprovals(pool);
-    const rerun = new PgRerun(pool, tasks);
-    // ③ 全链路 Trace 钻取与 ② 分级自动放行策略：两侧都要装配，api 提供读写入口，
-    // worker 侧只在自动放行评估入口使用同一份仓储，保证判定口径一致。
-    const traceTree = new PgTraceTree(pool);
-    const autoPolicy = new PgAutoPolicy(pool);
-    // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
-    // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
-    const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
-    if (mode === 'api') {
-      const port = Number(process.env.AAP_PORT ?? 8786);
-      if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
-      const app = await createApi(tasks, source, {
-        port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
-        contexts, approvals, rerun, traceTree, autoPolicy, enableCodeWorkflows: codeWorkflowEnabled,
-      });
-      await app.listen({ host: '127.0.0.1', port });
-      if (!stop.signal.aborted) {
-        await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
-      }
-      await app.close();
-    } else {
-      const name = process.env.AAP_EXECUTION_BACKEND ?? 'local';
-      if (name !== 'local' && name !== 'herdr') throw new Error('AAP_EXECUTION_BACKEND 只支持 local 或 herdr。');
-      const options = {
-        // Only ACP capabilities read this root; non-ACP steps never touch it.
-        runRoot: resolve(runRoot ?? '.'), title, artifactDir,
-        ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
-      };
-      const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
-      // 受控编码的隔离工作树与只读评审都以仓库根为基线；执行入口默认 claude-code +
-      // deepseek-v4.1-flash + medium，Windows 上原生启动器要求绝对 pythonw 路径。
-      const repoRoot = process.env.AAP_CODE_REPO_ROOT
-        ? resolve(process.env.AAP_CODE_REPO_ROOT)
-        : resolve('.');
-      // 生产执行器只在开启时构造：缺少 T3 配置要在启动期就报错，而不是等到第一个
-      // 编码任务被领取后才发现无法执行。
-      const codeExecutors = codeWorkflowEnabled ? createCodeExecutors(process.env) : null;
-      const capabilities = new Map([
-        ...(source ? mvCapabilities(source, artifactDir, options) : []),
-        ...jsonlCapabilities(artifactDir),
-        ...leadOrchestrateCapabilities({ tasks, contexts, approvals, rerun, artifactDir }),
-        ...(llmBriefEnabled ? llmBriefCapabilities({
-          artifactDir,
-          ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),
-          ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
-        }) : []),
-        // 编码执行与验证门禁是两个量级的时长：会话给 30 分钟，登记检查项给 10 分钟
-        // （`check` / `build` 在真实仓库上就跑这么久），都可用环境变量覆盖。
-        ...(codeExecutors ? codeWorktreeCapabilities({
-          artifactDir, repoRoot, contexts,
-          codeExecutor: codeExecutors.codeExecutor,
-          executeTimeoutMs: positiveMs(process.env.AAP_CODE_EXECUTE_TIMEOUT_MS, 30 * 60_000),
-        }) : []),
-        ...(codeExecutors ? codeReviewCapabilities({
-          artifactDir, repoRoot, contexts,
-          reviewExecutor: codeExecutors.reviewExecutor,
-          reviewTimeoutMs: positiveMs(process.env.AAP_CODE_REVIEW_TIMEOUT_MS, 30 * 60_000),
-        }) : []),
-      ]);
-      const backend = name === 'herdr'
-        ? await herdrBackend(process.env.AAP_HERDR_ENDPOINT ?? '', fileURLToPath(new URL('./step.js', import.meta.url)), options)
-        : localBackend(capabilities);
-      console.log(JSON.stringify({ event: 'worker.started', backend: backend.id }));
-      await work(tasks, backend, stop.signal);
-    }
+/**
+ * 进程入口：只有被直接执行时才运行。
+ *
+ * 单测需要 import 这个模块来验证环境清洗与启动器解析，若导入即连数据库、还要求
+ * `process.argv[2]` 是迁移参数，那些纯函数就永远不可测。判据是「本模块是否就是
+ * 被 node 直接启动的入口脚本」，因此对 `dist/server/main.js` 与源码运行都成立。
+ */
+export function isEntrypoint(argv1: string | undefined, moduleUrl: string): boolean {
+  if (argv1 === undefined || argv1 === '') return false;
+  try {
+    const self = fileURLToPath(moduleUrl);
+    if (resolve(argv1) === resolve(self)) return true;
+    // Windows 上启动器可能给出不同大小写或 8.3 短名：用真实路径再核对一次，
+    // 避免「服务静默不启动」这种最难发现的退化。
+    const realSelf = realpathSync(self);
+    const realArgv = realpathSync(resolve(argv1));
+    return process.platform === 'win32'
+      ? realSelf.toLowerCase() === realArgv.toLowerCase()
+      : realSelf === realArgv;
+  } catch {
+    return false;
   }
-} finally {
-  await pool.end();
 }
+
+async function main(): Promise<void> {
+  const mode = process.argv[2];
+  const connectionString = process.env.AAP_DATABASE_URL;
+  if (!connectionString || !['migrate', 'api', 'worker', 'rsi'].includes(mode ?? '')) {
+    throw new Error('请设置 AAP_DATABASE_URL 并选择 migrate、api、worker 或 rsi。');
+  }
+  const pool = new pg.Pool({ connectionString, max: 8, connectionTimeoutMillis: 5000 });
+  const stop = new AbortController();
+  process.once('SIGINT', () => stop.abort());
+  process.once('SIGTERM', () => stop.abort());
+  if (process.env.AAP_MANAGED === '1') {
+    process.stdin.once('end', () => stop.abort());
+    process.stdin.resume();
+  }
+  pool.on('error', error => console.error('postgres idle client', error.message));
+
+  try {
+    if (mode === 'migrate') {
+      await migrate(pool);
+      console.log('Database migration verified');
+    } else if (mode === 'rsi') {
+      await runRsi(pool, stop.signal);
+    } else {
+      const runRoot = process.env.AAP_ACP_RUN_ROOT;
+      // ACP is optional: without AAP_ACP_RUN_ROOT the API/Worker still serve the
+      // non-ACP workflow. Configured machines keep the exact existing behaviour.
+      const title = process.env.AAP_SOURCE_TITLE ?? 'ACP 母片';
+      const source = runRoot ? await readSource(runRoot, title) : null;
+      const artifactDir = resolve(process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts');
+      const tasks = new PgTasks(pool);
+      const contexts = new PgSharedContext(pool);
+      const approvals = new PgApprovals(pool);
+      const rerun = new PgRerun(pool, tasks);
+      // ③ 全链路 Trace 钻取与 ② 分级自动放行策略：两侧都要装配，api 提供读写入口，
+      // worker 侧只在自动放行评估入口使用同一份仓储，保证判定口径一致。
+      const traceTree = new PgTraceTree(pool);
+      const autoPolicy = new PgAutoPolicy(pool);
+      // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
+      // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
+      const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
+      if (mode === 'api') {
+        const port = Number(process.env.AAP_PORT ?? 8786);
+        if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
+        const app = await createApi(tasks, source, {
+          port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
+          contexts, approvals, rerun, traceTree, autoPolicy, enableCodeWorkflows: codeWorkflowEnabled,
+        });
+        await app.listen({ host: '127.0.0.1', port });
+        if (!stop.signal.aborted) {
+          await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
+        }
+        await app.close();
+      } else {
+        const name = process.env.AAP_EXECUTION_BACKEND ?? 'local';
+        if (name !== 'local' && name !== 'herdr') throw new Error('AAP_EXECUTION_BACKEND 只支持 local 或 herdr。');
+        const options = {
+          // Only ACP capabilities read this root; non-ACP steps never touch it.
+          runRoot: resolve(runRoot ?? '.'), title, artifactDir,
+          ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
+        };
+        const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
+        // 受控编码的隔离工作树与只读评审都以仓库根为基线；执行入口默认 claude-code +
+        // deepseek-v4.1-flash + medium，Windows 上原生启动器要求绝对 pythonw 路径。
+        const repoRoot = process.env.AAP_CODE_REPO_ROOT
+          ? resolve(process.env.AAP_CODE_REPO_ROOT)
+          : resolve('.');
+        // 生产执行器只在开启时构造：缺少 T3 配置要在启动期就报错，而不是等到第一个
+        // 编码任务被领取后才发现无法执行。
+        const codeExecutors = codeWorkflowEnabled ? createCodeExecutors(process.env) : null;
+        const capabilities = new Map([
+          ...(source ? mvCapabilities(source, artifactDir, options) : []),
+          ...jsonlCapabilities(artifactDir),
+          ...leadOrchestrateCapabilities({ tasks, contexts, approvals, rerun, artifactDir }),
+          ...(llmBriefEnabled ? llmBriefCapabilities({
+            artifactDir,
+            ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),
+            ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
+          }) : []),
+          // 编码执行与验证门禁是两个量级的时长：会话给 30 分钟，登记检查项给 10 分钟
+          // （`check` / `build` 在真实仓库上就跑这么久），都可用环境变量覆盖。
+          ...(codeExecutors ? codeWorktreeCapabilities({
+            artifactDir, repoRoot, contexts,
+            codeExecutor: codeExecutors.codeExecutor,
+            executeTimeoutMs: positiveMs(process.env.AAP_CODE_EXECUTE_TIMEOUT_MS, 30 * 60_000),
+          }) : []),
+          ...(codeExecutors ? codeReviewCapabilities({
+            artifactDir, repoRoot, contexts,
+            reviewExecutor: codeExecutors.reviewExecutor,
+            reviewTimeoutMs: positiveMs(process.env.AAP_CODE_REVIEW_TIMEOUT_MS, 30 * 60_000),
+          }) : []),
+        ]);
+        const backend = name === 'herdr'
+          ? await herdrBackend(process.env.AAP_HERDR_ENDPOINT ?? '', fileURLToPath(new URL('./step.js', import.meta.url)), options)
+          : localBackend(capabilities);
+        console.log(JSON.stringify({ event: 'worker.started', backend: backend.id }));
+        await work(tasks, backend, stop.signal);
+      }
+    }
+  } finally {
+    await pool.end();
+  }
+}
+
+if (isEntrypoint(process.argv[1], import.meta.url)) await main();

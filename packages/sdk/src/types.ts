@@ -503,7 +503,11 @@ export interface AutoReleaseAuditView {
 
 /** 写入单个工作流策略的请求体；`workflow` 由路径参数决定。 */
 export interface UpsertAutoReleasePolicy {
-  enabled?: boolean;
+  /**
+   * PUT 是全量替换，必须显式给出：仓储层对缺省值按 false 处理，若这里允许省略，
+   * 一次「只改阈值」的编辑会静默停用既有自动放行策略（与 HTTP body schema 一致）。
+   */
+  enabled: boolean;
   minConsecutivePasses: number;
   /** 单位：分（minor units），非负安全整数。 */
   maxCostMinor: number;

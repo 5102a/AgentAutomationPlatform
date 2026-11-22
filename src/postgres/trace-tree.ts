@@ -107,11 +107,16 @@ export interface TraceTreeSnapshot {
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DEFAULT_MAX_DEPTH = 8;
-/** 深度硬顶：调用方只能在此范围内收窄，超限直接拒绝而不是扫描更深。 */
-const MAX_TRACE_DEPTH = 16;
+/**
+ * 深度硬顶：调用方只能在此范围内收窄，超限直接拒绝而不是扫描更深。
+ *
+ * 导出是为了让 HTTP 边界与仓储共用同一个数字：两边各写一份时，边界放行的入参
+ * 会在仓储层抛错，表现为中段 500 而不是入参错误 400（v12 Wave 2 P0-5）。
+ */
+export const MAX_TRACE_DEPTH = 16;
 const DEFAULT_MAX_NODES = 200;
 /** 节点数硬顶：高基数任务树必须显式截断并记缺口，不允许无界展开。 */
-const MAX_TRACE_NODES = 200;
+export const MAX_TRACE_NODES = 200;
 /** 每个节点最多回读的最新事件条数；事件总数仍用 COUNT(*) 精确统计。 */
 const MAX_EVENTS_PER_NODE = 200;
 /** 单次读取共享上下文的行数硬顶，超出部分如实进 `contexts_truncated` 缺口。 */

@@ -149,6 +149,86 @@ test('guardrail rejects product-specific paths leaking into the business harness
   }
 });
 
+test('guardrail rejects Windows-style backslash paths in both harness layers', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    // 反斜杠写法是同一批禁用前缀的等价形式：只拦正斜杠等于给 Windows 写法留后门。
+    for (const [layer, file, token, message] of [
+      ['general', 'bad-backslash.txt', 'src\\rsi\\policy.ts', /通用层不得实体化/],
+      ['general', 'bad-backslash-app.txt', 'apps\\uig\\src', /通用层不得实体化/],
+      ['business', 'bad-backslash.txt', 'src\\rsi\\policy.ts', /业务层不得引用平台源码/],
+      ['business', 'bad-backslash-pkg.txt', 'packages\\core\\src', /业务层不得引用平台源码/],
+      ['business', 'bad-backslash-skill.txt', '.agents\\skills\\add-workflow', /业务层不得引用平台源码/],
+    ] as const) {
+      const path = join(folder, 'harness', layer, file);
+      await writeFile(path, `参考 ${token}\n`, 'utf8');
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, `${layer}/${file}`);
+      assert.match(blocked.output, new RegExp(`harness/${layer}/${file.replace('.', '\\.')}`), `${layer}/${file}`);
+      assert.match(blocked.output, message, `${layer}/${file}`);
+      await rm(path, { force: true });
+    }
+    // 删除违规文件后重新通过，证明失败来自新增内容本身。
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+
+    // 归一不得靠「多删字符」来实现：文件里出现重复分隔符时，禁用前缀仍要命中；
+    // 而全角写法经 NFKC 折回后同样命中。两条都证明匹配发生在归一后的文本上。
+    for (const [layer, file, content] of [
+      ['general', 'bad-doubled.txt', 'src//rsi//policy.ts\n'],
+      ['business', 'bad-doubled.txt', 'src//rsi//policy.ts\n'],
+      ['business', 'bad-fullwidth.txt', 'ｓｒｃ／ｒｓｉ／ｐｏｌｉｃｙ．ｔｓ\n'],
+    ] as const) {
+      const path = join(folder, 'harness', layer, file);
+      await writeFile(path, content, 'utf8');
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, `${layer}/${file}`);
+      assert.match(blocked.output, new RegExp(`harness/${layer}/${file.replace('.', '\\.')}`), `${layer}/${file}`);
+      await rm(path, { force: true });
+    }
+    const clean = await runHarness(folder);
+    assert.equal(clean.code, 0, clean.output);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects binary payloads that hide forbidden prefixes from text matching', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    // NUL 字节把禁用前缀藏进「不是文本」的区间：跳过二进制等于让护栏失效。
+    for (const [layer, file] of [
+      ['general', 'bad-binary.bin'],
+      ['business', 'bad-binary.bin'],
+    ] as const) {
+      const path = join(folder, 'harness', layer, file);
+      await writeFile(path, Buffer.concat([
+        Buffer.from('src/r'), Buffer.from([0]), Buffer.from('si/policy.ts\n'),
+      ]));
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, `${layer}/${file}`);
+      assert.match(blocked.output, new RegExp(`harness/${layer}/${file.replace('.', '\\.')}`), `${layer}/${file}`);
+      assert.match(blocked.output, /二进制载荷/, `${layer}/${file}`);
+      await rm(path, { force: true });
+    }
+    // 非法 UTF-8 字节序列同样不是可判定的文本，必须显式报违规而不是静默跳过。
+    const invalid = join(folder, 'harness', 'business', 'bad-utf8.txt');
+    await writeFile(invalid, Buffer.from([0xff, 0xfe, 0x73, 0x72, 0x63, 0x2f]));
+    const invalidResult = await runHarness(folder);
+    assert.notEqual(invalidResult.code, 0, invalidResult.output);
+    assert.match(invalidResult.output, /二进制载荷/);
+    await rm(invalid, { force: true });
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+  } finally {
+    await dispose(base);
+  }
+});
+
 test('guardrail rejects over-capacity or entity-bearing general memory entries', async () => {
   const { base, root: folder } = await copyRepository();
   try {

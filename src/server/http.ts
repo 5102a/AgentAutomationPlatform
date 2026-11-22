@@ -14,7 +14,8 @@ import type {
   ApprovalDecisionRequest, ApprovalView, AutoReleaseAuditList, AutoReleaseEvaluationView,
   AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView, DecisionInboxView,
   RerunOutcomeView, RerunPlanView,
-  RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStatus, TaskSummary,
+  RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStatus, TaskStep,
+  TaskSummary,
   TaskTreeNode, TaskTreeView, TraceTreeOptions, TraceTreeSnapshotView, UpsertAutoReleasePolicy,
   WriteSharedContextRequest,
 } from '@aap/sdk';
@@ -27,7 +28,7 @@ import {
   AUTO_POLICY_LOCK_KEY as AUTO_POLICY_LOCK_KEY_FROM_REPO,
   AutoPolicyError, isIrreversibleSideEffect, type AutoReleasePolicy, type PgAutoPolicy,
 } from '../postgres/auto-policy.ts';
-import type { PgTraceTree } from '../postgres/trace-tree.ts';
+import { MAX_TRACE_DEPTH, MAX_TRACE_NODES, type PgTraceTree } from '../postgres/trace-tree.ts';
 import type { Source } from '../mv/source.ts';
 import { artifactExtension, artifactFile, fileSha256 } from '../artifacts.ts';
 import { readRsi } from '../rsi/store.ts';
@@ -131,9 +132,11 @@ const autoPolicyAuditQuery = Type.Object({
   taskId: Type.Optional(safeText(200)),
   limit: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,3}$' })),
 }, { additionalProperties: false });
-// Trace 钻取的深度与节点上限与仓储层常量一致（MAX_DEPTH_LIMIT / MAX_NODE_LIMIT）。
-const TRACE_MAX_DEPTH_LIMIT = 64;
-const TRACE_MAX_NODE_LIMIT = 5000;
+// Trace 钻取的深度与节点上限直接取自仓储层常量（MAX_TRACE_DEPTH / MAX_TRACE_NODES），
+// 不在 HTTP 层另写一份数字。两处各写一份时，边界放行的入参会落到仓储层抛错，
+// 表现为中段 500 而不是入参错误 400（v12 Wave 2 P0-5）。
+const TRACE_MAX_DEPTH_LIMIT = MAX_TRACE_DEPTH;
+const TRACE_MAX_NODE_LIMIT = MAX_TRACE_NODES;
 const AUTO_POLICY_AUDIT_MAX_LIMIT = 1000;
 
 type TaskContextsQuery = Static<typeof taskContextsQuery>;
@@ -362,20 +365,49 @@ if (AUTO_POLICY_LOCK !== AUTO_POLICY_LOCK_FROM_REPO || AUTO_POLICY_LOCK_KEY !== 
  * 没有路由决策的任务（例如纯本地 JSONL 汇总）确实不产生路由成本，返回 0；
  * 有路由决策时则用真实预估值，这样策略里的 `maxCostMinor` 才是有效门禁，
  * 审计里的 `estimated_cost_minor` 也才有真实数字。
+ *
+ * 证据必须落在**同一个项目**里：`shared_contexts.project_id` 是唯一的项目边界，
+ * 而无约束的 `payload->>'rootTaskId'` 只是调用方自报的字段。缺了项目围栏，
+ * 别的项目写入方只要伪造 `rootTaskId` + `totalCostMinor: 0`，就能把目标任务的
+ * 预估成本压到 0，直接绕过 `maxCostMinor` 预算门禁（v12 Wave 2 P1-5）。
+ *
+ * 项目边界取「该任务自身作用域上下文行声明的项目集合」：`scope='task', scope_id=taskId`
+ * 的行由编排器以真实项目写入，跨项目的伪造写入方进不了这个集合。
+ *
+ * 集合内取**最大值**：伪造一条更便宜的同名路由记录无法把预估成本压到 0，只能把
+ * 它抬高——两个方向都朝 fail-closed 走（抬高的后果是退回人工审批，不是越权交付）。
  */
 async function estimateCostMinor(pool: Pool, taskId: string, version: number): Promise<number> {
-  const [task] = (await pool.query<{ payload: unknown }>(`
-    SELECT payload FROM shared_contexts
-    WHERE key = 'routing_decision' AND (
-      (scope = 'task' AND scope_id = $1::text) OR payload->>'rootTaskId' = $1
+  const { rows } = await pool.query<{ payload: unknown }>(`
+    WITH own_project AS (
+      SELECT DISTINCT project_id FROM shared_contexts
+      WHERE scope = 'task' AND scope_id = $1::text
     )
+    SELECT payload FROM shared_contexts
+    WHERE key = 'routing_decision'
+      AND project_id IN (SELECT project_id FROM own_project)
+      AND ((scope = 'task' AND scope_id = $1::text) OR payload->>'rootTaskId' = $1)
     ORDER BY CASE WHEN payload->>'taskVersion' = $2 THEN 0 ELSE 1 END,
       created_at DESC, version DESC, id ASC
-    LIMIT 1
-  `, [taskId, String(version)])).rows;
-  return costMinorOf(task?.payload);
+    LIMIT 50
+  `, [taskId, String(version)]);
+  return rows.reduce((max, row) => Math.max(max, costMinorOf(row.payload)), 0);
 }
 
+/**
+ * 是否有验收失败证据：任何当前版本的必需步骤未完成、或被标成 `failed`，
+ * 都说明这条任务没有干净地验收通过。
+ *
+ * `verificationPassed` 曾被硬编码为 `true`，于是策略里的 `requireCleanVerification`
+ * 成了死配置——步骤失败的任务照样能自动交付（v12 Wave 2 P1-2）。这里改为从真实
+ * 步骤回执推导：只认当前版本的步骤，`superseded` 是被重规划替换掉的旧尝试，
+ * 不参与判定；保留下来的就要求全部 `done` 且 `error` 为空。
+ */
+function stepsVerified(steps: readonly TaskStep[], version: number): boolean {
+  const current = steps.filter(step => step.version === version && step.status !== 'superseded');
+  if (current.length === 0) return false;
+  return current.every(step => step.status === 'done' && (step.error === null || step.error === ''));
+}
 
 async function buildTaskTreeNode(
   tasks: PgTasks,
@@ -1023,14 +1055,29 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       const hasExternalSideEffect = externalApproval !== undefined;
       // 真实预估成本：没有它，策略里的 maxCostMinor 就是死配置，审计里的成本也恒为 0。
       const estimatedCostMinor = await estimateCostMinor(tasks.pool, id, version);
+      // 验收是否干净同样来自真实回执：步骤未全部完成、或存在失败步骤时，策略的
+      // `requireCleanVerification` 必须能把它挡回人工审批。
+      const verificationPassed = stepsVerified(detail.steps, version);
 
-      // 入口级独立复核只作为最后一道防线：仓储层已覆盖不可逆红线、熔断与限次，
-      // 若两层结论不一致就是一种必须暴露的不一致，而不是“照旧交付”。
+      // 入口级独立复核只作为最后一道防线：仓储层已覆盖不可逆红线、熔断与限次。
+      // 命中时**不进入**自动放行事务，只做一次只读判定与审计留痕——accept 一旦提交
+      // 就是不可逆的对外交付，事后补一次 reject 既撤销不了已发生的交付，也无法保证
+      // 一定成功，那正是 v12 Wave 2 P1-1 指出的死分支。
       const entryBlocked = isIrreversibleSideEffect({
         workflow: taskWorkflow,
         ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
         actions: taskApprovals.map(item => item.kind),
       });
+      const evaluation = {
+        taskId: id,
+        taskVersion: version,
+        workflow: taskWorkflow,
+        verificationPassed,
+        // 入口级复核命中时以「自报不可逆」交给仓储：自报只能加严，绝不会放宽。
+        hasExternalSideEffect: hasExternalSideEffect || entryBlocked,
+        estimatedCostMinor,
+        ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
+      };
 
       // 「持锁 → 评估 → 落 decide」必须是**同一条连接、同一个事务**：
       //
@@ -1042,26 +1089,13 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       //
       // 因此锁、熔断复核、判定、审计与 accept 全部交给仓储的同一事务完成。熔断已在
       // 锁内提交时，判定必然是 blocked_frozen 且不会调用 accept。
-      const outcome = await policies.autoReleaseAtomically({
-        taskId: id,
-        taskVersion: version,
-        workflow: taskWorkflow,
-        verificationPassed: true,
-        hasExternalSideEffect,
-        estimatedCostMinor,
-        ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
-      }, db => tasks.decide(id, { version, sha256: receipt.sha256, decision: 'accept' }, db));
+      const outcome = entryBlocked
+        // 入口级复核命中：只评估（写审计），不提供 accept 回调，交付不可能发生。
+        ? { verdict: await policies.evaluateAutoRelease(evaluation), value: null }
+        : await policies.autoReleaseAtomically(evaluation,
+          db => tasks.decide(id, { version, sha256: receipt.sha256, decision: 'accept' }, db));
       const verdict = outcome.verdict;
 
-      // 入口级复核与仓储判定不一致时，事务已提交（判定与审计留痕），但 accept 必须
-      // 撤销：跑一次显式 rejected 决定，把任务恢复成人工审批该有的状态，绝不静默交付。
-      if (verdict.allowed && entryBlocked) {
-        await tasks.decide(id, { version, sha256: receipt.sha256, decision: 'reject' })
-          .catch(() => undefined);
-        return reply.code(409).send({
-          message: `自动放行判定与入口级不可逆复核不一致（工作流 ${taskWorkflow}），已按人工审批处理，请核对策略表。`,
-        });
-      }
       const finalStatus: TaskStatus = outcome.value ?? status;
       const allowed = verdict.allowed;
       const view: AutoReleaseEvaluationView = {

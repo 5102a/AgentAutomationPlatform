@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { localBackend, type JsonObject } from '@aap/core';
 import { ApiError, createClient } from '@aap/sdk';
@@ -15,8 +16,9 @@ import { PgLedger } from '../src/postgres/ledger.ts';
 import { migrate } from '../src/postgres/migrate.ts';
 import { PgRerun } from '../src/postgres/rerun.ts';
 import { PgTasks, type Workflow } from '../src/postgres/tasks.ts';
-import { PgTraceTree } from '../src/postgres/trace-tree.ts';
+import { PgTraceTree, MAX_TRACE_DEPTH, MAX_TRACE_NODES } from '../src/postgres/trace-tree.ts';
 import { createApi } from '../src/server/http.ts';
+import { buildProductionCodeEnv, buildReviewCodeEnv, resolveWindowsLauncher } from '../src/server/main.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -204,6 +206,119 @@ async function deliverTask(
   assert.equal(status.status, 'delivered');
   return detail.delivery.sha256;
 }
+
+test('v12e3 生产编码/评审子进程环境：数据库口令与平台密钥绝不进入子进程', () => {
+  // 构造一份「最坏情况」的父进程环境：只要有一条路径把 process.env 全量透传，
+  // 数据库口令或平台密钥就会落到一个能读文件、能跑命令的 agent 手里（P0-2）。
+  const base: NodeJS.ProcessEnv = {
+    PATH: 'C:\\Windows\\System32',
+    PATHEXT: '.COM;.EXE',
+    ComSpec: 'C:\\Windows\\System32\\cmd.exe',
+    SystemRoot: 'C:\\Windows',
+    WINDIR: 'C:\\Windows',
+    TEMP: 'C:\\Temp',
+    TMP: 'C:\\Temp',
+    USERPROFILE: 'C:\\Users\\tester',
+    HOME: 'C:\\Users\\tester',
+    LANG: 'en_US.UTF-8',
+    LC_ALL: 'en_US.UTF-8',
+    ANTHROPIC_API_KEY: 'sk-ant-test',
+    AAP_DATABASE_URL: 'postgres://user:secret@localhost/aap',
+    AAP_TEST_DATABASE_URL: 'postgres://user:secret@localhost/aap_test',
+    AAP_RSI_T3_EXE: 'C:\\t3\\t3.exe',
+    AAP_RSI_T3_CLI: 'C:\\t3\\cli.js',
+    AAP_RSI_T3_PROVIDER: 'openai-codex',
+    AAP_RSI_T3_HOME: 'C:\\t3\\home',
+    AAP_RSI_PYTHONW: 'C:\\Python312\\pythonw.exe',
+    AAP_CHROME: 'C:\\chrome\\chrome.exe',
+    DATABASE_URL: 'postgres://user:secret@localhost/other',
+    PGPASSWORD: 'hunter2',
+    PGHOST: 'db.internal',
+    PGPORT: '5432',
+    PGUSER: 'admin',
+    T3CODE_TOKEN: 't3-secret',
+    GIT_DIR: 'C:\\evil\\.git',
+    NODE_OPTIONS: '--require evil',
+  };
+  const env = buildProductionCodeEnv(base);
+  for (const forbidden of [
+    'AAP_DATABASE_URL', 'AAP_TEST_DATABASE_URL', 'DATABASE_URL', 'PGPASSWORD', 'PGHOST', 'PGPORT',
+    'PGUSER', 'T3CODE_TOKEN', 'GIT_DIR', 'NODE_OPTIONS', 'AAP_CHROME', 'AAP_RSI_PYTHONW',
+    'AAP_RSI_T3_EXE', 'AAP_RSI_T3_CLI',
+  ]) {
+    assert.equal(Object.hasOwn(env, forbidden), false, `${forbidden} 绝不能进入子进程环境`);
+  }
+  // 序列化后同样不得出现任何口令字面量：键名改个写法漏过去也不行。
+  const serialized = JSON.stringify(env);
+  for (const secret of ['secret', 'hunter2', 't3-secret', 'db.internal']) {
+    assert.equal(serialized.includes(secret), false, `${secret} 绝不能出现在子进程环境里`);
+  }
+  // 运行必需项要保留，否则 Windows 上子进程连系统目录都找不到。
+  assert.equal(env.PATH, 'C:\\Windows\\System32');
+  assert.equal(env.SystemRoot, 'C:\\Windows');
+  assert.equal(env.TEMP, 'C:\\Temp');
+  // 显式白名单的模型凭据透传；T3 客户端 home 来自平台配置，不是数据库口令。
+  assert.equal(env.ANTHROPIC_API_KEY, 'sk-ant-test');
+  assert.equal(env.T3CODE_HOME, 'C:\\t3\\home');
+  assert.equal(env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+  // 不做任何隐式回退：没有 PATH 的环境仍然返回一个（空的）显式对象，而不是父环境。
+  assert.deepEqual(buildProductionCodeEnv({}), {
+    ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1', GIT_TERMINAL_PROMPT: '0',
+  });
+  // 评审用的那一份再少三个 T3 客户端键：一次性 headless 调用不需要它们。
+  const reviewEnv = buildReviewCodeEnv(base);
+  assert.equal(Object.hasOwn(reviewEnv, 'T3CODE_HOME'), false);
+  assert.equal(Object.hasOwn(reviewEnv, 'ELECTRON_RUN_AS_NODE'), false);
+  assert.equal(Object.hasOwn(reviewEnv, 'T3CODE_DESKTOP_CLI_LAUNCHER'), false);
+  // 清洗本身不变：其余白名单项照旧，敏感键照旧缺席。
+  assert.equal(reviewEnv.PATH, 'C:\\Windows\\System32');
+  assert.equal(reviewEnv.ANTHROPIC_API_KEY, 'sk-ant-test');
+  assert.equal(JSON.stringify(reviewEnv).includes('secret'), false);
+});
+
+test('v12e3 windows.pyw 启动器解析不依赖 process.cwd()', async () => {
+  const repoRoot = fileURLToPath(new URL('../', import.meta.url));
+  // 源码运行：从 src/server/main.ts 向上应能找到仓根 scripts/windows.pyw。
+  const sourceRun = resolveWindowsLauncher(new URL('../src/server/main.ts', import.meta.url).href);
+  assert.equal(sourceRun, join(repoRoot, 'scripts', 'windows.pyw'));
+  // 编译后运行：dist/server/main.js 同样要能向上找到同一个文件。
+  const compiledRun = resolveWindowsLauncher(
+    new URL('../dist/server/main.js', import.meta.url).href,
+  );
+  assert.equal(compiledRun, sourceRun);
+  // cwd 与之无关：无论当前工作目录在哪里，解析结果都相同。
+  const cwd = process.cwd();
+  try {
+    process.chdir(tmpdir());
+    assert.equal(
+      resolveWindowsLauncher(new URL('../src/server/main.ts', import.meta.url).href),
+      sourceRun,
+    );
+  } finally {
+    process.chdir(cwd);
+  }
+  // 找不到时 fail-closed：不回退到相对路径。
+  assert.throws(
+    () => resolveWindowsLauncher(new URL('./no-such-module.js', `file:///${tmpdir().replaceAll('\\', '/')}/`).href),
+    /找不到本地启动器/,
+  );
+  // 查找在包根即停：一个带 package.json 的发布目录，即使外层还有一份启动器，
+  // 也不会越界借用——跨发行混用版本必须报错，而不是悄悄换成别的脚本。
+  const isolated = await mkdtemp(join(tmpdir(), 'aap-launcher-'));
+  try {
+    await mkdir(join(isolated, 'dist', 'server'), { recursive: true });
+    await writeFile(join(isolated, 'package.json'), '{"name":"x"}\n', 'utf8');
+    assert.throws(
+      () => resolveWindowsLauncher(
+        new URL(`./dist/server/main.js`, `file:///${isolated.replaceAll('\\', '/')}/`).href,
+      ),
+      /找不到本地启动器/,
+    );
+  } finally {
+    await rm(isolated, { recursive: true, force: true });
+  }
+});
 
 test('v12e2 全链路 Trace 钻取：多节点树、路由、审批、真实账本外部回执与成本汇总', { skip }, async () => {
   const f = await fixture();
@@ -449,11 +564,23 @@ test('v12e2 全链路 Trace 钻取：多节点树、路由、审批、真实账�
     assert.deepEqual(single.nodes.map(node => node.taskId), [root]);
     assert.equal(single.truncated, true, 'maxNodes 截断必须置 truncated');
     assert.deepEqual(single.gaps.map(gap => [gap.kind, gap.taskId]), [['nodes_truncated', root]]);
-    for (const query of ['?maxDepth=0', '?maxDepth=65', '?maxNodes=0', '?maxNodes=5001', '?maxDepth=abc']) {
+    // 深度/节点硬顶与仓储层是**同一个数字**（MAX_TRACE_DEPTH=16、MAX_TRACE_NODES=200）：
+    // 边界放行而仓储拒绝会变成中段 500。这里逐一钉住两侧的行为。
+    for (const query of [
+      '?maxDepth=0', '?maxDepth=17', '?maxDepth=64', '?maxDepth=65',
+      '?maxNodes=0', '?maxNodes=201', '?maxNodes=5000', '?maxNodes=5001', '?maxDepth=abc',
+    ]) {
       const reply = await f.app!.inject({
         method: 'GET', url: `/api/v1/tasks/${root}/trace-tree${query}`, headers: { host: '127.0.0.1:8788' },
       });
       assert.equal(reply.statusCode, 400, query);
+    }
+    // 边界内的合法值必须正常返回 200：上界不能因为统一常量而被错误收紧。
+    for (const query of ['?maxDepth=16', '?maxNodes=200']) {
+      const reply = await f.app!.inject({
+        method: 'GET', url: `/api/v1/tasks/${root}/trace-tree${query}`, headers: { host: '127.0.0.1:8788' },
+      });
+      assert.equal(reply.statusCode, 200, query);
     }
     await assert.rejects(
       client.getTraceTree(randomUUID()),
@@ -637,6 +764,40 @@ test('v12e2 分级自动放行：策略读写、连续达标后自动交付、�
     await client.upsertAutoPolicy(JSONL_WORKFLOW, {
       enabled: true, minConsecutivePasses: 1, maxCostMinor: 100, updatedBy: 'tester',
     });
+    // 跨项目伪造压低成本必须无效：`payload.rootTaskId` 是调用方自报字段，另一个项目
+    // 的写入方只要冒领根任务再声明 `totalCostMinor: 0`，就能把预算门禁变成死配置。
+    // 项目围栏取该任务自身作用域上下文声明过的项目集合，不属于其中的记录不参与。
+    await f.contexts.writeContext({
+      scope: 'task',
+      scopeId: randomUUID(),
+      projectId: 'proj-m3-attacker',
+      key: 'routing_decision',
+      authorTaskId: null,
+      visibility: 'project_shared',
+      payload: {
+        schema: 'lead-routing-decision-v1',
+        rootTaskId: routedId,
+        taskId: routedId,
+        taskVersion: 1,
+        totalCostMinor: 0,
+      },
+    });
+    // 同项目内的更便宜记录同样不能压低：成本证据取集合内最大值。
+    await f.contexts.writeContext({
+      scope: 'task',
+      scopeId: routedId,
+      projectId: 'proj-m3-budget',
+      key: 'routing_decision',
+      authorTaskId: routedId,
+      visibility: 'project_shared',
+      payload: {
+        schema: 'lead-routing-decision-v1',
+        rootTaskId: routedId,
+        taskId: routedId,
+        taskVersion: 1,
+        totalCostMinor: 0,
+      },
+    });
     const overBudget = await client.evaluateAutoRelease(routedId);
     assert.equal(overBudget.allowed, false);
     assert.equal(overBudget.decision, 'manual_required');
@@ -681,6 +842,63 @@ test('v12e2 分级自动放行：策略读写、连续达标后自动交付、�
       (error: unknown) => error instanceof ApiError && error.status === 409,
     );
     assert.equal((await client.getTask(brokenId)).task.status, 'review');
+  } finally {
+    await f.teardown();
+  }
+});
+
+test('v12e3 干净验收门禁真实生效：步骤回执有错误或失败步骤时保持人工审批', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const client = await f.start();
+    // `requireCleanVerification` 曾因 HTTP 层硬编码 verificationPassed: true 而成为
+    // 死配置。这里用真实步骤回执把它证伪：只要当前版本还有错误或失败步骤，就必须
+    // 退回人工审批，修好之后同一策略立刻能自动放行。
+    await client.upsertAutoPolicy(JSONL_WORKFLOW, {
+      enabled: true, minConsecutivePasses: 1, maxCostMinor: 10_000,
+      requireCleanVerification: true, updatedBy: 'tester',
+    });
+    // 连续达标计数只认工作流里其它任务的终态，先人工交付一条基线把计数拉满，
+    // 这样后面的判定结果只可能来自验收门禁本身。
+    await deliverTask(f, client, JSONL_WORKFLOW, '干净验收基线');
+
+    const dirtyId = randomUUID();
+    await client.createTask({ workflow: JSONL_WORKFLOW, title: '脏验收目标', input: { lines: ['{"v":1}'] } }, dirtyId);
+    await driveToReview(f, dirtyId);
+    // 当前版本里混入一条带错误的步骤回执：任务状态仍是 review，但验收并不干净。
+    await f.pool.query(
+      "UPDATE steps SET error = '上游回执缺字段' WHERE task_id = $1 AND version = 1 AND key = 'parse'",
+      [dirtyId],
+    );
+    const dirty = await client.evaluateAutoRelease(dirtyId);
+    assert.equal(dirty.allowed, false, dirty.reason);
+    assert.equal(dirty.decision, 'manual_required');
+    assert.match(dirty.reason, /干净验收/);
+    assert.equal((await client.getTask(dirtyId)).task.status, 'review', '验收不干净时不得自动交付');
+
+    // 失败步骤同样不算干净；同时确认交付步骤本身仍是 done，产物证据没被破坏。
+    await f.pool.query(
+      "UPDATE steps SET error = NULL, status = 'failed' WHERE task_id = $1 AND version = 1 AND key = 'summarize'",
+      [dirtyId],
+    );
+    const failedStep = await client.evaluateAutoRelease(dirtyId);
+    assert.equal(failedStep.allowed, false, failedStep.reason);
+    assert.match(failedStep.reason, /干净验收/);
+    assert.equal((await client.getTask(dirtyId)).task.status, 'review');
+
+    // 恢复成全部 done 且无错误后，同一策略立即自动放行：门禁是真的读回执，不是常量。
+    await f.pool.query(
+      "UPDATE steps SET status = 'done', error = NULL WHERE task_id = $1 AND version = 1",
+      [dirtyId],
+    );
+    const clean = await client.evaluateAutoRelease(dirtyId);
+    assert.equal(clean.allowed, true, clean.reason);
+    assert.equal(clean.status, 'delivered');
+
+    // 策略要求干净验收但任务本身被重规划过时，旧版本的失败步骤不构成本版本证据：
+    // 只认当前版本，`superseded` 也不参与判定。
+    const latest = await client.getTask(dirtyId);
+    assert.equal(latest.task.version, 1);
   } finally {
     await f.teardown();
   }
