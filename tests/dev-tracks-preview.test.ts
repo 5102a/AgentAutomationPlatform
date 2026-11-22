@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -144,11 +144,17 @@ test('migration 015 creates both tables with indexes, applies idempotently and k
 }, async () => {
   const fixture = await openFixture('mig');
   try {
+    // 期望版本号取自 migrations/ 目录本身，而不是写死份数：迁移只追加，
+    // 后续每加一份（例如 016）都会自动对齐，不会逼着每个用例手工改数字。
+    const expectedVersions = Array.from(
+      { length: await migrationFileCount() },
+      (_unused, index) => index + 1,
+    );
     // 幂等：同一份迁移再跑一次不改任何东西，也不重复登记。
     await migrate(fixture.pool);
     const versions = await fixture.pool.query<{ version: number }>(
       'SELECT version FROM schema_migrations ORDER BY version');
-    assert.deepEqual(versions.rows.map(row => row.version), Array.from({ length: 15 }, (_, i) => i + 1));
+    assert.deepEqual(versions.rows.map(row => row.version), expectedVersions);
 
     const tables = await fixture.pool.query<{ table_name: string }>(`
       SELECT table_name FROM information_schema.tables
@@ -168,6 +174,9 @@ test('migration 015 creates both tables with indexes, applies idempotently and k
       'idx_dev_tracks_idempotency', 'idx_dev_tracks_status_updated', 'idx_dev_tracks_base',
       'idx_integration_batches_idempotency',
       'idx_integration_batches_status_updated', 'idx_integration_batches_base',
+      // 016 新增的默认排序索引：默认 `ORDER BY updated_at DESC, created_at DESC`
+      // 靠它们走有序扫描，不再全表 Seq Scan + Sort。
+      'idx_dev_tracks_updated_created', 'idx_integration_batches_updated_created',
     ]) {
       assert.ok(names.includes(expected), `缺少索引 ${expected}；实际 ${names.join(', ')}`);
     }
@@ -189,10 +198,10 @@ test('migration 015 creates both tables with indexes, applies idempotently and k
     `);
     assert.equal(triggers.rows[0].count, 0);
 
-    // 零停机静态门禁：15 份迁移、0 违规（与 `node scripts/check-migration-safety.mjs` 同一实现）。
+    // 零停机静态门禁：全量迁移、0 违规（与 `node scripts/check-migration-safety.mjs` 同一实现）。
     const safety = await runMigrationSafety(root);
     assert.equal(safety.code, 0, safety.output);
-    assert.match(safety.output, /15 份迁移/);
+    assert.match(safety.output, new RegExp(`${expectedVersions.length} 份迁移`));
     assert.match(safety.output, /零违规|零删除表/);
 
     // 反例：往 015 里塞破坏性 DDL 必须被同一门禁拦下。
@@ -215,6 +224,93 @@ test('migration 015 creates both tables with indexes, applies idempotently and k
   }
 });
 
+// ---------------------------------------------------------------- 迁移 016
+// 全景架构优化 Wave 2B：为默认列表排序补 `(updated_at DESC, created_at DESC)` 复合索引，
+// 修复 Review 1 F-04 的性能悬崖（无筛选列表此前只能 Seq Scan + Sort）。
+
+test('migration 016 adds the default-sort composite indexes, is idempotent and keeps 015 indexes intact', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const fixture = await openFixture('idx');
+  try {
+    // 迁移已由 openFixture 应用到最新；再跑一次证明重试/重跑无摘要冲突、无副作用。
+    await migrate(fixture.pool);
+
+    // 1. schema_migrations 已登记 016，且旧版 015 登记仍在（只追加，不覆盖）。
+    const registered = await fixture.pool.query<{ version: number; sha256: string }>(
+      'SELECT version, sha256 FROM schema_migrations WHERE version = ANY($1) ORDER BY version',
+      [[15, 16]],
+    );
+    assert.deepEqual(registered.rows.map(row => row.version), [15, 16],
+      '015 与 016 都必须登记，且 016 不得覆盖 015');
+    for (const row of registered.rows) assert.match(row.sha256, /^[0-9a-f]{64}$/);
+
+    // 016 登记的摘要必须等于文件按 LF 归一后的 SHA-256（与 migrate.ts 同一口径）。
+    const sql016 = await readFile(join(root, 'migrations', '016_dev_tracks_sort_indexes.sql'), 'utf8');
+    const digest016 = createHash('sha256').update(sql016.replaceAll('\r\n', '\n')).digest('hex');
+    assert.equal(registered.rows.find(row => row.version === 16)?.sha256, digest016,
+      '016 的 schema_migrations 摘要必须等于文件摘要');
+
+    // 2. 两条新索引确实建在两表上，且排序列精确为 updated_at DESC, created_at DESC。
+    const indexes = await fixture.pool.query<{ tablename: string; indexname: string; indexdef: string }>(`
+      SELECT tablename, indexname, indexdef FROM pg_indexes
+      WHERE schemaname = current_schema()
+        AND indexname IN ('idx_dev_tracks_updated_created', 'idx_integration_batches_updated_created')
+      ORDER BY indexname
+    `);
+    assert.deepEqual(indexes.rows.map(row => row.indexname), [
+      'idx_dev_tracks_updated_created', 'idx_integration_batches_updated_created',
+    ]);
+    assert.deepEqual(indexes.rows.map(row => row.tablename), ['dev_tracks', 'integration_batches']);
+    for (const row of indexes.rows) {
+      // 归一空白后核对列与排序方向，避免「建了索引但排序方向反了」这种假通过。
+      const normalized = row.indexdef.replace(/\s+/g, ' ').toLowerCase();
+      assert.match(normalized, /\(updated_at desc, created_at desc\)/,
+        `${row.indexname} 的排序列不符：${row.indexdef}`);
+    }
+
+    // 3. 015 的既有索引原样保留：新索引是**新增**，不是替代（回滚兼容硬要求）。
+    const kept = await fixture.pool.query<{ indexname: string }>(`
+      SELECT indexname FROM pg_indexes
+      WHERE schemaname = current_schema()
+        AND indexname IN ('idx_dev_tracks_status_updated', 'idx_integration_batches_status_updated',
+                          'idx_dev_tracks_base', 'idx_integration_batches_base')
+      ORDER BY indexname
+    `);
+    assert.deepEqual(kept.rows.map(row => row.indexname), [
+      'idx_dev_tracks_base', 'idx_dev_tracks_status_updated',
+      'idx_integration_batches_base', 'idx_integration_batches_status_updated',
+    ], '016 不得删除或替换 015 的任何索引');
+
+    // 4. 计划层证据：默认排序（无 WHERE）能用这条索引满足。
+    //    断言的是「规划器存在一条走该索引的有序扫描路径」，不是「生产小表一定选它」
+    //    （小表按成本可能仍偏好 Seq Scan，那是成本判断，不是索引缺失）。为排除成本
+    //    干扰临时关掉 seqscan，因此必须固定在**同一个连接**上，`SET LOCAL` 在池上
+    //    不会生效（每个 pool.query 可能换连接，且不在事务里时就是空操作）。
+    const client = await fixture.pool.connect();
+    try {
+      await client.query('SET enable_seqscan = off');
+      for (const [table, index] of [
+        ['dev_tracks', 'idx_dev_tracks_updated_created'],
+        ['integration_batches', 'idx_integration_batches_updated_created'],
+      ] as const) {
+        const plan = await client.query<{ 'QUERY PLAN': string }>(
+          `EXPLAIN (COSTS OFF) SELECT id FROM ${table} ORDER BY updated_at DESC, created_at DESC LIMIT 10`,
+        );
+        const text = plan.rows.map(row => row['QUERY PLAN']).join('\n');
+        assert.match(text, new RegExp(index), `${table} 的默认排序未使用 ${index}：\n${text}`);
+        // 反向证据：排序必须由索引满足，而不是「扫索引后再 Sort」。
+        assert.doesNotMatch(text, /Sort\b/, `${table} 仍需要显式 Sort，说明索引未覆盖排序：\n${text}`);
+      }
+    } finally {
+      await client.query('SET enable_seqscan = on').catch(() => undefined);
+      client.release();
+    }
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
 function runMigrationSafety(target: string): Promise<{ code: number; output: string }> {
   return new Promise(done => {
     execFile(executable, [join(root, 'scripts', 'check-migration-safety.mjs'), '--root', target],
@@ -224,6 +320,12 @@ function runMigrationSafety(target: string): Promise<{ code: number; output: str
         done({ code: typeof error.code === 'number' ? error.code : 1, output: `${output}${error.message}` });
       });
   });
+}
+
+/** 仓库迁移份数：直接从 `migrations/` 读，避免把「当前 15 份」写死到断言里。 */
+async function migrationFileCount(): Promise<number> {
+  const entries = await readdir(join(root, 'migrations'), { withFileTypes: true });
+  return entries.filter(entry => entry.isFile() && entry.name.endsWith('.sql')).length;
 }
 
 // ---------------------------------------------------------------- PgDevTracks
