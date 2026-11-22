@@ -6,7 +6,6 @@ import {
   Download,
   Factory,
   Inbox as InboxIcon,
-  Network,
   Radio,
   Send,
 } from 'lucide-react';
@@ -49,6 +48,7 @@ import { WorkersView } from './views/workers-view.tsx';import { PluginsView } fr
 import { DevTracksView } from './views/dev-tracks-view.tsx';
 import { InboxView } from './views/inbox-view.tsx';
 import { RsiView } from './views/rsi-view.tsx';
+import { TopologyView } from './views/topology-view.tsx';
 import { SoonView } from './views/soon-view.tsx';
 import { PersonaProvider, usePersonaSources } from './components/persona/persona-provider.tsx';
 import { PersonaDrawer } from './components/persona/persona-drawer.tsx';
@@ -951,20 +951,9 @@ function App() {
           />
         );
       case 'topology':
-        return (
-          <SoonView
-            view="topology"
-            icon={Network}
-            phase="Phase 3"
-            headline="任务与依赖拓扑图"
-            body="把任务树、上游依赖与共享上下文画成有向图：节点按状态着色，边按依赖类型区分，点击节点直接跳到任务详情。"
-            levels={[
-              { title: '任务节点', text: '按状态与深度分层的确定位置' },
-              { title: '依赖边', text: '上游依赖与委派关系分别标识' },
-              { title: '上下文', text: '共享上下文的读写方在边上标注' },
-            ]}
-          />
-        );
+        // 静态接入：`TopologyView` 只是轻壳（file 内 `lazy()` 掉引擎层），
+        // 所以首屏只多一个几千字节的壳，`@xyflow/react` + dagre 仍按需加载。
+        return <TopologyView />;
       default:
         return (
           <Workbench full onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} dispatchFocusToken={dispatchFocusToken} />
