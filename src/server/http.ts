@@ -335,14 +335,6 @@ function autoPolicyStatusOf(message: string): 400 | 409 {
 const AUTO_POLICY_LOCK = 92614012;
 const AUTO_POLICY_LOCK_KEY = 1;
 
-// 严格的成本证据解析：只认非负安全整数。结构不符或脏数据返回 0，
-// 绝不把原始 payload 当成预算数字。
-function costMinorOf(payload: unknown): number {
-  if (!isPlainObject(payload)) return 0;
-  const raw = payload.totalCostMinor;
-  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 && raw <= 2147483647 ? raw : 0;
-}
-
 /**
  * 锁键一致性守卫：HTTP 层不再自己持锁，但仍必须证明它与仓储层的锁键完全一致。
  *
@@ -374,24 +366,33 @@ if (AUTO_POLICY_LOCK !== AUTO_POLICY_LOCK_FROM_REPO || AUTO_POLICY_LOCK_KEY !== 
  * 项目边界取「该任务自身作用域上下文行声明的项目集合」：`scope='task', scope_id=taskId`
  * 的行由编排器以真实项目写入，跨项目的伪造写入方进不了这个集合。
  *
- * 集合内取**最大值**：伪造一条更便宜的同名路由记录无法把预估成本压到 0，只能把
- * 它抬高——两个方向都朝 fail-closed 走（抬高的后果是退回人工审批，不是越权交付）。
+ * 聚合必须在 **SQL 里一次算完**，不能先取一窗再在内存里求最大值：`LIMIT` 窗口
+ * 可以被刷掉——写入方灌入足够多更新的低成本记录后，真实的高成本记录被挤出窗口，
+ * 「窗口内最大值」就成了 0，门禁照样失效。这里用 `MAX ... FILTER` 对全部命中行
+ * 聚合，没有窗口可刷。
+ *
+ * 优先取当前版本的证据；没有当前版本记录时退回全版本最大值。两种情况下成本只
+ * 朝「更高」走：伪造记录只能让任务退回人工，不可能让它越权自动交付。
  */
 async function estimateCostMinor(pool: Pool, taskId: string, version: number): Promise<number> {
-  const { rows } = await pool.query<{ payload: unknown }>(`
+  const [row] = (await pool.query<{ cost: string | null }>(`
     WITH own_project AS (
       SELECT DISTINCT project_id FROM shared_contexts
       WHERE scope = 'task' AND scope_id = $1::text
+    ), hits AS (
+      SELECT (payload->>'totalCostMinor')::bigint AS cost,
+        (payload->>'taskVersion') = $2 AS current
+      FROM shared_contexts
+      WHERE key = 'routing_decision'
+        AND project_id IN (SELECT project_id FROM own_project)
+        AND ((scope = 'task' AND scope_id = $1::text) OR payload->>'rootTaskId' = $1)
+        -- 只接受与 costMinorOf 同口径的值：非负十进制整数且不超过 int 上限。
+        AND payload->>'totalCostMinor' ~ '^[0-9]{1,10}$'
+        AND (payload->>'totalCostMinor')::bigint <= 2147483647
     )
-    SELECT payload FROM shared_contexts
-    WHERE key = 'routing_decision'
-      AND project_id IN (SELECT project_id FROM own_project)
-      AND ((scope = 'task' AND scope_id = $1::text) OR payload->>'rootTaskId' = $1)
-    ORDER BY CASE WHEN payload->>'taskVersion' = $2 THEN 0 ELSE 1 END,
-      created_at DESC, version DESC, id ASC
-    LIMIT 50
-  `, [taskId, String(version)]);
-  return rows.reduce((max, row) => Math.max(max, costMinorOf(row.payload)), 0);
+    SELECT COALESCE(MAX(cost) FILTER (WHERE current), MAX(cost), 0) AS cost FROM hits
+  `, [taskId, String(version)])).rows;
+  return row?.cost === undefined || row.cost === null ? 0 : Number(row.cost);
 }
 
 /**

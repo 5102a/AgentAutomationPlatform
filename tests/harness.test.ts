@@ -229,6 +229,61 @@ test('guardrail rejects binary payloads that hide forbidden prefixes from text m
   }
 });
 
+test('guardrail accepts legitimate text that merely contains replacement characters', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    // U+FFFD 写在文件里是合法 UTF-8。按「解码结果含替换字符 ⇒ 字节非法」反推会把
+    // 描述替换字符的文档和编码夹具挡在 CI 外——判据必须是字节本身。
+    for (const [layer, file] of [
+      ['general', 'legit-replacement.txt'],
+      ['business', 'legit-replacement.txt'],
+    ] as const) {
+      const path = join(folder, 'harness', layer, file);
+      await writeFile(path, '替换字符渲染示例：�\n', 'utf8');
+      const result = await runHarness(folder);
+      assert.equal(result.code, 0, `${layer}/${file}: ${result.output}`);
+      await rm(path, { force: true });
+    }
+    // 中文正文、emoji 等正常多字节文本同样不应被当成二进制。
+    const prose = join(folder, 'harness', 'business', 'legit-utf8.md');
+    await writeFile(prose, '# 业务说明\n\n目标与验收标准：全部通过 ✅\n', 'utf8');
+    const proseResult = await runHarness(folder);
+    assert.equal(proseResult.code, 0, proseResult.output);
+    await rm(prose, { force: true });
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects zero-width characters used to split forbidden prefixes', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    // 零宽字符插在前缀中间，原文 includes 匹配不到，但语义上是同一个路径。
+    for (const [layer, file, content, message] of [
+      ['general', 'zw.txt', 'apps/​uig/src\n', /通用层不得实体化/],
+      ['business', 'zw.txt', 'src​/rsi/policy.ts\n', /业务层不得引用平台源码/],
+      ['business', 'zw-bom.txt', '﻿packages/core/src\n', /业务层不得引用平台源码/],
+      ['general', 'zw-soft-hyphen.txt', 'ap­ps/uig/src\n', /通用层不得实体化/],
+    ] as const) {
+      const path = join(folder, 'harness', layer, file);
+      await writeFile(path, content, 'utf8');
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, `${layer}/${file}`);
+      assert.match(blocked.output, new RegExp(`harness/${layer}/${file.replace('.', '\\.')}`), `${layer}/${file}`);
+      assert.match(blocked.output, message, `${layer}/${file}`);
+      await rm(path, { force: true });
+    }
+    const clean = await runHarness(folder);
+    assert.equal(clean.code, 0, clean.output);
+  } finally {
+    await dispose(base);
+  }
+});
+
 test('guardrail rejects over-capacity or entity-bearing general memory entries', async () => {
   const { base, root: folder } = await copyRepository();
   try {

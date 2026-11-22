@@ -43,8 +43,27 @@ const exec = promisify(execFile);
  * 查找在**包根**（含 `package.json` 的目录）即停：没有这条边界，发行目录里的
  * `dist/server/main.js` 会一路爬到外层仓库根，悄悄借用另一份启动器，跨发行混用
  * 版本还没有任何提示。
+ *
+ * 发行包按 `scripts/aap-release.mjs` 的 `SOURCES` 只带 `dist` / `packages` /
+ * `migrations` / `package.json`，**不含 `scripts/`**，所以发行目录里这条查找必然
+ * 落空。为此提供 `AAP_CODE_LAUNCHER` 显式覆盖（必须绝对路径且真实存在）：发行
+ * 部署要么在打包时补上该文件，要么指向宿主机上已验证的那一份。两条路都要求
+ * 显式配置，绝不靠 cwd 猜测。
  */
-export function resolveWindowsLauncher(moduleUrl: string): string {
+export function resolveWindowsLauncher(
+  moduleUrl: string,
+  base: NodeJS.ProcessEnv = process.env,
+): string {
+  const override = (base.AAP_CODE_LAUNCHER ?? '').trim();
+  if (override !== '') {
+    if (!isAbsolute(override)) {
+      throw new Error('AAP_CODE_LAUNCHER 必须是 scripts/windows.pyw 的绝对路径。');
+    }
+    if (!existsSync(override)) {
+      throw new Error(`AAP_CODE_LAUNCHER 指向的本地启动器不存在：${override}`);
+    }
+    return override;
+  }
   const candidates: string[] = [];
   let directory = dirname(fileURLToPath(moduleUrl));
   for (let depth = 0; depth < 8; depth += 1) {
@@ -56,7 +75,10 @@ export function resolveWindowsLauncher(moduleUrl: string): string {
   }
   const found = candidates.find(candidate => existsSync(candidate));
   if (!found) {
-    throw new Error(`找不到本地启动器 scripts/windows.pyw（自 ${dirname(fileURLToPath(moduleUrl))} 向上查找到包根 ${candidates.length} 层）。`);
+    throw new Error(
+      `找不到本地启动器 scripts/windows.pyw（自 ${dirname(fileURLToPath(moduleUrl))} 向上查找到包根 `
+      + `${candidates.length} 层）。发行包默认不含 scripts/，请用 AAP_CODE_LAUNCHER 指定绝对路径。`,
+    );
   }
   return found;
 }
@@ -107,7 +129,11 @@ export function buildReviewCodeEnv(base: NodeJS.ProcessEnv = process.env): Recor
 // 子进程环境一律由调用方显式给出（`buildProductionCodeEnv` 的产物），绝不隐式继承
 // `process.env`：编码与评审是能读文件、能跑命令的 agent，数据库口令与平台密钥
 // 不能出现在它的环境里。
-function argvRunner(pythonw: string | undefined, env: Readonly<Record<string, string>>) {
+function argvRunner(
+  pythonw: string | undefined,
+  env: Readonly<Record<string, string>>,
+  launcher?: string,
+) {
   return async (
     argv: readonly string[],
     options: { cwd: string; timeout?: number; signal?: AbortSignal },
@@ -122,9 +148,10 @@ function argvRunner(pythonw: string | undefined, env: Readonly<Record<string, st
     try {
       if (process.platform === 'win32') {
         if (!pythonw || !isAbsolute(pythonw)) throw new Error('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe 路径。');
-        const launcher = resolveWindowsLauncher(import.meta.url);
+        // 启动器在 createCodeExecutors 里解析一次（可能失败），这里只沿用结果。
+        const resolved = launcher ?? resolveWindowsLauncher(import.meta.url);
         const { stdout } = await exec(pythonw, [
-          launcher, 'exec-argv', String(timeout / 1000), options.cwd, program, ...args,
+          resolved, 'exec-argv', String(timeout / 1000), options.cwd, program, ...args,
         ], { ...post, timeout: timeout + 15_000, ...(options.signal ? { signal: options.signal } : {}) });
         return stdout.trim();
       }
@@ -251,8 +278,11 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
   // 都来自同一套清洗规则，任何一条路径都不会拿到 `process.env` 的全量拷贝。
   // 评审再进一步去掉 T3 客户端配置：它是一次性 headless 调用，不需要那些键。
   const childEnv = buildProductionCodeEnv(env);
-  const run = argvRunner(env.AAP_RSI_PYTHONW, childEnv);
-  const reviewRun = argvRunner(env.AAP_RSI_PYTHONW, buildReviewCodeEnv(env));
+  // 启动器在启动期就解析一次：缺它要在 `createCodeExecutors` 抛错，而不是等第一个
+  // 编码任务被领取后才在子进程启动处失败。
+  const launcher = process.platform === 'win32' ? resolveWindowsLauncher(import.meta.url, env) : undefined;
+  const run = argvRunner(env.AAP_RSI_PYTHONW, childEnv, launcher);
+  const reviewRun = argvRunner(env.AAP_RSI_PYTHONW, buildReviewCodeEnv(env), launcher);
   const harnessBinary = resolveHarnessBinary(env);
   const spec: HarnessSpec = { harness: DEFAULT_CODE_HARNESS, model: DEEPSEEK_MODEL, effort: DEFAULT_CODE_EFFORT };
   assertHarness(spec);

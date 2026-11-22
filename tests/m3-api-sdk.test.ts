@@ -313,11 +313,20 @@ test('v12e3 windows.pyw 启动器解析不依赖 process.cwd()', async () => {
   try {
     await mkdir(join(isolated, 'dist', 'server'), { recursive: true });
     await writeFile(join(isolated, 'package.json'), '{"name":"x"}\n', 'utf8');
+    const published = new URL(`./dist/server/main.js`, `file:///${isolated.replaceAll('\\', '/')}/`).href;
+    assert.throws(() => resolveWindowsLauncher(published), /找不到本地启动器/);
+    // 发行包按 aap-release 的 SOURCES 不含 scripts/，所以必须能显式指定启动器；
+    // 否则发行部署开启编码工作流后第一次编码就会失败（本次修复引入的回归）。
+    const launcher = join(repoRoot, 'scripts', 'windows.pyw');
+    assert.equal(resolveWindowsLauncher(published, { AAP_CODE_LAUNCHER: launcher }), launcher);
+    // 覆盖必须是绝对路径且真实存在，否则 fail-closed。
     assert.throws(
-      () => resolveWindowsLauncher(
-        new URL(`./dist/server/main.js`, `file:///${isolated.replaceAll('\\', '/')}/`).href,
-      ),
-      /找不到本地启动器/,
+      () => resolveWindowsLauncher(published, { AAP_CODE_LAUNCHER: 'scripts/windows.pyw' }),
+      /AAP_CODE_LAUNCHER 必须是/,
+    );
+    assert.throws(
+      () => resolveWindowsLauncher(published, { AAP_CODE_LAUNCHER: join(isolated, 'nope.pyw') }),
+      /不存在/,
     );
   } finally {
     await rm(isolated, { recursive: true, force: true });
@@ -894,7 +903,7 @@ test('v12e2 分级自动放行：策略读写、连续达标后自动交付、�
         totalCostMinor: 0,
       },
     });
-    // 同项目内的更便宜记录同样不能压低：成本证据取集合内最大值。
+    // 同项目内的更便宜记录同样不能压低：成本证据对全部命中行取最大值。
     await f.contexts.writeContext({
       scope: 'task',
       scopeId: routedId,
@@ -910,6 +919,25 @@ test('v12e2 分级自动放行：策略读写、连续达标后自动交付、�
         totalCostMinor: 0,
       },
     });
+    // 限窗擦除：灌入足够多更新的低成本记录，把真实的高成本记录挤出任何固定窗口。
+    // 「先取最新 N 条再求最大值」在这里会得到 0；只有对全部命中行做 SQL 聚合才守得住。
+    for (let index = 0; index < 60; index += 1) {
+      await f.contexts.writeContext({
+        scope: 'task',
+        scopeId: routedId,
+        projectId: 'proj-m3-budget',
+        key: 'routing_decision',
+        authorTaskId: routedId,
+        visibility: 'project_shared',
+        payload: {
+          schema: 'lead-routing-decision-v1',
+          rootTaskId: routedId,
+          taskId: routedId,
+          taskVersion: 1,
+          totalCostMinor: 0,
+        },
+      });
+    }
     const overBudget = await client.evaluateAutoRelease(routedId);
     assert.equal(overBudget.allowed, false);
     assert.equal(overBudget.decision, 'manual_required');
@@ -977,11 +1005,15 @@ test('v12e3 干净验收门禁真实生效：步骤回执有错误或失败步�
     const dirtyId = randomUUID();
     await client.createTask({ workflow: JSONL_WORKFLOW, title: '脏验收目标', input: { lines: ['{"v":1}'] } }, dirtyId);
     await driveToReview(f, dirtyId);
+    // 版本从真实快照读，不硬编码：写死 `version = 1` 在「任务被重规划过」时 UPDATE
+    // 影响 0 行，断言会退化成「恰好策略本来就 manual」，证伪不了门禁。
+    const dirtyVersion = (await client.getTask(dirtyId)).task.version;
     // 当前版本里混入一条带错误的步骤回执：任务状态仍是 review，但验收并不干净。
-    await f.pool.query(
-      "UPDATE steps SET error = '上游回执缺字段' WHERE task_id = $1 AND version = 1 AND key = 'parse'",
-      [dirtyId],
+    const errored = await f.pool.query(
+      "UPDATE steps SET error = '上游回执缺字段' WHERE task_id = $1 AND version = $2 AND key = 'parse'",
+      [dirtyId, dirtyVersion],
     );
+    assert.equal(errored.rowCount, 1, '必须真的改写当前版本步骤，否则后面的断言没有意义');
     const dirty = await client.evaluateAutoRelease(dirtyId);
     assert.equal(dirty.allowed, false, dirty.reason);
     assert.equal(dirty.decision, 'manual_required');
@@ -989,10 +1021,11 @@ test('v12e3 干净验收门禁真实生效：步骤回执有错误或失败步�
     assert.equal((await client.getTask(dirtyId)).task.status, 'review', '验收不干净时不得自动交付');
 
     // 失败步骤同样不算干净；同时确认交付步骤本身仍是 done，产物证据没被破坏。
-    await f.pool.query(
-      "UPDATE steps SET error = NULL, status = 'failed' WHERE task_id = $1 AND version = 1 AND key = 'summarize'",
-      [dirtyId],
+    const failedUpdate = await f.pool.query(
+      "UPDATE steps SET error = NULL, status = 'failed' WHERE task_id = $1 AND version = $2 AND key = 'summarize'",
+      [dirtyId, dirtyVersion],
     );
+    assert.equal(failedUpdate.rowCount, 1);
     const failedStep = await client.evaluateAutoRelease(dirtyId);
     assert.equal(failedStep.allowed, false, failedStep.reason);
     assert.match(failedStep.reason, /干净验收/);
@@ -1000,17 +1033,46 @@ test('v12e3 干净验收门禁真实生效：步骤回执有错误或失败步�
 
     // 恢复成全部 done 且无错误后，同一策略立即自动放行：门禁是真的读回执，不是常量。
     await f.pool.query(
-      "UPDATE steps SET status = 'done', error = NULL WHERE task_id = $1 AND version = 1",
-      [dirtyId],
+      "UPDATE steps SET status = 'done', error = NULL WHERE task_id = $1 AND version = $2",
+      [dirtyId, dirtyVersion],
     );
     const clean = await client.evaluateAutoRelease(dirtyId);
     assert.equal(clean.allowed, true, clean.reason);
     assert.equal(clean.status, 'delivered');
 
-    // 策略要求干净验收但任务本身被重规划过时，旧版本的失败步骤不构成本版本证据：
-    // 只认当前版本，`superseded` 也不参与判定。
-    const latest = await client.getTask(dirtyId);
-    assert.equal(latest.task.version, 1);
+    // 旧版本的失败与 superseded 步骤不构成本版本证据：只认当前版本，`superseded`
+    // 也不参与判定。走真实重规划路径造出 v2，让 v1 留下失败/被替换的步骤，
+    // 确认门禁只看 v2 的回执。
+    const replanId = randomUUID();
+    await client.createTask({ workflow: JSONL_WORKFLOW, title: '重规划目标', input: { lines: ['{"r":1}'] } }, replanId);
+    await driveToReview(f, replanId);
+    const oldVersion = (await client.getTask(replanId)).task.version;
+    await f.pool.query(
+      "UPDATE steps SET status = 'failed', error = '旧版本的失败' WHERE task_id = $1 AND version = $2 AND key = 'parse'",
+      [replanId, oldVersion],
+    );
+    // running 的步骤在重规划时会被置为 superseded，正好覆盖第二条过滤条件。
+    await f.pool.query(
+      "UPDATE steps SET status = 'running' WHERE task_id = $1 AND version = $2 AND key = 'summarize'",
+      [replanId, oldVersion],
+    );
+    const replannedVersion = (await client.replanTask(replanId, {
+      version: oldVersion, input: { lines: ['{"r":1}'] },
+    })).version;
+    assert.equal(replannedVersion, oldVersion + 1, '重规划必须产生新版本');
+    // 驱动新版本跑到 review：此时 v1 仍有 failed / superseded 步骤。
+    await driveToReview(f, replanId);
+    const v1 = (await f.pool.query<{ status: string }>(
+      'SELECT status FROM steps WHERE task_id = $1 AND version = $2 AND key = $3', [replanId, oldVersion, 'parse'],
+    )).rows;
+    assert.equal(v1[0]?.status, 'failed', 'v1 的失败步骤必须仍在，否则这条断言无法证伪版本过滤');
+    const v1Superseded = (await f.pool.query<{ status: string }>(
+      'SELECT status FROM steps WHERE task_id = $1 AND version = $2 AND key = $3', [replanId, oldVersion, 'summarize'],
+    )).rows;
+    assert.equal(v1Superseded[0]?.status, 'superseded');
+    const survived = await client.evaluateAutoRelease(replanId);
+    assert.equal(survived.allowed, true, `旧版本失败步骤不应挡住新版本放行：${survived.reason}`);
+    assert.doesNotMatch(survived.reason, /干净验收/);
   } finally {
     await f.teardown();
   }

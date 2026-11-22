@@ -59,26 +59,38 @@ function shownPath(root, path) {
   return relative(root, path).split(sep).join('/');
 }
 
-// 路径守卫只看文本内容，因此匹配前先把规避写法归一：
+// 路径守卫只看文本内容，因此匹配前先构造一个「等价写法视图」：
 // - 反斜杠按分隔符处理，Windows 写法 `src\rsi\policy.ts`、`apps\uig\src` 不得被放过；
 // - NFKC 把全角/兼容字符折回 ASCII，`ｓｒｃ／ｒｓｉ` 这类写法同样命中；
 // - 重复分隔符折叠成一个，`src//rsi/` 与 `src/rsi/` 等价；
+// - 零宽字符从**匹配视图**里剔除：`src​/rsi/` 与 `src/rsi/` 判为同一前缀；
 // - 统一小写，大小写翻转不能成为绕过手段。
-// 只做这些等价变换，不删除任何码位：删字符会把「文件里本来就有的零宽字符」和
-// 「攻击者插入的」混为一谈，也让守卫无法解释自己匹配到了什么。
+// 只在匹配视图里剔除零宽字符，报告仍用原文，所以不掩盖文件里真实存在的内容。
+// 软连字符、U+200B–U+200F 各类零宽/方向标记、U+2060 词连接符、BOM。
+// 用显式转义，避免源码里出现肉眼不可见的字面量。
+const ZERO_WIDTH = /[\u00AD\u200B-\u200F\u2060\uFEFF]/g;
 function normalizedForScope(source) {
   return source
     .replace(/\\/g, '/')
     .normalize('NFKC')
+    .replace(ZERO_WIDTH, '')
     .replace(/\/{2,}/g, '/')
     .toLowerCase();
 }
 
 // 二进制载荷不参与文本判定就等于盲区：通用层与业务层只应承载纯文本、脚本或 JSON。
-// NUL 字节与 UTF-8 解码出的替换字符都按二进制处理——后者是 Node 在 decode 时对
-// 非法字节序列的明确标记，出现在本层说明文件根本不是可读文本。
-function binaryPayload(source) {
-  return source.includes('\0') || source.includes('�');
+// 判据是**字节本身**：NUL 字节，或按严格 UTF-8 解码失败（存在非法字节序列）。
+// 不能拿「解码结果里出现 U+FFFD」反推字节非法——文件里本来就写着替换字符是合法
+// UTF-8，那样会把描述它的文档和编码测试夹具挡在 CI 外。
+const STRICT_UTF8 = new TextDecoder('utf-8', { fatal: true });
+function binaryPayload(bytes) {
+  if (bytes.includes(0)) return true;
+  try {
+    STRICT_UTF8.decode(bytes);
+    return false;
+  } catch {
+    return true;
+  }
 }
 
 // 环境文件（.env、.env.*）由运行环境拥有，可能不出现在受控副本中。它们仍要满足
@@ -350,7 +362,8 @@ async function checkMigrations(root, report) {
 }
 
 // 两个作用域层共用同一套判定：读不到或读到二进制载荷都必须显式报违规，
-// 匹配禁用前缀前先把内容归一（反斜杠、兼容字符、重复分隔符、大小写都不得成为绕过）。
+// 匹配禁用前缀前先把内容归一（反斜杠、兼容字符、重复分隔符、零宽字符、大小写都
+// 不得成为绕过）。
 function matchesForbidden(source, token) {
   return normalizedForScope(source).includes(token.toLowerCase());
 }
@@ -371,20 +384,21 @@ async function checkHarnessScope(root, { dir, forbidden, label, report }) {
   const business = label === BUSINESS_SCOPE_LABEL;
   for (const file of files) {
     const shown = shownPath(root, file);
-    let source;
+    let bytes;
     try {
-      source = await readFile(file, 'utf8');
+      bytes = await readFile(file);
     } catch (error) {
       // 读不到 ≠ 通过：一个打不开的文件会让护栏整段失效。
       const reason = error && typeof error === 'object' && 'code' in error ? error.code : '未知错误';
       report(`${shown} 无法读取（${reason}），${label}只允许可读的纯文本、脚本或 JSON`);
       continue;
     }
-    if (binaryPayload(source)) {
+    if (binaryPayload(bytes)) {
       // 二进制载荷不参与文本判定就等于盲区：直接判违规，而不是跳过。
       report(`${shown} 含二进制载荷（NUL 或非法 UTF-8 字节），${label}只允许纯文本、脚本或 JSON`);
       continue;
     }
+    const source = bytes.toString('utf8');
     for (const token of forbidden) {
       if (matchesForbidden(source, token)) {
         report(business
