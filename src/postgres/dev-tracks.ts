@@ -35,6 +35,14 @@ export const DEV_TRACK_LOCK = 92614014;
 export const DEV_TRACK_LOCK_KEY = 1;
 /** 与迁移 015 的 `track_key` CHECK 一致。 */
 export const MAX_TRACK_KEY_CHARS = 64;
+/**
+ * 列表读取的合法上界：`list` / `listIntegrations` 都只接受 1..1000。
+ *
+ * 对外导出是为了让服务端「汇总必须覆盖整批命中」的读取上限直接在编译期绑定到它，
+ * 而不是各写一份 1000——两处各写一份时，仓储上界一改，汇总就会静默变成部分计数
+ * （`summary.total` 看起来正常，实际只数了前 N 行）。
+ */
+export const MAX_DEV_TRACK_LIST_LIMIT = 1000;
 /** 单个集成批次最多参与轨道数；超过即 `track_order_invalid`。 */
 export const MAX_BATCH_TRACKS = 16;
 /** 首次合流 + 最多 2 轮再整合；与迁移 015 的 `attempt BETWEEN 1 AND 3` 一致。 */
@@ -689,6 +697,21 @@ export class PgDevTracks {
     return row ? toTrackRow(row) : null;
   }
 
+  /**
+   * 按幂等键读一条开发版本的 id（只读，命中 `dev_tracks(idempotency_key)` 的唯一索引）。
+   *
+   * `create` 内部已经做过同一判定，但它只返回行、表达不了「新建还是命中」，而 HTTP
+   * 需要据此区分 201 与 200。读方法归仓储所有：调用方不应再自己拼业务表的 SQL。
+   * 键的形态与 `create` 同口径（1..200 个字符，去首尾空白后非空），不合法即
+   * `invalid_input`，绝不把格式错误当作「没有命中」。
+   */
+  async findTrackByIdempotencyKey(idempotencyKey: string): Promise<string | null> {
+    const key = requiredText(idempotencyKey, 'idempotencyKey', 200);
+    const { rows: [row] } = await this.pool.query<{ id: string }>(
+      'SELECT id FROM dev_tracks WHERE idempotency_key=$1', [key]);
+    return row?.id ?? null;
+  }
+
   async list(filter: ListDevTracksFilter = {}): Promise<DevTrackRow[]> {
     const clauses: string[] = [];
     const values: unknown[] = [];
@@ -701,8 +724,8 @@ export class PgDevTracks {
       clauses.push(`base_sha=$${values.length}`);
     }
     const limit = filter.limit === undefined ? 100 : filter.limit;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
-      throw new DevTrackError('invalid_input', 'limit 必须是 1 到 1000 的整数。');
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_DEV_TRACK_LIST_LIMIT) {
+      throw new DevTrackError('invalid_input', `limit 必须是 1 到 ${MAX_DEV_TRACK_LIST_LIMIT} 的整数。`);
     }
     values.push(limit);
     const { rows } = await this.pool.query<TrackDbRow>(`
@@ -1246,8 +1269,8 @@ export class PgDevTracks {
       clauses.push(`base_sha=$${values.length}`);
     }
     const limit = filter.limit === undefined ? 100 : filter.limit;
-    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
-      throw new DevTrackError('invalid_input', 'limit 必须是 1 到 1000 的整数。');
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_DEV_TRACK_LIST_LIMIT) {
+      throw new DevTrackError('invalid_input', `limit 必须是 1 到 ${MAX_DEV_TRACK_LIST_LIMIT} 的整数。`);
     }
     values.push(limit);
     const { rows } = await this.pool.query<BatchDbRow>(`
@@ -1262,6 +1285,38 @@ export class PgDevTracks {
   /** `listIntegrations` 的别名。 */
   listIntegrationBatches(filter: ListIntegrationBatchesFilter = {}): Promise<IntegrationBatchRow[]> {
     return this.listIntegrations(filter);
+  }
+
+  /**
+   * 按幂等键读一条集成批次的 id（只读，命中 `integration_batches(idempotency_key)`
+   * 上的唯一部分索引）。
+   *
+   * 与 `findTrackByIdempotencyKey` 同型：HTTP 需要先判定「这次提交是不是重放」才能
+   * 决定是否重跑集成，而重跑会在 `main` 上再叠一个候选提交。
+   */
+  async findBatchByIdempotencyKey(idempotencyKey: string): Promise<string | null> {
+    const key = requiredText(idempotencyKey, 'idempotencyKey', 200);
+    const { rows: [row] } = await this.pool.query<{ id: string }>(
+      'SELECT id FROM integration_batches WHERE idempotency_key=$1', [key]);
+    return row?.id ?? null;
+  }
+
+  /**
+   * 把幂等键绑到批次行上（只改 `idempotency_key` 一列，不动任何状态列）。
+   *
+   * 为什么不在建行时写入：批次行由**引擎**在锁内创建（`beginIntegration` 必须用引擎
+   * 给的 id），引擎的调用形态里没有幂等键。HTTP 层是唯一知道幂等键的一方，因此在
+   * 引擎返回后补写这一列；只写 `IS NULL` 的行，已有键绝不覆盖。
+   */
+  async bindBatchIdempotencyKey(batchId: string, idempotencyKey: string): Promise<void> {
+    if (typeof batchId !== 'string' || !UUID.test(batchId)) {
+      throw new DevTrackError('invalid_input', 'batchId 必须是 UUID。');
+    }
+    const key = requiredText(idempotencyKey, 'idempotencyKey', 200);
+    await this.pool.query(
+      'UPDATE integration_batches SET idempotency_key=$2 WHERE id=$1 AND idempotency_key IS NULL',
+      [batchId, key],
+    );
   }
 
   /**

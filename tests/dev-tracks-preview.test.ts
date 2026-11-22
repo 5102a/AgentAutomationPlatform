@@ -1384,3 +1384,116 @@ test('runIntegrationBatch against a real PgDevTracks walks the full batch state 
     await rm(worktreeRoot, { recursive: true, force: true, maxRetries: 5 });
   }
 });
+
+test('幂等键读与绑定下沉到仓储：findTrack/findBatch/bindBatch 与既有读路径逐字一致', { skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL' }, async () => {
+  const fixture = await openFixture('idem');
+  try {
+    const { tracks, pool } = fixture;
+    const key = `idem-${randomUUID()}`;
+    const created = await tracks.create({
+      trackKey: 'idem-track',
+      title: '幂等轨道',
+      requirementRef: 'REQ-IDEM',
+      baseSha: sha40('base:idem'),
+      branch: 'dev/idem',
+      worktreePath: '/worktrees/idem',
+      idempotencyKey: key,
+    });
+    // 读方法返回的就是这一行；未命中返回 null 而不是抛错（HTTP 用它判 201/200）。
+    assert.equal(await tracks.findTrackByIdempotencyKey(key), created.id);
+    assert.equal(await tracks.findTrackByIdempotencyKey(`missing-${key}`), null);
+    // 形态非法即拒绝：绝不把格式错误当成「没有命中」。
+    await assert.rejects(tracks.findTrackByIdempotencyKey(''), DevTrackError);
+
+    // 批次：绑定只写幂等键一列，且已有键绝不覆盖。
+    const batch = await tracks.beginIntegration({
+      batchKey: 'idem-batch', trackKeys: ['idem-track'], baseSha: sha40('base:idem'), skipAdmissionCheck: true,
+    });
+    assert.equal(await tracks.findBatchByIdempotencyKey('missing-idem-batch'), null);
+    await tracks.bindBatchIdempotencyKey(batch.id, 'batch-key-1');
+    assert.equal(await tracks.findBatchByIdempotencyKey('batch-key-1'), batch.id);
+    await tracks.bindBatchIdempotencyKey(batch.id, 'batch-key-2');
+    assert.equal(await tracks.findBatchByIdempotencyKey('batch-key-2'), null, '已有键不得被覆盖');
+    assert.equal(await tracks.findBatchByIdempotencyKey('batch-key-1'), batch.id);
+    const { rows: [row] } = await pool.query<{ idempotency_key: string; status: string }>(
+      'SELECT idempotency_key, status FROM integration_batches WHERE id=$1', [batch.id]);
+    assert.equal(row?.status, batch.status, '绑定不得改动任何状态列');
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+test('listReview 与 listForInbox 下沉后排序、过滤与上限逐字等价', { skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL' }, async () => {
+  const fixture = await openFixture('lists');
+  const uiDir = await mkdtemp(join(tmpdir(), 'aap-lists-'));
+  try {
+    const { PgTasks } = await import('../src/postgres/tasks.ts');
+    const { PgApprovals } = await import('../src/postgres/approvals.ts');
+    const tasks = new PgTasks(fixture.pool);
+    const approvals = new PgApprovals(fixture.pool);
+    const workflow = { key: 'local.jsonl-summary.v1', steps: [], deliveryStep: 'work' };
+    // 三条任务：两条 review（updated_at 不同）、一条 delivered 不得出现在评审列表里。
+    const reviewNew = randomUUID();
+    const reviewOld = randomUUID();
+    const delivered = randomUUID();
+    for (const [id, status, at] of [
+      [reviewNew, 'review', '2026-05-02T00:00:00Z'],
+      [reviewOld, 'review', '2026-05-01T00:00:00Z'],
+      [delivered, 'delivered', '2026-05-03T00:00:00Z'],
+    ] as const) {
+      await fixture.pool.query(
+        `INSERT INTO tasks(id,title,workflow,status,updated_at) VALUES ($1,$2,$3,$4,$5::timestamptz)`,
+        [id, `任务 ${id}`, workflow.key, status, at],
+      );
+      await fixture.pool.query(
+        "INSERT INTO plans(task_id,version,input,delivery_step) VALUES ($1,1,'{}'::jsonb,'work')", [id]);
+    }
+    const listed = await tasks.listReview();
+    assert.deepEqual(listed.map(item => item.id), [reviewNew, reviewOld], '按 updated_at 倒序，只含 review');
+    assert.equal(typeof listed[0]!.updatedAt, 'string', 'updatedAt 必须是 ISO 字符串');
+    assert.ok(listed.length <= 100, '默认上限 100');
+
+    // 审批：pending 优先，其次 created_at 倒序；每条都如实投影。
+    const pendingId = randomUUID();
+    const decidedId = randomUUID();
+    await fixture.pool.query(`
+      INSERT INTO approval_requests(id,idempotency_key,task_id,task_version,kind,title,reason,status,created_at)
+      VALUES ($1,$2,$3,1,'direction','待审批','原因','pending','2026-06-01T00:00:00Z')
+    `, [pendingId, `k-${pendingId}`, reviewNew]);
+    await fixture.pool.query(`
+      INSERT INTO approval_requests(id,idempotency_key,task_id,task_version,kind,title,reason,status,created_at)
+      VALUES ($1,$2,$3,1,'direction','已决定','原因','approved','2026-06-02T00:00:00Z')
+    `, [decidedId, `k-${decidedId}`, reviewOld]);
+    const inbox = await approvals.listForInbox();
+    assert.deepEqual(inbox.map(item => [item.id, item.status]), [[pendingId, 'pending'], [decidedId, 'approved']],
+      'pending 优先于更新的已决定记录');
+    assert.equal(await approvals.listForInbox(1).then(rows => rows.length), 1);
+
+    // HTTP 两条路由复用同样的仓储读：/inbox 与 /approvals 的投影与仓储逐条一致。
+    const { createApi } = await import('../src/server/http.ts');
+    const app = await createApi(tasks, null, {
+      port: 8786, artifactDir: uiDir, uiDir, uigActiveFile: join(uiDir, 'uig-active.json'),
+    });
+    try {
+      const headers = { host: '127.0.0.1:8786' };
+      const inboxReply = await app.inject({ method: 'GET', url: '/api/v1/inbox', headers });
+      assert.equal(inboxReply.statusCode, 200);
+      const inboxBody = JSON.parse(inboxReply.body) as {
+        pendingReviews: { id: string }[]; pendingApprovals: { id: string }[]; totalPending: number;
+      };
+      assert.deepEqual(inboxBody.pendingReviews.map(item => item.id), [reviewNew, reviewOld]);
+      assert.deepEqual(inboxBody.pendingApprovals.map(item => item.id), [pendingId]);
+      assert.equal(inboxBody.totalPending, 3);
+
+      const allReply = await app.inject({ method: 'GET', url: '/api/v1/approvals?status=all', headers });
+      assert.equal(allReply.statusCode, 200);
+      const allBody = JSON.parse(allReply.body) as { id: string }[];
+      assert.deepEqual(allBody.map(item => item.id), [pendingId, decidedId]);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    await rm(uiDir, { recursive: true, force: true });
+    await closeFixture(fixture);
+  }
+});

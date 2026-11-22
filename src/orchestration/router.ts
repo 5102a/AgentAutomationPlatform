@@ -66,6 +66,17 @@ export const ROUTING_PROFILES: Readonly<Record<RoutingProfileId, RoutingProfile>
 
 const PROFILE_ORDER: readonly RoutingProfileId[] = ['economy', 'balanced', 'deep'];
 
+/**
+ * 档位与模型档级的**只读权威清单**（对外共享给 HTTP 边界做入参白名单）。
+ *
+ * 之前 `src/server/http.ts` 手抄了一份 `['economy','balanced','deep']` /
+ * `['light','standard','frontier']` 做校验：新增档位时两份清单会静默漂移，
+ * 表现为「路由器能产出新档、HTTP 边界却把它判成非法值」。这里由路由器导出，
+ * 服务端 import 复用，编译期即强绑定。
+ */
+export const ROUTING_PROFILE_IDS: readonly RoutingProfileId[] = PROFILE_ORDER;
+export const ROUTING_TIERS: readonly RoutingProfile['modelTier'][] = ['light', 'standard', 'frontier'];
+
 export const MAX_ROUTING_SUBTASKS = 8;
 export const MAX_ROUTING_STEPS = 64;
 export const MAX_ROUTING_COST_MINOR = 1_000_000;

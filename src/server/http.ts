@@ -23,7 +23,6 @@ import type {
   OptimizerProposalAuditView, OptimizerTrackSnapshotView, OptimizerTracksView, ReapWorkersResult,
   RerunOutcomeView, RerunPlanView,
   RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStatus, TaskStep,
-  TaskSummary,
   TaskTreeNode, TaskTreeView, TraceTreeOptions, TraceTreeSnapshotView, TrackPreviewHealthView,
   TrackPreviewView, TrackPreviewStatus, TriggerIntegrationResponseView, UpsertAutoReleasePolicy,
   WorkerHeartbeatView, WorkerListView,
@@ -54,7 +53,7 @@ import {
   leadOrchestrateInput, leadOrchestrateWorkflow,
 } from '../orchestration/lead.ts';
 import {
-  ApprovalConflict, ApprovalMissing, PgApprovals, type ApprovalKind, type ApprovalRecord, type ApprovalStatus,
+  ApprovalConflict, ApprovalMissing, PgApprovals, type ApprovalRecord,
 } from '../postgres/approvals.ts';
 import {
   ContextAccessDenied, ContextMissing, PgSharedContext, type SharedContextRecord,
@@ -66,13 +65,14 @@ import {
 } from '../postgres/workers.ts';
 import type { DomainPluginRegistry } from '../plugins/registry.ts';
 import {
-  DevTrackError, type DevTrackRow,
+  DevTrackError, MAX_DEV_TRACK_LIST_LIMIT, type DevTrackRow,
   type IntegrationBatchRow, type PgDevTracks, type PreviewState,
 } from '../postgres/dev-tracks.ts';
 import {
   IntegrationError, type IntegrationBatchResult, type IntegrationBatchStore, type IntegrationTrackInput,
 } from '../orchestration/integration.ts';
 import { TrackPreviewError, type RunningPreview } from '../orchestration/track-preview.ts';
+import { ROUTING_PROFILE_IDS, ROUTING_TIERS } from '../orchestration/router.ts';
 import {
   auditOptimizerProposal, planNextTrackAllocation, readMultiTrackSnapshot,
   type TrackAllocationInput,
@@ -242,9 +242,12 @@ const DEV_TRACKS_DEFAULT_LIMIT = 50;
 const DEV_TRACKS_MAX_LIMIT = 200;
 /**
  * 汇总用的仓储侧读取上限：summary 必须描述**整批命中**而不是当前一页，否则
- * `summary.total` 会与 `tracks.length` 语义打架。仓储 `list` 的合法上界是 1000。
+ * `summary.total` 会与 `tracks.length` 语义打架。
+ *
+ * 直接引用仓储导出的 `MAX_DEV_TRACK_LIST_LIMIT`（= 1000），不在本层另写数字：
+ * 仓储上界一改，这里会跟着变（编译期强绑定）；各写一份时汇总会静默变成部分计数。
  */
-const SUMMARY_READ_LIMIT = 1000;
+const SUMMARY_READ_LIMIT = MAX_DEV_TRACK_LIST_LIMIT;
 
 const devTracksQuery = Type.Object({
   status: Type.Optional(devTrackStatus),
@@ -304,6 +307,51 @@ const prefix = '/api/v1';
 const MAX_TREE_DEPTH = 10;
 const FORBIDDEN_CONTEXT_KEYS = ['_private', 'scratchpad'] as const;
 
+/**
+ * 每个可选能力所依赖的**最低迁移版本号**。
+ *
+ * 一处权威、一张表：新增一个依赖新迁移的仓储时，在这里登记一行即可，`/health`
+ * 会自动把它并入就绪门槛。此前门槛散落在路由体里（`version=2` 无条件、`version=13`
+ * 只看自动放行），装配了 Worker 池或开发版本仓储却只迁移到 013 的服务照样报健康，
+ * 第一次请求才落 500（F-08h）。
+ *
+ * `tasks` 是基线（`tasks` / `plans` 表），任何装配都必须满足，因此在
+ * `requiredMigrationVersions` 里无条件计入。
+ */
+export const REQUIRED_MIGRATIONS_BY_CAPABILITY = {
+  tasks: 2,
+  autoPolicy: 13,
+  workers: 14,
+  devTracks: 15,
+} as const;
+
+/**
+ * 求本次装配**实际需要**的迁移版本号集合（升序去重，便于日志与错误消息逐条列出）。
+ *
+ * 只按已装配的能力求集合：没装配自动放行策略的服务不该被 013 卡住健康检查，
+ * 反之装配了就必须卡住——这是「能力可用」与「表真的在」同一件事的要求。
+ */
+export function requiredMigrationVersions(
+  assembly: { readonly autoPolicy?: unknown; readonly workers?: unknown; readonly devTracks?: unknown },
+): number[] {
+  const versions = new Set<number>([REQUIRED_MIGRATIONS_BY_CAPABILITY.tasks]);
+  if (assembly.autoPolicy) versions.add(REQUIRED_MIGRATIONS_BY_CAPABILITY.autoPolicy);
+  if (assembly.workers) versions.add(REQUIRED_MIGRATIONS_BY_CAPABILITY.workers);
+  if (assembly.devTracks) versions.add(REQUIRED_MIGRATIONS_BY_CAPABILITY.devTracks);
+  return [...versions].sort((left, right) => left - right);
+}
+
+/**
+ * 就绪失败的错误文案：逐条列出缺哪个迁移号（三位补零，与迁移文件命名一致）。
+ *
+ * 文案由 `requiredMigrationVersions` 的结果拼成，绝不写死「需要 013」这类句子——
+ * 那样每新增一项能力都得再改一次提示，漏改时运维拿到的仍是旧结论。
+ */
+export function missingMigrationsMessage(missing: readonly number[], required: readonly number[]): string {
+  return `数据库需要先迁移：缺少迁移 ${missing.map(version => String(version).padStart(3, '0')).join('、')}`
+    + `（已装配能力所需的版本号 ${required.join('、')}）。`;
+}
+
 export interface RegisteredWorkflow {
   readonly title: string;
   readonly inputSchema: object;
@@ -356,8 +404,9 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-const ROUTING_PROFILES = ['economy', 'balanced', 'deep'] as const;
-const ROUTING_MODEL_TIERS = ['light', 'standard', 'frontier'] as const;
+// 档位与模型档级的白名单直接来自路由器（`ROUTING_PROFILE_IDS` / `ROUTING_TIERS`）。
+// 这里**不再手抄字面量数组**：两份清单一旦漂移，路由器能产出的新档会被本层判成
+// 非法值，而所有既有用例仍然全绿（F-08b / F-08e）。
 
 function isFiniteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
@@ -368,11 +417,11 @@ function isNonEmptyText(value: unknown): value is string {
 }
 
 function isProfileId(value: unknown): value is RoutingDecisionView['profile'] {
-  return typeof value === 'string' && (ROUTING_PROFILES as readonly string[]).includes(value);
+  return typeof value === 'string' && (ROUTING_PROFILE_IDS as readonly string[]).includes(value);
 }
 
 function isModelTier(value: unknown): boolean {
-  return typeof value === 'string' && (ROUTING_MODEL_TIERS as readonly string[]).includes(value);
+  return typeof value === 'string' && (ROUTING_TIERS as readonly string[]).includes(value);
 }
 
 function isRoutedSubtask(value: unknown): boolean {
@@ -605,50 +654,6 @@ if (AUTO_POLICY_LOCK !== AUTO_POLICY_LOCK_FROM_REPO || AUTO_POLICY_LOCK_KEY !== 
 }
 
 /**
- * 任务的预估成本（分）：取该任务当前版本最新的 `routing_decision.totalCostMinor`。
- *
- * 没有路由决策的任务（例如纯本地 JSONL 汇总）确实不产生路由成本，返回 0；
- * 有路由决策时则用真实预估值，这样策略里的 `maxCostMinor` 才是有效门禁，
- * 审计里的 `estimated_cost_minor` 也才有真实数字。
- *
- * 证据必须落在**同一个项目**里：`shared_contexts.project_id` 是唯一的项目边界，
- * 而无约束的 `payload->>'rootTaskId'` 只是调用方自报的字段。缺了项目围栏，
- * 别的项目写入方只要伪造 `rootTaskId` + `totalCostMinor: 0`，就能把目标任务的
- * 预估成本压到 0，直接绕过 `maxCostMinor` 预算门禁（v12 Wave 2 P1-5）。
- *
- * 项目边界取「该任务自身作用域上下文行声明的项目集合」：`scope='task', scope_id=taskId`
- * 的行由编排器以真实项目写入，跨项目的伪造写入方进不了这个集合。
- *
- * 聚合必须在 **SQL 里一次算完**，不能先取一窗再在内存里求最大值：`LIMIT` 窗口
- * 可以被刷掉——写入方灌入足够多更新的低成本记录后，真实的高成本记录被挤出窗口，
- * 「窗口内最大值」就成了 0，门禁照样失效。这里用 `MAX ... FILTER` 对全部命中行
- * 聚合，没有窗口可刷。
- *
- * 优先取当前版本的证据；没有当前版本记录时退回全版本最大值。两种情况下成本只
- * 朝「更高」走：伪造记录只能让任务退回人工，不可能让它越权自动交付。
- */
-async function estimateCostMinor(pool: Pool, taskId: string, version: number): Promise<number> {
-  const [row] = (await pool.query<{ cost: string | null }>(`
-    WITH own_project AS (
-      SELECT DISTINCT project_id FROM shared_contexts
-      WHERE scope = 'task' AND scope_id = $1::text
-    ), hits AS (
-      SELECT (payload->>'totalCostMinor')::bigint AS cost,
-        (payload->>'taskVersion') = $2 AS current
-      FROM shared_contexts
-      WHERE key = 'routing_decision'
-        AND project_id IN (SELECT project_id FROM own_project)
-        AND ((scope = 'task' AND scope_id = $1::text) OR payload->>'rootTaskId' = $1)
-        -- 只接受与 costMinorOf 同口径的值：非负十进制整数且不超过 int 上限。
-        AND payload->>'totalCostMinor' ~ '^[0-9]{1,10}$'
-        AND (payload->>'totalCostMinor')::bigint <= 2147483647
-    )
-    SELECT COALESCE(MAX(cost) FILTER (WHERE current), MAX(cost), 0) AS cost FROM hits
-  `, [taskId, String(version)])).rows;
-  return row?.cost === undefined || row.cost === null ? 0 : Number(row.cost);
-}
-
-/**
  * 是否有验收失败证据：任何当前版本的必需步骤未完成、或被标成 `failed`，
  * 都说明这条任务没有干净地验收通过。
  *
@@ -705,61 +710,6 @@ async function buildTaskTreeNode(
     children,
   };
   return { node, totalTasks, maxDepth };
-}
-
-async function listAllApprovals(approvals: PgApprovals): Promise<ApprovalView[]> {
-  interface ApprovalRow {
-    id: string;
-    idempotency_key: string;
-    task_id: string;
-    task_version: number;
-    kind: ApprovalKind;
-    title: string;
-    reason: string;
-    payload: JsonObject;
-    status: ApprovalStatus;
-    decision_by: string | null;
-    decision_note: string | null;
-    decided_at: Date | string | null;
-    created_at: Date | string;
-    updated_at: Date | string;
-  }
-  const { rows } = await approvals.pool.query<ApprovalRow>(`
-    SELECT *
-    FROM approval_requests
-    ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC, id ASC
-    LIMIT 200
-  `);
-  return rows.map(row => ({
-    id: row.id,
-    idempotencyKey: row.idempotency_key,
-    taskId: row.task_id,
-    taskVersion: row.task_version,
-    kind: row.kind,
-    title: row.title,
-    reason: row.reason,
-    payload: row.payload,
-    status: row.status,
-    decisionBy: row.decision_by,
-    decisionNote: row.decision_note,
-    decidedAt: row.decided_at === null ? null : isoString(row.decided_at),
-    createdAt: isoString(row.created_at),
-    updatedAt: isoString(row.updated_at),
-  }));
-}
-
-async function listReviewTasks(tasks: PgTasks): Promise<TaskSummary[]> {
-  const { rows } = await tasks.pool.query<Omit<TaskSummary, 'updatedAt'> & { updatedAt: Date | string }>(`
-    SELECT t.id, t.title, t.workflow, t.status, t.version, p.input, p.goal, t.updated_at AS "updatedAt"
-    FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version
-    WHERE t.status='review'
-    ORDER BY t.updated_at DESC, t.id
-    LIMIT 100
-  `);
-  return rows.map(row => ({
-    ...row,
-    updatedAt: isoString(row.updatedAt),
-  }));
 }
 
 // ---------------------------------------------------------------------------
@@ -975,46 +925,6 @@ function asIntegrationResultView(result: IntegrationBatchResult): IntegrationBat
     tracksIntegrated: result.tracksIntegrated,
     releaseActivated: false,
   };
-}
-
-/**
- * 按幂等键读一条开发版本（只读，`dev_tracks(idempotency_key)` 上有唯一索引）。
- *
- * 仓储没有公开「按幂等键读」的方法——它的 `create` 内部已经做了同样的判定并返回
- * 已有行。这里之所以还要先读一次：HTTP 需要区分「新建（201）」与「命中（200）」，
- * 而仓储的返回值形状无法表达这一点。查询走仓储自己的池，绝不另开连接。
- */
-async function findByDevTrackIdempotencyKey(tracks: PgDevTracks, key: string): Promise<string | null> {
-  const { rows } = await tracks.pool.query<{ id: string }>(
-    'SELECT id FROM dev_tracks WHERE idempotency_key=$1', [key]);
-  return rows[0]?.id ?? null;
-}
-
-/** 同上，读集成批次（`integration_batches(idempotency_key)` 上同样有唯一部分索引）。 */
-async function findIntegrationIdempotencyKey(tracks: PgDevTracks, key: string): Promise<string | null> {
-  const { rows } = await tracks.pool.query<{ id: string }>(
-    'SELECT id FROM integration_batches WHERE idempotency_key=$1', [key]);
-  return rows[0]?.id ?? null;
-}
-
-/**
- * 把幂等键绑到批次行上（只此一列，不改任何状态列）。
- *
- * 为什么不在建行时写入：批次行由**引擎**在锁内创建（`beginIntegration` 必须用引擎给的
- * id），引擎的调用形态里没有幂等键。HTTP 层是唯一知道幂等键的一方，因此在引擎返回后
- * 补写这一列。
- *
- * 并发语义（如实记录）：两个**同时**到达的同键请求都可能跑到这一步，此时第二个在
- * `integration:main` 资源锁上先拿到 `integration_busy`；真正被串行化的是写 `main`，
- * 幂等键只是让**已完成的**重复提交不再重跑（这正是调用方重试时需要的语义）。
- */
-async function bindIntegrationIdempotencyKey(
-  tracks: PgDevTracks, batchId: string, key: string,
-): Promise<void> {
-  await tracks.pool.query(
-    'UPDATE integration_batches SET idempotency_key=$2 WHERE id=$1 AND idempotency_key IS NULL',
-    [batchId, key],
-  );
 }
 
 /**
@@ -1375,14 +1285,27 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
 
   await app.register(fastifyStatic, { root: options.uiDir, index: false });
   app.get('/', async (_, reply) => reply.header('cache-control', 'no-store').sendFile('index.html'));
-  app.get(`${prefix}/health`, async () => {
-    const ready = await tasks.pool.query('SELECT 1 FROM schema_migrations WHERE version=2');
-    if (!ready.rowCount) throw new Error('数据库需要先迁移。');
-    // 自动放行策略依赖 013 的三张表：装配了该仓储却没迁移到位时，健康检查必须
-    // 如实失败，而不是等到第一次请求才落 500。
-    if (autoPolicy) {
-      const migrated = await tasks.pool.query('SELECT 1 FROM schema_migrations WHERE version=13');
-      if (!migrated.rowCount) throw new Error('数据库需要先迁移到 013 才能提供自动放行策略。');
+  app.get(`${prefix}/health`, async (_, reply) => {
+    // 就绪门槛按**实际装配的能力**求所需迁移集合，一次查询核对全部版本号。
+    //
+    // 之前是两次独立查询：`version=2` 无条件查、`version=13` 只在装配自动放行时查。
+    // 于是「装配了 workers / devTracks 却只迁移到 013」的服务照样报健康，直到第一次
+    // 请求撞上 `worker_heartbeats` / `dev_tracks` 不存在的 500（F-08h）。改为表化后，
+    // 新增能力只需在表里登记一行，不会再出现漏检；缺失时错误消息逐条列出缺哪个号，
+    // 运维不必去猜「还需要跑几次迁移」。
+    //
+    // 拒绝走显式 500 而不是抛错：全局错误处理器会把 5xx 翻成「请查看本机日志」的通用
+    // 文案，缺迁移号这一条对运维最有用的信息会被抹掉。响应体只有 `message` 一个字段，
+    // 与既有 500 形状一致（成功体仍然是逐字段不变的 `{ ok, release }`）。
+    const requiredVersions = requiredMigrationVersions({
+      autoPolicy, workers, devTracks,
+    });
+    const installed = new Set((await tasks.pool.query<{ version: number }>(
+      'SELECT version FROM schema_migrations WHERE version = ANY($1::int[])', [requiredVersions],
+    )).rows.map(row => row.version));
+    const missing = requiredVersions.filter(version => !installed.has(version));
+    if (missing.length > 0) {
+      return reply.code(500).send({ message: missingMigrationsMessage(missing, requiredVersions) });
     }
     return { ok: true, release: releaseSha };
   });
@@ -1525,7 +1448,9 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     } else if (request.query.status === 'pending') {
       items = (await approvals.listPending()).map(asApprovalView);
     } else {
-      items = await listAllApprovals(approvals);
+      // 收件箱「全部」读取走仓储（`PgApprovals.listForInbox`）：待办优先、`created_at`
+      // 倒序、`id` 稳定尾键与 200 条上界都锁在仓储里，本层只做投影。
+      items = (await approvals.listForInbox()).map(asApprovalView);
     }
     return reply.header('cache-control', 'no-store').send(items);
   });
@@ -1563,7 +1488,7 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   app.get(`${prefix}/inbox`, async (_, reply) => {
     const [pendingApprovals, pendingReviews] = await Promise.all([
       approvals.listPending(),
-      listReviewTasks(tasks),
+      tasks.listReview(),
     ]);
     const inbox: DecisionInboxView = {
       generatedAt: new Date().toISOString(),
@@ -1820,8 +1745,6 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       const taskApprovals = (await approvals.listByTask(id)).filter(item => item.taskVersion === version);
       const externalApproval = taskApprovals.find(item => item.kind === 'external_action');
       const hasExternalSideEffect = externalApproval !== undefined;
-      // 真实预估成本：没有它，策略里的 maxCostMinor 就是死配置，审计里的成本也恒为 0。
-      const estimatedCostMinor = await estimateCostMinor(tasks.pool, id, version);
       // 验收是否干净同样来自真实回执：步骤未全部完成、或存在失败步骤时，策略的
       // `requireCleanVerification` 必须能把它挡回人工审批。
       const verificationPassed = stepsVerified(detail.steps, version);
@@ -1842,10 +1765,13 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
         verificationPassed,
         // 入口级复核命中时以「自报不可逆」交给仓储：自报只能加严，绝不会放宽。
         hasExternalSideEffect: hasExternalSideEffect || entryBlocked,
-        estimatedCostMinor,
+        // 成本证据不再从事务外的另一个连接读：交给仓储在**判定所在的同一个
+        // REPEATABLE READ 快照**里自取（F-10）。事务外读取时，「读策略行 →
+        // 读熔断 → 读成本」三段分属不同时刻，中间提交的 `routing_decision`
+        // 会让审计记录的成本与门禁实际比较的成本不是同一个数。
+        costEvidence: 'from_snapshot',
         ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
-      };
-
+      } as const;
       // 「持锁 → 评估 → 落 decide」必须是**同一条连接、同一个事务**：
       //
       // - 不同连接之间 advisory lock 互斥。若 HTTP 层先占一条池连接持会话锁，仓储
@@ -2090,10 +2016,10 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     if (idempotencyKey !== '' && !IDEMPOTENCY_KEY_PATTERN.test(idempotencyKey)) {
       return reply.code(400).send({ message: 'Idempotency-Key 必须是 1 到 200 个可打印字符。' });
     }
-    // 幂等命中判定用 `getByKey` 之外的第二条路径：轨道键是业务键、幂等键是另一列。
-    // 仓储没有「按幂等键读」的公开方法，因此这里直接在仓储自己的池上做一次只读查询——
-    // 不写第二份语义，只读 `dev_tracks(idempotency_key)` 这个带唯一索引的列。
-    const existing = idempotencyKey === '' ? null : await findByDevTrackIdempotencyKey(tracks, idempotencyKey);
+    // 幂等命中判定是仓储的第二条读路径（业务键 `trackKey` 之外的另一列）：
+    // `findTrackByIdempotencyKey` 只读 `dev_tracks(idempotency_key)` 的唯一索引列，
+    // 本层不再自己拼这条 SQL。
+    const existing = idempotencyKey === '' ? null : await tracks.findTrackByIdempotencyKey(idempotencyKey);
     const created = await tracks.create({
       trackKey: request.body.trackKey,
       title: request.body.title.trim(),
@@ -2352,7 +2278,7 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       return reply.code(400).send({ message: 'Idempotency-Key 必须是 1 到 200 个可打印字符。' });
     }
     if (idempotencyKey !== '') {
-      const existingId = await findIntegrationIdempotencyKey(tracks, idempotencyKey);
+      const existingId = await tracks.findBatchByIdempotencyKey(idempotencyKey);
       const existing = existingId === null ? null : await tracks.getIntegration(existingId);
       if (existing) {
         // 幂等命中：返回已有批次，**不重跑集成**。重跑会在 `main` 上再叠一个候选提交，
@@ -2402,12 +2328,12 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       // 全局处理器翻成稳定状态码 + 原因码，绝不吞掉、也绝不伪造成功。
       // 幂等键同样补写：失败的批次再提交一次不该被当成「新批次」重复跑。
       if (idempotencyKey !== '') {
-        await bindIntegrationIdempotencyKey(tracks, batchId, idempotencyKey).catch(() => undefined);
+        await tracks.bindBatchIdempotencyKey(batchId, idempotencyKey).catch(() => undefined);
       }
       throw error;
     }
     if (idempotencyKey !== '') {
-      await bindIntegrationIdempotencyKey(tracks, batchId, idempotencyKey).catch(() => undefined);
+      await tracks.bindBatchIdempotencyKey(batchId, idempotencyKey).catch(() => undefined);
     }
     const latest = await tracks.getIntegration(batchId);
     const response: TriggerIntegrationResponseView = {

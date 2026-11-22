@@ -1321,3 +1321,63 @@ test('HTTP 与仓储共用同一组 advisory lock 键常量', { skip: false }, a
     'HTTP 层仍需保留与仓储一致的锁键常量（供加载期一致性断言）');
   assert.match(source, /AUTO_POLICY_LOCK_FROM_REPO/);
 });
+
+test('成本证据 from_snapshot：策略行、熔断开关与成本在同一个 RR 快照里读取', { skip }, async () => {
+  const f = await fixture();
+  const { PgTasks } = await import('../src/postgres/tasks.ts');
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1, maxCostMinor: 500 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+    const { taskId, sha256 } = await seedReviewWithDelivery(f.pool);
+    // 同一项目、同一任务作用域的路由决策：预估成本 900 分，超过 500 的上限。
+    await f.pool.query(`
+      INSERT INTO shared_contexts(id, scope, scope_id, project_id, key, version, payload)
+      VALUES ($1, 'task', $2, 'project-1', 'routing_decision', 1, $3::jsonb)
+    `, [randomUUID(), taskId, JSON.stringify({ totalCostMinor: 900, taskVersion: 1 })]);
+
+    // 1) 仓储自取证据：结论必须是超预算，且审计里记的就是 900（不是 0）。
+    const tasks = new PgTasks(f.pool);
+    const over = await f.policy.autoReleaseAtomically({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true, costEvidence: 'from_snapshot',
+    }, db => tasks.decide(taskId, { version: 1, sha256, decision: 'accept' }, db));
+    assertDecision(over.verdict, 'manual_required');
+    assert.equal(over.verdict.estimatedCostMinor, 900, '审计必须记录快照内的真实成本');
+    assert.match(over.verdict.reason, /超过上限/);
+    assert.equal(over.value, null, '超预算不得执行 accept');
+
+    // 2) 只读评估走同一条自取路径（入口级复核分支用的是 evaluateAutoRelease）。
+    const evaluated = await f.policy.evaluateAutoRelease({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true, costEvidence: 'from_snapshot',
+    });
+    assertDecision(evaluated, 'manual_required');
+    assert.equal(evaluated.estimatedCostMinor, 900);
+
+    // 3) 没有路由决策的任务照样自取到 0，语义与「未给成本按 0 计」一致。
+    const plain = await seedReviewWithDelivery(f.pool);
+    const zero = await f.policy.evaluateAutoRelease({
+      taskId: plain.taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+      costEvidence: 'from_snapshot',
+    });
+    assert.equal(zero.estimatedCostMinor, 0);
+
+    // 4) 两个来源同时给出即拒绝：绝不默认挑一个来用。
+    await assert.rejects(f.policy.evaluateAutoRelease({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+      costEvidence: 'from_snapshot', estimatedCostMinor: 1,
+    }), AutoPolicyError);
+    await assert.rejects(f.policy.evaluateAutoRelease({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+      costEvidence: 'nonsense' as never,
+    }), AutoPolicyError);
+
+    // 5) 显式传值仍然完全兼容（外部 API 不变）：把上限放宽后即放行。
+    await enablePolicy(f, { minConsecutivePasses: 1, maxCostMinor: 1000 });
+    const explicit = await f.policy.autoReleaseAtomically({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true, estimatedCostMinor: 100,
+    }, db => tasks.decide(taskId, { version: 1, sha256, decision: 'accept' }, db));
+    assertDecision(explicit.verdict, 'auto_approved');
+    assert.equal(explicit.verdict.estimatedCostMinor, 100, '显式值原样进入审计');
+  } finally {
+    await f.close();
+  }
+});

@@ -16,6 +16,10 @@ pythonw.exe scripts/windows.pyw stop
 
 Windows 后台执行须沿完整进程链保持隐藏。Agent 调用 `pythonw.exe` 时传绝对路径和独立参数，Node 子进程使用 `windowsHide: true`，由 Python 使用 `CREATE_NO_WINDOW` 启动控制台程序。保持标准 `PATHEXT`、`ComSpec` 和 System32 的 PATH。启动器只管理本项目子进程，外部 PostgreSQL 由环境自行维护。状态日志见 `.local/launcher.log`、`.local/api.log`、`.local/worker.log` 和 `.local/rsi.log`。
 
+**就绪门槛与 `GET /api/v1/health`**：健康检查按 `CreateApiOptions` **实际装配的能力**求所需迁移集合（`tasks` 002、`autoPolicy` 013、`workers` 014、`devTracks` 015，见 [http.ts](../src/server/http.ts) 的 `REQUIRED_MIGRATIONS_BY_CAPABILITY`），一次查询 `SELECT version FROM schema_migrations WHERE version = ANY($1::int[])` 核对，缺任一所需版本即返回 500，并在 `message` 里逐条列出缺哪个号（例如 `缺少迁移 014、015`）。新增一个依赖新迁移的仓储时只在表里登记一行，门槛自动跟随。健康时响应体仍是 `{ ok: true, release }` 两个字段，逐字不变。
+
+**单步执行超时**：媒体步骤的默认超时是 `DEFAULT_STEP_TIMEOUT_MS`（175 秒），可用环境变量 `AAP_STEP_TIMEOUT_MS` 覆盖；非正数、小数或超安全整数一律回落默认值，不会让整条执行链在派单后才失败。
+
 ## 用工作台或 SDK 执行普通任务
 
 工作台支持派单、查 Trace、预览交付物和验收。工作区的「新建通用目标任务」使用工作流发现，并提交独立的目标、验收条件与约束。线上能力看发行状态。
@@ -131,7 +135,7 @@ M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trac
 
 **分级自动放行运维**
 
-- 三张表由迁移 `013` 建立：`auto_release_policies`（逐 workflow 策略）、`auto_release_control`（恒为 1 的单行全局熔断）、`auto_release_audit`（只追加审计，触发器拒绝 `UPDATE` / `DELETE` / `TRUNCATE`）。装配了自动放行仓储时，`GET /api/v1/health` 会额外要求 `schema_migrations` 已到 `version=13`，否则启动后健康检查如实失败。
+- 三张表由迁移 `013` 建立：`auto_release_policies`（逐 workflow 策略）、`auto_release_control`（恒为 1 的单行全局熔断）、`auto_release_audit`（只追加审计，触发器拒绝 `UPDATE` / `DELETE` / `TRUNCATE`）。
 - 策略读写：`GET /api/v1/auto-policies` 返回 `{ globalFreeze, policies }`；`PUT /api/v1/auto-policies/:workflow` 写入 `{ enabled, minConsecutivePasses, maxCostMinor, requireCleanVerification?, emergencyFreeze?, updatedBy }`。对不可逆工作流设 `enabled: true` 直接 409。
 - **一键熔断**：`POST /api/v1/auto-policies/freeze`，body `{ updatedBy, reason? }`，返回 `{ globalFreeze, updatedCount }`；解除用 `POST /api/v1/auto-policies/unfreeze`，body `{ updatedBy }`。熔断对尚无策略行的工作流同样生效。熔断与策略写入共用同一个双参 advisory lock `(92614012, 1)`，因此「熔断提交后到达的判定必为 `blocked_frozen`」是可保证的。
 - 任务级判定：`POST /api/v1/tasks/:id/auto-release`，仅对 `status === 'review'` 生效；沿用人工验收入口的产物 SHA 完整性门禁（文件缺失或字节变化返回 409），入口再独立复核一次不可逆红线，与仓储判定不一致时撤销 accept 并返回 409。响应字段：`taskId`、`taskVersion`、`workflow`、`allowed`、`decision`、`reason`、`consecutivePasses`、`estimatedCostMinor`、`auditId`、`status`。

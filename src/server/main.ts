@@ -30,7 +30,7 @@ import { PgTasks } from '../postgres/tasks.ts';
 import { PgTraceTree } from '../postgres/trace-tree.ts';
 import { runIntegrationBatch } from '../orchestration/integration.ts';
 import {
-  DEFAULT_MAX_PREVIEW_INSTANCES, MAX_PREVIEW_INSTANCES, TrackPreviewManager,
+  DEFAULT_MAX_PREVIEW_INSTANCES, DEFAULT_PRODUCTION_PORT, MAX_PREVIEW_INSTANCES, TrackPreviewManager,
 } from '../orchestration/track-preview.ts';
 import {
   DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_MAX_CONCURRENCY,
@@ -970,7 +970,10 @@ async function main(): Promise<void> {
         }));
       }
       if (mode === 'api') {
-        const port = Number(process.env.AAP_PORT ?? 8786);
+        // 端口缺省值只有一处权威：`track-preview.ts` 的 `DEFAULT_PRODUCTION_PORT`。
+        // 预览引擎要避开「生产端口」，两边各写一个 8786 时，改端口会只改一半——
+        // 预览反而跳到真实生产端口上去起服务。
+        const port = Number(process.env.AAP_PORT ?? DEFAULT_PRODUCTION_PORT);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
         // M5 ②③：开发版本仓储、隔离预览引擎与集成执行入口。
         //

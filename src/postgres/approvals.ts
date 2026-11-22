@@ -336,6 +336,24 @@ export class PgApprovals {
     return rows.map(approvalOf);
   }
 
+  /**
+   * 决策收件箱的「全部」读取：待办优先，其余按创建时间倒序。
+   *
+   * 排序逐字锁定为「`pending` 先、再 `created_at` 倒序、最后 `id` 升序作稳定尾键」：
+   * 收件箱是人工决策入口，同一批行必须每次以同一顺序出现，否则两次刷新之间
+   * 待办会因为同秒创建而互换位置。`limit` 只是读取上界，不影响顺序。
+   */
+  async listForInbox(limit = 200): Promise<ApprovalRecord[]> {
+    const safeLimit = positiveInteger(limit, '收件箱查询条数上限', 1000);
+    const { rows } = await this.pool.query<ApprovalRow>(`
+      SELECT *
+      FROM approval_requests
+      ORDER BY CASE WHEN status = 'pending' THEN 0 ELSE 1 END, created_at DESC, id ASC
+      LIMIT $1
+    `, [safeLimit]);
+    return rows.map(approvalOf);
+  }
+
   async readApproval(id: string): Promise<ApprovalRecord> {
     const safeId = nonEmptyText(id, '审批请求 ID', 200);
     const { rows: [row] } = await this.pool.query<ApprovalRow>(

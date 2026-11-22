@@ -569,6 +569,30 @@ export class PgTasks implements WorkQueue {
     return result.rows;
   }
 
+  /**
+   * 待评审任务摘要（决策收件箱的评审分区），按最近更新优先。
+   *
+   * 只读当前计划版本（`plans.version = tasks.version`）：旧版本的输入与目标已被
+   * 重规划替换，把它们列进收件箱会让评审人看到过期需求。排序与 `list` 同口径
+   * （`updated_at` 倒序 + `id` 稳定尾键），`limit` 只是读取上界。
+   */
+  async listReview(limit = 100): Promise<TaskSummary[]> {
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new TaskConflict('评审列表查询条数上限必须是 1 到 1000 的整数。');
+    }
+    const { rows } = await this.pool.query<Omit<TaskSummary, 'updatedAt'> & { updatedAt: Date | string }>(`
+      SELECT t.id, t.title, t.workflow, t.status, t.version, p.input, p.goal, t.updated_at AS "updatedAt"
+      FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version
+      WHERE t.status='review'
+      ORDER BY t.updated_at DESC, t.id
+      LIMIT $1
+    `, [limit]);
+    return rows.map(row => ({
+      ...row,
+      updatedAt: row.updatedAt instanceof Date ? row.updatedAt.toISOString() : new Date(row.updatedAt).toISOString(),
+    }));
+  }
+
   async snapshot(id: string): Promise<TaskDetail> {
     return this.transaction(async db => {
       const { rows: [row] } = await db.query<TaskSummary & { event_seq: number }>(`

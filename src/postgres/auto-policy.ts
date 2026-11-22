@@ -96,6 +96,18 @@ export interface EvaluateAutoReleaseInput extends IrreversibleSideEffectInput {
   readonly taskVersion: number;
   readonly verificationPassed: boolean;
   readonly estimatedCostMinor?: number;
+  /**
+   * 成本证据的来源口径（缺省 `provided`）。
+   *
+   * - `provided`：调用方已用 `estimateCostMinor(db, ...)` **在同一个事务连接上**算出
+   *   证据并显式传入 `estimatedCostMinor`——原作者需要自己保证它与判定同属一个快照。
+   * - `from_snapshot`：要求仓储在**判定所在的同一个事务连接**上自行读取成本证据，
+   *   此时 `estimatedCostMinor` 必须缺省（同时给出即拒绝，避免两个来源打架）。
+   *
+   * 两者都与「未给成本按 0 计」区分开：`estimatedCostMinor` 缺省且未指定
+   * `from_snapshot` 时仍然按 0 计，保持既有调用方的语义不变。
+   */
+  readonly costEvidence?: 'provided' | 'from_snapshot';
 }
 
 export interface AutoReleaseVerdict {
@@ -790,6 +802,12 @@ function parseEvaluateInput(input: EvaluateAutoReleaseInput): ParsedEvaluateInpu
   if (input.estimatedCostMinor !== undefined) {
     integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR);
   }
+  if (input.costEvidence !== undefined && input.costEvidence !== 'provided' && input.costEvidence !== 'from_snapshot') {
+    throw new AutoPolicyError('成本证据口径必须是 provided 或 from_snapshot。');
+  }
+  if (input.costEvidence === 'from_snapshot' && input.estimatedCostMinor !== undefined) {
+    throw new AutoPolicyError('成本证据必须只有一个来源：指定 from_snapshot 时不得同时传入 estimatedCostMinor。');
+  }
 
   // 调用方自报只能“加严”：声明了外部副作用或不可逆审批/动作即直接判定不可逆。
   const selfReported = isIrreversibleSideEffect({
@@ -875,9 +893,19 @@ export class PgAutoPolicy {
           const { rows: [row] } = await db.query<{ released: boolean }>(
             'SELECT pg_advisory_unlock($1::int, $2::int) AS released', [POLICY_LOCK, POLICY_LOCK_KEY]);
           if (row?.released !== true) throw new Error('unlock failed');
-        } catch {
+        } catch (error) {
           destroyed = true;
           db.release(true);
+          // 控制流不变（照旧毁灭连接 fail-closed，绝不让可能的残留锁回到池里），
+          // 但必须留下结构化告警：销毁连接是池的静默收缩，没有这条日志时
+          // 「池里连接越来越少」只能靠猜。告警里不带 taskId 等业务字段，
+          // 只给锁键与失败原因。
+          console.warn(JSON.stringify({
+            event: 'auto_policy.unlock_failed',
+            lock: [POLICY_LOCK, POLICY_LOCK_KEY],
+            destroyed: true,
+            error: error instanceof Error ? error.message : String(error),
+          }));
         }
       }
       if (!destroyed) db.release();
@@ -1084,9 +1112,14 @@ export class PgAutoPolicy {
     const taskId = text(input.taskId, '任务 ID', 200);
     const taskVersion = integer(input.taskVersion, '任务版本', 1, 2147483647);
     const verificationPassed = boolean(input.verificationPassed, '验收是否通过');
-    const estimatedCostMinor = input.estimatedCostMinor === undefined
-      ? 0
-      : integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR);
+    // 成本证据与判定必须来自同一个快照：显式传值时由调用方在 db 上先算出（见
+    // `estimateCostMinor`）；`from_snapshot` 时就在**这里**、在同一个事务连接上读，
+    // 不再另开连接（另开连接会读到判定之外的另一个快照）。
+    const estimatedCostMinor = input.costEvidence === 'from_snapshot'
+      ? await this.estimateCostMinor(input.taskId, input.taskVersion, db)
+      : (input.estimatedCostMinor === undefined
+        ? 0
+        : integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR));
 
     // 不轻信自报：在事务内沿委派子树核查真实数据库状态（审批、工作流、operationKey、
     // 账本结算），任务查无记录同样 fail-closed。自报已命中时结论已定，仍做核查只为
@@ -1189,6 +1222,61 @@ export class PgAutoPolicy {
       reason: `工作流 ${workflow} 连续达标 ${consecutivePasses} 次（要求 ${policy.minConsecutivePasses} 次），`
         + `预估成本 ${estimatedCostMinor} 分未超上限 ${policy.maxCostMinor} 分，自动放行。`,
     });
+  }
+
+  /**
+   * 任务的预估成本（分）：取该任务当前版本最新的 `routing_decision.totalCostMinor`。
+   *
+   * 没有路由决策的任务（例如纯本地 JSONL 汇总）确实不产生路由成本，返回 0；
+   * 有路由决策时则用真实预估值，这样策略里的 `maxCostMinor` 才是有效门禁，
+   * 审计里的 `estimated_cost_minor` 也才有真实数字。
+   *
+   * **快照口径**：`db` 给了就在这条连接上读（自动放行判定传入的是它自己那个
+   * `REPEATABLE READ` 事务连接，于是策略行、熔断开关与成本证据同属一个快照）；
+   * 不给时才用本仓储自己的池（只读预检等场景）。F-10 的根因正是判定在事务内、
+   * 成本在事务外另取连接读——两次读取之间证据可被改写。
+   *
+   * 证据必须落在**同一个项目**里：`shared_contexts.project_id` 是唯一的项目边界，
+   * 而无约束的 `payload->>'rootTaskId'` 只是调用方自报的字段。缺了项目围栏，
+   * 别的项目写入方只要伪造 `rootTaskId` + `totalCostMinor: 0`，就能把目标任务的
+   * 预估成本压到 0，直接绕过 `maxCostMinor` 预算门禁（v12 Wave 2 P1-5）。
+   *
+   * 项目边界取「该任务自身作用域上下文行声明的项目集合」：`scope='task', scope_id=taskId`
+   * 的行由编排器以真实项目写入，跨项目的伪造写入方进不了这个集合。
+   *
+   * 聚合必须在 **SQL 里一次算完**，不能先取一窗再在内存里求最大值：`LIMIT` 窗口
+   * 可以被刷掉——写入方灌入足够多更新的低成本记录后，真实的高成本记录被挤出窗口，
+   * 「窗口内最大值」就成了 0，门禁照样失效。这里用 `MAX ... FILTER` 对全部命中行
+   * 聚合，没有窗口可刷。
+   *
+   * 优先取当前版本的证据；没有当前版本记录时退回全版本最大值。两种情况下成本只
+   * 朝「更高」走：伪造记录只能让任务退回人工，不可能让它越权自动交付。
+   */
+  async estimateCostMinor(
+    taskId: string,
+    taskVersion: number,
+    db?: Pick<Pool, 'query'>,
+  ): Promise<number> {
+    const safeTaskId = text(taskId, '任务 ID', 200);
+    const safeVersion = integer(taskVersion, '任务版本', 1, 2147483647);
+    const [row] = (await (db ?? this.pool).query<{ cost: string | null }>(`
+      WITH own_project AS (
+        SELECT DISTINCT project_id FROM shared_contexts
+        WHERE scope = 'task' AND scope_id = $1::text
+      ), hits AS (
+        SELECT (payload->>'totalCostMinor')::bigint AS cost,
+          (payload->>'taskVersion') = $2 AS current
+        FROM shared_contexts
+        WHERE key = 'routing_decision'
+          AND project_id IN (SELECT project_id FROM own_project)
+          AND ((scope = 'task' AND scope_id = $1::text) OR payload->>'rootTaskId' = $1)
+          -- 只接受与 costMinorOf 同口径的值：非负十进制整数且不超过 int 上限。
+          AND payload->>'totalCostMinor' ~ '^[0-9]{1,10}$'
+          AND (payload->>'totalCostMinor')::bigint <= 2147483647
+      )
+      SELECT COALESCE(MAX(cost) FILTER (WHERE current), MAX(cost), 0) AS cost FROM hits
+    `, [safeTaskId, String(safeVersion)])).rows;
+    return row?.cost === undefined || row.cost === null ? 0 : Number(row.cost);
   }
 
   /** 只追加审计写入 + 组装判定结果；判定与审计永远同一条语句、同一个事务。 */
