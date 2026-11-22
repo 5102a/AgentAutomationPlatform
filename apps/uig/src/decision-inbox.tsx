@@ -1,21 +1,6 @@
 import { useRef, useState } from 'react';
-import type { ApprovalKind, ApprovalView, DecisionInboxView, TaskStatus } from '@aap/sdk';
-
-const approvalKindLabels: Record<ApprovalKind, string> = {
-  direction: '方向决策',
-  budget: '预算审批',
-  external_action: '外部动作',
-  delivery: '交付确认',
-};
-
-const reviewStatusLabels: Record<TaskStatus, string> = {
-  queued: '待执行',
-  running: '进行中',
-  review: '待你验收',
-  delivered: '已交付',
-  rejected: '已退回',
-  failed: '失败',
-};
+import type { ApprovalView, DecisionInboxView } from '@aap/sdk';
+import { approvalKindLabels, taskStatusLabels } from './labels.ts';
 
 const timeFormat = new Intl.DateTimeFormat('zh-CN', {
   month: '2-digit',
@@ -190,7 +175,7 @@ export function DecisionInbox({
                         </span>
                       </div>
                       <div className="inbox-review-side">
-                        <span className={`status ${task.status}`}>{reviewStatusLabels[task.status]}</span>
+                        <span className={`status ${task.status}`}>{taskStatusLabels[task.status]}</span>
                         <span className="inbox-go">去预览验收 →</span>
                       </div>
                     </button>

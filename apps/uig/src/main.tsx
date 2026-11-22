@@ -17,12 +17,12 @@ import { DecisionInbox } from './decision-inbox.tsx';
 import { Improvements } from './improvements.tsx';
 import { GoalTaskForm } from './goal-task.tsx';
 import { TaskTreeView } from './task-tree-view.tsx';
+import { TraceDrilldown } from './trace-drilldown.tsx';
+import { AutoPolicyPanel } from './auto-policy-panel.tsx';
+import { taskStatusLabels } from './labels.ts';
 import './style.css';
 
 const client = createClient();
-const states: Record<TaskStatus, string> = {
-  queued: '待执行', running: '进行中', review: '待你验收', delivered: '已交付', rejected: '已退回', failed: '失败',
-};
 const stepNames: Record<string, string> = {
   select: '选段依据', cut: '本地剪辑', verify: '独立技术验收',
   parse: '解析输入', summarize: '生成汇总',
@@ -55,7 +55,7 @@ function extractProjectId(detail: TaskDetail | null): string | null {
 }
 
 function Status({ status }: { status: TaskStatus }) {
-  return <span className={`status ${status}`}>{states[status]}</span>;
+  return <span className={`status ${status}`}>{taskStatusLabels[status]}</span>;
 }
 
 function App() {
@@ -461,6 +461,8 @@ function App() {
             loading={treeLoading}
             error={treeError}
           />
+          <TraceDrilldown taskId={selected} />
+          <AutoPolicyPanel />
           <section className="panel trace">
             <h2>任务 Trace</h2>
             <ol>

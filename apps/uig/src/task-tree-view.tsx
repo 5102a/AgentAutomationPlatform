@@ -3,19 +3,10 @@ import type {
   ContextVisibility,
   JsonObject,
   SharedContextView,
-  TaskStatus,
   TaskTreeNode,
   TaskTreeView as TaskTreeData,
 } from '@aap/sdk';
-
-const taskStatusLabels: Record<TaskStatus, string> = {
-  queued: '待执行',
-  running: '进行中',
-  review: '待你验收',
-  delivered: '已交付',
-  rejected: '已退回',
-  failed: '失败',
-};
+import { taskStatusLabels } from './labels.ts';
 
 const scopeLabels: Record<ContextScope, string> = {
   task: '任务级',
