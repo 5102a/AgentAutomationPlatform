@@ -19,6 +19,7 @@ import { GoalTaskForm } from './goal-task.tsx';
 import { TaskTreeView } from './task-tree-view.tsx';
 import { TraceDrilldown } from './trace-drilldown.tsx';
 import { AutoPolicyPanel } from './auto-policy-panel.tsx';
+import { PlatformRuntimePanel } from './platform-runtime-panel.tsx';
 import { taskStatusLabels } from './labels.ts';
 import './style.css';
 
@@ -463,6 +464,7 @@ function App() {
           />
           <TraceDrilldown taskId={selected} />
           <AutoPolicyPanel />
+          <PlatformRuntimePanel />
           <section className="panel trace">
             <h2>任务 Trace</h2>
             <ol>

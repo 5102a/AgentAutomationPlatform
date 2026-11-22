@@ -94,6 +94,20 @@ try {
     page.on('response', response => {
       if (response.status() >= 400) failedResponses.push({ url: response.url(), status: response.status() });
     });
+    // 平台运行时观测面板「折叠态零请求」的红线必须由真实请求记录来证明，
+    // 而不是靠界面看起来没动。只记这三块只读投影的请求路径。
+    const runtimePaths = new Set([
+      '/api/v1/workers', '/api/v1/plugins', '/api/v1/rsi/optimizer/tracks',
+    ]);
+    const runtimeRequests: string[] = [];
+    page.on('request', request => {
+      try {
+        const { pathname } = new URL(request.url());
+        if (runtimePaths.has(pathname)) runtimeRequests.push(pathname);
+      } catch {
+        // 非 HTTP 请求（如 data:）不在统计范围。
+      }
+    });
     await page.goto(origin);
     await page.getByText('本机已连接').waitFor();
     await page.getByLabel('任务名称', { exact: true }).fill('桌面闭环验收');
@@ -127,8 +141,17 @@ try {
     const first = await detail();
     assert.equal(first.task.status, 'review');
     assert.equal(first.steps[0].attempt, 2);
-    assert.ok(first.events.some(event => event.kind === 'step.reclaimed' &&
-      event.data.backend === (process.env.AAP_EXECUTION_BACKEND ?? 'local')));
+    // v13e 起 Worker 领单走 `claimFairStep`：`step.reclaimed` 的 backend 是**接手方
+    // Worker 标识**（`src/postgres/workers.ts`），不再是执行后端名。断言改成「接手方
+    // 必须是一台已在注册表里的真实 Worker」，比原来的字符串比较更强——它证明这次
+    // 接手来自平台 Worker 池，而不是任何旁路写入。
+    const reclaimed = first.events.find(event => event.kind === 'step.reclaimed');
+    assert.ok(reclaimed, '租约过期后必须由真实 Worker 接手并记下 step.reclaimed');
+    const claimants = await client.listWorkers();
+    const claimant = reclaimed.data.backend;
+    assert.ok(typeof claimant === 'string' && claimant.length > 0, '接手方标识必须是非空字符串');
+    assert.ok(claimants.workers.some(worker => worker.workerId === claimant),
+      `接手方 ${String(claimant)} 必须是已注册的 Worker`);
     assert.equal(first.steps.find(step => step.key === 'select')?.output?.seconds, 27.767);
 
     assert.ok(first.delivery);
@@ -368,8 +391,148 @@ try {
         assert.equal(await policyPanel.getByTestId('freeze-button').isDisabled(), false);
       }
 
+      // ④ 平台运行时观测面板：Worker 池（①）、领域插件目录（③）与多轨优化器（④）。
+      //
+      // 三条硬约束都在真实浏览器里验：
+      // 1. 折叠态零请求——面板挂在工作台上就必须先证明它没有给既有页面加任何轮询；
+      // 2. 展开后按需并发读取，三块各自独立 fail-closed（503 时清空旧快照、禁用变更）；
+      // 3. 展示的就是服务端投影本身：Worker 行、插件目录与四轨摘要逐项与服务端对照。
+      const runtimePanel = page.getByTestId('platform-runtime-panel');
+      await runtimePanel.waitFor({ timeout: 15000 });
+      assert.deepEqual(runtimeRequests, [],
+        '折叠态不得向 Worker / 插件 / 优化器三个入口发出任何请求');
+
+      const runtimeStart = performance.now();
+      await runtimePanel.getByRole('button', { name: '展开运行时面板' }).click();
+
+      // (a) Worker 集群：真实 worker 进程已注册心跳，列表必须如实展示而不是空态。
+      const workerRows = runtimePanel.getByTestId('worker-row');
+      await workerRows.first().waitFor({ timeout: 15000 });
+      const serverWorkers = await client.listWorkers();
+      assert.ok(serverWorkers.workers.length >= 1, '端到端里至少有一个 worker 进程注册过心跳');
+      assert.equal(await workerRows.count(), serverWorkers.workers.length,
+        '界面 Worker 行数必须与服务端列表一致');
+      const shownWorkers = await workerRows.evaluateAll(elements => elements.map(element => ({
+        id: element.getAttribute('data-worker-id'),
+        status: element.getAttribute('data-status'),
+        alive: element.getAttribute('data-alive'),
+      })));
+      assert.deepEqual(
+        shownWorkers,
+        serverWorkers.workers.map(worker => ({
+          id: worker.workerId,
+          status: worker.status,
+          alive: String(worker.alive),
+        })),
+        'Worker 标识、状态与存活判定必须与服务端逐行对上',
+      );
+      assert.equal(await runtimePanel.getByTestId('workers-summary')
+        .locator('[data-metric="total"]').innerText(), String(serverWorkers.summary.total));
+      assert.equal(await runtimePanel.getByTestId('workers-summary')
+        .locator('[data-metric="alive"]').innerText(), String(serverWorkers.summary.alive));
+      // 活跃 Worker 必须有「优雅排水」入口；此处只验入口存在，不真的排水——
+      // 排掉唯一的 worker 会让后续任何交付都无法执行，属于测试自己制造的故障。
+      const activeWorkers = serverWorkers.workers.filter(worker => worker.status === 'active');
+      assert.equal(await runtimePanel.getByTestId('worker-drain').count(), activeWorkers.length,
+        '每个活跃 Worker 都应有一个优雅排水按钮');
+      assert.equal(await runtimePanel.getByTestId('worker-reap').isDisabled(), false,
+        '状态已确认时回收按钮必须可用');
+
+      // (b) 领域插件目录：已加载的 compliance-audit 插件必须出现在目录里。
+      const catalog = await client.listDomainPlugins();
+      const pluginPanel = runtimePanel;
+      const pluginRow = pluginPanel.getByTestId('plugin-row');
+      await pluginRow.first().waitFor({ timeout: 15000 });
+      assert.equal(await pluginRow.count(), catalog.plugins.length, '插件行数必须与服务端目录一致');
+      const shownPlugins = await pluginRow.evaluateAll(elements => elements.map(element => ({
+        pluginId: element.getAttribute('data-plugin-id'),
+        workflow: element.getAttribute('data-workflow'),
+        kind: element.getAttribute('data-kind'),
+      })));
+      assert.deepEqual(shownPlugins, catalog.plugins.map(plugin => ({
+        pluginId: plugin.pluginId, workflow: plugin.workflow, kind: plugin.kind,
+      })));
+      const auditPlugin = catalog.plugins.find(plugin => plugin.workflow === 'plugin.compliance-audit.v1');
+      assert.ok(auditPlugin, 'plugins/ 目录里的 compliance-audit 插件必须被装配进目录');
+      assert.equal(auditPlugin.kind, 'readonly-local');
+      const auditRow = pluginRow.filter({ hasText: 'plugin.compliance-audit.v1' });
+      await auditRow.waitFor({ timeout: 15000 });
+      // 摘要悬停完整值必须与服务端逐字节一致：缩略显示可以，但没有第二份真相。
+      assert.equal(await auditRow.locator('.runtime-sha').getAttribute('title'), auditPlugin.entrySha256);
+      assert.match(auditPlugin.entrySha256, /^[0-9a-f]{64}$/);
+      // 外部动作门禁提示常驻，且把「受审批与账本约束」写在操作员眼前。
+      const externalNotice = await runtimePanel.getByTestId('plugin-external-notice').innerText();
+      for (const phrase of ['external-action', '审批', '账本', '拒载']) {
+        assert.ok(externalNotice.includes(phrase), `外部动作门禁提示缺少「${phrase}」`);
+      }
+
+      // (c) 多轨优化器：固定四轨顺序 + 64 位确定性摘要，全部与服务端投影一致。
+      const optimizerSnapshot = await client.getOptimizerTracks();
+      assert.deepEqual(
+        optimizerSnapshot.tracks.map(track => track.track),
+        ['general', 'repo-aap', 'uig', 'business'],
+        '四轨顺序由服务端固定，不得由界面另排一份',
+      );
+      const trackRows = runtimePanel.getByTestId('optimizer-track');
+      await trackRows.first().waitFor({ timeout: 15000 });
+      assert.equal(await trackRows.count(), 4, '必须展示全部 4 条轨道');
+      assert.deepEqual(
+        await trackRows.evaluateAll(elements => elements.map(element => element.getAttribute('data-track'))),
+        ['general', 'repo-aap', 'uig', 'business'],
+      );
+      const shownDigest = (await runtimePanel.getByTestId('optimizer-digest').innerText()).trim();
+      assert.match(shownDigest, /^[0-9a-f]{64}$/, '调度摘要必须是 64 位 hex（SHA-256）');
+      assert.equal(shownDigest, optimizerSnapshot.allocation.digest, '界面摘要必须与服务端调度摘要一致');
+      const reasonText = await runtimePanel.getByTestId('optimizer-reason').innerText();
+      assert.ok(reasonText.trim().length > 0, '调度原因不得为空');
+      if (optimizerSnapshot.allocation.selectedTrack !== null) {
+        assert.equal(
+          (await runtimePanel.getByTestId('optimizer-selected').innerText()).trim(),
+          optimizerSnapshot.allocation.selectedTrack,
+        );
+      }
+      const optimizerRedline = await runtimePanel.getByTestId('optimizer-redline').innerText();
+      for (const phrase of ['TCB', '统计门禁', '永不可放宽']) {
+        assert.ok(optimizerRedline.includes(phrase), `多轨优化器红线提示缺少「${phrase}」`);
+      }
+      const runtimePanelMs = Math.round(performance.now() - runtimeStart);
+
+      // 三态 fail-closed：把 Worker 列表读成 503（模拟未装配），区块必须清空旧快照、
+      // 显示未知并把全部变更按钮禁掉——盲排水 / 盲回收会停掉健康的 Worker、释放仍在
+      // 执行的在途租约，代价比「暂时读不到」大得多。
+      {
+        const workersUrl = `${origin}/api/v1/workers`;
+        await page.route(workersUrl, route => route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ message: '测试注入：Worker 池注册表未装配。' }),
+        }));
+        try {
+          await runtimePanel.getByRole('button', { name: '重新读取' }).click();
+          await runtimePanel.getByText(/测试注入：Worker 池注册表未装配/).waitFor({ timeout: 15000 });
+          assert.equal(
+            (await runtimePanel.getByTestId('workers-state').innerText()).trim(),
+            '状态未知（读取失败）',
+          );
+          assert.equal(await runtimePanel.getByTestId('worker-row').count(), 0,
+            '读取失败必须清空旧快照，不得把过期数据继续当权威状态展示');
+          assert.equal(await runtimePanel.getByTestId('worker-reap').isDisabled(), true,
+            '状态未知时不得回收僵尸租约');
+          // 另外两块独立读取，不受 Worker 失败连坐。
+          assert.ok((await runtimePanel.getByTestId('plugins-state').innerText()).trim() !== '状态未知（读取失败）');
+          assert.ok((await runtimePanel.getByTestId('optimizer-state').innerText()).trim() !== '状态未知（读取失败）');
+        } finally {
+          await page.unroute(workersUrl);
+        }
+        await runtimePanel.getByRole('button', { name: '重新读取' }).click();
+        await runtimePanel.getByTestId('workers-state').getByText('已读取', { exact: true })
+          .waitFor({ timeout: 15000 });
+        assert.equal(await runtimePanel.getByTestId('worker-reap').isDisabled(), false);
+        assert.equal(await runtimePanel.getByTestId('worker-row').count(), serverWorkers.workers.length);
+      }
+
       assert.deepEqual(pageErrors, []);
-      // 「零错误」必须靠区分来源，而不是靠过滤堆出来。只有三类允许出现：
+      // 「零错误」必须靠区分来源，而不是靠过滤堆出来。只有四类允许出现：
       //
       // 1. 浏览器自动请求的 /favicon.ico：页面模板未声明图标，浏览器「有时」会自动
       //    请求并得到 404。图标声明与 CSP 响应头都不在本次 UIG 面板的改动范围内。
@@ -377,26 +540,33 @@ try {
       //    会重新请求该预览并正常收到 409（服务端如实拒绝），这是被验证的既有行为。
       // 3. 本测试自己注入的 503：验证「状态未知不得伪装成未冻结」时用 page.route
       //    把策略面读成 503，面板必须如实显示未知。
+      // 4. 本测试自己注入的 503：验证「未知态不得盲变更」时把 Worker 列表读成 503，
+      //    运行时面板必须清空旧快照并禁用排水 / 回收。
       //
       // 其余任何失败请求或 console.error 都是缺陷，包括新增面板发出的任何请求。
       const faviconUrl = `${origin}/favicon.ico`;
       const policiesUrl = `${origin}/api/v1/auto-policies`;
+      const workersListUrl = `${origin}/api/v1/workers`;
       const isFavicon = (url: string) => url === faviconUrl;
       const isIntegrityProbe = (url: string, status: number) =>
         status === 409 && url.includes('/preview/');
       const isInjectedPolicyFailure = (url: string, status: number) =>
         status === 503 && url === policiesUrl;
+      const isInjectedWorkersFailure = (url: string, status: number) =>
+        status === 503 && url === workersListUrl;
       const unexpectedFailures = failedResponses.filter(item =>
         !isFavicon(item.url)
         && !isIntegrityProbe(item.url, item.status)
-        && !isInjectedPolicyFailure(item.url, item.status));
-      assert.deepEqual(unexpectedFailures, [], '除上述三类刻意制造的情形外，页面不得出现失败请求');
+        && !isInjectedPolicyFailure(item.url, item.status)
+        && !isInjectedWorkersFailure(item.url, item.status));
+      assert.deepEqual(unexpectedFailures, [], '除上述四类刻意制造的情形外，页面不得出现失败请求');
       const faviconNoise = 'Failed to load resource: the server responded with a status of 404 (Not Found)';
       const consoleDefects = consoleErrors.filter(message => {
         if (message.text === faviconNoise && isFavicon(message.url)) return false;
         // 篡改探查触发的预览 409 与注入的 503 同样会被记成资源加载失败，按来源 URL 排除。
         if (message.text.startsWith('Failed to load resource:') && message.url.includes('/preview/')) return false;
         if (message.text.startsWith('Failed to load resource:') && message.url === policiesUrl) return false;
+        if (message.text.startsWith('Failed to load resource:') && message.url === workersListUrl) return false;
         return true;
       });
       assert.deepEqual(
@@ -425,6 +595,31 @@ try {
           unfreezeVerifiedByServer: thawedState.globalFreeze === false,
           unknownStateVerified: true,
           autoPolicyMs,
+        },
+        platformRuntime: {
+          foldedRequests: 0,
+          workers: {
+            serverTotal: serverWorkers.summary.total,
+            shownRows: shownWorkers.length,
+            activeWorkers: activeWorkers.length,
+            matchedServer: true,
+          },
+          plugins: {
+            serverLoaded: catalog.plugins.length,
+            serverRejected: catalog.rejected.length,
+            complianceAuditLoaded: auditPlugin !== undefined,
+            entrySha256: auditPlugin.entrySha256,
+            externalActionNotice: true,
+          },
+          optimizer: {
+            tracks: optimizerSnapshot.tracks.length,
+            selectedTrack: optimizerSnapshot.allocation.selectedTrack,
+            reason: optimizerSnapshot.allocation.reason,
+            digest: shownDigest,
+            digestMatchesServer: shownDigest === optimizerSnapshot.allocation.digest,
+          },
+          unknownStateVerified: true,
+          runtimePanelMs,
         },
         pageErrors,
         consoleErrors,
