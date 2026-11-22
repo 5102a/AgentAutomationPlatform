@@ -144,6 +144,11 @@ export function canAutoApproveWithCritic(policy: RoleModelPolicy): boolean {
 // 能改这两份脚本，就能把自己改成「永远通过」。验收侧还会额外做受控副本比对，
 // 见 `src/orchestration/code-workflow.ts` 的 `assertVerifierScriptsTrusted`。
 //
+// 注意：`src/server/http.ts` 也在本清单内。历史上两条 patch 选题（11-sse-heartbeat、
+// 12-preview-cache）走的是「监督进程持有精确 before/after 字节」的定向补丁通道，
+// 由 `plan.ts` 的 `expectedChanges` 逐字节核对后才允许晋级，不经过
+// `assertMutableChangeSet`；这不是放行候选自改，而是把改动内容钉死在监督进程手里。
+//
 // M4（v13）追加：零停机迁移静态门禁（`check-migration-safety.mjs`）与它守护的
 // 多 Worker 注册表、域插件沙箱、受控优化器护栏。这些文件一旦可被候选改写，
 // 「迁移不许破坏滚动升级」「插件必须沙箱化」「优化器不得放宽统计门禁」三条
@@ -171,6 +176,21 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/rsi/stats-gate.ts',
   'src/rsi/plugin-sandbox.ts',
   'src/rsi/digester.ts',
+  // Wave 1C（P1-1）：自迭代的「定义与裁决面」本身。这些文件决定派发什么、按什么
+  // 题面与判据派发、统计门禁如何裁决、连续选题如何落库、T3 会话是否可续用。
+  // 任何一份被候选改写，都能让「选题定义、门禁阈值、会话准入」退化成候选自己
+  // 起草的规则书：例如把 `stats-gate.ts` 的阈值放宽，或把 `continuous.ts` 的
+  // 选题来源改成自己刚写入的记录。与 `runner.ts`/`review.ts` 同类，必须在 TCB 内。
+  'src/rsi/plan.ts',
+  'src/rsi/business-track.ts',
+  'src/rsi/roadmap.ts',
+  'src/rsi/continuous.ts',
+  'src/rsi/t3-session.ts',
+  'src/rsi/herdr-batch.ts',
+  // 任务内核的写入口与服务端 HTTP 边界：派单、租约、对账与只读投影都从这里进出，
+  // 候选能改就能伪造 Visa 之外的回执或放宽边界校验。
+  'src/postgres/tasks.ts',
+  'src/server/http.ts',
   'src/postgres/ledger.ts',
   'src/postgres/migrate.ts',
   'src/postgres/approvals.ts',
@@ -208,12 +228,41 @@ const TCB_PREFIXES = TCB_IMMUTABLE_PATHS
   .filter(path => path.endsWith('/'))
   .map(path => path.toLowerCase());
 
-// 归一化仓库相对路径。非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）
-// 一律返回 undefined，调用方按“受保护”处理，绝不猜测用户意图。
+// 任何非 ASCII 字符，只要它「看起来像分隔符」，整条路径就按非法处理。
+//
+// 覆盖两类：
+// 1. NFKC 会折叠成 `/` 或 `\` 的兼容字符（全角 `／` `＼`）；
+// 2. NFKC 不折叠、但在视觉上与 `/` 无差别的斜杠变体（分数斜杠 `⁄`、数学斜杠
+//    `∕`、big solidus `⧸`、box drawing `╱`）。它们进不了 TCB 精确匹配，但会
+//    进文件系统：在 Linux/mac 上 `src/rsi/policy.ts` 与 `src⁄rsi⁄policy.ts` 是
+//    两个不同的路径，评审者与运维会看错。真实仓库路径只会用 ASCII 分隔符，
+//    所以这类字符一律按非法处理，宁可多拦不可漏拦。
+const LOOKALIKE_SEPARATORS = new Set(['⁄', '∕', '⧸', '╱', '／', '＼']);
+function hasFoldedSeparator(value: string): boolean {
+  for (const char of value) {
+    if ((char.codePointAt(0) ?? 0) < 0x80) continue;
+    if (LOOKALIKE_SEPARATORS.has(char)) return true;
+    const folded = char.normalize('NFKC');
+    if (folded.includes('/') || folded.includes('\\')) return true;
+  }
+  return false;
+}
+
+// 归一化仓库相对路径。非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串、
+// 可折叠成全角分隔符的兼容字符）一律返回 undefined，调用方按“受保护”处理，
+// 绝不猜测用户意图。
+//
+// 先做 Unicode NFKC 归一化：全角字母与兼容字符（例如 `ｓｒｃ`）只有折叠成 ASCII
+// 之后才会命中 TCB 精确路径，否则「全角写法」与「ASCII 写法」在库里是同一条
+// 红线、在比较时却是两个字符串，形成一处不对称缺口。折叠后必须重新做全部非法
+// 判定：NFKC 会把全角 `／` 变成 `/`，不能让全角斜杠伪装成合法分隔符。
 function normalizeRelativePath(relativePath: string): string | undefined {
   if (typeof relativePath !== 'string') return undefined;
-  const value = relativePath.trim();
+  if (hasFoldedSeparator(relativePath)) return undefined;
+  const value = relativePath.normalize('NFKC').trim();
   if (value === '') return undefined;
+  // 折叠后再查一次：极端组合可能让多个字符拼出分隔符。
+  if (hasFoldedSeparator(value)) return undefined;
   if (value.includes('\\')) return undefined;
   if (value.startsWith('/') || value.startsWith('//')) return undefined;
   if (/^[A-Za-z]:/.test(value)) return undefined;

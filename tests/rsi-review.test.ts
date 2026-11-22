@@ -18,6 +18,7 @@ import {
 import { heartbeatStage, previewCacheStage, stages, continuousTopics, harnessContextStage, harnessGuardrailsStage, harnessSkillsStage, isPatchStage, isScopedStage, isPathAllowed, scopedTopic } from '../src/rsi/plan.ts';
 import { continuousWorkOrders, loadImprovementGoal, readContinuousRsi, selectImprovementTrace } from '../src/rsi/continuous.ts';
 import { assertMutableChangeSet, buildBlindPrompt, runtimeHarnessRoot } from '../src/rsi/runner.ts';
+import { isTcbProtected } from '../src/rsi/policy.ts';
 import { PgTasks } from '../src/postgres/tasks.ts';
 import { createApi } from '../src/server/http.ts';
 
@@ -119,6 +120,31 @@ test('新 Harness 配方已登记且要求真实基线改进', () => {
       assert.match(verifyReview({ ...receiptOf(improving), checks: { ...checks, [check]: false } }, expectedReview) ?? '',
         /未通过项/, check);
     }
+  }
+});
+
+/* -------------------------------------- P0-2：scoped 白名单的真实作用域收口 */
+
+test('scoped 白名单不得包含 TCB 红线：15-harness-guardrails 不能改自己的判据', () => {
+  // 这是本轮 P0-2 的根因回归：白名单曾把 check-harness.mjs 与 windows.pyw 放进去，
+  // 「候选可改判据」的硬边界因此静默失效。白名单与 TCB 是两套独立的数据，
+  // 任何一侧单独失效都必须被另一方兜住。
+  for (const scopedStage of [harnessContextStage, harnessSkillsStage, harnessGuardrailsStage] as const) {
+    const spec = scopedTopic(scopedStage);
+    for (const allowed of spec.allowedPaths) {
+      const probe = allowed.endsWith('/') ? `${allowed}__tcb_probe__.ts` : allowed;
+      assert.equal(isTcbProtected(probe), false, `${scopedStage} 的 ${allowed} 命中 TCB`);
+    }
+  }
+  // 逐条点名被移出的两个文件：它们现在既不在白名单内，也无法通过 isPathAllowed。
+  for (const removed of ['scripts/check-harness.mjs', 'scripts/windows.pyw']) {
+    assert.equal(scopedTopic(harnessGuardrailsStage).allowedPaths.includes(removed), false, removed);
+    assert.equal(isPathAllowed(harnessGuardrailsStage, removed), false, removed);
+    assert.equal(isTcbProtected(removed), true, removed);
+  }
+  // 仍然保留的非 TCB 资产不受影响。
+  for (const kept of ['package.json', 'tests/harness.test.ts', 'docs/harness.md']) {
+    assert.equal(isPathAllowed(harnessGuardrailsStage, kept), true, kept);
   }
 });
 

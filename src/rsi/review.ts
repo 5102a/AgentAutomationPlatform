@@ -486,7 +486,23 @@ export interface ReviewRecord {
   readonly updatedAt: string;
 }
 
-const reviewLock = 92614009;
+// 独立评测尝试的串行化锁键。
+//
+// 键空间登记（单参 bigint 与双参 (int, int) 在本仓库里是两个互不相交的命名空间，
+// 这里用的是双参形式 `pg_advisory_xact_lock(<键>, hashtext(<评测绑定>))`）：
+//   92614001 迁移、92614002 RSI 主进程、92614003 委派、92614004 图编辑、
+//   92614005..92614008 账本、92614009 共享上下文、92614010 审批、
+//   92614011 共享资源、92614012 自动放行策略、92614013 Worker 池、
+//   92614014 开发轨道、92614015 独立评测尝试（本模块）。
+//
+// Wave 1C（P2-1）：此前这里写的是 92614009，与 `src/postgres/context.ts:60` 的
+// `CONTEXT_VERSION_LOCK` 撞在同一个键空间里。两者都是双参锁且第二参是 hashtext，
+// 现实中几乎不可能真的撞到同一对 (键, 哈希)，但「撞键」意味着任何一次重构都可能
+// 让两个毫不相干的子系统互相阻塞，且从锁等待日志上完全看不出来。迁移到本模块
+// 独占的 92614015 是最小且可核验的修法。
+export const RSI_REVIEW_ADVISORY_LOCK = 92614015;
+// 内部引用旧名，避免两处常量漂移。
+const reviewLock = RSI_REVIEW_ADVISORY_LOCK;
 
 function reviewOf(row: ReviewRow): ReviewRecord {
   return {

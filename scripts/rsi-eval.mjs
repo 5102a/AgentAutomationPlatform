@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { appendFile, copyFile, lstat, mkdir, mkdtemp, open, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 // Independent, supervisor-owned evaluation. argv is fixed by the Runner; the
 // Runner has already verified the exact expected bytes and change scope in a
@@ -239,24 +239,37 @@ const COPY_SKIP = name => name === 'node_modules' || name === '.git' || name ===
   name === 'dist' || name === 'test-results' || name === '__pycache__' ||
   name === '.env' || name.startsWith('.env.');
 
-// The candidate's own guardrail must pass on an untouched copy and fail on each
-// injected violation. A copy that is not link-complete is not a control, so the
-// clean baseline run is required before the injections count.
+// ---------------------------------------------------------------------------
+// 受控护栏检查器（P0-3 修复的核心）
+//
+// 这里是本文件唯一允许执行的工程检查器：随本脚本一起随发行冻结的主仓副本。
+// 候选自带的 `scripts/check-harness.mjs` 一律不执行、不导入、不拷进控制副本
+// 当判据用——否则候选只要把 `check-harness.mjs` 改成「永远 exit 0」，自评就通过。
+//
+// 用法固定为 `node <主仓副本> --root <目录>`：检查器对 `--root` 指向的目录做
+// 静态检查，自身代码永远来自受控副本。
+// ---------------------------------------------------------------------------
+const CONTROLLED_HARNESS_SCRIPT = join(dirname(fileURLToPath(import.meta.url)), 'check-harness.mjs');
+
+function runControlledHarness(rootDir) {
+  return runFile(process.execPath, [CONTROLLED_HARNESS_SCRIPT, '--root', rootDir],
+    { cwd: rootDir, timeout: 25000 });
+}
+
 async function guardrailCatchesViolations(candidate) {
-  const script = join(candidate, 'scripts', 'check-harness.mjs');
-  if (!await exists(script)) return false;
+  // 候选必须交付了自己的检查器：这是选题 15 的交付物本身。但它只被拿来
+  // 「确认存在」，绝不作为判据执行。
+  const candidateScript = join(candidate, 'scripts', 'check-harness.mjs');
+  if (!await exists(candidateScript)) return false;
+
   const temporary = await mkdtemp(join(tmpdir(), 'aap-rsi-harness-'));
   try {
     // Copy the whole tree (minus heavy/ignored directories) so every document link
-    // the guardrail validates still has a real target inside the copy.
+    // the guardrail validates still has a real target inside the copy. 候选自带的
+    // scripts/check-harness.mjs 会随树一起拷过来，但这不影响判据：控制副本使用
+    // CONTROLLED_HARNESS_SCRIPT，落在临时目录之外。
     await copyTree(candidate, temporary, COPY_SKIP);
-    const copied = join(temporary, 'scripts', 'check-harness.mjs');
-    if (!await exists(copied)) {
-      await mkdir(dirname(copied), { recursive: true });
-      await copyFile(script, copied);
-    }
-    const run = () => runFile(process.execPath, [copied, '--root', temporary],
-      { cwd: temporary, timeout: 25000 });
+    const run = () => runControlledHarness(temporary);
     // The untouched copy must be clean, otherwise a later non-zero proves nothing.
     if ((await run()).code !== 0) return false;
 
@@ -368,12 +381,11 @@ async function skillsIndexed() {
   return linksToSkills(await textOf(agents), agents) && linksToSkills(await textOf(docs), docs);
 }
 
+// 候选自己的检查器只被「确认交付」，绝不作为判据执行（见上方
+// CONTROLLED_HARNESS_SCRIPT 的说明）：`--root` 指向候选，判据代码来自受控副本。
 async function guardrailRunsClean() {
   try {
-    const script = join(candidate, 'scripts', 'check-harness.mjs');
-    if (!await exists(script)) return false;
-    return (await runFile(process.execPath, [script, '--root', candidate],
-      { cwd: candidate, timeout: 25000 })).code === 0;
+    return (await runControlledHarness(candidate)).code === 0;
   } catch {
     return false;
   }

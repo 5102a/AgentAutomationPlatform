@@ -22,11 +22,31 @@ export async function loadImprovementGoal(file: string) {
   return policy;
 }
 
+// 预览选题的证据来自线上服务的真实响应头，因此需要探活端口。
+//
+// Wave 1C（P2-4）：默认仍取 `AAP_PORT` 再回退 8786（生产端口），但允许调用方
+// 显式传入端口。回归与隔离试跑只能碰自己的 dev 端口，一旦把探活写死在 8786，
+// 测试要么打到真实线上服务（读生产状态、污染证据），要么只能整体跳过。端口
+// 只在函数参数缺省时读环境变量，调用方给了值就绝不回退。
+export function previewProbePort(explicit?: number): number {
+  if (explicit !== undefined) {
+    if (!Number.isInteger(explicit) || explicit < 1 || explicit > 65535) {
+      throw new RangeError('预览探活端口必须是 1..65535 的整数。');
+    }
+    return explicit;
+  }
+  const raw = process.env.AAP_PORT;
+  if (raw === undefined || raw.trim() === '') return 8786;
+  const parsed = Number(raw);
+  // 环境变量写坏时 fail-closed 到默认生产端口，而不是拼出一个非法 URL。
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : 8786;
+}
+
 export async function selectImprovementTrace(
   pool: Pool,
   stage: ContinuousStage,
   head: (path: string) => Promise<Response> = path =>
-    fetch(`http://127.0.0.1:${process.env.AAP_PORT ?? 8786}${path}`, {
+    fetch(`http://127.0.0.1:${previewProbePort()}${path}`, {
       method: 'HEAD', signal: AbortSignal.timeout(5000), redirect: 'error',
     }),
 ): Promise<TraceReference | undefined> {

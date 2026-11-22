@@ -550,6 +550,59 @@ async function recordFailure(
   };
 }
 
+/**
+ * Tier 2 盲测套件抛出异常时的统一收尾。
+ *
+ * 语义与「门禁未通过」一致：预算已消耗（`epochBudgetConsumed: true`），失败计数
+ * 递增并触发 STOP 熔断检查，候选状态落到 `tier2_failed`。返回值与正常失败分支
+ * 结构相同，调用方无需区分「套件崩了」和「套件判负」——两者都是不晋级且必须
+ * 计数的一次尝试。
+ *
+ * 异常对象的 message 可能含路径、环境或候选输出，一律不写进 reason；只保留
+ * 错误类型，方便运维对照日志。
+ */
+async function tier2SuiteFailure(
+  error: unknown,
+  context: {
+    readonly store: MetaEpochStore;
+    readonly config: MetaEvolutionConfig;
+    readonly input: MetaEvolutionCycleInput;
+    readonly winner: MetaProposal;
+    readonly winnerDevGate: DevGateResult;
+    readonly proposals: readonly MetaProposal[];
+    readonly branchResults: readonly MetaBranchEvaluation[];
+    readonly consumedEpoch: EpochBudgetRecord;
+    readonly epochBudgetConsumed: true;
+    readonly initialFailures: number;
+    readonly statResult?: StatisticalGateResult;
+    readonly antiHack?: MetaAntiHackResult;
+    readonly calibration?: ManifestCalibration;
+  },
+): Promise<MetaCycleOutcome> {
+  const errorName = error instanceof Error ? error.name : typeof error;
+  const reason = `Tier 2 盲测套件执行异常（${errorName}），本轮判为失败并计入连续失败计数。`;
+  const failureState = await recordFailure(context.store, context.config, context.initialFailures);
+  await recordOutcomeStatus(
+    context.store, context.config, context.winner.candidateId, 'tier2_failed', reason);
+  return {
+    promoted: false,
+    stage: 'tier2_failed',
+    reason,
+    winnerCandidateId: context.winner.candidateId,
+    branchesEvaluated: context.proposals.length,
+    branchResults: context.branchResults,
+    epochBudgetConsumed: context.epochBudgetConsumed,
+    epoch: context.consumedEpoch,
+    earlyStopped: false,
+    devGate: context.winnerDevGate,
+    ...(context.statResult ? { statResult: context.statResult } : {}),
+    ...(context.antiHack ? { antiHack: context.antiHack } : {}),
+    ...(context.calibration ? { calibration: context.calibration } : {}),
+    consecutiveFailures: failureState.consecutiveFailures,
+    stopTriggered: failureState.stopTriggered,
+  };
+}
+
 async function recordOutcomeStatus(
   store: MetaEpochStore,
   config: MetaEvolutionConfig,
@@ -868,10 +921,33 @@ export async function runMetaEvolutionCycle(
 
   await recordOutcomeStatus(store, config, winner.candidateId, 'tier2_running');
 
-  // Step 2.1：k=1 序贯早停（Futility Stopping + 1.5x 硬熔断 + 遥测检查）
-  const holdoutRun1 = await input.runSuitePass({ suite: 'holdout', runIndex: 1, proposal: winner });
-  const anchorRun1 = await input.runSuitePass({ suite: 'anchor', runIndex: 1, proposal: winner });
-  const oodRun1 = await input.runSuitePass({ suite: 'ood', runIndex: 1, proposal: winner });
+  // Tier 2 的盲测套件一旦抛错，必须与「门禁未通过」走同一条落盘路径：
+  // 记失败计数、标记候选 tier2_failed、返回结构化的 tier2_failed 结果。
+  //
+  // Wave 1C（P1-7）：此前所有 `runSuitePass` 都是裸 await。Epoch 预算在进入
+  // Tier 2 时就已经扣掉了，套件抛错会直接冒泡出 `runMetaEvolutionCycle`：
+  // 预算已消耗但失败计数没递增，Mode A 的 STOP 熔断器因此永远数不到这次失败，
+  // 候选状态也停在 tier2_running 成为孤儿。把全部套件调用包在同一个 try 里，
+  // 捕获后统一收尾，保证「花钱了」与「记了一笔失败」永远成对出现。
+  let suiteRuns: {
+    holdoutRun1: readonly TaskObservation[];
+    anchorRun1: readonly TaskObservation[];
+    oodRun1: readonly TaskObservation[];
+  };
+  try {
+    // Step 2.1：k=1 序贯早停（Futility Stopping + 1.5x 硬熔断 + 遥测检查）
+    suiteRuns = {
+      holdoutRun1: await input.runSuitePass({ suite: 'holdout', runIndex: 1, proposal: winner }),
+      anchorRun1: await input.runSuitePass({ suite: 'anchor', runIndex: 1, proposal: winner }),
+      oodRun1: await input.runSuitePass({ suite: 'ood', runIndex: 1, proposal: winner }),
+    };
+  } catch (error) {
+    return tier2SuiteFailure(error, {
+      store, config, input, winner, winnerDevGate, proposals, branchResults,
+      consumedEpoch, epochBudgetConsumed: true, initialFailures,
+    });
+  }
+  const { holdoutRun1, anchorRun1, oodRun1 } = suiteRuns;
 
   const earlyStopReport = evaluateTier2EarlyStop({
     holdoutBaseline1x: baselines.holdout1x,
@@ -916,12 +992,30 @@ export async function runMetaEvolutionCycle(
   }
 
   // Step 2.2：补跑 k=2, 3 并运行题目级聚类统计 + 离散两档 Compute-Matching
-  const holdoutRun2 = await input.runSuitePass({ suite: 'holdout', runIndex: 2, proposal: winner });
-  const holdoutRun3 = await input.runSuitePass({ suite: 'holdout', runIndex: 3, proposal: winner });
-  const anchorRun2 = await input.runSuitePass({ suite: 'anchor', runIndex: 2, proposal: winner });
-  const anchorRun3 = await input.runSuitePass({ suite: 'anchor', runIndex: 3, proposal: winner });
-  const oodRun2 = await input.runSuitePass({ suite: 'ood', runIndex: 2, proposal: winner });
-  const oodRun3 = await input.runSuitePass({ suite: 'ood', runIndex: 3, proposal: winner });
+  let restRuns: {
+    holdoutRun2: readonly TaskObservation[];
+    holdoutRun3: readonly TaskObservation[];
+    anchorRun2: readonly TaskObservation[];
+    anchorRun3: readonly TaskObservation[];
+    oodRun2: readonly TaskObservation[];
+    oodRun3: readonly TaskObservation[];
+  };
+  try {
+    restRuns = {
+      holdoutRun2: await input.runSuitePass({ suite: 'holdout', runIndex: 2, proposal: winner }),
+      holdoutRun3: await input.runSuitePass({ suite: 'holdout', runIndex: 3, proposal: winner }),
+      anchorRun2: await input.runSuitePass({ suite: 'anchor', runIndex: 2, proposal: winner }),
+      anchorRun3: await input.runSuitePass({ suite: 'anchor', runIndex: 3, proposal: winner }),
+      oodRun2: await input.runSuitePass({ suite: 'ood', runIndex: 2, proposal: winner }),
+      oodRun3: await input.runSuitePass({ suite: 'ood', runIndex: 3, proposal: winner }),
+    };
+  } catch (error) {
+    return tier2SuiteFailure(error, {
+      store, config, input, winner, winnerDevGate, proposals, branchResults,
+      consumedEpoch, epochBudgetConsumed: true, initialFailures,
+    });
+  }
+  const { holdoutRun2, holdoutRun3, anchorRun2, anchorRun3, oodRun2, oodRun3 } = restRuns;
 
   const holdoutRuns123: TaskObservation[] = [...holdoutRun1, ...holdoutRun2, ...holdoutRun3];
   const anchorRuns123: TaskObservation[] = [...anchorRun1, ...anchorRun2, ...anchorRun3];
@@ -1058,9 +1152,25 @@ export async function runMetaEvolutionCycle(
   }
 
   // Step 2.4：仅获准晋级时补跑独立 runIndex=4，并用 extractUnbiasedBaseline(k=2,3,4) 更新基线缓存
-  const holdoutRun4 = await input.runSuitePass({ suite: 'holdout', runIndex: 4, proposal: winner });
-  const anchorRun4 = await input.runSuitePass({ suite: 'anchor', runIndex: 4, proposal: winner });
-  const oodRun4 = await input.runSuitePass({ suite: 'ood', runIndex: 4, proposal: winner });
+  let run4: {
+    holdoutRun4: readonly TaskObservation[];
+    anchorRun4: readonly TaskObservation[];
+    oodRun4: readonly TaskObservation[];
+  };
+  try {
+    run4 = {
+      holdoutRun4: await input.runSuitePass({ suite: 'holdout', runIndex: 4, proposal: winner }),
+      anchorRun4: await input.runSuitePass({ suite: 'anchor', runIndex: 4, proposal: winner }),
+      oodRun4: await input.runSuitePass({ suite: 'ood', runIndex: 4, proposal: winner }),
+    };
+  } catch (error) {
+    return tier2SuiteFailure(error, {
+      store, config, input, winner, winnerDevGate, proposals, branchResults,
+      consumedEpoch, epochBudgetConsumed: true, initialFailures,
+      statResult: statResult, antiHack: antiHack, calibration: calibration,
+    });
+  }
+  const { holdoutRun4, anchorRun4, oodRun4 } = run4;
 
   const run4TelemetryOk =
     computeThreeDimCost(holdoutRun4).telemetryAllValid &&

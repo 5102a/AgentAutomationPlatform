@@ -891,3 +891,141 @@ test('Epoch 换代跨代锚定对照：准确度量 Incumbent vs Baseline_0 在�
   assert.equal(converted[1]?.passed, false);
   assert.equal(converted[1]?.telemetryValid, false);
 });
+
+// ---------------------------------------------------------------------------
+// P1-7：Tier 2 盲测套件抛异常必须落盘失败状态并递增熔断计数
+// ---------------------------------------------------------------------------
+
+/** Tier 2 全链路都能通过的套件替身；`failOn` 指定的请求会抛错。 */
+function suitePassThrough(overrides: {
+  dev: readonly TaskObservation[];
+  holdout: readonly TaskObservation[];
+  anchor: readonly TaskObservation[];
+  ood: readonly TaskObservation[];
+}) {
+  return async (req: SuitePassRequest): Promise<readonly TaskObservation[]> => {
+    if (req.suite === 'dev') {
+      if (req.runIndex !== 1) throw new Error('dev 只跑 k=1');
+      return overrides.dev;
+    }
+    const pool = req.suite === 'holdout' ? overrides.holdout
+      : req.suite === 'anchor' ? overrides.anchor : overrides.ood;
+    return sliceRun(pool, req.runIndex);
+  };
+}
+
+test('Tier 2 k=1 套件抛异常：扣掉的 Epoch 预算必须有失败计数相伴，候选落 tier2_failed', async () => {
+  const { store, state } = createMemoryStore({ mode: 'mode-a', maxEvals: 5, consecutiveFailures: 0 });
+  const pass = suitePassThrough({
+    dev: buildObs('d', [1, 1, 1, 1, 0], BASE_COST, [1]),
+    holdout: buildObs('h', [...rep(3, 15), ...rep(0, 5)], scale(0.95), [1, 2, 3]),
+    anchor: buildObs('a', rep(3, 10), BASE_COST, [1, 2, 3]),
+    ood: buildObs('o', rep(3, 16), BASE_COST, [1, 2, 3]),
+  });
+
+  const outcome = await runMetaEvolutionCycle({
+    config: makeConfig(modeAPolicy()),
+    store,
+    baselines: defaultBaselines(),
+    proposal: makeProposal({ candidateId: 'cand-suite-crash-k1' }),
+    runTier0Checks: async () => PASSING_TIER0,
+    runSuitePass: async req => {
+      if (req.suite === 'holdout' && req.runIndex === 1) {
+        throw new Error('盲测沙箱崩了：/secret/path 与凭据内容不得进 reason');
+      }
+      return pass(req);
+    },
+    runAntiHack: async () => PASSING_ANTIHACK,
+  });
+
+  assert.equal(outcome.promoted, false);
+  assert.equal(outcome.stage, 'tier2_failed');
+  assert.equal(outcome.epochBudgetConsumed, true, '预算已在进入 Tier 2 时扣减');
+  assert.equal(outcome.consecutiveFailures, 1, '套件抛错必须递增连续失败计数');
+  assert.equal(outcome.stopTriggered, false);
+  assert.equal(state.experiment.consecutiveFailures, 1);
+  assert.equal(outcome.winnerCandidateId, 'cand-suite-crash-k1');
+  // 异常详情（路径、凭据片段）绝不写进 reason。
+  assert.equal(outcome.reason.includes('/secret/path'), false);
+  assert.match(outcome.reason, /盲测套件执行异常/);
+  // 候选状态必须被显式收尾，不能停在 tier2_running 成为孤儿。
+  assert.deepEqual(
+    state.candidateStatuses.map(item => `${item.candidateId}:${item.status}`),
+    ['cand-suite-crash-k1:tier2_running', 'cand-suite-crash-k1:tier2_failed'],
+  );
+  // 预算确实被扣了：这正是「必须记一笔失败」的理由。
+  assert.equal(state.consumeCalls, 1);
+  assert.equal((await store.readEpoch('epoch-1')).usedEvals, 1);
+});
+
+test('Tier 2 k=2,3 补跑抛异常同样收尾：连续 3 次由 Mode A STOP 熔断器兜住', async () => {
+  const { store, state } = createMemoryStore({ mode: 'mode-a', maxEvals: 5, consecutiveFailures: 0 });
+  const pass = suitePassThrough({
+    dev: buildObs('d', [1, 1, 1, 1, 0], BASE_COST, [1]),
+    holdout: buildObs('h', [...rep(3, 15), ...rep(0, 5)], scale(0.95), [1, 2, 3]),
+    anchor: buildObs('a', rep(3, 10), BASE_COST, [1, 2, 3]),
+    ood: buildObs('o', rep(3, 16), BASE_COST, [1, 2, 3]),
+  });
+  // Mode A 在人工签发前不跑 k=4，所以三处抛错点全部落在 k=2/k=3 补跑段。
+  const failing: Array<(req: SuitePassRequest) => boolean> = [
+    req => req.suite === 'holdout' && req.runIndex === 2,
+    req => req.suite === 'anchor' && req.runIndex === 2,
+    req => req.suite === 'ood' && req.runIndex === 3,
+  ];
+  let stopTriggered = false;
+  for (const [index, shouldFail] of failing.entries()) {
+    const outcome = await runMetaEvolutionCycle({
+      config: makeConfig(modeAPolicy()),
+      store,
+      baselines: defaultBaselines(),
+      proposal: makeProposal({ candidateId: `cand-suite-crash-${index}` }),
+      runTier0Checks: async () => PASSING_TIER0,
+      runSuitePass: async req => {
+        if (shouldFail(req)) throw new Error('套件崩溃');
+        return pass(req);
+      },
+      runAntiHack: async () => PASSING_ANTIHACK,
+    });
+    assert.equal(outcome.stage, 'tier2_failed', `第 ${index} 处抛错必须落 tier2_failed`);
+    assert.equal(outcome.epochBudgetConsumed, true);
+    assert.equal(outcome.consecutiveFailures, index + 1, '每次抛错都要计数');
+    stopTriggered = outcome.stopTriggered;
+  }
+  assert.equal(state.experiment.consecutiveFailures, 3);
+  assert.equal(stopTriggered, true, 'Mode A 连续 3 次失败后必须触发 STOP 熔断器');
+  assert.deepEqual(
+    state.candidateStatuses.filter(item => item.status === 'tier2_failed').map(item => item.candidateId),
+    ['cand-suite-crash-0', 'cand-suite-crash-1', 'cand-suite-crash-2'],
+  );
+});
+
+test('Tier 2 k=4 无偏基线补跑抛异常：候选不晋级、不写基线缓存、失败仍计入', async () => {
+  const { store, state } = createMemoryStore({ mode: 'mode-b', maxEvals: 5, consecutiveFailures: 0 });
+  const pass = suitePassThrough({
+    dev: buildObs('d', [1, 1, 1, 1, 0], BASE_COST, [1]),
+    holdout: buildObs('h', [...rep(4, 15), ...rep(0, 5)], scale(0.95), [1, 2, 3, 4]),
+    anchor: buildObs('a', rep(4, 10), BASE_COST, [1, 2, 3, 4]),
+    ood: buildObs('o', rep(4, 16), BASE_COST, [1, 2, 3, 4]),
+  });
+
+  const outcome = await runMetaEvolutionCycle({
+    config: makeConfig(modeBPolicy()),
+    store,
+    baselines: defaultBaselines(),
+    proposal: makeProposal({ candidateId: 'cand-run4-crash' }),
+    runTier0Checks: async () => PASSING_TIER0,
+    runSuitePass: async req => {
+      if (req.runIndex === 4) throw new Error('k=4 补跑时沙箱崩了');
+      return pass(req);
+    },
+    runAntiHack: async () => PASSING_ANTIHACK,
+  });
+
+  assert.equal(outcome.promoted, false, 'k=4 抛错绝不能晋级');
+  assert.equal(outcome.stage, 'tier2_failed');
+  assert.equal(outcome.epochBudgetConsumed, true);
+  assert.equal(outcome.consecutiveFailures, 1);
+  assert.equal(state.baselineCache.length, 0, '异常路径不得写入无偏基线缓存');
+  assert.equal(state.candidateStatuses.at(-1)?.status, 'tier2_failed');
+  assert.equal((await store.readEpoch('epoch-1')).usedEvals, 1);
+});

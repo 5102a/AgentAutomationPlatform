@@ -764,6 +764,36 @@ test('TCB 红线覆盖工程检查器：候选与 RSI 都不能改写 check-docs
   assert.equal(isTcbProtected('scripts/check-harness-extra.mjs'), false);
 });
 
+/* ---------------------------- P1-1：自迭代的定义与裁决面同样在 TCB 红线内 */
+
+test('TCB 红线覆盖 RSI 定义/裁决面与任务内核写入口：入参阶段就拒绝放进 allowedPaths', () => {
+  // 这些文件决定「派发什么、按什么判据裁决、会话能否续用」。它们一旦可被候选
+  // 改写，统计门禁、选题来源与会话准入都会退化成候选自己起草的规则书。
+  const decisionSurface = [
+    'src/rsi/plan.ts',
+    'src/rsi/business-track.ts',
+    'src/rsi/roadmap.ts',
+    'src/rsi/continuous.ts',
+    'src/rsi/t3-session.ts',
+    'src/rsi/herdr-batch.ts',
+    'src/postgres/tasks.ts',
+    'src/server/http.ts',
+  ];
+  for (const path of decisionSurface) {
+    assert.equal(isTcbProtected(path), true, `${path} 必须在 TCB 清单内`);
+    assert.equal(isTcbProtected(path.toUpperCase()), true, `${path} 大小写变体同样命中`);
+    assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: [path] })), false,
+      `${path} 不得作为 allowedPaths 通过入参校验`);
+    // 覆盖它的目录条目同样会被拒绝（否则改一行就能把整目录放进来）。
+    const directory = `${path.slice(0, path.lastIndexOf('/'))}/`;
+    assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: [directory] })), false,
+      `${directory} 不得作为 allowedPaths 通过入参校验`);
+  }
+  // fail-closed 不等于「什么都拦」：同目录的非信任边界文件仍可正常受理。
+  assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['src/rsi/plan-extra.ts'] })), true);
+  assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['src/feature/'] })), true);
+});
+
 test('harness-check 跑主仓受控脚本并以 --root 指向候选，docs-check 只在内容一致时执行工作树副本', () => {
   const installRoot = process.platform === 'win32' ? 'C:\\repo' : '/repo';
   const worktreePath = process.platform === 'win32' ? 'C:\\repo-wt' : '/repo-wt';

@@ -1,3 +1,5 @@
+import { isTcbProtected } from './policy.ts';
+
 export const stages = [
   { id: '01-cursor-query', title: '重连只读取事件游标' },
   { id: '02-drain-backlog', title: '积压事件连续分页' },
@@ -72,16 +74,17 @@ const harnessSkillsBrief = `构建仓库级 AI Skills 体系。你是 DeepSeek �
 
 只允许修改下列白名单内的仓库相对路径，不得改动源码、脚本、测试或迁移。验证由监督进程独立完成，你不得自行运行命令或提交。完成后报告改动文件与验证方法，勿自行提交。`;
 
-const harnessGuardrailsBrief = `建立可执行的工程 Harness 护栏检查。你是 DeepSeek 开发执行者，当前隔离工作树只做工程 Harness 选题 15-harness-guardrails。先读 AGENTS.md、package.json、scripts/check-docs.mjs、scripts/windows.pyw、src/postgres/migrate.ts、docs/operations.md、tests/release.test.ts，确认真实结构再动手。
+const harnessGuardrailsBrief = `强化并回归既有工程 Harness 护栏检查。你是 DeepSeek 开发执行者，当前隔离工作树只做工程 Harness 选题 15-harness-guardrails。先读 AGENTS.md、package.json、tests/harness.test.ts、docs/operations.md，确认真实结构再动手。
 
-目标：把工程约束变成可执行、可回归的静态检查。要求：
-1 新建 scripts/check-harness.mjs，只使用 node:* 标准库，零外部依赖，支持可选参数 --root <目录>（默认项目根目录）。依次检查：① AGENTS.md、CLAUDE.md、docs/README.md、docs/harness.md 存在，且 README.md、AGENTS.md、docs/**/*.md 与 .agents/skills/**/SKILL.md 中所有库内相对链接和 Markdown 锚点有效，拒绝绝对路径与越界链接；② .agents/skills/*/SKILL.md 均具备合法 YAML frontmatter，name 等于目录名，description 非空且至少 10 个字符；③ packages/core/package.json 不含 dependencies（或为空对象），且 packages/core/src/**/*.ts 的静态 import/export from 只允许 node:* 或 ./、../ 相对路径；④ apps/uig/src/**/*.{ts,tsx} 不得导入 src/ 路径或 pg、fastify；⑤ migrations/*.sql 序号前缀递增且全部在 src/postgres/migrate.ts 中登记；⑥ 全部通过时打印中文摘要并以退出码 0 退出，任一失败时打印中文违规项并以非 0 退出码退出。
-2 在 package.json 的 scripts 中增加 "check:harness": "node scripts/check-harness.mjs"，并在 scripts.test 中追加 tests/harness.test.ts，保留原有全部测试文件。
-3 在 scripts/windows.pyw 的 mode 分支中新增 elif mode == "harness-check": run([NODE, ROOT / "scripts/check-harness.mjs"], log, check=True)。
-4 新建 tests/harness.test.ts，使用 node:test 与 node:assert/strict，spawn/execFile 必须带 windowsHide: true；验证 scripts/check-harness.mjs 在本仓库以退出码 0 结束，并至少覆盖两个负向用例：在临时目录副本中给 packages/core/src 注入外部包 import，以及破坏 Skill frontmatter，断言脚本返回非 0 退出码并清理临时目录。
-5 更新 docs/harness.md、docs/operations.md 与 AGENTS.md，补充 harness-check 校验入口说明，保持全部链接有效。
+重要边界：scripts/check-harness.mjs 与 scripts/windows.pyw 是永久不可自改的 TCB 红线（它们是验收判据与隐藏进程链本身），本选题不得修改它们，也不得修改 migrations/。你只能在白名单内的非 TCB 文件上工作。
 
-只允许修改下列白名单内的仓库相对路径，不得改动其他源码。验证由监督进程独立完成，你不得自行运行命令或提交。完成后报告改动文件与验证方法，勿自行提交。`;
+目标：在不触碰 TCB 的前提下让工程护栏可回归、可执行。要求：
+1 扩充 tests/harness.test.ts：使用 node:test 与 node:assert/strict，spawn/execFile 必须带 windowsHide: true。必须覆盖至少三类用例：① scripts/check-harness.mjs 在本仓库以退出码 0 结束；② 在临时目录副本中给 packages/core/src 注入外部包 import，断言脚本返回非 0 退出码；③ 破坏 .agents/skills/*/SKILL.md 的 frontmatter，断言脚本返回非 0 退出码。每个用例结束必须清理临时目录，失败路径也要清理。
+2 确认 package.json 的 scripts["check:harness"] 仍为 node scripts/check-harness.mjs，scripts.test 中仍登记 tests/harness.test.ts；若登记缺失可补齐，但不得改动其它已有脚本或新增依赖。
+3 更新 docs/operations.md 与 docs/harness.md，补充 harness-check 的校验入口、退出码约定与失败处理顺序，保持全部链接有效。
+4 保持既有文档与源码链接全部有效，不得新增死链、绝对路径链接或越界链接。
+
+只允许修改下列白名单内的仓库相对路径，不得改动其他源码、脚本、测试或迁移。验证由监督进程独立完成，你不得自行运行命令或提交。完成后报告改动文件与验证方法，勿自行提交。`;
 
 const scopedSpecs: Readonly<Record<ScopedStage, ScopedTopicSpec>> = {
   [harnessContextStage]: {
@@ -96,13 +99,33 @@ const scopedSpecs: Readonly<Record<ScopedStage, ScopedTopicSpec>> = {
     brief: harnessSkillsBrief,
   },
   [harnessGuardrailsStage]: {
+    // 白名单里刻意不含 scripts/check-harness.mjs 与 scripts/windows.pyw：
+    // 两者都是 TCB 红线（验收判据与隐藏进程链本身），候选不得触碰。留下的
+    // 只是可以合法演进的工程资产：测试、包脚本、文档。
     allowedPaths: [
-      'scripts/check-harness.mjs', 'scripts/windows.pyw', 'package.json', 'tests/harness.test.ts',
+      'package.json', 'tests/harness.test.ts',
       'docs/harness.md', 'docs/operations.md', 'docs/agent-workflow.md', 'AGENTS.md',
     ],
     brief: harnessGuardrailsBrief,
   },
 };
+
+// 防漂移硬断言：模块加载期就核对「作用域白名单」与「TCB 红线」没有交集。
+//
+// 这是本轮 P0-2 的根因：15-harness-guardrails 的白名单曾把 check-harness.mjs 与
+// windows.pyw 放进去，「候选可改自己的判据」这条硬边界就静默失效了。作用域白名单
+// 是人工登记的数据，很容易在下一次选题演进时被顺手扩大；把交叉检测放进模块
+// 加载期，任何一次写入都会让进程直接起不来，而不是带着漏洞跑一整轮。
+for (const [stage, spec] of Object.entries(scopedSpecs) as Array<[ScopedStage, ScopedTopicSpec]>) {
+  for (const allowed of spec.allowedPaths) {
+    // 目录条目自带结尾斜杠，它本身不是一条合法的仓库相对文件路径（会出现空段），
+    // 因此按其下的一个代表性文件判定：该文件命中 TCB，说明整个目录都在 TCB 内。
+    const probe = allowed.endsWith('/') ? `${allowed}__tcb_drift_probe__` : allowed;
+    if (isTcbProtected(probe)) {
+      throw new Error(`作用域白名单越界：${stage} 允许修改的 ${allowed} 命中 TCB 红线，拒绝启动。`);
+    }
+  }
+}
 
 export function scopedTopic(stage: ScopedStage): ScopedTopicSpec {
   return scopedSpecs[stage];

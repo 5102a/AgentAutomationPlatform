@@ -438,7 +438,16 @@ export function evaluateStatisticalGate(input: StatisticalGateInput): Statistica
   const holdoutStat15x = pairedClusterBootstrap(holdoutPair15x.deltas);
   const oodStat = pairedClusterBootstrap(oodPair.deltas);
 
-  // Anchor：基线 3/3 稳定通过的题，候选 k=3 通过次数不得跌至 ≤ 1。
+  // Anchor：基线 3/3 稳定通过的题，候选 k=3 通过次数不得跌至 ≤ 1；此外均值降幅
+  // 不得超过 ANCHOR_MEAN_DROP，且 95% 置信区间不得整体显著为负。
+  //
+  // Wave 1C（P1-6）：原来的判定是
+  //   `anchorStat.ciUpper >= -EPS || anchorStat.mean >= -ANCHOR_MEAN_DROP - EPS`
+  // 用的是 `||`。均值恒有 `ciUpper >= mean`，所以只要 `ciUpper >= -EPS` 成立，
+  // 第二个条件就永远不起作用；当区间整体为负（`ciUpper < 0`）时，第二个条件又
+  // 只要求「均值不太低」。结果是均值跌破 -5%、CI 却恰好贴到 0 的情形被放行——
+  // 那正是「锚定题整体退步但还没退到显著」的窗口，也正是锚定要及时拦下的情形。
+  // 改成 `&&` 之后两个条件各自独立生效：均值降幅有上限，区间也不能整体为负。
   const anchorCandidates = new Map(anchorCand.map(item => [item.taskId, item] as const));
   const frozenViolations = anchorBase
     .filter(item => item.runs === 3 && item.passes === 3)
@@ -448,7 +457,8 @@ export function evaluateStatisticalGate(input: StatisticalGateInput): Statistica
     })
     .map(item => item.taskId);
   const anchorStable = anchorPair.complete && frozenViolations.length === 0 &&
-    (anchorStat.ciUpper >= -EPS || anchorStat.mean >= -ANCHOR_MEAN_DROP - EPS);
+    anchorStat.mean >= -ANCHOR_MEAN_DROP - EPS &&
+    anchorStat.ciUpper >= -EPS;
 
   // 随机 OOD：单侧 90% 下界非劣，且不出现显著回归。
   const oodSignificantRegression = oodStat.mean < -OOD_MARGIN - EPS && oodStat.oneSidedPValue < OOD_REGRESSION_P;

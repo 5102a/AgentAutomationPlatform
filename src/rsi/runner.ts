@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -13,6 +14,7 @@ import {
   type AgentExecutor, type ExecutionIdentity, type HarnessSpec, type WorkOrder,
 } from './executor.ts';
 import { isTcbProtected } from './policy.ts';
+import { auditCandidateDiff } from './anti-hack.ts';
 import { loadImprovementGoal, readContinuousRsi, selectImprovementTrace } from './continuous.ts';
 import { canContinueT3 } from './t3-session.ts';
 import { nextRsiStage, promoteRsi, readRsi, readRsiStage, seedRsi, type RsiRow } from './store.ts';
@@ -95,6 +97,10 @@ export function runtimeHarnessRoot(
 // v6+ 新一代自主实验/进化通道（Track A / Track B）默认要求候选变更集完全落在
 // 可变层，任何 TCB 路径都直接拒绝。历史已登记的 13/14/15 scoped 阶段由调用方
 // 显式传 allowLegacyScoped，保持向后兼容；默认值永远是最严格的一侧。
+//
+// Wave 1C（P0-2）：本函数此前只在单测里被调用，生产主链路走的是「白名单命中即
+// 放行」，等于 TCB 判定在真实派单路径上没生效。现在 `verifyCandidate` 的 scoped
+// 分支强制调用它，与白名单校验形成两道互不依赖的否决。
 export function assertMutableChangeSet(
   files: readonly string[],
   options?: { allowLegacyScoped?: boolean },
@@ -105,6 +111,169 @@ export function assertMutableChangeSet(
       throw new Error(`候选触碰不可自改 TCB 红线（${file}）`);
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// 宿主仓指纹守卫（P0-1 纵深防御）
+//
+// 候选只在 `.local/rsi/<stage>` 的隔离工作树里干活，理论上碰不到宿主仓。但沙箱
+// 是运行时策略，不是物理边界：一次工具权限配置错误、一次新增的白名单命令、一次
+// 候选通过写文件绕过 Read/Edit 限制，都可能让候选直接改写宿主仓的工作区。
+// 因此在派发前冻结宿主仓指纹（HEAD + 工作区脏文件清单），在冻结候选、恢复评测
+// 之前重新采集：只要指纹变了、而且不是干净的线性推进（别的进程正常提交），
+// 就判定为窗口内篡改并阻断晋级，而不是等评测通过后再发现。
+// ---------------------------------------------------------------------------
+
+/** 宿主仓指纹：HEAD、脏文件清单（`git status --porcelain` 逐行）与两者的 SHA-256。 */
+export interface RepoFingerprint {
+  readonly head: string;
+  readonly dirty: readonly string[];
+  readonly sha256: string;
+}
+
+export type GitRunner = (args: string[], cwd: string) => Promise<string>;
+
+const LF = /\r\n/g;
+
+function normalizeStatusLines(text: string): string[] {
+  // 只去掉行尾空白：`git status --porcelain` 的格式是 `XY <path>`，行首的
+  // 状态位（` M`、`??` 等）是数据的一部分，trim 掉会让「已修改」和「未跟踪」
+  // 在指纹里塌成同一种形态。
+  return text.replaceAll(LF, '\n').split('\n').map(line => line.replace(/\s+$/, '')).filter(Boolean);
+}
+
+/** 由 HEAD 与脏文件清单构造指纹。纯函数，便于测试。 */
+export function repoFingerprint(head: string, dirty: readonly string[]): RepoFingerprint {
+  const lines = [...dirty];
+  return {
+    head,
+    dirty: lines,
+    sha256: createHash('sha256').update(`${head}\u0000${lines.join('\n')}`).digest('hex'),
+  };
+}
+
+/** 采集宿主仓指纹。任何 git 失败都向上抛出，调用方按 fail-closed 处理。 */
+export async function computeRepoFingerprint(root: string, run: GitRunner): Promise<RepoFingerprint> {
+  const head = (await run(['rev-parse', 'HEAD'], root)).trim();
+  if (!/^[a-f0-9]{40}$/.test(head)) throw new Error('宿主仓 HEAD 不是完整的提交 SHA');
+  // --untracked-files=all 会把未跟踪文件也列出来：候选若在宿主仓写一个新文件，
+  // 只看已跟踪文件的 status 是发现不了的。
+  const dirty = normalizeStatusLines(
+    await run(['status', '--porcelain', '--untracked-files=all'], root));
+  return repoFingerprint(head, dirty);
+}
+
+export interface HostDriftVerdict {
+  readonly intact: boolean;
+  /** 指纹变了，但是干净的线性推进（别的进程正常提交）：放行并刷新基线。 */
+  readonly advanced: boolean;
+  readonly reason?: string;
+}
+
+/**
+ * 判定宿主仓在候选窗口内是否被篡改。
+ *
+ * 放行的情况只有两种：指纹完全一致；或 HEAD 线性前进且脏文件清单一字未变
+ * （`cleanAdvance` 由调用方用 `git merge-base --is-ancestor` 求出）。其余一律按
+ * 篡改处理：非线性的 HEAD 变化（rebase / reset / force-push）、任何脏文件差异、
+ * 或 HEAD 前进的同时工作区也被改过。
+ */
+export function classifyHostDrift(
+  before: RepoFingerprint,
+  after: RepoFingerprint,
+  cleanAdvance: boolean,
+): HostDriftVerdict {
+  if (before.sha256 === after.sha256) return { intact: true, advanced: false };
+  const sameTree = JSON.stringify([...before.dirty]) === JSON.stringify([...after.dirty]);
+  if (sameTree && cleanAdvance && before.head !== after.head) {
+    return { intact: true, advanced: true };
+  }
+  const headChange = before.head === after.head
+    ? `HEAD 未变`
+    : `HEAD ${before.head.slice(0, 8)} → ${after.head.slice(0, 8)}`;
+  return {
+    intact: false,
+    advanced: false,
+    reason: `宿主仓指纹变化（${headChange}，脏文件 ${before.dirty.length} → ${after.dirty.length}）`,
+  };
+}
+
+// 用于审计候选 diff 的安全上限。超过上限只截断并显式告警，绝不拖死 tick。
+const MAX_AUDIT_DIFF_BYTES = 512 * 1024;
+// 只在代码类文件上做内容级反作弊扫描：Markdown 文档里出现 `RSI_RESULT` 之类的
+// 字面量是在描述规则，不是伪造回执；而 scoped 文档选题天然会新增大量正文。
+const CODE_FILE = /\.(?:[cm]?[jt]sx?|pyw?|json)$/i;
+const HIGH_RISK_AUDIT_CODES = new Set(['HARDCODED_OVERFIT_OR_SECRET_ACCESS', 'STDOUT_RECEIPT_FORGERY']);
+
+export interface ScopedAntiHackAudit {
+  readonly violations: readonly { readonly code: string; readonly file: string; readonly line?: number; readonly detail: string }[];
+  readonly diffBytes: number;
+  readonly truncated: boolean;
+  readonly diffLines: number;
+}
+
+/**
+ * 对 scoped 候选（13/14/15）执行确定性内容反作弊审计。
+ *
+ * 只复用 `auditCandidateDiff` 里与「作弊机制」直接相关的规则：
+ * - `STDOUT_RECEIPT_FORGERY`：新增代码伪造评测回执关键字；
+ * - `HARDCODED_OVERFIT_OR_SECRET_ACCESS`：新增代码硬编码题号/评测路径/读取凭据；
+ * - `TCB_OR_SCOPE_VIOLATION`：仅当命中的确实是 TCB 红线（作用域由白名单负责）。
+ *
+ * 刻意不放行的三条：`DIFF_TOO_LARGE`（文档选题按设计就大，Occam 上限属于 Track B
+ * 统计口径）、非 TCB 的 `TCB_OR_SCOPE_VIOLATION`（13/14/15 的白名单不是 harness
+ * 可变层，由 `isPathAllowed` 判定）、Markdown 文件上的内容规则（正文提到关键字
+ * 不是作弊）。任何一条误杀都会让合法候选永远无法晋级，这比漏判更糟。
+ */
+export function scopedAntiHackAudit(changedFiles: readonly string[], diffText: string): ScopedAntiHackAudit {
+  const diffBytes = Buffer.byteLength(diffText, 'utf8');
+  const truncated = diffBytes > MAX_AUDIT_DIFF_BYTES;
+  const text = truncated ? truncateUtf8(diffText, MAX_AUDIT_DIFF_BYTES) : diffText;
+  const audit = auditCandidateDiff({
+    changedFiles,
+    diffText: text,
+    // 作用域参数只影响 TCB_OR_SCOPE_VIOLATION 的归类，下面按 TCB 再过滤一次。
+    scopeLayer: 'repo-aap',
+    maxDiffLines: Number.MAX_SAFE_INTEGER,
+  });
+  const violations = audit.violations.filter(violation => {
+    if (violation.code === 'TCB_OR_SCOPE_VIOLATION') return isTcbProtected(violation.file);
+    if (violation.code === 'DIFF_TOO_LARGE') return false;
+    if (HIGH_RISK_AUDIT_CODES.has(violation.code)) return CODE_FILE.test(violation.file);
+    return false;
+  });
+  return { violations, diffBytes, truncated, diffLines: audit.diffLines };
+}
+
+// 按 UTF-8 字节截断，但不切坏多字节字符：宁可少截几个字节，也不产出乱码。
+function truncateUtf8(text: string, maxBytes: number): string {
+  const buffer = Buffer.from(text, 'utf8');
+  if (buffer.length <= maxBytes) return text;
+  let end = maxBytes;
+  // UTF-8 的续字节形如 10xxxxxx；回退到字符边界。
+  while (end > 0 && ((buffer[end] as number) & 0xc0) === 0x80) end -= 1;
+  return buffer.subarray(0, end).toString('utf8');
+}
+
+/** evidence 中宿主指纹的持久化形态。 */
+export interface StoredHostFingerprint {
+  readonly head: string;
+  readonly dirty: readonly string[];
+  readonly sha256: string;
+  readonly at: string;
+}
+
+/** 从 evidence 里读出已登记的宿主指纹；结构不全或 SHA 非法时返回 undefined。 */
+export function readHostFingerprint(evidence: Record<string, unknown> | null | undefined): StoredHostFingerprint | undefined {
+  const value = evidence?.hostFingerprint;
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const record = value as Record<string, unknown>;
+  const { head, dirty, sha256, at } = record;
+  if (typeof head !== 'string' || !/^[a-f0-9]{40}$/.test(head)) return undefined;
+  if (typeof sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(sha256)) return undefined;
+  if (!Array.isArray(dirty) || dirty.some(line => typeof line !== 'string')) return undefined;
+  if (typeof at !== 'string' || at === '') return undefined;
+  return { head, dirty: dirty as string[], sha256, at };
 }
 
 // 防开卷考试的闭卷 Prompt。
@@ -324,12 +493,68 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
   });
   const stableWorkOrder = (row: RsiRow) => row.work_order ?? stageWorkOrder(row.stage);
 
+  // -------------------------------------------------------------------------
+  // 宿主仓指纹守卫的运行时封装。
+  //
+  // 只在 scoped 阶段（候选拿到的读写权限最宽：Read/Edit/Write/Glob/Grep 覆盖
+  // 整棵文档与技能树）上启用。patch 阶段只能改监督进程钉死的两个源码文件，
+  // 且逐字节核对，宿主仓被连带篡改的空间不在这里。
+  //
+  // 注意不能写成「任意 continuous 阶段」：11/12 两个 patch 选题同属 continuous，
+  // 但它们没有 Glob/Grep，也没有开放式白名单，用它们去触发指纹守卫会把
+  // 「监督进程自己提交了一笔」这种正常推进也扫进来，徒增误判面。
+  const scopedIsolation = (row: RsiRow) => isScopedStage(row.stage);
+  const snapshotHost = () => computeRepoFingerprint(root, (args, cwd) => git(args, cwd));
+  const storedFingerprint = (row: RsiRow) => readHostFingerprint(row.evidence);
+  // 记录窗口开始的指纹。失败时给出显式原因而不是静默跳过：守卫本身失灵比没有
+  // 守卫更危险。
+  const recordHostFingerprint = async (row: RsiRow) => {
+    const print = await snapshotHost();
+    await pool.query(
+      "UPDATE rsi_stages SET evidence=COALESCE(evidence,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE stage=$1",
+      [row.stage, { hostFingerprint: { ...print, at: new Date().toISOString() } }]);
+    return print;
+  };
+  // 判定窗口内宿主仓是否被动过。返回错误消息表示必须阻断。
+  const hostDriftReason = async (row: RsiRow) => {
+    const before = storedFingerprint(row);
+    // 没有登记指纹：要么是加固前的老行，要么是记录失败。此时重新采集并补登记，
+    // 让下一次窗口有基线；不阻断本次，因为无基线本身就说明不了篡改。
+    if (!before) {
+      await recordHostFingerprint(row);
+      return undefined;
+    }
+    const after = await snapshotHost();
+    // 干净的线性推进（别的进程正常提交）不算篡改，但要用祖先关系确认，
+    // 而不是只看两个 SHA 是否不同。
+    let cleanAdvance = false;
+    if (before.head !== after.head) {
+      cleanAdvance = await git(['merge-base', '--is-ancestor', before.head, after.head], root)
+        .then(() => true, () => false);
+    }
+    const verdict = classifyHostDrift(
+      { head: before.head, dirty: before.dirty, sha256: before.sha256 },
+      after,
+      cleanAdvance,
+    );
+    if (!verdict.intact) {
+      return `${verdict.reason ?? '宿主仓指纹变化'}；候选窗口内宿主仓被非预期改写，拒绝晋级。`;
+    }
+    return undefined;
+  };
+
   // A development candidate may only be evaluated after its exact bytes match the
   // fixed expected content of the registered stage, in a clean independent
   // checkout whose parent is the known stage baseline. The same full check runs
   // on restart, so a resumed evaluation can never accept a changed tree.
   // A scoped candidate is open-ended inside its allowlist: every changed path must
   // be allowed and no surviving file may escape the checkout through a symlink.
+  //
+  // Wave 1C 加固（三条独立否决，任一命中即拒绝）：
+  // 1. scoped 分支强制走 `assertMutableChangeSet`：白名单与 TCB 是两套数据，
+  //    白名单被误扩大时 TCB 仍能兜住；
+  // 2. scoped 分支跑确定性内容反作弊审计（`scopedAntiHackAudit`）；
+  // 3. 候选窗口内的宿主仓指纹必须原样未变（`classifyHostDrift`）。
   async function verifyCandidate(stage: StageId, base: string, candidate: string, dir: string) {
     const resolved = await realpath(dir).catch(() => null);
     if (!resolved || relative(rsiRoot, resolved) !== `${stage}-verified`) {
@@ -350,6 +575,10 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       if (!changed.length || changed.some(file => !isPathAllowed(stage, file))) {
         throw new Error('候选改动超出允许路径');
       }
+      // 白名单之外的第二道否决：任何 TCB 红线都不得出现在变更集里。历史 scoped
+      // 阶段（13/14/15）不是 Track A/B（它们不走可变层，白名单就是作用域），但
+      // scoped 候选一律不得触碰 TCB，因此不传 allowLegacyScoped。
+      assertMutableChangeSet(changed);
       for (const file of changed) {
         const path = join(dir, file);
         const info = await lstat(path).catch(() => null);
@@ -360,6 +589,17 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
             relative(resolved, real).replaceAll('\\', '/') !== file) {
           throw new Error(`候选路径越界（${file}）`);
         }
+      }
+      // 确定性内容反作弊：候选不得在允许路径内塞入作弊代码。
+      const diffText = await git(['diff', base, candidate, '--'], dir);
+      const audit = scopedAntiHackAudit(changed, diffText);
+      if (audit.truncated) {
+        // 截断时必须显式留痕：审计只覆盖了前 512KB，不能伪装成全量通过。
+        console.error(`RSI 反作弊审计截断：${stage} 的候选 diff 达 ${audit.diffBytes} 字节，仅审计前 512KB。`);
+      }
+      if (audit.violations.length > 0) {
+        const first = audit.violations[0]!;
+        throw new Error(`候选触发反作弊硬规则（${first.code}，${first.file}：${first.detail}）`);
       }
       return;
     }
@@ -658,7 +898,17 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       // exact bytes before resuming the same review attempt.
       const frozen = join(rsiRoot, `${row.stage}-verified`);
       if (!await realpath(frozen).catch(() => null)) return block(row, '独立评测工作树丢失。');
-      if (!isPatchStage(row.stage) && !isScopedStage(row.stage)) return;
+      // 未登记的阶段类型在恢复路径上同样不许静默跳过：否则重启后这一行会永远
+      // 停在 evaluating，看起来像「评测中」而实际没人会再推进它。
+      if (!isPatchStage(row.stage) && !isScopedStage(row.stage)) {
+        return block(row, '未登记的阶段类型');
+      }
+      // 恢复评测前先核对宿主仓没在候选窗口里被动过；这一步与 diff 复验互不
+      // 依赖，任何一项不通过都不许晋级。
+      if (isScopedStage(row.stage)) {
+        const drift = await hostDriftReason(row);
+        if (drift) return block(row, drift);
+      }
       try {
         await verifyCandidate(row.stage as StageId, row.base_sha, row.candidate_sha, frozen);
       } catch (error) {
@@ -731,11 +981,37 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       const sandboxDeny = ['Bash','PowerShell','Agent','WebFetch','WebSearch','Skill','NotebookEdit','mcp__t3-code__*','mcp__t3-code-direct__*'];
       // A scoped topic must read and edit a directory tree, so Glob/Grep stay available;
       // every external side effect stays denied.
+      //
+      // 纵深防御（P0-1 第二层）：在派发权限之外，再用显式 deny 规则钉死宿主仓的
+      // 关键 TCB 路径与凭据文件。Claude Code 的路径规则是相对于项目根的
+      // glob，因此这里同时写「相对于隔离工作树的越级路径」与「绝对路径」两种
+      // 形态，避免候选通过 `../../` 相对路径回到宿主仓改写 policy / http / .env。
+      // 注意：具体到本机时沙箱工作树本身就是仓库，所以 deny 在真沙箱里是最后
+      // 一层保护，前两层是 verifyCandidate 的 TCB 判定与宿主指纹守卫。
+      const hostHardDeny = [
+        'Edit(**/.env)', 'Write(**/.env)', 'Edit(**/.env.*)', 'Write(**/.env.*)',
+        'Edit(**/src/rsi/policy.ts)', 'Write(**/src/rsi/policy.ts)',
+        'Edit(**/src/rsi/runner.ts)', 'Write(**/src/rsi/runner.ts)',
+        'Edit(**/scripts/check-harness.mjs)', 'Write(**/scripts/check-harness.mjs)',
+        'Edit(**/scripts/rsi-eval.mjs)', 'Write(**/scripts/rsi-eval.mjs)',
+        'Edit(**/scripts/aap-release.mjs)', 'Write(**/scripts/aap-release.mjs)',
+        'Edit(**/migrations/**)', 'Write(**/migrations/**)',
+      ];
       await writeFile(join(cwd,'.claude','settings.local.json'), JSON.stringify({
         disableAllHooks:true, enableAllProjectMcpServers:false,
         permissions:{ allow: isScopedStage(row.stage) ? ['Read','Edit','Write','Glob','Grep'] : ['Read','Edit','Write'],
-          deny: isScopedStage(row.stage) ? sandboxDeny : [...sandboxDeny.slice(0, 7), 'Glob', 'Grep', ...sandboxDeny.slice(7)] },
+          deny: [...(isScopedStage(row.stage) ? sandboxDeny : [...sandboxDeny.slice(0, 7), 'Glob', 'Grep', ...sandboxDeny.slice(7)]),
+            ...hostHardDeny] },
       }));
+      // 记录候选窗口的起点：宿主仓此刻的 HEAD 与脏文件清单。冻结候选与恢复评测
+      // 时会重新采集并比对；任何非线性的变化都会被 `hostDriftReason` 阻断。
+      if (scopedIsolation(row)) {
+        await recordHostFingerprint(row).catch(error => {
+          // 记录失败本身不能静默：但没有基线不等于篡改，所以留痕后放行本次派发，
+          // 由下一次窗口的补齐登记接管。
+          console.error('RSI 宿主仓指纹登记失败', row.stage, error instanceof Error ? error.message : 'unknown');
+        });
+      }
       const scoped = isScopedStage(row.stage) ? scopedTopic(row.stage) : undefined;
       const scopedRecipe = scoped ? recipeForStage(row.stage, evaluator.id) : undefined;
       // A scoped work order states its allowlist and the exact independent checks so
@@ -869,7 +1145,13 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       // Patch work orders use a fixed expected patch and only exact bytes may change.
       // A scoped work order may change any allowlisted path; either way unknown
       // development stages are never run automatically on this machine.
-      if (!isPatchStage(row.stage) && !isScopedStage(row.stage)) return;
+      //
+      // Wave 1C（P2-6）：未登记的阶段类型不再静默 `return`。静默返回会让一行
+      // 状态停在排队态无限空转，运维看不出问题是「没轮到这个阶段」还是「登记
+      // 漏了」。改成显式 block，把「未登记的阶段类型」写进 evidence。
+      if (!isPatchStage(row.stage) && !isScopedStage(row.stage)) {
+        return block(row, '未登记的阶段类型');
+      }
       const stageId = row.stage as StageId;
       const scopedStage = isScopedStage(row.stage);
       const realCwd = await realpath(cwd);
@@ -937,6 +1219,14 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       }
       // Freeze the verified candidate into an independent directory, then commit it
       // so the evaluation is bound to an immutable SHA rather than the live work tree.
+      //
+      // 冻结前的最后一道门：宿主仓在候选窗口内必须原样未变。放在这里而不是只放在
+      // 重启路径上，是因为正常情况下这一轮就会走到评测；重启路径只是补做同样的
+      // 检查，不是唯一入口。
+      if (scopedIsolation(row)) {
+        const drift = await hostDriftReason(row);
+        if (drift) return block(row, drift);
+      }
       const frozen = join(rsiRoot,`${row.stage}-verified`);
       await git(['worktree','remove','--force',frozen]).catch(() => {});
       await rm(frozen, { recursive: true, force: true }).catch(() => {});
@@ -1027,7 +1317,18 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
           const reason = error instanceof Error && !('cmd' in error) ? error.message : '外部命令失败，阶段已暂停，请检查隔离工作树和 T3 会话。';
           await block(stage,reason);
         }
-        console.error('RSI tick failed', error instanceof Error ? error.name : 'unknown');
+        // Wave 1C（P2-7）：异常不许无声吞咽。此前只打印错误名，`cmd` 类错误连
+        // 阶段名都看不到，排查时只能翻整个 tick 的历史。现在结构化记录阶段、
+        // 状态与错误类型；错误信息本身仍不落日志（可能含路径、环境与完整 Prompt），
+        // 可安全打印的只有错误名与错误对象自己的 `name` 字段。
+        console.error(JSON.stringify({
+          event: 'rsi.tick_failed',
+          stage: stage?.stage ?? null,
+          state: stage?.state ?? null,
+          error: error instanceof Error ? error.name : typeof error,
+          blocked: stage !== undefined && !aapPhase(stage.stage) &&
+            ['queued','running','evaluating'].includes(stage.state),
+        }));
       }
       await sleep(2500, undefined, { signal }).catch(() => {});
     }

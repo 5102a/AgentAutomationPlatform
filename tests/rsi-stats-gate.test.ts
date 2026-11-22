@@ -209,6 +209,63 @@ test('LLM Frozen Anchor：3/3 稳定题跌至 1/3 立即拒绝，2/3 不触发',
   assert.equal(mild.passed, true);
 });
 
+/* ------------------------------------------ P1-6：anchorStable 不再是近乎恒真 */
+
+// 构造一个「基线 10 题全部 3/3、候选里每道题少通过几次」的 anchor 观测。
+// count 表示候选每题在前 count 轮通过。
+function anchorDips(counts: readonly number[]): TaskObservation[] {
+  return build('a', counts);
+}
+
+test('anchorStable 负例①：均值跌破 -5%（CI 上界仍贴 0）必须 rejected_anchor_unstable', () => {
+  // 10 道题里有 2 道从 3/3 掉到 2/3：均值 -0.0667（跌破 -5%），
+  // 95% CI = [-0.1667, 0]，ciUpper 恰好 >= 0。
+  // 旧实现是 `ciUpper >= -EPS || mean >= -0.05`：`||` 左侧成立，直接放行。
+  const result = evaluateStatisticalGate(gateInput({
+    anchorCandidate: anchorDips([2, 2, ...rep(3, 8)]),
+  }));
+  const anchor = result.metrics.anchor as { mean: number; ciUpper: number; frozenViolations: string[] };
+  // 先证明这条用例确实落在「旧实现会放行、新实现必须拒绝」的窗口里。
+  assert.ok(anchor.mean < -0.05 - 1e-12, `期望均值跌破 -5%，实际 ${anchor.mean}`);
+  assert.ok(anchor.ciUpper >= 0, `期望 CI 上界贴 0，实际 ${anchor.ciUpper}`);
+  assert.deepEqual(anchor.frozenViolations, [], '没有造成冻结违规');
+  assert.equal(result.checks.anchorStable, false);
+  assert.equal(result.passed, false);
+  assert.equal(result.verdict, 'rejected_anchor_unstable');
+});
+
+test('anchorStable 负例②：均值 -0.08 且 CI 全负、无冻结违规必须 rejected_anchor_unstable', () => {
+  // 20 道题里有 6 道从 3/3 掉到 2/3：均值 = 6 × (-1/3) / 20 = -0.1；
+  // 换成 24 道掉 5 道 → -0.0694。这里用 25 题掉 6 题得到恰好 -0.08，
+  // 95% CI = [-0.1333, -0.0267]，整体为负。
+  const counts = [...rep(3, 19), ...rep(2, 6)];
+  const result = evaluateStatisticalGate(gateInput({
+    anchorBaseline: build('a', rep(3, 25)),
+    anchorCandidate: build('a', counts),
+  }));
+  const anchor = result.metrics.anchor as { mean: number; ciLower: number; ciUpper: number; frozenViolations: string[] };
+  assert.ok(Math.abs(anchor.mean - -0.08) < 1e-12, `期望均值 -0.08，实际 ${anchor.mean}`);
+  assert.ok(anchor.ciUpper < 0, `期望 CI 全负，实际上界 ${anchor.ciUpper}`);
+  assert.ok(anchor.ciLower < -0.05, `期望 CI 下界也越过 -5%，实际 ${anchor.ciLower}`);
+  assert.deepEqual(anchor.frozenViolations, [], '没有造成冻结违规');
+  assert.equal(result.checks.anchorStable, false);
+  assert.equal(result.passed, false);
+  assert.equal(result.verdict, 'rejected_anchor_unstable');
+});
+
+test('anchorStable 正例：小幅波动（均值与 CI 都在 -5% 以内）仍然放行', () => {
+  // 40 道题里 1 道掉 1/3：均值 -0.0083，CI 上界 0、下界约 -0.025，两端都在容差内。
+  const result = evaluateStatisticalGate(gateInput({
+    anchorBaseline: build('a', rep(3, 40)),
+    anchorCandidate: build('a', [...rep(3, 39), 2]),
+  }));
+  const anchor = result.metrics.anchor as { mean: number; ciLower: number };
+  assert.ok(anchor.mean > -0.05 - 1e-12);
+  assert.ok(anchor.ciLower >= -0.05 - 1e-9, `下界不应跌破 -5%，实际 ${anchor.ciLower}`);
+  assert.equal(result.checks.anchorStable, true);
+  assert.equal(result.passed, true);
+});
+
 test('Compute-Matching：成本 ≤1.0x 且显著涨点 → pareto_quality_gain', () => {
   const result = evaluateStatisticalGate(gateInput({
     holdoutCandidate: build('h', HOLDOUT_FIXED5, scale(0.95)),
