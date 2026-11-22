@@ -3,11 +3,14 @@ import { Cpu, RefreshCw, ShieldAlert } from 'lucide-react';
 import { createClient, type ReapWorkersResult, type WorkerStatus } from '@aap/sdk';
 import { fullStampTime } from '../lib/format.ts';
 import { useProjection, projectionLabel } from '../lib/use-projection.ts';
+import { workerSlots } from '../lib/projection.ts';
 import { Button } from '../components/ui/button.tsx';
 import { Card } from '../components/ui/card.tsx';
 import { EmptyState } from '../components/ui/empty-state.tsx';
 import { Skeleton } from '../components/ui/skeleton.tsx';
 import { StatusUnknown } from '../components/ui/status-unknown.tsx';
+import { DistrictPreviewPanel } from '../components/persona/team-preview.tsx';
+import { usePersonaSources } from '../components/persona/persona-provider.tsx';
 
 const client = createClient();
 
@@ -39,6 +42,9 @@ export function WorkersView() {
   const data = workers.data;
   const label = projectionLabel(workers);
   const canMutate = busy === null && data !== null;
+  // 槽位点阵只由真实 `maxConcurrency` 展开：一台 Worker 几格，全看服务端怎么说，
+  // 绝不写死 32 格，也绝不在读不到时画成一排空格子（那看起来像「32 个空位」）。
+  const slots = data ? workerSlots(data.workers) : [];
 
   const drain = useCallback(
     async (workerId: string) => {
@@ -79,6 +85,8 @@ export function WorkersView() {
       setBusy(null);
     }
   }, [workers]);
+
+  const { observability } = usePersonaSources();
 
   return (
     <div className="viewport">
@@ -144,6 +152,39 @@ export function WorkersView() {
                 <dd>{Math.round(data.staleAfterMs / 1000)} 秒</dd>
               </div>
             </dl>
+
+            {/* 自适应槽位点阵：格数 = Σ maxConcurrency，占用 = inflight。
+                列数按槽位总数收敛（每格目标约 22px），格子用固定尺寸而不是 1fr 拉伸——
+                66 个槽位撑满整行会把每格拉成 80px 的大方块，看着像「一排大按钮」。 */}
+            {slots.length > 0 ? (
+              <section className="slot-board" aria-label="并发槽位点阵">
+                <div className="slot-board-head">
+                  <span className="mini-label">
+                    并发槽位 {slots.filter(slot => slot.occupied).length} / {slots.length}（Σ maxConcurrency）
+                  </span>
+                  <span className="mini-label">
+                    api 进程池 {observability.data?.databasePool ? `${observability.data.databasePool.totalCount} / ${observability.data.databasePool.poolMax}` : '不可得'}
+                  </span>
+                </div>
+                <div
+                  className="slot-grid"
+                  style={{
+                    gridTemplateColumns: `repeat(${Math.min(48, Math.max(8, Math.ceil(Math.sqrt(slots.length * 2.6))))}, 18px)`,
+                  }}
+                >
+                  {slots.map(slot => (
+                    <span
+                      key={slot.id}
+                      className="slot-cell"
+                      data-tone={slot.tone}
+                      data-occupied={slot.occupied ? 'true' : 'false'}
+                      data-status={slot.status}
+                      title={`${slot.workerId} · ${slot.host}:${slot.pid} · 槽位 ${slot.slot + 1} · ${slot.occupied ? '在途' : '空闲'}`}
+                    />
+                  ))}
+                </div>
+              </section>
+            ) : null}
 
             {data.workers.length > 0 ? (
               <div className="auto-policy-table-wrap mt-3">
@@ -224,6 +265,9 @@ export function WorkersView() {
           </>
         )}
       </Card>
+
+      <DistrictPreviewPanel only="workshop" title="Worker 执行机房 · 拟人街区" />
+      <DistrictPreviewPanel only="pg" title="PG 调度中控 · 连接池水位" />
     </div>
   );
 }

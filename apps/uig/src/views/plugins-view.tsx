@@ -7,6 +7,8 @@ import { Card } from '../components/ui/card.tsx';
 import { EmptyState } from '../components/ui/empty-state.tsx';
 import { Skeleton } from '../components/ui/skeleton.tsx';
 import { StatusUnknown } from '../components/ui/status-unknown.tsx';
+import { DistrictPreviewPanel } from '../components/persona/team-preview.tsx';
+import { AutoPolicyPanel } from '../auto-policy-panel.tsx';
 
 const client = createClient();
 
@@ -171,6 +173,52 @@ export function PluginsView() {
 
         {optimizerData && (
           <>
+            {/* 四轨泳道：顺序固定 general / repo-aap / uig / business，由服务端决定。 */}
+            <div className="track-lanes" aria-label="四轨泳道">
+              {optimizerData.tracks.map(track => {
+                const state = optimizerData.allocation.trackStates.find(item => item.track === track.track);
+                const used = track.activeEpoch ? track.activeEpoch.maxEvals - track.activeEpoch.remainingEvals : 0;
+                const max = track.activeEpoch?.maxEvals ?? 0;
+                const percent = max > 0 ? Math.round((used / max) * 100) : 0;
+                return (
+                  <article
+                    key={track.track}
+                    className="track-lane"
+                    data-track={track.track}
+                    data-selected={state?.selected ? 'true' : 'false'}
+                    data-stopped={track.stopped ? 'true' : 'false'}
+                  >
+                    <header>
+                      <strong>{track.track}</strong>
+                      <span className="track-lane-state">
+                        {track.stopped ? 'STOP' : state?.selected ? '本轮选中' : state?.eligible ? '候选' : '不可调度'}
+                      </span>
+                    </header>
+                    <div className="track-lane-ring" aria-label={`配额余 ${state?.remainingQuota ?? '不可得'}`}>
+                      <span style={{ inlineSize: `${percent}%` }} />
+                      <small>
+                        {state ? `余 ${state.remainingQuota}` : '配额不可得'}
+                        {max > 0 ? ` · ${used}/${max}` : ''}
+                      </small>
+                    </div>
+                    <dl>
+                      <div>
+                        <dt>评估</dt>
+                        <dd>{track.totalEvaluations}</dd>
+                      </div>
+                      <div>
+                        <dt>晋级</dt>
+                        <dd>{track.promotions}</dd>
+                      </div>
+                      <div>
+                        <dt>连败</dt>
+                        <dd data-alert={track.consecutiveRejections > 0 ? 'true' : undefined}>{track.consecutiveRejections}</dd>
+                      </div>
+                    </dl>
+                  </article>
+                );
+              })}
+            </div>
             <div className="auto-policy-table-wrap">
               <table className="auto-policy-table" aria-label="多轨优化器状态">
                 <thead>
@@ -235,6 +283,11 @@ export function PluginsView() {
           优化器只读投影与确定性调度摘要同源于服务端；界面不重排轨道顺序、不推导第二份摘要。
         </p>
       </Card>
+
+      {/* 自动放行策略与一键熔断：既有面板原样复用（冻结钩子宿主），不另造一份。 */}
+      <AutoPolicyPanel />
+
+      <DistrictPreviewPanel only="workshop" title="插件工坊与四轨调度牌 · 拟人街区" />
     </div>
   );
 }

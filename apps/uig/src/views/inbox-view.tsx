@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Check, Clock3, RefreshCw, X } from 'lucide-react';
-import { createClient, type ApprovalView, type DecisionInboxView } from '@aap/sdk';
+import { createClient, type ApprovalView } from '@aap/sdk';
 import { approvalKindLabels, taskStatusLabels } from '../labels.ts';
 import { stampTime } from '../lib/format.ts';
 import { Button } from '../components/ui/button.tsx';
@@ -10,6 +10,8 @@ import { Skeleton } from '../components/ui/skeleton.tsx';
 import { StatusUnknown } from '../components/ui/status-unknown.tsx';
 import { routeUrl } from '../lib/routes.ts';
 import { toast } from '../components/shell/toaster.tsx';
+import { DistrictPreviewPanel } from '../components/persona/team-preview.tsx';
+import { usePersonaSources } from '../components/persona/persona-provider.tsx';
 
 const client = createClient();
 
@@ -18,42 +20,17 @@ const client = createClient();
  *
  * 与工作台里的 `DecisionInbox` 读同一份 `/inbox` 聚合投影，但这里是整页形态：
  * 卡片更大、审批与终验分栏、每条都能直接跳到对应任务详情。
+ *
+ * 数据源改为 `PersonaProvider` 的共享 `inbox` 查询（900ms、后台不轮询）：抽屉与
+ * 本页因此永远看同一份快照，也不会出现两条轮询各自刷新的情况。
  */
 export function InboxView() {
-  const [inbox, setInbox] = useState<DecisionInboxView | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState('');
+  const { inbox: source, reload } = usePersonaSources();
+  const inbox = source.data;
+  const loading = source.loading;
   const [acting, setActing] = useState<string | null>(null);
 
-  const load = useCallback(async (signal?: AbortSignal) => {
-    setLoading(true);
-    try {
-      const next = await client.getDecisionInbox(signal);
-      if (signal?.aborted) return;
-      setInbox(next);
-      setError('');
-    } catch (failure) {
-      if (signal?.aborted) return;
-      // 读不到就作废旧快照，显示未知。
-      setInbox(null);
-      setError(failure instanceof Error ? failure.message : '待决收件箱暂时无法读取。');
-    } finally {
-      if (!signal?.aborted) setLoading(false);
-    }
-  }, []);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    void load(controller.signal);
-    const timer = setInterval(() => {
-      // 与工作台同口径：后台标签页不轮询。
-      if (!document.hidden) void load(controller.signal);
-    }, 1500);
-    return () => {
-      controller.abort();
-      clearInterval(timer);
-    };
-  }, [load]);
+  const load = useCallback(() => reload(['inbox']), [reload]);
 
   const decide = useCallback(
     async (approval: ApprovalView, decision: 'approved' | 'rejected') => {
@@ -97,16 +74,16 @@ export function InboxView() {
           </Button>
         </div>
 
-        {error && (
+        {source.error && (
           <p role="alert" className="notice mt-3">
-            {error}
+            {source.error}
           </p>
         )}
         {!inbox && loading && <Skeleton className="mt-4" lines={4} />}
-        {!inbox && !loading && error && (
+        {!inbox && !loading && source.error && (
           <StatusUnknown
             className="mt-3"
-            detail={error}
+            detail={source.error}
             note="读取失败时不会把「读不到」渲染成「没有待办」。"
           />
         )}
@@ -191,6 +168,8 @@ export function InboxView() {
           </>
         )}
       </Card>
+
+      <DistrictPreviewPanel only="dispatch" title="分诊前台 · 队列与工作流目录" />
     </div>
   );
 }

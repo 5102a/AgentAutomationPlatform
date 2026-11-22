@@ -45,12 +45,15 @@ import { Field } from './components/ui/input.tsx';
 import { StatusPill } from './components/ui/status-pill.tsx';
 import { TooltipProvider } from './components/ui/tooltip.tsx';
 import { InboxDigest } from './decision-inbox.tsx';
-import { WorkersView } from './views/workers-view.tsx';
-import { PluginsView } from './views/plugins-view.tsx';
+import { WorkersView } from './views/workers-view.tsx';import { PluginsView } from './views/plugins-view.tsx';
 import { DevTracksView } from './views/dev-tracks-view.tsx';
 import { InboxView } from './views/inbox-view.tsx';
 import { RsiView } from './views/rsi-view.tsx';
 import { SoonView } from './views/soon-view.tsx';
+import { PersonaProvider, usePersonaSources } from './components/persona/persona-provider.tsx';
+import { PersonaDrawer } from './components/persona/persona-drawer.tsx';
+import { DistrictPreviewPanel, OfficePreviewPanel, PersonaPreviewEntry } from './components/persona/team-preview.tsx';
+import { PlatformTelemetry } from './components/persona/platform-telemetry.tsx';
 import './styles/app.css';
 import './improvements.css';
 // sonner 自带样式表在构建期静态打进主 CSS；它的运行时注入会被 CSP 拒绝（见 vite.config.ts）。
@@ -125,8 +128,12 @@ interface WorkbenchProps {
 }
 
 function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken }: WorkbenchProps) {
+  const persona = usePersonaSources();
   const [board, setBoard] = useState<Workbench | null>(null);
-  const [status, setStatus] = useState<Observability | null>(null);
+  // 平台遥测只保留一条读取链路：数据层按 7000ms 读 `/observability`（沿用迁移前的
+  // 数值），这里直接消费它的快照。自己再轮询一遍会让同一份状态出现两个请求源，
+  // 也会出现「面板显示 7 个任务、抽屉显示 6 个」这类自相矛盾。
+  const status = persona.observability.data;
   const [inbox, setInbox] = useState<DecisionInboxView | null>(null);
   const [inboxError, setInboxError] = useState('');
   const [selected, setSelected] = useState<string | null>(() => parseRoute(location.search).taskId);
@@ -175,13 +182,21 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
     [onInbox],
   );
 
-  const refreshStatus = useCallback(async (signal?: AbortSignal) => {
+  const refreshStatus = useCallback(async () => {
+    // 平台遥测由数据层统一按 7000ms 读取（沿用迁移前的数值）。这里只保留一个显式的
+    // 补拉入口：派单与验收完成后立即刷新队列读数，而不是再起一个独立轮询——
+    // 两个请求源会让同一份状态出现两种快照。
     try {
-      setStatus(await client.getObservability(signal));
+      await persona.reload(['observability']);
     } catch {
-      // The main board keeps its own connection indicator; this stays a quiet read.
+      // 遥测是旁路信息，失败不阻塞主流程；错误由数据层如实呈现。
     }
-  }, []);
+  }, [persona]);
+
+  // 派单 / 审批 / 验收之后补拉一次队列读数（不建定时器）。
+  const syncTelemetry = useCallback(() => {
+    void refreshStatus();
+  }, [refreshStatus]);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -220,9 +235,6 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
 
     // 定时器照常走，但后台标签页直接跳过，避免不可见的页面继续烧本机服务。
     const timer = setInterval(syncNow, SYNC_INTERVAL_MS);
-    const statusTimer = setInterval(() => {
-      if (!document.hidden) void refreshStatus(controller.signal);
-    }, 7000);
     // 回到前台立即同步一次，用户切回来时看到的是最新状态而不是上一轮快照。
     const onVisible = () => {
       if (!document.hidden) syncNow();
@@ -232,19 +244,34 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
 
     void syncBoard();
     void syncInbox();
-    void refreshStatus(controller.signal);
     return () => {
       window.removeEventListener('focus', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
       clearInterval(timer);
-      clearInterval(statusTimer);
       controller.abort();
     };
-  }, [refreshBoard, refreshInbox, refreshStatus]);
+  }, [refreshBoard, refreshInbox]);
 
   useEffect(() => {
     if (!selected && board?.tasks[0]) setSelected(board.tasks[0].id);
   }, [board, selected]);
+
+  // 拟人投影共享同一份任务快照：工作台按 900ms 读到的看板直接推给数据层，
+  // 抽屉与办公室大盘因此不会另发一次 `/workbench`（设计稿 §3.4「一条状态、三个消费者」）。
+  const pushTasks = persona.pushTasks;
+  const pushTree = persona.pushTree;
+  const pushDetail = persona.pushDetail;
+  useEffect(() => {
+    if (board) pushTasks(board.tasks);
+  }, [board, pushTasks]);
+  useEffect(() => {
+    if (!selected || !detail) return;
+    pushDetail(selected, detail);
+  }, [selected, detail, pushDetail]);
+  useEffect(() => {
+    if (!selected || !tree) return;
+    pushTree(selected, tree, treeError);
+  }, [selected, tree, treeError, pushTree]);
 
   // 「快速派单」：滚到派单表单并把焦点放到任务名称上。
   useEffect(() => {
@@ -349,6 +376,7 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
     try {
       await run();
       await Promise.all([refreshBoard(), refreshInbox()]);
+      syncTelemetry();
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '操作失败。');
     } finally {
@@ -359,6 +387,7 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
   async function decideApproval(approvalId: string, decision: 'approved' | 'rejected') {
     await client.decideApproval(approvalId, { decision, decisionBy: 'operator' });
     await Promise.all([refreshInbox(), refreshBoard()]);
+    syncTelemetry();
   }
 
   function submit(event: FormEvent<HTMLFormElement>) {
@@ -589,6 +618,11 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
           <PlatformRuntimePanel />
           <DevTracksPanel />
 
+          <section className="panel persona-board-panel" aria-label="拟人团队视图">
+            <OfficePreviewPanel onlyTaskId={selected} title="当前任务的拟人团队" />
+            <DistrictPreviewPanel title="平台基础设施街区" />
+          </section>
+
           <section className="panel trace">
             <div className="work-heading">
               <div>
@@ -669,6 +703,7 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
             </Button>
           </form>
           <GoalTaskForm disabled={busy || !connected} dispatch={dispatch} />
+          <PersonaPreviewEntry taskId={selected} />
         </section>
       )}
 
@@ -735,6 +770,7 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
               ) : (
                 <p className="muted">尚无已知失败。</p>
               )}
+              <PlatformTelemetry variant="full" className="platform-telemetry slim" />
               <a href="/rsi.html" className="inline-flex items-center gap-1.5">
                 <ArrowUpRight aria-hidden="true" size={12} />
                 查看自迭代阶段
@@ -784,8 +820,7 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
    ========================================================================== */
 
 function App() {
-  const [route, setRoute] = useState<Route>(() => parseRoute(location.search));
-  const railExpanded = useAppStore(state => state.railExpanded);
+  const [route, setRoute] = useState<Route>(() => parseRoute(location.search));  const railExpanded = useAppStore(state => state.railExpanded);
   const setRailExpanded = useAppStore(state => state.setRailExpanded);
   const paletteOpen = useAppStore(state => state.paletteOpen);
   const setPaletteOpen = useAppStore(state => state.setPaletteOpen);
@@ -796,6 +831,7 @@ function App() {
   const [connected, setConnected] = useState(false);
   const [board, setBoard] = useState<Workbench | null>(null);
   const [dispatchFocusToken, setDispatchFocusToken] = useState(0);
+  const drawerOpen = useAppStore(state => state.selectedEntity !== null);
 
   // 首帧读一次「上次的导航形态」，只影响本地布局，不做任何网络访问。
   useEffect(() => {
@@ -938,50 +974,59 @@ function App() {
 
   return (
     <TooltipProvider delayDuration={260} skipDelayDuration={120}>
-      <div className="app-frame" data-rail={railState}>
-        <SideRail
-          view={route.view}
-          expanded={railExpanded}
-          pending={inbox?.totalPending ?? 0}
-          onNavigate={navigate}
-          onToggle={() => setRailExpanded(!railExpanded)}
-        />
-        <div className="app-main-col">
-          <TopBar
-            connected={connected}
+      <PersonaProvider view={route.view} drawerOpen={drawerOpen}>
+        <div className="app-frame" data-rail={railState} data-drawer={drawerOpen ? 'open' : 'closed'}>
+          <SideRail
+            view={route.view}
+            expanded={railExpanded}
             pending={inbox?.totalPending ?? 0}
-            onOpenPalette={() => setPaletteOpen(true)}
-            onQuickDispatch={quickDispatch}
+            onNavigate={navigate}
+            onToggle={() => setRailExpanded(!railExpanded)}
           />
-          <div className="flex-1">
-            {route.view !== 'overview' && (
-              <div className="viewport pb-0">
-                <div className="view-heading">
-                  <div>
-                    <div className="mini-label">AAP / {VIEW_TITLES[route.view]}</div>
-                    <h1>{VIEW_TITLES[route.view]}</h1>
+          <div className="app-main-col">
+            <TopBar
+              connected={connected}
+              pending={inbox?.totalPending ?? 0}
+              onOpenPalette={() => setPaletteOpen(true)}
+              onQuickDispatch={quickDispatch}
+            />
+            {/* 顶栏下方的遥测条：Phase 0 的两处真实只读投影（连接池水位 + 双通道发行）。
+                `TopBar` 本身是既有壳层组件，这里不改它的结构，只在它下面挂一条独立
+                的玻璃条——e2e 的「本机已连接」就绪信号因此完全不受影响。 */}
+            <div className="top-telemetry-bar">
+              <PlatformTelemetry variant="compact" />
+            </div>
+            <div className="flex-1">
+              {route.view !== 'overview' && (
+                <div className="viewport pb-0">
+                  <div className="view-heading">
+                    <div>
+                      <div className="mini-label">AAP / {VIEW_TITLES[route.view]}</div>
+                      <h1>{VIEW_TITLES[route.view]}</h1>
+                    </div>
                   </div>
                 </div>
-              </div>
-            )}
-            {content}
+              )}
+              {content}
+            </div>
           </div>
+          <PersonaDrawer />
         </div>
-      </div>
 
-      <CommandPalette
-        open={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        tasks={paletteTasks}
-        selectedTaskId={route.taskId}
-        onNavigate={navigate}
-        onSelectTask={id => {
-          navigate('tasks');
-          selectTask(id);
-        }}
-        onQuickDispatch={quickDispatch}
-      />
-      <Toaster />
+        <CommandPalette
+          open={paletteOpen}
+          onOpenChange={setPaletteOpen}
+          tasks={paletteTasks}
+          selectedTaskId={route.taskId}
+          onNavigate={navigate}
+          onSelectTask={id => {
+            navigate('tasks');
+            selectTask(id);
+          }}
+          onQuickDispatch={quickDispatch}
+        />
+        <Toaster />
+      </PersonaProvider>
     </TooltipProvider>
   );
 }
