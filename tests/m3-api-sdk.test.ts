@@ -350,6 +350,9 @@ test('v12e2 全链路 Trace 钻取：多节点树、路由、审批、真实账�
 
     const tree = await client.getTraceTree(root);
     assert.equal(tree.rootTaskId, root);
+    // 完整链路：既不截断，也不得凭空生成缺口。
+    assert.equal(tree.truncated, false);
+    assert.deepEqual(tree.gaps, []);
     assert.equal(tree.nodes.length, 4);
     assert.deepEqual(new Set(tree.nodes.map(node => node.taskId)), new Set([root, childA, childB, grandchild]));
     assert.equal(tree.nodes[0]?.taskId, root);
@@ -433,10 +436,19 @@ test('v12e2 全链路 Trace 钻取：多节点树、路由、审批、真实账�
       [root, ...tree.nodes.filter(node => node.depth === 1).map(node => node.taskId)],
     );
     assert.equal(shallow.nodes.some(node => node.taskId === grandchild), false, 'maxDepth=1 必须截掉孙任务');
+    // 截断必须显式可见：`truncated` 与 `gaps` 要经 HTTP 边界原样透传给 SDK，
+    // 且缺口记在最后一个被保留的父任务上，而不是悄悄返回一棵「看起来完整」的子树。
+    assert.equal(shallow.truncated, true, 'maxDepth 截断必须置 truncated');
+    assert.deepEqual(shallow.gaps.map(gap => [gap.kind, gap.taskId]), [['depth_truncated', childB]]);
+    assert.match(shallow.gaps[0]!.detail, /最大深度 1/);
     const deep = await client.getTraceTree(root, { maxDepth: 2 });
     assert.equal(deep.nodes.length, 4, 'maxDepth=2 应包含全部三层节点');
+    assert.equal(deep.truncated, false, '未触达上限时不得标记截断');
+    assert.deepEqual(deep.gaps, []);
     const single = await client.getTraceTree(root, { maxNodes: 1 });
     assert.deepEqual(single.nodes.map(node => node.taskId), [root]);
+    assert.equal(single.truncated, true, 'maxNodes 截断必须置 truncated');
+    assert.deepEqual(single.gaps.map(gap => [gap.kind, gap.taskId]), [['nodes_truncated', root]]);
     for (const query of ['?maxDepth=0', '?maxDepth=65', '?maxNodes=0', '?maxNodes=5001', '?maxDepth=abc']) {
       const reply = await f.app!.inject({
         method: 'GET', url: `/api/v1/tasks/${root}/trace-tree${query}`, headers: { host: '127.0.0.1:8788' },

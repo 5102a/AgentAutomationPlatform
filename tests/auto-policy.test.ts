@@ -768,3 +768,144 @@ test('参数校验 fail-closed', { skip }, async () => {
     await f.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 原子放行：锁、熔断复核、判定、审计与 accept 必须共处同一事务。
+//
+// 这段回归锁定两条跨分支收口时才发现的红线：
+// 1. **锁键空间一致**：HTTP 层曾用单参 `pg_advisory_lock(92614012)`，而仓储用双参
+//    `(92614012, 1)`。两个键空间互不相交，熔断与策略写入因此互不阻塞，且功能测试
+//    全绿。现在两侧共用同一组导出常量，并在模块加载时断言相等。
+// 2. **同连接、同事务**：跨连接请求同一把 advisory lock 会自死锁；池上限很小时
+//    在池外先占一条连接持锁也会把自己等死。用例把池压到 2 条连接来证明不会。
+// ---------------------------------------------------------------------------
+
+/** 只接受 `accept` 的最小连接预算，用来暴露「先占连接再借连接」的自死锁。 */
+async function tightFixture(): Promise<Fixture> {
+  if (!url) throw new Error('AAP_TEST_DATABASE_URL 未设置。');
+  const schema = `aap_auto_policy_tight_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url, max: 1 });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const pool = new pg.Pool({
+    connectionString: url, max: 2, options: `-c search_path=${schema}`,
+  });
+  await migrate(pool);
+  return {
+    schema,
+    admin,
+    pool,
+    policy: new PgAutoPolicy(pool),
+    async close() {
+      await pool.end().catch(() => undefined);
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => undefined);
+      await admin.end().catch(() => undefined);
+    },
+  };
+}
+
+/** 落一条 review 任务并配好交付步骤，让 `decide(accept)` 有可绑定的产物。 */
+async function seedReviewWithDelivery(
+  pool: pg.Pool, workflow = WORKFLOW,
+): Promise<{ taskId: string; sha256: string }> {
+  const taskId = await seedTask(pool, 'review', '2026-04-01T00:00:00Z', workflow);
+  await seedPlan(pool, taskId);
+  const sha256 = 'a'.repeat(64);
+  await pool.query(
+    "UPDATE steps SET status='done', output=$2::jsonb WHERE task_id=$1 AND key='work'",
+    [taskId, JSON.stringify({ artifactId: `art-${taskId}`, sha256 })],
+  );
+  return { taskId, sha256 };
+}
+
+test('autoReleaseAtomically 在小连接池下无自死锁，且只放行一次', { skip }, async () => {
+  const f = await tightFixture();
+  const { PgTasks } = await import('../src/postgres/tasks.ts');
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+    const tasks = new PgTasks(f.pool);
+
+    const { taskId, sha256 } = await seedReviewWithDelivery(f.pool);
+    const outcome = await f.policy.autoReleaseAtomically({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    }, db => tasks.decide(taskId, { version: 1, sha256, decision: 'accept' }, db));
+    assert.equal(outcome.verdict.decision, 'auto_approved');
+    assert.equal(outcome.value, 'delivered');
+    // 判定、审计与 accept 同一事务提交：三者要么都在，要么都不在。
+    const { rows: [row] } = await f.pool.query<{ status: string }>(
+      'SELECT status FROM tasks WHERE id=$1', [taskId]);
+    assert.equal(row?.status, 'delivered');
+    assert.equal((await f.policy.listAudit(taskId)).length, 1);
+
+    // 同一版本重复放行必须被 decide 的幂等/状态校验拦下，且事务整体回滚。
+    await assert.rejects(f.policy.autoReleaseAtomically({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    }, db => tasks.decide(taskId, { version: 1, sha256, decision: 'reject' }, db)));
+    const { rows: [after] } = await f.pool.query<{ status: string }>(
+      'SELECT status FROM tasks WHERE id=$1', [taskId]);
+    assert.equal(after?.status, 'delivered', '冲突的二次决定必须整体回滚');
+    assert.equal((await f.policy.listAudit(taskId)).length, 1, '回滚不得留下第二次审计');
+  } finally {
+    await f.close();
+  }
+});
+
+test('autoReleaseAtomically 与 freezeAll 严格互斥：熔断一旦提交，判定必为 blocked_frozen', { skip }, async () => {
+  const f = await fixture();
+  const { PgTasks } = await import('../src/postgres/tasks.ts');
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1, maxCostMinor: 500 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+    const tasks = new PgTasks(f.pool);
+    const rounds = Array.from({ length: 8 }, () => null);
+
+    // 8 路并发放行与一次 freezeAll 竞争同一把锁：每次都必须落在两个合法结果之一，
+    // 不允许「判定为放行、accept 却越过熔断落地」。
+    const sessions = [];
+    for (let index = 0; index < rounds.length; index += 1) {
+      sessions.push(seedReviewWithDelivery(f.pool));
+    }
+    const seeds = await Promise.all(sessions);
+    const releasing = seeds.map(({ taskId, sha256 }) => f.policy.autoReleaseAtomically({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true, estimatedCostMinor: 100,
+    }, db => tasks.decide(taskId, { version: 1, sha256, decision: 'accept' }, db)));
+    const freezing = f.policy.freezeAll(ACTOR, '并发熔断');
+    const [results, frozen] = await Promise.all([Promise.all(releasing), freezing]);
+    assert.equal(frozen.control.globalFreeze, true);
+
+    for (const result of results) {
+      assert.ok(
+        result.verdict.decision === 'auto_approved' || result.verdict.decision === 'blocked_frozen',
+        `并发放行只允许 auto_approved/blocked_frozen，实际 ${result.verdict.decision}`,
+      );
+      assert.equal(result.verdict.allowed, result.value !== null, '只有放行的判定才允许落 accept');
+    }
+    // 锁内复核到的熔断态一定晚于提交：熔断提交后到达的判定不得再放行。
+    const postFreeze = await seedReviewWithDelivery(f.pool);
+    const blocked = await f.policy.autoReleaseAtomically({
+      taskId: postFreeze.taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    }, db => tasks.decide(postFreeze.taskId, { version: 1, sha256: postFreeze.sha256, decision: 'accept' }, db));
+    assert.equal(blocked.verdict.decision, 'blocked_frozen');
+    assert.equal(blocked.value, null, '熔断期间不得执行 accept');
+    const { rows: [still] } = await f.pool.query<{ status: string }>(
+      'SELECT status FROM tasks WHERE id=$1', [postFreeze.taskId]);
+    assert.equal(still?.status, 'review', '熔断期间的放行必须让任务留在 review');
+  } finally {
+    await f.close();
+  }
+});
+
+test('HTTP 与仓储共用同一组 advisory lock 键常量', { skip: false }, async () => {
+  const repo = await import('../src/postgres/auto-policy.ts');
+  // 单参 bigint 锁与双参 (int, int) 锁属于不同键空间：两侧一旦写岔，熔断与策略写入
+  // 会互不阻塞，而所有功能测试照样通过。这里直接锁定键值与参数形态。
+  assert.equal(repo.AUTO_POLICY_LOCK, 92614012);
+  assert.equal(repo.AUTO_POLICY_LOCK_KEY, 1);
+  const source = await import('node:fs/promises').then(fs =>
+    fs.readFile(new URL('../src/server/http.ts', import.meta.url), 'utf8'));
+  // HTTP 层不得再自行加会话锁，也不得出现单参形态的锁调用。
+  assert.equal(/pg_advisory_lock\(/.test(source), false, 'HTTP 层不得再自行持有会话级 advisory lock');
+  assert.equal(/92614012(?!\d)/.test(source.replace(/^\s*\/\/.*$/gm, '')), true,
+    'HTTP 层仍需保留与仓储一致的锁键常量（供加载期一致性断言）');
+  assert.match(source, /AUTO_POLICY_LOCK_FROM_REPO/);
+});

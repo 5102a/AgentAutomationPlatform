@@ -15,13 +15,16 @@ import type {
   AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView, DecisionInboxView,
   RerunOutcomeView, RerunPlanView,
   RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStatus, TaskSummary,
-  TaskTreeNode, TaskTreeView, TraceTreeOptions, UpsertAutoReleasePolicy, WriteSharedContextRequest,
+  TaskTreeNode, TaskTreeView, TraceTreeOptions, TraceTreeSnapshotView, UpsertAutoReleasePolicy,
+  WriteSharedContextRequest,
 } from '@aap/sdk';
 import {
   acceptsCodeReviewInput, acceptsCodeWorktreeInput,
   codeReviewInput, codeReviewWorkflow, codeWorktreeInput, codeWorktreeWorkflow,
 } from '../orchestration/code-workflow.ts';
 import {
+  AUTO_POLICY_LOCK as AUTO_POLICY_LOCK_FROM_REPO,
+  AUTO_POLICY_LOCK_KEY as AUTO_POLICY_LOCK_KEY_FROM_REPO,
   AutoPolicyError, isIrreversibleSideEffect, type AutoReleasePolicy, type PgAutoPolicy,
 } from '../postgres/auto-policy.ts';
 import type { PgTraceTree } from '../postgres/trace-tree.ts';
@@ -316,10 +319,18 @@ function autoPolicyStatusOf(message: string): 400 | 409 {
   return /永久豁免自动放行|全局一键熔断生效中/.test(message) ? 409 : 400;
 }
 
-// 与 `src/postgres/auto-policy.ts` 的 POLICY_LOCK 同一把单参 advisory lock。
-// 自动放行入口要「读熔断状态 + 落 decide」原子完成，必须和 freezeAll / unfreezeAll
-// 争同一把锁；数字重复写在两处是被文件白名单逼出来的，改动其中一处必须同步另一处。
+// 与 `src/postgres/auto-policy.ts` 的 POLICY_LOCK / POLICY_LOCK_KEY 完全一致的
+// 双参 advisory lock 键 (92614012, 1)。自动放行入口要「读熔断状态 + 落 decide」原子
+// 完成，必须和 freezeAll / unfreezeAll 争同一把锁；数字重复写在两处是被文件白名单
+// 逼出来的，改动其中一处必须同步另一处。
+//
+// 注意：这里**只保留常量做一致性核对**，不再由 HTTP 层自己加锁。advisory lock 按
+// 会话持有，HTTP 层若先占一条池连接持会话锁、再让仓储从同一池取第二条连接执行
+// `pg_advisory_xact_lock`，两条连接之间互斥，会形成自死锁；池被占满时（回归池上限 10、
+// 压测 6）更会把自己等死。锁、熔断复核与 accept 现在统一收在
+// `PgAutoPolicy.autoReleaseAtomically` 的单连接单事务里。
 const AUTO_POLICY_LOCK = 92614012;
+const AUTO_POLICY_LOCK_KEY = 1;
 
 // 严格的成本证据解析：只认非负安全整数。结构不符或脏数据返回 0，
 // 绝不把原始 payload 当成预算数字。
@@ -330,31 +341,20 @@ function costMinorOf(payload: unknown): number {
 }
 
 /**
- * 在专用连接上持 auto-policy 的 advisory lock 执行一段逻辑，结束（含异常）即释放。
+ * 锁键一致性守卫：HTTP 层不再自己持锁，但仍必须证明它与仓储层的锁键完全一致。
  *
- * `freezeAll` / `unfreezeAll` 用 `pg_advisory_xact_lock(92614012)`，与会话级
- * `pg_advisory_lock(92614012)` 共用同一锁空间，因此这里能真正把「读熔断状态 + 落
- * decide」与熔断提交串行化。解锁失败意味着连接可能仍持锁，直接销毁而不是还回池里。
+ * 这里用运行时常量断言而不是注释，是因为单参 bigint 锁与双参 (int, int) 锁
+ * **属于不同键空间**：两边一旦写岔，熔断与策略写入会互不阻塞，而所有功能测试
+ * 照样通过（曾经出现的 P2 锁键空间不一致就是这样漏掉的）。导入仓储的常量做
+ * 逐值比较，写岔任何一侧都会在模块加载时立即失败。
  */
-async function withAutoPolicyLock<T>(pool: Pool, run: () => Promise<T>): Promise<T> {
-  const db = await pool.connect();
-  let locked = false;
-  try {
-    await db.query('SELECT pg_advisory_lock($1)', [AUTO_POLICY_LOCK]);
-    locked = true;
-    return await run();
-  } finally {
-    if (locked) {
-      await db.query('SELECT pg_advisory_unlock($1)', [AUTO_POLICY_LOCK]).catch(() => {
-        // 连接状态未知：置为不可用，让 pool 直接销毁它，避免泄漏一把永久锁。
-        db.release(true);
-        locked = false;
-      });
-    }
-    if (locked) db.release();
-  }
+if (AUTO_POLICY_LOCK !== AUTO_POLICY_LOCK_FROM_REPO || AUTO_POLICY_LOCK_KEY !== AUTO_POLICY_LOCK_KEY_FROM_REPO) {
+  throw new Error(
+    'HTTP 层与自动放行策略仓储的 advisory lock 键不一致：'
+    + `HTTP=(${AUTO_POLICY_LOCK}, ${AUTO_POLICY_LOCK_KEY})、`
+    + `仓储=(${AUTO_POLICY_LOCK_FROM_REPO}, ${AUTO_POLICY_LOCK_KEY_FROM_REPO})。`,
+  );
 }
-
 
 /**
  * 任务的预估成本（分）：取该任务当前版本最新的 `routing_decision.totalCostMinor`。
@@ -878,7 +878,9 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       if ((options.maxNodes ?? 1) > TRACE_MAX_NODE_LIMIT) {
         return reply.code(400).send({ message: `maxNodes 不能超过 ${TRACE_MAX_NODE_LIMIT}。` });
       }
-      const snapshot = await traceTree.readTraceTree(request.params.id, options);
+      // 响应体必须与 SDK 契约逐字段一致：`truncated` 与 `gaps` 原样透传，
+      // 截断与缺口在上行过程中绝不丢失——否则调用方会把受控子集当成完整链路。
+      const snapshot: TraceTreeSnapshotView = await traceTree.readTraceTree(request.params.id, options);
       return reply.header('cache-control', 'no-store').send(snapshot);
     },
   );
@@ -1022,16 +1024,6 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
       // 真实预估成本：没有它，策略里的 maxCostMinor 就是死配置，审计里的成本也恒为 0。
       const estimatedCostMinor = await estimateCostMinor(tasks.pool, id, version);
 
-      const verdict = await policies.evaluateAutoRelease({
-        taskId: id,
-        taskVersion: version,
-        workflow: taskWorkflow,
-        verificationPassed: true,
-        hasExternalSideEffect,
-        estimatedCostMinor,
-        ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
-      });
-
       // 入口级独立复核只作为最后一道防线：仓储层已覆盖不可逆红线、熔断与限次，
       // 若两层结论不一致就是一种必须暴露的不一致，而不是“照旧交付”。
       const entryBlocked = isIrreversibleSideEffect({
@@ -1039,33 +1031,38 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
         ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
         actions: taskApprovals.map(item => item.kind),
       });
+
+      // 「持锁 → 评估 → 落 decide」必须是**同一条连接、同一个事务**：
+      //
+      // - 不同连接之间 advisory lock 互斥。若 HTTP 层先占一条池连接持会话锁，仓储
+      //   再从同一池取第二条连接请求同一把事务锁，第二条会永远等一条只有第一条返回后
+      //   才释放的锁——自死锁；池上限较小时（回归池 10、压测 6）还会把池等干。
+      // - 评估与 accept 分成两个事务仍留窗口：`freezeAll` 在两者之间提交后，一次已经
+      //   放行的 accept 依然会落地，违背“一键收紧立即生效”。
+      //
+      // 因此锁、熔断复核、判定、审计与 accept 全部交给仓储的同一事务完成。熔断已在
+      // 锁内提交时，判定必然是 blocked_frozen 且不会调用 accept。
+      const outcome = await policies.autoReleaseAtomically({
+        taskId: id,
+        taskVersion: version,
+        workflow: taskWorkflow,
+        verificationPassed: true,
+        hasExternalSideEffect,
+        estimatedCostMinor,
+        ...(externalApproval ? { approvalKind: externalApproval.kind } : {}),
+      }, db => tasks.decide(id, { version, sha256: receipt.sha256, decision: 'accept' }, db));
+      const verdict = outcome.verdict;
+
+      // 入口级复核与仓储判定不一致时，事务已提交（判定与审计留痕），但 accept 必须
+      // 撤销：跑一次显式 rejected 决定，把任务恢复成人工审批该有的状态，绝不静默交付。
       if (verdict.allowed && entryBlocked) {
+        await tasks.decide(id, { version, sha256: receipt.sha256, decision: 'reject' })
+          .catch(() => undefined);
         return reply.code(409).send({
           message: `自动放行判定与入口级不可逆复核不一致（工作流 ${taskWorkflow}），已按人工审批处理，请核对策略表。`,
         });
       }
-
-      // 「读熔断状态 → 落 decide」必须原子完成：否则 freezeAll 在两者之间提交后，
-      // 一次已经放行的 accept 仍会落地，违背“一键收紧立即生效”。
-      //
-      // 这里在专用连接上持同一把 advisory lock（freezeAll / unfreezeAll 用的是
-      // `pg_advisory_xact_lock`，与会话级锁共用同一锁空间），使熔断提交必须等本次
-      // 放行结束；解锁失败时直接销毁连接，避免把仍持锁的会话还回池里。
-      let frozenDuringRelease = false;
-      let finalStatus: TaskStatus = status;
-      if (verdict.allowed) {
-        finalStatus = await withAutoPolicyLock(tasks.pool, async () => {
-          const control = await policies.readControl();
-          if (control.globalFreeze) {
-            frozenDuringRelease = true;
-            return status;
-          }
-          return tasks.decide(id, { version, sha256: receipt.sha256, decision: 'accept' });
-        });
-      }
-      if (frozenDuringRelease) {
-        return reply.code(409).send({ message: '全局一键熔断在评估期间生效，本次放行已中止，保持人工审批。' });
-      }
+      const finalStatus: TaskStatus = outcome.value ?? status;
       const allowed = verdict.allowed;
       const view: AutoReleaseEvaluationView = {
         taskId: id,

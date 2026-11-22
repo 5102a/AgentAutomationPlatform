@@ -99,7 +99,7 @@ test('guardrail rejects product-specific paths leaking into the general harness 
   try {
     const baseline = await runHarness(folder);
     assert.equal(baseline.code, 0, baseline.output);
-    assert.match(baseline.output, /通用层文件 \d+ 个、通用 Memory 条目 0 条/);
+    assert.match(baseline.output, /通用层文件 \d+ 个、业务层文件 \d+ 个、通用 Memory 条目 0 条/);
     // 通用层不得出现 AAP 专属前缀，否则无法原样挂载到外部独立微仓。
     await writeFile(join(folder, 'harness', 'general', 'bad-tool.txt'),
       '参见 src/rsi/plan.ts 的实现。\n', 'utf8');
@@ -107,6 +107,43 @@ test('guardrail rejects product-specific paths leaking into the general harness 
     assert.notEqual(result.code, 0, result.output);
     assert.match(result.output, /harness\/general\/bad-tool\.txt/);
     assert.match(result.output, /通用层不得实体化/);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects product-specific paths leaking into the business harness layer', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    assert.match(baseline.output, /业务层文件 \d+ 个/);
+    // 业务层与平台实现物理隔离：出现平台源码前缀即视为越界。
+    await writeFile(join(folder, 'harness', 'business', 'bad-brief.txt'),
+      '摘要模板见 src/rsi/plan.ts 的实现。\n', 'utf8');
+    const result = await runHarness(folder);
+    assert.notEqual(result.code, 0, result.output);
+    assert.match(result.output, /harness\/business\/bad-brief\.txt/);
+    assert.match(result.output, /业务层不得引用平台源码/);
+
+    // 包目录、工作台源码与仓内技能目录同样拦截，四类前缀等价。
+    for (const [file, token] of [
+      ['bad-packages.txt', 'packages/core/src/index.ts'],
+      ['bad-uig.txt', 'apps/uig/src/main.tsx'],
+      ['bad-skills.txt', '.agents/skills/add-workflow/SKILL.md'],
+    ] as const) {
+      const path = join(folder, 'harness', 'business', file);
+      await writeFile(path, `参考 ${token}\n`, 'utf8');
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, file);
+      assert.match(blocked.output, new RegExp(`harness/business/${file.replace('.', '\\.')}`));
+      await rm(path, { force: true });
+    }
+
+    // 移除违规文件后重新通过，证明失败来自新增内容本身。
+    await rm(join(folder, 'harness', 'business', 'bad-brief.txt'), { force: true });
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
   } finally {
     await dispose(base);
   }

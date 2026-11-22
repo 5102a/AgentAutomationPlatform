@@ -367,21 +367,32 @@ export class PgTasks implements WorkQueue {
     });
   }
 
-  async decide(id: string, request: TaskDecision) {
-    return this.transaction(async db => {
-      const task = await lockTask(db, id);
-      const status = request.decision === 'accept' ? 'delivered' : 'rejected';
-      const receipt = await this.artifact(id, request.version, db);
-      if (task.version !== request.version || receipt?.sha256 !== request.sha256 ||
-          (task.status !== 'review' && task.status !== status)) {
-        throw new TaskConflict('决定必须绑定当前待验收产物。');
-      }
-      if (task.status !== status) {
-        await db.query('UPDATE tasks SET status=$2 WHERE id=$1', [id, status]);
-        await event(db, id, task.version, 'task.decided', { decision: request.decision, sha256: request.sha256 });
-      }
-      return status;
-    });
+  /**
+   * 落一次验收决定。
+   *
+   * 传入 `outer` 时复用它所在的连接与**已开启的事务**：自动放行必须让
+   * 「持策略锁 → 评估 → accept」共处一个事务，此时按 id 自取连接会跨连接请求
+   * 同一把 advisory lock，形成自死锁。事务归属始终由最外层调用方决定，这里
+   * 既不 BEGIN 也不 COMMIT——回滚与释放都留给持有事务的人。
+   */
+  async decide(id: string, request: TaskDecision, outer?: PoolClient) {
+    if (outer) return this.decideWithin(outer, id, request);
+    return this.transaction(db => this.decideWithin(db, id, request));
+  }
+
+  private async decideWithin(db: PoolClient, id: string, request: TaskDecision) {
+    const task = await lockTask(db, id);
+    const status = request.decision === 'accept' ? 'delivered' : 'rejected';
+    const receipt = await this.artifact(id, request.version, db);
+    if (task.version !== request.version || receipt?.sha256 !== request.sha256 ||
+        (task.status !== 'review' && task.status !== status)) {
+      throw new TaskConflict('决定必须绑定当前待验收产物。');
+    }
+    if (task.status !== status) {
+      await db.query('UPDATE tasks SET status=$2 WHERE id=$1', [id, status]);
+      await event(db, id, task.version, 'task.decided', { decision: request.decision, sha256: request.sha256 });
+    }
+    return status;
   }
 
   async list() {

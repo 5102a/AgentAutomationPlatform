@@ -985,6 +985,21 @@ async function seedDelivered(pool: pg.Pool, workflow: string, updatedAt: string)
   return id;
 }
 
+/**
+ * 造一行真实存在的待验收任务，用于自动放行判定。
+ *
+ * 判定仓储会沿 `task_delegations` 递归核查真实数据库状态，查无记录一律按
+ * 不可逆 fail-closed；因此并发/熔断用例必须针对真实任务行，不能拿随机 UUID 冒充。
+ */
+async function seedReviewTask(pool: pg.Pool, workflow: string): Promise<string> {
+  const id = randomUUID();
+  await pool.query(`
+    INSERT INTO tasks(id, title, workflow, status)
+    VALUES ($1, $2, $3, 'review')
+  `, [id, `review-${workflow}`, workflow]);
+  return id;
+}
+
 test('中态压测 4：停机在途收敛零重发 + 自动放行全局熔断（真实账本 / 回环权威 stub）', { skip }, async () => {
   const f = await fixture();
   const authority = await loopbackAuthority(150);
@@ -1078,8 +1093,14 @@ test('中态压测 4：停机在途收敛零重发 + 自动放行全局熔断（
     assert.equal((await f.policy.evaluateAutoRelease(irreversibleInput)).decision, 'blocked_irreversible');
 
     // 并发评估与 freezeAll 在同一时刻竞争：每个判定都必须落在两个合法决策之一。
-    const concurrent = Array.from({ length: 10 }, () => f.policy.evaluateAutoRelease({
-      taskId: randomUUID(),
+    // 每个并发判定针对一行真实存在的待验收任务——判定仓储会核查真实数据库状态，
+    // 随机 UUID 会被 fail-closed 判成 blocked_irreversible，测不到熔断竞争本身。
+    const concurrentTaskIds = [];
+    for (let index = 0; index < 10; index += 1) {
+      concurrentTaskIds.push(await seedReviewTask(f.pool, autoWorkflow));
+    }
+    const concurrent = concurrentTaskIds.map(taskId => f.policy.evaluateAutoRelease({
+      taskId,
       taskVersion: 1,
       workflow: autoWorkflow,
       verificationPassed: true,
@@ -1103,7 +1124,7 @@ test('中态压测 4：停机在途收敛零重发 + 自动放行全局熔断（
     const postFreeze = [];
     for (let index = 0; index < 6; index += 1) {
       postFreeze.push(await f.policy.evaluateAutoRelease({
-        taskId: randomUUID(),
+        taskId: await seedReviewTask(f.pool, autoWorkflow),
         taskVersion: 1,
         workflow: autoWorkflow,
         verificationPassed: true,
@@ -1124,7 +1145,7 @@ test('中态压测 4：停机在途收敛零重发 + 自动放行全局熔断（
     assert.equal(thawed.control.globalFreeze, false);
     assert.equal((await f.policy.getPolicy(autoWorkflow))?.emergencyFreeze, false);
     const resumed = await f.policy.evaluateAutoRelease({
-      taskId: randomUUID(),
+      taskId: await seedReviewTask(f.pool, autoWorkflow),
       taskVersion: 1,
       workflow: autoWorkflow,
       verificationPassed: true,

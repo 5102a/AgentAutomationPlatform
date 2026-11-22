@@ -48,6 +48,7 @@
 - 入口与链接：`AGENTS.md`、`CLAUDE.md`、[知识库入口](README.md)与本页必须存在；`README.md`、`AGENTS.md`、`docs/**/*.md` 与 `.agents/skills/**/SKILL.md` 中的库内相对链接和 Markdown 锚点必须有效，拒绝绝对路径与越界链接。
 - Skills 契约：每个 `.agents/skills/*/SKILL.md` 必须有合法 YAML frontmatter，`name` 等于目录名，`description` 至少 10 个字符。
 - 依赖红线：`packages/core/package.json` 不得声明 `dependencies`；`packages/core/src/**/*.ts` 的静态导入只允许 `node:` 或包内相对路径。`apps/uig/src/**/*.{ts,tsx}` 不得导入服务端 `src/` 源码、`pg` 或 `fastify`。
+- 可变层作用域：`harness/general/` 不得出现 AAP 专属路径前缀（`checkGeneralHarnessScope`）；`harness/business/` 不得出现平台实现路径 `src/`、`packages/`、`apps/uig/`、`.agents/skills/`（`checkBusinessHarnessScope`），两层都跳过 `.gitkeep`，摘要汇总各自的文件数。
 - 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。
 
 ## 三、Windows 无控制台执行契约
@@ -123,7 +124,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 | `general` | `harness/general/` | 与具体产品无关、可整体挂载到外部微仓的通用脚手架 |
 | `repo-aap` | `harness/repo-aap/`、`.agents/skills/` | 只服务于本仓基准的工程资产与 Skills |
 | `uig` | `apps/uig/src/` | 工作台受控自迭代（`apps/uig` 仅依赖 `@aap/sdk` 的红线仍由 `harness-check` 守卫） |
-| `business` | `harness/business/` | 预留给 M3 业务 Task-Agent Harness 子轨 |
+| `business` | `harness/business/` | M3 业务 Task-Agent Harness 子轨（由 `checkBusinessHarnessScope` 拒绝平台实现路径引用） |
 
 作用域判定与依赖红线的代码入口见[可变层与 TCB 策略](../src/rsi/policy.ts)（`HarnessScopeLayer`、`isMutableHarnessPath`）。运行时按 [AAP_RELEASE_ROOT](operations.md#发行根与只读加载)解析只读 Harness 根：发行模式下加载随发行包绑定的 `harness/` 与 `.agents/skills/`，避免回滚时源码层与发行层被撕裂成两代。
 
@@ -317,3 +318,23 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 - [浏览器端到端](../tests/browser.e2e.ts) 与 [进程树测试](../tests/windows-tree.test.ts) 在 Windows 下都需 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`（`windows.pyw` 启动时自动注入）；浏览器验收另需 `AAP_TEST_DATABASE_URL`、`AAP_CHROME` 与已构建的 API/UIG。[browser.e2e.ts](../tests/browser.e2e.ts) 建立「待我决定」审批 + 任务树验收的浏览器端决策基线，使用临时浏览器配置、隔离 schema 与可清理产物目录。
 
 
+
+## 十二、M3（v12）Wave 2 收口：自动放行锁域、Trace 缺口与业务层守卫
+
+本节记录 M3 Wave 2 跨分支合流后的收口约束。它们不属于新能力，而是把两处分头实现的语义对齐到同一套事实，全部可静态核对。
+
+### 自动放行只用一个 advisory lock 键
+
+- **键空间**：自动放行策略表独占双参键 `(92614012, 1)`（`src/postgres/auto-policy.ts` 的 `AUTO_POLICY_LOCK` / `AUTO_POLICY_LOCK_KEY`）。单参 `bigint` 锁与双参 `(int, int)` 锁**属于不同键空间**，混用不会报错，只会让熔断与策略写入互不阻塞——功能测试全绿，红线却已失效。
+- **一致性断言**：HTTP 入口保留同名常量，并在模块加载时与仓储导出的常量逐值比较，任一侧写岔立即抛错。`POST /api/v1/tasks/:id/auto-release` 不再自行持锁。
+- **同连接、同事务**：`PgAutoPolicy.autoReleaseAtomically` 在**一条** `PoolClient` 上完成「`pg_advisory_xact_lock(92614012, 1)` → 评估 → 审计 → accept → `COMMIT`」。跨连接请求同一把 advisory lock 会自死锁；在池外先占一条连接持会话锁再借第二条连接，会在小连接池下把自己等死。锁内的熔断复核保证：熔断一旦提交，随后到达的判定必为 `blocked_frozen` 且不会执行 accept。
+- 回归见 [自动放行策略测试](../tests/auto-policy.test.ts)（含连接池上限 2 的无自死锁用例与并发熔断互斥用例）。
+
+### Trace 钻取的截断与缺口必须透传
+
+- `TraceTreeSnapshot` 的 `truncated: boolean` 与 `gaps: TraceTreeGap[]` 是契约的一部分：`*_truncated` 类缺口把 `truncated` 置为 `true`，其余缺口（未归属上下文、非法路由载荷、缺失账本操作）只记 `gaps`。服务端绝不静默截断，也不为缺口编造空对象。
+- `GET /api/v1/tasks/:id/trace-tree` 原样透传两个字段；SDK 侧对应 `TraceTreeSnapshotView.truncated` 与 `TraceTreeGapView`，调用方必须把受控子集当成不完整链路呈现。回归见 [API/SDK 测试](../tests/m3-api-sdk.test.ts) 与 [Trace 钻取测试](../tests/trace-tree.test.ts)。
+
+### 业务层静态路径隔离
+
+- `harness/business/` 内不得出现 `src/`、`packages/`、`apps/uig/`、`.agents/skills/` 任一路径前缀；需要指代平台模块时只写职责描述，不写路径字面量。守卫为 `checkBusinessHarnessScope`，与通用层 `checkGeneralHarnessScope` 同型，摘要里单独汇报业务层文件数。回归见 [Harness 护栏测试](../tests/harness.test.ts)。

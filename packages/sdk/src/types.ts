@@ -391,6 +391,31 @@ export interface TraceTreeCodeArtifactsView {
   p0Count: number | null;
 }
 
+/**
+ * Trace 链路里的一个缺口。与 `src/postgres/trace-tree.ts` 的 `TraceTreeGap` 同值集合。
+ *
+ * `*_truncated` 表示受控上界截断（深度 / 节点 / 上下文行 / 事件 / 操作键）；
+ * 其余四类表示数据本身缺失或不可采信（未归属的上下文、非法路由载荷、声明的
+ * operationKey 在账本里查无记录、账本缺记录）。两类都只在 `truncated` 上区分：
+ * 只有 `*_truncated` 会把 `truncated` 置为 `true`。
+ */
+export type TraceTreeGapKind =
+  | 'depth_truncated'
+  | 'nodes_truncated'
+  | 'contexts_truncated'
+  | 'events_truncated'
+  | 'operation_keys_truncated'
+  | 'unattributed_context'
+  | 'invalid_routing_payload'
+  | 'missing_ledger_operation';
+
+export interface TraceTreeGapView {
+  kind: TraceTreeGapKind;
+  /** 缺口所属任务；深度/节点截断记在最后一个被保留的父任务上，可能缺省。 */
+  taskId?: string;
+  detail: string;
+}
+
 export interface TraceTreeNodeView {
   taskId: string;
   parentTaskId: string | null;
@@ -418,6 +443,19 @@ export interface TraceTreeSnapshotView {
   nodes: readonly TraceTreeNodeView[];
   externalReceipts: readonly TraceTreeExternalReceiptView[];
   costSummary: TraceTreeCostSummaryView;
+  /**
+   * 是否存在任何 `*_truncated` 缺口。
+   *
+   * 为 `true` 时 `nodes` 只是真实任务树的受控子集：调用方必须把它当成「链路不完整」
+   * 显式呈现，绝不能把截断后的节点集合当成完整链路。
+   */
+  truncated: boolean;
+  /**
+   * 未能完整回读或未采信的环节，按 `kind` / `taskId` / `detail` 确定性排序。
+   *
+   * 服务端绝不静默丢弃缺口，也不为缺口编造空对象：链路里缺什么，这里就写什么。
+   */
+  gaps: readonly TraceTreeGapView[];
 }
 
 /** 全链路 Trace 钻取的读取选项；缺省由服务端使用内置上限。 */

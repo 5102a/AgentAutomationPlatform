@@ -1,6 +1,6 @@
 // 工程 Harness 静态护栏。只使用 node:* 标准库，零外部依赖，不执行任何项目代码。
 // 依次校验：文档入口与库内链接、Skills frontmatter、core 依赖红线、UIG 依赖红线、
-// 数据库迁移序号与登记一致性、通用可变层作用域、通用 Memory 容量与去实体化。
+// 数据库迁移序号与登记一致性、通用可变层作用域、业务可变层路径隔离、通用 Memory 容量与去实体化。
 // 全部通过时打印中文摘要并以 0 退出，否则列出违规项并以 1 退出。
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -13,6 +13,10 @@ const FORBIDDEN_UIG_BARE = /^(?:pg|fastify)(?:\/|$)/;
 const SKIP_DIRECTORIES = new Set(['.git', '.local', 'node_modules', 'dist']);
 // 通用可变层悬载到外部独立 OOD 微仓时必须无实体：不得出现 AAP 专属路径前缀。
 const GENERAL_FORBIDDEN = ['src/rsi/', 'src/server/', 'src/postgres/', 'apps/uig/', '.agents/skills/'];
+// 业务可变层与平台实现物理隔离：不得引用平台源码、包目录或工作台实现。
+// 与通用层同型，但按 `docs/m3-plan.md` 板块 ④ 的口径覆盖 `src/`、`packages/`、`apps/uig/`，
+// 并同样拒绝仓内技能目录（`.agents/skills/`）。
+const BUSINESS_FORBIDDEN = ['src/', 'packages/', 'apps/uig/', '.agents/skills/'];
 const MEMORY_MAX_ENTRIES = 20;
 const MEMORY_MAX_CHARS = 6000;
 const MEMORY_ENTRY_MAX_CHARS = 400;
@@ -347,6 +351,32 @@ async function checkGeneralHarnessScope(root, report) {
   return files.length;
 }
 
+// 业务可变层与 Coding / UIG 轨道物理隔离：层内不得出现平台实现路径，
+// 否则「业务轨只承载业务资产」这条边界就退化成口头约定。
+async function checkBusinessHarnessScope(root, report) {
+  const base = join(root, 'harness', 'business');
+  const info = await stat(base).catch(() => null);
+  if (!info || !info.isDirectory()) return 0;
+  const files = [];
+  for (const path of await walk(base, () => true)) {
+    if (path.endsWith('.gitkeep')) continue;
+    if (path.endsWith('.git')) continue;
+    files.push(path);
+  }
+  for (const file of files) {
+    const shown = shownPath(root, file);
+    const source = await readFile(file, 'utf8').catch(() => null);
+    // 二进制或不可读文件不参与文本判定；本层只应承载纯文本与 JSON。
+    if (source === null) continue;
+    for (const token of BUSINESS_FORBIDDEN) {
+      if (source.includes(token)) {
+        report(`${shown} 引用了平台实现路径 ${token}，业务层不得引用平台源码`);
+      }
+    }
+  }
+  return files.length;
+}
+
 // 通用层 Memory 必须容量受限、结构固定且去实体化，才能跨仓复用而不泄漏具体任务。
 async function checkGeneralMemory(root, report) {
   const path = join(root, 'harness', 'general', 'memory', 'entries.json');
@@ -425,6 +455,7 @@ async function main() {
   const uigFiles = await checkUig(root, report);
   const migrations = await checkMigrations(root, report);
   const generalFiles = await checkGeneralHarnessScope(root, report);
+  const businessFiles = await checkBusinessHarnessScope(root, report);
   const generalEntries = await checkGeneralMemory(root, report);
   if (violations.length) {
     console.error(`工程 Harness 检查失败：${violations.length} 项违规。`);
@@ -435,7 +466,8 @@ async function main() {
   console.log(
     `工程 Harness 检查通过：入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
     + `core 源文件 ${coreFiles} 个、UIG 源文件 ${uigFiles} 个、迁移 ${migrations} 份、`
-    + `通用层文件 ${generalFiles} 个、通用 Memory 条目 ${generalEntries} 条。`,
+    + `通用层文件 ${generalFiles} 个、业务层文件 ${businessFiles} 个、`
+    + `通用 Memory 条目 ${generalEntries} 条。`,
   );
 }
 

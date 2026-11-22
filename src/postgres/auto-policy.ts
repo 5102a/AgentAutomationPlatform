@@ -105,6 +105,46 @@ export interface FreezeOutcome {
   readonly affectedPolicies: number;
 }
 
+/** 校验并归一化后的判定入参；供 `evaluateAutoRelease` 与 `autoReleaseAtomically` 共用。 */
+interface ParsedEvaluateInput {
+  taskId: string;
+  taskVersion: number;
+  workflow: string;
+  verificationPassed: boolean;
+  estimatedCostMinor: number;
+  /** 调用方自报命中不可逆红线（只允许加严，不允许放宽）。 */
+  selfReported: boolean;
+}
+
+/**
+ * 判定入参的 fail-closed 校验。参数非法直接抛 `AutoPolicyError`：调用方不得把异常
+ * 当成“可以继续”，也不得在异常后自行放行。
+ */
+function parseEvaluateInput(input: EvaluateAutoReleaseInput): ParsedEvaluateInput {
+  if (!input || typeof input !== 'object') {
+    throw new AutoPolicyError('自动放行判定参数不能为空。');
+  }
+  const taskId = text(input.taskId, '任务 ID', 200);
+  if (!UUID.test(taskId)) {
+    throw new AutoPolicyError('任务 ID 必须是 36 位小写 UUID。');
+  }
+  const taskVersion = integer(input.taskVersion, '任务版本', 1, 2147483647);
+  const workflow = text(input.workflow, '工作流', MAX_WORKFLOW_CHARS);
+  const verificationPassed = boolean(input.verificationPassed, '验收是否通过');
+  const estimatedCostMinor = input.estimatedCostMinor === undefined
+    ? 0
+    : integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR);
+
+  // 调用方自报只能“加严”：声明了外部副作用或不可逆审批/动作即直接判定不可逆。
+  const selfReported = isIrreversibleSideEffect({
+    workflow,
+    ...(input.hasExternalSideEffect === undefined ? {} : { hasExternalSideEffect: input.hasExternalSideEffect }),
+    ...(input.approvalKind === undefined ? {} : { approvalKind: input.approvalKind }),
+    ...(input.actions === undefined ? {} : { actions: input.actions }),
+  });
+  return { taskId, taskVersion, workflow, verificationPassed, estimatedCostMinor, selfReported };
+}
+
 export class AutoPolicyError extends Error {
   constructor(message: string) {
     super(message);
@@ -118,6 +158,14 @@ export class AutoPolicyError extends Error {
 // 锁属于不同键空间，混用会让熔断与策略写入互不阻塞（曾因此出现 P2 锁键空间不一致）。
 const POLICY_LOCK = 92614012;
 const POLICY_LOCK_KEY = 1;
+
+/**
+ * 锁键对外导出：HTTP 入口曾自行加会话锁，必须证明两边用的是同一组键。
+ * 单参 bigint 锁与双参 (int, int) 锁是两个互不相交的键空间，写岔不会让任何
+ * 功能测试失败，却会让熔断与策略写入互不阻塞。
+ */
+export const AUTO_POLICY_LOCK = POLICY_LOCK;
+export const AUTO_POLICY_LOCK_KEY = POLICY_LOCK_KEY;
 
 /** 递归核对委派子树的深度上限：防止异常数据（环、超长链）把判定拖成无界查询。 */
 const MAX_SUBTREE_DEPTH = 32;
@@ -640,113 +688,143 @@ export class PgAutoPolicy {
   }
 
   /**
+   * 原子自动放行：**同一连接、同一事务**内完成「持锁 → 评估 → 落 decide」。
+   *
+   * 锁键与 `freezeAll` / `unfreezeAll` / `upsertPolicy` 完全一致（双参 `(92614012, 1)`
+   * 的事务级 `pg_advisory_xact_lock`），因此熔断提交与本次放行严格互斥：只要本次事务
+   * 还在评估到 accept 的窗口内，`freezeAll` 就无法提交；反之熔断已提交时，
+   * 评估读到的 `auto_release_control` 一定是熔断态，决策必然是 `blocked_frozen`，
+   * 不会进入 `accept`。
+   *
+   * 为什么必须同一条连接、同一个事务：
+   *
+   * 1. **不能跨连接**。advisory lock 按会话持有，跨连接互斥。若外层会话先
+   *    `pg_advisory_lock`，再让内层事务在另一条连接上请求同一把
+   *    `pg_advisory_xact_lock`，内层会一直等一把只有外层返回后才会释放的锁——
+   *    自死锁。这里全程一条 `PoolClient`，事务级锁随 COMMIT/ROLLBACK 释放，
+   *    不存在等待环。
+   * 2. **不能在池外先占连接**。`PgTasks.decide` 与 `readControl` 默认各自从 pool
+   *    取连接；调用方若先占一条连接持锁，再经由仓储取第二条，池上限较小时
+   *    （回归池 10、压测池 6）会把自己等死。本方法把两条路径都收敛到同一个 client。
+   * 3. **锁必须覆盖 accept 本身**。只在「读熔断状态」与「落 decide」两头各自加锁
+   *    仍留窗口：`freezeAll` 在两者之间提交后，一次已放行的 accept 依然会落地。
+   *
+   * `accept` 由调用方注入（在给定连接上执行真正的交付写入）；未放行时不会被调用，
+   * 判定与审计照常提交，供回读核对。
+   */
+  async autoReleaseAtomically<T>(
+    input: EvaluateAutoReleaseInput,
+    accept: (db: PoolClient, verdict: AutoReleaseVerdict) => Promise<T>,
+  ): Promise<{ verdict: AutoReleaseVerdict; value: T | null }> {
+    const parsed = parseEvaluateInput(input);
+    return this.transaction(async db => {
+      await db.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [POLICY_LOCK, POLICY_LOCK_KEY]);
+      const verdict = await this.evaluateWithin(db, parsed);
+      if (!verdict.allowed) return { verdict, value: null };
+      const value = await accept(db, verdict);
+      return { verdict, value };
+    });
+  }
+
+  /**
    * 评估当前任务是否可自动放行，并把判定（含拒绝）写入只追加审计。
    *
    * 参数非法直接抛 `AutoPolicyError`（fail-closed）：调用方不得把异常当成“可以继续”，
    * 也不得在异常后自行放行。
    */
   async evaluateAutoRelease(input: EvaluateAutoReleaseInput): Promise<AutoReleaseVerdict> {
-    if (!input || typeof input !== 'object') {
-      throw new AutoPolicyError('自动放行判定参数不能为空。');
-    }
-    const taskId = text(input.taskId, '任务 ID', 200);
-    if (!UUID.test(taskId)) {
-      throw new AutoPolicyError('任务 ID 必须是 36 位小写 UUID。');
-    }
-    const taskVersion = integer(input.taskVersion, '任务版本', 1, 2147483647);
-    const workflow = text(input.workflow, '工作流', MAX_WORKFLOW_CHARS);
-    const verificationPassed = boolean(input.verificationPassed, '验收是否通过');
-    const estimatedCostMinor = input.estimatedCostMinor === undefined
-      ? 0
-      : integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR);
+    const parsed = parseEvaluateInput(input);
+    return this.transaction(db => this.evaluateWithin(db, parsed));
+  }
 
-    // 调用方自报只能“加严”：声明了外部副作用或不可逆审批/动作即直接判定不可逆。
-    const selfReported = isIrreversibleSideEffect({
-      workflow,
-      ...(input.hasExternalSideEffect === undefined ? {} : { hasExternalSideEffect: input.hasExternalSideEffect }),
-      ...(input.approvalKind === undefined ? {} : { approvalKind: input.approvalKind }),
-      ...(input.actions === undefined ? {} : { actions: input.actions }),
-    });
+  /**
+   * 判定主体：在调用方给定的连接/事务内读快照、查红线、写审计。
+   *
+   * 单独抽出是为了让 `autoReleaseAtomically` 能把判定与真正的 accept 放进
+   * **同一个事务**——两者分开提交就会重新出现「熔断在判定后、accept 前提交」的窗口。
+   */
+  private async evaluateWithin(
+    db: PoolClient,
+    parsed: ParsedEvaluateInput,
+  ): Promise<AutoReleaseVerdict> {
+    const { taskId, taskVersion, workflow, verificationPassed, estimatedCostMinor, selfReported } = parsed;
+    // 决策读快照与审计写入同一事务，避免熔断/策略变更与判定交错。
+    // 连续达标次数始终真实计算并写审计，但红线判定先于一切策略判断。
+    const consecutivePasses = await this.consecutiveDelivered(db, workflow, taskId);
+    const { rows: [policyRow] } = await db.query<PolicyRow>(
+      'SELECT * FROM auto_release_policies WHERE workflow = $1', [workflow]);
+    const policy = policyRow ? policyOf(policyRow) : null;
+    // 不轻信自报：在事务内沿委派子树核查真实数据库状态（审批、工作流、operationKey），
+    // 任务查无记录同样 fail-closed。自报已命中时无需再查——结论不会更宽松。
+    const treeFinding: IrreversibleFinding = selfReported
+      ? { irreversible: true, reason: '' }
+      : await inspectTaskTree(db, taskId);
+    const irreversible = selfReported || treeFinding.irreversible;
+    const control = irreversible ? null : await this.readControl(db);
 
-    return this.transaction(async db => {
-      // 决策读快照与审计写入同一事务，避免熔断/策略变更与判定交错。
-      // 连续达标次数始终真实计算并写审计，但红线判定先于一切策略判断。
-      const consecutivePasses = await this.consecutiveDelivered(db, workflow, taskId);
-      const { rows: [policyRow] } = await db.query<PolicyRow>(
-        'SELECT * FROM auto_release_policies WHERE workflow = $1', [workflow]);
-      const policy = policyRow ? policyOf(policyRow) : null;
-      // 不轻信自报：在事务内沿委派子树核查真实数据库状态（审批、工作流、operationKey），
-      // 任务查无记录同样 fail-closed。自报已命中时无需再查——结论不会更宽松。
-      const treeFinding: IrreversibleFinding = selfReported
-        ? { irreversible: true, reason: '' }
-        : await inspectTaskTree(db, taskId);
-      const irreversible = selfReported || treeFinding.irreversible;
-      const control = irreversible ? null : await this.readControl(db);
-
-      const decide = async (
-        decision: AutoReleaseDecision, reason: string,
-      ): Promise<AutoReleaseVerdict> => {
-        const { rows: [audit] } = await db.query<AuditRow>(`
-          INSERT INTO auto_release_audit(
-            id, task_id, task_version, workflow, decision, reason,
-            consecutive_passes, estimated_cost_minor
-          ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-          RETURNING id, task_id, task_version, workflow, decision, reason,
-            consecutive_passes, estimated_cost_minor, created_at
-        `, [randomUUID(), taskId, taskVersion, workflow, decision, reason,
-          consecutivePasses, estimatedCostMinor]);
-        return {
-          allowed: decision === 'auto_approved',
-          decision,
-          reason,
-          consecutivePasses,
-          estimatedCostMinor,
-          auditId: audit!.id,
-          policy,
-        };
+    const decide = async (
+      decision: AutoReleaseDecision, reason: string,
+    ): Promise<AutoReleaseVerdict> => {
+      const { rows: [audit] } = await db.query<AuditRow>(`
+        INSERT INTO auto_release_audit(
+          id, task_id, task_version, workflow, decision, reason,
+          consecutive_passes, estimated_cost_minor
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        RETURNING id, task_id, task_version, workflow, decision, reason,
+          consecutive_passes, estimated_cost_minor, created_at
+      `, [randomUUID(), taskId, taskVersion, workflow, decision, reason,
+        consecutivePasses, estimatedCostMinor]);
+      return {
+        allowed: decision === 'auto_approved',
+        decision,
+        reason,
+        consecutivePasses,
+        estimatedCostMinor,
+        auditId: audit!.id,
+        policy,
       };
+    };
 
-      // 1. 硬红线：不可逆外部副作用永久豁免自动放行，先于一切策略判断。
-      if (irreversible) {
-        // 数据库核查命中时用它对具体节点的说明；自报命中时退回通用说明。
-        return decide('blocked_irreversible', treeFinding.reason.length > 0
-          ? treeFinding.reason
-          : `工作流 ${workflow} 涉及不可逆外部副作用，永久豁免自动放行，必须人工审批。`);
-      }
-      // 2. 策略不存在或未启用：保持人工审批。
-      if (!policy || !policy.enabled) {
-        return decide('manual_required',
-          policy
-            ? `工作流 ${workflow} 的自动放行策略已停用，保持人工审批。`
-            : `工作流 ${workflow} 未登记自动放行策略，保持人工审批。`);
-      }
-      // 3. 熔断（全局一键收紧或单行熔断）：立即拦截。
-      if (policy.emergencyFreeze || control?.globalFreeze) {
-        const detail = policy.emergencyFreeze
-          ? '该工作流策略已被熔断'
-          : `全局一键熔断已生效${control?.freezeReason ? `：${control.freezeReason}` : ''}`;
-        return decide('blocked_frozen', `工作流 ${workflow} 自动放行被拦截：${detail}。`);
-      }
-      // 4. 验收必须干净。
-      if (policy.requireCleanVerification && !verificationPassed) {
-        return decide('manual_required',
-          `工作流 ${workflow} 要求干净验收，本次验收未通过，保持人工审批。`);
-      }
-      // 5. 预算上限。
-      if (estimatedCostMinor > policy.maxCostMinor) {
-        return decide('manual_required',
-          `工作流 ${workflow} 预估成本 ${estimatedCostMinor} 分超过上限 ${policy.maxCostMinor} 分，保持人工审批。`);
-      }
-      // 6. 连续达标次数。
-      if (consecutivePasses < policy.minConsecutivePasses) {
-        return decide('manual_required',
-          `工作流 ${workflow} 连续达标 ${consecutivePasses} 次，未达要求 ${policy.minConsecutivePasses} 次，保持人工审批。`);
-      }
-      // 7. 全部满足：自动放行。
-      return decide('auto_approved',
-        `工作流 ${workflow} 连续达标 ${consecutivePasses} 次（要求 ${policy.minConsecutivePasses} 次），`
-        + `预估成本 ${estimatedCostMinor} 分未超上限 ${policy.maxCostMinor} 分，自动放行。`);
-    });
+    // 1. 硬红线：不可逆外部副作用永久豁免自动放行，先于一切策略判断。
+    if (irreversible) {
+      // 数据库核查命中时用它对具体节点的说明；自报命中时退回通用说明。
+      return decide('blocked_irreversible', treeFinding.reason.length > 0
+        ? treeFinding.reason
+        : `工作流 ${workflow} 涉及不可逆外部副作用，永久豁免自动放行，必须人工审批。`);
+    }
+    // 2. 策略不存在或未启用：保持人工审批。
+    if (!policy || !policy.enabled) {
+      return decide('manual_required',
+        policy
+          ? `工作流 ${workflow} 的自动放行策略已停用，保持人工审批。`
+          : `工作流 ${workflow} 未登记自动放行策略，保持人工审批。`);
+    }
+    // 3. 熔断（全局一键收紧或单行熔断）：立即拦截。
+    if (policy.emergencyFreeze || control?.globalFreeze) {
+      const detail = policy.emergencyFreeze
+        ? '该工作流策略已被熔断'
+        : `全局一键熔断已生效${control?.freezeReason ? `：${control.freezeReason}` : ''}`;
+      return decide('blocked_frozen', `工作流 ${workflow} 自动放行被拦截：${detail}。`);
+    }
+    // 4. 验收必须干净。
+    if (policy.requireCleanVerification && !verificationPassed) {
+      return decide('manual_required',
+        `工作流 ${workflow} 要求干净验收，本次验收未通过，保持人工审批。`);
+    }
+    // 5. 预算上限。
+    if (estimatedCostMinor > policy.maxCostMinor) {
+      return decide('manual_required',
+        `工作流 ${workflow} 预估成本 ${estimatedCostMinor} 分超过上限 ${policy.maxCostMinor} 分，保持人工审批。`);
+    }
+    // 6. 连续达标次数。
+    if (consecutivePasses < policy.minConsecutivePasses) {
+      return decide('manual_required',
+        `工作流 ${workflow} 连续达标 ${consecutivePasses} 次，未达要求 ${policy.minConsecutivePasses} 次，保持人工审批。`);
+    }
+    // 7. 全部满足：自动放行。
+    return decide('auto_approved',
+      `工作流 ${workflow} 连续达标 ${consecutivePasses} 次（要求 ${policy.minConsecutivePasses} 次），`
+      + `预估成本 ${estimatedCostMinor} 分未超上限 ${policy.maxCostMinor} 分，自动放行。`);
   }
 
   /**
