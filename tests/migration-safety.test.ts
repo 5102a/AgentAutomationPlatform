@@ -149,7 +149,7 @@ const BLOCKED: Array<{ title: string; sql: string; code: string }> = [
   },
   {
     title: '4c 多动作里的改类型',
-    sql: 'ALTER TABLE tasks ALTER COLUMN a SET NOT NULL, ALTER COLUMN b TYPE bigint;',
+    sql: 'ALTER TABLE tasks ALTER COLUMN a SET DEFAULT 1, ALTER COLUMN b TYPE bigint;',
     code: safety.MIGRATION_SAFETY_CODES.ALTER_COLUMN_TYPE,
   },
   {
@@ -207,6 +207,127 @@ const BLOCKED: Array<{ title: string; sql: string; code: string }> = [
     sql: 'begin transaction;\n',
     code: safety.MIGRATION_SAFETY_CODES.TRANSACTION_CONTROL,
   },
+  // ---- P0-1：美元引号块体不是掩码盲区 ----
+  {
+    title: '8a DO 匿名块里 DROP TABLE',
+    sql: 'DO $$ BEGIN DROP TABLE tasks; END $$;',
+    code: safety.MIGRATION_SAFETY_CODES.DROP_TABLE,
+  },
+  {
+    title: '8b DO 匿名块带标签里 DROP COLUMN',
+    sql: 'DO $body$ BEGIN EXECUTE format(\'%s\', \'x\'); END $body$;',
+    code: safety.MIGRATION_SAFETY_CODES.DYNAMIC_EXECUTE,
+  },
+  {
+    title: '8c DO 匿名块里 RENAME',
+    sql: 'DO $$ BEGIN ALTER TABLE t RENAME COLUMN a TO b; END $$;',
+    code: safety.MIGRATION_SAFETY_CODES.RENAME_OBJECT,
+  },
+  {
+    title: '8d DO 匿名块里 TRUNCATE',
+    sql: 'DO $$ BEGIN TRUNCATE auto_release_audit; END $$;',
+    code: safety.MIGRATION_SAFETY_CODES.TRUNCATE_TABLE,
+  },
+  {
+    title: '8e 函数体里 DROP TABLE',
+    sql: [
+      'CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $fn$',
+      'BEGIN',
+      '  DROP TABLE tasks;',
+      '  RETURN NEW;',
+      'END;',
+      '$fn$;',
+    ].join('\n'),
+    code: safety.MIGRATION_SAFETY_CODES.DROP_TABLE,
+  },
+  {
+    title: '8f 函数体里动态 EXECUTE',
+    sql: [
+      'CREATE OR REPLACE FUNCTION f() RETURNS void LANGUAGE plpgsql AS $$',
+      'BEGIN',
+      "  EXECUTE 'DROP TABLE tasks';",
+      'END;',
+      '$$;',
+    ].join('\n'),
+    code: safety.MIGRATION_SAFETY_CODES.DYNAMIC_EXECUTE,
+  },
+  {
+    title: '8g 函数体里 SET NOT NULL',
+    sql: 'CREATE FUNCTION f() RETURNS void AS $$ BEGIN ALTER TABLE t ALTER COLUMN c SET NOT NULL; END; $$ LANGUAGE plpgsql;',
+    code: safety.MIGRATION_SAFETY_CODES.SET_NOT_NULL,
+  },
+  // ---- P1-5：RENAME 简写 / TRUNCATE / SET SCHEMA / SET NOT NULL / 护栏对象 ----
+  {
+    title: '9a RENAME 简写（无 COLUMN 关键字）',
+    sql: 'ALTER TABLE tasks RENAME legacy TO current;',
+    code: safety.MIGRATION_SAFETY_CODES.RENAME_OBJECT,
+  },
+  {
+    title: '9b 顶层 TRUNCATE [TABLE]',
+    sql: 'TRUNCATE TABLE auto_release_audit;',
+    code: safety.MIGRATION_SAFETY_CODES.TRUNCATE_TABLE,
+  },
+  {
+    title: '9c 顶层 TRUNCATE 无 TABLE 关键字',
+    sql: 'TRUNCATE tasks;',
+    code: safety.MIGRATION_SAFETY_CODES.TRUNCATE_TABLE,
+  },
+  {
+    title: '9d ALTER TABLE ... SET SCHEMA',
+    sql: 'ALTER TABLE tasks SET SCHEMA archive;',
+    code: safety.MIGRATION_SAFETY_CODES.SET_SCHEMA,
+  },
+  {
+    title: '9e ALTER COLUMN ... SET NOT NULL',
+    sql: 'ALTER TABLE tasks ALTER COLUMN title SET NOT NULL;',
+    code: safety.MIGRATION_SAFETY_CODES.SET_NOT_NULL,
+  },
+  {
+    title: '9f SET NOT NULL 无 COLUMN 关键字',
+    sql: 'ALTER TABLE tasks ALTER title SET NOT NULL;',
+    code: safety.MIGRATION_SAFETY_CODES.SET_NOT_NULL,
+  },
+  {
+    title: '9g DROP TRIGGER 会摘掉只追加表的防篡改触发器',
+    sql: 'DROP TRIGGER auto_release_audit_append_only ON auto_release_audit;',
+    code: safety.MIGRATION_SAFETY_CODES.DROP_GUARD_OBJECT,
+  },
+  {
+    title: '9h ALTER TABLE ... DROP TRIGGER 简写',
+    sql: 'ALTER TABLE auto_release_audit DROP TRIGGER auto_release_audit_append_only;',
+    code: safety.MIGRATION_SAFETY_CODES.DROP_GUARD_OBJECT,
+  },
+  {
+    title: '9i DROP POLICY（行级安全策略）',
+    sql: 'DROP POLICY keep_readable ON docs;\n',
+    code: safety.MIGRATION_SAFETY_CODES.DROP_GUARD_OBJECT,
+  },
+  {
+    title: '9j ADD CONSTRAINT ... CHECK 缺 NOT VALID',
+    sql: 'ALTER TABLE tasks ADD CONSTRAINT title_len CHECK (length(title) > 0);',
+    code: safety.MIGRATION_SAFETY_CODES.CONSTRAINT_WITHOUT_NOT_VALID,
+  },
+  // ---- P1-5：ADD COLUMN 的 DEFAULT 必须是安全的非 NULL 常量 ----
+  {
+    title: '10a ADD COLUMN NOT NULL DEFAULT NULL',
+    sql: 'ALTER TABLE tasks ADD COLUMN owner text NOT NULL DEFAULT NULL;',
+    code: safety.MIGRATION_SAFETY_CODES.ADD_COLUMN_DEFAULT_NULL,
+  },
+  {
+    title: '10b ADD COLUMN DEFAULT NULL（无 NOT NULL 也拒绝）',
+    sql: 'ALTER TABLE tasks ADD COLUMN owner text DEFAULT NULL;',
+    code: safety.MIGRATION_SAFETY_CODES.ADD_COLUMN_DEFAULT_NULL,
+  },
+  {
+    title: '10c ADD COLUMN DEFAULT 非字面量表达式',
+    sql: 'ALTER TABLE tasks ADD COLUMN owner int DEFAULT (1 / 0);',
+    code: safety.MIGRATION_SAFETY_CODES.ADD_COLUMN_DEFAULT_UNSAFE,
+  },
+  {
+    title: '10d ADD COLUMN DEFAULT 函数调用',
+    sql: "ALTER TABLE tasks ADD COLUMN seq bigint DEFAULT nextval('tasks_seq');",
+    code: safety.MIGRATION_SAFETY_CODES.ADD_COLUMN_DEFAULT_UNSAFE,
+  },
 ];
 
 for (const { title, sql, code } of BLOCKED) {
@@ -247,8 +368,8 @@ const ALLOWED: Array<{ title: string; sql: string }> = [
   { title: '普通 CREATE INDEX', sql: 'CREATE INDEX tasks_recent ON tasks(updated_at DESC);' },
   { title: '部分唯一索引', sql: "CREATE UNIQUE INDEX one_running ON tasks(status) WHERE status = 'running';" },
   { title: 'DROP CONSTRAINT / DROP NOT NULL / DROP DEFAULT', sql: 'ALTER TABLE rsi_candidates DROP CONSTRAINT IF EXISTS c;\nALTER TABLE t ALTER COLUMN c DROP NOT NULL;\nALTER TABLE t ALTER COLUMN c DROP DEFAULT;' },
-  { title: 'ADD CONSTRAINT / ADD PRIMARY KEY / ADD FOREIGN KEY', sql: 'ALTER TABLE t ADD CONSTRAINT ck CHECK (x > 0), ADD PRIMARY KEY (x);\nALTER TABLE u ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES t(x) ON DELETE RESTRICT;' },
-  { title: 'SET NOT NULL / SET DEFAULT', sql: 'ALTER TABLE plans ALTER COLUMN delivery_step SET NOT NULL;\nALTER TABLE plans ALTER COLUMN retry SET DEFAULT 0;' },
+  { title: 'ADD CONSTRAINT ... CHECK NOT VALID / ADD PRIMARY KEY / ADD FOREIGN KEY', sql: 'ALTER TABLE t ADD CONSTRAINT ck CHECK (x > 0) NOT VALID, ADD PRIMARY KEY (x);\nALTER TABLE u ADD CONSTRAINT fk FOREIGN KEY (a) REFERENCES t(x) ON DELETE RESTRICT;' },
+  { title: 'SET DEFAULT（不收紧 NOT NULL）', sql: '\nALTER TABLE plans ALTER COLUMN retry SET DEFAULT 0;' },
   { title: 'INSERT / UPDATE 常量', sql: "INSERT INTO roadmap_phases (phase_no, title) VALUES (1, '任务清单持久化') ON CONFLICT (phase_no) DO NOTHING;\nUPDATE t SET note = 'DROP TABLE x;' WHERE id = 1;" },
   { title: '单行注释里的危险语句', sql: '-- DROP TABLE tasks;\n-- ALTER TABLE tasks DROP COLUMN title;\nCREATE TABLE ok (id int);' },
   { title: '块注释里的危险语句', sql: '/*\n  DROP TABLE tasks;\n  BEGIN; COMMIT;\n*/\nCREATE TABLE ok (id int);' },
@@ -280,9 +401,67 @@ const ALLOWED: Array<{ title: string; sql: string }> = [
     ].join('\n'),
   },
   { title: 'DO 匿名块', sql: "DO $$ BEGIN PERFORM 1; END $$;" },
+  {
+    title: 'DO 匿名块里的合法 IF / RAISE / UPDATE',
+    sql: [
+      'DO $$',
+      'BEGIN',
+      "  IF to_regclass('public.x') IS NULL THEN",
+      "    RAISE NOTICE 'missing';",
+      '  END IF;',
+      '  PERFORM 1;',
+      'END $$;',
+    ].join('\n'),
+  },
+  {
+    title: '含标签的 DO 块（合法）',
+    sql: 'DO $mig$ BEGIN UPDATE t SET v = v; END $mig$;',
+  },
+  {
+    title: 'ADD CONSTRAINT ... CHECK (...) NOT VALID',
+    sql: 'ALTER TABLE tasks ADD CONSTRAINT ck CHECK (x > 0) NOT VALID;',
+  },
+  {
+    title: 'ADD COLUMN 带安全的非 NULL 常量 DEFAULT',
+    sql: [
+      'ALTER TABLE t ADD COLUMN n int NOT NULL DEFAULT 0;',
+      "ALTER TABLE t ADD COLUMN s text NOT NULL DEFAULT '';",
+      'ALTER TABLE t ADD COLUMN b boolean NOT NULL DEFAULT true;',
+      "ALTER TABLE t ADD COLUMN j jsonb NOT NULL DEFAULT '{}'::jsonb;",
+      "ALTER TABLE t ADD COLUMN arr jsonb NOT NULL DEFAULT '[]'::jsonb;",
+      'ALTER TABLE t ADD COLUMN at timestamptz NOT NULL DEFAULT now();',
+      'ALTER TABLE t ADD COLUMN at2 timestamptz NOT NULL DEFAULT current_timestamp;',
+    ].join('\n'),
+  },
+  {
+    title: 'BEFORE TRUNCATE 触发器事件不是清表语句',
+    sql: [
+      'CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $$',
+      'BEGIN',
+      "  RAISE EXCEPTION 'no truncate';",
+      'END;',
+      '$$;',
+      'CREATE TRIGGER t_guard BEFORE TRUNCATE ON t FOR EACH STATEMENT EXECUTE FUNCTION f();',
+    ].join('\n'),
+  },
+  {
+    title: '函数体内合法的触发器逻辑（RETURN NEW/OLD）',
+    sql: [
+      'CREATE OR REPLACE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS $fn$',
+      'BEGIN',
+      "  IF TG_OP = 'DELETE' THEN RETURN OLD; END IF;",
+      '  RETURN NEW;',
+      'END;',
+      '$fn$;',
+    ].join('\n'),
+  },
+  {
+    title: 'DO 块里删除的是约束/默认值（合法子对象）',
+    sql: 'DO $$ BEGIN ALTER TABLE t DROP CONSTRAINT IF EXISTS c; END $$;',
+  },
   { title: '表名/列名里含关键字片段', sql: 'CREATE TABLE drop_log (renamed_at timestamptz);\nALTER TABLE drop_log ADD COLUMN type_note text;' },
   { title: '引用含关键字的标识符', sql: 'CREATE INDEX i ON t ("drop", "column");' },
-  { title: '列名恰好叫 type 的 SET NOT NULL', sql: 'ALTER TABLE t ALTER COLUMN "type" SET NOT NULL, ALTER COLUMN "type" SET DEFAULT \'x\';' },
+  { title: '列名恰好叫 type 的 SET DEFAULT', sql: 'ALTER TABLE t ALTER COLUMN "type" SET DEFAULT \'x\';' },
 ];
 
 for (const { title, sql } of ALLOWED) {
@@ -328,7 +507,11 @@ test('历史基线 002 按摘要锁定，其余文件不享受豁免', async () 
     baseline.sha256,
     '与 src/postgres/migrate.ts 的摘要口径一致',
   );
-  assert.deepEqual([...baseline.codes], [safety.MIGRATION_SAFETY_CODES.DROP_COLUMN]);
+  // 002 当日上线的两条违规：删列与 SET NOT NULL；只豁免这两类。
+  assert.deepEqual([...baseline.codes].sort(), [
+    safety.MIGRATION_SAFETY_CODES.DROP_COLUMN,
+    safety.MIGRATION_SAFETY_CODES.SET_NOT_NULL,
+  ].sort());
   // 逐字命中 → 该文件零违规。
   assert.deepEqual(safety.checkMigrationSql(real, '002_generic_plans.sql'), []);
 
@@ -341,12 +524,49 @@ test('历史基线 002 按摘要锁定，其余文件不享受豁免', async () 
   // 同样的 SQL 换个文件名 → 不享受任何豁免。
   const renamed = safety.checkMigrationSql(real, '099_replayed.sql');
   assert.ok(renamed.length >= 2);
-  assert.ok(renamed.every(v => v.code === safety.MIGRATION_SAFETY_CODES.DROP_COLUMN));
+  // 不享受豁免时，002 只剩删列与 SET NOT NULL 两类结构违规。
+  assert.deepEqual(
+    [...new Set(renamed.map(v => v.code))].sort(),
+    [safety.MIGRATION_SAFETY_CODES.DROP_COLUMN, safety.MIGRATION_SAFETY_CODES.SET_NOT_NULL].sort(),
+  );
 
   // 基线文件里新出现的、未被列入 codes 的违规同样拦截。
   const extra = safety.checkMigrationSql(`${real}\nDROP TABLE tasks;\n`, '002_generic_plans.sql');
   assert.ok(extra.some(v => v.code === safety.MIGRATION_SAFETY_CODES.GRANDFATHER_HASH));
   assert.ok(extra.some(v => v.code === safety.MIGRATION_SAFETY_CODES.DROP_TABLE));
+});
+
+test('历史基线 012 只豁免「ADD CONSTRAINT ... CHECK 缺 NOT VALID」一类', async () => {
+  const baseline = safety.GRANDFATHERED_MIGRATIONS['012_rsi_scope_layers.sql'];
+  assert.ok(baseline, '必须登记 012 这一条历史基线');
+  const real = await readFile(join(repoRoot, 'migrations', '012_rsi_scope_layers.sql'), 'utf8');
+  assert.equal(safety.migrationDigest(real), baseline.sha256);
+  assert.deepEqual([...baseline.codes],
+    [safety.MIGRATION_SAFETY_CODES.CONSTRAINT_WITHOUT_NOT_VALID]);
+  // 逐字命中 → 该文件零违规（DROP CONSTRAINT 是合法子对象，不触发 DROP COLUMN）。
+  assert.deepEqual(safety.checkMigrationSql(real, '012_rsi_scope_layers.sql'), []);
+
+  // 同一份 SQL 换个文件名 → 缺 NOT VALID 的 CHECK 重新被拦截。
+  const replayed = safety.checkMigrationSql(real, '099_replayed.sql');
+  assert.deepEqual(
+    [...new Set(replayed.map(v => v.code))],
+    [safety.MIGRATION_SAFETY_CODES.CONSTRAINT_WITHOUT_NOT_VALID],
+  );
+
+  // 改动一字节 → 摘要不符，例外失效。
+  const modified = safety.checkMigrationSql(`${real}\n-- tweak\n`, '012_rsi_scope_layers.sql');
+  assert.ok(modified.some(v => v.code === safety.MIGRATION_SAFETY_CODES.GRANDFATHER_HASH));
+
+  // 基线文件里新出现的其它违规不被豁免。
+  const extra = safety.checkMigrationSql(`${real}\nTRUNCATE rsi_candidates;\n`, '012_rsi_scope_layers.sql');
+  assert.ok(extra.some(v => v.code === safety.MIGRATION_SAFETY_CODES.GRANDFATHER_HASH));
+  assert.ok(extra.some(v => v.code === safety.MIGRATION_SAFETY_CODES.TRUNCATE_TABLE));
+});
+
+test('历史基线只登记 002 与 012，绝不新增第三条豁免', () => {
+  assert.deepEqual(Object.keys(safety.GRANDFATHERED_MIGRATIONS).sort(), [
+    '002_generic_plans.sql', '012_rsi_scope_layers.sql',
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -741,5 +961,114 @@ test('清单声明了启动器却缺少文件，或文件存在却未声明，�
     await assert.rejects(verifyRelease({ root, sha: target }), /启动器入口无效/);
   } finally {
     await dispose(root, 'aap-release-manifest-');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 七、P0-2：发行包内置的启动器绝不把不可变发行根当成可写 ROOT
+//
+// 根因：发行包捆绑 `scripts/windows.pyw` 后，模块顶层曾无条件在 `parents[1]/.local`
+// 建目录。一旦从发行目录调用一次（`runGit` 就经它隐藏控制台执行），
+// `<releaseDir>/.local` 就被创建，`verifyRelease` 的「清单外条目」判定随即永久失败，
+// activate / rollback 一并失效。这里做端到端复现：打包 → 真的用发行目录里的
+// windows.pyw 跑一次 exec-argv → 断言发行根没有 .local，且 verify/activate/rollback 全通过。
+// ---------------------------------------------------------------------------
+
+function runPythonwLauncher(
+  launcher: string,
+  args: string[],
+  cwd: string,
+): Promise<{ code: number; stdout: string; stderr: string }> {
+  return new Promise(resolvePromise => {
+    execFile(pythonwBin, [launcher, ...args], {
+      cwd, windowsHide: true, encoding: 'utf8', timeout: 60_000,
+    }, (error, stdout, stderr) => {
+      const code = error && typeof (error as { code?: unknown }).code === 'number'
+        ? (error as { code: number }).code
+        : error ? 1 : 0;
+      resolvePromise({ code, stdout: stdout ?? '', stderr: stderr ?? '' });
+    });
+  });
+}
+
+const skipLauncher = process.platform !== 'win32'
+  ? 'P0-2 发行启动器回归只在 Windows 上运行（经 pythonw.exe 直接执行 .pyw）'
+  : skipGit;
+
+test('捆绑 windows.pyw 从发行目录运行一次也不写 .local，verify/activate/rollback 全通过', { skip: skipLauncher }, async () => {
+  const root = await tempRoot('aap-release-readonly-');
+  try {
+    await seedReleaseRoot(root);
+    // 发行夹具里的启动器是真文件：用仓库里当前的 windows.pyw，才能覆盖 P0-2 的修复。
+    const { dir, head } = await makeCheckout(root, 'src-release', {
+      'scripts/windows.pyw': await readFile(launcherSource, 'utf8'),
+    });
+    await packRelease({ root, source: dir, sha: head });
+    const releaseDir = join(releasesRoot(root), head);
+    await verifyRelease({ root, sha: head });
+
+    // 直接从发行目录里调用捆绑的启动器跑一次无状态 exec-argv。
+    const launcher = join(releaseDir, 'scripts', 'windows.pyw');
+    const marker = `p0-2-${head.slice(0, 8)}-ok`;
+    const result = await runPythonwLauncher(
+      launcher,
+      ['exec-argv', '30', releaseDir, process.execPath, '-e', `process.stdout.write('${marker}')`],
+      releaseDir,
+    );
+    assert.equal(result.code, 0, result.stderr);
+    assert.equal(result.stdout.includes(marker), true, result.stdout);
+
+    // 硬断言：发行根绝不出现 .local/，也绝不出现任何新条目。
+    assert.equal(existsSync(join(releaseDir, '.local')), false,
+      '发行根出现 .local/：捆绑启动器把不可变发行目录当成了可写 ROOT');
+    await verifyRelease({ root, sha: head });
+
+    // exec-argv 在模块顶层之前就退出，旧版启动器也能「侥幸」通过；真正的根因路径
+    // 是任何走到模块顶层的子命令（模块导入即 LOCAL.mkdir）。这里用一个必然失败的
+    // 子命令强制走过顶层，断言发行根仍然干净、写操作落在宿主根上。
+    const hostLocal = join(releaseDir, '..', '..', '..', '.local');
+    const stateful = await runPythonwLauncher(
+      launcher, ['aap-p0-2-module-top-probe'], releaseDir);
+    assert.equal(stateful.code, 1, '未知子命令必须以非零码退出');
+    assert.equal(existsSync(join(releaseDir, '.local')), false,
+      '发行根出现 .local/：模块顶层把不可变发行目录当成了可写 ROOT');
+    assert.equal(existsSync(join(hostLocal, 'launcher.log')), true,
+      '状态目录必须落在宿主根 .local 下，而不是发行根');
+    await verifyRelease({ root, sha: head });
+
+    // activate → verify → rollback 全链通过（第二份发行用于回滚目标）。
+    const second = await makeCheckout(root, 'src-release-2', {
+      'scripts/windows.pyw': await readFile(launcherSource, 'utf8'),
+      'dist/server/main.js': 'console.log("second");\n',
+    });
+    await packRelease({ root, source: second.dir, sha: second.head });
+    await activateRelease({ root, sha: head });
+    await activateRelease({ root, sha: second.head });
+    assert.equal((await readActive({ root }))?.sha, second.head);
+    const rolled = await rollbackRelease({ root });
+    assert.equal(rolled.sha, head);
+    await verifyRelease({ root, sha: head });
+    assert.equal(existsSync(join(releaseDir, '.local')), false);
+    assert.equal(existsSync(join(releasesRoot(root), second.head, '.local')), false);
+  } finally {
+    await dispose(root, 'aap-release-readonly-');
+  }
+});
+
+test('发行根被写入 .local 时，verifyRelease 给出可操作的修复提示', async () => {
+  const root = await tempRoot('aap-release-localhint-');
+  try {
+    await seedReleaseRoot(root);
+    const target = sha('d');
+    await writeLegacyRelease(root, target, 1);
+    await verifyRelease({ root, sha: target });
+    // 模拟旧版启动器留下的污染。
+    await mkdir(join(releasesRoot(root), target, '.local'), { recursive: true });
+    await assert.rejects(
+      verifyRelease({ root, sha: target }),
+      /\.local.*只读不可变目录.*AAP_LAUNCHER_ROOT/s,
+    );
+  } finally {
+    await dispose(root, 'aap-release-localhint-');
   }
 });

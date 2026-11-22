@@ -543,6 +543,16 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
   for (const item of rootEntries) {
     if (['release.json', 'node_modules', ...managedRoots].includes(item.name)) continue;
     if (TOP_FILES.includes(item.name) && item.isFile()) continue;
+    // 发行根是不可变的：启动器若把它当成可写宿主根，就会在这里留下 `.local/`，
+    // verify / activate / rollback 随即永久失败。给出可操作的修复提示，而不是
+    // 把它当成普通清单外条目。修复：把 `.../.local/releases` 的父目录设为
+    // `AAP_LAUNCHER_ROOT`（或从该宿主根调用启动器），绝不把发行根当作可写 ROOT。
+    if (item.name === '.local') {
+      throw new Error(
+        `发行根目录出现 .local/（${folder}）：发行根是只读不可变目录，不能作为 AAP_LAUNCHER_ROOT。`
+        + '请设置 AAP_LAUNCHER_ROOT 指向宿主根（即 .local 的父目录），并删除该 .local/ 目录后重试。',
+      );
+    }
     // 发行登记了启动器时允许一个 scripts/ 目录，但目录内只能是那一个文件：
     // 夹带其它脚本（打包工具、验收判据）一律按清单外条目拒绝。
     if (launcherFile !== undefined && item.name === 'scripts' && item.isDirectory()) {

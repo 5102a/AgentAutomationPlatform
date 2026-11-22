@@ -126,6 +126,22 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   assert.equal(isTcbProtected('migrations/0001_initial.sql'), true);
   assert.equal(isTcbProtected('migrations/'), true);
   assert.equal(isTcbProtected('.claude/settings.json'), true);
+  // M4 Wave 3A（P1-11）：开放领域插件目录整体在 TCB 内——清单与入口都是执行面，
+  // 候选不得改 `plugins/<id>/plugin.json` 的 entrySha256，也不得改 `plugins/<id>/run.mjs`。
+  for (const path of [
+    'plugins/compliance-audit/plugin.json',
+    'plugins/compliance-audit/run.mjs',
+    'plugins/some-other/run.mjs',
+    'plugins/a.txt',
+    'plugins/',
+    'PLUGINS/compliance-audit/run.mjs',
+  ]) {
+    assert.equal(isTcbProtected(path), true, path);
+  }
+  // 风格相近但不属于插件目录的兄弟路径不因此被误伤。
+  assert.equal(isTcbProtected('plugin/compliance-audit/run.mjs'), false);
+  assert.equal(isTcbProtected('plugins.md'), false);
+  assert.equal(isTcbProtected('harness/general/plugins/ok.mjs'), false);
   // Case-insensitive on Windows.
   assert.equal(isTcbProtected('SRC/RSI/Executor.ts'), true);
   // Escapes and absolute forms are all protected.

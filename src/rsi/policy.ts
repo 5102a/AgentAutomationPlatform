@@ -183,6 +183,11 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/orchestration/code-workflow.ts',
   'src/execution/external-action.ts',
   'src/execution/authority-adapters.ts',
+  // M4 Wave 3A（P1-11）：开放领域插件目录 `plugins/<id>/`（`plugin.json` 清单 +
+  // `run.mjs` 入口）是运行期执行面。它与可变 Harness 层不同，不在任何 RSI 作用域
+  // 白名单内，只能由人工工单修改；一旦候选能改写入口或清单里的 `entrySha256`，
+  // 就能绕过插件审查，把任意代码塞进平台执行链。因此整个目录前缀列为 TCB 红线。
+  'plugins/',
   'migrations/',
   '.claude/',
 ];

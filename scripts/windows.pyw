@@ -339,9 +339,41 @@ if len(sys.argv) > 1 and sys.argv[1] == "tree-argv":
         traceback.print_exc(file=sys.stderr)
         sys.exit(1)
 
-ROOT = Path(__file__).resolve().parents[1]
+def resolve_root():
+    """Resolve the writable host root, never the immutable release directory.
+
+    A release bundles this launcher at `<host>/.local/releases/<sha>/scripts/windows.pyw`.
+    Its directory is immutable and verified byte-for-byte by `aap-release.mjs verify`;
+    creating `.local/` inside it would permanently fail verify/activate/rollback.
+    Order: explicit AAP_LAUNCHER_ROOT → detect a bundled release and walk up to the
+    host root → fall back to the checkout that contains this file.
+    """
+    configured = os.environ.get("AAP_LAUNCHER_ROOT", "").strip()
+    if configured:
+        candidate = Path(configured).resolve()
+        if not candidate.is_absolute() or not candidate.is_dir():
+            raise RuntimeError("AAP_LAUNCHER_ROOT must be an existing absolute directory")
+        return candidate
+    here = Path(__file__).resolve().parents[1]
+    if (here / "release.json").is_file():
+        # .../<host>/.local/releases/<sha> → host is three levels up.
+        releases = here.parent
+        local = releases.parent
+        if releases.name == "releases" and local.name == ".local":
+            return local.parent
+    return here
+
+
+ROOT = resolve_root()
 LOCAL = ROOT / ".local"
-LOCAL.mkdir(exist_ok=True)
+
+
+def ensure_local():
+    """Create the writable state directory only when a subcommand really needs it."""
+    LOCAL.mkdir(parents=True, exist_ok=True)
+    return LOCAL
+
+
 STOP = LOCAL / "stop.request"
 SYSTEM32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
 ENV = os.environ | {
@@ -586,6 +618,10 @@ def serve(log):
                 stream.close()
             STOP.unlink(missing_ok=True)
 
+# Only ordinary launcher commands reach here; the hidden exec-argv / media-argv /
+# tree-argv entries exit above and never create `.local/` or any log file. A bundled
+# launcher invoked from an immutable release therefore leaves that release untouched.
+ensure_local()
 with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
     try:
         mode = sys.argv[1] if len(sys.argv) > 1 else "start"
