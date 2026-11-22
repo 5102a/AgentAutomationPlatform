@@ -6,25 +6,33 @@ import { DEFAULT_ACP_ALLOWED_ACTIONS } from '../execution/external-action.ts';
 /**
  * 低风险可逆任务分级自动放行策略（M3 / v12 板块 ②）。
  *
- * 三条必须分开理解的约束：
+ * 四条必须分开理解的约束：
  *
  * 1. **硬红线在代码里，不在策略表里**：`isIrreversibleSideEffect` 命中即永久豁免自动放行，
  *    即使策略行把 `enabled` 置为 `true`、连续达标次数与预算全部满足，也只记录
- *    `blocked_irreversible` 审计并返回拒绝。涉及支付、对外发布、外部权威写、Webhook、
- *    发版激活、Git 推送等不可逆外部副作用的任务永远强制人工审批。词表直接引用生产适配器的
- *    默认动作白名单（ACP 与 Git 权威适配器），生产新增动作不会静默漏判。
+ *    `blocked_irreversible` 审计并返回拒绝。涉及支付结算、账本预算、对外发布、外部权威写、
+ *    Webhook、发版激活/回滚、Git 推送等不可逆外部副作用的任务永远强制人工审批。
+ *    词表按**域**（`acp` / `git` / `webhook` / `external` / `release` / `ledger` / `payment`）
+ *    整域不可逆，而不是只认默认动作白名单的精确拼写：适配器允许自定义动作白名单
+ *    （`createAcpAuthorityAdapter({ allowedActions })`），只认默认拼写会让 `acp.refund`、
+ *    `git.force-push`、`release.rollback`、`ledger.settle` 这类真实写动作漏判。
  *
  * 1b. **绝不轻信调用方自报**：`evaluateAutoRelease` 在评估事务内沿 `task_delegations`
- *    递归核对整棵委派子树——外部动作类审批、不可逆工作流、声明的 `operationKey` 任一命中，
- *    或任务本身查无记录无法核实，都按不可逆红线阻断。
+ *    递归核对整棵委派子树——外部动作类审批（含 payload 里的动作）、不可逆工作流、
+ *    声明的 `operationKey`、账本已结算/已下发记录任一命中，或任务本身查无记录无法核实，
+ *    都按不可逆红线阻断。
+ *
+ * 1c. **不轻信调用方的工作流名**：数据库里读出的 `tasks.workflow` 必须与调用方声明的一致，
+ *    不一致即 `workflow_mismatch` fail-closed。否则调用方可以拿一个已启用策略、名字完全
+ *    无害的工作流，替另一个工作流的任务骗到自动放行。
  *
  * 2. **一键收紧必须立即生效**：`freezeAll` 同时把单行全局开关 `auto_release_control.global_freeze`
  *    与全部策略行的 `emergency_freeze` 置位。全局开关覆盖尚无策略行、随后才新建策略的工作流，
  *    因此熔断不依赖“某人记得逐行置位”。
  *
- * 判定顺序 fail-closed：不可逆红线（调用方自报 + 数据库委派子树核查）→ 未启用 → 熔断 →
- * 验收未通过 → 超预算 → 连续达标不足 → 放行。每次判定（含拒绝）都在 `auto_release_audit`
- * 留下只追加、不可篡改的审计记录。
+ * 判定顺序 fail-closed：工作流一致性核查与不可逆红线（调用方自报 + 数据库委派子树核查）→
+ * 未启用 → 熔断 → 验收未通过 → 超预算 → 连续达标不足 → 放行。每次判定（含拒绝）都在
+ * `auto_release_audit` 留下只追加、不可篡改的审计记录。
  */
 
 export type AutoReleaseDecision =
@@ -105,46 +113,6 @@ export interface FreezeOutcome {
   readonly affectedPolicies: number;
 }
 
-/** 校验并归一化后的判定入参；供 `evaluateAutoRelease` 与 `autoReleaseAtomically` 共用。 */
-interface ParsedEvaluateInput {
-  taskId: string;
-  taskVersion: number;
-  workflow: string;
-  verificationPassed: boolean;
-  estimatedCostMinor: number;
-  /** 调用方自报命中不可逆红线（只允许加严，不允许放宽）。 */
-  selfReported: boolean;
-}
-
-/**
- * 判定入参的 fail-closed 校验。参数非法直接抛 `AutoPolicyError`：调用方不得把异常
- * 当成“可以继续”，也不得在异常后自行放行。
- */
-function parseEvaluateInput(input: EvaluateAutoReleaseInput): ParsedEvaluateInput {
-  if (!input || typeof input !== 'object') {
-    throw new AutoPolicyError('自动放行判定参数不能为空。');
-  }
-  const taskId = text(input.taskId, '任务 ID', 200);
-  if (!UUID.test(taskId)) {
-    throw new AutoPolicyError('任务 ID 必须是 36 位小写 UUID。');
-  }
-  const taskVersion = integer(input.taskVersion, '任务版本', 1, 2147483647);
-  const workflow = text(input.workflow, '工作流', MAX_WORKFLOW_CHARS);
-  const verificationPassed = boolean(input.verificationPassed, '验收是否通过');
-  const estimatedCostMinor = input.estimatedCostMinor === undefined
-    ? 0
-    : integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR);
-
-  // 调用方自报只能“加严”：声明了外部副作用或不可逆审批/动作即直接判定不可逆。
-  const selfReported = isIrreversibleSideEffect({
-    workflow,
-    ...(input.hasExternalSideEffect === undefined ? {} : { hasExternalSideEffect: input.hasExternalSideEffect }),
-    ...(input.approvalKind === undefined ? {} : { approvalKind: input.approvalKind }),
-    ...(input.actions === undefined ? {} : { actions: input.actions }),
-  });
-  return { taskId, taskVersion, workflow, verificationPassed, estimatedCostMinor, selfReported };
-}
-
 export class AutoPolicyError extends Error {
   constructor(message: string) {
     super(message);
@@ -171,40 +139,97 @@ export const AUTO_POLICY_LOCK_KEY = POLICY_LOCK_KEY;
 const MAX_SUBTREE_DEPTH = 32;
 
 /**
- * 追加的不可逆前缀：生产适配器已落地、但旧词表漏掉的动作族。
+ * 不可逆外部副作用命名空间：这些域下的**任意**动作都不可逆，不再只认默认白名单的
+ * 精确拼写。
  *
- * `acp.settle-payment` 归一化后是 `acp.settle.payment`，旧词表只有 `acp.pay`；
- * `git.tag` 旧词表只有 `git.push`。两条都是真实生产动作，漏判即等于放行了
- * 付款与打标签。
+ * 之前只把 `DEFAULT_ACP_ALLOWED_ACTIONS` / `DEFAULT_GIT_AUTHORITY_ACTIONS` 归一化后
+ * 并入前缀表，而 `matchesPrefix` 是整体分段等长匹配——结果红线只等于「默认动作的精确
+ * 拼写」：适配器允许自定义白名单（`createAcpAuthorityAdapter({ allowedActions })`），
+ * 于是 `acp.refund`、`acp.release-asset`、`git.force-push`、`git.delete-tag` 全部漏判，
+ * 付款与强推可以被自动放行。这四域在本平台里没有可逆动作，整域视为不可逆风险最低。
+ *
+ * 发版与钱的三域同理（Wave 2 安全评审 P0-1）：`release`（`release.activate`、
+ * `release.rollback`、`aap-release.rollback`、`uig.activate`、`uig.rollback` 等激活/
+ * 回滚动作）、`ledger`（`ledger.settle`、`ledger.pay`、`ledger.reserve`、`ledger_*`
+ * 等预算结算动作）、`payment`（`payment.settle` 及一切 `payment.*`）。它们的动作名
+ * 由适配器与发版脚本自定义，同样不能只认一种拼写：激活会替换线上版本，回滚会覆盖
+ * 已发布状态，结算是真实扣款，三者都不可逆。
+ *
+ * 判定按**分段边界**整体比较（见 `matchesPrefix`）：`release` 域命中 `release.rollback`
+ * 与 `agent.release.rollback`，但不会命中 `prerelease.tag`、`releasex.activate`——
+ * `local.jsonl-summary.v1`、`mv.excerpt.v1` 这类正常可逆工作流不受影响。
+ *
+ * 词表不抄字符串：生产适配器的默认动作白名单（ACP 与 Git 权威适配器）里的**域名**
+ * 会被自动并入整域表，适配器未来新增一个域，红线自动跟随，不会出现「生产能发但
+ * 红线不认识」的漏判。
  */
-const IRREVERSIBLE_PREFIX_ADDITIONS: readonly string[] = ['acp.settle', 'git.tag'];
+const PRODUCTION_ACTION_DOMAINS: readonly string[] = [...new Set(
+  [...DEFAULT_ACP_ALLOWED_ACTIONS, ...DEFAULT_GIT_AUTHORITY_ACTIONS]
+    .map(action => action.split('.')[0]!.trim().toLowerCase())
+    .filter(domain => domain.length > 0),
+)];
+
+const IRREVERSIBLE_NAMESPACES: readonly string[] = [...new Set([
+  'acp',
+  'git',
+  'webhook',
+  'external',
+  'release',
+  'ledger',
+  'payment',
+  ...PRODUCTION_ACTION_DOMAINS,
+])];
 
 /**
- * 不可逆外部副作用词表；命中即永久豁免自动放行（大小写不敏感）。
+ * 复合动作族：语义上无法按整域名空间覆盖时，靠这些前缀兜住。
  *
- * 末尾两项直接取自生产适配器的默认动作白名单（ACP 权威适配器与 Git 权威适配器），
- * 归一化后并入前缀表：适配器新增动作时这里自动跟随，不会出现「生产能发但红线不认识」
- * 的漏判。Webhook 由 `webhook.` 前缀统一覆盖。
+ * - `release.activate` / `release.rollback`：与 `release` 整域重复，保留是为了让
+ *   「发版激活/回滚」这条红线的语义有显式出处。
+ * - `aap.release` / `aap-release`：发版脚本自己的命名空间，动作名带项目前缀。
+ * - `uig.activate` / `uig.rollback`：工作台自身的激活与回滚入口。
+ *
+ * 只列真实存在不可逆动作的前缀，不写 `uig.` 整域——`uig.*` 里还有纯读的预览动作，
+ * 整域阻断会把可逆的预览工作流永久钉在人工审批上。
  */
 const IRREVERSIBLE_PREFIXES: readonly string[] = [
-  'git.push',
-  'webhook.',
-  'acp.publish',
-  'acp.pay',
-  'acp.confirm',
   'release.activate',
-  'external.',
-  ...IRREVERSIBLE_PREFIX_ADDITIONS,
-  ...DEFAULT_ACP_ALLOWED_ACTIONS.map(normalizeMarker),
-  ...DEFAULT_GIT_AUTHORITY_ACTIONS.map(normalizeMarker),
+  'release.rollback',
+  'release.publish',
+  'release.deploy',
+  'aap.release',
+  'aap-release',
+  'uig.activate',
+  'uig.rollback',
 ];
 
-/** 这些审批类型本身就代表不可逆外部动作，命中即豁免。 */
-const IRREVERSIBLE_APPROVAL_KINDS: readonly string[] = ['external_action', 'release_activate'];
+/**
+ * 调用方自报 `approvalKind` 时视为不可逆的类型：包含迁移 010 枚举之外的
+ * `release_activate`——表里插不进这个值，但调用方一旦这么声明就必须按不可逆处理。
+ */
+const IRREVERSIBLE_APPROVAL_KIND_INPUTS: readonly string[] = ['external_action', 'release_activate'];
 
-/** 数据库中证明「已声明外部副作用」的载荷键：与 Trace 钻取的 operationKey 口径一致。 */
+/**
+ * 能真正存进 `approval_requests.kind` 且代表外部动作的枚举值。
+ * 迁移 010 的 CHECK 只有 `external_action` / `budget` / `direction` / `delivery`；
+ * 旧代码里的 `release_activate` 永远插不进表，是一条从不触发的死红线。
+ * 发版激活改由工作流名与 `release.activate` 前缀覆盖。
+ */
+const IRREVERSIBLE_APPROVAL_KINDS: readonly string[] = ['external_action'];
 const DECLARED_OPERATION_KEY_PATH = '$.**.operationKey';
 const DECLARED_OPERATION_KEYS_PATH = '$.**.operationKeys[*]';
+
+/**
+ * 在任意 JSONB 载荷里识别「外部动作口径」字段：`action` / `actions` / `approvalKind`。
+ *
+ * 真实的 `acp.settle-payment` 通常记在 `approval_requests.payload` 里，而不是
+ * `approval_requests.kind`（后者是枚举）。这里只取这几个键名，值仍交给
+ * `hasIrreversibleMarker` 判定，不会把普通文本误判成动作。
+ */
+const PAYLOAD_ACTION_PATHS: readonly string[] = [
+  '$.**.action',
+  '$.**.actions[*]',
+  '$.**.approvalKind',
+];
 
 const MAX_WORKFLOW_CHARS = 200;
 const MAX_ACTOR_CHARS = 200;
@@ -312,18 +337,29 @@ function boolean(value: unknown, label: string): boolean {
 }
 
 /**
- * 归一化工作流名或动作名：小写，把 `:`、`/`、`\`、`~`、空白、`-`、`_` 统一成 `.`，
- * 再合并连续 `.` 并去掉首尾点，使 `git.push-ref`、`git/push`、`Git.Push`、
- * `acp::settle payment`、`acp.settle_payment` 这类写法都无法绕过前缀判定。
+ * 归一化工作流名或动作名：先做 NFKC（把全角 `．`、全角连字符 `－`、`Ａ` 等折叠成
+ * 半角，避免用全角点写 `acp．settle-payment` 绕过红线），再小写，把 `:`、`/`、
+ * `\`、`~`、空白、`-`、`_` 统一成 `.`，合并连续 `.` 并去掉首尾点。
  *
  * `_` 按分隔符处理是有意的：它只会让更多写法命中红线（过度阻断），而把它当标识符
  * 一部分会漏掉 `acp.settle_payment` 这类变体。红线宁严不松。
+ *
+ * 鸽子洞（驼峰）单独处理：`acp.settlePayment` 在全小写后是 `acp.settlepayment`，
+ * 会在 `settle`/`payment` 之间丢掉分隔。因此对「含大写字母的原文」额外在
+ * 小写-大写边界插入 `.`，再归一化。
  */
+/** 分隔符：反斜杠、`/`、`:`、`~`、下划线、任意空白、点、以及 Unicode 各种连字符。 */
+const SEPARATORS = /[\\/:~_\s.‐-―\-−﹘﹣－／：]+/g;
+
 function normalizeMarker(value: string): string {
-  return value
-    .trim()
+  const nfkc = value.normalize('NFKC').trim();
+  // 驼峰拆词：只在原文确实有大写时才加分隔，避免影响全小写标识符。
+  const camelSplit = /[a-z0-9][A-Z]/.test(nfkc)
+    ? nfkc.replace(/([a-z0-9])([A-Z])/g, '$1.$2')
+    : nfkc;
+  return camelSplit
     .toLowerCase()
-    .replace(/[\\/:~_\s-]+/g, '.')
+    .replace(SEPARATORS, '.')
     .replace(/\.{2,}/g, '.')
     .replace(/^\.+/, '')
     .replace(/\.+$/, '');
@@ -331,14 +367,15 @@ function normalizeMarker(value: string): string {
 
 /**
  * 前缀按 `.` 分段整体匹配，且必须落在分段边界上：`git.tagger` 不是 `git.tag`，
- * `acp.settler` 不是 `acp.settle`，`acp.payments` 不是 `acp.pay`。
+ * `acp.settler` 不是 `acp.settle`，`prerelease.tag` 不是 `release`，
+ * `releasex.activate` 不是 `release.activate`。
  *
- * 以 `.` 结尾的前缀（`webhook.`、`external.`）是命名空间：命名空间本身或其下任意
- * 动作都命中。
+ * 命名空间（`acp`、`git`、`webhook`、`external`、`release`、`ledger`、`payment`）
+ * 命中其下**任意**动作——这些域没有可逆动作，整域视为不可逆。动作名带项目/代理前缀
+ * 时（`agent.acp.refund`、`aap-release.rollback`）按分段滑窗整体匹配，仍能命中。
  */
 function matchesPrefix(segments: readonly string[], prefix: string): boolean {
-  const namespace = prefix.endsWith('.') ? prefix.slice(0, -1) : prefix;
-  const wanted = namespace.split('.').filter(part => part.length > 0);
+  const wanted = prefix.split('.').filter(part => part.length > 0);
   if (wanted.length === 0) {
     return false;
   }
@@ -359,15 +396,20 @@ function hasIrreversibleMarker(value: string): boolean {
     return false;
   }
   const segments = normalized.split('.');
-  return IRREVERSIBLE_PREFIXES.some(prefix => matchesPrefix(segments, prefix));
+  return IRREVERSIBLE_NAMESPACES.some(ns => matchesPrefix(segments, ns))
+    || IRREVERSIBLE_PREFIXES.some(prefix => matchesPrefix(segments, prefix));
 }
 
 /**
  * 判定结果与人类可读理由：数据库核查与调用方自报共用同一条阻断口径。
+ *
+ * `rootWorkflow` 是数据库里该任务自己的工作流，供调用方核对「声明的 workflow 与任务
+ * 归属是否一致」；任务查无记录时为 `null`（此时已经 fail-closed，调用方不必再比较）。
  */
 interface IrreversibleFinding {
   readonly irreversible: boolean;
   readonly reason: string;
+  readonly rootWorkflow: string | null;
 }
 
 interface SubtreeTaskRow {
@@ -388,12 +430,16 @@ interface SubtreeFindingRow {
  * 工作流可能完全普通（如 `local.jsonl-summary.v1`），不可逆副作用却发生在它的委派子树里。
  *
  * 命中任一条即不可逆：
- * 1. 任一节点在 `approval_requests` 中有 `external_action` / `release_activate` 记录；
- * 2. 任一节点的工作流名命中不可逆词表；
- * 3. 任一节点在 `task_events.data` 或 `shared_contexts.payload` 里声明了 `operationKey`
- *    （指向 `ledger_operations` 的外部副作用）。
- *
- * 当前任务查无记录时返回 fail-closed 结论：无法核实即不放行。
+ * 1. 任一节点的工作流名命中不可逆命名空间/前缀；
+ * 2. 任一节点有 `external_action` 审批，或其审批 `payload` 里声明了不可逆动作
+ *    （真实 `acp.settle-payment` 通常记在 payload，`kind` 只是枚举）；
+ * 3. 任一节点在 `task_events.data`、`shared_contexts.payload` 里声明了 `operationKey`
+ *    或不可逆 `action`；
+ * 4. 账本双通道核查——按 `subject` 记任务 ID 且已真实结算（`settled_minor > 0`），
+ *    或子树事件/上下文里声明的 `operationKey` 在 `ledger_operations.idempotency_key`
+ *    上存在已结算/非取消记录。任一条都说明外部副作用已经发生（或正在发生），
+ *    即使任务被删掉审批与事件，也不能被自动放行；
+ * 5. 任务查无记录 → fail-closed。
  */
 async function inspectTaskTree(
   db: PoolClient,
@@ -405,8 +451,10 @@ async function inspectTaskTree(
     return {
       irreversible: true,
       reason: `任务 ${taskId} 在数据库中不存在，无法核实是否存在外部副作用，按不可逆处理（fail-closed）。`,
+      rootWorkflow: null,
     };
   }
+  const rootWorkflow = root.workflow;
 
   // 递归收集委派子树。`task_delegations.child_task_id` 有 UNIQUE 约束，正常数据是一棵森林；
   // 这里仍按 (task_id, depth) 做 UNION 去重，避免历史脏数据（同一子任务多条委派、自环）
@@ -433,6 +481,7 @@ async function inspectTaskTree(
     return {
       irreversible: true,
       reason: `任务 ${taskId} 的委派子树为空或已失效，无法核实是否存在外部副作用，按不可逆处理（fail-closed）。`,
+      rootWorkflow,
     };
   }
   // 深度截断意味着更深的节点没被核查：未核实的部分按不可逆处理，绝不静默截断放行。
@@ -445,61 +494,242 @@ async function inspectTaskTree(
         irreversible: true,
         reason: `任务 ${taskId} 的委派子树深度超过 ${MAX_SUBTREE_DEPTH} 层，更深节点无法核实外部副作用，`
           + '按不可逆处理（fail-closed）。',
+        rootWorkflow,
       };
     }
   }
   const taskIds = tree.map(row => row.task_id);
+  const textIds = taskIds.map(id => id.toLowerCase());
 
-  // 2. 工作流名命中红线（数据库里读到的真实工作流，不是调用方自报的）。
+  // 1. 工作流名命中红线（数据库里读到的真实工作流，不是调用方自报的）。
   for (const row of tree) {
     if (hasIrreversibleMarker(row.workflow)) {
       return {
         irreversible: true,
         reason: `任务 ${taskId} 的委派子树中任务 ${row.task_id} 的工作流 ${row.workflow} 涉及不可逆外部副作用，`
           + '永久豁免自动放行，必须人工审批。',
+        rootWorkflow,
       };
     }
   }
 
-  // 1. 外部动作类审批。
+  // 2a. 外部动作类审批。`approval_requests.task_id` 是 text 列，按大小写不敏感比较，
+  //     否则写成大写 UUID 的审批会被静默漏查（text 的 = ANY 是精确比较）。
   const { rows: approvals } = await db.query<SubtreeFindingRow>(`
     SELECT task_id, kind AS source FROM approval_requests
-    WHERE task_id = ANY($1::text[]) AND kind = ANY($2::text[])
+    WHERE lower(task_id) = ANY($1::text[]) AND kind = ANY($2::text[])
     ORDER BY created_at, id
     LIMIT 1
-  `, [taskIds, [...IRREVERSIBLE_APPROVAL_KINDS]]);
+  `, [textIds, [...IRREVERSIBLE_APPROVAL_KINDS]]);
   const approvalHit = approvals[0];
   if (approvalHit) {
     return {
       irreversible: true,
       reason: `任务 ${taskId} 的委派子树中任务 ${approvalHit.task_id} 存在 ${approvalHit.source} 审批，`
         + '涉及不可逆外部副作用，永久豁免自动放行，必须人工审批。',
+      rootWorkflow,
     };
   }
 
-  // 3. 事件或共享上下文里声明的 operationKey（外部副作用账本键）。
-  //    共享上下文沿用 Trace 钻取的归属口径：任务作用域记录，或显式以本子树任务为
-  //    `rootTaskId` 的记录（项目作用域下这类记录同样代表本任务树声明的外部操作）。
-  const { rows: declared } = await db.query<SubtreeFindingRow>(`
-    SELECT task_id::text AS task_id, 'task_events' AS source FROM task_events
+  // 2b. 审批 payload 里声明的动作（kind 是枚举，真实动作名通常写在 payload）。
+  //     先在 SQL 里粗筛出候选行，再用纯函数精确判定，避免把普通文本当成动作。
+  const { rows: approvalPayloads } = await db.query<{ task_id: string; payload: unknown }>(`
+    SELECT task_id, payload FROM approval_requests
+    WHERE lower(task_id) = ANY($1::text[])
+      AND (jsonb_path_exists(payload, $2::jsonpath) OR jsonb_path_exists(payload, $3::jsonpath)
+        OR jsonb_path_exists(payload, $4::jsonpath))
+    ORDER BY created_at, id
+    LIMIT 50
+  `, [textIds, ...PAYLOAD_ACTION_PATHS]);
+  for (const row of approvalPayloads) {
+    for (const candidate of collectActionStrings(row.payload)) {
+      if (hasIrreversibleMarker(candidate)) {
+        return {
+          irreversible: true,
+          reason: `任务 ${taskId} 的委派子树中任务 ${row.task_id} 的审批 payload 声明了外部动作 ${candidate}，`
+            + '涉及不可逆外部副作用，永久豁免自动放行，必须人工审批。',
+          rootWorkflow,
+        };
+      }
+    }
+  }
+
+  // 3. 事件或共享上下文里声明的 operationKey / 动作。
+  //    共享上下文沿用 Trace 钻取的归属口径，并补上 `author_task_id`——真实写入由
+  //    PgSharedContext 填这一列，`payload.rootTaskId` 只有 lead 编排才会写。
+  //
+  //    operationKey 是否存在**只认 SQL**（`jsonb_path_query` 抽键）：JS 收集器
+  //    `collectOperationKeys` 有深度与条数上限，深处声明的键会被它漏掉，而 SQL 不受
+  //    这个上限约束。若让「上层没认出」决定是否继续核查，深处声明就会变成一条漏判路径。
+  //    JS 收集器只用于载荷里的**动作字符串**（`action` / `actions` / `approvalKind`）。
+  const { rows: declared } = await db.query<SubtreeFindingRow & { payload: unknown }>(`
+    SELECT task_id::text AS task_id, 'task_events' AS source, data AS payload FROM task_events
     WHERE task_id = ANY($1::uuid[])
-      AND (jsonb_path_exists(data, $2::jsonpath) OR jsonb_path_exists(data, $3::jsonpath))
+      AND (jsonb_path_exists(data, $2::jsonpath) OR jsonb_path_exists(data, $3::jsonpath)
+        OR jsonb_path_exists(data, $4::jsonpath) OR jsonb_path_exists(data, $5::jsonpath)
+        OR jsonb_path_exists(data, $6::jsonpath))
     UNION ALL
-    SELECT COALESCE(payload->>'rootTaskId', scope_id) AS task_id, 'shared_contexts' AS source FROM shared_contexts
-    WHERE ((scope = 'task' AND scope_id = ANY($1::text[])) OR payload->>'rootTaskId' = ANY($1::text[]))
-      AND (jsonb_path_exists(payload, $2::jsonpath) OR jsonb_path_exists(payload, $3::jsonpath))
+    SELECT COALESCE(payload->>'rootTaskId', author_task_id, scope_id) AS task_id,
+      'shared_contexts' AS source, payload FROM shared_contexts
+    WHERE ((scope = 'task' AND lower(scope_id) = ANY($7::text[]))
+        OR lower(COALESCE(author_task_id, '')) = ANY($7::text[])
+        OR lower(COALESCE(payload->>'rootTaskId', '')) = ANY($7::text[]))
+      AND (jsonb_path_exists(payload, $2::jsonpath) OR jsonb_path_exists(payload, $3::jsonpath)
+        OR jsonb_path_exists(payload, $4::jsonpath) OR jsonb_path_exists(payload, $5::jsonpath)
+        OR jsonb_path_exists(payload, $6::jsonpath))
+    LIMIT 50
+  `, [taskIds, DECLARED_OPERATION_KEY_PATH, DECLARED_OPERATION_KEYS_PATH,
+    ...PAYLOAD_ACTION_PATHS, textIds]);
+
+  // 子树里声明的全部 operationKey，由 SQL 全量抽取（无深度上限），供两处共用：
+  // 「声明了外部操作」判定与账本第二通道。
+  const { rows: ledgerKeys } = await db.query<{ operation_key: string }>(`
+    SELECT DISTINCT v.value #>> '{}' AS operation_key
+    FROM task_events t,
+      LATERAL jsonb_path_query(t.data, '$.**.operationKey') AS v(value)
+    WHERE t.task_id = ANY($1::uuid[]) AND jsonb_typeof(v.value) = 'string'
+    UNION
+    SELECT DISTINCT v.value #>> '{}' AS operation_key
+    FROM task_events t,
+      LATERAL jsonb_path_query(t.data, '$.**.operationKeys[*]') AS v(value)
+    WHERE t.task_id = ANY($1::uuid[]) AND jsonb_typeof(v.value) = 'string'
+    UNION
+    SELECT DISTINCT v.value #>> '{}' AS operation_key
+    FROM shared_contexts c,
+      LATERAL jsonb_path_query(c.payload, '$.**.operationKey') AS v(value)
+    WHERE ((c.scope = 'task' AND lower(c.scope_id) = ANY($2::text[]))
+        OR lower(COALESCE(c.author_task_id, '')) = ANY($2::text[])
+        OR lower(COALESCE(c.payload->>'rootTaskId', '')) = ANY($2::text[]))
+      AND jsonb_typeof(v.value) = 'string'
+    UNION
+    SELECT DISTINCT v.value #>> '{}' AS operation_key
+    FROM shared_contexts c,
+      LATERAL jsonb_path_query(c.payload, '$.**.operationKeys[*]') AS v(value)
+    WHERE ((c.scope = 'task' AND lower(c.scope_id) = ANY($2::text[]))
+        OR lower(COALESCE(c.author_task_id, '')) = ANY($2::text[])
+        OR lower(COALESCE(c.payload->>'rootTaskId', '')) = ANY($2::text[]))
+      AND jsonb_typeof(v.value) = 'string'
+    LIMIT 200
+  `, [taskIds, textIds]);
+  // 键值是与写入侧逐字节比较的账本幂等键：只去首尾空白，绝不归一化大小写或分隔符
+  // ——归一化会造出一个库里不存在的键，等于静默漏查。
+  const operationKeys = ledgerKeys
+    .map(row => row.operation_key?.trim() ?? '')
+    .filter(key => key.length > 0);
+
+  // 4a. 账本结算记录：subject 记任务 ID 且已真实结算（settled_minor > 0），说明外部
+  //     副作用已经发生，任何后续自动放行都等于在没有人工确认的情况下继续推进。
+  const { rows: settled } = await db.query<{ task_id: string }>(`
+    SELECT lower(subject) AS task_id FROM ledger_operations
+    WHERE lower(subject) = ANY($1::text[]) AND settled_minor IS NOT NULL AND settled_minor > 0
     LIMIT 1
-  `, [taskIds, DECLARED_OPERATION_KEY_PATH, DECLARED_OPERATION_KEYS_PATH]);
-  const declaredHit = declared[0];
-  if (declaredHit) {
+  `, [textIds]);
+  const settledHit = settled[0];
+  if (settledHit) {
     return {
       irreversible: true,
-      reason: `任务 ${taskId} 的委派子树中任务 ${declaredHit.task_id} 在 ${declaredHit.source} 中声明了外部操作键 operationKey，`
-        + '指向账本外部副作用，永久豁免自动放行，必须人工审批。',
+      reason: `任务 ${taskId} 的委派子树中任务 ${settledHit.task_id} 已有账本结算记录，`
+        + '外部副作用已经发生，永久豁免自动放行，必须人工审批。',
+      rootWorkflow,
     };
   }
 
-  return { irreversible: false, reason: '' };
+  // 4b. 账本第二通道（先查，因为它是更强、更具体的证据）：子树声明的 operationKey
+  //     可能用任意 subject 记进 `ledger_operations`（subject 不一定是任务 ID），只按
+  //     subject 关联（4a）会漏掉这类记录。这里按 `idempotency_key = ANY(...)` 再核一遍。
+  //
+  //     `released` 是唯一表示「已撤销、没有副作用」的状态（预留被放回）；其余状态
+  //     （reserved / dispatching / unknown / succeeded）都代表外部操作已经挂上账本，
+  //     加上 `settled_minor > 0` 的已结算记录，一律按不可逆处理。
+  if (operationKeys.length > 0) {
+    const { rows: ledgerHits } = await db.query<{ idempotency_key: string; status: string }>(`
+      SELECT idempotency_key, status FROM ledger_operations
+      WHERE idempotency_key = ANY($1::text[])
+        AND (status <> 'released' OR COALESCE(settled_minor, 0) > 0)
+      ORDER BY created_at, idempotency_key
+      LIMIT 1
+    `, [operationKeys]);
+    const ledgerHit = ledgerHits[0];
+    if (ledgerHit) {
+      return {
+        irreversible: true,
+        reason: `任务 ${taskId} 的委派子树声明的 operationKey ${ledgerHit.idempotency_key} 在账本中`
+          + `存在非取消记录（状态 ${ledgerHit.status}）或已结算记录，外部副作用已经发生，`
+          + '永久豁免自动放行，必须人工审批。',
+        rootWorkflow,
+      };
+    }
+  }
+
+  // 4c. 声明了 operationKey 本身即不可逆（既有口径，与是否已落账无关）：这一条与
+  //     上面两条**互为备份**——账本通道给具体证据，这条保证即使账本行被清理、或将来
+  //     有人放宽了账本判定口径，光是「声明了外部操作键」也不会被自动放行。
+  if (operationKeys.length > 0) {
+    const first = declared[0];
+    const where = first ? `任务 ${first.task_id} 在 ${first.source} 中` : '任务子树中';
+    return {
+      irreversible: true,
+      reason: `任务 ${taskId} 的委派子树${where}声明了外部操作键 operationKey ${operationKeys[0]}，`
+        + '指向账本外部副作用，永久豁免自动放行，必须人工审批。',
+      rootWorkflow,
+    };
+  }
+  // 动作字符串（`action` / `actions` / `approvalKind`）交给 JS 收集器精确判定，
+  // 避免把普通文本误判成动作。
+  for (const row of declared) {
+    if (declaresExternalAction(row.payload)) {
+      return {
+        irreversible: true,
+        reason: `任务 ${taskId} 的委派子树中任务 ${row.task_id} 在 ${row.source} 中声明了不可逆动作，`
+          + '指向账本外部副作用，永久豁免自动放行，必须人工审批。',
+        rootWorkflow,
+      };
+    }
+  }
+
+  return { irreversible: false, reason: '', rootWorkflow };
+}
+
+/**
+ * 从审批/事件/上下文载荷里取出可能代表外部动作的字符串。只读
+ * `action` / `actions` / `approvalKind` 键，深度与条数都有上限。
+ */
+function collectActionStrings(value: unknown, into: string[] = [], depth = 0): string[] {
+  if (depth > 8 || value === null || typeof value !== 'object' || into.length >= 100) {
+    return into;
+  }
+  if (Array.isArray(value)) {
+    for (const item of value.slice(0, 50)) collectActionStrings(item, into, depth + 1);
+    return into;
+  }
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    if (key === 'action' || key === 'approvalKind') {
+      if (typeof entry === 'string' && entry.trim()) into.push(entry);
+      continue;
+    }
+    if (key === 'actions' && Array.isArray(entry)) {
+      for (const item of entry.slice(0, 50)) {
+        if (typeof item === 'string' && item.trim()) into.push(item);
+      }
+      continue;
+    }
+    collectActionStrings(entry, into, depth + 1);
+  }
+  return into;
+}
+
+/**
+ * 载荷是否声明了不可逆**动作**（`action` / `actions` / `approvalKind`）。
+ *
+ * 只判动作；`operationKey` 的存在性一律由 SQL 全量抽取（`$.**.operationKey`）判定，
+ * 因为 JS 收集器有深度与条数上限，深处声明的键会被漏掉。两条口径分开，才不会出现
+ * 「SQL 粗筛命中、JS 没认出 → 整段跳过核查」的漏判。
+ */
+function declaresExternalAction(payload: unknown): boolean {
+  if (payload === null || typeof payload !== 'object') {
+    return false;
+  }
+  return collectActionStrings(payload).some(candidate => hasIrreversibleMarker(candidate));
 }
 
 /**
@@ -516,7 +746,7 @@ export function isIrreversibleSideEffect(input: IrreversibleSideEffectInput): bo
     return true;
   }
   if (typeof input.approvalKind === 'string'
-    && IRREVERSIBLE_APPROVAL_KINDS.includes(input.approvalKind.trim().toLowerCase())) {
+    && IRREVERSIBLE_APPROVAL_KIND_INPUTS.includes(input.approvalKind.trim().toLowerCase())) {
     return true;
   }
   if (typeof input.workflow === 'string' && hasIrreversibleMarker(input.workflow)) {
@@ -532,6 +762,45 @@ export function isIrreversibleSideEffect(input: IrreversibleSideEffectInput): bo
   return false;
 }
 
+/** 校验并归一化后的判定入参；`evaluateAutoRelease` 与 `autoReleaseAtomically` 共用。 */
+interface ParsedEvaluateInput {
+  readonly workflow: string;
+  /** 调用方自报命中不可逆红线（只允许加严，不允许放宽）。 */
+  readonly selfReported: boolean;
+}
+
+/**
+ * 判定入参的 fail-closed 校验。参数非法直接抛 `AutoPolicyError`：调用方不得把异常
+ * 当成“可以继续”，也不得在异常后自行放行。
+ *
+ * 只校验会对所有判定入口生效的字段；任务归属（`tasks.workflow`）必须在事务内由
+ * `evaluateWithin` 查库核对，不能在这里凭调用方输入下结论。
+ */
+function parseEvaluateInput(input: EvaluateAutoReleaseInput): ParsedEvaluateInput {
+  if (!input || typeof input !== 'object') {
+    throw new AutoPolicyError('自动放行判定参数不能为空。');
+  }
+  const taskId = text(input.taskId, '任务 ID', 200);
+  if (!UUID.test(taskId)) {
+    throw new AutoPolicyError('任务 ID 必须是 36 位小写 UUID。');
+  }
+  integer(input.taskVersion, '任务版本', 1, 2147483647);
+  const workflow = text(input.workflow, '工作流', MAX_WORKFLOW_CHARS);
+  boolean(input.verificationPassed, '验收是否通过');
+  if (input.estimatedCostMinor !== undefined) {
+    integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR);
+  }
+
+  // 调用方自报只能“加严”：声明了外部副作用或不可逆审批/动作即直接判定不可逆。
+  const selfReported = isIrreversibleSideEffect({
+    workflow,
+    ...(input.hasExternalSideEffect === undefined ? {} : { hasExternalSideEffect: input.hasExternalSideEffect }),
+    ...(input.approvalKind === undefined ? {} : { approvalKind: input.approvalKind }),
+    ...(input.actions === undefined ? {} : { actions: input.actions }),
+  });
+  return { workflow, selfReported };
+}
+
 export class PgAutoPolicy {
   readonly pool: Pool;
 
@@ -539,18 +808,79 @@ export class PgAutoPolicy {
     this.pool = pool;
   }
 
-  private async transaction<T>(run: (db: PoolClient) => Promise<T>): Promise<T> {
+  /**
+   * 策略域事务：**一条连接、一个事务**内先持有策略域锁，再执行 `run`
+   * （读快照 → 判定 → 落 accept）。`upsertPolicy` / `freezeAll` / `unfreezeAll` /
+   * `evaluateAutoRelease` / `autoReleaseAtomically` 全部走这条路径，因此熔断提交与
+   * 任何一次判定严格互斥。
+   *
+   * ### 为什么锁必须在 `BEGIN` 之前取，而且必须是会话级
+   *
+   * 需求原本写的是「`BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ` + 事务级
+   * `pg_advisory_xact_lock(92614012, 1)`」。这个顺序在 PostgreSQL 里**是错的**，
+   * 2026-11-22 用真实双会话探针验证过：
+   *
+   * ```
+   * RR + xact lock（锁在 BEGIN 之后取）: 等锁后读到 v=0，实际已提交 v=1 → 过期快照
+   * READ COMMITTED + xact lock:          等锁后读到 v=2，实际已提交 v=2 → 新鲜
+   * 先会话锁、再 BEGIN RR:               等锁后读到 v=200，实际已提交 v=200 → 新鲜
+   * ```
+   *
+   * 原因是 REPEATABLE READ 在**事务里第一条需要快照的语句**处建立快照，而
+   * `SELECT pg_advisory_xact_lock(...)` 本身就要取快照。于是：
+   *
+   * 1. B 事务持锁，并提交 `freezeAll`；
+   * 2. A 以 RR 开始事务、执行 `pg_advisory_xact_lock` → **先建快照**，再阻塞等锁；
+   * 3. B 提交并释放，A 拿到锁，但它的快照建立于 B 提交**之前** —— 后续
+   *    `auto_release_control`、`auto_release_policies`、`approval_requests`、
+   *    `ledger_operations` 的读取全部看不到那次熔断/结算，照样签 `auto_approved`。
+   *
+   * 这正好**重新打开**了本次要关掉的 TOCTOU 窗口。取锁顺序只有两种正确写法：
+   *
+   * - 锁在 `BEGIN` 之前取（本实现）：会话级 `pg_advisory_lock` → `BEGIN ISOLATION
+   *   LEVEL REPEATABLE READ` → 快照晚于持锁，既得到 RR 的单一快照，又不存在过期快照。
+   * - 用 READ COMMITTED + 事务级锁：持锁后每条语句都看到最新已提交状态。
+   *
+   * 本实现选前者，因为 RR 的单一快照让「连续达标计数 / 策略行 / 红线证据 / 熔断开关」
+   * 全部来自同一时刻，不会在判定中途漂移。
+   *
+   * ### 会话级锁的释放纪律
+   *
+   * 会话锁不随 COMMIT/ROLLBACK 释放，探针实测：ROLLBACK 后锁仍在（残余 1 把）。
+   * 因此 **`finally` 必须无条件 `pg_advisory_unlock`，且失败时 `release(true)`
+   * 毁灭连接**（销毁后该 backend 的 advisory 锁实测归零）。漏一条就会把连接池毒死：
+   * 归还的连接仍持着策略域锁，后续任何判定与熔断都会永久阻塞。
+   */
+  private async lockedTransaction<T>(run: (db: PoolClient) => Promise<T>): Promise<T> {
     const db = await this.pool.connect();
+    let locked = false;
+    let destroyed = false;
     try {
-      await db.query('BEGIN');
+      // 1. 会话级锁必须在 BEGIN 之前：快照必须晚于持锁，见上方 RR 探针结论。
+      await db.query('SELECT pg_advisory_lock($1::int, $2::int)', [POLICY_LOCK, POLICY_LOCK_KEY]);
+      locked = true;
+      // 2. 持锁之后才建立事务与快照：此刻起所有读取都晚于锁获取时刻的提交。
+      await db.query('BEGIN TRANSACTION ISOLATION LEVEL REPEATABLE READ');
       const result = await run(db);
       await db.query('COMMIT');
       return result;
     } catch (error) {
-      await db.query('ROLLBACK');
+      await db.query('ROLLBACK').catch(() => undefined);
       throw error;
     } finally {
-      db.release();
+      if (locked) {
+        // 锁在会话上，不用则必须显式归还；任何一步失败都直接销毁连接，绝不让
+        // 一把策略域锁随连接回到池里。
+        try {
+          const { rows: [row] } = await db.query<{ released: boolean }>(
+            'SELECT pg_advisory_unlock($1::int, $2::int) AS released', [POLICY_LOCK, POLICY_LOCK_KEY]);
+          if (row?.released !== true) throw new Error('unlock failed');
+        } catch {
+          destroyed = true;
+          db.release(true);
+        }
+      }
+      if (!destroyed) db.release();
     }
   }
 
@@ -582,8 +912,7 @@ export class PgAutoPolicy {
       );
     }
 
-    return this.transaction(async db => {
-      await db.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [POLICY_LOCK, POLICY_LOCK_KEY]);
+    return this.lockedTransaction(async db => {
       const control = await this.readControl(db);
       // 一键熔断期间不得逐行解除熔断：确需恢复放行，先由人工 unfreezeAll 显式撤销全局开关。
       if (emergencyFreeze === false && control.globalFreeze) {
@@ -642,8 +971,7 @@ export class PgAutoPolicy {
     const note = reason === undefined || reason === null
       ? null
       : text(reason, '熔断原因', MAX_REASON_CHARS);
-    return this.transaction(async db => {
-      await db.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [POLICY_LOCK, POLICY_LOCK_KEY]);
+    return this.lockedTransaction(async db => {
       const policies = await db.query(`
         UPDATE auto_release_policies
         SET emergency_freeze = true, updated_by = $1, updated_at = now()
@@ -666,8 +994,7 @@ export class PgAutoPolicy {
   /** 撤销一键熔断：同时清空全局开关与全部策略行的 `emergency_freeze`。 */
   async unfreezeAll(updatedBy: string): Promise<FreezeOutcome> {
     const actor = text(updatedBy, '操作人', MAX_ACTOR_CHARS);
-    return this.transaction(async db => {
-      await db.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [POLICY_LOCK, POLICY_LOCK_KEY]);
+    return this.lockedTransaction(async db => {
       const policies = await db.query(`
         UPDATE auto_release_policies
         SET emergency_freeze = false, updated_by = $1, updated_at = now()
@@ -688,26 +1015,26 @@ export class PgAutoPolicy {
   }
 
   /**
-   * 原子自动放行：**同一连接、同一事务**内完成「持锁 → 评估 → 落 decide」。
+   * 原子自动放行：**同一条连接、同一个事务、同一把策略域锁**内完成
+   * 「持锁 → 评估 → 落 decide」。
    *
-   * 锁键与 `freezeAll` / `unfreezeAll` / `upsertPolicy` 完全一致（双参 `(92614012, 1)`
-   * 的事务级 `pg_advisory_xact_lock`），因此熔断提交与本次放行严格互斥：只要本次事务
-   * 还在评估到 accept 的窗口内，`freezeAll` 就无法提交；反之熔断已提交时，
-   * 评估读到的 `auto_release_control` 一定是熔断态，决策必然是 `blocked_frozen`，
-   * 不会进入 `accept`。
+   * 锁键与 `freezeAll` / `unfreezeAll` / `upsertPolicy` / `evaluateAutoRelease` 完全一致
+   * （`(92614012, 1)`），因此熔断提交与本次放行严格互斥：只要本次事务还在评估到 accept
+   * 的窗口内，`freezeAll` 就无法提交；反之熔断已提交时，评估读到的
+   * `auto_release_control` 一定是熔断态，决策必然是 `blocked_frozen`，不会进入 `accept`。
    *
    * 为什么必须同一条连接、同一个事务：
    *
-   * 1. **不能跨连接**。advisory lock 按会话持有，跨连接互斥。若外层会话先
-   *    `pg_advisory_lock`，再让内层事务在另一条连接上请求同一把
-   *    `pg_advisory_xact_lock`，内层会一直等一把只有外层返回后才会释放的锁——
-   *    自死锁。这里全程一条 `PoolClient`，事务级锁随 COMMIT/ROLLBACK 释放，
-   *    不存在等待环。
+   * 1. **不能跨连接**。advisory lock 按会话持有，跨连接互斥。若外层会话先持锁，再让
+   *    内层事务在另一条连接上请求同一把锁，内层会一直等一把只有外层返回后才会释放的
+   *    锁——自死锁。这里全程一条 `PoolClient`，锁随 `finally` 显式释放，不存在等待环。
    * 2. **不能在池外先占连接**。`PgTasks.decide` 与 `readControl` 默认各自从 pool
-   *    取连接；调用方若先占一条连接持锁，再经由仓储取第二条，池上限较小时
-   *    （回归池 10、压测池 6）会把自己等死。本方法把两条路径都收敛到同一个 client。
+   *    取连接；调用方若先占一条连接持锁，再经由仓储取第二条，池上限较小时（回归池 10、
+   *    压测池 6）会把自己等死。本方法把两条路径都收敛到同一个 client。
    * 3. **锁必须覆盖 accept 本身**。只在「读熔断状态」与「落 decide」两头各自加锁
    *    仍留窗口：`freezeAll` 在两者之间提交后，一次已放行的 accept 依然会落地。
+   * 4. **快照必须晚于持锁**。会话锁在 `BEGIN ... REPEATABLE READ` 之前取（见
+   *    `lockedTransaction` 的探针结论），否则等锁期间提交的熔断会被过期快照漏掉。
    *
    * `accept` 由调用方注入（在给定连接上执行真正的交付写入）；未放行时不会被调用，
    * 判定与审计照常提交，供回读核对。
@@ -716,10 +1043,9 @@ export class PgAutoPolicy {
     input: EvaluateAutoReleaseInput,
     accept: (db: PoolClient, verdict: AutoReleaseVerdict) => Promise<T>,
   ): Promise<{ verdict: AutoReleaseVerdict; value: T | null }> {
-    const parsed = parseEvaluateInput(input);
-    return this.transaction(async db => {
-      await db.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [POLICY_LOCK, POLICY_LOCK_KEY]);
-      const verdict = await this.evaluateWithin(db, parsed);
+    const { workflow, selfReported } = parseEvaluateInput(input);
+    return this.lockedTransaction(async db => {
+      const verdict = await this.evaluateWithin(db, input, workflow, selfReported);
       if (!verdict.allowed) return { verdict, value: null };
       const value = await accept(db, verdict);
       return { verdict, value };
@@ -733,8 +1059,8 @@ export class PgAutoPolicy {
    * 也不得在异常后自行放行。
    */
   async evaluateAutoRelease(input: EvaluateAutoReleaseInput): Promise<AutoReleaseVerdict> {
-    const parsed = parseEvaluateInput(input);
-    return this.transaction(db => this.evaluateWithin(db, parsed));
+    const { workflow, selfReported } = parseEvaluateInput(input);
+    return this.lockedTransaction(db => this.evaluateWithin(db, input, workflow, selfReported));
   }
 
   /**
@@ -742,89 +1068,161 @@ export class PgAutoPolicy {
    *
    * 单独抽出是为了让 `autoReleaseAtomically` 能把判定与真正的 accept 放进
    * **同一个事务**——两者分开提交就会重新出现「熔断在判定后、accept 前提交」的窗口。
+   *
+   * 判定顺序（全部 fail-closed）：
+   * 1. **工作流归属**：数据库里的 `tasks.workflow` 必须等于调用方声明；不一致则拒绝。
+   * 2. **不可逆红线**：调用方自报 + 数据库委派子树核查（审批、工作流名、operationKey、
+   *    账本双通道），任一条命中即永久豁免。
+   * 3. 策略未启用 → 熔断 → 验收 → 预算 → 连续达标 → 放行。
    */
   private async evaluateWithin(
     db: PoolClient,
-    parsed: ParsedEvaluateInput,
+    input: EvaluateAutoReleaseInput,
+    workflow: string,
+    selfReported: boolean,
   ): Promise<AutoReleaseVerdict> {
-    const { taskId, taskVersion, workflow, verificationPassed, estimatedCostMinor, selfReported } = parsed;
-    // 决策读快照与审计写入同一事务，避免熔断/策略变更与判定交错。
-    // 连续达标次数始终真实计算并写审计，但红线判定先于一切策略判断。
+    const taskId = text(input.taskId, '任务 ID', 200);
+    const taskVersion = integer(input.taskVersion, '任务版本', 1, 2147483647);
+    const verificationPassed = boolean(input.verificationPassed, '验收是否通过');
+    const estimatedCostMinor = input.estimatedCostMinor === undefined
+      ? 0
+      : integer(input.estimatedCostMinor, '预估成本（分）', 0, MAX_COST_MINOR);
+
+    // 不轻信自报：在事务内沿委派子树核查真实数据库状态（审批、工作流、operationKey、
+    // 账本结算），任务查无记录同样 fail-closed。自报已命中时结论已定，仍做核查只为
+    // 让审计带上数据库证据；核查出错按 fail-closed 处理。
+    const treeFinding = await inspectTaskTree(db, taskId).catch(
+      (): IrreversibleFinding => ({
+        irreversible: true,
+        reason: `任务 ${taskId} 的外部副作用核查失败，按不可逆处理（fail-closed）。`,
+        rootWorkflow: null,
+      }));
+
+    // 0. 调用方声明的 workflow 必须就是数据库里该任务自己的工作流（Wave 2 评审 P1-3）。
+    //
+    // 否则：策略按 workflow 查、连续达标按 workflow 数、审计按 workflow 记，全部以
+    // **调用方输入的字符串**为准。攻击面很具体——调用方可以传一个已启用策略、名字
+    // 完全无害（例如 `local.jsonl-summary.v1`）的 workflow，替一个名字命中红线、
+    // 或根本没登记策略的另一个工作流的任务骗到 `auto_approved`，然后用这份判定去交付。
+    // 真实工作流以数据库为准，二者不一致即 fail-closed，并单独记 `workflow_mismatch`。
+    //
+    // 这一步先于策略读取：不一致时连「调用方声称的 workflow 有没有启用策略」都不该
+    // 参与结论，审计里也不给出一个并不适用的策略行。
+    const rootWorkflow = treeFinding.rootWorkflow;
+    if (rootWorkflow !== null && rootWorkflow !== workflow) {
+      return this.writeAudit(db, {
+        taskId, taskVersion, workflow, policy: null,
+        decision: 'blocked_irreversible',
+        reason: `调用方声明的 workflow ${workflow} 与数据库里任务 ${taskId} 的真实 workflow `
+          + `${rootWorkflow} 不一致（workflow_mismatch），无法确认放行对象与策略归属，按不可逆处理拒绝自动放行。`,
+        consecutivePasses: 0, estimatedCostMinor,
+      });
+    }
+
+    // 判定与审计写在同一个事务、同一个快照里；连续达标次数始终真实计算并写审计，
+    // 但红线判定先于一切策略判断。
     const consecutivePasses = await this.consecutiveDelivered(db, workflow, taskId);
     const { rows: [policyRow] } = await db.query<PolicyRow>(
       'SELECT * FROM auto_release_policies WHERE workflow = $1', [workflow]);
     const policy = policyRow ? policyOf(policyRow) : null;
-    // 不轻信自报：在事务内沿委派子树核查真实数据库状态（审批、工作流、operationKey），
-    // 任务查无记录同样 fail-closed。自报已命中时无需再查——结论不会更宽松。
-    const treeFinding: IrreversibleFinding = selfReported
-      ? { irreversible: true, reason: '' }
-      : await inspectTaskTree(db, taskId);
-    const irreversible = selfReported || treeFinding.irreversible;
-    const control = irreversible ? null : await this.readControl(db);
 
-    const decide = async (
-      decision: AutoReleaseDecision, reason: string,
-    ): Promise<AutoReleaseVerdict> => {
-      const { rows: [audit] } = await db.query<AuditRow>(`
-        INSERT INTO auto_release_audit(
-          id, task_id, task_version, workflow, decision, reason,
-          consecutive_passes, estimated_cost_minor
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        RETURNING id, task_id, task_version, workflow, decision, reason,
-          consecutive_passes, estimated_cost_minor, created_at
-      `, [randomUUID(), taskId, taskVersion, workflow, decision, reason,
-        consecutivePasses, estimatedCostMinor]);
-      return {
-        allowed: decision === 'auto_approved',
-        decision,
-        reason,
-        consecutivePasses,
-        estimatedCostMinor,
-        auditId: audit!.id,
-        policy,
-      };
-    };
-
-    // 1. 硬红线：不可逆外部副作用永久豁免自动放行，先于一切策略判断。
-    if (irreversible) {
-      // 数据库核查命中时用它对具体节点的说明；自报命中时退回通用说明。
-      return decide('blocked_irreversible', treeFinding.reason.length > 0
+    if (selfReported || treeFinding.irreversible) {
+      const reason = treeFinding.reason.length > 0
         ? treeFinding.reason
-        : `工作流 ${workflow} 涉及不可逆外部副作用，永久豁免自动放行，必须人工审批。`);
+        : `工作流 ${workflow} 涉及不可逆外部副作用，永久豁免自动放行，必须人工审批。`;
+      return this.writeAudit(db, {
+        taskId, taskVersion, workflow, policy,
+        decision: 'blocked_irreversible', reason, consecutivePasses, estimatedCostMinor,
+      });
     }
+
     // 2. 策略不存在或未启用：保持人工审批。
     if (!policy || !policy.enabled) {
-      return decide('manual_required',
-        policy
+      return this.writeAudit(db, {
+        taskId, taskVersion, workflow, policy, consecutivePasses, estimatedCostMinor,
+        decision: 'manual_required',
+        reason: policy
           ? `工作流 ${workflow} 的自动放行策略已停用，保持人工审批。`
-          : `工作流 ${workflow} 未登记自动放行策略，保持人工审批。`);
+          : `工作流 ${workflow} 未登记自动放行策略，保持人工审批。`,
+      });
     }
-    // 3. 熔断（全局一键收紧或单行熔断）：立即拦截。
-    if (policy.emergencyFreeze || control?.globalFreeze) {
+    // 3. 熔断（全局一键收紧或单行熔断）：立即拦截。熔断开关与策略行同处一个快照，
+    //    且快照晚于持锁，因此锁等待期间提交的 freezeAll 一定能被读到。
+    const control = await this.readControl(db);
+    if (policy.emergencyFreeze || control.globalFreeze) {
       const detail = policy.emergencyFreeze
         ? '该工作流策略已被熔断'
-        : `全局一键熔断已生效${control?.freezeReason ? `：${control.freezeReason}` : ''}`;
-      return decide('blocked_frozen', `工作流 ${workflow} 自动放行被拦截：${detail}。`);
+        : `全局一键熔断已生效${control.freezeReason ? `：${control.freezeReason}` : ''}`;
+      return this.writeAudit(db, {
+        taskId, taskVersion, workflow, policy, consecutivePasses, estimatedCostMinor,
+        decision: 'blocked_frozen', reason: `工作流 ${workflow} 自动放行被拦截：${detail}。`,
+      });
     }
     // 4. 验收必须干净。
     if (policy.requireCleanVerification && !verificationPassed) {
-      return decide('manual_required',
-        `工作流 ${workflow} 要求干净验收，本次验收未通过，保持人工审批。`);
+      return this.writeAudit(db, {
+        taskId, taskVersion, workflow, policy, consecutivePasses, estimatedCostMinor,
+        decision: 'manual_required',
+        reason: `工作流 ${workflow} 要求干净验收，本次验收未通过，保持人工审批。`,
+      });
     }
     // 5. 预算上限。
     if (estimatedCostMinor > policy.maxCostMinor) {
-      return decide('manual_required',
-        `工作流 ${workflow} 预估成本 ${estimatedCostMinor} 分超过上限 ${policy.maxCostMinor} 分，保持人工审批。`);
+      return this.writeAudit(db, {
+        taskId, taskVersion, workflow, policy, consecutivePasses, estimatedCostMinor,
+        decision: 'manual_required',
+        reason: `工作流 ${workflow} 预估成本 ${estimatedCostMinor} 分超过上限 ${policy.maxCostMinor} 分，保持人工审批。`,
+      });
     }
     // 6. 连续达标次数。
     if (consecutivePasses < policy.minConsecutivePasses) {
-      return decide('manual_required',
-        `工作流 ${workflow} 连续达标 ${consecutivePasses} 次，未达要求 ${policy.minConsecutivePasses} 次，保持人工审批。`);
+      return this.writeAudit(db, {
+        taskId, taskVersion, workflow, policy, consecutivePasses, estimatedCostMinor,
+        decision: 'manual_required',
+        reason: `工作流 ${workflow} 连续达标 ${consecutivePasses} 次，未达要求 ${policy.minConsecutivePasses} 次，保持人工审批。`,
+      });
     }
     // 7. 全部满足：自动放行。
-    return decide('auto_approved',
-      `工作流 ${workflow} 连续达标 ${consecutivePasses} 次（要求 ${policy.minConsecutivePasses} 次），`
-      + `预估成本 ${estimatedCostMinor} 分未超上限 ${policy.maxCostMinor} 分，自动放行。`);
+    return this.writeAudit(db, {
+      taskId, taskVersion, workflow, policy, consecutivePasses, estimatedCostMinor,
+      decision: 'auto_approved',
+      reason: `工作流 ${workflow} 连续达标 ${consecutivePasses} 次（要求 ${policy.minConsecutivePasses} 次），`
+        + `预估成本 ${estimatedCostMinor} 分未超上限 ${policy.maxCostMinor} 分，自动放行。`,
+    });
+  }
+
+  /** 只追加审计写入 + 组装判定结果；判定与审计永远同一条语句、同一个事务。 */
+  private async writeAudit(
+    db: PoolClient,
+    entry: {
+      taskId: string;
+      taskVersion: number;
+      workflow: string;
+      policy: AutoReleasePolicy | null;
+      decision: AutoReleaseDecision;
+      reason: string;
+      consecutivePasses: number;
+      estimatedCostMinor: number;
+    },
+  ): Promise<AutoReleaseVerdict> {
+    const { rows: [audit] } = await db.query<AuditRow>(`
+      INSERT INTO auto_release_audit(
+        id, task_id, task_version, workflow, decision, reason,
+        consecutive_passes, estimated_cost_minor
+      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+      RETURNING id, task_id, task_version, workflow, decision, reason,
+        consecutive_passes, estimated_cost_minor, created_at
+    `, [randomUUID(), entry.taskId, entry.taskVersion, entry.workflow, entry.decision, entry.reason,
+      entry.consecutivePasses, entry.estimatedCostMinor]);
+    return {
+      allowed: entry.decision === 'auto_approved',
+      decision: entry.decision,
+      reason: entry.reason,
+      consecutivePasses: entry.consecutivePasses,
+      estimatedCostMinor: entry.estimatedCostMinor,
+      auditId: audit!.id,
+      policy: entry.policy,
+    };
   }
 
   /**

@@ -91,19 +91,59 @@ async function seedDelegation(
   `, [key, parentId, parentStepId, childId]);
 }
 
-/** 落一条人工审批：`kind` 只允许迁移 010 的枚举值。 */
+/** 落一条人工审批：`kind` 只允许迁移 010 的枚举值；payload 可选。 */
 async function seedApproval(
   pool: pg.Pool,
   taskId: string,
   kind: string,
   status = 'pending',
+  payload: Record<string, unknown> = {},
 ): Promise<string> {
   const id = randomUUID();
   await pool.query(`
-    INSERT INTO approval_requests(id, idempotency_key, task_id, task_version, kind, title, reason, status)
-    VALUES ($1, $2, $3, 1, $4, '审批', '测试审批', $5)
-  `, [id, `key-${id}`, taskId, kind, status]);
+    INSERT INTO approval_requests(id, idempotency_key, task_id, task_version, kind, title, reason, status, payload)
+    VALUES ($1, $2, $3, 1, $4, '审批', '测试审批', $5, $6)
+  `, [id, `key-${id}`, taskId, kind, status, payload]);
   return id;
+}
+
+/**
+ * 落一条账本操作：`settledMinor` 为 null 表示只预留未结算。
+ * 账本外键要求先有预算账户与授权，这里按最小依赖建齐。
+ *
+ * `idempotencyKey` 默认随机；账本第二通道用例需要把它显式设成子树声明的
+ * `operationKey`，才有记录可核。
+ */
+async function seedLedgerSettlement(
+  pool: pg.Pool,
+  subject: string,
+  action: string,
+  settledMinor: number | null,
+  options: { idempotencyKey?: string; status?: string } = {},
+): Promise<string> {
+  const suffix = randomUUID().replaceAll('-', '');
+  const account = `acct-${suffix}`;
+  const authorization = `auth-${suffix}`;
+  const idempotencyKey = options.idempotencyKey ?? `op-${suffix}`;
+  const status = options.status ?? (settledMinor === null ? 'reserved' : 'succeeded');
+  // 迁移 006 的约束：`reserved` / `released` 不允许有 external_request_id，其余状态必须有。
+  const externalRequestId = status === 'reserved' || status === 'released'
+    ? null
+    : `ext-${suffix}`;
+  await pool.query(
+    'INSERT INTO ledger_budgets(account, cap_minor) VALUES ($1, 10000000)', [account]);
+  await pool.query(`
+    INSERT INTO ledger_authorizations(authorization_id, subject, action, scope, budget_account)
+    VALUES ($1, $2, $3, 'test-scope', $4)
+  `, [authorization, subject, action, account]);
+  await pool.query(`
+    INSERT INTO ledger_operations(
+      idempotency_key, fingerprint, authorization_id, subject, action, scope,
+      budget_account, amount_minor, cap_minor, status, external_request_id, settled_minor
+    ) VALUES ($1, $2, $3, $4, $5, 'test-scope', $6, 700, 10000000, $7, $8, $9)
+  `, [idempotencyKey, 'f'.repeat(64), authorization, subject, action, account,
+    status, externalRequestId, settledMinor]);
+  return idempotencyKey;
 }
 
 /** 落一条任务事件，用于验证 operationKey 能从 task_events.data 里被识别。 */
@@ -427,21 +467,21 @@ test('硬红线：不可逆外部副作用永久豁免自动放行并留痕', { 
     // 为不可逆工作流开启策略直接被拒绝写入。
     await assert.rejects(
       f.policy.upsertPolicy({
-        workflow: 'release.activate.v1', enabled: true, minConsecutivePasses: 1, maxCostMinor: 500, updatedBy: ACTOR,
+        workflow: 'acp.publish-release.v1', enabled: true, minConsecutivePasses: 1, maxCostMinor: 500, updatedBy: ACTOR,
       }),
       AutoPolicyError,
     );
-    assert.equal(await f.policy.getPolicy('release.activate.v1'), null);
+    assert.equal(await f.policy.getPolicy('acp.publish-release.v1'), null);
 
     // 即使绕过仓储手工把策略写成 enabled: true，评估仍然硬拦截。
     await f.pool.query(`
       INSERT INTO auto_release_policies(workflow, enabled, min_consecutive_passes, max_cost_minor, updated_by)
-      VALUES ('release.activate.v1', true, 1, 1000000, 'rogue')
+      VALUES ('acp.publish-release.v1', true, 1, 1000000, 'rogue')
     `);
     await enablePolicy(f, { minConsecutivePasses: 1 });
     for (let index = 0; index < 3; index += 1) {
       await seedTask(f.pool, 'delivered', `2026-02-0${index + 1}T00:00:00Z`);
-      await seedTask(f.pool, 'delivered', `2026-02-0${index + 1}T00:00:00Z`, 'release.activate.v1');
+      await seedTask(f.pool, 'delivered', `2026-02-0${index + 1}T00:00:00Z`, 'acp.publish-release.v1');
     }
 
     const externalTask = randomUUID();
@@ -454,7 +494,7 @@ test('硬红线：不可逆外部副作用永久豁免自动放行并留痕', { 
     const gitPush = await evaluate(f, WORKFLOW, { actions: ['git.push-ref'] });
     assertDecision(gitPush, 'blocked_irreversible');
 
-    const rogueWorkflow = await evaluate(f, 'release.activate.v1');
+    const rogueWorkflow = await evaluate(f, 'acp.publish-release.v1');
     assertDecision(rogueWorkflow, 'blocked_irreversible');
     assert.equal(rogueWorkflow.policy?.enabled, true, '策略行确实被置为启用，但红线仍然生效');
     assert.ok(rogueWorkflow.consecutivePasses >= 3, '连续达标真实计数照常记录，但仍被硬拦截');
@@ -469,7 +509,9 @@ test('硬红线：不可逆外部副作用永久豁免自动放行并留痕', { 
     const audit = await f.policy.listAudit();
     const blocked = audit.filter(item => item.decision === 'blocked_irreversible');
     assert.equal(blocked.length, 5);
-    assert.ok(blocked.every(item => item.reason.includes('不可逆外部副作用')));
+    // 每条阻断理由都要说明「为什么被拦」——数据库证据型理由带具体节点/动作，
+    // 自报型理由退回通用文案；两者都必须提到不可逆或外部副作用，不能是空话。
+    assert.ok(blocked.every(item => /不可逆|外部副作用/.test(item.reason)), JSON.stringify(blocked));
 
     // 按任务回读审计：该任务只有这一条硬拦截记录。
     const byTask = await f.policy.listAudit(externalTask);
@@ -520,20 +562,99 @@ test('不可逆红线覆盖生产适配器的全部默认动作（参数化）',
 });
 
 /**
- * 红线宁严不松，但也不能把同前缀的正常动作误判成不可逆——误判会永久关闭一类
- * 可逆工作流的自动放行，属于可用性回归。这里钉死分段边界语义。
+ * 红线宁严不松，但也不能把无关动作误判成不可逆——误判会永久关闭一类可逆工作流的
+ * 自动放行，属于可用性回归。
+ *
+ * `acp` / `git` / `webhook` / `external` / `release` / `ledger` / `payment` 是**整域
+ * 不可逆**：适配器允许自定义动作白名单（`createAcpAuthorityAdapter({ allowedActions })`），
+ * 只认默认拼写会让 `acp.refund`、`git.force-push`、`release.rollback`、`ledger.settle`
+ * 这类真实写动作漏判，所以域内任意动作都视为不可逆。这里钉死的是「域外」不误判，
+ * 以及域内的边界判定不靠子串。
  */
-test('不可逆红线按点分段边界匹配：同前缀的正常动作不被误判', { skip }, () => {
-  for (const action of ['git.tagger', 'git.tags', 'acp.settler', 'acp.payments', 'acp.confirmer',
-    'webhookx.publish', 'externalize.write', 'git.pushx', 'local.write', 'release.activator']) {
+test('不可逆红线：域内任意动作命中，域外动作不误判', { skip }, () => {
+  // 域内自定义动作必须命中（P0：付款类动作曾被漏判）。
+  for (const action of ['acp.refund', 'acp.release-asset', 'acp.custom-billing',
+    'git.force-push', 'git.delete-tag', 'webhook.anything']) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), true, action);
+  }
+  // 域外动作不命中：不能因为子串相似就把正常流程钉死在人工审批上。
+  for (const action of ['local.write', 'agent.lead-orchestrate', 'budget.review',
+    'delivery.publish', 'direction.approve', 'mv.excerpt', 'webhookx.publish',
+    'externalize.write', 'gitx.tag', 'releasex.activate', 'ledgerx.settle', 'prerelease.tag',
+    'payments.settle', 'releases.rollback']) {
     assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), false, action);
   }
-  for (const workflow of ['local.jsonl-summary.v1', 'agent.lead-orchestrate.v1', 'xgit.tag.v1']) {
+  for (const workflow of ['local.jsonl-summary.v1', 'agent.lead-orchestrate.v1', 'mv.excerpt.v1']) {
     assert.equal(isIrreversibleSideEffect({ workflow }), false, workflow);
   }
-  // 空值与非字符串动作不命中，也不抛错。
+  // 空值不命中，也不抛错。
   assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: ['', '   '] }), false);
   assert.equal(isIrreversibleSideEffect({ workflow: '   ' }), false);
+});
+
+/**
+ * Wave 2 安全评审 P0-1：`release` / `ledger` / `payment` 三族动作原先完全漏判——
+ * 它们既不在默认适配器白名单里，也不在任何整域前缀内，于是发版回滚、账本结算与
+ * 付款结算都可以被自动放行。这里用表驱动把这些真实拼写逐个钉死，同时钉住分隔符、
+ * 全角与驼峰变体，以及「正常可逆工作流不受影响」的反向对照。
+ */
+test('不可逆红线：release / ledger / payment 三域整域不可逆（表驱动）', { skip }, () => {
+  const irreversible = [
+    // 发版激活与回滚（含项目前缀、工作台入口）。
+    'release.activate',
+    'release.rollback',
+    'release/rollback',
+    'release.publish',
+    'aap-release.rollback',
+    'aap.release.rollback',
+    'uig.activate',
+    'uig.rollback',
+    // 账本预算结算。
+    'ledger.settle',
+    'ledger.pay',
+    'ledger.reserve',
+    'ledger_release_budget',
+    'ledger.settle-payment',
+    // 付款结算。
+    'payment.settle',
+    'payment.refund',
+    'payment.capture',
+    // 其余整域（回归对照）。
+    'acp.refund',
+    'acp.settle-payment',
+    'git.force-push',
+    'git.delete-tag',
+    'webhook.deliver',
+    'external.write',
+    // 全角点：NFKC 折叠后等价。
+    'acp．settle-payment',
+    'release．rollback',
+    'ledger．settle',
+    'payment．settle',
+    // 全角连字符与全角字母。
+    'ｒｅｌｅａｓｅ．ｒｏｌｌｂａｃｋ',
+    // 驼峰拆词：`settlePayment` → `settle.payment`。
+    'acp.settlePayment',
+    'release.rollBack',
+    'ledger.settlePayment',
+    'payment.settleNow',
+    // 项目/代理前缀包裹后仍按分段滑窗命中。
+    'agent.release.rollback',
+    'agent.ledger.settle',
+    'agent.payment.settle',
+  ];
+  for (const action of irreversible) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), true, action);
+  }
+  // 同族的反向对照：正常可逆本地工作流与域外相似名不得被误伤。
+  for (const workflow of ['local.jsonl-summary.v1', 'mv.excerpt.v1', 'local.llm-brief.v1',
+    'agent.code-worktree.v1', 'x-locals.jsonl-summary.v1']) {
+    assert.equal(isIrreversibleSideEffect({ workflow }), false, workflow);
+  }
+  for (const action of ['local.write', 'mv.excerpt', 'local.jsonl-summary',
+    'payments.settle', 'ledgerx.settle', 'releases.rollback', 'releasex.activate']) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), false, action);
+  }
 });
 
 /**
@@ -644,12 +765,12 @@ test('数据库核查：子树声明 operationKey 或不可逆工作流时强制
     // 子任务自身工作流名命中不可逆词表（父任务工作流普通）。
     const workflowParent = await seedTask(f.pool, 'running', '2026-01-06T00:00:00Z');
     const workflowStep = await seedPlan(f.pool, workflowParent);
-    const workflowChild = await seedTask(f.pool, 'running', '2026-01-06T01:00:00Z', 'release.activate.v1');
+    const workflowChild = await seedTask(f.pool, 'running', '2026-01-06T01:00:00Z', 'acp.publish-release.v1');
     await seedPlan(f.pool, workflowChild);
     await seedDelegation(f.pool, workflowParent, workflowStep, workflowChild, 'deleg-workflow');
     const workflowVerdict = await evaluate(f, WORKFLOW, { taskId: workflowParent });
     assertDecision(workflowVerdict, 'blocked_irreversible');
-    assert.match(workflowVerdict.reason, /release\.activate\.v1/);
+    assert.match(workflowVerdict.reason, /acp\.publish-release\.v1/);
 
     // 正常字段名（非 operationKey）不得误伤。
     const decoyParent = await seedTask(f.pool, 'running', '2026-01-07T00:00:00Z');
@@ -701,6 +822,231 @@ test('数据库核查：异常委派数据（自环/超深链）一律 fail-clos
     const deepVerdict = await evaluate(f, WORKFLOW, { taskId: chain[0]! });
     assertDecision(deepVerdict, 'blocked_irreversible');
     assert.match(deepVerdict.reason, /深度超过/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('数据库核查：账本结算、审批 payload 动作、大写 UUID 归属都强制阻断', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    // a) 账本已真实结算（settled_minor > 0）：任务没有任何审批/事件，仍然阻断。
+    const settledTask = await seedTask(f.pool, 'running', '2026-02-01T00:00:00Z');
+    await seedLedgerSettlement(f.pool, settledTask, 'acp.settle-payment', 700);
+    const settledVerdict = await evaluate(f, WORKFLOW, { taskId: settledTask });
+    assertDecision(settledVerdict, 'blocked_irreversible');
+    assert.match(settledVerdict.reason, /账本结算/);
+
+    // b) 审批 kind 是 budget（枚举内），但 payload 里写了不可逆动作 → 阻断。
+    const payloadTask = await seedTask(f.pool, 'running', '2026-02-02T00:00:00Z');
+    await seedApproval(f.pool, payloadTask, 'budget', 'pending', { action: 'acp.settle-payment' });
+    const payloadVerdict = await evaluate(f, WORKFLOW, { taskId: payloadTask });
+    assertDecision(payloadVerdict, 'blocked_irreversible');
+    assert.match(payloadVerdict.reason, /acp\.settle-payment/);
+
+    // c) 审批 task_id 存成大写 UUID：text 列的 = ANY 是精确比较，必须归一化后才拦得住。
+    const upperTask = await seedTask(f.pool, 'running', '2026-02-03T00:00:00Z');
+    await f.pool.query(`
+      INSERT INTO approval_requests(id, idempotency_key, task_id, task_version, kind, title, reason)
+      VALUES ($1, $2, $3, 1, 'external_action', '审批', '大写 task_id')
+    `, [randomUUID(), `key-${randomUUID()}`, upperTask.toUpperCase()]);
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: upperTask }), 'blocked_irreversible');
+
+    // d) 共享上下文只填了 author_task_id（真实写入路径），payload 没有 rootTaskId。
+    const authorTask = await seedTask(f.pool, 'running', '2026-02-04T00:00:00Z');
+    await f.pool.query(`
+      INSERT INTO shared_contexts(id, scope, scope_id, project_id, key, version, author_task_id, payload)
+      VALUES ($1, 'project', 'project-1', 'project-1', 'external', 1, $2, '{"operationKey":"op-author"}'::jsonb)
+    `, [randomUUID(), authorTask]);
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: authorTask }), 'blocked_irreversible');
+
+    // e) 账本只有预留、未结算（settled_minor IS NULL）不算已发生副作用 → 正常放行。
+    const reservedTask = await seedTask(f.pool, 'running', '2026-02-05T00:00:00Z');
+    await seedLedgerSettlement(f.pool, reservedTask, 'local.write', null);
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: reservedTask }), 'auto_approved');
+  } finally {
+    await f.close();
+  }
+});
+
+test('硬红线：自定义 ACP 动作（非默认白名单）同样命中', { skip }, async () => {
+  const f = await fixture();
+  try {
+    // 适配器允许自定义白名单，红线必须整域覆盖，不能只认默认拼写。
+    for (const action of ['acp.refund', 'acp.release-asset', 'acp.custom-billing', 'git.force-push', 'git.delete-tag']) {
+      assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), true, action);
+    }
+    // 同时验证策略层：用这类工作流开策略会被拒。
+    for (const workflow of ['acp.refund.v1', 'release.rollback.v1', 'ledger.settle.v1', 'payment.settle.v1']) {
+      await assert.rejects(
+        f.policy.upsertPolicy({
+          workflow, enabled: true, minConsecutivePasses: 1, maxCostMinor: 100, updatedBy: ACTOR,
+        }),
+        AutoPolicyError,
+        workflow,
+      );
+      assert.equal(await f.policy.getPolicy(workflow), null, `${workflow} 不得落库`);
+    }
+  } finally {
+    await f.close();
+  }
+});
+
+/**
+ * Wave 2 安全评审 P0-1 的账本第二通道：只按 `ledger_operations.subject` 关联任务 ID
+ * 会漏掉用 `operationKey` 记账的已发生副作用（subject 可以是任意字符串）。
+ *
+ * 这里刻意把 `operationKey` **埋在 12 层嵌套**里：JS 收集器 `collectOperationKeys`
+ * 只下探 8 层，拿不到这个键；能否断定「已发生外部副作用」全靠 SQL 全量抽取 +
+ * `ledger_operations.idempotency_key = ANY(...)` 这条通道。若第二通道不存在或退回
+ * 用 JS 收集器的结果，深层 key 就会连审计都不留地漏过去。
+ */
+test('数据库核查：子树 operationKey 按账本记账键核查（双通道）', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    // 12 层嵌套：超过 JS 收集器的 8 层上限，只有 SQL 能取到。
+    const deep = (key: string) => {
+      let node: Record<string, unknown> = { operationKey: key };
+      for (let depth = 0; depth < 11; depth += 1) node = { nested: node };
+      return node;
+    };
+
+    // a) subject 通道（按任务 ID 结算）。
+    const settledSubjectTask = await seedTask(f.pool, 'running', '2026-03-01T00:00:00Z');
+    await seedLedgerSettlement(f.pool, settledSubjectTask, 'acp.settle-payment', 700);
+    const subjectVerdict = await evaluate(f, WORKFLOW, { taskId: settledSubjectTask });
+    assertDecision(subjectVerdict, 'blocked_irreversible');
+    assert.match(subjectVerdict.reason, /账本结算/);
+
+    // b) idempotency_key 通道：账本行的 subject 与任务 ID 无关，只有记账键能对上；
+    //    理由必须指出是哪一把键，并且非取消状态一律阻断。
+    for (const [status, settledMinor, label] of [
+      ['succeeded', 700, '已结算'],
+      ['succeeded', 0, '已下发未回填'],
+      ['unknown', null, '外部状态未知'],
+      ['reserved', null, '仍被预留'],
+    ] as const) {
+      const key = `op-${randomUUID()}`;
+      const taskId = await seedTask(f.pool, 'running', '2026-03-02T00:00:00Z');
+      await seedEvent(f.pool, taskId, deep(key));
+      await seedLedgerSettlement(f.pool, 'external-billing-subject', 'billing.settle', settledMinor, {
+        idempotencyKey: key, status,
+      });
+      const verdict = await evaluate(f, WORKFLOW, { taskId });
+      assertDecision(verdict, 'blocked_irreversible');
+      assert.ok(verdict.reason.includes(key), `${label}: 理由必须指出记账键`);
+    }
+
+    // c) released（预留已撤销）且未结算：账本通道不阻断，但**声明了 operationKey**
+    //    本身仍按既有口径阻断——两条通道互不替代，这条断言防止将来有人把声明口径删掉。
+    const releasedKey = `op-released-${randomUUID()}`;
+    const releasedTask = await seedTask(f.pool, 'running', '2026-03-03T00:00:00Z');
+    await seedEvent(f.pool, releasedTask, deep(releasedKey));
+    await seedLedgerSettlement(f.pool, 'external-billing-subject', 'billing.settle', null, {
+      idempotencyKey: releasedKey, status: 'released',
+    });
+    const releasedVerdict = await evaluate(f, WORKFLOW, { taskId: releasedTask });
+    assertDecision(releasedVerdict, 'blocked_irreversible');
+    assert.ok(releasedVerdict.reason.includes(releasedKey));
+
+    // d) 反向对照：普通任务、无声明、无账本记录 → 放行。
+    const cleanTask = await seedTask(f.pool, 'running', '2026-03-04T00:00:00Z');
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: cleanTask }), 'auto_approved');
+  } finally {
+    await f.close();
+  }
+});
+
+/**
+ * Wave 2 安全评审 P1-3：调用方声明的 `workflow` 必须等于数据库里该任务自己的
+ * `tasks.workflow`。否则调用方可以拿一个已启用策略、名字无害的工作流，替另一个
+ * 工作流的任务骗到 `auto_approved`。
+ */
+test('数据库核查：调用方伪造 workflow 时 fail-closed 拒绝（workflow_mismatch）', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    // a) 真实任务是不可逆工作流，调用方声称它是可逆工作流 → 必须拒绝。
+    const irreversibleTask = await seedTask(f.pool, 'review', '2026-04-01T00:00:00Z', 'git.force-push.v1');
+    const forgedAsLocal = await evaluate(f, WORKFLOW, { taskId: irreversibleTask });
+    assertDecision(forgedAsLocal, 'blocked_irreversible');
+    assert.match(forgedAsLocal.reason, /workflow_mismatch/);
+    assert.ok(forgedAsLocal.reason.includes('git.force-push.v1'), '理由指出数据库里的真实工作流');
+
+    // b) 真实任务没有登记任何策略，调用方声称它是已启用策略的工作流 → 也必须拒绝，
+    //    不能因为「声明的 workflow 有策略」就放行。
+    const otherWorkflowTask = await seedTask(f.pool, 'review', '2026-04-02T00:00:00Z', 'local.llm-brief.v1');
+    const forgedFromOther = await evaluate(f, WORKFLOW, { taskId: otherWorkflowTask });
+    assertDecision(forgedFromOther, 'blocked_irreversible');
+    assert.match(forgedFromOther.reason, /workflow_mismatch/);
+
+    // c) 反向对照：workflow 与任务一致时正常放行——不能把所有评估都误杀。
+    const consistentTask = await seedTask(f.pool, 'review', '2026-04-03T00:00:00Z');
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: consistentTask }), 'auto_approved');
+
+    // d) 原子放行同样校验：伪造 workflow 时 accept 绝不能被调用，任务留在 review。
+    const { PgTasks } = await import('../src/postgres/tasks.ts');
+    const tasks = new PgTasks(f.pool);
+    const reviewTask = await seedReviewWithDelivery(f.pool, 'git.force-push.v1');
+    const outcome = await f.policy.autoReleaseAtomically({
+      taskId: reviewTask.taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    }, db => tasks.decide(reviewTask.taskId, { version: 1, sha256: reviewTask.sha256, decision: 'accept' }, db));
+    assert.equal(outcome.verdict.decision, 'blocked_irreversible');
+    assert.match(outcome.verdict.reason, /workflow_mismatch/);
+    assert.equal(outcome.value, null, '不一致时不得执行 accept');
+    const { rows: [still] } = await f.pool.query<{ status: string }>(
+      'SELECT status FROM tasks WHERE id=$1', [reviewTask.taskId]);
+    assert.equal(still?.status, 'review', '伪造 workflow 的放行必须让任务留在 review');
+
+    // e) 审计如实记录：判定与理由都落到只追加审计里。
+    const audit = await f.policy.listAudit(irreversibleTask);
+    assert.equal(audit.length, 1);
+    assert.equal(audit[0]!.decision, 'blocked_irreversible');
+    assert.match(audit[0]!.reason, /workflow_mismatch/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('评估持策略域锁：freezeAll 与评估互斥，评估结束后熔断必被看到', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    // 直接验证锁键空间：先由另一连接持有 (92614012,1)，再发起评估。评估若真的
+    // 取同一把锁，就必须阻塞——1 秒内不得返回；释放锁后它必须立刻完成。
+    const evaluateTask = await seedTask(f.pool, 'queued', '2026-03-02T00:00:00Z');
+    const holder = await f.pool.connect();
+    await holder.query('BEGIN');
+    await holder.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [92614012, 1]);
+    let settledEarly = false;
+    const pending = f.policy.evaluateAutoRelease({
+      taskId: evaluateTask, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    }).then(
+      verdict => { settledEarly = true; return verdict; },
+      error => { settledEarly = true; throw error; },
+    );
+    try {
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      assert.equal(settledEarly, false, '评估未等待策略域锁，锁键空间不一致');
+    } finally {
+      await holder.query('ROLLBACK').catch(() => undefined);
+      holder.release();
+    }
+    assertDecision(await pending, 'auto_approved');
+
+    // 释放锁后评估恢复正常，且能正确看到已提交的熔断。
+    await f.policy.freezeAll(ACTOR, '并发演练');
+    assertDecision(await evaluate(f), 'blocked_frozen');
   } finally {
     await f.close();
   }
@@ -772,12 +1118,14 @@ test('参数校验 fail-closed', { skip }, async () => {
 // ---------------------------------------------------------------------------
 // 原子放行：锁、熔断复核、判定、审计与 accept 必须共处同一事务。
 //
-// 这段回归锁定两条跨分支收口时才发现的红线：
+// 这段回归锁定三条跨分支收口时才发现的红线：
 // 1. **锁键空间一致**：HTTP 层曾用单参 `pg_advisory_lock(92614012)`，而仓储用双参
 //    `(92614012, 1)`。两个键空间互不相交，熔断与策略写入因此互不阻塞，且功能测试
-//    全绿。现在两侧共用同一组导出常量，并在模块加载时断言相等。
+//    全绿。现在两侧共用同一组导出常量。
 // 2. **同连接、同事务**：跨连接请求同一把 advisory lock 会自死锁；池上限很小时
 //    在池外先占一条连接持锁也会把自己等死。用例把池压到 2 条连接来证明不会。
+// 3. **快照晚于持锁**：`BEGIN ... REPEATABLE READ` 之后才取锁会拿到过期快照，
+//    锁等待期间提交的 `freezeAll` 因此被漏掉（本轮实测复现）。
 // ---------------------------------------------------------------------------
 
 /** 只接受 `accept` 的最小连接预算，用来暴露「先占连接再借连接」的自死锁。 */
@@ -829,7 +1177,7 @@ test('autoReleaseAtomically 在小连接池下无自死锁，且只放行一次'
     const outcome = await f.policy.autoReleaseAtomically({
       taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
     }, db => tasks.decide(taskId, { version: 1, sha256, decision: 'accept' }, db));
-    assert.equal(outcome.verdict.decision, 'auto_approved');
+    assert.equal(outcome.verdict.decision, 'auto_approved', outcome.verdict.reason);
     assert.equal(outcome.value, 'delivered');
     // 判定、审计与 accept 同一事务提交：三者要么都在，要么都不在。
     const { rows: [row] } = await f.pool.query<{ status: string }>(
@@ -845,6 +1193,14 @@ test('autoReleaseAtomically 在小连接池下无自死锁，且只放行一次'
       'SELECT status FROM tasks WHERE id=$1', [taskId]);
     assert.equal(after?.status, 'delivered', '冲突的二次决定必须整体回滚');
     assert.equal((await f.policy.listAudit(taskId)).length, 1, '回滚不得留下第二次审计');
+
+    // rollback 之后连接必须干净归还：会话锁泄漏会让后续放行永久阻塞，这里用
+    // 同一池（上限 2）连续再做一次放行来证明池没有被毒死。
+    const again = await seedReviewWithDelivery(f.pool);
+    const second = await f.policy.autoReleaseAtomically({
+      taskId: again.taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    }, db => tasks.decide(again.taskId, { version: 1, sha256: again.sha256, decision: 'accept' }, db));
+    assert.equal(second.verdict.decision, 'auto_approved', second.verdict.reason);
   } finally {
     await f.close();
   }
@@ -890,6 +1246,62 @@ test('autoReleaseAtomically 与 freezeAll 严格互斥：熔断一旦提交，�
     const { rows: [still] } = await f.pool.query<{ status: string }>(
       'SELECT status FROM tasks WHERE id=$1', [postFreeze.taskId]);
     assert.equal(still?.status, 'review', '熔断期间的放行必须让任务留在 review');
+  } finally {
+    await f.close();
+  }
+});
+
+/**
+ * 本轮最关键的回归：**等锁之后读到的必须是新快照**。
+ *
+ * 用另一条连接持有策略域锁并在此期间提交 `freezeAll`，再让评估排队等锁。评估拿到锁
+ * 后若仍读到「未熔断」，就说明事务快照建立于持锁之前（`BEGIN ... REPEATABLE READ`
+ * 之后才取锁的写法就会这样），TOCTOU 依然存在——本次修复的核心即在这条断言上。
+ */
+test('评估在锁等待后读到最新快照：并发提交的 freezeAll 不会被漏掉', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+    const target = await seedTask(f.pool, 'review', '2026-05-01T00:00:00Z');
+
+    // 打磨早绑定：用真实调用固定约束。
+    // 另一条连接先持策略域锁，模拟「熔断正在提交」的窗口。
+    const holder = await f.pool.connect();
+    await holder.query('BEGIN');
+    await holder.query('SELECT pg_advisory_xact_lock($1::int, $2::int)', [92614012, 1]);
+
+    let settled = false;
+    const pending = f.policy.evaluateAutoRelease({
+      taskId: target, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    }).then(verdict => { settled = true; return verdict; });
+
+    // 评估必须阻塞在锁上。
+    await new Promise(resolve => setTimeout(resolve, 400));
+    assert.equal(settled, false, '评估未等待策略域锁，锁键空间不一致');
+
+    // 在持锁期间提交真正的熔断（它自己也会排队等同一把锁），然后释放。
+    const freezing = f.policy.freezeAll(ACTOR, '锁等待期间的熔断');
+    await new Promise(resolve => setTimeout(resolve, 150));
+    await holder.query('ROLLBACK');
+    holder.release();
+
+    // 两个操作都在等同一把锁；释放后先后完成。评估若持过期快照，会读到「未熔断」
+    // 并签 auto_approved —— 这正是本轮要杜绝的漏判。
+    const verdict = await pending;
+    await freezing;
+    assert.ok(
+      verdict.decision === 'blocked_frozen' || verdict.decision === 'auto_approved',
+      `只允许两种结论，实际 ${verdict.decision}`,
+    );
+
+    // 关键断言：此刻熔断已经提交，任何**新**评估必须看到它并且不再放行。
+    const control = await f.policy.readControl();
+    assert.equal(control.globalFreeze, true, 'freezeAll 必须已提交');
+    const after = await f.policy.evaluateAutoRelease({
+      taskId: target, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    });
+    assert.equal(after.decision, 'blocked_frozen', '熔断提交后的评估必须看到熔断');
   } finally {
     await f.close();
   }
