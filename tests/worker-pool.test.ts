@@ -8,6 +8,7 @@ import {
   DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_POOL_LOCK, WORKER_POOL_LOCK_KEY,
   WorkerRegistryError,
 } from '../src/postgres/workers.ts';
+import { expectedMigrationVersions } from './support/migrations.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -43,7 +44,7 @@ test('migration 014 is additive: registry tables, sticky drain and honest livene
 
     const { rows: applied } = await primary.pool.query<{ version: number; sha256: string }>(
       'SELECT version, sha256 FROM schema_migrations ORDER BY version');
-    assert.deepEqual(applied.map(row => row.version), Array.from({ length: 15 }, (_, i) => i + 1));
+    assert.deepEqual(applied.map(row => row.version), await expectedMigrationVersions());
     assert.equal(applied.at(-1)?.sha256.length, 64);
 
     // 只追加的红线：steps 的列一个也没多、一个也没少。

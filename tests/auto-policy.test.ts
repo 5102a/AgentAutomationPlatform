@@ -11,6 +11,7 @@ import {
   isIrreversibleSideEffect,
   type AutoReleaseVerdict,
 } from '../src/postgres/auto-policy.ts';
+import { expectedMigrationVersions } from './support/migrations.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -215,7 +216,7 @@ async function enablePolicy(
   });
 }
 
-test('迁移 001..015 完整应用且重复执行幂等', { skip }, async () => {
+test('迁移 001..最新 完整应用且重复执行幂等', { skip }, async () => {
   const f = await fixture();
   try {
     await migrate(f.pool);
@@ -225,7 +226,8 @@ test('迁移 001..015 完整应用且重复执行幂等', { skip }, async () => 
     const { rows } = await f.pool.query<{ version: number; sha256: string }>(
       'SELECT version, sha256 FROM schema_migrations ORDER BY version');
     assert.deepEqual(rows, first.rows);
-    assert.deepEqual(rows.map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    // 版本序列取自 migrations/ 目录本身：迁移只追加，后续新增 017/018 无需改本断言。
+    assert.deepEqual(rows.map(row => row.version), await expectedMigrationVersions());
     for (const row of rows) assert.match(row.sha256, /^[0-9a-f]{64}$/);
 
     for (const table of ['auto_release_policies', 'auto_release_control', 'auto_release_audit']) {

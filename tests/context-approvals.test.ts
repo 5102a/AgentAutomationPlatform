@@ -14,6 +14,7 @@ import {
   ApprovalMissing,
   PgApprovals,
 } from '../src/postgres/approvals.ts';
+import { expectedMigrationVersions } from './support/migrations.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -52,7 +53,7 @@ async function fixture(): Promise<Fixture> {
   };
 }
 
-test('全部十五份迁移已登记且 010_shared_context_and_approvals.sql 幂等应用', { skip }, async () => {
+test('全部迁移已登记且 010_shared_context_and_approvals.sql 幂等应用', { skip }, async () => {
   const f = await fixture();
   const pool = f.connect();
   try {
@@ -62,7 +63,8 @@ test('全部十五份迁移已登记且 010_shared_context_and_approvals.sql 幂
     const { rows } = await pool.query<{ version: number; sha256: string }>(
       'SELECT version, sha256 FROM schema_migrations ORDER BY version',
     );
-    assert.deepEqual(rows.map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]);
+    // 版本序列取自 migrations/ 目录本身：迁移只追加，后续新增 017/018 无需改本断言。
+    assert.deepEqual(rows.map(row => row.version), await expectedMigrationVersions());
     const latest = rows.at(-1);
     assert.ok(latest);
     assert.match(latest.sha256, /^[0-9a-f]{64}$/);

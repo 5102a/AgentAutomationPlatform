@@ -3,6 +3,7 @@ import type { Improvement } from '@aap/sdk';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import { goalBody } from '../contracts.ts';
+import { DEFAULT_PRODUCTION_PORT } from '../orchestration/track-preview.ts';
 import type { Pool } from 'pg';
 import { continuousStages, continuousTopics, isContinuousStage, type ContinuousStage } from './plan.ts';
 import type { TraceReference } from './review.ts';
@@ -24,10 +25,14 @@ export async function loadImprovementGoal(file: string) {
 
 // 预览选题的证据来自线上服务的真实响应头，因此需要探活端口。
 //
-// Wave 1C（P2-4）：默认仍取 `AAP_PORT` 再回退 8786（生产端口），但允许调用方
-// 显式传入端口。回归与隔离试跑只能碰自己的 dev 端口，一旦把探活写死在 8786，
-// 测试要么打到真实线上服务（读生产状态、污染证据），要么只能整体跳过。端口
-// 只在函数参数缺省时读环境变量，调用方给了值就绝不回退。
+// Wave 1C（P2-4）：默认取 `AAP_PORT`，再回退生产端口；端口缺省值的唯一权威是
+// `track-preview.ts` 的 `DEFAULT_PRODUCTION_PORT`（`main.ts` 与预览引擎的避让判定
+// 都读它）。这里不另写一个 8786 字面量：两处各写一份时改端口只会改一半，预览反而
+// 会跳到真实生产端口上去起服务。
+//
+// 允许调用方显式传入端口：回归与隔离试跑只能碰自己的 dev 端口，一旦把探活写死在
+// 生产端口，测试要么打到真实线上服务（读生产状态、污染证据），要么只能整体跳过。
+// 端口只在函数参数缺省时读环境变量，调用方给了值就绝不回退。
 export function previewProbePort(explicit?: number): number {
   if (explicit !== undefined) {
     if (!Number.isInteger(explicit) || explicit < 1 || explicit > 65535) {
@@ -36,10 +41,12 @@ export function previewProbePort(explicit?: number): number {
     return explicit;
   }
   const raw = process.env.AAP_PORT;
-  if (raw === undefined || raw.trim() === '') return 8786;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_PRODUCTION_PORT;
   const parsed = Number(raw);
   // 环境变量写坏时 fail-closed 到默认生产端口，而不是拼出一个非法 URL。
-  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535 ? parsed : 8786;
+  return Number.isInteger(parsed) && parsed >= 1 && parsed <= 65535
+    ? parsed
+    : DEFAULT_PRODUCTION_PORT;
 }
 
 export async function selectImprovementTrace(

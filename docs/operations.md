@@ -275,7 +275,7 @@ pythonw.exe scripts/windows.pyw harness-check
 
 `test` 与 [package.json 的 test 清单](../package.json)一致（共 48 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试，v12 新增的编码与评审批次、自动放行策略、Trace 钻取、业务子轨、自举闭环、API/SDK 与并发恢复压测，v13 新增的 worker 池、多进程故障转移压测、迁移安全、领域插件、优化器策略与 M4 API/SDK，以及 v14 新增的 Windows 并发、开发版本与预览、集成工作流、M5 API/SDK 与并发自举端到端）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
 
-`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 15 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
+`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 16 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
 ## 发布与回滚
 
@@ -300,6 +300,7 @@ pythonw.exe scripts/windows.pyw release status
 [发行脚本](../scripts/aap-release.mjs)当前产出 v2 清单：在 v1 的受控根（`dist`、`migrations`、`packages`）之外，追加 `harness/` 与 `.agents/skills/` 两个可变 Harness 层，并逐文件登记 SHA-256。v13（M4）在这个 v2 清单上**追加单文件启动器与 `plugins` 可变根**，清单版本仍是 2。
 
 - 两个可变层只在源检出中实际存在且非空时才进入发行，并在 `entry.harness` / `entry.skills` 中声明；缺省即表示该层未随本次发行打包。`plugins/` 同型处理（`entry.plugins`），目录存在且非空才纳入。
+- **共享运行根只约束后端运行时依赖**：`verify` / `rollback` 曾对整份 `pnpm-lock.yaml` 逐字节比对，M6 为 `apps/uig` 新增纯前端构建依赖后，v12–v14 全部历史主发行一次性失去校验与回滚能力。现在改为只比**后端运行时**：根 `package.json` 的 `dependencies` 与锁文件根 importer（`importers: .:`）的 `specifier` / `version`，再按 `snapshots` 展开**传递闭包**（例如 `@fastify/static` 的 `@fastify/send` 被锁刷新换代，即使根 importer 一字未改，共享根实际安装的运行时树也与发行时不同）。纯前端 importer、根 `devDependencies` 与前端侧传递边不再参与——它们只影响构建期产物，而 `dist/uig/` 的每个文件已被逐字节固定，运行期零引用。解析不出时按「直接依赖 → 传递闭包 → 整份锁逐字节」的顺序 fail-closed，绝不因解析失败而放行；报错会逐条点名漂移的依赖及其版本，回归见[发行测试](../tests/release.test.ts)。
 - `scripts/windows.pyw` 按**单文件**登记（`entry.launcher`），不把 `scripts/` 整个根纳入发行：其余脚本是打包工具与验收判据，进入发行目录既无运行需要，也会把 TCB 面扩大到发行包里。发行根若出现 `scripts/` 目录，目录内只允许这一个文件。
 
 - v10 在 v2 清单中追加独立 `uig` 产物元数据（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`），由 `computeUigMetadata` 基于 `dist/uig/` 下全部排序文件与 SHA-256 确定性汇总；`verify` 时若 `dist/uig/` 任意资源被篡改、缺失、多出或与 `uig.fileCount` / `uig.bundleSha256` 不符即拒绝激活；历史 v1 与不含 `uig` 字段的早期 v2 发行（如 v6–v9）跳过该项校验，保持完全向下兼容与可回滚（回归见[发行测试](../tests/release.test.ts)）。

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cp, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -409,8 +409,17 @@ test('guardrail rejects a non-zero-downtime migration added to the tree', async 
     assert.equal(baseline.code, 0, baseline.output);
     // 零停机静态门禁已并入 harness-check：新增一份删表迁移必须让整条护栏失败，
     // 而不是只能靠单独运行 `node scripts/check-migration-safety.mjs` 才被发现。
-    // 序号取「现有迁移份数 + 1」而不是写死：M5 的 `015` 落地后写死 015 会与真迁移撞号。
-    const migrationName = '016_drop_worker_heartbeats.sql';
+    // 序号与锚点都从 migrations/ 目录现算而不是写死：迁移只追加，后续落地 017/018
+    // 不会与真迁移撞号，断言里的「N 份」也不会过期。
+    const existing = (await readdir(join(folder, 'migrations')))
+      .filter(name => name.endsWith('.sql'))
+      .sort();
+    assert.ok(existing.length > 0, 'migrations 目录为空');
+    const lastMigration = existing.at(-1)!;
+    const lastVersion = Number(/^(\d+)_/.exec(lastMigration)?.[1]);
+    assert.ok(Number.isInteger(lastVersion), `最后一份迁移缺少序号：${lastMigration}`);
+    const nextVersion = lastVersion + 1;
+    const migrationName = `${String(nextVersion).padStart(3, '0')}_drop_worker_heartbeats.sql`;
     const migration = join(folder, 'migrations', migrationName);
     await writeFile(migration, 'DROP TABLE worker_heartbeats;\n', 'utf8');
     const result = await runHarness(folder);
@@ -422,7 +431,7 @@ test('guardrail rejects a non-zero-downtime migration added to the tree', async 
     // 同时补登记到 migrate.ts：迁移登记一致性是另一道独立判据，必须一起满足。
     const migrateFile = join(folder, 'src', 'postgres', 'migrate.ts');
     const migrateSource = await readFile(migrateFile, 'utf8');
-    const registerAnchor = "'015_feature_tracks_and_integration.sql'";
+    const registerAnchor = `'${lastMigration}'`;
     assert.ok(migrateSource.includes(registerAnchor), migrateSource);
     await writeFile(migrateFile,
       migrateSource.replace(registerAnchor,
@@ -431,7 +440,7 @@ test('guardrail rejects a non-zero-downtime migration added to the tree', async 
     const safe = await runHarness(folder);
     assert.equal(safe.code, 0, safe.output);
     assert.match(safe.output, /零停机静态门禁通过/);
-    assert.match(safe.output, /迁移 16 份/);
+    assert.match(safe.output, new RegExp(`迁移 ${existing.length + 1} 份`));
   } finally {
     await dispose(base);
   }

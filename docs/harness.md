@@ -57,7 +57,7 @@
 - Skills 契约：每个 `.agents/skills/*/SKILL.md` 必须有合法 YAML frontmatter，`name` 等于目录名，`description` 至少 10 个字符。
 - 依赖红线：`packages/core/package.json` 不得声明 `dependencies`；`packages/core/src/**/*.ts` 的静态导入只允许 `node:` 或包内相对路径。`apps/uig/src/**/*.{ts,tsx}` 不得导入服务端 `src/` 源码、`pg` 或 `fastify`。
 - 可变层作用域：`harness/general/` 不得出现 AAP 专属路径前缀（`checkGeneralHarnessScope`）；`harness/business/` 不得出现平台实现路径 `src/`、`packages/`、`apps/uig/`、`.agents/skills/`（`checkBusinessHarnessScope`），两层都跳过 `.gitkeep`，摘要汇总各自的文件数。
-- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **15 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies` / `014_worker_registry_and_fairness` / `015_feature_tracks_and_integration`；摘要或登记任一侧不一致都非 0 退出。
+- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **16 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies` / `014_worker_registry_and_fairness` / `015_feature_tracks_and_integration` / `016_dev_tracks_sort_indexes`；摘要或登记任一侧不一致都非 0 退出。
 - **零停机迁移静态门禁已接入**：`check-harness.mjs` 在迁移一致性之后直接 `import` [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) 的 `checkMigrationsDirectory`，逐条按 `migrations/<file>:<line>:<col> [code] message` 登记违规；也就是说 `harness-check` 与 `pnpm run migration-check`（同一脚本的独立 CLI）是**同一套判据**，没有任何一边能单独放宽。
 - **`plugins/` 已入 TCB**：`TCB_IMMUTABLE_PATHS` 含目录前缀 `'plugins/'`，因此 `isTcbProtected('plugins/<id>/run.mjs') === true`，RSI 候选与 `agent.code-worktree.v1` 都不得改写插件清单或入口。注册中心自己加载插件时不走 `isTcbProtected` 的整条前缀判定，而用导出函数 `pluginEntryTcbProtected(repoRelativeEntry, pluginDirName)`：只放行「本插件自身目录内、且不占用 `src` / `scripts` 等仓库顶层保留命名空间」的入口，越界一律 `plugin_entry_tcb_protected`（详见[M4 详细设计 4.7](m4-plan.md#47-plugins-入-tcb-与注册中心的唯一跨分支耦合)）。
 - **M5 TCB 路径**：`TCB_IMMUTABLE_PATHS` 在 v14 追加 `src/orchestration/integration.ts`（唯一写 `main` 的入口）、`src/orchestration/track-preview.ts`（预览三重隔离）与 `src/postgres/dev-tracks.ts`（轨道与批次状态机 + 准入守卫）。三者一旦可被 RSI 自改，等于解除集成门禁与隔离边界。`apps/uig/` 与 `packages/sdk/` **不在**新增清单里：前者已是可变层，后者是程序接入面、不在信任边界上。
@@ -142,9 +142,10 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 ### 不可自改 TCB 清单
 
-[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。v12（M3）再补入 `src/postgres/auto-policy.ts` 与 `src/orchestration/code-workflow.ts`——这两者承载放行红线与编码/评审门禁，一旦可被 RSI 自改，红线即可被自我解除。`TCB_IMMUTABLE_PATHS` 也已收录 `scripts/check-docs.mjs` 与 `scripts/check-harness.mjs`：它们是验收判据本身，任何候选只要改得动这两份脚本，就能把自己改成「永远通过」。`src/rsi/business-track.ts` **不在**清单内：它只做作用域内资产与门禁复接，本身仍属可变层范围。
+[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。v12（M3）再补入 `src/postgres/auto-policy.ts` 与 `src/orchestration/code-workflow.ts`——这两者承载放行红线与编码/评审门禁，一旦可被 RSI 自改，红线即可被自我解除。`TCB_IMMUTABLE_PATHS` 也已收录 `scripts/check-docs.mjs` 与 `scripts/check-harness.mjs`：它们是验收判据本身，任何候选只要改得动这两份脚本，就能把自己改成「永远通过」。`src/rsi/business-track.ts` 自 Wave 1C 起**已进入**清单（它决定业务子轨的准入与门禁复接，可被自改即等于放宽业务侧判据）；同批入清单的还有 `src/rsi/plan.ts`、`roadmap.ts`、`continuous.ts`、`t3-session.ts`、`herdr-batch.ts`、`src/postgres/tasks.ts` 与 `src/server/http.ts`。
 
-- `isTcbProtected` 对非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）一律按受保护处理，宁可多拦不可漏拦；Windows 与 mac 按小写比较。
+- `isTcbProtected` 对非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）一律按受保护处理，宁可多拦不可漏拦；Windows 与 mac 按小写比较。路径先做 **NFKC 归一化**，并显式拒绝可折叠成 `/` 或 `\` 的兼容字符（全角 `／` `＼`）与视觉同形斜杠变体（分数斜杠 `⁄`、数学斜杠 `∕`、big solidus `⧸`、box drawing `╱`）：真实仓库路径只会用 ASCII 分隔符，这类字符一律按非法形态处理。
+- **全景优化 Wave 1C 补充的 8 份「定义与裁决面」**：`src/rsi/plan.ts`、`src/rsi/business-track.ts`、`src/rsi/roadmap.ts`、`src/rsi/continuous.ts`、`src/rsi/t3-session.ts`、`src/rsi/herdr-batch.ts`、`src/postgres/tasks.ts`、`src/server/http.ts`。它们决定派发什么、按什么题面与判据派发、统计门禁如何裁决、连续选题如何落库、T3 会话是否可续用——任一份被候选改写，都能让「选题定义、门禁阈值、会话准入」退化成候选自己起草的规则书。同批把 `assertMutableChangeSet` 真正接进 `verifyCandidate` 的 scoped 分支（此前只是单测里的死函数），使 TCB 判定在真实派单主链路上生效。
 - v6+ 新一代自主实验与进化通道默认要求候选变更集完全落在可变层，触碰 TCB 即拒绝。历史已登记的 `13/14/15` scoped 阶段通过显式的兼容开关保持向后兼容，默认值始终是最严格的一侧。
 
 ### TCB Local LLM Proxy
@@ -338,7 +339,8 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 ### 自动放行只用一个 advisory lock 键
 
-- **键空间**：自动放行策略表独占双参键 `(92614012, 1)`（[auto-policy.ts](../src/postgres/auto-policy.ts) 的 `AUTO_POLICY_LOCK = 92614012` / `AUTO_POLICY_LOCK_KEY = 1`）。单参 `bigint` 锁与双参 `(int, int)` 锁**属于不同键空间**，混用不会报错，只会让熔断与策略写入互不阻塞——功能测试全绿，红线却已失效。既有分配：`92614001` 迁移、`92614009` 共享上下文、`92614010` 审批、`92614011` 共享资源锁。
+- **键空间**：自动放行策略表独占双参键 `(92614012, 1)`（[auto-policy.ts](../src/postgres/auto-policy.ts) 的 `AUTO_POLICY_LOCK = 92614012` / `AUTO_POLICY_LOCK_KEY = 1`）。单参 `bigint` 锁与双参 `(int, int)` 锁**属于不同键空间**，混用不会报错，只会让熔断与策略写入互不阻塞——功能测试全绿，红线却已失效。完整分配：`92614001` 迁移、`92614002` RSI 主进程、`92614003` 委派、`92614004` 图编辑、`92614005..92614008` 账本、`92614009` 共享上下文、`92614010` 审批、`92614011` 共享资源锁、`92614012` 自动放行策略、`92614013` Worker 池、`92614014` 开发轨道、`92614015` 独立评测尝试。
+- **`92614015` 归属 RSI review（Wave 1C 修键）**：[review.ts](../src/rsi/review.ts) 原先写的是 `92614009`，与 `src/postgres/context.ts` 的 `CONTEXT_VERSION_LOCK` 共用同一键域。两者都是 `(键, hashtext(文本))` 双参锁，实际撞到同一对几乎不可能，但「别名」意味着一次重构就能让两个不相干的子系统互相阻塞，而从锁等待日志上完全看不出来。Wave 1C 迁到本模块独占的 `92614015` 并导出 `RSI_REVIEW_ADVISORY_LOCK`，[rsi-hardening 测试](../tests/rsi-hardening.test.ts)对全部键两两不重叠做静态断言。
 - **一致性断言**：[http.ts](../src/server/http.ts) 保留同名常量，并在模块加载时与仓储导出的常量逐值比较，任一侧写岔立即抛错。`POST /api/v1/tasks/:id/auto-release` 不再自行持锁。
 - **同连接、同事务**：`PgAutoPolicy.autoReleaseAtomically` 在**一条** `PoolClient` 上完成「`pg_advisory_xact_lock(92614012, 1)` → 评估 → 审计 → accept → `COMMIT`」。跨连接请求同一把 advisory lock 会自死锁；在池外先占一条连接持会话锁再借第二条连接，会在小连接池下把自己等死。为此 `PgTasks.decide` 增加了可选的 `outer: PoolClient` 形参，传入时复用外部连接与已开启事务、自身不 BEGIN / COMMIT。锁内的熔断复核保证：熔断一旦提交，随后到达的判定必为 `blocked_frozen` 且不会执行 accept。
 - 回归见 [自动放行策略测试](../tests/auto-policy.test.ts)（含连接池上限 2 的无自死锁用例、并发熔断互斥用例，以及「HTTP 与仓储共用同一组 advisory lock 键常量」用例）。
@@ -406,7 +408,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **48 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`）。
+- `package.json` 的 `test` 清单当前为 **51 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。
 
 ## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
 
@@ -451,7 +453,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```text
 node scripts/check-migration-safety.mjs        # 零停机迁移静态门禁（独立 CLI）
 node scripts/check-docs.mjs                    # 文档入口与库内链接
-node scripts/check-harness.mjs                 # 含 15 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
+node scripts/check-harness.mjs                 # 含 16 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
 node --test --test-isolation=none tests/worker-pool.test.ts
 node --test --test-isolation=none tests/multiprocess-worker-stress.test.ts
 node --test --test-isolation=none tests/migration-safety.test.ts
@@ -488,9 +490,9 @@ node --test --test-isolation=none tests/m4-api-sdk.test.ts
 ### 复用与验证速查
 
 ```text
-node scripts/check-migration-safety.mjs        # 15 份迁移零违规
+node scripts/check-migration-safety.mjs        # 16 份迁移零违规
 node scripts/check-docs.mjs                    # 文档入口与库内链接
-node scripts/check-harness.mjs                 # 含 15 份迁移登记、零停机迁移静态门禁
+node scripts/check-harness.mjs                 # 含 16 份迁移登记、零停机迁移静态门禁
 node --test --test-isolation=none tests/dev-tracks-preview.test.ts
 node --test --test-isolation=none tests/integration-workflow.test.ts
 node --test --test-isolation=none tests/m5-api-sdk.test.ts

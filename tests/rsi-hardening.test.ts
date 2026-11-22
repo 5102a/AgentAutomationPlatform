@@ -20,6 +20,7 @@ import {
 } from '../src/rsi/plan.ts';
 import { isTcbProtected, TCB_IMMUTABLE_PATHS } from '../src/rsi/policy.ts';
 import { previewProbePort } from '../src/rsi/continuous.ts';
+import { DEFAULT_PRODUCTION_PORT } from '../src/orchestration/track-preview.ts';
 import { probeT3Continuity } from '../src/rsi/t3-session.ts';
 import { RSI_REVIEW_ADVISORY_LOCK } from '../src/rsi/review.ts';
 import { AUTO_POLICY_LOCK } from '../src/postgres/auto-policy.ts';
@@ -334,8 +335,9 @@ test('RSI 评审锁键与既有锁键空间不冲突', async () => {
 
 /* -------------------------------------------------------- P2-4 探活端口 */
 
-test('预览探活端口可显式指定，缺省回退 AAP_PORT 再回退 8786', () => {
-  assert.equal(previewProbePort(), 8786);
+test('预览探活端口可显式指定，缺省回退 AAP_PORT 再回退生产端口常量', () => {
+  // 缺省值必须与 `DEFAULT_PRODUCTION_PORT` 一致，而不是各写一份字面量。
+  assert.equal(previewProbePort(), DEFAULT_PRODUCTION_PORT);
   assert.equal(previewProbePort(9123), 9123);
   for (const bad of [0, -1, 65536, 1.5, Number.NaN]) {
     assert.throws(() => previewProbePort(bad), RangeError, `端口 ${String(bad)} 必须拒绝`);
@@ -345,7 +347,7 @@ test('预览探活端口可显式指定，缺省回退 AAP_PORT 再回退 8786',
     process.env.AAP_PORT = '9988';
     assert.equal(previewProbePort(), 9988);
     process.env.AAP_PORT = 'not-a-port';
-    assert.equal(previewProbePort(), 8786, '非法环境变量 fail-closed 到默认端口');
+    assert.equal(previewProbePort(), DEFAULT_PRODUCTION_PORT, '非法环境变量 fail-closed 到默认端口');
     // 显式传参时绝不读环境变量。
     process.env.AAP_PORT = '9988';
     assert.equal(previewProbePort(9000), 9000);
