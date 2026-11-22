@@ -94,6 +94,124 @@ test('guardrail rejects a Skill whose frontmatter no longer names its directory'
   }
 });
 
+test('guardrail rejects dynamic import() and require() of forbidden modules in core', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    // 只扫静态 `from '...'` 会留下空洞：动态 import 与 require 在运行期同样拿到被禁依赖。
+    for (const [file, body] of [
+      ['dynamic-import.ts', "export const load = () => import('pg');\n"],
+      ['double-quoted.ts', 'export const load = () => import("fastify");\n'],
+      ['awaited.ts', "export async function load() {\n  return await import('pg');\n}\n"],
+      ['required.ts', 'export const client = require("pg");\n'],
+    ] as const) {
+      const path = join(folder, 'packages', 'core', 'src', file);
+      await writeFile(path, body, 'utf8');
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, `${file}: ${blocked.output}`);
+      assert.match(blocked.output, new RegExp(`packages/core/src/${file.replace('.', '\\.')}`), file);
+      assert.match(blocked.output, /只允许 node: 标准库或包内相对路径/, file);
+      await rm(path, { force: true });
+    }
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail rejects dynamic import() of pg or server src inside UIG', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    for (const [file, body, message] of [
+      ['dynamic-pg.ts', "export const load = async () => await import('pg');\n",
+        /UIG 不得直接使用数据库或 HTTP 服务端依赖/],
+      ['dynamic-fastify.ts', 'export const load = async () => await import("fastify");\n',
+        /UIG 不得直接使用数据库或 HTTP 服务端依赖/],
+      // 相对路径的动态导入必须按真实解析位置判断，否则 `await import('../../../src/...')`
+      // 就成了绕开「UIG 不得依赖服务端 src/ 源码」的后门。
+      ['dynamic-src.ts',
+        "export const load = async () => await import('../../../src/server/http.ts');\n",
+        /UIG 不得依赖服务端 src\/ 源码/],
+      ['required-src.ts', "export const load = () => require('../../../src/mv/source.ts');\n",
+        /UIG 不得依赖服务端 src\/ 源码/],
+    ] as const) {
+      const path = join(folder, 'apps', 'uig', 'src', file);
+      await writeFile(path, body, 'utf8');
+      const blocked = await runHarness(folder);
+      assert.notEqual(blocked.code, 0, `${file}: ${blocked.output}`);
+      assert.match(blocked.output, new RegExp(`apps/uig/src/${file.replaceAll('.', '\\.')}`), file);
+      assert.match(blocked.output, message, file);
+      await rm(path, { force: true });
+    }
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+  } finally {
+    await dispose(base);
+  }
+});
+
+test('guardrail ignores import-looking examples written inside comments', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    // 注释里讲「不要这样写」是合法的文档写法，不能被当成真实导入判违规；
+    // 同时同一文件里的真实导入仍要被拦下，证明剔除只作用在注释上。
+    await writeFile(join(folder, 'apps', 'uig', 'src', 'documented.ts'),
+      [
+        '// 反例（仅文档）：await import(\'pg\')',
+        '/**',
+        ' * 反例（仅文档 JSDoc 续行）：require(\'fastify\')',
+        ' * 反例（仅文档 JSDoc 续行）：import(\'../../../src/server/http.ts\')',
+        ' */',
+        'export const safe = 1;',
+        '',
+      ].join('\n'), 'utf8');
+    const documented = await runHarness(folder);
+    assert.equal(documented.code, 0, documented.output);
+
+    // 字符串里写着 import 也不是导入：裁定必须依赖状态机，不能只看出现关键词。
+    await writeFile(join(folder, 'apps', 'uig', 'src', 'documented.ts'),
+      [
+        "export const help = '禁止：await import(\\'pg\\')';",
+        'export const doc = "也不要 require(\\"fastify\\")";',
+        '',
+      ].join('\n'), 'utf8');
+    const strings = await runHarness(folder);
+    assert.equal(strings.code, 0, strings.output);
+
+    // 以 `*` 开头的续行在 JS 里是合法的乘法续行，不是注释：
+    // 那里藏一句动态导入必须照样命中，否则「行首是 *」就成了新的后门。
+    await writeFile(join(folder, 'apps', 'uig', 'src', 'documented.ts'),
+      [
+        'export const scale = 2',
+        "  * 0 + Number(import('pg').name.length);",
+        '',
+      ].join('\n'), 'utf8');
+    const continuation = await runHarness(folder);
+    assert.notEqual(continuation.code, 0, continuation.output);
+    assert.match(continuation.output, /apps\/uig\/src\/documented\.ts/);
+    assert.match(continuation.output, /UIG 不得直接使用数据库或 HTTP 服务端依赖/);
+
+    await writeFile(join(folder, 'apps', 'uig', 'src', 'documented.ts'),
+      [
+        '// 反例（仅文档）：await import(\'pg\')',
+        "export const load = async () => await import('pg');",
+        '',
+      ].join('\n'), 'utf8');
+    const blocked = await runHarness(folder);
+    assert.notEqual(blocked.code, 0, blocked.output);
+    assert.match(blocked.output, /apps\/uig\/src\/documented\.ts/);
+    assert.match(blocked.output, /UIG 不得直接使用数据库或 HTTP 服务端依赖/);
+  } finally {
+    await dispose(base);
+  }
+});
+
 test('guardrail rejects product-specific paths leaking into the general harness layer', async () => {
   const { base, root: folder } = await copyRepository();
   try {

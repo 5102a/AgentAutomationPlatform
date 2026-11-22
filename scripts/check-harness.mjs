@@ -175,16 +175,73 @@ function frontmatter(source) {
   return fields;
 }
 
-// 静态 import / export from 以及副作用导入；动态 import 不在静态红线范围内。
+// 静态 import / export from、副作用导入，以及动态 `import(...)` / `require(...)`。
+// 只扫静态写法会留一个空洞：`await import('pg')` 与 `require('fastify')` 绕开红线，
+// 在运行期照样拿到被禁依赖，所以三种写法必须一视同仁。
 // tempered 片段遇到下一条 import/export 或语句分隔符 `;` 即停止，避免把函数体等
 // 无关文本里的 from 误判为导入，同时仍能匹配跨行书写的一条导入。
+//
+// 注释里举例的 `// await import('pg')` 不是导入。剔除按字符状态机走一遍源码：
+// 字符串（'、"、`，含转义）内部原样保留，`//` 丢到行尾，`/* */` 整段丢弃但保留换行。
+// 只按行首关键字剔除是不够的——以 `*` 开头的续行在 JS 里是合法的乘法续行，
+// 那里藏一句 `import('pg')` 就会成为漏检；而保留字符串内部原样，才不会把
+// `"见 import('pg') 的说明"` 这类文案当成导入。
+// 已知盲区：正则字面量不单独解析，`/.../ ` 里的 `//` 可能被当成注释起点——
+// 那个方向只会漏掉后面那段文本，不会凭空造出假导入。
+function stripComments(source) {
+  let out = '';
+  let quote = null;
+  let index = 0;
+  while (index < source.length) {
+    const char = source[index];
+    if (quote) {
+      out += char;
+      if (char === '\\') {
+        out += source[index + 1] ?? '';
+        index += 2;
+        continue;
+      }
+      if (char === quote) quote = null;
+      index += 1;
+      continue;
+    }
+    if (char === '"' || char === "'" || char === '`') {
+      quote = char;
+      out += char;
+      index += 1;
+      continue;
+    }
+    if (char === '/' && source[index + 1] === '/') {
+      // 行注释：丢到行尾，保留换行本身，行号不漂移。
+      while (index < source.length && source[index] !== '\n') index += 1;
+      continue;
+    }
+    if (char === '/' && source[index + 1] === '*') {
+      index += 2;
+      while (index < source.length && !(source[index] === '*' && source[index + 1] === '/')) {
+        if (source[index] === '\n') out += '\n';
+        index += 1;
+      }
+      index += 2;
+      continue;
+    }
+    out += char;
+    index += 1;
+  }
+  return out;
+}
+
 function specifiers(source) {
   const found = new Set();
+  const body = stripComments(source);
   for (const pattern of [
     /\b(?:import|export)\b(?:(?!;|\b(?:import|export)\b)[^'"])*?\bfrom\s*(['"])([^'"\n]+)\1/g,
     /\bimport\s*(['"])([^'"\n]+)\1/g,
+    // 动态导入与 CommonJS require：`import('pg')`、`import("pg")`、`require('pg')`。
+    /\bimport\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g,
+    /\brequire\s*\(\s*(['"])([^'"\n]+)\1\s*\)/g,
   ]) {
-    for (const match of source.matchAll(pattern)) found.add(match[2]);
+    for (const match of body.matchAll(pattern)) found.add(match[2]);
   }
   return [...found];
 }
@@ -293,7 +350,7 @@ async function checkCore(root, report) {
     const shown = shownPath(root, file);
     for (const specifier of specifiers(await readFile(file, 'utf8'))) {
       if (RELATIVE_FROM_SOURCE.test(specifier)) continue;
-      report(`${shown} 静态导入 ${specifier}，core 只允许 node: 标准库或包内相对路径`);
+      report(`${shown} 导入 ${specifier}，core 只允许 node: 标准库或包内相对路径`);
     }
   }
   return files.length;

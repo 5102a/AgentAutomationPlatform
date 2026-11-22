@@ -154,18 +154,315 @@ async function normalizedLockText(path) {
   return raw === null ? null : raw.replace(/\r\n/g, '\n');
 }
 
-async function assertSharedRoot(root, releaseLock) {
-  if (typeof releaseLock !== 'string' || releaseLock.length === 0) {
+async function optionalText(path) {
+  return readFile(path, 'utf8').catch(error => {
+    if (error && error.code === 'ENOENT') return null;
+    throw error;
+  });
+}
+
+// 共享运行根只约束**后端运行时依赖**：根 `package.json` 的 `dependencies` 与锁文件
+// 根 importer（`importers:\n  .:` 下的 `dependencies:` 块）解析出的 specifier/version。
+// 纯前端依赖（`apps/uig` importer、根 `devDependencies`）只影响构建期产物：发行把
+// `dist/uig/` 的每个文件逐字节固定，后端运行期零引用。所以它们的增删升级不能让历史
+// 主发行失去 `verify` / `rollback` 能力，而任何一个后端运行时包新增、删除或版本变更
+// 仍然改变指纹并 fail-closed。
+//
+// 只用行式解析，不引入 YAML 依赖：pnpm 的锁是确定性输出，importer 层级固定为
+// `importers:`（0 空格）→ `  <importer>:`（2）→ `    dependencies:`（4）→
+// `      <name>:`（6）→ `        specifier|version:`（8）。
+// 任何一环缺失或结构不符都返回 null，由调用方回落到整份锁的逐字节比对。
+function yamlIndent(line) {
+  return line.length - line.trimStart().length;
+}
+
+function yamlScalar(value) {
+  const text = value.trim();
+  if (text.length >= 2 &&
+      ((text.startsWith("'") && text.endsWith("'")) ||
+       (text.startsWith('"') && text.endsWith('"')))) {
+    return text.slice(1, -1);
+  }
+  return text;
+}
+
+function parseRootImporterDependencies(lockText) {
+  if (typeof lockText !== 'string') return null;
+  const lines = lockText.replace(/\r\n/g, '\n').split('\n');
+  const start = lines.findIndex(line => /^importers:[ \t]*$/.test(line));
+  if (start < 0) return null;
+  const importers = [];
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    const indent = yamlIndent(line);
+    if (indent === 0) break;
+    if (indent === 2 && /:[ \t]*$/.test(line)) {
+      importers.push({ index, key: yamlScalar(line.trim().slice(0, -1)) });
+    }
+  }
+  const root = importers.find(item => item.key === '.');
+  if (!root) return null;
+  const next = importers.find(item => item.index > root.index);
+  const end = next ? next.index : lines.length;
+  let block = -1;
+  for (let index = root.index + 1; index < end; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    if (yamlIndent(line) === 4 && /^dependencies:[ \t]*$/.test(line.trim())) {
+      block = index;
+      break;
+    }
+  }
+  if (block < 0) return null;
+  const dependencies = new Map();
+  let current = null;
+  for (let index = block + 1; index < end; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    const indent = yamlIndent(line);
+    if (indent <= 4) break;
+    const text = line.trim();
+    if (indent === 6 && /:[ \t]*$/.test(text)) {
+      current = yamlScalar(text.slice(0, -1));
+      dependencies.set(current, { specifier: null, version: null });
+      continue;
+    }
+    if (indent === 8 && current !== null) {
+      const match = /^(specifier|version):[ \t]*(.*)$/.exec(text);
+      if (match) {
+        const entry = dependencies.get(current);
+        entry[match[1]] = match[2].length === 0 ? null : yamlScalar(match[2]);
+      }
+    }
+  }
+  return dependencies;
+}
+
+// 规范化指纹：把「运行时依赖 → {声明范围, 锁内 specifier, 解析版本}」按键名稳定排序后
+// 求 SHA-256，同时原样返回映射，供报错精确点名漂移的依赖。
+// 解锁不到根 importer 的 dependencies 块、package.json 非法或依赖值不是字符串时
+// 返回 null（调用方按 fail-closed 处理），绝不把解析失败当成「无漂移」。
+// 内部函数，不对外导出：`scripts/aap-release.d.mts` 是手工维护的公开面，
+// 只有 CLI 与测试真正需要的入口才写进那里。
+function computeRuntimeDepsFingerprint(packageText, lockfileText) {
+  if (typeof packageText !== 'string' || typeof lockfileText !== 'string') return null;
+  let manifest;
+  try {
+    manifest = JSON.parse(packageText);
+  } catch {
+    return null;
+  }
+  if (!manifest || typeof manifest !== 'object' || Array.isArray(manifest)) return null;
+  const declared = manifest.dependencies ?? {};
+  if (typeof declared !== 'object' || Array.isArray(declared)) return null;
+  const locked = parseRootImporterDependencies(lockfileText);
+  if (!locked) return null;
+  const names = [...new Set([...Object.keys(declared), ...locked.keys()])].sort();
+  const dependencies = {};
+  for (const name of names) {
+    const range = Object.hasOwn(declared, name) ? declared[name] : null;
+    if (range !== null && typeof range !== 'string') return null;
+    const entry = locked.get(name);
+    const specifier = entry && typeof entry.specifier === 'string' ? entry.specifier : null;
+    const version = entry && typeof entry.version === 'string' ? entry.version : null;
+    dependencies[name] = { range, specifier, version };
+  }
+  const payload = names.map(name => [
+    name, dependencies[name].range, dependencies[name].specifier, dependencies[name].version,
+  ]);
+  const sha256 = createHash('sha256').update(JSON.stringify(payload)).digest('hex');
+  return { sha256, dependencies };
+}
+
+// 报错要点名具体漂移的依赖，而不是只说「锁不一致」。
+function describeRuntimeDependencyDrift(expected, actual) {
+  const names = [...new Set([...Object.keys(expected), ...Object.keys(actual)])].sort();
+  const details = [];
+  for (const name of names) {
+    const releaseDep = expected[name];
+    const rootDep = actual[name];
+    if (!releaseDep) {
+      details.push(`${name}（共享根新增 ${rootDep.version ?? rootDep.range ?? '未知版本'}）`);
+      continue;
+    }
+    if (!rootDep) {
+      details.push(`${name}（共享根缺失，发行 ${releaseDep.version ?? releaseDep.range ?? '未知版本'}）`);
+      continue;
+    }
+    if (releaseDep.version === rootDep.version &&
+        releaseDep.specifier === rootDep.specifier &&
+        releaseDep.range === rootDep.range) continue;
+    details.push(`${name}（发行 ${releaseDep.version ?? releaseDep.range ?? '未知版本'}，`
+      + `共享根 ${rootDep.version ?? rootDep.range ?? '未知版本'}）`);
+  }
+  return details.length ? details.join('；') : '运行时依赖映射无法比对';
+}
+
+// 直接依赖相同还不够：`@fastify/static` 的 `@fastify/send: ^4` 这类传递依赖可以在根
+// importer 一个字节不变的情况下被锁文件刷新换版本，共享根实际安装的运行时树就和发行
+// 当时的锁不一样了。因此再把「运行时依赖的传递闭包」纳入比对：
+// 从根 importer 的 dependencies 出发，用 `version` 去 `snapshots` 里查同名条目，
+// 递归展开每个包的 `dependencies` 段，最后把「包@版本 → 其依赖映射」稳定排序求摘要。
+//
+// 双向解析失败时的降级严格有序，绝不因解析失败放行：
+//   1. 直接依赖指纹两侧可比 → 先比直接依赖（报错能点名到包）。
+//      闭包两侧可比 → 再比闭包（报错点到具体包@版本）。
+//      闭包只有一侧可比 → 拒绝：说明另一份锁缺 snapshots 段或已被截断，
+//      等于无法核对实际安装的运行时树。
+//   2. 直接依赖不可比 → 回落到整份 `pnpm-lock.yaml` 的逐字节比对。
+// 每一层都是「能算就必须一致」，只有两侧都算不出来才降级到更粗但更保守的判据。
+//
+// 这里刻意不因共享根 `package.json` 不可解析就一律拒绝：`node_modules` 的实际内容
+// 由锁决定而不是由 `package.json` 的声明段决定，所以「锁逐字节一致 + 清单不可解析」
+// 仍然证明安装树就是发行当时的那一份；只有锁也不一致才拒绝。
+function parseSnapshotDependencies(lockText) {
+  const lines = lockText.replace(/\r\n/g, '\n').split('\n');
+  const start = lines.findIndex(line => /^snapshots:[ \t]*$/.test(line));
+  if (start < 0) return null;
+  const snapshots = new Map();
+  let current = null;
+  let section = null;
+  for (let index = start + 1; index < lines.length; index += 1) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    const indent = yamlIndent(line);
+    if (indent === 0) break;
+    const text = line.trim();
+    // 快照条目头：`  'pg@8.23.1':` 或 `  'pg@8.23.1': {}`。
+    if (indent === 2) {
+      const match = /^(['"]?)(.+?)\1:[ \t]*(.*)$/.exec(text);
+      if (!match || (match[3] !== '' && !match[3].startsWith('{'))) {
+        current = null;
+        continue;
+      }
+      current = match[2];
+      snapshots.set(current, {});
+      section = null;
+      continue;
+    }
+    if (current === null) continue;
+    if (indent === 4 && /:[ \t]*$/.test(text)) {
+      section = yamlScalar(text.slice(0, -1));
+      continue;
+    }
+    // 只展开运行时依赖；optional / peer 段不参与，避免平台相关的可选依赖抖动。
+    if (indent === 6 && section === 'dependencies') {
+      const match = /^(['"]?)(.+?)\1:[ \t]*(.+)$/.exec(text);
+      if (match) snapshots.get(current)[match[2]] = yamlScalar(match[3]);
+    }
+  }
+  return snapshots;
+}
+
+// 返回 Map<"name@version", Map<depName, depVersion>>；任一环节解析不出即返回 null。
+function runtimeDependencyClosure(lockText, rootDependencies) {
+  const snapshots = parseSnapshotDependencies(lockText);
+  if (!snapshots) return null;
+  const closure = new Map();
+  const queue = [];
+  for (const name of Object.keys(rootDependencies).sort()) {
+    const entry = rootDependencies[name];
+    if (!entry || typeof entry.version !== 'string') return null;
+    // workspace 内部包用 `link:` 指向仓内目录，实体由发行自带固定副本校验，不进快照。
+    if (entry.version.startsWith('link:')) continue;
+    queue.push(`${name}@${entry.version}`);
+  }
+  const links = [];
+  while (queue.length) {
+    const key = queue.shift();
+    if (closure.has(key)) continue;
+    const snapshot = snapshots.get(key);
+    // 根 importer 声明的版本在 snapshots 里查不到：锁不完整，不能当作「无漂移」。
+    if (!snapshot) return null;
+    closure.set(key, snapshot);
+    for (const [name, version] of Object.entries(snapshot)) {
+      if (typeof version !== 'string' || version.startsWith('link:')) continue;
+      queue.push(`${name}@${version}`);
+    }
+  }
+  for (const [name, entry] of Object.entries(rootDependencies)) {
+    if (entry && typeof entry.version === 'string' && entry.version.startsWith('link:')) {
+      links.push([name, entry.version]);
+    }
+  }
+  return { closure, links };
+}
+
+function closureDigest(resolved) {
+  const facts = [...resolved.closure.entries()]
+    .map(([key, deps]) => [key, Object.entries(deps).sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))])
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  const links = resolved.links.slice().sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0));
+  return {
+    sha256: createHash('sha256').update(JSON.stringify([facts, links])).digest('hex'),
+    count: facts.length,
+  };
+}
+
+// 闭包比对失败时点名具体包@版本：多出来的、缺失的、以及依赖边变化的。
+function describeClosureDrift(expected, actual) {
+  const details = [];
+  for (const [key, deps] of expected.closure) {
+    if (!actual.closure.has(key)) {
+      details.push(`${key}（共享根缺失）`);
+      continue;
+    }
+    const other = actual.closure.get(key);
+    const names = [...new Set([...Object.keys(deps), ...Object.keys(other)])].sort();
+    const edges = names.filter(name => deps[name] !== other[name])
+      .map(name => `${name} ${deps[name] ?? '无'}→${other[name] ?? '无'}`);
+    if (edges.length) details.push(`${key}（依赖边变化：${edges.join('、')}）`);
+  }
+  for (const key of actual.closure.keys()) {
+    if (!expected.closure.has(key)) details.push(`${key}（共享根新增）`);
+  }
+  return details.length ? details.join('；') : '运行时依赖闭包不一致';
+}
+
+async function assertSharedRoot(root, { packageJson, lockfile } = {}) {
+  if (typeof lockfile !== 'string' || lockfile.length === 0) {
     throw new Error('发行依赖锁路径无效。');
+  }
+  if (typeof packageJson !== 'string' || packageJson.length === 0) {
+    throw new Error('发行包清单路径无效。');
   }
   const installed = join(root, 'node_modules');
   const info = await lstat(installed).catch(() => null);
   if (!info || !info.isDirectory() || info.isSymbolicLink()) {
     throw new Error('缺少共享运行根已安装依赖 node_modules。');
   }
-  const expected = await normalizedLockText(releaseLock);
-  const rootLock = await normalizedLockText(join(root, 'pnpm-lock.yaml')).catch(() => null);
-  if (expected === null || rootLock !== expected) {
+  const expected = await normalizedLockText(lockfile);
+  if (expected === null) throw new Error('发行依赖锁与清单不符。');
+  const rootLock = await normalizedLockText(join(root, 'pnpm-lock.yaml'));
+  const rootPackageText = await optionalText(join(root, 'package.json'));
+  const releasePackageText = await optionalText(packageJson);
+  // 优先比对后端运行时依赖指纹：前端构建依赖与根 devDependencies 的漂移不影响运行期，
+  // 不应让历史主发行失去校验与回滚能力。任一侧解析不出（缺文件、非 JSON、锁里没有根
+  // importer 的 dependencies 块）都回落到整份锁的逐字节比对，绝不因解析失败而放行。
+  const expectedFingerprint = computeRuntimeDepsFingerprint(releasePackageText, expected);
+  const actualFingerprint = computeRuntimeDepsFingerprint(rootPackageText, rootLock);
+  if (expectedFingerprint && actualFingerprint) {
+    if (expectedFingerprint.sha256 !== actualFingerprint.sha256) {
+      throw new Error('共享运行根的运行时依赖与发行不一致：'
+        + `${describeRuntimeDependencyDrift(expectedFingerprint.dependencies,
+          actualFingerprint.dependencies)}。`);
+    }
+    // 直接依赖一致后再比传递闭包：根 importer 不变也可能换掉实际安装的运行时树。
+    const expectedClosure = runtimeDependencyClosure(expected, expectedFingerprint.dependencies);
+    const actualClosure = runtimeDependencyClosure(rootLock, actualFingerprint.dependencies);
+    if (expectedClosure && actualClosure) {
+      if (closureDigest(expectedClosure).sha256 !== closureDigest(actualClosure).sha256) {
+        throw new Error('共享运行根的运行时依赖与发行不一致（传递依赖）：'
+          + `${describeClosureDrift(expectedClosure, actualClosure)}。`);
+      }
+    } else if (!expectedClosure || !actualClosure) {
+      // 只有一侧能展开闭包：另一份锁缺 snapshots 段或根依赖在快照里查不到。
+      // 无法证明实际安装树与发行一致，按 fail-closed 拒绝，而不是跳过这一层。
+      throw new Error('共享运行根的依赖快照无法核对（锁不完整）：'
+        + '运行时依赖的传递闭包至少有一侧无法解析。');
+    }
+  } else if (rootLock !== expected) {
     throw new Error('共享运行根的依赖锁与发行不一致。');
   }
   for (const pkg of ['core', 'sdk']) {
@@ -431,7 +728,10 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
     }
     const lock = files.find(file => file.path === 'pnpm-lock.yaml');
     if (!lock) throw new Error('发行需要同一依赖锁 pnpm-lock.yaml。');
-    await assertSharedRoot(root, join(staging, ...lock.path.split('/')));
+    await assertSharedRoot(root, {
+      packageJson: join(staging, 'package.json'),
+      lockfile: join(staging, ...lock.path.split('/')),
+    });
     const uig = computeUigMetadata(files);
     const manifest = {
       version: 2,
@@ -594,7 +894,10 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
       manifest.dependencyLock.sha256 !== lock.sha256) {
     throw new Error('发行依赖锁与清单不符。');
   }
-  await assertSharedRoot(root, join(folder, ...lock.path.split('/')));
+  await assertSharedRoot(root, {
+    packageJson: join(folder, 'package.json'),
+    lockfile: join(folder, ...lock.path.split('/')),
+  });
   return { manifest, folder, files: declared };
 }
 

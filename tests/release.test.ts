@@ -494,3 +494,322 @@ test('legacy v1 and early v2 releases without uig field remain verifiable and ro
     await dispose(root);
   }
 });
+
+// ---------------------------------------------------------------------------
+// 共享运行根只约束后端运行时依赖。
+// 背景：M6 给 `apps/uig` 加了三/React Flow/Tailwind 等纯前端构建依赖，根
+// `dependencies` 一个都没动，却让 v12–v14 三代主发行全部 `verify` 失败、无法回滚。
+// 前端依赖打包进 `dist/uig/` 静态文件并在发行里逐字节固定，后端运行期零引用，
+// 所以它们不应参与共享根断言；而后端运行时依赖的任何漂移仍必须 fail-closed。
+// ---------------------------------------------------------------------------
+
+const runtimePackageJson = `${JSON.stringify({
+  name: 'agent-automation-platform',
+  type: 'module',
+  dependencies: {
+    '@aap/core': 'workspace:*',
+    '@aap/sdk': 'workspace:*',
+    '@fastify/static': '10.1.12',
+    fastify: '5.12.8',
+    pg: '8.23.1',
+    typebox: '1.4.7',
+  },
+  devDependencies: { typescript: '6.0.3', vite: '8.3.8' },
+}, null, 2)}\n`;
+
+// 与 pnpm v9 锁的真实层级一致：importers 下 2 空格、dependencies 4 空格、
+// 包名 6 空格、specifier/version 8 空格。末尾的 snapshots 段让「运行时依赖的传递闭包」
+// 也能展开：根 importer 只固定直接依赖，实际安装树还要靠快照里的依赖边才能核对。
+const runtimeLock = [
+  "lockfileVersion: '9.0'",
+  '',
+  'importers:',
+  '',
+  '  .:',
+  '    dependencies:',
+  "      '@aap/core':",
+  '        specifier: workspace:*',
+  '        version: link:packages/core',
+  "      '@aap/sdk':",
+  '        specifier: workspace:*',
+  '        version: link:packages/sdk',
+  "      '@fastify/static':",
+  '        specifier: 10.1.12',
+  '        version: 10.1.12',
+  '      fastify:',
+  '        specifier: 5.12.8',
+  '        version: 5.12.8',
+  '      pg:',
+  '        specifier: 8.23.1',
+  '        version: 8.23.1',
+  '      typebox:',
+  '        specifier: 1.4.7',
+  '        version: 1.4.7',
+  '    devDependencies:',
+  "      typescript:",
+  '        specifier: 6.0.3',
+  '        version: 6.0.3',
+  '      vite:',
+  '        specifier: 8.3.8',
+  '        version: 8.3.8(@types/node@26.6.6)',
+  '',
+  '  apps/uig:',
+  '    dependencies:',
+  '      three:',
+  '        specifier: 0.187.0',
+  '        version: 0.187.0',
+  '',
+  'snapshots:',
+  '',
+  "  '@fastify/send@4.2.1': {}",
+  '',
+  "  '@fastify/static@10.1.12':",
+  '    dependencies:',
+  "      '@fastify/send': 4.2.1",
+  '',
+  '  fastify@5.12.8: {}',
+  '',
+  '  pg@8.23.1: {}',
+  '',
+  '  typebox@1.4.7: {}',
+  '',
+].join('\n');
+
+// 只有前端 importer 与根 devDependencies 变动：运行时依赖逐项相同。
+// 同时改掉前端侧的传递依赖快照（three 的依赖边），证明闭包比对也只看运行时那棵子树。
+const frontendOnlyLock = runtimeLock
+  .replace('        version: 8.3.8(@types/node@26.6.6)', '        version: 8.4.0(@types/node@26.6.6)')
+  .replace(
+    ['      three:', '        specifier: 0.187.0', '        version: 0.187.0', ''].join('\n'),
+    ['      three:', '        specifier: 0.188.0', '        version: 0.188.0', '',
+      '      "@xyflow/react":', '        specifier: 12.12.1', '        version: 12.12.1', ''].join('\n'),
+  )
+  .replace('  typebox@1.4.7: {}\n', [
+    '  typebox@1.4.7: {}',
+    '',
+    '  three@0.188.0:',
+    '    dependencies:',
+    '      "@monogrid/gainmap-js": 3.7.3(three@0.188.0)',
+    '      three-mesh-bvh: 0.9.2(three@0.188.0)',
+    '',
+  ].join('\n'));
+
+const frontendOnlyPackageJson = runtimePackageJson.replace(
+  '"vite": "8.3.8"', '"vite": "8.4.0"');
+
+// 派生出一份根 dependencies 变了版本的锁与清单，用于验证后端漂移仍被拒绝。
+function bumpRuntimeDependency(name: string, from: string, to: string) {
+  const marker = `      ${name}:\n        specifier: ${from}\n        version: ${from}`;
+  const replaced = `      ${name}:\n        specifier: ${to}\n        version: ${to}`;
+  assert.ok(runtimeLock.includes(marker), `夹具应包含 ${name}@${from}`);
+  return {
+    lock: runtimeLock.replace(marker, replaced),
+    packageJson: runtimePackageJson.replace(`"${name}": "${from}"`, `"${name}": "${to}"`),
+  };
+}
+
+// 把发行目录自带的 package.json / pnpm-lock.yaml 一并登记进清单，
+// 否则文件集合核对会先失败，测不到共享根断言。
+async function writeReleaseWithRuntimeLock(
+  root: string, shaValue: string, packageJson: string, lockfile: string,
+) {
+  const folder = join(releasesRoot(root), shaValue);
+  const contents: Record<string, string> = {
+    ...files, 'package.json': packageJson, 'pnpm-lock.yaml': lockfile,
+  };
+  const put = async (path: string, text: string) => {
+    await mkdir(dirname(path), { recursive: true });
+    await writeFile(path, text, 'utf8');
+  };
+  for (const [path, text] of Object.entries(contents)) {
+    await put(join(folder, ...path.split('/')), text);
+  }
+  for (const pkg of ['core', 'sdk']) {
+    for (const [path, text] of Object.entries(files)) {
+      if (!path.startsWith(`packages/${pkg}/`)) continue;
+      await put(join(folder, 'node_modules', '@aap', pkg,
+        ...path.slice(`packages/${pkg}/`.length).split('/')), text);
+    }
+  }
+  const manifest = {
+    version: 1,
+    sha: shaValue,
+    createdAt: new Date().toISOString(),
+    node: '>=26.13.1 <27',
+    entry: {
+      main: 'dist/server/main.js',
+      ui: 'dist/uig/index.html',
+      migrations: 'migrations',
+      core: 'packages/core/dist/index.js',
+      sdk: 'packages/sdk/dist/index.js',
+    },
+    dependencyLock: { path: 'pnpm-lock.yaml', sha256: digest(lockfile) },
+    files: Object.keys(contents).sort().map(path => ({
+      path,
+      sha256: digest(contents[path]),
+      bytes: Buffer.byteLength(contents[path]),
+    })),
+  };
+  await writeFile(join(folder, 'release.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+  return manifest;
+}
+
+// 共享运行根只换锁与清单，不动 node_modules：@aap 包仍在，漂移只发生在依赖声明上。
+async function writeSharedRoot(root: string, packageJson: string, lockfile: string) {
+  await writeFile(join(root, 'package.json'), packageJson, 'utf8');
+  await writeFile(join(root, 'pnpm-lock.yaml'), lockfile, 'utf8');
+}
+
+test('frontend-only or devDependency lock drift keeps a historical release verifiable and rollbackable', async () => {
+  const root = await fixture();
+  try {
+    // 发行打包时根锁 = runtimeLock；此后前端依赖升级（M6 的真实情形）。
+    await writeReleaseWithRuntimeLock(root, sha('9'), runtimePackageJson, runtimeLock);
+    await writeReleaseWithRuntimeLock(root, sha('a'),
+      frontendOnlyPackageJson, frontendOnlyLock);
+    await writeSharedRoot(root, runtimePackageJson, runtimeLock);
+    // 前置断言：两份锁全文确实不同，用例测的是指纹而不是「锁恰好一样」。
+    assert.notEqual(frontendOnlyLock, runtimeLock);
+    assert.notEqual(frontendOnlyPackageJson, runtimePackageJson);
+
+    // 共享根换成前端漂移后的锁：历史主发行仍须 verify 通过并可安全回滚。
+    // 锁全文已变（前端 importer + devDependencies + three 的传递边），
+    // 若判据仍是整份锁逐字节比对，这一步就会失败——这正是本用例要守住的行为。
+    await writeSharedRoot(root, frontendOnlyPackageJson, frontendOnlyLock);
+    const verified = await verifyRelease({ root, sha: sha('9') });
+    assert.equal(verified.manifest.sha, sha('9'));
+
+    // 先激活旧发行、再把指针切到新发行，`previousSha` 才会指向旧发行。
+    await activateRelease({ root, sha: sha('9') });
+    await activateRelease({ root, sha: sha('a') });
+    const rolled = await rollbackRelease({ root });
+    assert.equal(rolled.sha, sha('9'));
+    assert.equal((await readActive({ root }))?.sha, sha('9'));
+    const status = await releaseStatus({ root });
+    assert.deepEqual(status.releases.map(item => item.sha).sort(), [sha('9'), sha('a')].sort());
+    assert.ok(status.releases.every(item => item.verified));
+  } finally {
+    await dispose(root);
+  }
+});
+
+test('a runtime dependency version drift is rejected and names the offending package', async () => {
+  const root = await fixture();
+  try {
+    await writeReleaseWithRuntimeLock(root, sha('b'), runtimePackageJson, runtimeLock);
+    await writeSharedRoot(root, runtimePackageJson, runtimeLock);
+    // 基线：运行时依赖一致时通过。
+    assert.equal((await verifyRelease({ root, sha: sha('b') })).manifest.sha, sha('b'));
+
+    // 后端运行时依赖换版本（pg 8.23.1 → 8.24.0）：必须 fail-closed，并点名 pg 与两个版本。
+    const bumped = bumpRuntimeDependency('pg', '8.23.1', '8.24.0');
+    await writeSharedRoot(root, bumped.packageJson, bumped.lock);
+    await assert.rejects(verifyRelease({ root, sha: sha('b') }),
+      /运行时依赖与发行不一致.*pg.*8\.23\.1.*8\.24\.0/s);
+    await assert.rejects(activateRelease({ root, sha: sha('b') }), /运行时依赖与发行不一致/);
+    assert.equal(await readActive({ root }), null);
+
+    // 新增一个后端运行时依赖同样算漂移，错误信息点名新包。
+    const added = runtimeLock.replace('      typebox:\n        specifier: 1.4.7',
+      '      undici:\n        specifier: 7.16.0\n        version: 7.16.0\n      typebox:\n        specifier: 1.4.7');
+    const addedPackageJson = runtimePackageJson.replace('"typebox": "1.4.7"',
+      '"typebox": "1.4.7",\n    "undici": "7.16.0"');
+    await writeSharedRoot(root, addedPackageJson, added);
+    await assert.rejects(verifyRelease({ root, sha: sha('b') }),
+      /运行时依赖与发行不一致.*undici/s);
+
+    // 删除一个后端运行时依赖也拒绝：方向无关，映射不一致就 fail-closed。
+    // 清单经 JSON 解析再序列化，避免手工删行留下语法错误——那样指纹不可比，
+    // 会错误地落到逐字节比对分支，测不到「删除依赖被点名」这条判据。
+    const removed = runtimeLock.replace(
+      ['      typebox:', '        specifier: 1.4.7', '        version: 1.4.7', ''].join('\n'), '');
+    const removedBase = JSON.parse(runtimePackageJson);
+    delete removedBase.dependencies.typebox;
+    const removedPackageJson = `${JSON.stringify(removedBase, null, 2)}\n`;
+    await writeSharedRoot(root, removedPackageJson, removed);
+    await assert.rejects(verifyRelease({ root, sha: sha('b') }),
+      /运行时依赖与发行不一致.*typebox/s);
+
+    // 恢复一致的共享根后重新通过，证明失败来自漂移本身。
+    await writeSharedRoot(root, runtimePackageJson, runtimeLock);
+    assert.equal((await verifyRelease({ root, sha: sha('b') })).manifest.sha, sha('b'));
+  } finally {
+    await dispose(root);
+  }
+});
+
+test('a transitive runtime dependency drift is rejected even when the root importer is unchanged', async () => {
+  const root = await fixture();
+  try {
+    await writeReleaseWithRuntimeLock(root, sha('d'), runtimePackageJson, runtimeLock);
+    await writeSharedRoot(root, runtimePackageJson, runtimeLock);
+    assert.equal((await verifyRelease({ root, sha: sha('d') })).manifest.sha, sha('d'));
+
+    // 根 importer 一个字节不动，只把 `@fastify/static` 的传递依赖 `@fastify/send`
+    // 换成 5.0.0：共享根实际安装的运行时树已经和发行锁不同，必须拒绝。
+    const bumpedTransitive = runtimeLock
+      .replace("      '@fastify/send': 4.2.1", "      '@fastify/send': 5.0.0")
+      .replace("  '@fastify/send@4.2.1': {}", "  '@fastify/send@5.0.0': {}");
+    await writeSharedRoot(root, runtimePackageJson, bumpedTransitive);
+    // 错误必须来自闭包这一层：直接依赖段未变时不应退化成「直接依赖不一致」。
+    await assert.rejects(verifyRelease({ root, sha: sha('d') }),
+      /传递依赖.*@fastify\/send/s);
+
+    // 新增一条传递依赖边同样拒绝。
+    const extraEdge = runtimeLock.replace('  pg@8.23.1: {}', [
+      '  pg@8.23.1:',
+      '    dependencies:',
+      '      pg-pool: 3.14.0(pg@8.23.1)',
+      '',
+      '  pg-pool@3.14.0(pg@8.23.1):',
+      '    dependencies:',
+      '      pg: 8.23.1',
+    ].join('\n'));
+    await writeSharedRoot(root, runtimePackageJson, extraEdge);
+    await assert.rejects(verifyRelease({ root, sha: sha('d') }), /传递依赖.*pg/s);
+
+    // 恢复一致后重新通过。
+    await writeSharedRoot(root, runtimePackageJson, runtimeLock);
+    assert.equal((await verifyRelease({ root, sha: sha('d') })).manifest.sha, sha('d'));
+  } finally {
+    await dispose(root);
+  }
+});
+
+test('an unparseable lock or missing root importer falls back to byte comparison and fails closed', async () => {
+  const root = await fixture();
+  try {
+    await writeReleaseWithRuntimeLock(root, sha('c'), runtimePackageJson, runtimeLock);
+    await writeSharedRoot(root, runtimePackageJson, runtimeLock);
+    assert.equal((await verifyRelease({ root, sha: sha('c') })).manifest.sha, sha('c'));
+
+    // 共享根锁没有根 importer 的 dependencies 块，无法算出运行时指纹：
+    // 必须回落到整份锁的逐字节比对，而两份内容不同 → 拒绝（绝不因解析失败而放行）。
+    const withoutRootDeps = runtimeLock.replace(/^ {4}dependencies:$/m, '    peerDependencies:');
+    await writeSharedRoot(root, runtimePackageJson, withoutRootDeps);
+    await assert.rejects(verifyRelease({ root, sha: sha('c') }), /依赖锁与发行不一致/);
+
+    // 锁被截断/损坏：同样不能解析出可比的指纹，按 fail-closed 拒绝。
+    await writeSharedRoot(root, runtimePackageJson, 'not a lockfile\n');
+    await assert.rejects(verifyRelease({ root, sha: sha('c') }), /依赖锁与发行不一致/);
+
+    // 锁只剩根 importer 一段，缺 snapshots：直接依赖能算，但传递闭包展开不了。
+    // 无法证明实际安装的运行时树与发行一致，必须拒绝，而不是跳过闭包这一层。
+    const truncated = runtimeLock.slice(0, runtimeLock.indexOf('  apps/uig:'));
+    assert.ok(truncated.includes('      pg:\n'), '截断点应保留根 importer 的直接依赖');
+    assert.ok(!truncated.includes('snapshots:'), '截断后应缺少 snapshots 段');
+    await writeSharedRoot(root, runtimePackageJson, truncated);
+    await assert.rejects(verifyRelease({ root, sha: sha('c') }), /依赖快照无法核对（锁不完整）/);
+
+    // 共享根 package.json 不可解析、但锁与发行逐字节相同：实际安装树由锁决定，
+    // 锁相同就证明安装树是发行当时那一份，因此放行（不因清单损坏而误拒）。
+    await writeSharedRoot(root, '{ broken json', runtimeLock);
+    assert.equal((await verifyRelease({ root, sha: sha('c') })).manifest.sha, sha('c'));
+
+    // 恢复一致后重新通过。
+    await writeSharedRoot(root, runtimePackageJson, runtimeLock);
+    assert.equal((await verifyRelease({ root, sha: sha('c') })).manifest.sha, sha('c'));
+  } finally {
+    await dispose(root);
+  }
+});
