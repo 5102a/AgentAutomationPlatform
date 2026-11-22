@@ -669,7 +669,40 @@ node scripts/aap-release.mjs uig-pack / uig-verify / uig-status
 | D9 | 办公室 / 大组 / 小组的实体来源 | ✅ 由根任务与委派树派生 | 不新增服务端概念（§2.2、§2.3） |
 | D10 | 抽屉是否复用冻结钩子 | ✅ 不复用 | 只用全新 `data-persona-*`；画布点击只设 `inspectorTarget` 并跳转既有面板（§2.5） |
 
-## 十、与其它文档的关系
+## 十、实施状态（Phase 0–4 已全部落地，回填）
+
+五波次已全部实现并合流到 `main`。下表是逐阶段的实施状态与**实测**结论；数字来自本机 `pnpm build`（Node 26.13.1 / vite 8.3.8 / Rolldown）与 `tests/browser.e2e.ts` 真实浏览器运行，不是估算。
+
+| Phase | 状态 | 落地证据（源码入口） | 实测结论 |
+| --- | --- | --- | --- |
+| 0 后端两处只读遥测 | ✅ 已落地 | [observability.ts](../src/server/observability.ts) 的 `databasePool`、[http.ts](../src/server/http.ts) 的 `version.uig`、[types.ts](../packages/sdk/src/types.ts)、[observability.test.ts](../tests/observability.test.ts) | 两处均只增字段；`databasePool` 只报 api 进程池（`mode` / `max` 由装配侧注入，缺省为 `null`）；`uig` 未注入时严格为 `null`，不编造 |
+| 1 设计系统与壳层 | ✅ 已落地 | [tokens.css](../apps/uig/src/styles/tokens.css)、[components/ui/](../apps/uig/src/components/ui/button.tsx)、[side-rail.tsx](../apps/uig/src/components/shell/side-rail.tsx)、[top-bar.tsx](../apps/uig/src/components/shell/top-bar.tsx)、[command-palette.tsx](../apps/uig/src/components/shell/command-palette.tsx)、[nav.ts](../apps/uig/src/components/shell/nav.ts)、[query.ts](../apps/uig/src/lib/query.ts)、[store.ts](../apps/uig/src/lib/store.ts) | `tests/browser.e2e.ts` 零改动全绿；折叠态零请求；`.gate-skipped strong` 与 `.gate-failed strong` 的 computed color 逐字符相等（二者共用同一组 token） |
+| 2 拟人投影与业务页 | ✅ 已落地 | [projection.ts](../apps/uig/src/lib/projection.ts)（纯函数投影，`Availability` 四态）、[persona-drawer.tsx](../apps/uig/src/components/persona/persona-drawer.tsx)、[office-card.tsx](../apps/uig/src/components/persona/office-card.tsx)、[platform-telemetry.tsx](../apps/uig/src/components/persona/platform-telemetry.tsx)、[workers-view.tsx](../apps/uig/src/views/workers-view.tsx)、[plugins-view.tsx](../apps/uig/src/views/plugins-view.tsx)、[dev-tracks-view.tsx](../apps/uig/src/views/dev-tracks-view.tsx)、[inbox-view.tsx](../apps/uig/src/views/inbox-view.tsx)、[rsi-view.tsx](../apps/uig/src/views/rsi-view.tsx) | 抽屉 / 画布 / 拓扑共用同一份投影与同一个 `selectedEntity`；`/rsi.html` 静态页与原链接保留 |
+| 3 拓扑图（`@xyflow/react` v12） | ✅ 已落地 | [topology-view.tsx](../apps/uig/src/views/topology-view.tsx)（轻壳）→ [topology-screen.tsx](../apps/uig/src/components/canvas/topology/topology-screen.tsx)（引擎层，`lazy()`） | 引擎独立 chunk `topology-screen`，实测 **267.47KB raw / 85.02KB gz**；首屏不加载 |
+| 4 2.5D 体素办公工厂（Three.js / R3F） | ✅ 已落地（**独立 UIG 发版仍为人工单，本次未执行**） | [factory-view.tsx](../apps/uig/src/views/factory-view.tsx) → [factory-screen.tsx](../apps/uig/src/components/canvas/factory/factory-screen.tsx) → [factory-scene.tsx](../apps/uig/src/components/canvas/factory/factory-scene.tsx)；布局 [factory-layout.ts](../apps/uig/src/components/canvas/factory/factory-layout.ts)；探针 [factory-probe.ts](../apps/uig/src/components/canvas/factory/factory-probe.ts)；后处理 [factory-post.tsx](../apps/uig/src/components/canvas/factory/factory-post.tsx) | 壳 `factory-screen` **12.38KB**、3D 场景 `factory-scene` **989.30KB raw / 257.79KB gz**，均为独立懒加载 chunk；`off` / `low` / `high` 三档与上下文丢失降级到内嵌拓扑 |
+
+### 10.1 Rolldown `import()` 自动懒加载边界（Phase 3/4 实测结论）
+
+这是 M6 唯一一处**推翻原设计**的工程结论：原设计（§3.5 / 1.1 工单）要求用 `manualChunks` 显式分出 `engine-3d` 与 `engine-flow` 两个分组，实测证明这样做会**破坏**懒加载边界。
+
+| 写法 | 实测后果 | 结论 |
+| --- | --- | --- |
+| `manualChunks` 把 `@xyflow/react` + dagre 钉进 `'engine-flow'` | Rolldown 把「同时被首屏与懒加载 chunk 引用」的共享模块（React 运行时、`jsx-runtime`、`use-sync-external-store`）搬进该分组，首屏 `index.html` 直接 `modulepreload` 整块 `engine-flow`（242KB raw） | ❌ 弃用 |
+| 不拦截、落到兜底的 `'vendor'` | 引擎被塞进首屏 vendor，vendor 涨到 276KB raw | ❌ 弃用 |
+| 引擎包前缀命中后返回 `undefined`，**不指定分组** | Rolldown 按 `import()` 边界切出独立 chunk，首屏只剩五块（`rolldown-runtime` / `vendor` / `vendor-react` / `vendor-data` / `vendor-ui`） | ✅ 现行 |
+
+同样的结论对 3D 引擎成立：预分组曾经让首屏 `index-*.js` 静态 `import` 了整块 `engine-3d`（1.18MB raw / 318KB gz）。现在 [vite.config.ts](../apps/uig/vite.config.ts) 的 `ENGINE_3D_SCOPE` 与 `FLOW_ENGINE_SCOPE` 命中后都显式返回 `undefined`，注释里逐条记了这三组实测数字，防止以后有人「顺手加回分组」。
+
+### 10.2 本次收口的四项 P1 修复（跨家族盲审发现）
+
+| 缺陷 | 根因 | 修复 |
+| --- | --- | --- |
+| `CameraRig` 锁死用户拖拽 | `useFrame` 每帧无条件 `lerp`，用户拖完立刻被拽回插值终点 | 新增 `animatingRef`：只有 `focus` / `preset` 变化才打开插值，`OrbitControls.onStart`（按下拖拽或滚轮）立刻关闭，位姿进入 0.05 邻域后自动收手；插值系数改为帧率无关，掉帧不再慢动作 |
+| `HallFloor` 的 `CanvasTexture` 显存泄漏 | 贴图只创建不释放，React 卸载组件不会回收 GPU 纹理 | 补 `useEffect(() => () => texture.dispose(), [texture])`，`extent` 变化重建时同样释放上一张 |
+| 点击外围街区不聚焦镜头 | `selectDistrict` 直接 `setFocus(null)` 回全景，点哪都没反应 | 按 [factory-layout.ts](../apps/uig/src/components/canvas/factory/factory-layout.ts) 的 `DISTRICT_LAYOUT` 查真实世界坐标 `[x, 0, z]` 飞镜，查不到才回退 `null` |
+| 「2.5D 工厂」与「拓扑图」仍标「预告」 | `nav.ts` 里两项带 `soon: true`，且埋在末尾的「前瞻」组 | 摘掉 `soon`，独立成「可视化大盘」首组，描述改为落地能力（`切面体素拟人办公工厂（实时 2.5D 大盘）` / `平台设施拓扑与 Leader→大组→小组 DAG`） |
+
+## 十一、与其它文档的关系
 
 - 系统归属与边界以[现行架构](architecture.md)为准；本文件只描述前端的形态、波次与工单。
 - 工程验证命令与红线以[工程 Harness](harness.md)为准；本文件第七节只是把与本设计相关的项摘出来。
