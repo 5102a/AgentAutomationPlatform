@@ -1422,5 +1422,178 @@
       "assessment": "windows.pyw 的生产行为正确（.env 为权威口径）；缺陷仅在测试自身未隔离 .env，对 v14 候选与线上运行无影响",
       "action": "不随本次发版修改代码（工作区须保持干净且候选已验收）；登记为后续测试加固待修项"
     }
+  },
+  "m6FinalVerification": {
+    "milestone": "M6 / v15 切面体素办公工厂（UIG 重构）双通道不可变发布与线上健康复核",
+    "sha": "6feb70ac089166ff20d520d71940b797e3fcea02",
+    "previousSha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+    "releaseSha": "6feb70ac089166ff20d520d71940b797e3fcea02",
+    "uigBundleSha256": "384fa31670e0966d506877f3e2e4d041748dfa4c8f65c62a68aaf82e23924209",
+    "uigPreviousBundleSha256": "3637012a67ba5833e86da1c735b44787ff4a3d3e89a70240684cef8c697caa58",
+    "releaseManifestSha256": "680390bddcec465eea8e3b1a370acdad78e10c9b0aade951e7c66263d3b36774",
+    "sourceAnchored": true,
+    "provenance": "本会话（2026-11-23 北京时间）执行的双通道不可变发布与线上健康复核实测。主发行与 UIG 独立通道的 pack/verify/activate、停机启动序列、10 项线上 HTTP 探针、回滚指针核对与生产库参数均为本次发布后实测读数，未引用任何既往回执数字。",
+    "dualChannelRelease": {
+      "main": {
+        "files": 240,
+        "pack": "ok",
+        "verify": "ok",
+        "activate": "ok"
+      },
+      "uig": {
+        "files": 14,
+        "pack": "ok",
+        "verify": "ok",
+        "activate": "ok"
+      },
+      "verifyWhileServing": {
+        "files": 240,
+        "result": "ok",
+        "note": "服务运行并完成全部探针后重跑 release verify --sha 仍逐文件通过"
+      },
+      "releaseRootHasLocal": false,
+      "portReleasedBeforeActivate": true,
+      "launcherPid": 40412,
+      "launcherDetached": true,
+      "childProcesses": [
+        "migrate",
+        "api",
+        "worker-1",
+        "worker-2",
+        "rsi"
+      ],
+      "note": "启动经 PowerShell Start-Process -WindowStyle Hidden 完全脱离父 shell，启动器 40412 及其 4 个发行子进程在探针结束后仍常驻"
+    },
+    "liveProbes": {
+      "health": {
+        "status": 200,
+        "ok": true,
+        "release": "6feb70ac089166ff20d520d71940b797e3fcea02"
+      },
+      "version": {
+        "status": 200,
+        "release": "6feb70ac089166ff20d520d71940b797e3fcea02",
+        "uig": {
+          "bundleSha256": "384fa31670e0966d506877f3e2e4d041748dfa4c8f65c62a68aaf82e23924209",
+          "previousBundleSha256": "3637012a67ba5833e86da1c735b44787ff4a3d3e89a70240684cef8c697caa58",
+          "sourceSha": "6feb70ac089166ff20d520d71940b797e3fcea02",
+          "activatedAt": "2026-11-22T18:21:09.398Z"
+        }
+      },
+      "observability": {
+        "status": 200,
+        "databasePool": {
+          "totalCount": 1,
+          "idleCount": 1,
+          "waitingCount": 0,
+          "poolMax": 32,
+          "pgMaxConnections": 200
+        },
+        "note": "poolMax 32 为 api 模式默认值（未设 AAP_PG_POOL_MAX）；pgMaxConnections 200 来自 .env 的 AAP_PG_MAX_CONNECTIONS，与生产库 max_connections=200 一致"
+      },
+      "workers": {
+        "status": 200,
+        "summary": {
+          "total": 8,
+          "active": 2,
+          "draining": 0,
+          "stopped": 6,
+          "alive": 2
+        },
+        "liveWorkerIds": [
+          "boynextdoor-40412-1",
+          "boynextdoor-40412-2"
+        ],
+        "maxConcurrency": 16,
+        "releaseSha": "6feb70ac089166ff20d520d71940b797e3fcea02",
+        "staleAfterMs": 30000,
+        "note": "另 6 行为历史停机记录（v13/v14，alive: false、status: stopped），属正常保留"
+      },
+      "workflows": {
+        "status": 200,
+        "count": 5,
+        "ids": [
+          "mv.excerpt.v1",
+          "local.jsonl-summary.v1",
+          "local.llm-brief.v1",
+          "agent.lead-orchestrate.v1",
+          "plugin.compliance-audit.v1"
+        ]
+      },
+      "plugins": {
+        "status": 200,
+        "count": 1,
+        "rejected": [],
+        "containsComplianceAudit": true
+      },
+      "rsiOptimizerTracks": {
+        "status": 200,
+        "tracks": [
+          "general",
+          "repo-aap",
+          "uig",
+          "business"
+        ],
+        "allocationDigest": "4f0a5c42e0d7a16517e2f75e20585b5c8790ce3c048ea29097b85e0c98b7af4d",
+        "digestStableAcrossRuns": 3
+      },
+      "devTracks": {
+        "status": 200,
+        "total": 0,
+        "stableReleaseSha": "6feb70ac089166ff20d520d71940b797e3fcea02"
+      },
+      "integrations": {
+        "status": 200,
+        "total": 0,
+        "stableReleaseSha": "6feb70ac089166ff20d520d71940b797e3fcea02"
+      },
+      "home": {
+        "status": 200,
+        "contentType": "text/html; charset=utf-8",
+        "bytes": 888,
+        "sha256": "bf1b6436eb34f0328b739973fcbefbec5f4d8caebd1ce56769cdf85572f75343",
+        "matchesUigBundle": true,
+        "themeColorMeta": "#070B12",
+        "colorScheme": "dark",
+        "modulepreloadCount": 5,
+        "containsThreeOrFactoryPreload": false,
+        "note": "逐字节等于已激活 UIG 发行 dist/uig/index.html；three/factory/topology 为按需懒加载 chunk，不在首屏预载"
+      },
+      "servedAssets": {
+        "/assets/index-DnKz6mcO.js": 200,
+        "/assets/factory-scene-Dbbf4BmG.js": 200,
+        "/assets/topology-screen-Dc90bPCG.js": 200,
+        "/assets/style-6nf3fZY6.css": 200,
+        "oldV14AssetIndex": 404
+      }
+    },
+    "rollbackPointerCheck": {
+      "active": "6feb70ac089166ff20d520d71940b797e3fcea02",
+      "previousSha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+      "uigActive": "384fa31670e0966d506877f3e2e4d041748dfa4c8f65c62a68aaf82e23924209",
+      "uigPrevious": "3637012a67ba5833e86da1c735b44787ff4a3d3e89a70240684cef8c697caa58",
+      "pointerVerdict": "双通道指针均正确写入并保留前一版回滚目标"
+    },
+    "productionDatabase": {
+      "schemaMigrations": 15,
+      "maxConnections": 200,
+      "sharedBuffers": "256MB",
+      "migrationsInRelease": 15,
+      "note": "迁移仍为 15 份、无新增；生产库 schema_migrations 计数与发行内 migrations 目录一致"
+    },
+    "postReleaseFinding": {
+      "severity": "rollback-path",
+      "blocking": false,
+      "title": "v14 主发行回滚目标准入被共享运行根锁断言拒绝",
+      "symptom": "release verify --sha c556dfb644dee3be9ff6ecf48345705fa82875c7 退出码 1，报「共享运行根的依赖锁与发行不一致」",
+      "rootCause": "aap-release.mjs 的 assertSharedRoot 把发行自带 pnpm-lock.yaml 与仓库根 pnpm-lock.yaml 逐字节（CRLF→LF 归一后）比对。M6 为 three.js / React Flow / Tailwind v4 / TanStack Query 新增依赖，锁摘要由 1f86cd7f80710118…c19aec 变为 637f2cb93c6f0d6a…c2c3a2，而 v14 发行仍携带旧锁，故比对失败。",
+      "byteLevelIntegrity": "v14 发行本体完好：独立复算 229/229 文件 SHA-256 全匹配，0 缺失 0 篡改；失败仅发生在逐文件校验之后的共享根锁断言",
+      "blastRadius": "release status 显示全部 20 个历史主发行 verified: false（同一根因）；UIG 独立通道不受影响，v14 UIG 包 3637012a…caa58 仍 uig-verify 通过（6 文件）",
+      "whyNow": "该约束自发行 v2 起就存在，v12/v13/v14 三代共用同一份锁（1f86cd7f）因而从未触发；M6 是发行体系成熟后第一次改动依赖锁，首次将其暴露",
+      "impact": "release rollback 会先 verifyRelease(previousSha) 再移指针，故回滚到 v14 会被拒绝；主发行回滚通道当前不可用，UIG 通道回滚仍可用",
+      "recoveryPath": "如需回滚到 v14，须先把仓库根 pnpm-lock.yaml 恢复到 c556dfb 版本并重装共享根依赖（会使 node_modules 与当前发行不一致），再执行 stop → release rollback → start；这属于运维决策，本次未执行",
+      "action": "本次不改代码（工作区须保持干净、候选已验收并上线）；登记为后续发行体系待修项：建议 rollback 对共享根锁漂移给出可配置的显式豁免或独立的锁快照校验，而非直接拒绝",
+      "notAffected": "当前上线版本 6feb70ac… 的 pack/verify/activate 全部通过，线上 10 项探针全绿，本次发布本身不受影响"
+    }
   }
 }
