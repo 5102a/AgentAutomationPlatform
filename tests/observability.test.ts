@@ -85,7 +85,10 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
     // The HTTP route serves the same snapshot through the SDK client, read-only.
     const previousRelease = process.env.AAP_RELEASE_SHA;
     process.env.AAP_RELEASE_SHA = 'a'.repeat(40);
-    const app = await createApi(tasks, null, { port: 8786, artifactDir: uiDir, uiDir });
+    // 显式指向不存在的 UIG 指针：不让用例依赖工作目录里恰好有没有 `.local/releases/`。
+    const app = await createApi(tasks, null, {
+      port: 8786, artifactDir: uiDir, uiDir, uigActiveFile: join(uiDir, 'uig-active.json'),
+    });
     try {
       const reply = await app.inject({ method: 'GET', url: '/api/v1/observability',
         headers: { host: '127.0.0.1:8786' } });
@@ -101,7 +104,9 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
       const version = await app.inject({ method: 'GET', url: '/api/v1/version',
         headers: { host: '127.0.0.1:8786' } });
       assert.equal(version.statusCode, 200);
-      assert.deepEqual(JSON.parse(version.body), { release: 'a'.repeat(40) });
+      // M6 Phase 0 追加了只读 `uig`（独立 UIG 通道指针）字段：既有的 `release` 逐字不变，
+      // 这里没有活动指针，因此该字段如实为 null（区分「没有独立通道」与「旧服务端」）。
+      assert.deepEqual(JSON.parse(version.body), { release: 'a'.repeat(40), uig: null });
       assert.equal(version.headers['cache-control'], 'no-store');
       // No write route was added for observability.
       const write = await app.inject({ method: 'POST', url: '/api/v1/observability',

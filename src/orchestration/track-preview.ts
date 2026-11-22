@@ -383,6 +383,11 @@ export function buildPreviewEnv(
   env.AAP_LLM_BRIEF_ENABLED = '0';
   env.AAP_RSI_ENABLED = '0';
   env.AAP_PREVIEW_SCHEMA = input.schema;
+  // 预览实例必须有自己的独立 UIG 指针来源：继承宿主环境会把**宿主生产通道**的
+  // `uig-active.json` 当成这个原型的「当前前端版本」，看板于是在原型里展示生产事实。
+  // 这里显式收窄到本次预览的产物目录（隔离假值），与 schema / 端口 / 产物目录同级的
+  // 第三重隔离；真实指针与否由调用方经 `extra.AAP_UIG_ACTIVE_FILE` 显式给出。
+  env.AAP_UIG_ACTIVE_FILE = join(input.artifactDir, 'uig-active.json');
   // 预览池只需极小：api + worker 各 2 条连接足够，避免打爆便携 PG 的 24 条上限。
   env.AAP_PG_POOL_MAX = env.AAP_PG_POOL_MAX ?? '2';
   env.AAP_WORKER_CONCURRENCY = env.AAP_WORKER_CONCURRENCY ?? '1';

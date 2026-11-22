@@ -44,6 +44,7 @@ import { artifactExtension, artifactFile, fileSha256 } from '../artifacts.ts';
 import { readRsi } from '../rsi/store.ts';
 import { continuousWorkOrders } from '../rsi/continuous.ts';
 import { readObservability } from './observability.ts';
+import { defaultUigActiveFile, readUigReleaseInfo } from './release-info.ts';
 import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
@@ -1119,6 +1120,20 @@ export interface CreateApiOptions {
    * 不是 Fastify 默认值——否则每次门禁都会被框架先掐断，看起来像「集成总是超时」。
    */
   integrationHandlerTimeoutMs?: number;
+  /**
+   * 只读连接池遥测的来源（M6 Phase 0）。传进程内的 `pg.Pool` 后，
+   * `GET /api/v1/observability` 追加 `databasePool`：三个计数直接取自该池的实时
+   * getter，实例上限来自一次带缓存的只读 `SHOW max_connections`。
+   *
+   * 未注入时该字段整体省略：既有消费方与既有测试对响应形状零感知，向后兼容。
+   */
+  observabilityPool?: Pool;
+  /**
+   * 独立 UIG 活动指针文件的路径（M6 Phase 0）。缺省按 `defaultUigActiveFile()` 解析：
+   * `AAP_UIG_ACTIVE_FILE` → 发行模式下的可写宿主根 → 当前工作目录。
+   * 预览实例与隔离测试**必须**显式给出，否则读到的是宿主上生产通道的指针。
+   */
+  uigActiveFile?: string;
 }
 
 /**
@@ -1181,6 +1196,18 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   // 发行启动器注入已验证的发行 SHA；未设活动发行时保持为空，不伪造版本。
   const releaseSha = typeof process.env.AAP_RELEASE_SHA === 'string' &&
     /^[a-f0-9]{40}$/.test(process.env.AAP_RELEASE_SHA) ? process.env.AAP_RELEASE_SHA : null;
+  /**
+   * 独立 UIG 活动指针的只读来源。装配侧可以显式给出（预览实例与隔离测试必须给，
+   * 否则会读到宿主上生产通道的指针）；缺省按 `defaultUigActiveFile` 的优先级解析。
+   */
+  const uigActiveFile = options.uigActiveFile !== undefined
+    ? options.uigActiveFile
+    : defaultUigActiveFile();
+  /**
+   * 只读可观测性的连接池探针来源。装配侧显式给出（生产传进程内的 `pg.Pool`），
+   * 未给出时 `databasePool` 字段整体省略——旧版消费方与既有测试因此零破坏。
+   */
+  const observabilityPool = options.observabilityPool ?? null;
   const workflow = mvWorkflow();
   const summary = jsonlWorkflow();
   const llmBrief = llmBriefWorkflow();
@@ -1360,8 +1387,14 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     return { ok: true, release: releaseSha };
   });
   // 只读版本回执：启动器用它确认实际运行的发行 SHA，与数据库身份无关。
+  // `uig` 是独立 UIG 发版通道的活动指针投影：它只报告 `.local/releases/uig-active.json`
+  // 的内容，指针缺失或不可读时平稳返回 null（绝不 500）。注意它描述的是**指针**，
+  // 切换指针后仍需重启服务才会真正换掉 `AAP_UI_DIR` 所服务的 UI。
   app.get(`${prefix}/version`, async (_, reply) =>
-    reply.header('cache-control', 'no-store').send({ release: releaseSha }));
+    reply.header('cache-control', 'no-store').send({
+      release: releaseSha,
+      uig: await readUigReleaseInfo(uigActiveFile),
+    }));
   app.get(`${prefix}/workbench`, async (_, reply) => reply.header('cache-control', 'no-store').send({
     workflow: workflow.key,
     source: source
@@ -1375,7 +1408,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     reply.header('cache-control', 'no-store').send(await continuousWorkOrders(tasks.pool)));
   app.get(`${prefix}/aap/roadmap`, async (_, reply) => reply.header('cache-control', 'no-store').send(await roadmap.snapshot()));
   app.get(`${prefix}/observability`, async (_, reply) =>
-    reply.header('cache-control', 'no-store').send(await readObservability(tasks.pool)));
+    reply.header('cache-control', 'no-store').send(
+      await readObservability(tasks.pool, { pool: observabilityPool })));
   app.get(`${prefix}/workflows`, async () =>
     workflows.map(({ flow, title, inputSchema }) => ({ id: flow.key, title, inputSchema })));
   app.get(`${prefix}/tasks`, async (_, reply) => reply.header('cache-control', 'no-store').send(await tasks.list()));

@@ -1035,6 +1035,13 @@ async function main(): Promise<void> {
           devTracks,
           previewManager,
           integrationRunner,
+          // M6 Phase 0：两处只读遥测投影的真实来源。
+          // - 连接池探针就是本进程在用的那个池：计数来自它的实时 getter，实例上限
+          //   来自一次带缓存的只读 `SHOW max_connections`（读不到时为 null，不阻断）。
+          // - 独立 UIG 活动指针由启动器写在可写宿主根的 `.local/releases/` 下；发行
+          //   模式下 `AAP_RELEASE_ROOT` 是不可变目录，`defaultUigActiveFile` 会上推到
+          //   宿主根，绝不把 `.local/` 建进发行目录。
+          observabilityPool: pool,
         });
         // 预览库不是必配项：没有独立预览库时预览引擎仍装配（列表与创建可用），
         // 只是每次启停都会 fail-closed 报 `database_url_missing`，如实告诉调用方。

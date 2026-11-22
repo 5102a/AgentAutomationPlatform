@@ -77,10 +77,29 @@ export interface Workbench {
   tasks: TaskSummary[];
 }
 
+// 独立 UIG 发版通道的活动指针投影（`GET /api/v1/version` 的 `uig` 字段）。
+// 字段名逐字取自 `scripts/aap-release.mjs` 写入 `.local/releases/uig-active.json`
+// 的指针结构，不另造字段；指针里未登记的项一律为 null，绝不推测。
+export interface UigReleaseInfo {
+  /** 当前活动的独立 UIG 发行摘要（64 位小写 SHA-256）。 */
+  bundleSha256: string;
+  /** 上一份可回滚的独立 UIG 发行摘要；没有前一发行时为 null。 */
+  previousBundleSha256: string | null;
+  /** 打包该 UIG 发行时的来源提交；未指定 `--sha` 打包时为 null（来源未锚定）。 */
+  sourceSha: string | null;
+  /** 指针激活时刻（ISO 8601）；指针未登记该字段时为 null。 */
+  activatedAt: string | null;
+}
+
 // 只读发行回执。release 为 null 表示当前服务使用默认构建、没有活动发行。
 // SDK 只用它核对实际运行版本，不提供切换或回滚写入入口。
 export interface ReleaseInfo {
   release: string | null;
+  /**
+   * 独立 UIG 通道当前活动的指针；未激活独立 UIG 通道（指针缺失或不可读）时为 null。
+   * 它只报告指针本身，切换指针后仍需重启服务才会真正换掉所服务的 UI 目录。
+   */
+  uig?: UigReleaseInfo | null;
 }
 
 export type PhaseStatus = 'pending' | 'running' | 'failed' | 'passed';
@@ -115,6 +134,22 @@ export interface RoadmapSnapshot {
   phases: RoadmapPhase[];
   active: RoadmapAttempt | null;
   attempts: RoadmapAttempt[];
+}
+
+// 进程内 PostgreSQL 连接池的实时快照（`GET /api/v1/observability` 的
+// `databasePool` 字段）。**只读**：数值直接取自注入的 `pg.Pool` 实例与一次只读
+// `SHOW max_connections`，不反映数据库侧其它进程的占用，也不提供任何调节入口。
+export interface DatabasePoolView {
+  /** 池里当前的连接总数（在用 + 空闲）。 */
+  totalCount: number;
+  /** 其中空闲可复用的连接数。 */
+  idleCount: number;
+  /** 正在排队等连接的请求数；持续大于 0 说明池上限已成为瓶颈。 */
+  waitingCount: number;
+  /** 本池配置的上限（`pg.Pool` 的 `options.max`）。 */
+  poolMax: number;
+  /** 数据库实例的 `max_connections`；查询失败或无权读取时为 null。 */
+  pgMaxConnections: number | null;
 }
 
 // Compact, read-only platform state for programmatic and workbench use. Every
@@ -155,6 +190,11 @@ export interface Observability {
   } | null;
   workOrders: ObservabilityWorkOrder[];
   latestFailure: ObservabilityFailure | null;
+  /**
+   * 进程内连接池的实时快照。服务端未注入池探针时该字段省略（旧版服务端因此
+   * 与本版 SDK 完全兼容）；注入但读取数据库上限失败时 `pgMaxConnections` 为 null。
+   */
+  databasePool?: DatabasePoolView;
 }
 
 export interface Improvement {
