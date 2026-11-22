@@ -982,5 +982,264 @@
         }
       }
     }
+  },
+  "m4FinalVerification": {
+    "milestone": "M4 / v13 四项能力验收与双通道不可变上线",
+    "sha": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126",
+    "previousSha": "ab18f1326709125af0d8a2c24be5c4b387c370de",
+    "releaseSha": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126",
+    "uigBundleSha256": "e443cf6ef175b8bfaadca8723513f158ef91a0549364b656a23c0b700313ebb4",
+    "sourceAnchored": true,
+    "sections": {
+      "multiprocessWorkers": {
+        "status": "passed",
+        "items": [
+          "014_worker_registry_and_fairness.sql 两表 worker_heartbeats / worker_step_leases 已对生产库只追加落地（schema_migrations 共 14 条），与运行中的 v12 完全兼容",
+          "PgWorkerRegistry：幂等注册、只刷心跳的保活、能力亲和的确定性公平领取、SKIP LOCKED 零重复、失联租约回收、粘性 draining",
+          "线上 GET /api/v1/workers 200，至少一条 alive: true 且 status active 的 v13 心跳记录"
+        ],
+        "evidence": {
+          "liveWorkers": {
+            "workerId": "boynextdoor-56688-073a6eed",
+            "status": "active",
+            "alive": true,
+            "releaseSha": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126",
+            "maxConcurrency": 1,
+            "inflight": 0,
+            "capabilities": [
+              "mv.pick-range",
+              "mv.local-cut",
+              "mv.verify-file",
+              "local.parse-jsonl",
+              "local.write-summary",
+              "local.verify-summary",
+              "agent.lead-orchestrate.decompose",
+              "agent.lead-orchestrate.delegate",
+              "agent.lead-orchestrate.verify",
+              "plugin.compliance-audit.v1.prepare",
+              "plugin.compliance-audit.v1.execute",
+              "plugin.compliance-audit.v1.verify"
+            ],
+            "summary": {
+              "total": 2,
+              "active": 1,
+              "draining": 0,
+              "stopped": 1,
+              "alive": 1
+            },
+            "staleAfterMs": 30000
+          },
+          "migration": 14
+        }
+      },
+      "migrationGuard": {
+        "status": "passed",
+        "items": [
+          "check-migration-safety.mjs 覆盖七类破坏性 DDL，对 PL/pgSQL 美元引号块体递归扫描，对动态 EXECUTE 直接拒绝",
+          "历史 002 / 012 按文件名 + LF SHA-256 + 违例码白名单双锁放行",
+          "门禁已并入 harness-check，并登记为 pnpm run migration-check"
+        ],
+        "evidence": {
+          "migrationCommand": "node --env-file=.env dist/server/main.js migrate",
+          "migrationExitCode": 0,
+          "appliedMigrations": 14,
+          "lastAppliedVersion": 14
+        }
+      },
+      "domainPlugins": {
+        "status": "passed",
+        "items": [
+          "plugins/compliance-audit/ 已打入主发行包（plugin.json + run.mjs），entry.plugins 在清单内",
+          "严格 domain-plugin-v1 清单、入口 LF 归一摘要实时核验、已核验字节的只读副本执行（消除 TOCTOU）",
+          "windows.pyw tree-argv 的 Job Object 整树回收、零凭据环境、外部动作守卫「审批 + PgLedger.reserve」两段语义",
+          "plugins/ 整体已入 TCB；注册中心用 pluginEntryTcbProtected 只放行本插件自身目录内的入口"
+        ],
+        "evidence": {
+          "live": {
+            "status": 200,
+            "pluginIds": [
+              "compliance-audit"
+            ],
+            "workflows": [
+              "plugin.compliance-audit.v1"
+            ],
+            "rejected": [],
+            "entrySha256": "fd3a445971cd08efc751e6ce864fcc1163f9e7240865ab0bb7e515fee716d622",
+            "manifestSha256": "a39a96af58d6da6927c5a57fc5b96dbe38a181f6c79d74aa8b2520e581c7e340"
+          }
+        }
+      },
+      "multiTrackOptimizer": {
+        "status": "passed",
+        "items": [
+          "optimizer-policy.ts 纯函数：readMultiTrackSnapshot / planNextTrackAllocation / auditOptimizerProposal",
+          "单轨 STOP 不连坐；七类零放宽拒绝码；阈值放宽强制人工审批；不新增表，只读 rsi_experiments / rsi_epoch_budgets"
+        ],
+        "evidence": {
+          "live": {
+            "status": 200,
+            "trackCount": 4,
+            "tracks": [
+              "general",
+              "repo-aap",
+              "uig",
+              "business"
+            ],
+            "selectedTrack": "general",
+            "reason": "single_eligible_track",
+            "allocationDigest": "4f0a5c42e0d7a16517e2f75e20585b5c8790ce3c048ea29097b85e0c98b7af4d",
+            "schema": "multi-track-allocation-v1",
+            "stopAfterConsecutiveRejections": 3
+          }
+        }
+      },
+      "serverApiAndUig": {
+        "status": "passed",
+        "items": [
+          "六条端点 GET/POST /api/v1/workers*、GET /api/v1/plugins、GET /api/v1/rsi/optimizer/tracks、POST /api/v1/rsi/optimizer/audit-proposal + SDK 六个方法",
+          "UIG 单面板 platform-runtime-panel.tsx 默认折叠零请求、三块独立三态 fail-closed",
+          "UIG 独立通道与主发行指针彼此独立，缺失时回退主发行内置 dist/uig"
+        ],
+        "evidence": {
+          "uigPanel": {
+            "file": "apps/uig/src/platform-runtime-panel.tsx",
+            "defaultCollapsed": true,
+            "zeroRequestsWhenCollapsed": true,
+            "threeStateFailClosed": true
+          }
+        }
+      }
+    },
+    "gates": {
+      "build": "passed",
+      "typecheck": "passed",
+      "migrationCheck": "passed",
+      "docsCheck": "passed",
+      "harnessCheck": "passed",
+      "regression": {
+        "suites": 43,
+        "tests": 469,
+        "passed": 469,
+        "failed": 0,
+        "skipped": 0,
+        "durationMs": 197666
+      }
+    },
+    "regression": {
+      "suites": 43,
+      "tests": 469,
+      "passed": 469,
+      "failed": 0,
+      "skipped": 0,
+      "durationMs": 197666
+    },
+    "browserE2e": {
+      "totalDecisionMs": 2070,
+      "traceDrilldownMs": 133,
+      "autoPolicyMs": 151,
+      "runtimePanelMs": 48,
+      "foldedRequests": 0,
+      "unknownStateVerified": true,
+      "pageErrors": [],
+      "source": "Wave 3B 在同一提交 868f8cbbf1817631ddb1c6ba6ac8b53faf647126 上以 --env-file=.env 实测产出；本波次复跑因环境未注入 .env（缺 AAP_TEST_DATABASE_URL / AAP_CHROME）失败，未据此改动任何数值"
+    },
+    "modeBCriticV13f": {
+      "criticModel": "gemini-4-neon",
+      "targetModel": "deepseek-v4.1-flash",
+      "mode": "B",
+      "commit": "28f15c6aad0533ed244c375eea55f90a302d233e",
+      "blocked": false,
+      "findings": []
+    },
+    "zeroTouchSelfHosting": {
+      "passed": true,
+      "runs": 2,
+      "approvalRequests": 0,
+      "reviewReadyToMerge": true
+    },
+    "multiprocessFailover": {
+      "processes": 3,
+      "failoverSecondsRange": [
+        1.16,
+        1.2
+      ],
+      "droppedSteps": 0,
+      "doubleExecutedSteps": 0
+    },
+    "liveProbes": {
+      "health": {
+        "status": 200,
+        "ok": true,
+        "release": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126"
+      },
+      "version": {
+        "status": 200,
+        "release": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126"
+      },
+      "home": {
+        "status": 200,
+        "contentType": "text/html; charset=utf-8",
+        "bytes": 430,
+        "sha256": "d0e8fad67e9ab8d53685dbd390a5369dbda3c5d22f1470deb2d59b8f4528d903",
+        "matchesUigBundle": true
+      },
+      "autoPolicies": {
+        "status": 200,
+        "globalFreeze": false,
+        "policies": 0
+      },
+      "workers": {
+        "status": 200,
+        "alive": 1,
+        "active": 1,
+        "workerId": "boynextdoor-56688-073a6eed",
+        "releaseSha": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126"
+      },
+      "plugins": {
+        "status": 200,
+        "workflow": "plugin.compliance-audit.v1",
+        "rejected": []
+      },
+      "optimizerTracks": {
+        "status": 200,
+        "trackCount": 4,
+        "allocationDigest": "4f0a5c42e0d7a16517e2f75e20585b5c8790ce3c048ea29097b85e0c98b7af4d"
+      },
+      "p0_2Immutability": {
+        "releaseRootLocalAbsent": true,
+        "reverifiedAfterLiveRun": true,
+        "verifyFiles": 219
+      }
+    },
+    "release": {
+      "main": {
+        "packed": true,
+        "files": 219,
+        "verified": true,
+        "activated": true,
+        "previousSha": "ab18f1326709125af0d8a2c24be5c4b387c370de",
+        "activatedAt": "2026-11-22T09:13:26.488Z",
+        "manifestSha256": "00f903120e8a8c1d7718bac39aca4df4768943cad7c03fe796f177c2cb4b8482",
+        "bundledLauncher": "scripts/windows.pyw",
+        "bundledPlugins": [
+          "plugins/compliance-audit/plugin.json",
+          "plugins/compliance-audit/run.mjs"
+        ],
+        "rollbackCompatibleWithPrevious": true,
+        "previousReleaseVerifyFiles": 206,
+        "previousReleaseVerifyMs": 142
+      },
+      "uig": {
+        "bundleSha256": "e443cf6ef175b8bfaadca8723513f158ef91a0549364b656a23c0b700313ebb4",
+        "files": 6,
+        "sourceSha": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126",
+        "sourceAnchored": true,
+        "verified": true,
+        "activated": true,
+        "previousBundleSha256": "4e60f91247da9efe6fd6a81660e78be0df7db1016fe8a660f8954b0240bcb85f",
+        "activatedAt": "2026-11-22T09:13:26.555Z"
+      },
+      "migration": 14
+    }
   }
 }
