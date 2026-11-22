@@ -57,15 +57,27 @@ const NM = String.raw`[\\/]node_modules[\\/]`;
  *   引用 `index` 与 `vendor-*`。下面的 `FLOW_ENGINE_SCOPE` 只把引擎从兜底的
  *   `vendor` 里摘出来，**不指定分组名**。
  *
- * `engine-3d` 仍然预分组（为 Phase 4 的工厂场景准备），因为它是**单一客户端**依赖：
- * 首屏不引用 `three` / `@react-three/*`，不存在上面那种共享搬运。本阶段没有代码
- * 引用它们，Vite 不会产出空 chunk，首屏因此仍是五块。
+ * `engine-3d` **不预分组**（Phase 4 的实测结论，取代 Phase 3 准备阶段的写法）：
+ * 原因与 `engine-flow` 完全相同——预分组会把共享模块（React 运行时、
+ * `react-reconciler`、`react/jsx-runtime`）搬进引擎分组，而首屏 `index` 引用它们，
+ * 于是 `index.html` 直接 `modulepreload` 整块 3D 引擎（实测 1.18MB raw / 318KB gz）。
+ * 因此 3D 引擎也显式返回 `undefined`，由 Rolldown 按 `import()` 边界切分。
+ */
+/**
+ * `engine-3d` 的包前缀。
  *
- * 它的归属必须逐个列出传递依赖：drei 的依赖是扁平的（`three-stdlib`、
- * `troika-three-text`、`maath`…），只写 `@react-three/` 会漏。**不含 `zustand`**：
- * drei 声明的 `zustand@^5` 与应用自己的版本在 pnpm 里解析到同一物理路径，划给
- * `engine-3d` 会把应用状态层搬进引擎分包——宁可 engine-3d 多带几十 KB，
- * 也不能让首屏依赖引擎。
+ * **与 `FLOW_ENGINE_SCOPE` 同样的处理：命中后显式返回 `undefined`，不指定分组。**
+ *
+ * 这条结论是 Phase 4 实测出来的（与 Phase 3 的 `engine-flow` 完全同源）：
+ * 一旦真的有人引用 `three` / `@react-three/*`，`manualChunks` 预分组就会把
+ * **同时被首屏与懒加载 chunk 引用的共享模块**（React 运行时、`react-reconciler`、
+ * `react/jsx-runtime`）搬进 `engine-3d`。实测后果：首屏 `index-*.js` 静态
+ * `import` 了 `engine-3d`（1.18MB raw / 318KB gz），`index.html` 直接
+ * `modulepreload` 了整块 3D 引擎——懒加载边界形同虚设。
+ *
+ * 返回 `undefined` 后，Rolldown 按 `import()` 边界把这批包留在
+ * `factory-scene-*.js` 的依赖闭包里，首屏只剩既有五块（react / data / ui / vendor /
+ * index），3D 引擎只在进入工厂视图时下载。
  */
 const ENGINE_3D_SCOPE = new RegExp(
   NM +
@@ -101,8 +113,8 @@ export default defineConfig({
           if (!id.includes('node_modules')) return undefined;
           // React 运行时与调度器：最稳定的一层，也是互操作 helper 的宿主，必须最先判。
           if (new RegExp(NM + String.raw`(?:react|react-dom|scheduler)[\\/]`).test(id)) return 'vendor-react';
-          // 3D 引擎：Phase 4 用；本阶段没有静态引用，因此不会进首屏。
-          if (ENGINE_3D_SCOPE.test(id)) return 'engine-3d';
+          // 3D 引擎：不指定分组，交给 `import()` 边界自动切分（见 ENGINE_3D_SCOPE 的说明）。
+          if (ENGINE_3D_SCOPE.test(id)) return undefined;
           // 拓扑引擎：不指定分组，交给懒加载边界自动切分（见上面的说明）。
           if (FLOW_ENGINE_SCOPE.test(id)) return undefined;
           // 状态与数据层：随业务接口演进。

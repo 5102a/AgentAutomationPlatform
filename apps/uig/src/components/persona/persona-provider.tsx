@@ -27,6 +27,7 @@ import type { ViewId } from '../../lib/store.ts';
 import {
   buildDistricts,
   buildOfficeBoard,
+  MAX_RENDERED_OFFICES,
   type Availability,
   type DistrictBundle,
   type OfficeBoard,
@@ -166,19 +167,28 @@ function toSource<T>(query: {
  *
  * 与 `docs/m6-uig-plan.md` §2.4 的「街区跟随面板」一一对应：只有进入对应视图才读，
  * 抽屉在同一视图里复用同一份查询。总览页永远不读这五条。
+ *
+ * **工厂视图是唯一例外**（`view === 'factory'`）：2.5D 工厂把五座基础设施街区
+ * 画成真实场景，必须看到全厂满血状态；因此工厂视图下这五条全部点亮，并每
+ * `FACTORY_SYNC_MS` 同步一次真实任务列表。直接访问 `/?view=factory` 的用户不经过
+ * `overview`，所以任务列表与任务树的补读也由这一支负责（见 `PersonaProvider`）。
+ *
+ * **`overview` 折叠态零请求红线不受影响**：这条分支只在 `view === 'factory'` 时为真，
+ * `tests/browser.e2e.ts` 的折叠态请求计数断言仍为 0。
  */
 export function sourceEnabled(view: ViewId, name: SourceName): boolean {
+  const factory = view === 'factory';
   switch (name) {
     case 'inbox':
-      return view === 'inbox';
+      return view === 'inbox' || factory;
     case 'workers':
-      return view === 'workers';
+      return view === 'workers' || factory;
     case 'plugins':
     case 'optimizer':
-      return view === 'plugins';
+      return view === 'plugins' || factory;
     case 'devTracks':
     case 'integrations':
-      return view === 'dev-tracks';
+      return view === 'dev-tracks' || factory;
     case 'observability':
     case 'release':
     case 'workflows':
@@ -189,6 +199,9 @@ export function sourceEnabled(view: ViewId, name: SourceName): boolean {
       return false;
   }
 }
+
+/** 工厂视图下工作台列表的同步间隔（与总览页 900ms 同一人手感知区间）。 */
+const FACTORY_SYNC_MS = 3000;
 
 export interface PersonaProviderProps {
   view: ViewId;
@@ -353,6 +366,44 @@ export function PersonaProvider({ view, drawerOpen, children }: PersonaProviderP
     });
   }, []);
 
+  /**
+   * 工厂视图的自足取数：直接访问 `/?view=factory` 的用户不经过工作台，
+   * 没有人为 `pushTasks` 提供任务列表。这里按 `FACTORY_SYNC_MS` 同步真实任务
+   * 列表（同一个 `/workbench` 接口，同 key 与工作台共享缓存，不会重复请求），
+   * 保证 2.5D 场景一进来就有真实办公室可画。
+   *
+   * 只在 `view === 'factory'` 时 `enabled`：总览页折叠态零请求红线不受影响。
+   */
+  const factoryWorkbench = useQuery({
+    queryKey: ['workbench'],
+    queryFn: ({ signal }) => client.getWorkbench(signal),
+    enabled: view === 'factory',
+    refetchInterval: FACTORY_SYNC_MS,
+    refetchIntervalInBackground: false,
+  });
+
+  useEffect(() => {
+    if (view !== 'factory') return;
+    const data = factoryWorkbench.data;
+    if (data) pushTasks(data.tasks);
+  }, [view, factoryWorkbench.data, pushTasks]);
+
+  /**
+   * 工厂视图的按需补读：对排在前 `MAX_RENDERED_OFFICES` 的活跃 / 团队任务读一次
+   * 任务树与详情，这样办公室一进来就是满血状态（Leader 金冠、工位进度、线束都齐全）。
+   *
+   * 只读一次：`ensureTree` / `ensureDetail` 自带「已尝试」去重，重复调用是 no-op。
+   * 数据仍然只走本 Provider，画布内部零请求。
+   */
+  useEffect(() => {
+    if (view !== 'factory') return;
+    const visible = tasks.slice(0, MAX_RENDERED_OFFICES);
+    for (const task of visible) {
+      ensureTree(task.id);
+      ensureDetail(task.id);
+    }
+  }, [view, tasks, ensureTree, ensureDetail]);
+
   const awaitingApproval = useMemo(() => {
     const set = new Set<string>();
     for (const approval of inbox.data?.pendingApprovals ?? []) {
@@ -387,7 +438,12 @@ export function PersonaProvider({ view, drawerOpen, children }: PersonaProviderP
           : devTracks,
         integrations,
         release,
-        expanded: { runtime: view === 'workers' || view === 'plugins', devTracks: view === 'dev-tracks' },
+        expanded: {
+          // 工厂视图把运行态与并行开发两块街区都画进场景，因此它始终算「已展开」；
+          // 其余视图仍严格跟随各自面板（折叠态给 `folded`，不发请求）。
+          runtime: view === 'workers' || view === 'plugins' || view === 'factory',
+          devTracks: view === 'dev-tracks' || view === 'factory',
+        },
       }),
     [workflows, observability, workers, plugins, optimizer, devTracks, integrations, release, view],
   );

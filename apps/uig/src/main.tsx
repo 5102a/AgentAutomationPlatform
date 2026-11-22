@@ -4,7 +4,6 @@ import { QueryClientProvider } from '@tanstack/react-query';
 import {
   ArrowUpRight,
   Download,
-  Factory,
   Inbox as InboxIcon,
   Radio,
   Send,
@@ -49,7 +48,7 @@ import { DevTracksView } from './views/dev-tracks-view.tsx';
 import { InboxView } from './views/inbox-view.tsx';
 import { RsiView } from './views/rsi-view.tsx';
 import { TopologyView } from './views/topology-view.tsx';
-import { SoonView } from './views/soon-view.tsx';
+import { FactoryView } from './views/factory-view.tsx';
 import { PersonaProvider, usePersonaSources } from './components/persona/persona-provider.tsx';
 import { PersonaDrawer } from './components/persona/persona-drawer.tsx';
 import { DistrictPreviewPanel, OfficePreviewPanel, PersonaPreviewEntry } from './components/persona/team-preview.tsx';
@@ -936,20 +935,9 @@ function App() {
       case 'rsi':
         return <RsiView />;
       case 'factory':
-        return (
-          <SoonView
-            view="factory"
-            icon={Factory}
-            phase="Phase 4"
-            headline="2.5D 工厂视图"
-            body="把 Worker 工位、任务队列与流水线放进一张可缩放的三维俯视布局：每个工位实时显示在途任务、心跳与排水状态，任务沿流水线移动。"
-            levels={[
-              { title: '工位', text: '每个 Worker 一座工位，含在途 / 上限与心跳' },
-              { title: '流水线', text: '步骤沿传送带推进，失败步骤原地标红' },
-              { title: '产出', text: '交付产物从出口离开，带哈希与验收结论' },
-            ]}
-          />
-        );
+        // 静态接入极轻外壳：`three` / `@react-three/*` 由壳内 `lazy()` 按需加载，
+        // 首屏 `modulepreload` 因此绝不包含 3D 引擎。
+        return <FactoryView />;
       case 'topology':
         // 静态接入：`TopologyView` 只是轻壳（file 内 `lazy()` 掉引擎层），
         // 所以首屏只多一个几千字节的壳，`@xyflow/react` + dagre 仍按需加载。
@@ -986,7 +974,9 @@ function App() {
               <PlatformTelemetry variant="compact" />
             </div>
             <div className="flex-1">
-              {route.view !== 'overview' && (
+              {/* 工厂视图是全屏沉浸大盘：不渲染常规 `.view-heading`，让画布占满视口。
+                  其余视图一字不变。 */}
+              {route.view !== 'overview' && route.view !== 'factory' && (
                 <div className="viewport pb-0">
                   <div className="view-heading">
                     <div>
