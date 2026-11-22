@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
-import { mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, isAbsolute, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { test } from 'node:test';
+import { after, test } from 'node:test';
 
 // v14a 高并发底座：`scripts/windows.pyw` 的便携 PG 参数、多 Worker 进程数与
 // 「隐性快速路径 + 只读发行不变量」三件事。全部通过 `check-config` 与真实的
@@ -79,8 +79,43 @@ function isolatedEnv(overrides: Record<string, string | undefined>): NodeJS.Proc
   return env;
 }
 
+type LauncherCopy = { dir: string; file: string; dispose: () => Promise<void> };
+
+// 启动器按设计把 `ROOT/.env` 当权威口径（`AAP_WORKER_COUNT` / `AAP_WORKER_CONCURRENCY`
+// / `AAP_RSI_ENABLED` 都读它），而仓库根的 `.env` 是生产配置——本机已写入
+// `AAP_WORKER_COUNT=2` / `AAP_WORKER_CONCURRENCY=16`。直接跑仓库里的 `scripts/windows.pyw`
+// 会让这些用例的解析结果随宿主 `.env` 漂移。因此所有 `check-config` 用例都执行临时目录里的
+// 启动器副本：副本的上级目录就是它解析出的 ROOT，那里没有 `.env`（也绝不会有），
+// 只有用例自己显式写进去时才存在；同时 cwd 也指向该临时根，确保仓库根既不被读也不被写。
+let launcherCopy: Promise<LauncherCopy> | undefined;
+
+function copiedLauncher(): Promise<LauncherCopy> {
+  launcherCopy ??= (async () => {
+    const { dir, dispose } = await tempDir('launcher');
+    await mkdir(join(dir, 'scripts'), { recursive: true });
+    const file = join(dir, 'scripts', 'windows.pyw');
+    await copyFile(launcher, file);
+    // 隔离的前提是副本根没有 `.env`；将来若有人往这里放夹具 `.env`，立刻失败而不是悄悄漂移。
+    assert.equal(existsSync(join(dir, '.env')), false, '临时启动器根不得携带 .env');
+    return { dir, file, dispose };
+  })();
+  return launcherCopy;
+}
+
+// 共用一份副本（内容只读），文件级 after 统一清理；若从未创建则什么也不做。
+after(async () => {
+  const copy = launcherCopy;
+  launcherCopy = undefined;
+  if (copy) await (await copy).dispose();
+});
+
+async function checkConfig(overrides: Record<string, string | undefined>): Promise<Run> {
+  const copy = await copiedLauncher();
+  return run(pythonw, [copy.file, 'check-config'], { cwd: copy.dir, env: isolatedEnv(overrides) });
+}
+
 async function readConfig(overrides: Record<string, string | undefined>): Promise<LauncherConfig> {
-  const result = await run(pythonw, [launcher, 'check-config'], { env: isolatedEnv(overrides) });
+  const result = await checkConfig(overrides);
   assert.equal(result.code, 0, `${JSON.stringify(overrides)} 本应解析成功：${result.stderr}`);
   return JSON.parse(result.stdout) as LauncherConfig;
 }
@@ -89,7 +124,7 @@ async function rejectsConfig(
   overrides: Record<string, string | undefined>,
   pattern: RegExp,
 ): Promise<void> {
-  const result = await run(pythonw, [launcher, 'check-config'], { env: isolatedEnv(overrides) });
+  const result = await checkConfig(overrides);
   assert.equal(result.code, 2, `${JSON.stringify(overrides)} 必须以 2 退出，实际 ${result.code}`);
   assert.match(result.stderr, pattern);
   // fail-closed 必须是「解析期拒绝」：stdout 上不得出现任何看似可用的配置。
