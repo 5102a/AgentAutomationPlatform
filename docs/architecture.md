@@ -47,6 +47,9 @@ flowchart LR
 | RSI 闭环编排与反作弊 | Dev 只读根因归纳、P1 声明式/无凭据子进程插件隔离、确定性反作弊与 Mode A/B 盲审、Tier 0/1/2 元进化漏斗与换代锚定。[根因归纳器](../src/rsi/digester.ts) · [插件沙箱](../src/rsi/plugin-sandbox.ts) · [反作弊门禁](../src/rsi/anti-hack.ts) · [元进化编排器](../src/rsi/meta-loop.ts) |
 | 发行 | 版本打包、校验（含 v2 独立 `uig.bundleSha256` / `uig.fileCount` 摘要）、指针切换与回滚。[发行脚本](../scripts/aap-release.mjs) · [发行类型](../scripts/aap-release.d.mts) · [Windows 启动器](../scripts/windows.pyw) |
 
+M4（v13）在上述模块之上追加六处，详见[下文](#v13m4多-worker零停机迁移护栏领域插件与受控优化器)：多 Worker 池（[workers.ts](../src/postgres/workers.ts)）、零停机迁移静态门禁（[check-migration-safety.mjs](../scripts/check-migration-safety.mjs)）、领域插件注册中心（[registry.ts](../src/plugins/registry.ts) 与 [plugins/](../plugins/compliance-audit/plugin.json)）、多轨优化器（[optimizer-policy.ts](../src/rsi/optimizer-policy.ts)）与工作台运行态面板（[platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx)）。
+
+
 共享事实进入 PostgreSQL。产物字节独立保存，按哈希验收。Agent 私有草稿留在执行会话，跨 Agent 交接把结果和版本写进任务记录。项目知识、静态规则和验收摘要进 Git。
 
 ## 任务和目标契约
@@ -138,5 +141,20 @@ M3（v12）在 v10/v11 的组织、治理与外权威基础上，补上「AAP �
 - **UIG**：v12f 已落地只读 Trace 钻取与自动放行控制面板（[trace-drilldown.tsx](../apps/uig/src/trace-drilldown.tsx)、[auto-policy-panel.tsx](../apps/uig/src/auto-policy-panel.tsx)、共享文案 [labels.ts](../apps/uig/src/labels.ts)），仅经 `@aap/sdk` 调用 `getTraceTree` / `listAutoPolicies` / `upsertAutoPolicy` / `freezeAutoPolicies` / `unfreezeAutoPolicies` / `listAutoPolicyAudit` / `evaluateAutoRelease`；`truncated` 与 `gaps` 在钻取视图里显式可见，自动放行面板带熔断/解冻与审计回读。面板经跨家族 Mode B 盲审并由 [browser.e2e.ts](../tests/browser.e2e.ts) 真实浏览器实测（`pageErrors` 为空，产出 `traceDrilldown` / `autoPolicy` 指标）。
 
 详细契约见[工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取)，运维开关与排障见[操作手册](operations.md#m3-受控编码trace-钻取与自动放行运维)，逐项落地对照见[M3 详细设计第六节](m3-plan.md#六实际落地对照v12-wave-1--2-收口后核对)。
+
+## v13（M4）多 Worker、零停机迁移护栏、领域插件与受控优化器
+
+M4（v13）在 v12 之上补上单机可实证的那一半「多进程协同 / 零停机迁移 / 开放领域插件 / 多轨优化器」。结构变更只追加迁移 `014`；新模块同样遵守 `packages/core` 零第三方依赖与 `apps/uig` 仅消费 `@aap/sdk` 的红线。逐项落地对照（含设计稿与实现的全部差异）见[M4 详细设计第九节](m4-plan.md#九实际落地对照v13-wave-11523-收口后核对)。
+
+- **多 Worker 池与优雅排水**：[workers.ts](../src/postgres/workers.ts) 的 `PgWorkerRegistry` 在只追加迁移 [014_worker_registry_and_fairness.sql](../migrations/014_worker_registry_and_fairness.sql) 的 `worker_heartbeats` / `worker_step_leases` 两张表上工作。`registerOrHeartbeat` 幂等注册（`draining` 是粘性状态，普通心跳不会改回 `active`）；`heartbeat(workerId)` 只刷新 `last_heartbeat_at`，绝不覆写 `status` / `metadata` / `inflight` / `release_sha`，也不复活 `stopped`；`claimFairStep` 在同一事务里做「能力亲和 → 按任务在途运行步骤数升序轮转 → `FOR UPDATE OF t SKIP LOCKED` 单行加锁」，领取后写 `worker_step_leases` 与 `step.claimed` / `step.reclaimed` 事件；`reapDeadWorkerLeases` 在咨询锁 `(92614013, 1)` 下回收失联 Worker 的租约映射。`startWorkerPool`（[main.ts](../src/server/main.ts)）按 `max(1s, min(10s, staleAfterMs/3))` 独立保活，`requestDrain()` 停止领取但继续心跳，在途步骤跑完后 `markStopped` 并以 0 退出。租约与状态仍只写 `steps` 的既有列，未注册的旧 Worker 走原路径，与 v12 逐字节兼容。
+- **零停机迁移静态门禁**：[check-migration-safety.mjs](../scripts/check-migration-safety.mjs) 零依赖、只读、不连库，覆盖七类破坏性 DDL，并对 `DO $$ … $$` 与 `CREATE FUNCTION … AS $$` 的 PL/pgSQL 块体**递归扫描**（块内 DDL 拦截、动态 `EXECUTE` 拒绝）；`DROP TRIGGER|POLICY|RULE` 单列 `drop-guard-object`；历史 `002` / `012` 以「文件名 + LF SHA-256 + 违例码白名单」双锁放行。它同时被 [check-harness.mjs](../scripts/check-harness.mjs) 的 `checkMigrationSafety` 直接调用，因此 `harness-check` 已包含该门禁；`pnpm run migration-check` 可单独执行。
+- **开放领域插件注册中心**：[registry.ts](../src/plugins/registry.ts) 的 `loadDomainPlugins` 扫描 `plugins/<id>/`，对 `domain-plugin-v1` 严格清单、目录名与 `pluginId` 一致性、工作流命名空间、入口路径围栏、符号链接 `realpath` 逃逸与入口 LF 归一 SHA-256 逐项 fail-closed；`buildPluginWorkflows` 把插件转成标准 `prepare → execute → verify` 工作流；`runPluginEntry` 一次性读入并核验入口字节，执行其 `0o444` 只读副本（消除 TOCTOU），经 `windows.pyw tree-argv` 在 Win32 Job Object 里运行，只用 `buildPluginSandboxEnv` 的最小系统变量白名单。`external-action` 插件注册期必须注入守卫，`createLedgerDomainPluginActionGuard` 的 `authorize` 只做审批 + `PgLedger.reserve`，`settle` 才按真实回执收敛。首个真实插件 [plugins/compliance-audit/](../plugins/compliance-audit/plugin.json) 提供 `plugin.compliance-audit.v1`。`plugins/` 整体在 TCB 内；注册中心用 `pluginEntryTcbProtected` 只放行「本插件自身目录内」的入口，越出即拒（见 [4.7](m4-plan.md#47-plugins-入-tcb-与注册中心的唯一跨分支耦合)）。
+- **多轨受控优化器（纯函数）**：[optimizer-policy.ts](../src/rsi/optimizer-policy.ts) 的 `readMultiTrackSnapshot` 只读投影既有 `rsi_experiments` / `rsi_epoch_budgets` 得到四轨（`general` / `repo-aap` / `uig` / `business`）状态；`planNextTrackAllocation` 做确定性轮转裁决（`round_robin_rotation` / `single_eligible_track` / `all_tracks_halted`，带 `digest`），单轨配额耗尽或 STOP 只停该轨、不连坐；`auditOptimizerProposal` 是零放宽的纯函数审计（TCB / 门禁放宽 / 阈值越界 / 非法档位 / 跨层 / 缺证据 / 结构非法七类拒绝码），阈值放宽方向强制人工审批。**不增新表**：审计结论由调用方决定落盘或上报。
+- **HTTP API 与 SDK**：[http.ts](../src/server/http.ts) 新增六条端点——`GET /api/v1/workers?staleAfterMs=`、`POST /api/v1/workers/:id/drain`、`POST /api/v1/workers/reap`、`GET /api/v1/plugins`、`GET /api/v1/rsi/optimizer/tracks`、`POST /api/v1/rsi/optimizer/audit-proposal`；未装配对应仓储时整组返回 503。[SDK](../packages/sdk/src/index.ts) 对应 `listWorkers` / `drainWorker` / `reapDeadWorkers` / `listDomainPlugins` / `getOptimizerTracks` / `auditOptimizerProposal`，类型见 [SDK 类型](../packages/sdk/src/types.ts)。
+- **发行自带启动器**：[aap-release.mjs](../scripts/aap-release.mjs) 的 `SOURCES` 追加**单文件** `scripts/windows.pyw` 并由 `entry.launcher` 声明，`MANAGED_ROOTS_V2` 追加 `plugins` 与 `scripts`（`scripts/` 目录内只允许启动器，夹带任何打包工具或验收脚本一律按清单外条目拒绝）；发行根出现 `.local/` 时给出可操作报错。[windows.pyw](../scripts/windows.pyw) 支持 `AAP_LAUNCHER_ROOT` 显式覆盖，模块顶层不再创建任何目录或日志。清单版本仍是 v2，v1 与早期 v2 发行逐字节保持原校验路径。
+- **UIG**：[platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx) 一个面板承载 Worker 池、领域插件目录与多轨优化器三块只读投影，**默认折叠、折叠态不发任何请求**；三块各自独立三态，任一块读取失败即作废旧快照并显示「状态未知（读取失败）」，Worker 块未知时禁用排水与回收按钮（fail-closed）。仅经 `@aap/sdk`，`pageErrors` 为空由 [browser.e2e.ts](../tests/browser.e2e.ts) 实测。
+
+详细契约见[工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏领域插件与受控优化器)，运维步骤见[操作手册](operations.md#m4-多-worker-池零停机迁移门禁与领域插件运维)。
+
 
 

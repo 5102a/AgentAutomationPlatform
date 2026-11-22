@@ -4,7 +4,7 @@
 
 本文是 M4（v13）的落地设计与文件互斥工单表。承接基线是 v12 双通道不可变上线 `ab18f1326709125af0d8a2c24be5c4b387c370de`，真实回执见[发布验收证据](history/releases.md#回执跟踪)与[结构化回执](evidence/2026-11-21.json)的 `m3FinalVerification`。
 
-> **本文的性质**：这是**计划**，不是落地对照。文中代码字体书写的路径（例如 `src/postgres/workers.ts`）都是**计划新建**，在 Wave 1 交付前并不存在，因此一律不写成 Markdown 链接，避免制造死链。凡引用**已存在**的源码、迁移与文档，一律给出真实相对链接。落地后按 M3 的先例补一节「实际落地对照」，以源码为准。
+> **本文的性质**：第一至八节保留 M4 立项时的**设计与工单表**。文中代码字体书写的路径（例如 `src/postgres/workers.ts`）在 Wave 1 交付前并不存在，因此一律不写成 Markdown 链接，避免制造死链。落地的真实形状、字段名、路由与差异逐条列在[第九节「实际落地对照」](#九实际落地对照v13-wave-11523-收口后核对)——**凡与源码冲突，一律以第九节与源码为准**。
 
 ## 一、M4 主题、承接基线与验收边界
 
@@ -21,6 +21,9 @@ M3（v12）已把「AAP 自己研发交付」的闭环跑通并上线：`agent.c
 | 线上 | `GET /api/v1/health`（`ok: true`）与 `GET /api/v1/version` 精确返回 v12 SHA | `m3FinalVerification.release.live` |
 | 自举 | 固定基线 `292fc51`、隔离 worktree、双轮 `dogfoodPassed: true` | `m3FinalVerification.sections.selfHostingReviewLoop` |
 | 硬红线 | 不可逆外部副作用由 `isIrreversibleSideEffect` 代码常量豁免自动放行；锁 `(92614012, 1)` | [auto-policy.ts](../src/postgres/auto-policy.ts) |
+
+> 上表是**立项时**的 v12 基线快照。M4 落地后的真实数字见[第九节](#九实际落地对照v13-wave-11523-收口后核对)：迁移 **14 份**（`001`–`014`）、回归 **43 份**、`harness-check` 迁移 **14 份**。
+
 
 ### 1.2 M4 四大板块与不做项
 
@@ -78,7 +81,24 @@ M4 一次收口四件事，全部可在本机真实 PostgreSQL 与多进程下�
 
 ### 2.2 `migrations/014_worker_registry_and_fairness.sql`
 
-只追加，不改动 `001`–`013` 与既有表结构；独占咨询锁键 `92614013`（键空间见 2.3）。全部是**纯 Expand**：新增两张表（含其自身的普通索引）、给既有 `tasks` 加两个**无默认值**的可空列，没有任何 `DROP` / `RENAME` / `SET NOT NULL` / 既有表索引，因此旧版 Worker 在迁移提交后的整个窗口里继续按原 SQL 工作。既有表上的调度索引另见 2.2.1 的 `016`。
+> **实际落地（以此为准）**：最终只落了**一份**迁移 `014`，表名与设计稿不同。
+> 真实两张表是 `worker_heartbeats`（`worker_id` / `host` / `pid` / `capabilities jsonb` /
+> `max_concurrency` / `inflight` / `status ∈ {active,draining,stopped}` / `release_sha` /
+> `started_at` / `last_heartbeat_at` / `drained_at` / `metadata`，索引
+> `idx_worker_heartbeats_status_hb(status, last_heartbeat_at DESC)`）与
+> `worker_step_leases`（`step_id` 主键 + `worker_id` 外键 + `attempt` + `claimed_at`，
+> `ON DELETE CASCADE`，索引 `idx_worker_step_leases_worker`）。**没有** `worker_registry`、
+> `step_claims`、`tasks.project_id` / `tasks.root_task_id` 两个可空列，也**没有** `015`
+> （优化器轨道策略）与 `016`（`tasks_sched` 并发索引）：四轨优化器直接读既有的
+> `rsi_experiments` / `rsi_epoch_budgets`，`migrate.ts` 仍是单一事务 + `NON_TRANSACTIONAL`
+> 不存在。公平性不是靠额外列分桶，而是在领取 SQL 里按「同一任务当前在途运行步骤数升序 →
+> `tasks.created_at` → `steps.position`」排序（见 2.4）。心跳保活是 Wave 3 追加的：
+> `PgWorkerRegistry.heartbeat(workerId)` 只刷新 `last_heartbeat_at`，绝不覆写 `status`
+> 等其余列，由 `startWorkerPool` 的独立定时器按 `max(1s, min(10s, staleAfterMs/3))` 驱动。
+>
+> 下面这段是立项时的设计稿，保留以说明取舍理由；**不要**照它建表。
+
+只追加，不改动 `001`–`013` 与既有表结构；独占咨询锁键 `92614013`（键空间见 2.3）。全部是**纯 Expand**：只新建两张**新表**（含其自身的普通索引），不改 `tasks` 表，因此旧版 Worker 在迁移提交后的整个窗口里继续按原 SQL 工作。
 
 ```sql
 -- 只追加（M4 / v13a）。旧版 Worker 不认识这些对象时照常读写 tasks/steps。
@@ -126,6 +146,8 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 2.2.1 迁移执行机制：事务约束决定索引写法（关键前置）
 
+> **实际落地（以此为准）**：本节的三条决定**没有落地**。`migrate.ts` 仍是「单一事务 + `pg_advisory_xact_lock(92614001)`」，**没有** `NON_TRANSACTIONAL` 登记，**没有** `016_tasks_sched_index.sql`，`tasks` 表也没有新增任何列。真正的取舍是：`014` 只建两张**新表**并只对新表建普通索引（空表建索引瞬时完成，无锁竞争），既有表完全不动——这既满足「纯 Expand」，也不需要先去改执行器。下面保留立项时的分析，用于解释「为什么最终没有走 `CONCURRENTLY` 那条路」。
+
 [migrate.ts](../src/postgres/migrate.ts) 把**全部**迁移包在一个 `BEGIN … COMMIT` 里，且先取 `pg_advisory_xact_lock(92614001)`。这意味着：
 
 - **`CREATE INDEX CONCURRENTLY` 与 `DROP INDEX CONCURRENTLY` 在事务块内直接报错**（`CREATE INDEX CONCURRENTLY cannot run inside a transaction block`），因此 3.2 第 7 类要求的「非并发索引一律拦截」在本仓库当前的迁移执行器下**无解**——正确写法不存在，除非先改执行器。
@@ -148,7 +170,16 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 2.3 `src/postgres/workers.ts` 与领取契约
 
-新增模块导出：`PgWorkers`（`register` / `heartbeat` / `drain` / `reap` / `list` / `get` / `releaseClaimsOf`）、纯函数 `selectClaimCandidate`（SQL 片段与参数）与 `assertWorkerId`。`PgTasks.claim` 改为接受可选的 `{ workerId, capabilities, concurrency }`，**未传时行为与 v12 逐字节一致**（`backendId = 'local'`、原 SQL、原事件），保证 37 份既有回归不动。
+> **实际落地（以此为准）**：模块导出的是 `PgWorkerRegistry`，方法为 `register` /
+> `registerOrHeartbeat` / `heartbeat` / `requestDrain` / `resumeWorker` / `markStopped` /
+> `listWorkers` / `getWorker` / `reapDeadWorkerLeases` / `claimFairStep` / `releaseStep`；
+> 常量 `WORKER_POOL_LOCK = 92614013`、`WORKER_POOL_LOCK_KEY = 1`、`WORKER_STATUSES`、
+> `WORKER_MAX_CONCURRENCY = 64`、`DEFAULT_STALE_AFTER_MS = 30_000`，错误类型
+> `WorkerRegistryError`。**不存在** `PgWorkers`、`selectClaimCandidate`、`assertWorkerId`，
+> 也没有改 `PgTasks.claim` 的签名：公平领取是独立方法 `claimFairStep`，未调用时
+> `PgTasks.claim` 逐字节保持 v12 行为。
+
+新增模块导出：`PgWorkers`（`register` / `heartbeat` / `drain` / `reap` / `list` / `get` / `releaseClaimsOf`）、纯函数 `selectClaimCandidate`（SQL 片段与参数）与 `assertWorkerId`。`PgTasks.claim` 改为接受可选的 `{ workerId, capabilities, concurrency }`，**未传时行为与 v12 逐字节一致**（`backendId = 'local'`、原 SQL、原事件），保证既有回归不动。
 
 锁键登记（模块注释与 `policy.ts` 同级维护，值不得重复）：
 
@@ -170,6 +201,8 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 2.4 能力亲和、公平轮转与负载感知
 
+> **实际落地（以此为准）**：`claimFairStep` 在**一个** `db.transaction` 里做三件事，与下文三步口径一致但实现更简单：① `JOIN plans` 后按 `s.capability = ANY($1::text[])` 过滤（能力亲和，空能力集天然领不到任何步骤）；② 排序键是「同一任务当前 `running` 且未过租约的步骤数 `ASC` → `t.created_at` → `s.position` → `s.id`」，即**负载感知的公平轮转**，未按项目分桶（没有 `project_key`）；③ `FOR UPDATE OF t SKIP LOCKED` 抢不到即返回 `null`，不重试、不阻塞。领取成功后同一事务写 `worker_step_leases` 与 `worker_heartbeats.inflight+1`，并追加 `step.claimed` / `step.reclaimed` 事件（与 `PgTasks.finish` 的 attempt 围栏同源）。没有独立的 `in_flight` / `utilization` 列，在途数由 `worker_step_leases` 关联计数得出。
+
 领取过程在一个事务里分三步，全部确定性：
 
 1. **能力亲和**。候选集只保留 `s.capability = ANY($caps)` 的步骤。空能力集的 Worker 只领取 `workflow` 不声明能力的步骤（不可能出现），因此**空集 Worker 一律不领取**并打一行 `worker.idle_no_capability` 日志——宁可空转也不误领。
@@ -180,22 +213,30 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 2.5 失联僵尸接管与围栏
 
-**判定**：`reap` 在 `(92614013, 1)` 事务锁下扫描 `status IN ('active','draining') AND heartbeat_at < now() - 3 × lease` 的 Worker，置 `lost`、写 `worker.lost` 事件、删除其全部 `step_claims`。步骤本身**不做任何改写**：`steps.lease_until` 过期后，既有 `runnable` 谓词（[001_tasks.sql](../migrations/001_tasks.sql) 的 `s.lease_until <= clock_timestamp()`）天然让它重新可领取。
+**判定（实际落地）**：`reapDeadWorkerLeases({ staleAfterMs })` 在 `(92614013, 1)` 事务锁下扫描 `status <> 'stopped'` 且 `last_heartbeat_at < now() - staleAfterMs`（默认 30s）的 Worker，删除其全部 `worker_step_leases`、把 `inflight` 归零并返回 `{ reapedWorkers, releasedStepCount }`。步骤本身**不做任何改写**：`steps.lease_until` 过期后，既有 `runnable` 谓词（[001_tasks.sql](../migrations/001_tasks.sql) 的 `s.lease_until <= clock_timestamp()`）天然让它重新可领取。`worker.drain_timeout` 与 `abandoned` 之外，没有额外的事件族。
 
-**围栏**：不发明第二套围栏。既有 `finish` 的 `attempt = $2` 相等判断已经把「复活的旧 Worker 的迟到回执」挡在外面并写 `step.late_receipt`（[tasks.ts](../src/postgres/tasks.ts)）。`fencing_epoch` 只围栏 `register` / `heartbeat`：同一 `worker_id` 被新进程复用时会递增 epoch，旧进程的后续心跳一律被拒（`heartbeat` 返回 `false` → 进程自行退出）。
+**围栏（实际落地）**：沿用 `PgTasks.finish` 的 `attempt = $2` 相等判断，把「复活的旧 Worker 的迟到回执」挡在外面并写 `step.late_receipt`。`worker_heartbeats` **没有** `fencing_epoch` 列；同 `worker_id` 被新进程复用时靠 `register` 的 UPSERT 语义与 `status` 粘性（`draining` 不会被普通心跳改回 `active`，只能 `resumeWorker`）保证，旧进程后续心跳若命中 `stopped` 行返回 `false`，进程据此自行退出。
 
 **如实声明的一致性问题**：多 Worker 提供的是**至少一次执行、至多一次采纳**。「同一任务不会被两个 Worker 同时推进到 `done`」由 attempt 围栏保证；「同一外部副作用不会被执行两次」由 `PgLedger` 的幂等键与四步状态机保证（v11 已实测）。文档与 DoD 都不声称 exactly-once 执行。
 
 ### 2.6 `draining` 优雅排水
 
-- 入口：`POST /api/v1/workers/:id/drain`（Wave 2 接线）。写 `status = 'draining'`、`drain_requested_at`；写之前核对调用方身份，不允许 Worker 给自己排水之外的写操作。
-- Worker 侧：`work()` 每轮先读自己的 `status`，`draining` 时**停止领取**，但继续心跳与续租；在途步骤全部结束后把 `status = 'stopped'`、`stopped_at = clock_timestamp()` 并返回，进程以 0 退出。
-- 超时：`AAP_WORKER_DRAIN_DEADLINE_MS`（默认 600000，上限 3600000）。到点仍有在途步骤则放弃它们（停止续租，等租约自然过期被接管），并在 `worker.drain_timeout` 事件里写 `abandoned: n`。**绝不强杀在途步骤后声称完成**；放弃数如实可见。
+- 入口：`POST /api/v1/workers/:id/drain`（Wave 2 已接线）。写 `status = 'draining'`、`drained_at`；未注册的 `id` 返回 404，其余入参非法返回 400。粘性状态：普通心跳不会把它改回 `active`，只能显式 `resumeWorker` 或换一个新 `worker_id` 重新注册。
+- Worker 侧：`startWorkerPool` 每轮先看本进程是否已被要求排水（信号触发 `requestDrain()`），`draining` 时**停止领取**，但继续心跳；在途步骤全部结束后 `markStopped`，`status = 'stopped'`、交还全部 `worker_step_leases` 并返回，进程以 0 退出。第二次信号走 `forceStop()`：立刻中止在途执行，回执不会被伪造，租约到期后由他人接管。
+- 超时：`AAP_WORKER_DRAIN_DEADLINE_MS`（默认 600000，上限 3600000）。到点仍有在途步骤则放弃它们（停止续租，等租约自然过期被接管），写 `worker.drain_timeout` 事件，并在 `worker.stopped` 汇总与 `WorkerRunSummary` 里给出 `abandoned: n`。**绝不强杀在途步骤后声称完成**。
 - 排水与发行：v3 激活流程（板块 ②）把「全部 Worker 进入 `draining` → 全部 `stopped` → 停机 → 切指针」作为标准步骤，使迁移的 Contract 阶段有可观测的前置条件（见 3.3）。
+
+> **实际落地差异**：`stopped_at` 列名实为 `drained_at`；`requestDrain` 的 HTTP 入口没有额外的调用方身份校验（沿用本机 API 边界）。
 
 ### 2.7 板块 ① 独立验收
 
-`tests/worker-registry.test.ts`（真实 PostgreSQL）覆盖：能力亲和、公平轮转偏差界、`SKIP LOCKED` 并发领取零重复、接管后迟到回执落 `late_receipt`、`draining` 拒绝新领取与 `abandoned` 计数、`fencing_epoch` 拒绝旧进程心跳。多进程故障转移压测在 Wave 2 的 `tests/worker-failover.test.ts`，见 6.3。
+> **实际落地（以此为准）**：测试文件名与设计稿不同。真实回归为
+> [worker-pool.test.ts](../tests/worker-pool.test.ts)（单进程池：保活定时器、排水、僵尸回收、
+> `metadata` 省略保留现值）、[multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts)
+> （多进程故障转移与优雅排水压测）与 [m4-api-sdk.test.ts](../tests/m4-api-sdk.test.ts)（HTTP/SDK 投影）。
+> **没有** `tests/worker-registry.test.ts` 与 `tests/worker-failover.test.ts` 两个文件名。
+
+`tests/worker-pool.test.ts`（真实 PostgreSQL）覆盖：能力亲和、负载感知公平领取、`SKIP LOCKED` 并发领取零重复、接管后迟到回执落 `late_receipt`、`draining` 拒绝新领取与停机收敛、心跳保活不覆写 `status`。多进程故障转移压测在 [multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts)，见 6.3。
 
 ## 三、板块 ②：零停机 Expand-Contract 迁移护栏与发行内置启动器
 
@@ -205,6 +246,20 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 - **发行包不含启动器**。[aap-release.mjs](../scripts/aap-release.mjs) 的 `SOURCES` 只有 `dist` / `packages/*/dist` / `migrations` / `package.json` / `pnpm-lock.yaml`，`scripts/` 完全不进包；v12 只能靠 [main.ts](../src/server/main.ts) 的 `resolveWindowsLauncher` + `AAP_CODE_LAUNCHER` 让运维手工指路，发行目录自身无法独立启动。
 
 ### 3.2 `scripts/check-migration-safety.mjs` 的七类拦截
+
+> **实际落地（以此为准）**：[check-migration-safety.mjs](../scripts/check-migration-safety.mjs)
+> 已落地并登记为 `pnpm run migration-check`，同时被 [check-harness.mjs](../scripts/check-harness.mjs)
+> 的 `checkMigrationSafety` 直接 `import` 调用（即 `harness-check` 已包含它，不必再单独跑）。
+> 相对设计稿的**加强项**：⑦ `DO [LANGUAGE …] $tag$ … $tag$` 与 `CREATE [OR REPLACE] FUNCTION … AS $tag$`
+> 的块体被按 PL/pgSQL 口径**递归扫描**，块内 DDL 一律拦截，动态 `EXECUTE` 直接报
+> `dynamic-execute-forbidden`（静态无法证明安全）；`DROP TRIGGER|POLICY|RULE` 单列为
+> `drop-guard-object`（防止迁移静默摘掉只追加表的防篡改触发器）；`RENAME` 简写、
+> `TRUNCATE [TABLE]`、`ALTER TABLE … SET SCHEMA`、`ALTER COLUMN … SET NOT NULL`、
+> `ADD CONSTRAINT … CHECK` 缺 `NOT VALID` 全部补齐；`ADD COLUMN … DEFAULT` 只放行确定的
+> 非 NULL 常量字面量（`DEFAULT NULL` → `add-column-default-null`，`DEFAULT (1/0)` / `nextval(...)`
+> → `add-column-default-unsafe`）。历史例外采用**双锁**：`文件名 + LF SHA-256 + 违例码白名单`
+> 三重锁定，只登记已上线的 `002_generic_plans.sql`（删列 + `SET NOT NULL`）与
+> `012_rsi_scope_layers.sql`（`CHECK` 缺 `NOT VALID`），改动任一字节即失效。当前 14 份迁移零违规。
 
 零第三方依赖、只读、不连数据库、不执行任何项目代码；默认扫描 `migrations/*.sql`，`--root <目录>` 可指向工作树副本，`--json` 输出机器可读结果。
 
@@ -249,6 +304,16 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 3.4 `scripts/aap-release.mjs` v3：内置启动器与 v1/早期 v2 兼容
 
+> **实际落地（以此为准）**：清单版本仍是 **2**，没有升到 3，也**没有** `entry.scripts`
+> 整目录根。真实做法是：`SOURCES` 追加**单文件** `['scripts/windows.pyw', 'scripts/windows.pyw']`，
+> 由 `entry.launcher` 声明；`MANAGED_ROOTS_V2` 追加 `plugins` 与 `scripts`（`scripts` 只在
+> 清单确实登记了启动器时才允许存在，且目录内只允许那一个文件，夹带打包工具或验收脚本一律
+> 按清单外条目拒绝）。v1 与早期 v2 发行仍按各自清单实际声明的根比对，向下兼容代价为零行。
+> `scripts/windows.pyw` 的两处改造（`AAP_LAUNCHER_ROOT` 显式覆盖、发行根出现 `.local/`
+> 时给出可操作报错）已落地；`verifyRelease` 也接受 `entry.launcher`。设计稿中的
+> 「`verifyRelease` 接受 `1 | 2 | 3`」与「`entry.scripts` 受控子集」**未落地**——因为没必要：
+> 单文件启动器 + 既不引入脚本目录也不引入新清单版本就解决了「发行自带启动器」这一目标。
+
 目标：发行目录**自带**启动器与校验器，能在没有源码检出的主机上独立 `start`，同时保持 v1 与早期 v2 回滚完全可用。
 
 - **清单版本 3**：`packRelease` 产出 `version: 3`；`verifyRelease` 接受 `1 | 2 | 3`（[aap-release.mjs](../scripts/aap-release.mjs) 当前只接受 `1 | 2`，必须同时放宽，否则新清单无法 `verify`）。
@@ -263,7 +328,12 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 3.5 板块 ② 独立验收
 
-`tests/migration-safety.test.ts` 对七类各给一条正例（拒绝）与一条反例（放行），并断言白名单内的 `001`–`016` 实跑 `exit 0`。`tests/release.test.ts` 增补：v3 清单可 `pack` / `verify` / `activate`，`entry.launcher` 在清单内；**v1 与早期 v2 发行仍可 `verify` / `activate` / `rollback`**；发行目录内直接起一次启动器并回读 `GET /api/v1/version` 等于该 SHA。
+> **实际落地（以此为准）**：[migration-safety.test.ts](../tests/migration-safety.test.ts)
+> 对七类各给正例（拒绝）与反例（放行），并断言历史双锁（`002` / `012`）与现有 14 份迁移实跑
+> `exit 0`；[harness.test.ts](../tests/harness.test.ts) 另有一条「往树里加一条 `DROP TABLE`
+> 迁移必须被 `harness-check` 拦下」的端到端用例。[release.test.ts](../tests/release.test.ts)
+> 覆盖 `entry.launcher` 在清单内、发行 `scripts/` 目录只允许启动器、`verifyRelease` 对发行根
+> `.local/` 的可操作报错，以及 v1 与早期 v2 发行仍可 `verify` / `activate` / `rollback`。
 
 ## 四、板块 ③：开放领域插件注册中心与沙箱化领域适配器
 
@@ -283,76 +353,159 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 4.2 `domain-plugin-v1` 清单与校验
 
-`src/plugins/registry.ts` 导出 `PluginRegistry`（`load` / `list` / `get` / `capabilities`）、`parsePluginManifest`、`assertPluginDigests`、`PluginRejected`（固定原因码）。清单结构（严格 schema，`additionalProperties: false`）：
+> **实际落地（以此为准）**：[registry.ts](../src/plugins/registry.ts) 导出
+> `loadDomainPlugins` / `buildPluginWorkflows` / `buildPluginWorkflow` / `runPluginEntry` /
+> `validatePluginPayload` / `pluginInputSchema` / `readTrustedPluginEntry` /
+> `assertPluginEntryTrusted` / `createLedgerDomainPluginActionGuard` / `domainPluginSha256Bytes` /
+> `pluginEntryTcbProtected`，以及常量 `DOMAIN_PLUGIN_SCHEMA` / `PLUGIN_SAFE_ENV_NAMES` /
+> `EXTERNAL_ACTION_APPROVAL_FIELD` 等与错误类型 `DomainPluginError`（带稳定 `reason`）。
+> **没有** `PluginRegistry.load/invoke`、`parsePluginManifest`、`assertPluginDigests` 这几个名字。
+> 清单是**严格 flat 结构**（`additionalProperties: false`）：`schema` / `pluginId` / `workflow`
+> （`plugin.<id>.v<n>`）/ `title` / `description` / `version` / `kind`（`readonly-local` |
+> `external-action`）/ `entry`（插件目录内相对 `.mjs`）/ `entrySha256` / `timeoutMs` /
+> `maxOutputBytes` / `inputFields[]`。**没有** `id`、`runtime`、`capabilities`、`externalActions`、
+> `files[]` 这几个字段——「入口摘要」取代了全量 `files[]`，目录内文件集合不做等值断言。
+> 入口摘要按 **LF 归一**的 SHA-256 计算（与 `migrate.ts` 的迁移摘要同口径），避免 Windows
+> 上 `core.autocrlf` 把合法插件误判成被篡改。
+
+清单结构如下（与实际 `plugins/compliance-audit/plugin.json` 同形）：
 
 ```json
 {
   "schema": "domain-plugin-v1",
-  "id": "plugin.compliance-audit.v1",
+  "pluginId": "compliance-audit",
+  "workflow": "plugin.compliance-audit.v1",
+  "title": "合规审计（敏感凭据与必备条款）",
+  "description": "只读扫描一份文档……",
   "version": "1.0.0",
+  "kind": "readonly-local",
   "entry": "run.mjs",
-  "runtime": { "kind": "node", "argv": [] },
-  "capabilities": ["plugin.compliance-audit.evaluate"],
-  "timeoutMs": 30000,
+  "entrySha256": "<64 hex，LF 归一>",
+  "timeoutMs": 10000,
   "maxOutputBytes": 262144,
-  "externalActions": [],
-  "files": [{ "path": "run.mjs", "sha256": "<64 hex>" }]
+  "inputFields": [
+    { "name": "documentTitle", "type": "string", "required": true, "description": "…" },
+    { "name": "content", "type": "string", "required": true, "description": "…" },
+    { "name": "requiredClauses", "type": "string[]", "required": true, "description": "…" }
+  ]
 }
 ```
 
-`load()` 的拒绝清单（每条一个稳定原因码，供负样本断言）：
+`loadDomainPlugins` 返回 `{ plugins, rejected }`，拒绝项带稳定原因码（`RejectedDomainPlugin.reason`）。实际原因码集合：
 
 | 原因码 | 判据 |
 | --- | --- |
+| `plugin_root_missing` / `plugin_root_not_directory` | 插件根不存在或不是目录 |
+| `plugin_dir_unreadable` | 插件目录 `realpath` 失败 |
+| `plugin_manifest_missing` / `plugin_manifest_unreadable` | `plugin.json` 不存在或读不出 |
 | `plugin_manifest_too_large` | 清单 > 64 KiB |
-| `plugin_manifest_schema` | 字段缺失/多余/类型错/`schema` 不等于 `domain-plugin-v1` |
-| `plugin_id_invalid` | 不匹配 `^plugin\.[a-z0-9][a-z0-9-]*\.v[0-9]+$` |
-| `plugin_id_duplicate` | 同 id 注册两次 |
-| `plugin_path_escape` | `entry` / `files[].path` 含 `..`、绝对路径、盘符、反斜杠 |
-| `plugin_symlink_escape` | `realpath` 后不在 `plugins/<id>/` 之内（先 `realpath` 再判，不判字面路径） |
-| `plugin_tcb_path` | 任一文件命中 `isTcbProtected` |
-| `plugin_extension` | 扩展名不在 `.mjs` / `.json` / `.md` |
-| `plugin_digest_mismatch` | 任一 `files[]` 的 SHA-256 与磁盘不符 |
-| `plugin_file_set_mismatch` | 磁盘文件集合与 `files[]` 不相等（多一个或少一个都拒） |
-| `plugin_entry_not_declared` | `entry` 不在 `files[]` 中 |
-| `plugin_external_requires_approval` | `externalActions` 非空但未声明合法的 `approvalKind` |
-| `plugin_argv_shell_string` | `runtime.argv` 含 shell 元字符；只允许参数数组 |
+| `plugin_manifest_invalid_json` | 清单非法 JSON |
+| `plugin_manifest_schema_invalid` | 字段缺失/多余/类型错/`schema` 不等于 `domain-plugin-v1` |
+| `plugin_id_directory_mismatch` | 清单 `pluginId` 与目录名不一致 |
+| `plugin_workflow_reserved` / `plugin_workflow_namespace_mismatch` | 工作流落在 `local.` / `mv.` / `agent.` / `rsi.` 保留命名空间，或不是 `plugin.<pluginId>.v<n>` |
+| `plugin_input_field_duplicate` / `plugin_input_field_reserved` | 输入字段重名，或只读插件声明了保留字段 `approvalId` |
+| `plugin_approval_field_required` | `external-action` 插件未声明必填 `string` 字段 `approvalId` |
+| `plugin_entry_path_invalid` | `entry` 含 `..`、绝对路径、盘符、反斜杠、非 `.mjs` |
+| `plugin_entry_missing` / `plugin_entry_not_file` | 入口不存在或不是普通文件 |
+| `plugin_entry_tcb_protected` | 入口落在本插件目录之外，或占用 `src/` / `scripts/` 等保留命名空间（见 4.7） |
+| `plugin_symlink_escape` | `realpath` 后目录或入口不在 `plugins/<id>/` 之内 |
+| `plugin_entry_sha256_mismatch` | 入口 LF 归一摘要与清单不符（加载期与每次执行前都核验） |
+| `plugin_id_conflict` / `plugin_workflow_conflict` | 同名插件/工作流冲突（后者被拒，合法者保留） |
+| `plugin_inspect_failed` | 非预期异常（兜底） |
 
-插件目录内**不得**出现符号链接、二进制载荷或 `src/` 引用；Wave 1 在 `plugins/` 上加一条结构守卫（见 4.6），与 `harness-check` 的业务层守卫同型。
+运行期另有 `plugin_payload_invalid` / `plugin_payload_unknown_field` / `plugin_payload_missing_field` / `plugin_payload_type_invalid` / `plugin_payload_too_large`、`plugin_output_invalid_json` / `plugin_output_invalid_shape` / `plugin_output_limit_exceeded` / `plugin_output_missing`、`plugin_timeout` / `plugin_run_failed`、`plugin_plan_mismatch`、`plugin_artifact_conflict`、`external_action_guard_required` / `external_action_blocked`、`plugin_launcher_missing` / `plugin_launcher_invalid` / `plugin_node_invalid` / `plugin_pythonw_invalid` 等稳定原因码。
+
+插件目录内**不得**出现符号链接、二进制载荷或 `src/` 引用；`plugins/` 整体在 TCB 内（`TCB_IMMUTABLE_PATHS`），RSI 与 `agent.code-worktree.v1` 一律不得写入（见 4.7）。
 
 ### 4.3 执行契约与隔离能力（如实声明边界）
 
-执行只走一条路径：`PluginRegistry.invoke(id, capability, input, { signal, taskId, projectId })`。
+> **实际落地（以此为准）**：唯一执行入口是 `runPluginEntry(plugin, payload, options)`，
+> 由 `buildPluginWorkflow` 的 `prepare → execute → verify` 三步能力调用；HTTP 侧不暴露
+> 「直接 invoke 一个插件」的端点。输入与输出都走本次运行专属临时目录里的 JSON 文件
+> （`--input` / `--output`），**不是** stdin/stdout——这样避免命令行长度限制与参数注入，
+> 也避免插件把 stdout 刷屏撑爆缓冲。Windows 上经
+> `pythonw scripts/windows.pyw tree-argv <秒> <workDir> <cancelMarker> <node> entry.mjs …`
+> 启动：子进程在 Win32 Job Object（`KILL_ON_JOB_CLOSE`）里创建，超时/取消时整棵进程树一起终止；
+> 取消通过运行目录里的标记文件传播。POSIX 上直接 `execFile(node, argv)`。
 
-- 输入：JSON 写 stdin，≤ 1 MiB；输出：stdout 单个 JSON 对象，≤ `maxOutputBytes`；stderr 只保留前 4 KiB 进回执。
-- 进程：Windows 上经 `windows.pyw tree-argv`（Job Object + `KILL_ON_JOB_CLOSE`）启动，确保**整棵进程树**在超时或取消时被杀；Unix 上绝对路径 + 参数数组 + `windowsHide` 等价设置。
-- 环境：`buildCredentialFreePluginEnv(process.env)`，`AAP_*` / `PG*` / `DATABASE_URL` / `GIT_*` / `*_KEY` / `*_TOKEN` / `*_SECRET` / `T3CODE_*` 全部剥离。
-- 校验：输出必须通过 TypeBox `outputSchema`（清单内嵌）；不通过即 `plugin_output_schema` 失败。
-- 产物：插件**不写盘**。它只回 JSON，由平台侧原子落盘（临时文件 + fsync + hard link）并计算 SHA-256；这与 v12 交付物的原子落盘契约一致。
+执行只走一条路径：`runPluginEntry(plugin, payload, options)`。
+
+- 输入：JSON 写 `--input` 指定文件（≤ 一轮 envelope），输出：插件写 `--output` 指定的单个 JSON 对象，≤ `maxOutputBytes`；stderr 只保留前 200 字符进错误消息。
+- 进程：Windows 上经 `windows.pyw tree-argv`（Job Object + `KILL_ON_JOB_CLOSE`）启动，确保**整棵进程树**在超时或取消时被杀；子进程 cwd 固定为隔离工作目录，不是插件发布目录。
+- **防 TOCTOU**：入口一次性读入内存并核对 LF 归一摘要，执行的是这份字节在本次运行专属目录里的只读副本（`0o444`），写入后再核验一次；`finally` 中恢复可写并整目录重试清理。核验的字节与执行的字节是同一份。
+- 环境：`buildPluginSandboxEnv(process.env)`，只保留 `PATH` / `PATHEXT` / `ComSpec` / `SystemRoot` / `WINDIR` / `TEMP` / `TMP`；`AAP_*` / `PG*` / `DATABASE_URL` / `ANTHROPIC_*` / `OPENAI_*` / `DEEPSEEK_*` / `T3CODE_*` 全部剥离（回归直接注入假凭据再核对）。
+- 校验：输出必须是 `{ schema: 'domain-plugin-result-v1', output: object }`，含未声明键即 `plugin_output_invalid_shape`；产物字节数受 `maxOutputBytes` 限制。
+- 产物：插件**不写盘**。它只回 JSON，由平台侧原子落盘（临时文件 + fsync + hard link）并计算 SHA-256；这与 v12 交付物的原子落盘契约一致。同名产物只接受逐字节相同的内容。
 
 **边界必须说清（不夸大）**：插件进程**不是** OS 级文件系统沙箱。Windows 上 Job Object 只管进程树生命周期与资源回收，不阻止读文件。真实边界是「零凭据 + 只读协议 + 平台侧校验」：插件拿不到任何数据库口令、模型凭据或平台密钥；它不能写任务状态（只有平台能）；它的输出必须过严格 schema 才能成为产物。任何声称「插件无法读取宿主文件」的表述都是错的，本设计不做这个承诺。
 
 ### 4.4 外部动作类插件的强制审批与账本
 
-清单声明 `externalActions: [...]` 的插件，`invoke` **不接受**普通调用路径：
+> **实际落地（以此为准）**：`buildPluginWorkflow` 在**注册期**就要求注入
+> `DomainPluginActionGuard`，缺失即抛 `external_action_guard_required`（不留「能派单、
+> 跑起来才报错」的工作流）。平台唯一实现是 `createLedgerDomainPluginActionGuard`：
+> 它把守卫拆成**两段**——`authorize` **只**做审批门禁与 `PgLedger.reserve`（预算预留），
+> **绝不**调 `adapter.dispatch`（否则平台先真发一次、插件再发一次，形成双重外部副作用）；
+> `settle` 在插件执行后按真实回执收敛。回执编号只认插件自己返回的非空字符串，平台绝不自造；
+> 缺回执编号时退化为只读 `reconcile`。插件**已成功**而 `settle` 抛错时，步骤**不**抛错重试
+> （重试会再发一次外部副作用），而是在回执里记 `{ settled: false, settleStatus: 'unsettled', settleError }`。
+> 超时/取消归为 `unknown`，只 `reconcile`、绝不自动释放预留。运行期还需输入带非空
+> `approvalId`，否则 `external_action_guard_required`。服务装配侧没有该守卫，因此
+> `external-action` 插件在启动期被显式记入 `rejected`，不注册（见 4.5 的落地说明）。
 
-1. 必须携带 `approvalId`，否则零账本触碰、零外部调用返回 `blocked_approval`；
-2. 必须经 `createGuardedExternalExecutor`（[external-action.ts](../src/execution/external-action.ts)），由它做「审批门禁 → `PgLedger` reserve → dispatch → settle / markUnknown」；
+清单声明 `kind: 'external-action'` 的插件，注册与执行都必须经守卫：
+
+1. 必须携带非空 `approvalId`，否则零账本触碰、零外部调用，直接 `external_action_guard_required`；
+2. 守卫的 `authorize` 只做「审批门禁 + `PgLedger.reserve`」；`settle` 才按真实回执收敛（`executor.settle` / `reconcile` / `releaseUnsent` 三者按状态择一）；
 3. `unknown` 只允许只读 `reconcile`，**严禁重发**（v11 已实测的契约）；
 4. `auto-policy.ts` 的 `isIrreversibleSideEffect` 已把 `external.` 与各生产适配器动作族列为硬红线，插件这类工作流即使策略全开也不会被自动放行。
 
 ### 4.5 首个真实插件 `plugins/compliance-audit/`
 
-`plugin.compliance-audit.v1`，能力 `plugin.compliance-audit.evaluate`，承载一条**非 ACP、非 JSONL** 的真实业务工作流 `business.compliance-audit.v1`（`prepare → audit → verify`）。
+> **实际落地（以此为准）**：清单只有 `plugin.json` + `run.mjs` 两个文件（**没有**
+> `manifest.json`、`policy.json`、`README.md` 三件套）。工作流键就是清单里的
+> `plugin.compliance-audit.v1`（**不叫** `business.compliance-audit.v1`），三条步骤能力为
+> `plugin.compliance-audit.v1.prepare` / `.execute` / `.verify`（**没有** `.evaluate`）。
+> 输入是 `documentTitle` / `content` / `requiredClauses`（不是业务简报 JSON + 策略），
+> 产物是 `domain-plugin-report-v1`（含 `checks[]` 与 `output`），`verify` 复算产物摘要。
+> 装配侧由 `loadPluginsForStartup` 从 `AAP_PLUGINS_DIR`（默认仓库根 `plugins/`）加载，
+> `external-action` 插件在装配侧因缺守卫被记入 `rejected`、不注册。
 
-- 输入：一份业务简报 JSON（`bullets[]`、`summary`、`actionItems[]`、`audience`）与一份声明式合规策略（`maxBulletCount`、`maxSummaryChars`、`requireActionItems`、`redactSensitivePatterns`）。
-- 行为：**确定性**校验——条目数上限、摘要长度上限、必需行动项、敏感模式命中（邮箱、手机号、身份证号形态）；输出 `{ findings: [{code, severity, field, detail}], pass: boolean }`。零模型调用、零网络、零外部写入。
-- 产物：`compliance-audit.json`，原子落盘并给 SHA-256；`verify` 步骤复算摘要并断言 `pass` 语义与 findings 一致。
+`plugin.compliance-audit.v1`（`kind: readonly-local`），承载一条**非 ACP、非 JSONL** 的真实业务工作流 `prepare → execute → verify`。
+
+- 输入：`documentTitle`（≤ 200 字符）、`content`（待审计正文，≤ 65536 字符）、`requiredClauses`（必备条款清单，≤ 64 项，比对时忽略大小写与多余空白）。
+- 行为：**确定性**校验——敏感凭据命中（仅脱敏摘要，不回显原文密钥）与必备条款覆盖率；输出确定性 JSON 审计报告 `{ passed, findings, coverage }`。零模型调用、零网络、零外部写入。
+- 产物：`domain-plugin-report-v1`（`pluginId` / `workflow` / `pluginVersion` / `kind` / `title` / `entrySha256` / `manifestSha256` / `inputSha256` / `resultSha256` / `output` / `checks`），原子落盘并给 SHA-256；`verify` 步骤复算 `output` 摘要并断言一致。
 - **如实标注观测来源**：这条工作流证明的是**插件执行链与治理链**（清单校验、零凭据执行、产物验收、审批红线）可用，**不证明模型质量**。回执里按 M3 的先例写 `observationSource: "deterministic-rule-control"`，不用它替代任何模型能力结论。
 
 ### 4.6 板块 ③ 独立验收
 
-`tests/plugin-registry.test.ts`：13 条拒绝原因码各一条负样本；`compliance-audit` 端到端产出产物与 SHA-256；超时/输出超限/非法 JSON 三类都以固定原因码失败且**进程树被杀干净**（Windows 上断言无残留 PID）。`plugins/` 结构守卫：目录内不得出现 `src/`、`packages/`、`apps/uig/` 引用，不得有符号链接与二进制载荷——该守卫写在 `check-harness.mjs`（TCB，人工工单）或 `scripts/check-plugin-safety.mjs`（新增，Wave 1 决定二选一）。
+> **实际落地（以此为准）**：回归文件是 [domain-plugins.test.ts](../tests/domain-plugins.test.ts)
+> （**不是** `plugin-registry.test.ts` / `business-compliance.test.ts`）。覆盖：真实插件加载与
+> 两条端到端（命中凭据 + 缺条款 → `passed: false`；干净文档 + 条款齐全 → `passed: true`）、
+> 篡改 1 字节拒载与执行前实时核验、路径穿越与符号链接/目录联接逃逸、命名空间冲突、
+> 零凭据环境变量、超时强杀与 Job Object 整树回收、只读副本执行、外部动作守卫两段语义、
+> `settle` 失败不重跑、原型名按普通字段处理、产物上限与严格形状。
+> `plugins/` 结构守卫落在 **TCB 内**的 [check-harness.mjs](../scripts/check-harness.mjs)
+> （随 `plugins/` 入 TCB 一起受保护），未另建 `check-plugin-safety.mjs`。
+
+`tests/domain-plugins.test.ts`：每条拒绝原因码各一条负样本；`compliance-audit` 端到端产出产物与 SHA-256；超时/输出超限/非法 JSON 三类都以固定原因码失败且**进程树被杀干净**。
+
+### 4.7 `plugins/` 入 TCB 与注册中心的唯一跨分支耦合
+
+Wave 3A（P1-11）把 `'plugins/'` 加进 [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS`——RSI 候选与 `agent.code-worktree.v1` 一律不得改写插件清单或入口，否则就能绕过插件审查把任意代码塞进平台执行链。这与注册中心本身要加载 `plugins/<id>/run.mjs` 直接冲突：按字面前缀判定，合法插件入口会被误报成 `plugin_entry_tcb_protected`。
+
+Wave 3B 的对齐方式（fail-closed，不削弱任何防护）：
+
+1. `TCB_IMMUTABLE_PATHS` 里 `'plugins/'` **保持不动**，`isTcbProtected('plugins/<id>/run.mjs') === true` 对 RSI 与 code-worktree 持续生效；
+2. 注册中心改用导出函数 `pluginEntryTcbProtected(repoRelativeEntry, pluginDirName)` 判定入口，判据是「**是否越出本插件自身目录**」而不是「是否命中 `plugins/` 前缀」：
+   - 只接受规范化形态 `plugins/<pluginDirName>/…`；反斜杠、盘符、绝对路径、`.`/`..`/空段一律视为受保护；
+   - 目录段必须与本插件目录名**逐字**一致：大小写不同、指向同级另一插件目录、或 `plugins/` 之外（`src/`、`scripts/`、`migrations/` 等）一律受保护；
+   - 目录内剩余路径仍要过一遍 `isTcbProtected`，且首段不得占用仓库顶层保留命名空间（`src` / `scripts` / `packages` / `apps` / `migrations` / `harness` / `.agents` / `node_modules` / `dist` / `plugins` / `tests` / `docs` / `public`，以及 `package.json` 一类控制文件），防止插件在自身目录里伪造一条「看起来像仓库受保护路径」的执行面；
+3. 物理围栏仍是 `realpath`：入口与插件目录都必须落在已解析的插件根之内，符号链接指向 `src/`、`scripts/` 或另一个插件目录时先被 `plugin_symlink_escape` 拦下；
+4. 判定输入改为**解析后的真实相对路径**（`relative(dirReal, entryReal)`），字面清单写什么都无法获得额外授权。
+
+回归在 [domain-plugins.test.ts](../tests/domain-plugins.test.ts)：一条用例同时断言「`plugins/` 仍受 TCB 保护」+「本插件自身目录的普通入口放行」+「`src/`、`scripts/`、`migrations/`、`package.json`、`packages/`、`apps/`、`harness/`、`.agents/`、另一个插件目录、大小写变体、`..`/反斜杠/绝对路径/空段一律拒载」+「真实仓库插件端到端仍跑通」；另一条用例断言插件目录内伪造 `src/`、`scripts/`、`packages/`、`migrations/`、`harness/` 子目录的入口必须以 `plugin_entry_tcb_protected` 拒载。
 
 ## 五、板块 ④：多轨受控优化器策略编排与 M4 自举闭环
 
@@ -366,7 +519,16 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 5.2 `migrations/015_optimizer_track_policies.sql`
 
-只追加，独占锁键 `92614014`；同样是纯 Expand。
+> **实际落地（以此为准）**：**没有**这份迁移，也没有 `optimizer_track_policies` /
+> `optimizer_track_audit` / `optimizer_control` 三张表，`92614014` 锁键未使用。
+> 四轨优化器是**纯函数 + 既有表只读投影**：[optimizer-policy.ts](../src/rsi/optimizer-policy.ts)
+> 从既有 `rsi_experiments` 与 `rsi_epoch_budgets` 读出 `readMultiTrackSnapshot`，用
+> `planNextTrackAllocation` 做确定性轮转裁决（`round_robin_rotation` / `single_eligible_track` /
+> `all_tracks_halted`），并用 `auditOptimizerProposal` 对提案做纯函数审计。**不写任何新表**，
+> 也不新建审计表——审计结论作为纯函数返回值由调用方自行落盘/上报。这是刻意的取舍：
+> 多轨策略的价值在**确定性裁决与零放宽审计**，不在再造一套与 `013` 并行的审计表。
+
+立项时的设计稿（**不要**照它建表）：只追加，独占锁键 `92614014`；同样是纯 Expand。
 
 ```sql
 -- 只追加（M4 / v13d）。轨道策略是人工所有物，不放在任何可变层。
@@ -424,44 +586,68 @@ CREATE TRIGGER optimizer_track_audit_append_only_truncate
 
 ### 5.3 `src/rsi/optimizer-policy.ts`
 
-导出 `OptimizerPolicy`（`readTracks` / `upsertTrack` / `readControl` / `freezeAll` / `unfreezeAll` / `listAudit` / `authorize`）、纯函数 `decideTrackGrant` 与 `assertProposalWithinPolicy`。
+> **实际落地（以此为准）**：导出的是纯函数与常量，**没有** `OptimizerPolicy` 仓储类，也没有
+> `readTracks` / `upsertTrack` / `readControl` / `freezeAll` / `unfreezeAll` / `listAudit` /
+> `authorize` 这些方法。真实导出：`readMultiTrackSnapshot(pool, options)`（只读投影，读
+> `rsi_experiments` / `rsi_epoch_budgets`）、`planNextTrackAllocation(tracks, options)`（确定性
+> 轮转裁决）、`auditOptimizerProposal(input)`（零放宽审计）、`optimizerProposalSchema`，以及常量
+> `OPTIMIZER_TRACK_ORDER`（`general` / `repo-aap` / `uig` / `business`）、
+> `OPTIMIZER_STOP_THRESHOLD_MIN|MAX|BASELINE`（2 / 5 / 3）、`OPTIMIZER_MAX_TRACK_WEIGHT`、
+> `OPTIMIZER_ALLOCATION_SCHEMA`、`OPTIMIZER_REJECTION_PRIORITY`。判定链落在
+> `planNextTrackAllocation` 的每轨状态（`haltReasons: quota_exhausted | stop_breaker`）与
+> `auditOptimizerProposal` 的拒绝码里，而不是 `authorize` 方法。
 
-`authorize(track, experimentId)` 的判定链严格按序、fail-closed，与 `auto-policy.ts` 的形态同型：
+`planNextTrackAllocation` 的判定链严格按序、fail-closed：
 
-1. 全局熔断（`optimizer_control.global_freeze`）→ `denied_frozen`；
-2. 轨道未启用 → `denied_disabled`；
-3. 未知轨道或缺策略行 → `denied_disabled`（不猜默认值）；
-4. 纪元预算耗尽或封存（`rsi_epoch_budgets`）→ `denied_budget`；
-5. 成本上限（`max_cost_minor` 对照账本）→ `denied_budget`；
-6. 并发优先级（`priority` 相同时按 `track` 名字典序，确定性）→ `denied_priority`；
-7. 放行 → `granted`。
+1. 纪元预算耗尽或封存（`rsi_epoch_budgets`）→ 该轨 `haltReasons` 含 `quota_exhausted`；
+2. 连续拒绝达到阈值（`stopAfterConsecutiveRejections`，默认 3，即 `OPTIMIZER_STOP_THRESHOLD_BASELINE`）→ 该轨 `haltReasons` 含 `stop_breaker`；
+3. 剩余配额为 0 的轨不参与轮转；
+4. 全部轨被停 → `selectedTrack: null`、`reason: 'all_tracks_halted'`，绝不越界消耗预算；
+5. 仅一轨可调度 → `single_eligible_track`；多轨 → 按「最久未调度优先」轮转（`round_robin_rotation`）。
 
-每次判定（含拒绝）写一条只追加审计。**单轨 STOP 不连坐**的两条硬约束：
+每次裁决给出确定性 `digest`（同输入同摘要）。**单轨 STOP 不连坐**的两条硬约束：
 
-- `authorize` 只读本轨的实验状态，**从不写**其他轨的任何行；
-- 全局熔断只有 `freezeAll` 能写，且该入口只接受 `kind = 'budget'` 的人工审批（`PgApprovals.assertApproved`），Worker 与 RSI 进程都没有调用它的权限。
+- 裁决只读本轨状态，**从不写**其他轨的任何行；
+- 全局冻结沿用既有的 `auto_release_control` / `rsi_epoch_budgets` 语义，优化器不新增第二套熔断入口。
 
 ### 5.4 受控提案的零放宽不变量
 
-`assertProposalWithinPolicy(proposal, policy)` 在**任何**候选进入评测之前执行，任一条命中即 `PluginRejected` 等价物 `ProposalRejected`（固定原因码）：
+> **实际落地（以此为准）**：入口是纯函数 `auditOptimizerProposal(input)`，返回
+> `{ approved, requiresHumanApproval, reasonCode, violations[], normalizedProposal, digest }`；
+> 拒绝码是七个，按 `OPTIMIZER_REJECTION_PRIORITY` 取最靠前者作为 `reasonCode`。
+
+`auditOptimizerProposal` 在**任何**候选进入评测之前执行，任一条命中即拒（每个命中项带 `{ code, field, detail }`）：
 
 | 原因码 | 判据 |
 | --- | --- |
-| `proposal_tcb` | 改动集任一命中 `isTcbProtected` |
-| `proposal_gate_relaxation` | 改动集触及门禁实现（`stats-gate.ts`、`anti-hack.ts`、`meta-loop.ts` 的阈值语义）或 `auto-policy.ts` 的 `min_consecutive_passes` |
-| `proposal_migration` | 改动集触及 `migrations/`（迁移只能人工追加） |
-| `proposal_scripts` | 改动集触及 `scripts/`（验收判据本身） |
-| `proposal_budget_increase` | 提案在同一变更里提高自己的 `max_evals` / `max_cost_minor` |
-| `proposal_wrong_layer` | 改动集不在本轨的 `MUTABLE_PREFIXES[track]` 之内 |
+| `tcb_immutable_violation` | `changes.files[]` 任一命中 `isTcbProtected`（含编码变形，先做路径变形校验再看 TCB） |
+| `gate_relaxation_forbidden` | 提案 `kind` 本身就是改统计门禁，或带 `changes.gateTuning`（门禁阈值只能人工调） |
+| `stop_threshold_out_of_bounds` | `changes.stopThreshold` 不在 `[2, 5]`（`OPTIMIZER_STOP_THRESHOLD_MIN/MAX`），或低于基线 3 却未标 `requiresHumanApproval` |
+| `invalid_effort_tier` | `changes.effortTier` 不在登记档位集合内 |
+| `out_of_scope_path` | `changes.files[]` 不在本轨的 `MUTABLE_PREFIXES[targetTrack]` 之内 |
+| `missing_evidence_digest` | 缺 `evidenceDigest` 或不是 64 位十六进制（没有真实观测证据一律拒） |
+| `invalid_proposal` | 结构不符合 `optimizerProposalSchema`（字段缺失/类型不符/含未声明字段） |
 
-这是一道**与 TCB 正交**的第二道门：TTB 被绕过时它仍然拦得住；反过来它也绝不因为「TCB 没列」就放宽。两次判定都通过才允许进入 `auditCandidateDiff` 与 `evaluateStatisticalGate`（两处**原样调用，不复制、不调参**）。
+这是一道**与 TCB 正交**的第二道门：TCB 被绕过时它仍然拦得住；反过来它也绝不因为「TCB 没列」就放宽。审计通过的提案才允许进入 `auditCandidateDiff` 与 `evaluateStatisticalGate`（两处**原样调用，不复制、不调参**）。
+
+> **方向性审批（Wave 3A 追加）**：`stop_threshold` 的审批方向是**单向**的——阈值高于基线 3（放宽熔断）强制 `requiresHumanApproval: true`；收紧或维持基线可自动通过。审计 `digest` 随结论变化，便于回执逐位复现。
 
 ### 5.5 M4 Wave 2：集群与插件观测视图
 
-- HTTP（[http.ts](../src/server/http.ts)，非 TCB）：`GET /api/v1/workers`、`GET /api/v1/workers/:id`、`POST /api/v1/workers/:id/drain`、`GET /api/v1/plugins`、`GET /api/v1/plugins/:id`、`GET /api/v1/optimizer/tracks`、`GET /api/v1/optimizer/audit`。全部只读为主，唯一写入口 `drain` 沿用 `x-aap-client` 本机校验。
-- 健康检查（[http.ts](../src/server/http.ts) 的 `/health`）在装配 Worker 注册表时额外要求迁移到 `014`，在装配优化器策略时要求 `015`——缺表时如实 503 而不是第一次请求落 500（与 v12 对 `013` 的做法同型）。
-- SDK（[packages/sdk/src/index.ts](../packages/sdk/src/index.ts)）：`listWorkers`、`getWorker`、`drainWorker`、`listPlugins`、`getPlugin`、`listOptimizerTracks`、`listOptimizerAudit`，类型进 [types.ts](../packages/sdk/src/types.ts)。
-- UIG：`cluster-view.tsx`（Worker 列表、能力、在途数、心跳年龄、`draining` 状态、接管事件）与 `plugin-registry-view.tsx`（插件清单、能力、最近回执、拒绝原因码）。**只经 `@aap/sdk`**，`apps/uig` 不导入 `src/`（[check-harness.mjs](../scripts/check-harness.mjs) 的 UIG 红线继续生效）。
+> **实际落地（以此为准）**：真实 HTTP 路由是六条（不是七条），位于
+> [http.ts](../src/server/http.ts)：`GET /api/v1/workers`（可选 `?staleAfterMs=`）、
+> `POST /api/v1/workers/:id/drain`、`POST /api/v1/workers/reap`、
+> `GET /api/v1/plugins`、`GET /api/v1/rsi/optimizer/tracks`、
+> `POST /api/v1/rsi/optimizer/audit-proposal`。**没有** `GET /api/v1/workers/:id`、
+> `GET /api/v1/plugins/:id`、`GET /api/v1/optimizer/tracks`、`GET /api/v1/optimizer/audit`。
+> 未装配对应仓储时整组端点返回 **503**（不是空列表）。`/health` 的健康门禁**未**追加
+> `014` / `015` 检查（`015` 不存在；`014` 缺失时 Worker 注册表在第一次领单/列表时才会暴露）——
+> 这是与设计稿的差异，写在这里以免运维误以为健康检查覆盖迁移。
+
+- HTTP（[http.ts](../src/server/http.ts)，非 TCB）：`GET /api/v1/workers`、`POST /api/v1/workers/:id/drain`、`POST /api/v1/workers/reap`、`GET /api/v1/plugins`、`GET /api/v1/rsi/optimizer/tracks`、`POST /api/v1/rsi/optimizer/audit-proposal`。`drain` 与 `reap` 是写入口，`reap` 的 `staleAfterMs` 与列表同区间校验。
+- 健康检查（[http.ts](../src/server/http.ts) 的 `/health`）：沿用 v12 对 `013` 的形态，未装配 Worker/优化器时不额外要求迁移版本。
+- SDK（[packages/sdk/src/index.ts](../packages/sdk/src/index.ts)）：`listWorkers`、`drainWorker`、`reapDeadWorkers`、`listDomainPlugins`、`getOptimizerTracks`、`auditOptimizerProposal`，类型进 [types.ts](../packages/sdk/src/types.ts)（`WorkerListView` / `WorkerHeartbeatView` / `ReapWorkersResult` / `DomainPluginCatalogView` / `OptimizerTracksView` / `OptimizerProposalAuditView` 等）。
+- UIG：[platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx) 一个面板承载三块只读投影（Worker 池 / 领域插件目录 / 多轨优化器），**默认折叠、折叠态不发任何请求**，展开后才并发读取；三块各自独立三态，任一块读取失败即作废旧快照并显示「状态未知（读取失败）」，Worker 块未知时禁用排水与回收按钮（fail-closed）。**只经 `@aap/sdk`**，`apps/uig` 不导入 `src/`（[check-harness.mjs](../scripts/check-harness.mjs) 的 UIG 红线继续生效）。
 
 ### 5.6 M4 自举闭环实证计划
 
@@ -483,73 +669,106 @@ M4 的 Wave 1 工单**由 AAP 自己产出**，用 v12 已上线并实测过的�
 
 ### 6.1 Wave 1（四路完全文件互斥）
 
+> **实际落地（以此为准）**：工单名与白名单与下文不同，真实交付见第 6.4 的落点与[第九节](#九实际落地对照v13-wave-11523-收口后核对)。下表保留立项时的分配。
+
 | 工单 | 板块 | 允许改动/新建白名单 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v13a-worker-registry` | ① | `src/postgres/workers.ts`、`src/postgres/tasks.ts`、`tests/worker-registry.test.ts`（迁移 `014` / `016` 与 `migrate.ts` 登记 → **人工工单 `v13h`**，因为 `migrations/` 整个目录在 TCB 内） | 两张新表 + 两个可空列纯 Expand（既有表索引拆到 `016` 非事务执行）；能力亲和、公平轮转、`SKIP LOCKED` 零重复领取、`fencing_epoch` 拒旧心跳、`draining` 与 `abandoned` 计数；`claim` 未传新参数时行为与 v12 逐字节一致 |
-| `v13b-migration-guard` | ② | `scripts/check-migration-safety.mjs`（新建，**不在** `VERIFIER_SCRIPTS` 与 TCB 清单内，可自动产出）、`tests/migration-safety.test.ts`、`tests/release.test.ts`、`tests/harness.test.ts`（`scripts/check-harness.mjs`、`scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`scripts/windows.pyw` 全在 TCB 内 → **人工工单 `v13h`**） | 七类各一正一反；白名单放行 `001`–`013`（`014`–`016` 由 Wave 1.5 补齐）；v3 清单 `pack`/`verify`/`activate`；v1 与早期 v2 仍可 `verify`/`activate`/`rollback`；发行目录内起启动器回读版本 |
-| `v13c-plugin-registry` | ③ | `src/plugins/registry.ts`、`plugins/compliance-audit/`（`manifest.json`、`run.mjs`、`policy.json`、`README.md`）、`tests/plugin-registry.test.ts`、`tests/business-compliance.test.ts` | 13 个拒绝原因码负样本；零凭据 env 断言；进程树杀干净；`compliance-audit` 端到端产物 + SHA-256；外部动作类无 `approvalId` 返回 `blocked_approval` 且零账本触碰 |
-| `v13d-optimizer-policy` | ④ | `src/rsi/optimizer-policy.ts`、`tests/optimizer-policy.test.ts`（迁移 `015` 与 `migrate.ts` 登记 → **同一人工工单 `v13h`**） | 判定链六步 fail-closed；单轨 STOP 后其余三轨各至少一次 `granted`；六类越权提案各一条负样本；审计表拒绝 `UPDATE`/`DELETE`/`TRUNCATE` |
+| `v13a-worker-registry` | ① | `src/postgres/workers.ts`、`tests/worker-pool.test.ts`（迁移 `014` 与 `migrate.ts` 登记 → **人工工单 `v13h`**，因为 `migrations/` 整个目录在 TCB 内） | 两张新表纯 Expand；能力亲和、确定性公平领取、`SKIP LOCKED` 零重复领取、心跳粘性、优雅排水；`claim` 未传新参数时行为与 v12 逐字节一致 |
+| `v13b-migration-guard` | ② | `scripts/check-migration-safety.mjs`（新建）、`tests/migration-safety.test.ts`、`tests/release.test.ts`、`tests/harness.test.ts`（`scripts/check-harness.mjs`、`scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`scripts/windows.pyw` 全在 TCB 内 → **人工工单 `v13h`**） | 七类各一正一反；历史双锁放行 `002` / `012`；v1 与早期 v2 仍可 `verify`/`activate`/`rollback`；发行目录内起启动器回读版本 |
+| `v13c-plugin-registry` | ③ | `src/plugins/registry.ts`、`plugins/compliance-audit/`（`plugin.json`、`run.mjs`）、`tests/domain-plugins.test.ts` | 稳定拒绝原因码负样本；零凭据 env 断言；进程树杀干净；`compliance-audit` 端到端产物 + SHA-256；外部动作类无 `approvalId` 即拒且零账本触碰；`plugins/` TCB 与合法入口的对齐（4.7） |
+| `v13d-optimizer-policy` | ④ | `src/rsi/optimizer-policy.ts`、`tests/rsi-optimizer-policy.test.ts` | 多轨确定性裁决 fail-closed；单轨 STOP 不连坐；七类越权提案各一条负样本；阈值放宽强制人工审批 |
 
-> **迁移与 `migrate.ts` 全部走人工工单 `v13h`（不是流程偷懒，是 TCB 硬约束）**。[policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` 里有 `'migrations/'` 这条**目录前缀**，因此 `isTcbProtected('migrations/014_worker_registry_and_fairness.sql')` 实测返回 `true`，`agent.code-worktree.v1` 在 verify 前就会 fail-closed。三份迁移与 `migrate.ts` 的登记（含 `NON_TRANSACTIONAL`）由**同一份**人工工单一次落地，正好也避免两路各改同一文件造成冲突。`v13a` / `v13d` 的自动工单只写模块与测试，验证时依赖 `v13h` 已合流——因此 `v13h` 排在这两路**任何一路开始验证之前**落地，或在它们的 `verifyChecks` 里先跑一次 `harness-check` 探到迁移缺失就停。
+> **迁移与 `migrate.ts` 全部走人工工单 `v13h`（不是流程偷懒，是 TCB 硬约束）**。[policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` 里有 `'migrations/'` 这条**目录前缀**，因此 `isTcbProtected('migrations/014_worker_registry_and_fairness.sql')` 实测返回 `true`，`agent.code-worktree.v1` 在 verify 前就会 fail-closed。迁移与 `migrate.ts` 的登记由**同一份**人工工单一次落地，正好也避免两路各改同一文件造成冲突。
 
 ### 6.2 Wave 1.5（接口冻结，不写业务代码）
 
-Wave 1 收口后，把四处接口冻结成可被 Wave 2 直接调用的形状，**不改 Wave 1 模块内部**：
+> **实际落地（以此为准）**：冻结出来的真实形状是——`PgWorkerRegistry.listWorkers()`
+> 返回 `{ workerId, host, pid, capabilities[], maxConcurrency, inflight, status,
+> releaseSha, startedAt, lastHeartbeatAt, drainedAt, alive }[]`；`requestDrain(id)` 返回
+> 同型快照；`loadDomainPlugins()` 返回 `{ plugins: LoadedDomainPlugin[], rejected }`；
+> `readMultiTrackSnapshot()` 返回 `{ tracks, schema, tables, readOnly, digest }`，
+> `planNextTrackAllocation()` 返回 `{ schema, selectedTrack, reason, trackStates,
+> stopAfterConsecutiveRejections, round, digest }`；`check-migration-safety.mjs` 的 CLI
+> **只支持 `--root`**（输出人类可读文本、`exit 0` 表示零违规），**没有** `--json` 开关——
+> 需要机器可读结果时直接 `import` 它的 `checkMigrationsDirectory(root)`，返回
+> `{ root, directory, files, violations: [{ filename, line, column, code, message }] }`。
 
-- `workers.ts` → `PgWorkers.list()` 返回 `{ workerId, backend, hostname, capabilities, concurrency, status, inFlight, heartbeatAgeMs, claims[] }`；`drain(workerId)` 返回 `{ status, drainRequestedAt }`。
-- `registry.ts` → `PluginRegistry.capabilities()` 返回 `{ id, version, capabilities[], externalActions[] }`；`invoke(...)` 返回 `{ ok, output?, artifactId?, sha256?, reason? }`。
-- `optimizer-policy.ts` → `authorize(track, experimentId)` 返回 `{ granted, decision, reason, auditId, usedEvals, maxEvals }`。
-- `check-migration-safety.mjs` → `--json` 输出 `{ ok, violations: [{file, line, class, statement, reason, remedy}] }`。
+Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不改 Wave 1 模块内部**：
+
+- `workers.ts` → `listWorkers({ staleAfterMs })` 返回带 `alive` 的快照数组；`requestDrain(workerId)` 返回更新后的同型快照。
+- `registry.ts` → `loadDomainPlugins(dir)` 返回 `{ plugins, rejected }`；每个插件带 `manifest` / `dir` / `pluginDirName` / `entryPath` / `entrySha256` / `manifestSha256`。
+- `optimizer-policy.ts` → `readMultiTrackSnapshot()` 返回 `{ tracks, schema, tables, readOnly, digest }`；`planNextTrackAllocation(tracks, { stopAfterConsecutiveRejections })` 返回 `{ schema, selectedTrack, reason, trackStates, stopAfterConsecutiveRejections, round, digest }`。
+- `check-migration-safety.mjs` → CLI 只接受 `--root`；需要机器可读结果时 `import` 其 `checkMigrationsDirectory(root)`，返回 `{ root, directory, files, violations: [{ filename, line, column, code, message }] }`。
 
 同样在 Wave 1.5 收口（属于护栏口径而非业务代码）：
 
-- `check-migration-safety.mjs` 的 `LEGACY_MIGRATIONS` 补登 `014` / `015` / `016` 的 sha256，并断言三者实跑零违规——这是 3.2「波次间协调点」的收尾条件；
-- `check-harness.mjs` 的迁移份数断言（现为 13）随迁移增加更新，`check-harness` 的输出摘要与 [operations.md](operations.md) 的「当前 13 份」同步修改，避免文档与脚本各说一套。
+- `check-migration-safety.mjs` 的历史双锁登记 `002` / `012`，并断言现有 14 份迁移实跑零违规；
+- `check-harness.mjs` 的迁移份数断言随迁移增加更新，[operations.md](operations.md) 同步修改，避免文档与脚本各说一套。
 
 ### 6.3 Wave 2（三路，依赖 Wave 1 接口）
 
+> **实际落地（以此为准）**：真实三路是 `v13e`（HTTP/SDK/装配）、`v13f`（UIG 面板 + `browser.e2e.ts`）、
+> `v13g`（多进程故障转移压测）。测试文件名为 [m4-api-sdk.test.ts](../tests/m4-api-sdk.test.ts)、
+> [multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts)；
+> UIG 是一个 [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx)（不是
+> `cluster-view.tsx` + `plugin-registry-view.tsx` 两个文件）。插件**没有** `AAP_PLUGINS_ENABLED`
+> 开关，而是 `AAP_PLUGINS_DIR` 目录存在即装配。`/health` 未追加 `014` 前置检查。
+
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v13e-cluster-api` | ①②③④ | `src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/index.ts`、`packages/sdk/src/types.ts`、`tests/m4-cluster-api.test.ts` | 七个新端点 + SDK 方法 + 健康检查对 `014`/`015` 的迁移前置；插件工作流 `business.compliance-audit.v1` 接入装配（`AAP_PLUGINS_ENABLED=1` 才挂载）；`resolveWindowsLauncher` 增加 `AAP_RELEASE_ROOT` 查找级；端到端覆盖「派单 → 插件执行 → 产物验收」与「drain → 不接新单 → stopped」 |
-| `v13f-uig-cluster-plugin-views` | ①③ | `apps/uig/src/cluster-view.tsx`、`apps/uig/src/plugin-registry-view.tsx`、`apps/uig/src/labels.ts`、`apps/uig/src/main.tsx`、`tests/browser.e2e.ts` | 仅经 `@aap/sdk`；Worker 列表含心跳年龄与 `draining`；插件面板显式展示拒绝原因码；浏览器实测断言 `pageErrors` 为空并产出 `clusterViewMs` / `pluginRegistryMs` 指标 |
-| `v13g-worker-failover-stress` | ① | `tests/worker-failover.test.ts`、`tests/support/worker-harness.ts` | ≥3 个**独立子进程** Worker 共享一个隔离库；随机 `kill -9` 其中一个（含持有在途步骤的进程）；断言接管 ≤2×lease、零重复采纳（`late_receipt` 计数与 `done` 次数自洽）、零任务永久停在 `running`、`draining` 排水 `abandoned: 0` |
+| `v13e-cluster-api` | ①②③④ | `src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/index.ts`、`packages/sdk/src/types.ts`、`tests/m4-api-sdk.test.ts` | 六条新端点 + SDK 方法；插件装配走 `AAP_PLUGINS_DIR`；`resolveWindowsLauncher` 增加 `AAP_RELEASE_ROOT` 查找级；端到端覆盖「派单 → 插件执行 → 产物验收」与「drain → 不接新单 → stopped」 |
+| `v13f-uig-runtime-panel` | ①③④ | `apps/uig/src/platform-runtime-panel.tsx`、`apps/uig/src/main.tsx`、`apps/uig/src/style.css`、`tests/browser.e2e.ts` | 仅经 `@aap/sdk`；默认折叠、折叠态零请求；三块独立三态 fail-closed；Worker 块未知时禁用排水/回收；浏览器实测断言 `pageErrors` 为空并产出运行时面板指标 |
+| `v13g-worker-failover-stress` | ① | `tests/multiprocess-worker-stress.test.ts` | ≥3 个**独立子进程** Worker 共享一个隔离库；随机 `kill -9` 其中一个（含持有在途步骤的进程）；断言接管有界、零重复采纳（`late_receipt` 计数与 `done` 次数自洽）、零任务永久停在 `running`、排水后无租约残留 |
 
 ### 6.4 Wave 3（收口、真实自举实证与上线）
 
-1. 在 `package.json` 登记全部 v13 新测试：现有 37 份 + 新增 7 份（`worker-registry` / `worker-failover` / `migration-safety` / `plugin-registry` / `business-compliance` / `optimizer-policy` / `m4-cluster-api`）= **44 份**；
+> **实际落地（以此为准）**：`package.json` 的 `test` 清单最终是 **43 份**（v12 的 37 份 + v13 新增 6 份：`worker-pool` / `multiprocess-worker-stress` / `migration-safety` / `domain-plugins` / `rsi-optimizer-policy` / `m4-api-sdk`）。设计稿列的 `worker-registry` / `worker-failover` / `plugin-registry` / `business-compliance` / `optimizer-policy` / `m4-cluster-api` 六个文件名**全部没有落地**（合并后是上面的六份）。迁移只有 `014` 一份（无 `015` / `016`），发行清单仍是 **v2**（单文件启动器 + `plugins` 根，不是 v3）。
+
+1. 在 `package.json` 登记全部 v13 新测试：现有 37 份 + 新增 6 份 = **43 份**；
 2. 用 [agent.lead-orchestrate.v1](../src/orchestration/lead.ts) 真实跑完至少 2 个 Wave 1 工单的端到端闭环，留下 commit SHA、评审 JSON、返工轮次与成本；
-3. 跑成三进程 kill 故障转移压测，产出结构化回执；
-4. 跑成一次真实业务插件交付（`business.compliance-audit.v1`），回执如实标注观测来源；
-5. 同步 `architecture.md`、`harness.md`、`operations.md`、`roadmap.md`、`README.md`、`history/releases.md` 与 `docs/evidence/`，跑 `build` / `test` / `browser-test` / `docs-check` / `harness-check`，经 `aap-release` **v3** 双通道不可变打包上线 **v13**；
-6. 迁移先于激活对生产库只追加落地（`014` + `015` + `016`，登记 sha256），`016` 走非事务路径并在 `pending` 态人工核对后置为完成；并验证 v12 发行仍可 `verify` 与回滚。
+3. 跑成三进程 kill 故障转移压测，产出结构化回执（[multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts)）；
+4. 跑成一次真实业务插件交付（`plugin.compliance-audit.v1`），回执如实标注观测来源；
+5. 同步 `architecture.md`、`harness.md`、`operations.md`、`roadmap.md`、`README.md`、`history/releases.md` 与 `docs/evidence/`，跑 `build` / `test` / `browser-test` / `docs-check` / `harness-check`，经 `aap-release` 双通道不可变打包上线 **v13**；
+6. 迁移先于激活对生产库只追加落地（`014`，登记 sha256）；并验证 v12 发行仍可 `verify` 与回滚。
 
 **合并波次统一挂链**：本文档合流本身**只**新建 `docs/m4-plan.md` 一个文件。`docs/README.md`、`docs/roadmap.md` 等入口对本文的链接由 Wave 3 收口波次一次性补充，避免多路同时改同一文件。
 
 ### 6.5 TCB 改动清单（只能由人工计划工单落地）
 
-| 文件 | 改动 | 为什么 RSI / 编码工作流不能做 |
+> **实际落地（以此为准）**：`migrate.ts` 只登记 `014`，**没有** `NON_TRANSACTIONAL`；
+> `aap-release.d.mts` 与 `scripts/windows.pyw` 落的是单文件启动器 + `AAP_LAUNCHER_ROOT`
+> 方案，没有清单版本 3；`plugins/` 已作为**目录前缀**追加进 `TCB_IMMUTABLE_PATHS`
+> （P1-11），与 `src/postgres/workers.ts` / `src/plugins/registry.ts` /
+> `src/rsi/optimizer-policy.ts` 一起受保护。
+
+| 文件 | 实际改动 | 为什么 RSI / 编码工作流不能做 |
 | --- | --- | --- |
-| `src/postgres/migrate.ts` | `files` 数组登记 `014`、`015`、`016`；新增 `NON_TRANSACTIONAL = new Set([16])` 并在事务外单独执行该类迁移（见 2.2.1） | 在 `TCB_IMMUTABLE_PATHS` 内，`isTcbProtected` 一票否决 |
-| `scripts/check-harness.mjs` | 接入迁移安全校验 + `plugins/` 结构守卫 | 验收判据本身；`VERIFIER_SCRIPTS` 与 TCB 双重保护 |
-| `scripts/aap-release.mjs` | v3 清单、受控根 `scripts`、`entry.launcher`、`verifyRelease` 接受 `1|2|3` | 发行是红线：`release.activate` 动作族永久豁免自动放行 |
-| `scripts/aap-release.d.mts` | v3 类型（`entry.launcher` / `entry.scripts`） | 同上 |
-| `scripts/windows.pyw` | `AAP_LAUNCHER_ROOT` 覆盖、清单版本 `(1,2,3)`、校验器解析顺序 | 启动器是本机进程树的唯一受控入口 |
+| `src/postgres/migrate.ts` | `files` 数组登记 `014`（**无** `NON_TRANSACTIONAL`） | 在 `TCB_IMMUTABLE_PATHS` 内，`isTcbProtected` 一票否决 |
+| `scripts/check-harness.mjs` | 接入迁移安全校验（`import checkMigrationsDirectory`）+ `plugins/` 结构守卫 | 验收判据本身；`VERIFIER_SCRIPTS` 与 TCB 双重保护 |
+| `scripts/check-migration-safety.mjs` | 新建（零停机迁移静态门禁，七类 + PL/pgSQL 递归扫描 + 历史双锁） | 验收判据本身；Wave 3 追加入 TCB |
+| `scripts/aap-release.mjs` | `SOURCES` 追加单文件启动器、`entry.launcher`、`plugins` 可变根、发行根 `.local/` 拒绝 | 发行是红线：`release.activate` 动作族永久豁免自动放行 |
+| `scripts/aap-release.d.mts` | `entry.launcher` / `entry.plugins` 类型 | 同上 |
+| `scripts/windows.pyw` | `AAP_LAUNCHER_ROOT` 覆盖、顶层不建 `.local`、`tree-argv` 持超时 | 启动器是本机进程树的唯一受控入口 |
+| `src/rsi/policy.ts` | `TCB_IMMUTABLE_PATHS` 追加 `plugins/`、`src/postgres/workers.ts`、`src/plugins/registry.ts`、`src/rsi/optimizer-policy.ts`、`scripts/check-migration-safety.mjs` | 红线清单本身 |
 | `src/postgres/workers.ts`、`src/plugins/registry.ts`、`src/rsi/optimizer-policy.ts`（**Wave 3 追加入 TCB**） | 文件追加进 `TCB_IMMUTABLE_PATHS` | 它们是调度、插件执行与门禁预算的信任边界；进入 TCB 之后不得再由 RSI 自改 |
 
 > 上表与 `policy.ts` 的实际清单对齐是 Wave 3 的验收项之一：新增 TCB 条目必须与 `TCB_IMMUTABLE_PATHS` 逐字一致，且 `tests/rsi-proxy-policy.test.ts` 的 TCB 用例继续通过。
 
-### 6.6 人工工单 `v13h`（TCB 改动与三份迁移的唯一落地单）
+### 6.6 人工工单 `v13h`（TCB 改动与迁移的唯一落地单）
 
-6.5 表里所有 TCB 内文件的改动，加上 `migrations/014` / `015` / `016` 三份迁移，合并为**一份**人工计划工单 `v13h`。理由有两条：`migrations/` 是 TCB 目录前缀，任何迁移都不可能由自动编码工作流产出；`migrate.ts` 的 `files` 登记与 `NON_TRANSACTIONAL` 又要与三份迁移一次对齐，拆开会制造两次改同一文件的冲突。
+> **实际落地（以此为准）**：`v13h` 实际落的是**一份迁移 `014`** + 6.5 表里的 TCB 文件改动；
+> `015` / `016` 与 `NON_TRANSACTIONAL` 均未落地，验收项也相应收敛（见下）。
+
+6.5 表里所有 TCB 内文件的改动，加上 `migrations/014`，合并为**一份**人工计划工单 `v13h`。理由：`migrations/` 是 TCB 目录前缀，任何迁移都不可能由自动编码工作流产出；`migrate.ts` 的 `files` 登记又要与迁移一次对齐，拆开会制造两次改同一文件的冲突。
 
 `v13h` 的验收（人工执行、逐步留证）：
 
-1. `isTcbProtected` 对三份迁移与 6.5 表列出的每个文件返回 `true`（[policy.ts](../src/rsi/policy.ts) 未放宽）；
-2. `migrate()` 在真实 PostgreSQL 上按序落 `014` → `015` → `016`，`016` 在事务外执行且 `CONCURRENTLY` 成功、无 `INVALID` 索引残留；
+1. `isTcbProtected` 对 `migrations/014_worker_registry_and_fairness.sql` 与 6.5 表列出的每个文件返回 `true`（[policy.ts](../src/rsi/policy.ts) 未放宽）；
+2. `migrate()` 在真实 PostgreSQL 上按序落 `014`，两张新表与索引齐备；
 3. 迁移落地后旧版（v12）发行仍可 `start` 并把在途任务做完——这是零停机承诺的可证伪断言；
-4. `check-harness.mjs` 接入迁移安全校验后，`001`–`016` 全部 `exit 0`；
-5. `aap-release.mjs`（`aap-release.d.mts` 同步）产出 v3 清单，`entry.launcher` 在清单内；v1 与早期 v2 发行逐个 `verify` / `activate` / `rollback` 通过；
-6. `scripts/windows.pyw` 的 `AAP_LAUNCHER_ROOT`、清单版本 `(1,2,3)`、校验器解析顺序三项改动各有单测或实测回执。
+4. `check-harness.mjs` 接入迁移安全校验后，`001`–`014` 全部 `exit 0`；
+5. `aap-release.mjs`（`aap-release.d.mts` 同步）在清单里带 `entry.launcher`；v1 与早期 v2 发行逐个 `verify` / `activate` / `rollback` 通过；
+6. `scripts/windows.pyw` 的 `AAP_LAUNCHER_ROOT` 覆盖、发行根不建 `.local`、`tree-argv` 持超时三项改动各有单测或实测回执。
 
 `v13h` 必须在 `v13a` / `v13b` / `v13d` 的**验证阶段之前**合流（见 6.1 的协调说明），否则这三路会在 `harness-check` 或迁移探针上失败。
 
@@ -557,14 +776,15 @@ Wave 1 收口后，把四处接口冻结成可被 Wave 2 直接调用的形状�
 
 1. **多进程零误杀**：≥3 个独立 Worker 进程共享一个队列，任一进程被 `kill -9` 后，其在途步骤在 ≤2×lease 内被接管；全程零任务因「能力未注册」被误判 `failed`（能力亲和断言为 0 次误领）。
 2. **至多一次采纳**：压测中每个步骤的 `done` 采纳次数恰为 1，迟到回执全部落 `step.late_receipt`；不存在两个 Worker 同时把同一任务推进到终态。
-3. **公平轮转有界**：3 个项目各 20 个**声明了 `projectId`** 的可运行任务、2 个 Worker，前 20 次领取中每个项目各 ≥5 次；任一项目不出现连续 10 次领取全部落空。前提是任务确实声明了项目（2.2 已说明未声明的任务落同一 `'∅'` 桶）；全部未声明的单桶场景不适用本条，回执里必须写明适用与否。
-4. **优雅排水**：`drain` 后不再领取新步骤，在途步骤全部正常结束，Worker 转 `stopped`，`abandoned: 0`；超时场景下 `abandoned` 计数与真相一致。
-5. **迁移护栏**：七类 DDL 各有至少一条正例被拒、一条反例放行；`001`–`016` 真实文件执行 `node scripts/check-migration-safety.mjs` 与 `node scripts/check-harness.mjs` 均 `exit 0`（`chmod`/权限、`ALTER TABLE … ENABLE ROW LEVEL SECURITY` 等非破坏性语句在反例集中各有一条）。
-6. **发行自带启动器且回滚兼容**：v3 发行 `verify` 通过且 `entry.launcher` 在清单内；从发行目录直接启动后 `GET /api/v1/version` 精确返回该 SHA；v1 与早期 v2 发行仍可 `verify` / `activate` / `rollback`。
-7. **插件治理**：13 类拒绝原因码负样本全部被拒且原因码稳定；`plugin.compliance-audit.v1` 端到端产出产物与 SHA-256，重复执行同输入同摘要；超时/超限/非法 JSON 三类失败后进程树无残留。
-8. **外部动作插件不越权**：无 `approvalId` 时零账本触碰、零外部调用返回 `blocked_approval`；有审批才进四步状态机；`unknown` 只 `reconcile` 不重发。
-9. **优化器不连坐且零放宽**：单轨 STOP 后其余三轨各至少完成一次 `granted` 评测；六类越权提案（TCB / 门禁阈值 / 迁移 / 脚本 / 自增预算 / 跨层）100% 被拒；审计表拒绝 `UPDATE` / `DELETE` / `TRUNCATE`。
-10. **自举实证与不可变上线**：至少 2 个 Wave 1 工单由 AAP 自身闭环产出（commit SHA + 评审 JSON + 返工轮次可复核）；`docs-check`、`harness-check`（迁移 16 份）、全量回归（44 份）与隔离 `browser-test` 全绿；主发行与 UIG 独立通道双通道可打包、校验、激活、回滚，线上 `GET /api/v1/health` 与 `GET /api/v1/version` 精确返回已校验的 **v13 SHA**。
+3. **公平领取有界**：`claimFairStep` 按「同任务在途运行步骤数 → `created_at` → `position`」确定性排序；未按项目分桶，因此**不**声称项目间公平轮转的偏差界。压测断言的是「最空闲的任务优先、`SKIP LOCKED` 零重复领取」。
+4. **优雅排水**：`drain` 后不再领取新步骤，在途步骤全部正常结束，Worker 转 `stopped`，`abandoned: 0`；超时场景下 `abandoned` 计数与真相一致（`worker.drain_timeout` + `worker.stopped` 摘要）。
+5. **迁移护栏**：七类 DDL 各有至少一条正例被拒、一条反例放行；`001`–`014` 真实文件执行 `node scripts/check-migration-safety.mjs` 与 `node scripts/check-harness.mjs` 均 `exit 0`（`chmod`/权限、`ALTER TABLE … ENABLE ROW LEVEL SECURITY` 等非破坏性语句在反例集中各有一条）。
+6. **发行自带启动器且回滚兼容**：发行 `verify` 通过且 `entry.launcher` 在清单内；从发行目录直接启动后 `GET /api/v1/version` 精确返回该 SHA；v1 与早期 v2 发行仍可 `verify` / `activate` / `rollback`。
+7. **插件治理**：全部稳定拒绝原因码负样本被拒且原因码稳定；`plugin.compliance-audit.v1` 端到端产出产物与 SHA-256，重复执行同输入同摘要；超时/超限/非法 JSON 三类失败后进程树无残留。
+8. **外部动作插件不越权**：无 `approvalId` 时零账本触碰、零外部调用；有审批才进 `reserve` + 真实回执 `settle`；`unknown` 只 `reconcile` 不重发；`settle` 失败不重跑并在回执里记 `unsettled`。
+9. **优化器不连坐且零放宽**：单轨 STOP 后其余三轨仍可被轮转选中；七类越权提案（TCB / 门禁放宽 / 阈值越界 / 非法档位 / 跨层 / 缺证据 / 结构非法）100% 被拒；阈值放宽方向强制人工审批。
+10. **自举实证与不可变上线**：至少 2 个 Wave 1 工单由 AAP 自身闭环产出（commit SHA + 评审 JSON + 返工轮次可复核）；`docs-check`、`harness-check`（迁移 14 份）、全量回归（43 份）与隔离 `browser-test` 全绿；主发行与 UIG 独立通道双通道可打包、校验、激活、回滚，线上 `GET /api/v1/health` 与 `GET /api/v1/version` 精确返回已校验的 **v13 SHA**。
+
 
 ## 八、风险与未决项（如实记录）
 
@@ -572,7 +792,45 @@ Wave 1 收口后，把四处接口冻结成可被 Wave 2 直接调用的形状�
 | --- | --- | --- |
 | 插件不是 OS 级文件系统沙箱 | Job Object 只管进程树与资源，不管文件读 | 4.3 明文声明；边界靠零凭据 + 只读协议 + 平台侧校验。真正的 OS 级隔离留 M5+（容器或独立用户） |
 | 迁移护栏是**文本级**静态判定 | 对 `DO $$ … $$` 块、动态 SQL、函数体内的 DDL 覆盖有限 | 七类覆盖真实历史上出现过的形态；`DO` 块内出现 `EXECUTE` 含 DDL 关键字时按「无法证明安全」拒绝，宁可人工放行 |
-| 公平轮转的偏差界依赖桶数量 | 单桶（全部任务同项目）时退化为 FIFO，属预期 | DoD 第 3 条以多桶为前提；单桶场景在回执里写明不适用 |
+| 公平轮转的偏差界依赖项目分桶 | 实际实现未引入 `project_id`，只在任务内按在途数排序 | DoD 第 3 条已按真实实现改写；项目间公平留待引入 `project_id` 快照列 |
 | `review.ts` 与共享上下文共用 `92614009` 键域 | 键值别名，非独立域 | 2.3 登记为「顺手核对项」；修复需 TCB 改动，排在 M4 之后的独立工单 |
 | `VERIFY_CHECKS` 不含 `test` | 编码工作流不可能自己跑数据库回归 | 5.6 与 DoD 第 10 条把全量回归放在监督进程的合流后门禁，回执如实区分「工作流跑过」与「监督进程跑过」 |
 | 四路 Wave 1 超过 3 个子代理上限 | 会话并发上限 3 | 按「3 路并行 + 1 路轮转」执行，不压缩工单边界（与 M3 同型） |
+| 公平性只按「任务内负载」不按项目 | `claimFairStep` 未引入 `project_id` 列与分桶 | 项目间公平留到引入 `project_id` 快照列时再做；当前 DoD 第 3 条已按真实实现改写 |
+| `abandoned` 计数与 `worker.drain_timeout` 事件 | **已落地**：排水超期计入 `abandoned`，写 `worker.drain_timeout` 与 `worker.step_abandoned` 事件 | 强制停止同样计入 `abandoned`，绝不写伪造回执 |
+| 优化器无独立策略表与审计表 | 纯函数 + 既有 `rsi_experiments` / `rsi_epoch_budgets` 只读投影 | 多轨裁决与零放宽审计已可证伪；持久化策略与审计表留待 M5（迁移只能人工追加） |
+| 发行清单仍是 v2 | 单文件 `scripts/windows.pyw` + `entry.launcher` + `plugins` 可变根 | 已满足「发行自带启动器」目标；`entry.scripts` 整目录与清单 v3 未落地，也不必落地 |
+
+## 九、实际落地对照（v13 Wave 1–1.5–2–3 收口后核对）
+
+本节是 M4 收口时点的逐项核对结果，供后续波次对照。凡与上文设计稿冲突，一律以本节与源码为准。
+
+| 设计稿 | 实际落地 | 证据 |
+| --- | --- | --- |
+| 迁移 `014` + `015` + `016` 三份 | **只有 `014_worker_registry_and_fairness.sql`**；无 `015` / `016`，无 `NON_TRANSACTIONAL` | [014_worker_registry_and_fairness.sql](../migrations/014_worker_registry_and_fairness.sql) · [migrate.ts](../src/postgres/migrate.ts) |
+| 表 `worker_registry` / `step_claims` + `tasks` 两个可空列 | 表 `worker_heartbeats` / `worker_step_leases`；`tasks` 表**未改** | 同上 |
+| `fencing_epoch` 围栏与 `lost` 状态 | 状态只有 `active` / `draining` / `stopped`；围栏靠 `finish` 的 `attempt` 相等判断 + `step.late_receipt` | [workers.ts](../src/postgres/workers.ts) · [tasks.ts](../src/postgres/tasks.ts) |
+| `PgWorkers`（`register`/`heartbeat`/`drain`/`reap`/`list`/`get`/`releaseClaimsOf`） | `PgWorkerRegistry`：`register` / `registerOrHeartbeat` / `heartbeat` / `requestDrain` / `resumeWorker` / `markStopped` / `listWorkers` / `getWorker` / `reapDeadWorkerLeases` / `claimFairStep` / `releaseStep` | 同上 |
+| 公平轮转按 `project_id` 分桶 | 按「同任务在途运行步骤数 → `created_at` → `position`」确定性排序，不分桶 | `claimFairStep` 的 SQL |
+| `PgTasks.claim` 接受 `{ workerId, capabilities, concurrency }` | **未改签名**；公平领取是独立方法 `claimFairStep`，`claim` 逐字节保持 v12 | [tasks.ts](../src/postgres/tasks.ts) |
+| `scripts/aap-release.mjs` v3 + `entry.scripts` 受控子集 | 清单仍为 **v2**；`SOURCES` 追加单文件 `scripts/windows.pyw` + `entry.launcher`；`MANAGED_ROOTS_V2` 追加 `plugins` 与 `scripts`（目录内只允许启动器） | [aap-release.mjs](../scripts/aap-release.mjs) |
+| `check-migration-safety.mjs` 七类文本判定 | 七类 + PL/pgSQL 块体递归扫描 + `dynamic-execute-forbidden` + `drop-guard-object`；历史双锁只登记 `002` / `012` | [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) · [migration-safety.test.ts](../tests/migration-safety.test.ts) |
+| `PluginRegistry.load/invoke` + `parsePluginManifest` | `loadDomainPlugins` / `buildPluginWorkflows` / `runPluginEntry` / `validatePluginPayload` / `createLedgerDomainPluginActionGuard` / `pluginEntryTcbProtected` | [registry.ts](../src/plugins/registry.ts) |
+| 清单 `id` / `runtime` / `capabilities` / `files[]` | flat 清单：`pluginId` / `workflow` / `kind` / `entry` / `entrySha256` / `inputFields[]` 等 | [compliance-audit/plugin.json](../plugins/compliance-audit/plugin.json) |
+| 插件 I/O 走 stdin/stdout | I/O 落隔离目录的 `--input` / `--output` 文件；执行已核验字节的 `0o444` 只读副本（消除 TOCTOU） | `runPluginEntry` |
+| `business.compliance-audit.v1` + 能力 `.evaluate` | 工作流 `plugin.compliance-audit.v1`，能力 `.prepare` / `.execute` / `.verify` | [registry.ts](../src/plugins/registry.ts) |
+| 外部动作守卫经 `createGuardedExternalExecutor` | `authorize` 只做审批 + `PgLedger.reserve`（绝不 dispatch）；`settle` 按真实回执收敛，失败不重跑 | `createLedgerDomainPluginActionGuard` |
+| `optimizer_track_policies` / `_audit` / `_control` 三表 + `OptimizerPolicy` 类 | 纯函数 `readMultiTrackSnapshot` / `planNextTrackAllocation` / `auditOptimizerProposal`，**不写新表** | [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) |
+| 优化器拒绝码 `proposal_*` 六类 | `tcb_immutable_violation` / `gate_relaxation_forbidden` / `stop_threshold_out_of_bounds` / `invalid_effort_tier` / `out_of_scope_path` / `missing_evidence_digest` / `invalid_proposal` 七类 | `OPTIMIZER_REJECTION_PRIORITY` |
+| HTTP 七个端点（含 `:id` 与 `/optimizer/*`） | **六条**：`GET /workers`、`POST /workers/:id/drain`、`POST /workers/reap`、`GET /plugins`、`GET /rsi/optimizer/tracks`、`POST /rsi/optimizer/audit-proposal` | [http.ts](../src/server/http.ts) |
+| `/health` 追加 `014` / `015` 前置 | 未追加（仅沿用 `002` 与装配自动放行时的 `013`） | 同上 |
+| SDK `getWorker` / `getPlugin` / `listPlugins` / `listOptimizerTracks` / `listOptimizerAudit` | `listWorkers` / `drainWorker` / `reapDeadWorkers` / `listDomainPlugins` / `getOptimizerTracks` / `auditOptimizerProposal` | [SDK](../packages/sdk/src/index.ts) · [类型](../packages/sdk/src/types.ts) |
+| UIG `cluster-view.tsx` + `plugin-registry-view.tsx` | 单文件 [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx)，默认折叠、折叠态零请求、三块独立三态 fail-closed | [browser.e2e.ts](../tests/browser.e2e.ts) |
+| 测试文件名 `worker-registry` / `worker-failover` / `plugin-registry` / `business-compliance` / `optimizer-policy` / `m4-cluster-api` | 实为 [worker-pool](../tests/worker-pool.test.ts) / [multiprocess-worker-stress](../tests/multiprocess-worker-stress.test.ts) / [migration-safety](../tests/migration-safety.test.ts) / [domain-plugins](../tests/domain-plugins.test.ts) / [rsi-optimizer-policy](../tests/rsi-optimizer-policy.test.ts) / [m4-api-sdk](../tests/m4-api-sdk.test.ts) 六份 | [package.json](../package.json) 的 `test` 清单（43 份） |
+| TCB 追加 `workers.ts` / `registry.ts` / `optimizer-policy.ts` | 已追加，另外还追加了 `'plugins/'` 目录前缀与 `scripts/check-migration-safety.mjs` | [policy.ts](../src/rsi/policy.ts) |
+| `plugins/` 入 TCB 会误伤合法插件入口 | Wave 3B 用 `pluginEntryTcbProtected` 做「是否越出本插件目录」判定，物理围栏仍是 `realpath`；测试双向证明（见 4.7） | [registry.ts](../src/plugins/registry.ts) · [domain-plugins.test.ts](../tests/domain-plugins.test.ts) |
+
+### 9.1 v13 发布前门禁实测（本收口波次）
+
+本节的数字在干净 `main` 上实测，逐项命令与结果见发布回执；文档与证据文件（`docs/history/releases.md`、`docs/evidence/`）留待上线后回执提交，本页不预填。
+

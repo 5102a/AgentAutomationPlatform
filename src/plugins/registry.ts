@@ -69,6 +69,21 @@ const PLUGIN_ENTRY_PATTERN = '^[A-Za-z0-9_][A-Za-z0-9._-]*(?:/[A-Za-z0-9_][A-Za-
 const CHECKSUM_PATTERN = '^[a-f0-9]{64}$';
 
 /**
+ * 插件目录内**不得**被当作入口的相对路径首段。
+ *
+ * 这些名字与仓库顶层受保护/运行面目录同名（`src/`、`scripts/`、`packages/`、`apps/`、
+ * `migrations/`、`harness/`、`.agents/`、`node_modules/` 等），以及仓库根的 `package.json`
+ * 一类控制文件。允许它们出现在入口路径里，等于允许插件在自身目录内伪造一条「看起来像
+ * 仓库受保护路径」的执行面，后续任何按仓库相对路径做判定的环节都会指向歧义目标。
+ * 判定前统一小写比较（Windows/macOS 大小写不敏感，宁可多拦不可漏拦）。
+ */
+const PLUGIN_ENTRY_RESERVED_ROOTS: ReadonlySet<string> = new Set([
+  'src', 'scripts', 'packages', 'apps', 'migrations', 'harness', '.agents', '.claude',
+  'node_modules', 'dist', 'plugins', 'tests', 'docs', 'public',
+  'package.json', 'tsconfig.json', 'pnpm-lock.yaml', 'pnpm-workspace.yaml',
+]);
+
+/**
  * 结构化插件错误：`reason` 是稳定的机器可读原因码，消息里再带人类可读细节。
  * 所有 fail-closed 路径都抛这个类型，调用方（Wave 2 接线、UI、测试）按 reason 分支，
  * 不必解析中文文案。
@@ -200,6 +215,40 @@ function isWithin(parent: string, child: string): boolean {
   if (rel === '') return true;
   if (rel === '..' || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return false;
   return true;
+}
+
+/**
+ * 插件入口的 TCB 判定：`plugins/` 前缀命中与「插件自身目录」的精确对齐点。
+ *
+ * 背景（M4 Wave 3A / P1-11）：`plugins/` 整体在 `TCB_IMMUTABLE_PATHS` 内——RSI 候选与
+ * `agent.code-worktree.v1` 一律不得改写插件清单或入口，否则就能绕过插件审查把任意
+ * 代码塞进平台执行链。但**本模块自己**要加载并执行 `plugins/<id>/run.mjs`，那是已通过
+ * 目录 realpath 围栏（根 → 插件目录 → 入口）与入口摘要核验的受信对象，不属于越界。
+ *
+ * 所以判据必须是「**是否越出本插件自身目录**」，而不是「是否命中 `plugins/` 前缀」：
+ *
+ * 1. 只接受恰为 `plugins/<pluginDirName>/…` 的规范化仓内相对路径。任何非法形态
+ *    （反斜杠、盘符、绝对路径、`.`/`..`/空段）一律 fail-closed 视为受保护；
+ * 2. 目录段必须与**本插件**目录名逐字一致：大小写不同、指向同级另一个插件目录、
+ *    或指向 `plugins/` 之外（`src/`、`scripts/`、`migrations/` 等）全部判为受保护；
+ * 3. 自身目录之内的剩余相对路径仍要再过一遍 `isTcbProtected`，且首段不得占用
+ *    仓库顶层保留命名空间——这两条为「插件目录里再造一个 `src/` / `scripts/`
+ *    伪装成仓库路径」保留拦截位，绝不因为「在插件目录里」就整体跳过判定。
+ *
+ * 真正的物理围栏在 `realpath`：入口与插件目录都必须落在已解析的插件根之内，
+ * 符号链接指向 `src/`、`scripts/` 或另一个插件目录时会先被 `plugin_symlink_escape` 拦下。
+ */
+export function pluginEntryTcbProtected(repoRelativeEntry: string, pluginDirName: string): boolean {
+  if (typeof repoRelativeEntry !== 'string' || typeof pluginDirName !== 'string') return true;
+  const segments = safeRelativeSegments(repoRelativeEntry);
+  if (!segments || segments.length < 3) return true;
+  if (segments[0] !== 'plugins') return true;
+  // 逐字比较：插件 ID 的 Schema 只允许小写，目录名大小写不同即视为另一个目录。
+  if (segments[1] !== pluginDirName) return true;
+  const within = segments.slice(2);
+  const withinPluginDir = within.join('/');
+  if (isTcbProtected(withinPluginDir)) return true;
+  return PLUGIN_ENTRY_RESERVED_ROOTS.has(within[0]!.toLowerCase());
 }
 
 function schemaDetail(schema: TSchema, value: unknown): string {
@@ -336,10 +385,6 @@ async function inspectPlugin(
   if (!entrySegments || !manifest.entry.endsWith('.mjs')) {
     throw new DomainPluginError('plugin_entry_path_invalid', `${dirName} 入口路径非法：${manifest.entry}`);
   }
-  const repoRelativeEntry = ['plugins', dirName, ...entrySegments].join('/');
-  if (isTcbProtected(repoRelativeEntry)) {
-    throw new DomainPluginError('plugin_entry_tcb_protected', `${repoRelativeEntry} 命中 TCB 红线`);
-  }
   const entryCandidate = resolve(dirReal, ...entrySegments);
   const entryReal = await realpath(entryCandidate).catch(() => {
     throw new DomainPluginError('plugin_entry_missing', `${dirName} 入口 ${manifest.entry} 不存在`);
@@ -352,6 +397,14 @@ async function inspectPlugin(
     throw new DomainPluginError(
       'plugin_symlink_escape', `${dirName} 入口 ${manifest.entry} 的真实路径逃出插件目录`,
     );
+  }
+  // TCB 判定必须在物理围栏之后，且以**解析后的真实相对路径**为输入：
+  // 字面清单写 `plugins/<id>/run.mjs` 不构成越权理由，只有 realpath 已确认落在本插件
+  // 目录内的那一条相对路径才进入判定（见 `pluginEntryTcbProtected`）。
+  const relativeEntry = relative(dirReal, entryReal).split(sep).join('/');
+  const repoRelativeEntry = ['plugins', dirName, relativeEntry].join('/');
+  if (pluginEntryTcbProtected(repoRelativeEntry, dirName)) {
+    throw new DomainPluginError('plugin_entry_tcb_protected', `${repoRelativeEntry} 命中 TCB 红线`);
   }
 
   const actualSha = await domainPluginEntrySha256(entryReal);
@@ -606,7 +659,7 @@ export async function readTrustedPluginEntry(
     throw new DomainPluginError('plugin_symlink_escape', '入口真实路径不在插件目录内');
   }
   const repoRelativeEntry = `plugins/${plugin.pluginDirName}/${relativeEntry}`;
-  if (isTcbProtected(repoRelativeEntry)) {
+  if (pluginEntryTcbProtected(repoRelativeEntry, plugin.pluginDirName)) {
     throw new DomainPluginError('plugin_entry_tcb_protected', `${repoRelativeEntry} 命中 TCB 红线`);
   }
   const entryReal = await realpath(plugin.entryPath).catch(() => null);

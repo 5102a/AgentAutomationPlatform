@@ -55,7 +55,10 @@
 - Skills 契约：每个 `.agents/skills/*/SKILL.md` 必须有合法 YAML frontmatter，`name` 等于目录名，`description` 至少 10 个字符。
 - 依赖红线：`packages/core/package.json` 不得声明 `dependencies`；`packages/core/src/**/*.ts` 的静态导入只允许 `node:` 或包内相对路径。`apps/uig/src/**/*.{ts,tsx}` 不得导入服务端 `src/` 源码、`pg` 或 `fastify`。
 - 可变层作用域：`harness/general/` 不得出现 AAP 专属路径前缀（`checkGeneralHarnessScope`）；`harness/business/` 不得出现平台实现路径 `src/`、`packages/`、`apps/uig/`、`.agents/skills/`（`checkBusinessHarnessScope`），两层都跳过 `.gitkeep`，摘要汇总各自的文件数。
-- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **13 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies`；摘要或登记任一侧不一致都非 0 退出。
+- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **14 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies` / `014_worker_registry_and_fairness`；摘要或登记任一侧不一致都非 0 退出。
+- **零停机迁移静态门禁已接入**：`check-harness.mjs` 在迁移一致性之后直接 `import` [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) 的 `checkMigrationsDirectory`，逐条按 `migrations/<file>:<line>:<col> [code] message` 登记违规；也就是说 `harness-check` 与 `pnpm run migration-check`（同一脚本的独立 CLI）是**同一套判据**，没有任何一边能单独放宽。
+- **`plugins/` 已入 TCB**：`TCB_IMMUTABLE_PATHS` 含目录前缀 `'plugins/'`，因此 `isTcbProtected('plugins/<id>/run.mjs') === true`，RSI 候选与 `agent.code-worktree.v1` 都不得改写插件清单或入口。注册中心自己加载插件时不走 `isTcbProtected` 的整条前缀判定，而用导出函数 `pluginEntryTcbProtected(repoRelativeEntry, pluginDirName)`：只放行「本插件自身目录内、且不占用 `src` / `scripts` 等仓库顶层保留命名空间」的入口，越界一律 `plugin_entry_tcb_protected`（详见[M4 详细设计 4.7](m4-plan.md#47-plugins-入-tcb-与注册中心的唯一跨分支耦合)）。
+
 
 ## 三、Windows 无控制台执行契约
 
@@ -400,4 +403,60 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **37 份**，M3 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`）。
+- `package.json` 的 `test` 清单当前为 **43 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`）。
+
+## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
+
+本节记录 M4（v13）合流的四块能力与静态护栏，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `014`。系统归属见[现行架构的 v13 章节](architecture.md#v13m4多-worker零停机迁移护栏领域插件与受控优化器)，运维步骤见[操作手册](operations.md#m4-多-worker-池零停机迁移门禁与领域插件运维)，逐项落地对照见[M4 详细设计第九节](m4-plan.md#九实际落地对照v13-wave-11523-收口后核对)。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| 多 Worker 池 | `worker_heartbeats` / `worker_step_leases`；幂等注册与粘性 `draining`、只刷心跳的保活、能力亲和的确定性公平领取、`SKIP LOCKED` 零重复、失联租约回收、优雅排水 | [workers.ts](../src/postgres/workers.ts) · [014_worker_registry_and_fairness.sql](../migrations/014_worker_registry_and_fairness.sql) | [worker-pool.test.ts](../tests/worker-pool.test.ts) |
+| 多进程故障转移 | ≥3 个子进程 Worker 共享一个隔离库；`kill -9` 后接管有界、零重复采纳、无任务永久 `running`、排水无租约残留 | [main.ts](../src/server/main.ts) 的 `startWorkerPool` | [multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts) |
+| 零停机迁移门禁 | 七类破坏性 DDL + PL/pgSQL 块体递归扫描 + 动态 `EXECUTE` 禁令 + `drop-guard-object`；历史 `002` / `012` 双锁 | [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) | [migration-safety.test.ts](../tests/migration-safety.test.ts) · [harness.test.ts](../tests/harness.test.ts) |
+| 领域插件注册中心 | 严格清单、命名空间、路径围栏、符号链接逃逸、LF 归一入口摘要；Job Object 整树回收；已核验字节的只读副本执行；零凭据环境；外部动作守卫两段语义 | [registry.ts](../src/plugins/registry.ts) · [compliance-audit](../plugins/compliance-audit/plugin.json) | [domain-plugins.test.ts](../tests/domain-plugins.test.ts) |
+| 多轨受控优化器 | `readMultiTrackSnapshot` 只读投影、`planNextTrackAllocation` 确定性轮转、`auditOptimizerProposal` 七类零放宽审计与方向性审批 | [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) | [rsi-optimizer-policy.test.ts](../tests/rsi-optimizer-policy.test.ts) |
+| HTTP/SDK | 六条端点（`/workers`、`/workers/:id/drain`、`/workers/reap`、`/plugins`、`/rsi/optimizer/tracks`、`/rsi/optimizer/audit-proposal`）与对应 SDK 方法 | [http.ts](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) | [m4-api-sdk.test.ts](../tests/m4-api-sdk.test.ts) |
+| UIG 运行态面板 | 三块只读投影合一，默认折叠零请求，三态 fail-closed，未知状态禁用写按钮 | [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
+
+### 多 Worker 的红线
+
+- **公平领取是确定性的**：`claimFairStep` 按「同一任务当前在途运行步骤数 `ASC` → `tasks.created_at` → `steps.position` → `steps.id`」排序，单行 `FOR UPDATE OF t SKIP LOCKED`；未按项目分桶，因此不声称项目间公平的偏差界。
+- **粘性 `draining`**：只有 `requestDrain` 能置 `draining`，普通心跳与 `registerOrHeartbeat` 都不会把它改回 `active`；恢复只能 `resumeWorker` 或换新 `worker_id`。
+- **保活绝不覆写**：`heartbeat(workerId)` 的 SQL 只写 `last_heartbeat_at`，对 `stopped` 行返回 `false`（进程据此退出），`metadata` / `release_sha` / `inflight` 一律保留现值。
+- **租约只有一个真相**：所有权威租约仍是 `steps.lease_until` + `attempt`；`worker_step_leases` 只记录「谁声明持有」，回收时删除它但不改写步骤，`finish` 的 `attempt` 相等判断把迟到回执挡在外面并写 `step.late_receipt`。
+
+### 迁移门禁的红线与历史双锁
+
+- 新追加迁移逐条按七类判定；`DO` / `CREATE FUNCTION` 的美元引号块体被提取后按 PL/pgSQL 口径递归扫描，块内出现 `DROP TABLE` / `DROP COLUMN` / `RENAME` / `TRUNCATE` / `ALTER COLUMN … TYPE` / `SET NOT NULL` / `SET SCHEMA` / `DROP TRIGGER|POLICY|RULE` 一律拦截；动态 `EXECUTE` 无法静态判定，直接报 `dynamic-execute-forbidden`。
+- 历史例外只登记 `002_generic_plans.sql`（删列 + `SET NOT NULL`）与 `012_rsi_scope_layers.sql`（`CHECK` 缺 `NOT VALID`），以「文件名 + LF SHA-256 + 违例码白名单」三重锁定；改动任一字节即失效，不会让门禁永久红也不会让新迁移钻空子。
+- `ADD COLUMN … DEFAULT` 只放行确定的非 NULL 常量字面量；`DEFAULT NULL` 与表达式默认值各有独立原因码。
+
+### 插件沙箱的红线
+
+- **入口实时可信**：加载时与每次执行前都重算 LF 归一 SHA-256；篡改一个字节即拒载/拒跑。
+- **核验字节即执行字节**：入口一次性读入内存并核对摘要，执行的是它在本次运行专属目录里的 `0o444` 只读副本，写入后再核验一次，`finally` 恢复权限并整轮重试清理。
+- **零凭据**：子进程只继承 `PATH` / `PATHEXT` / `ComSpec` / `SystemRoot` / `WINDIR` / `TEMP` / `TMP`；回归在父进程注入假凭据后逐项断言插件侧 `undefined`。
+- **整树回收**：Windows 上经 `windows.pyw tree-argv` 在 Win32 Job Object（`KILL_ON_JOB_CLOSE`）中运行，超时/取消时父子孙进程一起终止；取消走运行目录里的标记文件。
+- **外部动作不越权**：`authorize` 只做审批 + `PgLedger.reserve`，绝不 `dispatch`；`settle` 失败不重跑，在回执里记 `{ settled: false, settleStatus: 'unsettled' }`；回执编号只认插件真实返回的值。
+- **`plugins/` 在 TCB 内**：注册中心用 `pluginEntryTcbProtected` 只放行本插件自身目录内的入口，且首段不得占用 `src` / `scripts` / `packages` / `apps` / `migrations` / `harness` / `.agents` 等保留命名空间。
+
+### 复用与验证速查
+
+```text
+node scripts/check-migration-safety.mjs        # 零停机迁移静态门禁（独立 CLI）
+node scripts/check-docs.mjs                    # 文档入口与库内链接
+node scripts/check-harness.mjs                 # 含 14 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
+node --test --test-isolation=none tests/worker-pool.test.ts
+node --test --test-isolation=none tests/multiprocess-worker-stress.test.ts
+node --test --test-isolation=none tests/migration-safety.test.ts
+node --test --test-isolation=none tests/domain-plugins.test.ts
+node --test --test-isolation=none tests/rsi-optimizer-policy.test.ts
+node --test --test-isolation=none tests/m4-api-sdk.test.ts
+```
+
+- 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过。
+- `domain-plugins` 在 Windows 上需要 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`，否则与沙箱相关的用例会 skip（skip 不计为通过）。
+

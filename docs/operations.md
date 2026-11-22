@@ -47,6 +47,9 @@ M1（v10）新增的协同与治理端点同样走 `@aap/sdk` 与本机 API：�
 
 M3（v12）再补三类入口：只读的全链路 Trace 钻取 `GET /api/v1/tasks/:id/trace-tree`；分级自动放行策略面 `GET /api/v1/auto-policies`、`PUT /api/v1/auto-policies/:workflow`、`POST /api/v1/auto-policies/freeze` / `unfreeze`、审计 `GET /api/v1/auto-policies/audit` 与任务级判定 `POST /api/v1/tasks/:id/auto-release`；以及开启 `AAP_CODE_WORKFLOW_ENABLED=1` 后出现在工作流发现里的 `agent.code-worktree.v1` / `agent.code-review.v1`。开关、熔断与排障步骤见下文「M3 受控编码、Trace 钻取与自动放行运维」。
 
+M4（v13）再补三类只读观测与两个写入口：Worker 池 `GET /api/v1/workers`、领域插件目录 `GET /api/v1/plugins`、多轨优化器 `GET /api/v1/rsi/optimizer/tracks` 与提案审计 `POST /api/v1/rsi/optimizer/audit-proposal`；写入口为 `POST /api/v1/workers/:id/drain`（优雅排水）与 `POST /api/v1/workers/reap`（回收僵尸租约）。未装配对应仓储时整组返回 503。步骤与排障见下文「M4 多 Worker 池、零停机迁移门禁与领域插件运维」。
+
+
 ## 运行和恢复 RSI
 
 - 开启 `AAP_RSI_ENABLED=1` 时使用已登记的 Trace 规则。设置 `AAP_RSI_CONTINUOUS=0` 可暂停持续迭代。T3 配置见 [.env.example](../.env.example)。配置值应使用经核验的实际本机路径及 provider。
@@ -159,6 +162,60 @@ GET /api/v1/tasks/:id/trace-tree?maxDepth=<1..16>&maxNodes=<1..200>
 
 - [midstate-stress.test.ts](../tests/midstate-stress.test.ts) 覆盖四组场景：多单耦合并发 + 共享资源写序锁竞争、审批休眠释放租约 → 停机重启 → 批量恢复、上游重交级联重跑与在途保护、停机在途收敛 + 全局熔断。用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，skip 不计为通过。
 
+### M4 多 Worker 池、零停机迁移门禁与领域插件运维
+
+M4（v13）新增多 Worker 池、零停机迁移静态门禁、开放领域插件与多轨优化器。对应回归（[worker 池测试](../tests/worker-pool.test.ts)、[多进程故障转移压测](../tests/multiprocess-worker-stress.test.ts)、[迁移安全测试](../tests/migration-safety.test.ts)、[领域插件测试](../tests/domain-plugins.test.ts)、[优化器策略测试](../tests/rsi-optimizer-policy.test.ts)、[API/SDK 测试](../tests/m4-api-sdk.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 43 份）。
+
+**Worker 池与排水**
+
+| 变量 | 作用 | 缺省 |
+| --- | --- | --- |
+| `AAP_WORKER_ID` | 本进程的 Worker 标识；不设时用「主机-进程号-随机后缀」 | 自动生成 |
+| `AAP_WORKER_CONCURRENCY` | 单进程并发领取上限（1–64） | `1` |
+| `AAP_WORKER_HEARTBEAT_MS` | 心跳周期，必须显著小于僵尸判定阈值 | `5000` |
+| `AAP_WORKER_DRAIN_DEADLINE_MS` | 排水截止；到点仍有在途步骤则如实放弃（计入 `abandoned` 并写 `worker.drain_timeout`） | `600000`（上限 3600000） |
+| `AAP_PLUGINS_DIR` | 领域插件根目录；目录不存在 = 本次部署不带插件（不是启动失败） | `resolve('plugins')` |
+
+- **查看 Worker 池**：`GET /api/v1/workers?staleAfterMs=<5000..3600000>`，返回 `{ workers[], summary, staleAfterMs }`；`summary.alive` 与每条 `workers[].alive` 由服务端按同一阈值现算，`cache-control: no-store`。列表同时包含 `status`（`active` / `draining` / `stopped`）、`inflight`、`lastHeartbeatAt`。
+- **优雅排水**：`POST /api/v1/workers/:id/drain`，body 为空。Worker 不再领新单但继续心跳；在途步骤跑完后进程 `markStopped` 并以 0 退出。`draining` 是**粘性**的：普通心跳不会把它改回 `active`。未注册的 `id` 返回 404。
+- **回收僵尸租约**：`POST /api/v1/workers/reap`，body 可选 `{ staleAfterMs }`（默认 30000，区间 5000–3600000，与列表同区间）。它删除心跳超时 Worker 的 `worker_step_leases` 映射并把 `inflight` 归零；**不改写步骤自身**，租约过期后步骤自然可被接管。回执 `{ reapedWorkers[], releasedStepCount }` 按标识升序，可复现。
+- **排障顺序**：先看 `alive` 与 `lastHeartbeatAt` → 看 `status` 是否卡在 `draining`（需要 `resumeWorker` 或换 id）→ 看 `worker_step_leases` 是否有残留映射 → 再看 `steps.lease_until` 与 `step.late_receipt` 事件确认接管是否真的发生。
+
+**零停机迁移门禁**
+
+```text
+node scripts/check-migration-safety.mjs          # 独立 CLI，零违规才 exit 0
+node scripts/check-migration-safety.mjs --root <工作树副本>
+pnpm run migration-check                         # 同一条命令
+```
+
+- CLI 只接受 `--root`（没有 `--json` 开关）。需要机器可读结果时，`import` 该模块的 `checkMigrationsDirectory(root)`，返回 `{ root, directory, files, violations: [{ filename, line, column, code, message }] }`——`check-harness.mjs` 就是这么接的。
+
+- 该门禁已并入 `pnpm run harness-check`（同一个 `checkMigrationsDirectory` 实现），因此 `harness-check` 通过即代表迁移静态门禁通过，不需要重复判定。
+- 新追加迁移**不能**出现：`DROP TABLE` / `DROP COLUMN`、`RENAME`、`ALTER COLUMN … TYPE`、`SET NOT NULL`、`ADD COLUMN … NOT NULL` 无默认值、缺 `NOT VALID` 的约束、非并发索引、对历史修订表的 `UPDATE` / `DELETE` / `TRUNCATE`；`DO` / `CREATE FUNCTION` 的美元引号块体内出现上述 DDL 或动态 `EXECUTE` 同样被拒。
+- 历史例外只有 `002` 与 `012`，按「文件名 + LF SHA-256 + 违例码白名单」三重锁定；**改历史迁移一个字节**既会被 `migrate.ts` 的摘要冲突拒绝，也会让历史双锁失效——不要改。
+- 本版迁移只有 `014_worker_registry_and_fairness.sql`（两张新表 + 各自索引，纯 Expand）。`migrate.ts` 仍是单事务执行，没有非事务迁移路径。
+
+**发行自带启动器与 `plugins/`**
+
+- 发行包现在**自带** `scripts/windows.pyw`（单文件，`entry.launcher` 声明），发行目录内不再需要手工指路 `AAP_CODE_LAUNCHER`；`AAP_LAUNCHER_ROOT` 可显式指定可写宿主根，未设置时启动器按自身位置解析。
+- 发行根是只读不可变目录：若出现 `.local/`，`verify` / `activate` / `rollback` 会给出「把 `.local/releases` 的父目录设为 `AAP_LAUNCHER_ROOT`」的可操作报错并拒绝继续。请在宿主根调用启动器，不要从发行目录里调用。
+- 发行 `scripts/` 目录内**只允许** `windows.pyw` 一个文件；夹带打包工具或验收脚本一律按清单外条目拒绝。
+- `plugins/` 随发行打包（`entry.plugins`），逐文件登记 SHA-256，且 `plugins/` 整体在 TCB 内——**只能由人工工单修改**，RSI 与 `agent.code-worktree.v1` 都不得改写。运维要加插件时，走人工工单并同步更新清单里的 `entrySha256`。
+
+**领域插件目录**
+
+- `GET /api/v1/plugins` 只回清单公开字段与稳定拒绝原因码，**绝不**透出插件目录绝对路径。
+- `external-action` 插件在装配侧因缺守卫被记入 `rejected`（原因码 `external_action_guard_required`），不会注册成可派单工作流——这是**有意的 fail-closed**，不是配置遗漏。
+- 诊断「插件没生效」：看 `GET /api/v1/plugins` 的 `rejected[]`（`reason` + `detail`），再核对 `plugin.json` 的 `entrySha256` 是否与磁盘一致（注意 LF 归一：CRLF 检出与 LF 视为同一份），以及入口是否落在 `plugins/<id>/` 之内。
+
+**多轨优化器**
+
+- `GET /api/v1/rsi/optimizer/tracks` 返回四轨快照与 `allocation`（`selectedTrack` / `reason` / `trackStates` / `round` / `digest`）。`reason` 只有 `round_robin_rotation` / `single_eligible_track` / `all_tracks_halted`；单轨 `haltReasons` 含 `quota_exhausted` 或 `stop_breaker` 时**只停该轨**。
+- `POST /api/v1/rsi/optimizer/audit-proposal` 对提案做纯函数审计，返回 `{ approved, requiresHumanApproval, reasonCode, violations[] }`。拒绝码七类；`stopThreshold` 高于基线 3（放宽熔断）时强制 `requiresHumanApproval: true`。
+- 优化器**没有**独立的策略表、审计表或环境变量：它只读既有的 `rsi_experiments` / `rsi_epoch_budgets`。
+
+
 ## 验证
 
 ```text
@@ -168,9 +225,11 @@ pythonw.exe scripts/windows.pyw docs-check
 pythonw.exe scripts/windows.pyw harness-check
 ```
 
-`test` 与 [package.json 的 test 清单](../package.json)一致（共 37 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试，以及 v12 新增的编码与评审批次、自动放行策略、Trace 钻取、业务子轨、自举闭环、API/SDK 与并发恢复压测）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+启动器**没有** `--help` 子命令；未知命令会记 `Unexpected command` 并以非 0 退出。零停机迁移门禁单独跑时用 `node scripts/check-migration-safety.mjs`（或 `pnpm run migration-check`），它已包含在 `harness-check` 里。
 
-`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 13 份）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
+`test` 与 [package.json 的 test 清单](../package.json)一致（共 43 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试，v12 新增的编码与评审批次、自动放行策略、Trace 钻取、业务子轨、自举闭环、API/SDK 与并发恢复压测，以及 v13 新增的 worker 池、多进程故障转移压测、迁移安全、领域插件、优化器策略与 M4 API/SDK）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+
+`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 14 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
 ## 发布与回滚
 
@@ -192,9 +251,11 @@ pythonw.exe scripts/windows.pyw release status
 
 ### 发行 v2 与 v1 兼容
 
-[发行脚本](../scripts/aap-release.mjs)当前产出 v2 清单：在 v1 的受控根（`dist`、`migrations`、`packages`）之外，追加 `harness/` 与 `.agents/skills/` 两个可变 Harness 层，并逐文件登记 SHA-256。
+[发行脚本](../scripts/aap-release.mjs)当前产出 v2 清单：在 v1 的受控根（`dist`、`migrations`、`packages`）之外，追加 `harness/` 与 `.agents/skills/` 两个可变 Harness 层，并逐文件登记 SHA-256。v13（M4）在这个 v2 清单上**追加单文件启动器与 `plugins` 可变根**，清单版本仍是 2。
 
-- 两个可变层只在源检出中实际存在且非空时才进入发行，并在 `entry.harness` / `entry.skills` 中声明；缺省即表示该层未随本次发行打包。
+- 两个可变层只在源检出中实际存在且非空时才进入发行，并在 `entry.harness` / `entry.skills` 中声明；缺省即表示该层未随本次发行打包。`plugins/` 同型处理（`entry.plugins`），目录存在且非空才纳入。
+- `scripts/windows.pyw` 按**单文件**登记（`entry.launcher`），不把 `scripts/` 整个根纳入发行：其余脚本是打包工具与验收判据，进入发行目录既无运行需要，也会把 TCB 面扩大到发行包里。发行根若出现 `scripts/` 目录，目录内只允许这一个文件。
+
 - v10 在 v2 清单中追加独立 `uig` 产物元数据（`uig.entry`、`uig.fileCount`、`uig.bundleSha256`），由 `computeUigMetadata` 基于 `dist/uig/` 下全部排序文件与 SHA-256 确定性汇总；`verify` 时若 `dist/uig/` 任意资源被篡改、缺失、多出或与 `uig.fileCount` / `uig.bundleSha256` 不符即拒绝激活；历史 v1 与不含 `uig` 字段的早期 v2 发行（如 v6–v9）跳过该项校验，保持完全向下兼容与可回滚（回归见[发行测试](../tests/release.test.ts)）。
 - v1 清单始终按自己的受控根集合校验。历史 v1 发行在 v2 之后仍可 `verify`、`activate` 与 `rollback`，因此升级到 v2 不要求重打旧版本。
 - 回滚只移动本机活动指针，不改写任何发行目录；已存在的发行永不覆盖。类型声明见[发行类型](../scripts/aap-release.d.mts)。

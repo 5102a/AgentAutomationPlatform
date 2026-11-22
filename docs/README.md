@@ -4,7 +4,7 @@
 
 这里保存 AAP 的原始设计、现行契约、操作方法和验收证据。新 Agent 只需检出仓库即可理解项目。使用模型、数据库或 ACP 能力时，再按运行手册连接相应环境。
 
-先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。当前进度：M3（v12）主体能力与并发恢复压测已合流（[路线与差距](roadmap.md) 与 [M3 详细设计](m3-plan.md) 记实际状态），正在做最终 UIG/自举验收与 v12 发布收口。
+先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。当前进度：M3（v12）已双通道上线；M4（v13）四项能力（多 Worker 池、零停机迁移门禁、开放领域插件、多轨受控优化器）与 Wave 3 收口已合流到 `main`，处于**实现与验收收口中（待执行 v13 双通道发布）**——逐项状态与真实差异见[路线与差距](roadmap.md)与[M4 详细设计第九节](m4-plan.md#九实际落地对照v13-wave-11523-收口后核对)。
 
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
@@ -15,6 +15,8 @@
 | 受控编码、评审与自举（M3） | [M3 详细设计](m3-plan.md) | [编码与评审批次](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts)、[工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) |
 | 自动放行策略与一键熔断（M3） | [操作手册的 M3 运维章节](operations.md#m3-受控编码trace-钻取与自动放行运维) | [自动放行策略](../src/postgres/auto-policy.ts)、[策略与审计迁移](../migrations/013_auto_release_policies.sql) |
 | 全链路 Trace 钻取（M3） | [工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) | [Trace 钻取仓储](../src/postgres/trace-tree.ts)、[操作手册的排查命令](operations.md#m3-受控编码trace-钻取与自动放行运维) |
+| 多 Worker 池、零停机迁移、域插件与优化器（M4） | [M4 详细设计](m4-plan.md) | [多 Worker 池](../src/postgres/workers.ts)、[迁移静态门禁](../scripts/check-migration-safety.mjs)、[领域插件注册中心](../src/plugins/registry.ts)、[多轨优化器](../src/rsi/optimizer-policy.ts)、[工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏领域插件与受控优化器) |
+| 运行 Worker 池、排水与迁移门禁（M4 运维） | [操作手册的 M4 运维章节](operations.md#m4-多-worker-池零停机迁移门禁与领域插件运维) | [Worker 池 HTTP 路由](../src/server/http.ts)、[启动器](../scripts/windows.pyw) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
 | 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 

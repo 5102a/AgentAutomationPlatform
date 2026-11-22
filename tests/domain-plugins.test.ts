@@ -14,6 +14,7 @@ import {
   createLedgerDomainPluginActionGuard,
   domainPluginSha256Bytes,
   loadDomainPlugins,
+  pluginEntryTcbProtected,
   runPluginEntry,
   validatePluginPayload,
   type BuiltPluginWorkflows,
@@ -21,6 +22,7 @@ import {
   type DomainPluginActionGuard,
   type LoadedDomainPlugin,
 } from '../src/plugins/registry.ts';
+import { isTcbProtected } from '../src/rsi/policy.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 // 临时根目录本身可能同时被其它回归使用：只清理本次新建的条目，且清理时容忍
@@ -400,6 +402,112 @@ test('入口经符号链接/目录联接逃出插件目录立即拒载', async (
   } finally {
     await dispose(folder);
     await disposeTmp(outside, 'aap-domain-plugin-outside-');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 3.5 `plugins/` 在 TCB 内的同时，自有插件目录的正常入口必须能加载
+//      （M4 Wave 3B：P1-11 与 `src/plugins/registry.ts` 的唯一跨分支耦合）。
+// ---------------------------------------------------------------------------
+
+test('plugins/ 在 TCB 内，但合法插件目录自身的入口正常加载并执行', async (t) => {
+  // 1) 红线本身不动：RSI / code-worktree 视角下整个 plugins/ 仍然受保护。
+  for (const path of [
+    'plugins/',
+    'plugins/compliance-audit/run.mjs',
+    'plugins/compliance-audit/plugin.json',
+    'plugins/any-other/run.mjs',
+    'PLUGINS/compliance-audit/run.mjs',
+  ]) {
+    assert.equal(isTcbProtected(path), true, `${path} 必须持续受 TCB 保护`);
+  }
+
+  // 2) 注册中心的判定边界：本插件自身目录之内的普通入口放行。
+  assert.equal(pluginEntryTcbProtected('plugins/compliance-audit/run.mjs', 'compliance-audit'), false);
+  assert.equal(
+    pluginEntryTcbProtected('plugins/compliance-audit/lib/nested/deep.mjs', 'compliance-audit'), false,
+  );
+
+  // 3) 任何越界/变形一律 fail-closed（均为 true）。
+  for (const [entry, dirName] of [
+    // 指向仓库受保护目录
+    ['plugins/compliance-audit/src/rsi/policy.ts', 'compliance-audit'],
+    ['plugins/compliance-audit/scripts/windows.pyw', 'compliance-audit'],
+    ['plugins/compliance-audit/migrations/0001.sql', 'compliance-audit'],
+    ['plugins/compliance-audit/package.json', 'compliance-audit'],
+    ['plugins/compliance-audit/packages/core/src/index.ts', 'compliance-audit'],
+    ['plugins/compliance-audit/apps/uig/src/main.tsx', 'compliance-audit'],
+    ['plugins/compliance-audit/harness/general/x.mjs', 'compliance-audit'],
+    ['plugins/compliance-audit/.agents/skills/x/SKILL.md', 'compliance-audit'],
+    // 指向另一个插件目录
+    ['plugins/other-plugin/run.mjs', 'compliance-audit'],
+    // 目录名大小写不同 / 是父目录 / 不是 plugins/
+    ['plugins/Compliance-Audit/run.mjs', 'compliance-audit'],
+    ['plugins/run.mjs', 'compliance-audit'],
+    ['plugins/', 'compliance-audit'],
+    ['src/plugins/compliance-audit/run.mjs', 'compliance-audit'],
+    ['plugins/compliance-audit', 'compliance-audit'],
+    // 非法形态
+    ['plugins/compliance-audit/../other-plugin/run.mjs', 'compliance-audit'],
+    ['plugins\\compliance-audit\\run.mjs', 'compliance-audit'],
+    ['/plugins/compliance-audit/run.mjs', 'compliance-audit'],
+    ['C:/plugins/compliance-audit/run.mjs', 'compliance-audit'],
+    ['plugins/compliance-audit//run.mjs', 'compliance-audit'],
+    ['plugins/compliance-audit/./run.mjs', 'compliance-audit'],
+  ] as const) {
+    assert.equal(pluginEntryTcbProtected(entry, dirName), true, `${entry} @ ${dirName} 必须判为受保护`);
+  }
+
+  // 4) 真实仓库插件：加载与执行全链路仍然正常（TCB 判定没有误伤合法入口）。
+  const registry = await loadDomainPlugins(join(root, 'plugins'));
+  assert.deepEqual(registry.rejected, []);
+  const audit = loadedOf(registry, 'plugin.compliance-audit.v1');
+  assert.equal(audit.pluginDirName, 'compliance-audit');
+  assert.match(audit.entryPath.replaceAll('\\', '/'), /\/plugins\/compliance-audit\/run\.mjs$/);
+  if (!windowsSkip) {
+    const result = await runPluginEntry(audit, {
+      documentTitle: 'TCB 边界回归',
+      content: '本文件不含任何凭据。',
+      requiredClauses: ['保密条款'],
+    }, { pythonw });
+    assert.equal(result.output.passed, false, '缺少条款时复算结果应为不通过');
+  } else {
+    t.diagnostic(windowsSkip);
+  }
+});
+
+test('插件目录内伪造与仓库顶层同名的子目录（src/scripts/…）一律拒载', async () => {
+  const folder = await tempPluginRoot();
+  try {
+    // 物理上确实落在插件目录内，但相对路径首段伪装成仓库保留命名空间：
+    // 必须由 TCB 判据拦下，而不是「在插件目录里就一律放行」。
+    for (const [pluginId, entry] of [
+      ['fake-src', 'src/evil.mjs'],
+      ['fake-scripts', 'scripts/evil.mjs'],
+      ['fake-packages', 'packages/evil.mjs'],
+      ['fake-migrations', 'migrations/evil.mjs'],
+      ['fake-harness', 'harness/evil.mjs'],
+    ] as const) {
+      const nested = join(folder, pluginId, ...entry.split('/'));
+      await mkdir(join(folder, pluginId), { recursive: true });
+      await mkdir(join(nested, '..'), { recursive: true });
+      await writeFile(nested, AUDIT_LIKE_SOURCE, 'utf8');
+      const manifest = {
+        schema: 'domain-plugin-v1', pluginId, workflow: `plugin.${pluginId}.v1`,
+        title: `${pluginId} 伪装插件`, description: '在插件目录内伪装仓库受保护路径。', version: '1.0.0',
+        kind: 'readonly-local', entry,
+        entrySha256: lfSha256(AUDIT_LIKE_SOURCE), timeoutMs: 5000, maxOutputBytes: 65536,
+        inputFields: [{ name: 'text', type: 'string', required: true }],
+      };
+      await writeFile(join(folder, pluginId, 'plugin.json'), `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+      assert.equal(
+        await rejectedReason(folder, pluginId), 'plugin_entry_tcb_protected',
+        `${entry} 必须被 TCB 判据拦下`,
+      );
+      await rm(join(folder, pluginId), { recursive: true, force: true });
+    }
+  } finally {
+    await dispose(folder);
   }
 });
 
