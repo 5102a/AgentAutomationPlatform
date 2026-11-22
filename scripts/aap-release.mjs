@@ -23,6 +23,13 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const MANAGED_ROOTS_V1 = ['dist', 'migrations', 'packages'];
 const MANAGED_ROOTS_V2 = ['dist', 'migrations', 'packages', 'harness', '.agents'];
 const TOP_FILES = ['package.json', 'pnpm-lock.yaml'];
+// `scripts/windows.pyw` 是发行启动链自身的可信启动器（`src/server/main.ts` 的
+// `resolveWindowsLauncher` 从包根向下查找它，`runGit` 也用它隐藏控制台）。
+// 它按**单文件**登记，不把 `scripts/` 整个根纳入发行：其余脚本是打包工具与
+// 验收判据，进入发行目录既无运行需要，也会把 TCB 面扩大到发行包里。
+// 历史上 v1 与早期 v2 发行（如 v11 `3878e0a4`、v12 `ab18f132`）不含该文件，
+// 因此校验只按发行包自身的清单比对：清单里登记了才要求存在且摘要一致。
+const LAUNCHER_FILE = 'scripts/windows.pyw';
 const UIG_PREFIX = 'dist/uig/';
 const UIG_ENTRY = 'dist/uig/index.html';
 // 可变层只取这两个来源；.env、.local、.claude 在任何深度都不进入发行。
@@ -38,6 +45,8 @@ const SOURCES = [
   ['packages/sdk/dist', 'packages/sdk/dist'],
   ['packages/sdk/package.json', 'packages/sdk/package.json'],
   ['migrations', 'migrations'],
+  // 单文件：发行启动链的唯一可信启动器，不打包 scripts/ 下的工具与判据脚本。
+  [LAUNCHER_FILE, LAUNCHER_FILE],
   ['package.json', 'package.json'],
   ['pnpm-lock.yaml', 'pnpm-lock.yaml'],
 ];
@@ -212,9 +221,10 @@ async function fileEntry(root, path) {
   };
 }
 
-async function manifestFiles(root, managedRoots) {
+// 受控根之外只允许显式登记的单文件（当前仅发行启动器）；目录一律走受控根。
+async function manifestFiles(root, managedRoots, extraFiles = []) {
   const files = [];
-  for (const name of [...managedRoots, ...TOP_FILES]) {
+  for (const name of [...managedRoots, ...TOP_FILES, ...extraFiles]) {
     const path = join(root, name);
     const info = await lstat(path).catch(() => null);
     if (!info) throw new Error(`缺少已构建产物：${name}`);
@@ -367,6 +377,8 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       migrations: 'migrations',
       core: 'packages/core/dist/index.js',
       sdk: 'packages/sdk/dist/index.js',
+      // v13+ 主发行捆绑启动器；历史 v1 / 早期 v2 清单没有该字段，校验按清单自身判断。
+      launcher: LAUNCHER_FILE,
     };
     // 可变 Harness 层按存在情况纳入；空目录不进发行，避免清单外空根。
     const variableRoots = [];
@@ -396,8 +408,10 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       await cp(join(staging, 'packages', pkg, 'package.json'), join(target, 'package.json'));
     }
     await linkDependencies(root, staging);
-    const files = await manifestFiles(staging, [...MANAGED_ROOTS_V1, ...variableRoots]);
-    for (const key of [entry.main, entry.ui, entry.core, entry.sdk]) {
+    // 校验前先列清单：入口与依赖锁的核对都以这份清单为唯一事实来源。
+    const files = await manifestFiles(
+      staging, [...MANAGED_ROOTS_V1, ...variableRoots], [LAUNCHER_FILE]);
+    for (const key of [entry.main, entry.ui, entry.core, entry.sdk, entry.launcher]) {
       if (!files.some(file => file.path === key)) throw new Error(`构建产物缺少入口：${key}`);
     }
     const lock = files.find(file => file.path === 'pnpm-lock.yaml');
@@ -475,6 +489,20 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
     const key = safeRelative(entry[name]);
     if (!declared.has(key)) throw new Error(`发行入口不在清单内（${name}）。`);
   }
+  // 启动器入口按清单声明判断：v13+ 新发行必须有；历史 v1 / 早期 v2 清单没有该字段，
+  // 也没有该文件，因此不要求——回滚到它们时校验必须与打包当时完全一致。
+  let launcherFile;
+  if (entry.launcher !== undefined) {
+    launcherFile = safeRelative(entry.launcher);
+    // 只允许这一个启动器文件进入清单；发行不得夹带其它 scripts/ 工具或判据脚本。
+    if (launcherFile !== LAUNCHER_FILE) {
+      throw new Error(`发行启动器入口无效（${launcherFile}）。`);
+    }
+    if (!declared.has(launcherFile)) throw new Error('发行入口不在清单内（launcher）。');
+  } else if (declared.has(LAUNCHER_FILE)) {
+    // 有文件却没有入口字段，说明清单被改过或打包口径不一致，直接拒绝。
+    throw new Error(`发行包含未登记的启动器（${LAUNCHER_FILE}）。`);
+  }
   const migrations = safeRelative(entry.migrations);
   if (![...declared.keys()].some(key => key.startsWith(`${migrations}/`))) {
     throw new Error('发行清单缺少数据库迁移。');
@@ -488,16 +516,27 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
     }
   }
   // 受控目录只允许清单内的普通文件，额外文件视为篡改。
-  const actual = await manifestFiles(folder, managedRoots);
+  // 单文件启动器只在发行确实登记了它时才纳入比对；历史发行目录里没有 scripts/。
+  const actual = await manifestFiles(
+    folder, managedRoots, launcherFile === undefined ? [] : [launcherFile]);
   if (actual.length !== declared.size) throw new Error('发行文件集合与清单不符。');
   for (const item of actual) {
     if (!declared.has(item.path)) throw new Error(`发行包含清单外文件（${item.path}）。`);
   }
-  for (const item of await readdir(folder, { withFileTypes: true })) {
+  const rootEntries = await readdir(folder, { withFileTypes: true });
+  for (const item of rootEntries) {
     if (['release.json', 'node_modules', ...managedRoots].includes(item.name)) continue;
-    if (!TOP_FILES.includes(item.name) || !item.isFile()) {
-      throw new Error(`发行根目录包含清单外条目（${item.name}）。`);
+    if (TOP_FILES.includes(item.name) && item.isFile()) continue;
+    // 发行登记了启动器时允许一个 scripts/ 目录，但目录内只能是那一个文件：
+    // 夹带其它脚本（打包工具、验收判据）一律按清单外条目拒绝。
+    if (launcherFile !== undefined && item.name === 'scripts' && item.isDirectory()) {
+      const inside = await readdir(join(folder, 'scripts'), { withFileTypes: true });
+      const extra = inside.filter(entry => (
+        entry.name !== launcherFile.split('/').pop() || !entry.isFile()));
+      if (extra.length === 0) continue;
+      throw new Error(`发行 scripts 目录包含清单外条目（${extra.map(e => e.name).join(', ')}）。`);
     }
+    throw new Error(`发行根目录包含清单外条目（${item.name}）。`);
   }
   verifyUigMetadata(manifest, entry, declared, actual);
   for (const pkg of ['core', 'sdk']) {
