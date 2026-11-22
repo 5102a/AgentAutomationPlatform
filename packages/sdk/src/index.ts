@@ -1,11 +1,15 @@
 import type {
   ApprovalDecisionRequest, ApprovalView, AutoPolicyAuditQuery, AutoReleaseAuditList,
   AutoReleaseEvaluationView, AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView,
-  CreateTask, DecisionInboxView, DomainPluginCatalogView, Improvement, JsonObject, Observability,
+  CreateDevTrackInput, CreateIntegrationInput, CreateTask, DecisionInboxView, DevTrackListQuery,
+  DevTrackListView, DevTrackPreviewStopView, DevTrackPreviewView, DevTrackView,
+  DomainPluginCatalogView, Improvement, IntegrationBatchListQuery, IntegrationBatchListView,
+  JsonObject, Observability,
   OptimizerProposalAuditView, OptimizerTracksView, ReapWorkersResult,
   ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot, RoutingDecisionView,
-  SharedContextView, TaskDecision, TaskDetail, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
-  TraceTreeSnapshotView, UpsertAutoReleasePolicy, Workbench,
+  SharedContextView, StartDevTrackPreviewOptions, StopDevTrackPreviewOptions,
+  TaskDecision, TaskDetail, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
+  TraceTreeSnapshotView, TriggerIntegrationResponseView, UpsertAutoReleasePolicy, Workbench,
   WorkerHeartbeatView, WorkerListView,
   WorkflowInfo, WriteSharedContextRequest,
 } from './types.ts';
@@ -185,6 +189,83 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
       request<OptimizerProposalAuditView>('/rsi/optimizer/audit-proposal', {
         method: 'POST', body: JSON.stringify(proposal),
         headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(signal ? { signal } : {}),
+      }),
+
+    // -----------------------------------------------------------------------
+    // M5 / v14d：多版本并行开发（②）、隔离预览试跑（②）与集成合流（③）。
+    //
+    // 六条入口与六条 HTTP 路由一一对应。未装配对应仓储时服务端整组返回 503，
+    // SDK 不做任何本地兜底：调用方拿到的 503 就是「本机没装这条能力」。
+    //
+    // 幂等策略按入口分两类，刻意不统一：
+    //  - 建轨道 / 触发集成是**新资源**，第二个参数就是幂等键，重复提交返回同一行；
+    //  - 启停预览是**资源状态**（启动时已运行返回当前预览、停止时未运行返回
+    //    `alreadyStopped: true`），天然幂等，不引入幂等键。
+    // -----------------------------------------------------------------------
+
+    /** 列出开发版本；可选按状态 / 基线过滤，服务端按 `updatedAt` 倒序返回。 */
+    listDevTracks: (query: DevTrackListQuery = {}, signal?: AbortSignal) => {
+      const search = new URLSearchParams();
+      if (query.status !== undefined) search.set('status', query.status);
+      if (query.baseSha !== undefined) search.set('baseSha', query.baseSha);
+      if (query.limit !== undefined) search.set('limit', String(query.limit));
+      const qs = search.toString();
+      return request<DevTrackListView>('/dev-tracks' + (qs ? '?' + qs : ''), { signal });
+    },
+
+    /** 创建开发版本。同一 `idempotencyKey` 重复提交返回同一轨道，不产生第二条。 */
+    createDevTrack: (input: CreateDevTrackInput, idempotencyKey?: string, signal?: AbortSignal) =>
+      request<DevTrackView>('/dev-tracks', {
+        method: 'POST', body: JSON.stringify(input),
+        headers: {
+          'content-type': 'application/json', 'x-aap-client': 'sdk',
+          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+        },
+        ...(signal ? { signal } : {}),
+      }),
+
+    /** 启动该开发版本的隔离预览；已运行时返回当前预览（幂等），容量满返回 409。 */
+    startDevTrackPreview: (trackId: string, options: StartDevTrackPreviewOptions = {}, signal?: AbortSignal) =>
+      request<DevTrackPreviewView>('/dev-tracks/' + encodeURIComponent(trackId) + '/preview/start', {
+        method: 'POST',
+        body: JSON.stringify(options.keepSchema === undefined ? {} : { keepSchema: options.keepSchema }),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(signal ? { signal } : {}),
+      }),
+
+    /** 停止该开发版本的隔离预览；未运行时返回 200 与 `alreadyStopped: true`（幂等）。 */
+    stopDevTrackPreview: (trackId: string, options: StopDevTrackPreviewOptions = {}, signal?: AbortSignal) =>
+      request<DevTrackPreviewStopView>('/dev-tracks/' + encodeURIComponent(trackId) + '/preview/stop', {
+        method: 'POST',
+        body: JSON.stringify(options.dropSchema === undefined ? {} : { dropSchema: options.dropSchema }),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(signal ? { signal } : {}),
+      }),
+
+    /** 列出集成批次；每条附逐项回归回执摘要。 */
+    listIntegrationBatches: (query: IntegrationBatchListQuery = {}, signal?: AbortSignal) => {
+      const search = new URLSearchParams();
+      if (query.status !== undefined) search.set('status', query.status);
+      if (query.limit !== undefined) search.set('limit', String(query.limit));
+      const qs = search.toString();
+      return request<IntegrationBatchListView>('/integrations' + (qs ? '?' + qs : ''), { signal });
+    },
+
+    /**
+     * 创建并启动一个集成批次（长事务：含全量回归，服务端同步执行）。
+     *
+     * 路由级超时取 `REGRESSION_TIMEOUT_MS + 120s`，不是 Fastify 默认的 60s。
+     * 未通过准入守卫（未验证 / 有 P0 / 缺 headSha / 基线分叉）时 `accepted: false`
+     * 且带完整 `rejects` 数组，此时**绝不建批次、绝不触碰 `main`**。
+     */
+    triggerIntegrationBatch: (input: CreateIntegrationInput, idempotencyKey?: string, signal?: AbortSignal) =>
+      request<TriggerIntegrationResponseView>('/integrations', {
+        method: 'POST', body: JSON.stringify(input),
+        headers: {
+          'content-type': 'application/json', 'x-aap-client': 'sdk',
+          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
+        },
         ...(signal ? { signal } : {}),
       }),
   };

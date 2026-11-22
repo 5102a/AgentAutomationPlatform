@@ -23,10 +23,15 @@ import {
 import { PgApprovals } from '../postgres/approvals.ts';
 import { PgAutoPolicy } from '../postgres/auto-policy.ts';
 import { PgSharedContext } from '../postgres/context.ts';
+import { PgDevTracks } from '../postgres/dev-tracks.ts';
 import { migrate } from '../postgres/migrate.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { PgTraceTree } from '../postgres/trace-tree.ts';
+import { runIntegrationBatch } from '../orchestration/integration.ts';
+import {
+  DEFAULT_MAX_PREVIEW_INSTANCES, MAX_PREVIEW_INSTANCES, TrackPreviewManager,
+} from '../orchestration/track-preview.ts';
 import {
   DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_MAX_CONCURRENCY,
 } from '../postgres/workers.ts';
@@ -37,7 +42,7 @@ import {
 import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, type AgentExecutor, type HarnessSpec, type WorkOrder,
 } from '../rsi/executor.ts';
-import { createApi } from './http.ts';
+import { createApi, type IntegrationRunner } from './http.ts';
 import { runRsi } from '../rsi/runner.ts';
 const exec = promisify(execFile);
 
@@ -473,12 +478,107 @@ export async function loadPluginsForStartup(
 //   租约自然过期后由既有回收分支接管，并如实计入 `abandoned`。
 // ---------------------------------------------------------------------------
 
-/** 默认并发度：单 Worker 顺序执行最稳，运维可用 `AAP_WORKER_CONCURRENCY` 调高。 */
-export const DEFAULT_WORKER_CONCURRENCY = 1;
+/** 默认并发度：单进程 8 路，运维可用 `AAP_WORKER_CONCURRENCY`（1..64）调高。 */
+export const DEFAULT_WORKER_CONCURRENCY = 8;
+/**
+ * **整机**建议并发上限（不参与校验，只用于启动告警）：
+ * `AAP_WORKER_COUNT × AAP_WORKER_CONCURRENCY` 超过它时打印
+ * `worker.concurrency_above_vendor_limit`，指向 DeepSeek V4.1 Flash 的 40 并发上限。
+ *
+ * 与 `WORKER_MAX_CONCURRENCY = 64` 不是同一件事：后者是**单进程**硬天花板（014 迁移
+ * 的 `max_concurrency <= 64` 与之对齐，改它要动 TCB 与迁移），前者是整机运行建议值。
+ */
+export const WORKER_RECOMMENDED_CONCURRENCY = 40;
 /** 心跳周期。必须显著小于 `DEFAULT_STALE_AFTER_MS`，否则空闲 Worker 会被自己回收。 */
 export const DEFAULT_WORKER_HEARTBEAT_MS = 5000;
 /** 排水默认期限：到点仍有在途步骤就放弃它们（如实计数，绝不假装完成）。 */
 export const DEFAULT_WORKER_DRAIN_DEADLINE_MS = 10 * 60_000;
+
+/**
+ * `pg.Pool` 上限的硬天花板。超过即拒绝启动，绝不因为一个环境变量把便携 PG 打爆。
+ *
+ * 设计稿曾写过「按上限截断并告警」，实现改成**显式报错**：截断会让运维以为自己
+ * 配的 200 生效了，而实际池上限是 128——连接超时会表现成「莫名其妙的慢」，比
+ * 启动就失败难查得多。
+ */
+export const POOL_MAX_CEILING = 128;
+/**
+ * 显式 `AAP_PG_POOL_MAX` 的合法下界（与设计稿 2.3 的 `1..128` 同口径）。
+ *
+ * 为什么不是 8：`track-preview.ts` 的 `buildPreviewEnv` **硬编码**给预览实例
+ * `AAP_PG_POOL_MAX=2`（「api + worker 各 2 条连接足够，避免打爆便携 PG」）。把下界
+ * 提到 8 会让每一次预览启动都在 `resolvePoolMax` 抛错——实测
+ * `dev-tracks-preview.test.ts` 的两个并行预览用例立即失败。要改成 8 必须先改那个
+ * 硬编码的 2，而 `src/orchestration/track-preview.ts` 不在本工单的白名单里。
+ */
+export const POOL_MAX_FLOOR = 1;
+
+/** `pg.Pool` 上限的装配口径；`worker` 分支要用到本进程的并发度。 */
+export type PoolMode = 'api' | 'worker' | 'rsi' | 'migrate';
+
+/**
+ * 按运行模式计算 `pg.Pool` 上限，显式 `AAP_PG_POOL_MAX` 优先。
+ *
+ * 三个默认值互相配套：
+ * - `api = 32`：一条领单事务 + 一条只读投影 + 并发的 HTTP 写入，还剩大量余量；
+ * - `worker = max(32, min(100, concurrency + 12))`：`+12` 是留给「领单事务 + 心跳 +
+ *   回收 + 排水收尾」的非执行连接。它必须小于真实并发，否则执行步骤会等连接而不是
+ *   等模型；
+ * - `rsi = 8` / `migrate = 2`：短事务只读投影与一次性迁移，保持 v13 的保守口径。
+ *
+ * 非法值一律**抛错**（fail-closed），不静默回落到默认值：运维显式写了
+ * `AAP_PG_POOL_MAX=abc` 却拿到 32 个连接，比启动失败更难发现。空串视为未设置。
+ */
+export function resolvePoolMax(mode: PoolMode, workerConcurrency: number, rawEnv: string | undefined): number {
+  const raw = (rawEnv ?? '').trim();
+  if (raw !== '') {
+    if (!/^[0-9]+$/.test(raw)) {
+      throw new Error(`AAP_PG_POOL_MAX 必须是 ${POOL_MAX_FLOOR} 到 ${POOL_MAX_CEILING} 的整数，收到 ${JSON.stringify(rawEnv)}。`);
+    }
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value < POOL_MAX_FLOOR || value > POOL_MAX_CEILING) {
+      throw new Error(`AAP_PG_POOL_MAX 必须是 ${POOL_MAX_FLOOR} 到 ${POOL_MAX_CEILING} 的整数，收到 ${JSON.stringify(rawEnv)}。`);
+    }
+    return value;
+  }
+  switch (mode) {
+    case 'api':
+      return 32;
+    case 'worker': {
+      const concurrency = Number.isSafeInteger(workerConcurrency) && workerConcurrency >= 1 ? workerConcurrency : 1;
+      return Math.max(32, Math.min(100, concurrency + 12));
+    }
+    case 'rsi':
+      return 8;
+    case 'migrate':
+      return 2;
+    default: {
+      // 兜底分支保留 v13 的保守值；新增模式必须先在这里显式登记，绝不错用别的上限。
+      const exhaustive: never = mode;
+      throw new Error(`未知的池模式 ${String(exhaustive)}。`);
+    }
+  }
+}
+
+/**
+ * 领单空转的等待时长（毫秒）：`400 + floor(random() * 200)`，即 `[400, 600)`。
+ *
+ * 只在 `claimFairStep` 返回 `null`（真的没单）时使用：固定 400ms 会让全部
+ * `AAP_WORKER_COUNT × AAP_WORKER_CONCURRENCY` 个等待者在同一时刻醒来并同时打同一个
+ * 队列（16–64 并发时形成周期性尖峰）。抖动只为削峰，正确性由 `SKIP LOCKED` 保证，
+ * 因此这里不引入 `Math.random` 之外的随机源，也不改 SQL。
+ *
+ * 错误重试路径仍用固定 400ms：运维按错误日志判断真实故障时，「每次都是 400」是
+ * 一个可读的信号，「每次都不一样」只会让人怀疑抖动本身有问题。
+ */
+export const CLAIM_IDLE_BASE_MS = 400;
+export const CLAIM_IDLE_JITTER_MS = 200;
+
+export function claimIdleDelayMs(random: () => number = Math.random): number {
+  const sample = random();
+  const bounded = Number.isFinite(sample) ? Math.min(Math.max(sample, 0), 0.999999) : 0;
+  return CLAIM_IDLE_BASE_MS + Math.floor(bounded * CLAIM_IDLE_JITTER_MS);
+}
 
 export function positiveIntegerEnv(raw: string | undefined, fallback: number, max: number): number {
   if (raw === undefined || raw.trim() === '') return fallback;
@@ -633,7 +733,8 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
         continue;
       }
       if (!claim) {
-        await sleep(400, force.signal);
+        // 真的没单才抖动；错误重试路径保持固定 400ms（见 claimIdleDelayMs 的说明）。
+        await sleep(claimIdleDelayMs(), force.signal);
         continue;
       }
       claimed += 1;
@@ -769,10 +870,17 @@ async function main(): Promise<void> {
   if (!connectionString || !['migrate', 'api', 'worker', 'rsi'].includes(mode ?? '')) {
     throw new Error('请设置 AAP_DATABASE_URL 并选择 migrate、api、worker 或 rsi。');
   }
-  // 池上限要容纳「一条 Worker 领单事务 + 一条 RSI 只读投影事务 + 并发的
-  // HTTP 写入」。8 是历史值，加了 Worker 池与优化器投影后仍够用：投影是短事务，
-  // Worker 的每个连接都只持有一个事务，不嵌套取连接。
-  const pool = new pg.Pool({ connectionString, max: 8, connectionTimeoutMillis: 5000 });
+  // 并发度先算出来：worker 模式的池上限要按它推导（`concurrency + 12`），而
+  // `AAP_WORKER_CONCURRENCY` 的解析口径在 api / worker 两侧必须一致。
+  const workerConcurrency = positiveIntegerEnv(
+    process.env.AAP_WORKER_CONCURRENCY, DEFAULT_WORKER_CONCURRENCY, WORKER_MAX_CONCURRENCY,
+  );
+  // 池上限按模式计算：`AAP_PG_POOL_MAX` 显式覆盖优先（非法值直接抛错，绝不静默回落）。
+  // 历史值 8 在 Worker 并发提到 8 之后会成为瓶颈（表现是 `connectionTimeoutMillis`
+  // 超时而不是慢），因此按模式分别给出默认值。
+  const poolMode = mode as PoolMode;
+  const poolMax = resolvePoolMax(poolMode, workerConcurrency, process.env.AAP_PG_POOL_MAX);
+  const pool = new pg.Pool({ connectionString, max: poolMax, connectionTimeoutMillis: 5000 });
   const stop = new AbortController();
   process.once('SIGINT', () => stop.abort());
   process.once('SIGTERM', () => stop.abort());
@@ -781,6 +889,34 @@ async function main(): Promise<void> {
     process.stdin.resume();
   }
   pool.on('error', error => console.error('postgres idle client', error.message));
+  console.log(JSON.stringify({
+    event: 'pool.configured', mode: poolMode, max: poolMax, ceiling: POOL_MAX_CEILING,
+  }));
+  // 池上限与 PG 上限的一致性检查：仍是告警而非阻断（预览实例会临时占用连接，
+  // 硬阻断会让预览根本起不来）。`AAP_PG_MAX_CONNECTIONS` 由启动器注入，Node 侧只读。
+  if (mode === 'api' || mode === 'worker') {
+    const pgCeiling = positiveIntegerEnv(process.env.AAP_PG_MAX_CONNECTIONS, 0, 10_000);
+    if (pgCeiling > 0) {
+      const workerCount = positiveIntegerEnv(process.env.AAP_WORKER_COUNT, 1, 16);
+      const planned = workerCount * resolvePoolMax('worker', workerConcurrency, process.env.AAP_PG_POOL_MAX)
+        + resolvePoolMax('api', workerConcurrency, process.env.AAP_PG_POOL_MAX) + 16;
+      if (planned > pgCeiling) {
+        console.log(JSON.stringify({
+          event: 'pool.budget_warning', plannedPools: planned, maxConnections: pgCeiling,
+          suggestion: `把 AAP_PG_MAX_CONNECTIONS 提到至少 ${planned}，或调低 AAP_WORKER_COUNT / AAP_WORKER_CONCURRENCY。`,
+        }));
+      }
+    }
+  }
+  if (mode === 'worker' && (positiveIntegerEnv(process.env.AAP_WORKER_COUNT, 1, 16) * workerConcurrency)
+    > WORKER_RECOMMENDED_CONCURRENCY) {
+    console.log(JSON.stringify({
+      event: 'worker.concurrency_above_vendor_limit',
+      workerCount: positiveIntegerEnv(process.env.AAP_WORKER_COUNT, 1, 16),
+      workerConcurrency,
+      recommended: WORKER_RECOMMENDED_CONCURRENCY,
+    }));
+  }
 
   try {
     if (mode === 'migrate') {
@@ -836,6 +972,48 @@ async function main(): Promise<void> {
       if (mode === 'api') {
         const port = Number(process.env.AAP_PORT ?? 8786);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
+        // M5 ②③：开发版本仓储、隔离预览引擎与集成执行入口。
+        //
+        // 预览库的口径（`AAP_TEST_DATABASE_URL ?? AAP_PREVIEW_DATABASE_URL ?? AAP_DATABASE_URL`）
+        // 刻意把测试库排在预览库**之前**：预览会 `CREATE SCHEMA aap_preview_*` 并跑迁移，
+        // 落在测试库上是本机唯一的「一次性可丢」选择；生产库只通过最后一档兜底，且预览
+        // 永远只用独立 schema（引擎侧强制断言 `current_schemas(false)`，绝不触碰 public）。
+        const devTracks = new PgDevTracks(pool);
+        const previewDatabaseUrl = (process.env.AAP_TEST_DATABASE_URL ?? '').trim()
+          || (process.env.AAP_PREVIEW_DATABASE_URL ?? '').trim()
+          || (process.env.AAP_DATABASE_URL ?? '').trim();
+        // 引擎自己只认 `AAP_PREVIEW_DATABASE_URL ?? AAP_DATABASE_URL`；把解析好的三档口径
+        // 归一成 `AAP_PREVIEW_DATABASE_URL` 再交给它，避免「装配侧读一个变量、引擎读另一个」
+        // 出现两套结论。空串不注入，让引擎保持自己的 `database_url_missing` fail-closed。
+        const previewBaseEnv: NodeJS.ProcessEnv = previewDatabaseUrl === ''
+          ? process.env
+          : { ...process.env, AAP_PREVIEW_DATABASE_URL: previewDatabaseUrl };
+        const previewManager = new TrackPreviewManager({
+          baseEnv: previewBaseEnv,
+          productionPort: port,
+          maxInstances: positiveIntegerEnv(
+            process.env.AAP_MAX_PREVIEW_INSTANCES, DEFAULT_MAX_PREVIEW_INSTANCES, MAX_PREVIEW_INSTANCES,
+          ),
+        });
+        // 集成执行入口：直接复用引擎的 `runIntegrationBatch`（不另写适配层）。
+        // 回归库显式取自 `AAP_M5_REGRESSION_DATABASE_URL`：缺失时引擎自己 fail-closed，
+        // 绝不回落到生产库。
+        const integrationRunner = (input: Parameters<IntegrationRunner>[0]) => runIntegrationBatch({
+          repoRoot: input.repoRoot,
+          ...(input.installRoot === undefined ? {} : { installRoot: input.installRoot }),
+          ...(input.regressionDatabaseUrl === undefined
+            ? {}
+            : { regressionDatabaseUrl: input.regressionDatabaseUrl }),
+          store: devTracks,
+          locks: rerun,
+          batch: {
+            batchId: input.batch.batchId,
+            batchKey: input.batch.batchKey,
+            baseSha: input.batch.baseSha,
+            tracks: input.batch.tracks,
+          },
+          signal: input.signal,
+        });
         const app = await createApi(tasks, source, {
           port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
           contexts, approvals, rerun, traceTree, autoPolicy, enableCodeWorkflows: codeWorkflowEnabled,
@@ -853,12 +1031,40 @@ async function main(): Promise<void> {
             flow: item.flow,
             accepts: item.accepts,
           })),
+          // M5 ②③：开发版本 / 预览 / 集成三块能力的装配结果。
+          devTracks,
+          previewManager,
+          integrationRunner,
         });
-        await app.listen({ host: '127.0.0.1', port });
-        if (!stop.signal.aborted) {
-          await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
+        // 预览库不是必配项：没有独立预览库时预览引擎仍装配（列表与创建可用），
+        // 只是每次启停都会 fail-closed 报 `database_url_missing`，如实告诉调用方。
+        if (previewDatabaseUrl === '') {
+          console.log(JSON.stringify({
+            event: 'preview.database_missing',
+            detail: '未配置 AAP_TEST_DATABASE_URL / AAP_PREVIEW_DATABASE_URL，启动预览会 fail-closed。',
+          }));
         }
-        await app.close();
+        try {
+          await app.listen({ host: '127.0.0.1', port });
+          if (!stop.signal.aborted) {
+            await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
+          }
+        } finally {
+          // 优雅关闭时必须先停干净预览实例：否则 `pool.end()` 之后那些孤儿进程仍持有
+          // 各自的 schema 与端口，本进程退出后没有任何人再能回收它们。
+          const stopped = await previewManager.stopAll().catch(error => [{
+            trackId: '(stopAll)', port: 0, schema: '', schemaDropped: false, artifactRemoved: false,
+            portReleased: false, killed: false, killFailed: [] as number[],
+            errors: [error instanceof Error ? error.message : String(error)],
+          }]);
+          for (const item of stopped) {
+            if (item.errors.length === 0) continue;
+            console.log(JSON.stringify({
+              event: 'preview.stop_failed', trackId: item.trackId, errors: item.errors,
+            }));
+          }
+          await app.close();
+        }
       } else {
         const name = process.env.AAP_EXECUTION_BACKEND ?? 'local';
         if (name !== 'local' && name !== 'herdr') throw new Error('AAP_EXECUTION_BACKEND 只支持 local 或 herdr。');
@@ -910,9 +1116,9 @@ async function main(): Promise<void> {
         const runtime = await startWorkerPool({
           tasks, registry: workers, backend,
           capabilities: [...capabilities.keys()],
-          maxConcurrency: positiveIntegerEnv(
-            process.env.AAP_WORKER_CONCURRENCY, DEFAULT_WORKER_CONCURRENCY, WORKER_MAX_CONCURRENCY,
-          ),
+          // 并发度与 `pg.Pool` 上限共用同一个解析结果：两处各算一次会让
+          // 「池按 20 算、Worker 按 8 跑」这类错配无人察觉。
+          maxConcurrency: workerConcurrency,
           heartbeatMs: positiveIntegerEnv(process.env.AAP_WORKER_HEARTBEAT_MS, DEFAULT_WORKER_HEARTBEAT_MS, 60_000),
           drainDeadlineMs: positiveIntegerEnv(
             process.env.AAP_WORKER_DRAIN_DEADLINE_MS, DEFAULT_WORKER_DRAIN_DEADLINE_MS, 3_600_000,

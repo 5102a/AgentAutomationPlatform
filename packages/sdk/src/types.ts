@@ -705,6 +705,319 @@ export interface OptimizerTracksView {
   allocation: OptimizerAllocationView;
 }
 
+// ---------------------------------------------------------------------------
+// M5 / v14d：多版本并行开发、隔离预览试跑与集成合流的公共协议。
+//
+// 字段与服务端 HTTP 投影（`src/server/http.ts`）逐项一一对应；SDK 只声明契约，
+// 不引用服务端源码。三类标识都由服务端生成，调用方只读：
+//   - `id` 是 36 位小写 UUID（轨道与批次的主键）；
+//   - `trackKey` / `batchKey` 是人可读且稳定的业务键（1..64，首字符字母或数字）；
+//   - `baseSha` / `headSha` / `candidateSha` 一律是 40 位小写十六进制提交 SHA，
+//     绝不接受 `HEAD` 这类可漂移值。
+//
+// 状态机由服务端仓储（`src/postgres/dev-tracks.ts`）独占：SDK 不提供任何「直接改
+// 状态」的方法，只读投影 + 四个受控写入口（建轨道、启停预览、触发集成）。
+// ---------------------------------------------------------------------------
+
+/** 开发版本的生命周期状态；与仓储 `DEV_TRACK_STATUSES` 同值集合。 */
+export type DevTrackStatus =
+  | 'developing'
+  | 'verifying'
+  | 'verified'
+  | 'rework_required'
+  | 'abandoned'
+  | 'integrated';
+
+/** 集成批次的生命周期状态；与仓储 `INTEGRATION_BATCH_STATUSES` 同值集合。 */
+export type IntegrationBatchStatus =
+  | 'pending'
+  | 'gating'
+  | 'merging'
+  | 'regressing'
+  | 'ready_for_release'
+  | 'released'
+  | 'failed'
+  | 'aborted';
+
+/** 预览实例的最近一次已知状态；权威事实始终是实际进程与 schema 是否存在。 */
+export type TrackPreviewStatus = 'stopped' | 'starting' | 'running' | 'failed';
+
+/** 预览健康探测结果（`GET /api/v1/health` 与 `/api/v1/version`）。 */
+export interface TrackPreviewHealthView {
+  ok: boolean;
+  /** 预览实例自己报告的发行 SHA；该开发版本没设 `AAP_RELEASE_SHA` 时为 null。 */
+  release: string | null;
+  checkedAt: string;
+  statusCode?: number;
+}
+
+/**
+ * 开发版本的预览投影。
+ *
+ * 字段全部可空：`recordPreview` 只记录「上一次已知状态」，停止后端口与 PID 可能
+ * 已被回收，服务端**如实**返回 null 而不是编造。`baseUrl` 只在端口已知时给出。
+ */
+export interface TrackPreviewView {
+  status: TrackPreviewStatus;
+  port: number | null;
+  baseUrl: string | null;
+  schema: string | null;
+  artifactDir: string | null;
+  apiPid: number | null;
+  workerPid: number | null;
+  health: TrackPreviewHealthView | null;
+  startedAt: string | null;
+  stoppedAt: string | null;
+  error: string | null;
+}
+
+/** 单项验证结论（check / build / docs-check / harness-check）。 */
+export interface DevTrackVerificationCheckView {
+  name: string;
+  passed: boolean;
+  durationMs?: number;
+  detail?: string;
+}
+
+export interface DevTrackVerificationView {
+  passed: boolean;
+  checks: DevTrackVerificationCheckView[];
+  completedAt: string | null;
+  detail: string | null;
+}
+
+/** 只读交叉评审结论摘要；`digest` 是可复现的 64 位小写十六进制摘要。 */
+export interface DevTrackReviewView {
+  readyToMerge: boolean;
+  p0Count: number;
+  p1Count: number;
+  digest: string | null;
+}
+
+/** 一个开发版本的只读投影。 */
+export interface DevTrackView {
+  id: string;
+  trackKey: string;
+  title: string;
+  requirementRef: string;
+  baseSha: string;
+  branch: string;
+  worktreePath: string;
+  status: DevTrackStatus;
+  headSha: string | null;
+  changedPaths: string[];
+  review: DevTrackReviewView;
+  verification: DevTrackVerificationView;
+  preview: TrackPreviewView | null;
+  taskId: string | null;
+  createdAt: string;
+  updatedAt: string;
+  verifiedAt: string | null;
+  integratedAt: string | null;
+}
+
+/** `listDevTracks` 的查询条件；三项都可选，服务端另有上限。 */
+export interface DevTrackListQuery {
+  status?: DevTrackStatus;
+  baseSha?: string;
+  /** 1..200；缺省由服务端取 50。 */
+  limit?: number;
+}
+
+/** 按状态分组的计数；六个状态全部出现（缺的记 0），调用方不需要自己补齐。 */
+export interface DevTrackStatusSummary {
+  total: number;
+  byStatus: Record<DevTrackStatus, number>;
+}
+
+export interface DevTrackListView {
+  tracks: DevTrackView[];
+  summary: DevTrackStatusSummary;
+  /** 当前安装的发行 SHA；没有活动发行时为 null（不伪造版本）。 */
+  stableReleaseSha: string | null;
+}
+
+/**
+ * 创建开发版本的请求体。
+ *
+ * `baseSha` 必须是 40 位提交 SHA：开发基线写死，绝不接受 `HEAD` 这类可漂移值。
+ * 幂等键不在这里，而是写请求头——见 `createDevTrack` 的第三个参数。
+ */
+export interface CreateDevTrackInput {
+  trackKey: string;
+  title: string;
+  requirementRef: string;
+  baseSha: string;
+  branch: string;
+  worktreePath: string;
+  changedPaths?: string[];
+  taskId?: string | null;
+}
+
+/** 启动预览的选项。`keepSchema` 为 true 时停止后保留预览 schema 供人工排查。 */
+export interface StartDevTrackPreviewOptions {
+  keepSchema?: boolean;
+}
+
+/** 停止预览的选项；`dropSchema` 缺省 true。 */
+export interface StopDevTrackPreviewOptions {
+  dropSchema?: boolean;
+}
+
+/**
+ * 启停预览的响应：回写后的轨道快照 + 本次预览状态。
+ *
+ * 两者一起返回是刻意的——预览是外部进程事实，服务端每次启停都会把已知状态写回
+ * 轨道，调用方拿到的一定是「写回之后」的那一份，不需要再发一次列表请求。
+ */
+export interface DevTrackPreviewView {
+  track: DevTrackView;
+  preview: TrackPreviewView;
+}
+
+/** 停止预览的响应：额外给出真实的清理结果，绝不用「已停止」掩盖残留。 */
+export interface DevTrackPreviewStopView extends DevTrackPreviewView {
+  /** 该轨道本来就没有运行中的预览实例（幂等停止）。 */
+  alreadyStopped: boolean;
+  schemaDropped: boolean;
+  artifactRemoved: boolean;
+  portReleased: boolean;
+  /** 清理过程中的逐条失败原因；空数组表示全部清理成功。 */
+  errors: string[];
+}
+
+/** 单条回归门禁回执；`passed` 是服务端判定（`exitCode === 0` 且零失败、零跳过）。 */
+export interface IntegrationRegressionView {
+  name: string;
+  exitCode: number;
+  durationMs: number;
+  failures: number;
+  skipped: number;
+  passed: boolean;
+}
+
+/** 集成批次投影。 */
+export interface IntegrationBatchView {
+  id: string;
+  batchKey: string;
+  /** 目标分支；M5 只允许 `main`。 */
+  targetBranch: string;
+  baseSha: string;
+  /** 合流成功后的候选提交；`ready_for_release` 之前为 null。 */
+  candidateSha: string | null;
+  status: IntegrationBatchStatus;
+  /** 参与本批次的轨道标识，顺序即期望合流顺序。 */
+  trackKeys: string[];
+  /** 实际合流顺序（逐位提交 SHA，便于逐位复现）。 */
+  mergeOrder: string[];
+  /** 1 为首次，最多 3（首次 + 2 轮再整合）。 */
+  attempt: number;
+  /** 再整合历史；元素结构由服务端定义（`round` / `outcome` / `detail` 等）。 */
+  reintegration: JsonValue[];
+  regressions: IntegrationRegressionView[];
+  lastError: string | null;
+  release: JsonObject | null;
+  readyAt: string | null;
+  releasedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+  /** `release.releaseSha`；未发行时为 null。 */
+  releaseSha: string | null;
+  /** `release.previousSha`（秒级回滚目标）；未发行时为 null。 */
+  previousReleaseSha: string | null;
+}
+
+/** `listIntegrationBatches` 的查询条件。 */
+export interface IntegrationBatchListQuery {
+  status?: IntegrationBatchStatus;
+  /** 1..200；缺省由服务端取 50。 */
+  limit?: number;
+}
+
+/**
+ * 一条被准入守卫拒绝的轨道。
+ *
+ * `code` 是稳定原因码（仓储的 `DevTrackRejectCode` 与集成引擎的
+ * `IntegrationTrackRejectReason` 并集），调用方按它分流，不解析 `detail` 文案。
+ */
+export interface IntegrationRejectView {
+  trackKey: string;
+  code: string;
+  detail: string;
+}
+
+export interface IntegrationBatchSummary {
+  total: number;
+  byStatus: Record<IntegrationBatchStatus, number>;
+  /** 已就绪等待人工发版的批次数。 */
+  readyForRelease: number;
+}
+
+export interface IntegrationBatchListView {
+  batches: IntegrationBatchView[];
+  summary: IntegrationBatchSummary;
+  stableReleaseSha: string | null;
+}
+
+/**
+ * `POST /api/v1/integrations` 的两种终态投影。
+ *
+ * - `accepted: true`：批次已落库。`batch` 是落库后的真实快照；`result` 只在本次真的
+ *   跑完了集成引擎时存在（`runIntegrationBatch` 的完整回执，含合并顺序与逐项回归）。
+ *   仅建准入批次（本机没配 `integrationRunner`）时 `result: null`，批次停在 `pending`。
+ * - `accepted: false`：准入守卫拒绝。此时**绝不建批次、绝不触碰 `main`**，
+ *   `batch` 与 `result` 都为 null，`rejects` 逐条给出原因码。
+ *
+ * HTTP 状态与其对应关系（HTTP 层不另造语义）：
+ * - `accepted: true` + `result !== null` → 200（集成已跑完，`ready_for_release`）；
+ * - `accepted: true` + `result === null` → 202（批次已建，等运行器执行）；
+ * - `accepted: false` → 409 + 同一份 `rejects` 数组。
+ */
+export interface TriggerIntegrationResponseView {
+  accepted: boolean;
+  batch: IntegrationBatchView | null;
+  result: IntegrationBatchResultView | null;
+  rejects: IntegrationRejectView[];
+}
+
+/**
+ * 集成引擎的完整回执（`src/orchestration/integration.ts` 的 `IntegrationBatchResult`
+ * 的协议投影）。字段名与服务端同源，UIG 与外部调用方按同一份契约消费。
+ */
+export interface IntegrationBatchResultView {
+  id: string;
+  batchKey: string;
+  baseSha: string;
+  /** 已原子推进到 `main` 的集成提交。 */
+  integratedSha: string;
+  status: 'ready_for_release';
+  trackKeys: string[];
+  mergeOrder: string[];
+  attempt: number;
+  reintegrationRounds: number;
+  reintegration: JsonValue[];
+  conflictReport: JsonValue[];
+  regressions: IntegrationRegressionView[];
+  regressionSummary: { passed: boolean; checks: IntegrationRegressionView[]; blockers: string[] };
+  readyAt: string;
+  tracksIntegrated: boolean;
+  /** 显式声明：集成引擎绝不激活生产发布（红线，恒为 false）。 */
+  releaseActivated: false;
+}
+
+/**
+ * 创建并启动一个集成批次的请求体。
+ *
+ * `trackKeys` 的顺序就是合流顺序，服务端不做任何重排。`baseSha` 缺省时服务端取
+ * 本批次全部轨道共同的开发基线；轨道基线不一致会被拒绝（跨基线合流必须先 rebase）。
+ * 幂等键同样走请求头——见 `triggerIntegrationBatch` 的第三个参数。
+ */
+export interface CreateIntegrationInput {
+  batchKey: string;
+  trackKeys: string[];
+  baseSha?: string;
+}
+
 /**
  * 提案审计的裁决。`reasonCode` 是命中项中最严重的一条（服务端固定优先级），
  * 全部命中项都在 `violations` 里，不省略。
