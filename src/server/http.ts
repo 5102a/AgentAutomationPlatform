@@ -65,8 +65,8 @@ import {
 } from '../postgres/workers.ts';
 import type { DomainPluginRegistry } from '../plugins/registry.ts';
 import {
-  DevTrackError, INTEGRATION_TRANSITIONS, type AdvanceIntegrationBatchInput, type DevTrackRow,
-  type IntegrationBatchRow, type IntegrationBatchStatus, type PgDevTracks, type PreviewState,
+  DevTrackError, type DevTrackRow,
+  type IntegrationBatchRow, type PgDevTracks, type PreviewState,
 } from '../postgres/dev-tracks.ts';
 import {
   IntegrationError, type IntegrationBatchResult, type IntegrationBatchStore, type IntegrationTrackInput,
@@ -499,6 +499,9 @@ function devTrackStatusOf(reason: DevTrackError['reason']): 400 | 404 | 409 {
     case 'integration_failure_not_recorded':
     case 'integration_not_ready':
     case 'attempt_exhausted':
+    // 批次建行时的库内准入拒绝（轨道未 verified / 评审不干净 / 基线分叉）：请求本身
+    // 合法，是当前资源状态不允许，与 HTTP 层的 409 准入守卫同一档。
+    case 'track_not_integrable':
       return 409;
   }
 }
@@ -1152,64 +1155,8 @@ export interface PreviewEngine {
   }>>;
 }
 
-/**
- * 集成引擎的**批次仓储适配层**：把引擎的写入序列桥接到 `PgDevTracks` 的状态机。
- *
- * 为什么需要它（Wave 1 两路各自正确、合起来却断的接线缺陷，已由本测试实测复现）：
- * - 引擎在门禁阶段直接写 `pending → merging`、`regressing → ready_for_release`，
- *   而且每处 `.catch(() => undefined)` 吞掉了错误（那是为内存替身写的容错）；
- * - 仓储的 `INTEGRATION_TRANSITIONS` 要求先进 `gating` 才能进 `merging`，且
- *   `regressing → ready_for_release` 不是合法转移（必须经 `merging`）。
- *
- * 真实后果：每一次状态写入都被静默丢弃，批次永远停在 `pending`，最终 `ready_for_release`
- * 抛 `invalid_transition` 让整批失败。适配层把这条差异吸收在**接线层**——不改引擎、
- * 不改仓储——策略是「目标态不被允许时，先走一个仓储允许的中间态再重试」，最多 4 步，
- * 否则把仓储自己的 `invalid_transition` 原样抛出（绝不无限循环）。
- *
- * 其余字段一律原样透传：`mergeOrder` / `regressions` / `error` / `candidateSha` /
- * `attempt` 都不改，回执仍可逐位复现。
- */
-export function createIntegrationStoreBridge(tracks: PgDevTracks): IntegrationBatchStore {
-  /** 中间态优先级：gating → merging → regressing。跳过当前状态，避免自环空转。 */
-  const intermediates: readonly IntegrationBatchStatus[] = ['gating', 'merging', 'regressing'];
-
-  const advance = async (batchId: string, patch: AdvanceIntegrationBatchInput): Promise<IntegrationBatchRow> => {
-    for (let step = 0; step < 4; step += 1) {
-      const current = await tracks.getIntegration(batchId);
-      if (current === null) {
-        throw new DevTrackError('not_found', `集成批次 ${batchId} 不存在。`, { id: batchId });
-      }
-      const allowed = INTEGRATION_TRANSITIONS[current.status] ?? [];
-      if (allowed.includes(patch.status)) {
-        return tracks.advanceIntegration(batchId, patch);
-      }
-      const next = intermediates.find(state => state !== current.status && allowed.includes(state));
-      if (next === undefined) break;
-      await tracks.advanceIntegration(batchId, { status: next });
-    }
-    // 走到这里说明仓储确实不允许这条路径：把仓储自己的判断原样抛出来，不伪造成功。
-    return tracks.advanceIntegration(batchId, patch);
-  };
-
-  return {
-    beginIntegration: input => tracks.beginIntegration(input),
-    advanceIntegration: (batchId, patch) => advance(batchId, patch),
-    markTracksIntegrated: async (trackKeys, candidateSha) => {
-      // 轨道翻转必须带批次证据：仓储的 `advance` 要求 `batchId` 指向一个
-      // `ready_for_release` / `released` 且候选提交就绪的批次，否则 `integration_not_ready`。
-      const ready = (await tracks.listIntegrations({ status: 'ready_for_release', limit: SUMMARY_READ_LIMIT }))
-        .find(row => row.candidateSha === candidateSha && trackKeys.every(key => row.trackKeys.includes(key)));
-      if (!ready) return;
-      for (const key of trackKeys) {
-        const track = await tracks.getByKey(key);
-        if (track === null) continue;
-        await tracks.advance(track.id, { status: 'integrated', batchId: ready.id });
-      }
-    },
-  };
-}
-
-/** 集成执行入口的最小结构接口：`runIntegrationBatch` 直接满足它，测试可注入受控实现。 */export interface IntegrationRunner {
+/** 集成执行入口的最小结构接口：`runIntegrationBatch` 直接满足它，测试可注入受控实现。 */
+export interface IntegrationRunner {
   (input: {
     readonly repoRoot: string;
     readonly installRoot?: string;
@@ -1249,8 +1196,15 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   const devTracks = options.devTracks ?? null;
   const previewManager = options.previewManager ?? null;
   const integrationRunner = options.integrationRunner ?? null;
-  /** 引擎写入批次状态时走的适配层（见 `createIntegrationStoreBridge` 的说明）。 */
-  const integrationStore = devTracks === null ? null : createIntegrationStoreBridge(devTracks);
+  /**
+   * 集成引擎直接使用真实 `PgDevTracks` 作为批次仓储（Wave 3B 摘除临时适配层）。
+   *
+   * 两侧如今逐字段同形：引擎发 `pending → gating → merging → regressing →
+   * ready_for_release`，仓储的 `INTEGRATION_TRANSITIONS` 全部允许（P0-1 已在
+   * `src` 侧根治），`beginIntegration` 采用引擎给的批次 id（P0-4），
+   * `markTracksIntegrated` 原生接受批次 UUID 作证据。因此不再需要任何中间态补跳。
+   */
+  const integrationStore = devTracks;
   /**
    * 集成工作树的仓库根。缺省读 `AAP_CODE_REPO_ROOT`，再缺省 cwd——与 worker 侧
    * `createCodeExecutors` 的解析口径一致，绝不从请求里取（那等于让调用方决定在哪个

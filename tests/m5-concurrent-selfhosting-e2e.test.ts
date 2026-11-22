@@ -19,10 +19,8 @@ import { PgTasks, type Workflow } from '../src/postgres/tasks.ts';
 import { PgWorkerRegistry } from '../src/postgres/workers.ts';
 import {
   INTEGRATION_TRANSITIONS,
-  MAX_INTEGRATION_ATTEMPTS,
   PgDevTracks,
   type DevTrackRow,
-  type IntegrationBatchRow,
   type VerificationSummary,
 } from '../src/postgres/dev-tracks.ts';
 import {
@@ -36,8 +34,6 @@ import {
   REQUIRED_PRE_RELEASE_GATES,
   integrationBranchName,
   runIntegrationBatch,
-  type IntegrationBatchPatch,
-  type IntegrationBatchSnapshot,
   type IntegrationBatchStore,
   type IntegrationTrackInput,
   type ReintegrationRequest,
@@ -80,23 +76,18 @@ import {
  *    激活两代主发行与两代 UIG 独立发行，再回滚，断言指针精确回退、两代发行目录全程
  *    无 `.local/` 污染、回滚后两代仍 100% `verify` 通过。
  *
- * ## 场景 2B 的一个如实标注（已实测，不是猜测）
+ * ## 场景 2B/2C 的接线现状（Wave 3B 收口）
  *
- * `src/orchestration/integration.ts` 的引擎发的批次转移与 `src/postgres/dev-tracks.ts`
- * 的状态表**在当前基线不兼容**：引擎在 `pending` 后直接发 `merging`（该调用带
- * `.catch()`，错误被吞），再发 `regressing`（同样被吞），推进 `main` 之后发
- * `ready_for_release` —— 而 `regressing → ready_for_release` 根本不在转移表里，
- * 于是 `main` 已被推进、批次却落 `failed`。
+ * Wave 2C 审计的 P0-1（批次状态机不一致）与 P0-4（`beginIntegration` 真实准入 /
+ * `markTracksIntegrated` 批次证据）已在 `src` 侧根治：引擎发的
+ * `pending → gating → merging → regressing → ready_for_release` 全部在
+ * `INTEGRATION_TRANSITIONS` 里合法，每处关键推进都不再吞错；仓储的 `beginIntegration`
+ * 采用引擎给的批次 id，`markTracksIntegrated` 原生接受批次 UUID 作证据。
  *
- * 实测证据见场景 2B 的最后一个用例 `缺陷钉`：它**断言真实 `PgDevTracks` 与引擎的
- * 不兼容仍存在**。一旦有人在 `src` 侧修好转移表 / 接线，这条用例会立刻失败并提示
- * 更新它——这比让它静默通过更诚实。
- *
- * 场景 2B 的**正常路径**因此用一个测试内的 `IntegrationBatchStore` 适配器驱动：
- * 它写入的仍是真实的 `integration_batches` 表（经 `PgDevTracks.advanceIntegration`），
- * 只是按转移表补齐 `gating` 这一跳，让「真实 Git 合流 + 真实六项门禁 + 真实 CAS 推进
- * + 批次落 ready_for_release」这整条链路可以被端到端验证。适配器不含任何伪造的门禁
- * 或 Git 结果。
+ * 因此场景 2B/2C **直接运行在裸的真实 `new PgDevTracks(pool)` 上**，零适配器、零补跳。
+ * 最后一个用例把原来的「缺陷钉」升级为**正向真实联调断言**：完整状态机逐跳落库、
+ * `dev_tracks.status === 'integrated'`、非 detached 主仓检出 `main` 时推进后
+ * `git status --porcelain === ''`。
  */
 
 // ---------------------------------------------------------------------------
@@ -902,92 +893,6 @@ function trackInputOf(track: DevTrackRow): IntegrationTrackInput {
   };
 }
 
-/**
- * 测试内批次适配器：**写入真实 `integration_batches` 表**，只在进入时补 `gating` 一跳。
- *
- * 为什么需要它：引擎在 `pending` 后直接发 `merging`，而真实转移表要求先 `gating`；
- * 那条调用带 `.catch()`，错误被吞掉，批次会停在 `pending`，最终在
- * `ready_for_release` 处抛 `invalid_transition`（已实测，见「缺陷钉」用例）。
- *
- * 适配器**不伪造任何业务事实**：门禁结果、合流提交、CAS 推进全部由真实引擎与真实
- * 命令产生；它只是把状态机的必经一跃补齐，并且每一跳都真的写库（`advanceIntegration`
- * 自己会校验合法性，跳错同样会被拒）。
- */
-class RealigningBatchStore implements IntegrationBatchStore {
-  private readonly tracks: PgDevTracks;
-  readonly patches: Array<{ readonly id: string; readonly patch: IntegrationBatchPatch }> = [];
-  /** 每次 `advanceIntegration` 调用真正落库的转移序列（含补齐的那些）。 */
-  readonly applied: Array<{ readonly batchId: string; readonly statuses: readonly string[] }> = [];
-
-  constructor(tracks: PgDevTracks) {
-    this.tracks = tracks;
-  }
-
-  private toSnapshot(row: IntegrationBatchRow): IntegrationBatchSnapshot {
-    return {
-      id: row.id,
-      batchKey: row.batchKey,
-      baseSha: row.baseSha,
-      candidateSha: row.candidateSha,
-      status: row.status,
-      trackKeys: row.trackKeys,
-      mergeOrder: row.mergeOrder,
-      attempt: row.attempt,
-      reintegration: row.reintegration,
-      regressions: row.regressions,
-      lastError: row.lastError,
-      readyAt: row.readyAt,
-      createdAt: row.createdAt,
-      updatedAt: row.updatedAt,
-    };
-  }
-
-  async beginIntegration(input: Parameters<IntegrationBatchStore['beginIntegration']>[0]): Promise<IntegrationBatchSnapshot> {
-    const row = await this.tracks.beginIntegration(input);
-    return this.toSnapshot(row);
-  }
-
-  async advanceIntegration(batchId: string, patch: IntegrationBatchPatch): Promise<IntegrationBatchSnapshot> {
-    this.patches.push({ id: batchId, patch });
-    // 真正落库的每一次转移都记下来（含补齐的那些），供断言核对。
-    const applied: string[] = [];
-    const step = async (status: IntegrationBatchPatch['status']): Promise<void> => {
-      await this.tracks.advanceIntegration(batchId, { status });
-      applied.push(status);
-    };
-    // 引擎想要的状态若不在当前合法目标里，就沿最短合法路径补到它。
-    // 已知的两处缺口：`pending → merging`（引擎在准入后直接发 merging）与
-    // `regressing → ready_for_release`（引擎在回归成功后期望直达就绪）。
-    for (let guard = 0; guard < 4; guard += 1) {
-      const current = await this.tracks.getIntegration(batchId);
-      assert.ok(current, `批次 ${batchId} 必须存在`);
-      if (INTEGRATION_TRANSITIONS[current.status].includes(patch.status)) break;
-      if (current.status === 'pending') await step('gating');
-      else if (current.status === 'gating' && patch.status === 'regressing') await step('merging');
-      else if (current.status === 'regressing') await step('merging');
-      else if (current.status === 'gating') await step('merging');
-      else throw new Error(`无法把批次 ${batchId} 从 ${current.status} 补到 ${patch.status}`);
-    }
-    const row = await this.tracks.advanceIntegration(batchId, patch);
-    applied.push(patch.status);
-    this.applied.push({ batchId, statuses: applied });
-    return this.toSnapshot(row);
-  }
-
-  async markTracksIntegrated(trackKeys: readonly string[], candidateSha: string, at: string): Promise<void> {
-    assert.match(candidateSha, /^[a-f0-9]{40}$/);
-    assert.ok(!Number.isNaN(Date.parse(at)));
-    // 轨道翻转到 integrated 同样走真实状态机，并且必须带「就绪批次」证据。
-    for (const trackKey of trackKeys) {
-      const track = await this.tracks.getByKey(trackKey);
-      assert.ok(track, `轨道 ${trackKey} 必须存在`);
-      const ready = await this.tracks.listIntegrations({ status: 'ready_for_release' });
-      assert.ok(ready.length >= 1, '轨道翻转前必须已有 ready_for_release 批次证据');
-      await this.tracks.advance(track.id, { status: 'integrated', batchId: ready[0]!.id });
-    }
-  }
-}
-
 function reviewOutcome(input: {
   readonly baseSha: string;
   readonly targetCommitSha: string;
@@ -1208,7 +1113,6 @@ test('场景2B：顺序合流两路特性 → 六项真实门禁全绿 → 原�
     });
 
     const batchId = randomUUID();
-    const store = new RealigningBatchStore(tracks);
     const result = await runIntegrationBatch({
       repoRoot: repo.root,
       batch: {
@@ -1217,7 +1121,8 @@ test('场景2B：顺序合流两路特性 → 六项真实门禁全绿 → 原�
         baseSha: repo.baseSha,
         tracks: [trackInputOf(alpha), trackInputOf(beta)],
       },
-      store,
+      // 裸的真实仓储：零适配器、零补跳（P0-1/P0-4 已在 src 侧根治）。
+      store: tracks,
       locks: new PgRerun(fixture.pool, new PgTasks(fixture.pool)),
       worktreeRoot,
       installRoot: REPO_ROOT,
@@ -1286,16 +1191,16 @@ test('场景2B：顺序合流两路特性 → 六项真实门禁全绿 → 原�
     );
     assert.equal(locks[0]!.n, 0, '批次结束后 integration:main 锁必须已释放');
 
-    // --- 同基线的第二批必须被拒（base_drift），main 不再推进 ---
-    const lockedIn = await runIntegrationBatch({
+    // --- 已集成的轨道不得再次进入批次（真实仓储的准入先于任何 Git 动作）---
+    const reenter = await runIntegrationBatch({
       repoRoot: repo.root,
       batch: {
         batchId: randomUUID(),
-        batchKey: 'v14e-batch-drift',
+        batchKey: 'v14e-batch-reenter',
         baseSha: repo.baseSha,
         tracks: [trackInputOf(alpha)],
       },
-      store: new RealigningBatchStore(tracks),
+      store: tracks,
       locks: new PgRerun(fixture.pool, new PgTasks(fixture.pool)),
       worktreeRoot,
       installRoot: REPO_ROOT,
@@ -1304,9 +1209,40 @@ test('场景2B：顺序合流两路特性 → 六项真实门禁全绿 → 原�
       gitTimeoutMs: 120_000,
       regressionTimeoutMs: 600_000,
     }).then(() => null, (error: unknown) => error);
-    assert.ok(lockedIn instanceof Error, '基线已漂移的第二批必须失败');
-    assert.equal((lockedIn as { reason?: string }).reason, 'base_drift');
-    assert.equal(await gitRun(repo.root, ['rev-parse', 'refs/heads/main']), newMain, 'main 不得被第二批改写');
+    assert.ok(reenter instanceof Error, '已 integrated 的轨道必须被拒');
+    // `integrated` 是终态：`assertIntegrable` 判 `track_not_verified`，引擎统一翻译成
+    // 门禁失败 `track_not_integrable`——这是比 base_drift 更早、更强的一道拒绝。
+    assert.equal((reenter as { reason?: string }).reason, 'track_not_integrable');
+    assert.equal(await gitRun(repo.root, ['rev-parse', 'refs/heads/main']), newMain, '重入被拒不得改动 main');
+    assert.deepEqual(await readdir(worktreeRoot).catch(() => []), [], '重入被拒不得留下工作树');
+
+    // --- 另拉一条基线未变的轨道，验证真实的 base_drift：main 已前进，批次基线仍是旧值 ---
+    const gammaSha = await featureBranch(repo, 'v14e-gamma', { 'src/gamma.txt': 'gamma new\n' });
+    const gamma = await registerVerifiedTrack(tracks, {
+      trackKey: 'integ-gamma', baseSha: repo.baseSha, headSha: gammaSha,
+      worktreePath: join(repo.root, '.dev/gamma'), changedPaths: ['src/gamma.txt'],
+    });
+    const drifted = await runIntegrationBatch({
+      repoRoot: repo.root,
+      batch: {
+        batchId: randomUUID(),
+        batchKey: 'v14e-batch-drift',
+        baseSha: repo.baseSha,
+        tracks: [trackInputOf(gamma)],
+      },
+      store: tracks,
+      locks: new PgRerun(fixture.pool, new PgTasks(fixture.pool)),
+      worktreeRoot,
+      installRoot: REPO_ROOT,
+      regressionDatabaseUrl: URL_ENV!,
+      gitBinary: GIT_BINARY,
+      gitTimeoutMs: 120_000,
+      regressionTimeoutMs: 600_000,
+    }).then(() => null, (error: unknown) => error);
+    assert.ok(drifted instanceof Error, '基线已漂移的第二批必须失败');
+    assert.equal((drifted as { reason?: string }).reason, 'base_drift');
+    assert.equal(await gitRun(repo.root, ['rev-parse', 'refs/heads/main']), newMain, 'main 不得被漂移批次改写');
+    assert.deepEqual(await readdir(worktreeRoot).catch(() => []), [], '漂移批次不得留下工作树');
 
     console.log(JSON.stringify({
       event: 'v14e.integration.metrics',
@@ -1372,7 +1308,7 @@ test('场景2C：同文件同行冲突 → skipped 严格阻断 → 1 轮再整�
         batchId: randomUUID(), batchKey: 'v14e-batch-unverified', baseSha: repo.baseSha,
         tracks: [trackInputOf(unverified)],
       },
-      store: new RealigningBatchStore(tracks),
+      store: tracks,
       locks: new PgRerun(fixture.pool, new PgTasks(fixture.pool)),
       worktreeRoot, installRoot: REPO_ROOT,
       regressionDatabaseUrl: URL_ENV!, gitBinary: GIT_BINARY, gitTimeoutMs: 120_000,
@@ -1391,7 +1327,7 @@ test('场景2C：同文件同行冲突 → skipped 严格阻断 → 1 轮再整�
         batchId: randomUUID(), batchKey: 'v14e-batch-skip', baseSha: repo.baseSha,
         tracks: [trackInputOf(willSkip)],
       },
-      store: new RealigningBatchStore(tracks),
+      store: tracks,
       locks: new PgRerun(fixture.pool, new PgTasks(fixture.pool)),
       worktreeRoot, installRoot: REPO_ROOT,
       regressionDatabaseUrl: URL_ENV!, gitBinary: GIT_BINARY, gitTimeoutMs: 120_000,
@@ -1439,7 +1375,7 @@ test('场景2C：同文件同行冲突 → skipped 严格阻断 → 1 轮再整�
         batchId, batchKey: 'v14e-batch-conflict', baseSha: repo.baseSha,
         tracks: [trackInputOf(c1), trackInputOf(c2)],
       },
-      store: new RealigningBatchStore(tracks),
+      store: tracks,
       locks: new PgRerun(fixture.pool, new PgTasks(fixture.pool)),
       worktreeRoot, installRoot: REPO_ROOT,
       regressionDatabaseUrl: URL_ENV!, gitBinary: GIT_BINARY, gitTimeoutMs: 120_000,
@@ -1503,36 +1439,69 @@ test('场景2C：同文件同行冲突 → skipped 严格阻断 → 1 轮再整�
 });
 
 // ---------------------------------------------------------------------------
-// 场景 2B/2C 的缺陷钉：真实 PgDevTracks 与引擎的批次转移不兼容（实测，非推测）
+// 场景 2B/2C 的真实联调收口：裸 PgDevTracks 走完整个批次状态机
 // ---------------------------------------------------------------------------
 
-test('缺陷钉：真实 PgDevTracks 与 integration.ts 的批次转移不兼容——main 被推进但批次落 failed', {
+/**
+ * 这个用例从 Wave 2 的「缺陷钉」升级而来。
+ *
+ * Wave 2 时它断言的是**缺陷存在**：引擎在 `pending` 后直接发 `merging`（错误被
+ * `.catch()` 吞），`regressing → ready_for_release` 不在转移表里，于是 `main` 被推进、
+ * 批次却落 `failed`。P0-1 / P0-4 在 `src` 侧根治后，同一个动作必须**正向成功**：
+ *
+ *  - 真实 `PgDevTracks`（零适配器）走完 `pending → gating → merging → regressing →
+ *    ready_for_release` 五跳，每跳都真的写库；
+ *  - 主仓**检出 `main`**（非 detached）时，CAS 推进后主仓被同步，`git status --porcelain`
+ *    必须为空——这是旧缺陷留下的「main 动过、索引不一致」的直接反证；
+ *  - 参与轨道落 `integrated` 且带 `integrated_at` 与批次证据。
+ *
+ * 观测用的 `recording` 是 100% 透传的委托（不改任何入参/返回），只把状态序列记下来；
+ * 它不是适配器——不做任何补跳，一旦某一跳非法，真实仓储会原样抛错。
+ */
+test('真实联调：裸 PgDevTracks 走完 pending→gating→merging→regressing→ready_for_release，主仓检出 main 时推进后工作区干净', {
   skip: skipGit || skipPg,
 }, async () => {
-  const fixture = await openSchema('defect');
+  const fixture = await openSchema('wireup');
   const repo = await createFixtureRepo();
-  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-v14e-defect-'));
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-v14e-wireup-'));
   try {
     const tracks = new PgDevTracks(fixture.pool);
-    const alphaSha = await featureBranch(repo, 'v14e-defect-alpha', { 'src/alpha.txt': 'alpha changed\n' });
+    const alphaSha = await featureBranch(repo, 'v14e-wireup-alpha', { 'src/alpha.txt': 'alpha changed\n' });
     const alpha = await registerVerifiedTrack(tracks, {
-      trackKey: 'defect-alpha', baseSha: repo.baseSha, headSha: alphaSha,
+      trackKey: 'wireup-alpha', baseSha: repo.baseSha, headSha: alphaSha,
       worktreePath: join(repo.root, '.dev/alpha'), changedPaths: ['src/alpha.txt'],
     });
 
-    // 转移表事实：`pending` 只能进 `gating`，`regressing` 不能直达 `ready_for_release`。
+    // 转移表事实（P0-1 修复后的正向契约）：`pending` 只能进 `gating`；而
+    // `regressing → ready_for_release` 现在是**合法**的——那正是引擎真实执行的最后一跳。
     assert.deepEqual([...INTEGRATION_TRANSITIONS.pending], ['gating', 'failed', 'aborted']);
-    assert.equal(INTEGRATION_TRANSITIONS.regressing.includes('ready_for_release'), false);
+    assert.equal(INTEGRATION_TRANSITIONS.regressing.includes('ready_for_release'), true);
 
-    // 用**原样**的真实仓储（不经适配器）跑一遍 happy path。
+    // 主仓**检出 main**（非 detached）：这是最常见的部署形态，也是旧缺陷里「main 动了、
+    // 索引没跟上」的现场。推进后引擎必须把主仓同步到候选提交并保持工作区干净。
+    await gitRun(repo.root, ['checkout', '-q', 'main']);
+    assert.equal(await gitRun(repo.root, ['symbolic-ref', '-q', 'HEAD']), 'refs/heads/main');
+
+    // 100% 透传的观测委托：只记状态序列，不做任何补跳。
+    const observed: string[] = [];
+    const recording: IntegrationBatchStore = {
+      beginIntegration: input => tracks.beginIntegration(input),
+      advanceIntegration: (batchId, patch) => {
+        observed.push(patch.status);
+        return tracks.advanceIntegration(batchId, patch);
+      },
+      assertIntegrable: (keys, options) => tracks.assertIntegrable(keys, options),
+      markTracksIntegrated: (keys, sha, batchIdOrAt) => tracks.markTracksIntegrated(keys, sha, batchIdOrAt),
+    };
+
     const batchId = randomUUID();
-    const failure = await runIntegrationBatch({
+    const result = await runIntegrationBatch({
       repoRoot: repo.root,
       batch: {
-        batchId, batchKey: 'v14e-defect-batch', baseSha: repo.baseSha,
+        batchId, batchKey: 'v14e-wireup-batch', baseSha: repo.baseSha,
         tracks: [trackInputOf(alpha)],
       },
-      store: tracks,
+      store: recording,
       locks: new PgRerun(fixture.pool, new PgTasks(fixture.pool)),
       worktreeRoot,
       installRoot: REPO_ROOT,
@@ -1540,44 +1509,61 @@ test('缺陷钉：真实 PgDevTracks 与 integration.ts 的批次转移不兼容
       gitBinary: GIT_BINARY,
       gitTimeoutMs: 120_000,
       regressionTimeoutMs: 600_000,
-    }).then(() => ({ ok: true as const }), (error: unknown) => ({ ok: false as const, error }));
+    });
 
-    // 当前基线的真实行为：失败原因是批次状态转移非法（`pending → ready_for_release`）。
-    // 引擎在 `pending` 之后发的 `merging` / `regressing` 都被 `.catch()` 吞掉，
-    // 最后一跳因此从 `pending` 出发，被仓储以 `invalid_transition` 拒绝。
-    assert.equal(failure.ok, false, '基线里这条链路必须失败；若已修复请更新本用例');
-    const reason = (failure as { error: { reason?: string } }).error.reason;
-    assert.equal(reason, 'invalid_transition', `实际失败原因：${String(reason)}`);
-    assert.match(
-      String((failure as { error: Error }).error.message),
-      /pending → ready_for_release|不允许的批次状态转移/,
-      '失败原因必须是批次状态转移非法（而不是别的偶发问题）',
-    );
+    // --- 1) 完整状态机，一跳不少、顺序正确（每次都是真实落库）---
+    assert.deepEqual(observed, ['gating', 'merging', 'regressing', 'ready_for_release'],
+      `批次状态序列必须完整：实际 ${observed.join(' → ')}`);
 
-    // 同一次失败里，main 已经被推进了 —— 这正是缺陷的后果（违反 DoD 第 8 条）。
-    const mainAfter = await gitRun(repo.root, ['rev-parse', 'refs/heads/main']);
-    assert.notEqual(mainAfter, repo.baseSha, '基线里 main 会被推进（这正是缺陷）');
-    assert.equal(await gitRun(repo.root, ['show', `${mainAfter}:src/alpha.txt`]), 'alpha changed');
+    // --- 2) 六项门禁真实全绿 + 批次落 ready_for_release ---
+    assert.deepEqual(result.regressions.map(check => check.name), [...REQUIRED_PRE_RELEASE_GATES]);
+    for (const gate of result.regressions) {
+      assert.equal(gate.passed, true, `${gate.name} 未通过：${gate.command}（exit=${gate.exitCode}）`);
+      assert.equal(gate.failures, 0, gate.name);
+      assert.equal(gate.skipped, 0, gate.name);
+    }
+    assert.equal(result.status, 'ready_for_release');
+    assert.equal(result.releaseActivated, false, '集成绝不激活生产发布');
+    assert.equal(result.tracksIntegrated, true, '真实仓储必须完成轨道翻转');
 
-    // 批次行落 failed，原因码如实记录了「状态转移非法」。
     const batch = await tracks.getIntegration(batchId);
     assert.ok(batch);
-    assert.equal(batch!.status, 'failed');
-    assert.match(String(batch!.lastError), /pending → ready_for_release|invalid_transition/);
-    // 门禁确实真实跑过（六项齐全、全绿），失败发生在门禁之后的写库阶段。
-    assert.deepEqual(
-      batch!.regressions.map(check => (check as { name: string }).name),
-      [...REQUIRED_PRE_RELEASE_GATES],
-    );
+    assert.equal(batch!.status, 'ready_for_release', '批次绝不能再落 failed');
+    assert.equal(batch!.lastError, null);
+    assert.equal(batch!.candidateSha, result.integratedSha);
+    assert.ok(batch!.readyAt, 'ready_for_release 必须落 ready_at');
+    assert.deepEqual(batch!.regressions.map(check => (check as { name: string }).name), [...REQUIRED_PRE_RELEASE_GATES]);
+
+    // --- 3) 库里轨道真的翻成 integrated（不是靠调用方自报）---
+    const track = await tracks.getByKey('wireup-alpha');
+    assert.equal(track!.status, 'integrated');
+    assert.ok(track!.integratedAt, 'integrated 必须落 integrated_at');
+
+    // --- 4) 主仓检出 main：推进后 HEAD/main/候选提交三者一致且工作区干净 ---
+    const newMain = await gitRun(repo.root, ['rev-parse', 'refs/heads/main']);
+    assert.equal(newMain, result.integratedSha, 'main 必须被原子推进到候选提交');
+    assert.notEqual(newMain, repo.baseSha);
+    assert.equal(await gitRun(repo.root, ['rev-parse', 'HEAD']), newMain, '主仓 HEAD 必须同步到候选提交');
+    assert.equal(await gitRun(repo.root, ['show', `${newMain}:src/alpha.txt`]), 'alpha changed');
+    assert.equal(await gitRun(repo.root, ['status', '--porcelain', '--untracked-files=all']), '',
+      '推进后主仓工作区必须干净（旧缺陷留下的索引不一致的直接反证）');
+
+    // --- 5) 零残留 ---
+    assert.deepEqual(await readdir(worktreeRoot).catch(() => []), []);
+    const branchLeft = await gitRun(repo.root, ['rev-parse', '--verify', '--quiet', `refs/heads/${integrationBranchName(batchId)}`])
+      .then(() => true, () => false);
+    assert.equal(branchLeft, false, '集成临时分支必须被删除');
 
     console.log(JSON.stringify({
-      event: 'v14e.defect.metrics',
-      defect: 'integration_transition_mismatch',
-      engineReason: reason,
-      mainAdvanced: true,
+      event: 'v14e.wireup.metrics',
+      batchId,
+      transitionPath: observed,
+      integratedSha: newMain,
       batchStatus: batch!.status,
-      gatesRan: batch!.regressions.length,
-      note: '在 src 侧修好转移表/接线后，本用例会失败——这是刻意的防护。',
+      trackStatus: track!.status,
+      gates: gateDigest(result.regressions),
+      rootOnMainClean: true,
+      tracksIntegrated: result.tracksIntegrated,
     }));
   } finally {
     await closeSchema(fixture);

@@ -4,7 +4,7 @@
 
 这里保存 AAP 的原始设计、现行契约、操作方法和验收证据。新 Agent 只需检出仓库即可理解项目。使用模型、数据库或 ACP 能力时，再按运行手册连接相应环境。
 
-先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。当前进度：M4（v13）已验收上线（`868f8cbbf1817631ddb1c6ba6ac8b53faf647126`）——四项能力（多 Worker 池、零停机迁移门禁、开放领域插件、多轨受控优化器）随主发行 219 文件与 UIG 独立通道 `e443cf6e…13ebb4` 双通道不可变发布，迁移 `014` 已对生产库只追加落地；逐项状态与真实差异见[路线与差距](roadmap.md)与[M4 详细设计第九节](m4-plan.md#九实际落地对照v13-wave-11523-收口后核对)，上线探测回执见[版本与验收](history/releases.md)。下一阶段 M5（v14）的详细设计与文件互斥工单表见[M5（v14）详细设计](m5-plan.md)：高并发本地底座、多版本并行开发仓储与隔离试跑、集成合流再整合与上线前全量回归门禁。
+先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。当前进度：M4（v13）已验收上线（`868f8cbbf1817631ddb1c6ba6ac8b53faf647126`）——四项能力（多 Worker 池、零停机迁移门禁、开放领域插件、多轨受控优化器）随主发行 219 文件与 UIG 独立通道 `e443cf6e…13ebb4` 双通道不可变发布，迁移 `014` 已对生产库只追加落地；逐项状态与真实差异见[路线与差距](roadmap.md)与[M4 详细设计第九节](m4-plan.md#九实际落地对照v13-wave-11523-收口后核对)，上线探测回执见[版本与验收](history/releases.md)。M5（v14）处于**实现与验收收口中（待执行 v14 双通道发布）**：高并发本地底座、多版本并行开发仓储与三重隔离试跑、集成合流再整合与上线前全量回归硬门禁已落地，Wave 2C 的 4 个 P0 + 8 个 P1 已全部根治并摘除临时状态机桥接；逐项对照见[现行架构 v14 章节](architecture.md#v14m5高并发底座多版本并行开发与集成合流门禁)，设计与工单表见[M5（v14）详细设计](m5-plan.md)。
 
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
@@ -17,7 +17,7 @@
 | 全链路 Trace 钻取（M3） | [工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) | [Trace 钻取仓储](../src/postgres/trace-tree.ts)、[操作手册的排查命令](operations.md#m3-受控编码trace-钻取与自动放行运维) |
 | 多 Worker 池、零停机迁移、域插件与优化器（M4） | [M4 详细设计](m4-plan.md) | [多 Worker 池](../src/postgres/workers.ts)、[迁移静态门禁](../scripts/check-migration-safety.mjs)、[领域插件注册中心](../src/plugins/registry.ts)、[多轨优化器](../src/rsi/optimizer-policy.ts)、[工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏领域插件与受控优化器) |
 | 运行 Worker 池、排水与迁移门禁（M4 运维） | [操作手册的 M4 运维章节](operations.md#m4-多-worker-池零停机迁移门禁与领域插件运维) | [Worker 池 HTTP 路由](../src/server/http.ts)、[启动器](../scripts/windows.pyw) |
-| 高并发底座、多版本并行开发与集成合流门禁（M5） | [M5 详细设计](m5-plan.md) | [多 Worker 池](../src/postgres/workers.ts)、[启动器](../scripts/windows.pyw)、[编码与合流](../src/orchestration/code-workflow.ts)、[操作手册](operations.md) |
+| 高并发底座、多版本并行开发与集成合流门禁（M5） | [M5 详细设计](m5-plan.md) | [开发版本仓储](../src/postgres/dev-tracks.ts)、[隔离预览引擎](../src/orchestration/track-preview.ts)、[集成合流引擎](../src/orchestration/integration.ts)、[工程 Harness 的 v14 能力](harness.md#十五m5v14高并发底座多版本并行开发与集成合流门禁) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
 | 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 

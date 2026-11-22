@@ -133,7 +133,8 @@ poolMax(mode, env) =
   其他                 → 8      （兜底，保持 v13 行为）
 ```
 
-- 上限 `128` 写死（`POOL_MAX_CEILING = 128`），超过即按上限截断并打印 `pool.ceiling_clamped` 告警，**不因为一个环境变量把 PG 打爆**。
+- 上限 `128` 写死（`POOL_MAX_CEILING = 128`）。**实际落地取显式报错而非截断**：截断会让运维以为自己配的 200 生效了，而实际池上限是 128——连接超时会表现成「莫名其妙的慢」，比启动就失败难查得多（见第九节 9.2）。
+- 显式 `AAP_PG_POOL_MAX` 的合法下界**实际为 `1`**（`POOL_MAX_FLOOR = 1`）：`track-preview.ts` 的 `buildPreviewEnv` 给预览实例硬编码 `AAP_PG_POOL_MAX=2`，把下界提到 8 会让每次预览启动在 `resolvePoolMax` 抛错。设计稿的 `1..128` 与实际一致，此处显式钉住下界来源。
 - `worker` 模式的 `+12` 是留给「领单事务 + 心跳 + 回收 + 排水收尾」的非执行连接；它必须小于 `AAP_WORKER_CONCURRENCY` 的实际并发，否则执行步骤会等连接而不是等模型。
 - `pool.max` 与 `connectionTimeoutMillis: 5000` 一起进启动日志：`{ event: 'pool.configured', mode, max, ceiling }`。
 - **池上限与 PG 上限的一致性检查**：`AAP_PG_MAX_CONNECTIONS` 存在时，若 `AAP_WORKER_COUNT × poolMax('worker') + poolMax('api') + 16 > AAP_PG_MAX_CONNECTIONS`，启动期打印 `pool.budget_warning`，列出建议值；仍是告警而非阻断（预览实例会临时占用连接，硬阻断会让预览无法启动）。
@@ -677,3 +678,51 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | 再整合执行器的质量 | 它复用编码执行器，可能「修冲突」时顺手改坏别的代码 | 两轮上限、每轮强制全量回归与强制再评审、失败保留工作树；**不允许**它直接写 `main` |
 | UIG 面板的 `skipped` 三态 | 容易被渲染成灰色「无所谓」 | 5.3 明确要求 `skipped` 标红；浏览器实测断言存在失败样式 |
 | 预览复用 `windows.pyw` 的契约而非入口 | 文档若含糊会让读者以为预览走 `scripts/windows.pyw` | 3.3 第（2）段与本节都写明：复用契约（绝对路径 + argv 数组 + `windowsHide` + 树杀），长驻服务用 `spawn` |
+
+## 九、实际落地对照（v14 Wave 1 → Wave 3B 收口后核对）
+
+本节按 M4 的先例，把设计稿与实际落地逐项对照。**凡与源码冲突，以本节与源码为准**；设计稿第一至五节保留为立项时的原始意图存档。
+
+### 9.1 与设计稿一致的项
+
+| 板块 | 落地点 | 实测口径 |
+| --- | --- | --- |
+| ① 便携 PG 参数化 | [windows.pyw](../scripts/windows.pyw) 的 `parse_pg_max_connections` / `parse_pg_shared_buffers` / `parse_worker_count` | `AAP_PG_MAX_CONNECTIONS` 默认 `200`（范围 `24..1000`）、`AAP_PG_SHARED_BUFFERS` 默认 `256MB`（上限 `4096MB`）、`AAP_WORKER_COUNT` 默认 `1`（范围 `1..16`），非法值启动期 fail-closed；启动日志 `postgres.parameters` |
+| ① 池上限 | [main.ts](../src/server/main.ts) 的 `resolvePoolMax` | `api=32` / `worker=max(32,min(100,并发+12))` / `rsi=8` / `migrate=2`，显式 `AAP_PG_POOL_MAX` 优先，`POOL_MAX_CEILING=128` |
+| ① 并发默认值 | `DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 40`、`WORKER_MAX_CONCURRENCY = 64` 不变 | 单进程 64 是硬天花板，整机 40 是建议值 |
+| ① 盲测并发上限 | [bench-types.ts](../src/rsi/bench-types.ts) 的 `MAX_PG_CONCURRENCY = 16` / `MAX_NON_PG_CONCURRENCY = 40` | 默认值仍从 1 起步，上限放开不等于默认放开 |
+| ② 迁移 `015` | [015_feature_tracks_and_integration.sql](../migrations/015_feature_tracks_and_integration.sql) | 纯 Expand：只新建 `dev_tracks` / `integration_batches` 两表及其索引，零修改旧表；`check-migration-safety.mjs` 对 `001`–`015` 零违规 |
+| ② 开发版本仓储 | [dev-tracks.ts](../src/postgres/dev-tracks.ts) 的 `PgDevTracks` | 状态机 `DEV_TRACK_TRANSITIONS` / `INTEGRATION_TRANSITIONS`；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` fail-closed；咨询锁 `(92614014, 1)` |
+| ② 隔离预览引擎 | [track-preview.ts](../src/orchestration/track-preview.ts) 的 `TrackPreviewManager` | 三重隔离（端口 / schema / 产物目录）；`MAX_PREVIEW_INSTANCES` 默认 4 / 上限 8；`windowsHide` + `stdin` 排水 + `taskkill /T /F` 树杀 |
+| ③ 集成合流 | [integration.ts](../src/orchestration/integration.ts) | `integration:main` 资源锁、`MAX_REINTEGRATION_ROUNDS = 2`、`MAX_BATCH_TRACKS = 16`、六项 `REQUIRED_PRE_RELEASE_GATES`、`git update-ref` CAS、`releaseActivated: false`；TCB 内 |
+| ④ HTTP/SDK | [http.ts](../src/server/http.ts) / [SDK](../packages/sdk/src/index.ts) | 六条路由 + 六个 SDK 方法；未装配对应仓储 503；集成 handler 超时 `REGRESSION_TIMEOUT_MS + 120s` |
+| ④ UIG | [dev-tracks-panel.tsx](../apps/uig/src/dev-tracks-panel.tsx) | 仅经 `@aap/sdk`、默认折叠零请求、三块独立三态 fail-closed |
+
+### 9.2 与设计稿的差异（实现口径，需按此核对）
+
+- **`AAP_PG_POOL_MAX` 下界是 `1`，不是设计稿暗示的更大值**。`track-preview.ts` 的 `buildPreviewEnv` 硬编码给预览实例 `AAP_PG_POOL_MAX=2`（api + worker 各 2 条连接，避免打爆便携 PG）；把下界提到 8 会让每次预览启动在 `resolvePoolMax` 抛错。设计稿 2.3 的 `1..128` 与实现一致，此处显式记下下界来源。
+- **池上限越界是报错而非截断告警**：设计稿曾写「超 128 截断并告警」，实现改为**显式抛错**——截断会让运维误以为配置生效，连接超时会表现成「莫名其妙的慢」，比启动就失败更难查。
+- **预览 schema 带 8 位哈希后缀**：`previewSchemaName` 派生 `aap_preview_<可读前缀≤23>_<8位sha256>`，并为「同 schema 双实例」增加拒绝路径（Wave 2C P1-1）。这比设计稿 3.3 的「`shortId` 为 track id 前 8 位」更强：同一 track 的不同并行实例不会撞名。
+- **集成多了一个执行器直连层**：Wave 2A 曾因 P0-1 在 HTTP 层临时写 `createIntegrationStoreBridge` 补跳状态机；Wave 3B 在 `src` 侧根治 P0-1 后**已摘除该桥接**，集成执行器直接注入真实 `PgDevTracks`（两侧逐字段同形，零适配层）。
+- **准入拒绝码是十类而非九类**：设计稿 3.2 列九类，实现把 `verification` 拆成 `verification_missing` / `verification_failed` 两类（见 `src/postgres/dev-tracks.ts` 的 `DevTrackRejectCode`）。
+- **集成批次转为 `failed` 的路径显式化了 CAS 之后写库失败**：CAS 前任一关键状态写失败立即 `batch_invalid` 阻断（`main` 未动）；CAS 后 `ready_for_release` 写失败重试一次，仍失败也报 `batch_invalid`（`main` 已动，需人工对齐）。这是 Wave 2C P0-1/P1-9 的落地形态。
+
+### 9.3 Wave 2C 审计：4 P0 + 8 P1 + `todo>0` 拦截加固（全部已根治）
+
+| 编号 | 问题 | 根治点 | 守护测试 |
+| --- | --- | --- | --- |
+| P0-1 | 引擎发的批次转移与仓储状态表不兼容（`main` 被推进、批次落 `failed`） | `INTEGRATION_TRANSITIONS` 补 `regressing → ready_for_release`；引擎严格按 `pending → gating → merging → regressing → ready_for_release` 推进 | `integration-workflow` / `m5-concurrent-selfhosting-e2e` 的「真实联调」正向用例 |
+| P0-2 | 主仓检出 `main` 时 CAS 推进后索引不一致 | CAS 之后 `reset --hard` 同步索引与工作区，保证 `git status --porcelain` 为空；`main` 在其它工作树被检出仍 `repo_dirty` | 同上（「主仓检出 `main`」用例断言工作区干净） |
+| P0-3 | 全量回归 TAP 汇总解析可能读到伪造绿灯 | `parseRegressionTap` 只解析**最后一个**完整汇总块（计划行之后、六项齐全、`pass+fail+skipped+cancelled+todo === tests`），并**拒收 `todo`** | `integration-workflow` 的伪造绿灯负样本 |
+| P0-4 | `beginIntegration` 未做库内准入；轨道翻转缺批次证据 | `beginIntegration` 默认强制库内准入（`skipAdmissionCheck` 仅测试用）；新增 `markTracksIntegrated`（同事务、库内证据、逐条走状态机） | `dev-tracks-preview` 的类型断言 + `m5-concurrent-selfhosting-e2e` 的轨道翻转断言 |
+| P1-1 | 预览 schema 可能撞名 | schema 加 8 位哈希后缀并拒绝同 schema 双实例 | `dev-tracks-preview` |
+| P1-2 | Worker 注册可能被非结构化输出误判 | 按角色分桶，只认结构化 stdout 事件 | `windows-concurrency` |
+| P1-5 | `migration-check` 可能执行候选仓库里的脚本 | 只执行冻结安装根脚本并核对候选副本 | `integration-workflow` |
+| P1-6 | 跨基线同 sha 之外的分叉未被拦 | 轨道/候选与批次基线的祖先关系校验 `base_sha_diverged` | `dev-tracks-preview` |
+| P1-7 | 凭据剥离漏 `PG*` / 连接串 / `AWS_*` | 凭据剥离覆盖 `PG*` / 连接串 / `AWS_*` 与任意位置关键字 | `integration-workflow` |
+| P1-9 | 关键状态推进 `.catch(() => undefined)` 吞错 | CAS 前任一写失败立即 `batch_invalid`；CAS 后 `ready_for_release` 固定次数重试并明确上报 | `integration-workflow` |
+| P1-11 | `track-preview.ts` / `dev-tracks.ts` 未入 TCB | `TCB_IMMUTABLE_PATHS` 追加两条（见 [policy.ts](../src/rsi/policy.ts)） | `rsi-proxy-policy` |
+| P1-12 | 门禁子进程缺工具路径 | 白名单透传 `AAP_RSI_PYTHONW` / `AAP_RSI_GIT` / `AAP_CODE_GIT` / `AAP_CHROME` | `integration-workflow` / `m5-concurrent-selfhosting-e2e` |
+| `todo>0` 拦截 | 全量回归出现 `todo` 可能被当作「无失败」放过 | 判据从 `skip` 扩到 `skip` 与 `todo` 双拦截 | `integration-workflow` |
+
+Wave 3B 收口的可验证断言：`tests/m5-concurrent-selfhosting-e2e.test.ts` 的场景 2B/2C **直接运行在裸的真实 `new PgDevTracks(pool)` 上**（零适配器、零补跳），最后一个用例从「缺陷钉」升级为正向联调——完整状态机逐跳落库、`dev_tracks.status === 'integrated'`、主仓检出 `main` 时推进后 `git status --porcelain === ''`。

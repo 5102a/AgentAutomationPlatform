@@ -49,6 +49,8 @@ M3（v12）再补三类入口：只读的全链路 Trace 钻取 `GET /api/v1/tas
 
 M4（v13）再补三类只读观测与两个写入口：Worker 池 `GET /api/v1/workers`、领域插件目录 `GET /api/v1/plugins`、多轨优化器 `GET /api/v1/rsi/optimizer/tracks` 与提案审计 `POST /api/v1/rsi/optimizer/audit-proposal`；写入口为 `POST /api/v1/workers/:id/drain`（优雅排水）与 `POST /api/v1/workers/reap`（回收僵尸租约）。未装配对应仓储时整组返回 503。步骤与排障见下文「M4 多 Worker 池、零停机迁移门禁与领域插件运维」。
 
+M5（v14）再补多版本并行开发与集成合流：开发版本 `GET /api/v1/dev-tracks`、`POST /api/v1/dev-tracks`，隔离预览 `POST /api/v1/dev-tracks/:id/preview/start` 与 `/preview/stop`，集成批次 `GET /api/v1/integrations`、`POST /api/v1/integrations`（同步执行、含全量回归）。开关、多版本预览与集成合流步骤见下文「M5 高并发、多版本并行开发与集成合流运维」。
+
 
 ## 运行和恢复 RSI
 
@@ -62,7 +64,7 @@ M4（v13）再补三类只读观测与两个写入口：Worker 池 `GET /api/v1/
 v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：[基准类型](../src/rsi/bench-types.ts)、[盲测沙箱](../src/rsi/bench-sandbox.ts)、[盲测调度](../src/rsi/bench-runner.ts)与[统计门禁](../src/rsi/stats-gate.ts)，对应回归测试为[盲测沙箱测试](../tests/rsi-bench.test.ts)与[统计门禁测试](../tests/rsi-stats-gate.test.ts)（均已登记在 `package.json` 的 `test` 清单末尾）。
 
 - **仓库外四层题库与完整性校验**：盲测题库放在仓库外，按 Dev（`dev`）、LLM Frozen Anchor（`anchor`）、Epochal Holdout（`holdout`）与 External OOD（`ood`）四层管理。`manifest.json` 必须逐文件登记除清单外全部题库文件的 SHA-256；所有题目快照目录必须彻底去除 `.git`（文件与目录）以防泄漏未来修复历史，断言脚本与参考解不得位于快照目录内。每次运行套件前 `verifyBenchManifest` 会重新校验清单与摘要；依赖升级或定期巡检时运行 `runBaselineHealthProbe`，核对 AAP 仓内 `pnpm-lock.yaml`（LF 归一化）的 `lockSha256` 漂移，并验证带参考解的题目满足「未打补丁不通过、打参考解后通过」。
-- **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数固定 `pgConcurrency=1`（保护便携 PG 的 `max_connections=24`）、`nonPgConcurrency=2~3`（上限 3，受上游 LLM RPM 约束）。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
+- **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数在 v14（M5）起上限为 `pgConcurrency ≤ 16`（`MAX_PG_CONCURRENCY`，伴随便携 PG `max_connections` 默认提到 `200`）、`nonPgConcurrency ≤ 40`（`MAX_NON_PG_CONCURRENCY`，受上游 LLM RPM 约束）；**默认仍从 1 起步**，上限放开不等于默认放开。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
 - **统计门禁与无偏基线更新**：Dev 入闸要求 0 回归且净修好 ≥ 1 题或有效成本降幅 ≥ 15%；晋级门禁按 `taskId` 聚类聚合后执行确定性配对 Bootstrap 与 Ladder 自适应阈值，按三维成本执行离散 `1.0x/1.5x` 保守 Compute-Matching（`within_1x` 需质量显著增益或非劣下成本降 ≥ 15% 且 P50 墙钟不劣化；`between_1x_1_5x` 须显著击败 `1.5x` 基线；超过 `1.5x` 直接拒收）与相对 `Baseline_0` 的 `2.0x` 绝对包络（防跨代 Compute Creep），并同步校验 Anchor 稳定（$N \ge 10$）与 External OOD 非劣（$N \ge 16$）。候选晋级后必须用 `extractUnbiasedBaseline` 仅提取独立 `runIndex` 2..4 更新基线缓存，避免 $k=1$ 早停偏置；`computeManifestCalibration` 仅作事后诊断不拦截。详细契约见[工程 Harness v7 章节](harness.md#八v7-盲测沙箱与统计门禁)。
 
 ### 元进化闭环与反作弊运维
@@ -194,7 +196,7 @@ pnpm run migration-check                         # 同一条命令
 - 该门禁已并入 `pnpm run harness-check`（同一个 `checkMigrationsDirectory` 实现），因此 `harness-check` 通过即代表迁移静态门禁通过，不需要重复判定。
 - 新追加迁移**不能**出现：`DROP TABLE` / `DROP COLUMN`、`RENAME`、`ALTER COLUMN … TYPE`、`SET NOT NULL`、`ADD COLUMN … NOT NULL` 无默认值、缺 `NOT VALID` 的约束、非并发索引、对历史修订表的 `UPDATE` / `DELETE` / `TRUNCATE`；`DO` / `CREATE FUNCTION` 的美元引号块体内出现上述 DDL 或动态 `EXECUTE` 同样被拒。
 - 历史例外只有 `002` 与 `012`，按「文件名 + LF SHA-256 + 违例码白名单」三重锁定；**改历史迁移一个字节**既会被 `migrate.ts` 的摘要冲突拒绝，也会让历史双锁失效——不要改。
-- 本版迁移只有 `014_worker_registry_and_fairness.sql`（两张新表 + 各自索引，纯 Expand）。`migrate.ts` 仍是单事务执行，没有非事务迁移路径。
+- 本版迁移只有 `015_feature_tracks_and_integration.sql`（两张新表 + 各自索引，纯 Expand）；`014_worker_registry_and_fairness.sql` 是上一版。`migrate.ts` 仍是单事务执行，没有非事务迁移路径。
 
 **发行自带启动器与 `plugins/`**
 
@@ -215,6 +217,46 @@ pnpm run migration-check                         # 同一条命令
 - `POST /api/v1/rsi/optimizer/audit-proposal` 对提案做纯函数审计，返回 `{ approved, requiresHumanApproval, reasonCode, violations[] }`。拒绝码七类；`stopThreshold` 高于基线 3（放宽熔断）时强制 `requiresHumanApproval: true`。
 - 优化器**没有**独立的策略表、审计表或环境变量：它只读既有的 `rsi_experiments` / `rsi_epoch_budgets`。
 
+### M5 高并发、多版本并行开发与集成合流运维
+
+M5（v14）新增高并发底座、多版本并行开发仓储、三重隔离预览引擎与集成合流硬门禁。对应回归（[开发版本与预览测试](../tests/dev-tracks-preview.test.ts)、[集成工作流测试](../tests/integration-workflow.test.ts)、[M5 API/SDK 测试](../tests/m5-api-sdk.test.ts)、[Windows 并发测试](../tests/windows-concurrency.test.ts)、[并发自举端到端](../tests/m5-concurrent-selfhosting-e2e.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 48 份）。
+
+**高并发配置变量**
+
+| 变量 | 作用 | 缺省 / 范围 |
+| --- | --- | --- |
+| `AAP_PG_MAX_CONNECTIONS` | 便携 PG 的 `max_connections`；非法值启动即报错（不静默回落） | `200`，范围 `24..1000` |
+| `AAP_PG_SHARED_BUFFERS` | 便携 PG 的 `shared_buffers`；形如 `256MB` / `1GB` | `256MB`，上限 `4096MB` |
+| `AAP_PG_POOL_MAX` | 覆盖服务连接池上限；显式值优先，越界 fail-closed | 按模式计算：`api=32` / `worker=max(32,min(100,并发+12))` / `rsi=8` / `migrate=2`；范围 `1..128`（下界 `1` 支持隔离预览池 `AAP_PG_POOL_MAX=2`） |
+| `AAP_WORKER_COUNT` | 启动的 Worker 进程数；每个进程独立 `.local/worker-<n>.log` 与唯一 `AAP_WORKER_ID` | `1`，范围 `1..16` |
+| `AAP_WORKER_CONCURRENCY` | 单进程并发领取上限 | `8`，范围 `1..64`；整机建议上限 `WORKER_RECOMMENDED_CONCURRENCY = 40` |
+| `AAP_CODE_WORKFLOW_ENABLED` | 暴露/挂载 `agent.code-worktree.v1` 与 `agent.code-review.v1`（多版本并行开发必须能派编码/评审单） | 关闭；生产建议 `1` |
+
+- **并发算术**：单机模型侧并发 `AAP_WORKER_COUNT × AAP_WORKER_CONCURRENCY = 2 × 16 = 32`，低于上游 40 上限，留 8 个名额给交互式派单与 RSI `non-pg` 车道。**不要**把 `AAP_WORKER_CONCURRENCY` 调到 40。
+- **先调 PG、再调并发**：`AAP_WORKER_COUNT × AAP_PG_POOL_MAX(worker) + AAP_PG_POOL_MAX(api) + 16 > AAP_PG_MAX_CONNECTIONS` 时启动日志打印 `pool.budget_warning`（告警不阻断），升级现有部署时按此顺序调整。
+- **启动日志三事件**：`postgres.parameters`（`maxConnections` / `sharedBuffers` / `plannedPools`）、`pool.configured`（`mode` / `max` / `ceiling`）、`worker.concurrency_above_vendor_limit`（整机并发超 40 时）。
+
+**多开发版本并行预览**
+
+1. 建轨道：`POST /api/v1/dev-tracks`，body 含 `trackKey`、`title`、`requirementRef`、`baseSha`（40 位）、`branch`、`worktreePath`、`changedPaths`；可带 `Idempotency-Key` 幂等。轨道走 `developing → verifying → verified` 状态机，评审结论必须绑定当前 `headSha`。
+2. 启预览：`POST /api/v1/dev-tracks/:id/preview/start`（body 可选 `{ keepSchema }`），返回 `{ trackId, port, baseUrl, schema, artifactDir, apiPid, workerPid, health }`；已运行幂等返回当前预览，容量满（`MAX_PREVIEW_INSTANCES` 默认 4、上限 8）即 409 `preview_capacity_exceeded`（不排队）。
+3. 停预览：`POST /api/v1/dev-tracks/:id/preview/stop`（body 可选 `{ dropSchema }`）；未运行返回 200 与 `alreadyStopped: true`（幂等）。停机先关 `stdin` 排水，到 `DEFAULT_STOP_DEADLINE_MS`（120s）用绝对路径 `taskkill /T /F` 树杀，回执带 `portReleased` / `schemaDropped` / `artifactRemoved` / `killFailed`。
+4. **核对隔离**：预览启动后 `SELECT current_schemas(false)` 必须恰好是 `aap_preview_*`，绝不能出现 `public`；预览实例的 `AAP_DATABASE_URL` 被**改写**为预览 schema 连接串，编码/模型/RSI 开关强制置 0。
+
+**集成合流与双通道发布核对**
+
+1. 触发批次：`POST /api/v1/integrations`，body `{ batchKey, trackKeys[], baseSha? }`（可带 `Idempotency-Key` 避免重复）。该请求**同步**执行（含六项全量回归，handler 超时 `REGRESSION_TIMEOUT_MS + 120s`）。准入守卫不通过时 `accepted: false` 且带完整 `rejects`，此时**绝不建批次、绝不碰 `main`**。
+2. **准备隔离回归库**：引擎要求 `AAP_M5_REGRESSION_DATABASE_URL` 指向隔离库，缺失即 fail-closed（绝不回落 `AAP_DATABASE_URL`）。
+3. 查看批次：`GET /api/v1/integrations?status=<s>&limit=<n>`，每条附六项门禁逐项回执（`passed` / `failed` / `skipped` 三态，`skip` 即判失败）与 `lastError`。全绿后 `main` 被 CAS 原子推进、批次落 `ready_for_release`、参与轨道翻成 `integrated`；`releaseActivated` 恒为 `false`——**上线永远人工执行**。
+4. **双通道发布**：人工确认 `ready_for_release` 后，先对生产库只追加落 `015`（`migrate`），再 `release pack` → `verify` → `activate`（主发行）与 `uig-pack` → `uig-verify` → `uig-activate`（UIG 独立通道）。线上核对 `GET /api/v1/health` / `GET /api/v1/version` 精确返回 v14 SHA，`GET /api/v1/dev-tracks` / `GET /api/v1/integrations` 返回 200（空列表也合法）。
+5. **回滚核对**：v13 发行仍可 `verify` 并可 `release rollback`；UIG 回滚只动 `uig-active.json`，与主发行互不牵连。迁移 `015` 是纯 Expand，旧版进程在迁移后仍可读写全部既有表。
+
+**排障顺序**
+
+- 预览起不来：看 `reason` 是否 `schema_not_isolated` / `port_unavailable` / `main_js_missing` / `health_failed`；先确认 `pnpm build` 已产出 `dist/server/main.js`，再确认端口/ schema 未被占用。
+- 集成失败：先看批次 `status` 与 `lastError`，区分 `track_not_integrable`（准入，未碰 `main`）、`merge_conflict`（再整合用尽，未碰 `main`）、`regression_failed`（门禁失败，未碰 `main`）、`base_drift`（基线漂移，拒绝自动 rebase）与 `batch_invalid`（CAS 之后写库失败，`main` 已动，需人工对齐批次与轨道状态）。
+- 连接超时：核对 `pool.budget_warning` 与 `AAP_PG_MAX_CONNECTIONS`，按「先调 PG、再调并发」的顺序调整。
+
 
 ## 验证
 
@@ -227,9 +269,9 @@ pythonw.exe scripts/windows.pyw harness-check
 
 启动器**没有** `--help` 子命令；未知命令会记 `Unexpected command` 并以非 0 退出。零停机迁移门禁单独跑时用 `node scripts/check-migration-safety.mjs`（或 `pnpm run migration-check`），它已包含在 `harness-check` 里。
 
-`test` 与 [package.json 的 test 清单](../package.json)一致（共 43 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试，v12 新增的编码与评审批次、自动放行策略、Trace 钻取、业务子轨、自举闭环、API/SDK 与并发恢复压测，以及 v13 新增的 worker 池、多进程故障转移压测、迁移安全、领域插件、优化器策略与 M4 API/SDK）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+`test` 与 [package.json 的 test 清单](../package.json)一致（共 48 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试，v12 新增的编码与评审批次、自动放行策略、Trace 钻取、业务子轨、自举闭环、API/SDK 与并发恢复压测，v13 新增的 worker 池、多进程故障转移压测、迁移安全、领域插件、优化器策略与 M4 API/SDK，以及 v14 新增的 Windows 并发、开发版本与预览、集成工作流、M5 API/SDK 与并发自举端到端）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
 
-`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 14 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
+`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 15 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
 ## 发布与回滚
 

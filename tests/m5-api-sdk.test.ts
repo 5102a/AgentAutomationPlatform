@@ -536,8 +536,10 @@ function stubIntegrationRunner(): IntegrationRunner & {
       baseSha: input.batch.baseSha,
       trackKeys: input.batch.tracks.map(track => track.trackKey),
     });
-    // 走真实仓储推进批次（经 HTTP 层同一份 `createIntegrationStoreBridge` 适配层）：
-    // `pending → gating → merging → regressing → merging → ready_for_release`。
+    // 走真实仓储推进批次（HTTP 层现在直接把 `PgDevTracks` 当批次仓储传入，零适配层）：
+    // `pending → gating → merging → regressing → ready_for_release`，与 `runIntegrationBatch`
+    // 的真实转移序列逐跳一致。
+    await input.store.advanceIntegration(input.batch.batchId, { status: 'gating' });
     await input.store.advanceIntegration(input.batch.batchId, { status: 'merging' });
     await input.store.advanceIntegration(input.batch.batchId, {
       status: 'regressing',

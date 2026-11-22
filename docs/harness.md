@@ -20,6 +20,7 @@
 | 自动放行与 Trace 钻取 | [自动放行策略](../src/postgres/auto-policy.ts)、[Trace 钻取](../src/postgres/trace-tree.ts) | [策略与审计迁移](../migrations/013_auto_release_policies.sql)、[HTTP](../src/server/http.ts) | 不可逆副作用为代码级红线，策略表覆盖不了；放行必须同连接同事务；Trace 缺口与截断必须透传，不得编造空对象 |
 | 业务子轨 | [业务子轨](../src/rsi/business-track.ts)、[业务可变层](../harness/business/README.md) | [策略红线](../src/rsi/policy.ts)、[反作弊审计](../src/rsi/anti-hack.ts) | 只放行 `harness/business/` 前缀；策略是零执行面白名单；门禁复用既有函数且只收紧不放宽 |
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
+| 多版本并行开发与集成合流 | [开发版本仓储](../src/postgres/dev-tracks.ts)、[集成合流引擎](../src/orchestration/integration.ts) | [隔离预览引擎](../src/orchestration/track-preview.ts)、[迁移 015](../migrations/015_feature_tracks_and_integration.sql)、[HTTP](../src/server/http.ts) | 轨道只有 `verified` 且评审放行、零 P0 才能进批次；预览绝不碰 `public`；集成是唯一写 `main` 的入口且绝不自动激活发行；`skip` / `todo` 一律阻断 |
 
 ## 二、核心模块边界与依赖红线
 
@@ -35,6 +36,7 @@
 | 自举研发闭环（M3） | 隔离 worktree 编码、只读交叉评审、带回滚的合流与编排层自举核验 | [编码与评审](../src/orchestration/code-workflow.ts) · [编排与自举核验](../src/orchestration/lead.ts) |
 | 自动放行与 Trace 钻取（M3） | 分级自动放行的策略/熔断/审计，与只读的全链路 Trace 投影 | [自动放行策略](../src/postgres/auto-policy.ts) · [Trace 钻取](../src/postgres/trace-tree.ts) |
 | 业务可变层（M3） | `business` 作用域的声明式策略与门禁复接 | [业务子轨](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) |
+| 多版本并行开发与集成合流（M5） | 开发版本状态机与准入守卫、三重隔离预览引擎、集成合流再整合与上线前全量回归硬门禁 | [开发版本仓储](../src/postgres/dev-tracks.ts) · [隔离预览引擎](../src/orchestration/track-preview.ts) · [集成合流引擎](../src/orchestration/integration.ts) |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
 | 自迭代 | Trace 选题、隔离执行、对账与自动验收 | [运行器](../src/rsi/runner.ts) |
 | 工作台 | 展示层，只消费公开 SDK | [UIG](../apps/uig/src/main.tsx) |
@@ -55,9 +57,10 @@
 - Skills 契约：每个 `.agents/skills/*/SKILL.md` 必须有合法 YAML frontmatter，`name` 等于目录名，`description` 至少 10 个字符。
 - 依赖红线：`packages/core/package.json` 不得声明 `dependencies`；`packages/core/src/**/*.ts` 的静态导入只允许 `node:` 或包内相对路径。`apps/uig/src/**/*.{ts,tsx}` 不得导入服务端 `src/` 源码、`pg` 或 `fastify`。
 - 可变层作用域：`harness/general/` 不得出现 AAP 专属路径前缀（`checkGeneralHarnessScope`）；`harness/business/` 不得出现平台实现路径 `src/`、`packages/`、`apps/uig/`、`.agents/skills/`（`checkBusinessHarnessScope`），两层都跳过 `.gitkeep`，摘要汇总各自的文件数。
-- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **14 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies` / `014_worker_registry_and_fairness`；摘要或登记任一侧不一致都非 0 退出。
+- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **15 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies` / `014_worker_registry_and_fairness` / `015_feature_tracks_and_integration`；摘要或登记任一侧不一致都非 0 退出。
 - **零停机迁移静态门禁已接入**：`check-harness.mjs` 在迁移一致性之后直接 `import` [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) 的 `checkMigrationsDirectory`，逐条按 `migrations/<file>:<line>:<col> [code] message` 登记违规；也就是说 `harness-check` 与 `pnpm run migration-check`（同一脚本的独立 CLI）是**同一套判据**，没有任何一边能单独放宽。
 - **`plugins/` 已入 TCB**：`TCB_IMMUTABLE_PATHS` 含目录前缀 `'plugins/'`，因此 `isTcbProtected('plugins/<id>/run.mjs') === true`，RSI 候选与 `agent.code-worktree.v1` 都不得改写插件清单或入口。注册中心自己加载插件时不走 `isTcbProtected` 的整条前缀判定，而用导出函数 `pluginEntryTcbProtected(repoRelativeEntry, pluginDirName)`：只放行「本插件自身目录内、且不占用 `src` / `scripts` 等仓库顶层保留命名空间」的入口，越界一律 `plugin_entry_tcb_protected`（详见[M4 详细设计 4.7](m4-plan.md#47-plugins-入-tcb-与注册中心的唯一跨分支耦合)）。
+- **M5 TCB 路径**：`TCB_IMMUTABLE_PATHS` 在 v14 追加 `src/orchestration/integration.ts`（唯一写 `main` 的入口）、`src/orchestration/track-preview.ts`（预览三重隔离）与 `src/postgres/dev-tracks.ts`（轨道与批次状态机 + 准入守卫）。三者一旦可被 RSI 自改，等于解除集成门禁与隔离边界。`apps/uig/` 与 `packages/sdk/` **不在**新增清单里：前者已是可变层，后者是程序接入面、不在信任边界上。
 
 
 ## 三、Windows 无控制台执行契约
@@ -111,7 +114,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 | 新增工作流 | [add-workflow](../.agents/skills/add-workflow/SKILL.md) | 新领域交付、新步骤链或新执行能力要出现在工作流发现中 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts)、[JSONL 工作流](../src/local/workflow.ts) |
 | 新增 RSI 选题 | [add-rsi-topic](../.agents/skills/add-rsi-topic/SKILL.md) | 从一条真实 Trace 登记选题、调整受控范围或评测配方 | [选题目录](../src/rsi/plan.ts)、[选题器](../src/rsi/continuous.ts)、[可信评测](../src/rsi/review.ts) |
 | 发版与回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md) | 已验收候选要打包上线，或需要核对、回滚活动发行 | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw)、[操作手册](operations.md) |
-| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/013_auto_release_policies.sql)、[任务仓储](../src/postgres/tasks.ts) |
+| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/015_feature_tracks_and_integration.sql)、[任务仓储](../src/postgres/tasks.ts) |
 
 使用约定：
 
@@ -201,7 +204,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 - **宿主机独占回执防 stdout 伪造**：断言脚本留在宿主机题库目录、严禁拷入沙箱。`evaluateTaskIsolated` 在与沙箱路径完全隔离的宿主机临时目录创建 `verdict.json`，以最小安全系统环境（`safeSystemEnv`）和 `windowsHide: true` 运行断言脚本并刻意丢弃 `stdout`/`stderr`，只采信该独占回执文件且校验 `taskId` 与布尔 `passed`。无回执、格式不符、异常退出或超时一律 fail-closed（`passed = false`）。
 - **单题一次性 Proxy 与遥测冻结**：[盲测调度](../src/rsi/bench-runner.ts)为每题签发独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束即 `close()` 冻结权威 token 与 `effectiveCost` 遥测，随后的宿主机打分阶段不再有任何模型出口；遥测缺失或非法时标记 `failClosed`，上层统计门禁一律拒收。
-- **分车道并发保护**：`createConcurrencyGate` 为 `pg` 与 `non-pg` 建立两条独立 FIFO 信号量车道，互不占用名额。`pgConcurrency` 强制为 `1`（`MAX_PG_CONCURRENCY = 1`），保护便携 PostgreSQL 的 `max_connections = 24`；`nonPgConcurrency` 建议 `2~3`（校验范围 `1..3`，受上游 LLM RPM 约束）。
+- **分车道并发保护**：`createConcurrencyGate` 为 `pg` 与 `non-pg` 建立两条独立 FIFO 信号量车道，互不占用名额。v14（M5）起 `pgConcurrency` 上限为 `MAX_PG_CONCURRENCY = 16`（便携 PG `max_connections` 默认已提到 `200`），`nonPgConcurrency` 上限为 `MAX_NON_PG_CONCURRENCY = 40`（受上游 LLM RPM 约束）。**默认值不变**：调用方不传 `concurrency` 时仍从 `1` 起步，上限放开不等于默认放开。
 - **断点续跑与中止收尾**：接入 `BenchRunStore` 时自动复用已持久化的 `completed` 题目；收到 `AbortSignal` 后停止派发新题，在途题目在 `abortGraceMs`（默认 5000ms，短于 `windows.pyw` 停机窗口）内收尾。
 
 ### 题目级聚类统计与保守 Compute-Matching 门禁
@@ -403,7 +406,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **43 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`）。
+- `package.json` 的 `test` 清单当前为 **48 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`）。
 
 ## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
 
@@ -448,7 +451,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```text
 node scripts/check-migration-safety.mjs        # 零停机迁移静态门禁（独立 CLI）
 node scripts/check-docs.mjs                    # 文档入口与库内链接
-node scripts/check-harness.mjs                 # 含 14 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
+node scripts/check-harness.mjs                 # 含 15 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
 node --test --test-isolation=none tests/worker-pool.test.ts
 node --test --test-isolation=none tests/multiprocess-worker-stress.test.ts
 node --test --test-isolation=none tests/migration-safety.test.ts
@@ -459,4 +462,43 @@ node --test --test-isolation=none tests/m4-api-sdk.test.ts
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过。
 - `domain-plugins` 在 Windows 上需要 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`，否则与沙箱相关的用例会 skip（skip 不计为通过）。
+
+## 十五、M5（v14）高并发底座、多版本并行开发与集成合流门禁
+
+本节记录 M5（v14）合流的高并发底座、多版本并行开发仓储、三重隔离预览引擎与集成合流硬门禁，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `015`。系统归属见[现行架构的 v14 章节](architecture.md#v14m5高并发底座多版本并行开发与集成合流门禁)，运维步骤见[操作手册](operations.md#m5-高并发多版本并行开发与集成合流运维)，设计与工单表见[M5 详细设计](m5-plan.md)。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| 开发版本仓储 | `dev_tracks` / `integration_batches` 两表；轨道状态机 `DEV_TRACK_TRANSITIONS` 与批次状态机 `INTEGRATION_TRANSITIONS`；fail-closed 准入守卫 `assertIntegrable`（十类拒绝码）；`beginIntegration` 库内强制准入 + 保留调用方批次 id；`markTracksIntegrated` 同事务、批次证据翻转；独占咨询锁 `(92614014, 1)` | [015_feature_tracks_and_integration.sql](../migrations/015_feature_tracks_and_integration.sql) · [dev-tracks.ts](../src/postgres/dev-tracks.ts) | [dev-tracks-preview.test.ts](../tests/dev-tracks-preview.test.ts) |
+| 隔离预览引擎 | 动态回环端口 + 独立 schema `aap_preview_*` + 独立产物目录三重隔离；`spawn` 长驻 `api + worker`（`windowsHide`），`stdin` 排水 + 绝对路径 `taskkill /T /F` 树杀；`MAX_PREVIEW_INSTANCES` 默认 4 / 上限 8；剥离编码/模型/RSI 开关与全部凭据，改写 `AAP_DATABASE_URL` | [track-preview.ts](../src/orchestration/track-preview.ts) | [dev-tracks-preview.test.ts](../tests/dev-tracks-preview.test.ts) |
+| 集成合流引擎 | `integration:main` 串行仲裁；隔离集成工作树按序 `cherry-pick`；≤2 轮受控再整合 + 强制再评审；六项全量回归硬门禁（含 `skip`/`todo` 阻断）；`git update-ref` CAS 推进；检出 `main` 时 CAS 后同步工作区；**绝不调用 `aap-release`** | [integration.ts](../src/orchestration/integration.ts) | [integration-workflow.test.ts](../tests/integration-workflow.test.ts) · [m5-concurrent-selfhosting-e2e.test.ts](../tests/m5-concurrent-selfhosting-e2e.test.ts) |
+| 高并发底座 | `resolvePoolMax`（api 32 / worker `max(32,min(100,并发+12))` / rsi 8 / migrate 2，显式 `AAP_PG_POOL_MAX` 优先，范围 1..128）、`DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 40`、领单抖动 `[400,600)`；便携 PG `AAP_PG_MAX_CONNECTIONS` 默认 200 / `AAP_PG_SHARED_BUFFERS` 默认 256MB / `AAP_WORKER_COUNT` 1..16；盲测 `MAX_PG_CONCURRENCY=16` / `MAX_NON_PG_CONCURRENCY=40` | [main.ts](../src/server/main.ts) · [windows.pyw](../scripts/windows.pyw) · [bench-types.ts](../src/rsi/bench-types.ts) | [windows-concurrency.test.ts](../tests/windows-concurrency.test.ts) · [worker-pool.test.ts](../tests/worker-pool.test.ts) |
+| HTTP/SDK | 六条端点（`GET/POST /dev-tracks`、预览启停、`GET/POST /integrations`）与六个 SDK 方法；集成执行器直接注入真实 `PgDevTracks`（零适配层）；未装配对应仓储 503 | [http.ts](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) | [m5-api-sdk.test.ts](../tests/m5-api-sdk.test.ts) |
+| UIG 面板 | 开发版本并行开发与集成合流面板，默认折叠零请求、三块独立三态 fail-closed、未知态禁用启停 | [dev-tracks-panel.tsx](../apps/uig/src/dev-tracks-panel.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
+
+### 关键红线
+
+- **轨道与批次状态机不可绕过**：轨道只有 `verified` 且 `review_ready_to_merge`、`review_p0_count = 0`、`review_digest` 齐全、`head_sha` 为 40 位才能进批次；评审结论强制绑定 `headSha`（否则 `review_stale`）；跨基线必须能证明祖先关系，否则 `base_sha_diverged`，**绝不自动 rebase**。集成批次严格按 `pending → gating → merging → regressing → ready_for_release` 推进，`ready_for_release` 必须是候选提交就绪的状态（`regressing → ready_for_release` 是引擎真实执行的最后一跳）。
+- **预览三重隔离缺一不可**：`current_schemas(false)` 必须恰好是预览 schema，**绝不碰 `public`**；端口必须 `≥1024` 且绑 `127.0.0.1`；产物目录必须在 `.local/previews/` 之下（`resolve` + `realpath` 双校验）。预览绝不与线上抢 RSI 单实例锁，也不继承任何凭据。
+- **集成是唯一写 `main` 的入口**：合流提交必须在集成工作树上跑通六项门禁，任一失败或出现任何 `skip` / `todo` 即阻断；`AAP_M5_REGRESSION_DATABASE_URL` 缺失即 fail-closed，绝不回落生产库。CAS 之后主仓检出 `main` 时用 `reset --hard` 同步，保证 `git status --porcelain` 为空；`main` 在其它工作树被检出仍 `repo_dirty` 拒收。**批次只产出 `ready_for_release`，上线永远是人工 `aap-release`**。
+- **连接预算显式告警**：`AAP_WORKER_COUNT × AAP_PG_POOL_MAX(worker) + AAP_PG_POOL_MAX(api) + 16 > AAP_PG_MAX_CONNECTIONS` 时启动日志给 `pool.budget_warning`；仍是告警而非阻断（预览是临时负载）。
+
+### 复用与验证速查
+
+```text
+node scripts/check-migration-safety.mjs        # 15 份迁移零违规
+node scripts/check-docs.mjs                    # 文档入口与库内链接
+node scripts/check-harness.mjs                 # 含 15 份迁移登记、零停机迁移静态门禁
+node --test --test-isolation=none tests/dev-tracks-preview.test.ts
+node --test --test-isolation=none tests/integration-workflow.test.ts
+node --test --test-isolation=none tests/m5-api-sdk.test.ts
+node --test --test-isolation=none tests/windows-concurrency.test.ts
+node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
+```
+
+- 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过。
+- 预览与集成用例起真实 `dist/server/main.js` 与真实门禁子进程，需先 `pnpm build`；Windows 上还需 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`（节点外的进程树与媒体工具依赖它）。
+- 集成用例还需 `AAP_M5_REGRESSION_DATABASE_URL` 指向隔离回归库，缺失即 fail-closed。
 
