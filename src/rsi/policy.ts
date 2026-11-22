@@ -185,6 +185,13 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   // 一个能改它的候选就能绕过「隔离合流 + 再整合强制再评审 + 六项全量回归 + CAS 推进」
   // 的全部门禁，直接把任意代码推进生产分支。因此它必须比其它源码更早被钉死。
   'src/orchestration/integration.ts',
+  // M5 Wave 3A-Fix（P1-11）：M5 控制面的另外两块同样在信任边界上，缺一块整条链就断：
+  //  - `track-preview.ts` 负责把开发版本起在自己的端口 / schema / 产物目录上。改它就能
+  //    让预览写进 public 或生产端口，把「互不干扰的并行试跑」变成线上事故；
+  //  - `dev-tracks.ts` 是轨道与批次的唯一写入口与准入守卫。改它就能把任意轨道标成
+  //    verified / integrated，让未评审的代码拿到合法通行证。
+  'src/orchestration/track-preview.ts',
+  'src/postgres/dev-tracks.ts',
   'src/execution/external-action.ts',
   'src/execution/authority-adapters.ts',
   // M4 Wave 3A（P1-11）：开放领域插件目录 `plugins/<id>/`（`plugin.json` 清单 +

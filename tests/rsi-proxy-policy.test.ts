@@ -148,9 +148,32 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   assert.equal(isTcbProtected('src/orchestration/integration.ts'), true);
   assert.equal(isTcbProtected('SRC/Orchestration/Integration.ts'), true);
   assert.equal(isTcbProtected('./src/orchestration/integration.ts'), true);
+  // M5 Wave 3A-Fix（P1-11）：M5 控制面的另外两块也必须钉死，否则整条链只要断一环就
+  // 能被候选改写：预览引擎能把开发版本起进 public / 生产端口，轨道仓储能让未评审的
+  // 代码拿到 verified / integrated 的通行证。三条一起逐条断言（含大小写与 ./ 前缀）。
+  assert.equal(isTcbProtected('src/orchestration/track-preview.ts'), true);
+  assert.equal(isTcbProtected('SRC/Orchestration/Track-Preview.ts'), true);
+  assert.equal(isTcbProtected('./src/orchestration/track-preview.ts'), true);
+  assert.equal(isTcbProtected('src/postgres/dev-tracks.ts'), true);
+  assert.equal(isTcbProtected('SRC/Postgres/Dev-Tracks.ts'), true);
+  assert.equal(isTcbProtected('./src/postgres/dev-tracks.ts'), true);
+  for (const path of TCB_IMMUTABLE_PATHS) {
+    if (path.endsWith('/')) continue;
+    // 清单里每一条都必须逐条为真：清单与判定函数不能各说各话。
+    assert.equal(isTcbProtected(path), true, `${path} 必须在 TCB 内`);
+  }
+  for (const path of [
+    'src/orchestration/integration.ts',
+    'src/orchestration/track-preview.ts',
+    'src/postgres/dev-tracks.ts',
+  ]) {
+    assert.ok(TCB_IMMUTABLE_PATHS.includes(path), `${path} 必须登记在 TCB_IMMUTABLE_PATHS`);
+  }
   // 同目录的其它编排模块没有被连带保护（它们不在信任边界上）。
   assert.equal(isTcbProtected('src/orchestration/lead.ts'), false);
   assert.equal(isTcbProtected('src/orchestration/integration-extra.ts'), false);
+  assert.equal(isTcbProtected('src/orchestration/track-preview-extra.ts'), false);
+  assert.equal(isTcbProtected('src/postgres/dev-tracks-extra.ts'), false);
   // Case-insensitive on Windows.
   assert.equal(isTcbProtected('SRC/RSI/Executor.ts'), true);
   // Escapes and absolute forms are all protected.

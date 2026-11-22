@@ -28,7 +28,10 @@ import {
 // 但接口定义与仓储**同源**，两侧字段或枚举一旦漂移就在这里编译失败。
 import type {
   AdvanceIntegrationBatchInput,
+  AssertIntegrableOptions,
   CreateIntegrationBatchInput,
+  DevTrackRejectCode,
+  IntegrableResult,
   IntegrationBatchRow,
 } from '../postgres/dev-tracks.ts';
 
@@ -176,6 +179,13 @@ export class IntegrationError extends Error {
   }
 }
 
+/**
+ * 准入拒绝原因码。
+ *
+ * 前半段是引擎自己的判据（`validateTracksForIntegration`），后半段 `DevTrackRejectCode`
+ * 是库内真实行准入（`PgDevTracks.assertIntegrable`）的判据：两条路径的拒绝原因都被
+ * 原样透出，调用方只需要认识一个联合类型，不需要按来源分流。
+ */
 export type IntegrationTrackRejectReason =
   | 'track_duplicate'
   | 'track_order_invalid'
@@ -185,7 +195,14 @@ export type IntegrationTrackRejectReason =
   | 'head_sha_missing'
   | 'head_sha_invalid'
   | 'head_sha_unresolvable'
-  | 'verification_failed';
+  /**
+   * 基线与候选的祖先关系无法成立：轨道基线（或候选提交）不派生自批次基线，或者
+   * 候选提交指向与此仓库无关的历史。跨基线合流必须先 rebase（Wave 2C 审计 P1-6）：
+   * 少了这条，旧基线回退会把已经修好的 bug 重新「复活」到 `main` 上。
+   */
+  | 'base_sha_diverged'
+  | 'verification_failed'
+  | DevTrackRejectCode;
 
 export interface IntegrationTrackReject {
   readonly trackKey: string;
@@ -377,8 +394,22 @@ export interface IntegrationBatchStore {
    * 没有批量版本，而且每条轨道都要带 `batchId` 证据；把它设成必填就等于要求装配侧
    * 先写一层循环适配，「结构性满足」也就不成立了。不给时结果里的
    * `tracksIntegrated` 明确为 `false`，绝不假装已经翻转过轨道状态。
+   *
+   * 第三个位置：引擎传的是**批次 UUID**（`PgDevTracks` 用它定位那条 ready 批次作为
+   * 证据）；其它实现若只需要时间戳语义，可以自行把 UUID 当不透明标识忽略。
    */
-  markTracksIntegrated?(trackKeys: readonly string[], candidateSha: string, at: string): Promise<void>;
+  markTracksIntegrated?(trackKeys: readonly string[], candidateSha: string, batchIdOrAt: string): Promise<unknown>;
+  /**
+   * 库内真实行准入（可选，但**生产必须提供**）。
+   *
+   * 引擎在准入阶段调用它，用 `dev_tracks` 里的行判定「轨迹存在 / 已 verified / 评审已
+   * 放行且零 P0」，绝不轻信调用方自报的投影。返回 `{ ok: false, rejects }` 时引擎按
+   * `track_not_integrable` fail-closed，不建工作树、不碰 `main`。
+   */
+  assertIntegrable?(
+    trackKeys: readonly string[],
+    options: AssertIntegrableOptions,
+  ): Promise<IntegrableResult>;
 }
 
 export interface IntegrationResourceOwner {
@@ -429,6 +460,8 @@ export interface RegressionCheckRequest {
   readonly worktreePath: string;
   readonly baseSha: string;
   readonly installRoot: string;
+  /** Git 绝对路径（受控脚本比对用）；缺省走 `defaultGitBinary()`。 */
+  readonly gitBinary?: string;
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
   /** 隔离回归库连接串（只有 `full-regression` 需要）。 */
@@ -615,6 +648,24 @@ export interface ValidateTracksOptions {
   readonly repoRoot?: string;
   readonly gitBinary?: string;
   readonly signal?: AbortSignal;
+  /**
+   * 批次基线。给出时逐条校验祖先关系：`baseSha` 必须是 `headSha` 的祖先（候选派生自
+   * 本批次基线）；给出 `trackBaseSha` 时还要求「轨道基线 → 批次基线」也成立。
+   * 任一关系不成立即 `base_sha_diverged`，绝不把无关历史合流进来。
+   */
+  readonly baseSha?: string;
+}
+
+/** `ancestor` 是否为 `descendant` 的祖先（`git merge-base --is-ancestor`，非零退出即否）。 */
+async function isAncestorOf(
+  repoRoot: string,
+  ancestorSha: string,
+  descendantSha: string,
+  options: GitRunOptions,
+): Promise<boolean> {
+  if (ancestorSha === descendantSha) return true;
+  return runGit(repoRoot, ['merge-base', '--is-ancestor', ancestorSha, descendantSha], options)
+    .then(() => true, () => false);
 }
 
 /**
@@ -671,6 +722,27 @@ export async function validateTracksForIntegration(
         ...(options.signal ? { signal: options.signal } : {}),
       }).catch(() => null);
       if (resolved !== head) rejects.push({ trackKey: raw, reason: 'head_sha_unresolvable' });
+    }
+    if (options.repoRoot && options.baseSha !== undefined) {
+      // 祖先关系校验（P1-6）：候选必须派生自本批次基线。缺这一条时，一条基于**更早**
+      // 基线的轨道会把「已经被修好的 bug」以旧代码的形式重新带回 main（回退复活）。
+      const gitOptions: GitRunOptions = {
+        ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
+        ...(options.signal ? { signal: options.signal } : {}),
+      };
+      const base = options.baseSha;
+      const candidate = String(head);
+      if (!await isAncestorOf(options.repoRoot, base, candidate, gitOptions)) {
+        rejects.push({ trackKey: raw, reason: 'base_sha_diverged' });
+        continue;
+      }
+      const trackBase = typeof track.baseSha === 'string' ? track.baseSha.trim() : '';
+      // 轨道基线若声明了，就必须是批次基线的祖先（批次基线包含它）；否则说明这条轨道
+      // 从一条**尚未进入本批次历史**的分叉上长出来，合流后的树无法证明等于预期。
+      if (SHA40_PATTERN.test(trackBase) && trackBase !== base
+        && !await isAncestorOf(options.repoRoot, trackBase, base, gitOptions)) {
+        rejects.push({ trackKey: raw, reason: 'base_sha_diverged' });
+      }
     }
   }
   return rejects;
@@ -913,26 +985,95 @@ function requireRegressionDatabaseUrl(explicit: string | undefined): string {
 }
 
 export interface ParsedRegressionTap {
+  /** 汇总块里的 `# tests`（候选断言总数）。 */
+  readonly tests: number;
   readonly passed: number;
   readonly failed: number;
   readonly skipped: number;
   readonly cancelled: number;
+  readonly todo: number;
 }
 
-/** 解析 Node test runner 的 TAP 汇总。缺汇总行即视为无法证明通过（fail-closed）。 */
-export function parseRegressionTap(stdout: string): ParsedRegressionTap | null {
-  const found: Record<string, number> = {};
-  for (const match of stdout.matchAll(/^# (pass|fail|skipped|cancelled) (\d+)$/gm)) {
-    const key = match[1]!;
-    if (found[key] === undefined) found[key] = Number(match[2]);
+const TAP_SUMMARY_KEYS = ['tests', 'pass', 'fail', 'skipped', 'cancelled', 'todo'] as const;
+type TapSummaryKey = typeof TAP_SUMMARY_KEYS[number];
+
+/**
+ * 读取 TAP 输出里**最后一个**完整汇总块（位于 `1..N` 计划行之后）。
+ *
+ * 为什么必须是「最后一个完整块」而不是「第一个出现的数字」：候选测试自己在 stdout
+ * 开头打印 `# pass 999` / `# fail 0` 就能把「先匹配到就用」的解析器骗成绿灯（Wave 2C
+ * 审计 P0-3）。这里先定位最后一个 `1..N` 计划行，再只在它之后的文本里统计六个汇总项，
+ * 六项缺任意一项即返回 null——没有完整汇总就是「无法证明通过」。
+ *
+ * 自洽恒等式 `passed + failed + skipped + cancelled + todo === tests` 同时校验：
+ * 伪造一份「pass 数大于 tests」或「少报 failed」的块会被恒等式直接拆穿。
+ */
+export function readLastTapSummary(stdout: string): ParsedRegressionTap | null {
+  if (typeof stdout !== 'string' || stdout === '') return null;
+  const lines = stdout.split(/\r?\n/);
+  let planIndex = -1;
+  for (let index = lines.length - 1; index >= 0; index -= 1) {
+    if (/^1\.\.\d+\s*$/.test(lines[index]!.trim())) {
+      planIndex = index;
+      break;
+    }
   }
-  if (found.pass === undefined || found.fail === undefined || found.skipped === undefined) return null;
-  return {
-    passed: found.pass,
-    failed: found.fail,
-    skipped: found.skipped,
-    cancelled: found.cancelled ?? 0,
+  // 汇总块必须在计划行之后：没有计划行的输出不是 TAP 的完整报告。
+  if (planIndex < 0) return null;
+  const found = new Map<TapSummaryKey, number>();
+  for (const line of lines.slice(planIndex + 1)) {
+    const match = /^#\s*(tests|pass|fail|skipped|cancelled|todo)\s+(\d+)\s*$/.exec(line.trim());
+    if (!match) continue;
+    const key = match[1] as TapSummaryKey;
+    // 同一键出现多次时以**最后一次**为准（汇总块里的键唯一；重复出现说明更靠后的
+    // 那段才是最终结论）。
+    found.set(key, Number(match[2]));
+  }
+  for (const key of TAP_SUMMARY_KEYS) {
+    if (found.get(key) === undefined) return null;
+  }
+  const summary: ParsedRegressionTap = {
+    tests: found.get('tests')!,
+    passed: found.get('pass')!,
+    failed: found.get('fail')!,
+    skipped: found.get('skipped')!,
+    cancelled: found.get('cancelled')!,
+    todo: found.get('todo')!,
   };
+  const total = summary.passed + summary.failed + summary.skipped + summary.cancelled + summary.todo;
+  // 自洽恒等式：候选无法通过「只把 fail 写成 0」就蒙混过关。
+  if (total !== summary.tests) return null;
+  return summary;
+}
+
+/** 逐条说明一份 TAP 汇总为什么不能当作「0 fail 0 skip」的证据；全部满足时返回 null。 */
+function tapSummaryReject(summary: ParsedRegressionTap, expectedMinTests: number | undefined): string | null {
+  if (summary.tests <= 0) return 'TAP 汇总的 tests 为 0，无法证明任何用例真的跑过';
+  if (summary.failed > 0) return `TAP 汇总显示 ${summary.failed} 个失败用例`;
+  if (summary.skipped > 0) return `TAP 汇总显示 ${summary.skipped} 个跳过用例（skip 视为未验证）`;
+  if (summary.cancelled > 0) return `TAP 汇总显示 ${summary.cancelled} 个被取消的用例`;
+  // `todo` 用例同样不执行：把全部用例改成 `test.todo()` 就能凑出「0 fail 0 skip」。
+  // 判据与 skip 一致——未执行即未验证（否则这条就是 P0-3 想堵的伪造绿灯的另一种写法）。
+  if (summary.todo > 0) return `TAP 汇总显示 ${summary.todo} 个 todo 用例（未执行即未验证）`;
+  if (expectedMinTests !== undefined && summary.tests < expectedMinTests) {
+    return `TAP 汇总只有 ${summary.tests} 个用例，少于测试文件数 ${expectedMinTests}（疑似未真正执行）`;
+  }
+  return null;
+}
+
+/**
+ * 解析 Node test runner 的 TAP 汇总，并强校验「0 fail 0 skip」。
+ *
+ * 返回 null 表示**无法证明通过**（缺计划行、缺汇总项、恒等式不自洽、存在 fail/skip/
+ * cancelled、或用例数少于 `expectedMinTests`），调用方必须按失败处理，绝不降级为绿灯。
+ */
+export function parseRegressionTap(
+  stdout: string,
+  options: { readonly expectedMinTests?: number } = {},
+): ParsedRegressionTap | null {
+  const summary = readLastTapSummary(stdout);
+  if (summary === null) return null;
+  return tapSummaryReject(summary, options.expectedMinTests) === null ? summary : null;
 }
 
 interface CommandOutcome {
@@ -964,14 +1105,14 @@ async function runCheckedCommand(options: {
       `门禁命令必须是绝对程序路径（${truncate(options.program, 200)}）。`,
     );
   }
-  const env = options.env ?? toolingEnvironment();
+  const env = options.env ?? gateEnvironment();
   const started = process.hrtime.bigint();
   const elapsed = (): number => Number((process.hrtime.bigint() - started) / 1_000_000n);
   let program = options.program;
   let args = [...options.args];
   let deadline = options.timeoutMs;
   if (process.platform === 'win32') {
-    const hidden = requireHiddenLauncher();
+    const hidden = requireHiddenLauncher(env);
     program = hidden.pythonw;
     args = [hidden.launcher, 'exec-argv', String(Math.ceil(options.timeoutMs / 1000)), options.cwd,
       options.program, ...options.args];
@@ -1006,7 +1147,78 @@ async function runCheckedCommand(options: {
   }
 }
 
-/** 生产默认门禁执行器：真实命令，全部固定 argv 与绝对程序路径。 */
+/**
+ * 候选工作树里的受控脚本必须与基线提交里的 blob **逐字节一致**（按 Git blob 哈希比较）。
+ *
+ * 这是「候选不得改写验收判据」的最后一道：执行体取冻结安装根，但如果候选可以把工作树
+ * 里的同名脚本换成别的内容而不被发现，当前门禁与后续门禁的判据就不再同源。基线里没有
+ * 这份脚本时 fail-closed——无法证明未被改写，就不允许据此验收。
+ */
+async function assertCandidateScriptsTrusted(input: {
+  readonly repoRoot: string;
+  readonly worktreePath: string;
+  readonly baseSha: string;
+  readonly git: GitRunOptions;
+  readonly relativePath: string;
+}): Promise<void> {
+  const blob = await runGit(
+    input.repoRoot,
+    ['rev-parse', '--verify', '--quiet', `${input.baseSha}:${input.relativePath}`],
+    input.git,
+  ).catch(() => '');
+  if (!SHA40_PATTERN.test(blob)) {
+    throw new IntegrationError(
+      'regression_incomplete',
+      `基线提交 ${input.baseSha} 缺少受控脚本 ${input.relativePath}，无法证明验收判据未被改写，拒绝执行门禁。`,
+    );
+  }
+  const candidate = await runGit(
+    input.repoRoot,
+    ['hash-object', '--no-filters', '--', join(input.worktreePath, ...input.relativePath.split('/'))],
+    input.git,
+  ).catch(() => '');
+  if (candidate !== blob) {
+    throw new IntegrationError(
+      'regression_incomplete',
+      `隔离工作树里的受控脚本 ${input.relativePath} 与基线提交不一致（候选试图改写验收判据），拒绝执行门禁。`,
+    );
+  }
+}
+
+/**
+ * 非密钥的本机工具可执行文件路径，必须**白名单透传**给门禁子进程。
+ *
+ * `toolingEnvironment` 会剔除全部 `AAP_*`（它们是平台密钥与配置，不能进信任边界内的
+ * 子进程）。但这三个是纯本机可执行文件路径，不是密钥，而门禁子进程又确实依赖它们：
+ *  - `AAP_RSI_PYTHONW`：Windows 上隐藏启动器 `scripts/windows.pyw` 的解释器，缺了它
+ *    门禁在 Windows 上直接起不来；
+ *  - `AAP_RSI_GIT` / `AAP_CODE_GIT`：Git 绝对路径（`defaultGitBinary` 的显式来源）；
+ *  - `AAP_CHROME`：浏览器用例的浏览器绝对路径，缺了会让 18 条用例 skip——而
+ *    「skip 视为未验证」会把整轮全量回归判失败（Wave 2C 审计 P1-12）。
+ *
+ * 只白名单这四个名字（`AAP_CODE_GIT` 是 `AAP_RSI_GIT` 的同义 Git 路径），绝不放开
+ * `AAP_` 前缀——`AAP_DATABASE_URL` 之类的真实密钥仍然一个字节都进不去。
+ */
+export const TOOLING_PATH_ENV_KEYS = ['AAP_RSI_PYTHONW', 'AAP_RSI_GIT', 'AAP_CODE_GIT', 'AAP_CHROME'] as const;
+
+/** 系统环境 + 白名单工具路径；门禁子进程与 Git 子进程共用这一份。 */
+export function gateEnvironment(base: Readonly<Record<string, string | undefined>> = process.env): Record<string, string> {
+  const env = toolingEnvironment(base);
+  for (const key of TOOLING_PATH_ENV_KEYS) {
+    const value = base[key];
+    if (typeof value === 'string' && value.trim() !== '') env[key] = value;
+  }
+  return env;
+}
+
+/**
+ * 生产默认门禁执行器：真实命令，全部固定 argv 与绝对程序路径。
+ *
+ * `migration-check` 执行的是**冻结安装根**里的 `scripts/check-migration-safety.mjs`
+ * 加 `--root <集成工作树>`，绝不执行候选工作树里的同名脚本副本：候选若能替换那份
+ * 脚本，就等于自己给自己签发「迁移安全」的结论（Wave 2C 审计 P1-5）。跑之前还要用
+ * `assertCandidateScriptsTrusted` 按基线 blob 核对候选里的副本没有被改写。
+ */
 export function defaultRegressionExecutor(): RegressionCheckExecutor {
   return async request => {
     const { signal, worktreePath, installRoot, name } = request;
@@ -1015,6 +1227,7 @@ export function defaultRegressionExecutor(): RegressionCheckExecutor {
     // 目录，但混用会让 Git 与 tsc 的路径前缀对不上。
     const regressionWorkdir = request.worktreePath;
     const timeoutMs = request.timeoutMs;
+    const env = gateEnvironment();
     if (name === 'full-regression') {
       const databaseUrl = requireRegressionDatabaseUrl(request.regressionDatabaseUrl);
       const files = await readRegressionTestFiles(worktreePath);
@@ -1026,19 +1239,23 @@ export function defaultRegressionExecutor(): RegressionCheckExecutor {
         cwd: regressionWorkdir,
         timeoutMs,
         maxBytes: MAX_REGRESSION_OUTPUT_BYTES,
-        env: { ...toolingEnvironment(), AAP_TEST_DATABASE_URL: databaseUrl },
+        env: { ...env, AAP_TEST_DATABASE_URL: databaseUrl },
         signal,
       });
-      const tap = parseRegressionTap(outcome.stdout);
-      if (tap === null) {
-        // 没有汇总行就无法证明「0 fail 0 skip」；即使退出码是 0 也判失败。
+      const tap = readLastTapSummary(outcome.stdout);
+      const reject = tap === null
+        ? '全量回归没有产出可解析的 TAP 汇总'
+        : tapSummaryReject(tap, files.length);
+      if (tap === null || reject !== null) {
+        // 没有汇总行 / 汇总不自洽 / 出现 fail、skip、cancel 就无法证明「0 fail 0 skip」；
+        // 即使退出码是 0 也判失败。
         return {
           command,
           exitCode: outcome.exitCode === 0 ? 1 : outcome.exitCode,
           durationMs: outcome.durationMs,
-          failed: 1,
-          skipped: 0,
-          detail: `全量回归没有产出可解析的 TAP 汇总（exitCode ${outcome.exitCode}）：`
+          failed: tap === null ? 1 : Math.max(1, tap.failed + tap.cancelled),
+          skipped: tap === null ? 0 : tap.skipped,
+          detail: `${reject ?? 'TAP 汇总不可用'}（exitCode ${outcome.exitCode}）：`
             + truncate(outcome.stderr || outcome.stdout, 1200),
         };
       }
@@ -1052,27 +1269,54 @@ export function defaultRegressionExecutor(): RegressionCheckExecutor {
     }
 
     if (name === 'migration-check') {
-      const script = join(worktreePath, 'scripts', 'check-migration-safety.mjs');
+      // 受控脚本取冻结安装根，判据对象取集成工作树：候选改不到执行体，只能改被检内容。
+      const script = join(installRoot, 'scripts', 'check-migration-safety.mjs');
       if (!await pathExists(script)) {
         return {
-          command: `node ${script}`,
+          command: `node ${script} --root ${regressionWorkdir}`,
           exitCode: 1,
           durationMs: 0,
           failed: 1,
           skipped: 0,
-          detail: '集成工作树缺少 scripts/check-migration-safety.mjs，无法核对迁移安全。',
+          detail: `冻结安装根缺少 ${truncate(script, 300)}，无法核对迁移安全。`,
         };
       }
+      // 候选工作树里的同名脚本必须先按基线 blob 核对：与受控版本不一致即 fail-closed，
+      // 不执行任何一步（迁移门禁的判据本身不能被候选改写）。核对失败按**该门禁失败**
+      // 回执（而不是冒充整轮配置错误）：它证明不了判据完整，就不能算通过。
+      try {
+        await assertCandidateScriptsTrusted({
+          repoRoot: request.repoRoot,
+          worktreePath,
+          baseSha: request.baseSha,
+          relativePath: 'scripts/check-migration-safety.mjs',
+          git: {
+            ...(request.gitBinary ? { gitBinary: request.gitBinary } : {}),
+            ...(signal ? { signal } : {}),
+          },
+        });
+      } catch (error) {
+        return {
+          command: `node scripts/check-migration-safety.mjs --root ${regressionWorkdir}`,
+          exitCode: 1,
+          durationMs: 0,
+          failed: 1,
+          skipped: 0,
+          detail: truncate(errorMessage(error), 1200),
+        };
+      }
+      const command = `node ${script} --root ${regressionWorkdir}`;
       const outcome = await runCheckedCommand({
         program: process.execPath,
-        args: [script],
+        args: [script, '--root', regressionWorkdir],
         cwd: request.worktreePath,
         timeoutMs,
         maxBytes: MAX_GIT_OUTPUT_BYTES,
+        env,
         signal,
       });
       return {
-        command: `node ${script}`,
+        command,
         exitCode: outcome.exitCode,
         durationMs: outcome.durationMs,
         failed: outcome.exitCode === 0 ? 0 : 1,
@@ -1104,6 +1348,7 @@ export function defaultRegressionExecutor(): RegressionCheckExecutor {
         cwd: request.worktreePath,
         timeoutMs,
         maxBytes: MAX_GIT_OUTPUT_BYTES,
+        env,
         signal,
       });
       durationMs += outcome.durationMs;
@@ -1157,6 +1402,7 @@ export async function runPreReleaseRegressionGate(
         worktreePath,
         baseSha,
         installRoot,
+        ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
         timeoutMs: gate === 'full-regression' ? totalTimeout : Math.min(totalTimeout, DEFAULT_GATE_TIMEOUT_MS),
         signal,
         ...(options.regressionDatabaseUrl !== undefined
@@ -1653,6 +1899,63 @@ async function currentMainSha(repoRoot: string, git: GitRunOptions): Promise<str
   return resolveCommit(repoRoot, `refs/heads/${INTEGRATION_TARGET_BRANCH}`, git).catch(() => null);
 }
 
+/** 当前 HEAD 指向的符号引用（`git symbolic-ref -q HEAD`）；detached HEAD 时返回 null。 */
+async function headRefOf(repoRoot: string, git: GitRunOptions): Promise<string | null> {
+  return runGit(repoRoot, ['symbolic-ref', '-q', 'HEAD'], git).catch(() => null);
+}
+
+/**
+ * 原子推进 `main` 并让主仓的自己检出保持**完全一致**（Wave 2C 审计 P0-2）。
+ *
+ * 顺序与理由：
+ *  1. 主仓若正检出 `main`：先再确认一次工作区干净——两秒前干净不代表现在干净，
+ *     而 `reset --hard` 会丢掉任何此刻出现的未提交改动。
+ *  2. `git update-ref refs/heads/main <新> <旧>`：CAS 推进，旧值不匹配即被 Git 拒绝。
+ *  3. 主仓检出的是 `main` 时同步索引与工作区（`reset --hard`），使
+ *     `git status --porcelain` 为空、`HEAD === main === 新提交`。不这样做的话 ref
+ *     推进后那份检出会「落后一格」，整棵树显示为未暂存的删除——后续任何批次都会被
+ *     `repo_dirty` 拒收，运维只能手工 `git reset --hard` 恢复。
+ *
+ * detached 或检出了别的分支时什么都不用同步：`update-ref` 只动 ref，不碰任何工作区。
+ */
+async function advanceMainRef(input: {
+  readonly root: string;
+  readonly integratedSha: string;
+  readonly baseSha: string;
+  readonly rootOnMain: boolean;
+  readonly git: GitRunOptions;
+}): Promise<void> {
+  if (input.rootOnMain && !await isWorkTreeClean(input.root, input.git)) {
+    throw new IntegrationError(
+      'repo_dirty',
+      'main 正被主仓检出，且工作区在推进前出现未提交改动；拒绝 reset --hard 覆盖这些改动。',
+    );
+  }
+  await runGit(
+    input.root,
+    ['update-ref', `refs/heads/${INTEGRATION_TARGET_BRANCH}`, input.integratedSha, input.baseSha],
+    input.git,
+  );
+  if (!input.rootOnMain) return;
+  await runGit(input.root, ['reset', '--hard', input.integratedSha], input.git);
+  // 同步后必须真的对齐：HEAD、main、候选提交三者一致且工作区干净，否则这一步失败
+  // 就意味着主仓停在自相矛盾的状态，必须让调用方看到。
+  const head = await resolveCommit(input.root, 'HEAD', input.git).catch(() => null);
+  const main = await currentMainSha(input.root, input.git);
+  if (head !== input.integratedSha || main !== input.integratedSha) {
+    throw new IntegrationError(
+      'main_moved',
+      `推进后主仓未对齐：HEAD ${head ?? '未知'}，main ${main ?? '未知'}，期望均为 ${input.integratedSha}。`,
+    );
+  }
+  if (!await isWorkTreeClean(input.root, input.git)) {
+    throw new IntegrationError(
+      'repo_dirty',
+      `推进后主仓工作区仍不干净（期望 ${input.integratedSha} 的干净检出）。`,
+    );
+  }
+}
+
 /** 主仓里是否已有其它工作树 checkout 了 main（有的话 CAS 推进后主仓会被动不一致）。 */
 async function mainCheckedOutElsewhere(
   repoRoot: string,
@@ -1758,17 +2061,60 @@ export async function runIntegrationBatch(
           timeoutMs: gitTimeoutMs,
         };
         const installRoot = resolve(options.installRoot ?? root);
+        // --- 1. 库内真实行准入（绝不轻信调用方自报的投影）---------------------------
+        // `PgDevTracks.assertIntegrable` 直接读 `dev_tracks`：轨道必须存在、已 verified、
+        // 评审已放行且零 P0、评审摘要齐全、headSha 是 40 位、基线祖先关系成立。引擎在
+        // 建批次行**之前**过这一道，因此「自报 verified 的假轨道」连批次都开不出来。
+        if (store.assertIntegrable) {
+          const admission = await store.assertIntegrable(trackKeys, {
+            baseSha: batch.baseSha,
+            isAncestor: (ancestorSha, descendantSha) => isAncestorOf(root, ancestorSha, descendantSha, git),
+          });
+          if (!admission.ok) {
+            throw new IntegrationGateError(admission.rejects.map(item => ({
+              trackKey: item.trackKey,
+              reason: item.code,
+            })));
+          }
+        }
         // 本引擎在**建行之前**就用 `batch.batchId` 派生了临时分支名、工作树目录与资源锁
         // owner；仓储必须用同一个 id 建行。`PgDevTracks.beginIntegration` 接受可选 `id`
         // （缺省才自己 `randomUUID()`），因此这里把它显式传下去：否则批次行会拿到另一个
         // 主键，后面所有 `advanceIntegration(batch.batchId, …)` 都会 `not_found`。
-        const batchRow = await store.beginIntegration({
-          id: batch.batchId,
-          batchKey: batch.batchKey,
-          baseSha: batch.baseSha,
-          trackKeys,
-          attempt,
-        });
+        // 建行自身也会再核对一次准入（默认强制，`skipAdmissionCheck` 只给单测用），
+        // 因此「批次行存在」本身就意味着「参与轨道在库里真的可集成」。
+        let batchRow: IntegrationBatchSnapshot;
+        try {
+          batchRow = await store.beginIntegration({
+            id: batch.batchId,
+            batchKey: batch.batchKey,
+            baseSha: batch.baseSha,
+            trackKeys,
+            attempt,
+            // 与应用层准入同一套祖先判据：轨道基线是批次基线的祖先即可，绝不因为
+            // 「基线不逐字相等」就把可安全合流的轨道拒在门外。
+            isAncestor: (ancestorSha, descendantSha) => isAncestorOf(root, ancestorSha, descendantSha, git),
+          });
+        } catch (error) {
+          // 仓储侧准入拒绝（`PgDevTracks` 的 `track_not_integrable`）翻译成同一类门禁
+          // 失败：调用方只需要认识 `IntegrationGateError`，不必区分错误来自哪一侧。
+          if ((error as { reason?: unknown } | null)?.reason === 'track_not_integrable') {
+            const details = (error as { details?: { rejects?: readonly unknown[] } }).details;
+            const rejects = Array.isArray(details?.rejects)
+              ? details.rejects.flatMap(item => {
+                const entry = item as { trackKey?: unknown; code?: unknown };
+                return typeof entry.code === 'string'
+                  ? [{ trackKey: typeof entry.trackKey === 'string' ? entry.trackKey : '', reason: entry.code as IntegrationTrackRejectReason }]
+                  : [];
+              })
+              : [];
+            throw new IntegrationGateError(
+              rejects.length > 0 ? rejects : [{ trackKey: '', reason: 'track_not_verified' }],
+              `批次仓储拒绝了准入：${truncate(errorMessage(error))}`,
+            );
+          }
+          throw error;
+        }
         if (batchRow.id !== batch.batchId) {
           throw new IntegrationError(
             'batch_invalid',
@@ -1785,6 +2131,27 @@ export async function runIntegrationBatch(
         // 等于 3：每次再整合推进一格，两轮用尽即 3，绝不超过数据库约束。
         let roundsDone = 0;
         const currentAttempt = (): number => attempt + roundsDone;
+
+        /**
+         * 关键状态推进：**不吞错**。任一写失败都直接阻断整批，绝不继续推进 `main`
+         * （Wave 2C 审计 P0-1 / P1-9）。失败被翻译成稳定的 `batch_invalid`，原始原因
+         * 进 `cause`，调用方与运维都不需要猜。
+         */
+        const advanceCritical = async (
+          status: 'gating' | 'merging' | 'regressing',
+          patch: Omit<IntegrationBatchPatch, 'status'> = {},
+        ): Promise<IntegrationBatchSnapshot> => {
+          try {
+            return await store.advanceIntegration(batch.batchId, { ...patch, status });
+          } catch (error) {
+            throw new IntegrationError(
+              'batch_invalid',
+              `批次状态无法推进到 ${status}：${truncate(errorMessage(error))}`
+              + '——批次已在 CAS 之前中止，main 未被改动。',
+              { cause: error },
+            );
+          }
+        };
 
         const recordFailure = async (reason: IntegrationErrorReason, message: string): Promise<void> => {
           await store.advanceIntegration(batch.batchId, {
@@ -1805,9 +2172,13 @@ export async function runIntegrationBatch(
         };
 
         try {
+          // `pending → gating`：批次建立后的第一条转移，先于任何只读校验。
+          await advanceCritical('gating');
+
           // --- 2. 前置准入硬校验（绝不建工作树、绝不碰 main）-------------------------
           const rejects = await validateTracksForIntegration(batchTracksOf(batch), {
             repoRoot: root,
+            baseSha: batch.baseSha,
             ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
             signal,
           });
@@ -1828,6 +2199,9 @@ export async function runIntegrationBatch(
               + '推进 ref 会让那个工作树与索引不一致；请先切换到别的分支。',
             );
           }
+          // 主仓自己检出 main 是允许的（最常见的部署形态）：CAS 之后必须把它的索引与
+          // 工作区一起同步，否则 `git status --porcelain` 会显示整棵树都被删除。
+          const rootOnMain = await headRefOf(root, git) === `refs/heads/${INTEGRATION_TARGET_BRANCH}`;
           // 批次 base_sha 必须正好是当前 main：不等即基线漂移，要求人工重开批次。
           const mainSha = await currentMainSha(root, git);
           if (mainSha === null) {
@@ -1844,7 +2218,7 @@ export async function runIntegrationBatch(
           }
 
           // --- 3. 隔离集成工作树（main 的 ref 全程不被 checkout，也不被写入）---------
-          await store.advanceIntegration(batch.batchId, { status: 'merging' }).catch(() => undefined);
+          await advanceCritical('merging');
           const worktreePath = join(worktreeRoot, integrationDirName(batch.batchId));
           const branch = integrationBranchName(batch.batchId);
           signal.throwIfAborted();
@@ -1912,8 +2286,9 @@ export async function runIntegrationBatch(
             }
 
             // 跨特性集成一致性校验（可选）：作业对象是「合流后的整体」。
+            // 只有注入了校验器才推进 `regressing`：没有校验就不该在状态里假装回归过。
             if (pending === null && options.integrationCheck) {
-              await store.advanceIntegration(batch.batchId, { status: 'regressing' }).catch(() => undefined);
+              await advanceCritical('regressing');
               try {
                 await options.integrationCheck({
                   worktreePath: created.path,
@@ -1985,16 +2360,15 @@ export async function runIntegrationBatch(
             }
             reintegration.push(outcome.record);
             heads = outcome.nextHeads;
-            await store.advanceIntegration(batch.batchId, {
-              status: 'merging',
+            await advanceCritical('merging', {
               attempt: attempt + round,
               mergeOrder: [...heads],
-            }).catch(() => undefined);
+            });
             pending = null;
           }
 
           // --- 5. 上线前全量回归（在集成提交上，不在 main、不在任何人工作站）---------
-          await store.advanceIntegration(batch.batchId, { status: 'regressing' }).catch(() => undefined);
+          await advanceCritical('regressing');
           assertLeaseHeld(lease);
           const summary = await runPreReleaseRegressionGate({
             repoRoot: root,
@@ -2038,13 +2412,12 @@ export async function runIntegrationBatch(
             throw drift;
           }
           try {
-            await runGit(
-              root,
-              ['update-ref', `refs/heads/${INTEGRATION_TARGET_BRANCH}`, integratedSha, batch.baseSha],
-              git,
-            );
+            await advanceMainRef({ root, integratedSha, baseSha: batch.baseSha, rootOnMain, git });
           } catch (error) {
             const actual = await currentMainSha(root, git);
+            // 只有「main 真的已经在别处」才算 CAS 拒收；别的失败（例如同步检出失败）
+            // 原样上报，绝不把它们伪装成基线漂移。
+            if (actual === batch.baseSha) throw error;
             const drift = new IntegrationBaseDriftError(
               batch.baseSha,
               actual,
@@ -2065,7 +2438,9 @@ export async function runIntegrationBatch(
           }
 
           const readyAt = now();
-          await store.advanceIntegration(batch.batchId, {
+          // CAS 之后 `ready_for_release` 写失败：重试一次；仍失败就抛出明确的
+          // `batch_invalid`，绝不静默吞错（那样 main 已经动了，批次却停在 regressing）。
+          const readyPatch: IntegrationBatchPatch = {
             status: 'ready_for_release',
             candidateSha: integratedSha,
             mergeOrder,
@@ -2074,9 +2449,43 @@ export async function runIntegrationBatch(
             regressions: gates,
             error: null,
             readyAt,
-          });
+          };
+          let readyError: unknown = null;
+          for (let attemptIndex = 1; attemptIndex <= 2; attemptIndex += 1) {
+            try {
+              await store.advanceIntegration(batch.batchId, readyPatch);
+              readyError = null;
+              break;
+            } catch (error) {
+              readyError = error;
+              if (attemptIndex === 1) {
+                process.emitWarning(
+                  `批次 ${batch.batchId} 的 ready_for_release 写入失败，重试一次：${truncate(errorMessage(error), 600)}`,
+                );
+              }
+            }
+          }
+          if (readyError !== null) {
+            throw new IntegrationError(
+              'batch_invalid',
+              `main 已推进到 ${integratedSha}，但批次 ${batch.batchId} 无法写入 ready_for_release：`
+              + `${truncate(errorMessage(readyError))}——必须人工把批次与轨道状态对齐。`,
+              { cause: readyError },
+            );
+          }
           if (store.markTracksIntegrated) {
-            await store.markTracksIntegrated(trackKeys, integratedSha, readyAt);
+            // 轨道翻转失败同样不能静默：main 已经动了，一条没翻的轨道会被后续批次重复
+            // 纳入，形成「同一提交被合流两次」。
+            try {
+              await store.markTracksIntegrated(trackKeys, integratedSha, batch.batchId);
+            } catch (error) {
+              throw new IntegrationError(
+                'batch_invalid',
+                `main 已推进到 ${integratedSha}，但参与轨道无法标记为 integrated：`
+                + `${truncate(errorMessage(error))}——必须人工把轨道状态与批次对齐。`,
+                { cause: error },
+              );
+            }
           }
 
           // 到此为止：本模块绝不调用 aap-release 的 pack / activate。上线永远是人工动作。

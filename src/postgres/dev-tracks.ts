@@ -62,14 +62,23 @@ export const DEV_TRACK_TRANSITIONS: Readonly<Record<DevTrackStatus, readonly Dev
     abandoned: Object.freeze([] as const),
   });
 
-/** `advanceIntegration` 的合法转移表。`failed` 只能转 `aborted`，`released` / `aborted` 是终态。 */
+/**
+ * `advanceIntegration` 的合法转移表。`failed` 只能转 `aborted`，`released` / `aborted` 是终态。
+ *
+ * `regressing → ready_for_release` 是**引擎真实执行的最后一步**：上线前全量回归在
+ * `regressing` 阶段跑完、CAS 已把 `main` 推进到候选提交之后，批次才落
+ * `ready_for_release`。缺了这条转移，引擎要么被状态机拒绝（整批失败但 main 已经动过），
+ * 要么只能绕开状态机写库（第二真相）。Wave 2C 审计 P0-1 就是这条缺口。
+ */
 export const INTEGRATION_TRANSITIONS:
 Readonly<Record<IntegrationBatchStatus, readonly IntegrationBatchStatus[]>> = Object.freeze({
   pending: Object.freeze(['gating', 'failed', 'aborted'] as const),
   // 同一状态下重复推进是合法的：门禁阶段按项回写，不改变状态。
   gating: Object.freeze(['gating', 'merging', 'failed', 'aborted'] as const),
   merging: Object.freeze(['merging', 'gating', 'regressing', 'ready_for_release', 'failed', 'aborted'] as const),
-  regressing: Object.freeze(['regressing', 'gating', 'merging', 'failed', 'aborted'] as const),
+  regressing: Object.freeze(
+    ['regressing', 'gating', 'merging', 'ready_for_release', 'failed', 'aborted'] as const,
+  ),
   ready_for_release: Object.freeze(['released', 'failed', 'aborted'] as const),
   released: Object.freeze([] as const),
   failed: Object.freeze(['aborted'] as const),
@@ -100,7 +109,9 @@ export type DevTrackErrorReason =
   | 'batch_key_conflict'
   | 'integration_failure_not_recorded'
   | 'integration_not_ready'
-  | 'attempt_exhausted';
+  | 'attempt_exhausted'
+  /** 建批次时参与轨道不满足准入（缺失 / 未 verified / 评审不干净）。 */
+  | 'track_not_integrable';
 
 export class DevTrackError extends Error {
   readonly reason: DevTrackErrorReason;
@@ -291,6 +302,20 @@ export interface CreateIntegrationBatchInput {
   readonly trackKeys: readonly string[];
   readonly attempt?: number;
   readonly idempotencyKey?: string | null;
+  /**
+   * 跳过准入校验（默认**不跳过**）。
+   *
+   * 只允许直接构造纯状态机行（没有任何 `dev_tracks` 行）的单测置 `true`；生产入口
+   * 一律不传。准入判据本身在 `assertIntegrable` 里实现，这里是同一套判据在建行时强制
+   * 执行——「轨道必须存在、都已 verified、评审已放行且零 P0」，任何一条不满足就拒绝
+   * 建行，绝不先建行后补查（那会让一个注定失败的批次占住 `batch_key`）。
+   */
+  readonly skipAdmissionCheck?: boolean;
+  /**
+   * 祖先判定回调（git 侧提供，引擎注入）。准入要求轨道基线是批次基线的祖先；
+   * 不给回调时只有「基线完全相等」的轨道能通过——无法证明的祖先关系一律按分叉处理。
+   */
+  readonly isAncestor?: (ancestorSha: string, descendantSha: string) => boolean | Promise<boolean>;
 }
 
 export interface ListIntegrationBatchesFilter {
@@ -699,6 +724,21 @@ export class PgDevTracks {
     if (typeof id !== 'string' || !UUID.test(id)) {
       throw new DevTrackError('invalid_input', 'id 必须是 UUID。');
     }
+    return this.transaction(db => this.advanceWithin(db, id, input));
+  }
+
+  /**
+   * `advance` 的事务内实现：调用方必须已经持有本模块的写事务（咨询锁）。
+   *
+   * 抽出来是为了让 `markTracksIntegrated` 在**同一个事务**里批量翻转多条轨道：
+   * 「批次已就绪」与「参与轨道都 integrated」要么一起成立，要么一条都不成立。
+   * 所有转移判据仍只写在这里，不存在第二条改状态路径。
+   */
+  private async advanceWithin(
+    db: PoolClient,
+    id: string,
+    input: AdvanceDevTrackInput,
+  ): Promise<DevTrackRow> {
     const next = requireStatus(input?.status, DEV_TRACK_STATUSES, 'status');
     const headSha = input?.headSha === undefined ? null : requireSha40(input.headSha, 'headSha');
     const verification = input?.verification === undefined
@@ -712,159 +752,238 @@ export class PgDevTracks {
       ? null
       : requiredUuid(input.batchId, 'batchId');
 
-    return this.transaction(async db => {
-      const { rows: [current] } = await db.query<TrackDbRow>(
-        'SELECT * FROM dev_tracks WHERE id=$1 FOR UPDATE', [id]);
-      if (!current) throw new DevTrackError('not_found', `轨道 ${id} 不存在。`, { id });
+    const { rows: [current] } = await db.query<TrackDbRow>(
+      'SELECT * FROM dev_tracks WHERE id=$1 FOR UPDATE', [id]);
+    if (!current) throw new DevTrackError('not_found', `轨道 ${id} 不存在。`, { id });
 
-      const from = current.status;
-      if (from === next) {
-        throw new DevTrackError('invalid_transition', `轨道已处于 ${from}，不能重复推进到同一状态。`, { from, to: next });
-      }
-      const allowed = DEV_TRACK_TRANSITIONS[from];
-      if (!allowed.includes(next)) {
+    const from = current.status;
+    if (from === next) {
+      throw new DevTrackError('invalid_transition', `轨道已处于 ${from}，不能重复推进到同一状态。`, { from, to: next });
+    }
+    const allowed = DEV_TRACK_TRANSITIONS[from];
+    if (!allowed.includes(next)) {
+      throw new DevTrackError(
+        'invalid_transition',
+        `不允许的状态转移 ${from} → ${next}；${allowed.length ? `合法目标为 ${allowed.join(' / ')}` : '该状态是终态'}。`,
+        { from, to: next, allowed: [...allowed] },
+      );
+    }
+
+    // 生效后的 headSha：本方法里只有 developing→verifying 与 rework_required→verifying
+    // 允许写入新提交，其余转移沿用库内现值。
+    let effectiveHead = current.head_sha;
+    if (headSha !== null) {
+      if (from !== 'developing' && from !== 'rework_required') {
         throw new DevTrackError(
-          'invalid_transition',
-          `不允许的状态转移 ${from} → ${next}；${allowed.length ? `合法目标为 ${allowed.join(' / ')}` : '该状态是终态'}。`,
-          { from, to: next, allowed: [...allowed] },
+          'invalid_input',
+          `只有 developing → verifying 与 rework_required → verifying 能写入新的 headSha（当前 ${from} → ${next}）。`,
+          { from, to: next },
         );
       }
+      effectiveHead = headSha;
+    }
+    if (next === 'verifying' && (effectiveHead === null || !SHA40.test(effectiveHead))) {
+      throw new DevTrackError(
+        'invalid_input', `${from} → verifying 必须提供 40 位 headSha。`, { from, to: next });
+    }
 
-      // 生效后的 headSha：本方法里只有 developing→verifying 与 rework_required→verifying
-      // 允许写入新提交，其余转移沿用库内现值。
-      let effectiveHead = current.head_sha;
-      if (headSha !== null) {
-        if (from !== 'developing' && from !== 'rework_required') {
-          throw new DevTrackError(
-            'invalid_input',
-            `只有 developing → verifying 与 rework_required → verifying 能写入新的 headSha（当前 ${from} → ${next}）。`,
-            { from, to: next },
-          );
-        }
-        effectiveHead = headSha;
+    // 评审结论与提交强绑定：这一条必须先于任何写库判定。
+    if (review !== null) {
+      if (effectiveHead === null) {
+        throw new DevTrackError('review_stale', '轨道尚无 headSha，评审结论无处绑定。', { from, to: next });
       }
-      if (next === 'verifying' && (effectiveHead === null || !SHA40.test(effectiveHead))) {
+      if (review.targetSha !== effectiveHead) {
         throw new DevTrackError(
-          'invalid_input', `${from} → verifying 必须提供 40 位 headSha。`, { from, to: next });
+          'review_stale',
+          `评审针对 ${review.targetSha}，但本次生效提交是 ${effectiveHead}；请对新提交重新评审。`,
+          { targetSha: review.targetSha, headSha: effectiveHead },
+        );
       }
+    }
 
-      // 评审结论与提交强绑定：这一条必须先于任何写库判定。
-      if (review !== null) {
-        if (effectiveHead === null) {
-          throw new DevTrackError('review_stale', '轨道尚无 headSha，评审结论无处绑定。', { from, to: next });
-        }
-        if (review.targetSha !== effectiveHead) {
-          throw new DevTrackError(
-            'review_stale',
-            `评审针对 ${review.targetSha}，但本次生效提交是 ${effectiveHead}；请对新提交重新评审。`,
-            { targetSha: review.targetSha, headSha: effectiveHead },
-          );
-        }
+    if (next === 'verified') {
+      if (verification === null) {
+        throw new DevTrackError(
+          'invalid_input', 'verifying → verified 必须提交 verification 逐项结论。', { from, to: next });
       }
-
-      if (next === 'verified') {
-        if (verification === null) {
-          throw new DevTrackError(
-            'invalid_input', 'verifying → verified 必须提交 verification 逐项结论。', { from, to: next });
-        }
-        if (!verification.passed || verification.checks.some(check => !check.passed)) {
-          throw new DevTrackError(
-            'invalid_transition',
-            'verification 未全部通过，不能进入 verified（应先转 rework_required 并记录失败明细）。',
-            { from, to: next, failed: verification.checks.filter(check => !check.passed).map(check => check.name) },
-          );
-        }
+      if (!verification.passed || verification.checks.some(check => !check.passed)) {
+        throw new DevTrackError(
+          'invalid_transition',
+          'verification 未全部通过，不能进入 verified（应先转 rework_required 并记录失败明细）。',
+          { from, to: next, failed: verification.checks.filter(check => !check.passed).map(check => check.name) },
+        );
       }
-      if (next === 'rework_required') {
-        const failed = verification !== null && (!verification.passed || verification.checks.some(check => !check.passed));
-        if (from === 'verifying' && !failed) {
-          throw new DevTrackError(
-            'invalid_transition',
-            'verifying → rework_required 必须有失败的验证项；全部通过应转 verified。',
-            { from, to: next },
-          );
-        }
-        if (from === 'verified') {
-          const batch = await this.findIntegrationFailureEvidence(db, current.track_key, batchId);
-          if (batch === null) {
-            throw new DevTrackError(
-              'integration_failure_not_recorded',
-              'verified → rework_required 只允许在已进入某个批次并再整合失败后发生；未找到失败批次证据。',
-              { trackKey: current.track_key, batchId },
-            );
-          }
-        }
+    }
+    if (next === 'rework_required') {
+      const failed = verification !== null && (!verification.passed || verification.checks.some(check => !check.passed));
+      if (from === 'verifying' && !failed) {
+        throw new DevTrackError(
+          'invalid_transition',
+          'verifying → rework_required 必须有失败的验证项；全部通过应转 verified。',
+          { from, to: next },
+        );
       }
-      if (next === 'integrated') {
-        // 应用层先判一次（迁移 015 的 `dev_tracks_integrity_requires_clean_review` 是第二道）：
-        // 直接撞数据库约束只会给调用方一条 23514，说不出「缺什么」。
-        const readyToMerge = review !== null ? review.readyToMerge : current.review_ready_to_merge;
-        const p0Count = review !== null ? review.p0Count : current.review_p0_count;
-        if (readyToMerge !== true) {
-          throw new DevTrackError(
-            'integration_not_ready',
-            '只有只读交叉评审给出 reviewReadyToMerge=true 的轨道才能标记 integrated。',
-            { trackKey: current.track_key },
-          );
-        }
-        if (Number(p0Count) > 0) {
-          throw new DevTrackError(
-            'integration_not_ready',
-            `评审仍有 ${p0Count} 个 P0 问题，不能标记 integrated。`,
-            { trackKey: current.track_key, reviewP0Count: p0Count },
-          );
-        }
-        const batch = await this.findReadyIntegrationEvidence(db, current.track_key, batchId);
+      if (from === 'verified') {
+        const batch = await this.findIntegrationFailureEvidence(db, current.track_key, batchId);
         if (batch === null) {
           throw new DevTrackError(
-            'integration_not_ready',
-            '只有 ready_for_release / released 批次包含该轨道且候选提交就绪时才能标记 integrated。',
+            'integration_failure_not_recorded',
+            'verified → rework_required 只允许在已进入某个批次并再整合失败后发生；未找到失败批次证据。',
             { trackKey: current.track_key, batchId },
           );
         }
       }
+    }
+    if (next === 'integrated') {
+      // 应用层先判一次（迁移 015 的 `dev_tracks_integrity_requires_clean_review` 是第二道）：
+      // 直接撞数据库约束只会给调用方一条 23514，说不出「缺什么」。
+      const readyToMerge = review !== null ? review.readyToMerge : current.review_ready_to_merge;
+      const p0Count = review !== null ? review.p0Count : current.review_p0_count;
+      if (readyToMerge !== true) {
+        throw new DevTrackError(
+          'integration_not_ready',
+          '只有只读交叉评审给出 reviewReadyToMerge=true 的轨道才能标记 integrated。',
+          { trackKey: current.track_key },
+        );
+      }
+      if (Number(p0Count) > 0) {
+        throw new DevTrackError(
+          'integration_not_ready',
+          `评审仍有 ${p0Count} 个 P0 问题，不能标记 integrated。`,
+          { trackKey: current.track_key, reviewP0Count: p0Count },
+        );
+      }
+      const batch = await this.findReadyIntegrationEvidence(db, current.track_key, batchId);
+      if (batch === null) {
+        throw new DevTrackError(
+          'integration_not_ready',
+          '只有 ready_for_release / released 批次包含该轨道且候选提交就绪时才能标记 integrated。',
+          { trackKey: current.track_key, batchId },
+        );
+      }
+    }
 
-      const reviewFromInput = review !== null;
-      const clearingReview = from === 'rework_required' && next === 'verifying';
-      const { rows: [row] } = await db.query<TrackDbRow>(`
-        UPDATE dev_tracks SET
-          status=$2,
-          head_sha=$3,
-          changed_paths=COALESCE($4::jsonb, changed_paths),
-          verification=CASE WHEN $5::jsonb IS NULL THEN verification ELSE $5::jsonb END,
-          review_ready_to_merge=CASE WHEN $6 THEN $7::boolean
-                                     WHEN $8 THEN false
-                                     ELSE review_ready_to_merge END,
-          review_p0_count=CASE WHEN $6 THEN $9::int
-                               WHEN $8 THEN 0
-                               ELSE review_p0_count END,
-          review_p1_count=CASE WHEN $6 THEN $10::int
-                               WHEN $8 THEN 0
-                               ELSE review_p1_count END,
-          review_digest=CASE WHEN $6 THEN $11::text
-                             WHEN $8 THEN NULL
-                             ELSE review_digest END,
-          verified_at=CASE WHEN $2='verified' THEN clock_timestamp() ELSE verified_at END,
-          integrated_at=CASE WHEN $2='integrated' THEN clock_timestamp() ELSE integrated_at END,
-          updated_at=clock_timestamp()
-        WHERE id=$1
-        RETURNING *
-      `, [
-        id, next, effectiveHead,
-        changedPaths === null ? null : JSON.stringify(changedPaths),
-        // rework → verifying 时清空旧验证结论：它针对的是旧提交。
-        verification === null ? (clearingReview ? JSON.stringify({ passed: false, checks: [] }) : null)
-          : JSON.stringify(verification),
-        reviewFromInput, review?.readyToMerge ?? false, clearingReview,
-        review?.p0Count ?? 0, review?.p1Count ?? 0, review?.digest ?? null,
-      ]);
-      return toTrackRow(row);
-    });
+    const reviewFromInput = review !== null;
+    const clearingReview = from === 'rework_required' && next === 'verifying';
+    const { rows: [row] } = await db.query<TrackDbRow>(`
+      UPDATE dev_tracks SET
+        status=$2,
+        head_sha=$3,
+        changed_paths=COALESCE($4::jsonb, changed_paths),
+        verification=CASE WHEN $5::jsonb IS NULL THEN verification ELSE $5::jsonb END,
+        review_ready_to_merge=CASE WHEN $6 THEN $7::boolean
+                                   WHEN $8 THEN false
+                                   ELSE review_ready_to_merge END,
+        review_p0_count=CASE WHEN $6 THEN $9::int
+                             WHEN $8 THEN 0
+                             ELSE review_p0_count END,
+        review_p1_count=CASE WHEN $6 THEN $10::int
+                             WHEN $8 THEN 0
+                             ELSE review_p1_count END,
+        review_digest=CASE WHEN $6 THEN $11::text
+                           WHEN $8 THEN NULL
+                           ELSE review_digest END,
+        verified_at=CASE WHEN $2='verified' THEN clock_timestamp() ELSE verified_at END,
+        integrated_at=CASE WHEN $2='integrated' THEN clock_timestamp() ELSE integrated_at END,
+        updated_at=clock_timestamp()
+      WHERE id=$1
+      RETURNING *
+    `, [
+      id, next, effectiveHead,
+      changedPaths === null ? null : JSON.stringify(changedPaths),
+      // rework → verifying 时清空旧验证结论：它针对的是旧提交。
+      verification === null ? (clearingReview ? JSON.stringify({ passed: false, checks: [] }) : null)
+        : JSON.stringify(verification),
+      reviewFromInput, review?.readyToMerge ?? false, clearingReview,
+      review?.p0Count ?? 0, review?.p1Count ?? 0, review?.digest ?? null,
+    ]);
+    return toTrackRow(row);
   }
 
   /** `advance` 的别名：沿用 v14b 工单里的方法名，语义与约束完全一致。 */
   updateTrackStatus(id: string, input: AdvanceDevTrackInput): Promise<DevTrackRow> {
     return this.advance(id, input);
+  }
+
+  /**
+   * 原子推进成功后把参与轨道全部置为 `integrated`（引擎在 CAS 之后调用）。
+   *
+   * 三条硬约束：
+   *  1. **同一事务**：要么全部轨道翻转，要么一条都不翻——半批集成会让运维看到
+   *     「批次 ready_for_release，但只集成了一半轨道」这种无法自解释的状态。
+   *  2. **证据来自库**：只认 `ready_for_release` / `released` 且 `candidate_sha` 等于
+   *     本次候选提交的批次；调用方自报的候选 SHA 必须与库里的行一致，否则拒绝。
+   *  3. **逐条走状态机**：内部复用 `advanceWithin`，每条轨道仍要满足
+   *     `verified → integrated` 的全部判据（评审干净 + 批次证据）。
+   *
+   * 第三个参数是引擎给的批次 UUID（用来钉住证据批次）；非 UUID（例如时间戳）只被忽略，
+   * 不参与判定——`integrated_at` 由 `advanceWithin` 用 `clock_timestamp()` 落。
+   */
+  async markTracksIntegrated(
+    trackKeys: readonly string[],
+    candidateSha: string,
+    batchIdOrAt?: string,
+  ): Promise<DevTrackRow[]> {
+    const keys = normalizeTrackKeys(trackKeys);
+    assertNoDuplicateTrackKeys(keys);
+    const candidate = requireSha40(candidateSha, 'candidateSha');
+    const requestedBatchId = typeof batchIdOrAt === 'string' && UUID.test(batchIdOrAt)
+      ? batchIdOrAt.toLowerCase()
+      : null;
+
+    return this.transaction(async db => {
+      const { rows: batches } = await db.query<BatchDbRow>(`
+        SELECT * FROM integration_batches
+        WHERE status IN ('ready_for_release','released')
+          AND candidate_sha=$1
+          AND track_keys @> $2::jsonb
+          ${requestedBatchId === null ? '' : 'AND id=$3'}
+        ORDER BY updated_at DESC
+        LIMIT 1
+      `, requestedBatchId === null
+        ? [candidate, JSON.stringify(keys)]
+        : [candidate, JSON.stringify(keys), requestedBatchId]);
+      const batch = batches[0];
+      if (!batch) {
+        throw new DevTrackError(
+          'integration_not_ready',
+          `找不到候选提交 ${candidate} 对应的 ready_for_release 批次，拒绝把轨道标记为已集成。`,
+          { candidateSha: candidate, trackKeys: [...keys], batchId: requestedBatchId },
+        );
+      }
+      // 批次必须覆盖全部参与轨道：少一条就说明调用方给错了批次。
+      const batchKeys = Array.isArray(batch.track_keys)
+        ? batch.track_keys.filter((item): item is string => typeof item === 'string')
+        : [];
+      const missing = keys.filter(key => !batchKeys.includes(key));
+      if (missing.length > 0) {
+        throw new DevTrackError(
+          'integration_not_ready',
+          `批次 ${batch.id} 不包含轨道 ${missing.join(', ')}，拒绝用它作为集成证据。`,
+          { batchId: batch.id, missing },
+        );
+      }
+
+      const { rows: tracks } = await db.query<TrackDbRow>(
+        'SELECT * FROM dev_tracks WHERE track_key = ANY($1::text[])', [keys]);
+      const byKey = new Map(tracks.map(row => [row.track_key, row]));
+      const absent = keys.filter(key => !byKey.has(key));
+      if (absent.length > 0) {
+        throw new DevTrackError('not_found', `轨道 ${absent.join(', ')} 不存在。`, { missing: absent });
+      }
+
+      const updated: DevTrackRow[] = [];
+      for (const key of keys) {
+        const track = byKey.get(key)!;
+        // 已 integrated 是幂等的：重复调用不报错、也不重写时间戳。
+        if (track.status === 'integrated') {
+          updated.push(toTrackRow(track));
+          continue;
+        }
+        updated.push(await this.advanceWithin(db, track.id, { status: 'integrated', batchId: batch.id }));
+      }
+      return updated;
+    });
   }
 
   /**
@@ -903,6 +1022,36 @@ export class PgDevTracks {
     trackKeys: readonly string[],
     options: AssertIntegrableOptions = {},
   ): Promise<IntegrableResult> {
+    return this.evaluateIntegrable(null, trackKeys, options);
+  }
+
+  /**
+   * 事务内准入：判据与 `assertIntegrable` 完全相同，但不满足即**抛错**（fail-closed）。
+   *
+   * `beginIntegration` 用它把「批次行建立」与「轨道真的可集成」绑在同一笔事务里：
+   * 准入失败时不会留下一条注定失败却占着 `batch_key` 的行。
+   */
+  private async assertIntegrableWithin(
+    db: PoolClient,
+    trackKeys: readonly string[],
+    options: AssertIntegrableOptions,
+  ): Promise<IntegrableResult> {
+    const result = await this.evaluateIntegrable(db, trackKeys, options);
+    if (!result.ok) {
+      throw new DevTrackError(
+        'track_not_integrable',
+        `批次不满足集成准入条件：${result.rejects.map(item => `${item.trackKey || '(批次)'}:${item.code}`).join(', ')}`,
+        { rejects: result.rejects.map(item => ({ ...item })) },
+      );
+    }
+    return result;
+  }
+
+  private async evaluateIntegrable(
+    db: PoolClient | null,
+    trackKeys: readonly string[],
+    options: AssertIntegrableOptions,
+  ): Promise<IntegrableResult> {
     const rejects: IntegrableReject[] = [];
     if (!Array.isArray(trackKeys) || trackKeys.length < 1 || trackKeys.length > MAX_BATCH_TRACKS) {
       return {
@@ -933,8 +1082,11 @@ export class PgDevTracks {
       seen.add(key);
     }
 
-    const { rows } = await this.pool.query<TrackDbRow>(
-      'SELECT * FROM dev_tracks WHERE track_key = ANY($1::text[])', [keys]);
+    const { rows } = db === null
+      ? await this.pool.query<TrackDbRow>(
+        'SELECT * FROM dev_tracks WHERE track_key = ANY($1::text[])', [keys])
+      : await db.query<TrackDbRow>(
+        'SELECT * FROM dev_tracks WHERE track_key = ANY($1::text[])', [keys]);
     const byKey = new Map(rows.map(row => [row.track_key, toTrackRow(row)]));
     const baseSha = options.baseSha === undefined ? null : requireSha40(options.baseSha, 'baseSha');
     const requireVerification = options.requireVerification !== false;
@@ -1028,12 +1180,21 @@ export class PgDevTracks {
       : (typeof input.id === 'string' && UUID.test(input.id)
         ? input.id
         : (() => { throw new DevTrackError('invalid_input', 'id 必须是 36 位小写 UUID。'); })());
+    // 默认**强制**准入：批次里的每条轨道都必须真实存在、已 verified、评审已放行且零 P0。
+    // 不信任调用方自报的投影——那正是「先建行、再补查」让注定失败的批次占住 batch_key 的开端。
+    const skipAdmissionCheck = input?.skipAdmissionCheck === true;
 
     return this.transaction(async db => {
       if (idempotencyKey !== null) {
         const { rows } = await db.query<BatchDbRow>(
           'SELECT * FROM integration_batches WHERE idempotency_key=$1', [idempotencyKey]);
         if (rows[0]) return toBatchRow(rows[0]);
+      }
+      if (!skipAdmissionCheck) {
+        await this.assertIntegrableWithin(db, trackKeys, {
+          baseSha,
+          ...(input?.isAncestor === undefined ? {} : { isAncestor: input.isAncestor }),
+        });
       }
       const id = requestedId ?? randomUUID();
       try {

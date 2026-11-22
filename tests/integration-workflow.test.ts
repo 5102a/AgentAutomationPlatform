@@ -122,6 +122,9 @@ async function createRepo(files: Record<string, string> = {}): Promise<Repo> {
       '',
     ].join('\n'),
     'scripts/check.mjs': '#!/usr/bin/env node\nprocess.exit(0);\n',
+    // 迁移门禁的执行体取冻结安装根，但候选副本必须与基线 blob 一致；走真实
+    // `defaultRegressionExecutor` 的 migration-check 时，缺这份脚本会 fail-closed。
+    'scripts/check-migration-safety.mjs': 'process.exit(0);\n',
     'src/alpha.txt': 'alpha base\n',
     'src/beta.txt': 'beta base\n',
     'src/shared.txt': 'line 1\nline 2\nline 3\n',
@@ -137,18 +140,20 @@ async function createRepo(files: Record<string, string> = {}): Promise<Repo> {
 }
 
 /**
- * 从 base 拉一条特性分支、改文件、提交，然后回到**调用前的 HEAD**。
+ * 从指定基线拉一条特性分支、改文件、提交，然后回到**调用前的 HEAD**。
  *
  * 不回「main」是刻意的：测试可能把 `main` 检出在另一个工作树里，这时强行
- * `checkout main` 会直接失败。
+ * `checkout main` 会直接失败。基线缺省取 `repo.baseSha`；连续开批的用例
+ * （第二个批次的基线是第一个批次的候选提交）把它显式传成新的基线。
  */
 async function featureBranch(
   repo: Repo,
   branch: string,
   files: Record<string, string>,
+  baseSha: string = repo.baseSha,
 ): Promise<string> {
   const previous = await git(repo.root, ['rev-parse', 'HEAD']);
-  await git(repo.root, ['checkout', '-q', '-b', branch, repo.baseSha]);
+  await git(repo.root, ['checkout', '-q', '-b', branch, baseSha]);
   await writeFiles(repo.root, files);
   const sha = await commitAll(repo.root, branch);
   await git(repo.root, ['checkout', '-q', '--detach', previous]);
@@ -255,6 +260,8 @@ function createFakeStore(retry: { readonly thrown: number } = { thrown: 0 }): Fa
     async markTracksIntegrated(trackKeys, candidateSha) {
       integrated.push({ trackKeys: [...trackKeys], candidateSha });
     },
+    // 内存替身不接库：这里**不**实现 `assertIntegrable`，让引擎走自报投影那条路径。
+    // 真实 `PgDevTracks` 的库内准入由 `tests/dev-tracks-preview.test.ts` 用真实 PG 覆盖。
   };
 }
 
@@ -375,7 +382,14 @@ function batchOf(input: {
   };
 }
 
-/** 所有断言共用的默认选项：注入门禁执行器与 fake store/locks。 */
+/**
+ * 调用批次，并在返回前把主仓 HEAD 还原到调用前的位置。
+ *
+ * `runIntegrationBatch` 在主仓检出 `main` 时用 `reset --hard` 同步索引与工作区（P0-2），
+ * HEAD 因此会跟到候选提交上。测试后续还要从**原始基线**拉下一条特性分支，所以这里只把
+ * HEAD 切回调用前的位置，`refs/heads/main` 保持推进后的值——那正是真实仓库里的样子。
+ * detached 的夹具（`createRepo`）不受影响：批次根本不碰 HEAD。
+ */
 async function runBatch(input: {
   readonly repo: Repo;
   readonly batch: IntegrationBatchInput;
@@ -391,22 +405,31 @@ async function runBatch(input: {
   const store = input.store ?? createFakeStore();
   const locks = input.locks ?? createFakeLocks();
   const worktreeRoot = input.worktreeRoot ?? await mkdtemp(join(tmpdir(), 'aap-int-wts-'));
-  const result = await runIntegrationBatch({
-    repoRoot: input.repo.root,
-    batch: input.batch,
-    store,
-    locks,
-    gitBinary,
-    installRoot: input.repo.root,
-    worktreeRoot,
-    regressionDatabaseUrl: input.regressionDatabaseUrl ?? 'postgresql://integration@127.0.0.1:1/isolation',
-    regressionExecutor: input.regressionExecutor ?? allGreenGates().execute,
-    ...(input.decide ? { reintegrationExecutor: input.decide } : {}),
-    ...(input.reviewExecutor ? { reviewExecutor: input.reviewExecutor } : {}),
-    ...(input.integrationCheck ? { integrationCheck: input.integrationCheck } : {}),
-    lockRenewIntervalMs: 60_000,
-  });
-  return { result, store, locks, worktreeRoot };
+  const previousHead = await tryGit(input.repo.root, ['rev-parse', 'HEAD']);
+  try {
+    const result = await runIntegrationBatch({
+      repoRoot: input.repo.root,
+      batch: input.batch,
+      store,
+      locks,
+      gitBinary,
+      installRoot: input.repo.root,
+      worktreeRoot,
+      regressionDatabaseUrl: input.regressionDatabaseUrl ?? 'postgresql://integration@127.0.0.1:1/isolation',
+      regressionExecutor: input.regressionExecutor ?? allGreenGates().execute,
+      ...(input.decide ? { reintegrationExecutor: input.decide } : {}),
+      ...(input.reviewExecutor ? { reviewExecutor: input.reviewExecutor } : {}),
+      ...(input.integrationCheck ? { integrationCheck: input.integrationCheck } : {}),
+      lockRenewIntervalMs: 60_000,
+    });
+    return { result, store, locks, worktreeRoot };
+  } finally {
+    // 只在批次真的移动过 HEAD（主仓检出 main 的成功路径）时还原；失败路径 HEAD 没动。
+    const nowHead = await tryGit(input.repo.root, ['rev-parse', 'HEAD']);
+    if (previousHead !== null && nowHead !== null && nowHead !== previousHead) {
+      await tryGit(input.repo.root, ['checkout', '-q', '--detach', previousHead]);
+    }
+  }
 }
 
 async function worktreeResidue(worktreeRoot: string): Promise<string[]> {
@@ -1004,11 +1027,97 @@ test('全量回归缺隔离库时 fail-closed，绝不回落到生产库', async
     // 测试清单从 package.json 解析，不硬编码份数。
     const files = await readRegressionTestFiles(repo.root);
     assert.deepEqual([...files], ['tests/alpha.test.ts', 'tests/beta.test.ts']);
-    // TAP 汇总解析：缺汇总行必须判「无法证明通过」。
-    assert.equal(parseRegressionTap('# tests 0\n'), null);
+
+    // ---- TAP 汇总解析：只认最后一个完整汇总块，且必须自洽（Wave 2C 审计 P0-3）----
+    // 缺计划行即无法证明通过。
+    assert.equal(parseRegressionTap('# pass 2\n# fail 0\n# skipped 0\n'), null);
+    // 缺汇总项（没有 todo）也不算完整块。
+    assert.equal(parseRegressionTap('1..2\n# tests 2\n# pass 2\n# fail 0\n# skipped 0\n'), null);
+    // 自洽恒等式：pass 大于 tests 的块是伪造的。
+    assert.equal(
+      parseRegressionTap('1..1\n# tests 1\n# pass 9\n# fail 0\n# skipped 0\n# cancelled 0\n# todo 0\n'),
+      null,
+    );
+    // 真实的完整块：0 fail 0 skip 才通过。
+    const healthy = [
+      'TAP version 13',
+      'ok 1 - alpha',
+      'ok 2 - beta',
+      '1..2',
+      '# tests 2',
+      '# suites 0',
+      '# pass 2',
+      '# fail 0',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '',
+    ].join('\n');
     assert.deepEqual(
-      parseRegressionTap('# pass 2\n# fail 1\n# skipped 3\n'),
-      { passed: 2, failed: 1, skipped: 3, cancelled: 0 },
+      parseRegressionTap(healthy),
+      { tests: 2, passed: 2, failed: 0, skipped: 0, cancelled: 0, todo: 0 },
+    );
+    assert.equal(parseRegressionTap(healthy, { expectedMinTests: 2 }) !== null, true);
+    assert.equal(parseRegressionTap(healthy, { expectedMinTests: 3 }), null);
+    // 伪造的绿灯：开头注入乐观汇总，真实末尾仍含 skip / fail —— 必须被拦下。
+    const forgedSkip = [
+      '# tests 999',
+      '# pass 999',
+      '# fail 0',
+      '# skipped 0',
+      '# cancelled 0',
+      '# todo 0',
+      'TAP version 13',
+      'ok 1 - alpha',
+      'ok 2 - beta # SKIP',
+      '1..2',
+      '# tests 2',
+      '# pass 1',
+      '# fail 0',
+      '# cancelled 0',
+      '# skipped 1',
+      '# todo 0',
+      '',
+    ].join('\n');
+    assert.equal(parseRegressionTap(forgedSkip), null, '末尾仍含 skip 的伪造汇总必须被拦下');
+    const forgedFail = [
+      '# tests 999',
+      '# pass 999',
+      '# fail 0',
+      '# skipped 0',
+      'TAP version 13',
+      'not ok 1 - alpha',
+      'ok 2 - beta',
+      '1..2',
+      '# tests 2',
+      '# pass 1',
+      '# fail 1',
+      '# cancelled 0',
+      '# skipped 0',
+      '# todo 0',
+      '',
+    ].join('\n');
+    assert.equal(parseRegressionTap(forgedFail), null, '末尾仍含 fail 的伪造汇总必须被拦下');
+    // 只伪造「# fail 0 / # pass 999」而不带计划行时同样无效：没有计划行就没有汇总。
+    assert.equal(
+      parseRegressionTap('TAP version 13\n# pass 999\n# fail 0\n# skipped 0\n'),
+      null,
+    );
+    // cancelled / todo 不为 0 一律判失败（未验证）。
+    assert.equal(
+      parseRegressionTap('1..1\n# tests 1\n# pass 0\n# fail 0\n# cancelled 1\n# skipped 0\n# todo 0\n'),
+      null,
+    );
+    assert.equal(
+      parseRegressionTap('1..2\n# tests 2\n# pass 1\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 1\n'),
+      null,
+      'todo 用例未执行，必须按未验证判失败',
+    );
+    // 反样本：todo 为 0 的完整块照常通过。
+    assert.deepEqual(
+      parseRegressionTap(['1..2', '# tests 2', '# pass 2', '# fail 0', '# cancelled 0',
+        '# skipped 0', '# todo 0', ''].join('\n')),
+      { tests: 2, passed: 2, failed: 0, skipped: 0, cancelled: 0, todo: 0 },
     );
   } finally {
     if (previous === undefined) delete process.env.AAP_M5_REGRESSION_DATABASE_URL;
@@ -1331,12 +1440,13 @@ test('集成合流模块本身在 TCB 红线内（候选不得改写门禁）', 
 // 真实门禁命令：至少验证「受控 argv + 真实退出码」这条链路
 // ---------------------------------------------------------------------------
 
-test('默认门禁执行器跑真实命令：通过的检查项 exitCode 0，改坏脚本后非 0', async () => {
+test('默认门禁执行器跑真实命令：受控 argv、候选副本比对与真实退出码', async () => {
   const repo = await createRepo();
   try {
-    // `check` 走 package.json 的 scripts.check 语义，但集成门禁实际用的是受控 argv：
-    // 这里直接用注入的 defaultRegressionExecutor，通过一个自造的 staging 安装根，
-    // 把「真实子进程 + 真实退出码」这条链路走通。
+    // integration 门禁的 migration-check 执行的是**冻结安装根**里的脚本：
+    // 安装根是 `repo.root`（夹具基线里已提交 `scripts/check-migration-safety.mjs`，
+    // 内容 `process.exit(0)`），候选工作树是 `staging`。这条用例同时覆盖三件事：
+    // 受控 argv + 真实退出码、候选副本与基线 blob 的比对（P1-5）。
     const staging = await mkdtemp(join(tmpdir(), 'aap-int-real-'));
     try {
       await writeFiles(staging, {
@@ -1345,21 +1455,22 @@ test('默认门禁执行器跑真实命令：通过的检查项 exitCode 0，改
         'tests/alpha.test.ts': 'export const alpha = 1;\n',
         'tests/beta.test.ts': 'export const beta = 2;\n',
       });
+      const onlyMigration = async (request: RegressionCheckRequest) => {
+        if (request.name !== 'migration-check') {
+          return { exitCode: 0, durationMs: 0, failed: 0, skipped: 0, command: '注入 ok' };
+        }
+        return defaultRegressionExecutor()(request);
+      };
       const gate = await runPreReleaseRegressionGate({
-        repoRoot: staging,
+        repoRoot: repo.root,
         worktreePath: staging,
         baseSha: repo.baseSha,
         installRoot: repo.root,
+        gitBinary,
         regressionDatabaseUrl: 'postgresql://integration@127.0.0.1:1/isolation',
-        // 只用 migration-check 的真实路径（工作树里没有该脚本 → 明确失败），其余注入。
-        execute: async request => {
-          if (request.name !== 'migration-check') {
-            return { exitCode: 0, durationMs: 0, failed: 0, skipped: 0, command: '注入 ok' };
-          }
-          // 走生产默认实现：脚本缺失必须是非 0 的明确失败，而不是静默通过。
-          return defaultRegressionExecutor()(request);
-        },
+        execute: onlyMigration,
       });
+      // 候选工作树缺脚本 → 无法证明判据完整 → 该门禁失败（不是静默通过）。
       assert.equal(gate.passed, false);
       assert.match(gate.blockers.join(' '), /migration-check 未通过/);
       const migrationCheck = gate.checks.find(check => check.name === 'migration-check');
@@ -1367,41 +1478,346 @@ test('默认门禁执行器跑真实命令：通过的检查项 exitCode 0，改
       assert.equal(migrationCheck.passed, false);
       assert.equal(migrationCheck.exitCode !== 0, true);
 
-      // 补上脚本后同一项变成通过：证明受控命令确实被执行且退出码被如实采纳。
+      // 候选副本与基线 blob 一致 → 通过：受控命令真的被执行且退出码被如实采纳。
       await writeFiles(staging, { 'scripts/check-migration-safety.mjs': 'process.exit(0);\n' });
       const again = await runPreReleaseRegressionGate({
-        repoRoot: staging,
+        repoRoot: repo.root,
         worktreePath: staging,
         baseSha: repo.baseSha,
         installRoot: repo.root,
-        execute: async request => {
-          if (request.name !== 'migration-check') {
-            return { exitCode: 0, durationMs: 0, failed: 0, skipped: 0, command: '注入 ok' };
-          }
-          return defaultRegressionExecutor()(request);
-        },
+        gitBinary,
+        execute: onlyMigration,
       });
       assert.equal(again.passed, true, again.blockers.join('；'));
 
-      // 让脚本以非 0 退出：门禁必须如实阻断。
-      await writeFiles(staging, { 'scripts/check-migration-safety.mjs': 'process.exit(3);\n' });
-      const failing = await runPreReleaseRegressionGate({
-        repoRoot: staging,
+      // 候选改写验收判据（副本与基线 blob 不一致）→ fail-closed，绝不按候选版本判定。
+      await writeFiles(staging, { 'scripts/check-migration-safety.mjs': 'process.exit(0); // 伪造\n' });
+      const tampered = await runPreReleaseRegressionGate({
+        repoRoot: repo.root,
         worktreePath: staging,
         baseSha: repo.baseSha,
         installRoot: repo.root,
-        execute: async request => {
-          if (request.name !== 'migration-check') {
-            return { exitCode: 0, durationMs: 0, failed: 0, skipped: 0, command: '注入 ok' };
-          }
-          return defaultRegressionExecutor()(request);
-        },
+        gitBinary,
+        execute: onlyMigration,
+      });
+      assert.equal(tampered.passed, false);
+      assert.match(tampered.blockers.join(' '), /migration-check 未通过/);
+      assert.match(tampered.blockers.join(' '), /不一致|改写/);
+
+      // 判定对象=安装根的受控脚本，判据对象=集成工作树：脚本在安装根里非 0 退出时，
+      // 门禁必须如实阻断（即使候选副本与基线一致）。
+      await writeFiles(staging, { 'scripts/check-migration-safety.mjs': 'process.exit(0);\n' });
+      await writeFiles(repo.root, { 'scripts/check-migration-safety.mjs': 'process.exit(3);\n' });
+      const failing = await runPreReleaseRegressionGate({
+        repoRoot: repo.root,
+        worktreePath: staging,
+        baseSha: repo.baseSha,
+        installRoot: repo.root,
+        gitBinary,
+        execute: onlyMigration,
       });
       assert.equal(failing.passed, false);
       assert.match(failing.blockers.join(' '), /exitCode 3/);
     } finally {
       await rm(staging, { recursive: true, force: true, maxRetries: 5 });
     }
+  } finally {
+    await rm(repo.root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P0-2：主仓自己检出 main 时，CAS 推进必须同步索引与工作区（不脏化、可连续开批）
+// ---------------------------------------------------------------------------
+
+/** 真实拓扑：主仓**检出 main**（不 detach），跑完整批次。 */
+async function createRepoOnMain(files: Record<string, string> = {}): Promise<Repo> {
+  const repo = await createRepo(files);
+  // 与 `createRepo` 唯一的区别：HEAD 停在 main 上，而不是 detached。
+  await git(repo.root, ['checkout', '-q', 'main']);
+  assert.equal(await git(repo.root, ['symbolic-ref', '-q', 'HEAD']), 'refs/heads/main');
+  return repo;
+}
+
+test('主仓检出 main 时批次推进后工作区完全干净、HEAD === main === integratedSha，且可立刻再开第二个批次', async () => {
+  const repo = await createRepoOnMain();
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-int-onmain-'));
+  // 直接调用引擎（不经 `runBatch`）：本用例要验的恰恰是「批次返回后 HEAD 仍停在
+  // 新提交上且工作区干净」，`runBatch` 的 HEAD 还原会抹掉这个证据。
+  const runStraight = async (batch: IntegrationBatchInput) => runIntegrationBatch({
+    repoRoot: repo.root,
+    batch,
+    store: createFakeStore(),
+    locks: createFakeLocks(),
+    gitBinary,
+    installRoot: repo.root,
+    worktreeRoot,
+    regressionDatabaseUrl: 'postgresql://integration@127.0.0.1:1/isolation',
+    regressionExecutor: allGreenGates().execute,
+    lockRenewIntervalMs: 60_000,
+  });
+  try {
+    const alpha = await featureBranch(repo, 'onmain-alpha', { 'src/alpha.txt': 'alpha changed\n' });
+    // `featureBranch` 把 HEAD 恢复成 detached；这里重新检出 main——本用例的前提就是
+    // 主仓**自己检出 main**（最常见的部署形态）。
+    await git(repo.root, ['checkout', '-q', 'main']);
+    assert.equal(await git(repo.root, ['symbolic-ref', '-q', 'HEAD']), 'refs/heads/main');
+    assert.equal(await git(repo.root, ['rev-parse', 'HEAD']), repo.baseSha);
+
+    const first = await runStraight(batchOf({
+      baseSha: repo.baseSha,
+      tracks: [trackOf({ trackKey: 'alpha', headSha: alpha, baseSha: repo.baseSha })],
+    }));
+
+    assert.equal(first.status, 'ready_for_release');
+    const head = await git(repo.root, ['rev-parse', 'HEAD']);
+    const main = await git(repo.root, ['rev-parse', 'refs/heads/main']);
+    assert.equal(head, first.integratedSha, '主仓 HEAD 必须与候选提交一致');
+    assert.equal(main, first.integratedSha, 'main 必须被 CAS 推进到候选提交');
+    assert.equal(head, main);
+    // 仍然检出 main（不是被我们一起 detach 掉）。
+    assert.equal(await git(repo.root, ['symbolic-ref', '-q', 'HEAD']), 'refs/heads/main');
+    // 关键断言：推进后工作区**完全干净**（不 reset 的话整棵树会显示为删除）。
+    assert.equal(await git(repo.root, ['status', '--porcelain', '--untracked-files=all']), '');
+    assert.equal(await git(repo.root, ['show', `HEAD:src/alpha.txt`]), 'alpha changed');
+
+    // 立刻再跑第二个批次：不得报 repo_dirty，且 main 继续前进。第二批次从**第一个
+    // 批次的候选提交**拉分支——那正是此刻的 main，也正是真实运维的基线。
+    const beta = await featureBranch(
+      repo, 'onmain-beta', { 'src/beta.txt': 'beta changed\n' }, first.integratedSha);
+    await git(repo.root, ['checkout', '-q', 'main']);
+    assert.equal(await git(repo.root, ['rev-parse', 'HEAD']), first.integratedSha);
+    const second = await runStraight(batchOf({
+      baseSha: first.integratedSha,
+      tracks: [trackOf({ trackKey: 'beta', headSha: beta, baseSha: first.integratedSha })],
+    }));
+    assert.equal(second.status, 'ready_for_release');
+    assert.equal(await git(repo.root, ['rev-parse', 'refs/heads/main']), second.integratedSha);
+    assert.equal(await git(repo.root, ['rev-parse', 'HEAD']), second.integratedSha);
+    assert.equal(await git(repo.root, ['symbolic-ref', '-q', 'HEAD']), 'refs/heads/main');
+    assert.equal(await git(repo.root, ['status', '--porcelain', '--untracked-files=all']), '');
+    // 第二个批次的候选必须包含第一个批次的改动（CAS 是线性推进，不是覆盖）。
+    assert.equal(await git(repo.root, ['show', `${second.integratedSha}:src/alpha.txt`]), 'alpha changed');
+    assert.equal(await git(repo.root, ['show', `${second.integratedSha}:src/beta.txt`]), 'beta changed');
+  } finally {
+    await rm(repo.root, { recursive: true, force: true, maxRetries: 5 });
+    await rm(worktreeRoot, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('main 被其它工作树检出时仍然 repo_dirty 拒收，绝不推进 ref', async () => {
+  const repo = await createRepo();
+  const otherRoot = await mkdtemp(join(tmpdir(), 'aap-int-other-main-'));
+  try {
+    // 在第二个工作树里检出 main：主仓自己是 detached，所以「main 在别处」这条判据生效。
+    await git(repo.root, ['worktree', 'add', '--', otherRoot, 'main']);
+    const alpha = await featureBranch(repo, 'elsewhere-alpha', { 'src/alpha.txt': 'alpha changed\n' });
+    const store = createFakeStore();
+    await assert.rejects(
+      runBatch({
+        repo,
+        batch: batchOf({ baseSha: repo.baseSha, tracks: [trackOf({ trackKey: 'alpha', headSha: alpha, baseSha: repo.baseSha })] }),
+        store,
+        regressionExecutor: allGreenGates().execute,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof IntegrationError, String(error));
+        assert.equal(error.reason, 'repo_dirty');
+        assert.match(error.message, /其它工作树/);
+        return true;
+      },
+    );
+    assert.equal(await git(repo.root, ['rev-parse', 'refs/heads/main']), repo.baseSha);
+    assert.equal(await git(repo.root, ['status', '--porcelain']), '');
+    assert.equal(store.batches[0]!.status, 'failed');
+  } finally {
+    await rm(repo.root, { recursive: true, force: true, maxRetries: 5 });
+    await rm(otherRoot, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// P1-6：祖先关系校验——旧基线回退不得复活已修好的 bug
+// ---------------------------------------------------------------------------
+
+test('轨道候选不派生自批次基线（旧基线回退）时 base_sha_diverged，绝不建工作树、绝不碰 main', async () => {
+  const repo = await createRepo();
+  try {
+    // 先推进 main 一格：这一格修掉了某处问题（用文件内容表示）。
+    await git(repo.root, ['checkout', '-q', 'main']);
+    await writeFiles(repo.root, { 'src/alpha.txt': 'alpha fixed\n' });
+    const advanced = await commitAll(repo.root, 'fix alpha');
+    const advancedRepo: Repo = { root: repo.root, baseSha: advanced };
+
+    // 一条从**旧基线**长出来的轨道：它的候选提交不包含那次修复。
+    const stale = await featureBranch(
+      { root: repo.root, baseSha: repo.baseSha },
+      'stale-track',
+      { 'src/beta.txt': 'beta changed\n' },
+    );
+    assert.equal(await git(repo.root, ['merge-base', '--is-ancestor', advanced, stale]).then(() => 'ancestor', () => 'diverged'), 'diverged');
+
+    const track: IntegrationTrackInput = {
+      ...trackOf({ trackKey: 'stale', headSha: stale, baseSha: repo.baseSha }),
+      // 轨道自报的基线就是旧基线：这不是伪造，而是真实的「基于旧基线的开发版本」。
+      baseSha: repo.baseSha,
+    };
+    const gates = allGreenGates();
+    const store = createFakeStore();
+    await assert.rejects(
+      runBatch({
+        repo: advancedRepo,
+        batch: batchOf({ baseSha: advanced, tracks: [track] }),
+        store,
+        regressionExecutor: gates.execute,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof IntegrationGateError, String(error));
+        const seen = error.rejects.map(reject => `${reject.trackKey}:${reject.reason}`);
+        assert.ok(seen.includes('stale:base_sha_diverged'), seen.join(', '));
+        return true;
+      },
+    );
+    assert.deepEqual(gates.requests, [], '祖先校验失败不得跑任何门禁');
+    assert.equal(await git(repo.root, ['rev-parse', 'refs/heads/main']), advanced);
+    assert.equal(store.batches[0]!.status, 'failed');
+
+    // 纯函数入口同样逐条给出 base_sha_diverged（批量、不遇错即停）。
+    const rejects = await validateTracksForIntegration([track], {
+      repoRoot: repo.root,
+      baseSha: advanced,
+      gitBinary,
+    });
+    assert.deepEqual(rejects.map(item => `${item.trackKey}:${item.reason}`), ['stale:base_sha_diverged']);
+
+    // 反样本：派生自新基线的候选被放行。
+    const fresh = await featureBranch(advancedRepo, 'fresh-track', { 'src/third.txt': 'third changed\n' });
+    const okRejects = await validateTracksForIntegration([
+      trackOf({ trackKey: 'fresh', headSha: fresh, baseSha: advanced }),
+    ], { repoRoot: repo.root, baseSha: advanced, gitBinary });
+    assert.deepEqual(okRejects, []);
+  } finally {
+    await rm(repo.root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('门禁状态写入失败时 fail-closed：不继续推进 main，批次落到 failed', async () => {
+  const repo = await createRepo();
+  try {
+    const alpha = await featureBranch(repo, 'storefail-alpha', { 'src/alpha.txt': 'alpha changed\n' });
+    const inner = createFakeStore();
+    // gating 写入一律失败：引擎必须在 CAS 之前中止，绝不继续合流或推进 main。
+    const failingStore: IntegrationBatchStore = {
+      beginIntegration: inner.beginIntegration,
+      advanceIntegration: async (id, patch) => {
+        if (patch.status === 'gating') throw new Error('注入：状态写入失败');
+        return inner.advanceIntegration(id, patch);
+      },
+    };
+    await assert.rejects(
+      runBatch({
+        repo,
+        batch: batchOf({ baseSha: repo.baseSha, tracks: [trackOf({ trackKey: 'alpha', headSha: alpha, baseSha: repo.baseSha })] }),
+        store: failingStore as FakeStore,
+        regressionExecutor: allGreenGates().execute,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof IntegrationError, String(error));
+        assert.equal(error.reason, 'batch_invalid');
+        assert.match(error.message, /gating/);
+        return true;
+      },
+    );
+    assert.equal(await git(repo.root, ['rev-parse', 'refs/heads/main']), repo.baseSha);
+    assert.equal(await git(repo.root, ['status', '--porcelain']), '');
+  } finally {
+    await rm(repo.root, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
+
+test('关键状态写失败一律不吞错：CAS 之前的 gating/merging/regressing 阻断 main，CAS 之后的 ready_for_release 抛出明确错误', async () => {
+  // CAS 之前：任一关键状态推进写失败 → batch_invalid，绝不继续推进 main。
+  for (const failingStatus of ['gating', 'merging', 'regressing'] as const) {
+    const repo = await createRepo();
+    try {
+      const alpha = await featureBranch(repo, `crit-${failingStatus}`, { 'src/alpha.txt': 'alpha changed\n' });
+      const inner = createFakeStore();
+      let attempts = 0;
+      const failingStore: IntegrationBatchStore = {
+        beginIntegration: inner.beginIntegration,
+        advanceIntegration: async (id, patch) => {
+          if (patch.status === failingStatus) {
+            attempts += 1;
+            throw new Error(`注入：${failingStatus} 状态写入失败`);
+          }
+          return inner.advanceIntegration(id, patch);
+        },
+      };
+      await assert.rejects(
+        runBatch({
+          repo,
+          batch: batchOf({
+            baseSha: repo.baseSha,
+            tracks: [trackOf({ trackKey: 'alpha', headSha: alpha, baseSha: repo.baseSha })],
+          }),
+          store: failingStore as FakeStore,
+          regressionExecutor: allGreenGates().execute,
+        }),
+        (error: unknown) => {
+          assert.ok(error instanceof IntegrationError, `${failingStatus}: ${String(error)}`);
+          assert.equal(error.reason, 'batch_invalid', failingStatus);
+          assert.match(error.message, new RegExp(failingStatus), failingStatus);
+          return true;
+        },
+      );
+      assert.ok(attempts >= 1, `${failingStatus} 必须真的被写过`);
+      // main 纹丝不动：CAS 之前失败就是「绝不推进」。
+      assert.equal(await git(repo.root, ['rev-parse', 'refs/heads/main']), repo.baseSha, failingStatus);
+      assert.notEqual(inner.batches[0]?.status, 'ready_for_release', failingStatus);
+    } finally {
+      await rm(repo.root, { recursive: true, force: true, maxRetries: 5 });
+    }
+  }
+
+  // CAS 之后：`ready_for_release` 写两次都失败 → 抛出明确的 `batch_invalid`（绝不静默），
+  // 而 main 已经推进（这一点必须如实暴露，运维据此把批次与轨道状态对齐）。
+  const repo = await createRepo();
+  try {
+    const alpha = await featureBranch(repo, 'crit-ready', { 'src/alpha.txt': 'alpha changed\n' });
+    const inner = createFakeStore();
+    let readyAttempts = 0;
+    const failingStore: IntegrationBatchStore = {
+      beginIntegration: inner.beginIntegration,
+      advanceIntegration: async (id, patch) => {
+        if (patch.status === 'ready_for_release') {
+          readyAttempts += 1;
+          throw new Error('注入：ready_for_release 写入失败');
+        }
+        return inner.advanceIntegration(id, patch);
+      },
+    };
+    let integrated: string | null = null;
+    await assert.rejects(
+      runBatch({
+        repo,
+        batch: batchOf({ baseSha: repo.baseSha, tracks: [trackOf({ trackKey: 'alpha', headSha: alpha, baseSha: repo.baseSha })] }),
+        store: failingStore as FakeStore,
+        regressionExecutor: allGreenGates().execute,
+      }),
+      (error: unknown) => {
+        assert.ok(error instanceof IntegrationError, String(error));
+        assert.equal(error.reason, 'batch_invalid');
+        assert.match(error.message, /ready_for_release/);
+        integrated = (error as { message: string }).message.match(/main 已推进到 ([a-f0-9]{40})/)?.[1] ?? null;
+        return true;
+      },
+    );
+    // 重试一次（共两次尝试），仍然失败后抛出。
+    assert.equal(readyAttempts, 2, 'ready_for_release 必须重试一次');
+    assert.ok(integrated !== null, '错误信息必须包含已推进的提交 SHA');
+    assert.equal(await git(repo.root, ['rev-parse', 'refs/heads/main']), integrated);
+    // 批次不会被伪装成 ready_for_release。
+    assert.notEqual(inner.batches[0]?.status, 'ready_for_release');
   } finally {
     await rm(repo.root, { recursive: true, force: true, maxRetries: 5 });
   }

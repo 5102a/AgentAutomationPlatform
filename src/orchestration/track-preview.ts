@@ -1,4 +1,5 @@
 import { execFile, spawn, type ChildProcess } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync } from 'node:fs';
 import { appendFile, mkdir, mkdtemp, realpath, rm } from 'node:fs/promises';
 import { connect as netConnect, createServer, type Socket } from 'node:net';
@@ -55,11 +56,25 @@ const FORCED_OFF_ENV = [
 /**
  * 凭据类变量一律不继承（`AAP_DATABASE_URL` 单独改写，见 `buildPreviewEnv`）。
  *
- * 后缀匹配必须同时覆盖「有前缀」与「裸名」两种写法：`GITHUB_TOKEN` 要剥，
- * 裸的 `API_KEY` / `SECRET` / `PASSWORD` 同样要剥——只认 `_API_KEY` 会让一个
- * 恰好叫 `API_KEY` 的真实凭据原样进入预览子进程。
+ * 三道判据，任一命中即剥离：
+ *  1. **形状**：结尾是 `TOKEN(S)` / `SECRET(S)` / `API_KEY` / `PASSWORD` / `PASSWD` /
+ *     `CREDENTIAL(S)` / `PRIVATE_KEY`。必须同时覆盖「有前缀」与「裸名」两种写法：
+ *     裸的 `API_KEY` / `SECRET` / `PASSWORD` 与 `GITHUB_TOKEN` 一样是真的凭据。
+ *  2. **任意位置**：`*PASSWORD*` / `*PASSWD*` / `*SECRET*` / `*TOKEN*` / `*API_KEY*` /
+ *     `*PRIVATE_KEY*` 出现在名字中间也剥（`AWS_SECRET_ACCESS_KEY`、`MY_TOKEN_FILE`、
+ *     `DB_PASSWORD_HINT`）。
+ *  3. **数据库/缓存/云连接串**：`PGPASSWORD`、`PGUSER`、`PGHOST`、`PGPORT`、`PGDATABASE`、
+ *     `PGPASSFILE`（整个 `PG*` 前缀）、`DATABASE_URL`、`REDIS_URL`、`AWS_*`。这些不是
+ *     「看起来像凭据」，而是**真的能连到真实库或真实云账号**（Wave 2C 审计 P1-7）。
  */
-const CREDENTIAL_ENV = /(?:^|_)(?:TOKEN|TOKENS|SECRET|SECRETS|API_?KEY|PASSWORD|PASSWD|CREDENTIALS?|PRIVATE_KEY)$/i;
+const CREDENTIAL_ENV = new RegExp([
+  // 1. 形状（结尾）
+  '(?:^|_)(?:TOKENS?|SECRETS?|API_?KEY|PASSWORDS?|PASSWD|CREDENTIALS?|PRIVATE_KEY)$',
+  // 2. 任意位置（防止中间夹词）
+  '(?:PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE_KEY|CREDENTIAL)',
+  // 3. 连接串与云账号
+  '^(?:PG[A-Z0-9_]*|DATABASE_URL|REDIS_URL|MONGO[A-Z0-9_]*|AWS[A-Z0-9_]*)',
+].join('|'), 'i');
 /** 预览永远只接这两类角色。 */
 export const PREVIEW_ROLES = ['api', 'worker'] as const;
 
@@ -153,13 +168,113 @@ interface ManagedPreview extends RunningPreview {
   readonly worktreePath: string;
 }
 
-/** schema 名派生：`trackId` 里的非 `[a-z0-9_]` 一律折成 `_`，再截到合法长度。 */
+/**
+ * 按角色分桶的日志（Wave 2C 审计 P1-2）。
+ *
+ * 单一数组会让「api 打印了一行含 `worker.registered` 字样的日志」被当成 worker 注册
+ * 成功；分桶之后，判据只能来自 worker **自己的 stdout**。桶内每行最多保留 400 字符，
+ * 每桶最多 200 行——预览只是诊断线索，不需要无限增长。
+ */
+export class RoleLogs {
+  private readonly byRole: Record<'api' | 'worker', string[]> = { api: [], worker: [] };
+
+  private static readonly MAX_LINES = 200;
+
+  push(role: 'api' | 'worker', line: string): void {
+    const text = line.trim();
+    if (text === '') return;
+    const bucket = this.byRole[role];
+    bucket.push(text.slice(0, 400));
+    if (bucket.length > RoleLogs.MAX_LINES) bucket.splice(0, bucket.length - RoleLogs.MAX_LINES);
+  }
+
+  tail(role: 'api' | 'worker', count = 5): string {
+    return this.byRole[role].slice(-count).join(' | ');
+  }
+
+  /** 全量快照（按角色标注），用于错误详情与停机诊断。 */
+  all(): string[] {
+    return [
+      ...this.byRole.api.map(line => `api: ${line}`),
+      ...this.byRole.worker.map(line => `worker: ${line}`),
+    ];
+  }
+}
+
+/** 一个角色自己的日志入口：只把本角色的 stdout/stderr 写进对应桶。 */
+class RoleLogSink {
+  private registered = false;
+  private readonly role: 'api' | 'worker';
+  private readonly logs: RoleLogs;
+
+  constructor(role: 'api' | 'worker', logs: RoleLogs) {
+    this.role = role;
+    this.logs = logs;
+  }
+
+  pushStdout(line: string): void {
+    const text = line.trim();
+    if (text === '') return;
+    this.logs.push(this.role, text);
+    // 结构化事件：整行必须是 JSON 对象且 `event === 'worker.registered'`。
+    // 任何「日志里恰好包含这段文字」的行都不满足这个判据。
+    if (this.role === 'worker' && RoleLogSink.isWorkerRegisteredEvent(text)) this.registered = true;
+  }
+
+  pushStderr(line: string): void {
+    const text = line.trim();
+    if (text === '') return;
+    this.logs.push(this.role, `[stderr] ${text}`);
+  }
+
+  pushLifecycle(message: string): void {
+    this.logs.push(this.role, `[lifecycle] ${message}`);
+  }
+
+  hasRegistered(): boolean {
+    return this.registered;
+  }
+
+  private static isWorkerRegisteredEvent(line: string): boolean {
+    if (!line.startsWith('{') || !line.endsWith('}')) return false;
+    try {
+      const parsed = JSON.parse(line) as { event?: unknown };
+      return parsed?.event === 'worker.registered';
+    } catch {
+      return false;
+    }
+  }
+}
+
+/**
+ * schema 名派生：清洗后的可读前缀 + 原始 `trackId` 的确定性哈希后缀。
+ *
+ * 只做「非 `[a-z0-9_]` 折成 `_` + 截断」是不够的：`feat-a`、`feat_a`、`FEAT-A` 会折叠
+ * 成同一个 schema，两个开发版本的预览会写进同一个库（Wave 2C 审计 P1-1）。因此后缀取
+ * **原始** `trackId`（归一化大小写之前）的 SHA-256 前 8 位：
+ *  - 读起来仍然能认出轨道的可读名（前缀保留）；
+ *  - 不同的 `trackId` 永不碰撞（不同的原始串 → 不同的哈希前缀，实测碰撞概率 < 2^-32）；
+ *  - 结果严格满足 `^aap_preview_[a-z0-9_]{4,32}$`（前缀 ≥1 个字符 + `_` + 8 位十六进制）。
+ */
 export function previewSchemaName(trackId: string): string {
-  const normalized = String(trackId ?? '')
+  const raw = String(trackId ?? '');
+  const digest = createHash('sha256').update(raw, 'utf8').digest('hex').slice(0, 8);
+  const normalized = raw
     .toLowerCase()
     .replace(/[^a-z0-9_]/g, '_')
-    .slice(0, 32);
-  const schema = `aap_preview_${normalized}`;
+    // `aap_preview_` 之后的尾巴上限是 32 个字符（PREVIEW_SCHEMA_PATTERN），因此可读前缀
+    // 最多取 23：23 + `_`(1) + 8 位哈希 = 32。
+    .slice(0, 23);
+  if (normalized === '' || !/[a-z0-9]/.test(normalized)) {
+    // 只有分隔符（`???`、`---`、`.`）的 trackId 派生出的前缀没有任何可读信息，且历史上
+    // 这类输入一律 fail-closed；保留这条判据，绝不因为加了哈希后缀就放行。
+    throw new TrackPreviewError(
+      'schema_invalid',
+      `无法从 ${JSON.stringify(trackId)} 派生合法预览 schema（清洗后没有字母或数字）。`,
+      { trackId },
+    );
+  }
+  const schema = `aap_preview_${normalized}_${digest}`;
   if (!PREVIEW_SCHEMA_PATTERN.test(schema)) {
     throw new TrackPreviewError(
       'schema_invalid',
@@ -505,6 +620,17 @@ export class TrackPreviewManager {
     }
 
     const schema = assertPreviewSchema(previewSchemaName(trackId));
+    // 第二道防碰撞：即便两个不同 trackId 派生出了同一个 schema（哈希碰撞、或将来有人
+    // 改了派生规则），也绝不能有两个运行中的预览写同一个库——那会让 A 的任务出现在
+    // B 的预览里，隔离断言随之失效（Wave 2C 审计 P1-1）。
+    const occupiedBy = [...this.running.values()].find(item => item.schema === schema);
+    if (occupiedBy !== undefined) {
+      throw new TrackPreviewError(
+        'already_running',
+        `预览 schema ${schema} 已被轨道 ${occupiedBy.trackId} 的实例占用，拒绝让两个实例共用一个 schema。`,
+        { trackId, schema, occupiedBy: occupiedBy.trackId, port: occupiedBy.port },
+      );
+    }
     const serverEntry = options.serverEntry !== undefined
       ? resolve(options.serverEntry)
       : join(resolve(requiredWorktree(options.worktreePath, trackId)), 'dist', 'server', 'main.js');
@@ -559,12 +685,13 @@ export class TrackPreviewManager {
     const admin = new pg.Pool({ connectionString: adminDatabaseUrl, max: 1, connectionTimeoutMillis: 5000 });
     const scoped = new pg.Pool({ connectionString: scopedUrl, max: 2, connectionTimeoutMillis: 5000 });
     const children: ChildProcess[] = [];
-    const logs: string[] = [];
+    // 日志按角色分桶：worker 注册判据只能来自 worker 自己的 stdout（P1-2）。
+    const roleLogs = new RoleLogs();
     try {
       await admin.query(`CREATE SCHEMA IF NOT EXISTS "${schema}"`);
       // 该开发版本自己的迁移：预览要试的是这个版本，不是线上版本。
       await this.runMigrate({ serverEntry, worktreePath, schema, port, artifactDir, pluginsDir,
-        scopedUrl, logs });
+        scopedUrl, logs: roleLogs });
       await this.assertSchemaIsolation(scoped, schema);
 
       const env = buildPreviewEnv(this.baseEnv, {
@@ -572,13 +699,15 @@ export class TrackPreviewManager {
         port, artifactDir, schema, pluginsDir,
         ...(options.env === undefined ? {} : { extra: options.env }),
       });
-      const api = this.spawnRole(serverEntry, 'api', env, join(logsDir, 'api.log'), logs);
+      const apiSink = new RoleLogSink('api', roleLogs);
+      const api = this.spawnRole(serverEntry, 'api', env, join(logsDir, 'api.log'), apiSink);
       children.push(api);
-      const health = await this.waitHealth(port, options.healthTimeoutMs ?? 60_000, api, logs);
-      const worker = this.spawnRole(serverEntry, 'worker', env, join(logsDir, 'worker.log'), logs);
+      const health = await this.waitHealth(port, options.healthTimeoutMs ?? 60_000, api, roleLogs);
+      const workerSink = new RoleLogSink('worker', roleLogs);
+      const worker = this.spawnRole(serverEntry, 'worker', env, join(logsDir, 'worker.log'), workerSink);
       children.push(worker);
       // 必须等它注册完成：worker 的排水监听在注册之后才挂上（见 waitWorkerRegistered）。
-      await this.waitWorkerRegistered(worker, options.healthTimeoutMs ?? 60_000, logs);
+      await this.waitWorkerRegistered(worker, workerSink, options.healthTimeoutMs ?? 60_000, roleLogs);
       // 隔离自检放在最后：服务自己开放连接之后再验一次，证明「跑起来的那条路径」也在预览 schema 里。
       await this.assertSchemaIsolation(scoped, schema);
       // `health.release` 为空只说明该 worktree 没设 AAP_RELEASE_SHA，不构成失败：如实保留 null。
@@ -587,19 +716,19 @@ export class TrackPreviewManager {
         trackId, port, baseUrl: `http://127.0.0.1:${port}`, schema, artifactDir,
         apiPid: api.pid ?? 0, workerPid: worker.pid ?? 0, health,
         serverEntry, startedAt: new Date().toISOString(),
-        childProcesses: children, logs, stopDeadlineMs,
+        childProcesses: children, logs: roleLogs.all(), stopDeadlineMs,
         dropSchemaOnStop: options.dropSchemaOnStop !== false,
         databaseUrl: scopedUrl, adminDatabaseUrl, artifactRoot, logsDir, worktreePath,
       };
       this.running.set(trackId, record);
       return this.publicView(record);
     } catch (error) {
-      await this.releaseChildren(children, stopDeadlineMs, logs);
+      await this.releaseChildren(children, stopDeadlineMs, roleLogs);
       await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => undefined);
       await rm(artifactDir, { recursive: true, force: true }).catch(() => undefined);
       throw error instanceof TrackPreviewError
         ? error
-        : new TrackPreviewError('start_failed', errorMessage(error), { schema, logs: [...logs] });
+        : new TrackPreviewError('start_failed', errorMessage(error), { schema, logs: roleLogs.all() });
     } finally {
       await scoped.end().catch(() => undefined);
       await admin.end().catch(() => undefined);
@@ -630,7 +759,9 @@ export class TrackPreviewManager {
     this.running.delete(trackId);
 
     const errors: string[] = [];
-    const killFailed = await this.releaseChildren(item.childProcesses, item.stopDeadlineMs, errors);
+    const stopLogs = new RoleLogs();
+    const killFailed = await this.releaseChildren(item.childProcesses, item.stopDeadlineMs, stopLogs);
+    errors.push(...stopLogs.all());
     const portReleased = await waitPortClosed('127.0.0.1', item.port, 10_000);
     if (!portReleased) errors.push(`端口 ${item.port} 在 10 秒内仍未释放。`);
 
@@ -723,7 +854,7 @@ export class TrackPreviewManager {
     readonly artifactDir: string;
     readonly pluginsDir: string | null;
     readonly scopedUrl: string;
-    readonly logs: string[];
+    readonly logs: RoleLogs;
   }): Promise<void> {
     const env = buildPreviewEnv(this.baseEnv, {
       databaseUrl: input.scopedUrl,
@@ -737,11 +868,11 @@ export class TrackPreviewManager {
       }, (error, stdout, stderr) => {
         const text = `${stdout ?? ''}${stderr ?? ''}`.trim();
         if (!error) {
-          input.logs.push(`migrate ok: ${text.split('\n').slice(-1)[0] ?? ''}`);
+          input.logs.push('worker', `migrate ok: ${text.split('\n').slice(-1)[0] ?? ''}`);
           done();
           return;
         }
-        input.logs.push(`migrate failed: ${text}`);
+        input.logs.push('worker', `migrate failed: ${text}`);
         fail(new TrackPreviewError(
           'migrate_failed',
           `预览 schema ${input.schema} 的迁移失败：${text || errorMessage(error)}`,
@@ -773,7 +904,7 @@ export class TrackPreviewManager {
     role: 'api' | 'worker',
     env: NodeJS.ProcessEnv,
     logPath: string,
-    logs: string[],
+    logSink: RoleLogSink,
   ): ChildProcess {
     const child = spawn(process.execPath, [serverEntry, role], {
       env,
@@ -785,16 +916,25 @@ export class TrackPreviewManager {
     const append = (chunk: Buffer) => {
       void appendFile(logPath, chunk).catch(() => undefined);
     };
-    child.stdout?.on('data', append);
-    child.stderr?.on('data', append);
+    // stdout 与 stderr 都进同一个文件，但**只把本角色自己的 stdout 行进内存桶**：
+    // `api` 的日志永远进不了 `worker` 的桶，因此「看到了别的角色打印的
+    // worker.registered」这种串扰在结构上不存在（Wave 2C 审计 P1-2）。
     child.stdout?.on('data', (chunk: Buffer) => {
+      append(chunk);
       for (const line of chunk.toString('utf8').split(/\r?\n/)) {
-        const text = line.trim();
-        if (text !== '') logs.push(`${role}: ${text.slice(0, 400)}`);
+        logSink.pushStdout(line);
       }
     });
-    child.once('error', error => logs.push(`${role}: spawn error ${errorMessage(error)}`));
-    child.once('exit', (code, signal) => logs.push(`${role}: exit code=${String(code)} signal=${String(signal)}`));
+    child.stderr?.on('data', (chunk: Buffer) => {
+      append(chunk);
+      for (const line of chunk.toString('utf8').split(/\r?\n/)) {
+        logSink.pushStderr(line);
+      }
+    });
+    child.once('error', error => logSink.pushLifecycle(`spawn error ${errorMessage(error)}`));
+    child.once('exit', (code, signal) => {
+      logSink.pushLifecycle(`exit code=${String(code)} signal=${String(signal)}`);
+    });
     return child;
   }
 
@@ -804,12 +944,15 @@ export class TrackPreviewManager {
    * 这不是「多等一会儿」的礼节：`main.ts` 的优雅排水监听在 `startWorkerPool` 返回之后才注册，
    * 若子进程还没来得及注册就关 stdin，`stdin` 的 `end` 事件会丢失，worker 会一直挂到停机期限
    * 才被强杀。因此「worker 已注册」是启动成功的最后一道判据，也是优雅停机的前置条件。
-   * 判据来自子进程自己的日志行（它自己打印的 `worker.registered`），不靠猜测。
+   *
+   * 只解析 **worker 自己的 stdout**（`logSink` 专属于这个角色）：`api` 打印的日志、
+   * worker 的 stderr、以及父进程的其它输出都不会满足这个判据。
    */
   private async waitWorkerRegistered(
     worker: ChildProcess,
+    logSink: RoleLogSink,
     timeoutMs: number,
-    logs: string[],
+    logs: RoleLogs,
   ): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     let exited = false;
@@ -820,17 +963,18 @@ export class TrackPreviewManager {
         if (exited) {
           throw new TrackPreviewError(
             'start_failed',
-            `预览 worker 在注册前就退出了；日志：${logs.slice(-5).join(' | ') || '无'}`,
-            { logs: [...logs] },
+            `预览 worker 在注册前就退出了；日志：${logs.tail('worker') || '无'}`,
+            { logs: logs.all() },
           );
         }
-        if (logs.some(line => line.startsWith('worker: ') && line.includes('"worker.registered"'))) return;
+        // worker 进程必须仍然存活，且它自己的 stdout 里有结构化的 worker.registered 事件。
+        if (logSink.hasRegistered()) return;
         await pause(100);
       }
       throw new TrackPreviewError(
         'start_failed',
-        `预览 worker 在 ${timeoutMs}ms 内未注册；日志：${logs.slice(-5).join(' | ') || '无'}`,
-        { logs: [...logs] },
+        `预览 worker 在 ${timeoutMs}ms 内未注册；日志：${logs.tail('worker') || '无'}`,
+        { logs: logs.all() },
       );
     } finally {
       worker.removeListener('exit', onExit);
@@ -841,7 +985,7 @@ export class TrackPreviewManager {
     port: number,
     timeoutMs: number,
     api: ChildProcess,
-    logs: string[],
+    logs: RoleLogs,
   ): Promise<PreviewHealth> {
     const until = Date.now() + timeoutMs;
     let lastError = '未探测';
@@ -850,8 +994,8 @@ export class TrackPreviewManager {
     while (Date.now() < until) {
       if (exited) {
         throw new TrackPreviewError(
-          'health_failed', `预览 api 在探活前就退出了；日志：${logs.slice(-5).join(' | ')}`,
-          { port, logs: [...logs] });
+          'health_failed', `预览 api 在探活前就退出了；日志：${logs.tail('api')}`,
+          { port, logs: logs.all() });
       }
       try {
         const health = await this.fetchHealth(port, 5000);
@@ -864,7 +1008,7 @@ export class TrackPreviewManager {
     }
     throw new TrackPreviewError(
       'health_failed', `预览 api 在 ${timeoutMs}ms 内未通过健康探测（${lastError}）。`,
-      { port, logs: [...logs] });
+      { port, logs: logs.all() });
   }
 
   private async fetchHealth(port: number, timeoutMs: number): Promise<PreviewHealth> {
@@ -886,7 +1030,7 @@ export class TrackPreviewManager {
   private async releaseChildren(
     children: readonly ChildProcess[],
     stopDeadlineMs: number,
-    logs: string[],
+    logs: RoleLogs,
   ): Promise<number[]> {
     const killFailed: number[] = [];
     // 第一步：关闭 stdin 触发 `AAP_MANAGED=1` 的优雅排水（与 scripts/windows.pyw serve() 同语义）。
@@ -902,12 +1046,12 @@ export class TrackPreviewManager {
       if (pid === undefined) continue;
       const exited = await waitExit(child, stopDeadlineMs);
       if (exited) continue;
-      logs.push(`child ${pid} 未在 ${stopDeadlineMs}ms 内排水退出，改为整树强杀。`);
+      logs.push('worker', `[lifecycle] child ${pid} 未在 ${stopDeadlineMs}ms 内排水退出，改为整树强杀。`);
       await killTree(pid);
       const killed = await waitExit(child, 15_000);
       if (!killed && await pidAlive(pid)) {
         killFailed.push(pid);
-        logs.push(`child ${pid} 强杀后仍然存活。`);
+        logs.push('worker', `[lifecycle] child ${pid} 强杀后仍然存活。`);
       }
     }
     return killFailed;

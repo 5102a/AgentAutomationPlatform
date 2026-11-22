@@ -10,15 +10,15 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
 import {
-  DEV_TRACK_LOCK, DEV_TRACK_STATUSES, DevTrackError, MAX_BATCH_TRACKS, PgDevTracks,
+  DEV_TRACK_LOCK, DEV_TRACK_STATUSES, DevTrackError, INTEGRATION_TRANSITIONS, MAX_BATCH_TRACKS, PgDevTracks,
   normalizeVerification, type VerificationSummary,
 } from '../src/postgres/dev-tracks.ts';
 import {
   DEFAULT_STOP_DEADLINE_MS, MAX_PREVIEW_INSTANCES, PREVIEW_SCHEMA_PATTERN, TrackPreviewError,
-  TrackPreviewManager, assertPreviewSchema, buildPreviewEnv, parsePgArrayLiteral, previewSchemaName,
+  RoleLogs, TrackPreviewManager, assertPreviewSchema, buildPreviewEnv, parsePgArrayLiteral, previewSchemaName,
   probeFreePort, withSearchPath, withoutOptions,
 } from '../src/orchestration/track-preview.ts';
-import type { IntegrationBatchStore } from '../src/orchestration/integration.ts';
+import { runIntegrationBatch, type IntegrationBatchStore } from '../src/orchestration/integration.ts';
 
 /**
  * M5（v14）Wave 1B（`v14b`）· 迁移 015 + `PgDevTracks` + 三重隔离预览运行器。
@@ -326,11 +326,13 @@ test('PgDevTracks enforces its transition table, binds review to headSha and cle
     );
 
     // 终态：integrated 不可放弃。先用真实批次证据把它推到 integrated。
+    // 建行默认强制准入（轨道必须 verified + 评审干净），这条轨道正好满足。
     const batch = await fixture.tracks.beginIntegration({
       batchKey: 'batch-lifecycle', baseSha, trackKeys: ['lifecycle'],
     });
     await fixture.tracks.advanceIntegration(batch.id, { status: 'gating' });
     await fixture.tracks.advanceIntegration(batch.id, { status: 'merging', mergeOrder: [headA] });
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'regressing' });
     await fixture.tracks.advanceIntegration(batch.id, { status: 'ready_for_release', candidateSha: sha40('merge:lifecycle') });
     const integrated = await fixture.tracks.advance(created.id, { status: 'integrated', batchId: batch.id });
     assert.equal(integrated.status, 'integrated');
@@ -593,11 +595,13 @@ test('integration batch persistence keeps status, shas, conflict report and rein
     );
 
     // 另开一个干净批次走到 ready_for_release → released，核对发行字段。
+    // 走到 ready_for_release 前必须先过 regressing（引擎的真实顺序）。
     const clean = await fixture.tracks.beginIntegration({
       batchKey: 'batch-002', baseSha, trackKeys: ['batch-a'],
     });
     await fixture.tracks.advanceIntegration(clean.id, { status: 'gating' });
     await fixture.tracks.advanceIntegration(clean.id, { status: 'merging', mergeOrder: [sha40('clean')] });
+    await fixture.tracks.advanceIntegration(clean.id, { status: 'regressing' });
     const mergeSha = sha40('candidate:batch-002');
     const ready = await fixture.tracks.advanceIntegration(clean.id, {
       status: 'ready_for_release',
@@ -649,6 +653,162 @@ test('integration batch persistence keeps status, shas, conflict report and rein
   }
 });
 
+test('beginIntegration enforces DB-backed admission and markTracksIntegrated flips every participating track atomically', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const fixture = await openFixture('admit');
+  try {
+    const baseSha = sha40('base:admit');
+    const good = await createVerifiedTrack(fixture, 'admit-good', { baseSha });
+
+    // 缺失轨道：建行必须被拒，且不留下占着 batch_key 的行。
+    await assert.rejects(
+      fixture.tracks.beginIntegration({ batchKey: 'admit-missing', baseSha, trackKeys: ['no-such'] }),
+      (error: DevTrackError) => error.reason === 'track_not_integrable',
+    );
+    const leftover = (await fixture.tracks.listIntegrationBatches({ limit: 1000 }))
+      .filter(row => row.batchKey === 'admit-missing');
+    assert.deepEqual(leftover, [], '准入失败不得留下批次行');
+
+    // 未 verified 的轨道同样被拒。
+    const developing = await fixture.tracks.create({
+      trackKey: 'admit-developing', title: '未验证', requirementRef: 'REQ-DEV', baseSha,
+      branch: 'dev/admit-developing', worktreePath: '/worktrees/admit-developing',
+    });
+    await assert.rejects(
+      fixture.tracks.beginIntegration({ batchKey: 'admit-dev', baseSha, trackKeys: [developing.trackKey] }),
+      (error: DevTrackError) => error.reason === 'track_not_integrable',
+    );
+
+    // 评审不干净的轨道被拒（verified 但 readyToMerge=false）。
+    const dirty = await createVerifiedTrack(fixture, 'admit-dirty', { baseSha, readyToMerge: false });
+    await assert.rejects(
+      fixture.tracks.beginIntegration({ batchKey: 'admit-dirty', baseSha, trackKeys: [dirty.trackKey] }),
+      (error: DevTrackError) => error.reason === 'track_not_integrable',
+    );
+
+    // skipAdmissionCheck 只给「纯状态机单测」用：跳过准入可以建行，但轨道仍然要自己走。
+    const skipped = await fixture.tracks.beginIntegration({
+      batchKey: 'admit-skip', baseSha, trackKeys: ['ghost-track'], skipAdmissionCheck: true,
+    });
+    assert.equal(skipped.status, 'pending');
+
+    // 正常路径：建行 → gating → merging → regressing → ready_for_release。
+    const batch = await fixture.tracks.beginIntegration({
+      batchKey: 'admit-ok', baseSha, trackKeys: [good.trackKey],
+    });
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'gating' });
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'merging', mergeOrder: [good.headSha] });
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'regressing' });
+    const candidate = sha40('candidate:admit-ok');
+    await fixture.tracks.advanceIntegration(batch.id, {
+      status: 'ready_for_release', candidateSha: candidate, mergeOrder: [good.headSha],
+    });
+
+    // markTracksIntegrated：用 candidatesSha 定位就绪批次，把参与轨道翻到 integrated。
+    const flipped = await fixture.tracks.markTracksIntegrated([good.trackKey], candidate, batch.id);
+    assert.equal(flipped.length, 1);
+    assert.equal(flipped[0]!.status, 'integrated');
+    assert.ok(flipped[0]!.integratedAt);
+    assert.equal((await fixture.tracks.getByKey(good.trackKey))?.status, 'integrated');
+
+    // 幂等：重复调用不报错、不改时间戳。
+    const again = await fixture.tracks.markTracksIntegrated([good.trackKey], candidate, batch.id);
+    assert.equal(again[0]!.status, 'integrated');
+    assert.equal(again[0]!.integratedAt, flipped[0]!.integratedAt);
+
+    // 候选 SHA 对不上任何就绪批次：拒绝（不能凭一句话把轨道标成已集成）。
+    await assert.rejects(
+      fixture.tracks.markTracksIntegrated([good.trackKey], sha40('candidate:nope')),
+      (error: DevTrackError) => error.reason === 'integration_not_ready',
+    );
+    // 批次里不含这条轨道：同样拒绝。
+    const other = await createVerifiedTrack(fixture, 'admit-other', { baseSha });
+    await assert.rejects(
+      fixture.tracks.markTracksIntegrated([other.trackKey], candidate, batch.id),
+      (error: DevTrackError) => error.reason === 'integration_not_ready',
+    );
+    // 一条成功、一条失败时整批回滚：两个轨道要么都翻、要么都不翻。
+    const second = await createVerifiedTrack(fixture, 'admit-second', { baseSha });
+    const pair = await fixture.tracks.beginIntegration({
+      batchKey: 'admit-pair', baseSha, trackKeys: [other.trackKey, second.trackKey],
+    });
+    await fixture.tracks.advanceIntegration(pair.id, { status: 'gating' });
+    await fixture.tracks.advanceIntegration(pair.id, { status: 'merging', mergeOrder: [other.headSha, second.headSha] });
+    await fixture.tracks.advanceIntegration(pair.id, { status: 'regressing' });
+    const pairCandidate = sha40('candidate:admit-pair');
+    await fixture.tracks.advanceIntegration(pair.id, {
+      status: 'ready_for_release', candidateSha: pairCandidate, mergeOrder: [other.headSha, second.headSha],
+    });
+    // 把 second 打回 rework_required（借助一个失败批次），让它在翻转时必然非法。
+    const failureBatch = await fixture.tracks.beginIntegration({
+      batchKey: 'admit-failure', baseSha, trackKeys: [second.trackKey],
+    });
+    await fixture.tracks.advanceIntegration(failureBatch.id, { status: 'gating' });
+    await fixture.tracks.advanceIntegration(failureBatch.id, { status: 'failed', error: '注入失败' });
+    await fixture.tracks.advance(second.id, { status: 'rework_required', batchId: failureBatch.id });
+    await assert.rejects(
+      fixture.tracks.markTracksIntegrated([other.trackKey, second.trackKey], pairCandidate, pair.id),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+    // 事务回滚：other 仍然是 verified，没有被偷偷翻成 integrated。
+    assert.equal((await fixture.tracks.getByKey(other.trackKey))?.status, 'verified');
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+test('beginIntegration admits a track whose base is an ancestor of the batch base when an ancestor callback is supplied', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const fixture = await openFixture('ancestor');
+  try {
+    const olderBase = sha40('base:ancestor-older');
+    const batchBase = sha40('base:ancestor-batch');
+    // 轨道基线比批次基线**更早**：真实仓库里这是最常见的形态（main 前进过一格，
+    // 轨道从更早的基线拉出来）。有祖先回调时必须放行，否则 engine 永远开不出批次。
+    const track = await createVerifiedTrack(fixture, 'ancestor-track', { baseSha: olderBase });
+    await assert.rejects(
+      fixture.tracks.beginIntegration({
+        batchKey: 'ancestor-nocb', baseSha: batchBase, trackKeys: [track.trackKey],
+      }),
+      (error: DevTrackError) => error.reason === 'track_not_integrable',
+      '没有祖先回调时只有逐字相同的基线能通过',
+    );
+    const admitted = await fixture.tracks.beginIntegration({
+      batchKey: 'ancestor-ok',
+      baseSha: batchBase,
+      trackKeys: [track.trackKey],
+      isAncestor: (ancestor, descendant) => ancestor === olderBase && descendant === batchBase,
+    });
+    assert.equal(admitted.status, 'pending');
+    assert.deepEqual(admitted.trackKeys, [track.trackKey]);
+    // 回调说「不是祖先」时仍然拒绝。
+    await assert.rejects(
+      fixture.tracks.beginIntegration({
+        batchKey: 'ancestor-diverged',
+        baseSha: batchBase,
+        trackKeys: [track.trackKey],
+        isAncestor: () => false,
+      }),
+      (error: DevTrackError) => error.reason === 'track_not_integrable',
+    );
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+test('INTEGRATION_TRANSITIONS allows regressing to ready_for_release and keeps failed terminal paths', () => {
+  // 状态机表与引擎的真实执行顺序必须一致（Wave 2C 审计 P0-1）。
+  assert.ok(INTEGRATION_TRANSITIONS.regressing.includes('ready_for_release'));
+  assert.ok(INTEGRATION_TRANSITIONS.merging.includes('regressing'));
+  assert.ok(INTEGRATION_TRANSITIONS.gating.includes('merging'));
+  assert.deepEqual([...INTEGRATION_TRANSITIONS.pending], ['gating', 'failed', 'aborted']);
+  assert.deepEqual([...INTEGRATION_TRANSITIONS.released], []);
+  assert.deepEqual([...INTEGRATION_TRANSITIONS.aborted], []);
+  assert.deepEqual([...INTEGRATION_TRANSITIONS.failed], ['aborted']);
+});
+
 test('verification normalization never guesses success from a malformed jsonb document', () => {
   assert.deepEqual(normalizeVerification(null), { passed: false, checks: [] });
   assert.deepEqual(normalizeVerification(['x']), { passed: false, checks: [] });
@@ -664,13 +824,24 @@ test('verification normalization never guesses success from a malformed jsonb do
 // ---------------------------------------------------------------- 预览：纯函数级隔离断言
 
 test('preview schema derivation and connection scoping reject public and injection attempts', () => {
-  assert.equal(previewSchemaName('abcdef12-3456'), 'aap_preview_abcdef12_3456');
-  assert.equal(previewSchemaName('Track-Key.With.Dots'), 'aap_preview_track_key_with_dots');
-  // 太短的 trackId 派生不出合法 schema：fail-closed 拒绝，绝不悄悄补位（补位会让
-  // 'x' 与 'x0' 撞到同一个 schema）。
-  assert.throws(() => previewSchemaName('x'), (error: TrackPreviewError) => error.reason === 'schema_invalid');
+  // 可读前缀 + 原始 trackId 的确定性哈希后缀（Wave 2C 审计 P1-1）。
+  assert.match(previewSchemaName('abcdef12-3456'), PREVIEW_SCHEMA_PATTERN);
+  assert.match(previewSchemaName('abcdef12-3456'), /^aap_preview_abcdef12_3456_[a-f0-9]{8}$/);
+  assert.match(previewSchemaName('Track-Key.With.Dots'), /^aap_preview_track_key_with_dots_[a-f0-9]{8}$/);
+  // 派生是确定性的：同一 trackId 永远同一个 schema。
+  assert.equal(previewSchemaName('alpha-1234'), previewSchemaName('alpha-1234'));
   assert.match(previewSchemaName('alpha-1234'), PREVIEW_SCHEMA_PATTERN);
-  // 派生不出合法 schema 时必须报错，而不是回落到 public。
+  // 碰撞负样本：清洗后相同、原始串不同的 trackId 必须落到不同 schema。
+  const collide = ['feat-a', 'feat_a', 'FEAT-A', 'Feat.A', 'feat a'];
+  const derived = collide.map(previewSchemaName);
+  assert.equal(new Set(derived).size, collide.length, `schema 碰撞：${derived.join(', ')}`);
+  for (const schema of derived) assert.match(schema, PREVIEW_SCHEMA_PATTERN);
+  // 长 trackId 截断后仍然不碰撞（后缀取的是完整原始串的哈希）。
+  const longA = `${'a'.repeat(64)}-one`;
+  const longB = `${'a'.repeat(64)}-two`;
+  assert.notEqual(previewSchemaName(longA), previewSchemaName(longB));
+  assert.match(previewSchemaName(longA), PREVIEW_SCHEMA_PATTERN);
+  // 空 trackId 派生不出合法 schema：fail-closed 拒绝，绝不回落到 public。
   assert.throws(() => previewSchemaName(''), (error: TrackPreviewError) => error.reason === 'schema_invalid');
 
   assert.equal(assertPreviewSchema('aap_preview_abcd'), 'aap_preview_abcd');
@@ -707,6 +878,48 @@ test('preview schema derivation and connection scoping reject public and injecti
   assert.equal(env.API_KEY, undefined);
   assert.match(env.AAP_DATABASE_URL, /search_path/);
   assert.notEqual(env.AAP_DATABASE_URL, 'postgresql://prod');
+
+  // 凭据剥离的正反向样本（Wave 2C 审计 P1-7）：库口令、连接串、云密钥一律不得继承，
+  // 而**不含**凭据字样的普通配置必须原样保留（否则剥离就等于把预览配置全清了）。
+  const stripped = buildPreviewEnv({
+    PGPASSWORD: 'pgpass',
+    PGUSER: 'postgres',
+    PGHOST: '127.0.0.1',
+    PGPORT: '55473',
+    PGDATABASE: 'aap',
+    PGPASSFILE: '/tmp/pgpass',
+    DATABASE_URL: 'postgresql://real',
+    REDIS_URL: 'redis://real',
+    AWS_SECRET_ACCESS_KEY: 'aws-secret',
+    AWS_ACCESS_KEY_ID: 'aws-key',
+    MY_PASSWORD_HINT: 'x',
+    GITHUB_TOKEN: 't',
+    SOME_API_KEY: 'k',
+    SERVICE_PRIVATE_KEY: 'p',
+    DB_CREDENTIALS: 'c',
+    KEEP_ME: 'yes',
+    AAP_RELEASE_SHA: 'deadbeef',
+  }, {
+    databaseUrl: withSearchPath('postgresql://u:p@127.0.0.1:5432/db', 'aap_preview_abcd'),
+    port: 18999, artifactDir: '/tmp/x', schema: 'aap_preview_abcd', pluginsDir: null,
+  });
+  for (const key of [
+    'PGPASSWORD', 'PGUSER', 'PGHOST', 'PGPORT', 'PGDATABASE', 'PGPASSFILE',
+    'DATABASE_URL', 'REDIS_URL', 'AWS_SECRET_ACCESS_KEY', 'AWS_ACCESS_KEY_ID',
+    'MY_PASSWORD_HINT', 'GITHUB_TOKEN', 'SOME_API_KEY', 'SERVICE_PRIVATE_KEY', 'DB_CREDENTIALS',
+  ]) {
+    assert.equal(stripped[key], undefined, `${key} 必须被剥离`);
+  }
+  assert.equal(stripped.KEEP_ME, 'yes');
+  assert.equal(stripped.AAP_RELEASE_SHA, 'deadbeef');
+  // extra 里显式注入的凭据同样被剥离：注入入口不是绕过剥离的后门。
+  const injected = buildPreviewEnv({}, {
+    databaseUrl: null, port: 1, artifactDir: '/tmp/x', schema: 'aap_preview_abcd', pluginsDir: null,
+    extra: { PGPASSWORD: 'x', LEAKED_TOKEN: 'y', FINE: 'z' },
+  });
+  assert.equal(injected.PGPASSWORD, undefined);
+  assert.equal(injected.LEAKED_TOKEN, undefined);
+  assert.equal(injected.FINE, 'z');
 
   // `pg` 若不解析 `name[]`，会回传数组字面量：必须解析而不是当成空集。
   assert.deepEqual(parsePgArrayLiteral(['a', 'b']), ['a', 'b']);
@@ -880,6 +1093,62 @@ test('two preview instances run concurrently on distinct ports and isolated sche
   }
 });
 
+test('preview manager refuses a second running instance that would share the same schema', async () => {
+  // 碰撞防线：即便两个 trackId 派生到同一个 schema（哈希碰撞或推导规则改错），也不允许
+  // 两个运行中的实例共用一个 schema（Wave 2C 审计 P1-1）。这里往管理器里注入一条
+  // 「已占用该 schema 的运行中实例」，避免真的起两个服务。
+  const manager = new TrackPreviewManager({ maxInstances: 4, artifactRoot: tmpdir() });
+  const occupant = `occupy-${randomUUID().slice(0, 8)}`;
+  const newcomer = `newcomer-${randomUUID().slice(0, 8)}`;
+  const schema = previewSchemaName(newcomer);
+  const dir = await mkdtemp(join(tmpdir(), 'aap-v14b-occupy-'));
+  const internals = manager as unknown as { running: Map<string, unknown> };
+  internals.running.set(occupant, {
+    trackId: occupant,
+    port: 18999,
+    baseUrl: 'http://127.0.0.1:18999',
+    schema,
+    artifactDir: dir,
+    apiPid: 1,
+    workerPid: 2,
+    health: { ok: true, release: null, checkedAt: new Date().toISOString() },
+    serverEntry: join(dir, 'dist', 'server', 'main.js'),
+    startedAt: new Date().toISOString(),
+  });
+  try {
+    await assert.rejects(
+      manager.startPreview({ trackId: newcomer, worktreePath: dir }),
+      (error: TrackPreviewError) => {
+        assert.equal(error.reason, 'already_running');
+        assert.equal(error.details.schema, schema);
+        assert.equal(error.details.occupiedBy, occupant);
+        return true;
+      },
+    );
+  } finally {
+    internals.running.clear();
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('RoleLogs buckets by role so api output can never satisfy the worker registration check', () => {
+  const logs = new RoleLogs();
+  logs.push('api', '{"event":"worker.registered","workerId":"fake"}');
+  logs.push('worker', 'listening on 18999');
+  assert.match(logs.tail('api'), /worker\.registered/);
+  assert.match(logs.tail('worker'), /listening/);
+  assert.equal(logs.tail('worker').includes('worker.registered'), false);
+  assert.deepEqual(logs.all(), [
+    'api: {"event":"worker.registered","workerId":"fake"}',
+    'worker: listening on 18999',
+  ]);
+  // 桶内上限：只保留最近 200 行。
+  for (let index = 0; index < 250; index += 1) logs.push('api', `line-${index}`);
+  const apiLines = logs.all().filter(line => line.startsWith('api: '));
+  assert.equal(apiLines.length, 200);
+  assert.match(apiLines.at(-1)!, /line-249/);
+});
+
 test('preview manager enforces capacity, unknown-track probes and refuses a missing build', {
   skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
 }, async () => {
@@ -941,3 +1210,177 @@ async function canBind(port: number): Promise<boolean> {
     server.listen({ host: '127.0.0.1', port, exclusive: true }, () => server.close(() => done(true)));
   });
 }
+
+// ---------------------------------------------------------------- 真实仓储 + 引擎联调
+
+/**
+ * P0-4 的真实拓扑回归：**真实 PostgreSQL + 真实 `PgDevTracks`（零 FakeStore）+ 真实
+ * `runIntegrationBatch`**，完整跑通
+ * `pending → gating → merging → regressing → ready_for_release`，并且库里每条参与轨道
+ * 的 `dev_tracks.status` 都是 `integrated`。
+ *
+ * 这里用真实 git 仓库（临时目录），但门禁执行器注入全绿实现：本用例要验证的是
+ * 「仓储状态机 × 推进 main × 轨道翻转」的接线，不是六项门禁命令本身（那是
+ * `integration-workflow.test.ts` 的职责）。
+ */
+test('runIntegrationBatch against a real PgDevTracks walks the full batch state machine and marks every track integrated', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  assert.ok(databaseUrl, '需要 AAP_TEST_DATABASE_URL');
+  const fixture = await openFixture('wire');
+  const gitRoot = await realpath(await mkdtemp(join(tmpdir(), 'aap-v14b-wire-')));
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-v14b-wire-wts-'));
+  const gitBinary = process.platform === 'win32' ? 'C:/Program Files/Git/cmd/git.exe' : 'git';
+  const git = (...args: string[]): Promise<string> => new Promise((done, fail) => {
+    execFile(gitBinary, ['-c', 'commit.gpgsign=false', ...args], {
+      cwd: gitRoot, windowsHide: true, encoding: 'utf8', maxBuffer: 16 * 1024 * 1024,
+    }, (error, stdout) => {
+      if (error) {
+        fail(error);
+        return;
+      }
+      done(String(stdout).trim());
+    });
+  });
+  const writeRepoFiles = async (files: Record<string, string>): Promise<void> => {
+    for (const [path, content] of Object.entries(files)) {
+      const target = join(gitRoot, path);
+      await mkdir(dirname(target), { recursive: true });
+      await writeFile(target, content, 'utf8');
+    }
+  };
+  try {
+    await git('init', '-q', '-b', 'main');
+    await git('config', 'user.name', 'AAP M5 Wire Test');
+    await git('config', 'user.email', 'aap-m5-wire@example.invalid');
+    await git('config', 'commit.gpgsign', 'false');
+    await git('config', 'core.autocrlf', 'false');
+    await writeRepoFiles({
+      'package.json': `${JSON.stringify({
+        name: 'aap-m5-wire-fixture',
+        private: true,
+        type: 'module',
+        scripts: { test: 'node --test --test-isolation=none tests/alpha.test.ts' },
+      }, null, 2)}\n`,
+      'tests/alpha.test.ts': [
+        "import { test } from 'node:test';",
+        "test('alpha', () => {});",
+        '',
+      ].join('\n'),
+      'src/alpha.txt': 'alpha base\n',
+    });
+    await git('add', '-A');
+    await git('commit', '-q', '-m', 'baseline');
+    const baseSha = await git('rev-parse', 'HEAD');
+    // 主仓检出 main：同时覆盖 P0-2 的「检出 main 后推进不脏化」这条路径。
+    assert.equal(await git('symbolic-ref', '-q', 'HEAD'), 'refs/heads/main');
+
+    // 一条真实的特性分支提交（真实 SHA，祖先关系成立）。
+    await git('checkout', '-q', '-b', 'wire-alpha', baseSha);
+    await writeRepoFiles({ 'src/alpha.txt': 'alpha changed\n' });
+    await git('add', '-A');
+    await git('commit', '-q', '-m', 'wire-alpha');
+    const headSha = await git('rev-parse', 'HEAD');
+    await git('checkout', '-q', 'main');
+
+    // 库里造一条走完真实状态机的轨道：developing → verifying → verified + 干净评审。
+    const created = await fixture.tracks.create({
+      trackKey: 'wire-alpha',
+      title: '接线轨道',
+      requirementRef: 'REQ-WIRE',
+      baseSha,
+      branch: 'wire-alpha',
+      worktreePath: '/worktrees/wire-alpha',
+    });
+    await fixture.tracks.advance(created.id, { status: 'verifying', headSha });
+    await fixture.tracks.advance(created.id, {
+      status: 'verified', verification: passedVerification('check', 'build'),
+    });
+    await fixture.pool.query(`
+      UPDATE dev_tracks SET review_ready_to_merge=true, review_p0_count=0, review_p1_count=0, review_digest=$2
+      WHERE id=$1
+    `, [created.id, sha256('review:wire-alpha')]);
+
+    const admission = await fixture.tracks.assertIntegrable(['wire-alpha'], { baseSha });
+    assert.equal(admission.ok, true, JSON.stringify(admission.rejects));
+
+    // 记录每一次状态写入，用来断言引擎真的走完整条状态机。
+    const statuses: string[] = [];
+    const store: IntegrationBatchStore = {
+      beginIntegration: fixture.tracks.beginIntegration.bind(fixture.tracks),
+      advanceIntegration: (id, patch) => {
+        statuses.push(patch.status);
+        return fixture.tracks.advanceIntegration(id, patch);
+      },
+      assertIntegrable: fixture.tracks.assertIntegrable.bind(fixture.tracks),
+      markTracksIntegrated: fixture.tracks.markTracksIntegrated.bind(fixture.tracks),
+    };
+
+    const batchId = randomUUID();
+    const result = await runIntegrationBatch({
+      repoRoot: gitRoot,
+      batch: {
+        batchId,
+        batchKey: `wire-${batchId.slice(0, 8)}`,
+        baseSha,
+        tracks: [{
+          trackId: created.id,
+          trackKey: 'wire-alpha',
+          status: 'verified',
+          baseSha,
+          headSha,
+          reviewReadyToMerge: true,
+          reviewP0Count: 0,
+          verificationPassed: true,
+        }],
+      },
+      store,
+      locks: {
+        async withResource(_key, _owner, _leaseMs, fn) { return fn(); },
+      },
+      gitBinary,
+      installRoot: gitRoot,
+      worktreeRoot,
+      regressionDatabaseUrl: 'postgresql://integration@127.0.0.1:1/isolation',
+      regressionExecutor: async request => ({
+        exitCode: 0, durationMs: 0, failed: 0, skipped: 0, command: `${request.name}（注入）`,
+      }),
+      lockRenewIntervalMs: 60_000,
+    });
+
+    assert.equal(result.status, 'ready_for_release');
+    assert.equal(result.tracksIntegrated, true);
+
+    // 状态机完整走一遍：gating → merging → regressing → ready_for_release。
+    const sequence = statuses.filter(status => status !== 'failed');
+    assert.ok(sequence.includes('gating'), `缺少 gating：${sequence.join(' → ')}`);
+    assert.ok(sequence.includes('merging'), `缺少 merging：${sequence.join(' → ')}`);
+    assert.ok(sequence.includes('regressing'), `缺少 regressing：${sequence.join(' → ')}`);
+    assert.equal(sequence.at(-1), 'ready_for_release', `终态必须是 ready_for_release：${sequence.join(' → ')}`);
+    // 顺序也必须正确：gating 在 merging 之前，merging 在 regressing 之前。
+    assert.ok(sequence.indexOf('gating') < sequence.indexOf('merging'), sequence.join(' → '));
+    assert.ok(sequence.indexOf('merging') < sequence.indexOf('regressing'), sequence.join(' → '));
+
+    // 库里的批次行：ready_for_release + 候选提交。
+    const batchRow = await fixture.tracks.getIntegration(batchId);
+    assert.ok(batchRow);
+    assert.equal(batchRow.status, 'ready_for_release');
+    assert.equal(batchRow.candidateSha, result.integratedSha);
+    assert.ok(batchRow.readyAt);
+
+    // 关键断言：库里参与轨道真的被翻成 integrated。
+    const trackRow = await fixture.tracks.getByKey('wire-alpha');
+    assert.ok(trackRow);
+    assert.equal(trackRow.status, 'integrated');
+    assert.ok(trackRow.integratedAt, 'integrated 必须落 integrated_at');
+
+    // main 被推进到候选提交，且主仓工作区干净（P0-2 同一条路径）。
+    assert.equal(await git('rev-parse', 'refs/heads/main'), result.integratedSha);
+    assert.equal(await git('rev-parse', 'HEAD'), result.integratedSha);
+    assert.equal(await git('status', '--porcelain', '--untracked-files=all'), '');
+  } finally {
+    await closeFixture(fixture);
+    await rm(gitRoot, { recursive: true, force: true, maxRetries: 5 });
+    await rm(worktreeRoot, { recursive: true, force: true, maxRetries: 5 });
+  }
+});
