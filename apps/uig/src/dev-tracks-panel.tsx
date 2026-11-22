@@ -1,18 +1,16 @@
-import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useState, type FormEvent } from 'react';
 import { GitBranch, GitMerge, Layers } from 'lucide-react';
 import {
   ApiError,
   createClient,
-  type DevTrackListView,
-  type DevTrackStatus,
   type DevTrackView,
-  type IntegrationBatchListView,
-  type IntegrationBatchStatus,
   type IntegrationBatchView,
   type IntegrationRegressionView,
   type TrackPreviewView,
 } from '@aap/sdk';
+import { devTrackStatusLabels, integrationBatchStatusLabels } from './labels.ts';
 import { fullStampTime, shortHash } from './lib/format.ts';
+import { failureCauseLabel, projectionLabel, useProjection } from './lib/use-projection.ts';
 import { Button } from './components/ui/button.tsx';
 import { Card } from './components/ui/card.tsx';
 import { Field } from './components/ui/input.tsx';
@@ -21,25 +19,11 @@ import { StatusUnknown, UNKNOWN_STATE_LABEL } from './components/ui/status-unkno
 
 const client = createClient();
 
-const trackStatusLabels: Record<DevTrackStatus, string> = {
-  developing: '开发中',
-  verifying: '验证中',
-  verified: '已验证',
-  rework_required: '需返工',
-  abandoned: '已放弃',
-  integrated: '已集成',
-};
-
-const batchStatusLabels: Record<IntegrationBatchStatus, string> = {
-  pending: '待执行',
-  gating: '门禁中',
-  merging: '合流中',
-  regressing: '全量回归中',
-  ready_for_release: '等待人工发版',
-  released: '已上线',
-  failed: '失败',
-  aborted: '已中止',
-};
+/**
+ * 轨道与批次状态文案来自 `./labels.ts`（全站状态文案的唯一真相源）。
+ * 这里不再各写一份 `Record<Status, string>`——此前两份副本逐字节相同，
+ * 改动时却要靠人去同步。
+ */
 
 /**
  * 上线前六类硬门禁的固定顺序与展示名。
@@ -71,27 +55,10 @@ const gateStateLabels: Record<GateState, string> = {
 };
 
 /**
- * 单个只读区块的三态。`data === null` 表示「还没读到或读取失败」，
- * 绝不能当成「空列表」——把未知说成空，运维会以为「没有并行开发版本」，
- * 而真相是「读不到」。这与 `PlatformRuntimePanel` 的口径完全一致。
+ * 两块只读投影的三态由 `lib/use-projection.ts` 统一表达：`data === null` 表示
+ * 「还没读到或读取失败」，绝不能当成「空列表」——把未知说成空，运维会以为
+ * 「没有并行开发版本」，而真相是「读不到」。这与 `PlatformRuntimePanel` 同源。
  */
-interface BlockState<T> {
-  data: T | null;
-  loading: boolean;
-  failed: boolean;
-  error: string;
-}
-
-function emptyBlock<T>(): BlockState<T> {
-  return { data: null, loading: false, failed: false, error: '' };
-}
-
-function blockLabel<T>(block: BlockState<T>): string {
-  if (block.loading) return '读取中…';
-  if (block.failed) return UNKNOWN_STATE_LABEL;
-  if (block.data === null) return '尚未读取';
-  return '';
-}
 
 function shortSha(sha: string | null): string {
   if (!sha) return '—';
@@ -189,68 +156,41 @@ const EMPTY_FORM: CreateForm = {
  */
 export function DevTracksPanel() {
   const [open, setOpen] = useState(false);
-  const [tracks, setTracks] = useState<BlockState<DevTrackListView>>(emptyBlock);
-  const [integrations, setIntegrations] = useState<BlockState<IntegrationBatchListView>>(emptyBlock);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
   const [actionError, setActionError] = useState('');
   const [selectedKeys, setSelectedKeys] = useState<string[]>([]);
   const [form, setForm] = useState<CreateForm>(EMPTY_FORM);
-  const controller = useRef<AbortController | null>(null);
 
-  const loadTracks = useCallback(async (signal?: AbortSignal) => {
-    setTracks(current => ({ ...current, loading: true, error: '' }));
-    try {
-      const next = await client.listDevTracks({}, signal);
-      if (signal?.aborted) return;
-      setTracks({ data: next, loading: false, failed: false, error: '' });
-    } catch (failure) {
-      if (signal?.aborted) return;
-      // 作废旧快照：读取失败后旧数据不再是权威状态。
-      setTracks({
-        data: null,
-        loading: false,
-        failed: true,
-        error: failure instanceof Error ? failure.message : '并行开发版本暂时无法读取。',
-      });
-    }
-  }, []);
+  // 两块只读投影各一个 TanStack Query：`enabled: open` 是折叠态零请求的唯一表达
+  // （`enabled: false` 不发请求、不在聚焦时补发），单块失败不连坐另一块。
+  // `staleTime: 0` 让每次展开都真正重读一次，与迁移前「展开即读取」逐字一致。
+  const tracks = useProjection({
+    queryKey: ['dev-tracks', 'panel'],
+    queryFn: signal => client.listDevTracks({}, signal),
+    enabled: open,
+    fallbackMessage: '并行开发版本暂时无法读取。',
+    staleTime: 0,
+  });
+  const integrations = useProjection({
+    queryKey: ['integrations', 'panel'],
+    queryFn: signal => client.listIntegrationBatches({}, signal),
+    enabled: open,
+    fallbackMessage: '集成合流批次暂时无法读取。',
+    staleTime: 0,
+  });
 
-  const loadIntegrations = useCallback(async (signal?: AbortSignal) => {
-    setIntegrations(current => ({ ...current, loading: true, error: '' }));
-    try {
-      const next = await client.listIntegrationBatches({}, signal);
-      if (signal?.aborted) return;
-      setIntegrations({ data: next, loading: false, failed: false, error: '' });
-    } catch (failure) {
-      if (signal?.aborted) return;
-      setIntegrations({
-        data: null,
-        loading: false,
-        failed: true,
-        error: failure instanceof Error ? failure.message : '集成合流批次暂时无法读取。',
-      });
-    }
-  }, []);
-
+  const reloadTracks = tracks.reload;
+  const reloadIntegrations = integrations.reload;
+  // 两块只读投影并发重读：互不阻塞，单块失败不影响另外一块。
   const reload = useCallback(async () => {
-    controller.current?.abort();
-    const next = new AbortController();
-    controller.current = next;
-    // 两块只读投影并发读取：互不阻塞，单块失败不影响另外一块。
-    await Promise.all([loadTracks(next.signal), loadIntegrations(next.signal)]);
-  }, [loadTracks, loadIntegrations]);
-
-  useEffect(() => {
-    if (!open) return;
-    void reload();
-    return () => controller.current?.abort();
-  }, [open, reload]);
+    await Promise.all([reloadTracks(), reloadIntegrations()]);
+  }, [reloadTracks, reloadIntegrations]);
 
   const trackData = tracks.data;
   const integrationData = integrations.data;
-  const trackLabel = blockLabel(tracks);
-  const integrationLabel = blockLabel(integrations);
+  const trackLabel = projectionLabel(tracks);
+  const integrationLabel = projectionLabel(integrations);
 
   // 两块都读到真实快照、且没有写操作在途时才允许写。任一块未知即整体 fail-closed：
   // 这不是保守过头——预览启停与集成触发都会产生真实的进程 / 提交副作用，
@@ -322,7 +262,7 @@ export function DevTracksPanel() {
         `create-${form.trackKey.trim()}`,
       );
       setFeedback(
-        `已创建开发版本 ${created.trackKey}（状态 ${trackStatusLabels[created.status]}，基线 ${shortSha(created.baseSha)}）。`,
+        `已创建开发版本 ${created.trackKey}（状态 ${devTrackStatusLabels[created.status]}，基线 ${shortSha(created.baseSha)}）。`,
       );
       setForm(EMPTY_FORM);
       await reload();
@@ -358,7 +298,7 @@ export function DevTracksPanel() {
         );
         setSelectedKeys([]);
       } else {
-        const status = response.batch === null ? '未知' : batchStatusLabels[response.batch.status];
+        const status = response.batch === null ? '未知' : integrationBatchStatusLabels[response.batch.status];
         setFeedback(`批次 ${response.batch?.batchKey ?? batchKey} 已创建（状态 ${status}），由运行器继续执行。`);
       }
       await reload();
@@ -457,7 +397,7 @@ export function DevTracksPanel() {
             {trackLabel !== '' && (
               <p className="runtime-note" data-testid="dev-tracks-unknown">
                 {trackLabel}
-                {tracks.error ? `：${tracks.error}` : ''}
+                {tracks.error ? `：${failureCauseLabel(tracks)}（${tracks.error}）` : ''}
               </p>
             )}
             {trackData && (
@@ -533,7 +473,7 @@ export function DevTracksPanel() {
                                 <code>{track.trackKey}</code>
                                 <div className="muted">{track.title}</div>
                               </td>
-                              <td data-value={track.status}>{trackStatusLabels[track.status]}</td>
+                              <td data-value={track.status}>{devTrackStatusLabels[track.status]}</td>
                               <td>
                                 <code className="dev-branch" title={track.branch}>
                                   {track.branch}
@@ -725,7 +665,7 @@ export function DevTracksPanel() {
             {integrationLabel !== '' && (
               <p className="runtime-note" data-testid="integration-unknown">
                 {integrationLabel}
-                {integrations.error ? `：${integrations.error}` : ''}
+                {integrations.error ? `：${failureCauseLabel(integrations)}（${integrations.error}）` : ''}
               </p>
             )}
             <p className="runtime-redline" role="note" data-testid="integration-redline">
@@ -775,7 +715,7 @@ export function DevTracksPanel() {
                           <div className="dev-batch-head">
                             <code>{batch.batchKey}</code>
                             <span className="dev-batch-status" data-value={batch.status}>
-                              {batchStatusLabels[batch.status]}
+                              {integrationBatchStatusLabels[batch.status]}
                             </span>
                             <span className="muted">
                               再整合轮次 {batch.attempt - 1} / {batch.reintegration.length} 条记录

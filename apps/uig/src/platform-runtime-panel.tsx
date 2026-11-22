@@ -1,19 +1,17 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useState } from 'react';
 import { Cpu, Gauge, Puzzle } from 'lucide-react';
 import {
   createClient,
-  type DomainPluginCatalogView,
   type OptimizerAllocationReason,
-  type OptimizerTracksView,
   type ReapWorkersResult,
-  type WorkerListView,
   type WorkerStatus,
 } from '@aap/sdk';
 import { fullStampTime, shortHash } from './lib/format.ts';
+import { failureCauseLabel, projectionLabel, useProjection } from './lib/use-projection.ts';
 import { Button } from './components/ui/button.tsx';
 import { Card } from './components/ui/card.tsx';
 import { EmptyState } from './components/ui/empty-state.tsx';
-import { StatusUnknown, UNKNOWN_STATE_LABEL } from './components/ui/status-unknown.tsx';
+import { StatusUnknown } from './components/ui/status-unknown.tsx';
 
 const client = createClient();
 
@@ -30,26 +28,11 @@ const allocationReasonLabels: Record<OptimizerAllocationReason, string> = {
 };
 
 /**
- * 单个只读区块的三态。`data === null` 表示「还没读到或读取失败」，
- * 绝不能当成「空列表」或「健康」——把未知说成空，运维会以为能力已装配但没数据。
+ * 单个只读区块的三态由 `lib/use-projection.ts` 的 `ProjectionState` 统一表达
+ * （`data === null` 表示「还没读到或读取失败」，绝不能当成「空列表」或「健康」）。
+ * 此前本面板与 `DevTracksPanel` 各抄了一份 `BlockState` / `emptyBlock` /
+ * `blockLabel`，现在三块观测与并行开发面板共用同一个 `useProjection`。
  */
-interface BlockState<T> {
-  data: T | null;
-  loading: boolean;
-  failed: boolean;
-  error: string;
-}
-
-function emptyBlock<T>(): BlockState<T> {
-  return { data: null, loading: false, failed: false, error: '' };
-}
-
-function blockLabel<T>(block: BlockState<T>): string {
-  if (block.loading) return '读取中…';
-  if (block.failed) return UNKNOWN_STATE_LABEL;
-  if (block.data === null) return '尚未读取';
-  return '';
-}
 
 interface DrainReceipt {
   workerId: string;
@@ -82,81 +65,45 @@ interface DrainReceipt {
  */
 export function PlatformRuntimePanel() {
   const [open, setOpen] = useState(false);
-  const [workers, setWorkers] = useState<BlockState<WorkerListView>>(emptyBlock);
-  const [plugins, setPlugins] = useState<BlockState<DomainPluginCatalogView>>(emptyBlock);
-  const [optimizer, setOptimizer] = useState<BlockState<OptimizerTracksView>>(emptyBlock);
   const [busy, setBusy] = useState<string | null>(null);
   const [feedback, setFeedback] = useState('');
   const [actionError, setActionError] = useState('');
   const [drainReceipt, setDrainReceipt] = useState<DrainReceipt | null>(null);
   const [reapReceipt, setReapReceipt] = useState<ReapWorkersResult | null>(null);
-  const controller = useRef<AbortController | null>(null);
 
-  const loadWorkers = useCallback(async (signal?: AbortSignal) => {
-    setWorkers(current => ({ ...current, loading: true, error: '' }));
-    try {
-      const next = await client.listWorkers(undefined, signal);
-      if (signal?.aborted) return;
-      setWorkers({ data: next, loading: false, failed: false, error: '' });
-    } catch (failure) {
-      if (signal?.aborted) return;
-      // 作废旧快照：读取失败后旧数据不再是权威状态。
-      setWorkers({
-        data: null,
-        loading: false,
-        failed: true,
-        error: failure instanceof Error ? failure.message : 'Worker 池暂时无法读取。',
-      });
-    }
-  }, []);
+  // 三块只读投影各自一个 TanStack Query：`enabled: open` 是折叠态零请求的唯一表达
+  // （`enabled: false` 时不发请求、不在聚焦时补发），单块失败不连坐另外两块。
+  // `staleTime: 0` 让每次展开都真正重读一次，与迁移前「展开即读取」逐字一致。
+  const workers = useProjection({
+    queryKey: ['workers', 'panel'],
+    queryFn: signal => client.listWorkers(undefined, signal),
+    enabled: open,
+    fallbackMessage: 'Worker 池暂时无法读取。',
+    staleTime: 0,
+  });
+  const plugins = useProjection({
+    queryKey: ['plugins', 'panel'],
+    queryFn: signal => client.listDomainPlugins(signal),
+    enabled: open,
+    fallbackMessage: '领域插件目录暂时无法读取。',
+    staleTime: 0,
+  });
+  const optimizer = useProjection({
+    queryKey: ['optimizer', 'panel'],
+    queryFn: signal => client.getOptimizerTracks(signal),
+    enabled: open,
+    fallbackMessage: '多轨优化器状态暂时无法读取。',
+    staleTime: 0,
+  });
 
-  const loadPlugins = useCallback(async (signal?: AbortSignal) => {
-    setPlugins(current => ({ ...current, loading: true, error: '' }));
-    try {
-      const next = await client.listDomainPlugins(signal);
-      if (signal?.aborted) return;
-      setPlugins({ data: next, loading: false, failed: false, error: '' });
-    } catch (failure) {
-      if (signal?.aborted) return;
-      setPlugins({
-        data: null,
-        loading: false,
-        failed: true,
-        error: failure instanceof Error ? failure.message : '领域插件目录暂时无法读取。',
-      });
-    }
-  }, []);
-
-  const loadOptimizer = useCallback(async (signal?: AbortSignal) => {
-    setOptimizer(current => ({ ...current, loading: true, error: '' }));
-    try {
-      const next = await client.getOptimizerTracks(signal);
-      if (signal?.aborted) return;
-      setOptimizer({ data: next, loading: false, failed: false, error: '' });
-    } catch (failure) {
-      if (signal?.aborted) return;
-      setOptimizer({
-        data: null,
-        loading: false,
-        failed: true,
-        error: failure instanceof Error ? failure.message : '多轨优化器状态暂时无法读取。',
-      });
-    }
-  }, []);
-
+  // 三块并发重读：互不阻塞，单块失败不影响另外两块。
+  // `reload` 是 `useProjection` 返回的稳定回调，直接取用即可保持依赖稳定。
+  const reloadWorkers = workers.reload;
+  const reloadPlugins = plugins.reload;
+  const reloadOptimizer = optimizer.reload;
   const reload = useCallback(async () => {
-    controller.current?.abort();
-    const next = new AbortController();
-    controller.current = next;
-    // 三块只读投影并发读取：互不阻塞，单块失败不影响另外两块。
-    await Promise.all([loadWorkers(next.signal), loadPlugins(next.signal), loadOptimizer(next.signal)]);
-  }, [loadWorkers, loadPlugins, loadOptimizer]);
-
-  useEffect(() => {
-    if (!open) return;
-    void reload();
-    return () => controller.current?.abort();
-  }, [open, reload]);
+    await Promise.all([reloadWorkers(), reloadPlugins(), reloadOptimizer()]);
+  }, [reloadWorkers, reloadPlugins, reloadOptimizer]);
 
   async function drain(workerId: string) {
     if (busy !== null || workers.data === null) return;
@@ -166,11 +113,13 @@ export function PlatformRuntimePanel() {
     try {
       const receipt = await client.drainWorker(workerId);
       // 回读确认：排水是粘性状态，必须由服务端最新列表确认，而不是相信回执本身。
-      const reread = await client.listWorkers();
-      setWorkers({ data: reread, loading: false, failed: false, error: '' });
-      const confirmed = reread.workers.find(worker => worker.workerId === workerId)?.status !== 'active';
+      // 回读走缓存刷新，界面读到的就是这份最新快照（同一份数据不出现两个来源）。
+      const reread = await reloadWorkers();
+      const confirmed = reread?.workers.find(worker => worker.workerId === workerId)?.status !== 'active';
       setDrainReceipt({ workerId, status: receipt.status, confirmed, at: new Date().toISOString() });
-      if (confirmed) {
+      if (reread === null) {
+        setActionError(`排水回执已收到，但服务端回读失败，无法确认 ${workerId} 是否已停止领单；请重新读取。`);
+      } else if (confirmed) {
         setFeedback(`已请求 ${workerId} 优雅排水：不再领新单，在途步骤照常完成。`);
       } else {
         setActionError(`回读与服务端回执不一致：${workerId} 仍处于活跃状态，请重新读取确认。`);
@@ -190,7 +139,7 @@ export function PlatformRuntimePanel() {
     try {
       const receipt = await client.reapDeadWorkers();
       setReapReceipt(receipt);
-      await loadWorkers();
+      await reloadWorkers();
       setFeedback(
         receipt.reapedWorkers.length === 0
           ? '回收完成：没有心跳超时的 Worker，未释放任何在途步骤。'
@@ -208,9 +157,9 @@ export function PlatformRuntimePanel() {
   // 未确认 Worker 状态时不允许发起任何变更：盲排水会停掉一座可能本就健康的 Worker，
   // 盲回收会释放可能仍在执行的在途租约。
   const canMutate = busy === null && workerData !== null;
-  const workerLabel = blockLabel(workers);
-  const pluginLabel = blockLabel(plugins);
-  const optimizerLabel = blockLabel(optimizer);
+  const workerLabel = projectionLabel(workers);
+  const pluginLabel = projectionLabel(plugins);
+  const optimizerLabel = projectionLabel(optimizer);
   const pluginData = plugins.data;
   const optimizerData = optimizer.data;
   const externalActionBlocked = pluginData?.rejected.some(item => item.reason === 'external_action_guard_required') ?? false;
@@ -274,7 +223,7 @@ export function PlatformRuntimePanel() {
             {workerLabel !== '' && (
               <p className="runtime-note" data-testid="workers-unknown">
                 {workerLabel}
-                {workers.error ? `：${workers.error}` : ''}
+                {workers.error ? `：${failureCauseLabel(workers)}（${workers.error}）` : ''}
               </p>
             )}
             {workerData && (
@@ -412,7 +361,7 @@ export function PlatformRuntimePanel() {
             {pluginLabel !== '' && (
               <p className="runtime-note" data-testid="plugins-unknown">
                 {pluginLabel}
-                {plugins.error ? `：${plugins.error}` : ''}
+                {plugins.error ? `：${failureCauseLabel(plugins)}（${plugins.error}）` : ''}
               </p>
             )}
             <p className="runtime-redline" role="note" data-testid="plugin-external-notice" data-blocked={externalActionBlocked}>
@@ -509,7 +458,7 @@ export function PlatformRuntimePanel() {
             {optimizerLabel !== '' && (
               <p className="runtime-note" data-testid="optimizer-unknown">
                 {optimizerLabel}
-                {optimizer.error ? `：${optimizer.error}` : ''}
+                {optimizer.error ? `：${failureCauseLabel(optimizer)}（${optimizer.error}）` : ''}
               </p>
             )}
             <p className="runtime-redline" role="note" data-testid="optimizer-redline">

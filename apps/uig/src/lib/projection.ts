@@ -141,14 +141,14 @@ export function availabilityMessage(availability: Availability, detail: string):
 /** 与 `tokens.css` 的语义状态色一一对应；抽屉与街区据此上色。 */
 export type Tone = 'neutral' | 'ready' | 'running' | 'attention' | 'danger' | 'muted';
 
-export const TASK_STATUS_LABELS: Record<TaskStatus, string> = {
-  queued: '待执行',
-  running: '进行中',
-  review: '待你验收',
-  delivered: '已交付',
-  rejected: '已退回',
-  failed: '失败',
-};
+/**
+ * 任务状态文案的唯一真相源在 `../labels.ts`。
+ *
+ * 这里只做**转出**（re-export），不再是第二份定义：工厂办公室铭牌、拟人抽屉与
+ * 拓扑节点都从这里取，文案改一处全站生效。`export { … as … }` 不引入本地绑定，
+ * 因此与同文件里其它导出不会有命名冲突。
+ */
+export { taskStatusLabels as TASK_STATUS_LABELS } from '../labels.ts';
 
 export const TASK_STATUS_TONES: Record<TaskStatus, Tone> = {
   queued: 'neutral',

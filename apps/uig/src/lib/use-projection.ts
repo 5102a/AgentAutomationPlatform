@@ -12,6 +12,13 @@ export interface ProjectionState<T> {
   loading: boolean;
   failed: boolean;
   error: string;
+  /**
+   * 最近一次失败的 HTTP 状态码（只有服务端确实回过状态码时才有值）。
+   *
+   * 503 与其它失败在界面上的含义不同：503 是「本机未装配该能力」，网络错误是
+   * 「这次没读到」。两者都要熄灯，但文案与后续动作不同，所以状态码要能被调用点读到。
+   */
+  status?: number;
 }
 
 export interface ProjectionOptions<T> {
@@ -25,6 +32,11 @@ export interface ProjectionOptions<T> {
   enabled: boolean;
   /** 读取失败时的兜底文案（服务端没给 message 时才用）。 */
   fallbackMessage: string;
+  /**
+   * 缓存新鲜期。折叠面板传 `0`：每次展开（`enabled` 由 false 变 true）都重新读取一次，
+   * 与迁移前「展开即读取」的语义逐字一致；`reload()` 也始终强制重读，不受它影响。
+   */
+  staleTime?: number;
 }
 
 export interface ProjectionResult<T> extends ProjectionState<T> {
@@ -44,9 +56,15 @@ export function useProjection<T>({
   queryFn,
   enabled,
   fallbackMessage,
+  staleTime,
 }: ProjectionOptions<T>): ProjectionResult<T> {
   const client = useQueryClient();
-  const query = useQuery({ queryKey, queryFn: ({ signal }) => queryFn(signal), enabled });
+  const query = useQuery({
+    queryKey,
+    queryFn: ({ signal }) => queryFn(signal),
+    enabled,
+    ...(staleTime === undefined ? {} : { staleTime }),
+  });
 
   // 失败即作废旧快照：绝不把过期数据继续当权威状态展示。
   const data = query.isError ? null : (query.data ?? null);
@@ -59,6 +77,8 @@ export function useProjection<T>({
     : failed
       ? fallbackMessage
       : '';
+  // 状态码同样只在失败时提供：成功快照不该带一个「上次失败过」的残留值。
+  const status = query.isError ? readStatus(query.error) : undefined;
 
   const reload = useCallback(async (): Promise<T | null> => {
     try {
@@ -70,7 +90,14 @@ export function useProjection<T>({
     }
   }, [client, queryKey, queryFn]);
 
-  return { data, loading, failed, error, reload };
+  return { data, loading, failed, error, status, reload };
+}
+
+/** 从异常里取 HTTP 状态码（`@aap/sdk` 的 `ApiError` 与同形对象都认）。 */
+function readStatus(error: unknown): number | undefined {
+  if (error === null || typeof error !== 'object' || !('status' in error)) return undefined;
+  const status = Number((error as { status: unknown }).status);
+  return Number.isFinite(status) ? status : undefined;
 }
 
 /** 三态标签：读取中 / 状态未知 / 尚未读取 / 已读到（空串表示已读到）。 */
@@ -79,4 +106,16 @@ export function projectionLabel<T>(state: ProjectionState<T>): string {
   if (state.failed) return '状态未知（读取失败）';
   if (state.data === null) return '尚未读取';
   return '';
+}
+
+/**
+ * 失败原因的「性质」前缀，用于和**服务端原文**拼在一起。
+ *
+ * 503 和其它失败都要熄灯，但处置完全不同：503 是「本机没装配这条能力」，
+ * 重试也不会好；网络错误 / 5xx 是「这次没读到」，点「重新读取」有意义。
+ * 服务端 message 始终原样跟在后面，绝不因为多一个前缀而改写它。
+ */
+export function failureCauseLabel<T>(state: ProjectionState<T>): string {
+  if (!state.failed) return '';
+  return state.status === 503 ? '本机未装配该能力' : '读取失败';
 }

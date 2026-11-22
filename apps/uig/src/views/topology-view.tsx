@@ -17,8 +17,8 @@ import { Skeleton } from '../components/ui/skeleton.tsx';
  * const TopologyView = lazy(() => import('./views/topology-view.tsx'));
  * ```
  *
- * 导出名与签名保持与 `main.tsx` 现有写法兼容（无 props 的命名导出），
- * 因此接入方只需要把 `SoonView` 换成 `TopologyView`，不涉及任何 props 迁移。
+ * 导出名与签名保持与 `main.tsx` 现有写法兼容：一个无 props 的命名导出，
+ * 接入方 `import { TopologyView }` 即可，不涉及任何 props 迁移。
  */
 
 // 固定引用：`lazy()` 必须拿到稳定的构造函数，写在模块作用域而不是组件体内。

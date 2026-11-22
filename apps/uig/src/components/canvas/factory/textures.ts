@@ -1,4 +1,13 @@
-import { CanvasTexture, NearestFilter, RepeatWrapping, SRGBColorSpace, type Texture } from 'three';
+import {
+  CanvasTexture,
+  DataTexture,
+  NearestFilter,
+  RepeatWrapping,
+  RGBAFormat,
+  SRGBColorSpace,
+  UnsignedByteType,
+  type Texture,
+} from 'three';
 import { PALETTE } from './palette.ts';
 
 /**
@@ -15,6 +24,25 @@ import { PALETTE } from './palette.ts';
 export const FLOOR_TILE_WORLD = 4;
 
 /**
+ * 无 DOM 环境（SSR、单测、Worker）的兜底贴图。
+ *
+ * 这里以前写的是 `new CanvasTexture(undefined as unknown as HTMLCanvasElement)`：
+ * 那个强转把一个**不存在的** canvas 硬塞进 `CanvasTexture`，类型检查被绕过，
+ * 运行时拿到的是一个 `image === undefined` 的纹理——任何 `texture.image.width`
+ * 的读取都会炸，而且报错点离这里很远。
+ *
+ * 改成 `DataTexture`：它是一个类型完整的真实纹理（1×1 全透明 RGBA），
+ * `image` 是一个真实的 `{ data, width, height }`，渲染器按正常路径处理即可。
+ * 同时显式 `needsUpdate = true`，否则 1×1 数据不会上传到 GPU。
+ */
+function createFallbackTexture(): Texture {
+  const texture = new DataTexture(new Uint8Array([0, 0, 0, 0]), 1, 1, RGBAFormat, UnsignedByteType);
+  texture.colorSpace = SRGBColorSpace;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+/**
  * 深空金属网格地砖。
  *
  * 尺寸 256×256：一个 tile 里画 8×8 个小格 + 4 道粗网格 + 四角角标。
@@ -24,12 +52,8 @@ export const FLOOR_TILE_WORLD = 4;
 export function createFloorTexture(): Texture {
   const size = 256;
   const canvas = typeof document === 'undefined' ? null : document.createElement('canvas');
-  if (canvas === null) {
-    // 服务端/无 DOM 环境（SSR、单测）返回一张 1×1 的空纹理，绝不抛错。
-    const fallback = new CanvasTexture(undefined as unknown as HTMLCanvasElement);
-    fallback.colorSpace = SRGBColorSpace;
-    return fallback;
-  }
+  // 服务端 / 无头环境没有 DOM：返回 1×1 兜底纹理，绝不抛错、也绝不伪造 canvas。
+  if (canvas === null) return createFallbackTexture();
   canvas.width = size;
   canvas.height = size;
   const ctx = canvas.getContext('2d');
@@ -108,7 +132,8 @@ export function createHoloTexture(): Texture {
   const width = 64;
   const height = 64;
   const canvas = typeof document === 'undefined' ? null : document.createElement('canvas');
-  if (canvas === null) return new CanvasTexture(undefined as unknown as HTMLCanvasElement);
+  // 与地砖同口径：无 DOM 时给 1×1 兜底纹理，不做 `undefined as unknown as …` 强转。
+  if (canvas === null) return createFallbackTexture();
   canvas.width = width;
   canvas.height = height;
   const ctx = canvas.getContext('2d');

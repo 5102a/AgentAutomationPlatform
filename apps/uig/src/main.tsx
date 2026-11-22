@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
-import { QueryClientProvider } from '@tanstack/react-query';
+import { QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowUpRight,
   Download,
@@ -123,10 +123,17 @@ interface WorkbenchProps {
   onNavigate: (view: ViewId) => void;
   /** 由壳层提供，保证收件箱角标与顶栏一致。 */
   onInbox: (inbox: DecisionInboxView | null) => void;
+  /**
+   * 每次拿到新的看板快照就推一份给壳层。
+   *
+   * 壳层用这份快照喂命令面板的任务列表与顶栏角标；只靠壳层自己在挂载时读一次，
+   * 切到其它视图后命令面板里的任务就会永久停在首帧，既没有新任务也看不到状态变化。
+   */
+  onBoard: (board: Workbench) => void;
   dispatchFocusToken: number;
 }
 
-function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken }: WorkbenchProps) {
+function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchFocusToken }: WorkbenchProps) {
   const persona = usePersonaSources();
   const [board, setBoard] = useState<Workbench | null>(null);
   // 平台遥测只保留一条读取链路：数据层按 7000ms 读 `/observability`（沿用迁移前的
@@ -157,15 +164,21 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken
     window.dispatchEvent(new CustomEvent('aap:connection', { detail: connected }));
   }, [connected]);
 
-  const refreshBoard = useCallback(async (signal?: AbortSignal) => {
-    try {
-      const next = await client.getWorkbench(signal);
-      setBoard(next);
-      setConnected(true);
-    } catch {
-      if (!signal?.aborted) setConnected(false);
-    }
-  }, []);
+  const refreshBoard = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const next = await client.getWorkbench(signal);
+        setBoard(next);
+        // 同一份快照既留在本视图，也交给壳层（命令面板 + 顶栏），
+        // 不让壳层再发一次 `/workbench`。
+        onBoard(next);
+        setConnected(true);
+      } catch {
+        if (!signal?.aborted) setConnected(false);
+      }
+    },
+    [onBoard],
+  );
 
   const refreshInbox = useCallback(
     async (signal?: AbortSignal) => {
@@ -849,29 +862,6 @@ function App() {
     }
   }, [railExpanded]);
 
-  // 顶栏需要一份稳定的看板快照（任务列表用于命令面板与角标）。
-  useEffect(() => {
-    const controller = new AbortController();
-    const load = async () => {
-      try {
-        setBoard(await client.getWorkbench(controller.signal));
-        setConnected(true);
-      } catch {
-        if (!controller.signal.aborted) setConnected(false);
-      }
-    };
-    void load();
-    const onConnection = (event: Event) => {
-      const detail = (event as CustomEvent<boolean>).detail;
-      if (typeof detail === 'boolean') setConnected(detail);
-    };
-    window.addEventListener('aap:connection', onConnection);
-    return () => {
-      controller.abort();
-      window.removeEventListener('aap:connection', onConnection);
-    };
-  }, []);
-
   // 地址栏变化（前进/后退、外部链接）时重新解析路由。
   useEffect(() => {
     const onPop = () => setRoute(parseRoute(location.search));
@@ -904,7 +894,77 @@ function App() {
     setDispatchFocusToken(token => token + 1);
   }, [navigate]);
 
+  // 收件箱由工作台推上来的那份快照驱动，壳层不另发请求。
   const onInbox = useCallback((next: DecisionInboxView | null) => setInbox(next), []);
+
+  /**
+   * 壳层的看板快照（命令面板与顶栏角标的数据源）。
+   *
+   * 工作台每 900ms 同步到手的最新看板会经 `onBoard` 推上来，因此总览 / 任务视图里
+   * 命令面板的任务列表始终是最新的，壳层也不必另发一次 `/workbench`。
+   *
+   * **只在命令面板真正用得上的字段变化时才更新**：工作台每 900ms 都会送来新对象，
+   * 若照单全收，`App` 就会每 900ms 整树重渲染一次（连带 `PersonaProvider` 的
+   * value、工厂画布与抽屉），代价远大于收益。命令面板只显示任务的 id / 标题 / 状态，
+   * 这三项都没变就没有可观察的差异，直接跳过。
+   */
+  const paletteSignature = useRef<string | null>(null);
+  const onBoard = useCallback((next: Workbench) => {
+    const signature = next.tasks.map(task => `${task.id}\u0000${task.status}\u0000${task.title}`).join('\u0001');
+    // 用 `null` 而不是空串做初值：空看板的签名恰好也是空串，若用空串，首个
+    // 「零任务」快照会被误判成重复而永远不落地。
+    if (signature === paletteSignature.current) return;
+    paletteSignature.current = signature;
+    setBoard(next);
+  }, []);
+
+  // 连接状态由工作台广播的自定义事件搬运（顶栏指示器用），不承担数据职责。
+  useEffect(() => {
+    const onConnection = (event: Event) => {
+      const detail = (event as CustomEvent<boolean>).detail;
+      if (typeof detail === 'boolean') setConnected(detail);
+    };
+    window.addEventListener('aap:connection', onConnection);
+    return () => window.removeEventListener('aap:connection', onConnection);
+  }, []);
+
+  /**
+   * 非工作台视图（收件箱 / Worker / 插件 / 工厂 / 拓扑…）的看板读取。
+   *
+   * 这些视图里没有工作台在跑 900ms 同步，命令面板的「切换任务」分组与顶栏角标
+   * 就只剩首帧快照。这里用 `['workbench']` 这个**共享缓存键**读一次：
+   * `PersonaProvider` 在工厂视图下也在观察同一个键，TanStack 因此只会向服务端
+   * 发一次请求（一条状态、一个来源），不会出现壳层与数据层各拉一份快照。
+   *
+   * 这两处读取都是**进入视图 / 打开命令面板**这类用户动作触发的，不是轮询，
+   * 因此不影响任何「折叠态零请求」断言（那两条断言都在总览页，且命令面板在
+   * e2e 里从头到尾没被打开）。失败不动旧快照，避免把一次偶发失败变成命令面板里
+   * 的空任务列表。
+   */
+  const workbenchServed = route.view === 'overview' || route.view === 'tasks';
+  const shellWorkbench = useQuery({
+    queryKey: ['workbench'],
+    queryFn: ({ signal }) => client.getWorkbench(signal),
+    // 工作台视图里有实时同步在喂 `onBoard`，这里不必也不该再发请求。
+    enabled: !workbenchServed,
+    // 与全局默认同口径：3 秒内视为新鲜，避免进视图即重复拉取。
+    staleTime: 3_000,
+  });
+  const shellBoard = shellWorkbench.data;
+  useEffect(() => {
+    if (shellBoard) onBoard(shellBoard);
+  }, [shellBoard, onBoard]);
+  useEffect(() => {
+    if (shellWorkbench.isSuccess) setConnected(true);
+    else if (shellWorkbench.isError) setConnected(false);
+  }, [shellWorkbench.isSuccess, shellWorkbench.isError]);
+
+  // 命令面板打开时补读一次：用户此刻正要找任务，看到的不该是进视图那一刻的快照。
+  const queryClientRef = useQueryClient();
+  useEffect(() => {
+    if (!paletteOpen || workbenchServed) return;
+    void queryClientRef.refetchQueries({ queryKey: ['workbench'], exact: true });
+  }, [paletteOpen, workbenchServed, queryClientRef]);
 
   const paletteTasks = useMemo(
     () => (board?.tasks ?? []).map(task => ({ id: task.id, title: task.title, status: task.status })),
@@ -918,11 +978,11 @@ function App() {
     switch (route.view) {
       case 'overview':
         return (
-          <Workbench full onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} dispatchFocusToken={dispatchFocusToken} />
+          <Workbench full onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} onBoard={onBoard} dispatchFocusToken={dispatchFocusToken} />
         );
       case 'tasks':
         return (
-          <Workbench full={false} onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} dispatchFocusToken={dispatchFocusToken} />
+          <Workbench full={false} onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} onBoard={onBoard} dispatchFocusToken={dispatchFocusToken} />
         );
       case 'inbox':
         return <InboxView />;
@@ -944,7 +1004,7 @@ function App() {
         return <TopologyView />;
       default:
         return (
-          <Workbench full onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} dispatchFocusToken={dispatchFocusToken} />
+          <Workbench full onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} onBoard={onBoard} dispatchFocusToken={dispatchFocusToken} />
         );
     }
   })();
