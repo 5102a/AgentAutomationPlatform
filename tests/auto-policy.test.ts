@@ -536,6 +536,27 @@ test('不可逆红线按点分段边界匹配：同前缀的正常动作不被�
   assert.equal(isIrreversibleSideEffect({ workflow: '   ' }), false);
 });
 
+/**
+ * 下划线是另一种常见分隔符写法：`git_push`、`acp_settle_payment`、`external_action`
+ * 归一化后分别落到 `git.push`、`acp.settle.payment`、`external.action`，
+ * 必须与点号写法等价命中，否则换成下划线就能绕过红线。
+ */
+test('不可逆红线：下划线分隔符变体等价命中', { skip }, () => {
+  for (const action of ['git_push', 'git_push_ref', 'acp_settle_payment', 'acp_confirm_cut',
+    'acp_publish_release', 'external_action', 'external_write', 'webhook_publish',
+    'release_activate', 'GIT_TAG', 'acp_settle_payment'.toUpperCase()]) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), true, action);
+  }
+  // 审批类型与工作流名同样适用。
+  for (const workflow of ['git_push.v1', 'acp_settle_payment.v1', 'external_action.v1']) {
+    assert.equal(isIrreversibleSideEffect({ workflow }), true, workflow);
+  }
+  // 混合分隔符（点 + 下划线 + 连字符 + 冒号）一律归一。
+  for (const action of ['acp_settle-payment', 'acp:settle_payment', 'git_push::ref', 'external.action']) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), true, action);
+  }
+});
+
 test('数据库核查：父工作流普通但子树里有外部审批时强制阻断', { skip }, async () => {
   const f = await fixture();
   try {
