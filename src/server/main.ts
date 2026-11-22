@@ -1,12 +1,14 @@
 import { execFile } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { hostname, tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import pg from 'pg';
-import { localBackend, work } from '@aap/core';
+import { localBackend, type Claim, type ExecutionBackend } from '@aap/core';
 import { herdrBackend } from '../execution/herdr.ts';
 import { readSource } from '../mv/source.ts';
 import { mvCapabilities } from '../mv/workflow.ts';
@@ -25,6 +27,13 @@ import { migrate } from '../postgres/migrate.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { PgTraceTree } from '../postgres/trace-tree.ts';
+import {
+  DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_MAX_CONCURRENCY,
+} from '../postgres/workers.ts';
+import {
+  DomainPluginError, buildPluginWorkflows, loadDomainPlugins,
+  type DomainPluginRegistry, type LoadedDomainPlugin, type RejectedDomainPlugin,
+} from '../plugins/registry.ts';
 import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, type AgentExecutor, type HarnessSpec, type WorkOrder,
 } from '../rsi/executor.ts';
@@ -390,6 +399,323 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
 }
 
 /**
+ * 领域插件目录的启动装配（M4 / v13e ③）。
+ *
+ * 边界（三条都 fail-closed 但**不阻塞主服务启动**）：
+ * 1. 插件根目录不存在 → 视为空目录（`{ plugins: [], rejected: [] }`），不是错误：
+ *    绝大多数部署不带 `plugins/`，把「没有插件」当成启动失败会让服务装不起来。
+ * 2. 单个插件被拒载（清单非法、入口被篡改、`external-action` 缺审批+账本守卫）→
+ *    只进 `rejected` 并在日志里点名原因码，其余合法插件照常加载。
+ * 3. 根目录存在但根本不是目录（例如误建成一个文件）→ 抛错，因为那是配置错误，
+ *    静默当成「没有插件」会让运维以为插件已经被加载了。
+ *
+ * `external-action` 插件目前没有可注入的审批+账本守卫（装配侧还没有对应实现），
+ * 因此它们一律被明确拒载并记入 `rejected`，绝不注册成一条「能派单但跑起来才报错」
+ * 的工作流。
+ */
+export interface StartupPlugins {
+  /** 只读目录投影：已加载的插件与被拒载目录（含原因码）。 */
+  readonly registry: DomainPluginRegistry;
+  /** 可注册进平台工作流的标准定义与能力映射；`external-action` 插件一律不在其中。 */
+  readonly workflows: ReturnType<typeof buildPluginWorkflows>;
+}
+
+export async function loadPluginsForStartup(
+  pluginsDir: string,
+  options: { artifactDir: string; baseEnv?: NodeJS.ProcessEnv } = { artifactDir: '' },
+): Promise<StartupPlugins> {
+  const empty: StartupPlugins = {
+    registry: { plugins: [], rejected: [] },
+    workflows: { workflows: [], capabilities: new Map() },
+  };
+  const root = resolve(pluginsDir);
+  // 目录不存在 = 本次部署不带插件。这是最常见的情况，不是错误。
+  if (!existsSync(root)) return empty;
+  const registry = await loadDomainPlugins(root);
+  const rejected: RejectedDomainPlugin[] = [...registry.rejected];
+  const accepted: LoadedDomainPlugin[] = [];
+  for (const plugin of registry.plugins) {
+    // `external-action` 注册时必须带经人工审批与 PgLedger 的守卫。装配侧没有该守卫，
+    // 因此显式拒载（记入 `rejected`），而不是让 `buildPluginWorkflows` 整批抛错、
+    // 把同目录下合法的只读插件一起拖下水。
+    if (plugin.manifest.kind === 'external-action') {
+      rejected.push({
+        dir: plugin.pluginDirName,
+        pluginId: plugin.manifest.pluginId,
+        reason: 'external_action_guard_required',
+        detail: `${plugin.manifest.workflow} 是 external-action 插件，装配侧未提供经审批与账本守卫，未注册`,
+      });
+      continue;
+    }
+    accepted.push(plugin);
+  }
+  // baseEnv 只为测试与发行动态注入（pythonw / launcher / nodeExecPath 的默认来源）。
+  const built = buildPluginWorkflows(accepted, {
+    artifactDir: options.artifactDir,
+    ...(options.baseEnv === undefined ? {} : { baseEnv: options.baseEnv }),
+  });
+  return {
+    registry: { plugins: accepted, rejected },
+    workflows: built,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// M4 / v13e ①：Worker 池运行时（心跳注册、僵尸租约回收、优雅排水）。
+//
+// 设计要点（每一条都是可观测的真实信号，不靠估计）：
+// - 本进程用**唯一**的 `workerId` 注册：同 id 反复注册只是刷心跳，`started_at` 与
+//   `draining`/`stopped` 状态不会被心跳悄悄改写（014 的 UPSERT 语义）。
+// - 领单走 `claimFairStep`：能力亲和、`maxConcurrency`、排水期拒领三项判定都在
+//   仓储的同一事务里完成，Worker 侧不再另写一份门槛。
+// - 停机的两条路截然不同：排水**只停领新单**，在途步骤照常跑完，结束后
+//   `markStopped` 交还仍持有的步骤；强制停止立刻中止在途执行，**不写伪造回执**，
+//   租约自然过期后由既有回收分支接管，并如实计入 `abandoned`。
+// ---------------------------------------------------------------------------
+
+/** 默认并发度：单 Worker 顺序执行最稳，运维可用 `AAP_WORKER_CONCURRENCY` 调高。 */
+export const DEFAULT_WORKER_CONCURRENCY = 1;
+/** 心跳周期。必须显著小于 `DEFAULT_STALE_AFTER_MS`，否则空闲 Worker 会被自己回收。 */
+export const DEFAULT_WORKER_HEARTBEAT_MS = 5000;
+/** 排水默认期限：到点仍有在途步骤就放弃它们（如实计数，绝不假装完成）。 */
+export const DEFAULT_WORKER_DRAIN_DEADLINE_MS = 10 * 60_000;
+
+export function positiveIntegerEnv(raw: string | undefined, fallback: number, max: number): number {
+  if (raw === undefined || raw.trim() === '') return fallback;
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) return fallback;
+  return value;
+}
+
+/** 安装期登记的发行 SHA；未设或格式非法时为空，绝不伪造版本。 */
+export function releaseShaFromEnv(env: NodeJS.ProcessEnv = process.env): string | null {
+  const raw = env.AAP_RELEASE_SHA;
+  return typeof raw === 'string' && /^[a-f0-9]{40}$/.test(raw) ? raw : null;
+}
+
+/** 本进程的 Worker 标识：`AAP_WORKER_ID` 显式覆盖，否则「主机-进程号-随机后缀」。 */
+export function workerIdFor(env: NodeJS.ProcessEnv = process.env): string {
+  const declared = (env.AAP_WORKER_ID ?? '').trim();
+  if (declared !== '') return declared;
+  const raw = `${hostname()}-${process.pid}-${randomUUID().slice(0, 8)}`;
+  // 014 的 CHECK 要求 1..200；主机名理论上可能超长，超限时退化为纯随机标识。
+  return raw.length <= 200 ? raw : `worker-${randomUUID()}`;
+}
+
+export interface WorkerRunSummary {
+  readonly workerId: string;
+  readonly claimed: number;
+  readonly completed: number;
+  readonly failed: number;
+  /** 排水期限到达或强制停止时仍在跑的步骤数；非零表示这些步骤被如实放弃。 */
+  readonly abandoned: number;
+  /** `markStopped` 交还的、原本仍被本 Worker 持有的步骤数。 */
+  readonly releasedStepCount: number;
+  readonly status: 'stopped';
+}
+
+export interface WorkerPoolRuntime {
+  readonly workerId: string;
+  /** 排水完成、在途步骤结束并已 `markStopped` 之后才会 resolve。 */
+  readonly done: Promise<WorkerRunSummary>;
+  /** 请求排水：不再领新单，在途步骤照常完成，结束后转 `stopped`。 */
+  requestDrain(): void;
+  /** 立刻中止在途执行（不写伪造回执，租约到期后由回收分支接管）。 */
+  forceStop(): void;
+}
+
+export interface StartWorkerPoolOptions {
+  readonly tasks: PgTasks;
+  readonly registry: PgWorkerRegistry;
+  readonly backend: ExecutionBackend;
+  readonly capabilities: readonly string[];
+  readonly workerId?: string;
+  readonly host?: string;
+  readonly pid?: number;
+  readonly maxConcurrency?: number;
+  readonly releaseSha?: string | null;
+  readonly heartbeatMs?: number;
+  readonly staleAfterMs?: number;
+  readonly drainDeadlineMs?: number;
+  readonly leaseMs?: number;
+  readonly log?: (event: Record<string, unknown>) => void;
+}
+
+/**
+ * 启动 Worker 池运行时。注册必须先成功：注册不上就不应该接单，否则领到的步骤
+ * 会因为 `claimFairStep` 找不到 Worker 行而全部抛错。
+ */
+export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<WorkerPoolRuntime> {
+  const { tasks, registry, backend } = options;
+  const workerId = options.workerId ?? workerIdFor();
+  const host = options.host ?? hostname();
+  const pid = options.pid ?? process.pid;
+  const releaseSha = options.releaseSha ?? releaseShaFromEnv();
+  const maxConcurrency = options.maxConcurrency ?? DEFAULT_WORKER_CONCURRENCY;
+  const heartbeatMs = options.heartbeatMs ?? DEFAULT_WORKER_HEARTBEAT_MS;
+  const staleAfterMs = options.staleAfterMs ?? DEFAULT_STALE_AFTER_MS;
+  const drainDeadlineMs = options.drainDeadlineMs ?? DEFAULT_WORKER_DRAIN_DEADLINE_MS;
+  const leaseMs = options.leaseMs ?? 9000;
+  const log = options.log ?? ((event: Record<string, unknown>) => console.log(JSON.stringify(event)));
+  const capabilities = [...new Set(options.capabilities)];
+
+  const heartbeatInput = () => ({
+    workerId, host, pid, capabilities, maxConcurrency,
+    ...(releaseSha === null ? {} : { releaseSha }),
+    metadata: { backend: backend.id, release: releaseSha },
+  });
+  await registry.registerOrHeartbeat(heartbeatInput());
+  log({ event: 'worker.registered', workerId, host, pid, capabilities, maxConcurrency, releaseSha });
+
+  const drain = new AbortController();
+  const force = new AbortController();
+  let claimed = 0;
+  let completed = 0;
+  let failed = 0;
+  let abandoned = 0;
+  let draining = false;
+  let started = false;
+
+  const heartbeatTimer = setInterval(() => {
+    void registry.registerOrHeartbeat(heartbeatInput()).catch(error => {
+      // 心跳失败不中止在途执行（租约续期由 `tasks.renew` 独立维持），但必须可见。
+      log({ event: 'worker.heartbeat_failed', workerId, reason: String((error as Error)?.message ?? error) });
+    });
+  }, heartbeatMs);
+  heartbeatTimer.unref?.();
+
+  // 只回收**失联** Worker（心跳超过阈值）的租约；本进程心跳新鲜，绝不会回收自己。
+  const reapTimer = setInterval(() => {
+    void registry.reapDeadWorkerLeases({ staleAfterMs }).then(outcome => {
+      if (outcome.reapedWorkers.length === 0) return;
+      log({
+        event: 'worker.reaped', workerId,
+        reapedWorkers: [...outcome.reapedWorkers].sort(),
+        releasedStepCount: outcome.releasedStepCount,
+      });
+    }).catch(error => {
+      log({ event: 'worker.reap_failed', workerId, reason: String((error as Error)?.message ?? error) });
+    });
+  }, Math.max(staleAfterMs, 1000));
+  reapTimer.unref?.();
+
+  const sleep = (ms: number, signal: AbortSignal) =>
+    pause(ms, undefined, { signal }).catch(() => undefined);
+
+  // 一个领取—执行循环。排水信号只阻止**领取**，在途执行继续跑完。
+  async function loop(): Promise<void> {
+    while (!drain.signal.aborted && !force.signal.aborted) {
+      let claim: Claim | null;
+      try {
+        claim = await registry.claimFairStep({ workerId, leaseMs });
+      } catch (error) {
+        log({ event: 'worker.claim_failed', workerId, reason: String((error as Error)?.message ?? error) });
+        await sleep(400, force.signal);
+        continue;
+      }
+      if (!claim) {
+        await sleep(400, force.signal);
+        continue;
+      }
+      claimed += 1;
+      const stale = new AbortController();
+      const lease = new AbortController();
+      const renewing = (async () => {
+        while (!lease.signal.aborted) {
+          await sleep(Math.max(1, Math.floor(leaseMs / 3)), lease.signal);
+          if (lease.signal.aborted) return;
+          if (!await tasks.renew(claim!, leaseMs)) {
+            stale.abort(new Error('步骤租约已被他人接管。'));
+            return;
+          }
+        }
+      })().catch(error => {
+        if (!lease.signal.aborted) stale.abort(error);
+      });
+      let wrote = false;
+      try {
+        const output = await backend.execute(claim, AbortSignal.any([force.signal, stale.signal]));
+        wrote = await tasks.finish(claim, { output });
+        if (wrote) completed += 1;
+      } catch (error) {
+        if (force.signal.aborted) {
+          // 强制停止绝不写伪造回执：租约到期后由既有「running 且租约过期」分支接管。
+          abandoned += 1;
+          log({ event: 'worker.step_abandoned', workerId, stepId: claim.stepId, key: claim.key });
+        } else {
+          const message = error instanceof Error ? error.message.slice(0, 400) : '步骤执行失败';
+          wrote = await tasks.finish(claim, { error: message });
+          if (wrote) failed += 1;
+        }
+      } finally {
+        lease.abort();
+        await renewing;
+        // 只有真正写了回执的领取才摘掉所有权映射：强制放弃的步骤必须保留映射，
+        // 交给 `markStopped` 的租约交还路径精确回收。
+        if (wrote) {
+          await registry.releaseStep(workerId, claim.stepId).catch(error => {
+            log({
+              event: 'worker.release_failed', workerId, stepId: claim.stepId,
+              reason: String((error as Error)?.message ?? error),
+            });
+          });
+        }
+      }
+    }
+  }
+
+  started = true;
+  const runtimes = Array.from({ length: Math.max(1, maxConcurrency) }, () => loop());
+  const all = Promise.all(runtimes).catch(() => undefined);
+
+  const done = (async (): Promise<WorkerRunSummary> => {
+    // 排水是正常收尾入口；强制停止也必须能收尾，否则调用方 `await done` 会永久挂起。
+    // 两个信号任一触发就开始收尾，`markStopped` 保证注册行落到终态。
+    if (!drain.signal.aborted && !force.signal.aborted) {
+      await new Promise<void>(resolve => {
+        drain.signal.addEventListener('abort', () => resolve(), { once: true });
+        force.signal.addEventListener('abort', () => resolve(), { once: true });
+      });
+    }
+    await all;
+    const stopped = await registry.markStopped(workerId);
+    log({
+      event: 'worker.stopped', workerId, claimed, completed, failed,
+      abandoned, releasedStepCount: stopped.releasedStepCount,
+    });
+    return {
+      workerId, claimed, completed, failed, abandoned,
+      releasedStepCount: stopped.releasedStepCount, status: 'stopped',
+    };
+  })();
+
+  return {
+    workerId,
+    done,
+    requestDrain() {
+      if (draining) return;
+      draining = true;
+      drain.abort();
+      void registry.requestDrain(workerId).catch(error => {
+        log({
+          event: 'worker.drain_request_failed', workerId,
+          reason: String((error as Error)?.message ?? error),
+        });
+      });
+      // 排水期限：到点仍有在途步骤就如实放弃（计入 abandoned），绝不假装完成。
+      setTimeout(() => {
+        if (force.signal.aborted) return;
+        log({ event: 'worker.drain_timeout', workerId });
+        force.abort(new Error('排水超期，放弃在途步骤。'));
+      }, drainDeadlineMs).unref?.();
+    },
+    forceStop() {
+      force.abort(new Error('收到强制停止信号。'));
+    },
+  };
+}
+
+/**
  * 进程入口：只有被直接执行时才运行。
  *
  * 单测需要 import 这个模块来验证环境清洗与启动器解析，若导入即连数据库、还要求
@@ -419,6 +745,9 @@ async function main(): Promise<void> {
   if (!connectionString || !['migrate', 'api', 'worker', 'rsi'].includes(mode ?? '')) {
     throw new Error('请设置 AAP_DATABASE_URL 并选择 migrate、api、worker 或 rsi。');
   }
+  // 池上限要容纳「一条 Worker 领单事务 + 一条 RSI 只读投影事务 + 并发的
+  // HTTP 写入」。8 是历史值，加了 Worker 池与优化器投影后仍够用：投影是短事务，
+  // Worker 的每个连接都只持有一个事务，不嵌套取连接。
   const pool = new pg.Pool({ connectionString, max: 8, connectionTimeoutMillis: 5000 });
   const stop = new AbortController();
   process.once('SIGINT', () => stop.abort());
@@ -450,15 +779,56 @@ async function main(): Promise<void> {
       // worker 侧只在自动放行评估入口使用同一份仓储，保证判定口径一致。
       const traceTree = new PgTraceTree(pool);
       const autoPolicy = new PgAutoPolicy(pool);
+      // ① 多 Worker 注册表：api 与 worker 都装配同一份仓储，两侧读的是同一批真实
+      // `worker_heartbeats` 行，因此运维看到的列表就是 Worker 自己在写的那份。
+      const workers = new PgWorkerRegistry(pool);
       // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
       // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
       const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
+      // ③ 领域插件：api 与 worker 都从同一个目录装配，因此「能派单」与「能执行」始终
+      // 指向同一份插件清单；被拒载的插件在两侧都不可见、也不可执行。
+      // 默认目录是仓库根下的 `plugins/`；`AAP_PLUGINS_DIR` 可指向别处，目录不存在
+      // 视为「本次部署不带插件」，不是启动失败。
+      const pluginsDir = process.env.AAP_PLUGINS_DIR ?? resolve('plugins');
+      let plugins: StartupPlugins;
+      try {
+        plugins = await loadPluginsForStartup(pluginsDir, { artifactDir });
+      } catch (error) {
+        // 插件根存在但不可用（不是目录、权限不足）属于配置错误：必须显式失败，
+        // 绝不静默当成「没有插件」，那样运维会以为插件已经加载。
+        throw new Error(
+          `领域插件目录 ${pluginsDir} 无法装配：${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+      for (const plugin of plugins.workflows.workflows) {
+        console.log(JSON.stringify({ event: 'plugin.loaded', workflow: plugin.key, title: plugin.title }));
+      }
+      for (const rejected of plugins.registry.rejected) {
+        console.log(JSON.stringify({
+          event: 'plugin.rejected', dir: rejected.dir, pluginId: rejected.pluginId,
+          reason: rejected.reason, detail: rejected.detail,
+        }));
+      }
       if (mode === 'api') {
         const port = Number(process.env.AAP_PORT ?? 8786);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
         const app = await createApi(tasks, source, {
           port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
           contexts, approvals, rerun, traceTree, autoPolicy, enableCodeWorkflows: codeWorkflowEnabled,
+          workers,
+          // 插件只读目录投影：与 worker 侧同一份装配结果。
+          plugins: plugins.registry,
+          // 只读投影需要独立连接池：它要在自己的连接上开 REPEATABLE READ READ ONLY
+          // 事务，不能借用写路径的连接语义。
+          optimizerPool: pool,
+          // 插件工作流的输入 Schema 与能力映射直接接进平台注册表，派单入口因此能
+          // 发现并校验 `plugin.<id>.v<n>`，不需要在 HTTP 层再写一份。
+          workflows: plugins.workflows.workflows.map(item => ({
+            title: item.title,
+            inputSchema: item.inputSchema,
+            flow: item.flow,
+            accepts: item.accepts,
+          })),
         });
         await app.listen({ host: '127.0.0.1', port });
         if (!stop.signal.aborted) {
@@ -503,12 +873,34 @@ async function main(): Promise<void> {
             reviewExecutor: codeExecutors.reviewExecutor,
             reviewTimeoutMs: positiveMs(process.env.AAP_CODE_REVIEW_TIMEOUT_MS, 30 * 60_000),
           }) : []),
+          // ③ 领域插件能力：与 api 侧同一份装配结果，派单看到的工作流与这里能执行的
+          // 能力因此永远一一对应。
+          ...plugins.workflows.capabilities,
         ]);
         const backend = name === 'herdr'
           ? await herdrBackend(process.env.AAP_HERDR_ENDPOINT ?? '', fileURLToPath(new URL('./step.js', import.meta.url)), options)
           : localBackend(capabilities);
         console.log(JSON.stringify({ event: 'worker.started', backend: backend.id }));
-        await work(tasks, backend, stop.signal);
+        // ① 能力集合直接取自本进程真正装配的能力名：未挂载的能力绝不注册，否则会
+        // 领到「已注册但本进程跑不了」的步骤，把它直接打成 failed。
+        const runtime = await startWorkerPool({
+          tasks, registry: workers, backend,
+          capabilities: [...capabilities.keys()],
+          maxConcurrency: positiveIntegerEnv(
+            process.env.AAP_WORKER_CONCURRENCY, DEFAULT_WORKER_CONCURRENCY, WORKER_MAX_CONCURRENCY,
+          ),
+          heartbeatMs: positiveIntegerEnv(process.env.AAP_WORKER_HEARTBEAT_MS, DEFAULT_WORKER_HEARTBEAT_MS, 60_000),
+          drainDeadlineMs: positiveIntegerEnv(
+            process.env.AAP_WORKER_DRAIN_DEADLINE_MS, DEFAULT_WORKER_DRAIN_DEADLINE_MS, 3_600_000,
+          ),
+          ...(process.env.AAP_WORKER_ID ? { workerId: process.env.AAP_WORKER_ID } : {}),
+        });
+        // 优雅排水而不是硬停：第一次信号只停领新单，在途步骤跑完后转 stopped；
+        // 第二次信号立刻中止在途执行（回执不会被伪造），租约到期后由他人接管。
+        stop.signal.addEventListener('abort', () => runtime.requestDrain(), { once: true });
+        process.once('SIGINT', () => runtime.forceStop());
+        process.once('SIGTERM', () => runtime.forceStop());
+        await runtime.done;
       }
     }
   } finally {

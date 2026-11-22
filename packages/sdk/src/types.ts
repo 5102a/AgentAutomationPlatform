@@ -551,3 +551,173 @@ export interface AutoPolicyAuditQuery {
   taskId?: string;
   limit?: number;
 }
+
+// ---------------------------------------------------------------------------
+// M4 / v13e：Worker 池、领域插件目录与多轨优化器策略的只读契约。
+//
+// 字段与服务端投影严格一一对应；SDK 只声明契约，不引用服务端源码。数组顺序由
+// 服务端确定（Worker 按状态与心跳，插件按目录名，轨道按固定四轨顺序），调用方
+// 不需要再排序。
+// ---------------------------------------------------------------------------
+
+/** 与 `src/postgres/workers.ts` 的 `WorkerStatus` 同值集合。 */
+export type WorkerStatus = 'active' | 'draining' | 'stopped';
+
+/** 单个 Worker 的心跳快照；`alive` 是服务端按 `staleAfterMs` 与心跳时间算出来的判定。 */
+export interface WorkerHeartbeatView {
+  workerId: string;
+  host: string;
+  pid: number;
+  capabilities: string[];
+  maxConcurrency: number;
+  inflight: number;
+  status: WorkerStatus;
+  releaseSha: string | null;
+  startedAt: string;
+  lastHeartbeatAt: string;
+  drainedAt: string | null;
+  metadata: JsonObject;
+  /** `status !== 'stopped'` 且心跳在 `staleAfterMs` 之内。 */
+  alive: boolean;
+}
+
+/** Worker 池汇总；`alive` 是活跃且心跳未超时的数量（含 `draining`）。 */
+export interface WorkerPoolSummaryView {
+  total: number;
+  active: number;
+  draining: number;
+  stopped: number;
+  alive: number;
+}
+
+export interface WorkerListView {
+  workers: WorkerHeartbeatView[];
+  summary: WorkerPoolSummaryView;
+  /** 本次判定使用的失联阈值（毫秒）。 */
+  staleAfterMs: number;
+}
+
+/** 一次僵尸租约回收的回执；`reapedWorkers` 按 Worker 标识升序。 */
+export interface ReapWorkersResult {
+  reapedWorkers: string[];
+  releasedStepCount: number;
+}
+
+/** 与 `src/plugins/registry.ts` 的 `DomainPluginKind` 同值集合。 */
+export type DomainPluginKind = 'readonly-local' | 'external-action';
+
+export interface DomainPluginInputFieldView {
+  name: string;
+  type: 'string' | 'number' | 'boolean' | 'string[]';
+  required: boolean;
+  description?: string;
+}
+
+/** 已加载并注册进平台工作流的插件元数据（不含任何绝对路径）。 */
+export interface DomainPluginSummaryView {
+  pluginId: string;
+  workflow: string;
+  title: string;
+  description: string;
+  version: string;
+  kind: DomainPluginKind;
+  /** 插件目录内的入口相对路径（清单里声明的那个）。 */
+  entry: string;
+  /** 入口按 LF 归一后的 SHA-256，加载期与每次执行前都会核对。 */
+  entrySha256: string;
+  /** 清单规范 JSON 摘要，用于交付回执追溯。 */
+  manifestSha256: string;
+  timeoutMs: number;
+  maxOutputBytes: number;
+  inputFields: DomainPluginInputFieldView[];
+}
+
+/** 被拒载的插件目录与稳定原因码。 */
+export interface DomainPluginRejectedView {
+  dir: string;
+  pluginId: string | null;
+  reason: string;
+  detail: string;
+}
+
+export interface DomainPluginCatalogView {
+  plugins: DomainPluginSummaryView[];
+  rejected: DomainPluginRejectedView[];
+}
+
+/** 与 `src/rsi/optimizer-policy.ts` 的四轨固定顺序同值集合。 */
+export type OptimizerTrackId = 'general' | 'repo-aap' | 'uig' | 'business';
+
+export interface OptimizerTrackEpochView {
+  epochId: string;
+  maxEvals: number;
+  usedEvals: number;
+  remainingEvals: number;
+  sealed: boolean;
+  shared: boolean;
+}
+
+export interface OptimizerTrackSnapshotView {
+  track: OptimizerTrackId;
+  hasRecord: boolean;
+  activeEpoch: OptimizerTrackEpochView | null;
+  epochs: OptimizerTrackEpochView[];
+  totalEvaluations: number;
+  promotions: number;
+  candidates: { total: number; inFlight: number; failed: number };
+  consecutiveRejections: number;
+  stopped: boolean;
+  stopAfterConsecutiveRejections: number;
+}
+
+export type OptimizerHaltReason = 'quota_exhausted' | 'stop_breaker';
+
+export interface OptimizerTrackStateView {
+  track: OptimizerTrackId;
+  remainingQuota: number;
+  consecutiveRejections: number;
+  lastScheduledRound: number | null;
+  roundsSinceScheduled: number | null;
+  stopped: boolean;
+  eligible: boolean;
+  haltReasons: OptimizerHaltReason[];
+  selected: boolean;
+}
+
+export type OptimizerAllocationReason =
+  | 'round_robin_rotation'
+  | 'single_eligible_track'
+  | 'all_tracks_halted';
+
+export interface OptimizerAllocationView {
+  schema: string;
+  selectedTrack: OptimizerTrackId | null;
+  reason: OptimizerAllocationReason;
+  trackStates: OptimizerTrackStateView[];
+  stopAfterConsecutiveRejections: number;
+  round: number | null;
+  /** 调度计划的确定性摘要，同输入同摘要。 */
+  digest: string;
+}
+
+export interface OptimizerTracksView {
+  tracks: OptimizerTrackSnapshotView[];
+  allocation: OptimizerAllocationView;
+}
+
+/**
+ * 提案审计的裁决。`reasonCode` 是命中项中最严重的一条（服务端固定优先级），
+ * 全部命中项都在 `violations` 里，不省略。
+ */
+export interface OptimizerProposalViolationView {
+  code: string;
+  field: string;
+  detail: string;
+}
+
+export interface OptimizerProposalAuditView {
+  approved: boolean;
+  requiresHumanApproval: boolean;
+  reasonCode: string | null;
+  violations: OptimizerProposalViolationView[];
+}

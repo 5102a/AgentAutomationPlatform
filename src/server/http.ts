@@ -13,10 +13,13 @@ import {
 import type {
   ApprovalDecisionRequest, ApprovalView, AutoReleaseAuditList, AutoReleaseEvaluationView,
   AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView, DecisionInboxView,
+  DomainPluginCatalogView, DomainPluginSummaryView, OptimizerAllocationView,
+  OptimizerProposalAuditView, OptimizerTrackSnapshotView, OptimizerTracksView, ReapWorkersResult,
   RerunOutcomeView, RerunPlanView,
   RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStatus, TaskStep,
   TaskSummary,
   TaskTreeNode, TaskTreeView, TraceTreeOptions, TraceTreeSnapshotView, UpsertAutoReleasePolicy,
+  WorkerHeartbeatView, WorkerListView,
   WriteSharedContextRequest,
 } from '@aap/sdk';
 import {
@@ -50,6 +53,15 @@ import {
 } from '../postgres/context.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks, TaskConflict, TaskMissing, type Workflow } from '../postgres/tasks.ts';
+import {
+  DEFAULT_STALE_AFTER_MS, WorkerRegistryError, type PgWorkerRegistry,
+} from '../postgres/workers.ts';
+import type { DomainPluginRegistry } from '../plugins/registry.ts';
+import {
+  auditOptimizerProposal, planNextTrackAllocation, readMultiTrackSnapshot,
+  type TrackAllocationInput,
+} from '../rsi/optimizer-policy.ts';
+import { DEFAULT_STOP_AFTER_CONSECUTIVE_FAILURES } from '../rsi/policy.ts';
 
 const idParams = Type.Object({ id: uuid });
 const approvalIdParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }) });
@@ -138,6 +150,40 @@ const autoPolicyAuditQuery = Type.Object({
 const TRACE_MAX_DEPTH_LIMIT = MAX_TRACE_DEPTH;
 const TRACE_MAX_NODE_LIMIT = MAX_TRACE_NODES;
 const AUTO_POLICY_AUDIT_MAX_LIMIT = 1000;
+
+// ---------------------------------------------------------------------------
+// M4 / v13e：Worker 池、领域插件目录与多轨优化器的 HTTP 边界契约。
+//
+// 三条硬约束：
+// 1. 全部入参走 TypeBox 严格校验（`additionalProperties: false`），含 NUL / 控制
+//    字符的参数在边界就落 400，绝不漏到 PostgreSQL 变成 500（`SAFE_TEXT` 同口径）。
+// 2. 未注入对应仓储时**整条路由 fail-closed 返回 503**，绝不返回空列表冒充
+//    「本机没有 Worker / 没有插件」——那会让调用方误以为能力已经装配好。
+// 3. 审计提案是无副作用入口：不落库、不改文件，结构不合法也返回裁决而不是 4xx。
+// ---------------------------------------------------------------------------
+
+/** Worker 标识：非空、无首尾空白、不含 NUL / 控制字符，最长 200（与 014 的 CHECK 一致）。 */
+const workerIdParams = Type.Object({ id: safeText(200) });
+const workersQuery = Type.Object({
+  staleAfterMs: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,6}$' })),
+}, { additionalProperties: false });
+/** 与 `PgWorkerRegistry.reapDeadWorkerLeases` 接受的区间保持同一个上下界。 */
+const WORKERS_REAP_MIN_MS = 5000;
+const WORKERS_REAP_MAX_MS = 3_600_000;
+const workersReapBody = Type.Object({
+  staleAfterMs: Type.Optional(Type.Integer({
+    minimum: WORKERS_REAP_MIN_MS, maximum: WORKERS_REAP_MAX_MS,
+  })),
+}, { additionalProperties: false });
+/** 列表查询阈值与回收阈值同区间：单侧更宽会让「列出更久失联」不可表达。 */
+const WORKERS_STALE_MIN_MS = WORKERS_REAP_MIN_MS;
+const WORKERS_STALE_MAX_MS = WORKERS_REAP_MAX_MS;
+/**
+ * 提案审计的请求体：整体按 `object` 接收，字段级红线由 `auditOptimizerProposal`
+ * 判定。这样「字段缺失 / 类型不符 / 夹带未声明字段」都能拿到可落库的裁决
+ * （`invalid_proposal` + 具体字段），而不是被边界 400 掉、丢掉命中的 TCB 红线。
+ */
+const optimizerProposalBody = Type.Object({}, { additionalProperties: true });
 
 type TaskContextsQuery = Static<typeof taskContextsQuery>;
 type ApprovalsQuery = Static<typeof approvalsQuery>;
@@ -509,8 +555,10 @@ async function listReviewTasks(tasks: PgTasks): Promise<TaskSummary[]> {
   }));
 }
 
-export async function createApi(tasks: PgTasks, source: Source | null, options: {
-  port: number; artifactDir: string; uiDir: string;
+export interface CreateApiOptions {
+  port: number;
+  artifactDir: string;
+  uiDir: string;
   workflows?: readonly RegisteredWorkflow[];
   contexts?: PgSharedContext;
   approvals?: PgApprovals;
@@ -518,11 +566,30 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   traceTree?: PgTraceTree;
   autoPolicy?: PgAutoPolicy;
   /**
+   * Worker 池注册表（M4 ①）。未注入时 `/api/v1/workers*` 整组返回 503：这些端点
+   * 的每一条都依赖真实的 `worker_heartbeats` 行，凭空返回空列表会让运维以为
+   * 集群里确实一个 Worker 都没有。
+   */
+  workers?: PgWorkerRegistry;
+  /**
+   * 启动期加载的领域插件目录（M4 ③）。只读投影，未注入时 `/api/v1/plugins` 返回 503。
+   * 空目录是合法状态（`{ plugins: [], rejected: [] }`），与「未装配」区分开。
+   */
+  plugins?: DomainPluginRegistry;
+  /**
+   * 多轨优化器只读投影用的连接池（M4 ④）。单独给出而不复用 `tasks.pool`，是因为
+   * 只读投影要在**自己的**连接上开 `REPEATABLE READ READ ONLY` 事务，不能借用
+   * 写路径的连接语义。未注入时 `/api/v1/rsi/optimizer/*` 返回 503。
+   */
+  optimizerPool?: Pool;
+  /**
    * 是否对外暴露受控编码 / 只读评审工作流。默认关闭：没有配置 git 基线与 T3 执行的
    * 隔离环境不应接单，因此派单入口与发现列表都不出现这两条工作流。
    */
   enableCodeWorkflows?: boolean;
-}) {
+}
+
+export async function createApi(tasks: PgTasks, source: Source | null, options: CreateApiOptions) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
   // 发行启动器注入已验证的发行 SHA；未设活动发行时保持为空，不伪造版本。
@@ -537,6 +604,9 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   const rerun = options.rerun ?? new PgRerun(tasks.pool, tasks);
   const traceTree = options.traceTree ?? null;
   const autoPolicy = options.autoPolicy ?? null;
+  const workers = options.workers ?? null;
+  const plugins = options.plugins ?? null;
+  const optimizerPool = options.optimizerPool ?? null;
   // The ACP workflow is only registered when a confirmed source is configured.
   // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflows.
   const workflows: RegisteredWorkflow[] = [
@@ -605,6 +675,11 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     // 逐行解冻）是 409。两条都不允许落到 500，也不泄露内部细节。
     if (error instanceof AutoPolicyError) {
       return reply.code(autoPolicyStatusOf(error.message)).send({ message: error.message });
+    }
+    // Worker 注册表的错误同样是入参问题：ID 非法/未注册、阈值越界都属于 400，
+    // 不是服务端故障。未注册的 Worker 在排水入口单独翻成 404（见该路由）。
+    if (error instanceof WorkerRegistryError) {
+      return reply.code(400).send({ message: error.message });
     }
     if (error && typeof error === 'object' && 'statusCode' in error &&
         typeof error.statusCode === 'number' && error.statusCode < 500) {
@@ -1164,6 +1239,212 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     }
     pipeEvents(reply, tasks, request.params.id, Number(last));
     return reply;
+  });
+
+  // -------------------------------------------------------------------------
+  // M4 / v13e ①：Worker 池只读列表、优雅排水与僵尸租约回收。
+  //
+  // 未注入注册表时整组 503（见 CreateApiOptions.workers 的说明）。列表只做投影：
+  // `alive` 与 `summary` 全部由服务端按同一个 `staleAfterMs` 现算，绝不缓存，
+  // 否则运维看到的心跳年龄会与实际不符。
+  // -------------------------------------------------------------------------
+  const requireWorkers = (reply: FastifyReply): PgWorkerRegistry | null => {
+    if (!workers) {
+      void reply.code(503).send({ message: '当前服务未装配 Worker 池注册表。' });
+      return null;
+    }
+    return workers;
+  };
+
+  app.get<{ Querystring: { staleAfterMs?: string } }>(`${prefix}/workers`, {
+    schema: { querystring: workersQuery },
+  }, async (request, reply) => {
+    const registry = requireWorkers(reply);
+    if (!registry) return reply;
+    let staleAfterMs = DEFAULT_STALE_AFTER_MS;
+    if (request.query.staleAfterMs !== undefined) {
+      const parsed = Number(request.query.staleAfterMs);
+      // 上界与回收入口同区间：允许「列出更久失联」而拒绝回收的配置不存在。
+      if (!Number.isSafeInteger(parsed) || parsed < WORKERS_STALE_MIN_MS || parsed > WORKERS_STALE_MAX_MS) {
+        return reply.code(400).send({
+          message: `staleAfterMs 必须是 ${WORKERS_STALE_MIN_MS} 到 ${WORKERS_STALE_MAX_MS} 的整数。`,
+        });
+      }
+      staleAfterMs = parsed;
+    }
+    const snapshot = await registry.listWorkers({ staleAfterMs });
+    // `alive` 判定的唯一来源是注册表；这里只做计数，不重新判定，避免两套口径。
+    const view: WorkerListView = {
+      workers: snapshot.map((worker): WorkerHeartbeatView => ({ ...worker })),
+      summary: {
+        total: snapshot.length,
+        active: snapshot.filter(worker => worker.status === 'active').length,
+        draining: snapshot.filter(worker => worker.status === 'draining').length,
+        stopped: snapshot.filter(worker => worker.status === 'stopped').length,
+        alive: snapshot.filter(worker => worker.alive).length,
+      },
+      staleAfterMs,
+    };
+    return reply.header('cache-control', 'no-store').send(view);
+  });
+
+  app.post<{ Params: { id: string } }>(`${prefix}/workers/:id/drain`, {
+    schema: { params: workerIdParams },
+  }, async (request, reply) => {
+    const registry = requireWorkers(reply);
+    if (!registry) return reply;
+    const id = request.params.id.trim();
+    let record: Awaited<ReturnType<PgWorkerRegistry['requestDrain']>>;
+    try {
+      record = await registry.requestDrain(id);
+    } catch (error) {
+      // 只把「未注册」翻成 404；其余（入参非法）仍按 400 处理，与全局处理器一致。
+      if (error instanceof WorkerRegistryError && /未注册/.test(error.message)) {
+        return reply.code(404).send({ message: error.message });
+      }
+      throw error;
+    }
+    // 排水是粘性状态，这里如实返回更新后的快照；`alive` 按默认阈值现算，
+    // 调用方不需要再发一次列表请求才能看到「它还在不在」。
+    const [snapshot] = await registry.listWorkers({
+      staleAfterMs: DEFAULT_STALE_AFTER_MS,
+    }).then(rows => rows.filter(worker => worker.workerId === record.workerId));
+    const view: WorkerHeartbeatView = snapshot ?? { ...record, alive: record.status !== 'stopped' };
+    return reply.header('cache-control', 'no-store').send(view);
+  });
+
+  app.post<{ Body: { staleAfterMs?: number } }>(`${prefix}/workers/reap`, {
+    schema: { body: workersReapBody },
+  }, async (request, reply) => {
+    const registry = requireWorkers(reply);
+    if (!registry) return reply;
+    const outcome = await registry.reapDeadWorkerLeases({
+      staleAfterMs: request.body.staleAfterMs ?? DEFAULT_STALE_AFTER_MS,
+    });
+    const view: ReapWorkersResult = {
+      // 顺序固定：回收 SQL 的 RETURNING 顺序不稳定，回执必须可复现。
+      reapedWorkers: [...outcome.reapedWorkers].sort(),
+      releasedStepCount: outcome.releasedStepCount,
+    };
+    return reply.header('cache-control', 'no-store').send(view);
+  });
+
+  // -------------------------------------------------------------------------
+  // M4 / v13e ③：领域插件只读目录。
+  //
+  // 只回清单里的公开字段与稳定原因码，**绝不**透出插件目录的绝对路径：
+  // 目录名足以定位，绝对路径会泄漏宿主机的部署布局。
+  // -------------------------------------------------------------------------
+  app.get(`${prefix}/plugins`, async (_, reply) => {
+    if (!plugins) return reply.code(503).send({ message: '当前服务未装配领域插件目录。' });
+    const view: DomainPluginCatalogView = {
+      plugins: plugins.plugins.map((plugin): DomainPluginSummaryView => ({
+        pluginId: plugin.manifest.pluginId,
+        workflow: plugin.manifest.workflow,
+        title: plugin.manifest.title,
+        description: plugin.manifest.description,
+        version: plugin.manifest.version,
+        kind: plugin.manifest.kind,
+        entry: plugin.manifest.entry,
+        entrySha256: plugin.entrySha256,
+        manifestSha256: plugin.manifestSha256,
+        timeoutMs: plugin.manifest.timeoutMs,
+        maxOutputBytes: plugin.manifest.maxOutputBytes,
+        inputFields: plugin.manifest.inputFields.map(field => ({
+          name: field.name,
+          type: field.type,
+          required: field.required,
+          ...(field.description === undefined ? {} : { description: field.description }),
+        })),
+      })),
+      rejected: plugins.rejected.map(item => ({
+        dir: item.dir,
+        pluginId: item.pluginId,
+        reason: item.reason,
+        detail: item.detail,
+      })),
+    };
+    return reply.header('cache-control', 'no-store').send(view);
+  });
+
+  // -------------------------------------------------------------------------
+  // M4 / v13e ④：多轨优化器只读观测与无副作用的提案审计。
+  //
+  // 只读投影本身在 `REPEATABLE READ READ ONLY` 事务里跑（由数据库强制只读），
+  // 这里不再另加锁；调度计划是纯函数，同输入同 `digest`。
+  //
+  // 审计入口**绝不**落库、**绝不**改文件：它只把裁决 JSON 返回给调用方。TCB 红线、
+  // 门禁放宽、熔断阈值越界三类都只在服务端既有判定里拦，HTTP 层不重复也不放松。
+  // -------------------------------------------------------------------------
+  const requireOptimizer = (reply: FastifyReply): Pool | null => {
+    if (!optimizerPool) {
+      void reply.code(503).send({ message: '当前服务未装配多轨优化器只读投影。' });
+      return null;
+    }
+    return optimizerPool;
+  };
+  app.get(`${prefix}/rsi/optimizer/tracks`, async (_, reply) => {
+    const pool = requireOptimizer(reply);
+    if (!pool) return reply;
+    const snapshot = await readMultiTrackSnapshot(pool);
+    // 调度输入直接取自同一份投影：剩余配额取活跃纪元，连续拒绝与 STOP 判定
+    // 都来自快照，避免「按一份数据投影、按另一份数据调度」出现两套结论。
+    const allocation = planNextTrackAllocation(
+      snapshot.tracks.map((track): TrackAllocationInput => ({
+        track: track.track,
+        remainingQuota: track.activeEpoch?.remainingEvals ?? 0,
+        consecutiveRejections: track.consecutiveRejections,
+      })),
+      { stopAfterConsecutiveRejections: DEFAULT_STOP_AFTER_CONSECUTIVE_FAILURES },
+    );
+    const view: OptimizerTracksView = {
+      // 固定四轨顺序由 `readMultiTrackSnapshot` 决定（`OPTIMIZER_TRACK_ORDER`），
+      // HTTP 层不再排一次：多一处排序就多一份可能与调度器错位的口径。
+      tracks: snapshot.tracks.map((track): OptimizerTrackSnapshotView => ({
+          track: track.track,
+          hasRecord: track.hasRecord,
+          activeEpoch: track.activeEpoch === null ? null : { ...track.activeEpoch },
+          epochs: track.epochs.map(epoch => ({ ...epoch })),
+          totalEvaluations: track.totalEvaluations,
+          promotions: track.promotions,
+          candidates: { ...track.candidates },
+          consecutiveRejections: track.consecutiveRejections,
+          stopped: track.stopped,
+          stopAfterConsecutiveRejections: track.stopAfterConsecutiveRejections,
+        })),
+      allocation: {
+        schema: allocation.schema,
+        selectedTrack: allocation.selectedTrack,
+        reason: allocation.reason,
+        trackStates: allocation.trackStates.map(state => ({
+          ...state,
+          haltReasons: [...state.haltReasons],
+        })),
+        stopAfterConsecutiveRejections: allocation.stopAfterConsecutiveRejections,
+        round: allocation.round,
+        digest: allocation.digest,
+      } satisfies OptimizerAllocationView,
+    };
+    return reply.header('cache-control', 'no-store').send(view);
+  });
+
+  app.post<{ Body: Record<string, unknown> }>(`${prefix}/rsi/optimizer/audit-proposal`, {
+    schema: { body: optimizerProposalBody },
+  }, async (request, reply) => {
+    // 只做「本机是否装配了优化器能力」的门禁；判定本身是纯函数，不连库。
+    if (!requireOptimizer(reply)) return reply;
+    const verdict = auditOptimizerProposal(request.body);
+    const view: OptimizerProposalAuditView = {
+      approved: verdict.approved,
+      requiresHumanApproval: verdict.requiresHumanApproval,
+      reasonCode: verdict.reasonCode,
+      violations: verdict.violations.map(violation => ({
+        code: violation.code,
+        field: violation.field,
+        detail: violation.detail,
+      })),
+    };
+    return reply.header('cache-control', 'no-store').send(view);
   });
   return app;
 }

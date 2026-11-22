@@ -1,10 +1,12 @@
 import type {
   ApprovalDecisionRequest, ApprovalView, AutoPolicyAuditQuery, AutoReleaseAuditList,
   AutoReleaseEvaluationView, AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView,
-  CreateTask, DecisionInboxView, Improvement, Observability,
+  CreateTask, DecisionInboxView, DomainPluginCatalogView, Improvement, JsonObject, Observability,
+  OptimizerProposalAuditView, OptimizerTracksView, ReapWorkersResult,
   ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot, RoutingDecisionView,
   SharedContextView, TaskDecision, TaskDetail, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
   TraceTreeSnapshotView, UpsertAutoReleasePolicy, Workbench,
+  WorkerHeartbeatView, WorkerListView,
   WorkflowInfo, WriteSharedContextRequest,
 } from './types.ts';
 
@@ -133,6 +135,55 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
     evaluateAutoRelease: (id: string, signal?: AbortSignal) =>
       request<AutoReleaseEvaluationView>(taskPath(id) + '/auto-release', {
         method: 'POST', body: JSON.stringify({}),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(signal ? { signal } : {}),
+      }),
+
+    // -----------------------------------------------------------------------
+    // M4 / v13e：Worker 池（①）、领域插件目录（③）与多轨优化器策略（④）。
+    //
+    // 三条能力都由服务端在未装配对应仓储时 fail-closed 返回 503；SDK 不做任何
+    // 本地兜底或空值填补，调用方拿到的 503 就是「本机没装这条能力」。
+    // -----------------------------------------------------------------------
+
+    /** 全部 Worker 快照与汇总；`staleAfterMs` 只影响 `alive`/`summary.alive`。 */
+    listWorkers: (staleAfterMs?: number, signal?: AbortSignal) => {
+      const query = new URLSearchParams();
+      if (staleAfterMs !== undefined) query.set('staleAfterMs', String(staleAfterMs));
+      const qs = query.toString();
+      return request<WorkerListView>('/workers' + (qs ? '?' + qs : ''), { signal });
+    },
+    /** 请求指定 Worker 优雅排水（不再领新单，在途步骤照常完成）。 */
+    drainWorker: (workerId: string, signal?: AbortSignal) =>
+      request<WorkerHeartbeatView>('/workers/' + encodeURIComponent(workerId) + '/drain', {
+        method: 'POST', body: JSON.stringify({}),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(signal ? { signal } : {}),
+      }),
+    /** 回收心跳超时 Worker 名下的僵尸租约；省略阈值时服务端用内置默认值。 */
+    reapDeadWorkers: (staleAfterMs?: number, signal?: AbortSignal) =>
+      request<ReapWorkersResult>('/workers/reap', {
+        method: 'POST',
+        body: JSON.stringify(staleAfterMs === undefined ? {} : { staleAfterMs }),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(signal ? { signal } : {}),
+      }),
+
+    /** 已加载的领域插件与被拒载目录（只读；不含任何宿主绝对路径）。 */
+    listDomainPlugins: (signal?: AbortSignal) =>
+      request<DomainPluginCatalogView>('/plugins', { signal }),
+
+    /** 四轨真实状态投影与本轮确定性调度计划（只读，事务级只读属性由数据库强制）。 */
+    getOptimizerTracks: (signal?: AbortSignal) =>
+      request<OptimizerTracksView>('/rsi/optimizer/tracks', { signal }),
+
+    /**
+     * 审计一份元提案，**无副作用**：不落库、不改文件、不放行任何 TCB 或门禁放宽。
+     * 结构不合法同样返回裁决（`approved: false`），不抛 4xx。
+     */
+    auditOptimizerProposal: (proposal: JsonObject, signal?: AbortSignal) =>
+      request<OptimizerProposalAuditView>('/rsi/optimizer/audit-proposal', {
+        method: 'POST', body: JSON.stringify(proposal),
         headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
         ...(signal ? { signal } : {}),
       }),

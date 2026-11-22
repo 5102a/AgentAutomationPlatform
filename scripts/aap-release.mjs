@@ -20,8 +20,12 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const SHA = /^[a-f0-9]{40}$/;
 const DIGEST = /^[a-f0-9]{64}$/;
 // v1 只覆盖构建产物；v2 追加可变 Harness 层。历史 v1 发行始终按自己的根集合校验。
+// `plugins` 是 v13e（M4 ③）追加的候选根：只在本次打包确实复制了它、且清单登记了
+// 它的文件时才纳入比对（见 `manifestRoots`）。历史上不含 `plugins/` 的 v1 / 早期 v2
+// 发行（如生产 v11 / v12）因此逐字节保持原校验路径，`verifyRelease` 与
+// `rollbackRelease` 的向下兼容代价为零行。
 const MANAGED_ROOTS_V1 = ['dist', 'migrations', 'packages'];
-const MANAGED_ROOTS_V2 = ['dist', 'migrations', 'packages', 'harness', '.agents'];
+const MANAGED_ROOTS_V2 = ['dist', 'migrations', 'packages', 'harness', '.agents', 'plugins'];
 const TOP_FILES = ['package.json', 'pnpm-lock.yaml'];
 // `scripts/windows.pyw` 是发行启动链自身的可信启动器（`src/server/main.ts` 的
 // `resolveWindowsLauncher` 从包根向下查找它，`runGit` 也用它隐藏控制台）。
@@ -36,6 +40,10 @@ const UIG_ENTRY = 'dist/uig/index.html';
 const VARIABLE_SOURCES = [
   ['harness', 'harness'],
   ['.agents/skills', '.agents/skills'],
+  // 开放领域插件（M4 ③）：与 `harness/` 同型处理——目录存在且非空才纳入，每个
+  // 文件都进 `manifest.files` 并逐个校验 SHA-256。插件不在可变层白名单内，RSI 不得
+  // 写它；发行只按打包当时的字节做完整性校验。
+  ['plugins', 'plugins'],
 ];
 // 只复制运行需要的内容；.env、数据目录、模型凭据一律不进入发行。
 const SOURCES = [
@@ -234,8 +242,12 @@ async function manifestFiles(root, managedRoots, extraFiles = []) {
   return files.sort((a, b) => a.path.localeCompare(b.path));
 }
 
-// v2 清单可能只声明 harness 或 .agents 中的一个；只把实际声明的根纳入比对，
+// v2 清单可能只声明 harness / .agents / plugins 中的一个；只把实际声明的根纳入比对，
 // 其余根仍按 v1 的受控集合处理。入口指向的根若没有任何登记文件，由入口检查拒绝。
+//
+// 这条过滤是 v1 与早期 v2 发行（不含 `plugins/`）向下兼容的**唯一**依赖点：一旦改成
+// 「无条件全量比对」，历史上所有不含新根的发行会在一夜之间全部 `verify` 失败。新增
+// 受控根只允许加进 `MANAGED_ROOTS_V2`，绝不能绕过这里。
 async function manifestRoots(manifest) {
   const declared = new Set((manifest.files ?? [])
     .map(item => (typeof item?.path === 'string' ? item.path : ''))
@@ -380,7 +392,7 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       // v13+ 主发行捆绑启动器；历史 v1 / 早期 v2 清单没有该字段，校验按清单自身判断。
       launcher: LAUNCHER_FILE,
     };
-    // 可变 Harness 层按存在情况纳入；空目录不进发行，避免清单外空根。
+    // 可变 Harness / 技能 / 插件层按存在情况纳入；空目录不进发行，避免清单外空根。
     const variableRoots = [];
     for (const [from, to] of VARIABLE_SOURCES) {
       const path = join(checkout, from);
@@ -391,6 +403,9 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       if (to === 'harness') {
         entry.harness = 'harness';
         variableRoots.push('harness');
+      } else if (to === 'plugins') {
+        entry.plugins = 'plugins';
+        variableRoots.push('plugins');
       } else {
         entry.skills = '.agents/skills';
         variableRoots.push('.agents');
@@ -508,7 +523,8 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
     throw new Error('发行清单缺少数据库迁移。');
   }
   // v2 声明的可变层入口同样必须指向清单内文件。
-  for (const [name, key] of [['harness', entry.harness], ['skills', entry.skills]]) {
+  for (const [name, key] of [['harness', entry.harness], ['skills', entry.skills],
+    ['plugins', entry.plugins]]) {
     if (key === undefined) continue;
     const root = safeRelative(key);
     if (![...declared.keys()].some(path => path.startsWith(`${root}/`))) {
