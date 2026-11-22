@@ -443,6 +443,10 @@ test('红线 5：缺失或伪造的 evidenceDigest 一律拦截', () => {
     ['63 位', 'a'.repeat(63)],
     ['65 位', 'a'.repeat(65)],
     ['对象', { digest: EVIDENCE }],
+    // 首尾空白会让 schema 的正则失配，落成泛化 invalid_proposal；证据层必须先
+    // 归一并给出 missing_evidence_digest，调用方才能看到「没有真实观测证据」。
+    ['纯空白', '   '],
+    ['前后空白包裹的合法摘要', `  ${EVIDENCE}  `],
   ];
   for (const [label, value] of cases) {
     const result = auditOptimizerProposal(proposal({ evidenceDigest: value }));
@@ -450,6 +454,12 @@ test('红线 5：缺失或伪造的 evidenceDigest 一律拦截', () => {
     assert.equal(result.reasonCode, 'missing_evidence_digest', label);
   }
   assert.equal(OPTIMIZER_EVIDENCE_DIGEST_PATTERN.test(EVIDENCE), true);
+
+  // 纯空白明确是「没写摘要」而不是「写错了摘要」。
+  const blank = auditOptimizerProposal(proposal({ evidenceDigest: '   ' }));
+  const blankViolation = blank.violations.find(item => item.code === 'missing_evidence_digest');
+  assert.ok(blankViolation);
+  assert.match(blankViolation.detail, /空白/);
 
   // 结构层与证据层同时不合格时，主因仍必须是「缺证据」而不是笼统的结构错误。
   const both = auditOptimizerProposal(proposal({ evidenceDigest: 'zz', rationale: '  ' }));

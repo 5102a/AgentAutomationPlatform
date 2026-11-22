@@ -1,6 +1,6 @@
 # 历史路线与当前差距
 
-[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [发布验收证据](history/releases.md)
+[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [M4（v13）详细设计](m4-plan.md) · [发布验收证据](history/releases.md)
 
 ## 最初的方向
 
@@ -33,7 +33,7 @@
 
 ## M1–M3 目标中态进度摘要
 
-详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)，M2 的落地设计、文件互斥波次与验收门禁见[M2（v11）详细设计](m2-plan.md)，M3 的落地设计、实际落地对照与验收门禁见[M3（v12）详细设计](m3-plan.md)：
+详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)，M2 的落地设计、文件互斥波次与验收门禁见[M2（v11）详细设计](m2-plan.md)，M3 的落地设计、实际落地对照与验收门禁见[M3（v12）详细设计](m3-plan.md)，M4 的多 Worker、零停机迁移、域插件与受控优化器见[M4（v13）详细设计](m4-plan.md)：
 
 - **M1（v10 · 已验收上线 `c81f0ba5`）**：外置共享上下文与人工审批（[010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)、[context.ts](../src/postgres/context.ts)、[approvals.ts](../src/postgres/approvals.ts)）、外部副作用四步状态机受理（[external-action.ts](../src/execution/external-action.ts)）、受控 LLM 业务试点（[llm-workflow.ts](../src/local/llm-workflow.ts)）、主 Agent 树状编排与协同 API/SDK（[lead.ts](../src/orchestration/lead.ts)）、`aap-release` v2 独立 `uig` 摘要校验、UIG「待我决定」收件箱与任务树视图，以及 Track B `epoch-001` 第 2 轮 P1 插件晋级已全部交付并完成 `aap-release` 不可变发行验证（174/174 回归）；遗留的浏览器决策耗时基线在 M2 Wave 2 同步补齐。
 - **M2（v11 · 已验收上线 `3878e0a4`）**：外部权威系统取本机 Git 裸仓 + 通用 Webhook，UIG 自迭代靠新增 `uig` 可变层承载。Wave 1 / 1.5 收口（`7ea2300`）交付动态组队路由器（[router.ts](../src/orchestration/router.ts)）、上游精确重跑与共享资源写序仲裁锁（[011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql)、[rerun.ts](../src/postgres/rerun.ts)）、真实外部权威适配器（[authority-adapters.ts](../src/execution/authority-adapters.ts)）与 `scope_layer` 扩展迁移（[012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql)）加 TCB 纵深清单加固；Wave 2（`5ecd2af`）交付编排路由/重跑 API 与 SDK、UIG 独立发版通道及浏览器决策基线。Wave 3 已落全部五板块实测证据（终版）：

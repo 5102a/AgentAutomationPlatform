@@ -694,7 +694,16 @@ function primaryCode(violations: readonly OptimizerViolation[]): OptimizerReject
 function evidenceIssue(raw: unknown): string | null {
   if (raw === undefined) return '缺少 evidenceDigest：没有真实观测证据的提案一律拒绝。';
   if (typeof raw !== 'string') return 'evidenceDigest 必须是 64 位 hex 字符串。';
-  const value = raw.trim().toLowerCase();
+  // 首尾空白不会被 schema 的 `^...$` 正则接受，宽松一点直接裸判就会落到泛化的
+  // `invalid_proposal`，把「没写摘要」误报成「摘要写错」。这里先判全空白，再把
+  // 归一化结果交给主因排序，保证首尾带空白的合法摘要也仍以缺证据为主因。
+  if (raw.trim() === '') {
+    return 'evidenceDigest 是空白字符串：空白摘要等价于没有真实观测证据。';
+  }
+  if (raw !== raw.trim()) {
+    return 'evidenceDigest 含首尾空白：摘要必须逐字一致，空白不能作为证据的一部分。';
+  }
+  const value = raw.toLowerCase();
   if (!OPTIMIZER_EVIDENCE_DIGEST_PATTERN.test(value)) {
     return 'evidenceDigest 必须是 64 位 hex（SHA-256）摘要。';
   }

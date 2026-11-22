@@ -113,6 +113,16 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   }
   assert.equal(isTcbProtected('src/rsi/runner.ts'), true);
   assert.equal(isTcbProtected('src/postgres/ledger.ts'), true);
+  // M4（v13）新增的验收判据与护栏：门禁脚本、多 Worker 注册表、域插件沙箱与
+  // 受控优化器都必须不可自改，否则候选能给自己签发许可。
+  for (const path of [
+    'scripts/check-migration-safety.mjs',
+    'src/postgres/workers.ts',
+    'src/plugins/registry.ts',
+    'src/rsi/optimizer-policy.ts',
+  ]) {
+    assert.equal(isTcbProtected(path), true, path);
+  }
   assert.equal(isTcbProtected('migrations/0001_initial.sql'), true);
   assert.equal(isTcbProtected('migrations/'), true);
   assert.equal(isTcbProtected('.claude/settings.json'), true);

@@ -215,7 +215,7 @@ async function enablePolicy(
   });
 }
 
-test('迁移 001..013 完整应用且重复执行幂等', { skip }, async () => {
+test('迁移 001..014 完整应用且重复执行幂等', { skip }, async () => {
   const f = await fixture();
   try {
     await migrate(f.pool);
@@ -225,7 +225,7 @@ test('迁移 001..013 完整应用且重复执行幂等', { skip }, async () => 
     const { rows } = await f.pool.query<{ version: number; sha256: string }>(
       'SELECT version, sha256 FROM schema_migrations ORDER BY version');
     assert.deepEqual(rows, first.rows);
-    assert.deepEqual(rows.map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.deepEqual(rows.map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     for (const row of rows) assert.match(row.sha256, /^[0-9a-f]{64}$/);
 
     for (const table of ['auto_release_policies', 'auto_release_control', 'auto_release_audit']) {

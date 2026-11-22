@@ -389,7 +389,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 ```text
 node scripts/check-docs.mjs        # 文档入口与库内链接
-node scripts/check-harness.mjs     # 含 13 份迁移登记、业务层路径隔离守卫
+node scripts/check-harness.mjs     # 含 14 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
 node --test --test-isolation=none tests/code-workflow.test.ts
 node --test --test-isolation=none tests/self-hosting.test.ts
 node --test --test-isolation=none tests/auto-policy.test.ts

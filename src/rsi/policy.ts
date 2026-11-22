@@ -143,6 +143,11 @@ export function canAutoApproveWithCritic(policy: RoleModelPolicy): boolean {
 // 同级受保护：它们是验收判据本身，任何候选（RSI 或 `agent.code-worktree.v1`）只要
 // 能改这两份脚本，就能把自己改成「永远通过」。验收侧还会额外做受控副本比对，
 // 见 `src/orchestration/code-workflow.ts` 的 `assertVerifierScriptsTrusted`。
+//
+// M4（v13）追加：零停机迁移静态门禁（`check-migration-safety.mjs`）与它守护的
+// 多 Worker 注册表、域插件沙箱、受控优化器护栏。这些文件一旦可被候选改写，
+// 「迁移不许破坏滚动升级」「插件必须沙箱化」「优化器不得放宽统计门禁」三条
+// 硬边界就都退化成候选自己给自己签发的许可。
 export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'scripts/rsi-eval.mjs',
   'scripts/aap-release.mjs',
@@ -150,6 +155,7 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'scripts/windows.pyw',
   'scripts/check-docs.mjs',
   'scripts/check-harness.mjs',
+  'scripts/check-migration-safety.mjs',
   'src/rsi/runner.ts',
   'src/rsi/review.ts',
   'src/rsi/store.ts',
@@ -171,6 +177,9 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/postgres/context.ts',
   'src/postgres/rerun.ts',
   'src/postgres/auto-policy.ts',
+  'src/postgres/workers.ts',
+  'src/plugins/registry.ts',
+  'src/rsi/optimizer-policy.ts',
   'src/orchestration/code-workflow.ts',
   'src/execution/external-action.ts',
   'src/execution/authority-adapters.ts',

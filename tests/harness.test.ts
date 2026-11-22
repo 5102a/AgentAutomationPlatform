@@ -284,6 +284,39 @@ test('guardrail rejects zero-width characters used to split forbidden prefixes',
   }
 });
 
+test('guardrail rejects a non-zero-downtime migration added to the tree', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const baseline = await runHarness(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+    // 零停机静态门禁已并入 harness-check：新增一份删表迁移必须让整条护栏失败，
+    // 而不是只能靠单独运行 `node scripts/check-migration-safety.mjs` 才被发现。
+    const migration = join(folder, 'migrations', '015_drop_worker_heartbeats.sql');
+    await writeFile(migration, 'DROP TABLE worker_heartbeats;\n', 'utf8');
+    const result = await runHarness(folder);
+    assert.notEqual(result.code, 0, result.output);
+    assert.match(result.output, /migrations\/015_drop_worker_heartbeats\.sql/);
+    assert.match(result.output, /\[drop-table\]/);
+
+    // 换成只做加列的安全迁移后重新通过，证明失败来自 DDL 本身而非新增文件名。
+    // 同时补登记到 migrate.ts：迁移登记一致性是另一道独立判据，必须一起满足。
+    const migrateFile = join(folder, 'src', 'postgres', 'migrate.ts');
+    const migrateSource = await readFile(migrateFile, 'utf8');
+    const registerAnchor = "'014_worker_registry_and_fairness.sql'";
+    assert.ok(migrateSource.includes(registerAnchor), migrateSource);
+    await writeFile(migrateFile,
+      migrateSource.replace(registerAnchor,
+        `${registerAnchor}, '015_drop_worker_heartbeats.sql'`), 'utf8');
+    await writeFile(migration, 'ALTER TABLE tasks ADD COLUMN IF NOT EXISTS probe int;\n', 'utf8');
+    const safe = await runHarness(folder);
+    assert.equal(safe.code, 0, safe.output);
+    assert.match(safe.output, /零停机静态门禁通过/);
+    assert.match(safe.output, /迁移 15 份/);
+  } finally {
+    await dispose(base);
+  }
+});
+
 test('guardrail rejects over-capacity or entity-bearing general memory entries', async () => {
   const { base, root: folder } = await copyRepository();
   try {

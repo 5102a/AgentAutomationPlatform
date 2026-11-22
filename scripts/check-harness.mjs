@@ -1,10 +1,13 @@
 // 工程 Harness 静态护栏。只使用 node:* 标准库，零外部依赖，不执行任何项目代码。
 // 依次校验：文档入口与库内链接、Skills frontmatter、core 依赖红线、UIG 依赖红线、
-// 数据库迁移序号与登记一致性、通用可变层作用域、业务可变层路径隔离、通用 Memory 容量与去实体化。
+// 数据库迁移序号与登记一致性、迁移零停机静态安全门禁、通用可变层作用域、
+// 业务可变层路径隔离、通用 Memory 容量与去实体化。
 // 全部通过时打印中文摘要并以 0 退出，否则列出违规项并以 1 退出。
 import { readFile, readdir, stat } from 'node:fs/promises';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
+
+import { checkMigrationsDirectory } from './check-migration-safety.mjs';
 
 const DEFAULT_ROOT = fileURLToPath(new URL('../', import.meta.url));
 const REQUIRED_ENTRIES = ['AGENTS.md', 'CLAUDE.md', 'docs/README.md', 'docs/harness.md'];
@@ -491,6 +494,18 @@ async function checkGeneralMemory(root, report) {
   return entries.length;
 }
 
+// 把零停机迁移静态安全门禁并入 harness-check。`checkMigrationsDirectory` 只做词法与
+// 结构判定（不连库、不执行迁移），因此可安全地在静态护栏里同步调用。返回问题条数，
+// 违规按 `migrations/<file>:<line>:<col> [code] message` 统一登记，便于与独立 CLI 对照。
+async function checkMigrationSafety(root, report) {
+  const result = await checkMigrationsDirectory(root);
+  for (const violation of result.violations) {
+    report(`migrations/${violation.filename}:${violation.line}:${violation.column} `
+      + `[${violation.code}] ${violation.message}`);
+  }
+  return result.violations.length;
+}
+
 async function main() {
   const root = parseRoot(process.argv.slice(2));
   const violations = [];
@@ -501,6 +516,7 @@ async function main() {
   const coreFiles = await checkCore(root, report);
   const uigFiles = await checkUig(root, report);
   const migrations = await checkMigrations(root, report);
+  await checkMigrationSafety(root, report);
   const generalFiles = await checkGeneralHarnessScope(root, report);
   const businessFiles = await checkBusinessHarnessScope(root, report);
   const generalEntries = await checkGeneralMemory(root, report);
@@ -512,7 +528,8 @@ async function main() {
   }
   console.log(
     `工程 Harness 检查通过：入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
-    + `core 源文件 ${coreFiles} 个、UIG 源文件 ${uigFiles} 个、迁移 ${migrations} 份、`
+    + `core 源文件 ${coreFiles} 个、UIG 源文件 ${uigFiles} 个、迁移 ${migrations} 份`
+    + '（零停机静态门禁通过）、'
     + `通用层文件 ${generalFiles} 个、业务层文件 ${businessFiles} 个、`
     + `通用 Memory 条目 ${generalEntries} 条。`,
   );

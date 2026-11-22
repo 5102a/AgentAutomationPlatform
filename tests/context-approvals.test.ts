@@ -52,7 +52,7 @@ async function fixture(): Promise<Fixture> {
   };
 }
 
-test('全部十三份迁移已登记且 010_shared_context_and_approvals.sql 幂等应用', { skip }, async () => {
+test('全部十四份迁移已登记且 010_shared_context_and_approvals.sql 幂等应用', { skip }, async () => {
   const f = await fixture();
   const pool = f.connect();
   try {
@@ -62,7 +62,7 @@ test('全部十三份迁移已登记且 010_shared_context_and_approvals.sql 幂
     const { rows } = await pool.query<{ version: number; sha256: string }>(
       'SELECT version, sha256 FROM schema_migrations ORDER BY version',
     );
-    assert.deepEqual(rows.map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]);
+    assert.deepEqual(rows.map(row => row.version), [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14]);
     const latest = rows.at(-1);
     assert.ok(latest);
     assert.match(latest.sha256, /^[0-9a-f]{64}$/);
