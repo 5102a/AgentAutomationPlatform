@@ -65,6 +65,14 @@ function CameraRig({
   const camera = useThree(state => state.camera);
   const size = useThree(state => state.size);
   const desired = useRef({ target: CAMERA_TARGET.clone(), position: CAMERA_TARGET.clone().add(CAMERA_OFFSET) });
+  /**
+   * 插值开关：只有它才是 `useFrame` 里改相机位姿的许可。
+   *
+   * 之前每帧无条件 `lerp`，用户一拖拽就被下一帧拽回插值终点 —— 镜头像被焊死在预设上。
+   * 现在「聚焦 / 预设变化」只负责重新打开插值；用户一旦 `onStart`（按下拖拽或滚轮），
+   * 立刻关掉插值，把控制权完整交还给 `OrbitControls` 的阻尼手感。
+   */
+  const animatingRef = useRef(false);
 
   // 正交相机必须按视口反算 zoom：写死一个数字会让全厂要么溢出屏幕、要么缩成一个小点。
   // 取景系数 = 需要看到的世界宽度（含外围街区）÷ 视口宽度，再按预设切近切远。
@@ -79,6 +87,7 @@ function CameraRig({
   // 预设 / 聚焦变化时更新「期望位姿」，逐帧插值过去。
   useEffect(() => {
     const radius = Math.max(extent.halfWidth, extent.halfDepth);
+    animatingRef.current = true;
     if (focus !== null) {
       const point = new Vector3(...focus);
       desired.current.target.copy(point);
@@ -91,13 +100,23 @@ function CameraRig({
     desired.current.position.copy(CAMERA_TARGET).add(CAMERA_OFFSET);
   }, [focus, preset, extent]);
 
-  useFrame(() => {
+  useFrame((_state, delta) => {
     const control = controls.current;
-    if (!control) return;
-    // 平滑插值：每帧 12% 靠近；`prefers-reduced-motion` 的「瞬切」由 outer 决定是否启用。
-    control.target.lerp(desired.current.target, 0.12);
-    camera.position.lerp(desired.current.position, 0.1);
+    // 用户接管后一帧都不许再改相机：否则 `damping` 正在收尾的手感也会被打断。
+    if (!control || !animatingRef.current) return;
+    // 帧率无关的插值系数：60fps 时等价于原来的 0.12 / 0.1，掉帧也不会「慢动作」。
+    const targetK = 1 - Math.pow(1 - 0.12, Math.max(delta, 0) * 60);
+    const posK = 1 - Math.pow(1 - 0.1, Math.max(delta, 0) * 60);
+    control.target.lerp(desired.current.target, targetK);
+    camera.position.lerp(desired.current.position, posK);
     control.update();
+    // 足够接近就收手，免得插值残余一直和用户的阻尼抢最后一像素。
+    if (
+      control.target.distanceTo(desired.current.target) < 0.05 &&
+      camera.position.distanceTo(desired.current.position) < 0.05
+    ) {
+      animatingRef.current = false;
+    }
   });
 
   return (
@@ -114,6 +133,10 @@ function CameraRig({
       minDistance={6}
       maxDistance={90}
       target={[0, 0, 0]}
+      onStart={() => {
+        // 拖拽 / 滚轮一按下就交付控制权（这是「不锁死用户」的唯一开关点）。
+        animatingRef.current = false;
+      }}
     />
   );
 }
@@ -126,6 +149,9 @@ function HallFloor({ extent }: { extent: FactoryLayout['extent'] }) {
     map.repeat.set(size, size);
     return map;
   }, [extent]);
+  // `CanvasTexture` 持有的是显存里的 GPU 纹理，React 卸载组件不会自动回收：
+  // 进出工厂视图若干次就会攒下一串泄漏的贴图。必须显式 dispose。
+  useEffect(() => () => texture.dispose(), [texture]);
   const width = extent.halfWidth * 2 + 44;
   const depth = extent.halfDepth * 2 + 44;
   return (

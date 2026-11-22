@@ -16,8 +16,9 @@ import type { ViewId } from '../../lib/store.ts';
  * 左侧导航的唯一清单：SideRail 与 CommandPalette 都从这里读，避免两处各写一份
  * 后新增视图漏掉一处。
  *
- * `soon` 是 Phase 3–4 的占位预告（2.5D 工厂、拓扑图）：入口保留、文案说明尚未开放，
- * 而不是藏起来——隐藏入口会让「平台规划了这两块」这件事在界面上消失。
+ * `soon` 是尚未开放的占位预告标记：入口保留、文案说明尚未开放，而不是藏起来——
+ * 隐藏入口会让「平台规划了这块」这件事在界面上消失。M6 Phase 0–4 全部落地后，
+ * `factory` 与 `topology` 已正式上架，不再带 `soon`。
  */
 export interface NavItem {
   view: ViewId;
@@ -28,6 +29,23 @@ export interface NavItem {
 }
 
 export const NAV_GROUPS: ReadonlyArray<{ label: string; items: readonly NavItem[] }> = [
+  {
+    label: '可视化大盘',
+    items: [
+      {
+        view: 'factory',
+        label: '2.5D 工厂',
+        hint: '切面体素拟人办公工厂（实时 2.5D 大盘）',
+        icon: Factory,
+      },
+      {
+        view: 'topology',
+        label: '拓扑图',
+        hint: '平台设施拓扑与 Leader→大组→小组 DAG',
+        icon: Network,
+      },
+    ],
+  },
   {
     label: '指挥台',
     items: [
@@ -45,10 +63,8 @@ export const NAV_GROUPS: ReadonlyArray<{ label: string; items: readonly NavItem[
     ],
   },
   {
-    label: '前瞻',
+    label: '自迭代',
     items: [
-      { view: 'factory', label: '2.5D 工厂', hint: 'Phase 4：工位与流水线可视化', icon: Factory, soon: true },
-      { view: 'topology', label: '拓扑图', hint: 'Phase 3：任务与依赖拓扑可视化', icon: Network, soon: true },
       { view: 'rsi', label: '自迭代', hint: '候选队列、评测结论与阶段页入口', icon: RotateCcw },
     ],
   },

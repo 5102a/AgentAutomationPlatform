@@ -3,7 +3,7 @@ import type { DistrictModel, OfficeModel, PersonaTarget } from '../../../lib/pro
 import { availabilityMessage } from '../../../lib/projection.ts';
 import { usePersonaSources } from '../../persona/persona-provider.tsx';
 import { useAppStore } from '../../../lib/store.ts';
-import { buildFactoryLayout } from './factory-layout.ts';
+import { buildFactoryLayout, DISTRICT_LAYOUT } from './factory-layout.ts';
 import {
   probeFactoryQuality,
   writeUserQuality,
@@ -83,13 +83,13 @@ export default function FactoryScreen() {
     [layout, selectEntity],
   );
 
-  const selectDistrict = useCallback(
-    (district: DistrictModel) => {
-      selectEntity({ kind: 'district', id: district.id, districtId: district.id });
-      setFocus(null);
-    },
-    [selectEntity],
-  );
+  const selectDistrict = useCallback((district: DistrictModel) => {
+    selectEntity({ kind: 'district', id: district.id, districtId: district.id });
+    // 外围街区的世界坐标只由 `DISTRICT_LAYOUT` 定义：点击街区（画布或 HUD 快选条）
+    // 都要真的飞过去，否则点哪都没反应，用户会以为画布卡死。
+    const anchor = DISTRICT_LAYOUT.find(item => item.id === district.id);
+    setFocus(anchor ? [anchor.center[0], 0, anchor.center[2]] : null);
+  }, [selectEntity]);
 
   // 只有「真的没有 WebGL」才整屏换拓扑：同一台机器上把画质切到 off 仍应保留 HUD 与场景容器，
   // 一致地把 `off` 也当作降级，让用户随时能切回高画质。
