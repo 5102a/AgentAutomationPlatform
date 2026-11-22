@@ -1,6 +1,6 @@
 # 操作手册
 
-[知识库入口](README.md) · [当前架构](architecture.md) · [Agent 工作方法](agent-workflow.md)
+[知识库入口](README.md) · [当前架构](architecture.md) · [Agent 工作方法](agent-workflow.md) · [M3（v12）详细设计](m3-plan.md)
 
 ## 在新的本机环境启动
 
@@ -44,6 +44,8 @@ const stream = aap.eventsUrl(id, task.cursor);
 重试保留原请求幂等键。查询任务用 `GET /api/v1/tasks/:id`，事件使用 `GET /api/v1/tasks/:id/events?after=<cursor>`。支持用 `Last-Event-ID` 断线续读。提交交付决定前绑定当前版本和对应产物 SHA。已上线的版本、路线图、候选分别看 `GET /api/v1/version`、`GET /api/v1/aap/roadmap`、`GET /api/v1/aap/improvements`。
 
 M1（v10）新增的协同与治理端点同样走 `@aap/sdk` 与本机 API：任务树看 `GET /api/v1/tasks/:id/tree`，受权共享上下文读写走 `GET /api/v1/tasks/:id/contexts` 与 `POST /api/v1/contexts`，人工审批与决策提交走 `GET /api/v1/approvals` 与 `POST /api/v1/approvals/:id/decision`，UIG「待我决定」聚合收件箱统一读取 `GET /api/v1/inbox`（同时汇总待审批请求与待终验任务）。
+
+M3（v12）再补三类入口：只读的全链路 Trace 钻取 `GET /api/v1/tasks/:id/trace-tree`；分级自动放行策略面 `GET /api/v1/auto-policies`、`PUT /api/v1/auto-policies/:workflow`、`POST /api/v1/auto-policies/freeze` / `unfreeze`、审计 `GET /api/v1/auto-policies/audit` 与任务级判定 `POST /api/v1/tasks/:id/auto-release`；以及开启 `AAP_CODE_WORKFLOW_ENABLED=1` 后出现在工作流发现里的 `agent.code-worktree.v1` / `agent.code-review.v1`。开关、熔断与排障步骤见下文「M3 受控编码、Trace 钻取与自动放行运维」。
 
 ## 运行和恢复 RSI
 
@@ -96,6 +98,64 @@ pythonw.exe scripts/windows.pyw release uig-rollback
 
 `uig-verify` 省略 `--bundle` 时校验当前活动指针指向的发行；`uig-rollback` 只回切指针到前一已验证的独立 UIG 发行，不动主发行指针。
 
+### M3 受控编码、Trace 钻取与自动放行运维
+
+M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trace 钻取与业务子轨。对应回归测试（[编码与评审批次测试](../tests/code-workflow.test.ts)、[自动放行策略测试](../tests/auto-policy.test.ts)、[Trace 钻取测试](../tests/trace-tree.test.ts)、[业务子轨测试](../tests/rsi-business-track.test.ts)、[自举闭环测试](../tests/self-hosting.test.ts)、[API/SDK 测试](../tests/m3-api-sdk.test.ts)、[并发与恢复压测](../tests/midstate-stress.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 37 份）。
+
+**受控编码与评审的环境变量**（[服务装配](../src/server/main.ts) 与[编码与评审模块](../src/orchestration/code-workflow.ts) 逐项）：
+
+| 变量 | 作用 | 缺省 |
+| --- | --- | --- |
+| `AAP_CODE_WORKFLOW_ENABLED` | **总开关**。只有取值为 `1` 时 API 才在 `/api/v1/workflows` 暴露 `agent.code-worktree.v1` / `agent.code-review.v1`，Worker 才挂载对应能力 | 关闭 |
+| `AAP_CODE_REPO_ROOT` | 隔离工作树与交付回执的 git 基线仓库根（绝对或相对路径，内部 `resolve`） | `resolve('.')` |
+| `AAP_CODE_EXECUTE_TIMEOUT_MS` | 单次编码会话超时 | `30 * 60_000` |
+| `AAP_CODE_REVIEW_TIMEOUT_MS` | 单次评审会话超时 | `30 * 60_000` |
+| `AAP_CODE_HARNESS_BIN` | 覆盖 harness 可执行文件绝对路径（PATH 里的 `.cmd` 包装器无法解析时使用） | 由 PATH 解析 |
+| `AAP_CODE_CLAUDE_BIN` | Windows 上 `claude` 可执行文件绝对路径 | 由 PATH 解析 |
+| `AAP_RSI_T3_EXE` / `AAP_RSI_T3_CLI` / `AAP_RSI_T3_PROVIDER` | T3 适配器三件套；开启总开关后**任一缺失即启动期报错** | 无 |
+| `AAP_RSI_PYTHONW` | Windows 原生启动器绝对路径 | 无 |
+
+- 开启总开关前先确认上表后四项齐备：`createCodeExecutors` 在启动期校验，缺一直接抛错，不会等到第一个编码任务被领取才发现。
+- [.env.example](../.env.example) 目前**尚未列出** M3 新增变量，照本表手工加入本机 `.env` 即可；模板补齐属于后续代码改动，不在本次文档同步范围。
+- 隔离工作树落在 `AAP_DATA_DIR` 的 `artifacts/` 同级 `.code-worktrees/`（`artifactDir` 的兄弟目录），分支名 `aap/code/<label>-<baseSha 前 12 位>`。**验收失败一律清理现场**（`cleanupOnVerifyFailure`，错在哪都不留半截目录）；验收成功时由工单里的 `cleanupOnVerify` 决定保留还是清理，`worktreeRemoved` 回执字段如实记录。需要排查失败现场时，改看失败前落在 `artifactDir` 的交付与产物文件，而不是工作树。
+- 评审还会独立核对两件事：评审期间主仓不得出现脏改动（否则评审证据失效），以及 `baseSha..targetCommitSha` 之间不得存在越界改动。两者任一不满足即拒绝交付。
+- 验证配方只有四种：`check`、`docs-check`、`harness-check`、`build`（**没有 `test`**）。配错会在派单校验期被拒绝。
+- **注意 `verifyChecks` 缺省的语义**：该字段可选，缺省即空数组，等于**不跑任何验证配方**（只有白名单与基线约束生效）。要求「配方全绿才交付」时务必显式传它。`effort` 同理只校验非空，档位合法性在执行期由 `resolveT3Effort` 判定，越界会让该任务在执行阶段失败而不是派单阶段。
+
+**分级自动放行运维**
+
+- 三张表由迁移 `013` 建立：`auto_release_policies`（逐 workflow 策略）、`auto_release_control`（恒为 1 的单行全局熔断）、`auto_release_audit`（只追加审计，触发器拒绝 `UPDATE` / `DELETE` / `TRUNCATE`）。装配了自动放行仓储时，`GET /api/v1/health` 会额外要求 `schema_migrations` 已到 `version=13`，否则启动后健康检查如实失败。
+- 策略读写：`GET /api/v1/auto-policies` 返回 `{ globalFreeze, policies }`；`PUT /api/v1/auto-policies/:workflow` 写入 `{ enabled, minConsecutivePasses, maxCostMinor, requireCleanVerification?, emergencyFreeze?, updatedBy }`。对不可逆工作流设 `enabled: true` 直接 409。
+- **一键熔断**：`POST /api/v1/auto-policies/freeze`，body `{ updatedBy, reason? }`，返回 `{ globalFreeze, updatedCount }`；解除用 `POST /api/v1/auto-policies/unfreeze`，body `{ updatedBy }`。熔断对尚无策略行的工作流同样生效。熔断与策略写入共用同一个双参 advisory lock `(92614012, 1)`，因此「熔断提交后到达的判定必为 `blocked_frozen`」是可保证的。
+- 任务级判定：`POST /api/v1/tasks/:id/auto-release`，仅对 `status === 'review'` 生效；沿用人工验收入口的产物 SHA 完整性门禁（文件缺失或字节变化返回 409），入口再独立复核一次不可逆红线，与仓储判定不一致时撤销 accept 并返回 409。响应字段：`taskId`、`taskVersion`、`workflow`、`allowed`、`decision`、`reason`、`consecutivePasses`、`estimatedCostMinor`、`auditId`、`status`。
+- 判定顺序：硬红线 → 策略未启用 → 熔断 → 验收未通过 → 超预算 → 连续达标不足 → 放行。`consecutivePasses` 是**此前**同一 workflow 的连续 `delivered` 次数（排除本任务，最多回溯 200 条终态），不含本次；策略 `minConsecutivePasses: 3` 表示此前已连续交付 3 次才放行本次。遇到 `rejected` / `failed` / `cancelled` 立即中断计数。
+- 审计回读：`GET /api/v1/auto-policies/audit?taskId=<id>&limit=<n>`，`limit` 上限 1000。决策枚举只有 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen`。
+- SDK 对应 `listAutoPolicies`、`upsertAutoPolicy`、`freezeAutoPolicies`、`unfreezeAutoPolicies`、`listAutoPolicyAudit`、`evaluateAutoRelease`。
+- **没有** `AAP_AUTO_RELEASE*` 环境变量：两侧仓储（Trace 与自动放行）在 `api` 与 `worker` 模式下都无条件装配。
+
+**全链路 Trace 钻取排查**
+
+```text
+GET /api/v1/tasks/:id/trace-tree?maxDepth=<1..16>&maxNodes=<1..200>
+```
+
+- **注意上界按层层校验**：仓储硬顶是 `maxDepth ≤ 16`、`maxNodes ≤ 200`（HTTP 的 `TRACE_MAX_DEPTH_LIMIT = 64` / `TRACE_MAX_NODE_LIMIT = 5000` 只是更宽的外层护栏）。`maxDepth` / `maxNodes` 取 17–64 / 201–5000 时能过 HTTP 校验，但传到仓储会抛 `Error`，当前错误处理器没有为它单独映射，最终以 **500** 返回。排障时按 1..16 / 1..200 取值，遇到 500 先怀疑是这两个参数越过了仓储硬顶。
+
+- 返回 `{ rootTaskId, nodes, externalReceipts, costSummary, truncated, gaps }`。每个节点带 `routing`（`profile` / `rule` / `decisionDigest` / `totalCostMinor` / `totalSteps`）、`codeArtifacts`（`commitSha` / `branch` / `reviewReadyToMerge` / `p0Count`）、`approvals`、`operationKeys` 与 `delivery.sha256`。
+- **先看 `truncated` 与 `gaps`**：`truncated: true` 表示 `nodes` 只是受控子集，不能当成完整链路；`gaps[].kind` 只有八种（`depth_truncated` / `nodes_truncated` / `contexts_truncated` / `events_truncated` / `operation_keys_truncated` / `unattributed_context` / `invalid_routing_payload` / `missing_ledger_operation`）。仓储内部默认深度 8、节点 200，硬顶分别是 16 与 200。
+- 任务不存在或非 UUID 返回 404；服务未装配仓储返回 503（不返回空树）。SDK 对应 `getTraceTree(id, { maxDepth?, maxNodes? })` 与 `TraceTreeSnapshotView`。
+- 排查顺序建议：`rootTaskId` → `nodes[].parentTaskId` / `depth`（树形）→ `routing.decisionDigest`（与 `GET /api/v1/tasks/:id/routing` 对账）→ `codeArtifacts.commitSha` + `reviewReadyToMerge` → `externalReceipts[].status`（`reserved` / `dispatching` / `unknown` / `succeeded` / `released`）→ `delivery.sha256`（与产物文件实算比对）。
+
+**业务子轨**
+
+- `business` 作用域目录为 [harness/business/](../harness/business/README.md)，当前只有 README 与 `policies/default-brief-policy.json`。`src/rsi/business-track.ts` 已实现策略解析、补丁审计与统计门禁复接，但**尚未接入 `src/server`**：没有 HTTP 端点，也没有专用环境变量。
+- 静态守卫：`node scripts/check-harness.mjs` 的 `checkBusinessHarnessScope` 禁止 `harness/business/` 内出现 `src/`、`packages/`、`apps/uig/`、`.agents/skills/` 前缀；摘要里单独打印业务层文件数。
+- 题库与预算（`.local/rsi-bench/business-epoch-001/` 与独立 `rsi_epoch_budgets` 行）须在跑真实晋级前另行布置，尚未登记。
+
+**并发与恢复压测**
+
+- [midstate-stress.test.ts](../tests/midstate-stress.test.ts) 覆盖四组场景：多单耦合并发 + 共享资源写序锁竞争、审批休眠释放租约 → 停机重启 → 批量恢复、上游重交级联重跑与在途保护、停机在途收敛 + 全局熔断。用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，skip 不计为通过。
+
 ## 验证
 
 ```text
@@ -105,9 +165,9 @@ pythonw.exe scripts/windows.pyw docs-check
 pythonw.exe scripts/windows.pyw harness-check
 ```
 
-`test` 与 [package.json 的 test 清单](../package.json)一致（共 30 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+`test` 与 [package.json 的 test 清单](../package.json)一致（共 37 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试，以及 v12 新增的编码与评审批次、自动放行策略、Trace 钻取、业务子轨、自举闭环、API/SDK 与并发恢复压测）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
 
-`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线，以及迁移序号和登记一致性。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
+`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 13 份）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
 ## 发布与回滚
 

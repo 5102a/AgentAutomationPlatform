@@ -4,7 +4,7 @@
 
 这里保存 AAP 的原始设计、现行契约、操作方法和验收证据。新 Agent 只需检出仓库即可理解项目。使用模型、数据库或 ACP 能力时，再按运行手册连接相应环境。
 
-先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。
+先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。当前进度：M3（v12）主体能力与并发恢复压测已合流（[路线与差距](roadmap.md) 与 [M3 详细设计](m3-plan.md) 记实际状态），正在做最终 UIG/自举验收与 v12 发布收口。
 
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
@@ -12,6 +12,9 @@
 | 理解系统和边界 | [现行架构](architecture.md) | [最初的方案](history/original-plan.md)、[路线与差距](roadmap.md)、[目标中态规划](midstate-plan.md)、[M2 详细设计](m2-plan.md)、[M3 详细设计](m3-plan.md) |
 | 派单、接入 SDK、运行或恢复 | [操作手册](operations.md) | [SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |
+| 受控编码、评审与自举（M3） | [M3 详细设计](m3-plan.md) | [编码与评审批次](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts)、[工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) |
+| 自动放行策略与一键熔断（M3） | [操作手册的 M3 运维章节](operations.md#m3-受控编码trace-钻取与自动放行运维) | [自动放行策略](../src/postgres/auto-policy.ts)、[策略与审计迁移](../migrations/013_auto_release_policies.sql) |
+| 全链路 Trace 钻取（M3） | [工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) | [Trace 钻取仓储](../src/postgres/trace-tree.ts)、[操作手册的排查命令](operations.md#m3-受控编码trace-钻取与自动放行运维) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
 | 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 

@@ -16,6 +16,9 @@
 | 改动 UIG | [工作台入口](../apps/uig/src/main.tsx) | [SDK 客户端](../packages/sdk/src/index.ts)、[自迭代视图](../apps/uig/src/improvements-view.tsx) | 业务调用只走 SDK；保持派单、查看、预览、验收四个入口，聚合「待我决定」收件箱与任务树视图 |
 | 树状编排与外部受理 | [主 Agent 树状编排](../src/orchestration/lead.ts)、[外部副作用受理](../src/execution/external-action.ts) | [共享上下文](../src/postgres/context.ts)、[人工审批](../src/postgres/approvals.ts)、[受控 LLM 摘要](../src/local/llm-workflow.ts) | 共享上下文拒收私有草稿并强制两级权限隔离；外部副作用先过审批再进 `PgLedger` 四步状态机；业务 LLM 强制经 TCB Local LLM Proxy 且缺遥测 fail-closed |
 | 动态组队与精准重跑 | [动态组队路由器](../src/orchestration/router.ts)、[重跑与资源锁](../src/postgres/rerun.ts) | [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql)、[真实外部权威适配器](../src/execution/authority-adapters.ts) | 路由只能从已注册 profile 选，超预算/缺能力 fail-closed；重跑只重建绑定旧版本的下游，资源锁跨步骤必须带租约 |
+| 受控编码、评审与自举 | [编码与评审](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts) | [T3 思考档位](../src/rsi/executor.ts)、[TCB 清单](../src/rsi/policy.ts) | 改动集必须同时命中 `allowedPaths` 且不触 TCB；验证配方必须是登记项；评审只读且结论为严格 JSON；合流冲突必须回滚到基线 |
+| 自动放行与 Trace 钻取 | [自动放行策略](../src/postgres/auto-policy.ts)、[Trace 钻取](../src/postgres/trace-tree.ts) | [策略与审计迁移](../migrations/013_auto_release_policies.sql)、[HTTP](../src/server/http.ts) | 不可逆副作用为代码级红线，策略表覆盖不了；放行必须同连接同事务；Trace 缺口与截断必须透传，不得编造空对象 |
+| 业务子轨 | [业务子轨](../src/rsi/business-track.ts)、[业务可变层](../harness/business/README.md) | [策略红线](../src/rsi/policy.ts)、[反作弊审计](../src/rsi/anti-hack.ts) | 只放行 `harness/business/` 前缀；策略是零执行面白名单；门禁复用既有函数且只收紧不放宽 |
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
 
 ## 二、核心模块边界与依赖红线
@@ -29,6 +32,9 @@
 | 执行隔离 | Herdr 外部协议与受控外部副作用受理适配层 | [Herdr](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) |
 | 树状编排与业务 LLM | 主 Agent 树状拆解委派与业务侧受控 LLM 工作流试点 | [主 Agent 树状编排](../src/orchestration/lead.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) |
 | 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁 | [动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) |
+| 自举研发闭环（M3） | 隔离 worktree 编码、只读交叉评审、带回滚的合流与编排层自举核验 | [编码与评审](../src/orchestration/code-workflow.ts) · [编排与自举核验](../src/orchestration/lead.ts) |
+| 自动放行与 Trace 钻取（M3） | 分级自动放行的策略/熔断/审计，与只读的全链路 Trace 投影 | [自动放行策略](../src/postgres/auto-policy.ts) · [Trace 钻取](../src/postgres/trace-tree.ts) |
+| 业务可变层（M3） | `business` 作用域的声明式策略与门禁复接 | [业务子轨](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
 | 自迭代 | Trace 选题、隔离执行、对账与自动验收 | [运行器](../src/rsi/runner.ts) |
 | 工作台 | 展示层，只消费公开 SDK | [UIG](../apps/uig/src/main.tsx) |
@@ -49,7 +55,7 @@
 - Skills 契约：每个 `.agents/skills/*/SKILL.md` 必须有合法 YAML frontmatter，`name` 等于目录名，`description` 至少 10 个字符。
 - 依赖红线：`packages/core/package.json` 不得声明 `dependencies`；`packages/core/src/**/*.ts` 的静态导入只允许 `node:` 或包内相对路径。`apps/uig/src/**/*.{ts,tsx}` 不得导入服务端 `src/` 源码、`pg` 或 `fastify`。
 - 可变层作用域：`harness/general/` 不得出现 AAP 专属路径前缀（`checkGeneralHarnessScope`）；`harness/business/` 不得出现平台实现路径 `src/`、`packages/`、`apps/uig/`、`.agents/skills/`（`checkBusinessHarnessScope`），两层都跳过 `.gitkeep`，摘要汇总各自的文件数。
-- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。
+- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **13 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies`；摘要或登记任一侧不一致都非 0 退出。
 
 ## 三、Windows 无控制台执行契约
 
@@ -102,7 +108,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 | 新增工作流 | [add-workflow](../.agents/skills/add-workflow/SKILL.md) | 新领域交付、新步骤链或新执行能力要出现在工作流发现中 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts)、[JSONL 工作流](../src/local/workflow.ts) |
 | 新增 RSI 选题 | [add-rsi-topic](../.agents/skills/add-rsi-topic/SKILL.md) | 从一条真实 Trace 登记选题、调整受控范围或评测配方 | [选题目录](../src/rsi/plan.ts)、[选题器](../src/rsi/continuous.ts)、[可信评测](../src/rsi/review.ts) |
 | 发版与回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md) | 已验收候选要打包上线，或需要核对、回滚活动发行 | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw)、[操作手册](operations.md) |
-| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/012_rsi_scope_layers.sql)、[任务仓储](../src/postgres/tasks.ts) |
+| 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/013_auto_release_policies.sql)、[任务仓储](../src/postgres/tasks.ts) |
 
 使用约定：
 
@@ -130,7 +136,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 ### 不可自改 TCB 清单
 
-[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。
+[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。v12（M3）再补入 `src/postgres/auto-policy.ts` 与 `src/orchestration/code-workflow.ts`——这两者承载放行红线与编码/评审门禁，一旦可被 RSI 自改，红线即可被自我解除。`src/rsi/business-track.ts` **不在**清单内：它只做作用域内资产与门禁复接，本身仍属可变层范围。
 
 - `isTcbProtected` 对非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）一律按受保护处理，宁可多拦不可漏拦；Windows 与 mac 按小写比较。
 - v6+ 新一代自主实验与进化通道默认要求候选变更集完全落在可变层，触碰 TCB 即拒绝。历史已登记的 `13/14/15` scoped 阶段通过显式的兼容开关保持向后兼容，默认值始终是最严格的一侧。
@@ -321,20 +327,73 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 ## 十二、M3（v12）Wave 2 收口：自动放行锁域、Trace 缺口与业务层守卫
 
-本节记录 M3 Wave 2 跨分支合流后的收口约束。它们不属于新能力，而是把两处分头实现的语义对齐到同一套事实，全部可静态核对。
+本节记录 M3 Wave 2 跨分支合流后的收口约束。它们不属于新能力，而是把两处分头实现的语义对齐到同一套事实，全部可静态核对。完整能力入口见[第十三节](#十三m3v12自举研发闭环自动放行与-trace-钻取)。
 
 ### 自动放行只用一个 advisory lock 键
 
-- **键空间**：自动放行策略表独占双参键 `(92614012, 1)`（`src/postgres/auto-policy.ts` 的 `AUTO_POLICY_LOCK` / `AUTO_POLICY_LOCK_KEY`）。单参 `bigint` 锁与双参 `(int, int)` 锁**属于不同键空间**，混用不会报错，只会让熔断与策略写入互不阻塞——功能测试全绿，红线却已失效。
-- **一致性断言**：HTTP 入口保留同名常量，并在模块加载时与仓储导出的常量逐值比较，任一侧写岔立即抛错。`POST /api/v1/tasks/:id/auto-release` 不再自行持锁。
-- **同连接、同事务**：`PgAutoPolicy.autoReleaseAtomically` 在**一条** `PoolClient` 上完成「`pg_advisory_xact_lock(92614012, 1)` → 评估 → 审计 → accept → `COMMIT`」。跨连接请求同一把 advisory lock 会自死锁；在池外先占一条连接持会话锁再借第二条连接，会在小连接池下把自己等死。锁内的熔断复核保证：熔断一旦提交，随后到达的判定必为 `blocked_frozen` 且不会执行 accept。
-- 回归见 [自动放行策略测试](../tests/auto-policy.test.ts)（含连接池上限 2 的无自死锁用例与并发熔断互斥用例）。
+- **键空间**：自动放行策略表独占双参键 `(92614012, 1)`（[auto-policy.ts](../src/postgres/auto-policy.ts) 的 `AUTO_POLICY_LOCK = 92614012` / `AUTO_POLICY_LOCK_KEY = 1`）。单参 `bigint` 锁与双参 `(int, int)` 锁**属于不同键空间**，混用不会报错，只会让熔断与策略写入互不阻塞——功能测试全绿，红线却已失效。既有分配：`92614001` 迁移、`92614009` 共享上下文、`92614010` 审批、`92614011` 共享资源锁。
+- **一致性断言**：[http.ts](../src/server/http.ts) 保留同名常量，并在模块加载时与仓储导出的常量逐值比较，任一侧写岔立即抛错。`POST /api/v1/tasks/:id/auto-release` 不再自行持锁。
+- **同连接、同事务**：`PgAutoPolicy.autoReleaseAtomically` 在**一条** `PoolClient` 上完成「`pg_advisory_xact_lock(92614012, 1)` → 评估 → 审计 → accept → `COMMIT`」。跨连接请求同一把 advisory lock 会自死锁；在池外先占一条连接持会话锁再借第二条连接，会在小连接池下把自己等死。为此 `PgTasks.decide` 增加了可选的 `outer: PoolClient` 形参，传入时复用外部连接与已开启事务、自身不 BEGIN / COMMIT。锁内的熔断复核保证：熔断一旦提交，随后到达的判定必为 `blocked_frozen` 且不会执行 accept。
+- 回归见 [自动放行策略测试](../tests/auto-policy.test.ts)（含连接池上限 2 的无自死锁用例、并发熔断互斥用例，以及「HTTP 与仓储共用同一组 advisory lock 键常量」用例）。
+- **入口级二次复核**：`POST /api/v1/tasks/:id/auto-release` 先按该任务版本的审批记录独立重算 `isIrreversibleSideEffect`，与仓储判定不一致时撤销 accept 并返回 409——红线不能只靠一层。
 
 ### Trace 钻取的截断与缺口必须透传
 
-- `TraceTreeSnapshot` 的 `truncated: boolean` 与 `gaps: TraceTreeGap[]` 是契约的一部分：`*_truncated` 类缺口把 `truncated` 置为 `true`，其余缺口（未归属上下文、非法路由载荷、缺失账本操作）只记 `gaps`。服务端绝不静默截断，也不为缺口编造空对象。
+- `TraceTreeSnapshot` 的 `truncated: boolean` 与 `gaps: TraceTreeGap[]` 是契约的一部分：`*_truncated` 类缺口（`depth_truncated` / `nodes_truncated` / `contexts_truncated` / `events_truncated` / `operation_keys_truncated`）把 `truncated` 置为 `true`，其余缺口（`unattributed_context`、`invalid_routing_payload`、`missing_ledger_operation`）只记 `gaps`。服务端绝不静默截断，也不为缺口编造空对象。
 - `GET /api/v1/tasks/:id/trace-tree` 原样透传两个字段；SDK 侧对应 `TraceTreeSnapshotView.truncated` 与 `TraceTreeGapView`，调用方必须把受控子集当成不完整链路呈现。回归见 [API/SDK 测试](../tests/m3-api-sdk.test.ts) 与 [Trace 钻取测试](../tests/trace-tree.test.ts)。
 
 ### 业务层静态路径隔离
 
 - `harness/business/` 内不得出现 `src/`、`packages/`、`apps/uig/`、`.agents/skills/` 任一路径前缀；需要指代平台模块时只写职责描述，不写路径字面量。守卫为 `checkBusinessHarnessScope`，与通用层 `checkGeneralHarnessScope` 同型，摘要里单独汇报业务层文件数。回归见 [Harness 护栏测试](../tests/harness.test.ts)。
+- 该守卫只扫 `harness/business/` 目录，**不**扫描 `src/rsi/business-track.ts`；后者靠作用域判定（`isMutableHarnessPath`）与 TCB 清单守护。
+
+## 十三、M3（v12）自举研发闭环、自动放行与 Trace 钻取
+
+本节记录 M3（v12）合流的四块能力与静态护栏，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `013`。系统归属见[现行架构的 v12 章节](architecture.md#v12m3自举前置与中态总验收)，运维步骤见[操作手册](operations.md#m3-受控编码trace-钻取与自动放行运维)，逐项落地对照见[M3 详细设计第六节](m3-plan.md#六实际落地对照v12-wave-1--2-收口后核对)。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| 编码与评审 | `agent.code-worktree.v1`（隔离 worktree + 白名单 + 登记配方 + 从冻结基线派生的提交 SHA）与 `agent.code-review.v1`（只读、`code-review-v1` 严格 JSON）、`mergeVerifiedCommits` 带回滚合流、Windows 无窗口执行与凭据剥离 | [code-workflow.ts](../src/orchestration/code-workflow.ts) | [编码与评审批次测试](../tests/code-workflow.test.ts) |
+| 编排自举核验 | 子工作流白名单、按拓扑序汇总交付与评审、`self_hosting_review_gate` 阻断、返工复用既有委派 | [lead.ts](../src/orchestration/lead.ts) | [自举闭环测试](../tests/self-hosting.test.ts) |
+| 分级自动放行 | 策略/熔断/审计三表、不可逆硬红线、单事务原子放行（锁 `(92614012, 1)`） | [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) · [auto-policy.ts](../src/postgres/auto-policy.ts) | [自动放行策略测试](../tests/auto-policy.test.ts) |
+| Trace 钻取 | `REPEATABLE READ READ ONLY` 只读投影、路由/成本/编码/审批/外部回执/产物 SHA、`truncated` + `gaps` 透传 | [trace-tree.ts](../src/postgres/trace-tree.ts) | [Trace 钻取测试](../tests/trace-tree.test.ts) · [API/SDK 测试](../tests/m3-api-sdk.test.ts) |
+| 业务子轨 | `business` 作用域的声明式策略解析与门禁复接（`auditCandidateDiff` + `evaluateStatisticalGate` 收紧） | [business-track.ts](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) | [业务子轨测试](../tests/rsi-business-track.test.ts) |
+| T3 思考档位 | 登记档位集合 `low` / `medium` / `high` / `xhigh` / `max`，集合外拒绝，适配器默认 `high` | [executor.ts](../src/rsi/executor.ts) | [执行器测试](../tests/executor.test.ts) |
+| 并发与恢复压测 | 多单耦合、审批休眠 → 重启 → 恢复、级联重跑与在途保护、停机收敛 + 全局熔断 | [midstate-stress.test.ts](../tests/midstate-stress.test.ts) | 同上 |
+
+### 受控编码与只读评审红线
+
+- **隔离**：工作树固定落在仓库外（`artifactDir` 同级 `.code-worktrees/`，可用 `worktreeRoot` 覆盖），分支名 `aap/code/<label>-<baseSha 前 12 位>`；Windows 上所有子进程经绝对程序路径 + 参数数组 + `windowsHide`（复用 [code-workflow.ts](../src/orchestration/code-workflow.ts) 的 `runHiddenCommand` / `requireHiddenLauncher` / `assertAbsolutePythonw`），绝不拼 shell 字符串。
+- **白名单双重判定**：`allowedPaths`（1–50 条）逐条比对改动集，并同时过 `isTcbProtected`；任一不符即 fail-closed，不提交、不产出 SHA、不进入评审。验收失败时无条件清理隔离工作树与分支（`cleanupOnVerifyFailure`），成功时才由 `cleanupOnVerify` 决定保留或清理。
+- **验证配方**：`VERIFY_CHECKS = ['check', 'docs-check', 'harness-check', 'build']`，**不含 `test`**；`verifyCheckCommand` 对未知配方直接抛错，argv 由固定程序路径拼装。
+- **基线派生**：`commitSha` 必须等于 `git rev-parse HEAD`，且 `HEAD` 必须从 `baseSha` 派生、隔离工作区干净；否则判失败。基线约束是「后继关系」而不是「父提交必须等于 `baseSha`」，因此一次执行提交多个提交是允许的。
+- **评审只读**：以 `--permission-mode plan` 调用，评审器只读 diff 文件；结论必须是 `code-review-v1`，`assertCodeReviewOutcome` 校验区间绑定并强制「有 P0 必然 `readyToMerge: false`」。
+- **合流可回滚**：`mergeVerifiedCommits` 要求工作区干净且 `HEAD === expectedBaseSha`，按序 `cherry-pick`；任一步失败即 `cherry-pick --abort` + `reset --hard` + `clean -fd` 回滚到基线，再抛 `CodeMergeConflictError`；回滚后再核对一次 HEAD 与清洁度，不满足则要求人工介入。
+- **凭据与产物**：`buildSanitizedHarnessEnv` 剥离敏感环境变量；交付物原子落盘（临时文件 + fsync + hard link），同内容幂等复用、异内容拒绝覆盖。
+
+### 自动放行判定链
+
+判定严格按序、fail-closed：不可逆硬红线（`isIrreversibleSideEffect`）→ 策略未启用 → 全局/逐行熔断 → 验收未通过 → 超预算（`max_cost_minor`）→ 连续达标不足（`min_consecutive_passes`）→ 放行。其中「连续达标」由 `consecutiveDelivered` 计算：同一 workflow 下排除本任务、回溯至多 200 条终态任务，从头连续数 `delivered`，遇 `rejected` / `failed` / `cancelled` 立即中断。结果枚举固定为 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen`，每次判定（含拒绝）都写一条只追加审计。硬红线由代码常量给出（`IRREVERSIBLE_PREFIXES`、`IRREVERSIBLE_PREFIX_ADDITIONS`、`IRREVERSIBLE_APPROVAL_KINDS` 与 ACP / Git 权威动作族），策略表写 `enabled: true` 也覆盖不了；`PUT /api/v1/auto-policies/:workflow` 对不可逆工作流直接 409。
+
+### 业务子轨
+
+`business` 作用域由 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 的 `scope_layer` 约束与 [policy.ts](../src/rsi/policy.ts) 的 `business → ['harness/business/']` 共同界定。[business-track.ts](../src/rsi/business-track.ts) 的 `loadBusinessBriefPolicy` 先作用域校验再 `realpath` 复核；`parseBusinessBriefPolicy` 只接受五个白名单字段；`auditBusinessCandidate` 传入 `scopeLayer: 'business'` 复用 `auditCandidateDiff`；`evaluateBusinessCandidateGate` 在 `evaluateStatisticalGate` 之上追加 `passed === true` 且 verdict 属于三个批准值。该模块**尚未接入服务装配**，也没有专用环境变量；题库与预算需另行在仓库外布置。
+
+### 复用与验证速查
+
+```text
+node scripts/check-docs.mjs        # 文档入口与库内链接
+node scripts/check-harness.mjs     # 含 13 份迁移登记、业务层路径隔离守卫
+node --test --test-isolation=none tests/code-workflow.test.ts
+node --test --test-isolation=none tests/self-hosting.test.ts
+node --test --test-isolation=none tests/auto-policy.test.ts
+node --test --test-isolation=none tests/trace-tree.test.ts
+node --test --test-isolation=none tests/rsi-business-track.test.ts
+node --test --test-isolation=none tests/m3-api-sdk.test.ts
+node --test --test-isolation=none tests/midstate-stress.test.ts
+```
+
+- 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
+- `package.json` 的 `test` 清单当前为 **37 份**，M3 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`）。

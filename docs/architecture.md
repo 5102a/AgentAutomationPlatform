@@ -1,6 +1,6 @@
 # 现行架构
 
-[知识库入口](README.md) · [工程 Harness 与上下文地图](harness.md) · [原始 v2 方案](history/original-plan.md) · [路线与差距](roadmap.md)
+[知识库入口](README.md) · [工程 Harness 与上下文地图](harness.md) · [原始 v2 方案](history/original-plan.md) · [路线与差距](roadmap.md) · [M3（v12）详细设计](m3-plan.md)
 
 AAP 是通用任务自动化平台。工作台提供派单、查看、预览和验收，SDK 提供程序入口。可以接入不同领域的执行能力，每个任务都用任务 ID、版本和事件游标关联实际产物。RSI 根据真实 Trace 生成受限的代码改进，通过独立评测后登记候选。
 
@@ -35,6 +35,10 @@ flowchart LR
 | 持久状态 | 任务、计划版本、依赖、委派、步骤、游标、账本、评测、外置共享上下文与人工审批。[PgTasks](../src/postgres/tasks.ts) · [迁移](../migrations/) · [上下文与审批迁移](../migrations/010_shared_context_and_approvals.sql) · [账本](../src/postgres/ledger.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
 | 执行与领域能力 | 本地 Worker、可替换执行后端、受控外部副作用受理、业务侧 LLM 试点与树状主 Agent 编排。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) · [真实外部权威适配器](../src/execution/authority-adapters.ts) · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) · [主 Agent 树状编排](../src/orchestration/lead.ts) |
 | 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁。[动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) · [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql) |
+| 自主研发与交叉评审闭环（M3） | 受控隔离 worktree 编码（`agent.code-worktree.v1`）与只读交叉评审（`agent.code-review.v1`）同处一个模块；路径白名单 + `isTcbProtected` 双重判定、登记验证配方门禁、从冻结基线派生的提交 SHA、带回滚的 `cherry-pick` 合流。[编码与评审批次](../src/orchestration/code-workflow.ts) · [编排白名单与自举核验](../src/orchestration/lead.ts) · [T3 思考档位](../src/rsi/executor.ts) |
+| 分级自动放行（M3） | 低风险可逆任务连续达标后跳过人工点击；五类不可逆副作用为代码级硬红线。[自动放行策略仓储](../src/postgres/auto-policy.ts) · [策略与审计迁移](../migrations/013_auto_release_policies.sql) |
+| 全链路 Trace 钻取（M3） | 只读投影，按 `rootTaskId` 贯通目标 → 任务树 → 编码/评审 → 路由与成本 → 外部回执 → 产物 SHA；缺口与截断如实透传。[Trace 钻取仓储](../src/postgres/trace-tree.ts) |
+| 业务 Task-Agent Harness 子轨（M3） | `business` 作用域里的声明式策略与门禁复接；复用反作弊审计与统计门禁，不复制实现。[业务子轨](../src/rsi/business-track.ts) · [业务可变层](../harness/business/README.md) |
 | UIG | SDK 消费端和展示层，承载「待我决定」聚合收件箱（审批与终验）与任务树视图；不改变执行契约；v11 起可经独立不可变发行通道上线与回滚。[工作台](../apps/uig/src/main.tsx) · [自迭代视图](../apps/uig/src/improvements-view.tsx) · [独立发版通道](../scripts/aap-release.mjs) |
 | RSI | Trace 选题、隔离执行、独立评测、对账和自动验收。[选题](../src/rsi/continuous.ts) · [运行器](../src/rsi/runner.ts) · [评测](../src/rsi/review.ts) · [T3](../src/rsi/executor.ts) |
 | RSI 策略与沙箱 | 角色模型策略、四作用域可变层与不可自改 TCB 清单。[策略红线](../src/rsi/policy.ts) · [本地 LLM Proxy](../src/rsi/llm-proxy.ts) · [闭卷 Prompt 与只读 Harness 根](../src/rsi/runner.ts) · [作用域扩展迁移](../migrations/012_rsi_scope_layers.sql) |
@@ -60,7 +64,7 @@ flowchart LR
 
 选题使用真实 Trace，当前登记了 SSE 心跳与产物预览缓存。执行器与规则库分层，生产 T3 使用 DeepSeek V4.1 Flash，思考强度取登记档位（`low` / `medium` / `high` / `xhigh` / `max`，未传时默认 High，集合外直接拒绝；编码工作流默认 `medium`）。允许同隔离工作区、同配置的相关修正续派，以新的运行 ID 对账。隔离基线与候选按同一可信规则评测，基线对照有效、至少一项目标检查从失败变为通过、且候选通过全部登记检查时，系统才自动登记验收。发布从已验收候选另行打包并核对活动发行，便于保留旧版和回滚。
 
-通用优化目标已进入工作区，证据、执行范围和独立评测由登记的能力提供。M2（v11）已把动态组队、精准重跑与真实外部权威写入接入运行态；独立 UIG 生产发布通道与 RSI 四作用域扩展见[下文](#v11-动态协作与-uig-独立发版)。开放式第三方插件生态与多机集群仍属于[目标架构](roadmap.md)。
+通用优化目标已进入工作区，证据、执行范围和独立评测由登记的能力提供。M2（v11）已把动态组队、精准重跑与真实外部权威写入接入运行态；独立 UIG 生产发布通道与 RSI 四作用域扩展见[下文](#v11-动态协作与-uig-独立发版)。M3（v12）在其上补入自主研发与交叉评审闭环、分级自动放行、全链路 Trace 钻取与业务子轨，见[下文](#v12m3自举前置与中态总验收)。开放式第三方插件生态与多机集群仍属于[目标架构](roadmap.md)。
 
 ## RSI 策略、试验与归档
 
@@ -119,5 +123,19 @@ M2（v11）把 M1 的一次性演示变成动态、可重入、双轨自迭代�
 - **UIG 独立不可变发版通道**：[发行脚本](../scripts/aap-release.mjs) 新增 `uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status` 子命令，产物落在 `.local/releases/uig/<bundleSha256>/`，指针落在 `.local/releases/uig-active.json`，与主发行 `active.json` 互不牵连（无独立指针时回退主发行内置 `dist/uig`）；[Windows 启动器](../scripts/windows.pyw) 启动前校验并优先加载已验证的独立 UIG 发行。主发行与 UIG 发行可各自独立激活与回滚。
 
 对应回归测试见[工程 Harness 的 v11 能力](harness.md#十一v11m2动态协作与-uig-独立发版能力)。
+
+## v12（M3）自举前置与中态总验收
+
+M3（v12）在 v10/v11 的组织、治理与外权威基础上，补上「AAP 自己研发交付」的闭环与两个运维面。新增模块同样遵守 `packages/core` 零第三方依赖与 `apps/uig` 仅消费 `@aap/sdk` 的红线；结构变更只追加迁移 `013`。
+
+- **自主研发与交叉评审闭环**：[code-workflow.ts](../src/orchestration/code-workflow.ts) 在一个模块内提供两条工作流。`agent.code-worktree.v1`（`prepare → execute → verify`）在 `artifactDir` 同级的 `.code-worktrees/` 建隔离工作树与 `aap/code/<label>-<baseSha 前 12 位>` 分支，输入 `allowedPaths`（1–50 条）与 `verifyChecks`（`check` / `docs-check` / `harness-check` / `build`），改动集用 `git status --porcelain --untracked-files=all` 与 `git diff --name-only` 合并去重后逐条比对白名单与 `isTcbProtected`，越界即 fail-closed 且清理现场；配方全绿才提交，产出 `commitSha`（`HEAD` 必须从 `baseSha` 派生且工作区干净）。`agent.code-review.v1`（`prepare → review → verify`）按 `baseSha..targetCommitSha` 自算 diff，以 `--permission-mode plan` 只读调评审器，结论必须是 `code-review-v1` 严格 JSON（`readyToMerge`、`p0Findings`、`p1Findings`、`summary`），区间绑定与「有 P0 必须不放行」由 `assertCodeReviewOutcome` 查死。合流由独立导出的 `mergeVerifiedCommits` 完成：按拓扑序 `cherry-pick`，任一步冲突即回滚到 `expectedBaseSha` 并抛 `CodeMergeConflictError`。
+- **编排放开与自举核验**：[lead.ts](../src/orchestration/lead.ts) 的 `agent.lead-orchestrate.v1` 把 `subtasks[].workflow` 从单值放开为 `LEAD_SUBTASK_WORKFLOWS`（`local.jsonl-summary.v1` / `local.llm-brief.v1` / `agent.code-worktree.v1` / `agent.code-review.v1`），每项都有独立校验器与计划工厂。工作流仍是 `decompose → delegate → verify` 三步；`verify` 阶段由 `collectSelfHostingCommits` 只读汇总 `code_worktree_delivery` 与 `code_review_delivery` 共享上下文，按子任务拓扑序核对「每个提交都有放行评审且 P0 为 0」，通过后写 `lead_self_hosting_summary`，阻断时写 `self_hosting_review_gate` 并让主任务失败。返工上限 `MAX_SELF_HOSTING_FIX_ROUNDS = 2`，返工本身由调用方按失败项重新派单。T3 思考档位在 [executor.ts](../src/rsi/executor.ts) 放宽为 `low` / `medium` / `high` / `xhigh` / `max`（适配器默认仍为 `high`，编码工作流默认 `medium`），集合外直接拒绝。
+- **分级自动放行**：[auto-policy.ts](../src/postgres/auto-policy.ts) 的 `PgAutoPolicy` 在只追加迁移 [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) 的 `auto_release_policies` / `auto_release_control` / `auto_release_audit` 三张表上工作。判定顺序 fail-closed：不可逆红线（`isIrreversibleSideEffect`：`git.push` / `webhook.` / `acp.publish` / `acp.pay` / `acp.confirm` / `acp.settle` / `git.tag` / `release.activate` / `external.` 及 ACP、Git 权威动作族，外加 `external_action` / `release_activate` 审批类型）→ 未启用 → 熔断 → 验收未通过 → 超预算 → 连续达标不足 → 放行，结果只有 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen` 四种。`autoReleaseAtomically` 在**一条连接、一个事务**内完成「`pg_advisory_xact_lock(92614012, 1)` → 评估 → 审计 → `PgTasks.decide` 外部连接复用 → 提交」，锁内熔断复核保证一键收紧立即生效；锁域与共享上下文 `92614009`、审批 `92614010`、共享资源锁 `92614011` 分开。审计表由触发器拒绝 `UPDATE` / `DELETE` / `TRUNCATE`。
+- **全链路 Trace 钻取**：[trace-tree.ts](../src/postgres/trace-tree.ts) 的 `PgTraceTree.readTraceTree` 在 `REPEATABLE READ READ ONLY` 事务里只发 `SELECT`，以 `rootTaskId` 为根沿依赖与委派边展开，逐节点给出 `routing`（`profile` / `rule` / `decisionDigest` / 成本 / 步数）、`codeArtifacts`（`commitSha` / `branch` / `reviewReadyToMerge` / `p0Count`）、`approvals`、`operationKeys` 与 `delivery` SHA，顶层汇总 `externalReceipts` 与 `costSummary`。可读性有界：入参超硬顶（深度 16 / 节点 200）报错，树撞上限截断并记 `*_truncated`；另有 `unattributed_context`、`invalid_routing_payload`、`missing_ledger_operation` 三类缺口如实进 `gaps`，`truncated` 只由截断类缺口置位，绝不静默截断或编造空对象。
+- **业务 Task-Agent Harness 子轨**：[business-track.ts](../src/rsi/business-track.ts) 与 [harness/business/](../harness/business/README.md) 启用 v11 预留的 `business` 作用域。`loadBusinessBriefPolicy` 先做作用域校验再 `realpath` 复核，`parseBusinessBriefPolicy` 只接受五个白名单字段（值域 1–20 / 1–8000）且零代码执行面；`auditBusinessCandidate` 把 `scopeLayer: 'business'` 传给 `auditCandidateDiff`，`evaluateBusinessCandidateGate` 在 `evaluateStatisticalGate` 之上追加「`passed` 且 verdict 属于 `pareto_quality_gain` / `pareto_cost_reduction` / `beat_1_5x_matched_compute`」双重条件。该子轨**尚未接入服务装配**（无 HTTP 端点与专用环境变量），当前以模块与回归的形式存在。
+- **HTTP API 与 SDK**：[http.ts](../src/server/http.ts) 新增 `GET /api/v1/tasks/:id/trace-tree`（`maxDepth` / `maxNodes`，超限 400，未装配仓储 503）、`GET /api/v1/auto-policies`、`PUT /api/v1/auto-policies/:workflow`、`POST /api/v1/auto-policies/freeze`、`POST /api/v1/auto-policies/unfreeze`、`GET /api/v1/auto-policies/audit` 与 `POST /api/v1/tasks/:id/auto-release`；健康检查在装配自动放行仓储时额外要求迁移到 `013`。[SDK](../packages/sdk/src/index.ts) 对应 `getTraceTree`、`listAutoPolicies`、`upsertAutoPolicy`、`freezeAutoPolicies`、`unfreezeAutoPolicies`、`listAutoPolicyAudit`、`evaluateAutoRelease`，类型见 [SDK 类型](../packages/sdk/src/types.ts)。`agent.code-worktree.v1` 与 `agent.code-review.v1` 只有在 `AAP_CODE_WORKFLOW_ENABLED=1` 时才出现在发现列表并由 Worker 挂载能力。
+- **UIG**：v12 期间 `apps/uig/src/` 无改动。Trace 钻取面板（原 `v12f`）**尚未落地**，SDK 方法已就绪，UIG 侧仍是 v11 的收件箱、任务树与自迭代视图。
+
+详细契约见[工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取)，运维开关与排障见[操作手册](operations.md#m3-受控编码trace-钻取与自动放行运维)，逐项落地对照见[M3 详细设计第六节](m3-plan.md#六实际落地对照v12-wave-1--2-收口后核对)。
 
 
