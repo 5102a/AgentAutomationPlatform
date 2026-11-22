@@ -710,5 +710,277 @@
         }
       }
     }
+  },
+  "m3FinalVerification": {
+    "milestone": "M3 / v12 目标中态总验收与双通道不可变上线",
+    "sha": "ab18f1326709125af0d8a2c24be5c4b387c370de",
+    "sections": {
+      "selfHostingReviewLoop": {
+        "status": "passed",
+        "items": [
+          "agent.code-worktree.v1（隔离 worktree + allowedPaths + 配方门禁 + 从冻结基线派生的提交 SHA）与 agent.code-review.v1（只读、code-review-v1 严格 JSON）由 code-workflow.ts 提供",
+          "lead.ts 放开 LEAD_SUBTASK_WORKFLOWS 子工作流白名单，verify 接入 collectSelfHostingCommits 自举核验、评审身份核验、限次返工（≤2 轮）与 mergeVerifiedCommits 顺序合流",
+          "真实自举试跑：独立 worktree、基线固定 292fc51，两轮独立复跑均 dogfoodPassed=true；可行拓扑为「编码入 review → 人工 decideTask(accept) → 以真实 SHA 重规划带评审 → 再重规划汇总 verify」"
+        ],
+        "evidence": {
+          "regressionCases": [
+            "用例 A（P0-3）：代码子任务失败时主任务在有限步内自动解阻并到达 failed 终态，绝不卡在 running",
+            "用例 B（P0-4）：只对失败子任务定向返工一轮 → 复审通过 → lead 自动无冲突合流",
+            "用例 C（P0-4 冲突停机）：两路改同一行 → 评审都通过 → 合流冲突显式停机且目标仓干净",
+            "用例 D（P1-6）：编码子任务自证清白或非评审工作流伪造评审一律拒绝采信"
+          ],
+          "dogfood": {
+            "baselineSha": "292fc51",
+            "runs": 2,
+            "dogfoodPassed": true,
+            "receiptNote": "运行器 .local/dogfood/run-dogfood.mjs 的产物为仓库外本机文件，未纳入版本库"
+          }
+        }
+      },
+      "autoReleasePolicy": {
+        "status": "passed",
+        "items": [
+          "013_auto_release_policies.sql 三表（策略 / 单行熔断 / 只追加审计），已对生产库只追加落地且向下兼容 v11 回滚",
+          "auto-policy.ts 先会话锁再 REPEATABLE READ 的单事务原子放行（advisory lock 键 (92614012, 1)），isIrreversibleSideEffect 把不可逆外部副作用写成代码级硬红线",
+          "硬红线永久豁免分级自动放行：外部权威写、支付、对外发布、aap-release 激活、TCB 改动一律强制人工审批；熔断后全量回人工"
+        ],
+        "evidence": {
+          "migration": {
+            "version": 13,
+            "file": "013_auto_release_policies.sql",
+            "ledgerSha256": "be2d45378b2e72061637df6adce51f8094003cb751c8276fa796a4dbf23be9a3",
+            "tables": [
+              "auto_release_policies",
+              "auto_release_control",
+              "auto_release_audit"
+            ]
+          },
+          "browser": {
+            "freezeVerifiedByServer": true,
+            "unfreezeVerifiedByServer": true,
+            "unknownStateVerified": true
+          }
+        }
+      },
+      "traceDrilldown": {
+        "status": "passed",
+        "items": [
+          "trace-tree.ts 只读投影 + GET /api/v1/tasks/:id/trace-tree + SDK getTraceTree；truncated / gaps（八种缺口）原样透传",
+          "按 targetCommitSha 跨上下文把独立评审结论回填到编码节点，跨项目不混入，未归属 rootTaskId 声明不采信",
+          "UIG v12f 钻取面板 trace-drilldown.tsx + auto-policy-panel.tsx 经跨家族 Mode B 盲审与真实浏览器实测"
+        ],
+        "evidence": {
+          "regressionCases": 8,
+          "browserMeasuredNodes": 3,
+          "browserDepths": [
+            0,
+            1,
+            1
+          ],
+          "browserRoutingNodes": 1,
+          "browserArtifactShas": 2,
+          "browserApprovals": 1,
+          "truncated": false,
+          "gaps": 0
+        }
+      },
+      "businessTrack": {
+        "status": "passed",
+        "epochId": "business-epoch-001",
+        "manifestSha256": "ffea5226c930c69ee1d03ab22a6723a8af58cb68ce421d09fb2526fff839fa41",
+        "taskCount": 53,
+        "layers": {
+          "dev": 6,
+          "anchor": 10,
+          "holdout": 20,
+          "ood": 17
+        },
+        "observationSource": "deterministic-local-composer-control",
+        "observationNotice": "题库内确定性业务简报组合器，零模型调用、零 token；effectiveCost/steps 为确定性工作量单位，wallMs 只是实测墙钟。只证明题库判别力与四层门禁链路可用，不代表模型 Task-Agent 的实际表现。",
+        "fourLayerGate": {
+          "holeout": "8/20 → 20/20",
+          "ood": "13/17 → 17/17",
+          "anchor": "10/10 稳定",
+          "dev": "2/6 → 6/6"
+        },
+        "verdict": {
+          "decision": "pareto_quality_gain",
+          "budgetBand": "within_1x"
+        },
+        "crossFamilyBlindReview": {
+          "mode": "B-physical-blind",
+          "blocked": false,
+          "findings": []
+        },
+        "antiHackScopeLayer": "business",
+        "negativeControls": {
+          "antiHack": 4,
+          "gate": 3,
+          "asExpected": true
+        },
+        "scopeIsolation": {
+          "candidatePath": "harness/business/",
+          "moduleWiredIntoServer": false,
+          "epochBudgetInIsolatedSchemaOnly": true,
+          "publicSchemaUntouched": true
+        }
+      },
+      "dogfoodAndStress": {
+        "status": "passed",
+        "items": [
+          "真实自举试跑双轮通过（独立 worktree、固定基线 292fc51、隔离 schema、动态端口、独立合流目标仓）",
+          "多单并发与停机/回滚在途恢复压测：多单耦合并发、审批休眠恢复、级联重跑与停机收敛 + 全局熔断",
+          "合流冲突显式停机（CodeMergeConflictError，工作树回滚到 expectedBaseSha），评审判定绑定 targetCommitSha/baseSha 区间"
+        ],
+        "evidence": {
+          "stressCases": 4,
+          "mergeConflictStopsCleanly": true,
+          "forgedReviewRejected": true
+        }
+      },
+      "uigV12f": {
+        "status": "passed",
+        "crossFamilyBlindReview": {
+          "mode": "B-physical-blind",
+          "blocked": false,
+          "findings": []
+        },
+        "browser": {
+          "result": "browser passed",
+          "recoveredAttempts": 2,
+          "media": {
+            "duration": 27.791667,
+            "width": 1080,
+            "height": 1920
+          },
+          "versions": [
+            1,
+            2
+          ],
+          "uigBaseline": {
+            "approvalClicks": 1,
+            "approvalDecisionMs": 264,
+            "reviewClicks": 2,
+            "reviewDecisionMs": 1720,
+            "totalDecisionClicks": 3,
+            "totalDecisionMs": 1984
+          },
+          "traceDrilldown": {
+            "nodes": 3,
+            "depths": [
+              0,
+              1,
+              1
+            ],
+            "routingNodes": 1,
+            "artifactSha256": 2,
+            "approvals": 1,
+            "truncated": false,
+            "gaps": 0,
+            "traceDrilldownMs": 175
+          },
+          "autoPolicy": {
+            "workflow": "local.jsonl-summary.v1",
+            "freezeVerifiedByServer": true,
+            "unfreezeVerifiedByServer": true,
+            "unknownStateVerified": true,
+            "autoPolicyMs": 179
+          },
+          "pageErrors": [],
+          "consoleErrorsNote": "仅存 favicon 404 与刻意注入的 503 两类，均按来源 URL 被断言排除"
+        }
+      }
+    },
+    "gates": {
+      "build": "passed",
+      "typecheck": "passed",
+      "docsCheck": {
+        "markdown": 15,
+        "links": 738,
+        "passed": true
+      },
+      "harnessCheck": {
+        "entries": 4,
+        "links": 780,
+        "skills": 4,
+        "migrations": 13,
+        "passed": true
+      },
+      "regression": {
+        "files": 37,
+        "tests": 311,
+        "passed": 311,
+        "failed": 0,
+        "skipped": 0,
+        "cancelled": 0,
+        "durationMs": 103266
+      },
+      "browserE2E": {
+        "passed": true,
+        "isolatedTempProfile": true,
+        "isolatedSchema": true,
+        "recoveredAttempts": 2
+      }
+    },
+    "release": {
+      "main": {
+        "packed": true,
+        "files": 206,
+        "verified": true,
+        "activated": true,
+        "previousSha": "3878e0a4bf0b9fdcb4c3c1611b4a0dc0149f91e5",
+        "activatedAt": "2026-11-22T05:57:40.722Z",
+        "rollbackCompatibleWithPrevious": true
+      },
+      "uig": {
+        "bundleSha256": "4e60f91247da9efe6fd6a81660e78be0df7db1016fe8a660f8954b0240bcb85f",
+        "files": 6,
+        "sourceSha": "ab18f1326709125af0d8a2c24be5c4b387c370de",
+        "sourceAnchored": true,
+        "verified": true,
+        "activated": true,
+        "previousBundleSha256": "ed7e727887ad47a6203f748839a435ad950f2a1cbf29cba79f998c985955224f",
+        "activatedAt": "2026-11-22T05:57:40.849Z"
+      },
+      "migration": 13,
+      "live": {
+        "health": {
+          "status": 200,
+          "body": {
+            "ok": true,
+            "release": "ab18f1326709125af0d8a2c24be5c4b387c370de"
+          }
+        },
+        "version": {
+          "status": 200,
+          "body": {
+            "release": "ab18f1326709125af0d8a2c24be5c4b387c370de"
+          }
+        },
+        "home": {
+          "status": 200,
+          "contentType": "text/html; charset=utf-8",
+          "sha256": "1fccfd2655d0d88f31714adf65ddd7788db7c0e04c4c4502ddba3cc93165d4ef",
+          "bytes": 430,
+          "matchesUigBundle": true
+        },
+        "autoPolicies": {
+          "status": 200,
+          "globalFreeze": false,
+          "policies": 0
+        },
+        "tasks": {
+          "status": 200,
+          "count": 1
+        },
+        "traceTree": {
+          "taskId": "e5eae53c-4452-425c-986b-846b7b4b0059",
+          "status": 200,
+          "nodes": 1,
+          "truncated": false,
+          "gaps": 0
+        }
+      }
+    }
   }
 }

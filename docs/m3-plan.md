@@ -186,12 +186,14 @@ Wave 1 交付后，Wave 2 只按接口对接，不改 Wave 1 模块内部。下�
 4. 业务子轨完成一轮真实候选晋级（独立题库 + 四层门禁 + 跨家族盲审）；
 5. 同步 `architecture.md`、`harness.md`、`operations.md`、`roadmap.md`、`history/releases.md`，跑 `build` / `test` / `browser-test` / `docs-check` / `harness-check`，经 `aap-release` 双通道不可变打包上线 **v12**。
 
-**截至 `292fc51` 的实际进度**：
+**截至 `292fc51` 的实际进度**（第 5 项与第 2、3 项的回执已在 `ab18f132` 上线后补齐，见本节末「上线后回执」）：
 
 - 第 1 项已完成：`package.json` 的 `test` 从 30 份扩到 **37 份**，新增 `code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress` 七个文件。
 - 第 4 项已完成候选晋级：`business-epoch-001` 业务子轨候选（候选档策略 + checklist）已通过四层门禁与跨家族 Mode B 盲审，落入 `harness/business/`，`manifestSha256` 固定为可复现值；模块本身仍未接入服务装配。
-- 第 2、3 项的**机制与回归**已就位（`tests/self-hosting.test.ts` 四条自举用例、`tests/midstate-stress.test.ts` 四个压测用例、`tests/rsi-business-track.test.ts` 门禁用例），但「真实」自举试跑、真实并发/停机回执尚未留证；`self-hosting.test.ts` 与 `midstate-stress.test.ts` 的多数用例在未设 `AAP_TEST_DATABASE_URL` 时 skip。
-- 第 5 项进行中：本页与 `architecture.md` / `harness.md` / `operations.md` / `roadmap.md` / `README.md` 已按合流后状态同步（含 `v12f` UIG 面板已落地、`lead.ts` 返工/合流/身份核验/图锁、`auto-policy.ts` 锁序与整域红线、`http.ts` Trace 上限 400、`main.ts` 执行器 env 注入）；`history/releases.md` 与 `docs/evidence/` 的 v12 行待最终发版后填入真实线上 SHA。
+- 第 2、3 项的**机制与回归**已就位（`tests/self-hosting.test.ts` 四条自举用例、`tests/midstate-stress.test.ts` 四个压测用例、`tests/rsi-business-track.test.ts` 门禁用例）；设置 `AAP_TEST_DATABASE_URL` 后这些用例全部实跑通过，真实自举试跑双轮 `dogfoodPassed: true`（回执见下方「上线后回执」）。
+- 第 5 项已完成：本页与 `architecture.md` / `harness.md` / `operations.md` / `roadmap.md` / `README.md` 已按合流后状态同步（含 `v12f` UIG 面板、`lead.ts` 返工/合流/身份核验/图锁、`auto-policy.ts` 锁序与整域红线、`http.ts` Trace 上限 400、`main.ts` 执行器 env 注入）；`history/releases.md` 与 `docs/evidence/` 的 v12 行已填入真实线上 SHA `ab18f132`。
+
+**上线后回执（2026-11-22）**：第 2、3 项的真实回执已补齐——全量回归 37 份 `311/311`（0 失败 0 跳过），其中 `self-hosting.test.ts` 的四条自举用例与 `midstate-stress.test.ts` 的压测用例在设置 `AAP_TEST_DATABASE_URL` 后全部实跑通过；真实自举试跑双轮 `dogfoodPassed: true`。v12 已双通道不可变上线：主发行 206 文件（`previousSha` 为 v11 `3878e0a4`）、UIG 独立通道 6 文件（`bundleSha256: 4e60f912…cb85f`, `sourceAnchored: true`），线上 `GET /api/v1/health` 与 `GET /api/v1/version` 精确返回 `ab18f1326709125af0d8a2c24be5c4b387c370de`。
 
 ## 四、M3 验收门禁（Definition of Done）
 
