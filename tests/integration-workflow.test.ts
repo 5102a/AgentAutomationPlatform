@@ -199,14 +199,15 @@ function createFakeStore(retry: { readonly thrown: number } = { thrown: 0 }): Fa
       }
       const stamp = new Date().toISOString();
       const row: IntegrationBatchSnapshot = {
-        id: input.batchId,
+        // 与 `PgDevTracks` 一致：主键就是调用方给的 id（引擎在建行前已用它派生分支/工作树/锁）。
+        id: input.id,
         batchKey: input.batchKey,
         baseSha: input.baseSha,
         candidateSha: null,
         status: 'pending',
         trackKeys: [...input.trackKeys],
         mergeOrder: [],
-        attempt: input.attempt,
+        attempt: input.attempt ?? 1,
         reintegration: [],
         regressions: [],
         lastError: null,
@@ -239,11 +240,14 @@ function createFakeStore(retry: { readonly thrown: number } = { thrown: 0 }): Fa
       const next: IntegrationBatchSnapshot = {
         ...current,
         ...patch,
+        // 与 `PgDevTracks` 的投影一致：入参是 `error`，回读行上是 `lastError`。
+        lastError: patch.error !== undefined ? patch.error : current.lastError,
         mergeOrder: patch.mergeOrder ? [...patch.mergeOrder] : current.mergeOrder,
         reintegration: patch.reintegration ? [...patch.reintegration] : current.reintegration,
         regressions: patch.regressions ? [...patch.regressions] : current.regressions,
         updatedAt: new Date().toISOString(),
       };
+      delete (next as { error?: unknown }).error;
       if (index >= 0) batches[index] = next;
       else batches.push(next);
       return next;

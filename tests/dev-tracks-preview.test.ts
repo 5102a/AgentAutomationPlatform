@@ -18,6 +18,7 @@ import {
   TrackPreviewManager, assertPreviewSchema, buildPreviewEnv, parsePgArrayLiteral, previewSchemaName,
   probeFreePort, withSearchPath, withoutOptions,
 } from '../src/orchestration/track-preview.ts';
+import type { IntegrationBatchStore } from '../src/orchestration/integration.ts';
 
 /**
  * M5（v14）Wave 1B（`v14b`）· 迁移 015 + `PgDevTracks` + 三重隔离预览运行器。
@@ -31,6 +32,17 @@ import {
  * 前置：`pnpm build`（预览要起编译后的 `dist/server/main.js`）。dist 缺失时预览用例显式失败，
  * 不静默跳过——跳过就等于没验证。
  */
+
+/**
+ * Wave 1.5 的**编译期**契约冻结：`PgDevTracks` 必须能**零适配**直接当作
+ * `IntegrationBatchStore` 传给 `runIntegrationBatch`，Wave 2 接线时不会有类型摩擦。
+ *
+ * 这是纯类型断言，不产生任何运行时代码（`tsc -p tsconfig.json` 覆盖 `tests/`）：
+ * 一旦任一侧改了字段名、可空性或状态枚举，`pnpm check` 立刻失败，而不是等到运行期
+ * 整条失败原因被仓储当成未知键静默丢弃。
+ */
+type AssertAssignable<To, From extends To> = From;
+export type PgDevTracksSatisfiesIntegrationBatchStore = AssertAssignable<IntegrationBatchStore, PgDevTracks>;
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const root = resolve(fileURLToPath(new URL('../', import.meta.url)));

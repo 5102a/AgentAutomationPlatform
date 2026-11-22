@@ -277,6 +277,15 @@ export interface IntegrableResult {
 }
 
 export interface CreateIntegrationBatchInput {
+  /**
+   * 调用方指定的批次主键（36 位小写 UUID）。
+   *
+   * 缺省时本方法自己 `randomUUID()`。之所以允许调用方指定：集成引擎在**建行之前**
+   * 就要用批次 id 派生临时分支名（`aap/integrate/<id>`）、工作树目录与资源锁
+   * `owner.taskId`；建行后再把 id 换成另一个值，会让这四处指向不同的批次。
+   * 给了就必须与调用方后续使用的 id 完全一致，否则证据链断裂。
+   */
+  readonly id?: string;
   readonly batchKey: string;
   readonly baseSha: string;
   readonly trackKeys: readonly string[];
@@ -1012,6 +1021,13 @@ export class PgDevTracks {
     const idempotencyKey = input?.idempotencyKey === undefined || input.idempotencyKey === null
       ? null
       : requiredText(input.idempotencyKey, 'idempotencyKey', 200);
+    // 调用方指定的 id 必须先校验形态：它会被写进主键，也必须与调用方派生出来的
+    // 分支名 / 工作树 / 锁 owner 逐字一致。
+    const requestedId = input?.id === undefined || input.id === null
+      ? null
+      : (typeof input.id === 'string' && UUID.test(input.id)
+        ? input.id
+        : (() => { throw new DevTrackError('invalid_input', 'id 必须是 36 位小写 UUID。'); })());
 
     return this.transaction(async db => {
       if (idempotencyKey !== null) {
@@ -1019,7 +1035,7 @@ export class PgDevTracks {
           'SELECT * FROM integration_batches WHERE idempotency_key=$1', [idempotencyKey]);
         if (rows[0]) return toBatchRow(rows[0]);
       }
-      const id = randomUUID();
+      const id = requestedId ?? randomUUID();
       try {
         const { rows: [row] } = await db.query<BatchDbRow>(`
           INSERT INTO integration_batches (

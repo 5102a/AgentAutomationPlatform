@@ -43,7 +43,7 @@ test('migration 014 is additive: registry tables, sticky drain and honest livene
 
     const { rows: applied } = await primary.pool.query<{ version: number; sha256: string }>(
       'SELECT version, sha256 FROM schema_migrations ORDER BY version');
-    assert.deepEqual(applied.map(row => row.version), Array.from({ length: 14 }, (_, i) => i + 1));
+    assert.deepEqual(applied.map(row => row.version), Array.from({ length: 15 }, (_, i) => i + 1));
     assert.equal(applied.at(-1)?.sha256.length, 64);
 
     // 只追加的红线：steps 的列一个也没多、一个也没少。

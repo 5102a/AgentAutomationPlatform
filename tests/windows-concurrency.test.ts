@@ -195,42 +195,61 @@ test('任一非法变量都在拉起进程前失败：即便另一个变量合�
 // ---------- 三、AAP_WORKER_COUNT 多进程 ----------
 
 test('AAP_WORKER_COUNT 默认 1：保持 v13 单进程语义（worker.log、不注入 AAP_WORKER_ID）', { skip: skipLauncher }, async () => {
-  const config = await readConfig({});
-  assert.equal(config.workerCount, 1);
-  const workers = config.roles.filter(role => role.role === 'worker');
-  assert.equal(workers.length, 1);
-  assert.equal(workers[0]!.log, 'worker.log', 'N=1 必须沿用 worker.log，既有运维脚本与文档不变');
-  assert.deepEqual(workers[0]!.extra_env, {}, 'N=1 不注入 AAP_WORKER_ID，沿用自注册标识');
-  // 无 RSI 时只有 api + worker，顺序固定。
-  assert.deepEqual(config.roles.map(role => role.role), ['api', 'worker']);
+  // 这两条用例断言的是 roles 的完整顺序，必须自带受控 `.env`：
+  // `AAP_RSI_ENABLED` 沿用 `.env` 权威口径，若读开发者仓库根的 `.env`
+  // （本仓库里是 `AAP_RSI_ENABLED=1`），roles 会多出 `rsi`，用例就会因为
+  // 环境差异而假红。隔离根里既无 `.env` 也无 `dist`，`check-config` 只做解析。
+  const { dir: active, dispose } = await tempDir('defaults');
+  try {
+    const config = await readConfig({ AAP_LAUNCHER_ROOT: active });
+    assert.equal(config.workerCount, 1);
+    const workers = config.roles.filter(role => role.role === 'worker');
+    assert.equal(workers.length, 1);
+    assert.equal(workers[0]!.log, 'worker.log', 'N=1 必须沿用 worker.log，既有运维脚本与文档不变');
+    assert.deepEqual(workers[0]!.extra_env, {}, 'N=1 不注入 AAP_WORKER_ID，沿用自注册标识');
+    // 无 RSI 时只有 api + worker，顺序固定。
+    assert.deepEqual(config.roles.map(role => role.role), ['api', 'worker']);
+  } finally {
+    await dispose();
+  }
 });
 
 test('AAP_WORKER_COUNT = 1 显式设置与未设置完全等价', { skip: skipLauncher }, async () => {
-  const implicit = await readConfig({});
-  const explicit = await readConfig({ AAP_WORKER_COUNT: '1' });
-  assert.deepEqual(explicit, implicit);
+  const { dir: active, dispose } = await tempDir('explicit-one');
+  try {
+    const implicit = await readConfig({ AAP_LAUNCHER_ROOT: active });
+    const explicit = await readConfig({ AAP_LAUNCHER_ROOT: active, AAP_WORKER_COUNT: '1' });
+    assert.deepEqual(explicit, implicit);
+  } finally {
+    await dispose();
+  }
 });
 
 test('AAP_WORKER_COUNT 1..16 全部接受，每个 worker 独立日志且标识互不相同', { skip: skipLauncher }, async () => {
-  for (const count of ['2', '3', '8', '16']) {
-    const config = await readConfig({ AAP_WORKER_COUNT: count });
-    const expected = Number(count);
-    assert.equal(config.workerCount, expected);
-    const workers = config.roles.filter(role => role.role === 'worker');
-    assert.equal(workers.length, expected, `${count} 个 worker 角色`);
-    // 日志名 worker-1.log .. worker-<n>.log，按序且唯一。
-    assert.deepEqual(workers.map(role => role.log),
-      Array.from({ length: expected }, (_, index) => `worker-${index + 1}.log`));
-    // 进程标识互不相同，避免 registerOrHeartbeat 的 UPSERT 互相覆盖心跳。
-    const ids = workers.map(role => role.extra_env.AAP_WORKER_ID);
-    assert.ok(ids.every(id => typeof id === 'string' && id.length > 0), '每个 worker 必须有标识');
-    assert.equal(new Set(ids).size, expected, `worker 标识必须互不相同：${JSON.stringify(ids)}`);
-    // api 与 rsi 不带 worker 标识，只有多 worker 分支才注入。
-    const api = config.roles.find(role => role.role === 'api');
-    assert.deepEqual(api?.extra_env, {});
-    // 启动顺序永远是 api → workers → (rsi)，不因进程数改变。
-    assert.deepEqual(config.roles.map(role => role.role),
-      ['api', ...Array.from({ length: expected }, () => 'worker')]);
+  const { dir: active, dispose } = await tempDir('worker-count');
+  try {
+    for (const count of ['2', '3', '8', '16']) {
+      const config = await readConfig({ AAP_LAUNCHER_ROOT: active, AAP_WORKER_COUNT: count });
+      const expected = Number(count);
+      assert.equal(config.workerCount, expected);
+      const workers = config.roles.filter(role => role.role === 'worker');
+      assert.equal(workers.length, expected, `${count} 个 worker 角色`);
+      // 日志名 worker-1.log .. worker-<n>.log，按序且唯一。
+      assert.deepEqual(workers.map(role => role.log),
+        Array.from({ length: expected }, (_, index) => `worker-${index + 1}.log`));
+      // 进程标识互不相同，避免 registerOrHeartbeat 的 UPSERT 互相覆盖心跳。
+      const ids = workers.map(role => role.extra_env.AAP_WORKER_ID);
+      assert.ok(ids.every(id => typeof id === 'string' && id.length > 0), '每个 worker 必须有标识');
+      assert.equal(new Set(ids).size, expected, `worker 标识必须互不相同：${JSON.stringify(ids)}`);
+      // api 与 rsi 不带 worker 标识，只有多 worker 分支才注入。
+      const api = config.roles.find(role => role.role === 'api');
+      assert.deepEqual(api?.extra_env, {});
+      // 启动顺序永远是 api → workers → (rsi)，不因进程数改变。
+      assert.deepEqual(config.roles.map(role => role.role),
+        ['api', ...Array.from({ length: expected }, () => 'worker')]);
+    }
+  } finally {
+    await dispose();
   }
 });
 

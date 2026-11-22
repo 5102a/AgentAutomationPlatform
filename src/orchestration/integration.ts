@@ -24,6 +24,13 @@ import {
   type CodeReviewOutcome,
   type GitRunOptions,
 } from './code-workflow.ts';
+// 仅类型导入：运行期零依赖、无循环（`dev-tracks.ts` 只依赖 `node:crypto` 与 `pg`），
+// 但接口定义与仓储**同源**，两侧字段或枚举一旦漂移就在这里编译失败。
+import type {
+  AdvanceIntegrationBatchInput,
+  CreateIntegrationBatchInput,
+  IntegrationBatchRow,
+} from '../postgres/dev-tracks.ts';
 
 /**
  * M5（v14c）：隔离集成工作树、冲突定向再整合、上线前全量回归硬门禁与原子推进 `main`。
@@ -302,57 +309,73 @@ export interface IntegrationBatchResult {
   readonly releaseActivated: false;
 }
 
-/** 批次持久化快照（与 `PgDevTracks.beginIntegration` / `advanceIntegration` 的返回同形）。 */
+/**
+ * 批次持久化快照：`PgDevTracks` 返回的 `IntegrationBatchRow` 是它的**超集**。
+ *
+ * 这里只声明引擎真正读取的字段，且每个字段都用 `IntegrationBatchRow` 的索引类型
+ * 绑定：仓储那边改名字或改可空性，这里立刻编译失败，不会等运行期才发现读到 `undefined`。
+ */
 export interface IntegrationBatchSnapshot {
-  readonly id: string;
-  readonly batchKey: string;
-  readonly baseSha: string;
-  readonly candidateSha: string | null;
-  readonly status: string;
-  readonly trackKeys: readonly string[];
-  readonly mergeOrder: readonly string[];
-  readonly attempt: number;
-  readonly reintegration: readonly unknown[];
-  readonly regressions: readonly unknown[];
-  readonly lastError: string | null;
-  readonly readyAt: string | null;
-  readonly createdAt: string;
-  readonly updatedAt: string;
+  readonly id: IntegrationBatchRow['id'];
+  readonly batchKey: IntegrationBatchRow['batchKey'];
+  readonly baseSha: IntegrationBatchRow['baseSha'];
+  readonly candidateSha: IntegrationBatchRow['candidateSha'];
+  /** 仓储侧是枚举 `IntegrationBatchStatus`（`string` 的子集）。 */
+  readonly status: IntegrationBatchRow['status'] | string;
+  readonly trackKeys: IntegrationBatchRow['trackKeys'];
+  /**
+   * 合流顺序（逐位 SHA）。`merge_order` 是 jsonb 列，仓储读回时只能如实声明为
+   * `unknown[]`；本引擎只读 `.id`，不做元素类型假设。
+   */
+  readonly mergeOrder: IntegrationBatchRow['mergeOrder'];
+  readonly attempt: IntegrationBatchRow['attempt'];
+  readonly reintegration: IntegrationBatchRow['reintegration'];
+  readonly regressions: IntegrationBatchRow['regressions'];
+  readonly lastError: IntegrationBatchRow['lastError'];
+  readonly readyAt: IntegrationBatchRow['readyAt'];
+  readonly createdAt: IntegrationBatchRow['createdAt'];
+  readonly updatedAt: IntegrationBatchRow['updatedAt'];
 }
 
-export interface IntegrationBatchPatch {
-  readonly status?: string;
-  readonly candidateSha?: string | null;
-  readonly mergeOrder?: readonly string[];
-  readonly attempt?: number;
-  readonly reintegration?: readonly ReintegrationRecord[];
-  readonly regressions?: readonly IntegrationRegressionView[];
-  readonly lastError?: string | null;
+/**
+ * 批次推进补丁 = 仓储的**规范入参** + 一个仅供内存替身使用的 `readyAt`。
+ *
+ * 直接 `extends AdvanceIntegrationBatchInput`，不另抄一份字段表：状态枚举、字段名、
+ * 可空性全部同源。`readyAt` 不被 `PgDevTracks` 采用（它在 `ready_for_release` 时
+ * 用 `clock_timestamp()` 自己落 `ready_at`），只为测试替身保留。
+ */
+export interface IntegrationBatchPatch extends AdvanceIntegrationBatchInput {
   readonly readyAt?: string | null;
 }
 
 /**
- * 批次仓储的**结构化**接口，与 `PgDevTracks` 完全对齐。
+ * 批次仓储的**结构化**接口，与 `PgDevTracks` 逐字段同形（Wave 1.5 冻结）。
  *
- * 这里刻意不 `import` 尚在并行开发的 `src/postgres/dev-tracks.ts`：本分支必须能
- * 100% 独立编译与测试，装配由 Wave 1.5 / Wave 2 把 `PgDevTracks` 直接传进来即可
- * （它在结构上满足本接口）。
+ * 入参类型直接取自 `src/postgres/dev-tracks.ts`（仅类型导入，运行期零依赖），因此
+ * `new PgDevTracks(pool)` 可以**直接**赋给本接口，Wave 2 不需要适配层；两侧枚举一旦
+ * 漂移，编译期立刻报错。编译期契约由 `tests/dev-tracks-preview.test.ts` 的类型断言
+ * 持续守护。
+ *
+ * 三条已经踩过的接线级坑，改这里之前先读：
+ *  1. `advanceIntegration` 的失败说明入参叫 **`error`**，不是 `lastError`。`lastError`
+ *     是**返回行**上的字段名。写错名字不会抛错——仓储只更新它认识的列，失败原因就
+ *     整条消失。现在由 `AdvanceIntegrationBatchInput` 的同源类型守住。
+ *  2. `beginIntegration` 必须用引擎给出的批次 id 建行：引擎在建行前就用它派生了临时
+ *     分支名（`aap/integrate/<id>`）、工作树目录与资源锁 `owner.taskId`。因此本接口把
+ *     `id` 声明为**必填**，对应 `PgDevTracks` 的可选 `id`。若仓储另生成主键，后续
+ *     所有 `advanceIntegration(batchId, …)` 都会 `not_found`。
+ *  3. `readyAt` 不被 `PgDevTracks` 接受：`ready_for_release` 时它自己落 `ready_at`。
+ *     调用方给的时间只用于内存替身断言。
  */
 export interface IntegrationBatchStore {
-  beginIntegration(input: {
-    readonly batchId: string;
-    readonly batchKey: string;
-    readonly baseSha: string;
-    readonly trackKeys: readonly string[];
-    readonly attempt: number;
-  }): Promise<IntegrationBatchSnapshot>;
+  beginIntegration(input: CreateIntegrationBatchInput & { readonly id: string }): Promise<IntegrationBatchSnapshot>;
   advanceIntegration(batchId: string, patch: IntegrationBatchPatch): Promise<IntegrationBatchSnapshot>;
   /**
    * 原子推进成功后把参与轨道置为 `integrated`（可选）。
    *
-   * 之所以可选：`PgDevTracks` 原生的轨道状态入口是 `advance(id, { status })`，没有
-   * 批量版本；把它设成必填就等于要求 Wave 2 先写一层适配，「结构性满足」也就不成立
-   * 了。装配侧要么给一个三行适配，要么不给——不给时结果里的
+   * 之所以可选：`PgDevTracks` 原生的轨道状态入口是 `advance(id, { status, batchId })`，
+   * 没有批量版本，而且每条轨道都要带 `batchId` 证据；把它设成必填就等于要求装配侧
+   * 先写一层循环适配，「结构性满足」也就不成立了。不给时结果里的
    * `tracksIntegrated` 明确为 `false`，绝不假装已经翻转过轨道状态。
    */
   markTracksIntegrated?(trackKeys: readonly string[], candidateSha: string, at: string): Promise<void>;
@@ -1735,8 +1758,12 @@ export async function runIntegrationBatch(
           timeoutMs: gitTimeoutMs,
         };
         const installRoot = resolve(options.installRoot ?? root);
+        // 本引擎在**建行之前**就用 `batch.batchId` 派生了临时分支名、工作树目录与资源锁
+        // owner；仓储必须用同一个 id 建行。`PgDevTracks.beginIntegration` 接受可选 `id`
+        // （缺省才自己 `randomUUID()`），因此这里把它显式传下去：否则批次行会拿到另一个
+        // 主键，后面所有 `advanceIntegration(batch.batchId, …)` 都会 `not_found`。
         const batchRow = await store.beginIntegration({
-          batchId: batch.batchId,
+          id: batch.batchId,
           batchKey: batch.batchKey,
           baseSha: batch.baseSha,
           trackKeys,
@@ -1745,7 +1772,9 @@ export async function runIntegrationBatch(
         if (batchRow.id !== batch.batchId) {
           throw new IntegrationError(
             'batch_invalid',
-            `批次仓储返回了不一致的批次 ID（期望 ${batch.batchId}，实际 ${batchRow.id}）。`,
+            `批次仓储返回了不一致的批次 ID（期望 ${batch.batchId}，实际 ${batchRow.id}）。`
+            + '仓储必须采用调用方给出的批次 id（`PgDevTracks.beginIntegration` 的 `id` 入参），'
+            + '否则分支名、工作树与资源锁 owner 会指向另一个批次。',
           );
         }
 
@@ -1760,7 +1789,7 @@ export async function runIntegrationBatch(
         const recordFailure = async (reason: IntegrationErrorReason, message: string): Promise<void> => {
           await store.advanceIntegration(batch.batchId, {
             status: 'failed',
-            lastError: truncate(`${reason}: ${message}`),
+            error: truncate(`${reason}: ${message}`),
             reintegration,
             regressions: gates,
             attempt: currentAttempt(),
@@ -2001,7 +2030,7 @@ export async function runIntegrationBatch(
             await store.advanceIntegration(batch.batchId, {
               status: 'failed',
               candidateSha: integratedSha,
-              lastError: truncate(`${drift.reason}: ${drift.message}`),
+              error: truncate(`${drift.reason}: ${drift.message}`),
               reintegration,
               regressions: gates,
               attempt: currentAttempt(),
@@ -2027,7 +2056,7 @@ export async function runIntegrationBatch(
             await store.advanceIntegration(batch.batchId, {
               status: 'failed',
               candidateSha: integratedSha,
-              lastError: truncate(`${drift.reason}: ${drift.message}`),
+              error: truncate(`${drift.reason}: ${drift.message}`),
               reintegration,
               regressions: gates,
               attempt: currentAttempt(),
@@ -2043,7 +2072,7 @@ export async function runIntegrationBatch(
             attempt: currentAttempt(),
             reintegration,
             regressions: gates,
-            lastError: null,
+            error: null,
             readyAt,
           });
           if (store.markTracksIntegrated) {
