@@ -140,7 +140,7 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 - **门禁复用是「同函数 + 收紧」**：`auditBusinessCandidate` 直接把 `scopeLayer: BUSINESS_SCOPE_LAYER` 传给 `auditCandidateDiff`；`evaluateBusinessCandidateGate` 先调 `evaluateStatisticalGate`，再要求 `result.passed === true` **且** `verdict` 属于 `APPROVED_GATE_VERDICTS = ['pareto_quality_gain', 'pareto_cost_reduction', 'beat_1_5x_matched_compute']`——比 Coding 轨道更严，不调参放宽。
 - 声明式策略零执行面：`harness/business/policies/default-brief-policy.json` 的 schema 只接受 `maxBulletCount`（1–20）、`maxSummaryChars`（1–8000）、`requireActionItems`、`redactSensitivePatterns` 五个字段；缺字段、多字段、重复 `schema`、非 JSON、超 64 KiB 一律 fail-closed。`loadBusinessBriefPolicy` 先做作用域校验再 `realpath` 复核，防符号链接逃逸。
 - 静态守卫：`checkBusinessHarnessScope` 扫描 `harness/business/`，禁止前缀 `BUSINESS_FORBIDDEN = ['src/', 'packages/', 'apps/uig/', '.agents/skills/']`（四条，比设计稿多一条 `.agents/skills/`），跳过 `.gitkeep` 与二进制/不可读文件，摘要单独汇报业务层文件数。
-- **当前接入状态（如实记录）**：`src/rsi/business-track.ts` 与 `harness/business/` 已落地并经回归覆盖（[rsi-business-track.test.ts](../tests/rsi-business-track.test.ts)），但**尚未接入 `src/server/main.ts` / `http.ts` 的装配**（无 `AAP_BUSINESS*` 环境变量，也无 HTTP 端点）；`TCB_IMMUTABLE_PATHS` 未收录 `src/rsi/business-track.ts`，即该模块本身仍属可变层范围。题库 `.local/rsi-bench/business-epoch-001/` 与独立 `rsi_epoch_budgets` 行须在跑真实晋级前另行布置，尚未登记。
+- **当前接入状态（如实记录）**：`src/rsi/business-track.ts` 与 `harness/business/` 已落地并经回归覆盖（[rsi-business-track.test.ts](../tests/rsi-business-track.test.ts)），但**尚未接入 `src/server/main.ts` / `http.ts` 的装配**（无 `AAP_BUSINESS*` 环境变量，也无 HTTP 端点）。全景优化 Wave 1C 已把它收进 `TCB_IMMUTABLE_PATHS`：它决定业务子轨的准入与门禁复接，可被候选自改即等于放宽业务侧判据。题库 `.local/rsi-bench/business-epoch-001/` 与独立 `rsi_epoch_budgets` 行须在跑真实晋级前另行布置，尚未登记。
 
 ### 2.5 自举试跑、并发恢复压测与双通道上线（板块 ⑤）
 
@@ -246,6 +246,6 @@ M3 之后，AAP 成为自己的研发执行方。边界如下：
 | `v12e` 测试文件 `tests/orchestration-m3.test.ts` | 实际为 [self-hosting.test.ts](../tests/self-hosting.test.ts) 与 [m3-api-sdk.test.ts](../tests/m3-api-sdk.test.ts) | 同上 |
 | 自动化开关命名 | **不存在** `AAP_CODE_WORKFLOW_HARNESS` 这个变量，也没有 `/api/v1/auto-release/*` 路由；真实变量与路由见下两行与[操作手册](operations.md#m3-受控编码trace-钻取与自动放行运维) | [main.ts](../src/server/main.ts) / [http.ts](../src/server/http.ts) |
 | 新增的编码类环境变量 | 真实变量：`AAP_CODE_WORKFLOW_ENABLED`（总开关）、`AAP_CODE_REPO_ROOT`、`AAP_CODE_EXECUTE_TIMEOUT_MS`、`AAP_CODE_REVIEW_TIMEOUT_MS`、`AAP_CODE_HARNESS_BIN`、`AAP_CODE_CLAUDE_BIN`、`AAP_RSI_T3_EXE` / `_CLI` / `_PROVIDER`、`AAP_RSI_PYTHONW`；无 `AAP_TRACE_TREE*` / `AAP_AUTO_RELEASE*` / `AAP_BUSINESS*` | [main.ts](../src/server/main.ts) / [code-workflow.ts](../src/orchestration/code-workflow.ts) |
-| TCB 清单新增项 | 新增 `src/postgres/auto-policy.ts`、`src/orchestration/code-workflow.ts`；**不含** `src/rsi/business-track.ts` | [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` |
+| TCB 清单新增项 | 新增 `src/postgres/auto-policy.ts`、`src/orchestration/code-workflow.ts`；`src/rsi/business-track.ts` 后于全景优化 Wave 1C 一并纳入 | [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` |
 
 `docs/history/releases.md` 与 `docs/evidence/` 的 v12 行留待最终发版后填入真实线上 SHA，本页不预填。
