@@ -138,11 +138,17 @@ export function canAutoApproveWithCritic(policy: RoleModelPolicy): boolean {
 }
 
 // 永久不可自改的 TCB 红线。以 / 结尾的是目录前缀，其余是精确文件路径。
+//
+// 工程检查器（`scripts/check-docs.mjs`、`scripts/check-harness.mjs`）必须与发布脚本
+// 同级受保护：它们是验收判据本身，任何候选（RSI 或 `agent.code-worktree.v1`）只要
+// 能改这两份脚本，就能把自己改成「永远通过」。验收侧还会额外做受控副本比对，
+// 见 `src/orchestration/code-workflow.ts` 的 `assertVerifierScriptsTrusted`。
 export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'scripts/rsi-eval.mjs',
   'scripts/aap-release.mjs',
   'scripts/aap-release.d.mts',
   'scripts/windows.pyw',
+  'scripts/check-docs.mjs',
   'scripts/check-harness.mjs',
   'src/rsi/runner.ts',
   'src/rsi/review.ts',

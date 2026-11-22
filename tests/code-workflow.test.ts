@@ -13,10 +13,13 @@ import {
   CODE_REVIEW_WORKFLOW_ID,
   CODE_WORKTREE_WORKFLOW_ID,
   CodeMergeConflictError,
+  HEADLESS_REVIEW_FLAGS,
+  VERIFIER_SCRIPTS,
   acceptsCodeReviewInput,
   acceptsCodeWorktreeInput,
   assertCodeBranchName,
   assertConfinedWorktree,
+  assertVerifierScriptsTrusted,
   buildSanitizedHarnessEnv,
   codeBranchName,
   codeReviewCapabilities,
@@ -25,12 +28,15 @@ import {
   codeWorktreeDirName,
   codeWorktreeWorkflow,
   defaultGitBinary,
+  headlessReviewArgs,
   mergeVerifiedCommits,
   parseCodeWorktreeInput,
+  removeWithRetry,
   requireHiddenLauncher,
   resolveHarnessExecutable,
   runHiddenCommand,
   toolingEnvironment,
+  verifyCheckCommand,
   type CodeReviewOutcome,
   type CodeWorkflowExecutor,
 } from '../src/orchestration/code-workflow.ts';
@@ -164,6 +170,9 @@ test('agent.code-worktree.v1 正向闭环：建隔离工作树、白名单改动
   const { root, baseSha } = await createRepo({
     'README.md': 'baseline\n',
     [allowedFile]: 'export const value = 1;\n',
+    // 验收前会核对检查器与基线一致；基线里必须带着这两份受控脚本。
+    'scripts/check-docs.mjs': "console.log('docs ok');\n",
+    'scripts/check-harness.mjs': "console.log('harness ok');\n",
   });
   const artifactDir = await mkdtemp(join(tmpdir(), 'aap-code-artifacts-'));
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-code-wt-'));
@@ -733,4 +742,278 @@ test('TCB 红线覆盖自动放行策略与工作树沙箱本身', () => {
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', {
     allowedPaths: ['src/orchestration/'],
   })), false);
+});
+
+/* --------------------------------------- P1-10：验收判据（工程检查器）不可自改 */
+
+test('TCB 红线覆盖工程检查器：候选与 RSI 都不能改写 check-docs / check-harness', () => {
+  for (const script of VERIFIER_SCRIPTS) {
+    assert.equal(isTcbProtected(script), true, `${script} 必须在 TCB 清单内`);
+    // 大小写变体同样命中（Windows 大小写不敏感）。
+    assert.equal(isTcbProtected(script.toUpperCase()), true);
+    // 入参阶段：精确文件、带 ./ 前缀、以及会让脚本落地的目录条目都必须被拒。
+    assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: [script] })), false);
+    assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: [`./${script}`] })), false);
+    assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', {
+      allowedPaths: [script.slice(0, script.lastIndexOf('/') + 1)],
+    })), false);
+  }
+  assert.deepEqual([...VERIFIER_SCRIPTS], ['scripts/check-docs.mjs', 'scripts/check-harness.mjs']);
+  // 相近但不同名的脚本不受影响，避免过度拦截把正常工程脚本一并挡掉。
+  assert.equal(isTcbProtected('scripts/check-docs.test.mjs'), false);
+  assert.equal(isTcbProtected('scripts/check-harness-extra.mjs'), false);
+});
+
+test('harness-check 跑主仓受控脚本并以 --root 指向候选，docs-check 只在内容一致时执行工作树副本', () => {
+  const installRoot = process.platform === 'win32' ? 'C:\\repo' : '/repo';
+  const worktreePath = process.platform === 'win32' ? 'C:\\repo-wt' : '/repo-wt';
+  const commands = verifyCheckCommand('harness-check', worktreePath, installRoot);
+  assert.equal(commands.length, 1);
+  const [program, script, flag, root] = commands[0]!;
+  assert.equal(program, process.execPath);
+  assert.equal(script, join(installRoot, 'scripts', 'check-harness.mjs'), '必须执行主仓受控副本');
+  assert.equal(flag, '--root');
+  assert.equal(root, worktreePath);
+  // 绝不执行候选工作树里的 check-harness.mjs（它可能已被改写）。
+  assert.notEqual(script, join(worktreePath, 'scripts', 'check-harness.mjs'));
+  // check-docs 没有 --root：仍取工作树副本，执行前由 assertVerifierScriptsTrusted 比对内容。
+  const docs = verifyCheckCommand('docs-check', worktreePath, installRoot);
+  assert.deepEqual(docs, [[process.execPath, join(worktreePath, 'scripts', 'check-docs.mjs')]]);
+  // 未登记检查项一律拒绝。
+  assert.throws(
+    () => verifyCheckCommand('rm -rf /' as never, worktreePath, installRoot),
+    /未登记的检查项/,
+  );
+});
+
+test('assertVerifierScriptsTrusted：候选脚本被改写或缺损时 fail-closed，内容一致（含 CRLF 检出）时放行', async () => {
+  const docsBody = "import { readFile } from 'node:fs/promises';\nconsole.log('docs ok');\n";
+  const harnessBody = "// harness guard\nconsole.log('harness ok');\n";
+  const { root, baseSha } = await createRepo({
+    'README.md': 'baseline\n',
+    'scripts/check-docs.mjs': docsBody,
+    'scripts/check-harness.mjs': harnessBody,
+  });
+  const worktreeDir = await mkdtemp(join(tmpdir(), 'aap-verifier-wt-'));
+  try {
+    const plant = async (files: Record<string, string>) => {
+      await rm(worktreeDir, { recursive: true, force: true });
+      await mkdir(worktreeDir, { recursive: true });
+      for (const [path, content] of Object.entries(files)) {
+        const target = join(worktreeDir, path);
+        await mkdir(dirname(target), { recursive: true });
+        await writeFile(target, content, 'utf8');
+      }
+    };
+    const trusted = async () => assertVerifierScriptsTrusted({
+      baseSha, repoRoot: root, worktreePath: worktreeDir, gitBinary,
+    });
+
+    // 1. 与基线完全一致：放行。
+    await plant({ 'scripts/check-docs.mjs': docsBody, 'scripts/check-harness.mjs': harnessBody });
+    await trusted();
+
+    // 2. Windows 上 core.autocrlf 会把脚本检出为 CRLF：按 LF 归一化后一致即放行。
+    await plant({
+      'scripts/check-docs.mjs': docsBody.replaceAll('\n', '\r\n'),
+      'scripts/check-harness.mjs': harnessBody.replaceAll('\n', '\r\n'),
+    });
+    await trusted();
+
+    // 3. 候选偷偷把 check-harness.mjs 改成「永远通过」：必须拒绝。
+    await plant({
+      'scripts/check-docs.mjs': docsBody,
+      'scripts/check-harness.mjs': "process.exitCode = 0;\n",
+    });
+    await assert.rejects(trusted(), /scripts\/check-harness\.mjs 与受控版本不一致/);
+
+    // 4. 候选把 check-docs.mjs 改坏：同样拒绝。
+    await plant({
+      'scripts/check-docs.mjs': 'process.exitCode = 0;\n',
+      'scripts/check-harness.mjs': harnessBody,
+    });
+    await assert.rejects(trusted(), /scripts\/check-docs\.mjs 与受控版本不一致/);
+
+    // 5. 候选删掉检查器：缺文件必须拒绝，不能当成「检查通过」。
+    await plant({ 'scripts/check-harness.mjs': harnessBody });
+    await assert.rejects(trusted(), /缺少工程检查器 scripts\/check-docs\.mjs/);
+
+    // 6. 基线里根本没有检查器（提交不存在 / 路径错）：无法证明判据可信，拒绝。
+    await plant({ 'scripts/check-docs.mjs': docsBody, 'scripts/check-harness.mjs': harnessBody });
+    await assert.rejects(
+      assertVerifierScriptsTrusted({ baseSha: 'f'.repeat(40), repoRoot: root, worktreePath: worktreeDir, gitBinary }),
+      /拒绝执行验收/,
+    );
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(worktreeDir, { recursive: true, force: true });
+  }
+});
+
+test('agent.code-worktree.v1 验收前先核对检查器内容：判据不可信时整轮验收 fail-closed 且不跑检查', async () => {
+  const harnessBody = "console.log('harness ok');\n";
+  const docsBody = "console.log('docs ok');\n";
+  // 正向仓库：基线自带两份受控检查器。
+  const honest = await createRepo({
+    'README.md': 'baseline\n',
+    [allowedFile]: 'export const value = 1;\n',
+    'scripts/check-docs.mjs': docsBody,
+    'scripts/check-harness.mjs': harnessBody,
+  });
+  // 反向仓库：基线根本没有受控检查器，无从证明判据可信。
+  const missing = await createRepo({
+    'README.md': 'baseline\n',
+    [allowedFile]: 'export const value = 1;\n',
+  });
+  const artifactDir = await mkdtemp(join(tmpdir(), 'aap-code-artifacts-'));
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-code-wt-'));
+  try {
+    const ran: string[] = [];
+    const build = (root: string) => codeWorktreeCapabilities({
+      artifactDir, repoRoot: root, worktreeRoot, gitBinary,
+      codeExecutor: fileExecutor({ [allowedFile]: 'export const value = 2;\n' }),
+      checkRunner: async check => { ran.push(check); },
+    });
+
+    const outputs = await runWorkflow(
+      codeWorktreeWorkflow(), build(honest.root),
+      worktreeInput('proj-trust-ok', { verifyChecks: ['harness-check', 'docs-check'] }),
+    );
+    assert.deepEqual(outputs.get('verify')!.checksPassed, ['harness-check', 'docs-check']);
+    assert.deepEqual(ran, ['harness-check', 'docs-check']);
+
+    ran.length = 0;
+    await assert.rejects(
+      runWorkflow(
+        codeWorktreeWorkflow(), build(missing.root),
+        worktreeInput('proj-trust-missing', { verifyChecks: ['harness-check'] }),
+      ),
+      /工程检查器|拒绝执行验收/,
+    );
+    assert.deepEqual(ran, [], '判据不可信时不得执行任何检查');
+  } finally {
+    await rm(honest.root, { recursive: true, force: true });
+    await rm(missing.root, { recursive: true, force: true });
+    await rm(artifactDir, { recursive: true, force: true });
+    await rm(worktreeRoot, { recursive: true, force: true });
+  }
+});
+
+/* ------------------------------------------------- 无头评审防挂死：argv/env 冻结 */
+
+test('无头评审 argv 只用当前 CLI 支持的隔离标志，绝不引入无效 flag', () => {
+  const args = headlessReviewArgs('deepseek-v4.1-flash', '请评审。');
+  // 关键隔离标志逐项在位且顺序固定。
+  assert.deepEqual(args.slice(0, HEADLESS_REVIEW_FLAGS.length), [...HEADLESS_REVIEW_FLAGS]);
+  assert.ok(args.includes('--no-session-persistence'), '不得落盘会话');
+  assert.ok(args.includes('--disable-slash-commands'), '不得解析 skills/commands');
+  // `--setting-sources ""` 是成对出现的一个选项：不加载 user/project/local 设置源。
+  const sourcesAt = args.indexOf('--setting-sources');
+  assert.ok(sourcesAt >= 0);
+  assert.equal(args[sourcesAt + 1], '', 'setting-sources 必须显式传空串');
+  assert.ok(args.includes('--permission-mode'));
+  assert.equal(args[args.indexOf('--permission-mode') + 1], 'plan', '评审必须只读');
+  assert.ok(args.includes('--permission-prompts'));
+  assert.equal(args[args.indexOf('--permission-prompts') + 1], 'none');
+  assert.ok(args.includes('--print'));
+  assert.ok(args.includes('--model'));
+  assert.equal(args[args.indexOf('--model') + 1], 'deepseek-v4.1-flash');
+  // 不引入未被验证的组合：没有外部 MCP 配置时不带 --strict-mcp-config。
+  assert.equal(args.includes('--strict-mcp-config'), false);
+  assert.equal(args.includes('--mcp-config'), false);
+  // 提示词是最后一个 argv 元素，绝不被当成 flag。
+  assert.equal(args.at(-1), '请评审。');
+  // 每个 flag 都以 -- 开头（排除提示词），不允许混入用户可控的自由字符串。
+  for (const arg of args.slice(0, -1)) {
+    if (arg === '' || /^[a-z0-9{]/.test(arg)) continue;
+    assert.match(arg, /^--/);
+  }
+});
+
+/* ------------------------------------------- Windows 清洁：句柄短暂占用的有界退避 */
+
+test('removeWithRetry：不存在的路径幂等成功，真实目录删除成功，瞬时占用按间隔重试、非瞬时错误立即抛', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'aap-rm-retry-'));
+  try {
+    // 1. 已不存在的路径：幂等成功，不抛错。
+    await removeWithRetry(join(scratch, 'never-existed'));
+
+    // 2. 真实目录树：递归删除后完全消失。
+    const target = join(scratch, 'tree');
+    await mkdir(join(target, 'nested'), { recursive: true });
+    await writeFile(join(target, 'nested', 'f.txt'), 'x', 'utf8');
+    await removeWithRetry(target);
+    assert.equal(await stat(target).then(() => true, () => false), false);
+
+    // 3. Windows 句柄短暂占用：前两次抛 EPERM/EBUSY，第三次成功 → 必须重试后成功，
+    //    且重试次数严格等于配置的间隔数。用注入的 remover 精确驱动重试分支。
+    const codes = ['EPERM', 'EBUSY'];
+    const calls: number[] = [];
+    let attempt = 0;
+    await removeWithRetry(target, {
+      delaysMs: [1, 1, 1],
+      remover: async () => {
+        attempt += 1;
+        calls.push(attempt);
+        if (attempt <= codes.length) {
+          throw Object.assign(new Error(`${codes[attempt - 1]}: transient`), { code: codes[attempt - 1] });
+        }
+      },
+    });
+    assert.equal(attempt, codes.length + 1, '瞬时错误必须按间隔重试，直到成功');
+
+    // 4. 非瞬时错误：一次就抛，不做无意义重试。
+    let nonTransientCalls = 0;
+    await assert.rejects(
+      removeWithRetry(target, {
+        delaysMs: [1, 1, 1],
+        remover: async () => {
+          nonTransientCalls += 1;
+          throw Object.assign(new Error('ENOSPC: no space'), { code: 'ENOSPC' });
+        },
+      }),
+      /ENOSPC/,
+    );
+    assert.equal(nonTransientCalls, 1, '非瞬时错误不得重试');
+
+    // 5. 重试用尽：抛最后一次错误，绝不静默成功。
+    let exhaustedCalls = 0;
+    await assert.rejects(
+      removeWithRetry(target, {
+        delaysMs: [1, 1, 1],
+        remover: async () => {
+          exhaustedCalls += 1;
+          throw Object.assign(new Error('EPERM: still busy'), { code: 'EPERM' });
+        },
+      }),
+      /EPERM: still busy/,
+    );
+    assert.equal(exhaustedCalls, 4, '3 次重试 + 首次尝试 = 4 次');
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+// `--setting-sources ""` 依赖空字符串参数原样穿过整条子进程链（Node → pythonw 启动器 →
+// claude）。Windows 的 CreateProcess 引号规则最容易在这一步丢掉空参数，所以这里用真实
+// 启动器跑一次 argv 回显，锁定「空字符串必须作为独立参数到达子进程」。
+test('空字符串参数经隐藏启动器原样到达子进程（--setting-sources "" 的生产链路）', async t => {
+  if (process.platform === 'win32' && !process.env.AAP_RSI_PYTHONW) {
+    t.skip('Windows 需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe');
+    return;
+  }
+  const sandbox = await mkdtemp(join(tmpdir(), 'aap-empty-argv-'));
+  try {
+    const probe = join(sandbox, 'argv.cjs');
+    await writeFile(probe, 'process.stdout.write(JSON.stringify(process.argv.slice(2)))', 'utf8');
+    const stdout = await runHiddenCommand({
+      program: process.execPath,
+      args: [probe, '--setting-sources', '', '--print'],
+      cwd: sandbox,
+      timeoutMs: 120_000,
+    });
+    assert.deepEqual(JSON.parse(stdout), ['--setting-sources', '', '--print']);
+  } finally {
+    await rm(sandbox, { recursive: true, force: true });
+  }
 });

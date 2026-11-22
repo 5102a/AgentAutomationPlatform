@@ -886,9 +886,15 @@ async function runCommand(
 // 固定检查程序与参数数组。用运行本进程的 node 直接跑脚本，规避 Windows 上
 // .cmd/.ps1 需要 shell 的问题；没有任何用户可控的命令字符串。
 //
-// 检查要验证的是隔离工作树里的改动，所以脚本取自工作树（其根目录由脚本自身
-// 位置推导）；解释器与 node_modules 里的二进制取自主仓安装，因为隔离工作树
-// 不携带依赖。
+// 检查要验证的是隔离工作树里的改动，所以被检查的源码取自工作树，解释器与
+// node_modules 里的二进制取自主仓安装，因为隔离工作树不携带依赖。
+//
+// 两个工程检查器是验收判据本身，绝不能让候选自带副本决定自己是否通过：
+// - `harness-check` 直接执行主仓（冻结安装）里的受控脚本，只用 `--root <工作树>`
+//   指到候选内容。候选即使偷偷改了工作树里的同名脚本也影响不到执行体。
+// - `docs-check` 没有 `--root`（根由脚本自身位置推导），因此改为「先比对、再执行」：
+//   `assertVerifierScriptsTrusted` 用工作树基线提交里的 blob 校验候选脚本内容，
+//   只有内容与受控版本一致时才允许执行工作树里的副本，否则 fail-closed。
 export function verifyCheckCommand(
   check: VerifyCheck,
   worktreePath: string,
@@ -902,7 +908,9 @@ export function verifyCheckCommand(
     case 'docs-check':
       return [[process.execPath, join(worktreePath, 'scripts', 'check-docs.mjs')]];
     case 'harness-check':
-      return [[process.execPath, join(worktreePath, 'scripts', 'check-harness.mjs')]];
+      return [
+        [process.execPath, join(installRoot, 'scripts', 'check-harness.mjs'), '--root', worktreePath],
+      ];
     case 'build':
       return [
         [process.execPath, tsc, '--build', 'tsconfig.build.json'],
@@ -910,6 +918,79 @@ export function verifyCheckCommand(
       ];
     default:
       throw new Error('未登记的检查项，拒绝执行任意命令。');
+  }
+}
+
+// 受保护工程检查器清单：它们是验收判据，候选与 RSI 候选都绝不能改写。
+export const VERIFIER_SCRIPTS = ['scripts/check-docs.mjs', 'scripts/check-harness.mjs'] as const;
+
+// 按 LF 归一化后计算 SHA-256。候选工作树可能因 core.autocrlf 检出为 CRLF，而 git
+// blob 恒为 LF；只比原始字节会把一次正常检出误报成篡改。
+async function lfNormalizedFileSha256(path: string): Promise<string> {
+  const bytes = await readFile(path);
+  return createHash('sha256')
+    .update(bytes.toString('utf8').replace(/\r?\n/g, '\n'), 'utf8')
+    .digest('hex');
+}
+
+function lfNormalizedTextSha256(text: string): string {
+  return createHash('sha256').update(text.replace(/\r?\n/g, '\n'), 'utf8').digest('hex');
+}
+
+export interface VerifierTrustOptions {
+  // 工作树的冻结基线提交：受控脚本内容以该提交里的 blob 为准，不受主仓后续漂移影响。
+  readonly baseSha: string;
+  readonly repoRoot: string;
+  readonly worktreePath: string;
+  readonly gitBinary?: string;
+  readonly signal?: AbortSignal;
+}
+
+// 读取 git blob 的原始内容。不能用 runGit：它对输出做了 trim，会吃掉文件末尾换行，
+// 让内容比对永远不等。
+async function readGitBlob(
+  repoRoot: string,
+  spec: string,
+  options: { readonly gitBinary?: string; readonly signal?: AbortSignal },
+): Promise<string> {
+  return runHiddenCommand({
+    program: options.gitBinary ?? defaultGitBinary(),
+    args: ['-c', 'commit.gpgsign=false', 'cat-file', 'blob', spec],
+    cwd: repoRoot,
+    env: toolingEnvironment(),
+    timeoutMs: DEFAULT_GIT_TIMEOUT_MS,
+    label: 'Git 读取受控 blob',
+    ...(options.signal ? { signal: options.signal } : {}),
+  });
+}
+
+// 校验候选工作树里的工程检查器与基线提交里的 blob 完全一致（LF 归一化后比对）。
+// 任何缺失、任何内容差异都 fail-closed：没法证明判据未被改写，就不允许据此验收。
+export async function assertVerifierScriptsTrusted(options: VerifierTrustOptions): Promise<void> {
+  const gitOptions = {
+    ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
+    ...(options.signal ? { signal: options.signal } : {}),
+  };
+  for (const relativePath of VERIFIER_SCRIPTS) {
+    const trustedBlob = await readGitBlob(options.repoRoot, `${options.baseSha}:${relativePath}`, gitOptions)
+      .catch((error: unknown) => {
+        throw new Error(
+          `无法读取基线提交里的工程检查器 ${relativePath}（${truncate(String(error))}），拒绝执行验收。`,
+        );
+      });
+    if (trustedBlob.trim() === '') {
+      throw new Error(`基线提交缺少工程检查器 ${relativePath}，无法证明验收判据未被改写，拒绝执行验收。`);
+    }
+    const candidatePath = join(options.worktreePath, ...relativePath.split('/'));
+    const candidateSha = await lfNormalizedFileSha256(candidatePath).catch(() => null);
+    if (candidateSha === null) {
+      throw new Error(`隔离工作树缺少工程检查器 ${relativePath}，拒绝执行验收（fail-closed）。`);
+    }
+    if (candidateSha !== lfNormalizedTextSha256(trustedBlob)) {
+      throw new Error(
+        `隔离工作树内的工程检查器 ${relativePath} 与受控版本不一致（候选试图改写验收判据），拒绝执行验收。`,
+      );
+    }
   }
 }
 
@@ -980,7 +1061,35 @@ export interface HarnessReviewExecutorOptions {
   readonly maxPromptChars?: number;
 }
 
-// 生产默认只读评审器：claude-code plan 模式下 --print 一次。工作目录是一个新建的
+// 无头评审的 argv 尾部。每一项都经过本机 `claude --help`（Claude Code 2.1.329）核对：
+//
+// - `--no-session-persistence`：不落盘会话，评审不留可续跑的痕迹。
+// - `--setting-sources ""`：不加载 user/project/local 设置源。实测（伪造 HOME 的
+//   `.claude/settings.json` 放一个 90 秒的 SessionStart hook）：不带这项时进程会
+//   一直挂在 hook 上，直到外层超时被杀；带上后 4.1 秒内即返回。这是「评审挂死」
+//   的主因——真实用户 HOME 里的 hooks 会注入评审子进程。
+// - `--disable-slash-commands`：不解析 skills/commands，评审只做只读判断。
+// - `--permission-prompts none`：无人应答权限提示，能提示的一律自动拒绝。
+// - `--permission-mode plan`：只读，不允许任何写操作。
+//
+// 不引入 `--strict-mcp-config`（它只在配合 `--mcp-config` 时才有意义，这里没有
+// 外部 MCP 配置，加上只会让 argv 更难核对）。argv 顺序与内容由单测逐项锁定。
+export const HEADLESS_REVIEW_FLAGS: readonly string[] = [
+  '--no-session-persistence',
+  '--setting-sources',
+  '',
+  '--disable-slash-commands',
+  '--permission-prompts',
+  'none',
+  '--permission-mode',
+  'plan',
+];
+
+export function headlessReviewArgs(model: string, instruction: string): readonly string[] {
+  return [...HEADLESS_REVIEW_FLAGS, '--model', model, '--print', instruction];
+}
+
+// 生产默认只读评审器：claude-code plan 模式下一轮无头评审。工作目录是一个新建的
 // 空临时目录（评测结束后递归清理），绝不是主仓；plan 模式不允许写文件。评审任务
 // 经临时文件承载，避免 argv 长度上限。环境只保留系统必需变量与 ANTHROPIC_* 白名单。
 export function createHarnessReviewExecutor(options: HarnessReviewExecutorOptions = {}): CodeReviewExecutor {
@@ -1017,7 +1126,7 @@ export function createHarnessReviewExecutor(options: HarnessReviewExecutorOption
       await writeFile(join(sandbox, REVIEW_PROMPT_FILE), prompt, { encoding: 'utf8', mode: 0o600 });
       const stdout = await runHiddenCommand({
         program: executable,
-        args: ['--model', model, '--print', '--permission-mode', 'plan', REVIEW_ARGV_INSTRUCTION],
+        args: [...headlessReviewArgs(model, REVIEW_ARGV_INSTRUCTION)],
         cwd: sandbox,
         env: buildSanitizedHarnessEnv(base),
         timeoutMs: request.timeoutMs ?? options.commandTimeoutMs ?? DEFAULT_COMMAND_TIMEOUT_MS,
@@ -1029,7 +1138,9 @@ export function createHarnessReviewExecutor(options: HarnessReviewExecutorOption
         targetCommitSha: request.targetCommitSha,
       });
     } finally {
-      await rm(sandbox, { recursive: true, force: true }).catch(() => undefined);
+      // 评审子进程刚退出时可能仍短暂持有目录句柄：走有界重试，删不掉也不能让
+      // 清理失败覆盖掉真正的评审结论。
+      await removeWithRetry(sandbox).catch(() => undefined);
     }
   };
 }
@@ -1262,6 +1373,52 @@ export function assertCodeBranchName(branch: string): string {
   return branch;
 }
 
+// Windows 上子进程刚退出时，它打开的句柄（尤其是 git 的 index/pack 句柄与杀毒软件
+// 的扫描句柄）可能还短暂占用目录树，此时 rm 会以 EPERM/EBUSY/ENOTEMPTY 失败。这类
+// 失败是瞬时的，但原实现 `.catch(() => undefined)` 直接吞掉，导致「清理报告成功、
+// 目录其实还在」。这里改成有界短退避重试（3 次，150/300/600ms），仍失败就把真实
+// 错误抛出去，由调用方连同主错误一起报出。
+const REMOVE_RETRY_DELAYS_MS = [150, 300, 600] as const;
+const REMOVE_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY', 'EACCES']);
+
+function isTransientRemoveError(error: unknown): boolean {
+  for (let current: unknown = error; current !== null && current !== undefined; current = (current as { cause?: unknown }).cause) {
+    const code = (current as { code?: unknown }).code;
+    if (typeof code === 'string' && REMOVE_RETRY_CODES.has(code)) return true;
+  }
+  return false;
+}
+
+/**
+ * 删除目录，遇到 Windows 句柄短暂占用时按固定间隔重试。
+ *
+ * 只对白名单内的瞬时错误码重试，其余错误立即抛出；重试用尽后抛出最后一次错误，
+ * 绝不静默成功。`path` 不存在视为成功（幂等）。
+ *
+ * `remover` 仅供测试注入：真实调用永远是 `fs.rm`。
+ */
+export async function removeWithRetry(
+  path: string,
+  options: {
+    readonly delaysMs?: readonly number[];
+    readonly remover?: (target: string) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const delays = options.delaysMs ?? REMOVE_RETRY_DELAYS_MS;
+  const remover = options.remover
+    ?? ((target: string) => rm(target, { recursive: true, force: true, maxRetries: 0 }));
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      await remover(path);
+      return;
+    } catch (error) {
+      if (errorCode(error) === 'ENOENT') return;
+      if (!isTransientRemoveError(error) || attempt >= delays.length) throw error;
+      await new Promise(resolve => setTimeout(resolve, delays[attempt]!));
+    }
+  }
+}
+
 // 失败时清理隔离工作树与临时分支，绝不在主仓留下半截状态。清理自身失败也要
 // 报出来，不吞掉。目录与分支名先过强校验，不符直接抛错、绝不删除。
 async function cleanupWorktree(
@@ -1282,7 +1439,9 @@ async function cleanupWorktree(
   const problems: string[] = [];
   await runGit(root, ['worktree', 'remove', '--force', '--', target], options)
     .catch(error => { problems.push(truncate(String(error))); });
-  await rm(target, { recursive: true, force: true }).catch(() => undefined);
+  // 目录删除要重试；真删不掉必须进 problems，不能假装清理成功。
+  await removeWithRetry(target)
+    .catch(error => { problems.push(`临时目录未删除：${truncate(String(error))}`); });
   await runGit(root, ['worktree', 'prune'], options).catch(() => undefined);
   await runGit(root, ['branch', '-D', '--', branchName], options)
     .catch(error => { problems.push(truncate(String(error))); });
@@ -1527,6 +1686,20 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
         throw new Error('验收时的改动清单与执行回执不一致。');
       }
       assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
+
+      // 验收判据的完整性先于一切检查：只有候选里两份工程检查器与冻结基线 blob
+      // 完全一致，才允许执行验收脚本。默认检查执行器会用到它们（harness-check
+      // 直接跑主仓受控副本，docs-check 跑工作树副本），自定义 checkRunner 也一并
+      // 受这条前置条件约束——判据不可信时整轮验收直接 fail-closed。
+      if (prepared.verifyChecks.includes('docs-check') || prepared.verifyChecks.includes('harness-check')) {
+        await assertVerifierScriptsTrusted({
+          baseSha: prepared.baseSha,
+          repoRoot: prepared.repoRoot,
+          worktreePath: executed.worktreePath,
+          ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
+          signal,
+        });
+      }
 
       const runCheck = options.checkRunner ?? defaultCheckRunner(prepared.repoRoot, checkTimeoutMs);
       const checksPassed: VerifyCheck[] = [];
