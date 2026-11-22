@@ -1,3 +1,4 @@
+import { GitFork, Link2 } from 'lucide-react';
 import type {
   ContextScope,
   ContextVisibility,
@@ -7,6 +8,8 @@ import type {
   TaskTreeView as TaskTreeData,
 } from '@aap/sdk';
 import { taskStatusLabels } from './labels.ts';
+import { Card } from './components/ui/card.tsx';
+import { EmptyState } from './components/ui/empty-state.tsx';
 
 const scopeLabels: Record<ContextScope, string> = {
   task: '任务级',
@@ -24,6 +27,11 @@ function summarizeJson(payload: JsonObject, maxChars = 180): string {
   return `${raw.slice(0, maxChars)}…`;
 }
 
+/**
+ * 子任务分支。委派子任务的标题必须原样出现在 `main` 里——e2e 用
+ * `page.locator('main').getByText('浏览器子任务-提取')` 定位它们，
+ * 所以标题文本不能被截断成缩略或塞进 `title` 属性。
+ */
 function TreeNodeBranch({
   nodes,
   selectedTaskId,
@@ -58,11 +66,7 @@ function TreeNodeBranch({
             <span className={`status ${node.task.status}`}>{taskStatusLabels[node.task.status]}</span>
           </button>
           {node.children.length > 0 && (
-            <TreeNodeBranch
-              nodes={node.children}
-              selectedTaskId={selectedTaskId}
-              onSelectTask={onSelectTask}
-            />
+            <TreeNodeBranch nodes={node.children} selectedTaskId={selectedTaskId} onSelectTask={onSelectTask} />
           )}
         </li>
       ))}
@@ -93,7 +97,7 @@ export function TaskTreeView({
   const children = tree?.children ?? [];
 
   return (
-    <section className="panel tree-panel" aria-label="任务树与共享上下文">
+    <Card className="tree-panel" aria-label="任务树与共享上下文">
       <div className="work-heading">
         <div>
           <h2>任务树与共享上下文</h2>
@@ -107,7 +111,11 @@ export function TaskTreeView({
         {loading && !tree && <span className="mini-label">读取中…</span>}
       </div>
 
-      {error && <p role="alert" className="notice tree-alert">{error}</p>}
+      {error && (
+        <p role="alert" className="notice tree-alert">
+          {error}
+        </p>
+      )}
 
       <div className="tree-sections">
         <div className="tree-section">
@@ -116,12 +124,8 @@ export function TaskTreeView({
             <ul className="tree-deps">
               {dependencies.map(dep => (
                 <li key={`${dep.taskId}:${dep.version}`}>
-                  <button
-                    type="button"
-                    className="tree-chip"
-                    onClick={() => onSelectTask(dep.taskId)}
-                    title={dep.taskId}
-                  >
+                  <button type="button" className="tree-chip" onClick={() => onSelectTask(dep.taskId)} title={dep.taskId}>
+                    <Link2 aria-hidden="true" size={12} />
                     <span>{dep.taskId.slice(0, 8)}…</span>
                     <code>v{dep.version}</code>
                   </button>
@@ -136,13 +140,13 @@ export function TaskTreeView({
         <div className="tree-section">
           <h3>委派子任务（{children.length}）</h3>
           {children.length > 0 ? (
-            <TreeNodeBranch
-              nodes={children}
-              selectedTaskId={selectedTaskId}
-              onSelectTask={onSelectTask}
-            />
+            <TreeNodeBranch nodes={children} selectedTaskId={selectedTaskId} onSelectTask={onSelectTask} />
           ) : (
-            <p className="muted">当前任务尚未委派子任务。</p>
+            <EmptyState
+              icon={<GitFork aria-hidden="true" size={20} />}
+              title="当前任务尚未委派子任务"
+              description="编排工作流在 delegate 步骤产生子任务后，这里会按委派层级展开。"
+            />
           )}
         </div>
 
@@ -193,6 +197,6 @@ export function TaskTreeView({
           )}
         </div>
       </div>
-    </section>
+    </Card>
   );
 }

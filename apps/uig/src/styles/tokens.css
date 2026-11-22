@@ -1,0 +1,153 @@
+/* ==========================================================================
+   Obsidian Cyber-Workshop Design Tokens
+   --------------------------------------------------------------------------
+   深曜石底 + 磨砂毛玻璃 + 青蓝/翡翠发光描边。所有颜色都以 CSS 变量暴露，
+   Tailwind v4 的 `@theme inline` 再把它们映射成工具类（bg-surface / text-accent…）。
+
+   约束（勿改）：`tests/browser.e2e.ts` 直接比对 `.gate-skipped strong` 与
+   `.gate-failed strong` 的 computed color，两者必须逐字节相同；`.gate-skipped`
+   的底色也必须明显区别于「通过」，不得退化成灰色。因此这里把
+   --gate-failed-* 与 --gate-skipped-* 定义成同一组值。
+   ========================================================================== */
+
+:root {
+  color-scheme: dark;
+
+  /* ---- 基底：深曜石 ---- */
+  --obsidian-950: #05080F;
+  --obsidian-900: #070B12;   /* 页面底色 */
+  --obsidian-850: #0A0F19;
+  --obsidian-800: #0E1525;   /* 卡片基色（叠加 80% 透明度做毛玻璃） */
+  --obsidian-750: #111B2E;
+  --obsidian-700: #162136;
+  --obsidian-600: #1E2C46;
+
+  /* ---- 文字 ---- */
+  --ink-50: #F2F7FF;
+  --ink-100: #DCE7F7;
+  --ink-200: #B9C8DE;
+  --ink-300: #8E9FB8;
+  --ink-400: #6C7C95;
+  --ink-500: #4E5C73;
+
+  /* ---- 发光描边：青蓝（主）/ 翡翠（正） ---- */
+  --cyan-300: #5FE6FF;
+  --cyan-400: #34D3F5;
+  --cyan-500: #12B4DB;
+  --cyan-glow: rgba(52, 211, 245, 0.55);
+
+  --emerald-300: #5BF0B4;
+  --emerald-400: #2FDDA0;
+  --emerald-500: #15BC84;
+  --emerald-glow: rgba(47, 221, 160, 0.45);
+
+  /* ---- 语义状态色：背景 / 前景 / 描边（深色底上仍需 4.5:1 以上对比） ---- */
+  --state-ready-bg: rgba(47, 221, 160, 0.12);
+  --state-ready-fg: #6BF3BE;
+  --state-ready-line: rgba(47, 221, 160, 0.40);
+
+  --state-running-bg: rgba(52, 211, 245, 0.12);
+  --state-running-fg: #6FDEFF;
+  --state-running-line: rgba(52, 211, 245, 0.40);
+
+  --state-attention-bg: rgba(255, 196, 92, 0.14);
+  --state-attention-fg: #FFD277;   /* 待决定 / 琥珀角标 */
+  --state-attention-line: rgba(255, 196, 92, 0.42);
+
+  --state-danger-bg: rgba(255, 106, 118, 0.14);
+  --state-danger-fg: #FF8F9B;
+  --state-danger-line: rgba(255, 106, 118, 0.42);
+
+  --state-muted-bg: rgba(142, 159, 184, 0.14);
+  --state-muted-fg: #A6B5CC;
+  --state-muted-line: rgba(142, 159, 184, 0.28);
+
+  /* ---- 门禁配色：失败与跳过必须同色（e2e 逐字节比对） ---- */
+  --gate-failed-border: rgba(255, 106, 118, 0.55);
+  --gate-failed-bg: rgba(255, 106, 118, 0.13);
+  --gate-failed-fg: #FF8F9B;
+  --gate-skipped-border: var(--gate-failed-border);
+  --gate-skipped-bg: var(--gate-failed-bg);
+  --gate-skipped-fg: var(--gate-failed-fg);
+  --gate-passed-border: rgba(47, 221, 160, 0.42);
+  --gate-passed-bg: rgba(47, 221, 160, 0.09);
+  --gate-passed-fg: #6BF3BE;
+  --gate-missing-border: rgba(255, 196, 92, 0.50);
+  --gate-missing-bg: rgba(255, 196, 92, 0.10);
+  --gate-missing-fg: #FFD277;
+
+  /* ---- 旧变量别名 ----
+     `improvements.css` 等既有样式仍按上一版的 `--ink/--muted/--line/--green`
+     取色。直接改名会让那些规则静默失效（CSS 变量缺失时回退到继承值），
+     所以保留同名别名并指向新令牌，只换皮不换骨。 */
+  --ink: var(--ink-100);
+  --muted: var(--ink-400);
+  --line: var(--hairline);
+  --green: var(--emerald-400);
+
+  /* ---- 描边与阴影 ---- */
+  --hairline: rgba(120, 168, 214, 0.16);
+  --hairline-strong: rgba(120, 186, 235, 0.30);
+  --surface-glass: rgba(14, 21, 37, 0.80);
+  --surface-glass-soft: rgba(17, 27, 46, 0.66);
+  --surface-inset: rgba(7, 11, 18, 0.55);
+
+  --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 24px 60px -34px rgba(0, 0, 0, 0.92);
+  --shadow-glow-cyan: 0 0 0 1px rgba(52, 211, 245, 0.35), 0 0 26px -6px var(--cyan-glow);
+  --shadow-glow-emerald: 0 0 0 1px rgba(47, 221, 160, 0.35), 0 0 26px -6px var(--emerald-glow);
+
+  /* ---- 圆角与间距 ---- */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 12px;
+  --radius-lg: 16px;
+  --radius-xl: 22px;
+
+  /* ---- 动效时长（配合 prefers-reduced-motion 归零） ---- */
+  --dur-fast: 120ms;
+  --dur-base: 220ms;
+  --dur-slow: 420ms;
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+
+  /* ---- 字体 ---- */
+  --font-ui: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
+  --font-mono: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+}
+
+/* Tailwind v4：把令牌映射成工具类命名空间。`inline` 让工具类直接引用上面的
+   变量，而不是复制一份字面量——主题切换与覆盖仍然只有一处真相。 */
+@theme inline {
+  --color-obsidian-950: var(--obsidian-950);
+  --color-obsidian-900: var(--obsidian-900);
+  --color-obsidian-850: var(--obsidian-850);
+  --color-obsidian-800: var(--obsidian-800);
+  --color-obsidian-750: var(--obsidian-750);
+  --color-obsidian-700: var(--obsidian-700);
+  --color-obsidian-600: var(--obsidian-600);
+
+  --color-ink-50: var(--ink-50);
+  --color-ink-100: var(--ink-100);
+  --color-ink-200: var(--ink-200);
+  --color-ink-300: var(--ink-300);
+  --color-ink-400: var(--ink-400);
+  --color-ink-500: var(--ink-500);
+
+  --color-cyan-300: var(--cyan-300);
+  --color-cyan-400: var(--cyan-400);
+  --color-cyan-500: var(--cyan-500);
+  --color-emerald-300: var(--emerald-300);
+  --color-emerald-400: var(--emerald-400);
+  --color-emerald-500: var(--emerald-500);
+
+  --color-hairline: var(--hairline);
+  --color-hairline-strong: var(--hairline-strong);
+
+  --radius-xs: var(--radius-xs);
+  --radius-sm: var(--radius-sm);
+  --radius-md: var(--radius-md);
+  --radius-lg: var(--radius-lg);
+  --radius-xl: var(--radius-xl);
+
+  --font-sans: var(--font-ui);
+  --font-mono: var(--font-mono);
+}

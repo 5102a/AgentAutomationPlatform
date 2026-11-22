@@ -1,19 +1,12 @@
 import { useRef, useState } from 'react';
+import { Check, Clock3 } from 'lucide-react';
 import type { ApprovalView, DecisionInboxView } from '@aap/sdk';
 import { approvalKindLabels, taskStatusLabels } from './labels.ts';
-
-const timeFormat = new Intl.DateTimeFormat('zh-CN', {
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  hour12: false,
-});
-
-function formatTime(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : timeFormat.format(date);
-}
+import { stampTime } from './lib/format.ts';
+import { Button } from './components/ui/button.tsx';
+import { Card } from './components/ui/card.tsx';
+import { EmptyState } from './components/ui/empty-state.tsx';
+import { Skeleton } from './components/ui/skeleton.tsx';
 
 export interface DecisionInboxProps {
   inbox: DecisionInboxView | null;
@@ -24,6 +17,17 @@ export interface DecisionInboxProps {
   error?: string;
 }
 
+/**
+ * 「待我决定」聚合收件箱。
+ *
+ * 冻结契约（`tests/browser.e2e.ts`）——改动前逐条核对：
+ * - 容器 `#decision-inbox`，审批卡 `.inbox-card`（按标题文本过滤），
+ *   终验卡 `.inbox-review-card`（按标题文本过滤，可点击）。
+ * - 批准后必须出现文本 `已批准「<标题>」`；退回同理为 `已退回「<标题>」`。
+ * - 卡片内按钮的可及名必须精确是 `批准` / `退回`（整页还有任务详情的「退回」，
+ *   所以这里不能加任何前缀或图标 alt 文本）。
+ * 因此这里只换皮：结构、类名、文案全部保留。
+ */
 export function DecisionInbox({
   inbox,
   onApprove,
@@ -66,7 +70,7 @@ export function DecisionInbox({
   const hasItems = approvals.length > 0 || reviews.length > 0;
 
   return (
-    <section className="panel inbox" id="decision-inbox" aria-labelledby="decision-inbox-title">
+    <Card className="inbox" id="decision-inbox" aria-labelledby="decision-inbox-title">
       <div className="inbox-heading">
         <div className="inbox-title-row">
           <h2 id="decision-inbox-title">待我决定</h2>
@@ -81,14 +85,20 @@ export function DecisionInbox({
             <span className="mini-label">读取中…</span>
           )}
         </div>
-        {inbox && (
+        {inbox ? (
           <span className="mini-label">
-            待审批 {approvals.length} · 待终验 {reviews.length} · 更新于 {formatTime(inbox.generatedAt)}
+            待审批 {approvals.length} · 待终验 {reviews.length} · 更新于 {stampTime(inbox.generatedAt)}
           </span>
+        ) : (
+          <Skeleton className="w-40" height={11} />
         )}
       </div>
 
-      {error && <p role="alert" className="notice inbox-alert">{error}</p>}
+      {error && (
+        <p role="alert" className="notice inbox-alert">
+          {error}
+        </p>
+      )}
       {feedback && (
         <p
           role={feedback.kind === 'err' ? 'alert' : 'status'}
@@ -99,7 +109,12 @@ export function DecisionInbox({
       )}
 
       {inbox && !hasItems && (
-        <p className="muted inbox-empty">当前无待你决定的审批或终验事项</p>
+        <EmptyState
+          className="inbox-empty"
+          icon={<Check aria-hidden="true" size={22} />}
+          title="当前无待你决定的审批或终验事项"
+          description="新的方向决策、预算审批与交付终验出现在这里；批准与退回都会立即写回服务端。"
+        />
       )}
 
       {hasItems && (
@@ -117,7 +132,7 @@ export function DecisionInbox({
                           {approvalKindLabels[approval.kind]} · {approval.kind}
                         </span>
                         <span className="mini-label">
-                          v{approval.taskVersion} · {formatTime(approval.createdAt)}
+                          v{approval.taskVersion} · {stampTime(approval.createdAt)}
                         </span>
                       </div>
                       <strong className="inbox-item-title">{approval.title}</strong>
@@ -132,21 +147,23 @@ export function DecisionInbox({
                           所属任务 {approval.taskId.slice(0, 8)}…
                         </button>
                         <div className="inbox-actions">
-                          <button
+                          <Button
                             type="button"
-                            className="primary"
+                            variant="primary"
+                            size="sm"
                             disabled={isBusy}
                             onClick={() => void handleApproval(approval, 'approved')}
                           >
                             {isBusy && acting?.decision === 'approved' ? '批准中…' : '批准'}
-                          </button>
-                          <button
+                          </Button>
+                          <Button
                             type="button"
+                            size="sm"
                             disabled={isBusy}
                             onClick={() => void handleApproval(approval, 'rejected')}
                           >
                             {isBusy && acting?.decision === 'rejected' ? '退回中…' : '退回'}
-                          </button>
+                          </Button>
                         </div>
                       </div>
                     </li>
@@ -171,7 +188,7 @@ export function DecisionInbox({
                       <div className="inbox-review-main">
                         <strong className="inbox-item-title">{task.title}</strong>
                         <span className="mini-label">
-                          v{task.version} · {task.workflow} · 更新于 {formatTime(task.updatedAt)}
+                          v{task.version} · {task.workflow} · 更新于 {stampTime(task.updatedAt)}
                         </span>
                       </div>
                       <div className="inbox-review-side">
@@ -186,6 +203,43 @@ export function DecisionInbox({
           )}
         </div>
       )}
-    </section>
+    </Card>
   );
 }
+
+/** 收件箱的紧凑摘要，用于总览页顶部的遥测块。 */
+export function InboxDigest({
+  inbox,
+  onOpen,
+}: {
+  inbox: DecisionInboxView | null;
+  onOpen: () => void;
+}) {
+  const approvals = inbox?.pendingApprovals.length ?? 0;
+  const reviews = inbox?.pendingReviews.length ?? 0;
+  return (
+    <div className="stat-row">
+      <div className="stat-tile" data-tone={inbox && inbox.totalPending > 0 ? 'attention' : 'ready'}>
+        <span>待决定</span>
+        <strong>{inbox ? inbox.totalPending : '—'}</strong>
+      </div>
+      <div className="stat-tile" data-tone={approvals > 0 ? 'attention' : undefined}>
+        <span>待审批</span>
+        <strong>{inbox ? approvals : '—'}</strong>
+      </div>
+      <div className="stat-tile" data-tone={reviews > 0 ? 'running' : undefined}>
+        <span>待终验</span>
+        <strong>{inbox ? reviews : '—'}</strong>
+      </div>
+      <div className="stat-tile">
+        <span>收件箱</span>
+        <Button type="button" variant="subtle" size="sm" className="mt-1" onClick={onOpen}>
+          <Clock3 aria-hidden="true" size={13} />
+          打开收件箱
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+/** 收件箱的紧凑摘要，用于总览页顶部的遥测块。 */

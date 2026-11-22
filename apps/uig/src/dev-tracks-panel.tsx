@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent } from 'react';
+import { GitBranch, GitMerge, Layers } from 'lucide-react';
 import {
   ApiError,
   createClient,
@@ -11,18 +12,14 @@ import {
   type IntegrationRegressionView,
   type TrackPreviewView,
 } from '@aap/sdk';
+import { fullStampTime, shortHash } from './lib/format.ts';
+import { Button } from './components/ui/button.tsx';
+import { Card } from './components/ui/card.tsx';
+import { Field } from './components/ui/input.tsx';
+import { EmptyState } from './components/ui/empty-state.tsx';
+import { StatusUnknown, UNKNOWN_STATE_LABEL } from './components/ui/status-unknown.tsx';
 
 const client = createClient();
-
-const timeFormat = new Intl.DateTimeFormat('zh-CN', {
-  month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false,
-});
-
-function formatTime(iso: string | null): string {
-  if (!iso) return '—';
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : timeFormat.format(date);
-}
 
 const trackStatusLabels: Record<DevTrackStatus, string> = {
   developing: '开发中',
@@ -52,9 +49,7 @@ const batchStatusLabels: Record<IntegrationBatchStatus, string> = {
  * full-regression）。这里**故意写死一份**而不是从回执里推：回执缺项时界面必须能
  * 显示「这一项没跑」，如果不预先知道应有六项，缺掉的那项会静默消失，看起来像全绿。
  */
-const GATE_ORDER = [
-  'build', 'check', 'migration-check', 'docs-check', 'harness-check', 'full-regression',
-] as const;
+const GATE_ORDER = ['build', 'check', 'migration-check', 'docs-check', 'harness-check', 'full-regression'] as const;
 
 const gateLabels: Record<string, string> = {
   build: '构建 build',
@@ -75,8 +70,6 @@ const gateStateLabels: Record<GateState, string> = {
   missing: '未运行',
 };
 
-const UNKNOWN_LABEL = '状态未知（读取失败）';
-
 /**
  * 单个只读区块的三态。`data === null` 表示「还没读到或读取失败」，
  * 绝不能当成「空列表」——把未知说成空，运维会以为「没有并行开发版本」，
@@ -95,7 +88,7 @@ function emptyBlock<T>(): BlockState<T> {
 
 function blockLabel<T>(block: BlockState<T>): string {
   if (block.loading) return '读取中…';
-  if (block.failed) return UNKNOWN_LABEL;
+  if (block.failed) return UNKNOWN_STATE_LABEL;
   if (block.data === null) return '尚未读取';
   return '';
 }
@@ -153,7 +146,12 @@ interface CreateForm {
 }
 
 const EMPTY_FORM: CreateForm = {
-  trackKey: '', title: '', requirementRef: '', baseSha: '', branch: '', worktreePath: '',
+  trackKey: '',
+  title: '',
+  requirementRef: '',
+  baseSha: '',
+  branch: '',
+  worktreePath: '',
 };
 
 /**
@@ -174,6 +172,20 @@ const EMPTY_FORM: CreateForm = {
  * 5. **红线常驻**：多版本隔离提示（各轨道独立分支 / 独立动态端口 / 独立 schema，互不干扰
  *    线上稳定版）与「集成只推进至 `ready_for_release`，生产发布激活与秒级回滚保留人工确认」
  *    必须写在操作员眼前，不随数据加载状态消失。
+ *
+ * 冻结契约（`tests/browser.e2e.ts`）——改动前逐条核对：
+ * - 展开按钮可及名 `展开并行开发面板` / `收起并行开发面板`。
+ * - `dev-stable-release` 的 `data-sha` 是完整 SHA，可见文本含前 12 位短码。
+ * - `dev-isolation-notice` 必须含「多版本并发隔离 / 动态回环端口 / schema / 互不干扰 / 线上稳定版」。
+ * - `dev-tracks-state` / `integration-state` 读到后 innerText 必须是 `已读取`。
+ * - `dev-track-row` / `integration-row` 的 `data-*` 与服务端逐行一致。
+ * - `dev-preview-link` 的 `href === http://127.0.0.1:<port>/`。
+ * - `integration-gate` 6 项、顺序固定、`data-state` 由回执推出。
+ * - **`.gate-skipped strong` 与 `.gate-failed strong` 的 computed color 必须相等**，
+ *   `.gate-skipped` 出现次数为 1（seeded 批次里 docs-check 是 skipped）。
+ * - `integration-trigger` 未勾选时禁用；`/dev-tracks` 503 时 `integration-trigger` 与
+ *   `dev-track-create-submit` 均禁用、`dev-preview-toggle` 全部禁用；`/integrations` 503 时
+ *   `integration-trigger` 必须**根本不存在**（count === 0）。
  */
 export function DevTracksPanel() {
   const [open, setOpen] = useState(false);
@@ -196,7 +208,9 @@ export function DevTracksPanel() {
       if (signal?.aborted) return;
       // 作废旧快照：读取失败后旧数据不再是权威状态。
       setTracks({
-        data: null, loading: false, failed: true,
+        data: null,
+        loading: false,
+        failed: true,
         error: failure instanceof Error ? failure.message : '并行开发版本暂时无法读取。',
       });
     }
@@ -211,7 +225,9 @@ export function DevTracksPanel() {
     } catch (failure) {
       if (signal?.aborted) return;
       setIntegrations({
-        data: null, loading: false, failed: true,
+        data: null,
+        loading: false,
+        failed: true,
         error: failure instanceof Error ? failure.message : '集成合流批次暂时无法读取。',
       });
     }
@@ -253,9 +269,9 @@ export function DevTracksPanel() {
   const effectiveSelection = selectedKeys.filter(key => selectableKeys.has(key));
 
   function toggleSelected(trackKey: string) {
-    setSelectedKeys(current => current.includes(trackKey)
-      ? current.filter(key => key !== trackKey)
-      : [...current, trackKey]);
+    setSelectedKeys(current =>
+      current.includes(trackKey) ? current.filter(key => key !== trackKey) : [...current, trackKey],
+    );
   }
 
   async function startOrStopPreview(track: DevTrackView) {
@@ -268,11 +284,15 @@ export function DevTracksPanel() {
       if (running) {
         const receipt = await client.stopDevTrackPreview(track.id);
         const leftovers = receipt.errors.length > 0 ? `；清理未完成：${receipt.errors.join('；')}` : '';
-        setFeedback(`已停止 ${track.trackKey} 的隔离预览${receipt.alreadyStopped ? '（本来就没有运行中的实例）' : ''}${leftovers}`);
+        setFeedback(
+          `已停止 ${track.trackKey} 的隔离预览${receipt.alreadyStopped ? '（本来就没有运行中的实例）' : ''}${leftovers}`,
+        );
       } else {
         const receipt = await client.startDevTrackPreview(track.id);
-        setFeedback(`已启动 ${track.trackKey} 的隔离预览：端口 ${receipt.preview.port ?? '未知'}`
-          + `，schema ${receipt.preview.schema ?? '未知'}（独立回环端口 + 独立 schema，不写线上库）。`);
+        setFeedback(
+          `已启动 ${track.trackKey} 的隔离预览：端口 ${receipt.preview.port ?? '未知'}` +
+            `，schema ${receipt.preview.schema ?? '未知'}（独立回环端口 + 独立 schema，不写线上库）。`,
+        );
       }
       // 回读：预览是外部进程事实，以服务端最新列表为准，不把回执当成最终状态。
       await reload();
@@ -290,15 +310,20 @@ export function DevTracksPanel() {
     setFeedback('');
     setActionError('');
     try {
-      const created = await client.createDevTrack({
-        trackKey: form.trackKey.trim(),
-        title: form.title.trim(),
-        requirementRef: form.requirementRef.trim(),
-        baseSha: form.baseSha.trim(),
-        branch: form.branch.trim(),
-        worktreePath: form.worktreePath.trim(),
-      }, `create-${form.trackKey.trim()}`);
-      setFeedback(`已创建开发版本 ${created.trackKey}（状态 ${trackStatusLabels[created.status]}，基线 ${shortSha(created.baseSha)}）。`);
+      const created = await client.createDevTrack(
+        {
+          trackKey: form.trackKey.trim(),
+          title: form.title.trim(),
+          requirementRef: form.requirementRef.trim(),
+          baseSha: form.baseSha.trim(),
+          branch: form.branch.trim(),
+          worktreePath: form.worktreePath.trim(),
+        },
+        `create-${form.trackKey.trim()}`,
+      );
+      setFeedback(
+        `已创建开发版本 ${created.trackKey}（状态 ${trackStatusLabels[created.status]}，基线 ${shortSha(created.baseSha)}）。`,
+      );
       setForm(EMPTY_FORM);
       await reload();
     } catch (failure) {
@@ -326,9 +351,11 @@ export function DevTracksPanel() {
         setActionError(`集成未受理：${rejects || '准入守卫拒绝'}。未建批次、未触碰 main。`);
         setSelectedKeys([]);
       } else if (response.result !== null) {
-        setFeedback(`集成完成：候选提交 ${shortSha(response.result.integratedSha)}`
-          + `，批次 ${response.result.batchKey} 状态 ready_for_release（${response.result.regressions.length} 项门禁回执）。`
-          + ' 生产发布仍需人工执行 aap-release，绝不自动上线。');
+        setFeedback(
+          `集成完成：候选提交 ${shortSha(response.result.integratedSha)}` +
+            `，批次 ${response.result.batchKey} 状态 ready_for_release（${response.result.regressions.length} 项门禁回执）。` +
+            ' 生产发布仍需人工执行 aap-release，绝不自动上线。',
+        );
         setSelectedKeys([]);
       } else {
         const status = response.batch === null ? '未知' : batchStatusLabels[response.batch.status];
@@ -342,28 +369,36 @@ export function DevTracksPanel() {
     }
   }
 
-  const formReady = TRACK_KEY_PATTERN.test(form.trackKey.trim())
-    && form.title.trim() !== '' && form.requirementRef.trim() !== ''
-    && SHA40_PATTERN.test(form.baseSha.trim())
-    && form.branch.trim() !== '' && form.worktreePath.trim() !== '';
+  const formReady =
+    TRACK_KEY_PATTERN.test(form.trackKey.trim()) &&
+    form.title.trim() !== '' &&
+    form.requirementRef.trim() !== '' &&
+    SHA40_PATTERN.test(form.baseSha.trim()) &&
+    form.branch.trim() !== '' &&
+    form.worktreePath.trim() !== '';
 
   return (
-    <section className="panel dev-tracks" aria-labelledby="dev-tracks-title" data-testid="dev-tracks-panel">
+    <Card className="dev-tracks" aria-labelledby="dev-tracks-title" data-testid="dev-tracks-panel">
       <div className="work-heading">
         <div>
           <h2 id="dev-tracks-title">并行开发与集成合流</h2>
           <div className="mini-label">开发版本 / 隔离预览 / 上线前全量回归门禁</div>
         </div>
         <div className="auto-policy-actions">
-          <button type="button" onClick={() => setOpen(current => !current)} aria-expanded={open}>
+          <Button type="button" size="sm" onClick={() => setOpen(current => !current)} aria-expanded={open}>
+            <GitBranch aria-hidden="true" size={13} />
             {open ? '收起并行开发面板' : '展开并行开发面板'}
-          </button>
+          </Button>
           {open && (
-            <button type="button" data-testid="dev-tracks-reload"
+            <Button
+              type="button"
+              size="sm"
+              data-testid="dev-tracks-reload"
               disabled={busy !== null || tracks.loading || integrations.loading}
-              onClick={() => void reload()}>
+              onClick={() => void reload()}
+            >
               {tracks.loading || integrations.loading ? '读取中…' : '重新读取'}
-            </button>
+            </Button>
           )}
         </div>
       </div>
@@ -376,19 +411,29 @@ export function DevTracksPanel() {
 
       {open && (
         <>
-          {feedback && <p role="status" className="inbox-feedback ok" data-testid="dev-feedback">{feedback}</p>}
-          {actionError && <p role="alert" className="notice auto-policy-alert" data-testid="dev-action-error">{actionError}</p>}
+          {feedback && (
+            <p role="status" className="inbox-feedback ok" data-testid="dev-feedback">
+              {feedback}
+            </p>
+          )}
+          {actionError && (
+            <p role="alert" className="notice auto-policy-alert" data-testid="dev-action-error">
+              {actionError}
+            </p>
+          )}
 
           {/* 线上稳定版 + 多版本隔离提示：这两条是面板的立论前提，不随数据状态消失。 */}
           <div className="runtime-block dev-identity">
             <div className="dev-stable" data-testid="dev-stable-release" data-sha={stableReleaseSha ?? ''}>
               <span className="mini-label">当前线上稳定版（stableReleaseSha）</span>
               {!stableKnown ? (
-                <strong data-testid="dev-stable-unknown">状态未知（读取失败）</strong>
+                <strong data-testid="dev-stable-unknown">{UNKNOWN_STATE_LABEL}</strong>
               ) : stableReleaseSha === null ? (
                 <strong data-testid="dev-stable-absent">未设置活动发行（AAP_RELEASE_SHA 为空）</strong>
               ) : (
-                <strong><code title={stableReleaseSha}>{shortSha(stableReleaseSha)}</code></strong>
+                <strong>
+                  <code title={stableReleaseSha}>{shortSha(stableReleaseSha)}</code>
+                </strong>
               )}
             </div>
             <p className="runtime-redline" role="note" data-testid="dev-isolation-notice">
@@ -401,27 +446,51 @@ export function DevTracksPanel() {
           {/* ---- 区块 A：并行开发版本 ---- */}
           <section className="runtime-block" aria-labelledby="dev-track-list-title">
             <div className="runtime-block-head">
-              <h3 id="dev-track-list-title">并行开发版本</h3>
-              <span className={trackData === null ? 'freeze-badge unknown' : 'freeze-badge'}
-                data-testid="dev-tracks-state">
+              <h3 id="dev-track-list-title">
+                <Layers aria-hidden="true" size={12} className="mr-1.5 inline" />
+                并行开发版本
+              </h3>
+              <span className={trackData === null ? 'freeze-badge unknown' : 'freeze-badge'} data-testid="dev-tracks-state">
                 {trackLabel || '已读取'}
               </span>
             </div>
             {trackLabel !== '' && (
               <p className="runtime-note" data-testid="dev-tracks-unknown">
-                {trackLabel}{tracks.error ? `：${tracks.error}` : ''}
+                {trackLabel}
+                {tracks.error ? `：${tracks.error}` : ''}
               </p>
             )}
             {trackData && (
               <>
                 <dl className="runtime-summary" data-testid="dev-tracks-summary">
-                  <div><dt>总计</dt><dd data-metric="total">{trackData.summary.total}</dd></div>
-                  <div><dt>开发中</dt><dd data-metric="developing">{trackData.summary.byStatus.developing}</dd></div>
-                  <div><dt>验证中</dt><dd data-metric="verifying">{trackData.summary.byStatus.verifying}</dd></div>
-                  <div><dt>已验证</dt><dd data-metric="verified">{trackData.summary.byStatus.verified}</dd></div>
-                  <div><dt>需返工</dt><dd data-metric="rework">{trackData.summary.byStatus.rework_required}</dd></div>
-                  <div><dt>已集成</dt><dd data-metric="integrated">{trackData.summary.byStatus.integrated}</dd></div>
-                  <div><dt>已放弃</dt><dd data-metric="abandoned">{trackData.summary.byStatus.abandoned}</dd></div>
+                  <div>
+                    <dt>总计</dt>
+                    <dd data-metric="total">{trackData.summary.total}</dd>
+                  </div>
+                  <div>
+                    <dt>开发中</dt>
+                    <dd data-metric="developing">{trackData.summary.byStatus.developing}</dd>
+                  </div>
+                  <div>
+                    <dt>验证中</dt>
+                    <dd data-metric="verifying">{trackData.summary.byStatus.verifying}</dd>
+                  </div>
+                  <div>
+                    <dt>已验证</dt>
+                    <dd data-metric="verified">{trackData.summary.byStatus.verified}</dd>
+                  </div>
+                  <div>
+                    <dt>需返工</dt>
+                    <dd data-metric="rework">{trackData.summary.byStatus.rework_required}</dd>
+                  </div>
+                  <div>
+                    <dt>已集成</dt>
+                    <dd data-metric="integrated">{trackData.summary.byStatus.integrated}</dd>
+                  </div>
+                  <div>
+                    <dt>已放弃</dt>
+                    <dd data-metric="abandoned">{trackData.summary.byStatus.abandoned}</dd>
+                  </div>
                 </dl>
                 {trackData.tracks.length > 0 ? (
                   <div className="auto-policy-table-wrap">
@@ -449,58 +518,101 @@ export function DevTracksPanel() {
                               ? `未通过（${track.verification.checks.filter(check => !check.passed).length} 项失败）`
                               : '未提交验证';
                           return (
-                            <tr key={track.id} data-testid="dev-track-row"
-                              data-track-id={track.id} data-track-key={track.trackKey}
-                              data-status={track.status} data-head-sha={track.headSha ?? ''}
+                            <tr
+                              key={track.id}
+                              data-testid="dev-track-row"
+                              data-track-id={track.id}
+                              data-track-key={track.trackKey}
+                              data-status={track.status}
+                              data-head-sha={track.headSha ?? ''}
                               data-review-ready={String(track.review.readyToMerge)}
                               data-review-p0={String(track.review.p0Count)}
-                              data-preview-status={preview?.status ?? 'none'}>
+                              data-preview-status={preview?.status ?? 'none'}
+                            >
                               <td>
                                 <code>{track.trackKey}</code>
                                 <div className="muted">{track.title}</div>
                               </td>
                               <td data-value={track.status}>{trackStatusLabels[track.status]}</td>
-                              <td><code className="dev-branch" title={track.branch}>{track.branch}</code></td>
                               <td>
-                                <code className="dev-sha" title={track.headSha ?? ''}>{shortSha(track.headSha)}</code>
+                                <code className="dev-branch" title={track.branch}>
+                                  {track.branch}
+                                </code>
+                              </td>
+                              <td>
+                                <code className="dev-sha" title={track.headSha ?? ''}>
+                                  {shortSha(track.headSha)}
+                                </code>
                                 <div className="muted">基线 {shortSha(track.baseSha)}</div>
                               </td>
-                              <td data-review-ready={String(track.review.readyToMerge)} data-review-p0={String(track.review.p0Count)}>
+                              <td
+                                data-review-ready={String(track.review.readyToMerge)}
+                                data-review-p0={String(track.review.p0Count)}
+                              >
                                 {track.review.readyToMerge ? '可合入' : '未就绪'}
-                                <div className="muted">P0 {track.review.p0Count} · P1 {track.review.p1Count}</div>
+                                <div className="muted">
+                                  P0 {track.review.p0Count} · P1 {track.review.p1Count}
+                                </div>
                               </td>
-                              <td data-verification={track.verification.passed ? 'passed' : track.verification.checks.length > 0 ? 'failed' : 'pending'}>
+                              <td
+                                data-verification={
+                                  track.verification.passed
+                                    ? 'passed'
+                                    : track.verification.checks.length > 0
+                                      ? 'failed'
+                                      : 'pending'
+                                }
+                              >
                                 {verificationLabel}
-                                <div className="muted">{formatTime(track.verification.completedAt)}</div>
+                                <div className="muted">{fullStampTime(track.verification.completedAt)}</div>
                               </td>
                               <td data-preview-status={preview?.status ?? 'none'}>
-                                {preview === null || preview === undefined
-                                  ? '未启动'
-                                  : preview.status === 'running'
-                                    ? (previewUrl === null
-                                      ? '运行中（端口未知）'
-                                      : <>运行中{' '}
-                                        <a data-testid="dev-preview-link" data-port={String(preview.port)}
-                                          href={previewUrl} target="_blank" rel="noreferrer">
-                                          127.0.0.1:{preview.port}
-                                        </a>
-                                      </>)
-                                    : preview.status === 'starting'
-                                      ? '启动中…'
-                                      : preview.status === 'failed'
-                                        ? `失败${preview.error ? `：${preview.error}` : ''}`
-                                        : '已停止'}
-                                {preview?.schema && <div className="muted"><code>{preview.schema}</code></div>}
+                                {preview === null || preview === undefined ? (
+                                  '未启动'
+                                ) : preview.status === 'running' ? (
+                                  previewUrl === null ? (
+                                    '运行中（端口未知）'
+                                  ) : (
+                                    <>
+                                      运行中{' '}
+                                      <a
+                                        data-testid="dev-preview-link"
+                                        data-port={String(preview.port)}
+                                        href={previewUrl}
+                                        target="_blank"
+                                        rel="noreferrer"
+                                      >
+                                        127.0.0.1:{preview.port}
+                                      </a>
+                                    </>
+                                  )
+                                ) : preview.status === 'starting' ? (
+                                  '启动中…'
+                                ) : preview.status === 'failed' ? (
+                                  `失败${preview.error ? `：${preview.error}` : ''}`
+                                ) : (
+                                  '已停止'
+                                )}
+                                {preview?.schema && (
+                                  <div className="muted">
+                                    <code>{preview.schema}</code>
+                                  </div>
+                                )}
                               </td>
                               <td>
-                                <button type="button" className="runtime-action" data-testid="dev-preview-toggle"
-                                  data-track-key={track.trackKey} data-action={previewRunning ? 'stop' : 'start'}
+                                <Button
+                                  type="button"
+                                  size="sm"
+                                  variant="subtle"
+                                  className="runtime-action"
+                                  data-testid="dev-preview-toggle"
+                                  data-track-key={track.trackKey}
+                                  data-action={previewRunning ? 'stop' : 'start'}
                                   disabled={!canWrite || busy === `preview:${track.id}`}
-                                  onClick={() => void startOrStopPreview(track)}>
-                                  {busy === `preview:${track.id}`
-                                    ? '进行中…'
-                                    : previewRunning ? '停止预览' : '启动预览'}
-                                </button>
+                                  onClick={() => void startOrStopPreview(track)}
+                                >
+                                  {busy === `preview:${track.id}` ? '进行中…' : previewRunning ? '停止预览' : '启动预览'}
+                                </Button>
                               </td>
                             </tr>
                           );
@@ -509,9 +621,12 @@ export function DevTracksPanel() {
                     </table>
                   </div>
                 ) : (
-                  <p className="muted" data-testid="dev-tracks-empty">
-                    当前没有任何开发版本（这是服务端确认的空列表，不是读取失败）。
-                  </p>
+                  <EmptyState
+                    icon={<GitBranch aria-hidden="true" size={20} />}
+                    title="当前没有任何开发版本"
+                    description="这是服务端确认的空列表，不是读取失败。"
+                    className="mt-1"
+                  />
                 )}
               </>
             )}
@@ -521,41 +636,64 @@ export function DevTracksPanel() {
             <div className="dev-create">
               <h4 className="runtime-subhead">创建开发版本（受控写入口）</h4>
               <form onSubmit={createTrack} data-testid="dev-track-create">
-                <label>轨道标识 trackKey
-                  <input value={form.trackKey} maxLength={64}
+                <Field label="轨道标识 trackKey">
+                  <input
+                    value={form.trackKey}
+                    maxLength={64}
                     onChange={event => setForm(current => ({ ...current, trackKey: event.target.value }))}
-                    placeholder="feat-m5-panel" />
-                </label>
-                <label>标题
-                  <input value={form.title} maxLength={200}
+                    placeholder="feat-m5-panel"
+                  />
+                </Field>
+                <Field label="标题">
+                  <input
+                    value={form.title}
+                    maxLength={200}
                     onChange={event => setForm(current => ({ ...current, title: event.target.value }))}
-                    placeholder="M5 面板演示轨道" />
-                </label>
-                <label>需求来源 requirementRef
-                  <input value={form.requirementRef} maxLength={200}
+                    placeholder="M5 面板演示轨道"
+                  />
+                </Field>
+                <Field label="需求来源 requirementRef">
+                  <input
+                    value={form.requirementRef}
+                    maxLength={200}
                     onChange={event => setForm(current => ({ ...current, requirementRef: event.target.value }))}
-                    placeholder="REQ-001 或派单任务 ID" />
-                </label>
-                <label>开发基线 baseSha（40 位）
-                  <input value={form.baseSha} maxLength={40}
+                    placeholder="REQ-001 或派单任务 ID"
+                  />
+                </Field>
+                <Field label="开发基线 baseSha（40 位）">
+                  <input
+                    value={form.baseSha}
+                    maxLength={40}
                     onChange={event => setForm(current => ({ ...current, baseSha: event.target.value }))}
-                    placeholder="40 位小写十六进制提交 SHA（不接受 HEAD）" />
-                </label>
-                <label>分支 branch
-                  <input value={form.branch} maxLength={200}
+                    placeholder="40 位小写十六进制提交 SHA（不接受 HEAD）"
+                  />
+                </Field>
+                <Field label="分支 branch">
+                  <input
+                    value={form.branch}
+                    maxLength={200}
                     onChange={event => setForm(current => ({ ...current, branch: event.target.value }))}
-                    placeholder="feat/m5-panel" />
-                </label>
-                <label>工作树路径 worktreePath
-                  <input value={form.worktreePath} maxLength={1000}
+                    placeholder="feat/m5-panel"
+                  />
+                </Field>
+                <Field label="工作树路径 worktreePath">
+                  <input
+                    value={form.worktreePath}
+                    maxLength={1000}
                     onChange={event => setForm(current => ({ ...current, worktreePath: event.target.value }))}
-                    placeholder=".local/dev-track/feat-m5-panel" />
-                </label>
+                    placeholder=".local/dev-track/feat-m5-panel"
+                  />
+                </Field>
                 <div className="runtime-actions">
-                  <button type="submit" data-testid="dev-track-create-submit"
-                    disabled={!canWrite || !formReady || busy === 'create'}>
+                  <Button
+                    type="submit"
+                    size="sm"
+                    variant="primary"
+                    data-testid="dev-track-create-submit"
+                    disabled={!canWrite || !formReady || busy === 'create'}
+                  >
                     {busy === 'create' ? '创建中…' : '创建开发版本'}
-                  </button>
+                  </Button>
                   <span className="muted">
                     基线写死为 40 位 SHA；同一幂等键重复提交返回已有轨道。
                     {!canWrite && ' 两块状态未确认时禁止创建。'}
@@ -563,20 +701,31 @@ export function DevTracksPanel() {
                 </div>
               </form>
             </div>
+            {!trackData && trackLabel !== '' && (
+              <StatusUnknown
+                note="读取失败必须清空旧快照，不把过期轨道继续当权威状态展示；全部写按钮一并禁用。错误原文见上方提示条。"
+              />
+            )}
           </section>
 
           {/* ---- 区块 B：集成合流与上线前全量回归门禁 ---- */}
           <section className="runtime-block" aria-labelledby="integration-list-title">
             <div className="runtime-block-head">
-              <h3 id="integration-list-title">集成合流与上线前全量回归门禁</h3>
-              <span className={integrationData === null ? 'freeze-badge unknown' : 'freeze-badge'}
-                data-testid="integration-state">
+              <h3 id="integration-list-title">
+                <GitMerge aria-hidden="true" size={12} className="mr-1.5 inline" />
+                集成合流与上线前全量回归门禁
+              </h3>
+              <span
+                className={integrationData === null ? 'freeze-badge unknown' : 'freeze-badge'}
+                data-testid="integration-state"
+              >
                 {integrationLabel || '已读取'}
               </span>
             </div>
             {integrationLabel !== '' && (
               <p className="runtime-note" data-testid="integration-unknown">
-                {integrationLabel}{integrations.error ? `：${integrations.error}` : ''}
+                {integrationLabel}
+                {integrations.error ? `：${integrations.error}` : ''}
               </p>
             )}
             <p className="runtime-redline" role="note" data-testid="integration-redline">
@@ -588,10 +737,22 @@ export function DevTracksPanel() {
             {integrationData && (
               <>
                 <dl className="runtime-summary" data-testid="integration-summary">
-                  <div><dt>总计</dt><dd data-metric="total">{integrationData.summary.total}</dd></div>
-                  <div><dt>待人工发版</dt><dd data-metric="ready">{integrationData.summary.readyForRelease}</dd></div>
-                  <div><dt>失败</dt><dd data-metric="failed">{integrationData.summary.byStatus.failed}</dd></div>
-                  <div><dt>已上线</dt><dd data-metric="released">{integrationData.summary.byStatus.released}</dd></div>
+                  <div>
+                    <dt>总计</dt>
+                    <dd data-metric="total">{integrationData.summary.total}</dd>
+                  </div>
+                  <div>
+                    <dt>待人工发版</dt>
+                    <dd data-metric="ready">{integrationData.summary.readyForRelease}</dd>
+                  </div>
+                  <div>
+                    <dt>失败</dt>
+                    <dd data-metric="failed">{integrationData.summary.byStatus.failed}</dd>
+                  </div>
+                  <div>
+                    <dt>已上线</dt>
+                    <dd data-metric="released">{integrationData.summary.byStatus.released}</dd>
+                  </div>
                 </dl>
                 {integrationData.batches.length > 0 ? (
                   <ul className="dev-batches" data-testid="integration-list">
@@ -602,37 +763,68 @@ export function DevTracksPanel() {
                       const skipped = states.filter(state => state === 'skipped').length;
                       const missing = states.filter(state => state === 'missing').length;
                       return (
-                        <li key={batch.id} className="dev-batch" data-testid="integration-row"
-                          data-batch-key={batch.batchKey} data-status={batch.status}
+                        <li
+                          key={batch.id}
+                          className="dev-batch"
+                          data-testid="integration-row"
+                          data-batch-key={batch.batchKey}
+                          data-status={batch.status}
                           data-attempt={String(batch.attempt)}
-                          data-candidate-sha={batch.candidateSha ?? ''}>
+                          data-candidate-sha={batch.candidateSha ?? ''}
+                        >
                           <div className="dev-batch-head">
                             <code>{batch.batchKey}</code>
                             <span className="dev-batch-status" data-value={batch.status}>
                               {batchStatusLabels[batch.status]}
                             </span>
-                            <span className="muted">再整合轮次 {batch.attempt - 1} / {batch.reintegration.length} 条记录</span>
+                            <span className="muted">
+                              再整合轮次 {batch.attempt - 1} / {batch.reintegration.length} 条记录
+                            </span>
                           </div>
                           <dl className="dev-batch-meta">
-                            <div><dt>参与轨道（合流顺序）</dt><dd>{batch.trackKeys.join(' → ') || '—'}</dd></div>
-                            <div><dt>候选提交 candidateSha</dt>
-                              <dd><code title={batch.candidateSha ?? ''}>{shortSha(batch.candidateSha)}</code></dd></div>
-                            <div><dt>就绪时间</dt><dd>{formatTime(batch.readyAt)}</dd></div>
-                            <div><dt>更新</dt><dd>{formatTime(batch.updatedAt)}</dd></div>
+                            <div>
+                              <dt>参与轨道（合流顺序）</dt>
+                              <dd>{batch.trackKeys.join(' → ') || '—'}</dd>
+                            </div>
+                            <div>
+                              <dt>候选提交 candidateSha</dt>
+                              <dd>
+                                <code title={batch.candidateSha ?? ''}>{shortSha(batch.candidateSha)}</code>
+                              </dd>
+                            </div>
+                            <div>
+                              <dt>就绪时间</dt>
+                              <dd>{fullStampTime(batch.readyAt)}</dd>
+                            </div>
+                            <div>
+                              <dt>更新</dt>
+                              <dd>{fullStampTime(batch.updatedAt)}</dd>
+                            </div>
                           </dl>
-                          <div className="dev-gates" data-testid="integration-regressions"
-                            data-passed={String(passed)} data-failed={String(failed)}
-                            data-skipped={String(skipped)} data-missing={String(missing)}>
+                          <div
+                            className="dev-gates"
+                            data-testid="integration-regressions"
+                            data-passed={String(passed)}
+                            data-failed={String(failed)}
+                            data-skipped={String(skipped)}
+                            data-missing={String(missing)}
+                          >
                             <span className="mini-label">
-                              上线前回归门禁：通过 {passed} · 失败 {failed} · 跳过 {skipped} · 未运行 {missing}（共 {GATE_ORDER.length} 项）
+                              上线前回归门禁：通过 {passed} · 失败 {failed} · 跳过 {skipped} · 未运行 {missing}（共{' '}
+                              {GATE_ORDER.length} 项）
                             </span>
                             <ul className="dev-gate-list">
                               {GATE_ORDER.map(gate => {
                                 const state = gateStateOf(batch, gate);
                                 const item = batch.regressions.find(entry => entry.name === gate);
                                 return (
-                                  <li key={gate} data-testid="integration-gate" data-gate={gate} data-state={state}
-                                    className={`gate-chip gate-${state}`}>
+                                  <li
+                                    key={gate}
+                                    data-testid="integration-gate"
+                                    data-gate={gate}
+                                    data-state={state}
+                                    className={`gate-chip gate-${state}`}
+                                  >
                                     <span>{gateLabels[gate] ?? gate}</span>
                                     <strong>{gateStateLabels[state]}</strong>
                                     {item && (
@@ -646,16 +838,21 @@ export function DevTracksPanel() {
                             </ul>
                           </div>
                           {batch.lastError && (
-                            <p className="dev-batch-error" data-testid="integration-last-error">{batch.lastError}</p>
+                            <p className="dev-batch-error" data-testid="integration-last-error">
+                              {batch.lastError}
+                            </p>
                           )}
                         </li>
                       );
                     })}
                   </ul>
                 ) : (
-                  <p className="muted" data-testid="integration-empty">
-                    当前没有任何集成批次（这是服务端确认的空列表，不是读取失败）。
-                  </p>
+                  <EmptyState
+                    icon={<GitMerge aria-hidden="true" size={20} />}
+                    title="当前没有任何集成批次"
+                    description="这是服务端确认的空列表，不是读取失败。"
+                    className="mt-1"
+                  />
                 )}
 
                 {/* 发起集成：勾选集合来自「已就绪」清单；无可选轨道时按钮禁用而不是隐藏。 */}
@@ -668,12 +865,17 @@ export function DevTracksPanel() {
                       {selectableTracks.map(track => (
                         <li key={track.id}>
                           <label className="dev-select">
-                            <input type="checkbox" data-testid="integration-track-select"
+                            <input
+                              type="checkbox"
+                              data-testid="integration-track-select"
                               data-track-key={track.trackKey}
                               checked={effectiveSelection.includes(track.trackKey)}
                               disabled={!canWrite}
-                              onChange={() => toggleSelected(track.trackKey)} />
-                            <span><code>{track.trackKey}</code> · {shortSha(track.headSha)}</span>
+                              onChange={() => toggleSelected(track.trackKey)}
+                            />
+                            <span>
+                              <code>{track.trackKey}</code> · {shortSha(track.headSha)}
+                            </span>
                           </label>
                         </li>
                       ))}
@@ -684,11 +886,16 @@ export function DevTracksPanel() {
                     </p>
                   )}
                   <div className="runtime-actions">
-                    <button type="button" className="primary" data-testid="integration-trigger"
+                    <Button
+                      type="button"
+                      variant="primary"
+                      size="sm"
+                      data-testid="integration-trigger"
                       disabled={!canWrite || effectiveSelection.length === 0 || busy === 'integration'}
-                      onClick={() => void triggerIntegration()}>
+                      onClick={() => void triggerIntegration()}
+                    >
                       {busy === 'integration' ? '合流中…' : '发起集成合流'}
-                    </button>
+                    </Button>
                     <span className="muted">
                       合流顺序即勾选顺序；冲突或门禁失败绝不污染 main，最多受控再整合 2 轮并强制再评审。
                       集成只产出 ready_for_release，上线仍需人工执行 aap-release。
@@ -697,9 +904,15 @@ export function DevTracksPanel() {
                 </div>
               </>
             )}
+            {/* 批次投影读不到时，界面上根本不存在任何可点到的写入口——这比渲染后禁用更严格。 */}
+            {!integrationData && integrationLabel !== '' && (
+              <StatusUnknown
+                note="集成状态未知时界面上不渲染「发起集成」入口，也不提供任何可点到的写路径。错误原文见上方提示条。"
+              />
+            )}
           </section>
         </>
       )}
-    </section>
+    </Card>
   );
 }

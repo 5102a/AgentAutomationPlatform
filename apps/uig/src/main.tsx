@@ -1,5 +1,15 @@
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
 import { createRoot } from 'react-dom/client';
+import { QueryClientProvider } from '@tanstack/react-query';
+import {
+  ArrowUpRight,
+  Download,
+  Factory,
+  Inbox as InboxIcon,
+  Network,
+  Radio,
+  Send,
+} from 'lucide-react';
 import {
   createClient,
   type CreateTask,
@@ -22,27 +32,67 @@ import { AutoPolicyPanel } from './auto-policy-panel.tsx';
 import { PlatformRuntimePanel } from './platform-runtime-panel.tsx';
 import { DevTracksPanel } from './dev-tracks-panel.tsx';
 import { taskStatusLabels } from './labels.ts';
-import './style.css';
+import { numeric } from './lib/format.ts';
+import { DEFAULT_VIEW, parseRoute, routeUrl, VIEW_TITLES, type Route } from './lib/routes.ts';
+import { queryClient } from './lib/query.ts';
+import { useAppStore, type ViewId } from './lib/store.ts';
+import { SideRail } from './components/shell/side-rail.tsx';
+import { TopBar } from './components/shell/top-bar.tsx';
+import { CommandPalette } from './components/shell/command-palette.tsx';
+import { Toaster, toast } from './components/shell/toaster.tsx';
+import { Button } from './components/ui/button.tsx';
+import { Field } from './components/ui/input.tsx';
+import { StatusPill } from './components/ui/status-pill.tsx';
+import { TooltipProvider } from './components/ui/tooltip.tsx';
+import { InboxDigest } from './decision-inbox.tsx';
+import { WorkersView } from './views/workers-view.tsx';
+import { PluginsView } from './views/plugins-view.tsx';
+import { DevTracksView } from './views/dev-tracks-view.tsx';
+import { InboxView } from './views/inbox-view.tsx';
+import { RsiView } from './views/rsi-view.tsx';
+import { SoonView } from './views/soon-view.tsx';
+import './styles/app.css';
+import './improvements.css';
+// sonner 自带样式表在构建期静态打进主 CSS；它的运行时注入会被 CSP 拒绝（见 vite.config.ts）。
+import 'sonner/dist/styles.css';
 
 const client = createClient();
+
 const stepNames: Record<string, string> = {
-  select: '选段依据', cut: '本地剪辑', verify: '独立技术验收',
-  parse: '解析输入', summarize: '生成汇总',
-  decompose: '拆解编排计划', delegate: '委派子任务',
-  prepare: '准备模型输入', execute: '受控模型执行',
+  select: '选段依据',
+  cut: '本地剪辑',
+  verify: '独立技术验收',
+  parse: '解析输入',
+  summarize: '生成汇总',
+  decompose: '拆解编排计划',
+  delegate: '委派子任务',
+  prepare: '准备模型输入',
+  execute: '受控模型执行',
 };
 const stepStates: Record<TaskStep['status'], string> = {
-  queued: '等待', running: '执行中', done: '完成', failed: '失败', superseded: '已改派',
+  queued: '等待',
+  running: '执行中',
+  done: '完成',
+  failed: '失败',
+  superseded: '已改派',
 };
 const eventNames: Record<string, string> = {
-  'task.submitted': '已接单', 'step.claimed': '领取步骤', 'step.reclaimed': '接手过期租约',
-  'step.completed': '步骤完成', 'step.failed': '步骤失败', 'step.late_receipt': '旧回执已留档',
-  'task.replanned': '计划更新', 'task.bound': '已绑定上游依赖', 'task.delegated': '已委派子任务',
-  'task.review': '等待人工验收', 'task.decided': '已记录验收决定',
+  'task.submitted': '已接单',
+  'step.claimed': '领取步骤',
+  'step.reclaimed': '接手过期租约',
+  'step.completed': '步骤完成',
+  'step.failed': '步骤失败',
+  'step.late_receipt': '旧回执已留档',
+  'task.replanned': '计划更新',
+  'task.bound': '已绑定上游依赖',
+  'task.delegated': '已委派子任务',
+  'task.review': '等待人工验收',
+  'task.decided': '已记录验收决定',
   'task.invalid_receipt': '验收回执无效',
 };
+
+// 事件时间用本地时区显示；格式只在这里定义一次。
 const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-const numeric = (number: unknown) => typeof number === 'number' ? number.toFixed(3).replace(/\.?0+$/, '') : '—';
 
 function extractProjectId(detail: TaskDetail | null): string | null {
   if (!detail) return null;
@@ -57,15 +107,29 @@ function extractProjectId(detail: TaskDetail | null): string | null {
 }
 
 function Status({ status }: { status: TaskStatus }) {
-  return <span className={`status ${status}`}>{taskStatusLabels[status]}</span>;
+  return <StatusPill status={status} />;
 }
 
-function App() {
+/* ==========================================================================
+   工作台（总览 / 任务列表共用的主视图）
+   ========================================================================== */
+
+interface WorkbenchProps {
+  /** 为真时渲染决策收件箱与派单栏（总览）；为假时只保留任务列表与详情（任务视图）。 */
+  full: boolean;
+  onSelectTask: (taskId: string) => void;
+  onNavigate: (view: ViewId) => void;
+  /** 由壳层提供，保证收件箱角标与顶栏一致。 */
+  onInbox: (inbox: DecisionInboxView | null) => void;
+  dispatchFocusToken: number;
+}
+
+function Workbench({ full, onSelectTask, onNavigate, onInbox, dispatchFocusToken }: WorkbenchProps) {
   const [board, setBoard] = useState<Workbench | null>(null);
   const [status, setStatus] = useState<Observability | null>(null);
   const [inbox, setInbox] = useState<DecisionInboxView | null>(null);
   const [inboxError, setInboxError] = useState('');
-  const [selected, select] = useState(() => new URLSearchParams(location.search).get('task'));
+  const [selected, setSelected] = useState<string | null>(() => parseRoute(location.search).taskId);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [tree, setTree] = useState<TaskTreeData | null>(null);
   const [treeLoading, setTreeLoading] = useState(false);
@@ -79,9 +143,15 @@ function App() {
   const [connected, setConnected] = useState(false);
   const [notice, setNotice] = useState('');
   const pendingRequest = useRef<{ key: string; payload: string } | null>(null);
+  const titleRef = useRef<HTMLInputElement | null>(null);
   const defaultTitle = board ? `《${board.source.title}》短版试剪` : '';
 
-  async function refreshBoard(signal?: AbortSignal) {
+  // 连接状态要能被壳层读到（顶栏指示）。用自定义事件而不是再起一轮请求。
+  useEffect(() => {
+    window.dispatchEvent(new CustomEvent('aap:connection', { detail: connected }));
+  }, [connected]);
+
+  const refreshBoard = useCallback(async (signal?: AbortSignal) => {
     try {
       const next = await client.getWorkbench(signal);
       setBoard(next);
@@ -89,25 +159,29 @@ function App() {
     } catch {
       if (!signal?.aborted) setConnected(false);
     }
-  }
+  }, []);
 
-  async function refreshInbox(signal?: AbortSignal) {
-    try {
-      const next = await client.getDecisionInbox(signal);
-      setInbox(next);
-      setInboxError('');
-    } catch {
-      if (!signal?.aborted) setInboxError('待决收件箱暂时无法读取。');
-    }
-  }
+  const refreshInbox = useCallback(
+    async (signal?: AbortSignal) => {
+      try {
+        const next = await client.getDecisionInbox(signal);
+        setInbox(next);
+        setInboxError('');
+        onInbox(next);
+      } catch {
+        if (!signal?.aborted) setInboxError('待决收件箱暂时无法读取。');
+      }
+    },
+    [onInbox],
+  );
 
-  async function refreshStatus(signal?: AbortSignal) {
+  const refreshStatus = useCallback(async (signal?: AbortSignal) => {
     try {
       setStatus(await client.getObservability(signal));
     } catch {
       // The main board keeps its own connection indicator; this stays a quiet read.
     }
-  }
+  }, []);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -150,7 +224,9 @@ function App() {
       if (!document.hidden) void refreshStatus(controller.signal);
     }, 7000);
     // 回到前台立即同步一次，用户切回来时看到的是最新状态而不是上一轮快照。
-    const onVisible = () => { if (!document.hidden) syncNow(); };
+    const onVisible = () => {
+      if (!document.hidden) syncNow();
+    };
     window.addEventListener('focus', onVisible);
     document.addEventListener('visibilitychange', onVisible);
 
@@ -164,11 +240,20 @@ function App() {
       clearInterval(statusTimer);
       controller.abort();
     };
-  }, []);
+  }, [refreshBoard, refreshInbox, refreshStatus]);
 
   useEffect(() => {
-    if (!selected && board?.tasks[0]) select(board.tasks[0].id);
+    if (!selected && board?.tasks[0]) setSelected(board.tasks[0].id);
   }, [board, selected]);
+
+  // 「快速派单」：滚到派单表单并把焦点放到任务名称上。
+  useEffect(() => {
+    if (dispatchFocusToken === 0) return;
+    const input = titleRef.current;
+    if (!input) return;
+    input.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    input.focus();
+  }, [dispatchFocusToken]);
 
   useEffect(() => {
     setDetail(null);
@@ -179,9 +264,9 @@ function App() {
     setTreeLoading(Boolean(selected));
     setNotice('');
     if (!selected) return;
-    const url = new URL(location.href);
-    url.searchParams.set('task', selected);
-    history.replaceState(null, '', url);
+    // 路由写回：始终带上 view，保证刷新后仍停在同一视图（旧版只写 task）。
+    const view = parseRoute(location.search).view;
+    history.replaceState(null, '', routeUrl({ view, taskId: selected }));
     const controller = new AbortController();
     let stream: EventSource | undefined;
     let cursor = -1;
@@ -206,13 +291,16 @@ function App() {
         if (next.cursor < cursor) return;
         cursor = next.cursor;
         setDetail(next);
-        setBoard(previous => previous && ({
-          ...previous,
-          tasks: previous.tasks.map(task => task.id === next.task.id ? next.task : task),
-        }));
+        setBoard(previous =>
+          previous && {
+            ...previous,
+            tasks: previous.tasks.map(task => (task.id === next.task.id ? next.task : task)),
+          },
+        );
         const projectId = extractProjectId(next);
         if (projectId) {
-          void client.listTaskContexts(selected, projectId, controller.signal)
+          void client
+            .listTaskContexts(selected, projectId, controller.signal)
             .then(items => {
               if (!controller.signal.aborted) setContexts(items);
             })
@@ -223,7 +311,8 @@ function App() {
               }
             });
           // 动态路由摘要按项目授权上下文读取；未记录路由决策的任务返回 404，静默不展示。
-          void client.getRoutingDecision(selected, projectId, controller.signal)
+          void client
+            .getRoutingDecision(selected, projectId, controller.signal)
             .then(decision => {
               if (!controller.signal.aborted) setRouting(decision);
             })
@@ -244,7 +333,10 @@ function App() {
       }
     };
     void pull();
-    return () => { controller.abort(); stream?.close(); };
+    return () => {
+      controller.abort();
+      stream?.close();
+    };
   }, [selected]);
 
   useEffect(() => {
@@ -282,14 +374,30 @@ function App() {
     void mutation(async () => {
       const task = await client.createTask(body, key);
       pendingRequest.current = null;
-      select(task.id);
+      selectTask(task.id);
+      toast.success('任务已派单', { description: body.title });
     });
   }
+
+  // 选择任务：写 URL（带 view）并由壳层同步 store 里的 taskId。
+  const selectTask = useCallback(
+    (taskId: string) => {
+      setSelected(taskId);
+      const view = parseRoute(location.search).view;
+      history.replaceState(null, '', routeUrl({ view, taskId }));
+      onSelectTask(taskId);
+    },
+    [onSelectTask],
+  );
 
   function decide(decision: 'accept' | 'reject') {
     if (!detail?.delivery) return;
     const { task, delivery } = detail;
-    void mutation(() => client.decideTask(task.id, { version: task.version, sha256: delivery.sha256, decision }));
+    void mutation(async () => {
+      await client.decideTask(task.id, { version: task.version, sha256: delivery.sha256, decision });
+      if (decision === 'accept') toast.success('已记录：通过并交付');
+      else toast.message('已记录：退回，可修改计划后重新派发');
+    });
   }
 
   function replan(event: FormEvent<HTMLFormElement>) {
@@ -301,163 +409,176 @@ function App() {
 
   const isClip = detail?.task.workflow === 'mv.excerpt.v1';
   const currentProjectId = extractProjectId(detail);
-
   const currentSteps = detail?.steps.filter(step => step.version === detail.task.version) ?? [];
   const receipt = currentSteps.find(step => step.key === 'verify')?.output;
 
-  return <>
-    <header className="top">
-      <div className="top-inner">
-        <nav className="top-nav" aria-label="快捷导航">
-          <a href="#decision-inbox">待我决定{inbox ? ` (${inbox.totalPending})` : ''}</a>
-          <a href="#improvements">自迭代进度</a>
-        </nav>
-        <span className="brand"><span className="brand-mark" aria-hidden="true"><i/><i/><i/></span>Agent 自动化平台</span>
-        <span className={connected ? 'connection live' : 'connection'}><i/>{connected ? '本机已连接' : '等待连接'}</span>
-      </div>
-    </header>
-    <div className="layout">
-      <DecisionInbox
-        inbox={inbox}
-        onApprove={id => decideApproval(id, 'approved')}
-        onReject={id => decideApproval(id, 'rejected')}
-        onSelectTask={select}
-        selectedTaskId={selected}
-        error={inboxError}
-      />
-      <aside className="sidebar" aria-label="派单与任务列表">
-        <section className="panel compose">
-          <h2>新建任务</h2>
-          <div className="source">
-            <span className="mini-label">ACP 已确认母片</span>
-            <strong>{board ? `《${board.source.title}》` : '读取中'}</strong>
-            {board && <span className="aspect">{board.source.aspect}</span>}
-          </div>
-          <form onSubmit={submit}>
-            <label>任务名称
-              <input value={title} onChange={event => setTitle(event.target.value)} placeholder={defaultTitle} maxLength={100} />
-            </label>
-            <label>目标时长（秒）
-              <input type="number" min={20} max={35} value={Number.isFinite(target) ? target : ''} onChange={event => setTarget(event.target.valueAsNumber)} required />
-            </label>
-            <button className="primary full" type="submit" disabled={busy || !connected}>派发短片任务</button>
-          </form>
-          <GoalTaskForm disabled={busy || !connected} dispatch={dispatch} />
-        </section>
-        <section className="panel list">
-          <h2>最近任务</h2>
-          {board?.tasks.length ? <ul>
-            {board.tasks.map(task => <li key={task.id}>
-              <button className={selected === task.id ? 'task-link active' : 'task-link'} onClick={() => select(task.id)}
-                aria-current={selected === task.id ? 'true' : undefined}>
-                <strong>{task.title}</strong><Status status={task.status} />
-              </button>
-            </li>)}
-          </ul> : <p className="muted">派单后在这里查看进度。</p>}
-        </section>
-        <section className="panel status-panel" aria-label="平台状态">
-          <h2>平台状态</h2>
-          {status ? <>
-            <dl className="status-list">
-              <div><dt>任务</dt><dd>{status.tasks.total} 个</dd></div>
-              <div><dt>阶段</dt><dd>
-                {status.roadmap.filter(phase => phase.status === 'passed').length} / {status.roadmap.length} 已通过
-              </dd></div>
-              <div><dt>工作单</dt><dd>{status.workOrders.length} 个</dd></div>
-              {status.activePhase && <div><dt>进行中</dt><dd>阶段 {status.activePhase.phaseNo}</dd></div>}
-            </dl>
-            {status.latestFailure
-              ? <p className="muted">最近失败：{status.latestFailure.kind}
-                {status.latestFailure.version ? ` · v${status.latestFailure.version}` : ''}</p>
-              : <p className="muted">尚无已知失败。</p>}
-            <a href="/rsi.html">查看自迭代阶段</a>
-          </> : <p className="muted">读取中。</p>}
-        </section>
-      </aside>
-
-      <main aria-label="任务详情">
-        {notice && <p role="alert" className="notice">{notice}</p>}
-        <Improvements />
-        {detail ? <>
+  const detailPane = (
+    <main aria-label="任务详情">
+      {notice && (
+        <p role="alert" className="notice">
+          {notice}
+        </p>
+      )}
+      <Improvements />
+      {detail ? (
+        <>
           <section className="panel work">
             <div className="work-heading">
-              <div><div className="mini-label">计划 v{detail.task.version}{isClip ? ` · 目标 ${numeric(detail.task.input.targetSeconds)} 秒` : ''}</div>
-                <h1>{detail.task.title}</h1></div>
+              <div>
+                <div className="mini-label">
+                  计划 v{detail.task.version}
+                  {isClip ? ` · 目标 ${numeric(detail.task.input.targetSeconds)} 秒` : ''}
+                </div>
+                <h1>{detail.task.title}</h1>
+              </div>
               <Status status={detail.task.status} />
             </div>
 
-            {detail.task.goal && <section aria-label="任务目标">
-              <p><strong>{detail.task.goal.objective}</strong></p>
-              <ul>{detail.task.goal.acceptance.map((criterion, index) => <li key={index}>{criterion}</li>)}</ul>
-              {detail.task.goal.constraints && <p className="muted">{detail.task.goal.constraints.join(' · ')}</p>}
-            </section>}
+            {detail.task.goal && (
+              <section aria-label="任务目标">
+                <p>
+                  <strong>{detail.task.goal.objective}</strong>
+                </p>
+                <ul>
+                  {detail.task.goal.acceptance.map((criterion, index) => (
+                    <li key={index}>{criterion}</li>
+                  ))}
+                </ul>
+                {detail.task.goal.constraints && <p className="muted">{detail.task.goal.constraints.join(' · ')}</p>}
+              </section>
+            )}
 
-            {routing && <p className="mini-label" aria-label="动态路由摘要">
-              路由档位：{routing.profile}（{routing.rule}） · 预估成本 {routing.totalCostMinor} · 步数 {routing.totalSteps} · 摘要 {routing.decisionDigest.slice(0, 12)}
-            </p>}
+            {routing && (
+              <p className="mini-label" aria-label="动态路由摘要">
+                路由档位：{routing.profile}（{routing.rule}） · 预估成本 {routing.totalCostMinor} · 步数{' '}
+                {routing.totalSteps} · 摘要 {routing.decisionDigest.slice(0, 12)}
+              </p>
+            )}
 
             <ol className="steps" aria-label="执行步骤">
-              {currentSteps.map(step => <li key={step.id} data-state={step.status}>
-                <span className="step-dot" aria-hidden="true" />
-                <div><strong>{stepNames[step.key] ?? step.key}</strong><small>
-                  {stepStates[step.status]}{step.attempt > 1 ? ` · 第 ${step.attempt} 次接手` : ''}
-                </small></div>
-                {step.error && <p className="step-error">{step.error}</p>}
-              </li>)}
+              {currentSteps.map(step => (
+                <li key={step.id} data-state={step.status}>
+                  <span className="step-dot" aria-hidden="true" />
+                  <div>
+                    <strong>{stepNames[step.key] ?? step.key}</strong>
+                    <small>
+                      {stepStates[step.status]}
+                      {step.attempt > 1 ? ` · 第 ${step.attempt} 次接手` : ''}
+                    </small>
+                  </div>
+                  {step.error && <p className="step-error">{step.error}</p>}
+                </li>
+              ))}
             </ol>
 
-            {detail.delivery && receipt && isClip && <div className="result">
-              <video key={detail.delivery.previewUrl} src={detail.delivery.previewUrl} controls playsInline preload="metadata" aria-label="短片预览" />
-              <div className="evidence">
-                <h2>技术验收</h2>
-                <dl>
-                  <div><dt>实际时长</dt><dd>{numeric(receipt.seconds)} 秒</dd></div>
-                  <div><dt>原片区间</dt><dd>{numeric(receipt.start)}–{numeric(receipt.end)} 秒</dd></div>
-                  <div><dt>画面</dt><dd>{numeric(receipt.width)} × {numeric(receipt.height)}</dd></div>
-                  <div><dt>完整歌词</dt><dd>{numeric(receipt.lineCount)} 句</dd></div>
-                </dl>
-                <p className="muted">{Array.isArray(receipt.checks) && receipt.checks.join(' · ')}</p>
-                <a href={detail.delivery.previewUrl} download="mv-excerpt.mp4">下载短片</a>
-                {detail.task.status === 'review' && <>
-                  <p>看片后确认是否交付。</p>
-                  <div className="decisions">
-                    <button className="primary" disabled={busy} onClick={() => decide('accept')}>通过并交付</button>
-                    <button disabled={busy} onClick={() => decide('reject')}>退回</button>
-                  </div>
-                </>}
+            {detail.delivery && receipt && isClip && (
+              <div className="result">
+                <video
+                  key={detail.delivery.previewUrl}
+                  src={detail.delivery.previewUrl}
+                  controls
+                  playsInline
+                  preload="metadata"
+                  aria-label="短片预览"
+                />
+                <div className="evidence">
+                  <h2>技术验收</h2>
+                  <dl>
+                    <div>
+                      <dt>实际时长</dt>
+                      <dd>{numeric(receipt.seconds)} 秒</dd>
+                    </div>
+                    <div>
+                      <dt>原片区间</dt>
+                      <dd>
+                        {numeric(receipt.start)}–{numeric(receipt.end)} 秒
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>画面</dt>
+                      <dd>
+                        {numeric(receipt.width)} × {numeric(receipt.height)}
+                      </dd>
+                    </div>
+                    <div>
+                      <dt>完整歌词</dt>
+                      <dd>{numeric(receipt.lineCount)} 句</dd>
+                    </div>
+                  </dl>
+                  <p className="muted">{Array.isArray(receipt.checks) && receipt.checks.join(' · ')}</p>
+                  <a href={detail.delivery.previewUrl} download="mv-excerpt.mp4" className="inline-flex items-center gap-1.5">
+                    <Download aria-hidden="true" size={13} />
+                    下载短片
+                  </a>
+                  {detail.task.status === 'review' && (
+                    <>
+                      <p className="mt-2.5">看片后确认是否交付。</p>
+                      <div className="decisions">
+                        <Button variant="primary" disabled={busy} onClick={() => decide('accept')}>
+                          通过并交付
+                        </Button>
+                        <Button disabled={busy} onClick={() => decide('reject')}>
+                          退回
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>}
+            )}
 
-            {detail.delivery && !isClip && <div className="result">
-              <div className="evidence">
-                <h2>汇总交付</h2>
-                <p className="muted">已生成可核对的 JSON 汇总。</p>
-                <a href={detail.delivery.previewUrl} download="summary.json">下载汇总</a>
-                {detail.task.status === 'review' && <>
-                  <p>核对汇总后确认是否交付。</p>
-                  <div className="decisions">
-                    <button className="primary" disabled={busy} onClick={() => decide('accept')}>通过并交付</button>
-                    <button disabled={busy} onClick={() => decide('reject')}>退回</button>
-                  </div>
-                </>}
+            {detail.delivery && !isClip && (
+              <div className="result">
+                <div className="evidence">
+                  <h2>汇总交付</h2>
+                  <p className="muted">已生成可核对的 JSON 汇总。</p>
+                  <a href={detail.delivery.previewUrl} download="summary.json" className="inline-flex items-center gap-1.5">
+                    <Download aria-hidden="true" size={13} />
+                    下载汇总
+                  </a>
+                  {detail.task.status === 'review' && (
+                    <>
+                      <p className="mt-2.5">核对汇总后确认是否交付。</p>
+                      <div className="decisions">
+                        <Button variant="primary" disabled={busy} onClick={() => decide('accept')}>
+                          通过并交付
+                        </Button>
+                        <Button disabled={busy} onClick={() => decide('reject')}>
+                          退回
+                        </Button>
+                      </div>
+                    </>
+                  )}
+                </div>
               </div>
-            </div>}
+            )}
 
-            {detail.task.status !== 'delivered' && isClip && <details className="replan">
-              <summary>修改计划</summary>
-              <form onSubmit={replan}>
-                <label>新的目标时长（秒）
-                  <input type="number" min={20} max={35} value={Number.isFinite(revisionTarget) ? revisionTarget : ''}
-                    onChange={event => setRevisionTarget(event.target.valueAsNumber)} required />
-                </label>
-                <button disabled={busy} type="submit">重新派发</button>
-              </form>
-            </details>}
+            {detail.task.status !== 'delivered' && isClip && (
+              <details className="replan">
+                <summary>修改计划</summary>
+                <form onSubmit={replan}>
+                  <Field label="新的目标时长（秒）">
+                    <input
+                      type="number"
+                      min={20}
+                      max={35}
+                      value={Number.isFinite(revisionTarget) ? revisionTarget : ''}
+                      onChange={event => setRevisionTarget(event.target.valueAsNumber)}
+                      required
+                    />
+                  </Field>
+                  <Button disabled={busy} type="submit">
+                    重新派发
+                  </Button>
+                </form>
+              </details>
+            )}
           </section>
+
           <TaskTreeView
             tree={tree}
             contexts={contexts}
-            onSelectTask={select}
+            onSelectTask={selectTask}
             selectedTaskId={selected}
             projectId={currentProjectId}
             loading={treeLoading}
@@ -467,28 +588,406 @@ function App() {
           <AutoPolicyPanel />
           <PlatformRuntimePanel />
           <DevTracksPanel />
+
           <section className="panel trace">
-            <h2>任务 Trace</h2>
+            <div className="work-heading">
+              <div>
+                <h2>
+                  <Radio aria-hidden="true" size={14} className="mr-1.5 inline text-cyan-300" />
+                  任务 Trace
+                </h2>
+                <div className="mini-label">{detail.events.length} 条事件 · 按时间倒序</div>
+              </div>
+            </div>
             <ol>
-              {detail.events.slice().reverse().map(event => <li key={event.seq}>
-                <details>
-                  <summary><span className="event-time">{time.format(new Date(event.at))}</span>
-                    <strong>{eventNames[event.kind] ?? event.kind}</strong>
-                    {typeof event.data.key === 'string' && <span>{stepNames[event.data.key] ?? event.data.key}</span>}
-                    <span className="event-version">v{event.version}</span>
-                  </summary>
-                  <pre>{JSON.stringify(event.data, null, 2)}</pre>
-                </details>
-              </li>)}
+              {detail.events
+                .slice()
+                .reverse()
+                .map(event => (
+                  <li key={event.seq}>
+                    <details>
+                      <summary>
+                        <span className="event-time">{time.format(new Date(event.at))}</span>
+                        <strong>{eventNames[event.kind] ?? event.kind}</strong>
+                        {typeof event.data.key === 'string' && <span>{stepNames[event.data.key] ?? event.data.key}</span>}
+                        <span className="event-version">v{event.version}</span>
+                      </summary>
+                      <pre>{JSON.stringify(event.data, null, 2)}</pre>
+                    </details>
+                  </li>
+                ))}
             </ol>
           </section>
-        </> : <section className="panel empty">
+        </>
+      ) : (
+        <section className="panel empty">
           <h1>{selected ? '正在读取任务' : '任务工作台'}</h1>
           <p>{selected ? '任务事件和交付产物将在这里显示。' : '从已确认的 ACP 成片派发短片任务。'}</p>
-        </section>}
-      </main>
-    </div>
-  </>;
+        </section>
+      )}
+    </main>
+  );
+
+  const sidebar = (
+    <aside className="sidebar" aria-label="派单与任务列表">
+      {full && (
+        <section className="panel compose">
+          <div className="work-heading">
+            <h2>新建任务</h2>
+            <span className="phase-chip">
+              <Send aria-hidden="true" size={11} />
+              派单
+            </span>
+          </div>
+          <div className="source">
+            <span className="mini-label">ACP 已确认母片</span>
+            <strong>{board ? `《${board.source.title}》` : '读取中'}</strong>
+            {board && <span className="aspect">{board.source.aspect}</span>}
+          </div>
+          <form onSubmit={submit}>
+            <Field label="任务名称">
+              <input
+                ref={titleRef}
+                value={title}
+                onChange={event => setTitle(event.target.value)}
+                placeholder={defaultTitle}
+                maxLength={100}
+              />
+            </Field>
+            <Field label="目标时长（秒）">
+              <input
+                type="number"
+                min={20}
+                max={35}
+                value={Number.isFinite(target) ? target : ''}
+                onChange={event => setTarget(event.target.valueAsNumber)}
+                required
+              />
+            </Field>
+            <Button className="full" variant="primary" type="submit" disabled={busy || !connected}>
+              派发短片任务
+            </Button>
+          </form>
+          <GoalTaskForm disabled={busy || !connected} dispatch={dispatch} />
+        </section>
+      )}
+
+      <section className="panel list">
+        <div className="work-heading">
+          <h2>最近任务</h2>
+          {board && <span className="mini-label">{board.tasks.length} 个</span>}
+        </div>
+        {board?.tasks.length ? (
+          <ul>
+            {board.tasks.map(task => (
+              <li key={task.id}>
+                <button
+                  className={selected === task.id ? 'task-link active' : 'task-link'}
+                  onClick={() => selectTask(task.id)}
+                  aria-current={selected === task.id ? 'true' : undefined}
+                >
+                  <strong>{task.title}</strong>
+                  <Status status={task.status} />
+                </button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="muted">派单后在这里查看进度。</p>
+        )}
+      </section>
+
+      {full && (
+        <section className="panel status-panel" aria-label="平台状态">
+          <div className="work-heading">
+            <h2>平台状态</h2>
+            <span className="mini-label">遥测</span>
+          </div>
+          {status ? (
+            <>
+              <dl className="status-list">
+                <div>
+                  <dt>任务</dt>
+                  <dd>{status.tasks.total} 个</dd>
+                </div>
+                <div>
+                  <dt>阶段</dt>
+                  <dd>
+                    {status.roadmap.filter(phase => phase.status === 'passed').length} / {status.roadmap.length} 已通过
+                  </dd>
+                </div>
+                <div>
+                  <dt>工作单</dt>
+                  <dd>{status.workOrders.length} 个</dd>
+                </div>
+                {status.activePhase && (
+                  <div>
+                    <dt>进行中</dt>
+                    <dd>阶段 {status.activePhase.phaseNo}</dd>
+                  </div>
+                )}
+              </dl>
+              {status.latestFailure ? (
+                <p className="muted">
+                  最近失败：{status.latestFailure.kind}
+                  {status.latestFailure.version ? ` · v${status.latestFailure.version}` : ''}
+                </p>
+              ) : (
+                <p className="muted">尚无已知失败。</p>
+              )}
+              <a href="/rsi.html" className="inline-flex items-center gap-1.5">
+                <ArrowUpRight aria-hidden="true" size={12} />
+                查看自迭代阶段
+              </a>
+            </>
+          ) : (
+            <p className="muted">读取中。</p>
+          )}
+        </section>
+      )}
+
+      <button type="button" className="panel link-card" onClick={() => onNavigate('inbox')}>
+        <span>
+          <strong>决策收件箱</strong>
+          待审批与待终验
+        </span>
+        <InboxIcon aria-hidden="true" size={16} className="text-ink-400" />
+      </button>
+    </aside>
+  );
+
+  return (
+    <>
+      {full && (
+        <div className="viewport">
+          <InboxDigest inbox={inbox} onOpen={() => onNavigate('inbox')} />
+          <DecisionInbox
+            inbox={inbox}
+            onApprove={id => decideApproval(id, 'approved')}
+            onReject={id => decideApproval(id, 'rejected')}
+            onSelectTask={selectTask}
+            selectedTaskId={selected}
+            error={inboxError}
+          />
+        </div>
+      )}
+      <div className="layout">
+        {sidebar}
+        {detailPane}
+      </div>
+    </>
+  );
 }
 
-createRoot(document.getElementById('root')!).render(<App />);
+/* ==========================================================================
+   应用壳层
+   ========================================================================== */
+
+function App() {
+  const [route, setRoute] = useState<Route>(() => parseRoute(location.search));
+  const railExpanded = useAppStore(state => state.railExpanded);
+  const setRailExpanded = useAppStore(state => state.setRailExpanded);
+  const paletteOpen = useAppStore(state => state.paletteOpen);
+  const setPaletteOpen = useAppStore(state => state.setPaletteOpen);
+  const setStoreTaskId = useAppStore(state => state.setTaskId);
+  const setView = useAppStore(state => state.setView);
+
+  const [inbox, setInbox] = useState<DecisionInboxView | null>(null);
+  const [connected, setConnected] = useState(false);
+  const [board, setBoard] = useState<Workbench | null>(null);
+  const [dispatchFocusToken, setDispatchFocusToken] = useState(0);
+
+  // 首帧读一次「上次的导航形态」，只影响本地布局，不做任何网络访问。
+  useEffect(() => {
+    try {
+      if (localStorage.getItem('aap.uig.rail') === 'expanded') setRailExpanded(true);
+    } catch {
+      /* 隐私模式下忽略。 */
+    }
+  }, [setRailExpanded]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem('aap.uig.rail', railExpanded ? 'expanded' : 'collapsed');
+    } catch {
+      /* 忽略。 */
+    }
+  }, [railExpanded]);
+
+  // 顶栏需要一份稳定的看板快照（任务列表用于命令面板与角标）。
+  useEffect(() => {
+    const controller = new AbortController();
+    const load = async () => {
+      try {
+        setBoard(await client.getWorkbench(controller.signal));
+        setConnected(true);
+      } catch {
+        if (!controller.signal.aborted) setConnected(false);
+      }
+    };
+    void load();
+    const onConnection = (event: Event) => {
+      const detail = (event as CustomEvent<boolean>).detail;
+      if (typeof detail === 'boolean') setConnected(detail);
+    };
+    window.addEventListener('aap:connection', onConnection);
+    return () => {
+      controller.abort();
+      window.removeEventListener('aap:connection', onConnection);
+    };
+  }, []);
+
+  // 地址栏变化（前进/后退、外部链接）时重新解析路由。
+  useEffect(() => {
+    const onPop = () => setRoute(parseRoute(location.search));
+    window.addEventListener('popstate', onPop);
+    return () => window.removeEventListener('popstate', onPop);
+  }, []);
+
+  useEffect(() => {
+    setView(route.view);
+  }, [route.view, setView]);
+
+  const navigate = useCallback((view: ViewId) => {
+    const next: Route = { view, taskId: parseRoute(location.search).taskId };
+    history.pushState(null, '', routeUrl(next));
+    setRoute(next);
+  }, []);
+
+  const selectTask = useCallback(
+    (taskId: string) => {
+      setStoreTaskId(taskId);
+      const view = parseRoute(location.search).view;
+      history.replaceState(null, '', routeUrl({ view, taskId }));
+      setRoute(current => ({ ...current, view, taskId }));
+    },
+    [setStoreTaskId],
+  );
+
+  const quickDispatch = useCallback(() => {
+    if (parseRoute(location.search).view !== DEFAULT_VIEW) navigate(DEFAULT_VIEW);
+    setDispatchFocusToken(token => token + 1);
+  }, [navigate]);
+
+  const onInbox = useCallback((next: DecisionInboxView | null) => setInbox(next), []);
+
+  const paletteTasks = useMemo(
+    () => (board?.tasks ?? []).map(task => ({ id: task.id, title: task.title, status: task.status })),
+    [board],
+  );
+
+  // 折叠态也可以是「真的折叠」：屏幕阅读器仍能从 aria-label 拿到名称。
+  const railState = railExpanded ? 'expanded' : 'collapsed';
+
+  const content = (() => {
+    switch (route.view) {
+      case 'overview':
+        return (
+          <Workbench full onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} dispatchFocusToken={dispatchFocusToken} />
+        );
+      case 'tasks':
+        return (
+          <Workbench full={false} onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} dispatchFocusToken={dispatchFocusToken} />
+        );
+      case 'inbox':
+        return <InboxView />;
+      case 'workers':
+        return <WorkersView />;
+      case 'plugins':
+        return <PluginsView />;
+      case 'dev-tracks':
+        return <DevTracksView />;
+      case 'rsi':
+        return <RsiView />;
+      case 'factory':
+        return (
+          <SoonView
+            view="factory"
+            icon={Factory}
+            phase="Phase 4"
+            headline="2.5D 工厂视图"
+            body="把 Worker 工位、任务队列与流水线放进一张可缩放的三维俯视布局：每个工位实时显示在途任务、心跳与排水状态，任务沿流水线移动。"
+            levels={[
+              { title: '工位', text: '每个 Worker 一座工位，含在途 / 上限与心跳' },
+              { title: '流水线', text: '步骤沿传送带推进，失败步骤原地标红' },
+              { title: '产出', text: '交付产物从出口离开，带哈希与验收结论' },
+            ]}
+          />
+        );
+      case 'topology':
+        return (
+          <SoonView
+            view="topology"
+            icon={Network}
+            phase="Phase 3"
+            headline="任务与依赖拓扑图"
+            body="把任务树、上游依赖与共享上下文画成有向图：节点按状态着色，边按依赖类型区分，点击节点直接跳到任务详情。"
+            levels={[
+              { title: '任务节点', text: '按状态与深度分层的确定位置' },
+              { title: '依赖边', text: '上游依赖与委派关系分别标识' },
+              { title: '上下文', text: '共享上下文的读写方在边上标注' },
+            ]}
+          />
+        );
+      default:
+        return (
+          <Workbench full onSelectTask={selectTask} onNavigate={navigate} onInbox={onInbox} dispatchFocusToken={dispatchFocusToken} />
+        );
+    }
+  })();
+
+  return (
+    <TooltipProvider delayDuration={260} skipDelayDuration={120}>
+      <div className="app-frame" data-rail={railState}>
+        <SideRail
+          view={route.view}
+          expanded={railExpanded}
+          pending={inbox?.totalPending ?? 0}
+          onNavigate={navigate}
+          onToggle={() => setRailExpanded(!railExpanded)}
+        />
+        <div className="app-main-col">
+          <TopBar
+            connected={connected}
+            pending={inbox?.totalPending ?? 0}
+            onOpenPalette={() => setPaletteOpen(true)}
+            onQuickDispatch={quickDispatch}
+          />
+          <div className="flex-1">
+            {route.view !== 'overview' && (
+              <div className="viewport pb-0">
+                <div className="view-heading">
+                  <div>
+                    <div className="mini-label">AAP / {VIEW_TITLES[route.view]}</div>
+                    <h1>{VIEW_TITLES[route.view]}</h1>
+                  </div>
+                </div>
+              </div>
+            )}
+            {content}
+          </div>
+        </div>
+      </div>
+
+      <CommandPalette
+        open={paletteOpen}
+        onOpenChange={setPaletteOpen}
+        tasks={paletteTasks}
+        selectedTaskId={route.taskId}
+        onNavigate={navigate}
+        onSelectTask={id => {
+          navigate('tasks');
+          selectTask(id);
+        }}
+        onQuickDispatch={quickDispatch}
+      />
+      <Toaster />
+    </TooltipProvider>
+  );
+}
+
+createRoot(document.getElementById('root')!).render(
+  <QueryClientProvider client={queryClient}>
+    <App />
+  </QueryClientProvider>,
+);

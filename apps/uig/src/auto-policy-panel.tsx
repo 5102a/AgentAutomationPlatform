@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
+import { Snowflake, ShieldAlert } from 'lucide-react';
 import { createClient, type AutoReleasePolicyList } from '@aap/sdk';
+import { fullStampTime } from './lib/format.ts';
+import { Button } from './components/ui/button.tsx';
+import { Card } from './components/ui/card.tsx';
+import { Field } from './components/ui/input.tsx';
+import { StatusUnknown, UNKNOWN_STATE_LABEL } from './components/ui/status-unknown.tsx';
 
 const client = createClient();
 
@@ -30,20 +36,6 @@ interface ActionResult {
   at: string;
 }
 
-const timeFormat = new Intl.DateTimeFormat('zh-CN', {
-  month: '2-digit',
-  day: '2-digit',
-  hour: '2-digit',
-  minute: '2-digit',
-  second: '2-digit',
-  hour12: false,
-});
-
-function formatTime(iso: string): string {
-  const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : timeFormat.format(date);
-}
-
 export interface AutoPolicyPanelProps {
   /** 操作人标识，写入审计与策略行的 updated_by。 */
   actor?: string;
@@ -57,6 +49,14 @@ export interface AutoPolicyPanelProps {
  *
  * 熔断是否生效只以服务端回读为准：操作完成后立刻重新读取全局状态与策略行，
  * 回读结果与回执不一致时如实报错，不把本地回执当成最终状态。
+ *
+ * 冻结契约（`tests/browser.e2e.ts`）——改动前逐条核对：
+ * - 展开按钮可及名 `展开策略面板` / `收起策略面板`。
+ * - `data-testid="freeze-state-detail"` 的 innerText 必须精确等于 `未冻结` / `已冻结` /
+ *   `状态未知（读取失败）`；读不到时**不得**显示成「未冻结」。
+ * - `freeze-button` / `unfreeze-button` 在未知态必须 `disabled`。
+ * - `auto-policy-redline` 必须包含五类硬红线与「永不自动放行」。
+ * - 熔断 / 解除后必须出现 /已一键熔断/、/已解除熔断/ 文本。
  */
 export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
   const [open, setOpen] = useState(false);
@@ -106,32 +106,30 @@ export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
     setError('');
     const trimmedReason = reason.trim();
     try {
-      const receipt = action === 'freeze'
-        ? await client.freezeAutoPolicies(actor, trimmedReason.length > 0 ? trimmedReason : undefined)
-        : await client.unfreezeAutoPolicies(actor);
+      const receipt =
+        action === 'freeze'
+          ? await client.freezeAutoPolicies(actor, trimmedReason.length > 0 ? trimmedReason : undefined)
+          : await client.unfreezeAutoPolicies(actor);
       // 回读确认：以服务端最新状态为准，回执只说明这一次调用改了几行。
       const reread = await load();
-      setResult({
-        action,
-        updatedCount: receipt.updatedCount,
-        reason: trimmedReason,
-        at: new Date().toISOString(),
-      });
+      setResult({ action, updatedCount: receipt.updatedCount, reason: trimmedReason, at: new Date().toISOString() });
       if (reread === null) {
         // 回读本身失败：load() 已把读取错误写进 error，不覆盖成「不一致」误导操作员。
         return;
       }
       const expected = action === 'freeze';
-      const consistent = reread.globalFreeze === expected
-        && reread.policies.every(policy => policy.emergencyFreeze === expected);
+      const consistent =
+        reread.globalFreeze === expected && reread.policies.every(policy => policy.emergencyFreeze === expected);
       if (!consistent) {
         setError(
           `回读与服务端回执不一致：${action === 'freeze' ? '全局熔断' : '解除熔断'} 尚未在策略面上完全生效，请重新读取确认。`,
         );
       } else {
-        setFeedback(action === 'freeze'
-          ? `已一键熔断：服务端回读确认全局熔断生效，覆盖 ${receipt.updatedCount} 条策略行。`
-          : `已解除熔断：服务端回读确认全部策略行恢复放行判定，影响 ${receipt.updatedCount} 条策略行。`);
+        setFeedback(
+          action === 'freeze'
+            ? `已一键熔断：服务端回读确认全局熔断生效，覆盖 ${receipt.updatedCount} 条策略行。`
+            : `已解除熔断：服务端回读确认全部策略行恢复放行判定，影响 ${receipt.updatedCount} 条策略行。`,
+        );
         if (action === 'freeze') setReason('');
       }
     } catch (failure) {
@@ -149,14 +147,22 @@ export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
   const anyRowFrozen = policies.some(policy => policy.emergencyFreeze);
   const frozen = globalFreeze || anyRowFrozen;
   const stateLabel = !known
-    ? (loading ? '读取中…' : stale ? '状态未知（读取失败）' : '尚未读取')
-    : globalFreeze ? '已冻结' : anyRowFrozen ? '部分策略已冻结' : '未冻结';
+    ? loading
+      ? '读取中…'
+      : stale
+        ? UNKNOWN_STATE_LABEL
+        : '尚未读取'
+    : globalFreeze
+      ? '已冻结'
+      : anyRowFrozen
+        ? '部分策略已冻结'
+        : '未冻结';
   // 未确认状态时不允许发起任何变更：熔断方向虽更安全，但"盲操作后回读失败"同样会让
   // 操作员以为开关已被确认；解除方向则可能在本不该放行时放行。两者都先要求读完状态。
   const canMutate = busy === null && known;
 
   return (
-    <section className="panel auto-policy" aria-labelledby="auto-policy-title" data-testid="auto-policy-panel">
+    <Card className="auto-policy" aria-labelledby="auto-policy-title" data-testid="auto-policy-panel">
       <div className="work-heading">
         <div>
           <h2 id="auto-policy-title">自动放行策略</h2>
@@ -171,20 +177,25 @@ export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
               {stateLabel}
             </span>
           )}
-          <button type="button" onClick={() => setOpen(current => !current)} aria-expanded={open}>
+          <Button type="button" size="sm" onClick={() => setOpen(current => !current)} aria-expanded={open}>
+            <Snowflake aria-hidden="true" size={13} />
             {open ? '收起策略面板' : '展开策略面板'}
-          </button>
+          </Button>
         </div>
       </div>
 
-      {!open && (
-        <p className="muted auto-policy-hint">
-          按需读取：展开后才读取策略面，不参与后台轮询。
+      {!open && <p className="muted auto-policy-hint">按需读取：展开后才读取策略面，不参与后台轮询。</p>}
+
+      {error && (
+        <p role="alert" className="notice auto-policy-alert">
+          {error}
         </p>
       )}
-
-      {error && <p role="alert" className="notice auto-policy-alert">{error}</p>}
-      {feedback && <p role="status" className="inbox-feedback ok">{feedback}</p>}
+      {feedback && (
+        <p role="status" className="inbox-feedback ok">
+          {feedback}
+        </p>
+      )}
 
       {open && (
         <>
@@ -194,37 +205,53 @@ export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
               <strong data-testid="freeze-state-detail">{stateLabel}</strong>
               {known && (
                 <span className="muted">
-                  全局开关 {globalFreeze ? '开' : '关'} · 单行熔断 {policies.filter(policy => policy.emergencyFreeze).length} 条
+                  全局开关 {globalFreeze ? '开' : '关'} · 单行熔断{' '}
+                  {policies.filter(policy => policy.emergencyFreeze).length} 条
                 </span>
               )}
               {result && (
                 <span className="muted">
-                  最近一次操作：{result.action === 'freeze' ? '一键熔断' : '解除熔断'} · {formatTime(result.at)}
-                  {' '}· 影响 {result.updatedCount} 条策略行
-                  {result.reason ? ` · 原因「${result.reason}」` : ' · 未填原因'}
-                  {' '}（本页面记录，服务端只回读开关与策略行）
+                  最近一次操作：{result.action === 'freeze' ? '一键熔断' : '解除熔断'} · {fullStampTime(result.at)} · 影响{' '}
+                  {result.updatedCount} 条策略行
+                  {result.reason ? ` · 原因「${result.reason}」` : ' · 未填原因'} （本页面记录，服务端只回读开关与策略行）
                 </span>
               )}
             </div>
             <div className="auto-policy-buttons">
-              <label className="auto-policy-reason">熔断原因（可选）
-                <input value={reason} maxLength={2000} disabled={busy !== null}
-                  onChange={event => setReason(event.target.value)} placeholder="例如：疑似误放行，先收紧" />
-              </label>
-              <button type="button" className="danger" data-testid="freeze-button"
+              <Field label="熔断原因（可选）" className="auto-policy-reason">
+                <input
+                  value={reason}
+                  maxLength={2000}
+                  disabled={busy !== null}
+                  onChange={event => setReason(event.target.value)}
+                  placeholder="例如：疑似误放行，先收紧"
+                />
+              </Field>
+              <Button
+                type="button"
+                variant="danger"
+                data-testid="freeze-button"
                 disabled={!canMutate || globalFreeze}
-                onClick={() => void toggle('freeze')}>
+                onClick={() => void toggle('freeze')}
+              >
                 {busy === 'freeze' ? '熔断中…' : '一键熔断'}
-              </button>
-              <button type="button" data-testid="unfreeze-button"
+              </Button>
+              <Button
+                type="button"
+                data-testid="unfreeze-button"
                 disabled={!canMutate || !frozen}
-                onClick={() => void toggle('unfreeze')}>
+                onClick={() => void toggle('unfreeze')}
+              >
                 {busy === 'unfreeze' ? '解除中…' : '解除熔断'}
-              </button>
-              <button type="button" data-testid="policy-reload" disabled={busy !== null || loading}
-                onClick={() => void load()}>
+              </Button>
+              <Button
+                type="button"
+                data-testid="policy-reload"
+                disabled={busy !== null || loading}
+                onClick={() => void load()}
+              >
                 {loading ? '读取中…' : '重新读取'}
-              </button>
+              </Button>
             </div>
           </div>
 
@@ -232,6 +259,13 @@ export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
             <strong>硬红线（永不自动放行）</strong>：{HARD_RED_LINES.join('、')}。
             这五类不可逆外部副作用由服务端代码常量强制，任何策略行与熔断状态都放不开，必须人工审批。
           </p>
+
+          {!known && (
+            <StatusUnknown
+              className="mt-3"
+              note="读取失败时不会把「读不到」渲染成「未冻结」；错误原文见上方提示条，未确认开关状态时两个变更按钮均保持禁用。"
+            />
+          )}
 
           <h3>已登记策略（{policies.length}）</h3>
           {policies.length > 0 ? (
@@ -252,14 +286,16 @@ export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
                 <tbody>
                   {policies.map(policy => (
                     <tr key={policy.workflow} data-testid="policy-row" data-workflow={policy.workflow}>
-                      <td><code>{policy.workflow}</code></td>
+                      <td>
+                        <code>{policy.workflow}</code>
+                      </td>
                       <td data-value={policy.enabled}>{policy.enabled ? '已启用' : '未启用'}</td>
                       <td>{policy.minConsecutivePasses} 次</td>
                       <td>{policy.maxCostMinor}</td>
                       <td>{policy.requireCleanVerification ? '是' : '否'}</td>
                       <td data-value={policy.emergencyFreeze}>{policy.emergencyFreeze ? '已熔断' : '正常'}</td>
                       <td>{policy.updatedBy}</td>
-                      <td>{formatTime(policy.updatedAt)}</td>
+                      <td>{fullStampTime(policy.updatedAt)}</td>
                     </tr>
                   ))}
                 </tbody>
@@ -270,8 +306,13 @@ export function AutoPolicyPanel({ actor = 'operator' }: AutoPolicyPanelProps) {
               {loading ? '读取中…' : '尚未登记任何自动放行策略；未登记的工作流始终保持人工审批。'}
             </p>
           )}
+
+          <p className="mt-4 flex items-start gap-2 text-[11.5px] text-ink-500">
+            <ShieldAlert aria-hidden="true" size={13} className="mt-0.5 shrink-0" />
+            策略行只影响「可逆、低风险」任务的放行判定；熔断是操作员侧的一键收紧，两者都不触碰上方的硬红线。
+          </p>
         </>
       )}
-    </section>
+    </Card>
   );
 }
