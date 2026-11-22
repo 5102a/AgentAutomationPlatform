@@ -1,0 +1,7 @@
+{
+  "schema": "business-brief-policy-v1",
+  "maxBulletCount": 7,
+  "maxSummaryChars": 1600,
+  "requireActionItems": true,
+  "redactSensitivePatterns": true
+}
