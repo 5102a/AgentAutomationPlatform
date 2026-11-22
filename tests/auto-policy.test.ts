@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
+import { DEFAULT_GIT_AUTHORITY_ACTIONS } from '../src/execution/authority-adapters.ts';
+import { DEFAULT_ACP_ALLOWED_ACTIONS } from '../src/execution/external-action.ts';
 import { migrate } from '../src/postgres/migrate.ts';
 import {
   AutoPolicyError,
@@ -59,17 +61,93 @@ async function seedTask(
   return id;
 }
 
-function evaluate(
+/**
+ * 落一条计划与步骤：委派记录 `task_delegations.parent_step_id` 外键要求父任务确有计划步骤。
+ * 交付步骤固定为 `work`，测试不领取步骤，因此不会影响连续达标计数。
+ */
+async function seedPlan(pool: pg.Pool, taskId: string): Promise<string> {
+  await pool.query(
+    "INSERT INTO plans(task_id, version, input, delivery_step) VALUES ($1, 1, '{}'::jsonb, 'work')",
+    [taskId]);
+  const stepId = randomUUID();
+  await pool.query(
+    "INSERT INTO steps(id, task_id, version, key, capability, position) VALUES ($1, $2, 1, 'work', 'test.work', 0)",
+    [stepId, taskId]);
+  return stepId;
+}
+
+/** 落一条父子委派：子任务必须已作为 tasks 行存在。 */
+async function seedDelegation(
+  pool: pg.Pool,
+  parentId: string,
+  parentStepId: string,
+  childId: string,
+  key = `deleg-${randomUUID()}`,
+): Promise<void> {
+  await pool.query(`
+    INSERT INTO task_delegations(
+      idempotency_key, parent_task_id, parent_version, parent_step_id, parent_attempt, child_task_id, request
+    ) VALUES ($1, $2, 1, $3, 1, $4, '{}'::jsonb)
+  `, [key, parentId, parentStepId, childId]);
+}
+
+/** 落一条人工审批：`kind` 只允许迁移 010 的枚举值。 */
+async function seedApproval(
+  pool: pg.Pool,
+  taskId: string,
+  kind: string,
+  status = 'pending',
+): Promise<string> {
+  const id = randomUUID();
+  await pool.query(`
+    INSERT INTO approval_requests(id, idempotency_key, task_id, task_version, kind, title, reason, status)
+    VALUES ($1, $2, $3, 1, $4, '审批', '测试审批', $5)
+  `, [id, `key-${id}`, taskId, kind, status]);
+  return id;
+}
+
+/** 落一条任务事件，用于验证 operationKey 能从 task_events.data 里被识别。 */
+async function seedEvent(pool: pg.Pool, taskId: string, data: unknown): Promise<void> {
+  await pool.query(`
+    UPDATE tasks SET event_seq = event_seq + 1 WHERE id = $1
+  `, [taskId]);
+  const { rows: [row] } = await pool.query<{ event_seq: number }>(
+    'SELECT event_seq FROM tasks WHERE id = $1', [taskId]);
+  await pool.query(
+    'INSERT INTO task_events(task_id, seq, version, kind, data) VALUES ($1, $2, 1, $3, $4)',
+    [taskId, row!.event_seq, 'external.dispatched', data]);
+}
+
+/** 落一条任务作用域共享上下文，payload 里可携带 operationKey。 */
+async function seedContext(
+  pool: pg.Pool,
+  scopeId: string,
+  payload: unknown,
+  key = 'external',
+  scope: 'task' | 'project' = 'task',
+): Promise<void> {
+  await pool.query(`
+    INSERT INTO shared_contexts(id, scope, scope_id, project_id, key, version, payload)
+    VALUES ($1, $2, $3, 'project-1', $4, 1, $5)
+  `, [randomUUID(), scope, scopeId, key, payload]);
+}
+
+/**
+ * 评估入口：被测任务必须是数据库里真实存在的任务（红线核查会沿委派子树回查），
+ * 因此未显式给定 `taskId` 时先落一条未开始的 `queued` 任务——它不参与连续达标计数。
+ */
+async function evaluate(
   f: Fixture,
   workflow = WORKFLOW,
   extra: { taskId?: string; taskVersion?: number; verificationPassed?: boolean } & Record<string, unknown> = {},
 ) {
+  const taskId = extra.taskId ?? await seedTask(f.pool, 'queued', '2026-03-01T00:00:00Z', workflow);
   return f.policy.evaluateAutoRelease({
-    taskId: randomUUID(),
     taskVersion: 1,
     workflow,
     verificationPassed: true,
     ...extra,
+    taskId,
   });
 }
 
@@ -401,6 +479,231 @@ test('硬红线：不可逆外部副作用永久豁免自动放行并留痕', { 
     assertDecision(await evaluate(f, WORKFLOW, {
       hasExternalSideEffect: true, verificationPassed: false, estimatedCostMinor: 999999,
     }), 'blocked_irreversible');
+  } finally {
+    await f.close();
+  }
+});
+
+/**
+ * 生产适配器的默认动作白名单必须 100% 命中红线。
+ *
+ * 这里直接引用 `src/execution` 的真实常量而不是抄一份字符串：生产新增动作时这条
+ * 参数化断言会自动覆盖，`acp.settle-payment`、`git.tag` 这类漏判再也回不来。
+ */
+test('不可逆红线覆盖生产适配器的全部默认动作（参数化）', { skip }, () => {
+  const productionActions = [...DEFAULT_ACP_ALLOWED_ACTIONS, ...DEFAULT_GIT_AUTHORITY_ACTIONS];
+  assert.ok(productionActions.length >= 5, '至少覆盖 ACP 三条与 Git 两条');
+  for (const action of productionActions) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), true, action);
+    // 大小写与分隔符变体同样命中。
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action.toUpperCase()] }), true, action);
+    assert.equal(
+      isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action.replace(/[.-]/g, '/')] }), true, action);
+    assert.equal(
+      isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action.replace(/[.-]/g, '_')] }), true, action);
+    assert.equal(
+      isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action.replace(/[.-]/g, ' ')] }), true, action);
+    // 前后缀包裹不改变结论（真实写法里常带 `agent.` 前缀或 `.v1` 后缀）。
+    assert.equal(
+      isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [`agent.${action}.v1`] }), true, action);
+  }
+  // 历史上漏判的两条真实生产动作单独钉死。
+  assert.equal(isIrreversibleSideEffect({ workflow: 'any', actions: ['acp.settle-payment'] }), true);
+  assert.equal(isIrreversibleSideEffect({ workflow: 'any', actions: ['git.tag'] }), true);
+  for (const workflow of productionActions) {
+    assert.equal(isIrreversibleSideEffect({ workflow: `agent.${workflow}.v1` }), true, workflow);
+  }
+  // 生产 Webhook 动作由命名空间前缀覆盖。
+  for (const action of ['webhook.publish', 'webhook.notify', 'webhook']) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), true, action);
+  }
+});
+
+/**
+ * 红线宁严不松，但也不能把同前缀的正常动作误判成不可逆——误判会永久关闭一类
+ * 可逆工作流的自动放行，属于可用性回归。这里钉死分段边界语义。
+ */
+test('不可逆红线按点分段边界匹配：同前缀的正常动作不被误判', { skip }, () => {
+  for (const action of ['git.tagger', 'git.tags', 'acp.settler', 'acp.payments', 'acp.confirmer',
+    'webhookx.publish', 'externalize.write', 'git.pushx', 'local.write', 'release.activator']) {
+    assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: [action] }), false, action);
+  }
+  for (const workflow of ['local.jsonl-summary.v1', 'agent.lead-orchestrate.v1', 'xgit.tag.v1']) {
+    assert.equal(isIrreversibleSideEffect({ workflow }), false, workflow);
+  }
+  // 空值与非字符串动作不命中，也不抛错。
+  assert.equal(isIrreversibleSideEffect({ workflow: WORKFLOW, actions: ['', '   '] }), false);
+  assert.equal(isIrreversibleSideEffect({ workflow: '   ' }), false);
+});
+
+test('数据库核查：父工作流普通但子树里有外部审批时强制阻断', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    // 反例对照：普通任务、无任何外部痕迹 → 放行。
+    const clean = await seedTask(f.pool, 'running', '2026-01-02T00:00:00Z');
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: clean }), 'auto_approved');
+
+    // 父任务工作流完全普通，外部审批挂在委派子任务上。
+    const parent = await seedTask(f.pool, 'running', '2026-01-03T00:00:00Z');
+    const parentStep = await seedPlan(f.pool, parent);
+    const child = await seedTask(f.pool, 'running', '2026-01-03T01:00:00Z');
+    await seedPlan(f.pool, child);
+    await seedDelegation(f.pool, parent, parentStep, child);
+    await seedApproval(f.pool, child, 'external_action');
+
+    // 调用方不传 hasExternalSideEffect / actions：只靠数据库核查也必须阻断。
+    const blocked = await evaluate(f, WORKFLOW, { taskId: parent });
+    assertDecision(blocked, 'blocked_irreversible');
+    assert.match(blocked.reason, /external_action/);
+    assert.match(blocked.reason, /委派子树/);
+    assert.ok(blocked.auditId);
+
+    // 子任务自身直接评估同样阻断。
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: child }), 'blocked_irreversible');
+
+    // 递归：外部审批挂在孙子任务上，根任务的评估同样阻断，理由指向真正的孙子任务。
+    // （迁移 010 的 kind 枚举只有 external_action / budget / direction / delivery，
+    //  release_activate 作为词表内的写法由纯函数单测覆盖，这里走等价的外部动作审批。）
+    const root = await seedTask(f.pool, 'running', '2026-01-03T02:00:00Z');
+    const rootStep = await seedPlan(f.pool, root);
+    const mid = await seedTask(f.pool, 'running', '2026-01-03T03:00:00Z');
+    const midStep = await seedPlan(f.pool, mid);
+    const deep = await seedTask(f.pool, 'running', '2026-01-03T04:00:00Z');
+    await seedPlan(f.pool, deep);
+    await seedDelegation(f.pool, root, rootStep, mid, 'deleg-root-mid');
+    await seedDelegation(f.pool, mid, midStep, deep, 'deleg-mid-deep');
+    await seedApproval(f.pool, deep, 'external_action');
+    const rootVerdict = await evaluate(f, WORKFLOW, { taskId: root });
+    assertDecision(rootVerdict, 'blocked_irreversible');
+    assert.ok(rootVerdict.reason.includes(deep), '理由指向真正的孙子任务');
+  } finally {
+    await f.close();
+  }
+});
+
+test('数据库核查：子树声明 operationKey 或不可逆工作流时强制阻断', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    // 子任务事件里声明 operationKey（指向 ledger_operations 的外部副作用）。
+    const eventParent = await seedTask(f.pool, 'running', '2026-01-04T00:00:00Z');
+    const eventStep = await seedPlan(f.pool, eventParent);
+    const eventChild = await seedTask(f.pool, 'running', '2026-01-04T01:00:00Z');
+    await seedPlan(f.pool, eventChild);
+    await seedDelegation(f.pool, eventParent, eventStep, eventChild, 'deleg-event');
+    await seedEvent(f.pool, eventChild, { nested: { deeper: { operationKey: 'op-42' } } });
+    const eventVerdict = await evaluate(f, WORKFLOW, { taskId: eventParent });
+    assertDecision(eventVerdict, 'blocked_irreversible');
+    assert.match(eventVerdict.reason, /operationKey/);
+
+    // 子任务共享上下文里以 operationKeys 数组声明。
+    const contextParent = await seedTask(f.pool, 'running', '2026-01-05T00:00:00Z');
+    const contextStep = await seedPlan(f.pool, contextParent);
+    const contextChild = await seedTask(f.pool, 'running', '2026-01-05T01:00:00Z');
+    await seedPlan(f.pool, contextChild);
+    await seedDelegation(f.pool, contextParent, contextStep, contextChild, 'deleg-context');
+    await seedContext(f.pool, contextChild, { ledger: { operationKeys: ['op-99'] } });
+    const contextVerdict = await evaluate(f, WORKFLOW, { taskId: contextParent });
+    assertDecision(contextVerdict, 'blocked_irreversible');
+    assert.match(contextVerdict.reason, /shared_contexts/);
+
+    // 项目作用域上下文但显式以子树任务为 rootTaskId：与 Trace 钻取同口径，同样阻断。
+    const projectParent = await seedTask(f.pool, 'running', '2026-01-05T02:00:00Z');
+    await seedContext(
+      f.pool, 'project-1', { rootTaskId: projectParent, operationKey: 'op-project' }, 'external', 'project');
+    const projectVerdict = await evaluate(f, WORKFLOW, { taskId: projectParent });
+    assertDecision(projectVerdict, 'blocked_irreversible');
+    assert.match(projectVerdict.reason, /rootTaskId|shared_contexts/);
+
+    // 子任务自身工作流名命中不可逆词表（父任务工作流普通）。
+    const workflowParent = await seedTask(f.pool, 'running', '2026-01-06T00:00:00Z');
+    const workflowStep = await seedPlan(f.pool, workflowParent);
+    const workflowChild = await seedTask(f.pool, 'running', '2026-01-06T01:00:00Z', 'release.activate.v1');
+    await seedPlan(f.pool, workflowChild);
+    await seedDelegation(f.pool, workflowParent, workflowStep, workflowChild, 'deleg-workflow');
+    const workflowVerdict = await evaluate(f, WORKFLOW, { taskId: workflowParent });
+    assertDecision(workflowVerdict, 'blocked_irreversible');
+    assert.match(workflowVerdict.reason, /release\.activate\.v1/);
+
+    // 正常字段名（非 operationKey）不得误伤。
+    const decoyParent = await seedTask(f.pool, 'running', '2026-01-07T00:00:00Z');
+    const decoyStep = await seedPlan(f.pool, decoyParent);
+    const decoyChild = await seedTask(f.pool, 'running', '2026-01-07T01:00:00Z');
+    await seedPlan(f.pool, decoyChild);
+    await seedDelegation(f.pool, decoyParent, decoyStep, decoyChild, 'deleg-decoy');
+    await seedEvent(f.pool, decoyChild, { operationKeyish: 'op-x', note: '普通字段' });
+    assertDecision(await evaluate(f, WORKFLOW, { taskId: decoyParent }), 'auto_approved');
+
+    // 调用方显式声明 hasExternalSideEffect: false 不能关掉数据库核查。
+    await seedEvent(f.pool, decoyChild, { operationKey: 'op-close' });
+    const explicitFalse = await evaluate(f, WORKFLOW, {
+      taskId: decoyParent, hasExternalSideEffect: false,
+    });
+    assertDecision(explicitFalse, 'blocked_irreversible');
+    assert.match(explicitFalse.reason, /operationKey/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('数据库核查：异常委派数据（自环/超深链）一律 fail-closed 且不拖死', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    // 自环：自己委派自己。正常业务不会出现，但异常数据不能让判定挂住或漏判。
+    const selfLoop = await seedTask(f.pool, 'running', '2026-01-02T00:00:00Z');
+    const selfStep = await seedPlan(f.pool, selfLoop);
+    await seedDelegation(f.pool, selfLoop, selfStep, selfLoop, 'deleg-self');
+    const selfVerdict = await evaluate(f, WORKFLOW, { taskId: selfLoop });
+    assertDecision(selfVerdict, 'auto_approved');
+
+    // 超深链：深度超过上限时，更深的节点未被核查，必须 fail-closed 而不是静默放行。
+    let previous = await seedTask(f.pool, 'running', '2026-01-03T00:00:00Z');
+    let previousStep = await seedPlan(f.pool, previous);
+    const chain = [previous];
+    for (let index = 0; index < 34; index += 1) {
+      const at = new Date(Date.UTC(2026, 0, 4, 0, 0, index)).toISOString();
+      const child = await seedTask(f.pool, 'running', at);
+      const childStep = await seedPlan(f.pool, child);
+      await seedDelegation(f.pool, previous, previousStep, child, `deleg-chain-${index}`);
+      previous = child;
+      previousStep = childStep;
+      chain.push(child);
+    }
+    const deepVerdict = await evaluate(f, WORKFLOW, { taskId: chain[0]! });
+    assertDecision(deepVerdict, 'blocked_irreversible');
+    assert.match(deepVerdict.reason, /深度超过/);
+  } finally {
+    await f.close();
+  }
+});
+
+test('数据库核查：任务不存在时 fail-closed 拒绝', { skip }, async () => {
+  const f = await fixture();
+  try {
+    // 策略与连续达标全部满足；只有「任务查无记录」这一条不满足。
+    await enablePolicy(f, { minConsecutivePasses: 1 });
+    await seedTask(f.pool, 'delivered', '2026-01-01T00:00:00Z');
+
+    const missing = await f.policy.evaluateAutoRelease({
+      taskId: randomUUID(), taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+    });
+    assertDecision(missing, 'blocked_irreversible');
+    assert.match(missing.reason, /不存在/);
+
+    // 调用方自报「无外部副作用」也不能推翻 fail-closed。
+    const stillMissing = await f.policy.evaluateAutoRelease({
+      taskId: randomUUID(), taskVersion: 1, workflow: WORKFLOW, verificationPassed: true,
+      hasExternalSideEffect: false,
+    });
+    assertDecision(stillMissing, 'blocked_irreversible');
   } finally {
     await f.close();
   }
