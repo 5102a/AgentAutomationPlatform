@@ -799,11 +799,11 @@ test('账本守卫适配器：审批/账本未放行即拒绝，未知状态只�
       scope: 'scope', budgetAccount: 'acct', amountMinor: 1, approvalId: 'appr-9', payload: {},
     });
     const blocked = createLedgerDomainPluginActionGuard({
+      async reserve() {
+        calls.push('reserve');
+        return { status: 'blocked_unapproved', operationKey: 'op-1', reason: '审批未通过' };
+      },
       executor: {
-        async execute() {
-          calls.push('execute');
-          return { status: 'blocked_unapproved', operationKey: 'op-1', reason: '审批未通过' };
-        },
         async reconcile() {
           calls.push('reconcile');
           return { status: 'succeeded', operationKey: 'op-1' };
@@ -817,13 +817,14 @@ test('账本守卫适配器：审批/账本未放行即拒绝，未知状态只�
         && error.reason === 'external_action_blocked'
         && error.message.includes('审批未通过'),
     );
-    assert.deepEqual(calls, ['execute']);
+    assert.deepEqual(calls, ['reserve']);
 
     const allowed = createLedgerDomainPluginActionGuard({
+      async reserve() {
+        calls.push('reserve-ok');
+        return { status: 'reserved', operationKey: 'op-1' };
+      },
       executor: {
-        async execute() {
-          return { status: 'succeeded', operationKey: 'op-1' };
-        },
         async reconcile() {
           calls.push('reconcile');
           return { status: 'succeeded', operationKey: 'op-1' };
@@ -1051,4 +1052,345 @@ test('不存在插件根目录时 fail-closed 报 plugin_root_missing', async ()
     () => loadDomainPlugins(join(tmpdir(), `aap-domain-plugin-missing-${randomUUID()}`)),
     (error: unknown) => error instanceof DomainPluginError && error.reason === 'plugin_root_missing',
   );
+});
+
+// ---------------------------------------------------------------------------
+// 9. P1-1：超时强杀必须带走整棵进程树（Win32 Job Object）。
+//
+// 事故形态：插件在超时前派生了孙进程（例如它自己再拉起一个辅助进程）。旧实现
+// 走 exec-argv，只杀掉直接子进程，孙进程成为孤儿继续跑——既泄漏资源，也可能
+// 继续对外部世界产生影响。这里让插件在死循环前先派生一个长期存活的孙进程，
+// 断言超时后**孙进程 PID 也必须消失**，且运行器不残留任何临时目录。
+// ---------------------------------------------------------------------------
+
+const GRANDCHILD_SOURCE = `
+const { writeFileSync } = require('node:fs');
+writeFileSync(process.argv[2], String(process.pid));
+setInterval(() => {}, 1000);
+`;
+
+const TREE_HANG_SOURCE = `
+import { spawn } from 'node:child_process';
+import { readFile, writeFile } from 'node:fs/promises';
+import { join } from 'node:path';
+const args = process.argv.slice(2);
+const read = flag => args[args.indexOf(flag) + 1];
+const envelope = JSON.parse(await readFile(read('--input'), 'utf8'));
+const root = envelope.payload.text;
+// 派生一个长期存活的孙进程，并把它的 PID 交给测试进程核对。
+const grandchild = spawn(process.execPath, [join(root, 'grandchild.cjs'), join(root, 'grandchild.pid')], {
+  detached: false, windowsHide: true, stdio: 'ignore',
+});
+writeFile(join(root, 'plugin.pid'), String(process.pid), 'utf8');
+writeFile(join(root, 'child.pid'), String(grandchild.pid), 'utf8');
+for (;;) { /* 死循环：只能被外部强杀 */ }
+`;
+
+test('超时插件派生的孙进程也随整棵进程树一起消失（Job Object）', async (t) => {
+  if (windowsSkip) return t.skip(windowsSkip);
+  const folder = await tempPluginRoot();
+  const marker = await mkdtemp(join(TEMP_ROOT, 'aap-domain-plugin-tree-'));
+  const before = new Set(await pluginEntries());
+  try {
+    // 孙进程脚本放在插件目录**之外**的标记目录里：它不属于插件，也不应跑完。
+    await writeFile(join(marker, 'grandchild.cjs'), GRANDCHILD_SOURCE, 'utf8');
+    await writePlugin(folder, {
+      pluginId: 'treehang', workflow: 'plugin.treehang.v1', kind: 'readonly-local',
+      runSource: TREE_HANG_SOURCE, timeoutMs: 2000,
+    });
+    const registry = await loadDomainPlugins(folder);
+    const plugin = loadedOf(registry, 'plugin.treehang.v1');
+    const started = Date.now();
+    await assert.rejects(
+      () => runPluginEntry(plugin, { text: marker }, { pythonw }),
+      (error: unknown) => error instanceof DomainPluginError && error.reason === 'plugin_timeout',
+    );
+    const elapsed = Date.now() - started;
+    assert.ok(elapsed < 40_000, `整树强杀耗时异常：${elapsed}ms`);
+
+    // 运行器必须真的清理掉它自己创建的隔离目录。
+    const leftovers = (await pluginEntries()).filter(name => !before.has(name) && name !== basename(marker));
+    assert.deepEqual(leftovers, [], `运行器残留临时目录：${leftovers.join(', ')}`);
+
+    // 插件自己、以及它派生的孙进程，都必须在强杀后消失。
+    const pluginPid = Number((await readFile(join(marker, 'plugin.pid'), 'utf8')).trim());
+    const grandchildPid = Number((await readFile(join(marker, 'child.pid'), 'utf8')).trim());
+    assert.ok(Number.isInteger(pluginPid) && pluginPid > 0, '插件未写下自己的 PID');
+    assert.ok(Number.isInteger(grandchildPid) && grandchildPid > 0, '插件未写下孙进程 PID');
+    assert.equal(await waitUntilDead(pluginPid, 10_000), true, `插件进程 ${pluginPid} 在强杀后仍然存活`);
+    assert.equal(
+      await waitUntilDead(grandchildPid, 10_000), true,
+      `孙进程 ${grandchildPid} 在强杀后仍然存活（整棵进程树未被回收）`);
+    assert.throws(() => process.kill(grandchildPid, 0), /ESRCH/);
+  } finally {
+    // 兜底：断言失败时把可能残活的孙进程收掉，避免污染后续用例。
+    for (const name of ['plugin.pid', 'child.pid']) {
+      const text = await readFile(join(marker, name), 'utf8').catch(() => null);
+      const pid = Number((text ?? '').trim());
+      if (Number.isInteger(pid) && pid > 0 && alive(pid)) {
+        try { process.kill(pid, 'SIGKILL'); } catch { /* 已经退出 */ }
+      }
+    }
+    await dispose(folder);
+    await rm(marker, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 10. P1-8：核验与执行之间不再有 TOCTOU 窗口。
+//
+// 事故形态：旧实现先按路径算摘要、再按同一路径启动子进程；两者之间文件被改写，
+// 跑起来的就是未核验的内容。新实现一次性读入内存、核对摘要，执行的是这份字节
+// 在本次运行目录里的只读副本。这里不改写文件，而是直接断言「执行的工作目录里
+// 存在只读入口副本，且它的内容与已核验字节一致」——这正是消除窗口的机制。
+// ---------------------------------------------------------------------------
+
+test('执行的是已核验字节的只读副本，运行目录里不留可写原路径', async (t) => {
+  if (windowsSkip) return t.skip(windowsSkip);
+  const folder = await tempPluginRoot();
+  const marker = await mkdtemp(join(TEMP_ROOT, 'aap-domain-plugin-copy-'));
+  const before = new Set(await pluginEntries());
+  try {
+    // 插件把自己的 argv[1]（入口路径）、内容摘要与权限回写出来，供测试核对。
+    const introspect = `
+import { createHash } from 'node:crypto';
+import { readFile, stat, writeFile } from 'node:fs/promises';
+const args = process.argv.slice(2);
+const read = flag => args[args.indexOf(flag) + 1];
+const envelope = JSON.parse(await readFile(read('--input'), 'utf8'));
+const self = await readFile(process.argv[1]);
+const info = await stat(process.argv[1]);
+const output = {
+  schema: 'domain-plugin-result-v1',
+  output: {
+    entryArg: process.argv[1],
+    cwd: process.cwd(),
+    sha256: createHash('sha256').update(self).digest('hex'),
+    writable: (info.mode & 0o200) !== 0,
+    marker: envelope.payload.text,
+  },
+};
+await writeFile(read('--output'), JSON.stringify(output), { encoding: 'utf8', flag: 'wx' });
+`;
+    await writePlugin(folder, {
+      pluginId: 'copied', workflow: 'plugin.copied.v1', kind: 'readonly-local',
+      runSource: introspect,
+    });
+    const registry = await loadDomainPlugins(folder);
+    const plugin = loadedOf(registry, 'plugin.copied.v1');
+    const result = await runPluginEntry(plugin, { text: marker }, { pythonw });
+
+    const entryArg = String(result.output.entryArg);
+    const cwd = String(result.output.cwd);
+    // 执行的是运行目录里的副本，而不是插件发布目录里的原文件。
+    assert.notEqual(resolve(entryArg), resolve(plugin.entryPath), '不得直接执行插件发布目录里的原文件');
+    assert.equal(entryArg.startsWith(tmpdir()), true, `入口副本不在临时根下：${entryArg}`);
+    assert.equal(cwd.startsWith(tmpdir()), true, `cwd 不在临时根下：${cwd}`);
+    // 副本内容与已核验的入口字节逐字节一致：插件自算的原始 SHA-256 必须等于源码字节，
+    // 而 LF 归一口径的摘要又必须等于清单声明的摘要（两者同时成立才说明没被改写）。
+    assert.equal(
+      result.output.sha256,
+      createHash('sha256').update(introspect, 'utf8').digest('hex'),
+      '插件实际执行的字节必须正是本次读入内存并核验过的那一份');
+    assert.equal(domainPluginSha256Bytes(await readFile(plugin.entryPath)), plugin.manifest.entrySha256);
+    assert.equal(result.entrySha256, plugin.manifest.entrySha256);
+    // 只读权限（0o444）：平台运行期不会再写它，插件也不该能改。
+    if (process.platform !== 'win32') {
+      assert.equal(result.output.writable, false, '入口副本必须是只读');
+    }
+    // 插件发布目录里的原文件未被改动。
+    assert.equal(lfSha256(await readFile(plugin.entryPath, 'utf8')), plugin.manifest.entrySha256);
+
+    // 运行目录被清理干净。
+    const leftovers = (await pluginEntries()).filter(name => !before.has(name) && name !== basename(marker));
+    assert.deepEqual(leftovers, [], `运行器残留临时目录：${leftovers.join(', ')}`);
+  } finally {
+    await dispose(folder);
+    await rm(marker, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 11. P1-2：授权阶段绝不触发真实外部 dispatch。
+//
+// 事故形态：`authorize` 直接调 `executor.execute`，而它内部会真的发出外部请求，
+// 随后插件自己也执行一次 → 同一笔外部动作被发了两次。授权阶段只允许审批门禁 +
+// 账本预留；这里把适配器的 dispatch 计数钉在 0。
+// ---------------------------------------------------------------------------
+
+test('authorize 只做审批与账本预留，绝不调用外部 adapter.dispatch', async () => {
+  const folder = await tempPluginRoot();
+  try {
+    await writePlugin(folder, {
+      pluginId: 'charge', workflow: 'plugin.charge.v1', kind: 'external-action',
+      runSource: AUDIT_LIKE_SOURCE,
+      inputFields: [
+        { name: 'text', type: 'string', required: true },
+        { name: 'approvalId', type: 'string', required: true },
+      ],
+    });
+    const registry = await loadDomainPlugins(folder);
+    const plugin = loadedOf(registry, 'plugin.charge.v1');
+    const context: DomainPluginActionContext = {
+      plugin,
+      claim: {
+        taskId: randomUUID(), stepId: randomUUID(), key: 'execute',
+        capability: 'plugin.charge.v1.execute', version: 1, attempt: 1,
+        input: { text: 'x', approvalId: 'appr-2' }, upstreams: {},
+      },
+      payload: { text: 'x', approvalId: 'appr-2' },
+      approvalId: 'appr-2',
+      inputSha256: 'c'.repeat(64),
+    };
+    const request = () => ({
+      key: 'op-2', externalRequestId: 'req-2', authorizationId: 'auth-2', subject: 'worker',
+      taskId: context.claim.taskId, domain: 'acp' as const, action: 'acp.settle-payment',
+      scope: 'scope', budgetAccount: 'acct', amountMinor: 5, approvalId: 'appr-2', payload: {},
+    });
+    // 真实形态的适配器替身：dispatch 一被调用就留下计数。
+    let adapterDispatchCount = 0;
+    let approvalGateChecks = 0;
+    let reserveCalls = 0;
+    const guard = createLedgerDomainPluginActionGuard({
+      async reserve() {
+        // 真实实现里这里是 createGuardedExternalExecutor 的「审批门禁 + PgLedger.reserve」
+        // 部分；这里只核对调用路径，不重复实现账本。
+        reserveCalls += 1;
+        approvalGateChecks += 1;
+        return { status: 'reserved', operationKey: 'op-2' };
+      },
+      executor: {
+        // 若授权阶段走到了执行器，它会先 dispatch——必须永不发生。
+        async reconcile() {
+          adapterDispatchCount += 1;
+          return { status: 'succeeded', operationKey: 'op-2' };
+        },
+      },
+      request,
+    });
+    const authorized = await guard.authorize(context);
+    assert.deepEqual(authorized, { operationKey: 'op-2' });
+    assert.equal(reserveCalls, 1, '授权阶段必须走一次账本预留');
+    assert.equal(approvalGateChecks, 1, '授权阶段必须先过审批门禁');
+    assert.equal(adapterDispatchCount, 0, '授权阶段绝不得调用外部 adapter.dispatch');
+
+    // 插件执行成功之后才进入收敛，此时也绝不重发：没有回执编号时走只读对账。
+    await guard.settle(context, { status: 'succeeded', outputSha256: 'd'.repeat(64) });
+    assert.equal(adapterDispatchCount, 1, '成功收敛在缺少真实回执时只能走只读对账');
+  } finally {
+    await dispose(folder);
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 12. P1-10：插件外部动作已成功、账本收敛失败时，不得让步骤抛错进入重试。
+//
+// 事故形态：`settle` 抛错 → 步骤失败 → 队列重试 → 再次 authorize 并重跑插件，
+// 同一笔外部动作被真实地又发一次。正确行为是把收敛异常如实记在回执里
+// （`settled: false` / `settleStatus: 'unsettled'` / `settleError`）交给对账，
+// 步骤本身照常成功。
+// ---------------------------------------------------------------------------
+
+test('settle 失败时执行步骤照常成功，并把未收敛状态如实写进回执', async (t) => {
+  if (windowsSkip) return t.skip(windowsSkip);
+  const folder = await tempPluginRoot();
+  const artifacts = await mkdtemp(join(tmpdir(), 'aap-domain-artifacts-'));
+  try {
+    await writePlugin(folder, {
+      pluginId: 'charge', workflow: 'plugin.charge.v1', kind: 'external-action',
+      runSource: AUDIT_LIKE_SOURCE,
+      inputFields: [
+        { name: 'text', type: 'string', required: true },
+        { name: 'approvalId', type: 'string', required: true },
+      ],
+    });
+    const registry = await loadDomainPlugins(folder);
+    const plugin = loadedOf(registry, 'plugin.charge.v1');
+    const calls: string[] = [];
+    const guard: DomainPluginActionGuard = {
+      id: 'test-guard',
+      async authorize(context: DomainPluginActionContext) {
+        calls.push(`authorize:${context.approvalId}`);
+        return { operationKey: `op:${context.claim.stepId}` };
+      },
+      async settle(_context, result) {
+        calls.push(`settle:${result.status}`);
+        throw new Error('账本暂时不可用');
+      },
+    };
+    const built = buildPluginWorkflows([plugin], { artifactDir: artifacts, externalActionGuard: guard });
+    // 关键：runWorkflow 会在任何一步抛错时直接失败；这里必须完整跑到 verify。
+    const outputs = await runWorkflow(
+      built, 'plugin.charge.v1', { text: 'x', approvalId: 'appr-3' }, built.capabilities,
+    );
+    assert.deepEqual(calls, ['authorize:appr-3', 'settle:succeeded'], '只授权、只收敛一次，绝不因收敛失败重跑');
+    const executed = outputs.get('execute')!;
+    const action = executed.action as Record<string, unknown>;
+    assert.equal(action.approvalId, 'appr-3');
+    assert.equal(action.status, 'authorized');
+    assert.equal(action.settled, false, '收敛失败必须如实标记为未结算');
+    assert.equal(action.settleStatus, 'unsettled');
+    assert.match(String(action.settleError), /账本暂时不可用/);
+    // 产物链路不受影响：verify 仍写出可验回执，落盘产物里带上外部动作上下文。
+    const report = outputs.get('verify')!;
+    assert.equal(report.workflow, 'plugin.charge.v1');
+    const delivered = JSON.parse(
+      await readFile(join(artifacts, `${String(report.artifactId)}.json`), 'utf8'),
+    ) as { action?: Record<string, unknown> };
+    assert.equal(delivered.action?.settleStatus, 'unsettled');
+    assert.equal(delivered.action?.settled, false);
+  } finally {
+    await dispose(folder);
+    await disposeTmp(artifacts, 'aap-domain-artifacts-');
+  }
+});
+
+test('settle 成功时回执标记 settled，并带上插件返回的真实回执编号', async (t) => {
+  if (windowsSkip) return t.skip(windowsSkip);
+  const folder = await tempPluginRoot();
+  const artifacts = await mkdtemp(join(tmpdir(), 'aap-domain-artifacts-'));
+  try {
+    // 这个插件产物里带 receiptId，模拟真实外部系统返回的回执编号。
+    const withReceipt = `
+import { readFile, writeFile } from 'node:fs/promises';
+const args = process.argv.slice(2);
+const read = flag => args[args.indexOf(flag) + 1];
+await readFile(read('--input'), 'utf8');
+const output = { schema: 'domain-plugin-result-v1', output: { receiptId: 'ext-receipt-42', ok: true } };
+await writeFile(read('--output'), JSON.stringify(output), { encoding: 'utf8', flag: 'wx' });
+`;
+    await writePlugin(folder, {
+      pluginId: 'charge', workflow: 'plugin.charge.v1', kind: 'external-action',
+      runSource: withReceipt,
+      inputFields: [
+        { name: 'text', type: 'string', required: true },
+        { name: 'approvalId', type: 'string', required: true },
+      ],
+    });
+    const registry = await loadDomainPlugins(folder);
+    const plugin = loadedOf(registry, 'plugin.charge.v1');
+    const settled: { receiptId?: string; outputSha256: string }[] = [];
+    const guard: DomainPluginActionGuard = {
+      id: 'test-guard',
+      async authorize() {
+        return { operationKey: 'op-42' };
+      },
+      async settle(_context, result) {
+        settled.push({ ...result });
+      },
+    };
+    const built = buildPluginWorkflows([plugin], { artifactDir: artifacts, externalActionGuard: guard });
+    const outputs = await runWorkflow(
+      built, 'plugin.charge.v1', { text: 'x', approvalId: 'appr-4' }, built.capabilities,
+    );
+    assert.equal(settled.length, 1);
+    assert.equal(settled[0]!.receiptId, 'ext-receipt-42', '回执编号必须来自插件返回的真实值');
+    const action = outputs.get('execute')!.action as Record<string, unknown>;
+    assert.equal(action.settled, true);
+    assert.equal(action.settleStatus, 'settled');
+    assert.equal(action.settleError, undefined);
+  } finally {
+    await dispose(folder);
+    await disposeTmp(artifacts, 'aap-domain-artifacts-');
+  }
 });

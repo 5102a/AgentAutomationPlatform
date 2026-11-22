@@ -449,3 +449,159 @@ test('concurrent workers never double-claim and a dead worker is reaped within s
     await db.dispose();
   }
 });
+
+// ---------------------------------------------------------------------------
+// 7. 长步骤保活：轻量心跳让「健康但长时间在跑」的 Worker 绝不被误判死亡。
+//
+// 这是 P0-3 / P1-9 的同源回归：真实事故形态是 Worker 执行 30s+ 长步骤，期间
+// `reapDeadWorkerLeases` 按 staleAfterMs 判它失联，把它的在途步骤强行交还，
+// 活着但慢的 Worker 于是被自己的回收逻辑「抢走」手里的活。语义要求：只要心跳
+// 新鲜，回收既不置 `stopped`，也不释放它的步骤租约；同时必须保住原有强杀语义
+// ——真正失联的 Worker 依旧在秒级被接管（下面的对照组与上一条用例都覆盖）。
+// ---------------------------------------------------------------------------
+
+test('持续保活的长步骤 Worker 不会被回收置 stopped，也不会被释放租约', { skip }, async () => {
+  const db = await isolated();
+  const longStep: Workflow = {
+    key: 'test.long.v1',
+    steps: [{ key: 'slow', capability: 'cap.long', needs: [] }],
+    deliveryStep: 'slow',
+  };
+  // 阈值取小值，让 3×staleAfterMs 的墙钟时间保持在用例可接受的量级。
+  const staleAfterMs = 400;
+  const reaper = db.open('reaper');
+  const worker = db.open('worker');
+  try {
+    await migrate(reaper.pool);
+    await worker.registry.registerOrHeartbeat({
+      workerId: 'w-long', host: 'box', pid: 501,
+      capabilities: ['cap.long'], maxConcurrency: 1,
+      metadata: { role: 'long-step' },
+    });
+    const taskId = randomUUID();
+    await worker.tasks.submit(taskId, { title: 'Long step', input: {} }, longStep);
+    const claim = await worker.registry.claimFairStep({ workerId: 'w-long', leaseMs: 120_000 });
+    assert.ok(claim, '长步骤 Worker 必须先领到一单');
+    assert.equal(claim.key, 'slow');
+
+    // 另一条连接扮演「别的 Worker 的回收循环」，持续跑真实的 reapDeadWorkerLeases。
+    // 参考时间不显式传入：回收判定必须走数据库的 clock_timestamp()，即真实时钟。
+    const started = Date.now();
+    const rounds: { round: number; reapedWorkers: string[]; releasedStepCount: number }[] = [];
+    while (Date.now() - started < 3 * staleAfterMs) {
+      // 在途健康 Worker 的保活：只刷 last_heartbeat_at，绝不改状态或元数据。
+      assert.equal(await worker.registry.heartbeat('w-long'), true, '保活必须命中未停机的记录');
+      const outcome = await reaper.registry.reapDeadWorkerLeases({ staleAfterMs });
+      rounds.push({
+        round: rounds.length + 1,
+        reapedWorkers: [...outcome.reapedWorkers],
+        releasedStepCount: outcome.releasedStepCount,
+      });
+      await new Promise(resolve => setTimeout(resolve, Math.floor(staleAfterMs / 4)));
+    }
+    assert.ok(rounds.length >= 3, `必须真的跑过多次回收，实际 ${rounds.length} 轮`);
+    for (const round of rounds) {
+      assert.deepEqual(round.reapedWorkers, [], `第 ${round.round} 轮不得回收在途健康 Worker`);
+      assert.equal(round.releasedStepCount, 0, `第 ${round.round} 轮不得释放任何租约`);
+    }
+
+    // 数据库侧的真实信号：仍是 active、在途仍是 1、所有权映射仍在、元数据完好。
+    const { rows: [row] } = await reaper.pool.query<{
+      status: string; inflight: number; metadata: Record<string, unknown>;
+    }>('SELECT status, inflight, metadata FROM worker_heartbeats WHERE worker_id=$1', ['w-long']);
+    assert.equal(row!.status, 'active', '健康 Worker 必须保持 active');
+    assert.equal(row!.inflight, 1, '在途计数不得被回收清零');
+    assert.deepEqual(row!.metadata, { role: 'long-step' }, '保活不得改写元数据');
+    const { rows: [lease] } = await reaper.pool.query<{ n: number }>(
+      "SELECT count(*)::int AS n FROM worker_step_leases WHERE worker_id='w-long'");
+    assert.equal(lease!.n, 1, '所有权映射不得被回收摘掉');
+    const { rows: [alive] } = await reaper.pool.query<{ alive: boolean }>(`
+      SELECT status <> 'stopped' AND last_heartbeat_at >= clock_timestamp() - $1::bigint * interval '1 millisecond' AS alive
+      FROM worker_heartbeats WHERE worker_id='w-long'
+    `, [staleAfterMs]);
+    assert.equal(alive!.alive, true, '保活之后必须仍判为存活');
+
+    // 租约本身也没有被提前到过去：长步骤仍由它合法持有。
+    assert.equal(await worker.tasks.renew(claim, 120_000), true, '保活期间租约必须仍然有效');
+
+    // 对照组：同一套回收在「停止保活」之后必须立刻判死并交还——证明上面的放行
+    // 不是因为判定被放宽，而是保活真的在发生。
+    await reaper.pool.query(
+      "UPDATE worker_heartbeats SET last_heartbeat_at = clock_timestamp() - interval '10 seconds' WHERE worker_id='w-long'");
+    const killed = await reaper.registry.reapDeadWorkerLeases({ staleAfterMs });
+    assert.deepEqual(killed.reapedWorkers, ['w-long'], '停止保活后必须被如实判死');
+    assert.equal(killed.releasedStepCount, 1, '判死后交还它的在途步骤');
+    // 停机是终态：停机后的心跳不得复活。
+    assert.equal(await worker.registry.heartbeat('w-long'), false, '停机后保活必须返回 false');
+    const { rows: [after] } = await reaper.pool.query<{ status: string }>(
+      'SELECT status FROM worker_heartbeats WHERE worker_id=$1', ['w-long']);
+    assert.equal(after!.status, 'stopped', '已经停机的记录不得被保活复活');
+  } finally {
+    await db.dispose();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 8. 省略 metadata 的心跳不得抹掉已记录的元数据（P1-9）。
+// ---------------------------------------------------------------------------
+
+test('registerOrHeartbeat 省略 metadata（以及 releaseSha）时保留库内现值', { skip }, async () => {
+  const db = await isolated();
+  const primary = db.open('primary');
+  try {
+    await migrate(primary.pool);
+    const original = { backend: 'local', zone: 'cn-east', slots: [1, 2] };
+    const registered = await primary.registry.registerOrHeartbeat({
+      workerId: 'w-meta', host: 'box-1', pid: 900,
+      capabilities: ['cap.a'], maxConcurrency: 2,
+      releaseSha: 'f'.repeat(40),
+      metadata: original,
+    });
+    assert.deepEqual(registered.metadata, original);
+
+    // 1) 完全省略 metadata / releaseSha：两者都必须原样保留。
+    const bare = await primary.registry.registerOrHeartbeat({
+      workerId: 'w-meta', host: 'box-1', pid: 900, capabilities: ['cap.a'], maxConcurrency: 2,
+    });
+    assert.deepEqual(bare.metadata, original, '省略 metadata 的心跳不得清空已记录的元数据');
+    assert.equal(bare.releaseSha, 'f'.repeat(40), '省略 releaseSha 的心跳不得清空已记录的 SHA');
+
+    // 2) 显式传 null 等价于省略（不会把 metadata 写坏）。
+    const explicitNull = await primary.registry.registerOrHeartbeat({
+      workerId: 'w-meta', host: 'box-1', pid: 900, capabilities: ['cap.a'], maxConcurrency: 2,
+      metadata: null as unknown as undefined,
+    });
+    assert.deepEqual(explicitNull.metadata, original);
+
+    // 3) 显式给出（含空对象）才是一次真实写入。
+    const replaced = await primary.registry.registerOrHeartbeat({
+      workerId: 'w-meta', host: 'box-1', pid: 900, capabilities: ['cap.a'], maxConcurrency: 2,
+      metadata: { backend: 'herdr' },
+    });
+    assert.deepEqual(replaced.metadata, { backend: 'herdr' }, '显式元数据必须真正写入');
+    const cleared = await primary.registry.registerOrHeartbeat({
+      workerId: 'w-meta', host: 'box-1', pid: 900, capabilities: ['cap.a'], maxConcurrency: 2,
+      metadata: {},
+    });
+    assert.deepEqual(cleared.metadata, {}, '显式空对象是一次真实的「清空」，必须被尊重');
+
+    // 4) 轻量 heartbeat 绝不触碰 metadata / release_sha / capabilities / inflight。
+    await primary.registry.registerOrHeartbeat({
+      workerId: 'w-meta', host: 'box-1', pid: 900, capabilities: ['cap.a'], maxConcurrency: 2,
+      metadata: { backend: 'local' },
+    });
+    assert.equal(await primary.registry.heartbeat('w-meta'), true);
+    const { rows: [row] } = await primary.pool.query<{
+      metadata: Record<string, unknown>; release_sha: string | null; capabilities: string[]; inflight: number;
+    }>('SELECT metadata, release_sha, capabilities, inflight FROM worker_heartbeats WHERE worker_id=$1', ['w-meta']);
+    assert.deepEqual(row!.metadata, { backend: 'local' });
+    assert.equal(row!.release_sha, 'f'.repeat(40));
+    assert.deepEqual(row!.capabilities, ['cap.a']);
+    assert.equal(row!.inflight, 0);
+
+    // 5) 心跳入参校验仍然 fail-closed。
+    await assert.rejects(() => primary.registry.heartbeat(''), WorkerRegistryError);
+  } finally {
+    await db.dispose();
+  }
+});

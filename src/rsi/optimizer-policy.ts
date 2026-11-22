@@ -47,6 +47,11 @@ export const OPTIMIZER_TRACK_ORDER = [
  */
 export const OPTIMIZER_STOP_THRESHOLD_MIN = 2;
 export const OPTIMIZER_STOP_THRESHOLD_MAX = 5;
+/**
+ * 默认熔断基线：连续拒绝达到这个数就停止该轨。它也是「收紧 / 放宽」的分界——
+ * 提案把阈值调到基线以上（更晚熔断、更宽松）必须人工确认，收紧或维持可以自动通过。
+ */
+export const OPTIMIZER_STOP_THRESHOLD_BASELINE = 3;
 
 /** 单轨权重上限。只用于跨轨预算重配提案，超过该值即视为异常载荷。 */
 export const OPTIMIZER_MAX_TRACK_WEIGHT = 10;
@@ -884,6 +889,10 @@ export function auditOptimizerProposal(input: unknown): OptimizerAuditResult {
       );
     } else {
       normalizedChanges = { stopThreshold: threshold };
+      // 方向性：默认基线是 3，阈值越大 = 越晚熔断 = 越宽松。收紧或维持（2、3）
+      // 是安全方向，可以自动通过；任何把熔断放得更松的调参都必须人工确认，
+      // 否则优化器可以自己一点点把熔断挪到安全区间的上限。
+      requiresHumanApproval = threshold > OPTIMIZER_STOP_THRESHOLD_BASELINE;
     }
   } else if (kind === 'modify_file') {
     fieldMismatch([

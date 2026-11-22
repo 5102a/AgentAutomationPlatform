@@ -297,9 +297,14 @@ export class PgWorkerRegistry {
   /**
    * 注册或刷新心跳（UPSERT）。
    *
-   * 已存在时只刷新主机、能力、并发上限与元数据，并保留 `started_at`、`status`
-   * 与在途计数（除非显式传入 `inflight`）。`status` 刻意不出现在更新列里，
-   * 排水与停机因此是粘性的。
+   * 已存在时只刷新主机、能力、并发上限，并保留 `started_at`、`status` 与在途计数
+   * （除非显式传入 `inflight`）。`status` 刻意不出现在更新列里，排水与停机因此是
+   * 粘性的。
+   *
+   * 可选字段一律「省略即保留」：`release_sha` 与 `metadata` 只有在本次调用**显式
+   * 提供**时才更新（与迁移 014 的 UPSERT 语义同型）。否则一次随手的心跳或一次
+   * 只带能力集合的重注册就会把发布 SHA / 运维元数据悄悄抹成空，事后无法分辨
+   * 「确实没配」与「被心跳清掉了」。
    */
   async registerOrHeartbeat(input: RegisterWorkerInput): Promise<WorkerRecord> {
     if (!input || typeof input !== 'object') throw new WorkerRegistryError('Worker 注册参数不能为空。');
@@ -315,14 +320,18 @@ export class PgWorkerRegistry {
     const releaseSha = input.releaseSha === undefined || input.releaseSha === null
       ? null
       : nonEmptyText(input.releaseSha, 'Worker 版本 SHA');
-    const metadata = metadataObject(input.metadata);
+    // 省略（undefined / null）时传 null，让 SQL 走 COALESCE 保留库内现值；
+    // 显式给出的对象（含空对象）才是一次真实的元数据写入。
+    const metadata = input.metadata === undefined || input.metadata === null
+      ? null
+      : metadataObject(input.metadata);
 
     const { rows: [row] } = await this.pool.query<WorkerRow>(`
       INSERT INTO worker_heartbeats(
         worker_id, host, pid, capabilities, max_concurrency, inflight, status,
         release_sha, metadata, started_at, last_heartbeat_at, drained_at
-      ) VALUES ($1,$2,$3,$4::jsonb,$5,COALESCE($6::int,0),'active',$7,$8::jsonb,
-        clock_timestamp(), clock_timestamp(), NULL)
+      ) VALUES ($1,$2,$3,$4::jsonb,$5,COALESCE($6::int,0),'active',$7,
+        COALESCE($8::jsonb,'{}'::jsonb), clock_timestamp(), clock_timestamp(), NULL)
       ON CONFLICT (worker_id) DO UPDATE SET
         host = EXCLUDED.host,
         pid = EXCLUDED.pid,
@@ -330,14 +339,35 @@ export class PgWorkerRegistry {
         max_concurrency = EXCLUDED.max_concurrency,
         -- release_sha 是可选的启动期元数据：心跳省略它时不得把已记录的 SHA 抹掉。
         release_sha = COALESCE(EXCLUDED.release_sha, worker_heartbeats.release_sha),
-        metadata = EXCLUDED.metadata,
+        -- metadata 同一口径：省略时保留库内现值，绝不静默清空。
+        metadata = COALESCE($8::jsonb, worker_heartbeats.metadata),
         inflight = COALESCE($6::int, worker_heartbeats.inflight),
         last_heartbeat_at = clock_timestamp()
       RETURNING *
     `, [workerId, host, pid, JSON.stringify(capabilities), maxConcurrency, inflight,
-      releaseSha, JSON.stringify(metadata)]);
+      releaseSha, metadata === null ? null : JSON.stringify(metadata)]);
     if (!row) throw new WorkerRegistryError('Worker 注册失败。');
     return recordOf(row);
+  }
+
+  /**
+   * 只刷新 `last_heartbeat_at` 的轻量保活，返回「这条记录是否仍然接受保活」。
+   *
+   * 与 `registerOrHeartbeat` 的区别是本方法**没有任何可覆写面**：不碰 `status`、
+   * `metadata`、`capabilities`、`inflight`、`release_sha`，因此长时间运行的步骤
+   * 可以高频保活，而不必担心把排水状态、能力集合或运维元数据写坏。
+   *
+   * `WHERE status <> 'stopped'` 让停机保持终态：已停机 / 已被回收的 Worker 心跳
+   * 无法复活，调用方拿到 `false` 后应当停止保活并如实记录。
+   */
+  async heartbeat(workerId: string): Promise<boolean> {
+    const id = nonEmptyText(workerId, 'Worker ID');
+    const { rowCount } = await this.pool.query(`
+      UPDATE worker_heartbeats SET last_heartbeat_at=clock_timestamp()
+      WHERE worker_id=$1 AND status <> 'stopped'
+      RETURNING worker_id
+    `, [id]);
+    return (rowCount ?? 0) > 0;
   }
 
   /** 显式结束排水或停机，让该 id 重新接单；同时刷新心跳并可选重置在途数。 */

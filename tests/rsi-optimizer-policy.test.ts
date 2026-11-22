@@ -7,6 +7,7 @@ import { isTcbProtected } from '../src/rsi/policy.ts';
 import {
   OPTIMIZER_EVIDENCE_DIGEST_PATTERN,
   OPTIMIZER_MAX_TRACK_WEIGHT,
+  OPTIMIZER_STOP_THRESHOLD_BASELINE,
   OPTIMIZER_STOP_THRESHOLD_MAX,
   OPTIMIZER_STOP_THRESHOLD_MIN,
   OPTIMIZER_TRACK_ORDER,
@@ -293,6 +294,7 @@ test('合法参数调优通过；高成本档位与跨轨重配标记 requiresHu
   }));
   assert.equal(threshold.approved, true);
   assert.equal(threshold.normalizedProposal?.changes.stopThreshold, OPTIMIZER_STOP_THRESHOLD_MIN);
+  assert.equal(threshold.requiresHumanApproval, false, '收紧熔断是安全方向，可自动通过');
 
   const file = auditOptimizerProposal(proposal({
     targetTrack: 'repo-aap',
@@ -417,6 +419,67 @@ test('红线 3：熔断阈值越界（含实质关闭熔断）一律拦截', () 
       `阈值 ${good} 在安全区间内必须放行`,
     );
   }
+});
+
+// ---------------------------------------------------------------------------
+// 红线 3 补充（P1-3）：熔断阈值的**方向性**审批。
+//
+// 安全区间是 [2, 5]，默认基线是 3。阈值越大 = 越晚熔断 = 越宽松：
+// - 收紧（2，或 3 以下）与维持（3）：安全方向，可自动通过（requiresHumanApproval=false）；
+// - 放宽（4、5，即 > 基线）：必须人工确认，否则优化器可以自己一点点把熔断挪到上限。
+// 两边都要锁定，防止日后有人「顺手」把判定改成恒真或恒假。
+// ---------------------------------------------------------------------------
+
+test('红线 3 方向性：放宽熔断阈值必须人工确认，收紧或维持可自动通过', () => {
+  const baseline = OPTIMIZER_STOP_THRESHOLD_BASELINE;
+  assert.equal(baseline, 3, '默认基线是 3，方向判据以它为准');
+  assert.ok(OPTIMIZER_STOP_THRESHOLD_MIN < baseline && baseline < OPTIMIZER_STOP_THRESHOLD_MAX);
+
+  for (const tight of [OPTIMIZER_STOP_THRESHOLD_MIN, baseline]) {
+    const result = auditOptimizerProposal(proposal({
+      kind: 'adjust_stop_threshold',
+      changes: { stopThreshold: tight },
+    }));
+    assert.equal(result.approved, true, `阈值 ${tight} 在安全区间内`);
+    assert.equal(
+      result.requiresHumanApproval, false,
+      `阈值 ${tight} 属于收紧或维持，不得要求人工确认`,
+    );
+    assert.equal(result.normalizedProposal?.changes.stopThreshold, tight);
+  }
+
+  for (const loose of [baseline + 1, OPTIMIZER_STOP_THRESHOLD_MAX]) {
+    const result = auditOptimizerProposal(proposal({
+      kind: 'adjust_stop_threshold',
+      changes: { stopThreshold: loose },
+    }));
+    assert.equal(result.approved, true, `阈值 ${loose} 仍合法（越界另有红线）`);
+    assert.equal(
+      result.requiresHumanApproval, true,
+      `阈值 ${loose} 高于基线 ${baseline}，属于放宽熔断，必须人工确认`,
+    );
+    assert.equal(result.normalizedProposal?.changes.stopThreshold, loose);
+  }
+
+  // 方向性只影响「是否需人工确认」，绝不改变越界判定：越界仍一律拒绝。
+  for (const bad of [0, 1, OPTIMIZER_STOP_THRESHOLD_MAX + 1]) {
+    const result = auditOptimizerProposal(proposal({
+      kind: 'adjust_stop_threshold',
+      changes: { stopThreshold: bad },
+    }));
+    assert.equal(result.approved, false, `越界阈值 ${bad} 必须拒绝`);
+    assert.equal(result.reasonCode, 'stop_threshold_out_of_bounds');
+    assert.equal(result.requiresHumanApproval, false);
+  }
+
+  // 摘要随方向性结论一起变化：同一份载荷不会既「免审」又「必审」。
+  const tightDigest = auditOptimizerProposal(proposal({
+    kind: 'adjust_stop_threshold', changes: { stopThreshold: baseline },
+  })).digest;
+  const looseDigest = auditOptimizerProposal(proposal({
+    kind: 'adjust_stop_threshold', changes: { stopThreshold: baseline + 1 },
+  })).digest;
+  assert.notEqual(tightDigest, looseDigest, '方向性结论必须体现在可复现摘要里');
 });
 
 test('红线 4：非法思考档位一律拦截', () => {

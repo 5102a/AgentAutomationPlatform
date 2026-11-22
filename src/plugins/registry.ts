@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
-import { createHash } from 'node:crypto';
-import { existsSync, statSync } from 'node:fs';
 import {
-  link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, rmdir, stat, unlink, writeFile,
+  chmod, link, lstat, mkdir, mkdtemp, open, readdir, readFile, realpath, rm, rmdir, stat, unlink, writeFile,
 } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { existsSync, statSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -580,10 +580,27 @@ export function validatePluginPayload(
 
 /**
  * 运行前实时核对入口文件：真实路径仍在插件目录内、是普通文件，且 LF 归一摘要
- * 与清单逐字一致。加载时校验一次、每次执行前再校验一次——单次加载不足以覆盖
- * 「服务运行期间有人改写了插件文件」这种情形。
+ * 与清单逐字一致。
+ *
+ * 只做「路径围栏」，**不**返回可执行路径——真正要执行的内容由
+ * [`readTrustedPluginEntry`] 一次读进内存后核对摘要，再由 [`runPluginEntry`]
+ * 写进本次运行专属的只读临时副本执行，从而消除「核验的字节」与「执行的字节」
+ * 之间被换掉的 TOCTOU 窗口。
  */
 export async function assertPluginEntryTrusted(plugin: LoadedDomainPlugin): Promise<string> {
+  const { sha256 } = await readTrustedPluginEntry(plugin);
+  return sha256;
+}
+
+/**
+ * 一次性把入口读入内存、完成全部围栏核对并返回**已核验的字节**。
+ *
+ * 摘要必须与 `plugin.entrySha256` 以及清单声明逐字一致；任一不符即 fail-closed。
+ * 调用方此后只能使用这份内存字节，绝不得再次从可变路径加载。
+ */
+export async function readTrustedPluginEntry(
+  plugin: LoadedDomainPlugin,
+): Promise<{ bytes: Buffer; sha256: string }> {
   const relativeEntry = relative(plugin.dir, plugin.entryPath).split(sep).join('/');
   if (relativeEntry === '' || relativeEntry.startsWith('../')) {
     throw new DomainPluginError('plugin_symlink_escape', '入口真实路径不在插件目录内');
@@ -603,14 +620,16 @@ export async function assertPluginEntryTrusted(plugin: LoadedDomainPlugin): Prom
   if (!info || !info.isFile()) {
     throw new DomainPluginError('plugin_entry_not_file', '入口不是普通文件');
   }
-  const actual = await domainPluginEntrySha256(entryReal);
+  // 一次读入内存：此后摘要计算与执行用的都是同一份字节，不再回头读磁盘。
+  const bytes = await readFile(entryReal);
+  const actual = domainPluginSha256Bytes(bytes);
   if (actual !== plugin.entrySha256 || actual !== plugin.manifest.entrySha256) {
     throw new DomainPluginError(
       'plugin_entry_sha256_mismatch',
       `入口摘要为 ${actual}，与清单 ${plugin.manifest.entrySha256} 不一致（插件可能已被篡改）`,
     );
   }
-  return actual;
+  return { bytes, sha256: actual };
 }
 
 export interface PluginRunEnvelope {
@@ -709,11 +728,16 @@ function resolveLauncher(options: RunPluginEntryOptions): string {
 /**
  * 在无凭据隔离子进程中执行一次插件运行。
  *
- * - 运行前重新核对入口摘要（fail-closed）；
+ * - 运行前把入口一次性读入内存并核对摘要（fail-closed），随后只执行**这份已核验
+ *   字节**在本次运行专属目录里的只读副本：核验与执行之间不存在可被替换的窗口
+ *   （TOCTOU），插件发布目录后续被改动也不会影响已在途的运行；
  * - 输入/输出都走插件专属的隔离临时目录里的 JSON 文件（`--input` / `--output`），
  *   避免命令行长度限制与参数注入；
  * - 子进程 cwd 固定为该隔离工作目录，而不是插件目录本身：插件运行时不应该、
  *   也不需要往自己的发布目录里写东西；
+ * - Windows 上经 `scripts/windows.pyw tree-argv` 启动：子进程在 Win32 Job Object
+ *   里创建（`KILL_ON_JOB_CLOSE`），超时/取消时整棵父子孙进程树一起终止，绝不留下
+ *   孤儿孙进程；取消走本次运行目录里的标记文件，由启动器持有超时；
  * - 超时、输出体积上限与退出码任何一项不达标都抛结构化错误，临时目录在
  *   `finally` 里清理（Windows 上带重试，避免句柄未释放导致清理失败）。
  */
@@ -724,7 +748,7 @@ export async function runPluginEntry(
 ): Promise<PluginRunResult> {
   const { manifest } = plugin;
   const validated = validatePluginPayload(manifest, payload);
-  const entrySha256 = await assertPluginEntryTrusted(plugin);
+  const { bytes: entryBytes, sha256: entrySha256 } = await readTrustedPluginEntry(plugin);
 
   const timeoutMs = Math.min(
     manifest.timeoutMs,
@@ -735,8 +759,18 @@ export async function runPluginEntry(
   const workDir = join(runtimeDir, 'work');
   const inputPath = join(runtimeDir, 'input.json');
   const outputPath = join(runtimeDir, 'output.json');
+  // 已核验字节的只读副本：执行对象只能是它，绝不再从插件目录加载。
+  const entryCopyPath = join(runtimeDir, 'entry.mjs');
+  // 取消标记：tree-argv 每 100ms 检查一次，出现即回收整棵进程树。
+  const cancelMarker = join(runtimeDir, 'cancel.marker');
+  let cancelListener: (() => void) | undefined;
   try {
     await mkdir(workDir, { recursive: false });
+    await writeFile(entryCopyPath, entryBytes, { flag: 'wx', mode: 0o444 });
+    // 写完再核验一次副本：即使临时目录被意外放宽权限，执行前也绝不放过被替换的内容。
+    if (domainPluginSha256Bytes(await readFile(entryCopyPath)) !== entrySha256) {
+      throw new DomainPluginError('plugin_entry_sha256_mismatch', '入口只读副本在写入后被改动');
+    }
     const envelope: PluginRunEnvelope = {
       schema: DOMAIN_PLUGIN_RUN_SCHEMA,
       pluginId: manifest.pluginId,
@@ -748,7 +782,7 @@ export async function runPluginEntry(
     await writeFile(inputPath, `${JSON.stringify(envelope, null, 2)}\n`, { encoding: 'utf8', flag: 'wx' });
     const env = buildPluginSandboxEnv(options.baseEnv ?? process.env);
     const nodeExecPath = executableAbsolute(options.nodeExecPath ?? process.execPath, 'plugin_node');
-    const pluginArgs = [plugin.entryPath, '--input', inputPath, '--output', outputPath];
+    const pluginArgs = [entryCopyPath, '--input', inputPath, '--output', outputPath];
     const windows = process.platform === 'win32';
     const program = windows
       ? executableAbsolute(
@@ -758,10 +792,22 @@ export async function runPluginEntry(
       : nodeExecPath;
     const args = windows
       ? [
-        resolveLauncher(options), 'exec-argv', String(timeoutMs / 1000), workDir,
-        nodeExecPath, ...pluginArgs,
+        resolveLauncher(options), 'tree-argv', String(timeoutMs / 1000), workDir,
+        cancelMarker, nodeExecPath, ...pluginArgs,
       ]
       : pluginArgs;
+    if (options.signal) {
+      cancelListener = () => {
+        // 同步写：取消必须立刻生效，不能等事件循环。
+        try {
+          writeFileSync(cancelMarker, '1', 'utf8');
+        } catch {
+          // 标记写不进去还有 Node 侧 SIGKILL 兜底（作业对象随之关闭，整棵树一起回收）。
+        }
+      };
+      if (options.signal.aborted) cancelListener();
+      else options.signal.addEventListener('abort', cancelListener, { once: true });
+    }
     // 上限保护：插件只能写输出文件，stdout/stderr 仍可能被刷屏，给一个小缓冲。
     const maxBuffer = 1024 * 1024;
     try {
@@ -783,9 +829,11 @@ export async function runPluginEntry(
       const stderrText = Buffer.isBuffer(detail.stderr) ? detail.stderr.toString('utf8') : String(detail.stderr ?? '');
       // 超时判据必须是**启动器自己**发出的信号，而不是插件 stderr 里恰好出现
       // "timeout" 三个字母（插件完全可以打印「connection timeout」再以 1 退出）。
-      // 只认 Python 的 `subprocess.TimeoutExpired` 例外名，且要求真实经过了大半
-      // 超时窗口；Node 侧的 SIGKILL 与「无输出 + 已到时」作为补充判据。
-      const launcherTimeout = /TimeoutExpired/.test(stderrText) && elapsed >= timeoutMs * 0.5;
+      // exec-argv 用 `TimeoutExpired`，tree-argv 用 "tree-argv timed out" + 退出码
+      // 124；两者都要求真实经过了大半超时窗口。Node 侧 SIGKILL 与「无输出 + 已到时」
+      // 作为补充判据。
+      const launcherTimeout = (/TimeoutExpired/.test(stderrText) || /tree-argv timed out/.test(stderrText)) &&
+        elapsed >= timeoutMs * 0.5;
       const killedByUs = detail.killed === true && detail.signal != null;
       if (launcherTimeout || killedByUs || (stderrText.trim() === '' && elapsed >= timeoutMs)) {
         throw new DomainPluginError('plugin_timeout', `插件 ${manifest.workflow} 在 ${timeoutMs}ms 内未结束，已强杀`);
@@ -822,6 +870,9 @@ export async function runPluginEntry(
       outputBytes: outputInfo.size, entrySha256,
     };
   } finally {
+    if (cancelListener && options.signal) options.signal.removeEventListener('abort', cancelListener);
+    // 只读副本在 Windows 上会阻止删除：先恢复可写再整目录重试清理。
+    await chmod(entryCopyPath, 0o666).catch(() => undefined);
     await rm(runtimeDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => undefined);
   }
 }
@@ -870,12 +921,38 @@ export interface DomainPluginActionGuard {
  * 账本与审批语义全部沿用平台唯一实现，插件侧没有任何可配置的旁路。
  */
 export interface LedgerPluginGuardOptions {
+  /**
+   * 授权阶段唯一的账本动作入口：**只**做审批门禁校验与预算预留
+   * （`PgLedger.reserve`），**绝不**调用外部 `adapter.dispatch`。
+   *
+   * 为什么单独给出而不是复用 `executor.execute`：`createGuardedExternalExecutor`
+   * 的 `execute` 是一条「验审批 → reserve → dispatch 登账 → 真发外部请求 →
+   * settle」的完整状态机。若授权阶段直接调它，平台就先真实发出了一次外部动作，
+   * 随后插件自己再执行一遍，即刻产生**双重外部副作用**。授权阶段只应该把
+   * 「这笔钱被占住、这次审批被核过」这件事落到账本上。
+   */
+  readonly reserve: (request: ExternalActionRequestLike) => Promise<LedgerReserveOutcome>;
+  /**
+   * 插件执行**之后**的收敛入口：按真实回执 `settle`，或在结果未知时只读
+   * `reconcile`。实现方必须自带幂等（账本 `settle` 对重复回执天然幂等）。
+   */
   readonly executor: {
-    execute(request: ExternalActionRequestLike): Promise<{ status: string; operationKey: string; reason?: string }>;
     reconcile(request: ExternalActionRequestLike): Promise<{ status: string; operationKey: string; reason?: string }>;
+    settle?: (
+      request: ExternalActionRequestLike,
+      receipt: { receiptId: string; outcome: 'succeeded' | 'failed'; amountMinor: number },
+    ) => Promise<unknown>;
+    releaseUnsent?: (operationKey: string) => Promise<unknown>;
   };
   /** 由插件清单与输入构造一次外部动作请求；`approvalId` 已由本模块校验非空。 */
   readonly request: (context: DomainPluginActionContext) => ExternalActionRequestLike;
+}
+
+/** `PgLedger.reserve` 的最小结构子集。 */
+export interface LedgerReserveOutcome {
+  readonly status: string;
+  readonly operationKey: string;
+  readonly reason?: string;
 }
 
 /** `ExternalActionRequest` 的结构子集，避免本模块重复导出执行层类型。 */
@@ -900,8 +977,18 @@ export function createLedgerDomainPluginActionGuard(
   return {
     id: 'ledger-external-action',
     async authorize(context) {
-      const outcome = await options.executor.execute(options.request(context));
-      if (outcome.status !== 'succeeded') {
+      // 授权阶段**只**做审批门禁 + 预算预留；绝不触碰外部适配器，
+      // 否则平台先发一次、插件再发一次，形成双重外部副作用。
+      let outcome: LedgerReserveOutcome;
+      try {
+        outcome = await options.reserve(options.request(context));
+      } catch (error) {
+        throw new DomainPluginError(
+          'external_action_blocked',
+          `账本预留或审批校验未通过：${String((error as Error)?.message ?? error).slice(0, 300)}`,
+        );
+      }
+      if (outcome.status !== 'succeeded' && outcome.status !== 'reserved' && outcome.status !== 'reused') {
         throw new DomainPluginError(
           'external_action_blocked', `${outcome.status}${outcome.reason ? `：${outcome.reason}` : ''}`,
         );
@@ -909,9 +996,35 @@ export function createLedgerDomainPluginActionGuard(
       return { operationKey: outcome.operationKey };
     },
     async settle(context, result) {
+      const request = options.request(context);
+      // 回执编号必须来自外部真实返回（插件产物或守卫自己持有时传入）；平台绝不自造。
+      const receiptId = result.receiptId !== undefined && result.receiptId.trim() !== ''
+        ? result.receiptId.trim()
+        : undefined;
       if (result.status === 'unknown') {
-        // 未知状态只能只读对账，绝不重发：交给账本侧记录，失败也不掩盖插件产物。
-        await options.executor.reconcile(options.request(context)).catch(() => undefined);
+        // 未知状态只能只读对账，绝不重发；失败也不掩盖插件产物。
+        await options.executor.reconcile(request).catch(() => undefined);
+        return;
+      }
+      if (result.status === 'succeeded') {
+        // 插件已确认外部动作成功；账本按同一幂等键收敛。缺少真实回执编号时退化为
+        // 只读对账，绝不用编造的回执去结算。
+        if (options.executor.settle && receiptId !== undefined) {
+          await options.executor.settle(request, {
+            receiptId,
+            outcome: 'succeeded',
+            amountMinor: request.amountMinor,
+          });
+        } else {
+          await options.executor.reconcile(request);
+        }
+        return;
+      }
+      // 确定的失败（插件明确报告没有产生外部副作用）：释放未派发的预留。
+      if (options.executor.releaseUnsent) {
+        await options.executor.releaseUnsent(request.key);
+      } else {
+        await options.executor.reconcile(request);
       }
     },
   };
@@ -1151,8 +1264,24 @@ export function buildPluginWorkflow(
       }
       throw error;
     }
+    // 外部动作已经真实成功返回。`settle` 失败**绝不能**让本步骤抛错进入重试：
+    // 重试会再次 `authorize` 并重跑插件，等于再发一次外部副作用。这里把收敛
+    // 异常降级成如实记录在回执里的「未收敛」状态，交给对账方按 operationKey 收尾。
+    let settleStatus: 'settled' | 'unsettled' = 'settled';
+    let settleError: string | undefined;
     if (context && guard && action) {
-      await guard.settle(context, { status: 'succeeded', outputSha256: run.resultSha256 });
+      // 回执编号只认插件自己返回的非空字符串：平台绝不编造外部回执。
+      const receipt = run.output.receiptId;
+      const receiptId = typeof receipt === 'string' && receipt.trim() !== '' ? receipt.trim() : undefined;
+      try {
+        await guard.settle(context, {
+          status: 'succeeded', outputSha256: run.resultSha256,
+          ...(receiptId === undefined ? {} : { receiptId }),
+        });
+      } catch (error) {
+        settleStatus = 'unsettled';
+        settleError = String((error as Error)?.message ?? error).slice(0, 400);
+      }
     }
     return {
       pluginId: manifest.pluginId,
@@ -1164,7 +1293,17 @@ export function buildPluginWorkflow(
       outputBytes: run.outputBytes,
       durationMs: run.durationMs,
       output: run.output,
-      ...(action ? { action } : {}),
+      ...(action
+        ? {
+          action: {
+            ...action,
+            // 账本收敛真相单独列出：`authorized` 只说明审批与预留通过，不代表已结算。
+            settled: settleStatus === 'settled',
+            settleStatus,
+            ...(settleError === undefined ? {} : { settleError }),
+          },
+        }
+        : {}),
     };
   };
 

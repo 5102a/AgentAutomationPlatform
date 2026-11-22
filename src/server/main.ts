@@ -584,6 +584,25 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   }, heartbeatMs);
   heartbeatTimer.unref?.();
 
+  // 长步骤保活：`backend.execute` 可能一跑就是数十秒到几分钟，期间事件循环虽在
+  // 跑，但 `registerOrHeartbeat` 这类重写入仍可能因为连接池被占而延迟。这里用
+  // 只写 `last_heartbeat_at` 的轻量心跳按 `staleAfterMs/3` 的节奏独立刷新，保证
+  // 「健康但正在跑长步骤」的 Worker 永远不会被 `reapDeadWorkerLeases` 误判为死亡
+  // 并被强杀接管；它不碰 status/metadata/inflight，因此与排水/停机语义互不干扰。
+  // `unref()` 保证保活定时器不会阻止进程优雅退出。
+  const keepaliveMs = Math.max(1000, Math.min(10_000, Math.floor(staleAfterMs / 3)));
+  let keepaliveStopped = false;
+  const keepaliveTimer = setInterval(() => {
+    if (keepaliveStopped) return;
+    void registry.heartbeat(workerId).then(alive => {
+      // 记录已被停机（本进程排水收尾或他人回收）：停止保活，绝不复活。
+      if (!alive) keepaliveStopped = true;
+    }).catch(error => {
+      log({ event: 'worker.keepalive_failed', workerId, reason: String((error as Error)?.message ?? error) });
+    });
+  }, keepaliveMs);
+  keepaliveTimer.unref?.();
+
   // 只回收**失联** Worker（心跳超过阈值）的租约；本进程心跳新鲜，绝不会回收自己。
   const reapTimer = setInterval(() => {
     void registry.reapDeadWorkerLeases({ staleAfterMs }).then(outcome => {
@@ -678,6 +697,11 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
       });
     }
     await all;
+    // 收尾：先停保活与心跳，再落 `stopped` 终态；永不复活已停机记录。
+    keepaliveStopped = true;
+    clearInterval(keepaliveTimer);
+    clearInterval(heartbeatTimer);
+    clearInterval(reapTimer);
     const stopped = await registry.markStopped(workerId);
     log({
       event: 'worker.stopped', workerId, claimed, completed, failed,
