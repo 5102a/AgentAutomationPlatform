@@ -1241,5 +1241,186 @@
       },
       "migration": 14
     }
+  },
+  "m5FinalVerification": {
+    "milestone": "M5 / v14 高并发底座、多版本并行开发与集成合流门禁验收及双通道不可变上线",
+    "sha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+    "previousSha": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126",
+    "releaseSha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+    "uigBundleSha256": "3637012a67ba5833e86da1c735b44787ff4a3d3e89a70240684cef8c697caa58",
+    "releaseManifestSha256": "2b151e60e9c8727eece5a390713ef565e6c9ef2ce467d473aadfac16143b200c",
+    "sourceAnchored": true,
+    "provenance": "本会话（2026-11-22）Wave 3B / Mode B 验收回执 + 本次 v14 双通道发布实测。上游全量回归与浏览器 e2e、吞吐/回滚演练、跨家族盲审结论取自 Wave 3B 在干净基线 c556dfb 上的落盘回执；10 项线上探针、双通道 SHA、PG 参数与迁移计数为本次发布后实测。",
+    "fullRegression": {
+      "suites": 48,
+      "tests": 537,
+      "passed": 537,
+      "failed": 0,
+      "skipped": 0,
+      "todo": 0,
+      "durationMs": 364171.68,
+      "baseline": "c556dfb644dee3be9ff6ecf48345705fa82875c7（写入生产 .env 高并发配置之前的干净工作区）",
+      "source": "Wave 3B 收口回执"
+    },
+    "browserE2e": {
+      "tests": 1,
+      "passed": 1,
+      "pageErrors": [],
+      "devTracksPanelMs": 77,
+      "foldedRequests": 0,
+      "unknownStateVerified": true,
+      "source": "Wave 3B 收口回执（同一 SHA c556dfb，--env-file=.env 真实浏览器实测）"
+    },
+    "throughputAndRollbackDrill": {
+      "concurrentElapsedMs": 515,
+      "serialElapsedMs": 3933,
+      "speedup": 7.64,
+      "rollbackMs": 35,
+      "rawPgDevTracksTransitionPath": [
+        "gating",
+        "merging",
+        "regressing",
+        "ready_for_release"
+      ],
+      "source": "Wave 3B 收口回执（m5-concurrent-selfhosting-e2e 压力与双通道回滚演练）"
+    },
+    "crossFamilyBlindAudit": {
+      "criticModel": "gemini-4-neon",
+      "targetModel": "deepseek-v4.1-flash",
+      "mode": "B",
+      "commit": "2c13c62ee9f05f6ad0f6aac24152f1d64bced3af",
+      "mainlineCherryPick": "d501846159e6e5584fbf7ba5a9477017676ed426",
+      "treeIdentical": true,
+      "blocked": false,
+      "findings": [],
+      "source": "主控方本会话亲自执行的跨家族 Mode B 物理盲审（Critic 仅见纯 Diff 与 changedFiles）；2c13c62 与主线 cherry-pick d501846 的 tree 均为 3e7d33c03ecfc2ee90a2614977ab828bdd8f40b8"
+    },
+    "securityReviewFixes": {
+      "commit": "b5feee7",
+      "p0Fixed": 4,
+      "p1Fixed": 8,
+      "todoGuardFixed": true,
+      "detail": "Wave 2C 4 个 P0 + 8 个 P1 + 全量回归 todo>0 拦截全部根治；Wave 3B 另行摘除 createIntegrationStoreBridge 临时状态机桥接，集成执行器直连真实 PgDevTracks",
+      "reference": "docs/m5-plan.md 第九节 9.3"
+    },
+    "liveProbes": {
+      "health": {
+        "status": 200,
+        "ok": true,
+        "release": "c556dfb644dee3be9ff6ecf48345705fa82875c7"
+      },
+      "version": {
+        "status": 200,
+        "release": "c556dfb644dee3be9ff6ecf48345705fa82875c7"
+      },
+      "home": {
+        "status": 200,
+        "contentType": "text/html; charset=utf-8",
+        "bytes": 430,
+        "sha256": "5cb24f0b27f6f25f9c681f09bc769db73fe19d9f539821b58434df8d88971a27",
+        "matchesUigBundle": true
+      },
+      "workers": {
+        "status": 200,
+        "alive": 2,
+        "active": 2,
+        "total": 4,
+        "staleAfterMs": 30000,
+        "summary": {
+          "total": 4,
+          "active": 2,
+          "draining": 0,
+          "stopped": 2,
+          "alive": 2
+        },
+        "liveWorkerIds": [
+          "boynextdoor-35428-1",
+          "boynextdoor-35428-2"
+        ],
+        "maxConcurrency": 16,
+        "releaseSha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+        "note": "列表中的另 2 行是历史 v13 停机记录（alive: false、status: stopped、releaseSha 868f8cbb…、maxConcurrency 1），非活跃 Worker"
+      },
+      "plugins": {
+        "status": 200,
+        "workflow": "plugin.compliance-audit.v1",
+        "rejected": [],
+        "entrySha256": "fd3a445971cd08efc751e6ce864fcc1163f9e7240865ab0bb7e515fee716d622"
+      },
+      "optimizerTracks": {
+        "status": 200,
+        "trackCount": 4,
+        "tracks": [
+          "general",
+          "repo-aap",
+          "uig",
+          "business"
+        ],
+        "allocationSchema": "multi-track-allocation-v1",
+        "allocationDigest": "4f0a5c42e0d7a16517e2f75e20585b5c8790ce3c048ea29097b85e0c98b7af4d",
+        "digestStableAcrossCalls": 3
+      },
+      "devTracks": {
+        "status": 200,
+        "stableReleaseSha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+        "total": 0
+      },
+      "integrations": {
+        "status": 200,
+        "stableReleaseSha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+        "total": 0
+      },
+      "postgres": {
+        "maxConnections": 200,
+        "sharedBuffers": "256MB",
+        "schemaMigrations": 15,
+        "migrationShaMatch": "15/15（按 migrate.ts 的 LF 归一化口径）"
+      },
+      "p0_2Immutability": {
+        "releaseRootLocalAbsent": true,
+        "reverifiedAfterLiveRun": true,
+        "verifyFiles": 229
+      }
+    },
+    "release": {
+      "main": {
+        "packed": true,
+        "files": 229,
+        "verified": true,
+        "activated": true,
+        "previousSha": "868f8cbbf1817631ddb1c6ba6ac8b53faf647126",
+        "activatedAt": "2026-11-22T13:33:45.231Z",
+        "manifestSha256": "2b151e60e9c8727eece5a390713ef565e6c9ef2ce467d473aadfac16143b200c",
+        "bundledLauncher": "scripts/windows.pyw",
+        "bundledPlugins": [
+          "plugins/compliance-audit/plugin.json",
+          "plugins/compliance-audit/run.mjs"
+        ],
+        "rollbackCompatibleWithPrevious": true,
+        "previousReleaseVerifyFiles": 219
+      },
+      "uig": {
+        "bundleSha256": "3637012a67ba5833e86da1c735b44787ff4a3d3e89a70240684cef8c697caa58",
+        "files": 6,
+        "sourceSha": "c556dfb644dee3be9ff6ecf48345705fa82875c7",
+        "sourceAnchored": true,
+        "verified": true,
+        "activated": true,
+        "previousBundleSha256": "e443cf6ef175b8bfaadca8723513f158ef91a0549364b656a23c0b700313ebb4",
+        "activatedAt": "2026-11-22T13:33:45.327Z",
+        "previousUigVerifyFiles": 6
+      },
+      "migration": 15,
+      "rollbackCommand": "stop → release rollback → release uig-rollback → start"
+    },
+    "postReleaseFinding": {
+      "severity": "non-blocking",
+      "kind": "test-isolation",
+      "test": "tests/windows-concurrency.test.ts:118",
+      "observed": "本次上线写入生产 .env（AAP_WORKER_COUNT=2、AAP_WORKER_CONCURRENCY=16）后，该用例的 postgresParameters.plannedPools 断言期望 33（1×1+32），实测 64（2×16+32）",
+      "rootCause": "isolatedEnv() 只隔离进程环境变量，未隔离仓库根 .env 文件；windows.pyw check-config 按设计读取 .env，故测试读到真实生产配置",
+      "assessment": "windows.pyw 的生产行为正确（.env 为权威口径）；缺陷仅在测试自身未隔离 .env，对 v14 候选与线上运行无影响",
+      "action": "不随本次发版修改代码（工作区须保持干净且候选已验收）；登记为后续测试加固待修项"
+    }
   }
 }
