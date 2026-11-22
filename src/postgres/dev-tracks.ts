@@ -1,0 +1,1353 @@
+import { randomUUID } from 'node:crypto';
+import type { Pool, PoolClient } from 'pg';
+
+/**
+ * 多版本并行开发仓储：开发版本（dev track）与集成批次（integration batch）的生命周期
+ * （M5 / v14b，迁移 `015_feature_tracks_and_integration.sql`）。
+ *
+ * 四条硬约束（改这个文件之前先读懂，否则很容易把 M5 的准入语义弄丢）：
+ *
+ * 1. **状态机只有一张转移表**。`advance` 是唯一能改 `dev_tracks.status` 的入口，
+ *    表外的任何跳变都以稳定原因码 `invalid_transition` 拒绝。`updateTrackStatus` 只是
+ *    `advance` 的别名（沿用 v14b 工单里的方法名），不是第二条写入路径。
+ * 2. **评审结论与提交强绑定**。`review.targetSha` 必须等于这次调用生效后的 `headSha`，
+ *    否则 `review_stale`。针对旧提交的评审被当成新提交的通行证，是这条设计里最容易发生的
+ *    错误，因此仓储层直接拒绝，而不是交给调用方自觉。
+ * 3. **准入守卫只读**。`assertIntegrable` 不写任何一行：守卫本身不能成为第二个写入者，
+ *    它返回 `{ ok, tracks, rejects }`，由调用方（`integration.ts`）决定是否继续。
+ *    fail-closed：任一轨道不合格即 `ok: false`，且逐条给出原因码。
+ * 4. **锁域独占 `92614014`**。所有写方法先在自己的事务里取
+ *    `pg_advisory_xact_lock(92614014, 1)`。这里只用**事务级**咨询锁：本仓库的既有约束是
+ *    「会话级锁必须在 `BEGIN REPEATABLE READ` 之前取，否则快照过期」，改成
+ *    `pg_advisory_lock` 必须先解决那条约束，不要顺手改。隔离级别用默认 `READ COMMITTED`：
+ *    守卫读的是刚被锁保护的行，不需要快照隔离。
+ *
+ * 与 `integration_batches` 的关系：`track_keys` 数组顺序就是期望合流顺序，也是唯一权威；
+ * 这里刻意不建关联表，避免「数组顺序 vs 关联表 position」两个真相。
+ * 状态为 `verified → rework_required` 与 `verified → integrated` 的两个转移必须带
+ * 集成批次的真实证据（失败批次 / 已就绪批次），否则任何人都能凭一句话把轨道推进到
+ * 语义上并不成立的下一态。
+ */
+
+/** 本模块独占的咨询锁键空间；92614001–92614013 已被迁移、RSI、派单、图编辑、账本、审批与 Worker 池占用。 */
+export const DEV_TRACK_LOCK = 92614014;
+/** 本模块请求的咨询锁子键（双参 `pg_advisory_xact_lock(92614014, 1)`）。 */
+export const DEV_TRACK_LOCK_KEY = 1;
+/** 与迁移 015 的 `track_key` CHECK 一致。 */
+export const MAX_TRACK_KEY_CHARS = 64;
+/** 单个集成批次最多参与轨道数；超过即 `track_order_invalid`。 */
+export const MAX_BATCH_TRACKS = 16;
+/** 首次合流 + 最多 2 轮再整合；与迁移 015 的 `attempt BETWEEN 1 AND 3` 一致。 */
+export const MAX_INTEGRATION_ATTEMPTS = 3;
+
+export const DEV_TRACK_STATUSES = [
+  'developing', 'verifying', 'verified', 'rework_required', 'abandoned', 'integrated',
+] as const;
+export type DevTrackStatus = (typeof DEV_TRACK_STATUSES)[number];
+
+export const INTEGRATION_BATCH_STATUSES = [
+  'pending', 'gating', 'merging', 'regressing', 'ready_for_release', 'released', 'failed', 'aborted',
+] as const;
+export type IntegrationBatchStatus = (typeof INTEGRATION_BATCH_STATUSES)[number];
+
+/** `advance` 的唯一合法转移表。表外一律 `invalid_transition`。 */
+export const DEV_TRACK_TRANSITIONS: Readonly<Record<DevTrackStatus, readonly DevTrackStatus[]>> =
+  Object.freeze({
+    developing: Object.freeze(['verifying', 'abandoned'] as const),
+    verifying: Object.freeze(['verified', 'rework_required', 'abandoned'] as const),
+    verified: Object.freeze(['rework_required', 'integrated', 'abandoned'] as const),
+    rework_required: Object.freeze(['verifying', 'abandoned'] as const),
+    // 终态：已集成的轨道不可放弃、不可返工，只能由新轨道承接。
+    integrated: Object.freeze([] as const),
+    abandoned: Object.freeze([] as const),
+  });
+
+/** `advanceIntegration` 的合法转移表。`failed` 只能转 `aborted`，`released` / `aborted` 是终态。 */
+export const INTEGRATION_TRANSITIONS:
+Readonly<Record<IntegrationBatchStatus, readonly IntegrationBatchStatus[]>> = Object.freeze({
+  pending: Object.freeze(['gating', 'failed', 'aborted'] as const),
+  // 同一状态下重复推进是合法的：门禁阶段按项回写，不改变状态。
+  gating: Object.freeze(['gating', 'merging', 'failed', 'aborted'] as const),
+  merging: Object.freeze(['merging', 'gating', 'regressing', 'ready_for_release', 'failed', 'aborted'] as const),
+  regressing: Object.freeze(['regressing', 'gating', 'merging', 'failed', 'aborted'] as const),
+  ready_for_release: Object.freeze(['released', 'failed', 'aborted'] as const),
+  released: Object.freeze([] as const),
+  failed: Object.freeze(['aborted'] as const),
+  aborted: Object.freeze([] as const),
+});
+
+/** 准入守卫的稳定拒绝原因码（HTTP 层与 UIG 直接消费，改名即破坏契约）。 */
+export type DevTrackRejectCode =
+  | 'track_missing'
+  | 'track_not_verified'
+  | 'review_not_ready'
+  | 'review_has_p0'
+  | 'review_digest_missing'
+  | 'head_sha_missing'
+  | 'base_sha_diverged'
+  | 'track_duplicate'
+  | 'track_order_invalid'
+  | 'verification_missing'
+  | 'verification_failed';
+
+/** `DevTrackError.reason` 的稳定取值。 */
+export type DevTrackErrorReason =
+  | 'invalid_input'
+  | 'not_found'
+  | 'invalid_transition'
+  | 'review_stale'
+  | 'track_key_conflict'
+  | 'batch_key_conflict'
+  | 'integration_failure_not_recorded'
+  | 'integration_not_ready'
+  | 'attempt_exhausted';
+
+export class DevTrackError extends Error {
+  readonly reason: DevTrackErrorReason;
+  readonly details: Readonly<Record<string, unknown>>;
+
+  constructor(reason: DevTrackErrorReason, message: string, details: Readonly<Record<string, unknown>> = {}) {
+    super(message);
+    this.name = 'DevTrackError';
+    this.reason = reason;
+    this.details = details;
+  }
+}
+
+export interface VerificationCheck {
+  readonly name: string;
+  readonly passed: boolean;
+  readonly durationMs?: number;
+  readonly detail?: string;
+}
+
+/** 验证配方结果（check / build / docs-check / harness-check 的逐项结论）。 */
+export interface VerificationSummary {
+  readonly passed: boolean;
+  readonly checks: readonly VerificationCheck[];
+  readonly completedAt?: string;
+  readonly detail?: string;
+}
+
+export interface DevTrackRow {
+  readonly id: string;
+  readonly trackKey: string;
+  readonly title: string;
+  readonly requirementRef: string;
+  readonly baseSha: string;
+  readonly branch: string;
+  readonly worktreePath: string;
+  readonly status: DevTrackStatus;
+  readonly headSha: string | null;
+  readonly changedPaths: readonly string[];
+  readonly reviewReadyToMerge: boolean;
+  readonly reviewP0Count: number;
+  readonly reviewP1Count: number;
+  readonly reviewDigest: string | null;
+  /**
+   * 验证配方结果。库里的单列 `verification` jsonb 是唯一真相；`verificationSummary`
+   * 是同一份数据在应用层的别名（v14b 工单与 Wave 2 用这个名字读取），不是第二列。
+   */
+  readonly verification: VerificationSummary;
+  readonly verificationSummary: VerificationSummary;
+  readonly preview: Record<string, unknown> | null;
+  readonly taskId: string | null;
+  readonly idempotencyKey: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly verifiedAt: string | null;
+  readonly integratedAt: string | null;
+}
+
+export interface PreviewState {
+  readonly status: 'starting' | 'running' | 'stopped' | 'failed';
+  readonly port?: number;
+  readonly schema?: string;
+  readonly artifactDir?: string;
+  readonly pid?: number;
+  readonly startedAt?: string;
+  readonly stoppedAt?: string;
+  readonly lastHealth?: Record<string, unknown>;
+  readonly error?: string;
+}
+
+export interface IntegrationBatchRow {
+  readonly id: string;
+  readonly batchKey: string;
+  readonly targetBranch: string;
+  readonly baseSha: string;
+  readonly candidateSha: string | null;
+  readonly status: IntegrationBatchStatus;
+  readonly trackKeys: readonly string[];
+  readonly mergeOrder: readonly unknown[];
+  readonly attempt: number;
+  readonly reintegration: readonly unknown[];
+  readonly regressions: readonly unknown[];
+  readonly lastError: string | null;
+  readonly release: Record<string, unknown> | null;
+  readonly idempotencyKey: string | null;
+  readonly createdAt: string;
+  readonly updatedAt: string;
+  readonly readyAt: string | null;
+  readonly releasedAt: string | null;
+  /*
+   * 以下四个是既有列的**别名**（v14b 工单与 Wave 2 的字段名），不是新列：
+   *  - `integratedSha`        = `candidate_sha`（合流成功后的候选提交）
+   *  - `conflictReport`       = `last_error`（最后一次冲突/门禁失败的说明）
+   *  - `reintegrationRounds`  = `attempt - 1`（已用再整合轮次）
+   *  - `regressionSummary`    = `regressions`（六类回归逐项回执）
+   * 同名列只有一处真相，别名只做投影，绝不另起一列双写。
+   */
+  readonly integratedSha: string | null;
+  readonly conflictReport: string | null;
+  readonly reintegrationRounds: number;
+  readonly regressionSummary: readonly unknown[];
+  /** 本批次若已就绪/已发行，写盘时的发行 SHA；否则为 null。 */
+  readonly releaseSha: string | null;
+  /** 发行时的上一版 SHA（秒级回滚目标）；来自 `release.previousSha`。 */
+  readonly previousReleaseSha: string | null;
+  /** `last_error` 的别名（与 v14b 工单里的 `error` 字段同名同义）。 */
+  readonly error: string | null;
+}
+
+export interface CreateDevTrackInput {
+  readonly trackKey: string;
+  readonly title: string;
+  readonly requirementRef: string;
+  readonly baseSha: string;
+  readonly branch: string;
+  readonly worktreePath: string;
+  readonly changedPaths?: readonly string[];
+  readonly taskId?: string | null;
+  readonly idempotencyKey?: string | null;
+}
+
+export interface ListDevTracksFilter {
+  readonly status?: DevTrackStatus;
+  readonly baseSha?: string;
+  readonly limit?: number;
+}
+
+export interface ReviewConclusionInput {
+  readonly readyToMerge: boolean;
+  readonly p0Count: number;
+  readonly p1Count?: number;
+  /** `review_digest`：评审结论的可复现摘要（64 位小写十六进制）。 */
+  readonly digest: string;
+  /** 这次评审针对的提交；必须等于本次调用生效后的 `headSha`。 */
+  readonly targetSha: string;
+}
+
+export interface AdvanceDevTrackInput {
+  readonly status: DevTrackStatus;
+  readonly headSha?: string;
+  readonly verification?: VerificationSummary;
+  readonly review?: ReviewConclusionInput;
+  readonly changedPaths?: readonly string[];
+  /**
+   * 集成批次证据：`verified → rework_required` 必须是某个**失败**批次的成员；
+   * `verified → integrated` 必须指向一个 `ready_for_release` / `released` 批次。
+   */
+  readonly batchId?: string;
+  readonly detail?: string;
+}
+
+export interface AssertIntegrableOptions {
+  /** 本批次的基线；给出时才做 `base_sha_diverged` 判定。 */
+  readonly baseSha?: string;
+  /**
+   * 判定 `ancestor` 是否为 `descendant` 祖先的回调（git 侧提供：`integration.ts` 注入）。
+   * 声明了 `baseSha` 却没给回调时 fail-closed：无法证明的祖先关系一律按分叉处理。
+   */
+  readonly isAncestor?: (ancestorSha: string, descendantSha: string) => boolean | Promise<boolean>;
+  /** 是否要求 `verification.passed === true`；默认 true（M5 的准入判据）。 */
+  readonly requireVerification?: boolean;
+}
+
+export interface IntegrableReject {
+  readonly trackKey: string;
+  readonly code: DevTrackRejectCode;
+  readonly detail: string;
+}
+
+export interface IntegrableResult {
+  readonly ok: boolean;
+  readonly tracks: readonly DevTrackRow[];
+  readonly rejects: readonly IntegrableReject[];
+}
+
+export interface CreateIntegrationBatchInput {
+  readonly batchKey: string;
+  readonly baseSha: string;
+  readonly trackKeys: readonly string[];
+  readonly attempt?: number;
+  readonly idempotencyKey?: string | null;
+}
+
+export interface ListIntegrationBatchesFilter {
+  readonly status?: IntegrationBatchStatus;
+  readonly baseSha?: string;
+  readonly limit?: number;
+}
+
+export interface AdvanceIntegrationBatchInput {
+  readonly status: IntegrationBatchStatus;
+  readonly candidateSha?: string | null;
+  readonly mergeOrder?: readonly unknown[];
+  readonly reintegration?: readonly unknown[];
+  readonly regressions?: readonly unknown[];
+  readonly error?: string | null;
+  readonly release?: Record<string, unknown> | null;
+  /** 再整合轮次：只能 +1，且不超过 `MAX_INTEGRATION_ATTEMPTS`。 */
+  readonly attempt?: number;
+  // ---- 以下为 v14b 工单字段名的别名，写入同一批既有列，不产生第二份数据 ----
+  /** `candidateSha` 的别名。 */
+  readonly integratedSha?: string | null;
+  /** `error` / `last_error` 的别名。 */
+  readonly conflictReport?: string | null;
+  /** `regressions` 的别名。 */
+  readonly regressionSummary?: readonly unknown[];
+  /** 发行 SHA；与 `previousReleaseSha` 一起写进 `release` 元数据。 */
+  readonly releaseSha?: string;
+  readonly previousReleaseSha?: string;
+}
+
+interface TrackDbRow {
+  id: string;
+  track_key: string;
+  title: string;
+  requirement_ref: string;
+  base_sha: string;
+  branch: string;
+  worktree_path: string;
+  status: DevTrackStatus;
+  head_sha: string | null;
+  changed_paths: unknown;
+  review_ready_to_merge: boolean;
+  review_p0_count: number;
+  review_p1_count: number;
+  review_digest: string | null;
+  verification: unknown;
+  preview: unknown;
+  task_id: string | null;
+  idempotency_key: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+  verified_at: Date | string | null;
+  integrated_at: Date | string | null;
+}
+
+interface BatchDbRow {
+  id: string;
+  batch_key: string;
+  target_branch: string;
+  base_sha: string;
+  candidate_sha: string | null;
+  status: IntegrationBatchStatus;
+  track_keys: unknown;
+  merge_order: unknown;
+  attempt: number;
+  reintegration: unknown;
+  regressions: unknown;
+  last_error: string | null;
+  release: unknown;
+  idempotency_key: string | null;
+  created_at: Date | string;
+  updated_at: Date | string;
+  ready_at: Date | string | null;
+  released_at: Date | string | null;
+}
+
+const SHA40 = /^[a-f0-9]{40}$/;
+const SHA256_HEX = /^[a-f0-9]{64}$/;
+const TRACK_KEY = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function iso(value: Date | string | null): string | null {
+  if (value === null) return null;
+  return value instanceof Date ? value.toISOString() : String(value);
+}
+
+function requiredText(value: unknown, field: string, max: number): string {
+  if (typeof value !== 'string') throw new DevTrackError('invalid_input', `${field} 必须是字符串。`);
+  const text = value.trim();
+  if (text.length < 1 || text.length > max) {
+    throw new DevTrackError('invalid_input', `${field} 长度必须在 1 到 ${max} 之间。`);
+  }
+  return text;
+}
+
+function requireSha40(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !SHA40.test(value)) {
+    throw new DevTrackError('invalid_input', `${field} 必须是 40 位小写十六进制提交 SHA（不接受 HEAD 这类可漂移值）。`);
+  }
+  return value;
+}
+
+function requiredUuid(value: unknown, field: string): string {
+  if (typeof value !== 'string' || !UUID.test(value)) {
+    throw new DevTrackError('invalid_input', `${field} 必须是 UUID。`);
+  }
+  return value;
+}
+
+/**
+ * 两个同义字段（主名与 v14b 工单别名）同时给出时，必须逐字相等；
+ * 不一致就拒绝，而不是挑一个用——否则同一列会出现两个互不相同的声称值。
+ */
+function mergeAlias(primary: unknown, alias: unknown, primaryName: string, aliasName: string): unknown {
+  if (primary === undefined) return alias;
+  if (alias === undefined) return primary;
+  if (JSON.stringify(primary) !== JSON.stringify(alias)) {
+    throw new DevTrackError(
+      'invalid_input',
+      `${primaryName} 与 ${aliasName} 是同一字段的两种写法，同时给出时必须一致。`,
+      { [primaryName]: primary, [aliasName]: alias },
+    );
+  }
+  return primary;
+}
+
+function requireStatus<T extends string>(value: unknown, allowed: readonly T[], field: string): T {
+  if (typeof value !== 'string' || !(allowed as readonly string[]).includes(value)) {
+    throw new DevTrackError('invalid_input', `${field} 必须是 ${allowed.join(' / ')} 之一。`);
+  }
+  return value as T;
+}
+
+function requireTrackKey(value: unknown): string {
+  if (typeof value !== 'string' || !TRACK_KEY.test(value)) {
+    throw new DevTrackError(
+      'invalid_input',
+      `trackKey 必须匹配 ${String(TRACK_KEY)}（首字符字母或数字，最长 ${MAX_TRACK_KEY_CHARS} 字符）。`,
+    );
+  }
+  return value;
+}
+
+function stringArray(value: unknown, field: string): string[] {
+  if (!Array.isArray(value)) throw new DevTrackError('invalid_input', `${field} 必须是字符串数组。`);
+  return value.map((item, index) => {
+    if (typeof item !== 'string' || item.trim() === '') {
+      throw new DevTrackError('invalid_input', `${field}[${index}] 必须是非空字符串。`);
+    }
+    return item;
+  });
+}
+
+function asObject(value: unknown, field: string): Record<string, unknown> {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    throw new DevTrackError('invalid_input', `${field} 必须是 JSON 对象。`);
+  }
+  return value as Record<string, unknown>;
+}
+
+/** 把库里的 `verification` jsonb 归一到 `VerificationSummary`；非法形状按「未通过」处理，绝不猜成通过。 */
+export function normalizeVerification(value: unknown): VerificationSummary {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return { passed: false, checks: [] };
+  }
+  const raw = value as Record<string, unknown>;
+  const checks: VerificationCheck[] = Array.isArray(raw.checks)
+    ? raw.checks.flatMap(item => {
+      if (item === null || typeof item !== 'object' || Array.isArray(item)) return [];
+      const check = item as Record<string, unknown>;
+      if (typeof check.name !== 'string') return [];
+      return [{
+        name: check.name,
+        passed: check.passed === true,
+        ...(typeof check.durationMs === 'number' ? { durationMs: check.durationMs } : {}),
+        ...(typeof check.detail === 'string' ? { detail: check.detail } : {}),
+      }];
+    })
+    : [];
+  return {
+    // 只有显式 `passed === true` 才算通过；缺字段或类型不对都按未通过。
+    passed: raw.passed === true,
+    checks,
+    ...(typeof raw.completedAt === 'string' ? { completedAt: raw.completedAt } : {}),
+    ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {}),
+  };
+}
+
+function toTrackRow(row: TrackDbRow): DevTrackRow {
+  const verification = normalizeVerification(row.verification);
+  return {
+    id: row.id,
+    trackKey: row.track_key,
+    title: row.title,
+    requirementRef: row.requirement_ref,
+    baseSha: row.base_sha,
+    branch: row.branch,
+    worktreePath: row.worktree_path,
+    status: row.status,
+    headSha: row.head_sha,
+    changedPaths: Array.isArray(row.changed_paths)
+      ? row.changed_paths.filter((item): item is string => typeof item === 'string')
+      : [],
+    reviewReadyToMerge: row.review_ready_to_merge === true,
+    reviewP0Count: Number(row.review_p0_count ?? 0),
+    reviewP1Count: Number(row.review_p1_count ?? 0),
+    reviewDigest: row.review_digest,
+    verification,
+    verificationSummary: verification,
+    preview: row.preview === null || typeof row.preview !== 'object' || Array.isArray(row.preview)
+      ? null
+      : row.preview as Record<string, unknown>,
+    taskId: row.task_id,
+    idempotencyKey: row.idempotency_key,
+    createdAt: iso(row.created_at) ?? '',
+    updatedAt: iso(row.updated_at) ?? '',
+    verifiedAt: iso(row.verified_at),
+    integratedAt: iso(row.integrated_at),
+  };
+}
+
+function toBatchRow(row: BatchDbRow): IntegrationBatchRow {
+  const listOf = (value: unknown): unknown[] => (Array.isArray(value) ? [...value] : []);
+  const release = row.release === null || typeof row.release !== 'object' || Array.isArray(row.release)
+    ? null
+    : row.release as Record<string, unknown>;
+  const releaseSha = release !== null && typeof release.releaseSha === 'string' ? release.releaseSha : null;
+  const previousReleaseSha = release !== null && typeof release.previousSha === 'string'
+    ? release.previousSha
+    : null;
+  const regressions = listOf(row.regressions);
+  const attempt = Number(row.attempt ?? 1);
+  return {
+    id: row.id,
+    batchKey: row.batch_key,
+    targetBranch: row.target_branch,
+    baseSha: row.base_sha,
+    candidateSha: row.candidate_sha,
+    status: row.status,
+    trackKeys: listOf(row.track_keys).filter((item): item is string => typeof item === 'string'),
+    mergeOrder: listOf(row.merge_order),
+    attempt,
+    reintegration: listOf(row.reintegration),
+    regressions,
+    lastError: row.last_error,
+    release,
+    idempotencyKey: row.idempotency_key,
+    createdAt: iso(row.created_at) ?? '',
+    updatedAt: iso(row.updated_at) ?? '',
+    readyAt: iso(row.ready_at),
+    releasedAt: iso(row.released_at),
+    integratedSha: row.candidate_sha,
+    conflictReport: row.last_error,
+    reintegrationRounds: Math.max(0, attempt - 1),
+    regressionSummary: regressions,
+    releaseSha,
+    previousReleaseSha,
+    error: row.last_error,
+  };
+}
+
+function normalizeTrackKeys(trackKeys: unknown): string[] {
+  if (!Array.isArray(trackKeys) || trackKeys.length < 1 || trackKeys.length > MAX_BATCH_TRACKS) {
+    throw new DevTrackError(
+      'invalid_input',
+      `trackKeys 必须是 1 到 ${MAX_BATCH_TRACKS} 个轨道标识的数组。`,
+      { maxTracks: MAX_BATCH_TRACKS },
+    );
+  }
+  return trackKeys.map(item => requireTrackKey(item));
+}
+
+function assertNoDuplicateTrackKeys(trackKeys: readonly string[]): void {
+  const seen = new Set<string>();
+  const duplicates = trackKeys.filter(key => (seen.has(key) ? true : (seen.add(key), false)));
+  if (duplicates.length) {
+    throw new DevTrackError('invalid_input', `trackKeys 内存在重复轨道：${[...new Set(duplicates)].join(', ')}。`, {
+      duplicates: [...new Set(duplicates)],
+    });
+  }
+}
+
+/**
+ * `PgDevTracks`：开发版本与集成批次的唯一写入口。
+ *
+ * 全部写方法在各自事务里持 `pg_advisory_xact_lock(92614014, 1)`；`assertIntegrable` 只读，
+ * 不取写锁也不写任何行。
+ */
+export class PgDevTracks {
+  readonly pool: Pool;
+
+  constructor(pool: Pool) {
+    this.pool = pool;
+  }
+
+  private async transaction<T>(run: (db: PoolClient) => Promise<T>): Promise<T> {
+    const db = await this.pool.connect();
+    try {
+      await db.query('BEGIN');
+      await db.query('SELECT pg_advisory_xact_lock($1,$2)', [DEV_TRACK_LOCK, DEV_TRACK_LOCK_KEY]);
+      const result = await run(db);
+      await db.query('COMMIT');
+      return result;
+    } catch (error) {
+      await db.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      db.release();
+    }
+  }
+
+  /** 幂等创建：同一 `idempotencyKey` 重复调用返回已有行，不产生第二条。 */
+  async create(input: CreateDevTrackInput): Promise<DevTrackRow> {
+    const trackKey = requireTrackKey(input?.trackKey);
+    const title = requiredText(input?.title, 'title', 200);
+    const requirementRef = requiredText(input?.requirementRef, 'requirementRef', 200);
+    const baseSha = requireSha40(input?.baseSha, 'baseSha');
+    const branch = requiredText(input?.branch, 'branch', 200);
+    const worktreePath = requiredText(input?.worktreePath, 'worktreePath', 1000);
+    const changedPaths = input?.changedPaths === undefined
+      ? []
+      : stringArray(input.changedPaths, 'changedPaths');
+    const idempotencyKey = input?.idempotencyKey === undefined || input.idempotencyKey === null
+      ? null
+      : requiredText(input.idempotencyKey, 'idempotencyKey', 200);
+    const taskId = input?.taskId === undefined || input.taskId === null
+      ? null
+      : requiredUuid(input.taskId, 'taskId');
+
+    return this.transaction(async db => {
+      if (idempotencyKey !== null) {
+        const { rows } = await db.query<TrackDbRow>(
+          'SELECT * FROM dev_tracks WHERE idempotency_key=$1', [idempotencyKey]);
+        if (rows[0]) return toTrackRow(rows[0]);
+      }
+      const id = randomUUID();
+      try {
+        const { rows: [row] } = await db.query<TrackDbRow>(`
+          INSERT INTO dev_tracks (
+            id, track_key, title, requirement_ref, base_sha, branch, worktree_path,
+            status, changed_paths, task_id, idempotency_key
+          ) VALUES ($1,$2,$3,$4,$5,$6,$7,'developing',$8::jsonb,$9,$10)
+          RETURNING *
+        `, [
+          id, trackKey, title, requirementRef, baseSha, branch, worktreePath,
+          JSON.stringify(changedPaths), taskId, idempotencyKey,
+        ]);
+        return toTrackRow(row);
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === '23505') {
+          throw new DevTrackError('track_key_conflict', `轨道 ${trackKey} 已存在。`, { trackKey });
+        }
+        throw error;
+      }
+    });
+  }
+
+  async get(id: string): Promise<DevTrackRow | null> {
+    if (typeof id !== 'string' || !UUID.test(id)) {
+      throw new DevTrackError('invalid_input', 'id 必须是 UUID。');
+    }
+    const { rows: [row] } = await this.pool.query<TrackDbRow>('SELECT * FROM dev_tracks WHERE id=$1', [id]);
+    return row ? toTrackRow(row) : null;
+  }
+
+  async getByKey(trackKey: string): Promise<DevTrackRow | null> {
+    const key = requireTrackKey(trackKey);
+    const { rows: [row] } = await this.pool.query<TrackDbRow>(
+      'SELECT * FROM dev_tracks WHERE track_key=$1', [key]);
+    return row ? toTrackRow(row) : null;
+  }
+
+  async list(filter: ListDevTracksFilter = {}): Promise<DevTrackRow[]> {
+    const clauses: string[] = [];
+    const values: unknown[] = [];
+    if (filter.status !== undefined) {
+      values.push(requireStatus(filter.status, DEV_TRACK_STATUSES, 'status'));
+      clauses.push(`status=$${values.length}`);
+    }
+    if (filter.baseSha !== undefined) {
+      values.push(requireSha40(filter.baseSha, 'baseSha'));
+      clauses.push(`base_sha=$${values.length}`);
+    }
+    const limit = filter.limit === undefined ? 100 : filter.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new DevTrackError('invalid_input', 'limit 必须是 1 到 1000 的整数。');
+    }
+    values.push(limit);
+    const { rows } = await this.pool.query<TrackDbRow>(`
+      SELECT * FROM dev_tracks
+      ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+      ORDER BY updated_at DESC, created_at DESC
+      LIMIT $${values.length}
+    `, values);
+    return rows.map(toTrackRow);
+  }
+
+  /**
+   * 状态机推进（唯一入口）。
+   *
+   * 转移表见 `DEV_TRACK_TRANSITIONS`；两个需要集成证据的转移在本方法内读取
+   * `integration_batches` 核对，不接受调用方自报。
+   */
+  async advance(id: string, input: AdvanceDevTrackInput): Promise<DevTrackRow> {
+    if (typeof id !== 'string' || !UUID.test(id)) {
+      throw new DevTrackError('invalid_input', 'id 必须是 UUID。');
+    }
+    const next = requireStatus(input?.status, DEV_TRACK_STATUSES, 'status');
+    const headSha = input?.headSha === undefined ? null : requireSha40(input.headSha, 'headSha');
+    const verification = input?.verification === undefined
+      ? null
+      : this.assertVerificationShape(input.verification);
+    const review = input?.review === undefined ? null : this.assertReviewShape(input.review);
+    const changedPaths = input?.changedPaths === undefined
+      ? null
+      : stringArray(input.changedPaths, 'changedPaths');
+    const batchId = input?.batchId === undefined || input.batchId === null
+      ? null
+      : requiredUuid(input.batchId, 'batchId');
+
+    return this.transaction(async db => {
+      const { rows: [current] } = await db.query<TrackDbRow>(
+        'SELECT * FROM dev_tracks WHERE id=$1 FOR UPDATE', [id]);
+      if (!current) throw new DevTrackError('not_found', `轨道 ${id} 不存在。`, { id });
+
+      const from = current.status;
+      if (from === next) {
+        throw new DevTrackError('invalid_transition', `轨道已处于 ${from}，不能重复推进到同一状态。`, { from, to: next });
+      }
+      const allowed = DEV_TRACK_TRANSITIONS[from];
+      if (!allowed.includes(next)) {
+        throw new DevTrackError(
+          'invalid_transition',
+          `不允许的状态转移 ${from} → ${next}；${allowed.length ? `合法目标为 ${allowed.join(' / ')}` : '该状态是终态'}。`,
+          { from, to: next, allowed: [...allowed] },
+        );
+      }
+
+      // 生效后的 headSha：本方法里只有 developing→verifying 与 rework_required→verifying
+      // 允许写入新提交，其余转移沿用库内现值。
+      let effectiveHead = current.head_sha;
+      if (headSha !== null) {
+        if (from !== 'developing' && from !== 'rework_required') {
+          throw new DevTrackError(
+            'invalid_input',
+            `只有 developing → verifying 与 rework_required → verifying 能写入新的 headSha（当前 ${from} → ${next}）。`,
+            { from, to: next },
+          );
+        }
+        effectiveHead = headSha;
+      }
+      if (next === 'verifying' && (effectiveHead === null || !SHA40.test(effectiveHead))) {
+        throw new DevTrackError(
+          'invalid_input', `${from} → verifying 必须提供 40 位 headSha。`, { from, to: next });
+      }
+
+      // 评审结论与提交强绑定：这一条必须先于任何写库判定。
+      if (review !== null) {
+        if (effectiveHead === null) {
+          throw new DevTrackError('review_stale', '轨道尚无 headSha，评审结论无处绑定。', { from, to: next });
+        }
+        if (review.targetSha !== effectiveHead) {
+          throw new DevTrackError(
+            'review_stale',
+            `评审针对 ${review.targetSha}，但本次生效提交是 ${effectiveHead}；请对新提交重新评审。`,
+            { targetSha: review.targetSha, headSha: effectiveHead },
+          );
+        }
+      }
+
+      if (next === 'verified') {
+        if (verification === null) {
+          throw new DevTrackError(
+            'invalid_input', 'verifying → verified 必须提交 verification 逐项结论。', { from, to: next });
+        }
+        if (!verification.passed || verification.checks.some(check => !check.passed)) {
+          throw new DevTrackError(
+            'invalid_transition',
+            'verification 未全部通过，不能进入 verified（应先转 rework_required 并记录失败明细）。',
+            { from, to: next, failed: verification.checks.filter(check => !check.passed).map(check => check.name) },
+          );
+        }
+      }
+      if (next === 'rework_required') {
+        const failed = verification !== null && (!verification.passed || verification.checks.some(check => !check.passed));
+        if (from === 'verifying' && !failed) {
+          throw new DevTrackError(
+            'invalid_transition',
+            'verifying → rework_required 必须有失败的验证项；全部通过应转 verified。',
+            { from, to: next },
+          );
+        }
+        if (from === 'verified') {
+          const batch = await this.findIntegrationFailureEvidence(db, current.track_key, batchId);
+          if (batch === null) {
+            throw new DevTrackError(
+              'integration_failure_not_recorded',
+              'verified → rework_required 只允许在已进入某个批次并再整合失败后发生；未找到失败批次证据。',
+              { trackKey: current.track_key, batchId },
+            );
+          }
+        }
+      }
+      if (next === 'integrated') {
+        // 应用层先判一次（迁移 015 的 `dev_tracks_integrity_requires_clean_review` 是第二道）：
+        // 直接撞数据库约束只会给调用方一条 23514，说不出「缺什么」。
+        const readyToMerge = review !== null ? review.readyToMerge : current.review_ready_to_merge;
+        const p0Count = review !== null ? review.p0Count : current.review_p0_count;
+        if (readyToMerge !== true) {
+          throw new DevTrackError(
+            'integration_not_ready',
+            '只有只读交叉评审给出 reviewReadyToMerge=true 的轨道才能标记 integrated。',
+            { trackKey: current.track_key },
+          );
+        }
+        if (Number(p0Count) > 0) {
+          throw new DevTrackError(
+            'integration_not_ready',
+            `评审仍有 ${p0Count} 个 P0 问题，不能标记 integrated。`,
+            { trackKey: current.track_key, reviewP0Count: p0Count },
+          );
+        }
+        const batch = await this.findReadyIntegrationEvidence(db, current.track_key, batchId);
+        if (batch === null) {
+          throw new DevTrackError(
+            'integration_not_ready',
+            '只有 ready_for_release / released 批次包含该轨道且候选提交就绪时才能标记 integrated。',
+            { trackKey: current.track_key, batchId },
+          );
+        }
+      }
+
+      const reviewFromInput = review !== null;
+      const clearingReview = from === 'rework_required' && next === 'verifying';
+      const { rows: [row] } = await db.query<TrackDbRow>(`
+        UPDATE dev_tracks SET
+          status=$2,
+          head_sha=$3,
+          changed_paths=COALESCE($4::jsonb, changed_paths),
+          verification=CASE WHEN $5::jsonb IS NULL THEN verification ELSE $5::jsonb END,
+          review_ready_to_merge=CASE WHEN $6 THEN $7::boolean
+                                     WHEN $8 THEN false
+                                     ELSE review_ready_to_merge END,
+          review_p0_count=CASE WHEN $6 THEN $9::int
+                               WHEN $8 THEN 0
+                               ELSE review_p0_count END,
+          review_p1_count=CASE WHEN $6 THEN $10::int
+                               WHEN $8 THEN 0
+                               ELSE review_p1_count END,
+          review_digest=CASE WHEN $6 THEN $11::text
+                             WHEN $8 THEN NULL
+                             ELSE review_digest END,
+          verified_at=CASE WHEN $2='verified' THEN clock_timestamp() ELSE verified_at END,
+          integrated_at=CASE WHEN $2='integrated' THEN clock_timestamp() ELSE integrated_at END,
+          updated_at=clock_timestamp()
+        WHERE id=$1
+        RETURNING *
+      `, [
+        id, next, effectiveHead,
+        changedPaths === null ? null : JSON.stringify(changedPaths),
+        // rework → verifying 时清空旧验证结论：它针对的是旧提交。
+        verification === null ? (clearingReview ? JSON.stringify({ passed: false, checks: [] }) : null)
+          : JSON.stringify(verification),
+        reviewFromInput, review?.readyToMerge ?? false, clearingReview,
+        review?.p0Count ?? 0, review?.p1Count ?? 0, review?.digest ?? null,
+      ]);
+      return toTrackRow(row);
+    });
+  }
+
+  /** `advance` 的别名：沿用 v14b 工单里的方法名，语义与约束完全一致。 */
+  updateTrackStatus(id: string, input: AdvanceDevTrackInput): Promise<DevTrackRow> {
+    return this.advance(id, input);
+  }
+
+  /**
+   * 只写 `preview` 元数据，不改 `status`。预览是外部进程事实，不参与生命周期状态机；
+   * 权威事实始终是实际进程与 schema 是否存在。
+   */
+  async recordPreview(id: string, preview: PreviewState): Promise<DevTrackRow> {
+    if (typeof id !== 'string' || !UUID.test(id)) {
+      throw new DevTrackError('invalid_input', 'id 必须是 UUID。');
+    }
+    const state = this.assertPreviewShape(preview);
+    return this.transaction(async db => {
+      const { rows: [row] } = await db.query<TrackDbRow>(`
+        UPDATE dev_tracks SET preview=$2::jsonb, updated_at=clock_timestamp()
+        WHERE id=$1
+        RETURNING *
+      `, [id, JSON.stringify(state)]);
+      if (!row) throw new DevTrackError('not_found', `轨道 ${id} 不存在。`, { id });
+      return toTrackRow(row);
+    });
+  }
+
+  /** `recordPreview` 的别名。 */
+  updatePreviewState(id: string, preview: PreviewState): Promise<DevTrackRow> {
+    return this.recordPreview(id, preview);
+  }
+
+  /**
+   * 准入守卫（fail-closed、纯读）。
+   *
+   * 判定顺序：数组形状 → 重复 → 逐条存在性 → 状态 → 评审就绪 → P0 → 评审摘要 →
+   * headSha → 验证结论 → 基线分叉。先报结构性错误再报内容错误，调用方拿到的原因码
+   * 总是最靠前、最可行动的那一条。
+   */
+  async assertIntegrable(
+    trackKeys: readonly string[],
+    options: AssertIntegrableOptions = {},
+  ): Promise<IntegrableResult> {
+    const rejects: IntegrableReject[] = [];
+    if (!Array.isArray(trackKeys) || trackKeys.length < 1 || trackKeys.length > MAX_BATCH_TRACKS) {
+      return {
+        ok: false,
+        tracks: [],
+        rejects: [{
+          trackKey: '',
+          code: 'track_order_invalid',
+          detail: `trackKeys 必须是 1 到 ${MAX_BATCH_TRACKS} 个轨道标识的数组。`,
+        }],
+      };
+    }
+    const keys: string[] = [];
+    for (const [index, item] of trackKeys.entries()) {
+      try {
+        keys.push(requireTrackKey(item));
+      } catch {
+        rejects.push({ trackKey: String(item ?? ''), code: 'track_order_invalid', detail: `trackKeys[${index}] 不是合法轨道标识。` });
+      }
+    }
+    if (rejects.length) return { ok: false, tracks: [], rejects };
+
+    const seen = new Set<string>();
+    for (const key of keys) {
+      if (seen.has(key)) {
+        rejects.push({ trackKey: key, code: 'track_duplicate', detail: `轨道 ${key} 在批次内重复。` });
+      }
+      seen.add(key);
+    }
+
+    const { rows } = await this.pool.query<TrackDbRow>(
+      'SELECT * FROM dev_tracks WHERE track_key = ANY($1::text[])', [keys]);
+    const byKey = new Map(rows.map(row => [row.track_key, toTrackRow(row)]));
+    const baseSha = options.baseSha === undefined ? null : requireSha40(options.baseSha, 'baseSha');
+    const requireVerification = options.requireVerification !== false;
+    const ordered: DevTrackRow[] = [];
+
+    for (const key of keys) {
+      const track = byKey.get(key);
+      if (!track) {
+        rejects.push({ trackKey: key, code: 'track_missing', detail: `轨道 ${key} 不存在。` });
+        continue;
+      }
+      ordered.push(track);
+      if (track.status !== 'verified') {
+        rejects.push({ trackKey: key, code: 'track_not_verified', detail: `状态是 ${track.status}，只有 verified 可进入集成。` });
+      }
+      if (track.reviewReadyToMerge !== true) {
+        rejects.push({ trackKey: key, code: 'review_not_ready', detail: '只读交叉评审尚未给出 readyToMerge。' });
+      }
+      if (track.reviewP0Count > 0) {
+        rejects.push({ trackKey: key, code: 'review_has_p0', detail: `评审仍有 ${track.reviewP0Count} 个 P0 问题。` });
+      }
+      if (track.reviewDigest === null || !SHA256_HEX.test(track.reviewDigest)) {
+        rejects.push({ trackKey: key, code: 'review_digest_missing', detail: '缺少可复现的评审摘要（review_digest）。' });
+      }
+      if (track.headSha === null || !SHA40.test(track.headSha)) {
+        rejects.push({ trackKey: key, code: 'head_sha_missing', detail: '缺少 40 位 headSha。' });
+      }
+      if (requireVerification) {
+        const summary = track.verification;
+        if (summary.checks.length === 0 && summary.passed !== true) {
+          rejects.push({ trackKey: key, code: 'verification_missing', detail: '没有任何验证结论。' });
+        } else if (summary.passed !== true) {
+          rejects.push({ trackKey: key, code: 'verification_failed', detail: '验证结论 passed 不为 true。' });
+        } else if (summary.checks.some(check => !check.passed)) {
+          rejects.push({ trackKey: key, code: 'verification_failed', detail: '存在未通过的验证项。' });
+        }
+      }
+      if (baseSha !== null) {
+        if (track.baseSha === baseSha) continue;
+        if (!options.isAncestor) {
+          rejects.push({
+            trackKey: key,
+            code: 'base_sha_diverged',
+            detail: `轨道基线 ${track.baseSha} 与批次基线 ${baseSha} 不同，且未提供祖先判定回调，无法证明可安全合流。`,
+          });
+          continue;
+        }
+        let ancestor = false;
+        try {
+          ancestor = await options.isAncestor(track.baseSha, baseSha);
+        } catch {
+          ancestor = false;
+        }
+        if (!ancestor) {
+          rejects.push({
+            trackKey: key,
+            code: 'base_sha_diverged',
+            detail: `轨道基线 ${track.baseSha} 不是批次基线 ${baseSha} 的祖先，跨基线合流必须先 rebase。`,
+          });
+        }
+      }
+    }
+    return { ok: rejects.length === 0, tracks: ordered, rejects };
+  }
+
+  /** `assertIntegrable` 的别名（v14b 工单里的方法名）。 */
+  assertTracksReadyForIntegration(
+    trackKeys: readonly string[],
+    options: AssertIntegrableOptions = {},
+  ): Promise<IntegrableResult> {
+    return this.assertIntegrable(trackKeys, options);
+  }
+
+  /** 开启集成批次；同一 `idempotencyKey` 重复调用返回已有行。 */
+  async beginIntegration(input: CreateIntegrationBatchInput): Promise<IntegrationBatchRow> {
+    const batchKey = requireTrackKey(input?.batchKey);
+    const baseSha = requireSha40(input?.baseSha, 'baseSha');
+    const trackKeys = normalizeTrackKeys(input?.trackKeys);
+    assertNoDuplicateTrackKeys(trackKeys);
+    const attempt = input?.attempt === undefined ? 1 : input.attempt;
+    if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > MAX_INTEGRATION_ATTEMPTS) {
+      throw new DevTrackError('invalid_input', `attempt 必须是 1 到 ${MAX_INTEGRATION_ATTEMPTS} 的整数。`);
+    }
+    const idempotencyKey = input?.idempotencyKey === undefined || input.idempotencyKey === null
+      ? null
+      : requiredText(input.idempotencyKey, 'idempotencyKey', 200);
+
+    return this.transaction(async db => {
+      if (idempotencyKey !== null) {
+        const { rows } = await db.query<BatchDbRow>(
+          'SELECT * FROM integration_batches WHERE idempotency_key=$1', [idempotencyKey]);
+        if (rows[0]) return toBatchRow(rows[0]);
+      }
+      const id = randomUUID();
+      try {
+        const { rows: [row] } = await db.query<BatchDbRow>(`
+          INSERT INTO integration_batches (
+            id, batch_key, target_branch, base_sha, status, track_keys, attempt, idempotency_key
+          ) VALUES ($1,$2,'main',$3,'pending',$4::jsonb,$5,$6)
+          RETURNING *
+        `, [id, batchKey, baseSha, JSON.stringify(trackKeys), attempt, idempotencyKey]);
+        return toBatchRow(row);
+      } catch (error) {
+        const code = (error as { code?: string }).code;
+        if (code === '23505') {
+          throw new DevTrackError('batch_key_conflict', `集成批次 ${batchKey} 已存在。`, { batchKey });
+        }
+        throw error;
+      }
+    });
+  }
+
+  /** `beginIntegration` 的别名。 */
+  createIntegrationBatch(input: CreateIntegrationBatchInput): Promise<IntegrationBatchRow> {
+    return this.beginIntegration(input);
+  }
+
+  async getIntegration(id: string): Promise<IntegrationBatchRow | null> {
+    if (typeof id !== 'string' || !UUID.test(id)) {
+      throw new DevTrackError('invalid_input', 'id 必须是 UUID。');
+    }
+    const { rows: [row] } = await this.pool.query<BatchDbRow>(
+      'SELECT * FROM integration_batches WHERE id=$1', [id]);
+    return row ? toBatchRow(row) : null;
+  }
+
+  /** `getIntegration` 的别名。 */
+  getIntegrationBatch(id: string): Promise<IntegrationBatchRow | null> {
+    return this.getIntegration(id);
+  }
+
+  async listIntegrations(filter: ListIntegrationBatchesFilter = {}): Promise<IntegrationBatchRow[]> {
+    const clauses: string[] = [];
+    const values: unknown[] = [];
+    if (filter.status !== undefined) {
+      values.push(requireStatus(filter.status, INTEGRATION_BATCH_STATUSES, 'status'));
+      clauses.push(`status=$${values.length}`);
+    }
+    if (filter.baseSha !== undefined) {
+      values.push(requireSha40(filter.baseSha, 'baseSha'));
+      clauses.push(`base_sha=$${values.length}`);
+    }
+    const limit = filter.limit === undefined ? 100 : filter.limit;
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > 1000) {
+      throw new DevTrackError('invalid_input', 'limit 必须是 1 到 1000 的整数。');
+    }
+    values.push(limit);
+    const { rows } = await this.pool.query<BatchDbRow>(`
+      SELECT * FROM integration_batches
+      ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+      ORDER BY updated_at DESC, created_at DESC
+      LIMIT $${values.length}
+    `, values);
+    return rows.map(toBatchRow);
+  }
+
+  /** `listIntegrations` 的别名。 */
+  listIntegrationBatches(filter: ListIntegrationBatchesFilter = {}): Promise<IntegrationBatchRow[]> {
+    return this.listIntegrations(filter);
+  }
+
+  /**
+   * 集成批次状态机推进。
+   *
+   * 与 `advance` 同型：转移表见 `INTEGRATION_TRANSITIONS`；`ready_for_release` 必须带候选
+   * 提交（`ready_at` 自动落库），`released` 必须带发行元数据（`released_at` 自动落库）。
+   * `attempt` 只能 +1，且不超过 `MAX_INTEGRATION_ATTEMPTS`。
+   */
+  async advanceIntegration(id: string, input: AdvanceIntegrationBatchInput): Promise<IntegrationBatchRow> {
+    if (typeof id !== 'string' || !UUID.test(id)) {
+      throw new DevTrackError('invalid_input', 'id 必须是 UUID。');
+    }
+    const next = requireStatus(input?.status, INTEGRATION_BATCH_STATUSES, 'status');
+    // 别名优先解析成同一变量：`integratedSha` 就是 `candidateSha`，两者都给且不一致即拒绝，
+    // 绝不让同一字段出现两个互不相同的值。
+    const candidateInput = mergeAlias(input?.candidateSha, input?.integratedSha, 'candidateSha', 'integratedSha');
+    const candidateSha = candidateInput === undefined
+      ? undefined
+      : (candidateInput === null ? null : requireSha40(candidateInput, 'candidateSha'));
+    const mergeOrder = input?.mergeOrder === undefined ? undefined : this.assertJsonArray(input.mergeOrder, 'mergeOrder');
+    const reintegration = input?.reintegration === undefined
+      ? undefined
+      : this.assertJsonArray(input.reintegration, 'reintegration');
+    const regressionInput = mergeAlias(input?.regressions, input?.regressionSummary, 'regressions', 'regressionSummary');
+    const regressions = regressionInput === undefined
+      ? undefined
+      : this.assertJsonArray(regressionInput, 'regressions');
+    const errorInput = mergeAlias(input?.error, input?.conflictReport, 'error', 'conflictReport');
+    const error = errorInput === undefined
+      ? undefined
+      : (errorInput === null ? null : (typeof errorInput === 'string'
+        ? errorInput.slice(0, 8000)
+        : (() => { throw new DevTrackError('invalid_input', 'error 必须是字符串或 null。'); })()));
+    // 发行元数据：显式 `release` 优先；否则由 `releaseSha` / `previousReleaseSha` 别名组装。
+    const releaseInput = input?.release !== undefined
+      ? input.release
+      : (input?.releaseSha !== undefined || input?.previousReleaseSha !== undefined
+        ? {
+          ...(input?.releaseSha === undefined ? {} : { releaseSha: requireSha40(input.releaseSha, 'releaseSha') }),
+          ...(input?.previousReleaseSha === undefined
+            ? {}
+            : { previousSha: requireSha40(input.previousReleaseSha, 'previousReleaseSha') }),
+        }
+        : undefined);
+    const release = releaseInput === undefined
+      ? undefined
+      : (releaseInput === null ? null : asObject(releaseInput, 'release'));
+    const attempt = input?.attempt;
+
+    return this.transaction(async db => {
+      const { rows: [current] } = await db.query<BatchDbRow>(
+        'SELECT * FROM integration_batches WHERE id=$1 FOR UPDATE', [id]);
+      if (!current) throw new DevTrackError('not_found', `集成批次 ${id} 不存在。`, { id });
+
+      const from = current.status;
+      const allowed = INTEGRATION_TRANSITIONS[from];
+      if (!allowed.includes(next)) {
+        throw new DevTrackError(
+          'invalid_transition',
+          `不允许的批次状态转移 ${from} → ${next}；${allowed.length ? `合法目标为 ${allowed.join(' / ')}` : '该状态是终态'}。`,
+          { from, to: next, allowed: [...allowed] },
+        );
+      }
+
+      let effectiveAttempt = current.attempt;
+      if (attempt !== undefined) {
+        if (!Number.isSafeInteger(attempt) || attempt < 1 || attempt > MAX_INTEGRATION_ATTEMPTS) {
+          throw new DevTrackError('invalid_input', `attempt 必须是 1 到 ${MAX_INTEGRATION_ATTEMPTS} 的整数。`);
+        }
+        if (attempt < current.attempt) {
+          throw new DevTrackError('invalid_input', 'attempt 只能递增，不能回退。', { attempt, current: current.attempt });
+        }
+        if (attempt > current.attempt + 1) {
+          throw new DevTrackError('invalid_input', 'attempt 每次最多 +1。', { attempt, current: current.attempt });
+        }
+        if (attempt > MAX_INTEGRATION_ATTEMPTS) {
+          throw new DevTrackError('attempt_exhausted', `再整合轮次已达上限 ${MAX_INTEGRATION_ATTEMPTS}。`, { attempt });
+        }
+        effectiveAttempt = attempt;
+      }
+
+      const effectiveCandidate = candidateSha === undefined ? current.candidate_sha : candidateSha;
+      const effectiveRelease = release === undefined ? null : release;
+      if (next === 'ready_for_release' && effectiveCandidate === null) {
+        throw new DevTrackError(
+          'invalid_input', 'ready_for_release 必须提供 candidateSha（合流成功后的候选提交）。', { to: next });
+      }
+      if (next === 'released' && (release === undefined || release === null)) {
+        throw new DevTrackError(
+          'invalid_input', 'released 必须提供 release 元数据（releaseSha / previousSha / channels）。', { to: next });
+      }
+
+      // 候选提交与批次包含的轨道数必须一致：merge_order 是逐位复现的唯一依据。
+      if (mergeOrder !== undefined) {
+        const keys = Array.isArray(current.track_keys) ? current.track_keys : [];
+        if (mergeOrder.length > keys.length) {
+          throw new DevTrackError(
+            'invalid_input',
+            `mergeOrder 长度 ${mergeOrder.length} 超过批次轨道数 ${keys.length}。`,
+            { mergeOrder: mergeOrder.length, tracks: keys.length },
+          );
+        }
+      }
+
+      const { rows: [row] } = await db.query<BatchDbRow>(`
+        UPDATE integration_batches SET
+          status=$2,
+          candidate_sha=CASE WHEN $3::text IS NULL AND $4 THEN NULL ELSE $3 END,
+          merge_order=CASE WHEN $5::jsonb IS NULL THEN merge_order ELSE $5::jsonb END,
+          reintegration=CASE WHEN $6::jsonb IS NULL THEN reintegration ELSE $6::jsonb END,
+          regressions=CASE WHEN $7::jsonb IS NULL THEN regressions ELSE $7::jsonb END,
+          last_error=CASE WHEN $8::boolean THEN $9::text ELSE last_error END,
+          release=CASE WHEN $10::boolean THEN $11::jsonb ELSE release END,
+          attempt=$12,
+          ready_at=CASE WHEN $2='ready_for_release' THEN COALESCE(ready_at, clock_timestamp()) ELSE ready_at END,
+          released_at=CASE WHEN $2='released' THEN COALESCE(released_at, clock_timestamp()) ELSE released_at END,
+          updated_at=clock_timestamp()
+        WHERE id=$1
+        RETURNING *
+      `, [
+        id, next,
+        effectiveCandidate, candidateSha === null,
+        mergeOrder === undefined ? null : JSON.stringify(mergeOrder),
+        reintegration === undefined ? null : JSON.stringify(reintegration),
+        regressions === undefined ? null : JSON.stringify(regressions),
+        error !== undefined, error ?? null,
+        release !== undefined, effectiveRelease === null ? null : JSON.stringify(effectiveRelease),
+        effectiveAttempt,
+      ]);
+      return toBatchRow(row);
+    });
+  }
+
+  /** `advanceIntegration` 的别名。 */
+  updateIntegrationBatch(id: string, input: AdvanceIntegrationBatchInput): Promise<IntegrationBatchRow> {
+    return this.advanceIntegration(id, input);
+  }
+
+  private async findIntegrationFailureEvidence(
+    db: PoolClient,
+    trackKey: string,
+    batchId: string | null,
+  ): Promise<BatchDbRow | null> {
+    const { rows } = await db.query<BatchDbRow>(`
+      SELECT * FROM integration_batches
+      WHERE status='failed'
+        AND track_keys @> $1::jsonb
+        AND ($2::uuid IS NULL OR id=$2::uuid)
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `, [JSON.stringify([trackKey]), batchId]);
+    return rows[0] ?? null;
+  }
+
+  private async findReadyIntegrationEvidence(
+    db: PoolClient,
+    trackKey: string,
+    batchId: string | null,
+  ): Promise<BatchDbRow | null> {
+    const { rows } = await db.query<BatchDbRow>(`
+      SELECT * FROM integration_batches
+      WHERE status IN ('ready_for_release','released')
+        AND candidate_sha IS NOT NULL
+        AND track_keys @> $1::jsonb
+        AND ($2::uuid IS NULL OR id=$2::uuid)
+      ORDER BY updated_at DESC
+      LIMIT 1
+    `, [JSON.stringify([trackKey]), batchId]);
+    return rows[0] ?? null;
+  }
+
+  private assertVerificationShape(value: unknown): VerificationSummary {
+    const raw = asObject(value, 'verification');
+    if (typeof raw.passed !== 'boolean') {
+      throw new DevTrackError('invalid_input', 'verification.passed 必须是布尔值。');
+    }
+    if (!Array.isArray(raw.checks)) {
+      throw new DevTrackError('invalid_input', 'verification.checks 必须是数组。');
+    }
+    const checks: VerificationCheck[] = raw.checks.map((item, index) => {
+      const check = asObject(item, `verification.checks[${index}]`);
+      if (typeof check.name !== 'string' || check.name.trim() === '') {
+        throw new DevTrackError('invalid_input', `verification.checks[${index}].name 必须是非空字符串。`);
+      }
+      if (typeof check.passed !== 'boolean') {
+        throw new DevTrackError('invalid_input', `verification.checks[${index}].passed 必须是布尔值。`);
+      }
+      return {
+        name: check.name,
+        passed: check.passed,
+        ...(typeof check.durationMs === 'number' ? { durationMs: check.durationMs } : {}),
+        ...(typeof check.detail === 'string' ? { detail: check.detail } : {}),
+      };
+    });
+    return {
+      passed: raw.passed,
+      checks,
+      ...(typeof raw.completedAt === 'string' ? { completedAt: raw.completedAt } : {}),
+      ...(typeof raw.detail === 'string' ? { detail: raw.detail } : {}),
+    };
+  }
+
+  private assertReviewShape(value: unknown): ReviewConclusionInput {
+    const raw = asObject(value, 'review');
+    if (typeof raw.readyToMerge !== 'boolean') {
+      throw new DevTrackError('invalid_input', 'review.readyToMerge 必须是布尔值。');
+    }
+    const p0Count = raw.p0Count;
+    if (!Number.isSafeInteger(p0Count) || (p0Count as number) < 0) {
+      throw new DevTrackError('invalid_input', 'review.p0Count 必须是非负整数。');
+    }
+    const p1Count = raw.p1Count === undefined ? 0 : raw.p1Count;
+    if (!Number.isSafeInteger(p1Count) || (p1Count as number) < 0) {
+      throw new DevTrackError('invalid_input', 'review.p1Count 必须是非负整数。');
+    }
+    if (typeof raw.digest !== 'string' || !SHA256_HEX.test(raw.digest)) {
+      throw new DevTrackError('invalid_input', 'review.digest 必须是 64 位小写十六进制摘要。');
+    }
+    const targetSha = requireSha40(raw.targetSha, 'review.targetSha');
+    return {
+      readyToMerge: raw.readyToMerge,
+      p0Count: p0Count as number,
+      p1Count: p1Count as number,
+      digest: raw.digest,
+      targetSha,
+    };
+  }
+
+  private assertPreviewShape(value: unknown): PreviewState {
+    const raw = asObject(value, 'preview');
+    const status = raw.status;
+    if (status !== 'starting' && status !== 'running' && status !== 'stopped' && status !== 'failed') {
+      throw new DevTrackError('invalid_input', 'preview.status 必须是 starting / running / stopped / failed 之一。');
+    }
+    const optionalPort = raw.port;
+    if (optionalPort !== undefined && (!Number.isSafeInteger(optionalPort) || (optionalPort as number) < 1 || (optionalPort as number) > 65535)) {
+      throw new DevTrackError('invalid_input', 'preview.port 必须是 1 到 65535 的整数。');
+    }
+    const optionalSchema = raw.schema;
+    if (optionalSchema !== undefined
+        && (typeof optionalSchema !== 'string' || !/^aap_preview_[a-z0-9_]{4,32}$/.test(optionalSchema))) {
+      throw new DevTrackError('invalid_input', 'preview.schema 必须匹配 ^aap_preview_[a-z0-9_]{4,32}$。');
+    }
+    const optionalPid = raw.pid;
+    if (optionalPid !== undefined && (!Number.isSafeInteger(optionalPid) || (optionalPid as number) < 1)) {
+      throw new DevTrackError('invalid_input', 'preview.pid 必须是正整数。');
+    }
+    return {
+      status,
+      ...(optionalPort === undefined ? {} : { port: optionalPort as number }),
+      ...(optionalSchema === undefined ? {} : { schema: optionalSchema as string }),
+      ...(typeof raw.artifactDir === 'string' ? { artifactDir: raw.artifactDir } : {}),
+      ...(optionalPid === undefined ? {} : { pid: optionalPid as number }),
+      ...(typeof raw.startedAt === 'string' ? { startedAt: raw.startedAt } : {}),
+      ...(typeof raw.stoppedAt === 'string' ? { stoppedAt: raw.stoppedAt } : {}),
+      ...(raw.lastHealth === undefined ? {} : { lastHealth: asObject(raw.lastHealth, 'preview.lastHealth') }),
+      ...(typeof raw.error === 'string' ? { error: raw.error } : {}),
+    };
+  }
+
+  private assertJsonArray(value: unknown, field: string): unknown[] {
+    if (!Array.isArray(value)) throw new DevTrackError('invalid_input', `${field} 必须是数组。`);
+    return [...value];
+  }
+}

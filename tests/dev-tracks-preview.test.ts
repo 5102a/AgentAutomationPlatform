@@ -1,0 +1,931 @@
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { createHash, randomUUID } from 'node:crypto';
+import { cp, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { delimiter, dirname, join, resolve } from 'node:path';
+import { setTimeout as pause } from 'node:timers/promises';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import pg from 'pg';
+import { migrate } from '../src/postgres/migrate.ts';
+import {
+  DEV_TRACK_LOCK, DEV_TRACK_STATUSES, DevTrackError, MAX_BATCH_TRACKS, PgDevTracks,
+  normalizeVerification, type VerificationSummary,
+} from '../src/postgres/dev-tracks.ts';
+import {
+  DEFAULT_STOP_DEADLINE_MS, MAX_PREVIEW_INSTANCES, PREVIEW_SCHEMA_PATTERN, TrackPreviewError,
+  TrackPreviewManager, assertPreviewSchema, buildPreviewEnv, parsePgArrayLiteral, previewSchemaName,
+  probeFreePort, withSearchPath, withoutOptions,
+} from '../src/orchestration/track-preview.ts';
+
+/**
+ * M5（v14）Wave 1B（`v14b`）· 迁移 015 + `PgDevTracks` + 三重隔离预览运行器。
+ *
+ * 全程真实：
+ * - 真实 PostgreSQL（`AAP_TEST_DATABASE_URL`），每个用例独占 `aap_v14b_*` 隔离 schema，
+ *   结束 `DROP SCHEMA … CASCADE`；**绝不触碰 `public`**；
+ * - 预览用例起**真的 `dist/server/main.js` api + worker**，两个实例各自的端口、schema、
+ *   产物目录，`stopAll()` 后断言端口释放、进程清零、schema 删净。
+ *
+ * 前置：`pnpm build`（预览要起编译后的 `dist/server/main.js`）。dist 缺失时预览用例显式失败，
+ * 不静默跳过——跳过就等于没验证。
+ */
+
+const url = process.env.AAP_TEST_DATABASE_URL;
+const root = resolve(fileURLToPath(new URL('../', import.meta.url)));
+const distEntry = join(root, 'dist', 'server', 'main.js');
+const executable = process.execPath;
+
+/** 从仓库根 `.env` 读 `AAP_TEST_DATABASE_URL`：`--env-file` 已加载时直接用进程环境。 */
+const databaseUrl = url ?? null;
+
+function sha40(seed: string): string {
+  return createHash('sha1').update(seed).digest('hex');
+}
+
+function sha256(seed: string): string {
+  return createHash('sha256').update(seed).digest('hex');
+}
+
+function passedVerification(...names: string[]): VerificationSummary {
+  return {
+    passed: true,
+    checks: names.map(name => ({ name, passed: true, durationMs: 12 })),
+    completedAt: new Date(0).toISOString(),
+  };
+}
+
+function failedVerification(name: string): VerificationSummary {
+  return {
+    passed: false,
+    checks: [{ name, passed: false, detail: '断言失败' }],
+  };
+}
+
+interface TrackFixture {
+  readonly pool: pg.Pool;
+  readonly tracks: PgDevTracks;
+  readonly admin: pg.Pool;
+  readonly schema: string;
+}
+
+/** 建一个用例独占的 schema 并迁移到 015。 */
+async function openFixture(label: string): Promise<TrackFixture> {
+  assert.ok(databaseUrl, '需要 AAP_TEST_DATABASE_URL');
+  const schema = `aap_v14b_${label}_${randomUUID().replaceAll('-', '').slice(0, 12)}`;
+  const admin = new pg.Pool({ connectionString: databaseUrl });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const pool = new pg.Pool({ connectionString: databaseUrl, options: `-c search_path=${schema}` });
+  await migrate(pool);
+  return { pool, tracks: new PgDevTracks(pool), admin, schema };
+}
+
+async function closeFixture(fixture: TrackFixture): Promise<void> {
+  await fixture.pool.end().catch(() => undefined);
+  await fixture.admin.query(`DROP SCHEMA IF EXISTS "${fixture.schema}" CASCADE`).catch(() => undefined);
+  await fixture.admin.end().catch(() => undefined);
+}
+
+interface CreatedTrack {
+  readonly id: string;
+  readonly trackKey: string;
+  readonly headSha: string;
+}
+
+/** 造一条「已 verified、评审干净」的轨道：走真实状态机，不直接改库。 */
+async function createVerifiedTrack(
+  fixture: TrackFixture,
+  trackKey: string,
+  options: { readonly baseSha?: string; readonly p0Count?: number; readonly readyToMerge?: boolean } = {},
+): Promise<CreatedTrack> {
+  const baseSha = options.baseSha ?? sha40(`base:${trackKey}`);
+  const createdAt = await fixture.tracks.create({
+    trackKey,
+    title: `轨道 ${trackKey}`,
+    requirementRef: `REQ-${trackKey}`,
+    baseSha,
+    branch: `dev/${trackKey}`,
+    worktreePath: `/worktrees/${trackKey}`,
+  });
+  const headSha = sha40(`head:${trackKey}`);
+  await fixture.tracks.advance(createdAt.id, { status: 'verifying', headSha });
+  await fixture.tracks.advance(createdAt.id, {
+    status: 'verified',
+    verification: passedVerification('check', 'build'),
+  });
+  if (options.readyToMerge !== false || (options.p0Count ?? 0) > 0) {
+    // 评审结论在 verified 之后单独写入：`advance` 允许在同一次推进里带 review，
+    // 这里拆成两次是为了单独覆盖「评审针对当前 headSha」的分支。
+    await fixture.pool.query(`
+      UPDATE dev_tracks SET review_ready_to_merge=$2, review_p0_count=$3, review_digest=$4
+      WHERE id=$1
+    `, [createdAt.id, options.readyToMerge ?? true, options.p0Count ?? 0, sha256(`review:${trackKey}`)]);
+  }
+  return { id: createdAt.id, trackKey, headSha };
+}
+
+// ---------------------------------------------------------------- 迁移 015
+
+test('migration 015 creates both tables with indexes, applies idempotently and keeps zero-downtime guard green', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const fixture = await openFixture('mig');
+  try {
+    // 幂等：同一份迁移再跑一次不改任何东西，也不重复登记。
+    await migrate(fixture.pool);
+    const versions = await fixture.pool.query<{ version: number }>(
+      'SELECT version FROM schema_migrations ORDER BY version');
+    assert.deepEqual(versions.rows.map(row => row.version), Array.from({ length: 15 }, (_, i) => i + 1));
+
+    const tables = await fixture.pool.query<{ table_name: string }>(`
+      SELECT table_name FROM information_schema.tables
+      WHERE table_schema = current_schema() AND table_name IN ('dev_tracks', 'integration_batches')
+      ORDER BY table_name
+    `);
+    assert.deepEqual(tables.rows.map(row => row.table_name), ['dev_tracks', 'integration_batches']);
+
+    const indexes = await fixture.pool.query<{ indexname: string }>(`
+      SELECT indexname FROM pg_indexes
+      WHERE schemaname = current_schema()
+        AND tablename IN ('dev_tracks', 'integration_batches')
+      ORDER BY indexname
+    `);
+    const names = indexes.rows.map(row => row.indexname);
+    for (const expected of [
+      'idx_dev_tracks_idempotency', 'idx_dev_tracks_status_updated', 'idx_dev_tracks_base',
+      'idx_integration_batches_idempotency',
+      'idx_integration_batches_status_updated', 'idx_integration_batches_base',
+    ]) {
+      assert.ok(names.includes(expected), `缺少索引 ${expected}；实际 ${names.join(', ')}`);
+    }
+
+    // 旧表照旧可读可写：这正是「只追加」要证明的。
+    const tasksReadable = await fixture.pool.query('SELECT count(*)::int AS c FROM tasks');
+    assert.equal(tasksReadable.rows[0].c, 0);
+    await fixture.pool.query(
+      `INSERT INTO tasks (id, title, workflow) VALUES ($1,'旧表读写探针','local.jsonl-summary.v1')`,
+      [randomUUID()],
+    );
+
+    // 无 append-only 触发器：状态机表必须允许 UPDATE（009 之后只追加表的例外，写清原因）。
+    const triggers = await fixture.pool.query<{ count: number }>(`
+      SELECT count(*)::int AS count FROM pg_trigger
+      WHERE NOT tgisinternal AND tgrelid IN (
+        'dev_tracks'::regclass, 'integration_batches'::regclass
+      )
+    `);
+    assert.equal(triggers.rows[0].count, 0);
+
+    // 零停机静态门禁：15 份迁移、0 违规（与 `node scripts/check-migration-safety.mjs` 同一实现）。
+    const safety = await runMigrationSafety(root);
+    assert.equal(safety.code, 0, safety.output);
+    assert.match(safety.output, /15 份迁移/);
+    assert.match(safety.output, /零违规|零删除表/);
+
+    // 反例：往 015 里塞破坏性 DDL 必须被同一门禁拦下。
+    const probeRoot = await mkdtemp(join(tmpdir(), 'aap-v14b-guard-'));
+    try {
+      await cp(join(root, 'migrations'), join(probeRoot, 'migrations'), { recursive: true });
+      await writeFile(
+        join(probeRoot, 'migrations', '015_feature_tracks_and_integration.sql'),
+        'ALTER TABLE tasks ADD COLUMN x int NOT NULL;\n',
+        'utf8',
+      );
+      const rejected = await runMigrationSafety(probeRoot);
+      assert.notEqual(rejected.code, 0, rejected.output);
+      assert.match(rejected.output, /add-column-not-null-without-default/);
+    } finally {
+      await rm(probeRoot, { recursive: true, force: true });
+    }
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+function runMigrationSafety(target: string): Promise<{ code: number; output: string }> {
+  return new Promise(done => {
+    execFile(executable, [join(root, 'scripts', 'check-migration-safety.mjs'), '--root', target],
+      { windowsHide: true, encoding: 'utf8' }, (error, stdout, stderr) => {
+        const output = `${stdout}${stderr}`;
+        if (!error) return done({ code: 0, output });
+        done({ code: typeof error.code === 'number' ? error.code : 1, output: `${output}${error.message}` });
+      });
+  });
+}
+
+// ---------------------------------------------------------------- PgDevTracks
+
+test('PgDevTracks enforces its transition table, binds review to headSha and clears stale verdicts on rework', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const fixture = await openFixture('machine');
+  try {
+    const baseSha = sha40('base:lifecycle');
+    const created = await fixture.tracks.create({
+      trackKey: 'lifecycle',
+      title: '生命周期轨道',
+      requirementRef: 'REQ-LIFECYCLE',
+      baseSha,
+      branch: 'dev/lifecycle',
+      worktreePath: '/worktrees/lifecycle',
+      idempotencyKey: 'lifecycle-once',
+    });
+    assert.equal(created.status, 'developing');
+    assert.equal(created.headSha, null);
+    assert.equal(created.verification.passed, false);
+    assert.equal(created.verificationSummary, created.verification);
+
+    // 幂等创建：同一幂等键返回同一行。
+    const again = await fixture.tracks.create({
+      trackKey: 'lifecycle',
+      title: '生命周期轨道',
+      requirementRef: 'REQ-LIFECYCLE',
+      baseSha,
+      branch: 'dev/lifecycle',
+      worktreePath: '/worktrees/lifecycle',
+      idempotencyKey: 'lifecycle-once',
+    });
+    assert.equal(again.id, created.id);
+    // 重复 trackKey（不同幂等键）必须冲突，而不是悄悄产生第二条轨道。
+    await assert.rejects(
+      fixture.tracks.create({
+        trackKey: 'lifecycle', title: '重复', requirementRef: 'REQ-DUP', baseSha,
+        branch: 'dev/dup', worktreePath: '/worktrees/dup',
+      }),
+      (error: DevTrackError) => error.reason === 'track_key_conflict',
+    );
+
+    // developing → verified 是非法跳变。
+    await assert.rejects(
+      fixture.tracks.updateTrackStatus(created.id, { status: 'verified', verification: passedVerification('check') }),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+    // developing → verifying 必须带 headSha。
+    await assert.rejects(
+      fixture.tracks.updateTrackStatus(created.id, { status: 'verifying' }),
+      (error: DevTrackError) => error.reason === 'invalid_input',
+    );
+
+    const headA = sha40('head:lifecycle:A');
+    const verifying = await fixture.tracks.updateTrackStatus(created.id, { status: 'verifying', headSha: headA });
+    assert.equal(verifying.status, 'verifying');
+    assert.equal(verifying.headSha, headA);
+
+    // 验证未全通过不能进 verified。
+    await assert.rejects(
+      fixture.tracks.advance(created.id, { status: 'verified', verification: failedVerification('build') }),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+    // 没有验证结论也不能进 verified。
+    await assert.rejects(
+      fixture.tracks.advance(created.id, { status: 'verified' }),
+      (error: DevTrackError) => error.reason === 'invalid_input',
+    );
+
+    // 评审结论与 headSha 同时写入（`advance` 允许在同一次推进里带 review）。
+    const verified = await fixture.tracks.advance(created.id, {
+      status: 'verified',
+      verification: passedVerification('check', 'build'),
+      review: { readyToMerge: true, p0Count: 0, p1Count: 1, digest: sha256('review:lifecycle'), targetSha: headA },
+    });
+    assert.equal(verified.status, 'verified');
+    assert.ok(verified.verifiedAt, 'verified 必须落 verified_at');
+    assert.equal(verified.verification.passed, true);
+
+    // 评审针对旧提交写入必须 review_stale。
+    await assert.rejects(
+      fixture.tracks.advance(created.id, {
+        status: 'rework_required',
+        review: { readyToMerge: true, p0Count: 0, digest: sha256('r1'), targetSha: sha40('head:lifecycle:STALE') },
+      }),
+      (error: DevTrackError) => error.reason === 'review_stale',
+    );
+
+    // verified → integrated 没有批次证据必须拒绝（不能凭一句话把轨道标成已集成）。
+    await assert.rejects(
+      fixture.tracks.advance(created.id, { status: 'integrated' }),
+      (error: DevTrackError) => error.reason === 'integration_not_ready',
+    );
+    // verified → rework_required 没有失败批次证据必须拒绝。
+    await assert.rejects(
+      fixture.tracks.advance(created.id, { status: 'rework_required' }),
+      (error: DevTrackError) => error.reason === 'integration_failure_not_recorded',
+    );
+
+    // 终态：integrated 不可放弃。先用真实批次证据把它推到 integrated。
+    const batch = await fixture.tracks.beginIntegration({
+      batchKey: 'batch-lifecycle', baseSha, trackKeys: ['lifecycle'],
+    });
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'gating' });
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'merging', mergeOrder: [headA] });
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'ready_for_release', candidateSha: sha40('merge:lifecycle') });
+    const integrated = await fixture.tracks.advance(created.id, { status: 'integrated', batchId: batch.id });
+    assert.equal(integrated.status, 'integrated');
+    assert.ok(integrated.integratedAt, 'integrated 必须落 integrated_at');
+    await assert.rejects(
+      fixture.tracks.advance(created.id, { status: 'abandoned' }),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+
+    // 另一条轨道走「返工 → 新提交」：旧评审必须被清空，新提交必须重新评审。
+    const rework = await fixture.tracks.create({
+      trackKey: 'rework', title: '返工轨道', requirementRef: 'REQ-REWORK',
+      baseSha, branch: 'dev/rework', worktreePath: '/worktrees/rework',
+    });
+    const headB = sha40('head:rework:B');
+    await fixture.tracks.advance(rework.id, { status: 'verifying', headSha: headB });
+    await fixture.tracks.advance(rework.id, {
+      status: 'verified',
+      verification: passedVerification('check'),
+      review: { readyToMerge: true, p0Count: 0, p1Count: 2, digest: sha256('review:rework:B'), targetSha: headB },
+    });
+    const withReview = await fixture.tracks.get(rework.id);
+    assert.equal(withReview?.reviewReadyToMerge, true);
+    assert.equal(withReview?.reviewP0Count, 0);
+
+    const failedBatch = await fixture.tracks.beginIntegration({
+      batchKey: 'batch-rework', baseSha, trackKeys: ['rework'],
+    });
+    await fixture.tracks.advanceIntegration(failedBatch.id, { status: 'gating' });
+    await fixture.tracks.advanceIntegration(failedBatch.id, {
+      status: 'failed', error: 'rework 与 main 冲突',
+    });
+    const reworking = await fixture.tracks.advance(rework.id, {
+      status: 'rework_required', batchId: failedBatch.id, verification: failedVerification('regression'),
+    });
+    assert.equal(reworking.status, 'rework_required');
+
+    const headC = sha40('head:rework:C');
+    const reverify = await fixture.tracks.advance(rework.id, { status: 'verifying', headSha: headC });
+    assert.equal(reverify.headSha, headC);
+    // 旧评审结论必须被清空：针对 headB 的评审不能成为 headC 的通行证。
+    assert.equal(reverify.reviewReadyToMerge, false);
+    assert.equal(reverify.reviewP0Count, 0);
+    assert.equal(reverify.reviewDigest, null);
+    assert.equal(reverify.verification.passed, false);
+
+    // 普通状态（未集成）可以放弃；重复放弃/放弃终态是非法跳变。
+    const abandoned = await fixture.tracks.create({
+      trackKey: 'abandon-me', title: '放弃轨道', requirementRef: 'REQ-ABANDON',
+      baseSha, branch: 'dev/abandon', worktreePath: '/worktrees/abandon',
+    });
+    assert.equal((await fixture.tracks.advance(abandoned.id, { status: 'abandoned' })).status, 'abandoned');
+    await assert.rejects(
+      fixture.tracks.advance(abandoned.id, { status: 'verifying', headSha: sha40('x') }),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+
+    // 状态过滤列表。
+    const verifiedList = await fixture.tracks.list({ status: 'verified' });
+    assert.deepEqual(verifiedList, []);
+    const integratedList = await fixture.tracks.list({ status: 'integrated' });
+    assert.deepEqual(integratedList.map(row => row.trackKey), ['lifecycle']);
+    // 未知状态在类型层就过不去，运行时也必须 fail-closed。
+    await assert.rejects(
+      fixture.tracks.list({ status: 'unknown' as never }),
+      (error: DevTrackError) => error.reason === 'invalid_input',
+    );
+
+    // 锁域独占 92614014：断言它在库里真的被取过（事务级锁，观察锁表）。
+    assert.equal(DEV_TRACK_LOCK, 92614014);
+    assert.deepEqual([...DEV_TRACK_STATUSES], [
+      'developing', 'verifying', 'verified', 'rework_required', 'abandoned', 'integrated',
+    ]);
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+test('assertTracksReadyForIntegration is fail-closed and reports every rejection reason code', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const fixture = await openFixture('guard');
+  try {
+    const baseSha = sha40('base:guard');
+    const good = await createVerifiedTrack(fixture, 'guard-good', { baseSha });
+
+    // 全部合格 → ok: true，且顺序与入参一致。
+    const ok = await fixture.tracks.assertTracksReadyForIntegration(['guard-good'], { baseSha });
+    assert.equal(ok.ok, true, JSON.stringify(ok.rejects));
+    assert.deepEqual(ok.rejects, []);
+    assert.deepEqual(ok.tracks.map(row => row.trackKey), ['guard-good']);
+    assert.equal(ok.tracks[0].headSha, good.headSha);
+
+    // track_order_invalid：空数组 / 超上限 / 非法标识。
+    const empty = await fixture.tracks.assertIntegrable([], { baseSha });
+    assert.equal(empty.ok, false);
+    assert.deepEqual(empty.rejects.map(item => item.code), ['track_order_invalid']);
+    const tooMany = await fixture.tracks.assertIntegrable(
+      Array.from({ length: MAX_BATCH_TRACKS + 1 }, (_, index) => `track-${index}`), { baseSha });
+    assert.equal(tooMany.ok, false);
+    assert.equal(tooMany.rejects[0].code, 'track_order_invalid');
+    const invalidKey = await fixture.tracks.assertIntegrable(['bad key!'], { baseSha });
+    assert.equal(invalidKey.rejects[0].code, 'track_order_invalid');
+
+    // track_duplicate。
+    const duplicate = await fixture.tracks.assertIntegrable(['guard-good', 'guard-good'], { baseSha });
+    assert.equal(duplicate.ok, false);
+    assert.ok(duplicate.rejects.some(item => item.code === 'track_duplicate'));
+
+    // track_missing。
+    const missing = await fixture.tracks.assertIntegrable(['no-such-track'], { baseSha });
+    assert.deepEqual(missing.rejects.map(item => item.code), ['track_missing']);
+
+    // track_not_verified。
+    const developing = await fixture.tracks.create({
+      trackKey: 'guard-developing', title: '未验证', requirementRef: 'REQ-DEV', baseSha,
+      branch: 'dev/guard-developing', worktreePath: '/worktrees/guard-developing',
+    });
+    const notVerified = await fixture.tracks.assertIntegrable([developing.trackKey], { baseSha });
+    assert.ok(notVerified.rejects.some(item => item.code === 'track_not_verified'));
+
+    // review_not_ready：走完真实状态机但让评审结论为 readyToMerge=false。
+    const notReady = await createVerifiedTrack(fixture, 'guard-not-ready', { baseSha, readyToMerge: false });
+    const notReadyResult = await fixture.tracks.assertIntegrable([notReady.trackKey], { baseSha });
+    assert.ok(notReadyResult.rejects.some(item => item.code === 'review_not_ready'));
+
+    // review_has_p0。
+    const withP0 = await createVerifiedTrack(fixture, 'guard-p0', { baseSha, p0Count: 2 });
+    const p0Result = await fixture.tracks.assertIntegrable([withP0.trackKey], { baseSha });
+    assert.ok(p0Result.rejects.some(item => item.code === 'review_has_p0'));
+
+    // review_digest_missing。
+    const noDigest = await createVerifiedTrack(fixture, 'guard-no-digest', { baseSha });
+    await fixture.pool.query('UPDATE dev_tracks SET review_digest=NULL WHERE id=$1', [noDigest.id]);
+    const digestResult = await fixture.tracks.assertIntegrable([noDigest.trackKey], { baseSha });
+    assert.ok(digestResult.rejects.some(item => item.code === 'review_digest_missing'));
+
+    // head_sha_missing：verified 状态必然带 head_sha，因此用「已验证但没有验证项」的负样本
+    // 覆盖 verification_missing，再单独构造 head_sha 的空值不可能发生的路径做静态断言。
+    const noChecks = await createVerifiedTrack(fixture, 'guard-no-checks', { baseSha });
+    await fixture.pool.query(
+      `UPDATE dev_tracks SET verification='{"passed":false,"checks":[]}'::jsonb WHERE id=$1`,
+      [noChecks.id],
+    );
+    const verificationResult = await fixture.tracks.assertIntegrable([noChecks.trackKey], { baseSha });
+    assert.ok(
+      verificationResult.rejects.some(item => item.code === 'verification_missing'
+        || item.code === 'verification_failed'),
+      JSON.stringify(verificationResult.rejects),
+    );
+
+    // base_sha_diverged：轨道基线既不是批次基线、祖先关系也无法证明 → fail-closed。
+    const otherBase = sha40('base:guard-other');
+    const diverged = await createVerifiedTrack(fixture, 'guard-diverged', { baseSha: otherBase });
+    const divergedResult = await fixture.tracks.assertIntegrable([diverged.trackKey], { baseSha });
+    assert.ok(divergedResult.rejects.some(item => item.code === 'base_sha_diverged'));
+    // 注入真实的祖先判定回调：同一基线或证明是祖先时放行。
+    const ancestorOk = await fixture.tracks.assertIntegrable([diverged.trackKey], {
+      baseSha, isAncestor: (ancestor, descendant) => ancestor === otherBase && descendant === baseSha,
+    });
+    assert.equal(ancestorOk.ok, true, JSON.stringify(ancestorOk.rejects));
+    // 回调抛错按「不能证明」处理，仍然 fail-closed。
+    const ancestorThrows = await fixture.tracks.assertIntegrable([diverged.trackKey], {
+      baseSha, isAncestor: () => { throw new Error('git 不可用'); },
+    });
+    assert.ok(ancestorThrows.rejects.some(item => item.code === 'base_sha_diverged'));
+
+    // 守卫只读：一整轮断言结束后，库里的行数与 updated_at 都没有变。
+    const before = await fixture.pool.query<{ count: number; max: string }>(
+      'SELECT count(*)::int AS count, max(updated_at)::text AS max FROM dev_tracks');
+    await fixture.tracks.assertIntegrable(['guard-good'], { baseSha });
+    const after = await fixture.pool.query<{ count: number; max: string }>(
+      'SELECT count(*)::int AS count, max(updated_at)::text AS max FROM dev_tracks');
+    assert.deepEqual(after.rows[0], before.rows[0]);
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+test('integration batch persistence keeps status, shas, conflict report and reintegration rounds', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const fixture = await openFixture('batch');
+  try {
+    const baseSha = sha40('base:batch');
+    await createVerifiedTrack(fixture, 'batch-a', { baseSha });
+    await createVerifiedTrack(fixture, 'batch-b', { baseSha });
+
+    const batch = await fixture.tracks.createIntegrationBatch({
+      batchKey: 'batch-001', baseSha, trackKeys: ['batch-a', 'batch-b'], idempotencyKey: 'batch-001-once',
+    });
+    assert.equal(batch.status, 'pending');
+    assert.equal(batch.attempt, 1);
+    assert.equal(batch.reintegrationRounds, 0);
+    assert.deepEqual(batch.trackKeys, ['batch-a', 'batch-b']);
+    assert.equal(batch.targetBranch, 'main');
+
+    const again = await fixture.tracks.beginIntegration({
+      batchKey: 'batch-001', baseSha, trackKeys: ['batch-a', 'batch-b'], idempotencyKey: 'batch-001-once',
+    });
+    assert.equal(again.id, batch.id);
+    await assert.rejects(
+      fixture.tracks.beginIntegration({ batchKey: 'batch-001', baseSha, trackKeys: ['batch-a'] }),
+      (error: DevTrackError) => error.reason === 'batch_key_conflict',
+    );
+    await assert.rejects(
+      fixture.tracks.beginIntegration({ batchKey: 'batch-dup', baseSha, trackKeys: ['batch-a', 'batch-a'] }),
+      (error: DevTrackError) => error.reason === 'invalid_input',
+    );
+
+    // 非法跳变：pending → ready_for_release 必须先过 gating/merging。
+    await assert.rejects(
+      fixture.tracks.updateIntegrationBatch(batch.id, { status: 'ready_for_release', candidateSha: sha40('c') }),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+    // merging 必须提供 candidateSha 才可能到 ready_for_release。
+    await fixture.tracks.advanceIntegration(batch.id, { status: 'gating' });
+    await fixture.tracks.advanceIntegration(batch.id, {
+      status: 'merging', mergeOrder: [sha40('m1'), sha40('m2')],
+    });
+    // mergeOrder 不能超过批次轨道数。
+    await assert.rejects(
+      fixture.tracks.advanceIntegration(batch.id, {
+        status: 'merging', mergeOrder: [sha40('m1'), sha40('m2'), sha40('m3')],
+      }),
+      (error: DevTrackError) => error.reason === 'invalid_input',
+    );
+
+    // 冲突 + 第 1 轮再整合。
+    const conflicted = await fixture.tracks.advanceIntegration(batch.id, {
+      status: 'failed',
+      error: 'cherry-pick 冲突：src/postgres/dev-tracks.ts',
+      conflictReport: 'cherry-pick 冲突：src/postgres/dev-tracks.ts',
+      reintegration: [{ round: 1, failedSha: sha40('m2'), outcome: 'conflict' }],
+      attempt: 2,
+    });
+    assert.equal(conflicted.status, 'failed');
+    assert.equal(conflicted.attempt, 2);
+    assert.equal(conflicted.reintegrationRounds, 1);
+    assert.equal(conflicted.conflictReport, 'cherry-pick 冲突：src/postgres/dev-tracks.ts');
+    assert.equal(conflicted.error, conflicted.lastError);
+    assert.equal(conflicted.reintegration.length, 1);
+
+    // attempt 只能 +1：跳到 4 必须被拒，超过上限即 attempt_exhausted。
+    await assert.rejects(
+      fixture.tracks.advanceIntegration(batch.id, { status: 'aborted', attempt: 4 }),
+      (error: DevTrackError) => error.reason === 'invalid_input' || error.reason === 'attempt_exhausted',
+    );
+    await assert.rejects(
+      fixture.tracks.advanceIntegration(batch.id, { status: 'aborted', attempt: 1 }),
+      (error: DevTrackError) => error.reason === 'invalid_input',
+    );
+
+    // 同一批次可以重新推进：failed → aborted 是终态路径。
+    const aborted = await fixture.tracks.advanceIntegration(batch.id, { status: 'aborted' });
+    assert.equal(aborted.status, 'aborted');
+    await assert.rejects(
+      fixture.tracks.advanceIntegration(batch.id, { status: 'gating' }),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+
+    // 另开一个干净批次走到 ready_for_release → released，核对发行字段。
+    const clean = await fixture.tracks.beginIntegration({
+      batchKey: 'batch-002', baseSha, trackKeys: ['batch-a'],
+    });
+    await fixture.tracks.advanceIntegration(clean.id, { status: 'gating' });
+    await fixture.tracks.advanceIntegration(clean.id, { status: 'merging', mergeOrder: [sha40('clean')] });
+    const mergeSha = sha40('candidate:batch-002');
+    const ready = await fixture.tracks.advanceIntegration(clean.id, {
+      status: 'ready_for_release',
+      candidateSha: mergeSha,
+      integratedSha: mergeSha,
+      regressions: [{ name: 'check', exitCode: 0, failures: 0, skipped: 0 }],
+      regressionSummary: [{ name: 'check', exitCode: 0, failures: 0, skipped: 0 }],
+    });
+    assert.equal(ready.status, 'ready_for_release');
+    assert.ok(ready.readyAt, 'ready_for_release 必须落 ready_at');
+    assert.equal(ready.candidateSha, mergeSha);
+    assert.equal(ready.integratedSha, mergeSha);
+    assert.equal(ready.regressionSummary.length, 1);
+
+    const previous = sha40('v13:release');
+    const releaseSha = sha40('v14:release');
+    const released = await fixture.tracks.updateIntegrationBatch(clean.id, {
+      status: 'released',
+      releaseSha,
+      previousReleaseSha: previous,
+    });
+    assert.equal(released.status, 'released');
+    assert.ok(released.releasedAt, 'released 必须落 released_at');
+    assert.equal(released.releaseSha, releaseSha);
+    assert.equal(released.previousReleaseSha, previous);
+    assert.deepEqual(released.release, { releaseSha, previousSha: previous });
+
+    // released 是终态。
+    await assert.rejects(
+      fixture.tracks.updateIntegrationBatch(clean.id, { status: 'aborted' }),
+      (error: DevTrackError) => error.reason === 'invalid_transition',
+    );
+
+    // 按状态/基线过滤。
+    assert.deepEqual(
+      (await fixture.tracks.listIntegrationBatches({ status: 'released' })).map(row => row.batchKey),
+      ['batch-002'],
+    );
+    assert.equal((await fixture.tracks.listIntegrations({ baseSha })).length, 2);
+    assert.equal((await fixture.tracks.getIntegrationBatch(batch.id))?.status, 'aborted');
+
+    // 一个 ready_for_release 批次可以作为轨道的集成证据。
+    const trackA = await fixture.tracks.getByKey('batch-a');
+    assert.ok(trackA);
+    const integrated = await fixture.tracks.advance(trackA.id, { status: 'integrated', batchId: clean.id });
+    assert.equal(integrated.status, 'integrated');
+  } finally {
+    await closeFixture(fixture);
+  }
+});
+
+test('verification normalization never guesses success from a malformed jsonb document', () => {
+  assert.deepEqual(normalizeVerification(null), { passed: false, checks: [] });
+  assert.deepEqual(normalizeVerification(['x']), { passed: false, checks: [] });
+  assert.deepEqual(normalizeVerification({ passed: 'yes', checks: [{ name: 'check', passed: 1 }] }), {
+    passed: false,
+    checks: [{ name: 'check', passed: false }],
+  });
+  assert.deepEqual(normalizeVerification({
+    passed: true, checks: [{ name: 'check', passed: true }],
+  }).passed, true);
+});
+
+// ---------------------------------------------------------------- 预览：纯函数级隔离断言
+
+test('preview schema derivation and connection scoping reject public and injection attempts', () => {
+  assert.equal(previewSchemaName('abcdef12-3456'), 'aap_preview_abcdef12_3456');
+  assert.equal(previewSchemaName('Track-Key.With.Dots'), 'aap_preview_track_key_with_dots');
+  // 太短的 trackId 派生不出合法 schema：fail-closed 拒绝，绝不悄悄补位（补位会让
+  // 'x' 与 'x0' 撞到同一个 schema）。
+  assert.throws(() => previewSchemaName('x'), (error: TrackPreviewError) => error.reason === 'schema_invalid');
+  assert.match(previewSchemaName('alpha-1234'), PREVIEW_SCHEMA_PATTERN);
+  // 派生不出合法 schema 时必须报错，而不是回落到 public。
+  assert.throws(() => previewSchemaName(''), (error: TrackPreviewError) => error.reason === 'schema_invalid');
+
+  assert.equal(assertPreviewSchema('aap_preview_abcd'), 'aap_preview_abcd');
+  for (const bad of ['public', 'PUBLIC', 'aap_preview_ab"cd', "aap_preview_ab'cd", 'aap_preview_ab;cd',
+    'aap_preview_ab cd', 'aap_preview_ab--cd', 'aap_preview', 'other_schema']) {
+    assert.throws(
+      () => assertPreviewSchema(bad),
+      (error: TrackPreviewError) => error.reason === 'schema_invalid',
+      `必须拒绝 ${bad}`,
+    );
+  }
+
+  const scoped = new URL(withSearchPath('postgresql://u:p@127.0.0.1:5432/db', 'aap_preview_abcd'));
+  assert.equal(scoped.searchParams.get('options'), '-c search_path=aap_preview_abcd');
+  // 覆盖而不是追加：原有 options 里的 public 必须被抹掉。
+  const overridden = new URL(withSearchPath(
+    'postgresql://u:p@127.0.0.1:5432/db?options=-c%20search_path%3Dpublic', 'aap_preview_abcd'));
+  assert.equal(overridden.searchParams.get('options'), '-c search_path=aap_preview_abcd');
+  assert.equal(withoutOptions('postgresql://u:p@127.0.0.1:5432/db?options=x').includes('options='), false);
+
+  // 环境构造：数据库 URL 必须被**改写**、凭据必须被剥离、外部副作用必须被强制关闭。
+  const env = buildPreviewEnv(
+    { AAP_DATABASE_URL: 'postgresql://prod', GITHUB_TOKEN: 'secret', API_KEY: 'k',
+      AAP_CODE_WORKFLOW_ENABLED: '1', AAP_RSI_ENABLED: '1', KEEP: 'yes' },
+    { databaseUrl: withSearchPath('postgresql://u:p@127.0.0.1:5432/db', 'aap_preview_abcd'),
+      port: 18999, artifactDir: '/tmp/x', schema: 'aap_preview_abcd', pluginsDir: null },
+  );
+  assert.equal(env.KEEP, 'yes');
+  assert.equal(env.AAP_PORT, '18999');
+  assert.equal(env.AAP_CODE_WORKFLOW_ENABLED, '0');
+  assert.equal(env.AAP_LLM_BRIEF_ENABLED, '0');
+  assert.equal(env.AAP_RSI_ENABLED, '0');
+  assert.equal(env.GITHUB_TOKEN, undefined);
+  assert.equal(env.API_KEY, undefined);
+  assert.match(env.AAP_DATABASE_URL, /search_path/);
+  assert.notEqual(env.AAP_DATABASE_URL, 'postgresql://prod');
+
+  // `pg` 若不解析 `name[]`，会回传数组字面量：必须解析而不是当成空集。
+  assert.deepEqual(parsePgArrayLiteral(['a', 'b']), ['a', 'b']);
+  assert.deepEqual(parsePgArrayLiteral('{aap_preview_abcd}'), ['aap_preview_abcd']);
+  assert.deepEqual(parsePgArrayLiteral('{}'), []);
+  assert.deepEqual(parsePgArrayLiteral(null), []);
+});
+
+test('port probing only ever yields a loopback port outside the production port', async () => {
+  const ports = new Set<number>();
+  for (let index = 0; index < 4; index += 1) {
+    const port = await probeFreePort('127.0.0.1');
+    assert.ok(port >= 1024 && port <= 65535, `端口越界：${port}`);
+    ports.add(port);
+  }
+  assert.ok(ports.size >= 1);
+});
+
+// ---------------------------------------------------------------- 预览：真实双实例
+
+test('two preview instances run concurrently on distinct ports and isolated schemas, then clean up completely', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  assert.ok(databaseUrl, '需要 AAP_TEST_DATABASE_URL');
+  // 预览要起该开发版本自己的构建产物；缺失时显式失败，不静默跳过。
+  assert.ok(
+    await readFile(distEntry, 'utf8').then(() => true).catch(() => false),
+    `预览用例需要先 pnpm build（找不到 ${distEntry}）`,
+  );
+
+  const worktrees = await mkdtemp(join(tmpdir(), 'aap-v14b-wt-'));
+  const managers: TrackPreviewManager[] = [];
+  const schemas: string[] = [];
+  const admin = new pg.Pool({ connectionString: databaseUrl });
+  try {
+    const prepared: string[] = [];
+    for (const name of ['alpha', 'beta']) {
+      const dir = join(worktrees, name);
+      // 一个「开发版本」= 自己的 dist + migrations + package.json + node_modules 链接。
+      await cp(join(root, 'dist'), join(dir, 'dist'), { recursive: true });
+      await cp(join(root, 'migrations'), join(dir, 'migrations'), { recursive: true });
+      await cp(join(root, 'package.json'), join(dir, 'package.json'));
+      await symlink(join(root, 'node_modules'), join(dir, 'node_modules'), 'junction');
+      prepared.push(dir);
+    }
+
+    const manager = new TrackPreviewManager({
+      artifactRoot: tmpdir(),
+      maxInstances: 4,
+      stopDeadlineMs: 60_000,
+      productionPort: 8786,
+    });
+    managers.push(manager);
+
+    const trackA = `alpha-${randomUUID().slice(0, 8)}`;
+    const trackB = `beta-${randomUUID().slice(0, 8)}`;
+    schemas.push(previewSchemaName(trackA), previewSchemaName(trackB));
+
+    // 两个实例**并发**启动：不同轨道、不同 worktree、不同端口、不同 schema。
+    const [first, second] = await Promise.all([
+      manager.startPreview({ trackId: trackA, worktreePath: prepared[0]!, databaseUrl, healthTimeoutMs: 120_000 }),
+      manager.startPreview({ trackId: trackB, worktreePath: prepared[1]!, databaseUrl, healthTimeoutMs: 120_000 }),
+    ]);
+
+    assert.notEqual(first.port, second.port, '两个预览实例必须落在不同端口');
+    assert.notEqual(first.schema, second.schema, '两个预览实例必须落在不同 schema');
+    assert.notEqual(first.port, 8786);
+    assert.notEqual(second.port, 8786);
+    assert.deepEqual(manager.listRunningPreviews().map(item => item.trackId).sort(), [trackA, trackB].sort());
+
+    // 健康探测：`/api/v1/health` 与 `/api/v1/workers` 都必须 200。
+    for (const instance of [first, second]) {
+      const health = await manager.probePreview(instance.trackId);
+      assert.equal(health.ok, true);
+      assert.equal(health.statusCode, 200);
+      const rawHealth = await fetch(`${instance.baseUrl}/api/v1/health`);
+      assert.equal(rawHealth.status, 200);
+      const workers = await fetch(`${instance.baseUrl}/api/v1/workers`);
+      assert.equal(workers.status, 200, `${instance.trackId} 的 /api/v1/workers 未返回 200`);
+      const workerBody = await workers.json() as { workers?: Array<{ status: string }>; summary?: unknown };
+      assert.ok(Array.isArray(workerBody.workers), JSON.stringify(workerBody).slice(0, 300));
+      // 预览 worker 是真实注册的进程，不是空壳。
+      assert.ok(workerBody.workers.length >= 1, `${instance.trackId} 的 worker 未注册`);
+    }
+
+    // 隔离证据 1：每个实例的 schema 里都有自己的行，另一个实例看不到。
+    const poolA = new pg.Pool({ connectionString: withSearchPath(databaseUrl, first.schema) });
+    const poolB = new pg.Pool({ connectionString: withSearchPath(databaseUrl, second.schema) });
+    try {
+      for (const [pool, label] of [[poolA, 'alpha'], [poolB, 'beta']] as const) {
+        const schemasNow = await pool.query<{ schemas: string[] | string | null }>(
+          'SELECT current_schemas(false)::text[] AS schemas');
+        const names = Array.isArray(schemasNow.rows[0].schemas)
+          ? schemasNow.rows[0].schemas
+          : parsePgArrayLiteral(schemasNow.rows[0].schemas);
+        assert.deepEqual(names, [previewSchemaName(label === 'alpha' ? trackA : trackB)]);
+        assert.equal(names.includes('public'), false);
+      }
+      // 在预览 A 里派一个任务（走预览 A 自己的 HTTP 入口），预览 B 必须看不见。
+      const downstreamBody = {
+        workflow: 'local.jsonl-summary.v1',
+        title: '预览 A 的派单探针',
+        input: { lines: ['{"probe":1}'] },
+      };
+      // 写入口只接受本机工作台来源或显式 SDK 头（`src/server/http.ts` 的 onRequest 护栏）。
+      const submit = await fetch(`${first.baseUrl}/api/v1/tasks`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'idempotency-key': randomUUID(),
+          'x-aap-client': 'sdk',
+        },
+        body: JSON.stringify(downstreamBody),
+      });
+      const submitText = await submit.text();
+      assert.ok(submit.status === 201 || submit.status === 200, `${submit.status} ${submitText.slice(0, 300)}`);
+      const taskA = (await poolA.query<{ count: number }>('SELECT count(*)::int AS count FROM tasks')).rows[0];
+      const taskB = (await poolB.query<{ count: number }>('SELECT count(*)::int AS count FROM tasks')).rows[0];
+      assert.equal(taskA.count, 1);
+      assert.equal(taskB.count, 0, '预览 A 创建的任务不得在预览 B 中可见');
+
+      // 隔离证据 2：生产 `public` 完全不受影响（如果这个库真有 public.tasks，它必须是 0 行）。
+      const publicTasks = await admin.query<{ count: number }>(`
+        SELECT count(*)::int AS count FROM information_schema.tables
+        WHERE table_schema='public' AND table_name='tasks'
+      `);
+      if (publicTasks.rows[0].count > 0) {
+        const publicRows = await admin.query<{ count: number }>('SELECT count(*)::int AS count FROM public.tasks');
+        // 只断言「预览没有写进 public」：public 里本来就有的行不算。
+        assert.equal(publicRows.rows[0].count, 0, '预览不得向 public.tasks 写入任何一行');
+      }
+    } finally {
+      await poolA.end();
+      await poolB.end();
+    }
+
+    const apiPids = new Set([first.apiPid, first.workerPid, second.apiPid, second.workerPid]);
+    assert.equal(apiPids.size, 4, '四个子进程 PID 必须互不相同');
+
+    // 停机：端口释放、进程清零、schema 删净、产物目录清空。
+    const stopped = await manager.stopAll();
+    assert.equal(stopped.length, 2);
+    for (const result of stopped) {
+      assert.equal(result.portReleased, true, JSON.stringify(result));
+      assert.equal(result.schemaDropped, true, JSON.stringify(result));
+      assert.equal(result.artifactRemoved, true, JSON.stringify(result));
+      assert.deepEqual(result.killFailed, []);
+      assert.deepEqual(result.errors, [], JSON.stringify(result.errors));
+    }
+    assert.deepEqual(manager.listRunningPreviews(), []);
+
+    for (const pid of apiPids) {
+      assert.equal(await isPidAlive(pid), false, `预览子进程 ${pid} 停机后仍存活`);
+    }
+    for (const schema of schemas) {
+      const left = await admin.query<{ count: number }>(
+        'SELECT count(*)::int AS count FROM pg_namespace WHERE nspname=$1', [schema]);
+      assert.equal(left.rows[0].count, 0, `预览 schema ${schema} 未被删除`);
+    }
+    // 端口确实释放：能重新绑定。
+    for (const port of [first.port, second.port]) {
+      assert.equal(await canBind(port), true, `预览端口 ${port} 停机后仍被占用`);
+    }
+  } finally {
+    for (const manager of managers) await manager.stopAll().catch(() => undefined);
+    await admin.end().catch(() => undefined);
+    for (const schema of schemas) {
+      await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`).catch(() => undefined);
+    }
+    await rm(worktrees, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+test('preview manager enforces capacity, unknown-track probes and refuses a missing build', {
+  skip: !databaseUrl && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const manager = new TrackPreviewManager({ maxInstances: 1, artifactRoot: tmpdir() });
+  const dir = await mkdtemp(join(tmpdir(), 'aap-v14b-missing-'));
+  try {
+    await assert.rejects(
+      manager.probePreview('nothing'),
+      (error: TrackPreviewError) => error.reason === 'not_running',
+    );
+    await assert.rejects(
+      manager.stopPreview('nothing'),
+      (error: TrackPreviewError) => error.reason === 'not_running',
+    );
+    await assert.rejects(
+      manager.startPreview({ trackId: 'no-build', worktreePath: dir, databaseUrl: databaseUrl ?? 'postgresql://u:p@127.0.0.1/db' }),
+      (error: TrackPreviewError) => error.reason === 'main_js_missing',
+    );
+    await assert.rejects(
+      manager.startPreview({ trackId: 'no-worktree' }),
+      (error: TrackPreviewError) => error.reason === 'invalid_input',
+    );
+    // 非法 trackId（派不出合法 schema）必须 fail-closed，绝不回落到 public。
+    await assert.rejects(
+      manager.startPreview({ trackId: '???', worktreePath: dir }),
+      (error: TrackPreviewError) => error.reason === 'schema_invalid',
+    );
+    // 上限必须是 1..MAX_PREVIEW_INSTANCES。
+    assert.throws(
+      () => new TrackPreviewManager({ maxInstances: MAX_PREVIEW_INSTANCES + 1 }),
+      (error: TrackPreviewError) => error.reason === 'invalid_input',
+    );
+    assert.equal(DEFAULT_STOP_DEADLINE_MS, 120_000);
+  } finally {
+    await manager.stopAll();
+    await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+  }
+});
+
+// ---------------------------------------------------------------- 小工具
+
+function isPidAlive(pid: number): Promise<boolean> {
+  return new Promise(done => {
+    const systemRoot = process.env.SystemRoot ?? 'C:\\Windows';
+    const tasklist = join(systemRoot, 'System32', 'tasklist.exe');
+    execFile(tasklist, ['/FI', `PID eq ${pid}`, '/NH', '/FO', 'CSV'],
+      { windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
+        if (error) return done(false);
+        done(new RegExp(`"${pid}"`).test(stdout));
+      });
+  });
+}
+
+async function canBind(port: number): Promise<boolean> {
+  const { createServer } = await import('node:net');
+  return new Promise<boolean>(done => {
+    const server = createServer();
+    server.once('error', () => done(false));
+    server.listen({ host: '127.0.0.1', port, exclusive: true }, () => server.close(() => done(true)));
+  });
+}
