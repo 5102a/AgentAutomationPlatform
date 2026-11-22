@@ -30,7 +30,7 @@ export interface ConcurrencyGate {
 export function assertConcurrencyConfig(config: BenchConcurrencyConfig): void {
   const { pgConcurrency, nonPgConcurrency } = config ?? ({} as BenchConcurrencyConfig);
   if (!Number.isSafeInteger(pgConcurrency) || pgConcurrency < 1 || pgConcurrency > MAX_PG_CONCURRENCY) {
-    throw new Error(`pgConcurrency 必须是 1 到 ${MAX_PG_CONCURRENCY} 的整数，保护便携 PG 的 max_connections。`);
+    throw new Error(`pgConcurrency 必须是 1 到 ${MAX_PG_CONCURRENCY} 的整数，上限受便携 PG 的 max_connections 约束。`);
   }
   if (!Number.isSafeInteger(nonPgConcurrency) || nonPgConcurrency < 1 || nonPgConcurrency > MAX_NON_PG_CONCURRENCY) {
     throw new Error(`nonPgConcurrency 必须是 1 到 ${MAX_NON_PG_CONCURRENCY} 的整数，受上游 LLM RPM 约束。`);

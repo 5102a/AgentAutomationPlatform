@@ -13,6 +13,7 @@ import {
   evaluateTaskIsolated, prepareTaskSandbox, runBaselineHealthProbe, sha256Hex, verifyBenchManifest,
 } from '../src/rsi/bench-sandbox.ts';
 import type { VerifierRunner } from '../src/rsi/bench-sandbox.ts';
+import { MAX_PG_CONCURRENCY } from '../src/rsi/bench-types.ts';
 import type { BenchSuite, BenchTaskSpec, TaskResourceKind } from '../src/rsi/bench-types.ts';
 import type { BenchRunRecord, RecordBenchRunInput } from '../src/rsi/experiments.ts';
 import type { ProxySessionHandle } from '../src/rsi/llm-proxy.ts';
@@ -364,20 +365,32 @@ function tracker(): { state: { active: number; max: number }; job: () => Promise
   };
 }
 
-test('createConcurrencyGate 拒绝越界配置', () => {
-  assert.throws(() => createConcurrencyGate({ pgConcurrency: 2, nonPgConcurrency: 1 }), /pgConcurrency/);
-  assert.throws(() => createConcurrencyGate({ pgConcurrency: 0, nonPgConcurrency: 1 }), /pgConcurrency/);
-  assert.throws(() => createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 0 }), /nonPgConcurrency/);
-  assert.throws(() => createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 4 }), /nonPgConcurrency/);
-  assert.throws(() => createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 1.5 }), /nonPgConcurrency/);
-  assert.throws(() => createConcurrencyGate({ pgConcurrency: Number.NaN, nonPgConcurrency: 1 }), /pgConcurrency/);
-  for (const nonPg of [1, 2, 3]) {
+test('createConcurrencyGate 拒绝越界配置，放行新上限 16 / 40', () => {
+  // 上限之内（含边界）逐个放行，且配置被原样保留。
+  for (const pg of [1, 2, 8, 16]) {
+    assert.equal(createConcurrencyGate({ pgConcurrency: pg, nonPgConcurrency: 1 }).pgConcurrency, pg);
+  }
+  for (const nonPg of [1, 2, 3, 16, 39, 40]) {
     assert.equal(createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: nonPg }).nonPgConcurrency, nonPg);
+  }
+  // 上限加一必须被拒，且报错文案带上新上限，运维看到的就是真实边界。
+  assert.throws(() => createConcurrencyGate({ pgConcurrency: 17, nonPgConcurrency: 1 }),
+    /pgConcurrency 必须是 1 到 16 的整数/);
+  assert.throws(() => createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 41 }),
+    /nonPgConcurrency 必须是 1 到 40 的整数/);
+  // 0、负数、小数、NaN 与非安全整数一律拒收（不做静默 clamp）。
+  for (const bad of [0, -1, -16, 1.5, 15.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2]) {
+    assert.throws(() => createConcurrencyGate({ pgConcurrency: bad, nonPgConcurrency: 1 }), /pgConcurrency/,
+      `pgConcurrency=${String(bad)} 必须被拒`);
+  }
+  for (const bad of [0, -1, 3.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+    assert.throws(() => createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: bad }), /nonPgConcurrency/,
+      `nonPgConcurrency=${String(bad)} 必须被拒`);
   }
 });
 
-test('createConcurrencyGate：PG 题严格串行，non-PG 题按 2 路并行，两条车道互不占用', async () => {
-  const gate = createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 2 });
+test('createConcurrencyGate：默认保守（1/1）仍严格串行', async () => {
+  const gate = createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 1 });
   const pg = tracker();
   const nonPg = tracker();
   const total = { active: 0, max: 0 };
@@ -395,8 +408,32 @@ test('createConcurrencyGate：PG 题严格串行，non-PG 题按 2 路并行，�
     ...Array.from({ length: 6 }, () => gate.run('non-pg', wrap(nonPg.job))),
   ]);
   assert.equal(pg.state.max, 1);
-  assert.equal(nonPg.state.max, 2);
-  assert.equal(total.max, 3);
+  assert.equal(nonPg.state.max, 1);
+  assert.equal(total.max, 2, '两条车道各 1 路，合计上限 2');
+});
+
+test('createConcurrencyGate：新上限真实并行（pg 16 路 / non-pg 40 路），两车道互不占用', async () => {
+  const gate = createConcurrencyGate({ pgConcurrency: 16, nonPgConcurrency: 40 });
+  const pg = tracker();
+  const nonPg = tracker();
+  const total = { active: 0, max: 0 };
+  const wrap = (job: () => Promise<void>) => async () => {
+    total.active += 1;
+    total.max = Math.max(total.max, total.active);
+    try {
+      await job();
+    } finally {
+      total.active -= 1;
+    }
+  };
+  await Promise.all([
+    ...Array.from({ length: 32 }, () => gate.run('pg', wrap(pg.job))),
+    ...Array.from({ length: 60 }, () => gate.run('non-pg', wrap(nonPg.job))),
+  ]);
+  // 派发的任务数大于车道容量，所以峰值必须恰好顶到各自上限——这正是「上限被真实用起来」的判据。
+  assert.equal(pg.state.max, 16);
+  assert.equal(nonPg.state.max, 40);
+  assert.equal(total.max, 56, '两条车道同时满载：16 + 40');
 });
 
 test('createConcurrencyGate：先进先出，且任务抛错后名额照常释放', async () => {
@@ -627,7 +664,7 @@ test('runBenchSuite 拒绝与题库不一致的清单与不属于套件的题目
     runBenchSuite({ ...common, suite: 'dev', tasks: [pick(manifest.tasks, 'dev-1')], manifest: { ...manifest, version: 'forged' } }),
     /不一致/);
   await assert.rejects(
-    runBenchSuite({ ...common, suite: 'dev', tasks: [pick(manifest.tasks, 'dev-1')], concurrency: { pgConcurrency: 2, nonPgConcurrency: 1 } }),
+    runBenchSuite({ ...common, suite: 'dev', tasks: [pick(manifest.tasks, 'dev-1')], concurrency: { pgConcurrency: MAX_PG_CONCURRENCY + 1, nonPgConcurrency: 1 } }),
     /pgConcurrency/);
   await assert.rejects(
     runBenchSuite({ ...common, suite: 'dev', tasks: [pick(manifest.tasks, 'dev-1')], store: makeStore() }),

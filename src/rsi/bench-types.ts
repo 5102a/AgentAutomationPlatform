@@ -5,16 +5,20 @@
 // 明细只能留在宿主机，对外只给低比特判决。
 export type BenchSuite = 'dev' | 'anchor' | 'holdout' | 'ood';
 export type ComputeTier = '1.0x' | '1.5x';
-// pg 题会占用便携 PG 的连接，必须串行；non-pg 题只受上游 LLM RPM 约束。
+// pg 题会占用便携 PG 的连接（上限由便携 PG 的 max_connections 决定）；
+// non-pg 题只受上游 LLM RPM 约束。
 export type TaskResourceKind = 'pg' | 'non-pg';
 
 export const BENCH_SUITES: readonly BenchSuite[] = ['dev', 'anchor', 'holdout', 'ood'];
 export const COMPUTE_TIERS: readonly ComputeTier[] = ['1.0x', '1.5x'];
 export const DEFAULT_TASK_TIMEOUT_MS = 90000;
-// 便携 PG max_connections = 24，PG 题只允许 1 路。
-export const MAX_PG_CONCURRENCY = 1;
-// 受上游 LLM RPM 约束，non-PG 题最多 3 路。
-export const MAX_NON_PG_CONCURRENCY = 3;
+// 便携 PG 的 max_connections 已可配置（AAP_PG_MAX_CONNECTIONS，默认 200），
+// 且每道 PG 题使用独立 schema / 独立库，因此上限提高到 16 路。
+// 这是**上限**不是默认值：不传 concurrency 时仍按 1 路保守起步。
+export const MAX_PG_CONCURRENCY = 16;
+// 受上游 LLM RPM 约束（DeepSeek V4.1 Flash 并发上限 40），non-PG 题最多 40 路。
+// 同上：上限放开不等于默认放开。
+export const MAX_NON_PG_CONCURRENCY = 40;
 
 export interface BenchTaskSpec {
   readonly id: string;
@@ -64,6 +68,6 @@ export interface HostExclusiveVerdict {
 }
 
 export interface BenchConcurrencyConfig {
-  readonly pgConcurrency: number; // 必须 >= 1 且 <= 1
-  readonly nonPgConcurrency: number; // 必须 >= 1 且 <= 3
+  readonly pgConcurrency: number; // 整数，必须 >= 1 且 <= MAX_PG_CONCURRENCY
+  readonly nonPgConcurrency: number; // 整数，必须 >= 1 且 <= MAX_NON_PG_CONCURRENCY
 }
