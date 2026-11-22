@@ -4,12 +4,12 @@
 
 这里保存 AAP 的原始设计、现行契约、操作方法和验收证据。新 Agent 只需检出仓库即可理解项目。使用模型、数据库或 ACP 能力时，再按运行手册连接相应环境。
 
-先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。当前进度：M5（v14）已验收上线（`c556dfb644dee3be9ff6ecf48345705fa82875c7`）——四个板块（高并发本地底座、多版本并行开发与三重隔离试跑、集成合流与上线前全量回归硬门禁、HTTP/SDK 与 UIG）随主发行 229 文件与 UIG 独立通道 `3637012a…caa58` 双通道不可变发布，回滚目标为 v13 `868f8cbbf1817631ddb1c6ba6ac8b53faf647126`；迁移 `015` 已对生产库只追加落地（`schema_migrations` 共 15 条），生产 PG 实测 `max_connections=200` / `shared_buffers=256MB`，2 个 `maxConcurrency=16` 的 v14 Worker 在线，线上 10 项只读探测全部通过；Wave 2C 的 4 个 P0 + 8 个 P1 已全部根治并摘除临时状态机桥接。接收人须知：M4（v13）四项能力（多 Worker 池、零停机迁移门禁、开放领域插件、多轨受控优化器）随 v13 主发行 219 文件与 UIG 独立通道 `e443cf6e…13ebb4` 发布，现作为回滚目标保留。逐项状态与真实差异见[路线与差距](roadmap.md)与[现行架构 v14 章节](architecture.md#v14m5高并发底座多版本并行开发与集成合流门禁)，上线探测回执见[版本与验收](history/releases.md)。
+先看 [工程 Harness 与上下文地图](harness.md)：它按新增工作流、修改任务契约、扩展 RSI 选题、改动 UIG、发布与回滚等任务类型给出读取顺序、模块边界红线、Windows 无控制台执行契约、迁移不可变契约和验证命令速查。需要更深的系统全貌时再展开[现行架构](architecture.md)。当前进度：M5（v14）已验收上线（`c556dfb644dee3be9ff6ecf48345705fa82875c7`）——四个板块（高并发本地底座、多版本并行开发与三重隔离试跑、集成合流与上线前全量回归硬门禁、HTTP/SDK 与 UIG）随主发行 229 文件与 UIG 独立通道 `3637012a…caa58` 双通道不可变发布，回滚目标为 v13 `868f8cbbf1817631ddb1c6ba6ac8b53faf647126`；迁移 `015` 已对生产库只追加落地（`schema_migrations` 共 15 条），生产 PG 实测 `max_connections=200` / `shared_buffers=256MB`，2 个 `maxConcurrency=16` 的 v14 Worker 在线，线上 10 项只读探测全部通过；Wave 2C 的 4 个 P0 + 8 个 P1 已全部根治并摘除临时状态机桥接。接收人须知：M4（v13）四项能力（多 Worker 池、零停机迁移门禁、开放领域插件、多轨受控优化器）随 v13 主发行 219 文件与 UIG 独立通道 `e443cf6e…13ebb4` 发布，现作为回滚目标保留。**M6（前端重设计）已完成设计、尚未开工**：切面体素办公工厂大盘、拟人投影映射、五波次与文件互斥工单表见[M6（前端重设计）详细设计](m6-uig-plan.md)。逐项状态与真实差异见[路线与差距](roadmap.md)与[现行架构 v14 章节](architecture.md#v14m5高并发底座多版本并行开发与集成合流门禁)，上线探测回执见[版本与验收](history/releases.md)。
 
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
 | 按任务类型定位入口与边界 | [工程 Harness 与上下文地图](harness.md) | [Agent 工作方法](agent-workflow.md)、[现行架构](architecture.md) |
-| 理解系统和边界 | [现行架构](architecture.md) | [最初的方案](history/original-plan.md)、[路线与差距](roadmap.md)、[目标中态规划](midstate-plan.md)、[M2 详细设计](m2-plan.md)、[M3 详细设计](m3-plan.md)、[M4（v13）详细设计](m4-plan.md)、[M5（v14）详细设计](m5-plan.md) |
+| 理解系统和边界 | [现行架构](architecture.md) | [最初的方案](history/original-plan.md)、[路线与差距](roadmap.md)、[目标中态规划](midstate-plan.md)、[M2 详细设计](m2-plan.md)、[M3 详细设计](m3-plan.md)、[M4（v13）详细设计](m4-plan.md)、[M5（v14）详细设计](m5-plan.md)、[M6（前端重设计）详细设计](m6-uig-plan.md) |
 | 派单、接入 SDK、运行或恢复 | [操作手册](operations.md) | [SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |
 | 受控编码、评审与自举（M3） | [M3 详细设计](m3-plan.md) | [编码与评审批次](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts)、[工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) |
@@ -18,6 +18,7 @@
 | 多 Worker 池、零停机迁移、域插件与优化器（M4） | [M4 详细设计](m4-plan.md) | [多 Worker 池](../src/postgres/workers.ts)、[迁移静态门禁](../scripts/check-migration-safety.mjs)、[领域插件注册中心](../src/plugins/registry.ts)、[多轨优化器](../src/rsi/optimizer-policy.ts)、[工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏领域插件与受控优化器) |
 | 运行 Worker 池、排水与迁移门禁（M4 运维） | [操作手册的 M4 运维章节](operations.md#m4-多-worker-池零停机迁移门禁与领域插件运维) | [Worker 池 HTTP 路由](../src/server/http.ts)、[启动器](../scripts/windows.pyw) |
 | 高并发底座、多版本并行开发与集成合流门禁（M5） | [M5 详细设计](m5-plan.md) | [开发版本仓储](../src/postgres/dev-tracks.ts)、[隔离预览引擎](../src/orchestration/track-preview.ts)、[集成合流引擎](../src/orchestration/integration.ts)、[工程 Harness 的 v14 能力](harness.md#十五m5v14高并发底座多版本并行开发与集成合流门禁) |
+| 前端重设计：切面体素办公工厂大盘与双视图（M6） | [M6（前端重设计）详细设计](m6-uig-plan.md) | [现有工作台入口](../apps/uig/src/main.tsx)、[e2e 冻结契约](../tests/browser.e2e.ts)、[UIG 依赖红线](../scripts/check-harness.mjs) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
 | 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 

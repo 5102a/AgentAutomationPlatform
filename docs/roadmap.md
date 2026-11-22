@@ -1,6 +1,6 @@
 # 历史路线与当前差距
 
-[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [M4（v13）详细设计](m4-plan.md) · [M5（v14）详细设计](m5-plan.md) · [发布验收证据](history/releases.md)
+[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [M4（v13）详细设计](m4-plan.md) · [M5（v14）详细设计](m5-plan.md) · [M6（前端重设计）详细设计](m6-uig-plan.md) · [发布验收证据](history/releases.md)
 
 ## 最初的方向
 
@@ -33,7 +33,7 @@
 
 ## M1–M5 目标中态进度摘要
 
-详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)，M2 的落地设计、文件互斥波次与验收门禁见[M2（v11）详细设计](m2-plan.md)，M3 的落地设计、实际落地对照与验收门禁见[M3（v12）详细设计](m3-plan.md)，M4 的多 Worker、零停机迁移、域插件与受控优化器见[M4（v13）详细设计](m4-plan.md)（其第九节给出逐项实际落地对照），M5 的高并发底座、多版本并行开发与集成合流门禁见[M5（v14）详细设计](m5-plan.md)。
+详细分期定义见[目标中态规划（M1–M3）](midstate-plan.md)，M2 的落地设计、文件互斥波次与验收门禁见[M2（v11）详细设计](m2-plan.md)，M3 的落地设计、实际落地对照与验收门禁见[M3（v12）详细设计](m3-plan.md)，M4 的多 Worker、零停机迁移、域插件与受控优化器见[M4（v13）详细设计](m4-plan.md)（其第九节给出逐项实际落地对照），M5 的高并发底座、多版本并行开发与集成合流门禁见[M5（v14）详细设计](m5-plan.md)，M6 的切面体素办公工厂大盘、双视图切换与前端五波次重构见[M6（前端重设计）详细设计](m6-uig-plan.md)。
 
 - **M1（v10 · 已验收上线 `c81f0ba5`）**：外置共享上下文与人工审批（[010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)、[context.ts](../src/postgres/context.ts)、[approvals.ts](../src/postgres/approvals.ts)）、外部副作用四步状态机受理（[external-action.ts](../src/execution/external-action.ts)）、受控 LLM 业务试点（[llm-workflow.ts](../src/local/llm-workflow.ts)）、主 Agent 树状编排与协同 API/SDK（[lead.ts](../src/orchestration/lead.ts)）、`aap-release` v2 独立 `uig` 摘要校验、UIG「待我决定」收件箱与任务树视图，以及 Track B `epoch-001` 第 2 轮 P1 插件晋级已全部交付并完成 `aap-release` 不可变发行验证（174/174 回归）；遗留的浏览器决策耗时基线在 M2 Wave 2 同步补齐。
 - **M2（v11 · 已验收上线 `3878e0a4`）**：外部权威系统取本机 Git 裸仓 + 通用 Webhook，UIG 自迭代靠新增 `uig` 可变层承载。Wave 1 / 1.5 收口（`7ea2300`）交付动态组队路由器（[router.ts](../src/orchestration/router.ts)）、上游精确重跑与共享资源写序仲裁锁（[011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql)、[rerun.ts](../src/postgres/rerun.ts)）、真实外部权威适配器（[authority-adapters.ts](../src/execution/authority-adapters.ts)）与 `scope_layer` 扩展迁移（[012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql)）加 TCB 纵深清单加固；Wave 2（`5ecd2af`）交付编排路由/重跑 API 与 SDK、UIG 独立发版通道及浏览器决策基线。Wave 3 已落全部五板块实测证据（终版）：
@@ -63,5 +63,6 @@
   - **④ HTTP/SDK 与 UIG**：六条新路由（`GET/POST /dev-tracks`、预览启停、`GET/POST /integrations`）与对应 SDK 强类型方法；UIG 新增 `dev-tracks-panel.tsx`，仅经 `@aap/sdk`、默认折叠零请求、三块独立三态 fail-closed。
   - **Wave 2C 审计收口**：4 个 P0 + 8 个 P1 已全部根治（状态机补 `regressing → ready_for_release`、关键推进不吞错、检出 `main` 时 CAS 后同步工作区、TAP 只认最后完整汇总块并拒收 `todo`、`beginIntegration` 库内强制准入 + `markTracksIntegrated` 同事务证据翻转，以及预览 schema 哈希后缀、Worker 注册角色分桶、`migration-check` 冻结安装根、跨基线祖先校验、凭据剥离扩面、TCB 补 `track-preview.ts`/`dev-tracks.ts`、门禁子进程透传工具路径）。收口波次已摘除 Wave 2A 的临时状态机桥接，集成执行器直连真实 `PgDevTracks`。
 
+- **M6（前端重设计 · 未启动，只落设计）**：主题是「把工作台换成一座可以被看着运转的微缩办公工厂」——默认 100% 全屏 2.5D 大盘，画风为**切面大厅（双点医院风）× 立体体素积木组合（乐高/体素风）× 发光连线（线组合）**；AAP 的调度、组织与协同分工一比一投影为场景：**一间任务办公室 = 一个根任务**、**一个派发出来的 Agent = 一个体素积木小人**（带工牌与头顶全息气泡）、**Leader 带金冠坐指挥桌**、办公室内按大组/小组排桌阵、有依赖的成员之间串接发光线束、每张桌实时显示进度条与步骤状态灯；外围是叫号大厅（含连接池遥测）、Worker 工位区、插件工坊与四轨牌、玻璃预览办公室（动态端口门牌）、6 门禁激光安检门与双通道发布前台。**全对象可点击**：点整间办公室 / Leader / 单个成员 / 某张桌 / 任一平台配件，右侧毛玻璃抽屉即时投影真实 `@aap/sdk` 拟人档案、进度、产物、Trace 与操作按钮；503 时对应区域熄灯并显式标「状态未知」。**双视图无缝切换**：默认全屏工厂，一键切 React Flow 精准拓扑图与全站菜单页，无 GPU / Headless CI 自动降级到拓扑。五波次设计与文件互斥工单表见[M6（前端重设计）详细设计](m6-uig-plan.md)：Phase 0 后端两处只读投影（`/observability` 的 `databasePool` + `/version` 的 `uig` 通道）、Phase 1 设计系统与全屏悬浮 HUD 底座（零改动保持 `browser.e2e.ts` 全绿）、Phase 2 四大核心入口与全站菜单业务页、Phase 3 `@xyflow/react` 的 `Leader → 大组 → 小组` DAG 拓扑、Phase 4 R3F 切面体素办公工厂与独立 UIG 不可变发版。**当前未写任何代码**：两处只读投影需触碰 `src/` 与 `packages/sdk/`，UIG 通道投影还需改 TCB 内的 `scripts/windows.pyw`，均按人工工单另立。
 
 按可验证的目标推进。可复用同一任务内核、持久化契约及追踪，再为新能力补齐独立验收样本。
