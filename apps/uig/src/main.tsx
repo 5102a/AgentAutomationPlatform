@@ -20,6 +20,7 @@ import { TaskTreeView } from './task-tree-view.tsx';
 import { TraceDrilldown } from './trace-drilldown.tsx';
 import { AutoPolicyPanel } from './auto-policy-panel.tsx';
 import { PlatformRuntimePanel } from './platform-runtime-panel.tsx';
+import { DevTracksPanel } from './dev-tracks-panel.tsx';
 import { taskStatusLabels } from './labels.ts';
 import './style.css';
 
@@ -465,6 +466,7 @@ function App() {
           <TraceDrilldown taskId={selected} />
           <AutoPolicyPanel />
           <PlatformRuntimePanel />
+          <DevTracksPanel />
           <section className="panel trace">
             <h2>任务 Trace</h2>
             <ol>

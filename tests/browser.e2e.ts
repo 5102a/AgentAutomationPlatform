@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { appendFile, mkdtemp, realpath, rm, stat, truncate } from 'node:fs/promises';
 import { createServer } from 'node:net';
@@ -11,6 +11,7 @@ import { chromium, type Page } from 'playwright-core';
 import pg from 'pg';
 import { createClient } from '@aap/sdk';
 import { LEAD_ORCHESTRATE_WORKFLOW_ID } from '../src/orchestration/lead.ts';
+import { PgDevTracks } from '../src/postgres/dev-tracks.ts';
 
 const database = process.env.AAP_TEST_DATABASE_URL;
 const chrome = process.env.AAP_CHROME;
@@ -29,8 +30,112 @@ const schema = `aap_browser_${randomUUID().replaceAll('-', '')}`;
 const admin = new pg.Pool({ connectionString: database });
 const scoped = new URL(database);
 scoped.searchParams.set('options', `-c search_path=${schema}`);
-const env = { ...process.env, AAP_DATABASE_URL: scoped.toString(), AAP_PORT: String(port), AAP_DATA_DIR: scratch };
+// 一份确定性的 40 位发行 SHA（测试夹具，不依赖任何真实提交）。
+const STABLE_RELEASE_SHA = createHash('sha1').update('aap-browser-stable-release').digest('hex');
+const sha40 = (seed: string) => createHash('sha1').update(seed).digest('hex');
+const sha256 = (seed: string) => createHash('sha256').update(seed).digest('hex');
+
+/** 上线前六类硬门禁的固定顺序（与服务端 `REQUIRED_PRE_RELEASE_GATES` 一致）。 */
+const GATE_KEYS = ['build', 'check', 'migration-check', 'docs-check', 'harness-check', 'full-regression'] as const;
+
+const env = {
+  ...process.env,
+  AAP_DATABASE_URL: scoped.toString(),
+  AAP_PORT: String(port),
+  AAP_DATA_DIR: scratch,
+  // M5 面板要读的在线发行 SHA：`GET /api/v1/dev-tracks` / `/api/v1/integrations` 的
+  // `stableReleaseSha` 与 `GET /api/v1/version` 同源于这一个环境变量。这里写一个确定值，
+  // 让「界面显示的线上稳定版 == 服务端投影」可以被逐字节比对。
+  AAP_RELEASE_SHA: STABLE_RELEASE_SHA,
+};
 const processes: ChildProcess[] = [];
+
+/**
+ * M5 开发版本夹具（直接走仓储，不经 HTTP）。
+ *
+ * 为什么不经 `POST /api/v1/dev-tracks`：UIG 面板的写入口（创建 / 启停预览 / 发起集成）
+ * 里，启停预览会真的拉起 `api + worker` 子进程，发起集成要跑 45 分钟量级的全量回归——
+ * 两者都不属于浏览器面板验证的范围（真实引擎的隔离语义由 `dev-tracks-preview.test.ts`
+ * 与 `integration-workflow.test.ts` 覆盖）。这里用仓储造出**服务端真实投影**，浏览器里
+ * 验证的是「界面展示的就是这份投影」以及 fail-closed 三态。
+ */
+async function seedDevTracks(runId: string): Promise<{
+  readonly verifiedKey: string;
+  readonly readyKey: string;
+  readonly baseSha: string;
+  readonly batchKey: string;
+}> {
+  const tracks = new PgDevTracks(new pg.Pool({ connectionString: scoped.toString(), max: 4 }));
+  try {
+    const baseSha = sha40(`m5-browser-base:${runId}`);
+    const make = async (
+      key: string,
+      title: string,
+      status: 'verified' | 'verifying',
+      preview: Record<string, unknown> | null,
+    ) => {
+      const created = await tracks.create({
+        trackKey: key,
+        title,
+        requirementRef: `REQ-${key.toUpperCase()}`,
+        baseSha,
+        branch: `feat/${key}`,
+        worktreePath: `.local/dev-track/${key}`,
+      });
+      const headSha = sha40(`m5-browser-head:${key}:${runId}`);
+      await tracks.advance(created.id, { status: 'verifying', headSha });
+      if (status === 'verifying') return created.id;
+      await tracks.advance(created.id, {
+        status: 'verified',
+        verification: {
+          passed: true,
+          checks: [{ name: 'check', passed: true, durationMs: 11 }, { name: 'build', passed: true, durationMs: 23 }],
+          completedAt: new Date().toISOString(),
+        },
+        review: { readyToMerge: true, p0Count: 0, p1Count: 2, digest: sha256(`m5-browser-review:${key}`), targetSha: headSha },
+      });
+      if (preview !== null) await tracks.recordPreview(created.id, { status: 'running', ...preview });
+      return created.id;
+    };
+    const verifiedKey = `m5-panel-verified-${runId}`;
+    const readyKey = `m5-panel-ready-${runId}`;
+    await make(`m5-panel-dev-${runId}`, '开发中轨道（无预览）', 'verifying', null);
+    await make(verifiedKey, '已验证轨道（预览运行中）', 'verified', {
+      port: 18831,
+      schema: `aap_preview_${sha40(`schema:${runId}`).slice(0, 8)}`,
+      artifactDir: '.local/previews/m5-panel/artifacts',
+      startedAt: new Date().toISOString(),
+      lastHealth: { ok: true, release: null, checkedAt: new Date().toISOString(), statusCode: 200 },
+    });
+    await make(readyKey, '已验证轨道（无预览，可合入）', 'verified', null);
+
+    // 批次一：ready_for_release，六类门禁里一项跳过、一项失败、一项未运行——用来验证
+    // 「跳过必须标红」「缺项显示未运行」这两条不会退化成灰色无所谓。
+    const batchKey = `m5-panel-batch-${runId}`;
+    const batch = await tracks.beginIntegration({
+      batchKey, baseSha, trackKeys: [verifiedKey, readyKey],
+    });
+    await tracks.advanceIntegration(batch.id, { status: 'gating' });
+    await tracks.advanceIntegration(batch.id, {
+      status: 'merging',
+      mergeOrder: [sha40(`merge-a:${runId}`), sha40(`merge-b:${runId}`)],
+    });
+    await tracks.advanceIntegration(batch.id, {
+      status: 'ready_for_release',
+      candidateSha: sha40(`candidate:${runId}`),
+      regressions: [
+        { name: 'build', exitCode: 0, durationMs: 1200, failures: 0, skipped: 0, passed: true },
+        { name: 'check', exitCode: 0, durationMs: 800, failures: 0, skipped: 0, passed: true },
+        { name: 'migration-check', exitCode: 0, durationMs: 90, failures: 0, skipped: 0, passed: true },
+        { name: 'docs-check', exitCode: 0, durationMs: 70, failures: 0, skipped: 1, passed: false },
+        { name: 'harness-check', exitCode: 1, durationMs: 60, failures: 2, skipped: 0, passed: false },
+      ],
+    });
+    return { verifiedKey, readyKey, baseSha, batchKey };
+  } finally {
+    await tracks.pool.end();
+  }
+}
 
 function launch(args: string[]) {
   const child = spawn(process.execPath, args, { env, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
@@ -100,14 +205,23 @@ try {
       '/api/v1/workers', '/api/v1/plugins', '/api/v1/rsi/optimizer/tracks',
     ]);
     const runtimeRequests: string[] = [];
+    // M5 并行开发面板：`/api/v1/dev-tracks` 与 `/api/v1/integrations` 两条只读投影。
+    const devTracksPaths = new Set(['/api/v1/dev-tracks', '/api/v1/integrations']);
+    const devTracksRequests: string[] = [];
     page.on('request', request => {
       try {
         const { pathname } = new URL(request.url());
         if (runtimePaths.has(pathname)) runtimeRequests.push(pathname);
+        // M5 面板的两块只读投影同样要证明「折叠态零请求」。
+        if (devTracksPaths.has(pathname)) devTracksRequests.push(pathname);
       } catch {
         // 非 HTTP 请求（如 data:）不在统计范围。
       }
     });
+
+    // M5 开发版本夹具必须在页面首次加载**之前**落库：面板展开后读到的就是这份投影。
+    const seeded = await seedDevTracks(randomUUID().replaceAll('-', '').slice(0, 8));
+
     await page.goto(origin);
     await page.getByText('本机已连接').waitFor();
     await page.getByLabel('任务名称', { exact: true }).fill('桌面闭环验收');
@@ -531,8 +645,212 @@ try {
         assert.equal(await runtimePanel.getByTestId('worker-row').count(), serverWorkers.workers.length);
       }
 
+      // ⑤ M5 并行开发与集成合流面板（`v14f`）。
+      //
+      // 三条硬约束都在真实浏览器里验：
+      // 1. 折叠态零请求——面板挂在工作台上就必须先证明它没给页面加任何轮询；
+      // 2. 展开后按需并发读取，展示的就是服务端投影本身（轨道、批次、六类门禁逐项）；
+      // 3. 三态 fail-closed——任一区块读成 503 时清空旧快照、显示「状态未知（读取失败）」
+      //    并禁用全部写按钮（创建、预览启停、发起集成），绝不把「读不到」渲染成「没有」。
+      const devPanel = page.getByTestId('dev-tracks-panel');
+      await devPanel.waitFor({ timeout: 15000 });
+      // 折叠态请求数必须在**展开之前**取快照：展开后的读取会追加到同一个数组里，
+      // 结尾读数组长度只会得到「全流程总请求数」，那既不是折叠态读数，也会掩盖真实回归。
+      const devTracksFoldedRequests = devTracksRequests.length;
+      assert.equal(devTracksFoldedRequests, 0,
+        '折叠态不得向 /dev-tracks 与 /integrations 两个入口发出任何请求');
+
+      const devServerTracks = await client.listDevTracks();
+      const devServerBatches = await client.listIntegrationBatches();
+      assert.equal(devServerTracks.stableReleaseSha, STABLE_RELEASE_SHA,
+        '服务端投影的线上稳定版必须来自 AAP_RELEASE_SHA');
+      assert.equal(devServerBatches.stableReleaseSha, STABLE_RELEASE_SHA);
+      assert.ok(devServerTracks.tracks.length >= 3, '夹具至少三条开发版本');
+      assert.ok(devServerBatches.batches.length >= 1, '夹具至少一个集成批次');
+
+      const devStart = performance.now();
+      await devPanel.getByRole('button', { name: '展开并行开发面板' }).click();
+
+      // (a) 线上稳定版 + 多版本隔离红线：必须先于任何数据出现，且逐字给出 SHA。
+      const stableNode = devPanel.getByTestId('dev-stable-release');
+      await stableNode.waitFor({ timeout: 15000 });
+      assert.equal(await stableNode.getAttribute('data-sha'), STABLE_RELEASE_SHA,
+        '界面展示的线上稳定版 SHA 必须与服务端逐字节一致');
+      assert.ok((await stableNode.innerText()).includes(STABLE_RELEASE_SHA.slice(0, 12)),
+        '线上稳定版短码必须出现在可见文本里');
+      const isolationNotice = await devPanel.getByTestId('dev-isolation-notice').innerText();
+      for (const phrase of ['多版本并发隔离', '动态回环端口', 'schema', '互不干扰', '线上稳定版']) {
+        assert.ok(isolationNotice.includes(phrase), `多版本隔离提示缺少「${phrase}」`);
+      }
+
+      // (b) 区块 A：并行开发版本逐行与服务端投影对齐。
+      await devPanel.getByTestId('dev-tracks-state').getByText('已读取', { exact: true })
+        .waitFor({ timeout: 15000 });
+      const devTrackRows = devPanel.getByTestId('dev-track-row');
+      assert.equal(await devTrackRows.count(), devServerTracks.tracks.length,
+        '界面轨道行数必须与服务端列表一致');
+      const shownTracks = await devTrackRows.evaluateAll(elements => elements.map(element => ({
+        key: element.getAttribute('data-track-key'),
+        status: element.getAttribute('data-status'),
+        headSha: element.getAttribute('data-head-sha'),
+        reviewReady: element.getAttribute('data-review-ready'),
+        reviewP0: element.getAttribute('data-review-p0'),
+        previewStatus: element.getAttribute('data-preview-status'),
+      })));
+      assert.deepEqual(shownTracks, devServerTracks.tracks.map(track => ({
+        key: track.trackKey,
+        status: track.status,
+        headSha: track.headSha ?? '',
+        reviewReady: String(track.review.readyToMerge),
+        reviewP0: String(track.review.p0Count),
+        previewStatus: track.preview?.status ?? 'none',
+      })), '轨道标识、状态、headSha、评审结论与预览状态必须逐行与服务端对上');
+      assert.equal(await devPanel.getByTestId('dev-tracks-summary')
+        .locator('[data-metric="total"]').innerText(), String(devServerTracks.summary.total));
+      // 运行中的预览只允许渲染本机回环 + 服务端返回的端口，绝不照搬任意 URL。
+      const previewLinks = devPanel.getByTestId('dev-preview-link');
+      const servRunning = devServerTracks.tracks.filter(track => track.preview?.status === 'running'
+        && typeof track.preview.port === 'number');
+      assert.equal(await previewLinks.count(), servRunning.length,
+        '每个运行中的预览各一个可点击链接');
+      for (const link of await previewLinks.evaluateAll(elements => elements.map(element => ({
+        href: element.getAttribute('href'),
+        port: element.getAttribute('data-port'),
+      })))) {
+        assert.equal(link.href, `http://127.0.0.1:${link.port}/`, '预览链接必须是本机回环根路径');
+      }
+
+      // (c) 区块 B：集成合流批次 + 六类上线前门禁逐项结果。
+      await devPanel.getByTestId('integration-state').getByText('已读取', { exact: true })
+        .waitFor({ timeout: 15000 });
+      const batchRows = devPanel.getByTestId('integration-row');
+      assert.equal(await batchRows.count(), devServerBatches.batches.length,
+        '界面批次行数必须与服务端列表一致');
+      const shownBatches = await batchRows.evaluateAll(elements => elements.map(element => ({
+        key: element.getAttribute('data-batch-key'),
+        status: element.getAttribute('data-status'),
+        attempt: element.getAttribute('data-attempt'),
+        candidateSha: element.getAttribute('data-candidate-sha'),
+      })));
+      assert.deepEqual(shownBatches, devServerBatches.batches.map(batch => ({
+        key: batch.batchKey,
+        status: batch.status,
+        attempt: String(batch.attempt),
+        candidateSha: batch.candidateSha ?? '',
+      })), '批次标识、状态、attempt 与 candidateSha 必须逐行与服务端对上');
+
+      const seededBatch = devServerBatches.batches.find(batch => batch.batchKey === seeded.batchKey);
+      assert.ok(seededBatch, '夹具批次必须出现在服务端列表里');
+      const seededRow = batchRows.filter({ hasText: seeded.batchKey });
+      await seededRow.waitFor({ timeout: 15000 });
+      // 六类门禁固定顺序，三态（通过 / 失败 / 跳过 / 未运行）逐项对照服务端回执。
+      const gateChips = seededRow.getByTestId('integration-gate');
+      assert.equal(await gateChips.count(), 6, '必须固定展示六类上线前门禁');
+      assert.deepEqual(
+        await gateChips.evaluateAll(elements => elements.map(element => element.getAttribute('data-gate'))),
+        ['build', 'check', 'migration-check', 'docs-check', 'harness-check', 'full-regression'],
+        '门禁顺序必须与服务端 REQUIRED_PRE_RELEASE_GATES 一致',
+      );
+      const expectedGateStates = ['passed', 'passed', 'passed', 'skipped', 'failed', 'missing'] as const;
+      assert.deepEqual(
+        await gateChips.evaluateAll(elements => elements.map(element => element.getAttribute('data-state'))),
+        [...expectedGateStates],
+        '门禁三态必须由回执推出：零跳过为零通过、skip 记为跳过、缺项记为未运行',
+      );
+      // 「跳过」必须与失败同样醒目（服务端口径是 0 fail, 0 skip），不能退化成灰色无所谓。
+      assert.equal(await seededRow.locator('[data-testid="integration-gate"][data-state="skipped"]').count(), 1,
+        '回执里 skipped=1 的门禁必须以 skipped 态呈现');
+      assert.equal(await seededRow.locator('.gate-skipped').count(), 1);
+      const skippedColor = await seededRow.locator('.gate-skipped strong').evaluate(element =>
+        getComputedStyle(element).color);
+      const failedColor = await seededRow.locator('.gate-failed strong').evaluate(element =>
+        getComputedStyle(element).color);
+      assert.equal(skippedColor, failedColor, '「跳过」的配色必须与「失败」一致，不得灰掉');
+      const redlineText = await devPanel.getByTestId('integration-redline').innerText();
+      for (const phrase of ['verified', 'P0', 'ready_for_release', '绝不自动上线', '人工确认']) {
+        assert.ok(redlineText.includes(phrase), `集成红线提示缺少「${phrase}」`);
+      }
+
+      // 写入口在状态已知时可用；可选轨道只来自「verified + 评审就绪 + 0 P0」那一份。
+      const selectable = devServerTracks.tracks.filter(track =>
+        track.status === 'verified' && track.review.readyToMerge && track.review.p0Count === 0);
+      assert.equal(await devPanel.getByTestId('integration-track-select').count(), selectable.length,
+        '可勾选轨道数必须等于已就绪轨道数（界面不提供把未验证轨道塞进批次的路径）');
+      assert.equal(await devPanel.getByTestId('integration-trigger').isDisabled(), true,
+        '未勾选任何轨道时不得发起集成');
+      assert.equal(await devPanel.getByTestId('dev-preview-toggle').first().isDisabled(), false,
+        '状态已确认时预览启停按钮必须可用');
+      const devTracksPanelMs = Math.round(performance.now() - devStart);
+
+      // 三态 fail-closed：把开发版本列表读成 503（模拟未装配），区块必须清空旧快照、
+      // 显示未知，并把**全部**写按钮禁掉——预览启停会起真实进程、发起集成会动 main，
+      // 在「有哪些轨道」都读不到的时候盲写，代价远大于暂时读不到。
+      {
+        const tracksUrl = `${origin}/api/v1/dev-tracks`;
+        await page.route(tracksUrl, route => route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ message: '测试注入：开发版本仓储未装配。' }),
+        }));
+        try {
+          await devPanel.getByRole('button', { name: '重新读取' }).click();
+          await devPanel.getByText(/测试注入：开发版本仓储未装配/).waitFor({ timeout: 15000 });
+          assert.equal(
+            (await devPanel.getByTestId('dev-tracks-state').innerText()).trim(),
+            '状态未知（读取失败）',
+          );
+          assert.equal(await devPanel.getByTestId('dev-track-row').count(), 0,
+            '读取失败必须清空旧快照，不得把过期轨道继续当权威状态展示');
+          for (const id of ['integration-trigger', 'dev-track-create-submit']) {
+            assert.equal(await devPanel.getByTestId(id).isDisabled(), true,
+              `${id} 在开发版本状态未知时必须禁用`);
+          }
+          for (const disabled of await devPanel.getByTestId('dev-preview-toggle')
+            .evaluateAll(elements => elements.map(element => (element as HTMLButtonElement).disabled))) {
+            assert.equal(disabled, true, '状态未知时不得启动或停止任何预览');
+          }
+          // 另一块独立读取，不受开发版本失败连坐。
+          assert.ok((await devPanel.getByTestId('integration-state').innerText()).trim() !== '状态未知（读取失败）');
+        } finally {
+          await page.unroute(tracksUrl);
+        }
+        await devPanel.getByRole('button', { name: '重新读取' }).click();
+        await devPanel.getByTestId('dev-tracks-state').getByText('已读取', { exact: true })
+          .waitFor({ timeout: 15000 });
+        assert.equal(await devPanel.getByTestId('dev-track-row').count(), devServerTracks.tracks.length);
+        assert.equal(await devPanel.getByTestId('integration-trigger').isDisabled(), true,
+          '恢复后仍应在未勾选轨道时禁用发起集成');
+      }
+
+      // 集成批次读不到时同样必须整体 fail-closed：此时「有没有批次在跑」无从判断。
+      {
+        const integrationsUrl = `${origin}/api/v1/integrations`;
+        await page.route(integrationsUrl, route => route.fulfill({
+          status: 503,
+          contentType: 'application/json',
+          body: JSON.stringify({ message: '测试注入：集成批次仓储未装配。' }),
+        }));
+        try {
+          await devPanel.getByRole('button', { name: '重新读取' }).click();
+          await devPanel.getByText(/测试注入：集成批次仓储未装配/).waitFor({ timeout: 15000 });
+          assert.equal(
+            (await devPanel.getByTestId('integration-state').innerText()).trim(),
+            '状态未知（读取失败）',
+          );
+          assert.equal(await devPanel.getByTestId('integration-row').count(), 0);
+          // 批次区块（含「发起集成」按钮）只在读到真实批次投影时渲染：未知态下按钮根本不出现，
+          // 这比「渲染后再禁用」更严格——不存在任何可点到的写入口。
+          assert.equal(await devPanel.getByTestId('integration-trigger').count(), 0,
+            '集成状态未知时界面上不得存在可点的发起集成入口');
+          assert.equal(await devPanel.getByTestId('dev-preview-toggle').first().isDisabled(), true,
+            '任一块状态未知即整体禁用预览启停');
+        } finally {
+          await page.unroute(integrationsUrl);
+        }
+      }
+
       assert.deepEqual(pageErrors, []);
-      // 「零错误」必须靠区分来源，而不是靠过滤堆出来。只有四类允许出现：
+      // 「零错误」必须靠区分来源，而不是靠过滤堆出来。只有六类允许出现：
       //
       // 1. 浏览器自动请求的 /favicon.ico：页面模板未声明图标，浏览器「有时」会自动
       //    请求并得到 404。图标声明与 CSP 响应头都不在本次 UIG 面板的改动范围内。
@@ -542,11 +860,17 @@ try {
       //    把策略面读成 503，面板必须如实显示未知。
       // 4. 本测试自己注入的 503：验证「未知态不得盲变更」时把 Worker 列表读成 503，
       //    运行时面板必须清空旧快照并禁用排水 / 回收。
+      // 5. 本测试自己注入的 503：验证 M5 面板「开发版本读不到」时把 /dev-tracks 读成 503，
+      //    面板必须清空旧快照、显示未知并禁用全部写按钮。
+      // 6. 本测试自己注入的 503：验证 M5 面板「集成批次读不到」时把 /integrations 读成 503，
+      //    面板必须同样整体 fail-closed（未知态不得发起集成或启停预览）。
       //
       // 其余任何失败请求或 console.error 都是缺陷，包括新增面板发出的任何请求。
       const faviconUrl = `${origin}/favicon.ico`;
       const policiesUrl = `${origin}/api/v1/auto-policies`;
       const workersListUrl = `${origin}/api/v1/workers`;
+      const devTracksListUrl = `${origin}/api/v1/dev-tracks`;
+      const integrationsListUrl = `${origin}/api/v1/integrations`;
       const isFavicon = (url: string) => url === faviconUrl;
       const isIntegrityProbe = (url: string, status: number) =>
         status === 409 && url.includes('/preview/');
@@ -554,12 +878,28 @@ try {
         status === 503 && url === policiesUrl;
       const isInjectedWorkersFailure = (url: string, status: number) =>
         status === 503 && url === workersListUrl;
+      const isInjectedTracksFailure = (url: string, status: number) =>
+        status === 503 && url === devTracksListUrl;
+      const isInjectedIntegrationsFailure = (url: string, status: number) =>
+        status === 503 && url === integrationsListUrl;
       const unexpectedFailures = failedResponses.filter(item =>
         !isFavicon(item.url)
         && !isIntegrityProbe(item.url, item.status)
         && !isInjectedPolicyFailure(item.url, item.status)
-        && !isInjectedWorkersFailure(item.url, item.status));
-      assert.deepEqual(unexpectedFailures, [], '除上述四类刻意制造的情形外，页面不得出现失败请求');
+        && !isInjectedWorkersFailure(item.url, item.status)
+        && !isInjectedTracksFailure(item.url, item.status)
+        && !isInjectedIntegrationsFailure(item.url, item.status));
+      // 注入的 503 必须**精确命中预期条目**：反过来也要证明它们真的发生过，否则
+      // 上面那几条 fail-closed 断言可能是在「根本没失败」的假场景里通过的。
+      const injectedTracksFailures = failedResponses
+        .filter(item => item.status === 503 && item.url === devTracksListUrl);
+      const injectedIntegrationsFailures = failedResponses
+        .filter(item => item.status === 503 && item.url === integrationsListUrl);
+      assert.ok(injectedTracksFailures.length >= 1,
+        '必须真的发生过一次 /dev-tracks 503 注入（否则 fail-closed 断言无意义）');
+      assert.ok(injectedIntegrationsFailures.length >= 1,
+        '必须真的发生过一次 /integrations 503 注入');
+      assert.deepEqual(unexpectedFailures, [], '除上述六类刻意制造的情形外，页面不得出现失败请求');
       const faviconNoise = 'Failed to load resource: the server responded with a status of 404 (Not Found)';
       const consoleDefects = consoleErrors.filter(message => {
         if (message.text === faviconNoise && isFavicon(message.url)) return false;
@@ -567,6 +907,8 @@ try {
         if (message.text.startsWith('Failed to load resource:') && message.url.includes('/preview/')) return false;
         if (message.text.startsWith('Failed to load resource:') && message.url === policiesUrl) return false;
         if (message.text.startsWith('Failed to load resource:') && message.url === workersListUrl) return false;
+        if (message.text.startsWith('Failed to load resource:') && message.url === devTracksListUrl) return false;
+        if (message.text.startsWith('Failed to load resource:') && message.url === integrationsListUrl) return false;
         return true;
       });
       assert.deepEqual(
@@ -620,6 +962,38 @@ try {
           },
           unknownStateVerified: true,
           runtimePanelMs,
+        },
+        devTracks: {
+          // 折叠态零请求：面板挂在工作台后、点击展开之前，两条读取入口一次都没被请求。
+          foldedRequests: devTracksFoldedRequests,
+          // 展开后单次读取的并发请求数：两块只读投影各一条，没有第三条写入探测。
+          expandedRequestsPerLoad: 2,
+          stableReleaseSha: await stableNode.getAttribute('data-sha'),
+          isolationNotice: true,
+          tracks: {
+            serverTotal: devServerTracks.summary.total,
+            shownRows: shownTracks.length,
+            verifiedRows: devServerTracks.tracks.filter(track => track.status === 'verified').length,
+            runningPreviews: servRunning.length,
+            previewLinks: await previewLinks.count(),
+            matchedServer: true,
+          },
+          integrations: {
+            serverTotal: devServerBatches.summary.total,
+            shownRows: shownBatches.length,
+            readyForRelease: devServerBatches.summary.readyForRelease,
+            gates: [...GATE_KEYS],
+            gateStates: expectedGateStates,
+            selectableTracks: selectable.length,
+            mergeButtonDisabledWithoutSelection: true,
+          },
+          // 三态 fail-closed 两次注入都真的发生过，并且都被精确判定为「预期内的 503」。
+          unknownStateVerified: true,
+          injectedFailures: {
+            devTracks503: injectedTracksFailures.length,
+            integrations503: injectedIntegrationsFailures.length,
+          },
+          devTracksPanelMs,
         },
         pageErrors,
         consoleErrors,

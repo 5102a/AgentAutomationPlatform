@@ -246,7 +246,56 @@ button.danger:hover:not(:disabled) { background: #7d281e; }
 .runtime-allocation > div { display: grid; gap: 2px; min-width: 0; }
 .runtime-digest { grid-column: 1 / -1; }
 .runtime-digest code { font-size: 12px; overflow-wrap: anywhere; word-break: break-all; }
+/* ---- 并行开发与集成合流（M5 / v14f） ---- */
+.dev-tracks { padding: 21px; }
+.dev-identity { gap: 12px; }
+.dev-stable { display: grid; gap: 2px; padding: 12px 14px; border-radius: 10px; background: #f4f7f3; }
+.dev-stable strong { font-size: 15px; overflow-wrap: anywhere; }
+.dev-stable code { font-size: 14px; word-break: break-all; }
+.dev-track-table td { white-space: normal; }
+.dev-branch, .dev-sha { font-size: 12px; overflow-wrap: anywhere; word-break: break-all; }
+.dev-track-table tr[data-status="verified"] { background: #f4faf6; }
+.dev-track-table tr[data-status="rework_required"] { background: #fdf7f5; }
+.dev-track-table tr[data-status="integrated"] { background: #f1f6f8; }
+.dev-track-table td[data-value="rework_required"], .dev-track-table td[data-value="abandoned"] { color: #8f3029; font-weight: 650; }
+.dev-track-table td[data-value="verified"], .dev-track-table td[data-value="integrated"] { color: #17664a; font-weight: 650; }
+.dev-track-table td[data-preview-status="failed"] { color: #8f3029; }
+.dev-create { margin-top: 12px; padding: 12px 14px; border-radius: 10px; background: #f7faf6; border: 1px solid var(--line); }
+.dev-create summary { font-size: 13px; font-weight: 650; color: var(--green); }
+.dev-create form { display: grid; gap: 11px; margin-top: 12px; }
+.dev-batches { list-style: none; padding: 0; margin: 0; display: grid; gap: 12px; }
+.dev-batch { display: grid; gap: 10px; padding: 13px 15px; border-radius: 10px; background: #f7faf6; border: 1px solid var(--line); min-width: 0; }
+.dev-batch-head { display: flex; align-items: baseline; gap: 10px; flex-wrap: wrap; }
+.dev-batch-status { display: inline-block; padding: 2px 8px; border-radius: 6px; background: #edf1ed; color: #4b5d51; font-size: 12px; font-weight: 680; }
+.dev-batch-status[data-value="ready_for_release"] { background: #def3e5; color: #17664a; }
+.dev-batch-status[data-value="released"] { background: #e7f1fa; color: #18557d; }
+.dev-batch-status[data-value="failed"], .dev-batch-status[data-value="aborted"] { background: #fae9e4; color: #8f3029; }
+.dev-batch-meta { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 6px 16px; margin: 0; }
+.dev-batch-meta dt { color: var(--muted); font-size: 12px; }
+.dev-batch-meta dd { margin: 1px 0 0; font-size: 13px; overflow-wrap: anywhere; }
+.dev-gates { display: grid; gap: 7px; }
+.dev-gate-list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 7px; }
+.gate-chip { display: grid; gap: 2px; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: #fff; font-size: 12px; }
+.gate-chip > span { overflow-wrap: anywhere; }
+.gate-chip strong { font-size: 12px; }
+.gate-passed { border-color: #b7d2bf; }
+.gate-passed strong { color: #17664a; }
+.gate-failed { border-color: #f0dcd6; background: #fdf7f5; }
+.gate-failed strong { color: #8f3029; }
+/* 跳过必须与失败同样醒目（服务端口径是 0 fail, 0 skip）；灰色会让它看起来「无所谓」。 */
+.gate-skipped { border-color: #f0dcd6; background: #fae9e4; }
+.gate-skipped strong { color: #8f3029; }
+.gate-missing { border-style: dashed; }
+.gate-missing strong { color: #754c05; }
+.dev-batch-error { padding: 9px 12px; border-radius: 8px; background: #fae9e4; color: #7e2d25; font-size: 13px; overflow-wrap: anywhere; }
+.dev-merge { margin-top: 14px; padding: 12px 14px; border-radius: 10px; background: #f4f7f3; display: grid; gap: 10px; }
+.dev-select-list { list-style: none; padding: 0; margin: 0; display: flex; flex-wrap: wrap; gap: 8px; }
+.dev-select { display: inline-flex; align-items: center; gap: 7px; padding: 6px 10px; border-radius: 8px; background: #fff; border: 1px solid var(--line); font-size: 12px; font-weight: 500; }
+.dev-select input { width: auto; min-width: 0; margin: 0; }
+.dev-select code { font-size: 12px; }
+.runtime-redline code { font-size: 12px; }
 @media (max-width: 760px) {
+  .dev-gate-list { grid-template-columns: 1fr; }
   .layout { padding: 16px; grid-template-columns: 1fr; }
   .top-inner { padding: 0 16px; flex-wrap: wrap; }
   .inbox-grid.two-col { grid-template-columns: 1fr; }
