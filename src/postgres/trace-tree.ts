@@ -1,6 +1,10 @@
 import type { Pool, PoolClient } from 'pg';
 import type { GoalSpec, TaskStatus } from '@aap/sdk';
-import { CODE_REVIEW_WORKFLOW_ID } from '../orchestration/code-workflow.ts';
+// 分层边界（M7 Wave 1A）：`src/postgres` **绝不**反向 import `src/orchestration`。
+// 存储层只认识「评审工作流的键」这一条字符串契约，键值由
+// `tests/m7-workflow-registry.test.ts` 与 `CODE_REVIEW_WORKFLOW_ID` 做一致性断言
+// 锁死；调用方可用 `options.reviewWorkflowId` 注入别的键（例如测试替身）。
+export const DEFAULT_CODE_REVIEW_WORKFLOW_ID = 'agent.code-review.v1';
 import type { ApprovalKind, ApprovalStatus } from './approvals.ts';
 import type { OperationStatus } from './ledger.ts';
 import { TaskMissing } from './tasks.ts';
@@ -444,11 +448,25 @@ const TRUNCATION_KINDS: readonly TraceTreeGap['kind'][] = [
  * `gaps` 里留下对应缺口并置 `truncated = true`，绝不静默截断；结构非法的
  * 路由决策与被声明却查无记录的 `operationKey` 同样如实记缺口。
  */
+export interface PgTraceTreeOptions {
+  /**
+   * 被视为「评审任务」的工作流键。省略时用 `DEFAULT_CODE_REVIEW_WORKFLOW_ID`；
+   * 显式注入让测试替身或未来改键不必回头改存储层。
+   */
+  readonly reviewWorkflowId?: string;
+}
+
 export class PgTraceTree {
   readonly pool: Pool;
+  readonly reviewWorkflowId: string;
 
-  constructor(pool: Pool) {
+  constructor(pool: Pool, options: PgTraceTreeOptions = {}) {
     this.pool = pool;
+    const injected = options.reviewWorkflowId;
+    if (injected !== undefined && (typeof injected !== 'string' || injected.trim() === '')) {
+      throw new Error('reviewWorkflowId 必须是非空字符串。');
+    }
+    this.reviewWorkflowId = injected ?? DEFAULT_CODE_REVIEW_WORKFLOW_ID;
   }
 
   async readTraceTree(
@@ -683,7 +701,7 @@ export class PgTraceTree {
         // 只把评审结论回填给「本身就是评审任务」的节点：编码任务在自己的上下文里
         // 伪造一条 code_review_delivery 不能给自己加「通过」。
         const draft = drafts.get(row.scopeId);
-        if (!draft || draft.workflow !== CODE_REVIEW_WORKFLOW_ID) continue;
+        if (!draft || draft.workflow !== this.reviewWorkflowId) continue;
         if (row.key !== 'code_review_delivery' || row.scope !== 'task') continue;
         const found = reviewEvidenceOf(row);
         if (!found) continue;
@@ -713,7 +731,7 @@ export class PgTraceTree {
             AND c.payload->>'targetCommitSha' = ANY($3::text[])
           ORDER BY c.created_at DESC, c.version DESC, c.id ASC
           LIMIT $4
-        `, [rootProjectId, CODE_REVIEW_WORKFLOW_ID, commitShas, MAX_CONTEXT_ROWS]);
+        `, [rootProjectId, this.reviewWorkflowId, commitShas, MAX_CONTEXT_ROWS]);
 
       // 同一提交可能有多条候选（返工前后、伪造或旧结论）：按最新优先取第一条合法证据。
       const evidenceByCommit = new Map<string, ReviewEvidence>();

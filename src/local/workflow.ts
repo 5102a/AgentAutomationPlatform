@@ -5,7 +5,9 @@ import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import { jsonlInput } from '../contracts.ts';
-import type { Capability, Claim, JsonObject, JsonValue } from '@aap/core';
+import type { Capability, Claim, JsonObject } from '@aap/core';
+import { canonicalJson } from '@aap/core';
+import { PgRerun } from '../postgres/rerun.ts';
 
 const MAX_LINES = 200;
 const MAX_LINE_BYTES = 1024;
@@ -34,13 +36,8 @@ interface Parsed {
   inputSha256: string;
 }
 
-function canonical(value: JsonValue): string {
-  if (Array.isArray(value)) return `[${value.map(canonical).join(',')}]`;
-  if (value && typeof value === 'object') {
-    return `{${Object.keys(value).sort().map(key => `${JSON.stringify(key)}:${canonical(value[key])}`).join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
-}
+// 确定性序列化统一走 `@aap/core` 的 `canonicalJson`：同一份输入在各层必须算出
+// 逐字节相同的摘要，因此这里不再保留私有实现。
 
 // Strict domain parse: only JSON objects are accepted, one per trimmed non-empty
 // line. Limits are re-checked here because the stored plan input, not the HTTP
@@ -78,7 +75,7 @@ export function parseJsonLines(input: JsonObject): Parsed {
   }
   const fields = dictionary(counts);
   const inputSha256 = createHash('sha256')
-    .update(records.map(canonical).join('\n')).digest('hex');
+    .update(records.map(canonicalJson).join('\n')).digest('hex');
   return { count: records.length, fields, inputSha256 };
 }
 
@@ -121,7 +118,7 @@ function render(parsed: Parsed) {
 }
 
 function sameFields(left: Record<string, number>, right: Record<string, number>) {
-  return canonical(left as JsonValue) === canonical(right as JsonValue);
+  return canonicalJson(left) === canonicalJson(right);
 }
 
 async function materialize(path: string, content: string, signal: AbortSignal) {
@@ -171,6 +168,10 @@ export function jsonlWorkflow() {
     deliveryStep: 'verify',
   };
 }
+
+// 重跑工厂自注册（M7 Wave 1A，方向：领域 → 存储）。存储层不许 import 本模块，
+// 因此在模块加载时把自己的工厂交给 `PgRerun`；模块被加载即「该工作流可重跑」。
+PgRerun.registerRerunWorkflow('local.jsonl-summary.v1', jsonlWorkflow);
 
 export function jsonlCapabilities(artifactDir: string) {
   const dir = resolve(artifactDir);

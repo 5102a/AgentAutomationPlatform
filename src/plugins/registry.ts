@@ -10,7 +10,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Type, type Static, type TSchema } from 'typebox';
 import { Check, Errors } from 'typebox/value';
-import type { Capability, Claim, JsonObject, JsonValue } from '@aap/core';
+import { canonicalJson, type Capability, type Claim, type JsonObject, type JsonValue } from '@aap/core';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import type { Workflow } from '../postgres/tasks.ts';
 import { isTcbProtected } from '../rsi/policy.ts';
@@ -509,19 +509,10 @@ export function buildPluginSandboxEnv(
   return env;
 }
 
-function canonicalJsonValue(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJsonValue).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const entries = Object.entries(value as Record<string, unknown>)
-      .filter(([, item]) => item !== undefined)
-      .sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0));
-    return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJsonValue(item)}`).join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
-}
-
+// 确定性序列化上收到 `@aap/core`：插件回执摘要与编排/存储层必须同源，
+// 否则同一份载荷在两处会算出不同 SHA，幂等判断随之失效。
 export function sha256Canonical(value: unknown): string {
-  return createHash('sha256').update(canonicalJsonValue(value), 'utf8').digest('hex');
+  return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {

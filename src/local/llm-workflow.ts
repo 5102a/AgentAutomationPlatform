@@ -4,8 +4,9 @@ import { request as httpRequest } from 'node:http';
 import { dirname, join, resolve } from 'node:path';
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
-import type { Capability, Claim, JsonObject, JsonValue } from '@aap/core';
+import { canonicalJson, type Capability, type Claim, type JsonObject } from '@aap/core';
 import { artifactName, fileSha256 } from '../artifacts.ts';
+import { PgRerun } from '../postgres/rerun.ts';
 import type { Workflow } from '../postgres/tasks.ts';
 import { createRsiArchive, sanitizeArchiveObject, sanitizeArchiveText } from '../rsi/archive.ts';
 import type { ProxySessionHandle, ProxyTelemetry } from '../rsi/llm-proxy.ts';
@@ -135,21 +136,6 @@ const REDACTED = '[REDACTED]';
 const EXTRA_POSTGRES_URL = /postgres(?:ql)?:\/\/[^\s"'<>]+/gi;
 const EXTRA_BEARER_TOKEN = /Bearer\s+[^\s"'`,;)}\]]+/gi;
 const EXTRA_SK_KEY = /\bsk-[A-Za-z0-9._-]+/gi;
-
-function canonicalJson(value: JsonValue): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const entries: string[] = [];
-    for (const key of Object.keys(value).sort()) {
-      const item = value[key];
-      if (item !== undefined) {
-        entries.push(`${JSON.stringify(key)}:${canonicalJson(item)}`);
-      }
-    }
-    return `{${entries.join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
-}
 
 function errorCode(error: unknown): string | undefined {
   if (error && typeof error === 'object' && 'code' in error) {
@@ -285,6 +271,9 @@ export function llmBriefWorkflow(): Workflow {
     deliveryStep: 'verify',
   };
 }
+
+// 重跑工厂自注册（M7 Wave 1A）：存储层不 import 本模块，因此在加载时把工厂交给它。
+PgRerun.registerRerunWorkflow(LLM_BRIEF_WORKFLOW_ID, llmBriefWorkflow);
 
 function assertLoopbackProxyUrl(rawUrl: string): URL {
   let parsed: URL;

@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
+import { canonicalJson } from '@aap/core';
 
 /**
  * 动态组队路由器（M2 / v11 板块 ①，Wave 1.5 修复收口）。
@@ -184,19 +185,6 @@ export interface RoutingReplacement {
 
 function fail(message: string): never {
   throw new Error(message);
-}
-
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const entries: string[] = [];
-    for (const key of Object.keys(value as Record<string, unknown>).sort()) {
-      const item = (value as Record<string, unknown>)[key];
-      if (item !== undefined) entries.push(`${JSON.stringify(key)}:${canonicalJson(item)}`);
-    }
-    return `{${entries.join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
 }
 
 function digestOf(value: unknown): string {

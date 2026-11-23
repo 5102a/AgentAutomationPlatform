@@ -1,7 +1,4 @@
 import type { Pool } from 'pg';
-import { jsonlWorkflow } from '../local/workflow.ts';
-import { leadOrchestrateWorkflow } from '../orchestration/lead.ts';
-import { llmBriefWorkflow } from '../local/llm-workflow.ts';
 import { TaskConflict, TaskMissing, type PgTasks, type TaskUpstream, type Workflow } from './tasks.ts';
 
 /**
@@ -21,6 +18,24 @@ import { TaskConflict, TaskMissing, type PgTasks, type TaskUpstream, type Workfl
 // 92614001 迁移、92614002 RSI、92614003 委派、92614004 图、92614005..92614008 账本、
 // 92614009 共享上下文、92614010 审批；共享资源锁独占 92614011。
 const RESOURCE_LOCK = 92614011;
+
+/**
+ * 明确不支持自动重跑的工作流（存储层护栏，不是注册表）。
+ *
+ * ACP 短片依赖服务端冻结的母片引用，缺该上下文时重建出来的计划是错的，因此即使
+ * 上层把它登记成可重跑也得在这里拦住。注册表负责「登记了什么」，这条护栏负责
+ * 「有些工作流永远不能自动重跑」——两者都要过。
+ */
+const NEVER_AUTO_RERUN = new Set(['mv.excerpt.v1']);
+
+/**
+ * 从已持久化的工作流键还原出可重跑的计划。
+ *
+ * 存储层**不认识**任何具体工作流：它只问注入的 `resolveWorkflow`，未注入时查
+ * 各领域模块加载时自注册的工厂表。都没有命中就显式拒绝，绝不猜、绝不回退到任意
+ * 默认工作流——猜错等于把下游换成另一套步骤重跑，产物会静默变样。
+ */
+export type WorkflowResolver = (key: string) => Workflow | null;
 
 export const MAX_RERUN_DEPTH = 10;
 export const DEFAULT_RESOURCE_LEASE_MS = 30_000;
@@ -154,28 +169,78 @@ function holderOf(row: ResourceRow): ResourceHolder {
   };
 }
 
-/**
- * 按任务已持久化的工作流 key 还原成可重跑的计划。未知工作流一律拒绝，
- * 不猜也不回退到任意默认工作流。
- */
-function workflowFor(key: string): Workflow {
-  if (key === 'mv.excerpt.v1') {
-    // ACP 工作流依赖服务端冻结的母片引用，缺该上下文时不重建。
-    throw new TaskConflict('ACP 短片工作流不支持自动重跑，请走人工重规划。');
-  }
-  if (key === 'local.jsonl-summary.v1') return jsonlWorkflow();
-  if (key === 'local.llm-brief.v1') return llmBriefWorkflow();
-  if (key === 'agent.lead-orchestrate.v1') return leadOrchestrateWorkflow();
-  throw new TaskConflict(`工作流 ${key} 未登记自动重跑规则。`);
+export interface PgRerunOptions {
+  /**
+   * 工作流键 → 工作流定义。省略时使用内置自注册表（各领域模块加载时登记）；
+   * 两者都没有时任何重跑都 fail-closed。
+   */
+  readonly resolveWorkflow?: WorkflowResolver;
 }
 
 export class PgRerun {
   readonly pool: Pool;
   readonly tasks: PgTasks;
 
-  constructor(pool: Pool, tasks: PgTasks) {
+  /**
+   * 内置工作流的重跑工厂，由**各领域模块在加载时自注册**（`local/workflow.ts`、
+   * `local/llm-workflow.ts`、`orchestration/lead.ts`）。方向是领域 → 存储，因此不
+   * 需要 `src/postgres` 反向 import 任何编排模块。
+   *
+   * 「某工作流可重跑」与「它的模块被加载」等价：真实进程里装配方必须导入模块才能
+   * 派单这类任务，所以库里存在某工作流的任务时它的工厂必然已登记。
+   */
+  private static readonly builtinFactories = new Map<string, () => Workflow>();
+
+  /**
+   * 登记重跑工厂（幂等：同 key 重复登记以最后一次为准，便于测试替换）。
+   *
+   * 不允许登记 `NEVER_AUTO_RERUN` 里的键：那是「无论谁登记都不能自动重跑」的
+   * 存储层护栏，允许登记只会制造一个永远走不到的入口。
+   */
+  static registerRerunWorkflow(key: string, factory: () => Workflow): void {
+    if (typeof key !== 'string' || key.trim() === '') throw new Error('重跑工厂的 key 不能为空。');
+    if (NEVER_AUTO_RERUN.has(key)) {
+      throw new Error(`工作流 ${key} 不支持自动重跑，不能登记重跑工厂。`);
+    }
+    if (typeof factory !== 'function') throw new Error(`工作流 ${key} 的重跑工厂必须是函数。`);
+    PgRerun.builtinFactories.set(key, factory);
+  }
+
+  /** 已自注册的内置工作流键（排序后），用于诊断与回归断言。 */
+  static registeredRerunWorkflowKeys(): readonly string[] {
+    return [...PgRerun.builtinFactories.keys()].sort();
+  }
+
+  private readonly injectedResolver: WorkflowResolver | null;
+
+  constructor(pool: Pool, tasks: PgTasks, options: PgRerunOptions = {}) {
     this.pool = pool;
     this.tasks = tasks;
+    this.injectedResolver = options.resolveWorkflow ?? null;
+  }
+
+  /**
+   * 还原工作流定义的唯一入口：显式注入优先，其次内置自注册表。
+   * 两者都没有、或解析结果为 `null` 时统一抛 `TaskConflict`。
+   */
+  private workflowFor(key: string): Workflow {
+    if (NEVER_AUTO_RERUN.has(key)) {
+      throw new TaskConflict(
+        key === 'mv.excerpt.v1'
+          ? 'ACP 短片工作流不支持自动重跑，请走人工重规划。'
+          : `工作流 ${key} 不支持自动重跑，请走人工重规划。`,
+      );
+    }
+    const flow = this.injectedResolver
+      ? this.injectedResolver(key)
+      : PgRerun.builtinFactories.get(key)?.() ?? null;
+    if (!flow) throw new TaskConflict(`工作流 ${key} 未登记自动重跑规则。`);
+    // 解析结果必须自洽：拿回来的定义若声称是另一个工作流，重跑会把任务换成另一套
+    // 步骤却不改持久化键，属于静默改语义，直接拒绝。
+    if (flow.key !== key) {
+      throw new TaskConflict(`工作流 ${key} 的重跑定义自相矛盾（解析出 ${flow.key}）。`);
+    }
+    return flow;
   }
 
   /**
@@ -271,7 +336,7 @@ export class PgRerun {
         WHERE t.id=$1
       `, [item.taskId]);
       if (state && state.version === item.version && state.status !== 'delivered' && state.status !== 'rejected') {
-        workflowFor(state.workflow);
+        this.workflowFor(state.workflow);
       }
     }
 
@@ -313,7 +378,7 @@ export class PgRerun {
         continue;
       }
 
-      const workflow = workflowFor(state.workflow);
+      const workflow = this.workflowFor(state.workflow);
       const rebound: TaskUpstream[] = deps.map(dep => ({
         taskId: dep.taskId,
         version: advanced.get(dep.taskId) ?? dep.version,

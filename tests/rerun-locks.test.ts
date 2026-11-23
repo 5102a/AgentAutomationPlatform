@@ -478,3 +478,61 @@ test('链中深层节点含未知工作流时前置拦截，前置节点不产�
     await f.close();
   }
 });
+
+// ---------------------------------------------------------------------------
+// M7 Wave 1A：存储层不再 import 任何编排/本地方块，工作流定义由各领域模块在加载时
+// 自注册到 `PgRerun`。这条用例锁住「两参构造 + 未注入 resolver 也能重跑内置工作流」
+// 这条兼容性契约——服务装配与其它既有测试都依赖它。
+// ---------------------------------------------------------------------------
+
+test('内置工作流随模块加载自注册，两参构造的 PgRerun 无需注入即可重跑', { skip }, async () => {
+  const f = await fixture();
+  try {
+    // `single` 是 `jsonlWorkflow()`，它的模块已在测试文件顶部加载。
+    assert.ok(
+      PgRerun.registeredRerunWorkflowKeys().includes('local.jsonl-summary.v1'),
+      '加载 local/workflow.ts 后 jsonl 的工厂必须已登记',
+    );
+    // 装配侧未注入 resolver：`fixture()` 里就是 `new PgRerun(main, tasks)`。
+    const a = await createTask(f.tasks, 'A');
+    const b = await createTask(f.tasks, 'B');
+    await f.tasks.bind(b, 1, [{ taskId: a, version: 1 }]);
+    await f.tasks.replan(a, 1, single, previous => previous);
+    const outcome = await f.rerun.recomputeDownstream(a, 1);
+    assert.deepEqual(outcome.rerun.map(item => item.taskId), [b]);
+    assert.equal(outcome.rerun[0].toVersion, 2);
+  } finally {
+    await f.close();
+  }
+});
+
+test('ACP 短片的重跑护栏在存储层，任何装配方式都挡得住', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const mv: Workflow = {
+      key: 'mv.excerpt.v1',
+      steps: [
+        { key: 'select', capability: 'mv.pick-range', needs: [] },
+        { key: 'cut', capability: 'mv.local-cut', needs: ['select'] },
+        { key: 'verify', capability: 'mv.verify-file', needs: ['select', 'cut'] },
+      ],
+      deliveryStep: 'verify',
+    };
+    const upstream = randomUUID();
+    await f.tasks.submit(upstream, { title: 'ACP 上游', input: { targetSeconds: 30 } }, mv);
+    const downstream = randomUUID();
+    await f.tasks.submit(downstream, { title: 'ACP 下游', input: { targetSeconds: 30 } }, mv);
+    await f.tasks.bind(downstream, 1, [{ taskId: upstream, version: 1 }]);
+    await f.tasks.replan(upstream, 1, mv, previous => previous);
+
+    // 即使显式注入一个「什么都返回」的解析器，存储层护栏也必须先挡住。
+    const permissive = new PgRerun(f.pools[0]!, f.tasks, { resolveWorkflow: () => mv });
+    await assert.rejects(
+      permissive.recomputeDownstream(upstream, 1),
+      error => error instanceof TaskConflict && /不支持自动重跑/.test(error.message),
+    );
+    assert.equal((await f.tasks.snapshot(downstream)).task.version, 1);
+  } finally {
+    await f.close();
+  }
+});

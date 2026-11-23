@@ -3,7 +3,7 @@ import { link, mkdir, mkdtemp, open, readFile, rmdir, stat, unlink } from 'node:
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
-import type { Capability, Claim, JsonObject, JsonValue } from '@aap/core';
+import { canonicalJson, type Capability, type Claim, type JsonObject, type JsonValue } from '@aap/core';
 import type { GoalSpec } from '@aap/sdk';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import { workflowInput } from '../contracts.ts';
@@ -11,7 +11,7 @@ import { acceptsLlmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { ApprovalConflict, type ApprovalRecord, type PgApprovals } from '../postgres/approvals.ts';
 import type { PgSharedContext, SharedContextRecord } from '../postgres/context.ts';
-import type { PgRerun } from '../postgres/rerun.ts';
+import { PgRerun } from '../postgres/rerun.ts';
 import {
   GRAPH_LOCK,
   STEP_DEFER_PREFIX,
@@ -37,6 +37,7 @@ import {
   resolveCommit,
   runGit,
 } from './code-workflow.ts';
+import { assertSubtaskWorkflowKeys } from './workflow-registry.ts';
 import {
   MAX_ROUTING_COST_MINOR,
   MAX_ROUTING_STEPS,
@@ -55,12 +56,17 @@ export const APPROVAL_REJECTED_PREFIX = 'APPROVAL_REJECTED:';
 
 // 受控多工作流白名单（M3 / v12e）。这是编排层唯一承认的子工作流集合：
 // 每一项都必须有对应的严格校验器与计划工厂，未登记的工作流在入参阶段即拒绝。
+//
+// 与 `BUILTIN_WORKFLOW_CAPABILITIES` 的 `subtaskEligible` 必须完全一致：下面
+// 模块加载即断言，不一致直接启动失败，避免出现「能力位说能当子任务、白名单却不
+// 认」这种半接线状态。
 export const LEAD_SUBTASK_WORKFLOWS = [
   'local.jsonl-summary.v1',
   'local.llm-brief.v1',
   'agent.code-worktree.v1',
   'agent.code-review.v1',
 ] as const;
+assertSubtaskWorkflowKeys(LEAD_SUBTASK_WORKFLOWS);
 export type LeadSubtaskWorkflow = typeof LEAD_SUBTASK_WORKFLOWS[number];
 
 // 路由选型的基准能力标签：编排层按「每次委派」而不是「子任务领域工作流」计成本。
@@ -210,21 +216,6 @@ function errorCode(error: unknown): string | undefined {
     return typeof code === 'string' ? code : undefined;
   }
   return undefined;
-}
-
-function canonicalJson(value: JsonValue): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const entries: string[] = [];
-    for (const key of Object.keys(value).sort()) {
-      const item = value[key];
-      if (item !== undefined) {
-        entries.push(`${JSON.stringify(key)}:${canonicalJson(item)}`);
-      }
-    }
-    return `{${entries.join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
 }
 
 function toGoalSpec(value: JsonObject | undefined): GoalSpec | undefined {
@@ -510,6 +501,9 @@ export function leadOrchestrateWorkflow(): Workflow {
     deliveryStep: 'verify',
   };
 }
+
+// 重跑工厂自注册（M7 Wave 1A）：存储层不 import 编排层，方向是编排 → 存储。
+PgRerun.registerRerunWorkflow(LEAD_ORCHESTRATE_WORKFLOW_ID, leadOrchestrateWorkflow);
 
 /**
  * 主任务终验必须等到的子任务：只有代码子任务会交接出可合流的提交，也只有它们

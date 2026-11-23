@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
-import type { Capability, Claim, JsonObject } from '@aap/core';
+import { canonicalJson, stripSensitiveEnv, type Capability, type Claim, type JsonObject } from '@aap/core';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import type { PgSharedContext } from '../postgres/context.ts';
 import type { Workflow } from '../postgres/tasks.ts';
@@ -189,19 +189,6 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
-function canonical(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(item => canonical(item)).join(',')}]`;
-  if (value && typeof value === 'object') {
-    const entries: string[] = [];
-    for (const key of Object.keys(value).sort()) {
-      const item = (value as Record<string, unknown>)[key];
-      if (item !== undefined) entries.push(`${JSON.stringify(key)}:${canonical(item)}`);
-    }
-    return `{${entries.join(',')}}`;
-  }
-  return JSON.stringify(value) ?? 'null';
-}
-
 function sha256Text(text: string): string {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
@@ -348,8 +335,7 @@ const HARNESS_ENV_PATTERN = /^ANTHROPIC_[A-Z0-9_]+$/;
 const SAFE_EXTRA_ENV = [
   'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'XDG_CONFIG_HOME', 'XDG_CACHE_HOME', 'XDG_DATA_HOME',
 ] as const;
-// 敏感变量：任何继承 process.env 的信任边界内命令都必须剔除。
-const SENSITIVE_ENV = /^(AAP_|PG|DATABASE_URL|T3CODE_|GIT_|NODE_OPTIONS)/i;
+// 敏感变量规则统一由 `@aap/core` 的 `isSensitiveEnvKey` / `stripSensitiveEnv` 提供。
 
 export interface GitRunOptions {
   readonly gitBinary?: string;
@@ -388,12 +374,9 @@ function environmentPath(env: SanitizedEnvBase): string[] {
 // 本地受控命令（git、构建与检查工具）继承系统环境，但剔除凭据类变量：GIT_*
 // 会把命令指向别处或触发交互式凭据，AAP_/PG/DATABASE_URL/T3CODE_ 是平台密钥。
 export function toolingEnvironment(base: SanitizedEnvBase = process.env): Record<string, string> {
-  const env: Record<string, string> = {};
-  for (const [key, value] of Object.entries(base)) {
-    if (value === undefined) continue;
-    if (SENSITIVE_ENV.test(key)) continue;
-    env[key] = value;
-  }
+  // 敏感名判定上收到 `@aap/core`：编码/评审子进程、RSI 代理、插件沙箱与工具命令
+  // 共用同一份规则，任一处再写私有黑名单都会让凭据在某条路径上泄漏。
+  const env = stripSensitiveEnv(base);
   env.GIT_TERMINAL_PROMPT = '0';
   return env;
 }
@@ -763,7 +746,7 @@ export function parseCodeWorktreeInput(input: unknown): ParsedCodeWorktreeInput 
     model,
     effort,
     cleanupOnVerify,
-    inputSha256: sha256Text(canonical(canonicalPayload)),
+    inputSha256: sha256Text(canonicalJson(canonicalPayload)),
   };
 }
 
@@ -811,7 +794,7 @@ export function parseCodeReviewInput(input: unknown): ParsedCodeReviewInput {
     baseSha,
     allowedPaths,
     checklist,
-    inputSha256: sha256Text(canonical(canonicalPayload)),
+    inputSha256: sha256Text(canonicalJson(canonicalPayload)),
   };
 }
 
@@ -1465,7 +1448,7 @@ async function writeDeliveryContext(
     { scope: 'task', scopeId: input.taskId, key: input.key, latestOnly: true },
   );
   const latest = existing[0];
-  if (latest && canonical(latest.payload) === canonical(input.payload)) {
+  if (latest && canonicalJson(latest.payload) === canonicalJson(input.payload)) {
     return { id: latest.id, version: latest.version };
   }
   const record = await contexts.writeContext({
@@ -1682,7 +1665,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
         throw new Error('隔离工作树在验收时不干净，拒绝交付。');
       }
       const changedFiles = await changedFilesBetween(executed.worktreePath, executed.baseSha, executed.headSha, git);
-      if (canonical(changedFiles) !== canonical(executed.changedFiles)) {
+      if (canonicalJson(changedFiles) !== canonicalJson(executed.changedFiles)) {
         throw new Error('验收时的改动清单与执行回执不一致。');
       }
       assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
@@ -1857,7 +1840,7 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
       throw new Error('评审区间的 diff 已变化，与 prepare 冻结的摘要不一致。');
     }
     const changedFiles = await changedFilesBetween(prepared.repoRoot, prepared.baseSha, prepared.targetCommitSha, git);
-    if (canonical(changedFiles) !== canonical(prepared.changedFiles)) {
+    if (canonicalJson(changedFiles) !== canonicalJson(prepared.changedFiles)) {
       throw new Error('评审区间的改动清单已变化，与 prepare 冻结版本不一致。');
     }
     // 白名单核对：评审既检查白名单内的改动，也把越界改动作为 P0 呈现给调用方。
@@ -1900,7 +1883,7 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
         p1Findings: validated.p1Findings.map(finding => ({ file: finding.file, reason: finding.reason })),
         summary: validated.summary,
       },
-      outcomeSha256: sha256Text(canonical({
+      outcomeSha256: sha256Text(canonicalJson({
         schema: validated.schema,
         targetCommitSha: validated.targetCommitSha,
         baseSha: validated.baseSha,
