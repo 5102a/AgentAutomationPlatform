@@ -43,6 +43,9 @@ import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { acceptsLlmBriefInput, llmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
+import {
+  acceptsLlmTournamentInput, llmTournamentInput, llmTournamentWorkflow,
+} from '../local/llm-tournament-workflow.ts';
 import { acceptsLeadOrchestrateInput, leadOrchestrateInput, leadOrchestrateWorkflow } from '../orchestration/lead.ts';
 import { ApprovalConflict, ApprovalMissing, PgApprovals } from '../postgres/approvals.ts';
 import { ContextAccessDenied, ContextMissing, PgSharedContext } from '../postgres/context.ts';
@@ -75,6 +78,7 @@ import {
   devTrackStatusOf, integrationStatusOf, previewStatusOf, registerDevTrackRoutes,
 } from './routes/dev-tracks.ts';
 import { registerOptimizerRoutes } from './routes/optimizer.ts';
+import { registerConcurrencyRoutes } from './routes/concurrency.ts';
 
 export type {
   CreateApiOptions, IntegrationRunner, PreviewEngine, RegisteredWorkflow,
@@ -135,6 +139,10 @@ function assembleWorkflows(
     {
       title: '受控 LLM 摘要', inputSchema: llmBriefInput, flow: llmBriefWorkflow(),
       accepts: acceptsLlmBriefInput,
+    },
+    {
+      title: '受控高并发锦标赛', inputSchema: llmTournamentInput, flow: llmTournamentWorkflow(),
+      accepts: acceptsLlmTournamentInput,
     },
     {
       title: '主 Agent 树状编排', inputSchema: leadOrchestrateInput, flow: leadOrchestrateWorkflow(),
@@ -399,6 +407,7 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   registerWorkerRoutes(app, context);
   registerDevTrackRoutes(app, context);
   registerOptimizerRoutes(app, context);
+  registerConcurrencyRoutes(app, context);
 
   registerEventStream(app, tasks);
   return app;

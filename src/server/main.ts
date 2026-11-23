@@ -14,6 +14,7 @@ import { readSource } from '../mv/source.ts';
 import { mvCapabilities } from '../mv/workflow.ts';
 import { jsonlCapabilities } from '../local/workflow.ts';
 import { llmBriefCapabilities } from '../local/llm-workflow.ts';
+import { llmTournamentCapabilities } from '../local/llm-tournament-workflow.ts';
 import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
 import {
   DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, buildSanitizedHarnessEnv,
@@ -1115,6 +1116,8 @@ async function main(): Promise<void> {
           ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
         };
         const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
+        const llmTournamentEnabled = process.env.AAP_LLM_TOURNAMENT_ENABLED === '1' || llmBriefEnabled;
+        const llmTournamentModel = process.env.AAP_LLM_TOURNAMENT_MODEL ?? process.env.AAP_LLM_BRIEF_MODEL;
         // 受控编码的隔离工作树与只读评审都以仓库根为基线；执行入口默认 claude-code +
         // deepseek-v4.1-flash + medium，Windows 上原生启动器要求绝对 pythonw 路径。
         const repoRoot = process.env.AAP_CODE_REPO_ROOT
@@ -1130,6 +1133,11 @@ async function main(): Promise<void> {
           ...(llmBriefEnabled ? llmBriefCapabilities({
             artifactDir,
             ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),
+            ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
+          }) : []),
+          ...(llmTournamentEnabled ? llmTournamentCapabilities({
+            artifactDir,
+            ...(llmTournamentModel ? { defaultModel: llmTournamentModel } : {}),
             ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
           }) : []),
           // 编码执行与验证门禁是两个量级的时长：会话给 30 分钟，登记检查项给 10 分钟

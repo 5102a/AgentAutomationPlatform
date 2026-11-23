@@ -133,6 +133,7 @@ test('能力表与真实自注册工厂、子任务白名单三方一致', () =>
     'agent.code-worktree.v1',
     'local.jsonl-summary.v1',
     'local.llm-brief.v1',
+    'local.llm-tournament.v1',
   ]);
   // 能力位与语义一眼可核：编排自身不可当子任务。
   assert.equal(BUILTIN_WORKFLOW_CAPABILITIES['agent.lead-orchestrate.v1'].subtaskEligible, false);

@@ -11,6 +11,7 @@ import { Skeleton } from '../components/ui/skeleton.tsx';
 import { StatusUnknown } from '../components/ui/status-unknown.tsx';
 import { DistrictPreviewPanel } from '../components/persona/team-preview.tsx';
 import { usePersonaSources } from '../components/persona/persona-provider.tsx';
+import { ConcurrencyProfilePanel } from '../components/concurrency/concurrency-profile-panel.tsx';
 
 const client = createClient();
 
@@ -265,6 +266,8 @@ export function WorkersView() {
           </>
         )}
       </Card>
+
+      <ConcurrencyProfilePanel />
 
       <DistrictPreviewPanel only="workshop" title="Worker 执行机房 · 拟人街区" />
       <DistrictPreviewPanel only="pg" title="PG 调度中控 · 连接池水位" />
