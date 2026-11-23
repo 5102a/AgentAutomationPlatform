@@ -16,9 +16,9 @@ export const DEFAULT_TASK_TIMEOUT_MS = 90000;
 // 且每道 PG 题使用独立 schema / 独立库，因此上限提高到 16 路。
 // 这是**上限**不是默认值：不传 concurrency 时仍按 1 路保守起步。
 export const MAX_PG_CONCURRENCY = 16;
-// 受上游 LLM RPM 约束（DeepSeek V4.1 Flash 并发上限 40），non-PG 题最多 40 路。
-// 同上：上限放开不等于默认放开。
-export const MAX_NON_PG_CONCURRENCY = 40;
+// 受上游 LLM 并发池约束（DeepSeek V4.1 Flash 多账号池总计 90 并发：50 Max + 4×10），
+// non-PG 题上限设为 90；常规推荐跑 50..72 路留余量，上限放开不等于默认放开（默认仍从 1 起步）。
+export const MAX_NON_PG_CONCURRENCY = 90;
 
 export interface BenchTaskSpec {
   readonly id: string;

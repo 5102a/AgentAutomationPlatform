@@ -365,19 +365,19 @@ function tracker(): { state: { active: number; max: number }; job: () => Promise
   };
 }
 
-test('createConcurrencyGate 拒绝越界配置，放行新上限 16 / 40', () => {
+test('createConcurrencyGate 拒绝越界配置，放行新上限 16 / 90', () => {
   // 上限之内（含边界）逐个放行，且配置被原样保留。
   for (const pg of [1, 2, 8, 16]) {
     assert.equal(createConcurrencyGate({ pgConcurrency: pg, nonPgConcurrency: 1 }).pgConcurrency, pg);
   }
-  for (const nonPg of [1, 2, 3, 16, 39, 40]) {
+  for (const nonPg of [1, 2, 3, 16, 40, 50, 72, 89, 90]) {
     assert.equal(createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: nonPg }).nonPgConcurrency, nonPg);
   }
   // 上限加一必须被拒，且报错文案带上新上限，运维看到的就是真实边界。
   assert.throws(() => createConcurrencyGate({ pgConcurrency: 17, nonPgConcurrency: 1 }),
     /pgConcurrency 必须是 1 到 16 的整数/);
-  assert.throws(() => createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 41 }),
-    /nonPgConcurrency 必须是 1 到 40 的整数/);
+  assert.throws(() => createConcurrencyGate({ pgConcurrency: 1, nonPgConcurrency: 91 }),
+    /nonPgConcurrency 必须是 1 到 90 的整数/);
   // 0、负数、小数、NaN 与非安全整数一律拒收（不做静默 clamp）。
   for (const bad of [0, -1, -16, 1.5, 15.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 2]) {
     assert.throws(() => createConcurrencyGate({ pgConcurrency: bad, nonPgConcurrency: 1 }), /pgConcurrency/,
@@ -412,8 +412,8 @@ test('createConcurrencyGate：默认保守（1/1）仍严格串行', async () =>
   assert.equal(total.max, 2, '两条车道各 1 路，合计上限 2');
 });
 
-test('createConcurrencyGate：新上限真实并行（pg 16 路 / non-pg 40 路），两车道互不占用', async () => {
-  const gate = createConcurrencyGate({ pgConcurrency: 16, nonPgConcurrency: 40 });
+test('createConcurrencyGate：新上限真实并行（pg 16 路 / non-pg 90 路），两车道互不占用', async () => {
+  const gate = createConcurrencyGate({ pgConcurrency: 16, nonPgConcurrency: 90 });
   const pg = tracker();
   const nonPg = tracker();
   const total = { active: 0, max: 0 };
@@ -428,12 +428,12 @@ test('createConcurrencyGate：新上限真实并行（pg 16 路 / non-pg 40 路�
   };
   await Promise.all([
     ...Array.from({ length: 32 }, () => gate.run('pg', wrap(pg.job))),
-    ...Array.from({ length: 60 }, () => gate.run('non-pg', wrap(nonPg.job))),
+    ...Array.from({ length: 120 }, () => gate.run('non-pg', wrap(nonPg.job))),
   ]);
   // 派发的任务数大于车道容量，所以峰值必须恰好顶到各自上限——这正是「上限被真实用起来」的判据。
   assert.equal(pg.state.max, 16);
-  assert.equal(nonPg.state.max, 40);
-  assert.equal(total.max, 56, '两条车道同时满载：16 + 40');
+  assert.equal(nonPg.state.max, 90);
+  assert.equal(total.max, 106, '两条车道同时满载：16 + 90');
 });
 
 test('createConcurrencyGate：先进先出，且任务抛错后名额照常释放', async () => {

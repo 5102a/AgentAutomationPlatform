@@ -13,8 +13,8 @@ import { PgDevTracks, type DevTrackRow } from '../src/postgres/dev-tracks.ts';
 import { PgRerun } from '../src/postgres/rerun.ts';
 import { PgTasks } from '../src/postgres/tasks.ts';
 import {
-  DEFAULT_WORKER_CONCURRENCY, POOL_MAX_CEILING, WORKER_RECOMMENDED_CONCURRENCY,
-  claimIdleDelayMs, resolvePoolMax,
+  DEFAULT_WORKER_CONCURRENCY, POOL_MAX_CEILING, VENDOR_CONCURRENCY_CEILING,
+  WORKER_RECOMMENDED_CONCURRENCY, claimIdleDelayMs, resolvePoolMax, resolveRecommendedConcurrency,
 } from '../src/server/main.ts';
 import { createApi, type IntegrationRunner, type PreviewEngine } from '../src/server/http.ts';
 import type { RunningPreview } from '../src/orchestration/track-preview.ts';
@@ -91,12 +91,26 @@ test('v14d resolvePoolMax：模式默认、显式覆盖与非法值 fail-closed'
   }
 });
 
-test('v14d Worker 并发默认值与领单抖动', () => {
+test('v14d Worker 并发默认值、建议线覆盖与领单抖动', () => {
   // 默认值 8：单进程 8 路是「4 核级工作站上一对 api+worker 不互相饿死」的安全默认；
-  // 整机建议 40 是另一件事（不参与校验，只触发启动告警）。
+  // 整机建议 80 是另一件事（不参与硬拒，只触发启动告警，且可用 AAP_VENDOR_CONCURRENCY_LIMIT 覆盖）。
   assert.equal(DEFAULT_WORKER_CONCURRENCY, 8);
-  assert.equal(WORKER_RECOMMENDED_CONCURRENCY, 40);
+  assert.equal(WORKER_RECOMMENDED_CONCURRENCY, 80);
   assert.ok(DEFAULT_WORKER_CONCURRENCY <= WORKER_RECOMMENDED_CONCURRENCY);
+
+  assert.equal(resolveRecommendedConcurrency(undefined), WORKER_RECOMMENDED_CONCURRENCY);
+  assert.equal(resolveRecommendedConcurrency(''), WORKER_RECOMMENDED_CONCURRENCY);
+  assert.equal(resolveRecommendedConcurrency('   '), WORKER_RECOMMENDED_CONCURRENCY);
+  assert.equal(resolveRecommendedConcurrency('50'), 50);
+  assert.equal(resolveRecommendedConcurrency('72'), 72);
+  assert.equal(resolveRecommendedConcurrency(String(VENDOR_CONCURRENCY_CEILING)), VENDOR_CONCURRENCY_CEILING);
+  for (const bad of ['abc', '0', '-1', '1.5', '80x', String(VENDOR_CONCURRENCY_CEILING + 1)]) {
+    assert.throws(
+      () => resolveRecommendedConcurrency(bad),
+      /AAP_VENDOR_CONCURRENCY_LIMIT/,
+      `应拒绝 ${JSON.stringify(bad)}`,
+    );
+  }
 
   // 抖动区间 [400, 600)：200 次采样必须全部落在区间内，且不能恒定。
   const samples = Array.from({ length: 200 }, () => claimIdleDelayMs());

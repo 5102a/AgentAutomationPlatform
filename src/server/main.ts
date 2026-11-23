@@ -481,14 +481,39 @@ export async function loadPluginsForStartup(
 /** 默认并发度：单进程 8 路，运维可用 `AAP_WORKER_CONCURRENCY`（1..64）调高。 */
 export const DEFAULT_WORKER_CONCURRENCY = 8;
 /**
- * **整机**建议并发上限（不参与校验，只用于启动告警）：
+ * **整机**建议并发上限（默认值，不参与硬拒，只用于启动告警）：
  * `AAP_WORKER_COUNT × AAP_WORKER_CONCURRENCY` 超过它时打印
- * `worker.concurrency_above_vendor_limit`，指向 DeepSeek V4.1 Flash 的 40 并发上限。
+ * `worker.concurrency_above_vendor_limit`。按上游 90 并发池（50 Max + 4×10）预留 10 路给
+ * 交互式派单与 RSI 突发，默认建议线为 80；运维可用 `AAP_VENDOR_CONCURRENCY_LIMIT` 显式覆盖
+ * （例如常态只跑 Max 账号时设为 `50`）。
  *
  * 与 `WORKER_MAX_CONCURRENCY = 64` 不是同一件事：后者是**单进程**硬天花板（014 迁移
  * 的 `max_concurrency <= 64` 与之对齐，改它要动 TCB 与迁移），前者是整机运行建议值。
  */
-export const WORKER_RECOMMENDED_CONCURRENCY = 40;
+export const WORKER_RECOMMENDED_CONCURRENCY = 80;
+/** `AAP_VENDOR_CONCURRENCY_LIMIT` 显式覆盖的合法上界。 */
+export const VENDOR_CONCURRENCY_CEILING = 1024;
+
+/**
+ * 解析整机建议并发上限：显式 `AAP_VENDOR_CONCURRENCY_LIMIT` 优先，空串或未设回退
+ * `WORKER_RECOMMENDED_CONCURRENCY`（80），非法值 fail-closed 抛错。
+ */
+export function resolveRecommendedConcurrency(rawEnv: string | undefined): number {
+  const raw = (rawEnv ?? '').trim();
+  if (raw === '') return WORKER_RECOMMENDED_CONCURRENCY;
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(
+      `AAP_VENDOR_CONCURRENCY_LIMIT 必须是 1 到 ${VENDOR_CONCURRENCY_CEILING} 的整数，收到 ${JSON.stringify(rawEnv)}。`,
+    );
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > VENDOR_CONCURRENCY_CEILING) {
+    throw new Error(
+      `AAP_VENDOR_CONCURRENCY_LIMIT 必须是 1 到 ${VENDOR_CONCURRENCY_CEILING} 的整数，收到 ${JSON.stringify(rawEnv)}。`,
+    );
+  }
+  return value;
+}
 /** 心跳周期。必须显著小于 `DEFAULT_STALE_AFTER_MS`，否则空闲 Worker 会被自己回收。 */
 export const DEFAULT_WORKER_HEARTBEAT_MS = 5000;
 /** 排水默认期限：到点仍有在途步骤就放弃它们（如实计数，绝不假装完成）。 */
@@ -909,13 +934,14 @@ async function main(): Promise<void> {
       }
     }
   }
+  const recommendedConcurrency = resolveRecommendedConcurrency(process.env.AAP_VENDOR_CONCURRENCY_LIMIT);
   if (mode === 'worker' && (positiveIntegerEnv(process.env.AAP_WORKER_COUNT, 1, 16) * workerConcurrency)
-    > WORKER_RECOMMENDED_CONCURRENCY) {
+    > recommendedConcurrency) {
     console.log(JSON.stringify({
       event: 'worker.concurrency_above_vendor_limit',
       workerCount: positiveIntegerEnv(process.env.AAP_WORKER_COUNT, 1, 16),
       workerConcurrency,
-      recommended: WORKER_RECOMMENDED_CONCURRENCY,
+      recommended: recommendedConcurrency,
     }));
   }
 

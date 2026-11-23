@@ -68,7 +68,7 @@ M5（v14）再补多版本并行开发与集成合流：开发版本 `GET /api/v
 v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：[基准类型](../src/rsi/bench-types.ts)、[盲测沙箱](../src/rsi/bench-sandbox.ts)、[盲测调度](../src/rsi/bench-runner.ts)与[统计门禁](../src/rsi/stats-gate.ts)，对应回归测试为[盲测沙箱测试](../tests/rsi-bench.test.ts)与[统计门禁测试](../tests/rsi-stats-gate.test.ts)（均已登记在 `package.json` 的 `test` 清单末尾）。
 
 - **仓库外四层题库与完整性校验**：盲测题库放在仓库外，按 Dev（`dev`）、LLM Frozen Anchor（`anchor`）、Epochal Holdout（`holdout`）与 External OOD（`ood`）四层管理。`manifest.json` 必须逐文件登记除清单外全部题库文件的 SHA-256；所有题目快照目录必须彻底去除 `.git`（文件与目录）以防泄漏未来修复历史，断言脚本与参考解不得位于快照目录内。每次运行套件前 `verifyBenchManifest` 会重新校验清单与摘要；依赖升级或定期巡检时运行 `runBaselineHealthProbe`，核对 AAP 仓内 `pnpm-lock.yaml`（LF 归一化）的 `lockSha256` 漂移，并验证带参考解的题目满足「未打补丁不通过、打参考解后通过」。
-- **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数在 v14（M5）起上限为 `pgConcurrency ≤ 16`（`MAX_PG_CONCURRENCY`，伴随便携 PG `max_connections` 默认提到 `200`）、`nonPgConcurrency ≤ 40`（`MAX_NON_PG_CONCURRENCY`，受上游 LLM RPM 约束）；**默认仍从 1 起步**，上限放开不等于默认放开。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
+- **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数上限为 `pgConcurrency ≤ 16`（`MAX_PG_CONCURRENCY`，伴随便携 PG `max_connections` 默认提到 `200`）、`nonPgConcurrency ≤ 90`（`MAX_NON_PG_CONCURRENCY`，匹配上游 90 并发池，常规建议 50..72 路留余量）；**默认仍从 1 起步**，上限放开不等于默认放开。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
 - **统计门禁与无偏基线更新**：Dev 入闸要求 0 回归且净修好 ≥ 1 题或有效成本降幅 ≥ 15%；晋级门禁按 `taskId` 聚类聚合后执行确定性配对 Bootstrap 与 Ladder 自适应阈值，按三维成本执行离散 `1.0x/1.5x` 保守 Compute-Matching（`within_1x` 需质量显著增益或非劣下成本降 ≥ 15% 且 P50 墙钟不劣化；`between_1x_1_5x` 须显著击败 `1.5x` 基线；超过 `1.5x` 直接拒收）与相对 `Baseline_0` 的 `2.0x` 绝对包络（防跨代 Compute Creep），并同步校验 Anchor 稳定（$N \ge 10$）与 External OOD 非劣（$N \ge 16$）。候选晋级后必须用 `extractUnbiasedBaseline` 仅提取独立 `runIndex` 2..4 更新基线缓存，避免 $k=1$ 早停偏置；`computeManifestCalibration` 仅作事后诊断不拦截。详细契约见[工程 Harness v7 章节](harness.md#八v7-盲测沙箱与统计门禁)。
 
 ### 元进化闭环与反作弊运维
@@ -233,12 +233,13 @@ M5（v14）新增高并发底座、多版本并行开发仓储、三重隔离预
 | `AAP_PG_SHARED_BUFFERS` | 便携 PG 的 `shared_buffers`；形如 `256MB` / `1GB` | `256MB`，上限 `4096MB` |
 | `AAP_PG_POOL_MAX` | 覆盖服务连接池上限；显式值优先，越界 fail-closed | 按模式计算：`api=32` / `worker=max(32,min(100,并发+12))` / `rsi=8` / `migrate=2`；范围 `1..128`（下界 `1` 支持隔离预览池 `AAP_PG_POOL_MAX=2`） |
 | `AAP_WORKER_COUNT` | 启动的 Worker 进程数；每个进程独立 `.local/worker-<n>.log` 与唯一 `AAP_WORKER_ID` | `1`，范围 `1..16` |
-| `AAP_WORKER_CONCURRENCY` | 单进程并发领取上限 | `8`，范围 `1..64`；整机建议上限 `WORKER_RECOMMENDED_CONCURRENCY = 40` |
+| `AAP_WORKER_CONCURRENCY` | 单进程并发领取上限 | `8`，范围 `1..64`；整机建议告警线默认 `WORKER_RECOMMENDED_CONCURRENCY = 80` |
+| `AAP_VENDOR_CONCURRENCY_LIMIT` | 覆盖整机建议并发告警线（非法值启动即报错） | 缺省 `80`，范围 `1..1024`（常态只跑 50 并发 Max 账号时可设为 `50`） |
 | `AAP_CODE_WORKFLOW_ENABLED` | 暴露/挂载 `agent.code-worktree.v1` 与 `agent.code-review.v1`（多版本并行开发必须能派编码/评审单） | 关闭；生产建议 `1` |
 
-- **并发算术**：单机模型侧并发 `AAP_WORKER_COUNT × AAP_WORKER_CONCURRENCY = 2 × 16 = 32`，低于上游 40 上限，留 8 个名额给交互式派单与 RSI `non-pg` 车道。**不要**把 `AAP_WORKER_CONCURRENCY` 调到 40。
+- **并发算术**：上游 90 并发池（50 Max + 4×10）下不必打满——例如批处理高峰可配 `AAP_WORKER_COUNT × AAP_WORKER_CONCURRENCY = 2 × 28 = 56` 或 `3 × 24 = 72`，留出 18~34 路给交互式派单、ACP 即时任务与 RSI `non-pg` 车道；常态若仅消费 50 并发 Max 账号，可设 `AAP_VENDOR_CONCURRENCY_LIMIT=50` 并将 Worker 总并发控在 `2 × 18 = 36`~`40`。
 - **先调 PG、再调并发**：`AAP_WORKER_COUNT × AAP_PG_POOL_MAX(worker) + AAP_PG_POOL_MAX(api) + 16 > AAP_PG_MAX_CONNECTIONS` 时启动日志打印 `pool.budget_warning`（告警不阻断），升级现有部署时按此顺序调整。
-- **启动日志三事件**：`postgres.parameters`（`maxConnections` / `sharedBuffers` / `plannedPools`）、`pool.configured`（`mode` / `max` / `ceiling`）、`worker.concurrency_above_vendor_limit`（整机并发超 40 时）。
+- **启动日志三事件**：`postgres.parameters`（`maxConnections` / `sharedBuffers` / `plannedPools`）、`pool.configured`（`mode` / `max` / `ceiling`）、`worker.concurrency_above_vendor_limit`（整机并发超 `AAP_VENDOR_CONCURRENCY_LIMIT` 或默认 `80` 时）。
 
 **多开发版本并行预览**
 
