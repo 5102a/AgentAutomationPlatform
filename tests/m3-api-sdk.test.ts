@@ -19,7 +19,7 @@ import { PgTasks, type Workflow } from '../src/postgres/tasks.ts';
 import { PgTraceTree, MAX_TRACE_DEPTH, MAX_TRACE_NODES } from '../src/postgres/trace-tree.ts';
 import { createApi } from '../src/server/http.ts';
 import {
-  buildProductionCodeEnv, buildProductionReviewArgv, buildReviewCodeEnv,
+  buildControlledCodePrompt, buildProductionCodeEnv, buildProductionReviewArgv, buildReviewCodeEnv,
   resolveHarnessBinary, resolveWindowsLauncher,
 } from '../src/server/main.ts';
 import { HEADLESS_REVIEW_FLAGS } from '../src/orchestration/code-workflow.ts';
@@ -397,6 +397,22 @@ test('v12 收口 生产评审 argv 复用无头隔离标志，绝不继承用户
   const instruction = argv.at(-1)!;
   assert.match(instruction, /review-prompt\.txt/);
   assert.match(instruction, /diff\.patch/);
+});
+
+test('v20 自迭代 buildControlledCodePrompt 显式注入白名单、单轮直出纪律与强制 git commit 收口', () => {
+  const prompt = buildControlledCodePrompt({
+    branch: 'aap/code/opt-demo-1234567890ab',
+    baseSha: 'a'.repeat(40),
+    allowedPaths: ['src/cli/args.ts', 'tests/cli.test.ts'],
+    timeoutMs: 1_800_000,
+    prompt: '优化 CLI 参数解析',
+  });
+  assert.match(prompt, /aap\/code\/opt-demo-1234567890ab/);
+  assert.match(prompt, /src\/cli\/args\.ts/);
+  assert.match(prompt, /tests\/cli\.test\.ts/);
+  assert.match(prompt, /严禁派生后台 subagent/);
+  assert.match(prompt, /git commit/);
+  assert.match(prompt, /优化 CLI 参数解析/);
 });
 
 test('v12 收口 harness 可执行文件兼容 AAP_CODE_HARNESS_BIN 与 AAP_CODE_CLAUDE_BIN 两个变量名', async () => {

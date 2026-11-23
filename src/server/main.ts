@@ -18,8 +18,8 @@ import { llmTournamentCapabilities } from '../local/llm-tournament-workflow.ts';
 import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
 import {
   DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, buildSanitizedHarnessEnv,
-  codeReviewCapabilities, codeWorktreeCapabilities, headlessReviewArgs,
-  type CodeReviewExecutor, type CodeWorkflowExecutor,
+  codeReviewCapabilities, codeWorktreeCapabilities, headlessReviewArgs, markPreserveWorktreeError,
+  type CodeExecuteRequest, type CodeReviewExecutor, type CodeWorkflowExecutor,
 } from '../orchestration/code-workflow.ts';
 import { PgApprovals } from '../postgres/approvals.ts';
 import { PgAutoPolicy } from '../postgres/auto-policy.ts';
@@ -177,6 +177,12 @@ function argvRunner(
     } catch (error) {
       // 取消时抛出取消原因本身，让上层看到「已取消」而不是一条伪造的命令失败。
       if (options.signal?.aborted) throw options.signal.reason ?? error;
+      const err = error as { stderr?: unknown; message?: string };
+      const stderrText = typeof err.stderr === 'string' ? err.stderr.trim() : '';
+      if (stderrText !== '') {
+        const tail = stderrText.length > 600 ? stderrText.slice(-600) : stderrText;
+        throw new Error(`外部命令执行失败（${program.split(/[\\/]/).pop() ?? program}）：${tail}`);
+      }
       throw error;
     }
   };
@@ -279,6 +285,57 @@ export function buildProductionReviewArgv(
   ];
 }
 
+/**
+ * 为生产 `agent.code-worktree.v1` 会话构造受控执行指令。
+ *
+ * 解决真实线上复现过的三类失败：
+ * 1. 未告知精确白名单导致误改允许路径外文件或遗留 `.tmp-*` 临时脚本；
+ * 2. 编码 Agent 在单轮工单内自发派生多层后台 subagent/workflow 审查循环，拖过超时窗口；
+ * 3. 改完测通后未在当前隔离分支执行 `git commit`，被 verify 拒绝交付。
+ */
+export function buildControlledCodePrompt(
+  request: Pick<CodeExecuteRequest, 'branch' | 'baseSha' | 'allowedPaths' | 'timeoutMs' | 'prompt'>,
+): string {
+  const budgetMin = Math.max(1, Math.floor(request.timeoutMs / 60_000));
+  const paths = request.allowedPaths.map(item => `- ${item}`).join('\n');
+  return [
+    '【AAP 受控隔离工作树执行纪律（必须严格遵守）】',
+    `- 当前工作目录是独立 Git 隔离工作树，分支：${request.branch}，冻结基线：${request.baseSha}。`,
+    `- 唯一允许改动的白名单路径（严禁修改/新增白名单之外的任何文件）：\n${paths}`,
+    `- 时间预算约 ${budgetMin} 分钟：请在本会话内直接阅读、修改并执行最小必要校验，严禁派生后台 subagent / workflow 多轮审查循环，也不要等待后台任务。`,
+    '- 结束前务必删除一切自建临时脚本（如 `.tmp-*` / `_probe*` / `*.tmp`），确保 `git status --porcelain` 仅含白名单内目标改动。',
+    '- 校验通过后，必须在当前分支执行 `git add` 与 `git commit`（保证工作区 100% 干净且 HEAD 推进到基线之后），随后立即结束本回合，不要继续等待或反复重构。',
+    '',
+    '【本次任务要求】',
+    request.prompt,
+  ].join('\n');
+}
+
+async function isHttpEndpointReachable(baseUrl: string | undefined, signal?: AbortSignal): Promise<boolean> {
+  const raw = (baseUrl ?? '').trim();
+  if (raw === '') return false;
+  let target: URL;
+  try {
+    target = new URL(raw);
+  } catch {
+    return false;
+  }
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 2500);
+  const onAbort = () => ac.abort();
+  signal?.addEventListener('abort', onAbort, { once: true });
+  try {
+    // 只要网络层能连上并收到任意 HTTP 响应（哪怕 404/405），即表明直连网关存活。
+    await fetch(target.origin, { method: 'HEAD', signal: ac.signal });
+    return true;
+  } catch {
+    return false;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener('abort', onAbort);
+  }
+}
+
 export function createCodeExecutors(env: NodeJS.ProcessEnv): {
   codeExecutor: CodeWorkflowExecutor;
   reviewExecutor: CodeReviewExecutor;
@@ -293,11 +350,12 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
   // 都来自同一套清洗规则，任何一条路径都不会拿到 `process.env` 的全量拷贝。
   // 评审再进一步去掉 T3 客户端配置：它是一次性 headless 调用，不需要那些键。
   const childEnv = buildProductionCodeEnv(env);
+  const reviewEnv = buildReviewCodeEnv(env);
   // 启动器在启动期就解析一次：缺它要在 `createCodeExecutors` 抛错，而不是等第一个
   // 编码任务被领取后才在子进程启动处失败。
   const launcher = process.platform === 'win32' ? resolveWindowsLauncher(import.meta.url, env) : undefined;
   const run = argvRunner(env.AAP_RSI_PYTHONW, childEnv, launcher);
-  const reviewRun = argvRunner(env.AAP_RSI_PYTHONW, buildReviewCodeEnv(env), launcher);
+  const reviewRun = argvRunner(env.AAP_RSI_PYTHONW, reviewEnv, launcher);
   const harnessBinary = resolveHarnessBinary(env);
   const spec: HarnessSpec = { harness: DEFAULT_CODE_HARNESS, model: DEEPSEEK_MODEL, effort: DEFAULT_CODE_EFFORT };
   assertHarness(spec);
@@ -328,7 +386,7 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
         title: `受控编码 ${request.branch}`,
         label: `受控编码 ${request.branch}`,
         cwd: request.worktreePath,
-        prompt: request.prompt,
+        prompt: buildControlledCodePrompt(request),
       };
       const started = await executor.start(workOrder, spec);
       if (started.status === 'unknown') {
@@ -349,7 +407,9 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
           throw new Error(`受控编码会话以 ${receipt.status} 结束${receipt.reason ? `：${receipt.reason}` : '。'}`);
         }
         if (Date.now() >= deadline) {
-          throw new Error('受控编码会话超时未收敛，保留隔离工作树现场供对账。');
+          throw markPreserveWorktreeError(
+            new Error('受控编码会话超时未收敛，保留隔离工作树现场供对账。'),
+          );
         }
         await pause(pollMs, request.signal);
       }
@@ -370,6 +430,7 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
         await writeFile(diffPath, request.diff, 'utf8');
         const prompt = [
           REVIEW_INSTRUCTION,
+          '单轮直出纪律：严禁派生子代理或工作流，只读取下方 diff 文件后立即输出单个 JSON 对象。',
           '',
           `baseSha: ${request.baseSha}`,
           `targetCommitSha: ${request.targetCommitSha}`,
@@ -383,15 +444,58 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
         // prompt 同样落在临时目录里，argv 里只留固定指令与两个绝对路径，
         // 避免超长 prompt 撞命令行上限。
         await writeFile(promptPath, prompt, 'utf8');
-        // argv 尾部复用 `code-workflow.ts` 的 `headlessReviewArgs`，不在这里另写一份。
-        // 少了 `--setting-sources ""`，评审器会加载真实用户 HOME 里的全局 hooks
-        // 并在 SessionStart hook 上挂到外层超时（Dogfood-2）；少了
-        // `--no-session-persistence` / `--disable-slash-commands`，一次本应无副作用
-        // 的只读评审就会落盘会话并解析 skills。`HEADLESS_REVIEW_FLAGS` 单测逐项锁定。
-        const stdout = await reviewRun([
-          harnessBinary,
-          ...buildProductionReviewArgv(promptPath, diffPath),
-        ], { cwd: staging, timeout: request.timeoutMs, signal: request.signal });
+
+        // 若直连 ANTHROPIC_BASE_URL 存活，优先走 headless `claude --permission-mode plan`；
+        // 若直连端点未启动/不可达（例如本地仅通过 T3 Code 网关访问模型），则改由 T3 在同一
+        // 隔离空临时目录 `staging` 中运行一次性只读评审并经 `thread show` 读回助手 JSON 结论，
+        // 避免 headless claude 对死端口无限重试直至 1800s 超时。
+        let stdout: string;
+        const directReady = await isHttpEndpointReachable(reviewEnv.ANTHROPIC_BASE_URL, request.signal);
+        if (directReady) {
+          stdout = await reviewRun([
+            harnessBinary,
+            ...buildProductionReviewArgv(promptPath, diffPath),
+          ], { cwd: staging, timeout: request.timeoutMs, signal: request.signal });
+        } else {
+          const reviewOrder: WorkOrder = {
+            id: `code-review:${request.targetCommitSha.slice(0, 12)}`,
+            stage: 'code-review',
+            title: `只读评审 ${request.targetCommitSha.slice(0, 12)}`,
+            label: `只读评审 ${request.targetCommitSha.slice(0, 12)}`,
+            cwd: staging,
+            prompt: `请只读取当前目录的 ${promptPath} 与 ${diffPath}，严禁修改任何文件、严禁派生子代理，直接输出单个 JSON 对象。`,
+          };
+          const started = await executor.start(reviewOrder, spec);
+          if (started.status === 'unknown' || !started.projectId || !started.sessionId) {
+            throw new Error(`只读评审 T3 会话未能确认：${started.reason ?? '缺少项目或会话标识'}`);
+          }
+          const boundReview: WorkOrder = {
+            ...reviewOrder,
+            projectId: started.projectId,
+            sessionId: started.sessionId,
+          };
+          const deadline = Date.now() + request.timeoutMs;
+          for (;;) {
+            request.signal.throwIfAborted();
+            const receipt = await executor.inspect(boundReview);
+            if (receipt.status === 'completed') break;
+            if (receipt.status === 'failed' || receipt.status === 'cancelled') {
+              throw new Error(`只读评审会话以 ${receipt.status} 结束${receipt.reason ? `：${receipt.reason}` : '。'}`);
+            }
+            if (Date.now() >= deadline) {
+              throw new Error('只读评审会话超时未收敛。');
+            }
+            await pause(pollMs, request.signal);
+          }
+          const shown = JSON.parse(await run(
+            [executable, cli, 'thread', 'show', '--json', '--messages', '20', started.sessionId],
+            { cwd: staging, timeout: 30_000, signal: request.signal },
+          )) as { messages?: Array<{ role?: string; text?: string }> };
+          const assistantMsgs = (shown.messages ?? []).filter(m => m.role === 'assistant' && typeof m.text === 'string' && m.text.trim() !== '');
+          const lastText = assistantMsgs.at(-1)?.text ?? '';
+          if (lastText === '') throw new Error('只读评审会话未返回助手结论文本。');
+          stdout = lastText;
+        }
         // 结论必须过严格结构校验：区间绑定、P0 与 readyToMerge 互斥都在这里查死。
         return assertCodeReviewOutcome(jsonObjectOf(stdout), {
           baseSha: request.baseSha,

@@ -30,9 +30,11 @@ import {
   codeWorktreeWorkflow,
   defaultGitBinary,
   headlessReviewArgs,
+  markPreserveWorktreeError,
   mergeVerifiedCommits,
   parseCodeWorktreeInput,
   removeWithRetry,
+  shouldPreserveWorktreeOnError,
   requireHiddenLauncher,
   resolveHarnessExecutable,
   runGit,
@@ -1207,5 +1209,70 @@ test('空字符串参数经隐藏启动器原样到达子进程（--setting-sour
     assert.deepEqual(JSON.parse(stdout), ['--setting-sources', '', '--print']);
   } finally {
     await rm(sandbox, { recursive: true, force: true });
+  }
+});
+
+test('markPreserveWorktreeError：外部异步会话超时未确认退出时保留隔离工作树，避免在活进程脚下撕毁 .git', async () => {
+  const { root, baseSha } = await createRepo({ 'src/a.ts': 'export const a = 1;\n' });
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-preserve-wt-'));
+  const artifactsDir = await mkdtemp(join(tmpdir(), 'aap-preserve-art-'));
+  let observedWorktree = '';
+  let observedBranch = '';
+  try {
+    const tagged = markPreserveWorktreeError(new Error('受控编码会话超时未收敛，保留隔离工作树现场供对账。'));
+    assert.equal(shouldPreserveWorktreeOnError(tagged), true);
+    assert.equal(shouldPreserveWorktreeOnError(new Error('ordinary')), false);
+
+    const caps = codeWorktreeCapabilities({
+      repoRoot: root,
+      worktreeRoot,
+      artifactDir: artifactsDir,
+      gitBinary,
+      codeExecutor: async req => {
+        observedWorktree = req.worktreePath;
+        observedBranch = req.branch;
+        throw tagged;
+      },
+    });
+    const input = {
+      projectId: 'p-preserve',
+      worktreeLabel: 'timeout-preserve',
+      baseRef: baseSha,
+      prompt: 'test preserve on timeout',
+      allowedPaths: ['src/a.ts'],
+      verifyChecks: [],
+    };
+    const taskId = randomUUID();
+    const prepareStepId = randomUUID();
+    const prepareOut = await caps.get('agent.code-worktree.prepare')!(
+      { taskId, stepId: prepareStepId, key: 'prepare', capability: 'agent.code-worktree.prepare', version: 1, attempt: 1, input, upstreams: {} },
+      new AbortController().signal,
+    );
+    await assert.rejects(
+      () => caps.get('agent.code-worktree.execute')!(
+        {
+          taskId,
+          stepId: randomUUID(),
+          key: 'execute',
+          capability: 'agent.code-worktree.execute',
+          version: 1,
+          attempt: 1,
+          input,
+          upstreams: { prepare: { stepId: prepareStepId, output: prepareOut } },
+        },
+        new AbortController().signal,
+      ),
+      /保留隔离工作树现场供对账/,
+    );
+    // 工作树目录与 .git 文件必须保持完好，不得在活进程脚下拆毁
+    assert.equal(await stat(observedWorktree).then(() => true, () => false), true);
+    assert.equal(await stat(join(observedWorktree, '.git')).then(() => true, () => false), true);
+  } finally {
+    if (observedWorktree && observedBranch) {
+      await cleanupWorktree(root, worktreeRoot, observedWorktree, observedBranch, { gitBinary, timeoutMs: 60_000 }).catch(() => undefined);
+    }
+    await rm(root, { recursive: true, force: true });
+    await rm(worktreeRoot, { recursive: true, force: true });
+    await rm(artifactsDir, { recursive: true, force: true });
   }
 });

@@ -162,6 +162,26 @@ export interface CodeExecuteRequest {
 
 export type CodeWorkflowExecutor = (request: CodeExecuteRequest) => Promise<void>;
 
+const PRESERVE_WORKTREE_SYMBOL = Symbol.for('aap.codeWorktree.preserveOnFailure');
+
+/**
+ * 标记外部异步编码会话尚未确认退出（例如无取消接口的 T3 会话超时）。
+ * 此时 `execute` 失败路径必须保留隔离工作树现场供对账，绝不强行撕毁活进程脚下的
+ * `.git`（既避免 Windows EBUSY 假清理失败，也防止活进程 git 穿透到主仓）。
+ */
+export function markPreserveWorktreeError<T extends Error>(error: T): T {
+  (error as T & { [PRESERVE_WORKTREE_SYMBOL]?: boolean })[PRESERVE_WORKTREE_SYMBOL] = true;
+  return error;
+}
+
+export function shouldPreserveWorktreeOnError(error: unknown): boolean {
+  return Boolean(
+    error &&
+      typeof error === 'object' &&
+      (error as { [PRESERVE_WORKTREE_SYMBOL]?: unknown })[PRESERVE_WORKTREE_SYMBOL] === true,
+  );
+}
+
 export interface CodeReviewRequest {
   readonly repoRoot: string;
   readonly baseSha: string;
@@ -1636,8 +1656,10 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
 
     // 只清理一次：清理动作由这里统一负责，内部错误不再重复触发清理。清理自身
     // 失败时把两条原因一并报出，绝不吞掉现场。
+    // 若外部会话尚未确认退出（标记了 preserveOnFailure），必须诚实保留隔离工作树现场，
+    // 不强行在活进程脚下删除 `.git`（避免 EBUSY 及活进程 git 穿透到主仓）。
     const failAfterCleanup = async (error: unknown): Promise<never> => {
-      if (!created) throw error;
+      if (!created || shouldPreserveWorktreeOnError(error)) throw error;
       try {
         await cleanupWorktree(root, worktreeRoot, worktreePath, branch, git);
       } catch (cleanupError) {
