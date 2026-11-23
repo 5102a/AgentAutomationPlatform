@@ -360,7 +360,7 @@ function SceneInvalidator({ signature }: { signature: string }) {
  * 切换 `visible`**，不经过 React 状态，因此按需渲染不会自己为它们出帧——不补
  * 这一帧，鼠标移上去画面纹丝不动，看起来就是「悬停坏了」。
  *
- * 只在指针真的在画布上移动 / 按下时唤醒；鼠标一停就回到 0 帧。
+ * 只在指针真的在画布上移动 / 按下 / 移出时唤醒；鼠标一停就回到 0 帧。
  */
 function PointerRepaint() {
   const gl = useThree(state => state.gl);
@@ -371,10 +371,12 @@ function PointerRepaint() {
     canvas.addEventListener('pointermove', repaint, { passive: true });
     canvas.addEventListener('pointerdown', repaint, { passive: true });
     canvas.addEventListener('pointerup', repaint, { passive: true });
+    canvas.addEventListener('pointerleave', repaint, { passive: true });
     return () => {
       canvas.removeEventListener('pointermove', repaint);
       canvas.removeEventListener('pointerdown', repaint);
       canvas.removeEventListener('pointerup', repaint);
+      canvas.removeEventListener('pointerleave', repaint);
     };
   }, [gl, invalidate]);
   return null;
@@ -680,7 +682,7 @@ export function FactoryScene({ onReady, onLost, ...scene }: FactorySceneProps) {
   /*
     按需渲染的三档口径：
     - 标签页不可见 → `never`：连一帧都不画（切回时 effect/事件会重新唤醒）；
-    - 有活跃动画且非 `low` → `always`：小人打字 / 欢呼需要连续帧；
+    - 有活跃动画且非 `low` → `always`：仅小人活跃打字等进行中动作需要连续帧；
     - 其余 → `demand`：只在交互或数据变化时画一帧，空闲 0 GPU。
   */
   const frameloop = hidden ? 'never' : quality !== 'low' && hasActiveMotion ? 'always' : 'demand';

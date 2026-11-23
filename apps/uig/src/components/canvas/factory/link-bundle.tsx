@@ -160,13 +160,16 @@ export const LinkBundle = memo(function LinkBundle({ link, still = false }: Link
     for (const tube of shape.tubes) tube.dispose();
   }, [shape]);
 
-  useFrame(clock => {
+  const phaseRef = useRef(0);
+
+  useFrame((_, delta) => {
     if (still || state !== 'active') return;
     const mesh = dot.current;
     if (!mesh) return;
-    const t = (clock.clock.elapsedTime * 0.5) % 1;
+    // 本地累计相位（上限 100ms），免疫 frameloop 切换导致的全局 clock 归零跳变。
+    phaseRef.current = (phaseRef.current + Math.min(delta, 0.1) * 0.5) % 1;
     // 复用同一个 Vector3：零分配。
-    curve.getPoint(t, reusable);
+    curve.getPoint(phaseRef.current, reusable);
     mesh.position.copy(reusable);
   });
 

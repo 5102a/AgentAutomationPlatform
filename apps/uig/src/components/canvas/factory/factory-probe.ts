@@ -7,7 +7,7 @@
  * 用户手动覆盖（localStorage）
  *   → VITE_AAP_FACTORY_QUALITY（构建期显式指定）
  *   → prefers-reduced-motion ? low
- *   → 离屏 canvas 拿不到 WebGL2/WebGL 上下文 ? off
+ *   → 离屏 canvas 拿不到 WebGL2 上下文 ? off
  *   → navigator.deviceMemory < 4 ? low
  *   → high
  * ```
@@ -64,13 +64,14 @@ export function writeUserQuality(value: FactoryQuality | null): void {
 }
 
 /**
- * 离屏探测 WebGL 能力。
+ * 离屏探测 WebGL2 能力。
  *
- * 返回 `'webgl2'` / `'webgl1'` / `null`。取到上下文之后**立刻释放**（`loseContext`
- * 与移除 canvas），否则每次探针都会占一个浏览器 WebGL 上下文（Chrome 上限约 16 个，
- * 耗尽后所有 canvas 都会创建失败）。
+ * Three.js r187 仅支持 WebGL2：只认 `'webgl2'`，拿不到即返回 `null` 触发拓扑降级，
+ * 不再回退 `'webgl1'` 以免后续构造 `WebGLRenderer` 时抛错白屏。
+ * 取到上下文之后**立刻释放**（`loseContext` 与移除 canvas），否则每次探针都会占一个
+ * 浏览器 WebGL 上下文（Chrome 上限约 16 个，耗尽后所有 canvas 都会创建失败）。
  */
-export function probeWebGL(): 'webgl2' | 'webgl1' | null {
+export function probeWebGL(): 'webgl2' | null {
   if (typeof document === 'undefined') return null;
   let canvas: HTMLCanvasElement | null = null;
   try {
@@ -82,11 +83,6 @@ export function probeWebGL(): 'webgl2' | 'webgl1' | null {
     if (gl2) {
       gl2.getExtension('WEBGL_lose_context')?.loseContext();
       return 'webgl2';
-    }
-    const gl1 = canvas.getContext('webgl', attributes) as WebGLRenderingContext | null;
-    if (gl1) {
-      gl1.getExtension('WEBGL_lose_context')?.loseContext();
-      return 'webgl1';
     }
     return null;
   } catch {

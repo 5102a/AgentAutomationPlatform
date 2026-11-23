@@ -1,4 +1,4 @@
-import { Suspense, lazy, useCallback, useMemo, useState } from 'react';
+import { Component, Suspense, lazy, useCallback, useMemo, useState, type ErrorInfo, type ReactNode } from 'react';
 import type { DistrictModel, OfficeModel, PersonaTarget } from '../../../lib/projection.ts';
 import { availabilityMessage } from '../../../lib/projection.ts';
 import type { TaskStatus } from '@aap/sdk';
@@ -41,6 +41,33 @@ const FactoryScene = lazy(() =>
 const TopologyView = lazy(() =>
   import('../../../views/topology-view.tsx').then(module => ({ default: module.TopologyView })),
 );
+
+interface SceneErrorBoundaryProps {
+  onError: () => void;
+  children: ReactNode;
+}
+
+interface SceneErrorBoundaryState {
+  failed: boolean;
+}
+
+/** 捕获 3D 场景初始化或渲染异常，交由外层平滑切到 `<TopologyView />`，避免整页白屏。 */
+class SceneErrorBoundary extends Component<SceneErrorBoundaryProps, SceneErrorBoundaryState> {
+  override state: SceneErrorBoundaryState = { failed: false };
+
+  static getDerivedStateFromError(): SceneErrorBoundaryState {
+    return { failed: true };
+  }
+
+  override componentDidCatch(_error: Error, _info: ErrorInfo): void {
+    this.props.onError();
+  }
+
+  override render(): ReactNode {
+    if (this.state.failed) return null;
+    return this.props.children;
+  }
+}
 
 /** 缩放步进倍率与边界：与场景 `CameraRig` 的夹取范围配合（0.55–2.4 ↔ 55%–240%）。 */
 const ZOOM_STEP = 1.18;
@@ -94,6 +121,7 @@ export default function FactoryScreen() {
 
   const [quality, setQuality] = useState<FactoryQuality>(() => probeFactoryQuality());
   const [contextLost, setContextLost] = useState(false);
+  const [sceneError, setSceneError] = useState(false);
   const [viewPreset, setViewPreset] = useState<'panorama' | 'offices' | 'infra'>('panorama');
   const [focus, setFocus] = useState<[number, number, number] | null>(null);
   /** 手动缩放倍率（`1` = 整片厂区恰好铺满可用画面）。 */
@@ -137,11 +165,12 @@ export default function FactoryScreen() {
   );
 
   /**
-   * 是否有需要持续出帧的动画：只要还有小人在打字（`type`）或欢呼（`celebrate`），
-   * 场景就切到 `always` 档；全部静止后回到 `demand`，空闲 GPU 占用归零。
+   * 是否有需要持续出帧的动画：只有活跃执行中的打字态（`type`）才切到 `always` 档；
+   * `celebrate` 属于已交付终态（长期留在看板上），静态展示即可，全部任务稳态后回到
+   * `demand`，保证空闲 GPU 占用归零。
    */
   const hasActiveMotion = useMemo(
-    () => board.offices.some(office => office.members.some(member => member.mood === 'type' || member.mood === 'celebrate')),
+    () => board.offices.some(office => office.members.some(member => member.mood === 'type')),
     [board.offices],
   );
 
@@ -198,15 +227,18 @@ export default function FactoryScreen() {
     setFocus(null);
   }, [closePersona]);
 
-  // 只有「真的没有 WebGL」才整屏换拓扑：同一台机器上把画质切到 off 仍应保留 HUD 与场景容器，
-  // 一致地把 `off` 也当作降级，让用户随时能切回高画质。
-  const degraded = contextLost || quality === 'off';
+  // 只有「真的没有 WebGL / 上下文丢失 / 场景异常」或手动降级时切换到拓扑视图，
+  // 仍保留 HUD 与全部入口，用户随时能尝试切回画质档位。
+  const degraded = contextLost || sceneError || quality === 'off';
 
   const handleQuality = useCallback((next: FactoryQuality) => {
     writeUserQuality(next);
     resetQualityCache();
     setQuality(next);
-    if (next !== 'off') setContextLost(false);
+    if (next !== 'off') {
+      setContextLost(false);
+      setSceneError(false);
+    }
   }, []);
 
   const handleReload = useCallback(async () => {
@@ -237,33 +269,37 @@ export default function FactoryScreen() {
 
   const degradeReason = contextLost
     ? 'WebGL 上下文已丢失：已自动切到精准拓扑图，信息与工厂完全同源。'
-    : quality === 'off'
-      ? '本机图形能力不足或已手动降级：已切换到精准拓扑图，HUD 与全部入口保持不变。'
-      : '';
+    : sceneError
+      ? '3D 场景初始化失败：已自动切到精准拓扑图，信息与工厂完全同源。'
+      : quality === 'off'
+        ? '本机图形能力不足或已手动降级：已切换到精准拓扑图，HUD 与全部入口保持不变。'
+        : '';
 
   return (
     <div className="factory-screen" data-quality={quality}>
       {!degraded ? (
         <div className="factory-stage">
-          <Suspense fallback={<div className="factory-skeleton" aria-busy="true" aria-label="正在加载 3D 场景" />}>
-            <FactoryScene
-              layout={layout}
-              districts={districts.list}
-              quality={quality}
-              selectedId={selectedEntity?.id ?? null}
-              focus={focus}
-              viewPreset={viewPreset}
-              zoomScale={zoomScale}
-              metrics={wallMetrics}
-              hasActiveMotion={hasActiveMotion}
-              onSelectOffice={selectOffice}
-              onSelectAgent={selectAgent}
-              onSelectDistrict={selectDistrict}
-              onClearSelection={clearSelection}
-              onReady={() => setSceneReady(true)}
-              onLost={() => setContextLost(true)}
-            />
-          </Suspense>
+          <SceneErrorBoundary onError={() => setSceneError(true)}>
+            <Suspense fallback={<div className="factory-skeleton" aria-busy="true" aria-label="正在加载 3D 场景" />}>
+              <FactoryScene
+                layout={layout}
+                districts={districts.list}
+                quality={quality}
+                selectedId={selectedEntity?.id ?? null}
+                focus={focus}
+                viewPreset={viewPreset}
+                zoomScale={zoomScale}
+                metrics={wallMetrics}
+                hasActiveMotion={hasActiveMotion}
+                onSelectOffice={selectOffice}
+                onSelectAgent={selectAgent}
+                onSelectDistrict={selectDistrict}
+                onClearSelection={clearSelection}
+                onReady={() => setSceneReady(true)}
+                onLost={() => setContextLost(true)}
+              />
+            </Suspense>
+          </SceneErrorBoundary>
           {!sceneReady ? <div className="factory-skeleton" aria-hidden="true" /> : null}
         </div>
       ) : (

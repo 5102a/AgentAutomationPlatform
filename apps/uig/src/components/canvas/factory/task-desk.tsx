@@ -138,8 +138,11 @@ function barMatFor(color: string): MeshStandardMaterial {
 
 /** 只负责让状态灯呼吸：仅在 running 且非静止档挂载。 */
 const LampPulse = memo(function LampPulse({ material }: { material: MeshStandardMaterial }) {
-  useFrame(state => {
-    material.emissiveIntensity = 0.85 + Math.abs(Math.sin(state.clock.elapsedTime * 2.6)) * 0.75;
+  const phaseRef = useRef(0);
+  useFrame((_, delta) => {
+    // 本地累计相位（上限 100ms），免疫 frameloop 切换导致的全局 clock 归零跳变。
+    phaseRef.current += Math.min(delta, 0.1);
+    material.emissiveIntensity = 0.85 + Math.abs(Math.sin(phaseRef.current * 2.6)) * 0.75;
   });
   // 卸载时复位：该材质可能被其它同色状态灯复用，停在半亮会让「已停下」的灯看起来还在闪。
   useEffect(() => () => {

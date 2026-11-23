@@ -16,8 +16,8 @@ import { getBadgeSpriteTexture } from './textures.ts';
  * - **零 `pointLight`**（旧版每个小人都挂一盏点光，几十个小人直接把前向光照循环
  *   压垮）；发光感全部由自发光材质 + 状态胶囊贴图承担；
  * - 头顶状态胶囊是 `THREE.Sprite` + Canvas 贴图，**零 DOM 开销**；
- * - 只有 `mood === 'type' | 'celebrate'` 且非静止档才在 `useFrame` 里写矩阵，
- *   `idle / review / blocked / stuck / queue / carry` 一帧都不更新；
+ * - 只有 `mood === 'type'` 且非静止档才在 `useFrame` 里写矩阵，
+ *   `celebrate / idle / review / blocked / stuck / queue / carry` 一帧都不更新；
  * - 悬停不触发 `setState`：`ref` 控制贴地光环的 `visible` + 共享光标锁。
  */
 
@@ -156,7 +156,8 @@ export const VoxelAgent = memo(function VoxelAgent({
   const isLeader = agent.isLeader;
   const dim = mood === 'stuck' || mood === 'blocked';
   const moodColor = MOOD_COLOR[mood];
-  const animated = !still && (mood === 'type' || mood === 'celebrate');
+  const animated = !still && mood === 'type';
+  const phaseRef = useRef(0);
 
   /** 发色 / 上衣：按传入主题取色；灰紫状态下整体褪色（不发光语义）。 */
   const hairMat = useMemo(() => stdMat(dim ? PALETTE.scrap : hairColor, 0.72, 0.03), [hairColor, dim]);
@@ -181,50 +182,34 @@ export const VoxelAgent = memo(function VoxelAgent({
     return badgeMatFor(key, tex);
   }, [agent.name, moodColor, selected, isLeader, mood]);
 
-  useFrame(state => {
-    // 静止档与所有静止动作直接返回：零矩阵写入。
+  useFrame((_, delta) => {
+    // 静止档与所有非打字状态（含已交付 celebrate）直接返回：零矩阵写入。
     if (!animated) return;
-    const t = state.clock.elapsedTime;
-    const body = root.current;
-    if (body) {
-      body.position.y = position[1] + (mood === 'celebrate' ? Math.abs(Math.sin(t * 4.2)) * 0.035 : 0);
-    }
+    // 本地累计相位（上限 100ms），免疫 frameloop 切换导致的全局 clock 归零跳变。
+    phaseRef.current += Math.min(delta, 0.1);
+    const t = phaseRef.current;
     const headGroup = head.current;
     if (headGroup) {
-      headGroup.rotation.x = mood === 'type'
-        ? 0.1 + Math.sin(t * 5.1) * 0.04
-        : 0.05 + Math.sin(t * 4.2) * 0.03;
+      headGroup.rotation.x = 0.1 + Math.sin(t * 5.1) * 0.04;
     }
     const left = armLeft.current;
     const right = armRight.current;
-    if (mood === 'type') {
-      // 打字：双臂在胸前交替前后摆（另一个轴必须归零，否则会残留上一次欢呼的举手角度）。
-      if (left) {
-        left.rotation.z = 0;
-        left.rotation.x = Math.sin(t * 7.2) * 0.34;
-      }
-      if (right) {
-        right.rotation.z = 0;
-        right.rotation.x = -Math.sin(t * 7.2 + 0.8) * 0.34;
-      }
-    } else {
-      // celebrate：双臂高举。
-      if (left) {
-        left.rotation.x = 0;
-        left.rotation.z = -1.32;
-      }
-      if (right) {
-        right.rotation.x = 0;
-        right.rotation.z = 1.32;
-      }
+    // 打字：双臂在胸前交替前后摆（另一个轴保持归零）。
+    if (left) {
+      left.rotation.z = 0;
+      left.rotation.x = Math.sin(t * 7.2) * 0.34;
+    }
+    if (right) {
+      right.rotation.z = 0;
+      right.rotation.x = -Math.sin(t * 7.2 + 0.8) * 0.34;
     }
   });
 
   /**
-   * 退出动画态（type / celebrate → 其它 mood，或切到静止档）时把姿态复位一次。
+   * 退出打字动画态（`type` → 其它 mood，或切到静止档）时把姿态复位一次。
    *
    * `useFrame` 在非动画态是直接 return 的，不会替我们收尾；不复位的话，小人会带着
-   * 上一帧的举手 / 点头角度定格在「已交付」和「待命」之间，截图与人工复核都会误读。
+   * 上一帧的摆臂 / 点头角度定格，截图与人工复核都会误读。
    * 这是**一次**写入，不是逐帧写入。
    */
   useEffect(() => {
@@ -283,7 +268,7 @@ export const VoxelAgent = memo(function VoxelAgent({
       <mesh geometry={boxGeo(0.068, 0.03, 0.01)} material={COLLAR_MAT} position={[0, TORSO_Y + TORSO_H / 2 - 0.02, 0.076]} />
       <mesh geometry={boxGeo(0.06, 0.028, 0.008)} material={badgeDotMat} position={[0, TORSO_Y - 0.015, 0.078]} />
 
-      {/* ---- 双臂（可动关节；只有 type / celebrate 时才被写入旋转） ---- */}
+      {/* ---- 双臂（可动关节；只有 type 时才被写入旋转） ---- */}
       <group ref={armLeft} position={[-0.126, ARM_Y, 0]}>
         <mesh geometry={boxGeo(0.056, ARM_LEN, 0.068)} material={shirtMat} position={[0, -ARM_LEN / 2, 0]} castShadow />
         <mesh geometry={boxGeo(0.054, 0.038, 0.064)} material={SKIN_MAT} position={[0, -ARM_LEN - 0.016, 0]} />
