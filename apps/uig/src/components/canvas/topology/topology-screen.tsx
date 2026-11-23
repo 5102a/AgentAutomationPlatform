@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { GitBranch, Network, RefreshCw, ShieldQuestion } from 'lucide-react';
+import { GitBranch, Network, RefreshCw, ShieldQuestion, Sparkles } from 'lucide-react';
 import { createClient, type TaskTreeView } from '@aap/sdk';
 import {
   NodeInspector,
@@ -11,6 +11,9 @@ import {
   type PlatformSnapshot,
   type TopologyNode,
 } from './index.ts';
+// `personaTargetOf` 直接从详情条模块取：`index.ts` 是画布的公开入口，
+// 不在本波次的白名单里，不为了多一个导出就动它。
+import { personaTargetOf } from './node-inspector.tsx';
 import { Card } from '../../../components/ui/card.tsx';
 import { Button } from '../../../components/ui/button.tsx';
 import { StatusUnknown, UNKNOWN_STATE_LABEL } from '../../../components/ui/status-unknown.tsx';
@@ -167,6 +170,23 @@ export default function TopologyScreen() {
     setInspected(node);
   }, []);
 
+  /**
+   * 拓扑 → 拟人抽屉（M7 Wave 1C / F-15）。
+   *
+   * 选中节点后，除了右侧轻量详情条，操作员还可以把该实体送进壳层常驻的
+   * 毛玻璃「拟人检查抽屉」，看它的完整拟人档案（工牌、动作、办公桌进度、
+   * 街区配件）。实现只有一行 store 调用：
+   *
+   * - 抽屉由 `main.tsx` 的壳层常驻渲染，`selectedEntity !== null` 即滑出；
+   * - 不新增任何 `data-testid`，也不发新请求——抽屉与画布读同一份投影；
+   * - 受控截断节点（`more`）没有对应实体，`personaTargetOf` 返回 `null`，按钮不出现。
+   */
+  const openPersonaDrawer = useCallback(() => {
+    if (inspected === null) return;
+    const target = personaTargetOf(inspected.data);
+    if (target) useAppStore.getState().selectEntity(target);
+  }, [inspected]);
+
   const switchMode = useCallback((next: Mode) => {
     setMode(next);
     setSelectedId(null);
@@ -238,6 +258,25 @@ export default function TopologyScreen() {
             ? '五块节点分别对应分诊前台、PG 调度中控、Worker 池、隔离预览沙箱与集成门禁；连线是真实数据流向，读不到的街区整卡熄灯。'
             : 'Leader → 大组（委派第 1 层）→ 小组（更深层），dagre 自动分层；金冠只给 agent.lead-orchestrate.v1 的根任务，普通工作流不扣皇冠。'}
         </p>
+
+        {/*
+            选中节点后给出显眼的「送进拟人抽屉」入口（M7 Wave 1C / F-15）。
+            放在工具栏而不是节点内部：节点卡片上的按钮会与画布的单击选中、
+            滚轮缩放抢手势（设计稿 §2.5「画布只做选中」），而工具栏这里不冲突。
+            详情条里还有第二个同类入口，两处走同一个 `openPersonaDrawer`。
+            这里不新增任何 `data-testid`，e2e 的选择器完全不受影响。
+        */}
+        {inspected !== null && personaTargetOf(inspected.data) !== null ? (
+          <div className="topo-toolbar-persona">
+            <button type="button" className="topo-inspector-persona" onClick={openPersonaDrawer}>
+              <Sparkles aria-hidden="true" size={12} />
+              在拟人抽屉打开档案
+            </button>
+            <span className="topo-toolbar-persona-hint">
+              右侧抽屉会展示该实体的完整拟人档案；抽屉与画布读同一份投影。
+            </span>
+          </div>
+        ) : null}
 
         {mode === 'task' && dag !== null && dag.truncated > 0 ? (
           <p className="topo-toolbar-note topo-note-warn" role="note">

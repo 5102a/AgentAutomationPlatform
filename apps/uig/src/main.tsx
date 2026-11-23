@@ -1,120 +1,68 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
-import { createRoot } from 'react-dom/client';
-import { QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
-import {
-  ArrowUpRight,
-  Download,
-  Inbox as InboxIcon,
-  Radio,
-  Send,
-} from 'lucide-react';
-import {
-  createClient,
-  type CreateTask,
-  type DecisionInboxView,
-  type Observability,
-  type RoutingDecisionView,
-  type SharedContextView,
-  type TaskDetail,
-  type TaskStatus,
-  type TaskStep,
-  type TaskTreeView as TaskTreeData,
-  type Workbench,
-} from '@aap/sdk';
-import { DecisionInbox } from './decision-inbox.tsx';
-import { Improvements } from './improvements.tsx';
-import { GoalTaskForm } from './goal-task.tsx';
-import { TaskTreeView } from './task-tree-view.tsx';
-import { TraceDrilldown } from './trace-drilldown.tsx';
-import { AutoPolicyPanel } from './auto-policy-panel.tsx';
-import { PlatformRuntimePanel } from './platform-runtime-panel.tsx';
-import { DevTracksPanel } from './dev-tracks-panel.tsx';
-import { taskStatusLabels } from './labels.ts';
-import { numeric } from './lib/format.ts';
-import { DEFAULT_VIEW, parseRoute, routeUrl, VIEW_TITLES, type Route } from './lib/routes.ts';
-import { queryClient } from './lib/query.ts';
-import { useAppStore, type ViewId } from './lib/store.ts';
-import { SideRail } from './components/shell/side-rail.tsx';
-import { TopBar } from './components/shell/top-bar.tsx';
-import { CommandPalette } from './components/shell/command-palette.tsx';
-import { Toaster, toast } from './components/shell/toaster.tsx';
-import { Button } from './components/ui/button.tsx';
-import { Field } from './components/ui/input.tsx';
-import { StatusPill } from './components/ui/status-pill.tsx';
-import { TooltipProvider } from './components/ui/tooltip.tsx';
-import { InboxDigest } from './decision-inbox.tsx';
-import { WorkersView } from './views/workers-view.tsx';import { PluginsView } from './views/plugins-view.tsx';
-import { DevTracksView } from './views/dev-tracks-view.tsx';
-import { InboxView } from './views/inbox-view.tsx';
-import { RsiView } from './views/rsi-view.tsx';
-import { TopologyView } from './views/topology-view.tsx';
-import { FactoryView } from './views/factory-view.tsx';
-import { PersonaProvider, usePersonaSources } from './components/persona/persona-provider.tsx';
-import { PersonaDrawer } from './components/persona/persona-drawer.tsx';
-import { DistrictPreviewPanel, OfficePreviewPanel, PersonaPreviewEntry } from './components/persona/team-preview.tsx';
-import { PlatformTelemetry } from './components/persona/platform-telemetry.tsx';
+/**
+ * 样式表必须**排在所有组件导入之前**，且 `app.css` 必须排第一。
+ *
+ * 全站的组件样式现在都写在 Tailwind 的 `@layer components` 层里
+ * （`styles/app.css`、`styles/persona.css`、`styles/topology.css`、
+ * `styles/factory.css`）。层序由「哪份样式表先求值」决定：只有 `app.css`
+ * 里的 `@import "tailwindcss"` 会声明 `theme → base → components →
+ * utilities`。若其它样式表先求值（`views/topology-view.tsx` 与
+ * `views/factory-view.tsx` 都会静态导入各自的 CSS，而它们在本文件里是普通
+ * 组件导入），`components` 层会抢在 `base` 之前注册，base 的重置规则反压到
+ * 组件之上——实测后果是侧栏内边距与描边当场丢失。
+ *
+ * 顺序固定为：`app.css` → `persona.css` → `improvements.css` → `sonner`。
+ * 前两者同在 components 层、按此顺序叠加；sonner 是未分层的第三方表
+ * （未分层永远胜过分层，位置不影响结果）。
+ */
 import './styles/app.css';
+import './styles/persona.css';
 import './improvements.css';
 // sonner 自带样式表在构建期静态打进主 CSS；它的运行时注入会被 CSP 拒绝（见 vite.config.ts）。
 import 'sonner/dist/styles.css';
 
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react';
+import { createRoot } from 'react-dom/client';
+import { QueryClientProvider, useQuery, useQueryClient } from '@tanstack/react-query';
+import {
+  createClient,
+  type CreateTask,
+  type DecisionInboxView,
+  type RoutingDecisionView,
+  type SharedContextView,
+  type TaskDetail,
+  type TaskTreeView as TaskTreeData,
+  type Workbench,
+} from '@aap/sdk';
+import { InboxView } from './views/inbox-view.tsx';
+import { WorkersView } from './views/workers-view.tsx';
+import { PluginsView } from './views/plugins-view.tsx';
+import { DevTracksView } from './views/dev-tracks-view.tsx';
+import { RsiView } from './views/rsi-view.tsx';
+import { TopologyView } from './views/topology-view.tsx';
+import { FactoryView } from './views/factory-view.tsx';
+import { TaskBoard } from './components/workbench/task-board.tsx';
+import { TaskDetailPane, currentProjectIdOf } from './components/workbench/task-detail.tsx';import { SideRail } from './components/shell/side-rail.tsx';
+import { TopBar } from './components/shell/top-bar.tsx';
+import { CommandPalette } from './components/shell/command-palette.tsx';
+import { Toaster, toast } from './components/shell/toaster.tsx';
+import { TooltipProvider } from './components/ui/tooltip.tsx';
+import { InboxDigest, DecisionInbox } from './decision-inbox.tsx';
+import { DEFAULT_VIEW, parseRoute, routeUrl, VIEW_TITLES, type Route } from './lib/routes.ts';
+import { queryClient } from './lib/query.ts';
+import { useAppStore, type ViewId } from './lib/store.ts';
+import { PersonaProvider, usePersonaSources } from './components/persona/persona-provider.tsx';
+import { PersonaDrawer } from './components/persona/persona-drawer.tsx';
+import { PlatformTelemetry } from './components/persona/platform-telemetry.tsx';
+
 const client = createClient();
 
-const stepNames: Record<string, string> = {
-  select: '选段依据',
-  cut: '本地剪辑',
-  verify: '独立技术验收',
-  parse: '解析输入',
-  summarize: '生成汇总',
-  decompose: '拆解编排计划',
-  delegate: '委派子任务',
-  prepare: '准备模型输入',
-  execute: '受控模型执行',
-};
-const stepStates: Record<TaskStep['status'], string> = {
-  queued: '等待',
-  running: '执行中',
-  done: '完成',
-  failed: '失败',
-  superseded: '已改派',
-};
-const eventNames: Record<string, string> = {
-  'task.submitted': '已接单',
-  'step.claimed': '领取步骤',
-  'step.reclaimed': '接手过期租约',
-  'step.completed': '步骤完成',
-  'step.failed': '步骤失败',
-  'step.late_receipt': '旧回执已留档',
-  'task.replanned': '计划更新',
-  'task.bound': '已绑定上游依赖',
-  'task.delegated': '已委派子任务',
-  'task.review': '等待人工验收',
-  'task.decided': '已记录验收决定',
-  'task.invalid_receipt': '验收回执无效',
-};
-
-// 事件时间用本地时区显示；格式只在这里定义一次。
-const time = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false });
-
-function extractProjectId(detail: TaskDetail | null): string | null {
-  if (!detail) return null;
-  const fromInput = detail.task.input.projectId;
-  if (typeof fromInput === 'string' && fromInput.trim()) return fromInput.trim();
-  for (const step of detail.steps) {
-    if (step.version !== detail.task.version) continue;
-    const fromOutput = step.output?.projectId;
-    if (typeof fromOutput === 'string' && fromOutput.trim()) return fromOutput.trim();
-  }
-  return null;
-}
-
-function Status({ status }: { status: TaskStatus }) {
-  return <StatusPill status={status} />;
-}
 
 /* ==========================================================================
-   工作台（总览 / 任务列表共用的主视图）
+   工作台协调器（总览 / 任务列表共用的主视图）
    ========================================================================== */
+
+/** 看板与收件箱的同步间隔：900ms 是人手可感知的决策延迟上限（沿用迁移前基线）。 */
+const SYNC_INTERVAL_MS = 900;
 
 interface WorkbenchProps {
   /** 为真时渲染决策收件箱与派单栏（总览）；为假时只保留任务列表与详情（任务视图）。 */
@@ -133,15 +81,30 @@ interface WorkbenchProps {
   dispatchFocusToken: number;
 }
 
+/**
+ * 工作台协调器：只管「取数 + 写操作 + 选中态」，版式全部交给
+ * `components/workbench/task-board.tsx` 与 `task-detail.tsx`。
+ *
+ * **看板与收件箱的轮询交给 TanStack Query**（M7 Wave 1C / F-07）。此前是一组手写的
+ * `setInterval(syncNow, 900)` 加两个 in-flight 布尔锁，同时还要自己处理
+ * 「后台标签页不轮询」和「回到前台补一次」。现在这些语义由查询层的标准选项承担：
+ *
+ * - `refetchInterval: 900` —— 900ms 一轮，与迁移前手写定时器同一数值；
+ * - `refetchIntervalInBackground: false` —— 后台标签页零轮询（查询层的定时器在
+ *   失焦时不触发，而不是「触发后自己判断跳过」）；
+ * - `refetchOnWindowFocus: true` —— 回到前台立即补一次，用户看到的是最新快照；
+ * - 慢响应自动去重 —— 查询层对同一 key 的在途请求自带去重，不必再维护布尔锁。
+ *
+ * 写操作（派单 / 审批 / 验收 / 改计划）完成后用 `invalidateQueries` 触发立即重取，
+ * 决策延迟仍是秒级。
+ */
 function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchFocusToken }: WorkbenchProps) {
   const persona = usePersonaSources();
-  const [board, setBoard] = useState<Workbench | null>(null);
+  const queryClient = useQueryClient();
   // 平台遥测只保留一条读取链路：数据层按 7000ms 读 `/observability`（沿用迁移前的
   // 数值），这里直接消费它的快照。自己再轮询一遍会让同一份状态出现两个请求源，
   // 也会出现「面板显示 7 个任务、抽屉显示 6 个」这类自相矛盾。
   const status = persona.observability.data;
-  const [inbox, setInbox] = useState<DecisionInboxView | null>(null);
-  const [inboxError, setInboxError] = useState('');
   const [selected, setSelected] = useState<string | null>(() => parseRoute(location.search).taskId);
   const [detail, setDetail] = useState<TaskDetail | null>(null);
   const [tree, setTree] = useState<TaskTreeData | null>(null);
@@ -153,116 +116,49 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchF
   const [target, setTarget] = useState(30);
   const [revisionTarget, setRevisionTarget] = useState(30);
   const [busy, setBusy] = useState(false);
-  const [connected, setConnected] = useState(false);
   const [notice, setNotice] = useState('');
   const pendingRequest = useRef<{ key: string; payload: string } | null>(null);
   const titleRef = useRef<HTMLInputElement | null>(null);
-  const defaultTitle = board ? `《${board.source.title}》短版试剪` : '';
 
+  /* ------------------------------------------------------------------ */
+  /* 数据层：看板与收件箱都由查询层同步（共享缓存键，写后立即重取）        */
+  /* ------------------------------------------------------------------ */
+
+  const boardQuery = useQuery({
+    queryKey: ['workbench'],
+    queryFn: ({ signal }) => client.getWorkbench(signal),
+    refetchInterval: SYNC_INTERVAL_MS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+    // 900ms 的轮询本身已覆盖新鲜度，`staleTime` 保持 0，避免两次重取被判定为「不新鲜」以外的理由跳过。
+    staleTime: 0,
+  });
+  const inboxQuery = useQuery({
+    queryKey: ['workbench', 'inbox'],
+    queryFn: ({ signal }) => client.getDecisionInbox(signal),
+    refetchInterval: SYNC_INTERVAL_MS,
+    refetchIntervalInBackground: false,
+    refetchOnWindowFocus: true,
+    staleTime: 0,
+  });
+
+  const board = boardQuery.data ?? null;
+  const inbox = inboxQuery.data ?? null;
+  const inboxError = inboxQuery.isError ? '待决收件箱暂时无法读取。' : '';
+  const connected = boardQuery.isSuccess;
+
+  // 同一份快照既留在本视图，也交给壳层（命令面板 + 顶栏），不让壳层再发一次 `/workbench`。
+  useEffect(() => {
+    if (boardQuery.data) onBoard(boardQuery.data);
+  }, [boardQuery.data, onBoard]);
+  // 收件箱同理：壳层只消费这份快照，不另发请求。
+  useEffect(() => {
+    if (inboxQuery.data) onInbox(inboxQuery.data);
+  }, [inboxQuery.data, onInbox]);
   // 连接状态要能被壳层读到（顶栏指示）。用自定义事件而不是再起一轮请求。
   useEffect(() => {
     window.dispatchEvent(new CustomEvent('aap:connection', { detail: connected }));
   }, [connected]);
-
-  const refreshBoard = useCallback(
-    async (signal?: AbortSignal) => {
-      try {
-        const next = await client.getWorkbench(signal);
-        setBoard(next);
-        // 同一份快照既留在本视图，也交给壳层（命令面板 + 顶栏），
-        // 不让壳层再发一次 `/workbench`。
-        onBoard(next);
-        setConnected(true);
-      } catch {
-        if (!signal?.aborted) setConnected(false);
-      }
-    },
-    [onBoard],
-  );
-
-  const refreshInbox = useCallback(
-    async (signal?: AbortSignal) => {
-      try {
-        const next = await client.getDecisionInbox(signal);
-        setInbox(next);
-        setInboxError('');
-        onInbox(next);
-      } catch {
-        if (!signal?.aborted) setInboxError('待决收件箱暂时无法读取。');
-      }
-    },
-    [onInbox],
-  );
-
-  const refreshStatus = useCallback(async () => {
-    // 平台遥测由数据层统一按 7000ms 读取（沿用迁移前的数值）。这里只保留一个显式的
-    // 补拉入口：派单与验收完成后立即刷新队列读数，而不是再起一个独立轮询——
-    // 两个请求源会让同一份状态出现两种快照。
-    try {
-      await persona.reload(['observability']);
-    } catch {
-      // 遥测是旁路信息，失败不阻塞主流程；错误由数据层如实呈现。
-    }
-  }, [persona]);
-
-  // 派单 / 审批 / 验收之后补拉一次队列读数（不建定时器）。
-  const syncTelemetry = useCallback(() => {
-    void refreshStatus();
-  }, [refreshStatus]);
-
-  useEffect(() => {
-    const controller = new AbortController();
-    // UIG RSI Iter 1：本机工作台把看板与收件箱的同步压到 900ms，让审批与终验的发现延迟
-    // 落在人手可感知的区间内（旧版 3500ms 明显滞后）。900ms 轮询只有配上下面三条约束才成立：
-    // 后台标签页零轮询、慢响应不叠加、回到前台立即补一次。
-    const SYNC_INTERVAL_MS = 900;
-    let boardInFlight = false;
-    let inboxInFlight = false;
-
-    // in-flight 去重：慢响应（或事件回调并发触发）在上一轮未返回时直接跳过，
-    // 避免请求叠加把队列打满、把界面推成乱序旧快照。
-    const syncBoard = async () => {
-      if (boardInFlight) return;
-      boardInFlight = true;
-      try {
-        await refreshBoard(controller.signal);
-      } finally {
-        boardInFlight = false;
-      }
-    };
-    const syncInbox = async () => {
-      if (inboxInFlight) return;
-      inboxInFlight = true;
-      try {
-        await refreshInbox(controller.signal);
-      } finally {
-        inboxInFlight = false;
-      }
-    };
-    const syncNow = () => {
-      if (document.hidden) return;
-      void syncBoard();
-      void syncInbox();
-    };
-
-    // 定时器照常走，但后台标签页直接跳过，避免不可见的页面继续烧本机服务。
-    const timer = setInterval(syncNow, SYNC_INTERVAL_MS);
-    // 回到前台立即同步一次，用户切回来时看到的是最新状态而不是上一轮快照。
-    const onVisible = () => {
-      if (!document.hidden) syncNow();
-    };
-    window.addEventListener('focus', onVisible);
-    document.addEventListener('visibilitychange', onVisible);
-
-    void syncBoard();
-    void syncInbox();
-    return () => {
-      window.removeEventListener('focus', onVisible);
-      document.removeEventListener('visibilitychange', onVisible);
-      clearInterval(timer);
-      controller.abort();
-    };
-  }, [refreshBoard, refreshInbox]);
 
   useEffect(() => {
     if (!selected && board?.tasks[0]) setSelected(board.tasks[0].id);
@@ -330,13 +226,15 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchF
         if (next.cursor < cursor) return;
         cursor = next.cursor;
         setDetail(next);
-        setBoard(previous =>
-          previous && {
-            ...previous,
-            tasks: previous.tasks.map(task => (task.id === next.task.id ? next.task : task)),
-          },
+        // 详情经 SSE 先到一步时，把同一个任务写回看板的查询缓存，让左侧列表的状态胶囊
+        // 与详情同步刷新，而不是等下一轮 900ms 轮询。写的是缓存而不是副本：
+        // 下一次轮询返回服务端快照时会照常覆盖，不会留下两份逐渐分叉的状态。
+        queryClient.setQueryData<Workbench>(['workbench'], previous =>
+          previous
+            ? { ...previous, tasks: previous.tasks.map(task => (task.id === next.task.id ? next.task : task)) }
+            : previous,
         );
-        const projectId = extractProjectId(next);
+        const projectId = currentProjectIdOf(next);
         if (projectId) {
           void client
             .listTaskContexts(selected, projectId, controller.signal)
@@ -376,49 +274,49 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchF
       controller.abort();
       stream?.close();
     };
-  }, [selected]);
+  }, [selected, queryClient]);
 
   useEffect(() => {
     if (detail) setRevisionTarget(Number(detail.task.input.targetSeconds));
   }, [detail?.task.id, detail?.task.version]);
 
-  async function mutation(run: () => Promise<unknown>) {
-    setBusy(true);
-    setNotice('');
-    try {
-      await run();
-      await Promise.all([refreshBoard(), refreshInbox()]);
-      syncTelemetry();
-    } catch (error) {
-      setNotice(error instanceof Error ? error.message : '操作失败。');
-    } finally {
-      setBusy(false);
-    }
-  }
+  /**
+   * 写操作统一出口：置 busy、清提示、跑动作、刷新看板/收件箱/遥测。
+   *
+   * 刷新走 `invalidateQueries`：派单与验收之后立即重取，决策延迟仍是秒级，
+   * 而不用等下一轮 900ms 定时器。
+   */
+  const mutation = useCallback(
+    async (run: () => Promise<unknown>) => {
+      setBusy(true);
+      setNotice('');
+      try {
+        await run();
+        await Promise.all([
+          queryClient.invalidateQueries({ queryKey: ['workbench'], exact: true }),
+          queryClient.invalidateQueries({ queryKey: ['workbench', 'inbox'], exact: true }),
+          persona.reload(['observability']),
+        ]);
+      } catch (error) {
+        setNotice(error instanceof Error ? error.message : '操作失败。');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [queryClient, persona],
+  );
 
-  async function decideApproval(approvalId: string, decision: 'approved' | 'rejected') {
-    await client.decideApproval(approvalId, { decision, decisionBy: 'operator' });
-    await Promise.all([refreshInbox(), refreshBoard()]);
-    syncTelemetry();
-  }
-
-  function submit(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    if (!board) return;
-    dispatch({ workflow: board.workflow, title: (title || defaultTitle).trim(), input: { targetSeconds: target } });
-  }
-
-  function dispatch(body: CreateTask) {
-    const payload = JSON.stringify(body);
-    if (pendingRequest.current?.payload !== payload) pendingRequest.current = { key: crypto.randomUUID(), payload };
-    const key = pendingRequest.current.key;
-    void mutation(async () => {
-      const task = await client.createTask(body, key);
-      pendingRequest.current = null;
-      selectTask(task.id);
-      toast.success('任务已派单', { description: body.title });
-    });
-  }
+  const decideApproval = useCallback(
+    async (approvalId: string, decision: 'approved' | 'rejected') => {
+      await client.decideApproval(approvalId, { decision, decisionBy: 'operator' });
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: ['workbench', 'inbox'], exact: true }),
+        queryClient.invalidateQueries({ queryKey: ['workbench'], exact: true }),
+        persona.reload(['observability']),
+      ]);
+    },
+    [queryClient, persona],
+  );
 
   // 选择任务：写 URL（带 view）并由壳层同步 store 里的 taskId。
   const selectTask = useCallback(
@@ -430,6 +328,28 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchF
     },
     [onSelectTask],
   );
+
+  const dispatch = useCallback(
+    (body: CreateTask) => {
+      const payload = JSON.stringify(body);
+      if (pendingRequest.current?.payload !== payload) pendingRequest.current = { key: crypto.randomUUID(), payload };
+      const key = pendingRequest.current.key;
+      void mutation(async () => {
+        const task = await client.createTask(body, key);
+        pendingRequest.current = null;
+        selectTask(task.id);
+        toast.success('任务已派单', { description: body.title });
+      });
+    },
+    [mutation, selectTask],
+  );
+
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!board) return;
+    const fallback = `《${board.source.title}》短版试剪`;
+    dispatch({ workflow: board.workflow, title: (title || fallback).trim(), input: { targetSeconds: target } });
+  }
 
   function decide(decision: 'accept' | 'reject') {
     if (!detail?.delivery) return;
@@ -443,366 +363,10 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchF
 
   function replan(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (!detail || !isClip) return;
+    if (!detail || detail.task.workflow !== 'mv.excerpt.v1') return;
     const { task } = detail;
     void mutation(() => client.replanTask(task.id, { version: task.version, input: { targetSeconds: revisionTarget } }));
   }
-
-  const isClip = detail?.task.workflow === 'mv.excerpt.v1';
-  const currentProjectId = extractProjectId(detail);
-  const currentSteps = detail?.steps.filter(step => step.version === detail.task.version) ?? [];
-  const receipt = currentSteps.find(step => step.key === 'verify')?.output;
-
-  const detailPane = (
-    <main aria-label="任务详情">
-      {notice && (
-        <p role="alert" className="notice">
-          {notice}
-        </p>
-      )}
-      <Improvements />
-      {detail ? (
-        <>
-          <section className="panel work">
-            <div className="work-heading">
-              <div>
-                <div className="mini-label">
-                  计划 v{detail.task.version}
-                  {isClip ? ` · 目标 ${numeric(detail.task.input.targetSeconds)} 秒` : ''}
-                </div>
-                <h1>{detail.task.title}</h1>
-              </div>
-              <Status status={detail.task.status} />
-            </div>
-
-            {detail.task.goal && (
-              <section aria-label="任务目标">
-                <p>
-                  <strong>{detail.task.goal.objective}</strong>
-                </p>
-                <ul>
-                  {detail.task.goal.acceptance.map((criterion, index) => (
-                    <li key={index}>{criterion}</li>
-                  ))}
-                </ul>
-                {detail.task.goal.constraints && <p className="muted">{detail.task.goal.constraints.join(' · ')}</p>}
-              </section>
-            )}
-
-            {routing && (
-              <p className="mini-label" aria-label="动态路由摘要">
-                路由档位：{routing.profile}（{routing.rule}） · 预估成本 {routing.totalCostMinor} · 步数{' '}
-                {routing.totalSteps} · 摘要 {routing.decisionDigest.slice(0, 12)}
-              </p>
-            )}
-
-            <ol className="steps" aria-label="执行步骤">
-              {currentSteps.map(step => (
-                <li key={step.id} data-state={step.status}>
-                  <span className="step-dot" aria-hidden="true" />
-                  <div>
-                    <strong>{stepNames[step.key] ?? step.key}</strong>
-                    <small>
-                      {stepStates[step.status]}
-                      {step.attempt > 1 ? ` · 第 ${step.attempt} 次接手` : ''}
-                    </small>
-                  </div>
-                  {step.error && <p className="step-error">{step.error}</p>}
-                </li>
-              ))}
-            </ol>
-
-            {detail.delivery && receipt && isClip && (
-              <div className="result">
-                <video
-                  key={detail.delivery.previewUrl}
-                  src={detail.delivery.previewUrl}
-                  controls
-                  playsInline
-                  preload="metadata"
-                  aria-label="短片预览"
-                />
-                <div className="evidence">
-                  <h2>技术验收</h2>
-                  <dl>
-                    <div>
-                      <dt>实际时长</dt>
-                      <dd>{numeric(receipt.seconds)} 秒</dd>
-                    </div>
-                    <div>
-                      <dt>原片区间</dt>
-                      <dd>
-                        {numeric(receipt.start)}–{numeric(receipt.end)} 秒
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>画面</dt>
-                      <dd>
-                        {numeric(receipt.width)} × {numeric(receipt.height)}
-                      </dd>
-                    </div>
-                    <div>
-                      <dt>完整歌词</dt>
-                      <dd>{numeric(receipt.lineCount)} 句</dd>
-                    </div>
-                  </dl>
-                  <p className="muted">{Array.isArray(receipt.checks) && receipt.checks.join(' · ')}</p>
-                  <a href={detail.delivery.previewUrl} download="mv-excerpt.mp4" className="inline-flex items-center gap-1.5">
-                    <Download aria-hidden="true" size={13} />
-                    下载短片
-                  </a>
-                  {detail.task.status === 'review' && (
-                    <>
-                      <p className="mt-2.5">看片后确认是否交付。</p>
-                      <div className="decisions">
-                        <Button variant="primary" disabled={busy} onClick={() => decide('accept')}>
-                          通过并交付
-                        </Button>
-                        <Button disabled={busy} onClick={() => decide('reject')}>
-                          退回
-                        </Button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {detail.delivery && !isClip && (
-              <div className="result">
-                <div className="evidence">
-                  <h2>汇总交付</h2>
-                  <p className="muted">已生成可核对的 JSON 汇总。</p>
-                  <a href={detail.delivery.previewUrl} download="summary.json" className="inline-flex items-center gap-1.5">
-                    <Download aria-hidden="true" size={13} />
-                    下载汇总
-                  </a>
-                  {detail.task.status === 'review' && (
-                    <>
-                      <p className="mt-2.5">核对汇总后确认是否交付。</p>
-                      <div className="decisions">
-                        <Button variant="primary" disabled={busy} onClick={() => decide('accept')}>
-                          通过并交付
-                        </Button>
-                        <Button disabled={busy} onClick={() => decide('reject')}>
-                          退回
-                        </Button>
-                      </div>
-                    </>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {detail.task.status !== 'delivered' && isClip && (
-              <details className="replan">
-                <summary>修改计划</summary>
-                <form onSubmit={replan}>
-                  <Field label="新的目标时长（秒）">
-                    <input
-                      type="number"
-                      min={20}
-                      max={35}
-                      value={Number.isFinite(revisionTarget) ? revisionTarget : ''}
-                      onChange={event => setRevisionTarget(event.target.valueAsNumber)}
-                      required
-                    />
-                  </Field>
-                  <Button disabled={busy} type="submit">
-                    重新派发
-                  </Button>
-                </form>
-              </details>
-            )}
-          </section>
-
-          <TaskTreeView
-            tree={tree}
-            contexts={contexts}
-            onSelectTask={selectTask}
-            selectedTaskId={selected}
-            projectId={currentProjectId}
-            loading={treeLoading}
-            error={treeError}
-          />
-          <TraceDrilldown taskId={selected} />
-          <AutoPolicyPanel />
-          <PlatformRuntimePanel />
-          <DevTracksPanel />
-
-          <section className="panel persona-board-panel" aria-label="拟人团队视图">
-            <OfficePreviewPanel onlyTaskId={selected} title="当前任务的拟人团队" />
-            <DistrictPreviewPanel title="平台基础设施街区" />
-          </section>
-
-          <section className="panel trace">
-            <div className="work-heading">
-              <div>
-                <h2>
-                  <Radio aria-hidden="true" size={14} className="mr-1.5 inline text-cyan-300" />
-                  任务 Trace
-                </h2>
-                <div className="mini-label">{detail.events.length} 条事件 · 按时间倒序</div>
-              </div>
-            </div>
-            <ol>
-              {detail.events
-                .slice()
-                .reverse()
-                .map(event => (
-                  <li key={event.seq}>
-                    <details>
-                      <summary>
-                        <span className="event-time">{time.format(new Date(event.at))}</span>
-                        <strong>{eventNames[event.kind] ?? event.kind}</strong>
-                        {typeof event.data.key === 'string' && <span>{stepNames[event.data.key] ?? event.data.key}</span>}
-                        <span className="event-version">v{event.version}</span>
-                      </summary>
-                      <pre>{JSON.stringify(event.data, null, 2)}</pre>
-                    </details>
-                  </li>
-                ))}
-            </ol>
-          </section>
-        </>
-      ) : (
-        <section className="panel empty">
-          <h1>{selected ? '正在读取任务' : '任务工作台'}</h1>
-          <p>{selected ? '任务事件和交付产物将在这里显示。' : '从已确认的 ACP 成片派发短片任务。'}</p>
-        </section>
-      )}
-    </main>
-  );
-
-  const sidebar = (
-    <aside className="sidebar" aria-label="派单与任务列表">
-      {full && (
-        <section className="panel compose">
-          <div className="work-heading">
-            <h2>新建任务</h2>
-            <span className="phase-chip">
-              <Send aria-hidden="true" size={11} />
-              派单
-            </span>
-          </div>
-          <div className="source">
-            <span className="mini-label">ACP 已确认母片</span>
-            <strong>{board ? `《${board.source.title}》` : '读取中'}</strong>
-            {board && <span className="aspect">{board.source.aspect}</span>}
-          </div>
-          <form onSubmit={submit}>
-            <Field label="任务名称">
-              <input
-                ref={titleRef}
-                value={title}
-                onChange={event => setTitle(event.target.value)}
-                placeholder={defaultTitle}
-                maxLength={100}
-              />
-            </Field>
-            <Field label="目标时长（秒）">
-              <input
-                type="number"
-                min={20}
-                max={35}
-                value={Number.isFinite(target) ? target : ''}
-                onChange={event => setTarget(event.target.valueAsNumber)}
-                required
-              />
-            </Field>
-            <Button className="full" variant="primary" type="submit" disabled={busy || !connected}>
-              派发短片任务
-            </Button>
-          </form>
-          <GoalTaskForm disabled={busy || !connected} dispatch={dispatch} />
-          <PersonaPreviewEntry taskId={selected} />
-        </section>
-      )}
-
-      <section className="panel list">
-        <div className="work-heading">
-          <h2>最近任务</h2>
-          {board && <span className="mini-label">{board.tasks.length} 个</span>}
-        </div>
-        {board?.tasks.length ? (
-          <ul>
-            {board.tasks.map(task => (
-              <li key={task.id}>
-                <button
-                  className={selected === task.id ? 'task-link active' : 'task-link'}
-                  onClick={() => selectTask(task.id)}
-                  aria-current={selected === task.id ? 'true' : undefined}
-                >
-                  <strong>{task.title}</strong>
-                  <Status status={task.status} />
-                </button>
-              </li>
-            ))}
-          </ul>
-        ) : (
-          <p className="muted">派单后在这里查看进度。</p>
-        )}
-      </section>
-
-      {full && (
-        <section className="panel status-panel" aria-label="平台状态">
-          <div className="work-heading">
-            <h2>平台状态</h2>
-            <span className="mini-label">遥测</span>
-          </div>
-          {status ? (
-            <>
-              <dl className="status-list">
-                <div>
-                  <dt>任务</dt>
-                  <dd>{status.tasks.total} 个</dd>
-                </div>
-                <div>
-                  <dt>阶段</dt>
-                  <dd>
-                    {status.roadmap.filter(phase => phase.status === 'passed').length} / {status.roadmap.length} 已通过
-                  </dd>
-                </div>
-                <div>
-                  <dt>工作单</dt>
-                  <dd>{status.workOrders.length} 个</dd>
-                </div>
-                {status.activePhase && (
-                  <div>
-                    <dt>进行中</dt>
-                    <dd>阶段 {status.activePhase.phaseNo}</dd>
-                  </div>
-                )}
-              </dl>
-              {status.latestFailure ? (
-                <p className="muted">
-                  最近失败：{status.latestFailure.kind}
-                  {status.latestFailure.version ? ` · v${status.latestFailure.version}` : ''}
-                </p>
-              ) : (
-                <p className="muted">尚无已知失败。</p>
-              )}
-              <PlatformTelemetry variant="full" className="platform-telemetry slim" />
-              <a href="/rsi.html" className="inline-flex items-center gap-1.5">
-                <ArrowUpRight aria-hidden="true" size={12} />
-                查看自迭代阶段
-              </a>
-            </>
-          ) : (
-            <p className="muted">读取中。</p>
-          )}
-        </section>
-      )}
-
-      <button type="button" className="panel link-card" onClick={() => onNavigate('inbox')}>
-        <span>
-          <strong>决策收件箱</strong>
-          待审批与待终验
-        </span>
-        <InboxIcon aria-hidden="true" size={16} className="text-ink-400" />
-      </button>
-    </aside>
-  );
 
   return (
     <>
@@ -820,8 +384,39 @@ function Workbench({ full, onSelectTask, onNavigate, onInbox, onBoard, dispatchF
         </div>
       )}
       <div className="layout">
-        {sidebar}
-        {detailPane}
+        <TaskBoard
+          full={full}
+          board={board}
+          selectedTaskId={selected}
+          busy={busy}
+          connected={connected}
+          status={status}
+          title={title}
+          target={target}
+          titleRef={titleRef}
+          onTitleChange={setTitle}
+          onTargetChange={setTarget}
+          onSubmit={submit}
+          onDispatch={dispatch}
+          onSelectTask={selectTask}
+          onNavigate={onNavigate}
+        />
+        <TaskDetailPane
+          selectedTaskId={selected}
+          detail={detail}
+          tree={tree}
+          treeLoading={treeLoading}
+          treeError={treeError}
+          contexts={contexts}
+          routing={routing}
+          notice={notice}
+          busy={busy}
+          revisionTarget={revisionTarget}
+          onRevisionTargetChange={setRevisionTarget}
+          onSelectTask={selectTask}
+          onDecide={decide}
+          onReplan={replan}
+        />
       </div>
     </>
   );

@@ -1,9 +1,11 @@
-import { ArrowUpRight, X } from 'lucide-react';
+import { ArrowUpRight, Sparkles, X } from 'lucide-react';
 import type { TopologyNode, TopologyNodeData } from './types.ts';
 import { UNKNOWN_STATE_LABEL, gateLabels, gateStateLabels } from './types.ts';
 import { Button } from '../../ui/button.tsx';
 import { taskStatusLabels } from '../../../labels.ts';
 import { shortHash } from '../../../lib/format.ts';
+import { useAppStore } from '../../../lib/store.ts';
+import type { PersonaTarget } from '../../../lib/projection.ts';
 
 /**
  * 右侧详情条：点击任意节点后展开，显示该节点的**真实 SDK 字段**。
@@ -72,6 +74,40 @@ function jumpTarget(data: TopologyNodeData): { href: string; label: string } | n
       return { href: '/?view=dev-tracks', label: '打开集成合流' };
     case 'dispatch-hub':
       return { href: '/?view=overview', label: '回到工作台' };
+    default:
+      return null;
+  }
+}
+
+/**
+ * 把拓扑节点映射成拟人检查抽屉的实体目标（`PersonaTarget`）。
+ *
+ * 五类平台设施节点各自对应一座真实街区；任务 / Leader / 成员节点对应
+ * 那间办公室。映射表与 `lib/projection.ts` 的 `DistrictId` 一一对应，
+ * 不新增任何服务端概念——抽屉读的仍是同一份只读投影。
+ *
+ * `more`（受控截断标记）不对应任何实体：它描述的是画布渲染上限，不是一条
+ * 可检查的记录，所以返回 `null`，界面上也就不出现这个按钮。
+ */
+export function personaTargetOf(data: TopologyNodeData): PersonaTarget | null {
+  switch (data.kind) {
+    case 'dispatch-hub':
+      return { kind: 'district', id: 'dispatch', districtId: 'dispatch' };
+    case 'pg-queue':
+      return { kind: 'district', id: 'pg', districtId: 'pg' };
+    case 'worker-cluster':
+      return { kind: 'district', id: 'workshop', districtId: 'workshop' };
+    case 'preview-sandbox':
+      return { kind: 'district', id: 'preview', districtId: 'preview' };
+    case 'integration-gate':
+      return { kind: 'district', id: 'gates', districtId: 'gates' };
+    case 'leader':
+    case 'group':
+    case 'member':
+      // 办公室 ID 的构造口径与 `projection.ts` 的 `buildOffice()` 一致：`office:<taskId>`。
+      return { kind: 'office', id: `office:${data.taskId}`, taskId: data.taskId };
+    case 'more':
+      return null;
     default:
       return null;
   }
@@ -285,10 +321,14 @@ function Body({ data }: { data: TopologyNodeData }) {
 }
 
 export function NodeInspector({ node, onClose }: NodeInspectorProps) {
+  // hooks 必须在任何提前返回之前调用：`node === null` 时也要走同一套 hook 顺序，
+  // 否则「关闭详情条 → 再点开」会因为 hook 数量变化直接抛错。
+  const openPersona = useAppStore(state => state.selectEntity);
   if (node === null) return null;
   const data = node.data;
   const { role, title, tone } = headingOf(data);
   const jump = jumpTarget(data);
+  const personaTarget = personaTargetOf(data);
   const stale = 'unknown' in data && data.unknown;
 
   return (
@@ -311,6 +351,19 @@ export function NodeInspector({ node, onClose }: NodeInspectorProps) {
         </p>
       ) : null}
       <Body data={data} />
+      {personaTarget ? (
+        <button
+          type="button"
+          className="topo-inspector-persona"
+          // 只调 store 的 `selectEntity`：右侧毛玻璃抽屉由壳层常驻渲染，
+          // 选中即滑出。这里**不新增任何 `data-testid`**，也不产生新请求——
+          // 抽屉与画布读的是同一份投影，e2e 的选择器与折叠态零请求断言因此不受影响。
+          onClick={() => openPersona(personaTarget)}
+        >
+          <Sparkles aria-hidden="true" size={12} />
+          在拟人抽屉打开档案
+        </button>
+      ) : null}
       {jump ? (
         <a className="topo-inspector-jump" href={jump.href}>
           {jump.label}

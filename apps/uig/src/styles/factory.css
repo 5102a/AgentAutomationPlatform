@@ -1,633 +1,803 @@
-/* ==========================================================================
-   Obsidian Cyber Voxel Office-Factory —— 2.5D 工厂全屏 HUD
-   --------------------------------------------------------------------------
-   这里只写**静态样式**：CSP 是 `default-src 'self'`，运行时注入 `<style>` 会被
-   拒绝并记一条 console.error，而 `tests/browser.e2e.ts` 对 console.error 零容忍。
-   因此 drei 的 `<Html>` 气泡、门牌、街区告示牌的全部样式都落在本文件。
 
-   视觉纪律（设计稿 §2.8）：
-   - 暗部占 ≥ 70%：面板底色都很深，发光只用于状态；
-   - 没有全屏滤镜、没有 glitch、没有彩虹渐变；
-   - 每一处发光都对应一个真实状态，说不出的立刻删。
-   ========================================================================== */
-
-.factory-screen {
-  position: relative;
-  min-height: calc(100vh - 96px);
-  margin: 0 -22px -44px;
-  overflow: hidden;
-  background:
-    radial-gradient(120% 90% at 50% 0%, rgba(28, 48, 78, 0.42), transparent 62%),
-    linear-gradient(180deg, #070b12 0%, #05080f 100%);
-  isolation: isolate;
-}
-
-/* 全屏沉浸：视图不显示常规 `.view-heading` 时由这层吃掉多余留白。 */
-.factory-screen[data-quality='low'],
-.factory-screen[data-quality='high'] {
-  min-height: calc(100vh - 62px);
-}
-
-.factory-stage,
-.factory-fallback {
-  position: absolute;
-  inset: 0;
-}
-
-.factory-canvas {
-  display: block;
-  inline-size: 100%;
-  block-size: 100%;
-  touch-action: none;
-}
-
-/* ---- 加载骨架 ---- */
-.factory-skeleton {
-  position: absolute;
-  inset: 0;
-  background:
-    linear-gradient(180deg, rgba(10, 16, 27, 0.9), rgba(5, 8, 15, 0.96));
-  animation: factory-breathe 2.4s ease-in-out infinite;
-}
-
-.factory-skeleton-line {
-  block-size: 10px;
-  border-radius: 999px;
-  background: rgba(56, 211, 255, 0.14);
-  margin-block-end: 8px;
-}
-
-.factory-skeleton-line.short {
-  inline-size: 60%;
-}
 
 @keyframes factory-breathe {
   0%, 100% { opacity: 0.72; }
   50% { opacity: 1; }
 }
 
-/* ---- 降级提示条 ---- */
-.factory-degrade {
-  position: absolute;
-  inset-block-start: 12px;
-  inset-inline: 50%;
-  transform: translateX(-50%);
-  z-index: 12;
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  max-inline-size: min(760px, 92vw);
-  padding: 8px 14px;
-  border-radius: 999px;
-  background: rgba(14, 21, 37, 0.86);
-  border: 1px solid rgba(255, 196, 92, 0.32);
-  color: var(--ink-200);
-  font-size: 12px;
-  line-height: 1.5;
-  backdrop-filter: blur(18px) saturate(140%);
-  box-shadow: 0 18px 40px -32px rgba(0, 0, 0, 0.9);
-}
+@layer components {
+  /* ==========================================================================
+     Obsidian Cyber Voxel Office-Factory —— 2.5D 工厂全屏 HUD
+     --------------------------------------------------------------------------
+     这里只写**静态样式**：CSP 是 `default-src 'self'`，运行时注入 `<style>` 会被
+     拒绝并记一条 console.error，而 `tests/browser.e2e.ts` 对 console.error 零容忍。
+     因此 drei 的 `<Html>` 气泡、门牌、街区告示牌的全部样式都落在本文件。
+
+     视觉纪律（设计稿 §2.8）：
+     - 暗部占 ≥ 70%：面板底色都很深，发光只用于状态；
+     - 没有全屏滤镜、没有 glitch、没有彩虹渐变；
+     - 每一处发光都对应一个真实状态，说不出的立刻删。
+     ========================================================================== */
 
-/* ---- 悬浮毛玻璃胶囊 ---- */
-.factory-pill {
-  position: absolute;
-  z-index: 10;
-  display: grid;
-  gap: 8px;
-  padding: 12px 14px;
-  border-radius: var(--radius-lg);
-  background: rgba(11, 18, 30, 0.74);
-  border: 1px solid var(--hairline);
-  box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
-  backdrop-filter: blur(22px) saturate(150%);
-  min-inline-size: 0;
-}
-
-.factory-pill-tl {
-  inset-block-start: 16px;
-  inset-inline-start: 16px;
-  max-inline-size: min(420px, 46vw);
-}
-
-.factory-pill-tr {
-  inset-block-start: 16px;
-  inset-inline-end: 16px;
-  max-inline-size: min(460px, 52vw);
-}
-
-.factory-pill-brand {
-  display: inline-flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  font-weight: 660;
-  letter-spacing: 0.04em;
-  color: var(--ink-100);
-}
-
-.factory-pill-metrics {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 4px 16px;
-  margin: 0;
-}
-
-.factory-pill-metrics div {
-  display: grid;
-  gap: 1px;
-}
-
-.factory-pill-metrics dt {
-  font-size: 9.5px;
-  letter-spacing: 0.06em;
-  text-transform: uppercase;
-  color: var(--ink-500);
-}
-
-.factory-pill-metrics dd {
-  margin: 0;
-  font-size: 13px;
-  font-weight: 640;
-  color: var(--ink-100);
-  font-variant-numeric: tabular-nums;
-}
-
-.factory-pill-more {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  font-size: 11px;
-  color: var(--state-attention-fg);
-  text-decoration: none;
-}
-
-.factory-pill-more:hover {
-  text-decoration: underline;
-}
-
-.factory-loading-note {
-  margin: 0;
-  font-size: 11px;
-  color: var(--ink-400);
-}
-
-/* ---- 分段按钮（视角 / 画质） ---- */
-.factory-seg {
-  display: inline-flex;
-  gap: 2px;
-  padding: 2px;
-  border-radius: 999px;
-  background: rgba(7, 11, 18, 0.7);
-  border: 1px solid var(--hairline);
-}
-
-.factory-seg-btn {
-  appearance: none;
-  border: 0;
-  background: transparent;
-  color: var(--ink-400);
-  font: inherit;
-  font-size: 11px;
-  padding: 4px 10px;
-  border-radius: 999px;
-  cursor: pointer;
-  transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
-}
-
-.factory-seg-btn:hover {
-  color: var(--ink-100);
-}
-
-.factory-seg-btn[data-active='true'] {
-  background: rgba(56, 211, 255, 0.16);
-  color: var(--cyan-300);
-  box-shadow: 0 0 0 1px rgba(56, 211, 255, 0.35) inset;
-}
-
-.factory-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
-}
-
-.factory-action {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  padding: 5px 10px;
-  border-radius: var(--radius-xs);
-  border: 1px solid var(--hairline);
-  background: rgba(14, 21, 37, 0.7);
-  color: var(--ink-300);
-  font: inherit;
-  font-size: 11.5px;
-  text-decoration: none;
-  cursor: pointer;
-  transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
-}
-
-.factory-action:hover:not(:disabled) {
-  border-color: var(--hairline-strong);
-  color: var(--ink-50);
-  background: rgba(30, 44, 70, 0.72);
-}
-
-.factory-action:disabled {
-  opacity: 0.5;
-  cursor: progress;
-}
-
-.factory-action.is-primary {
-  border-color: rgba(47, 221, 160, 0.4);
-  color: var(--emerald-300);
-  background: rgba(47, 221, 160, 0.1);
-}
-
-/* ---- 左下：全对象快选条（不变量 I2 的 DOM 等价入口） ---- */
-.factory-dock {
-  position: absolute;
-  inset-block-end: 16px;
-  inset-inline-start: 16px;
-  z-index: 10;
-  display: grid;
-  gap: 8px;
-  max-inline-size: min(560px, 62vw);
-  max-block-size: 38vh;
-  overflow: auto;
-  padding: 12px 14px;
-  border-radius: var(--radius-lg);
-  background: rgba(11, 18, 30, 0.74);
-  border: 1px solid var(--hairline);
-  backdrop-filter: blur(22px) saturate(150%);
-  box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95);
-  scrollbar-width: thin;
-}
-
-.factory-dock-group {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 5px;
-}
-
-.factory-dock-label {
-  inline-size: 100%;
-  font-size: 9.5px;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  color: var(--ink-500);
-}
-
-.factory-dock-item {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-  max-inline-size: 100%;
-  padding: 3px 9px;
-  border-radius: 999px;
-  border: 1px solid var(--hairline);
-  background: rgba(7, 11, 18, 0.6);
-  color: var(--ink-300);
-  font: inherit;
-  font-size: 11px;
-  cursor: pointer;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  transition: border-color var(--dur-fast), color var(--dur-fast);
-}
-
-.factory-dock-item i {
-  inline-size: 6px;
-  block-size: 6px;
-  border-radius: 50%;
-  background: var(--ink-500);
-  flex: none;
-}
-
-.factory-dock-item[data-tone='ready'] i { background: var(--emerald-400); box-shadow: 0 0 6px var(--emerald-glow); }
-.factory-dock-item[data-tone='running'] i { background: var(--cyan-400); box-shadow: 0 0 6px var(--cyan-glow); }
-.factory-dock-item[data-tone='attention'] i { background: var(--state-attention-fg); }
-.factory-dock-item[data-tone='danger'] i { background: var(--state-danger-fg); }
-/* 唯一不发光的语义色：灰紫「状态未知」。 */
-.factory-dock-item[data-tone='muted'] i,
-.factory-dock-item[data-state='unknown_503'] i,
-.factory-dock-item[data-state='failed'] i,
-.factory-dock-item[data-state='folded'] i {
-  background: #8c87a8;
-  box-shadow: none;
-}
-
-.factory-dock-item:hover {
-  border-color: var(--hairline-strong);
-  color: var(--ink-50);
-}
-
-.factory-dock-item[data-active='true'] {
-  border-color: rgba(56, 211, 255, 0.5);
-  color: var(--cyan-300);
-}
-
-.factory-dock-empty {
-  font-size: 11px;
-  color: var(--ink-400);
-}
-
-/* ---- 无障碍兜底清单（屏幕阅读器可读；视觉上收进一个不可见容器） ---- */
-.factory-a11y {
-  position: absolute;
-  inset-inline-start: -9999px;
-  inline-size: 1px;
-  block-size: 1px;
-  overflow: hidden;
-}
-
-/* ==========================================================================
-   3D 场景内的 Html 气泡 / 门牌 / 告示牌
-   ========================================================================== */
-
-.factory-tip {
-  display: grid;
-  gap: 1px;
-  padding: 6px 9px;
-  border-radius: 8px;
-  background: rgba(9, 14, 24, 0.92);
-  border: 1px solid rgba(56, 211, 255, 0.32);
-  color: var(--ink-200);
-  font-size: 10.5px;
-  line-height: 1.45;
-  white-space: nowrap;
-  box-shadow: 0 10px 26px -18px rgba(0, 0, 0, 0.9);
-}
-
-.factory-tip strong {
-  color: var(--ink-50);
-  font-size: 11px;
-}
-
-.factory-room-plate {
-  display: grid;
-  gap: 1px;
-  justify-items: center;
-  padding: 4px 10px;
-  border-radius: 6px;
-  background: rgba(9, 14, 24, 0.86);
-  border: 1px solid rgba(56, 211, 255, 0.28);
-  color: var(--ink-100);
-  font-size: 10px;
-  line-height: 1.35;
-  white-space: nowrap;
-  text-align: center;
-}
-
-.factory-room-plate[data-team='true'] {
-  border-color: rgba(255, 196, 92, 0.45);
-}
-
-.factory-room-crown {
-  color: #ffc24b;
-  font-size: 11px;
-  line-height: 1;
-}
-
-.factory-room-title {
-  max-inline-size: 200px;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  font-weight: 640;
-}
-
-.factory-room-meta {
-  color: var(--ink-400);
-  font-size: 9px;
-  font-variant-numeric: tabular-nums;
-}
-
-.factory-room-notes {
-  display: grid;
-  gap: 2px;
-  max-inline-size: 220px;
-  padding: 5px 8px;
-  border-radius: 6px;
-  background: rgba(9, 14, 24, 0.88);
-  border: 1px solid rgba(255, 196, 92, 0.34);
-  color: var(--state-attention-fg);
-  font-size: 9.5px;
-  line-height: 1.4;
-}
-
-/* 街区告示牌 */
-.factory-district-plate {
-  display: grid;
-  gap: 1px;
-  justify-items: center;
-  min-inline-size: 150px;
-  padding: 5px 10px;
-  border-radius: 7px;
-  background: rgba(9, 14, 24, 0.9);
-  border: 1px solid rgba(56, 211, 255, 0.3);
-  color: var(--ink-200);
-  font-size: 10px;
-  line-height: 1.4;
-  white-space: nowrap;
-  text-align: center;
-}
-
-.factory-district-plate[data-dark='true'] {
-  border-color: rgba(140, 135, 168, 0.4);
-  color: #b9b4cc;
-}
-
-.factory-district-plate[data-dark='true'] em {
-  font-style: normal;
-  color: #8c87a8;
-  font-size: 9px;
-}
-
-.factory-district-lamp {
-  inline-size: 7px;
-  block-size: 7px;
-  border-radius: 50%;
-  margin-block-end: 2px;
-}
-
-.factory-district-plate strong {
-  color: var(--ink-50);
-  font-size: 11px;
-}
-
-/* 分诊翻牌 */
-.factory-flip {
-  display: grid;
-  gap: 0;
-  padding: 3px 7px;
-  border-radius: 5px;
-  background: rgba(7, 11, 18, 0.9);
-  border: 1px solid var(--hairline);
-  text-align: center;
-  color: var(--ink-400);
-  font-size: 9px;
-  line-height: 1.25;
-}
-
-.factory-flip[data-lit='true'] {
-  border-color: rgba(56, 211, 255, 0.4);
-  color: var(--ink-100);
-}
-
-.factory-flip strong {
-  font-size: 14px;
-  font-variant-numeric: tabular-nums;
-  color: var(--ink-50);
-}
-
-.factory-flip[data-tone='review'][data-lit='true'] strong { color: var(--state-attention-fg); }
-.factory-flip[data-tone='running'][data-lit='true'] strong { color: var(--state-running-fg); }
-.factory-flip[data-tone='delivered'][data-lit='true'] strong { color: var(--state-ready-fg); }
-.factory-flip[data-tone='failed'][data-lit='true'] strong { color: var(--state-danger-fg); }
-
-/* 四轨牌 */
-.factory-lane {
-  display: grid;
-  gap: 0;
-  padding: 3px 6px;
-  border-radius: 5px;
-  background: rgba(7, 11, 18, 0.9);
-  border: 1px solid var(--hairline);
-  text-align: center;
-  color: var(--ink-400);
-  font-size: 8.5px;
-  line-height: 1.3;
-  white-space: nowrap;
-}
-
-.factory-lane strong {
-  color: var(--ink-100);
-  font-size: 9px;
-}
-
-.factory-lane[data-selected='true'] {
-  border-color: rgba(47, 221, 160, 0.42);
-  color: var(--emerald-300);
-}
-
-.factory-lane[data-dark='true'] {
-  color: #8c87a8;
-}
-
-/* 预览舱门牌 */
-.factory-booth {
-  display: grid;
-  gap: 0;
-  padding: 3px 7px;
-  border-radius: 5px;
-  background: rgba(7, 11, 18, 0.9);
-  border: 1px solid var(--hairline);
-  text-align: center;
-  color: var(--ink-400);
-  font-size: 9px;
-  line-height: 1.3;
-  white-space: nowrap;
-}
-
-.factory-booth strong {
-  color: var(--ink-100);
-  font-size: 9.5px;
-}
-
-.factory-booth[data-live='true'] {
-  border-color: rgba(47, 221, 160, 0.45);
-  color: var(--emerald-300);
-}
-
-.factory-booth[data-live='true'] span:nth-of-type(1) {
-  font-family: var(--font-mono);
-}
-
-.factory-booth[data-dark='true'] {
-  color: #8c87a8;
-}
-
-/* 门禁灯牌 */
-.factory-gate {
-  display: grid;
-  gap: 0;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: rgba(7, 11, 18, 0.9);
-  border: 1px solid var(--hairline);
-  text-align: center;
-  color: var(--ink-400);
-  font-size: 8.5px;
-  line-height: 1.3;
-  white-space: nowrap;
-}
-
-.factory-gate strong {
-  color: var(--ink-100);
-  font-size: 9px;
-}
-
-.factory-gate[data-state='passed'] { border-color: rgba(47, 221, 160, 0.45); color: var(--emerald-300); }
-.factory-gate[data-state='failed'] { border-color: rgba(255, 106, 118, 0.5); color: var(--state-danger-fg); }
-/* 跳过与失败同色（设计稿 §6.2 / e2e 的计算色口径）。 */
-.factory-gate[data-state='skipped'] { border-color: rgba(255, 106, 118, 0.5); color: #ff8f9b; }
-.factory-gate[data-state='missing'] { border-color: rgba(255, 196, 92, 0.4); color: var(--state-attention-fg); }
-.factory-gate[data-dark='true'] { color: #8c87a8; }
-
-/* 发布集装箱（`.factory-dock` 已被左下快选条占用，这里用独立的 `-plate` 类）。 */
-.factory-dock-plate {
-  display: grid;
-  gap: 0;
-  padding: 3px 8px;
-  border-radius: 5px;
-  background: rgba(7, 11, 18, 0.9);
-  border: 1px solid var(--hairline);
-  text-align: center;
-  color: var(--ink-400);
-  font-size: 9px;
-  line-height: 1.3;
-  white-space: nowrap;
-}
-
-.factory-dock-plate strong {
-  color: var(--ink-100);
-  font-size: 9.5px;
-}
-
-.factory-dock-plate[data-available='true'] {
-  border-color: rgba(47, 221, 160, 0.4);
-}
-
-.factory-dock-plate[data-dark='true'] {
-  color: #8c87a8;
-}
-
-/* ---- 小屏适配：HUD 收窄、快选条横向滚动 ---- */
-@media (max-width: 900px) {
   .factory-screen {
-    margin-inline: -14px;
+    position: relative;
+    min-height: calc(100vh - 96px);
+    margin: 0 -22px -44px;
+    overflow: hidden;
+    background:
+      radial-gradient(120% 90% at 50% 0%, rgba(28, 48, 78, 0.42), transparent 62%),
+      linear-gradient(180deg, #070b12 0%, #05080f 100%);
+    isolation: isolate;
   }
 
-  .factory-pill-tl,
-  .factory-pill-tr {
-    max-inline-size: calc(100vw - 32px);
+
+
+  /* 全屏沉浸：视图不显示常规 `.view-heading` 时由这层吃掉多余留白。 */
+  .factory-screen[data-quality='low'],
+  .factory-screen[data-quality='high'] {
+    min-height: calc(100vh - 62px);
   }
 
-  .factory-pill-tr {
-    inset-block-start: auto;
-    inset-block-end: 16px;
-    inset-inline-end: 16px;
+
+
+  .factory-stage,
+  .factory-fallback {
+    position: absolute;
+    inset: 0;
   }
 
-  .factory-dock {
-    max-inline-size: calc(100vw - 32px);
-    max-block-size: 30vh;
-  }
-}
 
-@media (prefers-reduced-motion: reduce) {
+
+  .factory-canvas {
+    display: block;
+    inline-size: 100%;
+    block-size: 100%;
+    touch-action: none;
+  }
+
+
+
+  /* ---- 加载骨架 ---- */
   .factory-skeleton {
-    animation: none;
+    position: absolute;
+    inset: 0;
+    background:
+      linear-gradient(180deg, rgba(10, 16, 27, 0.9), rgba(5, 8, 15, 0.96));
+    animation: factory-breathe 2.4s ease-in-out infinite;
+  }
+
+
+
+  .factory-skeleton-line {
+    block-size: 10px;
+    border-radius: 999px;
+    background: rgba(56, 211, 255, 0.14);
+    margin-block-end: 8px;
+  }
+
+
+
+  .factory-skeleton-line.short {
+    inline-size: 60%;
+  }
+
+
+
+  /* ---- 降级提示条 ---- */
+  .factory-degrade {
+    position: absolute;
+    inset-block-start: 12px;
+    inset-inline: 50%;
+    transform: translateX(-50%);
+    z-index: 12;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    max-inline-size: min(760px, 92vw);
+    padding: 8px 14px;
+    border-radius: 999px;
+    background: rgba(14, 21, 37, 0.86);
+    border: 1px solid rgba(255, 196, 92, 0.32);
+    color: var(--ink-200);
+    font-size: 12px;
+    line-height: 1.5;
+    backdrop-filter: blur(18px) saturate(140%);
+    box-shadow: 0 18px 40px -32px rgba(0, 0, 0, 0.9);
+  }
+
+
+
+  /* ---- 悬浮毛玻璃胶囊 ---- */
+  .factory-pill {
+    position: absolute;
+    z-index: 10;
+    display: grid;
+    gap: 8px;
+    padding: 12px 14px;
+    border-radius: var(--radius-lg);
+    background: rgba(11, 18, 30, 0.74);
+    border: 1px solid var(--hairline);
+    box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+    backdrop-filter: blur(22px) saturate(150%);
+    min-inline-size: 0;
+  }
+
+
+
+  .factory-pill-tl {
+    inset-block-start: 16px;
+    inset-inline-start: 16px;
+    max-inline-size: min(420px, 46vw);
+  }
+
+
+
+  .factory-pill-tr {
+    inset-block-start: 16px;
+    inset-inline-end: 16px;
+    max-inline-size: min(460px, 52vw);
+  }
+
+
+
+  .factory-pill-brand {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 12px;
+    font-weight: 660;
+    letter-spacing: 0.04em;
+    color: var(--ink-100);
+  }
+
+
+
+  .factory-pill-metrics {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    margin: 0;
+  }
+
+
+
+  .factory-pill-metrics div {
+    display: grid;
+    gap: 1px;
+  }
+
+
+
+  .factory-pill-metrics dt {
+    font-size: 9.5px;
+    letter-spacing: 0.06em;
+    text-transform: uppercase;
+    color: var(--ink-500);
+  }
+
+
+
+  .factory-pill-metrics dd {
+    margin: 0;
+    font-size: 13px;
+    font-weight: 640;
+    color: var(--ink-100);
+    font-variant-numeric: tabular-nums;
+  }
+
+
+
+  .factory-pill-more {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-size: 11px;
+    color: var(--state-attention-fg);
+    text-decoration: none;
+  }
+
+
+
+  .factory-pill-more:hover {
+    text-decoration: underline;
+  }
+
+
+
+  .factory-loading-note {
+    margin: 0;
+    font-size: 11px;
+    color: var(--ink-400);
+  }
+
+
+
+  /* ---- 分段按钮（视角 / 画质） ---- */
+  .factory-seg {
+    display: inline-flex;
+    gap: 2px;
+    padding: 2px;
+    border-radius: 999px;
+    background: rgba(7, 11, 18, 0.7);
+    border: 1px solid var(--hairline);
+  }
+
+
+
+  .factory-seg-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--ink-400);
+    font: inherit;
+    font-size: 11px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  }
+
+
+
+  .factory-seg-btn:hover {
+    color: var(--ink-100);
+  }
+
+
+
+  .factory-seg-btn[data-active='true'] {
+    background: rgba(56, 211, 255, 0.16);
+    color: var(--cyan-300);
+    box-shadow: 0 0 0 1px rgba(56, 211, 255, 0.35) inset;
+  }
+
+
+
+  .factory-actions {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+
+
+
+  .factory-action {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 5px 10px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--hairline);
+    background: rgba(14, 21, 37, 0.7);
+    color: var(--ink-300);
+    font: inherit;
+    font-size: 11.5px;
+    text-decoration: none;
+    cursor: pointer;
+    transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
+  }
+
+
+
+  .factory-action:hover:not(:disabled) {
+    border-color: var(--hairline-strong);
+    color: var(--ink-50);
+    background: rgba(30, 44, 70, 0.72);
+  }
+
+
+
+  .factory-action:disabled {
+    opacity: 0.5;
+    cursor: progress;
+  }
+
+
+
+  .factory-action.is-primary {
+    border-color: rgba(47, 221, 160, 0.4);
+    color: var(--emerald-300);
+    background: rgba(47, 221, 160, 0.1);
+  }
+
+
+
+  /* ---- 左下：全对象快选条（不变量 I2 的 DOM 等价入口） ---- */
+  .factory-dock {
+    position: absolute;
+    inset-block-end: 16px;
+    inset-inline-start: 16px;
+    z-index: 10;
+    display: grid;
+    gap: 8px;
+    max-inline-size: min(560px, 62vw);
+    max-block-size: 38vh;
+    overflow: auto;
+    padding: 12px 14px;
+    border-radius: var(--radius-lg);
+    background: rgba(11, 18, 30, 0.74);
+    border: 1px solid var(--hairline);
+    backdrop-filter: blur(22px) saturate(150%);
+    box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95);
+    scrollbar-width: thin;
+  }
+
+
+
+  .factory-dock-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 5px;
+  }
+
+
+
+  .factory-dock-label {
+    inline-size: 100%;
+    font-size: 9.5px;
+    letter-spacing: 0.08em;
+    text-transform: uppercase;
+    color: var(--ink-500);
+  }
+
+
+
+  .factory-dock-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    max-inline-size: 100%;
+    padding: 3px 9px;
+    border-radius: 999px;
+    border: 1px solid var(--hairline);
+    background: rgba(7, 11, 18, 0.6);
+    color: var(--ink-300);
+    font: inherit;
+    font-size: 11px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    transition: border-color var(--dur-fast), color var(--dur-fast);
+  }
+
+
+
+  .factory-dock-item i {
+    inline-size: 6px;
+    block-size: 6px;
+    border-radius: 50%;
+    background: var(--ink-500);
+    flex: none;
+  }
+
+
+
+  .factory-dock-item[data-tone='ready'] i { background: var(--emerald-400); box-shadow: 0 0 6px var(--emerald-glow); }
+
+
+  .factory-dock-item[data-tone='running'] i { background: var(--cyan-400); box-shadow: 0 0 6px var(--cyan-glow); }
+
+
+  .factory-dock-item[data-tone='attention'] i { background: var(--state-attention-fg); }
+
+
+  .factory-dock-item[data-tone='danger'] i { background: var(--state-danger-fg); }
+
+
+  /* 唯一不发光的语义色：灰紫「状态未知」。 */
+  .factory-dock-item[data-tone='muted'] i,
+  .factory-dock-item[data-state='unknown_503'] i,
+  .factory-dock-item[data-state='failed'] i,
+  .factory-dock-item[data-state='folded'] i {
+    background: #8c87a8;
+    box-shadow: none;
+  }
+
+
+
+  .factory-dock-item:hover {
+    border-color: var(--hairline-strong);
+    color: var(--ink-50);
+  }
+
+
+
+  .factory-dock-item[data-active='true'] {
+    border-color: rgba(56, 211, 255, 0.5);
+    color: var(--cyan-300);
+  }
+
+
+
+  .factory-dock-empty {
+    font-size: 11px;
+    color: var(--ink-400);
+  }
+
+
+
+  /* ---- 无障碍兜底清单（屏幕阅读器可读；视觉上收进一个不可见容器） ---- */
+  .factory-a11y {
+    position: absolute;
+    inset-inline-start: -9999px;
+    inline-size: 1px;
+    block-size: 1px;
+    overflow: hidden;
+  }
+
+
+
+  /* ==========================================================================
+     3D 场景内的 Html 气泡 / 门牌 / 告示牌
+     ========================================================================== */
+
+  .factory-tip {
+    display: grid;
+    gap: 1px;
+    padding: 6px 9px;
+    border-radius: 8px;
+    background: rgba(9, 14, 24, 0.92);
+    border: 1px solid rgba(56, 211, 255, 0.32);
+    color: var(--ink-200);
+    font-size: 10.5px;
+    line-height: 1.45;
+    white-space: nowrap;
+    box-shadow: 0 10px 26px -18px rgba(0, 0, 0, 0.9);
+  }
+
+
+
+  .factory-tip strong {
+    color: var(--ink-50);
+    font-size: 11px;
+  }
+
+
+
+  .factory-room-plate {
+    display: grid;
+    gap: 1px;
+    justify-items: center;
+    padding: 4px 10px;
+    border-radius: 6px;
+    background: rgba(9, 14, 24, 0.86);
+    border: 1px solid rgba(56, 211, 255, 0.28);
+    color: var(--ink-100);
+    font-size: 10px;
+    line-height: 1.35;
+    white-space: nowrap;
+    text-align: center;
+  }
+
+
+
+  .factory-room-plate[data-team='true'] {
+    border-color: rgba(255, 196, 92, 0.45);
+  }
+
+
+
+  .factory-room-crown {
+    color: #ffc24b;
+    font-size: 11px;
+    line-height: 1;
+  }
+
+
+
+  .factory-room-title {
+    max-inline-size: 200px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    font-weight: 640;
+  }
+
+
+
+  .factory-room-meta {
+    color: var(--ink-400);
+    font-size: 9px;
+    font-variant-numeric: tabular-nums;
+  }
+
+
+
+  .factory-room-notes {
+    display: grid;
+    gap: 2px;
+    max-inline-size: 220px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(9, 14, 24, 0.88);
+    border: 1px solid rgba(255, 196, 92, 0.34);
+    color: var(--state-attention-fg);
+    font-size: 9.5px;
+    line-height: 1.4;
+  }
+
+
+
+  /* 街区告示牌 */
+  .factory-district-plate {
+    display: grid;
+    gap: 1px;
+    justify-items: center;
+    min-inline-size: 150px;
+    padding: 5px 10px;
+    border-radius: 7px;
+    background: rgba(9, 14, 24, 0.9);
+    border: 1px solid rgba(56, 211, 255, 0.3);
+    color: var(--ink-200);
+    font-size: 10px;
+    line-height: 1.4;
+    white-space: nowrap;
+    text-align: center;
+  }
+
+
+
+  .factory-district-plate[data-dark='true'] {
+    border-color: rgba(140, 135, 168, 0.4);
+    color: #b9b4cc;
+  }
+
+
+
+  .factory-district-plate[data-dark='true'] em {
+    font-style: normal;
+    color: #8c87a8;
+    font-size: 9px;
+  }
+
+
+
+  .factory-district-lamp {
+    inline-size: 7px;
+    block-size: 7px;
+    border-radius: 50%;
+    margin-block-end: 2px;
+  }
+
+
+
+  .factory-district-plate strong {
+    color: var(--ink-50);
+    font-size: 11px;
+  }
+
+
+
+  /* 分诊翻牌 */
+  .factory-flip {
+    display: grid;
+    gap: 0;
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: rgba(7, 11, 18, 0.9);
+    border: 1px solid var(--hairline);
+    text-align: center;
+    color: var(--ink-400);
+    font-size: 9px;
+    line-height: 1.25;
+  }
+
+
+
+  .factory-flip[data-lit='true'] {
+    border-color: rgba(56, 211, 255, 0.4);
+    color: var(--ink-100);
+  }
+
+
+
+  .factory-flip strong {
+    font-size: 14px;
+    font-variant-numeric: tabular-nums;
+    color: var(--ink-50);
+  }
+
+
+
+  .factory-flip[data-tone='review'][data-lit='true'] strong { color: var(--state-attention-fg); }
+
+
+  .factory-flip[data-tone='running'][data-lit='true'] strong { color: var(--state-running-fg); }
+
+
+  .factory-flip[data-tone='delivered'][data-lit='true'] strong { color: var(--state-ready-fg); }
+
+
+  .factory-flip[data-tone='failed'][data-lit='true'] strong { color: var(--state-danger-fg); }
+
+
+
+  /* 四轨牌 */
+  .factory-lane {
+    display: grid;
+    gap: 0;
+    padding: 3px 6px;
+    border-radius: 5px;
+    background: rgba(7, 11, 18, 0.9);
+    border: 1px solid var(--hairline);
+    text-align: center;
+    color: var(--ink-400);
+    font-size: 8.5px;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+
+
+  .factory-lane strong {
+    color: var(--ink-100);
+    font-size: 9px;
+  }
+
+
+
+  .factory-lane[data-selected='true'] {
+    border-color: rgba(47, 221, 160, 0.42);
+    color: var(--emerald-300);
+  }
+
+
+
+  .factory-lane[data-dark='true'] {
+    color: #8c87a8;
+  }
+
+
+
+  /* 预览舱门牌 */
+  .factory-booth {
+    display: grid;
+    gap: 0;
+    padding: 3px 7px;
+    border-radius: 5px;
+    background: rgba(7, 11, 18, 0.9);
+    border: 1px solid var(--hairline);
+    text-align: center;
+    color: var(--ink-400);
+    font-size: 9px;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+
+
+  .factory-booth strong {
+    color: var(--ink-100);
+    font-size: 9.5px;
+  }
+
+
+
+  .factory-booth[data-live='true'] {
+    border-color: rgba(47, 221, 160, 0.45);
+    color: var(--emerald-300);
+  }
+
+
+
+  .factory-booth[data-live='true'] span:nth-of-type(1) {
+    font-family: var(--font-mono);
+  }
+
+
+
+  .factory-booth[data-dark='true'] {
+    color: #8c87a8;
+  }
+
+
+
+  /* 门禁灯牌 */
+  .factory-gate {
+    display: grid;
+    gap: 0;
+    padding: 2px 6px;
+    border-radius: 5px;
+    background: rgba(7, 11, 18, 0.9);
+    border: 1px solid var(--hairline);
+    text-align: center;
+    color: var(--ink-400);
+    font-size: 8.5px;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+
+
+  .factory-gate strong {
+    color: var(--ink-100);
+    font-size: 9px;
+  }
+
+
+
+  .factory-gate[data-state='passed'] { border-color: rgba(47, 221, 160, 0.45); color: var(--emerald-300); }
+
+
+  .factory-gate[data-state='failed'] { border-color: rgba(255, 106, 118, 0.5); color: var(--state-danger-fg); }
+
+
+  /* 跳过与失败同色（设计稿 §6.2 / e2e 的计算色口径）。 */
+  .factory-gate[data-state='skipped'] { border-color: rgba(255, 106, 118, 0.5); color: #ff8f9b; }
+
+
+  .factory-gate[data-state='missing'] { border-color: rgba(255, 196, 92, 0.4); color: var(--state-attention-fg); }
+
+
+  .factory-gate[data-dark='true'] { color: #8c87a8; }
+
+
+
+  /* 发布集装箱（`.factory-dock` 已被左下快选条占用，这里用独立的 `-plate` 类）。 */
+  .factory-dock-plate {
+    display: grid;
+    gap: 0;
+    padding: 3px 8px;
+    border-radius: 5px;
+    background: rgba(7, 11, 18, 0.9);
+    border: 1px solid var(--hairline);
+    text-align: center;
+    color: var(--ink-400);
+    font-size: 9px;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+
+
+  .factory-dock-plate strong {
+    color: var(--ink-100);
+    font-size: 9.5px;
+  }
+
+
+
+  .factory-dock-plate[data-available='true'] {
+    border-color: rgba(47, 221, 160, 0.4);
+  }
+
+
+
+  .factory-dock-plate[data-dark='true'] {
+    color: #8c87a8;
+  }
+
+
+
+  /* ---- 小屏适配：HUD 收窄、快选条横向滚动 ---- */
+  @media (max-width: 900px) {
+    .factory-screen {
+      margin-inline: -14px;
+    }
+
+    .factory-pill-tl,
+    .factory-pill-tr {
+      max-inline-size: calc(100vw - 32px);
+    }
+
+    .factory-pill-tr {
+      inset-block-start: auto;
+      inset-block-end: 16px;
+      inset-inline-end: 16px;
+    }
+
+    .factory-dock {
+      max-inline-size: calc(100vw - 32px);
+      max-block-size: 30vh;
+    }
+  }
+
+
+
+  @media (prefers-reduced-motion: reduce) {
+    .factory-skeleton {
+      animation: none;
+    }
   }
 }
