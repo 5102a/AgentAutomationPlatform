@@ -117,17 +117,35 @@ export function parseArgv(argv: readonly string[]): ParsedArgs {
   return { positionals, flags };
 }
 
-export function flagString(args: ParsedArgs, name: string): string | undefined {
+/**
+ * 读取取值型标志的最后一个值。
+ *
+ * `parseArgv` 对「未知布尔标志省略值」是宽容的（`--limit --json` 会被解析成
+ * `limit: true`）。取值型标志不能静默退化成「未提供」—— 那样命令会用默认值跑，
+ * 而用户以为自己改过了 —— 所以「只给了标志本身」一律判成用法错误。
+ */
+function readValue(
+  args: ParsedArgs,
+  name: string,
+  expectation?: string,
+): { raw: string | undefined; repeated: readonly string[] } {
   const value = args.flags[name];
-  if (value === undefined || typeof value === 'boolean') return undefined;
-  const raw = Array.isArray(value) ? value[value.length - 1] : value;
-  return typeof raw === 'string' ? raw : undefined;
+  if (value === undefined) return { raw: undefined, repeated: [] };
+  if (typeof value === 'boolean') {
+    throw new CliUsageError(
+      `参数 --${name} 缺少取值${expectation === undefined ? '' : `（需要 ${expectation}）`}。`,
+    );
+  }
+  const values = Array.isArray(value) ? [...value] : [value];
+  return { raw: values[values.length - 1], repeated: values };
+}
+
+export function flagString(args: ParsedArgs, name: string, expectation?: string): string | undefined {
+  return readValue(args, name, expectation).raw;
 }
 
 export function flagStrings(args: ParsedArgs, name: string): string[] {
-  const value = args.flags[name];
-  if (value === undefined || typeof value === 'boolean') return [];
-  return Array.isArray(value) ? [...value] : [value as string];
+  return [...readValue(args, name, '至少一个值').repeated];
 }
 
 export function flagBool(args: ParsedArgs, name: string, fallback = false): boolean {
@@ -148,6 +166,108 @@ export function flagInt(args: ParsedArgs, name: string): number | undefined {
     throw new CliUsageError(`参数 --${name} 需要整数，收到：${raw}`);
   }
   return n;
+}
+
+/** 可选整数标志的边界约束；省略某侧即该侧不设限。 */
+export interface IntFlagOptions {
+  /** 未提供时是否按用法错误处理；缺省 false。 */
+  readonly required?: boolean;
+  /** 下界（含）；缺省 0，即「非负整数」。 */
+  readonly min?: number;
+  /** 上界（含）；缺省不设限，留给服务端 schema 作最终裁决，避免与后端常量各存一份。 */
+  readonly max?: number;
+}
+
+/**
+ * 读取非负整数标志（`--name N`）。
+ *
+ * 缺省返回 undefined；给出时必须是安全整数且落在 `[min, max]` 内，否则抛 `CliUsageError`。
+ * 把越界值挡在进程内，可以让脚本拿到稳定的退出码 2，而不是 SDK 透传回来的 4xx。
+ */
+export function flagNonNegativeInt(
+  args: ParsedArgs,
+  name: string,
+  options: IntFlagOptions & { required: true },
+): number;
+export function flagNonNegativeInt(
+  args: ParsedArgs,
+  name: string,
+  options?: IntFlagOptions,
+): number | undefined;
+export function flagNonNegativeInt(
+  args: ParsedArgs,
+  name: string,
+  options: IntFlagOptions = {},
+): number | undefined {
+  const min = options.min ?? 0;
+  const max = options.max;
+  const rangeText = max === undefined ? `≥ ${min}` : `${min}..${max}`;
+  const raw = readValue(args, name, `${rangeText} 的整数`).raw;
+  if (raw === undefined) {
+    if (options.required) {
+      throw new CliUsageError(`缺少必需选项 --${name}（需要 ${rangeText} 的整数）。`);
+    }
+    return undefined;
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    throw new CliUsageError(`参数 --${name} 需要 ${rangeText} 的整数，收到空值。`);
+  }
+  const n = Number(trimmed);
+  if (!Number.isSafeInteger(n) || n < min || (max !== undefined && n > max)) {
+    throw new CliUsageError(`参数 --${name} 需要 ${rangeText} 的整数，收到：${raw}`);
+  }
+  return n;
+}
+
+/** 把白名单渲染成「a、b 或 c」形式，供用法错误提示复用。 */
+function describeChoices(allowed: readonly string[]): string {
+  if (allowed.length <= 1) return allowed.join('');
+  return `${allowed.slice(0, -1).join('、')} 或 ${allowed[allowed.length - 1]}`;
+}
+
+/**
+ * 读取可选枚举标志：未提供返回 undefined，提供了但不在白名单内即用法错误。
+ *
+ * 白名单同时充当运行期校验与类型收窄（返回值可直接赋给 SDK 的联合类型），
+ * 免得每个命令域各自 `as SomeUnion` 再补一段重复的 if 判断。
+ */
+export function flagEnum<T extends string>(
+  args: ParsedArgs,
+  name: string,
+  allowed: readonly T[],
+  hint?: string,
+): T | undefined {
+  const raw = readValue(args, name, `${describeChoices(allowed)} 之一`).raw;
+  if (raw === undefined) return undefined;
+  const value = raw.trim();
+  if (!(allowed as readonly string[]).includes(value)) {
+    throw new CliUsageError(
+      `--${name} 必须是 ${describeChoices(allowed)}${hint ? `（${hint}）` : ''}，收到：${value}。`,
+    );
+  }
+  return value as T;
+}
+
+/** 读取必需枚举标志：缺失与越界都按用法错误处理。 */
+export function requireEnumFlag<T extends string>(
+  args: ParsedArgs,
+  name: string,
+  allowed: readonly T[],
+  hint?: string,
+): T {
+  const value = flagEnum(args, name, allowed, hint);
+  if (value === undefined) {
+    throw new CliUsageError(
+      `缺少必需选项 --${name}，可选值：${describeChoices(allowed)}${hint ? `（${hint}）` : ''}。`,
+    );
+  }
+  return value;
+}
+
+/** 判断标志是否被显式给出（不关心取值），用于「二选一」与可选开关。 */
+export function flagProvided(args: ParsedArgs, name: string): boolean {
+  return args.flags[name] !== undefined;
 }
 
 export function requireArg(value: string | undefined, label: string): string {

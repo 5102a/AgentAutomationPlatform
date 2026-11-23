@@ -3,7 +3,14 @@ import { getEventListeners } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { ApiError, createClient, type TaskEvent } from '@aap/sdk';
-import { parseArgv, readJsonObjectFlag } from '../src/cli/args.ts';
+import {
+  flagEnum,
+  flagNonNegativeInt,
+  flagProvided,
+  parseArgv,
+  readJsonObjectFlag,
+  requireEnumFlag,
+} from '../src/cli/args.ts';
 import { EXIT_API_CLIENT, EXIT_API_SERVER, EXIT_NETWORK, EXIT_OK, EXIT_USAGE } from '../src/cli/format.ts';
 import { resolveApiUrl, runCli } from '../src/cli/index.ts';
 import { createDefaultLauncherRunner } from '../src/cli/launcher.ts';
@@ -62,6 +69,83 @@ test('readJsonObjectFlag：支持内联 JSON 与 stdin 读取，拒绝非对象�
 
   const parsedBad = parseArgv(['--input', '[1,2,3]']);
   await assert.rejects(() => readJsonObjectFlag(parsedBad, 'input', { required: true }), /必须是 JSON 对象/);
+});
+
+test('flagNonNegativeInt：缺省返回 undefined、接受 0 与上界、拒绝负数/小数/越界/空值/非数字', () => {
+  // 1. 未提供 → undefined；required 时才报错
+  const empty = parseArgv([]);
+  assert.equal(flagNonNegativeInt(empty, 'limit'), undefined);
+  assert.throws(() => flagNonNegativeInt(empty, 'limit', { required: true }), /缺少必需选项 --limit/);
+
+  // 2. 合法值：0 是合法非负整数，上界含端点
+  assert.equal(flagNonNegativeInt(parseArgv(['--limit', '0']), 'limit'), 0);
+  assert.equal(flagNonNegativeInt(parseArgv(['--limit=200']), 'limit', { max: 200 }), 200);
+  assert.equal(flagNonNegativeInt(parseArgv(['--n', ' 7 ']), 'n', { min: 1 }), 7);
+
+  // 3. 非法值：负数、小数、越界、空串、非数字、超出安全整数范围
+  assert.throws(() => flagNonNegativeInt(parseArgv(['--limit', '-1']), 'limit'), /需要 ≥ 0 的整数/);
+  assert.throws(() => flagNonNegativeInt(parseArgv(['--limit', '1.5']), 'limit'), /需要 ≥ 0 的整数/);
+  assert.throws(
+    () => flagNonNegativeInt(parseArgv(['--limit', '201']), 'limit', { max: 200 }),
+    /需要 0\.\.200 的整数，收到：201/,
+  );
+  assert.throws(() => flagNonNegativeInt(parseArgv(['--limit=']), 'limit'), /收到空值/);
+  assert.throws(() => flagNonNegativeInt(parseArgv(['--limit', 'abc']), 'limit'), /需要 ≥ 0 的整数/);
+  assert.throws(() => flagNonNegativeInt(parseArgv(['--n', '9007199254740992']), 'n'), /需要 ≥ 0 的整数/);
+
+  // 4. 下界收紧为 1 后，0 也必须拒绝（reap/audit 这类「至少 1」的场景）
+  assert.throws(
+    () => flagNonNegativeInt(parseArgv(['--limit', '0']), 'limit', { min: 1 }),
+    /需要 ≥ 1 的整数，收到：0/,
+  );
+
+  // 5. 取值型标志后面没有给值（`--limit --json`）不得静默退化成「未提供」
+  assert.throws(
+    () => flagNonNegativeInt(parseArgv(['--limit', '--json']), 'limit'),
+    /参数 --limit 缺少取值（需要 ≥ 0 的整数）/,
+  );
+});
+
+test('flagEnum / requireEnumFlag：可选枚举缺省放行、越界即用法错误、缺参不当成空值', () => {
+  const allowed = ['pending', 'all'] as const;
+
+  // 缺省 → undefined（可选） / 抛错（必需），且错误里列出全部候选值
+  assert.equal(flagEnum(parseArgv([]), 'status', allowed), undefined);
+  assert.throws(() => requireEnumFlag(parseArgv([]), 'status', allowed), /缺少必需选项 --status，可选值：pending 或 all/);
+
+  // 合法值原样收窄返回；首尾空白容忍
+  assert.equal(flagEnum(parseArgv(['--status', 'all']), 'status', allowed), 'all');
+  assert.equal(requireEnumFlag(parseArgv(['--status= pending ']), 'status', allowed), 'pending');
+
+  // 越界值：报错并带上收到的值；提示语放在候选值之后
+  assert.throws(
+    () => flagEnum(parseArgv(['--status', 'bogus']), 'status', allowed),
+    /--status 必须是 pending 或 all，收到：bogus/,
+  );
+  assert.throws(
+    () => requireEnumFlag(parseArgv(['--decision', 'maybe']), 'decision', ['approved'] as const, '终态不可回退'),
+    /--decision 必须是 approved（终态不可回退），收到：maybe/,
+  );
+
+  // 单值白名单不会渲染出多余分隔符
+  assert.throws(
+    () => requireEnumFlag(parseArgv([]), 'decision', ['approved'] as const),
+    /可选值：approved。/,
+  );
+
+  // 取值型标志后面紧跟另一个标志（`--status --json`）不得静默退化成「未提供」
+  assert.throws(
+    () => flagEnum(parseArgv(['--status', '--json']), 'status', allowed),
+    /参数 --status 缺少取值（需要 pending 或 all 之一）/,
+  );
+});
+
+test('flagProvided：区分「未给出」与「给出但值为 false」，不解析取值', () => {
+  assert.equal(flagProvided(parseArgv([]), 'enabled'), false);
+  assert.equal(flagProvided(parseArgv(['--enabled']), 'enabled'), true);
+  assert.equal(flagProvided(parseArgv(['--enabled=false']), 'enabled'), true);
+  assert.equal(flagProvided(parseArgv(['--no-require-clean']), 'no-require-clean'), true);
+  assert.equal(flagProvided(parseArgv(['--require-clean']), 'no-require-clean'), false);
 });
 
 test('resolveApiUrl：按 --api > AAP_API_URL > AAP_PORT 优先级解析并拦截 localhost', () => {
@@ -337,6 +421,142 @@ test('runCli：覆盖全部控制面命令域（status/inbox/approval/context/pl
     assert.equal(code, EXIT_OK, `命令 ${argv.join(' ')} 失败：${io.err}`);
     assert.ok(io.out.length > 0);
   }
+});
+
+test('runCli：枚举/非负整数边界在进程内挡成 exit 2，且不发任何 HTTP 请求', async () => {
+  let requests = 0;
+  const countingFetch: typeof fetch = async () => {
+    requests += 1;
+    return Response.json({ message: '不应被调用' }, { status: 500 });
+  };
+
+  // 每条命令都必须因入参非法而失败，且 stderr 是 usage_error（不是 sdk 透传的 4xx）
+  const cases: ReadonlyArray<readonly string[]> = [
+    // approval / context 枚举
+    ['approval', 'list', '--status', 'bogus'],
+    ['approval', 'decide', '11111111-1111-4111-8111-111111111111', '--decision', 'maybe'],
+    ['approval', 'decide', '11111111-1111-4111-8111-111111111111'],
+    ['context', 'list', '11111111-1111-4111-8111-111111111111', '--project', 'p1', '--scope', 'everything'],
+    ['context', 'write', '--scope', 'project', '--scope-id', 'p1', '--project', 'p1', '--key', 'k1',
+      '--payload', '{"a":1}', '--visibility', 'public'],
+    // worker / policy / concurrency 整数与枚举
+    ['worker', 'list', '--stale-ms', '0'],
+    ['worker', 'reap', '--stale-ms', '-5'],
+    ['policy', 'set', 'wf', '--enabled', '--min-passes', '0', '--max-cost', '1', '--by', 'op'],
+    ['policy', 'set', 'wf', '--enabled', '--min-passes', '101', '--max-cost', '1', '--by', 'op'],
+    ['policy', 'set', 'wf', '--enabled', '--max-cost', '1', '--by', 'op'],
+    ['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '-1', '--by', 'op'],
+    ['policy', 'audit', '--limit', '0'],
+    ['policy', 'audit', '--limit', '1001'],
+    ['concurrency', 'set', '--mode', 'custom'],
+    // track / integration / rsi
+    ['track', 'list', '--status', 'done'],
+    ['track', 'list', '--limit', '201'],
+    ['integration', 'list', '--status', 'done'],
+    ['rsi', 'proposals', '--limit', '501'],
+    ['rsi', 'proposals', '--limit', '0'],
+  ];
+
+  for (const argv of cases) {
+    const io = capture();
+    const code = await runCli([...argv, '--json'], { ...io, fetch: countingFetch });
+    assert.equal(code, EXIT_USAGE, `命令 ${argv.join(' ')} 应以 exit 2 拒绝，实际 ${code}：${io.err}`);
+    assert.equal(JSON.parse(io.err).kind, 'usage_error', `命令 ${argv.join(' ')} 的 stderr 必须是 usage_error`);
+  }
+  assert.equal(requests, 0, '入参非法时不得发出任何 HTTP 请求，必须先在进程内 fail-closed');
+});
+
+test('runCli：合法边界值原样送到 @aap/sdk（含端点值），枚举收窄后进入查询串', async () => {
+  const seen: string[] = [];
+  const mockFetch: typeof fetch = async input => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    seen.push(new URL(url).pathname + new URL(url).search);
+    const { pathname } = new URL(url);
+    if (pathname === '/api/v1/dev-tracks') {
+      return Response.json({
+        tracks: [],
+        summary: { total: 0, byStatus: { developing: 0, verifying: 0, verified: 0, rework_required: 0, abandoned: 0, integrated: 0 } },
+        stableReleaseSha: null,
+      });
+    }
+    if (pathname === '/api/v1/integrations') {
+      return Response.json({
+        batches: [],
+        summary: { total: 0, byStatus: { pending: 0, gating: 0, merging: 0, regressing: 0, ready_for_release: 0, released: 0, failed: 0, aborted: 0 } },
+        stableReleaseSha: null,
+      });
+    }
+    if (pathname === '/api/v1/approvals') return Response.json([]);
+    if (pathname === '/api/v1/auto-policies/audit') {
+      return Response.json({ entries: [] });
+    }
+    if (pathname === '/api/v1/rsi/optimizer/proposals') return Response.json({ proposals: [] });
+    return Response.json({ message: `unmocked ${pathname}` }, { status: 404 });
+  };
+
+  for (const argv of [
+    ['track', 'list', '--status', 'rework_required', '--limit', '200'],
+    ['integration', 'list', '--status', 'ready_for_release', '--limit', '1'],
+    ['approval', 'list', '--status', 'all'],
+    ['policy', 'audit', '--limit', '1000'],
+    ['rsi', 'proposals', '--limit', '500'],
+  ]) {
+    const io = capture();
+    const code = await runCli([...argv, '--json'], { ...io, fetch: mockFetch });
+    assert.equal(code, EXIT_OK, `命令 ${argv.join(' ')} 应成功：${io.err}`);
+  }
+
+  // 断言查询串按原样透传到 SDK → HTTP，枚举与端点值都没有被 CLI 二次加工
+  assert.ok(seen.includes('/api/v1/dev-tracks?status=rework_required&limit=200'), seen.join('\n'));
+  assert.ok(seen.includes('/api/v1/integrations?status=ready_for_release&limit=1'), seen.join('\n'));
+  assert.ok(seen.includes('/api/v1/approvals?status=all'), seen.join('\n'));
+  assert.ok(seen.includes('/api/v1/auto-policies/audit?limit=1000'), seen.join('\n'));
+  assert.ok(seen.includes('/api/v1/rsi/optimizer/proposals?limit=500'), seen.join('\n'));
+});
+
+test('runCli：policy set 的成对开关按「是否显式给出」判定，而非按取值', async () => {
+  const bodies: Array<{ path: string; method: string; body: string }> = [];
+  const mockFetch: typeof fetch = async (input, init) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    const { pathname } = new URL(url);
+    bodies.push({ path: pathname, method: init?.method ?? 'GET', body: String(init?.body ?? '') });
+    return Response.json({
+      workflow: 'wf', enabled: true, minConsecutivePasses: 1, maxCostMinor: 0,
+      requireCleanVerification: true, emergencyFreeze: false, updatedBy: 'op',
+      updatedAt: '2026-11-24T00:00:00.000Z',
+    });
+  };
+
+  // 1. 两侧都不给 → 不下发这两个字段（服务端沿用既有值）
+  const io1 = capture();
+  assert.equal(
+    await runCli(['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '0', '--by', 'op', '--json'],
+      { ...io1, fetch: mockFetch }),
+    EXIT_OK,
+  );
+  const minimal = JSON.parse(bodies.at(-1)!.body);
+  assert.equal('requireCleanVerification' in minimal, false);
+  assert.equal('emergencyFreeze' in minimal, false);
+
+  // 2. --require-clean=false 是「显式给出」，必须下发 false 而不是被当成没给
+  const io2 = capture();
+  assert.equal(
+    await runCli(['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '0', '--by', 'op',
+      '--require-clean=false', '--emergency-freeze=false', '--json'], { ...io2, fetch: mockFetch }),
+    EXIT_OK,
+  );
+  const explicit = JSON.parse(bodies.at(-1)!.body);
+  assert.equal(explicit.requireCleanVerification, false);
+  assert.equal(explicit.emergencyFreeze, false);
+
+  // 3. --no-require-clean 优先于 --require-clean（成对开关的否定侧）
+  const io3 = capture();
+  assert.equal(
+    await runCli(['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '0', '--by', 'op',
+      '--require-clean', '--no-require-clean', '--json'], { ...io3, fetch: mockFetch }),
+    EXIT_OK,
+  );
+  assert.equal(JSON.parse(bodies.at(-1)!.body).requireCleanVerification, false);
 });
 
 test('SDK 浏览器纯净度红线：packages/sdk/src 严禁导入任何 node:* 内置模块', () => {

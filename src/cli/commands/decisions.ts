@@ -2,9 +2,11 @@ import type { ApprovalDecisionRequest, ContextScope, ContextVisibility } from '@
 import {
   CliUsageError,
   flagBool,
+  flagEnum,
   flagString,
   readJsonObjectFlag,
   requireArg,
+  requireEnumFlag,
   requireFlagString,
   type ParsedArgs,
 } from '../args.ts';
@@ -20,6 +22,21 @@ import { emitResult, renderTable, shortId } from '../format.ts';
  * - `aap context get <taskId> <contextId> --project <projectId>`
  * - `aap context write --scope task|project --scope-id <id> --project <projectId> --key <key> (--payload <json> | --payload-file <path>) [--author-task <id>] [--visibility scoped|project_shared]`
  */
+
+/**
+ * 命令层枚举白名单。
+ *
+ * 数组显式标注为 SDK 联合类型：SDK 一侧删值会在编译期报错，而运行期校验与类型收窄
+ * 共用同一份数组，不存在「白名单已改、判断没改」的缝隙。
+ */
+const APPROVAL_STATUSES: readonly ('pending' | 'all')[] = ['pending', 'all'];
+const APPROVAL_DECISIONS: readonly ApprovalDecisionRequest['decision'][] = [
+  'approved',
+  'rejected',
+  'cancelled',
+];
+const CONTEXT_SCOPES: readonly ContextScope[] = ['task', 'project'];
+const CONTEXT_VISIBILITIES: readonly ContextVisibility[] = ['scoped', 'project_shared'];
 
 export async function runInbox(ctx: CliContext): Promise<void> {
   const inbox = await ctx.client.getDecisionInbox();
@@ -49,10 +66,7 @@ export async function runApprovalCommand(
 ): Promise<void> {
   const sub = action ?? 'list';
   if (sub === 'list') {
-    const status = flagString(args, 'status');
-    if (status !== undefined && status !== 'pending' && status !== 'all') {
-      throw new CliUsageError(`--status 必须是 pending 或 all，收到：${status}`);
-    }
+    const status = flagEnum(args, 'status', APPROVAL_STATUSES);
     const taskId = flagString(args, 'task');
     const items = await ctx.client.listApprovals({
       ...(status ? { status } : {}),
@@ -67,14 +81,12 @@ export async function runApprovalCommand(
   }
   if (sub === 'decide') {
     const id = requireArg(rest[0], 'approvalId');
-    const decision = requireFlagString(args, 'decision', 'approved、rejected 或 cancelled');
-    if (decision !== 'approved' && decision !== 'rejected' && decision !== 'cancelled') {
-      throw new CliUsageError(`--decision 必须是 approved、rejected 或 cancelled，收到：${decision}`);
-    }
+    const decision = requireEnumFlag(args, 'decision', APPROVAL_DECISIONS, '终态不可回退');
+    const note = flagString(args, 'note');
     const body: ApprovalDecisionRequest = {
       decision,
       decisionBy: flagString(args, 'by') ?? 'cli-operator',
-      ...(flagString(args, 'note') !== undefined ? { decisionNote: flagString(args, 'note')! } : {}),
+      ...(note !== undefined ? { decisionNote: note } : {}),
     };
     const record = await ctx.client.decideApproval(id, body);
     emitResult(ctx, record, `审批 ${record.id} 已落终态：${record.status}（操作人 ${record.decisionBy ?? '-'}）`);
@@ -93,15 +105,15 @@ export async function runContextCommand(
   if (sub === 'list') {
     const taskId = requireArg(rest[0], 'taskId');
     const projectId = requireFlagString(args, 'project', '项目 ID');
-    const scope = flagString(args, 'scope') as ContextScope | undefined;
-    if (scope !== undefined && scope !== 'task' && scope !== 'project') {
-      throw new CliUsageError(`--scope 必须是 task 或 project，收到：${scope}`);
-    }
+    const scope = flagEnum(args, 'scope', CONTEXT_SCOPES);
+    const scopeId = flagString(args, 'scope-id');
+    const key = flagString(args, 'key');
+    const latestOnly = flagBool(args, 'latest-only', false);
     const records = await ctx.client.listTaskContexts(taskId, projectId, {
       ...(scope ? { scope } : {}),
-      ...(flagString(args, 'scope-id') ? { scopeId: flagString(args, 'scope-id')! } : {}),
-      ...(flagString(args, 'key') ? { key: flagString(args, 'key')! } : {}),
-      ...(flagBool(args, 'latest-only', false) ? { latestOnly: true } : {}),
+      ...(scopeId ? { scopeId } : {}),
+      ...(key ? { key } : {}),
+      ...(latestOnly ? { latestOnly: true } : {}),
     });
     const table = renderTable(
       ['上下文 ID', '作用域', '键', '版本', '可见性', '创建时间'],
@@ -119,25 +131,22 @@ export async function runContextCommand(
     return;
   }
   if (sub === 'write') {
-    const scope = requireFlagString(args, 'scope', 'task 或 project') as ContextScope;
-    if (scope !== 'task' && scope !== 'project') {
-      throw new CliUsageError(`--scope 必须是 task 或 project，收到：${scope}`);
-    }
+    const scope = requireEnumFlag(args, 'scope', CONTEXT_SCOPES);
     const scopeId = requireFlagString(args, 'scope-id', '任务 ID 或项目 ID');
     const projectId = requireFlagString(args, 'project', '项目 ID');
     const key = requireFlagString(args, 'key', '上下文键名');
     const payload = await readJsonObjectFlag(args, 'payload', { required: true, stdin: ctx.stdin });
-    const visibility = flagString(args, 'visibility') as ContextVisibility | undefined;
-    if (visibility !== undefined && visibility !== 'scoped' && visibility !== 'project_shared') {
-      throw new CliUsageError(`--visibility 必须是 scoped 或 project_shared，收到：${visibility}`);
+    if (payload === undefined) {
+      throw new CliUsageError('必须通过 --payload 或 --payload-file 提供 JSON 对象。');
     }
+    const visibility = flagEnum(args, 'visibility', CONTEXT_VISIBILITIES);
     const authorTaskId = flagString(args, 'author-task');
     const record = await ctx.client.writeSharedContext({
       scope,
       scopeId,
       projectId,
       key,
-      payload: payload!,
+      payload,
       ...(authorTaskId ? { authorTaskId } : {}),
       ...(visibility ? { visibility } : {}),
     });

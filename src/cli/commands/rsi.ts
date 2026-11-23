@@ -1,6 +1,6 @@
 import {
   CliUsageError,
-  flagInt,
+  flagNonNegativeInt,
   readJsonObjectFlag,
   requireArg,
   requireFlagString,
@@ -20,6 +20,18 @@ import { emitResult, renderTable, shortId } from '../format.ts';
  * - `aap rsi record-proposal (--proposal <json> | --proposal-file <path>)`
  * - `aap rsi approve-proposal <proposalId> --by <approver>`
  */
+
+/** 服务端 `optimizer/proposals` 的列表上限：1..500，缺省 50。 */
+const PROPOSAL_LIMIT = { min: 1, max: 500 } as const;
+
+/** 提案载荷两处入口共用：必需对象 + 与 `readJsonObjectFlag` 的空值收窄。 */
+async function requireProposalJson(ctx: CliContext, args: ParsedArgs) {
+  const proposal = await readJsonObjectFlag(args, 'proposal', { required: true, stdin: ctx.stdin });
+  if (proposal === undefined) {
+    throw new CliUsageError('必须通过 --proposal 或 --proposal-file 提供提案 JSON 对象。');
+  }
+  return proposal;
+}
 
 export async function runRsiCommand(
   ctx: CliContext,
@@ -88,8 +100,8 @@ export async function runRsiCommand(
   }
 
   if (sub === 'audit-proposal') {
-    const proposal = await readJsonObjectFlag(args, 'proposal', { required: true, stdin: ctx.stdin });
-    const verdict = await ctx.client.auditOptimizerProposal(proposal!);
+    const proposal = await requireProposalJson(ctx, args);
+    const verdict = await ctx.client.auditOptimizerProposal(proposal);
     const lines = [
       `审计结论：approved=${verdict.approved} · requiresHumanApproval=${verdict.requiresHumanApproval} · code=${verdict.reasonCode}`,
       ...verdict.violations.map(v => `- [${v.code}] ${v.field}: ${v.detail}`),
@@ -99,7 +111,7 @@ export async function runRsiCommand(
   }
 
   if (sub === 'proposals') {
-    const limit = flagInt(args, 'limit');
+    const limit = flagNonNegativeInt(args, 'limit', PROPOSAL_LIMIT);
     const view = await ctx.client.listOptimizerProposals(limit);
     const table = renderTable(
       ['提案 ID', '类型', '裁决', '需人批', '已批', '审批人', '时间'],
@@ -118,8 +130,8 @@ export async function runRsiCommand(
   }
 
   if (sub === 'record-proposal') {
-    const proposal = await readJsonObjectFlag(args, 'proposal', { required: true, stdin: ctx.stdin });
-    const stored = await ctx.client.recordOptimizerProposal(proposal!);
+    const proposal = await requireProposalJson(ctx, args);
+    const stored = await ctx.client.recordOptimizerProposal(proposal);
     emitResult(ctx, stored, `提案已落库：${stored.proposalId}（verdict=${stored.verdict}，requiresHumanApproval=${stored.requiresHumanApproval}）`);
     return;
   }

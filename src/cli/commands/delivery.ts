@@ -6,7 +6,8 @@ import type {
 import {
   CliUsageError,
   flagBool,
-  flagInt,
+  flagEnum,
+  flagNonNegativeInt,
   flagString,
   flagStrings,
   readJsonObjectFlag,
@@ -27,6 +28,31 @@ import { emitResult, renderTable, shortId } from '../format.ts';
  * - `aap integration create --batch-key <key> --track <trackKey> [--track <trackKey> ...] [--base-sha <sha40>] [--idempotency-key <key>]`
  */
 
+/**
+ * 状态白名单与 SDK 联合类型（服务端 `DEV_TRACK_STATUSES` / `INTEGRATION_BATCH_STATUSES`）
+ * 同值集合；显式标注让任一侧删值在编译期报错，而不是拖到 400 才发现。
+ */
+const DEV_TRACK_STATUSES: readonly DevTrackStatus[] = [
+  'developing',
+  'verifying',
+  'verified',
+  'rework_required',
+  'abandoned',
+  'integrated',
+];
+const INTEGRATION_BATCH_STATUSES: readonly IntegrationBatchStatus[] = [
+  'pending',
+  'gating',
+  'merging',
+  'regressing',
+  'ready_for_release',
+  'released',
+  'failed',
+  'aborted',
+];
+/** 服务端列表上限是 1..200，缺省 50；先在进程内挡掉 0 与负数。 */
+const LIST_LIMIT = { min: 1, max: 200 } as const;
+
 export async function runTrackCommand(
   ctx: CliContext,
   action: string | undefined,
@@ -35,9 +61,9 @@ export async function runTrackCommand(
 ): Promise<void> {
   const sub = action ?? 'list';
   if (sub === 'list') {
-    const status = flagString(args, 'status') as DevTrackStatus | undefined;
+    const status = flagEnum(args, 'status', DEV_TRACK_STATUSES);
     const baseSha = flagString(args, 'base-sha');
-    const limit = flagInt(args, 'limit');
+    const limit = flagNonNegativeInt(args, 'limit', LIST_LIMIT);
     const view = await ctx.client.listDevTracks({
       ...(status ? { status } : {}),
       ...(baseSha ? { baseSha } : {}),
@@ -60,6 +86,9 @@ export async function runTrackCommand(
   }
   if (sub === 'create') {
     const payload = await readJsonObjectFlag(args, 'input', { required: true, stdin: ctx.stdin });
+    if (payload === undefined) {
+      throw new CliUsageError('必须通过 --input 或 --input-file 提供开发轨道 JSON 对象。');
+    }
     const idempotencyKey = flagString(args, 'idempotency-key');
     const created = await ctx.client.createDevTrack(payload as unknown as CreateDevTrackInput, idempotencyKey);
     emitResult(ctx, created, `已创建开发轨道：${created.id}（${created.trackKey} · ${created.status}）`);
@@ -98,8 +127,8 @@ export async function runIntegrationCommand(
 ): Promise<void> {
   const sub = action ?? 'list';
   if (sub === 'list') {
-    const status = flagString(args, 'status') as IntegrationBatchStatus | undefined;
-    const limit = flagInt(args, 'limit');
+    const status = flagEnum(args, 'status', INTEGRATION_BATCH_STATUSES);
+    const limit = flagNonNegativeInt(args, 'limit', LIST_LIMIT);
     const view = await ctx.client.listIntegrationBatches({
       ...(status ? { status } : {}),
       ...(limit !== undefined ? { limit } : {}),

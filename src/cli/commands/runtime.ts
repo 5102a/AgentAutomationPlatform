@@ -2,7 +2,9 @@ import type { ConcurrencyConfigView, ConcurrencyPointOverrideView, UpsertAutoRel
 import {
   CliUsageError,
   flagBool,
-  flagInt,
+  flagEnum,
+  flagNonNegativeInt,
+  flagProvided,
   flagString,
   readJsonObjectFlag,
   requireArg,
@@ -20,6 +22,13 @@ import { emitResult, renderTable, shortId } from '../format.ts';
  * - `aap concurrency get | set (--config <json> | --config-file <path> | --mode low|medium|high) | resolve <pointId> [--override <json>]`
  */
 
+/** 档位简写白名单（`custom` 只能经 `--config` 传入，不提供简写）。 */
+const CONCURRENCY_SHORTCUT_MODES: readonly ConcurrencyConfigView['mode'][] = ['low', 'medium', 'high'];
+/** 服务端 `auto-policies` 的请求体约束：连过门槛 1..100、成本上限非负。 */
+const MIN_PASSES_RANGE = { min: 1, max: 100 } as const;
+/** 与服务端 `AUTO_POLICY_AUDIT_MAX_LIMIT` 同界，避免把明显越界的值送出去换 4xx。 */
+const AUDIT_LIMIT = { min: 1, max: 1000 } as const;
+
 export async function runWorkerCommand(
   ctx: CliContext,
   action: string | undefined,
@@ -28,7 +37,7 @@ export async function runWorkerCommand(
 ): Promise<void> {
   const sub = action ?? 'list';
   if (sub === 'list') {
-    const staleAfterMs = flagInt(args, 'stale-ms');
+    const staleAfterMs = flagNonNegativeInt(args, 'stale-ms', { min: 1 });
     const view = await ctx.client.listWorkers(staleAfterMs);
     const header = `Worker 汇总：总 ${view.summary.total}（在线 ${view.summary.alive} · 活跃 ${view.summary.active} · 排水 ${view.summary.draining} · 已停 ${view.summary.stopped}）\n`;
     const table = renderTable(
@@ -52,7 +61,7 @@ export async function runWorkerCommand(
     return;
   }
   if (sub === 'reap') {
-    const staleAfterMs = flagInt(args, 'stale-ms');
+    const staleAfterMs = flagNonNegativeInt(args, 'stale-ms', { min: 1 });
     const res = await ctx.client.reapDeadWorkers(staleAfterMs);
     emitResult(
       ctx,
@@ -122,22 +131,22 @@ export async function runPolicyCommand(
   }
   if (sub === 'set') {
     const workflow = requireArg(rest[0], 'workflow');
-    const hasEnabled = args.flags.enabled !== undefined;
-    const hasDisabled = args.flags.disabled !== undefined;
+    const hasEnabled = flagProvided(args, 'enabled');
+    const hasDisabled = flagProvided(args, 'disabled');
     if (hasEnabled && hasDisabled) throw new CliUsageError('--enabled 与 --disabled 不能同时指定。');
     if (!hasEnabled && !hasDisabled) throw new CliUsageError('必须显式指定 --enabled 或 --disabled。');
     const enabled = hasEnabled ? flagBool(args, 'enabled', true) : false;
-    const minConsecutivePasses = flagInt(args, 'min-passes');
-    if (minConsecutivePasses === undefined) throw new CliUsageError('缺少必需选项 --min-passes <1..100>。');
-    const maxCostMinor = flagInt(args, 'max-cost');
-    if (maxCostMinor === undefined) throw new CliUsageError('缺少必需选项 --max-cost <非负整数>。');
+    const minConsecutivePasses = flagNonNegativeInt(args, 'min-passes', { required: true, ...MIN_PASSES_RANGE });
+    const maxCostMinor = flagNonNegativeInt(args, 'max-cost', { required: true });
     const updatedBy = requireFlagString(args, 'by', '操作人标识');
-    const requireClean = args.flags['no-require-clean'] !== undefined
+    // `--no-require-clean` / `--require-clean` 是成对开关：显式给出任一侧才下发该字段，
+    // 都不给就交给服务端沿用既有值，而不是悄悄写回默认值。
+    const requireClean = flagProvided(args, 'no-require-clean')
       ? false
-      : args.flags['require-clean'] !== undefined
+      : flagProvided(args, 'require-clean')
         ? flagBool(args, 'require-clean', true)
         : undefined;
-    const emergencyFreeze = args.flags['emergency-freeze'] !== undefined
+    const emergencyFreeze = flagProvided(args, 'emergency-freeze')
       ? flagBool(args, 'emergency-freeze', true)
       : undefined;
     const body: UpsertAutoReleasePolicy = {
@@ -167,7 +176,7 @@ export async function runPolicyCommand(
   }
   if (sub === 'audit') {
     const taskId = flagString(args, 'task');
-    const limit = flagInt(args, 'limit');
+    const limit = flagNonNegativeInt(args, 'limit', AUDIT_LIMIT);
     const res = await ctx.client.listAutoPolicyAudit({
       ...(taskId ? { taskId } : {}),
       ...(limit !== undefined ? { limit } : {}),
@@ -211,15 +220,15 @@ export async function runConcurrencyCommand(
     return;
   }
   if (sub === 'set') {
-    const mode = flagString(args, 'mode');
+    const mode = flagEnum(args, 'mode', CONCURRENCY_SHORTCUT_MODES, '自定义请用 --config 或 --config-file');
     let config: ConcurrencyConfigView;
     if (mode !== undefined) {
-      if (mode !== 'low' && mode !== 'medium' && mode !== 'high') {
-        throw new CliUsageError('--mode 简写仅支持 low、medium、high；自定义请用 --config 或 --config-file。');
-      }
       config = { mode };
     } else {
       const raw = await readJsonObjectFlag(args, 'config', { required: true, stdin: ctx.stdin });
+      if (raw === undefined) {
+        throw new CliUsageError('必须通过 --config、--config-file 或 --mode 提供并发档位配置。');
+      }
       config = raw as unknown as ConcurrencyConfigView;
     }
     const saved = await ctx.client.updateConcurrencyProfile(config);
