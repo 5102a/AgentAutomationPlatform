@@ -56,7 +56,7 @@ export function DialogSurface({
 }
 
 export function DialogTitle({ className, ...props }: ComponentProps<typeof DialogPrimitive.Title>) {
-  return <DialogPrimitive.Title className={cn('text-[var(--fs-base)] font-semibold text-ink-100', className)} {...props} />;
+  return <DialogPrimitive.Title className={cn('text-[length:var(--fs-base)] font-semibold text-ink-100', className)} {...props} />;
 }
 
 export function DialogDescription({ className, ...props }: ComponentProps<typeof DialogPrimitive.Description>) {

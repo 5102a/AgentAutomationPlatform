@@ -23,8 +23,8 @@ export function Toaster() {
           // `@theme` 映射出来的表面令牌，不写裸 rgba。
           toast:
             'rounded-md border border-[var(--hairline-strong)] bg-obsidian-900/95 text-ink-100 shadow-[var(--shadow-popover)]',
-          title: 'text-[var(--fs-base)] font-semibold text-ink-50',
-          description: 'text-[var(--fs-sm)] text-ink-300',
+          title: 'text-[length:var(--fs-base)] font-semibold text-ink-50',
+          description: 'text-[length:var(--fs-sm)] text-ink-300',
           actionButton: 'rounded-xs bg-cyan-400/16 text-cyan-300 border border-cyan-400/30',
           cancelButton: 'rounded-xs bg-obsidian-700/90 text-ink-300',
           closeButton: 'bg-obsidian-800 border border-hairline-strong text-ink-300',

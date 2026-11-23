@@ -372,17 +372,16 @@ export const TaskDesk = memo(function TaskDesk({
       </group>
 
       {/* ---- 悬停光条：ref 直接改 visible，零 setState（只有桌面前后两条） ----
-          光条中心从 0.012 提到 0.015，整体浮在地毯面（y=0.012）之上、并与地毯内镶
-          边框（0.016 处 0.006 厚条）错开：等距相机俯视时不会被地毯平面压掉半格，
-          也不会与边框条在同高度抢同一层透明排序。 ---- */}
-      <group ref={hoverRef} visible={false} position={[0, 0.015, 0]}>
+          光条厚 0.012，中心置于 y=0.021（占据 0.015–0.027），整体高于地毯面（0.012）
+          并与地毯内镶边框（0.013–0.019）分离，避免等距俯视下半截沉入地毯或争抢排序。 ---- */}
+      <group ref={hoverRef} visible={false} position={[0, 0.021, 0]}>
         <mesh geometry={boxGeo(DESK_WIDTH, 0.012, 0.026)} material={HOVER_MAT} position={[0, 0, DESK_DEPTH / 2 + 0.02]} />
         <mesh geometry={boxGeo(DESK_WIDTH, 0.012, 0.026)} material={HOVER_MAT} position={[0, 0, -DESK_DEPTH / 2 - 0.02]} />
       </group>
 
-      {/* ---- 选中态：贴地一圈青蓝描边（静态，不进 useFrame） ---- */}
+      {/* ---- 选中态：贴地一圈青蓝描边（静态，不进 useFrame，整体高于地毯面 y=0.012） ---- */}
       {selected ? (
-        <group position={[0, 0.014, 0]}>
+        <group position={[0, 0.02, 0]}>
           <mesh geometry={boxGeo(DESK_WIDTH + 0.06, 0.012, 0.024)} material={SELECT_MAT} position={[0, 0, DESK_DEPTH / 2 + 0.05]} />
           <mesh geometry={boxGeo(DESK_WIDTH + 0.06, 0.012, 0.024)} material={SELECT_MAT} position={[0, 0, -DESK_DEPTH / 2 - 0.05]} />
           <mesh geometry={boxGeo(0.024, 0.012, DESK_DEPTH + 0.1)} material={SELECT_MAT} position={[-DESK_WIDTH / 2 - 0.03, 0, 0]} />

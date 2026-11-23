@@ -39,5 +39,5 @@ export function Field({ label, className, children, ...props }: FieldProps) {
 
 /** 表单行的提示文字，渲染在 `<label>` 之外，不参与可及名计算。 */
 export function FieldHint({ className, ...props }: ComponentProps<'p'>) {
-  return <p className={cn('text-[var(--fs-xs)] font-normal text-ink-500', className)} {...props} />;
+  return <p className={cn('text-[length:var(--fs-xs)] font-normal text-ink-500', className)} {...props} />;
 }

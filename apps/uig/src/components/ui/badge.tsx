@@ -9,7 +9,7 @@ import { cn } from './cn.ts';
 const badgeVariants = cva(
   cn(
     'inline-flex items-center gap-1.5 whitespace-nowrap rounded-full border px-2.5 py-0.5',
-    'text-[var(--fs-xs)] font-semibold leading-5 tracking-[0.01em]',
+    'text-[length:var(--fs-xs)] font-semibold leading-5 tracking-[0.01em]',
     '[&_svg]:size-3 [&_svg]:shrink-0',
   ),
   {

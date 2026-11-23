@@ -13,7 +13,7 @@ import { cn } from './cn.ts';
  */
 const buttonVariants = cva(
   cn(
-    'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-sm text-[var(--fs-base)] font-semibold',
+    'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-sm text-[length:var(--fs-base)] font-semibold',
     'transition-[background,border-color,color,box-shadow,transform] duration-150 ease-out',
     'disabled:pointer-events-none disabled:opacity-50',
     '[&_svg]:size-4 [&_svg]:shrink-0',
@@ -31,8 +31,8 @@ const buttonVariants = cva(
       },
       size: {
         default: 'h-9 px-3.5 py-2',
-        sm: 'h-7.5 px-2.5 py-1 text-[var(--fs-xs)] rounded-xs',
-        lg: 'h-10 px-5 py-2.5 text-[var(--fs-body)]',
+        sm: 'h-7.5 px-2.5 py-1 text-[length:var(--fs-xs)] rounded-xs',
+        lg: 'h-10 px-5 py-2.5 text-[length:var(--fs-body)]',
         icon: 'size-9 p-0',
       },
       block: {
