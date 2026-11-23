@@ -31,7 +31,8 @@ flowchart LR
 | 组件 | 责任及源代码 |
 | --- | --- |
 | 任务内核 | 步骤计划、租约循环和执行接口，以及全平台共用的零依赖底座工具（键按码点序稳定排序的 `canonicalJson`、敏感环境变量判定与剥离）。[Core](../packages/core/src/index.ts) · [底座工具](../packages/core/src/canonical.ts) |
-| HTTP 和程序接入 | Fastify、工作流发现、请求校验和 SSE。[HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) · [协议类型](../packages/sdk/src/types.ts) |
+| HTTP 和程序接入 | Fastify、工作流发现、请求校验和 SSE；`@aap/sdk` 是唯一程序接入核心。[HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) · [协议类型](../packages/sdk/src/types.ts) |
+| 命令行接入（CLI-First） | 面向终端、脚本与外部 Agent 的统一 `aap` CLI 薄接入层：控制面/业务命令全部只经 `@aap/sdk` 调用（`--json` 与稳定退出码），本机进程与不可变发版经 `scripts/windows.pyw` 隐藏链转发。[CLI 入口](../src/cli/index.ts) · [CLI 手册](cli.md) |
 | 持久状态 | 任务、计划版本、依赖、委派、步骤、游标、账本、评测、外置共享上下文与人工审批。[PgTasks](../src/postgres/tasks.ts) · [迁移](../migrations/) · [上下文与审批迁移](../migrations/010_shared_context_and_approvals.sql) · [账本](../src/postgres/ledger.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
 | 执行与领域能力 | 本地 Worker、可替换执行后端、受控外部副作用受理、业务侧 LLM 试点与树状主 Agent 编排。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) · [真实外部权威适配器](../src/execution/authority-adapters.ts) · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) · [主 Agent 树状编排](../src/orchestration/lead.ts) |
 | 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁。[动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) · [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql) |

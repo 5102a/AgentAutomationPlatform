@@ -102,6 +102,51 @@ export interface ReleaseInfo {
   uig?: UigReleaseInfo | null;
 }
 
+/** 服务端健康探针回执（`GET /api/v1/health`）。 */
+export interface HealthStatus {
+  ok: boolean;
+  release: string | null;
+}
+
+/** 共享上下文查询过滤条件（`GET /api/v1/tasks/:id/contexts`）。 */
+export interface TaskContextQuery {
+  scope?: ContextScope;
+  scopeId?: string;
+  key?: string;
+  latestOnly?: boolean;
+  contextId?: string;
+}
+
+/** 审批列表查询过滤条件（`GET /api/v1/approvals`）。 */
+export interface ApprovalListQuery {
+  status?: 'pending' | 'all';
+  taskId?: string;
+}
+
+/** 任务交付物预览原始载荷（`GET /api/v1/tasks/:id/preview/:version`）。 */
+export interface TaskPreviewPayload {
+  contentType: string;
+  bytes: Uint8Array;
+}
+
+/** 任务 SSE 事件流订阅参数（`GET /api/v1/tasks/:id/events`）。 */
+export interface WatchTaskEventsOptions {
+  /** 从该游标之后开始订阅，缺省 0。 */
+  after?: number;
+  /** 是否在服务端 20 秒窗口结束或瞬时 5xx/断网时自动按 Last-Event-ID 续连；缺省 true。 */
+  reconnect?: boolean;
+  /** 自动续连初始等待间隔（毫秒）；缺省 500，失败时指数退避至 maxReconnectDelayMs。 */
+  reconnectDelayMs?: number;
+  /** 指数退避上限（毫秒）；缺省 15000。 */
+  maxReconnectDelayMs?: number;
+  /** 最大续连次数（不含首次连接）；不传则持续续连直至 signal 中止。 */
+  maxReconnects?: number;
+  /** 单条 SSE 数据帧无法解析 JSON 时的可选观测回调（跳过坏帧不中断订阅）。 */
+  onMalformedEvent?: (raw: string, error: unknown) => void;
+  /** 收到终态事件或外部取消信号时停止。 */
+  signal?: AbortSignal;
+}
+
 export type PhaseStatus = 'pending' | 'running' | 'failed' | 'passed';
 export type RoadmapAttemptStatus = 'running' | 'failed' | 'passed';
 

@@ -30,6 +30,7 @@
 | --- | --- | --- |
 | 任务内核 | 步骤计划、Worker 循环与执行接口，以及全平台共用的零依赖底座工具（`canonicalJson`、敏感环境变量判定与剥离） | [Core](../packages/core/src/index.ts) · [底座工具](../packages/core/src/canonical.ts) |
 | 程序接入 | 工作流发现、派单、快照、事件、任务树、上下文、审批与收件箱 | [SDK](../packages/sdk/src/index.ts) |
+| 命令行接入（CLI-First） | 统一 `aap` 命令行薄接入层（业务与控制面只经 `@aap/sdk`，本机运维走 `scripts/windows.pyw` 隐藏链），零新增第三方依赖 | [CLI 入口](../src/cli/index.ts) · [CLI 手册](cli.md) · [CLI 单测](../tests/cli.test.ts) |
 | HTTP 边界 | 路由、请求校验、SSE 与静态装配 | [HTTP](../src/server/http.ts) |
 | 持久状态 | 任务、版本、依赖、租约、游标、账本、外置共享上下文与人工审批 | [PgTasks](../src/postgres/tasks.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
 | 执行隔离 | Herdr 外部协议与受控外部副作用受理适配层 | [Herdr](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) |

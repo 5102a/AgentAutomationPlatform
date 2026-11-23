@@ -1,18 +1,18 @@
 import type {
-  ApprovalDecisionRequest, ApprovalView, AutoPolicyAuditQuery, AutoReleaseAuditList,
+  ApprovalDecisionRequest, ApprovalListQuery, ApprovalView, AutoPolicyAuditQuery, AutoReleaseAuditList,
   AutoReleaseEvaluationView, AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView,
   ConcurrencyConfigView, ConcurrencyPointOverrideView, ConcurrencyProfileSnapshotView,
   CreateDevTrackInput, CreateIntegrationInput, CreateTask, DecisionInboxView, DevTrackListQuery,
   DevTrackListView, DevTrackPreviewStopView, DevTrackPreviewView, DevTrackView,
-  DomainPluginCatalogView, Improvement, IntegrationBatchListQuery, IntegrationBatchListView,
+  DomainPluginCatalogView, HealthStatus, Improvement, IntegrationBatchListQuery, IntegrationBatchListView,
   JsonObject, Observability,
   OptimizerProposalAuditView, OptimizerProposalListView, OptimizerProposalStoredView,
   OptimizerTracksView, ReapWorkersResult,
   ReleaseInfo, ReplanTask, ResolvedPointPolicyView, RerunOutcomeView, RerunPlanView, RoadmapSnapshot,
   RoutingDecisionView,
   SharedContextView, StartDevTrackPreviewOptions, StopDevTrackPreviewOptions,
-  TaskDecision, TaskDetail, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
-  TraceTreeSnapshotView, TriggerIntegrationResponseView, UpsertAutoReleasePolicy, Workbench,
+  TaskContextQuery, TaskDecision, TaskDetail, TaskEvent, TaskPreviewPayload, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
+  TraceTreeSnapshotView, TriggerIntegrationResponseView, UpsertAutoReleasePolicy, WatchTaskEventsOptions, Workbench,
   WorkerHeartbeatView, WorkerListView,
   WorkflowInfo, WriteSharedContextRequest,
 } from './types.ts';
@@ -120,6 +120,10 @@ export function createClient(options: CreateClientOptions = {}) {
     listWorkflows: (signal?: AbortSignal) => request<WorkflowInfo[]>('/workflows', { signal }),
     listTasks: (signal?: AbortSignal) => request<TaskSummary[]>('/tasks', { signal }),
     getWorkbench: (signal?: AbortSignal) => request<Workbench>('/workbench', { signal }),
+    /** 服务端健康检查（迁移完整性与活动发行探针）。 */
+    getHealth: (signal?: AbortSignal) => request<HealthStatus>('/health', { signal }),
+    /** 只读 RSI 运行状态投影。 */
+    getRsi: (signal?: AbortSignal) => request<JsonObject>('/rsi', { signal }),
     // Read-only programmatic views over the existing roadmap and Trace state.
     listImprovements: (signal?: AbortSignal) => request<Improvement[]>('/aap/improvements', { signal }),
     getRoadmap: (signal?: AbortSignal) => request<RoadmapSnapshot>('/aap/roadmap', { signal }),
@@ -128,13 +132,50 @@ export function createClient(options: CreateClientOptions = {}) {
     createTask: (input: CreateTask, idempotencyKey: string) => post<{ id: string }>('/tasks', input, idempotencyKey),
     getTask: (id: string, signal?: AbortSignal) => request<TaskDetail>(taskPath(id), { signal }),
     getTaskTree: (id: string, signal?: AbortSignal) => request<TaskTreeView>(taskPath(id) + '/tree', { signal }),
-    listTaskContexts: (id: string, projectId: string, signal?: AbortSignal) =>
-      request<SharedContextView[]>(
-        taskPath(id) + '/contexts?' + new URLSearchParams({ projectId }),
+    /**
+     * 读取任务有权限访问的共享上下文列表。
+     * 第三参数兼容既有单参 `AbortSignal`，也可传 `TaskContextQuery` 过滤对象并在第四参数传 `AbortSignal`。
+     */
+    listTaskContexts: (
+      id: string,
+      projectId: string,
+      queryOrSignal?: TaskContextQuery | AbortSignal,
+      signal?: AbortSignal,
+    ) => {
+      const isSignal = queryOrSignal instanceof AbortSignal;
+      const query: TaskContextQuery = isSignal || !queryOrSignal ? {} : queryOrSignal;
+      const effectiveSignal = isSignal ? queryOrSignal : signal;
+      const params = new URLSearchParams({ projectId });
+      if (query.scope !== undefined) params.set('scope', query.scope);
+      if (query.scopeId !== undefined) params.set('scopeId', query.scopeId);
+      if (query.key !== undefined) params.set('key', query.key);
+      if (query.latestOnly !== undefined) params.set('latestOnly', String(query.latestOnly));
+      if (query.contextId !== undefined) params.set('contextId', query.contextId);
+      return request<SharedContextView[]>(
+        taskPath(id) + '/contexts?' + params.toString(),
+        { signal: effectiveSignal },
+      );
+    },
+    /** 按 ID 精确读取单条授权共享上下文记录。 */
+    getTaskContext: (id: string, contextId: string, projectId: string, signal?: AbortSignal) =>
+      request<SharedContextView>(
+        taskPath(id) + '/contexts/' + encodeURIComponent(contextId) + '?' + new URLSearchParams({ projectId }),
         { signal },
       ),
     writeSharedContext: (input: WriteSharedContextRequest) => post<SharedContextView>('/contexts', input),
-    listApprovals: (signal?: AbortSignal) => request<ApprovalView[]>('/approvals', { signal }),
+    /**
+     * 列出审批请求。兼容既有单参 `AbortSignal`，也可传 `ApprovalListQuery` 并在第二参数传 `AbortSignal`。
+     */
+    listApprovals: (queryOrSignal?: ApprovalListQuery | AbortSignal, signal?: AbortSignal) => {
+      const isSignal = queryOrSignal instanceof AbortSignal;
+      const query: ApprovalListQuery = isSignal || !queryOrSignal ? {} : queryOrSignal;
+      const effectiveSignal = isSignal ? queryOrSignal : signal;
+      const params = new URLSearchParams();
+      if (query.status !== undefined) params.set('status', query.status);
+      if (query.taskId !== undefined) params.set('taskId', query.taskId);
+      const qs = params.toString();
+      return request<ApprovalView[]>('/approvals' + (qs ? '?' + qs : ''), { signal: effectiveSignal });
+    },
     decideApproval: (id: string, input: ApprovalDecisionRequest) =>
       post<ApprovalView>(approvalPath(id) + '/decision', input),
     getDecisionInbox: (signal?: AbortSignal) => request<DecisionInboxView>('/inbox', { signal }),
@@ -151,7 +192,156 @@ export function createClient(options: CreateClientOptions = {}) {
         { signal },
       ),
     decideTask: (id: string, input: TaskDecision) => post<{ status: TaskStatus }>(taskPath(id) + '/decision', input),
+    /** 读取指定版本的交付产物原始内容与 Content-Type（完整校验 SHA-256 由服务端保证）。 */
+    getTaskPreview: async (id: string, version: number, signal?: AbortSignal): Promise<TaskPreviewPayload> => {
+      const reply = await http(root + taskPath(id) + '/preview/' + encodeURIComponent(String(version)), { signal });
+      if (!reply.ok) {
+        const body: unknown = await reply.json().catch(() => null);
+        const message = body && typeof body === 'object' && 'message' in body && typeof body.message === 'string'
+          ? body.message : `API 请求失败（HTTP ${reply.status}）`;
+        throw new ApiError(reply.status, message);
+      }
+      const buffer = await reply.arrayBuffer();
+      return {
+        contentType: reply.headers.get('content-type') ?? 'application/octet-stream',
+        bytes: new Uint8Array(buffer),
+      };
+    },
     eventsUrl: (id: string, after: number) => root + taskPath(id) + '/events?' + new URLSearchParams({ after: String(after) }),
+    /**
+     * 订阅任务 SSE 事件流（纯标准 Web Streams / fetch 实现，Node 与浏览器通用）。
+     * - 服务端单次连接 20s 窗口结束时自动按 `Last-Event-ID` 续连；
+     * - 瞬时 5xx 或网络错误在 `reconnect: true` 时走有上限的指数退避重连，4xx 立即抛出；
+     * - 正常到期后立即注销 abort 监听器（零泄漏），退出流时主动 cancel reader 释放连接；
+     * - 遇到截断/损坏 JSON 帧触发 `onMalformedEvent` 并跳过，不打断长订阅。
+     */
+    watchTaskEvents: async function* (
+      id: string,
+      options: WatchTaskEventsOptions = {},
+    ): AsyncGenerator<TaskEvent, void, void> {
+      let cursor = options.after ?? 0;
+      const reconnect = options.reconnect !== false;
+      const baseDelayMs = Math.max(0, options.reconnectDelayMs ?? 500);
+      const maxDelayMs = Math.max(baseDelayMs, options.maxReconnectDelayMs ?? 15_000);
+      const maxReconnects = options.maxReconnects;
+      const signal = options.signal;
+      const decoder = new TextDecoder('utf-8');
+
+      const waitWithAbort = (delayMs: number): Promise<void> => {
+        if (delayMs <= 0 || signal?.aborted) return Promise.resolve();
+        return new Promise<void>(resolve => {
+          const onAbort = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+          const timer = setTimeout(() => {
+            signal?.removeEventListener('abort', onAbort);
+            resolve();
+          }, delayMs);
+          signal?.addEventListener('abort', onAbort, { once: true });
+        });
+      };
+
+      let reconnectCount = 0;
+      let consecutiveErrors = 0;
+
+      while (!signal?.aborted) {
+        const url = root + taskPath(id) + '/events?' + new URLSearchParams({ after: String(cursor) });
+        let reply: Response;
+        try {
+          reply = await http(url, {
+            headers: {
+              accept: 'text/event-stream',
+              ...(cursor > 0 ? { 'last-event-id': String(cursor) } : {}),
+            },
+            signal,
+          });
+        } catch (error) {
+          if (signal?.aborted || !reconnect) throw error;
+          if (maxReconnects !== undefined && reconnectCount >= maxReconnects) throw error;
+          consecutiveErrors += 1;
+          reconnectCount += 1;
+          const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(consecutiveErrors - 1, 10));
+          await waitWithAbort(backoff);
+          continue;
+        }
+
+        if (!reply.ok) {
+          const body: unknown = await reply.json().catch(() => null);
+          const message = body && typeof body === 'object' && 'message' in body && typeof body.message === 'string'
+            ? body.message : `API 请求失败（HTTP ${reply.status}）`;
+          const apiErr = new ApiError(reply.status, message);
+          // 4xx 客户端/权限/不存在错误立即终止；5xx 服务端瞬时错误在 reconnect=true 时退避重连
+          if (reply.status < 500 || !reconnect || (maxReconnects !== undefined && reconnectCount >= maxReconnects)) {
+            throw apiErr;
+          }
+          consecutiveErrors += 1;
+          reconnectCount += 1;
+          const backoff = Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(consecutiveErrors - 1, 10));
+          await waitWithAbort(backoff);
+          continue;
+        }
+
+        consecutiveErrors = 0;
+        if (!reply.body) break;
+        const reader = reply.body.getReader();
+        let buffer = '';
+        let receivedAny = false;
+        let completedNormally = false;
+        try {
+          while (!signal?.aborted) {
+            const { done, value } = await reader.read();
+            if (value) buffer += decoder.decode(value, { stream: !done });
+            const blocks = done ? buffer.split(/\r?\n\r?\n/) : (() => {
+              const parts = buffer.split(/\r?\n\r?\n/);
+              buffer = parts.pop() ?? '';
+              return parts;
+            })();
+            for (const block of blocks) {
+              const dataLines: string[] = [];
+              for (const rawLine of block.split(/\r?\n/)) {
+                if (rawLine.startsWith(':')) continue;
+                if (rawLine.startsWith('data:')) {
+                  dataLines.push(rawLine.slice(5).trimStart());
+                }
+              }
+              if (dataLines.length === 0) continue;
+              const rawPayload = dataLines.join('\n');
+              let event: TaskEvent;
+              try {
+                event = JSON.parse(rawPayload) as TaskEvent;
+              } catch (parseErr) {
+                options.onMalformedEvent?.(rawPayload, parseErr);
+                continue;
+              }
+              receivedAny = true;
+              if (typeof event.seq === 'number' && event.seq > cursor) cursor = event.seq;
+              yield event;
+            }
+            if (done) {
+              completedNormally = true;
+              break;
+            }
+          }
+        } catch (readErr) {
+          if (signal?.aborted || !reconnect) throw readErr;
+          if (maxReconnects !== undefined && reconnectCount >= maxReconnects) throw readErr;
+          consecutiveErrors += 1;
+        } finally {
+          if (!completedNormally) {
+            await reader.cancel().catch(() => undefined);
+          }
+          reader.releaseLock();
+        }
+        if (!reconnect || signal?.aborted) break;
+        if (maxReconnects !== undefined && reconnectCount >= maxReconnects) break;
+        reconnectCount += 1;
+        const delayMs = consecutiveErrors > 0
+          ? Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(consecutiveErrors - 1, 10))
+          : (receivedAny ? baseDelayMs : Math.min(maxDelayMs, baseDelayMs * 2 ** Math.min(reconnectCount - 1, 4)));
+        await waitWithAbort(delayMs);
+      }
+    },
 
     // 全链路 Trace 钻取（只读）。
     getTraceTree: (id: string, options: TraceTreeOptions = {}, signal?: AbortSignal) => {

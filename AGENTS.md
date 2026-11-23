@@ -11,7 +11,8 @@
 ## 工程入口
 
 - `packages/core/src/index.ts` 导出任务规划、`WorkQueue` 和 `ExecutionBackend`。核心只依赖运行时标准库。
-- `packages/sdk/src/index.ts` 是程序接入入口。先用 `listWorkflows()` 读可用工作流和输入 Schema，派单时保存幂等键，之后按任务 ID 读快照和事件。
+- `packages/sdk/src/index.ts` 是程序接入核心入口。先用 `listWorkflows()` 读可用工作流和输入 Schema，派单时保存幂等键，之后按任务 ID 读快照和事件。
+- `src/cli/index.ts` 是 CLI-First 薄接入层（`pnpm aap` / `bin.aap`）。控制面与业务命令只经 `@aap/sdk` 调用，本机进程与发版命令经 `scripts/windows.pyw` 无控制台隐藏链转发；详见 [CLI 手册](docs/cli.md)。
 - `src/server` 做装配与 HTTP 边界校验。`src/postgres` 负责状态和租约。`src/mv` 只负责 ACP 的只读素材、渲染与技术验收。
 - `apps/uig` 只依赖 SDK。保持派单、查看、预览、验收四个入口。
 - 新执行器实现 `ExecutionBackend`，在服务入口配置。Herdr 协议、管道和子进程细节留在 `src/execution`。执行输出通过 Worker 提交，由任务版本和租约决定能否采纳。

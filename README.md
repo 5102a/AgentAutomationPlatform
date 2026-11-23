@@ -2,7 +2,7 @@
 
 AAP 是通用任务自动化平台，提供持久派单、领域执行、Trace、验收和隔离自迭代。ACP 短片和非 ACP 的 JSONL 汇总是两条已验证的工作流。
 
-[项目知识库](docs/README.md) · [工程 Harness 与上下文地图](docs/harness.md) · [Agent 开发指南](AGENTS.md) · [原始方案与评审](docs/history/original-plan.md) · [当前架构](docs/architecture.md) · [操作手册](docs/operations.md) · [发布及验收证据](docs/history/releases.md)
+[项目知识库](docs/README.md) · [CLI 命令行手册](docs/cli.md) · [工程 Harness 与上下文地图](docs/harness.md) · [Agent 开发指南](AGENTS.md) · [原始方案与评审](docs/history/original-plan.md) · [当前架构](docs/architecture.md) · [操作手册](docs/operations.md) · [发布及验收证据](docs/history/releases.md)
 
 ## 本机启动
 

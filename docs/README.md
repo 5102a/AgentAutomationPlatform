@@ -10,7 +10,7 @@
 | --- | --- | --- |
 | 按任务类型定位入口与边界 | [工程 Harness 与上下文地图](harness.md) | [Agent 工作方法](agent-workflow.md)、[现行架构](architecture.md) |
 | 理解系统和边界 | [现行架构](architecture.md) | [最初的方案](history/original-plan.md)、[路线与差距](roadmap.md)、[目标中态规划](midstate-plan.md)、[M2 详细设计](m2-plan.md)、[M3 详细设计](m3-plan.md)、[M4（v13）详细设计](m4-plan.md)、[M5（v14）详细设计](m5-plan.md)、[M6（前端重设计）详细设计](m6-uig-plan.md) |
-| 派单、接入 SDK、运行或恢复 | [操作手册](operations.md) | [SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
+| 派单、接入 SDK、CLI、运行或恢复 | [操作手册](operations.md) | [CLI 命令行手册](cli.md)、[SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |
 | 受控编码、评审与自举（M3） | [M3 详细设计](m3-plan.md) | [编码与评审批次](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts)、[工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) |
 | 自动放行策略与一键熔断（M3） | [操作手册的 M3 运维章节](operations.md#m3-受控编码trace-钻取与自动放行运维) | [自动放行策略](../src/postgres/auto-policy.ts)、[策略与审计迁移](../migrations/013_auto_release_policies.sql) |
