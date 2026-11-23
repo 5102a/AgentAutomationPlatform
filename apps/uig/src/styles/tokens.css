@@ -94,7 +94,338 @@
   --line: var(--hairline);
   --green: var(--emerald-400);
 
-  /* ---- 描边与阴影 ---- */
+  /* ======================================================================
+     语义表面与明度阶梯（2026-11-23 Wave B，对标 ACP §2.0 / §2.1）
+     ----------------------------------------------------------------------
+     口径：**5 份页面样式表（app / factory / persona / topology /
+     improvements.css）里不再出现任何 `#hex` / `rgb()` / `hsl()` 字面量**，
+     全部取这里的令牌。守卫见 `tests/uig-design-system.test.ts`。
+
+     表面用不透明实色优先（滚动与固定表面不用实时背景模糊）；确实需要叠透明度
+     时，从下面的「明度阶梯」取 `--<族>-aNN`（`aNN` 是百分点两位，`a06` = 6%）。
+     族名固定一个色相：同一族的所有档位只差透明度，改色相只改这一族的基准值。
+     ====================================================================== */
+
+  /* ---- 表面层 ---- */
+  --surface-panel: var(--obsidian-800);           /* 卡片、表格头、HUD 实体面 */
+  --surface-panel-elevated: var(--obsidian-850);  /* 抽屉、命令面板、浮层 */
+  --surface-overlay: var(--obsidian-900);         /* 顶栏、遥测条 */
+  --surface-subtle: rgba(5, 8, 15, 0.55);         /* 读数井、代码块 */
+  --surface-scrim: rgba(5, 8, 15, 0.62);          /* 遮罩（抽屉 / 模态共用） */
+  --hover-veil: rgba(52, 211, 245, 0.06);         /* 悬停提亮 */
+  --press-veil: rgba(52, 211, 245, 0.12);         /* 按下 */
+
+  /* ---- 色相基准：阶梯族名的上游，`--t-<族>` 与 `--t-<族>-aNN` 一一对应。 ----
+     `t-` 前缀是「tone」：与既有 `--cyan-400` / `--hairline` 等语义令牌分开命名，
+     避免把原本带透明度的既有令牌误改成实色。 */
+  --t-cyan-400: #34D3F5;
+  --t-cyan-500: #56D3FF;
+  --t-cyan-300: #5FE6FF;
+  --t-cyan-600: #5FD6FF;
+  --t-emerald-400: #2FDDA0;
+  --t-emerald-300: #6BF3BE;
+  --t-amber-400: #FFC45C;
+  --t-amber-500: #FFC24B;
+  --t-amber-200: #FFD991;
+  --t-danger-400: #FF6A76;
+  --t-danger-300: #FF8F9B;
+  --t-violet-400: #9B7BFF;
+  --t-violet-300: #B8A4FF;
+  --t-unknown-400: #8C87A8;
+  --t-unknown-300: #9D98BC;
+  --t-unknown-200: #A9A4C2;
+  --t-ink-300: #8E9FB8;
+  --t-hairline: #78A8D6;
+  --t-hairline-strong: #78BAEB;
+  --t-hairline-ice: #8CC8F0;
+  --t-steel-500: #4E5C73;
+  --t-black: #000000;
+  --t-white: #FFFFFF;
+  --t-abyss: #03050A;
+  --t-abyss-deep: #04070D;
+  --t-abyss-mid: #04070C;
+  --t-deep: #05080F;
+  --t-page: #070B12;
+  --t-raised: #0A0F19;
+  --t-raised-ink: #0A101B;
+  --t-raised-slate: #0C0F19;
+  --t-card: #0E1525;
+  --t-hover: #111B2E;
+  --t-hover-strong: #162136;
+  --t-active: #1E2C46;
+  --t-blue-tint: #1C304E;
+  --t-amber-tint: #261E10;
+
+  /* ---- 边框族（语义别名，组件优先用它们，不直接挑 -aNN 档） ---- */
+  --border-cyan: rgba(52, 211, 245, 0.28);
+  --border-cyan-soft: rgba(52, 211, 245, 0.16);
+  --border-cyan-strong: rgba(52, 211, 245, 0.55);
+  --border-emerald: rgba(47, 221, 160, 0.40);
+  --border-amber: rgba(255, 196, 92, 0.34);
+  --border-danger: rgba(255, 106, 118, 0.28);
+  --border-violet: rgba(155, 123, 255, 0.28);
+  --border-unknown: rgba(140, 135, 168, 0.40);
+
+  /* ---- 语义面族（背景 + 前景 + 边框三件套） ---- */
+  --violet-400: #9B7BFF;
+  --violet-bg: rgba(155, 123, 255, 0.14);
+  --unknown-400: #8C87A8;
+  --unknown-300: #9D98BC;
+  --unknown-fg: #A9A4C2;
+  --unknown-bg: rgba(140, 135, 168, 0.12);
+
+  /* ---- 实底填充与反色文字（主操作按钮的渐变端点） ---- */
+  --on-emerald: #04140E;
+  --on-cyan: #04140E;
+  --on-amber: #1A1206;
+  --on-danger: #2A0709;
+  --amber-700: #8A6B22;
+  --danger-700: #8A2C39;
+  --amber-solid: #FFC24B;
+  --amber-fill: #FFD98A;
+  --amber-fill-hover: #F7B955;
+  --danger-fill: #FF9AA4;
+  --danger-fill-hover: #FF818C;
+  --danger-fill-light: #FFB3BA;
+  --danger-text-soft: #FFC4CA;
+  --emerald-fill-hover: #7BF7C9;
+  --cyan-hover: #9BEEFF;
+  --cyan-fill-hover: #8DF0FF;
+  --mask-solid: #000000;
+
+  /* ---- 透明度阶梯（2026-11-23 Wave B：由 5 份页面样式表的实值生成） ----
+     族名固定色相，后缀 -aNN 是百分点透明度（-a06 即 6%）。守护测试会核对：
+     页面样式表不得再出现 rgba()，且每个族都有同名 --t-<族> 基准色。 ---- */
+/* abyss */
+  --t-abyss-a72: rgba(3, 5, 10, 0.72);
+
+  /* active */
+  --t-active-a50: rgba(30, 44, 70, 0.5);
+  --t-active-a72: rgba(30, 44, 70, 0.72);
+  --t-active-a95: rgba(30, 44, 70, 0.95);
+
+  /* amber-200 */
+  --t-amber-200-a85: rgba(255, 217, 145, 0.85);
+
+  /* amber-400 */
+  --t-amber-400-a03: rgba(255, 196, 92, 0.03);
+  --t-amber-400-a08: rgba(255, 196, 92, 0.08);
+  --t-amber-400-a09: rgba(255, 196, 92, 0.09);
+  --t-amber-400-a12: rgba(255, 196, 92, 0.12);
+  --t-amber-400-a13: rgba(255, 196, 92, 0.13);
+  --t-amber-400-a14: rgba(255, 196, 92, 0.14);
+  --t-amber-400-a26: rgba(255, 196, 92, 0.26);
+  --t-amber-400-a30: rgba(255, 196, 92, 0.3);
+  --t-amber-400-a32: rgba(255, 196, 92, 0.32);
+  --t-amber-400-a34: rgba(255, 196, 92, 0.34);
+  --t-amber-400-a35: rgba(255, 196, 92, 0.35);
+  --t-amber-400-a40: rgba(255, 196, 92, 0.4);
+  --t-amber-400-a44: rgba(255, 196, 92, 0.44);
+  --t-amber-400-a45: rgba(255, 196, 92, 0.45);
+  --t-amber-400-a50: rgba(255, 196, 92, 0.5);
+  --t-amber-400-a55: rgba(255, 196, 92, 0.55);
+  --t-amber-400-a70: rgba(255, 196, 92, 0.7);
+  --t-amber-400-a75: rgba(255, 196, 92, 0.75);
+  --t-amber-400-a80: rgba(255, 196, 92, 0.8);
+  --t-amber-400-a85: rgba(255, 196, 92, 0.85);
+  --t-amber-400-a90: rgba(255, 196, 92, 0.9);
+
+  /* amber-500 */
+  --t-amber-500-a12: rgba(255, 194, 75, 0.12);
+  --t-amber-500-a22: rgba(255, 194, 75, 0.22);
+  --t-amber-500-a50: rgba(255, 194, 75, 0.5);
+  --t-amber-500-a62: rgba(255, 194, 75, 0.62);
+
+  /* amber-tint */
+  --t-amber-tint-a90: rgba(38, 30, 16, 0.9);
+
+  /* black */
+  --t-black-a90: rgba(0, 0, 0, 0.9);
+  --t-black-a95: rgba(0, 0, 0, 0.95);
+
+  /* blue-tint */
+  --t-blue-tint-a42: rgba(28, 48, 78, 0.42);
+
+  /* card */
+  --t-card-a60: rgba(14, 21, 37, 0.6);
+  --t-card-a72: rgba(14, 21, 37, 0.72);
+  --t-card-a92: rgba(14, 21, 37, 0.92);
+
+  /* cyan-300 */
+  --t-cyan-300-a35: rgba(95, 230, 255, 0.35);
+  --t-cyan-300-a42: rgba(95, 230, 255, 0.42);
+  --t-cyan-300-a55: rgba(95, 230, 255, 0.55);
+
+  /* cyan-400 */
+  --t-cyan-400-a00: rgba(52, 211, 245, 0);
+  --t-cyan-400-a03: rgba(52, 211, 245, 0.03);
+  --t-cyan-400-a04: rgba(52, 211, 245, 0.04);
+  --t-cyan-400-a05: rgba(52, 211, 245, 0.05);
+  --t-cyan-400-a06: rgba(52, 211, 245, 0.06);
+  --t-cyan-400-a07: rgba(52, 211, 245, 0.07);
+  --t-cyan-400-a08: rgba(52, 211, 245, 0.08);
+  --t-cyan-400-a10: rgba(52, 211, 245, 0.1);
+  --t-cyan-400-a12: rgba(52, 211, 245, 0.12);
+  --t-cyan-400-a14: rgba(52, 211, 245, 0.14);
+  --t-cyan-400-a16: rgba(52, 211, 245, 0.16);
+  --t-cyan-400-a18: rgba(52, 211, 245, 0.18);
+  --t-cyan-400-a20: rgba(52, 211, 245, 0.2);
+  --t-cyan-400-a22: rgba(52, 211, 245, 0.22);
+  --t-cyan-400-a25: rgba(52, 211, 245, 0.25);
+  --t-cyan-400-a28: rgba(52, 211, 245, 0.28);
+  --t-cyan-400-a30: rgba(52, 211, 245, 0.3);
+  --t-cyan-400-a34: rgba(52, 211, 245, 0.34);
+  --t-cyan-400-a35: rgba(52, 211, 245, 0.35);
+  --t-cyan-400-a36: rgba(52, 211, 245, 0.36);
+  --t-cyan-400-a42: rgba(52, 211, 245, 0.42);
+  --t-cyan-400-a44: rgba(52, 211, 245, 0.44);
+  --t-cyan-400-a50: rgba(52, 211, 245, 0.5);
+  --t-cyan-400-a55: rgba(52, 211, 245, 0.55);
+  --t-cyan-400-a60: rgba(52, 211, 245, 0.6);
+  --t-cyan-400-a70: rgba(52, 211, 245, 0.7);
+  --t-cyan-400-a80: rgba(52, 211, 245, 0.8);
+
+  /* cyan-500 */
+  --t-cyan-500-a14: rgba(56, 211, 255, 0.14);
+  --t-cyan-500-a16: rgba(56, 211, 255, 0.16);
+  --t-cyan-500-a28: rgba(56, 211, 255, 0.28);
+  --t-cyan-500-a32: rgba(56, 211, 255, 0.32);
+  --t-cyan-500-a35: rgba(56, 211, 255, 0.35);
+  --t-cyan-500-a45: rgba(56, 211, 255, 0.45);
+  --t-cyan-500-a50: rgba(56, 211, 255, 0.5);
+  --t-cyan-500-a90: rgba(56, 211, 255, 0.9);
+
+  /* danger-400 */
+  --t-danger-400-a06: rgba(255, 106, 118, 0.06);
+  --t-danger-400-a07: rgba(255, 106, 118, 0.07);
+  --t-danger-400-a08: rgba(255, 106, 118, 0.08);
+  --t-danger-400-a14: rgba(255, 106, 118, 0.14);
+  --t-danger-400-a24: rgba(255, 106, 118, 0.24);
+  --t-danger-400-a26: rgba(255, 106, 118, 0.26);
+  --t-danger-400-a28: rgba(255, 106, 118, 0.28);
+  --t-danger-400-a44: rgba(255, 106, 118, 0.44);
+  --t-danger-400-a45: rgba(255, 106, 118, 0.45);
+  --t-danger-400-a50: rgba(255, 106, 118, 0.5);
+  --t-danger-400-a70: rgba(255, 106, 118, 0.7);
+  --t-danger-400-a80: rgba(255, 106, 118, 0.8);
+
+  /* deep */
+  --t-deep-a35: rgba(5, 8, 15, 0.35);
+  --t-deep-a50: rgba(5, 8, 15, 0.5);
+  --t-deep-a55: rgba(5, 8, 15, 0.55);
+  --t-deep-a60: rgba(5, 8, 15, 0.6);
+  --t-deep-a62: rgba(5, 8, 15, 0.62);
+  --t-deep-a72: rgba(5, 8, 15, 0.72);
+  --t-deep-a82: rgba(5, 8, 15, 0.82);
+  --t-deep-a85: rgba(5, 8, 15, 0.85);
+  --t-deep-a90: rgba(5, 8, 15, 0.9);
+  --t-deep-a96: rgba(5, 8, 15, 0.96);
+
+  /* emerald-400 */
+  --t-emerald-400-a00: rgba(47, 221, 160, 0);
+  --t-emerald-400-a05: rgba(47, 221, 160, 0.05);
+  --t-emerald-400-a07: rgba(47, 221, 160, 0.07);
+  --t-emerald-400-a08: rgba(47, 221, 160, 0.08);
+  --t-emerald-400-a10: rgba(47, 221, 160, 0.1);
+  --t-emerald-400-a12: rgba(47, 221, 160, 0.12);
+  --t-emerald-400-a14: rgba(47, 221, 160, 0.14);
+  --t-emerald-400-a18: rgba(47, 221, 160, 0.18);
+  --t-emerald-400-a20: rgba(47, 221, 160, 0.2);
+  --t-emerald-400-a22: rgba(47, 221, 160, 0.22);
+  --t-emerald-400-a26: rgba(47, 221, 160, 0.26);
+  --t-emerald-400-a30: rgba(47, 221, 160, 0.3);
+  --t-emerald-400-a32: rgba(47, 221, 160, 0.32);
+  --t-emerald-400-a40: rgba(47, 221, 160, 0.4);
+  --t-emerald-400-a45: rgba(47, 221, 160, 0.45);
+  --t-emerald-400-a50: rgba(47, 221, 160, 0.5);
+  --t-emerald-400-a70: rgba(47, 221, 160, 0.7);
+
+  /* hairline */
+  --t-hairline-a04: rgba(120, 168, 214, 0.04);
+  --t-hairline-a05: rgba(120, 168, 214, 0.05);
+  --t-hairline-a08: rgba(120, 168, 214, 0.08);
+  --t-hairline-a10: rgba(120, 168, 214, 0.1);
+  --t-hairline-a12: rgba(120, 168, 214, 0.12);
+  --t-hairline-a14: rgba(120, 168, 214, 0.14);
+  --t-hairline-a22: rgba(120, 168, 214, 0.22);
+
+  /* hairline-ice */
+  --t-hairline-ice-a45: rgba(140, 200, 240, 0.45);
+
+  /* hairline-strong */
+  --t-hairline-strong-a22: rgba(120, 186, 235, 0.22);
+  --t-hairline-strong-a28: rgba(120, 186, 235, 0.28);
+  --t-hairline-strong-a38: rgba(120, 186, 235, 0.38);
+  --t-hairline-strong-a44: rgba(120, 186, 235, 0.44);
+
+  /* hover */
+  --t-hover-a90: rgba(17, 27, 46, 0.9);
+  --t-hover-a94: rgba(17, 27, 46, 0.94);
+
+  /* hover-strong */
+  --t-hover-strong-a98: rgba(22, 33, 54, 0.98);
+
+  /* ink-300 */
+  --t-ink-300-a34: rgba(142, 159, 184, 0.34);
+  --t-ink-300-a55: rgba(142, 159, 184, 0.55);
+  --t-ink-300-a60: rgba(142, 159, 184, 0.6);
+
+  /* page */
+  --t-page-a35: rgba(7, 11, 18, 0.35);
+  --t-page-a40: rgba(7, 11, 18, 0.4);
+  --t-page-a42: rgba(7, 11, 18, 0.42);
+  --t-page-a50: rgba(7, 11, 18, 0.5);
+  --t-page-a55: rgba(7, 11, 18, 0.55);
+  --t-page-a70: rgba(7, 11, 18, 0.7);
+  --t-page-a84: rgba(7, 11, 18, 0.84);
+  --t-page-a86: rgba(7, 11, 18, 0.86);
+  --t-page-a90: rgba(7, 11, 18, 0.9);
+  --t-page-a92: rgba(7, 11, 18, 0.92);
+
+  /* raised */
+  --t-raised-a92: rgba(10, 15, 25, 0.92);
+  --t-raised-a94: rgba(10, 15, 25, 0.94);
+  --t-raised-a95: rgba(10, 15, 25, 0.95);
+  --t-raised-a96: rgba(10, 15, 25, 0.96);
+
+  /* raised-ink */
+  --t-raised-ink-a90: rgba(10, 16, 27, 0.9);
+
+  /* raised-slate */
+  --t-raised-slate-a95: rgba(12, 15, 25, 0.95);
+
+  /* steel-500 */
+  --t-steel-500-a70: rgba(78, 92, 115, 0.7);
+
+  /* unknown-300 */
+  --t-unknown-300-a40: rgba(157, 152, 188, 0.4);
+
+  /* unknown-400 */
+  --t-unknown-400-a08: rgba(140, 135, 168, 0.08);
+  --t-unknown-400-a10: rgba(140, 135, 168, 0.1);
+  --t-unknown-400-a12: rgba(140, 135, 168, 0.12);
+  --t-unknown-400-a16: rgba(140, 135, 168, 0.16);
+  --t-unknown-400-a22: rgba(140, 135, 168, 0.22);
+  --t-unknown-400-a28: rgba(140, 135, 168, 0.28);
+  --t-unknown-400-a40: rgba(140, 135, 168, 0.4);
+  --t-unknown-400-a42: rgba(140, 135, 168, 0.42);
+  --t-unknown-400-a45: rgba(140, 135, 168, 0.45);
+  --t-unknown-400-a50: rgba(140, 135, 168, 0.5);
+
+  /* violet-400 */
+  --t-violet-400-a14: rgba(155, 123, 255, 0.14);
+  --t-violet-400-a28: rgba(155, 123, 255, 0.28);
+
+  /* white */
+  --t-white-a03: rgba(255, 255, 255, 0.03);
+  --t-white-a04: rgba(255, 255, 255, 0.04);
+  --t-white-a30: rgba(255, 255, 255, 0.3);
+  --t-white-a35: rgba(255, 255, 255, 0.35);
+  --t-white-a40: rgba(255, 255, 255, 0.4);
+
+  /* ---- 描边与阴影 ----
+     注意 `--hairline` / `--hairline-strong` 是**描边色**（带 16%/30% 透明度），
+     与明度阶梯里的 `--t-hairline*`（不透明基准色）是两回事，不能互相替换。 */
   --hairline: rgba(120, 168, 214, 0.16);
   --hairline-strong: rgba(120, 186, 235, 0.30);
   --surface-glass: rgba(14, 21, 37, 0.80);
@@ -104,6 +435,10 @@
   --shadow-panel: 0 1px 0 rgba(255, 255, 255, 0.04) inset, 0 24px 60px -34px rgba(0, 0, 0, 0.92);
   --shadow-glow-cyan: 0 0 0 1px rgba(52, 211, 245, 0.35), 0 0 26px -6px var(--cyan-glow);
   --shadow-glow-emerald: 0 0 0 1px rgba(47, 221, 160, 0.35), 0 0 26px -6px var(--emerald-glow);
+  /* 层次阴影：常驻表面用 elevated，瞬态浮层（命令面板 / 模态）用 popover。 */
+  --shadow-elevated: 0 18px 40px -32px rgba(0, 0, 0, 0.90), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+  --shadow-popover: 0 40px 90px -30px rgba(0, 0, 0, 0.95), 0 0 0 1px rgba(255, 255, 255, 0.04) inset,
+    0 0 40px -20px var(--cyan-glow);
 
   /* ---- 圆角与间距 ----
      间距走 4px 基刻度（ACP §2.3）。Wave A 先把刻度铺好，Wave B 再把散落的
@@ -127,7 +462,23 @@
   --topbar-h: 62px;
   --telemetry-h: 34px;
   --drawer-w: 410px;
+  /* 页面四边内边距（ACP §2.3）：顶栏 `.top-inner`、遥测条、`.layout` / `.viewport`
+     全部绑这一个令牌，1920 宽屏下三条边界严格对齐，错位 = 0px。 */
   --pad-page: 16px;
+  /* 内容铺满父容器，不再二次居中限宽（ACP §2.4 的 `--c-wrap-max: 100%`）。 */
+  --wrap-max: 100%;
+
+  /* ---- 字号刻度（ACP §2.2 的同构子集） ----
+     页面样式表只允许引用这些令牌，不得写裸 `font-size: 10px`。11px（`--fs-xs`）
+     是下限：低于它的字在 1440 宽的等距投影与窄屏上都读不出来。 */
+  --fs-xs: 11px;        /* 角标、计数（ACP --c-fs-micro） */
+  --fs-sm: 12px;        /* 结构说明字 */
+  --fs-caption: 12.5px; /* 元信息、标签（ACP --c-fs-small） */
+  --fs-base: 13px;      /* 密集列表正文 */
+  --fs-body: 14px;      /* 正文与控件（ACP --c-fs-body） */
+  --fs-md: 16px;
+  --fs-lg: 20px;        /* 统计数字 */
+  --fs-xl: 26px;        /* 页内大标题 */
 
   /* ---- z-index 七档（ACP §2.5 的同构子集；全站只用这几档） ---- */
   --z-base: 1;
@@ -137,6 +488,7 @@
   --z-topbar: 40;
   --z-drawer: 60;
   --z-dialog: 80;
+  --z-dialog-top: 81;  /* 命令面板内容面压在遮罩上 */
   --z-toast: 90;
 
   /* ---- 焦点环：全站唯一一套（ACP §4.1） ---- */

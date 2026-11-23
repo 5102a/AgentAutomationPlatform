@@ -1,7 +1,9 @@
 import { Suspense, useEffect, useMemo, useRef, useState, type ComponentRef } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { Html, OrbitControls } from '@react-three/drei';
-import { Color, Vector3 } from 'three';
+import { Color, Vector3, type Texture } from 'three';
+import { PMREMGenerator } from 'three';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import type { FactoryLayout } from './factory-layout.ts';
 import { DISTRICT_LAYOUT } from './factory-layout.ts';
 import { PALETTE } from './palette.ts';
@@ -107,13 +109,15 @@ function CameraRig({
     // 各档的取景系数都按「实测得到的可用画面」调过，不是拍脑袋的比例：
     // - 全景 ×0.86：等距投影下 `-z` 侧街区被推高、`+z` 侧（门禁）落到低处，
     //   HUD 又占着左上 / 右上 / 左下三块；收一点让全部主牌落在空白带里。
-    // - 基础设施 ×1.0：这一档会展开 2×3 门禁网格与多行读数，牌面比全景档高，
-    //   再放大就会把 PG 的牌顶出画面（实测 y=4）。
+    // - 基础设施 ×0.92：这一档会展开 2×3 门禁网格与多行读数，牌面比全景档高。
+    //   旧值 ×1.0 在 1440×900 实测把「PG 调度中控」卡片的顶边顶到 y=4，距画布上沿
+    //   不足 12px（被 HUD 与上边缘夹在中间）。收到 0.92 后顶部留白 >= 12px，其余
+    //   街区的相对位置不变——只整体缩一点，不是改布局。
     // - 办公区 ×1.45：只看中央大厅。
     // - 聚焦 ×3.1：去房间/街区量级，让细读数有地方摆。
     const worldWidth = extent.halfWidth * 2 + 46;
     const fit = (Math.min(size.width, size.height * 1.7) / worldWidth) * (focus === null && preset === 'panorama' ? 0.86 : 1);
-    const base = focus !== null ? fit * 3.1 : preset === 'offices' ? fit * 1.45 : fit;
+    const base = focus !== null ? fit * 3.1 : preset === 'offices' ? fit * 1.45 : preset === 'infra' ? fit * 0.92 : fit;
     camera.zoom = Math.max(1.2, base);
     camera.updateProjectionMatrix();
   }, [camera, size.width, size.height, extent, preset, focus]);
@@ -205,11 +209,50 @@ function HallFloor({ extent, onClick }: { extent: FactoryLayout['extent']; onCli
   );
 }
 
+/**
+ * 程序化环境贴图：给金属材质一个可反射的暗环境。
+ *
+ * 场景里绝大多数结构件（墙、桌面、机柜、体素小人）都是 `meshStandardMaterial` 且
+ * `metalness` 在 0.3–0.7。**金属的漫反射为零**——没有环境贴图时，它们只能靠直接
+ * 光照亮，暗部直接掉到背景色：Wave B 实测全景档整块画布的暗部占比 **97.6%**、
+ * 平均亮度只有 7.6/255，地板、办公室墙体与外围街区体块全部沉进底色，只剩几根
+ * 发光线和悬空的卡片。
+ *
+ * 这里用 three 自带的 `RoomEnvironment`（`three/examples/jsm/environments`，随 npm
+ * 包一起打进构建，**零 CDN / 零外部 HDR**）经 `PMREMGenerator` 预卷积成一张环境
+ * 贴图，给金属一个可反射的暗室。强度 0.85 是实测值：再低结构物看不清，再高场景
+ * 就从「深曜石暗部」变成均匀的灰。
+ */
+function DarkEnvironment() {
+  const { gl, scene } = useThree();
+  useEffect(() => {
+    let texture: Texture | null = null;
+    let generator: PMREMGenerator | null = null;
+    try {
+      generator = new PMREMGenerator(gl);
+      texture = generator.fromScene(new RoomEnvironment(), 0.04).texture;
+      scene.environment = texture;
+      // 环境贴图对整个场景的影响权重。实测 0.85 时画布暗部占比 92%（仍 >= 70%），
+      // 地板、墙体与街区体块同时可读；再高就开始发灰。
+      scene.environmentIntensity = 0.85;
+    } catch {
+      // 驱动或上下文不支持时静默回落：场景仍由直接光照亮，绝不 console.error。
+      scene.environment = null;
+    }
+    return () => {
+      scene.environment = null;
+      texture?.dispose();
+      generator?.dispose();
+    };
+  }, [gl, scene]);
+  return null;
+}
+
 /** 程序化光照（本地光源，零 CDN HDR）。 */
 function Lights() {
   return (
     <>
-      <ambientLight intensity={0.42} color="#8FB8E8" />
+      <ambientLight intensity={0.8} color="#8FB8E8" />
       <directionalLight
         position={[-22, 34, 18]}
         intensity={1.45}
@@ -229,6 +272,9 @@ function Lights() {
       <directionalLight position={[16, 12, -26]} intensity={0.85} color={PALETTE.cyan} />
       {/* 地面对侧的补光：防止切面后墙完全死黑。 */}
       <pointLight position={[0, 18, 34]} intensity={28} distance={120} decay={2} color="#4E7FB4" />
+      {/* 地板的顶灯：金属地面需要一点从上方来的直接光，否则高 metalness 的地面
+          在环境贴图之外仍是全黑（环境贴图只负责「有东西可反射」）。 */}
+      <directionalLight position={[0, 46, 6]} intensity={1.3} color="#9FC4F0" />
     </>
   );
 }
@@ -257,7 +303,17 @@ function SceneContents(props: SceneProps) {
   return (
     <>
       <color attach="background" args={[new Color(PALETTE.base)]} />
-      <fog attach="fog" args={[PALETTE.base, 120, 320]} />
+      {/* 雾区间必须跟着相机一起退远。
+          相机在 `CAMERA_OFFSET` 上距原点约 251u；旧区间 `[120, 320]` 的浓雾段
+          （65%–95%）正好盖在相机到厂区这段距离上，1440×900 全景档实测把地板、
+          办公室墙体、体素工位与五座外围街区的体块全部涂成底色，只剩自发光线条
+          和门牌浮在死黑里。改成 `[360, 760]` 后，近处主体完全在雾起点之内，雾只
+          负责柔和淡化最远的地面边缘。
+
+          上限 760 与 Canvas 的 `far: 1200` 配合：既让最外侧街区后方仍有一层雾，
+          又不会在场景中部开始压暗。相机聚焦时会压到 240u 内，同样落在雾起点之外。 */}
+      <fog attach="fog" args={[PALETTE.base, 360, 760]} />
+      <DarkEnvironment />
       <Lights />
       <HallFloor extent={layout.extent} onClick={props.onClearSelection} />
 

@@ -1,12 +1,12 @@
 /* 自迭代流程总览：沿用上一版的类名与 data-state 语义，配色换成深曜石体系。 */
 
 .improvements {
-  --improvement-surface: rgba(5, 8, 15, 0.55);
-  --improvement-current-bg: rgba(255, 196, 92, 0.14);
-  --improvement-current-fg: #ffd277;
-  --improvement-stopped-bg: rgba(255, 106, 118, 0.14);
-  --improvement-stopped-fg: #ff8f9b;
-  --improvement-done-fg: #6bf3be;
+  --improvement-surface: var(--t-deep-a55);
+  --improvement-current-bg: var(--t-amber-400-a14);
+  --improvement-current-fg: var(--state-attention-fg);
+  --improvement-stopped-bg: var(--t-danger-400-a14);
+  --improvement-stopped-fg: var(--t-danger-300);
+  --improvement-done-fg: var(--t-emerald-300);
 }
 
 .improvements > .muted,
@@ -30,14 +30,14 @@
 }
 
 .improvement-item h3 {
-  font-size: 16px;
+  font-size: var(--fs-md);
   font-weight: 620;
   color: var(--ink-50);
   overflow-wrap: anywhere;
 }
 
 .improvement-item h4 {
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
   letter-spacing: 0.1em;
   text-transform: uppercase;
   color: var(--ink-400);
@@ -60,7 +60,7 @@
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
   background: var(--improvement-surface);
-  font-size: 12.5px;
+  font-size: var(--fs-caption);
   transition: border-color var(--dur-fast) var(--ease-out);
 }
 
@@ -71,11 +71,11 @@
 
 .improvement-flow li span {
   color: var(--ink-400);
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
 }
 
 .improvement-flow [data-state="done"] {
-  border-color: rgba(47, 221, 160, 0.3);
+  border-color: var(--t-emerald-400-a30);
 }
 
 .improvement-flow [data-state="done"] strong {
@@ -87,9 +87,9 @@
 }
 
 .improvement-flow [data-state="current"] {
-  border-color: rgba(255, 196, 92, 0.44);
+  border-color: var(--t-amber-400-a44);
   background: var(--improvement-current-bg);
-  box-shadow: 0 0 22px -14px rgba(255, 196, 92, 0.9);
+  box-shadow: 0 0 22px -14px var(--t-amber-400-a90);
 }
 
 .improvement-flow [data-state="current"] strong {
@@ -97,7 +97,7 @@
 }
 
 .improvement-flow [data-state="stopped"] {
-  border-color: rgba(255, 106, 118, 0.44);
+  border-color: var(--t-danger-400-a44);
   background: var(--improvement-stopped-bg);
 }
 
@@ -131,12 +131,12 @@
   flex-wrap: wrap;
   gap: 9px 16px;
   margin: 0;
-  font-size: 12.5px;
+  font-size: var(--fs-caption);
 }
 
 .improvement-evidence dt {
   color: var(--ink-400);
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
 }
 
 .improvement-evidence dd {
@@ -146,7 +146,7 @@
 
 .improvement-evidence code {
   color: var(--cyan-300);
-  font-size: 11.5px;
+  font-size: var(--fs-sm);
 }
 
 .improvement-checks {
@@ -155,7 +155,7 @@
   list-style: none;
   margin: 0;
   padding: 0;
-  font-size: 12.5px;
+  font-size: var(--fs-caption);
 }
 
 .improvement-checks li {
@@ -163,7 +163,7 @@
   justify-content: space-between;
   gap: 8px;
   padding-bottom: 3px;
-  border-bottom: 1px dotted rgba(120, 168, 214, 0.14);
+  border-bottom: 1px dotted var(--t-hairline-a14);
 }
 
 .improvement-checks strong {
@@ -177,7 +177,7 @@
 }
 
 .improvement-item details > summary {
-  font-size: 12.5px;
+  font-size: var(--fs-caption);
   font-weight: 600;
   color: var(--cyan-300);
   list-style: none;
@@ -201,10 +201,10 @@
   max-height: 24rem;
   padding: 10px 12px;
   margin: 8px 0 0;
-  background: rgba(5, 8, 15, 0.82);
+  background: var(--t-deep-a82);
   border: 1px solid var(--hairline);
   border-radius: var(--radius-sm);
-  font-size: 12px;
+  font-size: var(--fs-sm);
   color: var(--ink-200);
 }
 

@@ -38,7 +38,7 @@ export interface PersonaFigureProps {
   mood?: FigureMood;
   /** Leader 金冠：只有 `agent.lead-orchestrate.v1` 的根任务才有。 */
   isLeader?: boolean;
-  /** 工牌短码（任务 ID 短码 + 版本）。 */
+  /** 工牌短码（任务 ID 短码 + 版本）：只进无障碍名，不画进 SVG。 */
   badge?: string | null;
   size?: number;
   className?: string;
@@ -63,7 +63,13 @@ export function PersonaFigure({
       data-leader={isLeader ? 'true' : undefined}
       style={{ inlineSize: size, blockSize: size * 1.44 }}
     >
-      <svg viewBox="0 0 46 66" role="img" aria-label={`体素小人 · ${MOOD_GLYPH[mood]}`}>
+      {/* 工牌短码走 `aria-label` 而不是画在 SVG 里：图形里那 3.5 单位的字号在任何
+          一档 size 下都低于 11px 可读下限（见工牌注释），而读屏用户仍能拿到它。 */}
+      <svg
+        viewBox="0 0 46 66"
+        role="img"
+        aria-label={`体素小人 · ${MOOD_GLYPH[mood]}${badge ? ` · 工牌 ${badge}` : ''}`}
+      >
         <defs>
           <radialGradient id={`persona-mask-${tone}-${mood}`} cx="50%" cy="42%" r="62%">
             <stop offset="0%" stopColor={fill.mask} stopOpacity="0.98" />
@@ -103,14 +109,13 @@ export function PersonaFigure({
         />
         {/* 身体：圆角胶囊。 */}
         <rect x="13.6" y={isLeader ? 29.6 : 27.6} width="18.8" height="18.4" rx="7" fill={fill.body} />
-        {/* 胸前工牌：有短码才画字，没有就留一块空白工牌（不编造）。 */}
+        {/* 胸前工牌：只画一块空白牌面。
+            这里**不写短码文字**：SVG 的 `viewBox` 是 46×66，工牌只有 9.2×5.4 单位，
+            在最小的 34px 小人上折算下来字号不足 3 CSS px（Wave B 前是 `fontSize=3.5`），
+            属于纯噪声。要提到 11px 字号就得撑到 15 单位宽，直接溢出牌面。短码本身在
+            成员卡的元信息与抽屉的「任务」一行里都是真实文本，信息一点不少。 */}
         <g>
           <rect x="18.4" y={isLeader ? 32.6 : 30.6} width="9.2" height="5.4" rx="1.6" fill="rgba(7,11,18,0.72)" stroke="rgba(120,186,235,0.32)" strokeWidth="0.6" />
-          {badge ? (
-            <text x="23" y={isLeader ? 36.4 : 34.4} textAnchor="middle" fontSize="3.5" fill="var(--ink-100)" fontFamily="var(--font-mono)">
-              {badge}
-            </text>
-          ) : null}
         </g>
         {/* 四肢：四段胶囊，只有 4 个关节。 */}
         <rect x="9.4" y={isLeader ? 30.4 : 28.4} width="4.2" height="13" rx="2.1" fill={fill.body} opacity="0.86" />

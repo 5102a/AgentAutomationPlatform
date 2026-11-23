@@ -552,3 +552,48 @@ node --test --test-isolation=none tests/rerun-locks.test.ts
 - `tap-parser` 与 `m7-security-and-summary` 都已登记进 `scripts.test`，随 `pnpm test` 与集成门禁的全量回归一同执行；`tap-parser` 单测零依赖、不连库、不起子进程，几秒内可跑完。
 - `rsi-v8-wiring` 依赖真实 PostgreSQL，未设 `AAP_TEST_DATABASE_URL` 时 skip，skip 不算通过。
 
+## 十七、UIG 设计系统护栏（Wave B，对标 ACP §2 / §4 / §8）
+
+样式层不再是「改一处颜色顺手写一个字面值」的黑盒：Wave B 把 5 份页面样式表里的
+**352 处字面颜色**（29 个不同值，含 `#hex` 与 `rgb()` / `rgba()` / `hsl()` 调用）全部迁进
+[tokens.css](../apps/uig/src/styles/tokens.css)，并新增**零依赖静态守卫**
+[tests/uig-design-system.test.ts](../tests/uig-design-system.test.ts)。
+
+### 模块入口
+
+| 关注点 | 权威位置 | 护栏 |
+| --- | --- | --- |
+| 全部颜色、字号、间距、层级、阴影 | [tokens.css](../apps/uig/src/styles/tokens.css) | 只有这里允许出现 `#hex` / `rgb()` / `hsl()` |
+| 页面样式（5 份） | [app.css](../apps/uig/src/styles/app.css) · [factory.css](../apps/uig/src/styles/factory.css) · [persona.css](../apps/uig/src/styles/persona.css) · [topology.css](../apps/uig/src/styles/topology.css) · [improvements.css](../apps/uig/src/improvements.css) | 字面颜色必须为 0 |
+| 3D 相机与雾 | [factory-scene.tsx](../apps/uig/src/components/canvas/factory/factory-scene.tsx) | 雾区间必须覆盖相机距离，否则主体被涂成底色 |
+| 守卫测试 | [uig-design-system.test.ts](../tests/uig-design-system.test.ts) | 随 `pnpm test` 执行，纯静态、不连库、不起浏览器 |
+
+### 关键约定
+
+- **颜色令牌三档**：语义表面（`--surface-panel` / `--surface-panel-elevated` / `--surface-overlay` / `--surface-scrim`）、
+  语义边框（`--border-cyan` / `--border-emerald` / `--border-amber` / `--border-danger` / `--border-violet` / `--border-unknown`）、
+  以及**透明度阶梯** `--t-<族>-aNN`（`aNN` 是百分点，`a06` = 6%）。每个族都有一个不透明基准色 `--t-<族>`，
+  同族各档只差透明度；要换色相只改该族基准。**新增颜色只能从 tokens.css 取，不得回写 `rgba()`。**
+- **字号刻度**：`--fs-xs`(11) / `--fs-sm`(12) / `--fs-caption`(12.5) / `--fs-base`(13) / `--fs-body`(14) / `--fs-md`(16) /
+  `--fs-lg`(20) / `--fs-xl`(26)。11px 是**下限**——低于它的字在 1440 等距投影和窄屏上读不出来。
+- **双断点**：全站只允许 `1180px`（多栏变单栏、导航轨转横排）与 `640px`（手机）；窄屏抽屉的 JS 判定用 `1179px`。
+- **层级**：`z-index` 只用 `var(--z-*)`（允许 `0` / `auto` / 负值），不接受散落的正整数。
+- **焦点不可丢**：不得出现 `outline: none` / `outline: 0` 而不给可见替代；输入框改用统一的 `--focus-ring`。
+- **常驻表面不用实时模糊**：固定顶栏、滚动页面、卡片、抽屉、sticky 表头一律实体暗面 + 1px 描边 + 层次阴影；
+  命令面板这类瞬态浮层也收成实体面，`backdrop-filter` 全站为 0（ACP §2.0）。
+- **同源页边**：顶栏 `.top-inner`、遥测条、`.layout` / `.viewport` 的水平内边距全部绑 `--pad-page`（桌面 16 / 窄屏 14），
+  内容宽取 `--wrap-max: 100%`；1920 下三条边界严格对齐（错位 0px）。
+- **门禁同色契约**：`--gate-skipped-{fg,bg,border}` 必须逐条指向 `--gate-failed-*`，
+  `tests/browser.e2e.ts` 会逐字节比对 `.gate-skipped strong` 与 `.gate-failed strong` 的 computed color。
+
+### 复用与验证速查
+
+```text
+node --test --test-isolation=none tests/uig-design-system.test.ts   # 12 项静态守卫
+docs/design-system.md                                               # 令牌目录与迁移口径
+```
+
+- 修改这 5 份样式表后必须先跑守卫测试：它拦下字面颜色回写、非令牌字号、新增断点、散落 z-index、裸 `outline:none` 与 `backdrop-filter`。
+- 微字下限 11px 有两条 CSS 之外的路子：SVG 的 `fontSize` 是 **viewBox 单位**（同一 `fontSize="3.5"` 在 34px 小人上只有约 2.6 CSS px），
+  Tailwind 的 `text-[11.5px]` 又绕过样式表。两条都由守卫覆盖——SVG 里的文字改写进 `aria-label` 或普通 DOM 文本，`text-[Npx]` 不得低于 11px。
+- 运行期表现（真实计算色、渲染出的 DOM 字号、1920 对齐、3D 场景可见度）由人工截图复核与 `tests/browser.e2e.ts` 覆盖，两者分工不同。

@@ -19,6 +19,7 @@
 | 运行 Worker 池、排水与迁移门禁（M4 运维） | [操作手册的 M4 运维章节](operations.md#m4-多-worker-池零停机迁移门禁与领域插件运维) | [Worker 池 HTTP 路由](../src/server/http.ts)、[启动器](../scripts/windows.pyw) |
 | 高并发底座、多版本并行开发与集成合流门禁（M5） | [M5 详细设计](m5-plan.md) | [开发版本仓储](../src/postgres/dev-tracks.ts)、[隔离预览引擎](../src/orchestration/track-preview.ts)、[集成合流引擎](../src/orchestration/integration.ts)、[工程 Harness 的 v14 能力](harness.md#十五m5v14高并发底座多版本并行开发与集成合流门禁) |
 | 前端重设计：切面体素办公工厂大盘与双视图（M6） | [M6（前端重设计）详细设计](m6-uig-plan.md) | [现有工作台入口](../apps/uig/src/main.tsx)、[e2e 冻结契约](../tests/browser.e2e.ts)、[UIG 依赖红线](../scripts/check-harness.mjs) |
+| 前端设计系统：颜色 / 字号 / 间距 / 层级令牌 | [设计系统](design-system.md) | [tokens.css](../apps/uig/src/styles/tokens.css)、[静态守卫](../tests/uig-design-system.test.ts)、[工程 Harness 的设计系统章节](harness.md#十七uig-设计系统护栏wave-b对标-acp-2--4--8) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
 | 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 

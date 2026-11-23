@@ -38,8 +38,8 @@
     flex-direction: column;
     overflow: hidden;
     background:
-      radial-gradient(120% 90% at 50% 0%, rgba(28, 48, 78, 0.42), transparent 62%),
-      linear-gradient(180deg, #070b12 0%, #05080f 100%);
+      radial-gradient(120% 90% at 50% 0%, var(--t-blue-tint-a42), transparent 62%),
+      linear-gradient(180deg, var(--obsidian-900) 0%, var(--obsidian-950) 100%);
     isolation: isolate;
   }
 
@@ -67,7 +67,7 @@
     position: absolute;
     inset: 0;
     background:
-      linear-gradient(180deg, rgba(10, 16, 27, 0.9), rgba(5, 8, 15, 0.96));
+      linear-gradient(180deg, var(--t-raised-ink-a90), var(--t-deep-a96));
     animation: factory-breathe 2.4s ease-in-out infinite;
   }
 
@@ -76,7 +76,7 @@
   .factory-skeleton-line {
     block-size: 10px;
     border-radius: 999px;
-    background: rgba(56, 211, 255, 0.14);
+    background: var(--t-cyan-500-a14);
     margin-block-end: 8px;
   }
 
@@ -102,12 +102,12 @@
     padding: var(--space-2) var(--space-3);
     border-radius: 999px;
     /* 不透明表面而不是毛玻璃：它压在画布上，半透明时下方的门牌会透过来。 */
-    background: var(--obsidian-800);
-    border: 1px solid rgba(255, 196, 92, 0.32);
+    background: var(--surface-panel);
+    border: 1px solid var(--t-amber-400-a32);
     color: var(--ink-200);
-    font-size: 12px;
+    font-size: var(--fs-sm);
     line-height: 1.5;
-    box-shadow: 0 18px 40px -32px rgba(0, 0, 0, 0.9);
+    box-shadow: 0 18px 40px -32px var(--t-black-a90);
   }
 
 
@@ -123,9 +123,9 @@
     gap: var(--space-2);
     padding: var(--space-3);
     border-radius: var(--radius-lg);
-    background: var(--obsidian-800);
+    background: var(--surface-panel);
     border: 1px solid var(--hairline-strong);
-    box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+    box-shadow: 0 26px 60px -44px var(--t-black-a95), 0 1px 0 var(--t-white-a04) inset;
     min-inline-size: 0;
     max-inline-size: 100%;
   }
@@ -173,7 +173,7 @@
     display: inline-flex;
     align-items: center;
     gap: 7px;
-    font-size: 12px;
+    font-size: var(--fs-sm);
     font-weight: 660;
     letter-spacing: 0.04em;
     color: var(--ink-100);
@@ -198,7 +198,7 @@
 
 
   .factory-pill-metrics dt {
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     letter-spacing: 0.06em;
     text-transform: uppercase;
     color: var(--ink-500);
@@ -208,7 +208,7 @@
 
   .factory-pill-metrics dd {
     margin: 0;
-    font-size: 13px;
+    font-size: var(--fs-base);
     font-weight: 640;
     color: var(--ink-100);
     font-variant-numeric: tabular-nums;
@@ -220,7 +220,7 @@
     display: inline-flex;
     align-items: center;
     gap: 4px;
-    font-size: 11px;
+    font-size: var(--fs-xs);
     color: var(--state-attention-fg);
     text-decoration: none;
   }
@@ -235,7 +235,7 @@
 
   .factory-loading-note {
     margin: 0;
-    font-size: 11px;
+    font-size: var(--fs-xs);
     color: var(--ink-400);
   }
 
@@ -259,7 +259,7 @@
     background: transparent;
     color: var(--ink-300);
     font: inherit;
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     /* 最小 30px 高：低于这个值在 1440 宽的触控板上点不准（实测审计的
        smallTargets 里 20px 高的分段按钮是主要来源之一）。 */
     min-block-size: 30px;
@@ -273,7 +273,7 @@
 
   .factory-seg-btn:hover {
     color: var(--ink-50);
-    background: rgba(52, 211, 245, 0.08);
+    background: var(--t-cyan-400-a08);
   }
 
 
@@ -289,9 +289,9 @@
 
 
   .factory-seg-btn[data-active='true'] {
-    background: rgba(56, 211, 255, 0.16);
+    background: var(--t-cyan-500-a16);
     color: var(--cyan-300);
-    box-shadow: 0 0 0 1px rgba(56, 211, 255, 0.35) inset;
+    box-shadow: 0 0 0 1px var(--t-cyan-500-a35) inset;
   }
 
 
@@ -315,7 +315,7 @@
     background: var(--obsidian-850);
     color: var(--ink-200);
     font: inherit;
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     text-decoration: none;
     cursor: pointer;
     transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
@@ -326,7 +326,7 @@
   .factory-action:hover:not(:disabled) {
     border-color: var(--hairline-strong);
     color: var(--ink-50);
-    background: rgba(30, 44, 70, 0.72);
+    background: var(--t-active-a72);
   }
 
 
@@ -339,9 +339,9 @@
 
 
   .factory-action.is-primary {
-    border-color: rgba(47, 221, 160, 0.4);
+    border-color: var(--t-emerald-400-a40);
     color: var(--emerald-300);
-    background: rgba(47, 221, 160, 0.1);
+    background: var(--t-emerald-400-a10);
   }
 
 
@@ -361,9 +361,9 @@
     overflow: auto;
     padding: var(--space-3);
     border-radius: var(--radius-lg);
-    background: var(--obsidian-800);
+    background: var(--surface-panel);
     border: 1px solid var(--hairline-strong);
-    box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
+    box-shadow: 0 26px 60px -44px var(--t-black-a95), 0 1px 0 var(--t-white-a04) inset;
     scrollbar-width: thin;
   }
 
@@ -380,7 +380,7 @@
 
   .factory-dock-label {
     inline-size: 100%;
-    font-size: 10.5px;
+    font-size: var(--fs-xs);
     letter-spacing: 0.08em;
     text-transform: uppercase;
     color: var(--ink-500);
@@ -400,7 +400,7 @@
     background: var(--obsidian-900);
     color: var(--ink-200);
     font: inherit;
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
@@ -437,7 +437,7 @@
   .factory-dock-item[data-state='unknown_503'] i,
   .factory-dock-item[data-state='failed'] i,
   .factory-dock-item[data-state='folded'] i {
-    background: #8c87a8;
+    background: var(--t-unknown-400);
     box-shadow: none;
   }
 
@@ -451,14 +451,14 @@
 
 
   .factory-dock-item[data-active='true'] {
-    border-color: rgba(56, 211, 255, 0.5);
+    border-color: var(--t-cyan-500-a50);
     color: var(--cyan-300);
   }
 
 
 
   .factory-dock-empty {
-    font-size: 11px;
+    font-size: var(--fs-xs);
     color: var(--ink-400);
   }
 
@@ -491,20 +491,20 @@
     gap: 1px;
     padding: var(--space-2) var(--space-2);
     border-radius: 8px;
-    background: var(--obsidian-800);
-    border: 1px solid rgba(56, 211, 255, 0.32);
+    background: var(--surface-panel);
+    border: 1px solid var(--t-cyan-500-a32);
     color: var(--ink-200);
-    font-size: 11px;
+    font-size: var(--fs-xs);
     line-height: 1.45;
     white-space: nowrap;
-    box-shadow: 0 10px 26px -18px rgba(0, 0, 0, 0.9);
+    box-shadow: 0 10px 26px -18px var(--t-black-a90);
   }
 
 
 
   .factory-tip strong {
     color: var(--ink-50);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
   }
 
 
@@ -517,10 +517,10 @@
     max-inline-size: 168px;
     padding: var(--space-1) var(--space-2);
     border-radius: 6px;
-    background: var(--obsidian-800);
-    border: 1px solid rgba(56, 211, 255, 0.28);
+    background: var(--surface-panel);
+    border: 1px solid var(--t-cyan-500-a28);
     color: var(--ink-100);
-    font-size: 11px;
+    font-size: var(--fs-xs);
     line-height: 1.35;
     white-space: nowrap;
     text-align: center;
@@ -531,21 +531,21 @@
 
 
   .factory-room-plate[data-team='true'] {
-    border-color: rgba(255, 196, 92, 0.45);
+    border-color: var(--t-amber-400-a45);
   }
 
 
 
   .factory-room-plate[data-selected='true'] {
-    border-color: rgba(56, 211, 255, 0.9);
-    box-shadow: 0 0 0 1px rgba(56, 211, 255, 0.45), 0 0 22px -6px var(--cyan-glow);
+    border-color: var(--t-cyan-500-a90);
+    box-shadow: 0 0 0 1px var(--t-cyan-500-a45), 0 0 22px -6px var(--cyan-glow);
   }
 
 
 
   .factory-room-crown {
-    color: #ffc24b;
-    font-size: 11px;
+    color: var(--amber-solid);
+    font-size: var(--fs-xs);
     line-height: 1;
   }
 
@@ -566,32 +566,38 @@
     max-inline-size: 220px;
     padding: var(--space-1) var(--space-2);
     border-radius: 6px;
-    background: var(--obsidian-800);
-    border: 1px solid rgba(255, 196, 92, 0.34);
+    background: var(--surface-panel);
+    border: 1px solid var(--t-amber-400-a34);
     color: var(--state-attention-fg);
-    font-size: 11px;
+    font-size: var(--fs-xs);
     line-height: 1.4;
   }
 
   /* 空池（没有任何办公室）时立在大厅中央的引导牌。旧版这个类名没有任何样式，
      实测是一段裸文本直接压在画布上。 */
+  /* 空池（没有任何办公室）时立在大厅中央的引导牌。
+     drei 的 `<Html>` 在非 transform 模式下把内容挂在一个**宽度为 0** 的绝对定位
+     包裹层里（只负责 `translate3d` 定位）。只写 `max-inline-size: 380px` 时，收缩
+     到合适的可算宽度是 0，文字被挤成一列单字（Wave B 实测：78px 宽、469px 高、
+     每行一个字）。这里给出确定宽度并保留窄屏上限，卡片才恢复成横向说明牌。 */
   .factory-empty-hint {
     display: grid;
     gap: var(--space-1);
-    max-inline-size: 380px;
+    inline-size: 380px;
+    max-inline-size: min(380px, 92vw);
     padding: var(--space-3) var(--space-4);
     border-radius: var(--radius-md);
-    background: var(--obsidian-800);
-    border: 1px solid rgba(56, 211, 255, 0.32);
+    background: var(--surface-panel);
+    border: 1px solid var(--t-cyan-500-a32);
     color: var(--ink-300);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     line-height: 1.5;
     text-align: center;
   }
 
   .factory-empty-hint strong {
     color: var(--cyan-300);
-    font-size: 13px;
+    font-size: var(--fs-base);
   }
 
   /* ---- 街区卡片（每座街区唯一的一块 <Html>） ----
@@ -606,24 +612,24 @@
     max-inline-size: 236px;
     padding: var(--space-2);
     border-radius: var(--radius-sm);
-    background: var(--obsidian-800);
-    border: 1px solid rgba(56, 211, 255, 0.32);
+    background: var(--surface-panel);
+    border: 1px solid var(--t-cyan-500-a32);
     color: var(--ink-200);
-    font-size: 11px;
+    font-size: var(--fs-xs);
     line-height: 1.4;
     text-align: start;
     cursor: pointer;
-    box-shadow: 0 14px 30px -20px rgba(0, 0, 0, 0.95);
+    box-shadow: 0 14px 30px -20px var(--t-black-a95);
     transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
   }
 
   .factory-district-card[data-selected='true'] {
-    border-color: rgba(56, 211, 255, 0.9);
-    box-shadow: 0 0 0 1px rgba(56, 211, 255, 0.45), 0 0 22px -6px var(--cyan-glow);
+    border-color: var(--t-cyan-500-a90);
+    box-shadow: 0 0 0 1px var(--t-cyan-500-a45), 0 0 22px -6px var(--cyan-glow);
   }
 
   .factory-district-card[data-dark='true'] {
-    border-color: rgba(157, 152, 188, 0.4);
+    border-color: var(--t-unknown-300-a40);
     color: var(--state-unknown-fg);
   }
 
@@ -638,7 +644,7 @@
 
   .factory-district-head strong {
     color: var(--ink-50);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -676,7 +682,7 @@
 
   .factory-district-note {
     color: var(--ink-400);
-    font-size: 11px;
+    font-size: var(--fs-xs);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -698,31 +704,31 @@
     border: 1px solid var(--hairline);
     background: var(--obsidian-950);
     color: var(--ink-400);
-    font-size: 11px;
+    font-size: var(--fs-xs);
     line-height: 1.3;
     white-space: nowrap;
   }
 
   .factory-gate-cell strong {
     color: var(--ink-100);
-    font-size: 11px;
+    font-size: var(--fs-xs);
   }
 
-  .factory-gate-cell[data-state='passed'] { border-color: rgba(47, 221, 160, 0.45); color: var(--emerald-300); }
+  .factory-gate-cell[data-state='passed'] { border-color: var(--t-emerald-400-a45); color: var(--emerald-300); }
 
-  .factory-gate-cell[data-state='failed'] { border-color: rgba(255, 106, 118, 0.5); color: var(--state-danger-fg); }
+  .factory-gate-cell[data-state='failed'] { border-color: var(--t-danger-400-a50); color: var(--state-danger-fg); }
 
   /* 跳过与失败同色（设计稿 §6.2 / e2e 的计算色口径）。 */
-  .factory-gate-cell[data-state='skipped'] { border-color: rgba(255, 106, 118, 0.5); color: #ff8f9b; }
+  .factory-gate-cell[data-state='skipped'] { border-color: var(--t-danger-400-a50); color: var(--t-danger-300); }
 
-  .factory-gate-cell[data-state='missing'] { border-color: rgba(255, 196, 92, 0.4); color: var(--state-attention-fg); }
+  .factory-gate-cell[data-state='missing'] { border-color: var(--t-amber-400-a40); color: var(--state-attention-fg); }
 
   .factory-gate-cell[data-dark='true'] { color: var(--state-unknown-fg); }
 
 
 
   /* ---- 小屏适配：HUD 收窄、快选条横向滚动 ---- */
-  @media (max-width: 900px) {
+  @media (max-width: 1180px) {
     .factory-pill-tl,
     .factory-pill-tr {
       max-inline-size: calc(100vw - 32px);

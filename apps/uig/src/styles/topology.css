@@ -12,13 +12,13 @@
      ========================================================================== */
 
   :root {
-    --topo-edge-active: #34d3f5;
-    --topo-edge-idle: rgba(95, 230, 255, 0.42);
-    --topo-edge-queued: rgba(142, 159, 184, 0.55);
-    --topo-edge-blocked: #ff6a76;
-    --topo-edge-truncated: #ffc24b;
+    --topo-edge-active: var(--cyan-400);
+    --topo-edge-idle: var(--t-cyan-300-a42);
+    --topo-edge-queued: var(--t-ink-300-a55);
+    --topo-edge-blocked: var(--t-danger-400);
+    --topo-edge-truncated: var(--amber-solid);
     /* 状态未知：灰紫，绝不复用 warn（琥珀）或 danger（红）。 */
-    --topo-edge-unknown: #8c87a8;
+    --topo-edge-unknown: var(--t-unknown-400);
   }
 
 
@@ -94,7 +94,7 @@
     background: transparent;
     color: var(--ink-300);
     font: inherit;
-    font-size: 12.5px;
+    font-size: var(--fs-caption);
     font-weight: 600;
     cursor: pointer;
     transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
@@ -112,14 +112,14 @@
 
   .topo-tab:hover {
     color: var(--ink-100);
-    background: rgba(52, 211, 245, 0.08);
+    background: var(--t-cyan-400-a08);
   }
 
 
 
   .topo-tab[data-active='true'] {
-    border-color: rgba(52, 211, 245, 0.34);
-    background: linear-gradient(90deg, rgba(52, 211, 245, 0.16), rgba(52, 211, 245, 0.04));
+    border-color: var(--t-cyan-400-a34);
+    background: linear-gradient(90deg, var(--t-cyan-400-a16), var(--t-cyan-400-a04));
     color: var(--ink-50);
   }
 
@@ -150,13 +150,13 @@
     border-radius: var(--radius-xs);
     background: var(--surface-inset);
     color: var(--ink-100);
-    font: 12.5px/1.4 var(--font-mono);
+    font: var(--fs-caption)/1.4 var(--font-mono);
   }
 
 
 
   .topo-task-picker input:focus-visible {
-    outline: 2px solid rgba(52, 211, 245, 0.55);
+    outline: 2px solid var(--t-cyan-400-a55);
     outline-offset: 1px;
   }
 
@@ -165,7 +165,7 @@
   .topo-toolbar-note {
     margin: 0;
     color: var(--ink-400);
-    font-size: 12px;
+    font-size: var(--fs-sm);
     line-height: 1.6;
   }
 
@@ -189,14 +189,14 @@
   .topo-hint strong {
     display: block;
     color: var(--ink-100);
-    font-size: 13.5px;
+    font-size: var(--fs-body);
   }
 
 
 
   .topo-hint p {
     margin: 4px 0 0;
-    font-size: 12.5px;
+    font-size: var(--fs-caption);
   }
 
 
@@ -204,7 +204,7 @@
   .topo-foot {
     margin: 0;
     color: var(--ink-400);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
   }
 
 
@@ -239,8 +239,8 @@
     border: 1px solid var(--hairline);
     border-radius: var(--radius-lg);
     background:
-      radial-gradient(760px 420px at 16% -8%, rgba(52, 211, 245, 0.075), transparent 64%),
-      radial-gradient(620px 380px at 92% 104%, rgba(47, 221, 160, 0.055), transparent 62%),
+      radial-gradient(760px 420px at 16% -8%, var(--t-cyan-400-a07), transparent 64%),
+      radial-gradient(620px 380px at 92% 104%, var(--t-emerald-400-a05), transparent 62%),
       var(--obsidian-950);
     box-shadow: var(--shadow-panel);
     overflow: hidden;
@@ -253,12 +253,12 @@
     --xy-edge-stroke-width: 1.6;
     --xy-handle-background-color: transparent;
     --xy-handle-border-color: transparent;
-    --xy-controls-button-background-color: rgba(14, 21, 37, 0.92);
-    --xy-controls-button-background-color-hover: rgba(22, 33, 54, 0.98);
+    --xy-controls-button-background-color: var(--t-card-a92);
+    --xy-controls-button-background-color-hover: var(--t-hover-strong-a98);
     --xy-controls-button-color: var(--ink-200);
     --xy-controls-button-color-hover: var(--ink-50);
     --xy-controls-button-border-color: var(--hairline);
-    --xy-minimap-background-color: rgba(7, 11, 18, 0.9);
+    --xy-minimap-background-color: var(--t-page-a90);
     background: transparent;
   }
 
@@ -276,7 +276,7 @@
     height: 100%;
     padding: 24px;
     color: var(--ink-400);
-    font-size: 12.5px;
+    font-size: var(--fs-caption);
     text-align: center;
   }
 
@@ -309,14 +309,14 @@
   }
 
   .topo-minimap .react-flow__minimap-node {
-    stroke: rgba(5, 8, 15, 0.85);
+    stroke: var(--t-deep-a85);
     stroke-width: 2;
     opacity: 1;
   }
 
   /* 视口框：亮青实线，位置一眼可辨。 */
   .topo-minimap .react-flow__minimap-mask {
-    fill: rgba(5, 8, 15, 0.55);
+    fill: var(--t-deep-a55);
     stroke: var(--cyan-300);
     stroke-width: 1.5;
   }
@@ -337,7 +337,7 @@
     padding: 6px 10px;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-xs);
-    background: rgba(7, 11, 18, 0.92);
+    background: var(--t-page-a92);
     pointer-events: none;
   }
 
@@ -348,7 +348,7 @@
     align-items: center;
     gap: 5px;
     color: var(--ink-400);
-    font-size: 10.5px;
+    font-size: var(--fs-xs);
     white-space: nowrap;
   }
 
@@ -375,10 +375,10 @@
     padding: 11px 12px;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-md);
-    background: linear-gradient(180deg, rgba(17, 27, 46, 0.94), rgba(10, 15, 25, 0.94));
-    box-shadow: 0 18px 44px -30px rgba(0, 0, 0, 0.95);
+    background: linear-gradient(180deg, var(--t-hover-a94), var(--t-raised-a94));
+    box-shadow: 0 18px 44px -30px var(--t-black-a95);
     color: var(--ink-200);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     overflow: hidden;
     transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
   }
@@ -387,31 +387,31 @@
 
   /* 强调色只改「描边 + 图标」，不改整卡底色：画面暗部要占 70% 以上。 */
   .topo-node[data-accent='cyan'] {
-    border-color: rgba(52, 211, 245, 0.28);
+    border-color: var(--t-cyan-400-a28);
   }
 
 
 
   .topo-node[data-accent='violet'] {
-    border-color: rgba(155, 123, 255, 0.28);
+    border-color: var(--t-violet-400-a28);
   }
 
 
 
   .topo-node[data-accent='emerald'] {
-    border-color: rgba(47, 221, 160, 0.26);
+    border-color: var(--t-emerald-400-a26);
   }
 
 
 
   .topo-node[data-accent='amber'] {
-    border-color: rgba(255, 196, 92, 0.26);
+    border-color: var(--t-amber-400-a26);
   }
 
 
 
   .topo-node[data-unknown='true'] {
-    border-color: rgba(140, 135, 168, 0.42);
+    border-color: var(--t-unknown-400-a42);
     /* 熄灯：整体降饱和 + 降亮度，让「未知」在一屏里一眼可辨。 */
     filter: saturate(0.35) brightness(0.82);
   }
@@ -419,15 +419,15 @@
 
 
   .react-flow__node:hover .topo-node {
-    border-color: rgba(95, 230, 255, 0.55);
-    box-shadow: 0 0 0 1px rgba(52, 211, 245, 0.42), 0 22px 50px -32px var(--cyan-glow);
+    border-color: var(--t-cyan-300-a55);
+    box-shadow: 0 0 0 1px var(--t-cyan-400-a42), 0 22px 50px -32px var(--cyan-glow);
   }
 
 
 
   .react-flow__node.selected .topo-node {
-    border-color: rgba(52, 211, 245, 0.8);
-    box-shadow: 0 0 0 1px rgba(52, 211, 245, 0.6), 0 0 28px -10px var(--cyan-glow);
+    border-color: var(--t-cyan-400-a80);
+    box-shadow: 0 0 0 1px var(--t-cyan-400-a60), 0 0 28px -10px var(--cyan-glow);
   }
 
 
@@ -444,7 +444,7 @@
   .topo-node-head h3 {
     margin: 0;
     color: var(--ink-50);
-    font-size: 12.5px;
+    font-size: var(--fs-caption);
     font-weight: 640;
     letter-spacing: 0.005em;
     white-space: nowrap;
@@ -458,28 +458,28 @@
     width: 20px;
     height: 20px;
     border-radius: var(--radius-xs);
-    background: rgba(52, 211, 245, 0.12);
+    background: var(--t-cyan-400-a12);
     color: var(--cyan-300);
   }
 
 
 
   .topo-node[data-accent='violet'] .topo-node-icon {
-    background: rgba(155, 123, 255, 0.14);
-    color: #b8a4ff;
+    background: var(--t-violet-400-a14);
+    color: var(--t-violet-300);
   }
 
 
 
   .topo-node[data-accent='emerald'] .topo-node-icon {
-    background: rgba(47, 221, 160, 0.12);
+    background: var(--t-emerald-400-a12);
     color: var(--emerald-300);
   }
 
 
 
   .topo-node[data-accent='amber'] .topo-node-icon {
-    background: rgba(255, 196, 92, 0.13);
+    background: var(--t-amber-400-a13);
     color: var(--state-attention-fg);
   }
 
@@ -491,7 +491,7 @@
     border: 1px solid var(--hairline);
     border-radius: 999px;
     color: var(--ink-300);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     white-space: nowrap;
   }
 
@@ -525,7 +525,7 @@
   .topo-sub {
     margin: 0;
     color: var(--ink-400);
-    font-size: 10.5px;
+    font-size: var(--fs-xs);
     line-height: 1.45;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -536,7 +536,7 @@
 
   .topo-code {
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     color: var(--ink-300);
   }
 
@@ -548,13 +548,13 @@
     align-items: center;
     gap: 5px;
     color: var(--ink-400);
-    font-size: 10px;
+    font-size: var(--fs-xs);
   }
 
 
 
   .topo-unavailable {
-    color: #8c87a8;
+    color: var(--t-unknown-400);
     font-size: inherit;
     font-family: inherit;
   }
@@ -587,7 +587,7 @@
 
   .topo-metric-label {
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     white-space: nowrap;
   }
 
@@ -595,7 +595,7 @@
 
   .topo-metric-value {
     color: var(--ink-50);
-    font-size: 15px;
+    font-size: var(--fs-md);
     font-variant-numeric: tabular-nums;
     font-weight: 620;
     line-height: 1.15;
@@ -606,7 +606,7 @@
   .topo-metric-value small {
     margin-left: 1px;
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     font-weight: 500;
   }
 
@@ -629,7 +629,7 @@
     align-items: center;
     gap: 4px;
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     white-space: nowrap;
   }
 
@@ -691,7 +691,7 @@
   .topo-pool-bar {
     height: 5px;
     border-radius: 999px;
-    background: rgba(120, 168, 214, 0.14);
+    background: var(--t-hairline-a14);
     overflow: hidden;
   }
 
@@ -701,7 +701,7 @@
     display: block;
     height: 100%;
     border-radius: inherit;
-    background: linear-gradient(90deg, rgba(52, 211, 245, 0.55), var(--cyan-300));
+    background: linear-gradient(90deg, var(--t-cyan-400-a55), var(--cyan-300));
   }
 
 
@@ -709,7 +709,7 @@
   .topo-pool-note {
     margin: 0;
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
   }
 
@@ -717,8 +717,8 @@
 
   .topo-scope {
     margin-left: 6px;
-    color: #8c87a8;
-    font-size: 9px;
+    color: var(--t-unknown-400);
+    font-size: var(--fs-xs);
   }
 
 
@@ -740,14 +740,14 @@
     width: 9px;
     height: 9px;
     border-radius: 2px;
-    border: 1px solid rgba(120, 168, 214, 0.22);
-    background: rgba(120, 168, 214, 0.08);
+    border: 1px solid var(--t-hairline-a22);
+    background: var(--t-hairline-a08);
   }
 
 
 
   .topo-slot[data-state='busy'] {
-    border-color: rgba(47, 221, 160, 0.5);
+    border-color: var(--t-emerald-400-a50);
     background: var(--emerald-400);
     box-shadow: 0 0 6px -1px var(--emerald-glow);
   }
@@ -756,14 +756,14 @@
 
   .topo-slot[data-state='draining'] {
     border-color: var(--state-attention-line);
-    background: rgba(255, 196, 92, 0.55);
+    background: var(--t-amber-400-a55);
   }
 
 
 
   .topo-slot[data-state='lost'] {
-    border-color: rgba(140, 135, 168, 0.4);
-    background: rgba(140, 135, 168, 0.28);
+    border-color: var(--t-unknown-400-a40);
+    background: var(--t-unknown-400-a28);
   }
 
 
@@ -771,7 +771,7 @@
   .topo-slot-more {
     margin-left: 3px;
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
   }
 
 
@@ -794,7 +794,7 @@
     display: flex;
     align-items: center;
     gap: 6px;
-    font-size: 10px;
+    font-size: var(--fs-xs);
     white-space: nowrap;
   }
 
@@ -803,7 +803,7 @@
   .topo-port-link {
     color: var(--cyan-300);
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     text-decoration: none;
   }
 
@@ -838,7 +838,7 @@
     border: 1px solid var(--hairline);
     border-radius: var(--radius-xs);
     color: var(--ink-300);
-    font-size: 9px;
+    font-size: var(--fs-xs);
     line-height: 1.3;
   }
 
@@ -854,7 +854,7 @@
 
 
   .topo-gates .topo-gate-chip > strong {
-    font-size: 9px;
+    font-size: var(--fs-xs);
     font-weight: 620;
   }
 
@@ -896,11 +896,11 @@
     gap: 5px;
     margin: 0;
     padding: 5px 7px;
-    border: 1px dashed rgba(140, 135, 168, 0.5);
+    border: 1px dashed var(--t-unknown-400-a50);
     border-radius: var(--radius-xs);
-    background: rgba(140, 135, 168, 0.1);
-    color: #a9a4c2;
-    font-size: 10px;
+    background: var(--t-unknown-400-a10);
+    color: var(--t-unknown-200);
+    font-size: var(--fs-xs);
     min-width: 0;
   }
 
@@ -917,7 +917,7 @@
     text-overflow: ellipsis;
     white-space: nowrap;
     font-style: normal;
-    color: #8c87a8;
+    color: var(--t-unknown-400);
   }
 
 
@@ -933,9 +933,9 @@
     padding: 10px 12px;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-md);
-    background: linear-gradient(180deg, rgba(17, 27, 46, 0.94), rgba(10, 15, 25, 0.95));
+    background: linear-gradient(180deg, var(--t-hover-a94), var(--t-raised-a95));
     color: var(--ink-200);
-    box-shadow: 0 18px 44px -30px rgba(0, 0, 0, 0.95);
+    box-shadow: 0 18px 44px -30px var(--t-black-a95);
     overflow: hidden;
     transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
   }
@@ -943,23 +943,23 @@
 
 
   .topo-task[data-selected='true'] {
-    border-color: rgba(52, 211, 245, 0.8);
-    box-shadow: 0 0 0 1px rgba(52, 211, 245, 0.55), 0 0 26px -10px var(--cyan-glow);
+    border-color: var(--t-cyan-400-a80);
+    box-shadow: 0 0 0 1px var(--t-cyan-400-a55), 0 0 26px -10px var(--cyan-glow);
   }
 
 
 
   /* Leader：金冠。这是唯一允许的「金色主体」，别处一律青蓝/翡翠。 */
   .topo-task-leader {
-    border-color: rgba(255, 196, 92, 0.5);
-    background: linear-gradient(180deg, rgba(38, 30, 16, 0.9), rgba(12, 15, 25, 0.95));
+    border-color: var(--t-amber-400-a50);
+    background: linear-gradient(180deg, var(--t-amber-tint-a90), var(--t-raised-slate-a95));
   }
 
 
 
   .topo-task-leader[data-selected='true'] {
-    border-color: rgba(255, 196, 92, 0.85);
-    box-shadow: 0 0 0 1px rgba(255, 196, 92, 0.5), 0 0 30px -12px rgba(255, 194, 75, 0.5);
+    border-color: var(--t-amber-400-a85);
+    box-shadow: 0 0 0 1px var(--t-amber-400-a50), 0 0 30px -12px var(--t-amber-500-a50);
   }
 
 
@@ -991,7 +991,7 @@
 
 
   .topo-task[data-state='queued'] {
-    border-left: 3px solid rgba(142, 159, 184, 0.55);
+    border-left: 3px solid var(--t-ink-300-a55);
   }
 
 
@@ -1013,7 +1013,7 @@
     border-radius: 999px;
     border: 1px solid var(--hairline);
     color: var(--ink-300);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     font-weight: 600;
     white-space: nowrap;
   }
@@ -1021,15 +1021,15 @@
 
 
   .topo-task-role[data-role='leader'] {
-    border-color: rgba(255, 196, 92, 0.45);
-    background: rgba(255, 196, 92, 0.12);
+    border-color: var(--t-amber-400-a45);
+    background: var(--t-amber-400-a12);
     color: var(--state-attention-fg);
   }
 
 
 
   .topo-task-role[data-role='group'] {
-    border-color: rgba(95, 230, 255, 0.35);
+    border-color: var(--t-cyan-300-a35);
     color: var(--cyan-300);
   }
 
@@ -1044,7 +1044,7 @@
   .topo-task-title {
     margin: 0;
     color: var(--ink-50);
-    font-size: 12px;
+    font-size: var(--fs-sm);
     font-weight: 620;
     line-height: 1.35;
     display: -webkit-box;
@@ -1059,7 +1059,7 @@
   .topo-task-workflow {
     margin: 0;
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -1078,7 +1078,7 @@
   .topo-task-progress {
     height: 4px;
     border-radius: 999px;
-    background: rgba(120, 168, 214, 0.14);
+    background: var(--t-hairline-a14);
     overflow: hidden;
   }
 
@@ -1088,20 +1088,20 @@
     display: block;
     height: 100%;
     border-radius: inherit;
-    background: rgba(142, 159, 184, 0.6);
+    background: var(--t-ink-300-a60);
     transition: width var(--dur-base) var(--ease-out);
   }
 
 
 
   .topo-task-progress-fill[data-state='running'] {
-    background: linear-gradient(90deg, rgba(52, 211, 245, 0.5), var(--cyan-300));
+    background: linear-gradient(90deg, var(--t-cyan-400-a50), var(--cyan-300));
   }
 
 
 
   .topo-task-progress-fill[data-state='done'] {
-    background: linear-gradient(90deg, rgba(47, 221, 160, 0.5), var(--emerald-400));
+    background: linear-gradient(90deg, var(--t-emerald-400-a50), var(--emerald-400));
   }
 
 
@@ -1118,7 +1118,7 @@
     gap: 4px 8px;
     margin: 0;
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     font-variant-numeric: tabular-nums;
   }
 
@@ -1149,8 +1149,8 @@
     justify-items: center;
     gap: 4px;
     border-style: dashed;
-    border-color: rgba(255, 196, 92, 0.55);
-    background: rgba(255, 196, 92, 0.08);
+    border-color: var(--t-amber-400-a55);
+    background: var(--t-amber-400-a08);
     color: var(--state-attention-fg);
     text-align: center;
   }
@@ -1158,15 +1158,15 @@
 
 
   .topo-task-more strong {
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
   }
 
 
 
   .topo-task-more p {
     margin: 0;
-    color: rgba(255, 217, 145, 0.85);
-    font-size: 9.5px;
+    color: var(--t-amber-200-a85);
+    font-size: var(--fs-xs);
     line-height: 1.4;
   }
 
@@ -1187,7 +1187,7 @@
 
   .topo-edge-active {
     stroke-dasharray: none;
-    filter: drop-shadow(0 0 4px rgba(52, 211, 245, 0.55));
+    filter: drop-shadow(0 0 4px var(--t-cyan-400-a55));
   }
 
 
@@ -1206,7 +1206,7 @@
 
   .topo-edge-blocked {
     stroke-width: 2;
-    filter: drop-shadow(0 0 4px rgba(255, 106, 118, 0.45));
+    filter: drop-shadow(0 0 4px var(--t-danger-400-a45));
   }
 
 
@@ -1238,9 +1238,9 @@
     padding: 1px 6px;
     border: 1px solid var(--hairline);
     border-radius: 999px;
-    background: rgba(7, 11, 18, 0.9);
+    background: var(--t-page-a90);
     color: var(--ink-400);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     white-space: nowrap;
     pointer-events: none;
   }
@@ -1248,22 +1248,22 @@
 
 
   .topo-edge-label[data-kind='blocked'] {
-    border-color: rgba(255, 106, 118, 0.45);
+    border-color: var(--t-danger-400-a45);
     color: var(--state-danger-fg);
   }
 
 
 
   .topo-edge-label[data-kind='truncated'] {
-    border-color: rgba(255, 196, 92, 0.45);
+    border-color: var(--t-amber-400-a45);
     color: var(--state-attention-fg);
   }
 
 
 
   .topo-edge-label[data-kind='unknown'] {
-    border-color: rgba(140, 135, 168, 0.45);
-    color: #a9a4c2;
+    border-color: var(--t-unknown-400-a45);
+    color: var(--t-unknown-200);
   }
 
 
@@ -1271,7 +1271,7 @@
   /* 图例里的小线段复用同一套语义色。 */
   .topo-legend-line.topo-edge-active {
     border-top-color: var(--topo-edge-active);
-    filter: drop-shadow(0 0 4px rgba(52, 211, 245, 0.55));
+    filter: drop-shadow(0 0 4px var(--t-cyan-400-a55));
   }
 
 
@@ -1335,8 +1335,8 @@
     padding: 14px;
     border: 1px solid var(--hairline-strong);
     border-radius: var(--radius-lg);
-    background: var(--surface-glass);
-    backdrop-filter: blur(14px);
+    /* ACP §2.0：常驻详情条用实体暗面，不做实时背景模糊。 */
+    background: var(--surface-panel);
     box-shadow: var(--shadow-panel);
     overflow: auto;
   }
@@ -1355,7 +1355,7 @@
   .topo-inspector-head h3 {
     margin: 2px 0 0;
     color: var(--ink-50);
-    font-size: 13.5px;
+    font-size: var(--fs-body);
     font-weight: 640;
     line-height: 1.35;
     overflow-wrap: anywhere;
@@ -1369,16 +1369,16 @@
     border: 1px solid var(--hairline);
     border-radius: 999px;
     color: var(--ink-300);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     font-weight: 600;
   }
 
 
 
   .topo-inspector-tone[data-tone='unknown'] {
-    border-color: rgba(140, 135, 168, 0.5);
-    background: rgba(140, 135, 168, 0.12);
-    color: #a9a4c2;
+    border-color: var(--t-unknown-400-a50);
+    background: var(--t-unknown-400-a12);
+    color: var(--t-unknown-200);
   }
 
 
@@ -1419,11 +1419,11 @@
   .topo-inspector-stale {
     margin: 0;
     padding: 7px 9px;
-    border: 1px dashed rgba(140, 135, 168, 0.5);
+    border: 1px dashed var(--t-unknown-400-a50);
     border-radius: var(--radius-xs);
-    background: rgba(140, 135, 168, 0.08);
-    color: #a9a4c2;
-    font-size: 10.5px;
+    background: var(--t-unknown-400-a08);
+    color: var(--t-unknown-200);
+    font-size: var(--fs-xs);
     line-height: 1.5;
   }
 
@@ -1455,7 +1455,7 @@
 
   .topo-inspector-row dt {
     color: var(--ink-400);
-    font-size: 10px;
+    font-size: var(--fs-xs);
   }
 
 
@@ -1463,7 +1463,7 @@
   .topo-inspector-row dd {
     margin: 0;
     color: var(--ink-200);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     line-height: 1.5;
     overflow-wrap: anywhere;
   }
@@ -1472,7 +1472,7 @@
 
   .topo-inspector-row dd code {
     font-family: var(--font-mono);
-    font-size: 10.5px;
+    font-size: var(--fs-xs);
     color: var(--ink-100);
   }
 
@@ -1481,7 +1481,7 @@
   .topo-inspector-note {
     margin: 4px 0 0;
     color: var(--ink-400);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     line-height: 1.5;
   }
 
@@ -1494,7 +1494,7 @@
     gap: 8px;
     margin-top: 3px;
     color: var(--ink-400);
-    font-size: 10px;
+    font-size: var(--fs-xs);
   }
 
 
@@ -1508,7 +1508,7 @@
 
   .topo-inspector-meta code {
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: var(--fs-xs);
   }
 
 
@@ -1519,14 +1519,14 @@
     align-items: center;
     gap: 8px;
     padding: 2px 0;
-    font-size: 10.5px;
+    font-size: var(--fs-xs);
   }
 
 
 
   .topo-inspector-slot code {
     font-family: var(--font-mono);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     color: var(--ink-100);
   }
 
@@ -1551,7 +1551,7 @@
     border: 1px solid var(--hairline);
     border-radius: 999px;
     color: var(--ink-300);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     white-space: nowrap;
   }
 
@@ -1580,7 +1580,7 @@
 
 
   .topo-tag[data-selected='true'] {
-    border-color: rgba(52, 211, 245, 0.5);
+    border-color: var(--t-cyan-400-a50);
     color: var(--cyan-300);
   }
 
@@ -1594,9 +1594,9 @@
     padding: 7px 10px;
     border: 1px solid var(--hairline-strong);
     border-radius: var(--radius-xs);
-    background: rgba(52, 211, 245, 0.08);
+    background: var(--t-cyan-400-a08);
     color: var(--ink-100);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     font-weight: 600;
     text-decoration: none;
   }
@@ -1604,7 +1604,7 @@
 
 
   .topo-inspector-jump:hover {
-    background: rgba(52, 211, 245, 0.16);
+    background: var(--t-cyan-400-a16);
     color: var(--ink-50);
   }
 
@@ -1621,18 +1621,18 @@
     justify-content: center;
     gap: 5px;
     padding: 7px 10px;
-    border: 1px solid rgba(47, 221, 160, 0.4);
+    border: 1px solid var(--t-emerald-400-a40);
     border-radius: var(--radius-xs);
-    background: rgba(47, 221, 160, 0.1);
+    background: var(--t-emerald-400-a10);
     color: var(--emerald-300);
-    font-size: 11.5px;
+    font-size: var(--fs-sm);
     font-weight: 600;
     cursor: pointer;
     transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
   }
 
   .topo-inspector-persona:hover {
-    background: rgba(47, 221, 160, 0.18);
+    background: var(--t-emerald-400-a18);
     color: var(--emerald-300);
     filter: brightness(1.12);
   }
@@ -1647,7 +1647,7 @@
 
   .topo-toolbar-persona-hint {
     color: var(--ink-500);
-    font-size: 10px;
+    font-size: var(--fs-xs);
     line-height: 1.45;
   }
 
@@ -1656,7 +1656,7 @@
   .topo-inspector-foot {
     margin: 0;
     color: var(--ink-500);
-    font-size: 9.5px;
+    font-size: var(--fs-xs);
     line-height: 1.5;
   }
 
@@ -1666,7 +1666,7 @@
      窄屏与动效降级
      -------------------------------------------------------------------------- */
 
-  @media (max-width: 1100px) {
+  @media (max-width: 1180px) {
     .topo-stage[data-with-inspector='true'] {
       grid-template-columns: minmax(0, 1fr);
     }
