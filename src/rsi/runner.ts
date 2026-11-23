@@ -4,7 +4,7 @@ import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promise
 import { dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { promisify } from 'node:util';
-import type { Pool } from 'pg';
+import type { Pool, PoolClient } from 'pg';
 import { continuousTopics, isContinuousStage, isPatchStage, isPathAllowed, isScopedStage, scopedTopic, aapPhase02Brief, aapPhase03Brief, aapPhase04Brief, aapPhase05Brief, aapPhase06Brief, aapPhase07Brief, aapPhase08Brief, aapRoadmapBrief, edits, expectedChanges, canonical, roadmapComplete, type StageId } from './plan.ts';
 import { PgRoadmap, RoadmapConflict } from './roadmap.ts';
 import { PgLedger } from '../postgres/ledger.ts';
@@ -352,8 +352,217 @@ export interface RsiRunOptions {
   readonly evaluator?: TrustedEvaluator;
 }
 
-export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOptions = {}) {
-  const root = await realpath(process.cwd());
+/**
+ * 可注入依赖的监督进程选项（M7 P1-9 测试入口）。
+ *
+ * `runRsi` 与 `runRsiTickOnce` 共用 `createRsiSupervisor`，因此单测驱动的就是生产
+ * 同一条 `tick`，而不是另写一份影子状态机。测试注入 `git` / `root` / `rsiRoot`
+ * 只为把宿主仓指纹与工作树路径隔离到临时目录，其余判定逻辑一字不改。
+ */
+export interface RsiSupervisorOptions extends RsiRunOptions {
+  /** 注入 git 执行器；默认走受控的 `AAP_RSI_GIT` 绝对路径。 */
+  readonly git?: (args: string[], cwd?: string) => Promise<string>;
+  /** 注入仓库根；默认 `realpath(process.cwd())`。 */
+  readonly root?: string;
+  /** 注入 RSI 工作根；默认 `<root>/.local/rsi`。 */
+  readonly rsiRoot?: string;
+}
+
+// ---------------------------------------------------------------------------
+// 阶段状态跃迁：同事务写入不可变账本（P1-9）
+//
+// 此前每个状态写入都是一条裸 `UPDATE rsi_stages SET state=...`：写入之后没有任何
+// 历史，事后无法回答「这一行是何时、因为什么、由哪个评测回执推进的」。这两个助手
+// 把「改当前状态」与「追加一条只追加账本」放进**同一个事务**，先 `FOR UPDATE`
+// 锁住行再判定守卫，因此并发 tick 也不会出现「状态改了但账本没落」或反之。
+//
+// `rsi_stage_transitions` 由迁移 017 建立；在尚未迁移的旧库上（极端兼容），账本
+// 写入会如实跳过而不是让整个 tick 失败——状态跃迁本身仍然生效。
+// ---------------------------------------------------------------------------
+
+export interface StageTransitionWrites {
+  readonly reviewId?: string | null;
+  readonly candidateSha?: string | null;
+  readonly threadId?: string | null;
+  readonly projectId?: string | null;
+  readonly evidence?: Record<string, unknown>;
+  /** true=用该 JSON 覆盖 evidence；false/缺省=与既有 evidence 浅合并。 */
+  readonly replaceEvidence?: boolean;
+}
+
+export interface StageTransitionRequest {
+  readonly stage: string;
+  readonly toState: string;
+  readonly reason?: string;
+  /** 只在当前 state 等于该值时生效；不匹配则不写并返回 false。 */
+  readonly fromState?: string;
+  /** 只在当前 candidate_sha 等于该值时生效；不匹配则不写并返回 false。 */
+  readonly expectCandidateSha?: string;
+  readonly writes?: StageTransitionWrites;
+  /** 账本记录的 review_id；缺省取 writes.reviewId 或当前行。 */
+  readonly reviewId?: string | null;
+  /** 账本记录的 candidate_sha；缺省取 writes.candidateSha 或当前行。 */
+  readonly candidateSha?: string | null;
+  /** 复用调用方事务连接（调用方负责 BEGIN/COMMIT）。 */
+  readonly client?: PoolClient;
+}
+
+interface StageStateRow {
+  state: string;
+  review_id: string | null;
+  candidate_sha: string | null;
+}
+
+async function stageTransitionsPresent(db: PoolClient): Promise<boolean> {
+  const { rows: [row] } = await db.query<{ present: boolean }>(
+    "SELECT to_regclass(format('%I.%I', current_schema(), 'rsi_stage_transitions')) IS NOT NULL AS present",
+  );
+  return row?.present === true;
+}
+
+/**
+ * 只追加一条阶段跃迁账本。状态不变、仅补证据时也可以用它留痕。
+ * 迁移 017 尚未应用时返回 false（不高估已落账）。
+ */
+export async function appendStageTransition(
+  db: PoolClient,
+  input: {
+    readonly stage: string;
+    readonly fromState: string | null;
+    readonly toState: string;
+    readonly reason?: string;
+    readonly reviewId?: string | null;
+    readonly candidateSha?: string | null;
+  },
+): Promise<boolean> {
+  if (!await stageTransitionsPresent(db)) return false;
+  await db.query(
+    `INSERT INTO rsi_stage_transitions(stage, from_state, to_state, reason, review_id, candidate_sha)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [input.stage, input.fromState, input.toState, input.reason ?? '',
+      input.reviewId ?? null, input.candidateSha ?? null]);
+  return true;
+}
+
+/**
+ * 原子地推进阶段状态并落账本。
+ *
+ * 守卫在行锁内判定：`fromState` / `expectCandidateSha` 不匹配时整条语句不生效并
+ * 返回 false，调用方据此得知「这一行已被别人推进」。这保留了原先带 WHERE 守卫的
+ * 单条 UPDATE 的语义，同时保证状态与账本不会一先一后。
+ */
+export async function transitionStageState(
+  pool: Pool,
+  request: StageTransitionRequest,
+): Promise<boolean> {
+  if (typeof request.stage !== 'string' || request.stage === '') {
+    throw new Error('状态跃迁需要阶段标识。');
+  }
+  if (typeof request.toState !== 'string' || request.toState === '') {
+    throw new Error('状态跃迁需要目标状态。');
+  }
+  const own = request.client === undefined;
+  const db = request.client ?? await pool.connect();
+  let open = false;
+  try {
+    if (own) {
+      await db.query('BEGIN');
+      open = true;
+    }
+    const { rows: [current] } = await db.query<StageStateRow>(
+      'SELECT state, review_id, candidate_sha FROM rsi_stages WHERE stage=$1 FOR UPDATE',
+      [request.stage]);
+    if (!current) {
+      if (open) await db.query('ROLLBACK');
+      open = false;
+      return false;
+    }
+    if (request.fromState !== undefined && current.state !== request.fromState) {
+      if (open) await db.query('COMMIT');
+      open = false;
+      return false;
+    }
+    if (request.expectCandidateSha !== undefined &&
+        current.candidate_sha !== request.expectCandidateSha) {
+      if (open) await db.query('COMMIT');
+      open = false;
+      return false;
+    }
+
+    const writes = request.writes ?? {};
+    const assignments: string[] = ['state=$2', 'updated_at=now()'];
+    const values: unknown[] = [request.stage, request.toState];
+    const push = (fragment: string, value: unknown) => {
+      values.push(value);
+      assignments.push(fragment.replace('?', `$${values.length}`));
+    };
+    if (writes.reviewId !== undefined) push('review_id=?', writes.reviewId);
+    if (writes.candidateSha !== undefined) push('candidate_sha=?', writes.candidateSha);
+    if (writes.threadId !== undefined) push('thread_id=?', writes.threadId);
+    if (writes.projectId !== undefined) push('project_id=?', writes.projectId);
+    if (writes.evidence !== undefined) {
+      push(writes.replaceEvidence
+        ? 'evidence=?::jsonb'
+        : "evidence=COALESCE(evidence,'{}'::jsonb) || ?::jsonb", JSON.stringify(writes.evidence));
+    }
+    await db.query(
+      `UPDATE rsi_stages SET ${assignments.join(', ')} WHERE stage=$1`, values);
+
+    await appendStageTransition(db, {
+      stage: request.stage,
+      fromState: current.state,
+      toState: request.toState,
+      reason: request.reason,
+      reviewId: request.reviewId ?? writes.reviewId ?? current.review_id,
+      candidateSha: request.candidateSha ?? writes.candidateSha ?? current.candidate_sha,
+    });
+
+    if (own) {
+      await db.query('COMMIT');
+      open = false;
+    }
+    return true;
+  } catch (error) {
+    if (open) await db.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    if (own) db.release();
+  }
+}
+
+/**
+ * 记录一条「状态由权威评测推进到 approved」的账本行。
+ *
+ * `promoteRsi`（src/rsi/store.ts，属 TCB 不可自改模块）在事务内自行完成
+ * review→approved，无法复用 `transitionStageState`；这里在晋级成功后补一条只追加
+ * 账本，让 approved 同样可追溯。写账本失败不回滚晋级本身（晋级已由权威评测行
+ * 决定），但会抛出真实错误而不是静默吞掉。
+ */
+export async function recordPromotionTransition(
+  pool: Pool,
+  stage: string,
+  candidateSha: string,
+): Promise<void> {
+  const db = await pool.connect();
+  try {
+    const { rows: [row] } = await db.query<StageStateRow>(
+      'SELECT state, review_id, candidate_sha FROM rsi_stages WHERE stage=$1', [stage]);
+    if (!row) return;
+    await appendStageTransition(db, {
+      stage,
+      fromState: 'review',
+      toState: row.state,
+      reason: '权威独立评测通过，自动晋级',
+      reviewId: row.review_id,
+      candidateSha: candidateSha || row.candidate_sha,
+    });
+  } finally {
+    db.release();
+  }
+}
+
+export async function createRsiSupervisor(pool: Pool, options: RsiSupervisorOptions = {}) {
+  const root = options.root ?? await realpath(process.cwd());
   const goalFile = process.env.AAP_RSI_GOAL_FILE;
   type GoalPolicy = Awaited<ReturnType<typeof loadImprovementGoal>>;
   let policy: GoalPolicy | null | undefined;
@@ -366,7 +575,7 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       return null;
     });
   };
-  const rsiRoot = join(root, '.local', 'rsi');
+  const rsiRoot = options.rsiRoot ?? join(root, '.local', 'rsi');
   await mkdir(rsiRoot, { recursive: true });
   const hooks = join(rsiRoot, 'empty-hooks');
   await mkdir(hooks, { recursive: true });
@@ -388,7 +597,8 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
   if (!options.executor && (!isAbsolute(process.env.AAP_RSI_T3_CLI ?? '') || !t3Provider)) {
     throw new Error('RSI 需要 T3 Code 配置和独立测试数据库');
   }
-  const git = (args: string[], cwd = root) => command(gitPath, ['-c', `core.hooksPath=${hooks}`, '-c', 'commit.gpgsign=false', ...args], cwd);
+  const git = options.git ?? ((args: string[], cwd = root) =>
+    command(gitPath, ['-c', `core.hooksPath=${hooks}`, '-c', 'commit.gpgsign=false', ...args], cwd));
   const checkout = (stage: StageId) => join(rsiRoot, stage);
   // The Runner keeps the stage gate, isolated Git worktree and DB state machine; only
   // the project/thread calls are normalised behind the adapter contract.
@@ -466,9 +676,13 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       ...(repair && row.thread_id ? { continuation: { sessionId: row.thread_id, title } } : {}),
     };
   };
-  const block = (row: RsiRow, reason: string) => pool.query(
-    "UPDATE rsi_stages SET state='blocked', evidence=COALESCE(evidence,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE stage=$1",
-    [row.stage, { reason, model }]);
+  // 阻断同样走不可变账本：P1-9 要求每个状态跃迁都可追溯，blocked 不能例外。
+  const block = (row: RsiRow, reason: string) => transitionStageState(pool, {
+    stage: row.stage,
+    toState: 'blocked',
+    reason,
+    writes: { evidence: { reason, model } },
+  });
   // Identity checks go through the adapter contract only: stable work-order id, title,
   // pinned DeepSeek model, and the expected provider when this runtime declares one.
   const identityMismatch = (identity: ExecutionIdentity, order: WorkOrder) =>
@@ -874,18 +1088,26 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         }
         // Bind the roadmap verdict to the exact work order/baseline/candidate first.
         await reviewRoadmap(row, candidate);
-        return promoteRsi(pool, row.stage, candidate);
+        const promoted = await promoteRsi(pool, row.stage, candidate);
+        if (promoted) await recordPromotionTransition(pool, row.stage, candidate);
+        return;
       }
       const candidate = row.candidate_sha;
       if (!candidate || !shaPattern.test(candidate) || await git(['rev-parse', candidate + '^']) !== row.base_sha) {
         return block(row, '候选提交与阶段基线不符');
       }
       const approved = await promoteRsi(pool, row.stage, candidate);
-      if (!approved && isContinuousStage(row.stage)) {
+      if (approved) { await recordPromotionTransition(pool, row.stage, candidate); return; }
+      if (isContinuousStage(row.stage)) {
         const oldReview = row.review_id ? await readReview(pool, row.review_id) : null;
         if (oldReview?.recipeId === recipeForStage(row.stage)?.id) return block(row, '候选评测回执与当前工单不符。');
-        await pool.query("UPDATE rsi_stages SET state='evaluating', updated_at=now() WHERE stage=$1 AND state='review' AND candidate_sha=$2",
-          [row.stage, candidate]);
+        await transitionStageState(pool, {
+          stage: row.stage,
+          fromState: 'review',
+          toState: 'evaluating',
+          expectCandidateSha: candidate,
+          reason: '评测回执与当前工单不符，退回重新评测',
+        });
       }
       return;
     }
@@ -944,20 +1166,36 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
             t3Env.T3CODE_HOME ?? '', t3Provider)) {
         // A restarted evaluation of a scoped candidate gets the same single repair in
         // the original work tree, carrying the exact failed checks.
-        await pool.query("UPDATE rsi_stages SET state='queued', candidate_sha=NULL, evidence=COALESCE(evidence,'{}'::jsonb) || $3::jsonb, updated_at=now() WHERE stage=$1 AND candidate_sha=$2",
-          [row.stage, row.candidate_sha, JSON.stringify({
-            repair: true, review: receipt ? reviewEvidenceOf(receipt) : undefined,
-            checks: receipt?.checks ?? {}, failedChecks: failedNames,
-            reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。',
-          })]);
+        await transitionStageState(pool, {
+          stage: row.stage,
+          toState: 'queued',
+          expectCandidateSha: row.candidate_sha,
+          reason: receipt?.reason ?? '独立评测未通过，退回修正',
+          candidateSha: null,
+          writes: {
+            candidateSha: null,
+            evidence: {
+              repair: true, review: receipt ? reviewEvidenceOf(receipt) : undefined,
+              checks: receipt?.checks ?? {}, failedChecks: failedNames,
+              reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。',
+            },
+          },
+        });
         return;
       }
-      await pool.query("UPDATE rsi_stages SET state=$3, evidence=COALESCE(evidence,'{}'::jsonb) || $4::jsonb, updated_at=now() WHERE stage=$1 AND candidate_sha=$2",
-        [row.stage, row.candidate_sha, reviewed ? 'review' : 'blocked', JSON.stringify({
-          review: receipt ? reviewEvidenceOf(receipt) : undefined,
-          checks: receipt?.checks ?? {},
-          ...(reviewed ? {} : { reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。' }),
-        })]);
+      await transitionStageState(pool, {
+        stage: row.stage,
+        toState: reviewed ? 'review' : 'blocked',
+        reason: reviewed ? '独立评测通过，等待权威晋级' : '独立评测未通过',
+        expectCandidateSha: row.candidate_sha,
+        writes: {
+          evidence: {
+            review: receipt ? reviewEvidenceOf(receipt) : undefined,
+            checks: receipt?.checks ?? {},
+            ...(reviewed ? {} : { reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。' }),
+          },
+        },
+      });
       return;
     }
     const pending = repairPending(row);
@@ -1061,7 +1299,10 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
             return block(row,'会话的工作单标识、标题、模型或执行入口不符');
           }
         }
-        await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, resume]);
+        await transitionStageState(pool, {
+          stage: row.stage, toState: 'running', reason: '沿用已登记的 T3 会话',
+          writes: { threadId: resume },
+        });
         if (def) {
           await phaseAttempt(def, row, resume).catch(error => {
             if (!(error instanceof RoadmapConflict)) throw error;
@@ -1073,7 +1314,9 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         // A durable project id (T3) or an injected adapter that reconciles by work-order
         // id must be marked dispatching before the external call. T3 without a project
         // is still marked by onProject as soon as the real id is saved.
-        await pool.query("UPDATE rsi_stages SET state='dispatching', updated_at=now() WHERE stage=$1", [row.stage]);
+        await transitionStageState(pool, {
+          stage: row.stage, toState: 'dispatching', reason: '派发前标记，避免重复派单',
+        });
       }
       const receipt = await engine.start(order, harness);
       if (receipt.status === 'unknown' || !receipt.sessionId) {
@@ -1093,7 +1336,10 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         if (current?.state === 'dispatching' && (current.project_id || options.executor)) return;
         return block(row, receipt.reason ?? '未收到唯一派单回执，保留现场以供核对。');
       }
-      await pool.query("UPDATE rsi_stages SET state='running',project_id=$3,thread_id=$2,updated_at=now() WHERE stage=$1", [row.stage, receipt.sessionId, receipt.projectId ?? row.project_id ?? null]);
+      await transitionStageState(pool, {
+        stage: row.stage, toState: 'running', reason: '派单成功，会话已建立',
+        writes: { threadId: receipt.sessionId, projectId: receipt.projectId ?? row.project_id ?? null },
+      });
       if (def) {
         // Persist the real session first; reconciliation retries this binding on restart.
         await phaseAttempt(def, row, receipt.sessionId).catch(error => {
@@ -1123,9 +1369,17 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         });
       }
       if (receipt.status === 'completed') {
-        await pool.query("UPDATE rsi_stages SET state='evaluating',thread_id=$2,evidence=COALESCE(evidence,'{}'::jsonb) || $3::jsonb,updated_at=now() WHERE stage=$1", [row.stage,receipt.sessionId,{model,link:receipt.link}]);
+        await transitionStageState(pool, {
+          stage: row.stage, toState: 'evaluating', reason: 'T3 会话完成，进入独立评测',
+          writes: { threadId: receipt.sessionId, evidence: { model, link: receipt.link } },
+        });
       } else if ((receipt.status === 'running' || receipt.status === 'queued') && Date.now() - row.updated_at.getTime() < 20 * 60_000) {
-        if (row.state === 'dispatching') await pool.query("UPDATE rsi_stages SET state='running',thread_id=$2 WHERE stage=$1", [row.stage,receipt.sessionId]);
+        if (row.state === 'dispatching') {
+          await transitionStageState(pool, {
+            stage: row.stage, toState: 'running', reason: '会话仍在运行，标记为运行中',
+            writes: { threadId: receipt.sessionId },
+          });
+        }
       } else if (def) {
         // Never rewrite a real in-flight attempt because of a supervisor restart or timeout.
         return;
@@ -1140,7 +1394,10 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         'SELECT candidate_sha FROM rsi_stages WHERE stage=$1', [row.stage]);
       if (!incumbent.rows[0]) throw new Error('阶段记录丢失');
       if (incumbent.rows[0].candidate_sha && incumbent.rows[0].candidate_sha !== phase.candidateSha) return;
-      await pool.query("UPDATE rsi_stages SET state='review', candidate_sha=$2, updated_at=now() WHERE stage=$1", [row.stage, phase.candidateSha]);
+      await transitionStageState(pool, {
+        stage: row.stage, toState: 'review', reason: '监督进程独立路线图评测通过，进入绑定评审',
+        writes: { candidateSha: phase.candidateSha },
+      });
     } else {
       // Patch work orders use a fixed expected patch and only exact bytes may change.
       // A scoped work order may change any allowlisted path; either way unknown
@@ -1211,8 +1468,10 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
         if (isContinuousStage(row.stage) && !pending && row.thread_id && row.project_id && executor.id === 't3' &&
             await canContinueT3({ ...workOrder(row, cwd, ''), continuation: { sessionId: row.thread_id, title } },
               t3Env.T3CODE_HOME ?? '', t3Provider)) {
-          await pool.query("UPDATE rsi_stages SET state='queued', evidence=COALESCE(evidence,'{}'::jsonb) || $2::jsonb, updated_at=now() WHERE stage=$1",
-            [row.stage, { repair: true, firstFailure: problem }]);
+          await transitionStageState(pool, {
+            stage: row.stage, toState: 'queued', reason: `候选不合规，退回修正：${problem}`,
+            writes: { evidence: { repair: true, firstFailure: problem } },
+          });
           return;
         }
         throw new Error(problem);
@@ -1256,8 +1515,10 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       // before any candidate code is allowed to run.
       await verifyCandidate(stageId, row.base_sha, candidate, frozen);
       const diff = await git(['diff',row.base_sha,candidate,'--'],frozen);
-      await pool.query("UPDATE rsi_stages SET state='evaluating', candidate_sha=$2, evidence=COALESCE(evidence,'{}'::jsonb) || $3::jsonb, updated_at=now() WHERE stage=$1",
-        [row.stage, candidate, { diff }]);
+      await transitionStageState(pool, {
+        stage: row.stage, toState: 'evaluating', reason: '冻结候选完成，开始独立评测',
+        writes: { candidateSha: candidate, evidence: { diff } },
+      });
       // The supervisor-owned evaluator decides. An unregistered recipe keeps the
       // stage waiting with its evidence; a failed attempt stays archived.
       const reviewed = await evaluate(row, candidate, frozen);
@@ -1268,11 +1529,17 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
       if (!reviewed && await retryableReview(receipt)) {
         // Keep the first receipt and the frozen candidate; the restart path re-verifies
         // the locked candidate and baseline before the single automatic re-check.
-        await pool.query("UPDATE rsi_stages SET state='evaluating', evidence=$2, updated_at=now() WHERE stage=$1",
-          [row.stage, {...row.evidence, diff,
-            review: receipt ? reviewEvidenceOf(receipt) : undefined,
-            checks: receipt?.checks ?? {},
-            reason: receipt?.reason ?? evaluatorFailure}]);
+        await transitionStageState(pool, {
+          stage: row.stage, toState: 'evaluating', reason: '评测入口运行失败，保留首次回执等待唯一一次复核',
+          expectCandidateSha: candidate,
+          writes: {
+            evidence: { ...row.evidence, diff,
+              review: receipt ? reviewEvidenceOf(receipt) : undefined,
+              checks: receipt?.checks ?? {},
+              reason: receipt?.reason ?? evaluatorFailure },
+            replaceEvidence: true,
+          },
+        });
         return;
       }
       const failedNames = receipt ? Object.entries(receipt.checks ?? {})
@@ -1282,17 +1549,32 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
             t3Env.T3CODE_HOME ?? '', t3Provider)) {
         // A scoped candidate whose independent checks failed may be repaired once, in
         // the same work tree and session, with the exact failed checks as evidence.
-        await pool.query("UPDATE rsi_stages SET state='queued', candidate_sha=NULL, evidence=$2, updated_at=now() WHERE stage=$1 AND candidate_sha=$3",
-          [row.stage, {...row.evidence, diff, repair: true, review: receipt ? reviewEvidenceOf(receipt) : undefined,
-            checks: receipt?.checks ?? {}, failedChecks: failedNames,
-            reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。'}, candidate]);
+        await transitionStageState(pool, {
+          stage: row.stage, toState: 'queued', reason: receipt?.reason ?? '独立评测未通过，退回修正',
+          expectCandidateSha: candidate,
+          writes: {
+            candidateSha: null,
+            evidence: { ...row.evidence, diff, repair: true,
+              review: receipt ? reviewEvidenceOf(receipt) : undefined,
+              checks: receipt?.checks ?? {}, failedChecks: failedNames,
+              reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。' },
+            replaceEvidence: true,
+          },
+        });
         return;
       }
       if (!reviewed) {
-        await pool.query("UPDATE rsi_stages SET state='blocked', evidence=$2, updated_at=now() WHERE stage=$1",
-          [row.stage, {...row.evidence, diff, review: receipt ? reviewEvidenceOf(receipt) : undefined,
-            checks: receipt?.checks ?? {}, ...(failedNames.length ? { failedChecks: failedNames } : {}),
-            reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。'}]);
+        await transitionStageState(pool, {
+          stage: row.stage, toState: 'blocked',
+          reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。',
+          expectCandidateSha: candidate,
+          writes: {
+            evidence: { ...row.evidence, diff, review: receipt ? reviewEvidenceOf(receipt) : undefined,
+              checks: receipt?.checks ?? {}, ...(failedNames.length ? { failedChecks: failedNames } : {}),
+              reason: receipt?.reason ?? '独立评测未通过或配方未登记，保留证据等待复验。' },
+            replaceEvidence: true,
+          },
+        });
         return;
       }
       await pool.query("UPDATE rsi_stages SET state='review', evidence=$2, updated_at=now() WHERE stage=$1",
@@ -1302,34 +1584,68 @@ export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOpt
     }
   }
 
+  // -------------------------------------------------------------------------
+  // 单轮执行入口（P1-9 测试入口）。
+  //
+  // 把一次 tick 的错误处理与阶段阻断收在这一处，`runRsiTickOnce` 与 `runRsi`
+  // 的循环共用同一份逻辑：单测驱动的就是生产路径，而不是另一份影子实现。
+  // -------------------------------------------------------------------------
+  const runTick = async (): Promise<{ ok: boolean; stage: string | null; state: string | null }> => {
+    try {
+      await tick();
+      return { ok: true, stage: currentStage?.stage ?? null, state: currentStage?.state ?? null };
+    } catch (error) {
+      const stage = currentStage;
+      if (stage && !aapPhase(stage.stage) && ['queued','running','evaluating'].includes(stage.state)) {
+        // Exec errors may include environment, paths and full prompts.
+        const reason = error instanceof Error && !('cmd' in error) ? error.message : '外部命令失败，阶段已暂停，请检查隔离工作树和 T3 会话。';
+        await block(stage, reason);
+      }
+      // Wave 1C（P2-7）：异常不许无声吞咽。此前只打印错误名，`cmd` 类错误连
+      // 阶段名都看不到，排查时只能翻整个 tick 的历史。现在结构化记录阶段、
+      // 状态与错误类型；错误信息本身仍不落日志（可能含路径、环境与完整 Prompt），
+      // 可安全打印的只有错误名与错误对象自己的 `name` 字段。
+      console.error(JSON.stringify({
+        event: 'rsi.tick_failed',
+        stage: stage?.stage ?? null,
+        state: stage?.state ?? null,
+        error: error instanceof Error ? error.name : typeof error,
+        blocked: stage !== undefined && !aapPhase(stage.stage) &&
+          ['queued','running','evaluating'].includes(stage.state),
+      }));
+      return { ok: false, stage: stage?.stage ?? null, state: stage?.state ?? null };
+    }
+  };
+
+  return { tick, runTick, readCurrent: () => currentStage };
+}
+
+/**
+ * 执行恰好一轮状态机并返回结果（M7 P1-9）。
+ *
+ * 生产入口 `runRsi` 与单测都走 `createRsiSupervisor` 的同一个 `tick`：单测可以
+ * 注入 `executor` / `evaluator` / `git` / `root`，直接驱动
+ * `pending → running → review → approved / blocked`、未知阶段阻断与宿主指纹漂移
+ * 阻断，而不必启动真实 T3 会话。
+ */
+export async function runRsiTickOnce(
+  pool: Pool,
+  options: RsiSupervisorOptions = {},
+): Promise<{ ok: boolean; stage: string | null; state: string | null }> {
+  const supervisor = await createRsiSupervisor(pool, options);
+  return supervisor.runTick();
+}
+
+export async function runRsi(pool: Pool, signal: AbortSignal, options: RsiRunOptions = {}) {
+  const supervisor = await createRsiSupervisor(pool, options);
+  const { runTick } = supervisor;
   const owner = await pool.connect();
   try {
     const {rows:[lock]} = await owner.query('SELECT pg_try_advisory_lock(92614002) AS locked');
     if (!lock.locked) throw new Error('已有自迭代 Worker');
     owner.on('error', () => process.exit(1));
     while (!signal.aborted) {
-      try {
-        await tick();
-      } catch (error) {
-        const stage = currentStage;
-        if (stage && !aapPhase(stage.stage) && ['queued','running','evaluating'].includes(stage.state)) {
-          // Exec errors may include environment, paths and full prompts.
-          const reason = error instanceof Error && !('cmd' in error) ? error.message : '外部命令失败，阶段已暂停，请检查隔离工作树和 T3 会话。';
-          await block(stage,reason);
-        }
-        // Wave 1C（P2-7）：异常不许无声吞咽。此前只打印错误名，`cmd` 类错误连
-        // 阶段名都看不到，排查时只能翻整个 tick 的历史。现在结构化记录阶段、
-        // 状态与错误类型；错误信息本身仍不落日志（可能含路径、环境与完整 Prompt），
-        // 可安全打印的只有错误名与错误对象自己的 `name` 字段。
-        console.error(JSON.stringify({
-          event: 'rsi.tick_failed',
-          stage: stage?.stage ?? null,
-          state: stage?.state ?? null,
-          error: error instanceof Error ? error.name : typeof error,
-          blocked: stage !== undefined && !aapPhase(stage.stage) &&
-            ['queued','running','evaluating'].includes(stage.state),
-        }));
-      }
+      await runTick();
       await sleep(2500, undefined, { signal }).catch(() => {});
     }
   } finally {

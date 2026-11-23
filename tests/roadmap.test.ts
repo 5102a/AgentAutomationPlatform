@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
-import { PgRoadmap, RoadmapConflict } from '../src/rsi/roadmap.ts';
+import { PgRoadmap, RoadmapConflict, completeRoadmapPhase } from '../src/rsi/roadmap.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const sha = (c: string) => c.repeat(40);
@@ -167,6 +167,70 @@ test('roadmap persists phases, fences attempts and advances only on independent 
     assert.equal((await new PgRoadmap(a).snapshot()).phases[1].status, 'failed');
   } finally {
     await Promise.all([a.end(), b.end()]);
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// M7 / v17：权威推进闭环（P1-2）
+//
+// `completeRoadmapPhase` 是「phase N passed → N+1 claimable」的唯一生产写入口：
+// 绑定候选与完成在同一个事务内，重复回执幂等、过期回执拒绝。
+// ---------------------------------------------------------------------------
+
+test('completeRoadmapPhase 在单事务内绑定候选并推进阶段，重复回执幂等', {
+  skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const schema = `aap_roadmap_v8_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  const a = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await migrate(a);
+    const roadmap = new PgRoadmap(a);
+    const base = sha('a');
+    const candidate = sha('b');
+
+    const attempt = await roadmap.claim(1, 'p1', base);
+    assert.equal(attempt.status, 'running');
+    // 通过但证据为空：必须在写任何状态之前被拒。
+    await assert.rejects(() => completeRoadmapPhase(a, {
+      phaseNo: 1, attemptId: 'p1', candidateSha: candidate, threadId: 't1',
+      passed: true, checks: {},
+    }), RoadmapConflict);
+    // 被拒之后阶段仍然停在 running，候选也未绑定（整笔回滚，没有半推状态）。
+    const untouched = (await roadmap.snapshot()).phases[0];
+    assert.equal(untouched.status, 'running');
+    assert.equal(untouched.candidateSha, null);
+
+    const done = await completeRoadmapPhase(a, {
+      phaseNo: 1, attemptId: 'p1', candidateSha: candidate, threadId: 't1',
+      passed: true, checks: { unit: true },
+    });
+    assert.deepEqual(
+      { advanced: done.advanced, passed: done.passed, next: done.nextPhaseNo },
+      { advanced: true, passed: true, next: 2 },
+    );
+
+    // 幂等：同回执重放不推进、不覆盖。
+    const replay = await completeRoadmapPhase(a, {
+      phaseNo: 1, attemptId: 'p1', candidateSha: candidate, threadId: 't1',
+      passed: true, checks: { unit: true },
+    });
+    assert.equal(replay.advanced, false);
+
+    // 过期回执：换候选一律拒绝。
+    await assert.rejects(() => completeRoadmapPhase(a, {
+      phaseNo: 1, attemptId: 'p1', candidateSha: sha('c'), threadId: 't1',
+      passed: true, checks: { unit: true },
+    }), RoadmapConflict);
+
+    // 下一阶段真的可以 claim，且基线被强制等于上一阶段成功候选。
+    await assert.rejects(() => roadmap.claim(2, 'p2-bad', base), RoadmapConflict);
+    assert.equal((await roadmap.claim(2, 'p2', candidate)).phaseNo, 2);
+  } finally {
+    await a.end();
     await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
     await admin.end();
   }

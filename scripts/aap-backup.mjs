@@ -30,6 +30,7 @@ const TABLES = [
   'task_delegations', 'ledger_budgets', 'ledger_authorizations', 'ledger_operations',
   'ledger_receipts', 'ledger_events', 'rsi_stages', 'rsi_reviews', 'roadmap_phases',
   'roadmap_attempts', 'schema_migrations',
+  'rsi_stage_transitions', 'optimizer_proposals', 'optimizer_schedule_state',
 ];
 const SECRETS = new Set();
 

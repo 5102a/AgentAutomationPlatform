@@ -11,6 +11,18 @@ import { isMutableHarnessPath, isTcbProtected } from './policy.ts';
  * 1. 纯声明式 JSON 策略配置（白名单字段 + TCB 固定解释器，零代码执行面）；
  * 2. 无凭据隔离 stdio 子进程插件（路径白名单、剥离全部敏感环境变量、
  *    stdin/stdout JSON 协议、硬字节上限、硬超时强杀、`windowsHide: true`）。
+ *
+ * **职责边界（M7 P2-8，务必不要混淆）**：
+ * - 生产领域插件（`plugins/<id>/plugin.json` + `run.mjs`，对外提供 `plugin.*.v1`
+ *   工作流）统一由 [`src/plugins/registry.ts`](../plugins/registry.ts) 加载、校验
+ *   清单摘要并注册工作流；运维与审计在排查「某个领域插件为什么没生效」时应当只看
+ *   那一处。
+ * - 本文件**不是**领域插件注册表。它保留为 RSI P1 自改进主题的实验性可变层沙箱
+ *   实现（判定候选在 `harness/general/plugins`、`harness/repo-aap/plugins` 下新增的
+ *   插件是否可以安全执行），同时作为 `src/plugins/registry.ts` 的回归对照物。
+ *   两者共用同一条 TCB 红线，但入口、清单格式与验收路径不同，不得互相替代。
+ *
+ * 判定口径一旦被候选改掉，红线即被自我解除，因此本文件属于 TCB 不可自改清单。
  */
 
 export const ALLOWED_PLUGIN_PREFIXES: readonly string[] = [

@@ -13,7 +13,7 @@ import {
 /**
  * M4（v13d）：多轨受控优化器策略编排与元提案审计门禁。
  *
- * 本模块只做三件事，全部可复现、可在独立 worktree 内存测试：
+ * 本模块做四件事，全部可复现、可在独立 worktree 内存测试：
  * 1. `readMultiTrackSnapshot`：在只读事务里把四条作用域轨道的真实状态投影出来
  *    （活跃纪元剩余配额、总评估次数、已晋级次数、最近连续拒绝次数、单轨 STOP 标记）。
  *    缺表、缺记录、缺实验关联一律如实返回空统计，绝不编造胜率或收益。
@@ -23,9 +23,14 @@ import {
  * 3. `auditOptimizerProposal`：纯函数元提案审计。TCB 红线、统计门禁放宽、熔断阈值
  *    越界、非法思考档位、缺失观测证据五类硬红线任何一条命中即拒绝，没有任何
  *    「先跑起来再说」的宽容路径。
+ * 4. M7（v17）治理持久化：`readScheduleRounds` / `recordScheduledTrack` 把轮转状态
+ *    落进 `optimizer_schedule_state`（否则跨 tick 没有可比轮次，调度永远回到固定
+ *    顺序首位）；`recordOptimizerProposal` / `approveOptimizerProposal` /
+ *    `listOptimizerProposals` 把元提案裁决与人工审批落进 `optimizer_proposals`。
  *
- * 边界：本模块不写任何表、不读环境变量、不发起网络请求；`readMultiTrackSnapshot`
- * 只使用调用方连接的第一个 `search_path` schema，绝不隐式回落到 `public`。
+ * 边界：`readMultiTrackSnapshot` 只使用调用方连接的第一个 `search_path` schema，
+ * 绝不隐式回落到 `public`，且只读（由数据库强制）。只有第 4 组的显式写函数会写表，
+ * 而且只写 017 新增的两张治理表，绝不改动候选、纪元或评测历史。
  */
 
 // ---------------------------------------------------------------------------
@@ -39,6 +44,24 @@ export const OPTIMIZER_TRACK_ORDER = [
   'uig',
   'business',
 ] as const satisfies readonly HarnessScopeLayer[];
+
+/**
+ * 具备自动盲测沙箱的轨道（P1-3）。
+ *
+ * 盲测沙箱只给 `general` 与 `repo-aap` 两类可变层挂 Overlay，并有登记的独立评测
+ * 配方；`uig` 与 `business` 目前没有自动盲测沙箱，任何「按盲测胜率调度」的说法
+ * 对这两轨都是不成立的。这里显式标注而不是让调用方从别处猜：投影与视图都会带上
+ * `evaluationSupported`，如实区分「有真实评测证据」与「只有记账」。
+ */
+export const EVALUATION_SUPPORTED_TRACKS: ReadonlySet<HarnessScopeLayer> = new Set([
+  'general',
+  'repo-aap',
+]);
+
+/** 该轨道是否具备自动盲测沙箱。未知轨道一律 false（fail-closed）。 */
+export function isEvaluationSupported(track: string): boolean {
+  return EVALUATION_SUPPORTED_TRACKS.has(track as HarnessScopeLayer);
+}
 
 /**
  * 单轨 STOP 熔断阈值的安全边界。低于 2 会把正常的一次失败直接当成熔断，
@@ -136,6 +159,11 @@ export interface TrackSnapshot {
   readonly track: HarnessScopeLayer;
   /** 该轨道是否在库里存在任何候选或关联纪元；false 时其余统计全部为零。 */
   readonly hasRecord: boolean;
+  /**
+   * 该轨道是否具备自动盲测沙箱（`EVALUATION_SUPPORTED_TRACKS`）。
+   * false 表示 uig / business 尚无自动盲测，只有记账，不得据此声称评测胜率。
+   */
+  readonly evaluationSupported: boolean;
   /** 最近一个仍有剩余额度的未封存纪元；没有则为 null（配额视为 0）。 */
   readonly activeEpoch: TrackEpochProjection | null;
   /** 该轨道关联的全部纪元（按 epoch_id 升序，便于复现摘要）。 */
@@ -165,8 +193,50 @@ export interface MultiTrackSnapshot {
     readonly candidates: boolean;
     readonly experiments: boolean;
   };
+  /**
+   * 017 新增治理表的可读性（P1-3 / P1-4）。与 `tables` 分开，是为了让既有的
+   * 「三张源表」契约保持逐位不变：新增治理表可选，旧库没有也能完整读取。
+   */
+  readonly governanceTables: {
+    readonly stageTransitions: boolean;
+    readonly scheduleState: boolean;
+    readonly proposals: boolean;
+  };
+  /**
+   * `rsi_stages` 的真实阶段统计（P1-3 的辅助视图）。
+   *
+   * `rsi_stages` 记录的是 RSI 自迭代阶段（AAP 八个阶段与 continuous 选题），不是
+   * 「四条作用域轨道」；两者没有可靠的一一映射，因此这里**不做**任何跨维聚合，只把
+   * 真实阶段状态原样投影出来，供调用方在实验表尚无记录时判断「自迭代是否真的在推进」。
+   * 缺表时全空，绝不推算。
+   */
+  readonly stages: StageStatistics;
+  /** 每轨已落库的调度轮次（`optimizer_schedule_state`）；缺表时全为 null。 */
+  readonly scheduleRounds: Readonly<Record<HarnessScopeLayer, ScheduleRoundProjection | null>>;
   readonly readOnly: true;
   readonly digest: string;
+}
+
+/** 阶段状态的真实聚合，只做计数与列表，不含任何收益率推断。 */
+export interface StageStatistics {
+  /** 是否读到了 `rsi_stages`；false 时其余字段全空。 */
+  readonly available: boolean;
+  readonly total: number;
+  /** 仍在推进的阶段（queued / dispatching / running / evaluating / review）。 */
+  readonly inFlight: readonly string[];
+  /** 已晋级的阶段。 */
+  readonly approved: readonly string[];
+  readonly blocked: readonly string[];
+  readonly rejected: readonly string[];
+}
+
+/** 单轨持久轮转状态。 */
+export interface ScheduleRoundProjection {
+  readonly track: HarnessScopeLayer;
+  /** 该轨最近一次被调度的全局单调轮次；从未调度时为 null。 */
+  readonly lastScheduledRound: number | null;
+  readonly totalScheduled: number;
+  readonly updatedAt: string | null;
 }
 
 export interface MultiTrackSnapshotOptions {
@@ -196,6 +266,41 @@ interface EpochRow {
 interface LinkRow {
   scope_layer: string;
   epoch_id: string;
+}
+
+interface StageRow {
+  stage: string;
+  state: string;
+}
+
+interface ScheduleRow {
+  track: string;
+  last_scheduled_round: string;
+  total_scheduled: string;
+  updated_at: Date;
+}
+
+// `rsi_stages.state` 的 CHECK 约束全集（见 003_rsi.sql）。未知状态不参与聚合，
+// 但也不被丢弃计数：`total` 始终等于真实行数。
+const STAGE_IN_FLIGHT = ['queued', 'dispatching', 'running', 'evaluating', 'review'] as const;
+const STAGE_TERMINAL = ['approved', 'rejected', 'blocked'] as const;
+
+const EMPTY_STAGES: StageStatistics = Object.freeze({
+  available: false,
+  total: 0,
+  inFlight: [],
+  approved: [],
+  blocked: [],
+  rejected: [],
+});
+
+function emptyScheduleRounds(): Record<HarnessScopeLayer, ScheduleRoundProjection | null> {
+  return {
+    general: null,
+    'repo-aap': null,
+    uig: null,
+    business: null,
+  };
 }
 
 /**
@@ -247,6 +352,50 @@ export async function readMultiTrackSnapshot(
       candidates: schema !== null && await relationPresent(client, schema, 'rsi_candidates'),
       experiments: schema !== null && await relationPresent(client, schema, 'rsi_experiments'),
     };
+    const governanceTables = {
+      stageTransitions: schema !== null && await relationPresent(client, schema, 'rsi_stage_transitions'),
+      scheduleState: schema !== null && await relationPresent(client, schema, 'optimizer_schedule_state'),
+      proposals: schema !== null && await relationPresent(client, schema, 'optimizer_proposals'),
+    };
+
+    // `rsi_stages` 是 003 的既有表（必在），但缺 schema 时仍按「读不到」处理。
+    let stages: StageStatistics = EMPTY_STAGES;
+    if (schema !== null && await relationPresent(client, schema, 'rsi_stages')) {
+      const rows = (await client.query<StageRow>(`
+        SELECT stage, state FROM ${quoted(schema, 'rsi_stages')} ORDER BY stage
+      `)).rows;
+      const pick = (allowed: readonly string[]) => rows
+        .filter(row => allowed.includes(row.state))
+        .map(row => row.stage);
+      stages = {
+        available: true,
+        total: rows.length,
+        inFlight: pick(STAGE_IN_FLIGHT),
+        approved: pick(['approved']),
+        blocked: pick(['blocked']),
+        rejected: pick(['rejected']),
+      };
+    }
+
+    const scheduleRounds = emptyScheduleRounds();
+    if (schema !== null && governanceTables.scheduleState) {
+      const rows = (await client.query<ScheduleRow>(`
+        SELECT track, last_scheduled_round, total_scheduled, updated_at
+        FROM ${quoted(schema, 'optimizer_schedule_state')}
+      `)).rows;
+      for (const row of rows) {
+        if (!isTrack(row.track)) continue;
+        const lastScheduledRound = Number(row.last_scheduled_round);
+        scheduleRounds[row.track] = {
+          track: row.track,
+          // 0 是「从未被调度」的哨兵值：暴露为 null 才能让调度器按「最久未调度」
+          // 排序时与「轮次 0 刚被调度」区分开。
+          lastScheduledRound: lastScheduledRound > 0 ? lastScheduledRound : null,
+          totalScheduled: Number(row.total_scheduled),
+          updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : null,
+        };
+      }
+    }
 
     let candidateRows: CandidateAggregateRow[] = [];
     let consecutiveRows: ConsecutiveRow[] = [];
@@ -350,6 +499,7 @@ export async function readMultiTrackSnapshot(
       tracks.push({
         track,
         hasRecord: (candidate?.total ?? 0) > 0 || epochs.length > 0,
+        evaluationSupported: EVALUATION_SUPPORTED_TRACKS.has(track),
         activeEpoch,
         epochs,
         totalEvaluations,
@@ -371,12 +521,18 @@ export async function readMultiTrackSnapshot(
       tracks,
       schema,
       tables,
+      governanceTables,
+      stages,
+      scheduleRounds,
       readOnly: true,
       digest: digestOf({
-        schema: 'multi-track-snapshot-v1',
+        schema: 'multi-track-snapshot-v2',
         stopAfterConsecutiveRejections: stopThreshold,
         sourceSchema: schema,
         tables,
+        governanceTables,
+        stages,
+        scheduleRounds,
         tracks,
       }),
     };
@@ -1054,4 +1210,406 @@ function rejected(violations: readonly OptimizerViolation[], raw: unknown): Opti
       proposalId: isPlainRecord(raw) && typeof raw.proposalId === 'string' ? raw.proposalId : null,
     }),
   };
+}
+
+// ---------------------------------------------------------------------------
+// 四、治理持久化（M7 / v17，P1-4 / P1-5）
+//
+// 前三维全部是纯函数或只读投影；这一组是唯一会写表的入口，而且只写 017 新增的
+// `optimizer_schedule_state` 与 `optimizer_proposals`。候选、纪元、评测历史一律不碰。
+// ---------------------------------------------------------------------------
+
+/**
+ * 优化器治理域独占的咨询锁键空间（双参 `(92614016, 1)`）。
+ *
+ * 键空间登记：92614001 迁移、92614002 RSI 主进程、92614003 委派、92614004 图编辑、
+ * 92614005..92614008 账本、92614009 共享上下文、92614010 审批、92614011 共享资源、
+ * 92614012 自动放行、92614013 Worker 池、92614014 开发轨道、92614015 独立评测尝试、
+ * **92614016 优化器治理（本模块）**。
+ */
+export const OPTIMIZER_GOVERNANCE_LOCK = 92614016;
+/** 本域请求的双参锁子键。 */
+const OPTIMIZER_GOVERNANCE_SUBKEY = 1;
+
+const PROPOSAL_APPROVER_MAX = 200;
+
+function requireProposalId(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.length > 400) {
+    throw new Error('提案 id 必须是长度 1 到 400 的非空字符串。');
+  }
+  return value;
+}
+
+function requireApprover(value: unknown): string {
+  if (typeof value !== 'string' || value.trim() === '' || value.length > PROPOSAL_APPROVER_MAX) {
+    throw new Error(`审批人必须是长度 1 到 ${PROPOSAL_APPROVER_MAX} 的非空字符串。`);
+  }
+  return value.trim();
+}
+
+async function requireGovernanceTable(client: PoolClient, table: string): Promise<void> {
+  const { rows: [row] } = await client.query<{ present: boolean }>(
+    'SELECT to_regclass(format(\'%I.%I\', current_schema(), $1::text)) IS NOT NULL AS present',
+    [table],
+  );
+  if (row?.present !== true) {
+    // fail-closed：迁移没跑就明确报错，绝不静默丢弃审计或轮转状态。
+    throw new Error(`治理表 ${table} 不存在：请先应用迁移 017_rsi_governance_and_ledgers.sql。`);
+  }
+}
+
+export interface ScheduleRounds {
+  /** `optimizer_schedule_state` 是否存在。false 时全部为 null，`maxRound` 为 0。 */
+  readonly available: boolean;
+  /** 已落库的最大轮次；调用方可作为 `planNextTrackAllocation` 的 `round` 基数。 */
+  readonly maxRound: number;
+  readonly rounds: Readonly<Record<HarnessScopeLayer, ScheduleRoundProjection | null>>;
+}
+
+/**
+ * 读取多轨调度轮转的持久状态（只读）。
+ *
+ * 缺表时如实返回 `available: false` 与全 null，而不是抛错：既有的只读投影路径
+ * （HTTP `/rsi/optimizer/tracks`）必须在 017 尚未应用的库上仍然可用。
+ */
+export async function readScheduleRounds(pool: Pool): Promise<ScheduleRounds> {
+  const client = await pool.connect();
+  try {
+    const { rows: [schemaRow] } = await client.query<{ schema: string | null }>(
+      'SELECT current_schema() AS schema',
+    );
+    const schema = schemaRow?.schema ?? null;
+    const rounds = emptyScheduleRounds();
+    if (schema === null) return { available: false, maxRound: 0, rounds };
+    const { rows: [present] } = await client.query<{ present: boolean }>(
+      'SELECT to_regclass(format(\'%I.%I\', $1::text, $2::text)) IS NOT NULL AS present',
+      [schema, 'optimizer_schedule_state'],
+    );
+    if (present?.present !== true) return { available: false, maxRound: 0, rounds };
+    const rows = (await client.query<ScheduleRow>(`
+      SELECT track, last_scheduled_round, total_scheduled, updated_at
+      FROM ${quoted(schema, 'optimizer_schedule_state')}
+    `)).rows;
+    let maxRound = 0;
+    for (const row of rows) {
+      if (!isTrack(row.track)) continue;
+      const last = Number(row.last_scheduled_round);
+      if (Number.isFinite(last) && last > maxRound) maxRound = last;
+      rounds[row.track] = {
+        track: row.track,
+        lastScheduledRound: last > 0 ? last : null,
+        totalScheduled: Number(row.total_scheduled),
+        updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : null,
+      };
+    }
+    return { available: true, maxRound, rounds };
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * 记录「该轨道本轮被调度」并在同一事务内单调推进轮次。
+ *
+ * 轮次是**全局单调**的调度序号（`max(last_scheduled_round) + 1`），不是每轨自增
+ * 计数：只有跨轨可比的轮次才能表达「最久未被调度者优先」。四条轨道同配额连续调度
+ * 四轮，`lastScheduledRound` 必然是 1/2/3/4 各不相同，调度器因此严格各中一次，
+ * 不再出现「固定顺序首位恒胜」。
+ *
+ * 返回本次分配到的轮次与该轨最新状态。并发调用由 `pg_advisory_xact_lock(92614016, 1)`
+ * 串行化，两个 Worker 不会拿到同一轮次，也不会互相覆盖。
+ */
+export async function recordScheduledTrack(
+  pool: Pool,
+  track: HarnessScopeLayer,
+): Promise<ScheduleRoundProjection> {
+  if (!isTrack(track)) {
+    throw new Error(`未知轨道：${String(track)}；只允许 general / repo-aap / uig / business。`);
+  }
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1::int, $2::int)',
+      [OPTIMIZER_GOVERNANCE_LOCK, OPTIMIZER_GOVERNANCE_SUBKEY]);
+    await requireGovernanceTable(client, 'optimizer_schedule_state');
+    const { rows: [schemaRow] } = await client.query<{ schema: string | null }>(
+      'SELECT current_schema() AS schema',
+    );
+    const schema = schemaRow?.schema ?? null;
+    if (schema === null) throw new Error('连接没有可用的 search_path，无法记录调度轮次。');
+    const { rows: [row] } = await client.query<ScheduleRow>(`
+      INSERT INTO ${quoted(schema, 'optimizer_schedule_state')}
+        (track, last_scheduled_round, total_scheduled, updated_at)
+      VALUES ($1,
+        COALESCE((SELECT max(last_scheduled_round) FROM ${quoted(schema, 'optimizer_schedule_state')}), 0) + 1,
+        1,
+        now())
+      ON CONFLICT (track) DO UPDATE
+        SET last_scheduled_round = EXCLUDED.last_scheduled_round,
+            total_scheduled = ${quoted(schema, 'optimizer_schedule_state')}.total_scheduled + 1,
+            updated_at = now()
+      RETURNING track, last_scheduled_round, total_scheduled, updated_at
+    `, [track]);
+    if (!row) throw new Error('调度轮次写入失败。');
+    await client.query('COMMIT');
+    const last = Number(row.last_scheduled_round);
+    return {
+      track,
+      lastScheduledRound: last > 0 ? last : null,
+      totalScheduled: Number(row.total_scheduled),
+      updatedAt: row.updated_at instanceof Date ? row.updated_at.toISOString() : null,
+    };
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+export interface StoredOptimizerProposal {
+  readonly proposalId: string;
+  readonly proposalDigest: string;
+  readonly kind: string;
+  readonly payload: Record<string, unknown>;
+  readonly verdict: 'accepted' | 'rejected';
+  readonly requiresHumanApproval: boolean;
+  readonly reasons: readonly OptimizerViolation[];
+  readonly approved: boolean;
+  readonly approver: string | null;
+  readonly approvedAt: string | null;
+  readonly createdAt: string;
+}
+
+interface ProposalRow {
+  proposal_id: string;
+  proposal_digest: string;
+  kind: string;
+  payload: Record<string, unknown>;
+  verdict: 'accepted' | 'rejected';
+  requires_human_approval: boolean;
+  reasons: unknown;
+  approved: boolean;
+  approver: string | null;
+  approved_at: Date | null;
+  created_at: Date;
+}
+
+function proposalOf(row: ProposalRow): StoredOptimizerProposal {
+  return {
+    proposalId: row.proposal_id,
+    proposalDigest: row.proposal_digest,
+    kind: row.kind,
+    payload: row.payload,
+    verdict: row.verdict,
+    requiresHumanApproval: row.requires_human_approval,
+    reasons: Array.isArray(row.reasons) ? (row.reasons as OptimizerViolation[]) : [],
+    approved: row.approved,
+    approver: row.approver,
+    approvedAt: row.approved_at instanceof Date ? row.approved_at.toISOString() : null,
+    createdAt: row.created_at instanceof Date ? row.created_at.toISOString() : '',
+  };
+}
+
+/**
+ * 把一次元提案审计的裁决落库（P1-5）。
+ *
+ * 幂等：同一 `proposalId` + 同一 `audit.digest` 重复登记返回既有行，不新增；同一
+ * `proposalId` 带着**不同**载荷/摘要再次登记属于改写审计历史，直接抛错。
+ * `requiresHumanApproval` 为 true 的提案落库时 `approved` 恒为 false——审计通过
+ * 不等于批准，批准只能由 `approveOptimizerProposal` 由人显式完成。
+ */
+export async function recordOptimizerProposal(
+  pool: Pool,
+  proposal: unknown,
+  audit: OptimizerAuditResult,
+): Promise<StoredOptimizerProposal> {
+  if (!audit || typeof audit !== 'object' || typeof audit.digest !== 'string') {
+    throw new Error('落库需要完整的审计结果（含 digest）。');
+  }
+  const proposalId = requireProposalId(
+    audit.normalizedProposal?.proposalId ?? (isPlainRecord(proposal) ? proposal.proposalId : undefined),
+  );
+  const kind = typeof audit.normalizedProposal?.kind === 'string'
+    ? audit.normalizedProposal.kind
+    : (isPlainRecord(proposal) && typeof proposal.kind === 'string' ? proposal.kind : 'unknown');
+  const payload: Record<string, unknown> = isPlainRecord(proposal) ? { ...proposal } : {};
+  const verdict: 'accepted' | 'rejected' = audit.approved ? 'accepted' : 'rejected';
+  const reasons = [...audit.violations];
+
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1::int, $2::int)',
+      [OPTIMIZER_GOVERNANCE_LOCK, OPTIMIZER_GOVERNANCE_SUBKEY]);
+    await requireGovernanceTable(client, 'optimizer_proposals');
+    const { rows: [schemaRow] } = await client.query<{ schema: string | null }>(
+      'SELECT current_schema() AS schema',
+    );
+    const schema = schemaRow?.schema ?? null;
+    if (schema === null) throw new Error('连接没有可用的 search_path，无法登记元提案。');
+    const table = quoted(schema, 'optimizer_proposals');
+    const { rows: [existing] } = await client.query<ProposalRow>(
+      `SELECT * FROM ${table} WHERE proposal_id = $1 FOR UPDATE`, [proposalId]);
+    if (existing) {
+      if (existing.proposal_digest !== audit.digest) {
+        throw new Error(
+          `提案 ${proposalId} 已以不同载荷登记（摘要 ${existing.proposal_digest}），审计历史不可覆盖。`);
+      }
+      await client.query('COMMIT');
+      return proposalOf(existing);
+    }
+    const { rows: [inserted] } = await client.query<ProposalRow>(`
+      INSERT INTO ${table}
+        (proposal_id, proposal_digest, kind, payload, verdict,
+         requires_human_approval, reasons, approved)
+      VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7::jsonb, false)
+      RETURNING *
+    `, [
+      proposalId, audit.digest, kind, JSON.stringify(payload), verdict,
+      audit.requiresHumanApproval && audit.approved, JSON.stringify(reasons),
+    ]);
+    if (!inserted) throw new Error('元提案登记失败。');
+    await client.query('COMMIT');
+    return proposalOf(inserted);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * 人工批准一份需要审批的元提案。
+ *
+ * 硬前置（任一不满足都抛错，绝不默认放行）：
+ * 1. 提案必须已落库；
+ * 2. `verdict` 必须是 `accepted` —— 被审计拒绝的提案不能靠「批准」翻案；
+ * 3. `requires_human_approval` 必须为 true —— 免审提案走自动路径，这里批准没有语义；
+ * 4. 同一审批人重复批准幂等；换一个审批人覆盖既有批准属于改写审批记录，拒绝。
+ */
+export async function approveOptimizerProposal(
+  pool: Pool,
+  proposalId: string,
+  approver: string,
+): Promise<StoredOptimizerProposal> {
+  const id = requireProposalId(proposalId);
+  const who = requireApprover(approver);
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    await client.query('SELECT pg_advisory_xact_lock($1::int, $2::int)',
+      [OPTIMIZER_GOVERNANCE_LOCK, OPTIMIZER_GOVERNANCE_SUBKEY]);
+    await requireGovernanceTable(client, 'optimizer_proposals');
+    const { rows: [schemaRow] } = await client.query<{ schema: string | null }>(
+      'SELECT current_schema() AS schema',
+    );
+    const schema = schemaRow?.schema ?? null;
+    if (schema === null) throw new Error('连接没有可用的 search_path，无法批准元提案。');
+    const table = quoted(schema, 'optimizer_proposals');
+    const { rows: [row] } = await client.query<ProposalRow>(
+      `SELECT * FROM ${table} WHERE proposal_id = $1 FOR UPDATE`, [id]);
+    if (!row) throw new Error(`提案 ${id} 不存在，不能批准。`);
+    if (row.verdict !== 'accepted') {
+      throw new Error(`提案 ${id} 的审计结论是 ${row.verdict}，不能通过人工批准翻案。`);
+    }
+    if (!row.requires_human_approval) {
+      throw new Error(`提案 ${id} 无需人工审批，不应走人工批准路径。`);
+    }
+    if (row.approved) {
+      if (row.approver !== who) {
+        throw new Error(`提案 ${id} 已由 ${row.approver ?? '未知'} 批准，不能由他人覆盖审批记录。`);
+      }
+      await client.query('COMMIT');
+      return proposalOf(row);
+    }
+    const { rows: [updated] } = await client.query<ProposalRow>(`
+      UPDATE ${table}
+      SET approved = true, approver = $2, approved_at = now()
+      WHERE proposal_id = $1 AND approved = false
+      RETURNING *
+    `, [id, who]);
+    if (!updated) throw new Error('元提案批准失败，保留现场。');
+    await client.query('COMMIT');
+    return proposalOf(updated);
+  } catch (error) {
+    await client.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    client.release();
+  }
+}
+
+/** 读取单份已落库的元提案；不存在返回 null（不抛错，便于探测与对账）。 */
+export async function readOptimizerProposal(
+  pool: Pool,
+  proposalId: string,
+): Promise<StoredOptimizerProposal | null> {
+  const id = requireProposalId(proposalId);
+  const client = await pool.connect();
+  try {
+    const { rows: [schemaRow] } = await client.query<{ schema: string | null }>(
+      'SELECT current_schema() AS schema',
+    );
+    const schema = schemaRow?.schema ?? null;
+    if (schema === null) return null;
+    const { rows: [present] } = await client.query<{ present: boolean }>(
+      'SELECT to_regclass(format(\'%I.%I\', $1::text, $2::text)) IS NOT NULL AS present',
+      [schema, 'optimizer_proposals'],
+    );
+    if (present?.present !== true) return null;
+    const { rows: [row] } = await client.query<ProposalRow>(
+      `SELECT * FROM ${quoted(schema, 'optimizer_proposals')} WHERE proposal_id = $1`, [id]);
+    return row ? proposalOf(row) : null;
+  } finally {
+    client.release();
+  }
+}
+
+/** 按登记时间倒序列出元提案。`limit` 必须是 1..500 的整数。 */
+export async function listOptimizerProposals(
+  pool: Pool,
+  limit = 50,
+): Promise<readonly StoredOptimizerProposal[]> {
+  if (!Number.isSafeInteger(limit) || limit < 1 || limit > 500) {
+    throw new Error('limit 必须是 1 到 500 的整数。');
+  }
+  const client = await pool.connect();
+  try {
+    const { rows: [schemaRow] } = await client.query<{ schema: string | null }>(
+      'SELECT current_schema() AS schema',
+    );
+    const schema = schemaRow?.schema ?? null;
+    if (schema === null) return [];
+    const { rows: [present] } = await client.query<{ present: boolean }>(
+      'SELECT to_regclass(format(\'%I.%I\', $1::text, $2::text)) IS NOT NULL AS present',
+      [schema, 'optimizer_proposals'],
+    );
+    if (present?.present !== true) return [];
+    const rows = (await client.query<ProposalRow>(`
+      SELECT * FROM ${quoted(schema, 'optimizer_proposals')}
+      ORDER BY created_at DESC, proposal_id DESC
+      LIMIT $1
+    `, [limit])).rows;
+    return rows.map(proposalOf);
+  } finally {
+    client.release();
+  }
+}
+
+/**
+ * 纯函数执行门禁：只有「审计通过」且「要么免审、要么已被人工批准」的提案才可执行。
+ * 返回 null 表示可执行，否则返回不可执行的原因（绝不默认放行）。
+ */
+export function optimizerProposalExecutionBlocker(
+  proposal: Pick<StoredOptimizerProposal, 'verdict' | 'requiresHumanApproval' | 'approved' | 'proposalId'>,
+): string | null {
+  if (proposal.verdict !== 'accepted') {
+    return `提案 ${proposal.proposalId} 未通过审计（${proposal.verdict}），不可执行。`;
+  }
+  if (proposal.requiresHumanApproval && !proposal.approved) {
+    return `提案 ${proposal.proposalId} 需要人工审批且尚未批准，不可执行。`;
+  }
+  return null;
 }

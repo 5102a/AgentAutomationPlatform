@@ -5,6 +5,7 @@ import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
 import { isTcbProtected } from '../src/rsi/policy.ts';
 import {
+  EVALUATION_SUPPORTED_TRACKS,
   OPTIMIZER_EVIDENCE_DIGEST_PATTERN,
   OPTIMIZER_MAX_TRACK_WEIGHT,
   OPTIMIZER_STOP_THRESHOLD_BASELINE,
@@ -12,6 +13,7 @@ import {
   OPTIMIZER_STOP_THRESHOLD_MIN,
   OPTIMIZER_TRACK_ORDER,
   auditOptimizerProposal,
+  isEvaluationSupported,
   planNextTrackAllocation,
   readMultiTrackSnapshot,
   type TrackAllocationInput,
@@ -962,6 +964,39 @@ test('快照 STOP 阈值可显式收紧，且越界阈值直接抛错', { skip }
         /熔断阈值/,
       );
     }
+  } finally {
+    await f.teardown();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 4. M7 / v17：评测覆盖诚实标注（P1-3）
+//
+// uig / business 两轨没有自动盲测沙箱：投影必须如实标注 `evaluationSupported:
+// false`，不许因为「有候选记录」就暗示存在评测胜率。
+// ---------------------------------------------------------------------------
+
+test('评测覆盖标注：只有 general / repo-aap 有自动盲测沙箱', { skip }, async () => {
+  const f = await fixture();
+  const pool = f.connect();
+  try {
+    await migrate(pool);
+    await seed(pool);
+    const snapshot = await readMultiTrackSnapshot(pool);
+    const supported = new Map(snapshot.tracks.map(item => [item.track, item.evaluationSupported] as const));
+    assert.equal(supported.get('general'), true);
+    assert.equal(supported.get('repo-aap'), true);
+    assert.equal(supported.get('uig'), false, 'uig 尚无自动盲测沙箱');
+    assert.equal(supported.get('business'), false, 'business 尚无自动盲测沙箱');
+    // 与导出的权威集合逐值一致，防止两处口径漂移。
+    for (const track of OPTIMIZER_TRACK_ORDER) {
+      assert.equal(
+        supported.get(track),
+        EVALUATION_SUPPORTED_TRACKS.has(track),
+        `${track} 的标注必须与 EVALUATION_SUPPORTED_TRACKS 一致`,
+      );
+    }
+    assert.equal(isEvaluationSupported('unknown'), false, '未知轨道必须 fail-closed');
   } finally {
     await f.teardown();
   }

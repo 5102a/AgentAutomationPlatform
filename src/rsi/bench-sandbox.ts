@@ -383,7 +383,19 @@ export async function prepareTaskSandbox(input: {
   task: BenchTaskSpec;
   harnessRoot: string;
   scopeLayer: HarnessScopeLayer;
-}): Promise<{ sandboxDir: string; mountedPaths: string[]; cleanup: () => Promise<void> }> {
+  /**
+   * 可选：为本次挂载求 harness 基线摘要（P1-10）。默认取 `harnessRoot` 本身：
+   * 调用方本来就传了 harness 根，摘要因此**默认就有**，不需要额外改动调用链；
+   * 传 `false` 可显式关闭（保持零扫描的旧行为）。
+   */
+  readonly baselineSnapshotDir?: string | false;
+}): Promise<{
+  sandboxDir: string;
+  mountedPaths: string[];
+  harnessSnapshotSha256?: string;
+  harnessSnapshotTrees?: string[];
+  cleanup: () => Promise<void>;
+}> {
   const { task, scopeLayer } = input;
   if (!DOMAINS.includes(task.domain)) throw new Error(`题目 ${task.id} 的 domain 非法。`);
   if (!SCOPE_LAYERS.includes(scopeLayer)) throw new Error('作用域层必须是 general 或 repo-aap。');
@@ -408,6 +420,21 @@ export async function prepareTaskSandbox(input: {
   } catch (error) {
     await cleanup().catch(() => undefined);
     throw error;
+  }
+  // 基线摘要覆盖**本次真正挂载**的子树，且只挂 general 的部署形态也能算。
+  // 默认用 harnessRoot 本身：评测挂载的来源就是它，摘要必须描述同一份内容。
+  const snapshotRoot = input.baselineSnapshotDir === undefined ? harnessRoot : input.baselineSnapshotDir;
+  if (snapshotRoot !== false) {
+    const snapshot = await computeHarnessSnapshotDigest(snapshotRoot, {
+      paths: mountedPaths,
+    });
+    return {
+      sandboxDir,
+      mountedPaths,
+      harnessSnapshotSha256: snapshot.sha256,
+      harnessSnapshotTrees: snapshot.trees,
+      cleanup,
+    };
   }
   return { sandboxDir, mountedPaths, cleanup };
 }
@@ -460,6 +487,14 @@ async function readReceipt(
 }
 
 /**
+ * 带基线快照的可追溯判决（P1-10）。`HostExclusiveVerdict` 的字段保持不变，
+ * 只多一个可选摘要：既有的读者（含 `bench-runner`）继续按原契约解析。
+ */
+export interface TracedVerdict extends HostExclusiveVerdict {
+  readonly harnessSnapshotSha256?: string;
+}
+
+/**
  * 宿主机独占评分。回执路径在与沙箱完全分离的宿主机临时目录；只读该 JSON
  * 回执并校验 taskId 与 passed 类型。没有回执、回执格式不对、断言脚本异常退出
  * 或超时都按 passed=false 处理（fail-closed）。
@@ -469,7 +504,12 @@ export async function evaluateTaskIsolated(input: {
   task: BenchTaskSpec;
   sandboxDir: string;
   runVerifier?: VerifierRunner;
-}): Promise<HostExclusiveVerdict> {
+  /**
+   * 可选：本次评测所依据的 harness 基线摘要（P1-10）。给出时原样写进判决，
+   * 让回执可追溯「这条结论是在哪一版环境上得出的」。
+   */
+  readonly harnessSnapshotSha256?: string;
+}): Promise<TracedVerdict> {
   const { task } = input;
   const root = resolve(input.benchRoot);
   const verifierPath = await resolvePlain(root, relSegments(task.verifierRelPath, '断言脚本路径'), '断言脚本');
@@ -495,12 +535,22 @@ export async function evaluateTaskIsolated(input: {
       failure = '断言脚本异常退出或超时，按未通过处理。';
     }
     const checkedAt = new Date().toISOString();
-    if (failure !== undefined) return { taskId: task.id, passed: false, checkedAt, summary: failure };
+    const baseline = input.harnessSnapshotSha256;
+    const withBaseline = (verdict: HostExclusiveVerdict): TracedVerdict =>
+      (baseline === undefined ? verdict : { ...verdict, harnessSnapshotSha256: baseline });
+    if (failure !== undefined) {
+      return withBaseline({ taskId: task.id, passed: false, checkedAt, summary: failure });
+    }
     const receipt = await readReceipt(hostResultPath, task.id);
     if (!receipt) {
-      return { taskId: task.id, passed: false, checkedAt, summary: '断言脚本未写出有效的宿主机回执，按未通过处理。' };
+      return withBaseline({
+        taskId: task.id, passed: false, checkedAt,
+        summary: '断言脚本未写出有效的宿主机回执，按未通过处理。',
+      });
     }
-    return { taskId: task.id, passed: receipt.passed, checkedAt, summary: receipt.summary };
+    return withBaseline({
+      taskId: task.id, passed: receipt.passed, checkedAt, summary: receipt.summary,
+    });
   } finally {
     await removeWithRetry(hostDir).catch(() => undefined);
   }
@@ -508,6 +558,103 @@ export async function evaluateTaskIsolated(input: {
 
 function lfNormalizedSha256(bytes: Buffer): string {
   return sha256Hex(bytes.toString('utf8').replace(/\r\n/g, '\n'));
+}
+
+// ---------------------------------------------------------------------------
+// 评测基线快照化（M7 / P1-10）。
+//
+// 盲测的结论只有在「基准与被测物是同一份环境」时才可比。此前沙箱按需挂载
+// `harness/general` / `harness/repo-aap` / `.agents/skills`，但没有任何地方记录
+// **当时挂载的是哪一版**：基准被悄悄改动后，前后两次评测看似同一组合，实际环境
+// 已经换代，胜率与收益都不可追溯。
+//
+// `computeHarnessSnapshotDigest` 对受挂载的 harness 子树求确定性摘要：
+// - 目录内容按**仓库相对路径排序**遍历，与文件系统返回顺序无关；
+// - 文本按 LF 归一后摘要（Windows CRLF 不影响结果），二进制按原始字节；
+// - 每条记录 `<sha256>  <相对路径>\n`，再对整份清单求一次 SHA-256。
+//
+// 只读、不写沙箱、不跟随符号链接（遇到即拒绝）。
+// ---------------------------------------------------------------------------
+
+/** 默认参与快照摘要的 harness 子树；与 `prepareTaskSandbox` 的挂载口径一致。 */
+export const HARNESS_SNAPSHOT_PATHS: readonly string[] = [
+  'harness/general',
+  'harness/repo-aap',
+  '.agents/skills',
+];
+
+const TEXT_EXTENSIONS = new Set([
+  '.md', '.txt', '.json', '.jsonl', '.yaml', '.yml', '.toml', '.mjs', '.cjs', '.js',
+  '.ts', '.tsx', '.jsx', '.css', '.html', '.py', '.pyw', '.sh', '.sql', '.gitignore',
+]);
+
+function looksTextual(rel: string): boolean {
+  const lower = rel.toLowerCase();
+  const dot = lower.lastIndexOf('.');
+  if (dot < 0) return true;
+  return TEXT_EXTENSIONS.has(lower.slice(dot)) || lower.endsWith('.gitkeep');
+}
+
+/**
+ * 对 harness 根下登记的子树求确定性基线摘要。
+ *
+ * @param harnessRoot harness 根（发行包目录或仓库根）
+ * @param options.paths 要扫描的仓库相对路径（默认 `HARNESS_SNAPSHOT_PATHS`）
+ * @returns `{ sha256, files, trees }`；`trees` 如实列出实际存在的子树，
+ *          某个子树不存在不会让摘要失败（允许只挂 general 的部署形态）。
+ */
+export async function computeHarnessSnapshotDigest(
+  harnessRoot: string,
+  options: { readonly paths?: readonly string[] } = {},
+): Promise<{ sha256: string; files: number; trees: string[] }> {
+  const root = resolve(harnessRoot);
+  const paths = options.paths ?? HARNESS_SNAPSHOT_PATHS;
+  if (!Array.isArray(paths) || paths.length === 0) {
+    throw new Error('基线快照至少需要一个 harness 子树路径。');
+  }
+  const records: Array<[string, string]> = [];
+  const trees: string[] = [];
+  for (const raw of paths) {
+    const segments = relSegments(raw.replaceAll('\\', '/').replace(/\/+$/, ''), '基线快照路径');
+    const base = await resolvePlain(root, segments, '基线快照目录').catch(error => {
+      if (error instanceof Error && error.message.includes('不存在')) return null;
+      throw error;
+    });
+    if (base === null) continue;
+    if (!(await stat(base)).isDirectory()) throw new Error(`基线快照路径不是目录：${raw}`);
+    trees.push(segments.join('/'));
+    await snapshotTree(base, segments.join('/'), records);
+  }
+  // 排序后再拼接：文件系统的返回顺序参与摘要会让它在不同机器上不同。
+  records.sort((left, right) => (left[0] < right[0] ? -1 : left[0] > right[0] ? 1 : 0));
+  const manifest = records.map(([rel, digest]) => `${digest}  ${rel}\n`).join('');
+  return {
+    sha256: sha256Hex(Buffer.from(manifest, 'utf8')),
+    files: records.length,
+    trees: trees.sort(),
+  };
+}
+
+async function snapshotTree(
+  dir: string,
+  prefix: string,
+  records: Array<[string, string]>,
+): Promise<void> {
+  const entries = await readdir(dir, { withFileTypes: true });
+  for (const entry of entries) {
+    const rel = `${prefix}/${entry.name}`;
+    const path = join(dir, entry.name);
+    if (entry.isSymbolicLink()) throw new Error(`基线快照含符号链接，拒绝：${rel}`);
+    if (entry.isDirectory()) {
+      // `.git` 不属于被评测的 harness 内容，跳过（它随 checkout 变化）。
+      if (entry.name.toLowerCase() === '.git') continue;
+      await snapshotTree(path, rel, records);
+      continue;
+    }
+    if (!entry.isFile()) throw new Error(`基线快照含不支持的文件类型：${rel}`);
+    const bytes = await readFile(path);
+    records.push([rel, looksTextual(rel) ? lfNormalizedSha256(bytes) : sha256Hex(bytes)]);
+  }
 }
 
 // 参考解两种形态：目录（整体覆盖到沙箱）或 JSON 文件映射 {"files":{"a/b.txt":"内容"|null}}，

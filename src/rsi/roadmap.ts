@@ -438,3 +438,161 @@ export class PgRoadmap {
     }
   }
 }
+
+/** 阶段完成并推进的最终结论。 */
+export interface RoadmapCompletion {
+  /** true 表示本次调用真实把阶段推进到了 passed（不是幂等重放）。 */
+  readonly advanced: boolean;
+  /** 被完成的阶段号。 */
+  readonly phaseNo: number;
+  /** 完成的阶段是否通过。false 时阶段停在 failed，不会给下一阶段开门。 */
+  readonly passed: boolean;
+  /** 通过后下一阶段的编号；已在终点（第 8 阶段）或未通过时为 null。 */
+  readonly nextPhaseNo: number | null;
+  /** 重新读到的阶段投影，便于调用方直接回读状态。 */
+  readonly phase: RoadmapPhase;
+}
+
+const FINAL_PHASE_NO = 8;
+
+/**
+ * 权威推进一个路线图阶段（M7 / P1-2）。
+ *
+ * 此前 `claim` / `bindCandidate` / `finish` 各自只做一半：没有任何单一入口能保证
+ * 「绑定候选 → 完成评测 → 阶段通过 → 下一阶段可 claim」在一个不可分割的事务里完成，
+ * 调用方漏掉任何一步都会让 `phase N passed → N+1 claimable` 这条生产写入链断开。
+ *
+ * 本函数把「绑定候选（若尚未绑定）」与「完成」放进同一个事务，复用既有守卫：
+ * - 候选归属、基线、会话、证据完整性、防过期回执、并发双写全部沿用 `bindCandidate`
+ *   与 `finish` 的判定，不另立一套更宽的规则；
+ * - 重复调用同一份回执是幂等的（`advanced: false`），不会二次推进或覆盖历史；
+ * - 过期或冲突的回执抛 `RoadmapConflict`，绝不静默把阶段推过去。
+ *
+ * 步骤在单连接、单事务内执行：任一守卫失败整笔回滚，阶段既不会被半推进，也不会
+ * 出现「候选已绑定但阶段没通过」的中间态。
+ */
+export async function completeRoadmapPhase(
+  pool: Pool,
+  input: {
+    readonly phaseNo: number;
+    readonly attemptId: string;
+    readonly candidateSha: string;
+    /** 阶段完成时绑定的 T3 会话；通过时必填。 */
+    readonly threadId?: string | null;
+    readonly passed: boolean;
+    readonly checks: Record<string, boolean>;
+    readonly reviewId?: string | null;
+    readonly reason?: string | null;
+    readonly summary?: string | null;
+  },
+): Promise<RoadmapCompletion> {
+  if (!input || typeof input !== 'object') throw new RoadmapConflict('缺少阶段完成请求。');
+  const target = phaseNo(input.phaseNo);
+  const attemptIdValue = attemptId(input.attemptId);
+  const candidate = sha(input.candidateSha);
+  if (typeof input.passed !== 'boolean') throw new RoadmapConflict('passed 必须是布尔值。');
+  const checks = checksOf(input.checks);
+  if (input.passed && Object.keys(checks).length === 0) {
+    throw new RoadmapConflict('通过的尝试必须提供非空的独立评测证据。');
+  }
+  if (input.passed && Object.values(checks).some(result => !result)) {
+    throw new RoadmapConflict('独立评测未全部通过，不能标记为 passed。');
+  }
+  const thread = threadIdValue(input.threadId, input.passed);
+
+  const db = await pool.connect();
+  let open = false;
+  try {
+    await db.query('BEGIN');
+    open = true;
+    // 与 claim/bindCandidate/finish 完全相同的加锁顺序：先锁该阶段及之前的全部阶段。
+    const phases = await lockThrough(db, target);
+    const phaseRow = phases.find(row => row.phase_no === target);
+    if (!phaseRow) throw new RoadmapConflict('阶段未注册。');
+    const attempt = (await db.query<AttemptRow>(`
+      SELECT * FROM roadmap_attempts WHERE id = $1 AND phase_no = $2 FOR UPDATE
+    `, [attemptIdValue, target])).rows[0];
+    if (!attempt) throw new RoadmapConflict('尝试不存在或不属于该阶段。');
+
+    // 幂等前置：尝试已结束且回执一致时不再推进，也不重复绑定。
+    if (attempt.status !== 'running') {
+      const candidateSame = attempt.candidate_sha === null
+        ? false
+        : attempt.candidate_sha === candidate;
+      const same = attempt.base_sha === phaseRow.base_sha && candidateSame &&
+        attempt.status === (input.passed ? 'passed' : 'failed') &&
+        canonical(attempt.checks ?? {}) === canonical(checks);
+      if (!same) throw new RoadmapConflict('该尝试已结束，旧回执不能推进阶段。');
+      await db.query('COMMIT');
+      open = false;
+      return {
+        advanced: false,
+        phaseNo: target,
+        passed: input.passed,
+        nextPhaseNo: input.passed ? nextPhase(target) : null,
+        phase: phaseOf(phaseRow),
+      };
+    }
+
+    checkBaseline(phases, target, attempt.base_sha);
+
+    // 若候选尚未绑定，选取与 finish 相同的守卫绑定它；已绑定时必须一致。
+    if (attempt.candidate_sha === null) {
+      if (candidate === attempt.base_sha) throw new RoadmapConflict('候选 SHA 不能与基线相同。');
+      if (input.passed && thread === null) {
+        throw new RoadmapConflict('通过的尝试必须绑定 T3 会话。');
+      }
+      if (thread !== null && attempt.thread_id !== null && attempt.thread_id !== thread) {
+        throw new RoadmapConflict('候选必须由该尝试已绑定的 T3 会话提交。');
+      }
+      await db.query(`
+        UPDATE roadmap_attempts SET candidate_sha = $2,
+          thread_id = COALESCE(thread_id, $3), updated_at = now()
+        WHERE id = $1
+      `, [attemptIdValue, candidate, thread]);
+      attempt.candidate_sha = candidate;
+      if (attempt.thread_id === null) attempt.thread_id = thread;
+    } else if (attempt.candidate_sha !== candidate) {
+      throw new RoadmapConflict('该尝试已经绑定候选，不能再次绑定或覆盖。');
+    }
+    if (input.passed && attempt.thread_id !== thread) {
+      throw new RoadmapConflict('回执必须由绑定候选的 T3 会话提交。');
+    }
+
+    const status: AttemptStatus = input.passed ? 'passed' : 'failed';
+    const reason = input.reason === undefined ? (input.summary ?? null) : input.reason;
+    if (reason !== null && typeof reason !== 'string') {
+      throw new RoadmapConflict('reason 必须是字符串。');
+    }
+    await db.query(`
+      UPDATE roadmap_attempts
+      SET status = $2, candidate_sha = $3, checks = $4::jsonb, reason = $5, updated_at = now()
+      WHERE id = $1
+    `, [attemptIdValue, status, attempt.candidate_sha, JSON.stringify(checks), reason]);
+    const { rows: [updatedPhase] } = await db.query<PhaseRow>(`
+      UPDATE roadmap_phases
+      SET status = $2, candidate_sha = $3, updated_at = now()
+      WHERE phase_no = $1 AND status = 'running'
+      RETURNING *
+    `, [target, status, input.passed ? candidate : null]);
+    if (!updatedPhase) throw new RoadmapConflict('该尝试已陈旧，不能推进阶段。');
+    await db.query('COMMIT');
+    open = false;
+    return {
+      advanced: true,
+      phaseNo: target,
+      passed: input.passed,
+      nextPhaseNo: input.passed ? nextPhase(target) : null,
+      phase: phaseOf(updatedPhase),
+    };
+  } catch (error) {
+    if (open) await db.query('ROLLBACK').catch(() => undefined);
+    throw error;
+  } finally {
+    db.release();
+  }
+}
+
+function nextPhase(no: number): number | null {
+  return no >= FINAL_PHASE_NO ? null : no + 1;
+}

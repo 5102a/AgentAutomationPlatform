@@ -569,6 +569,28 @@ test('历史基线只登记 002 与 012，绝不新增第三条豁免', () => {
   ]);
 });
 
+// 017（M7 Wave 1B）新增「只追加触发器」与三张治理表：它必须像 013 一样零违规，
+// 且两个 append-only 触发器都在文件里显式声明——静态门禁放行的前提正是「没有
+// DROP TRIGGER / 动态 EXECUTE / 顶层事务控制」。这条用例把口径钉死在文件本身。
+test('017 治理账本迁移零违规，且只追加触发器未被静态门禁放过任何红线', async () => {
+  const name = '017_rsi_governance_and_ledgers.sql';
+  const sql = await readFile(join(repoRoot, 'migrations', name), 'utf8');
+  assert.deepEqual(safety.checkMigrationSql(sql, name), []);
+  for (const table of ['rsi_stage_transitions', 'optimizer_proposals', 'optimizer_schedule_state']) {
+    assert.ok(sql.includes(`CREATE TABLE IF NOT EXISTS ${table}`), `${table} 必须用 IF NOT EXISTS 建表`);
+  }
+  assert.ok(
+    sql.includes('BEFORE UPDATE OR DELETE ON rsi_stage_transitions'),
+    'rsi_stage_transitions 必须声明 BEFORE UPDATE OR DELETE 防篡改触发器',
+  );
+  assert.ok(
+    sql.includes('BEFORE TRUNCATE ON rsi_stage_transitions'),
+    'rsi_stage_transitions 必须声明 BEFORE TRUNCATE 语句级触发器',
+  );
+  assert.equal(/\bDROP\s+TRIGGER\b/i.test(sql), false, '迁移不得摘掉任何防篡改触发器');
+  assert.equal(/\bDROP\s+TABLE\b/i.test(sql), false, '迁移不得删表');
+});
+
 // ---------------------------------------------------------------------------
 // 五、目录级：序号连续递增 + 逐份校验 + 临时隔离根
 // ---------------------------------------------------------------------------
