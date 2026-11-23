@@ -22,6 +22,7 @@
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
 | 多版本并行开发与集成合流 | [开发版本仓储](../src/postgres/dev-tracks.ts)、[集成合流引擎](../src/orchestration/integration.ts) | [隔离预览引擎](../src/orchestration/track-preview.ts)、[迁移 015](../migrations/015_feature_tracks_and_integration.sql)、[HTTP](../src/server/http.ts) | 轨道只有 `verified` 且评审放行、零 P0 才能进批次；预览绝不碰 `public`；集成是唯一写 `main` 的入口且绝不自动激活发行；`skip` / `todo` 一律阻断 |
 | 全量回归 TAP 判据（M7） | [TAP 判据](../src/orchestration/tap-parser.ts) | [集成合流引擎](../src/orchestration/integration.ts)、[TAP 单测](../tests/tap-parser.test.ts) | 只认最后一个完整汇总块；六项汇总缺一即不可用，绝不按 0 补齐；`fail`/`skip`/`cancelled`/`todo` 任一大于 0 即拒收；改这里等于改「能否推进 `main`」，须同步跑集成与 e2e 回归 |
+| 多选与两两裁决（Best-of-N） | [锦标赛引擎](../src/orchestration/tournament.ts) | [锦标赛单测](../tests/tournament.test.ts)、[底座工具](../packages/core/src/canonical.ts) | 生成 / 门禁 / 裁判共享一个 FIFO 信号量，峰值如实记录；局部失败只淘汰该候选，存活不足 `selectTopK` 一律 `insufficient_candidates`；交换位置只有双向一致才计胜，未确认的场次记 tie 并标 `positionBiasConflict`；收缩赛决赛是真全循环，名次按「是否进过胜者池 → 阶段 → 组内名次」比较并公开 `eligible` / `stage` / `groupRank`，避免「小组多打一场」抬高名次；排序与 `traceDigest` 与并发度、完成顺序无关 |
 
 ## 二、核心模块边界与依赖红线
 
@@ -39,6 +40,7 @@
 | 业务可变层（M3） | `business` 作用域的声明式策略与门禁复接 | [业务子轨](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) |
 | 多版本并行开发与集成合流（M5） | 开发版本状态机与准入守卫、三重隔离预览引擎、集成合流再整合与上线前全量回归硬门禁 | [开发版本仓储](../src/postgres/dev-tracks.ts) · [隔离预览引擎](../src/orchestration/track-preview.ts) · [集成合流引擎](../src/orchestration/integration.ts) |
 | 工作流注册与集成判据（M7） | 「有哪些工作流、能不能重跑、能不能当子任务」的唯一真相源；全量回归的 TAP 解析与「0 fail 0 skip」校验（零依赖纯模块，`integration.ts` 单向 re-export） | [工作流注册表](../src/orchestration/workflow-registry.ts) · [TAP 判据](../src/orchestration/tap-parser.ts) |
+| 多选与两两裁决（Best-of-N） | 通用高并发「生成 N 候选 → 确定性门禁 → 交换位置 Pairwise 裁决 → 按多样性挑 K 个」的纯编排部件；不连库、不读写文件、不发起网络请求 | [锦标赛引擎](../src/orchestration/tournament.ts) |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
 | 自迭代 | Trace 选题、隔离执行、对账与自动验收 | [运行器](../src/rsi/runner.ts) |
 | 工作台 | 展示层，只消费公开 SDK | [UIG](../apps/uig/src/main.tsx) |
@@ -410,7 +412,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **56 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 4 份（`m7-workflow-registry`、`rsi-v8-wiring`、`m7-security-and-summary`、`tap-parser`），Wave B 再新增 1 份（`uig-design-system`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。v17 Wave 2B 的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json` 曾在当时未登记，已由总合流波次补登记；它与 [M7 安全与汇总测试](../tests/m7-security-and-summary.test.ts) 现在都会随集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`）。
+- `package.json` 的 `test` 清单当前为 **57 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 4 份（`m7-workflow-registry`、`rsi-v8-wiring`、`m7-security-and-summary`、`tap-parser`），Wave B 再新增 1 份（`uig-design-system`），Wave 2C 再新增 1 份（`tournament`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。v17 Wave 2B 的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json` 曾在当时未登记，已由总合流波次补登记；它与 [M7 安全与汇总测试](../tests/m7-security-and-summary.test.ts) 现在都会随集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`）。
 
 ## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
 
