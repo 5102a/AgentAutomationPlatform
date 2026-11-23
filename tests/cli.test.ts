@@ -11,7 +11,7 @@ import {
   readJsonObjectFlag,
   requireEnumFlag,
 } from '../src/cli/args.ts';
-import { EXIT_API_CLIENT, EXIT_API_SERVER, EXIT_NETWORK, EXIT_OK, EXIT_USAGE } from '../src/cli/format.ts';
+import { EXIT_API_CLIENT, EXIT_API_SERVER, EXIT_NETWORK, EXIT_OK, EXIT_USAGE, renderTable } from '../src/cli/format.ts';
 import { resolveApiUrl, runCli } from '../src/cli/index.ts';
 import { createDefaultLauncherRunner } from '../src/cli/launcher.ts';
 
@@ -702,4 +702,11 @@ test('SDK watchTaskEvents：abort 监听器零泄漏、5xx 自动退避重连、
   assert.equal(received.map(e => e.seq).join(','), '1,2');
   assert.equal(cancelled, true, '早停时必须主动 cancel 底层 ReadableStream');
   assert.equal(getEventListeners(controller.signal, 'abort').length, 0, '多次续连后不得残留任何 abort 监听器');
+});
+
+test('renderTable：单元格内换行与制表符归一化为单空格，保持单行对齐', () => {
+  const table = renderTable(['id', '状态'], [['a\nb', 'c\td\r\ne']]);
+  assert.doesNotMatch(table, /[\t\r]/);
+  assert.equal(table.split('\n').length, 3, '多行单元格不得撑出额外行');
+  assert.equal(table, ['id   状态 ', '---  -----', 'a b  c d e'].join('\n'));
 });

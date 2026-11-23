@@ -49,13 +49,18 @@ export function renderTable(
 ): string {
   if (rows.length === 0) return '（无记录）';
   const widths = headers.map((header, col) =>
-    Math.max(displayWidth(header), ...rows.map(row => displayWidth(row[col] ?? ''))),
+    Math.max(displayWidth(normalizeCell(header)), ...rows.map(row => displayWidth(normalizeCell(row[col] ?? '')))),
   );
   const pad = (text: string, width: number) => text + ' '.repeat(Math.max(0, width - displayWidth(text)));
-  const headLine = headers.map((h, i) => pad(h, widths[i]!)).join('  ');
+  const headLine = headers.map((h, i) => pad(normalizeCell(h), widths[i]!)).join('  ');
   const sepLine = widths.map(w => '-'.repeat(Math.min(w, 40))).join('  ');
-  const bodyLines = rows.map(row => headers.map((_, i) => pad(row[i] ?? '', widths[i]!)).join('  '));
+  const bodyLines = rows.map(row => headers.map((_, i) => pad(normalizeCell(row[i] ?? ''), widths[i]!)).join('  '));
   return [headLine, sepLine, ...bodyLines].join('\n');
+}
+
+/** 单元格内的换行与制表符会破坏终端表格对齐，统一折叠为单空格。 */
+function normalizeCell(text: string): string {
+  return text.replace(/[\r\n\t]+/g, ' ').trim();
 }
 
 function displayWidth(text: string): number {
