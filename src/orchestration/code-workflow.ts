@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { accessSync, constants, statSync } from 'node:fs';
-import { link, mkdir, mkdtemp, open, readFile, realpath, rm, rmdir, stat, unlink, writeFile } from 'node:fs/promises';
+import { link, lstat, mkdir, mkdtemp, open, readFile, realpath, rm, rmdir, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -588,8 +588,15 @@ export async function runHiddenCommand(options: HiddenRunOptions): Promise<strin
     return stdoutOf(stdout);
   } catch (error) {
     if (options.signal?.aborted) throw options.signal.reason;
-    const stderr = (error as { stderr?: unknown }).stderr;
-    const detail = typeof stderr === 'string' && stderr.trim() !== '' ? `：${truncate(stderr)}` : '';
+    const errObj = error as { stderr?: unknown; stdout?: unknown };
+    const stderr = typeof errObj.stderr === 'string' ? errObj.stderr.trim() : '';
+    const stdout = typeof errObj.stdout === 'string' ? errObj.stdout.trim() : '';
+    // TypeScript (`tsc`) 等工具将诊断输出写到 stdout 而非 stderr；stderr 为空时回退取 stdout 尾部，
+    // 避免只剩「node.exe 执行失败」无诊断依据。
+    const rawDetail = stderr !== '' ? stderr : stdout;
+    const detail = rawDetail !== ''
+      ? `：${truncate(rawDetail.length > MAX_STDERR_CHARS ? rawDetail.slice(-MAX_STDERR_CHARS) : rawDetail)}`
+      : '';
     const name = options.label ?? program.split(/[\\/]/).pop() ?? program;
     throw new Error(`${name} 执行失败${detail}`);
   }
@@ -1474,6 +1481,71 @@ async function pathAbsent(target: string): Promise<boolean> {
   });
 }
 
+const WORKSPACE_NODE_MODULES = [
+  'node_modules',
+  'apps/uig/node_modules',
+  'packages/core/node_modules',
+  'packages/sdk/node_modules',
+] as const;
+
+/**
+ * 为隔离工作树挂载主仓已安装的只读依赖入口（Windows 用 junction，POSIX 用 dir symlink）。
+ *
+ * 根因：pnpm workspace 子包依赖位于 `apps/uig/node_modules`、`packages/<pkg>/node_modules`，
+ * 隔离工作树本身不携带这些目录，直接跑 `tsc -p tsconfig.json` 或 `vite build` 会因找不到
+ * `react`/`three` 等子包依赖必然失败。`node_modules` 全在 `.gitignore` 中，不影响工作区洁净度。
+ */
+export async function mountWorkspaceNodeModules(repoRoot: string, worktreePath: string): Promise<string[]> {
+  const mounted: string[] = [];
+  const kind = process.platform === 'win32' ? 'junction' : 'dir';
+  for (const rel of WORKSPACE_NODE_MODULES) {
+    const parts = rel.split('/');
+    const source = join(repoRoot, ...parts);
+    const target = join(worktreePath, ...parts);
+    const parent = dirname(target);
+    const sourceExists = await stat(source).then(info => info.isDirectory(), () => false);
+    if (!sourceExists) continue;
+    const parentExists = await stat(parent).then(info => info.isDirectory(), () => false);
+    if (!parentExists) continue;
+    const targetExists = await lstat(target).then(() => true, () => false);
+    if (targetExists) continue;
+    await symlink(source, target, kind);
+    mounted.push(rel);
+  }
+  return mounted;
+}
+
+/**
+ * 卸载隔离工作树里挂载的 `node_modules` junction/symlink。
+ * 只解除符号链接本身，绝不递归删除主仓真实的 `node_modules`。
+ */
+export async function unmountWorkspaceNodeModules(worktreePath: string): Promise<void> {
+  // 先卸深层子包再卸根，确保顺序安全。
+  for (const rel of [...WORKSPACE_NODE_MODULES].reverse()) {
+    const target = join(worktreePath, ...rel.split('/'));
+    const info = await lstat(target).catch(() => null);
+    if (!info || !info.isSymbolicLink()) continue;
+    try {
+      await unlink(target);
+    } catch {
+      await rmdir(target).catch(() => undefined);
+    }
+  }
+}
+
+export function orderVerifyChecks(checks: readonly VerifyCheck[]): VerifyCheck[] {
+  const unique = [...new Set(checks)];
+  const buildIdx = unique.indexOf('build');
+  const checkIdx = unique.indexOf('check');
+  // 隔离工作树检出不含 gitignored 的 `packages/*/dist`；若同时请求 build 与 check，
+  // 必须先 build 产出 workspace `.d.ts`，再执行全仓 `tsc -p tsconfig.json`。
+  if (buildIdx > checkIdx && checkIdx >= 0) {
+    unique.splice(buildIdx, 1);
+    unique.splice(checkIdx, 0, 'build');
+  }
+  return unique;
+}
+
 // 失败时清理隔离工作树与临时分支，绝不在主仓留下半截状态。清理自身失败也要
 // 报出来，不吞掉。目录与分支名先过强校验，不符直接抛错、绝不删除。
 //
@@ -1498,6 +1570,8 @@ export async function cleanupWorktree(
     throw new Error('拒绝把主仓目录当作隔离工作树删除。');
   }
   const problems: string[] = [];
+  // 先解除主仓 node_modules 的 junction/symlink 挂载，绝不让后续删除触碰主仓依赖目录。
+  await unmountWorkspaceNodeModules(target).catch(() => undefined);
   let removeFailure: string | null = null;
   try {
     await runGit(root, ['worktree', 'remove', '--force', '--', target], options);
@@ -1653,6 +1727,8 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
       }
       created = true;
     }
+    // 挂载主仓 workspace 依赖入口（junction/symlink），让隔离工作树内的编码与验收均可解析子包依赖。
+    await mountWorkspaceNodeModules(root, worktreePath);
 
     // 只清理一次：清理动作由这里统一负责，内部错误不再重复触发清理。清理自身
     // 失败时把两条原因一并报出，绝不吞掉现场。
@@ -1789,9 +1865,10 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
         });
       }
 
+      await mountWorkspaceNodeModules(prepared.repoRoot, executed.worktreePath);
       const runCheck = options.checkRunner ?? defaultCheckRunner(prepared.repoRoot, checkTimeoutMs);
       const checksPassed: VerifyCheck[] = [];
-      for (const check of prepared.verifyChecks) {
+      for (const check of orderVerifyChecks(prepared.verifyChecks)) {
         await runCheck(check, executed.worktreePath, signal);
         checksPassed.push(check);
       }

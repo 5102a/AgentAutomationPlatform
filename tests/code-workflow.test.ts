@@ -32,9 +32,12 @@ import {
   headlessReviewArgs,
   markPreserveWorktreeError,
   mergeVerifiedCommits,
+  mountWorkspaceNodeModules,
+  orderVerifyChecks,
   parseCodeWorktreeInput,
   removeWithRetry,
   shouldPreserveWorktreeOnError,
+  unmountWorkspaceNodeModules,
   requireHiddenLauncher,
   resolveHarnessExecutable,
   runGit,
@@ -1274,5 +1277,37 @@ test('markPreserveWorktreeError：外部异步会话超时未确认退出时保�
     await rm(root, { recursive: true, force: true });
     await rm(worktreeRoot, { recursive: true, force: true });
     await rm(artifactsDir, { recursive: true, force: true });
+  }
+});
+
+test('v21 自迭代：orderVerifyChecks 保证 build 先于 check；junction 挂载与卸载绝不伤及主仓 node_modules', async () => {
+  assert.deepEqual(
+    orderVerifyChecks(['check', 'docs-check', 'harness-check', 'build']),
+    ['build', 'check', 'docs-check', 'harness-check'],
+  );
+  assert.deepEqual(orderVerifyChecks(['docs-check', 'harness-check']), ['docs-check', 'harness-check']);
+
+  const host = await mkdtemp(join(tmpdir(), 'aap-nm-host-'));
+  const wt = await mkdtemp(join(tmpdir(), 'aap-nm-wt-'));
+  try {
+    await mkdir(join(host, 'node_modules', 'pkg-a'), { recursive: true });
+    await mkdir(join(host, 'apps', 'uig', 'node_modules', 'react'), { recursive: true });
+    await writeFile(join(host, 'node_modules', 'pkg-a', 'index.js'), 'export const ok = 1;\n', 'utf8');
+    await writeFile(join(host, 'apps', 'uig', 'node_modules', 'react', 'index.js'), 'export const r = 1;\n', 'utf8');
+    await mkdir(join(wt, 'apps', 'uig'), { recursive: true });
+
+    const mounted = await mountWorkspaceNodeModules(host, wt);
+    assert.deepEqual(mounted, ['node_modules', 'apps/uig/node_modules']);
+    assert.equal(await readFile(join(wt, 'apps', 'uig', 'node_modules', 'react', 'index.js'), 'utf8'), 'export const r = 1;\n');
+
+    await unmountWorkspaceNodeModules(wt);
+    assert.equal(await stat(join(wt, 'node_modules')).then(() => true, () => false), false);
+    assert.equal(await stat(join(wt, 'apps', 'uig', 'node_modules')).then(() => true, () => false), false);
+    // 主仓真实 node_modules 必须完好无损
+    assert.equal(await readFile(join(host, 'node_modules', 'pkg-a', 'index.js'), 'utf8'), 'export const ok = 1;\n');
+    assert.equal(await readFile(join(host, 'apps', 'uig', 'node_modules', 'react', 'index.js'), 'utf8'), 'export const r = 1;\n');
+  } finally {
+    await rm(wt, { recursive: true, force: true });
+    await rm(host, { recursive: true, force: true });
   }
 });
