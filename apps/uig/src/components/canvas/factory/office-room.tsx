@@ -1,102 +1,244 @@
-import { Html } from '@react-three/drei';
-import { useCallback, useMemo, useState } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
+import { MeshStandardMaterial, type Group } from 'three';
 import type { OfficeModel } from '../../../lib/projection.ts';
-import { shortHash } from '../../../lib/format.ts';
 import { TASK_STATUS_LABELS } from '../../../lib/projection.ts';
 import type { RoomPlacement } from './factory-layout.ts';
 import {
-  MAX_DESKS_PER_OFFICE,
-  ROOM_DEPTH,
-  ROOM_WALL_HEIGHT,
-  ROOM_WALL_THICKNESS,
-  ROOM_WIDTH,
-} from './factory-layout.ts';
-import { PALETTE, TONE_COLOR } from './palette.ts';
+  PALETTE,
+  RUG_THEMES,
+  TONE_COLOR,
+  rugThemeFor,
+  type RugTheme,
+} from './palette.ts';
+import { boxGeo, basicMat, planeGeo, stdMat } from './shared-assets.ts';
+import { getRugTexture } from './textures.ts';
 import { TaskDesk } from './task-desk.tsx';
 import { VoxelAgent } from './voxel-agent.tsx';
 
 /**
- * 切面大厅的一间办公室（双点医院式剖视）。
+ * 一间办公室：铺在木地板上的彩色地毯工位区（参考图同款）。
  *
- * 空间规则（设计稿 §2.8 / §4.4 的 `OfficeRoom`）：
+ * 与旧版的差别（本版的设计口径）：
  *
- * - **只建 `-x` 与 `-z` 两面半高矮隔断**（高 1.45u、厚 0.16u），`+x` / `+z` 敞开，
- *   观众从右前方向俯视进房间——用「剔除两面墙」实现切面，**不用 clippingPlanes**；
- * - 矮隔断上部嵌一层半透明暗青能量玻璃；
- * - 墙根一圈 **0.06u 霓虹发光踢脚条**，颜色随 `office.tone`；这是房内唯一的边界光源，
- *   也是全房间唯一能被 Bloom 捕捉的结构件（地砖与墙面永不泛光）；
- * - 后墙顶部发光门牌 + 精简 `<Html>` 门牌。
+ * - **不再建厚重的封闭金属黑墙**。每间办公室只在地板上铺一块柔和色彩的地毯，
+ *   区名、状态与人数直接由 Canvas 贴图印在地毯前侧，彻底移除 `<Html>` 门牌；
+ * - 团队编排办公室（`office.isTeam`）额外围一圈精致的深色细金属框架 +
+ *   半透明淡蓝玻璃隔断（前侧留出入口通道），与单任务办公室一眼可分；
+ * - 选中态是贴地一圈青蓝发光边条；悬停不触发 `setState`，`ref` 直接控制
+ *   一个悬停边条 group 的 `visible` 并切换光标；
+ * - 小人发色 / 上衣色取自本间地毯主题，多人时按索引错开 `RUG_THEMES`。
  *
- * 诚实性：
- *
- * - `hiddenDesks > 0` / `treeTruncated` / `treeMessage` / `hiddenChildren > 0` 都在
- *   房间角落挂标识牌，绝不静默截断；
- * - 房间的点击目标是**地面**，小人 / 桌子各自有更高的拾取优先级（`stopPropagation`）。
- *
- * 信息密度分层（全景档 vs 办公区档）：
- *
- * - 全景档只渲染**紧凑主门牌**（标题 + 状态/人数短行）与选中态的角落 notes；
- * - 办公区档（或选中本房间）额外渲染角落 notes，工位桌 hover 气泡由 `TaskDesk` 自己给。
+ * 诚实性：`hiddenDesks > 0` 仍在房间角落摆一块空桌位占位垫（不是 DOM）；
+ * 更深的截断事实由右侧抽屉的投影读数承担，场景里不再堆小字。
  */
 
 export interface OfficeRoomProps {
   room: RoomPlacement;
   still?: boolean;
   selectedId?: string | null;
-  /** 是否展开细节（办公区档 / 选中态）。全景档只留主门牌。 */
+  /** 是否展开细节（办公区档 / 选中态）。本版场景内已无 DOM 门牌，保留字段以兼容调用方。 */
   detailed?: boolean;
-  /** 门牌密度：全景档用紧凑单行牌，其余档用完整牌。 */
+  /** 门牌密度：本版门牌已印在地毯上，保留字段以兼容调用方。 */
   density?: 'panorama' | 'detail';
   onSelectOffice?: (office: OfficeModel) => void;
   onSelectAgent?: (office: OfficeModel, agentId: string) => void;
 }
 
-/** 场景内 <Html> 的统一层级上限：永远在 HUD（z 10）与抽屉（z 60）之下。 */
-const PLATE_Z: [number, number] = [4, 0];
+/* ---- 共享材质 / 几何（模块级，全部走缓存池） ---- */
+/**
+ * 隔断玻璃：`depthWrite: false` 是必须的——半透明玻璃若写深度，会把更远处医院里
+ * 小人头顶的 Sprite 状态胶囊直接剔掉（两者都在透明队列，谁近谁先写深度）。
+ * 只建一份实例，被所有团队办公室共享。
+ */
+const GLASS_MAT = new MeshStandardMaterial({
+  color: '#8FC4F0',
+  emissive: '#BFE0FF',
+  emissiveIntensity: 0.22,
+  roughness: 0.12,
+  metalness: 0.08,
+  transparent: true,
+  opacity: 0.18,
+  depthWrite: false,
+});
+const FRAME_MAT = stdMat('#232C3B', 0.4, 0.68);
+const FRAME_CAP_MAT = stdMat('#3D4B62', 0.36, 0.72);
+const TEAM_RAIL_MAT = stdMat(PALETTE.amber, 0.35, 0.6, PALETTE.amber, 0.35, 1);
+const HIDDEN_PAD_MAT = basicMat(TONE_COLOR.attention, 0.14);
+const HIDDEN_PAD_EDGE = basicMat(TONE_COLOR.attention, 0.42);
 
-export function OfficeRoom({
+/**
+ * 悬停光标共享锁（`globalThis` 上的同一个注册表，供办公室 / 桌子 / 小人共用）。
+ * 三者会互相覆盖 `document.body.style.cursor`；用计数锁保证「从地毯移到小人」
+ * 不会把光标永久停在 pointer 或提前复原。
+ */
+const CURSOR_KEY = Symbol.for('aap.uig.factory.pointerCursor');
+
+function holdPointerCursor(): () => void {
+  if (typeof document === 'undefined') return () => {};
+  const host = globalThis as unknown as Record<symbol, { holders: number } | undefined>;
+  const registry = host[CURSOR_KEY] ?? (host[CURSOR_KEY] = { holders: 0 });
+  registry.holders += 1;
+  document.body.style.cursor = 'pointer';
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    registry.holders = Math.max(0, registry.holders - 1);
+    if (registry.holders === 0) document.body.style.cursor = '';
+  };
+}
+
+/** 选中小人 / 悬停边条的材质：独立实例，选中与悬停共用一份（同色）。 */
+const SELECT_MAT = stdMat(PALETTE.cyan, 0.35, 0.12, PALETTE.cyan, 1.1);
+const HOVER_MAT = basicMat(PALETTE.cyan, 0.4);
+/** 团队隔断入口地面的引导条（静态琥珀微光，零动画）。 */
+const ENTRANCE_MAT = basicMat(PALETTE.amber, 0.32);
+
+/** 团队隔断入口通道的宽度（世界单位）。 */
+const ENTRANCE_GAP = 1.5;
+/** 区名标牌的世界尺寸：贴图 512×416 的宽高比约 1.23，取 2.8×2.28 让字高约 0.21u
+    ——和小人头部（0.25u）同级，近景可读、远景又不至于糊满整块地毯。 */
+const RUG_LABEL_W = 2.8;
+const RUG_LABEL_H = 2.28;
+
+/** 团队隔断：深色细金属框架 + 半透明淡蓝玻璃。`axis` 决定面板沿 x 还是 z 展开。 */
+function GlassRail({
+  position,
+  length,
+  axis,
+}: {
+  position: [number, number, number];
+  length: number;
+  axis: 'x' | 'z';
+}) {
+  const alongX = axis === 'x';
+  const panelW = alongX ? length : 0.03;
+  const panelD = alongX ? 0.03 : length;
+  const post = 0.06;
+  const railH = 1.42;
+  return (
+    <group position={position}>
+      {/* 半透明淡蓝玻璃面 */}
+      <mesh geometry={boxGeo(panelW, railH, panelD)} material={GLASS_MAT} position={[0, railH / 2, 0]} />
+      {/* 顶部与底部细金属横梁 */}
+      <mesh geometry={boxGeo(alongX ? length + post : post, post, alongX ? post : length + post)} material={FRAME_CAP_MAT} position={[0, railH, 0]} />
+      <mesh geometry={boxGeo(alongX ? length + post : post, post, alongX ? post : length + post)} material={FRAME_MAT} position={[0, 0.03, 0]} />
+      {/* 两端与中段立柱 */}
+      {[-length / 2, 0, length / 2].map(offset => (
+        <mesh
+          key={offset}
+          geometry={boxGeo(post, railH, post)}
+          material={FRAME_MAT}
+          position={alongX ? [offset, railH / 2, 0] : [0, railH / 2, offset]}
+          castShadow
+        />
+      ))}
+      {/* 团队标识：横梁内侧一条极细琥珀线（只在团队办公室出现） */}
+      <mesh
+        geometry={boxGeo(alongX ? length : 0.012, 0.012, alongX ? 0.012 : length)}
+        material={TEAM_RAIL_MAT}
+        position={[0, railH - 0.04, 0]}
+      />
+    </group>
+  );
+}
+
+export const OfficeRoom = memo(function OfficeRoom({
   room,
   still = false,
   selectedId,
-  detailed = false,
-  density = 'detail',
   onSelectOffice,
   onSelectAgent,
 }: OfficeRoomProps) {
   const { office, center, width, depth } = room;
   const halfW = width / 2;
   const halfD = depth / 2;
-  const skirt = room.skirtColor;
-  const [hovered, setHovered] = useState(false);
-
-  // 房间级的「未展开」标识：三种事实分开写，绝不合并成一句模糊的「有更多」。
-  const notes = useMemo(() => {
-    const list: string[] = [];
-    if (room.hiddenDesks > 0) list.push(`渲染预算 ${MAX_DESKS_PER_OFFICE} 张桌，另有 ${room.hiddenDesks} 个成员未摆出`);
-    if (office.totals.hiddenTasks > 0) list.push(`更深层未展开 · ${office.totals.hiddenTasks} 个成员`);
-    if (office.treeTruncated) list.push('任务树受控截断（达到服务端深度上限）');
-    if (office.treeMessage) list.push(`任务树：${office.treeMessage}`);
-    return list;
-  }, [room.hiddenDesks, office.totals.hiddenTasks, office.treeTruncated, office.treeMessage]);
-
   const isSelected = selectedId === office.id;
 
-  /* 选中态外框：地平面上沿房间外廓的一圈霓虹围框，肉眼一眼可辨当前选中的是哪间房。
-     旧版只把地面底色提亮 0.12 的自发光，在等距投影下基本看不出来。 */
-  const frameColor = isSelected ? PALETTE.cyan : hovered ? skirt : null;
+  const hoverRef = useRef<Group>(null);
+  const releaseRef = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      releaseRef.current?.();
+      releaseRef.current = null;
+    },
+    [],
+  );
 
-  const enter = useCallback(() => setHovered(true), []);
-  const leave = useCallback(() => setHovered(false), []);
+  const theme: RugTheme = useMemo(() => rugThemeFor(office.id, office.isTeam), [office.id, office.isTeam]);
+
+  const rugW = width - 0.5;
+  const rugD = depth - 0.5;
+  const rugHalfW = rugW / 2;
+  const rugHalfD = rugD / 2;
+
+  /**
+   * 地毯本体材质：纯色织物（`theme.fill`）+ 极轻自发光。
+   *
+   * 自发光不是为了「发光」，而是为了在夜景暗部里让地毯仍读得出是一块彩色织物：
+   * 团队办公室的深蓝（`LEADER_RUG_THEME`）在只有环境贴图 + 定向光时会沉进地板暗部，
+   * 0.14 的强度刚好把它抬到可读、又不进 Bloom 阈值（0.82）。
+   */
+  const rugMat = useMemo(
+    () => stdMat(theme.fill, 0.95, 0.02, theme.fill, 0.14),
+    [theme.fill],
+  );
+
+  /**
+   * 区名贴图：**透明底、透明边框**，只印标题与状态/人数。
+   *
+   * 不透明底会把标牌糊成一块与地毯撞色的补丁；边框色传透明则不画内镶双线，
+   * 只留下贴图自带的淡织纹与文字 —— 与参考图「地毯前侧印字」的观感一致。
+   */
+  const labelTexture = useMemo(() => {
+    const subtitle = office.isTeam
+      ? `团队编排 · ${TASK_STATUS_LABELS[office.status]} · ${office.members.length} 人`
+      : `${TASK_STATUS_LABELS[office.status]} · ${office.members.length} 人`;
+    return getRugTexture(office.title, 'rgba(0,0,0,0)', 'rgba(0,0,0,0)', { subtitle });
+  }, [office.title, office.status, office.members.length, office.isTeam]);
+
+  const labelMat = useMemo(
+    () => new MeshStandardMaterial({ map: labelTexture, transparent: true, roughness: 0.9, metalness: 0.02, depthWrite: false }),
+    [labelTexture],
+  );
+  useEffect(() => () => labelMat.dispose(), [labelMat]);
+
+  /** 内镶边框材质：取本间地毯主题的 border 色。 */
+  const edgeMat = useMemo(() => stdMat(theme.border, 0.9, 0.02), [theme.border]);
+
+  /**
+   * 每位成员的发色 / 上衣色：以本间地毯主题为基准，按索引在 `RUG_THEMES` 里错开，
+   * 让团队成员色彩丰富但不随机（同一份数据永远得到同一组配色）。
+   */
+  const agentColors = useMemo(() => {
+    const base = RUG_THEMES.indexOf(theme);
+    const origin = base >= 0 ? base : 0;
+    const palette = RUG_THEMES.length;
+    const map = new Map<string, RugTheme>();
+    room.desks.forEach((desk, index) => {
+      map.set(desk.agent.id, index === 0 ? theme : RUG_THEMES[(origin + index) % palette]!);
+    });
+    return map;
+  }, [room.desks, theme]);
+
+  const enter = () => {
+    if (hoverRef.current) hoverRef.current.visible = true;
+    releaseRef.current?.();
+    releaseRef.current = holdPointerCursor();
+  };
+  const leave = () => {
+    if (hoverRef.current) hoverRef.current.visible = false;
+    releaseRef.current?.();
+    releaseRef.current = null;
+  };
 
   return (
-    <group
-      position={center}
-      onPointerEnter={enter}
-      onPointerLeave={leave}
-    >
-      {/* ---- 地面：接收阴影的暗色金属板（贴图由场景统一铺，这里只做一块房间底盘） ---- */}
+    <group position={center} onPointerEnter={enter} onPointerLeave={leave}>
+      {/* ---- 地毯：纯色织物 + 内镶细边框，铺在木地板上 ---- */}
       <mesh
-        position={[0, 0.001, 0]}
+        geometry={planeGeo(rugW, rugD)}
+        material={rugMat}
+        position={[0, 0.012, 0]}
         rotation={[-Math.PI / 2, 0, 0]}
         receiveShadow
         onClick={event => {
@@ -104,138 +246,64 @@ export function OfficeRoom({
           onSelectOffice?.(office);
         }}
         userData={{ personaKind: 'office', personaId: office.id, personaTask: office.taskId }}
-      >
-        <planeGeometry args={[width - 0.3, depth - 0.3]} />
-        <meshStandardMaterial
-          color={isSelected ? '#101A2C' : hovered ? '#0D1725' : '#0A121F'}
-          roughness={0.86}
-          metalness={0.35}
-          emissive={isSelected ? PALETTE.cyan : '#000000'}
-          emissiveIntensity={isSelected ? 0.12 : 0}
-        />
-      </mesh>
+      />
+      {/* 内镶边框：四条细条，颜色取地毯主题的 border */}
+      <group position={[0, 0.016, 0]}>
+        <mesh geometry={boxGeo(rugW - 0.26, 0.006, 0.045)} material={edgeMat} position={[0, 0, -(rugHalfD - 0.16)]} />
+        <mesh geometry={boxGeo(rugW - 0.26, 0.006, 0.045)} material={edgeMat} position={[0, 0, rugHalfD - 0.16]} />
+        <mesh geometry={boxGeo(0.045, 0.006, rugD - 0.26)} material={edgeMat} position={[-(rugHalfW - 0.16), 0, 0]} />
+        <mesh geometry={boxGeo(0.045, 0.006, rugD - 0.26)} material={edgeMat} position={[rugHalfW - 0.16, 0, 0]} />
+      </group>
 
-      {/* ---- 选中 / 悬停外框：贴地的四边霓虹条 ---- */}
-      {frameColor ? (
-        <group position={[0, 0.02, 0]}>
-          {[
-            { position: [0, 0, -halfD] as [number, number, number], args: [width, 0.02, 0.12] as [number, number, number] },
-            { position: [0, 0, halfD] as [number, number, number], args: [width, 0.02, 0.12] as [number, number, number] },
-            { position: [-halfW, 0, 0] as [number, number, number], args: [0.12, 0.02, depth] as [number, number, number] },
-            { position: [halfW, 0, 0] as [number, number, number], args: [0.12, 0.02, depth] as [number, number, number] },
-          ].map((edge, index) => (
-            <mesh key={index} position={edge.position}>
-              <boxGeometry args={edge.args} />
-              <meshBasicMaterial
-                color={frameColor}
-                transparent
-                opacity={isSelected ? 0.95 : 0.5}
-                toneMapped={false}
-              />
-            </mesh>
-          ))}
+      {/* ---- 区名：直接印在地毯前侧（透明底贴图，字高与小人头部同级） ---- */}
+      <mesh
+        geometry={planeGeo(RUG_LABEL_W, RUG_LABEL_H)}
+        material={labelMat}
+        position={[0, 0.019, rugHalfD - RUG_LABEL_H / 2 - 0.08]}
+        rotation={[-Math.PI / 2, 0, 0]}
+        onClick={event => {
+          event.stopPropagation();
+          onSelectOffice?.(office);
+        }}
+      />
+
+      {/* ---- 团队编排办公室：四边细金属框架 + 淡蓝玻璃（前侧留入口） ---- */}
+      {office.isTeam ? (
+        <group>
+          <GlassRail position={[0, 0, -rugHalfD]} length={rugW} axis="x" />
+          <GlassRail position={[-rugHalfW, 0, 0]} length={rugD} axis="z" />
+          <GlassRail position={[rugHalfW, 0, 0]} length={rugD} axis="z" />
+          {/* 前侧两段对称短栏，正中留出 1.5u 宽的入口通道 */}
+          <GlassRail position={[-(rugHalfW + ENTRANCE_GAP / 2) / 2, 0, rugHalfD]} length={rugHalfW - ENTRANCE_GAP / 2} axis="x" />
+          <GlassRail position={[(rugHalfW + ENTRANCE_GAP / 2) / 2, 0, rugHalfD]} length={rugHalfW - ENTRANCE_GAP / 2} axis="x" />
+          {/* 入口地面的一小段引导条（静态，零动画） */}
+          <mesh geometry={planeGeo(ENTRANCE_GAP - 0.2, 0.09)} material={ENTRANCE_MAT} position={[0, 0.02, rugHalfD - 0.16]} rotation={[-Math.PI / 2, 0, 0]} />
         </group>
       ) : null}
 
-      {/* ---- 两面半高矮隔断：-x 与 -z ---- */}
-      {/* -z 后墙 */}
-      <mesh position={[0, ROOM_WALL_HEIGHT / 2, -halfD]} castShadow receiveShadow>
-        <boxGeometry args={[width, ROOM_WALL_HEIGHT, ROOM_WALL_THICKNESS]} />
-        <meshStandardMaterial color={PALETTE.wall} roughness={0.44} metalness={0.62} />
-      </mesh>
-      {/* -z 后墙上部的半透明暗青能量玻璃 */}
-      <mesh position={[0, ROOM_WALL_HEIGHT + 0.26, -halfD]}>
-        <boxGeometry args={[width - 0.08, 0.5, 0.04]} />
-        <meshStandardMaterial
-          color={PALETTE.cyan}
-          emissive={PALETTE.cyan}
-          emissiveIntensity={0.22}
-          transparent
-          opacity={0.17}
-          roughness={0.15}
-          metalness={0.2}
-        />
-      </mesh>
-      {/* -z 墙根霓虹踢脚条（0.06u） */}
-      <mesh position={[0, 0.032, -halfD + ROOM_WALL_THICKNESS / 2 + 0.032]}>
-        <boxGeometry args={[width - 0.06, 0.06, 0.05]} />
-        <meshStandardMaterial color={skirt} emissive={skirt} emissiveIntensity={2.6} toneMapped={false} />
-      </mesh>
+      {/* ---- 选中态：贴地一圈青蓝柔和发光边条（仅选中时渲染） ---- */}
+      {isSelected ? (
+        <group position={[0, 0.022, 0]}>
+          <mesh geometry={boxGeo(rugW, 0.014, 0.05)} material={SELECT_MAT} position={[0, 0, -rugHalfD]} />
+          <mesh geometry={boxGeo(rugW, 0.014, 0.05)} material={SELECT_MAT} position={[0, 0, rugHalfD]} />
+          <mesh geometry={boxGeo(0.05, 0.014, rugD)} material={SELECT_MAT} position={[-rugHalfW, 0, 0]} />
+          <mesh geometry={boxGeo(0.05, 0.014, rugD)} material={SELECT_MAT} position={[rugHalfW, 0, 0]} />
+        </group>
+      ) : null}
 
-      {/* -x 侧墙 */}
-      <mesh position={[-halfW, ROOM_WALL_HEIGHT / 2, 0]} castShadow receiveShadow>
-        <boxGeometry args={[ROOM_WALL_THICKNESS, ROOM_WALL_HEIGHT, depth]} />
-        <meshStandardMaterial color={PALETTE.wallLight} roughness={0.44} metalness={0.62} />
-      </mesh>
-      <mesh position={[-halfW, ROOM_WALL_HEIGHT + 0.26, 0]}>
-        <boxGeometry args={[0.04, 0.5, depth - 0.08]} />
-        <meshStandardMaterial
-          color={PALETTE.cyan}
-          emissive={PALETTE.cyan}
-          emissiveIntensity={0.22}
-          transparent
-          opacity={0.17}
-          roughness={0.15}
-          metalness={0.2}
-        />
-      </mesh>
-      <mesh position={[-halfW + ROOM_WALL_THICKNESS / 2 + 0.032, 0.032, 0]}>
-        <boxGeometry args={[0.05, 0.06, depth - 0.06]} />
-        <meshStandardMaterial color={skirt} emissive={skirt} emissiveIntensity={2.6} toneMapped={false} />
-      </mesh>
-
-      {/* ---- 门牌：后墙顶部的发光铭牌 + 精简 Html 文本 ----
-          Html 不传 `distanceFactor`：正交相机下 drei 以 scale = 1 渲染 1:1 DOM，
-          彻底消灭旧版「30032px 巨幕 + 模糊缩放」。门牌本身可点击选中房间。 */}
-      <group position={[0, ROOM_WALL_HEIGHT + 0.62, -halfD - 0.06]}>
-        <mesh>
-          <boxGeometry args={[Math.min(5.4, width - 1.4), 0.34, 0.05]} />
-          <meshStandardMaterial
-            color={PALETTE.wallLight}
-            emissive={isSelected ? PALETTE.cyan : skirt}
-            emissiveIntensity={isSelected ? 1.1 : 0.42}
-            roughness={0.4}
-            metalness={0.5}
-          />
-        </mesh>
-        <Html center zIndexRange={PLATE_Z} style={{ pointerEvents: 'none' }}>
-          <div
-            className="factory-room-plate"
-            data-tone={office.tone}
-            data-team={office.isTeam}
-            data-selected={isSelected}
-            data-density={density}
-            role="button"
-            tabIndex={-1}
-            title={`${office.title} · ${TASK_STATUS_LABELS[office.status]} · ${office.members.length} 人（点击选中并聚焦）`}
-            style={{ pointerEvents: 'auto' }}
-            onClick={event => {
-              event.stopPropagation();
-              onSelectOffice?.(office);
-            }}
-            onKeyDown={event => {
-              if (event.key !== 'Enter' && event.key !== ' ') return;
-              event.preventDefault();
-              onSelectOffice?.(office);
-            }}
-          >
-            {office.isTeam ? <span className="factory-room-crown" aria-hidden="true">♛</span> : null}
-            <span className="factory-room-title" title={office.title}>
-              {office.title}
-            </span>
-            {/* 全景档只有一行「状态 · 人数」（短牌）；办公区/选中档补版本与工牌号。 */}
-            <span className="factory-room-meta">
-              {TASK_STATUS_LABELS[office.status]} · {office.members.length} 人
-              {density === 'detail' ? ` · v${office.version} · ${shortHash(office.taskId, 6)}` : ''}
-            </span>
-          </div>
-        </Html>
+      {/* ---- 悬停边条：ref 控制 visible，零 setState ---- */}
+      <group ref={hoverRef} visible={false} position={[0, 0.02, 0]}>
+        <mesh geometry={boxGeo(rugW, 0.012, 0.04)} material={HOVER_MAT} position={[0, 0, -rugHalfD]} />
+        <mesh geometry={boxGeo(rugW, 0.012, 0.04)} material={HOVER_MAT} position={[0, 0, rugHalfD]} />
+        <mesh geometry={boxGeo(0.04, 0.012, rugD)} material={HOVER_MAT} position={[-rugHalfW, 0, 0]} />
+        <mesh geometry={boxGeo(0.04, 0.012, rugD)} material={HOVER_MAT} position={[rugHalfW, 0, 0]} />
       </group>
 
       {/* ---- 工位桌阵 + 体素小人 ---- */}
       {room.desks.map(desk => {
         const agent = desk.agent;
         const selectedAgent = selectedId === agent.id || selectedId === agent.desk.id;
+        const rug = agentColors.get(agent.id) ?? theme;
         return (
           <group key={agent.id}>
             <TaskDesk
@@ -246,9 +314,6 @@ export function OfficeRoom({
               still={still}
               selected={selectedAgent}
               podium={desk.tier === 0}
-              /* 全景档不挂工位气泡：24 张桌各一块 Html 是全景压盖的主要来源。
-                 办公区档或本房间被选中时才允许悬停/选中出气泡。 */
-              showBubble={detailed || isSelected}
               onSelect={() => onSelectAgent?.(office, agent.id)}
             />
             {/* 小人站在桌子右后方，朝向观众（切面朝向）。 */}
@@ -262,37 +327,21 @@ export function OfficeRoom({
               scale={desk.scale}
               still={still}
               selected={selectedAgent}
+              hairColor={rug.hair}
+              shirtColor={rug.shirt}
               onSelect={() => onSelectAgent?.(office, agent.id)}
             />
           </group>
         );
       })}
 
-      {/* ---- 走廊引导光轨（房间入口一侧，低位） ---- */}
-      <mesh position={[0, 0.014, halfD - 0.42]} rotation={[-Math.PI / 2, 0, 0]}>
-        <planeGeometry args={[width - 1.2, 0.12]} />
-        <meshStandardMaterial color={PALETTE.cyan} emissive={PALETTE.cyan} emissiveIntensity={0.9} transparent opacity={0.42} />
-      </mesh>
-
-      {/* ---- 角落诚实标识：未展开 / 截断 / 读取失败 ----
-          全景档不渲染（13 间房各挂一块 = 全屏小字噪声），选中或办公区档才出。 */}
-      {notes.length > 0 && (detailed || isSelected) ? (
-        <Html position={[halfW - 0.5, 0.9, halfD - 0.4]} zIndexRange={PLATE_Z} style={{ pointerEvents: 'none' }}>
-          <div className="factory-room-notes" role="note">
-            {notes.map(note => (
-              <span key={note}>{note}</span>
-            ))}
-          </div>
-        </Html>
-      ) : null}
-
-      {/* 未展开的成员用一个空桌位阴影显式占位（不画成「没人」）。 */}
+      {/* ---- 未展开成员的空桌位占位垫（非 DOM；不画成「没人」） ---- */}
       {room.hiddenDesks > 0 ? (
-        <mesh position={[halfW - 1.4, 0.008, -halfD + 1.2]} rotation={[-Math.PI / 2, 0, 0]}>
-          <planeGeometry args={[0.9, 0.6]} />
-          <meshBasicMaterial color={TONE_COLOR.attention} transparent opacity={0.14} />
-        </mesh>
+        <group position={[halfW - 1.15, 0.014, -halfD + 1.0]}>
+          <mesh geometry={planeGeo(0.9, 0.6)} material={HIDDEN_PAD_MAT} rotation={[-Math.PI / 2, 0, 0]} />
+          <mesh geometry={planeGeo(0.9, 0.03)} material={HIDDEN_PAD_EDGE} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.002, 0.31]} />
+        </group>
       ) : null}
     </group>
   );
-}
+});

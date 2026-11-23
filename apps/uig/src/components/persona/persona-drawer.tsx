@@ -11,12 +11,14 @@ import {
   Loader2,
   PlugZap,
   RefreshCw,
+  RotateCcw,
   ShieldCheck,
+  Sparkles,
   StopCircle,
   Trash2,
   X,
 } from 'lucide-react';
-import { ApiError, createClient, type ApprovalView, type TaskStatus } from '@aap/sdk';
+import { ApiError, createClient, type ApprovalView, type AutoReleaseDecision, type TaskStatus } from '@aap/sdk';
 import {
   availabilityMessage,
   STEP_STATUS_LABELS,
@@ -66,6 +68,14 @@ const TASK_STATUS_TONE: Record<TaskStatus, Tone> = {
   failed: 'danger',
 };
 
+/** 自动放行评估结论的中文口径：四态一一对应服务端 `AutoReleaseDecision`。 */
+const AUTO_RELEASE_DECISION_LABELS: Record<AutoReleaseDecision, string> = {
+  auto_approved: '已自动放行',
+  manual_required: '需要人工验收',
+  blocked_irreversible: '被不可逆硬红线拦住',
+  blocked_frozen: '策略处于熔断冻结',
+};
+
 function personaTitle(target: PersonaTarget, office: OfficeModel | null, agent: AgentModel | null, district: DistrictModel | null): string {
   switch (target.kind) {
     case 'office':
@@ -108,6 +118,9 @@ export function PersonaDrawer() {
   const sources = usePersonaSources();
   const [busy, setBusy] = useState<ActionKey | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; message: string } | null>(null);
+  const targetKey = target ? `${target.kind}:${target.id}` : '';
+  const activeTargetRef = useRef(targetKey);
+  activeTargetRef.current = targetKey;
   const closeRef = useRef<HTMLButtonElement | null>(null);
   /** 打开抽屉前的焦点元素：关闭时归还，键盘用户不会丢位置。 */
   const returnFocusRef = useRef<HTMLElement | null>(null);
@@ -183,19 +196,48 @@ export function PersonaDrawer() {
     return sources.districts.list.find(item => item.id === target.districtId) ?? null;
   }, [target, sources.districts]);
 
+  /**
+   * 失败恢复用的任务详情：与「关联产物」读同一份 `sources.details`。
+   *
+   * 重新派发必须回放**真实**的 `input` / `goal`（`POST /tasks/:id/replan` 的二分
+   * 之一），所以这里只认已经读到的详情；没读到就不给按钮，避免凭猜的输入造出
+   * 一个语义漂移的新版本。
+   */
+  const recoverable = useMemo(() => {
+    if (!office) return null;
+    if (office.status !== 'failed' && office.status !== 'rejected') return null;
+    const detail = sources.details[office.taskId];
+    if (!detail?.task.input) return null;
+    return detail.task;
+  }, [office, sources.details]);
+
   const run = useCallback(
-    async (key: ActionKey, label: string, action: () => Promise<string>) => {
+    async (
+      key: ActionKey,
+      label: string,
+      action: () => Promise<string | { kind: 'ok' | 'err'; message: string }>,
+    ) => {
+      const originKey = activeTargetRef.current;
       setBusy(key);
       setFeedback(null);
       try {
-        const message = await action();
-        setFeedback({ kind: 'ok', message });
-        toast.success(label);
+        const result = await action();
+        if (activeTargetRef.current !== originKey) return;
+        const normalized = typeof result === 'string' ? { kind: 'ok' as const, message: result } : result;
+        setFeedback(normalized);
+        if (normalized.kind === 'ok') {
+          toast.success(label);
+        } else {
+          toast.warning(label);
+        }
       } catch (failure) {
+        if (activeTargetRef.current !== originKey) return;
         const message = describeFailure(failure, `${label}失败，请稍后重试。`);
         setFeedback({ kind: 'err', message });
       } finally {
-        setBusy(null);
+        if (activeTargetRef.current === originKey) {
+          setBusy(null);
+        }
       }
     },
     [],
@@ -612,6 +654,66 @@ export function PersonaDrawer() {
                 </Button>
               ) : null}
 
+              {/* ---- 失败恢复：按真实 input / goal 重放一个新版本 ---- */}
+              {office && recoverable ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={unknown || busy !== null}
+                  title="以该任务真实的 input 与 goal 创建 v+1 新版本并重新入队，旧版本记录原样保留。"
+                  onClick={() =>
+                    void run('task-replan', '已创建新版本并重新入队', async () => {
+                      // 版本以详情里的 `task.version` 为准（replan 的乐观锁目标），
+                      // 不用 `office.version`：两者在按需补读与投影之间可能差一版。
+                      const receipt = await client.replanTask(office.taskId, {
+                        version: recoverable.version,
+                        input: recoverable.input,
+                        ...(recoverable.goal ? { goal: recoverable.goal } : {}),
+                      });
+                      await sources.reload(['inbox', 'observability']);
+                      return `已按真实输入创建 v${receipt.version} 并重新入队；v${recoverable.version} 的记录原样保留。`;
+                    })
+                  }
+                >
+                  {busy === 'task-replan' ? (
+                    <Loader2 aria-hidden="true" size={12} className="animate-spin" />
+                  ) : (
+                    <RotateCcw aria-hidden="true" size={12} />
+                  )}
+                  重新派发（v{recoverable.version + 1} 恢复）
+                </Button>
+              ) : null}
+
+              {/* ---- 受控自动放行评估：只读回真实 verdict，不代替人工判断 ---- */}              {office && office.status === 'review' && desk?.delivery ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={unknown || busy !== null}
+                  title="按已登记的分级策略评估一次；结论与理由原样反馈，放行与否由策略与硬红线决定。"
+                  onClick={() =>
+                    void run('task-auto-release', '自动放行评估完成', async () => {
+                      const verdict = await client.evaluateAutoRelease(office.taskId);
+                      await sources.reload(['inbox']);
+                      const label = AUTO_RELEASE_DECISION_LABELS[verdict.decision] ?? verdict.decision;
+                      const message = `${label}：${verdict.reason || '服务端未附加理由。'}（连续通过 ${verdict.consecutivePasses} 次，评估后状态 ${TASK_STATUS_LABELS[verdict.status]}）`;
+                      return {
+                        kind: verdict.allowed ? 'ok' : 'err',
+                        message,
+                      };
+                    })
+                  }
+                >
+                  {busy === 'task-auto-release' ? (
+                    <Loader2 aria-hidden="true" size={12} className="animate-spin" />
+                  ) : (
+                    <Sparkles aria-hidden="true" size={12} />
+                  )}
+                  尝试自动放行
+                </Button>
+              ) : null}
+
               {/* Worker 排水 / 回收：只在 Worker 池视图里出现（读数来自同一次 listWorkers） */}
               {district?.id === 'workshop' && sources.workers.data !== null ? (
                 <>
@@ -773,7 +875,8 @@ export function PersonaDrawer() {
 
           {/* ---- 逃生入口：既有面板（抽屉不复制它们，只指路） ---- */}
           <p className="persona-footnote">
-            抽屉只投影、不改写既有面板：任务树、Trace 钻取、自动放行与并行开发仍在任务详情里，全部读数同源。
+            抽屉只投影、不改写既有面板：任务树、Trace 钻取、策略编辑与并行开发仍在任务详情里，全部读数同源。
+            这里的「重新派发」与「尝试自动放行」都是既有 SDK 写入口的再排布，不新增服务端权限。
           </p>
         </div>
       </aside>

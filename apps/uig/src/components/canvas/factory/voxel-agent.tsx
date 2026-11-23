@@ -1,30 +1,112 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { useFrame, type ThreeEvent } from '@react-three/fiber';
-import type { Group, Mesh, MeshStandardMaterial, PointLight } from 'three';
-import { Color } from 'three';
+import { CircleGeometry, RingGeometry, SpriteMaterial, type Group, type Mesh, type Texture } from 'three';
 import type { AgentModel, FigureMood } from '../../../lib/projection.ts';
-import { MOOD_COLOR, MOOD_LABEL, PALETTE, glowOf } from './palette.ts';
+import { MOOD_COLOR, MOOD_GLOWS, MOOD_LABEL, PALETTE } from './palette.ts';
+import { boxGeo, basicMat, stdMat } from './shared-assets.ts';
+import { getBadgeSpriteTexture } from './textures.ts';
 
 /**
- * 立体体素拟人小人。
+ * 方块体素员工（参考图同款可爱小人 + GPU Sprite 状态胶囊）。
  *
- * 比例口径与 `components/persona/persona-figure.tsx`（DOM 版正视图 SVG）共享：
- * **头身比 1 : 2.4、面罩占头部正面约 62%、四段四肢**。这里的全高约 0.72u。
+ * 造型：温润肤色方形头 + 立体彩色发型刘海 + 两颗深色像素豆豆眼 + 彩色体素上衣
+ * + 左右手臂与双腿；`isLeader` 戴三层金色皇冠。
  *
- * 动作严格由 `FigureMood` 驱动（设计稿 §4.4 的动作映射表），**禁止随机游走**：
- * 同一个 mood 每帧走同一条确定性曲线（由 `useFrame` 的 `clock.elapsedTime` 推出），
- * 因此截图可复现、不会「一直在动」。`low` 档直接跳过所有逐帧动画。
- *
- * 唯一戴皇冠的是 `isLeader`（`agent.lead-orchestrate.v1` 的根任务）。
+ * 性能铁律：
+ * - **零 `pointLight`**（旧版每个小人都挂一盏点光，几十个小人直接把前向光照循环
+ *   压垮）；发光感全部由自发光材质 + 状态胶囊贴图承担；
+ * - 头顶状态胶囊是 `THREE.Sprite` + Canvas 贴图，**零 DOM 开销**；
+ * - 只有 `mood === 'type' | 'celebrate'` 且非静止档才在 `useFrame` 里写矩阵，
+ *   `idle / review / blocked / stuck / queue / carry` 一帧都不更新；
+ * - 悬停不触发 `setState`：`ref` 控制贴地光环的 `visible` + 共享光标锁。
  */
 
-/** 小人全高（世界单位）。 */
-export const FIGURE_HEIGHT = 0.72;
+/** 小人全高（世界单位，含发梢，不含皇冠与浮标）。 */
+export const FIGURE_HEIGHT = 0.69;
 
-/** 头部尺寸：略扁的圆角方块。 */
-const HEAD = 0.236;
-/** 面罩占头部正面的比例（口径：62%）。 */
-const MASK_RATIO = 0.62;
+/* ---- 比例（头身比约 1 : 2，方块体素风） ---- */
+const HEAD = 0.25;
+const HEAD_H = HEAD * 0.92;
+const HEAD_Y = 0.535;
+const TORSO_H = 0.24;
+const TORSO_Y = 0.28;
+const ARM_Y = 0.385;
+const ARM_LEN = 0.18;
+const LEG_H = 0.16;
+const LEG_Y = LEG_H / 2;
+const HAIR_CAP_Y = HEAD_Y + HEAD * 0.46;
+
+/* 肤色 / 结构材质：全部走 `stdMat` / `basicMat` 缓存，模块级单例。 */
+const SKIN_MAT = stdMat(PALETTE.skin, 0.68, 0.02);
+const EYE_MAT = stdMat('#1B2433', 0.55, 0.02);
+const EYE_SPARK_MAT = basicMat('#F2F7FF');
+const SHOE_MAT = stdMat('#2A3242', 0.72, 0.06);
+const COLLAR_MAT = basicMat('#F2F7FF', 0.85);
+const BLUSH_MAT = basicMat('#F2917F', 0.42);
+const CROWN_MAT = stdMat(PALETTE.amber, 0.3, 0.72, PALETTE.amber, 0.45);
+const CROWN_RING_MAT = basicMat(PALETTE.pillowGold, 0.55);
+const EMERALD_MAT = stdMat(PALETTE.emerald, 0.26, 0.12, PALETTE.emerald, 0.9);
+const HOVER_RING_MAT = basicMat(PALETTE.cyan, 0.55);
+const SELECT_RING_MAT = basicMat(PALETTE.cyan, 0.9);
+
+/* 环形几何：同一尺寸被所有小人共享，模块级各建一次。 */
+const AURA_GEO = new CircleGeometry(0.21, 18);
+const HOVER_RING_GEO = new RingGeometry(0.15, 0.2, 24);
+const SELECT_RING_GEO = new RingGeometry(0.16, 0.215, 24);
+
+/** Sprite 材质按语义键缓存（有界 LRU），当贴图池淘汰重建时原地同步 `mat.map`，避免悬挂材质泄漏。 */
+const badgeMats = new Map<string, SpriteMaterial>();
+
+function badgeMatFor(key: string, map: Texture): SpriteMaterial {
+  const hit = badgeMats.get(key);
+  if (hit) {
+    if (hit.map !== map) {
+      hit.map = map;
+      hit.needsUpdate = true;
+    }
+    badgeMats.delete(key);
+    badgeMats.set(key, hit);
+    return hit;
+  }
+  if (badgeMats.size > 320) {
+    const oldest = badgeMats.keys().next().value;
+    if (oldest) {
+      badgeMats.get(oldest)?.dispose();
+      badgeMats.delete(oldest);
+    }
+  }
+  const mat = new SpriteMaterial({ map, transparent: true, depthTest: true, depthWrite: false, toneMapped: false });
+  badgeMats.set(key, mat);
+  return mat;
+}
+
+/**
+ * 悬停光标共享锁。
+ *
+ * 房间、桌子、小人会互相覆盖 `document.body.style.cursor`。用挂在 `globalThis` 上的
+ * 共享计数器（同一个 `Symbol.for` 键）保证：只要有任意对象仍被悬停，光标就是 pointer；
+ * 全部离开才复原。三个组件各自持有一份等价实现，共用同一个全局注册表。
+ */
+interface CursorRegistry {
+  holders: number;
+}
+
+const CURSOR_KEY = Symbol.for('aap.uig.factory.pointerCursor');
+
+function holdPointerCursor(): () => void {
+  if (typeof document === 'undefined') return () => {};
+  const host = globalThis as unknown as Record<symbol, CursorRegistry | undefined>;
+  const registry = host[CURSOR_KEY] ?? (host[CURSOR_KEY] = { holders: 0 });
+  registry.holders += 1;
+  document.body.style.cursor = 'pointer';
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    registry.holders = Math.max(0, registry.holders - 1);
+    if (registry.holders === 0) document.body.style.cursor = '';
+  };
+}
 
 export interface VoxelAgentProps {
   agent: AgentModel;
@@ -34,23 +116,24 @@ export interface VoxelAgentProps {
   scale?: number;
   /** `low` 档：静态、无逐帧动画。 */
   still?: boolean;
-  /** 是否被选中（描边提亮）。 */
+  /** 是否被选中（描边提亮 + 胶囊高亮）。 */
   selected?: boolean;
+  /** 发色（来自所在办公室的地毯主题；多人时按索引错开）。 */
+  hairColor?: string;
+  /** 上衣颜色。 */
+  shirtColor?: string;
   onSelect?: (agent: AgentModel) => void;
   onHover?: (agent: AgentModel | null) => void;
 }
 
-/** 只做「确定性呼吸」的轻微浮动：同一时刻永远同一个值。 */
-function breath(time: number, speed: number, amplitude: number): number {
-  return Math.sin(time * speed) * amplitude;
-}
-
-export function VoxelAgent({
+export const VoxelAgent = memo(function VoxelAgent({
   agent,
   position,
   scale = 1,
   still = false,
   selected = false,
+  hairColor = PALETTE.scrap,
+  shirtColor = PALETTE.steel,
   onSelect,
   onHover,
 }: VoxelAgentProps) {
@@ -58,85 +141,99 @@ export function VoxelAgent({
   const head = useRef<Group>(null);
   const armLeft = useRef<Group>(null);
   const armRight = useRef<Group>(null);
-  const antenna = useRef<Mesh>(null);
-  const aura = useRef<PointLight>(null);
-  const [hovered, setHovered] = useState(false);
+  const hoverRing = useRef<Mesh>(null);
+  const releaseRef = useRef<(() => void) | null>(null);
 
-  /** 悬停改光标：画布提示「这里可以点」。卸载兜底恢复。 */
-  useEffect(() => {
-    if (!hovered) return;
-    const previous = document.body.style.cursor;
-    document.body.style.cursor = 'pointer';
-    return () => {
-      document.body.style.cursor = previous;
-    };
-  }, [hovered]);
+  useEffect(
+    () => () => {
+      releaseRef.current?.();
+      releaseRef.current = null;
+    },
+    [],
+  );
 
   const mood: FigureMood = agent.mood;
-  const color = MOOD_COLOR[mood];
-  const emissive = glowOf(mood);
-  const dim = mood === 'stuck' || mood === 'blocked';
   const isLeader = agent.isLeader;
+  const dim = mood === 'stuck' || mood === 'blocked';
+  const moodColor = MOOD_COLOR[mood];
+  const animated = !still && (mood === 'type' || mood === 'celebrate');
 
-  const materials = useMemo(() => {
-    const body = new Color(dim ? PALETTE.scrap : PALETTE.wallLight);
-    const mask = new Color(color);
-    return { body, mask, crown: new Color(PALETTE.amber) };
-  }, [color, dim]);
+  /** 发色 / 上衣：按传入主题取色；灰紫状态下整体褪色（不发光语义）。 */
+  const hairMat = useMemo(() => stdMat(dim ? PALETTE.scrap : hairColor, 0.72, 0.03), [hairColor, dim]);
+  const shirtMat = useMemo(() => stdMat(dim ? PALETTE.scrap : shirtColor, 0.76, 0.02), [shirtColor, dim]);
+  const badgeDotMat = useMemo(() => basicMat(moodColor, MOOD_GLOWS[mood] ? 0.95 : 0.65), [moodColor, mood]);
+  const auraMat = useMemo(() => basicMat(moodColor, MOOD_GLOWS[mood] ? 0.17 : 0.09), [moodColor, mood]);
+
+  /**
+   * 头顶状态胶囊：Canvas 贴图（缓存于 `textures.ts`）+ Sprite 材质。
+   * 材质按「贴图 + 高亮」缓存共享：同一间房里同一状态、同名长度相同的小人共用一份，
+   * 不需要每人一份 SpriteMaterial（几十个小人就是几十份多余的材质对象）。
+   */
+  const badgeMaterial = useMemo(() => {
+    const icon = isLeader ? 'crown' : 'none';
+    const dark = mood === 'stuck';
+    const key = `${agent.name}|${moodColor}|${selected ? 1 : 0}|${icon}|${dark ? 1 : 0}`;
+    const tex = getBadgeSpriteTexture(agent.name, moodColor, {
+      highlight: selected,
+      icon,
+      dark,
+    });
+    return badgeMatFor(key, tex);
+  }, [agent.name, moodColor, selected, isLeader, mood]);
 
   useFrame(state => {
-    if (still) return;
+    // 静止档与所有静止动作直接返回：零矩阵写入。
+    if (!animated) return;
     const t = state.clock.elapsedTime;
-    const group = root.current;
-    if (group) {
-      // 底盘呼吸：idle 极低频、type 稍快、blocked 停滞不动（设计稿 §2.8 第 5 条：
-      // 小人必须有停顿——空闲就真的静止，只有呼吸）。
-      const speed = mood === 'type' ? 3.1 : mood === 'celebrate' ? 4.2 : mood === 'blocked' ? 0 : 1.05;
-      const amp = mood === 'blocked' ? 0 : mood === 'stuck' ? 0.0006 : 0.0045;
-      group.position.y = position[1] + breath(t, speed, amp) + (mood === 'stuck' ? -0.012 : 0);
-      // celebrate：原地小幅上下弹跳（确定性）。
-      if (mood === 'celebrate') group.position.y += Math.abs(Math.sin(t * 4.2)) * 0.03;
+    const body = root.current;
+    if (body) {
+      body.position.y = position[1] + (mood === 'celebrate' ? Math.abs(Math.sin(t * 4.2)) * 0.035 : 0);
     }
     const headGroup = head.current;
     if (headGroup) {
-      // type：对着全息屏点头；review：微微抬起等验收；stuck：低垂。
-      if (mood === 'type') headGroup.rotation.x = 0.09 + Math.sin(t * 5.1) * 0.05;
-      else if (mood === 'review') headGroup.rotation.x = -0.16;
-      else if (mood === 'stuck') headGroup.rotation.x = 0.34;
-      else if (mood === 'blocked') headGroup.rotation.x = 0.18;
-      else headGroup.rotation.x = Math.sin(t * 0.9) * 0.02;
+      headGroup.rotation.x = mood === 'type'
+        ? 0.1 + Math.sin(t * 5.1) * 0.04
+        : 0.05 + Math.sin(t * 4.2) * 0.03;
     }
-    // 举手：review 琥珀举手、celebrate 双臂环抱。
     const left = armLeft.current;
     const right = armRight.current;
-    if (left && right) {
-      if (mood === 'review') {
-        left.rotation.z = -1.05;
-        right.rotation.z = 0.36;
-      } else if (mood === 'celebrate') {
+    if (mood === 'type') {
+      // 打字：双臂在胸前交替前后摆（另一个轴必须归零，否则会残留上一次欢呼的举手角度）。
+      if (left) {
+        left.rotation.z = 0;
+        left.rotation.x = Math.sin(t * 7.2) * 0.34;
+      }
+      if (right) {
+        right.rotation.z = 0;
+        right.rotation.x = -Math.sin(t * 7.2 + 0.8) * 0.34;
+      }
+    } else {
+      // celebrate：双臂高举。
+      if (left) {
+        left.rotation.x = 0;
         left.rotation.z = -1.32;
+      }
+      if (right) {
+        right.rotation.x = 0;
         right.rotation.z = 1.32;
-      } else if (mood === 'type') {
-        left.rotation.z = -0.28 + Math.sin(t * 6.4) * 0.16;
-        right.rotation.z = 0.28 - Math.sin(t * 6.4 + 1.2) * 0.16;
-      } else if (mood === 'blocked' || mood === 'stuck') {
-        left.rotation.z = -0.06;
-        right.rotation.z = 0.06;
-      } else {
-        left.rotation.z = Math.sin(t * 0.8) * 0.05;
-        right.rotation.z = -Math.sin(t * 0.8) * 0.05;
       }
     }
-    // 天线呼吸灯：只在发光状态闪烁；stuck 时慢速、更暗（不发光）。
-    const ball = antenna.current;
-    if (ball) {
-      const material = ball.material as MeshStandardMaterial;
-      const pulse = mood === 'stuck' ? 0.18 + Math.abs(Math.sin(t * 0.9)) * 0.22 : 0.55 + Math.abs(Math.sin(t * 2.4)) * 0.45;
-      material.emissiveIntensity = emissive === 0 ? 0 : emissive * pulse;
-    }
-    const light = aura.current;
-    if (light) light.intensity = emissive === 0 ? 0 : 0.34 + Math.abs(Math.sin(t * 1.9)) * 0.26;
   });
+
+  /**
+   * 退出动画态（type / celebrate → 其它 mood，或切到静止档）时把姿态复位一次。
+   *
+   * `useFrame` 在非动画态是直接 return 的，不会替我们收尾；不复位的话，小人会带着
+   * 上一帧的举手 / 点头角度定格在「已交付」和「待命」之间，截图与人工复核都会误读。
+   * 这是**一次**写入，不是逐帧写入。
+   */
+  useEffect(() => {
+    if (animated) return;
+    if (root.current) root.current.position.y = position[1];
+    if (head.current) head.current.rotation.x = 0;
+    if (armLeft.current) armLeft.current.rotation.set(0, 0, 0);
+    if (armRight.current) armRight.current.rotation.set(0, 0, 0);
+  }, [animated, position[1]]);
 
   const pick = (event: ThreeEvent<MouseEvent>) => {
     event.stopPropagation();
@@ -144,16 +241,19 @@ export function VoxelAgent({
   };
   const enter = (event: ThreeEvent<PointerEvent>) => {
     event.stopPropagation();
-    setHovered(true);
+    if (hoverRing.current) hoverRing.current.visible = true;
+    releaseRef.current?.();
+    releaseRef.current = holdPointerCursor();
     onHover?.(agent);
   };
   const leave = () => {
-    setHovered(false);
+    if (hoverRing.current) hoverRing.current.visible = false;
+    releaseRef.current?.();
+    releaseRef.current = null;
     onHover?.(null);
   };
 
-  const highlight = selected ? 1 : hovered ? 0.52 : 0;
-  const maskSize = HEAD * MASK_RATIO;
+  const badgeY = HAIR_CAP_Y + (isLeader ? 0.24 : 0.16);
 
   return (
     <group
@@ -165,164 +265,93 @@ export function VoxelAgent({
       onPointerLeave={leave}
       userData={{ personaKind: 'agent', personaId: agent.id, personaTask: agent.taskId }}
     >
-      {/* 袖珍场景：把小人整体抬高到脚踩地面。 */}
-      <group position={[0, FIGURE_HEIGHT / 2, 0]}>
-        {/* ---- 头顶：金冠（仅 Leader）+ 天线 ---- */}
-        {isLeader ? <Crown color={materials.crown} /> : null}
-        <mesh ref={antenna} position={[0, 0.295, -0.012]} castShadow>
-          <sphereGeometry args={[0.018, 10, 8]} />
-          <meshStandardMaterial
-            color={color}
-            emissive={color}
-            emissiveIntensity={emissive === 0 ? 0 : emissive * 0.6}
-            roughness={0.32}
-            metalness={0.2}
-          />
-        </mesh>
-        <mesh position={[0, 0.268, -0.012]}>
-          <cylinderGeometry args={[0.005, 0.005, 0.05, 6]} />
-          <meshStandardMaterial color={PALETTE.steel} roughness={0.6} metalness={0.7} />
-        </mesh>
+      {/* ---- 贴地状态光晕（高于地毯 y=0.012，灰紫状态不发光） ---- */}
+      <mesh geometry={AURA_GEO} material={auraMat} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.014, 0]} />
 
-        {/* ---- 头 + 自发光面罩 ---- */}
-        <group ref={head} position={[0, 0.2, 0]}>
-          <mesh castShadow>
-            <boxGeometry args={[HEAD, HEAD * 0.94, HEAD]} />
-            <meshStandardMaterial
-              color={materials.body}
-              roughness={0.46}
-              metalness={0.34}
-              emissive={highlight > 0 ? PALETTE.cyan : '#000000'}
-              emissiveIntensity={highlight * 0.35}
-            />
-          </mesh>
-          {/* 面罩：正面偏黄色的自发光弧片（用略薄的圆角方块近似 62% 的正面）。 */}
-          <mesh position={[0, 0.004, HEAD / 2 + 0.001]}>
-            <boxGeometry args={[maskSize, maskSize * 0.86, 0.008]} />
-            <meshStandardMaterial
-              color={color}
-              emissive={color}
-              emissiveIntensity={emissive === 0 ? 0 : emissive}
-              roughness={0.2}
-              metalness={0.1}
-              toneMapped={emissive > 0}
-            />
-          </mesh>
-          {/* 双眼：两个发光眼点（stuck 时灰紫熄灭）。 */}
-          {[-0.038, 0.038].map(x => (
-            <mesh key={x} position={[x, 0.028, HEAD / 2 + 0.006]}>
-              <boxGeometry args={[0.024, 0.028, 0.004]} />
-              <meshStandardMaterial
-                color={dim ? PALETTE.unknown : '#F2F7FF'}
-                emissive={dim ? PALETTE.unknown : '#F2F7FF'}
-                emissiveIntensity={dim ? 0 : 1.5}
-                toneMapped={false}
-              />
-            </mesh>
-          ))}
-          {/* 状态嘴：一条细缝，形状随 mood（不发光，避免廉价霓虹字）。 */}
-          <mesh position={[0, -0.03, HEAD / 2 + 0.005]}>
-            <boxGeometry args={[mood === 'celebrate' ? 0.05 : 0.036, mood === 'blocked' ? 0.012 : 0.007, 0.004]} />
-            <meshStandardMaterial color={dim ? PALETTE.unknown : '#0A1220'} roughness={0.8} />
-          </mesh>
+      {/* ---- 双腿 + 小皮鞋 ---- */}
+      {[-0.056, 0.056].map(x => (
+        <group key={x}>
+          <mesh geometry={boxGeo(0.062, LEG_H, 0.07)} material={shirtMat} position={[x, LEG_Y, 0]} castShadow />
+          <mesh geometry={boxGeo(0.068, 0.034, 0.09)} material={SHOE_MAT} position={[x, 0.017, 0.01]} castShadow />
         </group>
+      ))}
 
-        {/* ---- 躯干 + 胸牌色条 ---- */}
-        <mesh position={[0, 0.038, 0]} castShadow>
-          <boxGeometry args={[0.19, 0.2, 0.135]} />
-          <meshStandardMaterial
-            color={materials.body}
-            roughness={0.52}
-            metalness={0.28}
-            emissive={highlight > 0 ? PALETTE.cyan : '#000000'}
-            emissiveIntensity={highlight * 0.3}
-          />
-        </mesh>
-        <mesh position={[0, 0.06, 0.07]}>
-          <boxGeometry args={[0.082, 0.036, 0.006]} />
-          <meshStandardMaterial
-            color={color}
-            emissive={color}
-            emissiveIntensity={emissive === 0 ? 0 : emissive * 0.55}
-            roughness={0.3}
-          />
-        </mesh>
+      {/* ---- 躯干（彩色体素上衣） + 脖子 ---- */}
+      <mesh geometry={boxGeo(0.09, 0.04, 0.09)} material={SKIN_MAT} position={[0, TORSO_Y + TORSO_H / 2, 0]} />
+      <mesh geometry={boxGeo(0.21, TORSO_H, 0.15)} material={shirtMat} position={[0, TORSO_Y, 0]} castShadow />
+      {/* 领口白边 + 胸前状态色条：极小面积的状态提示，不发光（避免廉价霓虹）。 */}
+      <mesh geometry={boxGeo(0.068, 0.03, 0.01)} material={COLLAR_MAT} position={[0, TORSO_Y + TORSO_H / 2 - 0.02, 0.076]} />
+      <mesh geometry={boxGeo(0.06, 0.028, 0.008)} material={badgeDotMat} position={[0, TORSO_Y - 0.015, 0.078]} />
 
-        {/* ---- 四肢：四段（左右臂 + 左右腿），各自一个旋转关节 ---- */}
-        <group ref={armLeft} position={[-0.108, 0.115, 0]}>
-          <mesh position={[0, -0.062, 0]} castShadow>
-            <capsuleGeometry args={[0.028, 0.075, 4, 8]} />
-            <meshStandardMaterial color={materials.body} roughness={0.55} metalness={0.24} />
-          </mesh>
-        </group>
-        <group ref={armRight} position={[0.108, 0.115, 0]}>
-          <mesh position={[0, -0.062, 0]} castShadow>
-            <capsuleGeometry args={[0.028, 0.075, 4, 8]} />
-            <meshStandardMaterial color={materials.body} roughness={0.55} metalness={0.24} />
-          </mesh>
-          {/* 抱着的交付块：只有 celebrate 时出现（真实事实：该版本全部步骤 done）。 */}
-          {mood === 'celebrate' ? (
-            <mesh position={[-0.06, -0.13, 0.05]}>
-              <boxGeometry args={[0.07, 0.07, 0.07]} />
-              <meshStandardMaterial
-                color={PALETTE.emerald}
-                emissive={PALETTE.emerald}
-                emissiveIntensity={2.2}
-                roughness={0.25}
-              />
-            </mesh>
-          ) : null}
-        </group>
-        {[-0.052, 0.052].map(x => (
-          <mesh key={x} position={[x, -0.128, 0]} castShadow>
-            <boxGeometry args={[0.058, 0.104, 0.062]} />
-            <meshStandardMaterial color={materials.body} roughness={0.6} metalness={0.2} />
-          </mesh>
-        ))}
+      {/* ---- 双臂（可动关节；只有 type / celebrate 时才被写入旋转） ---- */}
+      <group ref={armLeft} position={[-0.126, ARM_Y, 0]}>
+        <mesh geometry={boxGeo(0.056, ARM_LEN, 0.068)} material={shirtMat} position={[0, -ARM_LEN / 2, 0]} castShadow />
+        <mesh geometry={boxGeo(0.054, 0.038, 0.064)} material={SKIN_MAT} position={[0, -ARM_LEN - 0.016, 0]} />
+      </group>
+      <group ref={armRight} position={[0.126, ARM_Y, 0]}>
+        <mesh geometry={boxGeo(0.056, ARM_LEN, 0.068)} material={shirtMat} position={[0, -ARM_LEN / 2, 0]} castShadow />
+        <mesh geometry={boxGeo(0.054, 0.038, 0.064)} material={SKIN_MAT} position={[0, -ARM_LEN - 0.016, 0]} />
+        {/* celebrate：抱着翡翠交付块（真实事实：该版本全部步骤 done）。 */}
+        {mood === 'celebrate' ? (
+          <mesh geometry={boxGeo(0.075, 0.075, 0.075)} material={EMERALD_MAT} position={[-0.09, -ARM_LEN - 0.04, 0.03]} rotation={[0.2, 0.5, 0.1]} />
+        ) : null}
       </group>
 
-      {/* 选中 / 悬停的地面光环（很淡，不抢霓虹踢脚的主次）。 */}
-      {highlight > 0 ? (
-        <mesh position={[0, 0.004, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-          <ringGeometry args={[0.14, 0.185, 24]} />
-          <meshBasicMaterial color={PALETTE.cyan} transparent opacity={0.18 + highlight * 0.4} toneMapped={false} />
-        </mesh>
-      ) : null}
-      {/* 灯泡级点光：只给发光状态的小人加一点局部泛光（不影响整体暗部）。 */}
-      {emissive > 0 ? <pointLight ref={aura} color={color} intensity={0.4} distance={0.9} decay={2} /> : null}
-    </group>
-  );
-}
+      {/* ---- 头 + 发型 + 五官 ---- */}
+      <group ref={head} position={[0, HEAD_Y, 0]}>
+        <mesh geometry={boxGeo(HEAD, HEAD_H, HEAD)} material={SKIN_MAT} castShadow />
+        {/* 耳朵 */}
+        <mesh geometry={boxGeo(0.024, 0.055, 0.048)} material={SKIN_MAT} position={[-HEAD / 2 - 0.01, -0.006, 0]} />
+        <mesh geometry={boxGeo(0.024, 0.055, 0.048)} material={SKIN_MAT} position={[HEAD / 2 + 0.01, -0.006, 0]} />
+        {/* 立体发型：顶盖 + 后脑 + 前额刘海 + 两侧鬓角 */}
+        <mesh geometry={boxGeo(HEAD + 0.018, 0.078, HEAD + 0.018)} material={hairMat} position={[0, HEAD * 0.46, 0]} castShadow />
+        <mesh geometry={boxGeo(HEAD + 0.018, 0.14, 0.032)} material={hairMat} position={[0, HEAD * 0.28, -HEAD / 2 - 0.008]} />
+        <mesh geometry={boxGeo(HEAD + 0.016, 0.072, 0.032)} material={hairMat} position={[0, HEAD * 0.4, HEAD / 2 + 0.006]} />
+        <mesh geometry={boxGeo(0.028, 0.12, HEAD * 0.7)} material={hairMat} position={[-HEAD / 2 - 0.008, HEAD * 0.2, 0]} />
+        <mesh geometry={boxGeo(0.028, 0.12, HEAD * 0.7)} material={hairMat} position={[HEAD / 2 + 0.008, HEAD * 0.2, 0]} />
+        {/* 两颗深色像素豆豆眼 + 高光点 */}
+        {[-0.05, 0.05].map(x => (
+          <group key={x} position={[x, 0.012, HEAD / 2 + 0.002]}>
+            <mesh geometry={boxGeo(0.032, 0.038, 0.008)} material={EYE_MAT} />
+            <mesh geometry={boxGeo(0.011, 0.013, 0.004)} material={EYE_SPARK_MAT} position={[0.008, 0.009, 0.004]} />
+          </group>
+        ))}
+        {/* 表情：celebrate 张嘴笑、blocked 一条压低的细线、其余小圆嘴 */}
+        <mesh
+          geometry={boxGeo(mood === 'celebrate' ? 0.052 : 0.036, mood === 'blocked' ? 0.012 : 0.011, 0.008)}
+          material={EYE_MAT}
+          position={[0, -0.052, HEAD / 2 + 0.002]}
+        />
+        {/* 腮红：只在开心的状态出现 */}
+        {mood === 'celebrate' || mood === 'idle' || mood === 'type' ? (
+          <>
+            <mesh geometry={boxGeo(0.028, 0.015, 0.004)} material={BLUSH_MAT} position={[-0.082, -0.031, HEAD / 2 + 0.001]} />
+            <mesh geometry={boxGeo(0.028, 0.015, 0.004)} material={BLUSH_MAT} position={[0.082, -0.031, HEAD / 2 + 0.001]} />
+          </>
+        ) : null}
+      </group>
 
-/** 三层叠积木金色皇冠 + 细金光环（仅 Leader）。 */
-function Crown({ color }: { color: Color }) {
-  const ring = useRef<Mesh>(null);
-  useFrame(state => {
-    const mesh = ring.current;
-    if (!mesh) return;
-    mesh.rotation.z = state.clock.elapsedTime * 0.42;
-  });
-  return (
-    <group position={[0, 0.336, 0]}>
-      <mesh castShadow>
-        <boxGeometry args={[0.115, 0.021, 0.115]} />
-        <meshStandardMaterial color={color} emissive={color} emissiveIntensity={1.5} roughness={0.24} metalness={0.72} />
-      </mesh>
-      <mesh position={[0, 0.019, 0]} castShadow>
-        <boxGeometry args={[0.086, 0.016, 0.086]} />
-        <meshStandardMaterial color={color} emissive={color} emissiveIntensity={1.35} roughness={0.26} metalness={0.7} />
-      </mesh>
-      <mesh position={[0, 0.034, 0]} castShadow>
-        <boxGeometry args={[0.056, 0.012, 0.056]} />
-        <meshStandardMaterial color={color} emissive={color} emissiveIntensity={1.2} roughness={0.28} metalness={0.68} />
-      </mesh>
-      <mesh ref={ring} position={[0, 0.048, 0]} rotation={[-Math.PI / 2, 0, 0]}>
-        <torusGeometry args={[0.058, 0.0034, 6, 24]} />
-        <meshBasicMaterial color={PALETTE.amber} transparent opacity={0.62} toneMapped={false} />
-      </mesh>
+      {/* ---- Leader 三层金色皇冠 ---- */}
+      {isLeader ? (
+        <group position={[0, HAIR_CAP_Y + 0.048, 0]}>
+          <mesh geometry={boxGeo(0.14, 0.026, 0.14)} material={CROWN_MAT} castShadow />
+          <mesh geometry={boxGeo(0.104, 0.022, 0.104)} material={CROWN_MAT} position={[0, 0.024, 0]} castShadow />
+          <mesh geometry={boxGeo(0.068, 0.02, 0.068)} material={CROWN_MAT} position={[0, 0.045, 0]} castShadow />
+          <mesh geometry={boxGeo(0.156, 0.009, 0.156)} material={CROWN_RING_MAT} position={[0, 0.013, 0]} />
+        </group>
+      ) : null}
+
+      {/* ---- 头顶状态胶囊：Sprite（零 DOM） ---- */}
+      <sprite position={[0, badgeY, 0]} scale={[0.66, 0.18, 1]} material={badgeMaterial} />
+
+      {/* ---- 悬停 / 选中光环（高于地毯 y=0.012，ref 控制可见性，不触发渲染） ---- */}
+      <mesh ref={hoverRing} geometry={HOVER_RING_GEO} material={HOVER_RING_MAT} visible={false} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.016, 0]} />
+      {selected ? (
+        <mesh geometry={SELECT_RING_GEO} material={SELECT_RING_MAT} rotation={[-Math.PI / 2, 0, 0]} position={[0, 0.018, 0]} />
+      ) : null}
     </group>
   );
-}
+});
 
 /** 供 HUD 图例使用的小人动作说明。 */
 export function voxelMoodLabel(mood: FigureMood): string {

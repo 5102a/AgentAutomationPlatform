@@ -156,6 +156,26 @@
   --t-blue-tint: #1C304E;
   --t-amber-tint: #261E10;
 
+  /* ---- 深海蓝办公场景（2.5D 工厂 HUD 与 3D 场景同源） ----
+     `factory.css` 不写任何字面颜色：天幕、面板、芯片与文字层级全部取这里。
+     对比度口径：`--office-ink` / `--office-ink-soft` / `--office-ink-muted` 在
+     `--office-panel`（#0B1828）上的对比度分别为 ~14.5:1 / ~10.2:1 / ~6.4:1，
+     都高于 4.5:1；`--office-chip` 与 `--office-chip-hover` 只做明度区分，不用透明度。 */
+  --office-sky-top: #0C1E33;
+  --office-sky-horizon: #14395C;
+  --office-sky-bottom: #050D1A;
+  --office-panel: #0B1828;
+  --office-panel-elevated: #0F2338;
+  --office-panel-border: #1D3A5C;
+  --office-chip: #12283F;
+  --office-chip-hover: #1A3554;
+  --office-ink: #DFEBFB;
+  --office-ink-soft: #B7C9E2;
+  --office-ink-muted: #8AA0BE;
+
+  /* 右侧常驻侧栏宽度：底部控制带与降级提示条都按它留空，避免压盖。 */
+  --factory-sidebar-w: 286px;
+
   /* ---- 边框族（语义别名，组件优先用它们，不直接挑 -aNN 档） ---- */
   --border-cyan: rgba(52, 211, 245, 0.28);
   --border-cyan-soft: rgba(52, 211, 245, 0.16);

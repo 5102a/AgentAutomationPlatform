@@ -163,6 +163,54 @@ function toSource<T>(query: {
 }
 
 /**
+ * 记忆化的 `toSource`。
+ *
+ * 为什么必须记忆化：`toSource` 每次调用都返回一个新对象，而它的结果是
+ * `board` / `districts` 两个大 memo 的依赖项——不记忆化时，Provider 的**任何**
+ * 一次重渲染（例如另一个来源的轮询到点）都会让这两个投影全部重算，2.5D 场景
+ * 随之整树重绘。依赖按字段拆开：TanStack Query 对同一份数据保持引用稳定，
+ * 所以「数据没变」时这里返回的就是上一次那个对象。
+ */
+function useSource<T>(query: {
+  data: T | undefined;
+  isLoading: boolean;
+  isError: boolean;
+  error: unknown;
+  isFetching: boolean;
+}): SourceState<T> {
+  const { data, isLoading, isError, error, isFetching } = query;
+  return useMemo(
+    () => toSource({ data, isLoading, isError, error, isFetching }),
+    [data, isLoading, isError, error, isFetching],
+  );
+}
+
+/** 任务摘要的字段级浅比较：服务端每次轮询都会返回新对象，但内容通常是同一份。 */
+function sameTaskSummary(left: readonly TaskSummary[], right: readonly TaskSummary[]): boolean {
+  if (left.length !== right.length) return false;
+  for (let index = 0; index < left.length; index += 1) {
+    const a = left[index]!;
+    const b = right[index]!;
+    // 引用相同即整行相同（最常见的情况：TanStack 缓存未失效）。
+    if (a === b) continue;
+    // 引用不同就逐字段比。这六个字段覆盖了画布 / HUD / 抽屉的全部呈现依据：
+    // `workflow` 决定办公室是团队项目还是执行工位，`input` / `goal` 只随
+    // `version` 变化（replan 一定提版本），因此不必逐字节比较。
+    if (
+      a.id !== b.id ||
+      a.status !== b.status ||
+      a.version !== b.version ||
+      a.updatedAt !== b.updatedAt ||
+      a.title !== b.title ||
+      a.workflow !== b.workflow
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * 五个运行面板来源的读取门控。
  *
  * 与 `docs/m6-uig-plan.md` §2.4 的「街区跟随面板」一一对应：只有进入对应视图才读，
@@ -279,15 +327,15 @@ export function PersonaProvider({ view, drawerOpen, children }: PersonaProviderP
     enabled: enabled('integrations'),
   });
 
-  const inbox = toSource(inboxQuery);
-  const workflows = toSource(workflowsQuery);
-  const observability = toSource(observabilityQuery);
-  const release = toSource(releaseQuery);
-  const workers = toSource(workersQuery);
-  const plugins = toSource(pluginsQuery);
-  const optimizer = toSource(optimizerQuery);
-  const devTracks = toSource(devTracksQuery);
-  const integrations = toSource(integrationsQuery);
+  const inbox = useSource(inboxQuery);
+  const workflows = useSource(workflowsQuery);
+  const observability = useSource(observabilityQuery);
+  const release = useSource(releaseQuery);
+  const workers = useSource(workersQuery);
+  const plugins = useSource(pluginsQuery);
+  const optimizer = useSource(optimizerQuery);
+  const devTracks = useSource(devTracksQuery);
+  const integrations = useSource(integrationsQuery);
 
   const reload = useCallback(
     async (names: readonly SourceName[]) => {
@@ -301,7 +349,7 @@ export function PersonaProvider({ view, drawerOpen, children }: PersonaProviderP
   );
 
   const ensureTree = useCallback((taskId: string) => {
-    if (!taskId || attempted.current.has(`tree:${taskId}`) || trees[taskId]) return;
+    if (!taskId || attempted.current.has(`tree:${taskId}`) || trees[taskId]?.tree != null) return;
     attempted.current.add(`tree:${taskId}`);
     const controller = new AbortController();
     void client
@@ -320,7 +368,7 @@ export function PersonaProvider({ view, drawerOpen, children }: PersonaProviderP
 
   const ensureDetail = useCallback(
     (taskId: string) => {
-      if (!taskId || attempted.current.has(`detail:${taskId}`) || taskId in details) return;
+      if (!taskId || attempted.current.has(`detail:${taskId}`) || details[taskId] != null) return;
       attempted.current.add(`detail:${taskId}`);
       const controller = new AbortController();
       void client
@@ -337,7 +385,9 @@ export function PersonaProvider({ view, drawerOpen, children }: PersonaProviderP
 
   const pushTasks = useCallback((next: readonly TaskSummary[]) => {
     setTasks(current => {
-      if (current.length === next.length && current.every((task, index) => task === next[index])) return current;
+      // 字段级浅比较：轮询每 3 秒返回新对象，但内容通常一条未变；
+      // 引用稳定 → `board` 不重算 → 3D 场景不重渲染。
+      if (sameTaskSummary(current, next)) return current;
       return next;
     });
   }, []);
@@ -450,32 +500,67 @@ export function PersonaProvider({ view, drawerOpen, children }: PersonaProviderP
 
   const officeOf = useCallback((taskId: string) => board.offices.find(office => office.taskId === taskId) ?? null, [board]);
 
-  const value: PersonaSources = {
-    view,
-    drawerOpen,
-    inbox,
-    observability,
-    release,
-    workers,
-    plugins,
-    optimizer,
-    devTracks,
-    integrations,
-    reload,
-    awaitingApproval,
-    trees,
-    ensureTree,
-    details,
-    ensureDetail,
-    tasks,
-    pushTasks,
-    pushTree,
-    pushDetail,
-    board,
-    districts,
-    officeOf,
-    platformAvailability: board.availability,
-  };
+  /**
+   * Provider 的上下文值必须记忆化。
+   *
+   * 未记忆化时，`PersonaProvider` 的每一次重渲染（任一来源轮询到点、任一按需
+   * 详情写入）都会给所有 `usePersonaSources()` 消费者一个新对象引用——
+   * `FactoryScreen` 与 3D 场景因此整树重绘，即使 `board` / `districts` 完全没变。
+   * 现在只有真正被消费的字段变化时才换引用。
+   */
+  const value: PersonaSources = useMemo(
+    () => ({
+      view,
+      drawerOpen,
+      inbox,
+      observability,
+      release,
+      workers,
+      plugins,
+      optimizer,
+      devTracks,
+      integrations,
+      reload,
+      awaitingApproval,
+      trees,
+      ensureTree,
+      details,
+      ensureDetail,
+      tasks,
+      pushTasks,
+      pushTree,
+      pushDetail,
+      board,
+      districts,
+      officeOf,
+      platformAvailability: board.availability,
+    }),
+    [
+      view,
+      drawerOpen,
+      inbox,
+      observability,
+      release,
+      workers,
+      plugins,
+      optimizer,
+      devTracks,
+      integrations,
+      reload,
+      awaitingApproval,
+      trees,
+      ensureTree,
+      details,
+      ensureDetail,
+      tasks,
+      pushTasks,
+      pushTree,
+      pushDetail,
+      board,
+      districts,
+      officeOf,
+    ],
+  );
 
   return <PersonaContext.Provider value={value}>{children}</PersonaContext.Provider>;
 }
