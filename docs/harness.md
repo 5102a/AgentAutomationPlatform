@@ -521,7 +521,7 @@ node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
 | 阶段跃迁与 tick | `transitionStageState` / `appendStageTransition` 状态与账本同事务、守卫判定在行锁内；可注入依赖的 `runRsiTickOnce` | [runner.ts](../src/rsi/runner.ts) | [rsi-v8-wiring](../tests/rsi-v8-wiring.test.ts) |
 | 环境快照摘要 | `computeHarnessSnapshotDigest` 对实际挂载的 harness 子树求 LF 归一确定性 SHA-256，判决回传摘要 | [bench-sandbox.ts](../src/rsi/bench-sandbox.ts) | [rsi-bench](../tests/rsi-bench.test.ts) |
 | 路线完成写入链 | `completeRoadmapPhase` 单事务内绑定候选 + 完成评测，幂等重放、过期回执拒绝，打通 `phase N passed → N+1 claimable` | [roadmap.ts](../src/rsi/roadmap.ts) | [roadmap 测试](../tests/roadmap.test.ts) |
-| 集成门禁判据 | TAP 汇总解析与「0 fail 0 skip」强校验抽成零依赖纯模块；`integration.ts` 单向 re-export 保持 100% 向后兼容（2,531 → 2,460 行） | [tap-parser.ts](../src/orchestration/tap-parser.ts) · [integration.ts](../src/orchestration/integration.ts) | [TAP 判据单测](../tests/tap-parser.test.ts) · [集成工作流测试](../tests/integration-workflow.test.ts) |
+| 集成门禁判据 | TAP 汇总解析与「0 fail 0 skip」强校验抽成零依赖纯模块；`integration.ts` 单向 re-export 保持 100% 向后兼容（2,531 → 2,461 行） | [tap-parser.ts](../src/orchestration/tap-parser.ts) · [integration.ts](../src/orchestration/integration.ts) | [TAP 判据单测](../tests/tap-parser.test.ts) · [集成工作流测试](../tests/integration-workflow.test.ts) |
 | 前端工程收尾 | `app.css` + `persona.css` 按层序唯一化拆分（逐字符证明纯搬运）；`Workbench` 拆为协调器 + `task-board` + `task-detail`，轮询迁入 TanStack Query；拓扑经 `personaTargetOf()` 联动拟人抽屉 | [persona.css](../apps/uig/src/styles/persona.css) · [task-board.tsx](../apps/uig/src/components/workbench/task-board.tsx) · [task-detail.tsx](../apps/uig/src/components/workbench/task-detail.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
 
 ### 关键红线
