@@ -185,7 +185,7 @@
     backdrop-filter: blur(18px) saturate(140%);
     border-right: 1px solid var(--hairline);
     box-shadow: 1px 0 0 rgba(52, 211, 245, 0.06), 24px 0 60px -50px rgba(0, 0, 0, 0.9);
-    z-index: 30;
+    z-index: var(--z-rail);
     overflow: hidden auto;
   }
 
@@ -409,19 +409,25 @@
     50% { box-shadow: 0 0 20px 1px rgba(255, 196, 92, 0.55); }
   }
 
-  /* ---- 顶部磨砂遥测状态栏 ---- */
+  /* ---- 顶部磨砂遥测状态栏 ----
+     高度写死为 `--topbar-h`，下边线改用 1px 外阴影而不是 border：border 会让
+     实际占位变成 63px，而遥测条的 sticky 偏移与工厂页的 `100vh - 顶栏 - 遥测`
+     都按令牌算，差这 1px 就会在底部露出一条黑缝。 */
   .top {
     position: sticky;
     top: 0;
-    z-index: 20;
-    background: rgba(7, 11, 18, 0.72);
+    z-index: var(--z-topbar);
+    block-size: var(--topbar-h);
+    background: rgba(7, 11, 18, 0.84);
     backdrop-filter: blur(20px) saturate(150%);
-    border-bottom: 1px solid var(--hairline);
-    box-shadow: 0 1px 0 rgba(255, 255, 255, 0.03) inset, 0 18px 40px -38px rgba(0, 0, 0, 0.95);
+    box-shadow:
+      0 1px 0 var(--hairline),
+      0 18px 40px -38px rgba(0, 0, 0, 0.95);
   }
 
   .top-inner {
-    min-height: 62px;
+    block-size: 100%;
+    min-block-size: 0;
     padding: 0 22px;
     display: flex;
     align-items: center;
@@ -599,6 +605,37 @@
     padding: 22px 22px 44px;
     display: grid;
     gap: 18px;
+  }
+
+  /* 拓扑视图：画布要吃满视口剩余空间。
+     `.flex-1` 是通用容器——其它视图靠它自然增高并滚动。只有含 `.topo-page` 时
+     才切成定高 flex 列：页头与工具栏按内容定高，画布吸收剩余高度，页面不产生
+     纵向滚动条。用 `:has()` 而不是给每个视图加类名，是为了不动其它视图的壳层。 */
+  .app-main-col > .flex-1:has(> .viewport.topo-page) {
+    display: flex;
+    flex-direction: column;
+    block-size: calc(100vh - var(--topbar-h) - var(--telemetry-h));
+    min-block-size: 0;
+    overflow: hidden;
+  }
+
+  /* `.viewport` 自带 `margin: 0 auto`：在 flex 列里横向 auto margin 会把项目
+     收缩成内容宽度并居中（实测拓扑页只剩 730px）。拉伸到整行宽度。
+     注意只有 `.topo-page` 允许增长——它上面的视图标题 `.viewport.pb-0` 必须按内容
+     定高，否则标题会吃掉 375px（实测）。 */
+  .app-main-col > .flex-1:has(> .viewport.topo-page) > .viewport {
+    flex: 0 0 auto;
+    min-block-size: 0;
+    max-inline-size: none;
+    margin-inline: 0;
+  }
+
+  .app-main-col > .flex-1:has(> .viewport.topo-page) > .viewport.topo-page {
+    flex: 1 1 auto;
+  }
+
+  .app-main-col > .flex-1:has(> .viewport.topo-page) > .viewport.pb-0 {
+    padding-block-end: 0;
   }
 
   .sidebar,
@@ -2682,8 +2719,16 @@
     display: flex;
     align-items: center;
     gap: 10px;
-    padding: 14px 16px;
+    padding: 12px 14px;
     border-bottom: 1px solid var(--hairline);
+    /* 焦点态由整行承载：输入框自身去掉了所有盒子样式（消除 Radix/浏览器默认
+       描边与内阴影），焦点环画在行上不会被裁。 */
+    border-inline-start: 2px solid transparent;
+    transition: border-color var(--dur-fast) var(--ease-out);
+  }
+
+  .cmdk-input-row:focus-within {
+    border-inline-start-color: var(--cyan-400);
   }
 
   .cmdk-input-row svg {
@@ -2691,14 +2736,27 @@
     flex: none;
   }
 
+  /* 命令面板输入框：去掉浏览器默认盒子，但**焦点必须可见**。
+     旧版这里是 `outline: none` 加 `box-shadow: none !important`，键盘用户
+     打开面板后完全看不到焦点在哪（实测 `outlineStyle: none`）。 */
   [cmdk-input] {
     flex: 1;
+    min-inline-size: 0;
     border: 0 !important;
     background: transparent !important;
     padding: 0 !important;
     font-size: 15px;
     box-shadow: none !important;
-    outline: none;
+    outline: none !important;
+  }
+
+  /* 用 `:focus`（而不是 `:focus-visible`）：命令面板的输入框是 `autoFocus`
+     脚本聚焦，Chrome 只在「上一次交互是键盘」时才给 :focus-visible，面板刚打开
+     那一刻不满足，环就会缺一帧到整段时间。 */
+  [cmdk-input]:focus {
+    outline: 2px solid var(--cyan-400) !important;
+    outline-offset: 2px;
+    border-radius: var(--radius-xs);
   }
 
   [cmdk-list] {

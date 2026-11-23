@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   BadgeCheck,
@@ -108,6 +108,11 @@ export function PersonaDrawer() {
   const sources = usePersonaSources();
   const [busy, setBusy] = useState<ActionKey | null>(null);
   const [feedback, setFeedback] = useState<{ kind: 'ok' | 'err'; message: string } | null>(null);
+  const closeRef = useRef<HTMLButtonElement | null>(null);
+  /** 打开抽屉前的焦点元素：关闭时归还，键盘用户不会丢位置。 */
+  const returnFocusRef = useRef<HTMLElement | null>(null);
+  // 窄屏（<1180px）抽屉铺满整屏，必须带遮罩并阻断背景：宽屏则保持画布可操作。
+  const narrow = useMediaQuery('(max-width: 1179px)');
 
   // 抽屉打开的任务实体按需读取树与详情（只读一次，不轮询）。
   // 三类任务实体的 `taskId` 都由投影层填好；只有街区配件没有所属任务。
@@ -127,6 +132,31 @@ export function PersonaDrawer() {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, [target, close]);
+
+  /* 焦点管理（ACP §4.6：打开时聚焦首个可交互元素，关闭后焦点回到触发处）。
+     打开与关闭各走一次，用 `target?.id` 作为判据：换实体不重置焦点。 */
+  const openId = target?.id ?? null;
+  useEffect(() => {
+    if (openId === null) return;
+    returnFocusRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    // 下一帧再聚焦：抽屉要先挂载出来（`target` 变 null → 有值）。
+    const id = window.requestAnimationFrame(() => closeRef.current?.focus());
+    return () => window.cancelAnimationFrame(id);
+  }, [openId]);
+
+  const openRef = useRef<string | null>(null);
+  useEffect(() => {
+    const previous = openRef.current;
+    openRef.current = openId;
+    if (previous === null || openId !== null) return;
+    // 刚关闭：焦点归还给触发抽屉的那个元素（若它还在文档里）。
+    const targetEl = returnFocusRef.current;
+    returnFocusRef.current = null;
+    if (targetEl && targetEl.isConnected) {
+      const id = window.requestAnimationFrame(() => targetEl.focus());
+      return () => window.cancelAnimationFrame(id);
+    }
+  }, [openId]);
 
   const office = useMemo(() => {
     if (!target || target.kind === 'district') return null;
@@ -189,558 +219,587 @@ export function PersonaDrawer() {
       : (sources.inbox.data?.pendingApprovals ?? []).filter(item => item.taskId === taskId && item.status === 'pending');
 
   return (
-    <aside
-      className="persona-drawer"
-      role="complementary"
-      aria-label="拟人检查抽屉"
-      data-persona-drawer
-      data-persona-kind={target.kind}
-      data-persona-id={target.id}
-      data-persona-unknown={unknown ? 'true' : 'false'}
-    >
-      <header className="persona-drawer-head" data-tone={tone}>
-        <PersonaFigure
-          tone={tone}
-          mood={agent?.mood ?? (district?.state === 'ready' ? 'idle' : 'stuck')}
-          isLeader={agent?.isLeader ?? false}
-          badge={taskId ? taskId.slice(0, 4) : null}
-          size={54}
-        />
-        <div className="persona-drawer-id">
-          <span className="persona-drawer-role">{role}</span>
-          <h2 title={title}>{title}</h2>
-          <div className="persona-drawer-badges">
-            {/* 任务状态与「小人动作」是两个不同的事实（状态由服务端给，动作由派生规则给），
-                但当动作被任务状态唯一决定时（review → 待验收），只显示一个，避免同一个
-                词出现两次让人以为重复渲染了。 */}
-            {office ? (
-              <Badge
-                tone={badgeTone(TASK_STATUS_TONES_MAP[office.status])}
-                dot
-                title={`任务状态：${TASK_STATUS_LABELS[office.status]}`}
-              >
-                {TASK_STATUS_LABELS[office.status]}
-              </Badge>
-            ) : null}
-            {bubble && !(office && bubble.kind === 'review' && office.status === 'review') ? (
-              <Badge tone={badgeTone(bubble.tone)} dot={bubble.glowing}>
-                {bubble.label}
-              </Badge>
-            ) : null}
-            {notApplicableStateLabel(target, district)}
-          </div>
-        </div>
-        <button type="button" className="persona-drawer-close" onClick={close} aria-label="收起拟人检查抽屉">
-          <X aria-hidden="true" size={16} />
-        </button>
-      </header>
-
-      <div className="persona-drawer-body">
-        {feedback ? (
-          <p role={feedback.kind === 'err' ? 'alert' : 'status'} className={`persona-feedback ${feedback.kind}`}>
-            {feedback.message}
-          </p>
-        ) : null}
-
-        {unknown ? (
-          <StatusUnknown
-            detail={
-              district?.message ||
-              sources.observability.error ||
-              '所属街区读不到，写操作已全部禁用。'
-            }
-            note="状态未知时禁止任何写操作；把「读不到」当成「没有」会让操作员误判。"
+    <>
+      {/* 窄屏遮罩：抽屉在 <1180px 铺满整屏，必须阻断背景并支持点击关闭。
+          宽屏不挂遮罩——画布仍需可操作（点空白地面取消选中）。 */}
+      {narrow ? (
+        <div className="persona-scrim" aria-hidden="true" onClick={close} data-persona-scrim />
+      ) : null}
+      <aside
+        className="persona-drawer"
+        role="dialog"
+        aria-modal={narrow ? true : undefined}
+        aria-label="拟人检查抽屉"
+        data-persona-drawer
+        data-persona-kind={target.kind}
+        data-persona-id={target.id}
+        data-persona-unknown={unknown ? 'true' : 'false'}
+      >
+        <header className="persona-drawer-head" data-tone={tone}>
+          <PersonaFigure
+            tone={tone}
+            mood={agent?.mood ?? (district?.state === 'ready' ? 'idle' : 'stuck')}
+            isLeader={agent?.isLeader ?? false}
+            badge={taskId ? taskId.slice(0, 4) : null}
+            size={54}
           />
-        ) : null}
+          <div className="persona-drawer-id">
+            <span className="persona-drawer-role">{role}</span>
+            <h2 title={title}>{title}</h2>
+            <div className="persona-drawer-badges">
+              {/* 任务状态与「小人动作」是两个不同的事实（状态由服务端给，动作由派生规则给），
+                  但当动作被任务状态唯一决定时（review → 待验收），只显示一个，避免同一个
+                  词出现两次让人以为重复渲染了。 */}
+              {office ? (
+                <Badge
+                  tone={badgeTone(TASK_STATUS_TONES_MAP[office.status])}
+                  dot
+                  title={`任务状态：${TASK_STATUS_LABELS[office.status]}`}
+                >
+                  {TASK_STATUS_LABELS[office.status]}
+                </Badge>
+              ) : null}
+              {bubble && !(office && bubble.kind === 'review' && office.status === 'review') ? (
+                <Badge tone={badgeTone(bubble.tone)} dot={bubble.glowing}>
+                  {bubble.label}
+                </Badge>
+              ) : null}
+              {notApplicableStateLabel(target, district)}
+            </div>
+          </div>
+          <button ref={closeRef} type="button" className="persona-drawer-close" onClick={close} aria-label="收起拟人检查抽屉">
+            <X aria-hidden="true" size={16} />
+          </button>
+        </header>
 
-        {/* ---- 拟人档案卡 ---- */}
-        <section className="persona-block" aria-label="拟人档案">
-          <h3>
-            <BadgeCheck aria-hidden="true" size={13} />
-            拟人档案
-          </h3>
-          <dl className="persona-facts">
-            {taskId ? (
-              <div>
-                <dt>工牌号</dt>
-                <dd>
-                  <code title={taskId}>{shortHash(taskId, 16)}</code>
-                </dd>
-              </div>
-            ) : null}
-            {agent ? (
-              <>
-                <div>
-                  <dt>角色</dt>
-                  <dd>
-                    {agent.isLeader ? 'Leader（金冠）' : agent.tier === 1 ? '大组成员' : '小组成员'} · 第 {agent.layer + 1} 波
-                  </dd>
-                </div>
-                <div>
-                  <dt>动作</dt>
-                  <dd>{moodLabel(agent.mood)}</dd>
-                </div>
-                {agent.delegationKey ? (
-                  <div>
-                    <dt>委派键</dt>
-                    <dd>
-                      <code>{agent.delegationKey}</code>
-                    </dd>
-                  </div>
-                ) : null}
-              </>
-            ) : null}
-            {office ? (
-              <>
-                <div>
-                  <dt>所在科室</dt>
-                  <dd>{office.isTeam ? '团队项目办公室' : '执行工位室'}</dd>
-                </div>
-                <div>
-                  <dt>工作流</dt>
-                  <dd>
-                    <code>{office.workflow}</code>
-                  </dd>
-                </div>
-                <div>
-                  <dt>计划版本</dt>
-                  <dd>v{office.version}</dd>
-                </div>
-                <div>
-                  <dt>更新于</dt>
-                  <dd>{stampTime(office.updatedAt)}</dd>
-                </div>
-                <div>
-                  <dt>任务树</dt>
-                  <dd>
-                    {office.totals.tasks} 个任务 · 深度 {office.totals.maxDepth}
-                    {office.totals.hiddenTasks > 0 ? ` · 未展开 ${office.totals.hiddenTasks}` : ''}
-                  </dd>
-                </div>
-              </>
-            ) : null}
-            {district ? (
-              <>
-                <div>
-                  <dt>街区状态</dt>
-                  <dd>{district.state === 'ready' ? '已点亮' : availabilityMessage(district.state === 'folded' ? 'failed' : district.state, district.message)}</dd>
-                </div>
-                {district.metrics.map(metric => (
-                  <div key={metric.key} data-metric={metric.key}>
-                    <dt>{metric.label}</dt>
-                    <dd>
-                      {metric.value === null ? '不可得' : metric.value}
-                      {metric.note ? <small> · {metric.note}</small> : null}
-                    </dd>
-                  </div>
-                ))}
-              </>
-            ) : null}
-          </dl>
-        </section>
+        <div className="persona-drawer-body">
+          {feedback ? (
+            <p role={feedback.kind === 'err' ? 'alert' : 'status'} className={`persona-feedback ${feedback.kind}`}>
+              {feedback.message}
+            </p>
+          ) : null}
 
-        {/* ---- 实时步骤进度 ---- */}
-        {desk ? (
-          <section className="persona-block" aria-label="实时步骤进度">
+          {unknown ? (
+            <StatusUnknown
+              detail={
+                district?.message ||
+                sources.observability.error ||
+                '所属街区读不到，写操作已全部禁用。'
+              }
+              note="状态未知时禁止任何写操作；把「读不到」当成「没有」会让操作员误判。"
+            />
+          ) : null}
+
+          {/* ---- 拟人档案卡 ---- */}
+          <section className="persona-block" aria-label="拟人档案">
             <h3>
-              <Activity aria-hidden="true" size={13} />
-              实时步骤进度
-            </h3>
-            <DeskGauge desk={desk} />
-            <ol className="persona-steps" data-persona-steps>
-              {desk.steps.map(step => (
-                <li key={step.id} data-state={step.status} data-step-key={step.key}>
-                  <span className="persona-step-dot" data-tone={step.tone} aria-hidden="true" />
-                  <span className="persona-step-main">
-                    <strong>{step.label}</strong>
-                    <small>
-                      {STEP_STATUS_LABELS[step.status]}
-                      {step.attempt > 1 ? ` · 第 ${step.attempt} 次接手` : ''}
-                    </small>
-                  </span>
-                  {step.artifactId ? (
-                    <span className="persona-step-artifact" title={step.artifactId}>
-                      产物 {shortHash(step.artifactId, 8)}
-                    </span>
-                  ) : null}
-                </li>
-              ))}
-              {desk.steps.length === 0 ? <li className="muted">当前版本尚无步骤。</li> : null}
-            </ol>
-            {desk.supersededSteps > 0 ? (
-              <p className="muted">
-                另有 {desk.supersededSteps} 个已改派步骤不计入进度分母（画成桌上的旧稿纸）。
-              </p>
-            ) : null}
-            {desk.error ? <p className="persona-error">{desk.error}</p> : null}
-          </section>
-        ) : null}
-
-        {/* ---- 关联产物预览（链接，绝不放 <video>） ---- */}
-        {desk?.delivery ? (
-          <section className="persona-block" aria-label="关联产物">
-            <h3>
-              <Download aria-hidden="true" size={13} />
-              关联产物
+              <BadgeCheck aria-hidden="true" size={13} />
+              拟人档案
             </h3>
             <dl className="persona-facts">
-              <div>
-                <dt>SHA-256</dt>
-                <dd>
-                  <code title={desk.delivery.sha256}>{shortHash(desk.delivery.sha256, 20)}</code>
-                </dd>
-              </div>
-              <div>
-                <dt>预览地址</dt>
-                <dd>
-                  <a href={desk.delivery.previewUrl} target="_blank" rel="noreferrer">
-                    新标签页打开
-                    <ExternalLink aria-hidden="true" size={11} />
-                  </a>
-                </dd>
-              </div>
+              {taskId ? (
+                <div>
+                  <dt>工牌号</dt>
+                  <dd>
+                    <code title={taskId}>{shortHash(taskId, 16)}</code>
+                  </dd>
+                </div>
+              ) : null}
+              {agent ? (
+                <>
+                  <div>
+                    <dt>角色</dt>
+                    <dd>
+                      {agent.isLeader ? 'Leader（金冠）' : agent.tier === 1 ? '大组成员' : '小组成员'} · 第 {agent.layer + 1} 波
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>动作</dt>
+                    <dd>{moodLabel(agent.mood)}</dd>
+                  </div>
+                  {agent.delegationKey ? (
+                    <div>
+                      <dt>委派键</dt>
+                      <dd>
+                        <code>{agent.delegationKey}</code>
+                      </dd>
+                    </div>
+                  ) : null}
+                </>
+              ) : null}
+              {office ? (
+                <>
+                  <div>
+                    <dt>所在科室</dt>
+                    <dd>{office.isTeam ? '团队项目办公室' : '执行工位室'}</dd>
+                  </div>
+                  <div>
+                    <dt>工作流</dt>
+                    <dd>
+                      <code>{office.workflow}</code>
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>计划版本</dt>
+                    <dd>v{office.version}</dd>
+                  </div>
+                  <div>
+                    <dt>更新于</dt>
+                    <dd>{stampTime(office.updatedAt)}</dd>
+                  </div>
+                  <div>
+                    <dt>任务树</dt>
+                    <dd>
+                      {office.totals.tasks} 个任务 · 深度 {office.totals.maxDepth}
+                      {office.totals.hiddenTasks > 0 ? ` · 未展开 ${office.totals.hiddenTasks}` : ''}
+                    </dd>
+                  </div>
+                </>
+              ) : null}
+              {district ? (
+                <>
+                  <div>
+                    <dt>街区状态</dt>
+                    <dd>{district.state === 'ready' ? '已点亮' : availabilityMessage(district.state === 'folded' ? 'failed' : district.state, district.message)}</dd>
+                  </div>
+                  {district.metrics.map(metric => (
+                    <div key={metric.key} data-metric={metric.key}>
+                      <dt>{metric.label}</dt>
+                      <dd>
+                        {metric.value === null ? '不可得' : metric.value}
+                        {metric.note ? <small> · {metric.note}</small> : null}
+                      </dd>
+                    </div>
+                  ))}
+                </>
+              ) : null}
             </dl>
-            <p className="muted">产物预览在新标签页打开：全站只在任务详情处保留一个视频元素。</p>
           </section>
-        ) : null}
 
-        {/* ---- Trace 钻取直达 ---- */}
-        {taskId ? (
-          <section className="persona-block" aria-label="Trace 钻取">
-            <h3>
-              <FileSearch aria-hidden="true" size={13} />
-              Trace 钻取
-            </h3>
-            <Button
-              type="button"
-              size="sm"
-              variant="outline"
-              onClick={() => {
-                useAppStore.getState().setTaskId(taskId);
-                const params = new URLSearchParams(location.search);
-                params.set('view', 'tasks');
-                params.set('task', taskId);
-                history.pushState(null, '', `/?${params.toString()}`);
-                window.dispatchEvent(new PopStateEvent('popstate'));
-                toast.message('已定位任务详情，Trace 钻取在详情页内展开。');
-              }}
-            >
-              <FileSearch aria-hidden="true" size={12} />
-              打开任务详情
-            </Button>
-          </section>
-        ) : null}
-
-        {/* ---- 门禁（仅街区配件展示批次时） ---- */}
-        {district?.id === 'gates' && district.batches.length > 0 ? (
-          <section className="persona-block" aria-label="门禁批次">
-            <h3>
-              <ShieldCheck aria-hidden="true" size={13} />
-              集成批次门禁
-            </h3>
-            <ul className="persona-gates">
-              {district.batches.map(batch => (
-                <li key={batch.batchKey} data-batch={batch.batchKey}>
-                  <div className="persona-gate-head">
-                    <code>{batch.batchKey}</code>
-                    <span>{batch.status}</span>
-                  </div>
-                  <div className="persona-gate-lamps">
-                    {batch.gates.map(lamp => (
-                      <span
-                        key={lamp.gate}
-                        className={`persona-gate-lamp tone-${lamp.state}`}
-                        title={`${lamp.label} · ${lamp.state}`}
-                        data-state={lamp.state}
-                      >
-                        {lamp.label}
+          {/* ---- 实时步骤进度 ---- */}
+          {desk ? (
+            <section className="persona-block" aria-label="实时步骤进度">
+              <h3>
+                <Activity aria-hidden="true" size={13} />
+                实时步骤进度
+              </h3>
+              <DeskGauge desk={desk} />
+              <ol className="persona-steps" data-persona-steps>
+                {desk.steps.map(step => (
+                  <li key={step.id} data-state={step.status} data-step-key={step.key}>
+                    <span className="persona-step-dot" data-tone={step.tone} aria-hidden="true" />
+                    <span className="persona-step-main">
+                      <strong>{step.label}</strong>
+                      <small>
+                        {STEP_STATUS_LABELS[step.status]}
+                        {step.attempt > 1 ? ` · 第 ${step.attempt} 次接手` : ''}
+                      </small>
+                    </span>
+                    {step.artifactId ? (
+                      <span className="persona-step-artifact" title={step.artifactId}>
+                        产物 {shortHash(step.artifactId, 8)}
                       </span>
-                    ))}
-                  </div>
-                </li>
-              ))}
-            </ul>
-          </section>
-        ) : null}
+                    ) : null}
+                  </li>
+                ))}
+                {desk.steps.length === 0 ? <li className="muted">当前版本尚无步骤。</li> : null}
+              </ol>
+              {desk.supersededSteps > 0 ? (
+                <p className="muted">
+                  另有 {desk.supersededSteps} 个已改派步骤不计入进度分母（画成桌上的旧稿纸）。
+                </p>
+              ) : null}
+              {desk.error ? <p className="persona-error">{desk.error}</p> : null}
+            </section>
+          ) : null}
 
-        {/* ---- 真实 SDK 写操作 ---- */}
-        <section className="persona-block" aria-label="操作">
-          <h3>
-            <PlugZap aria-hidden="true" size={13} />
-            可执行操作
-          </h3>
-          <div className="persona-actions">
-            {target.kind !== 'district' && agent ? (
+          {/* ---- 关联产物预览（链接，绝不放 <video>） ---- */}
+          {desk?.delivery ? (
+            <section className="persona-block" aria-label="关联产物">
+              <h3>
+                <Download aria-hidden="true" size={13} />
+                关联产物
+              </h3>
+              <dl className="persona-facts">
+                <div>
+                  <dt>SHA-256</dt>
+                  <dd>
+                    <code title={desk.delivery.sha256}>{shortHash(desk.delivery.sha256, 20)}</code>
+                  </dd>
+                </div>
+                <div>
+                  <dt>预览地址</dt>
+                  <dd>
+                    <a href={desk.delivery.previewUrl} target="_blank" rel="noreferrer">
+                      新标签页打开
+                      <ExternalLink aria-hidden="true" size={11} />
+                    </a>
+                  </dd>
+                </div>
+              </dl>
+              <p className="muted">产物预览在新标签页打开：全站只在任务详情处保留一个视频元素。</p>
+            </section>
+          ) : null}
+
+          {/* ---- Trace 钻取直达 ---- */}
+          {taskId ? (
+            <section className="persona-block" aria-label="Trace 钻取">
+              <h3>
+                <FileSearch aria-hidden="true" size={13} />
+                Trace 钻取
+              </h3>
               <Button
                 type="button"
                 size="sm"
                 variant="outline"
-                disabled={unknown || busy !== null}
-                onClick={() => selectEntity({ kind: 'desk', id: agent.desk.id, taskId: agent.taskId })}
+                onClick={() => {
+                  useAppStore.getState().setTaskId(taskId);
+                  const params = new URLSearchParams(location.search);
+                  params.set('view', 'tasks');
+                  params.set('task', taskId);
+                  history.pushState(null, '', `/?${params.toString()}`);
+                  window.dispatchEvent(new PopStateEvent('popstate'));
+                  toast.message('已定位任务详情，Trace 钻取在详情页内展开。');
+                }}
               >
-                <Activity aria-hidden="true" size={12} />
-                查看办公桌
+                <FileSearch aria-hidden="true" size={12} />
+                打开任务详情
               </Button>
-            ) : null}
+            </section>
+          ) : null}
 
-            {pendingApprovals.length > 0 ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="primary"
-                disabled={unknown || busy !== null}
-                onClick={() =>
-                  void run('approve', '已批准', async () => {
-                    await Promise.all(
-                      pendingApprovals.map(approval =>
-                        client.decideApproval(approval.id, { decision: 'approved', decisionBy: 'operator' }),
-                      ),
-                    );
-                    await sources.reload(['inbox']);
-                    return `已批准「${pendingApprovals[0].title}」`;
-                  })
-                }
-              >
-                {busy === 'approve' ? <Loader2 aria-hidden="true" size={12} className="animate-spin" /> : <Check aria-hidden="true" size={12} />}
-                批准待决项（{pendingApprovals.length}）
-              </Button>
-            ) : null}
+          {/* ---- 门禁（仅街区配件展示批次时） ---- */}
+          {district?.id === 'gates' && district.batches.length > 0 ? (
+            <section className="persona-block" aria-label="门禁批次">
+              <h3>
+                <ShieldCheck aria-hidden="true" size={13} />
+                集成批次门禁
+              </h3>
+              <ul className="persona-gates">
+                {district.batches.map(batch => (
+                  <li key={batch.batchKey} data-batch={batch.batchKey}>
+                    <div className="persona-gate-head">
+                      <code>{batch.batchKey}</code>
+                      <span>{batch.status}</span>
+                    </div>
+                    <div className="persona-gate-lamps">
+                      {batch.gates.map(lamp => (
+                        <span
+                          key={lamp.gate}
+                          className={`persona-gate-lamp tone-${lamp.state}`}
+                          title={`${lamp.label} · ${lamp.state}`}
+                          data-state={lamp.state}
+                        >
+                          {lamp.label}
+                        </span>
+                      ))}
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            </section>
+          ) : null}
 
-            {pendingApprovals.length > 0 ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={unknown || busy !== null}
-                onClick={() =>
-                  void run('reject-approval', '已退回', async () => {
-                    await Promise.all(
-                      pendingApprovals.map(approval =>
-                        client.decideApproval(approval.id, { decision: 'rejected', decisionBy: 'operator' }),
-                      ),
-                    );
-                    await sources.reload(['inbox']);
-                    return `已退回「${pendingApprovals[0].title}」`;
-                  })
-                }
-              >
-                <X aria-hidden="true" size={12} />
-                退回待决项
-              </Button>
-            ) : null}
-
-            {office && office.status === 'review' && desk?.delivery ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="primary"
-                disabled={unknown || busy !== null}
-                onClick={() =>
-                  void run('task-accept', '已记录：通过并交付', async () => {
-                    if (!desk.delivery) throw new Error('当前版本没有可验收的产物。');
-                    await client.decideTask(office.taskId, {
-                      version: office.version,
-                      sha256: desk.delivery.sha256,
-                      decision: 'accept',
-                    });
-                    await sources.reload(['inbox']);
-                    return '已记录：通过并交付';
-                  })
-                }
-              >
-                <Check aria-hidden="true" size={12} />
-                通过并交付
-              </Button>
-            ) : null}
-
-            {office && office.status === 'review' && desk?.delivery ? (
-              <Button
-                type="button"
-                size="sm"
-                disabled={unknown || busy !== null}
-                onClick={() =>
-                  void run('task-reject', '已记录：退回', async () => {
-                    if (!desk.delivery) throw new Error('当前版本没有可退回的产物。');
-                    await client.decideTask(office.taskId, {
-                      version: office.version,
-                      sha256: desk.delivery.sha256,
-                      decision: 'reject',
-                    });
-                    await sources.reload(['inbox']);
-                    return '已记录：退回，可修改计划后重新派发';
-                  })
-                }
-              >
-                <Ban aria-hidden="true" size={12} />
-                退回交付
-              </Button>
-            ) : null}
-
-            {/* Worker 排水 / 回收：只在 Worker 池视图里出现（读数来自同一次 listWorkers） */}
-            {district?.id === 'workshop' && sources.workers.data !== null ? (
-              <>
-                {sources.workers.data.workers
-                  .filter(worker => worker.status === 'active')
-                  .map(worker => (
-                    <Button
-                      key={worker.workerId}
-                      type="button"
-                      size="sm"
-                      variant="subtle"
-                      disabled={unknown || busy !== null}
-                      onClick={() =>
-                        void run(`drain:${worker.workerId}`, '已请求排水', async () => {
-                          await client.drainWorker(worker.workerId);
-                          await sources.reload(['workers']);
-                          return `已请求 ${worker.workerId} 优雅排水。`;
-                        })
-                      }
-                    >
-                      {busy === `drain:${worker.workerId}` ? (
-                        <Loader2 aria-hidden="true" size={12} className="animate-spin" />
-                      ) : (
-                        <StopCircle aria-hidden="true" size={12} />
-                      )}
-                      排水 {shortHash(worker.workerId, 8)}
-                    </Button>
-                  ))}
+          {/* ---- 真实 SDK 写操作 ---- */}
+          <section className="persona-block" aria-label="操作">
+            <h3>
+              <PlugZap aria-hidden="true" size={13} />
+              可执行操作
+            </h3>
+            <div className="persona-actions">
+              {target.kind !== 'district' && agent ? (
                 <Button
                   type="button"
                   size="sm"
-                  variant="subtle"
+                  variant="outline"
+                  disabled={unknown || busy !== null}
+                  onClick={() => selectEntity({ kind: 'desk', id: agent.desk.id, taskId: agent.taskId })}
+                >
+                  <Activity aria-hidden="true" size={12} />
+                  查看办公桌
+                </Button>
+              ) : null}
+
+              {pendingApprovals.length > 0 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
                   disabled={unknown || busy !== null}
                   onClick={() =>
-                    void run('reap', '回收完成', async () => {
-                      const receipt = await client.reapDeadWorkers();
-                      await sources.reload(['workers']);
-                      return receipt.reapedWorkers.length === 0
-                        ? '回收完成：没有心跳超时的 Worker。'
-                        : `回收完成：${receipt.reapedWorkers.length} 个 Worker 名下 ${receipt.releasedStepCount} 个租约已释放。`;
+                    void run('approve', '已批准', async () => {
+                      await Promise.all(
+                        pendingApprovals.map(approval =>
+                          client.decideApproval(approval.id, { decision: 'approved', decisionBy: 'operator' }),
+                        ),
+                      );
+                      await sources.reload(['inbox']);
+                      return `已批准「${pendingApprovals[0].title}」`;
                     })
                   }
                 >
-                  <Trash2 aria-hidden="true" size={12} />
-                  回收僵尸租约
+                  {busy === 'approve' ? <Loader2 aria-hidden="true" size={12} className="animate-spin" /> : <Check aria-hidden="true" size={12} />}
+                  批准待决项（{pendingApprovals.length}）
                 </Button>
-              </>
-            ) : null}
+              ) : null}
 
-            {/* 预览启停：只在预览街区出现，端口必须来自服务端真实投影 */}
-            {district?.id === 'preview' && sources.devTracks.data !== null
-              ? sources.devTracks.data.tracks.map(track => {
-                  const running = track.preview?.status === 'running';
-                  return (
-                    <Button
-                      key={track.id}
-                      type="button"
-                      size="sm"
-                      variant="subtle"
-                      disabled={unknown || busy !== null}
-                      onClick={() =>
-                        void run(`preview:${track.id}`, running ? '已停止预览' : '已启动预览', async () => {
-                          if (running) await client.stopDevTrackPreview(track.id);
-                          else await client.startDevTrackPreview(track.id);
-                          await sources.reload(['devTracks']);
-                          return running ? `已停止 ${track.trackKey} 的隔离预览。` : `已启动 ${track.trackKey} 的隔离预览。`;
-                        })
-                      }
-                    >
-                      {busy === `preview:${track.id}` ? (
-                        <Loader2 aria-hidden="true" size={12} className="animate-spin" />
-                      ) : running ? (
-                        <StopCircle aria-hidden="true" size={12} />
-                      ) : (
-                        <PlugZap aria-hidden="true" size={12} />
-                      )}
-                      {running ? '停止预览' : '启动预览'} · {track.trackKey}
-                    </Button>
-                  );
-                })
-              : null}
+              {pendingApprovals.length > 0 ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={unknown || busy !== null}
+                  onClick={() =>
+                    void run('reject-approval', '已退回', async () => {
+                      await Promise.all(
+                        pendingApprovals.map(approval =>
+                          client.decideApproval(approval.id, { decision: 'rejected', decisionBy: 'operator' }),
+                        ),
+                      );
+                      await sources.reload(['inbox']);
+                      return `已退回「${pendingApprovals[0].title}」`;
+                    })
+                  }
+                >
+                  <X aria-hidden="true" size={12} />
+                  退回待决项
+                </Button>
+              ) : null}
 
-            {district?.id === 'preview' && sources.devTracks.data ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                onClick={() => void sources.reload(['devTracks'])}
-                disabled={busy !== null}
-              >
-                <RefreshCw aria-hidden="true" size={12} className={busy === 'reload-preview' ? 'animate-spin' : undefined} />
-                重新读取预览
-              </Button>
-            ) : null}
+              {office && office.status === 'review' && desk?.delivery ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="primary"
+                  disabled={unknown || busy !== null}
+                  onClick={() =>
+                    void run('task-accept', '已记录：通过并交付', async () => {
+                      if (!desk.delivery) throw new Error('当前版本没有可验收的产物。');
+                      await client.decideTask(office.taskId, {
+                        version: office.version,
+                        sha256: desk.delivery.sha256,
+                        decision: 'accept',
+                      });
+                      await sources.reload(['inbox']);
+                      return '已记录：通过并交付';
+                    })
+                  }
+                >
+                  <Check aria-hidden="true" size={12} />
+                  通过并交付
+                </Button>
+              ) : null}
 
-            {district?.id === 'gates' && sources.integrations.data !== null ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={unknown || busy !== null}
-                onClick={() =>
-                  void run('reload-gates', '已重新读取', async () => {
-                    await sources.reload(['integrations', 'release']);
-                    return '已重新读取集成批次与发行投影。';
+              {office && office.status === 'review' && desk?.delivery ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  disabled={unknown || busy !== null}
+                  onClick={() =>
+                    void run('task-reject', '已记录：退回', async () => {
+                      if (!desk.delivery) throw new Error('当前版本没有可退回的产物。');
+                      await client.decideTask(office.taskId, {
+                        version: office.version,
+                        sha256: desk.delivery.sha256,
+                        decision: 'reject',
+                      });
+                      await sources.reload(['inbox']);
+                      return '已记录：退回，可修改计划后重新派发';
+                    })
+                  }
+                >
+                  <Ban aria-hidden="true" size={12} />
+                  退回交付
+                </Button>
+              ) : null}
+
+              {/* Worker 排水 / 回收：只在 Worker 池视图里出现（读数来自同一次 listWorkers） */}
+              {district?.id === 'workshop' && sources.workers.data !== null ? (
+                <>
+                  {sources.workers.data.workers
+                    .filter(worker => worker.status === 'active')
+                    .map(worker => (
+                      <Button
+                        key={worker.workerId}
+                        type="button"
+                        size="sm"
+                        variant="subtle"
+                        disabled={unknown || busy !== null}
+                        onClick={() =>
+                          void run(`drain:${worker.workerId}`, '已请求排水', async () => {
+                            await client.drainWorker(worker.workerId);
+                            await sources.reload(['workers']);
+                            return `已请求 ${worker.workerId} 优雅排水。`;
+                          })
+                        }
+                      >
+                        {busy === `drain:${worker.workerId}` ? (
+                          <Loader2 aria-hidden="true" size={12} className="animate-spin" />
+                        ) : (
+                          <StopCircle aria-hidden="true" size={12} />
+                        )}
+                        排水 {shortHash(worker.workerId, 8)}
+                      </Button>
+                    ))}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="subtle"
+                    disabled={unknown || busy !== null}
+                    onClick={() =>
+                      void run('reap', '回收完成', async () => {
+                        const receipt = await client.reapDeadWorkers();
+                        await sources.reload(['workers']);
+                        return receipt.reapedWorkers.length === 0
+                          ? '回收完成：没有心跳超时的 Worker。'
+                          : `回收完成：${receipt.reapedWorkers.length} 个 Worker 名下 ${receipt.releasedStepCount} 个租约已释放。`;
+                      })
+                    }
+                  >
+                    <Trash2 aria-hidden="true" size={12} />
+                    回收僵尸租约
+                  </Button>
+                </>
+              ) : null}
+
+              {/* 预览启停：只在预览街区出现，端口必须来自服务端真实投影 */}
+              {district?.id === 'preview' && sources.devTracks.data !== null
+                ? sources.devTracks.data.tracks.map(track => {
+                    const running = track.preview?.status === 'running';
+                    return (
+                      <Button
+                        key={track.id}
+                        type="button"
+                        size="sm"
+                        variant="subtle"
+                        disabled={unknown || busy !== null}
+                        onClick={() =>
+                          void run(`preview:${track.id}`, running ? '已停止预览' : '已启动预览', async () => {
+                            if (running) await client.stopDevTrackPreview(track.id);
+                            else await client.startDevTrackPreview(track.id);
+                            await sources.reload(['devTracks']);
+                            return running ? `已停止 ${track.trackKey} 的隔离预览。` : `已启动 ${track.trackKey} 的隔离预览。`;
+                          })
+                        }
+                      >
+                        {busy === `preview:${track.id}` ? (
+                          <Loader2 aria-hidden="true" size={12} className="animate-spin" />
+                        ) : running ? (
+                          <StopCircle aria-hidden="true" size={12} />
+                        ) : (
+                          <PlugZap aria-hidden="true" size={12} />
+                        )}
+                        {running ? '停止预览' : '启动预览'} · {track.trackKey}
+                      </Button>
+                    );
                   })
-                }
-              >
-                <RefreshCw aria-hidden="true" size={12} />
-                重新读取门禁与发行
-              </Button>
-            ) : null}
+                : null}
 
-            {district?.id === 'pg' ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busy !== null}
-                onClick={() =>
-                  void run('reload-pg', '已重新读取', async () => {
-                    await sources.reload(['observability']);
-                    return '已重新读取连接池水位。';
-                  })
-                }
-              >
-                <RefreshCw aria-hidden="true" size={12} />
-                重新读取连接池
-              </Button>
-            ) : null}
+              {district?.id === 'preview' && sources.devTracks.data ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  onClick={() => void sources.reload(['devTracks'])}
+                  disabled={busy !== null}
+                >
+                  <RefreshCw aria-hidden="true" size={12} className={busy === 'reload-preview' ? 'animate-spin' : undefined} />
+                  重新读取预览
+                </Button>
+              ) : null}
 
-            {district?.id === 'dispatch' ? (
-              <Button
-                type="button"
-                size="sm"
-                variant="outline"
-                disabled={busy !== null}
-                onClick={() =>
-                  void run('reload-dispatch', '已重新读取', async () => {
-                    await sources.reload(['observability']);
-                    return '已重新读取队列与遥测。';
-                  })
-                }
-              >
-                <RefreshCw aria-hidden="true" size={12} />
-                重新读取队列
-              </Button>
-            ) : null}
+              {district?.id === 'gates' && sources.integrations.data !== null ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={unknown || busy !== null}
+                  onClick={() =>
+                    void run('reload-gates', '已重新读取', async () => {
+                      await sources.reload(['integrations', 'release']);
+                      return '已重新读取集成批次与发行投影。';
+                    })
+                  }
+                >
+                  <RefreshCw aria-hidden="true" size={12} />
+                  重新读取门禁与发行
+                </Button>
+              ) : null}
 
-            {target.kind === 'district' && district && district.state === 'folded' ? (
-              <p className="muted">
-                <CircleSlash aria-hidden="true" size={12} />
-                该街区随对应面板展开才读取；折叠时一次请求都不会发。
-              </p>
-            ) : null}
-          </div>
-          {unknown ? <p className="muted">状态未知时全部写操作禁用。</p> : null}
-        </section>
+              {district?.id === 'pg' ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void run('reload-pg', '已重新读取', async () => {
+                      await sources.reload(['observability']);
+                      return '已重新读取连接池水位。';
+                    })
+                  }
+                >
+                  <RefreshCw aria-hidden="true" size={12} />
+                  重新读取连接池
+                </Button>
+              ) : null}
 
-        {/* ---- 逃生入口：既有面板（抽屉不复制它们，只指路） ---- */}
-        <p className="persona-footnote">
-          抽屉只投影、不改写既有面板：任务树、Trace 钻取、自动放行与并行开发仍在任务详情里，全部读数同源。
-        </p>
-      </div>
-    </aside>
+              {district?.id === 'dispatch' ? (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={busy !== null}
+                  onClick={() =>
+                    void run('reload-dispatch', '已重新读取', async () => {
+                      await sources.reload(['observability']);
+                      return '已重新读取队列与遥测。';
+                    })
+                  }
+                >
+                  <RefreshCw aria-hidden="true" size={12} />
+                  重新读取队列
+                </Button>
+              ) : null}
+
+              {target.kind === 'district' && district && district.state === 'folded' ? (
+                <p className="muted">
+                  <CircleSlash aria-hidden="true" size={12} />
+                  该街区随对应面板展开才读取；折叠时一次请求都不会发。
+                </p>
+              ) : null}
+            </div>
+            {unknown ? <p className="muted">状态未知时全部写操作禁用。</p> : null}
+          </section>
+
+          {/* ---- 逃生入口：既有面板（抽屉不复制它们，只指路） ---- */}
+          <p className="persona-footnote">
+            抽屉只投影、不改写既有面板：任务树、Trace 钻取、自动放行与并行开发仍在任务详情里，全部读数同源。
+          </p>
+        </div>
+      </aside>
+    </>
   );
+}
+
+/**
+ * 一个最小的 `matchMedia` 订阅：只在断点跨越时重渲染。
+ *
+ * 不引第三方 hook：这里只需要 `(max-width: N)` 这类静态查询，且 SSR 下
+ * 默认 `false`（服务端没有窗口，宽屏语义更安全）。
+ */
+function useMediaQuery(query: string): boolean {
+  const [matches, setMatches] = useState(() =>
+    typeof window === 'undefined' ? false : window.matchMedia(query).matches,
+  );
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const list = window.matchMedia(query);
+    const onChange = (event: MediaQueryListEvent) => setMatches(event.matches);
+    setMatches(list.matches);
+    list.addEventListener('change', onChange);
+    return () => list.removeEventListener('change', onChange);
+  }, [query]);
+  return matches;
 }
 
 const TASK_STATUS_TONES_MAP: Record<TaskStatus, Tone> = TASK_STATUS_TONE;

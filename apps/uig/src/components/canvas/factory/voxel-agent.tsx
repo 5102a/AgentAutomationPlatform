@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useFrame, type ThreeEvent } from '@react-three/fiber';
 import type { Group, Mesh, MeshStandardMaterial, PointLight } from 'three';
 import { Color } from 'three';
@@ -61,6 +61,16 @@ export function VoxelAgent({
   const antenna = useRef<Mesh>(null);
   const aura = useRef<PointLight>(null);
   const [hovered, setHovered] = useState(false);
+
+  /** 悬停改光标：画布提示「这里可以点」。卸载兜底恢复。 */
+  useEffect(() => {
+    if (!hovered) return;
+    const previous = document.body.style.cursor;
+    document.body.style.cursor = 'pointer';
+    return () => {
+      document.body.style.cursor = previous;
+    };
+  }, [hovered]);
 
   const mood: FigureMood = agent.mood;
   const color = MOOD_COLOR[mood];

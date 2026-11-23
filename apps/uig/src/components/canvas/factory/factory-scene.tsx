@@ -30,8 +30,20 @@ import { SelectiveBloom } from './factory-post.tsx';
  * - 场景内的所有交互都通过 props 回调上抛，**组件内部不发任何请求**。
  */
 
-const CAMERA_TARGET = new Vector3(0, 0, 0);
-const CAMERA_OFFSET = new Vector3(20, 22, 20);
+/**
+ * 相机位姿。
+ *
+ * **距离必须足够远**：正交相机的缩放由 `zoom` 决定，与相机到目标的距离无关，
+ * 但位于相机平面之后的物体会被近裁剪面切掉。旧值 `(20, 22, 20)` 到原点只有
+ * 35u，`+z` / `+x` 一侧的预览舱街区（世界坐标 `(46, 0, 24)`）恰好落在相机背后，
+ * 实测它的门牌 `getBoundingClientRect()` 是 0×0——整块街区与告示牌都不见了。
+ * 沿同一条视线方向退到 240u 之外，全部街区都在相机前方。
+ *
+ * **取景中心偏 +z**：外围街区在 z 轴上从 -22 铺到 +42，几何中心并不在原点；
+ * 以原点为中心会让门禁街区（z=+42）压到左下快选条下方。
+ */
+const CAMERA_TARGET = new Vector3(0, 0, 8);
+const CAMERA_OFFSET = new Vector3(140, 154, 140);
 
 export interface SceneProps {
   layout: FactoryLayout;
@@ -46,9 +58,20 @@ export interface SceneProps {
   onSelectOffice?: (office: OfficeModel) => void;
   onSelectAgent?: (office: OfficeModel, agentId: string) => void;
   onSelectDistrict?: (district: DistrictModel) => void;
+  /** 点空白地面：取消选中并收起抽屉。 */
+  onClearSelection?: () => void;
   onReady?: () => void;
   onLost?: () => void;
 }
+
+/**
+ * 场景内 `<Html>` 的层级上限。
+ *
+ * 全部压到 `[4, 0]`：门牌必须永远在 HUD 胶囊（`--z-overlay: 10`）与抽屉
+ * （`--z-drawer: 60`）之下。drei 的层级是相对 canvas 容器的绝对 z-index，
+ * 旧值 `[9, 0]` 已经逼近 HUD，任何一次 HUD 层级调整都会让门牌反压到控件上。
+ */
+const PLATE_Z: [number, number] = [4, 0];
 
 /** 摄像机聚焦动画：把 `controls.target` 与相机位置平滑推向目标。 */
 function CameraRig({
@@ -76,24 +99,34 @@ function CameraRig({
 
   // 正交相机必须按视口反算 zoom：写死一个数字会让全厂要么溢出屏幕、要么缩成一个小点。
   // 取景系数 = 需要看到的世界宽度（含外围街区）÷ 视口宽度，再按预设切近切远。
+  //
+  // 聚焦时额外放大：正交相机平移**不改变视野大小**，只把 `target` 移过去的话，
+  // 「点一间房飞过去」看起来毫无变化（旧版就是这样）。因此聚焦态把 zoom 提到
+  // 房间/街区量级，门牌与细分读数才有 1:1 摆放的空间。
   useEffect(() => {
+    // 各档的取景系数都按「实测得到的可用画面」调过，不是拍脑袋的比例：
+    // - 全景 ×0.86：等距投影下 `-z` 侧街区被推高、`+z` 侧（门禁）落到低处，
+    //   HUD 又占着左上 / 右上 / 左下三块；收一点让全部主牌落在空白带里。
+    // - 基础设施 ×1.0：这一档会展开 2×3 门禁网格与多行读数，牌面比全景档高，
+    //   再放大就会把 PG 的牌顶出画面（实测 y=4）。
+    // - 办公区 ×1.45：只看中央大厅。
+    // - 聚焦 ×3.1：去房间/街区量级，让细读数有地方摆。
     const worldWidth = extent.halfWidth * 2 + 46;
-    const fit = Math.min(size.width, size.height * 1.55) / worldWidth;
-    const zoom = preset === 'offices' ? fit * 2.1 : preset === 'infra' ? fit * 1.25 : fit;
-    camera.zoom = Math.max(1.2, zoom);
+    const fit = (Math.min(size.width, size.height * 1.7) / worldWidth) * (focus === null && preset === 'panorama' ? 0.86 : 1);
+    const base = focus !== null ? fit * 3.1 : preset === 'offices' ? fit * 1.45 : fit;
+    camera.zoom = Math.max(1.2, base);
     camera.updateProjectionMatrix();
-  }, [camera, size.width, size.height, extent, preset]);
+  }, [camera, size.width, size.height, extent, preset, focus]);
 
   // 预设 / 聚焦变化时更新「期望位姿」，逐帧插值过去。
   useEffect(() => {
-    const radius = Math.max(extent.halfWidth, extent.halfDepth);
     animatingRef.current = true;
     if (focus !== null) {
       const point = new Vector3(...focus);
       desired.current.target.copy(point);
-      // 聚焦时把相机压在目标斜上方，半径缩到房间量级。
-      const distance = Math.min(radius * 0.32, 16);
-      desired.current.position.copy(point).add(CAMERA_OFFSET.clone().setLength(distance));
+      // 聚焦时相机沿同一条视线方向压近，但仍要留在全部街区的**前方**（正交相机
+      // 的取景不由距离决定，距离只决定近裁剪面把谁切掉）。240u 足以覆盖整个厂区。
+      desired.current.position.copy(point).add(CAMERA_OFFSET.clone().setLength(240));
       return;
     }
     desired.current.target.copy(CAMERA_TARGET);
@@ -130,8 +163,8 @@ function CameraRig({
       enableRotate
       minPolarAngle={(29 * Math.PI) / 180}
       maxPolarAngle={(41 * Math.PI) / 180}
-      minDistance={6}
-      maxDistance={90}
+      minDistance={60}
+      maxDistance={520}
       target={[0, 0, 0]}
       onStart={() => {
         // 拖拽 / 滚轮一按下就交付控制权（这是「不锁死用户」的唯一开关点）。
@@ -142,7 +175,7 @@ function CameraRig({
 }
 
 /** 大厅地面：一张大贴图铺满整座工厂（贴图只在这里创建一次）。 */
-function HallFloor({ extent }: { extent: FactoryLayout['extent'] }) {
+function HallFloor({ extent, onClick }: { extent: FactoryLayout['extent']; onClick?: () => void }) {
   const texture = useMemo(() => {
     const map = createFloorTexture();
     const size = repeatOf(Math.max(extent.halfWidth, extent.halfDepth) * 2 + 40);
@@ -156,7 +189,10 @@ function HallFloor({ extent }: { extent: FactoryLayout['extent'] }) {
   const depth = extent.halfDepth * 2 + 44;
   return (
     <>
-      <mesh position={[0, 0, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow>
+      {/* 地面本身是「空白处」：点它就是取消选中。
+          只靠 `Canvas.onPointerMissed` 不够——地面是一块真实网格，点它算命中，
+          回调不会触发（实测点击画布中央关不掉抽屉）。 */}
+      <mesh position={[0, 0, 0]} rotation={[-Math.PI / 2, 0, 0]} receiveShadow onClick={() => onClick?.()}>
         <planeGeometry args={[width, depth]} />
         <meshStandardMaterial color={PALETTE.floor} map={texture} roughness={0.94} metalness={0.28} />
       </mesh>
@@ -202,6 +238,13 @@ function SceneContents(props: SceneProps) {
   const still = quality === 'low';
   const [hoverFocus, setHoverFocus] = useState<[number, number, number] | null>(null);
 
+  // 分层信息密度：全景档只留「主门牌」，进到办公区 / 基础设施档才展开细读数。
+  // 两档分开控制：办公区档不该看到街区的细读数，反之亦然。
+  const showRoomDetails = viewPreset === 'offices';
+  const showDistrictDetails = viewPreset === 'infra';
+  /** 全景档给门牌挂紧凑尺寸（房间在世界里只占 ~118px 宽，168px 的牌必然互相压盖）。 */
+  const plateDensity = viewPreset === 'panorama' ? 'panorama' : 'detail';
+
   const corridorPairs = useMemo(() => {
     // 引导光轨：从外围街区指向大厅中心（真实空间关系，不是装饰）。
     return DISTRICT_LAYOUT.map(item => ({
@@ -216,7 +259,7 @@ function SceneContents(props: SceneProps) {
       <color attach="background" args={[new Color(PALETTE.base)]} />
       <fog attach="fog" args={[PALETTE.base, 120, 320]} />
       <Lights />
-      <HallFloor extent={layout.extent} />
+      <HallFloor extent={layout.extent} onClick={props.onClearSelection} />
 
       {/* 办公室（切面房间） */}
       {layout.rooms.map(room => (
@@ -225,6 +268,8 @@ function SceneContents(props: SceneProps) {
           room={room}
           still={still}
           selectedId={selectedId}
+          detailed={showRoomDetails}
+          density={plateDensity}
           onSelectOffice={office => {
             props.onSelectOffice?.(office);
             setHoverFocus([room.center[0], 0, room.center[2]]);
@@ -245,6 +290,9 @@ function SceneContents(props: SceneProps) {
       {/* 外围五座基础设施街区 */}
       <InfrastructureDistricts
         districts={districts}
+        detailed={showDistrictDetails}
+        selectedId={selectedId}
+        density={plateDensity}
         onSelect={district => {
           // 点街区时清掉上一次的工位聚焦，否则相机永远停在那张桌子上。
           setHoverFocus(null);
@@ -259,7 +307,7 @@ function SceneContents(props: SceneProps) {
 
       {/* 没有任何办公室时的中文引导（与 StandbyCenter 一起出现，不让操作员对着一座空厂房发呆）。 */}
       {layout.rooms.length === 0 ? (
-        <Html position={[0, 2.9, 0]} center distanceFactor={22} zIndexRange={[9, 0]} style={{ pointerEvents: 'none' }}>
+        <Html position={[0, 2.9, 0]} center zIndexRange={PLATE_Z} style={{ pointerEvents: 'none' }}>
           <div className="factory-empty-hint">
             <strong>工厂待命</strong>
             <span>还没有任何任务：派单后这里会按任务树铺出办公室、Leader 指挥桌与工位。</span>
@@ -328,7 +376,7 @@ export function FactoryScene({ onReady, onLost, ...scene }: FactorySceneProps) {
       dpr={quality === 'low' ? 1 : [1, 1.75]}
       frameloop={hidden ? 'never' : 'always'}
       orthographic
-      camera={{ position: [20, 22, 20], zoom: 12, near: 0.1, far: 400 }}
+      camera={{ position: [140, 154, 148], zoom: 12, near: 1, far: 1200 }}
       gl={{ antialias: quality !== 'low', powerPreference: 'high-performance', alpha: false }}
       onCreated={({ gl }) => {
         if (created.current) return;
@@ -344,7 +392,7 @@ export function FactoryScene({ onReady, onLost, ...scene }: FactorySceneProps) {
         );
         onReady?.();
       }}
-      onPointerMissed={() => undefined}
+      onPointerMissed={() => scene.onClearSelection?.()}
     >
       <Suspense fallback={null}>
         {scene.layout.rooms.length === 0 ? <StandbyCenter /> : null}

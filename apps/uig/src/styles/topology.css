@@ -29,6 +29,27 @@
 
   .topo-page {
     max-width: none;
+    /* 拓扑是「画布吃掉剩余视口」的视图。旧版靠 `.topo-canvas-wrap` 的
+       `clamp(520px, 100vh - 320px, 880px)` 猜高度，1440×900 下整页 984px，
+       多出 84px 纵向滚动条。
+
+       这里不再自己算 `100vh - 顶栏 - 遥测`：拓扑页上方还有一行视图标题
+       （`.view-heading`，主壳层渲染），它的高度不该由拓扑页猜。改成让页头与
+       工具栏按内容定高、画布吃掉剩余——由 `app.css` 里针对 `.topo-page` 的
+       壳层高度约束（`:has(.topo-page)`）提供高度上下文。 */
+    block-size: auto;
+    flex: 1 1 auto;
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    padding: 0 var(--space-4) var(--space-3);
+    gap: var(--space-3);
+  }
+
+  .topo-page > .topo-stage {
+    flex: 1 1 auto;
+    min-block-size: 0;
   }
 
 
@@ -65,7 +86,9 @@
     display: inline-flex;
     align-items: center;
     gap: 6px;
-    padding: 6px 12px;
+    /* 30px 最小高度与工厂 HUD 的分段按钮同口径（可点面积下限）。 */
+    min-block-size: 30px;
+    padding: 0 12px;
     border: 1px solid transparent;
     border-radius: var(--radius-xs);
     background: transparent;
@@ -75,6 +98,14 @@
     font-weight: 600;
     cursor: pointer;
     transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+  }
+
+  .topo-tab:focus-visible,
+  .topo-controls button:focus-visible,
+  .topo-inspector-persona:focus-visible,
+  .topo-task-picker input:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
   }
 
 
@@ -187,7 +218,7 @@
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: 14px;
-    min-height: 620px;
+    min-height: 0;
   }
 
 
@@ -201,7 +232,10 @@
   .topo-canvas-wrap {
     position: relative;
     min-width: 0;
-    height: clamp(520px, calc(100vh - 320px), 880px);
+    /* 高度由父级 flex 决定（`.topo-stage` 撑满 `.topo-page` 的剩余空间），
+       不再用 clamp 猜视口：这是 84px 纵向溢出的根因。 */
+    min-block-size: 0;
+    height: 100%;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-lg);
     background:
@@ -258,26 +292,52 @@
 
 
   .topo-minimap {
-    border: 1px solid var(--hairline);
+    border: 1px solid var(--hairline-strong);
     border-radius: var(--radius-sm);
     box-shadow: var(--shadow-panel);
+    /* 旧版没有显式尺寸，MiniMap 退回到 @xyflow 的默认 200×150，而节点色块的
+       默认填充在暗底上又被 maskColor 压成一片黑——实测截图里只剩一个空框。
+       显式给出尺寸与不透明底，节点色块才看得见。 */
+    inline-size: 208px;
+    block-size: 132px;
+    background: var(--obsidian-900) !important;
+  }
+
+  /* MiniMap 的 SVG：底图、遮罩、视口框三层的颜色都显式给，不依赖主题默认值。 */
+  .topo-minimap .react-flow__minimap-svg {
+    background: var(--obsidian-900);
+  }
+
+  .topo-minimap .react-flow__minimap-node {
+    stroke: rgba(5, 8, 15, 0.85);
+    stroke-width: 2;
+    opacity: 1;
+  }
+
+  /* 视口框：亮青实线，位置一眼可辨。 */
+  .topo-minimap .react-flow__minimap-mask {
+    fill: rgba(5, 8, 15, 0.55);
+    stroke: var(--cyan-300);
+    stroke-width: 1.5;
   }
 
 
 
-  /* 图例：只在画布右下角占一小条，不遮挡节点。 */
+  /* 图例：只在画布右下角占一小条，不遮挡节点。
+     `bottom: 12px` 与 Controls（也是 bottom-right）在同一块区域——实测两者
+     在 1440×900 下贴在一起。这里把图例抬到 Controls 之上并让出右侧 44px。 */
   .topo-legend {
     position: absolute;
-    right: 12px;
+    right: 48px;
     bottom: 12px;
     display: flex;
     flex-wrap: wrap;
     gap: 4px 12px;
-    max-width: 46%;
+    max-width: min(46%, 520px);
     padding: 6px 10px;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-xs);
-    background: rgba(7, 11, 18, 0.82);
+    background: rgba(7, 11, 18, 0.92);
     pointer-events: none;
   }
 

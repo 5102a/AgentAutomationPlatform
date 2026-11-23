@@ -41,6 +41,7 @@ export default function FactoryScreen() {
   const { board, districts, observability, reload } = usePersonaSources();
   const selectEntity = useAppStore(state => state.selectEntity);
   const selectedEntity = useAppStore(state => state.selectedEntity);
+  const closePersona = useAppStore(state => state.closePersona);
 
   const [quality, setQuality] = useState<FactoryQuality>(() => probeFactoryQuality());
   const [contextLost, setContextLost] = useState(false);
@@ -90,6 +91,17 @@ export default function FactoryScreen() {
     const anchor = DISTRICT_LAYOUT.find(item => item.id === district.id);
     setFocus(anchor ? [anchor.center[0], 0, anchor.center[2]] : null);
   }, [selectEntity]);
+
+  /**
+   * 点画布空白地面 = 取消选中并收起抽屉（`Canvas` 的 `onPointerMissed`）。
+   *
+   * 只清选中、不动相机：用户刚在看的视角不该被一次误点带回全景，相机由
+   * 「视角快切」显式控制。焦点目标一并清掉，否则下一帧又会插值回旧位置。
+   */
+  const clearSelection = useCallback(() => {
+    closePersona();
+    setFocus(null);
+  }, [closePersona]);
 
   // 只有「真的没有 WebGL」才整屏换拓扑：同一台机器上把画质切到 off 仍应保留 HUD 与场景容器，
   // 一致地把 `off` 也当作降级，让用户随时能切回高画质。
@@ -149,6 +161,7 @@ export default function FactoryScreen() {
               onSelectOffice={selectOffice}
               onSelectAgent={selectAgent}
               onSelectDistrict={selectDistrict}
+              onClearSelection={clearSelection}
               onReady={() => setSceneReady(true)}
               onLost={() => setContextLost(true)}
             />

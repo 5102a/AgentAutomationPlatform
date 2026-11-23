@@ -25,11 +25,14 @@ export interface LayoutOptions {
  * `position` 指左上角，所以这里减掉半宽半高换算一次。
  */
 export function layoutGraph(graph: FlowGraph, options: LayoutOptions = {}): TopologyNode[] {
-  const { rankdir = 'LR', nodesep = 48, ranksep = 120 } = options;
+  // 间距口径：`ranksep` 是列间距、`nodesep` 是同行节点间距。旧值 120 / 48 在
+  // 五块平台节点、1332px 画布上只用到 85% 宽度、21% 高度，上下各 40% 空白。
+  // 收紧到 72 / 36 后节点更紧凑，`fitView` 才能把图放大到可读尺寸。
+  const { rankdir = 'LR', nodesep = 36, ranksep = 72 } = options;
   // 多重图：委派边与依赖边可能同源同汇，单图会把它们压成一条、丢掉一个层级约束。
   const g = new dagre.graphlib.Graph({ multigraph: true });
 
-  g.setGraph({ rankdir, nodesep, ranksep, marginx: 32, marginy: 32 });
+  g.setGraph({ rankdir, nodesep, ranksep, marginx: 16, marginy: 16 });
   g.setDefaultEdgeLabel(() => ({}));
 
   for (const node of graph.nodes) {

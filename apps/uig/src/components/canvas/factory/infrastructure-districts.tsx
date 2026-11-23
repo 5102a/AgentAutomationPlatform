@@ -1,4 +1,4 @@
-import { useMemo } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Html } from '@react-three/drei';
 import type { DistrictModel, DistrictState, GateLamp } from '../../../lib/projection.ts';
 import { shortHash } from '../../../lib/format.ts';
@@ -20,6 +20,21 @@ import { PALETTE, TONE_COLOR } from './palette.ts';
  *
  * **503 诚实熄灯**：只要街区 `state` 不是 `ready`，全部霓虹条与指示灯转暗灰紫、
  * 顶上挂「状态未知」不发光告示牌；绝不把它画成「空房间」或「0 个」。
+ *
+ * **一座街区 = 一张 `<Html>` 卡片**（Wave A 实测修复）。
+ *
+ * 旧版每座街区挂 3–10 块独立 `<Html>`（5 块分诊翻牌、4 块 Worker 轨牌、2 块预览舱牌、
+ * 6 块门禁灯牌、2 块发布集装箱牌）。在正交相机下这些面板以 1:1 像素渲染，彼此
+ * 没有任何版面约束，实测基础设施档 24 块牌产生 40 对互相压盖，其中 8 块还压在
+ * 左下快选条下面。
+ *
+ * 现在的结构：
+ *
+ * - **每座街区只有一个 `<Html>`**：`DistrictCard`。标题 + 核心读数 +（展开时）分项读数；
+ *   门禁的 6 项在卡片内部排成 2×3 网格；
+ * - 3D 实体（翻牌框、轨牌框、玻璃隔间、激光门、集装箱）全部保留——它们是空间结构，
+ *   不再各挂一块 DOM；
+ * - 层高随档位变：全景档 3 行以内，展开档最多约 8 行但仍是一张通栏卡片。
  */
 
 const DISTRICT_TITLE: Record<DistrictModel['id'], string> = {
@@ -32,6 +47,9 @@ const DISTRICT_TITLE: Record<DistrictModel['id'], string> = {
 
 /** 熄灯态统一色：灰紫（唯一不发光的语义色）。 */
 const OFF = PALETTE.unknown;
+
+/** 场景内 <Html> 的统一层级上限：永远在 HUD（z 10）与抽屉（z 60）之下。 */
+const PLATE_Z: [number, number] = [4, 0];
 
 function isDark(state: DistrictState): boolean {
   return state !== 'ready' && state !== 'loading';
@@ -53,7 +71,17 @@ function stateLabel(state: DistrictState): string {
 }
 
 /** 街区底盘：一块抬高 0.06u 的切面平台 + 一圈霓虹边。 */
-function Podium({ half, color, dark }: { half: [number, number]; color: string; dark: boolean }) {
+function Podium({
+  half,
+  color,
+  dark,
+  highlight = 0,
+}: {
+  half: [number, number];
+  color: string;
+  dark: boolean;
+  highlight?: number;
+}) {
   const edge = dark ? OFF : color;
   return (
     <group>
@@ -72,7 +100,7 @@ function Podium({ half, color, dark }: { half: [number, number]; color: string; 
           <meshStandardMaterial
             color={edge}
             emissive={edge}
-            emissiveIntensity={dark ? 0 : 2.2}
+            emissiveIntensity={dark ? 0 : 2.2 + highlight * 1.6}
             toneMapped={!dark}
           />
         </mesh>
@@ -81,29 +109,88 @@ function Podium({ half, color, dark }: { half: [number, number]; color: string; 
   );
 }
 
-/** 街区告示牌：用于熄灯态与 503 说明，也用于名称。 */
-function Plate({
-  title,
-  lines,
+/** 卡片里的一行读数：左标签右值，值走等宽数字。 */
+function Metric({ label, value }: { label: string; value: string }) {
+  return (
+    <span className="factory-district-metric">
+      <em>{label}</em>
+      <b>{value}</b>
+    </span>
+  );
+}
+
+/**
+ * 街区卡片：**每座街区唯一**的 `<Html>`。
+ *
+ * 点牌 = 选中该街区并飞过去，与点 3D 街区等价（`pointerEvents: auto` 只落在卡片本身）。
+ */
+function DistrictCard({
+  district,
+  position,
   tone,
   dark,
-  position,
+  selected,
+  density,
+  rows,
+  chipRow,
+  gates,
+  onSelect,
 }: {
-  title: string;
-  lines: readonly string[];
+  district: DistrictModel;
+  position: [number, number, number];
   tone: string;
   dark: boolean;
-  position: [number, number, number];
+  selected: boolean;
+  density: 'panorama' | 'detail';
+  rows: ReadonlyArray<{ label: string; value: string }>;
+  /** 展开档额外的一行「一句话汇总」（插件数 / 轨道数 / 通道…）。 */
+  chipRow?: string;
+  gates?: readonly GateLamp[];
+  onSelect?: () => void;
 }) {
   return (
-    <Html position={position} center distanceFactor={24} zIndexRange={[9, 0]} style={{ pointerEvents: 'none' }}>
-      <div className="factory-district-plate" data-dark={dark} data-tone={dark ? 'muted' : 'neutral'}>
-        <span className="factory-district-lamp" style={{ background: dark ? OFF : tone, boxShadow: dark ? 'none' : `0 0 8px ${tone}` }} />
-        <strong>{title}</strong>
-        {lines.map(line => (
-          <span key={line}>{line}</span>
+    <Html position={position} center zIndexRange={PLATE_Z} style={{ pointerEvents: 'none' }}>
+      <div
+        className="factory-district-card"
+        data-dark={dark}
+        data-selected={selected}
+        data-density={density}
+        role="button"
+        tabIndex={-1}
+        title={`${DISTRICT_TITLE[district.id]}（点击选中并聚焦）`}
+        style={{ pointerEvents: 'auto' }}
+        onClick={event => {
+          event.stopPropagation();
+          onSelect?.();
+        }}
+        onKeyDown={event => {
+          if (event.key !== 'Enter' && event.key !== ' ') return;
+          event.preventDefault();
+          onSelect?.();
+        }}
+      >
+        <span className="factory-district-head">
+          <span
+            className="factory-district-lamp"
+            style={{ background: dark ? OFF : tone, boxShadow: dark ? 'none' : `0 0 8px ${tone}` }}
+          />
+          <strong>{DISTRICT_TITLE[district.id]}</strong>
+        </span>
+        {rows.map(row => (
+          <Metric key={row.label} label={row.label} value={row.value} />
         ))}
-        {dark ? <em>状态未知 · 已熄灯</em> : null}
+        {chipRow ? <span className="factory-district-note">{chipRow}</span> : null}
+        {gates && gates.length > 0 ? (
+          <span className="factory-gate-grid">
+            {gates.map(gate => (
+              <span key={gate.gate} className="factory-gate-cell" data-state={gate.state} data-dark={dark}>
+                <strong>{gate.label}</strong>
+                {GATE_STATE_LABEL[gate.state]}
+              </span>
+            ))}
+          </span>
+        ) : null}
+        {dark ? <span className="factory-district-note">状态未知 · 已熄灯</span> : null}
       </div>
     </Html>
   );
@@ -111,85 +198,99 @@ function Plate({
 
 export interface DistrictProps {
   district: DistrictModel;
-  still?: boolean;
+  /** 是否展开细分读数（基础设施档 / 选中本街区）。 */
+  detailed?: boolean;
+  /** 当前选中的实体 ID（用于主牌高亮）。 */
+  selectedId?: string | null;
+  /** 主牌密度：全景档紧凑单行，其余档完整。 */
+  density?: 'panorama' | 'detail';
   onSelect?: (district: DistrictModel) => void;
 }
 
-export function InfrastructureDistrict({ district, onSelect }: DistrictProps) {
+export function InfrastructureDistrict({
+  district,
+  detailed = false,
+  selectedId,
+  density = 'detail',
+  onSelect,
+}: DistrictProps) {
   const slot = DISTRICT_LAYOUT.find(item => item.id === district.id);
+  const [hovered, setHovered] = useState(false);
+
+  /** 悬停改光标（点街区 = 选中并飞过去）。卸载兜底恢复。 */
+  useEffect(() => {
+    if (!hovered) return;
+    const previous = document.body.style.cursor;
+    document.body.style.cursor = 'pointer';
+    return () => {
+      document.body.style.cursor = previous;
+    };
+  }, [hovered]);
+
   if (!slot) return null;
   const dark = isDark(district.state);
   const tone = TONE_COLOR[district.tone] ?? PALETTE.steel;
+  const selected = selectedId === district.id;
+  const showDetails = detailed || selected;
+  const highlight = selected ? 1 : hovered ? 0.5 : 0;
+
+  const summary = summarizeDistrict(district, showDetails);
+  // 卡片吊在街区正上方。Y 偏移不只是「离开结构高度」：等距投影下越靠前的街区
+  // （`+z`，门禁在 z=42）屏幕位置越低，而左下角常驻着快选条。门禁与工坊的卡片
+  // 因此抬得更高，确保整张卡片（展开档含 2×3 门禁网格）落在快选条之上。
+  // 卡片吊在街区正上方。偏移按一侧是「离自身结构多高」，另一侧是「别撞 HUD」：
+  // - `-z` 一侧（PG）在屏幕上位置最高，卡片不能抬太高，否则会被顶边裁切；
+  // - `+z` 一侧（门禁 / 预览舱）在屏幕上位置最低，要抬到快选条之上；
+  // - 工坊在右侧高台上，抬到右上控制台下方。
+  const y =
+    district.id === 'gates' ? 18
+    : district.id === 'preview' ? 9.5
+    : district.id === 'workshop' ? 7.5
+    : district.id === 'dispatch' ? 6.2
+    : 0.6;
 
   return (
     <group
       position={slot.center}
       rotation={[0, slot.rotationY, 0]}
+      onPointerEnter={event => {
+        event.stopPropagation();
+        setHovered(true);
+      }}
+      onPointerLeave={() => setHovered(false)}
       onClick={event => {
         event.stopPropagation();
         onSelect?.(district);
       }}
       userData={{ personaKind: 'district', personaId: district.id }}
     >
-      {district.id === 'dispatch' ? <DispatchHub district={district} dark={dark} tone={tone} /> : null}
-      {district.id === 'pg' ? <PgHub district={district} dark={dark} tone={tone} /> : null}
-      {district.id === 'workshop' ? <WorkerBay district={district} dark={dark} tone={tone} /> : null}
-      {district.id === 'preview' ? <PreviewBooths district={district} dark={dark} tone={tone} /> : null}
-      {district.id === 'gates' ? <GateDock district={district} dark={dark} tone={tone} /> : null}
+      {district.id === 'dispatch' ? <DispatchHub district={district} dark={dark} tone={tone} highlight={highlight} /> : null}
+      {district.id === 'pg' ? <PgHub district={district} dark={dark} highlight={highlight} /> : null}
+      {district.id === 'workshop' ? <WorkerBay district={district} dark={dark} tone={tone} highlight={highlight} /> : null}
+      {district.id === 'preview' ? <PreviewBooths district={district} dark={dark} highlight={highlight} /> : null}
+      {district.id === 'gates' ? <GateDock district={district} dark={dark} tone={tone} highlight={highlight} /> : null}
+
+      <DistrictCard
+        district={district}
+        position={[0, y, 0]}
+        tone={tone}
+        dark={dark}
+        selected={selected}
+        density={density}
+        rows={summary.rows}
+        chipRow={summary.chipRow}
+        gates={summary.gates}
+        onSelect={() => onSelect?.(district)}
+      />
     </group>
   );
 }
 
 /* ==========================================================================
-   1. 分诊前台
+   投影 → 卡片内容（纯函数：同一条数据永远得到同一组行）
    ========================================================================== */
 
-function DispatchHub({ district, dark, tone }: { district: DistrictModel; dark: boolean; tone: string }) {
-  const metric = (key: string) => district.metrics.find(item => item.key === key)?.value ?? null;
-  const lines = [
-    `工作流 ${metric('workflows') ?? '不可得'}`,
-    `排队 ${metric('queued') ?? '不可得'} · 执行中 ${metric('running') ?? '不可得'}`,
-    `待验收 ${metric('review') ?? '不可得'}`,
-  ];
-  return (
-    <group>
-      <Podium half={[5.6, 4]} color={tone} dark={dark} />
-      {/* 弧形前台：三段圆角方块拼出斜面接待台 */}
-      {[-1.5, 0, 1.5].map((x, index) => (
-        <mesh key={index} position={[x, 0.62, 1.1]} rotation={[0, index === 0 ? 0.24 : index === 2 ? -0.24 : 0, 0]} castShadow>
-          <boxGeometry args={[1.6, 1.1, 0.7]} />
-          <meshStandardMaterial color={PALETTE.wallLight} roughness={0.4} metalness={0.55} />
-        </mesh>
-      ))}
-      {/* 队列翻牌：五块竖直翻页牌，按 byStatus 亮灯 */}
-      {['queued', 'running', 'review', 'delivered', 'failed'].map((key, index) => {
-        const value = metric(key);
-        const lit = !dark && value !== null && value !== '0';
-        const chip = key === 'review' ? PALETTE.amber : key === 'running' ? PALETTE.cyan : key === 'delivered' ? PALETTE.emerald : key === 'failed' ? PALETTE.danger : PALETTE.steel;
-        return (
-          <group key={key} position={[-2.4 + index * 1.2, 2.2, -1.6]}>
-            <mesh castShadow>
-              <boxGeometry args={[0.92, 0.62, 0.08]} />
-              <meshStandardMaterial color={PALETTE.base} roughness={0.6} metalness={0.4} />
-            </mesh>
-            <Html position={[0, 0, 0.08]} center distanceFactor={22} zIndexRange={[8, 0]} style={{ pointerEvents: 'none' }}>
-              <div className="factory-flip" data-tone={key} data-lit={lit}>
-                <span>{FLIP_LABEL[key]}</span>
-                <strong>{value ?? '—'}</strong>
-              </div>
-            </Html>
-            <mesh position={[0, -0.36, 0]}>
-              <boxGeometry args={[0.92, 0.03, 0.08]} />
-              <meshStandardMaterial color={chip} emissive={chip} emissiveIntensity={dark ? 0 : lit ? 2.2 : 0.4} toneMapped={!dark} />
-            </mesh>
-          </group>
-        );
-      })}
-      <Plate title={DISTRICT_TITLE.dispatch} lines={lines} tone={tone} dark={dark} position={[0, 3.4, 0]} />
-    </group>
-  );
-}
-
+const FLIP_ORDER = ['queued', 'running', 'review', 'delivered', 'failed'] as const;
 const FLIP_LABEL: Record<string, string> = {
   queued: '排队',
   running: '执行中',
@@ -198,27 +299,168 @@ const FLIP_LABEL: Record<string, string> = {
   failed: '失败',
 };
 
+function metricOf(district: DistrictModel, key: string): string | null {
+  return district.metrics.find(item => item.key === key)?.value ?? null;
+}
+
+function summarizeDistrict(
+  district: DistrictModel,
+  detailed: boolean,
+): { rows: Array<{ label: string; value: string }>; chipRow?: string; gates?: GateLamp[] } {
+  switch (district.id) {
+    case 'dispatch': {
+      const rows = [
+        { label: '排队', value: metricOf(district, 'queued') ?? '不可得' },
+        { label: '执行中', value: metricOf(district, 'running') ?? '不可得' },
+      ];
+      if (!detailed) return { rows };
+      return {
+        rows: [
+          { label: '工作流', value: metricOf(district, 'workflows') ?? '不可得' },
+          ...rows,
+          { label: '待验收', value: metricOf(district, 'review') ?? '不可得' },
+          { label: '已交付', value: metricOf(district, 'delivered') ?? '不可得' },
+          { label: '失败', value: metricOf(district, 'failed') ?? '不可得' },
+        ],
+        chipRow: FLIP_ORDER.map(key => `${FLIP_LABEL[key]} ${metricOf(district, key) ?? '—'}`).join(' · '),
+      };
+    }
+    case 'pg': {
+      const rows = [
+        { label: '占用', value: metricOf(district, 'total') ?? '不可得' },
+        { label: '排队', value: metricOf(district, 'waiting') ?? '不可得' },
+      ];
+      if (!detailed) return { rows };
+      return {
+        rows: [...rows, { label: '池上限', value: metricOf(district, 'poolMax') ?? '不可得' }],
+        chipRow: 'api 进程池 · 单进程口径',
+      };
+    }
+    case 'workshop': {
+      const rows = [
+        { label: '槽位', value: metricOf(district, 'capacity') ?? '不可得' },
+        { label: '在途', value: metricOf(district, 'inflight') ?? '不可得' },
+      ];
+      if (!detailed) return { rows };
+      return {
+        rows,
+        chipRow:
+          `插件 ${district.plugins.length} · 拒载 ${district.plugins.filter(item => item.sealed).length}` +
+          (district.lanes.length > 0
+            ? ` · 轨道 ${district.lanes.map(lane => `${lane.track}${lane.stopped ? '(STOP)' : lane.selected ? '(选中)' : ''}`).join('/')}`
+            : ''),
+      };
+    }
+    case 'preview': {
+      const running = district.booths.filter(booth => booth.previewStatus === 'running').length;
+      const rows = [
+        { label: '开发轨道', value: String(district.booths.length) },
+        { label: '预览运行', value: String(running) },
+      ];
+      if (!detailed) return { rows };
+      const ports = district.booths
+        .filter(booth => booth.port !== null)
+        .map(booth => `${booth.trackKey}:${booth.port}`)
+        .join(' · ');
+      return { rows, chipRow: ports ? `回环端口 ${ports}` : '动态端口回环 · 暂无运行端口' };
+    }
+    case 'gates': {
+      const batch = district.batches[0] ?? null;
+      const gates: GateLamp[] = batch?.gates ?? [];
+      const passed = gates.filter(gate => gate.state === 'passed').length;
+      const rows = batch
+        ? [
+            { label: '候选', value: shortHash(batch.candidateSha, 10) },
+            { label: '门禁', value: gates.length > 0 ? `${passed}/${gates.length} 通过` : '未记录' },
+          ]
+        : [
+            { label: '集成批次', value: '不可得' },
+            { label: '上线按钮', value: '不存在（只读）' },
+          ];
+      if (!detailed) return { rows };
+      // 展开档：门禁 6 项在本卡片内部排成 2×3 网格（单块 Html 内部布局，不额外挂 DOM）。
+      return {
+        rows,
+        gates: gates.length > 0 ? gates : PLACEHOLDER_GATES,
+        chipRow: district.channels
+          .map(channel => `${channel.title} ${channel.sha ? shortHash(channel.sha, 8) : '不可得'}`)
+          .join(' · '),
+      };
+    }
+  }
+}
+
+/** 没有批次门禁时的占位门：与真实门禁同样的视觉，状态 `missing`。 */
+const PLACEHOLDER_GATES: GateLamp[] = [
+  { gate: 'build', label: '构建', state: 'missing' },
+  { gate: 'check', label: '类型', state: 'missing' },
+  { gate: 'migration-check', label: '迁移', state: 'missing' },
+  { gate: 'docs-check', label: '文档', state: 'missing' },
+  { gate: 'harness-check', label: 'Harness', state: 'missing' },
+  { gate: 'full-regression', label: '回归', state: 'missing' },
+];
+
+const GATE_STATE_LABEL: Record<GateLamp['state'], string> = {
+  passed: '通过',
+  failed: '失败',
+  skipped: '跳过',
+  missing: '未运行',
+};
+
+/* ==========================================================================
+   1. 分诊前台
+   ========================================================================== */
+
+function DispatchHub({ district, dark, tone = PALETTE.steel, highlight = 0 }: HubProps) {
+  const metric = (key: string) => metricOf(district, key);
+  return (
+    <group>
+      <Podium half={[5.6, 4]} color={tone} dark={dark} highlight={highlight} />
+      {/* 弧形前台：三段圆角方块拼出斜面接待台 */}
+      {[-1.5, 0, 1.5].map((x, index) => (
+        <mesh key={index} position={[x, 0.62, 1.1]} rotation={[0, index === 0 ? 0.24 : index === 2 ? -0.24 : 0, 0]} castShadow>
+          <boxGeometry args={[1.6, 1.1, 0.7]} />
+          <meshStandardMaterial color={PALETTE.wallLight} roughness={0.4} metalness={0.55} />
+        </mesh>
+      ))}
+      {/* 队列翻牌：五块竖直牌，按 byStatus 亮灯（牌上不挂 DOM，读数在街区卡片里）。 */}
+      {FLIP_ORDER.map((key, index) => {
+        const value = metric(key);
+        const lit = !dark && value !== null && value !== '0';
+        const chip =
+          key === 'review' ? PALETTE.amber
+          : key === 'running' ? PALETTE.cyan
+          : key === 'delivered' ? PALETTE.emerald
+          : key === 'failed' ? PALETTE.danger
+          : PALETTE.steel;
+        return (
+          <group key={key} position={[-2.4 + index * 1.2, 2.2, -1.6]}>
+            <mesh castShadow>
+              <boxGeometry args={[0.92, 0.62, 0.08]} />
+              <meshStandardMaterial color={PALETTE.base} roughness={0.6} metalness={0.4} />
+            </mesh>
+            <mesh position={[0, -0.36, 0]}>
+              <boxGeometry args={[0.92, 0.03, 0.08]} />
+              <meshStandardMaterial color={chip} emissive={chip} emissiveIntensity={dark ? 0 : lit ? 2.2 : 0.4} toneMapped={!dark} />
+            </mesh>
+          </group>
+        );
+      })}
+    </group>
+  );
+}
+
 /* ==========================================================================
    2. PG 调度中控
    ========================================================================== */
 
-function PgHub({ district, dark, tone }: { district: DistrictModel; dark: boolean; tone: string }) {
-  const pool = district.metrics;
-  const find = (key: string) => pool.find(item => item.key === key);
-  const total = find('total');
-  const waiting = find('waiting');
-  const poolMax = find('poolMax');
-  const totalCount = Number(total?.value ?? 0);
-  const maxCount = Number(poolMax?.value ?? 1);
+function PgHub({ district, dark, highlight = 0 }: HubProps) {
+  const totalCount = Number(metricOf(district, 'total') ?? 0);
+  const maxCount = Number(metricOf(district, 'poolMax') ?? 1);
   const ratio = maxCount > 0 ? Math.min(1, totalCount / maxCount) : 0;
-  const lines = [
-    total ? `占用 ${total.value} · ${total.note ?? ''}` : '连接池探针不可得',
-    waiting ? `排队 ${waiting.value}` : '排队不可得',
-    poolMax ? `池上限 ${poolMax.value}（api 进程池）` : '池上限不可得',
-  ];
   return (
     <group>
-      <Podium half={[4.6, 4.2]} color={dark ? OFF : PALETTE.violet} dark={dark} />
+      <Podium half={[4.6, 4.2]} color={dark ? OFF : PALETTE.violet} dark={dark} highlight={highlight} />
       {/* 电紫透明圆柱：水位柱 */}
       <mesh position={[0, 1.6, 0]}>
         <cylinderGeometry args={[1.05, 1.05, 3.2, 28, 1, true]} />
@@ -252,7 +494,6 @@ function PgHub({ district, dark, tone }: { district: DistrictModel; dark: boolea
           <meshStandardMaterial color={PALETTE.violet} emissive={PALETTE.violet} emissiveIntensity={dark ? 0 : 0.9} toneMapped={!dark} />
         </mesh>
       ))}
-      <Plate title={DISTRICT_TITLE.pg} lines={lines} tone={dark ? OFF : PALETTE.violet} dark={dark} position={[0, 3.9, 0]} />
     </group>
   );
 }
@@ -261,20 +502,12 @@ function PgHub({ district, dark, tone }: { district: DistrictModel; dark: boolea
    3. Worker 机房 & 插件工坊 + 四轨牌
    ========================================================================== */
 
-function WorkerBay({ district, dark, tone }: { district: DistrictModel; dark: boolean; tone: string }) {
-  const capacity = district.metrics.find(item => item.key === 'capacity')?.value ?? null;
-  const inflight = district.metrics.find(item => item.key === 'inflight')?.value ?? null;
-  const lines = [
-    `槽位 ${capacity ?? '不可得'}（Σ maxConcurrency）`,
-    `在途 ${inflight ?? '不可得'}`,
-    `插件 ${district.plugins.length} · 拒载 ${district.plugins.filter(item => item.sealed).length}`,
-  ];
+function WorkerBay({ district, dark, tone = PALETTE.steel, highlight = 0 }: HubProps) {
   // 槽位点阵：**按真实 Σ maxConcurrency 展开**，绝不硬编码 32。
   const slots = district.slots;
-  const rows = Math.max(1, Math.ceil(slots.length / 8));
   return (
     <group>
-      <Podium half={[6.6, 5]} color={tone} dark={dark} />
+      <Podium half={[6.6, 5]} color={tone} dark={dark} highlight={highlight} />
       {/* 工位格阵列 */}
       <group position={[-3.4, 0.06, 1.6]}>
         {slots.map((slot, index) => {
@@ -321,9 +554,9 @@ function WorkerBay({ district, dark, tone }: { district: DistrictModel; dark: bo
           </mesh>
         ) : null}
       </group>
-      {/* 四轨优化器竖牌 */}
+      {/* 四轨优化器竖牌：3D 牌体常驻，读数并入街区卡片。 */}
       <group position={[-3.2, 0.06, -1.9]}>
-        {(district.lanes.length > 0 ? district.lanes : []).map((lane, index) => {
+        {district.lanes.map((lane, index) => {
           const lit = !dark && lane.selected;
           const color = dark ? OFF : lane.stopped ? PALETTE.unknown : lit ? PALETTE.emerald : PALETTE.steel;
           return (
@@ -336,24 +569,10 @@ function WorkerBay({ district, dark, tone }: { district: DistrictModel; dark: bo
                 <boxGeometry args={[0.78, 0.05, 0.1]} />
                 <meshStandardMaterial color={color} emissive={color} emissiveIntensity={dark ? 0 : lit ? 2.4 : 0.6} toneMapped={!dark} />
               </mesh>
-              <Html position={[0, 0.1, 0.06]} center distanceFactor={20} zIndexRange={[8, 0]} style={{ pointerEvents: 'none' }}>
-                <div className="factory-lane" data-selected={lit} data-dark={dark}>
-                  <strong>{lane.track}</strong>
-                  <span>{lane.remainingQuota === null ? '配额不可得' : `余 ${lane.remainingQuota}`}</span>
-                  <span>{lane.stopped ? 'STOP' : lit ? '本轮选中' : lane.eligible ? '候选' : '不可调度'}</span>
-                </div>
-              </Html>
             </group>
           );
         })}
       </group>
-      <Plate
-        title={DISTRICT_TITLE.workshop}
-        lines={[...lines, `槽位行数 ${rows}`]}
-        tone={tone}
-        dark={dark}
-        position={[0, 4.4, 0]}
-      />
     </group>
   );
 }
@@ -362,12 +581,10 @@ function WorkerBay({ district, dark, tone }: { district: DistrictModel; dark: bo
    4. 玻璃隔离预览舱
    ========================================================================== */
 
-function PreviewBooths({ district, dark, tone }: { district: DistrictModel; dark: boolean; tone: string }) {
-  const running = district.booths.filter(booth => booth.previewStatus === 'running').length;
-  const lines = [`开发轨道 ${district.booths.length}`, `预览运行中 ${running}`, `动态端口回环`];
+function PreviewBooths({ district, dark, highlight = 0 }: HubProps) {
   return (
     <group>
-      <Podium half={[5.4, 4.4]} color={tone} dark={dark} />
+      <Podium half={[5.4, 4.4]} color={PALETTE.cyan} dark={dark} highlight={highlight} />
       {(district.booths.length > 0 ? district.booths.slice(0, 4) : []).map((booth, index) => {
         const live = !dark && booth.previewStatus === 'running' && booth.port !== null;
         const color = dark ? OFF : live ? PALETTE.emerald : PALETTE.steel;
@@ -389,13 +606,6 @@ function PreviewBooths({ district, dark, tone }: { district: DistrictModel; dark
               <boxGeometry args={[3.6, 0.08, 2.6]} />
               <meshStandardMaterial color={color} emissive={color} emissiveIntensity={dark ? 0 : live ? 2.2 : 0.5} toneMapped={!dark} />
             </mesh>
-            <Html position={[0, 1.5, 1.34]} center distanceFactor={18} zIndexRange={[8, 0]} style={{ pointerEvents: 'none' }}>
-              <div className="factory-booth" data-live={live} data-dark={dark}>
-                <strong title={booth.title}>{booth.title}</strong>
-                <span>{booth.port === null ? '端口不可得' : `127.0.0.1:${booth.port}`}</span>
-                <span>{booth.previewStatus === 'running' ? '预览运行中' : booth.previewStatus === 'stopped' ? '预览已停止' : '无预览'}</span>
-              </div>
-            </Html>
           </group>
         );
       })}
@@ -405,7 +615,6 @@ function PreviewBooths({ district, dark, tone }: { district: DistrictModel; dark
           <meshStandardMaterial color={PALETTE.scrap} roughness={0.9} />
         </mesh>
       ) : null}
-      <Plate title={DISTRICT_TITLE.preview} lines={lines} tone={tone} dark={dark} position={[0, 3.9, 0]} />
     </group>
   );
 }
@@ -422,37 +631,22 @@ const GATE_VISUAL: Record<GateLamp['state'], { color: string; beam: boolean; bar
   missing: { color: PALETTE.steel, beam: false, bar: false },
 };
 
-function GateDock({ district, dark, tone }: { district: DistrictModel; dark: boolean; tone: string }) {
+function GateDock({ district, dark, tone = PALETTE.steel, highlight = 0 }: HubProps) {
   const batch = district.batches[0] ?? null;
-  const gates: GateLamp[] = batch?.gates ?? [];
+  const gates = batch?.gates ?? [];
+  const rendered = gates.length > 0 ? gates : PLACEHOLDER_GATES;
   const channels = district.channels;
-  const lines = [
-    batch ? `候选 ${shortHash(batch.candidateSha, 10)}` : '集成批次不可得',
-    gates.length > 0 ? gates.map(gate => `${gate.label}:${gate.state}`).join(' · ') : '门禁未记录',
-    '上线按钮不存在（只读）',
-  ];
   return (
     <group>
-      <Podium half={[7.6, 4.2]} color={tone} dark={dark} />
-      {/* 六道激光安检门 */}
+      <Podium half={[7.6, 4.2]} color={tone} dark={dark} highlight={highlight} />
+      {/* 六道激光安检门（3D 实体；读数在街区卡片的 2×3 网格里） */}
       <group position={[0, 0.06, -0.8]}>
-        {(gates.length > 0
-          ? gates
-          : [
-              { gate: 'build', label: '构建', state: 'missing' as const },
-              { gate: 'check', label: '类型', state: 'missing' as const },
-              { gate: 'migration-check', label: '迁移', state: 'missing' as const },
-              { gate: 'docs-check', label: '文档', state: 'missing' as const },
-              { gate: 'harness-check', label: 'Harness', state: 'missing' as const },
-              { gate: 'full-regression', label: '回归', state: 'missing' as const },
-            ]
-        ).map((gate, index) => {
+        {rendered.map((gate, index) => {
           const visual = GATE_VISUAL[gate.state];
           const off = dark || gate.state === 'missing';
           const color = off ? OFF : visual.color;
           return (
             <group key={gate.gate} position={[index * 1.9 - 4.75, 0, 0]}>
-              {/* 门框 */}
               {[-0.72, 0.72].map(x => (
                 <mesh key={x} position={[x, 1.5, 0]} castShadow>
                   <boxGeometry args={[0.12, 3, 0.34]} />
@@ -463,7 +657,6 @@ function GateDock({ district, dark, tone }: { district: DistrictModel; dark: boo
                 <boxGeometry args={[1.52, 0.12, 0.34]} />
                 <meshStandardMaterial color={PALETTE.wallLight} roughness={0.5} metalness={0.6} />
               </mesh>
-              {/* 激光束：passed 绿 / failed 红 / skipped 红+横杠 / missing 空框 */}
               {visual.beam ? (
                 <mesh position={[0, 1.5, 0]}>
                   <boxGeometry args={[1.32, 2.9, 0.016]} />
@@ -476,16 +669,11 @@ function GateDock({ district, dark, tone }: { district: DistrictModel; dark: boo
                   <meshBasicMaterial color={color} transparent opacity={off ? 0 : 0.95} toneMapped={false} />
                 </mesh>
               ) : null}
-              <Html position={[0, 3.3, 0]} center distanceFactor={22} zIndexRange={[8, 0]} style={{ pointerEvents: 'none' }}>
-                <div className="factory-gate" data-state={gate.state} data-dark={dark}>
-                  <strong>{gate.label}</strong>
-                  <span>{GATE_STATE_LABEL[gate.state]}</span>
-                </div>
-              </Html>
             </group>
           );
         })}
       </group>
+
       {/* 双通道集装箱：主发行 + UIG 独立通道（只读） */}
       <group position={[0, 0.06, 2.1]}>
         {channels.map((channel, index) => {
@@ -501,42 +689,49 @@ function GateDock({ district, dark, tone }: { district: DistrictModel; dark: boo
                 <boxGeometry args={[3.6, 0.05, 1.7]} />
                 <meshStandardMaterial color={color} emissive={color} emissiveIntensity={dark ? 0 : available ? 2 : 0.4} toneMapped={!dark} />
               </mesh>
-              <Html position={[0, 0, 0.9]} center distanceFactor={18} zIndexRange={[8, 0]} style={{ pointerEvents: 'none' }}>
-                <div className="factory-dock-plate" data-dark={dark} data-available={available}>
-                  <strong>{channel.title}</strong>
-                  <code>{channel.sha ? shortHash(channel.sha, 14) : '不可得'}</code>
-                  <span>{channel.availability === 'unavailable' ? '本通道不可得' : available ? '只读 · 不可上线' : '未激活'}</span>
-                </div>
-              </Html>
             </group>
           );
         })}
       </group>
-      <Plate title={DISTRICT_TITLE.gates} lines={lines} tone={tone} dark={dark} position={[0, 4.2, 0]} />
     </group>
   );
 }
 
-const GATE_STATE_LABEL: Record<GateLamp['state'], string> = {
-  passed: '通过',
-  failed: '失败',
-  skipped: '跳过',
-  missing: '未运行',
-};
+interface HubProps {
+  district: DistrictModel;
+  dark: boolean;
+  /** 街区语义色（PG / 预览舱自己取固定色，不读这个）。 */
+  tone?: string;
+  highlight?: number;
+}
 
 /** 便捷导出：整组街区（按 `districts.list` 有序推进）。 */
 export function InfrastructureDistricts({
   districts,
+  detailed = false,
+  selectedId = null,
+  density = 'detail',
   onSelect,
 }: {
   districts: readonly DistrictModel[];
+  detailed?: boolean;
+  selectedId?: string | null;
+  density?: 'panorama' | 'detail';
   onSelect?: (district: DistrictModel) => void;
 }) {
   const list = useMemo(() => districts, [districts]);
+  const handleSelect = useCallback((district: DistrictModel) => onSelect?.(district), [onSelect]);
   return (
     <group>
       {list.map(district => (
-        <InfrastructureDistrict key={district.id} district={district} onSelect={onSelect} />
+        <InfrastructureDistrict
+          key={district.id}
+          district={district}
+          detailed={detailed}
+          selectedId={selectedId}
+          density={density}
+          onSelect={handleSelect}
+        />
       ))}
     </group>
   );

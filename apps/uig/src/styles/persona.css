@@ -29,19 +29,32 @@
    ========================================================================== */
 
 @layer components {
-  /* 顶栏下方遥测条：贴住 sticky 顶栏，滚动时一起离场。 */
+  /* 顶栏下方遥测条：紧贴 sticky 顶栏，自己也是 sticky 的第二层，滚动时一直
+     停在顶栏正下方（旧版 `top: 0` + `z-index: 19` 会被顶栏吞掉 32px）。
+
+     不透明底色 + 1px 下边线是硬要求：半透明会让下方滚过的正文在读数后面晃，
+     读数一旦和背景字重叠就等于没读数。 */
   .top-telemetry-bar {
     position: sticky;
-    top: 0;
-    z-index: 19;
+    top: var(--topbar-h);
+    z-index: var(--z-sticky);
     display: flex;
+    align-items: center;
     justify-content: flex-end;
-    padding: 7px 22px 0;
-    pointer-events: none;
+    /* 高度必须**恰好**等于令牌：内容是常驻胶囊，`min-block-size` 加内边距再加
+       1px 下边线实测会溢出 2px，而工厂页按 `100vh - 顶栏 - 遥测` 算高，这 2px
+       就成了页面底部的一条滚动余量。 */
+    block-size: var(--telemetry-h);
+    box-sizing: border-box;
+    padding: 0 22px;
+    background: var(--obsidian-900);
+    border-bottom: 1px solid var(--hairline);
+    box-shadow: 0 12px 24px -22px rgba(0, 0, 0, 0.9);
   }
 
   .top-telemetry-bar > * {
     pointer-events: auto;
+    min-inline-size: 0;
   }
 
   /* ---------------------------------------------------------------------
@@ -912,18 +925,36 @@
   /* ---------------------------------------------------------------------
      拟人检查抽屉
      --------------------------------------------------------------------- */
+  /* 窄屏遮罩：抽屉铺满整屏时阻断背景并支持点击关闭。
+     这是唯一允许叠在画布上的全屏暗层，用纯色 + 极短淡入，不做模糊。 */
+  .persona-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: calc(var(--z-drawer) - 1);
+    background: rgba(5, 8, 15, 0.62);
+    animation: persona-scrim-in var(--dur-fast) var(--ease-out);
+  }
+
+  @keyframes persona-scrim-in {
+    from { opacity: 0; }
+    to { opacity: 1; }
+  }
+
   .persona-drawer {
     position: fixed;
     inset-block: 0;
     inset-inline-end: 0;
-    z-index: 60;
-    width: min(410px, 92vw);
+    z-index: var(--z-drawer);
+    width: min(var(--drawer-w), 92vw);
     display: flex;
     flex-direction: column;
-    background: rgba(9, 14, 24, 0.9);
-    backdrop-filter: blur(26px) saturate(150%);
+    /* 不透明深色面 + 1px 清晰边框 + 层次阴影，不用常驻区域的 backdrop-filter：
+       抽屉贴着每帧重绘的 WebGL 画布，模糊会持续触发合成（ACP §2.0）。 */
+    background: var(--obsidian-850);
     border-inline-start: 1px solid var(--hairline-strong);
-    box-shadow: -28px 0 70px -40px rgba(0, 0, 0, 0.95);
+    box-shadow:
+      -1px 0 0 rgba(255, 255, 255, 0.03) inset,
+      -28px 0 70px -40px rgba(0, 0, 0, 0.95);
     animation: persona-slide var(--dur-base) var(--ease-out);
   }
 
@@ -975,11 +1006,11 @@
     align-self: start;
     display: grid;
     place-items: center;
-    width: 28px;
-    height: 28px;
+    width: 30px;
+    height: 30px;
     border-radius: var(--radius-xs);
     border: 1px solid var(--hairline);
-    background: rgba(7, 11, 18, 0.6);
+    background: var(--obsidian-950);
     color: var(--ink-300);
     cursor: pointer;
   }
@@ -987,6 +1018,13 @@
   .persona-drawer-close:hover {
     color: var(--ink-50);
     border-color: var(--hairline-strong);
+  }
+
+  .persona-drawer-close:focus-visible,
+  .persona-actions :focus-visible,
+  .persona-block :focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
   }
 
   .persona-drawer-body {
@@ -1590,6 +1628,7 @@
   @media (max-width: 860px) {
     .persona-drawer {
       width: 100vw;
+      max-width: 100vw;
       inset-block-start: auto;
       block-size: min(78vh, 720px);
       border-inline-start: 0;

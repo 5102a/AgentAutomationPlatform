@@ -19,23 +19,28 @@
      - 每一处发光都对应一个真实状态，说不出的立刻删。
      ========================================================================== */
 
+  /* 工厂屏与壳层的高度流。
+     -----------------------------------------------------------------------
+     旧版是 `min-height: calc(100vh - 96px)` 加 `margin: 0 -22px -44px`，再叠一条
+     `calc(100vh - 62px)` 的覆盖：负 margin 把它撑出 22px 横向、44px 纵向溢出，
+     两套 min-height 里 96px 那套还把遥测条的高度算漏了。实测 1440×900 下
+     `scrollWidth 1462 / scrollHeight 933`。
+
+     现在按令牌精确算高：顶栏 + 遥测条都是 sticky 且仍占流，工厂屏取
+     `100vh - 顶栏 - 遥测`，页面总高恰好等于视口，既不留黑缝也不会出滚动条。
+     文档流对其它视图完全不变——只影响这一屏。 */
   .factory-screen {
     position: relative;
-    min-height: calc(100vh - 96px);
-    margin: 0 -22px -44px;
+    block-size: calc(100vh - var(--topbar-h) - var(--telemetry-h));
+    /* 顶栏 / 遥测条在小屏换行时不会撑破布局：让画布吸收剩下的高度。 */
+    min-block-size: 0;
+    display: flex;
+    flex-direction: column;
     overflow: hidden;
     background:
       radial-gradient(120% 90% at 50% 0%, rgba(28, 48, 78, 0.42), transparent 62%),
       linear-gradient(180deg, #070b12 0%, #05080f 100%);
     isolation: isolate;
-  }
-
-
-
-  /* 全屏沉浸：视图不显示常规 `.view-heading` 时由这层吃掉多余留白。 */
-  .factory-screen[data-quality='low'],
-  .factory-screen[data-quality='high'] {
-    min-height: calc(100vh - 62px);
   }
 
 
@@ -86,56 +91,80 @@
   /* ---- 降级提示条 ---- */
   .factory-degrade {
     position: absolute;
-    inset-block-start: 12px;
+    inset-block-start: var(--space-3);
     inset-inline: 50%;
     transform: translateX(-50%);
-    z-index: 12;
+    z-index: var(--z-overlay);
     display: inline-flex;
     align-items: center;
-    gap: 8px;
+    gap: var(--space-2);
     max-inline-size: min(760px, 92vw);
-    padding: 8px 14px;
+    padding: var(--space-2) var(--space-3);
     border-radius: 999px;
-    background: rgba(14, 21, 37, 0.86);
+    /* 不透明表面而不是毛玻璃：它压在画布上，半透明时下方的门牌会透过来。 */
+    background: var(--obsidian-800);
     border: 1px solid rgba(255, 196, 92, 0.32);
     color: var(--ink-200);
     font-size: 12px;
     line-height: 1.5;
-    backdrop-filter: blur(18px) saturate(140%);
     box-shadow: 0 18px 40px -32px rgba(0, 0, 0, 0.9);
   }
 
 
 
-  /* ---- 悬浮毛玻璃胶囊 ---- */
+  /* ---- 悬浮表面（HUD 胶囊 / 快选条） ----
+     用不透明深色面 + 1px 清晰边框 + 层次阴影，不用常驻大面板的
+     `backdrop-filter`：ACP §2.0 明确「固定顶栏与滚动页面不使用实时背景模糊」，
+     而工厂画布是每帧重绘的 WebGL，模糊层会持续触发合成。 */
   .factory-pill {
     position: absolute;
-    z-index: 10;
+    z-index: var(--z-overlay);
     display: grid;
-    gap: 8px;
-    padding: 12px 14px;
+    gap: var(--space-2);
+    padding: var(--space-3);
     border-radius: var(--radius-lg);
-    background: rgba(11, 18, 30, 0.74);
-    border: 1px solid var(--hairline);
+    background: var(--obsidian-800);
+    border: 1px solid var(--hairline-strong);
     box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
-    backdrop-filter: blur(22px) saturate(150%);
     min-inline-size: 0;
+    max-inline-size: 100%;
   }
 
 
 
   .factory-pill-tl {
-    inset-block-start: 16px;
-    inset-inline-start: 16px;
+    inset-block-start: var(--space-4);
+    inset-inline-start: var(--space-4);
     max-inline-size: min(420px, 46vw);
   }
 
 
 
+  /* 右上控制台在抽屉打开时整体左移，保证「视角 / 画质 / 拓扑 / 刷新 / 派发」
+     全部可见可点（与抽屉的重叠面积必须为 0）。 */
   .factory-pill-tr {
-    inset-block-start: 16px;
-    inset-inline-end: 16px;
+    inset-block-start: var(--space-4);
+    inset-inline-end: var(--space-4);
     max-inline-size: min(460px, 52vw);
+    transition: inset-inline-end var(--dur-base) var(--ease-out);
+  }
+
+  /* 抽屉打开时（宽屏）：右上控制台整体让位到抽屉左侧，降级提示条改到剩余
+     区域的中间——两者与抽屉的重叠面积都必须是 0。窄屏抽屉是整屏遮罩，HUD 被
+     遮罩挡住是预期行为，不参与这一档。 */
+  @media (min-width: 1180px) {
+    .app-frame[data-drawer='open'] .factory-pill-tr {
+      inset-inline-end: calc(var(--drawer-w) + var(--space-4));
+    }
+
+    .app-frame[data-drawer='open'] .factory-degrade {
+      inset-inline-start: var(--space-4);
+      inset-inline-end: calc(var(--drawer-w) + var(--space-4));
+      transform: none;
+      inline-size: fit-content;
+      max-inline-size: none;
+      margin-inline: auto;
+    }
   }
 
 
@@ -215,10 +244,10 @@
   /* ---- 分段按钮（视角 / 画质） ---- */
   .factory-seg {
     display: inline-flex;
-    gap: 2px;
+    gap: var(--space-1);
     padding: 2px;
     border-radius: 999px;
-    background: rgba(7, 11, 18, 0.7);
+    background: var(--obsidian-950);
     border: 1px solid var(--hairline);
   }
 
@@ -228,10 +257,13 @@
     appearance: none;
     border: 0;
     background: transparent;
-    color: var(--ink-400);
+    color: var(--ink-300);
     font: inherit;
-    font-size: 11px;
-    padding: 4px 10px;
+    font-size: 11.5px;
+    /* 最小 30px 高：低于这个值在 1440 宽的触控板上点不准（实测审计的
+       smallTargets 里 20px 高的分段按钮是主要来源之一）。 */
+    min-block-size: 30px;
+    padding: 0 var(--space-3);
     border-radius: 999px;
     cursor: pointer;
     transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
@@ -240,7 +272,18 @@
 
 
   .factory-seg-btn:hover {
-    color: var(--ink-100);
+    color: var(--ink-50);
+    background: rgba(52, 211, 245, 0.08);
+  }
+
+
+
+  .factory-seg-btn:focus-visible,
+  .factory-action:focus-visible,
+  .factory-dock-item:focus-visible,
+  .factory-pill-more:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
   }
 
 
@@ -256,7 +299,7 @@
   .factory-actions {
     display: flex;
     flex-wrap: wrap;
-    gap: 6px;
+    gap: var(--space-2);
   }
 
 
@@ -264,12 +307,13 @@
   .factory-action {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
-    padding: 5px 10px;
+    gap: var(--space-1);
+    min-block-size: 30px;
+    padding: 0 var(--space-3);
     border-radius: var(--radius-xs);
     border: 1px solid var(--hairline);
-    background: rgba(14, 21, 37, 0.7);
-    color: var(--ink-300);
+    background: var(--obsidian-850);
+    color: var(--ink-200);
     font: inherit;
     font-size: 11.5px;
     text-decoration: none;
@@ -305,20 +349,21 @@
   /* ---- 左下：全对象快选条（不变量 I2 的 DOM 等价入口） ---- */
   .factory-dock {
     position: absolute;
-    inset-block-end: 16px;
-    inset-inline-start: 16px;
-    z-index: 10;
+    inset-block-end: var(--space-4);
+    inset-inline-start: var(--space-4);
+    z-index: var(--z-overlay);
     display: grid;
-    gap: 8px;
+    gap: var(--space-2);
     max-inline-size: min(560px, 62vw);
-    max-block-size: 38vh;
+    /* 上限 min(30vh, 240px)：旧版 38vh 在 1440×900 下让快选条高 184px、底边
+       溢出视口 17px，最后一行被裁掉。现在自我滚动，不会顶到画布底边。 */
+    max-block-size: min(30vh, 240px);
     overflow: auto;
-    padding: 12px 14px;
+    padding: var(--space-3);
     border-radius: var(--radius-lg);
-    background: rgba(11, 18, 30, 0.74);
-    border: 1px solid var(--hairline);
-    backdrop-filter: blur(22px) saturate(150%);
-    box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95);
+    background: var(--obsidian-800);
+    border: 1px solid var(--hairline-strong);
+    box-shadow: 0 26px 60px -44px rgba(0, 0, 0, 0.95), 0 1px 0 rgba(255, 255, 255, 0.04) inset;
     scrollbar-width: thin;
   }
 
@@ -328,14 +373,14 @@
     display: flex;
     flex-wrap: wrap;
     align-items: center;
-    gap: 5px;
+    gap: var(--space-2);
   }
 
 
 
   .factory-dock-label {
     inline-size: 100%;
-    font-size: 9.5px;
+    font-size: 10.5px;
     letter-spacing: 0.08em;
     text-transform: uppercase;
     color: var(--ink-500);
@@ -346,20 +391,21 @@
   .factory-dock-item {
     display: inline-flex;
     align-items: center;
-    gap: 5px;
+    gap: var(--space-1);
     max-inline-size: 100%;
-    padding: 3px 9px;
+    min-block-size: 30px;
+    padding: 0 var(--space-2);
     border-radius: 999px;
     border: 1px solid var(--hairline);
-    background: rgba(7, 11, 18, 0.6);
-    color: var(--ink-300);
+    background: var(--obsidian-900);
+    color: var(--ink-200);
     font: inherit;
-    font-size: 11px;
+    font-size: 11.5px;
     cursor: pointer;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
-    transition: border-color var(--dur-fast), color var(--dur-fast);
+    transition: border-color var(--dur-fast), color var(--dur-fast), background var(--dur-fast);
   }
 
 
@@ -431,17 +477,24 @@
 
   /* ==========================================================================
      3D 场景内的 Html 气泡 / 门牌 / 告示牌
+     --------------------------------------------------------------------------
+     字级纪律：场景里所有门牌文字 **>= 11px**。旧版有 8.5px（四轨牌 / 门禁灯牌）
+     与 9.5px（角落 notes / 发布集装箱 / 预览舱）的微字，在 1440×900 的等距投影
+     下完全读不出来。
+
+     空间纪律：`<Html>` 在正交相机下不传 `distanceFactor`，drei 以 scale = 1
+     渲染 1:1 DOM——因此这些面板的 px 就是屏幕 px，不需要再猜缩放系数。
      ========================================================================== */
 
   .factory-tip {
     display: grid;
     gap: 1px;
-    padding: 6px 9px;
+    padding: var(--space-2) var(--space-2);
     border-radius: 8px;
-    background: rgba(9, 14, 24, 0.92);
+    background: var(--obsidian-800);
     border: 1px solid rgba(56, 211, 255, 0.32);
     color: var(--ink-200);
-    font-size: 10.5px;
+    font-size: 11px;
     line-height: 1.45;
     white-space: nowrap;
     box-shadow: 0 10px 26px -18px rgba(0, 0, 0, 0.9);
@@ -451,30 +504,41 @@
 
   .factory-tip strong {
     color: var(--ink-50);
-    font-size: 11px;
+    font-size: 11.5px;
   }
 
 
 
+  /* 房间主门牌：普通态是紧凑单行（标题 + 状态短行），选中/悬停时才展开。 */
   .factory-room-plate {
     display: grid;
     gap: 1px;
     justify-items: center;
-    padding: 4px 10px;
+    max-inline-size: 168px;
+    padding: var(--space-1) var(--space-2);
     border-radius: 6px;
-    background: rgba(9, 14, 24, 0.86);
+    background: var(--obsidian-800);
     border: 1px solid rgba(56, 211, 255, 0.28);
     color: var(--ink-100);
-    font-size: 10px;
+    font-size: 11px;
     line-height: 1.35;
     white-space: nowrap;
     text-align: center;
+    cursor: pointer;
+    transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
   }
 
 
 
   .factory-room-plate[data-team='true'] {
     border-color: rgba(255, 196, 92, 0.45);
+  }
+
+
+
+  .factory-room-plate[data-selected='true'] {
+    border-color: rgba(56, 211, 255, 0.9);
+    box-shadow: 0 0 0 1px rgba(56, 211, 255, 0.45), 0 0 22px -6px var(--cyan-glow);
   }
 
 
@@ -487,295 +551,178 @@
 
 
 
-  .factory-room-title {
-    max-inline-size: 200px;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    font-weight: 640;
+  .factory-room-plate[data-density='panorama'] .factory-room-title {
+    max-inline-size: 132px;
   }
 
-
-
-  .factory-room-meta {
-    color: var(--ink-400);
-    font-size: 9px;
-    font-variant-numeric: tabular-nums;
+  .factory-room-plate[data-density='panorama'] {
+    max-inline-size: 148px;
   }
 
-
-
+  /* 房间角落的诚实标识（未展开 / 截断 / 读取失败）。 */
   .factory-room-notes {
     display: grid;
     gap: 2px;
     max-inline-size: 220px;
-    padding: 5px 8px;
+    padding: var(--space-1) var(--space-2);
     border-radius: 6px;
-    background: rgba(9, 14, 24, 0.88);
+    background: var(--obsidian-800);
     border: 1px solid rgba(255, 196, 92, 0.34);
     color: var(--state-attention-fg);
-    font-size: 9.5px;
+    font-size: 11px;
     line-height: 1.4;
   }
 
-
-
-  /* 街区告示牌 */
-  .factory-district-plate {
+  /* 空池（没有任何办公室）时立在大厅中央的引导牌。旧版这个类名没有任何样式，
+     实测是一段裸文本直接压在画布上。 */
+  .factory-empty-hint {
     display: grid;
-    gap: 1px;
-    justify-items: center;
-    min-inline-size: 150px;
-    padding: 5px 10px;
-    border-radius: 7px;
-    background: rgba(9, 14, 24, 0.9);
-    border: 1px solid rgba(56, 211, 255, 0.3);
-    color: var(--ink-200);
-    font-size: 10px;
-    line-height: 1.4;
-    white-space: nowrap;
+    gap: var(--space-1);
+    max-inline-size: 380px;
+    padding: var(--space-3) var(--space-4);
+    border-radius: var(--radius-md);
+    background: var(--obsidian-800);
+    border: 1px solid rgba(56, 211, 255, 0.32);
+    color: var(--ink-300);
+    font-size: 11.5px;
+    line-height: 1.5;
     text-align: center;
   }
 
-
-
-  .factory-district-plate[data-dark='true'] {
-    border-color: rgba(140, 135, 168, 0.4);
-    color: #b9b4cc;
+  .factory-empty-hint strong {
+    color: var(--cyan-300);
+    font-size: 13px;
   }
 
-
-
-  .factory-district-plate[data-dark='true'] em {
-    font-style: normal;
-    color: #8c87a8;
-    font-size: 9px;
+  /* ---- 街区卡片（每座街区唯一的一块 <Html>） ----
+     Wave A 实测：旧版每座街区挂 3–10 块独立面板，正交相机下 1:1 渲染、
+     彼此没有版面约束，基础设施档 24 块牌产生 40 对互相压盖、8 块压在左下快选条下。
+     现在一座街区只有一张卡片：标题 + 核心读数 + 展开时的分项，门禁 6 项在卡片内部
+     排成 2×3 网格。 */
+  .factory-district-card {
+    display: grid;
+    gap: 2px;
+    min-inline-size: 152px;
+    max-inline-size: 236px;
+    padding: var(--space-2);
+    border-radius: var(--radius-sm);
+    background: var(--obsidian-800);
+    border: 1px solid rgba(56, 211, 255, 0.32);
+    color: var(--ink-200);
+    font-size: 11px;
+    line-height: 1.4;
+    text-align: start;
+    cursor: pointer;
+    box-shadow: 0 14px 30px -20px rgba(0, 0, 0, 0.95);
+    transition: border-color var(--dur-fast), box-shadow var(--dur-fast);
   }
 
+  .factory-district-card[data-selected='true'] {
+    border-color: rgba(56, 211, 255, 0.9);
+    box-shadow: 0 0 0 1px rgba(56, 211, 255, 0.45), 0 0 22px -6px var(--cyan-glow);
+  }
 
+  .factory-district-card[data-dark='true'] {
+    border-color: rgba(157, 152, 188, 0.4);
+    color: var(--state-unknown-fg);
+  }
+
+  .factory-district-head {
+    display: flex;
+    align-items: center;
+    gap: var(--space-1);
+    padding-block-end: 2px;
+    border-block-end: 1px solid var(--hairline);
+    margin-block-end: 2px;
+  }
+
+  .factory-district-head strong {
+    color: var(--ink-50);
+    font-size: 11.5px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
 
   .factory-district-lamp {
     inline-size: 7px;
     block-size: 7px;
     border-radius: 50%;
-    margin-block-end: 2px;
+    flex: none;
   }
 
+  .factory-district-metric {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: var(--space-2);
+    min-inline-size: 0;
+  }
 
+  .factory-district-metric em {
+    font-style: normal;
+    color: var(--ink-500);
+    white-space: nowrap;
+  }
 
-  .factory-district-plate strong {
-    color: var(--ink-50);
+  .factory-district-metric b {
+    color: var(--ink-100);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .factory-district-note {
+    color: var(--ink-400);
+    font-size: 11px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* 门禁 2×3 网格：卡片内部布局，不是六个独立 <Html>。 */
+  .factory-gate-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 2px;
+    margin-block-start: 2px;
+  }
+
+  .factory-gate-cell {
+    display: grid;
+    justify-items: center;
+    padding: 1px var(--space-1);
+    border-radius: 4px;
+    border: 1px solid var(--hairline);
+    background: var(--obsidian-950);
+    color: var(--ink-400);
+    font-size: 11px;
+    line-height: 1.3;
+    white-space: nowrap;
+  }
+
+  .factory-gate-cell strong {
+    color: var(--ink-100);
     font-size: 11px;
   }
 
+  .factory-gate-cell[data-state='passed'] { border-color: rgba(47, 221, 160, 0.45); color: var(--emerald-300); }
 
-
-  /* 分诊翻牌 */
-  .factory-flip {
-    display: grid;
-    gap: 0;
-    padding: 3px 7px;
-    border-radius: 5px;
-    background: rgba(7, 11, 18, 0.9);
-    border: 1px solid var(--hairline);
-    text-align: center;
-    color: var(--ink-400);
-    font-size: 9px;
-    line-height: 1.25;
-  }
-
-
-
-  .factory-flip[data-lit='true'] {
-    border-color: rgba(56, 211, 255, 0.4);
-    color: var(--ink-100);
-  }
-
-
-
-  .factory-flip strong {
-    font-size: 14px;
-    font-variant-numeric: tabular-nums;
-    color: var(--ink-50);
-  }
-
-
-
-  .factory-flip[data-tone='review'][data-lit='true'] strong { color: var(--state-attention-fg); }
-
-
-  .factory-flip[data-tone='running'][data-lit='true'] strong { color: var(--state-running-fg); }
-
-
-  .factory-flip[data-tone='delivered'][data-lit='true'] strong { color: var(--state-ready-fg); }
-
-
-  .factory-flip[data-tone='failed'][data-lit='true'] strong { color: var(--state-danger-fg); }
-
-
-
-  /* 四轨牌 */
-  .factory-lane {
-    display: grid;
-    gap: 0;
-    padding: 3px 6px;
-    border-radius: 5px;
-    background: rgba(7, 11, 18, 0.9);
-    border: 1px solid var(--hairline);
-    text-align: center;
-    color: var(--ink-400);
-    font-size: 8.5px;
-    line-height: 1.3;
-    white-space: nowrap;
-  }
-
-
-
-  .factory-lane strong {
-    color: var(--ink-100);
-    font-size: 9px;
-  }
-
-
-
-  .factory-lane[data-selected='true'] {
-    border-color: rgba(47, 221, 160, 0.42);
-    color: var(--emerald-300);
-  }
-
-
-
-  .factory-lane[data-dark='true'] {
-    color: #8c87a8;
-  }
-
-
-
-  /* 预览舱门牌 */
-  .factory-booth {
-    display: grid;
-    gap: 0;
-    padding: 3px 7px;
-    border-radius: 5px;
-    background: rgba(7, 11, 18, 0.9);
-    border: 1px solid var(--hairline);
-    text-align: center;
-    color: var(--ink-400);
-    font-size: 9px;
-    line-height: 1.3;
-    white-space: nowrap;
-  }
-
-
-
-  .factory-booth strong {
-    color: var(--ink-100);
-    font-size: 9.5px;
-  }
-
-
-
-  .factory-booth[data-live='true'] {
-    border-color: rgba(47, 221, 160, 0.45);
-    color: var(--emerald-300);
-  }
-
-
-
-  .factory-booth[data-live='true'] span:nth-of-type(1) {
-    font-family: var(--font-mono);
-  }
-
-
-
-  .factory-booth[data-dark='true'] {
-    color: #8c87a8;
-  }
-
-
-
-  /* 门禁灯牌 */
-  .factory-gate {
-    display: grid;
-    gap: 0;
-    padding: 2px 6px;
-    border-radius: 5px;
-    background: rgba(7, 11, 18, 0.9);
-    border: 1px solid var(--hairline);
-    text-align: center;
-    color: var(--ink-400);
-    font-size: 8.5px;
-    line-height: 1.3;
-    white-space: nowrap;
-  }
-
-
-
-  .factory-gate strong {
-    color: var(--ink-100);
-    font-size: 9px;
-  }
-
-
-
-  .factory-gate[data-state='passed'] { border-color: rgba(47, 221, 160, 0.45); color: var(--emerald-300); }
-
-
-  .factory-gate[data-state='failed'] { border-color: rgba(255, 106, 118, 0.5); color: var(--state-danger-fg); }
-
+  .factory-gate-cell[data-state='failed'] { border-color: rgba(255, 106, 118, 0.5); color: var(--state-danger-fg); }
 
   /* 跳过与失败同色（设计稿 §6.2 / e2e 的计算色口径）。 */
-  .factory-gate[data-state='skipped'] { border-color: rgba(255, 106, 118, 0.5); color: #ff8f9b; }
+  .factory-gate-cell[data-state='skipped'] { border-color: rgba(255, 106, 118, 0.5); color: #ff8f9b; }
 
+  .factory-gate-cell[data-state='missing'] { border-color: rgba(255, 196, 92, 0.4); color: var(--state-attention-fg); }
 
-  .factory-gate[data-state='missing'] { border-color: rgba(255, 196, 92, 0.4); color: var(--state-attention-fg); }
-
-
-  .factory-gate[data-dark='true'] { color: #8c87a8; }
-
-
-
-  /* 发布集装箱（`.factory-dock` 已被左下快选条占用，这里用独立的 `-plate` 类）。 */
-  .factory-dock-plate {
-    display: grid;
-    gap: 0;
-    padding: 3px 8px;
-    border-radius: 5px;
-    background: rgba(7, 11, 18, 0.9);
-    border: 1px solid var(--hairline);
-    text-align: center;
-    color: var(--ink-400);
-    font-size: 9px;
-    line-height: 1.3;
-    white-space: nowrap;
-  }
-
-
-
-  .factory-dock-plate strong {
-    color: var(--ink-100);
-    font-size: 9.5px;
-  }
-
-
-
-  .factory-dock-plate[data-available='true'] {
-    border-color: rgba(47, 221, 160, 0.4);
-  }
-
-
-
-  .factory-dock-plate[data-dark='true'] {
-    color: #8c87a8;
-  }
+  .factory-gate-cell[data-dark='true'] { color: var(--state-unknown-fg); }
 
 
 
   /* ---- 小屏适配：HUD 收窄、快选条横向滚动 ---- */
   @media (max-width: 900px) {
-    .factory-screen {
-      margin-inline: -14px;
-    }
-
     .factory-pill-tl,
     .factory-pill-tr {
       max-inline-size: calc(100vw - 32px);
@@ -783,8 +730,8 @@
 
     .factory-pill-tr {
       inset-block-start: auto;
-      inset-block-end: 16px;
-      inset-inline-end: 16px;
+      inset-block-end: var(--space-4);
+      inset-inline-end: var(--space-4);
     }
 
     .factory-dock {

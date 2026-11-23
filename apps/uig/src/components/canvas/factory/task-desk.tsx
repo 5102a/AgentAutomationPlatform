@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { Html } from '@react-three/drei';
 import { useFrame } from '@react-three/fiber';
 import type { Mesh, MeshStandardMaterial } from 'three';
@@ -37,8 +37,18 @@ export interface TaskDeskProps {
   selected?: boolean;
   /** Leader 的中枢高台：底座更高、带一圈金边。 */
   podium?: boolean;
+  /**
+   * 是否允许渲染桌面气泡。
+   *
+   * 全景档传 `false`：一座 13 间房的大厅里 24 张桌各挂一块 `<Html>` 是全景
+   * 压盖的主要来源。办公区档或本房间被选中时才打开。
+   */
+  showBubble?: boolean;
   onSelect?: (agent: AgentModel) => void;
 }
+
+/** 场景内 <Html> 的统一层级上限：永远在 HUD（z 10）与抽屉（z 60）之下。 */
+const PLATE_Z: [number, number] = [4, 0];
 
 export function TaskDesk({
   agent,
@@ -48,12 +58,23 @@ export function TaskDesk({
   still = false,
   selected = false,
   podium = false,
+  showBubble = true,
   onSelect,
 }: TaskDeskProps) {
   const [hovered, setHovered] = useState(false);
   const holo = useRef<Mesh>(null);
   const artifact = useRef<Mesh>(null);
   const lamp = useRef<Mesh>(null);
+
+  /** 悬停时把画布光标切成手型；卸载或离开时恢复。`useEffect` 负责兜底重置。 */
+  useEffect(() => {
+    if (!hovered) return;
+    const previous = document.body.style.cursor;
+    document.body.style.cursor = 'pointer';
+    return () => {
+      document.body.style.cursor = previous;
+    };
+  }, [hovered]);
 
   const progress = desk.totalSteps > 0 ? desk.doneSteps / desk.totalSteps : 0;
   const hasArtifact = desk.artifactBlocks > 0 || desk.delivery !== null;
@@ -172,13 +193,12 @@ export function TaskDesk({
       ) : null}
 
       {/* 桌面上的小型 HTML 标签：只在悬停 / 选中时出现，避免 24 个气泡上限被工位吃掉。 */}
-      {highlight > 0.45 ? (
+      {showBubble && highlight > 0.45 ? (
         <Html
           position={[0, podium ? 1.24 : 1.06, 0]}
           center
-          distanceFactor={14}
           style={{ pointerEvents: 'none' }}
-          zIndexRange={[8, 0]}
+          zIndexRange={PLATE_Z}
         >
           <div className="factory-tip" data-tone={agent.bubble?.tone ?? 'neutral'}>
             <strong>{desk.title}</strong>

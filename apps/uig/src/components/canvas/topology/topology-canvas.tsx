@@ -13,6 +13,7 @@ import {
 import {
   ANIMATED_EDGE_LIMIT,
   edgeKindLabels,
+  nodeSizeOf,
   type EdgeKind,
   type FlowGraph,
   type TopologyNode,
@@ -102,15 +103,23 @@ function CanvasInner({
 
   const rfNodes = useMemo<RFNode[]>(
     () =>
-      nodes.map(node => ({
-        id: node.id,
-        type: node.type,
-        position: node.position,
-        data: node.data,
-        selected: node.id === selectedId,
-        draggable: draggableSet.has(node.type ?? ''),
-        ariaLabel: describeNode(node.data),
-      })),
+      nodes.map(node => {
+        // 显式给出宽高：drei/xyflow 的 MiniMap 只画「已测量」的节点
+        // （`nodeHasDimensions`），而自定义节点的测量依赖 ResizeObserver 的回流时机。
+        // 实测未给尺寸时 MiniMap 里一个色块都不出现，只剩遮罩和一个空框。
+        const size = nodeSizeOf(node.type ?? '');
+        return {
+          id: node.id,
+          type: node.type,
+          position: node.position,
+          data: node.data,
+          width: size.width,
+          height: size.height,
+          selected: node.id === selectedId,
+          draggable: draggableSet.has(node.type ?? ''),
+          ariaLabel: describeNode(node.data),
+        };
+      }),
     [nodes, selectedId, draggableSet],
   );
 
@@ -157,9 +166,12 @@ function CanvasInner({
       edgeTypes={edgeTypes}
       onNodeClick={handleNodeClick}
       fitView
-      fitViewOptions={{ padding: 0.18, maxZoom: 1.05 }}
+      // 5 个平台节点在 1440×900 下的可读占比是主要诉求：旧值 padding 0.18 /
+      // maxZoom 1.05 让节点只剩画布宽度的 85%、高度 21%（上下各 40% 空白）。
+      // 收紧留白、放宽缩放上限后，节点会真正铺满画布。
+      fitViewOptions={{ padding: 0.1, maxZoom: 1.45 }}
       minZoom={0.2}
-      maxZoom={1.6}
+      maxZoom={2}
       proOptions={{ hideAttribution: true }}
       nodesConnectable={false}
       edgesFocusable={false}
@@ -172,10 +184,14 @@ function CanvasInner({
       <MiniMap
         className="topo-minimap"
         nodeColor={minimapColor}
-        nodeStrokeColor="rgba(0, 0, 0, 0.45)"
+        nodeStrokeColor="rgba(5, 8, 15, 0.85)"
         nodeStrokeWidth={2}
         nodeBorderRadius={4}
-        maskColor="rgba(4, 7, 13, 0.72)"
+        // maskColor 是「视口外」的遮罩。旧值 0.72 的不透明黑把节点色块压成一片
+        // 空黑框；降到 0.5 后节点仍能读出形状与色相，视口框由 CSS 的
+        // `.react-flow__minimap-mask` 描边标出。
+        maskColor="rgba(4, 7, 13, 0.5)"
+        bgColor="var(--obsidian-900)"
         pannable
         zoomable
         position="bottom-left"

@@ -22,13 +22,16 @@
   --obsidian-700: #162136;
   --obsidian-600: #1E2C46;
 
-  /* ---- 文字 ---- */
+  /* ---- 文字 ----
+     对比度口径（ACP §2.1 / §8）：辅助文字在深卡片底 `--obsidian-800` (#0E1525)
+     上必须 >= 4.5:1。旧的 --ink-400 (#6C7C95) 在该底上只有 3.6:1，--ink-500
+     (#4E5C73) 只有 2.3:1，都不可读。这里提亮到 6.4:1 / 5.4:1，含义不变。 */
   --ink-50: #F2F7FF;
   --ink-100: #DCE7F7;
   --ink-200: #B9C8DE;
   --ink-300: #8E9FB8;
-  --ink-400: #6C7C95;
-  --ink-500: #4E5C73;
+  --ink-400: #8899B4;   /* 6.4:1 on #0E1525 */
+  --ink-500: #7B8CA8;   /* 5.4:1 on #0E1525 */
 
   /* ---- 发光描边：青蓝（主）/ 翡翠（正） ---- */
   --cyan-300: #5FE6FF;
@@ -61,6 +64,12 @@
   --state-muted-bg: rgba(142, 159, 184, 0.14);
   --state-muted-fg: #A6B5CC;
   --state-muted-line: rgba(142, 159, 184, 0.28);
+
+  /* 状态未知：唯一不发光的语义色（灰紫）。与 muted 的区别见 palette.ts 的注释——
+     「不知道」不是「次要」。 */
+  --state-unknown-fg: #9D98BC;
+  --state-unknown-bg: rgba(157, 152, 188, 0.14);
+  --state-unknown-line: rgba(157, 152, 188, 0.34);
 
   /* ---- 门禁配色：失败与跳过必须同色（e2e 逐字节比对） ---- */
   --gate-failed-border: rgba(255, 106, 118, 0.55);
@@ -96,12 +105,42 @@
   --shadow-glow-cyan: 0 0 0 1px rgba(52, 211, 245, 0.35), 0 0 26px -6px var(--cyan-glow);
   --shadow-glow-emerald: 0 0 0 1px rgba(47, 221, 160, 0.35), 0 0 26px -6px var(--emerald-glow);
 
-  /* ---- 圆角与间距 ---- */
+  /* ---- 圆角与间距 ----
+     间距走 4px 基刻度（ACP §2.3）。Wave A 先把刻度铺好，Wave B 再把散落的
+     字面 px 收敛到刻度上；这里新增不改任何既有令牌的含义。 */
   --radius-xs: 6px;
   --radius-sm: 8px;
   --radius-md: 12px;
   --radius-lg: 16px;
   --radius-xl: 22px;
+
+  --space-0: 0px;
+  --space-1: 4px;
+  --space-2: 8px;
+  --space-3: 12px;
+  --space-4: 16px;
+  --space-5: 20px;
+  --space-6: 24px;
+  --space-8: 32px;
+
+  /* ---- 布局高度与边界（壳层、HUD、抽屉共用，避免各处再写一套魔法数） ---- */
+  --topbar-h: 62px;
+  --telemetry-h: 34px;
+  --drawer-w: 410px;
+  --pad-page: 16px;
+
+  /* ---- z-index 七档（ACP §2.5 的同构子集；全站只用这几档） ---- */
+  --z-base: 1;
+  --z-overlay: 10;
+  --z-sticky: 20;
+  --z-rail: 30;
+  --z-topbar: 40;
+  --z-drawer: 60;
+  --z-dialog: 80;
+  --z-toast: 90;
+
+  /* ---- 焦点环：全站唯一一套（ACP §4.1） ---- */
+  --focus-ring: 2px solid var(--cyan-400);
 
   /* ---- 动效时长（配合 prefers-reduced-motion 归零） ---- */
   --dur-fast: 120ms;
@@ -112,6 +151,13 @@
   /* ---- 字体 ---- */
   --font-ui: "Segoe UI Variable Text", "Microsoft YaHei UI", "PingFang SC", system-ui, sans-serif;
   --font-mono: "Cascadia Code", "JetBrains Mono", "SFMono-Regular", Consolas, monospace;
+}
+
+/* 窄屏页面内边距统一降到 14px（ACP §2.3 的 --c-pad-page-narrow）。 */
+@media (max-width: 640px) {
+  :root {
+    --pad-page: 14px;
+  }
 }
 
 /* Tailwind v4：把令牌映射成工具类命名空间。`inline` 让工具类直接引用上面的
