@@ -34,6 +34,8 @@ import type {
   IntegrableResult,
   IntegrationBatchRow,
 } from '../postgres/dev-tracks.ts';
+// 全量回归的 TAP 判据：纯逻辑模块，零 `node:*` 依赖、零 I/O（见文件内注释）。
+import { readLastTapSummary, tapSummaryReject } from './tap-parser.ts';
 
 /**
  * M5（v14c）：隔离集成工作树、冲突定向再整合、上线前全量回归硬门禁与原子推进 `main`。
@@ -984,97 +986,25 @@ function requireRegressionDatabaseUrl(explicit: string | undefined): string {
   return value;
 }
 
-export interface ParsedRegressionTap {
-  /** 汇总块里的 `# tests`（候选断言总数）。 */
-  readonly tests: number;
-  readonly passed: number;
-  readonly failed: number;
-  readonly skipped: number;
-  readonly cancelled: number;
-  readonly todo: number;
-}
-
-const TAP_SUMMARY_KEYS = ['tests', 'pass', 'fail', 'skipped', 'cancelled', 'todo'] as const;
-type TapSummaryKey = typeof TAP_SUMMARY_KEYS[number];
-
-/**
- * 读取 TAP 输出里**最后一个**完整汇总块（位于 `1..N` 计划行之后）。
- *
- * 为什么必须是「最后一个完整块」而不是「第一个出现的数字」：候选测试自己在 stdout
- * 开头打印 `# pass 999` / `# fail 0` 就能把「先匹配到就用」的解析器骗成绿灯（Wave 2C
- * 审计 P0-3）。这里先定位最后一个 `1..N` 计划行，再只在它之后的文本里统计六个汇总项，
- * 六项缺任意一项即返回 null——没有完整汇总就是「无法证明通过」。
- *
- * 自洽恒等式 `passed + failed + skipped + cancelled + todo === tests` 同时校验：
- * 伪造一份「pass 数大于 tests」或「少报 failed」的块会被恒等式直接拆穿。
- */
-export function readLastTapSummary(stdout: string): ParsedRegressionTap | null {
-  if (typeof stdout !== 'string' || stdout === '') return null;
-  const lines = stdout.split(/\r?\n/);
-  let planIndex = -1;
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    if (/^1\.\.\d+\s*$/.test(lines[index]!.trim())) {
-      planIndex = index;
-      break;
-    }
-  }
-  // 汇总块必须在计划行之后：没有计划行的输出不是 TAP 的完整报告。
-  if (planIndex < 0) return null;
-  const found = new Map<TapSummaryKey, number>();
-  for (const line of lines.slice(planIndex + 1)) {
-    const match = /^#\s*(tests|pass|fail|skipped|cancelled|todo)\s+(\d+)\s*$/.exec(line.trim());
-    if (!match) continue;
-    const key = match[1] as TapSummaryKey;
-    // 同一键出现多次时以**最后一次**为准（汇总块里的键唯一；重复出现说明更靠后的
-    // 那段才是最终结论）。
-    found.set(key, Number(match[2]));
-  }
-  for (const key of TAP_SUMMARY_KEYS) {
-    if (found.get(key) === undefined) return null;
-  }
-  const summary: ParsedRegressionTap = {
-    tests: found.get('tests')!,
-    passed: found.get('pass')!,
-    failed: found.get('fail')!,
-    skipped: found.get('skipped')!,
-    cancelled: found.get('cancelled')!,
-    todo: found.get('todo')!,
-  };
-  const total = summary.passed + summary.failed + summary.skipped + summary.cancelled + summary.todo;
-  // 自洽恒等式：候选无法通过「只把 fail 写成 0」就蒙混过关。
-  if (total !== summary.tests) return null;
-  return summary;
-}
-
-/** 逐条说明一份 TAP 汇总为什么不能当作「0 fail 0 skip」的证据；全部满足时返回 null。 */
-function tapSummaryReject(summary: ParsedRegressionTap, expectedMinTests: number | undefined): string | null {
-  if (summary.tests <= 0) return 'TAP 汇总的 tests 为 0，无法证明任何用例真的跑过';
-  if (summary.failed > 0) return `TAP 汇总显示 ${summary.failed} 个失败用例`;
-  if (summary.skipped > 0) return `TAP 汇总显示 ${summary.skipped} 个跳过用例（skip 视为未验证）`;
-  if (summary.cancelled > 0) return `TAP 汇总显示 ${summary.cancelled} 个被取消的用例`;
-  // `todo` 用例同样不执行：把全部用例改成 `test.todo()` 就能凑出「0 fail 0 skip」。
-  // 判据与 skip 一致——未执行即未验证（否则这条就是 P0-3 想堵的伪造绿灯的另一种写法）。
-  if (summary.todo > 0) return `TAP 汇总显示 ${summary.todo} 个 todo 用例（未执行即未验证）`;
-  if (expectedMinTests !== undefined && summary.tests < expectedMinTests) {
-    return `TAP 汇总只有 ${summary.tests} 个用例，少于测试文件数 ${expectedMinTests}（疑似未真正执行）`;
-  }
-  return null;
-}
-
-/**
- * 解析 Node test runner 的 TAP 汇总，并强校验「0 fail 0 skip」。
- *
- * 返回 null 表示**无法证明通过**（缺计划行、缺汇总项、恒等式不自洽、存在 fail/skip/
- * cancelled、或用例数少于 `expectedMinTests`），调用方必须按失败处理，绝不降级为绿灯。
- */
-export function parseRegressionTap(
-  stdout: string,
-  options: { readonly expectedMinTests?: number } = {},
-): ParsedRegressionTap | null {
-  const summary = readLastTapSummary(stdout);
-  if (summary === null) return null;
-  return tapSummaryReject(summary, options.expectedMinTests) === null ? summary : null;
-}
+// ---------------------------------------------------------------------------
+// 全量回归的 TAP 判据（M7 / F-07）：纯逻辑已抽到 `./tap-parser.ts`。
+// ---------------------------------------------------------------------------
+//
+// 解析与校验（`readLastTapSummary` / `tapSummaryReject` / `parseRegressionTap`）原本
+// 和 2500 行的集成引擎混在本文件里，是「巨石拆解」要处理的最后一块纯逻辑。它现在是
+// 零 `node:*` 依赖、零 I/O 的独立模块，可以不起 Git / 数据库 / 子进程就逐条回归
+// （`tests/tap-parser.test.ts`），安全红线本身**一个字节都没放宽**。
+//
+// 这里保留**单向 re-export**：所有既有 `import { parseRegressionTap } from
+// './integration.ts'` 的调用方（`tests/integration-workflow.test.ts` 等）无需改动，
+// 向后兼容 100%。`tapSummaryReject` 与 `TAP_SUMMARY_KEYS` 原本就是本文件的模块私有件
+// （没有 `export`），现在由本文件 import 后直接用于 `full-regression` 门禁，对外公开面
+// 因此**一个符号都没多、也没少**。
+export {
+  parseRegressionTap,
+  readLastTapSummary,
+  type ParsedRegressionTap,
+} from './tap-parser.ts';
 
 interface CommandOutcome {
   readonly exitCode: number;

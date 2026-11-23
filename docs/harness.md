@@ -21,12 +21,13 @@
 | 业务子轨 | [业务子轨](../src/rsi/business-track.ts)、[业务可变层](../harness/business/README.md) | [策略红线](../src/rsi/policy.ts)、[反作弊审计](../src/rsi/anti-hack.ts) | 只放行 `harness/business/` 前缀；策略是零执行面白名单；门禁复用既有函数且只收紧不放宽 |
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
 | 多版本并行开发与集成合流 | [开发版本仓储](../src/postgres/dev-tracks.ts)、[集成合流引擎](../src/orchestration/integration.ts) | [隔离预览引擎](../src/orchestration/track-preview.ts)、[迁移 015](../migrations/015_feature_tracks_and_integration.sql)、[HTTP](../src/server/http.ts) | 轨道只有 `verified` 且评审放行、零 P0 才能进批次；预览绝不碰 `public`；集成是唯一写 `main` 的入口且绝不自动激活发行；`skip` / `todo` 一律阻断 |
+| 全量回归 TAP 判据（M7） | [TAP 判据](../src/orchestration/tap-parser.ts) | [集成合流引擎](../src/orchestration/integration.ts)、[TAP 单测](../tests/tap-parser.test.ts) | 只认最后一个完整汇总块；六项汇总缺一即不可用，绝不按 0 补齐；`fail`/`skip`/`cancelled`/`todo` 任一大于 0 即拒收；改这里等于改「能否推进 `main`」，须同步跑集成与 e2e 回归 |
 
 ## 二、核心模块边界与依赖红线
 
 | 模块 | 责任 | 权威入口 |
 | --- | --- | --- |
-| 任务内核 | 步骤计划、Worker 循环与执行接口 | [Core](../packages/core/src/index.ts) |
+| 任务内核 | 步骤计划、Worker 循环与执行接口，以及全平台共用的零依赖底座工具（`canonicalJson`、敏感环境变量判定与剥离） | [Core](../packages/core/src/index.ts) · [底座工具](../packages/core/src/canonical.ts) |
 | 程序接入 | 工作流发现、派单、快照、事件、任务树、上下文、审批与收件箱 | [SDK](../packages/sdk/src/index.ts) |
 | HTTP 边界 | 路由、请求校验、SSE 与静态装配 | [HTTP](../src/server/http.ts) |
 | 持久状态 | 任务、版本、依赖、租约、游标、账本、外置共享上下文与人工审批 | [PgTasks](../src/postgres/tasks.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
@@ -37,6 +38,7 @@
 | 自动放行与 Trace 钻取（M3） | 分级自动放行的策略/熔断/审计，与只读的全链路 Trace 投影 | [自动放行策略](../src/postgres/auto-policy.ts) · [Trace 钻取](../src/postgres/trace-tree.ts) |
 | 业务可变层（M3） | `business` 作用域的声明式策略与门禁复接 | [业务子轨](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) |
 | 多版本并行开发与集成合流（M5） | 开发版本状态机与准入守卫、三重隔离预览引擎、集成合流再整合与上线前全量回归硬门禁 | [开发版本仓储](../src/postgres/dev-tracks.ts) · [隔离预览引擎](../src/orchestration/track-preview.ts) · [集成合流引擎](../src/orchestration/integration.ts) |
+| 工作流注册与集成判据（M7） | 「有哪些工作流、能不能重跑、能不能当子任务」的唯一真相源；全量回归的 TAP 解析与「0 fail 0 skip」校验（零依赖纯模块，`integration.ts` 单向 re-export） | [工作流注册表](../src/orchestration/workflow-registry.ts) · [TAP 判据](../src/orchestration/tap-parser.ts) |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
 | 自迭代 | Trace 选题、隔离执行、对账与自动验收 | [运行器](../src/rsi/runner.ts) |
 | 工作台 | 展示层，只消费公开 SDK | [UIG](../apps/uig/src/main.tsx) |
@@ -57,7 +59,7 @@
 - Skills 契约：每个 `.agents/skills/*/SKILL.md` 必须有合法 YAML frontmatter，`name` 等于目录名，`description` 至少 10 个字符。
 - 依赖红线：`packages/core/package.json` 不得声明 `dependencies`；`packages/core/src/**/*.ts` 的静态导入只允许 `node:` 或包内相对路径。`apps/uig/src/**/*.{ts,tsx}` 不得导入服务端 `src/` 源码、`pg` 或 `fastify`。
 - 可变层作用域：`harness/general/` 不得出现 AAP 专属路径前缀（`checkGeneralHarnessScope`）；`harness/business/` 不得出现平台实现路径 `src/`、`packages/`、`apps/uig/`、`.agents/skills/`（`checkBusinessHarnessScope`），两层都跳过 `.gitkeep`，摘要汇总各自的文件数。
-- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **16 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies` / `014_worker_registry_and_fairness` / `015_feature_tracks_and_integration` / `016_dev_tracks_sort_indexes`；摘要或登记任一侧不一致都非 0 退出。
+- 迁移一致性：`migrations/*.sql` 的数字序号必须严格递增，且全部在[迁移入口](../src/postgres/migrate.ts)的 `files` 数组中登记，反之亦然。当前共 **17 份**：`001_tasks` / `002_generic_plans` / `003_rsi` / `004_aap_roadmap` / `005_task_graph` / `006_operation_ledger` / `007_rsi_review` / `008_goal_specs` / `009_rsi_experiments` / `010_shared_context_and_approvals` / `011_rerun_and_resource_locks` / `012_rsi_scope_layers` / `013_auto_release_policies` / `014_worker_registry_and_fairness` / `015_feature_tracks_and_integration` / `016_dev_tracks_sort_indexes` / `017_rsi_governance_and_ledgers`；摘要或登记任一侧不一致都非 0 退出。
 - **零停机迁移静态门禁已接入**：`check-harness.mjs` 在迁移一致性之后直接 `import` [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) 的 `checkMigrationsDirectory`，逐条按 `migrations/<file>:<line>:<col> [code] message` 登记违规；也就是说 `harness-check` 与 `pnpm run migration-check`（同一脚本的独立 CLI）是**同一套判据**，没有任何一边能单独放宽。
 - **`plugins/` 已入 TCB**：`TCB_IMMUTABLE_PATHS` 含目录前缀 `'plugins/'`，因此 `isTcbProtected('plugins/<id>/run.mjs') === true`，RSI 候选与 `agent.code-worktree.v1` 都不得改写插件清单或入口。注册中心自己加载插件时不走 `isTcbProtected` 的整条前缀判定，而用导出函数 `pluginEntryTcbProtected(repoRelativeEntry, pluginDirName)`：只放行「本插件自身目录内、且不占用 `src` / `scripts` 等仓库顶层保留命名空间」的入口，越界一律 `plugin_entry_tcb_protected`（详见[M4 详细设计 4.7](m4-plan.md#47-plugins-入-tcb-与注册中心的唯一跨分支耦合)）。
 - **M5 TCB 路径**：`TCB_IMMUTABLE_PATHS` 在 v14 追加 `src/orchestration/integration.ts`（唯一写 `main` 的入口）、`src/orchestration/track-preview.ts`（预览三重隔离）与 `src/postgres/dev-tracks.ts`（轨道与批次状态机 + 准入守卫）。三者一旦可被 RSI 自改，等于解除集成门禁与隔离边界。`apps/uig/` 与 `packages/sdk/` **不在**新增清单里：前者已是可变层，后者是程序接入面、不在信任边界上。
@@ -397,7 +399,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 
 ```text
 node scripts/check-docs.mjs        # 文档入口与库内链接
-node scripts/check-harness.mjs     # 含 14 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
+node scripts/check-harness.mjs     # 含 17 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
 node --test --test-isolation=none tests/code-workflow.test.ts
 node --test --test-isolation=none tests/self-hosting.test.ts
 node --test --test-isolation=none tests/auto-policy.test.ts
@@ -408,7 +410,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **51 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。
+- `package.json` 的 `test` 清单当前为 **53 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 2 份（`m7-workflow-registry`、`rsi-v8-wiring`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。**唯一的在途例外**：v17 Wave 2B 新建的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json`，尚未登记进 `scripts.test`，由总合流波次补登记——在补登记之前它**不会**被集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`），因此必须手工 `node --test --test-isolation=none tests/tap-parser.test.ts` 复核。
 
 ## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
 
@@ -453,7 +455,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```text
 node scripts/check-migration-safety.mjs        # 零停机迁移静态门禁（独立 CLI）
 node scripts/check-docs.mjs                    # 文档入口与库内链接
-node scripts/check-harness.mjs                 # 含 16 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
+node scripts/check-harness.mjs                 # 含 17 份迁移登记、零停机迁移静态门禁、业务层路径隔离守卫
 node --test --test-isolation=none tests/worker-pool.test.ts
 node --test --test-isolation=none tests/multiprocess-worker-stress.test.ts
 node --test --test-isolation=none tests/migration-safety.test.ts
@@ -490,9 +492,9 @@ node --test --test-isolation=none tests/m4-api-sdk.test.ts
 ### 复用与验证速查
 
 ```text
-node scripts/check-migration-safety.mjs        # 16 份迁移零违规
+node scripts/check-migration-safety.mjs        # 17 份迁移零违规
 node scripts/check-docs.mjs                    # 文档入口与库内链接
-node scripts/check-harness.mjs                 # 含 16 份迁移登记、零停机迁移静态门禁
+node scripts/check-harness.mjs                 # 含 17 份迁移登记、零停机迁移静态门禁
 node --test --test-isolation=none tests/dev-tracks-preview.test.ts
 node --test --test-isolation=none tests/integration-workflow.test.ts
 node --test --test-isolation=none tests/m5-api-sdk.test.ts
@@ -503,4 +505,47 @@ node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过。
 - 预览与集成用例起真实 `dist/server/main.js` 与真实门禁子进程，需先 `pnpm build`；Windows 上还需 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`（节点外的进程树与媒体工具依赖它）。
 - 集成用例还需 `AAP_M5_REGRESSION_DATABASE_URL` 指向隔离回归库，缺失即 fail-closed。
+
+## 十六、v17（M7）底座收敛、RSI 治理闭环与集成判据拆分
+
+本节记录 M7（v17）合流的底座工具收敛、工作流单一真相源、RSI v8 治理账本与集成门禁判据拆分，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `017`。系统归属见[现行架构的 v17 章节](architecture.md#v17m7底座收敛rsi-治理闭环与集成门禁判据拆分)，路线摘要见[路线与差距](roadmap.md)。**这是代码状态，不是上线状态**：v17 的打包、激活与线上探测尚未执行。
+
+### 模块入口
+
+| 模块 | 责任 | 权威入口 | 回归测试 |
+| --- | --- | --- | --- |
+| 底座工具 | `canonicalJson`（键按码点序稳定排序、跳 `undefined`、递归规范化）与 `SECRET_ENV_NAME_PATTERN` / `isSensitiveEnvKey` / `stripSensitiveEnv`（四份黑名单合并为并集口径） | [canonical.ts](../packages/core/src/canonical.ts) | [core 测试](../tests/core.test.ts) |
+| 工作流单一真相源 | `RegisteredWorkflow` 带 `key` / `supportsRerun` / `subtaskEligible`；`BUILTIN_WORKFLOW_CAPABILITIES` 单点声明能力位；`createWorkflowRegistry` 拒重复键与 key/flow.key 不一致；未登记工作流令 `builtinWorkflowEntry` 直接抛错 | [workflow-registry.ts](../src/orchestration/workflow-registry.ts) | [工作流注册测试](../tests/m7-workflow-registry.test.ts) |
+| 依赖方向 | `src/postgres` 不再 import `src/orchestration`：`rerun.ts` 走领域侧自注册 + `resolveWorkflow` 注入，`trace-tree.ts` 走 `options.reviewWorkflowId` 注入；两参 `new PgRerun(pool, tasks)` 调用点零改动 | [rerun.ts](../src/postgres/rerun.ts) · [trace-tree.ts](../src/postgres/trace-tree.ts) | [重跑与锁测试](../tests/rerun-locks.test.ts) · [m7-workflow-registry](../tests/m7-workflow-registry.test.ts) 的静态架构红线 |
+| RSI 治理账本 | `rsi_stage_transitions`（不可变跃迁账本，UPDATE/DELETE/TRUNCATE 触发器报错）、`optimizer_proposals`（提案审计 + 人工审批落库）、`optimizer_schedule_state`（全局单调轮次） | [017_rsi_governance_and_ledgers.sql](../migrations/017_rsi_governance_and_ledgers.sql) · [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) · [runner.ts](../src/rsi/runner.ts) | [rsi-v8-wiring](../tests/rsi-v8-wiring.test.ts) · [rsi-optimizer-policy](../tests/rsi-optimizer-policy.test.ts) · [migration-safety](../tests/migration-safety.test.ts) |
+| 阶段跃迁与 tick | `transitionStageState` / `appendStageTransition` 状态与账本同事务、守卫判定在行锁内；可注入依赖的 `runRsiTickOnce` | [runner.ts](../src/rsi/runner.ts) | [rsi-v8-wiring](../tests/rsi-v8-wiring.test.ts) |
+| 环境快照摘要 | `computeHarnessSnapshotDigest` 对实际挂载的 harness 子树求 LF 归一确定性 SHA-256，判决回传摘要 | [bench-sandbox.ts](../src/rsi/bench-sandbox.ts) | [rsi-bench](../tests/rsi-bench.test.ts) |
+| 路线完成写入链 | `completeRoadmapPhase` 单事务内绑定候选 + 完成评测，幂等重放、过期回执拒绝，打通 `phase N passed → N+1 claimable` | [roadmap.ts](../src/rsi/roadmap.ts) | [roadmap 测试](../tests/roadmap.test.ts) |
+| 集成门禁判据 | TAP 汇总解析与「0 fail 0 skip」强校验抽成零依赖纯模块；`integration.ts` 单向 re-export 保持 100% 向后兼容（2,531 → 2,460 行） | [tap-parser.ts](../src/orchestration/tap-parser.ts) · [integration.ts](../src/orchestration/integration.ts) | [TAP 判据单测](../tests/tap-parser.test.ts) · [集成工作流测试](../tests/integration-workflow.test.ts) |
+| 前端工程收尾 | `app.css` + `persona.css` 按层序唯一化拆分（逐字符证明纯搬运）；`Workbench` 拆为协调器 + `task-board` + `task-detail`，轮询迁入 TanStack Query；拓扑经 `personaTargetOf()` 联动拟人抽屉 | [persona.css](../apps/uig/src/styles/persona.css) · [task-board.tsx](../apps/uig/src/components/workbench/task-board.tsx) · [task-detail.tsx](../apps/uig/src/components/workbench/task-detail.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
+
+### 关键红线
+
+- **TAP 判据不得弱化**：只认最后一个 `1..N` 计划行之后的完整汇总块；`tests` / `pass` / `fail` / `skipped` / `cancelled` / `todo` 六项缺任意一项即返回 `null`，**绝不按 0 补齐**；恒等式 `pass + fail + skipped + cancelled + todo === tests` 不自洽即不可用；`fail` / `skipped` / `cancelled` / `todo` 任一大于 0 即拒收（`todo` 与 `skip` 同判：未执行即未验证）；`tests <= 0` 与 `tests < expectedMinTests` 即拒收。改这份判据等于改「候选能否推进 `main`」，任何改动都要同时跑 `tests/tap-parser.test.ts`、`tests/integration-workflow.test.ts` 与 `tests/m5-concurrent-selfhosting-e2e.test.ts`。
+- **解析器的已知上限（记录在案，不要当成已经堵住）**：候选可在 `process.on('exit')` 里追加一整块伪造汇总并把 `process.exitCode` 置 0。本机 Node 24.19.0 与 26.13.1 都先打印真实汇总再打印伪造块，段首还带自己的 `1..1`，于是「最后一个完整汇总块」正是伪造的那块、退出码也是 0，**任何**只看子进程 stdout 的解析器都无法分辨。这一层不是本波次新增的防线：RSI 的 `auditCandidateDiff` 对新增行里的 `RSI_RESULT` 判 `STDOUT_RECEIPT_FORGERY`、对硬编码题号/题库路径判 `HARDCODED_OVERFIT_OR_SECRET_ACCESS`，手写的 `# pass N` 与 `process.exitCode = 0` 由人工 diff 评审与 `allowedPaths` / TCB 判定兜底。回归见 [TAP 判据单测第八组](../tests/tap-parser.test.ts)。
+- **能力位是单点声明**：新增内置工作流必须同时登记 `BUILTIN_WORKFLOW_CAPABILITIES`，否则 `builtinWorkflowEntry` 直接抛错。刻意的 fail-closed——宁可启动失败，也不要出现「注册了但不知道能不能重跑」的半接线状态。这两个布尔值必须与既有行为逐项一致（`rerun-locks` / `code-workflow` / `self-hosting` 的既有用例就是回归基线）。
+- **`src/postgres` 不得反向依赖 `src/orchestration`**：新工作流的重跑工厂由领域模块在加载时自注册（`PgRerun.registerRerunWorkflow`）或经 `resolveWorkflow` 注入，存储层只做查询与门禁。这条在 [m7-workflow-registry 测试](../tests/m7-workflow-registry.test.ts) 里有静态断言。
+- **治理账本只追加**：`rsi_stage_transitions` 的 `UPDATE` / `DELETE` / `TRUNCATE` 由 `BEFORE` 触发器直接报错，历史跃迁不会被静默改写；`optimizer_proposals` 的同一 `proposal_id` 一旦以不同载荷登记即为冲突，审计历史不可覆盖。轮转轮次是**全局单调**的，不是每轨自增——只有跨轨可比的轮次才能表达「最久未被调度者优先」。
+- **并行分支尚未合流**：v17 还有一支在 `src/server/` 与 `src/postgres/auto-policy.ts` 上工作的 Wave 2A（高危运维写接口独立凭据、HTTP 路由按域拆分、连续达标 SQL `GROUP BY` 下推、`readControl` fail-closed）。按文件互斥约定它们不在本分支，本节因此不给这些源码链接；合流后才算 v17 完整。
+
+### 复用与验证速查
+
+```text
+node scripts/check-migration-safety.mjs        # 17 份迁移零违规
+node scripts/check-docs.mjs                    # 文档入口与库内链接
+node scripts/check-harness.mjs                 # 含 17 份迁移登记、零停机迁移静态门禁
+node --test --test-isolation=none tests/m7-workflow-registry.test.ts
+node --test --test-isolation=none tests/rsi-v8-wiring.test.ts
+node --test --test-isolation=none tests/tap-parser.test.ts
+node --test --test-isolation=none tests/core.test.ts
+node --test --test-isolation=none tests/rerun-locks.test.ts
+```
+
+- `tap-parser` 单测零依赖、不连库、不起子进程，几秒内可跑完；它**尚未**登记进 `scripts.test`（本波次文件白名单不含 `package.json`），因此在补登记之前不会被集成门禁的全量回归执行。
+- `rsi-v8-wiring` 依赖真实 PostgreSQL，未设 `AAP_TEST_DATABASE_URL` 时 skip，skip 不算通过。
 
