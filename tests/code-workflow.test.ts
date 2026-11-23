@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
@@ -21,6 +21,7 @@ import {
   assertConfinedWorktree,
   assertVerifierScriptsTrusted,
   buildSanitizedHarnessEnv,
+  cleanupWorktree,
   codeBranchName,
   codeReviewCapabilities,
   codeReviewWorkflow,
@@ -34,7 +35,9 @@ import {
   removeWithRetry,
   requireHiddenLauncher,
   resolveHarnessExecutable,
+  runGit,
   runHiddenCommand,
+  toWindowsExtendedPath,
   toolingEnvironment,
   verifyCheckCommand,
   type CodeReviewOutcome,
@@ -46,6 +49,15 @@ const gitBinary = process.platform === 'win32'
   ? 'C:/Program Files/Git/cmd/git.exe'
   : 'git';
 const SHA40 = /^[a-f0-9]{40}$/;
+
+// 真实子进程（隐藏窗口）：Windows 上用它把 cwd 压进目录，稳定复现「删除被占用」。
+function execFileSpawn(program: string, args: readonly string[], cwd: string) {
+  return spawn(program, [...args], { cwd, windowsHide: true, stdio: 'ignore' });
+}
+
+function delay(ms: number): Promise<void> {
+  return new Promise(done => setTimeout(done, ms));
+}
 
 // 真实临时 Git 仓库：固定主分支名、固定身份、禁用签名与钩子，保证测试可复现。
 async function git(root: string, args: readonly string[]) {
@@ -957,6 +969,156 @@ test('无头评审 argv 只用当前 CLI 支持的隔离标志，绝不引入无
   for (const arg of args.slice(0, -1)) {
     if (arg === '' || /^[a-z0-9{]/.test(arg)) continue;
     assert.match(arg, /^--/);
+  }
+});
+
+/* ------------------------ Windows 长路径：`-c core.longpaths=true` 与扩展前缀删除 */
+
+// 线上故障（任务 cccc12b8 / 4a04d23d）复现链：隔离工作树里包含超过 260 字符的路径，
+// 未开 core.longpaths 时 `git worktree remove` 报 `Filename too long` 而残留目录；
+// verify 阶段做清理时又因目录树过深/句柄占用报 EBUSY，两边叠加导致「prepare 与
+// execute 都成功、verify 却假失败」。这组用例锁住修复的三条判据。
+test('runGit 始终注入 core.longpaths=true，Windows 上超过 260 字符的路径也能被 worktree remove 删除', async () => {
+  const { root, baseSha } = await createRepo({ 'README.md': 'baseline\n' });
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-longpath-wt-'));
+  try {
+    // 1. 配置确实进了 git 的命令行（每一层调用都带上，不依赖用户全局配置）。
+    const config = await runGit(root, ['config', '--list']);
+    assert.match(config, /^core\.longpaths=true$/m, 'runGit 必须注入 core.longpaths=true');
+    assert.match(config, /^commit\.gpgsign=false$/m, '原有的签名开关必须保留');
+
+    // 2. 真实深路径工作树：不加 longpaths 的 git 会以 Filename too long 失败，
+    //    cleanupWorktree 必须能把它彻底删干净（目录 + 登记 + 分支）。
+    const branch = codeBranchName('feature-work', baseSha);
+    const target = join(worktreeRoot, codeWorktreeDirName('feature-work', randomUUID()));
+    await runGit(root, ['worktree', 'add', '-q', '-b', branch, target, baseSha]);
+    let deep = target;
+    for (let index = 0; index < 5; index += 1) {
+      deep = join(deep, `deep_segment_${'q'.repeat(45)}_${index}`);
+    }
+    await mkdir(deep, { recursive: true });
+    await writeFile(join(deep, 'leaf.txt'), 'x', 'utf8');
+    assert.ok(
+      join(deep, 'leaf.txt').length > 260,
+      `构造的最深路径必须越过 MAX_PATH（当前 ${join(deep, 'leaf.txt').length}）`,
+    );
+
+    await cleanupWorktree(root, worktreeRoot, target, branch, { gitBinary, timeoutMs: 120_000 });
+    assert.equal(await stat(target).then(() => true, () => false), false, '深路径工作树必须被彻底删除');
+    assert.equal(
+      (await runGit(root, ['worktree', 'list', '--porcelain'])).includes(target),
+      false,
+      '工作树登记必须清理干净',
+    );
+    assert.equal(await runGit(root, ['branch', '--list', branch]), '', '临时分支必须删除');
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(worktreeRoot, { recursive: true, force: true });
+  }
+});
+
+test('toWindowsExtendedPath：只改写绝对路径，UNC 走 \\\\?\\UNC 形式，已带前缀的原样返回', () => {
+  const win = process.platform === 'win32';
+  // 相对路径绝不改写（扩展前缀只接受完整限定路径）。
+  assert.equal(toWindowsExtendedPath('relative/path'), 'relative/path');
+  if (!win) {
+    // 非 Windows 平台一律原样返回，绝不引入平台分支泄漏。
+    assert.equal(toWindowsExtendedPath('/tmp/aap/x'), '/tmp/aap/x');
+    return;
+  }
+  assert.equal(toWindowsExtendedPath('C:/repo/wt'), '\\\\?\\C:\\repo\\wt');
+  // 盘符路径中的 . / .. 必须先规范化，扩展前缀下 Win32 不再做这一步。
+  assert.equal(toWindowsExtendedPath('C:/repo/a/../wt'), '\\\\?\\C:\\repo\\wt');
+  // UNC 根不是盘符：必须换成 \\?\UNC\server\share 形式，而不是 \\?\\\server。
+  assert.equal(toWindowsExtendedPath('\\\\server\\share\\dir'), '\\\\?\\UNC\\server\\share\\dir');
+  // 幂等：已经带扩展前缀的路径不重复叠加。
+  assert.equal(toWindowsExtendedPath('\\\\?\\C:\\repo'), '\\\\?\\C:\\repo');
+  assert.equal(toWindowsExtendedPath('\\\\?\\UNC\\server\\share'), '\\\\?\\UNC\\server\\share');
+});
+
+test('removeWithRetry：Windows 上用默认 fs.rm 时改写扩展前缀，注入 remover 时路径形态不变', async () => {
+  const scratch = await mkdtemp(join(tmpdir(), 'aap-rm-ext-'));
+  try {
+    // 1. 注入 remover：契约是「参数就是调用方给的路径」，不做任何形态改写。
+    //    这保证既有测试（EPERM/EBUSY 退避、重试次数）继续成立。
+    const seen: string[] = [];
+    await removeWithRetry(join(scratch, 'injected'), {
+      delaysMs: [1],
+      remover: async target => {
+        seen.push(target);
+        throw Object.assign(new Error('ENOENT: gone'), { code: 'ENOENT' });
+      },
+    });
+    assert.deepEqual(seen, [join(scratch, 'injected')], '注入的 remover 必须收到原始路径');
+
+    // 2. 真实调用：深层真实目录能被删掉（Windows 上走扩展前缀，POSIX 上走原路径）。
+    const deepRoot = join(scratch, 'deep');
+    let deep = deepRoot;
+    for (let index = 0; index < 4; index += 1) {
+      deep = join(deep, `level_${'w'.repeat(40)}_${index}`);
+    }
+    await mkdir(deep, { recursive: true });
+    await writeFile(join(deep, 'leaf.txt'), 'x', 'utf8');
+    assert.ok(join(deep, 'leaf.txt').length > 260, '构造的路径必须越过 MAX_PATH');
+    await removeWithRetry(deepRoot);
+    assert.equal(await stat(deepRoot).then(() => true, () => false), false, '超长路径目录必须被彻底删除');
+  } finally {
+    await rm(scratch, { recursive: true, force: true });
+  }
+});
+
+test('cleanupWorktree：worktree remove 失败但目录与登记都已清空时不报假失败；删不掉时严格 fail-closed', async () => {
+  // 1. 工作树元数据缺失（线上 git 删了一半的形态）：git 拒绝删除，但递归删除 +
+  //    prune 之后目录与登记都已不存在 —— 清理事实已达成，不得再报前置报错。
+  const { root, baseSha } = await createRepo({ 'README.md': 'baseline\n' });
+  const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-cleanup-fallback-'));
+  try {
+    const branch = codeBranchName('feature-work', baseSha);
+    const target = join(worktreeRoot, codeWorktreeDirName('feature-work', randomUUID()));
+    await runGit(root, ['worktree', 'add', '-q', '-b', branch, target, baseSha]);
+    await rm(join(target, '.git'), { force: true });
+    await assert.rejects(
+      runGit(root, ['worktree', 'remove', '--force', '--', target]),
+      /Git 命令 worktree 执行失败/,
+      '前提：元数据缺失时 git 自身拒绝删除',
+    );
+    await cleanupWorktree(root, worktreeRoot, target, branch, { gitBinary, timeoutMs: 120_000 });
+    assert.equal(await stat(target).then(() => true, () => false), false, '兜底删除后目录必须消失');
+    assert.equal(
+      (await runGit(root, ['worktree', 'list', '--porcelain'])).includes(target),
+      false,
+      '兜底 prune 后登记必须消失',
+    );
+    assert.equal(await runGit(root, ['branch', '--list', branch]), '', '临时分支必须删除');
+
+    // 2. 目录被外部进程占用（真实 EBUSY）：清理事实未达成，必须抛出包含真实原因的
+    //    错误，绝不假装清理成功。
+    const lockedBranch = codeBranchName('feature-work', baseSha);
+    const locked = join(worktreeRoot, codeWorktreeDirName('feature-work', randomUUID()));
+    await runGit(root, ['worktree', 'add', '-q', '-b', lockedBranch, locked, baseSha]);
+    await rm(join(locked, '.git'), { force: true });
+    // 用真实子进程把 cwd 压在工作树里：Windows 上该目录无法被删除，稳定复现 EBUSY。
+    const holder = execFileSpawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], locked);
+    try {
+      await delay(800);
+      await assert.rejects(
+        cleanupWorktree(root, worktreeRoot, locked, lockedBranch, { gitBinary, timeoutMs: 120_000 }),
+        error => {
+          const message = String((error as Error).message);
+          assert.match(message, /隔离工作树清理未完全成功/, '必须报出清理未完成');
+          assert.match(message, /临时目录未删除/, '必须保留真实的删除失败原因');
+          return true;
+        },
+      );
+      assert.equal(await stat(locked).then(() => true, () => false), true, '残留目录必须仍在原地');
+    } finally {
+      holder.kill();
+      holder.unref();
+      await delay(300);
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true });
+    await rm(worktreeRoot, { recursive: true, force: true });
   }
 });
 

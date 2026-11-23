@@ -583,7 +583,10 @@ export async function runGit(
   const binary = options.gitBinary ?? defaultGitBinary();
   const output = await runHiddenCommand({
     program: binary,
-    args: ['-c', 'commit.gpgsign=false', ...args],
+    // core.longpaths 让 Windows Git 按扩展长度路径检出与删除，隔离工作树根挂在
+    // .local/data 下，任务 ID 与标签叠加后很容易越过 260 字符的 MAX_PATH，缺这项
+    // 时 `git worktree remove` 会以 `Filename too long` 失败。POSIX 上该配置无副作用。
+    args: ['-c', 'commit.gpgsign=false', '-c', 'core.longpaths=true', ...args],
     cwd: repoRoot,
     env: toolingEnvironment(),
     timeoutMs: options.timeoutMs ?? DEFAULT_GIT_TIMEOUT_MS,
@@ -1359,10 +1362,15 @@ export function assertCodeBranchName(branch: string): string {
 // Windows 上子进程刚退出时，它打开的句柄（尤其是 git 的 index/pack 句柄与杀毒软件
 // 的扫描句柄）可能还短暂占用目录树，此时 rm 会以 EPERM/EBUSY/ENOTEMPTY 失败。这类
 // 失败是瞬时的，但原实现 `.catch(() => undefined)` 直接吞掉，导致「清理报告成功、
-// 目录其实还在」。这里改成有界短退避重试（3 次，150/300/600ms），仍失败就把真实
-// 错误抛出去，由调用方连同主错误一起报出。
-const REMOVE_RETRY_DELAYS_MS = [150, 300, 600] as const;
+// 目录其实还在」。这里改成有界短退避重试（4 次，200/500/1000/1800ms 共约 3.5 秒），
+// 仍失败就把真实错误抛出去，由调用方连同主错误一起报出。
+const REMOVE_RETRY_DELAYS_MS = [200, 500, 1000, 1800] as const;
 const REMOVE_RETRY_CODES = new Set(['EPERM', 'EBUSY', 'ENOTEMPTY', 'EACCES']);
+
+// Windows 扩展长度路径前缀：交给 Win32 宽字符 API 后不再受 260 字符 MAX_PATH 限制。
+const WINDOWS_EXTENDED_PATH_PREFIX = '\\\\?\\';
+const WINDOWS_UNC_PREFIX = '\\\\';
+const WINDOWS_EXTENDED_UNC_PREFIX = '\\\\?\\UNC\\';
 
 function isTransientRemoveError(error: unknown): boolean {
   for (let current: unknown = error; current !== null && current !== undefined; current = (current as { cause?: unknown }).cause) {
@@ -1373,26 +1381,57 @@ function isTransientRemoveError(error: unknown): boolean {
 }
 
 /**
+ * 把绝对路径转成 Windows 扩展长度路径（`\\?\C:\...`，UNC 转 `\\?\UNC\server\share\...`）。
+ *
+ * 只对绝对路径生效：相对路径必须先由调用方解析成绝对路径，否则原样返回。已经是
+ * 扩展前缀的路径原样返回；UNC 的三段式（`\\?\UNC\`）同样视为已转换。转换时先
+ * `resolve` 去掉 `.`/`..` 并把分隔符统一成反斜杠——扩展前缀下 Win32 不再做这些
+ * 规范化，带进去会直接失败。非 Windows 平台原样返回。
+ */
+export function toWindowsExtendedPath(path: string): string {
+  if (process.platform !== 'win32') return path;
+  if (path.startsWith(WINDOWS_EXTENDED_UNC_PREFIX) || path.startsWith(WINDOWS_EXTENDED_PATH_PREFIX)) {
+    return path;
+  }
+  if (!isAbsolute(path)) return path;
+  const normalized = resolve(path);
+  // `\\server\share` 的根不是盘符，必须改用 UNC 扩展前缀，不能写成 `\\?\\\server`。
+  if (normalized.startsWith(WINDOWS_UNC_PREFIX)) {
+    return `${WINDOWS_EXTENDED_UNC_PREFIX}${normalized.slice(WINDOWS_UNC_PREFIX.length)}`;
+  }
+  return `${WINDOWS_EXTENDED_PATH_PREFIX}${normalized}`;
+}
+
+export interface RemoveWithRetryOptions {
+  readonly delaysMs?: readonly number[];
+  readonly remover?: (target: string) => Promise<void>;
+}
+
+/**
  * 删除目录，遇到 Windows 句柄短暂占用时按固定间隔重试。
  *
  * 只对白名单内的瞬时错误码重试，其余错误立即抛出；重试用尽后抛出最后一次错误，
  * 绝不静默成功。`path` 不存在视为成功（幂等）。
  *
+ * Windows 上使用默认 `fs.rm` 时，绝对路径会先加 `\\?\` 扩展前缀，让超长路径也能
+ * 被递归删除；注入 `remover` 时不改写路径，测试注入契约（参数即调用方给的路径）
+ * 保持不变。
+ *
  * `remover` 仅供测试注入：真实调用永远是 `fs.rm`。
  */
 export async function removeWithRetry(
   path: string,
-  options: {
-    readonly delaysMs?: readonly number[];
-    readonly remover?: (target: string) => Promise<void>;
-  } = {},
+  options: RemoveWithRetryOptions = {},
 ): Promise<void> {
   const delays = options.delaysMs ?? REMOVE_RETRY_DELAYS_MS;
   const remover = options.remover
     ?? ((target: string) => rm(target, { recursive: true, force: true, maxRetries: 0 }));
+  const target = options.remover === undefined && process.platform === 'win32' && isAbsolute(path)
+    ? toWindowsExtendedPath(path)
+    : path;
   for (let attempt = 0; ; attempt += 1) {
     try {
-      await remover(path);
+      await remover(target);
       return;
     } catch (error) {
       if (errorCode(error) === 'ENOENT') return;
@@ -1402,9 +1441,28 @@ export async function removeWithRetry(
   }
 }
 
+/**
+ * 探测目标是否已不存在。Windows 上走扩展长度路径，避免超长路径下的 stat 本身失败
+ * 把「已删除」误判成「仍残留」。返回 `true` 仅当 stat 明确给出 ENOENT；其余错误
+ * 原样抛出，由调用方按残留处理——绝不用 catch-all 把权限或 IO 错误当成「已不存在」。
+ */
+async function pathAbsent(target: string): Promise<boolean> {
+  const probe = process.platform === 'win32' ? toWindowsExtendedPath(resolve(target)) : target;
+  return stat(probe).then(() => false, error => {
+    if (errorCode(error) === 'ENOENT') return true;
+    throw error;
+  });
+}
+
 // 失败时清理隔离工作树与临时分支，绝不在主仓留下半截状态。清理自身失败也要
 // 报出来，不吞掉。目录与分支名先过强校验，不符直接抛错、绝不删除。
-async function cleanupWorktree(
+//
+// `git worktree remove --force` 是首选路径；它失败时（Windows 长路径、句柄短暂
+// 占用、工作树元数据已缺失）改由「递归删除 + prune + 复查」判定清理事实是否
+// 已经达成——只有目录彻底不存在且登记已清空，才不再上报那条前置报错。
+//
+// 导出仅供测试直接驱动这条兜底判定（生产调用方是本模块的 prepare / execute / verify）。
+export async function cleanupWorktree(
   root: string,
   worktreeRoot: string,
   worktreePath: string,
@@ -1420,12 +1478,37 @@ async function cleanupWorktree(
     throw new Error('拒绝把主仓目录当作隔离工作树删除。');
   }
   const problems: string[] = [];
-  await runGit(root, ['worktree', 'remove', '--force', '--', target], options)
-    .catch(error => { problems.push(truncate(String(error))); });
+  let removeFailure: string | null = null;
+  try {
+    await runGit(root, ['worktree', 'remove', '--force', '--', target], options);
+  } catch (error) {
+    // 先记下现场但不急着定死：Windows 上长路径或句柄短暂占用会让 git 这一步失败，
+    // 而目录本身仍可被递归删除、登记也能靠 prune 收拾干净。是否算失败由后面的
+    // 复查决定（见下）。
+    removeFailure = truncate(String(error));
+  }
   // 目录删除要重试；真删不掉必须进 problems，不能假装清理成功。
-  await removeWithRetry(target)
-    .catch(error => { problems.push(`临时目录未删除：${truncate(String(error))}`); });
-  await runGit(root, ['worktree', 'prune'], options).catch(() => undefined);
+  await removeWithRetry(target).catch(error => {
+    problems.push(`临时目录未删除：${truncate(String(error))}`);
+  });
+  // 兜底 prune：git 删除成功时它清理残留元数据，失败时它清理指向已消失目录的登记。
+  const pruned = await runGit(root, ['worktree', 'prune'], options)
+    .then(() => true, () => false);
+  if (removeFailure !== null) {
+    // 清理事实是否已经达成，必须由三处共同证明：目录彻底不存在（只有 ENOENT 才算，
+    // 其余错误一律视为残留）、`worktree prune` 成功执行、且 listWorktrees 已不再
+    // 包含它。三者都成立才撤下前置的瞬时报错，否则原样上报——绝不假装清理成功。
+    const dirGone = await pathAbsent(target).catch(() => false);
+    const stillRegistered = pruned
+      ? await listWorktrees(root, options).then(
+        entries => entries.some(entry =>
+          comparablePath(resolve(entry.path)) === comparablePath(target)),
+        // 登记读不出来就无法证明已清理干净，按残留处理（fail-closed）。
+        () => true,
+      )
+      : true;
+    if (!dirGone || stillRegistered) problems.unshift(removeFailure);
+  }
   await runGit(root, ['branch', '-D', '--', branchName], options)
     .catch(error => { problems.push(truncate(String(error))); });
   await runGit(root, ['worktree', 'prune'], options).catch(() => undefined);
