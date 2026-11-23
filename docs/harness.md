@@ -410,7 +410,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **55 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 4 份（`m7-workflow-registry`、`rsi-v8-wiring`、`m7-security-and-summary`、`tap-parser`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。v17 Wave 2B 的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json` 曾在当时未登记，已由总合流波次补登记；它与 [M7 安全与汇总测试](../tests/m7-security-and-summary.test.ts) 现在都会随集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`）。
+- `package.json` 的 `test` 清单当前为 **56 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 4 份（`m7-workflow-registry`、`rsi-v8-wiring`、`m7-security-and-summary`、`tap-parser`），Wave B 再新增 1 份（`uig-design-system`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。v17 Wave 2B 的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json` 曾在当时未登记，已由总合流波次补登记；它与 [M7 安全与汇总测试](../tests/m7-security-and-summary.test.ts) 现在都会随集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`）。
 
 ## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
 
@@ -508,7 +508,7 @@ node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
 
 ## 十六、v17（M7）底座收敛、RSI 治理闭环与集成判据拆分
 
-本节记录 M7（v17）合流的底座工具收敛、工作流单一真相源、RSI v8 治理账本、集成门禁判据拆分与高危运维面隔离，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `017`。系统归属见[现行架构的 v17 章节](architecture.md#v17m7底座收敛rsi-治理闭环与集成门禁判据拆分)，路线摘要见[路线与差距](roadmap.md)。**这是代码状态，不是上线状态**：v17 的打包、激活与线上探测尚未执行。
+本节记录 M7（v17）合流的底座工具收敛、工作流单一真相源、RSI v8 治理账本、集成门禁判据拆分与高危运维面隔离，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `017`。系统归属见[现行架构的 v17 章节](architecture.md#v17m7底座收敛rsi-治理闭环与集成门禁判据拆分)，路线摘要见[路线与差距](roadmap.md)。**上线状态**：v17 已于 `aa4beba` 双通道不可变上线（主发行 280 文件、UIG 包 `7e40ddca…9bdc7`、迁移 `017` 落地后 `schema_migrations` 共 17 条），线上探测与回滚预检见[发布验收证据](history/releases.md)。
 
 ### 模块入口
 

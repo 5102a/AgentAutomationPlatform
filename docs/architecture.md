@@ -198,7 +198,7 @@ M6 是一次**纯前端重设计**，不新增迁移、不改任务契约、不�
 
 M7（v17）主题是「把 M4–M6 攒下的重复实现、散落的真相源和混在巨石模块里的判据收成一份」，同时把 RSI v8 治理面从「内存里的纯函数」推到「可追溯的持久账本」。结构变更只追加迁移 `017`；新模块同样遵守 `packages/core` 零第三方依赖与 `apps/uig` 仅消费 `@aap/sdk` 的红线。
 
-**本文档记录的是代码状态，不是上线状态**：以下四项都已合流到 `main`，但 v17 的打包、校验、激活与线上探测尚未执行，上线回执以[发布验收证据](history/releases.md)为准。
+**上线状态（v17 `aa4beba`）**：以下四项已随双通道不可变发行上线——主发行 280 文件、UIG 独立包 `7e40ddca…9bdc7`、迁移 `017` 落地后 `schema_migrations` 共 17 条，线上 12 项只读探测与浏览器抽查全部通过；逐项实测见[发布验收证据](history/releases.md)。
 
 - **底座工具收敛（`@aap/core`）**：[canonical.ts](../packages/core/src/canonical.ts) 提供三组零依赖工具。`canonicalJson` 键按码点序稳定排序、跳过 `undefined`、递归规范化——语义与各调用方原有的手写实现逐字节一致，因此历史摘要与既有激活指针不受影响；它替换了 [local/workflow.ts](../src/local/workflow.ts)、[llm-workflow.ts](../src/local/llm-workflow.ts)、[lead.ts](../src/orchestration/lead.ts)、[router.ts](../src/orchestration/router.ts)、[code-workflow.ts](../src/orchestration/code-workflow.ts) 与 [plugins/registry.ts](../src/plugins/registry.ts) 里的私有 canonical/stableJson 副本。`SECRET_ENV_NAME_PATTERN` / `isSensitiveEnvKey` / `stripSensitiveEnv` 把此前分布在编码子进程、RSI 代理、插件沙箱与工具命令里的**四份**敏感环境变量黑名单合并为**并集**口径：合并只会多剥、不会少剥，因此任何一侧都不会因合并而放宽。
 - **工作流单一真相源**：[workflow-registry.ts](../src/orchestration/workflow-registry.ts) 终结了「同一份工作流接线写了三遍」的半接线状态——`src/server/http.ts` 的注册数组、`src/postgres/rerun.ts` 的 `workflowFor(key)` 开关与 [lead.ts](../src/orchestration/lead.ts) 的子任务白名单此前各自维护，新增一个工作流要改三处，漏改表现为「能派单但不能重跑」这类哑失败。现在 `RegisteredWorkflow` 带上 `key` / `supportsRerun` / `subtaskEligible`，能力位由 `BUILTIN_WORKFLOW_CAPABILITIES` 单点声明且 `builtinWorkflowEntry` 对未登记的工作流**直接抛错**（宁可启动失败，也不要「注册了但不知道能不能重跑」）；`createWorkflowRegistry` 拒绝重复键与 key/flow.key 不一致。分层上它**不 import** `src/local/*` 或其它编排模块，因此不与 `lead.ts` 形成模块环。
