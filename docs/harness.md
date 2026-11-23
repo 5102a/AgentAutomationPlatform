@@ -22,7 +22,7 @@
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
 | 多版本并行开发与集成合流 | [开发版本仓储](../src/postgres/dev-tracks.ts)、[集成合流引擎](../src/orchestration/integration.ts) | [隔离预览引擎](../src/orchestration/track-preview.ts)、[迁移 015](../migrations/015_feature_tracks_and_integration.sql)、[HTTP](../src/server/http.ts) | 轨道只有 `verified` 且评审放行、零 P0 才能进批次；预览绝不碰 `public`；集成是唯一写 `main` 的入口且绝不自动激活发行；`skip` / `todo` 一律阻断 |
 | 全量回归 TAP 判据（M7） | [TAP 判据](../src/orchestration/tap-parser.ts) | [集成合流引擎](../src/orchestration/integration.ts)、[TAP 单测](../tests/tap-parser.test.ts) | 只认最后一个完整汇总块；六项汇总缺一即不可用，绝不按 0 补齐；`fail`/`skip`/`cancelled`/`todo` 任一大于 0 即拒收；改这里等于改「能否推进 `main`」，须同步跑集成与 e2e 回归 |
-| 多选与两两裁决（Best-of-N） | [锦标赛引擎](../src/orchestration/tournament.ts) | [锦标赛单测](../tests/tournament.test.ts)、[底座工具](../packages/core/src/canonical.ts) | 生成 / 门禁 / 裁判共享一个 FIFO 信号量，峰值如实记录；局部失败只淘汰该候选，存活不足 `selectTopK` 一律 `insufficient_candidates`；交换位置只有双向一致才计胜，未确认的场次记 tie 并标 `positionBiasConflict`；收缩赛决赛是真全循环，名次按「是否进过胜者池 → 阶段 → 组内名次」比较并公开 `eligible` / `stage` / `groupRank`，避免「小组多打一场」抬高名次；排序与 `traceDigest` 与并发度、完成顺序无关 |
+| 多选与两两裁决（Best-of-N） | [锦标赛引擎](../src/orchestration/tournament.ts) | [锦标赛单测](../tests/tournament.test.ts)、[底座工具](../packages/core/src/canonical.ts) | 生成 / 门禁 / 裁判共享一个 FIFO 信号量，峰值如实记录；局部失败只淘汰该候选，存活不足 `selectTopK` 一律 `insufficient_candidates`；交换位置只有双向一致才计胜，未确认的场次记 tie 并标 `positionBiasConflict`；收缩赛决赛是真全循环，名次按「是否进过胜者池 → 阶段（`final`/`group`/`cut`/`none`）→ 组内名次」比较并公开 `eligible` / `stage` / `groupRank`（`cut` = 被确定性分截断、一场未打），避免「小组多打一场」抬高名次；排序与 `traceDigest` 与并发度、完成顺序无关 |
 
 ## 二、核心模块边界与依赖红线
 

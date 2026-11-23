@@ -29,7 +29,7 @@ import { canonicalJson } from '@aap/core';
  *    典型正例：永远判 A 的坏裁判（两次都选第一个参数）全部记 tie + 偏置，绝不产生胜者；
  *    诚实裁判正向判 A、反向判 B（两次都指向同一候选）则正常计胜且不标偏置。
  * 4. **排序与摘要严格确定性**：名次比较的顺序是「是否进过胜者池（`eligible` 在前）
- *    → 阶段（决赛选手 → 小组赛淘汰者 → 未比赛）→ 小组赛内的组内名次 → wins 降序 →
+ *    → 阶段（`final` → `group` → `cut` → `none`）→ 小组赛内的组内名次 → wins 降序 →
  *    ties 降序 → `deterministicScore ?? 0` 降序 → `slotIndex` 升序」，是全序，不受并发
  *    完成顺序影响。`rankings` 公开 `eligible` / `stage` / `groupRank` / `wins` / `ties` /
  *    `losses` / `matches`，据这些字段即可完整重建 `rank`。比赛按计划顺序收集结果，
@@ -188,8 +188,14 @@ export interface NormalizedTournamentOptions<T> {
   readonly signal?: AbortSignal;
 }
 
-/** 候选处在哪个阶段：决赛选手、小组赛淘汰者，或根本没打比赛（存活数恰好等于 selectTopK）。 */
-export type TournamentStage = 'final' | 'group' | 'none';
+/**
+ * 候选走到哪一步。四档互不重叠，且每一档都能从公开字段自证：
+ * - `final`：进了决赛（或全员全循环时直接参赛），`wins/ties/losses` 是其决赛战绩；
+ * - `group`：打了小组循环但未晋级，`groupRank` 必为 2 起的名次；
+ * - `cut`：按确定性分截 8 强时被截在门外，**一场未打**（`matches === 0`）；
+ * - `none`：整局没跑任何对决（存活数恰等于 `selectTopK`，或未提供 `judgePair`）。
+ */
+export type TournamentStage = 'final' | 'group' | 'cut' | 'none';
 
 /** 某个存活候选的最终排名。 */
 export interface TournamentRanking {
@@ -198,19 +204,20 @@ export interface TournamentRanking {
   readonly perspective: string;
   readonly rank: number;
   /**
-   * 名次所在的阶段。排序先比阶段（`final` 一律在前），因此「在小组赛赢过一场」不会
-   * 压过打进决赛却一场未胜的候选；`none` 表示存活数恰好等于 `selectTopK`、没打任何对决。
+   * 名次所在的阶段（见 `TournamentStage`）。排序先比阶段，`final` 一律在最前，
+   * 因此「在小组赛赢过一场」不会压过打进决赛却一场未胜的候选。
    */
   readonly stage: TournamentStage;
   /**
-   * 小组赛内的名次（1 起）；只有 `stage === 'group'` 时有值。跨组比较先看它，而不是
-   * 绝对胜场数——4 人组的第 3 名打了 3 场、3 人组的第 3 名只打 2 场，比场次会凭空抬高前者。
+   * 小组赛内的名次（1 起）；仅 `stage === 'group'` 时有值，其余恒为 `null`。跨组比较
+   * 先看它而不是绝对胜场数——4 人组的第 3 名打了 3 场、3 人组的第 3 名只打 2 场，
+   * 比场次会凭空抬高前者。
    */
   readonly groupRank: number | null;
   /**
-   * 决定名次的那本账：决赛选手只计决赛战绩（场次严格相等），小组赛淘汰者只计小组战绩，
-   * `none` 恒为零。同一阶段内按 wins 降序 → ties 降序 → 分降序 → slotIndex 升序即可
-   * 完整重建 `rank`。
+   * 决定名次的那本账：`final` 只计决赛战绩（场次严格相等），`group` 只计小组战绩，
+   * `cut` 与 `none` 恒为零。同一阶段内按 wins 降序 → ties 降序 → 分降序 → slotIndex
+   * 升序即可完整重建 `rank`。
    */
   readonly wins: number;
   readonly ties: number;
@@ -1052,7 +1059,9 @@ export async function runTournament<T>(
       tallyMatches(records, rankTallies);
       matches.push(...records);
       for (const survivor of survivors) {
-        stageOf.set(survivor.candidate.id, eligible.includes(survivor) ? 'final' : 'group');
+        // 被截在 8 强门外的候选一场未打：标 `cut` 而不是 `group`，避免下游按
+        // `stage === 'group'` 展示「小组赛淘汰 + 战绩」时读到 0-0-0 的错误标签。
+        stageOf.set(survivor.candidate.id, eligible.includes(survivor) ? 'final' : 'cut');
       }
     } else {
       // 全员无分：分 4 组小组循环，每组前 2 进决赛，避免 O(N²)。
@@ -1098,8 +1107,10 @@ export async function runTournament<T>(
     checkAbort(config.signal);
   }
 
-  /** 阶段序：决赛选手在前，其次是小组赛淘汰者，最后是没打比赛的。 */
-  const STAGE_ORDER: Readonly<Record<TournamentStage, number>> = { final: 0, group: 1, none: 2 };
+  /** 阶段序：决赛选手在前，其次是小组赛淘汰者，再次是截断淘汰者，最后是未比赛的。 */
+  const STAGE_ORDER: Readonly<Record<TournamentStage, number>> = {
+    final: 0, group: 1, cut: 2, none: 3,
+  };
 
   const eligibleIdSet = new Set(eligible.map(survivor => survivor.candidate.id));
   /** 排序键：先 eligible（决赛选手在前），再 stage，再组内名次，最后常规比较器。 */

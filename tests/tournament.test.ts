@@ -671,15 +671,18 @@ test('存活 12 个且无确定性分时走 4 组小组赛 + 8 强决赛全循�
   assert.equal(result.winners[1]!.id, 'cand-10');
 });
 
-test('分组规模不等（存活 10）不会让 3 人组的晋级者在决赛压过更强的对手', async () => {
-  // 10 个存活 → 分组 (3,3,2,2)。3 人组的晋级者比 2 人组多赢一场未晋级的弱对手；
-  // 若按总胜场排序，cand-7（3 人组）会盖过质量更高、且头对头战胜它的 cand-8。
+test('分组规模不等（存活 10，切分 3/2/3/2）不会让 3 人组的晋级者压过更强的对手', async () => {
+  // 10 个存活按排名切成 (3,2,3,2) 四组 → 小组赛 C(3,2)+C(2,2)+C(3,2)+C(2,2)=3+1+3+1=8 场。
+  // 3 人组的晋级者比 2 人组多赢一场未晋级的弱对手；若按总胜场排序，cand-7（3 人组）
+  // 会盖过质量更高、且头对头战胜它的 cand-8。
   const result = await runTournament({
     candidates: 10,
     selectTopK: 2,
     generate: payloadGenerator(slotIndex => ({ quality: slotIndex })),
     judgePair: qualityJudge(),
   });
+  const finalPairs = (FULL_BRACKET_SIZE * (FULL_BRACKET_SIZE - 1)) / 2;
+  assert.equal(result.stats.totalMatches, 8 + finalPairs, '小组 8 场 + 决赛 28 场。');
   assert.deepEqual(result.winners.map(w => w.id), ['cand-9', 'cand-8']);
   // cand-8 在决赛里直接战胜 cand-7，名次必须在 cand-7 之前。
   const rankOf = (id: string) => result.rankings.find(r => r.id === id)!.rank;
@@ -691,7 +694,7 @@ test('分组规模不等（存活 10）不会让 3 人组的晋级者在决赛�
 });
 
 test('全员全平且无确定性分时走分组路径，胜者不被「3 人组多一个平局」抬高', async () => {
-  // 10 个存活、全员无分 → 分组 (3,3,2,2)。3 人组每人比 2 人组多打一场（多一个 tie）；
+  // 10 个存活、全员无分 → 按排名切成 (3,2,3,2)。3 人组每人比 2 人组多打一场（多一个 tie）；
   // 若按绝对 tie 数排序，3 人组里 slotIndex 靠后的候选会盖过 2 人组里靠前的候选。
   // 正确口径：全平后按 slotIndex 升序，名次与分组规模无关。
   const result = await runTournament({
@@ -700,10 +703,11 @@ test('全员全平且无确定性分时走分组路径，胜者不被「3 人组
     generate: payloadGenerator(() => ({ quality: 0 })),
     judgePair: () => ({ winner: 'tie', rationale: '旗鼓相当。' }),
   });
-  // 该场景确实走了分组路径（12 + 28 = 40 场），不是按分截断的 28 场。
-  assert.ok(result.stats.totalMatches > (FULL_BRACKET_SIZE * (FULL_BRACKET_SIZE - 1)) / 2);
-  // 分组 (3,3,2,2) 按 slotIndex 连续切分，每组前 2 进决赛 → [0,1] [3,4] [6,7] [8,9]，
-  // cand-2 在自己的 3 人组里排第三被淘汰。全平后决赛名次按 slotIndex，故前三为 0/1/3。
+  // 该场景确实走了分组路径（小组 8 场 + 决赛 28 场 = 36），不是按分截断的 28 场。
+  const finalPairs = (FULL_BRACKET_SIZE * (FULL_BRACKET_SIZE - 1)) / 2;
+  assert.equal(result.stats.totalMatches, 8 + finalPairs, '必须是分组路径的 36 场。');
+  // 切分为 [0,1,2] [3,4] [5,6,7] [8,9]，每组前 2 进决赛 → [0,1] [3,4] [5,6] [8,9]；
+  // cand-2 在自己组里排第三淘汰，cand-7 同理。全平后决赛名次按 slotIndex，前三为 0/1/3。
   assert.deepEqual(result.winners.map(w => w.id), ['cand-0', 'cand-1', 'cand-3']);
   // 决赛选手：stage='final'，公开账各 7 平（场次严格相等）。
   const finalists = result.rankings.filter(r => r.stage === 'final');
@@ -715,9 +719,10 @@ test('全员全平且无确定性分时走分组路径，胜者不被「3 人组
   const eliminated = result.rankings.filter(r => r.stage === 'group');
   assert.equal(eliminated.length, 10 - GROUP_COUNT * GROUP_ADVANCE);
   assert.ok(eliminated.every(r => r.groupRank !== null && r.groupRank >= 2));
+  // 淘汰者都真打过小组赛，matches 至少 1 场（2 人组第 2 名打 1 场，3 人组第 3 名打 2 场）。
+  assert.ok(eliminated.every(r => r.matches >= 1));
   assert.ok(Math.max(...finalists.map(r => r.rank)) < Math.min(...eliminated.map(r => r.rank)));
-  // 淘汰者的名次严格按组内名次：3 人组的第 2 名排在 2 人组的第 2 名之前，但
-  // 4 人组/3 人组第 3 名绝不会因为多打一场而压过任何组第 2 名。
+  // 淘汰者的名次严格按组内名次：第 2 名一律排在所有第 3 名之前，与分组规模无关。
   const byRank = [...eliminated].sort((a, b) => a.rank - b.rank);
   for (let index = 1; index < byRank.length; index += 1) {
     assert.ok(
@@ -732,6 +737,43 @@ test('全员全平且无确定性分时走分组路径，胜者不被「3 人组
       : a.ties !== b.ties ? b.ties - a.ties : a.slotIndex - b.slotIndex));
     assert.deepEqual(sorted.map(r => r.id), tier.map(r => r.id), '同一阶段内按公开账重排应与 rank 一致。');
   }
+});
+
+test('按分截断的淘汰者标 stage=cut 且一场未打，不与小组赛淘汰者混淆', async () => {
+  // 12 个存活、全员有分 → 按分截 8 强。被截的 4 个一场未打，必须标 cut 而不是 group，
+  // 否则下游按 stage==='group' 展示「小组赛淘汰 + 战绩」会读到 0-0-0 的错误标签。
+  const result = await runTournament({
+    candidates: 12,
+    selectTopK: 2,
+    generate: slot => ({
+      id: `cand-${slot.slotIndex}`,
+      payload: { quality: slot.slotIndex },
+      deterministicScore: 100 - slot.slotIndex,
+    }),
+    judgePair: qualityJudge(),
+  });
+  const cut = result.rankings.filter(r => r.stage === 'cut');
+  assert.equal(cut.length, 12 - FULL_BRACKET_SIZE);
+  assert.ok(cut.every(r => r.groupRank === null));
+  assert.ok(cut.every(r => r.matches === 0 && r.wins === 0 && r.ties === 0 && r.losses === 0));
+  assert.ok(cut.every(r => r.eligible === false));
+  // 决赛选手都被标 final，且 stage 序把它们排在 cut 之前。
+  assert.ok(Math.max(...result.rankings.filter(r => r.stage === 'final').map(r => r.rank))
+    < Math.min(...cut.map(r => r.rank)));
+  // 公开字段仍能完整重建 rank。
+  const STAGE: Readonly<Record<string, number>> = { final: 0, group: 1, cut: 2, none: 3 };
+  const resorted = [...result.rankings].sort((a, b) => {
+    if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+    if (a.stage !== b.stage) return STAGE[a.stage]! - STAGE[b.stage]!;
+    if (a.stage === 'group' && a.groupRank !== b.groupRank) return (a.groupRank ?? 0) - (b.groupRank ?? 0);
+    if (a.wins !== b.wins) return b.wins - a.wins;
+    if (a.ties !== b.ties) return b.ties - a.ties;
+    if ((a.deterministicScore ?? 0) !== (b.deterministicScore ?? 0)) {
+      return (b.deterministicScore ?? 0) - (a.deterministicScore ?? 0);
+    }
+    return a.slotIndex - b.slotIndex;
+  });
+  assert.deepEqual(resorted.map(r => r.id), result.rankings.map(r => r.id));
 });
 
 test('稀疏确定性分（只有个别候选有分）不得按 0 计把强候选挤出决赛', async () => {
