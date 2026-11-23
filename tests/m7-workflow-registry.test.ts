@@ -11,6 +11,7 @@ import { CODE_REVIEW_WORKFLOW_ID, codeReviewWorkflow } from '../src/orchestratio
 import { LEAD_ORCHESTRATE_WORKFLOW_ID, leadOrchestrateWorkflow } from '../src/orchestration/lead.ts';
 import {
   BUILTIN_WORKFLOW_CAPABILITIES,
+  assertSubtaskWorkflowKeys,
   builtinWorkflowEntry,
   createPgRerunWithRegistry,
   createWorkflowRegistry,
@@ -146,6 +147,60 @@ test('不可重跑的工作流不能登记重跑工厂（存储层护栏不被�
     /不支持自动重跑/,
   );
   assert.throws(() => PgRerun.registerRerunWorkflow('', () => jsonlWorkflow()), /key 不能为空/);
+});
+
+test('两份能力位清单由同一筛选路径产出：排序一致，且各自只含本能力位为真的键', () => {
+  const declared = Object.entries(BUILTIN_WORKFLOW_CAPABILITIES);
+  const rerun = declaredRerunWorkflowKeys();
+  const subtask = declaredSubtaskWorkflowKeys();
+  // 排序口径统一（此前两份清单各写一遍 sort，任一处漏写都不会被测试发现）。
+  assert.deepEqual(rerun, [...rerun].sort());
+  assert.deepEqual(subtask, [...subtask].sort());
+  for (const key of rerun) assert.equal(BUILTIN_WORKFLOW_CAPABILITIES[key as keyof typeof BUILTIN_WORKFLOW_CAPABILITIES].supportsRerun, true, key);
+  for (const key of subtask) assert.equal(BUILTIN_WORKFLOW_CAPABILITIES[key as keyof typeof BUILTIN_WORKFLOW_CAPABILITIES].subtaskEligible, true, key);
+  // 布尔与集合的等价关系：既不漏键，也不多键。
+  assert.deepEqual(
+    rerun,
+    declared.filter(([, capabilities]) => capabilities.supportsRerun).map(([key]) => key).sort(),
+  );
+  assert.deepEqual(
+    subtask,
+    declared.filter(([, capabilities]) => capabilities.subtaskEligible).map(([key]) => key).sort(),
+  );
+});
+
+test('assertSubtaskWorkflowKeys 三个分支（缺、多、两者都有）的错误文案都没有空片段', () => {
+  const declared = declaredSubtaskWorkflowKeys();
+  // 完全一致：不抛错，且顺序无关。
+  assert.doesNotThrow(() => assertSubtaskWorkflowKeys([...declared].reverse()));
+
+  // 只有「缺少」一侧时，文案里不得出现「多出」或孤立的分隔符。
+  const missingOnly = declared.slice(1);
+  assert.throws(
+    () => assertSubtaskWorkflowKeys(missingOnly),
+    error => error instanceof Error
+      && error.message.includes(`缺少 ${declared[0]}`)
+      && !error.message.includes('多出')
+      && !error.message.includes('；'),
+  );
+
+  // 只有「多出」一侧时，同样不得出现「缺少」或孤立的分隔符。
+  assert.throws(
+    () => assertSubtaskWorkflowKeys([...declared, 'plugin.extra.v1']),
+    error => error instanceof Error
+      && error.message.includes('多出 plugin.extra.v1')
+      && !error.message.includes('缺少')
+      && !error.message.includes('；'),
+  );
+
+  // 两侧都有：两段以「；」连接，且各自内容完整。
+  assert.throws(
+    () => assertSubtaskWorkflowKeys([...declared.slice(1), 'plugin.extra.v1']),
+    error => error instanceof Error
+      && error.message.includes(`缺少 ${declared[0]}`)
+      && error.message.includes('多出 plugin.extra.v1')
+      && error.message.includes(`${declared[0]}；多出`),
+  );
 });
 
 // ---------------------------------------------------------------------------

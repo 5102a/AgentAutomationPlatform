@@ -55,6 +55,15 @@ export const MAX_CRITIC_PANELS_CEILING = 6;
 /** `multi_critic_panel` 策略未继承到专用档位旋钮时的默认评审席位数。 */
 export const DEFAULT_CRITIC_PANELS = 3;
 
+/**
+ * custom 模式未显式给出 `basePreset` 时使用的基线档。
+ *
+ * 只有这一个声明点：`parseConcurrencyConfig` 的规范化输出与 `presetIdOf` 的合并
+ * 路径都必须引用它，否则两处各写一个 `'medium'`，改基线时会静默只改一半
+ * （解析出的 `basePreset` 与实际参与合并的档位不一致）。
+ */
+const DEFAULT_CUSTOM_BASE_PRESET: ConcurrencyPresetId = 'medium';
+
 export interface ConcurrencyPoint {
   readonly id: string;
   readonly project: 'aap' | 'acp';
@@ -406,6 +415,30 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return proto === Object.prototype || proto === null;
 }
 
+/**
+ * 所有对象入口共用的普通对象闸门：判定只在 `isPlainRecord` 里写一次，错误口径也
+ * 只在这里拼一次。五处入口（顶层配置、`custom`、`pointOverrides` 容器、单个点位
+ * 覆写、运行覆写）此前各写一句文案，新增入口时很容易复制出「只说不行、不说为什么
+ * 不行」的半截错误；统一后每个入口都必须给出 `label` 定位。
+ */
+function requirePlainRecord(value: unknown, label: string): asserts value is Record<string, unknown> {
+  if (!isPlainRecord(value)) {
+    fail(`${label}必须是普通对象（不允许 Map / Set / Date / 类实例等非纯对象容器）。`);
+  }
+}
+
+/**
+ * Schema 校验 + 诊断的统一出口。
+ *
+ * 判定完全交给 `Check`（规则不在这里重写），失败时只把「首个可定位错误」拼进调用方
+ * 给的中文前缀里；`describeSchemaFailure` 取不到条目时返回空串，错误依然抛出。
+ * `parseConcurrencyConfig` 与 `resolvePointPolicy` 的两次校验因此不会出现
+ * 「一处带位置、一处只报笼统失败」的口径漂移。
+ */
+function assertSchema(schema: TSchema, value: unknown, message: string): void {
+  if (!Check(schema, value)) fail(`${message}${describeSchemaFailure(schema, value)}。`);
+}
+
 function digestOf(value: unknown): string {
   return createHash('sha256').update(canonicalJson(value), 'utf8').digest('hex');
 }
@@ -540,7 +573,7 @@ function mergeGlobals(config: Pick<ConcurrencyConfig, 'mode' | 'basePreset' | 'c
 /** custom 模式取其基线档，其余模式 mode 本身即档位。 */
 function presetIdOf(config: Pick<ConcurrencyConfig, 'mode' | 'basePreset'>): ConcurrencyPresetId {
   if (config.mode !== 'custom') return config.mode;
-  return config.basePreset ?? 'medium';
+  return config.basePreset ?? DEFAULT_CUSTOM_BASE_PRESET;
 }
 
 /**
@@ -647,28 +680,19 @@ function assertPolicyInvariants(point: ConcurrencyPoint, draft: PolicyDraft): vo
  * 不一致一律抛出中文错误。输出是规范化配置，可再次喂回本函数（幂等）。
  */
 export function parseConcurrencyConfig(input: unknown): ConcurrencyConfig {
-  if (!isPlainRecord(input)) {
-    fail('并发配置必须是普通对象（不允许 Map / Set / Date / 类实例等非纯对象容器）。');
-  }
-  if (!Check(concurrencyConfigSchema, input)) {
-    fail(
-      '并发配置不符合 Schema 约束：存在未知字段、类型错误或数值越界（NaN、小数与超上限值均不允许）'
-      + `${describeSchemaFailure(concurrencyConfigSchema, input)}。`,
-    );
-  }
+  requirePlainRecord(input, '并发配置');
+  assertSchema(
+    concurrencyConfigSchema,
+    input,
+    '并发配置不符合 Schema 约束：存在未知字段、类型错误或数值越界（NaN、小数与超上限值均不允许）',
+  );
   const raw = input as ConcurrencyConfigInput;
 
-  if (raw.custom !== undefined && !isPlainRecord(raw.custom)) {
-    fail('custom 必须是普通对象（不允许 Map / Set / Date / 类实例等非纯对象容器）。');
-  }
+  if (raw.custom !== undefined) requirePlainRecord(raw.custom, 'custom ');
   if (raw.pointOverrides !== undefined) {
-    if (!isPlainRecord(raw.pointOverrides)) {
-      fail('pointOverrides 必须是普通对象（不允许 Map / Set / Date / 类实例等非纯对象容器）。');
-    }
+    requirePlainRecord(raw.pointOverrides, 'pointOverrides ');
     for (const [pointId, override] of Object.entries(raw.pointOverrides)) {
-      if (!isPlainRecord(override)) {
-        fail(`点位 ${pointId} 的覆写必须是普通对象，不允许非纯对象容器。`);
-      }
+      requirePlainRecord(override, `点位 ${pointId} 的覆写`);
     }
   }
 
@@ -699,7 +723,7 @@ export function parseConcurrencyConfig(input: unknown): ConcurrencyConfig {
   const config: ConcurrencyConfig = {
     mode: raw.mode,
     ...(raw.mode === 'custom'
-      ? { basePreset: raw.basePreset ?? 'medium' }
+      ? { basePreset: raw.basePreset ?? DEFAULT_CUSTOM_BASE_PRESET }
       : {}),
     ...(raw.custom !== undefined ? { custom: Object.freeze({ ...raw.custom }) } : {}),
     pointOverrides: Object.freeze(pointOverrides),
@@ -753,15 +777,12 @@ export function resolvePointPolicy(
   const globals = mergeGlobals(parsed);
 
   if (runOverride !== undefined) {
-    if (!isPlainRecord(runOverride)) {
-      fail(`点位 ${pointId} 的运行覆写必须是普通对象（不允许 Map / Set / Date / 类实例等非纯对象容器）。`);
-    }
-    if (!Check(pointOverrideSchema, runOverride)) {
-      fail(
-        `点位 ${pointId} 的运行覆写不符合 Schema 约束（未知字段、类型错误或数值越界）`
-        + `${describeSchemaFailure(pointOverrideSchema, runOverride)}。`,
-      );
-    }
+    requirePlainRecord(runOverride, `点位 ${pointId} 的运行覆写`);
+    assertSchema(
+      pointOverrideSchema,
+      runOverride,
+      `点位 ${pointId} 的运行覆写不符合 Schema 约束（未知字段、类型错误或数值越界）`,
+    );
   }
 
   const draft = basePolicy(globals, point);

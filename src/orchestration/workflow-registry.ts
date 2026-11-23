@@ -90,6 +90,22 @@ function capabilitiesOf(key: string): WorkflowCapabilities | null {
 }
 
 /**
+ * 按能力位筛出工作流键（排序后）。
+ *
+ * 「可重跑」与「可作子任务」两份清单此前各写一遍 `Object.entries(...).filter(...)`
+ * ——同一份能力表被遍历两次、排序两次，新增能力位时还要记得两处都补。这里只留
+ * 一条筛选路径：调用方给谓词，键集合与排序口径统一由本函数决定。
+ */
+function declaredKeysWhere(
+  predicate: (capabilities: WorkflowCapabilities) => boolean,
+): readonly string[] {
+  return Object.entries(BUILTIN_WORKFLOW_CAPABILITIES)
+    .filter(([, capabilities]) => predicate(capabilities))
+    .map(([key]) => key)
+    .sort();
+}
+
+/**
  * 按内置能力表补全一份工作流条目。
  *
  * 能力位来自 `BUILTIN_WORKFLOW_CAPABILITIES`，调用方只给出与领域相关的字段，
@@ -181,10 +197,7 @@ export function registeredRerunWorkflowKeys(): readonly string[] {
 
 /** 能力表里声明为可作编排子任务的工作流键（排序后）。 */
 export function declaredSubtaskWorkflowKeys(): readonly string[] {
-  return Object.entries(BUILTIN_WORKFLOW_CAPABILITIES)
-    .filter(([, capabilities]) => capabilities.subtaskEligible)
-    .map(([key]) => key)
-    .sort();
+  return declaredKeysWhere(capabilities => capabilities.subtaskEligible);
 }
 
 /**
@@ -193,6 +206,10 @@ export function declaredSubtaskWorkflowKeys(): readonly string[] {
  * 部署期就抛错而不是等测试：白名单与能力位不一致时，被漏掉的工作流会在入参校验
  * 阶段「合法输入被判非法」，而多出来的那个会让编排层派发一个它不认识的子工作流。
  * 两种都是静默错行为，因此这里 fail-closed。
+ *
+ * `missing` / `extra` 两侧的文案都经过 `join('、')`：任何一侧为空时该片段整体消失，
+ * 分隔符只在两侧都有内容时出现——因此三个分支（缺、多、两者都有）共用一条消息模板，
+ * 不会拼出「：；多出」这类空片段。
  */
 export function assertSubtaskWorkflowKeys(keys: readonly string[]): void {
   const actual = [...keys].sort();
@@ -200,18 +217,17 @@ export function assertSubtaskWorkflowKeys(keys: readonly string[]): void {
   const missing = declared.filter(key => !actual.includes(key));
   const extra = actual.filter(key => !declared.includes(key));
   if (missing.length === 0 && extra.length === 0) return;
+  const parts = [
+    missing.length > 0 ? `缺少 ${missing.join('、')}` : '',
+    extra.length > 0 ? `多出 ${extra.join('、')}` : '',
+  ].filter(part => part !== '');
   throw new Error(
     `编排子任务白名单与 BUILTIN_WORKFLOW_CAPABILITIES 的 subtaskEligible 不一致：`
-    + `${missing.length ? `缺少 ${missing.join('、')}` : ''}`
-    + `${missing.length && extra.length ? '；' : ''}`
-    + `${extra.length ? `多出 ${extra.join('、')}` : ''}。`,
+    + `${parts.join('；')}。`,
   );
 }
 
 /** 能力表里声明为可自动重跑的工作流键（排序后）。 */
 export function declaredRerunWorkflowKeys(): readonly string[] {
-  return Object.entries(BUILTIN_WORKFLOW_CAPABILITIES)
-    .filter(([, capabilities]) => capabilities.supportsRerun)
-    .map(([key]) => key)
-    .sort();
+  return declaredKeysWhere(capabilities => capabilities.supportsRerun);
 }

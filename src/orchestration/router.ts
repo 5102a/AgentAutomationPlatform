@@ -195,6 +195,56 @@ function profileSupports(profile: RoutingProfile, capability: string): boolean {
   return profile.capabilities.includes(capability);
 }
 
+/**
+ * 只考虑「声明能力齐备」的档位，并按档位记下每一条否决信号。
+ *
+ * 这是能力侧的**唯一**判定点：凡是需要知道「某子任务的能力在哪些档可用」的地方都
+ * 只问它，因此不会出现两处各写一份 `capabilities.includes` 而在空串、大小写或部分
+ * 匹配上产生分歧。
+ */
+function capableProfiles(
+  subtask: Pick<RoutingSubtask, 'capabilities'>,
+  rejected: RoutingRejection[],
+): RoutingProfileId[] {
+  return PROFILE_ORDER.filter(id => {
+    const profile = ROUTING_PROFILES[id];
+    const missing = subtask.capabilities.filter(item => !profileSupports(profile, item));
+    if (missing.length > 0) {
+      rejected.push({ profile: id, reason: `capability_missing:${missing.join(',')}` });
+      return false;
+    }
+    return true;
+  });
+}
+
+/**
+ * 组装单个子任务的路由结果。
+ *
+ * `deep-intent` 与 `budget-fit` 两条分支的返回体此前逐字段抄了两遍：档位、模型档级、
+ * 估算成本/步数与深度必须来自**同一个** profile，抄写时漏改一处就会出现「档位写 deep、
+ * 档级却还是 standard」这类自相矛盾的决策。收敛到本函数后，两条分支只能给出档位与规则。
+ */
+function routedWith(
+  subtask: RoutingSubtask,
+  profileId: RoutingProfileId,
+  rule: string,
+  requiredDepth: number,
+  rejected: RoutingRejection[],
+): RoutedSubtask {
+  const profile = ROUTING_PROFILES[profileId];
+  const { steps, costMinor } = estimate(profile, subtask);
+  return {
+    key: subtask.key,
+    profile: profileId,
+    modelTier: profile.modelTier,
+    rule,
+    estimatedCostMinor: costMinor,
+    estimatedSteps: steps,
+    requiredDepth,
+    rejected,
+  };
+}
+
 function effectiveRequiredDepth(subtask: RoutingSubtask): number {
   if (subtask.requiredDepth !== undefined) return subtask.requiredDepth;
   return subtask.capabilities.includes('agent.lead-orchestrate.v1') ? 2 : 1;
@@ -263,15 +313,7 @@ function routeOne(subtask: RoutingSubtask, budget: RoutingBudget): RoutedSubtask
   }
 
   const rejected: RoutingRejection[] = [];
-  const capable = PROFILE_ORDER.filter(id => {
-    const profile = ROUTING_PROFILES[id];
-    const missing = subtask.capabilities.filter(item => !profileSupports(profile, item));
-    if (missing.length > 0) {
-      rejected.push({ profile: id, reason: `capability_missing:${missing.join(',')}` });
-      return false;
-    }
-    return true;
-  });
+  const capable = capableProfiles(subtask, rejected);
 
   if (capable.length === 0) {
     fail(`子任务 ${subtask.key} 声明的能力不在任何受支持档位中：${subtask.capabilities.join(',')}。`);
@@ -304,34 +346,11 @@ function routeOne(subtask: RoutingSubtask, budget: RoutingBudget): RoutedSubtask
   });
 
   if (subtask.deepIntent === true && feasible.includes('deep')) {
-    const profile = ROUTING_PROFILES.deep;
-    const { steps, costMinor } = estimate(profile, subtask);
-    return {
-      key: subtask.key,
-      profile: 'deep',
-      modelTier: profile.modelTier,
-      rule: 'deep-intent',
-      estimatedCostMinor: costMinor,
-      estimatedSteps: steps,
-      requiredDepth,
-      rejected,
-    };
+    return routedWith(subtask, 'deep', 'deep-intent', requiredDepth, rejected);
   }
 
   if (feasible.length > 0) {
-    const chosen = feasible[0];
-    const profile = ROUTING_PROFILES[chosen];
-    const { steps, costMinor } = estimate(profile, subtask);
-    return {
-      key: subtask.key,
-      profile: chosen,
-      modelTier: profile.modelTier,
-      rule: 'budget-fit',
-      estimatedCostMinor: costMinor,
-      estimatedSteps: steps,
-      requiredDepth,
-      rejected,
-    };
+    return routedWith(subtask, feasible[0], 'budget-fit', requiredDepth, rejected);
   }
 
   const details = rejected.map(item => `${item.profile}(${item.reason})`).join('; ');

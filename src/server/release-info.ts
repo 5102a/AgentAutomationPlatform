@@ -21,6 +21,24 @@ const DIGEST = /^[a-f0-9]{64}$/;
 const SHA40 = /^[a-f0-9]{40}$/;
 
 /**
+ * 可选文本字段的统一归一口径：`null` / `undefined` 都表示「未给出」并归一成 `null`；
+ * 一旦给出就必须是字符串，且（提供了 `pattern` 时）匹配该正则。
+ *
+ * 三个可选字段（`previousBundleSha256` / `sourceSha` / `activatedAt`）此前各写一遍
+ * 这段判定，三份条件写得略有出入（其中一处漏掉 `typeof` 判断就会把数字读成字符串）；
+ * 收敛到单一切点后，任何新增字段都不可能只校验一半。失败用判别联合表达，避免调用方
+ * 从 `null` 值里猜「未给出」还是「非法」。
+ */
+type NullableText = { readonly ok: true; readonly value: string | null } | { readonly ok: false };
+
+function nullableText(value: unknown, pattern?: RegExp): NullableText {
+  if (value === null || value === undefined) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false };
+  if (pattern !== undefined && !pattern.test(value)) return { ok: false };
+  return { ok: true, value };
+}
+
+/**
  * 指针文件的默认位置。
  *
  * 优先级：
@@ -89,18 +107,14 @@ export function asUigReleaseInfo(pointer: unknown): UigReleaseInfo | null {
   if (record.version !== 1) return null;
   const bundleSha256 = record.bundleSha256;
   if (typeof bundleSha256 !== 'string' || !DIGEST.test(bundleSha256)) return null;
-  const previous = record.previousBundleSha256;
-  if (previous !== null && previous !== undefined &&
-      (typeof previous !== 'string' || !DIGEST.test(previous))) return null;
-  const sourceSha = record.sourceSha;
-  if (sourceSha !== null && sourceSha !== undefined &&
-      (typeof sourceSha !== 'string' || !SHA40.test(sourceSha))) return null;
-  const activatedAt = record.activatedAt;
-  if (activatedAt !== null && activatedAt !== undefined && typeof activatedAt !== 'string') return null;
+  const previous = nullableText(record.previousBundleSha256, DIGEST);
+  const sourceSha = nullableText(record.sourceSha, SHA40);
+  const activatedAt = nullableText(record.activatedAt);
+  if (!previous.ok || !sourceSha.ok || !activatedAt.ok) return null;
   return {
     bundleSha256,
-    previousBundleSha256: typeof previous === 'string' ? previous : null,
-    sourceSha: typeof sourceSha === 'string' ? sourceSha : null,
-    activatedAt: typeof activatedAt === 'string' ? activatedAt : null,
+    previousBundleSha256: previous.value,
+    sourceSha: sourceSha.value,
+    activatedAt: activatedAt.value,
   };
 }

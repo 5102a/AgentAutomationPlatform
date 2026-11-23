@@ -723,3 +723,62 @@ test('Schema 常量对外可读且与常量清单一致', () => {
   assert.equal(concurrencyConfigSchema.type, 'object');
   assert.equal(acceptsConcurrencyConfig({ mode: 'low', pointOverrides: { 'acp.song-lyrics': { enabled: false } } }), true);
 });
+
+test('普通对象闸门统一口径：五个入口都带自己的定位标签，且都说明「非纯对象容器」', () => {
+  // 顶层入口。
+  assert.throws(() => parseConcurrencyConfig(new Map()), /^Error: 并发配置必须是普通对象.*非纯对象容器/);
+  // custom 入口。
+  assert.throws(
+    () => parseConcurrencyConfig({ mode: 'custom', custom: new Map([['defaultCandidates', 4]]) }),
+    /^Error: custom 必须是普通对象.*非纯对象容器/,
+  );
+  // pointOverrides 容器入口。
+  assert.throws(
+    () => parseConcurrencyConfig({ mode: 'low', pointOverrides: new Map([['acp.song-lyrics', { candidates: 2 }]]) }),
+    /^Error: pointOverrides 必须是普通对象.*非纯对象容器/,
+  );
+  // 单个点位覆写入口：错误里必须带点位 id，否则多覆写时无法定位。
+  assert.throws(
+    () => parseConcurrencyConfig({
+      mode: 'low',
+      pointOverrides: { 'acp.song-lyrics': new Map([['candidates', 2]]) },
+    }),
+    /^Error: 点位 acp\.song-lyrics 的覆写必须是普通对象.*非纯对象容器/,
+  );
+  // 运行覆写入口同样带点位 id。
+  assert.throws(
+    () => resolve({ mode: 'low' }, 'aap.code-review', new Set(['x'])),
+    /^Error: 点位 aap\.code-review 的运行覆写必须是普通对象.*非纯对象容器/,
+  );
+});
+
+test('Schema 校验失败在 parse 与 resolve 两条路径上都给出可定位位置', () => {
+  // 两条路径共用同一个诊断出口：都不会退化成「只说失败、不给位置」。
+  assert.throws(
+    () => parseConcurrencyConfig({ mode: 'low', pointOverrides: { 'acp.song-lyrics': { bogus: 1 } } }),
+    /位置 .*acp\.song-lyrics.*存在未登记的字段 bogus/,
+  );
+  assert.throws(
+    () => resolve({ mode: 'low' }, 'acp.song-lyrics', { bogus: 1 }),
+    /运行覆写不符合 Schema 约束.*位置 .*存在未登记的字段 bogus/,
+  );
+});
+
+test('custom 未给 basePreset 时，规范化输出记录的基线与实际参与合并的档位一致', () => {
+  // 基线默认值只声明一次：解析结果里的 basePreset 必须等于合并时真正取用的档，
+  // 否则「看板显示 medium、实际按 low 跑」这类漂移无法从返回值察觉。
+  const config = parseConcurrencyConfig({ mode: 'custom', custom: { defaultCandidates: 8 } });
+  assert.equal(config.basePreset, 'medium');
+  assert.equal(
+    resolve(config, 'acp.song-lyrics').candidates,
+    8,
+    '未覆写的字段沿用 basePreset 档的取值',
+  );
+  assert.equal(
+    resolve(config, 'aap.code-review').criticCount,
+    3,
+    'medium 基线的评审视角数必须真实生效',
+  );
+  // 显式基线优先于默认值。
+  assert.equal(parseConcurrencyConfig({ mode: 'custom', basePreset: 'low' }).basePreset, 'low');
+});

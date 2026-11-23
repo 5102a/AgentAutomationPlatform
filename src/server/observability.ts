@@ -170,10 +170,14 @@ export async function readObservability(
     }
     failures.sort((a, b) => a.at.localeCompare(b.at));
 
-    const total = Object.values(byStatus(counts)).reduce((sum, value) => sum + value, 0);
+    // 状态清零只在 `byStatus` 里发生一次；这里复用同一份结果，避免同一批计数
+    // 被归一化两遍（total 与 byStatus 若走两次独立计算，将来任一处加过滤就可能
+    // 出现「总数与分项之和不相等」的静默漂移）。
+    const statusCounts = byStatus(counts);
+    const total = Object.values(statusCounts).reduce((sum, value) => sum + value, 0);
     return {
       generatedAt: new Date().toISOString(),
-      tasks: { total, byStatus: byStatus(counts) },
+      tasks: { total, byStatus: statusCounts },
       roadmap: snapshot.phases.map(phase => ({
         phaseNo: phase.phaseNo,
         status: phase.status,
