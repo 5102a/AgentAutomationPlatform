@@ -25,7 +25,8 @@ import { isTcbProtected } from '../src/rsi/policy.ts';
  * 2. `summarizeTracks` / `summarizeIntegrations` 的 `GROUP BY` 下推（真实 PG，
  *    含超过列表上限与空表、按 status / baseSha 过滤）；
  * 3. 高危运维写接口的独立凭据通道（含 `timingSafeEqual` 语义与「本机同源浏览器不受影响」）；
- * 4. `src/server/routes/` 的 TCB 登记与「拆出去的路由文件逃不出 TCB」。
+ * 4. `src/server/routes/` 与 `src/orchestration/tap-parser.ts` 的 TCB 登记与
+ *    「拆出去的路由文件 / 拆出去的判据模块逃不出 TCB」。
  */
 
 const url = process.env.AAP_TEST_DATABASE_URL;
@@ -470,6 +471,20 @@ test('TCB 红线覆盖 src/server/routes/ 整个目录前缀', () => {
   // fail-closed 不等于「什么都拦」：相邻但不同的目录仍可正常受理。
   assert.equal(isTcbProtected('src/server/observability.ts'), false);
   assert.equal(isTcbProtected('src/server/routes-extra/x.ts'), false);
+});
+
+test('TCB 红线覆盖 Wave 2B 拆出的 tap-parser.ts（合并准入判据）', () => {
+  // 拆出 `integration.ts` 的 TAP 判据纯模块同样在信任边界上：放宽解析规则
+  // （漏认 `not ok`、忽略 skip/TODO、少算计数）就能让全量回归假绿通过合流准入。
+  // 与 `integration.ts` 同等钉死，大小写变体与 `./` 前缀也一并命中。
+  for (const file of ['src/orchestration/tap-parser.ts']) {
+    assert.equal(isTcbProtected(file), true, `${file} 必须受 TCB 保护`);
+    assert.equal(isTcbProtected(file.toUpperCase()), true, `${file} 的大小写变体同样命中`);
+    assert.equal(isTcbProtected(`./${file}`), true, `${file} 的 ./ 前缀同样命中`);
+  }
+  // 相邻但不同的源码仍可正常受理。
+  assert.equal(isTcbProtected('src/orchestration/tap-parser-extra.ts'), false);
+  assert.equal(isTcbProtected('src/orchestration/tap-parse.ts'), false);
 });
 
 // ---------------------------------------------------------------------------

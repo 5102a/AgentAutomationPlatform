@@ -410,7 +410,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **53 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 2 份（`m7-workflow-registry`、`rsi-v8-wiring`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。**唯一的在途例外**：v17 Wave 2B 新建的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json`，尚未登记进 `scripts.test`，由总合流波次补登记——在补登记之前它**不会**被集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`），因此必须手工 `node --test --test-isolation=none tests/tap-parser.test.ts` 复核。
+- `package.json` 的 `test` 清单当前为 **55 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 4 份（`m7-workflow-registry`、`rsi-v8-wiring`、`m7-security-and-summary`、`tap-parser`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。v17 Wave 2B 的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json` 曾在当时未登记，已由总合流波次补登记；它与 [M7 安全与汇总测试](../tests/m7-security-and-summary.test.ts) 现在都会随集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`）。
 
 ## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
 
@@ -508,7 +508,7 @@ node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
 
 ## 十六、v17（M7）底座收敛、RSI 治理闭环与集成判据拆分
 
-本节记录 M7（v17）合流的底座工具收敛、工作流单一真相源、RSI v8 治理账本与集成门禁判据拆分，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `017`。系统归属见[现行架构的 v17 章节](architecture.md#v17m7底座收敛rsi-治理闭环与集成门禁判据拆分)，路线摘要见[路线与差距](roadmap.md)。**这是代码状态，不是上线状态**：v17 的打包、激活与线上探测尚未执行。
+本节记录 M7（v17）合流的底座工具收敛、工作流单一真相源、RSI v8 治理账本、集成门禁判据拆分与高危运维面隔离，全部遵循 `packages/core` 零第三方依赖、`apps/uig` 仅消费 `@aap/sdk` 与数据库只追加迁移红线，结构变更只追加迁移 `017`。系统归属见[现行架构的 v17 章节](architecture.md#v17m7底座收敛rsi-治理闭环与集成门禁判据拆分)，路线摘要见[路线与差距](roadmap.md)。**这是代码状态，不是上线状态**：v17 的打包、激活与线上探测尚未执行。
 
 ### 模块入口
 
@@ -522,6 +522,8 @@ node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
 | 环境快照摘要 | `computeHarnessSnapshotDigest` 对实际挂载的 harness 子树求 LF 归一确定性 SHA-256，判决回传摘要 | [bench-sandbox.ts](../src/rsi/bench-sandbox.ts) | [rsi-bench](../tests/rsi-bench.test.ts) |
 | 路线完成写入链 | `completeRoadmapPhase` 单事务内绑定候选 + 完成评测，幂等重放、过期回执拒绝，打通 `phase N passed → N+1 claimable` | [roadmap.ts](../src/rsi/roadmap.ts) | [roadmap 测试](../tests/roadmap.test.ts) |
 | 集成门禁判据 | TAP 汇总解析与「0 fail 0 skip」强校验抽成零依赖纯模块；`integration.ts` 单向 re-export 保持 100% 向后兼容（2,531 → 2,461 行） | [tap-parser.ts](../src/orchestration/tap-parser.ts) · [integration.ts](../src/orchestration/integration.ts) | [TAP 判据单测](../tests/tap-parser.test.ts) · [集成工作流测试](../tests/integration-workflow.test.ts) |
+| HTTP 路由分域与高危凭据 | `http.ts` 只留装配、来源护栏、错误处理器、静态首页与任务 SSE（2,511 → 462 行），其余 43 条既有路由按域搬进 `routes/` 的六个注册模块；高危运维写路由在 SDK 路径上必须有 `x-aap-ops-token`（`AAP_OPS_TOKEN` 未配置时保持既有语义） | [http.ts](../src/server/http.ts) · [auth.ts](../src/server/routes/auth.ts) · [shared.ts](../src/server/routes/shared.ts) | [m7-security-and-summary](../tests/m7-security-and-summary.test.ts) · [auto-policy](../tests/auto-policy.test.ts) |
+| 连续达标统计下推 | `summarizeTracks` / `summarizeIntegrations` 由 PostgreSQL `GROUP BY status` 给出，列表路由不再把 1000 行拉回内存，汇总总量不再被截断；`readControl` 控制行缺失时 fail-closed 返回「已熔断」 | [dev-tracks.ts](../src/postgres/dev-tracks.ts) · [auto-policy.ts](../src/postgres/auto-policy.ts) | [m7-security-and-summary](../tests/m7-security-and-summary.test.ts) · [dev-tracks-preview](../tests/dev-tracks-preview.test.ts) |
 | 前端工程收尾 | `app.css` + `persona.css` 按层序唯一化拆分（逐字符证明纯搬运）；`Workbench` 拆为协调器 + `task-board` + `task-detail`，轮询迁入 TanStack Query；拓扑经 `personaTargetOf()` 联动拟人抽屉 | [persona.css](../apps/uig/src/styles/persona.css) · [task-board.tsx](../apps/uig/src/components/workbench/task-board.tsx) · [task-detail.tsx](../apps/uig/src/components/workbench/task-detail.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
 
 ### 关键红线
@@ -531,7 +533,7 @@ node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
 - **能力位是单点声明**：新增内置工作流必须同时登记 `BUILTIN_WORKFLOW_CAPABILITIES`，否则 `builtinWorkflowEntry` 直接抛错。刻意的 fail-closed——宁可启动失败，也不要出现「注册了但不知道能不能重跑」的半接线状态。这两个布尔值必须与既有行为逐项一致（`rerun-locks` / `code-workflow` / `self-hosting` 的既有用例就是回归基线）。
 - **`src/postgres` 不得反向依赖 `src/orchestration`**：新工作流的重跑工厂由领域模块在加载时自注册（`PgRerun.registerRerunWorkflow`）或经 `resolveWorkflow` 注入，存储层只做查询与门禁。这条在 [m7-workflow-registry 测试](../tests/m7-workflow-registry.test.ts) 里有静态断言。
 - **治理账本只追加**：`rsi_stage_transitions` 的 `UPDATE` / `DELETE` / `TRUNCATE` 由 `BEFORE` 触发器直接报错，历史跃迁不会被静默改写；`optimizer_proposals` 的同一 `proposal_id` 一旦以不同载荷登记即为冲突，审计历史不可覆盖。轮转轮次是**全局单调**的，不是每轨自增——只有跨轨可比的轮次才能表达「最久未被调度者优先」。
-- **并行分支尚未合流**：v17 还有一支在 `src/server/` 与 `src/postgres/auto-policy.ts` 上工作的 Wave 2A（高危运维写接口独立凭据、HTTP 路由按域拆分、连续达标 SQL `GROUP BY` 下推、`readControl` fail-closed）。按文件互斥约定它们不在本分支，本节因此不给这些源码链接；合流后才算 v17 完整。
+- **Wave 2A 已合流（不再是「并行分支」）**：`src/server/` 与 `src/postgres/auto-policy.ts` 上的运维加固工单已与本节同批进入 `main`——高危运维写接口独立凭据（`AAP_OPS_TOKEN` / `x-aap-ops-token`）、HTTP 路由按域拆分、连续达标统计的 SQL `GROUP BY` 下推、`readControl` fail-closed 四项全部落地。`src/server/routes/` 整个**目录前缀**与 `src/orchestration/tap-parser.ts` 已登记进 `TCB_IMMUTABLE_PATHS`：前者保证「把代码从 `http.ts` 挪进 `routes/`」不会掉出信任边界，后者保证候选无法自改「全量回归到底跑绿了几份」的判据。两者都是 fail-closed 的目录/精确路径登记，改这里等于改合并准入与运维写入口，须同步跑 `tests/m7-security-and-summary.test.ts`。
 
 ### 复用与验证速查
 
@@ -542,10 +544,11 @@ node scripts/check-harness.mjs                 # 含 17 份迁移登记、零停
 node --test --test-isolation=none tests/m7-workflow-registry.test.ts
 node --test --test-isolation=none tests/rsi-v8-wiring.test.ts
 node --test --test-isolation=none tests/tap-parser.test.ts
+node --test --test-isolation=none tests/m7-security-and-summary.test.ts
 node --test --test-isolation=none tests/core.test.ts
 node --test --test-isolation=none tests/rerun-locks.test.ts
 ```
 
-- `tap-parser` 单测零依赖、不连库、不起子进程，几秒内可跑完；它**尚未**登记进 `scripts.test`（本波次文件白名单不含 `package.json`），因此在补登记之前不会被集成门禁的全量回归执行。
+- `tap-parser` 与 `m7-security-and-summary` 都已登记进 `scripts.test`，随 `pnpm test` 与集成门禁的全量回归一同执行；`tap-parser` 单测零依赖、不连库、不起子进程，几秒内可跑完。
 - `rsi-v8-wiring` 依赖真实 PostgreSQL，未设 `AAP_TEST_DATABASE_URL` 时 skip，skip 不算通过。
 

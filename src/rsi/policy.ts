@@ -210,6 +210,11 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   // 一个能改它的候选就能绕过「隔离合流 + 再整合强制再评审 + 六项全量回归 + CAS 推进」
   // 的全部门禁，直接把任意代码推进生产分支。因此它必须比其它源码更早被钉死。
   'src/orchestration/integration.ts',
+  // M7 Wave 2B：`integration.ts` 拆出的回归 TAP 判据纯模块。合流门禁靠它判定
+  // 「回归测试到底跑过、跑绿了几份」，把它移出 TCB 就等于让候选自己起草判据——
+  // 只要放宽解析规则（漏认 `not ok`、忽略 skip/TODO、少算计数），全量回归就能
+  // 假绿通过合流准入。属于合并准入信任边界，与 `integration.ts` 同等钉死。
+  'src/orchestration/tap-parser.ts',
   // M5 Wave 3A-Fix（P1-11）：M5 控制面的另外两块同样在信任边界上，缺一块整条链就断：
   //  - `track-preview.ts` 负责把开发版本起在自己的端口 / schema / 产物目录上。改它就能
   //    让预览写进 public 或生产端口，把「互不干扰的并行试跑」变成线上事故；
