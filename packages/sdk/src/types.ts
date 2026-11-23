@@ -1130,3 +1130,141 @@ export interface OptimizerScheduleRoundView {
   totalScheduled: number;
   updatedAt: string | null;
 }
+
+// ---------------------------------------------------------------------------
+// 并发档位配置中心：三档预设（`low` / `medium` / `high`）+ `custom` 自定义与
+// 13 个 AAP/ACP 点位的四层合并配置。
+//
+// 字段与服务端 `src/orchestration/concurrency-profile.ts` 的纯函数契约同值集合；
+// SDK 只声明投影，不引用服务端源码，也不做任何本地兜底：
+// - 配置是否合法由服务端严格解析（未知字段、未知点位、越界与跨字段关系不一致
+//   一律 400），SDK 不补齐、不夹取；
+// - 未装配配置中心时服务端返回 503，调用方拿到的 503 就是「本机没装这条能力」。
+// ---------------------------------------------------------------------------
+
+/** 三档预设标识（`custom` 不是第四档，而是「以某一档为基线再逐项自定义」）。 */
+export type ConcurrencyPresetIdView = 'low' | 'medium' | 'high';
+export type ConcurrencyModeView = 'low' | 'medium' | 'high' | 'custom';
+
+/** 点位的对抗/择优策略；与 `TOURNAMENT_STRATEGIES` 同值集合。 */
+export type TournamentStrategyView =
+  | 'best_of_n_deterministic'
+  | 'rubric_then_tournament'
+  | 'multi_critic_panel';
+
+/** 快照来源：`builtin` 为服务端内置预设，`configured` 为已保存的配置。 */
+export type ConcurrencyProfileSourceView = 'builtin' | 'configured';
+
+/** 一个档位预设的完整数值面。字段语义见服务端 `ConcurrencyPreset`。 */
+export interface ConcurrencyPresetView {
+  id: ConcurrencyPresetIdView;
+  /** 整机可用并发槽位总数。 */
+  maxTotalConcurrency: number;
+  /** 单个任务最多同时推进的并行数。 */
+  maxTaskConcurrency: number;
+  /** 预留交互式派单的槽位，必须严格小于整机上限。 */
+  reservedInteractiveSlots: number;
+  /** 默认候选数（按点位上限夹取后使用）。 */
+  defaultCandidates: number;
+  /** 档位期望的默认选取数；与点位 `defaultTopK` 取较大者作为基线。 */
+  defaultTopK: number;
+  /** 是否启用两两对调式对抗。 */
+  pairwiseSwap: boolean;
+  /** 编码点位（`aap.code-worktree`）的默认候选数。 */
+  codeCandidates: number;
+  /** 交叉评审点位（`aap.code-review`）的默认评审席位数。 */
+  codeReviewPerspectives: number;
+  /** RSI 非 PG 选题搜索的默认并发。 */
+  rsiNonPgConcurrency: number;
+}
+
+/** 一个已登记的并发点位（`project` 决定 UIG 的 AAP / ACP 分栏）。 */
+export interface ConcurrencyPointView {
+  id: string;
+  project: 'aap' | 'acp';
+  title: string;
+  /** 该点位默认使用的对抗/择优策略。 */
+  defaultStrategy: TournamentStrategyView;
+  /** 该点位默认入选数（点位下限）。 */
+  defaultTopK: number;
+  /** 该点位候选数硬上限；任何显式覆写不得超过它（服务端据此拒绝，不做夹取）。 */
+  maxCandidates: number;
+  /** 是否允许把多个候选合成为终稿。 */
+  allowSynthesis: boolean;
+}
+
+/**
+ * 单点位覆写：所有字段可选，未给出的字段沿用下一层（预设或 custom 全局），
+ * 服务端拒绝未知字段。显式值越过点位上限会被拒绝，而不是静默夹紧。
+ */
+export interface ConcurrencyPointOverrideView {
+  enabled?: boolean;
+  strategy?: TournamentStrategyView;
+  candidates?: number;
+  selectTopK?: number;
+  pairwiseSwap?: boolean;
+  criticCount?: number;
+  allowSynthesis?: boolean;
+  maxParallelPerTask?: number;
+}
+
+/** `custom` 模式的全局覆写；未给出的字段沿用 `basePreset` 的值。 */
+export interface ConcurrencyOverridesView {
+  maxTotalConcurrency?: number;
+  maxTaskConcurrency?: number;
+  reservedInteractiveSlots?: number;
+  defaultCandidates?: number;
+  defaultTopK?: number;
+  pairwiseSwap?: boolean;
+  codeCandidates?: number;
+  codeReviewPerspectives?: number;
+  rsiNonPgConcurrency?: number;
+}
+
+/**
+ * 并发配置（`PUT /concurrency-profile` 的请求体，也是快照里 `config` 的形态）。
+ *
+ * 非 `custom` 模式携带 `basePreset` / `custom` 属于语义含糊，服务端直接拒绝；
+ * 调用方应为每种模式只给该模式允许的字段。
+ */
+export interface ConcurrencyConfigView {
+  mode: ConcurrencyModeView;
+  /** 仅 `custom` 模式使用；缺省为 `medium`。 */
+  basePreset?: ConcurrencyPresetIdView;
+  /** 仅 `custom` 模式使用。 */
+  custom?: ConcurrencyOverridesView;
+  /** 键必须是已登记点位 id；值为该点位的覆写。 */
+  pointOverrides?: Record<string, ConcurrencyPointOverrideView>;
+}
+
+/** 四层合并后的单点位策略（预设 → custom → 点位覆写 → 运行覆写）。 */
+export interface ResolvedPointPolicyView {
+  enabled: boolean;
+  pointId: string;
+  mode: ConcurrencyModeView;
+  strategy: TournamentStrategyView;
+  /** 该点位允许的同时并行数（整机上限之内的每任务预算）。 */
+  effectiveConcurrency: number;
+  candidates: number;
+  selectTopK: number;
+  pairwiseSwap: boolean;
+  criticCount: number;
+  allowSynthesis: boolean;
+  /** 策略全字段的确定性摘要；同输入同摘要。 */
+  decisionDigest: string;
+}
+
+/**
+ * 并发配置中心的一次完整快照。
+ *
+ * `config` 是当前生效配置，`presets` / `points` 是服务端登记表（只读），
+ * `updatedAt` 是配置最后保存时刻，`source` 说明这份配置来自内置预设还是已保存值。
+ * 调用方必须把快照当权威：读取失败时不要拿本地默认值顶上。
+ */
+export interface ConcurrencyProfileSnapshotView {
+  config: ConcurrencyConfigView;
+  presets: Record<ConcurrencyPresetIdView, ConcurrencyPresetView>;
+  points: ConcurrencyPointView[];
+  updatedAt: string;
+  source: ConcurrencyProfileSourceView;
+}

@@ -1,13 +1,15 @@
 import type {
   ApprovalDecisionRequest, ApprovalView, AutoPolicyAuditQuery, AutoReleaseAuditList,
   AutoReleaseEvaluationView, AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView,
+  ConcurrencyConfigView, ConcurrencyPointOverrideView, ConcurrencyProfileSnapshotView,
   CreateDevTrackInput, CreateIntegrationInput, CreateTask, DecisionInboxView, DevTrackListQuery,
   DevTrackListView, DevTrackPreviewStopView, DevTrackPreviewView, DevTrackView,
   DomainPluginCatalogView, Improvement, IntegrationBatchListQuery, IntegrationBatchListView,
   JsonObject, Observability,
   OptimizerProposalAuditView, OptimizerProposalListView, OptimizerProposalStoredView,
   OptimizerTracksView, ReapWorkersResult,
-  ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot, RoutingDecisionView,
+  ReleaseInfo, ReplanTask, ResolvedPointPolicyView, RerunOutcomeView, RerunPlanView, RoadmapSnapshot,
+  RoutingDecisionView,
   SharedContextView, StartDevTrackPreviewOptions, StopDevTrackPreviewOptions,
   TaskDecision, TaskDetail, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
   TraceTreeSnapshotView, TriggerIntegrationResponseView, UpsertAutoReleasePolicy, Workbench,
@@ -98,6 +100,18 @@ export function createClient(options: CreateClientOptions = {}) {
     return request<T>(path, {
       method: 'POST', body: JSON.stringify(body),
       headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk', ...opsHeaders() },
+      ...(signal ? { signal } : {}),
+    });
+  }
+
+  /**
+   * 带取消信号的普通 POST（非高危）。与 `post` 同形同头，只是多一个可选的
+   * `AbortSignal`；`post` 的签名保持不变，既有调用方零影响。
+   */
+  function postWithSignal<T>(path: string, body: unknown, signal?: AbortSignal) {
+    return request<T>(path, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
       ...(signal ? { signal } : {}),
     });
   }
@@ -335,5 +349,37 @@ export function createClient(options: CreateClientOptions = {}) {
         },
         ...(signal ? { signal } : {}),
       }),
+
+    // -----------------------------------------------------------------------
+    // 并发档位配置中心（三档预设 + custom 自定义 + 13 个点位覆写）。
+    //
+    // 三个入口与服务端纯函数契约一一对应：读取快照、全量保存配置、按点位解析
+    // 四层合并策略。配置合法性完全由服务端判定（未知字段 / 未知点位 / 越界与
+    // 跨字段关系不一致一律 400），SDK 不做本地校验或夹取；未装配时整组 503，
+    // SDK 不做任何兜底。
+    // -----------------------------------------------------------------------
+
+    /** 读取当前并发配置快照、三档预设与 13 个点位登记表。 */
+    getConcurrencyProfile: (signal?: AbortSignal) =>
+      request<ConcurrencyProfileSnapshotView>('/concurrency-profile', { signal }),
+
+    /** 全量保存并发配置（PUT 覆盖）；返回保存后的最新快照。 */
+    updateConcurrencyProfile: (config: ConcurrencyConfigView, signal?: AbortSignal) =>
+      put<ConcurrencyProfileSnapshotView>('/concurrency-profile', config, signal),
+
+    /**
+     * 按点位解析四层合并后的策略（预设 → custom → 点位覆写 → 本次运行覆写）。
+     * `runOverride` 只影响这一次解析，不落库。
+     */
+    resolveConcurrencyPoint: (
+      pointId: string,
+      runOverride?: ConcurrencyPointOverrideView,
+      signal?: AbortSignal,
+    ) =>
+      postWithSignal<ResolvedPointPolicyView>(
+        '/concurrency-profile/resolve',
+        { pointId, ...(runOverride ? { runOverride } : {}) },
+        signal,
+      ),
   };
 }
