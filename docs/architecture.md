@@ -37,7 +37,7 @@ flowchart LR
 | 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁。[动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) · [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql) |
 | 自主研发与交叉评审闭环（M3） | 受控隔离 worktree 编码（`agent.code-worktree.v1`）与只读交叉评审（`agent.code-review.v1`）同处一个模块；路径白名单 + `isTcbProtected` 双重判定、登记验证配方门禁、从冻结基线派生的提交 SHA、带回滚的 `cherry-pick` 合流。[编码与评审批次](../src/orchestration/code-workflow.ts) · [编排白名单与自举核验](../src/orchestration/lead.ts) · [T3 思考档位](../src/rsi/executor.ts) |
 | 工作流单一真相源（M7） | 「有哪些工作流、能不能重跑、能不能当子任务」的唯一声明点；能力位统一由 `BUILTIN_WORKFLOW_CAPABILITIES` 给出，存储层与编排层只问 `resolveForRerun` / `resolveForSubtask`，因此 `src/postgres` 不再反向依赖 `src/orchestration`。[工作流注册表](../src/orchestration/workflow-registry.ts) |
-| 多选与两两裁决（Best-of-N） | 纯编排部件：生成 N 个候选、确定性门禁、交换位置 Pairwise 裁决，再按排名与多样性挑出 K 个；生成 / 门禁 / 裁判共享一个 FIFO 信号量，局部失败只淘汰该候选，结果摘要与并发度无关。[锦标赛引擎](../src/orchestration/tournament.ts) |
+| 并发档位与多选锦标赛（Best-of-N） | 统一三档预设（`low` / `medium` / `high`）+ `custom` 自定义与 13 个 AAP/ACP 点位四层合并配置中心；纯编排锦标赛引擎支持生成 N 个候选、确定性门禁、A/B 交换位置 Pairwise 盲评消除位置偏置，按排名与多样性挑出 K 个（多选一/二/三），生成 / 门禁 / 裁判共享 FIFO 信号量，结果摘要与并发度无关。[并发档位配置中心](../src/orchestration/concurrency-profile.ts) · [锦标赛引擎](../src/orchestration/tournament.ts) |
 | 分级自动放行（M3） | 低风险可逆任务连续达标后跳过人工点击；五类不可逆副作用为代码级硬红线。[自动放行策略仓储](../src/postgres/auto-policy.ts) · [策略与审计迁移](../migrations/013_auto_release_policies.sql) |
 | 全链路 Trace 钻取（M3） | 只读投影，按 `rootTaskId` 贯通目标 → 任务树 → 编码/评审 → 路由与成本 → 外部回执 → 产物 SHA；缺口与截断如实透传。[Trace 钻取仓储](../src/postgres/trace-tree.ts) |
 | 业务 Task-Agent Harness 子轨（M3） | `business` 作用域里的声明式策略与门禁复接；复用反作弊审计与统计门禁，不复制实现。[业务子轨](../src/rsi/business-track.ts) · [业务可变层](../harness/business/README.md) |
