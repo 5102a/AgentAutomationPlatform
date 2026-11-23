@@ -700,6 +700,11 @@ export interface OptimizerTrackEpochView {
 export interface OptimizerTrackSnapshotView {
   track: OptimizerTrackId;
   hasRecord: boolean;
+  /**
+   * 该轨是否具备自动盲测沙箱（M7 Wave 1B）。false 表示尚无自动盲测、只有记账，
+   * 调用方**不得**据此声称评测胜率。
+   */
+  evaluationSupported: boolean;
   activeEpoch: OptimizerTrackEpochView | null;
   epochs: OptimizerTrackEpochView[];
   totalEvaluations: number;
@@ -742,6 +747,12 @@ export interface OptimizerAllocationView {
 
 export interface OptimizerTracksView {
   tracks: OptimizerTrackSnapshotView[];
+  /**
+   * 每轨已落库的调度轮次（迁移 017 的 `optimizer_schedule_state`）。缺表时四轨全为
+   * null，绝不推算。它与 `allocation.trackStates` 的 `lastScheduledRound` /
+   * `roundsSinceScheduled` 来自同一份快照，因此两处必然自洽。
+   */
+  scheduleRounds: Record<OptimizerTrackId, OptimizerScheduleRoundView | null>;
   allocation: OptimizerAllocationView;
 }
 
@@ -1073,4 +1084,49 @@ export interface OptimizerProposalAuditView {
   requiresHumanApproval: boolean;
   reasonCode: string | null;
   violations: OptimizerProposalViolationView[];
+}
+
+// ---------------------------------------------------------------------------
+// M7 Wave 2A：Wave 1B 治理账本（迁移 017）的只读/审批协议。
+//
+// 审计（`POST /rsi/optimizer/audit-proposal`）仍然无副作用、返回
+// `OptimizerProposalAuditView`；下面的类型描述**已落库**的那一份记录，
+// 它多了落库时间、裁定与人工批准状态。
+// ---------------------------------------------------------------------------
+
+/**
+ * 一份已落库的元提案。
+ *
+ * - `verdict: 'accepted'` 表示审计通过；`'rejected'` 表示审计拒绝，**不可翻案**。
+ * - `requiresHumanApproval` 为真时必须由 `approved: true` 才可执行；
+ *   `approved` 只能通过 `approveOptimizerProposal`（`POST .../proposals/:id/approve`）
+ *   由人显式给出——落库本身不等于批准。
+ * - `proposalDigest` 是归一化提案或拒绝集的摘要：同一 `proposalId` 换载荷再登记
+ *   会被服务端拒绝（审计历史不可覆盖），因此摘要可用于逐位复现。
+ */
+export interface OptimizerProposalStoredView {
+  proposalId: string;
+  proposalDigest: string;
+  kind: string;
+  verdict: 'accepted' | 'rejected';
+  requiresHumanApproval: boolean;
+  reasons: OptimizerProposalViolationView[];
+  approved: boolean;
+  approver: string | null;
+  approvedAt: string | null;
+  createdAt: string;
+}
+
+/** `GET /rsi/optimizer/proposals` 的响应体（按登记时间倒序）。 */
+export interface OptimizerProposalListView {
+  proposals: OptimizerProposalStoredView[];
+}
+
+/** 单轨持久轮转状态（迁移 017 的 `optimizer_schedule_state`）。 */
+export interface OptimizerScheduleRoundView {
+  track: OptimizerTrackId;
+  /** 该轨最近一次被调度的全局单调轮次；从未调度时为 null。 */
+  lastScheduledRound: number | null;
+  totalScheduled: number;
+  updatedAt: string | null;
 }

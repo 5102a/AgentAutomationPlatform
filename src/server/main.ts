@@ -878,6 +878,7 @@ async function main(): Promise<void> {
   // 池上限按模式计算：`AAP_PG_POOL_MAX` 显式覆盖优先（非法值直接抛错，绝不静默回落）。
   // 历史值 8 在 Worker 并发提到 8 之后会成为瓶颈（表现是 `connectionTimeoutMillis`
   // 超时而不是慢），因此按模式分别给出默认值。
+  const opsToken = (process.env.AAP_OPS_TOKEN ?? '').trim() || undefined;
   const poolMode = mode as PoolMode;
   const poolMax = resolvePoolMax(poolMode, workerConcurrency, process.env.AAP_PG_POOL_MAX);
   const pool = new pg.Pool({ connectionString, max: poolMax, connectionTimeoutMillis: 5000 });
@@ -1045,6 +1046,10 @@ async function main(): Promise<void> {
           //   模式下 `AAP_RELEASE_ROOT` 是不可变目录，`defaultUigActiveFile` 会上推到
           //   宿主根，绝不把 `.local/` 建进发行目录。
           observabilityPool: pool,
+          // M7 Wave 2A / RSI P0-5：高危运维写路由的独立凭据。显式透传（而不是依赖
+          // `createApi` 自己去读 env）是为了让装配处一眼能看到这条凭据存在；未设置
+          // 时传 `undefined`，`createApi` 仍会回落到 `AAP_OPS_TOKEN`，语义一致。
+          ...(opsToken === undefined ? {} : { opsToken }),
         });
         // 预览库不是必配项：没有独立预览库时预览引擎仍装配（列表与创建可用），
         // 只是每次启停都会 fail-closed 报 `database_url_missing`，如实告诉调用方。

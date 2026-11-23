@@ -5,7 +5,8 @@ import type {
   DevTrackListView, DevTrackPreviewStopView, DevTrackPreviewView, DevTrackView,
   DomainPluginCatalogView, Improvement, IntegrationBatchListQuery, IntegrationBatchListView,
   JsonObject, Observability,
-  OptimizerProposalAuditView, OptimizerTracksView, ReapWorkersResult,
+  OptimizerProposalAuditView, OptimizerProposalListView, OptimizerProposalStoredView,
+  OptimizerTracksView, ReapWorkersResult,
   ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot, RoutingDecisionView,
   SharedContextView, StartDevTrackPreviewOptions, StopDevTrackPreviewOptions,
   TaskDecision, TaskDetail, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
@@ -26,12 +27,41 @@ export class ApiError extends Error {
   }
 }
 
-export function createClient(options: { baseUrl?: string; fetch?: typeof fetch } = {}) {
+export interface CreateClientOptions {
+  baseUrl?: string;
+  fetch?: typeof fetch;
+  /**
+   * 高危运维写接口的独立凭据（M7 Wave 2A / RSI P0-5）。
+   *
+   * 提供后，`upsertAutoPolicy` / `freezeAutoPolicies` / `unfreezeAutoPolicies` /
+   * `evaluateAutoRelease` 与 `approveOptimizerProposal` 会自动附带 `x-aap-ops-token`
+   * 请求头。**只在服务端配置了 `AAP_OPS_TOKEN` 时才需要**：未配置的服务保持既有语义
+   * （带 `x-aap-client: sdk` 即可），此时这里给不给都不影响结果。
+   *
+   * 刻意不做「没给就回落到环境变量」：SDK 可能跑在与服务不同的机器/账户上，静默读
+   * `process.env` 会把凭据从一个不相干的环境带进来，比直接 403 更难排查。
+   */
+  opsToken?: string;
+}
+
+/** 高危运维写接口要求的请求头名（与服务端 `OPS_TOKEN_HEADER` 同值）。 */
+export const OPS_TOKEN_HEADER = 'x-aap-ops-token';
+
+export function createClient(options: CreateClientOptions = {}) {
   const origin = (options.baseUrl ?? '').replace(/\/+$/, '');
   const root = origin + '/api/v1';
   const http = options.fetch ?? globalThis.fetch;
   const taskPath = (id: string) => `/tasks/${encodeURIComponent(id)}`;
   const approvalPath = (id: string) => `/approvals/${encodeURIComponent(id)}`;
+  const opsToken = typeof options.opsToken === 'string' && options.opsToken.trim() !== ''
+    ? options.opsToken.trim()
+    : undefined;
+  /**
+   * 高危路由的附加头。`undefined` 时不带任何键——**绝不**发一个空串的证，
+   * 那会让服务端把它当成「给了一个不匹配的凭据」而不是「没给」。
+   */
+  const opsHeaders = (): Record<string, string> =>
+    opsToken === undefined ? {} : { [OPS_TOKEN_HEADER]: opsToken };
 
   async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const reply = await http(root + path, init);
@@ -59,6 +89,15 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
     return request<T>(path, {
       method: 'PUT', body: JSON.stringify(body),
       headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+      ...(signal ? { signal } : {}),
+    });
+  }
+
+  /** 高危写入口的统一形状：POST + SDK 头 + （可选）运维凭据头。 */
+  function opsPost<T>(path: string, body: unknown, signal?: AbortSignal) {
+    return request<T>(path, {
+      method: 'POST', body: JSON.stringify(body),
+      headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk', ...opsHeaders() },
       ...(signal ? { signal } : {}),
     });
   }
@@ -113,21 +152,19 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
     listAutoPolicies: (signal?: AbortSignal) =>
       request<AutoReleasePolicyList>('/auto-policies', { signal }),
     upsertAutoPolicy: (workflow: string, body: UpsertAutoReleasePolicy, signal?: AbortSignal) =>
-      put<AutoReleasePolicyView>('/auto-policies/' + encodeURIComponent(workflow), body, signal),
+      request<AutoReleasePolicyView>('/auto-policies/' + encodeURIComponent(workflow), {
+        method: 'PUT', body: JSON.stringify(body),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk', ...opsHeaders() },
+        ...(signal ? { signal } : {}),
+      }),
     freezeAutoPolicies: (updatedBy: string, reason?: string, signal?: AbortSignal) =>
-      request<AutoReleaseFreezeState>('/auto-policies/freeze', {
-        method: 'POST',
-        body: JSON.stringify({ updatedBy, ...(reason === undefined ? {} : { reason }) }),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
-        ...(signal ? { signal } : {}),
-      }),
+      opsPost<AutoReleaseFreezeState>(
+        '/auto-policies/freeze',
+        { updatedBy, ...(reason === undefined ? {} : { reason }) },
+        signal,
+      ),
     unfreezeAutoPolicies: (updatedBy: string, signal?: AbortSignal) =>
-      request<AutoReleaseFreezeState>('/auto-policies/unfreeze', {
-        method: 'POST',
-        body: JSON.stringify({ updatedBy }),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
-        ...(signal ? { signal } : {}),
-      }),
+      opsPost<AutoReleaseFreezeState>('/auto-policies/unfreeze', { updatedBy }, signal),
     listAutoPolicyAudit: (options: AutoPolicyAuditQuery = {}, signal?: AbortSignal) => {
       const query = new URLSearchParams();
       if (options.taskId !== undefined) query.set('taskId', options.taskId);
@@ -137,11 +174,7 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
     },
     // 对处于 review 的任务触发一次受控自动放行评估；返回的 status 是评估后的状态。
     evaluateAutoRelease: (id: string, signal?: AbortSignal) =>
-      request<AutoReleaseEvaluationView>(taskPath(id) + '/auto-release', {
-        method: 'POST', body: JSON.stringify({}),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
-        ...(signal ? { signal } : {}),
-      }),
+      opsPost<AutoReleaseEvaluationView>(taskPath(id) + '/auto-release', {}, signal),
 
     // -----------------------------------------------------------------------
     // M4 / v13e：Worker 池（①）、领域插件目录（③）与多轨优化器策略（④）。
@@ -191,6 +224,40 @@ export function createClient(options: { baseUrl?: string; fetch?: typeof fetch }
         headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
         ...(signal ? { signal } : {}),
       }),
+
+    /**
+     * 列出已落库的元提案（M7 Wave 2A）。`limit` 取 1..500，缺省 50；
+     * 服务端按登记时间倒序返回。
+     */
+    listOptimizerProposals: (limit?: number, signal?: AbortSignal) => {
+      const qs = limit === undefined ? '' : '?' + new URLSearchParams({ limit: String(limit) });
+      return request<OptimizerProposalListView>('/rsi/optimizer/proposals' + qs, { signal });
+    },
+
+    /**
+     * 把一份元提案的审计结果落库。**幂等**：同一 `proposalId` + 同一载荷重复登记返回
+     * 既有记录；同一 id 带不同载荷再登记会被服务端拒绝（审计历史不可覆盖）。
+     * 落库**不等于**批准：需要人工审批的提案仍要调 `approveOptimizerProposal`。
+     */
+    recordOptimizerProposal: (proposal: JsonObject, signal?: AbortSignal) =>
+      request<OptimizerProposalStoredView>('/rsi/optimizer/proposals', {
+        method: 'POST', body: JSON.stringify(proposal),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(signal ? { signal } : {}),
+      }),
+
+    /**
+     * 人工批准一份需要审批的元提案（**高危**：批准后该提案获得可执行资格）。
+     *
+     * 已在 `createClient` 里提供 `opsToken` 时自动附带 `x-aap-ops-token`；服务端配置了
+     * `AAP_OPS_TOKEN` 而未提供时会被 403 拒绝，这是刻意的。
+     */
+    approveOptimizerProposal: (proposalId: string, approver: string, signal?: AbortSignal) =>
+      opsPost<OptimizerProposalStoredView>(
+        '/rsi/optimizer/proposals/' + encodeURIComponent(proposalId) + '/approve',
+        { approver },
+        signal,
+      ),
 
     // -----------------------------------------------------------------------
     // M5 / v14d：多版本并行开发（②）、隔离预览试跑（②）与集成合流（③）。

@@ -982,11 +982,27 @@ export class PgAutoPolicy {
     return rows.map(policyOf);
   }
 
+  /**
+   * 读全局熔断控制行。**fail-closed**：控制行缺失时返回「已熔断」而不是「未熔断」。
+   *
+   * 背景（M7 Wave 2A / RSI P0-5 的安全补强）：此前缺行时回退
+   * `global_freeze: false`，等于「把控制行删掉」就能解除全局熔断——一行
+   * `DELETE FROM auto_release_control WHERE id = 1` 会让所有后续自动放行评估走
+   * 到策略判定并可能直接交付。控制行是熔断器的唯一开关，它的缺失只能是异常
+   * （误删、迁移失败、schema 被替换），绝不能解读成「运维选择了解除熔断」。
+   *
+   * 迁移 013 会插入 `(id=1, global_freeze=false)`，因此正常库永远有这一行，
+   * 正常路径行为不变；只有真的丢了这一行时才收紧。`updatedBy` 写 `system`、
+   * `updated_at` 写纪元起点，让审计一眼看出「这是兜底值，不是某个操作人写的」。
+   */
   async readControl(db: Pool | PoolClient = this.pool): Promise<AutoReleaseControl> {
     const { rows: [row] } = await db.query<ControlRow>(
       'SELECT global_freeze, freeze_reason, updated_by, updated_at FROM auto_release_control WHERE id = 1');
     return controlOf(row ?? {
-      global_freeze: false, freeze_reason: null, updated_by: 'unknown', updated_at: new Date(0),
+      global_freeze: true,
+      freeze_reason: '控制行缺失（fail-closed）',
+      updated_by: 'system',
+      updated_at: new Date(0),
     });
   }
 

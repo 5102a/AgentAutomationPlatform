@@ -191,6 +191,11 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   // 候选能改就能伪造 Visa 之外的回执或放宽边界校验。
   'src/postgres/tasks.ts',
   'src/server/http.ts',
+  // M7 Wave 2A：HTTP 边界按域拆进 `src/server/routes/` 之后，整个目录前缀必须与
+  // `http.ts` 同等受保护。漏登记等于留下一条后门：只要把代码从 `http.ts` 挪进
+  // `routes/`，候选就能改边界校验（来源护栏、高危凭据、状态码映射）而不触发 TCB。
+  // 目录前缀是刻意选择——新增域模块时不需要再改这份清单，也不会漏。
+  'src/server/routes/',
   'src/postgres/ledger.ts',
   'src/postgres/migrate.ts',
   'src/postgres/approvals.ts',

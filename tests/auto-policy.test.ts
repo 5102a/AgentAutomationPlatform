@@ -1383,3 +1383,52 @@ test('成本证据 from_snapshot：策略行、熔断开关与成本在同一个
     await f.close();
   }
 });
+
+/* --------------------------------------------------- M7 Wave 2A：readControl fail-closed */
+
+test('readControl 在控制行缺失时 fail-closed：删掉 id=1 一行不等于解除全局熔断', { skip }, async () => {
+  const f = await fixture();
+  try {
+    // 正常库：迁移 013 已插入 `(id=1, global_freeze=false)`，读出来的就是那一行。
+    const normal = await f.policy.readControl();
+    assert.equal(normal.globalFreeze, false);
+    assert.equal(normal.updatedBy, 'migration:013');
+
+    // 唯一的故障注入：删掉控制行（误删 / 迁移失败 / schema 被替换）。
+    // 修复前这里回退 `global_freeze: false`，于是「删一行」=「解除全局熔断」。
+    await f.pool.query('DELETE FROM auto_release_control WHERE id = 1');
+    const missing = await f.policy.readControl();
+    assert.equal(missing.globalFreeze, true, '控制行缺失必须按已熔断处理');
+    assert.equal(missing.freezeReason, '控制行缺失（fail-closed）');
+    assert.equal(missing.updatedBy, 'system', '兜底值必须标明系统生成，不能伪装成某个操作人');
+    assert.equal(missing.updatedAt, new Date(0).toISOString());
+  } finally {
+    await f.close();
+  }
+});
+
+test('readControl fail-closed 的后果：控制行缺失时 evaluateAutoRelease 返回 blocked_frozen', { skip }, async () => {
+  const f = await fixture();
+  try {
+    await f.policy.upsertPolicy({
+      workflow: WORKFLOW, enabled: true, minConsecutivePasses: 1, maxCostMinor: 1000, updatedBy: ACTOR,
+    });
+    // 必须是**库内真实存在**的任务：评估会沿委派子树核查工作流归属，查无记录时
+    // 按 fail-closed 记 `blocked_irreversible`，那样就测不到熔断分支。
+    const taskId = await seedTask(f.pool, 'review', '2026-01-01T00:00:00Z');
+    const evaluate = () => f.policy.evaluateAutoRelease({
+      taskId, taskVersion: 1, workflow: WORKFLOW, verificationPassed: true, estimatedCostMinor: 0,
+    });
+
+    const before = await evaluate();
+    assert.notEqual(before.decision, 'blocked_frozen', before.reason);
+
+    await f.pool.query('DELETE FROM auto_release_control WHERE id = 1');
+    const after = await evaluate();
+    assert.equal(after.decision, 'blocked_frozen', `控制行缺失后必须一律熔断：${after.reason}`);
+    assert.equal(after.allowed, false);
+    assert.match(after.reason, /控制行缺失/);
+  } finally {
+    await f.close();
+  }
+});

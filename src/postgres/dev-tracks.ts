@@ -484,6 +484,71 @@ function asObject(value: unknown, field: string): Record<string, unknown> {
   return value as Record<string, unknown>;
 }
 
+// ---------------------------------------------------------------------------
+// 列表与汇总共用的过滤条件构造（F-18）。
+//
+// 抽出来是为了让 `list` 与 `summarizeTracks`（以及 `listIntegrations` 与
+// `summarizeIntegrations`）**不可能**因为「一个改了一个没改」而统计口径分叉：
+// 两条 SQL 的 WHERE 由同一段代码生成，校验也走同一条路径。此前汇总靠一次
+// `limit: 1000` 的 `list` 读取再内存计数，两处口径虽然当下相同，但是靠约定维持的；
+// 现在由构造器保证。
+// ---------------------------------------------------------------------------
+
+interface FilterSql {
+  readonly clauses: readonly string[];
+  readonly values: readonly unknown[];
+}
+
+function trackFilterOf(filter: Omit<ListDevTracksFilter, 'limit'>): FilterSql {
+  const clauses: string[] = [];
+  const values: unknown[] = [];
+  if (filter.status !== undefined) {
+    values.push(requireStatus(filter.status, DEV_TRACK_STATUSES, 'status'));
+    clauses.push(`status=$${values.length}`);
+  }
+  if (filter.baseSha !== undefined) {
+    values.push(requireSha40(filter.baseSha, 'baseSha'));
+    clauses.push(`base_sha=$${values.length}`);
+  }
+  return { clauses, values };
+}
+
+function batchFilterOf(filter: Omit<ListIntegrationBatchesFilter, 'limit'>): FilterSql {
+  const clauses: string[] = [];
+  const values: unknown[] = [];
+  if (filter.status !== undefined) {
+    values.push(requireStatus(filter.status, INTEGRATION_BATCH_STATUSES, 'status'));
+    clauses.push(`status=$${values.length}`);
+  }
+  if (filter.baseSha !== undefined) {
+    values.push(requireSha40(filter.baseSha, 'baseSha'));
+    clauses.push(`base_sha=$${values.length}`);
+  }
+  return { clauses, values };
+}
+
+/** 全零状态计数表：**每个合法键都出现**，缺项补 0 由调用方逐行覆盖。 */
+function emptyStatusCounts<T extends string>(statuses: readonly T[]): Record<T, number> {
+  const counts = {} as Record<T, number>;
+  for (const status of statuses) counts[status] = 0;
+  return counts;
+}
+
+/**
+ * `count(*)` 的返回值归一成 JS 数字。
+ *
+ * `pg` 把 `bigint`（`int8`）当字符串返回（超过 2^53 会失真），这里显式转 `Number`：
+ * 开发版本与集成批次的数量远达不到 `Number.MAX_SAFE_INTEGER`，但**先判安全范围**
+ * 再转换——真到了那个量级，宁可抛错也不要静默给出一个错的计数。
+ */
+function countOf(value: string | number): number {
+  const parsed = typeof value === 'number' ? value : Number(value);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) {
+    throw new DevTrackError('invalid_input', `汇总计数 ${String(value)} 超出安全整数范围，拒绝汇总。`);
+  }
+  return parsed;
+}
+
 /** 把库里的 `verification` jsonb 归一到 `VerificationSummary`；非法形状按「未通过」处理，绝不猜成通过。 */
 export function normalizeVerification(value: unknown): VerificationSummary {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
@@ -713,16 +778,8 @@ export class PgDevTracks {
   }
 
   async list(filter: ListDevTracksFilter = {}): Promise<DevTrackRow[]> {
-    const clauses: string[] = [];
-    const values: unknown[] = [];
-    if (filter.status !== undefined) {
-      values.push(requireStatus(filter.status, DEV_TRACK_STATUSES, 'status'));
-      clauses.push(`status=$${values.length}`);
-    }
-    if (filter.baseSha !== undefined) {
-      values.push(requireSha40(filter.baseSha, 'baseSha'));
-      clauses.push(`base_sha=$${values.length}`);
-    }
+    const { clauses, values: rawValues } = trackFilterOf(filter);
+    const values: unknown[] = [...rawValues];
     const limit = filter.limit === undefined ? 100 : filter.limit;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_DEV_TRACK_LIST_LIMIT) {
       throw new DevTrackError('invalid_input', `limit 必须是 1 到 ${MAX_DEV_TRACK_LIST_LIMIT} 的整数。`);
@@ -735,6 +792,46 @@ export class PgDevTracks {
       LIMIT $${values.length}
     `, values);
     return rows.map(toTrackRow);
+  }
+
+  /**
+   * 按状态汇总开发版本（M7 Wave 2A / F-18）。**由 PostgreSQL 做 `GROUP BY status`**。
+   *
+   * 为什么必须下推：列表路由此前用一次 `limit: 1000` 的读取把命中行全拉回内存再计数。
+   * 两个后果——(1) 超过 1000 条时 `summary.total` 静默停在 1000，运维无法回答「总共
+   * 有多少个开发版本」；(2) 每次列表请求都要传 1000 行完整轨道记录（含 jsonb 的
+   * `verification` / `preview` / `changed_paths`），只为数个数。
+   *
+   * 口径与 `list` **逐字相同**：同一套 `status` / `baseSha` 校验（`requireStatus` /
+   * `requireSha40`），非法值抛同一种 `DevTrackError`，绝不把格式错误当成「没有命中」。
+   * 六个合法状态键一定全部出现（缺项补 0），`total` 等于各键之和。
+   */
+  async summarizeTracks(filter: Omit<ListDevTracksFilter, 'limit'> = {}): Promise<{
+    total: number;
+    byStatus: Record<DevTrackStatus, number>;
+  }> {
+    const { clauses, values: rawValues } = trackFilterOf(filter);
+    const values: unknown[] = [...rawValues];
+    const { rows } = await this.pool.query<{ status: string; count: string | number }>(`
+      SELECT status, count(*) AS count FROM dev_tracks
+      ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+      GROUP BY status
+    `, values);
+    const byStatus = emptyStatusCounts(DEV_TRACK_STATUSES);
+    for (const row of rows) {
+      // 数据库的 CHECK 约束保证 status 落在枚举内；真出现枚举外的值说明 schema 被改过，
+      // 这时**不静默丢弃**——它会计入 total 之外，但至少让 count 与 status 键不吻合，
+      // 比悄悄把它加进某个桶要好。这里选择直接抛错：汇总失真比接口报错更难发现。
+      if (!(row.status in byStatus)) {
+        throw new DevTrackError(
+          'invalid_input',
+          `dev_tracks.status 出现受控枚举外的值 ${JSON.stringify(row.status)}，拒绝汇总。`,
+        );
+      }
+      byStatus[row.status as DevTrackStatus] = countOf(row.count);
+    }
+    const total = Object.values(byStatus).reduce((sum, value) => sum + value, 0);
+    return { total, byStatus };
   }
 
   /**
@@ -1258,16 +1355,8 @@ export class PgDevTracks {
   }
 
   async listIntegrations(filter: ListIntegrationBatchesFilter = {}): Promise<IntegrationBatchRow[]> {
-    const clauses: string[] = [];
-    const values: unknown[] = [];
-    if (filter.status !== undefined) {
-      values.push(requireStatus(filter.status, INTEGRATION_BATCH_STATUSES, 'status'));
-      clauses.push(`status=$${values.length}`);
-    }
-    if (filter.baseSha !== undefined) {
-      values.push(requireSha40(filter.baseSha, 'baseSha'));
-      clauses.push(`base_sha=$${values.length}`);
-    }
+    const { clauses, values: rawValues } = batchFilterOf(filter);
+    const values: unknown[] = [...rawValues];
     const limit = filter.limit === undefined ? 100 : filter.limit;
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_DEV_TRACK_LIST_LIMIT) {
       throw new DevTrackError('invalid_input', `limit 必须是 1 到 ${MAX_DEV_TRACK_LIST_LIMIT} 的整数。`);
@@ -1280,6 +1369,43 @@ export class PgDevTracks {
       LIMIT $${values.length}
     `, values);
     return rows.map(toBatchRow);
+  }
+
+  /**
+   * 按状态汇总集成批次（M7 Wave 2A / F-18）。与 `summarizeTracks` 同一套下推理由：
+   * 汇总由 PostgreSQL `GROUP BY status` 给出，不再把命中行拉回内存、也不再受
+   * `MAX_DEV_TRACK_LIST_LIMIT` 截断。
+   *
+   * 八个合法状态键一定全部出现（缺项补 0），`total` 等于各键之和；
+   * `readyForRelease` 是 `byStatus.ready_for_release` 的具名投影（协议里两者都要），
+   * 因此它**恒等于**该键，不会与 `byStatus` 出现两套口径。
+   */
+  async summarizeIntegrations(
+    filter: Omit<ListIntegrationBatchesFilter, 'limit'> = {},
+  ): Promise<{
+    total: number;
+    byStatus: Record<IntegrationBatchStatus, number>;
+    readyForRelease: number;
+  }> {
+    const { clauses, values: rawValues } = batchFilterOf(filter);
+    const values: unknown[] = [...rawValues];
+    const { rows } = await this.pool.query<{ status: string; count: string | number }>(`
+      SELECT status, count(*) AS count FROM integration_batches
+      ${clauses.length ? `WHERE ${clauses.join(' AND ')}` : ''}
+      GROUP BY status
+    `, values);
+    const byStatus = emptyStatusCounts(INTEGRATION_BATCH_STATUSES);
+    for (const row of rows) {
+      if (!(row.status in byStatus)) {
+        throw new DevTrackError(
+          'invalid_input',
+          `integration_batches.status 出现受控枚举外的值 ${JSON.stringify(row.status)}，拒绝汇总。`,
+        );
+      }
+      byStatus[row.status as IntegrationBatchStatus] = countOf(row.count);
+    }
+    const total = Object.values(byStatus).reduce((sum, value) => sum + value, 0);
+    return { total, byStatus, readyForRelease: byStatus.ready_for_release };
   }
 
   /** `listIntegrations` 的别名。 */
