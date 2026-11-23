@@ -209,7 +209,13 @@ export const OfficeRoom = memo(function OfficeRoom({
   /**
    * 每位成员的发色 / 上衣色：以本间地毯主题为基准，按索引在 `RUG_THEMES` 里错开，
    * 让团队成员色彩丰富但不随机（同一份数据永远得到同一组配色）。
+   *
+   * 依赖必须取**成员 ID 签名**而不是 `room.desks` 引用：投影每次轮询都会产出新的
+   * desks 数组，按引用记忆化等于每次轮询都重建整张 Map（每间办公室一份），这正是
+   * 悬停 / 数据刷新时最无谓的每轮分配。主题对象本身来自 `RUG_THEMES` /
+   * `LEADER_RUG_THEME` 两个模块级常量，引用天然稳定。
    */
+  const deskSignature = room.desks.map(desk => desk.agent.id).join('\u0000');
   const agentColors = useMemo(() => {
     const base = RUG_THEMES.indexOf(theme);
     const origin = base >= 0 ? base : 0;
@@ -219,7 +225,8 @@ export const OfficeRoom = memo(function OfficeRoom({
       map.set(desk.agent.id, index === 0 ? theme : RUG_THEMES[(origin + index) % palette]!);
     });
     return map;
-  }, [room.desks, theme]);
+    // `deskSignature` 与 `room.desks` 的成员顺序一一对应，签名不变即桌面成员未变。
+  }, [deskSignature, theme]);
 
   const enter = () => {
     if (hoverRef.current) hoverRef.current.visible = true;

@@ -127,11 +127,6 @@ export const MOOD_LABEL: Record<FigureMood, string> = {
   carry: '交付中',
 };
 
-/** 是否发光（0 表示灰紫不发光）。 */
-export function glowOf(mood: FigureMood): number {
-  return MOOD_GLOWS[mood] ? 1.2 : 0;
-}
-
 /** 按稳定字符串哈希挑选一套地毯与角色外观配色，保证刷新后角色外观不变。 */
 export function rugThemeFor(seed: string, isTeam: boolean): RugTheme {
   if (isTeam) return LEADER_RUG_THEME;

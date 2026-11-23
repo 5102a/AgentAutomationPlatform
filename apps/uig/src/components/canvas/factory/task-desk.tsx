@@ -371,8 +371,11 @@ export const TaskDesk = memo(function TaskDesk({
         <mesh geometry={cylGeo(0.19, 0.225, 0.04, 10)} material={CHAIR_BACK_MAT} position={[0, 0.022, 0]} castShadow />
       </group>
 
-      {/* ---- 悬停光条：ref 直接改 visible，零 setState（只有桌面前后两条） ---- */}
-      <group ref={hoverRef} visible={false} position={[0, 0.012, 0]}>
+      {/* ---- 悬停光条：ref 直接改 visible，零 setState（只有桌面前后两条） ----
+          光条中心从 0.012 提到 0.015，整体浮在地毯面（y=0.012）之上、并与地毯内镶
+          边框（0.016 处 0.006 厚条）错开：等距相机俯视时不会被地毯平面压掉半格，
+          也不会与边框条在同高度抢同一层透明排序。 ---- */}
+      <group ref={hoverRef} visible={false} position={[0, 0.015, 0]}>
         <mesh geometry={boxGeo(DESK_WIDTH, 0.012, 0.026)} material={HOVER_MAT} position={[0, 0, DESK_DEPTH / 2 + 0.02]} />
         <mesh geometry={boxGeo(DESK_WIDTH, 0.012, 0.026)} material={HOVER_MAT} position={[0, 0, -DESK_DEPTH / 2 - 0.02]} />
       </group>
