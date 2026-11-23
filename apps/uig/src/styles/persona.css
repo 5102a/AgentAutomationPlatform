@@ -349,7 +349,9 @@
     cursor: pointer;
   }
 
-  .persona-office-jump:hover {
+  /* 两个小方形文字按钮（办公室跳转、抽屉关闭）共用同一条悬停取色。 */
+  .persona-office-jump:hover,
+  .persona-drawer-close:hover {
     color: var(--ink-50);
     border-color: var(--hairline-strong);
   }
@@ -442,7 +444,8 @@
     text-transform: none;
   }
 
-  .persona-squad-rows {
+  .persona-squad-rows,
+  .persona-actions {
     display: flex;
     flex-wrap: wrap;
     gap: 6px;
@@ -860,13 +863,19 @@
   .persona-slot[data-tone="attention"] { background: var(--t-amber-400-a35); border-color: var(--state-attention-line); }
   .persona-slot[data-tone="muted"] { background: var(--t-unknown-400-a16); border-color: var(--t-unknown-400-a22); }
 
-  /* ---- 四轨牌 ---- */
-  .persona-lanes {
+  /* ---- 四轨牌 / 双通道发布 / 步骤条：共用同一份列表骨架，节奏各自定义 ---- */
+  .persona-lanes,
+  .persona-channels,
+  .persona-steps {
     display: grid;
-    gap: 3px;
     margin: 0;
     padding: 0;
     list-style: none;
+  }
+
+  .persona-lanes,
+  .persona-channels {
+    gap: 3px;
   }
 
   .persona-lanes li {
@@ -893,14 +902,6 @@
   }
 
   /* ---- 双通道发布 ---- */
-  .persona-channels {
-    display: grid;
-    gap: 3px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
-  }
-
   .persona-channels li {
     display: flex;
     flex-wrap: wrap;
@@ -1016,11 +1017,6 @@
     cursor: pointer;
   }
 
-  .persona-drawer-close:hover {
-    color: var(--ink-50);
-    border-color: var(--hairline-strong);
-  }
-
   .persona-drawer-close:focus-visible,
   .persona-actions :focus-visible,
   .persona-block :focus-visible {
@@ -1099,11 +1095,7 @@
   }
 
   .persona-steps {
-    display: grid;
     gap: 4px;
-    margin: 0;
-    padding: 0;
-    list-style: none;
   }
 
   .persona-steps li {
@@ -1194,12 +1186,6 @@
     border: 1px solid var(--state-danger-line);
     background: var(--state-danger-bg);
     color: var(--state-danger-fg);
-  }
-
-  .persona-actions {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 6px;
   }
 
   .persona-actions p {

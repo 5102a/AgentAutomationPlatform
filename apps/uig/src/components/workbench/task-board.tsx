@@ -123,10 +123,11 @@ export function TaskBoard({
           {board && <span className="mini-label">{board.tasks.length} 个</span>}
         </div>
         {board?.tasks.length ? (
-          <ul>
+          <ul aria-label="最近任务">
             {board.tasks.map(task => (
               <li key={task.id}>
                 <button
+                  type="button"
                   className={selectedTaskId === task.id ? 'task-link active' : 'task-link'}
                   onClick={() => onSelectTask(task.id)}
                   aria-current={selectedTaskId === task.id ? 'true' : undefined}

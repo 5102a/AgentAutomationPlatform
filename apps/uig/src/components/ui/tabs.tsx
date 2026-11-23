@@ -21,7 +21,7 @@ export function TabsTrigger({ className, ...props }: ComponentProps<typeof TabsP
     <TabsPrimitive.Trigger
       className={cn(
         'inline-flex items-center gap-1.5 rounded-xs border border-transparent px-3 py-1.5',
-        'text-[12.5px] font-semibold text-ink-300 transition-colors duration-150',
+        'text-[var(--fs-caption)] font-semibold text-ink-300 transition-colors duration-150',
         'hover:bg-cyan-400/8 hover:text-ink-100',
         'data-[state=active]:border-cyan-400/34 data-[state=active]:bg-gradient-to-r',
         'data-[state=active]:from-cyan-400/16 data-[state=active]:to-cyan-400/4',

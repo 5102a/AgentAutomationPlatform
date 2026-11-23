@@ -89,7 +89,7 @@ export function CommandPalette({
           <div className="cmdk-input-row">
             <Search aria-hidden="true" size={17} />
             <Command.Input placeholder="搜索视图、任务或操作…" autoFocus />
-            <kbd className="rounded-xs border border-hairline px-1.5 py-0.5 text-[11px] text-ink-400">ESC</kbd>
+            <kbd className="rounded-xs border border-hairline px-1.5 py-0.5 text-[var(--fs-xs)] text-ink-400">ESC</kbd>
           </div>
           <Command.List>
             <Command.Empty className="cmdk-empty">没有匹配的视图、任务或操作。</Command.Empty>

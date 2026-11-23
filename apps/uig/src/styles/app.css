@@ -904,6 +904,24 @@
     color: var(--on-danger);
   }
 
+  /* 键盘焦点：全站统一环由 base 的 `:focus-visible` 给。这里只为「自绘背景、
+     或者父级会裁切」的可点卡片补一条同源令牌的环，保证 Tab 走查每一格都看得见，
+     而不是依赖浏览器默认描边在深色实体面上勉强可见。 */
+  .cmd-trigger:focus-visible,
+  .btn-quick:focus-visible,
+  .task-link:focus-visible,
+  .link-card:focus-visible,
+  .rail-toggle:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
+  }
+
+  /* 侧栏会裁切溢出，环画在盒子内侧才不会被切掉一截。 */
+  .rail-item:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: -2px;
+  }
+
   .full {
     width: 100%;
     margin-top: 2px;
@@ -1363,7 +1381,8 @@
     margin: 0;
   }
 
-  .inbox-list {
+  .inbox-list,
+  .context-list {
     display: grid;
     gap: 10px;
   }
@@ -1601,11 +1620,6 @@
     overflow-wrap: anywhere;
   }
 
-  .context-list {
-    display: grid;
-    gap: 10px;
-  }
-
   .context-card {
     display: grid;
     gap: 8px;
@@ -1710,7 +1724,9 @@
     padding: 19px;
   }
 
-  .trace-actions {
+  /* 动作行：Trace 钻取与策略面板共用同一条右对齐换行规则，只写一次。 */
+  .trace-actions,
+  .auto-policy-actions {
     display: flex;
     align-items: center;
     gap: 8px;
@@ -2048,14 +2064,6 @@
   .platform-runtime,
   .dev-tracks {
     padding: 19px;
-  }
-
-  .auto-policy-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-wrap: wrap;
-    justify-content: flex-end;
   }
 
   .auto-policy-hint,
@@ -3119,6 +3127,7 @@
   }
 }
 
+/* 窄屏断点收在一处（原先分成两个同参数块，`.inbox-grid.two-col` 被写了两遍）。 */
 @media (max-width: 1180px) {
   .layout {
     grid-template-columns: minmax(0, 1fr);
@@ -3131,9 +3140,7 @@
   .inbox-grid.two-col {
     grid-template-columns: 1fr;
   }
-}
 
-@media (max-width: 1180px) {
   .app-frame {
     grid-template-columns: 64px minmax(0, 1fr);
   }
@@ -3187,10 +3194,6 @@
 
   .steps {
     grid-template-columns: repeat(2, minmax(0, 1fr));
-  }
-
-  .inbox-grid.two-col {
-    grid-template-columns: 1fr;
   }
 
   .inbox-review-card {

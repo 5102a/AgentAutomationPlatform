@@ -13,7 +13,7 @@ import { cn } from './cn.ts';
  */
 const buttonVariants = cva(
   cn(
-    'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-sm text-[13px] font-semibold',
+    'inline-flex items-center justify-center gap-2 whitespace-nowrap rounded-sm text-[var(--fs-base)] font-semibold',
     'transition-[background,border-color,color,box-shadow,transform] duration-150 ease-out',
     'disabled:pointer-events-none disabled:opacity-50',
     '[&_svg]:size-4 [&_svg]:shrink-0',
@@ -31,8 +31,8 @@ const buttonVariants = cva(
       },
       size: {
         default: 'h-9 px-3.5 py-2',
-        sm: 'h-7.5 px-2.5 py-1 text-[11.5px] rounded-xs',
-        lg: 'h-10 px-5 py-2.5 text-[13.5px]',
+        sm: 'h-7.5 px-2.5 py-1 text-[var(--fs-xs)] rounded-xs',
+        lg: 'h-10 px-5 py-2.5 text-[var(--fs-body)]',
         icon: 'size-9 p-0',
       },
       block: {
@@ -50,9 +50,18 @@ export interface ButtonProps
   asChild?: boolean;
 }
 
-export function Button({ className, variant, size, block, asChild = false, ...props }: ButtonProps) {
+export function Button({ className, variant, size, block, asChild = false, type, ...props }: ButtonProps) {
   const Component = asChild ? Slot : 'button';
-  return <Component className={cn(buttonVariants({ variant, size, block }), className)} {...props} />;
+  // 原生按钮默认 `type` 是 `submit`：任何放进 `<form>` 的次级动作按钮都会顺手提交表单。
+  // 这里显式把默认值钉成 `button`；需要提交的调用点自己传 `type="submit"`。
+  // `asChild` 渲染的是调用方的元素（常见是 `<a>`），不能注入 `type`。
+  return (
+    <Component
+      className={cn(buttonVariants({ variant, size, block }), className)}
+      {...(asChild ? {} : { type: type ?? 'button' })}
+      {...props}
+    />
+  );
 }
 
 export { buttonVariants };

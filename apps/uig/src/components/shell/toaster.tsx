@@ -19,10 +19,12 @@ export function Toaster() {
       gap={10}
       toastOptions={{
         classNames: {
+          // 实体暗面 + 令牌阴影：并列在底栏的常驻回执不做实时背景模糊，颜色只取
+          // `@theme` 映射出来的表面令牌，不写裸 rgba。
           toast:
-            'rounded-md border border-[var(--hairline-strong)] bg-[rgba(10,15,25,0.96)] backdrop-blur-md text-ink-100 shadow-[0_28px_60px_-28px_rgba(0,0,0,0.95)]',
-          title: 'text-[13px] font-semibold text-ink-50',
-          description: 'text-[12px] text-ink-300',
+            'rounded-md border border-[var(--hairline-strong)] bg-obsidian-900/95 text-ink-100 shadow-[var(--shadow-popover)]',
+          title: 'text-[var(--fs-base)] font-semibold text-ink-50',
+          description: 'text-[var(--fs-sm)] text-ink-300',
           actionButton: 'rounded-xs bg-cyan-400/16 text-cyan-300 border border-cyan-400/30',
           cancelButton: 'rounded-xs bg-obsidian-700/90 text-ink-300',
           closeButton: 'bg-obsidian-800 border border-hairline-strong text-ink-300',

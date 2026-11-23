@@ -14,7 +14,8 @@ export function CardHeader({ className, ...props }: ComponentProps<'header'>) {
 }
 
 export function CardTitle({ className, ...props }: ComponentProps<'h2'>) {
-  return <h2 className={cn('text-[17px] font-[640] tracking-[-0.008em] text-ink-100', className)} {...props} />;
+  // 17px 落在 --fs-md（16px）与 --fs-lg（20px）之间，标题卡位取 --fs-md 并以字重提层级。
+  return <h2 className={cn('text-[var(--fs-md)] font-[640] tracking-[-0.008em] text-ink-100', className)} {...props} />;
 }
 
 export function CardDescription({ className, ...props }: ComponentProps<'p'>) {

@@ -12,8 +12,9 @@ export function TooltipContent({ className, sideOffset = 6, ...props }: Componen
       <TooltipPrimitive.Content
         sideOffset={sideOffset}
         className={cn(
-          'z-[90] max-w-[280px] rounded-sm border border-cyan-400/26 bg-obsidian-850/97 px-2.5 py-1.5',
-          'text-[11.5px] font-medium text-ink-100 shadow-[0_18px_40px_-22px_rgba(0,0,0,0.95)] backdrop-blur-md',
+          'z-[var(--z-toast)] max-w-[280px] rounded-sm border border-cyan-400/26 bg-obsidian-850/97 px-2.5 py-1.5',
+          // ACP §2.0：阴影与字号一律取令牌，不做实时背景模糊（它与页面同帧合成）。
+          'text-[var(--fs-xs)] font-medium text-ink-100 shadow-[var(--shadow-elevated)]',
           className,
         )}
         {...props}
