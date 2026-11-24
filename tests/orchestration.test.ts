@@ -158,7 +158,7 @@ test('树状主 Agent 编排端到端：工作流发现、人工审批阻断与�
     const tasks = new PgTasks(pool);
     const contexts = new PgSharedContext(pool);
     const approvals = new PgApprovals(pool);
-    app = await createApi(tasks, null, { port, artifactDir, uiDir, contexts, approvals });
+    app = await createApi(tasks, null, { port, artifactDir, uiDir, contexts, approvals, enableLlmBrief: true });
     const client = createClient({
       baseUrl: `http://${authority}`,
       fetch: injectFetch(app, authority),

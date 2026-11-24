@@ -36,7 +36,7 @@ import { PgSharedContext } from '../src/postgres/context.ts';
 import { PgLedger } from '../src/postgres/ledger.ts';
 import { migrate } from '../src/postgres/migrate.ts';
 import { PgRerun } from '../src/postgres/rerun.ts';
-import { PgTasks, TaskConflict, type Workflow } from '../src/postgres/tasks.ts';
+import { ABORTED_STEP_ERROR, PgTasks, TaskConflict, type Workflow } from '../src/postgres/tasks.ts';
 import { PgTraceTree } from '../src/postgres/trace-tree.ts';
 
 /**
@@ -626,9 +626,14 @@ test('中态压测 2：审批休眠释放租约 → 停机重启 → 批量恢�
     assert.equal(
       rejectedDetail.events.filter(event => event.kind === 'task.delegated').length, 0,
       '驳回任务不得留下任何委派事件');
-    assert.equal(
-      rejectedDetail.steps.find(step => step.key === 'verify')?.status, 'queued',
-      '驳回任务的验收步骤不得被执行');
+    // 「不得被执行」的判据不能写成「仍是 queued」：任务一旦因某一步失败而终止，
+    // 同版本其余步骤会被同事务置为 failed 并带上统一的终止原因（见
+    // `ABORTED_STEP_ERROR`），否则它们既不可领取也永不停留终态，整张任务图无法收敛。
+    // 真正要守住的是「没有真的跑过」——attempt 必须仍是 0。
+    const rejectedVerify = rejectedDetail.steps.find(step => step.key === 'verify');
+    assert.equal(rejectedVerify?.status, 'failed', '驳回任务的验收步骤必须随任务进入终态');
+    assert.equal(rejectedVerify?.attempt, 0, '驳回任务的验收步骤不得被执行');
+    assert.equal(rejectedVerify?.error, ABORTED_STEP_ERROR, '终止原因必须如实记录为「未执行」');
     stats.rejectedFrozen += 1;
 
     for (const gate of approvedGates) {

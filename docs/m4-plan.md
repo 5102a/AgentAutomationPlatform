@@ -2,6 +2,11 @@
 
 [知识库入口](README.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M3（v12）详细设计](m3-plan.md) · [现行架构](architecture.md) · [工程 Harness](harness.md) · [操作手册](operations.md) · [路线与差距](roadmap.md) · [发布验收证据](history/releases.md)
 
+<!-- docs:archived-design -->
+
+> **状态：已归档设计记录（仅作历史对照，不代表当前代码）。** 本页记录的是当时的设计与验收事实（本页是 M4（v13）的落地设计与逐项对照记录。）；其中前端工作台 UIG、多版本并行开发与隔离预览、集成合流与 TAP 判据、分级自动放行、领域插件注册中心、并发档位与 Best-of-N 锦标赛已随 `975bc96` 移除，仓库内不再有对应代码。当前能力见[现行架构](architecture.md)与[Harness 的归档口径](harness.md#十七已移除子系统与归档口径)。本页正文中的仓库路径保留当时的形态，`check-docs` 按本声明跳过正文路径校验；链接与锚点仍然全部校验。
+
+
 本文是 M4（v13）的落地设计与文件互斥工单表。承接基线是 v12 双通道不可变上线 `ab18f1326709125af0d8a2c24be5c4b387c370de`，真实回执见[发布验收证据](history/releases.md#回执跟踪)与[结构化回执](evidence/2026-11-21.json)的 `m3FinalVerification`。
 
 > **本文的性质**：第一至八节保留 M4 立项时的**设计与工单表**。文中代码字体书写的路径（例如 `src/postgres/workers.ts`）在 Wave 1 交付前并不存在，因此一律不写成 Markdown 链接，避免制造死链。落地的真实形状、字段名、路由与差异逐条列在[第九节「实际落地对照」](#九实际落地对照v13-wave-11523-收口后核对)——**凡与源码冲突，一律以第九节与源码为准**。

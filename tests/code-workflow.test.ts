@@ -1055,10 +1055,14 @@ test('removeWithRetry：Windows 上用默认 fs.rm 时改写扩展前缀，注�
     assert.deepEqual(seen, [join(scratch, 'injected')], '注入的 remover 必须收到原始路径');
 
     // 2. 真实调用：深层真实目录能被删掉（Windows 上走扩展前缀，POSIX 上走原路径）。
+    //    深度必须按**实际临时根长度**补足：固定 4 层在短 TMPDIR（如 /tmp/aap-…）下
+    //    越不过 260，用例会因为环境而不是因为实现变红。
     const deepRoot = join(scratch, 'deep');
     let deep = deepRoot;
-    for (let index = 0; index < 4; index += 1) {
+    let index = 0;
+    while (join(deep, 'leaf.txt').length <= 260) {
       deep = join(deep, `level_${'w'.repeat(40)}_${index}`);
+      index += 1;
     }
     await mkdir(deep, { recursive: true });
     await writeFile(join(deep, 'leaf.txt'), 'x', 'utf8');

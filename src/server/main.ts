@@ -359,6 +359,35 @@ function spawnHiddenPosix(
   });
 }
 
+/**
+ * 把一次外部命令失败折叠成一条用户可读的消息。
+ *
+ * 超时原因必须排在进程名与 stderr 噪声**之前**：真实事故里 claude 会把
+ * `[claude-code:unrecognized_model]` 写进 stderr（退出码 0 时它只是无害警告），
+ * 旧实现无条件用 stderr 覆盖 `spawnHiddenPosix` 已经给出的超时原因，于是一个
+ * 30 分钟超时被伪装成模型配置错误。这里超时先行，stderr/stdout 只作为后缀证据。
+ *
+ * detail 取 stderr 优先、stdout 兜底，并只保留尾部 600 字符（沿用既有行为：
+ * 长日志的开头通常是无关噪声，真正的原因在末尾）。
+ */
+export function describeCommandFailure(
+  program: string,
+  error: { message?: string; stderr?: unknown; stdout?: unknown },
+): string {
+  // name 只保留最后一段路径：`C:\...\claude.cmd` 与 `/usr/local/bin/claude` 都要读成 claude。
+  const name = program.split(/[\\/]/).pop() || program;
+  const stderrText = typeof error.stderr === 'string' ? error.stderr.trim() : '';
+  const stdoutText = typeof error.stdout === 'string' ? error.stdout.trim() : '';
+  const detail = stderrText !== '' ? stderrText : stdoutText;
+  const tail = detail.length > 600 ? detail.slice(-600) : detail;
+  const message = typeof error.message === 'string' ? error.message.trim() : '';
+  if (message.startsWith('外部命令执行超时')) {
+    return tail === '' ? `${message}（${name}）` : `${message}（${name}）：${tail}`;
+  }
+  if (tail !== '') return `外部命令执行失败（${name}）：${tail}`;
+  return message !== '' ? message : `外部命令执行失败（${name}）`;
+}
+
 // Windows 上所有外部命令都必须走本机启动器：它用 CREATE_NO_WINDOW 持有真实子进程，
 // 保证后台不弹控制台，超时也由 Python 侧先于 Node 触发。POSIX 用 spawn + stdio: ignore
 // 关闭 stdin，避免 headless claude/codex 阻塞等待标准输入。
@@ -404,16 +433,11 @@ function argvRunner(
       return stdout.trim();
     } catch (error) {
       // 取消时抛出取消原因本身，让上层看到「已取消」而不是一条伪造的命令失败。
+      // 这条分支必须优先：取消也可能同时带着 stderr，但用户要看的是「已取消」。
       if (options.signal?.aborted) throw options.signal.reason ?? error;
-      const err = error as { stderr?: unknown; stdout?: unknown; message?: string };
-      const stderrText = typeof err.stderr === 'string' ? err.stderr.trim() : '';
-      const stdoutText = typeof err.stdout === 'string' ? err.stdout.trim() : '';
-      const detail = stderrText !== '' ? stderrText : stdoutText;
-      if (detail !== '') {
-        const tail = detail.length > 600 ? detail.slice(-600) : detail;
-        throw new Error(`外部命令执行失败（${program.split(/[\\/]/).pop() ?? program}）：${tail}`);
-      }
-      throw error;
+      throw new Error(
+        describeCommandFailure(program, error as { message?: string; stderr?: unknown; stdout?: unknown }),
+      );
     }
   };
 }
@@ -912,11 +936,10 @@ export const POOL_MAX_CEILING = 128;
 /**
  * 显式 `AAP_PG_POOL_MAX` 的合法下界（与设计稿 2.3 的 `1..128` 同口径）。
  *
- * 为什么不是 8：`track-preview.ts` 的 `buildPreviewEnv` **硬编码**给预览实例
- * `AAP_PG_POOL_MAX=2`（「api + worker 各 2 条连接足够，避免打爆便携 PG」）。把下界
- * 提到 8 会让每一次预览启动都在 `resolvePoolMax` 抛错——实测
- * `dev-tracks-preview.test.ts` 的两个并行预览用例立即失败。要改成 8 必须先改那个
- * 硬编码的 2，而 `src/orchestration/track-preview.ts` 不在本工单的白名单里。
+ * 为什么不是 8：历史上多版本隔离预览会给单个预览实例硬编码 `AAP_PG_POOL_MAX=2`
+ * （api + worker 各 2 条连接足够，避免打爆便携 PG），下界提到 8 会让预览启动直接抛错。
+ * 预览子系统已移除（`975bc96`），但下界保持 1 仍有实际意义：小连接池（隔离测试库、
+ * 单连接调试）必须能被显式配置，且 `resolvePoolMax` 的入参校验不应把合法值判成越界。
  */
 export const POOL_MAX_FLOOR = 1;
 
@@ -1367,6 +1390,8 @@ async function main(): Promise<void> {
       // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
       // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
       const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
+      // LLM 摘要同理：API 与 Worker 必须看同一个开关，否则派单成功却永远无人领取。
+      const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
       if (mode === 'api') {
         const port = Number(process.env.AAP_PORT ?? DEFAULT_PRODUCTION_PORT);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
@@ -1374,6 +1399,7 @@ async function main(): Promise<void> {
           port, artifactDir,
           ...(process.env.AAP_UI_DIR ? { uiDir: process.env.AAP_UI_DIR } : {}),
           contexts, approvals, rerun, traceTree, enableCodeWorkflows: codeWorkflowEnabled,
+          enableLlmBrief: llmBriefEnabled,
           workers,
           // 只读投影需要独立连接池：它要在自己的连接上开 REPEATABLE READ READ ONLY
           // 事务，不能借用写路径的连接语义。
@@ -1397,7 +1423,6 @@ async function main(): Promise<void> {
           runRoot: resolve(runRoot ?? '.'), title, artifactDir,
           ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
         };
-        const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
         // 受控编码的隔离工作树与只读评审都以仓库根为基线；执行入口默认 claude-code +
         // deepseek-v4.1-flash + medium，Windows 上原生启动器要求绝对 pythonw 路径。
         const repoRoot = process.env.AAP_CODE_REPO_ROOT

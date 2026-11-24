@@ -357,9 +357,13 @@ async function checkCore(root, report) {
 }
 
 async function checkUig(root, report) {
+  const uiRoot = join(root, 'apps', 'uig', 'src');
+  // 前端工作台已移除（`975bc96`）：目录不存在时这条护栏没有可检查的对象，
+  // 直接返回 0，由汇总行说明「未检出」而不是打印一个容易被误读的「源文件 0 个」。
+  const present = await stat(uiRoot).then(entry => entry.isDirectory(), () => false);
+  if (!present) return null;
   const serviceRoot = join(root, 'src');
-  const files = await walk(join(root, 'apps', 'uig', 'src'),
-    name => name.endsWith('.ts') || name.endsWith('.tsx'));
+  const files = await walk(uiRoot, name => name.endsWith('.ts') || name.endsWith('.tsx'));
   for (const file of files) {
     const shown = shownPath(root, file);
     for (const specifier of specifiers(await readFile(file, 'utf8'))) {
@@ -585,7 +589,9 @@ async function main() {
   }
   console.log(
     `工程 Harness 检查通过：入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
-    + `core 源文件 ${coreFiles} 个、UIG 源文件 ${uigFiles} 个、迁移 ${migrations} 份`
+    + `core 源文件 ${coreFiles} 个、`
+    + (uigFiles === null ? '前端工作台未检出（已移除）、' : `UIG 源文件 ${uigFiles} 个、`)
+    + `迁移 ${migrations} 份`
     + '（零停机静态门禁通过）、'
     + `通用层文件 ${generalFiles} 个、业务层文件 ${businessFiles} 个、`
     + `通用 Memory 条目 ${generalEntries} 条。`,

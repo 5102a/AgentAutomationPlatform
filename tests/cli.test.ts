@@ -689,3 +689,56 @@ test('runCli：命令域级 --help 返回子命令详细参数，submit 自动�
   assert.equal(code, EXIT_OK, submitIo.err);
   assert.equal(receivedKey, 'a1b2c3d4-e5f6-4789-abcd-0123456789ef');
 });
+
+test('aap task get 接受状态表格里的短 ID：唯一时解析为完整 UUID，不唯一或不存在时 fail-closed', async () => {
+  const FULL = '10f7a2b5-cc50-4f3c-a716-1d17f42de127';
+  const OTHER = '10f7a2b5-cc51-4f3c-a716-1d17f42de128';
+  const listBody = [
+    { id: FULL, title: 'A', workflow: 'local.jsonl-summary.v1', status: 'running', version: 1, updatedAt: '2026-11-24T11:28:17.000Z' },
+    { id: OTHER, title: 'B', workflow: 'local.jsonl-summary.v1', status: 'queued', version: 1, updatedAt: '2026-11-24T11:29:17.000Z' },
+  ];
+  const seen: string[] = [];
+  const mockFetch: typeof fetch = async input => {
+    const path = new URL(String(input)).pathname;
+    seen.push(path);
+    if (path === '/api/v1/tasks') return Response.json(listBody);
+    if (path === `/api/v1/tasks/${FULL}`) {
+      return Response.json({
+        task: listBody[0], steps: [], delivery: null, cursor: 0,
+      });
+    }
+    return Response.json({ message: '未找到' }, { status: 404 });
+  };
+
+  // 1. 12 位截断前缀（与 aap status 表格展示形态一致）能被解析并命中完整 UUID。
+  const okIo = capture();
+  assert.equal(await runCli(['task', 'get', '10f7a2b5-cc50', '--json'], { ...okIo, fetch: mockFetch }), EXIT_OK, okIo.err);
+  assert.equal(JSON.parse(okIo.out).task.id, FULL);
+  assert.deepEqual(seen, ['/api/v1/tasks', `/api/v1/tasks/${FULL}`]);
+
+  // 2. 完整 UUID（大小写不敏感）不触发列表请求，直接命中。
+  seen.length = 0;
+  const fullIo = capture();
+  assert.equal(await runCli(['task', 'get', FULL.toUpperCase(), '--json'], { ...fullIo, fetch: mockFetch }), EXIT_OK, fullIo.err);
+  assert.equal(JSON.parse(fullIo.out).task.id, FULL);
+  assert.deepEqual(seen, [`/api/v1/tasks/${FULL}`]);
+
+  // 3. 前缀命中多个：明确拒绝并列出候选，绝不擅自挑一个。
+  const ambiguousIo = capture();
+  assert.equal(await runCli(['task', 'get', '10f7a2b5', '--json'], { ...ambiguousIo, fetch: mockFetch }), EXIT_USAGE);
+  assert.match(ambiguousIo.err, /不唯一/);
+  assert.match(ambiguousIo.err, new RegExp(FULL));
+  assert.match(ambiguousIo.err, new RegExp(OTHER));
+
+  // 4. 前缀命中 0 个：明确报找不到，并提示当前可见任务数。
+  const missingIo = capture();
+  assert.equal(await runCli(['task', 'get', 'deadbeef', '--json'], { ...missingIo, fetch: mockFetch }), EXIT_USAGE);
+  assert.match(missingIo.err, /找不到以 deadbeef 开头/);
+  assert.match(missingIo.err, /2 个任务/);
+
+  // 5. 根本不是 ID：在发请求之前就按用法错误拒绝。
+  seen.length = 0;
+  const bogusIo = capture();
+  assert.equal(await runCli(['task', 'get', 'not-a-task-id', '--json'], { ...bogusIo, fetch: mockFetch }), EXIT_USAGE);
+  assert.deepEqual(seen, []);
+});

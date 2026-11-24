@@ -479,9 +479,23 @@ export function parseLeadOrchestrateInput(input: unknown): ParsedLeadOrchestrate
 
 /**
  * 供 HTTP 创建与重规划边界复用的纯校验函数。
+ *
+ * 第二参数是该实例**真正能派发**的子工作流集合。派单边界必须知道运行时能力，
+ * 因为编排主任务从不校验子任务是否有人认领：子任务落库后直接进入 queued，等
+ * 对应工作流的 Worker 能力来领取。若声明的子工作流在当前进程里没有挂载（例如
+ * `local.llm-brief.*` 只在 `AAP_LLM_BRIEF_ENABLED=1` 时才由 Worker 挂载），那条
+ * 子任务会永久 queued，主任务最后以 `delivery_missing` 失败——而调用方在派单时
+ * 只看到「已受理」，要到很久之后才发现整棵树没跑起来。因此把能力门禁提前到入参
+ * 阶段：只要有一个子任务的 workflow 不在允许集合内，直接拒绝派单。
  */
-export function acceptsLeadOrchestrateInput(input: unknown): boolean {
+export function acceptsLeadOrchestrateInput(
+  input: unknown,
+  allowedSubtasks: readonly string[] = LEAD_SUBTASK_WORKFLOWS,
+): boolean {
   if (!Check(leadOrchestrateInput, input)) return false;
+  // 形状校验通过后才有 `subtasks[].workflow` 可读；顶层 Schema 仍是白名单的
+  // 字面量联合，这里只额外收窄「本实例已开启」这一层。
+  if (input.subtasks.some(item => !allowedSubtasks.includes(item.workflow))) return false;
   try {
     parseLeadOrchestrateInput(input);
     return true;

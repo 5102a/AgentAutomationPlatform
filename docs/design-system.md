@@ -1,6 +1,10 @@
 # UIG 设计系统
 
-[知识库入口](README.md) · [工程 Harness](harness.md#十七uig-设计系统护栏wave-b对标-acp-2--4--8) · [现行架构](architecture.md)
+[知识库入口](README.md) · [工程 Harness 的归档口径](harness.md#十七已移除子系统与归档口径) · [现行架构](architecture.md)
+
+<!-- docs:archived-design -->
+
+> **状态：已归档设计记录。** 本页描述的是已移除的前端工作台 UIG 设计系统（`apps/uig/`，随 `975bc96` 移除），当前仓库没有对应代码与静态守卫。保留原因是它记录了当时的设计令牌口径与验收判据；如需重建前端，按本页令牌重新落地，并同时恢复 `harness-check` 里的设计系统守卫。
 
 本页是 UIG（工作台）样式层的唯一目录：颜色、字号、间距、层级与阴影只在
 tokens.css 定义，5 份页面样式表只消费令牌。口径对标

@@ -2,6 +2,11 @@
 
 [知识库入口](README.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M4（v13）详细设计](m4-plan.md) · [M3（v12）详细设计](m3-plan.md) · [现行架构](architecture.md) · [工程 Harness](harness.md) · [操作手册](operations.md) · [路线与差距](roadmap.md) · [发布验收证据](history/releases.md)
 
+<!-- docs:archived-design -->
+
+> **状态：已归档设计记录（仅作历史对照，不代表当前代码）。** 本页记录的是当时的设计与验收事实（本页是 M5（v14）的高并发、多版本并行开发与集成合流设计记录。）；其中前端工作台 UIG、多版本并行开发与隔离预览、集成合流与 TAP 判据、分级自动放行、领域插件注册中心、并发档位与 Best-of-N 锦标赛已随 `975bc96` 移除，仓库内不再有对应代码。当前能力见[现行架构](architecture.md)与[Harness 的归档口径](harness.md#十七已移除子系统与归档口径)。本页正文中的仓库路径保留当时的形态，`check-docs` 按本声明跳过正文路径校验；链接与锚点仍然全部校验。
+
+
 本文是 M5（v14）的落地设计与**文件互斥工单表**。承接基线是 v13 双通道不可变上线 `868f8cbbf1817631ddb1c6ba6ac8b53faf647126`（主发行 219 文件、UIG 独立通道 `e443cf6e…13ebb4`、迁移 `014` 已对生产库只追加落地），回执见[发布验收证据](history/releases.md)的 M4 行与[结构化回执](evidence/2026-11-21.json)的 `m4FinalVerification`。
 
 > **本文的性质**：第一至五节是**设计与工单表**。文中以代码字体书写的路径（例如 `src/postgres/dev-tracks.ts`、`migrations/015_feature_tracks_and_integration.sql`）在对应波次交付前**并不存在**，因此一律不写成 Markdown 链接，避免制造死链；已存在的文件使用仓库相对链接，并由 `node scripts/check-docs.mjs` 与 `node scripts/check-harness.mjs` 核验。

@@ -63,6 +63,12 @@ export interface CreateApiOptions {
    */
   enableCodeWorkflows?: boolean;
   /**
+   * 是否对外暴露 `local.llm-brief.v1`。默认关闭：Worker 只有
+   * `AAP_LLM_BRIEF_ENABLED=1` 时才挂载 `local.llm-brief.*` 能力，未挂载就注册
+   * 工作流只会让派单成功、任务永远 queued。理由与 `enableCodeWorkflows` 相同。
+   */
+  readonly enableLlmBrief?: boolean;
+  /**
    * 只读连接池遥测的来源（M6 Phase 0）。传进程内的 `pg.Pool` 后，
    * `GET /api/v1/observability` 追加 `databasePool`：三个计数直接取自该池的实时
    * getter，实例上限来自一次带缓存的只读 `SHOW max_connections`。

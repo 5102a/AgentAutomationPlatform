@@ -486,3 +486,77 @@ test('guardrail rejects over-capacity or entity-bearing general memory entries',
     await dispose(base);
   }
 });
+
+// ---------------------------------------------------------------------------
+// docs-check：正文里的库内路径
+//
+// 链接校验挡不住 `` `src/foo.ts` `` 这种正文引用——上一轮裁剪之后正是它留下了
+// 大量指向已删除子系统的路径。这里锁定三条语义，避免以后把它改回「只看链接」：
+// 1. 普通文档里写一个不存在的路径 → 失败；
+// 2. 同行显式写出「已归档 / 已移除」→ 放行（归档说明必须能引用被删对象）；
+// 3. 头部声明 `<!-- docs:archived-design -->` 的历史文档 → 正文路径整体跳过，
+//    但链接与锚点仍然校验。
+// ---------------------------------------------------------------------------
+const docsScript = (folder: string) => join(folder, 'scripts', 'check-docs.mjs');
+
+function runDocs(folder: string): Promise<Run> {
+  return new Promise<Run>(resolve => {
+    execFile(process.execPath, [docsScript(folder)], { windowsHide: true, encoding: 'utf8' },
+      (error, stdout, stderr) => {
+        const output = `${stdout}${stderr}`;
+        if (!error) return resolve({ code: 0, output });
+        const code = typeof error.code === 'number' ? error.code : 1;
+        resolve({ code, output: `${output}${error.message}` });
+      });
+  });
+}
+
+// `copyRepository` 刻意跳过 `.env*`（环境文件不属于静态契约），但文档会引用
+// `.env.example` 作为配置模板。docs-check 校验的是「路径存在」，因此副本里补回它。
+async function restoreEnvExample(folder: string): Promise<void> {
+  await writeFile(join(folder, '.env.example'), await readFile(join(root, '.env.example'), 'utf8'), 'utf8');
+}
+
+test('docs-check rejects an inline repo path that no longer exists', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    await restoreEnvExample(folder);
+    const baseline = await runDocs(folder);
+    assert.equal(baseline.code, 0, baseline.output);
+
+    const target = join(folder, 'docs', 'agent-workflow.md');
+    const source = await readFile(target, 'utf8');
+    await writeFile(target, `${source}\n入口在 \`src/orchestration/removed-module.ts\`。\n`, 'utf8');
+    const blocked = await runDocs(folder);
+    assert.notEqual(blocked.code, 0, blocked.output);
+    assert.match(blocked.output, /src\/orchestration\/removed-module\.ts/);
+    assert.match(blocked.output, /已归档/);
+
+    // 同一行显式标注归档即放行：归档说明本来就必须能写出被删对象的路径。
+    await writeFile(target,
+      `${source}\n入口 \`src/orchestration/removed-module.ts\` 已归档（合并进 code-workflow.ts）。\n`, 'utf8');
+    const annotated = await runDocs(folder);
+    assert.equal(annotated.code, 0, annotated.output);
+
+    // 头部声明归档设计记录的文件整体跳过正文路径，但正文路径之外的链接仍然校验。
+    const archived = await copyRepository();
+    try {
+      await restoreEnvExample(archived.root);
+      const plan = join(archived.root, 'docs', 'm2-plan.md');
+      const body = await readFile(plan, 'utf8');
+      assert.match(body, /docs:archived-design/, '归档文档必须保留显式声明');
+      await writeFile(plan, `${body}\n设计时的入口 \`src/orchestration/legacy-only.ts\`。\n`, 'utf8');
+      const skipped = await runDocs(archived.root);
+      assert.equal(skipped.code, 0, skipped.output);
+      // 同一份文件里坏掉的 Markdown 链接仍然要报错。
+      await writeFile(plan, `${body}\n[坏链接](../src/orchestration/legacy-only.ts)\n`, 'utf8');
+      const brokenLink = await runDocs(archived.root);
+      assert.notEqual(brokenLink.code, 0, brokenLink.output);
+      assert.match(brokenLink.output, /legacy-only\.ts/);
+    } finally {
+      await dispose(archived.base);
+    }
+  } finally {
+    await dispose(base);
+  }
+});

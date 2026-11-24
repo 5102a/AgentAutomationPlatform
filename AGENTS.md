@@ -33,4 +33,4 @@
 - `build` 编译两个包与服务端及 CLI。`test` 跑核心、CLI DAG 和真实 PostgreSQL 测试。数据库测试使用显式的 `AAP_TEST_DATABASE_URL`。
 - `docs-check` 校验文档链接；`harness-check` 运行 [scripts/check-harness.mjs](scripts/check-harness.mjs)，静态核对文档入口、Skills frontmatter、依赖红线（core 零第三方依赖）与迁移登记。两者任一报错都先修复再交付，回归见 [tests/harness.test.ts](tests/harness.test.ts)。
 - 自改进从一条真实 Trace 选一个可验证的问题。对基线创建隔离工作树，保留补丁和测试结果。实际提交、迁移、付费、发布与授权各自遵循所在领域的决定规则。
-- 本项目的工作台验收只影响平台自己的任务。ACP 的成片确认、发布和付款由 ACP 的权威入口处理。
+- 本项目的交付验收只影响平台自己的任务（前端工作台已移除，观测入口是 `aap status`）。ACP 的成片确认、发布和付款由 ACP 的权威入口处理。

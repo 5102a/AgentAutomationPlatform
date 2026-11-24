@@ -384,7 +384,22 @@ function startWorker(
   };
 }
 
+/**
+ * 进程是否存活。Windows 用 `tasklist`（无第三方依赖、不弹窗）；POSIX 用
+ * `process.kill(pid, 0)`。**绝不能只写 Windows 分支**：`tasklist.exe` 在 macOS /
+ * Linux 上必然 ENOENT，若把 ENOENT 当成「进程已死」，`killHard` 会在真正杀掉子进程
+ * 之前就宣布完成，僵尸租约接管用例于是永远等不到「Worker 失联」——一条平台相关的假红。
+ */
 function pidAlive(pid: number): Promise<boolean> {
+  if (process.platform !== 'win32') {
+    try {
+      process.kill(pid, 0);
+      return Promise.resolve(true);
+    } catch (error) {
+      // EPERM = 进程存在但当前用户无权发信号；ESRCH = 已消失。
+      return Promise.resolve((error as NodeJS.ErrnoException).code === 'EPERM');
+    }
+  }
   return new Promise(resolve => {
     execFile(join(SYSTEM32, 'tasklist.exe'), ['/FI', `PID eq ${pid}`, '/NH', '/FO', 'CSV'],
       { windowsHide: true, encoding: 'utf8' }, (error, stdout) => {
@@ -398,11 +413,13 @@ function pidAlive(pid: number): Promise<boolean> {
 async function killHard(target: Spawned): Promise<void> {
   const until = Date.now() + 20_000;
   let killed = false;
-  // taskkill /F /T 是权威的整树终止；退出事件确认后才算真的死透。
-  await new Promise<void>(resolve => {
-    execFile(join(SYSTEM32, 'taskkill.exe'), ['/PID', String(target.pid), '/T', '/F'],
-      { windowsHide: true }, () => resolve());
-  });
+  if (process.platform === 'win32') {
+    // taskkill /F /T 是 Windows 上权威的整树终止。
+    await new Promise<void>(resolve => {
+      execFile(join(SYSTEM32, 'taskkill.exe'), ['/PID', String(target.pid), '/T', '/F'],
+        { windowsHide: true }, () => resolve());
+    });
+  }
   while (Date.now() < until && !killed) {
     const state = await Promise.race([target.exited.then(() => true), pause(200).then(() => false)]);
     if (state) {
@@ -622,13 +639,21 @@ test('多进程压测 1：3 进程抢单 + 在途强杀 1 个 → 僵尸租约�
           + `survivors=${survivors.map(entry => `${entry.workerId}:${entry.alive ? 'alive' : 'dead'}`).join(',')}`,
       };
     });
+    // 对账基准必须在**进程死透之后、回收之前**取：此时该 Worker 的心跳与租约都已冻结，
+    // 行数不会再变。用强杀前那一次查询的 `liveStepIds.size` 当基准会漏掉「快照与强杀之间
+    // 又领了一个步骤」的窗口（曾出现 2 !== 1 的假红）。
+    const { rows: [frozen] } = await f.pool.query<{ n: number }>(
+      'SELECT count(*)::int AS n FROM worker_step_leases WHERE worker_id=$1', [victim.workerId]);
+    const frozenLeaseCount = frozen!.n;
+    assert.ok(frozenLeaseCount >= liveStepIds.size,
+      '死透之后的租约数不得少于强杀前仍在途的租约数');
     const reaped = await f.registry.reapDeadWorkerLeases({ staleAfterMs: STALE_AFTER_MS });
     const reapedAt = Date.now();
     assert.deepEqual(reaped.reapedWorkers, [victim.workerId], '只允许回收被强杀的那一个');
-    // 回收计数必须精确等于「强杀瞬间仍然活着的那些租约」：多算说明动了别人的租约，
-    // 少算说明僵尸租约没被交还。两者当次都已核对过，这里做精确对账。
-    assert.equal(reaped.releasedStepCount, liveStepIds.size,
-      '交还的僵尸租约数必须精确等于强杀瞬间仍然有效的在途租约数');
+    // 回收计数必须精确等于该 Worker 死亡瞬间名下的全部租约：多算说明动了别人的租约，
+    // 少算说明僵尸租约没被交还。
+    assert.equal(reaped.releasedStepCount, frozenLeaseCount,
+      '交还的僵尸租约数必须精确等于死亡瞬间该 Worker 名下的全部租约数');
     assert.ok(reaped.releasedStepCount >= 1, '必须真的交还了在途租约');
     // 精确接管：它名下的所有权映射被清空，慢步骤也包含在被交还之列。
     const { rows: [leftover] } = await f.pool.query<{ n: number }>(

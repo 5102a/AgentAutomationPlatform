@@ -15,6 +15,7 @@ import {
   type StatusDagSnapshot,
 } from '../dag.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
+import { resolveTaskId } from '../task-id.ts';
 
 /**
  * 系统观测与工作流发现命令域（全部经 `@aap/sdk` 调用）：
@@ -144,7 +145,9 @@ export async function runStatus(
   const limit = flagNonNegativeInt(parsed, 'limit', { min: 1, max: 50 }) ?? DEFAULT_STATUS_LIMIT;
   const intervalMs = flagNonNegativeInt(parsed, 'interval', { min: 200 }) ?? DEFAULT_WATCH_INTERVAL_MS;
   const maxTicks = flagNonNegativeInt(parsed, 'max-ticks', { min: 1 });
-  const taskId = flagString(parsed, 'task') ?? action;
+  // 接受 `aap status` 表格里展示的短 ID：状态面与操作面必须自洽（见 src/cli/task-id.ts）。
+  const rawTaskId = flagString(parsed, 'task') ?? action;
+  const taskId = rawTaskId === undefined ? undefined : await resolveTaskId(ctx, rawTaskId);
 
   if (!watch) {
     const snapshot = await collectStatusSnapshot(ctx, {

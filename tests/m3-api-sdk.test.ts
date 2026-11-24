@@ -85,7 +85,7 @@ interface ApiFixture {
   readonly backend: ReturnType<typeof localBackend>;
   app: Awaited<ReturnType<typeof createApi>> | null;
   client: ReturnType<typeof createClient> | null;
-  start(options?: { enableCodeWorkflows?: boolean; withRepositories?: boolean }): Promise<ReturnType<typeof createClient>>;
+  start(options?: { enableCodeWorkflows?: boolean; enableLlmBrief?: boolean; withRepositories?: boolean }): Promise<ReturnType<typeof createClient>>;
   teardown(): Promise<void>;
 }
 
@@ -134,6 +134,7 @@ async function fixture(): Promise<ApiFixture> {
           ? {}
           : { contexts, approvals, rerun, traceTree: f.traceTree }),
         enableCodeWorkflows: options.enableCodeWorkflows === true,
+        enableLlmBrief: options.enableLlmBrief === true,
         workflows: [
           // 合成单步工作流：只用于 Trace 用例造出根/子结构，能力由测试驱动。
           {
@@ -814,6 +815,65 @@ test('v12e2 受控编码工作流：开启时经 SDK 发现，越界与 TCB 输�
       const reply = await dispatch(input, 'agent.code-review.v1');
       assert.equal(reply.statusCode, 400, JSON.stringify(input));
     }
+  } finally {
+    await f.teardown();
+  }
+});
+
+test('v12e2 LLM 摘要工作流：默认不注册，能力位开启后才出现在发现列表', { skip }, async () => {
+  const f = await fixture();
+  try {
+    // 默认关闭：Worker 只在 AAP_LLM_BRIEF_ENABLED=1 时挂载 local.llm-brief.* 能力，
+    // 无条件注册只会让派单成功、任务永远 queued。
+    const closed = await f.start();
+    const closedIds = (await closed.listWorkflows()).map(item => item.id);
+    assert.equal(closedIds.includes('local.llm-brief.v1'), false, closedIds.join(','));
+    // 同一份 API 仍需保留永远在的 JSON 行汇总与主 Agent 编排。
+    assert.ok(closedIds.includes('local.jsonl-summary.v1'), closedIds.join(','));
+    assert.ok(closedIds.includes('agent.lead-orchestrate.v1'), closedIds.join(','));
+
+    // 开启后才暴露：能力位与 Worker 挂载条件对齐。
+    const enabled = await f.start({ enableLlmBrief: true });
+    const ids = (await enabled.listWorkflows()).map(item => item.id);
+    assert.ok(ids.includes('local.llm-brief.v1'), ids.join(','));
+  } finally {
+    await f.teardown();
+  }
+});
+
+test('v12e2 主 Agent 编排子任务：未开启的 LLM 摘要在派单边界即被拒', { skip }, async () => {
+  const f = await fixture();
+  try {
+    // 主 Agent 编排永远注册，但它的子工作流必须按运行时能力收窄：默认装配下
+    // `local.llm-brief.v1` 没有 Worker 能力挂载，收下这单只会让子任务永久 queued
+    // （主任务最终以 delivery_missing 失败），调用方却只看到「已受理」。
+    const leadInput = {
+      projectId: 'proj-m3',
+      subtasks: [
+        {
+          key: 'brief',
+          title: '生成摘要',
+          workflow: 'local.llm-brief.v1',
+          input: { prompt: '用一句话总结本次改动。' },
+        },
+      ],
+    };
+    const closed = await f.start();
+    await assert.rejects(
+      closed.createTask(
+        { workflow: 'agent.lead-orchestrate.v1', title: '关闭态编排', input: leadInput },
+        randomUUID(),
+      ),
+      (error: unknown) => error instanceof ApiError && error.status === 400,
+    );
+
+    // 开启能力位后同一份输入被受理：派单边界与能力位由同一个 options 派生。
+    const enabled = await f.start({ enableLlmBrief: true });
+    const accepted = await enabled.createTask(
+      { workflow: 'agent.lead-orchestrate.v1', title: '开启态编排', input: leadInput },
+      randomUUID(),
+    );
+    assert.ok(typeof accepted.id === 'string' && accepted.id.length > 0, JSON.stringify(accepted));
   } finally {
     await f.teardown();
   }

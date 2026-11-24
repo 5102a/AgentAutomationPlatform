@@ -13,6 +13,7 @@ import {
 } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitJson, emitResult, renderTable, shortId } from '../format.ts';
+import { taskIdFromArgs } from '../task-id.ts';
 
 /**
  * 任务全生命周期命令域（全部经 `@aap/sdk` 调用）：
@@ -80,7 +81,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'get' || sub === 'show') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const detail = await ctx.client.getTask(id);
     emitResult(ctx, detail, formatTaskDetail(detail));
     return;
@@ -126,7 +127,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'tree') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const tree = await ctx.client.getTaskTree(id);
     const lines: string[] = [
       `任务树根：${tree.task.id}（${tree.task.title}）· 总任务 ${tree.totalTasks} · 最大深度 ${tree.maxDepth}`,
@@ -145,7 +146,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'trace') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const maxDepth = flagInt(args, 'max-depth');
     const maxNodes = flagInt(args, 'max-nodes');
     const snapshot = await ctx.client.getTraceTree(id, {
@@ -172,7 +173,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'routing') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const projectId = requireFlagString(args, 'project', '项目 ID');
     const routing = await ctx.client.getRoutingDecision(id, projectId);
     emitResult(
@@ -184,7 +185,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'rerun-plan') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const fromVersion = flagInt(args, 'from-version');
     const plan = await ctx.client.getRerunPlan(id, fromVersion);
     const table = renderTable(
@@ -196,7 +197,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'rerun') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     let fromVersion = flagInt(args, 'from-version');
     if (fromVersion === undefined) {
       const detail = await ctx.client.getTask(id);
@@ -212,7 +213,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'replan') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const detail = await ctx.client.getTask(id);
     const version = flagInt(args, 'version') ?? detail.task.version;
     const inputOverride = await readJsonObjectFlag(args, 'input', { required: false, stdin: ctx.stdin });
@@ -229,7 +230,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'decide') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const decision = requireFlagString(args, 'decision', 'accept 或 reject');
     if (decision !== 'accept' && decision !== 'reject') {
       throw new CliUsageError(`--decision 必须是 accept 或 reject，收到：${decision}`);
@@ -250,7 +251,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'preview') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     let version = flagInt(args, 'version');
     if (version === undefined) {
       const detail = await ctx.client.getTask(id);
@@ -289,7 +290,7 @@ export async function runTaskCommand(
   }
 
   if (sub === 'watch') {
-    const id = requireArg(rest[0], 'taskId');
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
     const after = flagInt(args, 'after') ?? 0;
     if (after < 0) {
       throw new CliUsageError(`--after 必须是非负整数，收到：${after}`);

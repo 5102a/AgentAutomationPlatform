@@ -269,13 +269,18 @@ export function isTcbProtected(relativePath: string): boolean {
 }
 
 // 自改进只能落在受限的可变层：general 训练通用 harness 资产，repo-aap 训练本仓库
-// 资产，uig 承载工作台受控自迭代，business 预留给 M3 业务 Task-Agent Harness 子轨。
-// 任何越界、任何 TCB 命中都直接拒绝。
+// 资产，business 预留给 M3 业务 Task-Agent Harness 子轨。
+// `uig` 层的前端工作台已移除（`975bc96`），`apps/uig/src/` 当前不存在；前缀仍然保留，
+// 因为 `rsi_candidates.scope_layer` 的历史取值、`optimizer-policy.ts` 的
+// `evaluationSupported: false` 标注与归档设计都按这一作用域记录。允许一个不存在的
+// 目录不放宽任何信任边界：写入会被文件系统拒绝，TCB 判定仍然先行。任何越界、任何
+// TCB 命中都直接拒绝。
 export type HarnessScopeLayer = 'general' | 'repo-aap' | 'uig' | 'business';
 
 const MUTABLE_PREFIXES: Readonly<Record<HarnessScopeLayer, readonly string[]>> = {
   general: ['harness/general/'],
   'repo-aap': ['harness/repo-aap/', '.agents/skills/'],
+  // 工作台已移除：目录当前不存在，前缀保留用于历史取值与重建时的一致性。
   uig: ['apps/uig/src/'],
   business: ['harness/business/'],
 };

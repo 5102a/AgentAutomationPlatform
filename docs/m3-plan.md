@@ -2,6 +2,11 @@
 
 [目标中态规划（M1–M3）](midstate-plan.md) · [M2（v11）详细设计](m2-plan.md) · [当前路线](roadmap.md) · [现行架构](architecture.md) · [工程 Harness](harness.md) · [操作手册](operations.md)
 
+<!-- docs:archived-design -->
+
+> **状态：已归档设计记录（仅作历史对照，不代表当前代码）。** 本页记录的是当时的设计与验收事实（本页是 M3（v12）的落地设计、实际落地对照与验收门禁记录。）；其中前端工作台 UIG、多版本并行开发与隔离预览、集成合流与 TAP 判据、分级自动放行、领域插件注册中心、并发档位与 Best-of-N 锦标赛已随 `975bc96` 移除，仓库内不再有对应代码。当前能力见[现行架构](architecture.md)与[Harness 的归档口径](harness.md#十七已移除子系统与归档口径)。本页正文中的仓库路径保留当时的形态，`check-docs` 按本声明跳过正文路径校验；链接与锚点仍然全部校验。
+
+
 本文是 [M3（v12）](midstate-plan.md) 的落地设计与文件互斥工单表。M2（v11）已交付的动态组队路由、精准重跑、写序仲裁锁、真实外部权威写入、UIG 独立发版通道与纪元轮换以源码为准：[router.ts](../src/orchestration/router.ts)、[rerun.ts](../src/postgres/rerun.ts)、[authority-adapters.ts](../src/execution/authority-adapters.ts)、[aap-release.mjs](../scripts/aap-release.mjs)。
 
 > **阅读顺序**：第一、二节保留 M3 立项时的原始设计（含当时的字段与路由命名），第三至五节保留工单与验收门禁。**凡与源码冲突，一律以[第六节「实际落地对照」](#六实际落地对照v12-wave-1--2-收口后核对)为准**——那里逐条列出设计稿与实际代码的差异、证据文件与当前未落地项。本节所述状态截至提交 `292fc51`（分支 `t3/m3-v12-docs-sync` 的基线）；v12 合流与收口（8 个文件互斥提交 cherry-pick 加上 Dogfood 接线修复）后的最终状态以第六节与 `main` HEAD 为准。
@@ -63,7 +68,7 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 - `subtasks[].workflow` 从 `Type.Literal('local.jsonl-summary.v1')` 改为登记白名单联合：`local.jsonl-summary.v1`、`local.llm-brief.v1`、`agent.code-worktree.v1`、`agent.code-review.v1`。白名单外的 ID 由 schema 直接拒绝。
   - **实际落地**：[lead.ts](../src/orchestration/lead.ts) 的 `LEAD_SUBTASK_WORKFLOWS` 正是这四项，schema 用 `Type.Union(LEAD_SUBTASK_WORKFLOWS.map(Type.Literal))`；每个 ID 有独立严格校验器（`acceptsLeadSubtaskInput`）与计划工厂（`leadSubtaskWorkflowPlan`）。
 - `local.llm-brief.v1` 依赖 `AAP_LLM_BRIEF_ENABLED`；未启用时派单必须 fail-closed 报错，不静默回退到 `local.jsonl-summary.v1`。
-  - **实际落地（边界已调整）**：`AAP_LLM_BRIEF_ENABLED` 只控制 **Worker 侧能力注册**（[main.ts](../src/server/main.ts)）；API 的工作流发现列表**无条件**列出 `local.llm-brief.v1`。开关关闭时派单不会静默改派，但失败发生在 Worker 领取阶段「找不到能力」，而不是派单阶段的 schema 拒绝。运维上应把两者视为一组配置一起开启或一起关闭（见[操作手册](operations.md#m3-受控编码trace-钻取与自动放行运维)）。
+  - **实际落地（边界已对齐）**：`AAP_LLM_BRIEF_ENABLED` 一处解析（[main.ts](../src/server/main.ts) 的 `llmBriefEnabled`），同时控制 **Worker 侧能力注册**与 **API 的工作流发现/派单注册**：`createApi` 只在 `enableLlmBrief: true` 时注册 `local.llm-brief.v1`，开关关闭时派单在边界直接 400，不会再出现「派单成功、任务永远 queued」。这与 `AAP_CODE_WORKFLOW_ENABLED` / `enableCodeWorkflows` 同一理由，两者应视为一组配置一起开启或一起关闭（见[操作手册](operations.md#m3-受控编码与-trace-钻取运维)）。
 - 编排阶段固定为：`decompose → develop（并行）→ review（并行）→ rework（≤2 轮，只指派给失败项所属工单）→ merge（限次）→ verify`。
   - **实际落地（重要差异）**：编排工作流固定三步 `decompose → delegate → verify`（capability `agent.lead-orchestrate.decompose` / `.delegate` / `.verify`）。「并行开发 → 并行评审」由 `delegate` 按子任务 DAG 并行委派实现，开发与评审是**两个独立子任务工作流**（`agent.code-worktree.v1` 与 `agent.code-review.v1`），不是编排层内的新阶段；返工靠「复用既有委派」重派失败项，上限 `MAX_SELF_HOSTING_FIX_ROUNDS = 2`，且 `selfHosting.maxFixRounds` 仅作回执声明，**返工仍由调用方按失败项重新派单**；合流不发生在编排工作流内。
 - 合流：只在编排任务自己的合流工作树里按工单顺序逐提交合入；遇冲突立即停并落 `merge_conflict`，不自动解冲突、不 force push。合流后必须对合流后的 HEAD 重跑验证配方，回归不绿即整体失败。
@@ -244,7 +249,7 @@ M3 之后，AAP 成为自己的研发执行方。边界如下：
 | `v12f-uig-trace-view` 交付 UIG 钻取面板 | **已落地**：`trace-drilldown.tsx` + `auto-policy-panel.tsx` + `labels.ts`，仅经 `@aap/sdk`，经 Mode B 盲审与真实浏览器实测 | `apps/uig/src/` 新增三文件，`tests/browser.e2e.ts` 覆盖 |
 | `v12g` 测试文件 `tests/concurrency-m3.test.ts` | 实际为 [midstate-stress.test.ts](../tests/midstate-stress.test.ts) | `package.json` test 清单 |
 | `v12e` 测试文件 `tests/orchestration-m3.test.ts` | 实际为 [self-hosting.test.ts](../tests/self-hosting.test.ts) 与 [m3-api-sdk.test.ts](../tests/m3-api-sdk.test.ts) | 同上 |
-| 自动化开关命名 | **不存在** `AAP_CODE_WORKFLOW_HARNESS` 这个变量，也没有 `/api/v1/auto-release/*` 路由；真实变量与路由见下两行与[操作手册](operations.md#m3-受控编码trace-钻取与自动放行运维) | [main.ts](../src/server/main.ts) / [http.ts](../src/server/http.ts) |
+| 自动化开关命名 | **不存在** `AAP_CODE_WORKFLOW_HARNESS` 这个变量，也没有 `/api/v1/auto-release/*` 路由；真实变量与路由见下两行与[操作手册](operations.md#m3-受控编码与-trace-钻取运维) | [main.ts](../src/server/main.ts) / [http.ts](../src/server/http.ts) |
 | 新增的编码类环境变量 | 真实变量：`AAP_CODE_WORKFLOW_ENABLED`（总开关）、`AAP_CODE_REPO_ROOT`、`AAP_CODE_EXECUTE_TIMEOUT_MS`、`AAP_CODE_REVIEW_TIMEOUT_MS`、`AAP_CODE_HARNESS_BIN`、`AAP_CODE_CLAUDE_BIN`、`AAP_RSI_T3_EXE` / `_CLI` / `_PROVIDER`、`AAP_RSI_PYTHONW`；无 `AAP_TRACE_TREE*` / `AAP_AUTO_RELEASE*` / `AAP_BUSINESS*` | [main.ts](../src/server/main.ts) / [code-workflow.ts](../src/orchestration/code-workflow.ts) |
 | TCB 清单新增项 | 新增 `src/postgres/auto-policy.ts`、`src/orchestration/code-workflow.ts`；`src/rsi/business-track.ts` 后于全景优化 Wave 1C 一并纳入 | [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` |
 

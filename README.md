@@ -42,7 +42,6 @@ pythonw.exe scripts/windows.pyw release status
 | `src/mv` | 读取 ACP 冻结版本、选择完整歌词片段、独立渲染与检查。 |
 | `src/server` | 本机 API、SSE、HTTP Range 预览与装配。 |
 | `src/execution` | 可选的 Herdr 执行适配器。工作台和核心包独立于其协议。 |
-| `apps/uig` | 工作台。独立构建静态产物，业务调用只走 SDK。 |
 
 任务版本与步骤租约在提交时再次核对。旧回执进入 Trace。下游按已完成步骤的 ID 读取固定输入。同一个派单请求 ID 可以安全重试，改计划会创建新版本。单机产物按步骤 ID 原子落盘，验收回执和交付决定都核对实际文件的 SHA-256。技术检查包含时长、画幅、帧率、全片解码和音轨电平，看片与最终决定由人完成。
 
@@ -93,8 +92,8 @@ pythonw.exe scripts/windows.pyw browser-test
 
 可通过 `AAP_RSI_GOAL_FILE` 指定本地主机上的目标配置文件，字段为 `objective`、可选 `constraints` 和按优先级排列的 `topics`。`topics` 使用已登记的选题 ID，例如 `11-sse-heartbeat`、`12-preview-cache`。派单时封存目标与独立评测的验收项，已派工单继续按原快照运行。新增选题时登记对应的 Trace 证据、受控执行范围和独立评测，调度器沿用同一套目标、去重和晋级逻辑。
 
-T3 Code 固定使用 DeepSeek V4.1 Flash，思考强度 High。初稿仅改了允许的文件但内容未通过精确补丁检查时，可对同一工作树、同一 High 会话续派一次修正，按新运行 ID 独立对账。工作台「自迭代进度」和 `@aap/sdk` 的 `listImprovements()` 展示候选、改动和评测。用同一条 Trace 独立回放基线和候选，只有候选通过全部检查、基线对照检查有效且目标指标确有改进时才自动验收。自动验收绑定候选 SHA 与评测回执。版本发布有独立入口。
+T3 Code 固定使用 DeepSeek V4.1 Flash，思考强度 High。初稿仅改了允许的文件但内容未通过精确补丁检查时，可对同一工作树、同一 High 会话续派一次修正，按新运行 ID 独立对账。`aap rsi improvements` 与 `@aap/sdk` 的 `listImprovements()` 展示候选、改动和评测（前端工作台已移除）。用同一条 Trace 独立回放基线和候选，只有候选通过全部检查、基线对照检查有效且目标指标确有改进时才自动验收。自动验收绑定候选 SHA 与评测回执。版本发布有独立入口。
 
-工作台的自迭代总览由 `apps/uig/src/improvements-view.tsx` 和 `improvements.css` 渲染。组件通过 SDK 的工单快照接入。替换组件库或样式时从这两个文件入手。流程图可在 `ImprovementFlow` 位置复用现有工单快照。拓扑图需要的节点与边可经 SDK 接入。
+自迭代总览现在只有一个入口：`aap rsi status|improvements|roadmap|tracks`。原先前端工作台里的 `apps/uig/src/improvements-view.tsx` 与 `improvements.css` 已随 UIG 移除（归档说明见[Harness 的归档口径](docs/harness.md#十七已移除子系统与归档口径)），如果要重建可视化，从 SDK 的工单快照入手，不要假设旧组件还在。
 
 首次运行需配置 `AAP_RSI_GIT`、`AAP_RSI_T3_EXE`、`AAP_RSI_T3_CLI`（T3 安装目录中的 CLI 脚本）、`AAP_RSI_T3_HOME`、`AAP_RSI_T3_PROVIDER` 和独立的 `AAP_TEST_DATABASE_URL`。构建后沿用 Windows 无控制台启动方式。

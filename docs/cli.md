@@ -73,6 +73,8 @@ aap task preview <taskId> [--version N] [--out <filePath>] [--json]
 aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 ```
 
+> **任务 ID 写法**：所有收 `<taskId>` 的命令（`task get|tree|trace|routing|rerun-plan|rerun|replan|decide|preview|watch` 与 `aap status <taskId>`）都接受两种形态——完整 UUID，或 **`aap status` / `aap task list` 表格里展示的 4 位以上十六进制前缀**（如 `10f7a2b5-cc50`）。前缀解析在 CLI 层完成：命中唯一时解析为完整 UUID，命中 0 个或多个时以退出码 `2` 明确失败并列出候选，绝不擅自挑一个。完整 UUID 不触发额外的列表请求；`--json` 输出里永远是完整 UUID。解析逻辑见 [task-id.ts](../src/cli/task-id.ts)。
+>
 > 说明：`aap task watch --json` 采用 **NDJSON**（每行一个 `TaskEvent` JSON）实时流式输出，`Ctrl-C` 优雅退出返回 `0`；`aap task preview --json` 对 JSON 产物直接输出解析后的 JSON 本体，非 JSON 文本输出 `{ contentType, text }`，二进制产物输出元数据并配合 `--out` 落盘；`aap task submit --wait` 支持 `--timeout-ms N`。
 
 ### 3. 决策收件箱、审批与共享上下文

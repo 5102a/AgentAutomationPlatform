@@ -18,6 +18,7 @@ import {
   codeReviewCapabilities,
   codeReviewWorkflow,
   codeWorktreeCapabilities,
+  defaultGitBinary,
   mergeVerifiedCommits,
   type CodeReviewOutcome,
   type CodeWorkflowExecutor,
@@ -41,9 +42,9 @@ const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
 
 const exec = promisify(execFile);
-const gitBinary = process.platform === 'win32'
-  ? 'C:/Program Files/Git/cmd/git.exe'
-  : 'git';
+// 必须是绝对路径：`runHiddenCommand` 只接受绝对程序（`src/orchestration/code-workflow.ts`），
+// 裸名 `git` 会让每个编码子任务的 prepare 直接失败，进而把整份用例变成平台相关的假红。
+const gitBinary = defaultGitBinary();
 const SHA40 = /^[a-f0-9]{40}$/;
 const FILE_A = 'src/alpha.ts';
 const FILE_B = 'src/beta.ts';
@@ -183,7 +184,13 @@ async function setUp(
   const contexts = new PgSharedContext(pool);
   const approvals = new PgApprovals(pool);
   const rerun = new PgRerun(pool, tasks);
-  const app = await createApi(tasks, null, { port, artifactDir, uiDir, contexts, approvals, rerun });
+  // 这份 harness 在本地挂了 LLM 摘要与受控编码能力（见下面的 capabilities），
+  // API 侧必须报同样的能力位：主 Agent 编排的子工作流白名单按装配选项收窄，
+  // 漏传会让带 code-worktree 子任务的派单在 HTTP 边界直接 400。
+  const app = await createApi(tasks, null, {
+    port, artifactDir, uiDir, contexts, approvals, rerun,
+    enableCodeWorkflows: true, enableLlmBrief: true,
+  });
   const client = createClient({ baseUrl: `http://${authority}`, fetch: injectFetch(app, authority) });
   const capabilities = new Map<string, Capability>([
     ...jsonlCapabilities(artifactDir),

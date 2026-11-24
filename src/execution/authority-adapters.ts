@@ -368,8 +368,19 @@ function samePath(left: string, right: string): boolean {
   return normalize(left) === normalize(right);
 }
 
-/** Throws when any existing component of the absolute path is a symlink. */
-async function assertNoSymlinkComponent(absolute: string): Promise<void> {
+/**
+ * 逐段解析绝对路径：只跟随**由 root 持有的操作系统别名**，拒绝任何其它符号链接
+ * 组件，返回按该规则得到的期望规范路径（调用方再与 `realpath` 比对）。
+ *
+ * 为什么不能一律拒绝符号链接：macOS 的 `/var` → `/private/var`、`/tmp` →
+ * `/private/tmp`（以及 Linux 容器的 `/var/run` → `/run`）都是 root 持有的系统别名，
+ * `os.tmpdir()` 与 `mkdtemp()` 默认就落在 `/var/folders/...` 下。一律拒绝等于让
+ * 「绝对路径 + 无重定向」这条守卫在 macOS 上永远不可满足，测试与真实调用都会被
+ * 误判成攻击。这些别名普通用户不可改写，不构成重定向风险；用户自己创建的符号
+ * 链接（家目录、工作区里的软链）仍然一律拒绝，`samePath(canonical, expected)`
+ * 还会继续挡住大小写重定向与 bind mount。
+ */
+async function resolveWithoutUserSymlinks(absolute: string): Promise<string> {
   const drivePrefix = absolute.match(/^[A-Za-z]:[\\/]?/);
   const parts = absolute.split(/[\\/]+/).filter(segment => segment.length > 0);
   let current = drivePrefix ? drivePrefix[0] : '/';
@@ -379,14 +390,24 @@ async function assertNoSymlinkComponent(absolute: string): Promise<void> {
     try {
       component = await lstat(current);
     } catch {
-      return; // Missing tail: the caller's own existence check reports it.
+      return current; // Missing tail: the caller's own existence check reports it.
     }
-    if (component.isSymbolicLink()) {
+    if (!component.isSymbolicLink()) continue;
+    // Windows 没有等价的可信别名语义（junction 由普通用户创建），保持一律拒绝。
+    if (process.platform === 'win32' || component.uid !== 0) {
       throw new ExternalActionValidationError(
         `bareRepoPath 路径中存在符号链接组件：${current}`,
       );
     }
+    try {
+      current = await realpath(current);
+    } catch {
+      throw new ExternalActionValidationError(
+        `bareRepoPath 路径中的系统别名无法解析：${current}`,
+      );
+    }
   }
+  return current;
 }
 
 /**
@@ -427,7 +448,7 @@ async function resolveBareRepoPath(input: unknown, gitPath: string, timeoutMs: n
     throw new ExternalActionValidationError(`bareRepoPath 必须指向目录：${absolute}`);
   }
 
-  await assertNoSymlinkComponent(absolute);
+  const expected = await resolveWithoutUserSymlinks(absolute);
 
   let canonical: string;
   try {
@@ -435,7 +456,7 @@ async function resolveBareRepoPath(input: unknown, gitPath: string, timeoutMs: n
   } catch {
     throw new ExternalActionValidationError(`bareRepoPath 无法解析真实路径：${absolute}`);
   }
-  if (!samePath(canonical, absolute)) {
+  if (!samePath(canonical, expected)) {
     throw new ExternalActionValidationError(
       `bareRepoPath 经过符号链接或路径重定向，真实路径为 ${canonical}。`,
     );

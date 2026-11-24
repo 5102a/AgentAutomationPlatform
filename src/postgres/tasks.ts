@@ -249,6 +249,9 @@ function upstreamData(upstreams: readonly TaskUpstream[]): JsonObject {
   return { upstreams: list };
 }
 
+/** 任务因某一步失败而终止时，写给同版本其余未完成步骤的终止原因。 */
+export const ABORTED_STEP_ERROR = '同任务的其他步骤已失败，任务终止，本步骤未执行。';
+
 function delivery(output: JsonObject | null, workflow: string) {
   const id = output?.artifactId;
   const sha = output?.sha256;
@@ -500,6 +503,24 @@ export class PgTasks implements WorkQueue {
       await event(db, task.id, claim.version, completed ? 'step.completed' : 'step.failed', data);
       if (!completed) {
         await db.query("UPDATE tasks SET status='failed' WHERE id=$1", [task.id]);
+        // 任务一旦终止，同版本其余步骤就再没有任何人会推进它们：留着 queued/running
+        // 会让它们永久停在非终态，而 `claim` 只认 `runnable`（queued 或租约过期的
+        // running，且上游全部 done），兄弟步骤要么被重新领取后白跑一遍，要么因为
+        // 上游已 failed 永远不可领取，整张任务图再也收敛不了。因此必须在同一事务里
+        // 一次性把它们置为终态。用 failed 而不是 superseded：这些步骤没有被新计划
+        // 替代，只是随任务一起终止；保留 superseded「被重规划取代」的语义，审计才
+        // 读得出真实原因。刚失败的当前步骤 status 已是 failed，不会被重复选中。
+        const { rows: aborted } = await db.query<{ id: string; key: string }>(`
+          UPDATE steps SET status='failed', error=$3, lease_until=NULL
+          WHERE task_id=$1 AND version=$2 AND status IN ('queued','running') AND id <> $4
+          RETURNING id, key
+        `, [task.id, claim.version, ABORTED_STEP_ERROR, claim.stepId]);
+        if (aborted.length) {
+          await event(db, task.id, claim.version, 'steps.aborted', {
+            failedStep: claim.key, stepId: claim.stepId,
+            steps: aborted.map(step => ({ id: step.id, key: step.key })),
+          });
+        }
         // 失败步骤永不再前进：先把等它的编排终验等待边解掉，主任务才能进入
         // 终验并显式失败，而不是永久卡在 running。
         await unblockWaitingLeads(db, task.id, claim.version, claim.stepId, claim.key);

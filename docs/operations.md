@@ -75,11 +75,11 @@ const stream = aap.eventsUrl(id, task.cursor);
 
 M1（v10）新增的协同与治理端点同样走 `@aap/sdk` 与本机 API：任务树看 `GET /api/v1/tasks/:id/tree`，受权共享上下文读写走 `GET /api/v1/tasks/:id/contexts` 与 `POST /api/v1/contexts`，人工审批与决策提交走 `GET /api/v1/approvals` 与 `POST /api/v1/approvals/:id/decision`，UIG「待我决定」聚合收件箱统一读取 `GET /api/v1/inbox`（同时汇总待审批请求与待终验任务）。
 
-M3（v12）再补三类入口：只读的全链路 Trace 钻取 `GET /api/v1/tasks/:id/trace-tree`；分级自动放行策略面 `GET /api/v1/auto-policies`、`PUT /api/v1/auto-policies/:workflow`、`POST /api/v1/auto-policies/freeze` / `unfreeze`、审计 `GET /api/v1/auto-policies/audit` 与任务级判定 `POST /api/v1/tasks/:id/auto-release`；以及开启 `AAP_CODE_WORKFLOW_ENABLED=1` 后出现在工作流发现里的 `agent.code-worktree.v1` / `agent.code-review.v1`。开关、熔断与排障步骤见下文「M3 受控编码、Trace 钻取与自动放行运维」。
+M3（v12）再补两类入口：只读的全链路 Trace 钻取 `GET /api/v1/tasks/:id/trace-tree`，以及开启 `AAP_CODE_WORKFLOW_ENABLED=1` 后出现在工作流发现里的 `agent.code-worktree.v1` / `agent.code-review.v1`。分级自动放行（`/api/v1/auto-policies*` 与 `/api/v1/tasks/:id/auto-release`）已随子系统移除，迁移 `013` 保留但无读写方。开关与排障步骤见下文「M3 受控编码与 Trace 钻取运维」。
 
-M4（v13）再补三类只读观测与两个写入口：Worker 池 `GET /api/v1/workers`、领域插件目录 `GET /api/v1/plugins`、多轨优化器 `GET /api/v1/rsi/optimizer/tracks` 与提案审计 `POST /api/v1/rsi/optimizer/audit-proposal`；写入口为 `POST /api/v1/workers/:id/drain`（优雅排水）与 `POST /api/v1/workers/reap`（回收僵尸租约）。未装配对应仓储时整组返回 503。步骤与排障见下文「M4 多 Worker 池、零停机迁移门禁与领域插件运维」。
+M4（v13）再补两类只读观测与两个写入口：Worker 池 `GET /api/v1/workers`、多轨优化器 `GET /api/v1/rsi/optimizer/tracks` 与提案审计 `POST /api/v1/rsi/optimizer/audit-proposal`；写入口为 `POST /api/v1/workers/:id/drain`（优雅排水）与 `POST /api/v1/workers/reap`（回收僵尸租约）。未装配对应仓储时整组返回 503。领域插件目录 `GET /api/v1/plugins` 已随子系统移除。步骤与排障见下文「M4 多 Worker 池与零停机迁移门禁运维」。
 
-M5（v14）再补多版本并行开发与集成合流：开发版本 `GET /api/v1/dev-tracks`、`POST /api/v1/dev-tracks`，隔离预览 `POST /api/v1/dev-tracks/:id/preview/start` 与 `/preview/stop`，集成批次 `GET /api/v1/integrations`、`POST /api/v1/integrations`（同步执行、含全量回归）。开关、多版本预览与集成合流步骤见下文「M5 高并发、多版本并行开发与集成合流运维」。
+M5（v14）在本仓库只保留高并发本地底座的可调参数；多版本并行开发（`/api/v1/dev-tracks*`）、隔离预览与集成合流（`/api/v1/integrations*`）已随子系统移除，迁移 `015` / `016` 保留但无读写方。参数见下文「M5 高并发本地底座运维」。
 
 
 ## 运行和恢复 RSI
@@ -102,7 +102,7 @@ v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：[基�
 v8 新增四个服务端模块以收口 Track B 元进化闭环：[根因归纳器](../src/rsi/digester.ts)、[插件沙箱](../src/rsi/plugin-sandbox.ts)、[反作弊门禁](../src/rsi/anti-hack.ts)与[元进化编排器](../src/rsi/meta-loop.ts)，对应回归与跨模块验收测试为[反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts)、[元进化编排测试](../tests/rsi-meta-loop.test.ts)与[v8 金丝雀测试](../tests/rsi-v8-canary.test.ts)（均已登记在 `package.json` 的 `test` 清单末尾）。
 
 - **Dev 只读归纳与单向信息流**：生成候选前通过 `digestDevArchive` 归纳 Dev 分舱脱敏 Trace（默认 4000 字符上限），它只读 `dev` 分区，严禁任何环节向 Proposer 或 Digester 暴露 `_restricted/heldout` 与 `_restricted/ood` 明细；盲测结果落盘后仅通过低比特聚合摘要 `summaries/<partition>/` 对外报告。
-- **P1 插件隔离运维**：候选中间件插件只允许声明式 JSON 白名单配置（`evaluateDeclarativePlugin`）或位于 `harness/general/plugins/`、`harness/repo-aap/plugins/` 下的无凭据隔离 stdio 子进程（`runIsolatedPluginSubprocess`）。严禁宿主机 `import()` 候选插件；子进程剥离 `AAP_*`、`PG*`、`DATABASE_URL`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`T3CODE_HOME` 等全部凭据，并受 64KB 输出上限、5s 超时强杀与 `windowsHide: true` 约束。
+- **P1 插件隔离运维**：候选中间件插件只允许声明式 JSON 白名单配置（`evaluateDeclarativePlugin`）或位于 `harness/general/plugins/` 下的无凭据隔离 stdio 子进程（`harness/repo-aap/plugins/` 目录已移除，该作用域当前没有插件）（`runIsolatedPluginSubprocess`）。严禁宿主机 `import()` 候选插件；子进程剥离 `AAP_*`、`PG*`、`DATABASE_URL`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`T3CODE_HOME` 等全部凭据，并受 64KB 输出上限、5s 超时强杀与 `windowsHide: true` 约束。
 - **反作弊审计与 Mode A/B 终审纪律**：Tier 0 必跑 `auditCandidateDiff` 拦截 TCB/作用域越界、伪造 `RSI_RESULT` stdout、硬编码题号/评测路径/敏感环境读取与超过 400 行的补丁（零 Epoch 消耗）。进入 Tier 2 终审后，Mode A 严禁调用同源 Critic 自动放行，候选停在 `awaiting_human_signoff` 等待人工终审且不提前补跑 `k=4`；仅在 Mode B 异构策略下调度物理盲审 Critic（仅见 `diffText` 与 `changedFiles`，不见预注册 `manifest` 与分数），通过后才补跑独立 `k=4` 并按 `k=2,3,4` 刷新无偏基线缓存。
 - **STOP 熔断、Epoch 预算与换代锚定**：Mode A 连续失败达到策略阈值即触发 STOP 熔断（`stopped_by_breaker`），必须人工介入审计后方可恢复；默认单分支 `M=1`，仅连续 2 轮无进展后解锁 `M=2` 串行分支。当 `epoch_budget_exhausted` 发生（纪元封存或额度耗尽）时，严禁强行解锁旧纪元，应发布新代仓库外题库并通过 `runEpochRolloverAnchor` 对 `Incumbent` 与 `Baseline_0` 做跨代配对锚定对照，确认 `verifiedNetGeneralization` 后再登记新纪元。详细契约见[工程 Harness v8 章节](harness.md#九v8-闭环编排与反作弊安全)。
 
@@ -133,9 +133,9 @@ pythonw.exe scripts/windows.pyw release uig-rollback
 
 `uig-verify` 省略 `--bundle` 时校验当前活动指针指向的发行；`uig-rollback` 只回切指针到前一已验证的独立 UIG 发行，不动主发行指针。
 
-### M3 受控编码、Trace 钻取与自动放行运维
+### M3 受控编码与 Trace 钻取运维
 
-M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trace 钻取与业务子轨。对应回归测试（[编码与评审批次测试](../tests/code-workflow.test.ts)、自动放行策略测试、[Trace 钻取测试](../tests/trace-tree.test.ts)、[业务子轨测试](../tests/rsi-business-track.test.ts)、[自举闭环测试](../tests/self-hosting.test.ts)、[API/SDK 测试](../tests/m3-api-sdk.test.ts)、[并发与恢复压测](../tests/midstate-stress.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 37 份）。
+M3（v12）新增受控编码/评审工作流、只读 Trace 钻取与业务子轨（分级自动放行已移除）。对应回归（[编码与评审批次测试](../tests/code-workflow.test.ts)、[Trace 钻取测试](../tests/trace-tree.test.ts)、[业务子轨测试](../tests/rsi-business-track.test.ts)、[自举闭环测试](../tests/self-hosting.test.ts)、[API/SDK 测试](../tests/m3-api-sdk.test.ts)、[并发与恢复压测](../tests/midstate-stress.test.ts)）均登记在 [package.json](../package.json) 的 `test` 清单里。
 
 **受控编码与评审的环境变量**（[服务装配](../src/server/main.ts) 与[编码与评审模块](../src/orchestration/code-workflow.ts) 逐项）：
 
@@ -159,16 +159,9 @@ M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trac
 - 验证配方只有四种：`check`、`docs-check`、`harness-check`、`build`（**没有 `test`**）。配错会在派单校验期被拒绝。
 - **注意 `verifyChecks` 缺省的语义**：该字段可选，缺省即空数组，等于**不跑任何验证配方**（只有白名单与基线约束生效）。要求「配方全绿才交付」时务必显式传它。`effort` 同理只校验非空，档位合法性在执行期由 `resolveT3Effort` 判定，越界会让该任务在执行阶段失败而不是派单阶段。
 
-**分级自动放行运维**
+**分级自动放行（已移除）**
 
-- 三张表由迁移 `013` 建立：`auto_release_policies`（逐 workflow 策略）、`auto_release_control`（恒为 1 的单行全局熔断）、`auto_release_audit`（只追加审计，触发器拒绝 `UPDATE` / `DELETE` / `TRUNCATE`）。
-- 策略读写：`GET /api/v1/auto-policies` 返回 `{ globalFreeze, policies }`；`PUT /api/v1/auto-policies/:workflow` 写入 `{ enabled, minConsecutivePasses, maxCostMinor, requireCleanVerification?, emergencyFreeze?, updatedBy }`。对不可逆工作流设 `enabled: true` 直接 409。
-- **一键熔断**：`POST /api/v1/auto-policies/freeze`，body `{ updatedBy, reason? }`，返回 `{ globalFreeze, updatedCount }`；解除用 `POST /api/v1/auto-policies/unfreeze`，body `{ updatedBy }`。熔断对尚无策略行的工作流同样生效。熔断与策略写入共用同一个双参 advisory lock `(92614012, 1)`，因此「熔断提交后到达的判定必为 `blocked_frozen`」是可保证的。
-- 任务级判定：`POST /api/v1/tasks/:id/auto-release`，仅对 `status === 'review'` 生效；沿用人工验收入口的产物 SHA 完整性门禁（文件缺失或字节变化返回 409），入口再独立复核一次不可逆红线，与仓储判定不一致时撤销 accept 并返回 409。响应字段：`taskId`、`taskVersion`、`workflow`、`allowed`、`decision`、`reason`、`consecutivePasses`、`estimatedCostMinor`、`auditId`、`status`。
-- 判定顺序：硬红线 → 策略未启用 → 熔断 → 验收未通过 → 超预算 → 连续达标不足 → 放行。`consecutivePasses` 是**此前**同一 workflow 的连续 `delivered` 次数（排除本任务，最多回溯 200 条终态），不含本次；策略 `minConsecutivePasses: 3` 表示此前已连续交付 3 次才放行本次。遇到 `rejected` / `failed` / `cancelled` 立即中断计数。
-- 审计回读：`GET /api/v1/auto-policies/audit?taskId=<id>&limit=<n>`，`limit` 上限 1000。决策枚举只有 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen`。
-- SDK 对应 `listAutoPolicies`、`upsertAutoPolicy`、`freezeAutoPolicies`、`unfreezeAutoPolicies`、`listAutoPolicyAudit`、`evaluateAutoRelease`。
-- **没有** `AAP_AUTO_RELEASE*` 环境变量：两侧仓储（Trace 与自动放行）在 `api` 与 `worker` 模式下都无条件装配。
+v12 的分级自动放行模块（`auto-policy` 的三张表、五个策略端点与任务级 `auto-release` 判定）已随 `975bc96` 移除，`GET/PUT /api/v1/auto-policies*` 与 `POST /api/v1/tasks/:id/auto-release` 现在返回 404。不可逆副作用仍由「人工审批 + `PgLedger` 四步状态机」硬门禁拦截，且没有降级开关。迁移 [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) 按只追加契约保留，`auto_release_*` 表当前无读写方；advisory lock `92614012` 一并退役，**不得重新分配**。
 
 **全链路 Trace 钻取排查**
 
@@ -187,16 +180,16 @@ GET /api/v1/tasks/:id/trace-tree?maxDepth=<1..16>&maxNodes=<1..200>
 **业务子轨**
 
 - `business` 作用域目录为 [harness/business/](../harness/business/README.md)，当前有 README、`policies/structured-brief-policy.json`（候选档，`maxBulletCount: 7` / `maxSummaryChars: 1600`）与 `checklists/structured-brief-checklist.md`；`business-epoch-001` 业务子轨候选已通过四层门禁（确定性补丁审计 + 统计门禁的锚定 / Holdout 配对 / OOD 非劣 / 成本包络）与跨家族 Mode B 盲审后落入本目录。`src/rsi/business-track.ts` 已实现策略解析、补丁审计与统计门禁复接，但**尚未接入 `src/server`**：没有 HTTP 端点，也没有专用环境变量。
-- 静态守卫：`node scripts/check-harness.mjs` 的 `checkBusinessHarnessScope` 禁止 `harness/business/` 内出现 `src/`、`packages/`、`apps/uig/`、`.agents/skills/` 前缀；摘要里单独打印业务层文件数。
+- 静态守卫：`node scripts/check-harness.mjs` 的 `checkBusinessHarnessScope` 禁止 `harness/business/` 内出现 `src/`、`packages/`、`.agents/skills/` 前缀；摘要里单独打印业务层文件数。
 - 题库与预算（`.local/rsi-bench/business-epoch-001/` 与独立 `rsi_epoch_budgets` 行）须在跑真实晋级前另行布置，尚未登记。
 
 **并发与恢复压测**
 
 - [midstate-stress.test.ts](../tests/midstate-stress.test.ts) 覆盖四组场景：多单耦合并发 + 共享资源写序锁竞争、审批休眠释放租约 → 停机重启 → 批量恢复、上游重交级联重跑与在途保护、停机在途收敛 + 全局熔断。用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，skip 不计为通过。
 
-### M4 多 Worker 池、零停机迁移门禁与领域插件运维
+### M4 多 Worker 池与零停机迁移门禁运维
 
-M4（v13）新增多 Worker 池、零停机迁移静态门禁、开放领域插件与多轨优化器。对应回归（[worker 池测试](../tests/worker-pool.test.ts)、[多进程故障转移压测](../tests/multiprocess-worker-stress.test.ts)、[迁移安全测试](../tests/migration-safety.test.ts)、领域插件测试、[优化器策略测试](../tests/rsi-optimizer-policy.test.ts)、[API/SDK 测试](../tests/m4-api-sdk.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 43 份）。
+M4（v13）新增多 Worker 池、零停机迁移静态门禁与多轨优化器（开放领域插件已移除）。对应回归（[worker 池测试](../tests/worker-pool.test.ts)、[多进程故障转移压测](../tests/multiprocess-worker-stress.test.ts)、[迁移安全测试](../tests/migration-safety.test.ts)、[优化器策略测试](../tests/rsi-optimizer-policy.test.ts)、[API/SDK 测试](../tests/m4-api-sdk.test.ts)）均登记在 [package.json](../package.json) 的 `test` 清单里。
 
 **Worker 池与排水**
 
@@ -206,7 +199,6 @@ M4（v13）新增多 Worker 池、零停机迁移静态门禁、开放领域插�
 | `AAP_WORKER_CONCURRENCY` | 单进程并发领取上限（1–64） | `1` |
 | `AAP_WORKER_HEARTBEAT_MS` | 心跳周期，必须显著小于僵尸判定阈值 | `5000` |
 | `AAP_WORKER_DRAIN_DEADLINE_MS` | 排水截止；到点仍有在途步骤则如实放弃（计入 `abandoned` 并写 `worker.drain_timeout`） | `600000`（上限 3600000） |
-| `AAP_PLUGINS_DIR` | 领域插件根目录；目录不存在 = 本次部署不带插件（不是启动失败） | `resolve('plugins')` |
 
 - **查看 Worker 池**：`GET /api/v1/workers?staleAfterMs=<5000..3600000>`，返回 `{ workers[], summary, staleAfterMs }`；`summary.alive` 与每条 `workers[].alive` 由服务端按同一阈值现算，`cache-control: no-store`。列表同时包含 `status`（`active` / `draining` / `stopped`）、`inflight`、`lastHeartbeatAt`。
 - **优雅排水**：`POST /api/v1/workers/:id/drain`，body 为空。Worker 不再领新单但继续心跳；在途步骤跑完后进程 `markStopped` 并以 0 退出。`draining` 是**粘性**的：普通心跳不会把它改回 `active`。未注册的 `id` 返回 404。
@@ -226,20 +218,18 @@ pnpm run migration-check                         # 同一条命令
 - 该门禁已并入 `pnpm run harness-check`（同一个 `checkMigrationsDirectory` 实现），因此 `harness-check` 通过即代表迁移静态门禁通过，不需要重复判定。
 - 新追加迁移**不能**出现：`DROP TABLE` / `DROP COLUMN`、`RENAME`、`ALTER COLUMN … TYPE`、`SET NOT NULL`、`ADD COLUMN … NOT NULL` 无默认值、缺 `NOT VALID` 的约束、非并发索引、对历史修订表的 `UPDATE` / `DELETE` / `TRUNCATE`；`DO` / `CREATE FUNCTION` 的美元引号块体内出现上述 DDL 或动态 `EXECUTE` 同样被拒。
 - 历史例外只有 `002` 与 `012`，按「文件名 + LF SHA-256 + 违例码白名单」三重锁定；**改历史迁移一个字节**既会被 `migrate.ts` 的摘要冲突拒绝，也会让历史双锁失效——不要改。
-- 本版迁移只有 `015_feature_tracks_and_integration.sql`（两张新表 + 各自索引，纯 Expand）；`014_worker_registry_and_fairness.sql` 是上一版。`migrate.ts` 仍是单事务执行，没有非事务迁移路径。
+- 最新迁移是 `017_rsi_governance_and_ledgers.sql`（三张零破坏表）；`014` / `015` / `016` 均已落地，其中 `015` / `016` 对应的子系统已移除、表结构保留。`migrate.ts` 仍是单事务执行，没有非事务迁移路径。
 
-**发行自带启动器与 `plugins/`**
+**发行自带启动器**
 
 - 发行包现在**自带** `scripts/windows.pyw`（单文件，`entry.launcher` 声明），发行目录内不再需要手工指路 `AAP_CODE_LAUNCHER`；`AAP_LAUNCHER_ROOT` 可显式指定可写宿主根，未设置时启动器按自身位置解析。
 - 发行根是只读不可变目录：若出现 `.local/`，`verify` / `activate` / `rollback` 会给出「把 `.local/releases` 的父目录设为 `AAP_LAUNCHER_ROOT`」的可操作报错并拒绝继续。请在宿主根调用启动器，不要从发行目录里调用。
 - 发行 `scripts/` 目录内**只允许** `windows.pyw` 一个文件；夹带打包工具或验收脚本一律按清单外条目拒绝。
-- `plugins/` 随发行打包（`entry.plugins`），逐文件登记 SHA-256，且 `plugins/` 整体在 TCB 内——**只能由人工工单修改**，RSI 与 `agent.code-worktree.v1` 都不得改写。运维要加插件时，走人工工单并同步更新清单里的 `entrySha256`。
+- 历史发行清单里的 `entry.plugins` 字段仍被读取以保持回滚兼容；本仓库不再产出 `plugins/` 目录，新发行不含该条目。
 
-**领域插件目录**
+**领域插件（已移除）**
 
-- `GET /api/v1/plugins` 只回清单公开字段与稳定拒绝原因码，**绝不**透出插件目录绝对路径。
-- `external-action` 插件在装配侧因缺守卫被记入 `rejected`（原因码 `external_action_guard_required`），不会注册成可派单工作流——这是**有意的 fail-closed**，不是配置遗漏。
-- 诊断「插件没生效」：看 `GET /api/v1/plugins` 的 `rejected[]`（`reason` + `detail`），再核对 `plugin.json` 的 `entrySha256` 是否与磁盘一致（注意 LF 归一：CRLF 检出与 LF 视为同一份），以及入口是否落在 `plugins/<id>/` 之内。
+v13 的领域插件注册中心（`src/plugins/`、`plugins/` 根与 `GET /api/v1/plugins`）已随 `975bc96` 移除，`AAP_PLUGINS_DIR` 不再被读取。RSI 侧的插件沙箱（`src/rsi/plugin-sandbox.ts`）仍然存在，但它只服务候选变更的隔离执行，与已移除的领域插件注册中心不是同一套东西。
 
 **多轨优化器**
 
@@ -247,9 +237,9 @@ pnpm run migration-check                         # 同一条命令
 - `POST /api/v1/rsi/optimizer/audit-proposal` 对提案做纯函数审计，返回 `{ approved, requiresHumanApproval, reasonCode, violations[] }`。拒绝码七类；`stopThreshold` 高于基线 3（放宽熔断）时强制 `requiresHumanApproval: true`。
 - 优化器**没有**独立的策略表、审计表或环境变量：它只读既有的 `rsi_experiments` / `rsi_epoch_budgets`。
 
-### M5 高并发、多版本并行开发与集成合流运维
+### M5 高并发本地底座运维
 
-M5（v14）新增高并发底座、多版本并行开发仓储、三重隔离预览引擎与集成合流硬门禁。对应回归（`开发版本与预览测试`、`集成工作流测试`、`M5 API/SDK 测试`、[Windows 并发测试](../tests/windows-concurrency.test.ts)、`并发自举端到端`）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 48 份）。
+M5（v14）在本仓库只保留高并发本地底座；多版本并行开发、三重隔离预览与集成合流已随 `975bc96` 移除。对应回归（[Windows 并发测试](../tests/windows-concurrency.test.ts)、[Worker 池测试](../tests/worker-pool.test.ts)、[多进程压测](../tests/multiprocess-worker-stress.test.ts)）登记在 [package.json](../package.json) 的 `test` 清单里。
 
 **高并发配置变量**
 
@@ -267,42 +257,31 @@ M5（v14）新增高并发底座、多版本并行开发仓储、三重隔离预
 - **先调 PG、再调并发**：`AAP_WORKER_COUNT × AAP_PG_POOL_MAX(worker) + AAP_PG_POOL_MAX(api) + 16 > AAP_PG_MAX_CONNECTIONS` 时启动日志打印 `pool.budget_warning`（告警不阻断），升级现有部署时按此顺序调整。
 - **启动日志三事件**：`postgres.parameters`（`maxConnections` / `sharedBuffers` / `plannedPools`）、`pool.configured`（`mode` / `max` / `ceiling`）、`worker.concurrency_above_vendor_limit`（整机并发超 `AAP_VENDOR_CONCURRENCY_LIMIT` 或默认 `80` 时）。
 
-**多开发版本并行预览**
+**多版本开发、隔离预览与集成合流（已移除）**
 
-1. 建轨道：`POST /api/v1/dev-tracks`，body 含 `trackKey`、`title`、`requirementRef`、`baseSha`（40 位）、`branch`、`worktreePath`、`changedPaths`；可带 `Idempotency-Key` 幂等。轨道走 `developing → verifying → verified` 状态机，评审结论必须绑定当前 `headSha`。
-2. 启预览：`POST /api/v1/dev-tracks/:id/preview/start`（body 可选 `{ keepSchema }`），返回 `{ trackId, port, baseUrl, schema, artifactDir, apiPid, workerPid, health }`；已运行幂等返回当前预览，容量满（`MAX_PREVIEW_INSTANCES` 默认 4、上限 8）即 409 `preview_capacity_exceeded`（不排队）。
-3. 停预览：`POST /api/v1/dev-tracks/:id/preview/stop`（body 可选 `{ dropSchema }`）；未运行返回 200 与 `alreadyStopped: true`（幂等）。停机先关 `stdin` 排水，到 `DEFAULT_STOP_DEADLINE_MS`（120s）用绝对路径 `taskkill /T /F` 树杀，回执带 `portReleased` / `schemaDropped` / `artifactRemoved` / `killFailed`。
-4. **核对隔离**：预览启动后 `SELECT current_schemas(false)` 必须恰好是 `aap_preview_*`，绝不能出现 `public`；预览实例的 `AAP_DATABASE_URL` 被**改写**为预览 schema 连接串，编码/模型/RSI 开关强制置 0。
-
-**集成合流与双通道发布核对**
-
-1. 触发批次：`POST /api/v1/integrations`，body `{ batchKey, trackKeys[], baseSha? }`（可带 `Idempotency-Key` 避免重复）。该请求**同步**执行（含六项全量回归，handler 超时 `REGRESSION_TIMEOUT_MS + 120s`）。准入守卫不通过时 `accepted: false` 且带完整 `rejects`，此时**绝不建批次、绝不碰 `main`**。
-2. **准备隔离回归库**：引擎要求 `AAP_M5_REGRESSION_DATABASE_URL` 指向隔离库，缺失即 fail-closed（绝不回落 `AAP_DATABASE_URL`）。
-3. 查看批次：`GET /api/v1/integrations?status=<s>&limit=<n>`，每条附六项门禁逐项回执（`passed` / `failed` / `skipped` 三态，`skip` 即判失败）与 `lastError`。全绿后 `main` 被 CAS 原子推进、批次落 `ready_for_release`、参与轨道翻成 `integrated`；`releaseActivated` 恒为 `false`——**上线永远人工执行**。
-4. **双通道发布**：人工确认 `ready_for_release` 后，先对生产库只追加落 `015`（`migrate`），再 `release pack` → `verify` → `activate`（主发行）与 `uig-pack` → `uig-verify` → `uig-activate`（UIG 独立通道）。线上核对 `GET /api/v1/health` / `GET /api/v1/version` 精确返回 v14 SHA，`GET /api/v1/dev-tracks` / `GET /api/v1/integrations` 返回 200（空列表也合法）。
-5. **回滚核对**：v13 发行仍可 `verify` 并可 `release rollback`；UIG 回滚只动 `uig-active.json`，与主发行互不牵连。迁移 `015` 是纯 Expand，旧版进程在迁移后仍可读写全部既有表。
+- `POST/GET /api/v1/dev-tracks*`、`POST /api/v1/dev-tracks/:id/preview/*` 与 `GET/POST /api/v1/integrations` 现在全部 404；`dev_tracks` / `integration_batches` 表（迁移 `015`、`016`）保留但无读写方。
+- 随之退役的还有 `AAP_M5_REGRESSION_DATABASE_URL`、预览实例上限 `AAP_PREVIEW_MAX_INSTANCES`、`MAX_PREVIEW_INSTANCES` 等参数，以及 advisory lock `92614014`。**该锁号不得重新分配。**
+- 需要「多版本并行 + 合流门禁」时按[现行架构的已移除子系统表](architecture.md#已移除子系统与保留的迁移)重建，不要假设这些端点仍然存在。
 
 **排障顺序**
 
-- 预览起不来：看 `reason` 是否 `schema_not_isolated` / `port_unavailable` / `main_js_missing` / `health_failed`；先确认 `pnpm build` 已产出 `dist/server/main.js`，再确认端口/ schema 未被占用。
-- 集成失败：先看批次 `status` 与 `lastError`，区分 `track_not_integrable`（准入，未碰 `main`）、`merge_conflict`（再整合用尽，未碰 `main`）、`regression_failed`（门禁失败，未碰 `main`）、`base_drift`（基线漂移，拒绝自动 rebase）与 `batch_invalid`（CAS 之后写库失败，`main` 已动，需人工对齐批次与轨道状态）。
 - 连接超时：核对 `pool.budget_warning` 与 `AAP_PG_MAX_CONNECTIONS`，按「先调 PG、再调并发」的顺序调整。
+- 僵尸租约回收不动：先确认被打死的 Worker 心跳真的停了（POSIX 用 `process.kill(pid, 0)`、Windows 用 `tasklist` 核对），再看 `staleAfterMs` 与 `AAP_WORKER_HEARTBEAT_MS` 的比例。
 
 
 ## 验证
 
 ```text
 pythonw.exe scripts/windows.pyw test
-pythonw.exe scripts/windows.pyw browser-test
 pythonw.exe scripts/windows.pyw docs-check
 pythonw.exe scripts/windows.pyw harness-check
 ```
 
 启动器**没有** `--help` 子命令；未知命令会记 `Unexpected command` 并以非 0 退出。零停机迁移门禁单独跑时用 `node scripts/check-migration-safety.mjs`（或 `pnpm run migration-check`），它已包含在 `harness-check` 里。
 
-`test` 与 [package.json 的 test 清单](../package.json)一致（共 48 份回归测试，含 v11 新增的路由选型、重跑与资源锁、真实外部权威适配器、编排 v11 与 UIG 独立发行测试，v12 新增的编码与评审批次、自动放行策略、Trace 钻取、业务子轨、自举闭环、API/SDK 与并发恢复压测，v13 新增的 worker 池、多进程故障转移压测、迁移安全、领域插件、优化器策略与 M4 API/SDK，以及 v14 新增的 Windows 并发、开发版本与预览、集成工作流、M5 API/SDK 与并发自举端到端）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。浏览器验收需 `AAP_CHROME`、已构建 UI 和用于试点的 ACP 测试素材。Windows 下单独运行 `tests/browser.e2e.ts` 与 `tests/windows-tree.test.ts` 时，必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径，否则媒体工具与进程树断言会以与改动无关的方式失败。测试产物用隔离路径。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+`test` 与 [package.json 的 test 清单](../package.json)一致（含全部回归文件；`tests/browser.e2e.ts` 已随前端工作台移除，`test:service-lifecycle` 需单独运行）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。`pnpm test` / `pnpm build` 会先用 `scripts/check-node.mjs` 核对 Node 落在 `engines.node` 区间——不在区间时的报错是「bad option: --test-isolation=none」这类与版本无关的表象，先看版本。Windows 下单独运行 [进程树测试](../tests/windows-tree.test.ts) 时必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径。测试产物用隔离路径，`TMPDIR` 建议指向真实目录（macOS 的 `/var/folders` 是系统符号链接，`authority-adapters` 的裸仓守卫只放行 root 持有的系统别名）。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
 
-`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 与 UIG 的依赖红线、迁移序号与登记一致性（当前 16 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
+`harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 的零依赖红线、迁移序号与登记一致性（当前 17 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
 ## 发布与回滚
 

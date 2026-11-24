@@ -75,8 +75,8 @@ export { OPS_TOKEN_HEADER } from './routes/auth.ts';
 const prefix = '/api/v1';
 
 // ---------------------------------------------------------------------------
-// 工作流装配：内置两份"永远在"（JSONL 汇总、LLM 摘要）+ 主 Agent 编排，
-// 其余按装配条件（ACP 母片、受控编码、调用方追加）逐项并入。
+// 工作流装配：内置一份"永远在"（JSONL 汇总）+ 主 Agent 编排，
+// 其余按装配条件（ACP 母片、受控编码、LLM 摘要的能力位、调用方追加）逐项并入。
 //
 // 能力位（`supportsRerun` / `subtaskEligible`）不在这里声明：它是
 // `BUILTIN_WORKFLOW_CAPABILITIES` 的职责，`builtinWorkflowEntry` 缺登记就直接抛错。
@@ -87,18 +87,32 @@ function assembleWorkflows(
   source: Source | null,
   options: CreateApiOptions,
 ): readonly RegisteredWorkflow[] {
+  // 主 Agent 编排可派发的子工作流必须与本次装配的能力位同源：子工作流的 Worker
+  // 能力没挂载时，派单成功只会把子任务永久留在 queued（主任务最终以
+  // `delivery_missing` 失败）。这里只从 `options` 派生，绝不另读 `process.env`，
+  // 否则测试/预览实例的开关与真实能力位会不一致。
+  const enabledSubtasks: readonly string[] = [
+    'local.jsonl-summary.v1',
+    ...(options.enableLlmBrief === true ? ['local.llm-brief.v1'] : []),
+    ...(options.enableCodeWorkflows === true
+      ? ['agent.code-worktree.v1', 'agent.code-review.v1'] : []),
+  ];
   const builtin = [
     {
       title: '本地 JSON 行汇总', inputSchema: jsonlInput, flow: jsonlWorkflow(),
       accepts: acceptsJsonlInput,
     },
-    {
-      title: '受控 LLM 摘要', inputSchema: llmBriefInput, flow: llmBriefWorkflow(),
-      accepts: acceptsLlmBriefInput,
-    },
+    ...(options.enableLlmBrief === true ? [
+      // LLM 摘要与受控编码同一理由：Worker 只在 AAP_LLM_BRIEF_ENABLED=1 时挂载
+      // `local.llm-brief.*` 能力，未开启就注册只会派单成功、任务永远 queued。
+      {
+        title: '受控 LLM 摘要', inputSchema: llmBriefInput, flow: llmBriefWorkflow(),
+        accepts: acceptsLlmBriefInput,
+      },
+    ] : []),
     {
       title: '主 Agent 树状编排', inputSchema: leadOrchestrateInput, flow: leadOrchestrateWorkflow(),
-      accepts: acceptsLeadOrchestrateInput,
+      accepts: (input: unknown) => acceptsLeadOrchestrateInput(input, enabledSubtasks),
     },
     // 受控编码与只读交叉评审只有在显式开启时才暴露：隔离环境没有 git 基线与
     // T3 执行入口，静默接单只会把任务卡在执行期失败。

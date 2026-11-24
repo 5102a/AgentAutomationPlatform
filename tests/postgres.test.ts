@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
-import { PgTasks, TaskConflict, type Workflow } from '../src/postgres/tasks.ts';
+import { ABORTED_STEP_ERROR, PgTasks, TaskConflict, type Workflow } from '../src/postgres/tasks.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const workflow: Workflow = {
@@ -250,6 +250,80 @@ test('two workers preserve task versions, lease fencing and immutable acceptance
     assert.equal(await two.decide(first, { version: 2, sha256, decision: 'accept' }), 'delivered');
     assert.equal((await one.snapshot(first)).events.filter(event => event.kind === 'task.decided').length, 1);
     assert.equal(await one.claim(4000), null);
+  } finally {
+    await Promise.all([a.end(), b.end()]);
+    await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
+
+test('a failed step aborts remaining siblings so the task converges', {
+  skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const schema = `aap_test_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const a = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const b = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const one = new PgTasks(a);
+  const two = new PgTasks(b);
+  // fan 之后 left/right 同时可领取，二者都 done 之后才是交付步骤 verify。
+  const parallel: Workflow = {
+    key: 'test.parallel.v1',
+    steps: [
+      { key: 'fan', capability: 'test.fan', needs: [] },
+      { key: 'left', capability: 'test.left', needs: ['fan'] },
+      { key: 'right', capability: 'test.right', needs: ['fan'] },
+      { key: 'verify', capability: 'test.verify', needs: ['left', 'right'] },
+    ],
+    deliveryStep: 'verify',
+  };
+  try {
+    await migrate(a);
+    const id = randomUUID();
+    await one.submit(id, { title: 'Parallel branches', input: {} }, parallel);
+
+    const fan = await one.claim(4000);
+    assert.ok(fan);
+    assert.equal(fan.key, 'fan');
+    assert.equal(await one.finish(fan, { output: { shared: true } }), true);
+
+    const left = await one.claim(4000);
+    const right = await two.claim(4000);
+    assert.ok(left && right);
+    assert.deepEqual([left.key, right.key].sort(), ['left', 'right']);
+    assert.notEqual(left.stepId, right.stepId);
+
+    assert.equal(await one.finish(left, { error: 'boom' }), true);
+
+    const failed = await one.snapshot(id);
+    assert.equal(failed.task.status, 'failed');
+    const queue = failed.steps.filter(step => step.version === 1);
+    const sibling = queue.find(step => step.id === right.stepId);
+    assert.ok(sibling);
+    assert.equal(sibling.status, 'failed');
+    assert.equal(sibling.error, ABORTED_STEP_ERROR);
+    // 未领取的交付步骤同样被收敛，否则会永久停在 queued。
+    const verify = queue.find(step => step.key === 'verify');
+    assert.ok(verify);
+    assert.equal(verify.status, 'failed');
+    assert.equal(verify.error, ABORTED_STEP_ERROR);
+
+    const aborted = failed.events.filter(item => item.kind === 'steps.aborted');
+    assert.equal(aborted.length, 1);
+    assert.equal(aborted[0].data.failedStep, left.key);
+    assert.equal(aborted[0].data.stepId, left.stepId);
+    const listed = (aborted[0].data.steps as { id: string; key: string }[]);
+    assert.equal(listed.length, 2);
+    assert.deepEqual(listed.map(step => step.key).sort(), ['right', 'verify']);
+    assert.deepEqual(listed.map(step => step.id).sort(), [right.stepId, verify.id].sort());
+
+    // 兄弟步骤的租约已被终止清空：迟到回执只记录，不翻回任何状态。
+    assert.equal(await two.finish(right, { output: { artifactId: right.stepId, sha256: 'a'.repeat(64) } }), false);
+    const after = await one.snapshot(id);
+    assert.equal(after.events.filter(item => item.kind === 'step.late_receipt').length, 1);
+    assert.equal(after.steps.find(step => step.id === right.stepId)?.status, 'failed');
+    assert.equal(after.task.status, 'failed');
   } finally {
     await Promise.all([a.end(), b.end()]);
     await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
