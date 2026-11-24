@@ -46,6 +46,17 @@ export function TopologyEdge({
     curvature: 0.32,
   });
   const label = typeof data?.label === 'string' ? data.label : '';
+  // 精简视觉噪声：空闲态的兜底说明（如「当前无在途任务 / 队列空闲」）不再贴满连线，
+  // 仅在活跃脉冲、阻塞、截断或明确的委派 / 依赖边上显示紧凑标签。
+  const showLabel =
+    label.length > 0 &&
+    (kind === 'active' ||
+      kind === 'blocked' ||
+      kind === 'truncated' ||
+      label.startsWith('委派') ||
+      label.startsWith('依赖') ||
+      label.startsWith('上游依赖') ||
+      label.startsWith('最近批次'));
 
   return (
     <>
@@ -58,11 +69,11 @@ export function TopologyEdge({
         style={{ stroke: `var(--topo-edge-${kind})` }}
       />
       {kind === 'active' ? (
-        <circle r={2.6} className="topo-edge-particle">
-          <animateMotion dur="3.2s" repeatCount="indefinite" path={path} />
+        <circle r={2.8} className="topo-edge-particle">
+          <animateMotion dur="2.8s" repeatCount="indefinite" path={path} />
         </circle>
       ) : null}
-      {label ? (
+      {showLabel ? (
         <EdgeLabelRenderer>
           <div
             className="topo-edge-label"

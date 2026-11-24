@@ -31,17 +31,21 @@ import type {
  */
 export const LEAD_ORCHESTRATE_WORKFLOW_ID = 'agent.lead-orchestrate.v1';
 
-/** 节点的视觉身份。前五类是平台全局拓扑，后四类是单任务 DAG。 */
+/** 节点的视觉身份。前五类是平台基础设施，agent 是全局展开的 Agent 节点，后四类是单任务 DAG。 */
 export type PlatformNodeKind =
   | 'dispatch-hub'
   | 'pg-queue'
   | 'worker-cluster'
   | 'preview-sandbox'
-  | 'integration-gate';
+  | 'integration-gate'
+  | 'agent';
 
 export type TaskNodeKind = 'leader' | 'group' | 'member' | 'more';
 
 export type TopologyNodeKind = PlatformNodeKind | TaskNodeKind;
+
+/** 全局拓扑中的 Agent 筛选模式。 */
+export type AgentFilter = 'all' | 'active' | 'team';
 
 /**
  * 节点尺寸。写死在契约层而不是组件里，因为 dagre 排布要按它算间距：
@@ -49,6 +53,7 @@ export type TopologyNodeKind = PlatformNodeKind | TaskNodeKind;
  */
 export const PLATFORM_NODE_WIDTH = 268;
 export const PLATFORM_NODE_HEIGHT = 196;
+export const AGENT_NODE_SIZE = { width: 232, height: 112 } as const;
 export const TASK_NODE_SIZES: Record<'leader' | 'group' | 'member' | 'more', { width: number; height: number }> = {
   leader: { width: 300, height: 176 },
   group: { width: 244, height: 148 },
@@ -58,6 +63,7 @@ export const TASK_NODE_SIZES: Record<'leader' | 'group' | 'member' | 'more', { w
 
 /** 取一个节点在布局与渲染时共同使用的尺寸。 */
 export function nodeSizeOf(type: string): { width: number; height: number } {
+  if (type === 'agent') return AGENT_NODE_SIZE;
   if (type === 'leader' || type === 'group' || type === 'member' || type === 'more') {
     return TASK_NODE_SIZES[type];
   }
@@ -223,6 +229,28 @@ export interface MemberNodeData extends Record<string, unknown> {
   attempt: number;
 }
 
+/** 全局拓扑中展开的每个真实 Agent 节点（对应一个根任务或委派子任务执行者）。 */
+export interface AgentNodeData extends Record<string, unknown> {
+  kind: 'agent';
+  taskId: string;
+  rootTaskId: string;
+  agentId: string;
+  name: string;
+  roleLabel: string;
+  isLeader: boolean;
+  isTeam: boolean;
+  status: TaskStatus;
+  workflow: string;
+  version: number;
+  delegationKey: string | null;
+  done: number;
+  total: number;
+  stepState: StepRollup;
+  artifacts: number;
+  paletteIndex: number;
+  updatedAt: string;
+}
+
 /** 截断标记：显示「还有 N 个任务未展开」，而不是悄悄少画几个节点。 */
 export interface MoreNodeData extends Record<string, unknown> {
   kind: 'more';
@@ -237,6 +265,7 @@ export type TopologyNodeData =
   | WorkerClusterData
   | PreviewSandboxData
   | IntegrationGateData
+  | AgentNodeData
   | LeaderNodeData
   | GroupNodeData
   | MemberNodeData
@@ -248,6 +277,7 @@ export type TopologyNode =
   | Node<WorkerClusterData, 'worker-cluster'>
   | Node<PreviewSandboxData, 'preview-sandbox'>
   | Node<IntegrationGateData, 'integration-gate'>
+  | Node<AgentNodeData, 'agent'>
   | Node<LeaderNodeData, 'leader'>
   | Node<GroupNodeData, 'group'>
   | Node<MemberNodeData, 'member'>
@@ -299,6 +329,8 @@ export const edgeKindLabels: Record<EdgeKind, string> = {
 
 /** 单任务 DAG 的展开上限。超出时显式显示「已展开 N / 共 M」，绝不静默截断。 */
 export const DAG_NODE_LIMIT = 150;
+/** 全局平台拓扑中默认展开的 Agent 节点上限；超出时显式挂 `more` 截断节点。 */
+export const PLATFORM_AGENT_LIMIT = 18;
 
 /** 同时参与脉冲动画的边数上限（设计文档 Phase 3 3.4：「同时动画边 ≤ 40」）。 */
 export const ANIMATED_EDGE_LIMIT = 40;

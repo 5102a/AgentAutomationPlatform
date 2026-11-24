@@ -1,4 +1,4 @@
-import { ArrowUpRight, Sparkles, X } from 'lucide-react';
+import { ArrowUpRight, GitBranch, Sparkles, X } from 'lucide-react';
 import type { TopologyNode, TopologyNodeData } from './types.ts';
 import { UNKNOWN_STATE_LABEL, gateLabels, gateStateLabels } from './types.ts';
 import { Button } from '../../ui/button.tsx';
@@ -22,6 +22,8 @@ import type { PersonaTarget } from '../../../lib/projection.ts';
 export interface NodeInspectorProps {
   node: TopologyNode | null;
   onClose: () => void;
+  /** 从全局 Agent 节点一键切到该任务的完整委派 DAG。 */
+  onOpenTaskDag?: (taskId: string) => void;
 }
 
 function Row({ label, children }: { label: string; children: React.ReactNode }) {
@@ -46,6 +48,12 @@ function headingOf(data: TopologyNodeData): { role: string; title: string; tone:
       return { role: '隔离预览沙箱', title: `${data.previews.length} 个运行中`, tone: data.unknown ? 'unknown' : data.previews.length > 0 ? 'running' : 'muted' };
     case 'integration-gate':
       return { role: '集成门禁与发布前台', title: data.hasBatch ? (data.batchKey ?? '—') : '尚无批次', tone: data.unknown ? 'unknown' : 'attention' };
+    case 'agent':
+      return {
+        role: data.roleLabel,
+        title: data.name,
+        tone: data.status === 'review' ? 'attention' : data.stepState,
+      };
     case 'leader':
       return { role: data.crowned ? 'Leader（金冠）' : '根任务', title: data.title, tone: data.stepState };
     case 'group':
@@ -62,6 +70,7 @@ function headingOf(data: TopologyNodeData): { role: string; title: string; tone:
 /** 每个节点能跳到哪个既有页面。只给已有的入口，绝不新造页面。 */
 function jumpTarget(data: TopologyNodeData): { href: string; label: string } | null {
   switch (data.kind) {
+    case 'agent':
     case 'leader':
     case 'group':
     case 'member':
@@ -101,6 +110,7 @@ export function personaTargetOf(data: TopologyNodeData): PersonaTarget | null {
       return { kind: 'district', id: 'preview', districtId: 'preview' };
     case 'integration-gate':
       return { kind: 'district', id: 'gates', districtId: 'gates' };
+    case 'agent':
     case 'leader':
     case 'group':
     case 'member':
@@ -282,6 +292,24 @@ function Body({ data }: { data: TopologyNodeData }) {
           <Row label="红线">集成最多推进到 ready_for_release；生产发布激活与回滚保留人工确认，绝不自动上线。</Row>
         </dl>
       );
+    case 'agent':
+      return (
+        <dl className="topo-inspector-list">
+          <Row label="任务 ID">
+            <code title={data.taskId}>{data.taskId}</code>
+          </Row>
+          <Row label="角色">{data.roleLabel}</Row>
+          <Row label="状态">{taskStatusLabels[data.status]}</Row>
+          <Row label="工作流">
+            <code>{data.workflow}</code> · v{data.version}
+          </Row>
+          {data.delegationKey ? <Row label="委派键">{data.delegationKey}</Row> : null}
+          <Row label="步骤进度">
+            {data.total > 0 ? `${data.done} / ${data.total}（状态灯：${data.stepState}）` : '按任务状态投影'}
+          </Row>
+          <Row label="产物项">{data.artifacts}</Row>
+        </dl>
+      );
     case 'leader':
     case 'group':
     case 'member': {
@@ -320,7 +348,7 @@ function Body({ data }: { data: TopologyNodeData }) {
   }
 }
 
-export function NodeInspector({ node, onClose }: NodeInspectorProps) {
+export function NodeInspector({ node, onClose, onOpenTaskDag }: NodeInspectorProps) {
   // hooks 必须在任何提前返回之前调用：`node === null` 时也要走同一套 hook 顺序，
   // 否则「关闭详情条 → 再点开」会因为 hook 数量变化直接抛错。
   const openPersona = useAppStore(state => state.selectEntity);
@@ -351,6 +379,16 @@ export function NodeInspector({ node, onClose }: NodeInspectorProps) {
         </p>
       ) : null}
       <Body data={data} />
+      {data.kind === 'agent' && onOpenTaskDag ? (
+        <button
+          type="button"
+          className="topo-inspector-dag"
+          onClick={() => onOpenTaskDag(data.rootTaskId)}
+        >
+          <GitBranch aria-hidden="true" size={12} />
+          展开该任务的团队 DAG
+        </button>
+      ) : null}
       {personaTarget ? (
         <button
           type="button"

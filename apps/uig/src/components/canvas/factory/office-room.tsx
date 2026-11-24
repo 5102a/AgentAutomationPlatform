@@ -10,7 +10,7 @@ import {
   rugThemeFor,
   type RugTheme,
 } from './palette.ts';
-import { boxGeo, basicMat, planeGeo, stdMat } from './shared-assets.ts';
+import { boxGeo, basicMat, cylGeo, planeGeo, stdMat } from './shared-assets.ts';
 import { getRugTexture } from './textures.ts';
 import { TaskDesk } from './task-desk.tsx';
 import { VoxelAgent } from './voxel-agent.tsx';
@@ -95,11 +95,23 @@ const HOVER_MAT = basicMat(PALETTE.cyan, 0.4);
 const ENTRANCE_MAT = basicMat(PALETTE.amber, 0.32);
 
 /** 团队隔断入口通道的宽度（世界单位）。 */
-const ENTRANCE_GAP = 1.5;
-/** 区名标牌的世界尺寸：贴图 512×416 的宽高比约 1.23，取 2.8×2.28 让字高约 0.21u
-    ——和小人头部（0.25u）同级，近景可读、远景又不至于糊满整块地毯。 */
-const RUG_LABEL_W = 2.8;
-const RUG_LABEL_H = 2.28;
+const ENTRANCE_GAP = 1.6;
+/** 区名标牌的世界尺寸：贴图 512×416 的宽高比约 1.23，适配 7.4×5.6 紧凑地毯前侧。 */
+const RUG_LABEL_W = 2.9;
+const RUG_LABEL_H = 2.36;
+
+/** 工位区角落共享软装材质（全部走共享缓存池，零每实例分配）。 */
+const CABINET_MAT = stdMat(PALETTE.woodCabinet, 0.78, 0.04);
+const CABINET_TOP_MAT = stdMat(PALETTE.woodLight, 0.72, 0.04);
+const PLANT_POT_MAT = stdMat(PALETTE.plantPot, 0.8, 0.04);
+const PLANT_LEAF_MAT = stdMat(PALETTE.plantLeaf, 0.82, 0.02);
+const BOARD_FRAME_MAT = stdMat('#273549', 0.5, 0.35);
+const BOARD_FACE_MAT = stdMat('#E8EEF5', 0.72, 0.02);
+const NOTE_CYAN_MAT = stdMat(PALETTE.cyan, 0.6, 0.02, PALETTE.cyan, 0.35);
+const NOTE_AMBER_MAT = stdMat(PALETTE.amber, 0.6, 0.02, PALETTE.amber, 0.3);
+const NOTE_EMERALD_MAT = stdMat(PALETTE.emerald, 0.6, 0.02, PALETTE.emerald, 0.3);
+const FILE_RED_MAT = stdMat('#D96B6B', 0.72, 0.02);
+const FILE_BLUE_MAT = stdMat('#4F92D8', 0.72, 0.02);
 
 /** 团队隔断：深色细金属框架 + 半透明淡蓝玻璃。`axis` 决定面板沿 x 还是 z 展开。 */
 function GlassRail({
@@ -306,6 +318,40 @@ export const OfficeRoom = memo(function OfficeRoom({
         <mesh geometry={boxGeo(0.04, 0.012, rugD)} material={HOVER_MAT} position={[rugHalfW, 0, 0]} />
       </group>
 
+      {/* ---- 工位区室内陈设（矮文件柜 + 迷你盆栽 + 团队任务白板/资料架），空闲也饱满有层次 ---- */}
+      <group position={[-rugHalfW + 0.72, 0, -rugHalfD + 0.68]}>
+        <mesh geometry={boxGeo(1.02, 0.64, 0.54)} material={CABINET_MAT} position={[0, 0.32, 0]} castShadow />
+        <mesh geometry={boxGeo(1.06, 0.05, 0.58)} material={CABINET_TOP_MAT} position={[0, 0.66, 0]} />
+        <mesh geometry={cylGeo(0.14, 0.11, 0.22, 8)} material={PLANT_POT_MAT} position={[-0.26, 0.79, 0]} />
+        <mesh geometry={boxGeo(0.32, 0.22, 0.32)} material={PLANT_LEAF_MAT} position={[-0.26, 0.99, 0]} />
+        <mesh geometry={boxGeo(0.12, 0.26, 0.26)} material={FILE_RED_MAT} position={[0.16, 0.81, 0]} />
+        <mesh geometry={boxGeo(0.12, 0.32, 0.26)} material={FILE_BLUE_MAT} position={[0.31, 0.84, 0]} />
+      </group>
+
+      {office.isTeam ? (
+        <group position={[rugHalfW - 1.05, 0, -rugHalfD + 0.42]}>
+          {/* 团队协作白板：三列彩色任务卡片 */}
+          <mesh geometry={boxGeo(0.06, 1.25, 0.06)} material={BOARD_FRAME_MAT} position={[-0.64, 0.625, 0]} />
+          <mesh geometry={boxGeo(0.06, 1.25, 0.06)} material={BOARD_FRAME_MAT} position={[0.64, 0.625, 0]} />
+          <mesh geometry={boxGeo(1.42, 0.92, 0.07)} material={BOARD_FRAME_MAT} position={[0, 1.02, 0]} castShadow />
+          <mesh geometry={boxGeo(1.3, 0.8, 0.03)} material={BOARD_FACE_MAT} position={[0, 1.02, 0.035]} />
+          <mesh geometry={boxGeo(0.32, 0.16, 0.02)} material={NOTE_CYAN_MAT} position={[-0.38, 1.18, 0.055]} />
+          <mesh geometry={boxGeo(0.32, 0.16, 0.02)} material={NOTE_AMBER_MAT} position={[0, 1.18, 0.055]} />
+          <mesh geometry={boxGeo(0.32, 0.16, 0.02)} material={NOTE_EMERALD_MAT} position={[0.38, 1.18, 0.055]} />
+          <mesh geometry={boxGeo(0.32, 0.14, 0.02)} material={NOTE_EMERALD_MAT} position={[-0.38, 0.94, 0.055]} />
+          <mesh geometry={boxGeo(0.32, 0.14, 0.02)} material={NOTE_CYAN_MAT} position={[0, 0.94, 0.055]} />
+        </group>
+      ) : (
+        <group position={[rugHalfW - 0.66, 0, -rugHalfD + 0.66]}>
+          {/* 单人任务区右侧小型置物架与绿植 */}
+          <mesh geometry={boxGeo(0.74, 0.56, 0.52)} material={CABINET_MAT} position={[0, 0.28, 0]} castShadow />
+          <mesh geometry={boxGeo(0.78, 0.04, 0.56)} material={CABINET_TOP_MAT} position={[0, 0.58, 0]} />
+          <mesh geometry={cylGeo(0.13, 0.1, 0.2, 8)} material={PLANT_POT_MAT} position={[0.14, 0.7, 0]} />
+          <mesh geometry={boxGeo(0.28, 0.22, 0.28)} material={PLANT_LEAF_MAT} position={[0.14, 0.89, 0]} />
+          <mesh geometry={boxGeo(0.2, 0.18, 0.2)} material={NOTE_CYAN_MAT} position={[-0.16, 0.69, 0.04]} />
+        </group>
+      )}
+
       {/* ---- 工位桌阵 + 体素小人 ---- */}
       {room.desks.map(desk => {
         const agent = desk.agent;
@@ -327,9 +373,9 @@ export const OfficeRoom = memo(function OfficeRoom({
             <VoxelAgent
               agent={agent}
               position={[
-                desk.position[0] - center[0] + 0.68 * desk.scale,
+                desk.position[0] - center[0] + 0.62 * desk.scale,
                 0,
-                desk.position[2] - center[2] - 0.34 * desk.scale,
+                desk.position[2] - center[2] - 0.3 * desk.scale,
               ]}
               scale={desk.scale}
               still={still}

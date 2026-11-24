@@ -8,6 +8,7 @@ import type {
   ReleaseInfo,
   TaskStatus,
   TaskStep,
+  TaskSummary,
   TaskTreeNode,
   TaskTreeView,
   WorkerListView,
@@ -17,6 +18,8 @@ import {
   DAG_NODE_LIMIT,
   GATE_ORDER,
   LEAD_ORCHESTRATE_WORKFLOW_ID,
+  PLATFORM_AGENT_LIMIT,
+  type AgentFilter,
   type EdgeKind,
   type FlowGraph,
   type GateChip,
@@ -60,6 +63,37 @@ export interface PlatformSnapshot {
   workbench: { workflow: string; sourceTitle: string } | null;
   /** 待你决定的条数；读不到时 `null`，绝不当成 0。 */
   pendingDecisions: number | null;
+  /** 平台任务列表（用于展开全局 Agent 节点）；缺省时只渲染 5 座平台设施。 */
+  tasks?: readonly TaskSummary[];
+  /** 已读取的团队编排任务树（按根任务 ID 索引），用于把委派子 Agent 一并展开。 */
+  taskTrees?: Readonly<Record<string, TaskTreeView>>;
+  /** 全局 Agent 筛选模式：全部 / 仅活跃 / 仅团队。 */
+  agentFilter?: AgentFilter;
+}
+
+const STATUS_PRIORITY: Record<TaskStatus, number> = {
+  running: 0,
+  review: 1,
+  queued: 2,
+  delivered: 3,
+  failed: 4,
+  rejected: 5,
+};
+
+function statusToRollup(status: TaskStatus): StepRollup {
+  if (status === 'running') return 'running';
+  if (status === 'delivered') return 'done';
+  if (status === 'failed' || status === 'rejected') return 'failed';
+  return 'queued';
+}
+
+function stableHashIndex(id: string, mod: number): number {
+  let hash = 2166136261;
+  for (let i = 0; i < id.length; i += 1) {
+    hash ^= id.charCodeAt(i);
+    hash = Math.imul(hash, 16777619);
+  }
+  return Math.abs(hash) % mod;
 }
 
 /** 当前版本的有效步骤：`superseded` 是旧稿纸，不参与进度分母。 */
@@ -317,7 +351,206 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
     },
   ];
 
-  return { nodes, edges };
+  // 在 Worker 池下方 / 右侧扇出展开每个真实 Agent 节点（含团队委派子 Agent）。
+  const rawTasks = snapshot.tasks ?? [];
+  const taskTrees = snapshot.taskTrees ?? {};
+  const filter: AgentFilter = snapshot.agentFilter ?? 'all';
+  // 剔除已作为某棵树子节点出现的子任务，避免在顶层重复绘制同一个 Agent。
+  const nestedTaskIds = new Set<string>();
+  const collectNested = (node: TaskTreeNode, isRoot: boolean) => {
+    if (!isRoot) nestedTaskIds.add(node.task.id);
+    for (const child of node.children) collectNested(child, false);
+  };
+  for (const tree of Object.values(taskTrees)) {
+    collectNested(tree.root, true);
+  }
+
+  const rootTasks = rawTasks
+    .filter(task => !nestedTaskIds.has(task.id))
+    .filter(task => {
+      if (filter === 'active') return task.status === 'running' || task.status === 'review' || task.status === 'queued';
+      if (filter === 'team') return task.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID || (taskTrees[task.id]?.totalTasks ?? 0) > 1;
+      return true;
+    })
+    .sort((a, b) => {
+      const pDiff = STATUS_PRIORITY[a.status] - STATUS_PRIORITY[b.status];
+      if (pDiff !== 0) return pDiff;
+      return b.updatedAt.localeCompare(a.updatedAt);
+    });
+
+  let expandedAgents = 0;
+  let totalCandidateAgents = 0;
+  const knownAgentIds = new Set<string>();
+  const agentStatusByTaskId = new Map<string, TaskStatus>();
+
+  const countTreeAgents = (node: TaskTreeNode): number =>
+    1 + node.children.reduce((sum, child) => sum + countTreeAgents(child), 0);
+
+  for (const task of rootTasks) {
+    const tree = taskTrees[task.id];
+    totalCandidateAgents += tree ? countTreeAgents(tree.root) : 1;
+  }
+
+  for (const task of rootTasks) {
+    if (expandedAgents >= PLATFORM_AGENT_LIMIT) break;
+    const tree = taskTrees[task.id];
+    const paletteIndex = stableHashIndex(task.id, 6);
+    if (tree) {
+      const pendingDeps: Array<{ fromTaskId: string; toTaskId: string; version: number }> = [];
+      const walkTree = (node: TaskTreeNode, depth: number, parentTaskId: string | null) => {
+        if (expandedAgents >= PLATFORM_AGENT_LIMIT) return;
+        const { task: t, steps, delivery, delegation } = node;
+        const { rollup, done, total } = rollupSteps(steps, t.version);
+        const artifacts = countArtifacts(steps, t.version, delivery !== null);
+        const nodeId = `agent:${t.id}`;
+        const isRoot = depth === 0;
+        const isTeam = tree.root.task.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID || tree.totalTasks > 1;
+        const isLeader = isRoot && isTeam;
+        const roleLabel = isLeader ? 'Leader Agent' : depth === 1 ? '大组 Agent' : depth >= 2 ? '成员 Agent' : '执行 Agent';
+        const displayName = delegation?.key ? `${delegation.key} · ${t.title}` : t.title;
+        expandedAgents += 1;
+        knownAgentIds.add(nodeId);
+        agentStatusByTaskId.set(t.id, t.status);
+
+        nodes.push({
+          id: nodeId,
+          type: 'agent',
+          position: { x: 0, y: 0 },
+          data: {
+            kind: 'agent',
+            taskId: t.id,
+            rootTaskId: tree.root.task.id,
+            agentId: nodeId,
+            name: displayName,
+            roleLabel,
+            isLeader,
+            isTeam,
+            status: t.status,
+            workflow: t.workflow,
+            version: t.version,
+            delegationKey: delegation?.key ?? null,
+            done,
+            total,
+            stepState: total > 0 ? rollup : statusToRollup(t.status),
+            artifacts,
+            paletteIndex,
+            updatedAt: t.updatedAt,
+          },
+        });
+
+        if (parentTaskId === null) {
+          edges.push({
+            id: `workers->${nodeId}`,
+            source: 'workers',
+            target: nodeId,
+            kind: edgeKindForStatus(t.status),
+            label: t.status === 'running' ? '执行中' : '',
+          });
+        } else {
+          edges.push({
+            id: `agent-delegate:${parentTaskId}->${t.id}`,
+            source: `agent:${parentTaskId}`,
+            target: nodeId,
+            kind: edgeKindForStatus(t.status),
+            label: delegation?.key ? `委派 · ${delegation.key}` : '委派',
+          });
+        }
+
+        for (const dep of node.dependencies) {
+          pendingDeps.push({ fromTaskId: dep.taskId, toTaskId: t.id, version: dep.version });
+        }
+
+        const children = [...node.children].sort((a, b) => (a.delegation?.key ?? '').localeCompare(b.delegation?.key ?? ''));
+        for (const child of children) {
+          walkTree(child, depth + 1, t.id);
+        }
+      };
+
+      walkTree(tree.root, 0, null);
+      for (const dep of pendingDeps) {
+        const src = `agent:${dep.fromTaskId}`;
+        const dst = `agent:${dep.toTaskId}`;
+        if (!knownAgentIds.has(src) || !knownAgentIds.has(dst) || src === dst) continue;
+        edges.push({
+          id: `agent-needs:${dep.fromTaskId}->${dep.toTaskId}`,
+          source: src,
+          target: dst,
+          kind: edgeKindForStatus(agentStatusByTaskId.get(dep.fromTaskId) ?? null),
+          label: `依赖 v${dep.version}`,
+        });
+      }
+    } else {
+      const nodeId = `agent:${task.id}`;
+      const isTeam = task.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID;
+      expandedAgents += 1;
+      knownAgentIds.add(nodeId);
+      agentStatusByTaskId.set(task.id, task.status);
+
+      nodes.push({
+        id: nodeId,
+        type: 'agent',
+        position: { x: 0, y: 0 },
+        data: {
+          kind: 'agent',
+          taskId: task.id,
+          rootTaskId: task.id,
+          agentId: nodeId,
+          name: task.title,
+          roleLabel: isTeam ? 'Leader Agent' : '执行 Agent',
+          isLeader: isTeam,
+          isTeam,
+          status: task.status,
+          workflow: task.workflow,
+          version: task.version,
+          delegationKey: null,
+          done: task.status === 'delivered' ? 1 : 0,
+          total: task.status === 'delivered' ? 1 : 0,
+          stepState: statusToRollup(task.status),
+          artifacts: task.status === 'delivered' ? 1 : 0,
+          paletteIndex,
+          updatedAt: task.updatedAt,
+        },
+      });
+      edges.push({
+        id: `workers->${nodeId}`,
+        source: 'workers',
+        target: nodeId,
+        kind: edgeKindForStatus(task.status),
+        label: task.status === 'running' ? '执行中' : '',
+      });
+    }
+  }
+
+  const hiddenAgents = Math.max(0, totalCandidateAgents - expandedAgents);
+  if (hiddenAgents > 0) {
+    nodes.push({
+      id: 'more-agents',
+      type: 'more',
+      position: { x: 0, y: 0 },
+      data: {
+        kind: 'more',
+        hiddenCount: hiddenAgents,
+        totalTasks: totalCandidateAgents,
+        expandedTasks: expandedAgents,
+      },
+    });
+    edges.push({
+      id: 'workers->more-agents',
+      source: 'workers',
+      target: 'more-agents',
+      kind: 'truncated',
+      label: `还有 ${hiddenAgents} 个 Agent`,
+    });
+  }
+
+  let animated = 0;
+  const cappedEdges = edges.map(edge => {
+    if (edge.kind !== 'active') return edge;
+    animated += 1;
+    return animated <= ANIMATED_EDGE_LIMIT ? edge : { ...edge, kind: 'idle' as EdgeKind };
+  });
+
+  return { nodes, edges: cappedEdges };
 }
 
 /* ==========================================================================

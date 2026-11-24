@@ -346,17 +346,21 @@ export const OfficeShell = memo(function OfficeShell({
       </group>
 
       {/* ---- 左前角：休息区（圆形地毯 + 弧形沙发 + 茶几） ---- */}
-      <LoungeCorner position={[-halfWidth + 5.1, 0, halfDepth - 4.4]} />
+      <group position={[-halfWidth + 4.3, 0, halfDepth - 3.5]} scale={0.84}>
+        <LoungeCorner position={[0, 0, 0]} />
+      </group>
 
       {/* ---- 右前角：茶水间（瓷砖 + 咖啡台 + 冰箱 + 圆桌） ---- */}
-      <PantryCorner position={[halfWidth - 5.1, 0, halfDepth - 4.2]} />
+      <group position={[halfWidth - 4.4, 0, halfDepth - 3.3]} scale={0.84}>
+        <PantryCorner position={[0, 0, 0]} />
+      </group>
 
       {/* ---- 点缀绿植、暖光落地灯与小橘猫 ---- */}
-      <PottedPlant position={[-halfWidth + 1.4, 0, halfDepth * 0.34]} scale={1.08} />
+      <PottedPlant position={[-halfWidth + 1.3, 0, halfDepth * 0.28]} scale={1.04} />
       <PottedPlant position={[halfWidth - 1.3, 0, -halfDepth + 1.4]} scale={1.0} />
       <PottedPlant position={[0, 0, halfDepth - 1.3]} scale={0.95} />
       <FloorLamp position={[halfWidth - 1.3, 0, halfDepth * 0.02]} />
-      <OfficeCat position={[-2.2, 0, halfDepth - 5.8]} />
+      <OfficeCat position={[-1.8, 0, halfDepth - 3.9]} />
     </group>
   );
 });

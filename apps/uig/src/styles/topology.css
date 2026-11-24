@@ -143,7 +143,7 @@
 
 
   .topo-task-picker input {
-    width: min(320px, 46vw);
+    width: min(210px, 32vw);
     height: 30px;
     padding: 0 10px;
     border: 1px solid var(--hairline);
@@ -151,6 +151,72 @@
     background: var(--surface-inset);
     color: var(--ink-100);
     font: var(--fs-caption)/1.4 var(--font-mono);
+  }
+
+  .topo-task-select {
+    max-width: min(300px, 40vw);
+    height: 30px;
+    padding: 0 10px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-xs);
+    background: var(--surface-inset);
+    color: var(--ink-100);
+    font: inherit;
+    font-size: var(--fs-caption);
+  }
+
+  .topo-task-select:focus-visible,
+  .topo-filter-btn:focus-visible,
+  .topo-inspector-dag:focus-visible {
+    outline: var(--focus-ring);
+    outline-offset: 2px;
+  }
+
+  .topo-filter-group {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 3px 4px 3px 8px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-sm);
+    background: var(--surface-inset);
+  }
+
+  .topo-agent-counter {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    margin-right: 4px;
+    color: var(--emerald-300);
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .topo-filter-btn {
+    min-block-size: 24px;
+    padding: 0 8px;
+    border: 1px solid transparent;
+    border-radius: var(--radius-xs);
+    background: transparent;
+    color: var(--ink-300);
+    font: inherit;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    cursor: pointer;
+    transition: color var(--dur-fast) var(--ease-out), background var(--dur-fast) var(--ease-out);
+  }
+
+  .topo-filter-btn:hover {
+    color: var(--ink-100);
+    background: var(--t-cyan-400-a08);
+  }
+
+  .topo-filter-btn[data-active='true'] {
+    border-color: var(--t-emerald-400-a40);
+    background: var(--t-emerald-400-a10);
+    color: var(--emerald-300);
   }
 
 
@@ -921,6 +987,210 @@
   }
 
 
+
+  /* --------------------------------------------------------------------------
+     全局 Agent 节点卡片（与 2.5D 体素员工同源着色）
+     -------------------------------------------------------------------------- */
+
+  .topo-agent {
+    display: grid;
+    grid-template-rows: auto auto auto;
+    align-content: space-between;
+    gap: 6px;
+    padding: 9px 11px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-md);
+    background: linear-gradient(180deg, var(--t-hover-a94), var(--t-raised-a95));
+    box-shadow: 0 16px 38px -28px var(--t-black-a95);
+    color: var(--ink-200);
+    overflow: hidden;
+    transition: border-color var(--dur-fast) var(--ease-out), box-shadow var(--dur-fast) var(--ease-out);
+  }
+
+  .topo-agent[data-leader='true'] {
+    border-color: var(--t-amber-400-a45);
+    background: linear-gradient(180deg, var(--t-amber-tint-a90), var(--t-raised-slate-a95));
+  }
+
+  .topo-agent[data-state='running'] {
+    border-left: 3px solid var(--cyan-300);
+  }
+
+  .topo-agent[data-state='review'] {
+    border-left: 3px solid var(--state-attention-fg);
+  }
+
+  .topo-agent[data-state='delivered'] {
+    border-left: 3px solid var(--emerald-400);
+  }
+
+  .topo-agent[data-state='failed'],
+  .topo-agent[data-state='rejected'] {
+    border-left: 3px solid var(--state-danger-fg);
+  }
+
+  .topo-agent[data-state='queued'] {
+    border-left: 3px solid var(--t-ink-300-a55);
+  }
+
+  .react-flow__node:hover .topo-agent {
+    border-color: var(--t-cyan-300-a55);
+    box-shadow: 0 0 0 1px var(--t-cyan-400-a42), 0 18px 40px -28px var(--cyan-glow);
+  }
+
+  .topo-agent[data-selected='true'] {
+    border-color: var(--t-cyan-400-a80);
+    box-shadow: 0 0 0 1px var(--t-cyan-400-a60), 0 0 24px -10px var(--cyan-glow);
+  }
+
+  .topo-agent-head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+
+  .topo-agent-avatar {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 24px;
+    height: 24px;
+    border-radius: var(--radius-xs);
+    border: 1px solid var(--t-cyan-400-a34);
+    background: var(--t-cyan-400-a16);
+    color: var(--cyan-300);
+  }
+
+  .topo-agent-avatar[data-palette='1'] {
+    border-color: var(--t-emerald-400-a40);
+    background: var(--t-emerald-400-a10);
+    color: var(--emerald-300);
+  }
+
+  .topo-agent-avatar[data-palette='2'] {
+    border-color: var(--t-amber-400-a45);
+    background: var(--t-amber-400-a14);
+    color: var(--state-attention-fg);
+  }
+
+  .topo-agent-avatar[data-palette='3'] {
+    border-color: var(--t-violet-400-a28);
+    background: var(--violet-bg);
+    color: var(--t-violet-300);
+  }
+
+  .topo-agent-avatar[data-palette='4'] {
+    border-color: var(--state-danger-line);
+    background: var(--state-danger-bg);
+    color: var(--state-danger-fg);
+  }
+
+  .topo-agent-avatar[data-palette='5'] {
+    border-color: var(--t-cyan-400-a42);
+    background: var(--state-running-bg);
+    color: var(--state-running-fg);
+  }
+
+  .topo-agent-ident {
+    display: grid;
+    min-width: 0;
+    flex: 1 1 auto;
+    gap: 1px;
+  }
+
+  .topo-agent-name {
+    color: var(--ink-50);
+    font-size: var(--fs-sm);
+    font-weight: 640;
+    line-height: 1.3;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topo-agent-role {
+    color: var(--ink-400);
+    font-size: var(--fs-xs);
+    line-height: 1.25;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topo-agent-pill {
+    flex: 0 0 auto;
+    padding: 1px 6px;
+    border: 1px solid var(--hairline);
+    border-radius: 999px;
+    font-size: var(--fs-xs);
+    font-weight: 600;
+    white-space: nowrap;
+    color: var(--ink-300);
+  }
+
+  .topo-agent-pill[data-state='running'] {
+    border-color: var(--state-running-line);
+    background: var(--state-running-bg);
+    color: var(--state-running-fg);
+  }
+
+  .topo-agent-pill[data-state='review'] {
+    border-color: var(--state-attention-line);
+    background: var(--state-attention-bg);
+    color: var(--state-attention-fg);
+  }
+
+  .topo-agent-pill[data-state='delivered'] {
+    border-color: var(--state-ready-line);
+    background: var(--state-ready-bg);
+    color: var(--state-ready-fg);
+  }
+
+  .topo-agent-pill[data-state='failed'],
+  .topo-agent-pill[data-state='rejected'] {
+    border-color: var(--state-danger-line);
+    background: var(--state-danger-bg);
+    color: var(--state-danger-fg);
+  }
+
+  .topo-agent-foot {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    color: var(--ink-400);
+    font-size: var(--fs-xs);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .topo-agent-foot > span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .topo-inspector-dag {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 5px;
+    padding: 7px 10px;
+    border: 1px solid var(--t-amber-400-a45);
+    border-radius: var(--radius-xs);
+    background: var(--t-amber-400-a12);
+    color: var(--state-attention-fg);
+    font-size: var(--fs-sm);
+    font-weight: 600;
+    cursor: pointer;
+    transition: background var(--dur-fast) var(--ease-out), color var(--dur-fast) var(--ease-out);
+  }
+
+  .topo-inspector-dag:hover {
+    background: var(--t-amber-400-a26);
+    color: var(--ink-50);
+  }
 
   /* --------------------------------------------------------------------------
      任务 DAG 节点

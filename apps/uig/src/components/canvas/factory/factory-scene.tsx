@@ -64,27 +64,49 @@ import { OfficeShell } from './office-shell.tsx';
  *
  * **取景中心偏 +z**：翼区在 z 轴上前后铺开，几何中心并不在原点。
  */
-const CAMERA_TARGET = new Vector3(0, 0, 6);
-const CAMERA_OFFSET = new Vector3(140, 154, 140);
-const CAMERA_OFFSET_FOCUS = CAMERA_OFFSET.clone().setLength(240);
+/**
+ * 三套差异化相机预设（方位角 + 俯角 + 目标中心 + 缩放全部独立）：
+ * - `panorama`（全景）：经典 45° 等轴测俯瞰，整栋办公楼 + 前院 5 联基础设施坞完整入画；
+ * - `offices`（办公区）：明显转向偏正面 + 压低俯角 + 推近对准中央工位群，看清小人与监控墙；
+ * - `infra`（基础设施）：偏左前视角横扫前院 5 联设备带（分诊 → PG → 机房 → 预览舱 → 门禁）。
+ */
+const CAMERA_OFFSET_PANORAMA = new Vector3(145, 148, 145);
+const CAMERA_OFFSET_OFFICES = new Vector3(84, 108, 186);
+const CAMERA_OFFSET_INFRA = new Vector3(-68, 122, 188);
+const CAMERA_OFFSET_FOCUS = CAMERA_OFFSET_OFFICES.clone().setLength(230);
 
 /**
- * 相机俯角与允许的摆动范围。
- *
- * **必须从 `CAMERA_OFFSET` 反推，不能写死**：旧版把 `OrbitControls` 的
- * `minPolarAngle/maxPolarAngle` 写死成 29°–41°，而相机实际俯角是 52.1°。
- * 后果不是「转不动」，而是一个**永不收敛的渲染循环**——每帧 `OrbitControls.update()`
- * 把相机夹回 41°，同一帧里相机的插值又把它推向 52°，位置因此每一帧都在变，
- * `change` 事件持续触发，按需渲染每帧都被重新唤醒，空闲时 GPU 占用依然 100%。
- * 这不只是性能问题：镜头也被焊死在两个角度之间来回抖。
- *
- * 现在范围由基准俯角 ±14° 推出（约 38°–66°），相机既能落回自己的初始位姿，
- * 又保留足够的转动余量。
+ * 相机俯角与允许的摆动范围：覆盖三套预设机位并各留余量（约 34°–72°），
+ * 保证 `OrbitControls` 与预设终点永远一致，插值必然收敛且空闲 0 GPU。
  */
-const CAMERA_POLAR = Math.acos(CAMERA_OFFSET.y / CAMERA_OFFSET.length());
-const POLAR_MARGIN = (14 * Math.PI) / 180;
-const MIN_POLAR = CAMERA_POLAR - POLAR_MARGIN;
-const MAX_POLAR = CAMERA_POLAR + POLAR_MARGIN;
+const MIN_POLAR = (34 * Math.PI) / 180;
+const MAX_POLAR = (72 * Math.PI) / 180;
+
+function presetCameraPose(
+  preset: SceneProps['viewPreset'],
+  halfDepth: number,
+): { target: Vector3; offset: Vector3; factor: number } {
+  switch (preset) {
+    case 'offices':
+      return {
+        target: new Vector3(0, 0, -2.1),
+        offset: CAMERA_OFFSET_OFFICES,
+        factor: 1.66,
+      };
+    case 'infra':
+      return {
+        target: new Vector3(0, 0, halfDepth + 4.2),
+        offset: CAMERA_OFFSET_INFRA,
+        factor: 1.62,
+      };
+    default:
+      return {
+        target: new Vector3(0, 0, 2.8),
+        offset: CAMERA_OFFSET_PANORAMA,
+        factor: 1.08,
+      };
+  }
+}
 
 /**
  * 把「目标点 + 期望相机位姿」的俯角夹进 `OrbitControls` 允许的范围。
@@ -185,7 +207,10 @@ function CameraRig({
   const size = useThree(state => state.size);
   const invalidate = useThree(state => state.invalidate);
 
-  const desired = useRef({ target: CAMERA_TARGET.clone(), position: CAMERA_TARGET.clone().add(CAMERA_OFFSET) });
+  const desired = useRef({
+    target: new Vector3(0, 0, 2.8),
+    position: new Vector3(0, 0, 2.8).add(CAMERA_OFFSET_PANORAMA),
+  });
   /**
    * 插值开关：只有它才是 `useFrame` 里改相机位姿的许可。
    *
@@ -241,18 +266,18 @@ function CameraRig({
   const halfDepth = extent.halfDepth;
 
   useEffect(() => {
-    const worldW = halfWidth * 2 + 30;
-    const worldD = halfDepth * 2 + 30;
+    const worldW = halfWidth * 2 + 12;
+    const worldD = halfDepth * 2 + 16;
     const span = worldW + worldD;
     const screenW = span * 0.707;
-    // 0.41 × 跨度的菱形高度 + 约 14u 的建筑 / 牌面纵向余量（墙高 + 吊牌）。
-    const screenH = span * 0.41 + 14;
+    // 0.41 × 跨度的菱形高度 + 约 12u 的建筑 / 牌面纵向余量（墙高 + 吊牌）。
+    const screenH = span * 0.41 + 12;
     const usableW = Math.max(280, size.width - rightInset);
     const usableH = Math.max(240, size.height - 24);
     const fit = Math.min(usableW / screenW, usableH / screenH);
     const scale = Math.min(ZOOM_MAX, Math.max(ZOOM_MIN, Number.isFinite(zoomScale) ? zoomScale : 1));
-    const presetFactor = preset === 'offices' ? 1.45 : preset === 'infra' ? 1.0 : 0.96;
-    const base = (focus !== null ? fit * 3.0 : fit * presetFactor) * scale;
+    const pose = presetCameraPose(preset, halfDepth);
+    const base = (focus !== null ? fit * 2.65 : fit * pose.factor) * scale;
     camera.zoom = Math.max(0.8, base);
     camera.updateProjectionMatrix();
     // 视口 / 缩放变化都要马上看到结果：按需渲染下不唤醒就是「看不出反应」。
@@ -263,10 +288,11 @@ function CameraRig({
   // 侧栏让位由投影层的 `setViewOffset` 负责，这里的位姿只关心「看哪里、看多近」。
   useEffect(() => {
     animatingRef.current = true;
-    desired.current.target.copy(focus !== null ? new Vector3(focus[0], focus[1], focus[2]) : CAMERA_TARGET);
+    const pose = presetCameraPose(preset, halfDepth);
+    desired.current.target.copy(focus !== null ? new Vector3(focus[0], focus[1], focus[2]) : pose.target);
     desired.current.position
       .copy(desired.current.target)
-      .add(focus !== null ? CAMERA_OFFSET_FOCUS : CAMERA_OFFSET);
+      .add(focus !== null ? CAMERA_OFFSET_FOCUS : pose.offset);
     // 终点必须是控制器可达的位姿，否则插值永远到不了（见 `clampToPolar` 的注释）。
     clampToPolar(desired.current.target, desired.current.position);
     invalidate();
@@ -459,21 +485,18 @@ function SceneContents(props: SceneProps) {
   );
 
   const corridorPairs = useMemo(() => {
-    // 引导光轨：把每座翼区接回**办公平层外缘**（真实空间关系，不是装饰）。
-    // 终点取「翼区中心 → 原点」这条射线与平层外缘矩形的交点（把中心坐标按
-    // `1 / reach` 缩回矩形上），起点落在交点与翼区中心的中点——那一段正好在
-    // 地台外侧，光轨不会插进木地板或穿过翼区装置。
+    // 规整正交连廊桥：把前院 5 联基础设施坞（z = halfDepth + 4.9，台面半深 2.9）
+    // 笔直接回主办公楼前缘（z = halfDepth），形成整齐的建筑连桥。
     const { halfWidth, halfDepth } = layout.extent;
     return layout.districtAnchors.map(item => {
       const [x, , z] = item.center;
-      const reach = Math.max(Math.abs(x) / halfWidth, Math.abs(z) / halfDepth);
-      if (!(reach > 1)) return { id: item.id, from: null, to: null };
-      const edge = 1 / reach;
-      const mid = (edge + 1) / 2;
+      const clampedX = Math.max(-halfWidth + 1.5, Math.min(halfWidth - 1.5, x));
+      const dockBackZ = z - 2.9;
+      if (dockBackZ <= halfDepth + 0.15) return { id: item.id, from: null, to: null };
       return {
         id: item.id,
-        from: [x * mid, 0.03, z * mid] as [number, number, number],
-        to: [x * edge, 0.03, z * edge] as [number, number, number],
+        from: [clampedX, 0.03, dockBackZ] as [number, number, number],
+        to: [clampedX, 0.03, halfDepth] as [number, number, number],
       };
     });
   }, [layout.districtAnchors, layout.extent]);
@@ -587,10 +610,11 @@ function SceneContents(props: SceneProps) {
         <LinkBundle key={link.link.id} link={link} still={still} />
       ))}
 
-      {/* 外围五座基础设施翼区（紧贴办公平层外缘） */}
+      {/* 前院五联基础设施功能坞（规整对齐主楼前缘；办公区近景隐藏吊牌避免抢镜） */}
       <InfrastructureDistricts
         districts={districts}
         anchors={layout.districtAnchors}
+        showBadges={viewPreset !== 'offices'}
         detailed={showDistrictDetails}
         selectedId={selectedId}
         density={plateDensity}

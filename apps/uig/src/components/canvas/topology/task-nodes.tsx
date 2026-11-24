@@ -1,12 +1,15 @@
 import { Handle, Position, type NodeProps } from '@xyflow/react';
-import { ChevronRight, Crown, Users } from 'lucide-react';
+import { Bot, ChevronRight, Crown, Users } from 'lucide-react';
 import {
+  AGENT_NODE_SIZE,
   TASK_NODE_SIZES,
+  type AgentNodeData,
   type GroupNodeData,
   type LeaderNodeData,
   type MemberNodeData,
   type MoreNodeData,
 } from './types.ts';
+import { taskStatusLabels } from '../../../labels.ts';
 import { shortHash } from '../../../lib/format.ts';
 
 /**
@@ -141,6 +144,63 @@ export function MemberNode({ data, selected }: NodeProps) {
         {member.attempt > 1 ? ` · 第 ${member.attempt} 次接手` : ''}
       </p>
       <TaskBody done={member.done} total={member.total} stepState={member.stepState} artifacts={member.artifacts} />
+      <Handle type="source" position={Position.Right} className="topo-handle" isConnectable={false} />
+    </div>
+  );
+}
+
+/**
+ * 全局平台拓扑里的单个真实 Agent 节点（体素徽标 + 角色身份 + 实时状态与进度）。
+ */
+export function AgentNode({ data, selected }: NodeProps) {
+  const agent = data as unknown as AgentNodeData;
+  const percent =
+    agent.total > 0
+      ? Math.round((agent.done / agent.total) * 100)
+      : agent.status === 'delivered'
+        ? 100
+        : agent.status === 'running'
+          ? 50
+          : agent.status === 'review'
+            ? 85
+            : 0;
+  return (
+    <div
+      className="topo-agent"
+      data-state={agent.status}
+      data-leader={agent.isLeader ? 'true' : 'false'}
+      data-selected={selected ? 'true' : 'false'}
+      style={{ width: AGENT_NODE_SIZE.width, height: AGENT_NODE_SIZE.height }}
+    >
+      <Handle type="target" position={Position.Left} className="topo-handle" isConnectable={false} />
+      <header className="topo-agent-head">
+        <span className="topo-agent-avatar" data-palette={agent.paletteIndex} aria-hidden="true">
+          {agent.isLeader ? <Crown size={12} /> : <Bot size={12} />}
+        </span>
+        <div className="topo-agent-ident">
+          <strong className="topo-agent-name" title={agent.name}>
+            {agent.name}
+          </strong>
+          <span className="topo-agent-role">
+            {agent.roleLabel}
+            {agent.delegationKey ? ` · ${agent.delegationKey}` : ''}
+          </span>
+        </div>
+        <span className="topo-agent-pill" data-state={agent.status}>
+          {taskStatusLabels[agent.status]}
+        </span>
+      </header>
+      <div className="topo-task-progress" role="img" aria-label={`进度 ${percent}%`}>
+        <span className="topo-task-progress-fill" data-state={agent.stepState} style={{ width: `${percent}%` }} />
+      </div>
+      <footer className="topo-agent-foot">
+        <code className="topo-code" title={agent.taskId}>
+          {shortHash(agent.taskId, 8)} · v{agent.version}
+        </code>
+        <span>
+          {agent.total > 0 ? `${agent.done}/${agent.total} 步` : agent.workflow.replace(/\.v\d+$/, '')}
+        </span>
+      </footer>
       <Handle type="source" position={Position.Right} className="topo-handle" isConnectable={false} />
     </div>
   );

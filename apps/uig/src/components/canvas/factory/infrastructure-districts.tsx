@@ -179,6 +179,9 @@ const FLIP_COLOR: Record<(typeof FLIP_ORDER)[number], string> = {
 const COUNTER_MAT = stdMat(PALETTE.wallLight, 0.62, 0.06);
 const BOARD_MAT = stdMat(PALETTE.base, 0.68, 0.06);
 
+/** 统一前院五联功能坞的台面半宽与半深（全部 8.2 × 5.8，视觉齐平）。 */
+const UNIFORM_PODIUM_HALF: readonly [number, number] = [4.1, 2.9];
+
 const DispatchHub = memo(function DispatchHub({
   district,
   dark,
@@ -192,37 +195,38 @@ const DispatchHub = memo(function DispatchHub({
 }) {
   return (
     <group>
-      <Podium half={[5.6, 4]} accent={accent} dark={dark} selected={selected} />
-
-      {/* 弧形接待台：三段斜角方块拼出迎宾面 + 台面灯条 */}
-      {[-1.5, 0, 1.5].map((x, index) => (
-        <group key={x} position={[x, 0.66 + PODIUM_TOP, 1.1]} rotation={[0, index === 0 ? 0.24 : index === 2 ? -0.24 : 0, 0]}>
-          <mesh geometry={boxGeo(1.6, 1.2, 0.7)} material={COUNTER_MAT} castShadow />
-          <mesh geometry={boxGeo(1.5, 0.05, 0.62)} material={accentMat(accent, dark, 1.1)} position={[0, 0.62, 0]} />
-        </group>
-      ))}
-
-      {/* 队列翻牌：五块竖直牌按 byStatus 亮灯（读数进牌面标签，不挂 DOM） */}
-      {FLIP_ORDER.map((key, index) => {
-        const raw = metricOf(district, key);
-        const lit = !dark && raw !== null && raw !== '0';
-        return (
-          <group key={key} position={[-2.4 + index * 1.2, 2.3, -1.6]}>
-            <mesh geometry={boxGeo(0.92, 0.66, 0.1)} material={BOARD_MAT} castShadow />
-            <mesh geometry={boxGeo(0.5, 0.32, 0.02)} material={accentMat(FLIP_COLOR[key], dark, lit ? 0.7 : 0.18)} position={[0, 0.05, 0.06]} />
-            <mesh geometry={boxGeo(0.8, 0.03, 0.12)} material={accentMat(FLIP_COLOR[key], dark, lit ? 2.2 : 0.4)} position={[0, -0.39, 0]} />
-          </group>
-        );
-      })}
-
-      {/* 立式工作流目录牌：三块窄竖牌，把「可用工作流」画成空间事实 */}
-      <group position={[2.9, PODIUM_TOP, -1.5]}>
-        {[0, 1, 2].map(index => (
-          <group key={index} position={[index * 0.52 - 0.52, 0.9, -index * 0.12]}>
-            <mesh geometry={boxGeo(0.42, 1.8, 0.08)} material={BOARD_MAT} castShadow />
-            <mesh geometry={boxGeo(0.3, 0.05, 0.1)} material={accentMat(PALETTE.steel, dark, 0.8)} position={[0, 0.84, 0]} />
+      <Podium half={UNIFORM_PODIUM_HALF} accent={accent} dark={dark} selected={selected} />
+      <group scale={[0.74, 0.88, 0.74]}>
+        {/* 弧形接待台：三段斜角方块拼出迎宾面 + 台面灯条 */}
+        {[-1.5, 0, 1.5].map((x, index) => (
+          <group key={x} position={[x, 0.66 + PODIUM_TOP, 1.1]} rotation={[0, index === 0 ? 0.24 : index === 2 ? -0.24 : 0, 0]}>
+            <mesh geometry={boxGeo(1.6, 1.2, 0.7)} material={COUNTER_MAT} castShadow />
+            <mesh geometry={boxGeo(1.5, 0.05, 0.62)} material={accentMat(accent, dark, 1.1)} position={[0, 0.62, 0]} />
           </group>
         ))}
+
+        {/* 队列翻牌：五块竖直牌按 byStatus 亮灯（读数进牌面标签，不挂 DOM） */}
+        {FLIP_ORDER.map((key, index) => {
+          const raw = metricOf(district, key);
+          const lit = !dark && raw !== null && raw !== '0';
+          return (
+            <group key={key} position={[-2.4 + index * 1.2, 2.3, -1.6]}>
+              <mesh geometry={boxGeo(0.92, 0.66, 0.1)} material={BOARD_MAT} castShadow />
+              <mesh geometry={boxGeo(0.5, 0.32, 0.02)} material={accentMat(FLIP_COLOR[key], dark, lit ? 0.7 : 0.18)} position={[0, 0.05, 0.06]} />
+              <mesh geometry={boxGeo(0.8, 0.03, 0.12)} material={accentMat(FLIP_COLOR[key], dark, lit ? 2.2 : 0.4)} position={[0, -0.39, 0]} />
+            </group>
+          );
+        })}
+
+        {/* 立式工作流目录牌：三块窄竖牌，把「可用工作流」画成空间事实 */}
+        <group position={[2.9, PODIUM_TOP, -1.5]}>
+          {[0, 1, 2].map(index => (
+            <group key={index} position={[index * 0.52 - 0.52, 0.9, -index * 0.12]}>
+              <mesh geometry={boxGeo(0.42, 1.8, 0.08)} material={BOARD_MAT} castShadow />
+              <mesh geometry={boxGeo(0.3, 0.05, 0.1)} material={accentMat(PALETTE.steel, dark, 0.8)} position={[0, 0.84, 0]} />
+            </group>
+          ))}
+        </group>
       </group>
     </group>
   );
@@ -262,7 +266,7 @@ const PgHub = memo(function PgHub({
 
   return (
     <group>
-      <Podium half={[4.6, 4.2]} accent={accent} dark={dark} selected={selected} />
+      <Podium half={UNIFORM_PODIUM_HALF} accent={accent} dark={dark} selected={selected} />
 
       {/* 电紫透明圆柱外壳（单位柱按比例缩放，不按水位高度生成几何体） */}
       <mesh
@@ -334,60 +338,59 @@ const WorkerBay = memo(function WorkerBay({
 
   return (
     <group>
-      <Podium half={[6.6, 5]} accent={accent} dark={dark} selected={selected} />
+      <Podium half={UNIFORM_PODIUM_HALF} accent={accent} dark={dark} selected={selected} />
+      <group scale={[0.62, 0.86, 0.58]}>
+        {/* 槽位点阵：占用的槽位才亮，其余只留暗底座。 */}
+        <group position={[-6.6 + 1.0 + grid.width / 2, PODIUM_TOP, 5.0 - 0.9 - grid.depth / 2]}>
+          {slots.map((slot, index) => {
+            const column = index % grid.cols;
+            const row = Math.floor(index / grid.cols);
+            const color = dark ? OFF : TONE_COLOR[slot.tone];
+            return (
+              <mesh
+                key={slot.id}
+                geometry={SLOT_GEO}
+                material={stdMat(color, 0.62, 0.06, color, dark ? 0 : slot.occupied ? 1.5 : 0.1)}
+                position={[column * grid.spacing, 0.14 + PODIUM_TOP, -row * grid.spacing]}
+                scale={Math.max(0.3, Math.min(1, grid.spacing * 1.4))}
+              />
+            );
+          })}
+          {slots.length === 0 ? (
+            <mesh geometry={boxGeo(2.2, 0.12, 0.5)} material={accentMat(PALETTE.steel, dark, 0.2)} position={[0, 0.06, 0]} />
+          ) : null}
+        </group>
 
-      {/* 槽位点阵：占用的槽位才亮，其余只留暗底座。
-          整块矩阵锚在台面后区的左下角，按 `slotGrid` 反算的间距收紧。 */}
-      <group position={[-6.6 + 1.0 + grid.width / 2, PODIUM_TOP, 5.0 - 0.9 - grid.depth / 2]}>
-        {slots.map((slot, index) => {
-          const column = index % grid.cols;
-          const row = Math.floor(index / grid.cols);
-          const color = dark ? OFF : TONE_COLOR[slot.tone];
-          return (
-            <mesh
-              key={slot.id}
-              geometry={SLOT_GEO}
-              // 熄灯态（503 / 读取失败）一律不发光：灰紫实体格 + `emissiveIntensity = 0`。
-              material={stdMat(color, 0.62, 0.06, color, dark ? 0 : slot.occupied ? 1.5 : 0.1)}
-              position={[column * grid.spacing, 0.14 + PODIUM_TOP, -row * grid.spacing]}
-              scale={Math.max(0.3, Math.min(1, grid.spacing * 1.4))}
-            />
-          );
-        })}
-        {slots.length === 0 ? (
-          <mesh geometry={boxGeo(2.2, 0.12, 0.5)} material={accentMat(PALETTE.steel, dark, 0.2)} position={[0, 0.06, 0]} />
-        ) : null}
-      </group>
+        {/* 插件机柜 */}
+        <group position={[3.7, PODIUM_TOP, 1.4]}>
+          {cabinets.map((plugin, index) => {
+            const sealed = plugin.sealed;
+            const color = dark ? OFF : sealed ? PALETTE.danger : PALETTE.steel;
+            return (
+              <group key={plugin.pluginId} position={[(index % 3) * 0.86 - 0.86, 0.9, -Math.floor(index / 3) * 1.5]}>
+                <mesh geometry={CABINET_GEO} material={stdMat(PALETTE.wall, 0.72, 0.08)} castShadow />
+                <mesh geometry={boxGeo(0.5, 0.06, 0.02)} material={accentMat(color, dark, sealed ? 2.1 : 0.7)} position={[0, 0.2, 0.56]} />
+              </group>
+            );
+          })}
+          {cabinets.length === 0 ? (
+            <mesh geometry={boxGeo(2.4, 0.9, 1.2)} material={stdMat(PALETTE.scrap, 0.94, 0.02)} position={[0, 0.5, 0]} />
+          ) : null}
+        </group>
 
-      {/* 插件机柜 */}
-      <group position={[3.7, PODIUM_TOP, 1.4]}>
-        {cabinets.map((plugin, index) => {
-          const sealed = plugin.sealed;
-          const color = dark ? OFF : sealed ? PALETTE.danger : PALETTE.steel;
-          return (
-            <group key={plugin.pluginId} position={[(index % 3) * 0.86 - 0.86, 0.9, -Math.floor(index / 3) * 1.5]}>
-              <mesh geometry={CABINET_GEO} material={stdMat(PALETTE.wall, 0.72, 0.08)} castShadow />
-              <mesh geometry={boxGeo(0.5, 0.06, 0.02)} material={accentMat(color, dark, sealed ? 2.1 : 0.7)} position={[0, 0.2, 0.56]} />
-            </group>
-          );
-        })}
-        {cabinets.length === 0 ? (
-          <mesh geometry={boxGeo(2.4, 0.9, 1.2)} material={stdMat(PALETTE.scrap, 0.94, 0.02)} position={[0, 0.5, 0]} />
-        ) : null}
-      </group>
-
-      {/* 四轨优化器竖牌 */}
-      <group position={[-3.2, PODIUM_TOP, -1.9]}>
-        {district.lanes.map((lane, index) => {
-          const color = dark ? OFF : lane.stopped ? PALETTE.unknown : lane.selected ? PALETTE.emerald : PALETTE.steel;
-          return (
-            <group key={lane.track} position={[index * 1.0, 1.2, 0]}>
-              <mesh geometry={LANE_GEO} material={BOARD_MAT} castShadow />
-              <mesh geometry={boxGeo(0.78, 0.05, 0.1)} material={accentMat(color, dark, lane.selected ? 2.3 : 0.55)} position={[0, 1.14, 0]} />
-              <mesh geometry={boxGeo(0.62, 0.03, 0.11)} material={accentMat(color, dark, 0.5)} position={[0, 0.62, 0]} />
-            </group>
-          );
-        })}
+        {/* 四轨优化器竖牌 */}
+        <group position={[-3.2, PODIUM_TOP, -1.9]}>
+          {district.lanes.map((lane, index) => {
+            const color = dark ? OFF : lane.stopped ? PALETTE.unknown : lane.selected ? PALETTE.emerald : PALETTE.steel;
+            return (
+              <group key={lane.track} position={[index * 1.0, 1.2, 0]}>
+                <mesh geometry={LANE_GEO} material={BOARD_MAT} castShadow />
+                <mesh geometry={boxGeo(0.78, 0.05, 0.1)} material={accentMat(color, dark, lane.selected ? 2.3 : 0.55)} position={[0, 1.14, 0]} />
+                <mesh geometry={boxGeo(0.62, 0.03, 0.11)} material={accentMat(color, dark, 0.5)} position={[0, 0.62, 0]} />
+              </group>
+            );
+          })}
+        </group>
       </group>
     </group>
   );
@@ -418,34 +421,38 @@ const PreviewBooths = memo(function PreviewBooths({
   const glass = dark ? OFF : PALETTE.cyan;
   return (
     <group>
-      <Podium half={[5.4, 4.4]} accent={accent} dark={dark} selected={selected} />
+      <Podium half={UNIFORM_PODIUM_HALF} accent={accent} dark={dark} selected={selected} />
+      <group scale={[0.74, 0.86, 0.68]}>
+        {booths.map((booth, index) => {
+          const live = !dark && booth.previewStatus === 'running' && booth.port !== null;
+          const color = dark ? OFF : live ? PALETTE.emerald : PALETTE.steel;
+          return (
+            <group key={booth.trackKey} position={[(index % 2) * 4.4 - 2.2, PODIUM_TOP, Math.floor(index / 2) * 3.2 - 1.1]}>
+              <mesh geometry={BOOTH_SLAB_GEO} material={stdMat(PALETTE.wall, 0.84, 0.06)} position={[0, 0.06, 0]} />
+              {/* 透明能量玻璃隔间 */}
+              <mesh
+                geometry={BOOTH_GLASS_GEO}
+                material={stdMat(glass, 0.22, 0.04, glass, dark ? 0 : live ? 0.35 : 0.1, live ? 0.16 : 0.09)}
+                position={[0, 1.42, 0]}
+              />
+              <mesh geometry={BOOTH_CAP_GEO} material={accentMat(color, dark, live ? 2.2 : 0.5)} position={[0, 2.76, 0]} />
+              {/* 舱内预览终端：表达「这里在跑一个预览实例」 */}
+              <mesh geometry={TERMINAL_GEO} material={stdMat(PALETTE.monitorFrame, 0.62, 0.08)} position={[0.6, 1.05, 0.5]} />
+              <mesh geometry={TERMINAL_SCREEN_GEO} material={accentMat(color, dark, live ? 1.1 : 0.3)} position={[0.6, 1.05, 0.59]} />
+            </group>
+          );
+        })}
 
-      {booths.map((booth, index) => {
-        const live = !dark && booth.previewStatus === 'running' && booth.port !== null;
-        const color = dark ? OFF : live ? PALETTE.emerald : PALETTE.steel;
-        return (
-          <group key={booth.trackKey} position={[(index % 2) * 4.4 - 2.2, PODIUM_TOP, Math.floor(index / 2) * 3.2 - 1.1]}>
+        {booths.length === 0 ? (
+          <group position={[0, PODIUM_TOP, 0]}>
             <mesh geometry={BOOTH_SLAB_GEO} material={stdMat(PALETTE.wall, 0.84, 0.06)} position={[0, 0.06, 0]} />
-            {/* 透明能量玻璃隔间 */}
-            <mesh
-              geometry={BOOTH_GLASS_GEO}
-              material={stdMat(glass, 0.22, 0.04, glass, dark ? 0 : live ? 0.35 : 0.1, live ? 0.16 : 0.09)}
-              position={[0, 1.42, 0]}
-            />
-            <mesh geometry={BOOTH_CAP_GEO} material={accentMat(color, dark, live ? 2.2 : 0.5)} position={[0, 2.76, 0]} />
-            {/* 舱内预览终端：表达「这里在跑一个预览实例」 */}
-            <mesh geometry={TERMINAL_GEO} material={stdMat(PALETTE.monitorFrame, 0.62, 0.08)} position={[0.6, 1.05, 0.5]} />
-            <mesh geometry={TERMINAL_SCREEN_GEO} material={accentMat(color, dark, live ? 1.1 : 0.3)} position={[0.6, 1.05, 0.59]} />
+            <mesh geometry={BOOTH_GLASS_GEO} material={stdMat(glass, 0.22, 0.04, glass, dark ? 0 : 0.14, 0.12)} position={[0, 1.42, 0]} />
+            <mesh geometry={BOOTH_CAP_GEO} material={accentMat(PALETTE.steel, dark, 0.5)} position={[0, 2.76, 0]} />
+            <mesh geometry={TERMINAL_GEO} material={stdMat(PALETTE.monitorFrame, 0.62, 0.08)} position={[0, 1.02, 0.4]} />
+            <mesh geometry={TERMINAL_SCREEN_GEO} material={accentMat(PALETTE.cyan, dark, 0.35)} position={[0, 1.02, 0.49]} />
           </group>
-        );
-      })}
-
-      {booths.length === 0 ? (
-        <group position={[0, PODIUM_TOP, 0]}>
-          <mesh geometry={BOOTH_SLAB_GEO} material={stdMat(PALETTE.wall, 0.84, 0.06)} position={[0, 0.06, 0]} />
-          <mesh geometry={boxGeo(4, 0.9, 2.4)} material={stdMat(PALETTE.scrap, 0.94, 0.02)} position={[0, 0.57, 0]} />
-        </group>
-      ) : null}
+        ) : null}
+      </group>
     </group>
   );
 });
@@ -495,49 +502,50 @@ const GateDock = memo(function GateDock({
 
   return (
     <group>
-      <Podium half={[7.6, 4.2]} accent={accent} dark={dark} selected={selected} />
+      <Podium half={UNIFORM_PODIUM_HALF} accent={accent} dark={dark} selected={selected} />
+      <group scale={[0.58, 0.84, 0.68]}>
+        {/* 六道安检门（3D 实体；读数在牌面与侧栏） */}
+        <group position={[0, PODIUM_TOP, -0.7]}>
+          {rendered.map((gate, index) => {
+            const visual = GATE_VISUAL[gate.state];
+            const off = dark || gate.state === 'missing';
+            const color = off ? OFF : visual.color;
+            return (
+              <group key={gate.gate} position={[index * 1.9 - 4.75, 0, 0]}>
+                {[-0.72, 0.72].map(x => (
+                  <mesh key={x} geometry={GATE_POST_GEO} material={stdMat(PALETTE.wall, 0.66, 0.08)} position={[x, 1.5, 0]} castShadow />
+                ))}
+                <mesh geometry={GATE_TOP_GEO} material={stdMat(PALETTE.wallLight, 0.7, 0.08)} position={[0, 3.0, 0]} />
+                {visual.beam ? (
+                  <mesh
+                    geometry={GATE_BEAM_GEO}
+                    material={stdMat(color, 0.44, 0.05, color, off ? 0 : 1.2, off ? 0 : 0.45)}
+                    position={[0, 1.5, 0]}
+                  />
+                ) : null}
+                {visual.bar ? (
+                  <mesh geometry={GATE_BAR_GEO} material={accentMat(color, off, 1.5)} position={[0, 1.5, 0.02]} />
+                ) : null}
+                <mesh geometry={boxGeo(1.44, 0.05, 0.05)} material={accentMat(color, off, 1.0)} position={[0, 3.07, 0.18]} />
+              </group>
+            );
+          })}
+        </group>
 
-      {/* 六道安检门（3D 实体；读数在牌面与侧栏） */}
-      <group position={[0, PODIUM_TOP, -0.7]}>
-        {rendered.map((gate, index) => {
-          const visual = GATE_VISUAL[gate.state];
-          const off = dark || gate.state === 'missing';
-          const color = off ? OFF : visual.color;
-          return (
-            <group key={gate.gate} position={[index * 1.9 - 4.75, 0, 0]}>
-              {[-0.72, 0.72].map(x => (
-                <mesh key={x} geometry={GATE_POST_GEO} material={stdMat(PALETTE.wall, 0.66, 0.08)} position={[x, 1.5, 0]} castShadow />
-              ))}
-              <mesh geometry={GATE_TOP_GEO} material={stdMat(PALETTE.wallLight, 0.7, 0.08)} position={[0, 3.0, 0]} />
-              {visual.beam ? (
-                <mesh
-                  geometry={GATE_BEAM_GEO}
-                  material={stdMat(color, 0.44, 0.05, color, off ? 0 : 1.2, off ? 0 : 0.45)}
-                  position={[0, 1.5, 0]}
-                />
-              ) : null}
-              {visual.bar ? (
-                <mesh geometry={GATE_BAR_GEO} material={accentMat(color, off, 1.5)} position={[0, 1.5, 0.02]} />
-              ) : null}
-              <mesh geometry={boxGeo(1.44, 0.05, 0.05)} material={accentMat(color, off, 1.0)} position={[0, 3.07, 0.18]} />
-            </group>
-          );
-        })}
-      </group>
-
-      {/* 双通道集装箱：主发行 + UIG 独立通道（只读） */}
-      <group position={[0, PODIUM_TOP, 2.2]}>
-        {channels.map((channel, index) => {
-          const available = channel.availability === 'ready' && channel.sha !== null;
-          const color = dark ? OFF : available ? (channel.id === 'uig' ? PALETTE.violet : PALETTE.emerald) : PALETTE.steel;
-          return (
-            <group key={channel.id} position={[index === 0 ? -2.3 : 2.3, 0.64, 0]}>
-              <mesh geometry={CHANNEL_GEO} material={stdMat(PALETTE.wallLight, 0.7, 0.08)} castShadow />
-              <mesh geometry={boxGeo(3.6, 0.05, 1.7)} material={accentMat(color, dark, available ? 1.9 : 0.35)} position={[0, 0.66, 0]} />
-              <mesh geometry={boxGeo(3.3, 0.06, 0.06)} material={accentMat(color, dark, 0.7)} position={[0, 0.1, 0.88]} />
-            </group>
-          );
-        })}
+        {/* 双通道集装箱：主发行 + UIG 独立通道（只读） */}
+        <group position={[0, PODIUM_TOP, 2.2]}>
+          {channels.map((channel, index) => {
+            const available = channel.availability === 'ready' && channel.sha !== null;
+            const color = dark ? OFF : available ? (channel.id === 'uig' ? PALETTE.violet : PALETTE.emerald) : PALETTE.steel;
+            return (
+              <group key={channel.id} position={[index === 0 ? -2.3 : 2.3, 0.64, 0]}>
+                <mesh geometry={CHANNEL_GEO} material={stdMat(PALETTE.wallLight, 0.7, 0.08)} castShadow />
+                <mesh geometry={boxGeo(3.6, 0.05, 1.7)} material={accentMat(color, dark, available ? 1.9 : 0.35)} position={[0, 0.66, 0]} />
+                <mesh geometry={boxGeo(3.3, 0.06, 0.06)} material={accentMat(color, dark, 0.7)} position={[0, 0.1, 0.88]} />
+              </group>
+            );
+          })}
+        </group>
       </group>
     </group>
   );
@@ -636,12 +644,9 @@ export interface DistrictProps {
   district: DistrictModel;
   /** 该街区在当前平层布局里的锚点（缺省回退到静态 `DISTRICT_LAYOUT`）。 */
   anchor?: DistrictAnchor;
-  /**
-   * 兼容字段：牌面已收成单行 sprite（受贴图 10 字上限约束），完整分项读数始终
-   * 在侧栏与抽屉里，因此这个开关**不再改变场景内的内容**。
-   */
+  /** 是否显示悬浮读数吊牌（办公区近景视角下收起，避免抢镜或被 HUD 裁切）。 */
+  showBadge?: boolean;
   detailed?: boolean;
-  /** 兼容字段：牌面只有一档密度。 */
   density?: 'panorama' | 'detail';
   selectedId?: string | null;
   onSelect?: (district: DistrictModel) => void;
@@ -650,6 +655,7 @@ export interface DistrictProps {
 export const InfrastructureDistrict = memo(function InfrastructureDistrict({
   district,
   anchor,
+  showBadge = true,
   selectedId = null,
   onSelect,
 }: DistrictProps) {
@@ -707,7 +713,9 @@ export const InfrastructureDistrict = memo(function InfrastructureDistrict({
       {district.id === 'preview' ? <PreviewBooths district={district} dark={dark} accent={accent} selected={selected} /> : null}
       {district.id === 'gates' ? <GateDock district={district} dark={dark} accent={accent} selected={selected} /> : null}
 
-      <DistrictBadge label={label} dotColor={dot} dark={dark} highlighted={selected} position={[0, BADGE_Y[district.id], 0]} />
+      {showBadge ? (
+        <DistrictBadge label={label} dotColor={dot} dark={dark} highlighted={selected} position={[0, BADGE_Y[district.id] - 0.5, 0]} />
+      ) : null}
     </group>
   );
 });
@@ -719,12 +727,15 @@ export const InfrastructureDistrict = memo(function InfrastructureDistrict({
 export const InfrastructureDistricts = memo(function InfrastructureDistricts({
   districts,
   anchors = DISTRICT_LAYOUT,
+  showBadges = true,
   selectedId = null,
   onSelect,
 }: {
   districts: readonly DistrictModel[];
   /** 紧贴当前办公平层的五个锚点；缺省回退到静态 `DISTRICT_LAYOUT`。 */
   anchors?: readonly DistrictAnchor[];
+  /** 是否显示外围基础设施悬浮吊牌。 */
+  showBadges?: boolean;
   detailed?: boolean;
   density?: 'panorama' | 'detail';
   selectedId?: string | null;
@@ -739,6 +750,7 @@ export const InfrastructureDistricts = memo(function InfrastructureDistricts({
           key={district.id}
           district={district}
           anchor={byId.get(district.id)}
+          showBadge={showBadges}
           selectedId={selectedId}
           onSelect={handleSelect}
         />

@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useQuery } from '@tanstack/react-query';
-import { GitBranch, Network, RefreshCw, ShieldQuestion, Sparkles } from 'lucide-react';
-import { createClient, type TaskTreeView } from '@aap/sdk';
+import { Bot, GitBranch, Network, RefreshCw, ShieldQuestion, Sparkles } from 'lucide-react';
+import { createClient, type TaskSummary, type TaskTreeView } from '@aap/sdk';
 import {
   NodeInspector,
   TopologyCanvas,
@@ -11,6 +11,7 @@ import {
   type PlatformSnapshot,
   type TopologyNode,
 } from './index.ts';
+import { LEAD_ORCHESTRATE_WORKFLOW_ID, type AgentFilter } from './types.ts';
 // `personaTargetOf` 直接从详情条模块取：`index.ts` 是画布的公开入口，
 // 不在本波次的白名单里，不为了多一个导出就动它。
 import { personaTargetOf } from './node-inspector.tsx';
@@ -66,6 +67,7 @@ function errText(failure: unknown, fallback: string): string {
 export default function TopologyScreen() {
   const storeTaskId = useAppStore(state => state.taskId);
   const [mode, setMode] = useState<Mode>('platform');
+  const [agentFilter, setAgentFilter] = useState<AgentFilter>('all');
   const [taskId, setTaskId] = useState<string | null>(storeTaskId);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [inspected, setInspected] = useState<TopologyNode | null>(null);
@@ -83,14 +85,15 @@ export default function TopologyScreen() {
 
   const platform = useQuery({
     queryKey: ['topology', 'platform', reloadToken],
-    enabled: mode === 'platform',
+    // 平台与任务下拉选择器共享同一份只读任务目录，切到任务模式时也能直接下拉选任务。
+    enabled: mode === 'platform' || mode === 'task',
     // 这些只读投影的失败几乎都是「服务端未装配 → 503」，重试只会推迟 fail-closed。
     retry: false,
     refetchOnWindowFocus: false,
     refetchOnReconnect: false,
     staleTime: 0,
     queryFn: async ({ signal }): Promise<PlatformSnapshot> => {
-      const [workbench, workflows, observability, workers, plugins, optimizer, devTracks, integrations, release, inbox] =
+      const [workbench, workflows, observability, workers, plugins, optimizer, devTracks, integrations, release, inbox, tasksResult] =
         await Promise.allSettled([
           client.getWorkbench(signal),
           client.listWorkflows(signal),
@@ -102,12 +105,28 @@ export default function TopologyScreen() {
           client.listIntegrationBatches({}, signal),
           client.getRelease(signal),
           client.getDecisionInbox(signal),
+          client.listTasks(signal),
         ]);
 
       const take = <T,>(result: PromiseSettledResult<T>, fallback: string): Block<T> =>
         result.status === 'fulfilled'
           ? blockOf(result.value, '')
           : blockOf<T>(null, errText(result.reason, fallback));
+
+      const tasks: TaskSummary[] = tasksResult.status === 'fulfilled' ? tasksResult.value : [];
+      // 并发读取前 6 个团队编排任务的委派树，在全局拓扑中直接展开每个子 Agent 节点。
+      const teamCandidates = tasks
+        .filter(item => item.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID)
+        .slice(0, 6);
+      const treePairs = await Promise.allSettled(
+        teamCandidates.map(async item => [item.id, await client.getTaskTree(item.id, signal)] as const),
+      );
+      const taskTrees: Record<string, TaskTreeView> = {};
+      for (const pair of treePairs) {
+        if (pair.status === 'fulfilled') {
+          taskTrees[pair.value[0]] = pair.value[1];
+        }
+      }
 
       return {
         observability: take(observability, '平台遥测暂时无法读取。'),
@@ -123,6 +142,8 @@ export default function TopologyScreen() {
             ? { workflow: workbench.value.workflow, sourceTitle: workbench.value.source.title }
             : null,
         pendingDecisions: inbox.status === 'fulfilled' ? inbox.value.totalPending : null,
+        tasks,
+        taskTrees,
       };
     },
   });
@@ -144,9 +165,24 @@ export default function TopologyScreen() {
   /* 派生：真实快照 → 画布图                                              */
   /* ------------------------------------------------------------------ */
 
+  const availableTasks = platform.data?.tasks ?? [];
+
+  // 切到「任务团队 DAG」且尚未选择任务时，自动预选最新一个团队编排任务（或最新任务），免去手动复制 UUID。
+  useEffect(() => {
+    if (mode !== 'task' || taskId !== null || availableTasks.length === 0) return;
+    const preferred =
+      availableTasks.find(item => item.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID) ?? availableTasks[0];
+    if (preferred) setTaskId(preferred.id);
+  }, [mode, taskId, availableTasks]);
+
   const platformGraph = useMemo(
-    () => (platform.data ? buildPlatformGraph(platform.data) : { nodes: [], edges: [] }),
-    [platform.data],
+    () => (platform.data ? buildPlatformGraph({ ...platform.data, agentFilter }) : { nodes: [], edges: [] }),
+    [platform.data, agentFilter],
+  );
+
+  const agentNodeCount = useMemo(
+    () => platformGraph.nodes.filter(node => node.type === 'agent').length,
+    [platformGraph.nodes],
   );
 
   const dag = useMemo(() => {
@@ -193,6 +229,13 @@ export default function TopologyScreen() {
     setInspected(null);
   }, []);
 
+  const openTaskDag = useCallback((targetTaskId: string) => {
+    setTaskId(targetTaskId);
+    setMode('task');
+    setSelectedId(null);
+    setInspected(null);
+  }, []);
+
   const busy = mode === 'platform' ? platform.isFetching : tree.isFetching;
   const activeData = mode === 'platform' ? platform.data : tree.data;
 
@@ -230,9 +273,58 @@ export default function TopologyScreen() {
           </div>
 
           <div className="topo-toolbar-actions">
+            {mode === 'platform' && (
+              <div className="topo-filter-group" role="group" aria-label="Agent 节点筛选">
+                <span className="topo-agent-counter">
+                  <Bot aria-hidden="true" size={12} />
+                  Agent {agentNodeCount}
+                </span>
+                {(
+                  [
+                    ['all', '全部'],
+                    ['active', '活跃'],
+                    ['team', '团队'],
+                  ] as const
+                ).map(([key, label]) => (
+                  <button
+                    key={key}
+                    type="button"
+                    className="topo-filter-btn"
+                    data-active={agentFilter === key}
+                    onClick={() => setAgentFilter(key)}
+                  >
+                    {label}
+                  </button>
+                ))}
+              </div>
+            )}
             {mode === 'task' && (
               <label className="topo-task-picker">
                 <span className="mini-label">编排任务</span>
+                {availableTasks.length > 0 ? (
+                  <select
+                    className="topo-task-select"
+                    value={availableTasks.some(item => item.id === taskId) ? (taskId ?? '') : ''}
+                    onChange={event => {
+                      const next = event.target.value.trim();
+                      if (!next) return;
+                      setTaskId(next);
+                      setSelectedId(null);
+                      setInspected(null);
+                    }}
+                    aria-label="快速选择任务展开 DAG"
+                  >
+                    {!availableTasks.some(item => item.id === taskId) ? (
+                      <option value="">自定义任务 ID…</option>
+                    ) : null}
+                    {availableTasks.slice(0, 30).map(item => (
+                      <option key={item.id} value={item.id}>
+                        {item.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID ? '[团队] ' : ''}
+                        {item.title} ({shortHash(item.id, 6)})
+                      </option>
+                    ))}
+                  </select>
+                ) : null}
                 <input
                   value={taskId ?? ''}
                   onChange={event => {
@@ -240,7 +332,7 @@ export default function TopologyScreen() {
                     setSelectedId(null);
                     setInspected(null);
                   }}
-                  placeholder="粘贴任务 ID（或从任务页选中后切过来）"
+                  placeholder="或粘贴任务 ID"
                   spellCheck={false}
                   aria-label="要展开成 DAG 的任务 ID"
                 />
@@ -255,7 +347,7 @@ export default function TopologyScreen() {
 
         <p className="topo-toolbar-note">
           {mode === 'platform'
-            ? '五块节点分别对应分诊前台、PG 调度中控、Worker 池、隔离预览沙箱与集成门禁；连线是真实数据流向，读不到的街区整卡熄灯。'
+            ? '上支路为平台基础设施流（分诊 → PG → Worker 池 → 预览沙箱 → 集成门禁），下支路实时展开每个真实 Agent 节点及团队委派链；点击任意节点查看详情或切入 DAG。'
             : 'Leader → 大组（委派第 1 层）→ 小组（更深层），dagre 自动分层；金冠只给 agent.lead-orchestrate.v1 的根任务，普通工作流不扣皇冠。'}
         </p>
 
@@ -320,7 +412,7 @@ export default function TopologyScreen() {
             graph={graph}
             onInspect={handleInspect}
             selectedId={selectedId}
-            draggableTypes={mode === 'task' ? ['leader', 'group', 'member'] : []}
+            draggableTypes={mode === 'task' ? ['leader', 'group', 'member'] : ['agent']}
             emptyHint={
               mode === 'platform'
                 ? activeData === undefined
@@ -336,6 +428,7 @@ export default function TopologyScreen() {
         </div>
         <NodeInspector
           node={inspected}
+          onOpenTaskDag={openTaskDag}
           onClose={() => {
             setInspected(null);
             setSelectedId(null);

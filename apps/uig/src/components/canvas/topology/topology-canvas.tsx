@@ -1,4 +1,4 @@
-import { useCallback, useMemo } from 'react';
+import { useCallback, useEffect, useMemo } from 'react';
 import {
   Background,
   BackgroundVariant,
@@ -6,6 +6,7 @@ import {
   MiniMap,
   ReactFlow,
   ReactFlowProvider,
+  useReactFlow,
   type Node as RFNode,
   type Edge as RFEdge,
   type NodeMouseHandler,
@@ -28,7 +29,7 @@ import {
   PreviewSandboxNode,
   WorkerClusterNode,
 } from './platform-nodes.tsx';
-import { GroupNode, LeaderNode, MemberNode, MoreNode } from './task-nodes.tsx';
+import { AgentNode, GroupNode, LeaderNode, MemberNode, MoreNode } from './task-nodes.tsx';
 
 /**
  * 拓扑画布本体（纯展示，零取数）。
@@ -48,6 +49,7 @@ const nodeTypes = {
   'worker-cluster': WorkerClusterNode,
   'preview-sandbox': PreviewSandboxNode,
   'integration-gate': IntegrationGateNode,
+  agent: AgentNode,
   leader: LeaderNode,
   group: GroupNode,
   member: MemberNode,
@@ -65,11 +67,24 @@ const MINIMAP_COLORS: Record<string, string> = {
   'worker-cluster': '#2FDDA0',
   'preview-sandbox': '#38D3FF',
   'integration-gate': '#FFC24B',
+  agent: '#5BF0B4',
   leader: '#FFC24B',
   group: '#5FE6FF',
   member: '#8E9FB8',
   more: '#8C87A8',
 };
+
+/** 当模式 / 筛选项 / 节点集合变化时自动平滑自适应视野。 */
+function AutoFitView({ fitKey }: { fitKey: string }) {
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const id = window.requestAnimationFrame(() => {
+      void fitView({ padding: 0.12, maxZoom: 1.35, duration: 220 });
+    });
+    return () => window.cancelAnimationFrame(id);
+  }, [fitKey, fitView]);
+  return null;
+}
 
 function minimapColor(node: RFNode): string {
   return MINIMAP_COLORS[node.type ?? ''] ?? '#6C7C95';
@@ -150,6 +165,11 @@ function CanvasInner({
     [nodes, onInspect],
   );
 
+  const fitKey = useMemo(
+    () => `${nodes.length}:${nodes.map(n => n.id).join(',')}`,
+    [nodes],
+  );
+
   if (graph.nodes.length === 0) {
     return (
       <div className="topo-empty">
@@ -166,10 +186,7 @@ function CanvasInner({
       edgeTypes={edgeTypes}
       onNodeClick={handleNodeClick}
       fitView
-      // 5 个平台节点在 1440×900 下的可读占比是主要诉求：旧值 padding 0.18 /
-      // maxZoom 1.05 让节点只剩画布宽度的 85%、高度 21%（上下各 40% 空白）。
-      // 收紧留白、放宽缩放上限后，节点会真正铺满画布。
-      fitViewOptions={{ padding: 0.1, maxZoom: 1.45 }}
+      fitViewOptions={{ padding: 0.12, maxZoom: 1.35 }}
       minZoom={0.2}
       maxZoom={2}
       proOptions={{ hideAttribution: true }}
@@ -179,6 +196,7 @@ function CanvasInner({
       panOnScroll
       colorMode="dark"
     >
+      <AutoFitView fitKey={fitKey} />
       <Background variant={BackgroundVariant.Dots} gap={22} size={1} color="rgba(120, 168, 214, 0.20)" />
       <Controls className="topo-controls" showInteractive={false} position="bottom-right" />
       <MiniMap
@@ -224,6 +242,8 @@ function describeNode(data: TopologyNodeData): string {
       return `隔离预览沙箱：${data.previews.length} 个运行中`;
     case 'integration-gate':
       return `集成门禁：通过 ${data.gates.filter(item => item.state === 'passed').length} / 6`;
+    case 'agent':
+      return `${data.roleLabel} ${data.name}：状态 ${data.status}`;
     case 'leader':
     case 'group':
     case 'member':
