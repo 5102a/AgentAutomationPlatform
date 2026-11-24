@@ -151,6 +151,8 @@ function CanvasInner({
         id: edge.id,
         source: edge.source,
         target: edge.target,
+        sourceHandle: edge.sourceHandle,
+        targetHandle: edge.targetHandle,
         type: 'topology',
         data: { kind, label: edge.label },
       } satisfies RFEdge;

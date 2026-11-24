@@ -75,6 +75,7 @@ function NodeShell({
       <div className="topo-node-body">{children}</div>
       {footer ? <footer className="topo-node-foot">{footer}</footer> : null}
       <Handle type="source" position={Position.Right} className="topo-handle" isConnectable={false} />
+      <Handle id="agents" type="source" position={Position.Bottom} className="topo-handle" isConnectable={false} />
     </div>
   );
 }

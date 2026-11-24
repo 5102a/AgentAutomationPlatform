@@ -104,6 +104,7 @@ export function GroupNode({ data, selected }: NodeProps) {
   return (
     <div className="topo-task topo-task-group" data-state={group.status} data-selected={selected ? 'true' : 'false'} style={{ width: size.width, height: size.height }}>
       <Handle type="target" position={Position.Left} className="topo-handle" isConnectable={false} />
+      <Handle id="top" type="target" position={Position.Top} className="topo-handle" isConnectable={false} />
       <header className="topo-task-head">
         <span className="topo-task-role" data-role="group">
           <ChevronRight aria-hidden="true" size={11} />
@@ -130,6 +131,7 @@ export function MemberNode({ data, selected }: NodeProps) {
   return (
     <div className="topo-task topo-task-member" data-state={member.status} data-selected={selected ? 'true' : 'false'} style={{ width: size.width, height: size.height }}>
       <Handle type="target" position={Position.Left} className="topo-handle" isConnectable={false} />
+      <Handle id="top" type="target" position={Position.Top} className="topo-handle" isConnectable={false} />
       <header className="topo-task-head">
         <span className="topo-task-role" data-role="member">
           小组
@@ -173,6 +175,7 @@ export function AgentNode({ data, selected }: NodeProps) {
       style={{ width: AGENT_NODE_SIZE.width, height: AGENT_NODE_SIZE.height }}
     >
       <Handle type="target" position={Position.Left} className="topo-handle" isConnectable={false} />
+      <Handle id="top" type="target" position={Position.Top} className="topo-handle" isConnectable={false} />
       <header className="topo-agent-head">
         <span className="topo-agent-avatar" data-palette={agent.paletteIndex} aria-hidden="true">
           {agent.isLeader ? <Crown size={12} /> : <Bot size={12} />}
@@ -218,6 +221,7 @@ export function MoreNode({ data }: NodeProps) {
   return (
     <div className="topo-task topo-task-more" style={{ width: size.width, height: size.height }}>
       <Handle type="target" position={Position.Left} className="topo-handle" isConnectable={false} />
+      <Handle id="top" type="target" position={Position.Top} className="topo-handle" isConnectable={false} />
       <strong>已展开 {more.expandedTasks} / 共 {more.totalTasks}</strong>
       <p>还有 {more.hiddenCount} 个任务未展开（受控上限，不是数据缺失）</p>
     </div>

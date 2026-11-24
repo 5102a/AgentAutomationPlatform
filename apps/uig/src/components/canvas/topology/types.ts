@@ -61,11 +61,12 @@ export const TASK_NODE_SIZES: Record<'leader' | 'group' | 'member' | 'more', { w
   more: { width: 200, height: 96 },
 };
 
-/** 取一个节点在布局与渲染时共同使用的尺寸。 */
+/** 取一个节点在布局与渲染时共同使用的尺寸（始终返回新对象，避免 dagre 就地写入互相覆盖）。 */
 export function nodeSizeOf(type: string): { width: number; height: number } {
-  if (type === 'agent') return AGENT_NODE_SIZE;
+  if (type === 'agent') return { width: AGENT_NODE_SIZE.width, height: AGENT_NODE_SIZE.height };
   if (type === 'leader' || type === 'group' || type === 'member' || type === 'more') {
-    return TASK_NODE_SIZES[type];
+    const size = TASK_NODE_SIZES[type];
+    return { width: size.width, height: size.height };
   }
   return { width: PLATFORM_NODE_WIDTH, height: PLATFORM_NODE_HEIGHT };
 }
@@ -288,6 +289,8 @@ export interface FlowEdge {
   id: string;
   source: string;
   target: string;
+  sourceHandle?: string;
+  targetHandle?: string;
   kind: EdgeKind;
   /** 边上的一句话说明（悬停可见），全部来自真实字段。 */
   label: string;
@@ -330,7 +333,7 @@ export const edgeKindLabels: Record<EdgeKind, string> = {
 /** 单任务 DAG 的展开上限。超出时显式显示「已展开 N / 共 M」，绝不静默截断。 */
 export const DAG_NODE_LIMIT = 150;
 /** 全局平台拓扑中默认展开的 Agent 节点上限；超出时显式挂 `more` 截断节点。 */
-export const PLATFORM_AGENT_LIMIT = 18;
+export const PLATFORM_AGENT_LIMIT = 15;
 
 /** 同时参与脉冲动画的边数上限（设计文档 Phase 3 3.4：「同时动画边 ≤ 40」）。 */
 export const ANIMATED_EDGE_LIMIT = 40;

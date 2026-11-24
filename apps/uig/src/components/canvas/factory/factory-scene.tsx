@@ -95,9 +95,9 @@ function presetCameraPose(
       };
     case 'infra':
       return {
-        target: new Vector3(0, 0, halfDepth + 4.2),
+        target: new Vector3(-0.8, 0, halfDepth + 4.0),
         offset: CAMERA_OFFSET_INFRA,
-        factor: 1.62,
+        factor: 1.38,
       };
     default:
       return {

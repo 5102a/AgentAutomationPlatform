@@ -96,6 +96,13 @@ function stableHashIndex(id: string, mod: number): number {
   return Math.abs(hash) % mod;
 }
 
+/** 把形如 `lead:<uuid>:v1:aggregate` 的长委派键收成紧凑可读短名（如 `aggregate`）。 */
+function shortDelegationKey(raw: string | null): string | null {
+  if (!raw) return null;
+  const parts = raw.split(':').filter(Boolean);
+  return parts.length > 1 ? parts[parts.length - 1]! : raw;
+}
+
 /** 当前版本的有效步骤：`superseded` 是旧稿纸，不参与进度分母。 */
 function currentSteps(steps: readonly TaskStep[], version: number): TaskStep[] {
   return steps.filter(step => step.version === version && step.status !== 'superseded');
@@ -406,8 +413,9 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
         const isRoot = depth === 0;
         const isTeam = tree.root.task.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID || tree.totalTasks > 1;
         const isLeader = isRoot && isTeam;
+        const shortKey = shortDelegationKey(delegation?.key ?? null);
         const roleLabel = isLeader ? 'Leader Agent' : depth === 1 ? '大组 Agent' : depth >= 2 ? '成员 Agent' : '执行 Agent';
-        const displayName = delegation?.key ? `${delegation.key} · ${t.title}` : t.title;
+        const displayName = t.title || shortKey || t.id;
         expandedAgents += 1;
         knownAgentIds.add(nodeId);
         agentStatusByTaskId.set(t.id, t.status);
@@ -428,7 +436,7 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
             status: t.status,
             workflow: t.workflow,
             version: t.version,
-            delegationKey: delegation?.key ?? null,
+            delegationKey: shortKey,
             done,
             total,
             stepState: total > 0 ? rollup : statusToRollup(t.status),
@@ -443,6 +451,8 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
             id: `workers->${nodeId}`,
             source: 'workers',
             target: nodeId,
+            sourceHandle: 'agents',
+            targetHandle: 'top',
             kind: edgeKindForStatus(t.status),
             label: t.status === 'running' ? '执行中' : '',
           });
@@ -452,7 +462,7 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
             source: `agent:${parentTaskId}`,
             target: nodeId,
             kind: edgeKindForStatus(t.status),
-            label: delegation?.key ? `委派 · ${delegation.key}` : '委派',
+            label: shortKey ? `委派 · ${shortKey}` : '委派',
           });
         }
 
@@ -515,6 +525,8 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
         id: `workers->${nodeId}`,
         source: 'workers',
         target: nodeId,
+        sourceHandle: 'agents',
+        targetHandle: 'top',
         kind: edgeKindForStatus(task.status),
         label: task.status === 'running' ? '执行中' : '',
       });
@@ -538,6 +550,8 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
       id: 'workers->more-agents',
       source: 'workers',
       target: 'more-agents',
+      sourceHandle: 'agents',
+      targetHandle: 'top',
       kind: 'truncated',
       label: `还有 ${hiddenAgents} 个 Agent`,
     });
