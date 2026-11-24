@@ -1,5 +1,6 @@
 .local/
 .env
+/aap.service.json
 node_modules/
 dist/
 test-results/

@@ -17,6 +17,9 @@ import {
 
 export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext): void {
   const { tasks, releaseSha, uigActiveFile, observabilityPool, roadmap } = context;
+  const instanceId = process.env.AAP_SERVICE_INSTANCE_ID ?? '';
+  const managedInstance = process.env.AAP_MANAGED === '1'
+    && /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(instanceId);
 
   app.get(`${prefix}/health`, async (_, reply) => {
     // 就绪门槛按**实际装配的能力**求所需迁移集合，一次查询核对全部版本号。
@@ -40,6 +43,7 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
     if (missing.length > 0) {
       return reply.code(500).send({ message: missingMigrationsMessage(missing, requiredVersions) });
     }
+    if (managedInstance) noStore(reply).header('x-aap-service-instance', instanceId);
     return { ok: true, release: releaseSha };
   });
 

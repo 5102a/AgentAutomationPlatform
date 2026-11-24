@@ -967,7 +967,7 @@ test('preview schema derivation and connection scoping reject public and injecti
   // 环境构造：数据库 URL 必须被**改写**、凭据必须被剥离、外部副作用必须被强制关闭。
   const env = buildPreviewEnv(
     { AAP_DATABASE_URL: 'postgresql://prod', GITHUB_TOKEN: 'secret', API_KEY: 'k',
-      AAP_CODE_WORKFLOW_ENABLED: '1', AAP_RSI_ENABLED: '1', KEEP: 'yes' },
+      AAP_CODE_WORKFLOW_ENABLED: '1', AAP_RSI_ENABLED: '1', AAP_SERVICE_INSTANCE_ID: 'host-instance', KEEP: 'yes' },
     { databaseUrl: withSearchPath('postgresql://u:p@127.0.0.1:5432/db', 'aap_preview_abcd'),
       port: 18999, artifactDir: '/tmp/x', schema: 'aap_preview_abcd', pluginsDir: null },
   );
@@ -976,6 +976,7 @@ test('preview schema derivation and connection scoping reject public and injecti
   assert.equal(env.AAP_CODE_WORKFLOW_ENABLED, '0');
   assert.equal(env.AAP_LLM_BRIEF_ENABLED, '0');
   assert.equal(env.AAP_RSI_ENABLED, '0');
+  assert.equal(env.AAP_SERVICE_INSTANCE_ID, undefined);
   assert.equal(env.GITHUB_TOKEN, undefined);
   assert.equal(env.API_KEY, undefined);
   assert.match(env.AAP_DATABASE_URL, /search_path/);

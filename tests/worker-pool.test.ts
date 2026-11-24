@@ -8,6 +8,7 @@ import {
   DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_POOL_LOCK, WORKER_POOL_LOCK_KEY,
   WorkerRegistryError,
 } from '../src/postgres/workers.ts';
+import { startWorkerPool } from '../src/server/main.ts';
 import { expectedMigrationVersions } from './support/migrations.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
@@ -33,6 +34,41 @@ async function isolated() {
 }
 
 const workVertex = (n: number) => `w${n}`;
+
+test('a managed stop during Worker registration prevents the first claim', { skip }, async t => {
+  const db = await isolated();
+  const worker = db.open('early-stop');
+  const stop = new AbortController();
+  try {
+    await migrate(worker.pool);
+    const register = worker.registry.registerOrHeartbeat.bind(worker.registry);
+    t.mock.method(worker.registry, 'registerOrHeartbeat', async (input: Parameters<typeof register>[0]) => {
+      const record = await register(input);
+      stop.abort();
+      return record;
+    });
+    const claim = t.mock.method(worker.registry, 'claimFairStep');
+    const runtime = await startWorkerPool({
+      ...worker,
+      workerId: 'early-stop',
+      capabilities: ['cap.work'],
+      backend: { id: 'test', async execute() { throw new Error('Worker must not execute after stop'); } },
+      drainSignal: stop.signal,
+    });
+    try {
+      assert.equal(claim.mock.callCount(), 0);
+      const outcome = await runtime.done;
+      assert.equal(outcome.status, 'stopped');
+      assert.equal(outcome.abandoned, 0);
+      assert.equal((await worker.registry.listWorkers())[0]?.status, 'stopped');
+    } finally {
+      runtime.forceStop();
+      await runtime.done;
+    }
+  } finally {
+    await db.dispose();
+  }
+});
 
 test('migration 014 is additive: registry tables, sticky drain and honest liveness', { skip }, async () => {
   const db = await isolated();

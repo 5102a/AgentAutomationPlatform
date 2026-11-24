@@ -768,6 +768,8 @@ export interface StartWorkerPoolOptions {
   readonly staleAfterMs?: number;
   readonly drainDeadlineMs?: number;
   readonly leaseMs?: number;
+  readonly drainSignal?: AbortSignal;
+  readonly forceSignal?: AbortSignal;
   readonly log?: (event: Record<string, unknown>) => void;
 }
 
@@ -803,8 +805,28 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   let completed = 0;
   let failed = 0;
   let abandoned = 0;
-  let draining = false;
-  let started = false;
+  let drainTimer: ReturnType<typeof setTimeout> | undefined;
+
+  function requestDrain(): void {
+    if (drain.signal.aborted) return;
+    drain.abort();
+    void registry.requestDrain(workerId).catch(error => {
+      log({
+        event: 'worker.drain_request_failed', workerId,
+        reason: String((error as Error)?.message ?? error),
+      });
+    });
+    drainTimer = setTimeout(() => {
+      if (force.signal.aborted) return;
+      log({ event: 'worker.drain_timeout', workerId });
+      force.abort(new Error('排水超期，放弃在途步骤。'));
+    }, drainDeadlineMs);
+    drainTimer.unref();
+  }
+
+  function forceStop(): void {
+    force.abort(new Error('收到强制停止信号。'));
+  }
 
   const heartbeatTimer = setInterval(() => {
     void registry.registerOrHeartbeat(heartbeatInput()).catch(error => {
@@ -914,7 +936,11 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     }
   }
 
-  started = true;
+  // 托管进程可能在注册等待期间收到 EOF。开始领单前必须消费已到达的停止信号。
+  options.drainSignal?.addEventListener('abort', requestDrain, { once: true });
+  options.forceSignal?.addEventListener('abort', forceStop, { once: true });
+  if (options.drainSignal?.aborted) requestDrain();
+  if (options.forceSignal?.aborted) forceStop();
   const runtimes = Array.from({ length: Math.max(1, maxConcurrency) }, () => loop());
   const all = Promise.all(runtimes).catch(() => undefined);
 
@@ -933,6 +959,9 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     clearInterval(keepaliveTimer);
     clearInterval(heartbeatTimer);
     clearInterval(reapTimer);
+    clearTimeout(drainTimer);
+    options.drainSignal?.removeEventListener('abort', requestDrain);
+    options.forceSignal?.removeEventListener('abort', forceStop);
     const stopped = await registry.markStopped(workerId);
     log({
       event: 'worker.stopped', workerId, claimed, completed, failed,
@@ -944,30 +973,7 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     };
   })();
 
-  return {
-    workerId,
-    done,
-    requestDrain() {
-      if (draining) return;
-      draining = true;
-      drain.abort();
-      void registry.requestDrain(workerId).catch(error => {
-        log({
-          event: 'worker.drain_request_failed', workerId,
-          reason: String((error as Error)?.message ?? error),
-        });
-      });
-      // 排水期限：到点仍有在途步骤就如实放弃（计入 abandoned），绝不假装完成。
-      setTimeout(() => {
-        if (force.signal.aborted) return;
-        log({ event: 'worker.drain_timeout', workerId });
-        force.abort(new Error('排水超期，放弃在途步骤。'));
-      }, drainDeadlineMs).unref?.();
-    },
-    forceStop() {
-      force.abort(new Error('收到强制停止信号。'));
-    },
-  };
+  return { workerId, done, requestDrain, forceStop };
 }
 
 /**
@@ -1013,10 +1019,19 @@ async function main(): Promise<void> {
   const poolMax = resolvePoolMax(poolMode, workerConcurrency, process.env.AAP_PG_POOL_MAX);
   const pool = new pg.Pool({ connectionString, max: poolMax, connectionTimeoutMillis: 5000 });
   const stop = new AbortController();
-  process.once('SIGINT', () => stop.abort());
-  process.once('SIGTERM', () => stop.abort());
-  if (process.env.AAP_MANAGED === '1') {
-    process.stdin.once('end', () => stop.abort());
+  const forceWorkerStop = new AbortController();
+  const requestStop = () => stop.abort();
+  const handleSignal = () => {
+    if (mode === 'worker' && stop.signal.aborted) forceWorkerStop.abort();
+    else requestStop();
+  };
+  for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+    if (mode === 'worker') process.on(signal, handleSignal);
+    else process.once(signal, handleSignal);
+  }
+  const managed = process.env.AAP_MANAGED === '1';
+  if (managed) {
+    process.stdin.once('end', requestStop);
     process.stdin.resume();
   }
   pool.on('error', error => console.error('postgres idle client', error.message));
@@ -1276,18 +1291,28 @@ async function main(): Promise<void> {
           drainDeadlineMs: positiveIntegerEnv(
             process.env.AAP_WORKER_DRAIN_DEADLINE_MS, DEFAULT_WORKER_DRAIN_DEADLINE_MS, 3_600_000,
           ),
+          drainSignal: stop.signal,
+          forceSignal: forceWorkerStop.signal,
           ...(process.env.AAP_WORKER_ID ? { workerId: process.env.AAP_WORKER_ID } : {}),
         });
-        // 优雅排水而不是硬停：第一次信号只停领新单，在途步骤跑完后转 stopped；
-        // 第二次信号立刻中止在途执行（回执不会被伪造），租约到期后由他人接管。
-        stop.signal.addEventListener('abort', () => runtime.requestDrain(), { once: true });
-        process.once('SIGINT', () => runtime.forceStop());
-        process.once('SIGTERM', () => runtime.forceStop());
-        await runtime.done;
+        const summary = await runtime.done;
+        if (managed && process.env.AAP_SERVICE_INSTANCE_ID
+          && (summary.abandoned > 0 || forceWorkerStop.signal.aborted)) {
+          process.exitCode = 1;
+        }
       }
     }
   } finally {
-    await pool.end();
+    try {
+      await pool.end();
+    } finally {
+      process.off('SIGINT', handleSignal);
+      process.off('SIGTERM', handleSignal);
+      if (managed) {
+        process.stdin.off('end', requestStop);
+        process.stdin.pause();
+      }
+    }
   }
 }
 

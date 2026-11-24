@@ -606,29 +606,47 @@ test('runCli：用法错误在 try 内统一收口为 exit 2 + JSON stderr，且
   const parsedOut = JSON.parse(ioLocal.out);
   assert.equal(parsedOut.ok, true);
   assert.deepEqual(parsedOut.data, { active: null });
+});
 
-  // 6. service start 默认等待 health 就绪、--no-wait 立即返回
-  const ioStartNoWait = capture();
-  const codeStartNoWait = await runCli(['service', 'start', '--no-wait', '--json'], {
-    ...ioStartNoWait,
-    runLauncher: async () => ({ exitCode: 0, stdout: '', stderr: '', detached: true, pid: 4242 }),
-  });
-  assert.equal(codeStartNoWait, EXIT_OK);
-  assert.equal(JSON.parse(ioStartNoWait.out).pid, 4242);
+test('service start/stop 透传本机生命周期回执和等待参数', async () => {
+  const cases = [
+    { action: 'start', flags: [], receipt: { ok: true, ready: true, pid: 4242, status: 'ready' } },
+    { action: 'start', flags: ['--no-wait'], receipt: { ok: true, requested: true, pid: 4242, status: 'starting' } },
+    { action: 'stop', flags: ['--wait-ms', '3000'], receipt: { ok: true, stopped: true, status: 'stopped' } },
+    { action: 'stop', flags: ['--no-wait'], receipt: { ok: true, requested: true, status: 'stopping' } },
+  ];
+  for (const { action, flags, receipt } of cases) {
+    const io = capture();
+    const calls: Array<readonly string[]> = [];
+    const exitCode = await runCli(['service', action, ...flags, '--api', 'http://localhost:8786', '--json'], {
+      ...io,
+      fetch: async () => assert.fail('本机生命周期不得使用远程 SDK health'),
+      runLauncher: async args => {
+        calls.push(args);
+        return { exitCode: 0, stdout: JSON.stringify(receipt), stderr: '' };
+      },
+    });
+    assert.equal(exitCode, EXIT_OK, io.err);
+    assert.deepEqual(calls, [[`service-${action}`, ...flags]]);
+    assert.deepEqual(JSON.parse(io.out), receipt);
+  }
+});
 
-  let healthPolls = 0;
-  const ioStartWait = capture();
-  const codeStartWait = await runCli(['service', 'start', '--wait-ms', '3000', '--json'], {
-    ...ioStartWait,
-    runLauncher: async () => ({ exitCode: 0, stdout: '', stderr: '', detached: true, pid: 4243 }),
-    fetch: async () => {
-      healthPolls += 1;
-      return Response.json({ ok: true, release: null });
-    },
-  });
-  assert.equal(codeStartWait, EXIT_OK);
-  assert.equal(healthPolls, 1);
-  assert.equal(JSON.parse(ioStartWait.out).ready, true);
+test('service start/stop 拒收无终态或非法等待参数', async () => {
+  for (const action of ['start', 'stop']) {
+    for (const flags of [['--wait-ms'], ['--wait-ms', '150ms'], ['--wait-ms', '0']]) {
+      const io = capture();
+      assert.equal(await runCli(['service', action, ...flags, '--json'], {
+        ...io,
+        runLauncher: async () => assert.fail('参数非法时不得启动本机进程'),
+      }), EXIT_USAGE);
+    }
+    const io = capture();
+    assert.notEqual(await runCli(['service', action, '--json'], {
+      ...io,
+      runLauncher: async () => ({ exitCode: 0, stdout: '{"ok":true,"requested":true}', stderr: '' }),
+    }), EXIT_OK, '默认等待的成功回执必须明确服务终态');
+  }
 });
 
 test('launcher 实链回归：release status 直接返回真实非空 JSON，失败命令返回真实 stderr', async () => {

@@ -123,15 +123,17 @@ aap rsi record-proposal (--proposal <json> | --proposal-file <path>) [--json]
 aap rsi approve-proposal <proposalId> --by <approver> [--ops-token <token>] [--json]
 ```
 
-### 6. 本机服务生命周期、发版与备份（经无控制台隐藏启动器）
+### 6. 本机服务生命周期、发版与备份
 
-本机运维命令不依赖 `AAP_API_URL`（仅 `service start` 等待健康就绪时会探测服务），均采用无控制台隐藏子进程执行并完整返回 `stdout` / `stderr` 与结构化 JSON 回执：
+本机服务命令使用宿主配置。启动器按本次实例的端口与 Worker 身份确认就绪。Windows 从 CLI 到原生子进程沿用隐藏启动链。
 
 ```text
-aap service start [--no-wait] [--wait-ms N] | stop | build | test | browser-test | docs-check | harness-check | check-config | migrate [--json]
+aap service start [--no-wait] [--wait-ms N] [--json]
+aap service stop [--no-wait] [--wait-ms N] [--json]
+aap service build | test | browser-test | docs-check | harness-check | check-config | migrate [--json]
 aap release status | pack | verify | activate | rollback | uig-status | uig-pack | uig-verify | uig-activate | uig-rollback [options] [--json]
 aap backup --out <dir> [--json]
 aap restore --from <dir> --artifacts <dir> [--json]
 ```
 
-> 边界说明：`src/cli/` 是纯客户端薄接入层，绝不复制 `scripts/aap-release.mjs`、`scripts/check-harness.mjs` 或服务端的任何业务判定逻辑；所有权威判据保留在受控脚本与服务端 TCB。
+`start --no-wait` 在启动请求获确认后返回。`stop` 默认等排水完成、受管进程退出、实例锁释放，才报告停止成功。`stop --no-wait` 在目标实例确认停止请求后返回。超时、强停或进程残留会在 JSON 回执中区分。Windows 的 `pythonw.exe scripts/windows.pyw stop` 保留提交停止请求后立即返回的行为。

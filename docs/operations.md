@@ -4,17 +4,43 @@
 
 ## 在新的本机环境启动
 
-1. 按 [package.json](../package.json) 安装 Node.js 26.13.1–26.x 和 pnpm 11.22.0，用锁文件安装依赖。准备本机 PostgreSQL。项目的开发环境使用 PostgreSQL 18。准备 FFmpeg、FFprobe 和已经确认的 ACP 母片后可启用短片工作流。
+1. 按 [package.json](../package.json) 安装 Node.js 26.13.1–26.x 和 pnpm 11.22.0。准备 Python 3.9 及以上和本机 PostgreSQL 18。准备 FFmpeg、FFprobe 和已经确认的 ACP 母片后可启用短片工作流。
 2. 根据 [.env.example](../.env.example) 创建本机 `.env`。数据库只在回环地址监听；默认工作台地址为 `http://127.0.0.1:8786`。仅运行非 ACP 任务时省略 `AAP_ACP_RUN_ROOT`。需要 Herdr 或 T3 时再配置对应本机入口。模型、凭据和真实媒体由各自环境提供。
-3. 安装依赖使用 `pnpm install --frozen-lockfile --ignore-scripts`。在 Windows 通过项目约定的无控制台入口执行。已经有构建和配置时，可以双击 [Windows 启动器](../scripts/windows.pyw)。
+3. 用 `pnpm install --frozen-lockfile --ignore-scripts` 安装依赖。Linux 和 macOS 使用 `pnpm build` 构建。Windows 可用 `pythonw.exe scripts/windows.pyw build`，已有构建和配置时也可双击 [启动器](../scripts/windows.pyw)。
 
 ```text
-pythonw.exe scripts/windows.pyw build
-pythonw.exe scripts/windows.pyw start
-pythonw.exe scripts/windows.pyw stop
+pnpm aap service check-config --json
+pnpm aap service start
+pnpm aap service stop
 ```
 
 Windows 后台执行须沿完整进程链保持隐藏。Agent 调用 `pythonw.exe` 时传绝对路径和独立参数，Node 子进程使用 `windowsHide: true`，由 Python 使用 `CREATE_NO_WINDOW` 启动控制台程序。保持标准 `PATHEXT`、`ComSpec` 和 System32 的 PATH。启动器只管理本项目子进程，外部 PostgreSQL 由环境自行维护。状态日志见 `.local/launcher.log`、`.local/api.log`、`.local/worker.log` 和 `.local/rsi.log`。
+
+### 平台配置与启停回执
+
+可在可写宿主根放置 `aap.service.json`。默认从仓库或发行路径解析宿主根，也可通过绝对路径 `AAP_LAUNCHER_ROOT` 指定。启动器读取 `defaults`，再用当前 `windows`、`linux` 或 `macos` 段覆盖。两个段都可省略，工具路径可写绝对路径或相对宿主根的路径。
+
+```json
+{
+  "defaults": { "startTimeoutMs": 60000 },
+  "windows": { "postgresMode": "auto" },
+  "linux": { "postgresMode": "external" },
+  "macos": { "postgresMode": "external" }
+}
+```
+
+| 配置项 | 用途 |
+| --- | --- |
+| `nodePath` | 指定 Node 可执行文件。Windows 默认优先查找宿主的便携 Node，CLI 启动可回用当前 Node，最后查找 PATH。 |
+| `postgresMode` | `external` 连接已有实例，`portable` 使用指定的便携实例，`auto` 在便携工具和已初始化数据目录齐备时使用便携实例。Windows 默认 `auto`，Linux 和 macOS 默认 `external`。 |
+| `pgBinDir` / `pgDataDir` | 便携 PostgreSQL 的工具和数据目录，默认是宿主根下的 `.local/pgsql/bin` 和 `.local/postgres`。工具目录可用 `AAP_PG_BIN` 覆盖。 |
+| `startTimeoutMs` / `stopTimeoutMs` | 宿主启动和停止预算。默认启动 60 秒，默认停止预算为 Worker 排水期限加 15 秒。可用 `AAP_SERVICE_START_TIMEOUT_MS` / `AAP_SERVICE_STOP_TIMEOUT_MS` 覆盖。`--wait-ms` 限制 CLI 等待回执的时间。 |
+
+CLI 可用 `AAP_SERVICE_PYTHON` 选绝对解释器路径。Windows 兼容 `AAP_RSI_PYTHONW` 并使用 `pythonw.exe`，Linux 和 macOS 默认用 `python3`。连接串、端口和 Worker 设置仍由 `.env` 与支持覆盖的环境变量提供。启动器为预检、迁移、服务和探活使用同一份有效设置。
+
+`start` 默认等到本次实例的 API 健康且计划内 Worker 已注册。默认 `stop` 等待排水、进程退出和实例锁释放，超时或强制退出返回可区分的结果。`--no-wait` 等待对应请求获确认。Windows 的 `pythonw.exe scripts/windows.pyw stop` 保留提交请求后立即返回的行为。发生残留时可用 `.local/service/current.json` 找到该实例的状态与日志，先核对进程归属和实际退出状态。
+
+三平台真实启停回归使用 `pnpm run test:service-lifecycle`。构建后，将 `AAP_SERVICE_TEST_PG_BIN` 指向该系统本机 PostgreSQL 工具目录。Windows 另提供 `AAP_RSI_PYTHONW` 的绝对路径，并在交互桌面验证从资源管理器双击时的全链无窗口行为。
 
 **就绪门槛与 `GET /api/v1/health`**：健康检查按 `CreateApiOptions` **实际装配的能力**求所需迁移集合（`tasks` 002、`autoPolicy` 013、`workers` 014、`devTracks` 015，见 [http.ts](../src/server/http.ts) 的 `REQUIRED_MIGRATIONS_BY_CAPABILITY`），一次查询 `SELECT version FROM schema_migrations WHERE version = ANY($1::int[])` 核对，缺任一所需版本即返回 500，并在 `message` 里逐条列出缺哪个号（例如 `缺少迁移 014、015`）。新增一个依赖新迁移的仓储时只在表里登记一行，门槛自动跟随。健康时响应体仍是 `{ ok: true, release }` 两个字段，逐字不变。
 

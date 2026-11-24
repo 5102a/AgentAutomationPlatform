@@ -6,17 +6,17 @@ AAP 是通用任务自动化平台，提供持久派单、领域执行、Trace�
 
 ## 本机启动
 
-本机试点访问 http://127.0.0.1:8786。双击 `scripts/windows.pyw` 可启动已有构建。脚本用隐藏进程启动项目的服务，日志写入 `.local`。已有项目 PostgreSQL 启用口令认证，只在回环地址监听。
+默认工作台地址为 http://127.0.0.1:8786。Windows、Linux 和 macOS 共用 [AAP CLI 启停命令](docs/cli.md#6-本机服务生命周期发版与备份)。Windows 也可双击 `scripts/windows.pyw` 启动已有构建，后台进程全链无窗口。宿主日志写入 `.local`。
 
-从干净工作区准备 Node.js 26.13.1–26.x、pnpm 11.22.0、PostgreSQL 18、FFmpeg 与 ffprobe。按 `.env.example` 配置 `.env`，将 ACP 运行路径设为包含人工确认回执与整句选段的整片目录。安装 `pnpm install --frozen-lockfile --ignore-scripts`。首次打开前通过 Python 的无控制台入口构建。
+准备 Node.js 26.13.1–26.x、pnpm 11.22.0、Python 3.9 及以上和 PostgreSQL 18，按 `.env.example` 配置 `.env`。短片工作流另需 FFmpeg、ffprobe 和确认过的 ACP 母片。用 `pnpm install --frozen-lockfile --ignore-scripts` 安装依赖。首次启动前构建，Windows 上使用隐藏的 Python 入口构建。
 
 ```text
-pythonw.exe scripts/windows.pyw build
-pythonw.exe scripts/windows.pyw start
-pythonw.exe scripts/windows.pyw stop
+pnpm aap service check-config --json
+pnpm aap service start
+pnpm aap service stop
 ```
 
-PostgreSQL 可由外部本机实例提供。当前工作区的便携运行时位于 `.local`，用户数据与编译文件使用独立目录。`stop` 会关闭本启动器管理的进程。
+Linux 和 macOS 默认连接预先启动的 PostgreSQL。Windows 继续支持 `.local` 下的便携运行时。默认 CLI 停止会等待 Worker 排水、受管进程退出和实例锁释放。外部 PostgreSQL 由其宿主管理。配置和兼容入口见[操作手册](docs/operations.md#在新的本机环境启动)。
 
 ## 本机发布与回滚
 

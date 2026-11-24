@@ -48,7 +48,7 @@ import {
  * 分层边界（硬契约）：
  * - `@aap/sdk` 是唯一的程序接入核心；本 CLI 是面向终端、脚本与外部 Agent 的薄接入层，
  *   所有控制面与业务命令均只经 `@aap/sdk` 发起，不私拼 HTTP、不直连数据库；
- * - 本机进程/发版运维命令通过 `scripts/windows.pyw` 隐藏链执行。
+ * - 本机服务生命周期由 `scripts/windows.pyw` 监督器管理，Windows 使用无控制台进程链。
  */
 
 export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行接入层（基于 @aap/sdk）
@@ -82,8 +82,12 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   integration           集成合流批次：list | create
   rsi                   自迭代治理：status | improvements | roadmap | tracks |
                         audit-proposal | proposals | record-proposal | approve-proposal
-  service               本机服务生命周期：start | stop | build | test | browser-test |
-                        docs-check | harness-check | check-config | migrate
+  service               本机服务启停（Windows、Linux、macOS）
+                        start [--no-wait] [--wait-ms N] 默认等待本实例就绪
+                        stop  [--no-wait] [--wait-ms N] 默认等待本实例停止
+                        --no-wait 仅等待本机监督器受理请求
+                        其他子命令：build | test | browser-test | docs-check |
+                        harness-check | check-config | migrate
   release               不可变发行管理：status | pack | verify | activate | rollback | uig-*
   backup / restore      隔离数据备份与恢复
 
@@ -97,7 +101,7 @@ const CLI_DOMAINS = [
   'concurrency', 'track', 'integration', 'rsi', 'service', 'release', 'backup', 'restore',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['release', 'backup', 'restore']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -133,10 +137,12 @@ function stripGlobalFlags(argv: readonly string[]): string[] {
     const token = argv[i]!;
     if (token === '--json' || token === '-h' || token === '--help') continue;
     if (token === '--api' || token === '--ops-token') {
-      i += 1;
+      const value = argv[i + 1];
+      if (value !== undefined && !value.startsWith('--')) i += 1;
       continue;
     }
-    if (token.startsWith('--api=') || token.startsWith('--ops-token=')) continue;
+    if (token.startsWith('--api=') || token.startsWith('--ops-token=')
+      || token.startsWith('--json=') || token.startsWith('--help=')) continue;
     out.push(token);
   }
   return out;
@@ -182,14 +188,10 @@ export async function runCli(
       return EXIT_OK;
     }
 
-    const isLocalOnly =
-      LOCAL_ONLY_DOMAINS.has(domain) ||
-      (domain === 'service' && action !== 'start');
-
     let apiUrl = '';
     let client: AapClient;
-    if (isLocalOnly && !options.client) {
-      client = createPlaceholderClient();
+    if (LOCAL_ONLY_DOMAINS.has(domain)) {
+      client = options.client ?? createPlaceholderClient();
     } else {
       apiUrl = resolveApiUrl(flagString(parsed, 'api'), env);
       const opsToken = flagString(parsed, 'ops-token') ?? env.AAP_OPS_TOKEN;

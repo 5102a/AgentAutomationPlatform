@@ -1,22 +1,17 @@
-import { execFile, spawn } from 'node:child_process';
-import { existsSync, openSync, readSync, closeSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { execFile } from 'node:child_process';
+import { existsSync, openSync, readFileSync, readSync, realpathSync, closeSync, statSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
+import { parseEnv, promisify } from 'node:util';
 
 const exec = promisify(execFile);
 
 /**
  * 本机运维启动器适配器（`aap service` / `aap release` / `aap backup` / `aap restore`）。
  *
- * 严守 Windows 无控制台契约与可观测回执契约：
- * - 全部子进程设置 `windowsHide: true`，以绝对可执行路径 + 参数数组调用，绝不拼接 shell；
- * - `release` / `backup` / `restore` 直接用受控隐藏 Node 执行单一真相源脚本（`scripts/aap-release.mjs` /
- *   `scripts/aap-backup.mjs`），完整回传真实 `stdout` / `stderr` 与 JSON 数据；
- * - `service start` 以 `detached: true, stdio: 'ignore', windowsHide: true` + `unref()` 启动 `scripts/windows.pyw start`，
- *   避免 `execFile` 阻塞超时后强杀常驻进程；
- * - `service stop|build|test|browser-test|docs-check|harness-check|check-config` 经 `scripts/windows.pyw` 执行，
- *   捕获 `.local/launcher.log` 增量尾部，确保成功回执与失败诊断均不为空。
+ * `service start/stop` 等待 Python 控制进程的 JSON 回执，常驻监督器由 Python 启动。
+ * 发版、备份、恢复和迁移保留 Node 脚本的原始输出，其余校验可读取启动器日志增量。
+ * Windows 子进程通过绝对程序路径和参数数组运行，并设置 `windowsHide: true`。
  */
 
 export interface LauncherRunResult {
@@ -60,13 +55,59 @@ export function resolveRepoLauncher(
 
 function resolvePythonw(env: NodeJS.ProcessEnv): string {
   const configured = (env.AAP_RSI_PYTHONW ?? '').trim();
-  if (configured !== '' && isAbsolute(configured) && existsSync(configured)) return configured;
+  if (configured !== '') {
+    if (!isAbsolute(configured) || basename(configured).toLowerCase() !== 'pythonw.exe'
+      || !statSync(configured, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error('Windows 上 AAP_RSI_PYTHONW 必须指向已存在的绝对 pythonw.exe 路径。');
+    }
+    return configured;
+  }
   const dirs = (env.PATH ?? env.Path ?? '').split(';').map(item => item.trim()).filter(Boolean);
   for (const dir of dirs) {
     const candidate = join(dir, 'pythonw.exe');
-    if (existsSync(candidate)) return candidate;
+    if (isAbsolute(candidate) && existsSync(candidate)) return candidate;
   }
   throw new Error('未找到 pythonw.exe，请设置 AAP_RSI_PYTHONW 指向绝对路径。');
+}
+
+function resolveServiceHostRoot(launcherPath: string, env: NodeJS.ProcessEnv): string {
+  const configured = env.AAP_LAUNCHER_ROOT?.trim();
+  if (configured) {
+    if (!isAbsolute(configured) || !statSync(configured, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error('AAP_LAUNCHER_ROOT 必须指向已存在的绝对目录。');
+    }
+    return realpathSync(configured);
+  }
+
+  // Match the Python launcher so bootstrap settings are read from the writable host.
+  const launcherRoot = dirname(dirname(realpathSync(launcherPath)));
+  const releases = dirname(launcherRoot);
+  const local = dirname(releases);
+  if (basename(releases) === 'releases' && basename(local) === '.local'
+    && /^[a-f0-9]{40}$/.test(basename(launcherRoot))) {
+    return dirname(local);
+  }
+  return launcherRoot;
+}
+
+function resolveServicePython(root: string, env: NodeJS.ProcessEnv): string {
+  const envFile = join(root, '.env');
+  const settings = existsSync(envFile) ? parseEnv(readFileSync(envFile, 'utf8')) : {};
+  const configured = env.AAP_SERVICE_PYTHON?.trim() || settings.AAP_SERVICE_PYTHON?.trim();
+  if (configured) {
+    if (!isAbsolute(configured) || !statSync(configured, { throwIfNoEntry: false })?.isFile()) {
+      throw new Error('AAP_SERVICE_PYTHON 必须指向已存在的绝对可执行文件。');
+    }
+    if (process.platform === 'win32' && basename(configured).toLowerCase() !== 'pythonw.exe') {
+      throw new Error('Windows 上 AAP_SERVICE_PYTHON 必须指向 pythonw.exe。');
+    }
+    return configured;
+  }
+  if (process.platform !== 'win32') return 'python3';
+  return resolvePythonw({
+    ...env,
+    AAP_RSI_PYTHONW: env.AAP_RSI_PYTHONW?.trim() || settings.AAP_RSI_PYTHONW,
+  });
 }
 
 /** 与 `scripts/windows.pyw` 同口径：优先使用 `.local/node-v26.13.1-win-x64/node.exe`，其次当前运行时 `process.execPath`。 */
@@ -109,11 +150,49 @@ function defaultTimeoutFor(mode: string | undefined): number {
   return 600_000;
 }
 
+async function runCaptured(
+  program: string,
+  args: readonly string[],
+  options: { cwd: string; env: NodeJS.ProcessEnv; timeout?: number },
+): Promise<LauncherRunResult> {
+  try {
+    const { stdout, stderr } = await exec(program, args, {
+      ...options,
+      windowsHide: true,
+      maxBuffer: 16 * 1024 * 1024,
+      encoding: 'utf8',
+    });
+    return { exitCode: 0, stdout, stderr };
+  } catch (error) {
+    const err = error as { code?: number | string; stdout?: string; stderr?: string; message?: string };
+    const stderr = typeof err.stderr === 'string' && err.stderr.trim() !== ''
+      ? err.stderr
+      : (err.message ?? String(error));
+    return {
+      exitCode: typeof err.code === 'number' ? err.code : 1,
+      stdout: typeof err.stdout === 'string' ? err.stdout : '',
+      stderr,
+    };
+  }
+}
+
 export function createDefaultLauncherRunner(env: NodeJS.ProcessEnv = process.env): LauncherRunner {
   return async (args, options = {}) => {
     const { root, launcherPath } = resolveRepoLauncher(import.meta.url, env);
     const mode = args[0];
     const timeout = options.timeoutMs ?? defaultTimeoutFor(mode);
+
+    if (mode === 'service-start' || mode === 'service-stop' || mode === 'check-config') {
+      const hostRoot = resolveServiceHostRoot(launcherPath, env);
+      const program = resolveServicePython(hostRoot, env);
+      const controllerTimeout = mode === 'check-config' ? timeout : options.timeoutMs;
+      // Python owns the wait deadline and the detached supervisor, while execFile waits for the receipt.
+      return runCaptured(program, [launcherPath, ...args], {
+        cwd: hostRoot,
+        env: { ...env, AAP_SERVICE_CLI_NODE: process.execPath, PYTHONUTF8: '1' },
+        ...(controllerTimeout === undefined ? {} : { timeout: controllerTimeout }),
+      });
+    }
 
     // 1. release / backup / restore / migrate：直接用隐藏 Node 执行仓库单一真相源脚本，
     //    完整保留真实 stdout/stderr（不经 windows.pyw 重定向吞掉输出）。
@@ -127,51 +206,12 @@ export function createDefaultLauncherRunner(env: NodeJS.ProcessEnv = process.env
           : mode === 'migrate'
             ? [join(root, 'dist', 'server', 'main.js'), 'migrate']
             : [join(root, 'scripts', 'aap-backup.mjs'), mode, ...args.slice(1)];
-      try {
-        const { stdout, stderr } = await exec(nodeBin, [...nodePrefix, ...scriptArgs], {
-          cwd: root,
-          env,
-          windowsHide: true,
-          timeout,
-          maxBuffer: 16 * 1024 * 1024,
-          encoding: 'utf8',
-        });
-        return { exitCode: 0, stdout, stderr };
-      } catch (error) {
-        const err = error as { code?: number | string; stdout?: string; stderr?: string; message?: string };
-        const rawStderr = typeof err.stderr === 'string' && err.stderr.trim() !== ''
-          ? err.stderr
-          : (err.message ?? String(error));
-        return {
-          exitCode: typeof err.code === 'number' ? err.code : 1,
-          stdout: typeof err.stdout === 'string' ? err.stdout : '',
-          stderr: rawStderr,
-        };
-      }
+      return runCaptured(nodeBin, [...nodePrefix, ...scriptArgs], { cwd: root, env, timeout });
     }
 
     const program = process.platform === 'win32' ? resolvePythonw(env) : 'python3';
 
-    // 2. service start：后台常驻进程，必须 detached + unref 启动，绝不阻塞等待被 timeout 强杀。
-    if (mode === 'start') {
-      const child = spawn(program, [launcherPath, ...args], {
-        cwd: root,
-        env,
-        detached: true,
-        stdio: 'ignore',
-        windowsHide: true,
-      });
-      child.unref();
-      return {
-        exitCode: 0,
-        stdout: '',
-        stderr: '',
-        detached: true,
-        ...(typeof child.pid === 'number' ? { pid: child.pid } : {}),
-      };
-    }
-
-    // 3. 其余 service 命令：走 scripts/windows.pyw 隐藏链，并捕获 .local/launcher.log 增量尾部。
+    // 校验命令保留 .local/launcher.log 增量回执。
     const logPath = join(root, '.local', 'launcher.log');
     const beforeBytes = fileSizeOrZero(logPath);
     try {

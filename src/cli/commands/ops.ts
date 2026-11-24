@@ -1,10 +1,12 @@
-import { CliUsageError } from '../args.ts';
+import { CliUsageError, flagBool, flagNonNegativeInt, parseArgv } from '../args.ts';
 import type { CliContext } from '../context.ts';
-import { emitResult } from '../format.ts';
+import { emitResult, EXIT_ERROR, EXIT_OK } from '../format.ts';
+import type { LauncherRunResult } from '../launcher.ts';
 
 /**
  * 本机进程生命周期、校验、发版与备份命令域（全部无控制台隐藏链执行）：
- * - `aap service start [--no-wait] [--wait-ms N] | stop | build | test | browser-test | docs-check | harness-check | check-config | migrate`
+ * - `aap service start|stop [--no-wait] [--wait-ms N]`
+ * - `aap service build | test | browser-test | docs-check | harness-check | check-config | migrate`
  * - `aap release <subcommand> [...passthrough args]`
  *   （支持 status / pack / verify / activate / rollback / uig-status / uig-pack / uig-verify / uig-activate / uig-rollback）
  * - `aap backup --out <dir>`
@@ -46,8 +48,11 @@ function tryParseJson(text: string): unknown {
   }
 }
 
-async function executeLauncher(ctx: CliContext, launcherArgs: readonly string[]): Promise<number> {
-  const result = await ctx.runLauncher(launcherArgs);
+function reportLauncherResult(
+  ctx: CliContext,
+  launcherArgs: readonly string[],
+  result: LauncherRunResult,
+): number {
   const stdoutText = result.stdout.trim();
   const stderrText = result.stderr.trim();
   const parsedData = tryParseJson(stdoutText);
@@ -74,21 +79,63 @@ async function executeLauncher(ctx: CliContext, launcherArgs: readonly string[])
   return result.exitCode;
 }
 
-async function waitForHealthReady(
+async function executeLauncher(ctx: CliContext, launcherArgs: readonly string[]): Promise<number> {
+  return reportLauncherResult(ctx, launcherArgs, await ctx.runLauncher(launcherArgs));
+}
+
+interface ServiceReceipt {
+  readonly ok: boolean;
+  readonly ready?: unknown;
+  readonly requested?: unknown;
+  readonly stopped?: unknown;
+  readonly message?: unknown;
+}
+
+function isServiceReceipt(value: unknown): value is ServiceReceipt {
+  return value !== null && typeof value === 'object' && 'ok' in value && typeof value.ok === 'boolean';
+}
+
+async function runServiceLifecycle(
   ctx: CliContext,
-  waitMs: number,
-): Promise<{ readonly ready: boolean; readonly health?: unknown }> {
-  const deadline = Date.now() + waitMs;
-  while (Date.now() < deadline) {
-    try {
-      const health = await ctx.client.getHealth();
-      if (health.ok) return { ready: true, health };
-    } catch {
-      // 服务启动中，短暂轮询直至就绪或超时
-    }
-    await new Promise(resolve => setTimeout(resolve, 500));
+  action: 'start' | 'stop',
+  rawRest: readonly string[],
+): Promise<number> {
+  const parsed = parseArgv(rawRest);
+  const unknownFlag = Object.keys(parsed.flags).find(name => name !== 'no-wait' && name !== 'wait-ms');
+  const extraArgument = unknownFlag ? `--${unknownFlag}` : parsed.positionals[0];
+  if (extraArgument !== undefined) {
+    throw new CliUsageError(`未知 service ${action} 参数：${extraArgument}`);
   }
-  return { ready: false };
+
+  const noWait = flagBool(parsed, 'no-wait');
+  const waitMs = flagNonNegativeInt(parsed, 'wait-ms', { min: 1 });
+  const launcherArgs = [`service-${action}`];
+  if (noWait) launcherArgs.push('--no-wait');
+  if (waitMs !== undefined) launcherArgs.push('--wait-ms', String(waitMs));
+
+  const launched = await ctx.runLauncher(launcherArgs);
+  const receipt = tryParseJson(launched.stdout);
+  if (isServiceReceipt(receipt)) {
+    const complete = action === 'start' ? receipt.ready === true : receipt.stopped === true;
+    const accepted = noWait && receipt.requested === true;
+    const message = typeof receipt.message === 'string' ? receipt.message : undefined;
+    if (!receipt.ok) {
+      if (ctx.json) emitResult(ctx, receipt);
+      else ctx.stderr.write((message || launched.stderr.trim() || 'AAP 服务操作失败。') + '\n');
+      return launched.exitCode || EXIT_ERROR;
+    }
+    if (launched.exitCode === EXIT_OK && (complete || accepted)) {
+      const finishedMessage = action === 'start' ? 'AAP 服务已就绪。' : 'AAP 服务已停止。';
+      emitResult(ctx, receipt, message || (complete ? finishedMessage : 'AAP 服务请求已受理。'));
+      return EXIT_OK;
+    }
+  }
+
+  return reportLauncherResult(ctx, launcherArgs, {
+    ...launched,
+    exitCode: launched.exitCode || EXIT_ERROR,
+    stderr: launched.stderr.trim() || '本机启动器未返回符合本次服务操作的生命周期回执。',
+  });
 }
 
 export async function runServiceCommand(
@@ -102,81 +149,7 @@ export async function runServiceCommand(
     );
   }
 
-  if (action === 'start') {
-    let noWait = false;
-    let waitMs = 30_000;
-    const passThrough: string[] = [];
-    for (let i = 0; i < rawRest.length; i += 1) {
-      const token = rawRest[i]!;
-      if (token === '--no-wait') {
-        noWait = true;
-      } else if (token === '--wait-ms' && i + 1 < rawRest.length) {
-        const parsed = Number.parseInt(rawRest[i + 1]!, 10);
-        if (!Number.isFinite(parsed) || parsed <= 0) {
-          throw new CliUsageError(`--wait-ms 需要正整数，收到：${rawRest[i + 1]}`);
-        }
-        waitMs = parsed;
-        i += 1;
-      } else {
-        passThrough.push(token);
-      }
-    }
-
-    const launched = await ctx.runLauncher(['start', ...passThrough]);
-    if (launched.exitCode !== 0) {
-      if (ctx.json) {
-        emitResult(ctx, {
-          ok: false,
-          command: ['start', ...passThrough],
-          exitCode: launched.exitCode,
-          stdout: launched.stdout.trim(),
-          stderr: launched.stderr.trim(),
-        });
-      } else if (launched.stderr.trim() !== '') {
-        ctx.stderr.write(launched.stderr.trim() + '\n');
-      }
-      return launched.exitCode;
-    }
-
-    if (noWait) {
-      const payload = {
-        ok: true,
-        started: true,
-        detached: launched.detached ?? true,
-        ...(launched.pid !== undefined ? { pid: launched.pid } : {}),
-      };
-      emitResult(ctx, payload, `已后台拉起 AAP 服务${launched.pid !== undefined ? `（PID ${launched.pid}）` : ''}。`);
-      return 0;
-    }
-
-    const probe = await waitForHealthReady(ctx, waitMs);
-    if (!probe.ready) {
-      const msg = `已后台拉起启动器，但在 ${waitMs}ms 内未检测到服务健康就绪（请查看 .local/launcher.log）。`;
-      if (ctx.json) {
-        emitResult(ctx, {
-          ok: false,
-          started: true,
-          ready: false,
-          ...(launched.pid !== undefined ? { pid: launched.pid } : {}),
-          message: msg,
-        });
-      } else {
-        ctx.stderr.write(msg + '\n');
-      }
-      return 1;
-    }
-
-    const payload = {
-      ok: true,
-      started: true,
-      ready: true,
-      ...(launched.pid !== undefined ? { pid: launched.pid } : {}),
-      health: probe.health,
-    };
-    emitResult(ctx, payload, `AAP 服务已后台启动并健康就绪${launched.pid !== undefined ? `（PID ${launched.pid}）` : ''}。`);
-    return 0;
-  }
-
+  if (action === 'start' || action === 'stop') return runServiceLifecycle(ctx, action, rawRest);
   return executeLauncher(ctx, [action, ...rawRest]);
 }
 

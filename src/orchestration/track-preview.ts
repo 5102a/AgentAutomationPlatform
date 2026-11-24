@@ -52,6 +52,7 @@ const FORCED_OFF_ENV = [
   'AAP_RSI_PYTHONW',
   'AAP_ACP_RUN_ROOT',
   'AAP_M5_REGRESSION_DATABASE_URL',
+  'AAP_SERVICE_INSTANCE_ID',
 ] as const;
 /**
  * 凭据类变量一律不继承（`AAP_DATABASE_URL` 单独改写，见 `buildPreviewEnv`）。
