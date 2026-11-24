@@ -50,9 +50,7 @@ import {
 } from '../src/orchestration/code-workflow.ts';
 
 const exec = promisify(execFile);
-const gitBinary = process.platform === 'win32'
-  ? 'C:/Program Files/Git/cmd/git.exe'
-  : 'git';
+const gitBinary = defaultGitBinary();
 const SHA40 = /^[a-f0-9]{40}$/;
 
 // 真实子进程（隐藏窗口）：Windows 上用它把 cwd 压进目录，稳定复现「删除被占用」。
@@ -746,15 +744,15 @@ test('cleanupOnVerify 成功后清理隔离工作树与分支，守卫不动外�
   }
 });
 
-test('TCB 红线覆盖自动放行策略与工作树沙箱本身', () => {
-  assert.equal(isTcbProtected('src/postgres/auto-policy.ts'), true);
+test('TCB 红线覆盖 Worker 注册表与工作树沙箱本身', () => {
+  assert.equal(isTcbProtected('src/postgres/workers.ts'), true);
   assert.equal(isTcbProtected('src/orchestration/code-workflow.ts'), true);
-  assert.equal(isTcbProtected('SRC/Postgres/Auto-Policy.ts'), true);
+  assert.equal(isTcbProtected('SRC/Postgres/Workers.ts'), true);
   assert.equal(isTcbProtected('src/orchestration/code-workflow.ts.bak'), false);
   assert.equal(isTcbProtected('src/orchestration/lead.ts'), false);
   // 入参阶段同样拦下这两条红线：精确文件与覆盖它的目录条目。
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', {
-    allowedPaths: ['src/postgres/auto-policy.ts'],
+    allowedPaths: ['src/postgres/workers.ts'],
   })), false);
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', {
     allowedPaths: ['src/orchestration/'],
@@ -1097,29 +1095,31 @@ test('cleanupWorktree：worktree remove 失败但目录与登记都已清空时�
     assert.equal(await runGit(root, ['branch', '--list', branch]), '', '临时分支必须删除');
 
     // 2. 目录被外部进程占用（真实 EBUSY）：清理事实未达成，必须抛出包含真实原因的
-    //    错误，绝不假装清理成功。
-    const lockedBranch = codeBranchName('feature-work', baseSha);
-    const locked = join(worktreeRoot, codeWorktreeDirName('feature-work', randomUUID()));
-    await runGit(root, ['worktree', 'add', '-q', '-b', lockedBranch, locked, baseSha]);
-    await rm(join(locked, '.git'), { force: true });
-    // 用真实子进程把 cwd 压在工作树里：Windows 上该目录无法被删除，稳定复现 EBUSY。
-    const holder = execFileSpawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], locked);
-    try {
-      await delay(800);
-      await assert.rejects(
-        cleanupWorktree(root, worktreeRoot, locked, lockedBranch, { gitBinary, timeoutMs: 120_000 }),
-        error => {
-          const message = String((error as Error).message);
-          assert.match(message, /隔离工作树清理未完全成功/, '必须报出清理未完成');
-          assert.match(message, /临时目录未删除/, '必须保留真实的删除失败原因');
-          return true;
-        },
-      );
-      assert.equal(await stat(locked).then(() => true, () => false), true, '残留目录必须仍在原地');
-    } finally {
-      holder.kill();
-      holder.unref();
-      await delay(300);
+    //    错误，绝不假装清理成功。（POSIX 允许删除仍被子进程作为 cwd 的目录，故仅在 Windows 断言 EBUSY）
+    if (process.platform === 'win32') {
+      const lockedBranch = codeBranchName('feature-work', baseSha);
+      const locked = join(worktreeRoot, codeWorktreeDirName('feature-work', randomUUID()));
+      await runGit(root, ['worktree', 'add', '-q', '-b', lockedBranch, locked, baseSha]);
+      await rm(join(locked, '.git'), { force: true });
+      // 用真实子进程把 cwd 压在工作树里：Windows 上该目录无法被删除，稳定复现 EBUSY。
+      const holder = execFileSpawn(process.execPath, ['-e', 'setTimeout(() => {}, 60000)'], locked);
+      try {
+        await delay(800);
+        await assert.rejects(
+          cleanupWorktree(root, worktreeRoot, locked, lockedBranch, { gitBinary, timeoutMs: 120_000 }),
+          error => {
+            const message = String((error as Error).message);
+            assert.match(message, /隔离工作树清理未完全成功/, '必须报出清理未完成');
+            assert.match(message, /临时目录未删除/, '必须保留真实的删除失败原因');
+            return true;
+          },
+        );
+        assert.equal(await stat(locked).then(() => true, () => false), true, '残留目录必须仍在原地');
+      } finally {
+        holder.kill();
+        holder.unref();
+        await delay(300);
+      }
     }
   } finally {
     await rm(root, { recursive: true, force: true });
@@ -1309,5 +1309,163 @@ test('v21 自迭代：orderVerifyChecks 保证 build 先于 check；junction 挂
   } finally {
     await rm(wt, { recursive: true, force: true });
     await rm(host, { recursive: true, force: true });
+  }
+});
+
+test('多仓库白名单：任务级 repoRoot 命中白名单放行、未登记仓库与相对路径被拒，build 检查不再引用已删除的 vite', async () => {
+  assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { repoRoot: 'relative/repo' })), false);
+  const buildCmds = verifyCheckCommand('build', '/tmp/wt', '/tmp/root');
+  assert.equal(buildCmds.length, 1);
+  assert.equal(buildCmds[0]!.some(arg => arg.includes('vite')), false);
+
+  const repoA = await createRepo({ 'harness/general/note.md': 'base-a\n' });
+  const repoB = await createRepo({ 'harness/general/note.md': 'base-b\n' });
+  const artifactDir = await mkdtemp(join(tmpdir(), 'aap-multi-repo-art-'));
+  try {
+    await writeFile(join(repoB.root, 'harness', 'general', 'note.md'), 'updated\n', 'utf8');
+    await git(repoB.root, ['add', 'harness/general/note.md']);
+    await git(repoB.root, ['commit', '-m', 'update note']);
+    const headB = await git(repoB.root, ['rev-parse', 'HEAD']);
+
+    const caps = codeReviewCapabilities({
+      artifactDir,
+      repoRoot: repoA.root,
+      allowedRepoRoots: [repoA.root, repoB.root],
+      reviewExecutor: async req => ({
+        schema: 'code-review-v1',
+        targetCommitSha: req.targetCommitSha,
+        baseSha: req.baseSha,
+        readyToMerge: true,
+        p0Findings: [],
+        p1Findings: [],
+        summary: '白名单外部仓库只读评审通过',
+      }),
+    });
+
+    const prepare = caps.get('agent.code-review.prepare')!;
+    const okInput: JsonObject = {
+      projectId: 'proj-b',
+      repoRoot: repoB.root,
+      baseSha: repoB.baseSha,
+      targetCommitSha: headB,
+      allowedPaths: ['harness/general/'],
+      harness: 'codex',
+    };
+    const prepared = await prepare({
+      taskId: '11111111-1111-4111-8111-111111111111',
+      stepId: '22222222-2222-4222-8222-222222222222',
+      version: 1,
+      key: 'prepare',
+      capability: 'agent.code-review.prepare',
+      attempt: 1,
+      input: okInput,
+      upstreams: {},
+    }, new AbortController().signal);
+    assert.equal(prepared.targetCommitSha, headB);
+
+    const unauthorized = await mkdtemp(join(tmpdir(), 'aap-unauth-repo-'));
+    try {
+      await assert.rejects(
+        prepare({
+          taskId: '11111111-1111-4111-8111-111111111111',
+          stepId: '33333333-3333-4333-8333-333333333333',
+          version: 1,
+          key: 'prepare',
+          capability: 'agent.code-review.prepare',
+          attempt: 1,
+          input: { ...okInput, repoRoot: unauthorized },
+          upstreams: {},
+        }, new AbortController().signal),
+        /不在允许的仓库白名单内/,
+      );
+    } finally {
+      await rm(unauthorized, { recursive: true, force: true });
+    }
+  } finally {
+    await rm(artifactDir, { recursive: true, force: true });
+    await rm(repoA.root, { recursive: true, force: true });
+    await rm(repoB.root, { recursive: true, force: true });
+  }
+});
+
+test('allowDirtyRepoRoot：主仓存在未提交改动时仍可完成只读评审，但评审期间若篡改主仓仍被拒绝', async () => {
+  const repo = await createRepo({ 'harness/general/note.md': 'v1\n' });
+  const artifactDir = await mkdtemp(join(tmpdir(), 'aap-dirty-base-art-'));
+  try {
+    await writeFile(join(repo.root, 'harness', 'general', 'note.md'), 'v2\n', 'utf8');
+    await git(repo.root, ['add', 'harness/general/note.md']);
+    await git(repo.root, ['commit', '-m', 'update note']);
+    const head = await git(repo.root, ['rev-parse', 'HEAD']);
+    // 制造既有未提交改动（模拟日常开发中的脏主仓）
+    await writeFile(join(repo.root, 'harness', 'general', 'wip.tmp'), 'wip\n', 'utf8');
+
+    const input: JsonObject = {
+      projectId: 'proj-dirty',
+      baseSha: repo.baseSha,
+      targetCommitSha: head,
+      allowedPaths: ['harness/general/'],
+    };
+    const taskId = randomUUID();
+    const prepareStepId = randomUUID();
+
+    // 1. 允许脏基线且评审未篡改主仓 -> prepare + review 均通过
+    const okCaps = codeReviewCapabilities({
+      artifactDir,
+      repoRoot: repo.root,
+      allowDirtyRepoRoot: true,
+      reviewExecutor: async req => ({
+        schema: 'code-review-v1',
+        targetCommitSha: req.targetCommitSha,
+        baseSha: req.baseSha,
+        readyToMerge: true,
+        p0Findings: [],
+        p1Findings: [],
+        summary: '脏主仓只读评审通过',
+      }),
+    });
+    const prepared = await okCaps.get('agent.code-review.prepare')!(
+      { taskId, stepId: prepareStepId, version: 1, key: 'prepare', capability: 'agent.code-review.prepare', attempt: 1, input, upstreams: {} },
+      new AbortController().signal,
+    );
+    const reviewed = await okCaps.get('agent.code-review.review')!(
+      {
+        taskId, stepId: randomUUID(), version: 1, key: 'review', capability: 'agent.code-review.review',
+        attempt: 1, input, upstreams: { prepare: { stepId: prepareStepId, output: prepared } },
+      },
+      new AbortController().signal,
+    );
+    assert.equal(reviewed.reviewRepoClean, true);
+
+    // 2. 评审期间偷偷写入主仓 -> 状态变化，必须拒绝交付
+    const badCaps = codeReviewCapabilities({
+      artifactDir,
+      repoRoot: repo.root,
+      allowDirtyRepoRoot: true,
+      reviewExecutor: async req => {
+        await writeFile(join(repo.root, 'harness', 'general', 'mutated.tmp'), 'oops\n', 'utf8');
+        return {
+          schema: 'code-review-v1',
+          targetCommitSha: req.targetCommitSha,
+          baseSha: req.baseSha,
+          readyToMerge: true,
+          p0Findings: [],
+          p1Findings: [],
+          summary: '尝试篡改',
+        };
+      },
+    });
+    await assert.rejects(
+      badCaps.get('agent.code-review.review')!(
+        {
+          taskId, stepId: randomUUID(), version: 1, key: 'review', capability: 'agent.code-review.review',
+          attempt: 1, input, upstreams: { prepare: { stepId: prepareStepId, output: prepared } },
+        },
+        new AbortController().signal,
+      ),
+      /评审期间主仓产生了脏改动/,
+    );
+  } finally {
+    await rm(artifactDir, { recursive: true, force: true });
+    await rm(repo.root, { recursive: true, force: true });
   }
 });

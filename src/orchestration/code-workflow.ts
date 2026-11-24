@@ -68,6 +68,7 @@ const verifyCheck = Type.Union([
 export const codeWorktreeInput = Type.Object({
   projectId: Type.String({ minLength: 1, maxLength: 120, pattern: '\\S' }),
   worktreeLabel: label,
+  repoRoot: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' })),
   baseRef: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
   prompt: Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, pattern: '\\S' }),
   allowedPaths: Type.Array(relativePath, { minItems: 1, maxItems: MAX_ALLOWED_PATHS }),
@@ -82,6 +83,7 @@ export type CodeWorktreeInput = Static<typeof codeWorktreeInput>;
 
 export const codeReviewInput = Type.Object({
   projectId: Type.String({ minLength: 1, maxLength: 120, pattern: '\\S' }),
+  repoRoot: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' })),
   targetCommitSha: sha40,
   baseSha: sha40,
   allowedPaths: Type.Array(relativePath, { minItems: 1, maxItems: MAX_ALLOWED_PATHS }),
@@ -89,6 +91,7 @@ export const codeReviewInput = Type.Object({
     Type.String({ minLength: 1, maxLength: 300, pattern: '\\S' }),
     { minItems: 0, maxItems: MAX_CHECKLIST_ITEMS },
   )),
+  harness: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
 }, { additionalProperties: false });
 
 export type CodeReviewInput = Static<typeof codeReviewInput>;
@@ -96,6 +99,7 @@ export type CodeReviewInput = Static<typeof codeReviewInput>;
 export interface ParsedCodeWorktreeInput {
   readonly projectId: string;
   readonly worktreeLabel: string;
+  readonly repoRoot?: string;
   readonly baseRef: string;
   readonly prompt: string;
   readonly promptSha256: string;
@@ -110,10 +114,12 @@ export interface ParsedCodeWorktreeInput {
 
 export interface ParsedCodeReviewInput {
   readonly projectId: string;
+  readonly repoRoot?: string;
   readonly targetCommitSha: string;
   readonly baseSha: string;
   readonly allowedPaths: readonly string[];
   readonly checklist: readonly string[];
+  readonly harness?: HarnessId;
   readonly inputSha256: string;
 }
 
@@ -189,6 +195,7 @@ export interface CodeReviewRequest {
   readonly diff: string;
   readonly changedFiles: readonly string[];
   readonly checklist: readonly string[];
+  readonly harness?: HarnessId;
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
 }
@@ -656,8 +663,12 @@ export async function resolveCommit(
   return requireSha40(sha, `引用 ${truncate(ref, 80)} 解析出的提交`);
 }
 
+async function workTreeStatus(repoRoot: string, options: GitRunOptions = {}): Promise<string> {
+  return runGit(repoRoot, ['status', '--porcelain', '--untracked-files=all'], options);
+}
+
 export async function isWorkTreeClean(repoRoot: string, options: GitRunOptions = {}): Promise<boolean> {
-  const status = await runGit(repoRoot, ['status', '--porcelain', '--untracked-files=all'], options);
+  const status = await workTreeStatus(repoRoot, options);
   return status === '';
 }
 
@@ -717,6 +728,17 @@ function uniqueAllowedPaths(raw: readonly string[]): string[] {
   return paths;
 }
 
+function normalizeOptionalRepoRoot(raw: unknown): string | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string') throw new Error('repoRoot 必须是字符串。');
+  if (raw.includes('\0')) throw new Error('repoRoot 不允许包含空字节。');
+  const trimmed = raw.trim();
+  if (trimmed === '' || !isAbsolute(trimmed)) {
+    throw new Error('repoRoot 必须是绝对路径。');
+  }
+  return resolve(trimmed);
+}
+
 export function parseCodeWorktreeInput(input: unknown): ParsedCodeWorktreeInput {
   if (!isPlainRecord(input)) throw new Error('受控编码输入必须是 JSON 对象。');
   if (!Check(codeWorktreeInput, input)) {
@@ -727,6 +749,7 @@ export function parseCodeWorktreeInput(input: unknown): ParsedCodeWorktreeInput 
   if (!new RegExp(LABEL_PATTERN).test(worktreeLabel)) {
     throw new Error('worktreeLabel 必须是安全的单段标识（字母数字 . _ -，且不以符号开头）。');
   }
+  const repoRoot = normalizeOptionalRepoRoot(input.repoRoot);
   const baseRef = normalizeBaseRef(input.baseRef as string | undefined);
   const prompt = normalizePrompt(input.prompt as string);
   const allowedPaths = uniqueAllowedPaths((input.allowedPaths as readonly string[]) ?? []);
@@ -754,6 +777,7 @@ export function parseCodeWorktreeInput(input: unknown): ParsedCodeWorktreeInput 
   const canonicalPayload: JsonObject = {
     projectId,
     worktreeLabel,
+    ...(repoRoot ? { repoRoot } : {}),
     baseRef,
     prompt,
     allowedPaths,
@@ -767,6 +791,7 @@ export function parseCodeWorktreeInput(input: unknown): ParsedCodeWorktreeInput 
   return {
     projectId,
     worktreeLabel,
+    ...(repoRoot ? { repoRoot } : {}),
     baseRef,
     prompt,
     promptSha256: sha256Text(prompt),
@@ -796,6 +821,7 @@ export function parseCodeReviewInput(input: unknown): ParsedCodeReviewInput {
     throw new Error('代码评审输入包含未声明字段或不符合 Schema 约束。');
   }
   const projectId = (input.projectId as string).trim();
+  const repoRoot = normalizeOptionalRepoRoot(input.repoRoot);
   const targetCommitSha = requireSha40(input.targetCommitSha, 'targetCommitSha');
   const baseSha = requireSha40(input.baseSha, 'baseSha');
   if (targetCommitSha === baseSha) {
@@ -809,21 +835,33 @@ export function parseCodeReviewInput(input: unknown): ParsedCodeReviewInput {
     if (text === '') throw new Error('checklist 条目不能为空。');
     if (!checklist.includes(text)) checklist.push(text);
   }
+  let harness: HarnessId | undefined;
+  if (input.harness !== undefined) {
+    const rawHarness = (input.harness as string).trim() as HarnessId;
+    if (!SUPPORTED_HARNESSES.includes(rawHarness)) {
+      throw new Error('harness 必须是受支持的本地执行入口。');
+    }
+    harness = rawHarness;
+  }
 
   const canonicalPayload: JsonObject = {
     projectId,
+    ...(repoRoot ? { repoRoot } : {}),
     targetCommitSha,
     baseSha,
     allowedPaths,
     checklist,
+    ...(harness ? { harness } : {}),
   };
 
   return {
     projectId,
+    ...(repoRoot ? { repoRoot } : {}),
     targetCommitSha,
     baseSha,
     allowedPaths,
     checklist,
+    ...(harness ? { harness } : {}),
     inputSha256: sha256Text(canonicalJson(canonicalPayload)),
   };
 }
@@ -914,7 +952,6 @@ export function verifyCheckCommand(
   installRoot: string,
 ): readonly string[][] {
   const tsc = join(installRoot, 'node_modules', 'typescript', 'bin', 'tsc');
-  const vite = join(installRoot, 'node_modules', 'vite', 'bin', 'vite.js');
   switch (check) {
     case 'check':
       return [[process.execPath, tsc, '-p', 'tsconfig.json']];
@@ -927,7 +964,6 @@ export function verifyCheckCommand(
     case 'build':
       return [
         [process.execPath, tsc, '--build', 'tsconfig.build.json'],
-        [process.execPath, vite, 'build', '--config', 'apps/uig/vite.config.ts'],
       ];
     default:
       throw new Error('未登记的检查项，拒绝执行任意命令。');
@@ -1264,6 +1300,10 @@ function renderDelivery(payload: JsonObject): string {
 export interface CodeWorktreeCapabilityOptions {
   readonly artifactDir: string;
   readonly repoRoot: string;
+  /** 允许按任务动态指定的仓库根目录白名单；默认自动包含 `repoRoot`。 */
+  readonly allowedRepoRoots?: readonly string[];
+  /** 允许主仓工作区存在未提交改动时仍按冻结的 `baseSha` 创建隔离工作树（默认 false；隔离工作树本身仍严格要求洁净）。 */
+  readonly allowDirtyRepoRoot?: boolean;
   // 隔离工作树与分支的落点；缺省时放在 artifactDir 同级的 .code-worktrees。
   readonly worktreeRoot?: string;
   readonly contexts?: PgSharedContext;
@@ -1280,6 +1320,10 @@ export interface CodeWorktreeCapabilityOptions {
 export interface CodeReviewCapabilityOptions {
   readonly artifactDir: string;
   readonly repoRoot: string;
+  /** 允许按任务动态指定的仓库根目录白名单；默认自动包含 `repoRoot`。 */
+  readonly allowedRepoRoots?: readonly string[];
+  /** 允许主仓工作区存在既有未提交改动时仍对不可变提交区间做只读评审（默认 false；评审前后仍严格校验状态未变化）。 */
+  readonly allowDirtyRepoRoot?: boolean;
   readonly contexts?: PgSharedContext;
   readonly gitBinary?: string;
   readonly harnessBinary?: string;
@@ -1640,9 +1684,32 @@ async function writeDeliveryContext(
   return { id: record.id, version: record.version };
 }
 
+function normalizeAllowedRepoRoots(defaultRoot: string, extra?: readonly string[]): readonly string[] {
+  const roots = [defaultRoot];
+  for (const candidate of extra ?? []) {
+    const resolved = requireDirectory(candidate, 'allowedRepoRoots');
+    if (!roots.includes(resolved)) roots.push(resolved);
+  }
+  return roots;
+}
+
+async function resolveAuthorizedRepoRoot(
+  requested: string | undefined,
+  defaultRoot: string,
+  allowedRoots: readonly string[],
+): Promise<string> {
+  if (requested === undefined) return defaultRoot;
+  for (const allowed of allowedRoots) {
+    if (await samePath(requested, allowed)) return allowed;
+  }
+  throw new Error(`目标仓库 ${truncate(requested, 200)} 不在允许的仓库白名单内，拒绝执行。`);
+}
+
 export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions): Map<string, Capability> {
   const dir = requireDirectory(options.artifactDir, 'artifactDir');
   const declaredRoot = requireDirectory(options.repoRoot, 'repoRoot');
+  const allowedRepoRoots = normalizeAllowedRepoRoots(declaredRoot, options.allowedRepoRoots);
+  const allowDirtyRepoRoot = options.allowDirtyRepoRoot === true;
   const worktreeRoot = options.worktreeRoot
     ? requireDirectory(options.worktreeRoot, 'worktreeRoot')
     : resolve(dir, '..', '.code-worktrees');
@@ -1655,9 +1722,10 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
     signal.throwIfAborted();
     const parsed = parseCodeWorktreeInput(claim.input);
     const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
-    const root = await assertGitRepoRoot(declaredRoot, git);
+    const authorizedRoot = await resolveAuthorizedRepoRoot(parsed.repoRoot, declaredRoot, allowedRepoRoots);
+    const root = await assertGitRepoRoot(authorizedRoot, git);
     const baseSha = await resolveCommit(root, parsed.baseRef, git);
-    if (!await isWorkTreeClean(root, git)) {
+    if (!allowDirtyRepoRoot && !await isWorkTreeClean(root, git)) {
       throw new Error('主仓工作区不干净，拒绝在不受控的基线上创建隔离工作树。');
     }
     const prepared: PrepareOutput = {
@@ -1688,7 +1756,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
     }
     const root = await assertGitRepoRoot(prepared.repoRoot, { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs });
     const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
-    if (!await isWorkTreeClean(root, git)) {
+    if (!allowDirtyRepoRoot && !await isWorkTreeClean(root, git)) {
       throw new Error('主仓工作区在执行前变得不干净，拒绝继续。');
     }
     if (await resolveCommit(root, prepared.baseRef, git) !== prepared.baseSha) {
@@ -1953,6 +2021,8 @@ async function readDiff(repoRoot: string, baseSha: string, targetSha: string, gi
 export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Map<string, Capability> {
   const dir = requireDirectory(options.artifactDir, 'artifactDir');
   const declaredRoot = requireDirectory(options.repoRoot, 'repoRoot');
+  const allowedRepoRoots = normalizeAllowedRepoRoots(declaredRoot, options.allowedRepoRoots);
+  const allowDirtyRepoRoot = options.allowDirtyRepoRoot === true;
   const gitTimeoutMs = requirePositiveMs(options.gitTimeoutMs, DEFAULT_GIT_TIMEOUT_MS, 'gitTimeoutMs');
   const reviewTimeoutMs = requirePositiveMs(options.reviewTimeoutMs, DEFAULT_COMMAND_TIMEOUT_MS, 'reviewTimeoutMs');
   const maxDiffChars = options.maxDiffChars ?? MAX_REVIEW_DIFF_CHARS;
@@ -1965,7 +2035,8 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
     signal.throwIfAborted();
     const parsed = parseCodeReviewInput(claim.input);
     const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
-    const root = await assertGitRepoRoot(declaredRoot, git);
+    const authorizedRoot = await resolveAuthorizedRepoRoot(parsed.repoRoot, declaredRoot, allowedRepoRoots);
+    const root = await assertGitRepoRoot(authorizedRoot, git);
     // 两个端点都必须是当前仓库可达的真实提交；目标必须是基线的后继。
     for (const sha of [parsed.baseSha, parsed.targetCommitSha]) {
       if (await resolveCommit(root, sha, git).then(value => value, () => null) !== sha) {
@@ -1977,7 +2048,7 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
     if (!ancestor) {
       throw new Error('baseSha 不是 targetCommitSha 的祖先，评审区间无效。');
     }
-    if (!await isWorkTreeClean(root, git)) {
+    if (!allowDirtyRepoRoot && !await isWorkTreeClean(root, git)) {
       throw new Error('主仓工作区不干净，拒绝在脏状态下进行只读评审。');
     }
     const changedFiles = await changedFilesBetween(root, parsed.baseSha, parsed.targetCommitSha, git);
@@ -2014,7 +2085,8 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
       throw new Error('评审步骤与 prepare 冻结的区间不一致。');
     }
     const git = { gitBinary: options.gitBinary, timeoutMs: gitTimeoutMs, signal } as const;
-    if (!await isWorkTreeClean(prepared.repoRoot, git)) {
+    const statusBefore = await workTreeStatus(prepared.repoRoot, git);
+    if (!allowDirtyRepoRoot && statusBefore !== '') {
       throw new Error('主仓工作区在评审前变得不干净，拒绝只读评审。');
     }
     const diff = await readDiff(prepared.repoRoot, prepared.baseSha, prepared.targetCommitSha, git, maxDiffChars);
@@ -2039,6 +2111,7 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
       diff,
       changedFiles,
       checklist: prepared.checklist,
+      ...(parsed.harness ? { harness: parsed.harness } : {}),
       timeoutMs: reviewTimeoutMs,
       signal,
     });
@@ -2047,8 +2120,9 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
       baseSha: prepared.baseSha,
       targetCommitSha: prepared.targetCommitSha,
     });
-    // 评审期间主仓不得产生任何脏改动；否则评审证据已经失效。
-    if (!await isWorkTreeClean(prepared.repoRoot, git)) {
+    // 评审期间主仓不得产生任何新增脏改动；否则评审证据已经失效。
+    const statusAfter = await workTreeStatus(prepared.repoRoot, git);
+    if (allowDirtyRepoRoot ? statusAfter !== statusBefore : statusAfter !== '') {
       throw new Error('评审期间主仓产生了脏改动，评审证据失效，拒绝交付。');
     }
     if (outOfScope.length > 0) {

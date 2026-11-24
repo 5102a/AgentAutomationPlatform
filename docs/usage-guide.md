@@ -236,9 +236,48 @@ $AAP health --json
 | 能力 | 需要配置的环境变量 | 说明 |
 | --- | --- | --- |
 | 受控 LLM 摘要 (`local.llm-brief.v1`) | `AAP_LLM_BRIEF_ENABLED=1`（可选 `AAP_LLM_BRIEF_MODEL`） | 经本机回环 LLM Proxy 调用模型生成摘要并校验 |
-| 受控隔离编码与评审 (`agent.code-worktree.v1` / `agent.code-review.v1`) | `AAP_CODE_WORKFLOW_ENABLED=1`、`AAP_CODE_REPO_ROOT=<仓库路径>` | 在隔离 git worktree 中修改、验证、提交本地 commit 与交叉评审（不自动 push） |
+| 受控隔离编码与评审 (`agent.code-worktree.v1` / `agent.code-review.v1`) | `AAP_CODE_WORKFLOW_ENABLED=1`、`AAP_CODE_REPO_ROOT=<默认仓库>`、`AAP_CODE_ALLOWED_REPOS=<仓库1,仓库2>`、`AAP_CODE_EXECUTOR=claude\|codex`（可选 `AAP_CODE_CLAUDE_BIN` / `AAP_CODE_CODEX_BIN` / `AAP_CODE_MODEL` / `AAP_CODE_ALLOW_DIRTY_BASE=1`） | 支持本机直连 `claude` / `codex`（无需 T3）或 T3 模式；支持派单时通过可选 `repoRoot` 与 `harness` 指定目标仓库和执行器；开启 `AAP_CODE_ALLOW_DIRTY_BASE=1` 时主仓有未提交改动也能按冻结基线建隔离工作树或跑只读评审（评审前后仍严格校验主仓状态未变化）；不自动 push |
 | ACP 短片 (`acp.clip.v1`) | `AAP_ACP_RUN_ROOT=<母片目录>`、`AAP_FFMPEG`、`AAP_FFPROBE` | 只读读取母片、渲染并做技术验收 |
 | Herdr 后端 | `AAP_EXECUTION_BACKEND=herdr`、`AAP_HERDR_ENDPOINT=<路径>` | 替换默认 `local` 执行器 |
+
+### 5.1 受控隔离编码与只读评审派单示例
+
+启用 `AAP_CODE_WORKFLOW_ENABLED=1` 后，任何外部 Agent 均可直接通过 `aap` 派发只读评审或隔离编码任务：
+
+```bash
+# 1. 只读交叉评审（不修改任何文件）
+aap task submit \
+  --workflow agent.code-review.v1 \
+  --title "只读评审最新提交" \
+  --idempotency-key "$(uuidgen | tr '[:upper:]' '[:lower:]')" \
+  --input '{
+    "projectId": "my-project",
+    "repoRoot": "/path/to/allowed-repo",
+    "baseSha": "<40位基线SHA>",
+    "targetCommitSha": "<40位目标SHA>",
+    "allowedPaths": ["src/"],
+    "harness": "claude-code",
+    "checklist": ["只检查正确性与边界条件"]
+  }' \
+  --wait --timeout-ms 300000 --json
+
+# 2. 受控隔离编码（自动开隔离 worktree，限制允许改动路径，不自动 push）
+aap task submit \
+  --workflow agent.code-worktree.v1 \
+  --title "补齐多语言文案" \
+  --idempotency-key "$(uuidgen | tr '[:upper:]' '[:lower:]')" \
+  --input '{
+    "projectId": "my-project",
+    "repoRoot": "/path/to/allowed-repo",
+    "worktreeLabel": "i18n-copy",
+    "baseRef": "HEAD",
+    "allowedPaths": ["apps/web/src/locales/"],
+    "verifyChecks": [],
+    "harness": "claude-code",
+    "prompt": "补齐缺失的英文与中文文案键，并提交到当前隔离分支。"
+  }' \
+  --wait --timeout-ms 600000 --json
+```
 
 ---
 

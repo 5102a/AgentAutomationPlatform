@@ -18,8 +18,9 @@ import { PgTasks, type Workflow } from '../src/postgres/tasks.ts';
 import { PgTraceTree, MAX_TRACE_DEPTH, MAX_TRACE_NODES } from '../src/postgres/trace-tree.ts';
 import { createApi } from '../src/server/http.ts';
 import {
-  buildControlledCodePrompt, buildProductionCodeEnv, buildProductionReviewArgv, buildReviewCodeEnv,
-  resolveHarnessBinary, resolveWindowsLauncher,
+  buildControlledCodePrompt, buildLocalCliCodeArgv, buildLocalCliEnv, buildLocalCliReviewArgv,
+  buildProductionCodeEnv, buildProductionReviewArgv, buildReviewCodeEnv,
+  parseAllowedRepoRoots, resolveHarnessBinary, resolveWindowsLauncher,
 } from '../src/server/main.ts';
 import { HEADLESS_REVIEW_FLAGS } from '../src/orchestration/code-workflow.ts';
 
@@ -361,6 +362,48 @@ test('v20 自迭代 buildControlledCodePrompt 显式注入白名单、单轮直�
   assert.match(prompt, /严禁派生后台 subagent/);
   assert.match(prompt, /git commit/);
   assert.match(prompt, /优化 CLI 参数解析/);
+});
+
+test('本机直连 local-cli 环境清洗、argv 构造与多仓库白名单解析', () => {
+  const env = buildLocalCliEnv({
+    PATH: '/usr/bin',
+    HOME: '/Users/dev',
+    AAP_DATABASE_URL: 'postgresql://secret@127.0.0.1:5432/aap',
+    PGPASSWORD: 'secret-pg-password',
+    T3CODE_HOME: '/tmp/t3',
+    OPENAI_API_KEY: 'sk-openai-test',
+    CODEX_HOME: '/Users/dev/.codex',
+    HTTPS_PROXY: 'http://127.0.0.1:7890',
+  });
+  assert.equal(env.AAP_DATABASE_URL, undefined);
+  assert.equal(env.PGPASSWORD, undefined);
+  assert.equal(env.T3CODE_HOME, undefined);
+  assert.equal(env.OPENAI_API_KEY, 'sk-openai-test');
+  assert.equal(env.CODEX_HOME, '/Users/dev/.codex');
+  assert.equal(env.HTTPS_PROXY, 'http://127.0.0.1:7890');
+  assert.equal(env.GIT_TERMINAL_PROMPT, '0');
+
+  const claudeCode = buildLocalCliCodeArgv('claude-code', 'do work', { effort: 'medium' });
+  assert.ok(claudeCode.includes('--print'));
+  assert.ok(claudeCode.includes('bypassPermissions'));
+  assert.equal(claudeCode.includes('--model'), false, '未指定 model 时沿用本机默认模型');
+
+  const codexCode = buildLocalCliCodeArgv('codex', 'do work', { model: 'o3' });
+  assert.deepEqual(codexCode.slice(0, 4), ['exec', '--sandbox', 'workspace-write', '--ephemeral']);
+  assert.ok(codexCode.includes('o3'));
+
+  const codexReview = buildLocalCliReviewArgv('codex', '/tmp/p.txt', '/tmp/d.patch', { outputPath: '/tmp/out.txt' });
+  assert.ok(codexReview.includes('read-only'));
+  assert.ok(codexReview.includes('--skip-git-repo-check'));
+  assert.ok(codexReview.includes('/tmp/out.txt'));
+
+  const claudeReview = buildLocalCliReviewArgv('claude-code', '/tmp/p.txt', '/tmp/d.patch');
+  assert.ok(claudeReview.includes('plan'));
+  assert.equal(claudeReview.includes('--setting-sources'), false);
+
+  const roots = parseAllowedRepoRoots('/tmp/repo-b, /tmp/repo-a', '/tmp/repo-a');
+  assert.equal(roots.length, 2);
+  assert.throws(() => parseAllowedRepoRoots('relative/path', '/tmp/repo-a'), /绝对路径/);
 });
 
 test('v12 收口 harness 可执行文件兼容 AAP_CODE_HARNESS_BIN 与 AAP_CODE_CLAUDE_BIN 两个变量名', async () => {

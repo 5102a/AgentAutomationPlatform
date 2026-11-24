@@ -1,6 +1,6 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { hostname, tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
@@ -126,13 +126,247 @@ export function buildReviewCodeEnv(base: NodeJS.ProcessEnv = process.env): Recor
   return env;
 }
 
+/**
+ * 本机直连 CLI（`claude` / `codex`）的子进程环境：
+ * - 在 `buildReviewCodeEnv` 基础上放行本机已登录 CLI 所需的账号/代理/配置变量
+ *   （`OPENAI_*`、`CODEX_*`、`CLAUDE_*`、`XDG_*`、`HTTP(S)_PROXY`、`NO_PROXY`、`NODE_EXTRA_CA_CERTS`）；
+ * - 始终严格剥离 `AAP_*`、`PG*`、`DATABASE_URL`、`T3CODE_*`、`GIT_*`（只设 `GIT_TERMINAL_PROMPT=0`），
+ *   防止数据库口令或平台密钥泄漏给执行代理。
+ */
+const LOCAL_CLI_EXTRA_ENV = /^(?:OPENAI_|CODEX_|CLAUDE_|XDG_|HTTP_PROXY$|HTTPS_PROXY$|NO_PROXY$|ALL_PROXY$|http_proxy$|https_proxy$|no_proxy$|all_proxy$|NODE_EXTRA_CA_CERTS$|SSL_CERT_FILE$|SSL_CERT_DIR$)/;
+
+export function buildLocalCliEnv(base: NodeJS.ProcessEnv = process.env): Record<string, string> {
+  const env = buildReviewCodeEnv(base);
+  for (const [key, value] of Object.entries(base)) {
+    if (typeof value !== 'string' || value === '') continue;
+    if (HARNESS_FORBIDDEN_ENV.test(key)) continue;
+    if (LOCAL_CLI_EXTRA_ENV.test(key)) env[key] = value;
+  }
+  env.GIT_TERMINAL_PROMPT = '0';
+  return env;
+}
+
+export function resolveCodexBinary(env: NodeJS.ProcessEnv): string {
+  const declared = env.AAP_CODE_CODEX_BIN;
+  if (declared !== undefined && declared.trim() !== '') {
+    if (!isAbsolute(declared.trim())) throw new Error('AAP_CODE_CODEX_BIN 必须是绝对路径。');
+    return declared.trim();
+  }
+  const win = process.platform === 'win32';
+  const dirs = (env.PATH ?? env.Path ?? '')
+    .split(win ? ';' : ':')
+    .map(dir => dir.trim())
+    .filter(dir => dir !== '');
+  const names = win ? ['codex.exe'] : ['codex'];
+  for (const dir of dirs) {
+    for (const name of names) {
+      const candidate = resolve(dir, name);
+      if (existsSync(candidate)) return candidate;
+    }
+  }
+  throw new Error('未找到 codex 可执行文件：请设置 AAP_CODE_CODEX_BIN 指向绝对路径。');
+}
+
+export function parseAllowedRepoRoots(
+  raw: string | undefined,
+  defaultRoot: string,
+): string[] {
+  const roots = [resolve(defaultRoot)];
+  if (!raw || raw.trim() === '') return roots;
+  for (const item of raw.split(',').map(part => part.trim()).filter(Boolean)) {
+    if (!isAbsolute(item)) {
+      throw new Error(`AAP_CODE_ALLOWED_REPOS 中的路径必须是绝对路径：${item}`);
+    }
+    const normalized = resolve(item);
+    if (!roots.includes(normalized)) roots.push(normalized);
+  }
+  return roots;
+}
+
+export type LocalCliExecutorKind = 'claude-code' | 'codex';
+
+function normalizeLocalCliExecutor(raw: string | undefined, fallback: LocalCliExecutorKind = 'claude-code'): LocalCliExecutorKind {
+  const text = (raw ?? '').trim().toLowerCase();
+  if (text === '') return fallback;
+  if (text === 'claude' || text === 'claude-code') return 'claude-code';
+  if (text === 'codex') return 'codex';
+  throw new Error(`不支持的本地编码执行器：${raw}（支持 claude / claude-code / codex）。`);
+}
+
+export function buildLocalCliCodeArgv(
+  kind: LocalCliExecutorKind,
+  prompt: string,
+  options: { readonly model?: string; readonly effort?: string } = {},
+): string[] {
+  const model = options.model?.trim() || undefined;
+  const effort = options.effort?.trim() || undefined;
+  if (kind === 'codex') {
+    return [
+      'exec',
+      '--sandbox', 'workspace-write',
+      '--ephemeral',
+      '--color', 'never',
+      ...(model ? ['--model', model] : []),
+      prompt,
+    ];
+  }
+  return [
+    '--print',
+    '--no-session-persistence',
+    '--permission-prompts', 'none',
+    '--permission-mode', 'bypassPermissions',
+    ...(model ? ['--model', model] : []),
+    ...(effort ? ['--effort', effort] : []),
+    prompt,
+  ];
+}
+
+export function buildLocalCliReviewArgv(
+  kind: LocalCliExecutorKind,
+  promptPath: string,
+  diffPath: string,
+  options: { readonly model?: string; readonly outputPath?: string } = {},
+): string[] {
+  const model = options.model?.trim() || undefined;
+  const instruction = `请读取 ${promptPath} 作为评审指令，并按其要求只读取 ${diffPath}，不要修改任何文件，直接输出单个 JSON 对象。`;
+  if (kind === 'codex') {
+    if (!options.outputPath) throw new Error('codex 只读评审需要 outputPath 接收最终结论。');
+    return [
+      'exec',
+      '--sandbox', 'read-only',
+      '--skip-git-repo-check',
+      '--ephemeral',
+      '--color', 'never',
+      '-o', options.outputPath,
+      ...(model ? ['--model', model] : []),
+      instruction,
+    ];
+  }
+  return [
+    '--no-session-persistence',
+    '--permission-prompts', 'none',
+    '--permission-mode', 'plan',
+    ...(model ? ['--model', model] : []),
+    '--print',
+    instruction,
+  ];
+}
+
+function spawnHiddenPosix(
+  program: string,
+  args: readonly string[],
+  options: {
+    readonly cwd: string;
+    readonly env: Readonly<Record<string, string>>;
+    readonly timeout: number;
+    readonly maxBuffer: number;
+    readonly signal?: AbortSignal;
+  },
+): Promise<string> {
+  return new Promise<string>((resolvePromise, rejectPromise) => {
+    const child = spawn(program, [...args], {
+      cwd: options.cwd,
+      env: options.env,
+      windowsHide: true,
+      // 关闭子进程 stdin（/dev/null），防止 claude / codex 等 CLI 因检测到管道打开而阻塞等待标准输入。
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    let settled = false;
+    let timedOut = false;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      options.signal?.removeEventListener('abort', onAbort);
+    };
+    const finish = (err: Error | null, stdout?: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) rejectPromise(err);
+      else resolvePromise(stdout ?? '');
+    };
+    const killChild = () => {
+      try { child.kill('SIGTERM'); } catch { /* ignore */ }
+      setTimeout(() => {
+        try { child.kill('SIGKILL'); } catch { /* ignore */ }
+      }, 2000).unref();
+    };
+    const onAbort = () => {
+      killChild();
+      finish(
+        options.signal?.reason instanceof Error
+          ? options.signal.reason
+          : new Error(String(options.signal?.reason ?? '外部命令已取消。')),
+      );
+    };
+    if (options.signal?.aborted) {
+      onAbort();
+      return;
+    }
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChild();
+    }, options.timeout);
+
+    child.stdout?.on('data', (chunk: Buffer) => {
+      stdoutBytes += chunk.length;
+      if (stdoutBytes > options.maxBuffer) {
+        killChild();
+        finish(new Error(`外部命令输出超过 ${options.maxBuffer} 字节上限。`));
+        return;
+      }
+      stdoutChunks.push(chunk);
+    });
+    child.stderr?.on('data', (chunk: Buffer) => {
+      stderrBytes += chunk.length;
+      if (stderrBytes > options.maxBuffer) {
+        killChild();
+        finish(new Error(`外部命令错误输出超过 ${options.maxBuffer} 字节上限。`));
+        return;
+      }
+      stderrChunks.push(chunk);
+    });
+    child.on('error', error => {
+      finish(error);
+    });
+    child.on('close', (code, signal) => {
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8');
+      const stderr = Buffer.concat(stderrChunks).toString('utf8');
+      if (timedOut) {
+        const err = new Error(`外部命令执行超时（${options.timeout}ms）`) as Error & { stderr?: string; stdout?: string };
+        err.stderr = stderr;
+        err.stdout = stdout;
+        finish(err);
+        return;
+      }
+      if (code === 0) {
+        finish(null, stdout);
+        return;
+      }
+      const err = new Error(
+        `外部命令退出异常（code=${code ?? 'null'}, signal=${signal ?? 'null'}）`,
+      ) as Error & { stderr?: string; stdout?: string };
+      err.stderr = stderr;
+      err.stdout = stdout;
+      finish(err);
+    });
+  });
+}
+
 // Windows 上所有外部命令都必须走本机启动器：它用 CREATE_NO_WINDOW 持有真实子进程，
-// 保证后台不弹控制台，超时也由 Python 侧先于 Node 触发。POSIX 直接 execFile。
+// 保证后台不弹控制台，超时也由 Python 侧先于 Node 触发。POSIX 用 spawn + stdio: ignore
+// 关闭 stdin，避免 headless claude/codex 阻塞等待标准输入。
 // 两条分支都接 AbortSignal：租约失效或进程收到 SIGINT 时，子进程必须立刻结束，
 // 而不是拖到整个超时窗口耗尽。
 //
-// 子进程环境一律由调用方显式给出（`buildProductionCodeEnv` 的产物），绝不隐式继承
-// `process.env`：编码与评审是能读文件、能跑命令的 agent，数据库口令与平台密钥
+// 子进程环境一律由调用方显式给出（`buildProductionCodeEnv` / `buildLocalCliEnv` 的产物），
+// 绝不隐式继承 `process.env`：编码与评审是能读文件、能跑命令的 agent，数据库口令与平台密钥
 // 不能出现在它的环境里。
 function argvRunner(
   pythonw: string | undefined,
@@ -160,17 +394,23 @@ function argvRunner(
         ], { ...post, timeout: timeout + 15_000, ...(options.signal ? { signal: options.signal } : {}) });
         return stdout.trim();
       }
-      const { stdout } = await exec(program, [...args], {
-        ...post, timeout, ...(options.signal ? { signal: options.signal } : {}),
+      const stdout = await spawnHiddenPosix(program, args, {
+        cwd: options.cwd,
+        env,
+        timeout,
+        maxBuffer: 16 * 1024 * 1024,
+        ...(options.signal ? { signal: options.signal } : {}),
       });
       return stdout.trim();
     } catch (error) {
       // 取消时抛出取消原因本身，让上层看到「已取消」而不是一条伪造的命令失败。
       if (options.signal?.aborted) throw options.signal.reason ?? error;
-      const err = error as { stderr?: unknown; message?: string };
+      const err = error as { stderr?: unknown; stdout?: unknown; message?: string };
       const stderrText = typeof err.stderr === 'string' ? err.stderr.trim() : '';
-      if (stderrText !== '') {
-        const tail = stderrText.length > 600 ? stderrText.slice(-600) : stderrText;
+      const stdoutText = typeof err.stdout === 'string' ? err.stdout.trim() : '';
+      const detail = stderrText !== '' ? stderrText : stdoutText;
+      if (detail !== '') {
+        const tail = detail.length > 600 ? detail.slice(-600) : detail;
         throw new Error(`外部命令执行失败（${program.split(/[\\/]/).pop() ?? program}）：${tail}`);
       }
       throw error;
@@ -326,15 +566,124 @@ async function isHttpEndpointReachable(baseUrl: string | undefined, signal?: Abo
   }
 }
 
+export function createLocalCliCodeExecutors(env: NodeJS.ProcessEnv): {
+  codeExecutor: CodeWorkflowExecutor;
+  reviewExecutor: CodeReviewExecutor;
+} {
+  const defaultKind = normalizeLocalCliExecutor(env.AAP_CODE_EXECUTOR, 'claude-code');
+  const configuredModel = (env.AAP_CODE_MODEL ?? '').trim() || undefined;
+  const cliEnv = buildLocalCliEnv(env);
+  const launcher = process.platform === 'win32' ? resolveWindowsLauncher(import.meta.url, env) : undefined;
+  const run = argvRunner(env.AAP_RSI_PYTHONW, cliEnv, launcher);
+
+  const claudeBin = (() => {
+    try { return resolveHarnessBinary(env); } catch { return null; }
+  })();
+  const codexBin = (() => {
+    try { return resolveCodexBinary(env); } catch { return null; }
+  })();
+  const resolveBinaryFor = (kind: LocalCliExecutorKind): string => {
+    const bin = kind === 'codex' ? codexBin : claudeBin;
+    if (!bin) {
+      throw new Error(
+        kind === 'codex'
+          ? '未找到 codex 可执行文件：请设置 AAP_CODE_CODEX_BIN 指向绝对路径。'
+          : '未找到 claude 可执行文件：请设置 AAP_CODE_HARNESS_BIN 或 AAP_CODE_CLAUDE_BIN 指向绝对路径。',
+      );
+    }
+    return bin;
+  };
+  // 启动期立即校验默认执行器可用，避免接单后才发现二进制缺失。
+  resolveBinaryFor(defaultKind);
+
+  return {
+    codeExecutor: async request => {
+      request.signal.throwIfAborted();
+      const kind: LocalCliExecutorKind = request.harness === 'codex'
+        ? 'codex'
+        : request.harness === 'claude-code'
+          ? (env.AAP_CODE_EXECUTOR ? defaultKind : 'claude-code')
+          : defaultKind;
+      const binary = resolveBinaryFor(kind);
+      const argv = buildLocalCliCodeArgv(kind, buildControlledCodePrompt(request), {
+        ...(configuredModel ? { model: configuredModel } : {}),
+        ...(request.effort ? { effort: request.effort } : {}),
+      });
+      await run([binary, ...argv], {
+        cwd: request.worktreePath,
+        timeout: request.timeoutMs,
+        signal: request.signal,
+      });
+    },
+    reviewExecutor: async request => {
+      request.signal.throwIfAborted();
+      const kind: LocalCliExecutorKind = request.harness === 'codex'
+        ? 'codex'
+        : request.harness === 'claude-code'
+          ? 'claude-code'
+          : defaultKind;
+      const binary = resolveBinaryFor(kind);
+      const staging = await mkdtemp(join(tmpdir(), 'aap-code-review-'));
+      const diffPath = join(staging, 'diff.patch');
+      const promptPath = join(staging, 'review-prompt.txt');
+      const outputPath = join(staging, 'review-outcome.txt');
+      try {
+        await writeFile(diffPath, request.diff, 'utf8');
+        const prompt = [
+          REVIEW_INSTRUCTION,
+          '单轮直出纪律：严禁派生子代理或工作流，只读取下方 diff 文件后立即输出单个 JSON 对象。',
+          '',
+          `baseSha: ${request.baseSha}`,
+          `targetCommitSha: ${request.targetCommitSha}`,
+          `改动文件：${request.changedFiles.length ? request.changedFiles.join(', ') : '（无）'}`,
+          ...(request.checklist.length
+            ? ['评审关注点：', ...request.checklist.map(item => `- ${item}`)]
+            : []),
+          '',
+          `完整 git diff 位于 ${diffPath}，请只读取该文件，不要修改任何文件。`,
+        ].join('\n');
+        await writeFile(promptPath, prompt, 'utf8');
+
+        const argv = buildLocalCliReviewArgv(kind, promptPath, diffPath, {
+          ...(configuredModel ? { model: configuredModel } : {}),
+          ...(kind === 'codex' ? { outputPath } : {}),
+        });
+        const stdout = await run([binary, ...argv], {
+          cwd: staging,
+          timeout: request.timeoutMs,
+          signal: request.signal,
+        });
+        const rawOutput = kind === 'codex'
+          ? (await readFile(outputPath, 'utf8').catch(() => stdout)).trim() || stdout
+          : stdout;
+        return assertCodeReviewOutcome(jsonObjectOf(rawOutput), {
+          baseSha: request.baseSha,
+          targetCommitSha: request.targetCommitSha,
+        });
+      } finally {
+        await rm(staging, { recursive: true, force: true }).catch(() => undefined);
+      }
+    },
+  };
+}
+
 export function createCodeExecutors(env: NodeJS.ProcessEnv): {
   codeExecutor: CodeWorkflowExecutor;
   reviewExecutor: CodeReviewExecutor;
 } {
+  const mode = (env.AAP_CODE_EXECUTOR_MODE ?? 'auto').trim().toLowerCase();
+  if (mode !== 'auto' && mode !== 't3' && mode !== 'local-cli') {
+    throw new Error(`AAP_CODE_EXECUTOR_MODE 只支持 auto / local-cli / t3，收到：${env.AAP_CODE_EXECUTOR_MODE}`);
+  }
   const executable = env.AAP_RSI_T3_EXE ?? '';
   const cli = env.AAP_RSI_T3_CLI ?? '';
   const provider = env.AAP_RSI_T3_PROVIDER ?? '';
-  if (!isAbsolute(executable) || !isAbsolute(cli) || provider === '') {
-    throw new Error('受控编码需要 AAP_RSI_T3_EXE、AAP_RSI_T3_CLI 绝对路径与 AAP_RSI_T3_PROVIDER。');
+  const hasT3 = isAbsolute(executable) && isAbsolute(cli) && provider !== '';
+  if (mode === 'local-cli' || (mode === 'auto' && !hasT3)) {
+    return createLocalCliCodeExecutors(env);
+  }
+  if (!hasT3) {
+    throw new Error('受控编码 T3 模式需要 AAP_RSI_T3_EXE、AAP_RSI_T3_CLI 绝对路径与 AAP_RSI_T3_PROVIDER。');
   }
   // 子进程环境在这里一次性构造：编码（T3 适配器）与评审（headless claude）各自一份，
   // 都来自同一套清洗规则，任何一条路径都不会拿到 `process.env` 的全量拷贝。
@@ -1054,7 +1403,9 @@ async function main(): Promise<void> {
         const repoRoot = process.env.AAP_CODE_REPO_ROOT
           ? resolve(process.env.AAP_CODE_REPO_ROOT)
           : resolve('.');
-        // 生产执行器只在开启时构造：缺少 T3 配置要在启动期就报错，而不是等到第一个
+        const allowedRepoRoots = parseAllowedRepoRoots(process.env.AAP_CODE_ALLOWED_REPOS, repoRoot);
+        const allowDirtyRepoRoot = process.env.AAP_CODE_ALLOW_DIRTY_BASE === '1';
+        // 生产执行器只在开启时构造：缺少执行二进制要在启动期就报错，而不是等到第一个
         // 编码任务被领取后才发现无法执行。
         const codeExecutors = codeWorkflowEnabled ? createCodeExecutors(process.env) : null;
         const capabilities = new Map([
@@ -1069,12 +1420,12 @@ async function main(): Promise<void> {
           // 编码执行与验证门禁是两个量级的时长：会话给 30 分钟，登记检查项给 10 分钟
           // （`check` / `build` 在真实仓库上就跑这么久），都可用环境变量覆盖。
           ...(codeExecutors ? codeWorktreeCapabilities({
-            artifactDir, repoRoot, contexts,
+            artifactDir, repoRoot, allowedRepoRoots, allowDirtyRepoRoot, contexts,
             codeExecutor: codeExecutors.codeExecutor,
             executeTimeoutMs: positiveMs(process.env.AAP_CODE_EXECUTE_TIMEOUT_MS, 30 * 60_000),
           }) : []),
           ...(codeExecutors ? codeReviewCapabilities({
-            artifactDir, repoRoot, contexts,
+            artifactDir, repoRoot, allowedRepoRoots, allowDirtyRepoRoot, contexts,
             reviewExecutor: codeExecutors.reviewExecutor,
             reviewTimeoutMs: positiveMs(process.env.AAP_CODE_REVIEW_TIMEOUT_MS, 30 * 60_000),
           }) : []),
