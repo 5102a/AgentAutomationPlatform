@@ -110,7 +110,11 @@ export function GroupNode({ data, selected }: NodeProps) {
           <ChevronRight aria-hidden="true" size={11} />
           大组
         </span>
-        {group.delegationKey ? <code className="topo-code">{group.delegationKey}</code> : null}
+        {group.delegationKey ? (
+          <code className="topo-code topo-code-ellipsis" title={group.delegationKey}>
+            {group.delegationKey}
+          </code>
+        ) : null}
       </header>
       <h3 className="topo-task-title" title={group.title}>
         {group.title}
@@ -136,7 +140,11 @@ export function MemberNode({ data, selected }: NodeProps) {
         <span className="topo-task-role" data-role="member">
           小组
         </span>
-        {member.delegationKey ? <code className="topo-code">{member.delegationKey}</code> : null}
+        {member.delegationKey ? (
+          <code className="topo-code topo-code-ellipsis" title={member.delegationKey}>
+            {member.delegationKey}
+          </code>
+        ) : null}
       </header>
       <h3 className="topo-task-title" title={member.title}>
         {member.title}

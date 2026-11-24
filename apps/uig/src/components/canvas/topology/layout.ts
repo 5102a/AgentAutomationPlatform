@@ -28,7 +28,7 @@ const PLATFORM_ORDER = ['hub', 'queue', 'workers', 'preview', 'gate'] as const;
 
 function layoutPlatformWithAgents(graph: FlowGraph): TopologyNode[] {
   const pos = new Map<string, { x: number; y: number }>();
-  const platformGapX = 56;
+  const platformGapX = 76;
   const totalPlatformW = PLATFORM_ORDER.length * PLATFORM_NODE_WIDTH + (PLATFORM_ORDER.length - 1) * platformGapX;
 
   // 1. 上排：5 座平台设施水平一线排开
@@ -84,7 +84,7 @@ function layoutPlatformWithAgents(graph: FlowGraph): TopologyNode[] {
         const baseX = colIdx * (slotW + 44);
         const children = childMap.get(root.id) ?? [];
         const grandChildrenCount = children.reduce((sum, cid) => sum + (childMap.get(cid)?.length ?? 0), 0);
-        const branchHeight = Math.max(1, children.length, grandChildrenCount) * rowH + Math.max(0, Math.max(children.length, grandChildrenCount) - 1) * 16;
+        const branchHeight = Math.max(1, children.length, grandChildrenCount) * rowH + Math.max(0, Math.max(children.length, grandChildrenCount) - 1) * 38;
         rowMaxH = Math.max(rowMaxH, branchHeight);
 
         // Leader 垂直居中于其子 Agent 组
@@ -94,22 +94,22 @@ function layoutPlatformWithAgents(graph: FlowGraph): TopologyNode[] {
         });
 
         children.forEach((cid, cIdx) => {
-          const cy = cursorY + cIdx * (rowH + 16);
+          const cy = cursorY + cIdx * (rowH + 38);
           pos.set(cid, {
-            x: Math.round(baseX + 12 + colW + 76),
+            x: Math.round(baseX + 12 + colW + 116),
             y: Math.round(cy),
           });
           const gChildren = childMap.get(cid) ?? [];
           gChildren.forEach((gid, gIdx) => {
             pos.set(gid, {
-              x: Math.round(baseX + 12 + (colW + 76) * 2),
-              y: Math.round(cy + gIdx * (rowH + 14)),
+              x: Math.round(baseX + 12 + (colW + 116) * 2),
+              y: Math.round(cy + gIdx * (rowH + 22)),
             });
           });
         });
       });
 
-      cursorY += rowMaxH + 30;
+      cursorY += rowMaxH + 46;
     }
   }
 
@@ -146,7 +146,7 @@ export function layoutGraph(graph: FlowGraph, options: LayoutOptions = {}): Topo
     return layoutPlatformWithAgents(graph);
   }
 
-  const { rankdir = 'LR', nodesep = 36, ranksep = 72 } = options;
+  const { rankdir = 'LR', nodesep = 44, ranksep = 152 } = options;
   const g = new dagre.graphlib.Graph({ multigraph: true });
 
   g.setGraph({ rankdir, nodesep, ranksep, marginx: 16, marginy: 16 });

@@ -52,13 +52,13 @@ export type AgentFilter = 'all' | 'active' | 'team';
  * 尺寸与渲染必须同源，否则算出来的坐标与实际卡片对不上，连线端点会漂。
  */
 export const PLATFORM_NODE_WIDTH = 268;
-export const PLATFORM_NODE_HEIGHT = 196;
-export const AGENT_NODE_SIZE = { width: 232, height: 112 } as const;
+export const PLATFORM_NODE_HEIGHT = 204;
+export const AGENT_NODE_SIZE = { width: 242, height: 126 } as const;
 export const TASK_NODE_SIZES: Record<'leader' | 'group' | 'member' | 'more', { width: number; height: number }> = {
-  leader: { width: 300, height: 176 },
-  group: { width: 244, height: 148 },
-  member: { width: 216, height: 128 },
-  more: { width: 200, height: 96 },
+  leader: { width: 308, height: 186 },
+  group: { width: 256, height: 162 },
+  member: { width: 228, height: 142 },
+  more: { width: 212, height: 104 },
 };
 
 /** 取一个节点在布局与渲染时共同使用的尺寸（始终返回新对象，避免 dagre 就地写入互相覆盖）。 */

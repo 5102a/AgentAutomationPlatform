@@ -25,6 +25,7 @@
 | --- | --- | --- |
 | 新增工作流 | [add-workflow](.agents/skills/add-workflow/SKILL.md) | 注册工作流、输入 Schema、步骤能力与产物验收 |
 | 新增 RSI 选题 | [add-rsi-topic](.agents/skills/add-rsi-topic/SKILL.md) | 真实 Trace 取证、允许路径、可信评测配方与晋级 |
+| 界面意图与视觉验收 | [ui-visual-acceptance](.agents/skills/ui-visual-acceptance/SKILL.md) | 意图挖掘、方案期原型看图确认、几何空间自动审计与实拍终验 |
 | 发版与回滚 | [release-and-rollback](.agents/skills/release-and-rollback/SKILL.md) | 打包、校验、停机、激活、回滚与版本核对 |
 | 数据库迁移 | [db-migration](.agents/skills/db-migration/SKILL.md) | 只追加迁移、版本登记、摘要冲突与数据兼容 |
 

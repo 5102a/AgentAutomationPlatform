@@ -620,19 +620,13 @@ function App() {
             <TopBar
               connected={connected}
               pending={inbox?.totalPending ?? 0}
+              telemetry={<PlatformTelemetry variant="compact" />}
               onOpenPalette={() => setPaletteOpen(true)}
               onQuickDispatch={quickDispatch}
             />
-            {/* 顶栏下方的遥测条：Phase 0 的两处真实只读投影（连接池水位 + 双通道发行）。
-                `TopBar` 本身是既有壳层组件，这里不改它的结构，只在它下面挂一条独立
-                的玻璃条——e2e 的「本机已连接」就绪信号因此完全不受影响。 */}
-            <div className="top-telemetry-bar">
-              <PlatformTelemetry variant="compact" />
-            </div>
             <div className="flex-1">
-              {/* 工厂视图是全屏沉浸大盘：不渲染常规 `.view-heading`，让画布占满视口。
-                  其余视图一字不变。 */}
-              {route.view !== 'overview' && route.view !== 'factory' && (
+              {/* 工厂与拓扑均为沉浸式大画布：不渲染占高的二级大标题，把全部视口让给画布。 */}
+              {route.view !== 'overview' && route.view !== 'factory' && route.view !== 'topology' && (
                 <div className="viewport pb-0">
                   <div className="view-heading">
                     <div>

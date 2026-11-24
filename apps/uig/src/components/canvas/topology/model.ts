@@ -311,7 +311,7 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
       source: 'hub',
       target: 'queue',
       kind: observability.data === null ? 'unknown' : inFlight > 0 ? 'active' : 'idle',
-      label: observability.data === null ? '任务队列状态未知（读取失败）' : inFlight > 0 ? `${inFlight} 个任务在途` : '当前无在途任务',
+      label: observability.data === null ? '状态未知' : inFlight > 0 ? `${inFlight} 在途` : '',
     },
     {
       id: 'queue->workers',
@@ -553,7 +553,7 @@ export function buildPlatformGraph(snapshot: PlatformSnapshot): FlowGraph {
       sourceHandle: 'agents',
       targetHandle: 'top',
       kind: 'truncated',
-      label: `还有 ${hiddenAgents} 个 Agent`,
+      label: '',
     });
   }
 
@@ -645,6 +645,7 @@ export function buildTaskGraph(tree: TaskTreeView, limit = DAG_NODE_LIMIT): DagR
         },
       });
     } else if (depth === 1) {
+      const shortKey = shortDelegationKey(delegationKey);
       nodes.push({
         id,
         type: 'group',
@@ -653,7 +654,7 @@ export function buildTaskGraph(tree: TaskTreeView, limit = DAG_NODE_LIMIT): DagR
           kind: 'group',
           taskId: task.id,
           title: task.title,
-          delegationKey,
+          delegationKey: shortKey,
           version: task.version,
           status: task.status,
           done,
@@ -665,6 +666,7 @@ export function buildTaskGraph(tree: TaskTreeView, limit = DAG_NODE_LIMIT): DagR
         },
       });
     } else {
+      const shortKey = shortDelegationKey(delegationKey);
       nodes.push({
         id,
         type: 'member',
@@ -673,7 +675,7 @@ export function buildTaskGraph(tree: TaskTreeView, limit = DAG_NODE_LIMIT): DagR
           kind: 'member',
           taskId: task.id,
           title: task.title,
-          delegationKey,
+          delegationKey: shortKey,
           version: task.version,
           status: task.status,
           done,
@@ -686,12 +688,13 @@ export function buildTaskGraph(tree: TaskTreeView, limit = DAG_NODE_LIMIT): DagR
     }
 
     if (parentId !== null) {
+      const shortKey = shortDelegationKey(delegationKey);
       edges.push({
         id: `delegate:${parentId}->${task.id}`,
         source: `task:${parentId}`,
         target: id,
         kind: edgeKindForStatus(task.status),
-        label: delegationKey === null ? '委派' : `委派 · ${delegationKey}`,
+        label: shortKey === null ? '委派' : `委派 · ${shortKey}`,
       });
     }
 

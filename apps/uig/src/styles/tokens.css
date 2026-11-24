@@ -174,7 +174,7 @@
   --office-ink-muted: #8AA0BE;
 
   /* 右侧常驻侧栏宽度：底部控制带与降级提示条都按它留空，避免压盖。 */
-  --factory-sidebar-w: 286px;
+  --factory-sidebar-w: 254px;
 
   /* ---- 边框族（语义别名，组件优先用它们，不直接挑 -aNN 档） ---- */
   --border-cyan: rgba(52, 211, 245, 0.28);
@@ -479,8 +479,8 @@
   --space-8: 32px;
 
   /* ---- 布局高度与边界（壳层、HUD、抽屉共用，避免各处再写一套魔法数） ---- */
-  --topbar-h: 62px;
-  --telemetry-h: 34px;
+  --topbar-h: 48px;
+  --telemetry-h: 0px;
   --drawer-w: 410px;
   /* 页面四边内边距（ACP §2.3）：顶栏 `.top-inner`、遥测条、`.layout` / `.viewport`
      全部绑这一个令牌，1920 宽屏下三条边界严格对齐，错位 = 0px。 */

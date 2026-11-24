@@ -17,7 +17,7 @@ import { LEAD_ORCHESTRATE_WORKFLOW_ID, type AgentFilter } from './types.ts';
 import { personaTargetOf } from './node-inspector.tsx';
 import { Card } from '../../../components/ui/card.tsx';
 import { Button } from '../../../components/ui/button.tsx';
-import { StatusUnknown, UNKNOWN_STATE_LABEL } from '../../../components/ui/status-unknown.tsx';
+import { StatusUnknown } from '../../../components/ui/status-unknown.tsx';
 import { useAppStore } from '../../../lib/store.ts';
 import { routeUrl } from '../../../lib/routes.ts';
 import { shortHash } from '../../../lib/format.ts';
@@ -340,40 +340,24 @@ export default function TopologyScreen() {
             )}
             <Button type="button" size="sm" variant="subtle" onClick={reload} disabled={busy}>
               <RefreshCw aria-hidden="true" size={12} className={busy ? 'animate-spin' : undefined} />
-              {busy ? '读取中…' : '重新读取'}
+              {busy ? '读取中…' : '刷新'}
             </Button>
           </div>
         </div>
 
-        <p className="topo-toolbar-note">
-          {mode === 'platform'
-            ? '上支路为平台基础设施流（分诊 → PG → Worker 池 → 预览沙箱 → 集成门禁），下支路实时展开每个真实 Agent 节点及团队委派链；点击任意节点查看详情或切入 DAG。'
-            : 'Leader → 大组（委派第 1 层）→ 小组（更深层），dagre 自动分层；金冠只给 agent.lead-orchestrate.v1 的根任务，普通工作流不扣皇冠。'}
-        </p>
-
-        {/*
-            选中节点后给出显眼的「送进拟人抽屉」入口（M7 Wave 1C / F-15）。
-            放在工具栏而不是节点内部：节点卡片上的按钮会与画布的单击选中、
-            滚轮缩放抢手势（设计稿 §2.5「画布只做选中」），而工具栏这里不冲突。
-            详情条里还有第二个同类入口，两处走同一个 `openPersonaDrawer`。
-            这里不新增任何 `data-testid`，e2e 的选择器完全不受影响。
-        */}
+        {/* 选中节点后在紧凑工具栏提供一键打开拟人抽屉入口，不另占独立大段落。 */}
         {inspected !== null && personaTargetOf(inspected.data) !== null ? (
           <div className="topo-toolbar-persona">
             <button type="button" className="topo-inspector-persona" onClick={openPersonaDrawer}>
               <Sparkles aria-hidden="true" size={12} />
               在拟人抽屉打开档案
             </button>
-            <span className="topo-toolbar-persona-hint">
-              右侧抽屉会展示该实体的完整拟人档案；抽屉与画布读同一份投影。
-            </span>
           </div>
         ) : null}
 
         {mode === 'task' && dag !== null && dag.truncated > 0 ? (
           <p className="topo-toolbar-note topo-note-warn" role="note">
-            已展开 {dag.expandedTasks} / 共 {dag.totalTasks} 个任务（画布渲染上限）；还有 {dag.truncated}{' '}
-            个未展开，完整树见任务详情页。
+            已展开 {dag.expandedTasks} / 共 {dag.totalTasks} 个任务（还有 {dag.truncated} 个未展开）。
           </p>
         ) : null}
       </Card>
@@ -435,22 +419,6 @@ export default function TopologyScreen() {
           }}
         />
       </div>
-
-      {mode === 'platform' && platform.data ? (
-        <p className="topo-foot">
-          主发行 <code>{shortHash(platform.data.release.data?.release, 12)}</code>
-          {' · '}
-          {platform.data.release.data?.uig ? (
-            <>
-              UIG 通道 <code>{shortHash(platform.data.release.data.uig.bundleSha256, 12)}</code>
-            </>
-          ) : platform.data.release.data ? (
-            '未激活独立 UIG 通道'
-          ) : (
-            UNKNOWN_STATE_LABEL
-          )}
-        </p>
-      ) : null}
     </div>
   );
 }

@@ -13,7 +13,7 @@
 | 新增工作流 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts) | [SDK 工作流发现](../packages/sdk/src/index.ts)、[步骤契约](../src/execution/step-contract.ts) | 输入 Schema、能力名、交付步骤与验收要一起登记；业务输入校验由所选工作流负责 |
 | 修改任务契约 | [任务状态与计划](../src/postgres/tasks.ts)、[公共类型](../packages/sdk/src/types.ts) | [核心计划与租约](../packages/core/src/index.ts)、[迁移目录](../migrations/) | 旧版本计划与在途租约仍要可读；改结构只能追加迁移 |
 | 扩展 RSI 选题 | [选题目录](../src/rsi/plan.ts)、[选择器](../src/rsi/continuous.ts) | [运行器](../src/rsi/runner.ts)、[可信评测](../src/rsi/review.ts) | 先有真实 Trace 证据，再写受控执行范围和独立评测；基线必须可复现 |
-| 改动 UIG | [工作台入口](../apps/uig/src/main.tsx) | [SDK 客户端](../packages/sdk/src/index.ts)、[自迭代视图](../apps/uig/src/improvements-view.tsx) | 业务调用只走 SDK；保持派单、查看、预览、验收四个入口，聚合「待我决定」收件箱与任务树视图 |
+| 改动 UIG | [工作台入口](../apps/uig/src/main.tsx)、[视觉验收 Skill](../.agents/skills/ui-visual-acceptance/SKILL.md) | [SDK 客户端](../packages/sdk/src/index.ts)、[UI 布局自动审计](../scripts/check-ui-layout.mjs) | 先做意图挖掘与原型看图确认，再改生产代码；业务调用只走 SDK，严守 12 项设计系统静态守卫与几何空间零重叠门禁 |
 | 树状编排与外部受理 | [主 Agent 树状编排](../src/orchestration/lead.ts)、[外部副作用受理](../src/execution/external-action.ts) | [共享上下文](../src/postgres/context.ts)、[人工审批](../src/postgres/approvals.ts)、[受控 LLM 摘要](../src/local/llm-workflow.ts) | 共享上下文拒收私有草稿并强制两级权限隔离；外部副作用先过审批再进 `PgLedger` 四步状态机；业务 LLM 强制经 TCB Local LLM Proxy 且缺遥测 fail-closed |
 | 动态组队与精准重跑 | [动态组队路由器](../src/orchestration/router.ts)、[重跑与资源锁](../src/postgres/rerun.ts) | [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql)、[真实外部权威适配器](../src/execution/authority-adapters.ts) | 路由只能从已注册 profile 选，超预算/缺能力 fail-closed；重跑只重建绑定旧版本的下游，资源锁跨步骤必须带租约 |
 | 受控编码、评审与自举 | [编码与评审](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts) | [T3 思考档位](../src/rsi/executor.ts)、[TCB 清单](../src/rsi/policy.ts) | 改动集必须同时命中 `allowedPaths` 且不触 TCB；验证配方必须是登记项；评审只读且结论为严格 JSON；合流冲突必须回滚到基线 |
@@ -103,6 +103,7 @@ pythonw.exe scripts/windows.pyw restore --from <备份目录> --artifacts <隔�
 pnpm check                                     # tsc -p tsconfig.json
 pnpm check:docs                                # node scripts/check-docs.mjs
 pnpm check:harness                             # node scripts/check-harness.mjs
+pnpm check:ui-layout -- --url http://127.0.0.1:8786  # 1440×900 有效面积、零重叠、HiDPI 自动审计
 ```
 
 - 测试前置：`AAP_TEST_DATABASE_URL` 指向独立测试库；浏览器验收另需 `AAP_CHROME`、已构建的 API/UIG 与 `AAP_ACP_RUN_ROOT` 的真实母片。
@@ -118,6 +119,7 @@ pnpm check:harness                             # node scripts/check-harness.mjs
 | --- | --- | --- | --- |
 | 新增工作流 | [add-workflow](../.agents/skills/add-workflow/SKILL.md) | 新领域交付、新步骤链或新执行能力要出现在工作流发现中 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts)、[JSONL 工作流](../src/local/workflow.ts) |
 | 新增 RSI 选题 | [add-rsi-topic](../.agents/skills/add-rsi-topic/SKILL.md) | 从一条真实 Trace 登记选题、调整受控范围或评测配方 | [选题目录](../src/rsi/plan.ts)、[选题器](../src/rsi/continuous.ts)、[可信评测](../src/rsi/review.ts) |
+| 界面意图与视觉验收 | [ui-visual-acceptance](../.agents/skills/ui-visual-acceptance/SKILL.md) | 新增或改动 UIG 可视化画布、壳层排版与视觉布局 | [工厂画布](../apps/uig/src/components/canvas/factory/isometric-office.tsx)、[拓扑画布](../apps/uig/src/components/canvas/topology/topology-screen.tsx)、[UI 布局自动审计](../scripts/check-ui-layout.mjs) |
 | 发版与回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md) | 已验收候选要打包上线，或需要核对、回滚活动发行 | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw)、[操作手册](operations.md) |
 | 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/015_feature_tracks_and_integration.sql)、[任务仓储](../src/postgres/tasks.ts) |
 
