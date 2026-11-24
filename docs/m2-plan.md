@@ -60,7 +60,7 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 
 - **独立发版通道**：`aap-release` 增加 UIG 独立打包/校验/激活/回滚子命令（`uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status`），产物落在 `.local/releases/uig/<bundleSha256>/`，指针落在 `.local/releases/uig-active.json`，与主发行 `active.json` 互不牵连；无独立 UIG 指针时自动回退到主发行内置 `dist/uig`。激活前强制 `uig-verify`，同摘要目录永不覆盖，事件追加 `.local/releases/uig-history.jsonl`；运维步骤见[操作手册 v11 章节](operations.md#v11-编排重跑uig-独立发版与纪元轮换运维)。
 - **`uig` 可变层与迁移**：新增只追加迁移 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 扩展 `rsi_candidates.scope_layer` 支持 `uig` 与 `business`（兼顾 M3）；`src/rsi/policy.ts` 同步补齐 v8–v11 的 `TCB_IMMUTABLE_PATHS` 并将 `uig → ['apps/uig/src/']`、`business → ['harness/business/']` 纳入作用域判定，`apps/uig` 只依赖 `@aap/sdk` 的红线继续由 `harness-check` 守卫。
-- **首轮自迭代**：扩展 [browser.e2e.ts](../tests/browser.e2e.ts) 建立「待我决定」审批 + 任务树验收的浏览器端到端决策步数/耗时基线；UIG RSI 候选须经 Tier 0（`vite build` + `check-harness`）+ 浏览器基线实测 + 跨家族盲审通过后晋级，并走 UIG 独立通道发版验证。
+- **首轮自迭代**：扩展 browser.e2e.ts 建立「待我决定」审批 + 任务树验收的浏览器端到端决策步数/耗时基线；UIG RSI 候选须经 Tier 0（`vite build` + `check-harness`）+ 浏览器基线实测 + 跨家族盲审通过后晋级，并走 UIG 独立通道发版验证。
 
 ### 2.5 纪元轮换（板块 ⑤）
 
@@ -103,7 +103,7 @@ Wave 1 交付后，Wave 2 只需按以下接口对接，不再改 Wave 1 的模�
 - [lead.ts](../src/orchestration/lead.ts)：`decompose` 阶段调用 `routePlan` 并把 `routing_decision`（含 `rootTaskId`、`planKey`、`decisionDigest`）写入共享上下文，验收前复核该记录与当前路由摘要一致，不一致直接判失败。端到端覆盖「上游重交 → 只重跑受影响下游」。
 - [http.ts](../src/server/http.ts) 与 [SDK](../packages/sdk/src/index.ts)：新增 `GET /api/v1/tasks/:id/rerun-plan?fromVersion=`、`POST /api/v1/tasks/:id/rerun`（body `{ fromVersion }`）、`GET /api/v1/tasks/:id/routing?projectId=`，SDK 对应 `getRerunPlan` / `triggerRerun` / `getRoutingDecision`；未记录路由决策时 `routing` 返回 `ContextMissing`，不编造空视图。
 - [aap-release.mjs](../scripts/aap-release.mjs) 与 [windows.pyw](../scripts/windows.pyw)：`uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status` 五个子命令；发行目录 `.local/releases/uig/<bundleSha256>/`（`uig-release.json` + 逐文件 SHA-256），指针 `.local/releases/uig-active.json`，事件追加 `.local/releases/uig-history.jsonl`；同摘要目录永不覆盖，激活前强制 `uig-verify`；启动器解析活动 UIG 指针并为 API 注入 UI 目录，指针缺失或校验失败回退主发行内置 `dist/uig`，主发行回滚不影响已激活的独立 UIG。
-- [browser.e2e.ts](../tests/browser.e2e.ts)：新增 `uigBaseline` 产出（`approvalClicks`、`approvalDecisionMs`、`reviewClicks`、`reviewDecisionMs`、`totalDecisionClicks`、`totalDecisionMs`）并断言 `pageErrors` 为空，作为 UIG RSI 的浏览器决策效率基线。
+- browser.e2e.ts：新增 `uigBaseline` 产出（`approvalClicks`、`approvalDecisionMs`、`reviewClicks`、`reviewDecisionMs`、`totalDecisionClicks`、`totalDecisionMs`）并断言 `pageErrors` 为空，作为 UIG RSI 的浏览器决策效率基线。
 
 ### Wave 3（收口、真实证据与上线）
 

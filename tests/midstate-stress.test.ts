@@ -32,7 +32,6 @@ import {
   parseLeadOrchestrateInput,
 } from '../src/orchestration/lead.ts';
 import { ApprovalConflict, PgApprovals } from '../src/postgres/approvals.ts';
-import { AutoPolicyError, PgAutoPolicy } from '../src/postgres/auto-policy.ts';
 import { PgSharedContext } from '../src/postgres/context.ts';
 import { PgLedger } from '../src/postgres/ledger.ts';
 import { migrate } from '../src/postgres/migrate.ts';
@@ -76,7 +75,6 @@ interface Fixture {
   readonly rerun: PgRerun;
   readonly tree: PgTraceTree;
   readonly ledger: PgLedger;
-  readonly policy: PgAutoPolicy;
   readonly artifactDir: string;
 }
 
@@ -105,7 +103,6 @@ async function fixture(): Promise<Fixture> {
     rerun: new PgRerun(pool, tasks),
     tree: new PgTraceTree(pool),
     ledger: new PgLedger(pool),
-    policy: new PgAutoPolicy(pool),
     artifactDir,
   };
 }
@@ -980,44 +977,7 @@ function liveAdapter(endpoint: string, stop: AbortSignal): ExternalActionAdapter
   };
 }
 
-async function seedDelivered(pool: pg.Pool, workflow: string, updatedAt: string): Promise<string> {
-  const id = randomUUID();
-  await pool.query(`
-    INSERT INTO tasks(id, title, workflow, status, updated_at)
-    VALUES ($1, $2, $3, 'delivered', $4::timestamptz)
-  `, [id, `task-${workflow}`, workflow, updatedAt]);
-  return id;
-}
-
-/**
- * 造一行「待验收 + 完整交付回执」的真实任务，供 `autoReleaseAtomically` 走真正的
- * `tasks.decide(accept)`：计划、交付步骤都必须存在，否则 `decide` 会以
- * 「决定必须绑定当前待验收产物」拒绝，测不到放行本身。
- */
-async function seedReviewWithDelivery(
-  pool: pg.Pool,
-  workflow: string,
-): Promise<{ taskId: string; sha256: string }> {
-  const id = randomUUID();
-  await pool.query(`
-    INSERT INTO tasks(id, title, workflow, status)
-    VALUES ($1, $2, $3, 'review')
-  `, [id, `review-${workflow}`, workflow]);
-  await pool.query(
-    "INSERT INTO plans(task_id, version, input, delivery_step) VALUES ($1, 1, '{}'::jsonb, 'work')",
-    [id]);
-  await pool.query(
-    "INSERT INTO steps(id, task_id, version, key, capability, position) VALUES ($1, $2, 1, 'work', 'test.work', 0)",
-    [randomUUID(), id]);
-  const sha256 = randomUUID().replaceAll('-', '').padEnd(64, '0');
-  await pool.query(
-    "UPDATE steps SET status='done', output=$2::jsonb WHERE task_id=$1 AND key='work'",
-    [id, JSON.stringify({ artifactId: randomUUID(), sha256 })],
-  );
-  return { taskId: id, sha256 };
-}
-
-test('中态压测 4：停机在途收敛零重发 + 自动放行原子熔断（真实账本 / 回环权威 stub / 真实 accept）', { skip }, async () => {
+test('中态压测 4：停机在途收敛零重发（真实账本 / 回环权威 stub）', { skip }, async () => {
   const f = await fixture();
   const authority = await loopbackAuthority(150);
   try {
@@ -1090,172 +1050,6 @@ test('中态压测 4：停机在途收敛零重发 + 自动放行原子熔断（
     assert.equal(settledAgain.status, 'succeeded');
     assert.equal(authority.postCount(), 1);
     assert.equal(authority.getCount(), 1, '已结算操作的只读对账不得再次访问外部系统');
-
-    // ---- B. 自动放行：并发「真放行」中途 freezeAll → 熔断提交后既不再放行，也不再执行 accept ----
-    //
-    // 这里刻意不用只读的 `evaluateAutoRelease`：只读判定即使出现「判定放行 → 熔断提交
-    // → accept 落地」的窗口也看不出来。升级后用 `autoReleaseAtomically` 在**同一连接、
-    // 同一事务**里直接跑真实 `tasks.decide(..., 'accept')`，断言最强的性质：
-    //   （1）每个并发调用的 decision 只能落在 auto_approved / blocked_frozen 两者之一；
-    //   （2）auto_approved ⟺ 真的接受了交付（value 非空且任务变成 delivered）；
-    //   （3）blocked_frozen ⟹ 绝不执行 accept：任务必须仍是 review，版本未变；
-    //   （4）freezeAll 返回之后发起的调用一律 blocked_frozen，且 accept 调用计数不增。
-    // 任何「熔断后仍被放行 accept」的竞态都会让 (2)(3)(4) 之一失败。
-    const autoWorkflow = 'local.jsonl-summary.v1';
-    const irreversibleWorkflow = 'acp.publish-release.v1';
-    await f.policy.upsertPolicy({
-      workflow: autoWorkflow, enabled: true, minConsecutivePasses: 1, maxCostMinor: 500,
-      updatedBy: 'stress-operator',
-    });
-    await seedDelivered(f.pool, autoWorkflow, '2026-01-01T00:00:00Z');
-
-    const irreversibleInput = {
-      taskId: randomUUID(),
-      taskVersion: 1,
-      workflow: irreversibleWorkflow,
-      verificationPassed: true,
-      actions: ['git.push', 'acp.publish-release'],
-    };
-    assert.equal((await f.policy.evaluateAutoRelease(irreversibleInput)).decision, 'blocked_irreversible');
-
-    // 每个并发放行针对一行真实的「待验收 + 已交付」任务，走真正的 decide(accept)。
-    const concurrency = 10;
-    const concurrentSeeds = [];
-    for (let index = 0; index < concurrency; index += 1) {
-      concurrentSeeds.push(await seedReviewWithDelivery(f.pool, autoWorkflow));
-    }
-    // accept 只在放行的分支里被调用；计数用来证明熔断后没有任何 accept 落地。
-    let acceptCalls = 0;
-    const releaseOnce = (seed: { taskId: string; sha256: string }) => f.policy.autoReleaseAtomically({
-      taskId: seed.taskId,
-      taskVersion: 1,
-      workflow: autoWorkflow,
-      verificationPassed: true,
-      estimatedCostMinor: 100,
-    }, db => {
-      acceptCalls += 1;
-      return f.tasks.decide(seed.taskId, { version: 1, sha256: seed.sha256, decision: 'accept' }, db);
-    });
-
-    const releasing = concurrentSeeds.map(seed => releaseOnce(seed));
-    const freezing = f.policy.freezeAll('stress-operator', '压测一键熔断');
-    const [concurrentResults, frozen] = await Promise.all([Promise.all(releasing), freezing]);
-    assert.equal(frozen.control.globalFreeze, true);
-    assert.equal(frozen.control.freezeReason, '压测一键熔断');
-    assert.equal(frozen.affectedPolicies, 1);
-
-    // 并发落点逐单核对：决策合法、放行与 accept 严格同真同假、熔断后任务留在 review。
-    const statuses = new Map<string, { status: string }>();
-    for (const [index, outcome] of concurrentResults.entries()) {
-      const seed = concurrentSeeds[index]!;
-      const { verdict, value } = outcome;
-      assert.ok(
-        verdict.decision === 'auto_approved' || verdict.decision === 'blocked_frozen',
-        `并发放行只允许 auto_approved/blocked_frozen，实际 ${verdict.decision}`,
-      );
-      assert.equal(verdict.allowed, verdict.decision === 'auto_approved');
-      if (verdict.decision === 'auto_approved') {
-        assert.equal(value, 'delivered', '放行的判定必须真正把任务接受为 delivered');
-      } else {
-        assert.equal(value, null, '熔断后绝不允许执行 accept');
-      }
-      const { rows: [row] } = await f.pool.query<{ status: string }>(
-        'SELECT status FROM tasks WHERE id=$1', [seed.taskId]);
-      statuses.set(seed.taskId, { status: row!.status });
-    }
-    const approvedSeeds = concurrentSeeds.filter((_, index) =>
-      concurrentResults[index]!.verdict.decision === 'auto_approved');
-    const frozenSeeds = concurrentSeeds.filter((_, index) =>
-      concurrentResults[index]!.verdict.decision === 'blocked_frozen');
-    assert.equal(approvedSeeds.length + frozenSeeds.length, concurrency);
-    assert.equal(acceptCalls, approvedSeeds.length, 'accept 调用次数必须恰好等于放行次数');
-    for (const seed of approvedSeeds) {
-      assert.equal(statuses.get(seed.taskId)!.status, 'delivered', '放行后任务必须是 delivered');
-    }
-    for (const seed of frozenSeeds) {
-      assert.equal(
-        statuses.get(seed.taskId)!.status, 'review',
-        '熔断窗口内的判定不得让 accept 越过熔断落地（任务必须仍在 review）',
-      );
-    }
-
-    // freezeAll 已提交之后发起的放行：一律 blocked_frozen，accept 计数不再增长。
-    const acceptCallsAfterFreeze = acceptCalls;
-    const postFreezeSeeds = [];
-    for (let index = 0; index < 6; index += 1) {
-      postFreezeSeeds.push(await seedReviewWithDelivery(f.pool, autoWorkflow));
-    }
-    const postFreezeVerdicts = [];
-    for (const seed of postFreezeSeeds) {
-      const { verdict, value } = await releaseOnce(seed);
-      postFreezeVerdicts.push(verdict);
-      assert.equal(verdict.decision, 'blocked_frozen');
-      assert.equal(value, null, '熔断提交后的放行不得执行 accept');
-    }
-    assert.equal(acceptCalls, acceptCallsAfterFreeze, '熔断提交后不得再执行任何 accept');
-    assert.match(postFreezeVerdicts[0]!.reason, /熔断/);
-    const postFreezeTasks = await f.pool.query<{ status: string }>(
-      'SELECT status FROM tasks WHERE id = ANY($1::uuid[]) ORDER BY id',
-      [postFreezeSeeds.map(seed => seed.taskId)]);
-    assert.equal(postFreezeTasks.rows.length, postFreezeSeeds.length);
-    assert.ok(
-      postFreezeTasks.rows.every(row => row.status === 'review'),
-      '熔断期间的放行必须让任务留在 review',
-    );
-    // 熔断期间也不得逐行解除熔断绕过全局开关。
-    await assert.rejects(f.policy.upsertPolicy({
-      workflow: autoWorkflow, enabled: true, minConsecutivePasses: 1, maxCostMinor: 500,
-      emergencyFreeze: false, updatedBy: 'stress-operator',
-    }), AutoPolicyError);
-    assert.equal((await f.policy.evaluateAutoRelease(irreversibleInput)).decision, 'blocked_irreversible');
-
-    // unfreezeAll 之后自动放行恢复（仍然真放行一次），但不可逆红线永久保留。
-    const thawed = await f.policy.unfreezeAll('stress-operator');
-    assert.equal(thawed.control.globalFreeze, false);
-    assert.equal((await f.policy.getPolicy(autoWorkflow))?.emergencyFreeze, false);
-    const resumedSeed = await seedReviewWithDelivery(f.pool, autoWorkflow);
-    const resumed = await releaseOnce(resumedSeed);
-    assert.equal(resumed.verdict.decision, 'auto_approved', '撤销熔断后应恢复自动放行');
-    assert.equal(resumed.value, 'delivered');
-    const { rows: [resumedRow] } = await f.pool.query<{ status: string }>(
-      'SELECT status FROM tasks WHERE id=$1', [resumedSeed.taskId]);
-    assert.equal(resumedRow?.status, 'delivered');
-    const stillIrreversible = await f.policy.evaluateAutoRelease(irreversibleInput);
-    assert.equal(
-      stillIrreversible.decision, 'blocked_irreversible',
-      '撤销熔断后外部副作用仍必须永久豁免自动放行',
-    );
-
-    // 审计完整留痕：每次判定（含拒绝）一条，决策分布与并发竞争的落点严格对应。
-    const concurrentFrozen = frozenSeeds.length;
-    const audit = await f.policy.listAudit(undefined, 1000);
-    const expectedAudits =
-      concurrentResults.length // 并发原子放行（含判定）
-      + postFreezeSeeds.length // 熔断后的 6 次原子放行
-      + 1 // 撤销熔断后的恢复放行
-      + 3; // 不可逆红线 3 次判定
-    assert.equal(audit.length, expectedAudits, '审计条数必须与判定次数一致');
-    const counts = new Map<string, number>();
-    for (const record of audit) counts.set(record.decision, (counts.get(record.decision) ?? 0) + 1);
-    assert.equal(
-      counts.get('blocked_frozen'), concurrentFrozen + postFreezeSeeds.length,
-      '每一次落在熔断窗口内的判定都必须留痕为 blocked_frozen',
-    );
-    assert.equal(
-      counts.get('auto_approved'), approvedSeeds.length + 1,
-      '并发判定与撤销熔断后的恢复判定留痕为 auto_approved',
-    );
-    assert.equal(counts.get('blocked_irreversible'), 3, '不可逆红线三次判定都必须留痕');
-    assert.ok(
-      audit.every(record => record.reason.trim().length > 0 && /^[a-f0-9-]{36}$/.test(record.id)),
-    );
-    for (const result of concurrentResults) {
-      assert.ok(
-        audit.some(record => record.id === result.verdict.auditId),
-        '每次判定都必须有对应审计行',
-      );
-    }
-    assert.equal(audit.length, [...counts.values()].reduce((sum, value) => sum + value, 0));
 
     const finalBudget = await f.ledger.budget(account);
     console.log(

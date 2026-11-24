@@ -21,40 +21,29 @@ import fastifyStatic from '@fastify/static';
 // ---------------------------------------------------------------------------
 
 import { once } from 'node:events';
-import { resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import { clipInput, jsonlInput } from '../contracts.ts';
-import type { IntegrationRejectView } from '@aap/sdk';
 import {
   acceptsCodeReviewInput, acceptsCodeWorktreeInput,
   codeReviewInput, codeReviewWorkflow, codeWorktreeInput, codeWorktreeWorkflow,
 } from '../orchestration/code-workflow.ts';
-import {
-  AUTO_POLICY_LOCK as AUTO_POLICY_LOCK_FROM_REPO,
-  AUTO_POLICY_LOCK_KEY as AUTO_POLICY_LOCK_KEY_FROM_REPO,
-  AutoPolicyError,
-} from '../postgres/auto-policy.ts';
 import type { Source } from '../mv/source.ts';
 import { defaultUigActiveFile } from './release-info.ts';
 import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { acceptsLlmBriefInput, llmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
-import {
-  acceptsLlmTournamentInput, llmTournamentInput, llmTournamentWorkflow,
-} from '../local/llm-tournament-workflow.ts';
 import { acceptsLeadOrchestrateInput, leadOrchestrateInput, leadOrchestrateWorkflow } from '../orchestration/lead.ts';
 import { ApprovalConflict, ApprovalMissing, PgApprovals } from '../postgres/approvals.ts';
 import { ContextAccessDenied, ContextMissing, PgSharedContext } from '../postgres/context.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks, TaskConflict, TaskMissing } from '../postgres/tasks.ts';
 import { WorkerRegistryError } from '../postgres/workers.ts';
-import { DevTrackError } from '../postgres/dev-tracks.ts';
-import { IntegrationError } from '../orchestration/integration.ts';
-import { TrackPreviewError } from '../orchestration/track-preview.ts';
 import {
   BUILTIN_WORKFLOW_CAPABILITIES, builtinWorkflowEntry, createWorkflowRegistry,
   type RegisteredWorkflow as RegistryWorkflow,
@@ -69,19 +58,14 @@ import {
   type ApiContext,
   type RegisteredWorkflow,
 } from './routes/shared.ts';
-import type { CreateApiOptions, IntegrationRunner, PreviewEngine } from './routes/contracts.ts';
+import type { CreateApiOptions } from './routes/contracts.ts';
 import { registerRuntimeRoutes } from './routes/runtime.ts';
 import { registerTaskRoutes } from './routes/tasks.ts';
-import { registerAutoPolicyRoutes, autoPolicyStatusOf } from './routes/auto-policy.ts';
 import { registerWorkerRoutes } from './routes/workers.ts';
-import {
-  devTrackStatusOf, integrationStatusOf, previewStatusOf, registerDevTrackRoutes,
-} from './routes/dev-tracks.ts';
 import { registerOptimizerRoutes } from './routes/optimizer.ts';
-import { registerConcurrencyRoutes } from './routes/concurrency.ts';
 
 export type {
-  CreateApiOptions, IntegrationRunner, PreviewEngine, RegisteredWorkflow,
+  CreateApiOptions, RegisteredWorkflow,
 } from './routes/contracts.ts';
 export {
   REQUIRED_MIGRATIONS_BY_CAPABILITY, missingMigrationsMessage, requiredMigrationVersions,
@@ -91,36 +75,8 @@ export { OPS_TOKEN_HEADER } from './routes/auth.ts';
 const prefix = '/api/v1';
 
 // ---------------------------------------------------------------------------
-// 自动放行策略的 advisory lock 键一致性守卫（M7 Wave 2A：随路由拆分保留在本文件）。
-//
-// 路由体搬进了 `src/server/routes/auto-policy.ts`，但**这两个常量必须留在这里**：
-// `tests/auto-policy.test.ts` 对 `src/server/http.ts` 做静态核对（本文件不得出现
-// 会话级咨询锁的调用形态，且必须保留 `92614012` 与 `AUTO_POLICY_LOCK_FROM_REPO`），
-// 那是「HTTP 边界与仓储共用同一把锁」这条约束的回归基线。把守卫挪进路由文件会让
-// 测试看不见它，等于悄悄放弃一条已有的硬断言。
-//
-// 这里**只做一致性核对**，不再由 HTTP 层自己加锁：advisory lock 按会话持有，HTTP
-// 层若先占一条池连接持会话锁、再让仓储从同一池取第二条连接执行
-// `pg_advisory_xact_lock`，两条连接之间互斥，会形成自死锁。锁、熔断复核与 accept
-// 现在统一收在 `PgAutoPolicy.autoReleaseAtomically` 的单连接单事务里。
-//
-// 单参 bigint 锁与双参 (int, int) 锁**属于不同键空间**：两边一旦写岔，熔断与策略
-// 写入会互不阻塞，而所有功能测试照样通过（曾经出现的 P2 锁键空间不一致就是这样
-// 漏掉的）。导入仓储的常量做逐值比较，写岔任何一侧都会在模块加载时立即失败。
-// ---------------------------------------------------------------------------
-const AUTO_POLICY_LOCK = 92614012;
-const AUTO_POLICY_LOCK_KEY = 1;
-if (AUTO_POLICY_LOCK !== AUTO_POLICY_LOCK_FROM_REPO || AUTO_POLICY_LOCK_KEY !== AUTO_POLICY_LOCK_KEY_FROM_REPO) {
-  throw new Error(
-    'HTTP 层与自动放行策略仓储的 advisory lock 键不一致：'
-    + `HTTP=(${AUTO_POLICY_LOCK}, ${AUTO_POLICY_LOCK_KEY})、`
-    + `仓储=(${AUTO_POLICY_LOCK_FROM_REPO}, ${AUTO_POLICY_LOCK_KEY_FROM_REPO})。`,
-  );
-}
-
-// ---------------------------------------------------------------------------
 // 工作流装配：内置两份"永远在"（JSONL 汇总、LLM 摘要）+ 主 Agent 编排，
-// 其余按装配条件（ACP 母片、受控编码、插件、调用方追加）逐项并入。
+// 其余按装配条件（ACP 母片、受控编码、调用方追加）逐项并入。
 //
 // 能力位（`supportsRerun` / `subtaskEligible`）不在这里声明：它是
 // `BUILTIN_WORKFLOW_CAPABILITIES` 的职责，`builtinWorkflowEntry` 缺登记就直接抛错。
@@ -139,10 +95,6 @@ function assembleWorkflows(
     {
       title: '受控 LLM 摘要', inputSchema: llmBriefInput, flow: llmBriefWorkflow(),
       accepts: acceptsLlmBriefInput,
-    },
-    {
-      title: '受控高并发锦标赛', inputSchema: llmTournamentInput, flow: llmTournamentWorkflow(),
-      accepts: acceptsLlmTournamentInput,
     },
     {
       title: '主 Agent 树状编排', inputSchema: leadOrchestrateInput, flow: leadOrchestrateWorkflow(),
@@ -248,45 +200,6 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   const registry = createWorkflowRegistry(toRegistryEntries(workflows));
   if (registry.size !== workflows.length) throw new Error('工作流注册 ID 重复。');
 
-  /**
-   * 集成引擎直接使用真实 `PgDevTracks` 作为批次仓储（Wave 3B 摘除临时适配层）。
-   *
-   * 两侧如今逐字段同形：引擎发 `pending → gating → merging → regressing →
-   * ready_for_release`，仓储的 `INTEGRATION_TRANSITIONS` 全部允许（P0-1 已在
-   * `src` 侧根治），`beginIntegration` 采用引擎给的批次 id（P0-4），
-   * `markTracksIntegrated` 原生接受批次 UUID 作证据。因此不再需要任何中间态补跳。
-   */
-  const devTracks = options.devTracks ?? null;
-  /**
-   * 集成工作树的仓库根。缺省读 `AAP_CODE_REPO_ROOT`，再缺省 cwd——与 worker 侧
-   * `createCodeExecutors` 的解析口径一致，绝不从请求里取（那等于让调用方决定在哪个
-   * 仓库上写 `main`）。
-   */
-  const integrationRepoRoot = (): string => resolve(
-    options.integrationRepoRoot ?? process.env.AAP_CODE_REPO_ROOT ?? '.',
-  );
-  /**
-   * 集成路由的 handler 超时：缺省 `REGRESSION_TIMEOUT_MS + 120s`（45 分钟 + 2 分钟）。
-   * 显式配置必须是正的安全整数，非法值直接回落到默认——这里是「别被框架掐断」的
-   * 保护网，不因一个手误把门禁变成 60 秒超时。
-   */
-  const integrationHandlerTimeoutMs = (): number => {
-    const fallback = 45 * 60_000 + 120_000;
-    const configured = options.integrationHandlerTimeoutMs;
-    return Number.isSafeInteger(configured) && (configured as number) > 0 ? (configured as number) : fallback;
-  };
-  /**
-   * 隔离回归库连接串。显式注入优先，其次 `AAP_M5_REGRESSION_DATABASE_URL`；
-   * 两者都没有时返回 null，让引擎 fail-closed——**绝不**回落到 `AAP_DATABASE_URL`
-   * （那会把全量回归写进生产库）。
-   */
-  const resolveRegressionDatabaseUrl = (): string | null => {
-    const explicit = (options.integrationDatabaseUrl ?? '').trim();
-    if (explicit !== '') return explicit;
-    const fromEnv = (process.env.AAP_M5_REGRESSION_DATABASE_URL ?? '').trim();
-    return fromEnv === '' ? null : fromEnv;
-  };
-
   // 高危运维写路由的独立凭据：显式配置优先，其次 `AAP_OPS_TOKEN`（去空白后非空才生效）。
   const opsToken = options.opsToken !== undefined
     ? (options.opsToken.trim() === '' ? undefined : options.opsToken.trim())
@@ -328,45 +241,10 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     if (error instanceof ContextAccessDenied) {
       return reply.code(403).send({ message: error.message });
     }
-    // 自动放行策略的错误分两类：入参非法是 400，策略冲突（不可逆硬豁免、熔断期间
-    // 逐行解冻）是 409。两条都不允许落到 500，也不泄露内部细节。
-    if (error instanceof AutoPolicyError) {
-      return reply.code(autoPolicyStatusOf(error.message)).send({ message: error.message });
-    }
     // Worker 注册表的错误同样是入参问题：ID 非法/未注册、阈值越界都属于 400，
     // 不是服务端故障。未注册的 Worker 在排水入口单独翻成 404（见该路由）。
     if (error instanceof WorkerRegistryError) {
       return reply.code(400).send({ message: error.message });
-    }
-    // 开发版本的错误分三档：入参非法 400、不存在 404、状态机/键冲突 409。
-    // 原因码随响应体一起给出——调用方按 `reason` 分流，不解析中文文案。
-    if (error instanceof DevTrackError) {
-      const status = devTrackStatusOf(error.reason);
-      return reply.code(status).send({ message: error.message, reason: error.reason });
-    }
-    // 预览引擎的错误：容量满与「已在运行/未运行」是状态冲突（409），入参与目录/产物
-    // 约束是 400，其余（起不来、探活失败、强杀失败）是 502——那是外部进程的真实故障，
-    // 不是调用方的错。
-    if (error instanceof TrackPreviewError) {
-      const status = previewStatusOf(error.reason);
-      return reply.code(status).send({
-        message: error.message, reason: error.reason,
-        ...(error.details ? { details: error.details as JsonObject } : {}),
-      });
-    }
-    // 集成引擎的错误：准入被拒是 409 且带完整 `rejects`；基线漂移/被他人推进同样是
-    // 409（那是「现状与批次声明不符」）；锁被占用是 409；缺隔离回归库是 503（本机
-    // 配置缺失，不是调用方的错）；其余集成失败是 502。
-    if (error instanceof IntegrationError) {
-      const status = integrationStatusOf(error.reason);
-      return reply.code(status).send({
-        message: error.message,
-        reason: error.reason,
-        ...('rejects' in error && Array.isArray((error as { rejects?: unknown }).rejects)
-          ? { rejects: (error as { rejects: IntegrationRejectView[] }).rejects }
-          : {}),
-        ...(error.worktreePath === undefined ? {} : { worktreePath: error.worktreePath }),
-      });
     }
     if (error && typeof error === 'object' && 'statusCode' in error &&
         typeof error.statusCode === 'number' && error.statusCode < 500) {
@@ -376,8 +254,18 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     return reply.code(500).send({ message: '服务暂时无法完成操作，请查看本机日志。' });
   });
 
-  await app.register(fastifyStatic, { root: options.uiDir, index: false });
-  app.get('/', async (_, reply) => reply.header('cache-control', 'no-store').sendFile('index.html'));
+  const hasStaticUi = Boolean(options.uiDir && existsSync(join(options.uiDir, 'index.html')));
+  if (hasStaticUi && options.uiDir) {
+    await app.register(fastifyStatic, { root: options.uiDir, index: false });
+    app.get('/', async (_, reply) => reply.header('cache-control', 'no-store').sendFile('index.html'));
+  } else {
+    app.get('/', async (_, reply) => reply.header('cache-control', 'no-store').send({
+      service: 'aap',
+      mode: 'cli-first',
+      api: prefix,
+      hint: '使用 aap status --watch 在终端实时观测任务状态 DAG。',
+    }));
+  }
 
   const context: ApiContext = {
     tasks, source, options, origin, authority, releaseSha, uigActiveFile, observabilityPool,
@@ -386,16 +274,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     approvals: options.approvals ?? new PgApprovals(tasks.pool),
     rerun: options.rerun ?? new PgRerun(tasks.pool, tasks),
     traceTree: options.traceTree ?? null,
-    autoPolicy: options.autoPolicy ?? null,
     workers: options.workers ?? null,
-    plugins: options.plugins ?? null,
     optimizerPool: options.optimizerPool ?? null,
-    devTracks,
-    previewManager: options.previewManager ?? null,
-    integrationRunner: options.integrationRunner ?? null,
-    integrationRepoRoot,
-    integrationHandlerTimeoutMs,
-    resolveRegressionDatabaseUrl,
     roadmap: new PgRoadmap(tasks.pool),
     clipWorkflowKey: mvWorkflow().key,
     opsGuard,
@@ -403,11 +283,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
 
   registerRuntimeRoutes(app, context);
   registerTaskRoutes(app, context);
-  registerAutoPolicyRoutes(app, context);
   registerWorkerRoutes(app, context);
-  registerDevTrackRoutes(app, context);
   registerOptimizerRoutes(app, context);
-  registerConcurrencyRoutes(app, context);
 
   registerEventStream(app, tasks);
   return app;

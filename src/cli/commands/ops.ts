@@ -18,7 +18,6 @@ const SERVICE_MODES = new Set([
   'stop',
   'build',
   'test',
-  'browser-test',
   'docs-check',
   'harness-check',
   'check-config',

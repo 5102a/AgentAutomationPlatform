@@ -113,7 +113,7 @@ M1（v10）新增外置共享上下文、一等公民人工审批、外部副作
 - **共享上下文与审批迁移**：启动前执行 `migrate` 自动应用只追加迁移 [010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)（新增 `shared_contexts` 与 `approval_requests`）。[context.ts](../src/postgres/context.ts) 阻断未授权跨单读与私有草稿字段（`_private`、`scratchpad`、`privateDraft: true`）；[approvals.ts](../src/postgres/approvals.ts) 保证终态不可篡改，审批未通过时严禁人工绕过数据库放行。
 - **树状编排与审批暂停续跑**：[lead.ts](../src/orchestration/lead.ts) 提供 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`）。当任务启用 `requireApproval` 时，委派步骤登记 `direction` 审批后立即释放 Worker 租约，不在执行器内阻塞占用连接；操作者在 UIG「待我决定」聚合收件箱（`GET /api/v1/inbox`）或通过 `POST /api/v1/approvals/:id/decision` 批准后，由 `advanceLeadApprovalStep` / 重规划推进版本续跑委派与独立验收，并可在任务树视图（`GET /api/v1/tasks/:id/tree`）核对子任务与跨任务依赖。
 - **外部副作用受理与只读对账**：[external-action.ts](../src/execution/external-action.ts) 要求先经 `ApprovalGate` 校验，再通过 `PgLedger` 四步状态机执行；一旦超时或返回未知状态（`unknown`），严禁重发第二次外部写请求，只允许调用只读 `reconcile` 查证回执后结算或释放。内置 ACP 权威动作适配器默认以零网络 `dry-run` 沙箱运行，不影响 `src/mv/` 的只读边界。
-- **业务侧 LLM 试点开关与脱敏回流**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`，[llm-tournament-workflow.ts](../src/local/llm-tournament-workflow.ts) 实现 `local.llm-tournament.v1`（多选一/二/三高并发锦标赛）。Worker 仅在显式配置 `AAP_LLM_BRIEF_ENABLED=1` 或 `AAP_LLM_TOURNAMENT_ENABLED=1`（可选 `AAP_LLM_TOURNAMENT_MODEL` / `AAP_LLM_BRIEF_MODEL`、`AAP_LLM_ARCHIVE_ROOT`）时注册对应能力。执行强制经本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发，缺失权威 `usage` 或触发预算熔断一律 fail-closed；脱敏 Trace 仅回流至 Dev Archive `dev/` 分舱，严禁触碰 `_restricted/`。并发档位配置持久化在 `artifactDir` 同级的 `concurrency-profile.json`，经 `GET/PUT /api/v1/concurrency-profile` 与 `POST /api/v1/concurrency-profile/resolve`（或 Worker 视图内的 [并发档位配置面板](../apps/uig/src/components/concurrency/concurrency-profile-panel.tsx)）读写。详细契约见[工程 Harness v10 章节](harness.md#十v10-中态骨架与协同能力)。
+- **业务侧 LLM 试点开关与脱敏回流**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`，`llm-tournament-workflow.ts` 实现 `local.llm-tournament.v1`（多选一/二/三高并发锦标赛）。Worker 仅在显式配置 `AAP_LLM_BRIEF_ENABLED=1` 或 `AAP_LLM_TOURNAMENT_ENABLED=1`（可选 `AAP_LLM_TOURNAMENT_MODEL` / `AAP_LLM_BRIEF_MODEL`、`AAP_LLM_ARCHIVE_ROOT`）时注册对应能力。执行强制经本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发，缺失权威 `usage` 或触发预算熔断一律 fail-closed；脱敏 Trace 仅回流至 Dev Archive `dev/` 分舱，严禁触碰 `_restricted/`。并发档位配置持久化在 `artifactDir` 同级的 `concurrency-profile.json`，经 `GET/PUT /api/v1/concurrency-profile` 与 `POST /api/v1/concurrency-profile/resolve`（或 Worker 视图内的 `并发档位配置面板`）读写。详细契约见[工程 Harness v10 章节](harness.md#十v10-中态骨架与协同能力)。
 
 ### v11 编排重跑、UIG 独立发版与纪元轮换运维
 
@@ -135,7 +135,7 @@ pythonw.exe scripts/windows.pyw release uig-rollback
 
 ### M3 受控编码、Trace 钻取与自动放行运维
 
-M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trace 钻取与业务子轨。对应回归测试（[编码与评审批次测试](../tests/code-workflow.test.ts)、[自动放行策略测试](../tests/auto-policy.test.ts)、[Trace 钻取测试](../tests/trace-tree.test.ts)、[业务子轨测试](../tests/rsi-business-track.test.ts)、[自举闭环测试](../tests/self-hosting.test.ts)、[API/SDK 测试](../tests/m3-api-sdk.test.ts)、[并发与恢复压测](../tests/midstate-stress.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 37 份）。
+M3（v12）新增受控编码/评审工作流、分级自动放行、只读 Trace 钻取与业务子轨。对应回归测试（[编码与评审批次测试](../tests/code-workflow.test.ts)、自动放行策略测试、[Trace 钻取测试](../tests/trace-tree.test.ts)、[业务子轨测试](../tests/rsi-business-track.test.ts)、[自举闭环测试](../tests/self-hosting.test.ts)、[API/SDK 测试](../tests/m3-api-sdk.test.ts)、[并发与恢复压测](../tests/midstate-stress.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 37 份）。
 
 **受控编码与评审的环境变量**（[服务装配](../src/server/main.ts) 与[编码与评审模块](../src/orchestration/code-workflow.ts) 逐项）：
 
@@ -196,7 +196,7 @@ GET /api/v1/tasks/:id/trace-tree?maxDepth=<1..16>&maxNodes=<1..200>
 
 ### M4 多 Worker 池、零停机迁移门禁与领域插件运维
 
-M4（v13）新增多 Worker 池、零停机迁移静态门禁、开放领域插件与多轨优化器。对应回归（[worker 池测试](../tests/worker-pool.test.ts)、[多进程故障转移压测](../tests/multiprocess-worker-stress.test.ts)、[迁移安全测试](../tests/migration-safety.test.ts)、[领域插件测试](../tests/domain-plugins.test.ts)、[优化器策略测试](../tests/rsi-optimizer-policy.test.ts)、[API/SDK 测试](../tests/m4-api-sdk.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 43 份）。
+M4（v13）新增多 Worker 池、零停机迁移静态门禁、开放领域插件与多轨优化器。对应回归（[worker 池测试](../tests/worker-pool.test.ts)、[多进程故障转移压测](../tests/multiprocess-worker-stress.test.ts)、[迁移安全测试](../tests/migration-safety.test.ts)、领域插件测试、[优化器策略测试](../tests/rsi-optimizer-policy.test.ts)、[API/SDK 测试](../tests/m4-api-sdk.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 43 份）。
 
 **Worker 池与排水**
 
@@ -249,7 +249,7 @@ pnpm run migration-check                         # 同一条命令
 
 ### M5 高并发、多版本并行开发与集成合流运维
 
-M5（v14）新增高并发底座、多版本并行开发仓储、三重隔离预览引擎与集成合流硬门禁。对应回归（[开发版本与预览测试](../tests/dev-tracks-preview.test.ts)、[集成工作流测试](../tests/integration-workflow.test.ts)、[M5 API/SDK 测试](../tests/m5-api-sdk.test.ts)、[Windows 并发测试](../tests/windows-concurrency.test.ts)、[并发自举端到端](../tests/m5-concurrent-selfhosting-e2e.test.ts)）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 48 份）。
+M5（v14）新增高并发底座、多版本并行开发仓储、三重隔离预览引擎与集成合流硬门禁。对应回归（`开发版本与预览测试`、`集成工作流测试`、`M5 API/SDK 测试`、[Windows 并发测试](../tests/windows-concurrency.test.ts)、`并发自举端到端`）均已登记在 [package.json](../package.json) 的 `test` 清单末尾（现共 48 份）。
 
 **高并发配置变量**
 

@@ -52,7 +52,7 @@ export const ROUTING_PROFILES: Readonly<Record<RoutingProfileId, RoutingProfile>
     maxCostMinor: 120,
     maxSteps: 4,
     maxDepth: 2,
-    capabilities: ['local.jsonl-summary.v1', 'local.llm-brief.v1', 'local.llm-tournament.v1'],
+    capabilities: ['local.jsonl-summary.v1', 'local.llm-brief.v1'],
   },
   deep: {
     id: 'deep',
@@ -61,7 +61,7 @@ export const ROUTING_PROFILES: Readonly<Record<RoutingProfileId, RoutingProfile>
     maxCostMinor: 400,
     maxSteps: 8,
     maxDepth: 3,
-    capabilities: ['local.jsonl-summary.v1', 'local.llm-brief.v1', 'local.llm-tournament.v1', 'agent.lead-orchestrate.v1'],
+    capabilities: ['local.jsonl-summary.v1', 'local.llm-brief.v1', 'agent.lead-orchestrate.v1'],
   },
 };
 

@@ -3,9 +3,9 @@
 [知识库入口](README.md) · [工程 Harness](harness.md#十七uig-设计系统护栏wave-b对标-acp-2--4--8) · [现行架构](architecture.md)
 
 本页是 UIG（工作台）样式层的唯一目录：颜色、字号、间距、层级与阴影只在
-[tokens.css](../apps/uig/src/styles/tokens.css) 定义，5 份页面样式表只消费令牌。口径对标
+tokens.css 定义，5 份页面样式表只消费令牌。口径对标
 ACP 设计系统（`acp-design-system.md` §2 / §4 / §8），实施于 M7 Wave B（`2026-11-23`），由
-[tests/uig-design-system.test.ts](../tests/uig-design-system.test.ts) 静态守卫。
+tests/uig-design-system.test.ts 静态守卫。
 
 ## 一、三条纪律
 
@@ -90,7 +90,7 @@ ACP 设计系统（`acp-design-system.md` §2 / §4 / §8），实施于 M7 Wave
 ## 五、断点
 
 只用两档：`1180px`（多栏变单栏、导航轨转横排）与 `640px`（手机）。窄屏抽屉的 JS 判定
-（[persona-drawer.tsx](../apps/uig/src/components/persona/persona-drawer.tsx)）用 `(max-width: 1179px)`，
+（`persona-drawer.tsx`）用 `(max-width: 1179px)`，
 与 CSS 的 `1180px` 互补，边界不重不漏。
 
 ## 六、焦点与动效
@@ -102,7 +102,7 @@ ACP 设计系统（`acp-design-system.md` §2 / §4 / §8），实施于 M7 Wave
 
 ## 七、3D 工厂场景
 
-[factory-scene.tsx](../apps/uig/src/components/canvas/factory/factory-scene.tsx) 的线性雾区间必须
+`factory-scene.tsx` 的线性雾区间必须
 覆盖相机到场景的距离：相机退到约 251u 后，雾起点（`360`）必须大于该距离，否则地板、体素办公室与
 外围街区会被涂成底色，只剩自发光线条。基础设施档的取景系数（`0.92`）与相机聚焦距离（`240u`）
 同样在注释里写明理由——改相机就要同时核雾与取景。
@@ -118,4 +118,4 @@ node --test --test-isolation=none tests/uig-design-system.test.ts
 是 viewBox 单位（`fontSize="3.5"` 在 34px 小人上只有约 2.6 CSS px，Wave B 因此把体素小人工牌短码
 移进 `aria-label`），Tailwind 的 `text-[Npx]` 绕过样式表（命令面板曾留一个 `text-[10px]`）。
 运行期表现（真实计算色、渲染出的 DOM 字号、1920 对齐、3D 场景可见度）由人工截图复核与
-[tests/browser.e2e.ts](../tests/browser.e2e.ts) 覆盖。
+tests/browser.e2e.ts 覆盖。

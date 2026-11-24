@@ -201,34 +201,11 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/postgres/approvals.ts',
   'src/postgres/context.ts',
   'src/postgres/rerun.ts',
-  'src/postgres/auto-policy.ts',
   'src/postgres/workers.ts',
-  'src/plugins/registry.ts',
   'src/rsi/optimizer-policy.ts',
   'src/orchestration/code-workflow.ts',
-  // M5（v14c）：集成合流与上线前全量回归门禁本身。它是 AAP 里唯一写 `main` 的入口，
-  // 一个能改它的候选就能绕过「隔离合流 + 再整合强制再评审 + 六项全量回归 + CAS 推进」
-  // 的全部门禁，直接把任意代码推进生产分支。因此它必须比其它源码更早被钉死。
-  'src/orchestration/integration.ts',
-  // M7 Wave 2B：`integration.ts` 拆出的回归 TAP 判据纯模块。合流门禁靠它判定
-  // 「回归测试到底跑过、跑绿了几份」，把它移出 TCB 就等于让候选自己起草判据——
-  // 只要放宽解析规则（漏认 `not ok`、忽略 skip/TODO、少算计数），全量回归就能
-  // 假绿通过合流准入。属于合并准入信任边界，与 `integration.ts` 同等钉死。
-  'src/orchestration/tap-parser.ts',
-  // M5 Wave 3A-Fix（P1-11）：M5 控制面的另外两块同样在信任边界上，缺一块整条链就断：
-  //  - `track-preview.ts` 负责把开发版本起在自己的端口 / schema / 产物目录上。改它就能
-  //    让预览写进 public 或生产端口，把「互不干扰的并行试跑」变成线上事故；
-  //  - `dev-tracks.ts` 是轨道与批次的唯一写入口与准入守卫。改它就能把任意轨道标成
-  //    verified / integrated，让未评审的代码拿到合法通行证。
-  'src/orchestration/track-preview.ts',
-  'src/postgres/dev-tracks.ts',
   'src/execution/external-action.ts',
   'src/execution/authority-adapters.ts',
-  // M4 Wave 3A（P1-11）：开放领域插件目录 `plugins/<id>/`（`plugin.json` 清单 +
-  // `run.mjs` 入口）是运行期执行面。它与可变 Harness 层不同，不在任何 RSI 作用域
-  // 白名单内，只能由人工工单修改；一旦候选能改写入口或清单里的 `entrySha256`，
-  // 就能绕过插件审查，把任意代码塞进平台执行链。因此整个目录前缀列为 TCB 红线。
-  'plugins/',
   'migrations/',
   '.claude/',
 ];

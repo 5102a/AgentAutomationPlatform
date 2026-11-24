@@ -34,7 +34,7 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
     // 文案，缺迁移号这一条对运维最有用的信息会被抹掉。响应体只有 `message` 一个字段，
     // 与既有 500 形状一致（成功体仍然是逐字段不变的 `{ ok, release }`）。
     const requiredVersions = requiredMigrationVersions({
-      autoPolicy: context.autoPolicy, workers: context.workers, devTracks: context.devTracks,
+      workers: context.workers,
     });
     const installed = new Set((await tasks.pool.query<{ version: number }>(
       'SELECT version FROM schema_migrations WHERE version = ANY($1::int[])', [requiredVersions],

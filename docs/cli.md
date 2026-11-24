@@ -4,8 +4,8 @@
 
 AAP 采用 **SDK 为核心、CLI 为薄接入层** 的清晰分层设计：
 
-- **程序接入（核心）**：[`@aap/sdk`](../packages/sdk/src/index.ts) 封装全部 HTTP 控制面、工作流发现、派单、审批、上下文、策略、并发档位、开发轨道、集成批次与 SSE 事件流。
-- **命令行接入（CLI-First）**：[`src/cli/index.ts`](../src/cli/index.ts) 作为面向终端、脚本与外部 Agent 的统一命令行入口（`aap`），**所有业务与控制面命令一律通过 `@aap/sdk` 调用**，本机进程与不可变发版命令通过 `scripts/windows.pyw` 无控制台隐藏链执行。
+- **程序接入（核心）**：[`@aap/sdk`](../packages/sdk/src/index.ts) 封装全部 HTTP 控制面、工作流发现、派单、审批、上下文、Worker 池与 SSE 事件流。
+- **命令行接入（CLI-First）**：[`src/cli/index.ts`](../src/cli/index.ts) 作为面向终端、脚本与外部 Agent 的统一命令行入口（`aap`），**所有业务与控制面命令一律通过 `@aap/sdk` 调用**（含 `aap status --watch` 终端实时任务状态 DAG），本机进程与不可变发版命令通过 `scripts/windows.pyw` 无控制台隐藏链执行。
 
 任何外部系统既可以直接依赖 `@aap/sdk` 编程接入，也可以直接通过 `aap <命令> --json` 以命令行方式无侵入接入，两者语义完全同源。
 
@@ -42,10 +42,10 @@ node --env-file-if-exists=.env dist/cli/index.js status
 
 ## 全量命令速查
 
-### 1. 平台状态与工作流发现
+### 1. 平台状态（终端实时 DAG）与工作流发现
 
 ```text
-aap status [--json]
+aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--limit N] [--all] [--json]
 aap health [--json]
 aap version [--json]
 aap observability [--json]
@@ -53,6 +53,8 @@ aap workbench [--json]
 aap workflow list [--json]
 aap workflow show <workflowId> [--json]
 ```
+
+> 说明：`aap status` 直接在终端渲染任务委派树与步骤 DAG（`●` 运行、`◉` 待验收、`○` 排队、`✓` 完成、`✗` 失败、`⊘` 退回）；加 `--watch`（或 `-w`）后按 `--interval`（默认 `1500ms`）在 shell 中实时清屏刷新，`--watch --json` 则按 **NDJSON** 每次刷新输出一行快照。
 
 ### 2. 任务全生命周期
 
@@ -67,7 +69,6 @@ aap task rerun-plan <taskId> [--from-version N] [--json]
 aap task rerun <taskId> [--from-version N] [--json]
 aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [--goal <json>] [--json]
 aap task decide <taskId> --decision accept|reject [--version N] [--sha256 <hex>] [--json]
-aap task auto-release <taskId> [--ops-token <token>] [--json]
 aap task preview <taskId> [--version N] [--out <filePath>] [--json]
 aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 ```
@@ -85,37 +86,17 @@ aap context get <taskId> <contextId> --project <projectId> [--json]
 aap context write --scope task|project --scope-id <id> --project <projectId> --key <key> (--payload <json> | --payload-file <path>) [--visibility scoped|project_shared] [--json]
 ```
 
-### 4. 运行态治理（Worker 池、插件、自动放行、并发配置）
+### 4. 运行态治理（Worker 池）
 
 ```text
 aap worker list [--stale-ms N] [--json]
 aap worker drain <workerId> [--json]
 aap worker reap [--stale-ms N] [--json]
-
-aap plugin list [--json]
-
-aap policy list [--json]
-aap policy set <workflow> --enabled|--disabled --min-passes N --max-cost N --by <actor> [--require-clean|--no-require-clean] [--ops-token <token>] [--json]
-aap policy freeze --by <actor> [--reason <text>] [--ops-token <token>] [--json]
-aap policy unfreeze --by <actor> [--ops-token <token>] [--json]
-aap policy audit [--task <taskId>] [--limit N] [--json]
-
-aap concurrency get [--json]
-aap concurrency set (--mode low|medium|high | --config <json> | --config-file <path>) [--json]
-aap concurrency resolve <pointId> [--override <json>] [--json]
 ```
 
-### 5. 并行开发轨道、集成合流与 RSI 治理
+### 5. RSI 治理
 
 ```text
-aap track list [--status <status>] [--base-sha <sha40>] [--limit N] [--json]
-aap track create (--input <json> | --input-file <path>) [--idempotency-key <key>] [--json]
-aap track preview-start <trackId> [--keep-schema] [--json]
-aap track preview-stop <trackId> [--no-drop-schema] [--json]
-
-aap integration list [--status <status>] [--limit N] [--json]
-aap integration create --batch-key <key> --track <trackKey> [--track <trackKey> ...] [--base-sha <sha40>] [--idempotency-key <key>] [--json]
-
 aap rsi status | improvements | roadmap | tracks [--json]
 aap rsi audit-proposal (--proposal <json> | --proposal-file <path>) [--json]
 aap rsi proposals [--limit N] [--json]
@@ -130,8 +111,8 @@ aap rsi approve-proposal <proposalId> --by <approver> [--ops-token <token>] [--j
 ```text
 aap service start [--no-wait] [--wait-ms N] [--json]
 aap service stop [--no-wait] [--wait-ms N] [--json]
-aap service build | test | browser-test | docs-check | harness-check | check-config | migrate [--json]
-aap release status | pack | verify | activate | rollback | uig-status | uig-pack | uig-verify | uig-activate | uig-rollback [options] [--json]
+aap service build | test | docs-check | harness-check | check-config | migrate [--json]
+aap release status | pack | verify | activate | rollback [options] [--json]
 aap backup --out <dir> [--json]
 aap restore --from <dir> --artifacts <dir> [--json]
 ```

@@ -488,7 +488,7 @@ def active_release(verify):
     if not isinstance(entry, dict):
         raise RuntimeError("Active release manifest has no entry points")
     main = release_file(folder, entry.get("main"))
-    ui = release_file(folder, entry.get("ui"))
+    ui = release_file(folder, entry["ui"]) if entry.get("ui") else None
     return {"sha": sha, "folder": folder, "manifest": manifest, "main": main, "ui": ui}
 
 
@@ -1441,7 +1441,7 @@ class Supervisor:
             if role == "api":
                 self.state["apiLogOffset"] = stream.tell()
                 ui_release = uig_release or release
-                if ui_release:
+                if ui_release and ui_release.get("ui"):
                     env["AAP_UI_DIR"] = str(ui_release["ui"].parent)
                 if release:
                     cwd = release["folder"]
@@ -1763,8 +1763,6 @@ def run_tool(mode, args, log):
     if mode == "build":
         run(tool_node(config, ROOT / "node_modules/typescript/lib/tsc.js", "--build", "tsconfig.build.json"),
             log, check=True)
-        run(tool_node(config, ROOT / "node_modules/vite/bin/vite.js", "build", "--config", "apps/uig/vite.config.ts"),
-            log, check=True)
     elif mode == "test":
         argv = shlex.split(json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]["test"])
         if argv[:2] != ["node", "--test"]:
@@ -1776,8 +1774,6 @@ def run_tool(mode, args, log):
         run(tool_node(config, ROOT / "scripts/aap-backup.mjs", mode, *args), log, check=True)
     elif mode in ("docs-check", "harness-check"):
         run(node_command(config, ROOT / f"scripts/check-{mode.removesuffix('-check')}.mjs"), log, check=True)
-    elif mode == "browser-test":
-        run(tool_node(config, "tests/browser.e2e.ts"), log, check=True)
     else:
         raise ValueError(f"Unexpected command: {mode}")
 

@@ -26,7 +26,6 @@ import { emitJson, emitResult, renderTable, shortId } from '../format.ts';
  * - `aap task rerun <taskId> --from-version N`
  * - `aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [--goal <json> | --goal-file <path>]`
  * - `aap task decide <taskId> --decision accept|reject [--version N] [--sha256 <hex>]`
- * - `aap task auto-release <taskId>`
  * - `aap task preview <taskId> [--version N] [--out <filePath>]`
  * - `aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal]`
  */
@@ -245,17 +244,6 @@ export async function runTaskCommand(
     return;
   }
 
-  if (sub === 'auto-release') {
-    const id = requireArg(rest[0], 'taskId');
-    const view = await ctx.client.evaluateAutoRelease(id);
-    emitResult(
-      ctx,
-      view,
-      `自动放行评估：${view.decision}（allowed=${view.allowed}）\n当前状态：${view.status} · 连续达标：${view.consecutivePasses} · 成本：${view.estimatedCostMinor}\n原因：${view.reason}`,
-    );
-    return;
-  }
-
   if (sub === 'preview') {
     const id = requireArg(rest[0], 'taskId');
     let version = flagInt(args, 'version');
@@ -330,7 +318,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、tree、trace、routing、rerun-plan、rerun、replan、decide、auto-release、preview、watch`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、tree、trace、routing、rerun-plan、rerun、replan、decide、preview、watch`,
   );
 }
 

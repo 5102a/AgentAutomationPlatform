@@ -15,7 +15,6 @@ import {
 } from '../src/server/release-info.ts';
 import { migrate } from '../src/postgres/migrate.ts';
 import { PgTasks } from '../src/postgres/tasks.ts';
-import { buildPreviewEnv } from '../src/orchestration/track-preview.ts';
 import { activateUigRelease, packUigRelease, releasesRoot } from '../scripts/aap-release.mjs';
 
 /**
@@ -185,24 +184,6 @@ test('M6 readUigReleaseInfo：文件不存在或不是合法 JSON 时返回 null
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
-});
-
-test('M6 buildPreviewEnv：预览实例使用自己的 UIG 指针，绝不继承宿主生产通道', () => {
-  const hostPointer = join(tmpAbs('host'), '.local', 'releases', 'uig-active.json');
-  const env = buildPreviewEnv(
-    { AAP_UIG_ACTIVE_FILE: hostPointer, KEEP: 'yes' },
-    { databaseUrl: 'postgresql://u:p@127.0.0.1:5432/db', port: 18999,
-      artifactDir: tmpAbs('preview-artifacts'), schema: 'aap_preview_abcd', pluginsDir: null },
-  );
-  assert.equal(env.AAP_UIG_ACTIVE_FILE, join(tmpAbs('preview-artifacts'), 'uig-active.json'));
-  assert.notEqual(env.AAP_UIG_ACTIVE_FILE, hostPointer);
-  assert.equal(env.KEEP, 'yes');
-  // 显式注入仍可覆盖（预览自己的夹具目录），这是有意留出的唯一入口。
-  const injected = buildPreviewEnv({}, {
-    databaseUrl: null, port: 1, artifactDir: tmpAbs('x'), schema: 'aap_preview_abcd', pluginsDir: null,
-    extra: { AAP_UIG_ACTIVE_FILE: join(tmpAbs('fixture'), 'uig-active.json') },
-  });
-  assert.equal(injected.AAP_UIG_ACTIVE_FILE, join(tmpAbs('fixture'), 'uig-active.json'));
 });
 
 // ---------------------------------------------------------------------------

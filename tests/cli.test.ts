@@ -32,7 +32,6 @@ test('CLI 架构分层红线：业务与控制面命令只经 @aap/sdk，不直�
     'src/cli/commands/tasks.ts',
     'src/cli/commands/decisions.ts',
     'src/cli/commands/runtime.ts',
-    'src/cli/commands/delivery.ts',
     'src/cli/commands/rsi.ts',
   ];
   for (const file of files) {
@@ -162,11 +161,8 @@ test('SDK 路由覆盖一致性守卫：服务端全部 /api/v1 路由均在 @aa
     'src/server/http.ts',
     'src/server/routes/runtime.ts',
     'src/server/routes/tasks.ts',
-    'src/server/routes/auto-policy.ts',
     'src/server/routes/workers.ts',
-    'src/server/routes/dev-tracks.ts',
     'src/server/routes/optimizer.ts',
-    'src/server/routes/concurrency.ts',
   ];
   const routes = new Set<string>();
   for (const file of routeFiles) {
@@ -175,7 +171,7 @@ test('SDK 路由覆盖一致性守卫：服务端全部 /api/v1 路由均在 @aa
       routes.add(match[1]!);
     }
   }
-  assert.ok(routes.size >= 40, `应发现至少 40 条 /api/v1 路由，实际 ${routes.size}`);
+  assert.ok(routes.size >= 22, `应发现至少 22 条 /api/v1 路由，实际 ${routes.size}`);
   // 校验每条路由的静态关键段在 SDK 中均有体现（动态参数 :id / :workflow / :version / :contextId 映射为拼接段）
   for (const route of routes) {
     const staticSegments = route
@@ -198,7 +194,7 @@ test('runCli：--help 与无参数均返回 0 并打印帮助', async () => {
   assert.match(io.out, /@aap\/sdk/);
 });
 
-test('runCli：通过注入 fetch 走完整 @aap/sdk 链路（health / workflow / task / policy / concurrency / watch）', async () => {
+test('runCli：通过注入 fetch 走完整 @aap/sdk 链路（health / workflow / task / rsi ops-token / watch）', async () => {
   const seenHeaders: Array<{ url: string; method: string; opsToken: string | null }> = [];
   const sseBody = [
     'retry: 1000',
@@ -228,16 +224,11 @@ test('runCli：通过注入 fetch 走完整 @aap/sdk 链路（health / workflow 
     if (path === '/api/v1/tasks' && init?.method === 'POST') {
       return Response.json({ id: '11111111-1111-4111-8111-111111111111' }, { status: 201 });
     }
-    if (path === '/api/v1/auto-policies/freeze' && init?.method === 'POST') {
-      return Response.json({ globalFreeze: true, updatedCount: 2 });
-    }
-    if (path === '/api/v1/concurrency-profile' && init?.method === 'PUT') {
+    if (path === '/api/v1/rsi/optimizer/proposals/prop-1/approve' && init?.method === 'POST') {
       return Response.json({
-        config: { mode: 'high' },
-        presets: {},
-        points: [],
-        updatedAt: '2026-11-24T00:00:00.000Z',
-        source: 'configured',
+        proposalId: 'prop-1', proposalDigest: 'd'.repeat(64), kind: 'prompt', verdict: 'accepted',
+        requiresHumanApproval: true, reasons: [], approved: true, approver: 'tester',
+        approvedAt: '2026-11-24T00:00:00.000Z', createdAt: '2026-11-24T00:00:00.000Z',
       });
     }
     if (path === '/api/v1/tasks/11111111-1111-4111-8111-111111111111/events') {
@@ -282,21 +273,16 @@ test('runCli：通过注入 fetch 走完整 @aap/sdk 链路（health / workflow 
   );
   assert.equal(JSON.parse(io3.out).id, '11111111-1111-4111-8111-111111111111');
 
-  // 4. policy freeze 必须透传 --ops-token 到 x-aap-ops-token
+  // 4. rsi approve-proposal 必须透传 --ops-token 到 x-aap-ops-token
   const io4 = capture();
   assert.equal(
-    await runCli(['policy', 'freeze', '--by', 'tester', '--ops-token', 'secret-ops-1', '--json'], { ...io4, fetch: mockFetch }),
+    await runCli(['rsi', 'approve-proposal', 'prop-1', '--approver', 'tester', '--ops-token', 'secret-ops-1', '--json'], { ...io4, fetch: mockFetch }),
     EXIT_OK,
   );
-  const freezeReq = seenHeaders.find(item => item.url.endsWith('/api/v1/auto-policies/freeze'));
-  assert.equal(freezeReq?.opsToken, 'secret-ops-1');
+  const approveReq = seenHeaders.find(item => item.url.endsWith('/api/v1/rsi/optimizer/proposals/prop-1/approve'));
+  assert.equal(approveReq?.opsToken, 'secret-ops-1');
 
-  // 5. concurrency set --mode high
-  const io5 = capture();
-  assert.equal(await runCli(['concurrency', 'set', '--mode', 'high', '--json'], { ...io5, fetch: mockFetch }), EXIT_OK);
-  assert.equal(JSON.parse(io5.out).config.mode, 'high');
-
-  // 6. task watch --until-terminal --no-reconnect --json（走 SDK watchTaskEvents）
+  // 5. task watch --until-terminal --no-reconnect --json（走 SDK watchTaskEvents）
   const io6 = capture();
   assert.equal(
     await runCli([
@@ -309,7 +295,7 @@ test('runCli：通过注入 fetch 走完整 @aap/sdk 链路（health / workflow 
   assert.equal(events.length, 2);
   assert.equal(events[1]!.kind, 'task.review');
 
-  // 7. 503 返回 EXIT_API_SERVER (4)
+  // 6. 503 返回 EXIT_API_SERVER (4)
   const io7 = capture();
   assert.equal(await runCli(['worker', 'list', '--json'], { ...io7, fetch: mockFetch }), EXIT_API_SERVER);
   assert.equal(JSON.parse(io7.err).status, 503);
@@ -355,7 +341,21 @@ test('runCli：错误退出码映射（用法 2 / 4xx 3 / 网络 5）与 service
   assert.equal(ApiError.name, 'ApiError');
 });
 
-test('runCli：覆盖全部控制面命令域（status/inbox/approval/context/plugin/track/integration/rsi）', async () => {
+test('runCli：覆盖全部控制面命令域（status DAG / --watch / inbox / approval / context / rsi）', async () => {
+  const sampleTaskId = '11111111-1111-4111-8111-111111111111';
+  const sampleTask = {
+    id: sampleTaskId,
+    title: '状态观测任务',
+    workflow: 'local.jsonl-summary.v1',
+    status: 'running',
+    version: 1,
+    input: {},
+    updatedAt: '2026-11-24T00:00:00.000Z',
+  };
+  const sampleSteps = [
+    { id: 's1', key: 'parse', status: 'done', version: 1, attempt: 1, output: null, error: null, upstreamIds: [] },
+    { id: 's2', key: 'summarize', status: 'running', version: 1, attempt: 1, output: null, error: null, upstreamIds: ['s1'] },
+  ];
   const mockFetch: typeof fetch = async (input, init) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const { pathname } = new URL(url);
@@ -364,7 +364,7 @@ test('runCli：覆盖全部控制面命令域（status/inbox/approval/context/pl
     if (pathname === '/api/v1/observability') {
       return Response.json({
         generatedAt: '2026-11-24T00:00:00.000Z',
-        tasks: { total: 1, byStatus: { queued: 0, running: 0, review: 1, delivered: 0, rejected: 0, failed: 0 } },
+        tasks: { total: 1, byStatus: { queued: 0, running: 1, review: 0, delivered: 0, rejected: 0, failed: 0 } },
         roadmap: [],
         activePhase: null,
         workOrders: [],
@@ -374,22 +374,19 @@ test('runCli：覆盖全部控制面命令域（status/inbox/approval/context/pl
     if (pathname === '/api/v1/inbox') {
       return Response.json({ generatedAt: '2026-11-24T00:00:00.000Z', pendingApprovals: [], pendingReviews: [], totalPending: 0 });
     }
+    if (pathname === '/api/v1/tasks') return Response.json([sampleTask]);
+    if (pathname === `/api/v1/tasks/${sampleTaskId}/tree`) {
+      return Response.json({
+        task: sampleTask,
+        root: { task: sampleTask, delivery: null, steps: sampleSteps, dependencies: [], delegation: null, children: [] },
+        dependencies: [],
+        delegations: [],
+        children: [],
+        totalTasks: 1,
+        maxDepth: 0,
+      });
+    }
     if (pathname === '/api/v1/approvals') return Response.json([]);
-    if (pathname === '/api/v1/plugins') return Response.json({ plugins: [], rejected: [] });
-    if (pathname === '/api/v1/dev-tracks') {
-      return Response.json({
-        tracks: [],
-        summary: { total: 0, byStatus: { developing: 0, verifying: 0, verified: 0, rework_required: 0, abandoned: 0, integrated: 0 } },
-        stableReleaseSha: null,
-      });
-    }
-    if (pathname === '/api/v1/integrations') {
-      return Response.json({
-        batches: [],
-        summary: { total: 0, byStatus: { pending: 0, gating: 0, merging: 0, regressing: 0, ready_for_release: 0, released: 0, failed: 0, aborted: 0 } },
-        stableReleaseSha: null,
-      });
-    }
     if (pathname === '/api/v1/rsi/optimizer/tracks') {
       return Response.json({
         tracks: [],
@@ -408,11 +405,10 @@ test('runCli：覆盖全部控制面命令域（status/inbox/approval/context/pl
 
   for (const argv of [
     ['status'],
+    ['status', sampleTaskId],
+    ['status', '--watch', '--interval', '200', '--max-ticks', '1'],
     ['inbox'],
     ['approval', 'list', '--status', 'pending'],
-    ['plugin', 'list'],
-    ['track', 'list'],
-    ['integration', 'list'],
     ['rsi', 'tracks'],
     ['context', 'write', '--scope', 'project', '--scope-id', 'p1', '--project', 'p1', '--key', 'k1', '--payload', '{"a":1}'],
   ]) {
@@ -420,6 +416,9 @@ test('runCli：覆盖全部控制面命令域（status/inbox/approval/context/pl
     const code = await runCli(argv, { ...io, fetch: mockFetch });
     assert.equal(code, EXIT_OK, `命令 ${argv.join(' ')} 失败：${io.err}`);
     assert.ok(io.out.length > 0);
+    if (argv[0] === 'status') {
+      assert.match(io.out, /parse \[✓\] ──▶ summarize \[●\]/);
+    }
   }
 });
 
@@ -432,6 +431,10 @@ test('runCli：枚举/非负整数边界在进程内挡成 exit 2，且不发任
 
   // 每条命令都必须因入参非法而失败，且 stderr 是 usage_error（不是 sdk 透传的 4xx）
   const cases: ReadonlyArray<readonly string[]> = [
+    // status 整数边界
+    ['status', '--limit', '0'],
+    ['status', '--limit', '51'],
+    ['status', '--interval', '100'],
     // approval / context 枚举
     ['approval', 'list', '--status', 'bogus'],
     ['approval', 'decide', '11111111-1111-4111-8111-111111111111', '--decision', 'maybe'],
@@ -439,20 +442,10 @@ test('runCli：枚举/非负整数边界在进程内挡成 exit 2，且不发任
     ['context', 'list', '11111111-1111-4111-8111-111111111111', '--project', 'p1', '--scope', 'everything'],
     ['context', 'write', '--scope', 'project', '--scope-id', 'p1', '--project', 'p1', '--key', 'k1',
       '--payload', '{"a":1}', '--visibility', 'public'],
-    // worker / policy / concurrency 整数与枚举
+    // worker 整数边界
     ['worker', 'list', '--stale-ms', '0'],
     ['worker', 'reap', '--stale-ms', '-5'],
-    ['policy', 'set', 'wf', '--enabled', '--min-passes', '0', '--max-cost', '1', '--by', 'op'],
-    ['policy', 'set', 'wf', '--enabled', '--min-passes', '101', '--max-cost', '1', '--by', 'op'],
-    ['policy', 'set', 'wf', '--enabled', '--max-cost', '1', '--by', 'op'],
-    ['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '-1', '--by', 'op'],
-    ['policy', 'audit', '--limit', '0'],
-    ['policy', 'audit', '--limit', '1001'],
-    ['concurrency', 'set', '--mode', 'custom'],
-    // track / integration / rsi
-    ['track', 'list', '--status', 'done'],
-    ['track', 'list', '--limit', '201'],
-    ['integration', 'list', '--status', 'done'],
+    // rsi
     ['rsi', 'proposals', '--limit', '501'],
     ['rsi', 'proposals', '--limit', '0'],
   ];
@@ -472,33 +465,13 @@ test('runCli：合法边界值原样送到 @aap/sdk（含端点值），枚举�
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     seen.push(new URL(url).pathname + new URL(url).search);
     const { pathname } = new URL(url);
-    if (pathname === '/api/v1/dev-tracks') {
-      return Response.json({
-        tracks: [],
-        summary: { total: 0, byStatus: { developing: 0, verifying: 0, verified: 0, rework_required: 0, abandoned: 0, integrated: 0 } },
-        stableReleaseSha: null,
-      });
-    }
-    if (pathname === '/api/v1/integrations') {
-      return Response.json({
-        batches: [],
-        summary: { total: 0, byStatus: { pending: 0, gating: 0, merging: 0, regressing: 0, ready_for_release: 0, released: 0, failed: 0, aborted: 0 } },
-        stableReleaseSha: null,
-      });
-    }
     if (pathname === '/api/v1/approvals') return Response.json([]);
-    if (pathname === '/api/v1/auto-policies/audit') {
-      return Response.json({ entries: [] });
-    }
     if (pathname === '/api/v1/rsi/optimizer/proposals') return Response.json({ proposals: [] });
     return Response.json({ message: `unmocked ${pathname}` }, { status: 404 });
   };
 
   for (const argv of [
-    ['track', 'list', '--status', 'rework_required', '--limit', '200'],
-    ['integration', 'list', '--status', 'ready_for_release', '--limit', '1'],
     ['approval', 'list', '--status', 'all'],
-    ['policy', 'audit', '--limit', '1000'],
     ['rsi', 'proposals', '--limit', '500'],
   ]) {
     const io = capture();
@@ -507,56 +480,8 @@ test('runCli：合法边界值原样送到 @aap/sdk（含端点值），枚举�
   }
 
   // 断言查询串按原样透传到 SDK → HTTP，枚举与端点值都没有被 CLI 二次加工
-  assert.ok(seen.includes('/api/v1/dev-tracks?status=rework_required&limit=200'), seen.join('\n'));
-  assert.ok(seen.includes('/api/v1/integrations?status=ready_for_release&limit=1'), seen.join('\n'));
   assert.ok(seen.includes('/api/v1/approvals?status=all'), seen.join('\n'));
-  assert.ok(seen.includes('/api/v1/auto-policies/audit?limit=1000'), seen.join('\n'));
   assert.ok(seen.includes('/api/v1/rsi/optimizer/proposals?limit=500'), seen.join('\n'));
-});
-
-test('runCli：policy set 的成对开关按「是否显式给出」判定，而非按取值', async () => {
-  const bodies: Array<{ path: string; method: string; body: string }> = [];
-  const mockFetch: typeof fetch = async (input, init) => {
-    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
-    const { pathname } = new URL(url);
-    bodies.push({ path: pathname, method: init?.method ?? 'GET', body: String(init?.body ?? '') });
-    return Response.json({
-      workflow: 'wf', enabled: true, minConsecutivePasses: 1, maxCostMinor: 0,
-      requireCleanVerification: true, emergencyFreeze: false, updatedBy: 'op',
-      updatedAt: '2026-11-24T00:00:00.000Z',
-    });
-  };
-
-  // 1. 两侧都不给 → 不下发这两个字段（服务端沿用既有值）
-  const io1 = capture();
-  assert.equal(
-    await runCli(['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '0', '--by', 'op', '--json'],
-      { ...io1, fetch: mockFetch }),
-    EXIT_OK,
-  );
-  const minimal = JSON.parse(bodies.at(-1)!.body);
-  assert.equal('requireCleanVerification' in minimal, false);
-  assert.equal('emergencyFreeze' in minimal, false);
-
-  // 2. --require-clean=false 是「显式给出」，必须下发 false 而不是被当成没给
-  const io2 = capture();
-  assert.equal(
-    await runCli(['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '0', '--by', 'op',
-      '--require-clean=false', '--emergency-freeze=false', '--json'], { ...io2, fetch: mockFetch }),
-    EXIT_OK,
-  );
-  const explicit = JSON.parse(bodies.at(-1)!.body);
-  assert.equal(explicit.requireCleanVerification, false);
-  assert.equal(explicit.emergencyFreeze, false);
-
-  // 3. --no-require-clean 优先于 --require-clean（成对开关的否定侧）
-  const io3 = capture();
-  assert.equal(
-    await runCli(['policy', 'set', 'wf', '--enabled', '--min-passes', '1', '--max-cost', '0', '--by', 'op',
-      '--require-clean', '--no-require-clean', '--json'], { ...io3, fetch: mockFetch }),
-    EXIT_OK,
-  );
-  assert.equal(JSON.parse(bodies.at(-1)!.body).requireCleanVerification, false);
 });
 
 test('SDK 浏览器纯净度红线：packages/sdk/src 严禁导入任何 node:* 内置模块', () => {

@@ -551,7 +551,7 @@ createIntegration(input, idempotencyKey?)  -> IntegrationBatchView
 
 ### 5.3 `apps/uig/src/dev-tracks-panel.tsx`
 
-严格只依赖 `@aap/sdk`（`apps/uig` 不导入 `src/`，[check-harness.mjs](../scripts/check-harness.mjs) 的 UIG 红线继续生效）。与既有 [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx) 同型：
+严格只依赖 `@aap/sdk`（`apps/uig` 不导入 `src/`，[check-harness.mjs](../scripts/check-harness.mjs) 的 UIG 红线继续生效）。与既有 platform-runtime-panel.tsx 同型：
 
 - **默认折叠，折叠态零请求**。展开后才并发读取三块数据。
 - **三块独立三态**（`data | loading | failed`），任一块失败即显示「状态未知（读取失败）」，**绝不把失败渲染成空列表**——运维会以为「没有开发版本」，而真相是「读不到」。
@@ -560,7 +560,7 @@ createIntegration(input, idempotencyKey?)  -> IntegrationBatchView
   2. **并行开发版本**：表格展示 `trackKey` / 状态 / `headSha`（短）/ 评审结论（`readyToMerge` + P0 数）/ 预览状态与启停按钮。**未知态禁用启停按钮**（fail-closed，与 M4 的 Worker 块同口径）。
   3. **集成批次与全量回归报告**：批次状态、`attempt`、合流顺序、六类门禁逐项结果（`passed` / `failed` / `skipped` 三态，`skipped` 显式标红而不是灰色），以及 `lastError`。
 - `POST` 类操作按钮在请求进行中禁用并显示「进行中」，失败回显稳定原因码（不渲染堆栈）。
-- 验收：跨家族 Mode B 物理盲审（`blocked: false, findings: []`）+ [tests/browser.e2e.ts](../tests/browser.e2e.ts) 真实浏览器实测，断言 `pageErrors` 为空、折叠态网络请求数为 0、展开后三块各自渲染、读取失败时出现「状态未知」而不是空表格，并产出新的 UIG 指标（`devTracksPanelMs`）。
+- 验收：跨家族 Mode B 物理盲审（`blocked: false, findings: []`）+ tests/browser.e2e.ts 真实浏览器实测，断言 `pageErrors` 为空、折叠态网络请求数为 0、展开后三块各自渲染、读取失败时出现「状态未知」而不是空表格，并产出新的 UIG 指标（`devTracksPanelMs`）。
 
 ### 5.4 板块 ④ 独立验收
 
@@ -692,11 +692,11 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | ① 并发默认值 | `DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 40`、`WORKER_MAX_CONCURRENCY = 64` 不变 | 单进程 64 是硬天花板，整机 40 是建议值 |
 | ① 盲测并发上限 | [bench-types.ts](../src/rsi/bench-types.ts) 的 `MAX_PG_CONCURRENCY = 16` / `MAX_NON_PG_CONCURRENCY = 40` | 默认值仍从 1 起步，上限放开不等于默认放开 |
 | ② 迁移 `015` | [015_feature_tracks_and_integration.sql](../migrations/015_feature_tracks_and_integration.sql) | 纯 Expand：只新建 `dev_tracks` / `integration_batches` 两表及其索引，零修改旧表；`check-migration-safety.mjs` 对 `001`–`015` 零违规 |
-| ② 开发版本仓储 | [dev-tracks.ts](../src/postgres/dev-tracks.ts) 的 `PgDevTracks` | 状态机 `DEV_TRACK_TRANSITIONS` / `INTEGRATION_TRANSITIONS`；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` fail-closed；咨询锁 `(92614014, 1)` |
-| ② 隔离预览引擎 | [track-preview.ts](../src/orchestration/track-preview.ts) 的 `TrackPreviewManager` | 三重隔离（端口 / schema / 产物目录）；`MAX_PREVIEW_INSTANCES` 默认 4 / 上限 8；`windowsHide` + `stdin` 排水 + `taskkill /T /F` 树杀 |
-| ③ 集成合流 | [integration.ts](../src/orchestration/integration.ts) | `integration:main` 资源锁、`MAX_REINTEGRATION_ROUNDS = 2`、`MAX_BATCH_TRACKS = 16`、六项 `REQUIRED_PRE_RELEASE_GATES`、`git update-ref` CAS、`releaseActivated: false`；TCB 内 |
+| ② 开发版本仓储 | `dev-tracks.ts` 的 `PgDevTracks` | 状态机 `DEV_TRACK_TRANSITIONS` / `INTEGRATION_TRANSITIONS`；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` fail-closed；咨询锁 `(92614014, 1)` |
+| ② 隔离预览引擎 | `track-preview.ts` 的 `TrackPreviewManager` | 三重隔离（端口 / schema / 产物目录）；`MAX_PREVIEW_INSTANCES` 默认 4 / 上限 8；`windowsHide` + `stdin` 排水 + `taskkill /T /F` 树杀 |
+| ③ 集成合流 | `integration.ts` | `integration:main` 资源锁、`MAX_REINTEGRATION_ROUNDS = 2`、`MAX_BATCH_TRACKS = 16`、六项 `REQUIRED_PRE_RELEASE_GATES`、`git update-ref` CAS、`releaseActivated: false`；TCB 内 |
 | ④ HTTP/SDK | [http.ts](../src/server/http.ts) / [SDK](../packages/sdk/src/index.ts) | 六条路由 + 六个 SDK 方法；未装配对应仓储 503；集成 handler 超时 `REGRESSION_TIMEOUT_MS + 120s` |
-| ④ UIG | [dev-tracks-panel.tsx](../apps/uig/src/dev-tracks-panel.tsx) | 仅经 `@aap/sdk`、默认折叠零请求、三块独立三态 fail-closed |
+| ④ UIG | `dev-tracks-panel.tsx` | 仅经 `@aap/sdk`、默认折叠零请求、三块独立三态 fail-closed |
 
 ### 9.2 与设计稿的差异（实现口径，需按此核对）
 

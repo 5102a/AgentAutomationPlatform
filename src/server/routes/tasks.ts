@@ -27,7 +27,7 @@ import {
 //
 // 这一组保持既有的「本机同源浏览器或 `x-aap-client: sdk`」语义，**不**挂高危凭据：
 // 它们是平台常规作业，而不是「一次点击改变生产放行行为」的运维动作。高危动作只在
-// `auto-policy.ts` 与 `optimizer.ts` 两个域里单独守（见 `denyOps`）。
+// `optimizer.ts` 里单独守（见 `denyOps`）。
 // ---------------------------------------------------------------------------
 
 const idParams = Type.Object({ id: uuid });

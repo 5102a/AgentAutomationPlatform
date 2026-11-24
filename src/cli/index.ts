@@ -25,16 +25,7 @@ import {
   runContextCommand,
   runInbox,
 } from './commands/decisions.ts';
-import {
-  runConcurrencyCommand,
-  runPluginCommand,
-  runPolicyCommand,
-  runWorkerCommand,
-} from './commands/runtime.ts';
-import {
-  runIntegrationCommand,
-  runTrackCommand,
-} from './commands/delivery.ts';
+import { runWorkerCommand } from './commands/runtime.ts';
 import { runRsiCommand } from './commands/rsi.ts';
 import {
   runBackupCommand,
@@ -63,32 +54,28 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   -h, --help            查看帮助信息
 
 命令域：
-  status                平台综合状态（健康 + 发行版本 + 遥测 + 待我决定）
+  status [taskId]       终端实时状态 DAG（健康 + 遥测 + 待我决定 + 任务/步骤 DAG）
+                        选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
   health                健康探针与迁移完整性
-  version               主发行与 UIG 独立通道版本
+  version               发行版本信息
   observability         任务分布、连接池水位与路线图遥测
   workbench             查看工作台快照
   workflow              工作流发现：list | show <workflowId>
   task                  任务管理：list | get | submit | tree | trace | routing | rerun-plan |
-                        rerun | replan | decide | auto-release | preview | watch
+                        rerun | replan | decide | preview | watch
   inbox                 查看「待我决定」收件箱（待审批 + 待验收）
   approval              人工审批：list | decide <approvalId>
   context               共享上下文：list | get | write
   worker                多 Worker 池：list | drain <workerId> | reap
-  plugin                领域插件目录：list
-  policy                自动放行策略：list | set | freeze | unfreeze | audit
-  concurrency           并发档位配置中心：get | set | resolve <pointId>
-  track                 多版本开发轨道：list | create | preview-start | preview-stop
-  integration           集成合流批次：list | create
   rsi                   自迭代治理：status | improvements | roadmap | tracks |
                         audit-proposal | proposals | record-proposal | approve-proposal
   service               本机服务启停（Windows、Linux、macOS）
                         start [--no-wait] [--wait-ms N] 默认等待本实例就绪
                         stop  [--no-wait] [--wait-ms N] 默认等待本实例停止
                         --no-wait 仅等待本机监督器受理请求
-                        其他子命令：build | test | browser-test | docs-check |
-                        harness-check | check-config | migrate
-  release               不可变发行管理：status | pack | verify | activate | rollback | uig-*
+                        其他子命令：build | test | docs-check | harness-check |
+                        check-config | migrate
+  release               不可变发行管理：status | pack | verify | activate | rollback
   backup / restore      隔离数据备份与恢复
 
 退出码：
@@ -97,8 +84,8 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 
 const CLI_DOMAINS = [
   'status', 'health', 'version', 'observability', 'workbench', 'workflow',
-  'task', 'inbox', 'approval', 'context', 'worker', 'plugin', 'policy',
-  'concurrency', 'track', 'integration', 'rsi', 'service', 'release', 'backup', 'restore',
+  'task', 'inbox', 'approval', 'context', 'worker',
+  'rsi', 'service', 'release', 'backup', 'restore',
 ] as const;
 
 const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore']);
@@ -111,6 +98,7 @@ export interface RunCliOptions {
   readonly client?: AapClient;
   readonly runLauncher?: LauncherRunner;
   readonly stdin?: () => Promise<string>;
+  readonly signal?: AbortSignal;
 }
 
 export function resolveApiUrl(explicit: string | undefined, env: NodeJS.ProcessEnv): string {
@@ -211,6 +199,7 @@ export async function runCli(
       client,
       runLauncher: options.runLauncher ?? createDefaultLauncherRunner(env),
       ...(options.stdin ? { stdin: options.stdin } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
     };
 
     switch (domain) {
@@ -221,7 +210,7 @@ export async function runCli(
         await runVersion(ctx);
         return EXIT_OK;
       case 'status':
-        await runStatus(ctx);
+        await runStatus(ctx, action, parsed);
         return EXIT_OK;
       case 'observability':
       case 'obs':
@@ -252,27 +241,6 @@ export async function runCli(
       case 'worker':
       case 'workers':
         await runWorkerCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'plugin':
-      case 'plugins':
-        await runPluginCommand(ctx, action);
-        return EXIT_OK;
-      case 'policy':
-      case 'policies':
-      case 'auto-policy':
-        await runPolicyCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'concurrency':
-        await runConcurrencyCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'track':
-      case 'tracks':
-      case 'dev-track':
-        await runTrackCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'integration':
-      case 'integrations':
-        await runIntegrationCommand(ctx, action, rest, parsed);
         return EXIT_OK;
       case 'rsi':
         await runRsiCommand(ctx, action, rest, parsed);

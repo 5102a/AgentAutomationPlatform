@@ -3,11 +3,13 @@ import type { Improvement } from '@aap/sdk';
 import { Type } from 'typebox';
 import { Check } from 'typebox/value';
 import { goalBody } from '../contracts.ts';
-import { DEFAULT_PRODUCTION_PORT } from '../orchestration/track-preview.ts';
 import type { Pool } from 'pg';
 import { continuousStages, continuousTopics, isContinuousStage, type ContinuousStage } from './plan.ts';
 import type { TraceReference } from './review.ts';
 import { rsiColumns, type RsiRow } from './store.ts';
+
+/** AAP 生产 API 默认端口。 */
+export const DEFAULT_PRODUCTION_PORT = 8786;
 
 const policySchema = Type.Object({
   objective: goalBody.properties.objective,

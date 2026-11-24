@@ -89,7 +89,7 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 
 **`src/postgres/auto-policy.ts`**：`classifyTask` 纯函数 + `evaluateAutoRelease`。锁域沿用既有分配（`92614009` 共享上下文、`92614010` 审批、`92614011` 共享资源锁），新模块独占 `92614012`。
 
-- **实际落地**：没有 `classifyTask`；导出 [`PgAutoPolicy`](../src/postgres/auto-policy.ts) 类的 `upsertPolicy` / `getPolicy` / `listPolicies` / `readControl` / `freezeAll` / `unfreezeAll` / `listAudit` / `evaluateAutoRelease` / `autoReleaseAtomically`，以及纯函数 `isIrreversibleSideEffect`。判定绑定 `taskId` + `taskVersion` + `workflow`，不由「任务分类」推导。
+- **实际落地**：没有 `classifyTask`；导出 `PgAutoPolicy` 类的 `upsertPolicy` / `getPolicy` / `listPolicies` / `readControl` / `freezeAll` / `unfreezeAll` / `listAudit` / `evaluateAutoRelease` / `autoReleaseAtomically`，以及纯函数 `isIrreversibleSideEffect`。判定绑定 `taskId` + `taskVersion` + `workflow`，不由「任务分类」推导。
 - **锁键**：`AUTO_POLICY_LOCK = 92614012`、`AUTO_POLICY_LOCK_KEY = 1`，**只用一个双参键 `(92614012, 1)`**。单参 `bigint` 锁与双参 `(int, int)` 锁属于不同键空间，混用不会报错、只会让熔断与策略写入互不阻塞；HTTP 层保留同名常量并在模块加载时与仓储逐值比较，写岔立即抛错。
 - **同连接同事务**：`autoReleaseAtomically` 在一条 `PoolClient` 上完成「`pg_advisory_xact_lock(92614012, 1)` → 评估 → 审计 → accept → `COMMIT`」。`PgTasks.decide` 支持传入外部连接（`outer`），不再 BEGIN / COMMIT，事务归属交给持有者；这也消除了「先占一条连接持会话锁、再借第二条连接请求同一把事务锁」在小连接池下的自死锁。
 - **判定顺序（fail-closed）**：硬红线（调用方自报 + 数据库委派子树核查）→ 未启用 → 熔断 → 验收未通过 → 超预算 → 连续达标不足 → 放行；每次判定（含拒绝）都写一条只追加审计。
@@ -235,7 +235,7 @@ M3 之后，AAP 成为自己的研发执行方。边界如下：
 | 子工作流白名单 | `LEAD_SUBTASK_WORKFLOWS = ['local.jsonl-summary.v1', 'local.llm-brief.v1', 'agent.code-worktree.v1', 'agent.code-review.v1']` | [lead.ts](../src/orchestration/lead.ts) |
 | 合流冲突落 `merge_conflict` | 抛 `CodeMergeConflictError`，并把工作树回滚到 `expectedBaseSha` | `mergeVerifiedCommits` |
 | 迁移 013 建 `auto_release_policies` / `auto_release_decisions` / `auto_release_control` | 实际三表为 `auto_release_policies` / `auto_release_control` / `auto_release_audit`；无 `scope_class`、`policy_id`、`window_size`、`budget_cap_minor`、`notes`、`reason_code` | [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) |
-| `evaluateAutoRelease(task, history, policy, control)` 返回 `{decision, reasonCode}` | `PgAutoPolicy.evaluateAutoRelease(EvaluateAutoReleaseInput)` 返回 `AutoReleaseVerdict{allowed, decision, reason, consecutivePasses, estimatedCostMinor, auditId, policy}`；`decision` 为四值枚举 | [auto-policy.ts](../src/postgres/auto-policy.ts) |
+| `evaluateAutoRelease(task, history, policy, control)` 返回 `{decision, reasonCode}` | `PgAutoPolicy.evaluateAutoRelease(EvaluateAutoReleaseInput)` 返回 `AutoReleaseVerdict{allowed, decision, reason, consecutivePasses, estimatedCostMinor, auditId, policy}`；`decision` 为四值枚举 | auto-policy.ts |
 | 自动放行锁 `92614012`（未指明键形态） | 只用双参键 `(92614012, 1)`；HTTP 保留同名常量并在加载时与仓储逐值比对 | `AUTO_POLICY_LOCK` / `AUTO_POLICY_LOCK_KEY` |
 | HTTP `GET /api/v1/auto-release/policies`、`POST /api/v1/auto-release/freeze` | 实际为 `GET /api/v1/auto-policies`、`PUT /api/v1/auto-policies/:workflow`、`POST /api/v1/auto-policies/freeze`、`POST /api/v1/auto-policies/unfreeze`、`GET /api/v1/auto-policies/audit`、`POST /api/v1/tasks/:id/auto-release` | [http.ts](../src/server/http.ts) |
 | Trace 钻取返回 `{ root, nodes, links, gaps }` | 返回 `{ rootTaskId, nodes, externalReceipts, costSummary, truncated, gaps }`；gap 为 8 个下划线枚举 | `TraceTreeSnapshot` |

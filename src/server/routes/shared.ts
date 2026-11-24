@@ -2,23 +2,20 @@ import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { JsonObject, JsonValue } from '@aap/core';
 import type { Pool } from 'pg';
 import type { PgApprovals } from '../../postgres/approvals.ts';
-import type { PgAutoPolicy } from '../../postgres/auto-policy.ts';
 import type { PgSharedContext } from '../../postgres/context.ts';
-import type { PgDevTracks } from '../../postgres/dev-tracks.ts';
 import type { PgRerun } from '../../postgres/rerun.ts';
 import type { PgTasks } from '../../postgres/tasks.ts';
 import type { PgTraceTree } from '../../postgres/trace-tree.ts';
 import type { PgWorkerRegistry } from '../../postgres/workers.ts';
-import type { DomainPluginRegistry } from '../../plugins/registry.ts';
 import type { Source } from '../../mv/source.ts';
 import type { PgRoadmap } from '../../rsi/roadmap.ts';
 import type { WorkflowRegistry } from '../../orchestration/workflow-registry.ts';
 import { opsGuardRequestOf, type OpsGuard } from './auth.ts';
 import type {
-  CreateApiOptions, IntegrationRunner, PreviewEngine, RegisteredWorkflow,
+  CreateApiOptions, RegisteredWorkflow,
 } from './contracts.ts';
 
-export type { CreateApiOptions, IntegrationRunner, PreviewEngine, RegisteredWorkflow };
+export type { CreateApiOptions, RegisteredWorkflow };
 export type { FastifyInstance, FastifyReply, FastifyRequest };
 
 // ---------------------------------------------------------------------------
@@ -52,16 +49,8 @@ export interface ApiContext {
   readonly approvals: PgApprovals;
   readonly rerun: PgRerun;
   readonly traceTree: PgTraceTree | null;
-  readonly autoPolicy: PgAutoPolicy | null;
   readonly workers: PgWorkerRegistry | null;
-  readonly plugins: DomainPluginRegistry | null;
   readonly optimizerPool: Pool | null;
-  readonly devTracks: PgDevTracks | null;
-  readonly previewManager: PreviewEngine | null;
-  readonly integrationRunner: IntegrationRunner | null;
-  readonly integrationRepoRoot: () => string;
-  readonly integrationHandlerTimeoutMs: () => number;
-  readonly resolveRegressionDatabaseUrl: () => string | null;
   readonly roadmap: PgRoadmap;
   /**
    * ACP 母片工作流的持久化键。`/workbench` 的 `workflow` 字段一直是它，与「这次装了
@@ -94,24 +83,20 @@ export type RouteRegistrar = (app: FastifyInstance, context: ApiContext) => void
  */
 export const REQUIRED_MIGRATIONS_BY_CAPABILITY = {
   tasks: 2,
-  autoPolicy: 13,
   workers: 14,
-  devTracks: 15,
 } as const;
 
 /**
  * 求本次装配**实际需要**的迁移版本号集合（升序去重，便于日志与错误消息逐条列出）。
  *
- * 只按已装配的能力求集合：没装配自动放行策略的服务不该被 013 卡住健康检查，
+ * 只按已装配的能力求集合：没装配对应能力的服务不该被该迁移卡住健康检查，
  * 反之装配了就必须卡住——这是「能力可用」与「表真的在」同一件事的要求。
  */
 export function requiredMigrationVersions(
-  assembly: { readonly autoPolicy?: unknown; readonly workers?: unknown; readonly devTracks?: unknown },
+  assembly: { readonly workers?: unknown },
 ): number[] {
   const versions = new Set<number>([REQUIRED_MIGRATIONS_BY_CAPABILITY.tasks]);
-  if (assembly.autoPolicy) versions.add(REQUIRED_MIGRATIONS_BY_CAPABILITY.autoPolicy);
   if (assembly.workers) versions.add(REQUIRED_MIGRATIONS_BY_CAPABILITY.workers);
-  if (assembly.devTracks) versions.add(REQUIRED_MIGRATIONS_BY_CAPABILITY.devTracks);
   return [...versions].sort((left, right) => left - right);
 }
 

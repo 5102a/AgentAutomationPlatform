@@ -19,6 +19,8 @@ export interface CliContext extends FormatContext {
   readonly env: NodeJS.ProcessEnv;
   readonly runLauncher: LauncherRunner;
   readonly stdin?: () => Promise<string>;
+  /** 可选外部中止信号（用于 `aap status --watch` 的确定性退出与测试）。 */
+  readonly signal?: AbortSignal;
   readonly stdout: OutputStream;
   readonly stderr: OutputStream;
 }

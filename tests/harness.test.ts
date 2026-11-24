@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { cp, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
+import { cp, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { basename, join, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -126,6 +126,7 @@ test('guardrail rejects dynamic import() of pg or server src inside UIG', async 
   try {
     const baseline = await runHarness(folder);
     assert.equal(baseline.code, 0, baseline.output);
+    await mkdir(join(folder, 'apps', 'uig', 'src'), { recursive: true });
     for (const [file, body, message] of [
       ['dynamic-pg.ts', "export const load = async () => await import('pg');\n",
         /UIG 不得直接使用数据库或 HTTP 服务端依赖/],
@@ -159,6 +160,7 @@ test('guardrail ignores import-looking examples written inside comments', async 
   try {
     const baseline = await runHarness(folder);
     assert.equal(baseline.code, 0, baseline.output);
+    await mkdir(join(folder, 'apps', 'uig', 'src'), { recursive: true });
     // 注释里讲「不要这样写」是合法的文档写法，不能被当成真实导入判违规；
     // 同时同一文件里的真实导入仍要被拦下，证明剔除只作用在注释上。
     await writeFile(join(folder, 'apps', 'uig', 'src', 'documented.ts'),

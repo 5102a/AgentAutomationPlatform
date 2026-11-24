@@ -19,13 +19,10 @@ import {
   harnessContextStage, harnessGuardrailsStage, harnessSkillsStage,
 } from '../src/rsi/plan.ts';
 import { isTcbProtected, TCB_IMMUTABLE_PATHS } from '../src/rsi/policy.ts';
-import { previewProbePort } from '../src/rsi/continuous.ts';
-import { DEFAULT_PRODUCTION_PORT } from '../src/orchestration/track-preview.ts';
+import { DEFAULT_PRODUCTION_PORT, previewProbePort } from '../src/rsi/continuous.ts';
 import { probeT3Continuity } from '../src/rsi/t3-session.ts';
 import { RSI_REVIEW_ADVISORY_LOCK } from '../src/rsi/review.ts';
-import { AUTO_POLICY_LOCK } from '../src/postgres/auto-policy.ts';
 import { WORKER_POOL_LOCK } from '../src/postgres/workers.ts';
-import { DEV_TRACK_LOCK } from '../src/postgres/dev-tracks.ts';
 
 const exec = promisify(execFile);
 // 本文件里有大量 `--root` 目录参数、超长路径与 git 输出，统一放宽容量。
@@ -314,9 +311,7 @@ test('RSI 评审锁键与既有锁键空间不冲突', async () => {
     keys.set(name, Number(match[1]));
   }
   // 已导出的常量直接核对。
-  keys.set('AUTO_POLICY_LOCK', AUTO_POLICY_LOCK);
   keys.set('WORKER_POOL_LOCK', WORKER_POOL_LOCK);
-  keys.set('DEV_TRACK_LOCK', DEV_TRACK_LOCK);
 
   // 旧实现用的 92614009 属于共享上下文；新键必须从它上面让开。
   assert.equal(keys.get('CONTEXT_VERSION_LOCK'), 92614009);

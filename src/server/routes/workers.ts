@@ -1,20 +1,18 @@
 import type { FastifyInstance } from 'fastify';
 import { Type } from 'typebox';
 import type {
-  DomainPluginCatalogView, DomainPluginSummaryView, ReapWorkersResult, WorkerHeartbeatView,
-  WorkerListView,
+  ReapWorkersResult, WorkerHeartbeatView, WorkerListView,
 } from '@aap/sdk';
 import {
   DEFAULT_STALE_AFTER_MS, WorkerRegistryError, type PgWorkerRegistry,
 } from '../../postgres/workers.ts';
-import type { DomainPluginRegistry } from '../../plugins/registry.ts';
 import { noStore, prefix, type ApiContext } from './shared.ts';
 
 // ---------------------------------------------------------------------------
-// M7 Wave 2A：Worker 池（M4 ①）与领域插件只读目录（M4 ③）。
+// M7 Wave 2A：Worker 池（M4 ①）。
 //
 // Worker 排水与僵尸租约回收是**运维动作**但不改变「放行什么」——它们只影响谁在干活，
-// 不会让任何任务跳过验收。因此这两条不挂高危凭据（与自动放行 / 优化器审批不同），
+// 不会让任何任务跳过验收。因此这两条不挂高危凭据（与优化器审批不同），
 // 保持既有的本机工作台或 SDK 头语义即可。
 // ---------------------------------------------------------------------------
 
@@ -40,7 +38,7 @@ const workerIdParams = Type.Object({
 });
 
 export function registerWorkerRoutes(app: FastifyInstance, context: ApiContext): void {
-  const { workers, plugins } = context;
+  const { workers } = context;
 
   // -------------------------------------------------------------------------
   // M4 / v13e ①：Worker 池只读列表、优雅排水与僵尸租约回收。
@@ -126,53 +124,6 @@ export function registerWorkerRoutes(app: FastifyInstance, context: ApiContext):
       // 顺序固定：回收 SQL 的 RETURNING 顺序不稳定，回执必须可复现。
       reapedWorkers: [...outcome.reapedWorkers].sort(),
       releasedStepCount: outcome.releasedStepCount,
-    };
-    return noStore(reply).send(view);
-  });
-
-  // -------------------------------------------------------------------------
-  // M4 / v13e ③：领域插件只读目录。
-  //
-  // 只回清单里的公开字段与稳定原因码，**绝不**透出插件目录的绝对路径：
-  // 目录名足以定位，绝对路径会泄漏宿主机的部署布局。
-  // -------------------------------------------------------------------------
-  const requirePlugins = (reply: Parameters<typeof noStore>[0]): DomainPluginRegistry | null => {
-    if (!plugins) {
-      void reply.code(503).send({ message: '当前服务未装配领域插件目录。' });
-      return null;
-    }
-    return plugins;
-  };
-
-  app.get(`${prefix}/plugins`, async (_, reply) => {
-    const catalog = requirePlugins(reply);
-    if (!catalog) return reply;
-    const view: DomainPluginCatalogView = {
-      plugins: catalog.plugins.map((plugin): DomainPluginSummaryView => ({
-        pluginId: plugin.manifest.pluginId,
-        workflow: plugin.manifest.workflow,
-        title: plugin.manifest.title,
-        description: plugin.manifest.description,
-        version: plugin.manifest.version,
-        kind: plugin.manifest.kind,
-        entry: plugin.manifest.entry,
-        entrySha256: plugin.entrySha256,
-        manifestSha256: plugin.manifestSha256,
-        timeoutMs: plugin.manifest.timeoutMs,
-        maxOutputBytes: plugin.manifest.maxOutputBytes,
-        inputFields: plugin.manifest.inputFields.map(field => ({
-          name: field.name,
-          type: field.type,
-          required: field.required,
-          ...(field.description === undefined ? {} : { description: field.description }),
-        })),
-      })),
-      rejected: catalog.rejected.map(item => ({
-        dir: item.dir,
-        pluginId: item.pluginId,
-        reason: item.reason,
-        detail: item.detail,
-      })),
     };
     return noStore(reply).send(view);
   });

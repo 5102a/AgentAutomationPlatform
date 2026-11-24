@@ -20,7 +20,7 @@ M3（v12）已把「AAP 自己研发交付」的闭环跑通并上线：`agent.c
 | 发行 | 主发行 206 文件（`previousSha` 为 v11 `3878e0a4`）、UIG 独立通道 6 文件（`bundleSha256: 4e60f912…cb85f`、`sourceAnchored: true`） | [aap-release.mjs](../scripts/aap-release.mjs) · [windows.pyw](../scripts/windows.pyw) |
 | 线上 | `GET /api/v1/health`（`ok: true`）与 `GET /api/v1/version` 精确返回 v12 SHA | `m3FinalVerification.release.live` |
 | 自举 | 固定基线 `292fc51`、隔离 worktree、双轮 `dogfoodPassed: true` | `m3FinalVerification.sections.selfHostingReviewLoop` |
-| 硬红线 | 不可逆外部副作用由 `isIrreversibleSideEffect` 代码常量豁免自动放行；锁 `(92614012, 1)` | [auto-policy.ts](../src/postgres/auto-policy.ts) |
+| 硬红线 | 不可逆外部副作用由 `isIrreversibleSideEffect` 代码常量豁免自动放行；锁 `(92614012, 1)` | auto-policy.ts |
 
 > 上表是**立项时**的 v12 基线快照。M4 落地后的真实数字见[第九节](#九实际落地对照v13-wave-11523-收口后核对)：迁移 **14 份**（`001`–`014`）、回归 **43 份**、`harness-check` 迁移 **14 份**。
 
@@ -354,7 +354,7 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 4.2 `domain-plugin-v1` 清单与校验
 
-> **实际落地（以此为准）**：[registry.ts](../src/plugins/registry.ts) 导出
+> **实际落地（以此为准）**：registry.ts 导出
 > `loadDomainPlugins` / `buildPluginWorkflows` / `buildPluginWorkflow` / `runPluginEntry` /
 > `validatePluginPayload` / `pluginInputSchema` / `readTrustedPluginEntry` /
 > `assertPluginEntryTrusted` / `createLedgerDomainPluginActionGuard` / `domainPluginSha256Bytes` /
@@ -481,7 +481,7 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 4.6 板块 ③ 独立验收
 
-> **实际落地（以此为准）**：回归文件是 [domain-plugins.test.ts](../tests/domain-plugins.test.ts)
+> **实际落地（以此为准）**：回归文件是 domain-plugins.test.ts
 > （**不是** `plugin-registry.test.ts` / `business-compliance.test.ts`）。覆盖：真实插件加载与
 > 两条端到端（命中凭据 + 缺条款 → `passed: false`；干净文档 + 条款齐全 → `passed: true`）、
 > 篡改 1 字节拒载与执行前实时核验、路径穿越与符号链接/目录联接逃逸、命名空间冲突、
@@ -506,7 +506,7 @@ Wave 3B 的对齐方式（fail-closed，不削弱任何防护）：
 3. 物理围栏仍是 `realpath`：入口与插件目录都必须落在已解析的插件根之内，符号链接指向 `src/`、`scripts/` 或另一个插件目录时先被 `plugin_symlink_escape` 拦下；
 4. 判定输入改为**解析后的真实相对路径**（`relative(dirReal, entryReal)`），字面清单写什么都无法获得额外授权。
 
-回归在 [domain-plugins.test.ts](../tests/domain-plugins.test.ts)：一条用例同时断言「`plugins/` 仍受 TCB 保护」+「本插件自身目录的普通入口放行」+「`src/`、`scripts/`、`migrations/`、`package.json`、`packages/`、`apps/`、`harness/`、`.agents/`、另一个插件目录、大小写变体、`..`/反斜杠/绝对路径/空段一律拒载」+「真实仓库插件端到端仍跑通」；另一条用例断言插件目录内伪造 `src/`、`scripts/`、`packages/`、`migrations/`、`harness/` 子目录的入口必须以 `plugin_entry_tcb_protected` 拒载。
+回归在 domain-plugins.test.ts：一条用例同时断言「`plugins/` 仍受 TCB 保护」+「本插件自身目录的普通入口放行」+「`src/`、`scripts/`、`migrations/`、`package.json`、`packages/`、`apps/`、`harness/`、`.agents/`、另一个插件目录、大小写变体、`..`/反斜杠/绝对路径/空段一律拒载」+「真实仓库插件端到端仍跑通」；另一条用例断言插件目录内伪造 `src/`、`scripts/`、`packages/`、`migrations/`、`harness/` 子目录的入口必须以 `plugin_entry_tcb_protected` 拒载。
 
 ## 五、板块 ④：多轨受控优化器策略编排与 M4 自举闭环
 
@@ -648,7 +648,7 @@ CREATE TRIGGER optimizer_track_audit_append_only_truncate
 - HTTP（[http.ts](../src/server/http.ts)，非 TCB）：`GET /api/v1/workers`、`POST /api/v1/workers/:id/drain`、`POST /api/v1/workers/reap`、`GET /api/v1/plugins`、`GET /api/v1/rsi/optimizer/tracks`、`POST /api/v1/rsi/optimizer/audit-proposal`。`drain` 与 `reap` 是写入口，`reap` 的 `staleAfterMs` 与列表同区间校验。
 - 健康检查（[http.ts](../src/server/http.ts) 的 `/health`）：沿用 v12 对 `013` 的形态，未装配 Worker/优化器时不额外要求迁移版本。
 - SDK（[packages/sdk/src/index.ts](../packages/sdk/src/index.ts)）：`listWorkers`、`drainWorker`、`reapDeadWorkers`、`listDomainPlugins`、`getOptimizerTracks`、`auditOptimizerProposal`，类型进 [types.ts](../packages/sdk/src/types.ts)（`WorkerListView` / `WorkerHeartbeatView` / `ReapWorkersResult` / `DomainPluginCatalogView` / `OptimizerTracksView` / `OptimizerProposalAuditView` 等）。
-- UIG：[platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx) 一个面板承载三块只读投影（Worker 池 / 领域插件目录 / 多轨优化器），**默认折叠、折叠态不发任何请求**，展开后才并发读取；三块各自独立三态，任一块读取失败即作废旧快照并显示「状态未知（读取失败）」，Worker 块未知时禁用排水与回收按钮（fail-closed）。**只经 `@aap/sdk`**，`apps/uig` 不导入 `src/`（[check-harness.mjs](../scripts/check-harness.mjs) 的 UIG 红线继续生效）。
+- UIG：platform-runtime-panel.tsx 一个面板承载三块只读投影（Worker 池 / 领域插件目录 / 多轨优化器），**默认折叠、折叠态不发任何请求**，展开后才并发读取；三块各自独立三态，任一块读取失败即作废旧快照并显示「状态未知（读取失败）」，Worker 块未知时禁用排水与回收按钮（fail-closed）。**只经 `@aap/sdk`**，`apps/uig` 不导入 `src/`（[check-harness.mjs](../scripts/check-harness.mjs) 的 UIG 红线继续生效）。
 
 ### 5.6 M4 自举闭环实证计划
 
@@ -711,7 +711,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 > **实际落地（以此为准）**：真实三路是 `v13e`（HTTP/SDK/装配）、`v13f`（UIG 面板 + `browser.e2e.ts`）、
 > `v13g`（多进程故障转移压测）。测试文件名为 [m4-api-sdk.test.ts](../tests/m4-api-sdk.test.ts)、
 > [multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts)；
-> UIG 是一个 [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx)（不是
+> UIG 是一个 platform-runtime-panel.tsx（不是
 > `cluster-view.tsx` + `plugin-registry-view.tsx` 两个文件）。插件**没有** `AAP_PLUGINS_ENABLED`
 > 开关，而是 `AAP_PLUGINS_DIR` 目录存在即装配。`/health` 未追加 `014` 前置检查。
 
@@ -816,20 +816,20 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | `PgTasks.claim` 接受 `{ workerId, capabilities, concurrency }` | **未改签名**；公平领取是独立方法 `claimFairStep`，`claim` 逐字节保持 v12 | [tasks.ts](../src/postgres/tasks.ts) |
 | `scripts/aap-release.mjs` v3 + `entry.scripts` 受控子集 | 清单仍为 **v2**；`SOURCES` 追加单文件 `scripts/windows.pyw` + `entry.launcher`；`MANAGED_ROOTS_V2` 追加 `plugins` 与 `scripts`（目录内只允许启动器） | [aap-release.mjs](../scripts/aap-release.mjs) |
 | `check-migration-safety.mjs` 七类文本判定 | 七类 + PL/pgSQL 块体递归扫描 + `dynamic-execute-forbidden` + `drop-guard-object`；历史双锁只登记 `002` / `012` | [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) · [migration-safety.test.ts](../tests/migration-safety.test.ts) |
-| `PluginRegistry.load/invoke` + `parsePluginManifest` | `loadDomainPlugins` / `buildPluginWorkflows` / `runPluginEntry` / `validatePluginPayload` / `createLedgerDomainPluginActionGuard` / `pluginEntryTcbProtected` | [registry.ts](../src/plugins/registry.ts) |
-| 清单 `id` / `runtime` / `capabilities` / `files[]` | flat 清单：`pluginId` / `workflow` / `kind` / `entry` / `entrySha256` / `inputFields[]` 等 | [compliance-audit/plugin.json](../plugins/compliance-audit/plugin.json) |
+| `PluginRegistry.load/invoke` + `parsePluginManifest` | `loadDomainPlugins` / `buildPluginWorkflows` / `runPluginEntry` / `validatePluginPayload` / `createLedgerDomainPluginActionGuard` / `pluginEntryTcbProtected` | registry.ts |
+| 清单 `id` / `runtime` / `capabilities` / `files[]` | flat 清单：`pluginId` / `workflow` / `kind` / `entry` / `entrySha256` / `inputFields[]` 等 | compliance-audit/plugin.json |
 | 插件 I/O 走 stdin/stdout | I/O 落隔离目录的 `--input` / `--output` 文件；执行已核验字节的 `0o444` 只读副本（消除 TOCTOU） | `runPluginEntry` |
-| `business.compliance-audit.v1` + 能力 `.evaluate` | 工作流 `plugin.compliance-audit.v1`，能力 `.prepare` / `.execute` / `.verify` | [registry.ts](../src/plugins/registry.ts) |
+| `business.compliance-audit.v1` + 能力 `.evaluate` | 工作流 `plugin.compliance-audit.v1`，能力 `.prepare` / `.execute` / `.verify` | registry.ts |
 | 外部动作守卫经 `createGuardedExternalExecutor` | `authorize` 只做审批 + `PgLedger.reserve`（绝不 dispatch）；`settle` 按真实回执收敛，失败不重跑 | `createLedgerDomainPluginActionGuard` |
 | `optimizer_track_policies` / `_audit` / `_control` 三表 + `OptimizerPolicy` 类 | 纯函数 `readMultiTrackSnapshot` / `planNextTrackAllocation` / `auditOptimizerProposal`，**不写新表** | [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) |
 | 优化器拒绝码 `proposal_*` 六类 | `tcb_immutable_violation` / `gate_relaxation_forbidden` / `stop_threshold_out_of_bounds` / `invalid_effort_tier` / `out_of_scope_path` / `missing_evidence_digest` / `invalid_proposal` 七类 | `OPTIMIZER_REJECTION_PRIORITY` |
 | HTTP 七个端点（含 `:id` 与 `/optimizer/*`） | **六条**：`GET /workers`、`POST /workers/:id/drain`、`POST /workers/reap`、`GET /plugins`、`GET /rsi/optimizer/tracks`、`POST /rsi/optimizer/audit-proposal` | [http.ts](../src/server/http.ts) |
 | `/health` 追加 `014` / `015` 前置 | 未追加（仅沿用 `002` 与装配自动放行时的 `013`） | 同上 |
 | SDK `getWorker` / `getPlugin` / `listPlugins` / `listOptimizerTracks` / `listOptimizerAudit` | `listWorkers` / `drainWorker` / `reapDeadWorkers` / `listDomainPlugins` / `getOptimizerTracks` / `auditOptimizerProposal` | [SDK](../packages/sdk/src/index.ts) · [类型](../packages/sdk/src/types.ts) |
-| UIG `cluster-view.tsx` + `plugin-registry-view.tsx` | 单文件 [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx)，默认折叠、折叠态零请求、三块独立三态 fail-closed | [browser.e2e.ts](../tests/browser.e2e.ts) |
-| 测试文件名 `worker-registry` / `worker-failover` / `plugin-registry` / `business-compliance` / `optimizer-policy` / `m4-cluster-api` | 实为 [worker-pool](../tests/worker-pool.test.ts) / [multiprocess-worker-stress](../tests/multiprocess-worker-stress.test.ts) / [migration-safety](../tests/migration-safety.test.ts) / [domain-plugins](../tests/domain-plugins.test.ts) / [rsi-optimizer-policy](../tests/rsi-optimizer-policy.test.ts) / [m4-api-sdk](../tests/m4-api-sdk.test.ts) 六份 | [package.json](../package.json) 的 `test` 清单（43 份） |
+| UIG `cluster-view.tsx` + `plugin-registry-view.tsx` | 单文件 platform-runtime-panel.tsx，默认折叠、折叠态零请求、三块独立三态 fail-closed | browser.e2e.ts |
+| 测试文件名 `worker-registry` / `worker-failover` / `plugin-registry` / `business-compliance` / `optimizer-policy` / `m4-cluster-api` | 实为 [worker-pool](../tests/worker-pool.test.ts) / [multiprocess-worker-stress](../tests/multiprocess-worker-stress.test.ts) / [migration-safety](../tests/migration-safety.test.ts) / domain-plugins / [rsi-optimizer-policy](../tests/rsi-optimizer-policy.test.ts) / [m4-api-sdk](../tests/m4-api-sdk.test.ts) 六份 | [package.json](../package.json) 的 `test` 清单（43 份） |
 | TCB 追加 `workers.ts` / `registry.ts` / `optimizer-policy.ts` | 已追加，另外还追加了 `'plugins/'` 目录前缀与 `scripts/check-migration-safety.mjs` | [policy.ts](../src/rsi/policy.ts) |
-| `plugins/` 入 TCB 会误伤合法插件入口 | Wave 3B 用 `pluginEntryTcbProtected` 做「是否越出本插件目录」判定，物理围栏仍是 `realpath`；测试双向证明（见 4.7） | [registry.ts](../src/plugins/registry.ts) · [domain-plugins.test.ts](../tests/domain-plugins.test.ts) |
+| `plugins/` 入 TCB 会误伤合法插件入口 | Wave 3B 用 `pluginEntryTcbProtected` 做「是否越出本插件目录」判定，物理围栏仍是 `realpath`；测试双向证明（见 4.7） | registry.ts · domain-plugins.test.ts |
 
 ### 9.1 v13 发布前门禁实测（本收口波次）
 

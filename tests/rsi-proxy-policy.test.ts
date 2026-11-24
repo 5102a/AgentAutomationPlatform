@@ -113,12 +113,11 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   }
   assert.equal(isTcbProtected('src/rsi/runner.ts'), true);
   assert.equal(isTcbProtected('src/postgres/ledger.ts'), true);
-  // M4（v13）新增的验收判据与护栏：门禁脚本、多 Worker 注册表、域插件沙箱与
-  // 受控优化器都必须不可自改，否则候选能给自己签发许可。
+  // M4（v13）新增的验收判据与护栏：门禁脚本、多 Worker 注册表与受控优化器都必须
+  // 不可自改，否则候选能给自己签发许可。
   for (const path of [
     'scripts/check-migration-safety.mjs',
     'src/postgres/workers.ts',
-    'src/plugins/registry.ts',
     'src/rsi/optimizer-policy.ts',
   ]) {
     assert.equal(isTcbProtected(path), true, path);
@@ -126,54 +125,13 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   assert.equal(isTcbProtected('migrations/0001_initial.sql'), true);
   assert.equal(isTcbProtected('migrations/'), true);
   assert.equal(isTcbProtected('.claude/settings.json'), true);
-  // M4 Wave 3A（P1-11）：开放领域插件目录整体在 TCB 内——清单与入口都是执行面，
-  // 候选不得改 `plugins/<id>/plugin.json` 的 entrySha256，也不得改 `plugins/<id>/run.mjs`。
-  for (const path of [
-    'plugins/compliance-audit/plugin.json',
-    'plugins/compliance-audit/run.mjs',
-    'plugins/some-other/run.mjs',
-    'plugins/a.txt',
-    'plugins/',
-    'PLUGINS/compliance-audit/run.mjs',
-  ]) {
-    assert.equal(isTcbProtected(path), true, path);
-  }
-  // 风格相近但不属于插件目录的兄弟路径不因此被误伤。
-  assert.equal(isTcbProtected('plugin/compliance-audit/run.mjs'), false);
-  assert.equal(isTcbProtected('plugins.md'), false);
-  assert.equal(isTcbProtected('harness/general/plugins/ok.mjs'), false);
-  // M5（v14c）：集成合流与上线前全量回归门禁本身在 TCB 内。它是 AAP 里唯一写 `main`
-  // 的入口，候选若能改它，就能绕过「隔离合流 + 再整合强制再评审 + 六项全量回归 +
-  // CAS 推进」的全部门禁，把任意代码推进生产分支。
-  assert.equal(isTcbProtected('src/orchestration/integration.ts'), true);
-  assert.equal(isTcbProtected('SRC/Orchestration/Integration.ts'), true);
-  assert.equal(isTcbProtected('./src/orchestration/integration.ts'), true);
-  // M5 Wave 3A-Fix（P1-11）：M5 控制面的另外两块也必须钉死，否则整条链只要断一环就
-  // 能被候选改写：预览引擎能把开发版本起进 public / 生产端口，轨道仓储能让未评审的
-  // 代码拿到 verified / integrated 的通行证。三条一起逐条断言（含大小写与 ./ 前缀）。
-  assert.equal(isTcbProtected('src/orchestration/track-preview.ts'), true);
-  assert.equal(isTcbProtected('SRC/Orchestration/Track-Preview.ts'), true);
-  assert.equal(isTcbProtected('./src/orchestration/track-preview.ts'), true);
-  assert.equal(isTcbProtected('src/postgres/dev-tracks.ts'), true);
-  assert.equal(isTcbProtected('SRC/Postgres/Dev-Tracks.ts'), true);
-  assert.equal(isTcbProtected('./src/postgres/dev-tracks.ts'), true);
   for (const path of TCB_IMMUTABLE_PATHS) {
     if (path.endsWith('/')) continue;
     // 清单里每一条都必须逐条为真：清单与判定函数不能各说各话。
     assert.equal(isTcbProtected(path), true, `${path} 必须在 TCB 内`);
   }
-  for (const path of [
-    'src/orchestration/integration.ts',
-    'src/orchestration/track-preview.ts',
-    'src/postgres/dev-tracks.ts',
-  ]) {
-    assert.ok(TCB_IMMUTABLE_PATHS.includes(path), `${path} 必须登记在 TCB_IMMUTABLE_PATHS`);
-  }
   // 同目录的其它编排模块没有被连带保护（它们不在信任边界上）。
   assert.equal(isTcbProtected('src/orchestration/lead.ts'), false);
-  assert.equal(isTcbProtected('src/orchestration/integration-extra.ts'), false);
-  assert.equal(isTcbProtected('src/orchestration/track-preview-extra.ts'), false);
-  assert.equal(isTcbProtected('src/postgres/dev-tracks-extra.ts'), false);
   // Case-insensitive on Windows.
   assert.equal(isTcbProtected('SRC/RSI/Executor.ts'), true);
   // Escapes and absolute forms are all protected.

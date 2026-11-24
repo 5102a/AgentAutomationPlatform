@@ -8,7 +8,6 @@ import type { GoalSpec } from '@aap/sdk';
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import { workflowInput } from '../contracts.ts';
 import { acceptsLlmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
-import { acceptsLlmTournamentInput, llmTournamentWorkflow } from '../local/llm-tournament-workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { ApprovalConflict, type ApprovalRecord, type PgApprovals } from '../postgres/approvals.ts';
 import type { PgSharedContext, SharedContextRecord } from '../postgres/context.ts';
@@ -64,7 +63,6 @@ export const APPROVAL_REJECTED_PREFIX = 'APPROVAL_REJECTED:';
 export const LEAD_SUBTASK_WORKFLOWS = [
   'local.jsonl-summary.v1',
   'local.llm-brief.v1',
-  'local.llm-tournament.v1',
   'agent.code-worktree.v1',
   'agent.code-review.v1',
 ] as const;
@@ -317,8 +315,6 @@ export function acceptsLeadSubtaskInput(workflow: LeadSubtaskWorkflow, input: un
       return acceptsJsonlInput(input);
     case 'local.llm-brief.v1':
       return acceptsLlmBriefInput(input);
-    case 'local.llm-tournament.v1':
-      return acceptsLlmTournamentInput(input);
     case 'agent.code-worktree.v1':
       return acceptsCodeWorktreeInput(input);
     case 'agent.code-review.v1':
@@ -734,8 +730,6 @@ export function leadSubtaskWorkflowPlan(workflow: LeadSubtaskWorkflow): Workflow
       return jsonlWorkflow();
     case 'local.llm-brief.v1':
       return llmBriefWorkflow();
-    case 'local.llm-tournament.v1':
-      return llmTournamentWorkflow();
     case 'agent.code-worktree.v1':
       return codeWorktreeWorkflow();
     case 'agent.code-review.v1':

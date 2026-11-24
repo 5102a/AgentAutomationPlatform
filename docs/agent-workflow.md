@@ -20,7 +20,7 @@
 | 改任务或目标契约 | [任务状态与计划](../src/postgres/tasks.ts) | [公共类型](../packages/sdk/src/types.ts)、旧版本计划、请求幂等、Worker lease、[迁移](../migrations/) |
 | 改执行适配 | [Core 执行接口](../packages/core/src/execution.ts)或[RSI 执行器](../src/rsi/executor.ts) | 跨机/Windows 无窗口、T3 模型、高强度、会话和运行 ID、重启和对账 |
 | 新增 RSI 选题 | [选题目录](../src/rsi/plan.ts) · [选择器](../src/rsi/continuous.ts) | 真实 Trace 信号、候选改动范围、同输入基线、[可信评测](../src/rsi/review.ts)与[实际测试](../scripts/rsi-eval.mjs) |
-| 改 UIG | [工作台](../apps/uig/src/main.tsx) · [流程总览](../apps/uig/src/improvements-view.tsx) | SDK 版本契约、真实浏览器交互、可访问字段和旧任务展示 |
+| 改 UIG | 工作台 · 流程总览 | SDK 版本契约、真实浏览器交互、可访问字段和旧任务展示 |
 | 改发布或持久层 | [移植手册](operations.md) · [发布测试](../tests/release.test.ts) | 健康、目标 SHA、数据兼容、回滚、在途恢复、生产只读实测 |
 
 ## 如何沉淀

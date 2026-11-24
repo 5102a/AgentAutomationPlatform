@@ -327,7 +327,7 @@ const harnessDocPresent = async () => {
 };
 
 const MODULE_PATHS = [
-  'packages/core/src/index.ts', 'packages/sdk/src/index.ts', 'apps/uig/src/main.tsx',
+  'packages/core/src/index.ts', 'packages/sdk/src/index.ts',
   'src/postgres/tasks.ts', 'src/rsi/runner.ts', 'src/server/http.ts',
 ];
 // A module boundary is covered when the doc both names the path and links it, and
@@ -467,7 +467,7 @@ if (stage === '13-harness-context') {
     const store = { artifact: async (task, rev) =>
       task === id && rev === version ? recorded : null };
     const port = 8786;
-    app = await createApi(store, null, { port, artifactDir: temporary, uiDir: resolve('dist/uig') });
+    app = await createApi(store, null, { port, artifactDir: temporary });
     const prefix = `/api/v1/tasks/${id}/preview/`;
     const host = '127.0.0.1:' + port;
     const header = await app.inject({ method: 'HEAD', url: prefix + version, headers: { host } });
@@ -532,7 +532,7 @@ if (stage === '13-harness-context') {
       return Array.from({ length: Math.max(0, Math.min(100, cursor + total - after)) }, (_, i) => ({ seq: after + i + 1 }));
     },
   };
-  const app = await createApi(store, {}, { port, artifactDir: candidate, uiDir: resolve('dist/uig') });
+  const app = await createApi(store, {}, { port, artifactDir: candidate });
   const stop = new AbortController();
   try {
     await app.listen({ host: '127.0.0.1', port });

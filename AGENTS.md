@@ -12,9 +12,8 @@
 
 - `packages/core/src/index.ts` 导出任务规划、`WorkQueue` 和 `ExecutionBackend`。核心只依赖运行时标准库。
 - `packages/sdk/src/index.ts` 是程序接入核心入口。先用 `listWorkflows()` 读可用工作流和输入 Schema，派单时保存幂等键，之后按任务 ID 读快照和事件。
-- `src/cli/index.ts` 是 CLI-First 薄接入层（`pnpm aap` / `bin.aap`）。控制面与业务命令只经 `@aap/sdk` 调用，本机进程与发版命令经 `scripts/windows.pyw` 无控制台隐藏链转发；详见 [CLI 手册](docs/cli.md)。
+- `src/cli/index.ts` 是 CLI-First 薄接入层（`pnpm aap` / `bin.aap`）。控制面与业务命令只经 `@aap/sdk` 调用（含 `aap status --watch` 终端实时状态 DAG 观测），本机进程与发版命令经 `scripts/windows.pyw` 无控制台隐藏链转发；详见 [CLI 手册](docs/cli.md)。
 - `src/server` 做装配与 HTTP 边界校验。`src/postgres` 负责状态和租约。`src/mv` 只负责 ACP 的只读素材、渲染与技术验收。
-- `apps/uig` 只依赖 SDK。保持派单、查看、预览、验收四个入口。
 - 新执行器实现 `ExecutionBackend`，在服务入口配置。Herdr 协议、管道和子进程细节留在 `src/execution`。执行输出通过 Worker 提交，由任务版本和租约决定能否采纳。
 
 ## 仓库级 Skills 索引
@@ -25,14 +24,13 @@
 | --- | --- | --- |
 | 新增工作流 | [add-workflow](.agents/skills/add-workflow/SKILL.md) | 注册工作流、输入 Schema、步骤能力与产物验收 |
 | 新增 RSI 选题 | [add-rsi-topic](.agents/skills/add-rsi-topic/SKILL.md) | 真实 Trace 取证、允许路径、可信评测配方与晋级 |
-| 界面意图与视觉验收 | [ui-visual-acceptance](.agents/skills/ui-visual-acceptance/SKILL.md) | 意图挖掘、方案期原型看图确认、几何空间自动审计与实拍终验 |
 | 发版与回滚 | [release-and-rollback](.agents/skills/release-and-rollback/SKILL.md) | 打包、校验、停机、激活、回滚与版本核对 |
 | 数据库迁移 | [db-migration](.agents/skills/db-migration/SKILL.md) | 只追加迁移、版本登记、摘要冲突与数据兼容 |
 
 ## 验证与迭代
 
 - Windows 后台命令用 `pythonw.exe scripts/windows.pyw` 或经验证的等效隐藏入口。检查整条子进程链。Node 设 `windowsHide: true`，原生命令用绝对程序路径及参数列表，保留 `PATHEXT`、`ComSpec` 和 System32。禁止弹出后台控制台及改变用户终端配置。
-- `build` 先编译两个包及服务，独立构建 UIG。`test` 跑核心和真实 PostgreSQL 测试。数据库测试使用显式的 `AAP_TEST_DATABASE_URL`。`browser-test` 使用临时浏览器配置、隔离 schema 和可清理产物目录。
-- `docs-check` 校验文档链接；`harness-check` 运行 [scripts/check-harness.mjs](scripts/check-harness.mjs)，静态核对文档入口、Skills frontmatter、依赖红线（core 零第三方依赖、UIG 只走 SDK）与迁移登记。两者任一报错都先修复再交付，回归见 [tests/harness.test.ts](tests/harness.test.ts)。
+- `build` 编译两个包与服务端及 CLI。`test` 跑核心、CLI DAG 和真实 PostgreSQL 测试。数据库测试使用显式的 `AAP_TEST_DATABASE_URL`。
+- `docs-check` 校验文档链接；`harness-check` 运行 [scripts/check-harness.mjs](scripts/check-harness.mjs)，静态核对文档入口、Skills frontmatter、依赖红线（core 零第三方依赖）与迁移登记。两者任一报错都先修复再交付，回归见 [tests/harness.test.ts](tests/harness.test.ts)。
 - 自改进从一条真实 Trace 选一个可验证的问题。对基线创建隔离工作树，保留补丁和测试结果。实际提交、迁移、付费、发布与授权各自遵循所在领域的决定规则。
 - 本项目的工作台验收只影响平台自己的任务。ACP 的成片确认、发布和付款由 ACP 的权威入口处理。

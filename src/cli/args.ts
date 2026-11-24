@@ -30,17 +30,15 @@ const BOOLEAN_FLAGS = new Set([
   'json',
   'quiet',
   'q',
+  'watch',
+  'w',
+  'all',
   'no-reconnect',
   'reconnect',
   'latest-only',
   'keep-schema',
   'drop-schema',
   'no-drop-schema',
-  'enabled',
-  'disabled',
-  'require-clean',
-  'no-require-clean',
-  'emergency-freeze',
   'wait',
   'until-terminal',
 ]);
@@ -85,6 +83,10 @@ export function parseArgv(argv: readonly string[]): ParsedArgs {
     }
     if (token === '-q') {
       setFlag('quiet', true);
+      continue;
+    }
+    if (token === '-w') {
+      setFlag('watch', true);
       continue;
     }
     if (token.startsWith('--')) {

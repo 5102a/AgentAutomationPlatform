@@ -26,10 +26,10 @@ M6 要把 AAP 的工作台从「一个能用的表单页」，换成**一座可�
 | UIG 独立通道指针 | `.local/releases/uig-active.json`：`version` / `bundleSha256` / `sourceSha` / `previousBundleSha256` / `activatedAt`；**`src/` 下无任何代码读它**，只有 [aap-release.mjs](../scripts/aap-release.mjs) 与 [windows.pyw](../scripts/windows.pyw) 读 | [aap-release.mjs](../scripts/aap-release.mjs) · [windows.pyw](../scripts/windows.pyw) |
 | 连接池遥测 | **没有任何 HTTP 投影**，只有启动期日志 `pool.configured` 与 `pool.budget_warning`；池实例经 `PgTasks.pool` 可达 | [main.ts](../src/server/main.ts) · [tasks.ts](../src/postgres/tasks.ts) |
 | 编排模型 | `agent.lead-orchestrate.v1`：子任务上限 **5**（`MAX_ORCHESTRATED_SUBTASKS`），委派深度上限 **3**（默认 2），`needs` 是同批兄弟 key，步骤为 `decompose` / `delegate` / `verify` | [lead.ts](../src/orchestration/lead.ts) |
-| 门禁 | 固定六项 `build` / `check` / `migration-check` / `docs-check` / `harness-check` / `full-regression`；单条回执字段 `name` / `exitCode` / `durationMs` / `failures` / `skipped` / `passed` | [integration.ts](../src/orchestration/integration.ts) · [types.ts](../packages/sdk/src/types.ts) |
+| 门禁 | 固定六项 `build` / `check` / `migration-check` / `docs-check` / `harness-check` / `full-regression`；单条回执字段 `name` / `exitCode` / `durationMs` / `failures` / `skipped` / `passed` | `integration.ts` · [types.ts](../packages/sdk/src/types.ts) |
 | 四轨优化器 | 固定顺序 `general` / `repo-aap` / `uig` / `business` | [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) |
-| UIG 现有实现 | M6 前基线为 14 个文件（10 个 `.tsx` + 1 个 `.ts` + 2 个 `.css` + 1 个 `vite-env.d.ts`；`check-harness` 只扫 `.ts` / `.tsx`，故报告 12 个源文件），旧 `style.css` 312 行、全手写 class、无 token、**无任何 canvas / 3D / 拓扑依赖**；`SYNC_INTERVAL_MS = 900`、状态轮询 7000ms。Phase 1 已把该文件换成 token 化的 `styles/app.css` + `styles/tokens.css` | [main.tsx](../apps/uig/src/main.tsx) · [app.css](../apps/uig/src/styles/app.css) · [tokens.css](../apps/uig/src/styles/tokens.css) |
-| e2e 契约 | `tests/browser.e2e.ts` 全文 1014 行，headless Chromium、视口 1440×940、`locale: zh-CN`、**不传任何 `args`** | [browser.e2e.ts](../tests/browser.e2e.ts) |
+| UIG 现有实现 | M6 前基线为 14 个文件（10 个 `.tsx` + 1 个 `.ts` + 2 个 `.css` + 1 个 `vite-env.d.ts`；`check-harness` 只扫 `.ts` / `.tsx`，故报告 12 个源文件），旧 `style.css` 312 行、全手写 class、无 token、**无任何 canvas / 3D / 拓扑依赖**；`SYNC_INTERVAL_MS = 900`、状态轮询 7000ms。Phase 1 已把该文件换成 token 化的 `styles/app.css` + `styles/tokens.css` | main.tsx · app.css · tokens.css |
+| e2e 契约 | `tests/browser.e2e.ts` 全文 1014 行，headless Chromium、视口 1440×940、`locale: zh-CN`、**不传任何 `args`** | browser.e2e.ts |
 | 构建 | Node `>=26.13.1 <27`、Vite 8.3.8、React 19.3.1、TS 6.0.3、`erasableSyntaxOnly`、`module: NodeNext`（相对导入带扩展名） | [package.json](../package.json) · [tsconfig.json](../tsconfig.json) |
 | 发行 | 入口必须是 `dist/uig/index.html`；逐文件 SHA-256、禁止符号链接、干净检出、顶层只允许 `uig-release.json` 与 `dist/`、**完全离线** | [aap-release.mjs](../scripts/aap-release.mjs) |
 | 服务端静态服务 | 只有 `GET /` → `index.html` 与静态根，**没有 SPA fallback** → 前端只能用 query 路由 | [http.ts](../src/server/http.ts) |
@@ -676,10 +676,10 @@ node scripts/aap-release.mjs uig-pack / uig-verify / uig-status
 | Phase | 状态 | 落地证据（源码入口） | 实测结论 |
 | --- | --- | --- | --- |
 | 0 后端两处只读遥测 | ✅ 已落地 | [observability.ts](../src/server/observability.ts) 的 `databasePool`、[http.ts](../src/server/http.ts) 的 `version.uig`、[types.ts](../packages/sdk/src/types.ts)、[observability.test.ts](../tests/observability.test.ts) | 两处均只增字段；`databasePool` 只报 api 进程池（`mode` / `max` 由装配侧注入，缺省为 `null`）；`uig` 未注入时严格为 `null`，不编造 |
-| 1 设计系统与壳层 | ✅ 已落地 | [tokens.css](../apps/uig/src/styles/tokens.css)、[components/ui/](../apps/uig/src/components/ui/button.tsx)、[side-rail.tsx](../apps/uig/src/components/shell/side-rail.tsx)、[top-bar.tsx](../apps/uig/src/components/shell/top-bar.tsx)、[command-palette.tsx](../apps/uig/src/components/shell/command-palette.tsx)、[nav.ts](../apps/uig/src/components/shell/nav.ts)、[query.ts](../apps/uig/src/lib/query.ts)、[store.ts](../apps/uig/src/lib/store.ts) | `tests/browser.e2e.ts` 零改动全绿；折叠态零请求；`.gate-skipped strong` 与 `.gate-failed strong` 的 computed color 逐字符相等（二者共用同一组 token） |
-| 2 拟人投影与业务页 | ✅ 已落地 | [projection.ts](../apps/uig/src/lib/projection.ts)（纯函数投影，`Availability` 四态）、[persona-drawer.tsx](../apps/uig/src/components/persona/persona-drawer.tsx)、[office-card.tsx](../apps/uig/src/components/persona/office-card.tsx)、[platform-telemetry.tsx](../apps/uig/src/components/persona/platform-telemetry.tsx)、[workers-view.tsx](../apps/uig/src/views/workers-view.tsx)、[plugins-view.tsx](../apps/uig/src/views/plugins-view.tsx)、[dev-tracks-view.tsx](../apps/uig/src/views/dev-tracks-view.tsx)、[inbox-view.tsx](../apps/uig/src/views/inbox-view.tsx)、[rsi-view.tsx](../apps/uig/src/views/rsi-view.tsx) | 抽屉 / 画布 / 拓扑共用同一份投影与同一个 `selectedEntity`；`/rsi.html` 静态页与原链接保留 |
-| 3 拓扑图（`@xyflow/react` v12） | ✅ 已落地 | [topology-view.tsx](../apps/uig/src/views/topology-view.tsx)（轻壳）→ [topology-screen.tsx](../apps/uig/src/components/canvas/topology/topology-screen.tsx)（引擎层，`lazy()`） | 引擎独立 chunk `topology-screen`，实测 **267.47KB raw / 85.02KB gz**；首屏不加载 |
-| 4 2.5D 体素办公工厂（Three.js / R3F） | ✅ 已落地（**独立 UIG 发版仍为人工单，本次未执行**） | [factory-view.tsx](../apps/uig/src/views/factory-view.tsx) → [factory-screen.tsx](../apps/uig/src/components/canvas/factory/factory-screen.tsx) → [factory-scene.tsx](../apps/uig/src/components/canvas/factory/factory-scene.tsx)；布局 [factory-layout.ts](../apps/uig/src/components/canvas/factory/factory-layout.ts)；探针 [factory-probe.ts](../apps/uig/src/components/canvas/factory/factory-probe.ts)；后处理 [factory-post.tsx](../apps/uig/src/components/canvas/factory/factory-post.tsx) | 壳 `factory-screen` **12.38KB**、3D 场景 `factory-scene` **989.30KB raw / 257.79KB gz**，均为独立懒加载 chunk；`off` / `low` / `high` 三档与上下文丢失降级到内嵌拓扑 |
+| 1 设计系统与壳层 | ✅ 已落地 | tokens.css、components/ui/、side-rail.tsx、top-bar.tsx、command-palette.tsx、nav.ts、query.ts、store.ts | `tests/browser.e2e.ts` 零改动全绿；折叠态零请求；`.gate-skipped strong` 与 `.gate-failed strong` 的 computed color 逐字符相等（二者共用同一组 token） |
+| 2 拟人投影与业务页 | ✅ 已落地 | `projection.ts`（纯函数投影，`Availability` 四态）、`persona-drawer.tsx`、`office-card.tsx`、`platform-telemetry.tsx`、workers-view.tsx、plugins-view.tsx、`dev-tracks-view.tsx`、inbox-view.tsx、rsi-view.tsx | 抽屉 / 画布 / 拓扑共用同一份投影与同一个 `selectedEntity`；`/rsi.html` 静态页与原链接保留 |
+| 3 拓扑图（`@xyflow/react` v12） | ✅ 已落地 | `topology-view.tsx`（轻壳）→ `topology-screen.tsx`（引擎层，`lazy()`） | 引擎独立 chunk `topology-screen`，实测 **267.47KB raw / 85.02KB gz**；首屏不加载 |
+| 4 2.5D 体素办公工厂（Three.js / R3F） | ✅ 已落地（**独立 UIG 发版仍为人工单，本次未执行**） | `factory-view.tsx` → `factory-screen.tsx` → `factory-scene.tsx`；布局 `factory-layout.ts`；探针 `factory-probe.ts`；后处理 `factory-post.tsx` | 壳 `factory-screen` **12.38KB**、3D 场景 `factory-scene` **989.30KB raw / 257.79KB gz**，均为独立懒加载 chunk；`off` / `low` / `high` 三档与上下文丢失降级到内嵌拓扑 |
 
 ### 10.1 Rolldown `import()` 自动懒加载边界（Phase 3/4 实测结论）
 
@@ -691,7 +691,7 @@ node scripts/aap-release.mjs uig-pack / uig-verify / uig-status
 | 不拦截、落到兜底的 `'vendor'` | 引擎被塞进首屏 vendor，vendor 涨到 276KB raw | ❌ 弃用 |
 | 引擎包前缀命中后返回 `undefined`，**不指定分组** | Rolldown 按 `import()` 边界切出独立 chunk，首屏只剩五块（`rolldown-runtime` / `vendor` / `vendor-react` / `vendor-data` / `vendor-ui`） | ✅ 现行 |
 
-同样的结论对 3D 引擎成立：预分组曾经让首屏 `index-*.js` 静态 `import` 了整块 `engine-3d`（1.18MB raw / 318KB gz）。现在 [vite.config.ts](../apps/uig/vite.config.ts) 的 `ENGINE_3D_SCOPE` 与 `FLOW_ENGINE_SCOPE` 命中后都显式返回 `undefined`，注释里逐条记了这三组实测数字，防止以后有人「顺手加回分组」。
+同样的结论对 3D 引擎成立：预分组曾经让首屏 `index-*.js` 静态 `import` 了整块 `engine-3d`（1.18MB raw / 318KB gz）。现在 vite.config.ts 的 `ENGINE_3D_SCOPE` 与 `FLOW_ENGINE_SCOPE` 命中后都显式返回 `undefined`，注释里逐条记了这三组实测数字，防止以后有人「顺手加回分组」。
 
 ### 10.2 本次收口的四项 P1 修复（跨家族盲审发现）
 
@@ -699,7 +699,7 @@ node scripts/aap-release.mjs uig-pack / uig-verify / uig-status
 | --- | --- | --- |
 | `CameraRig` 锁死用户拖拽 | `useFrame` 每帧无条件 `lerp`，用户拖完立刻被拽回插值终点 | 新增 `animatingRef`：只有 `focus` / `preset` 变化才打开插值，`OrbitControls.onStart`（按下拖拽或滚轮）立刻关闭，位姿进入 0.05 邻域后自动收手；插值系数改为帧率无关，掉帧不再慢动作 |
 | `HallFloor` 的 `CanvasTexture` 显存泄漏 | 贴图只创建不释放，React 卸载组件不会回收 GPU 纹理 | 补 `useEffect(() => () => texture.dispose(), [texture])`，`extent` 变化重建时同样释放上一张 |
-| 点击外围街区不聚焦镜头 | `selectDistrict` 直接 `setFocus(null)` 回全景，点哪都没反应 | 按 [factory-layout.ts](../apps/uig/src/components/canvas/factory/factory-layout.ts) 的 `DISTRICT_LAYOUT` 查真实世界坐标 `[x, 0, z]` 飞镜，查不到才回退 `null` |
+| 点击外围街区不聚焦镜头 | `selectDistrict` 直接 `setFocus(null)` 回全景，点哪都没反应 | 按 `factory-layout.ts` 的 `DISTRICT_LAYOUT` 查真实世界坐标 `[x, 0, z]` 飞镜，查不到才回退 `null` |
 | 「2.5D 工厂」与「拓扑图」仍标「预告」 | `nav.ts` 里两项带 `soon: true`，且埋在末尾的「前瞻」组 | 摘掉 `soon`，独立成「可视化大盘」首组，描述改为落地能力（`切面体素拟人办公工厂（实时 2.5D 大盘）` / `平台设施拓扑与 Leader→大组→小组 DAG`） |
 
 ## 十一、与其它文档的关系

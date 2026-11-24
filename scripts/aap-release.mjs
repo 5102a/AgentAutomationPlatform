@@ -682,7 +682,6 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
     }
     const entry = {
       main: 'dist/server/main.js',
-      ui: UIG_ENTRY,
       migrations: 'migrations',
       core: 'packages/core/dist/index.js',
       sdk: 'packages/sdk/dist/index.js',
@@ -723,7 +722,9 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
     // 校验前先列清单：入口与依赖锁的核对都以这份清单为唯一事实来源。
     const files = await manifestFiles(
       staging, [...MANAGED_ROOTS_V1, ...variableRoots], [LAUNCHER_FILE]);
-    for (const key of [entry.main, entry.ui, entry.core, entry.sdk, entry.launcher]) {
+    const hasUi = files.some(file => file.path === UIG_ENTRY);
+    if (hasUi) entry.ui = UIG_ENTRY;
+    for (const key of [entry.main, entry.core, entry.sdk, entry.launcher]) {
       if (!files.some(file => file.path === key)) throw new Error(`构建产物缺少入口：${key}`);
     }
     const lock = files.find(file => file.path === 'pnpm-lock.yaml');
@@ -732,14 +733,14 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       packageJson: join(staging, 'package.json'),
       lockfile: join(staging, ...lock.path.split('/')),
     });
-    const uig = computeUigMetadata(files);
+    const uig = hasUi ? computeUigMetadata(files) : undefined;
     const manifest = {
       version: 2,
       sha,
       createdAt: new Date().toISOString(),
       node: '>=26.13.1 <27',
       entry,
-      uig,
+      ...(uig === undefined ? {} : { uig }),
       dependencyLock: { path: lock.path, sha256: lock.sha256 },
       files,
     };
@@ -800,9 +801,13 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
   }
   const entry = manifest.entry;
   if (!entry || typeof entry !== 'object') throw new Error('发行清单缺少入口。');
-  for (const name of ['main', 'ui', 'core', 'sdk']) {
+  for (const name of ['main', 'core', 'sdk']) {
     const key = safeRelative(entry[name]);
     if (!declared.has(key)) throw new Error(`发行入口不在清单内（${name}）。`);
+  }
+  if (entry.ui !== undefined) {
+    const uiKey = safeRelative(entry.ui);
+    if (!declared.has(uiKey)) throw new Error('发行入口不在清单内（ui）。');
   }
   // 启动器入口按清单声明判断：v13+ 新发行必须有；历史 v1 / 早期 v2 清单没有该字段，
   // 也没有该文件，因此不要求——回滚到它们时校验必须与打包当时完全一致。

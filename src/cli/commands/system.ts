@@ -1,16 +1,33 @@
-import { CliUsageError, requireArg, type ParsedArgs } from '../args.ts';
+import { setTimeout as delay } from 'node:timers/promises';
+import {
+  CliUsageError,
+  flagBool,
+  flagNonNegativeInt,
+  flagString,
+  requireArg,
+  type ParsedArgs,
+} from '../args.ts';
 import type { CliContext } from '../context.ts';
+import {
+  renderStatusDagSnapshot,
+  selectFocusTasks,
+  type StatusDagEntry,
+  type StatusDagSnapshot,
+} from '../dag.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 
 /**
  * 系统观测与工作流发现命令域（全部经 `@aap/sdk` 调用）：
  * - `aap health`
  * - `aap version`
- * - `aap status`（聚合 health + version + observability + inbox 概要）
+ * - `aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--limit N] [--all]`
  * - `aap observability`
  * - `aap workbench`
  * - `aap workflow list | show <workflowId>`
  */
+
+const DEFAULT_STATUS_LIMIT = 5;
+const DEFAULT_WATCH_INTERVAL_MS = 1500;
 
 export async function runHealth(ctx: CliContext): Promise<void> {
   const health = await ctx.client.getHealth();
@@ -23,13 +40,14 @@ export async function runHealth(ctx: CliContext): Promise<void> {
 
 export async function runVersion(ctx: CliContext): Promise<void> {
   const info = await ctx.client.getRelease();
-  const uig = info.uig;
   const lines = [
     `主发行 SHA：${info.release ?? '（开发构建）'}`,
-    uig
-      ? `UIG 独立通道：${shortId(uig.bundleSha256, 16)}（来源 ${shortId(uig.sourceSha, 12)}，激活于 ${uig.activatedAt ?? '-'}）`
-      : 'UIG 独立通道：未激活（使用主发行内置 dist/uig）',
   ];
+  if (info.uig) {
+    lines.push(
+      `UIG 独立通道：${shortId(info.uig.bundleSha256, 16)}（来源 ${shortId(info.uig.sourceSha, 12)}，激活于 ${info.uig.activatedAt ?? '-'}）`,
+    );
+  }
   emitResult(ctx, info, lines.join('\n'));
 }
 
@@ -51,24 +69,145 @@ export async function runObservability(ctx: CliContext): Promise<void> {
   emitResult(ctx, obs, lines.join('\n'));
 }
 
-export async function runStatus(ctx: CliContext): Promise<void> {
+async function loadEntryForTask(
+  ctx: CliContext,
+  taskId: string,
+  fallbackTask?: StatusDagEntry['task'],
+  signal?: AbortSignal,
+): Promise<StatusDagEntry | null> {
+  const tree = await ctx.client.getTaskTree(taskId, signal).catch(() => null);
+  if (tree) {
+    return { task: tree.task, steps: tree.root.steps, tree };
+  }
+  const detail = await ctx.client.getTask(taskId, signal).catch(() => null);
+  if (detail) {
+    return { task: detail.task, steps: detail.steps, tree: null };
+  }
+  return fallbackTask ? { task: fallbackTask, tree: null } : null;
+}
+
+async function collectStatusSnapshot(
+  ctx: CliContext,
+  options: { readonly taskId?: string; readonly limit: number; readonly includeAll: boolean; readonly signal?: AbortSignal },
+): Promise<StatusDagSnapshot> {
   const [health, release, observability, inbox] = await Promise.all([
-    ctx.client.getHealth(),
-    ctx.client.getRelease(),
-    ctx.client.getObservability(),
-    ctx.client.getDecisionInbox().catch(() => null),
+    ctx.client.getHealth(options.signal),
+    ctx.client.getRelease(options.signal),
+    ctx.client.getObservability(options.signal),
+    ctx.client.getDecisionInbox(options.signal).catch(() => null),
   ]);
-  const summary = { apiUrl: ctx.apiUrl, health, release, observability, inbox };
-  const by = observability.tasks.byStatus;
-  const lines = [
-    `AAP 服务：${ctx.apiUrl} · ${health.ok ? '健康' : '异常'}`,
-    `主发行：${shortId(release.release, 12)} · UIG：${release.uig ? shortId(release.uig.bundleSha256, 12) : '内置'}`,
-    `任务：总 ${observability.tasks.total}（运行 ${by.running} / 待验收 ${by.review} / 排队 ${by.queued} / 已交付 ${by.delivered} / 失败 ${by.failed}）`,
-    inbox
-      ? `待我决定：${inbox.totalPending} 项（待审批 ${inbox.pendingApprovals.length} / 待验收 ${inbox.pendingReviews.length}）`
-      : '待我决定：不可得',
-  ];
-  emitResult(ctx, summary, lines.join('\n'));
+
+  let entries: StatusDagEntry[] = [];
+  let totalListedTasks = observability.tasks.total;
+
+  if (options.taskId) {
+    const entry = await loadEntryForTask(ctx, options.taskId, undefined, options.signal);
+    if (!entry) {
+      // 指定任务不存在或不可读时，直接走 getTask 透传真实 404/错误给调用方
+      const detail = await ctx.client.getTask(options.taskId, options.signal);
+      entries = [{ task: detail.task, steps: detail.steps, tree: null }];
+    } else {
+      entries = [entry];
+    }
+    totalListedTasks = entries.length;
+  } else {
+    const listed = await ctx.client.listTasks(options.signal).catch(() => []);
+    totalListedTasks = listed.length;
+    const focused = selectFocusTasks(listed, { limit: options.limit, includeAll: options.includeAll });
+    const loaded = await Promise.all(
+      focused.map(task => loadEntryForTask(ctx, task.id, task, options.signal)),
+    );
+    entries = loaded.filter((item): item is StatusDagEntry => item !== null);
+  }
+
+  return {
+    apiUrl: ctx.apiUrl,
+    sampledAt: new Date().toISOString(),
+    health,
+    release,
+    observability,
+    inbox,
+    entries,
+    totalListedTasks,
+    ...(options.taskId ? { focusedTaskId: options.taskId } : {}),
+  };
+}
+
+export async function runStatus(
+  ctx: CliContext,
+  action?: string,
+  args?: ParsedArgs,
+): Promise<void> {
+  const parsed: ParsedArgs = args ?? { positionals: [], flags: {} };
+  const watch = flagBool(parsed, 'watch', false);
+  const includeAll = flagBool(parsed, 'all', false);
+  const limit = flagNonNegativeInt(parsed, 'limit', { min: 1, max: 50 }) ?? DEFAULT_STATUS_LIMIT;
+  const intervalMs = flagNonNegativeInt(parsed, 'interval', { min: 200 }) ?? DEFAULT_WATCH_INTERVAL_MS;
+  const maxTicks = flagNonNegativeInt(parsed, 'max-ticks', { min: 1 });
+  const taskId = flagString(parsed, 'task') ?? action;
+
+  if (!watch) {
+    const snapshot = await collectStatusSnapshot(ctx, {
+      ...(taskId ? { taskId } : {}),
+      limit,
+      includeAll,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    emitResult(ctx, snapshot, renderStatusDagSnapshot(snapshot));
+    return;
+  }
+
+  const controller = new AbortController();
+  const onAbort = () => controller.abort();
+  process.once('SIGINT', onAbort);
+  process.once('SIGTERM', onAbort);
+  if (ctx.signal) {
+    if (ctx.signal.aborted) controller.abort();
+    else ctx.signal.addEventListener('abort', onAbort, { once: true });
+  }
+
+  let ticks = 0;
+  let lastSnapshot: StatusDagSnapshot | null = null;
+  try {
+    while (!controller.signal.aborted) {
+      let lastError: string | null = null;
+      try {
+        lastSnapshot = await collectStatusSnapshot(ctx, {
+          ...(taskId ? { taskId } : {}),
+          limit,
+          includeAll,
+          signal: controller.signal,
+        });
+      } catch (error) {
+        if (controller.signal.aborted) break;
+        // 首轮采样失败直接抛错；进入实时监视后的瞬时抖动在屏幕底部提示并继续重试。
+        if (!lastSnapshot) throw error;
+        lastError = error instanceof Error ? error.message : String(error);
+      }
+
+      if (lastSnapshot) {
+        if (ctx.json) {
+          ctx.stdout.write(JSON.stringify(lastError ? { ...lastSnapshot, error: lastError } : lastSnapshot) + '\n');
+        } else {
+          const rendered = renderStatusDagSnapshot(lastSnapshot, { watch: true, intervalMs, lastError });
+          ctx.stdout.write(`\x1b[2J\x1b[H${rendered}\n`);
+        }
+      }
+
+      ticks += 1;
+      if (maxTicks !== undefined && ticks >= maxTicks) break;
+
+      try {
+        await delay(intervalMs, undefined, { signal: controller.signal });
+      } catch {
+        break;
+      }
+    }
+  } finally {
+    process.off('SIGINT', onAbort);
+    process.off('SIGTERM', onAbort);
+    ctx.signal?.removeEventListener('abort', onAbort);
+  }
 }
 
 export async function runWorkbench(ctx: CliContext): Promise<void> {

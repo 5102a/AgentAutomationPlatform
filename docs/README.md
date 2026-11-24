@@ -13,13 +13,13 @@
 | 派单、接入 SDK、CLI、运行或恢复 | [操作手册](operations.md) | [CLI 命令行手册](cli.md)、[SDK 接口](../packages/sdk/src/index.ts)、[工作台原型](history/workbench-prototype.html) |
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |
 | 受控编码、评审与自举（M3） | [M3 详细设计](m3-plan.md) | [编码与评审批次](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts)、[工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) |
-| 自动放行策略与一键熔断（M3） | [操作手册的 M3 运维章节](operations.md#m3-受控编码trace-钻取与自动放行运维) | [自动放行策略](../src/postgres/auto-policy.ts)、[策略与审计迁移](../migrations/013_auto_release_policies.sql) |
+| 自动放行策略与一键熔断（M3） | [操作手册的 M3 运维章节](operations.md#m3-受控编码trace-钻取与自动放行运维) | 自动放行策略、[策略与审计迁移](../migrations/013_auto_release_policies.sql) |
 | 全链路 Trace 钻取（M3） | [工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环自动放行与-trace-钻取) | [Trace 钻取仓储](../src/postgres/trace-tree.ts)、[操作手册的排查命令](operations.md#m3-受控编码trace-钻取与自动放行运维) |
-| 多 Worker 池、零停机迁移、域插件与优化器（M4） | [M4 详细设计](m4-plan.md) | [多 Worker 池](../src/postgres/workers.ts)、[迁移静态门禁](../scripts/check-migration-safety.mjs)、[领域插件注册中心](../src/plugins/registry.ts)、[多轨优化器](../src/rsi/optimizer-policy.ts)、[工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏领域插件与受控优化器) |
+| 多 Worker 池、零停机迁移、域插件与优化器（M4） | [M4 详细设计](m4-plan.md) | [多 Worker 池](../src/postgres/workers.ts)、[迁移静态门禁](../scripts/check-migration-safety.mjs)、领域插件注册中心、[多轨优化器](../src/rsi/optimizer-policy.ts)、[工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏领域插件与受控优化器) |
 | 运行 Worker 池、排水与迁移门禁（M4 运维） | [操作手册的 M4 运维章节](operations.md#m4-多-worker-池零停机迁移门禁与领域插件运维) | [Worker 池 HTTP 路由](../src/server/http.ts)、[启动器](../scripts/windows.pyw) |
-| 高并发底座、多版本并行开发与集成合流门禁（M5） | [M5 详细设计](m5-plan.md) | [开发版本仓储](../src/postgres/dev-tracks.ts)、[隔离预览引擎](../src/orchestration/track-preview.ts)、[集成合流引擎](../src/orchestration/integration.ts)、[工程 Harness 的 v14 能力](harness.md#十五m5v14高并发底座多版本并行开发与集成合流门禁) |
-| 前端重设计：切面体素办公工厂大盘与双视图（M6） | [M6（前端重设计）详细设计](m6-uig-plan.md) | [现有工作台入口](../apps/uig/src/main.tsx)、[e2e 冻结契约](../tests/browser.e2e.ts)、[UIG 依赖红线](../scripts/check-harness.mjs) |
-| 前端设计系统：颜色 / 字号 / 间距 / 层级令牌 | [设计系统](design-system.md) | [tokens.css](../apps/uig/src/styles/tokens.css)、[静态守卫](../tests/uig-design-system.test.ts)、[工程 Harness 的设计系统章节](harness.md#十七uig-设计系统护栏wave-b对标-acp-2--4--8) |
+| 高并发底座、多版本并行开发与集成合流门禁（M5） | [M5 详细设计](m5-plan.md) | `开发版本仓储`、`隔离预览引擎`、`集成合流引擎`、[工程 Harness 的 v14 能力](harness.md#十五m5v14高并发底座多版本并行开发与集成合流门禁) |
+| 前端重设计：切面体素办公工厂大盘与双视图（M6） | [M6（前端重设计）详细设计](m6-uig-plan.md) | 现有工作台入口、e2e 冻结契约、[UIG 依赖红线](../scripts/check-harness.mjs) |
+| 前端设计系统：颜色 / 字号 / 间距 / 层级令牌 | [设计系统](design-system.md) | tokens.css、静态守卫、[工程 Harness 的设计系统章节](harness.md#十七uig-设计系统护栏wave-b对标-acp-2--4--8) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
 | 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 

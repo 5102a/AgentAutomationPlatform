@@ -1,18 +1,15 @@
 import type {
-  ApprovalDecisionRequest, ApprovalListQuery, ApprovalView, AutoPolicyAuditQuery, AutoReleaseAuditList,
-  AutoReleaseEvaluationView, AutoReleaseFreezeState, AutoReleasePolicyList, AutoReleasePolicyView,
-  ConcurrencyConfigView, ConcurrencyPointOverrideView, ConcurrencyProfileSnapshotView,
-  CreateDevTrackInput, CreateIntegrationInput, CreateTask, DecisionInboxView, DevTrackListQuery,
-  DevTrackListView, DevTrackPreviewStopView, DevTrackPreviewView, DevTrackView,
-  DomainPluginCatalogView, HealthStatus, Improvement, IntegrationBatchListQuery, IntegrationBatchListView,
+  ApprovalDecisionRequest, ApprovalListQuery, ApprovalView,
+  CreateTask, DecisionInboxView,
+  HealthStatus, Improvement,
   JsonObject, Observability,
   OptimizerProposalAuditView, OptimizerProposalListView, OptimizerProposalStoredView,
   OptimizerTracksView, ReapWorkersResult,
-  ReleaseInfo, ReplanTask, ResolvedPointPolicyView, RerunOutcomeView, RerunPlanView, RoadmapSnapshot,
+  ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot,
   RoutingDecisionView,
-  SharedContextView, StartDevTrackPreviewOptions, StopDevTrackPreviewOptions,
-  TaskContextQuery, TaskDecision, TaskDetail, TaskEvent, TaskPreviewPayload, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
-  TraceTreeSnapshotView, TriggerIntegrationResponseView, UpsertAutoReleasePolicy, WatchTaskEventsOptions, Workbench,
+  SharedContextView,
+  TaskContextQuery, TaskDecision, TaskDetail, TaskEvent, TaskPreviewPayload, TaskSummary, TaskTreeView, TraceTreeOptions,
+  TraceTreeSnapshotView, WatchTaskEventsOptions, Workbench,
   WorkerHeartbeatView, WorkerListView,
   WorkflowInfo, WriteSharedContextRequest,
 } from './types.ts';
@@ -352,38 +349,10 @@ export function createClient(options: CreateClientOptions = {}) {
       return request<TraceTreeSnapshotView>(taskPath(id) + '/trace-tree' + (qs ? '?' + qs : ''), { signal });
     },
 
-    // 分级自动放行策略：读策略面、逐行改策略、一键熔断与审计回读。
-    listAutoPolicies: (signal?: AbortSignal) =>
-      request<AutoReleasePolicyList>('/auto-policies', { signal }),
-    upsertAutoPolicy: (workflow: string, body: UpsertAutoReleasePolicy, signal?: AbortSignal) =>
-      request<AutoReleasePolicyView>('/auto-policies/' + encodeURIComponent(workflow), {
-        method: 'PUT', body: JSON.stringify(body),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk', ...opsHeaders() },
-        ...(signal ? { signal } : {}),
-      }),
-    freezeAutoPolicies: (updatedBy: string, reason?: string, signal?: AbortSignal) =>
-      opsPost<AutoReleaseFreezeState>(
-        '/auto-policies/freeze',
-        { updatedBy, ...(reason === undefined ? {} : { reason }) },
-        signal,
-      ),
-    unfreezeAutoPolicies: (updatedBy: string, signal?: AbortSignal) =>
-      opsPost<AutoReleaseFreezeState>('/auto-policies/unfreeze', { updatedBy }, signal),
-    listAutoPolicyAudit: (options: AutoPolicyAuditQuery = {}, signal?: AbortSignal) => {
-      const query = new URLSearchParams();
-      if (options.taskId !== undefined) query.set('taskId', options.taskId);
-      if (options.limit !== undefined) query.set('limit', String(options.limit));
-      const qs = query.toString();
-      return request<AutoReleaseAuditList>('/auto-policies/audit' + (qs ? '?' + qs : ''), { signal });
-    },
-    // 对处于 review 的任务触发一次受控自动放行评估；返回的 status 是评估后的状态。
-    evaluateAutoRelease: (id: string, signal?: AbortSignal) =>
-      opsPost<AutoReleaseEvaluationView>(taskPath(id) + '/auto-release', {}, signal),
-
     // -----------------------------------------------------------------------
-    // M4 / v13e：Worker 池（①）、领域插件目录（③）与多轨优化器策略（④）。
+    // M4 / v13e：Worker 池（①）与多轨优化器策略（④）。
     //
-    // 三条能力都由服务端在未装配对应仓储时 fail-closed 返回 503；SDK 不做任何
+    // 两条能力都由服务端在未装配对应仓储时 fail-closed 返回 503；SDK 不做任何
     // 本地兜底或空值填补，调用方拿到的 503 就是「本机没装这条能力」。
     // -----------------------------------------------------------------------
 
@@ -409,10 +378,6 @@ export function createClient(options: CreateClientOptions = {}) {
         headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
         ...(signal ? { signal } : {}),
       }),
-
-    /** 已加载的领域插件与被拒载目录（只读；不含任何宿主绝对路径）。 */
-    listDomainPlugins: (signal?: AbortSignal) =>
-      request<DomainPluginCatalogView>('/plugins', { signal }),
 
     /** 四轨真实状态投影与本轮确定性调度计划（只读，事务级只读属性由数据库强制）。 */
     getOptimizerTracks: (signal?: AbortSignal) =>
@@ -475,101 +440,5 @@ export function createClient(options: CreateClientOptions = {}) {
     //    `alreadyStopped: true`），天然幂等，不引入幂等键。
     // -----------------------------------------------------------------------
 
-    /** 列出开发版本；可选按状态 / 基线过滤，服务端按 `updatedAt` 倒序返回。 */
-    listDevTracks: (query: DevTrackListQuery = {}, signal?: AbortSignal) => {
-      const search = new URLSearchParams();
-      if (query.status !== undefined) search.set('status', query.status);
-      if (query.baseSha !== undefined) search.set('baseSha', query.baseSha);
-      if (query.limit !== undefined) search.set('limit', String(query.limit));
-      const qs = search.toString();
-      return request<DevTrackListView>('/dev-tracks' + (qs ? '?' + qs : ''), { signal });
-    },
-
-    /** 创建开发版本。同一 `idempotencyKey` 重复提交返回同一轨道，不产生第二条。 */
-    createDevTrack: (input: CreateDevTrackInput, idempotencyKey?: string, signal?: AbortSignal) =>
-      request<DevTrackView>('/dev-tracks', {
-        method: 'POST', body: JSON.stringify(input),
-        headers: {
-          'content-type': 'application/json', 'x-aap-client': 'sdk',
-          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
-        },
-        ...(signal ? { signal } : {}),
-      }),
-
-    /** 启动该开发版本的隔离预览；已运行时返回当前预览（幂等），容量满返回 409。 */
-    startDevTrackPreview: (trackId: string, options: StartDevTrackPreviewOptions = {}, signal?: AbortSignal) =>
-      request<DevTrackPreviewView>('/dev-tracks/' + encodeURIComponent(trackId) + '/preview/start', {
-        method: 'POST',
-        body: JSON.stringify(options.keepSchema === undefined ? {} : { keepSchema: options.keepSchema }),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
-        ...(signal ? { signal } : {}),
-      }),
-
-    /** 停止该开发版本的隔离预览；未运行时返回 200 与 `alreadyStopped: true`（幂等）。 */
-    stopDevTrackPreview: (trackId: string, options: StopDevTrackPreviewOptions = {}, signal?: AbortSignal) =>
-      request<DevTrackPreviewStopView>('/dev-tracks/' + encodeURIComponent(trackId) + '/preview/stop', {
-        method: 'POST',
-        body: JSON.stringify(options.dropSchema === undefined ? {} : { dropSchema: options.dropSchema }),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
-        ...(signal ? { signal } : {}),
-      }),
-
-    /** 列出集成批次；每条附逐项回归回执摘要。 */
-    listIntegrationBatches: (query: IntegrationBatchListQuery = {}, signal?: AbortSignal) => {
-      const search = new URLSearchParams();
-      if (query.status !== undefined) search.set('status', query.status);
-      if (query.limit !== undefined) search.set('limit', String(query.limit));
-      const qs = search.toString();
-      return request<IntegrationBatchListView>('/integrations' + (qs ? '?' + qs : ''), { signal });
-    },
-
-    /**
-     * 创建并启动一个集成批次（长事务：含全量回归，服务端同步执行）。
-     *
-     * 路由级超时取 `REGRESSION_TIMEOUT_MS + 120s`，不是 Fastify 默认的 60s。
-     * 未通过准入守卫（未验证 / 有 P0 / 缺 headSha / 基线分叉）时 `accepted: false`
-     * 且带完整 `rejects` 数组，此时**绝不建批次、绝不触碰 `main`**。
-     */
-    triggerIntegrationBatch: (input: CreateIntegrationInput, idempotencyKey?: string, signal?: AbortSignal) =>
-      request<TriggerIntegrationResponseView>('/integrations', {
-        method: 'POST', body: JSON.stringify(input),
-        headers: {
-          'content-type': 'application/json', 'x-aap-client': 'sdk',
-          ...(idempotencyKey ? { 'idempotency-key': idempotencyKey } : {}),
-        },
-        ...(signal ? { signal } : {}),
-      }),
-
-    // -----------------------------------------------------------------------
-    // 并发档位配置中心（三档预设 + custom 自定义 + 13 个点位覆写）。
-    //
-    // 三个入口与服务端纯函数契约一一对应：读取快照、全量保存配置、按点位解析
-    // 四层合并策略。配置合法性完全由服务端判定（未知字段 / 未知点位 / 越界与
-    // 跨字段关系不一致一律 400），SDK 不做本地校验或夹取；未装配时整组 503，
-    // SDK 不做任何兜底。
-    // -----------------------------------------------------------------------
-
-    /** 读取当前并发配置快照、三档预设与 13 个点位登记表。 */
-    getConcurrencyProfile: (signal?: AbortSignal) =>
-      request<ConcurrencyProfileSnapshotView>('/concurrency-profile', { signal }),
-
-    /** 全量保存并发配置（PUT 覆盖）；返回保存后的最新快照。 */
-    updateConcurrencyProfile: (config: ConcurrencyConfigView, signal?: AbortSignal) =>
-      put<ConcurrencyProfileSnapshotView>('/concurrency-profile', config, signal),
-
-    /**
-     * 按点位解析四层合并后的策略（预设 → custom → 点位覆写 → 本次运行覆写）。
-     * `runOverride` 只影响这一次解析，不落库。
-     */
-    resolveConcurrencyPoint: (
-      pointId: string,
-      runOverride?: ConcurrencyPointOverrideView,
-      signal?: AbortSignal,
-    ) =>
-      postWithSignal<ResolvedPointPolicyView>(
-        '/concurrency-profile/resolve',
-        { pointId, ...(runOverride ? { runOverride } : {}) },
-        signal,
-      ),
   };
 }

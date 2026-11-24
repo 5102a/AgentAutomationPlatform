@@ -14,7 +14,6 @@ import { readSource } from '../mv/source.ts';
 import { mvCapabilities } from '../mv/workflow.ts';
 import { jsonlCapabilities } from '../local/workflow.ts';
 import { llmBriefCapabilities } from '../local/llm-workflow.ts';
-import { llmTournamentCapabilities } from '../local/llm-tournament-workflow.ts';
 import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
 import {
   DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, buildSanitizedHarnessEnv,
@@ -22,28 +21,19 @@ import {
   type CodeExecuteRequest, type CodeReviewExecutor, type CodeWorkflowExecutor,
 } from '../orchestration/code-workflow.ts';
 import { PgApprovals } from '../postgres/approvals.ts';
-import { PgAutoPolicy } from '../postgres/auto-policy.ts';
 import { PgSharedContext } from '../postgres/context.ts';
-import { PgDevTracks } from '../postgres/dev-tracks.ts';
 import { migrate } from '../postgres/migrate.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { PgTraceTree } from '../postgres/trace-tree.ts';
-import { runIntegrationBatch } from '../orchestration/integration.ts';
-import {
-  DEFAULT_MAX_PREVIEW_INSTANCES, DEFAULT_PRODUCTION_PORT, MAX_PREVIEW_INSTANCES, TrackPreviewManager,
-} from '../orchestration/track-preview.ts';
+import { DEFAULT_PRODUCTION_PORT } from '../rsi/continuous.ts';
 import {
   DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_MAX_CONCURRENCY,
 } from '../postgres/workers.ts';
 import {
-  DomainPluginError, buildPluginWorkflows, loadDomainPlugins,
-  type DomainPluginRegistry, type LoadedDomainPlugin, type RejectedDomainPlugin,
-} from '../plugins/registry.ts';
-import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, type AgentExecutor, type HarnessSpec, type WorkOrder,
 } from '../rsi/executor.ts';
-import { createApi, type IntegrationRunner } from './http.ts';
+import { createApi } from './http.ts';
 import { runRsi } from '../rsi/runner.ts';
 const exec = promisify(execFile);
 
@@ -505,68 +495,6 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
         await rm(staging, { recursive: true, force: true }).catch(() => undefined);
       }
     },
-  };
-}
-
-/**
- * 领域插件目录的启动装配（M4 / v13e ③）。
- *
- * 边界（三条都 fail-closed 但**不阻塞主服务启动**）：
- * 1. 插件根目录不存在 → 视为空目录（`{ plugins: [], rejected: [] }`），不是错误：
- *    绝大多数部署不带 `plugins/`，把「没有插件」当成启动失败会让服务装不起来。
- * 2. 单个插件被拒载（清单非法、入口被篡改、`external-action` 缺审批+账本守卫）→
- *    只进 `rejected` 并在日志里点名原因码，其余合法插件照常加载。
- * 3. 根目录存在但根本不是目录（例如误建成一个文件）→ 抛错，因为那是配置错误，
- *    静默当成「没有插件」会让运维以为插件已经被加载了。
- *
- * `external-action` 插件目前没有可注入的审批+账本守卫（装配侧还没有对应实现），
- * 因此它们一律被明确拒载并记入 `rejected`，绝不注册成一条「能派单但跑起来才报错」
- * 的工作流。
- */
-export interface StartupPlugins {
-  /** 只读目录投影：已加载的插件与被拒载目录（含原因码）。 */
-  readonly registry: DomainPluginRegistry;
-  /** 可注册进平台工作流的标准定义与能力映射；`external-action` 插件一律不在其中。 */
-  readonly workflows: ReturnType<typeof buildPluginWorkflows>;
-}
-
-export async function loadPluginsForStartup(
-  pluginsDir: string,
-  options: { artifactDir: string; baseEnv?: NodeJS.ProcessEnv } = { artifactDir: '' },
-): Promise<StartupPlugins> {
-  const empty: StartupPlugins = {
-    registry: { plugins: [], rejected: [] },
-    workflows: { workflows: [], capabilities: new Map() },
-  };
-  const root = resolve(pluginsDir);
-  // 目录不存在 = 本次部署不带插件。这是最常见的情况，不是错误。
-  if (!existsSync(root)) return empty;
-  const registry = await loadDomainPlugins(root);
-  const rejected: RejectedDomainPlugin[] = [...registry.rejected];
-  const accepted: LoadedDomainPlugin[] = [];
-  for (const plugin of registry.plugins) {
-    // `external-action` 注册时必须带经人工审批与 PgLedger 的守卫。装配侧没有该守卫，
-    // 因此显式拒载（记入 `rejected`），而不是让 `buildPluginWorkflows` 整批抛错、
-    // 把同目录下合法的只读插件一起拖下水。
-    if (plugin.manifest.kind === 'external-action') {
-      rejected.push({
-        dir: plugin.pluginDirName,
-        pluginId: plugin.manifest.pluginId,
-        reason: 'external_action_guard_required',
-        detail: `${plugin.manifest.workflow} 是 external-action 插件，装配侧未提供经审批与账本守卫，未注册`,
-      });
-      continue;
-    }
-    accepted.push(plugin);
-  }
-  // baseEnv 只为测试与发行动态注入（pythonw / launcher / nodeExecPath 的默认来源）。
-  const built = buildPluginWorkflows(accepted, {
-    artifactDir: options.artifactDir,
-    ...(options.baseEnv === undefined ? {} : { baseEnv: options.baseEnv }),
-  });
-  return {
-    registry: { plugins: accepted, rejected },
-    workflows: built,
   };
 }
 
@@ -1082,148 +1010,34 @@ async function main(): Promise<void> {
       const contexts = new PgSharedContext(pool);
       const approvals = new PgApprovals(pool);
       const rerun = new PgRerun(pool, tasks);
-      // ③ 全链路 Trace 钻取与 ② 分级自动放行策略：两侧都要装配，api 提供读写入口，
-      // worker 侧只在自动放行评估入口使用同一份仓储，保证判定口径一致。
+      // ③ 全链路 Trace 钻取：只读聚合入口。
       const traceTree = new PgTraceTree(pool);
-      const autoPolicy = new PgAutoPolicy(pool);
       // ① 多 Worker 注册表：api 与 worker 都装配同一份仓储，两侧读的是同一批真实
       // `worker_heartbeats` 行，因此运维看到的列表就是 Worker 自己在写的那份。
       const workers = new PgWorkerRegistry(pool);
       // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
       // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
       const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
-      // ③ 领域插件：api 与 worker 都从同一个目录装配，因此「能派单」与「能执行」始终
-      // 指向同一份插件清单；被拒载的插件在两侧都不可见、也不可执行。
-      // 默认目录是仓库根下的 `plugins/`；`AAP_PLUGINS_DIR` 可指向别处，目录不存在
-      // 视为「本次部署不带插件」，不是启动失败。
-      const pluginsDir = process.env.AAP_PLUGINS_DIR ?? resolve('plugins');
-      let plugins: StartupPlugins;
-      try {
-        plugins = await loadPluginsForStartup(pluginsDir, { artifactDir });
-      } catch (error) {
-        // 插件根存在但不可用（不是目录、权限不足）属于配置错误：必须显式失败，
-        // 绝不静默当成「没有插件」，那样运维会以为插件已经加载。
-        throw new Error(
-          `领域插件目录 ${pluginsDir} 无法装配：${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-      for (const plugin of plugins.workflows.workflows) {
-        console.log(JSON.stringify({ event: 'plugin.loaded', workflow: plugin.key, title: plugin.title }));
-      }
-      for (const rejected of plugins.registry.rejected) {
-        console.log(JSON.stringify({
-          event: 'plugin.rejected', dir: rejected.dir, pluginId: rejected.pluginId,
-          reason: rejected.reason, detail: rejected.detail,
-        }));
-      }
       if (mode === 'api') {
-        // 端口缺省值只有一处权威：`track-preview.ts` 的 `DEFAULT_PRODUCTION_PORT`。
-        // 预览引擎要避开「生产端口」，两边各写一个 8786 时，改端口会只改一半——
-        // 预览反而跳到真实生产端口上去起服务。
         const port = Number(process.env.AAP_PORT ?? DEFAULT_PRODUCTION_PORT);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
-        // M5 ②③：开发版本仓储、隔离预览引擎与集成执行入口。
-        //
-        // 预览库的口径（`AAP_TEST_DATABASE_URL ?? AAP_PREVIEW_DATABASE_URL ?? AAP_DATABASE_URL`）
-        // 刻意把测试库排在预览库**之前**：预览会 `CREATE SCHEMA aap_preview_*` 并跑迁移，
-        // 落在测试库上是本机唯一的「一次性可丢」选择；生产库只通过最后一档兜底，且预览
-        // 永远只用独立 schema（引擎侧强制断言 `current_schemas(false)`，绝不触碰 public）。
-        const devTracks = new PgDevTracks(pool);
-        const previewDatabaseUrl = (process.env.AAP_TEST_DATABASE_URL ?? '').trim()
-          || (process.env.AAP_PREVIEW_DATABASE_URL ?? '').trim()
-          || (process.env.AAP_DATABASE_URL ?? '').trim();
-        // 引擎自己只认 `AAP_PREVIEW_DATABASE_URL ?? AAP_DATABASE_URL`；把解析好的三档口径
-        // 归一成 `AAP_PREVIEW_DATABASE_URL` 再交给它，避免「装配侧读一个变量、引擎读另一个」
-        // 出现两套结论。空串不注入，让引擎保持自己的 `database_url_missing` fail-closed。
-        const previewBaseEnv: NodeJS.ProcessEnv = previewDatabaseUrl === ''
-          ? process.env
-          : { ...process.env, AAP_PREVIEW_DATABASE_URL: previewDatabaseUrl };
-        const previewManager = new TrackPreviewManager({
-          baseEnv: previewBaseEnv,
-          productionPort: port,
-          maxInstances: positiveIntegerEnv(
-            process.env.AAP_MAX_PREVIEW_INSTANCES, DEFAULT_MAX_PREVIEW_INSTANCES, MAX_PREVIEW_INSTANCES,
-          ),
-        });
-        // 集成执行入口：直接复用引擎的 `runIntegrationBatch`（不另写适配层）。
-        // 回归库显式取自 `AAP_M5_REGRESSION_DATABASE_URL`：缺失时引擎自己 fail-closed，
-        // 绝不回落到生产库。
-        const integrationRunner = (input: Parameters<IntegrationRunner>[0]) => runIntegrationBatch({
-          repoRoot: input.repoRoot,
-          ...(input.installRoot === undefined ? {} : { installRoot: input.installRoot }),
-          ...(input.regressionDatabaseUrl === undefined
-            ? {}
-            : { regressionDatabaseUrl: input.regressionDatabaseUrl }),
-          store: devTracks,
-          locks: rerun,
-          batch: {
-            batchId: input.batch.batchId,
-            batchKey: input.batch.batchKey,
-            baseSha: input.batch.baseSha,
-            tracks: input.batch.tracks,
-          },
-          signal: input.signal,
-        });
         const app = await createApi(tasks, source, {
-          port, artifactDir, uiDir: process.env.AAP_UI_DIR ?? resolve('dist/uig'),
-          contexts, approvals, rerun, traceTree, autoPolicy, enableCodeWorkflows: codeWorkflowEnabled,
+          port, artifactDir,
+          ...(process.env.AAP_UI_DIR ? { uiDir: process.env.AAP_UI_DIR } : {}),
+          contexts, approvals, rerun, traceTree, enableCodeWorkflows: codeWorkflowEnabled,
           workers,
-          // 插件只读目录投影：与 worker 侧同一份装配结果。
-          plugins: plugins.registry,
           // 只读投影需要独立连接池：它要在自己的连接上开 REPEATABLE READ READ ONLY
           // 事务，不能借用写路径的连接语义。
           optimizerPool: pool,
-          // 插件工作流的输入 Schema 与能力映射直接接进平台注册表，派单入口因此能
-          // 发现并校验 `plugin.<id>.v<n>`，不需要在 HTTP 层再写一份。
-          workflows: plugins.workflows.workflows.map(item => ({
-            title: item.title,
-            inputSchema: item.inputSchema,
-            flow: item.flow,
-            accepts: item.accepts,
-          })),
-          // M5 ②③：开发版本 / 预览 / 集成三块能力的装配结果。
-          devTracks,
-          previewManager,
-          integrationRunner,
-          // M6 Phase 0：两处只读遥测投影的真实来源。
-          // - 连接池探针就是本进程在用的那个池：计数来自它的实时 getter，实例上限
-          //   来自一次带缓存的只读 `SHOW max_connections`（读不到时为 null，不阻断）。
-          // - 独立 UIG 活动指针由启动器写在可写宿主根的 `.local/releases/` 下；发行
-          //   模式下 `AAP_RELEASE_ROOT` 是不可变目录，`defaultUigActiveFile` 会上推到
-          //   宿主根，绝不把 `.local/` 建进发行目录。
           observabilityPool: pool,
-          // M7 Wave 2A / RSI P0-5：高危运维写路由的独立凭据。显式透传（而不是依赖
-          // `createApi` 自己去读 env）是为了让装配处一眼能看到这条凭据存在；未设置
-          // 时传 `undefined`，`createApi` 仍会回落到 `AAP_OPS_TOKEN`，语义一致。
           ...(opsToken === undefined ? {} : { opsToken }),
         });
-        // 预览库不是必配项：没有独立预览库时预览引擎仍装配（列表与创建可用），
-        // 只是每次启停都会 fail-closed 报 `database_url_missing`，如实告诉调用方。
-        if (previewDatabaseUrl === '') {
-          console.log(JSON.stringify({
-            event: 'preview.database_missing',
-            detail: '未配置 AAP_TEST_DATABASE_URL / AAP_PREVIEW_DATABASE_URL，启动预览会 fail-closed。',
-          }));
-        }
         try {
           await app.listen({ host: '127.0.0.1', port });
           if (!stop.signal.aborted) {
             await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
           }
         } finally {
-          // 优雅关闭时必须先停干净预览实例：否则 `pool.end()` 之后那些孤儿进程仍持有
-          // 各自的 schema 与端口，本进程退出后没有任何人再能回收它们。
-          const stopped = await previewManager.stopAll().catch(error => [{
-            trackId: '(stopAll)', port: 0, schema: '', schemaDropped: false, artifactRemoved: false,
-            portReleased: false, killed: false, killFailed: [] as number[],
-            errors: [error instanceof Error ? error.message : String(error)],
-          }]);
-          for (const item of stopped) {
-            if (item.errors.length === 0) continue;
-            console.log(JSON.stringify({
-              event: 'preview.stop_failed', trackId: item.trackId, errors: item.errors,
-            }));
-          }
           await app.close();
         }
       } else {
@@ -1235,8 +1049,6 @@ async function main(): Promise<void> {
           ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
         };
         const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
-        const llmTournamentEnabled = process.env.AAP_LLM_TOURNAMENT_ENABLED === '1' || llmBriefEnabled;
-        const llmTournamentModel = process.env.AAP_LLM_TOURNAMENT_MODEL ?? process.env.AAP_LLM_BRIEF_MODEL;
         // 受控编码的隔离工作树与只读评审都以仓库根为基线；执行入口默认 claude-code +
         // deepseek-v4.1-flash + medium，Windows 上原生启动器要求绝对 pythonw 路径。
         const repoRoot = process.env.AAP_CODE_REPO_ROOT
@@ -1254,11 +1066,6 @@ async function main(): Promise<void> {
             ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),
             ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
           }) : []),
-          ...(llmTournamentEnabled ? llmTournamentCapabilities({
-            artifactDir,
-            ...(llmTournamentModel ? { defaultModel: llmTournamentModel } : {}),
-            ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
-          }) : []),
           // 编码执行与验证门禁是两个量级的时长：会话给 30 分钟，登记检查项给 10 分钟
           // （`check` / `build` 在真实仓库上就跑这么久），都可用环境变量覆盖。
           ...(codeExecutors ? codeWorktreeCapabilities({
@@ -1271,9 +1078,6 @@ async function main(): Promise<void> {
             reviewExecutor: codeExecutors.reviewExecutor,
             reviewTimeoutMs: positiveMs(process.env.AAP_CODE_REVIEW_TIMEOUT_MS, 30 * 60_000),
           }) : []),
-          // ③ 领域插件能力：与 api 侧同一份装配结果，派单看到的工作流与这里能执行的
-          // 能力因此永远一一对应。
-          ...plugins.workflows.capabilities,
         ]);
         const backend = name === 'herdr'
           ? await herdrBackend(process.env.AAP_HERDR_ENDPOINT ?? '', fileURLToPath(new URL('./step.js', import.meta.url)), options)

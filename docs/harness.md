@@ -13,16 +13,16 @@
 | 新增工作流 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts) | [SDK 工作流发现](../packages/sdk/src/index.ts)、[步骤契约](../src/execution/step-contract.ts) | 输入 Schema、能力名、交付步骤与验收要一起登记；业务输入校验由所选工作流负责 |
 | 修改任务契约 | [任务状态与计划](../src/postgres/tasks.ts)、[公共类型](../packages/sdk/src/types.ts) | [核心计划与租约](../packages/core/src/index.ts)、[迁移目录](../migrations/) | 旧版本计划与在途租约仍要可读；改结构只能追加迁移 |
 | 扩展 RSI 选题 | [选题目录](../src/rsi/plan.ts)、[选择器](../src/rsi/continuous.ts) | [运行器](../src/rsi/runner.ts)、[可信评测](../src/rsi/review.ts) | 先有真实 Trace 证据，再写受控执行范围和独立评测；基线必须可复现 |
-| 改动 UIG | [工作台入口](../apps/uig/src/main.tsx)、[视觉验收 Skill](../.agents/skills/ui-visual-acceptance/SKILL.md) | [SDK 客户端](../packages/sdk/src/index.ts)、[UI 布局自动审计](../scripts/check-ui-layout.mjs) | 先做意图挖掘与原型看图确认，再改生产代码；业务调用只走 SDK，严守 12 项设计系统静态守卫与几何空间零重叠门禁 |
+| 改动 UIG | 工作台入口、视觉验收 Skill | [SDK 客户端](../packages/sdk/src/index.ts)、UI 布局自动审计 | 先做意图挖掘与原型看图确认，再改生产代码；业务调用只走 SDK，严守 12 项设计系统静态守卫与几何空间零重叠门禁 |
 | 树状编排与外部受理 | [主 Agent 树状编排](../src/orchestration/lead.ts)、[外部副作用受理](../src/execution/external-action.ts) | [共享上下文](../src/postgres/context.ts)、[人工审批](../src/postgres/approvals.ts)、[受控 LLM 摘要](../src/local/llm-workflow.ts) | 共享上下文拒收私有草稿并强制两级权限隔离；外部副作用先过审批再进 `PgLedger` 四步状态机；业务 LLM 强制经 TCB Local LLM Proxy 且缺遥测 fail-closed |
 | 动态组队与精准重跑 | [动态组队路由器](../src/orchestration/router.ts)、[重跑与资源锁](../src/postgres/rerun.ts) | [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql)、[真实外部权威适配器](../src/execution/authority-adapters.ts) | 路由只能从已注册 profile 选，超预算/缺能力 fail-closed；重跑只重建绑定旧版本的下游，资源锁跨步骤必须带租约 |
 | 受控编码、评审与自举 | [编码与评审](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts) | [T3 思考档位](../src/rsi/executor.ts)、[TCB 清单](../src/rsi/policy.ts) | 改动集必须同时命中 `allowedPaths` 且不触 TCB；验证配方必须是登记项；评审只读且结论为严格 JSON；合流冲突必须回滚到基线 |
-| 自动放行与 Trace 钻取 | [自动放行策略](../src/postgres/auto-policy.ts)、[Trace 钻取](../src/postgres/trace-tree.ts) | [策略与审计迁移](../migrations/013_auto_release_policies.sql)、[HTTP](../src/server/http.ts) | 不可逆副作用为代码级红线，策略表覆盖不了；放行必须同连接同事务；Trace 缺口与截断必须透传，不得编造空对象 |
+| 自动放行与 Trace 钻取 | 自动放行策略、[Trace 钻取](../src/postgres/trace-tree.ts) | [策略与审计迁移](../migrations/013_auto_release_policies.sql)、[HTTP](../src/server/http.ts) | 不可逆副作用为代码级红线，策略表覆盖不了；放行必须同连接同事务；Trace 缺口与截断必须透传，不得编造空对象 |
 | 业务子轨 | [业务子轨](../src/rsi/business-track.ts)、[业务可变层](../harness/business/README.md) | [策略红线](../src/rsi/policy.ts)、[反作弊审计](../src/rsi/anti-hack.ts) | 只放行 `harness/business/` 前缀；策略是零执行面白名单；门禁复用既有函数且只收紧不放宽 |
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
-| 多版本并行开发与集成合流 | [开发版本仓储](../src/postgres/dev-tracks.ts)、[集成合流引擎](../src/orchestration/integration.ts) | [隔离预览引擎](../src/orchestration/track-preview.ts)、[迁移 015](../migrations/015_feature_tracks_and_integration.sql)、[HTTP](../src/server/http.ts) | 轨道只有 `verified` 且评审放行、零 P0 才能进批次；预览绝不碰 `public`；集成是唯一写 `main` 的入口且绝不自动激活发行；`skip` / `todo` 一律阻断 |
-| 全量回归 TAP 判据（M7） | [TAP 判据](../src/orchestration/tap-parser.ts) | [集成合流引擎](../src/orchestration/integration.ts)、[TAP 单测](../tests/tap-parser.test.ts) | 只认最后一个完整汇总块；六项汇总缺一即不可用，绝不按 0 补齐；`fail`/`skip`/`cancelled`/`todo` 任一大于 0 即拒收；改这里等于改「能否推进 `main`」，须同步跑集成与 e2e 回归 |
-| 多选与两两裁决（Best-of-N） | [并发档位配置中心](../src/orchestration/concurrency-profile.ts)、[锦标赛引擎](../src/orchestration/tournament.ts)、[锦标赛工作流](../src/local/llm-tournament-workflow.ts) | [并发配置路由](../src/server/routes/concurrency.ts)、[UIG 并发档位面板](../apps/uig/src/components/concurrency/concurrency-profile-panel.tsx)、[锦标赛单测](../tests/tournament.test.ts)、[并发 HTTP 测试](../tests/concurrency-http.test.ts) | 三档预设（`low`/`medium`/`high`）+ `custom` + 13 个 AAP/ACP 点位经 `parseConcurrencyConfig` / `resolvePointPolicy` 四层冻结；生成 / 门禁 / 裁判共享一个 FIFO 信号量，峰值如实记录；局部失败只淘汰该候选，存活不足 `selectTopK` 一律 `insufficient_candidates`；交换位置只有双向一致才计胜，未确认的场次记 tie 并标 `positionBiasConflict`；收缩赛决赛是真全循环，名次按「是否进过胜者池 → 阶段（`final`/`group`/`cut`/`none`）→ 组内名次」比较并公开 `eligible` / `stage` / `groupRank`（`cut` = 被确定性分截断、一场未打），避免「小组多打一场」抬高名次；`local.llm-tournament.v1` 强制经 TCB Local LLM Proxy 计量权威 usage 并原子写盘验收；排序与 `traceDigest` 与并发度、完成顺序无关 |
+| 多版本并行开发与集成合流 | `开发版本仓储`、`集成合流引擎` | `隔离预览引擎`、[迁移 015](../migrations/015_feature_tracks_and_integration.sql)、[HTTP](../src/server/http.ts) | 轨道只有 `verified` 且评审放行、零 P0 才能进批次；预览绝不碰 `public`；集成是唯一写 `main` 的入口且绝不自动激活发行；`skip` / `todo` 一律阻断 |
+| 全量回归 TAP 判据（M7） | `TAP 判据` | `集成合流引擎`、`TAP 单测` | 只认最后一个完整汇总块；六项汇总缺一即不可用，绝不按 0 补齐；`fail`/`skip`/`cancelled`/`todo` 任一大于 0 即拒收；改这里等于改「能否推进 `main`」，须同步跑集成与 e2e 回归 |
+| 多选与两两裁决（Best-of-N） | `并发档位配置中心`、`锦标赛引擎`、`锦标赛工作流` | `并发配置路由`、`UIG 并发档位面板`、`锦标赛单测`、`并发 HTTP 测试` | 三档预设（`low`/`medium`/`high`）+ `custom` + 13 个 AAP/ACP 点位经 `parseConcurrencyConfig` / `resolvePointPolicy` 四层冻结；生成 / 门禁 / 裁判共享一个 FIFO 信号量，峰值如实记录；局部失败只淘汰该候选，存活不足 `selectTopK` 一律 `insufficient_candidates`；交换位置只有双向一致才计胜，未确认的场次记 tie 并标 `positionBiasConflict`；收缩赛决赛是真全循环，名次按「是否进过胜者池 → 阶段（`final`/`group`/`cut`/`none`）→ 组内名次」比较并公开 `eligible` / `stage` / `groupRank`（`cut` = 被确定性分截断、一场未打），避免「小组多打一场」抬高名次；`local.llm-tournament.v1` 强制经 TCB Local LLM Proxy 计量权威 usage 并原子写盘验收；排序与 `traceDigest` 与并发度、完成顺序无关 |
 
 ## 二、核心模块边界与依赖红线
 
@@ -37,14 +37,14 @@
 | 树状编排与业务 LLM | 主 Agent 树状拆解委派与业务侧受控 LLM 工作流试点 | [主 Agent 树状编排](../src/orchestration/lead.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) |
 | 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁 | [动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) |
 | 自举研发闭环（M3） | 隔离 worktree 编码、只读交叉评审、带回滚的合流与编排层自举核验 | [编码与评审](../src/orchestration/code-workflow.ts) · [编排与自举核验](../src/orchestration/lead.ts) |
-| 自动放行与 Trace 钻取（M3） | 分级自动放行的策略/熔断/审计，与只读的全链路 Trace 投影 | [自动放行策略](../src/postgres/auto-policy.ts) · [Trace 钻取](../src/postgres/trace-tree.ts) |
+| 自动放行与 Trace 钻取（M3） | 分级自动放行的策略/熔断/审计，与只读的全链路 Trace 投影 | 自动放行策略 · [Trace 钻取](../src/postgres/trace-tree.ts) |
 | 业务可变层（M3） | `business` 作用域的声明式策略与门禁复接 | [业务子轨](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) |
-| 多版本并行开发与集成合流（M5） | 开发版本状态机与准入守卫、三重隔离预览引擎、集成合流再整合与上线前全量回归硬门禁 | [开发版本仓储](../src/postgres/dev-tracks.ts) · [隔离预览引擎](../src/orchestration/track-preview.ts) · [集成合流引擎](../src/orchestration/integration.ts) |
-| 工作流注册与集成判据（M7） | 「有哪些工作流、能不能重跑、能不能当子任务」的唯一真相源；全量回归的 TAP 解析与「0 fail 0 skip」校验（零依赖纯模块，`integration.ts` 单向 re-export） | [工作流注册表](../src/orchestration/workflow-registry.ts) · [TAP 判据](../src/orchestration/tap-parser.ts) |
-| 多选与两两裁决（Best-of-N） | 通用高并发「生成 N 候选 → 确定性门禁 → 交换位置 Pairwise 裁决 → 按多样性挑 K 个」的纯编排部件；不连库、不读写文件、不发起网络请求 | [锦标赛引擎](../src/orchestration/tournament.ts) |
+| 多版本并行开发与集成合流（M5） | 开发版本状态机与准入守卫、三重隔离预览引擎、集成合流再整合与上线前全量回归硬门禁 | `开发版本仓储` · `隔离预览引擎` · `集成合流引擎` |
+| 工作流注册与集成判据（M7） | 「有哪些工作流、能不能重跑、能不能当子任务」的唯一真相源；全量回归的 TAP 解析与「0 fail 0 skip」校验（零依赖纯模块，`integration.ts` 单向 re-export） | [工作流注册表](../src/orchestration/workflow-registry.ts) · `TAP 判据` |
+| 多选与两两裁决（Best-of-N） | 通用高并发「生成 N 候选 → 确定性门禁 → 交换位置 Pairwise 裁决 → 按多样性挑 K 个」的纯编排部件；不连库、不读写文件、不发起网络请求 | `锦标赛引擎` |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
 | 自迭代 | Trace 选题、隔离执行、对账与自动验收 | [运行器](../src/rsi/runner.ts) |
-| 工作台 | 展示层，只消费公开 SDK | [UIG](../apps/uig/src/main.tsx) |
+| 工作台 | 展示层，只消费公开 SDK | UIG |
 
 依赖红线：
 
@@ -119,7 +119,7 @@ pnpm check:ui-layout -- --url http://127.0.0.1:8786  # 1440×900 有效面积、
 | --- | --- | --- | --- |
 | 新增工作流 | [add-workflow](../.agents/skills/add-workflow/SKILL.md) | 新领域交付、新步骤链或新执行能力要出现在工作流发现中 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts)、[JSONL 工作流](../src/local/workflow.ts) |
 | 新增 RSI 选题 | [add-rsi-topic](../.agents/skills/add-rsi-topic/SKILL.md) | 从一条真实 Trace 登记选题、调整受控范围或评测配方 | [选题目录](../src/rsi/plan.ts)、[选题器](../src/rsi/continuous.ts)、[可信评测](../src/rsi/review.ts) |
-| 界面意图与视觉验收 | [ui-visual-acceptance](../.agents/skills/ui-visual-acceptance/SKILL.md) | 新增或改动 UIG 可视化画布、壳层排版与视觉布局 | [工厂画布](../apps/uig/src/components/canvas/factory/isometric-office.tsx)、[拓扑画布](../apps/uig/src/components/canvas/topology/topology-screen.tsx)、[UI 布局自动审计](../scripts/check-ui-layout.mjs) |
+| 界面意图与视觉验收 | ui-visual-acceptance | 新增或改动 UIG 可视化画布、壳层排版与视觉布局 | `工厂画布`、`拓扑画布`、UI 布局自动审计 |
 | 发版与回滚 | [release-and-rollback](../.agents/skills/release-and-rollback/SKILL.md) | 已验收候选要打包上线，或需要核对、回滚活动发行 | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw)、[操作手册](operations.md) |
 | 数据库迁移 | [db-migration](../.agents/skills/db-migration/SKILL.md) | 需要新增表、列、索引、约束或回填数据 | [迁移入口](../src/postgres/migrate.ts)、[最新迁移](../migrations/015_feature_tracks_and_integration.sql)、[任务仓储](../src/postgres/tasks.ts) |
 
@@ -286,7 +286,7 @@ pnpm check:ui-layout -- --url http://127.0.0.1:8786  # 1440×900 有效面积、
 | 外部副作用受理层 | 前置人工审批门禁 + `PgLedger` 四步状态机与受控 ACP 权威动作适配器（默认 `dry-run`） | [external-action.ts](../src/execution/external-action.ts) | [外部副作用测试](../tests/external-action.test.ts) |
 | 业务侧 LLM 试点 | `local.llm-brief.v1` 经 TCB Local LLM Proxy 转发、权威遥测 fail-closed 与 Dev Trace 脱敏回流 | [llm-workflow.ts](../src/local/llm-workflow.ts) | [LLM 工作流测试](../tests/llm-workflow.test.ts) |
 | 树状主 Agent 编排 | `agent.lead-orchestrate.v1` 拆解/审批门禁/委派/验收，及任务树、上下文、审批与收件箱 API/SDK | [lead.ts](../src/orchestration/lead.ts) · [HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) | [树状编排测试](../tests/orchestration.test.ts) |
-| UIG 决策聚合与独立摘要 | 仅经 `@aap/sdk` 承接「待我决定」收件箱与任务树视图；`aap-release` v2 校验 `uig.fileCount` 与 `uig.bundleSha256` | [工作台](../apps/uig/src/main.tsx) · [发行脚本](../scripts/aap-release.mjs) · [发行类型](../scripts/aap-release.d.mts) | [发行测试](../tests/release.test.ts) |
+| UIG 决策聚合与独立摘要 | 仅经 `@aap/sdk` 承接「待我决定」收件箱与任务树视图；`aap-release` v2 校验 `uig.fileCount` 与 `uig.bundleSha256` | 工作台 · [发行脚本](../scripts/aap-release.mjs) · [发行类型](../scripts/aap-release.d.mts) | [发行测试](../tests/release.test.ts) |
 
 ### 外置共享上下文与一等公民人工审批红线
 
@@ -332,11 +332,11 @@ pnpm check:ui-layout -- --url http://127.0.0.1:8786  # 1440×900 有效面积、
 - **重跑不越界**：`planDownstream` 深度上限 10（超限显式 `TaskConflict`），中段节点被跳过时更深下游标 `upstream-skipped` 不产生幽灵版本，所有候选工作流前置校验避免半截重跑；资源锁跨 Worker 步骤必须带租约，失租自动失效，与既有 `92614009`（共享上下文）/`92614010`（审批）咨询锁域分离。
 - **外部写入零重发**：两个适配器默认 `dry-run`；live 下 Git 只写绝对路径本机裸仓的受限 ref、Webhook 只接受 `https:` 或回环端点；超时/未知回执一律 `unknown`，只走只读 `reconcile`，撤权后 `reserve` 在触碰外部系统前被拒。
 - **UIG 双通道独立**：独立 UIG 发行与主发行各自激活、各自回滚，产物目录不可覆盖（已存在的 `bundleSha256` 拒绝重写）；无独立指针时回退主发行内置 `dist/uig`。
-- **UIG v12f 面板**：`trace-drilldown.tsx` 与 `auto-policy-panel.tsx` 只经 `@aap/sdk` 读取 Trace 与自动放行数据，`truncated` / `gaps` 在钻取视图里显式呈现；[browser.e2e.ts](../tests/browser.e2e.ts) 在真实浏览器中断言 `pageErrors` 为空并产出 `traceDrilldown` / `autoPolicy` 指标。
+- **UIG v12f 面板**：`trace-drilldown.tsx` 与 `auto-policy-panel.tsx` 只经 `@aap/sdk` 读取 Trace 与自动放行数据，`truncated` / `gaps` 在钻取视图里显式呈现；browser.e2e.ts 在真实浏览器中断言 `pageErrors` 为空并产出 `traceDrilldown` / `autoPolicy` 指标。
 
 ### Windows 浏览器/进程树验收前置
 
-- [浏览器端到端](../tests/browser.e2e.ts) 与 [进程树测试](../tests/windows-tree.test.ts) 在 Windows 下都需 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`（`windows.pyw` 启动时自动注入）；浏览器验收另需 `AAP_TEST_DATABASE_URL`、`AAP_CHROME` 与已构建的 API/UIG。[browser.e2e.ts](../tests/browser.e2e.ts) 建立「待我决定」审批 + 任务树验收的浏览器端决策基线，使用临时浏览器配置、隔离 schema 与可清理产物目录。
+- 浏览器端到端 与 [进程树测试](../tests/windows-tree.test.ts) 在 Windows 下都需 `AAP_RSI_PYTHONW` 指向绝对 `pythonw.exe`（`windows.pyw` 启动时自动注入）；浏览器验收另需 `AAP_TEST_DATABASE_URL`、`AAP_CHROME` 与已构建的 API/UIG。browser.e2e.ts 建立「待我决定」审批 + 任务树验收的浏览器端决策基线，使用临时浏览器配置、隔离 schema 与可清理产物目录。
 
 
 
@@ -346,11 +346,11 @@ pnpm check:ui-layout -- --url http://127.0.0.1:8786  # 1440×900 有效面积、
 
 ### 自动放行只用一个 advisory lock 键
 
-- **键空间**：自动放行策略表独占双参键 `(92614012, 1)`（[auto-policy.ts](../src/postgres/auto-policy.ts) 的 `AUTO_POLICY_LOCK = 92614012` / `AUTO_POLICY_LOCK_KEY = 1`）。单参 `bigint` 锁与双参 `(int, int)` 锁**属于不同键空间**，混用不会报错，只会让熔断与策略写入互不阻塞——功能测试全绿，红线却已失效。完整分配：`92614001` 迁移、`92614002` RSI 主进程、`92614003` 委派、`92614004` 图编辑、`92614005..92614008` 账本、`92614009` 共享上下文、`92614010` 审批、`92614011` 共享资源锁、`92614012` 自动放行策略、`92614013` Worker 池、`92614014` 开发轨道、`92614015` 独立评测尝试。
+- **键空间**：自动放行策略表独占双参键 `(92614012, 1)`（auto-policy.ts 的 `AUTO_POLICY_LOCK = 92614012` / `AUTO_POLICY_LOCK_KEY = 1`）。单参 `bigint` 锁与双参 `(int, int)` 锁**属于不同键空间**，混用不会报错，只会让熔断与策略写入互不阻塞——功能测试全绿，红线却已失效。完整分配：`92614001` 迁移、`92614002` RSI 主进程、`92614003` 委派、`92614004` 图编辑、`92614005..92614008` 账本、`92614009` 共享上下文、`92614010` 审批、`92614011` 共享资源锁、`92614012` 自动放行策略、`92614013` Worker 池、`92614014` 开发轨道、`92614015` 独立评测尝试。
 - **`92614015` 归属 RSI review（Wave 1C 修键）**：[review.ts](../src/rsi/review.ts) 原先写的是 `92614009`，与 `src/postgres/context.ts` 的 `CONTEXT_VERSION_LOCK` 共用同一键域。两者都是 `(键, hashtext(文本))` 双参锁，实际撞到同一对几乎不可能，但「别名」意味着一次重构就能让两个不相干的子系统互相阻塞，而从锁等待日志上完全看不出来。Wave 1C 迁到本模块独占的 `92614015` 并导出 `RSI_REVIEW_ADVISORY_LOCK`，[rsi-hardening 测试](../tests/rsi-hardening.test.ts)对全部键两两不重叠做静态断言。
 - **一致性断言**：[http.ts](../src/server/http.ts) 保留同名常量，并在模块加载时与仓储导出的常量逐值比较，任一侧写岔立即抛错。`POST /api/v1/tasks/:id/auto-release` 不再自行持锁。
 - **同连接、同事务**：`PgAutoPolicy.autoReleaseAtomically` 在**一条** `PoolClient` 上完成「`pg_advisory_xact_lock(92614012, 1)` → 评估 → 审计 → accept → `COMMIT`」。跨连接请求同一把 advisory lock 会自死锁；在池外先占一条连接持会话锁再借第二条连接，会在小连接池下把自己等死。为此 `PgTasks.decide` 增加了可选的 `outer: PoolClient` 形参，传入时复用外部连接与已开启事务、自身不 BEGIN / COMMIT。锁内的熔断复核保证：熔断一旦提交，随后到达的判定必为 `blocked_frozen` 且不会执行 accept。
-- 回归见 [自动放行策略测试](../tests/auto-policy.test.ts)（含连接池上限 2 的无自死锁用例、并发熔断互斥用例，以及「HTTP 与仓储共用同一组 advisory lock 键常量」用例）。
+- 回归见 自动放行策略测试（含连接池上限 2 的无自死锁用例、并发熔断互斥用例，以及「HTTP 与仓储共用同一组 advisory lock 键常量」用例）。
 - **入口级二次复核**：`POST /api/v1/tasks/:id/auto-release` 先按该任务版本的审批记录独立重算 `isIrreversibleSideEffect`，与仓储判定不一致时撤销 accept 并返回 409——红线不能只靠一层。
 
 ### Trace 钻取的截断与缺口必须透传
@@ -373,10 +373,10 @@ pnpm check:ui-layout -- --url http://127.0.0.1:8786  # 1440×900 有效面积、
 | --- | --- | --- | --- |
 | 编码与评审 | `agent.code-worktree.v1`（隔离 worktree + 白名单 + 登记配方 + 从冻结基线派生的提交 SHA）与 `agent.code-review.v1`（只读、`code-review-v1` 严格 JSON）、`mergeVerifiedCommits` 带回滚合流、Windows 无窗口执行与凭据剥离 | [code-workflow.ts](../src/orchestration/code-workflow.ts) | [编码与评审批次测试](../tests/code-workflow.test.ts) |
 | 编排自举核验 | 子工作流白名单、按拓扑序汇总交付与评审、评审身份核验（`review_forged`）、`stepDeferral` 自动补派复审、限次定向返工（≤2 轮）、`mergeVerifiedCommits` 顺序合流与 `self_hosting_merge_conflict` 停机、`GRAPH_LOCK` 图锁 | [lead.ts](../src/orchestration/lead.ts) | [自举闭环测试](../tests/self-hosting.test.ts) |
-| 分级自动放行 | 策略/熔断/审计三表、不可逆硬红线（整域 + 动作族前缀）、先会话锁再 `REPEATABLE READ` 的单事务原子放行（锁 `(92614012, 1)`）、`workflow_mismatch` 校验 | [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) · [auto-policy.ts](../src/postgres/auto-policy.ts) | [自动放行策略测试](../tests/auto-policy.test.ts) |
+| 分级自动放行 | 策略/熔断/审计三表、不可逆硬红线（整域 + 动作族前缀）、先会话锁再 `REPEATABLE READ` 的单事务原子放行（锁 `(92614012, 1)`）、`workflow_mismatch` 校验 | [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) · auto-policy.ts | 自动放行策略测试 |
 | Trace 钻取 | `REPEATABLE READ READ ONLY` 只读投影、路由/成本/编码/审批/外部回执/产物 SHA、按 `targetCommitSha` 跨上下文关联评审结论、`truncated` + `gaps` 透传 | [trace-tree.ts](../src/postgres/trace-tree.ts) | [Trace 钻取测试](../tests/trace-tree.test.ts) · [API/SDK 测试](../tests/m3-api-sdk.test.ts) |
 | 业务子轨 | `business` 作用域的声明式策略解析与门禁复接（`auditCandidateDiff` + `evaluateStatisticalGate` 收紧）；`business-epoch-001` 候选已过四层门禁与 Mode B 盲审落入 `harness/business/` | [business-track.ts](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) | [业务子轨测试](../tests/rsi-business-track.test.ts) |
-| UIG 钻取与放行面板 | 仅经 `@aap/sdk` 的只读 Trace 钻取（`gaps` 显式可见）与自动放行控制面板（熔断/解冻 + 审计回读） | [trace-drilldown.tsx](../apps/uig/src/trace-drilldown.tsx) · [auto-policy-panel.tsx](../apps/uig/src/auto-policy-panel.tsx) | [浏览器端到端](../tests/browser.e2e.ts) |
+| UIG 钻取与放行面板 | 仅经 `@aap/sdk` 的只读 Trace 钻取（`gaps` 显式可见）与自动放行控制面板（熔断/解冻 + 审计回读） | trace-drilldown.tsx · auto-policy-panel.tsx | 浏览器端到端 |
 | T3 思考档位 | 登记档位集合 `low` / `medium` / `high` / `xhigh` / `max`，集合外拒绝，适配器默认 `high` | [executor.ts](../src/rsi/executor.ts) | [执行器测试](../tests/executor.test.ts) |
 | 并发与恢复压测 | 多单耦合、审批休眠 → 重启 → 恢复、级联重跑与在途保护、停机收敛 + 全局熔断 | [midstate-stress.test.ts](../tests/midstate-stress.test.ts) | 同上 |
 
@@ -415,7 +415,7 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 ```
 
 - 依赖数据库的用例在未设 `AAP_TEST_DATABASE_URL` 时 skip，不算通过；`self-hosting` 与 `midstate-stress` 还需要可用的 `git` 与临时仓库。
-- `package.json` 的 `test` 清单当前为 **57 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 4 份（`m7-workflow-registry`、`rsi-v8-wiring`、`m7-security-and-summary`、`tap-parser`），Wave B 再新增 1 份（`uig-design-system`），Wave 2C 再新增 1 份（`tournament`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。v17 Wave 2B 的 [TAP 判据单测](../tests/tap-parser.test.ts) 因该波次的文件白名单不含 `package.json` 曾在当时未登记，已由总合流波次补登记；它与 [M7 安全与汇总测试](../tests/m7-security-and-summary.test.ts) 现在都会随集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见[集成合流引擎](../src/orchestration/integration.ts) 的 `readRegressionTestFiles`）。
+- `package.json` 的 `test` 清单当前为 **57 份**；v12 新增 7 份（`code-workflow`、`auto-policy`、`trace-tree`、`rsi-business-track`、`self-hosting`、`m3-api-sdk`、`midstate-stress`），v13 再新增 6 份（`worker-pool`、`multiprocess-worker-stress`、`migration-safety`、`domain-plugins`、`rsi-optimizer-policy`、`m4-api-sdk`），v14 再新增 5 份（`dev-tracks-preview`、`integration-workflow`、`m5-api-sdk`、`m5-concurrent-selfhosting-e2e`、`windows-concurrency`），v15 再新增 1 份（`m6-telemetry-projections`），全景优化合流再新增 2 份（`mv-source`、`rsi-hardening`），v17（M7）再新增 4 份（`m7-workflow-registry`、`rsi-v8-wiring`、`m7-security-and-summary`、`tap-parser`），Wave B 再新增 1 份（`uig-design-system`），Wave 2C 再新增 1 份（`tournament`）。磁盘上的 `tests/*.test.ts` 与本清单逐条对齐，没有任何一份只在磁盘上而不在清单里。v17 Wave 2B 的 `TAP 判据单测` 因该波次的文件白名单不含 `package.json` 曾在当时未登记，已由总合流波次补登记；它与 [M7 安全与汇总测试](../tests/m7-security-and-summary.test.ts) 现在都会随集成门禁的全量回归执行（门禁的测试清单正是从 `scripts.test` 解析的，见`集成合流引擎` 的 `readRegressionTestFiles`）。
 
 ## 十四、M4（v13）多 Worker、零停机迁移护栏、领域插件与受控优化器
 
@@ -428,10 +428,10 @@ node --test --test-isolation=none tests/midstate-stress.test.ts
 | 多 Worker 池 | `worker_heartbeats` / `worker_step_leases`；幂等注册与粘性 `draining`、只刷心跳的保活、能力亲和的确定性公平领取、`SKIP LOCKED` 零重复、失联租约回收、优雅排水 | [workers.ts](../src/postgres/workers.ts) · [014_worker_registry_and_fairness.sql](../migrations/014_worker_registry_and_fairness.sql) | [worker-pool.test.ts](../tests/worker-pool.test.ts) |
 | 多进程故障转移 | ≥3 个子进程 Worker 共享一个隔离库；`kill -9` 后接管有界、零重复采纳、无任务永久 `running`、排水无租约残留 | [main.ts](../src/server/main.ts) 的 `startWorkerPool` | [multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts) |
 | 零停机迁移门禁 | 七类破坏性 DDL + PL/pgSQL 块体递归扫描 + 动态 `EXECUTE` 禁令 + `drop-guard-object`；历史 `002` / `012` 双锁 | [check-migration-safety.mjs](../scripts/check-migration-safety.mjs) | [migration-safety.test.ts](../tests/migration-safety.test.ts) · [harness.test.ts](../tests/harness.test.ts) |
-| 领域插件注册中心 | 严格清单、命名空间、路径围栏、符号链接逃逸、LF 归一入口摘要；Job Object 整树回收；已核验字节的只读副本执行；零凭据环境；外部动作守卫两段语义 | [registry.ts](../src/plugins/registry.ts) · [compliance-audit](../plugins/compliance-audit/plugin.json) | [domain-plugins.test.ts](../tests/domain-plugins.test.ts) |
+| 领域插件注册中心 | 严格清单、命名空间、路径围栏、符号链接逃逸、LF 归一入口摘要；Job Object 整树回收；已核验字节的只读副本执行；零凭据环境；外部动作守卫两段语义 | registry.ts · compliance-audit | domain-plugins.test.ts |
 | 多轨受控优化器 | `readMultiTrackSnapshot` 只读投影、`planNextTrackAllocation` 确定性轮转、`auditOptimizerProposal` 七类零放宽审计与方向性审批 | [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) | [rsi-optimizer-policy.test.ts](../tests/rsi-optimizer-policy.test.ts) |
 | HTTP/SDK | 六条端点（`/workers`、`/workers/:id/drain`、`/workers/reap`、`/plugins`、`/rsi/optimizer/tracks`、`/rsi/optimizer/audit-proposal`）与对应 SDK 方法 | [http.ts](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) | [m4-api-sdk.test.ts](../tests/m4-api-sdk.test.ts) |
-| UIG 运行态面板 | 三块只读投影合一，默认折叠零请求，三态 fail-closed，未知状态禁用写按钮 | [platform-runtime-panel.tsx](../apps/uig/src/platform-runtime-panel.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
+| UIG 运行态面板 | 三块只读投影合一，默认折叠零请求，三态 fail-closed，未知状态禁用写按钮 | platform-runtime-panel.tsx | browser.e2e.ts |
 
 ### 多 Worker 的红线
 
@@ -480,12 +480,12 @@ node --test --test-isolation=none tests/m4-api-sdk.test.ts
 
 | 模块 | 责任 | 权威入口 | 回归测试 |
 | --- | --- | --- | --- |
-| 开发版本仓储 | `dev_tracks` / `integration_batches` 两表；轨道状态机 `DEV_TRACK_TRANSITIONS` 与批次状态机 `INTEGRATION_TRANSITIONS`；fail-closed 准入守卫 `assertIntegrable`（十类拒绝码）；`beginIntegration` 库内强制准入 + 保留调用方批次 id；`markTracksIntegrated` 同事务、批次证据翻转；独占咨询锁 `(92614014, 1)` | [015_feature_tracks_and_integration.sql](../migrations/015_feature_tracks_and_integration.sql) · [dev-tracks.ts](../src/postgres/dev-tracks.ts) | [dev-tracks-preview.test.ts](../tests/dev-tracks-preview.test.ts) |
-| 隔离预览引擎 | 动态回环端口 + 独立 schema `aap_preview_*` + 独立产物目录三重隔离；`spawn` 长驻 `api + worker`（`windowsHide`），`stdin` 排水 + 绝对路径 `taskkill /T /F` 树杀；`MAX_PREVIEW_INSTANCES` 默认 4 / 上限 8；剥离编码/模型/RSI 开关与全部凭据，改写 `AAP_DATABASE_URL` | [track-preview.ts](../src/orchestration/track-preview.ts) | [dev-tracks-preview.test.ts](../tests/dev-tracks-preview.test.ts) |
-| 集成合流引擎 | `integration:main` 串行仲裁；隔离集成工作树按序 `cherry-pick`；≤2 轮受控再整合 + 强制再评审；六项全量回归硬门禁（含 `skip`/`todo` 阻断）；`git update-ref` CAS 推进；检出 `main` 时 CAS 后同步工作区；**绝不调用 `aap-release`** | [integration.ts](../src/orchestration/integration.ts) | [integration-workflow.test.ts](../tests/integration-workflow.test.ts) · [m5-concurrent-selfhosting-e2e.test.ts](../tests/m5-concurrent-selfhosting-e2e.test.ts) |
+| 开发版本仓储 | `dev_tracks` / `integration_batches` 两表；轨道状态机 `DEV_TRACK_TRANSITIONS` 与批次状态机 `INTEGRATION_TRANSITIONS`；fail-closed 准入守卫 `assertIntegrable`（十类拒绝码）；`beginIntegration` 库内强制准入 + 保留调用方批次 id；`markTracksIntegrated` 同事务、批次证据翻转；独占咨询锁 `(92614014, 1)` | [015_feature_tracks_and_integration.sql](../migrations/015_feature_tracks_and_integration.sql) · `dev-tracks.ts` | `dev-tracks-preview.test.ts` |
+| 隔离预览引擎 | 动态回环端口 + 独立 schema `aap_preview_*` + 独立产物目录三重隔离；`spawn` 长驻 `api + worker`（`windowsHide`），`stdin` 排水 + 绝对路径 `taskkill /T /F` 树杀；`MAX_PREVIEW_INSTANCES` 默认 4 / 上限 8；剥离编码/模型/RSI 开关与全部凭据，改写 `AAP_DATABASE_URL` | `track-preview.ts` | `dev-tracks-preview.test.ts` |
+| 集成合流引擎 | `integration:main` 串行仲裁；隔离集成工作树按序 `cherry-pick`；≤2 轮受控再整合 + 强制再评审；六项全量回归硬门禁（含 `skip`/`todo` 阻断）；`git update-ref` CAS 推进；检出 `main` 时 CAS 后同步工作区；**绝不调用 `aap-release`** | `integration.ts` | `integration-workflow.test.ts` · `m5-concurrent-selfhosting-e2e.test.ts` |
 | 高并发底座 | `resolvePoolMax`（api 32 / worker `max(32,min(100,并发+12))` / rsi 8 / migrate 2，显式 `AAP_PG_POOL_MAX` 优先，范围 1..128）、`DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 80`（支持 `AAP_VENDOR_CONCURRENCY_LIMIT` 1..1024 覆盖）、领单抖动 `[400,600)`；便携 PG `AAP_PG_MAX_CONNECTIONS` 默认 200 / `AAP_PG_SHARED_BUFFERS` 默认 256MB / `AAP_WORKER_COUNT` 1..16；盲测 `MAX_PG_CONCURRENCY=16` / `MAX_NON_PG_CONCURRENCY=90` | [main.ts](../src/server/main.ts) · [windows.pyw](../scripts/windows.pyw) · [bench-types.ts](../src/rsi/bench-types.ts) | [windows-concurrency.test.ts](../tests/windows-concurrency.test.ts) · [worker-pool.test.ts](../tests/worker-pool.test.ts) |
-| HTTP/SDK | 六条端点（`GET/POST /dev-tracks`、预览启停、`GET/POST /integrations`）与六个 SDK 方法；集成执行器直接注入真实 `PgDevTracks`（零适配层）；未装配对应仓储 503 | [http.ts](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) | [m5-api-sdk.test.ts](../tests/m5-api-sdk.test.ts) |
-| UIG 面板 | 开发版本并行开发与集成合流面板，默认折叠零请求、三块独立三态 fail-closed、未知态禁用启停 | [dev-tracks-panel.tsx](../apps/uig/src/dev-tracks-panel.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
+| HTTP/SDK | 六条端点（`GET/POST /dev-tracks`、预览启停、`GET/POST /integrations`）与六个 SDK 方法；集成执行器直接注入真实 `PgDevTracks`（零适配层）；未装配对应仓储 503 | [http.ts](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) | `m5-api-sdk.test.ts` |
+| UIG 面板 | 开发版本并行开发与集成合流面板，默认折叠零请求、三块独立三态 fail-closed、未知态禁用启停 | `dev-tracks-panel.tsx` | browser.e2e.ts |
 
 ### 关键红线
 
@@ -526,15 +526,15 @@ node --test --test-isolation=none tests/m5-concurrent-selfhosting-e2e.test.ts
 | 阶段跃迁与 tick | `transitionStageState` / `appendStageTransition` 状态与账本同事务、守卫判定在行锁内；可注入依赖的 `runRsiTickOnce` | [runner.ts](../src/rsi/runner.ts) | [rsi-v8-wiring](../tests/rsi-v8-wiring.test.ts) |
 | 环境快照摘要 | `computeHarnessSnapshotDigest` 对实际挂载的 harness 子树求 LF 归一确定性 SHA-256，判决回传摘要 | [bench-sandbox.ts](../src/rsi/bench-sandbox.ts) | [rsi-bench](../tests/rsi-bench.test.ts) |
 | 路线完成写入链 | `completeRoadmapPhase` 单事务内绑定候选 + 完成评测，幂等重放、过期回执拒绝，打通 `phase N passed → N+1 claimable` | [roadmap.ts](../src/rsi/roadmap.ts) | [roadmap 测试](../tests/roadmap.test.ts) |
-| 集成门禁判据 | TAP 汇总解析与「0 fail 0 skip」强校验抽成零依赖纯模块；`integration.ts` 单向 re-export 保持 100% 向后兼容（2,531 → 2,461 行） | [tap-parser.ts](../src/orchestration/tap-parser.ts) · [integration.ts](../src/orchestration/integration.ts) | [TAP 判据单测](../tests/tap-parser.test.ts) · [集成工作流测试](../tests/integration-workflow.test.ts) |
-| HTTP 路由分域与高危凭据 | `http.ts` 只留装配、来源护栏、错误处理器、静态首页与任务 SSE（2,511 → 462 行），其余 43 条既有路由按域搬进 `routes/` 的六个注册模块；高危运维写路由在 SDK 路径上必须有 `x-aap-ops-token`（`AAP_OPS_TOKEN` 未配置时保持既有语义） | [http.ts](../src/server/http.ts) · [auth.ts](../src/server/routes/auth.ts) · [shared.ts](../src/server/routes/shared.ts) | [m7-security-and-summary](../tests/m7-security-and-summary.test.ts) · [auto-policy](../tests/auto-policy.test.ts) |
-| 连续达标统计下推 | `summarizeTracks` / `summarizeIntegrations` 由 PostgreSQL `GROUP BY status` 给出，列表路由不再把 1000 行拉回内存，汇总总量不再被截断；`readControl` 控制行缺失时 fail-closed 返回「已熔断」 | [dev-tracks.ts](../src/postgres/dev-tracks.ts) · [auto-policy.ts](../src/postgres/auto-policy.ts) | [m7-security-and-summary](../tests/m7-security-and-summary.test.ts) · [dev-tracks-preview](../tests/dev-tracks-preview.test.ts) |
-| 前端工程收尾 | `app.css` + `persona.css` 按层序唯一化拆分（逐字符证明纯搬运）；`Workbench` 拆为协调器 + `task-board` + `task-detail`，轮询迁入 TanStack Query；拓扑经 `personaTargetOf()` 联动拟人抽屉 | [persona.css](../apps/uig/src/styles/persona.css) · [task-board.tsx](../apps/uig/src/components/workbench/task-board.tsx) · [task-detail.tsx](../apps/uig/src/components/workbench/task-detail.tsx) | [browser.e2e.ts](../tests/browser.e2e.ts) |
+| 集成门禁判据 | TAP 汇总解析与「0 fail 0 skip」强校验抽成零依赖纯模块；`integration.ts` 单向 re-export 保持 100% 向后兼容（2,531 → 2,461 行） | `tap-parser.ts` · `integration.ts` | `TAP 判据单测` · `集成工作流测试` |
+| HTTP 路由分域与高危凭据 | `http.ts` 只留装配、来源护栏、错误处理器、静态首页与任务 SSE（2,511 → 462 行），其余 43 条既有路由按域搬进 `routes/` 的六个注册模块；高危运维写路由在 SDK 路径上必须有 `x-aap-ops-token`（`AAP_OPS_TOKEN` 未配置时保持既有语义） | [http.ts](../src/server/http.ts) · [auth.ts](../src/server/routes/auth.ts) · [shared.ts](../src/server/routes/shared.ts) | [m7-security-and-summary](../tests/m7-security-and-summary.test.ts) · auto-policy |
+| 连续达标统计下推 | `summarizeTracks` / `summarizeIntegrations` 由 PostgreSQL `GROUP BY status` 给出，列表路由不再把 1000 行拉回内存，汇总总量不再被截断；`readControl` 控制行缺失时 fail-closed 返回「已熔断」 | `dev-tracks.ts` · auto-policy.ts | [m7-security-and-summary](../tests/m7-security-and-summary.test.ts) · `dev-tracks-preview` |
+| 前端工程收尾 | `app.css` + `persona.css` 按层序唯一化拆分（逐字符证明纯搬运）；`Workbench` 拆为协调器 + `task-board` + `task-detail`，轮询迁入 TanStack Query；拓扑经 `personaTargetOf()` 联动拟人抽屉 | `persona.css` · task-board.tsx · task-detail.tsx | browser.e2e.ts |
 
 ### 关键红线
 
 - **TAP 判据不得弱化**：只认最后一个 `1..N` 计划行之后的完整汇总块；`tests` / `pass` / `fail` / `skipped` / `cancelled` / `todo` 六项缺任意一项即返回 `null`，**绝不按 0 补齐**；恒等式 `pass + fail + skipped + cancelled + todo === tests` 不自洽即不可用；`fail` / `skipped` / `cancelled` / `todo` 任一大于 0 即拒收（`todo` 与 `skip` 同判：未执行即未验证）；`tests <= 0` 与 `tests < expectedMinTests` 即拒收。改这份判据等于改「候选能否推进 `main`」，任何改动都要同时跑 `tests/tap-parser.test.ts`、`tests/integration-workflow.test.ts` 与 `tests/m5-concurrent-selfhosting-e2e.test.ts`。
-- **解析器的已知上限（记录在案，不要当成已经堵住）**：候选可在 `process.on('exit')` 里追加一整块伪造汇总并把 `process.exitCode` 置 0。本机 Node 24.19.0 与 26.13.1 都先打印真实汇总再打印伪造块，段首还带自己的 `1..1`，于是「最后一个完整汇总块」正是伪造的那块、退出码也是 0，**任何**只看子进程 stdout 的解析器都无法分辨。这一层不是本波次新增的防线：RSI 的 `auditCandidateDiff` 对新增行里的 `RSI_RESULT` 判 `STDOUT_RECEIPT_FORGERY`、对硬编码题号/题库路径判 `HARDCODED_OVERFIT_OR_SECRET_ACCESS`，手写的 `# pass N` 与 `process.exitCode = 0` 由人工 diff 评审与 `allowedPaths` / TCB 判定兜底。回归见 [TAP 判据单测第八组](../tests/tap-parser.test.ts)。
+- **解析器的已知上限（记录在案，不要当成已经堵住）**：候选可在 `process.on('exit')` 里追加一整块伪造汇总并把 `process.exitCode` 置 0。本机 Node 24.19.0 与 26.13.1 都先打印真实汇总再打印伪造块，段首还带自己的 `1..1`，于是「最后一个完整汇总块」正是伪造的那块、退出码也是 0，**任何**只看子进程 stdout 的解析器都无法分辨。这一层不是本波次新增的防线：RSI 的 `auditCandidateDiff` 对新增行里的 `RSI_RESULT` 判 `STDOUT_RECEIPT_FORGERY`、对硬编码题号/题库路径判 `HARDCODED_OVERFIT_OR_SECRET_ACCESS`，手写的 `# pass N` 与 `process.exitCode = 0` 由人工 diff 评审与 `allowedPaths` / TCB 判定兜底。回归见 `TAP 判据单测第八组`。
 - **能力位是单点声明**：新增内置工作流必须同时登记 `BUILTIN_WORKFLOW_CAPABILITIES`，否则 `builtinWorkflowEntry` 直接抛错。刻意的 fail-closed——宁可启动失败，也不要出现「注册了但不知道能不能重跑」的半接线状态。这两个布尔值必须与既有行为逐项一致（`rerun-locks` / `code-workflow` / `self-hosting` 的既有用例就是回归基线）。
 - **`src/postgres` 不得反向依赖 `src/orchestration`**：新工作流的重跑工厂由领域模块在加载时自注册（`PgRerun.registerRerunWorkflow`）或经 `resolveWorkflow` 注入，存储层只做查询与门禁。这条在 [m7-workflow-registry 测试](../tests/m7-workflow-registry.test.ts) 里有静态断言。
 - **治理账本只追加**：`rsi_stage_transitions` 的 `UPDATE` / `DELETE` / `TRUNCATE` 由 `BEFORE` 触发器直接报错，历史跃迁不会被静默改写；`optimizer_proposals` 的同一 `proposal_id` 一旦以不同载荷登记即为冲突，审计历史不可覆盖。轮转轮次是**全局单调**的，不是每轨自增——只有跨轨可比的轮次才能表达「最久未被调度者优先」。
@@ -561,17 +561,17 @@ node --test --test-isolation=none tests/rerun-locks.test.ts
 
 样式层不再是「改一处颜色顺手写一个字面值」的黑盒：Wave B 把 5 份页面样式表里的
 **352 处字面颜色**（29 个不同值，含 `#hex` 与 `rgb()` / `rgba()` / `hsl()` 调用）全部迁进
-[tokens.css](../apps/uig/src/styles/tokens.css)，并新增**零依赖静态守卫**
-[tests/uig-design-system.test.ts](../tests/uig-design-system.test.ts)。
+tokens.css，并新增**零依赖静态守卫**
+tests/uig-design-system.test.ts。
 
 ### 模块入口
 
 | 关注点 | 权威位置 | 护栏 |
 | --- | --- | --- |
-| 全部颜色、字号、间距、层级、阴影 | [tokens.css](../apps/uig/src/styles/tokens.css) | 只有这里允许出现 `#hex` / `rgb()` / `hsl()` |
-| 页面样式（5 份） | [app.css](../apps/uig/src/styles/app.css) · [factory.css](../apps/uig/src/styles/factory.css) · [persona.css](../apps/uig/src/styles/persona.css) · [topology.css](../apps/uig/src/styles/topology.css) · [improvements.css](../apps/uig/src/improvements.css) | 字面颜色必须为 0 |
-| 3D 相机与雾 | [factory-scene.tsx](../apps/uig/src/components/canvas/factory/factory-scene.tsx) | 雾区间必须覆盖相机距离，否则主体被涂成底色 |
-| 守卫测试 | [uig-design-system.test.ts](../tests/uig-design-system.test.ts) | 随 `pnpm test` 执行，纯静态、不连库、不起浏览器 |
+| 全部颜色、字号、间距、层级、阴影 | tokens.css | 只有这里允许出现 `#hex` / `rgb()` / `hsl()` |
+| 页面样式（5 份） | app.css · `factory.css` · `persona.css` · `topology.css` · improvements.css | 字面颜色必须为 0 |
+| 3D 相机与雾 | `factory-scene.tsx` | 雾区间必须覆盖相机距离，否则主体被涂成底色 |
+| 守卫测试 | uig-design-system.test.ts | 随 `pnpm test` 执行，纯静态、不连库、不起浏览器 |
 
 ### 关键约定
 
