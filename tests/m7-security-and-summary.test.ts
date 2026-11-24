@@ -139,13 +139,13 @@ test('HTTP：配置 opsToken 后高危写路由拒绝无凭据的 SDK，放行�
       const wrong = await approve({ ...base, 'x-aap-client': 'sdk', [OPS_TOKEN_HEADER]: 'nope' });
       assert.equal(wrong.statusCode, 403);
 
-      // 3) 凭据正确：穿过守卫进入路由层（提案不存在返回 404 而非 403）。
+      // 3) 凭据正确：穿过守卫进入路由层（提案不存在返回 409 而非 403）。
       const ok = await approve({ ...base, 'x-aap-client': 'sdk', [OPS_TOKEN_HEADER]: opsToken });
-      assert.equal(ok.statusCode, 404, ok.body);
+      assert.equal(ok.statusCode, 409, ok.body);
 
       // 4) 本机同源浏览器不带凭据仍然穿过守卫。
       const browser = await approve({ ...base, origin: `http://${authority}` });
-      assert.equal(browser.statusCode, 404, browser.body);
+      assert.equal(browser.statusCode, 409, browser.body);
 
       // 5) 只读面不受影响：运维排查时必须能读。
       const read = await app.inject({

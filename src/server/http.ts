@@ -259,6 +259,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     await app.register(fastifyStatic, { root: options.uiDir, index: false });
     app.get('/', async (_, reply) => reply.header('cache-control', 'no-store').sendFile('index.html'));
   } else {
+    // 仅注册 reply.sendFile 能力供 /api/v1/tasks/:id/preview/:version 流式回传产物，不暴露静态目录。
+    await app.register(fastifyStatic, { root: options.artifactDir, serve: false });
     app.get('/', async (_, reply) => reply.header('cache-control', 'no-store').send({
       service: 'aap',
       mode: 'cli-first',

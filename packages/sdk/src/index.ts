@@ -8,7 +8,7 @@ import type {
   ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot,
   RoutingDecisionView,
   SharedContextView,
-  TaskContextQuery, TaskDecision, TaskDetail, TaskEvent, TaskPreviewPayload, TaskSummary, TaskTreeView, TraceTreeOptions,
+  TaskContextQuery, TaskDecision, TaskDetail, TaskEvent, TaskPreviewPayload, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
   TraceTreeSnapshotView, WatchTaskEventsOptions, Workbench,
   WorkerHeartbeatView, WorkerListView,
   WorkflowInfo, WriteSharedContextRequest,

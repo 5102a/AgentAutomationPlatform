@@ -25,16 +25,14 @@ export interface DagTaskStep {
 }
 
 export interface DagTaskDependency {
-  readonly upstreamTaskId: string;
-  readonly upstreamVersion: number;
-  readonly upstreamStatus: string;
+  readonly taskId: string;
+  readonly version: number;
 }
 
 export interface DagTaskDelegation {
   readonly key: string;
-  readonly parentTaskId: string;
-  readonly parentVersion: number;
   readonly childTaskId: string;
+  readonly parentVersion: number;
 }
 
 export interface DagTaskTreeNode {
@@ -188,7 +186,7 @@ export function renderStepDag(
     while (cursor && !seen.has(cursor.id)) {
       seen.add(cursor.id);
       chain.push(cursor);
-      const nextId = childrenOf.get(cursor.id)![0];
+      const nextId: string | undefined = childrenOf.get(cursor.id)![0];
       cursor = nextId ? byId.get(nextId) : undefined;
     }
     if (chain.length === active.length) {
@@ -278,7 +276,7 @@ export function renderTaskTreeDag(
     const icon = statusIcon(node.task.status);
     const delKey = node.delegation ? `[${node.delegation.key}] ` : '';
     const depBadge = node.dependencies.length > 0
-      ? `  ◀─ ${node.dependencies.map(d => `${shortHex(d.upstreamTaskId, 6)}@v${d.upstreamVersion}(${statusIcon(d.upstreamStatus)})`).join(', ')}`
+      ? `  ◀─ ${node.dependencies.map(d => `${shortHex(d.taskId, 6)}@v${d.version}`).join(', ')}`
       : '';
     lines.push(
       `${prefix}${connector}${icon} ${delKey}${shortHex(node.task.id, 8)} [${node.task.status} v${node.task.version}] `

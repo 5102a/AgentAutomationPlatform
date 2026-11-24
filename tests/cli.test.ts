@@ -276,7 +276,7 @@ test('runCli：通过注入 fetch 走完整 @aap/sdk 链路（health / workflow 
   // 4. rsi approve-proposal 必须透传 --ops-token 到 x-aap-ops-token
   const io4 = capture();
   assert.equal(
-    await runCli(['rsi', 'approve-proposal', 'prop-1', '--approver', 'tester', '--ops-token', 'secret-ops-1', '--json'], { ...io4, fetch: mockFetch }),
+    await runCli(['rsi', 'approve-proposal', 'prop-1', '--by', 'tester', '--ops-token', 'secret-ops-1', '--json'], { ...io4, fetch: mockFetch }),
     EXIT_OK,
   );
   const approveReq = seenHeaders.find(item => item.url.endsWith('/api/v1/rsi/optimizer/proposals/prop-1/approve'));

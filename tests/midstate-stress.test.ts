@@ -1054,10 +1054,7 @@ test('中态压测 4：停机在途收敛零重发（真实账本 / 回环权威
     const finalBudget = await f.ledger.budget(account);
     console.log(
       `[场景4 指标] dispatchCalls=${authority.postCount()} 外部对账=${authority.getCount()} `
-      + `结算=${finalBudget.spentMinor} 并发真放行=${concurrentResults.length} `
-      + `放行落地=${approvedSeeds.length} 熔断拦截=${concurrentFrozen} `
-      + `acceptCalls=${acceptCalls} 不可逆红线=${counts.get('blocked_irreversible')} `
-      + `审计=${audit.length}`,
+      + `结算=${finalBudget.spentMinor}`,
     );
   } finally {
     await authority.close();

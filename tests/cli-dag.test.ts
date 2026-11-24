@@ -128,7 +128,6 @@ test('renderTaskTreeDag：多级委派树与步骤 DAG 嵌套对齐展示', () =
           dependencies: [],
           delegation: {
             key: 'logs',
-            parentTaskId: '11111111-1111-4111-8111-111111111111',
             parentVersion: 1,
             childTaskId: '22222222-2222-4222-8222-222222222222',
           },
@@ -146,14 +145,12 @@ test('renderTaskTreeDag：多级委派树与步骤 DAG 嵌套对齐展示', () =
           ],
           dependencies: [
             {
-              upstreamTaskId: '22222222-2222-4222-8222-222222222222',
-              upstreamVersion: 1,
-              upstreamStatus: 'delivered',
+              taskId: '22222222-2222-4222-8222-222222222222',
+              version: 1,
             },
           ],
           delegation: {
             key: 'brief',
-            parentTaskId: '11111111-1111-4111-8111-111111111111',
             parentVersion: 1,
             childTaskId: '33333333-3333-4333-8333-333333333333',
           },
@@ -167,7 +164,7 @@ test('renderTaskTreeDag：多级委派树与步骤 DAG 嵌套对齐展示', () =
   assert.match(rendered, /● 11111111 \[running v1\] agent\.lead-orchestrate\.v1 · 发布前检查编排/);
   assert.match(rendered, /plan \[✓\] ──▶ dispatch \[●\] ──▶ collect \[○\]/);
   assert.match(rendered, /├─ ✓ \[logs\] 22222222 \[delivered v1\]/);
-  assert.match(rendered, /└─ ◉ \[brief\] 33333333 \[review v1\].*◀─ 222222@v1\(✓\)/);
+  assert.match(rendered, /└─ ◉ \[brief\] 33333333 \[review v1\].*◀─ 222222@v1/);
 });
 
 test('selectFocusTasks：默认活跃优先，无活跃任务时回退最近任务', () => {

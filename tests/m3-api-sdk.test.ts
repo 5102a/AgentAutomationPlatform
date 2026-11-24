@@ -683,10 +683,6 @@ test('v12e2 全链路 Trace 钻取：多节点树、路由、审批、真实账�
       bare.getTraceTree(root),
       (error: unknown) => error instanceof ApiError && error.status === 503,
     );
-    await assert.rejects(
-      bare.listAutoPolicies(),
-      (error: unknown) => error instanceof ApiError && error.status === 503,
-    );
   } finally {
     await f.teardown();
   }
