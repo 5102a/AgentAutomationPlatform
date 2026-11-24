@@ -91,7 +91,12 @@ export async function runTaskCommand(
     const title = requireFlagString(args, 'title', '任务标题');
     const input = await readJsonObjectFlag(args, 'input', { required: true, stdin: ctx.stdin });
     const goalRaw = await readJsonObjectFlag(args, 'goal', { required: false, stdin: ctx.stdin });
-    const idempotencyKey = flagString(args, 'idempotency-key') ?? randomUUID();
+    const rawIdempotencyKey = flagString(args, 'idempotency-key')?.trim();
+    const idempotencyKey = rawIdempotencyKey
+      ? (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(rawIdempotencyKey)
+        ? rawIdempotencyKey.toLowerCase()
+        : rawIdempotencyKey)
+      : randomUUID();
     const created = await ctx.client.createTask(
       {
         workflow,

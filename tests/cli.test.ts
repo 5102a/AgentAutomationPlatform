@@ -653,3 +653,39 @@ test('renderTable：单元格内换行与制表符归一化为单空格，保持
   assert.equal(table.split('\n').length, 3, '多行单元格不得撑出额外行');
   assert.equal(table, ['id   状态 ', '---  -----', 'a b  c d e'].join('\n'));
 });
+
+test('runCli：命令域级 --help 返回子命令详细参数，submit 自动将大写 UUID 幂等键规范化为小写', async () => {
+  for (const argv of [['task', '--help'], ['task', 'submit', '--help'], ['help', 'task']]) {
+    const io = capture();
+    const code = await runCli(argv, io);
+    assert.equal(code, EXIT_OK);
+    assert.match(io.out, /aap task submit/);
+    assert.match(io.out, /--idempotency-key/);
+    assert.match(io.out, /agent\.code-review\.v1/);
+  }
+
+  const jsonHelp = capture();
+  assert.equal(await runCli(['task', '--help', '--json'], jsonHelp), EXIT_OK);
+  const parsedHelp = JSON.parse(jsonHelp.out) as { ok: boolean; domain: string; usage: string };
+  assert.equal(parsedHelp.ok, true);
+  assert.equal(parsedHelp.domain, 'task');
+  assert.match(parsedHelp.usage, /aap task decide/);
+
+  let receivedKey = '';
+  const mockFetch: typeof fetch = async (_input, init) => {
+    const headers = new Headers(init?.headers);
+    receivedKey = headers.get('idempotency-key') ?? '';
+    return Response.json({ id: '11111111-1111-4111-8111-111111111111' }, { status: 201 });
+  };
+  const submitIo = capture();
+  const code = await runCli([
+    'task', 'submit',
+    '--workflow', 'local.jsonl-summary.v1',
+    '--title', '大写 UUID 规范化测试',
+    '--idempotency-key', 'A1B2C3D4-E5F6-4789-ABCD-0123456789EF',
+    '--input', '{"lines":["{\\"a\\":1}"]}',
+    '--json',
+  ], { ...submitIo, fetch: mockFetch });
+  assert.equal(code, EXIT_OK, submitIo.err);
+  assert.equal(receivedKey, 'a1b2c3d4-e5f6-4789-abcd-0123456789ef');
+});

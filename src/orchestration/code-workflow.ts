@@ -66,32 +66,85 @@ const verifyCheck = Type.Union([
 ]);
 
 export const codeWorktreeInput = Type.Object({
-  projectId: Type.String({ minLength: 1, maxLength: 120, pattern: '\\S' }),
-  worktreeLabel: label,
-  repoRoot: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' })),
-  baseRef: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
-  prompt: Type.String({ minLength: 1, maxLength: MAX_PROMPT_CHARS, pattern: '\\S' }),
-  allowedPaths: Type.Array(relativePath, { minItems: 1, maxItems: MAX_ALLOWED_PATHS }),
-  verifyChecks: Type.Optional(Type.Array(verifyCheck, { minItems: 0, maxItems: VERIFY_CHECKS.length })),
-  harness: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
-  model: Type.Optional(Type.String({ minLength: 1, maxLength: 120 })),
-  effort: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
-  cleanupOnVerify: Type.Optional(Type.Boolean()),
+  projectId: Type.String({
+    minLength: 1, maxLength: 120, pattern: '\\S',
+    description: '项目标识（如仓库名 axon-web），用于归档与共享上下文隔离。',
+  }),
+  worktreeLabel: Type.String({
+    minLength: 1, maxLength: 64, pattern: LABEL_PATTERN,
+    description: '隔离工作树与临时分支标签（首字符须为字母或数字，仅含字母数字与 . _ -，如 i18n-copy）。',
+  }),
+  repoRoot: Type.Optional(Type.String({
+    minLength: 1, maxLength: 512, pattern: '\\S',
+    description: '可选：目标 Git 仓库绝对路径；须在服务端 AAP_CODE_ALLOWED_REPOS 白名单内，省略则使用服务端默认主仓。',
+  })),
+  baseRef: Type.Optional(Type.String({
+    minLength: 1, maxLength: 200, pattern: '\\S',
+    description: '可选：创建隔离工作树的基线 Git 引用（默认 HEAD），禁止以 - 开头或含 ..。',
+  })),
+  prompt: Type.String({
+    minLength: 1, maxLength: MAX_PROMPT_CHARS, pattern: '\\S',
+    description: '给编码执行器的任务说明（最多 8000 字符）；执行器在隔离工作树内修改并提交，不自动 push。',
+  }),
+  allowedPaths: Type.Array(relativePath, {
+    minItems: 1, maxItems: MAX_ALLOWED_PATHS,
+    description: '允许修改的相对路径白名单（相对仓库根的 POSIX 路径，目录以 / 结尾，如 apps/web/src/；禁止 ..、绝对路径及受保护路径）。',
+  }),
+  verifyChecks: Type.Optional(Type.Array(verifyCheck, {
+    minItems: 0, maxItems: VERIFY_CHECKS.length,
+    description: '可选：编码后运行的 AAP 内置校验项（check/build/docs-check/harness-check）；外部仓库请省略或传 []。',
+  })),
+  harness: Type.Optional(Type.String({
+    minLength: 1, maxLength: 32,
+    description: '可选：执行器入口，支持 claude-code 或 codex；省略则使用服务端默认配置。',
+  })),
+  model: Type.Optional(Type.String({
+    minLength: 1, maxLength: 120,
+    description: '可选：覆盖执行模型；本机直连模式下建议省略以沿用 CLI/服务端默认模型。',
+  })),
+  effort: Type.Optional(Type.String({
+    minLength: 1, maxLength: 32,
+    description: '可选：推理力度（默认 medium）。',
+  })),
+  cleanupOnVerify: Type.Optional(Type.Boolean({
+    description: '可选：验收交付后是否自动清理隔离工作树与临时分支（默认 false，保留分支以便检查或合流）。',
+  })),
 }, { additionalProperties: false });
 
 export type CodeWorktreeInput = Static<typeof codeWorktreeInput>;
 
 export const codeReviewInput = Type.Object({
-  projectId: Type.String({ minLength: 1, maxLength: 120, pattern: '\\S' }),
-  repoRoot: Type.Optional(Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' })),
-  targetCommitSha: sha40,
-  baseSha: sha40,
-  allowedPaths: Type.Array(relativePath, { minItems: 1, maxItems: MAX_ALLOWED_PATHS }),
+  projectId: Type.String({
+    minLength: 1, maxLength: 120, pattern: '\\S',
+    description: '项目标识（如仓库名 axon-web），用于归档与共享上下文隔离。',
+  }),
+  repoRoot: Type.Optional(Type.String({
+    minLength: 1, maxLength: 512, pattern: '\\S',
+    description: '可选：目标 Git 仓库绝对路径；须在服务端 AAP_CODE_ALLOWED_REPOS 白名单内，省略则使用服务端默认主仓。',
+  })),
+  targetCommitSha: Type.String({
+    pattern: SHA40_PATTERN,
+    description: '40 位小写目标提交 SHA，须可达且与 baseSha 不同。',
+  }),
+  baseSha: Type.String({
+    pattern: SHA40_PATTERN,
+    description: '40 位小写基线提交 SHA，须为 targetCommitSha 的祖先。',
+  }),
+  allowedPaths: Type.Array(relativePath, {
+    minItems: 1, maxItems: MAX_ALLOWED_PATHS,
+    description: '评审区间允许改动的相对路径白名单（POSIX 路径，目录以 / 结尾）；区间内存在越界改动将直接拒收。',
+  }),
   checklist: Type.Optional(Type.Array(
     Type.String({ minLength: 1, maxLength: 300, pattern: '\\S' }),
-    { minItems: 0, maxItems: MAX_CHECKLIST_ITEMS },
+    {
+      minItems: 0, maxItems: MAX_CHECKLIST_ITEMS,
+      description: '可选：附加评审关注点列表（最多 20 条）。',
+    },
   )),
-  harness: Type.Optional(Type.String({ minLength: 1, maxLength: 32 })),
+  harness: Type.Optional(Type.String({
+    minLength: 1, maxLength: 32,
+    description: '可选：只读评审执行器，支持 claude-code 或 codex；省略则使用服务端默认配置。',
+  })),
 }, { additionalProperties: false });
 
 export type CodeReviewInput = Static<typeof codeReviewInput>;
