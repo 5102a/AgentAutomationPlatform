@@ -4,17 +4,26 @@ const tabs = new Map();
 let native, state = { message: '正在连接本机 AAP…' };
 let handshake;
 let identityPromise;
-async function groupTaskTab(tabId, windowId) {
-  if (!chrome.tabGroups || typeof chrome.tabs?.group !== 'function') return;
-  try {
-    const existing = await chrome.tabGroups.query({ windowId, title: GROUP_TITLE });
-    if (existing.length > 0) {
-      await chrome.tabs.group({ groupId: existing[0].id, tabIds: [tabId] });
-      return;
-    }
-    const groupId = await chrome.tabs.group({ createProperties: { windowId }, tabIds: [tabId] });
-    await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: 'blue', collapsed: false });
-  } catch {}
+const groupLocks = new Map();
+function groupTaskTab(tabId, windowId) {
+  if (!chrome.tabGroups || typeof chrome.tabs?.group !== 'function') return Promise.resolve();
+  const prev = groupLocks.get(windowId) ?? Promise.resolve();
+  const next = prev.catch(() => {}).then(async () => {
+    try {
+      const existing = await chrome.tabGroups.query({ windowId, title: GROUP_TITLE });
+      if (existing.length > 0) {
+        await chrome.tabs.group({ groupId: existing[0].id, tabIds: [tabId] });
+        return;
+      }
+      const groupId = await chrome.tabs.group({ createProperties: { windowId }, tabIds: [tabId] });
+      await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: 'blue', collapsed: false });
+    } catch {}
+  });
+  groupLocks.set(windowId, next);
+  void next.finally(() => {
+    if (groupLocks.get(windowId) === next) groupLocks.delete(windowId);
+  });
+  return next;
 }
 const identity = () => identityPromise ??= (async () => {
   const { identity } = await chrome.storage.local.get('identity');
