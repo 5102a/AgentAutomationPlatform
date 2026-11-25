@@ -1,6 +1,10 @@
 const status = document.querySelector('#status');
 const providerSelect = document.querySelector('#provider');
 const allow = document.querySelector('#allow');
+function candidateLabel(item) {
+  const display = item.displayName || item.profile || item.name;
+  return display === item.name ? display : `${display}（${item.name}）`;
+}
 function renderCandidates(candidates) {
   const list = Array.isArray(candidates) ? candidates : [];
   if (list.length <= 1) {
@@ -9,7 +13,7 @@ function renderCandidates(candidates) {
     if (list.length === 1) {
       const opt = document.createElement('option');
       opt.value = list[0].name;
-      opt.textContent = `${list[0].name} (${list[0].profile})`;
+      opt.textContent = candidateLabel(list[0]);
       providerSelect.appendChild(opt);
     }
     return;
@@ -19,7 +23,7 @@ function renderCandidates(candidates) {
   for (const item of list) {
     const opt = document.createElement('option');
     opt.value = item.name;
-    opt.textContent = `${item.name} (${item.profile})`;
+    opt.textContent = candidateLabel(item);
     providerSelect.appendChild(opt);
   }
   if (list.some(item => item.name === previous)) providerSelect.value = previous;

@@ -2,7 +2,7 @@ import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
-import { nativeFiles, readState, writeState } from './stagehand-native-state.mjs';
+import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 
 const [, , configFile, requestedProvider] = process.argv;
 const config = await readState(configFile);
@@ -76,12 +76,18 @@ async function handleNative(message) {
       status('此扩展和已配对的 Chrome Profile 不匹配，且没有待配对的 Provider。');
       return;
     }
-    const candidates = unpaired.map(item => ({ name: item.name, profile: item.profileDirectoryName }));
+    const profileNames = await readChromeProfileNames();
+    const candidates = unpaired.map(item => ({
+      name: item.name,
+      profile: item.profileDirectoryName,
+      displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
+    }));
     if (unpaired.length === 1) {
-      status('允许 AAP 通过当前 Chrome Profile（' + unpaired[0].name + ' / ' + unpaired[0].profileDirectoryName + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', true, candidates);
+      const only = candidates[0];
+      status('允许 AAP 通过当前 Chrome Profile（' + only.displayName + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', true, candidates);
       return;
     }
-    status('请选择当前 Chrome Profile 对应的 AAP Provider，然后点击「允许」完成配对：', true, candidates);
+    status('请选择当前 Chrome Profile 名称，然后点击「允许」完成配对：', true, candidates);
     return;
   }
   if (message.type === 'approve') {

@@ -28,6 +28,38 @@ export function posixNativeMessagingDirs(platform = process.platform, home = hom
   }
   return [];
 }
+export function chromeLocalStatePaths(platform = process.platform, home = homedir(), env = process.env) {
+  if (platform === 'darwin') {
+    return [
+      path.join(home, 'Library/Application Support/Google/Chrome/Local State'),
+      path.join(home, 'Library/Application Support/Chromium/Local State'),
+    ];
+  }
+  if (platform === 'linux') {
+    return [
+      path.join(home, '.config/google-chrome/Local State'),
+      path.join(home, '.config/chromium/Local State'),
+    ];
+  }
+  if (platform === 'win32') {
+    const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
+    return [path.join(localAppData, 'Google/Chrome/User Data/Local State')];
+  }
+  return [];
+}
+export async function readChromeProfileNames(platform = process.platform, home = homedir(), env = process.env) {
+  const names = {};
+  for (const statePath of chromeLocalStatePaths(platform, home, env)) {
+    const state = await readState(statePath).catch(() => null);
+    const cache = state?.profile?.info_cache;
+    if (!cache || typeof cache !== 'object') continue;
+    for (const [dir, info] of Object.entries(cache)) {
+      const label = typeof info?.name === 'string' ? info.name.trim() : '';
+      if (label && !names[dir]) names[dir] = label;
+    }
+  }
+  return names;
+}
 export function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
