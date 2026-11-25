@@ -13,7 +13,7 @@ import { selectSession } from './session-routing.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { mkdtemp, readFile, rm } from 'node:fs/promises';
@@ -23,6 +23,9 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = process.env.AAP_BROWSER_TASK_CONFIG || path.join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'local.json');
@@ -43,10 +46,20 @@ const bridge = path.join(root, '..', 'stdio.pyw');
 async function openGateway(signal) {
   let secret = process.env.AAP_BROWSER_TASK_AUTH_TOKEN?.trim() || config.gatewayAuthToken?.trim();
   if (!secret && config.credentialSettings) {
-    const settingsEnv = JSON.parse(await readFile(config.credentialSettings, 'utf8')).env;
-    secret = settingsEnv?.ANTHROPIC_AUTH_TOKEN || settingsEnv?.ANTHROPIC_API_KEY;
+    const settings = JSON.parse(await readFile(config.credentialSettings, 'utf8'));
+    secret = settings.env?.ANTHROPIC_AUTH_TOKEN?.trim() || settings.env?.ANTHROPIC_API_KEY?.trim();
+    if (!secret && typeof settings.apiKeyHelper === 'string' && path.isAbsolute(settings.apiKeyHelper.trim())) {
+      const helper = settings.apiKeyHelper.trim();
+      const { stdout } = await execFileAsync(helper, [], {
+        timeout: 10_000,
+        windowsHide: true,
+        ...(signal ? { signal } : {}),
+      });
+      secret = stdout.trim();
+    }
   }
-  if (!secret) throw new Error('AsterGate credential missing from the configured local profile');
+  const allowEmptyAuth = config.allowEmptyAuth === true && Boolean(config.gatewayUrl);
+  if (!secret && !allowEmptyAuth) throw new Error('AsterGate credential missing from the configured local profile');
   const upstreamRequest = gateway.startsWith('https:') ? httpsRequest : httpRequest;
   const proxyToken = randomUUID();
   const upstreams = new Set();
@@ -71,7 +84,7 @@ async function openGateway(signal) {
         method: 'POST',
         signal,
         headers: {
-          authorization: 'Bearer ' + secret, 'x-api-key': secret,
+          ...(secret ? { authorization: 'Bearer ' + secret, 'x-api-key': secret } : {}),
           'anthropic-version': '2023-06-01', 'content-type': 'application/json',
           'content-length': Buffer.byteLength(body),
         },
