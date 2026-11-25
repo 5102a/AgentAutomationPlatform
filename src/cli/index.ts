@@ -149,6 +149,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 用法：
   aap workflow list [--json]
   aap workflow show <workflowId> [--json]
+  aap workflow show local.jsonl-summary.v1 --json   # 查看 JSON 格式的 inputSchema
 
 说明：
   - 派单前先调用 workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
