@@ -18,14 +18,21 @@ import { z } from 'zod';
 import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { createServer, request as httpRequest } from 'node:http';
-import { request as httpsRequest } from 'node:https';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { Agent as HttpAgent, createServer, request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import {
+  ANNOTATE_CONTAINER_ID,
+  SEVERITY_STYLES,
+  clearAnnotationsInPage,
+  renderAnnotationsInPage,
+} from './annotate.mjs';
+import { connectStagehandNative } from './stagehand-native-client.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -62,7 +69,9 @@ async function openGateway(signal) {
   }
   const allowEmptyAuth = config.allowEmptyAuth === true && Boolean(config.gatewayUrl);
   if (!secret && !allowEmptyAuth) throw new Error('AsterGate credential missing from the configured local profile');
-  const upstreamRequest = gateway.startsWith('https:') ? httpsRequest : httpRequest;
+  const isHttps = gateway.startsWith('https:');
+  const upstreamRequest = isHttps ? httpsRequest : httpRequest;
+  const keepAliveAgent = isHttps ? new HttpsAgent({ keepAlive: true }) : new HttpAgent({ keepAlive: true });
   const proxyToken = randomUUID();
   const upstreams = new Set();
   const models = new Set();
@@ -86,6 +95,7 @@ async function openGateway(signal) {
       const body = JSON.stringify(payload);
       const upstream = upstreamRequest(gateway, {
         method: 'POST',
+        agent: keepAliveAgent,
         signal,
         headers: {
           ...(secret ? { authorization: 'Bearer ' + secret, 'x-api-key': secret } : {}),
@@ -145,6 +155,7 @@ async function openGateway(signal) {
     }),
     close() {
       for (const upstream of upstreams) upstream.destroy();
+      keepAliveAgent.destroy();
       proxy.closeAllConnections();
       proxy.close();
     },
@@ -369,6 +380,154 @@ server.registerTool('browser_task', {
   }
 });
 const startUrlSchema = startUrl;
+
+const directAnnotationSchema = z.object({
+  selector: z.string().trim().min(1).max(300).optional().describe('CSS selector to highlight (e.g. "#price", ".btn-primary")'),
+  box: z.object({
+    x: z.number(),
+    y: z.number(),
+    width: z.number().positive(),
+    height: z.number().positive(),
+  }).optional().describe('Explicit viewport bounding box when no CSS selector is given'),
+  label: z.string().trim().min(1).max(120).describe('Short UI review / bug annotation label'),
+  severity: z.enum(['bug', 'warning', 'ok', 'info']).optional().describe('Color style: bug (red), warning (orange), ok (green), info (blue)'),
+});
+
+server.registerTool('browser_inspect', {
+  description: 'Fast direct UI inspection, bug annotation, and lossless PNG screenshot on a paired Chrome profile without internal LLM round-trips (< 1s).',
+  inputSchema: {
+    startUrl: startUrl.describe('HTTP or HTTPS page to inspect'),
+    provider: z.string().max(100).optional().describe('Name of the registered Chrome profile provider (defaults to the default provider).'),
+    visible: z.boolean().optional().describe('Focus the Chrome tab while capturing. Defaults to false.'),
+    keepOpen: z.boolean().optional().describe('Keep the task tab open after capture. Defaults to false.'),
+    captureScreenshot: z.boolean().optional().describe('Save a lossless PNG screenshot. Defaults to true.'),
+    annotations: z.array(directAnnotationSchema).max(20).optional().describe('Optional numbered UI bug highlights drawn before capturing the PNG.'),
+    screenshotDir: z.string().max(512).optional().describe('Optional absolute directory to save the PNG.'),
+    returnImages: z.boolean().optional().describe('Include the PNG as an MCP image content block. Defaults to true.'),
+  },
+}, async ({
+  startUrl,
+  provider,
+  visible = false,
+  keepOpen = false,
+  captureScreenshot = true,
+  annotations = [],
+  screenshotDir,
+  returnImages = true,
+}, extra) => {
+  const started = performance.now();
+  const signal = AbortSignal.any([extra.signal, tasks.signal, AbortSignal.timeout(30_000)]);
+  let session;
+  try {
+    const selected = selectSession(startUrl, 'existing', provider, config.browserProviders ?? []);
+    if (!selected || selected.transport !== 'stagehand-native') {
+      throw new Error('browser_inspect requires a paired stagehand-native Chrome profile.');
+    }
+    const resolvedScreenshotDir = screenshotDir?.trim()
+      ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
+      : path.join(path.dirname(configFile), 'screenshots');
+
+    const tConn = performance.now();
+    session = await connectStagehandNative({
+      name: selected.name,
+      profileDirectoryName: selected.profileDirectoryName,
+      configFile,
+      background: !visible,
+    }, { signal });
+    const nativeConnectMs = Math.round(performance.now() - tConn);
+
+    const tGoto = performance.now();
+    await session.page.goto(startUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+    const gotoMs = Math.round(performance.now() - tGoto);
+
+    const tSnap = performance.now();
+    const snap = await session.page.snapshot({ includeIframes: false });
+    const snapshotMs = Math.round(performance.now() - tSnap);
+
+    let placed = [];
+    let overlayMs = 0;
+    let captureMs = 0;
+    let writeMs = 0;
+    let cleanupMs = 0;
+    let screenshotPath = null;
+    let pngBytes = null;
+
+    if (annotations.length > 0) {
+      const tOverlay = performance.now();
+      placed = await session.page.evaluate(renderAnnotationsInPage, {
+        containerId: ANNOTATE_CONTAINER_ID,
+        items: annotations.map(item => ({
+          ...(item.selector ? { selector: item.selector } : {}),
+          ...(item.box ? { box: item.box } : {}),
+          label: item.label,
+          severity: item.severity ?? 'bug',
+        })),
+        styles: SEVERITY_STYLES,
+      });
+      overlayMs = Math.round(performance.now() - tOverlay);
+    }
+
+    try {
+      if (captureScreenshot || placed.length > 0) {
+        const tCap = performance.now();
+        pngBytes = await session.page.screenshot({ type: 'png' });
+        captureMs = Math.round(performance.now() - tCap);
+        const tWrite = performance.now();
+        await mkdir(resolvedScreenshotDir, { recursive: true });
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+        const prefix = placed.length > 0 ? 'annotated' : 'capture';
+        screenshotPath = path.join(resolvedScreenshotDir, `${prefix}-${stamp}-${randomUUID().slice(0, 6)}.png`);
+        await writeFile(screenshotPath, pngBytes);
+        writeMs = Math.round(performance.now() - tWrite);
+      }
+    } finally {
+      if (placed.length > 0 && !keepOpen) {
+        const tClean = performance.now();
+        await session.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+        cleanupMs = Math.round(performance.now() - tClean);
+      }
+    }
+
+    const tFinish = performance.now();
+    const tabCleanup = await session.finish(keepOpen);
+    const tabCleanupMs = Math.round(performance.now() - tFinish);
+    session = null;
+
+    const output = {
+      url: startUrl,
+      provider: selected.name,
+      tabCleanup,
+      ...(screenshotPath && {
+        screenshot: { path: screenshotPath, bytes: pngBytes.length, annotations: placed },
+      }),
+      snapshot: snap.formattedTree,
+      elapsedMs: Math.round(performance.now() - started),
+      timings: {
+        nativeConnectMs,
+        gotoMs,
+        snapshotMs,
+        overlayMs,
+        captureMs,
+        writeMs,
+        cleanupMs,
+        tabCleanupMs,
+      },
+    };
+    const content = [{ type: 'text', text: JSON.stringify(output) }];
+    if (returnImages && pngBytes) {
+      content.push({ type: 'image', mimeType: 'image/png', data: pngBytes.toString('base64') });
+    }
+    return { content, structuredContent: output };
+  } catch (error) {
+    const tabCleanup = session ? await session.finish(false) : undefined;
+    return {
+      isError: true,
+      content: [{ type: 'text', text: String(error.message || error) }],
+      ...(tabCleanup && { structuredContent: { tabCleanup } }),
+    };
+  }
+});
+
 server.server.onclose = () => tasks.abort();
 process.stdin.once('end', () => {
   tasks.abort();

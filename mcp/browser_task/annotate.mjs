@@ -42,6 +42,14 @@ export function renderAnnotationsInPage(payload) {
           rect = { x: r.left, y: r.top, width: r.width, height: r.height };
         }
       }
+    } else if (item.selector) {
+      const el = document.querySelector(item.selector);
+      if (el instanceof Element) {
+        const r = el.getBoundingClientRect();
+        if (r.width > 0 && r.height > 0) {
+          rect = { x: r.left, y: r.top, width: r.width, height: r.height };
+        }
+      }
     } else if (item.box) {
       rect = item.box;
     }
