@@ -1,6 +1,15 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
+import {
+  ANNOTATE_CONTAINER_ID,
+  SEVERITY_STYLES,
+  clearAnnotationsInPage,
+  renderAnnotationsInPage,
+} from './annotate.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandProfile, profileBinding } from './stagehand-profile.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
@@ -10,11 +19,26 @@ import { RefActionSchema } from './stagehand/facade/contract.js';
 export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
   const text = message => ({ content: [{ type: 'text', text: message }] });
+  const savedScreenshots = [];
   let connection;
   let latest;
   let tail = Promise.resolve();
   let closing = false;
   let cleanup;
+
+  async function savePng(page, prefix, annotations = []) {
+    const image = await page.screenshot({ type: 'png' });
+    const outDir = config.screenshotDir;
+    let filePath = null;
+    if (outDir) {
+      await mkdir(outDir, { recursive: true });
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+      filePath = path.join(outDir, `${prefix}-${stamp}-${randomUUID().slice(0, 6)}.png`);
+      await writeFile(filePath, image);
+      savedScreenshots.push({ path: filePath, url: page.url(), annotations, bytes: image.length });
+    }
+    return { image, filePath };
+  }
   function handle(operation) {
     return input => {
       const response = tail.then(async () => {
@@ -57,11 +81,80 @@ export function createStagehandPairedBrowser(config, signal) {
     return text(snapshot.formattedTree);
   }));
   server.registerTool('screenshot', {
-    description: 'Capture the current authorized task tab.',
-    inputSchema: {},
-  }, handle(async page => {
+    description: 'Capture the current authorized task tab. Set save: true to save a high-res PNG for the caller.',
+    inputSchema: {
+      save: z.boolean().optional().describe('Save a lossless PNG to disk and attach it to the task output.'),
+    },
+  }, handle(async (page, { save = false } = {}) => {
+    if (save && config.screenshotDir) {
+      const { filePath } = await savePng(page, 'capture');
+      const preview = await page.screenshot({ type: 'jpeg', quality: 45 });
+      return {
+        content: [
+          { type: 'text', text: JSON.stringify({ saved: filePath, url: page.url() }) },
+          { type: 'image', mimeType: 'image/jpeg', data: preview.toString('base64') },
+        ],
+      };
+    }
     const image = await page.screenshot({ type: 'jpeg', quality: 45 });
     return { content: [{ type: 'image', mimeType: 'image/jpeg', data: image.toString('base64') }] };
+  }));
+
+  const annotationItemSchema = z.object({
+    id: z.string().min(1).max(60).optional().describe('Bracketed Stagehand element ID from the latest snapshot'),
+    box: z.object({
+      x: z.number(),
+      y: z.number(),
+      width: z.number().positive(),
+      height: z.number().positive(),
+    }).optional().describe('Fallback viewport bounding box when no snapshot ID fits'),
+    label: z.string().trim().min(1).max(120).describe('Short UI review / bug note shown next to the highlight'),
+    severity: z.enum(['bug', 'warning', 'ok', 'info']).optional().describe('Color style: bug (red), warning (orange), ok (green), info (blue)'),
+  });
+
+  server.registerTool('annotate', {
+    description: 'Draw numbered bounding boxes and labels on the page for UI review / bug reporting, capture a lossless PNG screenshot, and clean up the overlay automatically.',
+    inputSchema: {
+      items: z.array(annotationItemSchema).min(0).max(20).optional().describe('Elements or boxes to highlight and label'),
+      capture: z.boolean().optional().describe('Capture and save a lossless PNG after drawing annotations. Defaults to true.'),
+      keepOverlay: z.boolean().optional().describe('Keep the visual overlay on the page after capture (useful with keepOpen: true). Defaults to false.'),
+      clearOnly: z.boolean().optional().describe('Remove any existing annotations without drawing new ones.'),
+    },
+  }, handle(async (page, { items = [], capture = true, keepOverlay = false, clearOnly = false } = {}) => {
+    if (clearOnly) {
+      await page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID);
+      return text('Cleared page annotations.');
+    }
+    if (items.length === 0) throw new Error('Provide at least one annotation item, or set clearOnly: true.');
+    const resolved = items.map(item => {
+      const severity = item.severity ?? 'bug';
+      if (item.id) {
+        const xpath = latest?.url === page.url() && Object.hasOwn(latest.ids, item.id) ? latest.ids[item.id] : undefined;
+        if (!xpath) throw new Error(`Snapshot ID "${item.id}" is missing or stale. Take a new snapshot first.`);
+        return { xpath, label: item.label, severity };
+      }
+      if (item.box) return { box: item.box, label: item.label, severity };
+      throw new Error('Each annotation item must include either id or box.');
+    });
+
+    const placed = await page.evaluate(renderAnnotationsInPage, {
+      containerId: ANNOTATE_CONTAINER_ID,
+      items: resolved,
+      styles: SEVERITY_STYLES,
+    });
+    if (!placed.length) throw new Error('No annotation targets were visible in the viewport.');
+
+    try {
+      if (!capture) {
+        return text(JSON.stringify({ annotated: placed }));
+      }
+      const { filePath } = await savePng(page, 'annotated', placed);
+      return text(JSON.stringify({ annotated: placed, screenshotPath: filePath, url: page.url() }));
+    } finally {
+      if (!keepOverlay) {
+        await page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+      }
+    }
   }));
   server.registerTool('run', {
     description: 'Navigate the task tab to a URL on the registered site, or perform one action by bracketed ID from the latest snapshot.',
@@ -127,5 +220,5 @@ export function createStagehandPairedBrowser(config, signal) {
       return session ? session.finish(config.keepOpen) : { status: 'not-opened' };
     })();
   }
-  return { server, finish };
+  return { server, finish, screenshots: () => [...savedScreenshots] };
 }
