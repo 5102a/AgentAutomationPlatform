@@ -15,7 +15,7 @@ import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandProfile, profileBinding } from './stagehand-profile.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
-import { RefActionSchema } from './stagehand/facade/contract.js';
+import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 
 export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
@@ -158,7 +158,8 @@ export function createStagehandPairedBrowser(config, signal) {
     const resolved = items.map(item => {
       const severity = item.severity ?? 'bug';
       if (item.id) {
-        const xpath = latest?.url === page.url() && Object.hasOwn(latest.ids, item.id) ? latest.ids[item.id] : undefined;
+        const id = normalizeSnapshotId(item.id);
+        const xpath = latest?.url === page.url() && Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
         if (!xpath) throw new Error(`Snapshot ID "${item.id}" is missing or stale. Take a new snapshot first.`);
         return { xpath, label: item.label, severity };
       }
@@ -238,7 +239,8 @@ export function createStagehandPairedBrowser(config, signal) {
       throw new Error('Snapshot is missing or stale. Take a new snapshot.');
     }
     const resolvedXPaths = actions.map(action => {
-      const xpath = Object.hasOwn(latest.ids, action.id) ? latest.ids[action.id] : undefined;
+      const id = normalizeSnapshotId(action.id);
+      const xpath = Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
       if (!xpath) throw new Error(`Snapshot ID "${action.id}" is missing or stale. Take a new snapshot.`);
       return xpath;
     });

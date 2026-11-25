@@ -1,13 +1,14 @@
 import { createPlaywrightCompatRuntime } from "./runtime.js";
 import { showBrowserAction } from "./action-visual.js";
+import { normalizeSnapshotId } from "./contract.js";
 const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
 const dynamicFunctionHead = (params)=>`async function anonymous(${params.join(",")}\n) {\n`;
 const DYNAMIC_FUNCTION_TAIL = "\n}";
 export const RUNTIME_SOURCE = createPlaywrightCompatRuntime.toString();
 const ACTION_RUNNER_BODY = `"use strict";
-const resolveSnapshotXPath = (id) => {
-  const exact = input.xpathById[id];
-  if (exact !== undefined) return exact;
+const resolveSnapshotXPath = (rawId) => {
+  const id = (${normalizeSnapshotId.toString()})(rawId);
+  if (Object.hasOwn(input.xpathById, id)) return input.xpathById[id];
   if (id.includes("-")) return undefined;
   const suffix = "-" + id;
   const matches = Object.keys(input.xpathById).filter((key) => key.endsWith(suffix));
@@ -19,6 +20,7 @@ for (const action of input.actions) {
   if (!xpath) return { staleId: action.id };
   selectors.push("xpath=" + xpath);
 }
+const startUrl = input.stopOnNavigation ? await stagehand.page.url() : undefined;
 let completed = 0;
 for (const [index, action] of input.actions.entries()) {
   const locator = stagehand.page.locator(selectors[index]);
@@ -33,6 +35,7 @@ for (const [index, action] of input.actions.entries()) {
     default: throw new Error("Unsupported ref action: " + String(action.op));
   }
   completed += 1;
+  if (startUrl && index < input.actions.length - 1 && await stagehand.page.url() !== startUrl) break;
 }
 return { completed };`;
 const RUN_PARAMS = [

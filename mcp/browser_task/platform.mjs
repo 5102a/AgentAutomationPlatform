@@ -134,8 +134,6 @@ export function resolveGatewayConfig(config = {}) {
  */
 export function estimateTaskBudget({
   goal = '',
-  visible = false,
-  existing = false,
   timeoutMs,
 } = {}) {
   if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
@@ -193,12 +191,6 @@ export function estimateTaskBudget({
     complexity = 'complex';
     budgetMs = Math.min(240_000, 120_000 + (score - 4) * 20_000);
     idleTimeoutMs = 45_000;
-  }
-
-  // 独立前台可见浏览器会额外停留 12s 供人观看，预算同步加上这 15s
-  if (visible && !existing) {
-    budgetMs = Math.min(300_000, budgetMs + 15_000);
-    reasons.push('visible-isolated(+15s)');
   }
 
   return {

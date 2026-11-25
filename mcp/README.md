@@ -32,6 +32,8 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 所有工具在已配对 Chrome Profile 下均将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页（不触碰用户现有页面；传 `keepOpen: true` 可保留）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
 
+`browser_task` 会并行准备模型连接和起始页，在独立 Chrome 或 Stagehand 配对会话中将首屏快照交给模型。同页已知目标可批量执行，导航或动作批次成功后会返回新快照。跨页操作使用当前页面的 ID，独立浏览器遇到异步内容时也可按页面状态等待。`modelRequests`、`usage` 与 `timings` 可用于对比往返次数、token 和耗时。前台任务完成后会立即清理，想继续查看可设 `keepOpen: true`。
+
 运行配置默认放在用户目录下的 `~/.local/share/aap/mcp/browser_task/local.json`，也可用 `AAP_BROWSER_TASK_CONFIG` 指定。参考 [配置示例](browser_task/local.example.json)：
 - **Windows**：需要配置 `pythonw`（用于经 `stdio.pyw` 隐藏控制台启动子进程）。
 - **macOS / Linux**：无需 `pythonw`；若省略 `chromeExecutable` 与 `claudeExecutable`，服务会自动探测本机 Chrome/Chromium 与 `claude` 路径。

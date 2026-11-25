@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { z } from "zod/v4";
+import { compactSnapshot } from "../../platform.mjs";
 import { browserbase, localBrowser, Stagehand } from "@browserbasehq/stagehand";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -17,7 +19,28 @@ const server = new McpServer({
 });
 const toolLogger = createFacadeLogger();
 const screenshotBase64Budget = screenshotBase64BudgetFromArgs(process.argv.slice(2));
-const facadeTools = facadeToolsFor(facadeSurfaceFromArgs(process.argv.slice(2)));
+const aapTask = process.argv.includes("--aap-task");
+const navigationInput = z.strictObject({
+    url: z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
+        const url = new URL(value);
+        return !url.username && !url.password;
+    })
+});
+let facadeTools = facadeToolsFor(facadeSurfaceFromArgs(process.argv.slice(2)));
+if (aapTask) {
+    const [run, ...rest] = facadeTools;
+    facadeTools = [{
+        ...run,
+        description: "Navigate with url, act in order with actions using IDs from the latest snapshot, or use code for custom reading and condition-based waits. Provide exactly one. Navigation and actions return a fresh snapshot.",
+        inputSchema: {
+            ...run.inputSchema,
+            properties: {
+                ...run.inputSchema.properties,
+                url: { type: "string", description: "HTTP(S) page to open and snapshot" }
+            }
+        }
+    }, ...rest];
+}
 let resourcesPromise;
 let closing = false;
 server.registerTool("run", {
@@ -51,6 +74,10 @@ server.server.setRequestHandler(CallToolRequestSchema, async (request, extra)=>t
             switch(request.params.name){
                 case "run":
                     {
+                        if (aapTask && Object.hasOwn(args, "url")) {
+                            const { url } = navigationInput.parse(args);
+                            return textResult(stringifyResult(await (await ensureResources()).tools.navigate(url)));
+                        }
                         const input = CodeModeRunInputSchema.parse(args);
                         const tools = (await ensureResources()).tools;
                         const result = input.code === undefined ? await tools.runActions(input.actions) : await tools.run(input.code);
@@ -60,7 +87,7 @@ server.server.setRequestHandler(CallToolRequestSchema, async (request, extra)=>t
                     {
                         const input = SnapshotInputSchema.parse(args);
                         const result = await (await ensureResources()).tools.snapshot(input);
-                        return textResult(result);
+                        return textResult(aapTask ? compactSnapshot(result) : result);
                     }
                 case "screenshot":
                     {
@@ -119,6 +146,7 @@ async function createResources() {
         });
         const tools = new StagehandFacadeTools(stagehand, {
             showActions: process.env.BROWSER_TASK_VISIBLE === "1",
+            ...(aapTask && { compactSnapshot }),
             ...(process.env.BROWSER_TASK_KEEP_OPEN === "1" && { keeperPage: false, onCloseRequested: () => browser.disconnect() }),
             ...config.quietWait && {
                 quietWait: true

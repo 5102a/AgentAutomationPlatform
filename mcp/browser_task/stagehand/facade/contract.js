@@ -233,6 +233,9 @@ export function browserSessionLostError(cause) {
 export function isBrowserSessionLostError(message) {
     return message.startsWith(BROWSER_SESSION_LOST_ERROR_PREFIX);
 }
+export function normalizeSnapshotId(id) {
+    return id.trim().replace(/^\[([^\[\]]+)\]$/u, "$1");
+}
 export const RefActionSchema = z.discriminatedUnion("op", [
     z.strictObject({
         op: z.literal("click"),

@@ -154,6 +154,15 @@ export class StagehandFacadeTools {
     screenshot(options = {}) {
         return this.enqueue("screenshot", ()=>this.screenshotNow(options));
     }
+    navigate(url) {
+        return this.enqueue("run", async () => {
+            const page = await this.activePage();
+            this.snapshotsByPage.delete(page.pageId);
+            await withDeadline(page.goto(url, { waitUntil: "domcontentloaded" }), 20_000, "page.goto");
+            const snapshot = await this.snapshotNow({});
+            return { url: await page.url(), snapshot: this.options.compactSnapshot(snapshot) };
+        });
+    }
     runActions(actions) {
         return this.enqueue("run", ()=>this.runActionsNow(actions));
     }
@@ -208,20 +217,24 @@ export class StagehandFacadeTools {
             this.snapshotsByPage.delete(page.pageId);
             throw new StagehandFacadeInputError(NAVIGATED_SNAPSHOT_ERROR);
         }
+        if (this.options.compactSnapshot) this.snapshotsByPage.delete(page.pageId);
         const result = await this.stagehand.experimentalBatch(actionRunner, {
             actions: parsed,
             xpathById: snapshot.xpathById,
-            showActions: this.options.showActions === true
+            showActions: this.options.showActions === true,
+            stopOnNavigation: Boolean(this.options.compactSnapshot)
         }, {
             page,
             timeout: RUN_BATCH_TIMEOUT_MS
         });
         if (result?.staleId !== undefined) {
+            if (this.options.compactSnapshot) this.snapshotsByPage.set(page.pageId, snapshot);
             throw new StagehandFacadeInputError(staleSnapshotIdError(result.staleId));
         }
         return {
             completed: result?.completed ?? parsed.length,
-            url: await page.url()
+            url: await page.url(),
+            ...(this.options.compactSnapshot && { snapshot: this.options.compactSnapshot(await this.snapshotNow({})) })
         };
     }
     async runNow(code) {
