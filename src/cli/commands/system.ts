@@ -76,15 +76,18 @@ async function loadEntryForTask(
   fallbackTask?: StatusDagEntry['task'],
   signal?: AbortSignal,
 ): Promise<StatusDagEntry | null> {
-  const tree = await ctx.client.getTaskTree(taskId, signal).catch(() => null);
+  const [tree, trace] = await Promise.all([
+    ctx.client.getTaskTree(taskId, signal).catch(() => null),
+    ctx.client.getTraceTree(taskId, {}, signal).catch(() => null),
+  ]);
   if (tree) {
-    return { task: tree.task, steps: tree.root.steps, tree };
+    return { task: tree.task, steps: tree.root.steps, tree, ...(trace ? { trace } : {}) };
   }
   const detail = await ctx.client.getTask(taskId, signal).catch(() => null);
   if (detail) {
-    return { task: detail.task, steps: detail.steps, tree: null };
+    return { task: detail.task, steps: detail.steps, tree: null, ...(trace ? { trace } : {}) };
   }
-  return fallbackTask ? { task: fallbackTask, tree: null } : null;
+  return fallbackTask ? { task: fallbackTask, tree: null, ...(trace ? { trace } : {}) } : null;
 }
 
 async function collectStatusSnapshot(

@@ -230,3 +230,101 @@ test('renderStatusDagSnapshot：覆盖空态、待验收提示、watch 底栏与
   assert.match(rendered, /⚠ 最近一次刷新失败：连接超时/);
   assert.match(rendered, /刷新于 12:34:56\s+间隔 1000ms.*Ctrl-C 退出/);
 });
+
+test('renderStatusDagSnapshot：携带 Trace 时展示 Workflow 详细指标、步骤耗时与内部 T3 Agent 状态', () => {
+  const rootId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
+  const snapshot: StatusDagSnapshot = {
+    apiUrl: 'http://127.0.0.1:8786',
+    sampledAt: '2026-11-25T09:01:00.000Z',
+    health: { ok: true, release: null },
+    release: { release: null },
+    observability: { tasks: { total: 1, byStatus: { running: 1 } } },
+    inbox: { totalPending: 0, pendingApprovals: [], pendingReviews: [] },
+    totalListedTasks: 1,
+    entries: [{
+      task: taskSummary(rootId, 'running', '2026-11-25T09:01:00.000Z', {
+        workflow: 'agent.code-worktree.v1',
+        title: '受控编码优化展示',
+      }),
+      steps: [
+        step('s1', 'prepare', 'done', []),
+        step('s2', 'execute', 'running', ['s1'], { attempt: 2 }),
+        step('s3', 'verify', 'queued', ['s1', 's2']),
+      ],
+      trace: {
+        rootTaskId: rootId,
+        nodes: [{
+          taskId: rootId,
+          parentTaskId: null,
+          depth: 0,
+          title: '受控编码优化展示',
+          workflow: 'agent.code-worktree.v1',
+          status: 'running',
+          version: 1,
+          goal: null,
+          delivery: null,
+          stepCount: 3,
+          eventCount: 5,
+          createdAt: '2026-11-25T09:00:00.000Z',
+          updatedAt: '2026-11-25T09:01:00.000Z',
+          routing: { profile: 'deep', rule: 'code', decisionDigest: 'abc', totalCostMinor: 100, totalSteps: 3 },
+          codeArtifacts: { commitSha: 'abcdef1234567890', branch: 'aap/code/demo', reviewReadyToMerge: true, p0Count: 0 },
+          approvals: [],
+          operationKeys: [],
+          agentState: {
+            executor: 't3',
+            phase: 'code-worktree',
+            status: 'running',
+            sessionId: 'thr_live_9876543210',
+            projectId: 'proj_1',
+            harness: 'claude-code',
+            model: 'deepseek-v4.1-flash',
+            effort: 'medium',
+            detail: '正在隔离工作树执行补丁',
+            startedAt: '2026-11-25T09:00:15.000Z',
+            updatedAt: '2026-11-25T09:00:55.000Z',
+          },
+          execution: {
+            totalDurationMs: 1250,
+            retryCount: 1,
+            deferCount: 0,
+            failedStepCount: 0,
+            actualLlmCost: 0.02,
+            totalTokens: 2400,
+            steps: [
+              { stepId: 's1', key: 'prepare', attempt: 1, status: 'completed', durationMs: 1250, error: null },
+              { stepId: 's2', key: 'execute', attempt: 2, status: 'running', durationMs: null, error: null },
+            ],
+          },
+        }],
+        externalReceipts: [],
+        costSummary: {
+          estimatedRoutingCostMinor: 100,
+          ledgerReservedMinor: 0,
+          ledgerSettledMinor: 0,
+          externalOperationCount: 0,
+          approvalCount: 0,
+          pendingApprovalCount: 0,
+        },
+        executionSummary: {
+          totalDurationMs: 1250,
+          retryCount: 1,
+          deferCount: 0,
+          failedStepCount: 0,
+          actualLlmCost: 0.02,
+          totalTokens: 2400,
+        },
+        truncated: false,
+        gaps: [],
+      },
+    }],
+  };
+
+  const rendered = renderStatusDagSnapshot(snapshot);
+  assert.match(rendered, /执行: 耗时 1\.3s · 重试 1\/延期 0 · LLM 0\.02 \(2400 tok\) · 路由 deep/);
+  assert.match(rendered, /代码: aap\/code\/demo @abcdef1 · 评审 放行\(P0=0\)/);
+  assert.match(rendered, /Agent: t3 \[● running\] code-worktree · 已运行 45\.0s/);
+  assert.match(rendered, /模型 claude-code\/deepseek-v4\.1-flash\(medium\) · session thr_live_98765/);
+  assert.match(rendered, /详情 正在隔离工作树执行补丁/);
+  assert.match(rendered, /L0\s+✓ prepare\s+\(1\.3s\)/);
+});

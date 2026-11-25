@@ -26,6 +26,7 @@ import { migrate } from '../postgres/migrate.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { PgTraceTree } from '../postgres/trace-tree.ts';
+import { exportTraceTreeToDevArchive } from '../rsi/archive.ts';
 import { DEFAULT_PRODUCTION_PORT } from '../rsi/continuous.ts';
 import {
   DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_MAX_CONCURRENCY,
@@ -751,13 +752,43 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
         cwd: request.worktreePath,
         prompt: buildControlledCodePrompt(request),
       };
+      await request.onProgress?.({
+        executor: 't3',
+        phase: 'code-worktree',
+        status: 'starting',
+        harness: spec.harness,
+        model: spec.model,
+        effort: spec.effort ?? null,
+        detail: `启动 T3 编码会话（${request.branch}）`,
+      });
       const started = await executor.start(workOrder, spec);
       if (started.status === 'unknown') {
+        await request.onProgress?.({
+          executor: 't3',
+          phase: 'code-worktree',
+          status: 'unknown',
+          sessionId: started.sessionId ?? null,
+          projectId: started.projectId ?? null,
+          harness: spec.harness,
+          model: spec.model,
+          effort: spec.effort ?? null,
+          detail: started.reason ?? '外部会话状态未知',
+        });
         throw new Error(`受控编码会话未能确认：${started.reason ?? '外部会话状态未知'}`);
       }
       if (!started.projectId || !started.sessionId) {
         throw new Error('受控编码会话缺少项目或会话标识，拒绝在无对账依据时推进。');
       }
+      await request.onProgress?.({
+        executor: 't3',
+        phase: 'code-worktree',
+        status: 'running',
+        sessionId: started.sessionId,
+        projectId: started.projectId,
+        harness: spec.harness,
+        model: spec.model,
+        effort: spec.effort ?? null,
+      });
       const bound: WorkOrder = { ...workOrder, projectId: started.projectId, sessionId: started.sessionId };
       // T3 会话是异步的：必须等到终态，否则后续的 git 证据校验会读到空改动并把
       // 一次仍在运行的编码误判为失败。
@@ -765,11 +796,33 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
       for (;;) {
         request.signal.throwIfAborted();
         const receipt = await executor.inspect(bound);
+        await request.onProgress?.({
+          executor: 't3',
+          phase: 'code-worktree',
+          status: receipt.status,
+          sessionId: started.sessionId,
+          projectId: started.projectId,
+          harness: spec.harness,
+          model: spec.model,
+          effort: spec.effort ?? null,
+          detail: receipt.reason ?? null,
+        });
         if (receipt.status === 'completed') return;
         if (receipt.status === 'failed' || receipt.status === 'cancelled') {
           throw new Error(`受控编码会话以 ${receipt.status} 结束${receipt.reason ? `：${receipt.reason}` : '。'}`);
         }
         if (Date.now() >= deadline) {
+          await request.onProgress?.({
+            executor: 't3',
+            phase: 'code-worktree',
+            status: 'failed',
+            sessionId: started.sessionId,
+            projectId: started.projectId,
+            harness: spec.harness,
+            model: spec.model,
+            effort: spec.effort ?? null,
+            detail: '受控编码会话超时未收敛',
+          });
           throw markPreserveWorktreeError(
             new Error('受控编码会话超时未收敛，保留隔离工作树现场供对账。'),
           );
@@ -815,10 +868,39 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
         let stdout: string;
         const directReady = await isHttpEndpointReachable(reviewEnv.ANTHROPIC_BASE_URL, request.signal);
         if (directReady) {
-          stdout = await reviewRun([
-            harnessBinary,
-            ...buildProductionReviewArgv(promptPath, diffPath),
-          ], { cwd: staging, timeout: request.timeoutMs, signal: request.signal });
+          await request.onProgress?.({
+            executor: 'local-cli',
+            phase: 'code-review',
+            status: 'running',
+            harness: request.harness ?? spec.harness,
+            model: spec.model,
+            effort: spec.effort ?? null,
+          });
+          try {
+            stdout = await reviewRun([
+              harnessBinary,
+              ...buildProductionReviewArgv(promptPath, diffPath),
+            ], { cwd: staging, timeout: request.timeoutMs, signal: request.signal });
+            await request.onProgress?.({
+              executor: 'local-cli',
+              phase: 'code-review',
+              status: 'completed',
+              harness: request.harness ?? spec.harness,
+              model: spec.model,
+              effort: spec.effort ?? null,
+            });
+          } catch (error) {
+            await request.onProgress?.({
+              executor: 'local-cli',
+              phase: 'code-review',
+              status: 'failed',
+              harness: request.harness ?? spec.harness,
+              model: spec.model,
+              effort: spec.effort ?? null,
+              detail: error instanceof Error ? error.message : String(error),
+            });
+            throw error;
+          }
         } else {
           const reviewOrder: WorkOrder = {
             id: `code-review:${request.targetCommitSha.slice(0, 12)}`,
@@ -828,10 +910,40 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
             cwd: staging,
             prompt: `请只读取当前目录的 ${promptPath} 与 ${diffPath}，严禁修改任何文件、严禁派生子代理，直接输出单个 JSON 对象。`,
           };
+          await request.onProgress?.({
+            executor: 't3',
+            phase: 'code-review',
+            status: 'starting',
+            harness: spec.harness,
+            model: spec.model,
+            effort: spec.effort ?? null,
+            detail: `启动 T3 只读评审会话（${request.targetCommitSha.slice(0, 12)}）`,
+          });
           const started = await executor.start(reviewOrder, spec);
           if (started.status === 'unknown' || !started.projectId || !started.sessionId) {
+            await request.onProgress?.({
+              executor: 't3',
+              phase: 'code-review',
+              status: 'unknown',
+              sessionId: started.sessionId ?? null,
+              projectId: started.projectId ?? null,
+              harness: spec.harness,
+              model: spec.model,
+              effort: spec.effort ?? null,
+              detail: started.reason ?? '缺少项目或会话标识',
+            });
             throw new Error(`只读评审 T3 会话未能确认：${started.reason ?? '缺少项目或会话标识'}`);
           }
+          await request.onProgress?.({
+            executor: 't3',
+            phase: 'code-review',
+            status: 'running',
+            sessionId: started.sessionId,
+            projectId: started.projectId,
+            harness: spec.harness,
+            model: spec.model,
+            effort: spec.effort ?? null,
+          });
           const boundReview: WorkOrder = {
             ...reviewOrder,
             projectId: started.projectId,
@@ -841,11 +953,33 @@ export function createCodeExecutors(env: NodeJS.ProcessEnv): {
           for (;;) {
             request.signal.throwIfAborted();
             const receipt = await executor.inspect(boundReview);
+            await request.onProgress?.({
+              executor: 't3',
+              phase: 'code-review',
+              status: receipt.status,
+              sessionId: started.sessionId,
+              projectId: started.projectId,
+              harness: spec.harness,
+              model: spec.model,
+              effort: spec.effort ?? null,
+              detail: receipt.reason ?? null,
+            });
             if (receipt.status === 'completed') break;
             if (receipt.status === 'failed' || receipt.status === 'cancelled') {
               throw new Error(`只读评审会话以 ${receipt.status} 结束${receipt.reason ? `：${receipt.reason}` : '。'}`);
             }
             if (Date.now() >= deadline) {
+              await request.onProgress?.({
+                executor: 't3',
+                phase: 'code-review',
+                status: 'failed',
+                sessionId: started.sessionId,
+                projectId: started.projectId,
+                harness: spec.harness,
+                model: spec.model,
+                effort: spec.effort ?? null,
+                detail: '只读评审会话超时未收敛',
+              });
               throw new Error('只读评审会话超时未收敛。');
             }
             await pause(pollMs, request.signal);
@@ -1071,6 +1205,7 @@ export interface StartWorkerPoolOptions {
   readonly drainSignal?: AbortSignal;
   readonly forceSignal?: AbortSignal;
   readonly log?: (event: Record<string, unknown>) => void;
+  readonly onStepFinished?: (claim: Claim) => Promise<void> | void;
 }
 
 /**
@@ -1231,6 +1366,14 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
               reason: String((error as Error)?.message ?? error),
             });
           });
+          if (options.onStepFinished) {
+            await Promise.resolve(options.onStepFinished(claim)).catch(error => {
+              log({
+                event: 'worker.trace_archive_failed', workerId, taskId: claim.taskId, stepId: claim.stepId,
+                reason: String((error as Error)?.message ?? error),
+              });
+            });
+          }
         }
       }
     }
@@ -1461,6 +1604,8 @@ async function main(): Promise<void> {
         console.log(JSON.stringify({ event: 'worker.started', backend: backend.id }));
         // ① 能力集合直接取自本进程真正装配的能力名：未挂载的能力绝不注册，否则会
         // 领到「已注册但本进程跑不了」的步骤，把它直接打成 failed。
+        const traceArchiveRootEnv = process.env.AAP_TRACE_ARCHIVE_ROOT ?? process.env.AAP_LLM_ARCHIVE_ROOT;
+        const traceArchiveRoot = traceArchiveRootEnv ? resolve(traceArchiveRootEnv) : null;
         const runtime = await startWorkerPool({
           tasks, registry: workers, backend,
           capabilities: [...capabilities.keys()],
@@ -1474,6 +1619,19 @@ async function main(): Promise<void> {
           drainSignal: stop.signal,
           forceSignal: forceWorkerStop.signal,
           ...(process.env.AAP_WORKER_ID ? { workerId: process.env.AAP_WORKER_ID } : {}),
+          ...(traceArchiveRoot
+            ? {
+                onStepFinished: async claim => {
+                  const detail = await tasks.snapshot(claim.taskId);
+                  const status = detail.task.status;
+                  if (status !== 'review' && status !== 'delivered' && status !== 'failed' && status !== 'rejected') {
+                    return;
+                  }
+                  const snapshot = await traceTree.readTraceTree(claim.taskId);
+                  await exportTraceTreeToDevArchive(traceArchiveRoot, snapshot);
+                },
+              }
+            : {}),
         });
         const summary = await runtime.done;
         if (managed && process.env.AAP_SERVICE_INSTANCE_ID

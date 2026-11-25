@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
-import { writeFile } from 'node:fs/promises';
-import type { GoalSpec, TaskDetail } from '@aap/sdk';
+import { readFile, writeFile } from 'node:fs/promises';
+import type { GoalSpec, JsonObject, TaskDetail, TraceTreeSnapshotView } from '@aap/sdk';
 import {
   CliUsageError,
   flagBool,
@@ -21,7 +21,8 @@ import { taskIdFromArgs } from '../task-id.ts';
  * - `aap task get <taskId>`
  * - `aap task submit --workflow <wf> --title <title> (--input <json> | --input-file <path>) [--goal <json> | --goal-file <path>] [--idempotency-key <uuid>] [--wait]`
  * - `aap task tree <taskId>`
- * - `aap task trace <taskId> [--max-depth N] [--max-nodes N]`
+ * - `aap task trace <taskId> [--max-depth N] [--max-nodes N] [--steps] [--export <filePath>]`
+ * - `aap task replay <filePath> [--dry-run] [--wait]`
  * - `aap task routing <taskId> --project <projectId>`
  * - `aap task rerun-plan <taskId> [--from-version N]`
  * - `aap task rerun <taskId> --from-version N`
@@ -149,26 +150,182 @@ export async function runTaskCommand(
     const id = await taskIdFromArgs(ctx, rest, requireArg);
     const maxDepth = flagInt(args, 'max-depth');
     const maxNodes = flagInt(args, 'max-nodes');
+    const showSteps = flagBool(args, 'steps');
+    const exportPath = flagString(args, 'export');
     const snapshot = await ctx.client.getTraceTree(id, {
       ...(maxDepth !== undefined ? { maxDepth } : {}),
       ...(maxNodes !== undefined ? { maxNodes } : {}),
+      ...(exportPath ? { includeInput: true } : {}),
     });
+    if (exportPath) {
+      const rootNode = snapshot.nodes.find(n => n.taskId === snapshot.rootTaskId) ?? snapshot.nodes[0];
+      const bundle = {
+        schema: 'aap-replay-v1' as const,
+        exportedAt: new Date().toISOString(),
+        sourceTaskId: snapshot.rootTaskId,
+        workflow: rootNode?.workflow ?? '',
+        title: rootNode?.title ?? '',
+        goal: rootNode?.goal ?? null,
+        frozenInput: rootNode?.frozenInput ?? null,
+        baseline: {
+          status: rootNode?.status ?? 'unknown',
+          totalDurationMs: snapshot.executionSummary.totalDurationMs,
+          retryCount: snapshot.executionSummary.retryCount,
+          deferCount: snapshot.executionSummary.deferCount,
+          failedStepCount: snapshot.executionSummary.failedStepCount,
+          actualLlmCost: snapshot.executionSummary.actualLlmCost,
+          totalTokens: snapshot.executionSummary.totalTokens,
+          deliverySha256: rootNode?.delivery?.sha256 ?? null,
+          truncated: snapshot.truncated,
+          gapCount: snapshot.gaps.length,
+        },
+        snapshot,
+      };
+      await writeFile(exportPath, `${JSON.stringify(bundle, null, 2)}\n`, 'utf8');
+      emitResult(ctx, { exported: exportPath, bundle }, `已导出脱敏回放样本：${exportPath}（${bundle.workflow} · ${bundle.baseline.status}）`);
+      return;
+    }
+    const exec = snapshot.executionSummary;
     const lines = [
       `Trace 根任务：${snapshot.rootTaskId}（截断：${snapshot.truncated ? '是' : '否'}，缺口：${snapshot.gaps.length}）`,
+      `执行汇总：耗时 ${exec.totalDurationMs}ms · 重试 ${exec.retryCount} · 延期 ${exec.deferCount} · 失败步 ${exec.failedStepCount} · LLM 成本 ${exec.actualLlmCost}（${exec.totalTokens} tokens）`,
       `外部回执：${snapshot.externalReceipts.length} · 预估路由成本：${snapshot.costSummary.estimatedRoutingCostMinor} minor · 账本结算：${snapshot.costSummary.ledgerSettledMinor} minor`,
       renderTable(
-        ['节点 ID', '深度', '状态', '工作流', '路由档位', '提交 SHA'],
+        ['节点 ID', '深度', '状态', '工作流', '耗时(ms)', '重试/延期', '路由档位', '提交 SHA'],
         snapshot.nodes.map(n => [
           shortId(n.taskId, 10),
           String(n.depth),
           n.status,
           n.workflow,
+          String(n.execution.totalDurationMs),
+          `${n.execution.retryCount}/${n.execution.deferCount}`,
           n.routing?.profile ?? '-',
           shortId(n.codeArtifacts?.commitSha, 10),
         ]),
       ),
     ];
+    if (showSteps) {
+      const stepRows = snapshot.nodes.flatMap(n =>
+        n.execution.steps.map(s => [
+          shortId(n.taskId, 10),
+          s.key,
+          `#${s.attempt}`,
+          s.status,
+          s.durationMs !== null ? String(s.durationMs) : '-',
+          s.error ? s.error.slice(0, 80) : '-',
+        ]));
+      lines.push('', '步骤轨迹：', renderTable(['节点 ID', '步骤', '尝试', '状态', '耗时(ms)', '错误'], stepRows));
+    }
+    if (snapshot.gaps.length > 0) {
+      lines.push('', '缺口明细：');
+      for (const gap of snapshot.gaps) {
+        lines.push(`- [${gap.kind}]${gap.taskId ? ` (${shortId(gap.taskId, 10)})` : ''} ${gap.detail}`);
+      }
+    }
     emitResult(ctx, snapshot, lines.join('\n'));
+    return;
+  }
+
+  if (sub === 'replay') {
+    const file = requireArg(rest[0], '回放样本路径');
+    const dryRun = flagBool(args, 'dry-run');
+    const wait = flagBool(args, 'wait');
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(file, 'utf8'));
+    } catch (error) {
+      throw new CliUsageError(`无法读取回放样本 ${file}：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CliUsageError('回放样本必须是 JSON 对象。');
+    }
+    const bundle = parsed as {
+      schema?: unknown;
+      sourceTaskId?: unknown;
+      workflow?: unknown;
+      title?: unknown;
+      goal?: GoalSpec | null;
+      frozenInput?: unknown;
+      baseline?: {
+        status?: string;
+        totalDurationMs?: number;
+        retryCount?: number;
+        actualLlmCost?: number;
+        deliverySha256?: string | null;
+      };
+    };
+    if (bundle.schema !== 'aap-replay-v1' || typeof bundle.workflow !== 'string' || !bundle.workflow) {
+      throw new CliUsageError('回放样本格式无效：需要 schema="aap-replay-v1" 且包含 workflow。');
+    }
+    if (!bundle.frozenInput || typeof bundle.frozenInput !== 'object' || Array.isArray(bundle.frozenInput)) {
+      throw new CliUsageError('回放样本缺少有效的 frozenInput（请使用 aap task trace <id> --export 导出）。');
+    }
+    const workflows = await ctx.client.listWorkflows();
+    if (!workflows.some(w => w.id === bundle.workflow)) {
+      throw new CliUsageError(`工作流 ${bundle.workflow} 未在当前服务注册，无法回放。`);
+    }
+    const title = typeof bundle.title === 'string' && bundle.title.trim()
+      ? `[replay] ${bundle.title}`
+      : `[replay] ${bundle.workflow}`;
+    if (dryRun) {
+      emitResult(
+        ctx,
+        { dryRun: true, workflow: bundle.workflow, title, baseline: bundle.baseline ?? null },
+        `[dry-run] 回放校验通过：${bundle.workflow}（基线状态：${bundle.baseline?.status ?? '-'}，基线耗时：${bundle.baseline?.totalDurationMs ?? '-'}ms）`,
+      );
+      return;
+    }
+    const idempotencyKey = randomUUID();
+    const created = await ctx.client.createTask(
+      {
+        workflow: bundle.workflow,
+        title,
+        input: bundle.frozenInput as JsonObject,
+        ...(bundle.goal ? { goal: bundle.goal } : {}),
+      },
+      idempotencyKey,
+    );
+    if (!wait) {
+      emitResult(
+        ctx,
+        { replayedTaskId: created.id, sourceTaskId: bundle.sourceTaskId ?? null, workflow: bundle.workflow },
+        `已提交回放任务：${created.id}（工作流 ${bundle.workflow}，源任务 ${String(bundle.sourceTaskId ?? '-')}）`,
+      );
+      return;
+    }
+    const finalDetail = await waitForTaskTerminal(ctx, created.id);
+    const replayed: TraceTreeSnapshotView = await ctx.client.getTraceTree(created.id);
+    const base = bundle.baseline ?? {};
+    const replayedRoot = replayed.nodes.find(n => n.taskId === replayed.rootTaskId) ?? replayed.nodes[0];
+    const comparison = {
+      sourceTaskId: bundle.sourceTaskId ?? null,
+      replayedTaskId: created.id,
+      baseline: {
+        status: base.status ?? null,
+        totalDurationMs: base.totalDurationMs ?? null,
+        retryCount: base.retryCount ?? null,
+        actualLlmCost: base.actualLlmCost ?? null,
+        deliverySha256: base.deliverySha256 ?? null,
+      },
+      replayed: {
+        status: finalDetail.task.status,
+        totalDurationMs: replayed.executionSummary.totalDurationMs,
+        retryCount: replayed.executionSummary.retryCount,
+        actualLlmCost: replayed.executionSummary.actualLlmCost,
+        deliverySha256: replayedRoot?.delivery?.sha256 ?? null,
+      },
+    };
+    const table = renderTable(
+      ['指标', '基线', '回放'],
+      [
+        ['状态', String(comparison.baseline.status ?? '-'), comparison.replayed.status],
+        ['耗时(ms)', String(comparison.baseline.totalDurationMs ?? '-'), String(comparison.replayed.totalDurationMs)],
+        ['重试次数', String(comparison.baseline.retryCount ?? '-'), String(comparison.replayed.retryCount)],
+        ['LLM 成本', String(comparison.baseline.actualLlmCost ?? '-'), String(comparison.replayed.actualLlmCost)],
+        ['产物 SHA', shortId(comparison.baseline.deliverySha256, 12), shortId(comparison.replayed.deliverySha256, 12)],
+      ],
+    );
+    emitResult(ctx, comparison, `回放完成：${created.id}\n${table}`);
     return;
   }
 
@@ -324,7 +481,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、tree、trace、routing、rerun-plan、rerun、replan、decide、preview、watch`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch`,
   );
 }
 

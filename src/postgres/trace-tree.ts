@@ -1,4 +1,5 @@
 import type { Pool, PoolClient } from 'pg';
+import { isSensitiveEnvKey } from '@aap/core';
 import type { GoalSpec, TaskStatus } from '@aap/sdk';
 // 分层边界（M7 Wave 1A）：`src/postgres` **绝不**反向 import `src/orchestration`。
 // 存储层只认识「评审工作流的键」这一条字符串契约，键值由
@@ -49,6 +50,48 @@ export interface TraceTreeCostSummary {
   readonly pendingApprovalCount: number;
 }
 
+export interface TraceTreeAgentState {
+  readonly executor: 't3' | 'local-cli';
+  readonly phase: string;
+  readonly status: 'starting' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+  readonly sessionId: string | null;
+  readonly projectId: string | null;
+  readonly harness: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly detail: string | null;
+  readonly startedAt: string;
+  readonly updatedAt: string;
+}
+
+export interface TraceTreeStepTiming {
+  readonly stepId: string;
+  readonly key: string;
+  readonly attempt: number;
+  readonly status: 'completed' | 'failed' | 'deferred' | 'late_receipt' | 'running';
+  readonly durationMs: number | null;
+  readonly error: string | null;
+}
+
+export interface TraceTreeExecutionSummary {
+  readonly totalDurationMs: number;
+  readonly retryCount: number;
+  readonly deferCount: number;
+  readonly failedStepCount: number;
+  readonly actualLlmCost: number;
+  readonly totalTokens: number;
+  readonly steps: readonly TraceTreeStepTiming[];
+}
+
+export interface TraceTreeAggregateExecution {
+  readonly totalDurationMs: number;
+  readonly retryCount: number;
+  readonly deferCount: number;
+  readonly failedStepCount: number;
+  readonly actualLlmCost: number;
+  readonly totalTokens: number;
+}
+
 export interface TraceTreeNode {
   readonly taskId: string;
   readonly parentTaskId: string | null;
@@ -78,6 +121,9 @@ export interface TraceTreeNode {
   };
   readonly approvals: readonly TraceTreeApprovalItem[];
   readonly operationKeys: readonly string[];
+  readonly agentState: TraceTreeAgentState | null;
+  readonly execution: TraceTreeExecutionSummary;
+  readonly frozenInput?: Record<string, unknown> | null;
 }
 
 /**
@@ -104,6 +150,7 @@ export interface TraceTreeSnapshot {
   readonly nodes: readonly TraceTreeNode[];
   readonly externalReceipts: readonly TraceTreeExternalReceipt[];
   readonly costSummary: TraceTreeCostSummary;
+  readonly executionSummary: TraceTreeAggregateExecution;
   /** 是否存在任何 `*_truncated` 缺口：为 true 时 `nodes` 只是真实树的受控子集。 */
   readonly truncated: boolean;
   /** 未采信或未能回读的环节，按 kind / taskId / detail 确定性排序。 */
@@ -161,6 +208,8 @@ interface NodeDraft extends CodeArtifactsDraft {
   routing: TraceTreeRoutingSummary | null;
   approvals: TraceTreeApprovalItem[];
   operationKeys: Set<string>;
+  agentState: TraceTreeAgentState | null;
+  frozenInput?: Record<string, unknown> | null;
 }
 
 interface TaskRow {
@@ -170,6 +219,7 @@ interface TaskRow {
   status: TaskStatus;
   version: number;
   goal: unknown;
+  input: unknown;
   stepCount: string | number;
   eventCount: string | number;
   createdAt: Date;
@@ -213,7 +263,9 @@ interface ApprovalRow {
 
 interface EventRow {
   taskId: string;
+  kind: string;
   data: unknown;
+  at: Date | string;
 }
 
 interface OperationRow {
@@ -254,6 +306,173 @@ function iso(value: Date | string): string {
 
 function compare(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
+}
+
+const TRACE_REDACTED = '[REDACTED]';
+const TRACE_USER_PATH = '<USER_PATH>';
+const TRACE_POSTGRES_URL = /postgres(?:ql)?:\/\/[^\s"'<>]+/g;
+const TRACE_BEARER_TOKEN = /Bearer\s+[A-Za-z0-9._-]{8,}/g;
+const TRACE_SK_KEY = /sk-[A-Za-z0-9_-]{8,}/g;
+const TRACE_ASSIGNED_SECRET = /(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,"';}]+/gi;
+const TRACE_WINDOWS_USER_PATH = /[A-Za-z]:\\Users\\[^\s"'<>]+/g;
+const TRACE_MAC_USER_PATH = /\/Users\/[^\s"'<>]+/g;
+const TRACE_LINUX_USER_PATH = /\/home\/[^\s"'<>]+/g;
+const TRACE_FORBIDDEN_KEYS = new Set(['_private', 'scratchpad']);
+
+function sanitizeTraceText(input: string): string {
+  return input
+    .replace(TRACE_POSTGRES_URL, TRACE_REDACTED)
+    .replace(TRACE_BEARER_TOKEN, TRACE_REDACTED)
+    .replace(TRACE_SK_KEY, TRACE_REDACTED)
+    .replace(TRACE_ASSIGNED_SECRET, TRACE_REDACTED)
+    .replace(TRACE_WINDOWS_USER_PATH, TRACE_USER_PATH)
+    .replace(TRACE_MAC_USER_PATH, TRACE_USER_PATH)
+    .replace(TRACE_LINUX_USER_PATH, TRACE_USER_PATH);
+}
+
+function sanitizeTraceValue(value: unknown, depth = 0): unknown {
+  if (depth > KEY_DEPTH_LIMIT) return '[TRUNCATED]';
+  if (typeof value === 'string') return sanitizeTraceText(value);
+  if (Array.isArray(value)) return value.map(item => sanitizeTraceValue(item, depth + 1));
+  if (!isPlain(value)) return value;
+  if (value.privateDraft === true) return TRACE_REDACTED;
+  const out: Record<string, unknown> = {};
+  for (const [key, item] of Object.entries(value)) {
+    if (TRACE_FORBIDDEN_KEYS.has(key) || isSensitiveEnvKey(key)) {
+      out[key] = TRACE_REDACTED;
+      continue;
+    }
+    out[sanitizeTraceText(key)] = sanitizeTraceValue(item, depth + 1);
+  }
+  return out;
+}
+
+function sanitizeFrozenInput(input: unknown): Record<string, unknown> | null {
+  if (!isPlain(input)) return null;
+  const sanitized = sanitizeTraceValue(input, 0);
+  return isPlain(sanitized) ? sanitized : null;
+}
+
+function finiteNonNegative(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : null;
+}
+
+function roundCost(value: number): number {
+  return Math.round(value * 1_000_000) / 1_000_000;
+}
+
+const AGENT_STATUS_SET = new Set(['starting', 'queued', 'running', 'completed', 'failed', 'cancelled', 'unknown']);
+
+function agentStateOf(payload: unknown): TraceTreeAgentState | null {
+  if (!isPlain(payload) || payload.schema !== 'aap-agent-state-v1') return null;
+  const executor = payload.executor === 't3' || payload.executor === 'local-cli' ? payload.executor : null;
+  const phase = exactText(payload.phase, 100);
+  const status = typeof payload.status === 'string' && AGENT_STATUS_SET.has(payload.status)
+    ? (payload.status as TraceTreeAgentState['status'])
+    : null;
+  const startedAt = exactText(payload.startedAt, 64);
+  const updatedAt = exactText(payload.updatedAt, 64);
+  if (!executor || !phase || !status || !startedAt || !updatedAt) return null;
+  return {
+    executor,
+    phase,
+    status,
+    sessionId: exactText(payload.sessionId, 200),
+    projectId: exactText(payload.projectId, 200),
+    harness: exactText(payload.harness, 80),
+    model: exactText(payload.model, 120),
+    effort: exactText(payload.effort, 40),
+    detail: typeof payload.detail === 'string' && payload.detail.length > 0
+      ? sanitizeTraceText(payload.detail).slice(0, 240)
+      : null,
+    startedAt,
+    updatedAt,
+  };
+}
+
+function summarizeNodeExecution(rows: readonly EventRow[]): TraceTreeExecutionSummary {
+  // 查询按 seq DESC 返回，这里倒序回放即可按时间正序配对 claimed → completed/failed/deferred。
+  const ordered = [...rows].reverse();
+  const claimedAt = new Map<string, { ms: number; stepId: string; key: string; attempt: number }>();
+  const finishedKeys = new Set<string>();
+  const steps: TraceTreeStepTiming[] = [];
+  let retryCount = 0;
+  let deferCount = 0;
+  let failedStepCount = 0;
+  let totalDurationMs = 0;
+  let actualLlmCost = 0;
+  let totalTokens = 0;
+
+  for (const row of ordered) {
+    if (!isPlain(row.data)) continue;
+    const stepId = typeof row.data.stepId === 'string' ? row.data.stepId : null;
+    const key = typeof row.data.key === 'string' ? row.data.key : null;
+    const attempt = nonNegativeInteger(row.data.attempt);
+    const ts = row.at instanceof Date ? row.at.getTime() : Date.parse(row.at);
+    if (!stepId || !key || attempt === null || attempt < 1 || Number.isNaN(ts)) continue;
+    const pairKey = `${stepId}:${attempt}`;
+
+    if (row.kind === 'step.claimed' || row.kind === 'step.reclaimed') {
+      if (row.kind === 'step.reclaimed') retryCount += 1;
+      if (!claimedAt.has(pairKey)) claimedAt.set(pairKey, { ms: ts, stepId, key, attempt });
+      continue;
+    }
+
+    const status: TraceTreeStepTiming['status'] | null =
+      row.kind === 'step.completed' ? 'completed'
+      : row.kind === 'step.failed' ? 'failed'
+      : row.kind === 'step.deferred' ? 'deferred'
+      : row.kind === 'step.late_receipt' ? 'late_receipt'
+      : null;
+    if (status === null) continue;
+
+    finishedKeys.add(pairKey);
+    const start = claimedAt.get(pairKey);
+    const durationMs = start !== undefined ? Math.max(0, ts - start.ms) : null;
+    if (durationMs !== null) totalDurationMs += durationMs;
+    if (status === 'deferred') deferCount += 1;
+    if (status === 'failed') failedStepCount += 1;
+
+    const rawError = status === 'failed'
+      ? (typeof row.data.error === 'string' ? row.data.error : null)
+      : status === 'deferred'
+        ? (typeof row.data.reason === 'string' ? row.data.reason : null)
+        : null;
+    const error = rawError !== null ? sanitizeTraceText(rawError).slice(0, 240) : null;
+
+    if (status === 'completed' && isPlain(row.data.output)) {
+      const cost = finiteNonNegative(row.data.output.effectiveCost);
+      if (cost !== null) actualLlmCost += cost;
+      if (isPlain(row.data.output.usage)) {
+        const tokens = nonNegativeInteger(row.data.output.usage.totalTokens);
+        if (tokens !== null) totalTokens += tokens;
+      }
+    }
+
+    steps.push({ stepId, key, attempt, status, durationMs, error });
+  }
+
+  for (const [pairKey, start] of claimedAt) {
+    if (finishedKeys.has(pairKey)) continue;
+    steps.push({
+      stepId: start.stepId,
+      key: start.key,
+      attempt: start.attempt,
+      status: 'running',
+      durationMs: null,
+      error: null,
+    });
+  }
+
+  return {
+    totalDurationMs,
+    retryCount,
+    deferCount,
+    failedStepCount,
+    actualLlmCost: roundCost(actualLlmCost),
+    totalTokens,
+    steps,
+  };
 }
 
 function optionInteger(value: unknown, fallback: number, max: number, label: string): number {
@@ -471,7 +690,7 @@ export class PgTraceTree {
 
   async readTraceTree(
     rootTaskId: string,
-    options: { maxDepth?: number; maxNodes?: number } = {},
+    options: { maxDepth?: number; maxNodes?: number; includeInput?: boolean } = {},
   ): Promise<TraceTreeSnapshot> {
     if (typeof rootTaskId !== 'string' || !UUID.test(rootTaskId)) {
       // 非 UUID 的标识不可能对应任何任务，与根任务缺失同样处理。
@@ -480,6 +699,7 @@ export class PgTraceTree {
     const rootId = rootTaskId;
     const maxDepth = optionInteger(options.maxDepth, DEFAULT_MAX_DEPTH, MAX_TRACE_DEPTH, '最大深度');
     const maxNodes = optionInteger(options.maxNodes, DEFAULT_MAX_NODES, MAX_TRACE_NODES, '节点上限');
+    const includeInput = options.includeInput === true;
 
     const db = await this.pool.connect();
     try {
@@ -494,7 +714,7 @@ export class PgTraceTree {
       const gaps: TraceTreeGap[] = [...walk.gaps];
 
       const { rows: taskRows } = await db.query<TaskRow>(`
-        SELECT t.id, t.title, t.workflow, t.status, t.version, p.goal,
+        SELECT t.id, t.title, t.workflow, t.status, t.version, p.goal, p.input,
           (SELECT count(*) FROM steps s WHERE s.task_id=t.id AND s.version=t.version) AS "stepCount",
           (SELECT count(*) FROM task_events e WHERE e.task_id=t.id) AS "eventCount",
           t.created_at AS "createdAt", t.updated_at AS "updatedAt"
@@ -611,10 +831,10 @@ export class PgTraceTree {
       // 主键反向索引的 LATERAL 上界扫描，避免高基数事件把整棵树撑爆内存。
       // 事件总量仍来自上面 taskRows 的 COUNT(*)，两者不等即记 events_truncated。
       const { rows: eventRows } = await db.query<EventRow>(`
-        SELECT t.id AS "taskId", e.data
+        SELECT t.id AS "taskId", e.kind, e.data, e.at
         FROM unnest($1::uuid[]) AS t(id)
         CROSS JOIN LATERAL (
-          SELECT data FROM task_events
+          SELECT kind, data, at FROM task_events
           WHERE task_id = t.id
           ORDER BY seq DESC
           LIMIT $2
@@ -646,6 +866,8 @@ export class PgTraceTree {
           p0Count: null,
           approvals: [],
           operationKeys: new Set<string>(),
+          agentState: null,
+          ...(includeInput ? { frozenInput: sanitizeFrozenInput(row.input) } : {}),
         });
       }
 
@@ -674,6 +896,10 @@ export class PgTraceTree {
                 '若无更早的合法决策，该节点路由摘要保持为空。',
             });
           }
+        }
+        if (row.key === 'agent_execution_state' && row.scope === 'task' && draft.agentState === null) {
+          const state = agentStateOf(row.payload);
+          if (state !== null) draft.agentState = state;
         }
         applyCodeArtifacts(row.payload, draft);
         collectOperationKeys(row.payload, draft.operationKeys);
@@ -754,9 +980,13 @@ export class PgTraceTree {
         if (draft.p0Count === null) draft.p0Count = evidence.p0Count;
       }
 
+      const eventsByTask = new Map<string, EventRow[]>();
       for (const row of eventRows) {
         const draft = drafts.get(row.taskId);
         if (draft) collectOperationKeys(row.data, draft.operationKeys);
+        const list = eventsByTask.get(row.taskId);
+        if (list) list.push(row);
+        else eventsByTask.set(row.taskId, [row]);
       }
 
       for (const row of approvalRows) {
@@ -824,6 +1054,9 @@ export class PgTraceTree {
           approvals: [...draft.approvals].sort((left, right) =>
             compare(left.createdAt, right.createdAt) || compare(left.id, right.id)),
           operationKeys: [...draft.operationKeys].sort(compare),
+          agentState: draft.agentState,
+          execution: summarizeNodeExecution(eventsByTask.get(draft.taskId) ?? []),
+          ...(includeInput ? { frozenInput: draft.frozenInput ?? null } : {}),
         }))
         .sort((left, right) =>
           left.depth - right.depth
@@ -870,6 +1103,14 @@ export class PgTraceTree {
       const approvalCount = nodes.reduce((sum, node) => sum + node.approvals.length, 0);
       const pendingApprovalCount = nodes.reduce(
         (sum, node) => sum + node.approvals.filter(item => item.status === 'pending').length, 0);
+      const executionSummary: TraceTreeAggregateExecution = {
+        totalDurationMs: nodes.reduce((sum, node) => sum + node.execution.totalDurationMs, 0),
+        retryCount: nodes.reduce((sum, node) => sum + node.execution.retryCount, 0),
+        deferCount: nodes.reduce((sum, node) => sum + node.execution.deferCount, 0),
+        failedStepCount: nodes.reduce((sum, node) => sum + node.execution.failedStepCount, 0),
+        actualLlmCost: roundCost(nodes.reduce((sum, node) => sum + node.execution.actualLlmCost, 0)),
+        totalTokens: nodes.reduce((sum, node) => sum + node.execution.totalTokens, 0),
+      };
 
       const sortedGaps = gaps.sort(compareGaps);
       await db.query('COMMIT');
@@ -885,6 +1126,7 @@ export class PgTraceTree {
           approvalCount,
           pendingApprovalCount,
         },
+        executionSummary,
         truncated: sortedGaps.some(gap => TRUNCATION_KINDS.includes(gap.kind)),
         gaps: sortedGaps,
       };

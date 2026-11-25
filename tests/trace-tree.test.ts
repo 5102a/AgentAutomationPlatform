@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
 import { createHash, randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
 import type { JsonObject } from '@aap/core';
@@ -7,8 +11,10 @@ import { PgApprovals } from '../src/postgres/approvals.ts';
 import { PgSharedContext } from '../src/postgres/context.ts';
 import { PgLedger } from '../src/postgres/ledger.ts';
 import { migrate } from '../src/postgres/migrate.ts';
-import { PgTasks, TaskMissing, type Workflow } from '../src/postgres/tasks.ts';
+import { PgTasks, stepDeferral, TaskMissing, type Workflow } from '../src/postgres/tasks.ts';
 import { PgTraceTree, type TraceTreeExternalReceipt } from '../src/postgres/trace-tree.ts';
+import { exportTraceTreeToDevArchive } from '../src/rsi/archive.ts';
+import { digestDevArchive } from '../src/rsi/digester.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -885,6 +891,103 @@ test('readTraceTree 不采信跨项目或未归属的 rootTaskId 声明', { skip
     assert.deepEqual(snapshot.gaps.map(gap => gap.kind), ['unattributed_context']);
     assert.equal(snapshot.truncated, false);
   } finally {
+    await f.teardown();
+  }
+});
+
+test('执行耗时/重试/延期/LLM 成本投影 + 脱敏冻结输入 + 回流 RSI Digester 闭环', { skip }, async () => {
+  const f = await fixture();
+  const archiveRoot = await mkdtemp(join(tmpdir(), 'aap-trace-rsi-'));
+  try {
+    const twoStepWorkflow: Workflow = {
+      key: 'trace.two-step.v1',
+      steps: [
+        { key: 'prepare', capability: 'trace.prepare', needs: [] },
+        { key: 'execute', capability: 'trace.execute', needs: ['prepare'] },
+      ],
+      deliveryStep: 'execute',
+    };
+    const rootId = (await f.tasks.submit(
+      randomUUID(),
+      {
+        title: 'Trace 三目标综合验证',
+        input: {
+          prompt: 'summarize /Users/alice/secret-repo/data.jsonl',
+          apiKey: 'sk-live-secret-token-123456',
+          dbUrl: 'postgres://user:pass@127.0.0.1:5432/prod',
+          _private: { note: 'never leak' },
+          draft: { privateDraft: true, text: 'hidden' },
+          safeField: 'keep-me',
+        },
+        goal: { objective: '验证执行遥测、回放脱敏与 RSI 归档', acceptance: ['全部字段准确'] },
+      },
+      twoStepWorkflow,
+    )).id;
+
+    // 1. prepare 先延期一次，再被 reclaim 并成功完成（附带 LLM usage 与 effectiveCost）
+    const c1 = await f.tasks.claim(60_000, 'worker-1');
+    assert.ok(c1 && c1.key === 'prepare');
+    await f.tasks.finish(c1, { error: stepDeferral('waiting_upstream', []) });
+
+    const c2 = await f.tasks.claim(60_000, 'worker-1');
+    assert.ok(c2 && c2.key === 'prepare' && c2.attempt === 2);
+    await f.tasks.finish(c2, {
+      output: {
+        ok: true,
+        effectiveCost: 0.0125,
+        usage: { totalTokens: 1500 },
+      },
+    });
+
+    // 2. execute 失败（带超时关键词，便于 Digester 聚类）
+    const c3 = await f.tasks.claim(60_000, 'worker-1');
+    assert.ok(c3 && c3.key === 'execute');
+    await f.tasks.finish(c3, { error: 'command timed out while running /Users/alice/work/run.sh' });
+
+    // 3. 验证 PgTraceTree 投影（默认不含 frozenInput）
+    const plain = await f.tree.readTraceTree(rootId);
+    assert.equal(plain.nodes.length, 1);
+    const nodePlain = plain.nodes[0]!;
+    assert.equal('frozenInput' in nodePlain, false);
+    assert.equal(nodePlain.execution.retryCount, 1);
+    assert.equal(nodePlain.execution.deferCount, 1);
+    assert.equal(nodePlain.execution.failedStepCount, 1);
+    assert.equal(nodePlain.execution.actualLlmCost, 0.0125);
+    assert.equal(nodePlain.execution.totalTokens, 1500);
+    assert.equal(nodePlain.execution.steps.length, 3);
+    assert.equal(nodePlain.execution.steps[0]!.status, 'deferred');
+    assert.equal(nodePlain.execution.steps[1]!.status, 'completed');
+    assert.equal(nodePlain.execution.steps[2]!.status, 'failed');
+    assert.equal(nodePlain.execution.steps[2]!.error?.includes('/Users/alice'), false);
+    assert.equal(plain.executionSummary.retryCount, 1);
+    assert.equal(plain.executionSummary.deferCount, 1);
+    assert.equal(plain.executionSummary.failedStepCount, 1);
+    assert.equal(plain.executionSummary.actualLlmCost, 0.0125);
+    assert.equal(plain.executionSummary.totalTokens, 1500);
+
+    // 4. 验证 includeInput=true 脱敏冻结输入
+    const withInput = await f.tree.readTraceTree(rootId, { includeInput: true });
+    const frozen = withInput.nodes[0]!.frozenInput;
+    assert.ok(frozen);
+    assert.equal(frozen.safeField, 'keep-me');
+    assert.equal(frozen.apiKey, '[REDACTED]');
+    assert.equal(frozen._private, '[REDACTED]');
+    assert.equal(frozen.draft, '[REDACTED]');
+    const frozenJson = JSON.stringify(frozen);
+    assert.equal(frozenJson.includes('sk-live-secret-token-123456'), false);
+    assert.equal(frozenJson.includes('postgres://user:pass'), false);
+    assert.equal(frozenJson.includes('/Users/alice'), false);
+
+    // 5. 验证回流 RSI Dev Archive → Digester 零改造直接消费
+    const archivedPath = await exportTraceTreeToDevArchive(archiveRoot, withInput);
+    assert.ok(existsSync(archivedPath));
+    assert.equal(existsSync(join(archiveRoot, '_restricted')), false);
+    const report = await digestDevArchive(archiveRoot);
+    assert.equal(report.analyzedRuns, 1);
+    assert.ok(report.failureClusters.some(c => c.category === 'timeout' && c.count >= 1));
+    assert.ok(report.wastedStepsSummary.includes('超时'));
+  } finally {
+    await rm(archiveRoot, { recursive: true, force: true });
     await f.teardown();
   }
 });

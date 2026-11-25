@@ -476,6 +476,48 @@ export interface TraceTreeCodeArtifactsView {
   p0Count: number | null;
 }
 
+export interface TraceTreeAgentStateView {
+  executor: 't3' | 'local-cli';
+  phase: string;
+  status: 'starting' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+  sessionId: string | null;
+  projectId: string | null;
+  harness: string | null;
+  model: string | null;
+  effort: string | null;
+  detail: string | null;
+  startedAt: string;
+  updatedAt: string;
+}
+
+export interface TraceTreeStepTimingView {
+  stepId: string;
+  key: string;
+  attempt: number;
+  status: 'completed' | 'failed' | 'deferred' | 'late_receipt' | 'running';
+  durationMs: number | null;
+  error: string | null;
+}
+
+export interface TraceTreeExecutionSummaryView {
+  totalDurationMs: number;
+  retryCount: number;
+  deferCount: number;
+  failedStepCount: number;
+  actualLlmCost: number;
+  totalTokens: number;
+  steps: readonly TraceTreeStepTimingView[];
+}
+
+export interface TraceTreeAggregateExecutionView {
+  totalDurationMs: number;
+  retryCount: number;
+  deferCount: number;
+  failedStepCount: number;
+  actualLlmCost: number;
+  totalTokens: number;
+}
+
 /**
  * Trace 链路里的一个缺口。与 `src/postgres/trace-tree.ts` 的 `TraceTreeGap` 同值集合。
  *
@@ -521,6 +563,10 @@ export interface TraceTreeNodeView {
   codeArtifacts: TraceTreeCodeArtifactsView;
   approvals: readonly TraceTreeApprovalView[];
   operationKeys: readonly string[];
+  agentState: TraceTreeAgentStateView | null;
+  execution: TraceTreeExecutionSummaryView;
+  /** 仅当 `includeInput: true` 时返回经脱敏处理的冻结任务输入，用于真实例子采集与回放。 */
+  frozenInput?: Record<string, unknown> | null;
 }
 
 export interface TraceTreeSnapshotView {
@@ -528,6 +574,7 @@ export interface TraceTreeSnapshotView {
   nodes: readonly TraceTreeNodeView[];
   externalReceipts: readonly TraceTreeExternalReceiptView[];
   costSummary: TraceTreeCostSummaryView;
+  executionSummary: TraceTreeAggregateExecutionView;
   /**
    * 是否存在任何 `*_truncated` 缺口。
    *
@@ -547,6 +594,7 @@ export interface TraceTreeSnapshotView {
 export interface TraceTreeOptions {
   maxDepth?: number;
   maxNodes?: number;
+  includeInput?: boolean;
 }
 
 // ---------------------------------------------------------------------------

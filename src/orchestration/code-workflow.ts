@@ -206,6 +206,18 @@ export interface CodeReviewOutcome {
   readonly summary: string;
 }
 
+export interface AgentExecutionProgress {
+  readonly executor: 't3' | 'local-cli';
+  readonly phase: string;
+  readonly status: 'starting' | 'queued' | 'running' | 'completed' | 'failed' | 'cancelled' | 'unknown';
+  readonly sessionId?: string | null;
+  readonly projectId?: string | null;
+  readonly harness?: string | null;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly detail?: string | null;
+}
+
 export interface CodeExecuteRequest {
   readonly worktreePath: string;
   readonly branch: string;
@@ -217,6 +229,7 @@ export interface CodeExecuteRequest {
   readonly effort: string;
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
+  readonly onProgress?: (progress: AgentExecutionProgress) => Promise<void> | void;
 }
 
 export type CodeWorkflowExecutor = (request: CodeExecuteRequest) => Promise<void>;
@@ -251,6 +264,7 @@ export interface CodeReviewRequest {
   readonly harness?: HarnessId;
   readonly timeoutMs: number;
   readonly signal: AbortSignal;
+  readonly onProgress?: (progress: AgentExecutionProgress) => Promise<void> | void;
 }
 
 export type CodeReviewExecutor = (request: CodeReviewRequest) => Promise<CodeReviewOutcome>;
@@ -1737,6 +1751,40 @@ async function writeDeliveryContext(
   return { id: record.id, version: record.version };
 }
 
+function createAgentStateReporter(
+  contexts: PgSharedContext | undefined,
+  taskId: string,
+  projectId: string,
+): (progress: AgentExecutionProgress) => Promise<void> {
+  const startedAt = new Date().toISOString();
+  let lastFingerprint = '';
+  return async progress => {
+    if (!contexts) return;
+    const fingerprint = `${progress.executor}|${progress.phase}|${progress.status}|${progress.sessionId ?? ''}|${progress.detail ?? ''}`;
+    if (fingerprint === lastFingerprint) return;
+    lastFingerprint = fingerprint;
+    await writeDeliveryContext(contexts, {
+      taskId,
+      projectId,
+      key: 'agent_execution_state',
+      payload: {
+        schema: 'aap-agent-state-v1',
+        executor: progress.executor,
+        phase: progress.phase,
+        status: progress.status,
+        sessionId: progress.sessionId ?? null,
+        projectId: progress.projectId ?? null,
+        harness: progress.harness ?? null,
+        model: progress.model ?? null,
+        effort: progress.effort ?? null,
+        detail: progress.detail ? truncate(progress.detail, 240) : null,
+        startedAt,
+        updatedAt: new Date().toISOString(),
+      },
+    }).catch(() => undefined);
+  };
+}
+
 function normalizeAllowedRepoRoots(defaultRoot: string, extra?: readonly string[]): readonly string[] {
   const roots = [defaultRoot];
   for (const candidate of extra ?? []) {
@@ -1872,6 +1920,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
         ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
         ...(options.harnessBinary ? { harnessBinary: options.harnessBinary } : {}),
       });
+      const onProgress = createAgentStateReporter(options.contexts, claim.taskId, parsed.projectId);
       await executor({
         worktreePath,
         branch,
@@ -1883,6 +1932,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
         effort: parsed.effort,
         timeoutMs: executeTimeoutMs,
         signal,
+        onProgress,
       });
       signal.throwIfAborted();
 
@@ -2157,6 +2207,7 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
       commandTimeoutMs: reviewTimeoutMs,
       ...(options.harnessBinary ? { harnessBinary: options.harnessBinary } : {}),
     });
+    const onProgress = createAgentStateReporter(options.contexts, claim.taskId, parsed.projectId);
     const outcome = await executor({
       repoRoot: prepared.repoRoot,
       baseSha: prepared.baseSha,
@@ -2167,6 +2218,7 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
       ...(parsed.harness ? { harness: parsed.harness } : {}),
       timeoutMs: reviewTimeoutMs,
       signal,
+      onProgress,
     });
     signal.throwIfAborted();
     const validated = assertCodeReviewOutcome(outcome, {

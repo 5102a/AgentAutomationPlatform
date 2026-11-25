@@ -80,6 +80,12 @@ const routingQuery = Type.Object({
 const traceTreeQuery = Type.Object({
   maxDepth: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,3}$' })),
   maxNodes: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,4}$' })),
+  includeInput: Type.Optional(Type.Union([
+    Type.Literal('true'),
+    Type.Literal('false'),
+    Type.Literal('1'),
+    Type.Literal('0'),
+  ])),
 }, { additionalProperties: false });
 
 type TaskContextsQuery = Static<typeof taskContextsQuery>;
@@ -550,14 +556,16 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
   // 未注入仓储时返回 503：这类能力依赖既有账本与共享上下文，凭空编造空树只会
   // 让调用方误以为链路完整。任务不存在与非 UUID 都由仓储统一抛 TaskMissing → 404。
   // -------------------------------------------------------------------------
-  app.get<{ Params: { id: string }; Querystring: { maxDepth?: string; maxNodes?: string } }>(
+  app.get<{ Params: { id: string }; Querystring: { maxDepth?: string; maxNodes?: string; includeInput?: string } }>(
     `${prefix}/tasks/:id/trace-tree`,
     { schema: { params: idParams, querystring: traceTreeQuery } },
     async (request, reply) => {
       if (!traceTree) return reply.code(503).send({ message: '当前服务未装配 Trace 钻取仓储。' });
+      const includeInput = request.query.includeInput === 'true' || request.query.includeInput === '1';
       const options: TraceTreeOptions = {
         ...(request.query.maxDepth !== undefined ? { maxDepth: Number(request.query.maxDepth) } : {}),
         ...(request.query.maxNodes !== undefined ? { maxNodes: Number(request.query.maxNodes) } : {}),
+        ...(includeInput ? { includeInput: true } : {}),
       };
       if ((options.maxDepth ?? 1) > TRACE_MAX_DEPTH_LIMIT) {
         return reply.code(400).send({ message: `maxDepth 不能超过 ${TRACE_MAX_DEPTH_LIMIT}。` });

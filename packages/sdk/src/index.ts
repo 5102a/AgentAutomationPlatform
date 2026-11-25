@@ -345,6 +345,7 @@ export function createClient(options: CreateClientOptions = {}) {
       const query = new URLSearchParams();
       if (options.maxDepth !== undefined) query.set('maxDepth', String(options.maxDepth));
       if (options.maxNodes !== undefined) query.set('maxNodes', String(options.maxNodes));
+      if (options.includeInput === true) query.set('includeInput', 'true');
       const qs = query.toString();
       return request<TraceTreeSnapshotView>(taskPath(id) + '/trace-tree' + (qs ? '?' + qs : ''), { signal });
     },

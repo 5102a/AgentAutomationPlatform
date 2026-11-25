@@ -1,5 +1,6 @@
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
+import type { TraceTreeSnapshotView } from '@aap/sdk';
 
 /**
  * Archive 物理分舱与单向信息流守卫。
@@ -317,4 +318,61 @@ export function createRsiArchive(archiveRoot: string, options: RsiArchiveOptions
         left.at.localeCompare(right.at) || left.runId.localeCompare(right.runId));
     },
   };
+}
+
+/**
+ * 将全链路 `TraceTreeSnapshotView` 映射为 `Digester` 可直接消费的脱敏 Dev Archive 条目。
+ *
+ * 只写入 `dev/` 分舱（经 `createRsiArchive(archiveRoot).writeDevTrace`），
+ * 绝不触碰 `_restricted/heldout` 或 `_restricted/ood`。
+ */
+export async function exportTraceTreeToDevArchive(
+  archiveRoot: string,
+  snapshot: TraceTreeSnapshotView,
+  options: RsiArchiveOptions = {},
+): Promise<string> {
+  const root = snapshot.nodes.find(node => node.taskId === snapshot.rootTaskId) ?? snapshot.nodes[0];
+  const workflow = root?.workflow ?? 'unknown';
+  const track = workflow.startsWith('agent.') ? 'repo-aap' : 'business';
+  const status = root?.status ?? 'unknown';
+  const version = root?.version ?? 1;
+  const runId = `trace-${snapshot.rootTaskId}-v${version}`
+    .replace(/[^A-Za-z0-9._-]/g, '-')
+    .slice(0, 180);
+
+  const steps = snapshot.nodes.flatMap(node =>
+    node.execution.steps.map(step => ({
+      taskId: node.taskId,
+      workflow: node.workflow,
+      name: `${node.workflow}:${step.key}`,
+      stepKey: step.key,
+      attempt: step.attempt,
+      status: step.status === 'completed' ? 'ok' : step.status,
+      ...(step.durationMs !== null ? { durationMs: step.durationMs } : {}),
+      ...(step.error !== null ? { error: step.error } : {}),
+    })));
+
+  const payload: Record<string, unknown> = {
+    schema: 'aap-task-trace-v2',
+    track,
+    workflow,
+    rootTaskId: snapshot.rootTaskId,
+    version,
+    status,
+    durationMs: snapshot.executionSummary.totalDurationMs,
+    wastedSteps: snapshot.executionSummary.retryCount + snapshot.executionSummary.deferCount,
+    retryCount: snapshot.executionSummary.retryCount,
+    deferCount: snapshot.executionSummary.deferCount,
+    failedStepCount: snapshot.executionSummary.failedStepCount,
+    actualLlmCost: snapshot.executionSummary.actualLlmCost,
+    totalTokens: snapshot.executionSummary.totalTokens,
+    nodeCount: snapshot.nodes.length,
+    truncated: snapshot.truncated,
+    gapCount: snapshot.gaps.length,
+    steps,
+    at: root?.updatedAt ?? new Date().toISOString(),
+  };
+
+  const archive = createRsiArchive(archiveRoot, options);
+  return archive.writeDevTrace(runId, payload);
 }
