@@ -35,8 +35,9 @@ export function renderAnnotationsInPage(payload) {
     let rect = null;
     if (item.xpath) {
       const node = document.evaluate(item.xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-      if (node instanceof Element) {
-        const r = node.getBoundingClientRect();
+      const el = node instanceof Element ? node : node?.parentElement;
+      if (el instanceof Element) {
+        const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) {
           rect = { x: r.left, y: r.top, width: r.width, height: r.height };
         }

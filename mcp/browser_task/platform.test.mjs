@@ -4,6 +4,7 @@ import {
   DEFAULT_GATEWAY_URL,
   DEFAULT_MODEL,
   buildBaseEnv,
+  estimateTaskBudget,
   resolveDefaultChrome,
   resolveDefaultClaude,
   resolveGatewayConfig,
@@ -93,4 +94,26 @@ test('resolveGatewayConfig preserves AsterGate defaults and supports custom gate
     () => resolveGatewayConfig({ gatewayUrl: 'http://user:pass@127.0.0.1:18082/v1/messages' }),
     /credentials/,
   );
+});
+
+test('estimateTaskBudget scales timeout and idle watchdog by task complexity', () => {
+  const simple = estimateTaskBudget({ goal: 'Read the page title and H1 text.' });
+  assert.equal(simple.complexity, 'simple');
+  assert.equal(simple.budgetMs, 45_000);
+  assert.equal(simple.idleTimeoutMs, 25_000);
+
+  const standard = estimateTaskBudget({ goal: 'Fill the input with Hello and click Submit.' });
+  assert.equal(standard.complexity, 'standard');
+  assert.ok(standard.budgetMs > simple.budgetMs);
+
+  const complex = estimateTaskBudget({
+    goal: '1) 依次填写表单并筛选 2) 执行 UI 验收检查布局溢出 3) 用 annotate 标注所有 Bug 并输出高清截图',
+  });
+  assert.equal(complex.complexity, 'complex');
+  assert.ok(complex.budgetMs > standard.budgetMs);
+  assert.ok(complex.budgetMs <= 300_000);
+
+  const explicit = estimateTaskBudget({ goal: 'anything', timeoutMs: 60_000 });
+  assert.equal(explicit.complexity, 'explicit');
+  assert.equal(explicit.budgetMs, 60_000);
 });

@@ -125,3 +125,86 @@ export function resolveGatewayConfig(config = {}) {
     || (config.gatewayUrl ? model : 'anthropic-compat/' + model);
   return { model, gatewayUrl, route };
 }
+
+/**
+ * 根据任务目标与运行模式动态预判超时预算，避免所有任务一刀切硬编码超时：
+ * - `budgetMs`：整条任务的总预算上限（简单只读 ~45s、常规交互 ~90s、多步/UI标注 ~150-240s，硬上限 300s）；
+ * - `idleTimeoutMs`：活进度看门狗阈值（25s-45s）；一旦卡死无进展立刻熔断，不再傻等总超时耗尽；
+ * - 若调用方显式指定 `timeoutMs`，则以该值为总预算并按比例收敛空闲阈值。
+ */
+export function estimateTaskBudget({
+  goal = '',
+  visible = false,
+  existing = false,
+  timeoutMs,
+} = {}) {
+  if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
+    const clamped = Math.max(15_000, Math.min(300_000, Math.round(timeoutMs)));
+    const idleTimeoutMs = Math.max(20_000, Math.min(60_000, Math.round(clamped * 0.45)));
+    return {
+      complexity: 'explicit',
+      budgetMs: clamped,
+      idleTimeoutMs,
+      reason: `explicit timeoutMs=${clamped}`,
+    };
+  }
+
+  const text = String(goal).trim();
+  let score = 0;
+  const reasons = [];
+
+  const interactiveRe = /\b(click|fill|type|select|submit|login|search|filter|upload|drag|scroll|navigate|open)\b|填写|输入|点击|选择|提交|搜索|筛选|切换|翻页|下拉|上传/gi;
+  const qaAnnotateRe = /\b(annotate|screenshot|visual|qa|audit|layout|highlight|bug|inspect|compare)\b|标注|截图|验收|对比|巡检|排版|溢出|截断|高亮/gi;
+  const multiStepRe = /\b(then|after|all|every|each|multiple|pages|list|table|batch|step)\b|然后|接着|依次|分别|多个|批量|所有|逐个|每一|多页|\d+\)/gi;
+
+  const interactiveHits = (text.match(interactiveRe) ?? []).length;
+  const qaHits = (text.match(qaAnnotateRe) ?? []).length;
+  const multiHits = (text.match(multiStepRe) ?? []).length;
+
+  if (interactiveHits > 0) {
+    score += Math.min(3, interactiveHits);
+    reasons.push(`interactive(${interactiveHits})`);
+  }
+  if (qaHits > 0) {
+    score += Math.min(3, qaHits + 1);
+    reasons.push(`qa/annotate(${qaHits})`);
+  }
+  if (multiHits > 0) {
+    score += Math.min(3, multiHits);
+    reasons.push(`multi-step(${multiHits})`);
+  }
+  if (text.length > 260) {
+    score += 1;
+    reasons.push('long-goal');
+  }
+
+  let complexity;
+  let budgetMs;
+  let idleTimeoutMs;
+  if (score <= 1) {
+    complexity = 'simple';
+    budgetMs = 45_000;
+    idleTimeoutMs = 25_000;
+  } else if (score <= 4) {
+    complexity = 'standard';
+    budgetMs = 95_000;
+    idleTimeoutMs = 35_000;
+  } else {
+    complexity = 'complex';
+    budgetMs = Math.min(240_000, 120_000 + (score - 4) * 20_000);
+    idleTimeoutMs = 45_000;
+  }
+
+  // 独立前台可见浏览器会额外停留 12s 供人观看，预算同步加上这 15s
+  if (visible && !existing) {
+    budgetMs = Math.min(300_000, budgetMs + 15_000);
+    reasons.push('visible-isolated(+15s)');
+  }
+
+  return {
+    complexity,
+    budgetMs,
+    idleTimeoutMs,
+    reason: reasons.length > 0 ? reasons.join(', ') : 'simple-read',
+  };
+}

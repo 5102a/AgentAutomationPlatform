@@ -2,6 +2,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { createPairedBrowser } from './paired-browser.mjs';
 import {
   buildBaseEnv,
+  estimateTaskBudget,
   resolveDefaultChrome,
   resolveDefaultClaude,
   resolveGatewayConfig,
@@ -159,12 +160,31 @@ server.registerTool('browser_task', {
     keepOpen: z.boolean().optional().describe('Keep the tabs opened for this task after it ends. Defaults to false.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory where lossless PNG screenshots and annotated bug captures are saved.'),
     returnImages: z.boolean().optional().describe('Include saved PNG screenshots as MCP image content blocks. Defaults to true.'),
+    timeoutMs: z.number().int().min(15_000).max(300_000).optional().describe('Optional explicit timeout budget in milliseconds (15000..300000). Omit to estimate dynamically from task complexity.'),
   },
-}, async ({ goal, startUrl, visible, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true }, extra) => {
+}, async ({ goal, startUrl, visible, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra) => {
   const started = performance.now();
+  const selected = selectSession(startUrl, session, provider, config.browserProviders ?? []);
+  const showWindow = visible ?? (Boolean(selected) || keepOpen);
+  const budget = estimateTaskBudget({ goal, visible: showWindow, existing: Boolean(selected), timeoutMs });
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, extra.signal, tasks.signal, AbortSignal.timeout(115_000)]);
+  const idleController = new AbortController();
+  const signal = AbortSignal.any([
+    controller.signal,
+    idleController.signal,
+    extra.signal,
+    tasks.signal,
+    AbortSignal.timeout(budget.budgetMs),
+  ]);
   signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+  let lastProgressAt = performance.now();
+  const touchProgress = () => { lastProgressAt = performance.now(); };
+  const idleWatchdog = setInterval(() => {
+    if (performance.now() - lastProgressAt >= budget.idleTimeoutMs) {
+      idleController.abort(new Error(`Browser task stalled (no progress for ${Math.round(budget.idleTimeoutMs / 1000)}s; estimated budget ${Math.round(budget.budgetMs / 1000)}s)`));
+    }
+  }, 2000);
+  idleWatchdog.unref();
   const workspace = await mkdtemp(path.join(tmpdir(), 'local-browser-task-'));
   const resolvedScreenshotDir = screenshotDir?.trim()
     ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
@@ -185,8 +205,6 @@ server.registerTool('browser_task', {
   let successfulTools = 0;
   const browserSources = new Set();
   try {
-    const selected = selectSession(startUrl, session, provider, config.browserProviders ?? []);
-    const showWindow = visible ?? (Boolean(selected) || keepOpen);
     if (keepOpen && !selected && !showWindow) throw new Error('Keeping an isolated browser open requires visible: true.');
     const existing = selected ? {
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: selected.origins, startUrl, workDir: workspace,
@@ -252,6 +270,7 @@ server.registerTool('browser_task', {
     });
     let result;
     for await (const event of task) {
+      touchProgress();
       if (event.type === 'assistant') for (const part of event.message.content) {
         if (part.type === 'tool_use' && tools.includes(part.name)) {
           actions++;
@@ -265,7 +284,10 @@ server.registerTool('browser_task', {
       if (event.type === 'result') result = event;
     }
     if (signal.aborted || result?.subtype !== 'success' || !successfulTools || !proxy.models.has(model)) {
-      throw new Error(signal.aborted ? 'Browser task cancelled or timed out'
+      const abortMessage = idleController.signal.aborted
+        ? String(idleController.signal.reason?.message || idleController.signal.reason)
+        : `Browser task cancelled or timed out (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`;
+      throw new Error(signal.aborted ? abortMessage
         : !successfulTools ? 'No Stagehand tool completed successfully. Check that the selected browser profile is connected.'
         : !proxy.models.has(model) ? 'AsterGate did not confirm the configured model'
         : 'Browser agent stopped before completing the task');
@@ -289,7 +311,7 @@ server.registerTool('browser_task', {
       browserSession: existing ? { type: 'existing', provider: existing.name, transport: nativeStagehand ? 'stagehand-native' : 'playwright-extension',
         ...(pairedStagehand && { engine: 'stagehand', stagehandVersion: pairedStagehandVersion }),
       } : { type: 'isolated', visible: showWindow },
-      elapsedMs: Math.round(performance.now() - started), modelRequests: proxy.requests(), usage: result.usage,
+      elapsedMs: Math.round(performance.now() - started), budget, modelRequests: proxy.requests(), usage: result.usage,
     };
     const content = [{ type: 'text', text: JSON.stringify(output) }];
     if (returnImages && screenshots.length > 0) {
@@ -300,11 +322,15 @@ server.registerTool('browser_task', {
     }
     return { content, structuredContent: output };
   } catch (error) {
-    const message = signal.aborted ? 'Browser task cancelled or timed out' : String(error.message || error);
+    const abortMessage = idleController.signal.aborted
+      ? String(idleController.signal.reason?.message || idleController.signal.reason)
+      : `Browser task cancelled or timed out (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`;
+    const message = signal.aborted ? abortMessage : String(error.message || error);
     const tabCleanup = await paired?.finish();
-    return { isError: true, content: [{ type: 'text', text: message }], ...(tabCleanup && { structuredContent: { tabCleanup } }) };
+    return { isError: true, content: [{ type: 'text', text: message }], ...(tabCleanup && { structuredContent: { tabCleanup, budget } }) };
   } finally {
     clearInterval(heartbeat);
+    clearInterval(idleWatchdog);
     proxy?.close();
     await paired?.finish();
     await rm(workspace, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 }).catch(() => {});
