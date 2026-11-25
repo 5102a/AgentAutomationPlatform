@@ -16,14 +16,14 @@ export function extensionIdFromManifestKey(key) {
 export function posixNativeMessagingDirs(platform = process.platform, home = homedir()) {
   if (platform === 'darwin') {
     return [
-      path.join(home, 'Library/Application Support/Google/Chrome/NativeMessagingHosts'),
-      path.join(home, 'Library/Application Support/Chromium/NativeMessagingHosts'),
+      path.posix.join(home, 'Library/Application Support/Google/Chrome/NativeMessagingHosts'),
+      path.posix.join(home, 'Library/Application Support/Chromium/NativeMessagingHosts'),
     ];
   }
   if (platform === 'linux') {
     return [
-      path.join(home, '.config/google-chrome/NativeMessagingHosts'),
-      path.join(home, '.config/chromium/NativeMessagingHosts'),
+      path.posix.join(home, '.config/google-chrome/NativeMessagingHosts'),
+      path.posix.join(home, '.config/chromium/NativeMessagingHosts'),
     ];
   }
   return [];
@@ -31,19 +31,19 @@ export function posixNativeMessagingDirs(platform = process.platform, home = hom
 export function chromeLocalStatePaths(platform = process.platform, home = homedir(), env = process.env) {
   if (platform === 'darwin') {
     return [
-      path.join(home, 'Library/Application Support/Google/Chrome/Local State'),
-      path.join(home, 'Library/Application Support/Chromium/Local State'),
+      path.posix.join(home, 'Library/Application Support/Google/Chrome/Local State'),
+      path.posix.join(home, 'Library/Application Support/Chromium/Local State'),
     ];
   }
   if (platform === 'linux') {
     return [
-      path.join(home, '.config/google-chrome/Local State'),
-      path.join(home, '.config/chromium/Local State'),
+      path.posix.join(home, '.config/google-chrome/Local State'),
+      path.posix.join(home, '.config/chromium/Local State'),
     ];
   }
   if (platform === 'win32') {
-    const localAppData = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
-    return [path.join(localAppData, 'Google/Chrome/User Data/Local State')];
+    const localAppData = env.LOCALAPPDATA || path.win32.join(home, 'AppData', 'Local');
+    return [path.win32.join(localAppData, 'Google/Chrome/User Data/Local State')];
   }
   return [];
 }

@@ -27,6 +27,12 @@
 | 发版与回滚 | [release-and-rollback](.agents/skills/release-and-rollback/SKILL.md) | 打包、校验、停机、激活、回滚与版本核对 |
 | 数据库迁移 | [db-migration](.agents/skills/db-migration/SKILL.md) | 只追加迁移、版本登记、摘要冲突与数据兼容 |
 
+## 三端适配
+
+- 新功能和实验在设计时列出 Windows、Linux、macOS 的预期能力、平台依赖和验收方式。需要图形桌面、特定浏览器或系统组件时，明确写出前置条件。
+- Core、SDK、工作流和 MCP 的对外契约保持一致。路径、进程启停、文件权限和浏览器主机注册等系统差异交给宿主适配层。
+- 在受影响平台验证同一条用户流程及其失败恢复、进程和产物清理。分别记录实机、模拟和待验证状态。单端实验可以先验证假设，对外声明的支持范围以各端验收结果为准。参考[服务启停验证](docs/operations.md#平台配置与启停回执)和 [MCP 平台入口](mcp/README.md#browser_task)。
+
 ## 验证与迭代
 
 - Windows 后台命令用 `pythonw.exe scripts/windows.pyw` 或经验证的等效隐藏入口。检查整条子进程链。Node 设 `windowsHide: true`，原生命令用绝对程序路径及参数列表，保留 `PATHEXT`、`ComSpec` 和 System32。禁止弹出后台控制台及改变用户终端配置。

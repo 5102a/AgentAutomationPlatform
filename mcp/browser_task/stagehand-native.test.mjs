@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  chromeLocalStatePaths,
   extensionIdFromManifestKey,
   nativeFiles,
   posixNativeMessagingDirs,
@@ -50,6 +51,13 @@ test('POSIX native host helpers derive extension ID, manifest dirs, and safely q
     '/home/dev/.config/chromium/NativeMessagingHosts',
   ]);
   assert.deepEqual(posixNativeMessagingDirs('win32', 'C:\\Users\\dev'), []);
+  assert.deepEqual(chromeLocalStatePaths('darwin', '/Users/dev'), [
+    '/Users/dev/Library/Application Support/Google/Chrome/Local State',
+    '/Users/dev/Library/Application Support/Chromium/Local State',
+  ]);
+  assert.deepEqual(chromeLocalStatePaths('win32', 'C:\\Users\\dev', {}), [
+    'C:\\Users\\dev\\AppData\\Local\\Google\\Chrome\\User Data\\Local State',
+  ]);
   const script = renderPosixNativeLauncher('/usr/local/bin/node', "/tmp/a'b/host.mjs", '/tmp/local.json', 'ai');
   assert.ok(script.startsWith('#!/bin/sh\nexec '));
   assert.ok(script.includes("'/tmp/a'\\''b/host.mjs'"));
