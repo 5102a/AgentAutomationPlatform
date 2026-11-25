@@ -1,0 +1,130 @@
+import { readFile, readdir, realpath, stat, open, unlink, mkdir, writeFile } from 'node:fs/promises';
+import { basename, dirname, isAbsolute, join, extname, sep, delimiter } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { parseEnv, promisify } from 'node:util';
+import { homedir } from 'node:os';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { clients, clientFiles, installClients } from './clients.mjs';
+
+const root = dirname(fileURLToPath(import.meta.url));
+const validName = /^[a-z][a-z0-9_-]*$/;
+const run = promisify(execFile);
+export const supportedClients = [...clients, 'all'];
+
+const readOptional = path => readFile(path, 'utf8').catch(error => {
+  if (error.code !== 'ENOENT') throw error;
+  return null;
+});
+const isFile = async path => (await stat(path).catch(error => {
+  if (error.code !== 'ENOENT') throw error;
+}))?.isFile();
+
+export async function list() {
+  const registry = [];
+  for (const directory of await readdir(root, { withFileTypes: true })) {
+    if (!directory.isDirectory() || !validName.test(directory.name)) continue;
+    const location = join(root, directory.name);
+    const manifest = await readOptional(join(location, 'mcp.json'));
+    if (manifest === null) continue;
+    const { description, entry, platforms } = JSON.parse(manifest);
+    if (typeof description !== 'string' || !description.trim() ||
+        typeof entry !== 'string' || basename(entry) !== entry ||
+        !['.mjs', '.cjs', '.js'].includes(extname(entry)) ||
+        (platforms !== undefined && (!Array.isArray(platforms) || platforms.some(platform => typeof platform !== 'string')))) {
+      throw new Error(`MCP 登记格式无效：${directory.name}/mcp.json`);
+    }
+    const file = await realpath(join(location, entry));
+    const directoryPath = await realpath(location);
+    if (!file.startsWith(directoryPath + sep) || !await isFile(file)) {
+      throw new Error(`MCP 入口不在登记目录内：${directory.name}`);
+    }
+    registry.push({ name: directory.name, description, entry: file, location,
+      supported: !platforms || platforms.includes(process.platform) });
+  }
+  return registry.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+async function pythonw(env) {
+  const dotenv = parseEnv((await readOptional(join(root, '..', '.env'))) ?? '');
+  const configured = env.AAP_RSI_PYTHONW?.trim() || dotenv.AAP_RSI_PYTHONW?.trim();
+  const dirs = (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean);
+  for (const candidate of configured ? [configured] : dirs.map(dir => join(dir, 'pythonw.exe'))) {
+    if (isAbsolute(candidate) && basename(candidate).toLowerCase() === 'pythonw.exe' && await isFile(candidate)) {
+      return candidate;
+    }
+  }
+  throw new Error('未找到 pythonw.exe，请设置 AAP_RSI_PYTHONW 为绝对路径。');
+}
+
+async function stdio(args, env) {
+  if (process.platform !== 'win32') return { command: process.execPath, args };
+  return { command: await pythonw(env), args: [join(root, 'stdio.pyw'), process.execPath, ...args] };
+}
+
+function ensureSupported(server) {
+  if (!server.supported) throw new Error(`当前平台不支持 MCP ${server.name}。`);
+}
+
+export async function config(server, env) {
+  ensureSupported(server);
+  return { mcpServers: { [server.name]: await stdio([server.entry], env) } };
+}
+
+async function npmCli(env) {
+  const dirs = [dirname(process.execPath), ...(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)];
+  const configured = env.AAP_MCP_NPM_CLI?.trim();
+  for (const path of configured ? [configured] : dirs.map(dir => join(dir, 'node_modules/npm/bin/npm-cli.js'))) {
+    if (isAbsolute(path) && await isFile(path)) return path;
+  }
+  throw new Error('未找到 npm-cli.js，请设置 AAP_MCP_NPM_CLI 为绝对路径。');
+}
+
+async function installDependencies(server, env) {
+  const pkg = await readOptional(join(server.location, 'package.json'));
+  if (!pkg || !Object.keys(JSON.parse(pkg).dependencies ?? {}).length) return;
+  const lock = await readFile(join(server.location, 'package-lock.json'), 'utf8');
+  const fingerprint = createHash('sha256').update(process.platform).update(process.arch).update(pkg).update(lock).digest('hex');
+  const stamp = join(server.location, 'node_modules', '.aap-mcp-install');
+  if (await readOptional(stamp) === fingerprint) return;
+  const { command, args } = await stdio([await npmCli(env), 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], env);
+  try {
+    await run(command, args, { cwd: server.location, env, windowsHide: true, timeout: 240000, maxBuffer: 1024 * 1024 });
+  } catch (error) {
+    throw new Error(`MCP ${server.name} 的依赖安装失败：${error.stderr?.trim().slice(-900) || error.message}`);
+  }
+  await writeFile(stamp, fingerprint);
+}
+
+export async function install(servers, client, env) {
+  servers.forEach(ensureSupported);
+  const home = homedir();
+  const state = join(home, '.local', 'share', 'aap', 'mcp');
+  await mkdir(state, { recursive: true });
+  const lockPath = join(state, 'install.lock');
+  const lock = await open(lockPath, 'wx').catch(error => {
+    if (error.code === 'EEXIST') throw new Error(`已有 MCP 安装进程，请稍后重试。锁文件：${lockPath}`);
+    throw error;
+  });
+  try {
+    await lock.writeFile(String(process.pid));
+    const targets = client ? await clientFiles(home, client) : [];
+    const entries = client ? await Promise.all(servers.map(async server => ({
+      ...server, spec: (await config(server, env)).mcpServers[server.name],
+      ...(server.name === 'browser_task' && {
+        legacyEntry: join(home, '.local', 'share', 'browser-task-mcp', 'server.mjs'),
+      }),
+    }))) : [];
+    for (const server of servers) await installDependencies(server, env);
+    const registrations = client ? await installClients(targets, entries) : [];
+    return { servers: servers.map(server => server.name), registrations };
+  } finally {
+    await lock.close();
+    await unlink(lockPath);
+  }
+}
+
+export async function serve(server) {
+  ensureSupported(server);
+  await import(pathToFileURL(server.entry).href);
+}

@@ -1,0 +1,7 @@
+{
+  "credentialSettings": "C:/Users/<user>/.claude/opendesign-go/settings.json",
+  "claudeExecutable": "C:/path/to/claude.exe",
+  "pythonw": "C:/path/to/pythonw.exe",
+  "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
+  "browserProviders": []
+}

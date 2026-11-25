@@ -1,0 +1,7 @@
+{
+  "description": "通过 AsterGate 调用本机浏览器，支持复用登录态或独立验证",
+  "entry": "server.mjs",
+  "platforms": [
+    "win32"
+  ]
+}

@@ -120,3 +120,7 @@ aap restore --from <dir> --artifacts <dir> [--json]
 ```
 
 `start --no-wait` 在启动请求获确认后返回。`stop` 默认等排水完成、受管进程退出、实例锁释放，才报告停止成功。`stop --no-wait` 在目标实例确认停止请求后返回。超时、强停或进程残留会在 JSON 回执中区分。Windows 的 `pythonw.exe scripts/windows.pyw stop` 保留提交停止请求后立即返回的行为。
+
+## 本机 MCP 目录
+
+用 `aap mcp list` 查询、`aap mcp install <名称> --client <Agent>` 注册到选定的 CLI，或用 `aap mcp serve <名称>` 直接启动 stdio 服务。命令和新增服务入口见 [AAP MCP 目录](../mcp/README.md)。

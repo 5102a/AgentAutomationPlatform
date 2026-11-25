@@ -20,6 +20,7 @@ import {
   runWorkflowCommand,
 } from './commands/system.ts';
 import { runTaskCommand } from './commands/tasks.ts';
+import { runMcpCommand } from './commands/mcp.ts';
 import {
   runApprovalCommand,
   runContextCommand,
@@ -70,6 +71,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   worker                多 Worker 池：list | drain <workerId> | reap
   rsi                   自迭代治理：status | improvements | roadmap | tracks |
                         audit-proposal | proposals | record-proposal | approve-proposal
+  mcp                   本机 MCP 目录：list | config | install | serve
   service               本机服务启停（Windows、Linux、macOS）
                         start [--no-wait] [--wait-ms N] 默认等待本实例就绪
                         stop  [--no-wait] [--wait-ms N] 默认等待本机监督器停机完成
@@ -94,6 +96,14 @@ Agent 快速闭环（推荐始终加 --json）：
 `;
 
 export const DOMAIN_HELP: Readonly<Record<string, string>> = {
+  mcp: `AAP 本机 MCP 目录
+
+  aap mcp list
+  aap mcp config <名称>
+  aap mcp install <名称...> [--client <Agent|all>]
+  aap mcp install --all [--client <Agent|all>]
+  aap mcp serve <名称>
+`,
   task: `aap task — 任务全生命周期管理
 
 用法：
@@ -220,10 +230,10 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 const CLI_DOMAINS = [
   'status', 'health', 'version', 'observability', 'workbench', 'workflow',
   'task', 'inbox', 'approval', 'context', 'worker',
-  'rsi', 'service', 'release', 'backup', 'restore',
+  'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -349,6 +359,8 @@ export async function runCli(
     };
 
     switch (domain) {
+      case 'mcp':
+        return await runMcpCommand(ctx, action, rest, parsed);
       case 'health':
         await runHealth(ctx);
         return EXIT_OK;

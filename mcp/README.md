@@ -1,0 +1,38 @@
+# AAP MCP 目录
+
+每个服务放在一个独立子目录。目录名为安装名称，`mcp.json` 登记说明、入口和可选的支持平台。当前入口为 Node.js stdio 服务。各 MCP 独立锁定依赖，安装时使用自己的 `package-lock.json`。
+
+```text
+aap mcp list
+aap mcp install browser_task
+aap mcp install browser_task --client codex
+aap mcp install browser_task --client all
+aap mcp config browser_task
+aap mcp serve browser_task
+```
+
+- `list` 列出登记服务，可加 `--json`。
+- `install` 可传多个名称，或用 `--all`。省略 `--client` 时只准备服务依赖。指定客户端时也写入其用户 MCP 配置。支持 `codex`、`claude`、`pi`、`omp`、`kimi`、`antigravity`、`dsh`。传 `all` 会处理已找到的客户端配置。修改前备份文件，已有独立同名配置会报错。
+- `config` 输出可直接粘贴的 stdio 连接配置。Windows 配置使用 `pythonw.exe` 转发 stdio。先运行 `install` 准备依赖。
+- `serve` 让已准备好的服务使用当前进程的 stdin 和 stdout，供 Agent 作为 MCP 命令直接启动。
+- 从源码仓库可用 `pnpm aap ...`。不可变发行中的 CLI 从同一 AAP 宿主仓库读取此目录，也可通过绝对路径 `AAP_MCP_ROOT` 指定可信目录。
+
+## browser_task
+
+默认用已配对的 `ai` 浏览器 Profile。传 `session: "isolated"` 可用独立的 Stagehand 浏览器，`visible: true` 显示前台。任务默认关闭自己创建的标签页，`keepOpen: true` 可以保留。模型通过本机 AsterGate 调用 DeepSeek V4.1 Flash。
+
+Windows 的运行配置默认放在用户目录下的 `.local/share/aap/mcp/browser_task/local.json`，也可用 `AAP_BROWSER_TASK_CONFIG` 指定。参考 [配置示例](browser_task/local.example.json)。浏览器配对令牌和网关凭据源都在用户目录，由配置引用。令牌路径可为相对于本地配置的路径。已运行的 CLI 会话需重连 MCP 才会使用新地址。
+
+Stagehand MCP facade 源自 Browserbase 的固定提交 `9a5b63d18b1d2fab7e118332324f85567fc5e8b7`，本目录保留了原许可证和 Windows 启动、光标、窗口保留的本机适配。[许可证](browser_task/stagehand/LICENSE)
+
+校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs`。
+
+### 已有 Chrome Profile 的一次配对
+
+用 Playwright 扩展管理页提供的 Profile 专属令牌，保存在 AAP 用户目录的 `secrets/` 下。令牌只由本机 Provider 读取。配置 `browserProviders` 中的 `name`、`profileDirectoryName`、`tokenFile` 和 `origins`。可用 `default: true` 让未匹配站点也优先使用这个已配对的 Profile。令牌失效时需要重新配对。
+
+准备服务依赖后，在仓库根目录运行 `node mcp/browser_task/pair.mjs ai`。在 `ai` Profile 出现 Playwright 扩展的授权页时，对 `AAP Stagehand 配对 (ai)` 点一次「允许」。配对命令会再用已登记的令牌自动连一次，验证成功后在令牌旁写入 `.stagehand.json` 绑定记录。原令牌保留在用户目录，绑定记录保存 Profile 和令牌指纹。
+
+此后该 Provider 用 Stagehand 3.7.4 处理任务，Playwright 扩展负责连接该 Profile、保留登录态和分配任务标签页。自动连接沿用已验证的令牌，后续服务启动时从磁盘读取绑定。更换 Profile 或令牌后重新运行配对命令。未配对 Stagehand 的 Provider 使用现有 Playwright 路径。独立浏览器继续用 Stagehand 4.4。任务结果中的 `browserSession.engine` 与 `stagehandVersion` 标明是否命中 Stagehand 配对。
+
+[Playwright 配对说明](https://github.com/microsoft/playwright/blob/main/packages/extension/README.md) · [Stagehand 浏览器接入](https://docs.stagehand.dev/v4/configuration/browser#connecting-over-cdp)
