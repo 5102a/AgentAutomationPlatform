@@ -20,6 +20,8 @@ export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
   const text = message => ({ content: [{ type: 'text', text: message }] });
   const savedScreenshots = [];
+  const toolTimings = [];
+  const connectTimings = { nativeConnectMs: 0, gotoMs: 0, totalMs: 0 };
   let connection;
   let latest;
   let tail = Promise.resolve();
@@ -27,17 +29,25 @@ export function createStagehandPairedBrowser(config, signal) {
   let cleanup;
 
   async function savePng(page, prefix, annotations = []) {
+    const tCap = performance.now();
     const image = await page.screenshot({ type: 'png' });
+    const captureMs = Math.round(performance.now() - tCap);
     const outDir = config.screenshotDir;
     let filePath = null;
+    let writeMs = 0;
     if (outDir) {
+      const tWrite = performance.now();
       await mkdir(outDir, { recursive: true });
       const stamp = new Date().toISOString().replace(/[:.]/g, '-');
       filePath = path.join(outDir, `${prefix}-${stamp}-${randomUUID().slice(0, 6)}.png`);
       await writeFile(filePath, image);
-      savedScreenshots.push({ path: filePath, url: page.url(), annotations, bytes: image.length });
+      writeMs = Math.round(performance.now() - tWrite);
+      savedScreenshots.push({
+        path: filePath, url: page.url(), annotations, bytes: image.length,
+        timings: { captureMs, writeMs },
+      });
     }
-    return { image, filePath };
+    return { image, filePath, captureMs, writeMs };
   }
   function handle(operation) {
     return input => {
@@ -46,13 +56,18 @@ export function createStagehandPairedBrowser(config, signal) {
           if (closing) throw new Error('Browser session closed.');
           signal.throwIfAborted();
           const { page } = await (connection ??= (async () => {
+            const tConn = performance.now();
             const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) };
             const session = config.transport === 'stagehand-native'
               ? await connectStagehandNative(config, options)
               : await connectStagehandProfile(config, (await profileBinding(config)).token, options);
+            connectTimings.nativeConnectMs = Math.round(performance.now() - tConn);
             try {
               assertAllowedPage(config.startUrl, config.origins);
+              const tGoto = performance.now();
               await session.page.goto(config.startUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+              connectTimings.gotoMs = Math.round(performance.now() - tGoto);
+              connectTimings.totalMs = Math.round(performance.now() - tConn);
               return session;
             } catch (error) {
               await session.finish();
@@ -76,7 +91,9 @@ export function createStagehandPairedBrowser(config, signal) {
     description: 'Read the authorized page. Use bracketed Stagehand element IDs from the latest snapshot.',
     inputSchema: {},
   }, handle(async page => {
+    const t0 = performance.now();
     const snapshot = await page.snapshot({ includeIframes: false });
+    toolTimings.push({ tool: 'snapshot', totalMs: Math.round(performance.now() - t0) });
     latest = { url: page.url(), ids: snapshot.xpathMap };
     return text(snapshot.formattedTree);
   }));
@@ -86,9 +103,16 @@ export function createStagehandPairedBrowser(config, signal) {
       save: z.boolean().optional().describe('Save a lossless PNG to disk and attach it to the task output.'),
     },
   }, handle(async (page, { save = false } = {}) => {
+    const t0 = performance.now();
     if (save && config.screenshotDir) {
-      const { filePath } = await savePng(page, 'capture');
+      const { filePath, captureMs, writeMs } = await savePng(page, 'capture');
+      const tPreview = performance.now();
       const preview = await page.screenshot({ type: 'jpeg', quality: 45 });
+      const previewMs = Math.round(performance.now() - tPreview);
+      toolTimings.push({
+        tool: 'screenshot', save: true, totalMs: Math.round(performance.now() - t0),
+        captureMs, writeMs, previewMs,
+      });
       return {
         content: [
           { type: 'text', text: JSON.stringify({ saved: filePath, url: page.url() }) },
@@ -97,6 +121,7 @@ export function createStagehandPairedBrowser(config, signal) {
       };
     }
     const image = await page.screenshot({ type: 'jpeg', quality: 45 });
+    toolTimings.push({ tool: 'screenshot', save: false, totalMs: Math.round(performance.now() - t0) });
     return { content: [{ type: 'image', mimeType: 'image/jpeg', data: image.toString('base64') }] };
   }));
 
@@ -137,22 +162,44 @@ export function createStagehandPairedBrowser(config, signal) {
       throw new Error('Each annotation item must include either id or box.');
     });
 
+    const t0 = performance.now();
+    const tOverlay = performance.now();
     const placed = await page.evaluate(renderAnnotationsInPage, {
       containerId: ANNOTATE_CONTAINER_ID,
       items: resolved,
       styles: SEVERITY_STYLES,
     });
+    const overlayMs = Math.round(performance.now() - tOverlay);
     if (!placed.length) throw new Error('No annotation targets were visible in the viewport.');
 
+    let captureMs = 0;
+    let writeMs = 0;
+    let cleanupMs = 0;
     try {
       if (!capture) {
+        toolTimings.push({ tool: 'annotate', count: placed.length, totalMs: Math.round(performance.now() - t0), overlayMs });
         return text(JSON.stringify({ annotated: placed }));
       }
-      const { filePath } = await savePng(page, 'annotated', placed);
-      return text(JSON.stringify({ annotated: placed, screenshotPath: filePath, url: page.url() }));
+      const saved = await savePng(page, 'annotated', placed);
+      captureMs = saved.captureMs;
+      writeMs = saved.writeMs;
+      return text(JSON.stringify({ annotated: placed, screenshotPath: saved.filePath, url: page.url() }));
     } finally {
       if (!keepOverlay) {
+        const tClean = performance.now();
         await page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+        cleanupMs = Math.round(performance.now() - tClean);
+      }
+      if (capture) {
+        toolTimings.push({
+          tool: 'annotate',
+          count: placed.length,
+          totalMs: Math.round(performance.now() - t0),
+          overlayMs,
+          captureMs,
+          writeMs,
+          cleanupMs,
+        });
       }
     }
   }));
@@ -220,5 +267,14 @@ export function createStagehandPairedBrowser(config, signal) {
       return session ? session.finish(config.keepOpen) : { status: 'not-opened' };
     })();
   }
-  return { server, finish, screenshots: () => [...savedScreenshots] };
+  return {
+    server,
+    finish,
+    screenshots: () => [...savedScreenshots],
+    timings: () => ({
+      connect: { ...connectTimings },
+      tools: [...toolTimings],
+      toolsTotalMs: toolTimings.reduce((sum, item) => sum + item.totalMs, 0),
+    }),
+  };
 }

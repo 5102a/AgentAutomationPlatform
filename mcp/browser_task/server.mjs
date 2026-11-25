@@ -67,6 +67,7 @@ async function openGateway(signal) {
   const upstreams = new Set();
   const models = new Set();
   let requests = 0;
+  const requestDurationsMs = [];
   const proxy = createServer(async (incoming, response) => {
     if (incoming.headers.authorization !== 'Bearer ' + proxyToken || incoming.method !== 'POST'
         || incoming.url?.split('?')[0] !== '/v1/messages') {
@@ -74,6 +75,7 @@ async function openGateway(signal) {
       return;
     }
     try {
+      const reqStart = performance.now();
       const payload = JSON.parse(await new Response(incoming).text());
       payload.model = route;
       payload.thinking = { type: 'disabled' };
@@ -92,6 +94,7 @@ async function openGateway(signal) {
         },
       }, reply => {
         requests++;
+        reply.on('end', () => requestDurationsMs.push(Math.round(performance.now() - reqStart)));
         response.writeHead(reply.statusCode ?? 502, {
           'content-type': reply.headers['content-type'] || 'application/json',
         });
@@ -136,6 +139,10 @@ async function openGateway(signal) {
     token: proxyToken,
     models,
     requests: () => requests,
+    timings: () => ({
+      requestDurationsMs: [...requestDurationsMs],
+      totalMs: requestDurationsMs.reduce((sum, ms) => sum + ms, 0),
+    }),
     close() {
       for (const upstream of upstreams) upstream.destroy();
       proxy.closeAllConnections();
@@ -303,7 +310,11 @@ server.registerTool('browser_task', {
       answer = data.answer ?? answer;
     } catch {}
     const screenshots = paired?.screenshots?.() ?? [];
+    const browserTimings = paired?.timings?.();
+    const modelTimings = proxy.timings();
+    const tCleanup = performance.now();
     const tabCleanup = await paired?.finish();
+    const tabCleanupMs = Math.round(performance.now() - tCleanup);
     const output = {
       ...(tabCleanup && { tabCleanup }),
       ...(screenshots.length > 0 && { screenshots }),
@@ -311,7 +322,14 @@ server.registerTool('browser_task', {
       browserSession: existing ? { type: 'existing', provider: existing.name, transport: nativeStagehand ? 'stagehand-native' : 'playwright-extension',
         ...(pairedStagehand && { engine: 'stagehand', stagehandVersion: pairedStagehandVersion }),
       } : { type: 'isolated', visible: showWindow },
-      elapsedMs: Math.round(performance.now() - started), budget, modelRequests: proxy.requests(), usage: result.usage,
+      elapsedMs: Math.round(performance.now() - started),
+      budget,
+      timings: {
+        model: modelTimings,
+        ...(browserTimings && { browser: browserTimings }),
+        tabCleanupMs,
+      },
+      modelRequests: proxy.requests(), usage: result.usage,
     };
     const content = [{ type: 'text', text: JSON.stringify(output) }];
     if (returnImages && screenshots.length > 0) {
