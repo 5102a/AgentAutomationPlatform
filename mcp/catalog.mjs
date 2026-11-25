@@ -74,8 +74,23 @@ export async function config(server, env) {
 async function npmCli(env) {
   const dirs = [dirname(process.execPath), ...(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean)];
   const configured = env.AAP_MCP_NPM_CLI?.trim();
-  for (const path of configured ? [configured] : dirs.map(dir => join(dir, 'node_modules/npm/bin/npm-cli.js'))) {
-    if (isAbsolute(path) && await isFile(path)) return path;
+  if (configured) {
+    if (isAbsolute(configured) && await isFile(configured)) return configured;
+    throw new Error('AAP_MCP_NPM_CLI 指向的文件不存在，请设置绝对路径。');
+  }
+  const candidates = dirs.flatMap(dir => [
+    join(dir, 'node_modules/npm/bin/npm-cli.js'),
+    join(dir, '..', 'lib', 'node_modules/npm/bin/npm-cli.js'),
+    join(dir, '..', 'libexec', 'lib', 'node_modules/npm/bin/npm-cli.js'),
+  ]);
+  for (const candidate of candidates) {
+    if (isAbsolute(candidate) && await isFile(candidate)) return candidate;
+  }
+  if (process.platform !== 'win32') {
+    for (const dir of dirs) {
+      const resolved = await realpath(join(dir, 'npm')).catch(() => null);
+      if (resolved && resolved.endsWith('.js') && await isFile(resolved)) return resolved;
+    }
   }
   throw new Error('未找到 npm-cli.js，请设置 AAP_MCP_NPM_CLI 为绝对路径。');
 }

@@ -19,13 +19,17 @@ aap mcp serve browser_task
 
 ## browser_task
 
-默认用已配对的 `ai` 浏览器 Profile。传 `session: "isolated"` 可用独立的 Stagehand 浏览器，`visible: true` 显示前台。任务默认关闭自己创建的标签页，`keepOpen: true` 可以保留。模型通过本机 AsterGate 调用 DeepSeek V4.1 Flash。
+支持 Windows、macOS 与 Linux。默认用已配对的 `ai` 浏览器 Profile。传 `session: "isolated"` 可用独立的 Stagehand 浏览器，`visible: true` 显示前台。任务默认关闭自己创建的标签页，`keepOpen: true` 可以保留。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
 
-Windows 的运行配置默认放在用户目录下的 `.local/share/aap/mcp/browser_task/local.json`，也可用 `AAP_BROWSER_TASK_CONFIG` 指定。参考 [配置示例](browser_task/local.example.json)。浏览器配对令牌和网关凭据源都在用户目录，由配置引用。令牌路径可为相对于本地配置的路径。已运行的 CLI 会话需重连 MCP 才会使用新地址。
+运行配置默认放在用户目录下的 `~/.local/share/aap/mcp/browser_task/local.json`，也可用 `AAP_BROWSER_TASK_CONFIG` 指定。参考 [配置示例](browser_task/local.example.json)：
+- **Windows**：需要配置 `pythonw`（用于经 `stdio.pyw` 隐藏控制台启动子进程）。
+- **macOS / Linux**：无需 `pythonw`；若省略 `chromeExecutable` 与 `claudeExecutable`，服务会自动探测本机 Chrome/Chromium 与 `claude` 路径。
 
-Stagehand MCP facade 源自 Browserbase 的固定提交 `9a5b63d18b1d2fab7e118332324f85567fc5e8b7`，本目录保留了原许可证和 Windows 启动、光标、窗口保留的本机适配。[许可证](browser_task/stagehand/LICENSE)
+浏览器配对令牌和网关凭据源都在用户目录，由配置引用。令牌路径可为相对于本地配置的路径。已运行的 CLI 会话需重连 MCP 才会使用新地址。
 
-校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs`。
+Stagehand MCP facade 源自 Browserbase 的固定提交 `9a5b63d18b1d2fab7e118332324f85567fc5e8b7`，本目录保留了原许可证和本机启动、光标、窗口保留的适配。[许可证](browser_task/stagehand/LICENSE)
+
+校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs mcp/browser_task/platform.test.mjs`。
 
 ### 已有 Chrome Profile 的一次配对
 

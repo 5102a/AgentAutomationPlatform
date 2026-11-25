@@ -8,6 +8,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { assertAllowedPage } from './session-routing.mjs';
+import { resolveSubprocessCommand } from './platform.mjs';
 import { RefActionSchema } from './stagehand/facade/contract.js';
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 
@@ -29,13 +30,19 @@ export async function createPairedBrowser(config) {
   const text = message => ({ content: [{ type: 'text', text: message }] });
 
   async function invoke(name, parameters = {}, timeout = 45000) {
-    connection ??= client.connect(new StdioClientTransport({
-      command: config.pythonw,
-      cwd: config.workDir,
-      args: [bridge, process.execPath, path.join(root, 'playwright-win.cjs'),
+    const launch = resolveSubprocessCommand(
+      process.execPath,
+      [
+        path.join(root, 'playwright-win.cjs'),
         '--browser', 'chrome', '--executable-path', config.chromeExecutable, '--extension', '--profile-dir-name', config.profileDirectoryName,
         ...(config.background ? ['--background'] : []),
       ],
+      { pythonw: config.pythonw, bridge },
+    );
+    connection ??= client.connect(new StdioClientTransport({
+      command: launch.command,
+      cwd: config.workDir,
+      args: launch.args,
       env: { ...process.env, PLAYWRIGHT_MCP_EXTENSION_TOKEN: token, DEBUG: '', PWDEBUG: '0' },
     }));
     await connection;

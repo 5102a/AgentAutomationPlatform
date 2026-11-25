@@ -4,7 +4,8 @@ import path from 'node:path';
 
 const spawn = childProcess.spawn;
 childProcess.spawn = (command, args, options) => {
-  if (command === 'taskkill') {
+  if (process.platform === 'win32' && command === 'taskkill'
+      && process.env.BROWSER_TASK_PYTHONW && process.env.BROWSER_TASK_BRIDGE) {
     return spawn(process.env.BROWSER_TASK_PYTHONW, [
       process.env.BROWSER_TASK_BRIDGE,
       path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe'),

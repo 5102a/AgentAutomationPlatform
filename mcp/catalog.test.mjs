@@ -3,14 +3,20 @@ import { strict as assert } from 'node:assert';
 import { mkdtemp, readFile, writeFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { list } from './catalog.mjs';
+import { config, list } from './catalog.mjs';
 import { installClients, renderClient } from './clients.mjs';
 
-test('the host catalog discovers the browser MCP', async () => {
+test('the host catalog discovers the browser MCP across win32/darwin/linux', async () => {
   const entries = await list();
   const browser = entries.find(entry => entry.name === 'browser_task');
   assert.ok(browser);
+  assert.equal(browser.supported, true);
   assert.match(browser.entry, /browser_task[\\/]server\.mjs$/);
+  if (process.platform !== 'win32') {
+    const rendered = await config(browser, process.env);
+    assert.equal(rendered.mcpServers.browser_task.command, process.execPath);
+    assert.deepEqual(rendered.mcpServers.browser_task.args, [browser.entry]);
+  }
 });
 
 test('registration preserves unrelated entries and refuses an unknown same-name owner', async () => {
