@@ -5,6 +5,7 @@ import path from "node:path";
 import { sanitizeErrorMessage } from "../harness/redact.js";
 import { browserSessionLostError, DEFAULT_ARTIFACT_DIRECTORY, FACADE_BROWSER_CLOSED_ERROR, NAVIGATED_SNAPSHOT_ERROR, NO_HYDRATED_SNAPSHOT_ERROR, RefActionSchema, RUN_OPTIONS, RUN_RESULT_LIMITS, RUN_RESULT_MALFORMED_ERROR, RUN_VALUE_SIZE_ERROR, SCREENSHOT_ARTIFACT_CONTENT_ERROR, SCREENSHOT_ARTIFACT_COUNT_ERROR, SCREENSHOT_ARTIFACT_FILE_SYMLINK_ERROR, SCREENSHOT_ARTIFACT_NOT_DIRECTORY_ERROR, SCREENSHOT_ARTIFACT_NOT_FILE_ERROR, SCREENSHOT_ARTIFACT_PATH_ERROR, SCREENSHOT_ARTIFACT_SIZE_ERROR, SCREENSHOT_ARTIFACT_SYMLINK_ERROR, SCREENSHOT_ARTIFACT_TOTAL_SIZE_ERROR, SCREENSHOT_ARTIFACT_TYPE_ERROR, screenshotArtifactWriteError, staleSnapshotIdError, UNMANAGED_ACTIVE_PAGE_ERROR_MARKER } from "./contract.js";
 import { actionRunner, runCallback } from "./batch-sources.js";
+import { browserTargetIdentity, targetXPath } from "./target-identity.js";
 export class StagehandFacadeCleanupError extends Error {
     name = "StagehandFacadeCleanupError";
     constructor(){
@@ -172,18 +173,26 @@ export class StagehandFacadeTools {
     async snapshotNow(options) {
         const page = await this.activePage();
         this.snapshotsByPage.delete(page.pageId);
-        const { snapshot, url } = await withDeadline((async ()=>{
+        const { snapshot, url, identities } = await withDeadline((async ()=>{
+            const url = await page.url();
+            const marker = this.options.compactSnapshot ? randomBytes(12).toString("hex") : undefined;
+            if (marker) await page.evaluate(browserTargetIdentity, { op: "watch", marker });
             const snapshot = await page.snapshot({
                 includeIframes: options.includeIframes ?? true,
                 timeout: 0
             });
-            return {
-                snapshot,
-                url: await page.url()
-            };
+            let identities;
+            if (marker) {
+                const paths = [...new Set(Object.values(snapshot.xpathMap).map(targetXPath))];
+                identities = await page.evaluate(browserTargetIdentity, { paths, marker });
+                if (url !== await page.url()) {
+                    throw new StagehandFacadeInputError('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
+                }
+            }
+            return { snapshot, url, identities };
         })(), PAGE_CAPTURE_DEADLINE_MS, "page.snapshot");
         this.snapshotsByPage.set(page.pageId, {
-            url,
+            url, identities,
             xpathById: {
                 ...snapshot.xpathMap
             }
@@ -212,24 +221,28 @@ export class StagehandFacadeTools {
         const parsed = RefActionSchema.array().min(1).parse(actions);
         const page = await this.activePage();
         const snapshot = this.snapshotsByPage.get(page.pageId);
-        if (!snapshot) throw new StagehandFacadeInputError(NO_HYDRATED_SNAPSHOT_ERROR);
+        if (!snapshot) throw new StagehandFacadeInputError("TARGET_IDENTITY_CHANGED (0 actions dispatched): " + NO_HYDRATED_SNAPSHOT_ERROR);
         if (await page.url() !== snapshot.url) {
             this.snapshotsByPage.delete(page.pageId);
-            throw new StagehandFacadeInputError(NAVIGATED_SNAPSHOT_ERROR);
+            throw new StagehandFacadeInputError("TARGET_IDENTITY_CHANGED (0 actions dispatched): " + NAVIGATED_SNAPSHOT_ERROR);
         }
         if (this.options.compactSnapshot) this.snapshotsByPage.delete(page.pageId);
         const result = await this.stagehand.experimentalBatch(actionRunner, {
             actions: parsed,
             xpathById: snapshot.xpathById,
+            identities: snapshot.identities,
+            marker: randomBytes(12).toString("hex"),
             showActions: this.options.showActions === true,
             stopOnNavigation: Boolean(this.options.compactSnapshot)
         }, {
             page,
             timeout: RUN_BATCH_TIMEOUT_MS
         });
+        if (result?.blockedId !== undefined) {
+            throw new StagehandFacadeInputError(`TARGET_UNAVAILABLE (${result.completed} actions dispatched): Target "${result.blockedId}" is disabled, covered or unavailable. Take a fresh snapshot.`);
+        }
         if (result?.staleId !== undefined) {
-            if (this.options.compactSnapshot) this.snapshotsByPage.set(page.pageId, snapshot);
-            throw new StagehandFacadeInputError(staleSnapshotIdError(result.staleId));
+            throw new StagehandFacadeInputError(`TARGET_IDENTITY_CHANGED (${result.completed ?? 0} actions dispatched): ${staleSnapshotIdError(result.staleId)}`);
         }
         return {
             completed: result?.completed ?? parsed.length,

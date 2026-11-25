@@ -79,6 +79,8 @@ export const BUILTIN_WORKFLOW_CAPABILITIES = {
 
 export type BuiltinWorkflowKey = keyof typeof BUILTIN_WORKFLOW_CAPABILITIES;
 
+export const RETIRED_WORKFLOWS = ['local.llm-tournament.v1'] as const;
+
 interface WorkflowCapabilities {
   readonly supportsRerun: boolean;
   readonly subtaskEligible: boolean;

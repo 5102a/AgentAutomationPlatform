@@ -1,0 +1,62 @@
+import { setTimeout } from 'node:timers/promises';
+import { compactSnapshot } from './platform.mjs';
+import { assertAllowedPage } from './session-routing.mjs';
+
+export function formatPairedSnapshot(tree, full = false) {
+  const mainBudget = 12_000;
+  if (full || tree.length <= mainBudget) return compactSnapshot(tree);
+  const lines = tree.split(/\r?\n/);
+  const landmarks = lines.flatMap((line, index) => /^\s*\[[^\]]+\] main(?:$|[:,])/.test(line) ? [index] : []);
+  if (landmarks.length !== 1) return compactSnapshot(tree);
+
+  const start = landmarks[0];
+  const indent = lines[start].length - lines[start].trimStart().length;
+  let end = start + 1;
+  while (end < lines.length && (!/^\s*\[\d+-\d+\]/.test(lines[end]) || lines[end].length - lines[end].trimStart().length > indent)) end++;
+  if (end === start + 1) return compactSnapshot(tree);
+  const main = lines.slice(start, end).map(line => line.startsWith(' '.repeat(indent)) ? line.slice(indent) : line).join('\n');
+  return compactSnapshot(lines[0] + '\n[Main content view. Use snapshot({full:true}) for the rest of the page.]\n' + main, { maxChars: mainBudget });
+}
+
+export function isPageLink(href, currentUrl, origins) {
+  if (typeof href !== 'string' || !href) return false;
+  const target = URL.parse(href, currentUrl);
+  const current = new URL(currentUrl);
+  return Boolean(target && /^https?:$/.test(target.protocol) && !target.username && !target.password
+    && origins.includes(target.origin)
+    && (target.origin !== current.origin || target.pathname !== current.pathname || target.search !== current.search));
+}
+
+export async function readCurrentPageLink(page, xpath) {
+  return page.evaluate(selector => {
+    const element = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    const anchor = element?.closest?.('a[href]');
+    const target = anchor?.target || document.querySelector('base[target]')?.target;
+    return anchor && !anchor.hasAttribute('download') && (!target || target.toLowerCase() === '_self') ? anchor.href : null;
+  }, xpath);
+}
+
+export async function resolvePairedLink(page, snapshot, id, origins) {
+  if (!snapshot || snapshot.url !== page.url() || !Object.hasOwn(snapshot.ids, id) || !Object.hasOwn(snapshot.links ?? {}, id)) return null;
+  const observed = snapshot.links[id];
+  if (!isPageLink(observed, snapshot.url, origins)) return null;
+  const current = await readCurrentPageLink(page, snapshot.ids[id]);
+  return current === new URL(observed, snapshot.url).href && page.url() === snapshot.url ? current : null;
+}
+
+export async function waitForPairedNavigation(page, previousUrl, expectLink, origins, signal) {
+  if (expectLink) {
+    const deadline = performance.now() + 850;
+    while (page.url() === previousUrl && performance.now() < deadline) {
+      await setTimeout(30, undefined, { signal });
+    }
+  }
+  const current = page.url();
+  if (current === previousUrl) return false;
+  assertAllowedPage(current, origins);
+  if (expectLink && isPageLink(current, previousUrl, origins)) {
+    await page.waitForLoadState('networkidle', 1250).catch(() => {});
+    signal.throwIfAborted();
+  }
+  return true;
+}

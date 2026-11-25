@@ -252,6 +252,22 @@ function upstreamData(upstreams: readonly TaskUpstream[]): JsonObject {
 /** 任务因某一步失败而终止时，写给同版本其余未完成步骤的终止原因。 */
 export const ABORTED_STEP_ERROR = '同任务的其他步骤已失败，任务终止，本步骤未执行。';
 
+async function failTask(db: PoolClient, task: TaskRow, failed: { id: string; key: string }, error: string) {
+  await db.query("UPDATE tasks SET status='failed' WHERE id=$1", [task.id]);
+  const { rows: aborted } = await db.query<{ id: string; key: string }>(`
+    UPDATE steps SET status='failed', error=$3, lease_until=NULL
+    WHERE task_id=$1 AND version=$2 AND status IN ('queued','running')
+    RETURNING id, key
+  `, [task.id, task.version, error]);
+  if (aborted.length) {
+    await event(db, task.id, task.version, 'steps.aborted', {
+      failedStep: failed.key, stepId: failed.id,
+      steps: aborted.map(step => ({ id: step.id, key: step.key })),
+    });
+  }
+  await unblockWaitingLeads(db, task.id, task.version, failed.id, failed.key);
+}
+
 function delivery(output: JsonObject | null, workflow: string) {
   const id = output?.artifactId;
   const sha = output?.sha256;
@@ -481,6 +497,38 @@ export class PgTasks implements WorkQueue {
     return result.rowCount === 1;
   }
 
+  async retireWorkflowTasks(workflows: readonly string[]): Promise<string[]> {
+    return this.transaction(async db => {
+      await db.query('SELECT pg_advisory_xact_lock($1)', [GRAPH_LOCK]);
+      const { rows: retired } = await db.query<TaskRow>(`
+        SELECT * FROM tasks WHERE workflow=ANY($1::text[]) AND status IN ('queued','running')
+        ORDER BY id FOR UPDATE
+      `, [workflows]);
+      for (const task of retired) {
+        // Lock step rows as well, since lease renewal does not lock the task row.
+        const { rows: pending } = await db.query<{
+          id: string; key: string; attempt: number; live: boolean;
+        }>(`
+          SELECT id, key, attempt, status='running' AND lease_until>clock_timestamp() AS live
+          FROM steps WHERE task_id=$1 AND version=$2 AND status IN ('queued','running')
+          ORDER BY position FOR UPDATE
+        `, [task.id, task.version]);
+        if (pending.some(step => step.live)) {
+          throw new TaskConflict(`退役工作流 ${task.workflow} 的任务 ${task.id} 仍持有有效租约，请先排水旧 Worker。`);
+        }
+        const [step] = pending;
+        if (!step) throw new TaskConflict(`退役任务 ${task.id} 的状态与步骤不一致，无法收口。`);
+        const error = `工作流 ${task.workflow} 已退役，平台停止调度。已有外部回执仍需核对。`;
+        await db.query("UPDATE steps SET status='failed', error=$2, lease_until=NULL WHERE id=$1", [step.id, error]);
+        await event(db, task.id, task.version, 'step.failed', {
+          key: step.key, stepId: step.id, attempt: step.attempt, error, workflowRetired: true,
+        });
+        await failTask(db, task, step, error);
+      }
+      return retired.map(task => task.id);
+    });
+  }
+
   async finish(claim: Claim, result: { output: JsonObject } | { error: string }) {
     // 延期等待不是失败：交还租约、把步骤退回可领取状态，等待闸门留在表里，
     // 直到真正的前置任务产生结果后才再次被领取。
@@ -502,28 +550,7 @@ export class PgTasks implements WorkQueue {
       }
       await event(db, task.id, claim.version, completed ? 'step.completed' : 'step.failed', data);
       if (!completed) {
-        await db.query("UPDATE tasks SET status='failed' WHERE id=$1", [task.id]);
-        // 任务一旦终止，同版本其余步骤就再没有任何人会推进它们：留着 queued/running
-        // 会让它们永久停在非终态，而 `claim` 只认 `runnable`（queued 或租约过期的
-        // running，且上游全部 done），兄弟步骤要么被重新领取后白跑一遍，要么因为
-        // 上游已 failed 永远不可领取，整张任务图再也收敛不了。因此必须在同一事务里
-        // 一次性把它们置为终态。用 failed 而不是 superseded：这些步骤没有被新计划
-        // 替代，只是随任务一起终止；保留 superseded「被重规划取代」的语义，审计才
-        // 读得出真实原因。刚失败的当前步骤 status 已是 failed，不会被重复选中。
-        const { rows: aborted } = await db.query<{ id: string; key: string }>(`
-          UPDATE steps SET status='failed', error=$3, lease_until=NULL
-          WHERE task_id=$1 AND version=$2 AND status IN ('queued','running') AND id <> $4
-          RETURNING id, key
-        `, [task.id, claim.version, ABORTED_STEP_ERROR, claim.stepId]);
-        if (aborted.length) {
-          await event(db, task.id, claim.version, 'steps.aborted', {
-            failedStep: claim.key, stepId: claim.stepId,
-            steps: aborted.map(step => ({ id: step.id, key: step.key })),
-          });
-        }
-        // 失败步骤永不再前进：先把等它的编排终验等待边解掉，主任务才能进入
-        // 终验并显式失败，而不是永久卡在 running。
-        await unblockWaitingLeads(db, task.id, claim.version, claim.stepId, claim.key);
+        await failTask(db, task, { id: claim.stepId, key: claim.key }, ABORTED_STEP_ERROR);
       } else {
         const { rows: [pending] } = await db.query(
           "SELECT 1 FROM steps WHERE task_id=$1 AND version=$2 AND status<>'done' LIMIT 1", [task.id, claim.version]);
@@ -588,6 +615,13 @@ export class PgTasks implements WorkQueue {
       ORDER BY t.updated_at DESC, t.id LIMIT 100
     `);
     return result.rows;
+  }
+
+  async findByIdPrefix(idPrefix: string) {
+    const { rows } = await this.pool.query<Pick<TaskSummary, 'id' | 'title'>>(`
+      SELECT id, title FROM tasks WHERE starts_with(id::text, lower($1)) ORDER BY id LIMIT 6
+    `, [idPrefix]);
+    return rows;
   }
 
   /**

@@ -54,7 +54,7 @@ aap workflow list [--json]
 aap workflow show <workflowId> [--json]
 ```
 
-> 说明：`aap status` 直接在终端渲染任务委派树与步骤 DAG（`●` 运行、`◉` 待验收、`○` 排队、`✓` 完成、`✗` 失败、`⊘` 退回）；加 `--watch`（或 `-w`）后按 `--interval`（默认 `1500ms`）在 shell 中实时清屏刷新，`--watch --json` 则按 **NDJSON** 每次刷新输出一行快照。
+> 说明：`aap status` 直接在终端渲染任务委派树与步骤 DAG（`●` 运行、`◉` 待验收、`○` 排队、`✓` 完成、`✗` 失败、`⊘` 退回）；加 `--watch`（或 `-w`）后按 `--interval`（默认 `1500ms`）在 shell 中实时清屏刷新，`--watch --json` 则按 **NDJSON** 每次刷新输出一行快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。
 
 ### 2. 任务全生命周期
 
@@ -73,7 +73,7 @@ aap task preview <taskId> [--version N] [--out <filePath>] [--json]
 aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 ```
 
-> **任务 ID 写法**：所有收 `<taskId>` 的命令（`task get|tree|trace|routing|rerun-plan|rerun|replan|decide|preview|watch` 与 `aap status <taskId>`）都接受两种形态——完整 UUID，或 **`aap status` / `aap task list` 表格里展示的 4 位以上十六进制前缀**（如 `10f7a2b5-cc50`）。前缀解析在 CLI 层完成：命中唯一时解析为完整 UUID，命中 0 个或多个时以退出码 `2` 明确失败并列出候选，绝不擅自挑一个。完整 UUID 不触发额外的列表请求；`--json` 输出里永远是完整 UUID。解析逻辑见 [task-id.ts](../src/cli/task-id.ts)。
+> **任务 ID 写法**：所有收 `<taskId>` 的命令（`task get|tree|trace|routing|rerun-plan|rerun|replan|decide|preview|watch` 与 `aap status <taskId>`）都接受两种形态——完整 UUID，或 **`aap status` / `aap task list` 表格里展示的 4 位以上十六进制前缀**（如 `10f7a2b5-cc50`）。CLI 通过 SDK 在服务端查全部历史任务。前缀唯一时解析为完整 UUID，零命中或多命中返回退出码 `2`，多命中时列出候选。对尚未支持前缀查询的旧服务使用完整 UUID。`--json` 输出使用完整 UUID。解析逻辑见 [task-id.ts](../src/cli/task-id.ts)。
 >
 > 说明：`aap task watch --json` 采用 **NDJSON**（每行一个 `TaskEvent` JSON）实时流式输出，`Ctrl-C` 优雅退出返回 `0`；`aap task preview --json` 对 JSON 产物直接输出解析后的 JSON 本体，非 JSON 文本输出 `{ contentType, text }`，二进制产物输出元数据并配合 `--out` 落盘；`aap task submit --wait` 支持 `--timeout-ms N`。
 

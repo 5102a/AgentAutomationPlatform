@@ -16,6 +16,8 @@ import type {
 
 export type * from './types.ts';
 
+export const TASK_ID_PREFIX_PATTERN = '^[0-9a-fA-F]{4}[0-9a-fA-F-]{0,31}$';
+
 export class ApiError extends Error {
   readonly status: number;
 
@@ -116,6 +118,8 @@ export function createClient(options: CreateClientOptions = {}) {
   return {
     listWorkflows: (signal?: AbortSignal) => request<WorkflowInfo[]>('/workflows', { signal }),
     listTasks: (signal?: AbortSignal) => request<TaskSummary[]>('/tasks', { signal }),
+    findTasksByPrefix: (idPrefix: string, signal?: AbortSignal) =>
+      request<Pick<TaskSummary, 'id' | 'title'>[]>(`/tasks/by-prefix/${encodeURIComponent(idPrefix)}`, { signal }),
     getWorkbench: (signal?: AbortSignal) => request<Workbench>('/workbench', { signal }),
     /** 服务端健康检查（迁移完整性与活动发行探针）。 */
     getHealth: (signal?: AbortSignal) => request<HealthStatus>('/health', { signal }),

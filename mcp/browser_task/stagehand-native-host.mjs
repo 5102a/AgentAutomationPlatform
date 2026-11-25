@@ -278,10 +278,9 @@ async function closeTask(task, keepOpen) {
 }
 
 async function cdp(task, { method, params, sessionId }) {
-  if (!sessionId && method === 'Browser.close') return {};
+  if (method === 'Page.bringToFront' || method === 'Target.activateTarget' || !sessionId && method === 'Browser.close') return {};
   if (task.detached || task.finish) throw new Error('The task tab is no longer connected.');
   if (sessionId) {
-    if (task.background && method === 'Page.bringToFront') return {};
     return extension('command', task.id, { method, params, sessionId: sessionId === task.session ? undefined : sessionId });
   }
   switch (method) {
@@ -325,10 +324,10 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/tasks') {
       if (tasks.size >= 20) return reply(res, 429, { error: 'Too many browser tasks.' });
       const id = randomUUID();
-      const task = { id, session: randomUUID(), key: randomBytes(32).toString('hex'), background: req.headers['aap-background'] === '1' };
+      const task = { id, session: randomUUID(), key: randomBytes(32).toString('hex') };
       tasks.set(id, task);
       try {
-        const { targetInfo } = await extension('open', id, { background: task.background });
+        const { targetInfo } = await extension('open', id, { background: true });
         if (!targetInfo?.targetId || targetInfo.type !== 'page') throw new Error('Stagehand could not allocate a task tab.');
         task.target = { ...targetInfo, attached: true, url: 'about:blank' };
         task.timer = setTimeout(() => void closeTask(task, false), 20000);

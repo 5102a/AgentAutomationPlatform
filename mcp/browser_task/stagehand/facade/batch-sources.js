@@ -1,6 +1,7 @@
 import { createPlaywrightCompatRuntime } from "./runtime.js";
 import { showBrowserAction } from "./action-visual.js";
 import { normalizeSnapshotId } from "./contract.js";
+import { browserTargetIdentity, guardedSnapshotAction } from "./target-identity.js";
 const AsyncFunction = Object.getPrototypeOf(async function() {}).constructor;
 const dynamicFunctionHead = (params)=>`async function anonymous(${params.join(",")}\n) {\n`;
 const DYNAMIC_FUNCTION_TAIL = "\n}";
@@ -23,9 +24,16 @@ for (const action of input.actions) {
 const startUrl = input.stopOnNavigation ? await stagehand.page.url() : undefined;
 let completed = 0;
 for (const [index, action] of input.actions.entries()) {
-  const locator = stagehand.page.locator(selectors[index]);
+  const selector = selectors[index];
+  const locator = stagehand.page.locator(selector);
   if (input.showActions) await (${showBrowserAction.toString()})(stagehand.page, locator);
-  switch (action.op) {
+  if (input.identities) {
+    const xpath = selector.slice(6);
+    const outcome = await (${guardedSnapshotAction.toString()})(stagehand.page, (${browserTargetIdentity.toString()}),
+      { xpath, expected: input.identities[xpath] }, action, input.marker + "-" + index, selector => stagehand.page.locator(selector));
+    if (outcome === "stale" || outcome === "partial") return { staleId: action.id, completed: completed + Number(outcome === "partial") };
+    if (outcome !== "ok") return { blockedId: action.id, completed };
+  } else switch (action.op) {
     case "click": await locator.click(); break;
     case "hover": await locator.hover(); break;
     case "fill": await locator.fill(action.value); break;

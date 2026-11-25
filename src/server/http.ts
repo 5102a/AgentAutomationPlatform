@@ -284,7 +284,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   }
 
   const context: ApiContext = {
-    tasks, source, options, origin, authority, releaseSha, uigActiveFile, observabilityPool,
+    tasks, source, options, origin, authority, releaseSha,
+    uigActiveFile: hasStaticUi ? uigActiveFile : null, observabilityPool,
     workflows, registry,
     contexts: options.contexts ?? new PgSharedContext(tasks.pool),
     approvals: options.approvals ?? new PgApprovals(tasks.pool),

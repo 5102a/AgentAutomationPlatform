@@ -34,7 +34,7 @@
 | 受控研发自举（M3） | `agent.code-worktree.v1` 隔离工作树编码、`agent.code-review.v1` 只读交叉评审、`mergeVerifiedCommits` 带回滚合流、`lead` 层自举核验与限次返工 | 真实自举试跑的记录分散在历史回执里；自举闭环用例（[self-hosting.test.ts](../tests/self-hosting.test.ts)）依赖真实 git 与绝对程序路径，需要在干净环境稳定复现 |
 | RSI 策略与治理 | 四作用域策略与 TCB 清单、仓库外四层盲测、统计门禁与 Compute-Matching、反作弊审计、Meta-Loop、v17 治理账本与人工审批 | 本地默认关闭（`AAP_RSI_ENABLED` 未开）；`uig` / `business` 两轨没有自动盲测沙箱，只能人工评审 |
 | 外部副作用 | 账本四步状态机、审批前置、Git 裸仓与 HMAC Webhook 两个真实权威适配器（默认 `dry-run`） | 撤权、异常超时与终态对账需要在更多真实端点上长期实测 |
-| 观测与接入 | `aap` CLI（含 `status` 终端 DAG 与 `--watch`）、`@aap/sdk` 全量控制面、`/observability` 与 `/version` 只读投影 | 没有图形界面；CLI 表格截断的短 ID 依赖前缀解析，暂不支持跨 `--limit` 之外的历史任务模糊搜索 |
+| 观测与接入 | `aap` CLI（含 `status` 终端 DAG 与 `--watch`）、`@aap/sdk` 全量控制面、`/observability` 与 `/version` 只读投影 | 没有图形界面；CLI 短 ID 可按前缀查历史任务，状态看板仍限制展示条数 |
 | 发布与恢复 | 不可变发行 `pack` / `verify` / `activate` / `rollback`、备份与恢复、迁移摘要不可变 | 多机分布式 Worker、高可用 PostgreSQL 与零停机跨版本迁移仍属目标架构 |
 
 ## 历史阶段记录（对照用）

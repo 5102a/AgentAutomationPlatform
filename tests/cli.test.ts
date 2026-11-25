@@ -420,6 +420,31 @@ test('runCli：覆盖全部控制面命令域（status DAG / --watch / inbox / a
       assert.match(io.out, /parse \[✓\] ──▶ summarize \[●\]/);
     }
   }
+
+  let reads = 0;
+  let failAt = 1;
+  const unstableFetch: typeof fetch = (input, init) => {
+    if (new URL(String(input)).pathname === '/api/v1/tasks' && ++reads === failAt) {
+      return Promise.resolve(Response.json({ message: '任务列表查询失败' }, { status: 503 }));
+    }
+    return mockFetch(input, init);
+  };
+  const failed = capture();
+  assert.equal(await runCli(['status', '--watch', '--json'], { ...failed, fetch: unstableFetch }), EXIT_API_SERVER);
+  assert.equal(failed.out, '');
+  assert.match(failed.err, /任务列表查询失败/);
+
+  reads = 0;
+  failAt = 2;
+  const recovering = capture();
+  assert.equal(await runCli(['status', '--watch', '--json', '--interval', '200', '--max-ticks', '3'], {
+    ...recovering, fetch: unstableFetch,
+  }), EXIT_OK);
+  const [first, stale, recovered] = recovering.out.trim().split('\n').map(line => JSON.parse(line));
+  assert.equal(first.entries.length, 1);
+  assert.deepEqual(stale, { ...first, error: '任务列表查询失败' });
+  assert.equal(recovered.entries[0].task.id, sampleTaskId);
+  assert.equal(recovered.error, undefined);
 });
 
 test('runCli：枚举/非负整数边界在进程内挡成 exit 2，且不发任何 HTTP 请求', async () => {
@@ -701,7 +726,10 @@ test('aap task get 接受状态表格里的短 ID：唯一时解析为完整 UUI
   const mockFetch: typeof fetch = async input => {
     const path = new URL(String(input)).pathname;
     seen.push(path);
-    if (path === '/api/v1/tasks') return Response.json(listBody);
+    if (path.startsWith('/api/v1/tasks/by-prefix/')) {
+      const prefix = path.slice('/api/v1/tasks/by-prefix/'.length).toLowerCase();
+      return Response.json(listBody.filter(task => task.id.startsWith(prefix)));
+    }
     if (path === `/api/v1/tasks/${FULL}`) {
       return Response.json({
         task: listBody[0], steps: [], delivery: null, cursor: 0,
@@ -714,7 +742,7 @@ test('aap task get 接受状态表格里的短 ID：唯一时解析为完整 UUI
   const okIo = capture();
   assert.equal(await runCli(['task', 'get', '10f7a2b5-cc50', '--json'], { ...okIo, fetch: mockFetch }), EXIT_OK, okIo.err);
   assert.equal(JSON.parse(okIo.out).task.id, FULL);
-  assert.deepEqual(seen, ['/api/v1/tasks', `/api/v1/tasks/${FULL}`]);
+  assert.deepEqual(seen, ['/api/v1/tasks/by-prefix/10f7a2b5-cc50', `/api/v1/tasks/${FULL}`]);
 
   // 2. 完整 UUID（大小写不敏感）不触发列表请求，直接命中。
   seen.length = 0;
@@ -730,11 +758,15 @@ test('aap task get 接受状态表格里的短 ID：唯一时解析为完整 UUI
   assert.match(ambiguousIo.err, new RegExp(FULL));
   assert.match(ambiguousIo.err, new RegExp(OTHER));
 
-  // 4. 前缀命中 0 个：明确报找不到，并提示当前可见任务数。
+  // 4. 前缀命中 0 个：明确报找不到。
   const missingIo = capture();
   assert.equal(await runCli(['task', 'get', 'deadbeef', '--json'], { ...missingIo, fetch: mockFetch }), EXIT_USAGE);
   assert.match(missingIo.err, /找不到以 deadbeef 开头/);
-  assert.match(missingIo.err, /2 个任务/);
+  const oldApiIo = capture();
+  assert.equal(await runCli(['task', 'get', '10f7a2b5', '--json'], {
+    ...oldApiIo, fetch: async () => Response.json({ message: 'route not found' }, { status: 404 }),
+  }), EXIT_USAGE);
+  assert.match(oldApiIo.err, /完整 UUID/);
 
   // 5. 根本不是 ID：在发请求之前就按用法错误拒绝。
   seen.length = 0;

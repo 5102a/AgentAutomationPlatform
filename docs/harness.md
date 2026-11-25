@@ -10,6 +10,7 @@
 
 | 任务类型 | 先读 | 再读 | 落点与红线 |
 | --- | --- | --- | --- |
+| 浏览器 MCP 策略、并发与恢复 | [MCP 手册](../mcp/README.md#浏览器-mcp-端到端回归) | [端到端测试](../mcp/browser_task/test/browser-task.e2e.test.mjs) | 使用匿名本地页面通过真实 MCP 执行，断言业务结果、请求顺序与轨迹 |
 | 新增工作流 | [HTTP 工作流注册](../src/server/http.ts)、[服务装配](../src/server/main.ts) | [SDK 工作流发现](../packages/sdk/src/index.ts)、[步骤契约](../src/execution/step-contract.ts) | 输入 Schema、能力名、交付步骤与验收要一起登记；业务输入校验由所选工作流负责 |
 | 修改任务契约 | [任务状态与计划](../src/postgres/tasks.ts)、[公共类型](../packages/sdk/src/types.ts) | [核心计划与租约](../packages/core/src/index.ts)、[迁移目录](../migrations/) | 旧版本计划与在途租约仍要可读；改结构只能追加迁移 |
 | 扩展 RSI 选题 | [选题目录](../src/rsi/plan.ts)、[选择器](../src/rsi/continuous.ts) | [运行器](../src/rsi/runner.ts)、[可信评测](../src/rsi/review.ts) | 先有真实 Trace 证据，再写受控执行范围和独立评测；基线必须可复现 |

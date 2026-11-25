@@ -54,7 +54,7 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
   app.get(`${prefix}/version`, async (_, reply) =>
     noStore(reply).send({
       release: releaseSha,
-      uig: await readUigReleaseInfo(uigActiveFile),
+      uig: uigActiveFile === null ? null : await readUigReleaseInfo(uigActiveFile),
     }));
 
   app.get(`${prefix}/workbench`, async (_, reply) => noStore(reply).send({

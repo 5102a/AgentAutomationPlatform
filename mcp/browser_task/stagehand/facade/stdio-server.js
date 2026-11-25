@@ -20,6 +20,7 @@ const server = new McpServer({
 const toolLogger = createFacadeLogger();
 const screenshotBase64Budget = screenshotBase64BudgetFromArgs(process.argv.slice(2));
 const aapTask = process.argv.includes("--aap-task");
+const serialWrite = process.argv.includes("--aap-serial-write");
 const navigationInput = z.strictObject({
     url: z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
         const url = new URL(value);
@@ -31,17 +32,20 @@ if (aapTask) {
     const [run, ...rest] = facadeTools;
     facadeTools = [{
         ...run,
-        description: "Navigate with url, act in order with actions using IDs from the latest snapshot, or use code for custom reading and condition-based waits. Provide exactly one. Navigation and actions return a fresh snapshot.",
+        description: serialWrite
+            ? "Navigate with url or execute actions in order by current element ID. Provide exactly one. Returns a fresh snapshot."
+            : "Navigate with url, act in order with actions using IDs from the latest snapshot, or use code for custom reading and condition-based waits. Provide exactly one. Navigation and actions return a fresh snapshot.",
         inputSchema: {
             ...run.inputSchema,
             properties: {
-                ...run.inputSchema.properties,
+                ...(serialWrite ? { actions: run.inputSchema.properties.actions } : run.inputSchema.properties),
                 url: { type: "string", description: "HTTP(S) page to open and snapshot" }
             }
         }
     }, ...rest];
 }
 let resourcesPromise;
+let browserClosing;
 let closing = false;
 server.registerTool("run", {
     description: facadeTools[0].description,
@@ -72,12 +76,17 @@ server.server.setRequestHandler(CallToolRequestSchema, async (request, extra)=>t
         try {
             const args = request.params.arguments ?? {};
             switch(request.params.name){
+                case "aap_close_browser":
+                    if (!aapTask) throw new Error("This command is available only for an AAP browser task.");
+                    await closeTaskBrowser();
+                    return textResult("Browser closed.");
                 case "run":
                     {
                         if (aapTask && Object.hasOwn(args, "url")) {
                             const { url } = navigationInput.parse(args);
                             return textResult(stringifyResult(await (await ensureResources()).tools.navigate(url)));
                         }
+                        if (serialWrite && Object.hasOwn(args, "code")) throw new Error("Use sequential actions in the single execution phase.");
                         const input = CodeModeRunInputSchema.parse(args);
                         const tools = (await ensureResources()).tools;
                         const result = input.code === undefined ? await tools.runActions(input.actions) : await tools.run(input.code);
@@ -128,7 +137,14 @@ server.server.setRequestHandler(CallToolRequestSchema, async (request, extra)=>t
             return errorResult(error);
         }
     }));
+function closeTaskBrowser() {
+    return browserClosing ??= (async () => {
+        const resources = await resourcesPromise;
+        await resources?.browser.close();
+    })();
+}
 async function ensureResources() {
+    if (browserClosing) throw new Error("Browser session is closing.");
     resourcesPromise ??= createResources().catch((error)=>{
         resourcesPromise = undefined;
         throw error;
@@ -138,14 +154,14 @@ async function ensureResources() {
 async function createResources() {
     const config = stagehandFacadeConfigFromEnv();
     const launchedAt = Date.now();
-    const browser = config.browser.type === "browserbase" ? await browserbase.launch(config.browser.launchOptions) : await localBrowser.launch(config.browser.launchOptions);
+    const browser = config.browser.type === "browserbase" ? await browserbase.launch(config.browser.launchOptions) : await localBrowser.launch({ ...config.browser.launchOptions, ...(aapTask && { headless: true }) });
     try {
         const stagehand = await Stagehand.create({
             browser,
             ...config.stagehand
         });
         const tools = new StagehandFacadeTools(stagehand, {
-            showActions: process.env.BROWSER_TASK_VISIBLE === "1",
+            showActions: aapTask || process.env.BROWSER_TASK_VISIBLE === "1",
             ...(aapTask && { compactSnapshot }),
             ...(process.env.BROWSER_TASK_KEEP_OPEN === "1" && { keeperPage: false, onCloseRequested: () => browser.disconnect() }),
             ...config.quietWait && {

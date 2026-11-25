@@ -1,0 +1,130 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { mkdir, open, readFile, unlink } from 'node:fs/promises';
+import path from 'node:path';
+
+export function browserFailure(code, stage, message, mode, action, effect = 'not_dispatched') {
+  return { code, stage, message, effect, recovery: { mode, action } };
+}
+
+export function safeTraceUrl(value) {
+  try {
+    const url = new URL(value);
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') return undefined;
+    return { origin: url.origin, pathId: hash(url.pathname).slice(0, 16) };
+  } catch {
+    return undefined;
+  }
+}
+
+async function append(file, entry) {
+  const handle = await open(file, 'a', 0o600);
+  try {
+    await handle.writeFile(JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+export async function createBrowserTrace(root) {
+  const id = randomUUID();
+  const directory = path.join(root, 'traces');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const file = path.join(directory, id + '.jsonl');
+  const record = (event, fields = {}) => append(file, { event, ...fields });
+  await record('trace_started');
+  return { id, record };
+}
+
+export async function readBrowserTrace(root, id) {
+  return (await readFile(path.join(root, 'traces', id + '.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+}
+
+const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
+
+async function lastOperationEntry(file) {
+  try {
+    const data = (await readFile(file, 'utf8')).trim().split('\n');
+    return JSON.parse(data.at(-1));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error;
+    return undefined;
+  }
+}
+
+export async function openBrowserOperation(root, { goal, startUrl, session, provider, operation }, trace) {
+  const target = [startUrl, session ?? 'auto', provider ?? null];
+  const key = hash(operation ? ['declared', operation.id] : ['implicit', goal, ...target]);
+  const binding = hash(operation ? [...target, goal, operation.statusUrl ?? null] : target);
+  const directory = path.join(root, 'operations');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const file = path.join(directory, key + '.jsonl');
+  const lock = file + '.lock';
+  let handle;
+  try {
+    handle = await open(lock, 'wx', 0o600);
+  } catch (error) {
+    if (error.code !== 'EEXIST') throw error;
+    const owner = await readFile(lock, 'utf8').then(JSON.parse).catch(() => null);
+    let stopped = false;
+    if (Number.isSafeInteger(owner?.pid) && owner.pid > 0) {
+      try { process.kill(owner.pid, 0); } catch (probe) { stopped = probe.code === 'ESRCH'; }
+    }
+    const failure = browserFailure(stopped ? 'OPERATION_INTERRUPTED' : 'OPERATION_BUSY', 'dispatch',
+      stopped ? 'The MCP process stopped while it owned this operation.' : 'Another request owns this operation.',
+      stopped ? 'human' : 'agent',
+      stopped ? 'Inspect the original trace and verify the operation with the business system before clearing the stale local lock.'
+        : 'Wait for the existing owner to finish, then check the original trace before retrying.', 'unknown');
+    const last = stopped && operation ? await lastOperationEntry(file).catch(() => null) : null;
+    const reconcileInterrupted = last?.binding === binding && ['applied', 'dispatching', 'cleanup_unverified'].includes(last.state);
+    return { error: { ...failure, previousTraceId: owner?.traceId }, reconcileInterrupted };
+  }
+  const close = async () => {
+    await handle.close();
+    await unlink(lock);
+  };
+  try {
+    await handle.writeFile(JSON.stringify({ pid: process.pid, traceId: trace.id }));
+    await handle.sync();
+    let last = await lastOperationEntry(file);
+    if (last && last.binding !== binding) {
+      await close();
+      return { error: browserFailure('OPERATION_ID_CONFLICT', 'dispatch', 'This operation ID is bound to a different browser target or status URL.',
+        'human', 'Check the operation identity and its original status URL before changing either.') };
+    }
+    const set = async (state, fields = {}) => {
+      const entry = { state, binding, traceId: trace.id, ...fields };
+      await append(file, entry);
+      last = entry;
+    };
+    return { last: () => last, set, close };
+  } catch (error) {
+    await close();
+    throw error;
+  }
+}
+
+export async function readOperationStatus(operation, signal) {
+  try {
+    const response = await fetch(operation.statusUrl, {
+      method: 'GET', redirect: 'error', cache: 'no-store',
+      headers: { accept: 'application/json' },
+      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+    });
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => {});
+      return { state: 'unknown', reason: 'STATUS_HTTP_' + response.status };
+    }
+    if (!response.headers.get('content-type')?.toLowerCase().includes('application/json')) {
+      await response.body?.cancel().catch(() => {});
+      return { state: 'unknown', reason: 'STATUS_FORMAT_INVALID' };
+    }
+    const { operationId, state } = await response.json();
+    if (operationId !== operation.id || !['applied', 'not_applied', 'unknown'].includes(state)) {
+      return { state: 'unknown', reason: 'STATUS_ID_OR_STATE_MISMATCH' };
+    }
+    return { state, ...(state === 'unknown' && { reason: 'STATUS_NOT_FINAL' }) };
+  } catch {
+    return { state: 'unknown', reason: 'STATUS_UNREACHABLE' };
+  }
+}

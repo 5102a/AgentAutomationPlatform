@@ -8,7 +8,7 @@ import { basename, dirname, isAbsolute, join, sep } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import {
-  activateRelease, packRelease, readActive, releasesRoot, rollbackRelease, verifyRelease,
+  activateRelease, packRelease, packUigRelease, readActive, releasesRoot, rollbackRelease, verifyRelease,
 } from '../scripts/aap-release.mjs';
 import { resolveWindowsLauncher } from '../src/server/main.ts';
 
@@ -750,6 +750,10 @@ test('新发行包捆绑 scripts/windows.pyw 并纳入清单摘要，篡改即�
 
     assert.equal(manifest.version, 2);
     assert.equal(manifest.entry.launcher, 'scripts/windows.pyw');
+    assert.equal(manifest.entry.ui, undefined);
+    assert.equal(manifest.uig, undefined);
+    assert.ok(!manifest.files.some(file => file.path.startsWith('dist/uig/')));
+    await assert.rejects(packUigRelease({ root, source: dir, sha: head }), /没有 UIG 源码/);
     const entry = manifest.files.find(item => item.path === 'scripts/windows.pyw');
     assert.ok(entry, '清单必须登记 scripts/windows.pyw');
     assert.equal(entry.sha256, digest(CHECKOUT_FILES['scripts/windows.pyw']));

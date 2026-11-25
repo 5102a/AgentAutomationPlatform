@@ -181,10 +181,10 @@ M7（v17）把重复实现、散落的真相源与混在巨石模块里的判据
 
 | 子系统 | 原入口 | 现状 | 保留的迁移 |
 | --- | --- | --- | --- |
-| 前端工作台 UIG（含 M6 双视图大盘、拟人投影、体素工厂、拓扑图、设计系统令牌、独立 UIG 发版通道） | `apps/uig/` | 已移除；观测面由 `aap status` 终端 DAG 承担 | 无（`release-uig-track` 仅保留对历史清单的只读兼容） |
+| 前端工作台 UIG（含 M6 双视图大盘、拟人投影、体素工厂、拓扑图、设计系统令牌、独立 UIG 发版通道） | `apps/uig/` | 已移除；观测面由 `aap status` 终端 DAG 承担 | 无（历史带 UI 入口的发行仍可校验、独立装配 UIG 与回滚） |
 | 多版本并行开发、隔离预览、集成合流 | `src/postgres/dev-tracks.ts`、`src/orchestration/track-preview.ts`、`src/orchestration/integration.ts`、`src/orchestration/tap-parser.ts` | 已移除；`dev_tracks` / `integration_batches` 表保留但无读写方 | `015`、`016` |
 | 分级自动放行（auto-policy） | `src/postgres/auto-policy.ts`、`src/server/routes/auto-policy.ts` | 已移除；不可逆副作用仍由人工审批 + `PgLedger` 硬门禁拦截 | `013` |
 | 开放领域插件注册中心 | `src/plugins/registry.ts`、`plugins/` 根 | 已移除 | 无 |
-| 并发档位配置中心与 Best-of-N 锦标赛 | `src/orchestration/tournament.ts`、`src/orchestration/concurrency-*.ts` | 已移除 | 无 |
+| 并发档位配置中心与 Best-of-N 锦标赛 | `src/orchestration/tournament.ts`、`src/orchestration/concurrency-*.ts` | 已移除；在途锦标赛任务按[升级规则](operations.md#从-v26-升级到-cli-first)收口 | 无 |
 
 `rsi_stage_transitions` / `optimizer_proposals` / `optimizer_schedule_state`（`017`）与 `worker_heartbeats` / `worker_step_leases`（`014`）仍在使用，不属于残留。`rsi_candidates.scope_layer` 的 `uig` 取值同样保留在策略与迁移里，用于把已移除的上游诚实标注为「无自动评测」。

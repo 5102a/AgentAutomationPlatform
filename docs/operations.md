@@ -115,6 +115,12 @@ M1（v10）新增外置共享上下文、一等公民人工审批、外部副作
 - **外部副作用受理与只读对账**：[external-action.ts](../src/execution/external-action.ts) 要求先经 `ApprovalGate` 校验，再通过 `PgLedger` 四步状态机执行；一旦超时或返回未知状态（`unknown`），严禁重发第二次外部写请求，只允许调用只读 `reconcile` 查证回执后结算或释放。内置 ACP 权威动作适配器默认以零网络 `dry-run` 沙箱运行，不影响 `src/mv/` 的只读边界。
 - **业务侧 LLM 试点开关与脱敏回流**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`，`llm-tournament-workflow.ts` 实现 `local.llm-tournament.v1`（多选一/二/三高并发锦标赛）。Worker 仅在显式配置 `AAP_LLM_BRIEF_ENABLED=1` 或 `AAP_LLM_TOURNAMENT_ENABLED=1`（可选 `AAP_LLM_TOURNAMENT_MODEL` / `AAP_LLM_BRIEF_MODEL`、`AAP_LLM_ARCHIVE_ROOT`）时注册对应能力。执行强制经本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发，缺失权威 `usage` 或触发预算熔断一律 fail-closed；脱敏 Trace 仅回流至 Dev Archive `dev/` 分舱，严禁触碰 `_restricted/`。并发档位配置持久化在 `artifactDir` 同级的 `concurrency-profile.json`，经 `GET/PUT /api/v1/concurrency-profile` 与 `POST /api/v1/concurrency-profile/resolve`（或 Worker 视图内的 `并发档位配置面板`）读写。详细契约见[工程 Harness v10 章节](harness.md#十v10-中态骨架与协同能力)。
 
+### 从 v26 升级到 CLI-First
+
+- 主发行打包按提交中登记的 UIG 源码判断是否纳入 `dist/uig`。CLI-First 发行跳过宿主上的旧构建产物。启动时只有主发行声明了 UI 入口才读取独立 UIG 指针。旧指针与已验证的旧包可用于回滚。
+- 停止旧服务并排水 Worker 后再切换发行。新版 `migrate` 对明确退役的 `local.llm-tournament.v1` 任务做事务收口。待执行或租约已失效的步骤进入失败终态，已完成步骤、产物和历史回执保留。存在有效租约时整批回退并阻止启动，需先确认旧 Worker 退出及已有外部回执。发行指针回滚不会撤回已经记录的任务终态。
+- 启动日志的 `workflow.retirement` 记录本轮收口的任务 ID，以及 `dev_tracks`、`integration_batches` 的历史状态计数。旧轨道、批次和分支保持原样，需继续操作时使用对应旧发行核对；绑定退役任务产物的下游任务需重新确认依赖来源。
+
 ### v11 编排重跑、UIG 独立发版与纪元轮换运维
 
 M2（v11）在既有单发行通道之外新增 UIG 独立发行、编排只读/重跑端点与 `epoch-002` 纪元轮换运维，对应回归测试（[编排 v11 测试](../tests/orchestration-v11.test.ts)、[UIG 独立发行测试](../tests/release-uig-track.test.ts)）已登记在 [package.json](../package.json) 的 `test` 清单末尾。

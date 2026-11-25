@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { test } from 'node:test';
 import pg from 'pg';
 import { migrate } from '../src/postgres/migrate.ts';
+import { createApi } from '../src/server/http.ts';
 import { ABORTED_STEP_ERROR, PgTasks, TaskConflict, type Workflow } from '../src/postgres/tasks.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
@@ -327,6 +328,102 @@ test('a failed step aborts remaining siblings so the task converges', {
   } finally {
     await Promise.all([a.end(), b.end()]);
     await admin.query(`DROP SCHEMA "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
+
+test('retirement closes only retired in-flight work, preserves receipts and rolls back if any lease is live', {
+  skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const schema = `aap_test_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const tasks = new PgTasks(pool);
+  const retired = { ...workflow, key: 'local.llm-tournament.v1' };
+  const submit = async (flow: Workflow, id = randomUUID()) => {
+    await tasks.submit(id, { title: flow.key, input: {} }, flow);
+    return id;
+  };
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await migrate(pool);
+    const approved = await submit({ ...retired, steps: [retired.steps[0]!], deliveryStep: 'select' });
+    const approvedClaim = await tasks.claim(60_000);
+    assert.ok(approvedClaim);
+    assert.equal(approvedClaim.taskId, approved);
+    const receipt = { artifactId: randomUUID(), sha256: 'a'.repeat(64) };
+    assert.equal(await tasks.finish(approvedClaim, { output: receipt }), true);
+    await tasks.decide(approved, { decision: 'accept', version: 1, sha256: receipt.sha256 });
+
+    const running = await submit(retired, 'ffffffff-ffff-4fff-afff-ffffffffffff');
+    const select = await tasks.claim(60_000);
+    assert.ok(select);
+    assert.equal(select.taskId, running);
+    assert.equal(await tasks.finish(select, { output: { checkpoint: 'keep' } }), true);
+    const runningClaim = await tasks.claim(60_000);
+    assert.ok(runningClaim);
+    assert.equal(runningClaim.taskId, running);
+
+    const queued = await submit(retired, '00000000-0000-4000-a000-000000000001');
+    const other = await submit(workflow);
+    await assert.rejects(tasks.retireWorkflowTasks([retired.key]), /有效租约/);
+    assert.equal((await tasks.snapshot(queued)).task.status, 'queued');
+    assert.equal((await tasks.snapshot(running)).task.status, 'running');
+
+    await pool.query("UPDATE steps SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1", [runningClaim.stepId]);
+    assert.deepEqual(await tasks.retireWorkflowTasks([retired.key]), [queued, running]);
+    assert.deepEqual(await tasks.retireWorkflowTasks([retired.key]), []);
+    assert.equal(await tasks.finish(runningClaim, { output: { late: true } }), false);
+    const closed = await tasks.snapshot(running);
+    assert.equal(closed.task.status, 'failed');
+    assert.deepEqual(closed.steps.map(step => step.status), ['done', 'failed', 'failed']);
+    assert.deepEqual(closed.steps[0]!.output, { checkpoint: 'keep' });
+    assert.match(closed.steps[1]!.error ?? '', /已退役/);
+    assert.equal(closed.events.filter(event => event.kind === 'step.failed' && event.data.workflowRetired === true).length, 1);
+    assert.equal((await tasks.snapshot(approved)).task.status, 'delivered');
+    assert.equal((await tasks.snapshot(other)).task.status, 'queued');
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
+
+test('task-ID prefix route finds historical tasks beyond the recent-list limit', {
+  skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const schema = `aap_test_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const tasks = new PgTasks(pool);
+  const older = 'fedcba98-1234-4567-89ab-0123456789ab';
+  const other = 'fedcba98-1234-4567-89ac-0123456789ab';
+  try {
+    await admin.query(`CREATE SCHEMA "${schema}"`);
+    await migrate(pool);
+    const single = { ...workflow, steps: [workflow.steps[0]!], deliveryStep: 'select' };
+    await tasks.submit(older, { title: 'old task', input: {} }, single);
+    await tasks.submit(other, { title: 'colliding old task', input: {} }, single);
+    await pool.query("UPDATE tasks SET updated_at='2000-01-01' WHERE id IN ($1,$2)", [older, other]);
+    for (let i = 0; i < 100; i++) {
+      await tasks.submit(`00000000-0000-4000-a000-${String(i).padStart(12, '0')}`, { title: 'recent', input: {} }, single);
+    }
+    assert.equal((await tasks.list()).some(task => task.id === older), false);
+    const app = await createApi(tasks, null, { port: 8786, artifactDir: process.cwd() });
+    try {
+      const query = (prefix: string) => app.inject({
+        method: 'GET', url: `/api/v1/tasks/by-prefix/${prefix}`, headers: { host: '127.0.0.1:8786' },
+      });
+      assert.deepEqual((await query('FEDCBA98-1234-4567-89AB')).json(), [{ id: older, title: 'old task' }]);
+      assert.deepEqual((await query('fedcba98')).json().map((item: { id: string }) => item.id), [older, other]);
+      assert.deepEqual((await query('dead')).json(), []);
+      assert.equal((await query('x%25')).statusCode, 400);
+    } finally {
+      await app.close();
+    }
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
     await admin.end();
   }
 });

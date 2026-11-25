@@ -87,13 +87,14 @@ async function exists(path) {
   return lstat(path).then(() => true, () => false);
 }
 
-async function assertPlainTree(path) {
+async function assertPlainTree(path, include = () => true) {
+  if (!include(path)) return;
   const info = await lstat(path);
   if (info.isSymbolicLink()) throw new Error(`发行源包含链接（${path}）。`);
   if (info.isFile()) return;
   if (!info.isDirectory()) throw new Error(`发行源包含非普通文件（${path}）。`);
   for (const item of await readdir(path, { withFileTypes: true })) {
-    await assertPlainTree(join(path, item.name));
+    await assertPlainTree(join(path, item.name), include);
   }
 }
 
@@ -666,6 +667,9 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
   if (head !== sha) throw new Error(`发行 SHA 与源检出 HEAD 不符（${head}）。`);
   const dirty = await runGit(root, checkout, ['status', '--porcelain', '--untracked-files=all']);
   if (dirty) throw new Error('发行源检出不是干净状态。');
+  const hasUigSource = Boolean(await runGit(root, checkout, ['ls-tree', '--name-only', head, '--', 'apps/uig/package.json']));
+  const staleUig = join(checkout, 'dist', 'uig');
+  const include = path => hasUigSource || path !== staleUig;
   const releases = releasesRoot(root);
   const target = join(releases, sha);
   if (await exists(target)) throw new Error(`发行 ${sha} 已存在，不覆盖已验证版本。`);
@@ -677,8 +681,8 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       const path = join(checkout, from);
       if (!await exists(path)) throw new Error(`缺少已构建产物：${from}`);
       // 先拒绝源中的链接，再以不跟随链接的方式复制。
-      await assertPlainTree(path);
-      await cp(path, join(staging, to), { recursive: true, dereference: false });
+      await assertPlainTree(path, include);
+      await cp(path, join(staging, to), { recursive: true, dereference: false, filter: include });
     }
     const entry = {
       main: 'dist/server/main.js',
@@ -1024,7 +1028,12 @@ export async function packUigRelease({ root = ROOT, source = root, sha } = {}) {
       .catch(() => { throw new Error('UIG 发行来源没有可锚定的提交（HEAD）。'); });
     if (head !== sha) throw new Error(`UIG 发行 SHA 与源检出 HEAD 不符（${head}）。`);
   }
-  if (anchored) await assertCleanCheckout(root, checkout);
+  if (anchored) {
+    await assertCleanCheckout(root, checkout);
+    if (!await runGit(root, checkout, ['ls-tree', '--name-only', 'HEAD', '--', 'apps/uig/package.json'])) {
+      throw new Error('该 Git 提交没有 UIG 源码，拒绝打包残留的 dist/uig。');
+    }
+  }
   const uigSource = join(checkout, 'dist', 'uig');
   const uigInfo = await lstat(uigSource).catch(() => null);
   if (!uigInfo || !uigInfo.isDirectory() || uigInfo.isSymbolicLink()) {

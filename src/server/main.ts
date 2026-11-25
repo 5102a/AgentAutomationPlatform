@@ -15,6 +15,7 @@ import { mvCapabilities } from '../mv/workflow.ts';
 import { jsonlCapabilities } from '../local/workflow.ts';
 import { llmBriefCapabilities } from '../local/llm-workflow.ts';
 import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
+import { RETIRED_WORKFLOWS } from '../orchestration/workflow-registry.ts';
 import {
   DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, buildSanitizedHarnessEnv,
   codeReviewCapabilities, codeWorktreeCapabilities, headlessReviewArgs, markPreserveWorktreeError,
@@ -1511,6 +1512,16 @@ async function main(): Promise<void> {
   try {
     if (mode === 'migrate') {
       await migrate(pool);
+      const { rows: legacy } = await pool.query(`
+        SELECT 'dev_tracks' AS source, status, count(*)::int AS count FROM dev_tracks GROUP BY status
+        UNION ALL
+        SELECT 'integration_batches', status, count(*)::int FROM integration_batches GROUP BY status
+        ORDER BY source, status
+      `);
+      const retiredTaskIds = await new PgTasks(pool).retireWorkflowTasks(RETIRED_WORKFLOWS);
+      if (legacy.length || retiredTaskIds.length) {
+        console.log(JSON.stringify({ event: 'workflow.retirement', retiredTaskIds, legacy }));
+      }
       console.log('Database migration verified');
     } else if (mode === 'rsi') {
       await runRsi(pool, stop.signal);
@@ -1540,7 +1551,6 @@ async function main(): Promise<void> {
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
         const app = await createApi(tasks, source, {
           port, artifactDir,
-          ...(process.env.AAP_UI_DIR ? { uiDir: process.env.AAP_UI_DIR } : {}),
           contexts, approvals, rerun, traceTree, enableCodeWorkflows: codeWorkflowEnabled,
           enableLlmBrief: llmBriefEnabled,
           workers,

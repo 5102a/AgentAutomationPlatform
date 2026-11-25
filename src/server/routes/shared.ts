@@ -39,7 +39,7 @@ export interface ApiContext {
   readonly origin: string;
   readonly authority: string;
   readonly releaseSha: string | null;
-  readonly uigActiveFile: string;
+  readonly uigActiveFile: string | null;
   readonly observabilityPool: Pool | null;
   /** 工作流发现列表用的原始条目（含插件工作流，顺序即对外顺序）。 */
   readonly workflows: readonly RegisteredWorkflow[];

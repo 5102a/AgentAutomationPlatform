@@ -368,10 +368,11 @@ test('M6 /version：uig 字段逐字映射真实 uig-active.json，且既有 rel
     // 于是第二份的 `previousBundleSha256` 就是第一份（回滚目标），而不是 null。
     await seedLauncher(root);
     const first = await packUigRelease({
-      root, source: await fixtureCheckout(root, 'uig-v1', { 'dist/uig/index.html': 'v1\n' }),
+      root, source: await fixtureCheckout(root, 'uig-v1', { 'apps/uig/package.json': '{}\n', 'dist/uig/index.html': 'v1\n' }),
     });
     const second = await packUigRelease({
       root, source: await fixtureCheckout(root, 'uig-v2', {
+        'apps/uig/package.json': '{}\n',
         'dist/uig/index.html': 'v2\n', 'dist/uig/assets/app.js': 'console.log(1);\n',
       }),
     });
@@ -423,6 +424,17 @@ test('M6 /version：uig 字段逐字映射真实 uig-active.json，且既有 rel
       } finally {
         if (previousRelease === undefined) delete process.env.AAP_RELEASE_SHA;
         else process.env.AAP_RELEASE_SHA = previousRelease;
+      }
+
+      const cliOnly = await createApi(tasks, null, { port: PORT, artifactDir: uiDir, uigActiveFile: activeFile });
+      try {
+        const headers = { host: AUTHORITY };
+        const version = await cliOnly.inject({ method: 'GET', url: '/api/v1/version', headers });
+        assert.equal(version.json().uig, null);
+        const home = await cliOnly.inject({ method: 'GET', url: '/', headers });
+        assert.equal(home.json().mode, 'cli-first');
+      } finally {
+        await cliOnly.close();
       }
 
       // 指针缺失：平稳返回 null，绝不 500；既有 release 仍照常。

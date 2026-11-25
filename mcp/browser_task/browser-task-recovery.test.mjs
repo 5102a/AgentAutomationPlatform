@@ -1,0 +1,200 @@
+import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
+import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import test from 'node:test';
+import { failedBrowserTask, runBrowserTaskWithinDeadline, runCheckedBrowserTask } from './browser-task-execution.mjs';
+import { browserFailure, readBrowserTrace } from './browser-task-recovery.mjs';
+
+const input = { actions: [{ op: 'fill', id: '0-12', value: 'test-private-value' }] };
+const aborted = failedBrowserTask(browserFailure('TASK_TIMEOUT', 'browser', 'Timed out', 'agent', 'Inspect.'));
+const success = { content: [{ type: 'text', text: 'done' }], structuredContent: { answer: 'done' } };
+
+test('lost receipt blocks writes until a read-only, matching final status is available', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
+  let state = 'unknown';
+  let confirmations = 0;
+  const methods = [];
+  const site = createServer((req, res) => {
+    methods.push(req.method);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ operationId: 'order-123', state }));
+  });
+  site.listen(0, '127.0.0.1');
+  t.after(async () => {
+    site.close();
+    site.closeAllConnections();
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(site, 'listening');
+  const origin = 'http://127.0.0.1:' + site.address().port;
+  const args = {
+    goal: 'Submit order 123',
+    startUrl: origin + '/orders/123',
+    operation: { id: 'order-123', statusUrl: origin + '/status' },
+  };
+  const call = run => runCheckedBrowserTask(root, run, args, new AbortController().signal);
+  const first = await call(async (_trace, guard) => {
+    await guard.callTool('run', input, async () => {
+      const folder = path.join(root, 'operations');
+      const file = (await readdir(folder)).find(name => name.endsWith('.jsonl'));
+      const journal = await readFile(path.join(folder, file), 'utf8');
+      assert.match(journal, /"state":"dispatching"/);
+      assert.doesNotMatch(journal, /test-private-value/);
+      confirmations++;
+      return { isError: true, content: [{ type: 'text', text: 'No response after dispatch' }] };
+    });
+    assert.equal((await guard.callTool('run', input, () => assert.fail('Early write replay'))).isError, true);
+    return aborted;
+  });
+  assert.equal(first.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(first.structuredContent.error.recovery.mode, 'agent');
+  const trace = await readBrowserTrace(root, first.structuredContent.traceId);
+  assert.ok(trace.some(event => event.actions?.[0]?.id === '0-12'));
+  assert.doesNotMatch(JSON.stringify(trace), /test-private-value/);
+
+  const unknown = await call(() => assert.fail('The site has not settled the prior attempt'));
+  assert.equal(unknown.structuredContent.error.reason, 'STATUS_NOT_FINAL');
+  assert.equal(confirmations, 1);
+
+  state = 'not_applied';
+  const retry = await call(async (_trace, guard) => {
+    await guard.callTool('run', input, async () => {
+      confirmations++;
+      state = 'applied';
+      return success;
+    });
+    return success;
+  });
+  assert.equal(retry.structuredContent.effect, 'applied');
+  assert.deepEqual(methods, ['GET', 'GET', 'GET']);
+  assert.equal(confirmations, 2);
+  assert.equal((await call(() => assert.fail('Applied writes cannot replay'))).structuredContent.effect, 'applied');
+});
+
+test('concurrent retries are excluded; a stale reference rejected before dispatch is recoverable', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const args = { goal: 'Update record A', startUrl: 'https://example.test/record' };
+  const call = run => runCheckedBrowserTask(root, run, args, new AbortController().signal);
+  const active = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const first = call(async (_trace, guard) => {
+    active.resolve();
+    await release.promise;
+    await guard.callTool('run', input, async () => ({
+      isError: true, content: [{ type: 'text', text: 'TARGET_IDENTITY_CHANGED (0 actions dispatched): stale' }],
+    }));
+    assert.equal(guard.dispatched(), false);
+    return failedBrowserTask(guard.lastError());
+  });
+  try {
+    await active.promise;
+    const concurrent = await call(() => assert.fail('Concurrent writer started'));
+    assert.equal(concurrent.structuredContent.error.code, 'OPERATION_BUSY');
+  } finally {
+    release.resolve();
+    await first;
+  }
+  assert.equal((await first).structuredContent.error.code, 'TARGET_IDENTITY_CHANGED');
+  assert.equal((await call(async () => success)).isError, undefined);
+});
+
+test('protected batches fail before dispatch and the next action checks authoritative status', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
+  let writes = 0;
+  let reads = 0;
+  const site = createServer((req, res) => {
+    assert.equal(req.method, 'GET');
+    reads++;
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ operationId: 'single', state: 'applied' }));
+  });
+  site.listen(0, '127.0.0.1');
+  t.after(async () => {
+    site.close();
+    site.closeAllConnections();
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(site, 'listening');
+  const origin = 'http://127.0.0.1:' + site.address().port;
+  const args = { goal: 'Save once', startUrl: origin, operation: { id: 'single', statusUrl: origin } };
+  const result = await runCheckedBrowserTask(root, async (_trace, guard) => {
+    const activate = { op: 'click', id: '0-12' };
+    const dispatched = () => { writes++; return success; };
+    const duplicate = await guard.callTool('run', { actions: [activate, activate] }, dispatched);
+    assert.equal(duplicate.structuredContent.error.code, 'WRITE_BATCH_REQUIRES_SINGLE_ACTION');
+    assert.equal(guard.dispatched(), false);
+    assert.equal(writes, 0);
+    await guard.callTool('run', { actions: [activate] }, dispatched);
+    const later = await guard.callTool('run', { actions: [activate] }, dispatched);
+    assert.match(later.content[0].text, /OPERATION_ALREADY_APPLIED/);
+    return success;
+  }, args, new AbortController().signal);
+  assert.equal(result.structuredContent.effect, 'applied');
+  assert.equal(writes, 1);
+  assert.equal(reads, 1);
+});
+
+test('deadline returns while cleanup still owns the write lock', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const args = { goal: 'Confirm once', startUrl: 'https://example.test/form' };
+  const signal = new AbortController();
+  const called = Promise.withResolvers();
+  const close = Promise.withResolvers();
+  const runs = runBrowserTaskWithinDeadline(root, async (_trace, guard) => {
+    await guard.callTool('run', input, async () => success);
+    called.resolve();
+    await close.promise;
+    return { ...aborted, structuredContent: { ...aborted.structuredContent, tabCleanup: { status: 'closed' } } };
+  }, args, signal.signal, { budgetMs: 5000 });
+  try {
+    await called.promise;
+    signal.abort();
+    const first = await runs;
+    assert.equal(first.structuredContent.error.effect, 'unknown');
+    assert.equal(first.structuredContent.tabCleanup.status, 'pending');
+    const busy = await runCheckedBrowserTask(root, () => assert.fail('Cleanup still owns the lock'), args, new AbortController().signal);
+    assert.equal(busy.structuredContent.error.code, 'OPERATION_BUSY');
+    assert.equal(busy.structuredContent.error.previousTraceId, first.structuredContent.traceId);
+  } finally {
+    close.resolve();
+    for (let i = 0; i < 100; i++) {
+      if (!(await readdir(path.join(root, 'operations'))).some(file => file.endsWith('.lock'))) break;
+      await new Promise(resolve => setTimeout(resolve, 10));
+    }
+  }
+  const blocked = await runCheckedBrowserTask(root, () => assert.fail('No authoritative result'), args, new AbortController().signal);
+  assert.equal(blocked.structuredContent.error.reason, 'AUTHORITATIVE_STATUS_REQUIRED');
+});
+
+test('unverified cleanup allows positive reconciliation but still blocks replay on a negative result', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
+  let state = 'not_applied';
+  const site = createServer((req, res) => {
+    assert.equal(req.method, 'GET');
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ operationId: 'cleanup', state }));
+  });
+  site.listen(0, '127.0.0.1');
+  t.after(async () => {
+    site.close();
+    site.closeAllConnections();
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(site, 'listening');
+  const origin = 'http://127.0.0.1:' + site.address().port;
+  const args = { goal: 'Save once', startUrl: origin, operation: { id: 'cleanup', statusUrl: origin } };
+  const call = run => runCheckedBrowserTask(root, run, args, new AbortController().signal);
+  const first = await call(async (_trace, guard) => {
+    await guard.callTool('run', input, async () => success);
+    return { ...aborted, structuredContent: { ...aborted.structuredContent, tabCleanup: { status: 'unverified' } } };
+  });
+  assert.equal(first.structuredContent.error.reason, 'CLEANUP_NOT_CONFIRMED');
+  const again = await call(() => assert.fail('The previous browser may still write'));
+  assert.equal(again.structuredContent.error.reason, 'CLEANUP_NOT_CONFIRMED');
+  state = 'applied';
+  const applied = await call(() => assert.fail('Positive proof needs no writer'));
+  assert.equal(applied.structuredContent.effect, 'applied');
+});

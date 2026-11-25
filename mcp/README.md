@@ -21,7 +21,7 @@ aap mcp serve aap_browser_use
 
 MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mcp.json)。旧 CLI 名称 `browser_task` 可用作兼容别名。重新安装会迁移 AAP 管理的客户端注册。
 
-支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供 **4 个职责互斥的工具**（避免把简单读取或截图都塞进重型多步循环）：
+支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供五个工具。
 
 | 工具 | 内部子模型 | 典型耗时 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- | --- |
@@ -29,10 +29,47 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | `browser_extract` | 无 | `~0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（可复用登录态） | 严格只读，不做点击/填表交互、不截图 |
 | `browser_inspect` | 无 | `~0.7s` | UI 验收、按 CSS 选择器/坐标绘制编号 Bug 标注并输出无损 PNG 截图 | 单页视觉检查与标注，不做多步交互 |
 | `browser_task` | 有（默认 `deepseek-v4.1-flash`） | `~6–20s` | 多步自治操作（填表/筛选/跳转/跨页排查/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
+| `browser_trace` | 无 | 本机文件读取 | 根据 `traceId` 核对浏览器轨迹、失败和对账 | 只读本机记录 |
 
-所有工具在已配对 Chrome Profile 下均将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页（不触碰用户现有页面；传 `keepOpen: true` 可保留）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
+浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页（不触碰用户现有页面；传 `keepOpen: true` 可保留）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
 
-`browser_task` 会并行准备模型连接和起始页，在独立 Chrome 或 Stagehand 配对会话中将首屏快照交给模型。同页已知目标可批量执行，导航或动作批次成功后会返回新快照。跨页操作使用当前页面的 ID，独立浏览器遇到异步内容时也可按页面状态等待。`modelRequests`、`usage` 与 `timings` 可用于对比往返次数、token 和耗时。前台任务完成后会立即清理，想继续查看可设 `keepOpen: true`。
+`browser_task` 会并行准备模型连接和起始页，在独立 Chrome 或 Stagehand 配对会话中将首屏快照交给模型。同页已知目标可批量执行，导航或动作批次成功后会返回新快照。跨页操作使用当前页面的 ID，独立浏览器遇到异步内容时也可按页面状态等待。`modelRequests`、`usage` 与 `timings` 可用于对比往返次数、token 和耗时。独立会话以无头模式运行。已配对会话只在已有 Chrome 窗口内创建后台任务标签，保留当前窗口层级和选中的标签。需要观看时可手动选中 AAP 任务标签，想在完成后继续查看可设 `keepOpen: true`。
+
+Stagehand 配对会话遇到较大的页面快照时，会优先返回唯一的主内容区及其元素 ID。需要操作全局菜单或查看其他区域时，内部 Agent 可以请求 `snapshot({full:true})`。可用 `run({follow: 链接 ID})` 在当前标签页直接打开已观察并核对过的站内链接，得到新页面快照。点击普通链接时也会短暂等待实际导航。
+
+操作默认显示虚拟光标。点击过程中不会描绘交互元素边框，UI 截图标注仍可显式请求。DeepSeek V4.1 Flash 使用单独的浏览器系统提示词，按已观察状态取证、批量操作和恢复失败。
+
+### 单任务并发
+
+省略 `parallel` 时保持单实例执行。只读验收可传 `parallel: { instances: 3, strategy: "race" }`，取首个完整结果并取消其余副本。需要交叉验证时传 `strategy: "verify"`。两个实例须一致，三个实例须至少两个答案一致。工具会规范化 JSON 对象键顺序和字符串空白。建议在目标中指定稳定的答案格式。未达到一致时返回各副本结果和来源，供调用方核对。
+
+传入 `strategy: "auto"` 时，普通只读任务先启动一个副本。首屏超过 3.5 秒仍未取得证据，或之后 6.5 秒没有新页面证据时启动备份。没有其他副本在运行且遇到明确失败时立即补位。首路出现 502、503 或 504 且站点未返回 Retry-After 时，也会提前启动一个备份。最多使用 `instances` 个副本。完成后取消运行中的副本，标记未启动的副本为 `skipped`。混合任务配置多个副本时，自动路由要求预查多数一致再启动执行阶段。回执的 `parallel.route`、`replicas[].trigger` 和 `startedAfterMs` 可用来核对实际行为。
+
+需要提交、保存或其他状态变更时，将总任务放在 `goal`，将并发的只读部分放在 `parallel.readOnlyGoal`。预查成功后，服务将证据交给唯一执行实例，按顺序执行原任务。预查失败时结束本次调用。执行阶段出现不确定状态时由该阶段返回结果，调度器不会重新发起写任务。
+
+只读副本用互相独立的无头浏览器会话，支持观察、截图和按已观察的链接导航，拦截非 GET/HEAD HTTP 请求并禁用 Service Worker 和 WebSocket。调用方应选择可安全读取的站点，因为网站仍可能在 GET 请求中改变状态。需要复用登录态时，可用于混合任务的单实例执行阶段，或省略并发参数走单实例。`visible` 和 `keepOpen` 也只适用于单实例的已配对执行。返回的 `parallel` 字段包含策略、一致的副本编号和每个副本的状态。
+
+
+### 写操作恢复与轨迹
+
+调用方用一个稳定的 `operation.id` 标识一项业务变更，例如 `order-123-confirm`。同时传入与 `startUrl` 同源的 `operation.statusUrl`。状态接口只接受只读核验，MCP 使用 GET 请求并核对返回的 `operationId`。接口以站点的权威业务记录为准，响应格式如下。
+
+```json
+{ "operationId": "order-123-confirm", "state": "applied" }
+```
+
+`applied` 表示已完成，`not_applied` 表示确认未生效且没有仍可能生效的请求，`unknown` 表示尚不能下结论。状态请求独立于 Chrome，不携带浏览器 Cookie，不跟随重定向。MCP 在发动作前持久化意图。声明了 `operation` 的任务，每次只派发一个页面动作，下一次派发前会检查业务状态。回执丢失时，后续调用必须沿用原 `operation.id`、目标、状态地址及 Profile。确认已生效时直接返回结果。只有明确未生效才进入下一次执行。未提供 `operation` 时，仍会记住同一目标、原始任务和 Profile 的未确认动作，拒绝直接重放。业务写任务应始终传入稳定操作 ID，便于让不同 Agent 对齐同一操作。
+
+| 回执情况 | 上层 Agent 的下一步 |
+| --- | --- |
+| `TARGET_IDENTITY_CHANGED` / `TARGET_UNAVAILABLE` 且 `effect: "not_dispatched"` | 查询轨迹，重新读取页面，根据业务记录身份定位目标。可用 `recoveryHint` 提供已观察到的替代路径，并沿用原任务参数。 |
+| `TASK_TIMEOUT_OR_CANCELLED` / `BROWSER_EXECUTION_FAILED` 且未发出动作 | 检查轨迹，在站点、模型网关或工具可用后重试，或改变读取路径。 |
+| `RECONCILIATION_REQUIRED` 且 `recovery.mode: "agent"` | 使用相同参数调用 `browser_task`。MCP 先只读对账。站点持续无法给出终态时，再升级人工。 |
+| `WRITE_BATCH_REQUIRES_SINGLE_ACTION` | 按当前快照一次派发一个动作，先读取上一步结果。 |
+| `OPERATION_BUSY` | 等待原调用，查看其轨迹和结果。 |
+| `recovery.mode: "human"` | 按 `recovery.action` 处理登录、MFA、验证码、权限、配对或持久记录故障。缺少权威状态时由操作方核对业务记录，再决定如何完成该操作。 |
+
+失败回执包含 `error.code`、`stage`、`effect`、`recovery.mode` 和 `recovery.action`。有轨迹时可用 `browser_trace({traceId})` 读取最近 100 个事件。配置旁的 `browser-recovery` 目录保留任务轨迹及写操作记录，跨 MCP 重启可查。轨迹记录时间、动作类型、快照引用、页面同源与路径指纹、调用结果和对账结果。输入值、Cookie、查询参数和页面正文不写入轨迹。界面缺少可区分的目标证据时刷新快照或换路径。受保护动作使用当前页面的结构化动作，依赖受信任硬件点击或跨域 iframe 的操作可能需要改走站点支持的操作入口。多步骤业务交付分别为各项写操作传稳定 ID。达到任务截止时间时立即返回超时回执。若 `tabCleanup.status` 为 `pending`，浏览器仍在清理，由原调用继续持有锁。关闭无法确认时仍可只读判定已生效，确认未生效也要等到旧执行器安全停止。进程异常退出后，匹配的持久记录可用于只读确认已生效，遗留锁继续阻止新写入。
 
 运行配置默认放在用户目录下的 `~/.local/share/aap/mcp/browser_task/local.json`，也可用 `AAP_BROWSER_TASK_CONFIG` 指定。参考 [配置示例](browser_task/local.example.json)：
 - **Windows**：需要配置 `pythonw`（用于经 `stdio.pyw` 隐藏控制台启动子进程）。
@@ -42,7 +79,20 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 Stagehand MCP facade 源自 Browserbase 的固定提交 `9a5b63d18b1d2fab7e118332324f85567fc5e8b7`，本目录保留了原许可证和本机启动、光标、窗口保留的适配。[许可证](browser_task/stagehand/LICENSE)
 
-校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs mcp/browser_task/platform.test.mjs mcp/browser_task/stagehand-native.test.mjs`。
+校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs mcp/browser_task/platform.test.mjs mcp/browser_task/stagehand-native.test.mjs mcp/browser_task/browser-task-recovery.test.mjs`。
+
+
+### 浏览器 MCP 端到端回归
+
+优化策略、并发、任务提示词或浏览器执行时，运行同一套[端到端测试](browser_task/test/browser-task.e2e.test.mjs)。
+
+- Windows 用 `pythonw.exe scripts/windows.pyw test:browser-mcp` 隐藏执行。输出追加到 `.local/launcher.log`。
+- macOS 和 Linux 用 `pnpm run test:browser-mcp`。Node 版本沿用根目录 `package.json`。
+- 安装 MCP 锁定依赖后即可使用 SDK 附带的 CLI。Chrome 或 Chromium 在非默认路径时设置 `AAP_BROWSER_E2E_CHROME`，需要自选 Claude CLI 时设置 `AAP_BROWSER_E2E_CLAUDE`。
+
+测试实际启动 MCP 服务、Claude Agent SDK 和无头 Chrome。测试页和可重复的流式模型替身都在本机回环接口，临时配置和浏览器目录逐次隔离。网页、Chrome 和模型网关均无需登录或 API Key。模型替身按实际浏览器证据发出工具调用，包括页面快照、表单操作、跨页导航和截图。
+
+套件覆盖单次读取、表单交互、跨页视觉质检，同一 MCP 客户端并发调用、三路竞速、交叉验证及分歧、自动补路、并发查验后单次写入、节点复用拦截，以及回执超时和重启后的只读对账。验收断言检查页面数据、真实请求次数和顺序、停止剩余副本、工具轨迹和持久化回执。日志提供模型请求次数、测试用 token、耗时及副本状态，便于比较执行开销。具备登录态的配对 Profile 和真实模型的答案质量单独验收。
 
 ### 已有 Chrome Profile 的一次配对（Windows / macOS / Linux，支持多 Profile）
 
@@ -57,12 +107,6 @@ node mcp/browser_task/manage-stagehand-native.mjs unpair <providerName|--all>
 node mcp/browser_task/manage-stagehand-native.mjs reassign <providerName> "<Profile N>"
 ```
 
-### 旧版 Playwright 扩展接入
+### 旧版 Playwright Profile 迁移
 
-用 Playwright 扩展管理页提供的 Profile 专属令牌，保存在 AAP 用户目录的 `secrets/` 下。令牌只由本机 Provider 读取。配置 `browserProviders` 中的 `name`、`profileDirectoryName`、`tokenFile` 和 `origins`。可用 `default: true` 让未匹配站点也优先使用这个已配对的 Profile。令牌失效时需要重新配对。
-
-准备服务依赖后，在仓库根目录运行 `node mcp/browser_task/pair.mjs ai`。在 `ai` Profile 出现 Playwright 扩展的授权页时，对 `AAP Stagehand 配对 (ai)` 点一次「允许」。配对命令会再用已登记的令牌自动连一次，验证成功后在令牌旁写入 `.stagehand.json` 绑定记录。原令牌保留在用户目录，绑定记录保存 Profile 和令牌指纹。
-
-此后该 Provider 用 Stagehand 3.7.4 处理任务，Playwright 扩展负责连接该 Profile、保留登录态和分配任务标签页。自动连接沿用已验证的令牌，后续服务启动时从磁盘读取绑定。更换 Profile 或令牌后重新运行配对命令。未配对 Stagehand 的 Provider 使用现有 Playwright 路径。独立浏览器继续用 Stagehand 4.4。任务结果中的 `browserSession.engine` 与 `stagehandVersion` 标明是否命中 Stagehand 配对。
-
-[Playwright 配对说明](https://github.com/microsoft/playwright/blob/main/packages/extension/README.md) · [Stagehand 浏览器接入](https://docs.stagehand.dev/v4/configuration/browser#connecting-over-cdp)
+旧版 Playwright 扩展连接可能启动可见 Chrome。将值守任务的 Profile 迁移为 AAP Stagehand Runtime 配对，或用 `session: "isolated"` 启动无头 Chrome。

@@ -74,12 +74,15 @@ function connect() {
 
 const allowed = /^(Accessibility|CSS|DOM|DOMSnapshot|Emulation|Input|Page|Runtime)\./;
 const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);
-async function respond(port, { id, op, task, method, params, sessionId, background, keepOpen }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen }) {
   try {
     let result = {};
     if (op === 'open') {
       if (tabs.has(task)) throw new Error('Task tab already exists');
-      const { id: tabId, windowId } = await chrome.tabs.create({ url: 'about:blank', active: !background });
+      const current = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+      const windowId = current?.id;
+      if (!Number.isInteger(windowId) || windowId < 0) throw new Error('Open an existing Chrome window for this paired profile first.');
+      const { id: tabId } = await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
       const tab = { id: tabId, children: new Set(), popups: new Set() };
       if (native !== port) {
         await chrome.tabs.remove(tabId);
@@ -88,7 +91,6 @@ async function respond(port, { id, op, task, method, params, sessionId, backgrou
       tabs.set(task, tab);
       await groupTaskTab(tabId, windowId);
       try {
-        if (!background) await chrome.windows.update(windowId, { focused: true });
         await chrome.debugger.attach({ tabId }, '1.3');
         const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo');
         result = { targetInfo };
@@ -104,7 +106,9 @@ async function respond(port, { id, op, task, method, params, sessionId, backgrou
       if ((!allowed.test(method) && !['Network.enable', 'Network.disable', 'Target.setAutoAttach'].includes(method)) || denied.has(method)) {
         throw new Error('Command unavailable in this task tab: ' + method);
       }
-      result = await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), method, params || {});
+      if (method !== 'Page.bringToFront') {
+        result = await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), method, params || {});
+      }
     } else {
       throw new Error('Unknown AAP request');
     }

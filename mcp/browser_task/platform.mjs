@@ -326,5 +326,7 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
     answer: data.answer ?? raw,
     sources,
     findings,
+    ...(typeof data.completed === 'boolean' && data.answer != null && { completed: data.completed }),
+    ...(['login', 'mfa', 'captcha', 'permission'].includes(data.blocked) && { blocked: data.blocked }),
   };
 }

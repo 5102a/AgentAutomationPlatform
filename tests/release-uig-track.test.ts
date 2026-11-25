@@ -82,7 +82,7 @@ async function makeGitSource(
 ): Promise<{ dir: string; head: string }> {
   const dir = join(root, subdir);
   await mkdir(dir, { recursive: true });
-  for (const [rel, body] of Object.entries(uigFiles)) {
+  for (const [rel, body] of Object.entries({ 'apps/uig/package.json': '{}\n', ...uigFiles })) {
     const full = join(dir, ...rel.split('/'));
     await mkdir(dirname(full), { recursive: true });
     await writeFile(full, body, 'utf8');

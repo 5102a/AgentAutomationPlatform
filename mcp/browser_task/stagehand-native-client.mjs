@@ -31,7 +31,7 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     await setTimeout(500, undefined, { signal });
   }
   if (!origin) throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile.');
-  const response = await fetch(origin + '/tasks', { method: 'POST', headers: { ...headers, 'aap-background': config.background ? '1' : '0' }, signal });
+  const response = await fetch(origin + '/tasks', { method: 'POST', headers: { ...headers, 'aap-background': '1' }, signal });
   const task = await response.json();
   if (!response.ok) throw new Error(task.error || 'AAP Stagehand could not create a task.');
   if (!/^[a-f0-9-]{36}$/.test(task.id) || !/^[a-f0-9]{64}$/.test(task.key)) throw new Error('Invalid AAP Stagehand task.');

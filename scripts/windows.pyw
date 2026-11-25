@@ -515,8 +515,8 @@ def active_uig_release(verify):
     return {"bundleSha256": bundle, "folder": folder, "ui": ui}
 
 
-def run(args, log, **kwargs):
-    return subprocess.run(args, cwd=ROOT, env=ENV, stdin=subprocess.DEVNULL,
+def run(args, log, *, env=ENV, **kwargs):
+    return subprocess.run(args, cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
                           stdout=log, stderr=subprocess.STDOUT,
                           creationflags=NO_WINDOW, **kwargs)
 
@@ -1348,7 +1348,9 @@ class Supervisor:
             self.startup_run(node_command(self.config, *args), "release verification")
 
         release = active_release(verify)
-        uig_release = active_uig_release(verify)
+        # A standalone bundle only overrides a backend that declares a UI entry.
+        uig_release = active_uig_release(verify) if release and release["ui"] else None
+        self.env.pop("AAP_UI_DIR", None)
         if release:
             self.env.update({"AAP_RELEASE_SHA": release["sha"], "AAP_RELEASE_ROOT": str(release["folder"])})
             self.state["release"] = release["sha"]
@@ -1763,11 +1765,12 @@ def run_tool(mode, args, log):
     if mode == "build":
         run(tool_node(config, ROOT / "node_modules/typescript/lib/tsc.js", "--build", "tsconfig.build.json"),
             log, check=True)
-    elif mode == "test":
-        argv = shlex.split(json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"]["test"])
+    elif mode in ("test", "test:browser-mcp"):
+        argv = shlex.split(json.loads((ROOT / "package.json").read_text(encoding="utf-8"))["scripts"][mode])
         if argv[:2] != ["node", "--test"]:
             raise RuntimeError("package.json test must use the Node test runner")
-        run(tool_node(config, *argv[1:]), log, check=True)
+        test_env = {**ENV, "AAP_RSI_PYTHONW": sys.executable} if mode == "test:browser-mcp" else ENV
+        run(tool_node(config, *argv[1:]), log, env=test_env, check=True)
     elif mode == "release":
         run(tool_node(config, ROOT / "scripts/aap-release.mjs", *args), log, check=True)
     elif mode in ("backup", "restore"):

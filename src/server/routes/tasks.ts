@@ -10,6 +10,7 @@ import type {
   RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStep,
   TaskTreeNode, TaskTreeView, TraceTreeOptions, TraceTreeSnapshotView, WriteSharedContextRequest,
 } from '@aap/sdk';
+import { TASK_ID_PREFIX_PATTERN } from '@aap/sdk';
 import type { ApprovalRecord } from '../../postgres/approvals.ts';
 import { ContextAccessDenied, ContextMissing, type SharedContextRecord } from '../../postgres/context.ts';
 import { TaskConflict, TaskMissing } from '../../postgres/tasks.ts';
@@ -31,6 +32,7 @@ import {
 // ---------------------------------------------------------------------------
 
 const idParams = Type.Object({ id: uuid });
+const idPrefixParams = Type.Object({ idPrefix: Type.String({ pattern: TASK_ID_PREFIX_PATTERN }) });
 const approvalIdParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }) });
 const taskContextItemParams = Type.Object({
   id: uuid,
@@ -303,6 +305,9 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
   const { tasks, registry, contexts, approvals, rerun, traceTree, options } = context;
 
   app.get(`${prefix}/tasks`, async (_, reply) => noStore(reply).send(await tasks.list()));
+  app.get<{ Params: Static<typeof idPrefixParams> }>(`${prefix}/tasks/by-prefix/:idPrefix`, {
+    schema: { params: idPrefixParams },
+  }, async (request, reply) => noStore(reply).send(await tasks.findByIdPrefix(request.params.idPrefix)));
   app.post<{ Body: Submit }>(`${prefix}/tasks`, { schema: { body: submitBody } }, async (request, reply) => {
     const selected = registry.get(request.body.workflow);
     if (!selected) return reply.code(400).send({ message: '当前服务未注册该工作流。' });

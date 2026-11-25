@@ -1,0 +1,105 @@
+import { browserFailure, readOperationStatus, safeTraceUrl } from './browser-task-recovery.mjs';
+import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
+
+const actionSchema = RefActionSchema.array().min(1).max(10);
+const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.test(id) ? id.trim() : undefined;
+
+const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
+
+export function guardBrowserTools(trace, ledger, operation, signal) {
+  let unresolved = false;
+  let pending = false;
+  let dispatched = false;
+  let lastError;
+  let verifiedApplied = false;
+  let writeFinished;
+  const callTool = async (name, input, handler, taskSignal = signal) => {
+    taskSignal.throwIfAborted();
+    const writes = name === 'run' && Object.hasOwn(input, 'actions');
+    const parsed = writes ? actionSchema.safeParse(input.actions) : undefined;
+    if (parsed && !parsed.success) {
+      return { isError: true, content: [{ type: 'text', text: 'INVALID_ACTION: Use one to ten supported actions with current snapshot IDs.' }] };
+    }
+    const actions = parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
+    if (actions?.length > 1) {
+      const activations = parsed.data.filter(({ op }) => op === 'click' || op === 'press')
+        .map(({ id }) => normalizeSnapshotId(id).split('-').at(-1));
+      if (operation || activations.length !== new Set(activations).size) {
+        const error = browserFailure('WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'dispatch',
+          'A protected operation accepts one action per dispatch. Repeated activations of the same target are also blocked.',
+          'agent', 'Send one action using the current snapshot. Read its result before attempting the next action.');
+        lastError = error;
+        await trace.record('tool_rejected', { tool: name, actions, error: error.code });
+        return { isError: true, content: [{ type: 'text', text: JSON.stringify(error) }], structuredContent: { error } };
+      }
+    }
+    if ((name === 'run' && (pending || unresolved)) || (writes && verifiedApplied)) {
+      const detail = browserFailure('RECONCILIATION_REQUIRED', 'dispatch', 'A browser action may still have changed state.',
+        operation?.statusUrl ? 'agent' : 'human',
+        operation?.statusUrl ? 'Call browser_task again using the same operation ID to reconcile before any new write.'
+          : 'Check the business record in the site before sending another write.', 'unknown');
+      return { isError: true, content: [{ type: 'text', text: JSON.stringify(detail) }], structuredContent: { error: detail } };
+    }
+    // A timeout across a batch cannot prove which action reached the page.
+    if (writes) {
+      pending = true;
+      writeFinished = Promise.withResolvers();
+    }
+    const started = performance.now();
+    try {
+      await trace.record('tool_started', { tool: name, actions, url: safeTraceUrl(input.url), follow: traceRef(input.follow) });
+      if (writes && dispatched && operation?.statusUrl) {
+        const status = await readOperationStatus(operation, taskSignal);
+        await trace.record('reconciliation_between_actions', status);
+        if (status.state !== 'not_applied') {
+          verifiedApplied = status.state === 'applied';
+          unresolved = !verifiedApplied;
+          if (verifiedApplied) await ledger.set('applied');
+          return { isError: true, content: [{ type: 'text', text: verifiedApplied
+            ? 'OPERATION_ALREADY_APPLIED: The authoritative read confirmed this operation. Do not dispatch another action.'
+            : 'RECONCILIATION_REQUIRED: No authoritative proof that this business operation is safe to continue.' }] };
+        }
+      }
+      taskSignal.throwIfAborted();
+      if (writes) {
+        await ledger.set('dispatching', { actions });
+        await trace.record('dispatch_intent_persisted', { tool: name, actions });
+      }
+      taskSignal.throwIfAborted();
+      const response = await handler();
+      taskSignal.throwIfAborted();
+      const target = response.isError && targetError.exec(response.content?.[0]?.text ?? '');
+      const rejected = target && Number(target[2]) === 0;
+      if (writes) {
+        if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
+        else dispatched = true;
+        if (response.isError && !rejected) unresolved = true;
+      }
+      lastError = response.isError
+        ? target
+          ? browserFailure(target[1], 'target', target[1] === 'TARGET_IDENTITY_CHANGED'
+            ? 'The snapshot reference no longer identifies the same page record.'
+            : 'The checked page target cannot be operated in its current state.',
+          'agent', 'Read a fresh snapshot, locate the same business record, and reconsider the next action.', rejected && !dispatched ? 'not_dispatched' : 'unknown')
+          : browserFailure('BROWSER_TOOL_FAILED', 'browser', 'The browser tool did not return a successful result.',
+            'agent', 'Inspect the trace and use another observed route if the operation has no unconfirmed effect.')
+        : writes ? undefined : lastError;
+      await trace.record('tool_result', {
+        tool: name, durationMs: Math.round(performance.now() - started), ok: !response.isError,
+        ...(lastError && { error: lastError.code }), ...(target && { actionsDispatched: Number(target[2]) }),
+      });
+      return response;
+    } catch (error) {
+      if (writes) unresolved = true;
+      await trace.record('tool_interrupted', { tool: name, durationMs: Math.round(performance.now() - started) }).catch(() => {});
+      throw error;
+    } finally {
+      if (writes) {
+        pending = false;
+        writeFinished.resolve();
+      }
+    }
+  };
+  return { callTool, dispatched: () => dispatched || pending || unresolved, uncertain: () => pending || unresolved,
+    settled: () => writeFinished?.promise, lastError: () => lastError };
+}
