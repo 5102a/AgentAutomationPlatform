@@ -45,7 +45,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 ### 1. 平台状态（终端实时 DAG）与工作流发现
 
 ```text
-aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--limit N] [--all] [--json]
+aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap version [--json]
 aap observability [--json]
@@ -54,7 +54,7 @@ aap workflow list [--json]
 aap workflow show <workflowId> [--json]
 ```
 
-> 说明：`aap status` 直接在终端渲染任务委派树与步骤 DAG（`●` 运行、`◉` 待验收、`○` 排队、`✓` 完成、`✗` 失败、`⊘` 退回）；加 `--watch`（或 `-w`）后按 `--interval`（默认 `1500ms`）在 shell 中实时清屏刷新，`--watch --json` 则按 **NDJSON** 每次刷新输出一行快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。
+> 说明：`aap status` 直接在终端渲染任务委派树与步骤 DAG（`●` 运行、`◉` 待验收、`○` 排队、`✓` 完成、`✗` 失败、`⊘` 退回）；加 `--watch`（或 `-w`）后按 `--interval`（默认 `1500ms`）在 shell 中实时清屏刷新，`--watch --json` 则按 **NDJSON** 每次刷新输出一行快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。只取一次状态可省略 `--watch`。
 
 ### 2. 任务全生命周期
 

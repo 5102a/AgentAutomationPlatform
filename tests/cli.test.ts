@@ -424,15 +424,15 @@ test('runCli：覆盖全部控制面命令域（status DAG / --watch / inbox / a
   let reads = 0;
   let failAt = 1;
   const unstableFetch: typeof fetch = (input, init) => {
-    if (new URL(String(input)).pathname === '/api/v1/tasks' && ++reads === failAt) {
-      return Promise.resolve(Response.json({ message: '任务列表查询失败' }, { status: 503 }));
+    if (new URL(String(input)).pathname === '/api/v1/observability' && ++reads === failAt) {
+      return Promise.resolve(Response.json({ message: '状态观测查询失败' }, { status: 503 }));
     }
     return mockFetch(input, init);
   };
   const failed = capture();
-  assert.equal(await runCli(['status', '--watch', '--json'], { ...failed, fetch: unstableFetch }), EXIT_API_SERVER);
+  assert.equal(await runCli(['status', '--watch', '--json', '--max-ticks', '1'], { ...failed, fetch: unstableFetch }), EXIT_API_SERVER);
   assert.equal(failed.out, '');
-  assert.match(failed.err, /任务列表查询失败/);
+  assert.match(failed.err, /状态观测查询失败/);
 
   reads = 0;
   failAt = 2;
@@ -442,7 +442,7 @@ test('runCli：覆盖全部控制面命令域（status DAG / --watch / inbox / a
   }), EXIT_OK);
   const [first, stale, recovered] = recovering.out.trim().split('\n').map(line => JSON.parse(line));
   assert.equal(first.entries.length, 1);
-  assert.deepEqual(stale, { ...first, error: '任务列表查询失败' });
+  assert.deepEqual(stale, { ...first, error: '状态观测查询失败' });
   assert.equal(recovered.entries[0].task.id, sampleTaskId);
   assert.equal(recovered.error, undefined);
 });
