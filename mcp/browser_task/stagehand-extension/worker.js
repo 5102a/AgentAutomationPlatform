@@ -127,7 +127,7 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
     const data = await identity();
     data.token ??= randomKey();
     await chrome.storage.local.set({ identity: data });
-    send({ type: 'approve', ...data });
+    send({ type: 'approve', ...data, ...(request.provider ? { provider: request.provider } : {}) });
     return new Promise(resolve => {
       const port = native;
       const onReply = message => {

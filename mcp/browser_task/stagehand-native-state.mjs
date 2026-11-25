@@ -1,5 +1,6 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { link, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 
 export const nativeHostName = 'com.aap.stagehand';
@@ -7,6 +8,35 @@ export function nativeFiles(configFile, provider) {
   if (!/^[A-Za-z0-9_-]{1,40}$/.test(provider)) throw new Error('Invalid Stagehand provider name.');
   const prefix = path.join(path.dirname(configFile), 'stagehand-native-' + provider);
   return { pairing: prefix + '.json', endpoint: prefix + '.endpoint.json' };
+}
+export function extensionIdFromManifestKey(key) {
+  return createHash('sha256').update(Buffer.from(key, 'base64')).digest('hex').slice(0, 32)
+    .replace(/./g, digit => String.fromCharCode(97 + parseInt(digit, 16)));
+}
+export function posixNativeMessagingDirs(platform = process.platform, home = homedir()) {
+  if (platform === 'darwin') {
+    return [
+      path.join(home, 'Library/Application Support/Google/Chrome/NativeMessagingHosts'),
+      path.join(home, 'Library/Application Support/Chromium/NativeMessagingHosts'),
+    ];
+  }
+  if (platform === 'linux') {
+    return [
+      path.join(home, '.config/google-chrome/NativeMessagingHosts'),
+      path.join(home, '.config/chromium/NativeMessagingHosts'),
+    ];
+  }
+  return [];
+}
+export function shellQuote(value) {
+  return `'${String(value).replaceAll("'", "'\\''")}'`;
+}
+export function renderPosixNativeLauncher(nodePath, hostScript, configFile, providerName) {
+  return [
+    '#!/bin/sh',
+    `exec ${shellQuote(nodePath)} ${shellQuote(hostScript)} ${shellQuote(configFile)} ${shellQuote(providerName)}`,
+    '',
+  ].join('\n');
 }
 export async function readState(filename) {
   try { return JSON.parse(await readFile(filename, 'utf8')); }

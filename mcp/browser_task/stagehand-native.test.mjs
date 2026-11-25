@@ -1,9 +1,19 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
-import { nativeFiles, readState, writeState } from './stagehand-native-state.mjs';
+import { fileURLToPath } from 'node:url';
+import {
+  extensionIdFromManifestKey,
+  nativeFiles,
+  posixNativeMessagingDirs,
+  readState,
+  renderPosixNativeLauncher,
+  writeState,
+} from './stagehand-native-state.mjs';
 
 test('native browser pairing is isolated by provider and cannot be overwritten by a new approval', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-pairing-'));
@@ -23,6 +33,113 @@ test('native browser pairing is isolated by provider and cannot be overwritten b
     await writeState(ai.endpoint, { port: 10241 });
     assert.deepEqual(await readState(ai.endpoint), { port: 10241 });
     assert.equal(await readState(other.pairing), null);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test('POSIX native host helpers derive extension ID, manifest dirs, and safely quoted launcher', () => {
+  const id = extensionIdFromManifestKey(Buffer.from('test-key').toString('base64'));
+  assert.match(id, /^[a-p]{32}$/);
+  assert.deepEqual(posixNativeMessagingDirs('darwin', '/Users/dev'), [
+    '/Users/dev/Library/Application Support/Google/Chrome/NativeMessagingHosts',
+    '/Users/dev/Library/Application Support/Chromium/NativeMessagingHosts',
+  ]);
+  assert.deepEqual(posixNativeMessagingDirs('linux', '/home/dev'), [
+    '/home/dev/.config/google-chrome/NativeMessagingHosts',
+    '/home/dev/.config/chromium/NativeMessagingHosts',
+  ]);
+  assert.deepEqual(posixNativeMessagingDirs('win32', 'C:\\Users\\dev'), []);
+  const script = renderPosixNativeLauncher('/usr/local/bin/node', "/tmp/a'b/host.mjs", '/tmp/local.json', 'ai');
+  assert.ok(script.startsWith('#!/bin/sh\nexec '));
+  assert.ok(script.includes("'/tmp/a'\\''b/host.mjs'"));
+});
+
+test('multi-profile native host pairs multiple Chrome profiles independently and auto-routes reconnects', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-multi-'));
+  const hostScript = path.join(path.dirname(fileURLToPath(import.meta.url)), 'stagehand-native-host.mjs');
+  const configFile = path.join(dir, 'local.json');
+  await writeState(configFile, {
+    browserProviders: [
+      { name: 'p18', profileDirectoryName: 'Profile 18', origins: [], enabled: true, transport: 'stagehand-native' },
+      { name: 'p19', profileDirectoryName: 'Profile 19', origins: [], enabled: true, transport: 'stagehand-native' },
+    ],
+  });
+
+  function startHost() {
+    const child = spawn(process.execPath, [hostScript, configFile, '*'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    let buf = Buffer.alloc(0);
+    const waiters = [];
+    child.stdout.on('data', chunk => {
+      buf = Buffer.concat([buf, chunk]);
+      while (buf.length >= 4) {
+        const len = buf.readUInt32LE(0);
+        if (buf.length < 4 + len) break;
+        const msg = JSON.parse(buf.subarray(4, 4 + len).toString('utf8'));
+        buf = buf.subarray(4 + len);
+        waiters.shift()?.(msg);
+      }
+    });
+    return {
+      send(obj) {
+        const body = Buffer.from(JSON.stringify(obj));
+        const hdr = Buffer.alloc(4);
+        hdr.writeUInt32LE(body.length, 0);
+        child.stdin.write(Buffer.concat([hdr, body]));
+      },
+      next() {
+        return new Promise((resolve, reject) => {
+          const timer = setTimeout(() => reject(new Error('timeout waiting for native host reply')), 5000);
+          waiters.push(msg => { clearTimeout(timer); resolve(msg); });
+        });
+      },
+      close() {
+        child.stdin.end();
+        child.kill();
+      },
+    };
+  }
+
+  try {
+    // 1. Profile 18 pairs as p18
+    const instA = randomUUID(), tokA = randomBytes(32).toString('hex');
+    const hostA = startHost();
+    hostA.send({ type: 'hello', instance: instA });
+    const helloA = await hostA.next();
+    assert.equal(helloA.canApprove, true);
+    assert.deepEqual(helloA.candidates.map(c => c.name), ['p18', 'p19']);
+    hostA.send({ type: 'approve', provider: 'p18', instance: instA, token: tokA });
+    const approvedA = await hostA.next();
+    assert.match(approvedA.message, /已连接 AAP（p18）/);
+    hostA.close();
+
+    // 2. Profile 19 sees only p19 remaining and pairs independently
+    const instB = randomUUID(), tokB = randomBytes(32).toString('hex');
+    const hostB = startHost();
+    hostB.send({ type: 'hello', instance: instB });
+    const helloB = await hostB.next();
+    assert.equal(helloB.canApprove, true);
+    assert.deepEqual(helloB.candidates.map(c => c.name), ['p19']);
+    hostB.send({ type: 'approve', provider: 'p19', instance: instB, token: tokB });
+    const approvedB = await hostB.next();
+    assert.match(approvedB.message, /已连接 AAP（p19）/);
+    hostB.close();
+
+    // 3. Reconnecting Profile 18 auto-routes back to p18 without prompt
+    const hostA2 = startHost();
+    hostA2.send({ type: 'hello', instance: instA, token: tokA });
+    const reconA = await hostA2.next();
+    assert.equal(reconA.canApprove, false);
+    assert.match(reconA.message, /已连接 AAP（p18）/);
+    hostA2.close();
+
+    // 4. Unknown 3rd profile is rejected once all providers are paired
+    const hostC = startHost();
+    hostC.send({ type: 'hello', instance: randomUUID() });
+    const helloC = await hostC.next();
+    assert.equal(helloC.canApprove, false);
+    assert.match(helloC.message, /不匹配/);
+    hostC.close();
   } finally {
     await rm(dir, { recursive: true, force: true });
   }

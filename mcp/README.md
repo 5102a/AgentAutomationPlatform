@@ -31,11 +31,11 @@ Stagehand MCP facade 源自 Browserbase 的固定提交 `9a5b63d18b1d2fab7e11833
 
 校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs mcp/browser_task/platform.test.mjs mcp/browser_task/stagehand-native.test.mjs`。
 
-### Windows 已有 Chrome Profile 的一次配对
+### 已有 Chrome Profile 的一次配对（Windows / macOS / Linux，支持多 Profile）
 
-在仓库根目录运行 `node mcp/browser_task/setup-stagehand-native.mjs ai`。此命令在当前 Windows 用户下登记 Native Messaging 主机，并在本地配置为 `ai` 选择 `stagehand-native`。使用 `ai` Profile 打开 Chrome 扩展管理页，加载 [stagehand-extension](browser_task/stagehand-extension/manifest.json) 所在目录。然后点 **AAP Stagehand Runtime** 的图标，点一次「允许」。
+在仓库根目录运行 `node mcp/browser_task/setup-stagehand-native.mjs ai`（或 `--all` / 多个 Provider 名称以启用多 Profile 模式）。此命令在当前用户下登记 Chrome Native Messaging 主机（Windows 编译无控制台启动器并写注册表，macOS / Linux 生成 `launcher.sh` 并写入 Chrome `NativeMessagingHosts/com.aap.stagehand.json`），并在本地配置将选中 Provider 设为 `stagehand-native`。在每个目标 Profile 打开 Chrome 扩展管理页（`chrome://extensions`），开启开发者模式并加载 [stagehand-extension](browser_task/stagehand-extension/manifest.json) 所在目录，然后点 **AAP Stagehand Runtime** 图标，选择当前 Profile 对应的 Provider 并点一次「允许」。
 
-Chrome 和 AAP 分别保存配对凭据。之后正常打开已配对的 Chrome Profile，MCP 读取本机绑定并通过 Native Messaging 使用 Stagehand 3.7.4 控制任务新开的标签页。返回结果中的 `browserSession.transport` 为 `stagehand-native`。注册主机时需要系统的 .NET Framework C# 编译器。此路径只需 AAP Stagehand Runtime 扩展。
+Chrome 和 AAP 分别保存配对凭据。之后正常打开已配对的 Chrome Profile，MCP 读取本机绑定并通过 Native Messaging 使用 Stagehand 3.7.4 控制任务新开的标签页。返回结果中的 `browserSession.transport` 为 `stagehand-native`。此路径只需 AAP Stagehand Runtime 扩展，不依赖 Playwright 扩展。
 
 ### 旧版 Playwright 扩展接入
 

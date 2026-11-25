@@ -4,11 +4,19 @@ import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { nativeFiles, readState, writeState } from './stagehand-native-state.mjs';
 
-const [, , configFile, providerName] = process.argv;
+const [, , configFile, requestedProvider] = process.argv;
 const config = await readState(configFile);
-const provider = config?.browserProviders?.find(item => item.name === providerName && item.enabled !== false);
-if (!provider) throw new Error('Stagehand native provider is not configured.');
-const files = nativeFiles(configFile, providerName);
+const allEnabled = (config?.browserProviders ?? []).filter(item => item.enabled !== false);
+const singleMode = Boolean(requestedProvider && requestedProvider !== '*');
+const providers = singleMode
+  ? allEnabled.filter(item => item.name === requestedProvider)
+  : (() => {
+      const nativeOnly = allEnabled.filter(item => item.transport === 'stagehand-native');
+      return nativeOnly.length > 0 ? nativeOnly : allEnabled;
+    })();
+if (providers.length === 0) throw new Error('Stagehand native provider is not configured.');
+let provider = singleMode ? providers[0] : null;
+let files = provider ? nativeFiles(configFile, provider.name) : null;
 const tasks = new Map(), requests = new Map();
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 let paired, instance, closing = false, nextId = 0;
@@ -20,8 +28,8 @@ function send(message) {
   header.writeUInt32LE(body.length);
   process.stdout.write(Buffer.concat([header, body]));
 }
-function status(message, canApprove = false) {
-  send({ type: 'status', message, canApprove });
+function status(message, canApprove = false, candidates) {
+  send({ type: 'status', message, canApprove, ...(candidates ? { candidates } : {}) });
 }
 function extension(op, task, args = {}) {
   const id = ++nextId;
@@ -48,23 +56,54 @@ async function handleNative(message) {
   if (message.type === 'hello') {
     if (instance || !/^[0-9a-f-]{36}$/.test(message.instance ?? '')) throw new Error('Invalid extension instance.');
     instance = message.instance;
-    const saved = await readState(files.pairing);
-    if (saved) {
-      if (saved.version !== 1 || saved.profile !== provider.profileDirectoryName || saved.instance !== instance || !sameSecret(saved.token, message.token)) {
-        status('此扩展和已配对的 Chrome Profile 不匹配。');
-        return;
+    const unpaired = [];
+    for (const candidate of providers) {
+      const candidateFiles = nativeFiles(configFile, candidate.name);
+      const saved = await readState(candidateFiles.pairing);
+      if (saved) {
+        if (saved.version === 1 && saved.profile === candidate.profileDirectoryName
+            && saved.instance === instance && sameSecret(saved.token, message.token)) {
+          provider = candidate;
+          files = candidateFiles;
+          await listen(saved);
+          return;
+        }
+      } else {
+        unpaired.push(candidate);
       }
-      await listen(saved);
+    }
+    if (unpaired.length === 0) {
+      status('此扩展和已配对的 Chrome Profile 不匹配，且没有待配对的 Provider。');
       return;
     }
-    status('允许 AAP 通过当前 Chrome Profile（' + provider.name + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', true);
+    const candidates = unpaired.map(item => ({ name: item.name, profile: item.profileDirectoryName }));
+    if (unpaired.length === 1) {
+      status('允许 AAP 通过当前 Chrome Profile（' + unpaired[0].name + ' / ' + unpaired[0].profileDirectoryName + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', true, candidates);
+      return;
+    }
+    status('请选择当前 Chrome Profile 对应的 AAP Provider，然后点击「允许」完成配对：', true, candidates);
     return;
   }
   if (message.type === 'approve') {
     if (paired || !instance || message.instance !== instance || !/^[0-9a-f]{64}$/.test(message.token ?? '')) throw new Error('Invalid pairing approval.');
-    if (await readState(files.pairing)) throw new Error('This provider is already paired.');
-    const record = { version: 1, provider: provider.name, profile: provider.profileDirectoryName, instance, token: message.token };
-    await writeState(files.pairing, record, true);
+    let target = null;
+    if (typeof message.provider === 'string' && message.provider.trim() !== '') {
+      target = providers.find(item => item.name === message.provider.trim()) ?? null;
+      if (!target) throw new Error('Unknown Stagehand provider: ' + message.provider);
+    } else {
+      const unpaired = [];
+      for (const candidate of providers) {
+        if (!await readState(nativeFiles(configFile, candidate.name).pairing)) unpaired.push(candidate);
+      }
+      if (unpaired.length !== 1) throw new Error('Please select which Chrome Profile provider to pair.');
+      target = unpaired[0];
+    }
+    const targetFiles = nativeFiles(configFile, target.name);
+    if (await readState(targetFiles.pairing)) throw new Error('This provider is already paired.');
+    const record = { version: 1, provider: target.name, profile: target.profileDirectoryName, instance, token: message.token };
+    await writeState(targetFiles.pairing, record, true);
+    provider = target;
+    files = targetFiles;
     await listen(record);
     return;
   }
