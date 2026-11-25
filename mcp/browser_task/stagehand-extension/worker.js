@@ -122,13 +122,8 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
   if (sender.url !== chrome.runtime.getURL('pair.html')) return;
   void (async () => {
     await connect();
-    if (request.type === 'status') return state;
-    if (request.type !== 'approve' || !state.canApprove || !native) return state;
-    const data = await identity();
-    data.token ??= randomKey();
-    await chrome.storage.local.set({ identity: data });
-    send({ type: 'approve', ...data, ...(request.provider ? { provider: request.provider } : {}) });
-    return new Promise(resolve => {
+    if (!native) return state;
+    const waitStatus = () => new Promise(resolve => {
       const port = native;
       const onReply = message => {
         if (message.type !== 'status') return;
@@ -138,6 +133,25 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
       port.onMessage.addListener(onReply);
       setTimeout(() => { port.onMessage.removeListener(onReply); resolve(state); }, 4000);
     });
+    if (request.type === 'status') {
+      send({ type: 'status' });
+      return waitStatus();
+    }
+    if (request.type === 'unpair') {
+      if (!state.canUnpair) return state;
+      const data = await identity();
+      send({ type: 'unpair', ...data });
+      const next = await waitStatus();
+      delete data.token;
+      await chrome.storage.local.set({ identity: data });
+      return next;
+    }
+    if (request.type !== 'approve' || !state.canApprove) return state;
+    const data = await identity();
+    data.token ??= randomKey();
+    await chrome.storage.local.set({ identity: data });
+    send({ type: 'approve', ...data, ...(request.provider ? { provider: request.provider } : {}) });
+    return waitStatus();
   })().then(reply, error => reply(stateReply(String(error.message || error))));
   return true;
 });

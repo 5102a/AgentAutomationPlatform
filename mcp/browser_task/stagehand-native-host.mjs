@@ -1,5 +1,6 @@
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
+import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
@@ -28,8 +29,58 @@ function send(message) {
   header.writeUInt32LE(body.length);
   process.stdout.write(Buffer.concat([header, body]));
 }
-function status(message, canApprove = false, candidates) {
-  send({ type: 'status', message, canApprove, ...(candidates ? { candidates } : {}) });
+function status(message, options = {}) {
+  const { canApprove = false, canUnpair = false, candidates, overview } = typeof options === 'boolean'
+    ? { canApprove: options }
+    : options;
+  send({
+    type: 'status',
+    message,
+    canApprove,
+    canUnpair,
+    ...(candidates ? { candidates } : {}),
+    ...(overview ? { overview } : {}),
+  });
+}
+async function collectOverview() {
+  const profileNames = await readChromeProfileNames();
+  const list = [];
+  for (const item of providers) {
+    const itemFiles = nativeFiles(configFile, item.name);
+    const saved = await readState(itemFiles.pairing);
+    const displayName = item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName;
+    list.push({
+      name: item.name,
+      profile: item.profileDirectoryName,
+      displayName,
+      paired: Boolean(saved),
+      current: Boolean(paired && provider?.name === item.name),
+    });
+  }
+  return list;
+}
+async function sendUnpairedStatus() {
+  const overview = await collectOverview();
+  const unpaired = overview.filter(item => !item.paired);
+  if (unpaired.length === 0) {
+    status('此扩展和已配对的 Chrome Profile 不匹配，且没有待配对的 Provider。', { overview });
+    return;
+  }
+  const candidates = unpaired.map(({ name, profile, displayName }) => ({ name, profile, displayName }));
+  if (unpaired.length === 1) {
+    const only = candidates[0];
+    status('允许 AAP 通过当前 Chrome Profile（' + only.displayName + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', {
+      canApprove: true,
+      candidates,
+      overview,
+    });
+    return;
+  }
+  status('请选择当前 Chrome Profile 名称，然后点击「允许」完成配对：', {
+    canApprove: true,
+    candidates,
+    overview,
+  });
 }
 function extension(op, task, args = {}) {
   const id = ++nextId;
@@ -56,38 +107,58 @@ async function handleNative(message) {
   if (message.type === 'hello') {
     if (instance || !/^[0-9a-f-]{36}$/.test(message.instance ?? '')) throw new Error('Invalid extension instance.');
     instance = message.instance;
-    const unpaired = [];
     for (const candidate of providers) {
       const candidateFiles = nativeFiles(configFile, candidate.name);
       const saved = await readState(candidateFiles.pairing);
-      if (saved) {
-        if (saved.version === 1 && saved.profile === candidate.profileDirectoryName
-            && saved.instance === instance && sameSecret(saved.token, message.token)) {
-          provider = candidate;
-          files = candidateFiles;
-          await listen(saved);
-          return;
-        }
-      } else {
-        unpaired.push(candidate);
+      if (saved && saved.version === 1 && saved.profile === candidate.profileDirectoryName
+          && saved.instance === instance && sameSecret(saved.token, message.token)) {
+        provider = candidate;
+        files = candidateFiles;
+        await listen(saved);
+        return;
       }
     }
-    if (unpaired.length === 0) {
-      status('此扩展和已配对的 Chrome Profile 不匹配，且没有待配对的 Provider。');
+    await sendUnpairedStatus();
+    return;
+  }
+  if (message.type === 'status') {
+    if (!instance) throw new Error('Extension has not completed hello.');
+    if (paired && provider) {
+      const overview = await collectOverview();
+      const current = overview.find(item => item.name === provider.name);
+      status('已连接 AAP（' + (current?.displayName || provider.name) + '）。后续自动重连。', {
+        canUnpair: true,
+        overview,
+      });
       return;
     }
-    const profileNames = await readChromeProfileNames();
-    const candidates = unpaired.map(item => ({
-      name: item.name,
-      profile: item.profileDirectoryName,
-      displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
-    }));
-    if (unpaired.length === 1) {
-      const only = candidates[0];
-      status('允许 AAP 通过当前 Chrome Profile（' + only.displayName + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', true, candidates);
+    await sendUnpairedStatus();
+    return;
+  }
+  if (message.type === 'unpair') {
+    if (!paired || !provider || !files) {
+      await sendUnpairedStatus();
       return;
     }
-    status('请选择当前 Chrome Profile 名称，然后点击「允许」完成配对：', true, candidates);
+    if (message.instance !== instance || !sameSecret(paired.token, message.token)) {
+      throw new Error('Invalid unpair request.');
+    }
+    for (const task of tasks.values()) {
+      clearTimeout(task.timer);
+      task.detached = true;
+      task.socket?.terminate();
+    }
+    tasks.clear();
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(() => resolve()));
+    }
+    await rm(files.pairing, { force: true });
+    await rm(files.endpoint, { force: true });
+    paired = undefined;
+    provider = singleMode ? providers[0] : null;
+    files = provider ? nativeFiles(configFile, provider.name) : null;
+    await sendUnpairedStatus();
     return;
   }
   if (message.type === 'approve') {
@@ -249,10 +320,17 @@ server.on('upgrade', (req, socket, head) => {
 
 async function listen(record) {
   paired = record;
-  server.listen(0, '127.0.0.1');
-  await once(server, 'listening');
+  if (!server.listening) {
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+  }
   await writeState(files.endpoint, { instance, port: server.address().port });
-  status('已连接 AAP（' + provider.name + '）。后续自动重连。');
+  const overview = await collectOverview();
+  const current = overview.find(item => item.name === provider.name);
+  status('已连接 AAP（' + (current?.displayName || provider.name) + '）。后续自动重连。', {
+    canUnpair: true,
+    overview,
+  });
 }
 
 let pending = Buffer.alloc(0), tail = Promise.resolve();

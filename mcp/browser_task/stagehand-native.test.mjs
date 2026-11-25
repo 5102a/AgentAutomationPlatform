@@ -66,8 +66,10 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     ],
   });
 
+  const spawned = [];
   function startHost() {
     const child = spawn(process.execPath, [hostScript, configFile, '*'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    spawned.push(child);
     let buf = Buffer.alloc(0);
     const waiters = [];
     child.stdout.on('data', chunk => {
@@ -110,7 +112,8 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     assert.deepEqual(helloA.candidates.map(c => c.name), ['p18', 'p19']);
     hostA.send({ type: 'approve', provider: 'p18', instance: instA, token: tokA });
     const approvedA = await hostA.next();
-    assert.match(approvedA.message, /已连接 AAP（p18）/);
+    assert.match(approvedA.message, /已连接 AAP（/);
+    assert.equal(approvedA.overview.find(item => item.name === 'p18').current, true);
     hostA.close();
 
     // 2. Profile 19 sees only p19 remaining and pairs independently
@@ -122,18 +125,35 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     assert.deepEqual(helloB.candidates.map(c => c.name), ['p19']);
     hostB.send({ type: 'approve', provider: 'p19', instance: instB, token: tokB });
     const approvedB = await hostB.next();
-    assert.match(approvedB.message, /已连接 AAP（p19）/);
+    assert.match(approvedB.message, /已连接 AAP（/);
+    assert.equal(approvedB.overview.find(item => item.name === 'p19').current, true);
     hostB.close();
 
-    // 3. Reconnecting Profile 18 auto-routes back to p18 without prompt
+    // 3. Reconnecting Profile 18 auto-routes back to p18 without prompt and exposes overview + canUnpair
     const hostA2 = startHost();
     hostA2.send({ type: 'hello', instance: instA, token: tokA });
     const reconA = await hostA2.next();
     assert.equal(reconA.canApprove, false);
-    assert.match(reconA.message, /已连接 AAP（p18）/);
+    assert.equal(reconA.canUnpair, true);
+    assert.equal(reconA.overview.length, 2);
+    assert.equal(reconA.overview.find(item => item.name === 'p18').current, true);
+    assert.match(reconA.message, /已连接 AAP/);
+
+    // 4. Unpairing p18 releases the slot and lets the extension re-pair immediately
+    hostA2.send({ type: 'unpair', instance: instA, token: tokA });
+    const afterUnpair = await hostA2.next();
+    assert.equal(afterUnpair.canApprove, true);
+    assert.equal(afterUnpair.canUnpair, false);
+    assert.deepEqual(afterUnpair.candidates.map(c => c.name), ['p18']);
+    assert.equal(afterUnpair.overview.find(item => item.name === 'p18').paired, false);
+    // Re-pair p18 with fresh token
+    const tokA2 = randomBytes(32).toString('hex');
+    hostA2.send({ type: 'approve', provider: 'p18', instance: instA, token: tokA2 });
+    const repaired = await hostA2.next();
+    assert.equal(repaired.canUnpair, true);
     hostA2.close();
 
-    // 4. Unknown 3rd profile is rejected once all providers are paired
+    // 5. Unknown 3rd profile is rejected once all providers are paired
     const hostC = startHost();
     hostC.send({ type: 'hello', instance: randomUUID() });
     const helloC = await hostC.next();
@@ -141,6 +161,9 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     assert.match(helloC.message, /不匹配/);
     hostC.close();
   } finally {
+    for (const child of spawned) {
+      try { child.stdin.end(); child.kill(); } catch {}
+    }
     await rm(dir, { recursive: true, force: true });
   }
 });
