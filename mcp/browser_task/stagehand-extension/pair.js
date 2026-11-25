@@ -44,23 +44,37 @@ function renderOverview(overview) {
     const li = document.createElement('li');
     const name = document.createElement('span');
     name.textContent = candidateLabel(item);
+    const right = document.createElement('span');
+    right.className = 'row-right';
     const tag = document.createElement('span');
     tag.className = 'tag' + (item.current ? ' current' : item.paired ? ' paired' : '');
     tag.textContent = item.current ? '当前窗口已配对' : item.paired ? '已配对' : '未配对';
-    li.append(name, tag);
+    right.appendChild(tag);
+    if (!item.current) {
+      const btn = document.createElement('button');
+      btn.className = 'mini';
+      btn.textContent = item.paired ? '强制切换' : '配对到此';
+      btn.addEventListener('click', () => void sendAction('switch', item.name));
+      right.appendChild(btn);
+    }
+    li.append(name, right);
     overviewList.appendChild(li);
   }
   overviewBox.hidden = false;
 }
-async function sendAction(type) {
-  allow.disabled = true;
-  unpair.disabled = true;
-  providerSelect.disabled = true;
+function setBusy(busy) {
+  allow.disabled = busy;
+  unpair.disabled = busy;
+  providerSelect.disabled = busy;
+  for (const btn of overviewList.querySelectorAll('button')) btn.disabled = busy;
+}
+async function sendAction(type, explicitProvider) {
+  setBusy(true);
   try {
-    const selected = providerSelect.value || undefined;
+    const selected = explicitProvider || providerSelect.value || undefined;
     const state = await chrome.runtime.sendMessage({
       type,
-      ...(type === 'approve' && selected ? { provider: selected } : {}),
+      ...((type === 'approve' || type === 'switch') && selected ? { provider: selected } : {}),
     });
     if (!state) throw new Error('无法读取配对状态');
     status.textContent = state.message;
@@ -74,9 +88,7 @@ async function sendAction(type) {
     allow.hidden = true;
     unpair.hidden = true;
   } finally {
-    allow.disabled = false;
-    unpair.disabled = false;
-    providerSelect.disabled = false;
+    setBusy(false);
   }
 }
 allow.addEventListener('click', () => void sendAction('approve'));

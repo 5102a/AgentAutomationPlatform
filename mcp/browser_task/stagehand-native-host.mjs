@@ -123,7 +123,26 @@ async function handleNative(message) {
   }
   if (message.type === 'status') {
     if (!instance) throw new Error('Extension has not completed hello.');
-    if (paired && provider) {
+    if (paired && provider && files) {
+      const saved = await readState(files.pairing);
+      if (!saved || saved.instance !== instance || !sameSecret(saved.token, paired.token)) {
+        // 本窗口的绑定已被其它窗口强制切换或外部取消授权：立即释放本端状态并回到未配对。
+        for (const task of tasks.values()) {
+          clearTimeout(task.timer);
+          task.detached = true;
+          task.socket?.terminate();
+        }
+        tasks.clear();
+        if (server.listening) {
+          server.closeAllConnections();
+          await new Promise(resolve => server.close(() => resolve()));
+        }
+        paired = undefined;
+        provider = singleMode ? providers[0] : null;
+        files = provider ? nativeFiles(configFile, provider.name) : null;
+        await sendUnpairedStatus();
+        return;
+      }
       const overview = await collectOverview();
       const current = overview.find(item => item.name === provider.name);
       status('已连接 AAP（' + (current?.displayName || provider.name) + '）。后续自动重连。', {
@@ -159,6 +178,45 @@ async function handleNative(message) {
     provider = singleMode ? providers[0] : null;
     files = provider ? nativeFiles(configFile, provider.name) : null;
     await sendUnpairedStatus();
+    return;
+  }
+  if (message.type === 'switch') {
+    if (!instance || message.instance !== instance || !/^[0-9a-f]{64}$/.test(message.token ?? '')) {
+      throw new Error('Invalid switch pairing request.');
+    }
+    const targetName = typeof message.provider === 'string' ? message.provider.trim() : '';
+    const target = providers.find(item => item.name === targetName) ?? null;
+    if (!target) throw new Error('Unknown Stagehand provider: ' + targetName);
+    if (paired && provider && files && provider.name === target.name) {
+      const overview = await collectOverview();
+      const current = overview.find(item => item.name === provider.name);
+      status('已连接 AAP（' + (current?.displayName || provider.name) + '）。后续自动重连。', {
+        canUnpair: true,
+        overview,
+      });
+      return;
+    }
+    for (const task of tasks.values()) {
+      clearTimeout(task.timer);
+      task.detached = true;
+      task.socket?.terminate();
+    }
+    tasks.clear();
+    if (server.listening) {
+      server.closeAllConnections();
+      await new Promise(resolve => server.close(() => resolve()));
+    }
+    if (paired && files) {
+      await rm(files.pairing, { force: true });
+      await rm(files.endpoint, { force: true });
+    }
+    const targetFiles = nativeFiles(configFile, target.name);
+    await rm(targetFiles.endpoint, { force: true });
+    const record = { version: 1, provider: target.name, profile: target.profileDirectoryName, instance, token: message.token };
+    await writeState(targetFiles.pairing, record, false);
+    provider = target;
+    files = targetFiles;
+    await listen(record);
     return;
   }
   if (message.type === 'approve') {

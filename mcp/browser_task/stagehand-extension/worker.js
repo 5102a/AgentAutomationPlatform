@@ -146,6 +146,14 @@ chrome.runtime.onMessage.addListener((request, sender, reply) => {
       await chrome.storage.local.set({ identity: data });
       return next;
     }
+    if (request.type === 'switch') {
+      if (!request.provider) return state;
+      const data = await identity();
+      data.token ??= randomKey();
+      await chrome.storage.local.set({ identity: data });
+      send({ type: 'switch', provider: request.provider, ...data });
+      return waitStatus();
+    }
     if (request.type !== 'approve' || !state.canApprove) return state;
     const data = await identity();
     data.token ??= randomKey();

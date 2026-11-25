@@ -146,12 +146,28 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     assert.equal(afterUnpair.canUnpair, false);
     assert.deepEqual(afterUnpair.candidates.map(c => c.name), ['p18']);
     assert.equal(afterUnpair.overview.find(item => item.name === 'p18').paired, false);
-    // Re-pair p18 with fresh token
+    // Re-pair p18 with fresh token, then force-switch directly onto already-paired p19
     const tokA2 = randomBytes(32).toString('hex');
     hostA2.send({ type: 'approve', provider: 'p18', instance: instA, token: tokA2 });
     const repaired = await hostA2.next();
     assert.equal(repaired.canUnpair, true);
+
+    hostA2.send({ type: 'switch', provider: 'p19', instance: instA, token: tokA2 });
+    const switched = await hostA2.next();
+    assert.equal(switched.canUnpair, true);
+    assert.equal(switched.overview.find(item => item.name === 'p19').current, true);
+    assert.equal(switched.overview.find(item => item.name === 'p18').paired, false);
+    // Switch back to p18 and re-pair p19 so step 5 still tests all-paired rejection
+    hostA2.send({ type: 'switch', provider: 'p18', instance: instA, token: tokA2 });
+    await hostA2.next();
     hostA2.close();
+
+    const hostB2 = startHost();
+    hostB2.send({ type: 'hello', instance: instB });
+    await hostB2.next();
+    hostB2.send({ type: 'approve', provider: 'p19', instance: instB, token: tokB });
+    await hostB2.next();
+    hostB2.close();
 
     // 5. Unknown 3rd profile is rejected once all providers are paired
     const hostC = startHost();

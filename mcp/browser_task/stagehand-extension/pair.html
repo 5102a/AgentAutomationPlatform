@@ -14,10 +14,13 @@ select[hidden],button[hidden],section[hidden]{display:none}
 section{border-top:1px solid #e4e7ec;padding-top:10px;margin-top:8px}
 h2{font-size:12px;color:#667085;margin:0 0 6px;font-weight:600}
 ul{list-style:none;padding:0;margin:0}
-li{display:flex;justify-content:space-between;gap:8px;padding:3px 0;font-size:12px}
+li{display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 0;font-size:12px}
+.row-right{display:flex;align-items:center;gap:6px;white-space:nowrap}
 .tag{color:#667085;white-space:nowrap}
 .tag.current{color:#067647;font-weight:600}
 .tag.paired{color:#175cd3}
+button.mini{font-size:11px;padding:2px 8px;border:1px solid #d0d5dd;background:#fff;border-radius:4px;color:#344054}
+button.mini:hover{background:#f2f4f7}
 </style>
 <h1>AAP Stagehand 配对</h1>
 <p id="status" role="status" aria-live="polite">正在连接本机 AAP…</p>
