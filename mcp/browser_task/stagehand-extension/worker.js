@@ -1,8 +1,21 @@
 const HOST = 'com.aap.stagehand';
+const GROUP_TITLE = 'AAP';
 const tabs = new Map();
 let native, state = { message: '正在连接本机 AAP…' };
 let handshake;
 let identityPromise;
+async function groupTaskTab(tabId, windowId) {
+  if (!chrome.tabGroups || typeof chrome.tabs?.group !== 'function') return;
+  try {
+    const existing = await chrome.tabGroups.query({ windowId, title: GROUP_TITLE });
+    if (existing.length > 0) {
+      await chrome.tabs.group({ groupId: existing[0].id, tabIds: [tabId] });
+      return;
+    }
+    const groupId = await chrome.tabs.group({ createProperties: { windowId }, tabIds: [tabId] });
+    await chrome.tabGroups.update(groupId, { title: GROUP_TITLE, color: 'blue', collapsed: false });
+  } catch {}
+}
 const identity = () => identityPromise ??= (async () => {
   const { identity } = await chrome.storage.local.get('identity');
   if (identity) return identity;
@@ -64,6 +77,7 @@ async function respond(port, { id, op, task, method, params, sessionId, backgrou
         return;
       }
       tabs.set(task, tab);
+      await groupTaskTab(tabId, windowId);
       try {
         if (!background) await chrome.windows.update(windowId, { focused: true });
         await chrome.debugger.attach({ tabId }, '1.3');
@@ -109,7 +123,10 @@ function disconnected(tabId) {
 }
 chrome.tabs.onCreated.addListener(tab => {
   for (const task of tabs.values()) {
-    if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) task.popups.add(tab.id);
+    if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) {
+      task.popups.add(tab.id);
+      if (tab.id !== undefined && tab.windowId !== undefined) void groupTaskTab(tab.id, tab.windowId);
+    }
   }
 });
 chrome.tabs.onRemoved.addListener(tabId => {
