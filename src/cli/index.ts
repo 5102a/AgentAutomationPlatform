@@ -152,6 +152,14 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 
 说明：
   - 派单前先调用 workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
+  - inputSchema 是 JSON Schema，可直接用于构造 aap task submit --input 的派单输入。
+
+示例：
+  # 列出全部可用工作流（id 与名称）
+  aap workflow list --json
+
+  # 读取单个工作流的严格 inputSchema，据此构造派单输入
+  aap workflow show local.jsonl-summary.v1 --json
 `,
   status: `aap status — 终端实时状态 DAG 观测
 
