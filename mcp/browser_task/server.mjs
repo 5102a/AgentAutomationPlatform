@@ -8,6 +8,7 @@ import {
   resolveSubprocessCommand,
 } from './platform.mjs';
 import { createStagehandPairedBrowser } from './stagehand-paired-browser.mjs';
+import { readNativeBinding } from './stagehand-native-client.mjs';
 import { hasStagehandBinding, pairedStagehandVersion } from './stagehand-profile.mjs';
 import { selectSession } from './session-routing.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
@@ -184,11 +185,13 @@ server.registerTool('browser_task', {
     if (keepOpen && !selected && !showWindow) throw new Error('Keeping an isolated browser open requires visible: true.');
     const existing = selected ? {
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: selected.origins, startUrl, workDir: workspace,
-      chromeExecutable, pythonw: config.pythonw,
-      tokenFile: path.resolve(path.dirname(configFile), selected.tokenFile), background: !showWindow, keepOpen,
+      chromeExecutable, pythonw: config.pythonw, configFile, transport: selected.transport, background: !showWindow, keepOpen,
+      ...(selected.transport !== 'stagehand-native' && { tokenFile: path.resolve(path.dirname(configFile), selected.tokenFile) }),
     } : null;
     await notify(existing ? 'Connecting to Chrome provider ' + existing.name : showWindow ? 'Starting a visible Chrome session' : 'Starting an isolated Chrome session');
-    const pairedStagehand = existing && await hasStagehandBinding(existing);
+    const nativeStagehand = existing?.transport === 'stagehand-native';
+    if (nativeStagehand) await readNativeBinding(existing);
+    const pairedStagehand = existing && (nativeStagehand || await hasStagehandBinding(existing));
     if (existing) paired = pairedStagehand ? createStagehandPairedBrowser(existing, signal) : await createPairedBrowser(existing);
     proxy = await openGateway(signal);
     const env = {
@@ -274,7 +277,7 @@ server.registerTool('browser_task', {
     const output = {
       ...(tabCleanup && { tabCleanup }),
       answer, sources: [...browserSources], model, browserActions: actions,
-      browserSession: existing ? { type: 'existing', provider: existing.name, transport: 'playwright-extension',
+      browserSession: existing ? { type: 'existing', provider: existing.name, transport: nativeStagehand ? 'stagehand-native' : 'playwright-extension',
         ...(pairedStagehand && { engine: 'stagehand', stagehandVersion: pairedStagehandVersion }),
       } : { type: 'isolated', visible: showWindow },
       elapsedMs: Math.round(performance.now() - started), modelRequests: proxy.requests(), usage: result.usage,

@@ -92,14 +92,15 @@ export function resolveDefaultClaude(
   home = homedir(),
 ) {
   const delimiter = platform === 'win32' ? ';' : ':';
+  const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const names = platform === 'win32' ? ['claude.exe'] : ['claude'];
   const dirs = [
-    ...(platform === 'win32' ? [] : [path.join(home, '.local', 'bin')]),
+    ...(platform === 'win32' ? [] : [pathApi.join(home, '.local', 'bin')]),
     ...(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean),
   ];
   for (const dir of dirs) {
     for (const name of names) {
-      const candidate = path.join(dir, name);
+      const candidate = pathApi.join(dir, name);
       if (exists(candidate)) return candidate;
     }
   }

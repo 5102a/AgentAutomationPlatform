@@ -3,6 +3,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandProfile, profileBinding } from './stagehand-profile.mjs';
+import { connectStagehandNative } from './stagehand-native-client.mjs';
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { RefActionSchema } from './stagehand/facade/contract.js';
 
@@ -21,8 +22,10 @@ export function createStagehandPairedBrowser(config, signal) {
           if (closing) throw new Error('Browser session closed.');
           signal.throwIfAborted();
           const { page } = await (connection ??= (async () => {
-            const { token } = await profileBinding(config);
-            const session = await connectStagehandProfile(config, token, { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) });
+            const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) };
+            const session = config.transport === 'stagehand-native'
+              ? await connectStagehandNative(config, options)
+              : await connectStagehandProfile(config, (await profileBinding(config)).token, options);
             try {
               assertAllowedPage(config.startUrl, config.origins);
               await session.page.goto(config.startUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });

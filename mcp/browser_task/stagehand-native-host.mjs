@@ -1,0 +1,236 @@
+import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { WebSocketServer } from 'ws';
+import { nativeFiles, readState, writeState } from './stagehand-native-state.mjs';
+
+const [, , configFile, providerName] = process.argv;
+const config = await readState(configFile);
+const provider = config?.browserProviders?.find(item => item.name === providerName && item.enabled !== false);
+if (!provider) throw new Error('Stagehand native provider is not configured.');
+const files = nativeFiles(configFile, providerName);
+const tasks = new Map(), requests = new Map();
+const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+let paired, instance, closing = false, nextId = 0;
+
+function send(message) {
+  const body = Buffer.from(JSON.stringify(message));
+  if (body.length > 1024 * 1024) throw new Error('Native message too large.');
+  const header = Buffer.alloc(4);
+  header.writeUInt32LE(body.length);
+  process.stdout.write(Buffer.concat([header, body]));
+}
+function status(message, canApprove = false) {
+  send({ type: 'status', message, canApprove });
+}
+function extension(op, task, args = {}) {
+  const id = ++nextId;
+  return new Promise((resolve, reject) => {
+    const deadline = setTimeout(() => {
+      requests.delete(id);
+      reject(new Error('The Stagehand extension did not respond.'));
+    }, 12000);
+    deadline.unref();
+    requests.set(id, { resolve, reject, deadline });
+    try { send({ type: 'request', op, task, id, ...args }); }
+    catch (error) { clearTimeout(deadline); requests.delete(id); reject(error); }
+  });
+}
+function sendCdp(task, message) {
+  if (task.socket?.readyState === 1) task.socket.send(JSON.stringify(message));
+}
+function sameSecret(left, right) {
+  if (typeof left !== 'string' || typeof right !== 'string' || Buffer.byteLength(left) !== Buffer.byteLength(right)) return false;
+  return timingSafeEqual(Buffer.from(left), Buffer.from(right));
+}
+
+async function handleNative(message) {
+  if (message.type === 'hello') {
+    if (instance || !/^[0-9a-f-]{36}$/.test(message.instance ?? '')) throw new Error('Invalid extension instance.');
+    instance = message.instance;
+    const saved = await readState(files.pairing);
+    if (saved) {
+      if (saved.version !== 1 || saved.profile !== provider.profileDirectoryName || saved.instance !== instance || !sameSecret(saved.token, message.token)) {
+        status('此扩展和已配对的 Chrome Profile 不匹配。');
+        return;
+      }
+      await listen(saved);
+      return;
+    }
+    status('允许 AAP 通过当前 Chrome Profile（' + provider.name + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', true);
+    return;
+  }
+  if (message.type === 'approve') {
+    if (paired || !instance || message.instance !== instance || !/^[0-9a-f]{64}$/.test(message.token ?? '')) throw new Error('Invalid pairing approval.');
+    if (await readState(files.pairing)) throw new Error('This provider is already paired.');
+    const record = { version: 1, provider: provider.name, profile: provider.profileDirectoryName, instance, token: message.token };
+    await writeState(files.pairing, record, true);
+    await listen(record);
+    return;
+  }
+  if (!paired) throw new Error('Stagehand extension is not paired.');
+  if (message.type === 'reply') {
+    const pending = requests.get(message.id);
+    if (!pending) return;
+    requests.delete(message.id);
+    clearTimeout(pending.deadline);
+    if (message.error) pending.reject(new Error(message.error));
+    else pending.resolve(message.result);
+    return;
+  }
+  const task = tasks.get(message.task);
+  if (!task) return;
+  if (message.type === 'event') {
+    sendCdp(task, { method: message.method, params: message.params, sessionId: message.sessionId || task.session });
+  } else if (message.type === 'detached') {
+    task.detached = true;
+    sendCdp(task, { method: 'Target.detachedFromTarget', params: { targetId: task.target?.targetId, sessionId: task.session } });
+  }
+}
+
+async function closeTask(task, keepOpen) {
+  return task.finish ??= (async () => {
+    clearTimeout(task.timer);
+    try {
+      if (!task.detached) await extension('close', task.id, { keepOpen });
+      return { status: keepOpen && !task.detached ? 'kept' : 'closed' };
+    } catch {
+      return { status: 'unverified' };
+    } finally {
+      tasks.delete(task.id);
+      if (task.socket) setTimeout(() => task.socket.terminate(), 3000).unref();
+    }
+  })();
+}
+
+async function cdp(task, { method, params, sessionId }) {
+  if (!sessionId && method === 'Browser.close') return {};
+  if (task.detached || task.finish) throw new Error('The task tab is no longer connected.');
+  if (sessionId) {
+    if (task.background && method === 'Page.bringToFront') return {};
+    return extension('command', task.id, { method, params, sessionId: sessionId === task.session ? undefined : sessionId });
+  }
+  switch (method) {
+    case 'Browser.getVersion': return { protocolVersion: '1.3', product: 'Chrome/AAP-Stagehand' };
+    case 'Target.setDiscoverTargets': return {};
+    case 'Target.getTargets': return { targetInfos: [task.target] };
+    case 'Target.getTargetInfo': return { targetInfo: task.target };
+    case 'Target.setAutoAttach':
+      if (params?.autoAttach && !task.attached) {
+        task.attached = true;
+        sendCdp(task, { method: 'Target.attachedToTarget', params: {
+          targetInfo: task.target, sessionId: task.session, waitingForDebugger: false,
+        } });
+      }
+      return {};
+    case 'Target.attachToTarget':
+      if (params?.targetId === task.target.targetId) return { sessionId: task.session };
+      break;
+    case 'Target.closeTarget':
+      if (params?.targetId === task.target.targetId) {
+        await extension('close', task.id);
+        task.detached = true;
+        return { success: true };
+      }
+      break;
+  }
+  throw new Error('Command unavailable at browser scope: ' + method);
+}
+
+const localRequest = req => !req.headers.origin && req.headers.host === '127.0.0.1:' + server.address()?.port;
+function reply(res, code, object) {
+  res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(object));
+}
+const server = createServer(async (req, res) => {
+  if (!paired || !localRequest(req) || !sameSecret(req.headers.authorization, 'Bearer ' + paired.token)) {
+    reply(res, 404, {});
+    return;
+  }
+  try {
+    if (req.method === 'GET' && req.url === '/ready') return reply(res, 200, { instance, provider: provider.name });
+    if (req.method === 'POST' && req.url === '/tasks') {
+      if (tasks.size >= 20) return reply(res, 429, { error: 'Too many browser tasks.' });
+      const id = randomUUID();
+      const task = { id, session: randomUUID(), key: randomBytes(32).toString('hex'), background: req.headers['aap-background'] === '1' };
+      tasks.set(id, task);
+      try {
+        const { targetInfo } = await extension('open', id, { background: task.background });
+        if (!targetInfo?.targetId || targetInfo.type !== 'page') throw new Error('Stagehand could not allocate a task tab.');
+        task.target = { ...targetInfo, attached: true, url: 'about:blank' };
+        task.timer = setTimeout(() => void closeTask(task, false), 20000);
+        task.timer.unref();
+        return reply(res, 201, { id, key: task.key });
+      } catch (error) {
+        await closeTask(task, false);
+        throw error;
+      }
+    }
+    const finish = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/finish$/);
+    if (req.method === 'POST' && finish) {
+      const task = tasks.get(finish[1]);
+      return reply(res, 200, task ? await closeTask(task, req.headers['aap-keep-open'] === '1') : { status: 'closed' });
+    }
+    reply(res, 404, {});
+  } catch (error) {
+    reply(res, 500, { error: String(error.message || error) });
+  }
+});
+server.on('upgrade', (req, socket, head) => {
+  const match = req.url?.match(/^\/cdp\/([a-f0-9-]+)\/([a-f0-9]{64})$/);
+  const task = match && tasks.get(match[1]);
+  if (!localRequest(req) || !task?.target || task.socket || !sameSecret(match[2], task.key)) {
+    socket.destroy();
+    return;
+  }
+  sockets.handleUpgrade(req, socket, head, ws => {
+    clearTimeout(task.timer);
+    task.socket = ws;
+    ws.on('error', () => {});
+    ws.on('close', () => void closeTask(task, false));
+    ws.on('message', async data => {
+      let command;
+      try {
+        command = JSON.parse(data.toString());
+        const result = await cdp(task, command);
+        sendCdp(task, { id: command.id, sessionId: command.sessionId, result: result ?? {} });
+      } catch (error) {
+        if (command?.id !== undefined) sendCdp(task, {
+          id: command.id, sessionId: command.sessionId, error: { code: -32000, message: String(error.message || error) },
+        });
+      }
+    });
+  });
+});
+
+async function listen(record) {
+  paired = record;
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  await writeState(files.endpoint, { instance, port: server.address().port });
+  status('已连接 AAP（' + provider.name + '）。后续自动重连。');
+}
+
+let pending = Buffer.alloc(0), tail = Promise.resolve();
+process.stdin.on('data', chunk => {
+  pending = Buffer.concat([pending, chunk]);
+  while (pending.length >= 4) {
+    const size = pending.readUInt32LE(0);
+    if (size < 2 || size > 16 * 1024 * 1024) { process.exitCode = 1; process.stdin.destroy(); void stop(); return; }
+    if (pending.length < 4 + size) return;
+    const body = pending.subarray(4, 4 + size);
+    pending = pending.subarray(4 + size);
+    tail = tail.then(() => handleNative(JSON.parse(body.toString()))).catch(error => status(String(error.message || error)));
+  }
+});
+async function stop() {
+  if (closing) return;
+  closing = true;
+  for (const request of requests.values()) { clearTimeout(request.deadline); request.reject(new Error('Extension disconnected.')); }
+  requests.clear();
+  for (const task of tasks.values()) { clearTimeout(task.timer); task.detached = true; task.socket?.terminate(); }
+  server.closeAllConnections();
+  server.close();
+}
+process.stdin.once('end', () => void stop());
+process.stdin.once('error', () => void stop());
+process.stdout.once('error', () => void stop());

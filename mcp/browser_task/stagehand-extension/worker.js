@@ -1,0 +1,147 @@
+const HOST = 'com.aap.stagehand';
+const tabs = new Map();
+let native, state = { message: '正在连接本机 AAP…' };
+let handshake;
+let identityPromise;
+const identity = () => identityPromise ??= (async () => {
+  const { identity } = await chrome.storage.local.get('identity');
+  if (identity) return identity;
+  const fresh = { instance: crypto.randomUUID() };
+  await chrome.storage.local.set({ identity: fresh });
+  return fresh;
+})();
+const stateReply = message => ({ ...state, ...(message && { message }) });
+const sessionTarget = (tabId, sessionId) => ({ tabId, ...(sessionId && { sessionId }) });
+const send = payload => native?.postMessage(payload);
+const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('');
+
+async function closeTab(task, keepOpen = false) {
+  const tab = tabs.get(task);
+  if (!tab) return;
+  tabs.delete(task);
+  if (keepOpen) {
+    await chrome.debugger.detach({ tabId: tab.id });
+  } else {
+    await Promise.all([tab.id, ...tab.popups].map(id => chrome.tabs.remove(id).catch(async error => {
+      if (await chrome.tabs.get(id).catch(() => null)) throw error;
+    })));
+  }
+}
+function connect() {
+  if (native) return handshake;
+  const port = chrome.runtime.connectNative(HOST);
+  native = port;
+  handshake = new Promise(resolve => {
+    port.onMessage.addListener(message => {
+      if (message.type === 'status') {
+        state = message;
+        resolve();
+      } else if (message.type === 'request') void respond(port, message);
+    });
+    port.onDisconnect.addListener(() => {
+      if (native !== port) return;
+      native = undefined;
+      state = { message: chrome.runtime.lastError?.message || '本机 AAP 已断开。' };
+      for (const task of tabs.keys()) void closeTab(task).catch(() => {});
+      resolve();
+    });
+    void identity().then(data => { if (native === port) port.postMessage({ type: 'hello', ...data }); });
+  });
+  return handshake;
+}
+
+const allowed = /^(Accessibility|CSS|DOM|DOMSnapshot|Emulation|Input|Page|Runtime)\./;
+const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);
+async function respond(port, { id, op, task, method, params, sessionId, background, keepOpen }) {
+  try {
+    let result = {};
+    if (op === 'open') {
+      if (tabs.has(task)) throw new Error('Task tab already exists');
+      const { id: tabId, windowId } = await chrome.tabs.create({ url: 'about:blank', active: !background });
+      const tab = { id: tabId, children: new Set(), popups: new Set() };
+      if (native !== port) {
+        await chrome.tabs.remove(tabId);
+        return;
+      }
+      tabs.set(task, tab);
+      try {
+        if (!background) await chrome.windows.update(windowId, { focused: true });
+        await chrome.debugger.attach({ tabId }, '1.3');
+        const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo');
+        result = { targetInfo };
+      } catch (error) {
+        await closeTab(task).catch(() => {});
+        throw error;
+      }
+    } else if (op === 'close') {
+      await closeTab(task, keepOpen);
+    } else if (op === 'command') {
+      const tab = tabs.get(task);
+      if (!tab || sessionId && !tab.children.has(sessionId)) throw new Error('Task tab session is unavailable');
+      if ((!allowed.test(method) && !['Network.enable', 'Network.disable', 'Target.setAutoAttach'].includes(method)) || denied.has(method)) {
+        throw new Error('Command unavailable in this task tab: ' + method);
+      }
+      result = await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), method, params || {});
+    } else {
+      throw new Error('Unknown AAP request');
+    }
+    if (native === port) send({ type: 'reply', id, result });
+  } catch (error) {
+    if (native === port) send({ type: 'reply', id, error: String(error.message || error) });
+  }
+}
+chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
+  for (const [task, tab] of tabs) {
+    if (tab.id !== tabId) continue;
+    if (method === 'Target.attachedToTarget') tab.children.add(params.sessionId);
+    if (method === 'Target.detachedFromTarget') tab.children.delete(params.sessionId);
+    send({ type: 'event', task, sessionId, method, params });
+    break;
+  }
+});
+function disconnected(tabId) {
+  for (const [task, tab] of tabs) {
+    if (tab.id !== tabId) continue;
+    void closeTab(task).catch(() => {});
+    send({ type: 'detached', task });
+    break;
+  }
+}
+chrome.tabs.onCreated.addListener(tab => {
+  for (const task of tabs.values()) {
+    if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) task.popups.add(tab.id);
+  }
+});
+chrome.tabs.onRemoved.addListener(tabId => {
+  for (const task of tabs.values()) task.popups.delete(tabId);
+  disconnected(tabId);
+});
+chrome.debugger.onDetach.addListener(({ tabId }) => disconnected(tabId));
+
+chrome.runtime.onMessage.addListener((request, sender, reply) => {
+  if (sender.url !== chrome.runtime.getURL('pair.html')) return;
+  void (async () => {
+    await connect();
+    if (request.type === 'status') return state;
+    if (request.type !== 'approve' || !state.canApprove || !native) return state;
+    const data = await identity();
+    data.token ??= randomKey();
+    await chrome.storage.local.set({ identity: data });
+    send({ type: 'approve', ...data });
+    return new Promise(resolve => {
+      const port = native;
+      const onReply = message => {
+        if (message.type !== 'status') return;
+        port.onMessage.removeListener(onReply);
+        resolve(message);
+      };
+      port.onMessage.addListener(onReply);
+      setTimeout(() => { port.onMessage.removeListener(onReply); resolve(state); }, 4000);
+    });
+  })().then(reply, error => reply(stateReply(String(error.message || error))));
+  return true;
+});
+chrome.runtime.onInstalled.addListener(() => void connect());
+chrome.runtime.onStartup.addListener(() => void connect());
+chrome.alarms.onAlarm.addListener(alarm => { if (alarm.name === 'aap-reconnect') void connect(); });
+void chrome.alarms.create('aap-reconnect', { periodInMinutes: 0.5 });

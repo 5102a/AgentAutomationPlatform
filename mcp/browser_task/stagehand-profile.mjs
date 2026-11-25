@@ -63,8 +63,16 @@ function loadRelay() {
   return Relay = bundle.exports.AapExtensionRelay;
 }
 
-export async function connectStagehandProfile(config, token, { signal = AbortSignal.timeout(25_000) } = {}) {
+export async function createStagehandRuntime(cdpUrl) {
   const { Stagehand } = await import('@aap/stagehand-paired');
+  return new Stagehand({
+    env: 'LOCAL', disablePino: true, verbose: 0, disableAPI: true,
+    llmClient: { modelName: 'deepseek-v4.1-flash', async createChatCompletion() { throw new Error('Use the AAP agent model for inference.'); } },
+    localBrowserLaunchOptions: { cdpUrl: cdpUrl },
+  });
+}
+
+export async function connectStagehandProfile(config, token, { signal = AbortSignal.timeout(25_000) } = {}) {
   const Transport = loadRelay();
   const relay = new Transport('chrome', config.chromeExecutable, undefined, config.profileDirectoryName, config.background);
   relay._token = token;
@@ -149,11 +157,7 @@ export async function connectStagehandProfile(config, token, { signal = AbortSig
       await relay.establishExtensionConnection((token ? 'AAP Stagehand' : 'AAP Stagehand 配对') + ' (' + config.name + ')');
       signal.throwIfAborted();
       if (!token) return;
-      stage = new Stagehand({
-        env: 'LOCAL', disablePino: true, verbose: 0, disableAPI: true,
-        llmClient: { modelName: 'deepseek-v4.1-flash', async createChatCompletion() { throw new Error('Use the AAP agent model for inference.'); } },
-        localBrowserLaunchOptions: { cdpUrl: endpoint.href },
-      });
+      stage = await createStagehandRuntime(endpoint.href);
       await stage.init();
     })(), aborted]);
     if (!token) return { finish };

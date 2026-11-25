@@ -29,9 +29,15 @@ aap mcp serve browser_task
 
 Stagehand MCP facade 源自 Browserbase 的固定提交 `9a5b63d18b1d2fab7e118332324f85567fc5e8b7`，本目录保留了原许可证和本机启动、光标、窗口保留的适配。[许可证](browser_task/stagehand/LICENSE)
 
-校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs mcp/browser_task/platform.test.mjs`。
+校验目录、配置与配对绑定可运行 `node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-profile.test.mjs mcp/browser_task/platform.test.mjs mcp/browser_task/stagehand-native.test.mjs`。
 
-### 已有 Chrome Profile 的一次配对
+### Windows 已有 Chrome Profile 的一次配对
+
+在仓库根目录运行 `node mcp/browser_task/setup-stagehand-native.mjs ai`。此命令在当前 Windows 用户下登记 Native Messaging 主机，并在本地配置为 `ai` 选择 `stagehand-native`。使用 `ai` Profile 打开 Chrome 扩展管理页，加载 [stagehand-extension](browser_task/stagehand-extension/manifest.json) 所在目录。然后点 **AAP Stagehand Runtime** 的图标，点一次「允许」。
+
+Chrome 和 AAP 分别保存配对凭据。之后正常打开已配对的 Chrome Profile，MCP 读取本机绑定并通过 Native Messaging 使用 Stagehand 3.7.4 控制任务新开的标签页。返回结果中的 `browserSession.transport` 为 `stagehand-native`。注册主机时需要系统的 .NET Framework C# 编译器。此路径只需 AAP Stagehand Runtime 扩展。
+
+### 旧版 Playwright 扩展接入
 
 用 Playwright 扩展管理页提供的 Profile 专属令牌，保存在 AAP 用户目录的 `secrets/` 下。令牌只由本机 Provider 读取。配置 `browserProviders` 中的 `name`、`profileDirectoryName`、`tokenFile` 和 `origins`。可用 `default: true` 让未匹配站点也优先使用这个已配对的 Profile。令牌失效时需要重新配对。
 
