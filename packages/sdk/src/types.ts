@@ -42,6 +42,7 @@ export interface TaskStep {
   id: string;
   key: string;
   status: StepStatus;
+  skipped?: boolean;
   version: number;
   attempt: number;
   output: JsonObject | null;
@@ -57,7 +58,24 @@ export interface TaskEvent {
   at: string;
 }
 
+export interface TaskEscalationAnswer {
+  questionId: string;
+  version: number;
+  answer: string;
+  goal?: GoalSpec;
+}
+
+export interface DeliveryProgress {
+  state: TaskStatus | 'waiting_for_user' | 'reconciling';
+  stage: string | null;
+  attemptId?: string;
+  reason?: string;
+  request?: JsonObject;
+}
+
 export interface TaskDetail {
+  deliveryProgress?: DeliveryProgress;
+  workflowSnapshotId?: string;
   task: TaskSummary;
   cursor: number;
   steps: TaskStep[];
@@ -69,6 +87,12 @@ export interface WorkflowInfo {
   id: string;
   title: string;
   inputSchema: JsonObject;
+  goalSchema?: JsonObject;
+  snapshotId?: string;
+  revision?: number;
+  appliesWhen?: string;
+  excludedWhen?: string;
+  delivery?: string;
 }
 
 export interface Workbench {
@@ -543,6 +567,16 @@ export interface TraceTreeGapView {
   detail: string;
 }
 
+export interface TraceWorkflowSnapshotView {
+  id: string;
+  revision: number;
+  stages: readonly {
+    key: string;
+    provider: { key: string; revision: number };
+    executionProvider?: { key: string; revision: number; model: string; effort?: string };
+  }[];
+}
+
 export interface TraceTreeNodeView {
   taskId: string;
   parentTaskId: string | null;
@@ -560,6 +594,7 @@ export interface TraceTreeNodeView {
   createdAt: string;
   updatedAt: string;
   routing: TraceTreeRoutingView | null;
+  workflowSnapshot?: TraceWorkflowSnapshotView;
   codeArtifacts: TraceTreeCodeArtifactsView;
   approvals: readonly TraceTreeApprovalView[];
   operationKeys: readonly string[];

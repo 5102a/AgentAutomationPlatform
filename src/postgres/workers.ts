@@ -1,3 +1,4 @@
+import { DELIVERY_READY } from './tasks.ts';
 import type { Pool, PoolClient } from 'pg';
 import type { Claim, JsonObject } from '@aap/core';
 
@@ -134,6 +135,7 @@ interface WorkerRow {
  */
 const RUNNABLE = `
   (s.status='queued' OR (s.status='running' AND s.lease_until <= clock_timestamp()))
+  AND ${DELIVERY_READY}
   AND NOT EXISTS (
     SELECT 1 FROM dependencies d JOIN steps u ON u.id=d.upstream_id
     WHERE d.step_id=s.id AND u.status <> 'done'
@@ -627,7 +629,7 @@ export class PgWorkerRegistry {
       // inflight」的孤儿步骤。候选查询已 JOIN plans，正常不会到这里。
       if (!plan) throw new WorkerRegistryError('领取步骤失败：计划缺失，已回滚。');
       const { rows: dependencies } = await db.query<{ id: string; key: string; output: JsonObject }>(`
-        SELECT u.id,u.key,u.output FROM dependencies d JOIN steps u ON u.id=d.upstream_id WHERE d.step_id=$1
+        SELECT u.id,u.key,u.output FROM dependencies d JOIN steps u ON u.id=d.upstream_id WHERE d.step_id=$1 AND COALESCE(u.output->>'workflowBranchSkipped','false') <> 'true'
       `, [step.id]);
 
       await db.query("UPDATE tasks SET status='running' WHERE id=$1", [candidate.taskId]);

@@ -12,8 +12,11 @@ export const jsonlInput = Type.Object({
 }, { additionalProperties: false });
 const goalText = Type.String({ minLength: 1, maxLength: 1500, pattern: '\\S' });
 const goalItems = Type.Array(goalText, { minItems: 1, maxItems: 12 });
-export const goalBody = Type.Object({ objective: goalText, acceptance: goalItems,
-  constraints: Type.Optional(goalItems) }, { additionalProperties: false });
+export const goalBody = Type.Object({
+  objective: { ...goalText, description: '任务应解决的问题与交付目标。' },
+  acceptance: { ...goalItems, description: '逐项列出可验证的必达标准。代码交付按数组顺序分配 AC-1、AC-2 等编号。额外检查记录在证据中。' },
+  constraints: Type.Optional({ ...goalItems, description: '执行和交付必须遵守的约束，例如保留的既有行为、权限或环境限制。' }),
+}, { additionalProperties: false, description: '由派单方确认的任务目标、验收标准和约束。' });
 export const workflowInput = Type.Unsafe<JsonObject>({ type: 'object' });
 export const submitBody = Type.Object({
   workflow: Type.String({ minLength: 1, maxLength: 100 }),

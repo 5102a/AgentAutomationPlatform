@@ -1,0 +1,256 @@
+{
+  "t3Providers": [
+    {
+      "key": "t3-code-standard",
+      "revision": 1,
+      "instance": "claude-coding",
+      "model": "deepseek-v4.1-flash",
+      "effort": "high",
+      "capabilities": [
+        "write_commit",
+        "inspect"
+      ],
+      "basePrompt": "在分配的隔离工作区操作。Windows 命令使用隐藏入口。保留验证证据。"
+    },
+    {
+      "key": "t3-code-single",
+      "revision": 1,
+      "instance": "claude-coding",
+      "model": "deepseek-v4.1-flash",
+      "effort": "medium",
+      "capabilities": [
+        "write_commit",
+        "single_agent"
+      ],
+      "singleAgentPolicy": "claude-workspace-deny",
+      "basePrompt": "在分配的隔离工作区直接完成任务。使用隐藏入口，保留验证证据。"
+    }
+  ],
+  "providers": [
+    {
+      "key": "code.quick-fix",
+      "revision": 2,
+      "stage": "quick",
+      "protocol": 1,
+      "rolePrompt": "直接完成定位、最小修改、逐项验证和本地提交。只运行必要检查。",
+      "requires": [
+        "write_commit",
+        "single_agent"
+      ],
+      "defaultT3": {
+        "key": "t3-code-single",
+        "revision": 1
+      },
+      "verifyChecks": []
+    },
+    {
+      "key": "code.design",
+      "revision": 1,
+      "stage": "design",
+      "protocol": 1,
+      "rolePrompt": "检查实际调用方和兼容性，交方案与验证计划。配置了分支时在回执中填写分流依据。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-code-standard",
+        "revision": 1
+      }
+    },
+    {
+      "key": "code.develop",
+      "revision": 2,
+      "stage": "develop",
+      "protocol": 1,
+      "rolePrompt": "沿设计方案实现并跑验证，提交本地 Git 候选和证据。",
+      "requires": [
+        "write_commit"
+      ],
+      "defaultT3": {
+        "key": "t3-code-standard",
+        "revision": 1
+      },
+      "verifyChecks": [
+        "docs-check",
+        "harness-check"
+      ]
+    },
+    {
+      "key": "code.develop-compatible",
+      "revision": 2,
+      "stage": "develop",
+      "protocol": 1,
+      "rolePrompt": "沿设计方案实现新契约及必要兼容层，提交本地 Git 候选和证据。",
+      "requires": [
+        "write_commit"
+      ],
+      "defaultT3": {
+        "key": "t3-code-standard",
+        "revision": 1
+      },
+      "verifyChecks": [
+        "docs-check",
+        "harness-check"
+      ]
+    },
+    {
+      "key": "code.compatibility-verify",
+      "revision": 2,
+      "stage": "review",
+      "protocol": 2,
+      "rolePrompt": "只读检查指定提交，运行验证旧调用方的测试并记录发现。 按同一份 code-review-v1 评审协议交 P0/P1 与合流结论。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-code-standard",
+        "revision": 1
+      }
+    },
+    {
+      "key": "code.review",
+      "revision": 2,
+      "stage": "review",
+      "protocol": 2,
+      "rolePrompt": "独立评审指定候选 SHA，报告阻塞问题。 按同一份 code-review-v1 评审协议交 P0/P1 与合流结论。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-code-standard",
+        "revision": 1
+      }
+    },
+    {
+      "key": "code.accept",
+      "revision": 1,
+      "stage": "accept",
+      "protocol": 1,
+      "rolePrompt": "核对同一候选，实际运行用户验收标准并逐项记录证据。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-code-standard",
+        "revision": 1
+      }
+    }
+  ],
+  "workflows": [
+    {
+      "key": "agent.code-quick-fix.v1",
+      "revision": 2,
+      "title": "代码快速修复",
+      "appliesWhen": "问题明确、改动局部、可回滚，有可重复的验证方法。",
+      "excludedWhen": "涉及公共接口、数据迁移，或要求独立评审。",
+      "delivery": "一个候选提交和逐项验证证据。",
+      "deliveryStep": "quick",
+      "nodes": [
+        {
+          "key": "quick",
+          "stage": "quick",
+          "protocol": 1,
+          "provider": {
+            "key": "code.quick-fix",
+            "revision": 2
+          },
+          "needs": []
+        }
+      ]
+    },
+    {
+      "key": "agent.code-delivery.v1",
+      "revision": 2,
+      "title": "标准代码交付（兼容性分支示例）",
+      "appliesWhen": "需要独立评审，且须在设计后判断是否兼容旧调用方。",
+      "excludedWhen": "局部修复可由单 Agent 直接验证。",
+      "delivery": "候选提交、独立评审、逐项验收证据。",
+      "deliveryStep": "accept",
+      "nodes": [
+        {
+          "key": "design",
+          "stage": "design",
+          "protocol": 1,
+          "provider": {
+            "key": "code.design",
+            "revision": 1
+          },
+          "needs": [],
+          "branches": [
+            {
+              "when": "direct",
+              "to": "develop-direct"
+            },
+            {
+              "when": "compatible",
+              "to": "develop-compatible"
+            }
+          ]
+        },
+        {
+          "key": "develop-direct",
+          "stage": "develop",
+          "protocol": 1,
+          "provider": {
+            "key": "code.develop",
+            "revision": 2
+          },
+          "needs": [
+            "design"
+          ]
+        },
+        {
+          "key": "develop-compatible",
+          "stage": "develop",
+          "protocol": 1,
+          "provider": {
+            "key": "code.develop-compatible",
+            "revision": 2
+          },
+          "needs": [
+            "design"
+          ]
+        },
+        {
+          "key": "verify-compatible",
+          "stage": "review",
+          "protocol": 2,
+          "provider": {
+            "key": "code.compatibility-verify",
+            "revision": 2
+          },
+          "needs": [
+            "develop-compatible"
+          ]
+        },
+        {
+          "key": "review",
+          "stage": "review",
+          "protocol": 2,
+          "provider": {
+            "key": "code.review",
+            "revision": 2
+          },
+          "needs": [
+            "develop-direct",
+            "verify-compatible"
+          ],
+          "reworkTo": "design"
+        },
+        {
+          "key": "accept",
+          "stage": "accept",
+          "protocol": 1,
+          "provider": {
+            "key": "code.accept",
+            "revision": 1
+          },
+          "needs": [
+            "review"
+          ],
+          "reworkTo": "design"
+        }
+      ]
+    }
+  ]
+}

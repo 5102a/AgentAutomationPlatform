@@ -254,7 +254,8 @@ export async function runWorkflowCommand(
     emitResult(
       ctx,
       found,
-      `工作流：${found.id}\n名称：${found.title}\n输入 Schema：\n${JSON.stringify(found.inputSchema, null, 2)}`,
+      `工作流：${found.id}\n名称：${found.title}\n输入 Schema：\n${JSON.stringify(found.inputSchema, null, 2)}`
+        + (found.goalSchema ? `\n目标 Schema：\n${JSON.stringify(found.goalSchema, null, 2)}` : ''),
     );
     return;
   }

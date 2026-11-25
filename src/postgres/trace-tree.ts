@@ -1,6 +1,7 @@
 import type { Pool, PoolClient } from 'pg';
-import { isSensitiveEnvKey } from '@aap/core';
-import type { GoalSpec, TaskStatus } from '@aap/sdk';
+import { isSensitiveEnvKey, type JsonValue } from '@aap/core';
+import type { GoalSpec, TaskStatus, TraceWorkflowSnapshotView } from '@aap/sdk';
+import { COMPOSED_CAPABILITY, pinnedSnapshot, SNAPSHOT_KEY } from '../delivery/composition.ts';
 // 分层边界（M7 Wave 1A）：`src/postgres` **绝不**反向 import `src/orchestration`。
 // 存储层只认识「评审工作流的键」这一条字符串契约，键值由
 // `tests/m7-workflow-registry.test.ts` 与 `CODE_REVIEW_WORKFLOW_ID` 做一致性断言
@@ -113,6 +114,7 @@ export interface TraceTreeNode {
   readonly createdAt: string;
   readonly updatedAt: string;
   readonly routing: TraceTreeRoutingSummary | null;
+  readonly workflowSnapshot?: TraceWorkflowSnapshotView;
   readonly codeArtifacts: {
     readonly commitSha: string | null;
     readonly branch: string | null;
@@ -206,6 +208,7 @@ interface NodeDraft extends CodeArtifactsDraft {
   createdAt: string;
   updatedAt: string;
   routing: TraceTreeRoutingSummary | null;
+  workflowSnapshot?: TraceWorkflowSnapshotView;
   approvals: TraceTreeApprovalItem[];
   operationKeys: Set<string>;
   agentState: TraceTreeAgentState | null;
@@ -220,6 +223,7 @@ interface TaskRow {
   version: number;
   goal: unknown;
   input: unknown;
+  workflowSnapshot: JsonValue;
   stepCount: string | number;
   eventCount: string | number;
   createdAt: Date;
@@ -233,6 +237,7 @@ interface DelegationRow {
 
 interface DeliveryRow {
   taskId: string;
+  capability: string;
   output: unknown;
 }
 
@@ -714,7 +719,11 @@ export class PgTraceTree {
       const gaps: TraceTreeGap[] = [...walk.gaps];
 
       const { rows: taskRows } = await db.query<TaskRow>(`
-        SELECT t.id, t.title, t.workflow, t.status, t.version, p.goal, p.input,
+        SELECT t.id, t.title, t.workflow, t.status, t.version, p.goal, p.input-'${SNAPSHOT_KEY}' AS input,
+          CASE WHEN p.input->'${SNAPSHOT_KEY}'->>'key'=t.workflow AND EXISTS (
+            SELECT 1 FROM steps s WHERE s.task_id=t.id AND s.version=t.version
+              AND s.capability LIKE '${COMPOSED_CAPABILITY}%'
+          ) THEN p.input->'${SNAPSHOT_KEY}' END AS "workflowSnapshot",
           (SELECT count(*) FROM steps s WHERE s.task_id=t.id AND s.version=t.version) AS "stepCount",
           (SELECT count(*) FROM task_events e WHERE e.task_id=t.id) AS "eventCount",
           t.created_at AS "createdAt", t.updated_at AS "updatedAt"
@@ -725,7 +734,7 @@ export class PgTraceTree {
       const tasksById = new Map(taskRows.map(row => [row.id, row]));
 
       const { rows: deliveryRows } = await db.query<DeliveryRow>(`
-        SELECT t.id AS "taskId", s.output
+        SELECT t.id AS "taskId", s.capability, s.output
         FROM tasks t
         JOIN plans p ON p.task_id=t.id AND p.version=t.version
         JOIN steps s ON s.task_id=p.task_id AND s.version=p.version AND s.key=p.delivery_step
@@ -845,7 +854,16 @@ export class PgTraceTree {
       for (const ref of refs) {
         const row = tasksById.get(ref.taskId);
         if (!row) continue;
+        const frozen = pinnedSnapshot({ [SNAPSHOT_KEY]: row.workflowSnapshot });
         drafts.set(ref.taskId, {
+          ...(frozen ? { workflowSnapshot: { id: frozen.id, revision: frozen.revision, stages: frozen.nodes.map(node => ({
+            key: node.key,
+            provider: { key: node.provider.key, revision: node.provider.revision },
+            executionProvider: {
+              key: node.t3.key, revision: node.t3.revision, model: node.t3.model,
+              ...(node.t3.effort ? { effort: node.t3.effort } : {}),
+            },
+          })) } } : {}),
           taskId: row.id,
           parentTaskId: ref.parentTaskId,
           depth: ref.depth,
@@ -869,6 +887,11 @@ export class PgTraceTree {
           agentState: null,
           ...(includeInput ? { frozenInput: sanitizeFrozenInput(row.input) } : {}),
         });
+      }
+
+      for (const row of deliveryRows) {
+        const draft = drafts.get(row.taskId);
+        if (draft && row.capability.startsWith(COMPOSED_CAPABILITY)) applyCodeArtifacts(row.output, draft);
       }
 
       // 每个节点只认最新一条 routing_decision；更旧或结构非法的记录不参与回填，
@@ -1045,6 +1068,7 @@ export class PgTraceTree {
           createdAt: draft.createdAt,
           updatedAt: draft.updatedAt,
           routing: draft.routing,
+          ...(draft.workflowSnapshot ? { workflowSnapshot: draft.workflowSnapshot } : {}),
           codeArtifacts: {
             commitSha: draft.commitSha,
             branch: draft.branch,

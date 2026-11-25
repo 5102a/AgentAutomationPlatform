@@ -1,3 +1,4 @@
+import { acceptsDeliveryInput, codeDeliveryInput, codeDeliveryWorkflow } from '../delivery/protocol.ts';
 import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
 import type { JsonObject } from '@aap/core';
 import fastifyStatic from '@fastify/static';
@@ -98,6 +99,10 @@ function assembleWorkflows(
       ? ['agent.code-worktree.v1', 'agent.code-review.v1'] : []),
   ];
   const builtin = [
+    ...(options.enableCodeDelivery === true ? [{
+      title: '代码交付（设计、开发、评审、验收）', inputSchema: codeDeliveryInput,
+      flow: codeDeliveryWorkflow(), accepts: acceptsDeliveryInput,
+    }] : []),
     {
       title: '本地 JSON 行汇总', inputSchema: jsonlInput, flow: jsonlWorkflow(),
       accepts: acceptsJsonlInput,

@@ -1,0 +1,18 @@
+import type { BoundNode } from './composition.ts';
+import type { DeliveryRole } from './protocol.ts';
+
+const stageInstructions: Record<DeliveryRole, string> = {
+  quick: '一轮定位、局部修改、实跑全部验收用例并提交本地 Git。保持单 Agent，直接交 candidateSha、逐项 criteria 和 evidence。',
+  design: '只读检查仓库，给出精简方案和验证计划。通过时填写 plan、verification 和 evidence。',
+  develop: '按批准方案在当前隔离工作树执行。只修改 allowedPaths 指定的路径，实际运行验证并创建本地 Git 提交。通过时填写 candidateSha 和 evidence。',
+  review: '独立评审当前候选提交和测试证据，不修改源代码。通过时 findings 写空数组，有阻塞问题时发 needs_rework，并列出证据。',
+  accept: '独立核对任务单中每项验收标准，实际运行可重复的检查，不修改源代码。通过时用 criteria 逐条给出 id、passed 和 evidence。',
+};
+
+export function deliveryInstructions(stage: DeliveryRole, node?: BoundNode): string[] {
+  return [...(node?.t3.basePrompt ? [node.t3.basePrompt] : []), stageInstructions[stage],
+    ...(node ? [node.provider.rolePrompt] : []),
+    ...(node?.provider.protocol === 2 ? ['评审 reviewScope 指定的基线与目标提交差异，使用 reviewOutcome 给出判断和 P0/P1 发现。'] : []),
+    '依据 receiptSchema 写入 outputName。工作区的 .aap-stage 文件留作本轮回执。',
+    '实测任务单列出的要求，并核对原始需求明确要求保留的行为。验收编号以 acceptanceCriteria 为准。'];
+}

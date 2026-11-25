@@ -1,12 +1,15 @@
 import { randomUUID } from 'node:crypto';
+import { branchTarget, COMPOSED_CAPABILITY, descendants, pinnedSnapshot, publicWorkflowInput, skippedNodes, SNAPSHOT_KEY, snapshotWorkflow, type WorkflowSnapshot } from '../delivery/composition.ts';
+import { CODE_DELIVERY, reworkStage, type DeliveryAttempt, type DeliveryProgress, type DeliveryStage, type StageReceipt } from '../delivery/protocol.ts';
 import type { Pool, PoolClient } from 'pg';
 import type { GoalSpec, TaskDecision, TaskDetail, TaskEvent, TaskStatus, TaskStep, TaskSummary } from '@aap/sdk';
-import { planSteps, type Claim, type JsonObject, type JsonValue, type StepSpec, type WorkQueue } from '@aap/core';
+import { canonicalJson, planSteps, type Claim, type JsonObject, type JsonValue, type StepSpec, type WorkQueue } from '@aap/core';
 
 export interface Workflow {
   key: string;
   steps: readonly StepSpec[];
   deliveryStep: string;
+  snapshot?: WorkflowSnapshot;
 }
 
 export interface TaskUpstream {
@@ -82,9 +85,23 @@ interface TaskRow {
   workflow: string;
 }
 
-const summary = `t.id, t.title, t.workflow, t.status, t.version, p.input, p.goal, t.updated_at AS "updatedAt"`;
+const exposedInput = `(CASE WHEN p.input->'${SNAPSHOT_KEY}'->>'key'=t.workflow THEN p.input-'${SNAPSHOT_KEY}' ELSE p.input END)`;
+const summary = `t.id, t.title, t.workflow, t.status, t.version, ${exposedInput} AS input, p.goal, t.updated_at AS "updatedAt"`;
+export const DELIVERY_READY = `
+  ((s.capability NOT LIKE 'agent.code-delivery.v1:%' AND s.capability NOT LIKE '${COMPOSED_CAPABILITY}%') OR (
+    COALESCE(s.output->'deliveryAttempt'->>'status','') <> 'waiting_for_user'
+    AND COALESCE(s.output->'deliveryAttempt'->'resumeAt','0'::jsonb) <= to_jsonb((extract(epoch FROM clock_timestamp()) * 1000)::bigint)
+  ))
+  AND (s.capability NOT LIKE '${COMPOSED_CAPABILITY}%' OR NOT EXISTS (
+    SELECT 1 FROM steps sibling WHERE sibling.task_id=s.task_id AND sibling.version=s.version
+      AND sibling.id<>s.id AND (
+        (sibling.status='running' AND sibling.lease_until > clock_timestamp())
+        OR sibling.output->'deliveryAttempt'->>'status'='waiting_for_user'
+      )
+  ))`;
 const runnable = `
   (s.status='queued' OR (s.status='running' AND s.lease_until <= clock_timestamp()))
+  AND ${DELIVERY_READY}
   AND NOT EXISTS (
     SELECT 1 FROM dependencies d JOIN steps u ON u.id=d.upstream_id
     WHERE d.step_id=s.id AND u.status <> 'done'
@@ -181,7 +198,7 @@ async function insertTask(db: PoolClient, id: string, fields: SubmitFields, work
   `, [id, fields.title, workflow.key]);
   if (!created) {
     const existing = await db.query(
-      'SELECT 1 FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=1 WHERE t.id=$1 AND t.title=$2 AND t.workflow=$3 AND p.input=$4::jsonb AND p.goal IS NOT DISTINCT FROM $5::jsonb',
+      `SELECT 1 FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=1 WHERE t.id=$1 AND t.title=$2 AND t.workflow=$3 AND ${exposedInput}=$4::jsonb AND p.goal IS NOT DISTINCT FROM $5::jsonb`,
       [id, fields.title, workflow.key, fields.input, fields.goal ?? null]);
     if (!existing.rowCount) throw new TaskConflict('这次派单的请求 ID 已绑定另一组输入。');
     return { created: false, task: null };
@@ -194,7 +211,7 @@ async function addPlan(db: PoolClient, task: TaskRow, workflow: Workflow, input:
   const steps = planSteps(workflow.steps);
   if (steps.at(-1)?.key !== workflow.deliveryStep) throw new Error('验收步骤必须位于计划末尾。');
   await db.query('INSERT INTO plans(task_id, version, input, delivery_step, goal) VALUES ($1,$2,$3,$4,$5)',
-    [task.id, task.version, input, workflow.deliveryStep, goal ?? null]);
+    [task.id, task.version, workflow.snapshot ? { ...input, [SNAPSHOT_KEY]: workflow.snapshot } : input, workflow.deliveryStep, goal ?? null]);
   for (const [position, step] of steps.entries()) {
     await db.query('INSERT INTO steps(id, task_id, version, key, capability, position) VALUES ($1,$2,$3,$4,$5,$6)',
       [step.id, task.id, task.version, step.key, step.capability, position]);
@@ -202,6 +219,37 @@ async function addPlan(db: PoolClient, task: TaskRow, workflow: Workflow, input:
       await db.query('INSERT INTO dependencies VALUES ($1,$2)', [step.id, upstream]);
     }
   }
+}
+
+interface StoredPlan {
+  input: JsonObject;
+  goal: GoalSpec | null;
+  delivery_step: string;
+}
+
+async function originalWorkflow(db: PoolClient, task: TaskRow, plan: StoredPlan): Promise<Workflow> {
+  const { rows: steps } = await db.query<StepSpec>(`
+    SELECT s.key, s.capability, ARRAY(
+      SELECT u.key FROM dependencies d JOIN steps u ON u.id=d.upstream_id
+      WHERE d.step_id=s.id ORDER BY u.position
+    ) AS needs
+    FROM steps s WHERE s.task_id=$1 AND s.version=$2 ORDER BY s.position
+  `, [task.id, task.version]);
+  if (steps.some(step => step.capability.startsWith(COMPOSED_CAPABILITY))) {
+    const snapshot = pinnedSnapshot(plan.input);
+    if (snapshot?.key !== task.workflow) throw new TaskConflict('任务缺少原始工作流快照。');
+    return snapshotWorkflow(snapshot);
+  }
+  return { key: task.workflow, steps, deliveryStep: plan.delivery_step };
+}
+
+async function restartPlan(db: PoolClient, task: TaskRow, workflow: Workflow, input: JsonObject, goal?: GoalSpec | null) {
+  await db.query("UPDATE steps SET status='superseded', lease_until=NULL WHERE task_id=$1 AND version=$2 AND status IN ('running','queued')",
+    [task.id, task.version]);
+  const version = task.version + 1;
+  await db.query("UPDATE tasks SET version=$2, status='queued' WHERE id=$1", [task.id, version]);
+  await addPlan(db, { ...task, version }, workflow, input, goal);
+  return version;
 }
 
 async function assertAcyclic(db: PoolClient, taskId: string, version: number) {
@@ -316,21 +364,17 @@ export class PgTasks implements WorkQueue {
         throw new TaskConflict('任务版本已变化或任务已交付。');
       }
       if (task.workflow !== workflow.key) throw new TaskConflict('当前版本缺少原计划的工作流。');
-      const { rows: [previous] } = await db.query<{ input: JsonObject; goal: GoalSpec | null }>(
-        'SELECT input, goal FROM plans WHERE task_id=$1 AND version=$2', [id, task.version]);
+      const { rows: [previous] } = await db.query<StoredPlan>(
+        'SELECT input, goal, delivery_step FROM plans WHERE task_id=$1 AND version=$2', [id, task.version]);
+      if (!previous) throw new TaskConflict('原任务计划不存在。');
+      const original = await originalWorkflow(db, task, previous);
       const { rows: bound } = await db.query<{ upstream_id: string; upstream_version: number }>(`
         SELECT upstream_id, upstream_version FROM task_dependencies
         WHERE task_id=$1 AND version=$2 ORDER BY upstream_id
       `, [id, task.version]);
-      const input = revise(previous.input);
-      await db.query(`
-        UPDATE steps SET status='superseded', lease_until=NULL
-        WHERE task_id=$1 AND version=$2 AND status IN ('running','queued')
-      `, [id, task.version]);
-      const version = task.version + 1;
-      await db.query("UPDATE tasks SET version=$2, status='queued' WHERE id=$1", [id, version]);
+      const input = revise(original.snapshot ? publicWorkflowInput(previous.input) : previous.input);
       const nextGoal = goal ?? previous.goal;
-      await addPlan(db, { ...task, version }, workflow, input, nextGoal);
+      const version = await restartPlan(db, task, original, input, nextGoal);
       const next = upstreams ?? bound.map(row => ({ taskId: row.upstream_id, version: row.upstream_version }));
       await addUpstreams(db, id, version, next);
       await event(db, id, version, 'task.replanned', { previousVersion: task.version, input, ...goalData(nextGoal), ...upstreamData(next) });
@@ -443,7 +487,7 @@ export class PgTasks implements WorkQueue {
       const { rows: [plan] } = await db.query<{ input: JsonObject; goal: JsonObject | null }>(
         'SELECT input, goal FROM plans WHERE task_id=$1 AND version=$2', [task.id, task.version]);
       const { rows: dependencies } = await db.query<{ id: string; key: string; output: JsonObject }>(`
-        SELECT u.id,u.key,u.output FROM dependencies d JOIN steps u ON u.id=d.upstream_id WHERE d.step_id=$1
+        SELECT u.id,u.key,u.output FROM dependencies d JOIN steps u ON u.id=d.upstream_id WHERE d.step_id=$1 AND COALESCE(u.output->>'workflowBranchSkipped','false') <> 'true'
       `, [step.id]);
       await db.query("UPDATE tasks SET status='running' WHERE id=$1", [task.id]);
       const upstreams = Object.fromEntries(dependencies.map(row => [row.key, { stepId: row.id, output: row.output }]));
@@ -529,6 +573,136 @@ export class PgTasks implements WorkQueue {
     });
   }
 
+
+  async deliveryCheckpoint(claim: Claim): Promise<DeliveryProgress> {
+    const { rows: [step] } = await this.pool.query<{ output: DeliveryProgress | null }>(`
+      SELECT s.output FROM steps s JOIN tasks t ON t.id=s.task_id AND t.version=s.version
+      WHERE s.id=$1 AND t.id=$2 AND s.version=$3 AND s.attempt=$4 AND s.status='running'
+        AND s.lease_until>clock_timestamp() AND s.capability=$5 AND (t.workflow=$6 OR s.capability LIKE '${COMPOSED_CAPABILITY}%')
+    `, [claim.stepId, claim.taskId, claim.version, claim.attempt, claim.capability, CODE_DELIVERY]);
+    if (!step) throw new TaskConflict('代码交付阶段的租约已失效。');
+    return step.output ?? {};
+  }
+
+  async saveDeliveryCheckpoint(claim: Claim, output: DeliveryProgress): Promise<void> {
+    await this.transaction(async db => {
+      const task = await lockTask(db, claim.taskId);
+      if ((task.workflow !== CODE_DELIVERY && !claim.capability.startsWith(COMPOSED_CAPABILITY)) || task.version !== claim.version || task.status !== 'running') {
+        throw new TaskConflict('代码交付计划版本已变化。');
+      }
+      const updated = await db.query(`
+        UPDATE steps SET output=$5 WHERE id=$1 AND task_id=$2 AND version=$3 AND attempt=$4 AND capability=$6
+          AND status='running' AND lease_until>clock_timestamp()
+      `, [claim.stepId, claim.taskId, claim.version, claim.attempt, output, claim.capability]);
+      if (updated.rowCount !== 1) throw new TaskConflict('代码交付阶段的租约已失效。');
+    });
+  }
+
+  async answerDelivery(id: string, questionId: string, version: number, answer: string, goal?: GoalSpec) {
+    return this.transaction(async db => {
+      await db.query('SELECT pg_advisory_xact_lock($1)', [GRAPH_LOCK]);
+      const task = await lockTask(db, id);
+      const { rows: [plan] } = await db.query<StoredPlan>(
+        'SELECT input,goal,delivery_step FROM plans WHERE task_id=$1 AND version=$2', [id, task.version]);
+      const snapshot = plan?.input[SNAPSHOT_KEY] ? pinnedSnapshot(plan.input) : undefined;
+      if (task.workflow !== CODE_DELIVERY && snapshot?.key !== task.workflow) throw new TaskConflict('该任务没有代码交付上升事项。');
+      const response: JsonObject = { questionId, answer, goal: goal ? { objective: goal.objective, acceptance: [...goal.acceptance], ...(goal.constraints ? { constraints: [...goal.constraints] } : {}) } : null };
+      const { rows: [earlier] } = await db.query<{ same: boolean }>(`
+        SELECT data=$3::jsonb AS same FROM task_events
+        WHERE task_id=$1 AND kind='delivery.answered' AND data->>'questionId'=$2
+      `, [id, questionId, JSON.stringify(response)]);
+      if (earlier) {
+        if (!earlier.same) throw new TaskConflict('同一上升事项已提交不同的答复。');
+        return;
+      }
+      if (task.version !== version || task.status !== 'queued') throw new TaskConflict('任务版本或上升状态已变化。');
+      const { rows: [step] } = await db.query<{ id: string; output: DeliveryProgress }>(`
+        SELECT id,output FROM steps WHERE task_id=$1 AND version=$2 AND status='queued'
+          AND output->'deliveryAttempt'->>'status'='waiting_for_user'
+          AND output->'deliveryAttempt'->>'id'=$3
+      `, [id, version, questionId]);
+      if (!step) throw new TaskConflict('找不到待答复的上升事项。');
+      let activeVersion = version;
+      let stageId = step.id;
+      if (goal) {
+        if (!plan) throw new TaskConflict('原任务计划不存在。');
+        if (canonicalJson(goal) !== canonicalJson(plan.goal)) {
+          const original = await originalWorkflow(db, task, plan);
+          activeVersion = await restartPlan(db, task, original, plan.input, goal);
+          const { rows: [entry] } = await db.query<{ id: string }>(
+            'SELECT id FROM steps WHERE task_id=$1 AND version=$2 AND position=0', [id, activeVersion]);
+          if (!entry) throw new TaskConflict('新任务入口阶段不存在。');
+          stageId = entry.id;
+        }
+      }
+      await db.query('UPDATE steps SET output=$2 WHERE id=$1', [stageId, {
+        feedback: { previous: step.output.receipt ?? null, answer },
+      }]);
+      await event(db, task.id, activeVersion, 'delivery.answered', response);
+    });
+  }
+
+  private async advanceDelivery(db: PoolClient, task: TaskRow, claim: Claim, output: JsonObject, snapshot?: WorkflowSnapshot) {
+    const receipt = output.receipt as unknown as StageReceipt | undefined;
+    const attempt = output.deliveryAttempt as unknown as DeliveryAttempt;
+    const pause = attempt?.status === 'waiting_for_user' || attempt?.status === 'reconciling';
+    if (!pause && receipt?.verdict !== 'needs_rework' && receipt?.verdict !== 'failed') return null;
+    if (task.version !== claim.version || task.status !== 'running' || (await db.query(`
+      SELECT 1 FROM steps WHERE id=$1 AND task_id=$2 AND version=$3 AND attempt=$4
+        AND status='running' AND lease_until>clock_timestamp() FOR UPDATE
+    `, [claim.stepId, task.id, claim.version, claim.attempt])).rowCount !== 1) {
+      await event(db, task.id, claim.version, 'step.late_receipt', { key: claim.key, stepId: claim.stepId, attempt: claim.attempt });
+      return false;
+    }
+    if (pause) {
+      await db.query("UPDATE steps SET status='queued',output=$2,lease_until=NULL WHERE id=$1", [claim.stepId, output]);
+      await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [task.id]);
+      await event(db, task.id, claim.version, 'delivery.' + attempt.status, {
+        stage: claim.key, attemptId: attempt.id, ...(receipt ? { receipt: output.receipt! } : {}),
+      });
+      return true;
+    }
+    const alreadyRetried = await db.query(
+      "SELECT 1 FROM task_events WHERE task_id=$1 AND kind='delivery.rework' LIMIT 1", [task.id]);
+    if (receipt?.verdict === 'failed' || alreadyRetried.rowCount) {
+      const error = receipt?.verdict === 'failed' ? receipt.summary : '自动返工额度已用完。';
+      await db.query("UPDATE steps SET status='failed',output=$2,error=$3,lease_until=NULL WHERE id=$1", [claim.stepId, output, error]);
+      await event(db, task.id, claim.version, 'step.failed', { key: claim.key, stepId: claim.stepId, error, receipt: output.receipt! });
+      await failTask(db, task, { id: claim.stepId, key: claim.key }, ABORTED_STEP_ERROR);
+      return true;
+    }
+    const target = snapshot
+      ? snapshot.nodes.find(node => node.key === claim.key)?.reworkTo ?? claim.key
+      : reworkStage(claim.key as DeliveryStage);
+    if (snapshot) {
+      await db.query(`
+        UPDATE steps SET status='queued',output=CASE WHEN key=$3 THEN $4::jsonb ELSE NULL END,error=NULL,lease_until=NULL
+        WHERE task_id=$1 AND version=$2 AND key=ANY($5::text[])
+      `, [task.id, claim.version, target, JSON.stringify({ feedback: output.receipt }), [...descendants(snapshot.nodes, target)]]);
+      await this.recordBranchSkips(db, task, snapshot);
+    } else await db.query(`
+      UPDATE steps SET status='queued',output=CASE WHEN key=$3 THEN $4::jsonb ELSE NULL END,error=NULL,lease_until=NULL
+      WHERE task_id=$1 AND version=$2 AND position>=(SELECT position FROM steps WHERE task_id=$1 AND version=$2 AND key=$3)
+    `, [task.id, claim.version, target, JSON.stringify({ feedback: output.receipt })]);
+    await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [task.id]);
+    await event(db, task.id, claim.version, 'delivery.rework', { stage: claim.key, target, receipt: output.receipt! });
+    return true;
+  }
+
+  private async recordBranchSkips(db: PoolClient, task: TaskRow, snapshot: WorkflowSnapshot) {
+    const { rows } = await db.query<{ key: string; receipt: StageReceipt }>(`
+      SELECT key,output->'receipt' AS receipt FROM steps
+      WHERE task_id=$1 AND version=$2 AND status='done' AND output->'receipt' IS NOT NULL
+    `, [task.id, task.version]);
+    const keys = skippedNodes(snapshot, new Map(rows.map(row => [row.key, row.receipt])));
+    if (!keys.length) return;
+    const { rows: skipped } = await db.query<{ key: string; id: string }>(`
+      UPDATE steps SET status='done',output='{"workflowBranchSkipped":true}'::jsonb WHERE task_id=$1 AND version=$2
+        AND key=ANY($3::text[]) AND status='queued' RETURNING id,key
+    `, [task.id, task.version, keys]);
+    for (const step of skipped) await event(db, task.id, task.version, 'step.skipped', { key: step.key, stepId: step.id });
+  }
+
   async finish(claim: Claim, result: { output: JsonObject } | { error: string }) {
     // 延期等待不是失败：交还租约、把步骤退回可领取状态，等待闸门留在表里，
     // 直到真正的前置任务产生结果后才再次被领取。
@@ -539,6 +713,18 @@ export class PgTasks implements WorkQueue {
       const task = await lockTask(db, claim.taskId);
       const data = { key: claim.key, stepId: claim.stepId, attempt: claim.attempt, ...result };
       const completed = 'output' in result;
+      let snapshot: WorkflowSnapshot | undefined;
+      if (claim.capability.startsWith(COMPOSED_CAPABILITY)) {
+        const { rows: [plan] } = await db.query<{ input: JsonObject }>(
+          'SELECT input FROM plans WHERE task_id=$1 AND version=$2', [task.id, claim.version]);
+        snapshot = plan && pinnedSnapshot(plan.input);
+        if (!snapshot || snapshot.key !== task.workflow) throw new Error('任务缺少已固定的工作流快照。');
+      }
+      const codeDelivery = task.workflow === CODE_DELIVERY || Boolean(snapshot);
+      if (codeDelivery && completed) {
+        const transitioned = await this.advanceDelivery(db, task, claim, result.output, snapshot);
+        if (transitioned !== null) return transitioned;
+      }
       const updated = task.version === claim.version && task.status === 'running' && (await db.query(`
         UPDATE steps SET status=$4, output=$5, error=$6, lease_until=NULL
         WHERE id=$1 AND attempt=$2 AND task_id=$3 AND status='running' AND lease_until>clock_timestamp()
@@ -552,6 +738,16 @@ export class PgTasks implements WorkQueue {
       if (!completed) {
         await failTask(db, task, { id: claim.stepId, key: claim.key }, ABORTED_STEP_ERROR);
       } else {
+        if (snapshot) {
+          const node = snapshot.nodes.find(node => node.key === claim.key);
+          if (node?.branches) {
+            const receipt = result.output.receipt as unknown as StageReceipt;
+            const target = branchTarget(node, receipt?.deliveryPath);
+            if (!target || receipt.verdict !== 'passed') throw new Error('分流回执缺少唯一的已通过业务分支。');
+            await event(db, task.id, claim.version, 'delivery.branch_selected', { from: node.key, to: target, path: receipt.deliveryPath! });
+            await this.recordBranchSkips(db, task, snapshot);
+          }
+        }
         const { rows: [pending] } = await db.query(
           "SELECT 1 FROM steps WHERE task_id=$1 AND version=$2 AND status<>'done' LIMIT 1", [task.id, claim.version]);
         if (!pending) {
@@ -561,8 +757,9 @@ export class PgTasks implements WorkQueue {
             WHERE p.task_id=$1 AND p.version=$2 AND s.status='done'
           `, [task.id, claim.version]);
           const verified = delivery(receipt?.output ?? null, task.workflow);
-          await db.query('UPDATE tasks SET status=$2 WHERE id=$1', [task.id, verified ? 'review' : 'failed']);
-          await event(db, task.id, claim.version, verified ? 'task.review' : 'task.invalid_receipt',
+          const status = verified ? (codeDelivery ? 'delivered' : 'review') : 'failed';
+          await db.query('UPDATE tasks SET status=$2 WHERE id=$1', [task.id, status]);
+          await event(db, task.id, claim.version, verified ? (status === 'delivered' ? 'task.delivered' : 'task.review') : 'task.invalid_receipt',
             verified ?? { error: '验收步骤没有返回产物版本。' });
         }
       }
@@ -650,13 +847,14 @@ export class PgTasks implements WorkQueue {
 
   async snapshot(id: string): Promise<TaskDetail> {
     return this.transaction(async db => {
-      const { rows: [row] } = await db.query<TaskSummary & { event_seq: number }>(`
-        SELECT ${summary},t.event_seq FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version WHERE t.id=$1
+      const { rows: [row] } = await db.query<TaskSummary & { event_seq: number; workflow_snapshot: string | null }>(`
+        SELECT ${summary},t.event_seq,p.input->'${SNAPSHOT_KEY}'->>'id' AS workflow_snapshot FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version WHERE t.id=$1
       `, [id]);
       if (!row) throw new TaskMissing('任务不存在。');
-      const { event_seq: cursor, ...task } = row;
+      const { event_seq: cursor, workflow_snapshot, ...task } = row;
       const { rows: steps } = await db.query<TaskStep>(`
         SELECT s.id,s.key,s.version,s.status,s.attempt,s.output,s.error,
+          COALESCE(s.output->>'workflowBranchSkipped','false')='true' AS skipped,
           ARRAY(SELECT d.upstream_id FROM dependencies d WHERE d.step_id=s.id ORDER BY d.upstream_id) AS "upstreamIds"
         FROM steps s WHERE task_id=$1 ORDER BY version,position
       `, [id]);
@@ -666,8 +864,24 @@ export class PgTasks implements WorkQueue {
         ) recent ORDER BY seq
       `, [id]);
       const receipt = await this.artifact(id, task.version, db);
+      const codeDelivery = task.workflow === CODE_DELIVERY || Boolean(workflow_snapshot);
+      const current = codeDelivery
+        ? steps.find(step => step.version === task.version && step.status !== 'done')
+        : undefined;
+      const output = current?.output as DeliveryProgress | null | undefined;
+      const attempt = output?.deliveryAttempt;
       return {
-        task, steps, events, cursor, delivery: receipt && {
+        task, steps, events, cursor,
+        ...(workflow_snapshot ? { workflowSnapshotId: workflow_snapshot } : {}),
+        ...(codeDelivery ? { deliveryProgress: {
+          state: task.status === 'delivered' || task.status === 'failed' ? task.status
+            : attempt?.status === 'waiting_for_user' || attempt?.status === 'reconciling' ? attempt.status : task.status,
+          stage: current?.key ?? null,
+          ...(attempt ? { attemptId: attempt.id } : {}),
+          ...(output?.reason ? { reason: String(output.reason) } : {}),
+          ...(attempt?.status === 'waiting_for_user' && output?.receipt ? { request: output.receipt as JsonObject } : {}),
+        } } : {}),
+        delivery: receipt && {
           sha256: receipt.sha256,
           previewUrl: `/api/v1/tasks/${id}/preview/${task.version}`,
         },

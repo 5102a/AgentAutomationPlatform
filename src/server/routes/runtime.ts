@@ -1,4 +1,6 @@
 import type { FastifyInstance } from 'fastify';
+import { goalBody } from '../../contracts.ts';
+import { CODE_DELIVERY } from '../../delivery/protocol.ts';
 import { readRsi } from '../../rsi/store.ts';
 import { continuousWorkOrders } from '../../rsi/continuous.ts';
 import { readObservability } from '../observability.ts';
@@ -79,8 +81,12 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
     noStore(reply).send(
       await readObservability(tasks.pool, { pool: observabilityPool })));
 
-  // 工作流发现列表：`id` 是持久化工作流键，`title` 与 `inputSchema` 是派单需要的全部
+  // 工作流目录向秘书提供派单 Schema，代码交付同时公开必需的目标契约。
   // 元数据。顺序即注册顺序（内置在前、插件在后），调用方不需要自己排序。
   app.get(`${prefix}/workflows`, async () =>
-    context.workflows.map(({ flow, title, inputSchema }) => ({ id: flow.key, title, inputSchema })));
+    context.workflows.map(({ flow, title, inputSchema }) => ({ id: flow.key, title, inputSchema,
+      ...(flow.snapshot || flow.key === CODE_DELIVERY ? { goalSchema: goalBody } : {}),
+      ...(flow.snapshot ? { snapshotId: flow.snapshot.id, revision: flow.snapshot.revision,
+        appliesWhen: flow.snapshot.appliesWhen, excludedWhen: flow.snapshot.excludedWhen, delivery: flow.snapshot.delivery } : {}),
+    })));
 }

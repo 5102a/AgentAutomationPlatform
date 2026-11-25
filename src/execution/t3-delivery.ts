@@ -1,0 +1,306 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { isAbsolute, join, resolve } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
+import { canonicalJson, type Claim, type JsonObject, type Capability } from '@aap/core';
+import type { GoalSpec } from '@aap/sdk';
+import type { PgTasks } from '../postgres/tasks.ts';
+import { assertCommittedCodeChanges, assertGitRepoRoot, readFrozenReview, runCodeVerificationChecks, runGit, runHiddenCommand, toolingEnvironment, type CodeCheckRunner } from '../orchestration/code-workflow.ts';
+import { deliveryInstructions } from '../delivery/instructions.ts';
+import type { CodeReviewScope } from '../delivery/code-review.ts';
+import { branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, publicWorkflowInput, type T3Provider } from '../delivery/composition.ts';
+import {
+  CODE_DELIVERY, acceptsDeliveryInput, deliveryStages, receiptContract, receiptError,
+  type DeliveryAttempt, type DeliveryRole, type StageReceipt,
+} from '../delivery/protocol.ts';
+
+export interface DeliveryTransport {
+  profile: string;
+  register(workspace: string, label: string, signal: AbortSignal): Promise<string>;
+  start(workspace: string, project: string, label: string, message: string, signal: AbortSignal): Promise<string>;
+  find(workspace: string, project: string, label: string, signal: AbortSignal): Promise<string | undefined>;
+  poll(workspace: string, thread: string, project: string, label: string, signal: AbortSignal): Promise<'running' | 'settled' | 'unknown'>;
+  repair?(workspace: string, thread: string, reason: string, signal: AbortSignal): Promise<void>;
+}
+
+export function createT3DeliveryTransport(env: NodeJS.ProcessEnv, definition?: T3Provider): DeliveryTransport {
+  const executable = definition?.endpoint?.executable ?? env.AAP_RSI_T3_EXE ?? '';
+  const cli = definition?.endpoint?.cli ?? env.AAP_RSI_T3_CLI ?? '';
+  const provider = definition?.instance ?? env.AAP_RSI_T3_PROVIDER ?? '';
+  const model = definition?.model ?? env.AAP_CODE_DELIVERY_MODEL ?? '';
+  const home = definition?.endpoint?.home ?? env.AAP_RSI_T3_HOME ?? '';
+  if (!isAbsolute(executable) || !isAbsolute(cli) || !provider || !model || !isAbsolute(home)) {
+    throw new Error('代码交付需要 T3 可执行文件、CLI、绝对 T3 HOME、已登记 Provider 和 AAP_CODE_DELIVERY_MODEL。');
+  }
+  const effort = definition ? definition.effort : env.AAP_CODE_DELIVERY_EFFORT?.trim();
+  const profile = createHash('sha256').update(JSON.stringify([home, provider, model, effort ?? '', ...(definition ? [definition] : [])])).digest('hex');
+  const run = (cwd: string, args: string[], signal: AbortSignal) => runHiddenCommand({
+    cwd, program: executable, args: [cli, ...args], timeoutMs: 20_000, signal, label: 'T3 Code',
+    env: { ...toolingEnvironment(), T3CODE_HOME: home, ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1' },
+  });
+  type Thread = { threadId?: string; title?: string; status?: string; projectId?: string; providerInstanceId?: string; model?: string };
+  return {
+    profile,
+    async register(cwd, label, signal) {
+      const output = await run(cwd, ['project', 'add', '--title', label, cwd], signal);
+      const project = output.match(/[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}/i)?.[0];
+      if (!project) throw new Error('T3 未返回项目 ID。');
+      return project;
+    },
+    async start(cwd, project, label, message, signal) {
+      if (definition?.singleAgentPolicy) await assertSingleAgentProvider(home, provider);
+      const output = JSON.parse(await run(cwd, [
+        'thread', 'start', '--json', '--title', label, '--provider', provider, '--model', model,
+        ...(effort ? ['--option', 'effort=' + effort] : []), project, message,
+      ], signal)) as Thread;
+      if (!output.threadId) throw new Error('T3 未返回线程 ID。');
+      return output.threadId;
+    },
+    async find(cwd, project, label, signal) {
+      const list = JSON.parse(await run(cwd, ['thread', 'list', '--json', '--project', project], signal)) as Thread[];
+      const matches = list.filter(thread => thread.title === label && thread.providerInstanceId === provider && thread.model === model);
+      return matches.length === 1 ? matches[0]?.threadId : undefined;
+    },
+    async repair(cwd, threadId, reason, signal) {
+      await run(cwd, ['thread', 'send', '--json', threadId, 'AAP 回执校验反馈：' + reason
+        + ' 请按当前工作区 .aap-stage-input.json 的 receiptSchema 补正 .aap-stage-receipt.json，保留已有候选和实测结果。'], signal);
+    },
+    async poll(cwd, threadId, project, label, signal) {
+      const result = JSON.parse(await run(cwd, ['thread', 'show', '--json', '--messages', '1', threadId], signal)) as { thread?: Thread };
+      const thread = result.thread;
+      if (thread?.threadId !== threadId || thread.projectId !== project || thread.title !== label
+          || thread.providerInstanceId !== provider || thread.model !== model) return 'unknown';
+      const status = thread.status?.toLowerCase();
+      if (['idle', 'done', 'completed', 'failed', 'interrupted', 'error', 'ready', 'cancelled', 'canceled'].includes(status ?? '')) return 'settled';
+      return ['active', 'running', 'working', 'starting', 'pending', 'queued', 'waiting'].includes(status ?? '') ? 'running' : 'unknown';
+    },
+  };
+}
+
+const formatHash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+
+export async function assertSingleAgentProvider(home: string, provider: string) {
+  const settings = JSON.parse(await readFile(join(home, 'userdata', 'settings.json'), 'utf8')) as {
+    providerInstances?: Record<string, { driver?: string; enabled?: boolean }>;
+  };
+  const instance = settings.providerInstances?.[provider];
+  if (instance?.driver !== 'claudeAgent' || instance.enabled === false) {
+    throw new Error('单 Agent 执行策略需要已启用的 Claude Code T3 实例。');
+  }
+}
+
+const policyFile = '.claude/settings.local.json';
+const singleAgentSettings = JSON.stringify({ permissions: { deny: [
+  'Agent', 'Task', 'Workflow', 'Skill(ultracode)', 'mcp__t3_orchestrator', 'mcp__t3-orchestrator',
+] } });
+
+export function codeDeliveryCapabilities(options: {
+  tasks: PgTasks; repoRoot: string; artifactDir: string; transport?: DeliveryTransport;
+  composedTransport?: (provider: T3Provider) => DeliveryTransport;
+  pollMs?: number; waitMs?: number;
+  checkRunner?: CodeCheckRunner;
+}): Map<string, Capability> {
+  const codes: Array<[string, DeliveryRole]> = [
+    ...(options.transport ? deliveryStages.map(stage => [CODE_DELIVERY + ':' + stage, stage] as [string, DeliveryRole]) : []),
+    ...(options.composedTransport ? [...deliveryStages, 'quick' as const].map(stage => [COMPOSED_CAPABILITY + stage, stage] as [string, DeliveryRole]) : []),
+  ];
+  return new Map(codes.map(([capability, stage]) => [capability, async (claim: Claim, signal: AbortSignal) => {
+    const composed = capability.startsWith(COMPOSED_CAPABILITY);
+    const snapshot = composed ? pinnedSnapshot(claim.input) : undefined;
+    const node = snapshot?.nodes.find(node => node.key === claim.key);
+    if (composed && (!node || node.stage !== stage)) throw new Error('阶段缺少已固定的执行配置。');
+    const transport = node ? options.composedTransport!(node.t3) : options.transport!;
+    const input = snapshot ? publicWorkflowInput(claim.input) : claim.input;
+    if (!acceptsDeliveryInput(input) || !claim.goal) throw new Error('代码交付需要有效的任务单及仓库基线。');
+    const goal = claim.goal as unknown as GoalSpec;
+    const prior = await options.tasks.deliveryCheckpoint(claim);
+    const upstreams = Object.fromEntries(Object.entries(claim.upstreams).flatMap(([key, entry]) =>
+      Object.entries({ ...(composed ? entry.output.stageHistory as JsonObject : {}), [key]: entry.output.receipt }))) as Record<string, StageReceipt>;
+    const candidates = new Set(Object.values(upstreams).filter(receipt => receipt?.stage === 'develop').map(receipt => receipt.candidateSha));
+    if (candidates.size > 1) throw new Error('上游提供了不同的候选提交。');
+    const candidateSha = candidates.values().next().value;
+    const payload = { taskId: claim.taskId, version: claim.version, stage, input, goal, upstreams, feedback: prior.feedback ?? null,
+      ...(snapshot ? { snapshotId: snapshot.id, node: claim.key } : {}) };
+    const inputDigest = formatHash(payload);
+    let attempt: DeliveryAttempt = prior.deliveryAttempt ?? {
+      id: randomUUID(), status: 'dispatching', inputDigest, profile: transport.profile,
+    };
+    if (attempt.inputDigest !== inputDigest || attempt.profile !== transport.profile) {
+      throw new Error('本轮输入或 T3 执行配置已变化。');
+    }
+    const save = (next: DeliveryAttempt) => {
+      attempt = next;
+      return options.tasks.saveDeliveryCheckpoint(claim, { ...prior, deliveryAttempt: next });
+    };
+    const reconciling = (reason: string) => ({
+      ...prior, reason, deliveryAttempt: { ...attempt, status: 'reconciling', resumeAt: Date.now() + 10_000 },
+    });
+    const repoRoot = await assertGitRepoRoot(options.repoRoot, { signal });
+    const worktrees = join(options.artifactDir, '.code-delivery');
+    const worktree = join(worktrees, attempt.id);
+    const base = stage === 'review' || stage === 'accept' ? candidateSha : input.baseCommit;
+    if (!base || await runGit(repoRoot, ['rev-parse', '--verify', base + '^{commit}'], { signal }) !== base) {
+      throw new Error('阶段的仓库基线或候选提交不可读。');
+    }
+    const label = 'AAP ' + claim.key + ' ' + attempt.id;
+    const workingAt = await lstat(worktree).catch(error => {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+      throw error;
+    });
+    if (!workingAt) {
+      await mkdir(worktrees, { recursive: true });
+      await runGit(repoRoot, ['worktree', 'add', '--detach', worktree, base], { signal });
+    } else if (!workingAt.isDirectory() || workingAt.isSymbolicLink() || resolve(await realpath(worktree)) !== resolve(await realpath(worktrees), attempt.id)) {
+      throw new Error('隔离工作树路径无效。');
+    }
+    // Check worktree membership before reading or observing an external result.
+    const listed = await runGit(repoRoot, ['worktree', 'list', '--porcelain'], { signal });
+    if (!listed.split('\n').some(line => line.startsWith('worktree ')
+        && resolve(line.slice(9).trim()).toLowerCase() === resolve(worktree).toLowerCase())) {
+      throw new Error('隔离工作树未登记在目标仓库。');
+    }
+
+    const reviewScope: CodeReviewScope | undefined = node?.provider.protocol === 2
+      ? { baseSha: input.baseCommit, targetCommitSha: base } : undefined;
+    const reviewedRange = reviewScope ? await readFrozenReview(worktree, reviewScope, { signal }) : undefined;
+    const inputName = '.aap-stage-input.json';
+    const outputName = '.aap-stage-receipt.json';
+    const receiptPath = join(worktree, outputName);
+    const expected = { taskId: claim.taskId, stage, attemptId: attempt.id, inputDigest };
+    const fallback = node?.branches?.some(branch => branch.when === undefined)
+      ? ['otherwise', 'fallback', 'default'].find(value => !node.branches!.some(branch => branch.when === value))
+      : undefined;
+    const choices = node?.branches?.map(branch => branch.when ?? fallback!);
+    const profile = {
+      expected, payload, candidateSha, outputName,
+      ...(reviewScope && reviewedRange ? { reviewScope: { ...reviewScope, changedFiles: reviewedRange.changedFiles,
+        diffSha256: reviewedRange.diffSha256 } } : {}),
+      ...receiptContract(expected, goal, candidateSha, choices, reviewScope),
+      instructions: node?.instructions ?? deliveryInstructions(stage, node),
+    };
+    if (!attempt.projectId) {
+      // Before the launch, retries can reuse the same isolated checkout and project path.
+      await save(attempt);
+      await writeFile(join(worktree, inputName), JSON.stringify(profile, null, 2), { flag: 'wx' }).catch(async error => {
+        if ((error as NodeJS.ErrnoException).code !== 'EEXIST') throw error;
+        const path = join(worktree, inputName);
+        const entry = await lstat(path);
+        if (!entry.isFile() || entry.size > 1024 * 1024) throw error;
+        const stored = JSON.parse(await readFile(path, 'utf8')) as Partial<typeof profile>;
+        // Keep the original instructions when a previously written attempt resumes.
+        if (formatHash(stored.payload) !== inputDigest || canonicalJson(stored.expected) !== canonicalJson(expected)
+          || stored.outputName !== outputName || stored.candidateSha !== candidateSha) throw error;
+      });
+      if (node?.t3.singleAgentPolicy) {
+        const policyDir = join(worktree, '.claude');
+        await mkdir(policyDir, { recursive: true });
+        if (resolve(await realpath(policyDir)) !== resolve(worktree, '.claude')
+          || await runGit(worktree, ['ls-files', '--', policyFile], { signal })) {
+          throw new Error('隔离工作区不能安全装配单 Agent 策略。');
+        }
+        const path = join(worktree, policyFile);
+        await writeFile(path, singleAgentSettings, { flag: 'wx' }).catch(async error => {
+          if ((error as NodeJS.ErrnoException).code !== 'EEXIST' || !(await lstat(path)).isFile()
+            || await readFile(path, 'utf8') !== singleAgentSettings) throw error;
+        });
+      }
+      const projectId = await transport.register(worktree, label, signal);
+      await save({ ...attempt, projectId });
+      try {
+        const threadId = await transport.start(worktree, projectId, label,
+          '读取当前工作树的 ' + inputName + '，按其任务和回执契约执行。'
+            + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : ''), signal);
+        await save({ ...attempt, threadId, status: 'running' });
+      } catch (error) {
+        signal.throwIfAborted();
+        return reconciling(error instanceof Error ? error.message : 'T3 派发响应未知。');
+      }
+    }
+    if (!attempt.threadId) {
+      const found = await transport.find(worktree, attempt.projectId!, label, signal).catch(() => undefined);
+      signal.throwIfAborted();
+      if (!found) return reconciling('未能唯一认回已发起的 T3 线程。');
+      await save({ ...attempt, threadId: found, status: 'running' });
+    }
+    const deadline = Date.now() + (options.waitMs ?? 120_000);
+    let raw: unknown;
+    let problem = '等待 T3 完成并交回回执。';
+    do {
+      const state = await transport.poll(worktree, attempt.threadId!, attempt.projectId!, label, signal).catch(() => 'unknown');
+      signal.throwIfAborted();
+      if (state === 'settled') {
+        const info = await lstat(receiptPath).catch(error => {
+          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+          throw error;
+        });
+        let fileIssue: string | undefined;
+        if (!info?.isFile() || info.size > 128 * 1024) {
+          fileIssue = '请写入常规文件 ' + outputName + '，大小限 128 KiB。';
+        } else {
+          try { raw = JSON.parse(await readFile(receiptPath, 'utf8')) as unknown; }
+          catch { fileIssue = '请将 ' + outputName + ' 写成合法的 UTF-8 JSON 对象。'; }
+        }
+        const error = fileIssue ?? receiptError(raw, expected, goal, candidateSha, reviewScope);
+        if (!error) break;
+        if (!attempt.repairAsked && transport.repair) {
+          await save({ ...attempt, repairAsked: true });
+          await transport.repair(worktree, attempt.threadId!, error, signal).catch(() => undefined);
+          signal.throwIfAborted();
+        }
+        return reconciling(error);
+      }
+      if (state === 'unknown') problem = 'T3 会话状态或关联身份尚未确认。';
+      await delay(options.pollMs ?? 1500, undefined, { signal });
+    } while (Date.now() < deadline);
+    const invalid = receiptError(raw, expected, goal, candidateSha, reviewScope);
+    if (invalid) return reconciling(problem);
+    let receipt = raw as StageReceipt;
+    if (receipt.verdict === 'passed' && node?.branches && !branchTarget(node, receipt.deliveryPath)) {
+      receipt = { ...receipt, verdict: 'needs_user_input', items: ['请确认当前任务适用的业务分支。'],
+        impact: '当前回执未提供可识别的分流依据，后续节点暂停。' };
+    }
+    if (node?.t3.singleAgentPolicy && await readFile(join(worktree, policyFile), 'utf8') !== singleAgentSettings) {
+      throw new Error('执行期间单 Agent 策略发生变化。');
+    }
+    const currentStatus = () => runGit(worktree, ['status', '--porcelain', '--untracked-files=all', '--', '.',
+      ':(exclude)' + inputName, ':(exclude)' + outputName,
+      ...(node?.t3.singleAgentPolicy ? [':(exclude)' + policyFile] : [])], { signal });
+    const head = await runGit(worktree, ['rev-parse', 'HEAD'], { signal });
+    if (await currentStatus() || (stage !== 'develop' && stage !== 'quick' && head !== base)) throw new Error('阶段结束时隔离工作树含非预期改动。');
+    const output: JsonObject = { receipt: receipt as unknown as JsonObject,
+      threadId: attempt.threadId!, projectId: attempt.projectId!,
+      ...(snapshot ? { stageHistory: upstreams as unknown as JsonObject } : {}) };
+    if (receipt.verdict === 'needs_user_input') {
+      return { ...output, deliveryAttempt: { ...attempt, status: 'waiting_for_user' } };
+    }
+    if (receipt.verdict === 'failed') return output;
+    if (receipt.verdict === 'needs_rework') return output;
+    if (stage === 'develop' || stage === 'quick') {
+      if (head !== receipt.candidateSha || head === base) throw new Error('开发回执必须指向本阶段实际产生的候选提交。');
+      const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, true);
+      const checks = node?.provider.verifyChecks ?? [];
+      const checksPassed = checks.length ? await runCodeVerificationChecks({ repoRoot, worktreePath: worktree,
+        baseSha: base, checks, signal, ...(options.checkRunner ? { checkRunner: options.checkRunner } : {}) }) : [];
+      if (checks.length && (await currentStatus() || await runGit(worktree, ['rev-parse', 'HEAD'], { signal }) !== head)) {
+        throw new Error('宿主检查改变了候选提交或工作树，拒绝交付。');
+      }
+      output.codeVerification = { commitSha: head, changedFiles, checksPassed };
+    }
+    if (snapshot ? claim.key !== snapshot.deliveryStep : stage !== 'accept') return output;
+    const commitSha = stage === 'quick' ? receipt.candidateSha! : candidateSha!;
+    const reviewOutcomes = snapshot?.nodes.filter(node => node.provider.protocol === 2)
+      .map(node => upstreams[node.key]?.reviewOutcome).filter(outcome => outcome?.targetCommitSha === commitSha) ?? [];
+    const codeArtifacts: JsonObject = { commitSha };
+    if (reviewOutcomes.length) {
+      codeArtifacts.reviewReadyToMerge = reviewOutcomes.every(outcome => outcome?.readyToMerge === true);
+      codeArtifacts.p0Count = reviewOutcomes.reduce((count, outcome) => count + (outcome?.p0Findings.length ?? 0), 0);
+    }
+    const artifactId = randomUUID();
+    const content = JSON.stringify({ taskId: claim.taskId, version: claim.version, workflow: snapshot?.key ?? CODE_DELIVERY,
+      ...(snapshot ? { snapshotId: snapshot.id } : {}), candidateSha: commitSha,
+      stages: { ...upstreams, [claim.key]: receipt } }, null, 2);
+    await writeFile(join(options.artifactDir, artifactId + '.json'), content, { flag: 'wx' });
+    return { ...output, ...(snapshot ? { codeArtifacts } : {}), artifactId, sha256: createHash('sha256').update(content).digest('hex'),
+      bytes: Buffer.byteLength(content) };
+  }]));
+}

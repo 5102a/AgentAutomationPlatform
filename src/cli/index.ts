@@ -114,6 +114,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
                   [--wait] [--timeout-ms <ms>]
   aap task preview <taskId> [--version <N>] [--out <filePath>]
   aap task decide <taskId> --decision accept|reject [--version <N>] [--sha256 <hex>]
+  aap task respond <taskId> --input <json>
   aap task watch <taskId> [--after <seq>] [--no-reconnect] [--until-terminal]
   aap task replan <taskId> [--version <N>] [--input <json> | --input-file <path|->]
                   [--goal <json> | --goal-file <path|->]

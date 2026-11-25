@@ -8,7 +8,7 @@ import type {
   ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot,
   RoutingDecisionView,
   SharedContextView,
-  TaskContextQuery, TaskDecision, TaskDetail, TaskEvent, TaskPreviewPayload, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
+  TaskContextQuery, TaskDecision, TaskDetail, TaskEscalationAnswer, TaskEvent, TaskPreviewPayload, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
   TraceTreeSnapshotView, WatchTaskEventsOptions, Workbench,
   WorkerHeartbeatView, WorkerListView,
   WorkflowInfo, WriteSharedContextRequest,
@@ -132,6 +132,8 @@ export function createClient(options: CreateClientOptions = {}) {
     getRelease: (signal?: AbortSignal) => request<ReleaseInfo>('/version', { signal }),
     createTask: (input: CreateTask, idempotencyKey: string) => post<{ id: string }>('/tasks', input, idempotencyKey),
     getTask: (id: string, signal?: AbortSignal) => request<TaskDetail>(taskPath(id), { signal }),
+    answerTaskEscalation: (id: string, answer: TaskEscalationAnswer) =>
+      post<TaskDetail>(taskPath(id) + '/respond', answer),
     getTaskTree: (id: string, signal?: AbortSignal) => request<TaskTreeView>(taskPath(id) + '/tree', { signal }),
     /**
      * 读取任务有权限访问的共享上下文列表。
@@ -446,4 +448,30 @@ export function createClient(options: CreateClientOptions = {}) {
     // -----------------------------------------------------------------------
 
   };
+}
+
+/** Wait until delivery, rejection, failure, or a state requiring caller attention. */
+export async function waitForTaskOutcome(
+  client: Pick<ReturnType<typeof createClient>, 'getTask' | 'watchTaskEvents'>,
+  taskId: string,
+  signal?: AbortSignal,
+): Promise<TaskDetail> {
+  const settled = (detail: TaskDetail) => ['review', 'delivered', 'failed', 'rejected'].includes(detail.task.status)
+    || detail.deliveryProgress?.state === 'waiting_for_user' || detail.deliveryProgress?.state === 'reconciling';
+  try {
+    const initial = await client.getTask(taskId, signal);
+    if (settled(initial)) return initial;
+    for await (const event of client.watchTaskEvents(taskId, {
+      after: initial.cursor, reconnect: true, ...(signal ? { signal } : {}),
+    })) {
+      if (['task.review', 'task.decided', 'task.delivered', 'step.failed', 'task.invalid_receipt',
+        'delivery.waiting_for_user', 'delivery.reconciling'].includes(event.kind)) {
+        const latest = await client.getTask(taskId);
+        if (settled(latest)) return latest;
+      }
+    }
+  } catch (error) {
+    if (!signal?.aborted) throw error;
+  }
+  return client.getTask(taskId);
 }

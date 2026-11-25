@@ -10,6 +10,9 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { localBackend, type Claim, type ExecutionBackend } from '@aap/core';
 import { herdrBackend } from '../execution/herdr.ts';
+import { assertSingleAgentProvider, codeDeliveryCapabilities, createT3DeliveryTransport } from '../execution/t3-delivery.ts';
+import { compileDeliveryCatalog, snapshotWorkflow, type T3Provider } from '../delivery/composition.ts';
+import { acceptsDeliveryInput, codeDeliveryInput, CODE_DELIVERY } from '../delivery/protocol.ts';
 import { readSource } from '../mv/source.ts';
 import { mvCapabilities } from '../mv/workflow.ts';
 import { jsonlCapabilities } from '../local/workflow.ts';
@@ -1544,6 +1547,27 @@ async function main(): Promise<void> {
       // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
       // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
       const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
+      const deliveryEnabled = process.env.AAP_CODE_DELIVERY_ENABLED === '1';
+      const deliveryRoot = process.env.AAP_CODE_DELIVERY_REPO ?? '';
+      if (deliveryEnabled && (!isAbsolute(deliveryRoot) || (process.env.AAP_EXECUTION_BACKEND ?? 'local') !== 'local')) {
+        throw new Error('代码交付需要绝对 AAP_CODE_DELIVERY_REPO 和本机 Worker。');
+      }
+      const catalogPath = process.env.AAP_CODE_DELIVERY_CATALOG;
+      if (catalogPath && (!deliveryEnabled || !isAbsolute(catalogPath))) {
+        throw new Error('工作流目录需要启用代码交付并指定绝对路径。');
+      }
+      const endpoint = { home: process.env.AAP_RSI_T3_HOME ?? '',
+        executable: process.env.AAP_RSI_T3_EXE ?? '', cli: process.env.AAP_RSI_T3_CLI ?? '' };
+      const snapshots = catalogPath ? compileDeliveryCatalog(JSON.parse(await readFile(catalogPath, 'utf8')), endpoint) : [];
+      for (const snapshot of snapshots) for (const node of snapshot.nodes) {
+        createT3DeliveryTransport(process.env, node.t3);
+        if (node.t3.singleAgentPolicy) await assertSingleAgentProvider(node.t3.endpoint!.home, node.t3.instance);
+      }
+      const legacyDelivery = deliveryEnabled && !snapshots.some(snapshot => snapshot.key === CODE_DELIVERY);
+      // Keep legacy in-flight steps executable even when the catalogue publishes a replacement.
+      const legacyConfigured = deliveryEnabled && !!process.env.AAP_CODE_DELIVERY_MODEL && !!process.env.AAP_RSI_T3_PROVIDER;
+      const deliveryTransport = legacyDelivery || legacyConfigured ? createT3DeliveryTransport(process.env) : undefined;
+      const composedTransport = catalogPath ? (provider: T3Provider) => createT3DeliveryTransport(process.env, provider) : undefined;
       // LLM 摘要同理：API 与 Worker 必须看同一个开关，否则派单成功却永远无人领取。
       const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
       if (mode === 'api') {
@@ -1552,6 +1576,9 @@ async function main(): Promise<void> {
         const app = await createApi(tasks, source, {
           port, artifactDir,
           contexts, approvals, rerun, traceTree, enableCodeWorkflows: codeWorkflowEnabled,
+          enableCodeDelivery: legacyDelivery,
+          workflows: snapshots.map(snapshot => ({ title: snapshot.title, inputSchema: codeDeliveryInput,
+            flow: snapshotWorkflow(snapshot), accepts: acceptsDeliveryInput })),
           enableLlmBrief: llmBriefEnabled,
           workers,
           // 只读投影需要独立连接池：它要在自己的连接上开 REPEATABLE READ READ ONLY
@@ -1589,6 +1616,8 @@ async function main(): Promise<void> {
         const capabilities = new Map([
           ...(source ? mvCapabilities(source, artifactDir, options) : []),
           ...jsonlCapabilities(artifactDir),
+          ...(deliveryEnabled ? codeDeliveryCapabilities({ tasks, repoRoot: deliveryRoot, artifactDir,
+            ...(deliveryTransport ? { transport: deliveryTransport } : {}), ...(composedTransport ? { composedTransport } : {}) }) : []),
           ...leadOrchestrateCapabilities({ tasks, contexts, approvals, rerun, artifactDir }),
           ...(llmBriefEnabled ? llmBriefCapabilities({
             artifactDir,

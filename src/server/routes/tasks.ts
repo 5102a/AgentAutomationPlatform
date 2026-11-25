@@ -1,9 +1,10 @@
+import { CODE_DELIVERY } from '../../delivery/protocol.ts';
 import type { FastifyInstance } from 'fastify';
 import type { JsonObject } from '@aap/core';
 import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import {
-  decisionBody, replanBody, submitBody, uuid, workflowInput, type Replan, type Submit,
+  decisionBody, goalBody, replanBody, submitBody, uuid, workflowInput, type Replan, type Submit,
 } from '../../contracts.ts';
 import type {
   ApprovalDecisionRequest, ApprovalView, DecisionInboxView, RerunOutcomeView, RerunPlanView,
@@ -33,6 +34,10 @@ import {
 
 const idParams = Type.Object({ id: uuid });
 const idPrefixParams = Type.Object({ idPrefix: Type.String({ pattern: TASK_ID_PREFIX_PATTERN }) });
+const escalationBody = Type.Object({
+  questionId: uuid, version: Type.Integer({ minimum: 1 }),
+  answer: Type.String({ minLength: 1, maxLength: 8000, pattern: '\\S' }), goal: Type.Optional(goalBody),
+}, { additionalProperties: false });
 const approvalIdParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }) });
 const taskContextItemParams = Type.Object({
   id: uuid,
@@ -316,12 +321,23 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
     }
     const key = request.headers['idempotency-key'];
     if (!Check(uuid, key)) return reply.code(400).send({ message: '派单缺少有效的 Idempotency-Key。' });
+    if ((selected.key === CODE_DELIVERY || selected.flow.snapshot) && !request.body.goal) {
+      return reply.code(400).send({ message: '代码交付需要任务目标和验收标准。' });
+    }
     const input = selected.prepare?.(request.body.input) ?? request.body.input;
     const task = await tasks.submit(key, { title: request.body.title, input, goal: request.body.goal }, selected.flow);
     return reply.code(task.created ? 201 : 200).send({ id: task.id });
   });
   app.get<{ Params: { id: string } }>(`${prefix}/tasks/:id`, { schema: { params: idParams } },
     async (request, reply) => noStore(reply).send(await tasks.snapshot(request.params.id)));
+
+  app.post<{ Params: { id: string }; Body: Static<typeof escalationBody> }>(`${prefix}/tasks/:id/respond`, {
+    schema: { params: idParams, body: escalationBody },
+  }, async (request, reply) => {
+    const { questionId, version, answer, goal } = request.body;
+    await tasks.answerDelivery(request.params.id, questionId, version, answer, goal);
+    return noStore(reply).send(await tasks.snapshot(request.params.id));
+  });
 
   app.get<{ Params: { id: string } }>(`${prefix}/tasks/:id/tree`, { schema: { params: idParams } },
     async (request, reply) => {
@@ -474,7 +490,9 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
   app.post<{ Params: { id: string }; Body: Replan }>(`${prefix}/tasks/:id/replan`, {
     schema: { params: idParams, body: replanBody },
   }, async request => {
-    const current = (await tasks.snapshot(request.params.id)).task.workflow;
+    const detail = await tasks.snapshot(request.params.id);
+    const current = detail.task.workflow;
+    if (current === CODE_DELIVERY || detail.workflowSnapshotId) throw new TaskConflict('代码交付任务通过上升答复修改目标版本。');
     const selected = registry.get(current);
     if (!selected) throw new TaskConflict('当前服务未注册该工作流。');
     if (!selected.accepts(request.body.input)) throw new TaskConflict('请求参数或内容格式无效。');

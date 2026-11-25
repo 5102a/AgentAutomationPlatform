@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
-import type { GoalSpec, JsonObject, TaskDetail, TraceTreeSnapshotView } from '@aap/sdk';
+import { waitForTaskOutcome, type GoalSpec, type JsonObject, type TaskDetail, type TaskEscalationAnswer, type TraceTreeSnapshotView } from '@aap/sdk';
 import {
   CliUsageError,
   flagBool,
@@ -32,17 +32,20 @@ import { taskIdFromArgs } from '../task-id.ts';
  * - `aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal]`
  */
 
-const TERMINAL_EVENT_KINDS = new Set(['task.review', 'task.decided', 'step.failed', 'task.invalid_receipt']);
+const TERMINAL_EVENT_KINDS = new Set(['task.review', 'task.decided', 'task.delivered', 'step.failed', 'task.invalid_receipt']);
 const VALID_TASK_STATUSES = new Set(['queued', 'running', 'review', 'delivered', 'rejected', 'failed']);
 
 function formatTaskDetail(detail: TaskDetail): string {
-  const { task, steps, delivery } = detail;
+  const { task, steps, delivery, deliveryProgress } = detail;
   const currentSteps = steps.filter(s => s.version === task.version);
   const lines = [
     `任务：${task.id}`,
     `标题：${task.title}`,
     `工作流：${task.workflow} · 状态：${task.status} · 版本：v${task.version} · 游标：${detail.cursor}`,
     `更新时间：${task.updatedAt}`,
+    ...(deliveryProgress ? [`交付流程：${deliveryProgress.stage ?? '-'} / ${deliveryProgress.state}`,
+      ...(deliveryProgress.reason ? [deliveryProgress.reason] : []),
+      ...(deliveryProgress.request ? [`待答复 ${deliveryProgress.attemptId}: ${JSON.stringify(deliveryProgress.request)}`] : [])] : []),
     delivery ? `交付物：SHA-256 ${delivery.sha256}（${delivery.previewUrl}）` : '交付物：无',
     '',
     '当前版本步骤：',
@@ -84,6 +87,14 @@ export async function runTaskCommand(
   if (sub === 'get' || sub === 'show') {
     const id = await taskIdFromArgs(ctx, rest, requireArg);
     const detail = await ctx.client.getTask(id);
+    emitResult(ctx, detail, formatTaskDetail(detail));
+    return;
+  }
+
+  if (sub === 'respond') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const answer = await readJsonObjectFlag(args, 'input', { required: true, stdin: ctx.stdin });
+    const detail = await ctx.client.answerTaskEscalation(id, answer as unknown as TaskEscalationAnswer);
     emitResult(ctx, detail, formatTaskDetail(detail));
     return;
   }
@@ -196,7 +207,7 @@ export async function runTaskCommand(
           shortId(n.taskId, 10),
           String(n.depth),
           n.status,
-          n.workflow,
+          n.workflowSnapshot ? `${n.workflow}@${n.workflowSnapshot.revision}` : n.workflow,
           String(n.execution.totalDurationMs),
           `${n.execution.retryCount}/${n.execution.deferCount}`,
           n.routing?.profile ?? '-',
@@ -481,7 +492,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
   );
 }
 
@@ -495,30 +506,9 @@ async function waitForTaskTerminal(
   const timer = timeoutMs !== undefined ? setTimeout(() => controller.abort(), timeoutMs) : undefined;
   process.once('SIGINT', onSig);
   try {
-    const detail = await ctx.client.getTask(taskId, controller.signal);
-    if (isTerminalStatus(detail.task.status)) return detail;
-    for await (const event of ctx.client.watchTaskEvents(taskId, {
-      after: detail.cursor,
-      reconnect: true,
-      signal: controller.signal,
-    })) {
-      if (TERMINAL_EVENT_KINDS.has(event.kind)) {
-        const latest = await ctx.client.getTask(taskId);
-        if (isTerminalStatus(latest.task.status)) {
-          controller.abort();
-          return latest;
-        }
-      }
-    }
-  } catch (error) {
-    if (!controller.signal.aborted) throw error;
+    return await waitForTaskOutcome(ctx.client, taskId, controller.signal);
   } finally {
     if (timer !== undefined) clearTimeout(timer);
     process.off('SIGINT', onSig);
   }
-  return ctx.client.getTask(taskId);
-}
-
-function isTerminalStatus(status: string): boolean {
-  return status === 'review' || status === 'delivered' || status === 'failed' || status === 'rejected';
 }

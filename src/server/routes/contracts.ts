@@ -62,6 +62,7 @@ export interface CreateApiOptions {
    * 隔离环境不应接单，因此派单入口与发现列表都不出现这两条工作流。
    */
   enableCodeWorkflows?: boolean;
+  enableCodeDelivery?: boolean;
   /**
    * 是否对外暴露 `local.llm-brief.v1`。默认关闭：Worker 只有
    * `AAP_LLM_BRIEF_ENABLED=1` 时才挂载 `local.llm-brief.*` 能力，未挂载就注册

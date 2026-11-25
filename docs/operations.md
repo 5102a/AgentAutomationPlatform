@@ -340,3 +340,20 @@ pythonw.exe scripts/windows.pyw restore --from <备份目录> --artifacts <隔�
 ```
 
 迁移到新主机时携带仓库、经授权的备份和所需本机配置。库内的设计、命令和回执可独立阅读。实时数据库、原始媒体、凭据以及 T3 会话目录继续由各自系统维护。
+
+
+### 首版代码交付工作流试跑
+
+用独立候选工作区、`AAP_DATABASE_URL`、`AAP_PORT` 和 `AAP_DATA_DIR` 启动 API 与本机 Worker。为两者设置
+`AAP_CODE_DELIVERY_ENABLED=1`、`AAP_CODE_DELIVERY_REPO`（候选仓库的绝对路径）及现有的 `AAP_RSI_T3_*` T3 连接配置。
+通过 `aap workflow show agent.code-delivery.v1 --json` 检查输入 Schema，提交时记录任务 ID 和幂等键。
+所有阶段都能通过 `delivery.waiting_for_user` 请求补充信息，用 `aap task respond` 回复对应事项和任务版本。
+`delivery.reconciling` 表示 Worker 正在核对 T3 线程，检查任务状态即可。交付后用 `aap task preview` 取候选 SHA 和验收证据。
+
+运行中的 API/Worker 固定在已构建的提交。阶段使用独立 Git 工作区，验收通过的候选 SHA 由调用方另行选用。
+
+### 工作流组合试跑
+
+复制[目录示例](examples/code-delivery-catalog.json)，填写已启用的 T3 实例标识，并在隔离 API 与 Worker 上设置相同的绝对 `AAP_CODE_DELIVERY_CATALOG` 路径。入口发现返回快照 ID、版本和路由说明。派单后 `aap task get --json` 返回本次运行的 `workflowSnapshotId` 及跳过节点，`aap task preview` 返回快照 ID 和已采纳的阶段回执。更改目录后重启候选服务只发布新的派单组合，存量计划从原快照恢复。
+
+这版候选的组合流程每个任务一次执行一个节点。快速修复目前使用 Claude Code T3 实例的工作区权限限制。API 与 Worker 需要各自相同的 T3 配置入口，密钥由运行环境提供。

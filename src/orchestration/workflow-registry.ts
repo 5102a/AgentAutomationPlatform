@@ -73,6 +73,8 @@ export const BUILTIN_WORKFLOW_CAPABILITIES = {
   'local.jsonl-summary.v1': { supportsRerun: true, subtaskEligible: true },
   'local.llm-brief.v1': { supportsRerun: true, subtaskEligible: true },
   'agent.lead-orchestrate.v1': { supportsRerun: true, subtaskEligible: false },
+  'agent.code-delivery.v1': { supportsRerun: false, subtaskEligible: false },
+  'agent.code-quick-fix.v1': { supportsRerun: false, subtaskEligible: false },
   'agent.code-worktree.v1': { supportsRerun: false, subtaskEligible: true },
   'agent.code-review.v1': { supportsRerun: false, subtaskEligible: true },
 } as const satisfies Record<string, { supportsRerun: boolean; subtaskEligible: boolean }>;

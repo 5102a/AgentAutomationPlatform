@@ -10,6 +10,11 @@ import { Type, type Static } from 'typebox';
 import { Check } from 'typebox/value';
 import { canonicalJson, stripSensitiveEnv, type Capability, type Claim, type JsonObject } from '@aap/core';
 import { artifactName, fileSha256 } from '../artifacts.ts';
+import { assertCodeReviewOutcome, CODE_REVIEW_RESULT_SCHEMA, codeReviewOutcomeSchema, type CodeReviewOutcome, type CodeReviewScope } from '../delivery/code-review.ts';
+import { VERIFY_CHECKS, verifyCheck, type VerifyCheck } from '../delivery/code-checks.ts';
+
+export { assertCodeReviewOutcome, CODE_REVIEW_RESULT_SCHEMA, codeReviewOutcomeSchema, MAX_REVIEW_FINDINGS, type CodeReviewFinding, type CodeReviewOutcome } from '../delivery/code-review.ts';
+export { VERIFY_CHECKS, type VerifyCheck } from '../delivery/code-checks.ts';
 import type { PgSharedContext } from '../postgres/context.ts';
 import type { Workflow } from '../postgres/tasks.ts';
 import { safeSystemEnv } from '../rsi/bench-sandbox.ts';
@@ -27,7 +32,6 @@ export const CODE_WORKTREE_WORKFLOW_ID = 'agent.code-worktree.v1';
 export const CODE_REVIEW_WORKFLOW_ID = 'agent.code-review.v1';
 export const CODE_WORKTREE_DELIVERY_SCHEMA = 'code-worktree-delivery-v1';
 export const CODE_REVIEW_DELIVERY_SCHEMA = 'code-review-delivery-v1';
-export const CODE_REVIEW_RESULT_SCHEMA = 'code-review-v1';
 export const DEFAULT_CODE_BASE_REF = 'HEAD';
 export const DEFAULT_CODE_HARNESS: HarnessId = 'claude-code';
 export const DEFAULT_CODE_EFFORT = 'medium';
@@ -38,7 +42,6 @@ export const MAX_REVIEW_DIFF_CHARS = 400_000;
 // 评审任务整份经临时文件交付，篇幅上限只受内存与模型上下文约束，不再受 Windows
 // argv 32KB 限制。
 export const MAX_REVIEW_PROMPT_CHARS = 1_500_000;
-export const MAX_REVIEW_FINDINGS = 200;
 export const MAX_CHECKLIST_ITEMS = 20;
 
 const DEFAULT_GIT_TIMEOUT_MS = 120_000;
@@ -54,16 +57,6 @@ const LABEL_PATTERN = '^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$';
 const sha40 = Type.String({ pattern: SHA40_PATTERN });
 const label = Type.String({ minLength: 1, maxLength: 64, pattern: LABEL_PATTERN });
 const relativePath = Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' });
-
-export const VERIFY_CHECKS = ['check', 'docs-check', 'harness-check', 'build'] as const;
-export type VerifyCheck = typeof VERIFY_CHECKS[number];
-
-const verifyCheck = Type.Union([
-  Type.Literal('check'),
-  Type.Literal('docs-check'),
-  Type.Literal('harness-check'),
-  Type.Literal('build'),
-]);
 
 export const codeWorktreeInput = Type.Object({
   projectId: Type.String({
@@ -174,36 +167,6 @@ export interface ParsedCodeReviewInput {
   readonly checklist: readonly string[];
   readonly harness?: HarnessId;
   readonly inputSha256: string;
-}
-
-const findingSchema = Type.Object({
-  file: Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' }),
-  reason: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
-}, { additionalProperties: false });
-
-export const codeReviewOutcomeSchema = Type.Object({
-  schema: Type.Literal(CODE_REVIEW_RESULT_SCHEMA),
-  targetCommitSha: sha40,
-  baseSha: sha40,
-  readyToMerge: Type.Boolean(),
-  p0Findings: Type.Array(findingSchema, { minItems: 0, maxItems: MAX_REVIEW_FINDINGS }),
-  p1Findings: Type.Array(findingSchema, { minItems: 0, maxItems: MAX_REVIEW_FINDINGS }),
-  summary: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
-}, { additionalProperties: false });
-
-export interface CodeReviewFinding {
-  readonly file: string;
-  readonly reason: string;
-}
-
-export interface CodeReviewOutcome {
-  readonly schema: typeof CODE_REVIEW_RESULT_SCHEMA;
-  readonly targetCommitSha: string;
-  readonly baseSha: string;
-  readonly readyToMerge: boolean;
-  readonly p0Findings: readonly CodeReviewFinding[];
-  readonly p1Findings: readonly CodeReviewFinding[];
-  readonly summary: string;
 }
 
 export interface AgentExecutionProgress {
@@ -374,8 +337,7 @@ function normalizeAllowedPath(raw: unknown, index: number): string {
   return directory ? `${normalized}/` : normalized;
 }
 
-function normalizeGitPath(path: string): string {
-  const text = path.trim();
+function normalizeGitPath(text: string): string {
   if (text === '' || text.includes('\\') || text.includes('\0') ||
       text.startsWith('/') || /^[A-Za-z]:/.test(text)) {
     throw new Error(`Git 返回的改动路径非法（${truncate(text, 200)}），拒绝继续。`);
@@ -397,12 +359,15 @@ function matchesAllowedPaths(file: string, allowedPaths: readonly string[]): boo
 
 // 每个改动文件都必须同时满足：落在白名单内，且不在 TCB 红线之内。越界与
 // TCB 各自报错，便于调用方与测试稳定区分两类 fail-closed 原因。
-function assertAllowedChangeSet(changedFiles: readonly string[], allowedPaths: readonly string[]): void {
+function assertAllowedChangeSet(changedFiles: readonly string[], allowedPaths: readonly string[], includeNestedPaths = false): void {
   for (const file of changedFiles) {
     if (isTcbProtected(file)) {
       throw new Error(`改动触碰不可自改的 TCB 红线（${file}），拒绝交付。`);
     }
-    if (!matchesAllowedPaths(file, allowedPaths)) {
+    const allowed = includeNestedPaths
+      ? allowedPaths.some(path => file === path || file.startsWith(path + '/'))
+      : matchesAllowedPaths(file, allowedPaths);
+    if (!allowed) {
       throw new Error(`改动越出 allowedPaths 白名单（${file}），拒绝交付。`);
     }
   }
@@ -694,7 +659,7 @@ export async function runGit(
     label: `Git 命令 ${args[0] ?? ''}`,
     ...(options.signal ? { signal: options.signal } : {}),
   });
-  return output.trim();
+  return args.includes('-z') ? output : output.trim();
 }
 
 // 仓库根必须是同一条真实路径，绝不接受符号链接或工作树指向别处。
@@ -753,7 +718,6 @@ export async function changedFilesBetween(
     options,
   );
   return output.split('\0')
-    .map(entry => entry.trim())
     .filter(entry => entry !== '')
     .map(normalizeGitPath);
 }
@@ -761,6 +725,21 @@ export async function changedFilesBetween(
 // ---------------------------------------------------------------------------
 // 输入解析：HTTP 边界与 Worker 共用同一套严格解析。
 // ---------------------------------------------------------------------------
+
+export async function assertCommittedCodeChanges(
+  repoRoot: string, baseSha: string, headSha: string, allowedPaths: readonly string[],
+  git: GitRunOptions = {}, includeNestedPaths = false,
+): Promise<string[]> {
+  if (headSha === baseSha) throw new Error('隔离执行没有产生有效的新提交，拒绝交付。');
+  const ancestor = await runGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, headSha], git).then(() => true, () => false);
+  git.signal?.throwIfAborted();
+  if (!ancestor) throw new Error('新提交不是冻结基线的后继，拒绝交付。');
+  const changedFiles = await changedFilesBetween(repoRoot, baseSha, headSha, git);
+  if (!changedFiles.length) throw new Error('隔离执行没有产生任何文件改动，拒绝交付。');
+  if (changedFiles.length > MAX_CHANGED_FILES) throw new Error('改动文件数超过上限 ' + MAX_CHANGED_FILES + '，拒绝交付。');
+  assertAllowedChangeSet(changedFiles, allowedPaths, includeNestedPaths);
+  return changedFiles;
+}
 
 function normalizePrompt(raw: string): string {
   if (raw.includes('\0')) throw new Error('prompt 不允许包含空字节。');
@@ -1126,31 +1105,6 @@ function extractJsonObject(text: string): unknown {
 }
 
 // 严格校验评审结论：Schema 之外还要把区间绑定、P0 强制阻断与空字段一并查死。
-export function assertCodeReviewOutcome(
-  value: unknown,
-  expected: { readonly baseSha: string; readonly targetCommitSha: string },
-): CodeReviewOutcome {
-  if (!Check(codeReviewOutcomeSchema, value)) {
-    throw new Error('评审结论不符合 code-review-v1 结构约束。');
-  }
-  const outcome = value as CodeReviewOutcome;
-  if (outcome.targetCommitSha !== expected.targetCommitSha) {
-    throw new Error('评审结论的 targetCommitSha 与冻结区间不一致。');
-  }
-  if (outcome.baseSha !== expected.baseSha) {
-    throw new Error('评审结论的 baseSha 与冻结区间不一致。');
-  }
-  for (const finding of [...outcome.p0Findings, ...outcome.p1Findings]) {
-    if (finding.file.trim() === '' || finding.reason.trim() === '') {
-      throw new Error('评审结论包含空的 file 或 reason。');
-    }
-  }
-  if (outcome.p0Findings.length > 0 && outcome.readyToMerge) {
-    throw new Error('评审结论含 P0 却声明可合流，拒绝放行。');
-  }
-  return outcome;
-}
-
 const REVIEW_SYSTEM_INSTRUCTION = [
   '你是只读交叉代码评审器。你只能阅读给定的 git diff 与改动文件列表，不得修改任何文件。',
   '只输出一个 JSON 对象，不要输出任何额外文字或代码围栏，结构必须严格为：',
@@ -1352,6 +1306,27 @@ function defaultCheckRunner(repoRoot: string, timeoutMs: number): CodeCheckRunne
       await runCommand(program, args, worktreePath, { timeoutMs, signal });
     }
   };
+}
+
+export async function runCodeVerificationChecks(options: {
+  repoRoot: string; worktreePath: string; baseSha: string; checks: readonly VerifyCheck[];
+  gitBinary?: string; timeoutMs?: number; checkRunner?: CodeCheckRunner; signal: AbortSignal;
+}): Promise<VerifyCheck[]> {
+  const { repoRoot, worktreePath, baseSha, checks, signal } = options;
+  if (checks.includes('docs-check') || checks.includes('harness-check')) {
+    await assertVerifierScriptsTrusted({
+      baseSha, repoRoot, worktreePath, signal,
+      ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
+    });
+  }
+  await mountWorkspaceNodeModules(repoRoot, worktreePath);
+  const runCheck = options.checkRunner ?? defaultCheckRunner(repoRoot, options.timeoutMs ?? DEFAULT_CHECK_TIMEOUT_MS);
+  const checksPassed: VerifyCheck[] = [];
+  for (const check of orderVerifyChecks(checks)) {
+    await runCheck(check, worktreePath, signal);
+    checksPassed.push(check);
+  }
+  return checksPassed;
 }
 
 function requireUpstream<T>(schema: unknown, output: JsonObject | undefined, message: string): T {
@@ -1941,25 +1916,7 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
         throw new Error('隔离执行结束后工作区不干净（存在未提交改动），拒绝交付。');
       }
       const headSha = await resolveCommit(worktreePath, 'HEAD', git);
-      if (headSha === prepared.baseSha) {
-        throw new Error('隔离执行没有产生有效的新提交，拒绝交付。');
-      }
-      const ancestor = await runGit(
-        worktreePath,
-        ['merge-base', '--is-ancestor', prepared.baseSha, headSha],
-        git,
-      ).then(() => true, () => false);
-      if (!ancestor) {
-        throw new Error('新提交不是冻结基线的后继，拒绝交付。');
-      }
-      const changedFiles = await changedFilesBetween(worktreePath, prepared.baseSha, headSha, git);
-      if (changedFiles.length === 0) {
-        throw new Error('隔离执行没有产生任何文件改动，拒绝交付。');
-      }
-      if (changedFiles.length > MAX_CHANGED_FILES) {
-        throw new Error(`改动文件数超过上限 ${MAX_CHANGED_FILES}，拒绝交付。`);
-      }
-      assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
+      const changedFiles = await assertCommittedCodeChanges(worktreePath, prepared.baseSha, headSha, prepared.allowedPaths, git);
 
       const executed: ExecuteOutput = {
         baseSha: prepared.baseSha,
@@ -2022,27 +1979,9 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
       }
       assertAllowedChangeSet(changedFiles, prepared.allowedPaths);
 
-      // 验收判据的完整性先于一切检查：只有候选里两份工程检查器与冻结基线 blob
-      // 完全一致，才允许执行验收脚本。默认检查执行器会用到它们（harness-check
-      // 直接跑主仓受控副本，docs-check 跑工作树副本），自定义 checkRunner 也一并
-      // 受这条前置条件约束——判据不可信时整轮验收直接 fail-closed。
-      if (prepared.verifyChecks.includes('docs-check') || prepared.verifyChecks.includes('harness-check')) {
-        await assertVerifierScriptsTrusted({
-          baseSha: prepared.baseSha,
-          repoRoot: prepared.repoRoot,
-          worktreePath: executed.worktreePath,
-          ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}),
-          signal,
-        });
-      }
-
-      await mountWorkspaceNodeModules(prepared.repoRoot, executed.worktreePath);
-      const runCheck = options.checkRunner ?? defaultCheckRunner(prepared.repoRoot, checkTimeoutMs);
-      const checksPassed: VerifyCheck[] = [];
-      for (const check of orderVerifyChecks(prepared.verifyChecks)) {
-        await runCheck(check, executed.worktreePath, signal);
-        checksPassed.push(check);
-      }
+      const checksPassed = await runCodeVerificationChecks({ repoRoot: prepared.repoRoot, worktreePath: executed.worktreePath,
+        baseSha: prepared.baseSha, checks: prepared.verifyChecks, signal, timeoutMs: checkTimeoutMs,
+        ...(options.gitBinary ? { gitBinary: options.gitBinary } : {}), ...(options.checkRunner ? { checkRunner: options.checkRunner } : {}) });
 
       const receipt: JsonObject = {
         schema: CODE_WORKTREE_DELIVERY_SCHEMA,
@@ -2121,6 +2060,20 @@ async function readDiff(repoRoot: string, baseSha: string, targetSha: string, gi
   return diff;
 }
 
+export async function readFrozenReview(
+  repoRoot: string, scope: CodeReviewScope, git: GitRunOptions = {}, maxChars = MAX_REVIEW_DIFF_CHARS,
+) {
+  const { baseSha, targetCommitSha } = scope;
+  const ancestor = await runGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, targetCommitSha], git).then(() => true, () => false);
+  git.signal?.throwIfAborted();
+  if (!ancestor) throw new Error('baseSha 不是 targetCommitSha 的祖先，评审区间无效。');
+  const changedFiles = await changedFilesBetween(repoRoot, baseSha, targetCommitSha, git);
+  if (!changedFiles.length) throw new Error('评审区间没有任何改动。');
+  if (changedFiles.length > MAX_CHANGED_FILES) throw new Error('评审区间改动文件数超过上限 ' + MAX_CHANGED_FILES + '。');
+  const diff = await readDiff(repoRoot, baseSha, targetCommitSha, git, maxChars);
+  return { changedFiles, diff, diffSha256: sha256Text(diff) };
+}
+
 export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Map<string, Capability> {
   const dir = requireDirectory(options.artifactDir, 'artifactDir');
   const declaredRoot = requireDirectory(options.repoRoot, 'repoRoot');
@@ -2146,20 +2099,10 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
         throw new Error(`提交 ${sha} 不在当前仓库中，拒绝评审。`);
       }
     }
-    const ancestor = await runGit(root, ['merge-base', '--is-ancestor', parsed.baseSha, parsed.targetCommitSha], git)
-      .then(() => true, () => false);
-    if (!ancestor) {
-      throw new Error('baseSha 不是 targetCommitSha 的祖先，评审区间无效。');
-    }
     if (!allowDirtyRepoRoot && !await isWorkTreeClean(root, git)) {
       throw new Error('主仓工作区不干净，拒绝在脏状态下进行只读评审。');
     }
-    const changedFiles = await changedFilesBetween(root, parsed.baseSha, parsed.targetCommitSha, git);
-    if (changedFiles.length === 0) throw new Error('评审区间没有任何改动。');
-    if (changedFiles.length > MAX_CHANGED_FILES) {
-      throw new Error(`评审区间改动文件数超过上限 ${MAX_CHANGED_FILES}。`);
-    }
-    const diff = await readDiff(root, parsed.baseSha, parsed.targetCommitSha, git, maxDiffChars);
+    const { changedFiles, diffSha256 } = await readFrozenReview(root, parsed, git, maxDiffChars);
 
     const prepared: ReviewPrepareOutput = {
       projectId: parsed.projectId,
@@ -2167,7 +2110,7 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
       targetCommitSha: parsed.targetCommitSha,
       repoRoot: root,
       changedFiles,
-      diffSha256: sha256Text(diff),
+      diffSha256,
       inputSha256: parsed.inputSha256,
       checklist: [...parsed.checklist],
     };
@@ -2192,11 +2135,10 @@ export function codeReviewCapabilities(options: CodeReviewCapabilityOptions): Ma
     if (!allowDirtyRepoRoot && statusBefore !== '') {
       throw new Error('主仓工作区在评审前变得不干净，拒绝只读评审。');
     }
-    const diff = await readDiff(prepared.repoRoot, prepared.baseSha, prepared.targetCommitSha, git, maxDiffChars);
-    if (sha256Text(diff) !== prepared.diffSha256) {
+    const { diff, changedFiles, diffSha256 } = await readFrozenReview(prepared.repoRoot, prepared, git, maxDiffChars);
+    if (diffSha256 !== prepared.diffSha256) {
       throw new Error('评审区间的 diff 已变化，与 prepare 冻结的摘要不一致。');
     }
-    const changedFiles = await changedFilesBetween(prepared.repoRoot, prepared.baseSha, prepared.targetCommitSha, git);
     if (canonicalJson(changedFiles) !== canonicalJson(prepared.changedFiles)) {
       throw new Error('评审区间的改动清单已变化，与 prepare 冻结版本不一致。');
     }
