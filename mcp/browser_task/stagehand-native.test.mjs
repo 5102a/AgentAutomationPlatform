@@ -162,7 +162,7 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
 
     hostA2.send({ type: 'switch', provider: 'p19', instance: instA, token: tokA2 });
     const switched = await hostA2.next();
-    assert.equal(switched.canUnpair, true);
+    assert.equal(switched.canUnpair, true, switched.message);
     assert.equal(switched.overview.find(item => item.name === 'p19').current, true);
     assert.equal(switched.overview.find(item => item.name === 'p18').paired, false);
     // Switch back to p18 and re-pair p19 so step 5 still tests all-paired rejection

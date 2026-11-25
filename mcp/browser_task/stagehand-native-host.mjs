@@ -63,13 +63,13 @@ async function sendUnpairedStatus() {
   const overview = await collectOverview();
   const unpaired = overview.filter(item => !item.paired);
   if (unpaired.length === 0) {
-    status('此扩展和已配对的 Chrome Profile 不匹配，且没有待配对的 Provider。', { overview });
+    status('当前扩展的凭据与已保存记录不匹配。请在正确的 Chrome Profile 选择对应项重新配对。', { overview });
     return;
   }
   const candidates = unpaired.map(({ name, profile, displayName }) => ({ name, profile, displayName }));
   if (unpaired.length === 1) {
     const only = candidates[0];
-    status('允许 AAP 通过当前 Chrome Profile（' + only.displayName + '）打开并操作任务标签页。以后启动 MCP 时自动连接。', {
+    status('请确认当前 Chrome Profile 是「' + only.displayName + '」，再点「允许」。如需恢复已有配对，请选择对应的 Profile。', {
       canApprove: true,
       candidates,
       overview,

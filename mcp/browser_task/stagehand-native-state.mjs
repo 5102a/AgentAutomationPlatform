@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { link, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
+import { setTimeout } from 'node:timers/promises';
 
 export const nativeHostName = 'com.aap.stagehand';
 export function nativeFiles(configFile, provider) {
@@ -83,7 +84,17 @@ export async function writeState(filename, data, exclusive = false) {
   try {
     await writeFile(temp, JSON.stringify(data) + '\n', { flag: 'wx', mode: 0o600 });
     if (exclusive) await link(temp, filename);
-    else await rename(temp, filename);
+    else {
+      for (let attempt = 0; ; attempt++) {
+        try {
+          await rename(temp, filename);
+          break;
+        } catch (error) {
+          if (process.platform !== 'win32' || attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error;
+          await setTimeout(25 * 2 ** attempt);
+        }
+      }
+    }
   } finally {
     await rm(temp, { force: true });
   }

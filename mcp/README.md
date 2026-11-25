@@ -1,14 +1,14 @@
 # AAP MCP 目录
 
-每个服务放在一个独立子目录。目录名为安装名称，`mcp.json` 登记说明、入口和可选的支持平台。当前入口为 Node.js stdio 服务。各 MCP 独立锁定依赖，安装时使用自己的 `package-lock.json`。
+每个服务放在一个独立子目录。`mcp.json` 登记名称、说明、入口和可选的支持平台。省略名称时使用目录名。当前入口为 Node.js stdio 服务。各 MCP 独立锁定依赖，安装时使用自己的 `package-lock.json`。
 
 ```text
 aap mcp list
-aap mcp install browser_task
-aap mcp install browser_task --client codex
-aap mcp install browser_task --client all
-aap mcp config browser_task
-aap mcp serve browser_task
+aap mcp install aap_browser_use
+aap mcp install aap_browser_use --client codex
+aap mcp install aap_browser_use --client all
+aap mcp config aap_browser_use
+aap mcp serve aap_browser_use
 ```
 
 - `list` 列出登记服务，可加 `--json`。
@@ -17,7 +17,9 @@ aap mcp serve browser_task
 - `serve` 让已准备好的服务使用当前进程的 stdin 和 stdout，供 Agent 作为 MCP 命令直接启动。
 - 从源码仓库可用 `pnpm aap ...`。不可变发行中的 CLI 从同一 AAP 宿主仓库读取此目录，也可通过绝对路径 `AAP_MCP_ROOT` 指定可信目录。
 
-## browser_task
+## AAP Browser Use
+
+MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mcp.json)。旧 CLI 名称 `browser_task` 可用作兼容别名。重新安装会迁移 AAP 管理的客户端注册。
 
 支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供 **4 个职责互斥的工具**（避免把简单读取或截图都塞进重型多步循环）：
 

@@ -7,6 +7,7 @@ import type { CliContext } from '../context.ts';
 
 interface McpRegistration {
   readonly name: string;
+  readonly legacyName?: string;
   readonly description: string;
   readonly supported: boolean;
 }
@@ -59,11 +60,11 @@ export async function runMcpCommand(
   if (command === 'install' ? all === (names.length > 0) : names.length !== 1) {
     throw new CliUsageError(command === 'install' ? '请指定要安装的 MCP 名称，或单独使用 --all。' : '请指定一个 MCP 名称。');
   }
-  const selected = all ? registry : [...new Set(names)].map(name => {
-    const server = registry.find(item => item.name === name);
+  const selected = all ? registry : [...new Set(names.map(name => {
+    const server = registry.find(item => item.name === name || item.legacyName === name);
     if (!server) throw new CliUsageError(`未登记的 MCP：${name}`);
     return server;
-  });
+  }))];
   if (command === 'config') {
     emitJson(ctx.stdout, await catalog.config(selected[0]!, ctx.env));
   } else if (command === 'serve') {

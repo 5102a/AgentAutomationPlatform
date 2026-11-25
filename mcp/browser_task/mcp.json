@@ -1,6 +1,7 @@
 {
-  "description": "通过 AsterGate 调用本机浏览器，支持复用登录态或独立验证",
-  "entry": "server.mjs",
+  "name": "aap_browser_use",
+  "description": "控制本机 Chrome，查询会话、提取内容、截图标注及执行多步任务",
+  "entry": "aap-browser.mjs",
   "platforms": [
     "win32",
     "darwin",

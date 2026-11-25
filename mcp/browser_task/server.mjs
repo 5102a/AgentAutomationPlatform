@@ -48,7 +48,11 @@ const claudeExecutable = config.claudeExecutable || resolveDefaultClaude();
 if (!chromeExecutable) throw new Error('Chrome executable not found. Configure chromeExecutable in local.json.');
 if (!claudeExecutable) throw new Error('Claude CLI executable not found. Configure claudeExecutable in local.json.');
 const tools = ['snapshot', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
-const server = new McpServer({ name: 'browser_task', version: '1.0.0' });
+const serverName = new URL(import.meta.url).searchParams.get('names') === 'canonical' ? 'aap_browser_use' : 'browser_task';
+const server = new McpServer({
+  name: serverName, version: '1.0.0',
+  ...(serverName === 'aap_browser_use' && { title: 'AAP Browser Use' }),
+});
 const transport = new StdioServerTransport();
 const tasks = new AbortController();
 
@@ -96,6 +100,7 @@ async function openGateway(signal) {
       const payload = JSON.parse(await new Response(incoming).text());
       payload.model = route;
       payload.thinking = { type: 'disabled' };
+      payload.stream = true;
       delete payload.output_config;
       delete payload.reasoning_effort;
       payload.max_tokens = 1536;
@@ -115,7 +120,7 @@ async function openGateway(signal) {
         };
         const upstream = upstreamRequest(gateway, {
           method: 'POST',
-          agent: attempt === 0 ? keepAliveAgent : undefined,
+          agent: keepAliveAgent,
           signal,
           headers: {
             ...(secret ? { authorization: 'Bearer ' + secret, 'x-api-key': secret } : {}),

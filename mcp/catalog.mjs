@@ -22,13 +22,14 @@ const isFile = async path => (await stat(path).catch(error => {
 
 export async function list() {
   const registry = [];
+  const names = new Set();
   for (const directory of await readdir(root, { withFileTypes: true })) {
     if (!directory.isDirectory() || !validName.test(directory.name)) continue;
     const location = join(root, directory.name);
     const manifest = await readOptional(join(location, 'mcp.json'));
     if (manifest === null) continue;
-    const { description, entry, platforms } = JSON.parse(manifest);
-    if (typeof description !== 'string' || !description.trim() ||
+    const { name = directory.name, description, entry, platforms } = JSON.parse(manifest);
+    if (typeof name !== 'string' || !validName.test(name) || typeof description !== 'string' || !description.trim() ||
         typeof entry !== 'string' || basename(entry) !== entry ||
         !['.mjs', '.cjs', '.js'].includes(extname(entry)) ||
         (platforms !== undefined && (!Array.isArray(platforms) || platforms.some(platform => typeof platform !== 'string')))) {
@@ -39,7 +40,12 @@ export async function list() {
     if (!file.startsWith(directoryPath + sep) || !await isFile(file)) {
       throw new Error(`MCP 入口不在登记目录内：${directory.name}`);
     }
-    registry.push({ name: directory.name, description, entry: file, location,
+    const legacyName = name !== directory.name ? directory.name : undefined;
+    for (const registeredName of [name, ...(legacyName ? [legacyName] : [])]) {
+      if (names.has(registeredName)) throw new Error(`MCP 名称重复：${registeredName}`);
+      names.add(registeredName);
+    }
+    registry.push({ name, legacyName, description, entry: file, location,
       supported: !platforms || platforms.includes(process.platform) });
   }
   return registry.sort((a, b) => a.name.localeCompare(b.name));
@@ -126,8 +132,8 @@ export async function install(servers, client, env) {
     const targets = client ? await clientFiles(home, client) : [];
     const entries = client ? await Promise.all(servers.map(async server => ({
       ...server, spec: (await config(server, env)).mcpServers[server.name],
-      ...(server.name === 'browser_task' && {
-        legacyEntry: join(home, '.local', 'share', 'browser-task-mcp', 'server.mjs'),
+      ...(server.legacyName === 'browser_task' && {
+        legacyEntries: [join(server.location, 'server.mjs'), join(home, '.local', 'share', 'browser-task-mcp', 'server.mjs')],
       }),
     }))) : [];
     for (const server of servers) await installDependencies(server, env);

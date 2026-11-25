@@ -62,11 +62,11 @@ const normalized = path => {
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
 };
 
-function approvedReplacement(previous, entry, legacyEntry) {
+function approvedReplacement(previous, entry, legacyEntries) {
   if (!previous?.command) return false;
   if (!Array.isArray(previous.args)) return false;
   const oldEntry = previous.args.at(-1);
-  return typeof oldEntry === 'string' && [entry, legacyEntry].some(candidate =>
+  return typeof oldEntry === 'string' && [entry, ...legacyEntries].some(candidate =>
     candidate && normalized(oldEntry) === normalized(candidate)
   );
 }
@@ -84,8 +84,16 @@ function updateBlock(block, spec) {
 
 export function renderClient(target, before, servers) {
   let output = (before ?? '').replace(/^\uFEFF/, '');
-  for (const { name, spec, entry, legacyEntry } of servers) {
-    const refuse = () => { throw new Error(`MCP ${name} 已有独立配置，保留原配置：${target.file}`); };
+  for (const { name, spec, entry, legacyName, legacyEntries = [] } of servers) {
+    const refuse = () => { throw new Error(`MCP ${name} 已有独立配置或重复注册，保留原配置：${target.file}`); };
+    const owns = previous => approvedReplacement(previous, entry, legacyEntries);
+    const selectBlock = pattern => {
+      const current = pattern(name).exec(output);
+      const previous = legacyName ? pattern(legacyName).exec(output) : null;
+      const legacy = previous && owns(readStdioBlock(previous[0]));
+      if (current && (!owns(readStdioBlock(current[0])) || legacy)) refuse();
+      return { match: current ?? (legacy ? previous : null), legacy };
+    };
     if (target.format === 'json') {
       const data = JSON.parse(output.trim() || '{}');
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('客户端配置应为 JSON 对象。');
@@ -93,33 +101,43 @@ export function renderClient(target, before, servers) {
       if (!data.mcpServers || typeof data.mcpServers !== 'object' || Array.isArray(data.mcpServers)) {
         throw new Error('mcpServers 应为 JSON 对象。');
       }
-      const previous = Object.hasOwn(data.mcpServers, name) ? data.mcpServers[name] : undefined;
-      if (previous !== undefined && !approvedReplacement(previous, entry, legacyEntry)) refuse();
+      const current = Object.hasOwn(data.mcpServers, name);
+      const previous = legacyName && Object.hasOwn(data.mcpServers, legacyName) && owns(data.mcpServers[legacyName]);
+      if (current && (!owns(data.mcpServers[name]) || previous)) refuse();
+      const settings = current ? data.mcpServers[name] : previous ? data.mcpServers[legacyName] : undefined;
       const timeout = target.client === 'pi' ? { timeout: 130 }
         : target.client === 'antigravity' ? { timeoutSeconds: 130 } : {};
-      data.mcpServers[name] = { ...timeout, ...previous, ...spec };
+      if (previous) delete data.mcpServers[legacyName];
+      data.mcpServers[name] = { ...timeout, ...settings, ...spec };
       output = JSON.stringify(data, null, 2) + '\n';
     } else if (target.format === 'toml') {
-      const re = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\]\\s*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
-      const match = re.exec(output);
+      const pattern = key => new RegExp(`^\\[mcp_servers\\.${escape(key)}\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
+      const { match, legacy } = selectBlock(pattern);
       if (match) {
-        if (!approvedReplacement(readStdioBlock(match[0]), entry, legacyEntry)) refuse();
-        output = output.replace(re, block => updateBlock(block, spec));
+        output = output.replace(match[0], block => updateBlock(block, spec));
+        if (legacy) {
+          const headers = new RegExp(`^(\\[mcp_servers\\.)${escape(legacyName)}(?=[.\\]])`, 'gm');
+          output = output.replace(headers, (_, prefix) => prefix + name);
+        }
       } else {
         output = output.trimEnd() + (output.trim() ? '\n\n' : '')
           + `[mcp_servers.${name}]\ncommand = ${JSON.stringify(spec.command)}\nargs = ${JSON.stringify(spec.args)}\nstartup_timeout_sec = 20\ntool_timeout_sec = 130\n`;
       }
     } else {
-      const id = 'mcp-' + name.replaceAll('_', '-');
-      const re = new RegExp(`^    - id: ${escape(id)}\\r?\\n      name: '@deepseek-ai/dsh-mcp-client'\\r?\\n      config:\\r?\\n        serverName: ${escape(name)}\\r?\\n        transport: stdio\\r?\\n        command: [^\\r\\n]+\\r?\\n        args: [^\\r\\n]+`, 'm');
-      const match = re.exec(output);
+      const id = key => 'mcp-' + key.replaceAll('_', '-');
+      const pattern = key => new RegExp(`^    - id: ${escape(id(key))}\\r?\\n      name: '@deepseek-ai/dsh-mcp-client'\\r?\\n      config:\\r?\\n        serverName: ${escape(key)}\\r?\\n        transport: stdio\\r?\\n        command: [^\\r\\n]+\\r?\\n        args: [^\\r\\n]+`, 'm');
+      const { match, legacy } = selectBlock(pattern);
       if (match) {
-        if (!approvedReplacement(readStdioBlock(match[0]), entry, legacyEntry)) refuse();
-        output = output.replace(re, block => updateBlock(block, spec));
+        if (legacy && new RegExp(`^\\s*- id: ${escape(id(name))}\\s*$`, 'm').test(output)) refuse();
+        output = output.replace(match[0], block => {
+          if (legacy) block = block.replace(`- id: ${id(legacyName)}`, `- id: ${id(name)}`)
+            .replace(`serverName: ${legacyName}`, `serverName: ${name}`);
+          return updateBlock(block, spec);
+        });
       } else {
-        if (new RegExp(`^\\s*- id: ${escape(id)}\\s*$`, 'm').test(output)) refuse();
+        if (new RegExp(`^\\s*- id: ${escape(id(name))}\\s*$`, 'm').test(output)) refuse();
         output = output.replace(/^\[\][ \t]*\r?\n?/m, '').trimEnd()
-          + `\n\n- insert:\n    - id: ${id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: ${name}\n        transport: stdio\n        command: ${JSON.stringify(spec.command)}\n        args: ${JSON.stringify(spec.args)}\n`;
+          + `\n\n- insert:\n    - id: ${id(name)}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: ${name}\n        transport: stdio\n        command: ${JSON.stringify(spec.command)}\n        args: ${JSON.stringify(spec.args)}\n`;
       }
     }
   }
