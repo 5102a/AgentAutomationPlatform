@@ -33,6 +33,7 @@ import {
   renderAnnotationsInPage,
 } from './annotate.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
+import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 
 const execFileAsync = promisify(execFile);
 
@@ -168,7 +169,12 @@ const startUrl = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
 });
 
 server.registerTool('browser_task', {
-  description: 'Delegate a complete web task to the local browser agent, including UI review and annotated bug screenshots. Returns an answer, observed source links, and any saved PNG screenshots.',
+  description: [
+    'Autonomous multi-step browser agent (uses internal LLM loop, typically 6-20s).',
+    'USE FOR: multi-step interactions (fill forms, click, filter, paginate, cross-page navigation) or autonomous UI QA exploration + bug annotation.',
+    'DO NOT USE FOR: checking available profiles (use browser_profiles), simple single-page reading (use browser_extract), or deterministic screenshot/annotation when selectors/boxes are already known (use browser_inspect).',
+    'BOUNDARIES: reuses paired Chrome login sessions inside an isolated AAP tab group and auto-closes its own tabs (never touches user tabs). Does not request passwords/cookies.',
+  ].join(' '),
   inputSchema: {
     goal: z.string().trim().min(1).max(4000).describe('The intended browser task and the desired result'),
     startUrl: startUrl.describe('HTTP or HTTPS page at which to start'),
@@ -393,8 +399,138 @@ const directAnnotationSchema = z.object({
   severity: z.enum(['bug', 'warning', 'ok', 'info']).optional().describe('Color style: bug (red), warning (orange), ok (green), info (blue)'),
 });
 
+server.registerTool('browser_profiles', {
+  description: [
+    'Read-only discovery of registered Chrome profiles and live pairing status (< 50ms, no LLM, no browser tab opened).',
+    'USE FOR: discovering valid `provider` names, Chrome display names, default profile, and whether each paired profile is currently online before calling other browser tools.',
+    'DO NOT USE FOR: opening pages or mutating profile configuration.',
+  ].join(' '),
+  inputSchema: {},
+}, async () => {
+  const started = performance.now();
+  const latestConfig = (await readState(configFile)) ?? config;
+  const providers = (latestConfig.browserProviders ?? []).filter(item => item.enabled !== false);
+  const profileNames = await readChromeProfileNames();
+  const list = await Promise.all(providers.map(async item => {
+    const files = nativeFiles(configFile, item.name);
+    const binding = await readState(files.pairing);
+    const endpoint = await readState(files.endpoint);
+    let online = false;
+    if (binding && endpoint?.port) {
+      online = await fetch(`http://127.0.0.1:${endpoint.port}/ready`, {
+        headers: { authorization: 'Bearer ' + binding.token },
+        signal: AbortSignal.timeout(1500),
+      }).then(r => r.ok).catch(() => false);
+    }
+    return {
+      provider: item.name,
+      displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
+      profileDirectoryName: item.profileDirectoryName,
+      default: item.default === true,
+      transport: item.transport || 'playwright',
+      paired: Boolean(binding),
+      online,
+      origins: item.origins ?? [],
+    };
+  }));
+  const output = { providers: list, elapsedMs: Math.round(performance.now() - started) };
+  return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+});
+
+server.registerTool('browser_extract', {
+  description: [
+    'Fast read-only single-page content & selector extractor (~0.6s, no internal LLM).',
+    'USE FOR: reading page title, visible text, or specific CSS selector text/links/attributes from a known URL (including authenticated internal pages via paired Chrome profiles).',
+    'DO NOT USE FOR: clicking buttons, filling forms, or multi-step flows (use browser_task), or UI screenshots/annotations (use browser_inspect).',
+    'BOUNDARIES: strictly read-only; opens one tab in the AAP group and closes it immediately after extraction.',
+  ].join(' '),
+  inputSchema: {
+    startUrl: startUrl.describe('HTTP or HTTPS page to read'),
+    provider: z.string().max(100).optional().describe('Registered Chrome profile provider name (defaults to default provider).'),
+    selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors whose matched elements text/href/value will be extracted.'),
+    maxTextChars: z.number().int().min(200).max(50_000).optional().describe('Maximum characters of page body innerText to return. Defaults to 8000.'),
+    includeSnapshot: z.boolean().optional().describe('Also include the Stagehand accessibility snapshot tree. Defaults to false.'),
+  },
+}, async ({ startUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false }, extra) => {
+  const started = performance.now();
+  const signal = AbortSignal.any([extra.signal, tasks.signal, AbortSignal.timeout(25_000)]);
+  let session;
+  try {
+    const selected = selectSession(startUrl, 'existing', provider, config.browserProviders ?? []);
+    if (!selected || selected.transport !== 'stagehand-native') {
+      throw new Error('browser_extract requires a paired stagehand-native Chrome profile.');
+    }
+    const tConn = performance.now();
+    session = await connectStagehandNative({
+      name: selected.name,
+      profileDirectoryName: selected.profileDirectoryName,
+      configFile,
+      background: true,
+    }, { signal });
+    const nativeConnectMs = Math.round(performance.now() - tConn);
+
+    const tGoto = performance.now();
+    await session.page.goto(startUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+    const gotoMs = Math.round(performance.now() - tGoto);
+
+    const tEval = performance.now();
+    const extracted = await session.page.evaluate(({ selectors: selList, limit }) => {
+      const title = document.title || '';
+      const rawText = (document.body?.innerText || '').trim();
+      const text = rawText.length > limit ? rawText.slice(0, limit) : rawText;
+      const matches = {};
+      for (const sel of selList) {
+        const nodes = Array.from(document.querySelectorAll(sel)).slice(0, 20);
+        matches[sel] = nodes.map(el => ({
+          tag: el.tagName.toLowerCase(),
+          text: (el.textContent || '').trim().slice(0, 500),
+          ...(el instanceof HTMLAnchorElement && el.href ? { href: el.href } : {}),
+          ...('value' in el && typeof el.value === 'string' && el.value ? { value: el.value.slice(0, 500) } : {}),
+        }));
+      }
+      return { title, url: location.href, text, truncated: rawText.length > limit, totalTextChars: rawText.length, matches };
+    }, { selectors, limit: maxTextChars });
+    const extractMs = Math.round(performance.now() - tEval);
+
+    let snapshot;
+    let snapshotMs = 0;
+    if (includeSnapshot) {
+      const tSnap = performance.now();
+      snapshot = (await session.page.snapshot({ includeIframes: false })).formattedTree;
+      snapshotMs = Math.round(performance.now() - tSnap);
+    }
+
+    const tFinish = performance.now();
+    const tabCleanup = await session.finish(false);
+    const tabCleanupMs = Math.round(performance.now() - tFinish);
+    session = null;
+
+    const output = {
+      provider: selected.name,
+      ...extracted,
+      ...(snapshot !== undefined && { snapshot }),
+      tabCleanup,
+      elapsedMs: Math.round(performance.now() - started),
+      timings: { nativeConnectMs, gotoMs, extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs },
+    };
+    return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+  } catch (error) {
+    const tabCleanup = session ? await session.finish(false) : undefined;
+    return {
+      isError: true,
+      content: [{ type: 'text', text: String(error.message || error) }],
+      ...(tabCleanup && { structuredContent: { tabCleanup } }),
+    };
+  }
+});
+
 server.registerTool('browser_inspect', {
-  description: 'Fast direct UI inspection, bug annotation, and lossless PNG screenshot on a paired Chrome profile without internal LLM round-trips (< 1s).',
+  description: [
+    'Fast direct UI visual inspection, bug annotation overlay, and lossless PNG screenshot (~0.7s, no internal LLM).',
+    'USE FOR: UI acceptance, visual checks, or drawing numbered bug/warning/ok/info highlights (by CSS selector or viewport box) and returning a lossless PNG screenshot.',
+    'DO NOT USE FOR: multi-step clicks/form interactions (use browser_task) or text-only data extraction without screenshots (use browser_extract).',
+    'BOUNDARIES: read-only on page state (temporary overlay is auto-removed after PNG capture); opens one tab in the AAP group and auto-closes it unless keepOpen: true.',
+  ].join(' '),
   inputSchema: {
     startUrl: startUrl.describe('HTTP or HTTPS page to inspect'),
     provider: z.string().max(100).optional().describe('Name of the registered Chrome profile provider (defaults to the default provider).'),

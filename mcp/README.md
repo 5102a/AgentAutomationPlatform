@@ -19,7 +19,16 @@ aap mcp serve browser_task
 
 ## browser_task
 
-支持 Windows、macOS 与 Linux。默认用已配对的 `ai` 浏览器 Profile。传 `session: "isolated"` 可用独立的 Stagehand 浏览器，`visible: true` 显示前台。任务默认关闭自己创建的标签页，`keepOpen: true` 可以保留。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
+支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供 **4 个职责互斥的工具**（避免把简单读取或截图都塞进重型多步循环）：
+
+| 工具 | 内部子模型 | 典型耗时 | 适用场景 | 使用边界 |
+| --- | --- | --- | --- | --- |
+| `browser_profiles` | 无 | `< 50ms` | 查询已登记的 Chrome Profile、显示名、默认项与实时在线状态 | 纯只读，不打开网页、不改配置 |
+| `browser_extract` | 无 | `~0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（可复用登录态） | 严格只读，不做点击/填表交互、不截图 |
+| `browser_inspect` | 无 | `~0.7s` | UI 验收、按 CSS 选择器/坐标绘制编号 Bug 标注并输出无损 PNG 截图 | 单页视觉检查与标注，不做多步交互 |
+| `browser_task` | 有（默认 `deepseek-v4.1-flash`） | `~6–20s` | 多步自治操作（填表/筛选/跳转/跨页排查/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
+
+所有工具在已配对 Chrome Profile 下均将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页（不触碰用户现有页面；传 `keepOpen: true` 可保留）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
 
 运行配置默认放在用户目录下的 `~/.local/share/aap/mcp/browser_task/local.json`，也可用 `AAP_BROWSER_TASK_CONFIG` 指定。参考 [配置示例](browser_task/local.example.json)：
 - **Windows**：需要配置 `pythonw`（用于经 `stdio.pyw` 隐藏控制台启动子进程）。
