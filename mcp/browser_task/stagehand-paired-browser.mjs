@@ -10,6 +10,7 @@ import {
   clearAnnotationsInPage,
   renderAnnotationsInPage,
 } from './annotate.mjs';
+import { compactSnapshot } from './platform.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandProfile, profileBinding } from './stagehand-profile.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
@@ -49,31 +50,36 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     return { image, filePath, captureMs, writeMs };
   }
+  async function ensureConnected() {
+    const { page } = await (connection ??= (async () => {
+      const tConn = performance.now();
+      const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) };
+      const session = config.transport === 'stagehand-native'
+        ? await connectStagehandNative(config, options)
+        : await connectStagehandProfile(config, (await profileBinding(config)).token, options);
+      connectTimings.nativeConnectMs = Math.round(performance.now() - tConn);
+      try {
+        assertAllowedPage(config.startUrl, config.origins);
+        const tGoto = performance.now();
+        await session.page.goto(config.startUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+        connectTimings.gotoMs = Math.round(performance.now() - tGoto);
+        connectTimings.totalMs = Math.round(performance.now() - tConn);
+        return session;
+      } catch (error) {
+        await session.finish();
+        throw error;
+      }
+    })());
+    return page;
+  }
+
   function handle(operation) {
     return input => {
       const response = tail.then(async () => {
         try {
           if (closing) throw new Error('Browser session closed.');
           signal.throwIfAborted();
-          const { page } = await (connection ??= (async () => {
-            const tConn = performance.now();
-            const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) };
-            const session = config.transport === 'stagehand-native'
-              ? await connectStagehandNative(config, options)
-              : await connectStagehandProfile(config, (await profileBinding(config)).token, options);
-            connectTimings.nativeConnectMs = Math.round(performance.now() - tConn);
-            try {
-              assertAllowedPage(config.startUrl, config.origins);
-              const tGoto = performance.now();
-              await session.page.goto(config.startUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
-              connectTimings.gotoMs = Math.round(performance.now() - tGoto);
-              connectTimings.totalMs = Math.round(performance.now() - tConn);
-              return session;
-            } catch (error) {
-              await session.finish();
-              throw error;
-            }
-          })());
+          const page = await ensureConnected();
           assertAllowedPage(page.url(), config.origins);
           const result = await operation(page, input);
           assertAllowedPage(page.url(), config.origins);
@@ -91,11 +97,9 @@ export function createStagehandPairedBrowser(config, signal) {
     description: 'Read the authorized page. Use bracketed Stagehand element IDs from the latest snapshot.',
     inputSchema: {},
   }, handle(async page => {
-    const t0 = performance.now();
-    const snapshot = await page.snapshot({ includeIframes: false });
-    toolTimings.push({ tool: 'snapshot', totalMs: Math.round(performance.now() - t0) });
-    latest = { url: page.url(), ids: snapshot.xpathMap };
-    return text(snapshot.formattedTree);
+    const snap = await takeSnapshot(page);
+    toolTimings.push({ tool: 'snapshot', totalMs: snap.ms });
+    return text(snap.formattedTree);
   }));
   server.registerTool('screenshot', {
     description: 'Capture the current authorized task tab. Set save: true to save a high-res PNG for the caller.',
@@ -203,61 +207,102 @@ export function createStagehandPairedBrowser(config, signal) {
       }
     }
   }));
+  async function takeSnapshot(page) {
+    const t0 = performance.now();
+    const snapshot = await page.snapshot({ includeIframes: false });
+    const ms = Math.round(performance.now() - t0);
+    latest = { url: page.url(), ids: snapshot.xpathMap };
+    return { formattedTree: compactSnapshot(snapshot.formattedTree), ms };
+  }
+
   server.registerTool('run', {
-    description: 'Navigate the task tab to a URL on the registered site, or perform one action by bracketed ID from the latest snapshot.',
-    inputSchema: { url: z.url({ protocol: /^https?$/ }).optional(), actions: z.array(RefActionSchema).length(1).optional() },
+    description: 'Navigate to a URL on the registered site, or execute 1..10 sequential actions by bracketed IDs from the latest snapshot. Automatically returns the updated page snapshot so no follow-up snapshot call is needed.',
+    inputSchema: {
+      url: z.url({ protocol: /^https?$/ }).optional(),
+      actions: z.array(RefActionSchema).min(1).max(10).optional(),
+    },
   }, handle(async (page, { url, actions }) => {
-    if (Boolean(url) === Boolean(actions)) throw new Error('Provide either url or one action.');
+    const t0 = performance.now();
+    if (Boolean(url) === Boolean(actions)) throw new Error('Provide either url or actions (1..10).');
     if (url) {
       if (new URL(url).username || new URL(url).password) throw new Error('URL credentials are not accepted.');
       assertAllowedPage(url, config.origins);
       latest = undefined;
       await page.goto(url, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
-      return text('Navigation completed. Take a new snapshot.');
+      const snap = await takeSnapshot(page);
+      toolTimings.push({ tool: 'run', mode: 'url', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
+      return text(`Navigated to ${page.url()}\n\n${snap.formattedTree}`);
     }
-    const action = actions[0];
-    const xpath = latest?.url === page.url() && Object.hasOwn(latest.ids, action.id) ? latest.ids[action.id] : undefined;
-    if (!xpath) throw new Error('Snapshot ID is missing or stale. Take a new snapshot.');
+    const startPageUrl = page.url();
+    if (!latest || latest.url !== startPageUrl) {
+      throw new Error('Snapshot is missing or stale. Take a new snapshot.');
+    }
+    const resolvedXPaths = actions.map(action => {
+      const xpath = Object.hasOwn(latest.ids, action.id) ? latest.ids[action.id] : undefined;
+      if (!xpath) throw new Error(`Snapshot ID "${action.id}" is missing or stale. Take a new snapshot.`);
+      return xpath;
+    });
     latest = undefined;
-    const target = page.deepLocator('xpath=' + xpath);
-    if (!(await target.isVisible())) throw new Error('The target is no longer visible.');
-    await showBrowserAction(page, target);
-    if (!config.background) await setTimeout(270, undefined, { signal });
-    switch (action.op) {
-      case 'click': {
-        if (!config.background) {
-          await target.click();
+    let executed = 0;
+    let navigatedMidBatch = false;
+    for (let i = 0; i < actions.length; i++) {
+      const action = actions[i];
+      const xpath = resolvedXPaths[i];
+      const target = page.deepLocator('xpath=' + xpath);
+      if (!(await target.isVisible())) throw new Error(`Target "${action.id}" is no longer visible.`);
+      await showBrowserAction(page, target);
+      if (!config.background) await setTimeout(i === actions.length - 1 ? 180 : 120, undefined, { signal });
+      switch (action.op) {
+        case 'click': {
+          if (!config.background) {
+            await target.click();
+            break;
+          }
+          const clicked = await page.evaluate(selector => {
+            const element = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+            if (!(element instanceof HTMLElement) || element.matches(':disabled')) return false;
+            element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+            const rect = element.getBoundingClientRect();
+            const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+            if (!hit || !element.contains(hit)) return false;
+            element.click();
+            return true;
+          }, xpath);
+          if (!clicked) await target.click();
           break;
         }
-        const clicked = await page.evaluate(selector => {
-          const element = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-          if (!(element instanceof HTMLElement) || element.matches(':disabled')) return false;
-          element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const rect = element.getBoundingClientRect();
-          const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
-          if (!hit || !element.contains(hit)) return false;
-          element.click();
-          return true;
-        }, xpath);
-        if (!clicked) throw new Error('The background target is covered or cannot be clicked.');
-        break;
+        case 'hover': await target.hover(); break;
+        case 'fill': await target.fill(action.value); break;
+        case 'type': await target.type(action.text, { delay: action.delay }); break;
+        case 'select': await target.selectOption(action.values); break;
+        case 'press': {
+          const focused = await page.evaluate(selector => {
+            const element = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+            element?.focus?.({ preventScroll: true });
+            return Boolean(element && (element === document.activeElement || element.contains(document.activeElement)));
+          }, xpath);
+          if (!focused) throw new Error('The target could not receive focus.');
+          await page.keyPress(action.key);
+          break;
+        }
       }
-      case 'hover': await target.hover(); break;
-      case 'fill': await target.fill(action.value); break;
-      case 'type': await target.type(action.text, { delay: action.delay }); break;
-      case 'select': await target.selectOption(action.values); break;
-      case 'press': {
-        const focused = await page.evaluate(selector => {
-          const element = document.evaluate(selector, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-          element?.focus?.({ preventScroll: true });
-          return Boolean(element && (element === document.activeElement || element.contains(document.activeElement)));
-        }, xpath);
-        if (!focused) throw new Error('The target could not receive focus.');
-        await page.keyPress(action.key);
+      executed += 1;
+      if (page.url() !== startPageUrl) {
+        assertAllowedPage(page.url(), config.origins);
+        navigatedMidBatch = i < actions.length - 1;
         break;
       }
     }
-    return text('Action completed. Use snapshot to verify the result.');
+    const snap = await takeSnapshot(page);
+    toolTimings.push({
+      tool: 'run',
+      mode: 'actions',
+      count: executed,
+      totalMs: Math.round(performance.now() - t0),
+      snapshotMs: snap.ms,
+    });
+    const note = navigatedMidBatch ? ` (stopped early after navigation to ${page.url()})` : '';
+    return text(`Executed ${executed}/${actions.length} action(s)${note}.\nURL: ${page.url()}\n\n${snap.formattedTree}`);
   }));
 
   function finish() {
@@ -267,8 +312,18 @@ export function createStagehandPairedBrowser(config, signal) {
       return session ? session.finish(config.keepOpen) : { status: 'not-opened' };
     })();
   }
+  async function bootstrap() {
+    signal.throwIfAborted();
+    const page = await ensureConnected();
+    assertAllowedPage(page.url(), config.origins);
+    const snap = await takeSnapshot(page);
+    toolTimings.push({ tool: 'preflight_snapshot', totalMs: snap.ms });
+    return { url: page.url(), formattedTree: snap.formattedTree };
+  }
+
   return {
     server,
+    bootstrap,
     finish,
     screenshots: () => [...savedScreenshots],
     timings: () => ({

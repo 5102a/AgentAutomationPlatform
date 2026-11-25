@@ -4,7 +4,9 @@ import {
   DEFAULT_GATEWAY_URL,
   DEFAULT_MODEL,
   buildBaseEnv,
+  compactSnapshot,
   estimateTaskBudget,
+  parseBrowserTaskOutput,
   resolveDefaultChrome,
   resolveDefaultClaude,
   resolveGatewayConfig,
@@ -116,4 +118,57 @@ test('estimateTaskBudget scales timeout and idle watchdog by task complexity', (
   const explicit = estimateTaskBudget({ goal: 'anything', timeoutMs: 60_000 });
   assert.equal(explicit.complexity, 'explicit');
   assert.equal(explicit.budgetMs, 60_000);
+});
+
+test('compactSnapshot prunes empty structural wrappers, preserves interactive IDs, and bounds size', () => {
+  const raw = [
+    'RootWebArea "Demo"',
+    '  generic',
+    '    none',
+    '      StaticText:',
+    '  generic',
+    '    [1-2] button: Submit   Now',
+    '  presentation',
+    '    generic',
+    '',
+    '  heading: Title',
+  ].join('\n');
+
+  const compact = compactSnapshot(raw);
+  assert.ok(compact.includes('[1-2] button: Submit Now'));
+  assert.ok(compact.includes('heading: Title'));
+  assert.ok(!compact.includes('none'));
+  assert.ok(!compact.includes('presentation'));
+  assert.ok(!compact.includes('StaticText:'));
+
+  const huge = Array.from({ length: 400 }, (_, i) => `  [1-${i}] button: Action ${i}`).join('\n');
+  const bounded = compactSnapshot(huge, { maxChars: 600 });
+  assert.ok(bounded.length <= 600);
+  assert.match(bounded, /\[snapshot truncated:/);
+});
+
+test('parseBrowserTaskOutput parses plain, fenced, prose-wrapped, and double-encoded JSON outputs', () => {
+  const isHttp = u => /^https?:\/\//.test(u);
+
+  const fenced = parseBrowserTaskOutput(
+    'Here is the result:\n```json\n{"answer":"DONE","sources":["https://a.test/","bad"],"findings":[{"severity":"bug","label":"Broken price","detail":"Shows NaN"}]}\n```',
+    isHttp,
+  );
+  assert.equal(fenced.answer, 'DONE');
+  assert.deepEqual(fenced.sources, ['https://a.test/']);
+  assert.deepEqual(fenced.findings, [{ severity: 'bug', label: 'Broken price', detail: 'Shows NaN' }]);
+
+  const nested = parseBrowserTaskOutput(
+    JSON.stringify({ answer: JSON.stringify({ answer: 'OK', findings: [{ severity: 'warning', label: 'Overflow' }] }) }),
+    isHttp,
+  );
+  assert.equal(nested.answer, 'OK');
+  assert.deepEqual(nested.findings, [{ severity: 'warning', label: 'Overflow' }]);
+
+  const proseWithBraces = parseBrowserTaskOutput(
+    'Summary: {"answer":"42","sources":["http://127.0.0.1/"]} trailing note {ignored}',
+    isHttp,
+  );
+  assert.equal(proseWithBraces.answer, '42');
+  assert.deepEqual(proseWithBraces.sources, ['http://127.0.0.1/']);
 });

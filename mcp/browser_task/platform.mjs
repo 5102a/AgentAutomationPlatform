@@ -208,3 +208,131 @@ export function estimateTaskBudget({
     reason: reasons.length > 0 ? reasons.join(', ') : 'simple-read',
   };
 }
+
+const EMPTY_CONTAINER_RE = /^(generic|none|presentation|group|region|section|div|span|StaticText:?\s*)$/i;
+
+/**
+ * 通用无障碍快照压缩器：
+ * - 去除纯空行与无 `[id]`、无文本、无有效子孙节点的纯空结构容器行；
+ * - 完整保留所有带 `[id]` 的可交互/定位节点和所有有文本/属性的内容行；
+ * - 超出 `maxChars` 时安全按行截断并附带截断标记，避免超大页面拖慢模型 prefill。
+ */
+export function compactSnapshot(formattedTree, { maxChars = 24_000 } = {}) {
+  if (typeof formattedTree !== 'string' || !formattedTree) return '';
+  const rawLines = formattedTree.split(/\r?\n/);
+  const nodes = [];
+  for (const rawLine of rawLines) {
+    if (!rawLine.trim()) continue;
+    const indent = rawLine.length - rawLine.trimStart().length;
+    const trimmed = rawLine.trim().replace(/[ \t]{2,}/g, ' ');
+    const hasId = /\[[^\]]+\]/.test(trimmed);
+    const isEmptyContainer = !hasId && EMPTY_CONTAINER_RE.test(trimmed);
+    nodes.push({ indent, line: ' '.repeat(indent) + trimmed, isEmptyContainer, keep: !isEmptyContainer });
+  }
+  // 自底向上：只要某个空容器下面有保留的子孙节点，就保留该容器以维持层级；否则剪枝
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    if (!nodes[i].isEmptyContainer) continue;
+    for (let j = i + 1; j < nodes.length && nodes[j].indent > nodes[i].indent; j++) {
+      if (nodes[j].keep) {
+        nodes[i].keep = true;
+        break;
+      }
+    }
+  }
+  const compacted = nodes.filter(n => n.keep).map(n => n.line).join('\n');
+  if (compacted.length <= maxChars) return compacted;
+  const suffix = `\n... [snapshot truncated: ${maxChars}/${compacted.length} chars]`;
+  const cut = Math.max(0, maxChars - suffix.length);
+  const lastNewline = compacted.lastIndexOf('\n', cut);
+  return compacted.slice(0, lastNewline > cut * 0.6 ? lastNewline : cut) + suffix;
+}
+
+function extractFirstJsonObject(text) {
+  const start = text.indexOf('{');
+  if (start === -1) return null;
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  for (let i = start; i < text.length; i++) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') inString = true;
+    else if (ch === '{') depth++;
+    else if (ch === '}') {
+      depth--;
+      if (depth === 0) return text.slice(start, i + 1);
+    }
+  }
+  return null;
+}
+
+/**
+ * 健壮解析浏览器子 Agent 返回的结构化 JSON：
+ * - 支持纯 JSON、Markdown code fence、前后夹杂解释文字以及双层字符串化 JSON；
+ * - 统一校验并提取 `answer`、`sources`、`findings`。
+ */
+export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
+  const fallback = { answer: raw, sources: [], findings: undefined };
+  if (typeof raw !== 'string' || !raw.trim()) return fallback;
+
+  const tryParseObject = text => {
+    if (typeof text !== 'string') return null;
+    const fenced = text.match(/`{3}(?:json)?\s*([\s\S]*?)`{3}/i);
+    const candidate = (fenced?.[1] ?? text).trim();
+    const jsonSlice = candidate.startsWith('{') ? (extractFirstJsonObject(candidate) ?? candidate) : extractFirstJsonObject(candidate);
+    if (!jsonSlice) return null;
+    try {
+      const parsed = JSON.parse(jsonSlice);
+      return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    } catch {
+      return null;
+    }
+  };
+
+  let data = tryParseObject(raw);
+  if (!data) return fallback;
+
+  // 若模型偶发把 JSON 再包进 answer 字符串，做一次安全解包
+  if (typeof data.answer === 'string' && data.answer.trim().startsWith('{')) {
+    const nested = tryParseObject(data.answer);
+    if (nested && ('answer' in nested || 'findings' in nested || 'sources' in nested)) {
+      data = {
+        ...data,
+        ...nested,
+        sources: [...(Array.isArray(data.sources) ? data.sources : []), ...(Array.isArray(nested.sources) ? nested.sources : [])],
+        findings: Array.isArray(nested.findings) ? nested.findings : data.findings,
+      };
+    }
+  }
+
+  const sources = [];
+  for (const source of Array.isArray(data.sources) ? data.sources : []) {
+    if (typeof source === 'string' && isValidUrl(source) && !sources.includes(source)) {
+      sources.push(source);
+    }
+  }
+
+  let findings;
+  if (Array.isArray(data.findings)) {
+    const normalized = data.findings
+      .filter(item => item && typeof item === 'object' && typeof item.label === 'string' && item.label.trim())
+      .slice(0, 20)
+      .map(item => ({
+        severity: ['bug', 'warning', 'ok', 'info'].includes(item.severity) ? item.severity : 'info',
+        label: item.label.trim().slice(0, 160),
+        ...(typeof item.detail === 'string' && item.detail.trim() ? { detail: item.detail.trim().slice(0, 300) } : {}),
+      }));
+    if (normalized.length > 0) findings = normalized;
+  }
+
+  return {
+    answer: data.answer ?? raw,
+    sources,
+    findings,
+  };
+}
