@@ -1,9 +1,16 @@
 const status = document.querySelector('#status');
+const extVersion = document.querySelector('#ext-version');
 const providerSelect = document.querySelector('#provider');
 const allow = document.querySelector('#allow');
 const unpair = document.querySelector('#unpair');
 const overviewBox = document.querySelector('#overview-box');
 const overviewList = document.querySelector('#overview');
+
+const manifestVersion = chrome.runtime?.getManifest?.()?.version;
+if (extVersion && manifestVersion) {
+  extVersion.textContent = `v${manifestVersion}`;
+  extVersion.title = `AAP Stagehand Runtime v${manifestVersion}`;
+}
 
 function candidateLabel(item) {
   const display = item.displayName || item.profile || item.name;

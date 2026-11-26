@@ -355,8 +355,32 @@ export async function fetchGitHubRelease(options: {
     : `${apiBase}/repos/${options.repo}/releases/latest`;
   const res = await fetchImpl(endpoint, { headers });
   if (!res.ok) {
+    // 公开仓库在共享出口 IP 遇到 api.github.com 限流（403/429）且无 token 时，自动降级走 github.com 直链下载（不计入 API 配额）
+    if (!token && apiBase === DEFAULT_GITHUB_API && (res.status === 403 || res.status === 429)) {
+      const directManifestUrl = options.version
+        ? `https://github.com/${options.repo}/releases/download/${encodeURIComponent(options.version)}/release-manifest.json`
+        : `https://github.com/${options.repo}/releases/latest/download/release-manifest.json`;
+      const directRes = await fetchImpl(directManifestUrl, { headers: { 'User-Agent': 'aap-cli-updater' }, redirect: 'follow' });
+      if (directRes.ok) {
+        const manifest = (await directRes.json()) as ReleaseManifest;
+        if (manifest?.schemaVersion !== 1 || !manifest.components) {
+          throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
+        }
+        const tagBase = `https://github.com/${options.repo}/releases/download/${encodeURIComponent(manifest.release)}`;
+        const directAssets = new Map<string, GitHubReleaseAsset>();
+        const registerAsset = (name: string) => {
+          const url = `${tagBase}/${encodeURIComponent(name)}`;
+          directAssets.set(name, { name, url, browser_download_url: url });
+        };
+        registerAsset('release-manifest.json');
+        registerAsset(manifest.components.cli.asset);
+        for (const item of Object.values(manifest.components.mcp)) registerAsset(item.asset);
+        for (const item of Object.values(manifest.components.extension)) registerAsset(item.asset);
+        return { manifest, assets: directAssets };
+      }
+    }
     const hint = (res.status === 401 || res.status === 403 || res.status === 404) && !token
-      ? '（如为私有仓库，请先配置 GITHUB_TOKEN 或登录 gh auth login）'
+      ? '（如为私有仓库或触发 GitHub API 限流，请配置 GITHUB_TOKEN 或登录 gh auth login）'
       : '';
     throw new Error(`查询 GitHub Release 失败（HTTP ${res.status}）：${endpoint}${hint}`);
   }
