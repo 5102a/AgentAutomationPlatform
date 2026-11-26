@@ -642,7 +642,7 @@ export async function switchPlatformAndInstallShim(
 
   if (process.platform === 'win32') {
     const cmdPath = join(binDir, 'aap.cmd');
-    const cmdBody = `@echo off\r\n"${nodeBin}" "${entryJs}" %*\r\n`;
+    const cmdBody = `@echo off\r\nif not defined NODE_USE_ENV_PROXY set NODE_USE_ENV_PROXY=1\r\n"${nodeBin}" "${entryJs}" %*\r\n`;
     await writeFileAtomic(cmdPath, cmdBody);
     return { cliBinPath: cmdPath };
   }
@@ -651,6 +651,7 @@ export async function switchPlatformAndInstallShim(
   const shBody = [
     '#!/bin/sh',
     CLI_SHIM_MARKER,
+    'export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"',
     `exec ${shellQuote(nodeBin)} ${shellQuote(entryJs)} "$@"`,
     '',
   ].join('\n');
@@ -1024,8 +1025,15 @@ export async function applyUpdate(options: {
     }
     await writeFile(join(stagingSnapshot, 'release-manifest.json'), `${JSON.stringify(targetManifest, null, 2)}\n`, 'utf8');
 
-    // 2. 落盘不可变快照（不覆盖已有同名快照）
+    // 2. 落盘不可变快照（不覆盖已有文件，但允许向已有快照补齐此前未安装的新组件子目录）
     if (await pathExists(snapshotDir)) {
+      for (const subdir of ['platform', 'mcp', 'extensions', 'skills']) {
+        const srcSub = join(stagingSnapshot, subdir);
+        const dstSub = join(snapshotDir, subdir);
+        if (await pathExists(srcSub) && !await pathExists(dstSub)) {
+          await rename(srcSub, dstSub);
+        }
+      }
       await rm(stagingSnapshot, { recursive: true, force: true });
     } else {
       await rename(stagingSnapshot, snapshotDir);
