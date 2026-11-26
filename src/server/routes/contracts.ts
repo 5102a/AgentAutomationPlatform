@@ -41,6 +41,12 @@ export interface CreateApiOptions {
   /** 可选静态目录：仅当目录存在且包含 `index.html` 时挂载静态资源，默认走纯 API / CLI-First 模式。 */
   uiDir?: string;
   workflows?: readonly RegisteredWorkflow[];
+  /**
+   * 是否装配历史内置工作流（`local.jsonl-summary.v1`、`agent.lead-orchestrate.v1` 等）。
+   * 生产入口（`src/server/main.ts`）显式设为 `false`，仅暴露共享目录与本机目录加载的工作流；
+   * 省略时默认 `true` 以保持既有隔离单元测试兼容。
+   */
+  readonly includeBuiltinWorkflows?: boolean;
   contexts?: PgSharedContext;
   approvals?: PgApprovals;
   rerun?: PgRerun;

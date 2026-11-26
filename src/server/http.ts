@@ -88,6 +88,9 @@ function assembleWorkflows(
   source: Source | null,
   options: CreateApiOptions,
 ): readonly RegisteredWorkflow[] {
+  if (options.includeBuiltinWorkflows === false) {
+    return [...(options.workflows ?? [])];
+  }
   // 主 Agent 编排可派发的子工作流必须与本次装配的能力位同源：子工作流的 Worker
   // 能力没挂载时，派单成功只会把子任务永久留在 queued（主任务最终以
   // `delivery_missing` 失败）。这里只从 `options` 派生，绝不另读 `process.env`，

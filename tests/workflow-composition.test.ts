@@ -7,6 +7,13 @@ import { test } from 'node:test';
 import pg from 'pg';
 import { createClient } from '@aap/sdk';
 import { compileDeliveryCatalog, QUICK_FIX, snapshotWorkflow, type WorkflowSnapshot } from '../src/delivery/composition.ts';
+import {
+  inspectWorkflowCatalog,
+  installLocalWorkflowFile,
+  loadWorkflowSnapshots,
+  removeLocalWorkflow,
+  setWorkflowEnabled,
+} from '../src/delivery/workflow-catalog.ts';
 import { acceptsDeliveryInput, codeDeliveryInput, CODE_DELIVERY, type StageReceipt } from '../src/delivery/protocol.ts';
 import { codeDeliveryCapabilities, type DeliveryTransport } from '../src/execution/t3-delivery.ts';
 import { runGit } from '../src/orchestration/code-workflow.ts';
@@ -252,6 +259,107 @@ test('隔离 PostgreSQL 暂停实例跨 Worker 版本固定快照，旧新任务
     if (!basename(temp).startsWith('aap-compose-test-') || dirname(temp).toLowerCase() !== (await realpath(tmpdir())).toLowerCase()) {
       throw new Error('测试清理目标不在预期目录。');
     }
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('两层工作流目录：加载仓库共享 workflows/，本机目录同 key 覆盖共享，且 API 关闭旧内置', async () => {
+  const sharedSnapshots = await loadWorkflowSnapshots({ localDir: null, extraCatalogFile: null });
+  assert.deepEqual(
+    sharedSnapshots.map(item => item.key),
+    [QUICK_FIX, CODE_DELIVERY],
+  );
+
+  const temp = await realpath(await mkdtemp(join(tmpdir(), 'aap-wf-layers-')));
+  const sharedDir = join(temp, 'shared');
+  const localDir = join(temp, 'local');
+  try {
+    await mkdir(sharedDir);
+    await mkdir(localDir);
+    const base = await catalogue();
+    await writeFile(join(sharedDir, '01-shared.json'), JSON.stringify(base));
+    await writeFile(join(localDir, '01-override.json'), JSON.stringify({
+      t3Providers: [
+        { ...base.t3Providers[1], effort: 'low' },
+      ],
+      workflows: [
+        { ...base.workflows[0], title: '本机覆盖后的快速修复' },
+      ],
+    }));
+
+    const merged = await loadWorkflowSnapshots({ sharedDir, localDir, extraCatalogFile: null });
+    assert.deepEqual(merged.map(item => item.key), [QUICK_FIX, CODE_DELIVERY]);
+    const quick = merged.find(item => item.key === QUICK_FIX)!;
+    assert.equal(quick.title, '本机覆盖后的快速修复');
+    assert.equal(quick.nodes[0]?.t3.effort, 'low');
+
+    // 本机按需禁用/重新启用内置共享工作流
+    await setWorkflowEnabled(CODE_DELIVERY, false, { sharedDir, localDir, extraCatalogFile: null });
+    const afterDisable = await loadWorkflowSnapshots({ sharedDir, localDir, extraCatalogFile: null });
+    assert.deepEqual(afterDisable.map(item => item.key), [QUICK_FIX]);
+    const inspected = await inspectWorkflowCatalog({ sharedDir, localDir, extraCatalogFile: null });
+    assert.equal(inspected.workflows.find(w => w.id === CODE_DELIVERY)?.enabled, false);
+    assert.equal(inspected.workflows.find(w => w.id === QUICK_FIX)?.source, 'override');
+    await setWorkflowEnabled(CODE_DELIVERY, true, { sharedDir, localDir, extraCatalogFile: null });
+
+    // 本机新增自定义本地工作流并移除
+    const customSrc = join(temp, 'custom-local.json');
+    await writeFile(customSrc, JSON.stringify({
+      workflows: [
+        { ...base.workflows[0], key: 'local.custom-fix.v1', title: '本机自定义修复' },
+      ],
+    }));
+    const added = await installLocalWorkflowFile(customSrc, { sharedDir, localDir, extraCatalogFile: null });
+    assert.deepEqual(added.workflowIds, ['local.custom-fix.v1']);
+    const withLocal = await inspectWorkflowCatalog({ sharedDir, localDir, extraCatalogFile: null });
+    assert.equal(withLocal.workflows.find(w => w.id === 'local.custom-fix.v1')?.source, 'local');
+    await removeLocalWorkflow('local.custom-fix.v1', { sharedDir, localDir, extraCatalogFile: null });
+    const afterRemove = await inspectWorkflowCatalog({ sharedDir, localDir, extraCatalogFile: null });
+    assert.equal(afterRemove.workflows.find(w => w.id === 'local.custom-fix.v1'), undefined);
+
+    // 通用产品契约允许非 aap 仓库标识
+    assert.equal(acceptsDeliveryInput({
+      originalRequest: '通用仓库修复',
+      repository: 'my-business-repo',
+      baseCommit: 'a'.repeat(40),
+      allowedPaths: ['src/app.ts'],
+    }), true);
+
+    const empty = await loadWorkflowSnapshots({
+      sharedDir: join(temp, 'non-existent-shared'),
+      localDir: join(temp, 'non-existent-local'),
+      extraCatalogFile: null,
+    });
+    assert.deepEqual(empty, []);
+
+    const app = await createApi({} as PgTasks, null, {
+      port: 9787,
+      artifactDir: temp,
+      includeBuiltinWorkflows: false,
+      workflows: merged.map(snapshot => ({
+        title: snapshot.title,
+        inputSchema: codeDeliveryInput,
+        flow: snapshotWorkflow(snapshot),
+        accepts: acceptsDeliveryInput,
+      })),
+    });
+    try {
+      const res = await app.inject({
+        method: 'GET',
+        url: '/api/v1/workflows',
+        headers: { host: '127.0.0.1:9787' },
+      });
+      assert.equal(res.statusCode, 200);
+      const listed = JSON.parse(res.body) as Array<{ id: string; title: string }>;
+      assert.deepEqual(
+        listed.map(item => item.id),
+        [QUICK_FIX, CODE_DELIVERY],
+      );
+      assert.equal(listed[0]?.title, '本机覆盖后的快速修复');
+    } finally {
+      await app.close();
+    }
+  } finally {
     await rm(temp, { recursive: true, force: true });
   }
 });

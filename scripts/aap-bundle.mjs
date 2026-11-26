@@ -23,6 +23,7 @@ const PLATFORM_SOURCES = [
   'packages/core/package.json',
   'packages/sdk/dist',
   'packages/sdk/package.json',
+  'workflows',
   'migrations',
   'scripts/windows.pyw',
   'package.json',

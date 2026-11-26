@@ -1,6 +1,6 @@
 ---
 name: aap
-description: AAP（Agent Automation Platform）产品使用指南：当需要使用 AAP Browser MCP（aap_browser_use 及其 browser_profiles/extract/inspect/task/trace 工具）、通过 aap CLI 派发/观测/验收工作流任务，或执行 aap update 版本检查、一键升级与回滚时加载。
+description: AAP（Agent Automation Platform）产品使用指南：当需要使用 AAP Browser MCP（aap_browser_use 及其 browser_profiles/extract/inspect/task/trace 工具）、通过 aap CLI 派发/观测/验收工作流任务、选择启用或创建自定义本地 workflow，或执行 aap update 版本检查、一键升级与回滚时加载。
 ---
 
 # AAP 产品使用指南
@@ -62,6 +62,74 @@ aap task decide <taskId> --decision accept --json
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap service start | stop | check-config --json`：启停本机 AAP 服务。
+
+### 工作流目录管理与创建自定义本地 Workflow
+
+AAP 工作流采用**两层目录**，安装 `aap` 后开箱即用：
+1. **产品内置共享目录**：随 `aap` 安装/更新自动同步（如 `agent.code-quick-fix.v1`、`agent.code-delivery.v1`），不依赖 AAP 源码仓库。
+2. **本机本地目录**：`~/.local/share/aap/workflows/`（可通过 `AAP_LOCAL_WORKFLOWS_DIR` 覆盖）。
+   - `selection.json` 记录本机禁用的工作流 ID；
+   - 其余 `*.json` 为本机新增或覆盖内置的工作流/Provider 定义（同 `key` 覆盖内置工作流，同 `key@revision` 覆盖 `t3Providers` / `providers`）。
+
+```bash
+# 查看本机已安装的内置 + 本地工作流及启用状态（后端未启动也可用）
+aap workflow list --local
+aap workflow show <workflowId> --local
+
+# 按需选择启用或禁用某个内置/本地工作流（重启 AAP 服务后生效）
+aap workflow disable agent.code-delivery.v1
+aap workflow enable agent.code-delivery.v1
+
+# 安装或移除自定义本地工作流
+aap workflow add ./my-workflow.json --name my-workflow.json
+aap workflow remove local.my-quick-fix.v1
+```
+
+#### 自定义本地 Workflow JSON 示例
+本地 JSON 支持**局部片段**（`t3Providers`、`providers`、`workflows` 均可选），可直接复用内置的 `providers` / `t3Providers`，也可只覆盖本机 T3 实例/模型：
+
+```json
+{
+  "t3Providers": [
+    {
+      "key": "t3-local-fast",
+      "revision": 1,
+      "instance": "claude-dsv41",
+      "model": "deepseek-v4.1-flash",
+      "effort": "medium",
+      "capabilities": ["write_commit", "single_agent"],
+      "singleAgentPolicy": "claude-workspace-deny",
+      "basePrompt": "在隔离工作区完成最小改动并保留验证证据。"
+    }
+  ],
+  "workflows": [
+    {
+      "key": "local.my-quick-fix.v1",
+      "revision": 1,
+      "title": "本机自定义快速修复",
+      "appliesWhen": "本机项目局部修复，单 Agent 可直接验证。",
+      "excludedWhen": "跨服务变更或需要独立评审。",
+      "delivery": "候选提交与逐项验证证据。",
+      "deliveryStep": "quick",
+      "nodes": [
+        {
+          "key": "quick",
+          "stage": "quick",
+          "protocol": 1,
+          "provider": { "key": "code.quick-fix", "revision": 2 },
+          "t3": { "key": "t3-local-fast", "revision": 1 },
+          "needs": []
+        }
+      ]
+    }
+  ]
+}
+```
+
+编写自定义工作流的关键门禁：
+- DAG 必须有唯一入口节点（`needs: []`），`deliveryStep` 必须位于 `nodes` 末尾且阶段为 `quick` 或 `accept`。
+- `stage: "quick"` 为单节点闭环，绑定的 T3 Provider 必须同时声明 `capabilities: ["write_commit", "single_agent"]` 与 `singleAgentPolicy: "claude-workspace-deny"`。
+- 含业务分支（`branches`）的决策节点最多 3 条直接互斥分支；使用 `aap workflow add` 安装后重启 AAP 服务生效。
 
 ---
 

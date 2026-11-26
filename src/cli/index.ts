@@ -56,32 +56,35 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   --json                输出纯 JSON（机器与 Agent 自动化友好）
   -h, --help            查看帮助信息（可与具体命令域组合：aap task --help）
 
-命令域：
-  status [taskId]       终端实时状态 DAG（健康 + 遥测 + 待我决定 + 任务/步骤 DAG）
-                        选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
-  health                健康探针与迁移完整性
-  version               发行版本信息（支持 --local / --all 查看全组件版本）
-  update                统一版本检查、一键升级与回滚：status | check | apply | rollback
-  observability         任务分布、连接池水位与路线图遥测
-  workbench             查看工作台快照
-  workflow              工作流发现：list | show <workflowId>
+命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
+  workflow              工作流目录与本机选择：list [--local|--all] | show <id> [--local] |
+                        enable <id> | disable <id> | add <file> | remove <id>
   task                  任务管理：list | get | submit | tree | trace | routing | rerun-plan |
                         rerun | replan | decide | preview | watch
+  status [taskId]       终端实时状态 DAG（健康 + 遥测 + 待我决定 + 任务/步骤 DAG）
+                        选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
   inbox                 查看「待我决定」收件箱（待审批 + 待验收）
   approval              人工审批：list | decide <approvalId>
   context               共享上下文：list | get | write
+  mcp                   本机 MCP 目录：list | config | install | serve
+  update                统一版本检查、一键升级与回滚：status | check | apply | rollback
+  version               发行版本信息（支持 --local / --all 查看全组件版本）
+  health                健康探针与迁移完整性
+
+命令域（本机服务与运行运维）：
+  service               本机服务启停（Windows、Linux、macOS）：
+                        start [--no-wait] [--wait-ms N] | stop [--no-wait] [--wait-ms N] |
+                        check-config | migrate
   worker                多 Worker 池：list | drain <workerId> | reap
+  observability         任务分布、连接池水位与路线图遥测
+  backup / restore      隔离数据备份与恢复
+
+命令域（AAP 仓库工程专用 — 仅限 AAP 源码仓库内开发/发版使用）：
+  service               build | test | docs-check | harness-check
   rsi                   自迭代治理：status | improvements | roadmap | tracks |
                         audit-proposal | proposals | record-proposal | approve-proposal
-  mcp                   本机 MCP 目录：list | config | install | serve
-  service               本机服务启停（Windows、Linux、macOS）
-                        start [--no-wait] [--wait-ms N] 默认等待本实例就绪
-                        stop  [--no-wait] [--wait-ms N] 默认等待本机监督器停机完成
-                        --no-wait 仅等待本机监督器受理请求
-                        其他子命令：build | test | docs-check | harness-check |
-                        check-config | migrate
   release               不可变发行管理：status | pack | verify | activate | rollback
-  backup / restore      隔离数据备份与恢复
+  workbench             查看工作台快照
 
 Agent 快速闭环（推荐始终加 --json）：
   1. 发现可用工作流与输入 Schema：
@@ -144,29 +147,37 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - decide 省略 --version 与 --sha256 时会自动读取任务当前版本与交付物摘要。
 
 示例：
-  # 只读代码评审
-  aap task submit --workflow agent.code-review.v1 --title "评审最新提交" \\
-    --input '{"projectId":"my-repo","baseSha":"<40位SHA>","targetCommitSha":"<40位SHA>","allowedPaths":["src/"]}' \\
+  # 代码快速修复（单节点闭环）
+  aap task submit --workflow agent.code-quick-fix.v1 --title "修复边界校验" \\
+    --input '{"repository":"my-repo","baseCommit":"<40位SHA>","allowedPaths":["src/"],"originalRequest":"修复空值校验"}' \\
+    --goal '{"objective":"修复空值校验","acceptance":["单测通过"]}' \\
     --wait --timeout-ms 300000 --json
 
-  # 受控隔离编码（不自动 push）
-  aap task submit --workflow agent.code-worktree.v1 --title "补齐文案" \\
-    --input '{"projectId":"my-repo","worktreeLabel":"i18n-fix","allowedPaths":["src/locales/"],"prompt":"补齐缺失翻译并提交"}' \\
+  # 标准代码交付（设计 -> 开发 -> 独立评审 -> 验收）
+  aap task submit --workflow agent.code-delivery.v1 --title "新增导出接口" \\
+    --input '{"repository":"my-repo","baseCommit":"<40位SHA>","allowedPaths":["src/"],"originalRequest":"新增导出接口并兼容旧调用方"}' \\
+    --goal '{"objective":"新增导出接口","acceptance":["接口与回归测试通过"]}' \\
     --wait --timeout-ms 600000 --json
 
   # 预览与验收
   aap task preview <taskId> --json
   aap task decide <taskId> --decision accept --json
 `,
-  workflow: `aap workflow — 工作流发现与输入 Schema 查询
+  workflow: `aap workflow — 工作流发现、本机启用选择与本地工作流管理
 
 用法：
-  aap workflow list [--json]
-  aap workflow show <workflowId> [--json]
-  aap workflow show local.jsonl-summary.v1 --json   # 查看 JSON 格式的 inputSchema
+  aap workflow list [--local|--all] [--json]
+  aap workflow show <workflowId> [--local] [--json]
+  aap workflow enable <workflowId> [--json]
+  aap workflow disable <workflowId> [--json]
+  aap workflow add <file.json> [--name <target.json>] [--json]
+  aap workflow remove <workflowId> [--json]
 
 说明：
-  - 派单前先调用 workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
+  - 产品内置共享工作流随 aap 安装/更新自动同步；本机自定义与覆盖放在 ~/.local/share/aap/workflows/。
+  - 默认 list/show 查询运行中的 AAP 服务；加 --local 或 --all 查看本机已安装的内置+本地目录与启用状态。
+  - enable / disable / add / remove 修改本机目录，重启 AAP 服务后生效。
+  - 派单前先调用 aap workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
 `,
   status: `aap status — 终端实时状态 DAG 观测
 

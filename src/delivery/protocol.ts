@@ -18,7 +18,10 @@ const id = (description: string) => Type.String({ pattern: '^[a-f0-9-]{36}$', de
 
 export const codeDeliveryInput = Type.Object({
   originalRequest: text('发起人的原始需求。保留其中要求兼容的既有行为、边界和约束。'),
-  repository: Type.Literal('aap', { description: '候选改动所在的已登记仓库。' }),
+  repository: Type.String({
+    minLength: 1, maxLength: 120, pattern: '^[A-Za-z0-9._-]+$',
+    description: '候选改动所在的目标仓库标识（如项目名或已登记仓库键）。',
+  }),
   baseCommit: sha('本次隔离工作区的 Git 基线，填写完整 40 位提交 SHA。阶段新产生的提交写在回执 candidateSha。'),
   allowedPaths: Type.Array(Type.String({ minLength: 1, maxLength: 240, pattern: '^[A-Za-z0-9._/-]+$' }), {
     minItems: 1, maxItems: 20, uniqueItems: true,

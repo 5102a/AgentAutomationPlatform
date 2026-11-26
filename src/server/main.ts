@@ -11,17 +11,13 @@ import pg from 'pg';
 import { localBackend, type Claim, type ExecutionBackend } from '@aap/core';
 import { herdrBackend } from '../execution/herdr.ts';
 import { assertSingleAgentProvider, codeDeliveryCapabilities, createT3DeliveryTransport } from '../execution/t3-delivery.ts';
-import { compileDeliveryCatalog, snapshotWorkflow, type T3Provider } from '../delivery/composition.ts';
-import { acceptsDeliveryInput, codeDeliveryInput, CODE_DELIVERY } from '../delivery/protocol.ts';
-import { readSource } from '../mv/source.ts';
-import { mvCapabilities } from '../mv/workflow.ts';
-import { jsonlCapabilities } from '../local/workflow.ts';
-import { llmBriefCapabilities } from '../local/llm-workflow.ts';
-import { leadOrchestrateCapabilities } from '../orchestration/lead.ts';
+import { snapshotWorkflow, type T3Provider } from '../delivery/composition.ts';
+import { loadWorkflowSnapshots } from '../delivery/workflow-catalog.ts';
+import { acceptsDeliveryInput, codeDeliveryInput } from '../delivery/protocol.ts';
 import { RETIRED_WORKFLOWS } from '../orchestration/workflow-registry.ts';
 import {
   DEFAULT_CODE_EFFORT, DEFAULT_CODE_HARNESS, assertCodeReviewOutcome, buildSanitizedHarnessEnv,
-  codeReviewCapabilities, codeWorktreeCapabilities, headlessReviewArgs, markPreserveWorktreeError,
+  headlessReviewArgs, markPreserveWorktreeError,
   type CodeExecuteRequest, type CodeReviewExecutor, type CodeWorkflowExecutor,
 } from '../orchestration/code-workflow.ts';
 import { PgApprovals } from '../postgres/approvals.ts';
@@ -1530,10 +1526,7 @@ async function main(): Promise<void> {
       await runRsi(pool, stop.signal);
     } else {
       const runRoot = process.env.AAP_ACP_RUN_ROOT;
-      // ACP is optional: without AAP_ACP_RUN_ROOT the API/Worker still serve the
-      // non-ACP workflow. Configured machines keep the exact existing behaviour.
       const title = process.env.AAP_SOURCE_TITLE ?? 'ACP 母片';
-      const source = runRoot ? await readSource(runRoot, title) : null;
       const artifactDir = resolve(process.env.AAP_DATA_DIR ?? '.local/data', 'artifacts');
       const tasks = new PgTasks(pool);
       const contexts = new PgSharedContext(pool);
@@ -1544,42 +1537,40 @@ async function main(): Promise<void> {
       // ① 多 Worker 注册表：api 与 worker 都装配同一份仓储，两侧读的是同一批真实
       // `worker_heartbeats` 行，因此运维看到的列表就是 Worker 自己在写的那份。
       const workers = new PgWorkerRegistry(pool);
-      // 受控编码 / 只读评审需要 git 基线与 T3 执行入口；未显式开启时 API 不暴露这两条
-      // 工作流、Worker 也不挂载对应能力，避免在隔离环境里静默接单后卡在执行期。
-      const codeWorkflowEnabled = process.env.AAP_CODE_WORKFLOW_ENABLED === '1';
+      // 工作流统一来自两层目录：仓库共享 workflows/ + 本机 ~/.local/share/aap/workflows/
+      // （同 key 本机覆盖共享；可选 AAP_CODE_DELIVERY_CATALOG 单文件继续兼容叠加）。
+      // 不再装配历史硬编码内置工作流。
+      const endpoint = {
+        home: process.env.AAP_RSI_T3_HOME ?? '',
+        executable: process.env.AAP_RSI_T3_EXE ?? '',
+        cli: process.env.AAP_RSI_T3_CLI ?? '',
+      };
+      const hasDefaultT3Endpoint =
+        isAbsolute(endpoint.home) && isAbsolute(endpoint.executable) && isAbsolute(endpoint.cli);
+      const snapshots = await loadWorkflowSnapshots({
+        env: process.env,
+        ...(hasDefaultT3Endpoint ? { endpoint } : {}),
+      });
       const deliveryEnabled = process.env.AAP_CODE_DELIVERY_ENABLED === '1';
-      const deliveryRoot = process.env.AAP_CODE_DELIVERY_REPO ?? '';
+      const deliveryRoot = process.env.AAP_CODE_DELIVERY_REPO
+        || process.env.AAP_CODE_REPO_ROOT
+        || resolve('.');
       if (deliveryEnabled && (!isAbsolute(deliveryRoot) || (process.env.AAP_EXECUTION_BACKEND ?? 'local') !== 'local')) {
         throw new Error('代码交付需要绝对 AAP_CODE_DELIVERY_REPO 和本机 Worker。');
       }
-      const catalogPath = process.env.AAP_CODE_DELIVERY_CATALOG;
-      if (catalogPath && (!deliveryEnabled || !isAbsolute(catalogPath))) {
-        throw new Error('工作流目录需要启用代码交付并指定绝对路径。');
-      }
-      const endpoint = { home: process.env.AAP_RSI_T3_HOME ?? '',
-        executable: process.env.AAP_RSI_T3_EXE ?? '', cli: process.env.AAP_RSI_T3_CLI ?? '' };
-      const snapshots = catalogPath ? compileDeliveryCatalog(JSON.parse(await readFile(catalogPath, 'utf8')), endpoint) : [];
-      for (const snapshot of snapshots) for (const node of snapshot.nodes) {
-        createT3DeliveryTransport(process.env, node.t3);
-        if (node.t3.singleAgentPolicy) await assertSingleAgentProvider(node.t3.endpoint!.home, node.t3.instance);
-      }
-      const legacyDelivery = deliveryEnabled && !snapshots.some(snapshot => snapshot.key === CODE_DELIVERY);
-      // Keep legacy in-flight steps executable even when the catalogue publishes a replacement.
-      const legacyConfigured = deliveryEnabled && !!process.env.AAP_CODE_DELIVERY_MODEL && !!process.env.AAP_RSI_T3_PROVIDER;
-      const deliveryTransport = legacyDelivery || legacyConfigured ? createT3DeliveryTransport(process.env) : undefined;
-      const composedTransport = catalogPath ? (provider: T3Provider) => createT3DeliveryTransport(process.env, provider) : undefined;
-      // LLM 摘要同理：API 与 Worker 必须看同一个开关，否则派单成功却永远无人领取。
-      const llmBriefEnabled = process.env.AAP_LLM_BRIEF_ENABLED === '1';
       if (mode === 'api') {
         const port = Number(process.env.AAP_PORT ?? DEFAULT_PRODUCTION_PORT);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
-        const app = await createApi(tasks, source, {
+        const app = await createApi(tasks, null, {
           port, artifactDir,
-          contexts, approvals, rerun, traceTree, enableCodeWorkflows: codeWorkflowEnabled,
-          enableCodeDelivery: legacyDelivery,
-          workflows: snapshots.map(snapshot => ({ title: snapshot.title, inputSchema: codeDeliveryInput,
-            flow: snapshotWorkflow(snapshot), accepts: acceptsDeliveryInput })),
-          enableLlmBrief: llmBriefEnabled,
+          contexts, approvals, rerun, traceTree,
+          includeBuiltinWorkflows: false,
+          workflows: snapshots.map(snapshot => ({
+            title: snapshot.title,
+            inputSchema: codeDeliveryInput,
+            flow: snapshotWorkflow(snapshot),
+            accepts: acceptsDeliveryInput,
+          })),
           workers,
           // 只读投影需要独立连接池：它要在自己的连接上开 REPEATABLE READ READ ONLY
           // 事务，不能借用写路径的连接语义。
@@ -1603,38 +1594,35 @@ async function main(): Promise<void> {
           runRoot: resolve(runRoot ?? '.'), title, artifactDir,
           ffmpeg: process.env.AAP_FFMPEG ?? 'ffmpeg', ffprobe: process.env.AAP_FFPROBE ?? 'ffprobe',
         };
-        // 受控编码的隔离工作树与只读评审都以仓库根为基线；执行入口默认 claude-code +
-        // deepseek-v4.1-flash + medium，Windows 上原生启动器要求绝对 pythonw 路径。
-        const repoRoot = process.env.AAP_CODE_REPO_ROOT
-          ? resolve(process.env.AAP_CODE_REPO_ROOT)
-          : resolve('.');
-        const allowedRepoRoots = parseAllowedRepoRoots(process.env.AAP_CODE_ALLOWED_REPOS, repoRoot);
-        const allowDirtyRepoRoot = process.env.AAP_CODE_ALLOW_DIRTY_BASE === '1';
-        // 生产执行器只在开启时构造：缺少执行二进制要在启动期就报错，而不是等到第一个
-        // 编码任务被领取后才发现无法执行。
-        const codeExecutors = codeWorkflowEnabled ? createCodeExecutors(process.env) : null;
+        const allNodesHaveT3 = snapshots.length > 0 && snapshots.every(snapshot =>
+          snapshot.nodes.every(node =>
+            isAbsolute(node.t3.endpoint?.home ?? endpoint.home)
+            && isAbsolute(node.t3.endpoint?.executable ?? endpoint.executable)
+            && isAbsolute(node.t3.endpoint?.cli ?? endpoint.cli),
+          ),
+        );
+        let composedTransport: ((provider: T3Provider) => ReturnType<typeof createT3DeliveryTransport>) | undefined;
+        if (snapshots.length > 0 && (deliveryEnabled || allNodesHaveT3)) {
+          for (const snapshot of snapshots) for (const node of snapshot.nodes) {
+            createT3DeliveryTransport(process.env, node.t3);
+            if (node.t3.singleAgentPolicy) {
+              await assertSingleAgentProvider(node.t3.endpoint?.home ?? endpoint.home, node.t3.instance);
+            }
+          }
+          composedTransport = (provider: T3Provider) => createT3DeliveryTransport(process.env, provider);
+        } else if (snapshots.length > 0) {
+          console.log(JSON.stringify({
+            event: 'worker.t3_not_configured',
+            workflows: snapshots.map(snapshot => snapshot.key),
+            hint: '未配置 AAP_RSI_T3_HOME / AAP_RSI_T3_EXE / AAP_RSI_T3_CLI，Worker 暂不挂载组合代码交付执行能力。',
+          }));
+        }
         const capabilities = new Map([
-          ...(source ? mvCapabilities(source, artifactDir, options) : []),
-          ...jsonlCapabilities(artifactDir),
-          ...(deliveryEnabled ? codeDeliveryCapabilities({ tasks, repoRoot: deliveryRoot, artifactDir,
-            ...(deliveryTransport ? { transport: deliveryTransport } : {}), ...(composedTransport ? { composedTransport } : {}) }) : []),
-          ...leadOrchestrateCapabilities({ tasks, contexts, approvals, rerun, artifactDir }),
-          ...(llmBriefEnabled ? llmBriefCapabilities({
+          ...(composedTransport ? codeDeliveryCapabilities({
+            tasks,
+            repoRoot: resolve(deliveryRoot),
             artifactDir,
-            ...(process.env.AAP_LLM_BRIEF_MODEL ? { defaultModel: process.env.AAP_LLM_BRIEF_MODEL } : {}),
-            ...(process.env.AAP_LLM_ARCHIVE_ROOT ? { devArchiveRoot: resolve(process.env.AAP_LLM_ARCHIVE_ROOT) } : {}),
-          }) : []),
-          // 编码执行与验证门禁是两个量级的时长：会话给 30 分钟，登记检查项给 10 分钟
-          // （`check` / `build` 在真实仓库上就跑这么久），都可用环境变量覆盖。
-          ...(codeExecutors ? codeWorktreeCapabilities({
-            artifactDir, repoRoot, allowedRepoRoots, allowDirtyRepoRoot, contexts,
-            codeExecutor: codeExecutors.codeExecutor,
-            executeTimeoutMs: positiveMs(process.env.AAP_CODE_EXECUTE_TIMEOUT_MS, 30 * 60_000),
-          }) : []),
-          ...(codeExecutors ? codeReviewCapabilities({
-            artifactDir, repoRoot, allowedRepoRoots, allowDirtyRepoRoot, contexts,
-            reviewExecutor: codeExecutors.reviewExecutor,
-            reviewTimeoutMs: positiveMs(process.env.AAP_CODE_REVIEW_TIMEOUT_MS, 30 * 60_000),
+            composedTransport,
           }) : []),
         ]);
         const backend = name === 'herdr'

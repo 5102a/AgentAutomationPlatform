@@ -686,7 +686,7 @@ test('runCli：命令域级 --help 返回子命令详细参数，submit 自动�
     assert.equal(code, EXIT_OK);
     assert.match(io.out, /aap task submit/);
     assert.match(io.out, /--idempotency-key/);
-    assert.match(io.out, /agent\.code-review\.v1/);
+    assert.match(io.out, /agent\.code-quick-fix\.v1/);
   }
 
   const jsonHelp = capture();

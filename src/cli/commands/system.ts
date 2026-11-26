@@ -18,6 +18,12 @@ import { emitResult, renderTable, shortId } from '../format.ts';
 import { resolveTaskId } from '../task-id.ts';
 import { collectLocalVersions } from '../update-engine.ts';
 import { formatLocalVersions } from './update.ts';
+import {
+  deleteLocalWorkflow,
+  readMergedWorkflowCatalog,
+  saveLocalWorkflowFile,
+  setLocalWorkflowEnabled,
+} from '../workflow-store.ts';
 
 /**
  * 系统观测与工作流发现命令域（全部经 `@aap/sdk` 调用）：
@@ -256,10 +262,33 @@ export async function runWorkflowCommand(
   ctx: CliContext,
   action: string | undefined,
   rest: readonly string[],
-  _args: ParsedArgs,
+  args: ParsedArgs,
 ): Promise<void> {
   const sub = action ?? 'list';
+  const localOnly = flagBool(args, 'local', false) || flagBool(args, 'all', false);
+  const sourceLabel = (source: 'builtin' | 'local' | 'override') =>
+    source === 'builtin' ? '内置共享' : source === 'override' ? '本机覆盖' : '本机新增';
+
   if (sub === 'list') {
+    if (localOnly) {
+      const catalog = await readMergedWorkflowCatalog({ env: ctx.env });
+      const table = renderTable(
+        ['工作流 ID', '名称', '来源', '状态'],
+        catalog.workflows.map(w => [w.id, w.title, sourceLabel(w.source), w.enabled ? '已启用' : '已禁用']),
+      );
+      const summary = `共享目录：${catalog.sharedDir ?? '（无）'}\n本机目录：${catalog.localDir ?? '（无）'}\n${table}`;
+      emitResult(
+        ctx,
+        {
+          sharedDir: catalog.sharedDir,
+          localDir: catalog.localDir,
+          disabled: catalog.disabled,
+          workflows: catalog.workflows.map(({ raw: _r, ...meta }) => meta),
+        },
+        summary,
+      );
+      return;
+    }
     const workflows = await ctx.client.listWorkflows();
     const table = renderTable(
       ['工作流 ID', '名称'],
@@ -270,6 +299,31 @@ export async function runWorkflowCommand(
   }
   if (sub === 'show' || sub === 'get') {
     const id = requireArg(rest[0], 'workflowId');
+    if (localOnly) {
+      const catalog = await readMergedWorkflowCatalog({ env: ctx.env });
+      const found = catalog.workflows.find(w => w.id === id);
+      if (!found) {
+        throw new CliUsageError(`本机目录中未找到工作流：${id}。请先运行 aap workflow list --local 查看。`);
+      }
+      const view = {
+        id: found.id,
+        title: found.title,
+        revision: found.revision,
+        source: found.source,
+        enabled: found.enabled,
+        file: found.file,
+        appliesWhen: found.appliesWhen,
+        excludedWhen: found.excludedWhen,
+        delivery: found.delivery,
+        definition: found.raw,
+      };
+      emitResult(
+        ctx,
+        view,
+        `工作流：${found.id}\n名称：${found.title}\n来源：${sourceLabel(found.source)}（${found.enabled ? '已启用' : '已禁用'}）\n文件：${found.file}\n适用场景：${found.appliesWhen}\n不适用：${found.excludedWhen}\n交付物：${found.delivery}`,
+      );
+      return;
+    }
     const workflows = await ctx.client.listWorkflows();
     const found = workflows.find(w => w.id === id);
     if (!found) {
@@ -283,5 +337,44 @@ export async function runWorkflowCommand(
     );
     return;
   }
-  throw new CliUsageError(`未知 workflow 子命令：${sub}。支持：list、show <workflowId>`);
+  if (sub === 'enable' || sub === 'disable') {
+    const id = requireArg(rest[0], 'workflowId');
+    const enable = sub === 'enable';
+    const updated = await setLocalWorkflowEnabled(id, enable, { env: ctx.env });
+    emitResult(
+      ctx,
+      { id, enabled: enable, disabled: updated.disabled, localDir: updated.localDir },
+      `已${enable ? '启用' : '禁用'}工作流：${id}（配置已写入本机目录，重启 AAP 服务后生效）`,
+    );
+    return;
+  }
+  if (sub === 'add' || sub === 'install') {
+    const filePath = requireArg(rest[0], 'filePath');
+    const targetName = flagString(args, 'name');
+    const result = await saveLocalWorkflowFile(filePath, {
+      env: ctx.env,
+      ...(targetName ? { targetName } : {}),
+    });
+    emitResult(
+      ctx,
+      result,
+      `已安装本地工作流到：${result.targetPath}`
+        + (result.workflowIds.length > 0 ? `\n包含工作流：${result.workflowIds.join(', ')}` : '')
+        + '\n重启 AAP 服务后生效。',
+    );
+    return;
+  }
+  if (sub === 'remove' || sub === 'rm') {
+    const id = requireArg(rest[0], 'workflowId');
+    const result = await deleteLocalWorkflow(id, { env: ctx.env });
+    emitResult(
+      ctx,
+      { id, ...result },
+      `已从本机工作流目录移除：${id}\n重启 AAP 服务后生效。`,
+    );
+    return;
+  }
+  throw new CliUsageError(
+    `未知 workflow 子命令：${sub}。支持：list、show <workflowId>、enable <workflowId>、disable <workflowId>、add <filePath>、remove <workflowId>`,
+  );
 }
