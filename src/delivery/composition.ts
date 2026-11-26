@@ -18,12 +18,18 @@ const ref = Type.Object({ key, revision: Type.Integer({ minimum: 1 }) }, { addit
 const capability = Type.Union([Type.Literal('write_commit'), Type.Literal('inspect'), Type.Literal('single_agent')]);
 const capabilities = Type.Array(capability, { minItems: 1, uniqueItems: true });
 const endpointSchema = Type.Object({ home: label, executable: label, cli: label }, { additionalProperties: false });
+const t3OptionValue = Type.Union([
+  Type.String({ minLength: 1, maxLength: 120 }),
+  Type.Boolean(),
+]);
 const t3 = Type.Object({
   ...ref.properties,
   instance: key,
   endpoint: Type.Optional(endpointSchema),
   model: label,
   effort: Type.Optional(key),
+  fast: Type.Optional(Type.Boolean()),
+  options: Type.Optional(Type.Record(key, t3OptionValue)),
   capabilities,
   basePrompt: Type.Optional(prompt),
   singleAgentPolicy: Type.Optional(Type.Literal('claude-workspace-deny')),
@@ -69,6 +75,52 @@ export type WorkflowSnapshot = Omit<Static<typeof workflow>, 'nodes'> & { id: st
 
 export function deliveryDigest(value: unknown): string {
   return createHash('sha256').update(canonicalJson(value)).digest('hex');
+}
+
+/**
+ * 按 T3 Provider 特性解析最终下发给 `t3 thread start` 的 `--option` 键值表：
+ * - Codex / GPT 系列使用 `reasoningEffort`，Claude Code 系列使用 `effort`；
+ * - GPT 模型默认开启 fast（`serviceTier=priority`），显式 `fast: false` 时切回 `default`；
+ * - 非 GPT 模型默认不开启 fast；
+ * - 可通过任务级 `overrideEffort` 在不改配置的前提下灵活覆盖当次思考强度。
+ */
+export function resolveT3ThreadOptions(
+  definition: Pick<T3Provider, 'instance' | 'model' | 'effort' | 'fast' | 'options'>,
+  overrideEffort?: string,
+): Readonly<Record<string, string | boolean>> {
+  const isGpt = /^gpt-/i.test(definition.model);
+  const usesReasoningEffort = isGpt
+    || definition.instance === 'codex'
+    || definition.instance.startsWith('codex-');
+  const resolved: Record<string, string | boolean> = { ...(definition.options ?? {}) };
+
+  const normalizedOverride = overrideEffort?.trim() || undefined;
+  const effectiveEffort = normalizedOverride
+    ?? (typeof resolved.reasoningEffort === 'string' ? resolved.reasoningEffort : undefined)
+    ?? (typeof resolved.effort === 'string' ? resolved.effort : undefined)
+    ?? definition.effort?.trim()
+    ?? undefined;
+
+  if (effectiveEffort) {
+    if (usesReasoningEffort) {
+      resolved.reasoningEffort = effectiveEffort;
+      delete resolved.effort;
+    } else {
+      resolved.effort = effectiveEffort;
+    }
+  }
+
+  if (isGpt) {
+    if (resolved.serviceTier === undefined) {
+      resolved.serviceTier = definition.fast === false ? 'default' : 'priority';
+    }
+  }
+
+  const ordered: Record<string, string | boolean> = {};
+  for (const k of Object.keys(resolved).sort()) {
+    ordered[k] = resolved[k]!;
+  }
+  return ordered;
 }
 
 function refKey(entry: Static<typeof ref>) {

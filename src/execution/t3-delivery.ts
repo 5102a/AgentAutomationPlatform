@@ -8,7 +8,7 @@ import type { PgTasks } from '../postgres/tasks.ts';
 import { assertCommittedCodeChanges, assertGitRepoRoot, readFrozenReview, runCodeVerificationChecks, runGit, runHiddenCommand, toolingEnvironment, type CodeCheckRunner } from '../orchestration/code-workflow.ts';
 import { deliveryInstructions } from '../delivery/instructions.ts';
 import type { CodeReviewScope } from '../delivery/code-review.ts';
-import { branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, publicWorkflowInput, type T3Provider } from '../delivery/composition.ts';
+import { branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, publicWorkflowInput, resolveT3ThreadOptions, type T3Provider } from '../delivery/composition.ts';
 import {
   CODE_DELIVERY, acceptsDeliveryInput, deliveryStages, receiptContract, receiptError,
   type DeliveryAttempt, type DeliveryRole, type StageReceipt,
@@ -23,7 +23,11 @@ export interface DeliveryTransport {
   repair?(workspace: string, thread: string, reason: string, signal: AbortSignal): Promise<void>;
 }
 
-export function createT3DeliveryTransport(env: NodeJS.ProcessEnv, definition?: T3Provider): DeliveryTransport {
+export function createT3DeliveryTransport(
+  env: NodeJS.ProcessEnv,
+  definition?: T3Provider,
+  overrideEffort?: string,
+): DeliveryTransport {
   const executable = definition?.endpoint?.executable ?? env.AAP_RSI_T3_EXE ?? '';
   const cli = definition?.endpoint?.cli ?? env.AAP_RSI_T3_CLI ?? '';
   const provider = definition?.instance ?? env.AAP_RSI_T3_PROVIDER ?? '';
@@ -32,8 +36,17 @@ export function createT3DeliveryTransport(env: NodeJS.ProcessEnv, definition?: T
   if (!isAbsolute(executable) || !isAbsolute(cli) || !provider || !model || !isAbsolute(home)) {
     throw new Error('代码交付需要 T3 可执行文件、CLI、绝对 T3 HOME、已登记 Provider 和 AAP_CODE_DELIVERY_MODEL。');
   }
-  const effort = definition ? definition.effort : env.AAP_CODE_DELIVERY_EFFORT?.trim();
-  const profile = createHash('sha256').update(JSON.stringify([home, provider, model, effort ?? '', ...(definition ? [definition] : [])])).digest('hex');
+  const resolvedOptions = definition
+    ? resolveT3ThreadOptions(definition, overrideEffort)
+    : resolveT3ThreadOptions({
+      instance: provider,
+      model,
+      ...(env.AAP_CODE_DELIVERY_EFFORT?.trim() ? { effort: env.AAP_CODE_DELIVERY_EFFORT.trim() } : {}),
+    }, overrideEffort);
+  const optionArgs = Object.entries(resolvedOptions).flatMap(([k, v]) => ['--option', `${k}=${String(v)}`]);
+  const profile = createHash('sha256')
+    .update(JSON.stringify([home, provider, model, resolvedOptions, ...(definition ? [definition] : [])]))
+    .digest('hex');
   const run = (cwd: string, args: string[], signal: AbortSignal) => runHiddenCommand({
     cwd, program: executable, args: [cli, ...args], timeoutMs: 20_000, signal, label: 'T3 Code',
     env: { ...toolingEnvironment(), T3CODE_HOME: home, ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1' },
@@ -51,7 +64,7 @@ export function createT3DeliveryTransport(env: NodeJS.ProcessEnv, definition?: T
       if (definition?.singleAgentPolicy) await assertSingleAgentProvider(home, provider);
       const output = JSON.parse(await run(cwd, [
         'thread', 'start', '--json', '--title', label, '--provider', provider, '--model', model,
-        ...(effort ? ['--option', 'effort=' + effort] : []), project, message,
+        ...optionArgs, project, message,
       ], signal)) as Thread;
       if (!output.threadId) throw new Error('T3 未返回线程 ID。');
       return output.threadId;
@@ -96,7 +109,7 @@ const singleAgentSettings = JSON.stringify({ permissions: { deny: [
 
 export function codeDeliveryCapabilities(options: {
   tasks: PgTasks; repoRoot: string; artifactDir: string; transport?: DeliveryTransport;
-  composedTransport?: (provider: T3Provider) => DeliveryTransport;
+  composedTransport?: (provider: T3Provider, overrideEffort?: string) => DeliveryTransport;
   pollMs?: number; waitMs?: number;
   checkRunner?: CodeCheckRunner;
 }): Map<string, Capability> {
@@ -109,9 +122,10 @@ export function codeDeliveryCapabilities(options: {
     const snapshot = composed ? pinnedSnapshot(claim.input) : undefined;
     const node = snapshot?.nodes.find(node => node.key === claim.key);
     if (composed && (!node || node.stage !== stage)) throw new Error('阶段缺少已固定的执行配置。');
-    const transport = node ? options.composedTransport!(node.t3) : options.transport!;
     const input = snapshot ? publicWorkflowInput(claim.input) : claim.input;
     if (!acceptsDeliveryInput(input) || !claim.goal) throw new Error('代码交付需要有效的任务单及仓库基线。');
+    const overrideEffort = input.stageEffort?.[claim.key] ?? input.stageEffort?.[stage];
+    const transport = node ? options.composedTransport!(node.t3, overrideEffort) : options.transport!;
     const goal = claim.goal as unknown as GoalSpec;
     const prior = await options.tasks.deliveryCheckpoint(claim);
     const upstreams = Object.fromEntries(Object.entries(claim.upstreams).flatMap(([key, entry]) =>

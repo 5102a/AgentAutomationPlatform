@@ -129,6 +129,7 @@ aap workflow remove local.my-quick-fix.v1
 编写自定义工作流的关键门禁：
 - DAG 必须有唯一入口节点（`needs: []`），`deliveryStep` 必须位于 `nodes` 末尾且阶段为 `quick` 或 `accept`。
 - `stage: "quick"` 为单节点闭环，绑定的 T3 Provider 必须同时声明 `capabilities: ["write_commit", "single_agent"]` 与 `singleAgentPolicy: "claude-workspace-deny"`。
+- 思考强度与 Fast 开关支持三层配置：① 内置共享默认路由（GPT-6.2 Sol 默认 `reasoningEffort=high` + `serviceTier=priority`；Gemini 4 Neon 默认 `effort=high`；DeepSeek 4.1 Flash 快修 `effort=high` / 复测 `effort=low`）；② 本机 `~/.local/share/aap/workflows/` 通过 `t3Providers` 的 `effort` / `fast` / `options` 持久化覆盖；③ 单次派单在 `--input` 中传可选 `stageEffort`（如 `{"design":"xhigh","review":"xhigh"}`）动态覆写当次任务的阶段思考强度。
 - 含业务分支（`branches`）的决策节点最多 3 条直接互斥分支；使用 `aap workflow add` 安装后重启 AAP 服务生效。
 
 ---

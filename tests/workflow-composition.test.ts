@@ -6,7 +6,7 @@ import { basename, dirname, join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
 import { createClient } from '@aap/sdk';
-import { compileDeliveryCatalog, QUICK_FIX, snapshotWorkflow, type WorkflowSnapshot } from '../src/delivery/composition.ts';
+import { compileDeliveryCatalog, QUICK_FIX, resolveT3ThreadOptions, snapshotWorkflow, type WorkflowSnapshot } from '../src/delivery/composition.ts';
 import {
   inspectWorkflowCatalog,
   installLocalWorkflowFile,
@@ -317,13 +317,54 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
     const afterRemove = await inspectWorkflowCatalog({ sharedDir, localDir, extraCatalogFile: null });
     assert.equal(afterRemove.workflows.find(w => w.id === 'local.custom-fix.v1'), undefined);
 
-    // 通用产品契约允许非 aap 仓库标识
+    // 通用产品契约允许非 aap 仓库标识与任务级 stageEffort 动态覆写
     assert.equal(acceptsDeliveryInput({
       originalRequest: '通用仓库修复',
       repository: 'my-business-repo',
       baseCommit: 'a'.repeat(40),
       allowedPaths: ['src/app.ts'],
+      stageEffort: { design: 'xhigh', review: 'xhigh', quick: 'low' },
     }), true);
+
+    // 验证 T3 智能路由选项解析：GPT 默认开 fast + reasoningEffort，非 GPT 不开 fast + effort，支持任务级覆写
+    assert.deepEqual(
+      resolveT3ThreadOptions({ instance: 'codex', model: 'gpt-6.2-sol', effort: 'high' }),
+      { reasoningEffort: 'high', serviceTier: 'priority' },
+    );
+    assert.deepEqual(
+      resolveT3ThreadOptions({ instance: 'codex', model: 'gpt-6.2-sol', effort: 'high', fast: false }),
+      { reasoningEffort: 'high', serviceTier: 'default' },
+    );
+    assert.deepEqual(
+      resolveT3ThreadOptions({ instance: 'codex', model: 'gpt-6.2-sol', effort: 'high' }, 'xhigh'),
+      { reasoningEffort: 'xhigh', serviceTier: 'priority' },
+    );
+    assert.deepEqual(
+      resolveT3ThreadOptions({ instance: 'claude-gemini4-neon', model: 'opendesign-gemini-4-neon', effort: 'high' }),
+      { effort: 'high' },
+    );
+    assert.deepEqual(
+      resolveT3ThreadOptions({ instance: 'claude-dsv41', model: 'deepseek-v4.1-flash', effort: 'high' }, 'low'),
+      { effort: 'low' },
+    );
+
+    // 验证仓库内置共享工作流的默认智能路由绑定
+    const sharedDelivery = sharedSnapshots.find(item => item.key === CODE_DELIVERY)!;
+    const nodeByKey = new Map(sharedDelivery.nodes.map(n => [n.key, n]));
+    assert.equal(nodeByKey.get('design')?.t3.instance, 'codex');
+    assert.equal(nodeByKey.get('design')?.t3.model, 'gpt-6.2-sol');
+    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('design')!.t3), { reasoningEffort: 'high', serviceTier: 'priority' });
+    assert.equal(nodeByKey.get('develop-direct')?.t3.instance, 'claude-gemini4-neon');
+    assert.equal(nodeByKey.get('develop-direct')?.t3.model, 'opendesign-gemini-4-neon');
+    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('develop-direct')!.t3), { effort: 'high' });
+    assert.equal(nodeByKey.get('verify-compatible')?.t3.instance, 'claude-dsv41');
+    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('verify-compatible')!.t3), { effort: 'low' });
+    assert.equal(nodeByKey.get('review')?.t3.instance, 'codex');
+    assert.equal(nodeByKey.get('accept')?.t3.instance, 'claude-gemini4-neon');
+    const sharedQuick = sharedSnapshots.find(item => item.key === QUICK_FIX)!;
+    assert.equal(sharedQuick.nodes[0]?.t3.instance, 'claude-dsv41');
+    assert.equal(sharedQuick.nodes[0]?.t3.model, 'deepseek-v4.1-flash');
+    assert.deepEqual(resolveT3ThreadOptions(sharedQuick.nodes[0]!.t3), { effort: 'high' });
 
     const empty = await loadWorkflowSnapshots({
       sharedDir: join(temp, 'non-existent-shared'),

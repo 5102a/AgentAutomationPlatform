@@ -31,6 +31,19 @@ export const codeDeliveryInput = Type.Object({
     source: text('补充资料、历史回执或原始记录的出处。'),
     excerpt: text('与目标、约束或执行有关的上下文。额外测试属于 evidence，验收编号由 goal.acceptance 决定。'),
   }, { additionalProperties: false }), { maxItems: 8, description: '带出处的补充事实、示例和历史证据。' })),
+  stageEffort: Type.Optional(Type.Record(
+    Type.String({ pattern: '^[a-zA-Z0-9][a-zA-Z0-9._-]{0,79}$' }),
+    Type.Union([
+      Type.Literal('none'),
+      Type.Literal('low'),
+      Type.Literal('medium'),
+      Type.Literal('high'),
+      Type.Literal('xhigh'),
+      Type.Literal('max'),
+      Type.Literal('ultra'),
+    ]),
+    { description: '可选：按节点名或阶段名（如 design / develop / review / accept / quick）覆写本次任务的思考强度。' },
+  )),
 }, { additionalProperties: false, description: '代码交付的业务输入。问题目标、验收标准和边界约束通过同级 goal 提交。' });
 
 export function acceptsDeliveryInput(input: unknown): input is Static<typeof codeDeliveryInput> {

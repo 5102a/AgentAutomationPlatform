@@ -1,29 +1,81 @@
 {
   "t3Providers": [
     {
-      "key": "t3-code-standard",
+      "key": "t3-design-gpt",
       "revision": 1,
-      "instance": "claude-dsv41",
-      "model": "deepseek-v4.1-flash",
+      "instance": "codex",
+      "model": "gpt-6.2-sol",
       "effort": "high",
+      "fast": true,
+      "options": {
+        "reasoningEffort": "high",
+        "serviceTier": "priority"
+      },
+      "capabilities": [
+        "inspect"
+      ],
+      "basePrompt": "在只读隔离工作区分析调用方与边界兼容性，给出清晰方案与验证计划。保留证据。"
+    },
+    {
+      "key": "t3-review-gpt",
+      "revision": 1,
+      "instance": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "high",
+      "fast": true,
+      "options": {
+        "reasoningEffort": "high",
+        "serviceTier": "priority"
+      },
+      "capabilities": [
+        "inspect"
+      ],
+      "basePrompt": "在只读环境独立交叉评审候选提交，重点排查 P0 缺陷、契约回归与边界遗漏。"
+    },
+    {
+      "key": "t3-develop-neon",
+      "revision": 1,
+      "instance": "claude-gemini4-neon",
+      "model": "opendesign-gemini-4-neon",
+      "effort": "high",
+      "options": {
+        "effort": "high"
+      },
       "capabilities": [
         "write_commit",
         "inspect"
       ],
-      "basePrompt": "在分配的隔离工作区操作。Windows 命令使用隐藏入口。保留验证证据。"
+      "basePrompt": "在分配的隔离工作区操作。Windows 命令使用隐藏入口。严格按验收标准保留实测证据。"
     },
     {
-      "key": "t3-code-single",
+      "key": "t3-quick-flash",
       "revision": 1,
       "instance": "claude-dsv41",
       "model": "deepseek-v4.1-flash",
-      "effort": "medium",
+      "effort": "high",
+      "options": {
+        "effort": "high"
+      },
       "capabilities": [
         "write_commit",
         "single_agent"
       ],
       "singleAgentPolicy": "claude-workspace-deny",
-      "basePrompt": "在分配的隔离工作区直接完成任务。使用隐藏入口，保留验证证据。"
+      "basePrompt": "在分配的隔离工作区直接完成最小修改与本地验证。使用隐藏入口，保留验证证据。"
+    },
+    {
+      "key": "t3-verify-flash",
+      "revision": 1,
+      "instance": "claude-dsv41",
+      "model": "deepseek-v4.1-flash",
+      "effort": "low",
+      "options": {
+        "effort": "low"
+      },
+      "capabilities": [
+        "inspect"
+      ],
+      "basePrompt": "在只读环境按清单运行兼容性与回归验证并如实记录结果。"
     }
   ],
   "providers": [
@@ -38,7 +90,7 @@
         "single_agent"
       ],
       "defaultT3": {
-        "key": "t3-code-single",
+        "key": "t3-quick-flash",
         "revision": 1
       },
       "verifyChecks": []
@@ -53,7 +105,7 @@
         "inspect"
       ],
       "defaultT3": {
-        "key": "t3-code-standard",
+        "key": "t3-design-gpt",
         "revision": 1
       }
     },
@@ -67,7 +119,7 @@
         "write_commit"
       ],
       "defaultT3": {
-        "key": "t3-code-standard",
+        "key": "t3-develop-neon",
         "revision": 1
       },
       "verifyChecks": []
@@ -82,7 +134,7 @@
         "write_commit"
       ],
       "defaultT3": {
-        "key": "t3-code-standard",
+        "key": "t3-develop-neon",
         "revision": 1
       },
       "verifyChecks": []
@@ -97,7 +149,7 @@
         "inspect"
       ],
       "defaultT3": {
-        "key": "t3-code-standard",
+        "key": "t3-verify-flash",
         "revision": 1
       }
     },
@@ -111,7 +163,7 @@
         "inspect"
       ],
       "defaultT3": {
-        "key": "t3-code-standard",
+        "key": "t3-review-gpt",
         "revision": 1
       }
     },
@@ -125,7 +177,7 @@
         "inspect"
       ],
       "defaultT3": {
-        "key": "t3-code-standard",
+        "key": "t3-develop-neon",
         "revision": 1
       }
     }

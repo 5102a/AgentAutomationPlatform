@@ -1601,7 +1601,7 @@ async function main(): Promise<void> {
             && isAbsolute(node.t3.endpoint?.cli ?? endpoint.cli),
           ),
         );
-        let composedTransport: ((provider: T3Provider) => ReturnType<typeof createT3DeliveryTransport>) | undefined;
+        let composedTransport: ((provider: T3Provider, overrideEffort?: string) => ReturnType<typeof createT3DeliveryTransport>) | undefined;
         if (snapshots.length > 0 && (deliveryEnabled || allNodesHaveT3)) {
           for (const snapshot of snapshots) for (const node of snapshot.nodes) {
             createT3DeliveryTransport(process.env, node.t3);
@@ -1609,7 +1609,8 @@ async function main(): Promise<void> {
               await assertSingleAgentProvider(node.t3.endpoint?.home ?? endpoint.home, node.t3.instance);
             }
           }
-          composedTransport = (provider: T3Provider) => createT3DeliveryTransport(process.env, provider);
+          composedTransport = (provider: T3Provider, overrideEffort?: string) =>
+            createT3DeliveryTransport(process.env, provider, overrideEffort);
         } else if (snapshots.length > 0) {
           console.log(JSON.stringify({
             event: 'worker.t3_not_configured',
