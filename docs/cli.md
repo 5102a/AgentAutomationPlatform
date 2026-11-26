@@ -118,7 +118,7 @@ aap service build | test | docs-check | harness-check | check-config | migrate [
 aap release status | pack | verify | activate | rollback [options] [--json]
 aap update status [--json]
 aap update check [--source github|local|git] [--version <tag>] [--repo <owner/repo>] [--only <list>] [--json]
-aap update [apply] [--source github|local|git] [--version <tag>] [--manifest <path>] [--only <cli,mcp,extension,native-host>] [--client <Agent|all>] [--dry-run] [--force] [--json]
+aap update [apply] [--source github|local|git] [--version <tag>] [--manifest <path>] [--only <cli,mcp,extension,native-host,skill>] [--client <Agent|all>] [--dry-run] [--force] [--json]
 aap update rollback [--to <release>] [--json]
 aap backup --out <dir> [--json]
 aap restore --from <dir> --artifacts <dir> [--json]

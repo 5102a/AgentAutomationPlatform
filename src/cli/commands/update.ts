@@ -49,6 +49,13 @@ export function formatLocalVersions(local: LocalVersionSnapshot): string {
       : '仅源码目录',
   ]);
   rows.push([
+    'skill:aap',
+    local.skill.aap.installedVersion ?? local.skill.aap.repoVersion ?? '-',
+    local.skill.aap.installedVersion
+      ? `已同步 (${local.skill.aap.currentDir})`
+      : '仅源码目录',
+  ]);
+  rows.push([
     'native-host',
     `proto-v${local.nativeHost.protocolVersion}`,
     `${local.nativeHost.registered ? '已注册' : '未注册'} · ${local.nativeHost.scriptSha256 ? shortId(local.nativeHost.scriptSha256, 12) : '-'}`,
@@ -153,6 +160,7 @@ export async function runUpdateCommand(
     ...(dryRun ? [] : [
       `快照目录：${result.snapshotDir}`,
       ...(result.cliBinPath ? [`独立 CLI 入口：${result.globalCliLink ?? result.cliBinPath}`] : []),
+      ...(result.skillLinks?.length ? [`全局 Skill 软链：${result.skillLinks.join(', ')}`] : []),
       ...result.extensionReloads.map(item =>
         `扩展重载 [${item.provider}]：${item.reloaded ? '已自动触发' : `未自动重载（${item.reason ?? '未知原因'}）`}`,
       ),

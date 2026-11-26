@@ -14,8 +14,8 @@ const DEFAULT_UPDATE_REPO = '5102a/AgentAutomationPlatform';
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const CLI_SHIM_MARKER = '# AAP-MANAGED-CLI-SHIM';
 
-export type UpdateComponent = 'cli' | 'mcp' | 'extension' | 'native-host';
-export const ALL_UPDATE_COMPONENTS: readonly UpdateComponent[] = ['cli', 'mcp', 'extension', 'native-host'];
+export type UpdateComponent = 'cli' | 'mcp' | 'extension' | 'native-host' | 'skill';
+export const ALL_UPDATE_COMPONENTS: readonly UpdateComponent[] = ['cli', 'mcp', 'extension', 'native-host', 'skill'];
 
 export interface ReleaseAssetEntry {
   readonly version: string;
@@ -37,6 +37,7 @@ export interface ReleaseManifest {
     readonly cli: ReleaseAssetEntry;
     readonly mcp: Readonly<Record<string, ReleaseAssetEntry>>;
     readonly extension: Readonly<Record<string, ReleaseAssetEntry>>;
+    readonly skill?: Readonly<Record<string, ReleaseAssetEntry>>;
     readonly nativeHost: {
       readonly protocolVersion: number;
       readonly scriptSha256: string;
@@ -58,6 +59,7 @@ export interface UpdateState {
       readonly cli: string;
       readonly mcp: Readonly<Record<string, string>>;
       readonly extension: Readonly<Record<string, string>>;
+      readonly skill?: Readonly<Record<string, string>>;
       readonly nativeHostSha256: string;
     };
   };
@@ -74,6 +76,13 @@ export interface LocalVersionSnapshot {
   readonly mcp: Readonly<Record<string, { readonly version: string; readonly dir: string; readonly entry: string }>>;
   readonly extension: {
     readonly stagehand: {
+      readonly repoVersion: string | null;
+      readonly installedVersion: string | null;
+      readonly currentDir: string;
+    };
+  };
+  readonly skill: {
+    readonly aap: {
       readonly repoVersion: string | null;
       readonly installedVersion: string | null;
       readonly currentDir: string;
@@ -120,6 +129,7 @@ export interface UpdateApplyResult {
   readonly extensionCurrentDir: string;
   readonly cliBinPath?: string;
   readonly globalCliLink?: string;
+  readonly skillLinks?: readonly string[];
   readonly plan: readonly ComponentPlanItem[];
   readonly applied: readonly string[];
   readonly extensionReloads: readonly ExtensionReloadAttempt[];
@@ -275,6 +285,12 @@ export async function collectLocalVersions(options: {
   const currentExtDir = join(updateHome, 'extensions', 'stagehand', 'current');
   const installedExtManifest = await readJsonOptional<{ version?: string }>(join(currentExtDir, 'manifest.json'));
 
+  const repoSkillMeta = await readJsonOptional<{ version?: string }>(
+    join(repoRoot, 'skills/aap/skill.json'),
+  );
+  const currentSkillDir = join(updateHome, 'skills', 'aap', 'current');
+  const installedSkillMeta = await readJsonOptional<{ version?: string }>(join(currentSkillDir, 'skill.json'));
+
   const nativeHostScript = join(repoRoot, 'mcp/browser_task/stagehand-native-host.mjs');
   const scriptSha256 = await pathExists(nativeHostScript)
     ? await sha256File(nativeHostScript)
@@ -293,6 +309,13 @@ export async function collectLocalVersions(options: {
         repoVersion: repoExtManifest?.version ?? null,
         installedVersion: installedExtManifest?.version ?? null,
         currentDir: currentExtDir,
+      },
+    },
+    skill: {
+      aap: {
+        repoVersion: repoSkillMeta?.version ?? null,
+        installedVersion: installedSkillMeta?.version ?? null,
+        currentDir: currentSkillDir,
       },
     },
     nativeHost: {
@@ -432,6 +455,7 @@ export async function fetchGitHubRelease(options: {
         registerAsset(manifest.components.cli.asset);
         for (const item of Object.values(manifest.components.mcp)) registerAsset(item.asset);
         for (const item of Object.values(manifest.components.extension)) registerAsset(item.asset);
+        for (const item of Object.values(manifest.components.skill ?? {})) registerAsset(item.asset);
         return { manifest, assets: directAssets };
       }
     }
@@ -509,6 +533,19 @@ export function planUpdate(
         fromVersion: currentVer,
         toVersion: extEntry.version,
         action: classify(currentVer, extEntry.version),
+      });
+    }
+  }
+  if (selected.has('skill')) {
+    for (const [name, entry] of Object.entries(target.components.skill ?? {})) {
+      const currentVer = name === 'aap'
+        ? (local.skill.aap.installedVersion ?? local.skill.aap.repoVersion)
+        : (local.activeUpdate?.components.skill?.[name] ?? null);
+      plan.push({
+        component: `skill:${name}`,
+        fromVersion: currentVer,
+        toVersion: entry.version,
+        action: classify(currentVer, entry.version),
       });
     }
   }
@@ -646,6 +683,43 @@ export async function switchPlatformAndInstallShim(
   return { cliBinPath: shPath, ...(globalCliLink ? { globalCliLink } : {}) };
 }
 
+const GLOBAL_SKILL_ROOTS = [
+  ['.agents', 'skills'],
+  ['.claude', 'skills'],
+  ['.codex', 'skills'],
+  ['.gemini', 'config', 'skills'],
+  ['.pi', 'agent', 'skills'],
+  ['.omp', 'agent', 'skills'],
+] as const;
+
+export async function linkGlobalSkillDirs(
+  skillName: string,
+  currentSkillDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<readonly string[]> {
+  if (env.AAP_SKIP_GLOBAL_BIN === '1') return [];
+  const home = homedir();
+  const linked: string[] = [];
+  for (const segments of GLOBAL_SKILL_ROOTS) {
+    const parent = join(home, ...segments);
+    const parentExists = await stat(parent).then(info => info.isDirectory(), () => false);
+    if (!parentExists) continue;
+    const targetLink = join(parent, skillName);
+    const existing = await lstat(targetLink).catch(() => null);
+    let canReplace = !existing;
+    if (existing?.isSymbolicLink()) {
+      const dest = await readlink(targetLink).catch(() => '');
+      if (dest === currentSkillDir || dest.endsWith(`/skills/${skillName}/current`) || dest.endsWith(`\\skills\\${skillName}\\current`)) {
+        canReplace = true;
+      }
+    }
+    if (!canReplace) continue;
+    await switchSymlinkAtomic(currentSkillDir, targetLink);
+    linked.push(targetLink);
+  }
+  return linked;
+}
+
 async function syncDirectoryAtomic(sourceDir: string, targetDir: string): Promise<void> {
   await mkdir(dirname(targetDir), { recursive: true });
   const staging = `${targetDir}.staging-${process.pid}-${Date.now()}`;
@@ -766,6 +840,18 @@ export async function checkUpdate(options: {
             sha256: '',
           },
         },
+        ...(local.skill.aap.repoVersion
+          ? {
+              skill: {
+                aap: {
+                  version: local.skill.aap.repoVersion,
+                  asset: '',
+                  bytes: 0,
+                  sha256: '',
+                },
+              },
+            }
+          : {}),
         nativeHost: {
           protocolVersion: local.nativeHost.protocolVersion,
           scriptSha256: local.nativeHost.scriptSha256 ?? '',
@@ -929,6 +1015,13 @@ export async function applyUpdate(options: {
       await extractTarGz(archive, join(stagingSnapshot, 'extensions', 'stagehand'));
       applied.push(`extension:stagehand@${extEntry.version}`);
     }
+    if (selected.has('skill')) {
+      for (const [name, entry] of Object.entries(targetManifest.components.skill ?? {})) {
+        const archive = await prepareAsset(entry);
+        await extractTarGz(archive, join(stagingSnapshot, 'skills', name));
+        applied.push(`skill:${name}@${entry.version}`);
+      }
+    }
     await writeFile(join(stagingSnapshot, 'release-manifest.json'), `${JSON.stringify(targetManifest, null, 2)}\n`, 'utf8');
 
     // 2. 落盘不可变快照（不覆盖已有同名快照）
@@ -957,6 +1050,19 @@ export async function applyUpdate(options: {
           `Chrome 扩展已同步至 ${extensionCurrentDir}（v${targetManifest.components.extension.stagehand?.version ?? ''}）。`
           + '如 Chrome 尚未自动重载，请打开 chrome://extensions 点击刷新（首次使用可改为加载该固定目录）。',
         );
+      }
+    }
+
+    // 3.5 同步 AAP 产品使用指南 Skill 到固定目录并软链至各 Agent 全局 skills 目录
+    const skillLinks: string[] = [];
+    if (selected.has('skill')) {
+      for (const name of Object.keys(targetManifest.components.skill ?? {})) {
+        const snapSkillDir = join(snapshotDir, 'skills', name);
+        if (!await pathExists(snapSkillDir)) continue;
+        const currentSkillDir = join(updateHome, 'skills', name, 'current');
+        await syncDirectoryAtomic(snapSkillDir, currentSkillDir);
+        const linked = await linkGlobalSkillDirs(name, currentSkillDir, env);
+        skillLinks.push(...linked);
       }
     }
 
@@ -1018,6 +1124,9 @@ export async function applyUpdate(options: {
         cli: targetManifest.components.cli.version,
         mcp: Object.fromEntries(Object.entries(targetManifest.components.mcp).map(([k, v]) => [k, v.version])),
         extension: Object.fromEntries(Object.entries(targetManifest.components.extension).map(([k, v]) => [k, v.version])),
+        ...(targetManifest.components.skill
+          ? { skill: Object.fromEntries(Object.entries(targetManifest.components.skill).map(([k, v]) => [k, v.version])) }
+          : {}),
         nativeHostSha256: targetManifest.components.nativeHost.scriptSha256,
       },
     };
@@ -1049,6 +1158,7 @@ export async function applyUpdate(options: {
       extensionCurrentDir,
       ...(cliBinPath ? { cliBinPath } : {}),
       ...(globalCliLink ? { globalCliLink } : {}),
+      ...(skillLinks.length > 0 ? { skillLinks } : {}),
       plan,
       applied,
       extensionReloads,
@@ -1118,6 +1228,14 @@ export async function rollbackUpdate(options: {
     if (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded)) {
       manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
     }
+  }
+  const skillSnapshotBase = join(target.snapshotDir, 'skills');
+  const skillEntries = await readdir(skillSnapshotBase, { withFileTypes: true }).catch(() => []);
+  for (const entry of skillEntries) {
+    if (!entry.isDirectory()) continue;
+    const currentSkillDir = join(updateHome, 'skills', entry.name, 'current');
+    await syncDirectoryAtomic(join(skillSnapshotBase, entry.name), currentSkillDir);
+    await linkGlobalSkillDirs(entry.name, currentSkillDir, env);
   }
   const targetNativeSetup = join(target.snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
   const browserConfig = resolveBrowserConfigPath(env);

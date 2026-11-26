@@ -187,7 +187,35 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
     const extAsset = `aap-extension-stagehand-${extVersion}.tar.gz`;
     const extMeta = await createTarGz(extStage, join(resolvedOut, extAsset));
 
-    // 4. Native Host 脚本摘要
+    // 4. 打包 AAP 产品使用指南 Skill（skills/aap）
+    const skillComponents = {};
+    const skillsRoot = join(resolvedRoot, 'skills');
+    const skillDirs = await readdir(skillsRoot, { withFileTypes: true }).catch(() => []);
+    for (const entry of skillDirs) {
+      if (!entry.isDirectory()) continue;
+      const skillDir = join(skillsRoot, entry.name);
+      const skillJsonPath = join(skillDir, 'skill.json');
+      if (!await pathExists(skillJsonPath)) continue;
+      const skillMetaJson = JSON.parse(await readFile(skillJsonPath, 'utf8'));
+      const skillName = skillMetaJson.name || entry.name;
+      const skillVersion = skillMetaJson.version;
+      if (typeof skillVersion !== 'string' || !SEMVER.test(skillVersion)) {
+        throw new Error(`产品 Skill ${skillName} 版本号无效：${skillVersion}`);
+      }
+      const skillStage = join(stageBase, `skill-${skillName}`);
+      await mkdir(skillStage, { recursive: true });
+      await cp(skillDir, skillStage, { recursive: true, dereference: false });
+      const skillAsset = `aap-skill-${skillName}-${skillVersion}.tar.gz`;
+      const skillMeta = await createTarGz(skillStage, join(resolvedOut, skillAsset));
+      skillComponents[skillName] = {
+        version: skillVersion,
+        asset: skillAsset,
+        bytes: skillMeta.bytes,
+        sha256: skillMeta.sha256,
+      };
+    }
+
+    // 5. Native Host 脚本摘要
     const nativeHostScript = join(resolvedRoot, 'mcp/browser_task/stagehand-native-host.mjs');
     const nativeHostSha256 = await sha256File(nativeHostScript);
 
@@ -214,6 +242,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
             sha256: extMeta.sha256,
           },
         },
+        skill: skillComponents,
         nativeHost: {
           protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
           scriptSha256: nativeHostSha256,
@@ -252,6 +281,9 @@ export async function verifyBundle(bundleDir) {
   }
   for (const [name, item] of Object.entries(manifest.components.extension ?? {})) {
     collectAsset(`extension:${name}`, item);
+  }
+  for (const [name, item] of Object.entries(manifest.components.skill ?? {})) {
+    collectAsset(`skill:${name}`, item);
   }
 
   for (const asset of assets) {

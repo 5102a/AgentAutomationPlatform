@@ -50,6 +50,7 @@ test('collectLocalVersions 与 aap version --local：离线读取全组件版本
     assert.ok(local.mcp.aap_browser_use);
     assert.match(local.mcp.aap_browser_use.version, /^\d+\.\d+\.\d+/);
     assert.match(local.extension.stagehand.repoVersion ?? '', /^\d+\.\d+\.\d+/);
+    assert.match(local.skill.aap.repoVersion ?? '', /^\d+\.\d+\.\d+/);
     assert.equal(local.nativeHost.protocolVersion, 1);
 
     const io = capture();
@@ -79,10 +80,11 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
     assert.ok(manifest.components.cli.sha256.length === 64);
     assert.ok(manifest.components.mcp.aap_browser_use);
     assert.ok(manifest.components.extension.stagehand);
+    assert.ok(manifest.components.skill?.aap);
 
     const verified = await verifyBundle(bundleDir);
     assert.equal(verified.ok, true);
-    assert.ok(verified.verifiedAssets >= 3);
+    assert.ok(verified.verifiedAssets >= 4);
 
     // 篡改扩展资产字节后，verifyBundle 必须 fail-closed
     const extAssetPath = join(bundleDir, manifest.components.extension.stagehand.asset);
@@ -150,6 +152,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
         manifest.components.cli.asset,
         ...Object.values(manifest.components.mcp).map(m => m.asset),
         ...Object.values(manifest.components.extension).map(e => e.asset),
+        ...Object.values(manifest.components.skill ?? {}).map(s => s.asset),
       ];
       return {
         tag_name: tag,
@@ -223,11 +226,11 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     );
     serveTamperedAsset = false;
 
-    // 正常安装 v1.0.1（仅 cli + extension，避免测试期间重复跑 npm ci）
+    // 正常安装 v1.0.1（仅 cli + extension + skill，避免测试期间重复跑 npm ci）
     const appliedV1 = await applyUpdate({
       source: 'github',
       version: 'v1.0.1',
-      only: ['cli', 'extension'],
+      only: ['cli', 'extension', 'skill'],
       env: testEnv,
       apiBaseUrl,
     });
@@ -235,6 +238,8 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.equal(appliedV1.extensionReloads.length, 1);
     assert.equal(appliedV1.extensionReloads[0]?.reloaded, true);
     assert.equal(reloadCount, 1);
+    const installedSkill = await readFile(join(updateHome, 'skills', 'aap', 'current', 'SKILL.md'), 'utf8');
+    assert.match(installedSkill, /name:\s*aap/);
 
     // 升级到 v1.0.2
     const appliedV2 = await applyUpdate({

@@ -106,12 +106,12 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap mcp install --all [--client <Agent|all>]
   aap mcp serve <名称>
 `,
-  update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / Native Host）
+  update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / 产品 Skill / Native Host）
 
 用法：
   aap update status [--json]
   aap update check [--source github|local|git] [--version <tag>] [--repo <owner/repo>]
-                   [--manifest <path>] [--only <cli,mcp,extension,native-host>] [--json]
+                   [--manifest <path>] [--only <cli,mcp,extension,native-host,skill>] [--json]
   aap update [apply] [--source github|local|git] [--version <tag>] [--repo <owner/repo>]
                      [--manifest <path>] [--only <list>] [--client <Agent|all>]
                      [--dry-run] [--force] [--skip-build] [--json]
