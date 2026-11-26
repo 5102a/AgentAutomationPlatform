@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { cp, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
@@ -306,16 +306,48 @@ export async function resolveGitHubRepo(
   throw new Error('无法自动解析 GitHub 仓库，请通过 --repo <owner/repo> 或环境变量 AAP_UPDATE_REPO 指定。');
 }
 
-async function resolveGitHubToken(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+async function readGitCredentialToken(repo: string): Promise<string | undefined> {
+  return new Promise(resolveToken => {
+    const child = spawn('git', ['credential', 'fill'], {
+      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
+      windowsHide: true,
+      stdio: ['pipe', 'pipe', 'ignore'],
+    });
+    let stdout = '';
+    const timer = setTimeout(() => {
+      child.kill();
+      resolveToken(undefined);
+    }, 4000);
+    timer.unref();
+    child.stdout.on('data', chunk => { stdout += String(chunk); });
+    child.on('error', () => { clearTimeout(timer); resolveToken(undefined); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        resolveToken(undefined);
+        return;
+      }
+      const match = /^password=(.+)$/m.exec(stdout);
+      resolveToken(match?.[1]?.trim() || undefined);
+    });
+    child.stdin.end(`protocol=https\nhost=github.com\npath=${repo}.git\n\n`);
+  });
+}
+
+async function resolveGitHubToken(env: NodeJS.ProcessEnv, repo?: string): Promise<string | undefined> {
   const fromEnv = env.AAP_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim();
   if (fromEnv) return fromEnv;
   try {
     const { stdout } = await exec('gh', ['auth', 'token'], { windowsHide: true, timeout: 4000 });
     const token = stdout.trim();
-    return token || undefined;
+    if (token) return token;
   } catch {
-    return undefined;
+    // fallback to git credential helper
   }
+  if (repo) {
+    return readGitCredentialToken(repo);
+  }
+  return undefined;
 }
 
 interface GitHubReleaseAsset {
@@ -343,7 +375,7 @@ export async function fetchGitHubRelease(options: {
   const env = options.env ?? process.env;
   const fetchImpl = options.fetchImpl ?? fetch;
   const apiBase = (options.apiBaseUrl ?? env.AAP_GITHUB_API_URL ?? DEFAULT_GITHUB_API).replace(/\/+$/, '');
-  const token = await resolveGitHubToken(env);
+  const token = await resolveGitHubToken(env, options.repo);
   const headers: Record<string, string> = {
     Accept: 'application/vnd.github+json',
     'User-Agent': 'aap-cli-updater',
