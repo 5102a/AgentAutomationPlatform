@@ -29,6 +29,7 @@ const t3 = Type.Object({
   model: label,
   effort: Type.Optional(key),
   fast: Type.Optional(Type.Boolean()),
+  maxConcurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 1024 })),
   options: Type.Optional(Type.Record(key, t3OptionValue)),
   capabilities,
   basePrompt: Type.Optional(prompt),
@@ -43,11 +44,12 @@ const provider = Type.Object({
   verifyChecks: Type.Optional(Type.Array(verifyCheck, { maxItems: 4, uniqueItems: true })),
   requires: capabilities,
   defaultT3: ref,
+  backupT3: Type.Optional(Type.Array(ref, { maxItems: 8 })),
 }, { additionalProperties: false });
 const branch = Type.Object({ to: key, when: Type.Optional(key) }, { additionalProperties: false });
 const node = Type.Object({
   key, stage: deliveryStageSchema, protocol,
-  provider: ref, t3: Type.Optional(ref), needs: list,
+  provider: ref, t3: Type.Optional(ref), backupT3: Type.Optional(Type.Array(ref, { maxItems: 8 })), needs: list,
   branches: Type.Optional(Type.Array(branch, { minItems: 2, maxItems: 32 })),
   reworkTo: Type.Optional(key),
 }, { additionalProperties: false });
@@ -66,9 +68,10 @@ const catalog = Type.Object({
 export type T3Provider = Static<typeof t3>;
 export type T3Endpoint = Static<typeof endpointSchema>;
 type NodeDefinition = Static<typeof node>;
-export type BoundNode = Omit<NodeDefinition, 'provider' | 't3'> & {
+export type BoundNode = Omit<NodeDefinition, 'provider' | 't3' | 'backupT3'> & {
   provider: Static<typeof provider>;
   t3: T3Provider;
+  backupT3?: readonly T3Provider[];
   instructions?: readonly string[];
 };
 export type WorkflowSnapshot = Omit<Static<typeof workflow>, 'nodes'> & { id: string; nodes: BoundNode[] };
@@ -149,6 +152,9 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
   }
   for (const provider of input.providers) {
     if (!t3Providers.has(refKey(provider.defaultT3))) throw new Error('找不到阶段 Provider 的默认 T3 版本。');
+    for (const backupRef of provider.backupT3 ?? []) {
+      if (!t3Providers.has(refKey(backupRef))) throw new Error('找不到阶段 Provider 的备用 T3 版本。');
+    }
   }
   return input.workflows.map(({ nodes, ...definition }) => {
     const seen = new Map<string, BoundNode>();
@@ -175,8 +181,23 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
       }
       const required = item.stage === 'quick' ? ['write_commit', 'single_agent'] as const
         : item.stage === 'develop' ? ['write_commit'] as const : ['inspect'] as const;
-      if ([...role.requires, ...required].some(need => !target.capabilities.includes(need))) {
+      const neededCaps = [...role.requires, ...required];
+      if (neededCaps.some(need => !target.capabilities.includes(need))) {
         throw new Error('T3 Provider 缺少阶段所需能力。');
+      }
+      const backupRefs = item.backupT3 ?? role.backupT3 ?? [];
+      const seenT3Keys = new Set([refKey(item.t3 ?? role.defaultT3)]);
+      const boundBackups: T3Provider[] = [];
+      for (const backupRef of backupRefs) {
+        const backupKey = refKey(backupRef);
+        if (seenT3Keys.has(backupKey)) continue;
+        const backupTarget = t3Providers.get(backupKey);
+        if (!backupTarget) throw new Error('找不到节点指定的备用 T3 版本。');
+        if (neededCaps.some(need => !backupTarget.capabilities.includes(need))) {
+          throw new Error('备用 T3 Provider 缺少阶段所需能力。');
+        }
+        seenT3Keys.add(backupKey);
+        boundBackups.push(backupTarget);
       }
       if (item.branches && item.branches.length > 3) throw new Error('单个决策节点最多 3 个直接业务分支，请先做拆分评审。');
       if (item.branches) {
@@ -188,7 +209,13 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
             return !next || next.needs.length !== 1 || next.needs[0] !== item.key;
           })) throw new Error('分支条件必须互斥，分支入口只能直接依赖其决策节点。');
       }
-      seen.set(item.key, { ...item, provider: role, t3: target });
+      const { backupT3: _rawBackup, ...nodeRest } = item;
+      seen.set(item.key, {
+        ...nodeRest,
+        provider: role,
+        t3: target,
+        ...(boundBackups.length > 0 ? { backupT3: boundBackups } : {}),
+      });
     }
 
     const bound = [...seen.values()];

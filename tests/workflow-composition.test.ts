@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import pg from 'pg';
 import { createClient } from '@aap/sdk';
 import { compileDeliveryCatalog, QUICK_FIX, resolveT3ThreadOptions, snapshotWorkflow, type WorkflowSnapshot } from '../src/delivery/composition.ts';
+import { analyzeArchivedTraces, readArchivedTraces } from '../src/cli/commands/trace.ts';
 import {
   inspectWorkflowCatalog,
   installLocalWorkflowFile,
@@ -267,7 +268,7 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
   const sharedSnapshots = await loadWorkflowSnapshots({ localDir: null, extraCatalogFile: null });
   assert.deepEqual(
     sharedSnapshots.map(item => item.key),
-    [QUICK_FIX, CODE_DELIVERY],
+    [QUICK_FIX, CODE_DELIVERY, 'agent.trace-optimize.v1'],
   );
 
   const temp = await realpath(await mkdtemp(join(tmpdir(), 'aap-wf-layers-')));
@@ -348,23 +349,159 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
       { effort: 'low' },
     );
 
-    // 验证仓库内置共享工作流的默认智能路由绑定
+    // 验证仓库内置共享工作流的默认智能路由绑定（Codex 主力设计/开发、Gemini 精准交叉评审、DeepSeek 90 并发快修/复测/验收）
     const sharedDelivery = sharedSnapshots.find(item => item.key === CODE_DELIVERY)!;
     const nodeByKey = new Map(sharedDelivery.nodes.map(n => [n.key, n]));
     assert.equal(nodeByKey.get('design')?.t3.instance, 'codex');
     assert.equal(nodeByKey.get('design')?.t3.model, 'gpt-6.2-sol');
     assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('design')!.t3), { reasoningEffort: 'high', serviceTier: 'priority' });
-    assert.equal(nodeByKey.get('develop-direct')?.t3.instance, 'claude-gemini4-neon');
-    assert.equal(nodeByKey.get('develop-direct')?.t3.model, 'opendesign-gemini-4-neon');
-    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('develop-direct')!.t3), { effort: 'high' });
+    assert.equal(nodeByKey.get('develop-direct')?.t3.instance, 'codex');
+    assert.equal(nodeByKey.get('develop-direct')?.t3.model, 'gpt-6.2-sol');
+    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('develop-direct')!.t3), { reasoningEffort: 'high', serviceTier: 'priority' });
     assert.equal(nodeByKey.get('verify-compatible')?.t3.instance, 'claude-dsv41');
+    assert.equal(nodeByKey.get('verify-compatible')?.t3.maxConcurrency, 90);
     assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('verify-compatible')!.t3), { effort: 'low' });
-    assert.equal(nodeByKey.get('review')?.t3.instance, 'codex');
-    assert.equal(nodeByKey.get('accept')?.t3.instance, 'claude-gemini4-neon');
+    assert.equal(nodeByKey.get('review')?.t3.instance, 'claude-gemini4-neon');
+    assert.equal(nodeByKey.get('review')?.t3.model, 'opendesign-gemini-4-neon');
+    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('review')!.t3), { effort: 'high' });
+    assert.equal(nodeByKey.get('accept')?.t3.instance, 'claude-dsv41');
+    assert.equal(nodeByKey.get('accept')?.t3.maxConcurrency, 90);
+    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('accept')!.t3), { effort: 'high' });
     const sharedQuick = sharedSnapshots.find(item => item.key === QUICK_FIX)!;
     assert.equal(sharedQuick.nodes[0]?.t3.instance, 'claude-dsv41');
     assert.equal(sharedQuick.nodes[0]?.t3.model, 'deepseek-v4.1-flash');
+    assert.equal(sharedQuick.nodes[0]?.t3.maxConcurrency, 90);
     assert.deepEqual(resolveT3ThreadOptions(sharedQuick.nodes[0]!.t3), { effort: 'high' });
+
+    // 验证各阶段 backupT3 降级链（按 codex -> claude-dsv41 -> claude-gemini4-neon 顺序）
+    assert.deepEqual(
+      nodeByKey.get('design')?.backupT3?.map(t => t.instance),
+      ['claude-dsv41', 'claude-gemini4-neon'],
+    );
+    assert.deepEqual(
+      nodeByKey.get('develop-direct')?.backupT3?.map(t => t.instance),
+      ['claude-dsv41', 'claude-gemini4-neon'],
+    );
+    assert.deepEqual(
+      nodeByKey.get('review')?.backupT3?.map(t => t.instance),
+      ['codex', 'claude-dsv41'],
+    );
+    assert.deepEqual(
+      nodeByKey.get('accept')?.backupT3?.map(t => t.instance),
+      ['codex', 'claude-gemini4-neon'],
+    );
+    assert.deepEqual(
+      sharedQuick.nodes[0]?.backupT3?.map(t => t.instance),
+      ['claude-gemini4-neon'],
+    );
+
+    // 验证运行时按 backupT3 链自动降级（主 Provider 失败 -> 备用 1 失败 -> 备用 2 成功交付）
+    const repo = join(temp, 'backup-repo');
+    const artifactDir = join(temp, 'backup-artifacts');
+    await mkdir(repo);
+    await mkdir(artifactDir);
+    await runGit(repo, ['init', '-q']);
+    await runGit(repo, ['config', 'user.name', 'AAP Test']);
+    await runGit(repo, ['config', 'user.email', 'aap-test@example.invalid']);
+    await writeFile(join(repo, 'sample.txt'), 'base\n');
+    await runGit(repo, ['add', '--', 'sample.txt']);
+    await runGit(repo, ['commit', '-qm', 'init']);
+    const baseCommit = await runGit(repo, ['rev-parse', 'HEAD']);
+    const triedProviders: string[] = [];
+    let checkpointState: Record<string, unknown> = {};
+    const fakeTasks = {
+      deliveryCheckpoint: async () => checkpointState,
+      saveDeliveryCheckpoint: async (_claim: unknown, next: Record<string, unknown>) => {
+        checkpointState = next;
+      },
+      recordDeliveryEscalation: async () => undefined,
+      saveReview: async () => undefined,
+    } as unknown as PgTasks;
+    const caps = codeDeliveryCapabilities({
+      tasks: fakeTasks,
+      repoRoot: repo,
+      artifactDir,
+      pollMs: 5,
+      waitMs: 5_000,
+      composedTransport: (provider) => ({
+        profile: `${provider.instance}:${provider.model}`,
+        register: async () => 'proj-1',
+        find: async () => undefined,
+        poll: async () => 'settled',
+        async start(cwd) {
+          triedProviders.push(provider.instance);
+          if (provider.instance === 'codex') throw new Error('codex 429 rate limited');
+          if (provider.instance === 'claude-dsv41') throw new Error('dsv41 temporary timeout');
+          const job = JSON.parse(await readFile(join(cwd, '.aap-stage-input.json'), 'utf8'));
+          const receipt: StageReceipt = {
+            ...job.expected,
+            verdict: 'passed',
+            summary: 'backup neon succeeded',
+            plan: 'direct plan',
+            verification: ['npm test'],
+            deliveryPath: 'direct',
+            evidence: ['verified via neon backup'],
+          };
+          await writeFile(join(cwd, job.outputName), JSON.stringify(receipt));
+          return 'thread-neon-1';
+        },
+      }),
+    });
+    const designCap = caps.get('agent.delivery.composed:design')!;
+    const out = await designCap({
+      taskId: randomUUID(),
+      stepId: randomUUID(),
+      key: 'design',
+      version: 1,
+      attempt: 1,
+      capability: 'agent.delivery.composed:design',
+      input: {
+        __aap_workflow_snapshot: sharedDelivery as unknown as Record<string, unknown>,
+        repository: 'aap',
+        baseCommit,
+        allowedPaths: ['sample.txt'],
+        originalRequest: '验证 backup 降级链',
+      },
+      goal: { objective: '验证自动 backup', acceptance: ['降级成功'] },
+      upstreams: {},
+    } as unknown as Parameters<typeof designCap>[0], new AbortController().signal);
+    assert.deepEqual(triedProviders, ['codex', 'claude-dsv41', 'claude-gemini4-neon']);
+    assert.equal(out.threadId, 'thread-neon-1');
+    const savedAttempt = (checkpointState as { deliveryAttempt?: { backupIndex?: number; backupHistory?: unknown[] } }).deliveryAttempt;
+    assert.equal(savedAttempt?.backupIndex, 2);
+    assert.equal(savedAttempt?.backupHistory?.length, 2);
+
+    // 验证 agent.trace-optimize.v1 的双分支 DAG 与 Trace 分析聚合建议
+    const traceOptimize = sharedSnapshots.find(item => item.key === 'agent.trace-optimize.v1')!;
+    assert.equal(traceOptimize.nodes[0]?.key, 'diagnose');
+    assert.deepEqual(
+      traceOptimize.nodes[0]?.branches?.map(b => b.when),
+      ['workflow-tuning', 'arch-refactor'],
+    );
+    const traceRoot = join(temp, 'trace-archive');
+    await mkdir(join(traceRoot, 'dev'), { recursive: true });
+    await writeFile(join(traceRoot, 'dev', 'trace-1.json'), JSON.stringify({
+      rootTaskId: '11111111-1111-4111-8111-111111111111',
+      nodes: [{
+        taskId: '11111111-1111-4111-8111-111111111111',
+        workflow: CODE_DELIVERY,
+        status: 'failed',
+        updatedAt: new Date().toISOString(),
+        execution: { totalDurationMs: 120_000, retryCount: 2, deferCount: 0 },
+        steps: [{
+          key: 'design',
+          status: 'failed',
+          error: 'HTTP 429 rate limit exceeded',
+          output: { executionRoute: { provider: 'codex', model: 'gpt-6.2-sol', backupIndex: 1, backupHistory: [{ provider: 'codex', model: 'gpt-6.2-sol', error: '429' }] } },
+        }],
+      }],
+    }));
+    const archived = await readArchivedTraces(traceRoot);
+    const analysis = analyzeArchivedTraces(archived, traceRoot, 7);
+    assert.equal(analysis.totalTraces, 1);
+    assert.equal(analysis.failed, 1);
+    assert.equal(analysis.failureClusters[0]?.category, 'quota_or_rate_limit');
+    assert.ok(analysis.recommendations.some(r => r.includes('design')));
 
     const empty = await loadWorkflowSnapshots({
       sharedDir: join(temp, 'non-existent-shared'),

@@ -108,6 +108,8 @@ export type DeliveryAttempt = JsonObject & {
   status: 'dispatching' | 'running' | 'waiting_for_user' | 'reconciling';
   inputDigest: string;
   profile: string;
+  backupIndex?: number;
+  backupHistory?: Array<{ provider: string; model: string; error: string }>;
   threadId?: string;
   projectId?: string;
   resumeAt?: number;

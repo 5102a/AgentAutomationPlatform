@@ -69,6 +69,7 @@ export interface StatusDagSnapshot {
   readonly observability: {
     readonly tasks: {
       readonly total: number;
+      readonly archived?: number;
       readonly byStatus: Readonly<Record<string, number>>;
     };
   };
@@ -493,6 +494,9 @@ export function renderStatusDagSnapshot(
   const healthLabel = snapshot.health.ok ? '健康' : '异常';
   const rel = shortHex(snapshot.release.release, 10);
 
+  const archivedCount = snapshot.observability.tasks.archived ?? 0;
+  const archivedSuffix = archivedCount > 0 ? `  · 归档 ${archivedCount}` : '';
+
   const lines: string[] = [
     `AAP 状态观测  ${snapshot.apiUrl}  [${healthLabel}]  发行 ${rel === '-' ? 'dev' : rel}`,
     `任务总览: 总 ${snapshot.observability.tasks.total} | `
@@ -500,7 +504,8 @@ export function renderStatusDagSnapshot(
       + `${statusIcon('review')} 待验收 ${count('review')}  `
       + `${statusIcon('queued')} 排队 ${count('queued')}  `
       + `${statusIcon('delivered')} 已交付 ${count('delivered')}  `
-      + `${statusIcon('failed')} 失败 ${count('failed')}`,
+      + `${statusIcon('failed')} 失败 ${count('failed')}`
+      + archivedSuffix,
   ];
 
   if (snapshot.inbox) {
@@ -525,20 +530,40 @@ export function renderStatusDagSnapshot(
   }
 
   if (snapshot.entries.length === 0) {
-    lines.push('  当前无任务。运行 aap task submit 派单。');
+    lines.push(archivedCount > 0
+      ? `  当前无活跃任务（已归档 ${archivedCount} 条，运行 aap task list --archived 查看）。`
+      : '  当前无任务。运行 aap task submit 派单。');
   } else {
+    const isCompletedStatus = (status: string) => status === 'delivered' || status === 'rejected';
     snapshot.entries.forEach((entry, idx) => {
-      if (idx > 0) lines.push('');
       const traceNodesById = entry.trace
         ? new Map(entry.trace.nodes.map(n => [n.taskId, n]))
         : undefined;
+      const t = entry.task;
+      const compactCompleted = !snapshot.focusedTaskId && isCompletedStatus(t.status);
+      const prevWasCompact = idx > 0 && !snapshot.focusedTaskId && isCompletedStatus(snapshot.entries[idx - 1]!.task.status);
+      if (idx > 0 && !(compactCompleted && prevWasCompact)) lines.push('');
+
+      if (compactCompleted) {
+        const traceNode = traceNodesById?.get(t.id);
+        const extras: string[] = [];
+        const dur = traceNode?.execution?.totalDurationMs;
+        if (typeof dur === 'number' && dur > 0) extras.push(formatDuration(dur));
+        const commit = traceNode?.codeArtifacts?.commitSha;
+        if (commit) extras.push(`@${shortHex(commit, 7)}`);
+        const tail = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
+        lines.push(
+          `  ${statusIcon(t.status)} ${shortHex(t.id, 8)} [${t.status} v${t.version}] ${t.workflow} · ${compactText(t.title, 38)}${tail}`,
+        );
+        return;
+      }
+
       if (entry.tree) {
         lines.push(...renderTaskTreeDag(entry.tree, {
           indent: '  ',
           ...(traceNodesById ? { traceNodesById, sampledAt: snapshot.sampledAt } : {}),
         }));
       } else {
-        const t = entry.task;
         lines.push(
           `  ${statusIcon(t.status)} ${shortHex(t.id, 8)} [${t.status} v${t.version}] ${t.workflow} · ${compactText(t.title, 44)}`,
         );

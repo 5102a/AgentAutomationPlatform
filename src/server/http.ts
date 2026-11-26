@@ -247,8 +247,8 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     // 这里挡来源，那里挡身份，绝不互相替代。
     const caller = request.headers.origin;
     const localSdk = caller === undefined && request.headers['x-aap-client'] === 'sdk';
-    // PUT 与 POST 同为写入口，受同一条本机来源约束。
-    if ((request.method === 'POST' || request.method === 'PUT') && caller !== origin && !localSdk) {
+    // PUT、POST 与 DELETE 同为写入口，受同一条本机来源约束。
+    if ((request.method === 'POST' || request.method === 'PUT' || request.method === 'DELETE') && caller !== origin && !localSdk) {
       return reply.code(403).send({ message: '写入请求须来自本机工作台或 SDK。' });
     }
   });

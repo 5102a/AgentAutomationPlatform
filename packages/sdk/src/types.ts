@@ -36,6 +36,7 @@ export interface TaskSummary {
   input: JsonObject;
   goal?: GoalSpec | null;
   updatedAt: string;
+  archivedAt?: string | null;
 }
 
 export interface TaskStep {
@@ -244,7 +245,7 @@ export interface ObservabilityFailure {
 
 export interface Observability {
   generatedAt: string;
-  tasks: { total: number; byStatus: Record<TaskStatus, number> };
+  tasks: { total: number; archived?: number; byStatus: Record<TaskStatus, number> };
   roadmap: Array<{
     phaseNo: number;
     status: PhaseStatus;

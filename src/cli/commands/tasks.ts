@@ -73,12 +73,24 @@ export async function runTaskCommand(
       );
     }
     const workflowFilter = flagString(args, 'workflow');
-    let tasks = await ctx.client.listTasks();
+    const archivedOnly = flagBool(args, 'archived', false);
+    const includeAll = flagBool(args, 'all', false);
+    const archivedMode = archivedOnly ? 'only' : includeAll ? 'include' : undefined;
+    let tasks = archivedMode
+      ? await ctx.client.listTasks({ archived: archivedMode, signal: ctx.signal })
+      : await ctx.client.listTasks(ctx.signal);
     if (statusFilter) tasks = tasks.filter(t => t.status === statusFilter);
     if (workflowFilter) tasks = tasks.filter(t => t.workflow === workflowFilter);
     const table = renderTable(
       ['ID', '状态', '版本', '工作流', '更新时间', '标题'],
-      tasks.map(t => [shortId(t.id, 12), t.status, `v${t.version}`, t.workflow, t.updatedAt.slice(0, 19), t.title]),
+      tasks.map(t => [
+        shortId(t.id, 12),
+        t.archivedAt ? `${t.status}(归档)` : t.status,
+        `v${t.version}`,
+        t.workflow,
+        t.updatedAt.slice(0, 19),
+        t.title,
+      ]),
     );
     emitResult(ctx, tasks, table);
     return;
@@ -491,8 +503,29 @@ export async function runTaskCommand(
     return;
   }
 
+  if (sub === 'archive') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const result = await ctx.client.archiveTask(id, ctx.signal);
+    emitResult(ctx, result, `已归档任务 ${result.id}（原状态：${result.status}，可随时通过 aap task unarchive 恢复）。`);
+    return;
+  }
+
+  if (sub === 'unarchive' || sub === 'restore') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const result = await ctx.client.unarchiveTask(id, ctx.signal);
+    emitResult(ctx, result, `已恢复任务 ${result.id}（状态：${result.status}）。`);
+    return;
+  }
+
+  if (sub === 'delete' || sub === 'rm') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const result = await ctx.client.deleteTask(id, ctx.signal);
+    emitResult(ctx, result, `已删除归档任务 ${result.id}（原状态：${result.status}）。`);
+    return;
+  }
+
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
   );
 }
 

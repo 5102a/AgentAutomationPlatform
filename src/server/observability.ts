@@ -133,7 +133,9 @@ export async function readObservability(
     await db.query('BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY');
     open = true;
     const { rows: counts } = await db.query<{ status: string; count: number }>(
-      'SELECT status, count(*)::int AS count FROM tasks GROUP BY status');
+      'SELECT status, count(*)::int AS count FROM tasks WHERE archived_at IS NULL GROUP BY status');
+    const { rows: [archivedRow] } = await db.query<{ archived: number }>(
+      'SELECT count(*)::int AS archived FROM tasks WHERE archived_at IS NOT NULL');
     const { rows: workOrders } = await db.query<{
       stage: string; state: string; work_order: string | null; thread_id: string | null;
       base_sha: string; candidate_sha: string | null; updated_at: Date;
@@ -175,9 +177,10 @@ export async function readObservability(
     // 出现「总数与分项之和不相等」的静默漂移）。
     const statusCounts = byStatus(counts);
     const total = Object.values(statusCounts).reduce((sum, value) => sum + value, 0);
+    const archived = archivedRow?.archived ?? 0;
     return {
       generatedAt: new Date().toISOString(),
-      tasks: { total, byStatus: statusCounts },
+      tasks: { total, archived, byStatus: statusCounts },
       roadmap: snapshot.phases.map(phase => ({
         phaseNo: phase.phaseNo,
         status: phase.status,

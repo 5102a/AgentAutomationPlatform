@@ -117,7 +117,13 @@ export function createClient(options: CreateClientOptions = {}) {
 
   return {
     listWorkflows: (signal?: AbortSignal) => request<WorkflowInfo[]>('/workflows', { signal }),
-    listTasks: (signal?: AbortSignal) => request<TaskSummary[]>('/tasks', { signal }),
+    listTasks: (signalOrOptions?: AbortSignal | { readonly archived?: 'exclude' | 'include' | 'only'; readonly signal?: AbortSignal }) => {
+      if (signalOrOptions && typeof signalOrOptions === 'object' && !('aborted' in signalOrOptions)) {
+        const qs = signalOrOptions.archived ? '?' + new URLSearchParams({ archived: signalOrOptions.archived }) : '';
+        return request<TaskSummary[]>(`/tasks${qs}`, { signal: signalOrOptions.signal });
+      }
+      return request<TaskSummary[]>('/tasks', { signal: signalOrOptions as AbortSignal | undefined });
+    },
     findTasksByPrefix: (idPrefix: string, signal?: AbortSignal) =>
       request<Pick<TaskSummary, 'id' | 'title'>[]>(`/tasks/by-prefix/${encodeURIComponent(idPrefix)}`, { signal }),
     getWorkbench: (signal?: AbortSignal) => request<Workbench>('/workbench', { signal }),
@@ -195,6 +201,24 @@ export function createClient(options: CreateClientOptions = {}) {
         { signal },
       ),
     decideTask: (id: string, input: TaskDecision) => post<{ status: TaskStatus }>(taskPath(id) + '/decision', input),
+    archiveTask: (id: string, signal?: AbortSignal) =>
+      request<{ id: string; status: TaskStatus; archivedAt: string }>(taskPath(id) + '/archive', {
+        method: 'POST',
+        headers: { 'x-aap-client': 'sdk' },
+        signal,
+      }),
+    unarchiveTask: (id: string, signal?: AbortSignal) =>
+      request<{ id: string; status: TaskStatus; archivedAt: null }>(taskPath(id) + '/unarchive', {
+        method: 'POST',
+        headers: { 'x-aap-client': 'sdk' },
+        signal,
+      }),
+    deleteTask: (id: string, signal?: AbortSignal) =>
+      request<{ deleted: true; id: string; status: TaskStatus }>(taskPath(id), {
+        method: 'DELETE',
+        headers: { 'x-aap-client': 'sdk' },
+        signal,
+      }),
     /** 读取指定版本的交付产物原始内容与 Content-Type（完整校验 SHA-256 由服务端保证）。 */
     getTaskPreview: async (id: string, version: number, signal?: AbortSignal): Promise<TaskPreviewPayload> => {
       const reply = await http(root + taskPath(id) + '/preview/' + encodeURIComponent(String(version)), { signal });

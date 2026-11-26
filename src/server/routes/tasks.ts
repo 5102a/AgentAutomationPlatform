@@ -309,7 +309,19 @@ async function buildTaskTreeNode(
 export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): void {
   const { tasks, registry, contexts, approvals, rerun, traceTree, options } = context;
 
-  app.get(`${prefix}/tasks`, async (_, reply) => noStore(reply).send(await tasks.list()));
+  app.get<{ Querystring: { archived?: 'exclude' | 'include' | 'only' } }>(`${prefix}/tasks`, {
+    schema: {
+      querystring: Type.Object({
+        archived: Type.Optional(Type.Union([
+          Type.Literal('exclude'),
+          Type.Literal('include'),
+          Type.Literal('only'),
+        ])),
+      }, { additionalProperties: false }),
+    },
+  }, async (request, reply) => noStore(reply).send(
+    await tasks.list(request.query.archived ? { archived: request.query.archived } : {}),
+  ));
   app.get<{ Params: Static<typeof idPrefixParams> }>(`${prefix}/tasks/by-prefix/:idPrefix`, {
     schema: { params: idPrefixParams },
   }, async (request, reply) => noStore(reply).send(await tasks.findByIdPrefix(request.params.idPrefix)));
@@ -618,6 +630,18 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
     }
     return { status: await tasks.decide(request.params.id, request.body) };
   });
+
+  app.post<{ Params: { id: string } }>(`${prefix}/tasks/:id/archive`, {
+    schema: { params: idParams },
+  }, async request => tasks.archiveTask(request.params.id));
+
+  app.post<{ Params: { id: string } }>(`${prefix}/tasks/:id/unarchive`, {
+    schema: { params: idParams },
+  }, async request => tasks.unarchiveTask(request.params.id));
+
+  app.delete<{ Params: { id: string } }>(`${prefix}/tasks/:id`, {
+    schema: { params: idParams },
+  }, async request => tasks.deleteTask(request.params.id));
 
   app.get<{ Params: { id: string; version: string } }>(`${prefix}/tasks/:id/preview/:version`, {
     schema: { params: Type.Object({ id: uuid, version: Type.String({ pattern: '^[1-9][0-9]{0,5}$' }) }) },

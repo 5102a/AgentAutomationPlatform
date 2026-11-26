@@ -20,6 +20,7 @@ import {
   runWorkflowCommand,
 } from './commands/system.ts';
 import { runTaskCommand } from './commands/tasks.ts';
+import { runTraceCommand } from './commands/trace.ts';
 import { runMcpCommand } from './commands/mcp.ts';
 import { runUpdateCommand } from './commands/update.ts';
 import {
@@ -59,8 +60,9 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   workflow              工作流目录与本机选择：list [--local|--all] | show <id> [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
-  task                  任务管理：list | get | submit | tree | trace | routing | rerun-plan |
-                        rerun | replan | decide | preview | watch
+  trace                 全量 Trace 归档与根因/优化分析：list [--limit N] | analyze [--days N]
+  task                  任务管理：list | get | submit | archive | unarchive | delete | tree |
+                        trace | routing | rerun-plan | rerun | replan | decide | preview | watch
   status [taskId]       终端实时状态 DAG（健康 + 遥测 + 待我决定 + 任务/步骤 DAG）
                         选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
   inbox                 查看「待我决定」收件箱（待审批 + 待验收）
@@ -124,12 +126,16 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 
 用法：
   aap task list [--status queued|running|review|delivered|rejected|failed] [--workflow <wf>]
+                [--archived | --all]
   aap task get <taskId>
   aap task submit --workflow <wf> --title <标题> (--input <json> | --input-file <path|->)
                   [--goal <json> | --goal-file <path|->] [--idempotency-key <uuid>]
                   [--wait] [--timeout-ms <ms>]
   aap task preview <taskId> [--version <N>] [--out <filePath>]
   aap task decide <taskId> --decision accept|reject [--version <N>] [--sha256 <hex>]
+  aap task archive <taskId>                            # 归档 delivered / rejected / failed 任务
+  aap task unarchive <taskId>                          # 将已归档任务原样恢复到原状态
+  aap task delete <taskId>                             # 仅允许删除已归档的任务
   aap task respond <taskId> --input <json>
   aap task watch <taskId> [--after <seq>] [--no-reconnect] [--until-terminal]
   aap task replan <taskId> [--version <N>] [--input <json> | --input-file <path|->]
@@ -178,6 +184,16 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - 默认 list/show 查询运行中的 AAP 服务；加 --local 或 --all 查看本机已安装的内置+本地目录与启用状态。
   - enable / disable / add / remove 修改本机目录，重启 AAP 服务后生效。
   - 派单前先调用 aap workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
+`,
+  trace: `aap trace — 全量工作流 Trace 归档浏览、失败根因聚类与流程优化分析
+
+用法：
+  aap trace list [--workflow <id>] [--status <st>] [--limit <N>] [--dir <path>] [--json]
+  aap trace analyze [--days <N>] [--workflow <id>] [--dir <path>] [--json]
+
+说明：
+  - 所有进入终态（review/delivered/failed/rejected）的工作流默认自动脱敏归档到 ~/.local/share/aap/traces/dev/。
+  - trace analyze 会聚合成功率、P95 耗时、失败根因聚类与 backupT3 降级热点，输出可执行优化建议，适合定期巡检。
 `,
   status: `aap status — 终端实时状态 DAG 观测
 
@@ -250,16 +266,17 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
   approvals: 'approval',
   contexts: 'context',
   workers: 'worker',
+  traces: 'trace',
   obs: 'observability',
 };
 
 const CLI_DOMAINS = [
-  'status', 'health', 'version', 'update', 'observability', 'workbench', 'workflow',
+  'status', 'health', 'version', 'update', 'observability', 'workbench', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -409,6 +426,10 @@ export async function runCli(
       case 'workflow':
       case 'workflows':
         await runWorkflowCommand(ctx, action, rest, parsed);
+        return EXIT_OK;
+      case 'trace':
+      case 'traces':
+        await runTraceCommand(ctx, action, rest, parsed);
         return EXIT_OK;
       case 'task':
       case 'tasks':

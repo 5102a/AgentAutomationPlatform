@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { hostname, tmpdir } from 'node:os';
+import { homedir, hostname, tmpdir } from 'node:os';
 import { randomUUID } from 'node:crypto';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as pause } from 'node:timers/promises';
@@ -1596,17 +1596,21 @@ async function main(): Promise<void> {
         };
         const allNodesHaveT3 = snapshots.length > 0 && snapshots.every(snapshot =>
           snapshot.nodes.every(node =>
-            isAbsolute(node.t3.endpoint?.home ?? endpoint.home)
-            && isAbsolute(node.t3.endpoint?.executable ?? endpoint.executable)
-            && isAbsolute(node.t3.endpoint?.cli ?? endpoint.cli),
+            [node.t3, ...(node.backupT3 ?? [])].every(t3 =>
+              isAbsolute(t3.endpoint?.home ?? endpoint.home)
+              && isAbsolute(t3.endpoint?.executable ?? endpoint.executable)
+              && isAbsolute(t3.endpoint?.cli ?? endpoint.cli),
+            ),
           ),
         );
         let composedTransport: ((provider: T3Provider, overrideEffort?: string) => ReturnType<typeof createT3DeliveryTransport>) | undefined;
         if (snapshots.length > 0 && (deliveryEnabled || allNodesHaveT3)) {
           for (const snapshot of snapshots) for (const node of snapshot.nodes) {
-            createT3DeliveryTransport(process.env, node.t3);
-            if (node.t3.singleAgentPolicy) {
-              await assertSingleAgentProvider(node.t3.endpoint?.home ?? endpoint.home, node.t3.instance);
+            for (const candidate of [node.t3, ...(node.backupT3 ?? [])]) {
+              createT3DeliveryTransport(process.env, candidate);
+              if (candidate.singleAgentPolicy) {
+                await assertSingleAgentProvider(candidate.endpoint?.home ?? endpoint.home, candidate.instance);
+              }
             }
           }
           composedTransport = (provider: T3Provider, overrideEffort?: string) =>
@@ -1633,7 +1637,9 @@ async function main(): Promise<void> {
         // ① 能力集合直接取自本进程真正装配的能力名：未挂载的能力绝不注册，否则会
         // 领到「已注册但本进程跑不了」的步骤，把它直接打成 failed。
         const traceArchiveRootEnv = process.env.AAP_TRACE_ARCHIVE_ROOT ?? process.env.AAP_LLM_ARCHIVE_ROOT;
-        const traceArchiveRoot = traceArchiveRootEnv ? resolve(traceArchiveRootEnv) : null;
+        const traceArchiveRoot = traceArchiveRootEnv?.trim().toLowerCase() === 'off'
+          ? null
+          : resolve(traceArchiveRootEnv?.trim() || join(homedir(), '.local', 'share', 'aap', 'traces'));
         const runtime = await startWorkerPool({
           tasks, registry: workers, backend,
           capabilities: [...capabilities.keys()],

@@ -125,7 +125,13 @@ export function codeDeliveryCapabilities(options: {
     const input = snapshot ? publicWorkflowInput(claim.input) : claim.input;
     if (!acceptsDeliveryInput(input) || !claim.goal) throw new Error('代码交付需要有效的任务单及仓库基线。');
     const overrideEffort = input.stageEffort?.[claim.key] ?? input.stageEffort?.[stage];
-    const transport = node ? options.composedTransport!(node.t3, overrideEffort) : options.transport!;
+    const t3Chain: readonly T3Provider[] = node ? [node.t3, ...(node.backupT3 ?? [])] : [];
+    const resolveTransport = (index: number): DeliveryTransport => {
+      if (!node) return options.transport!;
+      const chosen = t3Chain[index];
+      if (!chosen) throw new Error(`T3 备用执行配置索引越界：${index}`);
+      return options.composedTransport!(chosen, overrideEffort);
+    };
     const goal = claim.goal as unknown as GoalSpec;
     const prior = await options.tasks.deliveryCheckpoint(claim);
     const upstreams = Object.fromEntries(Object.entries(claim.upstreams).flatMap(([key, entry]) =>
@@ -136,8 +142,11 @@ export function codeDeliveryCapabilities(options: {
     const payload = { taskId: claim.taskId, version: claim.version, stage, input, goal, upstreams, feedback: prior.feedback ?? null,
       ...(snapshot ? { snapshotId: snapshot.id, node: claim.key } : {}) };
     const inputDigest = formatHash(payload);
+    let activeBackupIndex = prior.deliveryAttempt?.backupIndex ?? 0;
+    let transport = resolveTransport(activeBackupIndex);
     let attempt: DeliveryAttempt = prior.deliveryAttempt ?? {
       id: randomUUID(), status: 'dispatching', inputDigest, profile: transport.profile,
+      ...(t3Chain.length > 1 ? { backupIndex: 0 } : {}),
     };
     if (attempt.inputDigest !== inputDigest || attempt.profile !== transport.profile) {
       throw new Error('本轮输入或 T3 执行配置已变化。');
@@ -220,14 +229,38 @@ export function codeDeliveryCapabilities(options: {
       }
       const projectId = await transport.register(worktree, label, signal);
       await save({ ...attempt, projectId });
-      try {
-        const threadId = await transport.start(worktree, projectId, label,
-          '读取当前工作树的 ' + inputName + '，按其任务和回执契约执行。'
-            + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : ''), signal);
-        await save({ ...attempt, threadId, status: 'running' });
-      } catch (error) {
-        signal.throwIfAborted();
-        return reconciling(error instanceof Error ? error.message : 'T3 派发响应未知。');
+      const launchPrompt = '读取当前工作树的 ' + inputName + '，按其任务和回执契约执行。'
+        + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : '');
+      const totalCandidates = Math.max(1, t3Chain.length);
+      let startedThreadId: string | undefined;
+      let lastLaunchError: string | undefined;
+      for (let idx = activeBackupIndex; idx < totalCandidates; idx += 1) {
+        if (idx !== activeBackupIndex) {
+          activeBackupIndex = idx;
+          transport = resolveTransport(idx);
+          await save({ ...attempt, projectId, profile: transport.profile, backupIndex: idx });
+        }
+        try {
+          startedThreadId = await transport.start(worktree, projectId, label, launchPrompt, signal);
+          await save({ ...attempt, projectId, threadId: startedThreadId, status: 'running' });
+          break;
+        } catch (error) {
+          signal.throwIfAborted();
+          const message = error instanceof Error ? error.message : 'T3 派发响应未知。';
+          lastLaunchError = message;
+          const failedT3 = t3Chain[idx];
+          const history = [
+            ...(attempt.backupHistory ?? []),
+            ...(failedT3 ? [{ provider: failedT3.instance, model: failedT3.model, error: message }] : []),
+          ];
+          attempt = { ...attempt, backupHistory: history };
+          if (idx + 1 >= totalCandidates) {
+            return reconciling(lastLaunchError);
+          }
+        }
+      }
+      if (!startedThreadId) {
+        return reconciling(lastLaunchError ?? 'T3 派发响应未知。');
       }
     }
     if (!attempt.threadId) {
@@ -281,8 +314,18 @@ export function codeDeliveryCapabilities(options: {
       ...(node?.t3.singleAgentPolicy ? [':(exclude)' + policyFile] : [])], { signal });
     const head = await runGit(worktree, ['rev-parse', 'HEAD'], { signal });
     if (await currentStatus() || (stage !== 'develop' && stage !== 'quick' && head !== base)) throw new Error('阶段结束时隔离工作树含非预期改动。');
+    const activeT3 = t3Chain[activeBackupIndex];
     const output: JsonObject = { receipt: receipt as unknown as JsonObject,
       threadId: attempt.threadId!, projectId: attempt.projectId!,
+      ...(activeT3 ? {
+        executionRoute: {
+          provider: activeT3.instance,
+          model: activeT3.model,
+          options: resolveT3ThreadOptions(activeT3, overrideEffort) as unknown as JsonObject,
+          backupIndex: activeBackupIndex,
+          ...(attempt.backupHistory?.length ? { backupHistory: attempt.backupHistory as unknown as JsonObject[] } : {}),
+        },
+      } : {}),
       ...(snapshot ? { stageHistory: upstreams as unknown as JsonObject } : {}) };
     if (receipt.verdict === 'needs_user_input') {
       return { ...output, deliveryAttempt: { ...attempt, status: 'waiting_for_user' } };

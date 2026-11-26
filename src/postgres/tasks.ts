@@ -86,7 +86,7 @@ interface TaskRow {
 }
 
 const exposedInput = `(CASE WHEN p.input->'${SNAPSHOT_KEY}'->>'key'=t.workflow THEN p.input-'${SNAPSHOT_KEY}' ELSE p.input END)`;
-const summary = `t.id, t.title, t.workflow, t.status, t.version, ${exposedInput} AS input, p.goal, t.updated_at AS "updatedAt"`;
+const summary = `t.id, t.title, t.workflow, t.status, t.version, ${exposedInput} AS input, p.goal, t.updated_at AS "updatedAt", t.archived_at AS "archivedAt"`;
 export const DELIVERY_READY = `
   ((s.capability NOT LIKE 'agent.code-delivery.v1:%' AND s.capability NOT LIKE '${COMPOSED_CAPABILITY}%') OR (
     COALESCE(s.output->'deliveryAttempt'->>'status','') <> 'waiting_for_user'
@@ -806,9 +806,16 @@ export class PgTasks implements WorkQueue {
     return status;
   }
 
-  async list() {
+  async list(options: { readonly archived?: 'exclude' | 'include' | 'only' } = {}) {
+    const mode = options.archived ?? 'exclude';
+    const filter = mode === 'only'
+      ? 'WHERE t.archived_at IS NOT NULL'
+      : mode === 'include'
+        ? ''
+        : 'WHERE t.archived_at IS NULL';
     const result = await this.pool.query<TaskSummary>(`
       SELECT ${summary} FROM tasks t JOIN plans p ON p.task_id=t.id AND p.version=t.version
+      ${filter}
       ORDER BY t.updated_at DESC, t.id LIMIT 100
     `);
     return result.rows;
@@ -910,5 +917,106 @@ export class PgTasks implements WorkQueue {
       WHERE t.id=$1 AND t.version=$2 AND t.status IN ('review','delivered','rejected') AND s.status='done'
     `, [id, version]);
     return delivery(receipt?.output ?? null, receipt?.workflow ?? '');
+  }
+
+  /**
+   * 归档终态任务：仅允许对已完成（delivered）、取消/退回（rejected）或失败（failed）的任务归档。
+   * 归档保留原 status，仅设置 archived_at，使其不再出现在默认列表与 aap status 看板中。
+   */
+  async archiveTask(id: string): Promise<{ readonly id: string; readonly status: TaskStatus; readonly archivedAt: string }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [task] } = await client.query<{ id: string; status: TaskStatus; archived_at: Date | null }>(
+        'SELECT id, status, archived_at FROM tasks WHERE id=$1 FOR UPDATE',
+        [id],
+      );
+      if (!task) throw new TaskMissing('任务不存在。');
+      if (task.status !== 'delivered' && task.status !== 'rejected' && task.status !== 'failed') {
+        throw new TaskConflict(`仅允许归档已完成、已取消/退回或已失败的任务，当前状态为 ${task.status}。`);
+      }
+      const { rows: [updated] } = await client.query<{ archived_at: Date }>(
+        'UPDATE tasks SET archived_at = COALESCE(archived_at, clock_timestamp()) WHERE id=$1 RETURNING archived_at',
+        [id],
+      );
+      await client.query('COMMIT');
+      return { id: task.id, status: task.status, archivedAt: updated!.archived_at.toISOString() };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * 恢复已归档任务：清除 archived_at，原样恢复到归档前的 status。
+   */
+  async unarchiveTask(id: string): Promise<{ readonly id: string; readonly status: TaskStatus; readonly archivedAt: null }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [task] } = await client.query<{ id: string; status: TaskStatus }>(
+        'SELECT id, status FROM tasks WHERE id=$1 FOR UPDATE',
+        [id],
+      );
+      if (!task) throw new TaskMissing('任务不存在。');
+      await client.query('UPDATE tasks SET archived_at = NULL WHERE id=$1', [id]);
+      await client.query('COMMIT');
+      return { id: task.id, status: task.status, archivedAt: null };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
+  }
+
+  /**
+   * 仅允许物理删除已归档（archived_at IS NOT NULL）的任务，且无关联子任务或被其他任务依赖。
+   * 两步安全阀：终态任务 → archive → delete，防止误删活跃或未归档的历史记录。
+   */
+  async deleteTask(id: string): Promise<{ readonly deleted: true; readonly id: string; readonly status: TaskStatus }> {
+    const client = await this.pool.connect();
+    try {
+      await client.query('BEGIN');
+      const { rows: [task] } = await client.query<{ id: string; status: TaskStatus; archived_at: Date | null }>(
+        'SELECT id, status, archived_at FROM tasks WHERE id=$1 FOR UPDATE',
+        [id],
+      );
+      if (!task) throw new TaskMissing('任务不存在。');
+      if (!task.archived_at) {
+        throw new TaskConflict('仅允许删除已归档的任务，请先执行 aap task archive 归档。');
+      }
+      const { rows: [child] } = await client.query(
+        'SELECT 1 FROM task_delegations WHERE parent_task_id=$1 LIMIT 1',
+        [id],
+      );
+      if (child) throw new TaskConflict('该任务存在关联子任务，请先删除子任务。');
+      const { rows: [downstream] } = await client.query(
+        'SELECT 1 FROM task_dependencies WHERE upstream_id=$1 LIMIT 1',
+        [id],
+      );
+      if (downstream) throw new TaskConflict('该任务正被其他下游任务依赖，无法删除。');
+
+      await client.query('DELETE FROM task_delegations WHERE child_task_id=$1', [id]);
+      await client.query(`
+        DELETE FROM dependencies
+        WHERE step_id IN (SELECT id FROM steps WHERE task_id=$1)
+           OR upstream_id IN (SELECT id FROM steps WHERE task_id=$1)
+      `, [id]);
+      await client.query('DELETE FROM steps WHERE task_id=$1', [id]);
+      await client.query('DELETE FROM task_dependencies WHERE task_id=$1', [id]);
+      await client.query('DELETE FROM plans WHERE task_id=$1', [id]);
+      await client.query('DELETE FROM task_events WHERE task_id=$1', [id]);
+      await client.query('DELETE FROM tasks WHERE id=$1', [id]);
+      await client.query('COMMIT');
+      return { deleted: true, id: task.id, status: task.status };
+    } catch (error) {
+      await client.query('ROLLBACK').catch(() => undefined);
+      throw error;
+    } finally {
+      client.release();
+    }
   }
 }

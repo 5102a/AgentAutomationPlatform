@@ -1,5 +1,5 @@
 {
   "name": "aap",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "description": "AAP（Agent Automation Platform）产品使用指南：Browser MCP 场景路由与并发/防重放、AAP CLI 工作流管理与自定义本地 workflow、任务派单观测闭环、以及跨机器一键版本更新与回滚。"
 }
