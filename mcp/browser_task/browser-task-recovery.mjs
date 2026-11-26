@@ -52,10 +52,11 @@ async function lastOperationEntry(file) {
   }
 }
 
-export async function openBrowserOperation(root, { goal, startUrl, session, provider, operation }, trace) {
+export async function openBrowserOperation(root, { goal, startUrl, session, provider, operation, laneHeaders, selectedSession }, trace) {
   const target = [startUrl, session ?? 'auto', provider ?? null];
   const key = hash(operation ? ['declared', operation.id] : ['implicit', goal, ...target]);
-  const binding = hash(operation ? [...target, goal, operation.statusUrl ?? null] : target);
+  const lane = laneHeaders && ['lane', selectedSession ? [selectedSession.name, selectedSession.profileDirectoryName] : 'isolated', laneHeaders];
+  const binding = hash(operation ? [...target, goal, operation.statusUrl ?? null, ...(lane ? [lane] : [])] : target);
   const directory = path.join(root, 'operations');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, key + '.jsonl');
@@ -104,11 +105,11 @@ export async function openBrowserOperation(root, { goal, startUrl, session, prov
   }
 }
 
-export async function readOperationStatus(operation, signal) {
+export async function readOperationStatus(operation, signal, laneHeaders) {
   try {
     const response = await fetch(operation.statusUrl, {
       method: 'GET', redirect: 'error', cache: 'no-store',
-      headers: { accept: 'application/json' },
+      headers: { ...laneHeaders, accept: 'application/json' },
       signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
     });
     if (!response.ok) {

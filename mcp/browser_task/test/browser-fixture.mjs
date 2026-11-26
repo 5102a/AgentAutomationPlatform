@@ -137,11 +137,29 @@ export async function startBrowserFixture() {
 
     const [name, action] = new URL(req.url, origin).pathname.split('/').filter(Boolean);
     if (!['simple', 'filter', 'qa', 'race', 'verify', 'disagree', 'auto', 'mixed',
-      'lost-applied', 'lost-missed', 'identity'].includes(name)) {
+      'lost-applied', 'lost-missed', 'identity', 'lane-serial', 'lane-parallel', 'lane-default'].includes(name)) {
       res.writeHead(404).end();
       return;
     }
     const state = route(name);
+    if (name.startsWith('lane-')) {
+      const expectedLane = { 'lane-serial': 'temporary', 'lane-parallel': 'replica' }[name];
+      const expectedKeep = name === 'lane-serial' ? 'keep' : undefined;
+      state.events.push({
+        action: action ?? 'entry',
+        matched: req.headers['x-aap-test-lane'] === expectedLane && req.headers['x-aap-test-keep'] === expectedKeep,
+      });
+      const remote = origin.replace('127.0.0.1', 'localhost') + '/' + name;
+      if (action === 'redirect') return res.writeHead(302, { Location: remote + '/frame' }).end();
+      if (action === 'frame') return html(res, '<h2>Cross-site frame</h2><img src="' + remote + '/resource">');
+      if (action === 'worker-script') {
+        return res.writeHead(200, { 'content-type': 'text/javascript' })
+          .end('fetch("worker-fetch").then(() => self.close())');
+      }
+      if (action) return res.writeHead(204).end();
+      return html(res, threshold(184) + '<iframe src="/' + name + '/redirect"></iframe><img src="' + remote + '/resource">'
+        + '<script>new Worker("/' + name + '/worker-script")</script>');
+    }
     if (action === 'commit' && req.method === 'POST') {
       state.events.push('POST commit');
       state.attempts++;

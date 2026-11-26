@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 import { z } from "zod/v4";
 import { compactSnapshot } from "../../platform.mjs";
+import { takeLaneHeadersFromEnv } from "../../lane-headers.mjs";
+import { createIsolatedLaneRelay } from "../../stagehand-isolated-lane.mjs";
 import { browserbase, localBrowser, Stagehand } from "@browserbasehq/stagehand";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
@@ -20,6 +22,7 @@ const server = new McpServer({
 const toolLogger = createFacadeLogger();
 const screenshotBase64Budget = screenshotBase64BudgetFromArgs(process.argv.slice(2));
 const aapTask = process.argv.includes("--aap-task");
+const laneHeaders = aapTask ? takeLaneHeadersFromEnv() : undefined;
 const serialWrite = process.argv.includes("--aap-serial-write");
 const navigationInput = z.strictObject({
     url: z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
@@ -140,7 +143,14 @@ server.server.setRequestHandler(CallToolRequestSchema, async (request, extra)=>t
 function closeTaskBrowser() {
     return browserClosing ??= (async () => {
         const resources = await resourcesPromise;
-        await resources?.browser.close();
+        try {
+            await resources?.browser.close();
+        } catch (error) {
+            if (!resources?.laneRelay) throw error;
+            await resources.laneRelay.closeBrowser();
+        } finally {
+            resources?.laneRelay?.close();
+        }
     })();
 }
 async function ensureResources() {
@@ -154,12 +164,26 @@ async function ensureResources() {
 async function createResources() {
     const config = stagehandFacadeConfigFromEnv();
     const launchedAt = Date.now();
-    const browser = config.browser.type === "browserbase" ? await browserbase.launch(config.browser.launchOptions) : await localBrowser.launch({ ...config.browser.launchOptions, ...(aapTask && { headless: true }) });
+    let browser = config.browser.type === "browserbase" ? await browserbase.launch(config.browser.launchOptions) : await localBrowser.launch({ ...config.browser.launchOptions, ...(aapTask && { headless: true }) });
+    let laneRelay;
     try {
+        if (laneHeaders) {
+            const cdpUrl = browser.cdpUrl;
+            laneRelay = await createIsolatedLaneRelay(cdpUrl, laneHeaders);
+            await browser.disconnect();
+            browser = await localBrowser.connect({ cdpUrl, extensionCdpUrl: laneRelay.url });
+        }
         const stagehand = await Stagehand.create({
             browser,
             ...config.stagehand
         });
+        if (laneHeaders) {
+            try {
+                await browser.context.setExtraHTTPHeaders(laneHeaders);
+            } catch {
+                throw new Error("Could not configure lane headers for the isolated browser.");
+            }
+        }
         const tools = new StagehandFacadeTools(stagehand, {
             showActions: aapTask || process.env.BROWSER_TASK_VISIBLE === "1",
             ...(aapTask && { compactSnapshot }),
@@ -191,10 +215,12 @@ async function createResources() {
         return {
             browser,
             stagehand,
-            tools
+            tools,
+            laneRelay
         };
     } catch (error) {
-        await browser.close().catch(()=>undefined);
+        await browser.close().catch(() => laneRelay?.closeBrowser().catch(() => undefined));
+        laneRelay?.close();
         throw error;
     }
 }
@@ -231,7 +257,7 @@ async function shutdown(code) {
         new Promise((resolve)=>setTimeout(resolve, 5_000))
     ]);
     const clean = await closeCodeModeStdio([
-        ...resources ? [
+        ...laneHeaders ? [{ close: closeTaskBrowser }] : resources ? [
             {
                 close: ()=>resources.tools.close()
             }

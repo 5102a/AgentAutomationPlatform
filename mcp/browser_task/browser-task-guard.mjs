@@ -6,7 +6,7 @@ const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.t
 
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
 
-export function guardBrowserTools(trace, ledger, operation, signal) {
+export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders) {
   let unresolved = false;
   let pending = false;
   let dispatched = false;
@@ -49,7 +49,7 @@ export function guardBrowserTools(trace, ledger, operation, signal) {
     try {
       await trace.record('tool_started', { tool: name, actions, url: safeTraceUrl(input.url), follow: traceRef(input.follow) });
       if (writes && dispatched && operation?.statusUrl) {
-        const status = await readOperationStatus(operation, taskSignal);
+        const status = await readOperationStatus(operation, taskSignal, laneHeaders);
         await trace.record('reconciliation_between_actions', status);
         if (status.state !== 'not_applied') {
           verifiedApplied = status.state === 'applied';

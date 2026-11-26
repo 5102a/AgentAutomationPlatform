@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
+import { maxLaneHeadersBytes, normalizeLaneHeaders } from './lane-headers.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
@@ -22,6 +23,7 @@ let files = provider ? nativeFiles(configFile, provider.name) : null;
 const tasks = new Map(), requests = new Map();
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 let paired, instance, closing = false, nextId = 0;
+let supportsLaneHeaders = false;
 
 function send(message) {
   const body = Buffer.from(JSON.stringify(message));
@@ -104,10 +106,21 @@ function sameSecret(left, right) {
   return timingSafeEqual(Buffer.from(left), Buffer.from(right));
 }
 
+function disconnectTasks() {
+  for (const task of tasks.values()) {
+    clearTimeout(task.timer);
+    if (task.lane && !task.detached) void extension('close', task.id).catch(() => {});
+    task.detached = true;
+    task.socket?.terminate();
+  }
+  tasks.clear();
+}
+
 async function handleNative(message) {
   if (message.type === 'hello') {
     if (instance || !/^[0-9a-f-]{36}$/.test(message.instance ?? '')) throw new Error('Invalid extension instance.');
     instance = message.instance;
+    supportsLaneHeaders = message.laneHeaders === true;
     for (const candidate of providers) {
       const candidateFiles = nativeFiles(configFile, candidate.name);
       const saved = await readState(candidateFiles.pairing);
@@ -128,12 +141,7 @@ async function handleNative(message) {
       const saved = await readState(files.pairing);
       if (!saved || saved.instance !== instance || !sameSecret(saved.token, paired.token)) {
         // 本窗口的绑定已被其它窗口强制切换或外部取消授权：立即释放本端状态并回到未配对。
-        for (const task of tasks.values()) {
-          clearTimeout(task.timer);
-          task.detached = true;
-          task.socket?.terminate();
-        }
-        tasks.clear();
+        disconnectTasks();
         if (server.listening) {
           server.closeAllConnections();
           await new Promise(resolve => server.close(() => resolve()));
@@ -163,12 +171,7 @@ async function handleNative(message) {
     if (message.instance !== instance || !sameSecret(paired.token, message.token)) {
       throw new Error('Invalid unpair request.');
     }
-    for (const task of tasks.values()) {
-      clearTimeout(task.timer);
-      task.detached = true;
-      task.socket?.terminate();
-    }
-    tasks.clear();
+    disconnectTasks();
     if (server.listening) {
       server.closeAllConnections();
       await new Promise(resolve => server.close(() => resolve()));
@@ -197,12 +200,7 @@ async function handleNative(message) {
       });
       return;
     }
-    for (const task of tasks.values()) {
-      clearTimeout(task.timer);
-      task.detached = true;
-      task.socket?.terminate();
-    }
-    tasks.clear();
+    disconnectTasks();
     if (server.listening) {
       server.closeAllConnections();
       await new Promise(resolve => server.close(() => resolve()));
@@ -243,7 +241,6 @@ async function handleNative(message) {
     await listen(record);
     return;
   }
-  if (!paired) throw new Error('Stagehand extension is not paired.');
   if (message.type === 'reply') {
     const pending = requests.get(message.id);
     if (!pending) return;
@@ -253,22 +250,25 @@ async function handleNative(message) {
     else pending.resolve(message.result);
     return;
   }
+  if (!paired) throw new Error('Stagehand extension is not paired.');
   const task = tasks.get(message.task);
   if (!task) return;
   if (message.type === 'event') {
     sendCdp(task, { method: message.method, params: message.params, sessionId: message.sessionId || task.session });
   } else if (message.type === 'detached') {
     task.detached = true;
+    task.cleanupUnverified = message.cleanupUnverified === true;
     sendCdp(task, { method: 'Target.detachedFromTarget', params: { targetId: task.target?.targetId, sessionId: task.session } });
   }
 }
 
 async function closeTask(task, keepOpen) {
   return task.finish ??= (async () => {
+    if (task.lane && !task.target) keepOpen = false;
     clearTimeout(task.timer);
     try {
       if (!task.detached) await extension('close', task.id, { keepOpen });
-      return { status: keepOpen && !task.detached ? 'kept' : 'closed' };
+      return { status: task.cleanupUnverified ? 'unverified' : keepOpen && !task.detached ? 'kept' : 'closed' };
     } catch {
       return { status: 'unverified' };
     } finally {
@@ -315,6 +315,26 @@ const localRequest = req => !req.headers.origin && req.headers.host === '127.0.0
 function reply(res, code, object) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(object));
 }
+
+async function taskLaneHeaders(req) {
+  if (req.headers['transfer-encoding']) throw new Error('A fixed-length lane header payload is required.');
+  const size = Number(req.headers['content-length'] ?? 0);
+  if (size === 0) return undefined;
+  if (!supportsLaneHeaders || req.headers['content-type'] !== 'application/json'
+      || !Number.isSafeInteger(size) || size > maxLaneHeadersBytes + 16) {
+    throw new Error('Unsupported or oversized lane header payload.');
+  }
+  try {
+    const parts = [];
+    for await (const part of req) parts.push(part);
+    const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
+    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1) throw new Error();
+    return normalizeLaneHeaders(body.laneHeaders);
+  } catch {
+    throw new Error('Invalid lane header payload.');
+  }
+}
+
 const server = createServer(async (req, res) => {
   if (!paired || !localRequest(req) || !sameSecret(req.headers.authorization, 'Bearer ' + paired.token)) {
     reply(res, 404, {});
@@ -322,7 +342,8 @@ const server = createServer(async (req, res) => {
   }
   try {
     if (req.method === 'GET' && req.url === '/ready') {
-      return reply(res, 200, { instance, provider: provider.name, protocolVersion: NATIVE_HOST_PROTOCOL_VERSION });
+      return reply(res, 200, { instance, provider: provider.name, protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
+        ...(supportsLaneHeaders && { laneHeaders: true }) });
     }
     if (req.method === 'POST' && req.url === '/reload') {
       if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });
@@ -330,12 +351,26 @@ const server = createServer(async (req, res) => {
       return reply(res, 200, { ok: true, provider: provider.name, ...result });
     }
     if (req.method === 'POST' && req.url === '/tasks') {
+      const binding = paired;
+      if (tasks.size >= 20) return reply(res, 429, { error: 'Too many browser tasks.' });
+      let laneHeaders;
+      try {
+        laneHeaders = await taskLaneHeaders(req);
+      } catch (error) {
+        return reply(res, 400, { error: error.message });
+      }
+      if (res.destroyed) return;
+      if (paired !== binding) return reply(res, 404, {});
       if (tasks.size >= 20) return reply(res, 429, { error: 'Too many browser tasks.' });
       const id = randomUUID();
-      const task = { id, session: randomUUID(), key: randomBytes(32).toString('hex') };
+      const task = { id, session: randomUUID(), key: randomBytes(32).toString('hex'), lane: Boolean(laneHeaders) };
       tasks.set(id, task);
+      if (laneHeaders) res.once('close', () => {
+        if (!res.writableFinished) void closeTask(task, false);
+      });
       try {
-        const { targetInfo } = await extension('open', id, { background: true });
+        const { targetInfo } = await extension('open', id, { background: true, ...(laneHeaders && { laneHeaders }) });
+        if (task.finish || task.detached) throw new Error('The Stagehand task was closed before opening.');
         if (!targetInfo?.targetId || targetInfo.type !== 'page') throw new Error('Stagehand could not allocate a task tab.');
         task.target = { ...targetInfo, attached: true, url: 'about:blank' };
         task.timer = setTimeout(() => void closeTask(task, false), 20000);

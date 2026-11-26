@@ -3,5 +3,12 @@
   "claudeExecutable": "C:/path/to/claude.exe",
   "pythonw": "C:/path/to/pythonw.exe",
   "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
-  "browserProviders": []
+  "browserProviders": [],
+  "lanePresets": {
+    "example-requirement": {
+      "headers": {
+        "x-example-lane": "test-example"
+      }
+    }
+  }
 }

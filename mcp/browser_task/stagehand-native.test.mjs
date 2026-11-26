@@ -6,6 +6,7 @@ import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { connectStagehandNative } from './stagehand-native-client.mjs';
 import {
   chromeLocalStatePaths,
   extensionIdFromManifestKey,
@@ -76,7 +77,7 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
 
   const spawned = [];
   function startHost() {
-    const child = spawn(process.execPath, [hostScript, configFile, '*'], { stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(process.execPath, [hostScript, configFile, '*'], { stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true });
     spawned.push(child);
     let buf = Buffer.alloc(0);
     const waiters = [];
@@ -146,6 +147,9 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     assert.equal(reconA.overview.length, 2);
     assert.equal(reconA.overview.find(item => item.name === 'p18').current, true);
     assert.match(reconA.message, /已连接 AAP/);
+    const laneHeaders = { 'x-aap-example-lane': 'example' };
+    const pairedConfig = { configFile, name: 'p18', profileDirectoryName: 'Profile 18', laneHeaders };
+    await assert.rejects(connectStagehandNative(pairedConfig), /does not support lane headers/);
 
     // 4. Unpairing p18 releases the slot and lets the extension re-pair immediately
     hostA2.send({ type: 'unpair', instance: instA, token: tokA });
@@ -184,6 +188,45 @@ test('multi-profile native host pairs multiple Chrome profiles independently and
     assert.equal(helloC.canApprove, false);
     assert.match(helloC.message, /不匹配/);
     hostC.close();
+
+    const hostLane = startHost();
+    hostLane.send({ type: 'hello', instance: instA, token: tokA2, laneHeaders: true });
+    assert.equal((await hostLane.next()).canUnpair, true);
+    const { port } = await readState(nativeFiles(configFile, 'p18').endpoint);
+    const origin = 'http://127.0.0.1:' + port;
+    const headers = { authorization: 'Bearer ' + tokA2 };
+    const ready = await fetch(origin + '/ready', { headers }).then(response => response.json());
+    assert.equal(ready.laneHeaders, true);
+    assert.equal((await fetch(origin + '/ready')).status, 404);
+    const create = (body, signal) => fetch(origin + '/tasks', {
+      method: 'POST', headers: { ...headers, ...(body && { 'content-type': 'application/json' }) },
+      ...(body && { body: JSON.stringify(body) }), signal,
+    });
+    assert.equal((await create({ laneHeaders: { Authorization: 'sensitive-example' } })).status, 400);
+    assert.equal((await create({ laneHeaders: { 'x-too-long': 'x'.repeat(4096) } })).status, 400);
+    const oldCall = create();
+    const oldOpen = await hostLane.next();
+    assert.equal(oldOpen.op, 'open');
+    assert.equal(Object.hasOwn(oldOpen, 'laneHeaders'), false);
+    hostLane.send({ type: 'reply', id: oldOpen.id, result: { targetInfo: { targetId: 'page', type: 'page' } } });
+    const oldResponse = await oldCall;
+    assert.equal(oldResponse.status, 201);
+    assert.deepEqual(Object.keys(await oldResponse.json()).sort(), ['id', 'key']);
+
+    const cancellation = new AbortController();
+    const laneCall = create({ laneHeaders }, cancellation.signal);
+    const open = await hostLane.next();
+    assert.equal(open.op, 'open');
+    assert.deepEqual(open.laneHeaders, laneHeaders);
+    cancellation.abort();
+    await assert.rejects(laneCall, { name: 'AbortError' });
+    const close = await hostLane.next();
+    assert.equal(close.op, 'close');
+    assert.equal(close.task, open.task);
+    assert.equal(close.keepOpen, false);
+    hostLane.send({ type: 'reply', id: close.id, result: {} });
+    hostLane.send({ type: 'reply', id: open.id, error: 'Closed during open' });
+    hostLane.close();
   } finally {
     for (const child of spawned) {
       try { child.stdin.end(); child.kill(); } catch {}

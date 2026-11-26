@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -59,6 +59,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
   await writeFile(configFile, JSON.stringify({
     chromeExecutable: chrome, claudeExecutable: claude, pythonw, browserProviders: [],
     gatewayUrl: fixture.origin + '/v1/messages', allowEmptyAuth: true,
+    lanePresets: { test: { provider: 'unused-profile', headers: { 'X-AAP-Test-Lane': 'preset', 'X-AAP-Test-Keep': 'keep' } } },
   }));
   const connect = async () => {
     const entry = resolveSubprocessCommand(process.execPath, [path.join(mcp, 'aap-browser.mjs')], {
@@ -96,6 +97,31 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     assert.deepEqual(tools.map(tool => tool.name).sort(),
       ['browser_extract', 'browser_inspect', 'browser_profiles', 'browser_task', 'browser_trace']);
     assert.deepEqual(checkSuccess(await call('browser_profiles'), 'profiles').providers, []);
+  });
+
+  await t.test('lane headers cover isolated navigation, cross-site resources and parallel reads without changing the config', async () => {
+    const originalConfig = await readFile(configFile);
+    const conflict = await task('lane-serial', 'Read the threshold.', {
+      session: 'existing', lanePreset: 'test', provider: 'other-profile',
+    });
+    assert.equal(conflict.structuredContent.error.code, 'LANE_PROVIDER_CONFLICT');
+    assert.deepEqual(fixture.route('lane-serial').events, []);
+    const results = await Promise.all([
+      task('lane-serial', 'Read the threshold.', { lanePreset: 'test', laneHeaders: { 'x-aap-test-lane': 'temporary' } }),
+      task('lane-parallel', 'Read the threshold.', { parallel: { instances: 2 }, laneHeaders: { 'X-AAP-Test-Lane': 'replica' } }),
+      task('lane-default', 'Read the threshold.'),
+    ]);
+    for (const [i, name] of ['lane-serial', 'lane-parallel', 'lane-default'].entries()) {
+      const result = checkSuccess(results[i], name);
+      assert.equal(result.answer, 184);
+      assert.equal(result.tabCleanup.status, 'closed');
+      const { events } = fixture.route(name);
+      for (const action of ['entry', 'redirect', 'frame', 'resource', 'worker-script', 'worker-fetch']) {
+        assert.ok(events.some(event => event.action === action), name + ' missing request: ' + action);
+      }
+      assert.deepEqual(events.filter(event => !event.matched), [], name);
+    }
+    assert.deepEqual(await readFile(configFile), originalConfig);
   });
 
   await t.test('runs simple, standard and complex browser QA tasks concurrently', async () => {

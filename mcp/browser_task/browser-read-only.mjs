@@ -3,6 +3,7 @@ import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { compactSnapshot } from './platform.mjs';
+import { takeLaneHeadersFromEnv } from './lane-headers.mjs';
 
 const require = createRequire(import.meta.url);
 const { chromium } = createRequire(require.resolve('@playwright/mcp/package.json'))('playwright-core');
@@ -12,6 +13,7 @@ const urlSchema = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
   return !url.username && !url.password;
 });
 const startUrl = urlSchema.parse(process.env.AAP_BROWSER_READ_START_URL);
+const laneHeaders = takeLaneHeadersFromEnv();
 const destinations = new Set([startUrl]);
 let launch;
 let resources;
@@ -27,7 +29,10 @@ async function start() {
   const browser = await (launch ??= chromium.launch({
     executablePath: process.env.BENCH_CHROME, headless: true,
   }));
-  const context = await browser.newContext({ serviceWorkers: 'block', acceptDownloads: false });
+  const context = await browser.newContext({
+    serviceWorkers: 'block', acceptDownloads: false,
+    ...(laneHeaders && { extraHTTPHeaders: laneHeaders }),
+  });
   await context.route('**/*', route => {
     const request = route.request();
     const headers = request.headers();

@@ -36,18 +36,63 @@ const stateReply = message => ({ ...state, ...(message && { message }) });
 const sessionTarget = (tabId, sessionId) => ({ tabId, ...(sessionId && { sessionId }) });
 const send = payload => native?.postMessage(payload);
 const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('');
+const laneAutoAttach = {
+  autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
+  filter: [{ type: 'iframe' }, { type: 'worker' }, { exclude: true }],
+};
+const sessionGone = error => /No session with given id|Session with given id not found|Target closed|Detached while handling command/i.test(error.message);
 
-async function closeTab(task, keepOpen = false) {
-  const tab = tabs.get(task);
-  if (!tab) return;
-  tabs.delete(task);
-  if (keepOpen) {
-    await chrome.debugger.detach({ tabId: tab.id });
-  } else {
+async function installLaneHeaders(target, headers) {
+  await chrome.debugger.sendCommand(target, 'Network.enable');
+  await chrome.debugger.sendCommand(target, 'Network.setExtraHTTPHeaders', { headers });
+  await chrome.debugger.sendCommand(target, 'Target.setAutoAttach', laneAutoAttach);
+}
+
+async function removeTaskTabs(tab) {
+  try {
     await Promise.all([tab.id, ...tab.popups].map(id => chrome.tabs.remove(id).catch(async error => {
       if (await chrome.tabs.get(id).catch(() => null)) throw error;
     })));
+  } catch (error) {
+    if (!tab.laneHeaders) throw error;
+    await chrome.debugger.detach({ tabId: tab.id }).catch(() => {});
+    throw new Error('Could not verify cleanup of the paired lane task tab.');
   }
+}
+
+function closeTab(task, keepOpen = false) {
+  const tab = tabs.get(task);
+  if (!tab) return Promise.resolve();
+  if (!tab.closing || !keepOpen) tab.keepOpen = keepOpen && (!tab.laneHeaders || tab.ready);
+  return tab.closing ??= (async () => {
+    try {
+      await tab.created.catch(() => {});
+      if (tab.id === undefined) return;
+      if (tab.keepOpen) {
+        try {
+          if (tab.laneHeaders) {
+            await Promise.allSettled([...tab.children.values()].map(child => child.installing));
+            await Promise.all([undefined, ...tab.children.keys()].map(async sessionId => {
+              try {
+                await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), 'Network.setExtraHTTPHeaders', { headers: {} });
+              } catch (error) {
+                if (!sessionId || tab.children.has(sessionId) && !sessionGone(error)) throw error;
+              }
+            }));
+          }
+          await chrome.debugger.detach({ tabId: tab.id });
+          if (tab.keepOpen) return;
+        } catch (error) {
+          if (!tab.laneHeaders) throw error;
+          await removeTaskTabs(tab);
+          throw new Error('Could not verify lane header cleanup before keeping the task tab.');
+        }
+      }
+      await removeTaskTabs(tab);
+    } finally {
+      tabs.delete(task);
+    }
+  })();
 }
 function connect() {
   if (native) return handshake;
@@ -67,32 +112,48 @@ function connect() {
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
       resolve();
     });
-    void identity().then(data => { if (native === port) port.postMessage({ type: 'hello', ...data }); });
+    void identity().then(data => { if (native === port) port.postMessage({ type: 'hello', ...data, laneHeaders: true }); });
   });
   return handshake;
 }
 
 const allowed = /^(Accessibility|CSS|DOM|DOMSnapshot|Emulation|Input|Page|Runtime)\./;
 const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders }) {
   try {
     let result = {};
     if (op === 'open') {
       if (tabs.has(task)) throw new Error('Task tab already exists');
-      const current = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
-      const windowId = current?.id;
-      if (!Number.isInteger(windowId) || windowId < 0) throw new Error('Open an existing Chrome window for this paired profile first.');
-      const { id: tabId } = await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
-      const tab = { id: tabId, children: new Set(), popups: new Set() };
-      if (native !== port) {
-        await chrome.tabs.remove(tabId);
-        return;
-      }
+      const tab = { children: new Map(), popups: new Set(), laneHeaders };
       tabs.set(task, tab);
-      await groupTaskTab(tabId, windowId);
+      const requireActive = () => {
+        if (native !== port || tab.closing || tabs.get(task) !== tab) throw new Error('The task tab was closed before opening.');
+      };
+      tab.created = (async () => {
+        const current = await chrome.windows.getLastFocused({ windowTypes: ['normal'] }).catch(() => null);
+        requireActive();
+        const windowId = current?.id;
+        if (!Number.isInteger(windowId) || windowId < 0) throw new Error('Open an existing Chrome window for this paired profile first.');
+        const opened = await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
+        tab.id = opened.id;
+        return windowId;
+      })();
       try {
+        const windowId = await tab.created;
+        const tabId = tab.id;
+        requireActive();
+        await groupTaskTab(tabId, windowId);
+        requireActive();
         await chrome.debugger.attach({ tabId }, '1.3');
+        requireActive();
+        if (laneHeaders) {
+          try { await installLaneHeaders({ tabId }, laneHeaders); }
+          catch { throw new Error('Could not configure lane headers for the paired task tab.'); }
+        }
+        requireActive();
         const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo');
+        requireActive();
+        tab.ready = true;
         result = { targetInfo };
       } catch (error) {
         await closeTab(task).catch(() => {});
@@ -102,11 +163,12 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       await closeTab(task, keepOpen);
     } else if (op === 'command') {
       const tab = tabs.get(task);
-      if (!tab || sessionId && !tab.children.has(sessionId)) throw new Error('Task tab session is unavailable');
+      if (!tab || tab.closing || sessionId && !tab.children.has(sessionId)) throw new Error('Task tab session is unavailable');
       if ((!allowed.test(method) && !['Network.enable', 'Network.disable', 'Target.setAutoAttach'].includes(method)) || denied.has(method)) {
         throw new Error('Command unavailable in this task tab: ' + method);
       }
-      if (method !== 'Page.bringToFront') {
+      if (method !== 'Page.bringToFront'
+          && !(tab.laneHeaders && (method === 'Target.setAutoAttach' || method === 'Network.disable'))) {
         result = await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), method, params || {});
       }
     } else if (op === 'reload') {
@@ -124,11 +186,53 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
     if (native === port) send({ type: 'reply', id, error: String(error.message || error) });
   }
 }
+
+function reportDetached(task) {
+  const port = native;
+  void closeTab(task).then(
+    () => { if (native === port) send({ type: 'detached', task }); },
+    () => { if (native === port) send({ type: 'detached', task, cleanupUnverified: true }); },
+  );
+}
+
+function forgetChild(tab, sessionId) {
+  tab.children.delete(sessionId);
+  for (const [id, child] of tab.children) if (child.parent === sessionId) forgetChild(tab, id);
+}
+
+function withoutLaneHeaders(headers, laneHeaders) {
+  return Object.fromEntries(Object.entries(headers).filter(([name]) => !Object.hasOwn(laneHeaders, name.toLowerCase())));
+}
+
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   for (const [task, tab] of tabs) {
     if (tab.id !== tabId) continue;
-    if (method === 'Target.attachedToTarget') tab.children.add(params.sessionId);
-    if (method === 'Target.detachedFromTarget') tab.children.delete(params.sessionId);
+    if (method === 'Target.detachedFromTarget') forgetChild(tab, params.sessionId);
+    if (tab.closing) break;
+    if (method === 'Target.attachedToTarget') {
+      if (tab.laneHeaders && !['iframe', 'worker'].includes(params.targetInfo.type)) break;
+      const child = { parent: sessionId };
+      tab.children.set(params.sessionId, child);
+      if (tab.laneHeaders) {
+        const target = sessionTarget(tabId, params.sessionId);
+        child.installing = installLaneHeaders(target, tab.laneHeaders);
+        void child.installing.then(async () => {
+          if (tab.closing || !tab.children.has(params.sessionId)) return;
+          if (params.targetInfo.type === 'worker') {
+            await chrome.debugger.sendCommand(target, 'Runtime.runIfWaitingForDebugger');
+          }
+          if (!tab.closing && tab.children.has(params.sessionId)) send({ type: 'event', task, sessionId, method, params });
+        }).catch(error => {
+          if (!tab.closing && tab.children.has(params.sessionId) && !sessionGone(error)) reportDetached(task);
+        });
+        break;
+      }
+    } else if (tab.laneHeaders && method.startsWith('Network.')) {
+      if (params.request?.headers) params = { ...params, request: { ...params.request, headers: withoutLaneHeaders(params.request.headers, tab.laneHeaders) } };
+      if (method === 'Network.requestWillBeSentExtraInfo' && params.headers) {
+        params = { ...params, headers: withoutLaneHeaders(params.headers, tab.laneHeaders) };
+      }
+    }
     send({ type: 'event', task, sessionId, method, params });
     break;
   }
@@ -136,8 +240,13 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
 function disconnected(tabId) {
   for (const [task, tab] of tabs) {
     if (tab.id !== tabId) continue;
-    void closeTab(task).catch(() => {});
-    send({ type: 'detached', task });
+    if (!tab.closing) {
+      if (tab.laneHeaders) reportDetached(task);
+      else {
+        void closeTab(task).catch(() => {});
+        send({ type: 'detached', task });
+      }
+    }
     break;
   }
 }

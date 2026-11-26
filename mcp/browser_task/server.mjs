@@ -17,6 +17,7 @@ import { createStagehandPairedBrowser } from './stagehand-paired-browser.mjs';
 import { createIsolatedStagehandBrowser } from './stagehand-isolated-browser.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
 import { assertAllowedPage, selectSession } from './session-routing.mjs';
+import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -55,7 +56,7 @@ const tools = ['snapshot', 'run', 'screenshot', 'annotate'].map(name => 'mcp__st
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const serverName = new URL(import.meta.url).searchParams.get('names') === 'canonical' ? 'aap_browser_use' : 'browser_task';
 const server = new McpServer({
-  name: serverName, version: '1.0.0',
+  name: serverName, version: '1.1.0',
   ...(serverName === 'aap_browser_use' && { title: 'AAP Browser Use' }),
 });
 const transport = new StdioServerTransport();
@@ -230,6 +231,8 @@ server.registerTool('browser_task', {
     visible: z.boolean().optional().describe('Compatibility option for existing sessions. The browser keeps its current focus and window order. Isolated sessions are headless.'),
     session: z.enum(['auto', 'isolated', 'existing']).optional().describe('Reuse the registered login session for this site, or request an isolated browser.'),
     provider: z.string().max(100).optional().describe('Name of the registered browser profile to reuse when explicitly requested.'),
+    lanePreset: z.string().trim().min(1).max(120).optional().describe('Name of a lane preset in local.json. Headers apply to requests across sites in this task session.'),
+    laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('HTTP headers for this task only, overriding preset headers with the same name. Use non-secret routing values.'),
     keepOpen: z.boolean().optional().describe('Keep the tabs opened for this task after it ends. Defaults to false.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory where lossless PNG screenshots and annotated bug captures are saved.'),
     returnImages: z.boolean().optional().describe('Include saved PNG screenshots as MCP image content blocks. Defaults to true.'),
@@ -264,11 +267,35 @@ function checkedTask(args, extra, options) {
   const budget = estimateTaskBudget({ goal: args.goal, timeoutMs: args.timeoutMs });
   return runBrowserTaskWithinDeadline(recoveryRoot,
     (trace, guard, signal) => runBrowserTask(args, { ...extra, signal }, { ...options, trace, guard }),
-    args, AbortSignal.any([extra.signal, tasks.signal]), budget);
+    options?.laneHeaders ? { ...args, laneHeaders: options.laneHeaders, selectedSession: options.selected } : args,
+    AbortSignal.any([extra.signal, tasks.signal]), budget);
 }
 
-async function runBrowserTaskRequest({ parallel, ...args }, extra) {
-  if (!parallel) return checkedTask(args, extra);
+async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, ...args }, extra) {
+  let lane;
+  try {
+    lane = resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders });
+  } catch (error) {
+    return failedBrowserTask(browserFailure('INVALID_LANE_HEADERS', 'input', error.message,
+      'agent', 'Check the selected preset and task headers.'));
+  }
+  let laneOptions;
+  if (lane.headers) {
+    let selected = null;
+    if (!parallel || parallel.readOnlyGoal) {
+      if (args.session !== 'isolated' && lane.provider && args.provider && lane.provider !== args.provider) {
+        return failedBrowserTask(browserFailure('LANE_PROVIDER_CONFLICT', 'input', 'The requested provider differs from the lane preset provider.',
+          'agent', 'Use the lane preset provider or an isolated session.'));
+      }
+      try {
+        selected = selectSession(args.startUrl, args.session ?? 'auto', args.provider || lane.provider, config.browserProviders ?? []);
+      } catch {
+        return profileUnavailable();
+      }
+    }
+    laneOptions = { laneHeaders: lane.headers, selected };
+  }
+  if (!parallel) return checkedTask(args, extra, laneOptions);
   const fail = (text, parallelInfo) => failedBrowserTask(browserFailure(
     parallelInfo ? 'READ_REPLICA_FAILED' : 'INVALID_EXECUTION_SCOPE', parallelInfo ? 'browser' : 'input', text,
     'agent', parallelInfo ? 'Inspect the replica traces and retry only the read phase, using another observed route or read strategy.'
@@ -296,7 +323,9 @@ async function runBrowserTaskRequest({ parallel, ...args }, extra) {
     instances, strategy: selectedStrategy, signal,
     run: async (childSignal, progress) => {
       const trace = await createBrowserTrace(recoveryRoot);
-      return runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, { readOnly: true, progress, trace });
+      return runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, {
+        readOnly: true, progress, trace, ...(laneOptions && { laneHeaders: laneOptions.laneHeaders, selected: null }),
+      });
     },
   });
   const parallelInfo = {
@@ -312,7 +341,7 @@ async function runBrowserTaskRequest({ parallel, ...args }, extra) {
   if (readOnlyGoal) {
     const remaining = Math.max(15_000, totalBudget - Math.round(performance.now() - started));
     const preparation = { answer: output.structuredContent.answer, sources: reads.sources };
-    output = await checkedTask({ ...args, timeoutMs: remaining }, { ...extra, signal }, { preparation });
+    output = await checkedTask({ ...args, timeoutMs: remaining }, { ...extra, signal }, { ...laneOptions, preparation });
     parallelInfo.execution = 'single';
   }
   const structuredContent = {
@@ -328,14 +357,17 @@ async function runBrowserTaskRequest({ parallel, ...args }, extra) {
   };
 }
 
-async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard } = {}) {
+function profileUnavailable(traceId) {
+  return failedBrowserTask(browserFailure('PROFILE_UNAVAILABLE', 'profile', 'The requested paired browser profile is unavailable for this origin.',
+    'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
+}
+
+async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, selected } = {}) {
   const started = performance.now();
-  let selected;
   try {
-    selected = selectSession(startUrl, session, provider, config.browserProviders ?? []);
+    if (selected === undefined) selected = selectSession(startUrl, session, provider, config.browserProviders ?? []);
   } catch {
-    return failedBrowserTask(browserFailure('PROFILE_UNAVAILABLE', 'profile', 'The requested paired browser profile is unavailable for this origin.',
-      'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), trace?.id);
+    return profileUnavailable(trace?.id);
   }
 
   const allowedTools = readOnly ? readTools : tools;
@@ -396,6 +428,7 @@ async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: selected.origins, startUrl,
       configFile, keepOpen, guard,
       screenshotDir: resolvedScreenshotDir,
+      ...(laneHeaders && { laneHeaders }),
     } : null;
     await notify(existing ? 'Connecting to Chrome provider ' + existing.name : 'Starting a headless Chrome session');
     if (existing) {
@@ -416,6 +449,7 @@ async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible
           BROWSER_TASK_VISIBLE: '0',
           STAGEHAND_FACADE_ARTIFACT_ROOT: workspace,
           ...(readOnly && { AAP_BROWSER_READ_START_URL: startUrl }),
+          ...(laneHeaders && { [laneHeadersEnv]: JSON.stringify(laneHeaders) }),
         },
       });
     }
@@ -575,6 +609,9 @@ async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible
     };
     const actionError = guard?.lastError();
     const failure = !signal.aborted && (actionError?.stage === 'target' || actionError?.code === 'WRITE_BATCH_REQUIRES_SINGLE_ACTION') ? actionError
+      : !signal.aborted && error?.code === 'LANE_RUNTIME_UNAVAILABLE'
+        ? browserFailure('LANE_RUNTIME_UNAVAILABLE', 'profile', 'The paired browser runtime does not support lane headers.',
+          'human', 'Update the AAP extension and native host for the paired Profile and reconnect.')
       : blocked ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
         'human', gateMessages[blocked])
       : auth ? browserFailure('AUTH_OR_PROFILE_REQUIRED', stage, 'The browser or model session requires login, valid credentials or pairing.',

@@ -23,15 +23,28 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     if (endpoint?.instance === binding.instance && Number.isInteger(endpoint.port) && endpoint.port > 0 && endpoint.port <= 65535) {
       const url = 'http://127.0.0.1:' + endpoint.port;
       const ready = await fetch(url + '/ready', { headers, signal }).catch(() => null);
-      if (ready?.ok && (await ready.json()).instance === binding.instance) {
-        origin = url;
-        break;
+      if (ready?.ok) {
+        const status = await ready.json();
+        if (status.instance === binding.instance) {
+          if (config.laneHeaders && status.laneHeaders !== true) {
+            throw Object.assign(new Error('The paired browser runtime does not support lane headers.'), {
+              code: 'LANE_RUNTIME_UNAVAILABLE',
+            });
+          }
+          origin = url;
+          break;
+        }
       }
     }
     await setTimeout(500, undefined, { signal });
   }
   if (!origin) throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile.');
-  const response = await fetch(origin + '/tasks', { method: 'POST', headers: { ...headers, 'aap-background': '1' }, signal });
+  const response = await fetch(origin + '/tasks', {
+    method: 'POST', headers: { ...headers, 'aap-background': '1',
+      ...(config.laneHeaders && { 'content-type': 'application/json' }) },
+    ...(config.laneHeaders && { body: JSON.stringify({ laneHeaders: config.laneHeaders }) }),
+    signal,
+  });
   const task = await response.json();
   if (!response.ok) throw new Error(task.error || 'AAP Stagehand could not create a task.');
   if (!/^[a-f0-9-]{36}$/.test(task.id) || !/^[a-f0-9]{64}$/.test(task.key)) throw new Error('Invalid AAP Stagehand task.');

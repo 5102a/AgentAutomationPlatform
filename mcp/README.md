@@ -34,6 +34,10 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页（不触碰用户现有页面；传 `keepOpen: true` 可保留）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
 
+`browser_task` 可选传入 `lanePreset` 和 `laneHeaders`。在本机 `local.json` 的 `lanePresets` 按需求登记 `{"预设名":{"provider":"ai-test","headers":{"x-example-lane":"test-example"}}}`，其中 `provider` 可省略。修改文件后重连 MCP。调用时可单独传 `laneHeaders`，也可与预设合用。头名按大小写不敏感处理，临时值覆盖同名预设值，其他预设值保留。有效头集合最多 4096 字节。临时值只在当前任务内生效。
+
+泳道头随任务会话的请求发送，包括跨站请求。只填写允许发给这些站点的测试路由值，避免凭据。配对会话需要支持泳道头的扩展和原生宿主。保留任务标签前会清除泳道头。指定 `session: "isolated"` 时仍使用匿名无头会话，并行只读副本沿用相同泳道头。声明 `operation` 时，权威状态查询沿用同一组头，恢复时需保持有效泳道头与实际会话一致。
+
 `browser_task` 会并行准备模型连接和起始页，在独立 Chrome 或 Stagehand 配对会话中将首屏快照交给模型。同页已知目标可批量执行，导航或动作批次成功后会返回新快照。跨页操作使用当前页面的 ID，独立浏览器遇到异步内容时也可按页面状态等待。`modelRequests`、`usage` 与 `timings` 可用于对比往返次数、token 和耗时。独立会话以无头模式运行。已配对会话只在已有 Chrome 窗口内创建后台任务标签，保留当前窗口层级和选中的标签。需要观看时可手动选中 AAP 任务标签，想在完成后继续查看可设 `keepOpen: true`。
 
 Stagehand 配对会话遇到较大的页面快照时，会优先返回唯一的主内容区及其元素 ID。需要操作全局菜单或查看其他区域时，内部 Agent 可以请求 `snapshot({full:true})`。可用 `run({follow: 链接 ID})` 在当前标签页直接打开已观察并核对过的站内链接，得到新页面快照。点击普通链接时也会短暂等待实际导航。

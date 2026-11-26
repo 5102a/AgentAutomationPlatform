@@ -40,7 +40,7 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
 }
 
 export async function runCheckedBrowserTask(root, run, args, signal, status = {}) {
-  const { operation, startUrl } = args;
+  const { operation, startUrl, laneHeaders } = args;
   const fail = error => failedBrowserTask(error, trace?.id, operation && { operationId: operation.id });
   let trace;
   let ledger;
@@ -62,7 +62,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     ledger = await openBrowserOperation(root, args, trace);
     const reconcile = async ({ allowRelease = true } = {}) => {
       if (!operation) return { state: 'unknown', reason: 'AUTHORITATIVE_STATUS_REQUIRED' };
-      const status = await readOperationStatus(operation, signal);
+      const status = await readOperationStatus(operation, signal, laneHeaders);
       await trace.record('reconciled', status);
       if (status.state === 'applied' || (allowRelease && status.state === 'not_applied')) {
         await ledger.set(status.state === 'applied' ? 'applied' : 'not_dispatched');
@@ -90,7 +90,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     };
     if (ledger.error) {
       if (ledger.reconcileInterrupted) {
-        const proof = await readOperationStatus(operation, signal);
+        const proof = await readOperationStatus(operation, signal, laneHeaders);
         await trace.record('interrupted_operation_checked', proof);
         if (proof.state === 'applied') return reconciled();
         return fail({ ...ledger.error, reason: proof.reason ?? 'CLEANUP_NOT_CONFIRMED' });
@@ -112,7 +112,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       unresolvedPrior = false;
     }
     signal.throwIfAborted();
-    guard = guardBrowserTools(trace, ledger, operation, signal);
+    guard = guardBrowserTools(trace, ledger, operation, signal, laneHeaders);
     const result = await run(trace, guard);
     await guard.settled();
     if (ledger.last()?.state === 'applied' && operation) return reconciled(result.isError ? undefined : result);

@@ -6,11 +6,63 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
 import { failedBrowserTask, runBrowserTaskWithinDeadline, runCheckedBrowserTask } from './browser-task-execution.mjs';
-import { browserFailure, readBrowserTrace } from './browser-task-recovery.mjs';
+import { browserFailure, readBrowserTrace, readOperationStatus } from './browser-task-recovery.mjs';
 
 const input = { actions: [{ op: 'fill', id: '0-12', value: 'test-private-value' }] };
 const aborted = failedBrowserTask(browserFailure('TASK_TIMEOUT', 'browser', 'Timed out', 'agent', 'Inspect.'));
 const success = { content: [{ type: 'text', text: 'done' }], structuredContent: { answer: 'done' } };
+
+test('protected writes reconcile with their original lane and actual profile, preserving the old implicit lock', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
+  const probes = [];
+  const site = createServer((req, res) => {
+    probes.push([req.method, req.headers['x-test-lane'], req.headers.accept, req.headers.cookie]);
+    if (req.url === '/redirect') return res.writeHead(307, { location: '/status' }).end();
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      operationId: 'lane-write', state: 'applied',
+    }));
+  }).listen(0, '127.0.0.1');
+  t.after(async () => {
+    site.close();
+    site.closeAllConnections();
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(site, 'listening');
+  const startUrl = 'http://127.0.0.1:' + site.address().port;
+  const operation = { id: 'lane-write', statusUrl: startUrl + '/status' };
+  const signal = new AbortController().signal;
+  const legacy = { goal: 'Submit once', startUrl };
+  const selectedSession = { name: 'test', profileDirectoryName: 'Profile 2' };
+  const laneHeaders = { 'x-test-lane': 'example-routing-value' };
+  const args = { ...legacy, operation, selectedSession, laneHeaders };
+  const run = (args, task) => runCheckedBrowserTask(root, task, args, signal);
+  const lost = async (_trace, guard) => {
+    await guard.callTool('run', input, async () => aborted);
+    return aborted;
+  };
+  assert.equal((await run(args, lost)).structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  const unexpected = () => assert.fail('Recovery must not open or dispatch another task');
+  for (const change of [
+    { laneHeaders: { 'x-test-lane': 'other' } },
+    { laneHeaders: undefined },
+    { selectedSession: { ...selectedSession, profileDirectoryName: 'Profile 3' } },
+  ]) {
+    assert.equal((await run({ ...args, ...change }, unexpected)).structuredContent.error.code, 'OPERATION_ID_CONFLICT');
+  }
+  assert.deepEqual(probes, []);
+  assert.equal((await run(args, unexpected)).structuredContent.effect, 'applied');
+  assert.deepEqual(probes, [['GET', 'example-routing-value', 'application/json', undefined]]);
+  assert.equal((await readOperationStatus({ ...operation, statusUrl: startUrl + '/redirect' }, signal, laneHeaders)).state, 'unknown');
+  assert.equal(probes.length, 2);
+
+  assert.equal((await run(legacy, lost)).structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  const implicit = await run({ ...legacy, selectedSession, laneHeaders }, unexpected);
+  assert.equal(implicit.structuredContent.error.reason, 'AUTHORITATIVE_STATUS_REQUIRED');
+  const operationFiles = await readdir(path.join(root, 'operations'));
+  for (const file of operationFiles) {
+    assert.doesNotMatch(await readFile(path.join(root, 'operations', file), 'utf8'), /example-routing-value/);
+  }
+});
 
 test('lost receipt blocks writes until a read-only, matching final status is available', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
