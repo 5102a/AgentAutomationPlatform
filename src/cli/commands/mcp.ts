@@ -1,4 +1,5 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { CliUsageError, flagBool, flagString, type ParsedArgs } from '../args.ts';
@@ -24,17 +25,47 @@ interface Catalog {
   serve(server: McpRegistration): Promise<void>;
 }
 
+function resolveSnapshotCatalog(env: NodeJS.ProcessEnv): string | null {
+  const updateHome = env.AAP_UPDATE_HOME?.trim()
+    ? resolve(env.AAP_UPDATE_HOME.trim())
+    : join(homedir(), '.local', 'share', 'aap', 'updates');
+  const statePath = join(updateHome, 'state.json');
+  if (!existsSync(statePath)) return null;
+  try {
+    const state = JSON.parse(readFileSync(statePath, 'utf8')) as { current?: { snapshotDir?: string } };
+    const snapshotDir = state?.current?.snapshotDir;
+    if (!snapshotDir) return null;
+    const mcpBase = join(snapshotDir, 'mcp');
+    if (!existsSync(mcpBase)) return null;
+    for (const entry of readdirSync(mcpBase, { withFileTypes: true })) {
+      if (!entry.isDirectory()) continue;
+      const candidate = join(mcpBase, entry.name, 'mcp', 'catalog.mjs');
+      if (existsSync(candidate)) return candidate;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
 function catalogPath(env: NodeJS.ProcessEnv): string {
   const custom = env.AAP_MCP_ROOT?.trim();
   if (custom && !isAbsolute(custom)) throw new CliUsageError('AAP_MCP_ROOT 必须是 MCP 目录的绝对路径。');
+  if (custom) {
+    const file = resolve(custom, 'catalog.mjs');
+    if (!existsSync(file)) throw new Error('AAP_MCP_ROOT 下找不到 catalog.mjs。');
+    return file;
+  }
   const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
   const releases = dirname(repo);
   const local = dirname(releases);
   const host = basename(releases) === 'releases' && basename(local) === '.local'
     && /^[a-f0-9]{40}$/.test(basename(repo)) ? dirname(local) : repo;
-  const file = resolve(custom || join(host, 'mcp'), 'catalog.mjs');
-  if (!existsSync(file)) throw new Error('找不到 AAP 的 MCP 目录，请使用 AAP 源码目录或配置 AAP_MCP_ROOT。');
-  return file;
+  const repoCatalog = resolve(join(host, 'mcp'), 'catalog.mjs');
+  if (existsSync(repoCatalog)) return repoCatalog;
+  const snapshotCatalog = resolveSnapshotCatalog(env);
+  if (snapshotCatalog) return snapshotCatalog;
+  throw new Error('找不到 AAP 的 MCP 目录，请先运行 aap update、在 AAP 源码目录运行，或配置 AAP_MCP_ROOT。');
 }
 
 export async function runMcpCommand(

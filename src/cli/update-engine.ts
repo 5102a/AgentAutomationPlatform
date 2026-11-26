@@ -1,7 +1,7 @@
 import { execFile, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { cp, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, open, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -10,7 +10,9 @@ import { promisify } from 'node:util';
 const exec = promisify(execFile);
 const DIGEST = /^[a-f0-9]{64}$/;
 const DEFAULT_GITHUB_API = 'https://api.github.com';
+const DEFAULT_UPDATE_REPO = '5102a/AgentAutomationPlatform';
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
+const CLI_SHIM_MARKER = '# AAP-MANAGED-CLI-SHIM';
 
 export type UpdateComponent = 'cli' | 'mcp' | 'extension' | 'native-host';
 export const ALL_UPDATE_COMPONENTS: readonly UpdateComponent[] = ['cli', 'mcp', 'extension', 'native-host'];
@@ -48,8 +50,10 @@ export interface UpdateState {
     readonly release: string;
     readonly gitSha: string;
     readonly source: 'github' | 'local' | 'git';
+    readonly repo?: string;
     readonly updatedAt: string;
     readonly snapshotDir: string;
+    readonly cliBinPath?: string;
     readonly components: {
       readonly cli: string;
       readonly mcp: Readonly<Record<string, string>>;
@@ -114,6 +118,8 @@ export interface UpdateApplyResult {
   readonly gitSha: string;
   readonly snapshotDir: string;
   readonly extensionCurrentDir: string;
+  readonly cliBinPath?: string;
+  readonly globalCliLink?: string;
   readonly plan: readonly ComponentPlanItem[];
   readonly applied: readonly string[];
   readonly extensionReloads: readonly ExtensionReloadAttempt[];
@@ -126,6 +132,7 @@ export interface UpdateRollbackResult {
   readonly toRelease: string;
   readonly snapshotDir: string;
   readonly extensionCurrentDir: string;
+  readonly cliBinPath?: string;
   readonly extensionReloads: readonly ExtensionReloadAttempt[];
   readonly manualActions: readonly string[];
 }
@@ -220,14 +227,17 @@ export async function collectLocalVersions(options: {
   const repoRoot = resolve(options.repoRoot ?? resolveRepoRoot(env));
   const updateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
 
+  const state = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
   const pkg = await readJsonOptional<{ version?: string }>(join(repoRoot, 'package.json'));
-  const cliVersion = pkg?.version ?? '0.0.0';
-  let gitSha: string | null = null;
-  try {
-    const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, windowsHide: true, timeout: 5000 });
-    gitSha = stdout.trim() || null;
-  } catch {
-    gitSha = null;
+  const cliVersion = state?.current?.components.cli ?? pkg?.version ?? '0.0.0';
+  let gitSha: string | null = state?.current?.gitSha ?? null;
+  if (!gitSha) {
+    try {
+      const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, windowsHide: true, timeout: 5000 });
+      gitSha = stdout.trim() || null;
+    } catch {
+      gitSha = null;
+    }
   }
 
   const mcp: Record<string, { version: string; dir: string; entry: string }> = {};
@@ -247,6 +257,17 @@ export async function collectLocalVersions(options: {
       entry: manifest.entry ?? '',
     };
   }
+  // 完全脱离源码仓库时，从当前激活快照的 release-manifest.json 补充 MCP 列表
+  if (Object.keys(mcp).length === 0 && state?.current?.snapshotDir) {
+    const snapManifest = await readJsonOptional<ReleaseManifest>(join(state.current.snapshotDir, 'release-manifest.json'));
+    for (const [name, item] of Object.entries(snapManifest?.components.mcp ?? {})) {
+      mcp[name] = {
+        version: item.version,
+        dir: item.dir ?? name,
+        entry: item.entry ?? '',
+      };
+    }
+  }
 
   const repoExtManifest = await readJsonOptional<{ version?: string }>(
     join(repoRoot, 'mcp/browser_task/stagehand-extension/manifest.json'),
@@ -255,12 +276,12 @@ export async function collectLocalVersions(options: {
   const installedExtManifest = await readJsonOptional<{ version?: string }>(join(currentExtDir, 'manifest.json'));
 
   const nativeHostScript = join(repoRoot, 'mcp/browser_task/stagehand-native-host.mjs');
-  const scriptSha256 = await pathExists(nativeHostScript) ? await sha256File(nativeHostScript) : null;
+  const scriptSha256 = await pathExists(nativeHostScript)
+    ? await sha256File(nativeHostScript)
+    : (state?.current?.components.nativeHostSha256 ?? null);
   const browserConfig = resolveBrowserConfigPath(env);
   const launcherFile = join(dirname(browserConfig), 'stagehand-native-host', 'launcher.txt');
   const registered = await pathExists(launcherFile);
-
-  const state = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
 
   return {
     repoRoot,
@@ -287,6 +308,7 @@ export async function resolveGitHubRepo(
   repoRoot: string,
   explicitRepo?: string,
   env: NodeJS.ProcessEnv = process.env,
+  updateHome?: string,
 ): Promise<string> {
   const direct = explicitRepo?.trim() || env.AAP_UPDATE_REPO?.trim();
   if (direct) {
@@ -295,6 +317,8 @@ export async function resolveGitHubRepo(
     }
     return direct;
   }
+  const state = await readJsonOptional<UpdateState>(join(updateHome ?? resolveUpdateHome(env), 'state.json'));
+  if (state?.current?.repo) return state.current.repo;
   try {
     const { stdout } = await exec('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, windowsHide: true, timeout: 5000 });
     const url = stdout.trim();
@@ -303,7 +327,7 @@ export async function resolveGitHubRepo(
   } catch {
     // fall through
   }
-  throw new Error('无法自动解析 GitHub 仓库，请通过 --repo <owner/repo> 或环境变量 AAP_UPDATE_REPO 指定。');
+  return DEFAULT_UPDATE_REPO;
 }
 
 async function readGitCredentialToken(repo: string): Promise<string | undefined> {
@@ -548,6 +572,80 @@ async function extractTarGz(archivePath: string, destDir: string): Promise<void>
   await exec('tar', ['-xzf', archivePath, '-C', destDir], { windowsHide: true, timeout: 120000 });
 }
 
+async function switchSymlinkAtomic(targetPath: string, linkPath: string): Promise<void> {
+  await mkdir(dirname(linkPath), { recursive: true });
+  const tempLink = `${linkPath}.tmp-${process.pid}-${Date.now()}`;
+  const linkType = process.platform === 'win32' ? 'junction' : 'dir';
+  await symlink(targetPath, tempLink, linkType);
+  try {
+    await rename(tempLink, linkPath);
+  } catch (error) {
+    await rm(tempLink, { force: true }).catch(() => {});
+    throw error;
+  }
+}
+
+function shellQuote(value: string): string {
+  return `'${value.replaceAll("'", "'\\''")}'`;
+}
+
+export async function switchPlatformAndInstallShim(
+  updateHome: string,
+  snapshotDir: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ readonly cliBinPath: string; readonly globalCliLink?: string }> {
+  const platformTarget = join(snapshotDir, 'platform');
+  const currentPlatform = join(updateHome, 'current', 'platform');
+  await switchSymlinkAtomic(platformTarget, currentPlatform);
+
+  const binDir = join(updateHome, 'bin');
+  await mkdir(binDir, { recursive: true });
+  const entryJs = join(currentPlatform, 'dist', 'cli', 'index.js');
+  const nodeBin = process.execPath;
+
+  if (process.platform === 'win32') {
+    const cmdPath = join(binDir, 'aap.cmd');
+    const cmdBody = `@echo off\r\n"${nodeBin}" "${entryJs}" %*\r\n`;
+    await writeFileAtomic(cmdPath, cmdBody);
+    return { cliBinPath: cmdPath };
+  }
+
+  const shPath = join(binDir, 'aap');
+  const shBody = [
+    '#!/bin/sh',
+    CLI_SHIM_MARKER,
+    `exec ${shellQuote(nodeBin)} ${shellQuote(entryJs)} "$@"`,
+    '',
+  ].join('\n');
+  await writeFileAtomic(shPath, shBody);
+  await chmod(shPath, 0o755);
+
+  let globalCliLink: string | undefined;
+  if (env.AAP_SKIP_GLOBAL_BIN !== '1') {
+    const localBinDir = join(homedir(), '.local', 'bin');
+    const localBinExists = await stat(localBinDir).then(info => info.isDirectory(), () => false);
+    if (localBinExists) {
+      const targetLink = join(localBinDir, 'aap');
+      const existing = await lstat(targetLink).catch(() => null);
+      let canReplace = !existing;
+      if (existing?.isSymbolicLink()) {
+        const dest = await readlink(targetLink).catch(() => '');
+        if (dest === shPath || dest.endsWith('/updates/bin/aap')) canReplace = true;
+      } else if (existing?.isFile()) {
+        const content = await readFile(targetLink, 'utf8').catch(() => '');
+        if (content.includes(CLI_SHIM_MARKER)) canReplace = true;
+      }
+      if (canReplace) {
+        const tmp = `${targetLink}.tmp-${process.pid}-${Date.now()}`;
+        await symlink(shPath, tmp);
+        await rename(tmp, targetLink);
+        globalCliLink = targetLink;
+      }
+    }
+  }
+  return { cliBinPath: shPath, ...(globalCliLink ? { globalCliLink } : {}) };
+}
+
 async function syncDirectoryAtomic(sourceDir: string, targetDir: string): Promise<void> {
   await mkdir(dirname(targetDir), { recursive: true });
   const staging = `${targetDir}.staging-${process.pid}-${Date.now()}`;
@@ -722,11 +820,12 @@ export async function applyUpdate(options: {
   let bundleSourceDir: string | null = null;
   let githubAssets: ReadonlyMap<string, GitHubReleaseAsset> | null = null;
   let githubToken: string | undefined;
+  let resolvedRepo: string | undefined;
 
   if (source === 'github') {
-    const repo = await resolveGitHubRepo(repoRoot, options.repo, env);
+    resolvedRepo = await resolveGitHubRepo(repoRoot, options.repo, env, updateHome);
     const fetched = await fetchGitHubRelease({
-      repo,
+      repo: resolvedRepo,
       ...(options.version ? { version: options.version } : {}),
       env,
       ...(options.apiBaseUrl ? { apiBaseUrl: options.apiBaseUrl } : {}),
@@ -839,6 +938,15 @@ export async function applyUpdate(options: {
       await rename(stagingSnapshot, snapshotDir);
     }
 
+    // 2.5 切换独立 CLI 平台指针与全局垫片（完全脱离源码仓库可运行）
+    let cliBinPath: string | undefined;
+    let globalCliLink: string | undefined;
+    if (selected.has('cli') && await pathExists(join(snapshotDir, 'platform', 'dist', 'cli', 'index.js'))) {
+      const shim = await switchPlatformAndInstallShim(updateHome, snapshotDir, env);
+      cliBinPath = shim.cliBinPath;
+      globalCliLink = shim.globalCliLink;
+    }
+
     // 3. 应用 Chrome 扩展到固定 current 目录并尝试自动重载
     if (selected.has('extension') && await pathExists(join(snapshotDir, 'extensions', 'stagehand'))) {
       await syncDirectoryAtomic(join(snapshotDir, 'extensions', 'stagehand'), extensionCurrentDir);
@@ -885,7 +993,10 @@ export async function applyUpdate(options: {
         ? snapshotSetup
         : join(repoRoot, 'mcp/browser_task/setup-stagehand-native.mjs');
       const browserConfig = resolveBrowserConfigPath(env);
-      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force) && await pathExists(setupScript) && await pathExists(browserConfig)) {
+      const launcherFile = join(dirname(browserConfig), 'stagehand-native-host', 'launcher.txt');
+      const launcherText = await readFile(launcherFile, 'utf8').catch(() => '');
+      const needsDetachFromRepo = source === 'github' && Boolean(snapshotSetup) && !launcherText.includes(snapshotDir);
+      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsDetachFromRepo) && await pathExists(setupScript) && await pathExists(browserConfig)) {
         await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env, windowsHide: true, timeout: 30000 });
         applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
       }
@@ -897,8 +1008,10 @@ export async function applyUpdate(options: {
       release: targetManifest.release,
       gitSha: targetManifest.gitSha,
       source,
+      ...(resolvedRepo ? { repo: resolvedRepo } : prevState?.current?.repo ? { repo: prevState.current.repo } : {}),
       updatedAt: new Date().toISOString(),
       snapshotDir,
+      ...(cliBinPath ? { cliBinPath } : prevState?.current?.cliBinPath ? { cliBinPath: prevState.current.cliBinPath } : {}),
       components: {
         cli: targetManifest.components.cli.version,
         mcp: Object.fromEntries(Object.entries(targetManifest.components.mcp).map(([k, v]) => [k, v.version])),
@@ -932,6 +1045,8 @@ export async function applyUpdate(options: {
       gitSha: targetManifest.gitSha,
       snapshotDir,
       extensionCurrentDir,
+      ...(cliBinPath ? { cliBinPath } : {}),
+      ...(globalCliLink ? { globalCliLink } : {}),
       plan,
       applied,
       extensionReloads,
@@ -986,8 +1101,14 @@ export async function rollbackUpdate(options: {
 
   const extensionCurrentDir = join(updateHome, 'extensions', 'stagehand', 'current');
   const extSnapshot = join(target.snapshotDir, 'extensions', 'stagehand');
+  let cliBinPath: string | undefined;
   let extensionReloads: readonly ExtensionReloadAttempt[] = [];
   const manualActions: string[] = [];
+
+  if (await pathExists(join(target.snapshotDir, 'platform', 'dist', 'cli', 'index.js'))) {
+    const shim = await switchPlatformAndInstallShim(updateHome, target.snapshotDir, env);
+    cliBinPath = shim.cliBinPath;
+  }
 
   if (await pathExists(extSnapshot)) {
     await syncDirectoryAtomic(extSnapshot, extensionCurrentDir);
@@ -996,11 +1117,16 @@ export async function rollbackUpdate(options: {
       manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
     }
   }
+  const targetNativeSetup = join(target.snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
+  const browserConfig = resolveBrowserConfigPath(env);
+  if (await pathExists(targetNativeSetup) && await pathExists(browserConfig)) {
+    await exec(process.execPath, [targetNativeSetup, '--all'], { cwd: dirname(targetNativeSetup), env, windowsHide: true, timeout: 30000 }).catch(() => {});
+  }
   manualActions.push('已运行的 AI 客户端会话需重连 MCP 以使用回滚后的版本。');
 
   const nextState: UpdateState = {
     schemaVersion: 1,
-    current: { ...target, updatedAt: new Date().toISOString() },
+    current: { ...target, ...(cliBinPath ? { cliBinPath } : {}), updatedAt: new Date().toISOString() },
     previous: state.current,
   };
   await writeFileAtomic(join(updateHome, 'state.json'), `${JSON.stringify(nextState, null, 2)}\n`);
@@ -1016,6 +1142,7 @@ export async function rollbackUpdate(options: {
     toRelease: target.release,
     snapshotDir: target.snapshotDir,
     extensionCurrentDir,
+    ...(cliBinPath ? { cliBinPath } : {}),
     extensionReloads,
     manualActions,
   };

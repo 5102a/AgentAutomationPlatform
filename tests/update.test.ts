@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
@@ -6,7 +7,10 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
 import { runCli } from '../src/cli/index.ts';
+
+const execFileAsync = promisify(execFile);
 import {
   applyUpdate,
   checkUpdate,
@@ -202,6 +206,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     AAP_GITHUB_API_URL: apiBaseUrl,
     AAP_UPDATE_REPO: '5102a/AgentAutomationPlatform',
     AAP_GITHUB_TOKEN: 'test-token',
+    AAP_SKIP_GLOBAL_BIN: '1',
   };
 
   try {
@@ -241,6 +246,16 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     });
     assert.equal(appliedV2.release, 'v1.0.2');
     assert.equal(reloadCount, 2);
+    assert.ok(appliedV2.cliBinPath);
+
+    // 验证完全脱离源码仓库的独立 CLI 垫片可直接在 /tmp 运行
+    const detachedOut = await execFileAsync(appliedV2.cliBinPath!, ['version', '--local', '--json'], {
+      cwd: workDir,
+      env: { PATH: process.env.PATH, HOME: process.env.HOME, AAP_UPDATE_HOME: updateHome },
+      windowsHide: true,
+    });
+    const detachedJson = JSON.parse(detachedOut.stdout);
+    assert.equal(detachedJson.activeUpdate.release, 'v1.0.2');
 
     // 回滚到 v1.0.1
     const rolled = await rollbackUpdate({ updateHome, env: testEnv });

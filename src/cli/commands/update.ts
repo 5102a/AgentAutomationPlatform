@@ -152,6 +152,7 @@ export async function runUpdateCommand(
     formatPlanTable(result.plan),
     ...(dryRun ? [] : [
       `快照目录：${result.snapshotDir}`,
+      ...(result.cliBinPath ? [`独立 CLI 入口：${result.globalCliLink ?? result.cliBinPath}`] : []),
       ...result.extensionReloads.map(item =>
         `扩展重载 [${item.provider}]：${item.reloaded ? '已自动触发' : `未自动重载（${item.reason ?? '未知原因'}）`}`,
       ),

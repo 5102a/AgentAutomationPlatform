@@ -129,6 +129,17 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
       await mkdir(dirname(to), { recursive: true });
       await cp(from, to, { recursive: true, dereference: false });
     }
+    // 将内部 workspace 包 @aap/core 与 @aap/sdk 固化到 platform/node_modules/@aap/，
+    // 使独立解压后的 dist/cli/index.js 完全脱离源码仓库、零外部依赖开箱运行。
+    for (const pkgName of ['core', 'sdk']) {
+      const destPkg = join(platformStage, 'node_modules', '@aap', pkgName);
+      await mkdir(destPkg, { recursive: true });
+      await cp(join(platformStage, 'packages', pkgName, 'dist'), join(destPkg, 'dist'), {
+        recursive: true,
+        dereference: false,
+      });
+      await cp(join(platformStage, 'packages', pkgName, 'package.json'), join(destPkg, 'package.json'));
+    }
     const platformAsset = `aap-platform-${cliVersion}.tar.gz`;
     const platformMeta = await createTarGz(platformStage, join(resolvedOut, platformAsset));
 
