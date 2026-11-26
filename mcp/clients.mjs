@@ -2,7 +2,7 @@ import { readFile, readdir, stat, writeFile, rename, unlink } from 'node:fs/prom
 import { basename, dirname, join, resolve } from 'node:path';
 import { randomUUID } from 'node:crypto';
 
-export const clients = ['codex', 'claude', 'pi', 'omp', 'kimi', 'antigravity', 'dsh'];
+export const clients = ['codex', 'claude', 'pi', 'omp', 'antigravity', 'dsh'];
 
 async function exists(path, type) {
   const info = await stat(path).catch(error => {
@@ -40,7 +40,7 @@ export async function clientFiles(home, requested) {
       paths = await profiles(home, '.dsh/profiles', 'cordis.patch.yml');
     } else {
       const locations = {
-        pi: '.pi/agent/mcp.json', omp: '.omp/agent/mcp.json', kimi: '.kimi-code/mcp.json',
+        pi: '.pi/agent/mcp.json', omp: '.omp/agent/mcp.json',
         antigravity: '.gemini/config/mcp_config.json',
       };
       paths = [join(home, locations[client])];
