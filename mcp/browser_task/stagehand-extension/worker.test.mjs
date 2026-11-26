@@ -47,3 +47,43 @@ test('task opens in an inactive tab and filters front activation', async () => {
   assert.match(replies[2]?.error, /existing Chrome window/);
   assert.equal(created.length, 1);
 });
+
+test('reload op rejects while tasks are active and invokes chrome.runtime.reload when idle', async () => {
+  const replies = [];
+  let reloaded = false;
+  const event = { addListener() {} };
+  const port = { postMessage: reply => replies.push(reply) };
+  const chrome = {
+    tabs: {
+      onCreated: event,
+      onRemoved: event,
+      create: async () => ({ id: 9, windowId: 1 }),
+      remove: async () => {},
+    },
+    debugger: {
+      onEvent: event,
+      onDetach: event,
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async () => ({ targetInfo: { targetId: 'page', type: 'page' } }),
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: {
+      onMessage: event,
+      onInstalled: event,
+      onStartup: event,
+      reload() { reloaded = true; },
+    },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port, setTimeout: fn => { fn(); return 0; } });
+  await respond(port, { id: 1, task: 't1', op: 'open' });
+  await respond(port, { id: 2, task: 'extension-reload', op: 'reload' });
+  assert.match(replies[1]?.error, /Active browser tasks/);
+  assert.equal(reloaded, false);
+  await respond(port, { id: 3, task: 't1', op: 'close' });
+  await respond(port, { id: 4, task: 'extension-reload', op: 'reload' });
+  assert.equal(replies[3]?.result?.reloading, true);
+  assert.equal(reloaded, true);
+});

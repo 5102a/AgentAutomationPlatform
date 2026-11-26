@@ -1,0 +1,300 @@
+#!/usr/bin/env node
+// 统一发布包构建与校验脚本：将当前仓库打包为版本化、带 SHA-256 校验的 Release 资产与 release-manifest.json。
+// 供本机 `aap update --source local|git` 与 GitHub Actions `.github/workflows/release.yml` 共用。
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { promisify } from 'node:util';
+import { extensionIdFromManifestKey } from '../mcp/browser_task/stagehand-native-state.mjs';
+
+const exec = promisify(execFile);
+const DEFAULT_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
+const DIGEST = /^[a-f0-9]{64}$/;
+const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+const NATIVE_HOST_PROTOCOL_VERSION = 1;
+
+const PLATFORM_SOURCES = [
+  'dist',
+  'packages/core/dist',
+  'packages/core/package.json',
+  'packages/sdk/dist',
+  'packages/sdk/package.json',
+  'migrations',
+  'scripts/windows.pyw',
+  'package.json',
+  'pnpm-lock.yaml',
+];
+
+const MCP_SHARED_FILES = [
+  'mcp/catalog.mjs',
+  'mcp/clients.mjs',
+  'mcp/stdio.pyw',
+];
+
+async function pathExists(target) {
+  return lstat(target).then(() => true, () => false);
+}
+
+export async function sha256File(filePath) {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function resolveGitSha(root, explicitSha) {
+  if (explicitSha) return explicitSha;
+  try {
+    const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: root, windowsHide: true, timeout: 10000 });
+    return stdout.trim();
+  } catch {
+    return '0'.repeat(40);
+  }
+}
+
+async function createTarGz(sourceDir, outFile) {
+  await mkdir(dirname(outFile), { recursive: true });
+  await exec('tar', ['-czf', outFile, '-C', sourceDir, '.'], { windowsHide: true, timeout: 120000 });
+  const info = await stat(outFile);
+  return {
+    bytes: info.size,
+    sha256: await sha256File(outFile),
+  };
+}
+
+async function discoverMcpPackages(root) {
+  const mcpRoot = join(root, 'mcp');
+  const entries = await readdir(mcpRoot, { withFileTypes: true }).catch(() => []);
+  const results = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const manifestPath = join(mcpRoot, entry.name, 'mcp.json');
+    if (!await pathExists(manifestPath)) continue;
+    const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+    const pkgPath = join(mcpRoot, entry.name, 'package.json');
+    const pkg = await pathExists(pkgPath) ? JSON.parse(await readFile(pkgPath, 'utf8')) : {};
+    const name = manifest.name || entry.name;
+    const version = manifest.version || pkg.version || '0.0.0';
+    if (!SEMVER.test(version)) throw new Error(`MCP ${name} 版本号无效：${version}`);
+    results.push({ name, dir: entry.name, version, entry: manifest.entry });
+  }
+  return results.sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function shouldIncludeMcpPath(src) {
+  const normalized = src.replaceAll('\\', '/');
+  if (/(?:^|\/)node_modules(?:\/|$)/.test(normalized)) return false;
+  if (/(?:^|\/)test(?:\/|$)/.test(normalized)) return false;
+  if (/\.test\.[cm]?js$/.test(normalized)) return false;
+  return true;
+}
+
+function shouldIncludeExtensionPath(src) {
+  const normalized = src.replaceAll('\\', '/');
+  if (/\.test\.[cm]?js$/.test(normalized)) return false;
+  return true;
+}
+
+/**
+ * 将当前仓库构建产物、MCP 与 Chrome 扩展打包为统一 Release 资产目录。
+ */
+export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitSha } = {}) {
+  if (!outDir) throw new Error('必须指定 --out 输出目录。');
+  const resolvedRoot = resolve(root);
+  const resolvedOut = resolve(outDir);
+  const pkg = JSON.parse(await readFile(join(resolvedRoot, 'package.json'), 'utf8'));
+  const cliVersion = pkg.version;
+  if (typeof cliVersion !== 'string' || !SEMVER.test(cliVersion)) {
+    throw new Error(`根 package.json 版本号无效：${cliVersion}`);
+  }
+  const release = releaseTag?.trim() || `v${cliVersion}`;
+  const sha = await resolveGitSha(resolvedRoot, gitSha);
+
+  await mkdir(resolvedOut, { recursive: true });
+  const stageBase = await mkdtemp(join(tmpdir(), 'aap-bundle-'));
+
+  try {
+    // 1. 打包 CLI + Server 平台包
+    const platformStage = join(stageBase, 'platform');
+    await mkdir(platformStage, { recursive: true });
+    for (const rel of PLATFORM_SOURCES) {
+      const from = join(resolvedRoot, rel);
+      if (!await pathExists(from)) {
+        throw new Error(`缺少已构建的平台文件：${rel}（请先执行 pnpm build）`);
+      }
+      const to = join(platformStage, rel);
+      await mkdir(dirname(to), { recursive: true });
+      await cp(from, to, { recursive: true, dereference: false });
+    }
+    const platformAsset = `aap-platform-${cliVersion}.tar.gz`;
+    const platformMeta = await createTarGz(platformStage, join(resolvedOut, platformAsset));
+
+    // 2. 打包每个已登记的 MCP
+    const mcpList = await discoverMcpPackages(resolvedRoot);
+    const mcpComponents = {};
+    for (const item of mcpList) {
+      const mcpStage = join(stageBase, `mcp-${item.name}`);
+      await mkdir(mcpStage, { recursive: true });
+      for (const shared of MCP_SHARED_FILES) {
+        const from = join(resolvedRoot, shared);
+        if (!await pathExists(from)) continue;
+        const to = join(mcpStage, shared);
+        await mkdir(dirname(to), { recursive: true });
+        await cp(from, to, { dereference: false });
+      }
+      await cp(
+        join(resolvedRoot, 'mcp', item.dir),
+        join(mcpStage, 'mcp', item.dir),
+        { recursive: true, dereference: false, filter: shouldIncludeMcpPath },
+      );
+      const asset = `aap-mcp-${item.name}-${item.version}.tar.gz`;
+      const meta = await createTarGz(mcpStage, join(resolvedOut, asset));
+      mcpComponents[item.name] = {
+        version: item.version,
+        dir: item.dir,
+        entry: item.entry,
+        asset,
+        bytes: meta.bytes,
+        sha256: meta.sha256,
+      };
+    }
+
+    // 3. 打包 Chrome 扩展（AAP Stagehand Runtime）
+    const extDir = join(resolvedRoot, 'mcp/browser_task/stagehand-extension');
+    const extManifest = JSON.parse(await readFile(join(extDir, 'manifest.json'), 'utf8'));
+    const extVersion = extManifest.version;
+    if (typeof extVersion !== 'string' || !SEMVER.test(extVersion)) {
+      throw new Error(`Chrome 扩展版本号无效：${extVersion}`);
+    }
+    const extensionId = extensionIdFromManifestKey(extManifest.key);
+    const extStage = join(stageBase, 'extension-stagehand');
+    await mkdir(extStage, { recursive: true });
+    await cp(extDir, extStage, { recursive: true, dereference: false, filter: shouldIncludeExtensionPath });
+    const extAsset = `aap-extension-stagehand-${extVersion}.tar.gz`;
+    const extMeta = await createTarGz(extStage, join(resolvedOut, extAsset));
+
+    // 4. Native Host 脚本摘要
+    const nativeHostScript = join(resolvedRoot, 'mcp/browser_task/stagehand-native-host.mjs');
+    const nativeHostSha256 = await sha256File(nativeHostScript);
+
+    const manifest = {
+      schemaVersion: 1,
+      release,
+      gitSha: sha,
+      createdAt: new Date().toISOString(),
+      node: pkg.engines?.node ?? '>=26.13.1 <27',
+      components: {
+        cli: {
+          version: cliVersion,
+          asset: platformAsset,
+          bytes: platformMeta.bytes,
+          sha256: platformMeta.sha256,
+        },
+        mcp: mcpComponents,
+        extension: {
+          stagehand: {
+            version: extVersion,
+            extensionId,
+            asset: extAsset,
+            bytes: extMeta.bytes,
+            sha256: extMeta.sha256,
+          },
+        },
+        nativeHost: {
+          protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
+          scriptSha256: nativeHostSha256,
+        },
+      },
+    };
+
+    const manifestPath = join(resolvedOut, 'release-manifest.json');
+    await writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, 'utf8');
+    return { manifestPath, manifest };
+  } finally {
+    await rm(stageBase, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
+/**
+ * 校验 Release 产物目录中的 release-manifest.json 及全部资产文件的大小与 SHA-256。
+ */
+export async function verifyBundle(bundleDir) {
+  const dir = resolve(bundleDir);
+  const manifestPath = join(dir, 'release-manifest.json');
+  const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
+  if (!manifest || manifest.schemaVersion !== 1 || !manifest.components) {
+    throw new Error('release-manifest.json 格式无效或 schemaVersion 不受支持。');
+  }
+  const assets = [];
+  const collectAsset = (label, item) => {
+    if (!item || typeof item.asset !== 'string' || !DIGEST.test(item.sha256 ?? '') || !Number.isSafeInteger(item.bytes)) {
+      throw new Error(`release-manifest.json 组件 ${label} 元数据无效。`);
+    }
+    assets.push({ label, ...item });
+  };
+  collectAsset('cli', manifest.components.cli);
+  for (const [name, item] of Object.entries(manifest.components.mcp ?? {})) {
+    collectAsset(`mcp:${name}`, item);
+  }
+  for (const [name, item] of Object.entries(manifest.components.extension ?? {})) {
+    collectAsset(`extension:${name}`, item);
+  }
+
+  for (const asset of assets) {
+    const filePath = join(dir, asset.asset);
+    const info = await stat(filePath).catch(() => null);
+    if (!info || !info.isFile()) throw new Error(`缺少发行资产：${asset.asset}（${asset.label}）`);
+    if (info.size !== asset.bytes) {
+      throw new Error(`资产大小不符：${asset.asset}（预期 ${asset.bytes}，实际 ${info.size}）`);
+    }
+    const actualSha = await sha256File(filePath);
+    if (actualSha !== asset.sha256) {
+      throw new Error(`资产 SHA-256 校验失败：${asset.asset}（预期 ${asset.sha256}，实际 ${actualSha}）`);
+    }
+  }
+  return { ok: true, release: manifest.release, verifiedAssets: assets.length, manifest };
+}
+
+function parseCliArgs(argv) {
+  const parsed = {};
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i];
+    if (arg === '--out' || arg === '--release' || arg === '--root' || arg === '--sha' || arg === '--verify') {
+      const value = argv[i + 1];
+      if (!value) throw new Error(`${arg} 需要参数值。`);
+      parsed[arg.slice(2)] = value;
+      i += 1;
+    } else if (arg.startsWith('--')) {
+      const [key, value] = arg.slice(2).split('=', 2);
+      if (value === undefined) throw new Error(`未知参数：${arg}`);
+      parsed[key] = value;
+    } else {
+      throw new Error(`未知参数：${arg}`);
+    }
+  }
+  return parsed;
+}
+
+if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
+  try {
+    const args = parseCliArgs(process.argv.slice(2));
+    if (args.verify) {
+      const result = await verifyBundle(args.verify);
+      console.log(JSON.stringify(result, null, 2));
+    } else {
+      const { manifestPath, manifest } = await packBundle({
+        root: args.root ?? DEFAULT_ROOT,
+        outDir: args.out ?? join(DEFAULT_ROOT, '.local', 'dist-release', args.release ?? 'latest'),
+        releaseTag: args.release,
+        gitSha: args.sha,
+      });
+      console.log(JSON.stringify({ ok: true, manifestPath, release: manifest.release, gitSha: manifest.gitSha }, null, 2));
+    }
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : String(error));
+    process.exitCode = 1;
+  }
+}

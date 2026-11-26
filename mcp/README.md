@@ -11,7 +11,8 @@ aap mcp config aap_browser_use
 aap mcp serve aap_browser_use
 ```
 
-- `list` 列出登记服务，可加 `--json`。
+- `list` 列出登记服务及其版本号（来自 `mcp.json` 的 `version` 字段），可加 `--json`。
+- 统一版本升级与回滚：使用 `aap update check` / `aap update` / `aap update rollback` 可联动 GitHub Releases（或 `--source local|git`）一次性校验并升级 CLI、MCP、Chrome 扩展与 Native Messaging 宿主；更新扩展后会自动通过本机 Native Host 触发在线扩展的 `chrome.runtime.reload()`（扩展固定同步目录为 `~/.local/share/aap/updates/extensions/stagehand/current`）。
 - `install` 可传多个名称，或用 `--all`。省略 `--client` 时只准备服务依赖。指定客户端时也写入其用户 MCP 配置。支持 `codex`、`claude`、`pi`、`omp`、`kimi`、`antigravity`、`dsh`。传 `all` 会处理已找到的客户端配置。修改前备份文件，已有独立同名配置会报错。
 - `config` 输出可直接粘贴的 stdio 连接配置。Windows 配置使用 `pythonw.exe` 转发 stdio。先运行 `install` 准备依赖。
 - `serve` 让已准备好的服务使用当前进程的 stdin 和 stdout，供 Agent 作为 MCP 命令直接启动。

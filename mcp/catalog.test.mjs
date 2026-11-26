@@ -10,6 +10,7 @@ test('the host catalog discovers the browser MCP across win32/darwin/linux', asy
   const entries = await list();
   const browser = entries.find(entry => entry.name === 'aap_browser_use');
   assert.ok(browser);
+  assert.match(browser.version, /^\d+\.\d+\.\d+/);
   assert.equal(browser.supported, true);
   assert.equal(browser.legacyName, 'browser_task');
   assert.equal(entries.some(entry => entry.name === 'browser_task'), false);

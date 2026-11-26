@@ -5,6 +5,7 @@ import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 
+const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const [, , configFile, requestedProvider] = process.argv;
 const config = await readState(configFile);
 const allEnabled = (config?.browserProviders ?? []).filter(item => item.enabled !== false);
@@ -320,7 +321,14 @@ const server = createServer(async (req, res) => {
     return;
   }
   try {
-    if (req.method === 'GET' && req.url === '/ready') return reply(res, 200, { instance, provider: provider.name });
+    if (req.method === 'GET' && req.url === '/ready') {
+      return reply(res, 200, { instance, provider: provider.name, protocolVersion: NATIVE_HOST_PROTOCOL_VERSION });
+    }
+    if (req.method === 'POST' && req.url === '/reload') {
+      if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });
+      const result = await extension('reload', 'extension-reload');
+      return reply(res, 200, { ok: true, provider: provider.name, ...result });
+    }
     if (req.method === 'POST' && req.url === '/tasks') {
       if (tasks.size >= 20) return reply(res, 429, { error: 'Too many browser tasks.' });
       const id = randomUUID();

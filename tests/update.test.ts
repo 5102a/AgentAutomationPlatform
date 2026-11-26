@@ -1,0 +1,279 @@
+import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { runCli } from '../src/cli/index.ts';
+import {
+  applyUpdate,
+  checkUpdate,
+  collectLocalVersions,
+  compareSemver,
+  planUpdate,
+  rollbackUpdate,
+  type ReleaseManifest,
+} from '../src/cli/update-engine.ts';
+
+const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
+
+function capture() {
+  let out = '';
+  let err = '';
+  return {
+    stdout: { write(chunk: string) { out += chunk; } },
+    stderr: { write(chunk: string) { err += chunk; } },
+    get out() { return out; },
+    get err() { return err; },
+  };
+}
+
+test('compareSemver：正确比较主次修订号与预发布标签', () => {
+  assert.equal(compareSemver('0.1.0', '0.1.0'), 0);
+  assert.equal(compareSemver('v0.1.0', '0.1.0'), 0);
+  assert.equal(compareSemver('0.1.0', '0.2.0'), -1);
+  assert.equal(compareSemver('1.2.0', '1.1.9'), 1);
+  assert.equal(compareSemver('1.0.0-alpha.1', '1.0.0'), -1);
+});
+
+test('collectLocalVersions 与 aap version --local：离线读取全组件版本', async () => {
+  const updateHome = await mkdtemp(join(tmpdir(), 'aap-update-local-'));
+  try {
+    const local = await collectLocalVersions({ repoRoot: REPO_ROOT, updateHome });
+    assert.match(local.cli.version, /^\d+\.\d+\.\d+/);
+    assert.ok(local.mcp.aap_browser_use);
+    assert.match(local.mcp.aap_browser_use.version, /^\d+\.\d+\.\d+/);
+    assert.match(local.extension.stagehand.repoVersion ?? '', /^\d+\.\d+\.\d+/);
+    assert.equal(local.nativeHost.protocolVersion, 1);
+
+    const io = capture();
+    const code = await runCli(['version', '--local', '--json'], {
+      env: { ...process.env, AAP_UPDATE_HOME: updateHome, AAP_REPO_ROOT: REPO_ROOT },
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const parsed = JSON.parse(io.out);
+    assert.equal(parsed.cli.version, local.cli.version);
+    assert.equal(parsed.mcp.aap_browser_use.version, local.mcp.aap_browser_use.version);
+  } finally {
+    await rm(updateHome, { recursive: true, force: true });
+  }
+});
+
+test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async () => {
+  const bundleDir = await mkdtemp(join(tmpdir(), 'aap-bundle-verify-'));
+  try {
+    const { packBundle, verifyBundle } = await import('../scripts/aap-bundle.mjs') as {
+      packBundle(opts: { root: string; outDir: string; releaseTag: string }): Promise<{ manifest: ReleaseManifest }>;
+      verifyBundle(dir: string): Promise<{ ok: boolean; verifiedAssets: number }>;
+    };
+    const { manifest } = await packBundle({ root: REPO_ROOT, outDir: bundleDir, releaseTag: 'v9.9.9-test' });
+    assert.equal(manifest.release, 'v9.9.9-test');
+    assert.ok(manifest.components.cli.sha256.length === 64);
+    assert.ok(manifest.components.mcp.aap_browser_use);
+    assert.ok(manifest.components.extension.stagehand);
+
+    const verified = await verifyBundle(bundleDir);
+    assert.equal(verified.ok, true);
+    assert.ok(verified.verifiedAssets >= 3);
+
+    // 篡改扩展资产字节后，verifyBundle 必须 fail-closed
+    const extAssetPath = join(bundleDir, manifest.components.extension.stagehand.asset);
+    const original = await readFile(extAssetPath);
+    const tampered = Buffer.from(original);
+    tampered[0] = (tampered[0] ?? 0) ^ 0xff;
+    await writeFile(extAssetPath, tampered);
+    await assert.rejects(() => verifyBundle(bundleDir), /SHA-256 校验失败/);
+  } finally {
+    await rm(bundleDir, { recursive: true, force: true });
+  }
+});
+
+test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rollback，以及 SHA 篡改拦截', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-update-e2e-'));
+  const updateHome = join(workDir, 'updates');
+  const bundleV1 = join(workDir, 'bundle-v1');
+  const bundleV2 = join(workDir, 'bundle-v2');
+  const browserConfigDir = join(workDir, 'browser-cfg');
+  const browserConfigFile = join(browserConfigDir, 'local.json');
+
+  let reloadCount = 0;
+  let serveTamperedAsset = false;
+
+  // 1. 准备两套真实打包资产（v1.0.1 与 v1.0.2）
+  const { packBundle } = await import('../scripts/aap-bundle.mjs') as {
+    packBundle(opts: { root: string; outDir: string; releaseTag: string }): Promise<{ manifest: ReleaseManifest }>;
+  };
+  const v1 = await packBundle({ root: REPO_ROOT, outDir: bundleV1, releaseTag: 'v1.0.1' });
+  const v2 = await packBundle({ root: REPO_ROOT, outDir: bundleV2, releaseTag: 'v1.0.2' });
+
+  // 2. 启动本机 Mock Native Host（验证 POST /reload 自动触发）
+  const token = 'a'.repeat(64);
+  const instance = '11111111-2222-3333-4444-555555555555';
+  const nativeServer = createServer((req, res) => {
+    if (req.method === 'POST' && req.url === '/reload' && req.headers.authorization === `Bearer ${token}`) {
+      reloadCount += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, reloading: true }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  nativeServer.listen(0, '127.0.0.1');
+  await once(nativeServer, 'listening');
+  const nativePort = (nativeServer.address() as { port: number }).port;
+
+  await mkdir(browserConfigDir, { recursive: true });
+  await writeFile(browserConfigFile, JSON.stringify({
+    browserProviders: [{ name: 'ai', enabled: true, transport: 'stagehand-native', profileDirectoryName: 'Default' }],
+  }));
+  await writeFile(join(browserConfigDir, 'stagehand-native-ai.json'), JSON.stringify({ version: 1, instance, token }));
+  await writeFile(join(browserConfigDir, 'stagehand-native-ai.endpoint.json'), JSON.stringify({ instance, port: nativePort }));
+
+  // 3. 启动本机 Mock GitHub Releases API
+  const releases = new Map<string, { dir: string; manifest: ReleaseManifest }>([
+    ['v1.0.1', { dir: bundleV1, manifest: v1.manifest }],
+    ['v1.0.2', { dir: bundleV2, manifest: v2.manifest }],
+  ]);
+  const ghServer = createServer(async (req, res) => {
+    const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+    const origin = `http://127.0.0.1:${(ghServer.address() as { port: number }).port}`;
+    const renderRelease = (tag: string, manifest: ReleaseManifest) => {
+      const names = [
+        'release-manifest.json',
+        manifest.components.cli.asset,
+        ...Object.values(manifest.components.mcp).map(m => m.asset),
+        ...Object.values(manifest.components.extension).map(e => e.asset),
+      ];
+      return {
+        tag_name: tag,
+        assets: names.map(name => ({
+          name,
+          url: `${origin}/download/${tag}/${name}`,
+          browser_download_url: `${origin}/download/${tag}/${name}`,
+        })),
+      };
+    };
+
+    if (url.pathname === '/repos/5102a/AgentAutomationPlatform/releases/latest') {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(renderRelease('v1.0.2', v2.manifest)));
+      return;
+    }
+    const tagMatch = /^\/repos\/5102a\/AgentAutomationPlatform\/releases\/tags\/(.+)$/.exec(url.pathname);
+    if (tagMatch?.[1]) {
+      const found = releases.get(decodeURIComponent(tagMatch[1]));
+      if (!found) {
+        res.writeHead(404).end();
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify(renderRelease(found.manifest.release, found.manifest)));
+      return;
+    }
+    const dlMatch = /^\/download\/([^/]+)\/(.+)$/.exec(url.pathname);
+    if (dlMatch?.[1] && dlMatch[2]) {
+      const found = releases.get(dlMatch[1]);
+      if (!found) {
+        res.writeHead(404).end();
+        return;
+      }
+      const bytes = await readFile(join(found.dir, dlMatch[2]));
+      if (serveTamperedAsset && dlMatch[2].endsWith('.tar.gz')) {
+        const corrupted = Buffer.from(bytes);
+        corrupted[0] = (corrupted[0] ?? 0) ^ 0xaa;
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(corrupted);
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/octet-stream' }).end(bytes);
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  ghServer.listen(0, '127.0.0.1');
+  await once(ghServer, 'listening');
+  const apiBaseUrl = `http://127.0.0.1:${(ghServer.address() as { port: number }).port}`;
+
+  const testEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    AAP_UPDATE_HOME: updateHome,
+    AAP_REPO_ROOT: REPO_ROOT,
+    AAP_BROWSER_TASK_CONFIG: browserConfigFile,
+    AAP_GITHUB_API_URL: apiBaseUrl,
+    AAP_UPDATE_REPO: '5102a/AgentAutomationPlatform',
+    AAP_GITHUB_TOKEN: 'test-token',
+  };
+
+  try {
+    // check 远端最新 v1.0.2
+    const checked = await checkUpdate({ source: 'github', env: testEnv, apiBaseUrl });
+    assert.equal(checked.targetRelease, 'v1.0.2');
+    assert.ok(checked.plan.length >= 3);
+
+    // 资产被篡改时必须拒绝升级且不写 state.json
+    serveTamperedAsset = true;
+    await assert.rejects(
+      () => applyUpdate({ source: 'github', version: 'v1.0.1', only: ['extension'], env: testEnv, apiBaseUrl }),
+      /SHA-256 校验失败/,
+    );
+    serveTamperedAsset = false;
+
+    // 正常安装 v1.0.1（仅 cli + extension，避免测试期间重复跑 npm ci）
+    const appliedV1 = await applyUpdate({
+      source: 'github',
+      version: 'v1.0.1',
+      only: ['cli', 'extension'],
+      env: testEnv,
+      apiBaseUrl,
+    });
+    assert.equal(appliedV1.release, 'v1.0.1');
+    assert.equal(appliedV1.extensionReloads.length, 1);
+    assert.equal(appliedV1.extensionReloads[0]?.reloaded, true);
+    assert.equal(reloadCount, 1);
+
+    // 升级到 v1.0.2
+    const appliedV2 = await applyUpdate({
+      source: 'github',
+      version: 'v1.0.2',
+      only: ['cli', 'extension'],
+      env: testEnv,
+      apiBaseUrl,
+    });
+    assert.equal(appliedV2.release, 'v1.0.2');
+    assert.equal(reloadCount, 2);
+
+    // 回滚到 v1.0.1
+    const rolled = await rollbackUpdate({ updateHome, env: testEnv });
+    assert.equal(rolled.fromRelease, 'v1.0.2');
+    assert.equal(rolled.toRelease, 'v1.0.1');
+    assert.equal(reloadCount, 3);
+
+    // CLI 命令集成验证：aap update status --json
+    const io = capture();
+    const code = await runCli(['update', 'status', '--json'], {
+      env: testEnv,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const statusJson = JSON.parse(io.out);
+    assert.equal(statusJson.activeUpdate.release, 'v1.0.1');
+
+    // 验证 planUpdate 升级/降级判定
+    const localAfter = await collectLocalVersions({ repoRoot: REPO_ROOT, updateHome, env: testEnv });
+    const fakeFuture: ReleaseManifest = {
+      ...v2.manifest,
+      release: 'v2.0.0',
+      components: {
+        ...v2.manifest.components,
+        cli: { ...v2.manifest.components.cli, version: '2.0.0' },
+      },
+    };
+    const plan = planUpdate(localAfter, fakeFuture, { only: ['cli'] });
+    assert.equal(plan[0]?.action, 'upgrade');
+  } finally {
+    ghServer.close();
+    nativeServer.close();
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

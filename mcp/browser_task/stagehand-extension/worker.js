@@ -109,6 +109,13 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       if (method !== 'Page.bringToFront') {
         result = await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), method, params || {});
       }
+    } else if (op === 'reload') {
+      if (tabs.size > 0) throw new Error('Active browser tasks are running; retry reload after tasks complete.');
+      if (native === port) send({ type: 'reply', id, result: { reloading: true } });
+      setTimeout(() => {
+        if (typeof chrome.runtime?.reload === 'function') chrome.runtime.reload();
+      }, 50);
+      return;
     } else {
       throw new Error('Unknown AAP request');
     }

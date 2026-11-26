@@ -7,6 +7,7 @@ import type { CliContext } from '../context.ts';
 
 interface McpRegistration {
   readonly name: string;
+  readonly version: string;
   readonly legacyName?: string;
   readonly description: string;
   readonly supported: boolean;
@@ -53,8 +54,8 @@ export async function runMcpCommand(
   }
   if (command === 'list') {
     if (names.length) throw new CliUsageError('aap mcp list 不接受 MCP 名称。');
-    emitResult(ctx, { servers: registry.map(({ name, description, supported }) => ({ name, description, supported })) },
-      registry.map(server => `${server.name}  ${server.description}${server.supported ? '' : '（当前平台不可安装）'}`).join('\n'));
+    emitResult(ctx, { servers: registry.map(({ name, version, description, supported }) => ({ name, version, description, supported })) },
+      registry.map(server => `${server.name}@${server.version}  ${server.description}${server.supported ? '' : '（当前平台不可安装）'}`).join('\n'));
     return EXIT_OK;
   }
   if (command === 'install' ? all === (names.length > 0) : names.length !== 1) {

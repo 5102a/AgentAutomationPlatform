@@ -16,6 +16,8 @@ import {
 } from '../dag.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { resolveTaskId } from '../task-id.ts';
+import { collectLocalVersions } from '../update-engine.ts';
+import { formatLocalVersions } from './update.ts';
 
 /**
  * 系统观测与工作流发现命令域（全部经 `@aap/sdk` 调用）：
@@ -39,7 +41,29 @@ export async function runHealth(ctx: CliContext): Promise<void> {
   );
 }
 
-export async function runVersion(ctx: CliContext): Promise<void> {
+export async function runVersion(ctx: CliContext, args?: ParsedArgs): Promise<void> {
+  const parsed: ParsedArgs = args ?? { positionals: [], flags: {} };
+  const localOnly = flagBool(parsed, 'local', false);
+  const showAll = flagBool(parsed, 'all', false);
+  if (localOnly) {
+    const local = await collectLocalVersions({ env: ctx.env });
+    emitResult(ctx, local, formatLocalVersions(local));
+    return;
+  }
+  if (showAll) {
+    const [local, server] = await Promise.all([
+      collectLocalVersions({ env: ctx.env }),
+      ctx.client.getRelease().catch(() => null),
+    ]);
+    const lines = [
+      formatLocalVersions(local),
+      server
+        ? `服务端主发行 SHA：${server.release ?? '（开发构建）'}`
+        : '服务端主发行 SHA：（本机服务未运行或不可达）',
+    ];
+    emitResult(ctx, { local, server }, lines.join('\n'));
+    return;
+  }
   const info = await ctx.client.getRelease();
   const lines = [
     `主发行 SHA：${info.release ?? '（开发构建）'}`,

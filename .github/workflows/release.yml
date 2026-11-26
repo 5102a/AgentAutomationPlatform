@@ -1,0 +1,70 @@
+name: AAP Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.x'
+          cache: 'pnpm'
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile --ignore-scripts
+
+      - name: Build, typecheck & static gates
+        run: |
+          pnpm build
+          pnpm check
+          pnpm run check:docs
+          pnpm run check:harness
+
+      - name: Run catalog & extension unit checks
+        run: |
+          node --test mcp/catalog.test.mjs mcp/browser_task/stagehand-extension/worker.test.mjs tests/update.test.ts
+
+      - name: Pack and verify release bundle
+        id: bundle
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          RELEASE_TAG="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          node scripts/aap-bundle.mjs --release "${RELEASE_TAG}" --out dist-release
+          node scripts/aap-bundle.mjs --verify dist-release
+          echo "tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ steps.bundle.outputs.tag }}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist-release/* --clobber
+          else
+            gh release create "${TAG}" dist-release/* \
+              --title "AAP ${TAG}" \
+              --generate-notes
+          fi

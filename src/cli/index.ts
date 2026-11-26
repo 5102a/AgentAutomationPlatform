@@ -21,6 +21,7 @@ import {
 } from './commands/system.ts';
 import { runTaskCommand } from './commands/tasks.ts';
 import { runMcpCommand } from './commands/mcp.ts';
+import { runUpdateCommand } from './commands/update.ts';
 import {
   runApprovalCommand,
   runContextCommand,
@@ -59,7 +60,8 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   status [taskId]       终端实时状态 DAG（健康 + 遥测 + 待我决定 + 任务/步骤 DAG）
                         选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
   health                健康探针与迁移完整性
-  version               发行版本信息
+  version               发行版本信息（支持 --local / --all 查看全组件版本）
+  update                统一版本检查、一键升级与回滚：status | check | apply | rollback
   observability         任务分布、连接池水位与路线图遥测
   workbench             查看工作台快照
   workflow              工作流发现：list | show <workflowId>
@@ -103,6 +105,17 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap mcp install <名称...> [--client <Agent|all>]
   aap mcp install --all [--client <Agent|all>]
   aap mcp serve <名称>
+`,
+  update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / Native Host）
+
+用法：
+  aap update status [--json]
+  aap update check [--source github|local|git] [--version <tag>] [--repo <owner/repo>]
+                   [--manifest <path>] [--only <cli,mcp,extension,native-host>] [--json]
+  aap update [apply] [--source github|local|git] [--version <tag>] [--repo <owner/repo>]
+                     [--manifest <path>] [--only <list>] [--client <Agent|all>]
+                     [--dry-run] [--force] [--skip-build] [--json]
+  aap update rollback [--to <release>] [--json]
 `,
   task: `aap task — 任务全生命周期管理
 
@@ -230,12 +243,12 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CLI_DOMAINS = [
-  'status', 'health', 'version', 'observability', 'workbench', 'workflow',
+  'status', 'health', 'version', 'update', 'observability', 'workbench', 'workflow',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -336,7 +349,8 @@ export async function runCli(
 
     let apiUrl = '';
     let client: AapClient;
-    if (LOCAL_ONLY_DOMAINS.has(domain)) {
+    const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain) || (domain === 'version' && flagBool(parsed, 'local', false));
+    if (isLocalOnly) {
       client = options.client ?? createPlaceholderClient();
     } else {
       apiUrl = resolveApiUrl(flagString(parsed, 'api'), env);
@@ -363,11 +377,13 @@ export async function runCli(
     switch (domain) {
       case 'mcp':
         return await runMcpCommand(ctx, action, rest, parsed);
+      case 'update':
+        return await runUpdateCommand(ctx, action, rest, parsed);
       case 'health':
         await runHealth(ctx);
         return EXIT_OK;
       case 'version':
-        await runVersion(ctx);
+        await runVersion(ctx, parsed);
         return EXIT_OK;
       case 'status':
         await runStatus(ctx, action, parsed);

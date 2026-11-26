@@ -9,6 +9,7 @@ import { clients, clientFiles, installClients } from './clients.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const validName = /^[a-z][a-z0-9_-]*$/;
+const validVersion = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const run = promisify(execFile);
 export const supportedClients = [...clients, 'all'];
 
@@ -28,8 +29,15 @@ export async function list() {
     const location = join(root, directory.name);
     const manifest = await readOptional(join(location, 'mcp.json'));
     if (manifest === null) continue;
-    const { name = directory.name, description, entry, platforms } = JSON.parse(manifest);
-    if (typeof name !== 'string' || !validName.test(name) || typeof description !== 'string' || !description.trim() ||
+    const { name = directory.name, version: manifestVersion, description, entry, platforms } = JSON.parse(manifest);
+    let version = manifestVersion;
+    if (version === undefined) {
+      const pkgText = await readOptional(join(location, 'package.json'));
+      const pkgVersion = pkgText ? JSON.parse(pkgText).version : undefined;
+      version = typeof pkgVersion === 'string' && pkgVersion.trim() ? pkgVersion.trim() : '0.0.0';
+    }
+    if (typeof name !== 'string' || !validName.test(name) || typeof version !== 'string' || !validVersion.test(version) ||
+        typeof description !== 'string' || !description.trim() ||
         typeof entry !== 'string' || basename(entry) !== entry ||
         !['.mjs', '.cjs', '.js'].includes(extname(entry)) ||
         (platforms !== undefined && (!Array.isArray(platforms) || platforms.some(platform => typeof platform !== 'string')))) {
@@ -45,7 +53,7 @@ export async function list() {
       if (names.has(registeredName)) throw new Error(`MCP 名称重复：${registeredName}`);
       names.add(registeredName);
     }
-    registry.push({ name, legacyName, description, entry: file, location,
+    registry.push({ name, version, legacyName, description, entry: file, location,
       supported: !platforms || platforms.includes(process.platform) });
   }
   return registry.sort((a, b) => a.name.localeCompare(b.name));

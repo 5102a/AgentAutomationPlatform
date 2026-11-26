@@ -62,13 +62,20 @@ const normalized = path => {
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
 };
 
+function isManagedBrowserEntry(candidate) {
+  const norm = normalized(candidate);
+  return /(?:^|\/)(?:mcp\/browser_task|browser-task-mcp)\/(?:aap-browser|server)\.mjs$/.test(norm);
+}
+
 function approvedReplacement(previous, entry, legacyEntries) {
   if (!previous?.command) return false;
   if (!Array.isArray(previous.args)) return false;
   const oldEntry = previous.args.at(-1);
-  return typeof oldEntry === 'string' && [entry, ...legacyEntries].some(candidate =>
-    candidate && normalized(oldEntry) === normalized(candidate)
-  );
+  if (typeof oldEntry !== 'string') return false;
+  if ([entry, ...legacyEntries].some(candidate => candidate && normalized(oldEntry) === normalized(candidate))) {
+    return true;
+  }
+  return isManagedBrowserEntry(entry) && isManagedBrowserEntry(oldEntry);
 }
 
 function readStdioBlock(block) {

@@ -1,0 +1,966 @@
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { createReadStream } from 'node:fs';
+import { cp, lstat, mkdir, open, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const exec = promisify(execFile);
+const DIGEST = /^[a-f0-9]{64}$/;
+const DEFAULT_GITHUB_API = 'https://api.github.com';
+const NATIVE_HOST_PROTOCOL_VERSION = 1;
+
+export type UpdateComponent = 'cli' | 'mcp' | 'extension' | 'native-host';
+export const ALL_UPDATE_COMPONENTS: readonly UpdateComponent[] = ['cli', 'mcp', 'extension', 'native-host'];
+
+export interface ReleaseAssetEntry {
+  readonly version: string;
+  readonly asset: string;
+  readonly bytes: number;
+  readonly sha256: string;
+  readonly dir?: string;
+  readonly entry?: string;
+  readonly extensionId?: string;
+}
+
+export interface ReleaseManifest {
+  readonly schemaVersion: 1;
+  readonly release: string;
+  readonly gitSha: string;
+  readonly createdAt: string;
+  readonly node: string;
+  readonly components: {
+    readonly cli: ReleaseAssetEntry;
+    readonly mcp: Readonly<Record<string, ReleaseAssetEntry>>;
+    readonly extension: Readonly<Record<string, ReleaseAssetEntry>>;
+    readonly nativeHost: {
+      readonly protocolVersion: number;
+      readonly scriptSha256: string;
+    };
+  };
+}
+
+export interface UpdateState {
+  readonly schemaVersion: 1;
+  readonly current: {
+    readonly release: string;
+    readonly gitSha: string;
+    readonly source: 'github' | 'local' | 'git';
+    readonly updatedAt: string;
+    readonly snapshotDir: string;
+    readonly components: {
+      readonly cli: string;
+      readonly mcp: Readonly<Record<string, string>>;
+      readonly extension: Readonly<Record<string, string>>;
+      readonly nativeHostSha256: string;
+    };
+  };
+  readonly previous?: UpdateState['current'];
+}
+
+export interface LocalVersionSnapshot {
+  readonly repoRoot: string;
+  readonly updateHome: string;
+  readonly cli: {
+    readonly version: string;
+    readonly gitSha: string | null;
+  };
+  readonly mcp: Readonly<Record<string, { readonly version: string; readonly dir: string; readonly entry: string }>>;
+  readonly extension: {
+    readonly stagehand: {
+      readonly repoVersion: string | null;
+      readonly installedVersion: string | null;
+      readonly currentDir: string;
+    };
+  };
+  readonly nativeHost: {
+    readonly protocolVersion: number;
+    readonly scriptSha256: string | null;
+    readonly registered: boolean;
+  };
+  readonly activeUpdate: UpdateState['current'] | null;
+}
+
+export interface ComponentPlanItem {
+  readonly component: string;
+  readonly fromVersion: string | null;
+  readonly toVersion: string;
+  readonly action: 'upgrade' | 'downgrade' | 'reinstall' | 'unchanged';
+}
+
+export interface UpdateCheckResult {
+  readonly source: 'github' | 'local' | 'git';
+  readonly repo?: string;
+  readonly targetRelease: string;
+  readonly targetGitSha: string;
+  readonly local: LocalVersionSnapshot;
+  readonly plan: readonly ComponentPlanItem[];
+  readonly hasUpdates: boolean;
+}
+
+export interface ExtensionReloadAttempt {
+  readonly provider: string;
+  readonly reloaded: boolean;
+  readonly reason?: string;
+}
+
+export interface UpdateApplyResult {
+  readonly ok: true;
+  readonly dryRun: boolean;
+  readonly source: 'github' | 'local' | 'git';
+  readonly release: string;
+  readonly gitSha: string;
+  readonly snapshotDir: string;
+  readonly extensionCurrentDir: string;
+  readonly plan: readonly ComponentPlanItem[];
+  readonly applied: readonly string[];
+  readonly extensionReloads: readonly ExtensionReloadAttempt[];
+  readonly manualActions: readonly string[];
+}
+
+export interface UpdateRollbackResult {
+  readonly ok: true;
+  readonly fromRelease: string;
+  readonly toRelease: string;
+  readonly snapshotDir: string;
+  readonly extensionCurrentDir: string;
+  readonly extensionReloads: readonly ExtensionReloadAttempt[];
+  readonly manualActions: readonly string[];
+}
+
+export function resolveRepoRoot(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.AAP_REPO_ROOT?.trim();
+  if (override) return resolve(override);
+  const current = resolve(dirname(fileURLToPath(import.meta.url)), '../..');
+  return current;
+}
+
+export function resolveUpdateHome(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.AAP_UPDATE_HOME?.trim();
+  if (override) return resolve(override);
+  return join(homedir(), '.local', 'share', 'aap', 'updates');
+}
+
+export function resolveBrowserConfigPath(env: NodeJS.ProcessEnv = process.env): string {
+  const override = env.AAP_BROWSER_TASK_CONFIG?.trim();
+  if (override) return resolve(override);
+  return join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'local.json');
+}
+
+async function readJsonOptional<T>(filePath: string): Promise<T | null> {
+  try {
+    return JSON.parse(await readFile(filePath, 'utf8')) as T;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+async function pathExists(filePath: string): Promise<boolean> {
+  return lstat(filePath).then(() => true, () => false);
+}
+
+async function sha256File(filePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of createReadStream(filePath)) hash.update(chunk);
+  return hash.digest('hex');
+}
+
+async function writeFileAtomic(filePath: string, content: string): Promise<void> {
+  await mkdir(dirname(filePath), { recursive: true });
+  const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
+  await writeFile(temp, content, 'utf8');
+  const handle = await open(temp, 'r+');
+  try {
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  await rename(temp, filePath);
+}
+
+async function appendHistory(updateHome: string, entry: Record<string, unknown>): Promise<void> {
+  await mkdir(updateHome, { recursive: true });
+  const line = `${JSON.stringify({ at: new Date().toISOString(), ...entry })}\n`;
+  const handle = await open(join(updateHome, 'history.jsonl'), 'a');
+  try {
+    await handle.writeFile(line, 'utf8');
+    await handle.sync();
+  } finally {
+    await handle.close();
+  }
+}
+
+export function compareSemver(a: string, b: string): number {
+  const parse = (raw: string) => {
+    const clean = raw.replace(/^v/, '').split('+')[0] ?? '0.0.0';
+    const [main = '0.0.0', pre = ''] = clean.split('-', 2);
+    const nums = main.split('.').map(part => Number.parseInt(part, 10) || 0);
+    return { major: nums[0] ?? 0, minor: nums[1] ?? 0, patch: nums[2] ?? 0, pre };
+  };
+  const left = parse(a);
+  const right = parse(b);
+  if (left.major !== right.major) return left.major < right.major ? -1 : 1;
+  if (left.minor !== right.minor) return left.minor < right.minor ? -1 : 1;
+  if (left.patch !== right.patch) return left.patch < right.patch ? -1 : 1;
+  if (left.pre === right.pre) return 0;
+  if (!left.pre) return 1;
+  if (!right.pre) return -1;
+  return left.pre < right.pre ? -1 : 1;
+}
+
+export async function collectLocalVersions(options: {
+  readonly repoRoot?: string;
+  readonly updateHome?: string;
+  readonly env?: NodeJS.ProcessEnv;
+} = {}): Promise<LocalVersionSnapshot> {
+  const env = options.env ?? process.env;
+  const repoRoot = resolve(options.repoRoot ?? resolveRepoRoot(env));
+  const updateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
+
+  const pkg = await readJsonOptional<{ version?: string }>(join(repoRoot, 'package.json'));
+  const cliVersion = pkg?.version ?? '0.0.0';
+  let gitSha: string | null = null;
+  try {
+    const { stdout } = await exec('git', ['rev-parse', 'HEAD'], { cwd: repoRoot, windowsHide: true, timeout: 5000 });
+    gitSha = stdout.trim() || null;
+  } catch {
+    gitSha = null;
+  }
+
+  const mcp: Record<string, { version: string; dir: string; entry: string }> = {};
+  const mcpDir = join(repoRoot, 'mcp');
+  const entries = await readdir(mcpDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const manifest = await readJsonOptional<{ name?: string; version?: string; entry?: string }>(
+      join(mcpDir, entry.name, 'mcp.json'),
+    );
+    if (!manifest) continue;
+    const subPkg = await readJsonOptional<{ version?: string }>(join(mcpDir, entry.name, 'package.json'));
+    const name = manifest.name ?? entry.name;
+    mcp[name] = {
+      version: manifest.version ?? subPkg?.version ?? '0.0.0',
+      dir: entry.name,
+      entry: manifest.entry ?? '',
+    };
+  }
+
+  const repoExtManifest = await readJsonOptional<{ version?: string }>(
+    join(repoRoot, 'mcp/browser_task/stagehand-extension/manifest.json'),
+  );
+  const currentExtDir = join(updateHome, 'extensions', 'stagehand', 'current');
+  const installedExtManifest = await readJsonOptional<{ version?: string }>(join(currentExtDir, 'manifest.json'));
+
+  const nativeHostScript = join(repoRoot, 'mcp/browser_task/stagehand-native-host.mjs');
+  const scriptSha256 = await pathExists(nativeHostScript) ? await sha256File(nativeHostScript) : null;
+  const browserConfig = resolveBrowserConfigPath(env);
+  const launcherFile = join(dirname(browserConfig), 'stagehand-native-host', 'launcher.txt');
+  const registered = await pathExists(launcherFile);
+
+  const state = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
+
+  return {
+    repoRoot,
+    updateHome,
+    cli: { version: cliVersion, gitSha },
+    mcp,
+    extension: {
+      stagehand: {
+        repoVersion: repoExtManifest?.version ?? null,
+        installedVersion: installedExtManifest?.version ?? null,
+        currentDir: currentExtDir,
+      },
+    },
+    nativeHost: {
+      protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
+      scriptSha256,
+      registered,
+    },
+    activeUpdate: state?.current ?? null,
+  };
+}
+
+export async function resolveGitHubRepo(
+  repoRoot: string,
+  explicitRepo?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string> {
+  const direct = explicitRepo?.trim() || env.AAP_UPDATE_REPO?.trim();
+  if (direct) {
+    if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(direct)) {
+      throw new Error(`无效的 GitHub 仓库标识：${direct}（格式应为 owner/repo）`);
+    }
+    return direct;
+  }
+  try {
+    const { stdout } = await exec('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, windowsHide: true, timeout: 5000 });
+    const url = stdout.trim();
+    const match = /github\.com[:/]([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+?)(?:\.git)?$/i.exec(url);
+    if (match?.[1]) return match[1];
+  } catch {
+    // fall through
+  }
+  throw new Error('无法自动解析 GitHub 仓库，请通过 --repo <owner/repo> 或环境变量 AAP_UPDATE_REPO 指定。');
+}
+
+async function resolveGitHubToken(env: NodeJS.ProcessEnv): Promise<string | undefined> {
+  const fromEnv = env.AAP_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim();
+  if (fromEnv) return fromEnv;
+  try {
+    const { stdout } = await exec('gh', ['auth', 'token'], { windowsHide: true, timeout: 4000 });
+    const token = stdout.trim();
+    return token || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface GitHubReleaseAsset {
+  readonly name: string;
+  readonly url: string;
+  readonly browser_download_url: string;
+}
+
+interface GitHubReleaseResponse {
+  readonly tag_name: string;
+  readonly assets: readonly GitHubReleaseAsset[];
+}
+
+export async function fetchGitHubRelease(options: {
+  readonly repo: string;
+  readonly version?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly apiBaseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+}): Promise<{
+  readonly manifest: ReleaseManifest;
+  readonly assets: ReadonlyMap<string, GitHubReleaseAsset>;
+  readonly token?: string;
+}> {
+  const env = options.env ?? process.env;
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const apiBase = (options.apiBaseUrl ?? env.AAP_GITHUB_API_URL ?? DEFAULT_GITHUB_API).replace(/\/+$/, '');
+  const token = await resolveGitHubToken(env);
+  const headers: Record<string, string> = {
+    Accept: 'application/vnd.github+json',
+    'User-Agent': 'aap-cli-updater',
+    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+  };
+
+  const endpoint = options.version
+    ? `${apiBase}/repos/${options.repo}/releases/tags/${encodeURIComponent(options.version)}`
+    : `${apiBase}/repos/${options.repo}/releases/latest`;
+  const res = await fetchImpl(endpoint, { headers });
+  if (!res.ok) {
+    const hint = (res.status === 401 || res.status === 403 || res.status === 404) && !token
+      ? '（如为私有仓库，请先配置 GITHUB_TOKEN 或登录 gh auth login）'
+      : '';
+    throw new Error(`查询 GitHub Release 失败（HTTP ${res.status}）：${endpoint}${hint}`);
+  }
+  const release = (await res.json()) as GitHubReleaseResponse;
+  const assets = new Map<string, GitHubReleaseAsset>();
+  for (const asset of release.assets ?? []) {
+    assets.set(asset.name, asset);
+  }
+  const manifestAsset = assets.get('release-manifest.json');
+  if (!manifestAsset) {
+    throw new Error(`GitHub Release ${release.tag_name} 缺少 release-manifest.json 资产。`);
+  }
+  const manifestRes = await fetchImpl(token ? manifestAsset.url : manifestAsset.browser_download_url, {
+    headers: {
+      ...headers,
+      Accept: 'application/octet-stream',
+    },
+  });
+  if (!manifestRes.ok) {
+    throw new Error(`下载 release-manifest.json 失败（HTTP ${manifestRes.status}）。`);
+  }
+  const manifest = (await manifestRes.json()) as ReleaseManifest;
+  if (manifest?.schemaVersion !== 1 || !manifest.components) {
+    throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
+  }
+  return { manifest, assets, ...(token ? { token } : {}) };
+}
+
+export function planUpdate(
+  local: LocalVersionSnapshot,
+  target: ReleaseManifest,
+  options: { readonly only?: readonly UpdateComponent[]; readonly force?: boolean } = {},
+): readonly ComponentPlanItem[] {
+  const selected = new Set<UpdateComponent>(options.only?.length ? options.only : ALL_UPDATE_COMPONENTS);
+  const plan: ComponentPlanItem[] = [];
+  const classify = (fromVersion: string | null, toVersion: string): ComponentPlanItem['action'] => {
+    if (!fromVersion) return 'upgrade';
+    const cmp = compareSemver(fromVersion, toVersion);
+    if (cmp < 0) return 'upgrade';
+    if (cmp > 0) return 'downgrade';
+    return options.force ? 'reinstall' : 'unchanged';
+  };
+
+  if (selected.has('cli')) {
+    const currentCli = local.activeUpdate?.components.cli ?? local.cli.version;
+    plan.push({
+      component: 'cli',
+      fromVersion: currentCli,
+      toVersion: target.components.cli.version,
+      action: classify(currentCli, target.components.cli.version),
+    });
+  }
+  if (selected.has('mcp')) {
+    for (const [name, entry] of Object.entries(target.components.mcp)) {
+      const currentVer = local.activeUpdate?.components.mcp[name] ?? local.mcp[name]?.version ?? null;
+      plan.push({
+        component: `mcp:${name}`,
+        fromVersion: currentVer,
+        toVersion: entry.version,
+        action: classify(currentVer, entry.version),
+      });
+    }
+  }
+  if (selected.has('extension')) {
+    const extEntry = target.components.extension.stagehand;
+    if (extEntry) {
+      const currentVer = local.extension.stagehand.installedVersion ?? local.extension.stagehand.repoVersion;
+      plan.push({
+        component: 'extension:stagehand',
+        fromVersion: currentVer,
+        toVersion: extEntry.version,
+        action: classify(currentVer, extEntry.version),
+      });
+    }
+  }
+  if (selected.has('native-host')) {
+    const currentSha = local.activeUpdate?.components.nativeHostSha256 ?? local.nativeHost.scriptSha256;
+    const targetSha = target.components.nativeHost.scriptSha256;
+    const same = Boolean(currentSha && currentSha === targetSha);
+    plan.push({
+      component: 'native-host',
+      fromVersion: currentSha ? currentSha.slice(0, 12) : null,
+      toVersion: targetSha.slice(0, 12),
+      action: same ? (options.force ? 'reinstall' : 'unchanged') : 'upgrade',
+    });
+  }
+  return plan;
+}
+
+async function downloadAndVerifyAsset(
+  asset: GitHubReleaseAsset,
+  expected: { readonly sha256: string; readonly bytes: number },
+  destFile: string,
+  options: { readonly token?: string; readonly fetchImpl?: typeof fetch },
+): Promise<void> {
+  const fetchImpl = options.fetchImpl ?? fetch;
+  const headers: Record<string, string> = {
+    Accept: 'application/octet-stream',
+    'User-Agent': 'aap-cli-updater',
+    ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
+  };
+  const res = await fetchImpl(options.token ? asset.url : asset.browser_download_url, { headers });
+  if (!res.ok) throw new Error(`下载发行资产 ${asset.name} 失败（HTTP ${res.status}）。`);
+  const bytes = Buffer.from(await res.arrayBuffer());
+  if (bytes.length !== expected.bytes) {
+    throw new Error(`资产 ${asset.name} 大小不符（预期 ${expected.bytes}，实际 ${bytes.length}）。`);
+  }
+  const actualSha = createHash('sha256').update(bytes).digest('hex');
+  if (!DIGEST.test(expected.sha256) || actualSha !== expected.sha256) {
+    throw new Error(`资产 ${asset.name} SHA-256 校验失败（预期 ${expected.sha256}，实际 ${actualSha}）。`);
+  }
+  await mkdir(dirname(destFile), { recursive: true });
+  await writeFile(destFile, bytes);
+}
+
+async function verifyLocalAsset(
+  sourceFile: string,
+  expected: { readonly sha256: string; readonly bytes: number; readonly asset: string },
+): Promise<void> {
+  const info = await stat(sourceFile).catch(() => null);
+  if (!info || !info.isFile()) throw new Error(`缺少本地发行资产：${expected.asset}`);
+  if (info.size !== expected.bytes) {
+    throw new Error(`资产 ${expected.asset} 大小不符（预期 ${expected.bytes}，实际 ${info.size}）。`);
+  }
+  const actualSha = await sha256File(sourceFile);
+  if (actualSha !== expected.sha256) {
+    throw new Error(`资产 ${expected.asset} SHA-256 校验失败（预期 ${expected.sha256}，实际 ${actualSha}）。`);
+  }
+}
+
+async function extractTarGz(archivePath: string, destDir: string): Promise<void> {
+  await mkdir(destDir, { recursive: true });
+  await exec('tar', ['-xzf', archivePath, '-C', destDir], { windowsHide: true, timeout: 120000 });
+}
+
+async function syncDirectoryAtomic(sourceDir: string, targetDir: string): Promise<void> {
+  await mkdir(dirname(targetDir), { recursive: true });
+  const staging = `${targetDir}.staging-${process.pid}-${Date.now()}`;
+  const backup = `${targetDir}.prev-${process.pid}-${Date.now()}`;
+  await cp(sourceDir, staging, { recursive: true, dereference: false });
+  const hadTarget = await pathExists(targetDir);
+  try {
+    if (hadTarget) await rename(targetDir, backup);
+    await rename(staging, targetDir);
+    if (hadTarget) await rm(backup, { recursive: true, force: true }).catch(() => {});
+  } catch (error) {
+    await rm(staging, { recursive: true, force: true }).catch(() => {});
+    if (hadTarget && !await pathExists(targetDir) && await pathExists(backup)) {
+      await rename(backup, targetDir).catch(() => {});
+    }
+    throw error;
+  }
+}
+
+export async function triggerExtensionReloads(
+  env: NodeJS.ProcessEnv = process.env,
+  fetchImpl: typeof fetch = fetch,
+): Promise<readonly ExtensionReloadAttempt[]> {
+  const configFile = resolveBrowserConfigPath(env);
+  const config = await readJsonOptional<{ browserProviders?: Array<{ name: string; enabled?: boolean; transport?: string }> }>(
+    configFile,
+  );
+  if (!config?.browserProviders?.length) return [];
+  const stateDir = dirname(configFile);
+  const results: ExtensionReloadAttempt[] = [];
+  for (const item of config.browserProviders) {
+    if (item.enabled === false || item.transport !== 'stagehand-native') continue;
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(item.name)) continue;
+    const prefix = join(stateDir, `stagehand-native-${item.name}`);
+    const pairing = await readJsonOptional<{ token?: string; instance?: string }>(`${prefix}.json`);
+    const endpoint = await readJsonOptional<{ port?: number; instance?: string }>(`${prefix}.endpoint.json`);
+    if (!pairing?.token || !endpoint?.port || pairing.instance !== endpoint.instance) {
+      results.push({ provider: item.name, reloaded: false, reason: '扩展未在线或未配对' });
+      continue;
+    }
+    try {
+      const res = await fetchImpl(`http://127.0.0.1:${endpoint.port}/reload`, {
+        method: 'POST',
+        headers: { authorization: `Bearer ${pairing.token}` },
+        signal: AbortSignal.timeout(4000),
+      });
+      if (res.ok) {
+        results.push({ provider: item.name, reloaded: true });
+      } else {
+        const body = await res.json().catch(() => ({})) as { error?: string };
+        results.push({ provider: item.name, reloaded: false, reason: body.error ?? `HTTP ${res.status}` });
+      }
+    } catch {
+      results.push({ provider: item.name, reloaded: false, reason: '扩展当前离线（未打开对应 Chrome Profile）' });
+    }
+  }
+  return results;
+}
+
+export async function checkUpdate(options: {
+  readonly source?: 'github' | 'local' | 'git';
+  readonly version?: string;
+  readonly repo?: string;
+  readonly manifestPath?: string;
+  readonly only?: readonly UpdateComponent[];
+  readonly force?: boolean;
+  readonly repoRoot?: string;
+  readonly updateHome?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly apiBaseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+} = {}): Promise<UpdateCheckResult> {
+  const env = options.env ?? process.env;
+  const repoRoot = resolve(options.repoRoot ?? resolveRepoRoot(env));
+  const updateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
+  const source = options.source ?? (options.manifestPath ? 'local' : 'github');
+  const local = await collectLocalVersions({ repoRoot, updateHome, env });
+
+  let targetManifest: ReleaseManifest;
+  let repo: string | undefined;
+
+  if (source === 'github') {
+    repo = await resolveGitHubRepo(repoRoot, options.repo, env);
+    const fetched = await fetchGitHubRelease({
+      repo,
+      ...(options.version ? { version: options.version } : {}),
+      env,
+      ...(options.apiBaseUrl ? { apiBaseUrl: options.apiBaseUrl } : {}),
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    targetManifest = fetched.manifest;
+  } else if (options.manifestPath) {
+    const loaded = await readJsonOptional<ReleaseManifest>(resolve(options.manifestPath));
+    if (!loaded || loaded.schemaVersion !== 1) {
+      throw new Error(`本地发行清单无效：${options.manifestPath}`);
+    }
+    targetManifest = loaded;
+  } else {
+    // 直接对比当前仓库源码版本与已安装版本
+    const mcpEntries: Record<string, ReleaseAssetEntry> = {};
+    for (const [name, info] of Object.entries(local.mcp)) {
+      mcpEntries[name] = { version: info.version, dir: info.dir, entry: info.entry, asset: '', bytes: 0, sha256: '' };
+    }
+    targetManifest = {
+      schemaVersion: 1,
+      release: `v${local.cli.version}`,
+      gitSha: local.cli.gitSha ?? '0'.repeat(40),
+      createdAt: new Date().toISOString(),
+      node: '>=26.13.1 <27',
+      components: {
+        cli: { version: local.cli.version, asset: '', bytes: 0, sha256: '' },
+        mcp: mcpEntries,
+        extension: {
+          stagehand: {
+            version: local.extension.stagehand.repoVersion ?? '0.0.0',
+            asset: '',
+            bytes: 0,
+            sha256: '',
+          },
+        },
+        nativeHost: {
+          protocolVersion: local.nativeHost.protocolVersion,
+          scriptSha256: local.nativeHost.scriptSha256 ?? '',
+        },
+      },
+    };
+  }
+
+  const plan = planUpdate(local, targetManifest, {
+    ...(options.only ? { only: options.only } : {}),
+    ...(options.force ? { force: options.force } : {}),
+  });
+  return {
+    source,
+    ...(repo ? { repo } : {}),
+    targetRelease: targetManifest.release,
+    targetGitSha: targetManifest.gitSha,
+    local,
+    plan,
+    hasUpdates: plan.some(item => item.action !== 'unchanged'),
+  };
+}
+
+export async function applyUpdate(options: {
+  readonly source?: 'github' | 'local' | 'git';
+  readonly version?: string;
+  readonly repo?: string;
+  readonly manifestPath?: string;
+  readonly only?: readonly UpdateComponent[];
+  readonly client?: string;
+  readonly dryRun?: boolean;
+  readonly force?: boolean;
+  readonly skipBuild?: boolean;
+  readonly repoRoot?: string;
+  readonly updateHome?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly apiBaseUrl?: string;
+  readonly fetchImpl?: typeof fetch;
+} = {}): Promise<UpdateApplyResult> {
+  const env = options.env ?? process.env;
+  const repoRoot = resolve(options.repoRoot ?? resolveRepoRoot(env));
+  const updateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
+  const source = options.source ?? (options.manifestPath ? 'local' : 'github');
+  const selected = new Set<UpdateComponent>(options.only?.length ? options.only : ALL_UPDATE_COMPONENTS);
+
+  if (source === 'git' && !options.dryRun) {
+    await exec('git', ['pull', '--ff-only'], { cwd: repoRoot, windowsHide: true, timeout: 60000 });
+  }
+
+  const local = await collectLocalVersions({ repoRoot, updateHome, env });
+  let targetManifest: ReleaseManifest;
+  let bundleSourceDir: string | null = null;
+  let githubAssets: ReadonlyMap<string, GitHubReleaseAsset> | null = null;
+  let githubToken: string | undefined;
+
+  if (source === 'github') {
+    const repo = await resolveGitHubRepo(repoRoot, options.repo, env);
+    const fetched = await fetchGitHubRelease({
+      repo,
+      ...(options.version ? { version: options.version } : {}),
+      env,
+      ...(options.apiBaseUrl ? { apiBaseUrl: options.apiBaseUrl } : {}),
+      ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+    });
+    targetManifest = fetched.manifest;
+    githubAssets = fetched.assets;
+    githubToken = fetched.token;
+  } else if (options.manifestPath) {
+    const manifestFile = resolve(options.manifestPath);
+    const loaded = await readJsonOptional<ReleaseManifest>(manifestFile);
+    if (!loaded || loaded.schemaVersion !== 1) throw new Error(`本地发行清单无效：${manifestFile}`);
+    targetManifest = loaded;
+    bundleSourceDir = dirname(manifestFile);
+  } else {
+    if (!options.dryRun && !options.skipBuild && selected.has('cli')) {
+      const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
+      await exec(pnpmCmd, ['build'], { cwd: repoRoot, windowsHide: true, timeout: 180000 });
+    }
+    const bundleMod = await import(pathToFileURL(join(repoRoot, 'scripts', 'aap-bundle.mjs')).href) as {
+      packBundle(opts: { root: string; outDir: string; releaseTag?: string }): Promise<{ manifest: ReleaseManifest }>;
+    };
+    const stagingBundleDir = join(updateHome, '.staging-bundle', `${process.pid}-${Date.now()}`);
+    const packed = await bundleMod.packBundle({
+      root: repoRoot,
+      outDir: stagingBundleDir,
+      ...(options.version ? { releaseTag: options.version } : {}),
+    });
+    targetManifest = packed.manifest;
+    bundleSourceDir = stagingBundleDir;
+  }
+
+  const plan = planUpdate(local, targetManifest, {
+    ...(options.only ? { only: options.only } : {}),
+    ...(options.force ? { force: options.force } : {}),
+  });
+  const snapshotDir = join(updateHome, 'snapshots', targetManifest.release);
+  const extensionCurrentDir = join(updateHome, 'extensions', 'stagehand', 'current');
+
+  if (options.dryRun) {
+    if (bundleSourceDir && bundleSourceDir.includes('.staging-bundle')) {
+      await rm(bundleSourceDir, { recursive: true, force: true }).catch(() => {});
+    }
+    return {
+      ok: true,
+      dryRun: true,
+      source,
+      release: targetManifest.release,
+      gitSha: targetManifest.gitSha,
+      snapshotDir,
+      extensionCurrentDir,
+      plan,
+      applied: [],
+      extensionReloads: [],
+      manualActions: [],
+    };
+  }
+
+  const stagingSnapshot = join(updateHome, 'snapshots', `.staging-${targetManifest.release}-${process.pid}-${Date.now()}`);
+  const archivesDir = join(stagingSnapshot, 'archives');
+  await mkdir(archivesDir, { recursive: true });
+
+  const prepareAsset = async (entry: ReleaseAssetEntry): Promise<string> => {
+    const destArchive = join(archivesDir, entry.asset);
+    if (source === 'github') {
+      const remoteAsset = githubAssets?.get(entry.asset);
+      if (!remoteAsset) throw new Error(`GitHub Release 缺少资产：${entry.asset}`);
+      await downloadAndVerifyAsset(remoteAsset, entry, destArchive, {
+        ...(githubToken ? { token: githubToken } : {}),
+        ...(options.fetchImpl ? { fetchImpl: options.fetchImpl } : {}),
+      });
+    } else if (bundleSourceDir) {
+      const srcArchive = join(bundleSourceDir, entry.asset);
+      await verifyLocalAsset(srcArchive, entry);
+      await cp(srcArchive, destArchive, { dereference: false });
+    }
+    return destArchive;
+  };
+
+  const applied: string[] = [];
+  let extensionReloads: readonly ExtensionReloadAttempt[] = [];
+  const manualActions: string[] = [];
+
+  try {
+    // 1. 准备并解压已选组件到不可变快照暂存目录
+    if (selected.has('cli')) {
+      const archive = await prepareAsset(targetManifest.components.cli);
+      await extractTarGz(archive, join(stagingSnapshot, 'platform'));
+      applied.push(`cli@${targetManifest.components.cli.version}`);
+    }
+    if (selected.has('mcp')) {
+      for (const [name, entry] of Object.entries(targetManifest.components.mcp)) {
+        const archive = await prepareAsset(entry);
+        await extractTarGz(archive, join(stagingSnapshot, 'mcp', name));
+        applied.push(`mcp:${name}@${entry.version}`);
+      }
+    }
+    if (selected.has('extension') && targetManifest.components.extension.stagehand) {
+      const extEntry = targetManifest.components.extension.stagehand;
+      const archive = await prepareAsset(extEntry);
+      await extractTarGz(archive, join(stagingSnapshot, 'extensions', 'stagehand'));
+      applied.push(`extension:stagehand@${extEntry.version}`);
+    }
+    await writeFile(join(stagingSnapshot, 'release-manifest.json'), `${JSON.stringify(targetManifest, null, 2)}\n`, 'utf8');
+
+    // 2. 落盘不可变快照（不覆盖已有同名快照）
+    if (await pathExists(snapshotDir)) {
+      await rm(stagingSnapshot, { recursive: true, force: true });
+    } else {
+      await rename(stagingSnapshot, snapshotDir);
+    }
+
+    // 3. 应用 Chrome 扩展到固定 current 目录并尝试自动重载
+    if (selected.has('extension') && await pathExists(join(snapshotDir, 'extensions', 'stagehand'))) {
+      await syncDirectoryAtomic(join(snapshotDir, 'extensions', 'stagehand'), extensionCurrentDir);
+      extensionReloads = await triggerExtensionReloads(env, options.fetchImpl);
+      const anyFailed = extensionReloads.some(item => !item.reloaded);
+      if (extensionReloads.length === 0 || anyFailed) {
+        manualActions.push(
+          `Chrome 扩展已同步至 ${extensionCurrentDir}（v${targetManifest.components.extension.stagehand?.version ?? ''}）。`
+          + '如 Chrome 尚未自动重载，请打开 chrome://extensions 点击刷新（首次使用可改为加载该固定目录）。',
+        );
+      }
+    }
+
+    // 4. 应用 MCP 依赖安装与客户端配置刷新
+    // github 源优先使用快照内解压的新版 MCP；local/git 源使用仓库目录
+    if (selected.has('mcp')) {
+      const mcpNames = Object.keys(targetManifest.components.mcp);
+      const snapshotCatalog = source === 'github' && mcpNames.length > 0
+        ? join(snapshotDir, 'mcp', mcpNames[0]!, 'mcp', 'catalog.mjs')
+        : null;
+      const catalogFile = snapshotCatalog && await pathExists(snapshotCatalog)
+        ? snapshotCatalog
+        : join(repoRoot, 'mcp', 'catalog.mjs');
+      if (await pathExists(catalogFile)) {
+        const catalog = await import(pathToFileURL(catalogFile).href) as {
+          list(): Promise<Array<{ name: string; supported: boolean }>>;
+          install(servers: readonly unknown[], client: string | undefined, env: NodeJS.ProcessEnv): Promise<unknown>;
+        };
+        const available = (await catalog.list()).filter(item => item.supported);
+        if (available.length > 0) {
+          await catalog.install(available, options.client, env);
+        }
+      }
+      manualActions.push('已运行的 AI 客户端会话需重连 MCP 以切换到新进程（新开会话自动使用最新版）。');
+    }
+
+    // 5. 按需更新 Native Messaging Host 注册
+    if (selected.has('native-host')) {
+      const nativePlan = plan.find(item => item.component === 'native-host');
+      const snapshotSetup = source === 'github'
+        ? join(snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs')
+        : null;
+      const setupScript = snapshotSetup && await pathExists(snapshotSetup)
+        ? snapshotSetup
+        : join(repoRoot, 'mcp/browser_task/setup-stagehand-native.mjs');
+      const browserConfig = resolveBrowserConfigPath(env);
+      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force) && await pathExists(setupScript) && await pathExists(browserConfig)) {
+        await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env, windowsHide: true, timeout: 30000 });
+        applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
+      }
+    }
+
+    // 6. 原子写入 state.json 与审计历史
+    const prevState = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
+    const nextCurrent: UpdateState['current'] = {
+      release: targetManifest.release,
+      gitSha: targetManifest.gitSha,
+      source,
+      updatedAt: new Date().toISOString(),
+      snapshotDir,
+      components: {
+        cli: targetManifest.components.cli.version,
+        mcp: Object.fromEntries(Object.entries(targetManifest.components.mcp).map(([k, v]) => [k, v.version])),
+        extension: Object.fromEntries(Object.entries(targetManifest.components.extension).map(([k, v]) => [k, v.version])),
+        nativeHostSha256: targetManifest.components.nativeHost.scriptSha256,
+      },
+    };
+    const nextState: UpdateState = {
+      schemaVersion: 1,
+      current: nextCurrent,
+      ...(prevState?.current && prevState.current.release !== nextCurrent.release
+        ? { previous: prevState.current }
+        : prevState?.previous
+          ? { previous: prevState.previous }
+          : {}),
+    };
+    await writeFileAtomic(join(updateHome, 'state.json'), `${JSON.stringify(nextState, null, 2)}\n`);
+    await appendHistory(updateHome, {
+      event: 'update.applied',
+      source,
+      release: targetManifest.release,
+      gitSha: targetManifest.gitSha,
+      applied,
+    });
+
+    return {
+      ok: true,
+      dryRun: false,
+      source,
+      release: targetManifest.release,
+      gitSha: targetManifest.gitSha,
+      snapshotDir,
+      extensionCurrentDir,
+      plan,
+      applied,
+      extensionReloads,
+      manualActions,
+    };
+  } catch (error) {
+    await rm(stagingSnapshot, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  } finally {
+    if (bundleSourceDir && bundleSourceDir.includes('.staging-bundle')) {
+      await rm(bundleSourceDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
+}
+
+export async function rollbackUpdate(options: {
+  readonly toRelease?: string;
+  readonly updateHome?: string;
+  readonly env?: NodeJS.ProcessEnv;
+  readonly fetchImpl?: typeof fetch;
+} = {}): Promise<UpdateRollbackResult> {
+  const env = options.env ?? process.env;
+  const updateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
+  const state = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
+  if (!state?.current) throw new Error('尚未记录任何已激活的更新快照，无法回滚。');
+
+  let target: UpdateState['current'] | undefined;
+  if (options.toRelease) {
+    const dir = join(updateHome, 'snapshots', options.toRelease);
+    const manifest = await readJsonOptional<ReleaseManifest>(join(dir, 'release-manifest.json'));
+    if (!manifest) throw new Error(`找不到可回滚的快照：${options.toRelease}`);
+    target = {
+      release: manifest.release,
+      gitSha: manifest.gitSha,
+      source: state.current.source,
+      updatedAt: new Date().toISOString(),
+      snapshotDir: dir,
+      components: {
+        cli: manifest.components.cli.version,
+        mcp: Object.fromEntries(Object.entries(manifest.components.mcp).map(([k, v]) => [k, v.version])),
+        extension: Object.fromEntries(Object.entries(manifest.components.extension).map(([k, v]) => [k, v.version])),
+        nativeHostSha256: manifest.components.nativeHost.scriptSha256,
+      },
+    };
+  } else {
+    target = state.previous;
+  }
+  if (!target) throw new Error('没有上一版本快照可供回滚。');
+  if (!await pathExists(join(target.snapshotDir, 'release-manifest.json'))) {
+    throw new Error(`回滚目标快照已缺失或损坏：${target.snapshotDir}`);
+  }
+
+  const extensionCurrentDir = join(updateHome, 'extensions', 'stagehand', 'current');
+  const extSnapshot = join(target.snapshotDir, 'extensions', 'stagehand');
+  let extensionReloads: readonly ExtensionReloadAttempt[] = [];
+  const manualActions: string[] = [];
+
+  if (await pathExists(extSnapshot)) {
+    await syncDirectoryAtomic(extSnapshot, extensionCurrentDir);
+    extensionReloads = await triggerExtensionReloads(env, options.fetchImpl);
+    if (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded)) {
+      manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
+    }
+  }
+  manualActions.push('已运行的 AI 客户端会话需重连 MCP 以使用回滚后的版本。');
+
+  const nextState: UpdateState = {
+    schemaVersion: 1,
+    current: { ...target, updatedAt: new Date().toISOString() },
+    previous: state.current,
+  };
+  await writeFileAtomic(join(updateHome, 'state.json'), `${JSON.stringify(nextState, null, 2)}\n`);
+  await appendHistory(updateHome, {
+    event: 'update.rolled_back',
+    fromRelease: state.current.release,
+    toRelease: target.release,
+  });
+
+  return {
+    ok: true,
+    fromRelease: state.current.release,
+    toRelease: target.release,
+    snapshotDir: target.snapshotDir,
+    extensionCurrentDir,
+    extensionReloads,
+    manualActions,
+  };
+}
