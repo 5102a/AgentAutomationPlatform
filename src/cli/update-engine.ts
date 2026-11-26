@@ -961,10 +961,11 @@ export async function applyUpdate(options: {
     }
 
     // 4. 应用 MCP 依赖安装与客户端配置刷新
-    // github 源优先使用快照内解压的新版 MCP；local/git 源使用仓库目录
+    // github 源或显式 --manifest 包源优先使用快照内解压的新版 MCP；本地源码目录源使用仓库目录
     if (selected.has('mcp')) {
+      const useSnapshotAssets = source === 'github' || Boolean(options.manifestPath);
       const mcpNames = Object.keys(targetManifest.components.mcp);
-      const snapshotCatalog = source === 'github' && mcpNames.length > 0
+      const snapshotCatalog = useSnapshotAssets && mcpNames.length > 0
         ? join(snapshotDir, 'mcp', mcpNames[0]!, 'mcp', 'catalog.mjs')
         : null;
       const catalogFile = snapshotCatalog && await pathExists(snapshotCatalog)
@@ -985,8 +986,9 @@ export async function applyUpdate(options: {
 
     // 5. 按需更新 Native Messaging Host 注册
     if (selected.has('native-host')) {
+      const useSnapshotAssets = source === 'github' || Boolean(options.manifestPath);
       const nativePlan = plan.find(item => item.component === 'native-host');
-      const snapshotSetup = source === 'github'
+      const snapshotSetup = useSnapshotAssets
         ? join(snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs')
         : null;
       const setupScript = snapshotSetup && await pathExists(snapshotSetup)
