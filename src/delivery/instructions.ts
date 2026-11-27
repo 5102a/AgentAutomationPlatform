@@ -14,5 +14,7 @@ export function deliveryInstructions(stage: DeliveryRole, node?: BoundNode): str
     ...(node ? [node.provider.rolePrompt] : []),
     ...(node?.provider.protocol === 2 ? ['评审 reviewScope 指定的基线与目标提交差异，使用 reviewOutcome 给出判断和 P0/P1 发现。'] : []),
     '依据 receiptSchema 写入 outputName。工作区的 .aap-stage 文件留作本轮回执。',
+    '若发现阻塞问题需要返工，将 verdict 设为 needs_rework，并可按问题根因在 reworkTargets 中通过 reworkTarget 动态选择要回退的上游阶段（禁止原地返工）。',
+    '隔离工作树不含独立 node_modules；若需运行仓库测试且依赖未变，可复用主仓依赖或直接用 node 运行，切勿修改主仓或在工作树残留未跟踪文件。',
     '实测任务单列出的要求，并核对原始需求明确要求保留的行为。验收编号以 acceptanceCriteria 为准。'];
 }

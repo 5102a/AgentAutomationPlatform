@@ -131,10 +131,10 @@
       "revision": 1,
       "instance": "claude-dsv41",
       "model": "deepseek-v4.1-flash",
-      "effort": "low",
+      "effort": "medium",
       "maxConcurrency": 90,
       "options": {
-        "effort": "low"
+        "effort": "medium"
       },
       "capabilities": [
         "inspect"
@@ -373,7 +373,8 @@
           },
           "needs": [
             "design"
-          ]
+          ],
+          "reworkTo": "design"
         },
         {
           "key": "develop-compatible",
@@ -385,7 +386,8 @@
           },
           "needs": [
             "design"
-          ]
+          ],
+          "reworkTo": "design"
         },
         {
           "key": "verify-compatible",
@@ -397,7 +399,8 @@
           },
           "needs": [
             "develop-compatible"
-          ]
+          ],
+          "reworkTo": "develop-compatible"
         },
         {
           "key": "review",

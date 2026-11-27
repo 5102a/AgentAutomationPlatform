@@ -51,6 +51,21 @@ test('发布门禁允许三条直接业务分支并拦截第四条，Provider �
   assert.equal(replacement?.nodes[0]?.t3.effort, 'low');
   revised.workflows[0].nodes[0].t3 = { key: 't3-code-standard', revision: 1 };
   assert.throws(() => compileDeliveryCatalog(revised), /缺少阶段所需能力/);
+
+  const missingRework = await catalogue();
+  const verifyNode = missingRework.workflows[1].nodes.find((node: { key: string }) => node.key === 'verify-compatible');
+  delete verifyNode.reworkTo;
+  assert.throws(() => compileDeliveryCatalog(missingRework), /只读评审或验收节点必须指定上游返工目标 reworkTo/);
+
+  const selfRework = await catalogue();
+  const selfVerify = selfRework.workflows[1].nodes.find((node: { key: string }) => node.key === 'verify-compatible');
+  selfVerify.reworkTo = 'verify-compatible';
+  assert.throws(() => compileDeliveryCatalog(selfRework), /任何节点都禁止将 reworkTo 指向自身/);
+
+  const selfDev = await catalogue();
+  const devNode = selfDev.workflows[1].nodes.find((node: { key: string }) => node.key === 'develop-direct');
+  devNode.reworkTo = 'develop-direct';
+  assert.throws(() => compileDeliveryCatalog(selfDev), /任何节点都禁止将 reworkTo 指向自身/);
 });
 
 const database = process.env.AAP_TEST_DATABASE_URL;
@@ -360,7 +375,8 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
     assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('develop-direct')!.t3), { reasoningEffort: 'high', serviceTier: 'priority' });
     assert.equal(nodeByKey.get('verify-compatible')?.t3.instance, 'claude-dsv41');
     assert.equal(nodeByKey.get('verify-compatible')?.t3.maxConcurrency, 90);
-    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('verify-compatible')!.t3), { effort: 'low' });
+    assert.equal(nodeByKey.get('verify-compatible')?.reworkTo, 'develop-compatible');
+    assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('verify-compatible')!.t3), { effort: 'medium' });
     assert.equal(nodeByKey.get('review')?.t3.instance, 'claude-gemini4-neon');
     assert.equal(nodeByKey.get('review')?.t3.model, 'opendesign-gemini-4-neon');
     assert.deepEqual(resolveT3ThreadOptions(nodeByKey.get('review')!.t3), { effort: 'high' });
@@ -538,6 +554,372 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
       await app.close();
     }
   } finally {
+    await rm(temp, { recursive: true, force: true });
+  }
+});
+
+test('verify-compatible 返工回退 develop-compatible 闭环与旧快照只读自环早停上升', {
+  skip: !database && '需要隔离的 AAP_TEST_DATABASE_URL',
+}, async () => {
+  const schema = 'aap_rework_' + randomUUID().replaceAll('-', '');
+  const admin = new pg.Pool({ connectionString: database });
+  const pool = new pg.Pool({ connectionString: database, options: '-c search_path=' + schema });
+  const temp = await realpath(await mkdtemp(join(tmpdir(), 'aap-rework-test-')));
+  const repo = join(temp, 'repo');
+  const artifactDir = join(temp, 'artifacts');
+  let app: Awaited<ReturnType<typeof createApi>> | undefined;
+  try {
+    await admin.query('CREATE SCHEMA "' + schema + '"');
+    await migrate(pool);
+    await mkdir(repo);
+    await mkdir(artifactDir);
+    await runGit(repo, ['init', '-q']);
+    await runGit(repo, ['config', 'user.name', 'AAP Test']);
+    await runGit(repo, ['config', 'user.email', 'aap-test@example.invalid']);
+    await writeFile(join(repo, 'sample.txt'), 'base\n');
+    await runGit(repo, ['add', '--', 'sample.txt']);
+    await runGit(repo, ['commit', '-qm', 'fixture']);
+    const baseCommit = await runGit(repo, ['rev-parse', 'HEAD']);
+    const tasks = new PgTasks(pool);
+    const registry = new PgWorkerRegistry(pool);
+    const traceTree = new PgTraceTree(pool);
+    const rawCatalog = await catalogue();
+    for (const role of rawCatalog.providers) delete role.verifyChecks;
+    const snapshots = compileDeliveryCatalog(rawCatalog);
+    const deliverySnap = snapshots.find(s => s.key === CODE_DELIVERY)!;
+    app = await createApi(tasks, null, {
+      port: 9788,
+      artifactDir,
+      traceTree,
+      workflows: snapshots.map(snapshot => ({
+        title: snapshot.title, inputSchema: codeDeliveryInput, flow: snapshotWorkflow(snapshot), accepts: acceptsDeliveryInput,
+      })),
+    });
+    const client = createClient({
+      baseUrl: 'http://127.0.0.1:9788',
+      fetch: (async (url, options) => {
+        const target = new URL(String(url));
+        const res = await app!.inject({
+          url: target.pathname + target.search,
+          method: (options?.method ?? 'GET') as 'GET' | 'POST',
+          headers: { ...Object.fromEntries(new Headers(options?.headers)), host: target.host },
+          ...(typeof options?.body === 'string' ? { payload: options.body } : {}),
+        });
+        return new Response(res.body, { status: res.statusCode, headers: { 'content-type': res.headers['content-type'] ?? 'application/json' } });
+      }) as typeof fetch,
+    });
+
+    // 场景 1：verify-compatible 首次 needs_rework 正确回退到 develop-compatible 修复并最终 delivered
+    const taskId = randomUUID();
+    await client.createTask({
+      title: '验证兼容返工闭环',
+      workflow: CODE_DELIVERY,
+      goal: { objective: '验证兼容返工闭环', acceptance: ['满足兼容要求'] },
+      input: { repository: 'aap', baseCommit, allowedPaths: ['sample.txt'], originalRequest: '验证兼容返工' },
+    }, taskId);
+    const executed: string[] = [];
+    let devRounds = 0;
+    let verifyRounds = 0;
+    let pollCalls = 0;
+    const composedTransport = (): DeliveryTransport => ({
+      profile: 'rework-fixture',
+      register: async () => 'proj-1',
+      find: async () => undefined,
+      poll: async () => (++pollCalls <= 3 ? 'running' : 'settled'),
+      async start(cwd) {
+        const job = JSON.parse(await readFile(join(cwd, '.aap-stage-input.json'), 'utf8'));
+        const key: string = job.payload.node;
+        executed.push(key);
+        const receipt: StageReceipt = {
+          ...job.expected, verdict: 'passed', summary: 'ok', evidence: ['实测通过'],
+          ...(job.candidateSha ? { candidateSha: job.candidateSha } : {}),
+        };
+        if (key === 'design') {
+          receipt.plan = '走兼容分支';
+          receipt.verification = ['兼容检查'];
+          receipt.deliveryPath = 'compatible';
+        } else if (key === 'develop-compatible') {
+          devRounds += 1;
+          await writeFile(join(cwd, 'sample.txt'), `compat-v${devRounds}\n`);
+          await runGit(cwd, ['add', '--', 'sample.txt']);
+          await runGit(cwd, ['commit', '-qm', `compat-v${devRounds}`]);
+          receipt.candidateSha = await runGit(cwd, ['rev-parse', 'HEAD']);
+        } else if (key === 'verify-compatible') {
+          verifyRounds += 1;
+          const needRework = verifyRounds === 1;
+          if (needRework) {
+            receipt.verdict = 'needs_rework';
+            receipt.summary = '缺少 Service Worker 带头';
+          }
+          receipt.reviewOutcome = {
+            schema: 'code-review-v1', baseSha: baseCommit, targetCommitSha: job.candidateSha,
+            readyToMerge: !needRework,
+            p0Findings: needRework ? [{ file: 'sample.txt', reason: '缺少 SW 带头' }] : [],
+            p1Findings: [], summary: receipt.summary,
+          };
+        } else if (key === 'review') {
+          receipt.reviewOutcome = {
+            schema: 'code-review-v1', baseSha: baseCommit, targetCommitSha: job.candidateSha,
+            readyToMerge: true, p0Findings: [], p1Findings: [], summary: '评审通过',
+          };
+        } else if (key === 'accept') {
+          receipt.criteria = [{ id: 'AC-1', passed: true, evidence: '验收通过' }];
+        }
+        await writeFile(join(cwd, '.aap-stage-receipt.json'), JSON.stringify(receipt));
+        return 'thread-' + randomUUID();
+      },
+    });
+    const capabilities = codeDeliveryCapabilities({
+      tasks, repoRoot: repo, artifactDir, composedTransport, pollMs: 1, waitMs: 5,
+    });
+    const workerId = 'rework-worker-' + randomUUID();
+    await registry.registerOrHeartbeat({ workerId, host: 'fixture', pid: process.pid, capabilities: [...capabilities.keys()] });
+    for (let i = 0; i < 30; i += 1) {
+      const detail = await client.getTask(taskId);
+      if (detail.task.status === 'delivered' || detail.task.status === 'failed') break;
+      if (detail.deliveryProgress?.state === 'reconciling') {
+        await pool.query("UPDATE steps SET output=jsonb_set(output,'{deliveryAttempt,resumeAt}','0'::jsonb) WHERE task_id=$1 AND status='queued' AND output->'deliveryAttempt' IS NOT NULL", [taskId]);
+      }
+      const claim = await registry.claimFairStep({ workerId, leaseMs: 90_000 });
+      assert.ok(claim);
+      const output = await capabilities.get(claim.capability)!(claim, new AbortController().signal);
+      assert.equal(await tasks.finish(claim, { output }), true);
+    }
+    const done = await client.getTask(taskId);
+    assert.equal(done.task.status, 'delivered');
+    assert.deepEqual(executed, ['design', 'develop-compatible', 'verify-compatible', 'develop-compatible', 'verify-compatible', 'review', 'accept']);
+    assert.equal(devRounds, 2);
+    assert.equal(verifyRounds, 2);
+    // 正常 delivery.reconciling 续约切片不应计入 retryCount（只统计真实返工的 2 次重跑），且不留幽灵 running 步
+    const trace = await traceTree.readTraceTree(taskId);
+    assert.equal(trace.executionSummary.retryCount, 2);
+    assert.equal(trace.nodes[0]?.execution.steps.filter(s => s.status === 'running').length, 0);
+
+    // 场景 2：旧快照中只读节点缺少 reworkTo 时，运行时必须直接 fail-closed 终止并上升，不原地重复返工
+    const legacySnap = structuredClone(deliverySnap);
+    const legacyVerify = legacySnap.nodes.find(n => n.key === 'verify-compatible')!;
+    delete legacyVerify.reworkTo;
+    const { id: _oldId, ...legacyBody } = legacySnap;
+    const legacyId = randomUUID();
+    await tasks.submit(legacyId, {
+      title: '旧快照自环拦截',
+      input: {
+        repository: 'aap', baseCommit, allowedPaths: ['sample.txt'], originalRequest: '验证旧快照拦截',
+      },
+      goal: { objective: '验证旧快照拦截', acceptance: ['不原地死循环'] },
+    }, snapshotWorkflow({ ...legacyBody, id: (await import('../src/delivery/composition.ts')).deliveryDigest(legacyBody) }));
+    // 直接运行到 verify-compatible 返回 needs_rework
+    let legacyVerifyRuns = 0;
+    const legacyCaps = codeDeliveryCapabilities({
+      tasks, repoRoot: repo, artifactDir, pollMs: 1, waitMs: 5,
+      composedTransport: (): DeliveryTransport => ({
+        profile: 'legacy-fixture',
+        register: async () => 'proj-legacy',
+        find: async () => undefined,
+        poll: async () => 'settled',
+        async start(cwd) {
+          const job = JSON.parse(await readFile(join(cwd, '.aap-stage-input.json'), 'utf8'));
+          const key: string = job.payload.node;
+          const receipt: StageReceipt = {
+            ...job.expected, verdict: 'passed', summary: 'ok', evidence: ['check'],
+            ...(job.candidateSha ? { candidateSha: job.candidateSha } : {}),
+          };
+          if (key === 'design') {
+            receipt.plan = 'p'; receipt.verification = ['v']; receipt.deliveryPath = 'compatible';
+          } else if (key === 'develop-compatible') {
+            await writeFile(join(cwd, 'sample.txt'), 'legacy-dev\n');
+            await runGit(cwd, ['add', '--', 'sample.txt']);
+            await runGit(cwd, ['commit', '-qm', 'legacy-dev']);
+            receipt.candidateSha = await runGit(cwd, ['rev-parse', 'HEAD']);
+          } else if (key === 'verify-compatible') {
+            legacyVerifyRuns += 1;
+            receipt.verdict = 'needs_rework';
+            receipt.summary = '发现阻塞问题';
+            receipt.reviewOutcome = {
+              schema: 'code-review-v1', baseSha: baseCommit, targetCommitSha: job.candidateSha,
+              readyToMerge: false, p0Findings: [{ file: 'sample.txt', reason: '阻塞' }], p1Findings: [], summary: '阻塞',
+            };
+          }
+          await writeFile(join(cwd, '.aap-stage-receipt.json'), JSON.stringify(receipt));
+          return 'thread-' + randomUUID();
+        },
+      }),
+    });
+    for (let i = 0; i < 10; i += 1) {
+      const claim = await tasks.claim(90_000, 'legacy-worker');
+      if (!claim) break;
+      const output = await legacyCaps.get(claim.capability)!(claim, new AbortController().signal);
+      assert.equal(await tasks.finish(claim, { output }), true);
+    }
+    const legacyDetail = await client.getTask(legacyId);
+    assert.equal(legacyDetail.task.status, 'failed');
+    assert.equal(legacyVerifyRuns, 1, '只读节点缺少上游 reworkTo 时绝不允许原地重跑第二轮');
+    assert.match(legacyDetail.steps.find(s => s.key === 'verify-compatible')?.error ?? '', /禁止原地重复返工/);
+
+    // 场景 3：动态上游返工（review 自主选择回 develop-compatible 或 design）+ 单阶段最多 2 次上限
+    const dynId = randomUUID();
+    await client.createTask({
+      title: '动态返工与单阶段上限测试',
+      workflow: CODE_DELIVERY,
+      goal: { objective: '验证动态返工目标与单阶段2次上限', acceptance: ['动态返工正确生效'] },
+      input: { repository: 'aap', baseCommit, allowedPaths: ['sample.txt'], originalRequest: '验证动态返工' },
+    }, dynId);
+    const dynExecuted: string[] = [];
+    let dynReviewReworks = 0;
+    let dynDevCount = 0;
+    const dynCaps = codeDeliveryCapabilities({
+      tasks, repoRoot: repo, artifactDir, pollMs: 1, waitMs: 5,
+      composedTransport: (): DeliveryTransport => ({
+        profile: 'dyn-fixture',
+        register: async () => 'proj-dyn',
+        find: async () => undefined,
+        poll: async () => 'settled',
+        async start(cwd) {
+          const job = JSON.parse(await readFile(join(cwd, '.aap-stage-input.json'), 'utf8'));
+          const key: string = job.payload.node;
+          dynExecuted.push(key);
+          const receipt: StageReceipt = {
+            ...job.expected, verdict: 'passed', summary: 'ok', evidence: ['check'],
+            ...(job.candidateSha ? { candidateSha: job.candidateSha } : {}),
+          };
+          if (key === 'design') {
+            assert.deepEqual(job.reworkTargets, []);
+            receipt.plan = 'p'; receipt.verification = ['v']; receipt.deliveryPath = 'compatible';
+          } else if (key === 'develop-compatible') {
+            assert.deepEqual(job.reworkTargets, ['design']);
+            dynDevCount += 1;
+            await writeFile(join(cwd, 'sample.txt'), `dyn-${dynDevCount}\n`);
+            await runGit(cwd, ['add', '--', 'sample.txt']);
+            await runGit(cwd, ['commit', '-qm', `dyn-${dynDevCount}`]);
+            receipt.candidateSha = await runGit(cwd, ['rev-parse', 'HEAD']);
+          } else if (key === 'verify-compatible') {
+            assert.deepEqual(job.reworkTargets, ['design', 'develop-compatible']);
+            receipt.reviewOutcome = {
+              schema: 'code-review-v1', baseSha: baseCommit, targetCommitSha: job.candidateSha,
+              readyToMerge: true, p0Findings: [], p1Findings: [], summary: '兼容通过',
+            };
+          } else if (key === 'review') {
+            assert.deepEqual(job.reworkTargets, ['design', 'develop-compatible', 'verify-compatible']);
+            dynReviewReworks += 1;
+            receipt.verdict = 'needs_rework';
+            // 第1次动态回 develop-compatible（不重跑 design），第2次动态回 design，第3次触发单阶段上限（2次）
+            receipt.reworkTarget = dynReviewReworks === 1 ? 'develop-compatible' : 'design';
+            receipt.summary = `review 第 ${dynReviewReworks} 次返工`;
+            receipt.reviewOutcome = {
+              schema: 'code-review-v1', baseSha: baseCommit, targetCommitSha: job.candidateSha,
+              readyToMerge: false, p0Findings: [{ file: 'sample.txt', reason: receipt.summary }], p1Findings: [], summary: receipt.summary,
+            };
+          }
+          await writeFile(join(cwd, '.aap-stage-receipt.json'), JSON.stringify(receipt));
+          return 'thread-' + randomUUID();
+        },
+      }),
+    });
+    for (let i = 0; i < 30; i += 1) {
+      const claim = await tasks.claim(90_000, 'dyn-worker');
+      if (!claim) break;
+      const output = await dynCaps.get(claim.capability)!(claim, new AbortController().signal);
+      assert.equal(await tasks.finish(claim, { output }), true);
+    }
+    const dynDetail = await client.getTask(dynId);
+    assert.equal(dynDetail.task.status, 'failed');
+    assert.deepEqual(dynExecuted, [
+      'design', 'develop-compatible', 'verify-compatible', 'review',
+      'develop-compatible', 'verify-compatible', 'review',
+      'design', 'develop-compatible', 'verify-compatible', 'review',
+    ]);
+    assert.match(dynDetail.steps.find(s => s.key === 'review')?.error ?? '', /阶段 review 自动返工已达上限（2 次）/);
+
+    // 场景 4：全局最多 5 次返工上限（跨阶段累计 5 次后第 6 次终止上升）
+    const globalId = randomUUID();
+    await client.createTask({
+      title: '全局返工上限测试',
+      workflow: CODE_DELIVERY,
+      goal: { objective: '验证全局5次返工上限', acceptance: ['全局上限生效'] },
+      input: { repository: 'aap', baseCommit, allowedPaths: ['sample.txt'], originalRequest: '验证全局返工上限' },
+    }, globalId);
+    let gDevReworks = 0;
+    let gVerifyReworks = 0;
+    let gReviewReworks = 0;
+    let gDevCommits = 0;
+    const globalCaps = codeDeliveryCapabilities({
+      tasks, repoRoot: repo, artifactDir, pollMs: 1, waitMs: 5,
+      composedTransport: (): DeliveryTransport => ({
+        profile: 'global-fixture',
+        register: async () => 'proj-global',
+        find: async () => undefined,
+        poll: async () => 'settled',
+        async start(cwd) {
+          const job = JSON.parse(await readFile(join(cwd, '.aap-stage-input.json'), 'utf8'));
+          const key: string = job.payload.node;
+          const receipt: StageReceipt = {
+            ...job.expected, verdict: 'passed', summary: 'ok', evidence: ['check'],
+            ...(job.candidateSha ? { candidateSha: job.candidateSha } : {}),
+          };
+          if (key === 'design') {
+            receipt.plan = 'p'; receipt.verification = ['v']; receipt.deliveryPath = 'compatible';
+          } else if (key === 'develop-compatible') {
+            if (gDevReworks < 1) {
+              gDevReworks += 1;
+              receipt.verdict = 'needs_rework';
+              receipt.reworkTarget = 'design';
+              receipt.summary = '开发返工设计';
+            } else {
+              gDevCommits += 1;
+              await writeFile(join(cwd, 'sample.txt'), `global-${gDevCommits}\n`);
+              await runGit(cwd, ['add', '--', 'sample.txt']);
+              await runGit(cwd, ['commit', '-qm', `global-${gDevCommits}`]);
+              receipt.candidateSha = await runGit(cwd, ['rev-parse', 'HEAD']);
+            }
+          } else if (key === 'verify-compatible') {
+            const need = gVerifyReworks < 2;
+            if (need) {
+              gVerifyReworks += 1;
+              receipt.verdict = 'needs_rework';
+              receipt.reworkTarget = 'develop-compatible';
+              receipt.summary = `兼容返工 ${gVerifyReworks}`;
+            }
+            receipt.reviewOutcome = {
+              schema: 'code-review-v1', baseSha: baseCommit, targetCommitSha: job.candidateSha,
+              readyToMerge: !need, p0Findings: need ? [{ file: 'sample.txt', reason: receipt.summary }] : [], p1Findings: [], summary: receipt.summary,
+            };
+          } else if (key === 'review') {
+            const need = gReviewReworks < 2;
+            if (need) {
+              gReviewReworks += 1;
+              receipt.verdict = 'needs_rework';
+              receipt.reworkTarget = 'develop-compatible';
+              receipt.summary = `评审返工 ${gReviewReworks}`;
+            }
+            receipt.reviewOutcome = {
+              schema: 'code-review-v1', baseSha: baseCommit, targetCommitSha: job.candidateSha,
+              readyToMerge: !need, p0Findings: need ? [{ file: 'sample.txt', reason: receipt.summary }] : [], p1Findings: [], summary: receipt.summary,
+            };
+          } else if (key === 'accept') {
+            receipt.verdict = 'needs_rework';
+            receipt.reworkTarget = 'develop-compatible';
+            receipt.summary = '第 6 次全局返工应触发熔断';
+          }
+          await writeFile(join(cwd, '.aap-stage-receipt.json'), JSON.stringify(receipt));
+          return 'thread-' + randomUUID();
+        },
+      }),
+    });
+    for (let i = 0; i < 40; i += 1) {
+      const claim = await tasks.claim(90_000, 'global-worker');
+      if (!claim) break;
+      const output = await globalCaps.get(claim.capability)!(claim, new AbortController().signal);
+      assert.equal(await tasks.finish(claim, { output }), true);
+    }
+    const globalDetail = await client.getTask(globalId);
+    assert.equal(globalDetail.task.status, 'failed');
+    assert.equal(globalDetail.events.filter(e => e.kind === 'delivery.rework').length, 5);
+    assert.match(globalDetail.steps.find(s => s.key === 'accept')?.error ?? '', /全局自动返工已达上限（5 次）/);
+  } finally {
+    await app?.close();
+    await pool.end();
+    await admin.query('DROP SCHEMA IF EXISTS "' + schema + '" CASCADE');
+    await admin.end();
     await rm(temp, { recursive: true, force: true });
   }
 });

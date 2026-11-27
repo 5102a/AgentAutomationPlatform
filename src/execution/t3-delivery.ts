@@ -8,7 +8,7 @@ import type { PgTasks } from '../postgres/tasks.ts';
 import { assertCommittedCodeChanges, assertGitRepoRoot, readFrozenReview, runCodeVerificationChecks, runGit, runHiddenCommand, toolingEnvironment, type CodeCheckRunner } from '../orchestration/code-workflow.ts';
 import { deliveryInstructions } from '../delivery/instructions.ts';
 import type { CodeReviewScope } from '../delivery/code-review.ts';
-import { branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, publicWorkflowInput, resolveT3ThreadOptions, type T3Provider } from '../delivery/composition.ts';
+import { ancestors, branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, publicWorkflowInput, resolveT3ThreadOptions, type T3Provider } from '../delivery/composition.ts';
 import {
   CODE_DELIVERY, acceptsDeliveryInput, deliveryStages, receiptContract, receiptError,
   type DeliveryAttempt, type DeliveryRole, type StageReceipt,
@@ -19,7 +19,7 @@ export interface DeliveryTransport {
   register(workspace: string, label: string, signal: AbortSignal): Promise<string>;
   start(workspace: string, project: string, label: string, message: string, signal: AbortSignal): Promise<string>;
   find(workspace: string, project: string, label: string, signal: AbortSignal): Promise<string | undefined>;
-  poll(workspace: string, thread: string, project: string, label: string, signal: AbortSignal): Promise<'running' | 'settled' | 'unknown'>;
+  poll(workspace: string, thread: string, project: string, label: string, signal: AbortSignal): Promise<'running' | 'settled' | 'failed' | 'unknown'>;
   repair?(workspace: string, thread: string, reason: string, signal: AbortSignal): Promise<void>;
 }
 
@@ -84,7 +84,8 @@ export function createT3DeliveryTransport(
       if (thread?.threadId !== threadId || thread.projectId !== project || thread.title !== label
           || thread.providerInstanceId !== provider || thread.model !== model) return 'unknown';
       const status = thread.status?.toLowerCase();
-      if (['idle', 'done', 'completed', 'failed', 'interrupted', 'error', 'ready', 'cancelled', 'canceled'].includes(status ?? '')) return 'settled';
+      if (['idle', 'done', 'completed', 'ready'].includes(status ?? '')) return 'settled';
+      if (['failed', 'interrupted', 'error', 'cancelled', 'canceled'].includes(status ?? '')) return 'failed';
       return ['active', 'running', 'working', 'starting', 'pending', 'queued', 'waiting'].includes(status ?? '') ? 'running' : 'unknown';
     },
   };
@@ -110,7 +111,7 @@ const singleAgentSettings = JSON.stringify({ permissions: { deny: [
 export function codeDeliveryCapabilities(options: {
   tasks: PgTasks; repoRoot: string; artifactDir: string; transport?: DeliveryTransport;
   composedTransport?: (provider: T3Provider, overrideEffort?: string) => DeliveryTransport;
-  pollMs?: number; waitMs?: number;
+  pollMs?: number; waitMs?: number; maxUnknownReconciles?: number;
   checkRunner?: CodeCheckRunner;
 }): Map<string, Capability> {
   const codes: Array<[string, DeliveryRole]> = [
@@ -155,9 +156,17 @@ export function codeDeliveryCapabilities(options: {
       attempt = next;
       return options.tasks.saveDeliveryCheckpoint(claim, { ...prior, deliveryAttempt: next });
     };
-    const reconciling = (reason: string) => ({
-      ...prior, reason, deliveryAttempt: { ...attempt, status: 'reconciling', resumeAt: Date.now() + 10_000 },
+    const maxUnknownReconciles = options.maxUnknownReconciles ?? 5;
+    const reconciling = (reason: string, patch?: Partial<DeliveryAttempt>) => ({
+      ...prior, reason, deliveryAttempt: { ...attempt, ...patch, status: 'reconciling', resumeAt: Date.now() + 10_000 },
     });
+    const escalateOnUnknown = (reason: string) => {
+      const unknownCount = (attempt.unknownCount ?? 0) + 1;
+      if (unknownCount >= maxUnknownReconciles) {
+        throw new Error(`T3 会话连续 ${unknownCount} 次无法确认状态，已终止并上升：${reason}`);
+      }
+      return reconciling(reason, { unknownCount });
+    };
     const repoRoot = await assertGitRepoRoot(options.repoRoot, { signal });
     const worktrees = join(options.artifactDir, '.code-delivery');
     const worktree = join(worktrees, attempt.id);
@@ -194,11 +203,18 @@ export function codeDeliveryCapabilities(options: {
       ? ['otherwise', 'fallback', 'default'].find(value => !node.branches!.some(branch => branch.when === value))
       : undefined;
     const choices = node?.branches?.map(branch => branch.when ?? fallback!);
+    const reworkTargets = snapshot
+      ? snapshot.nodes
+          .filter(candidate => ancestors(snapshot.nodes, claim.key).has(candidate.key) && candidate.key in upstreams)
+          .map(candidate => candidate.key)
+      : stage === 'quick'
+        ? []
+        : deliveryStages.slice(0, Math.max(0, deliveryStages.indexOf(stage)));
     const profile = {
       expected, payload, candidateSha, outputName,
       ...(reviewScope && reviewedRange ? { reviewScope: { ...reviewScope, changedFiles: reviewedRange.changedFiles,
         diffSha256: reviewedRange.diffSha256 } } : {}),
-      ...receiptContract(expected, goal, candidateSha, choices, reviewScope),
+      ...receiptContract(expected, goal, candidateSha, choices, reviewScope, reworkTargets),
       instructions: node?.instructions ?? deliveryInstructions(stage, node),
     };
     if (!attempt.projectId) {
@@ -266,41 +282,63 @@ export function codeDeliveryCapabilities(options: {
     if (!attempt.threadId) {
       const found = await transport.find(worktree, attempt.projectId!, label, signal).catch(() => undefined);
       signal.throwIfAborted();
-      if (!found) return reconciling('未能唯一认回已发起的 T3 线程。');
-      await save({ ...attempt, threadId: found, status: 'running' });
+      if (!found) return escalateOnUnknown('未能唯一认回已发起的 T3 线程。');
+      await save({ ...attempt, threadId: found, status: 'running', unknownCount: 0 });
     }
+    const readAndValidateReceipt = async () => {
+      const info = await lstat(receiptPath).catch(error => {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
+        throw error;
+      });
+      let fileIssue: string | undefined;
+      let parsed: unknown;
+      if (!info?.isFile() || info.size > 128 * 1024) {
+        fileIssue = '请写入常规文件 ' + outputName + '，大小限 128 KiB。';
+      } else {
+        try { parsed = JSON.parse(await readFile(receiptPath, 'utf8')) as unknown; }
+        catch { fileIssue = '请将 ' + outputName + ' 写成合法的 UTF-8 JSON 对象。'; }
+      }
+      return { parsed, error: fileIssue ?? receiptError(parsed, expected, goal, candidateSha, reviewScope, reworkTargets) };
+    };
     const deadline = Date.now() + (options.waitMs ?? 120_000);
     let raw: unknown;
     let problem = '等待 T3 完成并交回回执。';
+    let lastState: 'running' | 'settled' | 'failed' | 'unknown' = 'running';
     do {
-      const state = await transport.poll(worktree, attempt.threadId!, attempt.projectId!, label, signal).catch(() => 'unknown');
+      const state = await transport.poll(worktree, attempt.threadId!, attempt.projectId!, label, signal).catch(() => 'unknown' as const);
       signal.throwIfAborted();
+      lastState = state;
+      if (state === 'failed') {
+        const { parsed, error } = await readAndValidateReceipt();
+        if (!error) {
+          raw = parsed;
+          break;
+        }
+        throw new Error('T3 线程异常终止且未产出有效回执，已终止并上升：' + error);
+      }
       if (state === 'settled') {
-        const info = await lstat(receiptPath).catch(error => {
-          if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null;
-          throw error;
-        });
-        let fileIssue: string | undefined;
-        if (!info?.isFile() || info.size > 128 * 1024) {
-          fileIssue = '请写入常规文件 ' + outputName + '，大小限 128 KiB。';
-        } else {
-          try { raw = JSON.parse(await readFile(receiptPath, 'utf8')) as unknown; }
-          catch { fileIssue = '请将 ' + outputName + ' 写成合法的 UTF-8 JSON 对象。'; }
+        const { parsed, error } = await readAndValidateReceipt();
+        if (!error) {
+          raw = parsed;
+          break;
         }
-        const error = fileIssue ?? receiptError(raw, expected, goal, candidateSha, reviewScope);
-        if (!error) break;
         if (!attempt.repairAsked && transport.repair) {
-          await save({ ...attempt, repairAsked: true });
-          await transport.repair(worktree, attempt.threadId!, error, signal).catch(() => undefined);
+          await save({ ...attempt, repairAsked: true, unknownCount: 0 });
+          await transport.repair(worktree, attempt.threadId!, error, signal);
           signal.throwIfAborted();
+          return reconciling(error, { unknownCount: 0 });
         }
-        return reconciling(error);
+        throw new Error('T3 线程已完成但回执仍无效，已终止并上升：' + error);
       }
       if (state === 'unknown') problem = 'T3 会话状态或关联身份尚未确认。';
+      else problem = '等待 T3 完成并交回回执。';
       await delay(options.pollMs ?? 1500, undefined, { signal });
     } while (Date.now() < deadline);
-    const invalid = receiptError(raw, expected, goal, candidateSha, reviewScope);
-    if (invalid) return reconciling(problem);
+    const invalid = receiptError(raw, expected, goal, candidateSha, reviewScope, reworkTargets);
+    if (invalid) {
+      if (lastState === 'unknown') return escalateOnUnknown(problem);
+      return reconciling(problem, { unknownCount: 0 });
+    }
     let receipt = raw as StageReceipt;
     if (receipt.verdict === 'passed' && node?.branches && !branchTarget(node, receipt.deliveryPath)) {
       receipt = { ...receipt, verdict: 'needs_user_input', items: ['请确认当前任务适用的业务分支。'],

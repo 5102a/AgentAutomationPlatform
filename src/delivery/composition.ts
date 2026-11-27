@@ -220,8 +220,14 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
 
     const bound = [...seen.values()];
     for (const item of bound) {
-      if (item.reworkTo && item.reworkTo !== item.key && !descendants(bound, item.reworkTo).has(item.key)) {
-        throw new Error('返工目标必须是当前节点或其上游。');
+      if (item.reworkTo === item.key) {
+        throw new Error('任何节点都禁止将 reworkTo 指向自身，防止原地自循环。');
+      }
+      if ((item.stage === 'review' || item.stage === 'accept') && !item.reworkTo) {
+        throw new Error('只读评审或验收节点必须指定上游返工目标 reworkTo，禁止原地返工。');
+      }
+      if (item.reworkTo && !descendants(bound, item.reworkTo).has(item.key)) {
+        throw new Error('返工目标必须是当前节点的严格上游。');
       }
       if (item.key !== definition.deliveryStep && !descendants(bound, item.key).has(definition.deliveryStep)) {
         throw new Error('每个 DAG 节点都必须能到达交付节点。');
@@ -230,6 +236,19 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
     const snapshot = { ...definition, nodes: bound.map(node => ({ ...node, instructions: deliveryInstructions(node.stage, node) })) };
     return { ...snapshot, id: deliveryDigest(snapshot) };
   });
+}
+
+export function ancestors(nodes: readonly BoundNode[], key: string) {
+  const byKey = new Map(nodes.map(node => [node.key, node]));
+  const result = new Set<string>();
+  const stack = [...(byKey.get(key)?.needs ?? [])];
+  while (stack.length) {
+    const parent = stack.pop()!;
+    if (parent === key || result.has(parent)) continue;
+    result.add(parent);
+    for (const grand of byKey.get(parent)?.needs ?? []) stack.push(grand);
+  }
+  return result;
 }
 
 export function descendants(nodes: readonly BoundNode[], key: string) {

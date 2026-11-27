@@ -197,7 +197,8 @@
           },
           "needs": [
             "design"
-          ]
+          ],
+          "reworkTo": "design"
         },
         {
           "key": "develop-compatible",
@@ -209,7 +210,8 @@
           },
           "needs": [
             "design"
-          ]
+          ],
+          "reworkTo": "design"
         },
         {
           "key": "verify-compatible",
@@ -221,7 +223,8 @@
           },
           "needs": [
             "develop-compatible"
-          ]
+          ],
+          "reworkTo": "develop-compatible"
         },
         {
           "key": "review",

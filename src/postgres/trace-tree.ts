@@ -399,6 +399,8 @@ function summarizeNodeExecution(rows: readonly EventRow[]): TraceTreeExecutionSu
   // 查询按 seq DESC 返回，这里倒序回放即可按时间正序配对 claimed → completed/failed/deferred。
   const ordered = [...rows].reverse();
   const claimedAt = new Map<string, { ms: number; stepId: string; key: string; attempt: number }>();
+  const latestClaimByKey = new Map<string, string>();
+  const normalReclaimKeys = new Set<string>();
   const finishedKeys = new Set<string>();
   const steps: TraceTreeStepTiming[] = [];
   let retryCount = 0;
@@ -410,6 +412,15 @@ function summarizeNodeExecution(rows: readonly EventRow[]): TraceTreeExecutionSu
 
   for (const row of ordered) {
     if (!isPlain(row.data)) continue;
+    if (row.kind === 'delivery.reconciling' || row.kind === 'delivery.waiting_for_user' || row.kind === 'delivery.rework') {
+      const stage = typeof row.data.stage === 'string' ? row.data.stage : null;
+      if (stage) {
+        if (row.kind !== 'delivery.rework') normalReclaimKeys.add(stage);
+        const prevPair = latestClaimByKey.get(stage);
+        if (prevPair) finishedKeys.add(prevPair);
+      }
+      continue;
+    }
     const stepId = typeof row.data.stepId === 'string' ? row.data.stepId : null;
     const key = typeof row.data.key === 'string' ? row.data.key : null;
     const attempt = nonNegativeInteger(row.data.attempt);
@@ -418,7 +429,8 @@ function summarizeNodeExecution(rows: readonly EventRow[]): TraceTreeExecutionSu
     const pairKey = `${stepId}:${attempt}`;
 
     if (row.kind === 'step.claimed' || row.kind === 'step.reclaimed') {
-      if (row.kind === 'step.reclaimed') retryCount += 1;
+      if (row.kind === 'step.reclaimed' && !normalReclaimKeys.delete(key)) retryCount += 1;
+      latestClaimByKey.set(key, pairKey);
       if (!claimedAt.has(pairKey)) claimedAt.set(pairKey, { ms: ts, stepId, key, attempt });
       continue;
     }

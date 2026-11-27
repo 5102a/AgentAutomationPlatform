@@ -217,3 +217,113 @@ test('四阶段上升、版本变更、返工与 T3 派发对账通过真实 Pos
     await rm(tempRoot, { recursive: true, force: true });
   }
 });
+
+test('T3 线程异常失败、补正后仍无效回执与连续 unknown 均立即终止并上升', async () => {
+  const tempRoot = await realpath(await mkdtemp(join(tmpdir(), 'aap-t3-escalate-')));
+  const repo = join(tempRoot, 'repo');
+  const artifacts = join(tempRoot, 'artifacts');
+  try {
+    await mkdir(repo);
+    await mkdir(artifacts);
+    await runGit(repo, ['init', '-q']);
+    await runGit(repo, ['config', 'user.name', 'AAP Test']);
+    await runGit(repo, ['config', 'user.email', 'aap-test@example.invalid']);
+    await writeFile(join(repo, 'sample.txt'), 'base\n');
+    await runGit(repo, ['add', '--', 'sample.txt']);
+    await runGit(repo, ['commit', '-qm', 'fixture']);
+    const base = await runGit(repo, ['rev-parse', 'HEAD']);
+
+    const makeClaim = (): Claim => ({
+      taskId: randomUUID(),
+      stepId: randomUUID(),
+      key: 'design',
+      capability: `${CODE_DELIVERY}:design`,
+      version: 1,
+      attempt: 1,
+      input: { originalRequest: '测试早停', repository: 'aap', baseCommit: base, allowedPaths: ['sample.txt'] },
+      upstreams: {},
+      goal,
+    });
+
+    // 1) poll 返回 failed 且无回执：严禁调用 repair，立即抛出终止上升
+    let failedRepairCalls = 0;
+    let checkpoint1: JsonObject = {};
+    const fakeTasks1 = {
+      deliveryCheckpoint: async () => checkpoint1,
+      saveDeliveryCheckpoint: async (_c: Claim, next: JsonObject) => { checkpoint1 = next; return true; },
+    } as unknown as PgTasks;
+    const capFailed = codeDeliveryCapabilities({
+      tasks: fakeTasks1, repoRoot: repo, artifactDir: artifacts, pollMs: 1, waitMs: 5,
+      transport: {
+        profile: 'failed-fixture',
+        register: async () => 'proj-f',
+        start: async () => 'thread-f',
+        find: async () => 'thread-f',
+        poll: async () => 'failed',
+        repair: async () => { failedRepairCalls += 1; },
+      },
+    }).get(`${CODE_DELIVERY}:design`)!;
+    await assert.rejects(
+      () => capFailed(makeClaim(), new AbortController().signal),
+      /T3 线程异常终止且未产出有效回执/,
+    );
+    assert.equal(failedRepairCalls, 0);
+
+    // 2) poll 返回 settled 且无回执：最多发 1 次 repair；再次 settled 仍无回执时立即终止上升
+    let settledRepairCalls = 0;
+    let checkpoint2: JsonObject = {};
+    const fakeTasks2 = {
+      deliveryCheckpoint: async () => checkpoint2,
+      saveDeliveryCheckpoint: async (_c: Claim, next: JsonObject) => { checkpoint2 = next; return true; },
+    } as unknown as PgTasks;
+    const capSettled = codeDeliveryCapabilities({
+      tasks: fakeTasks2, repoRoot: repo, artifactDir: artifacts, pollMs: 1, waitMs: 5,
+      transport: {
+        profile: 'settled-fixture',
+        register: async () => 'proj-s',
+        start: async () => 'thread-s',
+        find: async () => 'thread-s',
+        poll: async () => 'settled',
+        repair: async () => { settledRepairCalls += 1; },
+      },
+    }).get(`${CODE_DELIVERY}:design`)!;
+    const claim2 = makeClaim();
+    const firstOut = await capSettled(claim2, new AbortController().signal);
+    assert.equal(settledRepairCalls, 1);
+    assert.equal((firstOut.deliveryAttempt as { status?: string; repairAsked?: boolean })?.status, 'reconciling');
+    assert.equal((firstOut.deliveryAttempt as { repairAsked?: boolean })?.repairAsked, true);
+    checkpoint2 = firstOut;
+    await assert.rejects(
+      () => capSettled(claim2, new AbortController().signal),
+      /T3 线程已完成但回执仍无效/,
+    );
+    assert.equal(settledRepairCalls, 1);
+
+    // 3) 连续 unknown 达到 maxUnknownReconciles（设为 2）立即熔断上升
+    let checkpoint3: JsonObject = {};
+    const fakeTasks3 = {
+      deliveryCheckpoint: async () => checkpoint3,
+      saveDeliveryCheckpoint: async (_c: Claim, next: JsonObject) => { checkpoint3 = next; return true; },
+    } as unknown as PgTasks;
+    const capUnknown = codeDeliveryCapabilities({
+      tasks: fakeTasks3, repoRoot: repo, artifactDir: artifacts, pollMs: 1, waitMs: 5, maxUnknownReconciles: 2,
+      transport: {
+        profile: 'unknown-fixture',
+        register: async () => 'proj-u',
+        start: async () => 'thread-u',
+        find: async () => 'thread-u',
+        poll: async () => 'unknown',
+      },
+    }).get(`${CODE_DELIVERY}:design`)!;
+    const claim3 = makeClaim();
+    const unk1 = await capUnknown(claim3, new AbortController().signal);
+    assert.equal((unk1.deliveryAttempt as { unknownCount?: number })?.unknownCount, 1);
+    checkpoint3 = unk1;
+    await assert.rejects(
+      () => capUnknown(claim3, new AbortController().signal),
+      /连续 2 次无法确认状态/,
+    );
+  } finally {
+    await rm(tempRoot, { recursive: true, force: true });
+  }
+});

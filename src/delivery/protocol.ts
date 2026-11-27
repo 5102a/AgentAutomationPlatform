@@ -99,6 +99,7 @@ export const stageReceiptSchema = Type.Object({
   criteria: Type.Optional(Type.Array(criterion, { minItems: 1, maxItems: 30, description: checks })),
   items: Type.Optional(textList('上升时请秘书或用户逐项回答的问题。')),
   impact: Type.Optional(text('上升时说明缺少答复会挡住哪些后续工作。')),
+  reworkTarget: Type.Optional(text('当 verdict 为 needs_rework 时，可按问题根因动态指定回退的严格上游阶段 key（必须从本轮 reworkTargets 中选择，禁止原地自环）。')),
 }, { additionalProperties: false, description: '本阶段回执文件的内容。写成一个 UTF-8 JSON 对象，直接保存在 outputName。' });
 
 export type StageReceipt = Static<typeof stageReceiptSchema>;
@@ -114,6 +115,7 @@ export type DeliveryAttempt = JsonObject & {
   projectId?: string;
   resumeAt?: number;
   repairAsked?: boolean;
+  unknownCount?: number;
 };
 export type DeliveryProgress = JsonObject & { deliveryAttempt?: DeliveryAttempt };
 
@@ -129,7 +131,7 @@ function requiredReceiptFields(stage: DeliveryRole, verdict: StageReceipt['verdi
 }
 
 export function receiptContract(expected: ReceiptIdentity, goal: GoalSpec, candidateSha?: string,
-  branchChoices?: readonly string[], reviewScope?: CodeReviewScope) {
+  branchChoices?: readonly string[], reviewScope?: CodeReviewScope, reworkTargets?: readonly string[]) {
   const acceptanceCriteria = goal.acceptance.map((requirement, index) => ({ id: 'AC-' + (index + 1), requirement }));
   const ids = acceptanceCriteria.map(item => item.id);
   const identity = Object.fromEntries(Object.entries(expected).map(([key, value]) => [key, Type.Literal(value, {
@@ -150,7 +152,7 @@ export function receiptContract(expected: ReceiptIdentity, goal: GoalSpec, candi
       } } } : {}),
     },
   }));
-  return { acceptanceCriteria, receiptSchema: Type.Unsafe<StageReceipt>({
+  return { acceptanceCriteria, ...(reworkTargets ? { reworkTargets: [...reworkTargets] } : {}), receiptSchema: Type.Unsafe<StageReceipt>({
     ...stageReceiptSchema,
     properties: {
       ...stageReceiptSchema.properties, ...identity,
@@ -161,6 +163,7 @@ export function receiptContract(expected: ReceiptIdentity, goal: GoalSpec, candi
         baseSha: Type.Literal(reviewScope.baseSha), targetCommitSha: Type.Literal(reviewScope.targetCommitSha),
       } } } : {}),
       ...(branchChoices ? { deliveryPath: { ...stageReceiptSchema.properties.deliveryPath, enum: branchChoices } } : {}),
+      ...(reworkTargets?.length ? { reworkTarget: { ...stageReceiptSchema.properties.reworkTarget, enum: [...reworkTargets] } } : {}),
     },
     required: [...stageReceiptSchema.required, ...(bindsCandidate ? ['candidateSha'] : [])],
     allOf: byVerdict,
@@ -173,6 +176,7 @@ export function receiptError(
   goal: GoalSpec,
   candidateSha?: string,
   reviewScope?: CodeReviewScope,
+  reworkTargets?: readonly string[],
 ): string | undefined {
   if (!Check(stageReceiptSchema, raw)) {
     const errors = Errors(stageReceiptSchema, raw);
@@ -187,6 +191,17 @@ export function receiptError(
   if (mismatched.length) return '回执的任务、轮次或输入不匹配。请按 expected 抄写 ' + mismatched.join('、') + '。';
   if ((raw.stage === 'review' || raw.stage === 'accept') && (!candidateSha || raw.candidateSha !== candidateSha)) {
     return '回执 candidateSha 必须抄写本轮输入的候选提交。';
+  }
+  if (raw.reworkTarget !== undefined) {
+    if (raw.verdict !== 'needs_rework') {
+      return '只有在 verdict 为 needs_rework 时才允许填写 reworkTarget。';
+    }
+    if (reworkTargets !== undefined) {
+      if (!reworkTargets.length) return '当前阶段没有可回退的上游阶段，禁止填写 reworkTarget（如需确认请改用 needs_user_input）。';
+      if (!reworkTargets.includes(raw.reworkTarget)) {
+        return '回执 reworkTarget 必须从本轮可选上游阶段中选择：' + reworkTargets.join('、') + '。';
+      }
+    }
   }
   const missing = requiredReceiptFields(raw.stage, raw.verdict, reviewScope).filter(field => raw[field] === undefined);
   if (missing.length) return '回执缺少顶层字段 ' + missing.join('、') + '。按本轮 receiptSchema 填写。';
@@ -226,6 +241,8 @@ export function receiptError(
   return undefined;
 }
 
-export function reworkStage(stage: DeliveryStage): DeliveryStage {
-  return stage === 'design' ? 'design' : 'develop';
+export function reworkStage(stage: DeliveryStage): DeliveryStage | undefined {
+  if (stage === 'design') return undefined;
+  if (stage === 'develop') return 'design';
+  return 'develop';
 }

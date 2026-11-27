@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { branchTarget, COMPOSED_CAPABILITY, descendants, pinnedSnapshot, publicWorkflowInput, skippedNodes, SNAPSHOT_KEY, snapshotWorkflow, type WorkflowSnapshot } from '../delivery/composition.ts';
+import { ancestors, branchTarget, COMPOSED_CAPABILITY, descendants, pinnedSnapshot, publicWorkflowInput, skippedNodes, SNAPSHOT_KEY, snapshotWorkflow, type WorkflowSnapshot } from '../delivery/composition.ts';
 import { CODE_DELIVERY, reworkStage, type DeliveryAttempt, type DeliveryProgress, type DeliveryStage, type StageReceipt } from '../delivery/protocol.ts';
 import type { Pool, PoolClient } from 'pg';
 import type { GoalSpec, TaskDecision, TaskDetail, TaskEvent, TaskStatus, TaskStep, TaskSummary } from '@aap/sdk';
@@ -662,18 +662,55 @@ export class PgTasks implements WorkQueue {
       });
       return true;
     }
-    const alreadyRetried = await db.query(
-      "SELECT 1 FROM task_events WHERE task_id=$1 AND kind='delivery.rework' LIMIT 1", [task.id]);
-    if (receipt?.verdict === 'failed' || alreadyRetried.rowCount) {
-      const error = receipt?.verdict === 'failed' ? receipt.summary : '自动返工额度已用完。';
+    const MAX_STAGE_REWORKS = 2;
+    const MAX_GLOBAL_REWORKS = 5;
+    const currentNode = snapshot?.nodes.find(node => node.key === claim.key);
+    let validTargets: string[];
+    if (snapshot) {
+      const { rows: doneRows } = await db.query<{ key: string }>(
+        "SELECT key FROM steps WHERE task_id=$1 AND version=$2 AND status='done' AND COALESCE(output->>'workflowBranchSkipped','false') <> 'true'",
+        [task.id, claim.version],
+      );
+      const executedKeys = new Set(doneRows.map(row => row.key));
+      const strictAncestors = ancestors(snapshot.nodes, claim.key);
+      validTargets = snapshot.nodes
+        .filter(node => strictAncestors.has(node.key) && executedKeys.has(node.key))
+        .map(node => node.key);
+    } else {
+      const { rows: doneRows } = await db.query<{ key: string }>(
+        "SELECT key FROM steps WHERE task_id=$1 AND version=$2 AND status='done' AND position<(SELECT position FROM steps WHERE id=$3) ORDER BY position ASC",
+        [task.id, claim.version, claim.stepId],
+      );
+      validTargets = doneRows.map(row => row.key);
+    }
+    const requestedTarget = receipt?.reworkTarget;
+    const defaultTarget = snapshot
+      ? currentNode?.reworkTo
+      : reworkStage(claim.key as DeliveryStage);
+    const target = requestedTarget ?? defaultTarget;
+    const invalidTargetReason = !target || target === claim.key
+      ? `阶段 ${claim.key} 未提供有效的上游返工目标，禁止原地重复返工，已终止并上升。`
+      : !validTargets.includes(target)
+        ? `阶段 ${claim.key} 指定的返工目标 ${target} 不在已执行的严格上游阶段内（可选：${validTargets.join('、') || '无'}），已终止并上升。`
+        : undefined;
+    const { rows: reworkRows } = await db.query<{ stage: string | null }>(
+      "SELECT data->>'stage' AS stage FROM task_events WHERE task_id=$1 AND kind='delivery.rework'", [task.id]);
+    const globalReworkCount = reworkRows.length;
+    const stageReworkCount = reworkRows.filter(row => row.stage === claim.key).length;
+    const limitExceededReason = stageReworkCount >= MAX_STAGE_REWORKS
+      ? `阶段 ${claim.key} 自动返工已达上限（${MAX_STAGE_REWORKS} 次），已终止并上升：${receipt?.summary ?? '请人工介入处理。'}`
+      : globalReworkCount >= MAX_GLOBAL_REWORKS
+        ? `全局自动返工已达上限（${MAX_GLOBAL_REWORKS} 次），已终止并上升：${receipt?.summary ?? '请人工介入处理。'}`
+        : undefined;
+    if (receipt?.verdict === 'failed' || !target || invalidTargetReason || limitExceededReason) {
+      const error = receipt?.verdict === 'failed'
+        ? receipt.summary
+        : (invalidTargetReason ?? limitExceededReason)!;
       await db.query("UPDATE steps SET status='failed',output=$2,error=$3,lease_until=NULL WHERE id=$1", [claim.stepId, output, error]);
       await event(db, task.id, claim.version, 'step.failed', { key: claim.key, stepId: claim.stepId, error, receipt: output.receipt! });
       await failTask(db, task, { id: claim.stepId, key: claim.key }, ABORTED_STEP_ERROR);
       return true;
     }
-    const target = snapshot
-      ? snapshot.nodes.find(node => node.key === claim.key)?.reworkTo ?? claim.key
-      : reworkStage(claim.key as DeliveryStage);
     if (snapshot) {
       await db.query(`
         UPDATE steps SET status='queued',output=CASE WHEN key=$3 THEN $4::jsonb ELSE NULL END,error=NULL,lease_until=NULL
@@ -685,7 +722,12 @@ export class PgTasks implements WorkQueue {
       WHERE task_id=$1 AND version=$2 AND position>=(SELECT position FROM steps WHERE task_id=$1 AND version=$2 AND key=$3)
     `, [task.id, claim.version, target, JSON.stringify({ feedback: output.receipt })]);
     await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [task.id]);
-    await event(db, task.id, claim.version, 'delivery.rework', { stage: claim.key, target, receipt: output.receipt! });
+    await event(db, task.id, claim.version, 'delivery.rework', {
+      stage: claim.key, target,
+      stageReworkCount: stageReworkCount + 1,
+      globalReworkCount: globalReworkCount + 1,
+      receipt: output.receipt!,
+    });
     return true;
   }
 
