@@ -38,6 +38,7 @@ export const RUN_INPUT_SCHEMA = {
             items: {
                 oneOf: [
                     actionSchema("click"),
+                    actionSchema("dblclick"),
                     actionSchema("hover"),
                     actionSchema("fill", {
                         value: {
@@ -239,6 +240,10 @@ export function normalizeSnapshotId(id) {
 export const RefActionSchema = z.discriminatedUnion("op", [
     z.strictObject({
         op: z.literal("click"),
+        id: z.string().min(1)
+    }),
+    z.strictObject({
+        op: z.literal("dblclick"),
         id: z.string().min(1)
     }),
     z.strictObject({

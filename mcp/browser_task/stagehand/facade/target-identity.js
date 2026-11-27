@@ -68,7 +68,7 @@ export function browserTargetIdentity({ paths, xpath, expected, op, marker }) {
   const element = find(xpath);
   const valid = () => Boolean(expected && element?.isConnected && find(xpath) === element && describe(element) === expected);
   if (!valid()) return 'stale';
-  if (op === 'click') {
+  if (op === 'click' || op === 'dblclick') {
     if (!(element instanceof HTMLElement) && !(element instanceof SVGElement)) return 'blocked';
     if (element.matches(':disabled') || element.closest('[inert]') || !element.getClientRects().length) return 'blocked';
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
@@ -77,6 +77,18 @@ export function browserTargetIdentity({ paths, xpath, expected, op, marker }) {
     if (!hit || !element.contains(hit) || typeof element.click !== 'function') return 'blocked';
     if (!valid()) return 'stale';
     element.click();
+    if (op === 'dblclick') {
+      element.click();
+      element.dispatchEvent(new MouseEvent('dblclick', {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        view: window,
+        detail: 2,
+        clientX: rect.left + rect.width / 2,
+        clientY: rect.top + rect.height / 2,
+      }));
+    }
     return 'ok';
   }
 
@@ -95,6 +107,9 @@ export function browserTargetIdentity({ paths, xpath, expected, op, marker }) {
   };
   const onInput = event => {
     if (event.type === "focus" && !(event.target instanceof Element)) return;
+    // Once a key press has already been delivered to the verified target, the app may
+    // legitimately commit/unmount the input on keydown before the trailing keyup fires.
+    if (delivered && op === 'press' && (event.type === 'keyup' || event.type === 'keypress')) return;
     if (invalidated || !valid() || !(event.target instanceof Node) || !element.contains(event.target)) {
       blocked = true;
       invalidate();
@@ -125,7 +140,7 @@ export function targetXPath(xpath) {
 
 export async function guardedSnapshotAction(page, identity, target, action, marker, locator) {
   const result = await page.evaluate(identity, { ...target, op: action.op, marker });
-  if (result !== 'ok' || action.op === 'click') return result;
+  if (result !== 'ok' || action.op === 'click' || action.op === 'dblclick') return result;
   let failure;
   try {
     const pinned = locator("xpath=//*[@data-aap-action-target='" + marker + "']");

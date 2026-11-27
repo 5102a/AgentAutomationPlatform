@@ -159,9 +159,9 @@ export function estimateTaskBudget({
   let score = 0;
   const reasons = [];
 
-  const interactiveRe = /\b(click|fill|type|select|submit|login|search|filter|upload|drag|scroll|navigate|open)\b|填写|输入|点击|选择|提交|搜索|筛选|切换|翻页|下拉|上传/gi;
+  const interactiveRe = /\b(click|fill|type|select|submit|login|search|filter|upload|drag|scroll|navigate|open|edit|delete|toggle|create|add|paginate)\b|填写|输入|点击|选择|提交|搜索|筛选|切换|翻页|分页|下拉|上传|进入|新增|添加|勾选|修改|编辑|删除|双击/gi;
   const qaAnnotateRe = /\b(annotate|screenshot|visual|qa|audit|layout|highlight|bug|inspect|compare)\b|标注|截图|验收|对比|巡检|排版|溢出|截断|高亮/gi;
-  const multiStepRe = /\b(then|after|all|every|each|multiple|pages|list|table|batch|step)\b|然后|接着|依次|分别|多个|批量|所有|逐个|每一|多页|\d+\)/gi;
+  const multiStepRe = /\b(then|after|all|every|each|multiple|pages|list|table|batch|step|next page)\b|然后|接着|依次|分别|多个|批量|所有|逐个|每一|多页|下一页|第\s*\d+\s*页|\d+\)/gi;
 
   const interactiveHits = (text.match(interactiveRe) ?? []).length;
   const qaHits = (text.match(qaAnnotateRe) ?? []).length;
@@ -330,11 +330,14 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
     if (normalized.length > 0) findings = normalized;
   }
 
+  const hasEnvelope = 'answer' in data || 'completed' in data || 'blocked' in data || 'sources' in data || 'findings' in data;
+  const normalizedAnswer = hasEnvelope ? (data.answer ?? raw) : data;
+
   return {
-    answer: data.answer ?? raw,
+    answer: normalizedAnswer,
     sources,
     findings,
-    ...(typeof data.completed === 'boolean' && data.answer != null && { completed: data.completed }),
+    ...(typeof data.completed === 'boolean' && normalizedAnswer != null && { completed: data.completed }),
     ...(['login', 'mfa', 'captcha', 'permission'].includes(data.blocked) && { blocked: data.blocked }),
   };
 }

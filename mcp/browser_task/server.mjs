@@ -488,7 +488,7 @@ async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible
     const initialPrompt = preflight
       ? taskInput + `\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT ${preflight.url}]\n${preflight.formattedTree}`
       : taskInput;
-    const maxTurns = budget.complexity === 'simple' ? 6 : budget.complexity === 'standard' ? 10 : 16;
+    const maxTurns = budget.complexity === 'simple' ? 8 : budget.complexity === 'standard' ? 14 : 20;
     stage = 'agent';
     await trace?.record('browser_ready', { url: safeTraceUrl(preflight?.url), profile: existing?.name });
     task = query({
@@ -555,7 +555,13 @@ async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible
       && (!readOnly || browser.visited().has(src)));
     for (const src of parsedOutput.sources) browserSources.add(src);
     blocked = parsedOutput.blocked;
-    if (!readOnly && (blocked || parsedOutput.completed === false || (guard?.dispatched() && parsedOutput.completed !== true))) {
+    const hasNonEmptyAnswer = typeof parsedOutput.answer === 'string'
+      ? parsedOutput.answer.trim().length > 0
+      : parsedOutput.answer != null;
+    const isProtectedWrite = Boolean(operation);
+    const strictIncomplete = parsedOutput.completed === false
+      || (isProtectedWrite && guard?.dispatched() && parsedOutput.completed !== true);
+    if (!readOnly && (blocked || strictIncomplete || !hasNonEmptyAnswer)) {
       throw new Error('The browser agent could not verify the requested outcome.');
     }
     const answer = parsedOutput.answer;
@@ -566,11 +572,13 @@ async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible
     const tCleanup = performance.now();
     const tabCleanup = await browser.finish();
     const tabCleanupMs = Math.round(performance.now() - tCleanup);
+    const readOnlyCompleted = parsedOutput.completed === true
+      || (parsedOutput.completed !== false && !blocked && hasNonEmptyAnswer);
     const output = {
       ...(tabCleanup && { tabCleanup }),
       ...(screenshots.length > 0 && { screenshots }),
       ...(findings && findings.length > 0 && { findings }),
-      ...(readOnly && { completed: parsedOutput.completed === true }),
+      ...(readOnly && { completed: readOnlyCompleted }),
       answer, sources: [...browserSources], model, browserActions: actions,
       ...(trace && { traceId: trace.id }),
       browserSession: existing ? { type: 'existing', provider: existing.name, transport: 'stagehand-native',
@@ -620,7 +628,7 @@ async function runBrowserTask({ goal, startUrl, operation, recoveryHint, visible
           signal.aborted ? abortMessage : 'Browser execution ended before the requested result could be verified.',
           'agent', stage === 'gateway' ? 'Check model gateway availability before retrying.'
             : 'Inspect the trace. Refresh the page evidence or use a different observed route before retrying.');
-    await trace?.record('task_failed', { stage, error: failure.code, tabCleanup: tabCleanup?.status }).catch(() => {});
+    await trace?.record('task_failed', { stage, error: failure.code, detail: message.slice(0, 300), tabCleanup: tabCleanup?.status }).catch(() => {});
     return failedBrowserTask(failure, trace?.id, { tabCleanup, budget });
   } finally {
     signal.removeEventListener('abort', stopTask);

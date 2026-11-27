@@ -5,6 +5,7 @@ const actionSchema = RefActionSchema.array().min(1).max(10);
 const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.test(id) ? id.trim() : undefined;
 
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
+const snapshotChangedError = /^(?:StagehandFacadeInputError:\s*)?SNAPSHOT_CHANGED:/;
 
 export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders) {
   let unresolved = false;
@@ -22,7 +23,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders)
     }
     const actions = parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
     if (actions?.length > 1) {
-      const activations = parsed.data.filter(({ op }) => op === 'click' || op === 'press')
+      const activations = parsed.data.filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'press')
         .map(({ id }) => normalizeSnapshotId(id).split('-').at(-1));
       if (operation || activations.length !== new Set(activations).size) {
         const error = browserFailure('WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'dispatch',
@@ -68,8 +69,10 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders)
       taskSignal.throwIfAborted();
       const response = await handler();
       taskSignal.throwIfAborted();
-      const target = response.isError && targetError.exec(response.content?.[0]?.text ?? '');
-      const rejected = target && Number(target[2]) === 0;
+      const errText = response.content?.[0]?.text ?? '';
+      const target = response.isError && targetError.exec(errText);
+      const snapshotChanged = response.isError && snapshotChangedError.test(errText);
+      const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged);
       if (writes) {
         if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
         else dispatched = true;
@@ -81,12 +84,19 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders)
             ? 'The snapshot reference no longer identifies the same page record.'
             : 'The checked page target cannot be operated in its current state.',
           'agent', 'Read a fresh snapshot, locate the same business record, and reconsider the next action.', rejected && !dispatched ? 'not_dispatched' : 'unknown')
-          : browserFailure('BROWSER_TOOL_FAILED', 'browser', 'The browser tool did not return a successful result.',
-            'agent', 'Inspect the trace and use another observed route if the operation has no unconfirmed effect.')
-        : writes ? undefined : lastError;
+          : snapshotChanged
+            ? browserFailure('TARGET_UNAVAILABLE', 'target', 'The page changed before the action targets could be captured.',
+              'agent', 'Read a fresh snapshot and retry with the updated element IDs.', !dispatched ? 'not_dispatched' : 'unknown')
+            : browserFailure('BROWSER_TOOL_FAILED', 'browser', 'The browser tool did not return a successful result.',
+              'agent', 'Inspect the trace and use another observed route if the operation has no unconfirmed effect.')
+        : (writes || (name === 'run' && lastError?.effect === 'not_dispatched')) ? undefined : lastError;
       await trace.record('tool_result', {
         tool: name, durationMs: Math.round(performance.now() - started), ok: !response.isError,
-        ...(lastError && { error: lastError.code }), ...(target && { actionsDispatched: Number(target[2]) }),
+        ...(response.isError && lastError && { error: lastError.code }),
+        ...(response.isError && typeof response.content?.[0]?.text === 'string' && {
+          detail: response.content[0].text.replace(/\s+/g, ' ').trim().slice(0, 220),
+        }),
+        ...(target && { actionsDispatched: Number(target[2]) }),
       });
       return response;
     } catch (error) {

@@ -1,5 +1,13 @@
 function canonicalAnswer(value) {
-  if (typeof value === 'string') return value.normalize('NFC').replace(/\s+/gu, ' ').trim();
+  if (typeof value === 'string') {
+    const trimmed = value.normalize('NFC').trim();
+    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
+      try {
+        return canonicalAnswer(JSON.parse(trimmed));
+      } catch {}
+    }
+    return trimmed.replace(/\s+/gu, ' ');
+  }
   if (Array.isArray(value)) return value.map(canonicalAnswer);
   if (value && typeof value === 'object') {
     return Object.fromEntries(Object.keys(value).sort().map(key => [key, canonicalAnswer(value[key])]));
