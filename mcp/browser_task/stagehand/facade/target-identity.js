@@ -1,5 +1,5 @@
 // Serialized into the page by both Stagehand runtimes.
-export function browserTargetIdentity({ paths, xpath, expected, op, marker }) {
+export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, deltaX = 0, deltaY = 600 }) {
   const normalize = text => (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
   const find = path => {
     try {
@@ -68,14 +68,49 @@ export function browserTargetIdentity({ paths, xpath, expected, op, marker }) {
   const element = find(xpath);
   const valid = () => Boolean(expected && element?.isConnected && find(xpath) === element && describe(element) === expected);
   if (!valid()) return 'stale';
-  if (op === 'click' || op === 'dblclick') {
+  if (op === 'scroll') {
+    if (element instanceof Element) {
+      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      const scrollable = element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth;
+      if (scrollable) element.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+      else window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+    } else {
+      window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+    }
+    return 'ok';
+  }
+  if (op === 'drag') {
+    const dest = targetXpath ? find(targetXpath) : null;
+    if (!(element instanceof Element) || !(dest instanceof Element)) return 'blocked';
+    element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    dest.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    if (!valid()) return 'stale';
+    const dt = new DataTransfer();
+    const fire = (node, type) => node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    fire(element, 'dragstart');
+    fire(dest, 'dragenter');
+    fire(dest, 'dragover');
+    fire(dest, 'drop');
+    fire(element, 'dragend');
+    return 'ok';
+  }
+  if (op === 'click' || op === 'dblclick' || op === 'right_click') {
     if (!(element instanceof HTMLElement) && !(element instanceof SVGElement)) return 'blocked';
     if (element.matches(':disabled') || element.closest('[inert]') || !element.getClientRects().length) return 'blocked';
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const rect = element.getBoundingClientRect();
-    const hit = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    const cx = rect.left + rect.width / 2;
+    const cy = rect.top + rect.height / 2;
+    const hit = document.elementFromPoint(cx, cy);
     if (!hit || !element.contains(hit) || typeof element.click !== 'function') return 'blocked';
     if (!valid()) return 'stale';
+    if (op === 'right_click') {
+      const opts = { bubbles: true, cancelable: true, composed: true, view: window, button: 2, buttons: 2, clientX: cx, clientY: cy };
+      element.dispatchEvent(new MouseEvent('mousedown', opts));
+      element.dispatchEvent(new MouseEvent('mouseup', opts));
+      element.dispatchEvent(new MouseEvent('contextmenu', opts));
+      return 'ok';
+    }
     element.click();
     if (op === 'dblclick') {
       element.click();
@@ -85,8 +120,8 @@ export function browserTargetIdentity({ paths, xpath, expected, op, marker }) {
         composed: true,
         view: window,
         detail: 2,
-        clientX: rect.left + rect.width / 2,
-        clientY: rect.top + rect.height / 2,
+        clientX: cx,
+        clientY: cy,
       }));
     }
     return 'ok';
@@ -139,8 +174,13 @@ export function targetXPath(xpath) {
 }
 
 export async function guardedSnapshotAction(page, identity, target, action, marker, locator) {
-  const result = await page.evaluate(identity, { ...target, op: action.op, marker });
-  if (result !== 'ok' || action.op === 'click' || action.op === 'dblclick') return result;
+  const result = await page.evaluate(identity, {
+    ...target,
+    op: action.op,
+    marker,
+    ...(action.op === 'scroll' ? { deltaX: action.deltaX ?? 0, deltaY: action.deltaY ?? 600 } : {}),
+  });
+  if (result !== 'ok' || action.op === 'click' || action.op === 'dblclick' || action.op === 'right_click' || action.op === 'scroll' || action.op === 'drag') return result;
   let failure;
   try {
     const pinned = locator("xpath=//*[@data-aap-action-target='" + marker + "']");

@@ -7,7 +7,7 @@ const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.t
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
 const snapshotChangedError = /^(?:StagehandFacadeInputError:\s*)?SNAPSHOT_CHANGED:/;
 
-export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders) {
+export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders, { readOnlyMode = false } = {}) {
   let unresolved = false;
   let pending = false;
   let dispatched = false;
@@ -16,14 +16,19 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders)
   let writeFinished;
   const callTool = async (name, input, handler, taskSignal = signal) => {
     taskSignal.throwIfAborted();
-    const writes = name === 'run' && Object.hasOwn(input, 'actions');
-    const parsed = writes ? actionSchema.safeParse(input.actions) : undefined;
+    const hasActions = name === 'run' && Object.hasOwn(input, 'actions');
+    const parsed = hasActions ? actionSchema.safeParse(input.actions) : undefined;
     if (parsed && !parsed.success) {
       return { isError: true, content: [{ type: 'text', text: 'INVALID_ACTION: Use one to ten supported actions with current snapshot IDs.' }] };
     }
+    const nonMutatingOps = new Set(['scroll', 'hover']);
+    const writes = Boolean(parsed?.success && parsed.data.some(({ op }) => !nonMutatingOps.has(op)));
+    if (readOnlyMode && writes) {
+      return { isError: true, content: [{ type: 'text', text: 'READ_ONLY_MODE: Mutating page actions are blocked in readonly mode. Use snapshot, follow, history, scroll, hover, screenshot, or annotate.' }] };
+    }
     const actions = parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
     if (actions?.length > 1) {
-      const activations = parsed.data.filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'press')
+      const activations = parsed.data.filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'right_click' || op === 'drag' || op === 'press')
         .map(({ id }) => normalizeSnapshotId(id).split('-').at(-1));
       if (operation || activations.length !== new Set(activations).size) {
         const error = browserFailure('WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'dispatch',

@@ -39,7 +39,22 @@ export const RUN_INPUT_SCHEMA = {
                 oneOf: [
                     actionSchema("click"),
                     actionSchema("dblclick"),
+                    actionSchema("right_click"),
                     actionSchema("hover"),
+                    actionSchema("scroll", {
+                        deltaX: {
+                            type: "number"
+                        },
+                        deltaY: {
+                            type: "number"
+                        }
+                    }),
+                    actionSchema("drag", {
+                        targetId: {
+                            type: "string",
+                            description: 'Bracketed snapshot ID of the drop target element.'
+                        }
+                    }),
                     actionSchema("fill", {
                         value: {
                             type: "string"
@@ -247,8 +262,23 @@ export const RefActionSchema = z.discriminatedUnion("op", [
         id: z.string().min(1)
     }),
     z.strictObject({
+        op: z.literal("right_click"),
+        id: z.string().min(1)
+    }),
+    z.strictObject({
         op: z.literal("hover"),
         id: z.string().min(1)
+    }),
+    z.strictObject({
+        op: z.literal("scroll"),
+        id: z.string().min(1),
+        deltaX: z.number().optional(),
+        deltaY: z.number().optional()
+    }),
+    z.strictObject({
+        op: z.literal("drag"),
+        id: z.string().min(1),
+        targetId: z.string().min(1)
     }),
     z.strictObject({
         op: z.literal("fill"),

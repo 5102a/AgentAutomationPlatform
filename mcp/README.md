@@ -20,7 +20,7 @@ aap mcp serve aap_browser_use
 
 ## AAP Browser Use
 
-MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mcp.json)。旧 CLI 名称 `browser_task` 可用作兼容别名。重新安装会迁移 AAP 管理的客户端注册。
+MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mcp.json)，完整能力蓝图与端到端评测库规范见 [Browser Use 能力规格](../docs/browser-use-spec.md)。旧 CLI 名称 `browser_task` 可用作兼容别名。重新安装会迁移 AAP 管理的客户端注册。
 
 支持 Windows、macOS 与 Linux，按不同浏览器使用场景提供五个工具。
 

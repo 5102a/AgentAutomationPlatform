@@ -2,18 +2,33 @@ import { setTimeout } from 'node:timers/promises';
 import { compactSnapshot } from './platform.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 
-export function formatPairedSnapshot(tree, full = false) {
+function enrichSnapshotLinks(tree, links) {
+  if (!links || typeof links !== 'object') return tree;
+  return tree.split(/\r?\n/).map(line => {
+    const match = /^\s*\[(\d+(?:-\d+)*)\]\s+link\b/.exec(line);
+    if (!match) return line;
+    const rawHref = links[match[1]];
+    if (typeof rawHref !== 'string') return line;
+    const href = rawHref.trim();
+    if (!href || href === '#' || /^javascript:/i.test(href) || line.includes(href)) return line;
+    const clipped = href.length > 120 ? href.slice(0, 117) + '...' : href;
+    return `${line} (${clipped})`;
+  }).join('\n');
+}
+
+export function formatPairedSnapshot(tree, full = false, links = undefined) {
+  const enriched = enrichSnapshotLinks(tree, links);
   const mainBudget = 12_000;
-  if (full || tree.length <= mainBudget) return compactSnapshot(tree);
-  const lines = tree.split(/\r?\n/);
+  if (full || enriched.length <= mainBudget) return compactSnapshot(enriched);
+  const lines = enriched.split(/\r?\n/);
   const landmarks = lines.flatMap((line, index) => /^\s*\[[^\]]+\] main(?:$|[:,])/.test(line) ? [index] : []);
-  if (landmarks.length !== 1) return compactSnapshot(tree);
+  if (landmarks.length !== 1) return compactSnapshot(enriched);
 
   const start = landmarks[0];
   const indent = lines[start].length - lines[start].trimStart().length;
   let end = start + 1;
   while (end < lines.length && (!/^\s*\[\d+-\d+\]/.test(lines[end]) || lines[end].length - lines[end].trimStart().length > indent)) end++;
-  if (end === start + 1) return compactSnapshot(tree);
+  if (end === start + 1) return compactSnapshot(enriched);
   const main = lines.slice(start, end).map(line => line.startsWith(' '.repeat(indent)) ? line.slice(indent) : line).join('\n');
   return compactSnapshot(lines[0] + '\n[Main content view. Use snapshot({full:true}) for the rest of the page.]\n' + main, { maxChars: mainBudget });
 }

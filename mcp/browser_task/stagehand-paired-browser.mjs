@@ -218,19 +218,33 @@ export function createStagehandPairedBrowser(config, signal) {
     const identities = await page.evaluate(browserTargetIdentity, { paths, marker });
     if (page.url() !== url) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
     latest = { url, ids: snapshot.xpathMap, links: snapshot.urlMap, identities };
-    return { url, formattedTree: formatPairedSnapshot(snapshot.formattedTree, full), ms: Math.round(performance.now() - t0) };
+    return { url, formattedTree: formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap), ms: Math.round(performance.now() - t0) };
   }
 
   server.registerTool('run', {
-    description: 'Navigate to an authorized URL, open an observed link by ID with follow, or execute 1..10 actions by ID. Every option returns a fresh snapshot.',
+    description: 'Navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag). Every option returns a fresh snapshot.',
     inputSchema: {
       url: z.url({ protocol: /^https?$/ }).optional(),
       follow: z.string().max(60).optional().describe('ID of an observed link to open in this task tab for read-only navigation.'),
+      history: z.enum(['back', 'forward', 'reload']).optional().describe('Navigate browser history: back, forward, or reload.'),
       actions: z.array(RefActionSchema).min(1).max(10).optional(),
     },
-  }, handle(async (page, { url, follow, actions }) => {
+  }, handle(async (page, { url, follow, history, actions }) => {
     const t0 = performance.now();
-    if ([url, follow, actions].filter(value => value !== undefined).length !== 1) throw new Error('Provide exactly one of url, follow or actions.');
+    if ([url, follow, history, actions].filter(value => value !== undefined).length !== 1) {
+      throw new Error('Provide exactly one of url, follow, history or actions.');
+    }
+    if (history !== undefined) {
+      latest = undefined;
+      if (history === 'back') await page.evaluate(() => window.history.back());
+      else if (history === 'forward') await page.evaluate(() => window.history.forward());
+      else await page.evaluate(() => window.location.reload());
+      await new Promise(resolve => setTimeout(resolve, 450));
+      assertAllowedPage(page.url(), config.origins);
+      const snap = await takeSnapshot(page);
+      toolTimings.push({ tool: 'run', mode: `history:${history}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length });
+      return text(`History ${history} -> ${page.url()}\n\n${snap.formattedTree}`);
+    }
     if (follow !== undefined) {
       url = await resolvePairedLink(page, latest, normalizeSnapshotId(follow), config.origins);
       if (!url) throw new Error('That ID is not a current authorized page link. Read the current page or use the appropriate UI action.');
@@ -256,7 +270,14 @@ export function createStagehandPairedBrowser(config, signal) {
       const id = normalizeSnapshotId(action.id);
       const xpath = Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
       if (!xpath) throw new Error(`TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot ID "${action.id}" is missing or stale. Take a new snapshot.`);
-      return { xpath: targetXPath(xpath), link: latest.links?.[id], identity: latest.identities[targetXPath(xpath)] };
+      let targetXpath;
+      if (action.op === 'drag') {
+        const tid = normalizeSnapshotId(action.targetId);
+        const dest = Object.hasOwn(latest.ids, tid) ? latest.ids[tid] : undefined;
+        if (!dest) throw new Error(`TARGET_IDENTITY_CHANGED (0 actions dispatched): Drag target ID "${action.targetId}" is missing or stale. Take a new snapshot.`);
+        targetXpath = targetXPath(dest);
+      }
+      return { xpath: targetXPath(xpath), targetXpath, link: latest.links?.[id], identity: latest.identities[targetXPath(xpath)] };
     });
     latest = undefined;
     let executed = 0;
@@ -264,12 +285,12 @@ export function createStagehandPairedBrowser(config, signal) {
     let navigatedMidBatch = false;
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
-      const { xpath, link, identity } = resolvedXPaths[i];
+      const { xpath, targetXpath, link, identity } = resolvedXPaths[i];
       const target = page.deepLocator('xpath=' + xpath);
       const expectLink = action.op === 'click' && isPageLink(link, startPageUrl, config.origins)
         && Boolean(await readCurrentPageLink(page, xpath).catch(() => null));
       await showBrowserAction(page, target);
-      const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, expected: identity }, action,
+      const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, targetXpath, expected: identity }, action,
         randomUUID(), selector => page.deepLocator(selector));
       if (outcome === 'stale' || outcome === 'partial') {
         const dispatched = executed + Number(outcome === 'partial');

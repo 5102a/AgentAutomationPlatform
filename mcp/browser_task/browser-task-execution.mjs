@@ -112,7 +112,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       unresolvedPrior = false;
     }
     signal.throwIfAborted();
-    guard = guardBrowserTools(trace, ledger, operation, signal, laneHeaders);
+    guard = guardBrowserTools(trace, ledger, operation, signal, laneHeaders, { readOnlyMode: args.mode === 'readonly' });
     const result = await run(trace, guard);
     await guard.settled();
     if (ledger.last()?.state === 'applied' && operation) return reconciled(result.isError ? undefined : result);

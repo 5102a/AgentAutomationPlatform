@@ -1,0 +1,83 @@
+{
+  "version": 1,
+  "description": "AAP Browser Use 多维度、去重、免登录真实端到端评测任务库（覆盖前端走查、用户链路回归、原子交互与并发核验）",
+  "dedupPolicy": {
+    "maxSameModeJaccard": 0.79,
+    "requireUniqueDimensionSet": true
+  },
+  "tasks": [
+    {
+      "id": "B1",
+      "title": "HN 首页 Top 5 结构化只读提取",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["readonly-extract", "structured-json", "link-href-metadata"],
+      "startUrl": "https://news.ycombinator.com/",
+      "goal": "只读提取首页排名前 5 条帖子的标题、链接、得分（points）和评论数，返回 JSON 数组，不要点击进入详情页。"
+    },
+    {
+      "id": "B2",
+      "title": "Books Mystery 分类翻页筛选与排序",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["category-nav", "pagination", "filter-sort", "multi-page-aggregation"],
+      "startUrl": "https://books.toscrape.com/",
+      "goal": "进入 Mystery 分类，查看第 1 页和第 2 页的所有图书，找出评分 >= 4 星且价格最低的 3 本书，返回 JSON（含 title, rating, price, stock）。"
+    },
+    {
+      "id": "B3",
+      "title": "TodoMVC SPA 中文增删改 + 双击编辑 + 悬停删除",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["spa-crud", "cjk-input", "dblclick-inline-edit", "hover-reveal", "filter-tabs"],
+      "startUrl": "https://demo.playwright.dev/todomvc/",
+      "goal": "1) 依次新增 3 条待办：\"测试任务一\"、\"完成架构评审\"、\"清理临时文件\"；2) 勾选完成第 2 条；3) 分别切换到 Active 和 Completed 核对数量；4) 切回 All，双击把第 1 条修改为\"测试任务一（已更新）\"，并删除第 3 条；5) 返回最终剩余待办列表与各视图计数 JSON。"
+    },
+    {
+      "id": "B4",
+      "title": "W3C BAD 页面视觉走查与 3 处编号标注截图",
+      "difficulty": "L4",
+      "mode": "readonly",
+      "dimensions": ["visual-qa", "annotate-png", "high-dpi-overlay"],
+      "startUrl": "https://www.w3.org/WAI/demos/bad/before/home.html",
+      "goal": "检查页面顶部横幅、左侧导航和主内容区，用 annotate 工具对页面上 3 处明显区域或问题打编号标注并输出截图，然后汇报 3 条简短发现。"
+    },
+    {
+      "id": "B5",
+      "title": "Node Releases 三路并发交叉验证",
+      "difficulty": "L5",
+      "mode": "readonly",
+      "dimensions": ["parallel-verify", "json-canonical-vote", "replica-cancel"],
+      "startUrl": "https://nodejs.org/en/about/previous-releases",
+      "goal": "从页面表格中提取当前最新的 Active LTS 主版本号（如 v22）和最新的 Current 主版本号，仅返回 JSON {\"activeLts\": \"...\", \"current\": \"...\"}。",
+      "parallel": { "instances": 3, "strategy": "verify" }
+    },
+    {
+      "id": "B6",
+      "title": "HTML5 拖拽元素交换验证",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["drag-and-drop", "dom-state-verify"],
+      "startUrl": "https://the-internet.herokuapp.com/drag_and_drop",
+      "goal": "先确认初始状态下左右两个方块的标题（A 和 B），使用 drag 原子操作把左侧方块拖到右侧方块上完成交换，验证交换后的左右标题并返回 JSON {\"before\": [...], \"after\": [...]}。"
+    },
+    {
+      "id": "B7",
+      "title": "长页面滚动定位与浏览器前进后退导航",
+      "difficulty": "L3",
+      "mode": "readonly",
+      "dimensions": ["scroll-viewport", "history-back-forward", "footer-evidence"],
+      "startUrl": "https://books.toscrape.com/",
+      "goal": "1) 向下滚动页面确认底部翻页信息；2) 进入 Travel 分类页记录页面标题与图书总数；3) 使用浏览器后退回到首页并验证已回到 All products 首页；4) 返回 JSON {\"travelTitle\": \"...\", \"travelCount\": ..., \"returnedHome\": true}。"
+    },
+    {
+      "id": "B8",
+      "title": "异步动态控件加载、启用输入框与抗 DOM 变更自愈",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["async-dom-mutation", "interference-self-heal", "enable-disable-input"],
+      "startUrl": "https://the-internet.herokuapp.com/dynamic_controls",
+      "goal": "1) 点击 Remove 按钮移除复选框，等待异步加载完成并确认提示文本出现；2) 点击 Enable 按钮启用输入框，等待启用完成后在输入框填入 \"AAP_SELF_HEAL_OK\"；3) 返回 JSON {\"removedMessage\": \"...\", \"inputEnabled\": true, \"inputValue\": \"...\"}。"
+    }
+  ]
+}
