@@ -46,7 +46,7 @@ function call(endpoint: string, method: string, params: object, signal: AbortSig
       if (end < 0) return;
       try {
         const reply: unknown = JSON.parse(frame.slice(0, end));
-        if (!Check(replySchema, reply) || !('result' in reply || reply.error)) {
+        if (!Check(replySchema, reply) || ('result' in reply) === ('error' in reply)) {
           throw new Error('Herdr Core 返回了无效回执。');
         }
         if (reply.error) throw new Error(`Herdr Core 拒绝执行（${reply.error.data?.kind ?? reply.error.code}）。`);
