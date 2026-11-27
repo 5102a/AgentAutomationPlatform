@@ -1,6 +1,6 @@
 {
   "name": "aap_browser_use",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "description": "控制本机 Chrome，查询会话、提取内容、截图标注及执行多步任务",
   "entry": "aap-browser.mjs",
   "platforms": [

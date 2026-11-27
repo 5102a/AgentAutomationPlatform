@@ -40,6 +40,37 @@ export async function readBrowserTrace(root, id) {
   return (await readFile(path.join(root, 'traces', id + '.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
 }
 
+export async function appendBrowserTraceIndex(root, entry) {
+  const directory = path.join(root, 'traces');
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const file = path.join(directory, 'index.jsonl');
+  await append(file, entry);
+}
+
+export async function listBrowserTraces(root, { limit = 30, tool, onlyFailed = false } = {}) {
+  const file = path.join(root, 'traces', 'index.jsonl');
+  let raw;
+  try {
+    raw = await readFile(file, 'utf8');
+  } catch (error) {
+    if (error?.code === 'ENOENT') return [];
+    throw error;
+  }
+  const rows = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      const item = JSON.parse(trimmed);
+      if (tool && item.tool !== tool) continue;
+      if (onlyFailed && item.ok !== false) continue;
+      rows.push(item);
+    } catch {}
+  }
+  const capped = Math.max(1, Math.min(200, Number(limit) || 30));
+  return rows.slice(-capped).reverse();
+}
+
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
 async function lastOperationEntry(file) {

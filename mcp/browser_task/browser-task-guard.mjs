@@ -54,7 +54,21 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
     }
     const started = performance.now();
     try {
-      await trace.record('tool_started', { tool: name, actions, url: safeTraceUrl(input.url), follow: traceRef(input.follow) });
+      const subAction = name === 'run'
+        ? {
+            ...(input.history ? { history: input.history } : {}),
+            ...(input.tab?.action ? { tabAction: input.tab.action } : {}),
+            ...(input.dialog?.action ? { dialogAction: input.dialog.action } : {}),
+            ...(input.wait ? { waitKinds: Object.keys(input.wait).filter(k => k !== 'timeoutMs') } : {}),
+          }
+        : name === 'devtools' && input.action
+          ? { devtoolsAction: input.action, ...(input.scope ? { scope: input.scope } : {}) }
+          : name === 'recording' && input.action
+            ? { recordingAction: input.action }
+            : name === 'screenshot'
+              ? { ...(input.fullPage ? { fullPage: true } : {}), ...(input.clipSelector || input.clip ? { clipped: true } : {}), ...(input.save ? { save: true } : {}) }
+              : {};
+      await trace.record('tool_started', { tool: name, actions, url: safeTraceUrl(input.url), follow: traceRef(input.follow), ...subAction });
       if (writes && dispatched && operation?.statusUrl) {
         const status = await readOperationStatus(operation, taskSignal, laneHeaders);
         await trace.record('reconciliation_between_actions', status);

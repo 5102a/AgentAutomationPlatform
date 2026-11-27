@@ -1,7 +1,7 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { browserTaskSystemPrompt } from './browser-task-prompt.mjs';
 import { runReadReplicas } from './browser-task-parallel.mjs';
-import { browserFailure, createBrowserTrace, readBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
+import { appendBrowserTraceIndex, browserFailure, createBrowserTrace, listBrowserTraces, readBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import { failedBrowserTask, runBrowserTaskWithinDeadline } from './browser-task-execution.mjs';
 import {
   buildBaseEnv,
@@ -58,7 +58,7 @@ const tools = ['snapshot', 'query', 'diagnostics', 'devtools', 'recording', 'run
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const serverName = new URL(import.meta.url).searchParams.get('names') === 'canonical' ? 'aap_browser_use' : 'browser_task';
 const server = new McpServer({
-  name: serverName, version: '1.3.0',
+  name: serverName, version: '1.3.1',
   ...(serverName === 'aap_browser_use' && { title: 'AAP Browser Use' }),
 });
 const transport = new StdioServerTransport();
@@ -318,10 +318,34 @@ server.registerTool('browser_task', {
   },
 }, runBrowserTaskRequest);
 
+function summarizeDiagnosticsCounts(diag) {
+  if (!diag) return undefined;
+  const counts = {};
+  for (const key of ['consoleErrors', 'pageErrors', 'failedRequests', 'dialogs', 'downloads', 'capturedRequests', 'webSocketFrames']) {
+    if (Array.isArray(diag[key]) && diag[key].length > 0) counts[key] = diag[key].length;
+  }
+  return Object.keys(counts).length > 0 ? counts : undefined;
+}
+
 server.registerTool('browser_trace', {
-  description: 'Read the local redacted browser trajectory using the traceId returned by browser_task.',
-  inputSchema: { traceId: z.string().uuid() },
-}, async ({ traceId }) => {
+  description: 'Read a local redacted browser trajectory by traceId, or omit traceId to list recent indexed traces across browser_task / browser_extract / browser_inspect for diagnostics and optimization.',
+  inputSchema: {
+    traceId: z.string().uuid().optional().describe('Specific trace ID to inspect step-by-step events. Omit to list recent traces from index.jsonl.'),
+    limit: z.number().int().min(1).max(200).optional().describe('When listing recent traces, maximum items to return (default 30).'),
+    tool: z.enum(['browser_task', 'browser_extract', 'browser_inspect']).optional().describe('Optional tool filter when listing recent traces.'),
+    onlyFailed: z.boolean().optional().describe('When listing recent traces, return only failed executions.'),
+  },
+}, async ({ traceId, limit, tool, onlyFailed }) => {
+  if (!traceId) {
+    try {
+      const traces = await listBrowserTraces(recoveryRoot, { limit, tool, onlyFailed });
+      const structuredContent = { count: traces.length, indexPath: path.join(recoveryRoot, 'traces', 'index.jsonl'), traces };
+      return { structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] };
+    } catch {
+      return failedBrowserTask(browserFailure('TRACE_UNAVAILABLE', 'journal', 'The browser trace index could not be read.',
+        'agent', 'Verify the local MCP installation and trace directory permissions.'));
+    }
+  }
   try {
     const events = await readBrowserTrace(recoveryRoot, traceId);
     const structuredContent = { traceId, totalEvents: events.length, events: events.slice(-100) };
@@ -699,7 +723,30 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recove
         if (bytes) content.push({ type: 'image', mimeType: 'image/png', data: bytes.toString('base64') });
       }
     }
-    await trace?.record('task_completed', { browserActions: actions, tabCleanup: tabCleanup?.status });
+    const diagnosticsCounts = summarizeDiagnosticsCounts(diagnostics);
+    await trace?.record('task_completed', {
+      browserActions: actions,
+      elapsedMs: output.elapsedMs,
+      modelRequests: output.modelRequests,
+      usage: result.usage,
+      timings: output.timings,
+      ...(diagnosticsCounts && { diagnosticsCounts }),
+      ...(recording && { recording: { format: recording.format, frames: recording.frames, durationMs: recording.durationMs, speed: recording.speed } }),
+      tabCleanup: tabCleanup?.status,
+    });
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        tool: 'browser_task',
+        ok: true,
+        elapsedMs: output.elapsedMs,
+        provider: existing?.name ?? 'isolated',
+        url: safeTraceUrl(preflight?.url ?? startUrl),
+        modelRequests: output.modelRequests,
+        browserActions: actions,
+        ...(diagnosticsCounts && { diagnosticsCounts }),
+      }).catch(() => {});
+    }
     return { content, structuredContent: output };
   } catch (error) {
     const abortMessage = idleController.signal.aborted
@@ -727,7 +774,21 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recove
           signal.aborted ? abortMessage : 'Browser execution ended before the requested result could be verified.',
           'agent', stage === 'gateway' ? 'Check model gateway availability before retrying.'
             : 'Inspect the trace. Refresh the page evidence or use a different observed route before retrying.');
-    await trace?.record('task_failed', { stage, error: failure.code, detail: message.slice(0, 300), tabCleanup: tabCleanup?.status }).catch(() => {});
+    const failedElapsedMs = Math.round(performance.now() - started);
+    await trace?.record('task_failed', { stage, error: failure.code, detail: message.slice(0, 300), elapsedMs: failedElapsedMs, browserActions: actions, tabCleanup: tabCleanup?.status }).catch(() => {});
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        tool: 'browser_task',
+        ok: false,
+        elapsedMs: failedElapsedMs,
+        provider: selected?.name ?? 'isolated',
+        url: safeTraceUrl(startUrl),
+        browserActions: actions,
+        errorCode: failure.code,
+        stage,
+      }).catch(() => {});
+    }
     return failedBrowserTask(failure, trace?.id, { tabCleanup, budget });
   } finally {
     signal.removeEventListener('abort', stopTask);
@@ -814,14 +875,27 @@ server.registerTool('browser_extract', {
 }, async ({ startUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy }, extra) => {
   const started = performance.now();
   const signal = AbortSignal.any([extra.signal, tasks.signal, AbortSignal.timeout(25_000)]);
+  const trace = await createBrowserTrace(recoveryRoot).catch(() => null);
   let session;
+  let selectedProviderName;
   try {
+    await trace?.record('task_started', {
+      tool: 'browser_extract',
+      url: safeTraceUrl(startUrl),
+      selectorCount: selectors.length,
+      includeSnapshot,
+      hasLaneHeaders: Boolean(lanePreset || laneHeaders),
+      hasMockRoutes: Boolean(mockRoutes?.length),
+      ...(viewport && { viewport }),
+      ...(colorScheme && { colorScheme }),
+    });
     const lane = resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders });
     const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
     const selected = selectSession(startUrl, 'existing', provider || lane.provider, config.browserProviders ?? []);
     if (!selected || selected.transport !== 'stagehand-native') {
       throw new Error('browser_extract requires a paired stagehand-native Chrome profile.');
     }
+    selectedProviderName = selected.name;
     const tConn = performance.now();
     session = await connectStagehandNative({
       name: selected.name,
@@ -879,22 +953,67 @@ server.registerTool('browser_extract', {
     const tabCleanupMs = Math.round(performance.now() - tFinish);
     session = null;
 
+    const elapsedMs = Math.round(performance.now() - started);
+    const timings = { nativeConnectMs, gotoMs, extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs };
+    const diagnosticsCounts = summarizeDiagnosticsCounts(diagnostics);
+    await trace?.record('task_completed', {
+      tool: 'browser_extract',
+      provider: selected.name,
+      url: safeTraceUrl(extracted.url),
+      elapsedMs,
+      timings,
+      totalTextChars: extracted.totalTextChars,
+      ...(diagnosticsCounts && { diagnosticsCounts }),
+      tabCleanup: tabCleanup?.status,
+    }).catch(() => {});
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        tool: 'browser_extract',
+        ok: true,
+        elapsedMs,
+        provider: selected.name,
+        url: safeTraceUrl(extracted.url),
+        ...(diagnosticsCounts && { diagnosticsCounts }),
+      }).catch(() => {});
+    }
     const output = {
+      ...(trace && { traceId: trace.id }),
       provider: selected.name,
       ...extracted,
       ...(snapshot !== undefined && { snapshot }),
       ...(diagnostics && { diagnostics }),
       tabCleanup,
-      elapsedMs: Math.round(performance.now() - started),
-      timings: { nativeConnectMs, gotoMs, extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs },
+      elapsedMs,
+      timings,
     };
     return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
   } catch (error) {
     const tabCleanup = session ? await session.finish(false) : undefined;
+    const elapsedMs = Math.round(performance.now() - started);
+    const detail = String(error.message || error);
+    await trace?.record('task_failed', {
+      tool: 'browser_extract',
+      provider: selectedProviderName,
+      elapsedMs,
+      detail: detail.slice(0, 300),
+      tabCleanup: tabCleanup?.status,
+    }).catch(() => {});
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        tool: 'browser_extract',
+        ok: false,
+        elapsedMs,
+        provider: selectedProviderName,
+        url: safeTraceUrl(startUrl),
+        errorCode: 'BROWSER_EXTRACT_FAILED',
+      }).catch(() => {});
+    }
     return {
       isError: true,
-      content: [{ type: 'text', text: String(error.message || error) }],
-      ...(tabCleanup && { structuredContent: { tabCleanup } }),
+      content: [{ type: 'text', text: detail }],
+      structuredContent: { ...(trace && { traceId: trace.id }), ...(tabCleanup && { tabCleanup }) },
     };
   }
 });
@@ -947,14 +1066,29 @@ server.registerTool('browser_inspect', {
 }, extra) => {
   const started = performance.now();
   const signal = AbortSignal.any([extra.signal, tasks.signal, AbortSignal.timeout(30_000)]);
+  const trace = await createBrowserTrace(recoveryRoot).catch(() => null);
   let session;
+  let selectedProviderName;
   try {
+    await trace?.record('task_started', {
+      tool: 'browser_inspect',
+      url: safeTraceUrl(startUrl),
+      annotationCount: annotations.length,
+      captureScreenshot,
+      fullPage,
+      clipped: Boolean(clipSelector || clip),
+      hasLaneHeaders: Boolean(lanePreset || laneHeaders),
+      hasMockRoutes: Boolean(mockRoutes?.length),
+      ...(viewport && { viewport }),
+      ...(colorScheme && { colorScheme }),
+    });
     const lane = resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders });
     const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
     const selected = selectSession(startUrl, 'existing', provider || lane.provider, config.browserProviders ?? []);
     if (!selected || selected.transport !== 'stagehand-native') {
       throw new Error('browser_inspect requires a paired stagehand-native Chrome profile.');
     }
+    selectedProviderName = selected.name;
     const resolvedScreenshotDir = screenshotDir?.trim()
       ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
       : path.join(path.dirname(configFile), 'screenshots');
@@ -1058,7 +1192,44 @@ server.registerTool('browser_inspect', {
     const tabCleanupMs = Math.round(performance.now() - tFinish);
     session = null;
 
+    const elapsedMs = Math.round(performance.now() - started);
+    const timings = {
+      nativeConnectMs,
+      gotoMs,
+      snapshotMs,
+      overlayMs,
+      captureMs,
+      writeMs,
+      cleanupMs,
+      tabCleanupMs,
+    };
+    const diagnosticsCounts = summarizeDiagnosticsCounts(diagnostics);
+    await trace?.record('task_completed', {
+      tool: 'browser_inspect',
+      provider: selected.name,
+      url: safeTraceUrl(finalUrl),
+      elapsedMs,
+      timings,
+      annotationsPlaced: placed.length,
+      screenshotBytes: pngBytes?.length ?? 0,
+      ...(diagnosticsCounts && { diagnosticsCounts }),
+      tabCleanup: tabCleanup?.status,
+    }).catch(() => {});
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        tool: 'browser_inspect',
+        ok: true,
+        elapsedMs,
+        provider: selected.name,
+        url: safeTraceUrl(finalUrl),
+        annotationsPlaced: placed.length,
+        ...(diagnosticsCounts && { diagnosticsCounts }),
+      }).catch(() => {});
+    }
+
     const output = {
+      ...(trace && { traceId: trace.id }),
       url: finalUrl,
       provider: selected.name,
       tabCleanup,
@@ -1068,22 +1239,14 @@ server.registerTool('browser_inspect', {
           bytes: pngBytes.length,
           ...(fullPage ? { fullPage: true } : {}),
           ...(clipSelector ? { clipSelector } : {}),
+          ...(clip ? { clip } : {}),
           annotations: placed,
         },
       }),
       ...(diagnostics && { diagnostics }),
       snapshot: compactSnapshot(snap.formattedTree),
-      elapsedMs: Math.round(performance.now() - started),
-      timings: {
-        nativeConnectMs,
-        gotoMs,
-        snapshotMs,
-        overlayMs,
-        captureMs,
-        writeMs,
-        cleanupMs,
-        tabCleanupMs,
-      },
+      elapsedMs,
+      timings,
     };
     const content = [{ type: 'text', text: JSON.stringify(output) }];
     if (returnImages && pngBytes) {
@@ -1092,10 +1255,30 @@ server.registerTool('browser_inspect', {
     return { content, structuredContent: output };
   } catch (error) {
     const tabCleanup = session ? await session.finish(false) : undefined;
+    const elapsedMs = Math.round(performance.now() - started);
+    const detail = String(error.message || error);
+    await trace?.record('task_failed', {
+      tool: 'browser_inspect',
+      provider: selectedProviderName,
+      elapsedMs,
+      detail: detail.slice(0, 300),
+      tabCleanup: tabCleanup?.status,
+    }).catch(() => {});
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        tool: 'browser_inspect',
+        ok: false,
+        elapsedMs,
+        provider: selectedProviderName,
+        url: safeTraceUrl(startUrl),
+        errorCode: 'BROWSER_INSPECT_FAILED',
+      }).catch(() => {});
+    }
     return {
       isError: true,
-      content: [{ type: 'text', text: String(error.message || error) }],
-      ...(tabCleanup && { structuredContent: { tabCleanup } }),
+      content: [{ type: 'text', text: detail }],
+      structuredContent: { ...(trace && { traceId: trace.id }), ...(tabCleanup && { tabCleanup }) },
     };
   }
 });

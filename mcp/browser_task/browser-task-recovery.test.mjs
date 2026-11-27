@@ -271,3 +271,20 @@ test('readonly mode without declared operation runs concurrently without OPERATI
   assert.equal(r2.isError, undefined);
   assert.equal(started.length, 2);
 });
+
+test('appendBrowserTraceIndex and listBrowserTraces support unified trace indexing and filtering', async () => {
+  const { appendBrowserTraceIndex, listBrowserTraces } = await import('./browser-task-recovery.mjs');
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-trace-index-'));
+  await appendBrowserTraceIndex(root, { traceId: 't-1', tool: 'browser_extract', ok: true, elapsedMs: 210 });
+  await appendBrowserTraceIndex(root, { traceId: 't-2', tool: 'browser_inspect', ok: false, elapsedMs: 420, errorCode: 'BROWSER_INSPECT_FAILED' });
+  await appendBrowserTraceIndex(root, { traceId: 't-3', tool: 'browser_task', ok: true, elapsedMs: 8500, modelRequests: 3 });
+
+  const all = await listBrowserTraces(root, { limit: 10 });
+  assert.deepEqual(all.map(x => x.traceId), ['t-3', 't-2', 't-1']);
+
+  const failedOnly = await listBrowserTraces(root, { onlyFailed: true });
+  assert.deepEqual(failedOnly.map(x => x.traceId), ['t-2']);
+
+  const extractOnly = await listBrowserTraces(root, { tool: 'browser_extract' });
+  assert.deepEqual(extractOnly.map(x => x.traceId), ['t-1']);
+});
