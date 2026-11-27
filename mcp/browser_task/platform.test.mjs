@@ -63,7 +63,7 @@ test('resolveSubprocessCommand runs directly on darwin/linux and wraps with pyth
   );
 });
 
-test('resolveDefaultChrome and resolveDefaultClaude detect macOS and Linux paths', () => {
+test('resolveDefaultChrome and resolveDefaultClaude detect macOS, Linux, and Windows paths', () => {
   assert.equal(
     resolveDefaultChrome('darwin', p => p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -73,8 +73,24 @@ test('resolveDefaultChrome and resolveDefaultClaude detect macOS and Linux paths
     '/usr/bin/google-chrome-stable',
   );
   assert.equal(
+    resolveDefaultChrome(
+      'win32',
+      p => p === 'C:\\Users\\dev\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe',
+      { LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local' },
+    ),
+    'C:\\Users\\dev\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe',
+  );
+  assert.equal(
+    resolveDefaultChrome('win32', p => p === 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', {}),
+    'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+  );
+  assert.equal(
     resolveDefaultClaude({ PATH: '/usr/bin' }, 'darwin', p => p === '/Users/dev/.local/bin/claude', '/Users/dev'),
     '/Users/dev/.local/bin/claude',
+  );
+  assert.equal(
+    resolveDefaultClaude({ Path: 'C:\\Windows\\System32' }, 'win32', p => p === 'C:\\Users\\dev\\.local\\bin\\claude.exe', 'C:\\Users\\dev'),
+    'C:\\Users\\dev\\.local\\bin\\claude.exe',
   );
 });
 

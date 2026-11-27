@@ -59,7 +59,12 @@ export function resolveSubprocessCommand(
 /**
  * 探测各平台默认 Chrome / Chromium 可执行文件路径。
  */
-export function resolveDefaultChrome(platform = process.platform, exists = existsSync) {
+export function resolveDefaultChrome(
+  platform = process.platform,
+  exists = existsSync,
+  env = process.env,
+) {
+  const localAppData = env.LOCALAPPDATA?.trim();
   const candidates = platform === 'darwin'
     ? [
         '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -78,6 +83,9 @@ export function resolveDefaultChrome(platform = process.platform, exists = exist
       : [
           'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
           'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          ...(localAppData ? [path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
+          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
+          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
         ];
   return candidates.find(candidate => exists(candidate)) ?? null;
 }
@@ -95,7 +103,7 @@ export function resolveDefaultClaude(
   const pathApi = platform === 'win32' ? path.win32 : path.posix;
   const names = platform === 'win32' ? ['claude.exe'] : ['claude'];
   const dirs = [
-    ...(platform === 'win32' ? [] : [pathApi.join(home, '.local', 'bin')]),
+    pathApi.join(home, '.local', 'bin'),
     ...(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean),
   ];
   for (const dir of dirs) {
