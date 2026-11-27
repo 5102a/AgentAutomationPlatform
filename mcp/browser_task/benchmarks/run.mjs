@@ -7,8 +7,8 @@
  *   node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --concurrency 6 --check-baseline --update-baseline
  *   node mcp/browser_task/benchmarks/run.mjs --ids F06 --attempts 1 --min-passes 1
  */
-import { readFile, rm, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
@@ -184,35 +184,106 @@ function withAttemptTag(urlStr, attemptIndex, addTag) {
   }
 }
 
-async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex) {
+async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex, uploadSamples) {
   const t0 = Date.now();
   const baseStartUrl = fixtureServer
     ? task.startUrl.replaceAll('{{FIXTURE_ORIGIN}}', fixtureServer.origin)
     : task.startUrl;
-  const startUrl = withAttemptTag(baseStartUrl, attemptIndex, task.mode !== 'readonly');
+  const startUrl = withAttemptTag(baseStartUrl, attemptIndex, task.mode !== 'readonly' && !task.tool);
+  const goalText = typeof task.goal === 'string' && uploadSamples
+    ? task.goal
+      .replaceAll('{{UPLOAD_SAMPLE_FILE}}', uploadSamples.txt || '')
+      .replaceAll('{{UPLOAD_SAMPLE_JSON}}', uploadSamples.json || '')
+    : task.goal;
+  const toolName = task.tool || 'browser_task';
   const useIsolated = Boolean(task.parallel) || opts.session === 'isolated';
-  const args = {
-    session: useIsolated ? 'isolated' : 'existing',
-    ...(!useIsolated ? { visible: true } : {}),
-    startUrl,
-    goal: task.goal,
-    timeoutMs: Math.min(opts.timeoutMs, 150_000),
-    ...(task.mode === 'readonly' && !task.parallel ? { mode: 'readonly' } : {}),
-    ...(task.parallel ? { parallel: task.parallel } : {}),
-    ...(task.laneHeaders ? { laneHeaders: task.laneHeaders } : {}),
-    ...(task.mockRoutes ? { mockRoutes: task.mockRoutes } : {}),
-  };
+  const args = toolName === 'browser_task'
+    ? {
+        session: useIsolated ? 'isolated' : 'existing',
+        ...(!useIsolated ? { visible: true } : {}),
+        startUrl,
+        goal: goalText,
+        timeoutMs: Math.min(opts.timeoutMs, 150_000),
+        ...(task.mode === 'readonly' && !task.parallel ? { mode: 'readonly' } : {}),
+        ...(task.parallel ? { parallel: task.parallel } : {}),
+        ...(task.laneHeaders ? { laneHeaders: task.laneHeaders } : {}),
+        ...(task.mockRoutes ? { mockRoutes: task.mockRoutes } : {}),
+        ...(task.viewport ? { viewport: task.viewport } : {}),
+        ...(task.colorScheme ? { colorScheme: task.colorScheme } : {}),
+        ...(task.foreground ? { foreground: true } : {}),
+        ...(task.dialogPolicy ? { dialogPolicy: task.dialogPolicy } : {}),
+        ...(task.recordVideo ? { recordVideo: task.recordVideo } : {}),
+      }
+    : {
+        startUrl,
+        ...(task.selectors ? { selectors: task.selectors } : {}),
+        ...(task.laneHeaders ? { laneHeaders: task.laneHeaders } : {}),
+        ...(task.mockRoutes ? { mockRoutes: task.mockRoutes } : {}),
+        ...(task.viewport ? { viewport: task.viewport } : {}),
+        ...(task.colorScheme ? { colorScheme: task.colorScheme } : {}),
+        ...(task.foreground ? { foreground: true } : {}),
+        ...(task.dialogPolicy ? { dialogPolicy: task.dialogPolicy } : {}),
+        ...(task.fullPage ? { fullPage: true } : {}),
+        ...(task.clipSelector ? { clipSelector: task.clipSelector } : {}),
+        ...(task.captureScreenshot !== undefined ? { captureScreenshot: task.captureScreenshot } : {}),
+      };
   try {
     let res;
     for (let retry = 0; retry < 4; retry++) {
-      res = await client.callTool({ name: 'browser_task', arguments: args }, undefined, { timeout: opts.timeoutMs });
+      res = await client.callTool({ name: toolName, arguments: args }, undefined, { timeout: opts.timeoutMs });
       const errMsg = res.isError ? JSON.stringify(res.structuredContent ?? res.content ?? '') : '';
       if (!res.isError || !errMsg.includes('Too many browser tasks')) break;
       await new Promise(r => setTimeout(r, 1500 + retry * 1000));
     }
     const sc = res.structuredContent ?? {};
     const elapsedMs = Date.now() - t0;
-    const ok = !res.isError;
+    let ok = !res.isError;
+    let assertError = null;
+    if (task.expect?.errorCode) {
+      const actualCode = sc.error?.code;
+      const actualMode = sc.error?.recovery?.mode;
+      ok = Boolean(res.isError && actualCode === task.expect.errorCode
+        && (!task.expect.recoveryMode || actualMode === task.expect.recoveryMode));
+      if (!ok) {
+        assertError = `Expected error ${task.expect.errorCode} (mode=${task.expect.recoveryMode || '*'}), got isError=${res.isError} code=${actualCode} mode=${actualMode}`;
+      }
+    } else if (ok && task.expect) {
+      const targetBlob = toolName === 'browser_task'
+        ? JSON.stringify(sc.answer ?? '')
+        : JSON.stringify(sc);
+      if (Array.isArray(task.expect.contains)) {
+        for (const needle of task.expect.contains) {
+          if (!targetBlob.includes(needle)) {
+            ok = false;
+            assertError = `Expected output to contain "${needle}"`;
+            break;
+          }
+        }
+      }
+      if (ok && Array.isArray(task.expect.diagnosticsKeys)) {
+        for (const key of task.expect.diagnosticsKeys) {
+          if (!Array.isArray(sc.diagnostics?.[key]) || sc.diagnostics[key].length === 0) {
+            ok = false;
+            assertError = `Expected diagnostics.${key} to be non-empty`;
+            break;
+          }
+        }
+      }
+      if (ok && task.expect.requireScreenshot) {
+        const hasShot = Boolean(sc.screenshot?.bytes > 0) || (Array.isArray(sc.screenshots) && sc.screenshots.length > 0);
+        if (!hasShot) {
+          ok = false;
+          assertError = 'Expected at least one captured PNG screenshot';
+        }
+      }
+      if (ok && task.expect.requireRecording) {
+        const rec = sc.recording;
+        if (!rec || !rec.path || !(rec.bytes > 1000) || !(rec.frames >= 2)) {
+          ok = false;
+          assertError = `Expected valid recorded video (bytes>1000, frames>=2), got ${JSON.stringify(rec)}`;
+        }
+      }
+    }
     const eff = evaluateEfficiency({ ok, elapsedMs }, baselineEntry, efficiencyPolicy);
     return {
       attempt: attemptIndex + 1,
@@ -221,8 +292,12 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
       modelRequests: sc.modelRequests ?? null,
       efficiency: eff,
       qualified: ok && (!opts.checkBaseline || !baselineEntry || eff.withinFloor !== false),
-      answerPreview: typeof sc.answer === 'string' ? sc.answer.slice(0, 160) : sc.answer ? JSON.stringify(sc.answer).slice(0, 160) : null,
-      error: res.isError ? (sc.error ?? res.content?.[0]?.text?.slice(0, 240)) : null,
+      answerPreview: typeof sc.answer === 'string'
+        ? sc.answer.slice(0, 160)
+        : sc.answer
+          ? JSON.stringify(sc.answer).slice(0, 160)
+          : sc.title || sc.url || null,
+      error: res.isError ? (sc.error ?? res.content?.[0]?.text?.slice(0, 240)) : assertError,
     };
   } catch (err) {
     return {
@@ -238,16 +313,16 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
   }
 }
 
-async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot) {
+async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot, uploadSamplePath) {
   const attempts = [];
-  const needSelfSerial = Boolean(task.serialSelf) || Boolean(task.parallel);
+  const needSelfSerial = Boolean(task.serialSelf) || Boolean(task.parallel) || Boolean(task.foreground);
 
   if (needSelfSerial) {
     // 涉及同源持久化存储或内部已多实例并行的任务，自身 K 次串行执行并支持早停，同时仍与其他任务并行
     let qualifiedSoFar = 0;
     let passedSoFar = 0;
     for (let i = 0; i < opts.attempts; i++) {
-      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i));
+      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath));
       attempts.push(a);
       if (a.ok) passedSoFar++;
       if (a.qualified) qualifiedSoFar++;
@@ -260,7 +335,7 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
     // 独立无跨 Tab 状态污染的任务，K 次尝试全部并行跑
     const settled = await Promise.all(
       Array.from({ length: opts.attempts }, (_, i) =>
-        withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i))
+        withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath))
       )
     );
     attempts.push(...settled);
@@ -342,7 +417,19 @@ if (isCli) {
 
   const needsFixtures = selected.some(t => String(t.startUrl || '').includes('{{FIXTURE_ORIGIN}}'));
   const fixtureServer = needsFixtures ? await startFrontendFixtures() : null;
+  const needsUploadSample = selected.some(t => String(t.goal || '').includes('{{UPLOAD_SAMPLE_FILE}}') || String(t.goal || '').includes('{{UPLOAD_SAMPLE_JSON}}'));
+  let uploadTmpDir = null;
+  let uploadSamplePath = null;
+  let uploadSampleJsonPath = null;
+  if (needsUploadSample) {
+    uploadTmpDir = await mkdtemp(path.join(tmpdir(), 'aap-bench-upload-'));
+    uploadSamplePath = path.join(uploadTmpDir, 'qa-voucher.txt');
+    uploadSampleJsonPath = path.join(uploadTmpDir, 'qa-meta.json');
+    await writeFile(uploadSamplePath, 'AAP_UPLOAD_CONTENT_2026\nsecond-line\n', 'utf8');
+    await writeFile(uploadSampleJsonPath, JSON.stringify({ env: 'qa', batch: 'B-2026' }), 'utf8');
+  }
 
+  const uploadSamples = uploadSamplePath ? { txt: uploadSamplePath, json: uploadSampleJsonPath } : null;
   const suiteStart = Date.now();
   const client = new Client({ name: 'aap-browser-benchmarks', version: '2.1.0' });
   await client.connect(new StdioClientTransport({ command: process.execPath, args: [ENTRY], env: { ...process.env } }));
@@ -351,7 +438,7 @@ if (isCli) {
   try {
     results = await Promise.all(
       selected.map(task =>
-        runTaskPassK(client, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot)
+        runTaskPassK(client, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot, uploadSamples)
       )
     );
     // 保持按 tasks.json 顺序输出 summary
@@ -360,6 +447,7 @@ if (isCli) {
   } finally {
     await client.close();
     await fixtureServer?.close();
+    if (uploadTmpDir) await rm(uploadTmpDir, { recursive: true, force: true }).catch(() => {});
   }
 
   const wallElapsedMs = Date.now() - suiteStart;

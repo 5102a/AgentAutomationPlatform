@@ -19,6 +19,7 @@ import { pairedStagehandVersion } from './stagehand-profile.mjs';
 import { assertAllowedPage, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
+import { normalizeRecordVideo } from './screencast-recorder.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -53,11 +54,11 @@ const chromeExecutable = config.chromeExecutable || resolveDefaultChrome();
 const claudeExecutable = config.claudeExecutable || resolveDefaultClaude();
 if (!chromeExecutable) throw new Error('Chrome executable not found. Configure chromeExecutable in local.json.');
 if (!claudeExecutable) throw new Error('Claude CLI executable not found. Configure claudeExecutable in local.json.');
-const tools = ['snapshot', 'query', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
+const tools = ['snapshot', 'query', 'diagnostics', 'devtools', 'recording', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const serverName = new URL(import.meta.url).searchParams.get('names') === 'canonical' ? 'aap_browser_use' : 'browser_task';
 const server = new McpServer({
-  name: serverName, version: '1.1.0',
+  name: serverName, version: '1.3.0',
   ...(serverName === 'aap_browser_use' && { title: 'AAP Browser Use' }),
 });
 const transport = new StdioServerTransport();
@@ -217,6 +218,46 @@ const startUrl = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
   return !url.username && !url.password;
 });
 
+const mockRouteSchema = z.strictObject({
+  urlPattern: z.string().trim().min(1).max(512).describe('CDP wildcard URL pattern to intercept (e.g. "*/api/v1/orders*").'),
+  method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']).optional().describe('Optional HTTP method filter.'),
+  delayMs: z.number().int().min(0).max(15_000).optional().describe('Optional artificial latency in milliseconds to test loading states.'),
+  failReason: z.enum([
+    'Failed', 'Aborted', 'TimedOut', 'AccessDenied', 'ConnectionClosed',
+    'ConnectionReset', 'ConnectionRefused', 'ConnectionAborted', 'ConnectionFailed',
+    'NameNotResolved', 'InternetDisconnected',
+  ]).optional().describe('Optional CDP network failure reason to simulate offline/timeout errors.'),
+  status: z.number().int().min(100).max(599).optional().describe('Mock HTTP status code (default 200).'),
+  contentType: z.string().trim().min(1).max(160).optional().describe('Optional Content-Type header (default application/json for object bodies).'),
+  headers: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional extra HTTP response headers.'),
+  body: z.union([z.string(), z.record(z.string(), z.any()), z.array(z.any())]).optional().describe('Mock response body (string or JSON object/array matching real backend contract).'),
+});
+
+const viewportSchema = z.strictObject({
+  width: z.number().int().min(320).max(3840),
+  height: z.number().int().min(320).max(2160),
+  deviceScaleFactor: z.number().min(1).max(4).optional(),
+  mobile: z.boolean().optional(),
+});
+
+const clipRectSchema = z.strictObject({
+  x: z.number().min(0),
+  y: z.number().min(0),
+  width: z.number().min(16),
+  height: z.number().min(16),
+});
+
+const colorSchemeSchema = z.enum(['light', 'dark']);
+
+function compactDiagnostics(diag) {
+  if (!diag) return undefined;
+  const out = {};
+  for (const key of ['consoleErrors', 'pageErrors', 'failedRequests', 'dialogs', 'downloads', 'capturedRequests', 'webSocketFrames']) {
+    if (Array.isArray(diag[key]) && diag[key].length > 0) out[key] = diag[key];
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 server.registerTool('browser_task', {
   description: [
     'Autonomous multi-step browser agent (uses internal LLM loop, typically 6-20s).',
@@ -230,21 +271,39 @@ server.registerTool('browser_task', {
     startUrl: startUrl.describe('HTTP or HTTPS page at which to start'),
     recoveryHint: z.string().trim().min(1).max(1200).optional().describe('Fresh evidence or an alternate observed route from the caller. Keep the original goal and operation ID for recovery.'),
     mode: z.enum(['auto', 'readonly', 'interactive']).optional().describe('Execution mode: readonly blocks mutating actions for safe read/QA, interactive allows full atomic actions, auto adapts to the goal.'),
-    visible: z.boolean().optional().describe('Compatibility option for existing sessions. The browser keeps its current focus and window order. Isolated sessions are headless.'),
+    visible: z.boolean().optional().describe('Compatibility option for existing sessions. The browser keeps its current focus and window order unless foreground: true is set. Isolated sessions are headless.'),
+    foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (restores original active tab on close). Defaults to false (zero-interference background execution).'),
+    dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native alert/confirm/prompt/beforeunload dialogs (default "accept").'),
+    viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag (e.g. {width:390,height:844,mobile:true}).'),
+    colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
+    downloadDir: z.string().max(512).optional().describe('Optional absolute directory where browser downloads are saved for verification.'),
     session: z.enum(['auto', 'isolated', 'existing']).optional().describe('Reuse the registered login session for this site, or request an isolated browser.'),
     provider: z.string().max(100).optional().describe('Name of the registered browser profile to reuse when explicitly requested.'),
     lanePreset: z.string().trim().min(1).max(120).optional().describe('Name of a lane preset in local.json. Headers apply to requests across sites in this task session.'),
     laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('HTTP headers for this task only, overriding preset headers with the same name. Use non-secret routing values.'),
-    mockRoutes: z.array(z.strictObject({
-      urlPattern: z.string().trim().min(1).max(512).describe('CDP wildcard URL pattern to intercept (e.g. "*/api/v1/orders*").'),
-      method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']).optional().describe('Optional HTTP method filter.'),
-      status: z.number().int().min(100).max(599).optional().describe('Mock HTTP status code (default 200).'),
-      contentType: z.string().trim().min(1).max(160).optional().describe('Optional Content-Type header (default application/json for object bodies).'),
-      headers: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional extra HTTP response headers.'),
-      body: z.union([z.string(), z.record(z.string(), z.any()), z.array(z.any())]).optional().describe('Mock response body (string or JSON object/array matching real backend contract).'),
-    })).min(1).max(20).optional().describe('Task-scoped API response mocks intercepted via CDP Fetch. Useful when frontend is ready before backend.'),
+    mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Task-scoped API response mocks intercepted via CDP Fetch (supports delayMs and failReason). Useful when frontend is ready before backend.'),
     keepOpen: z.boolean().optional().describe('Keep the tabs opened for this task after it ends. Defaults to false.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory where lossless PNG screenshots and annotated bug captures are saved.'),
+    recordVideo: z.union([
+      z.boolean(),
+      z.strictObject({
+        enabled: z.boolean().optional(),
+        mode: z.enum(['auto', 'manual']).optional().describe('auto (default): record from task start to completion; manual: start/stop at exact action points via recording tool.'),
+        maxDurationMs: z.number().int().min(5_000).max(300_000).optional().describe('Maximum recording duration in ms (default 120000). Recording stops automatically when the task ends or this limit is reached.'),
+        dir: z.string().max(512).optional().describe('Optional absolute directory where the recorded video file is saved.'),
+        format: z.enum(['auto', 'mp4', 'webm', 'html']).optional().describe('Output format: auto (mp4 if ffmpeg available, else html), mp4, webm, or html.'),
+        speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed for the entire video: "auto" (default, chooses a constant 1x-2.5x multiplier preserving exact animation proportions) or a fixed multiplier 0.25..8.'),
+        showCursor: z.boolean().optional().describe('Show virtual cursor and click highlight ring in the recording (default true).'),
+        showActionHud: z.boolean().optional().describe('Show current action HUD: left/right click indicator and pressed keyboard keys (default true).'),
+        aspectRatio: z.string().trim().min(1).max(20).optional().describe('Recording aspect ratio: "auto" (match page), "16:9", "16:10", "4:3", "1:1", "9:16", or custom "W:H".'),
+        resolution: z.strictObject({
+          width: z.number().int().min(320).max(1920),
+          height: z.number().int().min(320).max(1200),
+        }).optional().describe('Explicit recording viewport resolution {width, height} so the page renders cleanly to fit.'),
+        clip: clipRectSchema.optional().describe('Optional custom viewport pixel region {x, y, width, height} to record.'),
+        clipSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to crop the recorded video to that element region.'),
+      }),
+    ]).optional().describe('Record an in-viewport video (excluding browser top chrome/address bar) with virtual cursor & click ripple animations.'),
     returnImages: z.boolean().optional().describe('Include saved PNG screenshots as MCP image content blocks. Defaults to true.'),
     timeoutMs: z.number().int().min(15_000).max(300_000).optional().describe('Optional total timeout budget in milliseconds. Includes every phase.'),
     operation: z.strictObject({
@@ -385,7 +444,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recoveryHint, visible, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, mockRoutes, selected } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recoveryHint, visible, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, mockRoutes, selected } = {}) {
   const started = performance.now();
   try {
     if (selected === undefined) selected = selectSession(startUrl, session, provider, config.browserProviders ?? []);
@@ -445,12 +504,24 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recove
   signal.addEventListener('abort', stopTask, { once: true });
   try {
     signal.throwIfAborted();
-    if (!selected && (visible || keepOpen)) throw new Error('Viewing or keeping a task tab requires an already paired Chrome Profile. Isolated sessions run headlessly.');
+    const resolvedDownloadDir = downloadDir?.trim()
+      ? (path.isAbsolute(downloadDir.trim()) ? downloadDir.trim() : (() => { throw new Error('downloadDir must be an absolute path.'); })())
+      : path.join(workspace, 'downloads');
+    await mkdir(resolvedDownloadDir, { recursive: true });
+    const resolvedRecordVideo = normalizeRecordVideo(recordVideo, path.join(path.dirname(configFile), 'recordings'));
+    const effectiveViewport = viewport || resolvedRecordVideo?.targetViewport;
+    if (!selected && (visible || foreground || keepOpen)) throw new Error('Viewing or keeping a task tab requires an already paired Chrome Profile. Isolated sessions run headlessly.');
     if (selected && selected.transport !== 'stagehand-native') throw new Error('Background automation requires AAP Stagehand Runtime pairing for this Chrome Profile.');
     const existing = selected ? {
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: selected.origins, startUrl,
       configFile, keepOpen, guard,
       screenshotDir: resolvedScreenshotDir,
+      downloadDir: resolvedDownloadDir,
+      ...(resolvedRecordVideo && { recordVideo: resolvedRecordVideo }),
+      ...(foreground && { foreground: true }),
+      ...(dialogPolicy && { dialogPolicy }),
+      ...(effectiveViewport && { viewport: effectiveViewport }),
+      ...(colorScheme && { colorScheme }),
       ...(laneHeaders && { laneHeaders }),
       ...(mockRoutes && { mockRoutes }),
     } : null;
@@ -591,17 +662,21 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recove
     const answer = parsedOutput.answer;
     const findings = parsedOutput.findings;
     const screenshots = browser.screenshots?.() ?? [];
+    const diagnostics = compactDiagnostics(await browser.diagnostics?.());
     const browserTimings = browser.timings?.();
     const modelTimings = proxy.timings();
     const tCleanup = performance.now();
     const tabCleanup = await browser.finish();
     const tabCleanupMs = Math.round(performance.now() - tCleanup);
+    const recording = browser.recording?.() ?? null;
     const readOnlyCompleted = parsedOutput.completed === true
       || (parsedOutput.completed !== false && !blocked && hasNonEmptyAnswer);
     const output = {
       ...(tabCleanup && { tabCleanup }),
       ...(screenshots.length > 0 && { screenshots }),
+      ...(recording && { recording }),
       ...(findings && findings.length > 0 && { findings }),
+      ...(diagnostics && { diagnostics }),
       ...(readOnly && { completed: readOnlyCompleted }),
       answer, sources: [...browserSources], model, browserActions: actions,
       ...(trace && { traceId: trace.id }),
@@ -728,13 +803,22 @@ server.registerTool('browser_extract', {
     selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors whose matched elements text/href/value will be extracted.'),
     maxTextChars: z.number().int().min(200).max(50_000).optional().describe('Maximum characters of page body innerText to return. Defaults to 8000.'),
     includeSnapshot: z.boolean().optional().describe('Also include the Stagehand accessibility snapshot tree. Defaults to false.'),
+    lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
+    laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
+    mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Optional task-scoped API mocks intercepted via CDP Fetch.'),
+    viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag.'),
+    colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
+    foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
+    dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
   },
-}, async ({ startUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false }, extra) => {
+}, async ({ startUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy }, extra) => {
   const started = performance.now();
   const signal = AbortSignal.any([extra.signal, tasks.signal, AbortSignal.timeout(25_000)]);
   let session;
   try {
-    const selected = selectSession(startUrl, 'existing', provider, config.browserProviders ?? []);
+    const lane = resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders });
+    const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
+    const selected = selectSession(startUrl, 'existing', provider || lane.provider, config.browserProviders ?? []);
     if (!selected || selected.transport !== 'stagehand-native') {
       throw new Error('browser_extract requires a paired stagehand-native Chrome profile.');
     }
@@ -743,7 +827,13 @@ server.registerTool('browser_extract', {
       name: selected.name,
       profileDirectoryName: selected.profileDirectoryName,
       configFile,
-      background: true,
+      background: !foreground,
+      ...(foreground && { foreground: true }),
+      ...(dialogPolicy && { dialogPolicy }),
+      ...(viewport && { viewport }),
+      ...(colorScheme && { colorScheme }),
+      ...(lane.headers && { laneHeaders: lane.headers }),
+      ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
     }, { signal });
     const nativeConnectMs = Math.round(performance.now() - tConn);
 
@@ -783,6 +873,7 @@ server.registerTool('browser_extract', {
     }
     if (session.page.url() !== extracted.url) throw new Error('The page navigated during extraction. Retry against the intended page.');
 
+    const diagnostics = compactDiagnostics(await session.getDiagnostics?.());
     const tFinish = performance.now();
     const tabCleanup = await session.finish(false);
     const tabCleanupMs = Math.round(performance.now() - tFinish);
@@ -792,6 +883,7 @@ server.registerTool('browser_extract', {
       provider: selected.name,
       ...extracted,
       ...(snapshot !== undefined && { snapshot }),
+      ...(diagnostics && { diagnostics }),
       tabCleanup,
       elapsedMs: Math.round(performance.now() - started),
       timings: { nativeConnectMs, gotoMs, extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs },
@@ -817,9 +909,19 @@ server.registerTool('browser_inspect', {
   inputSchema: {
     startUrl: startUrl.describe('HTTP or HTTPS page to inspect'),
     provider: z.string().max(100).optional().describe('Name of the registered Chrome profile provider (defaults to the default provider).'),
-    visible: z.boolean().optional().describe('Compatibility option. The capture preserves the current tab and window focus.'),
+    visible: z.boolean().optional().describe('Compatibility option. The capture preserves the current tab and window focus unless foreground: true is set.'),
+    foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
+    dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
+    viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag (e.g. {width:390,height:844,mobile:true}).'),
+    colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
+    lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
+    laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
+    mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Optional task-scoped API mocks intercepted via CDP Fetch.'),
     keepOpen: z.boolean().optional().describe('Keep the task tab open after capture. Defaults to false.'),
     captureScreenshot: z.boolean().optional().describe('Save a lossless PNG screenshot. Defaults to true.'),
+    fullPage: z.boolean().optional().describe('Capture full scrollable page beyond the viewport. Defaults to false.'),
+    clipSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to capture a cropped screenshot of a single element.'),
+    clip: clipRectSchema.optional().describe('Optional custom viewport pixel region {x, y, width, height} to capture a region screenshot.'),
     annotations: z.array(directAnnotationSchema).max(20).optional().describe('Optional numbered UI bug highlights drawn before capturing the PNG.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory to save the PNG.'),
     returnImages: z.boolean().optional().describe('Include the PNG as an MCP image content block. Defaults to true.'),
@@ -827,8 +929,18 @@ server.registerTool('browser_inspect', {
 }, async ({
   startUrl,
   provider,
+  foreground = false,
+  dialogPolicy,
+  viewport,
+  colorScheme,
+  lanePreset,
+  laneHeaders,
+  mockRoutes,
   keepOpen = false,
   captureScreenshot = true,
+  fullPage = false,
+  clipSelector,
+  clip,
   annotations = [],
   screenshotDir,
   returnImages = true,
@@ -837,7 +949,9 @@ server.registerTool('browser_inspect', {
   const signal = AbortSignal.any([extra.signal, tasks.signal, AbortSignal.timeout(30_000)]);
   let session;
   try {
-    const selected = selectSession(startUrl, 'existing', provider, config.browserProviders ?? []);
+    const lane = resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders });
+    const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
+    const selected = selectSession(startUrl, 'existing', provider || lane.provider, config.browserProviders ?? []);
     if (!selected || selected.transport !== 'stagehand-native') {
       throw new Error('browser_inspect requires a paired stagehand-native Chrome profile.');
     }
@@ -850,7 +964,13 @@ server.registerTool('browser_inspect', {
       name: selected.name,
       profileDirectoryName: selected.profileDirectoryName,
       configFile,
-      background: true,
+      background: !foreground,
+      ...(foreground && { foreground: true }),
+      ...(dialogPolicy && { dialogPolicy }),
+      ...(viewport && { viewport }),
+      ...(colorScheme && { colorScheme }),
+      ...(lane.headers && { laneHeaders: lane.headers }),
+      ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
     }, { signal });
     const nativeConnectMs = Math.round(performance.now() - tConn);
 
@@ -893,7 +1013,26 @@ server.registerTool('browser_inspect', {
       if (captureScreenshot || placed.length > 0) {
         if (session.page.url() !== finalUrl) throw new Error('The page navigated before screenshot capture.');
         const tCap = performance.now();
-        pngBytes = await session.page.screenshot({ type: 'png' });
+        if (fullPage || clipSelector || clip) {
+          const capParams = { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) };
+          if (clipSelector) {
+            const box = await session.page.evaluate(sel => {
+              const el = document.querySelector(sel);
+              if (!el) return null;
+              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0 ? { x: r.x, y: r.y, width: r.width, height: r.height, scale: 1 } : null;
+            }, clipSelector);
+            if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
+            capParams.clip = box;
+          } else if (clip) {
+            capParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
+          }
+          const capRes = await session.page.sendCDP('Page.captureScreenshot', capParams);
+          pngBytes = Buffer.from(capRes.data, 'base64');
+        } else {
+          pngBytes = await session.page.screenshot({ type: 'png' });
+        }
         if (session.page.url() !== finalUrl) throw new Error('The page navigated during screenshot capture.');
         captureMs = Math.round(performance.now() - tCap);
         const tWrite = performance.now();
@@ -913,6 +1052,7 @@ server.registerTool('browser_inspect', {
     }
 
     if (session.page.url() !== finalUrl) throw new Error('The page navigated during inspection. Retry against the intended page.');
+    const diagnostics = compactDiagnostics(await session.getDiagnostics?.());
     const tFinish = performance.now();
     const tabCleanup = await session.finish(keepOpen);
     const tabCleanupMs = Math.round(performance.now() - tFinish);
@@ -923,8 +1063,15 @@ server.registerTool('browser_inspect', {
       provider: selected.name,
       tabCleanup,
       ...(screenshotPath && {
-        screenshot: { path: screenshotPath, bytes: pngBytes.length, annotations: placed },
+        screenshot: {
+          path: screenshotPath,
+          bytes: pngBytes.length,
+          ...(fullPage ? { fullPage: true } : {}),
+          ...(clipSelector ? { clipSelector } : {}),
+          annotations: placed,
+        },
       }),
+      ...(diagnostics && { diagnostics }),
       snapshot: compactSnapshot(snap.formattedTree),
       elapsedMs: Math.round(performance.now() - started),
       timings: {

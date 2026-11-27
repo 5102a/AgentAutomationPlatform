@@ -303,6 +303,11 @@ export const RefActionSchema = z.discriminatedUnion("op", [
             z.string(),
             z.array(z.string()).min(1)
         ])
+    }),
+    z.strictObject({
+        op: z.literal("upload"),
+        id: z.string().min(1),
+        files: z.array(z.string().min(1)).min(1).max(10)
     })
 ]);
 export const CodeModeRunInputSchema = z.strictObject({

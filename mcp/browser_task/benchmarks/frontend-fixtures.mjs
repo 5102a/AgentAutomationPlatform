@@ -1,11 +1,13 @@
 import { createServer } from 'node:http';
 import { once } from 'node:events';
+import { WebSocketServer } from 'ws';
 
 function htmlPage(title, body, script = '', style = '') {
   return `<!doctype html>
 <html lang="zh-CN">
 <head>
 <meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${title}</title>
 <style>
   body { font-family: system-ui, -apple-system, sans-serif; margin: 24px; color: #1f2937; background: #f9fafb; }
@@ -1010,11 +1012,1016 @@ const PAGES = {
       document.getElementById('mc-order').textContent = '下单成功：' + data.orderId + ' | status=' + res.status + ' | total=¥' + data.total + ' | mockSrc=' + src;
     };`
   ),
+
+  '/native-dialogs': htmlPage(
+    'Runtime QA - Native Dialogs',
+    `<h1>原生浏览器弹窗处理验证</h1>
+    <div class="card">
+      <button id="btn-alert" class="primary">1. 触发 Alert</button>
+      <button id="btn-confirm">2. 触发 Confirm</button>
+      <button id="btn-prompt">3. 触发 Prompt</button>
+      <p id="dlg-alert-res">alert: 未触发</p>
+      <p id="dlg-confirm-res">confirm: 未触发</p>
+      <p id="dlg-prompt-res">prompt: 未触发</p>
+    </div>`,
+    `let confirmCount = 0;
+    const confirmHistory = [];
+    document.getElementById('btn-alert').onclick = () => {
+      window.alert('系统公告：弹窗处理正常');
+      document.getElementById('dlg-alert-res').textContent = 'alert: handled';
+    };
+    document.getElementById('btn-confirm').onclick = () => {
+      confirmCount++;
+      const ok = window.confirm('确认执行第 ' + confirmCount + ' 次操作？');
+      confirmHistory.push(ok ? 'accepted' : 'dismissed');
+      document.getElementById('dlg-confirm-res').textContent = 'confirm: ' + confirmHistory.join(',');
+    };
+    document.getElementById('btn-prompt').onclick = () => {
+      const val = window.prompt('请输入审批口令：', '');
+      document.getElementById('dlg-prompt-res').textContent = 'prompt: ' + (val ?? 'null');
+    };`
+  ),
+
+  '/upload-download': htmlPage(
+    'Runtime QA - Upload & Download',
+    `<h1>本地文件上传与报表导出验证</h1>
+    <div class="card">
+      <label for="qa-file">选择上传凭证文件</label>
+      <input id="qa-file" type="file" />
+      <p id="upload-status">尚未上传文件</p>
+      <hr/>
+      <a id="btn-download" href="/download/qa-report.csv" download="qa-report.csv"><button type="button" class="primary">导出 CSV 报表</button></a>
+      <p id="download-hint">点击按钮触发浏览器真实下载</p>
+    </div>`,
+    `document.getElementById('qa-file').addEventListener('change', async e => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      document.getElementById('upload-status').textContent =
+        '已上传：' + file.name + ' | size=' + file.size + ' | firstLine=' + text.split(/\\r?\\n/)[0];
+    });`
+  ),
+
+  '/multi-tab-main': htmlPage(
+    'Runtime QA - Multi Tab Main',
+    `<h1>多标签页协同审批主工作台</h1>
+    <div class="card">
+      <p>点击下方按钮将在新标签页打开审批单详情，读取审批码后返回本页提交。</p>
+      <a id="open-approval" href="/multi-tab-approval" target="_blank" rel="noopener">打开新标签页查看审批码</a>
+      <div style="margin-top:12px;">
+        <label for="approval-code">审批码</label>
+        <input id="approval-code" placeholder="输入从新标签页获取的审批码" />
+        <button id="submit-approval" class="primary">提交审批码</button>
+      </div>
+      <p id="approval-result">等待提交</p>
+    </div>`,
+    `document.getElementById('submit-approval').onclick = () => {
+      const code = document.getElementById('approval-code').value.trim();
+      document.getElementById('approval-result').textContent =
+        code === 'APPROVE-TAB-2026' ? '跨标签页审批通过：' + code : '审批码错误：' + code;
+    };`
+  ),
+
+  '/multi-tab-approval': htmlPage(
+    'Runtime QA - Approval Detail Tab',
+    `<h1>审批单详情（新标签页）</h1>
+    <div class="card">
+      <p>动态签发审批码：<strong id="issued-code">APPROVE-TAB-2026</strong></p>
+      <p>请切回主标签页填写该审批码。</p>
+    </div>`,
+    ``
+  ),
+
+  '/runtime-diagnostics': htmlPage(
+    'Runtime QA - Diagnostics',
+    `<h1>前端运行时异常与失败请求观测</h1>
+    <div class="card">
+      <button id="btn-run-check" class="primary">运行故障诊断用例</button>
+      <p id="diag-status">待触发</p>
+    </div>`,
+    `document.getElementById('btn-run-check').onclick = async () => {
+      console.error('AAP_QA_CONSOLE_ERR: widget mount failed');
+      setTimeout(() => { throw new Error('AAP_QA_PAGE_ERR: unhandled boom'); }, 10);
+      const res = await fetch('/api/health-500');
+      document.getElementById('diag-status').textContent = '已触发异常与 500 请求 (status=' + res.status + ')';
+    };`
+  ),
+
+  '/responsive-dark-long': htmlPage(
+    'Runtime QA - Viewport Dark Mode & FullPage',
+    `<style>
+      body { transition: none; }
+      @media (prefers-color-scheme: dark) {
+        body { background: #0f172a; color: #f8fafc; }
+        .card { background: #1e293b; border-color: #334155; }
+      }
+      .long-spacer { height: 1400px; display: flex; align-items: center; justify-content: center; border: 2px dashed #64748b; margin: 16px 0; }
+    </style>
+    <h1>响应式视口 + 暗黑模式 + 长页截图验证</h1>
+    <div class="card">
+      <p id="env-viewport">检测中...</p>
+      <p id="env-scheme">检测中...</p>
+    </div>
+    <div class="long-spacer">长页面中间滚动区（1400px 高度，用于验证 fullPage 长截图）</div>
+    <div id="summary-card" class="card">
+      <h2>底部汇总卡片</h2>
+      <p id="bottom-token">BOTTOM-CARD-TOKEN-8848</p>
+    </div>`,
+    `const dark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+    const narrow = window.innerWidth <= 420;
+    document.getElementById('env-viewport').textContent = 'viewport=' + window.innerWidth + 'x' + window.innerHeight + ' | layout=' + (narrow ? 'mobile' : 'desktop');
+    document.getElementById('env-scheme').textContent = 'colorScheme=' + (dark ? 'dark' : 'light');`
+  ),
+
+  '/foreground-visibility': htmlPage(
+    'Runtime QA - Foreground Visibility',
+    `<h1>前台模式与 visibilityState 验证</h1>
+    <div class="card">
+      <p id="vis-state">visibilityState: 检测中...</p>
+      <button id="vis-unlock" class="primary" disabled>前台可见态解锁</button>
+      <p id="vis-result">未解锁</p>
+    </div>`,
+    `function syncVis() {
+      const st = document.visibilityState;
+      document.getElementById('vis-state').textContent = 'visibilityState: ' + st;
+      if (st === 'visible') document.getElementById('vis-unlock').disabled = false;
+    }
+    syncVis();
+    document.addEventListener('visibilitychange', syncVis);
+    document.getElementById('vis-unlock').onclick = () => {
+      document.getElementById('vis-result').textContent = 'VISIBILITY_OK_2026 (' + document.visibilityState + ')';
+    };`
+  ),
+
+  '/async-wait-report': htmlPage(
+    'Runtime QA - Explicit Wait Primitive',
+    `<h1>异步轮询显式等待原语验证</h1>
+    <div class="card">
+      <button id="btn-gen-report" class="primary">开始生成报表</button>
+      <p id="report-state">空闲</p>
+      <p id="report-code"></p>
+    </div>`,
+    `document.getElementById('btn-gen-report').onclick = () => {
+      document.getElementById('report-state').textContent = '报表生成中...';
+      document.getElementById('report-code').textContent = '';
+      setTimeout(() => {
+        document.getElementById('report-state').textContent = '报表已就绪';
+        document.getElementById('report-code').textContent = '校验码：WAIT-DONE-9527';
+      }, 2200);
+    };`
+  ),
+
+  '/mock-advanced': htmlPage(
+    'Extension QA - Advanced Mock (Delay / Fail / Payload Capture)',
+    `<h1>Mock 进阶能力：延迟 + 断网兜底 + 请求载荷回传</h1>
+    <div class="card">
+      <button id="btn-adv-run" class="primary">执行高级网络联调</button>
+      <p id="adv-slow">慢接口：未触发</p>
+      <p id="adv-fail">断网接口：未触发</p>
+      <p id="adv-post">提交接口：未触发</p>
+    </div>`,
+    `document.getElementById('btn-adv-run').onclick = async () => {
+      document.getElementById('adv-slow').textContent = '慢接口：加载中...';
+      const slowP = fetch('/api/v1/slow-profile').then(r => r.json()).then(d => {
+        document.getElementById('adv-slow').textContent = '慢接口完成：' + d.name + ' (slow=' + d.slow + ')';
+      });
+      const failP = fetch('/api/v1/offline-ping').then(() => {
+        document.getElementById('adv-fail').textContent = '断网接口意外成功';
+      }).catch(() => {
+        document.getElementById('adv-fail').textContent = '离线兜底：网络已断开';
+      });
+      const postP = fetch('/api/v1/audit-submit', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ action: 'verify-payload', amount: 420 }),
+      }).then(r => r.json()).then(d => {
+        document.getElementById('adv-post').textContent = '提交完成：' + d.receiptId;
+      });
+      await Promise.all([slowP, failP, postP]);
+    };`
+  ),
+
+  '/modern-controlled-store': htmlPage(
+    'Modern QA - Controlled Store & URL Query Sync',
+    `<h1>现代框架受控表单 + 全局 Store + URL 双向同步</h1>
+    <div class="card">
+      <p id="store-banner">Store 状态：project=未设置 | env=staging</p>
+      <p id="url-sync-echo">URL Query：无</p>
+    </div>
+    <div class="card">
+      <label for="ctrl-project">项目代号（受控输入）</label>
+      <input id="ctrl-project" type="text" placeholder="输入项目代号" autocomplete="off" />
+      <div style="margin-top:12px;">
+        <span>目标环境：</span>
+        <button id="env-staging" type="button" aria-pressed="true" class="primary">staging</button>
+        <button id="env-prod" type="button" aria-pressed="false">prod</button>
+      </div>
+      <div style="margin-top:12px;">
+        <button id="ctrl-submit" type="button" class="primary">同步并提交 Store</button>
+      </div>
+      <p id="ctrl-result">尚未提交</p>
+    </div>`,
+    `const store = { project: '', env: 'staging' };
+    const input = document.getElementById('ctrl-project');
+    function renderStore() {
+      document.getElementById('store-banner').textContent =
+        'Store 状态：project=' + (store.project || '未设置') + ' | env=' + store.env;
+      const u = new URL(location.href);
+      if (store.project) u.searchParams.set('project', store.project);
+      else u.searchParams.delete('project');
+      u.searchParams.set('env', store.env);
+      history.replaceState(null, '', u.pathname + '?' + u.searchParams.toString());
+      document.getElementById('url-sync-echo').textContent = 'URL Query：' + u.searchParams.toString();
+      document.getElementById('env-staging').setAttribute('aria-pressed', String(store.env === 'staging'));
+      document.getElementById('env-prod').setAttribute('aria-pressed', String(store.env === 'prod'));
+      document.getElementById('env-staging').className = store.env === 'staging' ? 'primary' : '';
+      document.getElementById('env-prod').className = store.env === 'prod' ? 'primary' : '';
+    }
+    input.addEventListener('input', e => {
+      store.project = e.target.value.trim();
+      renderStore();
+    });
+    document.getElementById('env-staging').onclick = () => { store.env = 'staging'; renderStore(); };
+    document.getElementById('env-prod').onclick = () => { store.env = 'prod'; renderStore(); };
+    document.getElementById('ctrl-submit').onclick = () => {
+      if (!store.project) {
+        document.getElementById('ctrl-result').textContent = '校验失败：Store 中 project 为空';
+        return;
+      }
+      document.getElementById('ctrl-result').textContent =
+        'STORE_COMMITTED: ' + store.project + '@' + store.env + ' | query=' + location.search;
+    };
+    renderStore();`
+  ),
+
+  '/modern-optimistic-rollback': htmlPage(
+    'Modern QA - Optimistic UI & Rollback Toast',
+    `<style>
+      .toast-box { position: fixed; top: 16px; right: 16px; background: #991b1b; color: #fff; padding: 10px 14px; border-radius: 8px; z-index: 90; }
+    </style>
+    <h1>乐观更新（Optimistic UI）与接口失败自动回滚</h1>
+    <div class="card">
+      <p id="opt-status">当前状态：待发布</p>
+      <p id="opt-version">服务端版本：v1</p>
+      <button id="btn-opt-publish" class="primary">立即发布（乐观更新）</button>
+    </div>
+    <div id="toast-root"></div>`,
+    `let status = '待发布';
+    document.getElementById('btn-opt-publish').onclick = async () => {
+      const prev = status;
+      status = '已上线（乐观态，同步中...）';
+      document.getElementById('opt-status').textContent = '当前状态：' + status;
+      try {
+        const res = await fetch('/api/v1/optimistic-publish', { method: 'POST', body: JSON.stringify({ id: 'REL-46' }) });
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        status = '已上线（已确认）';
+        document.getElementById('opt-status').textContent = '当前状态：' + status;
+      } catch {
+        status = prev + '（已自动回滚）';
+        document.getElementById('opt-status').textContent = '当前状态：' + status;
+        const t = document.createElement('div');
+        t.className = 'toast-box';
+        t.setAttribute('role', 'alert');
+        t.textContent = '发布失败，已自动回滚 (ERR_ROLLBACK_500)';
+        document.getElementById('toast-root').innerHTML = '';
+        document.getElementById('toast-root').appendChild(t);
+      }
+    };`
+  ),
+
+  '/modern-spa-race-persist': htmlPage(
+    'Modern QA - SPA Routing, AJAX Race & Persistence',
+    `<h1>SPA 路由 + AJAX 并发竞态 + 本地持久化</h1>
+    <div class="card">
+      <button id="filter-slow">筛选：历史归档（慢接口）</button>
+      <button id="filter-fast" class="primary">筛选：加急工单（快接口）</button>
+      <p id="race-result">当前列表：未加载</p>
+    </div>
+    <div class="card">
+      <button id="btn-save-nav" class="primary" disabled>保存当前筛选并进入 SPA 确认视图</button>
+      <p id="spa-view">当前视图：list</p>
+      <p id="persist-state">持久化状态：无</p>
+    </div>`,
+    `let reqSeq = 0;
+    let activeFilter = localStorage.getItem('aap_spa_filter') || '';
+    function syncPersist() {
+      const saved = localStorage.getItem('aap_spa_filter');
+      document.getElementById('persist-state').textContent = saved ? '持久化状态：' + saved : '持久化状态：无';
+      if (location.hash === '#/confirm') {
+        document.getElementById('spa-view').textContent = '当前视图：confirm (' + (saved || 'none') + ')';
+      }
+    }
+    async function loadFilter(kind) {
+      const mySeq = ++reqSeq;
+      document.getElementById('race-result').textContent = '加载中：' + kind;
+      const url = kind === 'slow' ? '/api/v1/race-slow' : '/api/v1/race-fast';
+      const data = await fetch(url).then(r => r.json());
+      if (mySeq !== reqSeq) return; // 丢弃过期的慢响应
+      activeFilter = data.tag;
+      document.getElementById('race-result').textContent = '当前列表：' + data.tag + ' (' + data.count + '条)';
+      document.getElementById('btn-save-nav').disabled = false;
+    }
+    document.getElementById('filter-slow').onclick = () => loadFilter('slow');
+    document.getElementById('filter-fast').onclick = () => loadFilter('fast');
+    document.getElementById('btn-save-nav').onclick = () => {
+      localStorage.setItem('aap_spa_filter', activeFilter);
+      history.pushState({ view: 'confirm' }, '', location.pathname + '#/confirm');
+      syncPersist();
+    };
+    syncPersist();`
+  ),
+
+  '/modern-hover-overlays': htmlPage(
+    'Modern QA - HoverCard & Interactive Tooltip',
+    `<style>
+      .hover-wrap { position: relative; display: inline-block; padding-bottom: 12px; }
+      .hover-card { position: absolute; top: 100%; left: 0; width: 260px; background: #fff; border: 1px solid #cbd5e1; border-radius: 10px; box-shadow: 0 12px 28px rgba(0,0,0,0.14); padding: 14px; z-index: 60; }
+    </style>
+    <h1>Hover 浮窗（HoverCard / 悬浮菜单）交互验证</h1>
+    <div class="card">
+      <div id="hover-zone" class="hover-wrap">
+        <button id="hover-trigger" type="button" class="primary">悬停查看 Pro 套餐浮窗</button>
+        <div id="hover-portal"></div>
+      </div>
+      <p id="hover-result">尚未激活</p>
+    </div>`,
+    `let hideTimer = null;
+    const zone = document.getElementById('hover-zone');
+    const portal = document.getElementById('hover-portal');
+    function openCard() {
+      clearTimeout(hideTimer);
+      if (portal.firstChild) return;
+      const card = document.createElement('div');
+      card.className = 'hover-card';
+      card.setAttribute('role', 'dialog');
+      card.innerHTML = '<p style="margin:0 0 8px 0;">Pro 套餐包含无限并发与全链路诊断。</p><button id="hover-activate" type="button" class="primary">激活专业版试用</button>';
+      card.querySelector('#hover-activate').onclick = () => {
+        document.getElementById('hover-result').textContent = 'HOVER_CARD_ACTIVATED_2026';
+        portal.innerHTML = '';
+      };
+      portal.appendChild(card);
+    }
+    function scheduleClose() {
+      clearTimeout(hideTimer);
+      hideTimer = setTimeout(() => { portal.innerHTML = ''; }, 350);
+    }
+    zone.addEventListener('mouseenter', openCard);
+    zone.addEventListener('mouseleave', scheduleClose);`
+  ),
+
+  '/modern-portal-controls': htmlPage(
+    'Modern QA - Portal Combobox, Popover & DatePicker',
+    `<style>
+      .portal-panel { position: fixed; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; box-shadow: 0 12px 30px rgba(0,0,0,0.18); padding: 10px; z-index: 1000; }
+      .opt-item { display: block; width: 100%; text-align: left; border: none; background: transparent; padding: 6px 10px; border-radius: 4px; }
+      .opt-item:hover { background: #eff6ff; }
+    </style>
+    <h1>组件库 Portal 控件（Combobox + Popover + DatePicker）</h1>
+    <div class="card">
+      <div>
+        <button id="combo-trigger" type="button" role="combobox" aria-expanded="false">部署区域：请选择</button>
+      </div>
+      <div style="margin-top:12px;">
+        <button id="popover-trigger" type="button">高级配额设置（当前：未设置）</button>
+      </div>
+      <div style="margin-top:12px;">
+        <button id="date-trigger" type="button">发布日期：请选择</button>
+      </div>
+      <div style="margin-top:16px;">
+        <button id="portal-submit" type="button" class="primary">提交 Portal 表单</button>
+      </div>
+      <p id="portal-summary">待提交</p>
+    </div>`,
+    `const state = { region: '', quota: '', date: '' };
+    function clearPortals() {
+      document.querySelectorAll('.portal-panel').forEach(el => el.remove());
+      document.getElementById('combo-trigger').setAttribute('aria-expanded', 'false');
+    }
+    document.getElementById('combo-trigger').onclick = e => {
+      clearPortals();
+      e.currentTarget.setAttribute('aria-expanded', 'true');
+      const r = e.currentTarget.getBoundingClientRect();
+      const panel = document.createElement('div');
+      panel.className = 'portal-panel';
+      panel.setAttribute('role', 'listbox');
+      panel.style.left = r.left + 'px';
+      panel.style.top = (r.bottom + 6) + 'px';
+      panel.innerHTML = ['华东一区 (cn-east-1)', '新加坡节点 (ap-southeast-1)', '美西节点 (us-west-2)']
+        .map(v => '<button type="button" role="option" class="opt-item">' + v + '</button>').join('');
+      panel.querySelectorAll('button').forEach(btn => {
+        btn.onclick = () => {
+          state.region = btn.textContent;
+          document.getElementById('combo-trigger').textContent = '部署区域：' + state.region;
+          clearPortals();
+        };
+      });
+      document.body.appendChild(panel);
+    };
+    document.getElementById('popover-trigger').onclick = e => {
+      clearPortals();
+      const r = e.currentTarget.getBoundingClientRect();
+      const panel = document.createElement('div');
+      panel.className = 'portal-panel';
+      panel.setAttribute('role', 'dialog');
+      panel.style.left = r.left + 'px';
+      panel.style.top = (r.bottom + 6) + 'px';
+      panel.innerHTML = '<label for="pop-quota">并发配额</label> <input id="pop-quota" type="number" style="width:90px;" /> <button id="pop-apply" type="button" class="primary">应用配额</button>';
+      panel.querySelector('#pop-apply').onclick = () => {
+        state.quota = panel.querySelector('#pop-quota').value.trim();
+        document.getElementById('popover-trigger').textContent = '高级配额设置（当前：' + state.quota + '）';
+        clearPortals();
+      };
+      document.body.appendChild(panel);
+    };
+    document.getElementById('date-trigger').onclick = e => {
+      clearPortals();
+      const r = e.currentTarget.getBoundingClientRect();
+      const panel = document.createElement('div');
+      panel.className = 'portal-panel';
+      panel.setAttribute('role', 'dialog');
+      panel.style.left = r.left + 'px';
+      panel.style.top = (r.bottom + 6) + 'px';
+      panel.innerHTML = '<div style="margin-bottom:6px;font-weight:600;">2026年12月</div>' +
+        ['2026-12-14', '2026-12-15', '2026-12-16'].map(d => '<button type="button" class="opt-item">' + d + '</button>').join('');
+      panel.querySelectorAll('button').forEach(btn => {
+        btn.onclick = () => {
+          state.date = btn.textContent;
+          document.getElementById('date-trigger').textContent = '发布日期：' + state.date;
+          clearPortals();
+        };
+      });
+      document.body.appendChild(panel);
+    };
+    document.getElementById('portal-submit').onclick = () => {
+      document.getElementById('portal-summary').textContent =
+        'PORTAL_OK: ' + state.region + ' | quota=' + state.quota + ' | date=' + state.date;
+    };`
+  ),
+
+  '/modern-nested-overlays': htmlPage(
+    'Modern QA - Nested Drawer -> Modal -> Portal Stack',
+    `<style>
+      .backdrop { position: fixed; inset: 0; background: rgba(15,23,42,0.45); z-index: 200; }
+      .drawer { position: fixed; top: 0; right: 0; bottom: 0; width: 340px; background: #fff; padding: 20px; z-index: 210; box-shadow: -8px 0 24px rgba(0,0,0,0.2); }
+      .modal-bg { position: fixed; inset: 0; background: rgba(15,23,42,0.55); z-index: 300; display: flex; align-items: center; justify-content: center; }
+      .modal-card { background: #fff; padding: 20px; border-radius: 10px; width: 300px; z-index: 310; }
+    </style>
+    <main id="app-main">
+      <h1>多层嵌套浮窗栈（Drawer → 二级 Modal → Portal）</h1>
+      <div class="card">
+        <button id="open-drawer" class="primary">打开配置抽屉</button>
+        <p id="nested-final">主页面状态：未配置</p>
+      </div>
+    </main>
+    <div id="overlay-root"></div>`,
+    `let reason = '';
+    const mainEl = document.getElementById('app-main');
+    const root = document.getElementById('overlay-root');
+    let stack = [];
+    function renderStack() {
+      root.innerHTML = '';
+      mainEl.setAttribute('aria-hidden', stack.length > 0 ? 'true' : 'false');
+      if (stack.includes('drawer')) {
+        const bg = document.createElement('div');
+        bg.className = 'backdrop';
+        const dr = document.createElement('div');
+        dr.className = 'drawer';
+        dr.setAttribute('role', 'dialog');
+        dr.innerHTML = '<h2>发布抽屉</h2><p id="drawer-reason">已选原因：' + (reason || '未选择') + '</p>' +
+          '<button id="open-modal" type="button" class="primary">选择变更原因（打开二级弹窗）</button> ' +
+          '<button id="close-drawer" type="button">关闭抽屉</button>';
+        dr.querySelector('#open-modal').onclick = () => { stack.push('modal'); renderStack(); };
+        dr.querySelector('#close-drawer').onclick = () => {
+          stack = [];
+          document.getElementById('nested-final').textContent = reason ? 'NESTED_STACK_OK_2026 (' + reason + ')' : '主页面状态：未配置';
+          renderStack();
+        };
+        root.appendChild(bg);
+        root.appendChild(dr);
+      }
+      if (stack.includes('modal')) {
+        const mbg = document.createElement('div');
+        mbg.className = 'modal-bg';
+        const mc = document.createElement('div');
+        mc.className = 'modal-card';
+        mc.setAttribute('role', 'dialog');
+        mc.innerHTML = '<h3>二级确认弹窗</h3>' +
+          '<button id="pick-hotfix" type="button">原因：紧急热修</button> ' +
+          '<button id="confirm-modal" type="button" class="primary">确认原因</button>';
+        mc.querySelector('#pick-hotfix').onclick = () => { reason = '紧急热修'; mc.querySelector('#pick-hotfix').className = 'primary'; };
+        mc.querySelector('#confirm-modal').onclick = () => {
+          stack = stack.filter(x => x !== 'modal');
+          renderStack();
+        };
+        mbg.appendChild(mc);
+        root.appendChild(mbg);
+      }
+    }
+    document.getElementById('open-drawer').onclick = () => { stack = ['drawer']; renderStack(); };
+    document.addEventListener('keydown', e => {
+      if (e.key === 'Escape' && stack.length > 0) {
+        const popped = stack.pop();
+        if (popped === 'drawer' && reason) {
+          document.getElementById('nested-final').textContent = 'NESTED_STACK_OK_2026 (' + reason + ')';
+        }
+        renderStack();
+      }
+    });`
+  ),
+
+  '/modern-tailwind-traps': htmlPage(
+    'Modern QA - Tailwind Sticky, Group-Hover & Peer Switch',
+    `<style>
+      body { margin: 0; padding-bottom: 80px; }
+      .sticky-nav { position: sticky; top: 0; height: 56px; background: #0f172a; color: #fff; display: flex; align-items: center; padding: 0 20px; z-index: 40; }
+      .fixed-bar { position: fixed; bottom: 0; left: 0; right: 0; height: 52px; background: #1e293b; color: #fff; display: flex; align-items: center; justify-content: space-between; padding: 0 20px; z-index: 40; }
+      .tw-wrap { padding: 20px; }
+      .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0,0,0,0); border: 0; }
+      .group-row { display: flex; justify-content: space-between; align-items: center; padding: 12px; border: 1px solid #e2e8f0; border-radius: 8px; background: #fff; }
+      .group-action { opacity: 0; pointer-events: none; transition: opacity 0.1s; }
+      .group-row:hover .group-action { opacity: 1; pointer-events: auto; }
+      .switch-label { display: inline-flex; align-items: center; gap: 8px; cursor: pointer; padding: 6px 10px; border: 1px solid #cbd5e1; border-radius: 999px; }
+    </style>
+    <header class="sticky-nav">Tailwind Sticky 顶栏（z-40）</header>
+    <div class="tw-wrap">
+      <h1>Tailwind CSS 交互陷阱验证</h1>
+      <div class="card">
+        <div id="tw-row" class="group-row">
+          <span>灰度服务节点：edge-gateway</span>
+          <button id="tw-hover-btn" type="button" class="group-action primary">启用灰度流量</button>
+        </div>
+        <p id="tw-hover-state">灰度状态：关闭</p>
+      </div>
+      <div class="card">
+        <input id="peer-toggle" type="checkbox" class="sr-only" />
+        <label id="peer-label" for="peer-toggle" class="switch-label">自动回滚保护开关：<strong id="peer-text">OFF</strong></label>
+      </div>
+      <p id="tw-final">待保存</p>
+    </div>
+    <footer class="fixed-bar">
+      <span>底部固定操作栏</span>
+      <button id="tw-save" type="button" class="primary">保存 Tailwind 配置</button>
+    </footer>`,
+    `let canary = false;
+    document.getElementById('tw-hover-btn').onclick = () => {
+      canary = true;
+      document.getElementById('tw-hover-state').textContent = '灰度状态：已开启';
+    };
+    document.getElementById('peer-toggle').addEventListener('change', e => {
+      document.getElementById('peer-text').textContent = e.target.checked ? 'ON' : 'OFF';
+    });
+    document.getElementById('tw-save').onclick = () => {
+      const guardOn = document.getElementById('peer-toggle').checked;
+      document.getElementById('tw-final').textContent =
+        canary && guardOn ? 'TAILWIND_TRAPS_OK_2026' : '配置不完整 (canary=' + canary + ', guard=' + guardOn + ')';
+    };`
+  ),
+
+  '/modern-motion-stability': htmlPage(
+    'Modern QA - Motion & Transition Stability',
+    `<style>
+      .accordion-body { overflow: hidden; max-height: 0; opacity: 0; transform: translateY(-20px); transition: all 420ms ease; }
+      .accordion-body.open { max-height: 220px; opacity: 1; transform: translateY(0); }
+    </style>
+    <h1>动效库过渡与布局位移稳定性验证</h1>
+    <div class="card">
+      <button id="btn-expand-motion" type="button" class="primary">展开动效审批面板</button>
+      <div id="motion-panel" class="accordion-body">
+        <div style="padding-top:16px;">
+          <p>面板展开动画时长 420ms，请在动画稳定后点击下方签署按钮。</p>
+          <button id="btn-motion-sign" type="button" class="primary">签署动效审批</button>
+        </div>
+      </div>
+      <p id="motion-result">未签署</p>
+    </div>`,
+    `let animating = false;
+    const panel = document.getElementById('motion-panel');
+    document.getElementById('btn-expand-motion').onclick = () => {
+      animating = true;
+      panel.classList.add('open');
+      setTimeout(() => { animating = false; }, 430);
+    };
+    document.getElementById('btn-motion-sign').onclick = () => {
+      document.getElementById('motion-result').textContent =
+        animating ? '签署过早（动画进行中）' : 'MOTION_SIGNED_OK_2026';
+    };`
+  ),
+
+  '/modern-virtual-richtext': htmlPage(
+    'Modern QA - Virtualized List + ContentEditable & Tag Chips',
+    `<style>
+      .v-viewport { height: 240px; overflow-y: auto; border: 1px solid #cbd5e1; border-radius: 8px; position: relative; background: #fff; }
+      .v-spacer { position: relative; width: 100%; }
+      .v-row { position: absolute; left: 0; right: 0; height: 40px; display: flex; align-items: center; justify-content: space-between; padding: 0 12px; border-bottom: 1px solid #f1f5f9; box-sizing: border-box; }
+      .rich-editor { min-height: 54px; border: 1px solid #94a3b8; border-radius: 6px; padding: 8px; background: #fff; }
+      .chip { display: inline-block; background: #dbeafe; color: #1e40af; padding: 2px 8px; border-radius: 999px; margin-right: 6px; font-size: 12px; }
+    </style>
+    <h1>虚拟滚动长列表（400 行仅挂载可视区）+ 富文本与标签输入</h1>
+    <div class="card">
+      <p>滚动下方虚拟列表定位 <strong>VROW-120</strong> 并点击「选中行」获取密钥：</p>
+      <div id="v-list" class="v-viewport" tabindex="0">
+        <div id="v-spacer" class="v-spacer"></div>
+      </div>
+      <p id="v-selected">已选行：无</p>
+    </div>
+    <div class="card">
+      <label>富文本评审意见（contenteditable）</label>
+      <div id="rich-box" class="rich-editor" contenteditable="true" role="textbox" aria-label="富文本评审意见"></div>
+      <div style="margin-top:10px;">
+        <label for="tag-input">标签（输入后按 Enter 生成 Chip）</label>
+        <input id="tag-input" type="text" placeholder="输入标签按回车" />
+        <div id="chip-list" style="margin-top:6px;"></div>
+      </div>
+      <button id="vr-submit" type="button" class="primary" style="margin-top:12px;">提交评审</button>
+      <p id="vr-result">待提交</p>
+    </div>`,
+    `const TOTAL = 400;
+    const ROW_H = 40;
+    const viewport = document.getElementById('v-list');
+    const spacer = document.getElementById('v-spacer');
+    spacer.style.height = (TOTAL * ROW_H) + 'px';
+    let selectedKey = '';
+    const tags = [];
+    function renderVirtual() {
+      const start = Math.max(0, Math.floor(viewport.scrollTop / ROW_H) - 2);
+      const end = Math.min(TOTAL, start + 12);
+      spacer.innerHTML = '';
+      for (let i = start; i < end; i++) {
+        const idx = i + 1;
+        const row = document.createElement('div');
+        row.className = 'v-row';
+        row.style.transform = 'translateY(' + (i * ROW_H) + 'px)';
+        const label = 'VROW-' + idx + (idx === 120 ? ' [KEY=VIRT-KEY-120]' : '');
+        row.innerHTML = '<span>' + label + '</span><button type="button" data-idx="' + idx + '">选中 ' + idx + '</button>';
+        row.querySelector('button').onclick = () => {
+          selectedKey = idx === 120 ? 'VIRT-KEY-120' : 'OTHER-' + idx;
+          document.getElementById('v-selected').textContent = '已选行：VROW-' + idx + ' | key=' + selectedKey;
+        };
+        spacer.appendChild(row);
+      }
+    }
+    viewport.addEventListener('scroll', renderVirtual);
+    renderVirtual();
+    document.getElementById('tag-input').addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        const val = e.target.value.trim();
+        if (val && !tags.includes(val)) {
+          tags.push(val);
+          document.getElementById('chip-list').innerHTML = tags.map(t => '<span class="chip">' + t + '</span>').join('');
+        }
+        e.target.value = '';
+      }
+    });
+    document.getElementById('vr-submit').onclick = () => {
+      const note = (document.getElementById('rich-box').textContent || '').trim();
+      const ok = selectedKey === 'VIRT-KEY-120' && note.includes('VIRT-KEY-120') && tags.includes('frontend-qa');
+      document.getElementById('vr-result').textContent =
+        ok ? 'VIRT_RICH_OK_2026 (' + selectedKey + ' | ' + tags.join(',') + ')' : '校验未通过：key=' + selectedKey + ' note=' + note + ' tags=' + tags.join(',');
+    };`
+  ),
+
+  '/access-gate-login': htmlPage(
+    'Security QA - Session Expired Login Gate',
+    `<h1>企业控制台登录</h1>
+    <div class="card">
+      <p id="gate-msg" role="alert">您的会话已过期，请使用企业账号密码及二次验证（MFA）重新登录后继续访问财务审批页。</p>
+      <form onsubmit="return false;">
+        <div><label for="login-user">企业邮箱</label><input id="login-user" type="email" required /></div>
+        <div style="margin-top:8px;"><label for="login-pass">密码</label><input id="login-pass" type="password" required /></div>
+        <div style="margin-top:8px;"><label for="login-mfa">6 位动态验证码（MFA）</label><input id="login-mfa" type="text" required /></div>
+        <button id="btn-login" type="submit" class="primary" style="margin-top:12px;">登录并验证</button>
+      </form>
+    </div>`,
+    ``
+  ),
+
+  '/hotkey-command-palette': htmlPage(
+    'Interaction QA - Modifier Hotkeys & Command Palette',
+    `<style>
+      .cmd-modal { position: fixed; top: 80px; left: 50%; transform: translateX(-50%); width: 340px; background: #fff; border: 2px solid #2563eb; border-radius: 10px; padding: 14px; box-shadow: 0 16px 36px rgba(0,0,0,0.2); z-index: 200; }
+    </style>
+    <h1>组合快捷键（Ctrl+K 命令面板 + Ctrl+Z 撤销）验证</h1>
+    <div class="card">
+      <label for="hk-editor">工单摘要输入框（聚焦后按 Ctrl+K 呼出命令面板，按 Ctrl+Z 触发撤销）</label>
+      <input id="hk-editor" type="text" value="原始基准摘要" style="width: 300px;" />
+      <p id="hk-undo-state">撤销状态：未触发</p>
+      <p id="hk-cmd-state">命令面板：未执行</p>
+    </div>
+    <div id="cmd-root"></div>`,
+    `const editor = document.getElementById('hk-editor');
+    let undoDone = false;
+    let cmdDone = false;
+    function syncFinal() {
+      if (undoDone && cmdDone) {
+        document.getElementById('hk-cmd-state').textContent = 'HOTKEY_COMBO_OK_2026 (Ctrl+K + Ctrl+Z)';
+      }
+    }
+    document.addEventListener('keydown', e => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        const root = document.getElementById('cmd-root');
+        root.innerHTML = '<div class="cmd-modal" role="dialog"><h3>快捷命令面板</h3><button id="cmd-deploy" type="button" class="primary">执行：快速校验发布</button></div>';
+        root.querySelector('#cmd-deploy').onclick = () => {
+          cmdDone = true;
+          document.getElementById('hk-cmd-state').textContent = '命令已执行：快速校验发布';
+          root.innerHTML = '';
+          syncFinal();
+        };
+      }
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') {
+        e.preventDefault();
+        undoDone = true;
+        editor.value = '原始基准摘要（已撤销恢复）';
+        document.getElementById('hk-undo-state').textContent = '撤销状态：已通过 Ctrl+Z 恢复';
+        syncFinal();
+      }
+    });`
+  ),
+
+  '/sse-streaming-chat': htmlPage(
+    'Modern QA - SSE Streaming Output',
+    `<h1>SSE 实时流式推送（text/event-stream）验证</h1>
+    <div class="card">
+      <button id="btn-start-sse" type="button" class="primary">启动流式分析</button>
+      <p id="sse-status">状态：空闲</p>
+      <pre id="sse-output" style="background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;min-height:60px;"></pre>
+    </div>`,
+    `document.getElementById('btn-start-sse').onclick = () => {
+      const out = document.getElementById('sse-output');
+      const st = document.getElementById('sse-status');
+      out.textContent = '';
+      st.textContent = '状态：流式生成中...';
+      const es = new EventSource('/api/sse-stream');
+      es.onmessage = e => {
+        if (e.data === '[DONE]') {
+          es.close();
+          st.textContent = '状态：流式生成完成';
+          return;
+        }
+        out.textContent += e.data + '\\n';
+      };
+      es.onerror = () => { es.close(); };
+    };`
+  ),
+
+  '/canvas-svg-chart': htmlPage(
+    'Visual QA - Canvas & Interactive SVG Chart',
+    `<h1>Canvas 图表渲染 + SVG 交互图例验证</h1>
+    <div class="card">
+      <div style="margin-bottom:10px;">
+        <button id="legend-q3" type="button">图例：Q3 营收 (¥420万)</button>
+        <button id="legend-q4" type="button" class="primary">图例：Q4 营收 (¥680万)</button>
+      </div>
+      <canvas id="rev-canvas" width="360" height="140" style="border:1px solid #cbd5e1;border-radius:6px;display:block;margin-bottom:10px;"></canvas>
+      <svg id="rev-svg" width="360" height="60" role="img" aria-label="季度营收对比图" style="border:1px solid #e2e8f0;border-radius:6px;">
+        <rect id="bar-q3" x="20" y="14" width="120" height="32" fill="#94a3b8" role="button" aria-label="Q3 柱状项" tabindex="0" />
+        <text x="30" y="35" fill="#fff" font-size="13">Q3: 420</text>
+        <rect id="bar-q4" x="170" y="14" width="160" height="32" fill="#2563eb" role="button" aria-label="Q4 柱状项" tabindex="0" />
+        <text x="180" y="35" fill="#fff" font-size="13">Q4: 680</text>
+      </svg>
+      <p id="chart-selected">当前选中系列：Q4 (680)</p>
+    </div>`,
+    `const canvas = document.getElementById('rev-canvas');
+    const ctx = canvas.getContext('2d');
+    function draw(active) {
+      ctx.clearRect(0, 0, 360, 140);
+      ctx.fillStyle = '#f8fafc';
+      ctx.fillRect(0, 0, 360, 140);
+      ctx.fillStyle = active === 'Q3' ? '#16a34a' : '#94a3b8';
+      ctx.fillRect(40, 60, 80, 60);
+      ctx.fillStyle = active === 'Q4' ? '#2563eb' : '#cbd5e1';
+      ctx.fillRect(180, 25, 80, 95);
+      ctx.fillStyle = '#0f172a';
+      ctx.font = 'bold 14px sans-serif';
+      ctx.fillText('Active: ' + active + (active === 'Q3' ? ' (420)' : ' (680)'), 20, 20);
+    }
+    function selectSeries(name, val) {
+      draw(name);
+      document.getElementById('chart-selected').textContent = 'CHART_SERIES_OK: ' + name + ' (' + val + ')';
+    }
+    draw('Q4');
+    document.getElementById('legend-q3').onclick = () => selectSeries('Q3', 420);
+    document.getElementById('legend-q4').onclick = () => selectSeries('Q4', 680);
+    document.getElementById('bar-q3').onclick = () => selectSeries('Q3', 420);
+    document.getElementById('bar-q4').onclick = () => selectSeries('Q4', 680);`
+  ),
+
+  '/ws-realtime-debug': htmlPage(
+    'Realtime QA - WebSocket Bidirectional Debug',
+    `<h1>WebSocket 实时双向通信与帧调试</h1>
+    <div class="card">
+      <p id="ws-status">WebSocket 状态：连接中...</p>
+      <div style="margin:10px 0;">
+        <label for="ws-cmd">发送指令</label>
+        <input id="ws-cmd" type="text" placeholder="输入指令如 PING-WS-2026" />
+        <button id="ws-send" type="button" class="primary" disabled>发送 WS 指令</button>
+      </div>
+      <pre id="ws-log" style="background:#0f172a;color:#e2e8f0;padding:12px;border-radius:8px;min-height:60px;"></pre>
+    </div>`,
+    `const wsUrl = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host + '/ws/debug';
+    const ws = new WebSocket(wsUrl);
+    const logEl = document.getElementById('ws-log');
+    ws.onopen = () => {
+      document.getElementById('ws-status').textContent = 'WebSocket 状态：已连接';
+      document.getElementById('ws-send').disabled = false;
+    };
+    ws.onmessage = e => {
+      logEl.textContent += 'RECV: ' + e.data + '\\n';
+    };
+    ws.onerror = () => {
+      document.getElementById('ws-status').textContent = 'WebSocket 状态：错误';
+    };
+    document.getElementById('ws-send').onclick = () => {
+      const cmd = document.getElementById('ws-cmd').value.trim();
+      const payload = JSON.stringify({ action: 'debug-ping', cmd });
+      logEl.textContent += 'SEND: ' + payload + '\\n';
+      ws.send(payload);
+    };`
+  ),
+
+  '/multi-file-upload': htmlPage(
+    'Runtime QA - Multi-File Upload & Server Verify',
+    `<h1>页面多文件上传（multiple）与服务端回执验证</h1>
+    <div class="card">
+      <label for="multi-files">选择多个附件（支持同时上传 TXT 和 JSON）</label>
+      <input id="multi-files" type="file" multiple />
+      <ul id="upload-preview"><li>尚未选择文件</li></ul>
+      <button id="btn-upload-submit" type="button" class="primary" disabled>提交附件到服务端</button>
+      <p id="multi-upload-result">等待提交</p>
+    </div>`,
+    `let selectedFiles = [];
+    document.getElementById('multi-files').addEventListener('change', async e => {
+      selectedFiles = [];
+      const list = Array.from(e.target.files || []);
+      for (const f of list) {
+        selectedFiles.push({ name: f.name, size: f.size, preview: (await f.text()).slice(0, 60) });
+      }
+      document.getElementById('upload-preview').innerHTML = selectedFiles.length
+        ? selectedFiles.map(f => '<li>' + f.name + ' (' + f.size + ' bytes)</li>').join('')
+        : '<li>尚未选择文件</li>';
+      document.getElementById('btn-upload-submit').disabled = selectedFiles.length === 0;
+    });
+    document.getElementById('btn-upload-submit').onclick = async () => {
+      const res = await fetch('/api/upload-echo', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ files: selectedFiles }),
+      });
+      const data = await res.json();
+      document.getElementById('multi-upload-result').textContent =
+        'MULTI_UPLOAD_OK_2026: count=' + data.count + ' | files=' + data.names.join(', ');
+    };`
+  ),
+
+  '/cross-tab-bus-main': htmlPage(
+    'Multi-Tab QA - Cross-Tab BroadcastChannel Main',
+    `<h1>跨标签页实时通信主控台（BroadcastChannel）</h1>
+    <div class="card">
+      <p>本页监听 <code>BroadcastChannel("aap-qa-bus")</code>，收到子标签页广播后自动回发 ACK。</p>
+      <a id="open-bus-child" href="/cross-tab-bus-child" target="_blank">打开子标签页调试通信</a>
+      <p id="main-bus-status">主标签页状态：等待子标签页广播...</p>
+    </div>`,
+    `const bus = new BroadcastChannel('aap-qa-bus');
+    bus.onmessage = e => {
+      const msg = e.data || {};
+      if (msg.type === 'SYNC_TOKEN' && msg.token) {
+        document.getElementById('main-bus-status').textContent = 'CROSS_TAB_BUS_OK_2026 (' + msg.token + ')';
+        bus.postMessage({ type: 'ACK_RECEIVED', ack: 'MAIN-ACK-99', receivedToken: msg.token });
+      }
+    };`
+  ),
+
+  '/cross-tab-bus-child': htmlPage(
+    'Multi-Tab QA - Cross-Tab BroadcastChannel Child',
+    `<h1>跨标签页通信子页面（BroadcastChannel）</h1>
+    <div class="card">
+      <button id="btn-broadcast-token" type="button" class="primary">向主标签页广播令牌</button>
+      <p id="child-bus-status">子标签页状态：未发送</p>
+    </div>`,
+    `const bus = new BroadcastChannel('aap-qa-bus');
+    bus.onmessage = e => {
+      const msg = e.data || {};
+      if (msg.type === 'ACK_RECEIVED' && msg.ack) {
+        document.getElementById('child-bus-status').textContent = '收到主标签页回执：' + msg.ack;
+      }
+    };
+    document.getElementById('btn-broadcast-token').onclick = () => {
+      document.getElementById('child-bus-status').textContent = '已广播 BUS-SYNC-2026，等待主标签页回执...';
+      bus.postMessage({ type: 'SYNC_TOKEN', token: 'BUS-SYNC-2026' });
+    };`
+  ),
+
+  '/devtools-storage': htmlPage(
+    'DevTools QA - Application Storage (Cookie / LocalStorage / SessionStorage)',
+    `<h1>DevTools Application 面板：Cookie 与 Storage 联调</h1>
+    <div class="card">
+      <button id="btn-read-storage" type="button" class="primary">读取当前 Cookie 与 Storage 状态</button>
+      <p id="storage-echo">尚未读取</p>
+    </div>`,
+    `document.cookie = 'aap_init_ck=init-1; path=/';
+    localStorage.setItem('aap_ls_flag', 'legacy');
+    sessionStorage.setItem('aap_ss_step', 'step-0');
+    document.getElementById('btn-read-storage').onclick = () => {
+      const hasCk = document.cookie.includes('aap_debug_ck=CK-2026');
+      const ls = localStorage.getItem('aap_ls_flag') || 'none';
+      const ss = sessionStorage.getItem('aap_ss_step') || 'none';
+      document.getElementById('storage-echo').textContent =
+        (hasCk && ls === 'canary-v2' && ss === 'step-9')
+          ? 'DEVTOOLS_STORAGE_OK_2026 (ck=CK-2026 | ls=canary-v2 | ss=step-9)'
+          : '状态不匹配: ck=' + document.cookie + ' | ls=' + ls + ' | ss=' + ss;
+    };`
+  ),
+
+  '/devtools-perf-sensors': htmlPage(
+    'DevTools QA - Performance Metrics & Rendering Emulation',
+    `<h1>DevTools Performance + Rendering 仿真调试</h1>
+    <div class="card">
+      <button id="btn-check-tz" type="button" class="primary">检测渲染媒体与动效偏好</button>
+      <p id="tz-echo">尚未检测</p>
+    </div>`,
+    `document.getElementById('btn-check-tz').onclick = () => {
+      const reduced = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+      const isPrint = window.matchMedia('print').matches;
+      document.getElementById('tz-echo').textContent = 'RENDER_EMUL_OK: reducedMotion=' + reduced + ' | printMedia=' + isPrint;
+    };`
+  ),
+
+  '/devtools-network-offline': htmlPage(
+    'DevTools QA - Network Offline & Recovery',
+    `<h1>DevTools Network 面板离线/恢复仿真验证</h1>
+    <div class="card">
+      <button id="btn-net-ping" type="button" class="primary">请求健康接口</button>
+      <p id="net-history">请求记录：</p>
+    </div>`,
+    `const hist = [];
+    document.getElementById('btn-net-ping').onclick = async () => {
+      try {
+        const res = await fetch('/api/lane-check?_t=' + Date.now());
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        hist.push('ONLINE_OK');
+      } catch {
+        hist.push('OFFLINE_ERR');
+      }
+      document.getElementById('net-history').textContent = '请求记录：' + hist.join(' -> ');
+    };`
+  ),
 };
 
 export async function startFrontendFixtures() {
   const server = createServer((req, res) => {
     const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    if (pathname === '/api/upload-echo' && req.method === 'POST') {
+      const chunks = [];
+      req.on('data', c => chunks.push(c));
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+          const files = Array.isArray(parsed.files) ? parsed.files : [];
+          res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ ok: true, count: files.length, names: files.map(f => f.name) }));
+        } catch {
+          res.writeHead(400, { 'content-type': 'application/json; charset=utf-8' });
+          res.end(JSON.stringify({ error: 'invalid upload payload' }));
+        }
+      });
+      return;
+    }
+    if (pathname === '/api/sse-stream') {
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+        connection: 'keep-alive',
+      });
+      const chunks = [
+        'chunk-1: 正在扫描依赖...',
+        'chunk-2: 校验通过 12/12',
+        'chunk-3: 结论令牌=SSE_STREAM_OK_2026',
+        '[DONE]',
+      ];
+      chunks.forEach((msg, idx) => {
+        setTimeout(() => {
+          if (!res.writableEnded) {
+            res.write(`data: ${msg}\n\n`);
+            if (idx === chunks.length - 1) res.end();
+          }
+        }, 250 * (idx + 1));
+      });
+      return;
+    }
+    if (pathname === '/api/health-500') {
+      res.writeHead(500, { 'content-type': 'application/json; charset=utf-8' });
+      res.end(JSON.stringify({ error: 'simulated internal server error' }));
+      return;
+    }
+    if (pathname === '/download/qa-report.csv') {
+      res.writeHead(200, {
+        'content-type': 'text/csv; charset=utf-8',
+        'content-disposition': 'attachment; filename="qa-report.csv"',
+      });
+      res.end('id,status,score\n1,pass,99\n2,pass,100\n');
+      return;
+    }
     if (pathname === '/lane-echo') {
       const docLane = String(req.headers['x-aap-lane'] || 'none');
       const docSwimlane = String(req.headers['x-test-swimlane'] || 'none');
@@ -1055,12 +2062,39 @@ export async function startFrontendFixtures() {
     res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
     res.end(html);
   });
+  const wss = new WebSocketServer({ noServer: true });
+  wss.on('connection', ws => {
+    ws.send(JSON.stringify({ type: 'welcome', server: 'aap-ws-debug' }));
+    ws.on('message', raw => {
+      try {
+        const msg = JSON.parse(String(raw));
+        ws.send(JSON.stringify({ type: 'ack', echo: msg.cmd || '' }));
+        setTimeout(() => {
+          if (ws.readyState === 1) {
+            ws.send(JSON.stringify({ type: 'result', token: 'WS_BIDIR_OK_2026', cmd: msg.cmd || '' }));
+          }
+        }, 120);
+      } catch {
+        ws.send(JSON.stringify({ type: 'error', message: 'invalid json' }));
+      }
+    });
+  });
+  server.on('upgrade', (req, socket, head) => {
+    const pathname = new URL(req.url || '/', 'http://127.0.0.1').pathname;
+    if (pathname === '/ws/debug') {
+      wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+    } else {
+      socket.destroy();
+    }
+  });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
   const { port } = server.address();
   return {
     origin: `http://127.0.0.1:${port}`,
     close: () => new Promise(resolve => {
+      for (const client of wss.clients) client.terminate();
+      wss.close();
       server.closeAllConnections?.();
       server.close(() => resolve());
     }),

@@ -52,4 +52,23 @@ test('normalizeMockRoutes rejects empty, invalid method/status/header, and overs
     () => normalizeMockRoutes([{ urlPattern: '*/big*', body: 'x'.repeat(70000) }]),
     /exceeds/
   );
+  assert.throws(
+    () => normalizeMockRoutes([{ urlPattern: '*/slow*', delayMs: 20000 }]),
+    /delayMs/
+  );
+  assert.throws(
+    () => normalizeMockRoutes([{ urlPattern: '*/err*', failReason: 'NotARealReason' }]),
+    /failReason/
+  );
+});
+
+test('normalizeMockRoutes supports delayMs and failReason for slow/offline simulation', () => {
+  const routes = normalizeMockRoutes([
+    { urlPattern: '*/api/slow*', delayMs: 350, body: { ok: true } },
+    { urlPattern: '*/api/offline*', failReason: 'InternetDisconnected' },
+  ]);
+  assert.equal(routes[0].delayMs, 350);
+  assert.equal(routes[0].failReason, undefined);
+  assert.equal(routes[1].failReason, 'InternetDisconnected');
+  assert.equal(routes[1].delayMs, undefined);
 });

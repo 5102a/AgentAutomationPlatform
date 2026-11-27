@@ -125,10 +125,34 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   if (!valid()) return 'stale';
   if (op === 'scroll') {
     if (element instanceof Element) {
-      element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-      const scrollable = element.scrollHeight > element.clientHeight || element.scrollWidth > element.clientWidth;
-      if (scrollable) element.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
-      else window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+      const ownerWin = (element.ownerDocument || document).defaultView || window;
+      const isScrollable = el => {
+        if (!el || el === document.body || el === document.documentElement) return false;
+        const cs = ownerWin.getComputedStyle(el);
+        const canY = /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1;
+        const canX = /(auto|scroll|overlay)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 1;
+        return (deltaY !== 0 && canY) || (deltaX !== 0 && canX) || (canY || canX);
+      };
+      let scroller = element;
+      while (scroller && !isScrollable(scroller)) {
+        scroller = scroller.parentElement;
+      }
+      if (!scroller) {
+        const nested = Array.from(element.querySelectorAll('*')).filter(isScrollable);
+        if (nested.length === 1) scroller = nested[0];
+      }
+      if (scroller) {
+        scroller.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        const beforeTop = scroller.scrollTop;
+        const beforeLeft = scroller.scrollLeft;
+        scroller.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+        if (scroller.scrollTop !== beforeTop || scroller.scrollLeft !== beforeLeft) {
+          scroller.dispatchEvent(new ownerWin.Event('scroll', { bubbles: false }));
+        }
+      } else {
+        element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+      }
     } else {
       window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
     }
@@ -155,10 +179,23 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     if (!(element instanceof ownerWin.HTMLElement) && !(element instanceof ownerWin.SVGElement)) return 'blocked';
     if (element.matches(':disabled') || element.closest('[inert]') || !element.getClientRects().length) return 'blocked';
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    const rect = element.getBoundingClientRect();
-    const cx = rect.left + rect.width / 2;
-    const cy = rect.top + rect.height / 2;
-    const hit = deepElementFromPoint(ownerDoc, cx, cy);
+    let rect = element.getBoundingClientRect();
+    let cx = rect.left + rect.width / 2;
+    let cy = rect.top + rect.height / 2;
+    let hit = deepElementFromPoint(ownerDoc, cx, cy);
+    // 若中心点被 sticky/fixed 顶栏或底栏遮挡，自动微调视口滚动避让一次
+    if (hit && !element.contains(hit)) {
+      const hitCs = ownerWin.getComputedStyle(hit);
+      if (hitCs.position === 'sticky' || hitCs.position === 'fixed' || hit.closest?.('[style*="sticky"],[style*="fixed"]')) {
+        const hitRect = hit.getBoundingClientRect();
+        const shift = hitRect.top < ownerWin.innerHeight / 2 ? -(hitRect.height + 24) : (hitRect.height + 24);
+        ownerWin.scrollBy({ top: shift, behavior: 'instant' });
+        rect = element.getBoundingClientRect();
+        cx = rect.left + rect.width / 2;
+        cy = rect.top + rect.height / 2;
+        hit = deepElementFromPoint(ownerDoc, cx, cy);
+      }
+    }
     if (!hit || !element.contains(hit) || typeof element.click !== 'function') return 'blocked';
     if (!valid()) return 'stale';
     if (op === 'right_click') {
@@ -245,7 +282,21 @@ export function targetXPath(xpath) {
 }
 
 function keyMeta(key) {
-  const k = String(key || '');
+  const raw = String(key || '').trim();
+  const parts = raw.split('+').map(p => p.trim()).filter(Boolean);
+  const modifiers = { ctrlKey: false, metaKey: false, altKey: false, shiftKey: false };
+  let mainKey = raw;
+  if (parts.length > 1) {
+    mainKey = parts[parts.length - 1];
+    for (const mod of parts.slice(0, -1)) {
+      const lower = mod.toLowerCase();
+      if (lower === 'control' || lower === 'ctrl') modifiers.ctrlKey = true;
+      else if (lower === 'meta' || lower === 'cmd' || lower === 'command') modifiers.metaKey = true;
+      else if (lower === 'alt' || lower === 'option') modifiers.altKey = true;
+      else if (lower === 'shift') modifiers.shiftKey = true;
+    }
+  }
+  const k = mainKey;
   const map = {
     Enter: { key: 'Enter', code: 'Enter', keyCode: 13 },
     Escape: { key: 'Escape', code: 'Escape', keyCode: 27 },
@@ -259,13 +310,13 @@ function keyMeta(key) {
     Space: { key: ' ', code: 'Space', keyCode: 32 },
     ' ': { key: ' ', code: 'Space', keyCode: 32 },
   };
-  if (map[k]) return map[k];
+  if (map[k]) return { ...map[k], ...modifiers };
   if (k.length === 1) {
     const upper = k.toUpperCase();
     const code = /^[A-Z]$/.test(upper) ? `Key${upper}` : /^[0-9]$/.test(k) ? `Digit${k}` : '';
-    return { key: k, code, keyCode: upper.charCodeAt(0) };
+    return { key: k, code, keyCode: upper.charCodeAt(0), ...modifiers };
   }
-  return { key: k, code: k, keyCode: 0 };
+  return { key: k, code: k, keyCode: 0, ...modifiers };
 }
 
 export async function guardedSnapshotAction(page, identity, target, action, marker, locator) {
@@ -282,7 +333,28 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
     const pinned = locator(isCrossBoundaryTarget ? ('xpath=' + target.xpath) : ("xpath=//*[@data-aap-action-target='" + marker + "']"));
     switch (action.op) {
       case 'hover': await pinned.hover(); break;
-      case 'fill': await pinned.fill(action.value); break;
+      case 'fill': {
+        const isCE = await page.evaluate(marker => {
+          const guard = globalThis[Symbol.for('aap.action.guard')];
+          const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+          return Boolean(el && el.isContentEditable);
+        }, marker);
+        if (isCE) {
+          await page.evaluate(({ marker, value }) => {
+            const guard = globalThis[Symbol.for('aap.action.guard')];
+            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            if (!el) return;
+            el.focus?.({ preventScroll: true });
+            el.textContent = value;
+            el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
+            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }, { marker, value: action.value });
+        } else {
+          await pinned.fill(action.value);
+        }
+        break;
+      }
       case 'type': await pinned.type(action.text, { delay: action.delay }); break;
       case 'select': await pinned.selectOption(action.values); break;
       case 'press': {
@@ -310,6 +382,10 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
             code: meta.code,
             keyCode: meta.keyCode,
             which: meta.keyCode,
+            ctrlKey: Boolean(meta.ctrlKey),
+            metaKey: Boolean(meta.metaKey),
+            altKey: Boolean(meta.altKey),
+            shiftKey: Boolean(meta.shiftKey),
             bubbles: true,
             cancelable: true,
             composed: true,

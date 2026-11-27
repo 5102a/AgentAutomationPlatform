@@ -39,7 +39,7 @@ test('task opens in an inactive tab and filters front activation', async () => {
   await respond(port, { id: 2, task: 'tab', op: 'command', method: 'Page.bringToFront' });
   assert.equal(created[0]?.active, false);
   assert.equal(created[0]?.windowId, 3);
-  assert.deepEqual(commands, ['Target.getTargetInfo']);
+  assert.deepEqual(commands, ['Page.enable', 'Runtime.enable', 'Network.enable', 'Target.getTargetInfo']);
   assert.equal(replies[1]?.error, undefined);
   assert.equal(replies[1]?.id, 2);
   window = undefined;
@@ -118,12 +118,15 @@ test('lane tabs install scoped headers before navigation and worker resume, then
   const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port });
   const laneHeaders = { 'x-test-lane': 'temporary' };
   await respond(port, { id: 1, task: 'lane', op: 'open', laneHeaders });
-  assert.deepEqual(calls.map(([method]) => method), ['Network.enable', 'Network.setExtraHTTPHeaders', 'Target.setAutoAttach', 'Target.getTargetInfo']);
+  assert.deepEqual(calls.map(([method]) => method), [
+    'Page.enable', 'Runtime.enable', 'Network.enable',
+    'Network.enable', 'Network.setExtraHTTPHeaders', 'Target.setAutoAttach', 'Target.getTargetInfo',
+  ]);
   const worker = { sessionId: 'child', targetInfo: { type: 'worker' }, waitingForDebugger: true };
   onDebugEvent({ tabId: 9 }, 'Target.attachedToTarget', worker);
   assert.equal(replies.some(reply => reply.type === 'event'), false);
   await new Promise(resolve => setImmediate(resolve));
-  assert.deepEqual(calls.slice(4).map(([method, child]) => [method, child]), [
+  assert.deepEqual(calls.slice(7).map(([method, child]) => [method, child]), [
     ['Network.enable', 'child'], ['Network.setExtraHTTPHeaders', 'child'], ['Target.setAutoAttach', 'child'], ['Runtime.runIfWaitingForDebugger', 'child'],
   ]);
   assert.equal(replies.at(-1).method, 'Target.attachedToTarget');
@@ -133,7 +136,7 @@ test('lane tabs install scoped headers before navigation and worker resume, then
   await respond(port, { id: 2, task: 'lane', op: 'command', method: 'Network.setExtraHTTPHeaders', params: { headers: {} } });
   assert.match(replies.at(-1).error, /Command unavailable/);
   await respond(port, { id: 3, task: 'lane', op: 'close', keepOpen: true });
-  assert.deepEqual(calls.slice(8), [
+  assert.deepEqual(calls.slice(11), [
     ['Network.setExtraHTTPHeaders', undefined, '{}'], ['Network.setExtraHTTPHeaders', 'child', '{}'], ['detach'],
   ]);
 
@@ -145,7 +148,7 @@ test('lane tabs install scoped headers before navigation and worker resume, then
   const closing = respond(port, { id: 5, task: 'cancelled', op: 'close' });
   created.resolve({ id: 10, windowId: 1 });
   await Promise.all([opening, closing]);
-  assert.deepEqual(calls.slice(11), [['remove', 10]]);
+  assert.deepEqual(calls.slice(14), [['remove', 10]]);
   assert.match(replies.find(reply => reply.id === 4).error, /closed before opening/);
 });
 

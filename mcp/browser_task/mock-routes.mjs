@@ -1,5 +1,10 @@
 export const maxMockRoutesBytes = 65536;
 export const maxMockRoutesCount = 20;
+export const allowedMockFailReasons = new Set([
+  'Failed', 'Aborted', 'TimedOut', 'AccessDenied', 'ConnectionClosed',
+  'ConnectionReset', 'ConnectionRefused', 'ConnectionAborted', 'ConnectionFailed',
+  'NameNotResolved', 'InternetDisconnected',
+]);
 
 function isPlainObject(value) {
   return value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
@@ -18,6 +23,14 @@ export function normalizeMockRoutes(value) {
     const method = route.method === undefined ? undefined : String(route.method).trim().toUpperCase();
     if (method !== undefined && !/^(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)$/.test(method)) {
       throw new Error(`mockRoutes[${idx}].method is invalid: ${route.method}`);
+    }
+    const delayMs = route.delayMs === undefined ? undefined : Number(route.delayMs);
+    if (delayMs !== undefined && (!Number.isInteger(delayMs) || delayMs < 0 || delayMs > 15_000)) {
+      throw new Error(`mockRoutes[${idx}].delayMs must be an integer between 0 and 15000.`);
+    }
+    const failReason = route.failReason === undefined ? undefined : String(route.failReason).trim();
+    if (failReason !== undefined && !allowedMockFailReasons.has(failReason)) {
+      throw new Error(`mockRoutes[${idx}].failReason is invalid: ${route.failReason}`);
     }
     const status = route.status === undefined ? 200 : Number(route.status);
     if (!Number.isInteger(status) || status < 100 || status > 599) {
@@ -44,6 +57,8 @@ export function normalizeMockRoutes(value) {
     return {
       urlPattern,
       ...(method ? { method } : {}),
+      ...(delayMs ? { delayMs } : {}),
+      ...(failReason ? { failReason } : {}),
       status,
       headers,
       body: bodyText,

@@ -1,6 +1,7 @@
 import { randomUUID, randomBytes, timingSafeEqual } from 'node:crypto';
 import { once } from 'node:events';
-import { rm } from 'node:fs/promises';
+import { mkdir, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { maxLaneHeadersBytes, normalizeLaneHeaders } from './lane-headers.mjs';
@@ -257,12 +258,106 @@ async function handleNative(message) {
   const task = tasks.get(message.task);
   if (!task) return;
   if (message.type === 'event') {
+    if (message.method === 'AAP.screencastFrame') {
+      const rec = task.recording;
+      if (rec && rec.active && typeof message.params?.data === 'string') {
+        const now = Date.now();
+        if (now - rec.startedAt >= rec.maxDurationMs) {
+          rec.active = false;
+          rec.truncatedByLimit = true;
+          clearTimeout(rec.timer);
+          void extension('stop_recording', task.id).catch(() => {});
+        } else if (rec.frames.length < 3600) {
+          const seq = ++rec.seq;
+          const file = path.join(rec.framesDir, `frame-${String(seq).padStart(5, '0')}.jpg`);
+          const timestampMs = now;
+          const entry = { file, timestampMs };
+          rec.frames.push(entry);
+          const buf = Buffer.from(message.params.data, 'base64');
+          rec.writeChain = rec.writeChain.then(() => writeFile(file, buf)).catch(() => {});
+        }
+      }
+      return;
+    }
+    recordDiagnosticEvent(task, message.method, message.params);
     sendCdp(task, { method: message.method, params: message.params, sessionId: message.sessionId || task.session });
   } else if (message.type === 'detached') {
     task.detached = true;
     task.detachReason = typeof message.reason === 'string' ? message.reason : 'unknown';
     task.cleanupUnverified = message.cleanupUnverified === true;
     sendCdp(task, { method: 'Target.detachedFromTarget', params: { targetId: task.target?.targetId, sessionId: task.session } });
+  }
+}
+
+function pushBounded(list, item, max = 50) {
+  if (list.length < max) list.push(item);
+}
+
+function recordDiagnosticEvent(task, method, params) {
+  if (!task.diagnostics || !params) return;
+  const diag = task.diagnostics;
+  if (method === 'Runtime.consoleAPICalled') {
+    if (params.type === 'error' || params.type === 'assert') {
+      const text = (params.args || []).map(a => a.value ?? a.description ?? a.type ?? '').join(' ').trim().slice(0, 500);
+      pushBounded(diag.consoleErrors, { type: params.type, text, timestamp: Date.now() });
+    }
+  } else if (method === 'Runtime.exceptionThrown') {
+    const details = params.exceptionDetails || {};
+    const text = details.exception?.description || details.text || 'Uncaught exception';
+    pushBounded(diag.pageErrors, {
+      text: String(text).slice(0, 500),
+      url: details.url || undefined,
+      lineNumber: details.lineNumber,
+      timestamp: Date.now(),
+    });
+  } else if (method === 'Network.responseReceived') {
+    const status = params.response?.status;
+    if (typeof status === 'number' && status >= 400) {
+      pushBounded(diag.failedRequests, {
+        url: String(params.response?.url || '').slice(0, 500),
+        status,
+        statusText: params.response?.statusText || '',
+        type: params.type || undefined,
+        timestamp: Date.now(),
+      });
+    }
+  } else if (method === 'Network.loadingFailed') {
+    if (!params.canceled) {
+      pushBounded(diag.failedRequests, {
+        requestId: params.requestId,
+        errorText: params.errorText || 'Loading failed',
+        type: params.type || undefined,
+        timestamp: Date.now(),
+      });
+    }
+  } else if (method === 'Network.webSocketFrameSent' || method === 'Network.webSocketFrameReceived') {
+    diag.webSocketFrames ??= [];
+    pushBounded(diag.webSocketFrames, {
+      direction: method === 'Network.webSocketFrameSent' ? 'sent' : 'received',
+      requestId: params.requestId,
+      opcode: params.response?.opcode,
+      payloadData: String(params.response?.payloadData || '').slice(0, 500),
+      timestamp: Date.now(),
+    });
+  } else if (method === 'AAP.dialogHandled') {
+    pushBounded(diag.dialogs, { ...params, timestamp: Date.now() });
+  } else if (method === 'AAP.mockRequestCaptured') {
+    pushBounded(diag.capturedRequests, { ...params, timestamp: Date.now() });
+  } else if (method === 'Page.downloadWillBegin') {
+    pushBounded(diag.downloads, {
+      guid: params.guid,
+      url: String(params.url || '').slice(0, 500),
+      suggestedFilename: params.suggestedFilename || '',
+      state: 'inProgress',
+      timestamp: Date.now(),
+    });
+  } else if (method === 'Page.downloadProgress') {
+    const existing = diag.downloads.find(d => d.guid === params.guid);
+    if (existing) {
+      existing.state = params.state || existing.state;
+      existing.receivedBytes = params.receivedBytes;
+      existing.totalBytes = params.totalBytes;
+    }
   }
 }
 
@@ -283,7 +378,7 @@ async function closeTask(task, keepOpen) {
 }
 
 async function cdp(task, { method, params, sessionId }) {
-  if (method === 'Page.bringToFront' || method === 'Target.activateTarget' || !sessionId && method === 'Browser.close') return {};
+  if ((method === 'Page.bringToFront' && !task.foreground) || method === 'Target.activateTarget' || !sessionId && method === 'Browser.close') return {};
   if (task.detached || task.finish) throw new Error('The task tab is no longer connected.' + (task.detachReason ? ` (${task.detachReason})` : ''));
   if (sessionId) {
     return extension('command', task.id, { method, params, sessionId: sessionId === task.session ? undefined : sessionId });
@@ -334,10 +429,13 @@ async function taskOptions(req) {
     for await (const part of req) parts.push(part);
     const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
-    const allowedKeys = new Set(['laneHeaders', 'mockRoutes']);
+    const allowedKeys = new Set(['laneHeaders', 'mockRoutes', 'foreground', 'dialogPolicy', 'downloadDir']);
     if (Object.keys(body).some(k => !allowedKeys.has(k))) throw new Error();
     let laneHeaders;
     let mockRoutes;
+    let foreground = false;
+    let dialogPolicy;
+    let downloadDir;
     if (body.laneHeaders !== undefined) {
       if (!supportsLaneHeaders) throw new Error('Lane headers unsupported by extension.');
       laneHeaders = normalizeLaneHeaders(body.laneHeaders);
@@ -346,7 +444,21 @@ async function taskOptions(req) {
       if (!supportsMockRoutes) throw new Error('Mock routes unsupported by extension.');
       mockRoutes = normalizeMockRoutes(body.mockRoutes);
     }
-    return { laneHeaders, mockRoutes };
+    if (body.foreground !== undefined) {
+      if (typeof body.foreground !== 'boolean') throw new Error('foreground must be a boolean.');
+      foreground = body.foreground;
+    }
+    if (body.dialogPolicy !== undefined) {
+      if (body.dialogPolicy !== 'accept' && body.dialogPolicy !== 'dismiss') throw new Error('dialogPolicy must be accept or dismiss.');
+      dialogPolicy = body.dialogPolicy;
+    }
+    if (body.downloadDir !== undefined) {
+      if (typeof body.downloadDir !== 'string' || body.downloadDir.length === 0 || body.downloadDir.length > 512) {
+        throw new Error('downloadDir must be a non-empty string.');
+      }
+      downloadDir = body.downloadDir;
+    }
+    return { laneHeaders, mockRoutes, foreground, dialogPolicy, downloadDir };
   } catch (err) {
     throw new Error(err?.message || 'Invalid task payload.');
   }
@@ -373,8 +485,11 @@ const server = createServer(async (req, res) => {
       if (tasks.size >= 100) return reply(res, 429, { error: 'Too many browser tasks.' });
       let laneHeaders;
       let mockRoutes;
+      let foreground = false;
+      let dialogPolicy;
+      let downloadDir;
       try {
-        ({ laneHeaders, mockRoutes } = await taskOptions(req));
+        ({ laneHeaders, mockRoutes, foreground = false, dialogPolicy, downloadDir } = await taskOptions(req));
       } catch (error) {
         return reply(res, 400, { error: error.message });
       }
@@ -382,14 +497,24 @@ const server = createServer(async (req, res) => {
       if (paired !== binding) return reply(res, 404, {});
       if (tasks.size >= 100) return reply(res, 429, { error: 'Too many browser tasks.' });
       const id = randomUUID();
-      const task = { id, session: randomUUID(), key: randomBytes(32).toString('hex'), lane: Boolean(laneHeaders) };
+      const task = {
+        id,
+        session: randomUUID(),
+        key: randomBytes(32).toString('hex'),
+        lane: Boolean(laneHeaders),
+        foreground,
+        diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
+      };
       tasks.set(id, task);
       if (laneHeaders) res.once('close', () => {
         if (!res.writableFinished) void closeTask(task, false);
       });
       try {
         const { targetInfo } = await extension('open', id, {
-          background: true,
+          background: !foreground,
+          foreground,
+          ...(dialogPolicy && { dialogPolicy }),
+          ...(downloadDir && { downloadDir }),
           ...(laneHeaders && { laneHeaders }),
           ...(mockRoutes && { mockRoutes }),
         });
@@ -403,6 +528,100 @@ const server = createServer(async (req, res) => {
         await closeTask(task, false);
         throw error;
       }
+    }
+    const diagMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/diagnostics$/);
+    if (req.method === 'GET' && diagMatch) {
+      const task = tasks.get(diagMatch[1]);
+      if (!task) return reply(res, 404, { error: 'Task not found.' });
+      return reply(res, 200, task.diagnostics);
+    }
+    const tabsMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/tabs$/);
+    if (req.method === 'GET' && tabsMatch) {
+      const task = tasks.get(tabsMatch[1]);
+      if (!task) return reply(res, 404, { error: 'Task not found.' });
+      const result = await extension('list_tabs', task.id);
+      return reply(res, 200, result);
+    }
+    const switchTabMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/switch-tab$/);
+    if (req.method === 'POST' && switchTabMatch) {
+      const task = tasks.get(switchTabMatch[1]);
+      if (!task) return reply(res, 404, { error: 'Task not found.' });
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      const result = await extension('switch_tab', task.id, { tabId: body.tabId });
+      return reply(res, 200, result);
+    }
+    const openTabMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/open-tab$/);
+    if (req.method === 'POST' && openTabMatch) {
+      const task = tasks.get(openTabMatch[1]);
+      if (!task) return reply(res, 404, { error: 'Task not found.' });
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      const result = await extension('open_tab', task.id, { url: body.url });
+      return reply(res, 200, result);
+    }
+    const dialogMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/dialog$/);
+    if (req.method === 'POST' && dialogMatch) {
+      const task = tasks.get(dialogMatch[1]);
+      if (!task) return reply(res, 404, { error: 'Task not found.' });
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      const result = await extension('set_dialog_handler', task.id, {
+        action: body.action,
+        ...(body.promptText !== undefined ? { promptText: body.promptText } : {}),
+      });
+      return reply(res, 200, result);
+    }
+    const recStartMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/recording\/start$/);
+    if (req.method === 'POST' && recStartMatch) {
+      const task = tasks.get(recStartMatch[1]);
+      if (!task) return reply(res, 404, { error: 'Task not found.' });
+      const parts = [];
+      for await (const part of req) parts.push(part);
+      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      if (typeof body.framesDir !== 'string' || !path.isAbsolute(body.framesDir)) {
+        return reply(res, 400, { error: 'framesDir must be an absolute path.' });
+      }
+      const maxDurationMs = Math.max(5_000, Math.min(300_000, Number(body.maxDurationMs) || 120_000));
+      await mkdir(body.framesDir, { recursive: true });
+      const rec = {
+        active: true,
+        framesDir: body.framesDir,
+        maxDurationMs,
+        startedAt: Date.now(),
+        seq: 0,
+        frames: [],
+        truncatedByLimit: false,
+        writeChain: Promise.resolve(),
+        timer: null,
+      };
+      rec.timer = setTimeout(() => {
+        if (!rec.active) return;
+        rec.active = false;
+        rec.truncatedByLimit = true;
+        void extension('stop_recording', task.id).catch(() => {});
+      }, maxDurationMs);
+      rec.timer.unref?.();
+      task.recording = rec;
+      await extension('start_recording', task.id);
+      return reply(res, 200, { ok: true, maxDurationMs });
+    }
+    const recStopMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/recording\/stop$/);
+    if (req.method === 'POST' && recStopMatch) {
+      const task = tasks.get(recStopMatch[1]);
+      if (!task) return reply(res, 404, { error: 'Task not found.' });
+      const rec = task.recording;
+      if (!rec) return reply(res, 200, { frames: [], durationMs: 0, truncatedByLimit: false });
+      rec.active = false;
+      clearTimeout(rec.timer);
+      await extension('stop_recording', task.id).catch(() => {});
+      await rec.writeChain.catch(() => {});
+      const durationMs = Math.max(0, Date.now() - rec.startedAt);
+      task.recording = null;
+      return reply(res, 200, { frames: rec.frames, durationMs, truncatedByLimit: rec.truncatedByLimit });
     }
     const finish = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/finish$/);
     if (req.method === 'POST' && finish) {

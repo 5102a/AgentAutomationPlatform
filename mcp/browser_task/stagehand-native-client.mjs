@@ -44,13 +44,16 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     await setTimeout(500, undefined, { signal });
   }
   if (!origin) throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile.');
-  const hasPayload = Boolean(config.laneHeaders || config.mockRoutes);
+  const hasPayload = Boolean(config.laneHeaders || config.mockRoutes || config.foreground || config.dialogPolicy || config.downloadDir);
   const payload = {
     ...(config.laneHeaders && { laneHeaders: config.laneHeaders }),
     ...(config.mockRoutes && { mockRoutes: config.mockRoutes }),
+    ...(config.foreground === true && { foreground: true }),
+    ...(config.dialogPolicy && { dialogPolicy: config.dialogPolicy }),
+    ...(config.downloadDir && { downloadDir: config.downloadDir }),
   };
   const response = await fetch(origin + '/tasks', {
-    method: 'POST', headers: { ...headers, 'aap-background': '1',
+    method: 'POST', headers: { ...headers, 'aap-background': config.foreground ? '0' : '1',
       ...(hasPayload && { 'content-type': 'application/json' }) },
     ...(hasPayload && { body: JSON.stringify(payload) }),
     signal,
@@ -59,8 +62,13 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
   if (!response.ok) throw new Error(task.error || 'AAP Stagehand could not create a task.');
   if (!/^[a-f0-9-]{36}$/.test(task.id) || !/^[a-f0-9]{64}$/.test(task.key)) throw new Error('Invalid AAP Stagehand task.');
   let stage, cleanup;
+  let activePage;
   const finish = (keepOpen = false) => cleanup ??= (async () => {
     try {
+      if (keepOpen && activePage && (config.viewport || config.colorScheme)) {
+        if (config.viewport) await activePage.sendCDP('Emulation.clearDeviceMetricsOverride', {}).catch(() => {});
+        if (config.colorScheme) await activePage.sendCDP('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
+      }
       const result = await fetch(origin + '/tasks/' + task.id + '/finish', {
         method: 'POST', headers: { ...headers, 'aap-keep-open': keepOpen ? '1' : '0' }, signal: AbortSignal.timeout(14000),
       });
@@ -71,6 +79,69 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
       await stage?.close().catch(() => {});
     }
   })();
+  const getDiagnostics = async () => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/diagnostics', { headers, signal: AbortSignal.timeout(5000) }).catch(() => null);
+    return res?.ok ? await res.json() : { consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [], downloads: [], capturedRequests: [] };
+  };
+  const listTabs = async () => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/tabs', { headers, signal: AbortSignal.timeout(5000) });
+    if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || 'Could not list task tabs.');
+    return await res.json();
+  };
+  const switchTab = async tabId => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/switch-tab', {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ tabId }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not switch task tab.');
+    return data;
+  };
+  const openTab = async url => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/open-tab', {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ url }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not open task tab.');
+    return data;
+  };
+  const setNextDialog = async ({ action, promptText }) => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/dialog', {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ action, ...(promptText !== undefined ? { promptText } : {}) }),
+      signal: AbortSignal.timeout(5000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not configure dialog handler.');
+    return data;
+  };
+  const startRecording = async ({ framesDir, maxDurationMs }) => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/recording/start', {
+      method: 'POST',
+      headers: { ...headers, 'content-type': 'application/json' },
+      body: JSON.stringify({ framesDir, maxDurationMs }),
+      signal: AbortSignal.timeout(8000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not start screencast recording.');
+    return data;
+  };
+  const stopRecording = async () => {
+    const res = await fetch(origin + '/tasks/' + task.id + '/recording/stop', {
+      method: 'POST',
+      headers,
+      signal: AbortSignal.timeout(10000),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || 'Could not stop screencast recording.');
+    return data;
+  };
   let abort;
   try {
     stage = await createStagehandRuntime(origin.replace('http:', 'ws:') + '/cdp/' + task.id + '/' + task.key);
@@ -81,7 +152,21 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     })]);
     const pages = stage.context.pages();
     if (pages.length !== 1 || pages[0].url() !== 'about:blank') throw new Error('Stagehand did not receive a fresh task tab.');
-    return { page: pages[0], finish };
+    activePage = pages[0];
+    if (config.viewport) {
+      await activePage.sendCDP('Emulation.setDeviceMetricsOverride', {
+        width: config.viewport.width,
+        height: config.viewport.height,
+        deviceScaleFactor: config.viewport.deviceScaleFactor ?? 1,
+        mobile: Boolean(config.viewport.mobile),
+      });
+    }
+    if (config.colorScheme) {
+      await activePage.sendCDP('Emulation.setEmulatedMedia', {
+        features: [{ name: 'prefers-color-scheme', value: config.colorScheme }],
+      });
+    }
+    return { page: activePage, finish, getDiagnostics, listTabs, switchTab, openTab, setNextDialog, startRecording, stopRecording };
   } catch (error) {
     await finish();
     throw new Error(String(error.message || error).replaceAll(task.key, '[redacted]').replaceAll(binding.token, '[redacted]'));

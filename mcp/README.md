@@ -27,9 +27,9 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | 工具 | 内部子模型 | 典型耗时 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- | --- |
 | `browser_profiles` | 无 | `< 50ms` | 查询已登记的 Chrome Profile、显示名、默认项与实时在线状态 | 纯只读，不打开网页、不改配置 |
-| `browser_extract` | 无 | `~0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（可复用登录态） | 严格只读，不做点击/填表交互、不截图 |
-| `browser_inspect` | 无 | `~0.7s` | UI 验收、按 CSS 选择器/坐标绘制编号 Bug 标注并输出无损 PNG 截图 | 单页视觉检查与标注，不做多步交互 |
-| `browser_task` | 有（默认 `deepseek-v4.1-flash`） | `~6–20s` | 多步自治操作（填表/筛选/跳转/跨页排查/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
+| `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`laneHeaders`、`mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
+| `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `laneHeaders`、`mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
+| `browser_task` | 有（默认 `deepseek-v4.1-flash`） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
 | `browser_trace` | 无 | 本机文件读取 | 根据 `traceId` 核对浏览器轨迹、失败和对账 | 只读本机记录 |
 
 浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页（不触碰用户现有页面；传 `keepOpen: true` 可保留）。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。

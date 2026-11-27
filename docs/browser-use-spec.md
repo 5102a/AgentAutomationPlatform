@@ -13,10 +13,10 @@
 ## 二、六大核心能力支柱
 
 ### 1. 完备的人类原子操作集（Atomic Primitives）
-所有上层复合流程（批量填表、行内编辑、拖放排序、筛选翻页等）均由标准原子操作组合，不针对单一站点硬编码：
+所有上层复合流程（批量填表、行内编辑、拖放排序、筛选翻页、弹窗与文件流转等）均由标准原子操作组合，不针对单一站点硬编码：
 - **指针类**：`click`、`dblclick`、`right_click`、`hover`、`drag`（源元素拖拽至目标元素）、`scroll`（页面/容器滚动）。
-- **键盘与表单类**：`fill`、`type`、`press`（单键与组合键）、`select`。
-- **导航与观测类**：`url`、`follow`（按已观察链接 ID 跳转）、`history`（`back` / `forward` / `reload`）、`snapshot`、`screenshot`、`annotate`。
+- **键盘与表单类**：`fill`、`type`、`press`（单键与组合键）、`select`、`upload`（基于 CDP `DOM.setFileInputFiles` 的无系统弹窗本地文件上传）。
+- **导航、宿主事件与观测类**：`url`、`follow`（按已观察链接 ID 跳转）、`history`（`back` / `forward` / `reload`）、`wait`（`text` / `textGone` / `selector` / `ms` 显式等待原语）、`tab`（`list` / `switch` 多标签页协同）、`dialog`（`alert` / `confirm` / `prompt` / `beforeunload` 原生弹窗策略与单次预设）、`diagnostics`（控制台错误、未捕获异常、4xx/5xx 失败请求、弹窗、下载与 Mock 捕获载荷观测）、`snapshot`、`screenshot`（支持 `fullPage` 整页长截图与 `clipSelector` 局部元素截图）、`annotate`。
 
 ### 2. 高信息密度页面感知
 - 紧凑无障碍快照在保留交互元素 ID 与层级的同时，直接附带链接关键 `href` 元数据，减少模型为获取链接地址或验证跳转目标而产生的无效点击与多轮往返。
@@ -42,9 +42,12 @@
   1. 每条用例必须声明 `id`、`difficulty`（`L1`–`L5`）、`mode`（`readonly` / `mutating`）、`dimensions`（覆盖的能力维度标签）与 `startUrl`；
   2. 禁止新增与已有用例维度集合完全相同或 Jaccard 重叠度 ≥ 80%（且同 `mode`）的重复用例；
   3. 优先收录免登录、公开稳定、能代表一类通用前端交互或视觉走查场景的用例。
-  4. **三层正交分层结构**：`tasks.json` 按 **7 大类 (`category`) → 11 子类 (`subcategory`) → 低/中/高三档复杂度 (`complexity`: `low` / `medium` / `high`)** 组织（包含独立「长程多维复合任务」与「插件与网络代理能力」大类，当前已 **34 条 Case / 33/33 全槽位满格覆盖**），支持按分类与复杂度过滤运行，并默认以 **无上限并行 + Pass@K (2/3) + 80% 效率底线** 验收。
-  5. **通过 33 条回归实测补齐的通用三端同构核心能力**：
-     - **插件网络代理能力（泳道 Header 注入 + 接口 Mock 拦截）**：支持 `laneHeaders` / `lanePreset` 注入测试泳道头，以及 `mockRoutes`（基于 CDP `Fetch.enable` / `Fetch.fulfillRequest`）拦截未就绪后端接口并返回真实契约格式的 Mock 响应，实现“后端未就绪前端先测闭环”，任务结束自动清理不污染其他标签页。
+  4. **三层正交分层结构**：`tasks.json` 按 **9 大类 (`category`) → 16 子类 (`subcategory`) → 低/中/高三档复杂度 (`complexity`: `low` / `medium` / `high`)** 组织（涵盖「浏览器宿主事件、媒体与设备仿真」「现代前端框架、组件库浮窗与动效」「长程多维复合任务」「插件与网络代理能力」等，当前已 **65 条 Case / 48/48 全槽位满格覆盖 / 175 个能力维度**，含页面内整屏/区域动态录屏（`recordVideo` + `recording(start/stop)` + `clip`/`clipSelector` + 虚拟鼠标与点击波纹 + 自动起止与最大时长上限）、长截图与元素/自定义坐标区域截图、浏览器窗口级 Alert/Confirm/Prompt、DevTools/CDP 全套调试面板、WebSocket 双向帧调试、多文件上传、跨标签页 `BroadcastChannel` 实时通信、访问门禁负面用例、组合快捷键、SSE 流式推送与 Canvas/SVG 图表交互），支持按分类与复杂度过滤运行，并默认以 **无上限并行 + Pass@K (2/3) + 80% 效率底线** 验收。
+  5. **通过 65 条回归实测补齐的通用三端同构核心能力**：
+     - **现代前端生态与浮窗动效适配**：针对 React/Vue 受控状态与乐观回滚、SPA 路由与 AJAX 并发竞态、AntD/Radix/Shadcn Portal 非原生控件（Combobox/Popover/DatePicker）、HoverCard 交互浮窗、Drawer→Modal 多层嵌套栈、Tailwind Sticky/Fixed 与 `group-hover`/`peer`/`sr-only`、动效过渡稳定性、虚拟滚动长列表与 `contenteditable` 富文本完成全链路适配；底层新增 `scroll` 祖先/唯一子滚动容器自动穿透与同步 `scroll` 事件触发、`fill` 对 `contenteditable` 的原生兼容，以及 `click` 对 `sticky`/`fixed` 遮挡层的自动微调避让。
+     - **插件网络代理能力（泳道 Header 注入 + 进阶接口 Mock 拦截）**：`browser_task` / `browser_extract` / `browser_inspect` 全通道打通 `laneHeaders` / `lanePreset` 与 `mockRoutes`（基于 CDP `Fetch.enable` / `Fetch.fulfillRequest` / `Fetch.failRequest`），支持静态响应、`delayMs` 慢接口、`failReason` 断网模拟及 `capturedRequests` 前端提交载荷回传，任务结束自动清理不污染其他标签页。
+     - **浏览器宿主事件、媒体与设备仿真**：支持原生弹窗自动/预设处理（`dialogPolicy` + `run({dialog})`）、无系统弹窗本地文件上传（`upload`）、受控目录文件下载观测（`downloadDir` + `diagnostics.downloads`）、`target="_blank"` 多标签页列表与切换（`run({tab})`）、前端运行时异常与 4xx/5xx 失败请求诊断（`diagnostics()`）、视口/移动端/暗黑主题仿真（`viewport` / `colorScheme`）、整页长截图与局部元素截图（`fullPage` / `clipSelector`）、显式等待原语（`run({wait})`）及可控前台执行模式（`foreground: true`，自动恢复原活跃标签页）。
+     - **跨端验收状态**：Core/MCP/扩展/Native Host 全链保持三端同构；Windows 已完成 26 条能力单测 + 44 条端到端 Case 实机验收；macOS 与 Linux 已通过 POSIX 路径/启动器/清单单测校验，待在对应实机运行同一回归命令签收。
      - **Shadow DOM & Iframe 跨文档穿透**：`page.snapshot({ includeIframes: true })`、多层 `//` Shadow DOM 与 `iframe[n]/html...` XPath 穿透、`deepElementFromPoint`、`composedPath()` 事件反重定向、`ownerDocument`/`defaultView` 跨 Realm 兼容。
      - **后台无干扰按键兜底**：保持原 Chrome 窗口层级不变的后台 Tab 中，若 CDP `Input.dispatchKeyEvent` 未送达目标元素，自动以标准 DOM `KeyboardEvent` 兜底派发。
      - **高并发无干扰隔离**：`mode: "readonly"` 无锁并发、Chrome 扩展 `onCreated` 并发竞态防护与跨任务活跃 Tab 关闭保护、`stagehand-native-host` 100 并发 Tab 支持。

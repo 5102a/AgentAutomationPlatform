@@ -104,19 +104,24 @@ function closeTab(task, keepOpen = false) {
     try {
       await tab.created.catch(() => {});
       if (tab.id === undefined) return;
+      const attachedList = [...(tab.attachedTabs ?? [tab.id])];
       if (tab.keepOpen) {
         try {
           if (tab.laneHeaders) {
             await Promise.allSettled([...tab.children.values()].map(child => child.installing));
-            await Promise.all([undefined, ...tab.children.keys()].map(async sessionId => {
-              try {
-                await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), 'Network.setExtraHTTPHeaders', { headers: {} });
-              } catch (error) {
-                if (!sessionId || tab.children.has(sessionId) && !sessionGone(error)) throw error;
-              }
-            }));
+            for (const tid of attachedList) {
+              await Promise.all([undefined, ...tab.children.keys()].map(async sessionId => {
+                try {
+                  await chrome.debugger.sendCommand(sessionTarget(tid, sessionId), 'Network.setExtraHTTPHeaders', { headers: {} });
+                } catch (error) {
+                  if (!sessionId || tab.children.has(sessionId) && !sessionGone(error)) throw error;
+                }
+              }));
+            }
           }
-          await chrome.debugger.detach({ tabId: tab.id });
+          for (const tid of attachedList) {
+            await chrome.debugger.detach({ tabId: tid }).catch(() => {});
+          }
           if (tab.keepOpen) return;
         } catch (error) {
           if (!tab.laneHeaders) throw error;
@@ -125,6 +130,9 @@ function closeTab(task, keepOpen = false) {
         }
       }
       await removeTaskTabs(tab);
+      if (tab.foreground && Number.isInteger(tab.previousActiveTabId) && tab.previousActiveTabId !== tab.id) {
+        await chrome.tabs.update?.(tab.previousActiveTabId, { active: true }).catch?.(() => {});
+      }
     } finally {
       tabs.delete(task);
     }
@@ -148,19 +156,69 @@ function connect() {
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
       resolve();
     });
-    void identity().then(data => { if (native === port) port.postMessage({ type: 'hello', ...data, laneHeaders: true, mockRoutes: true }); });
+    void identity().then(data => {
+      if (native === port) port.postMessage({
+        type: 'hello', ...data,
+        laneHeaders: true, mockRoutes: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true,
+      });
+    });
   });
   return handshake;
 }
 
-const allowed = /^(Accessibility|CSS|DOM|DOMSnapshot|Emulation|Input|Page|Runtime)\./;
+async function attachTaskTab(tab, tabId) {
+  await chrome.debugger.attach({ tabId }, '1.3');
+  tab.attachedTabs.add(tabId);
+  await chrome.debugger.sendCommand({ tabId }, 'Page.enable').catch(() => {});
+  await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable').catch(() => {});
+  await chrome.debugger.sendCommand({ tabId }, 'Network.enable').catch(() => {});
+  if (tab.downloadDir) {
+    await chrome.debugger.sendCommand({ tabId }, 'Page.setDownloadBehavior', {
+      behavior: 'allow',
+      downloadPath: tab.downloadDir,
+    }).catch(() => {});
+  }
+  if (tab.laneHeaders) {
+    try { await installLaneHeaders({ tabId }, tab.laneHeaders); }
+    catch { throw new Error('Could not configure lane headers for the paired task tab.'); }
+  }
+  if (Array.isArray(tab.mockRoutes) && tab.mockRoutes.length > 0) {
+    try { await installMockRoutes({ tabId }, tab.mockRoutes); }
+    catch { throw new Error('Could not configure mock routes for the paired task tab.'); }
+  }
+}
+
+const allowed = /^(Accessibility|CSS|DOM|DOMSnapshot|Emulation|Input|Page|Performance|Runtime)\./;
+const allowedNetworkMethods = new Set([
+  'Network.enable',
+  'Network.disable',
+  'Network.getCookies',
+  'Network.setCookie',
+  'Network.deleteCookies',
+  'Network.emulateNetworkConditions',
+  'Network.setCacheDisabled',
+  'Target.setAutoAttach',
+]);
 const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, mockRoutes }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText }) {
   try {
     let result = {};
     if (op === 'open') {
       if (tabs.has(task)) throw new Error('Task tab already exists');
-      const tab = { children: new Map(), popups: new Set(), laneHeaders, mockRoutes };
+      const isForeground = foreground === true;
+      const tab = {
+        children: new Map(),
+        popups: new Set(),
+        attachedTabs: new Set(),
+        laneHeaders,
+        mockRoutes,
+        foreground: isForeground,
+        dialogPolicy: dialogPolicy === 'dismiss' ? 'dismiss' : 'accept',
+        nextDialog: null,
+        downloadDir: typeof downloadDir === 'string' && downloadDir ? downloadDir : undefined,
+        previousActiveTabId: undefined,
+        activeTabId: undefined,
+      };
       tabs.set(task, tab);
       const requireActive = () => {
         if (native !== port || tab.closing || tabs.get(task) !== tab) throw new Error('The task tab was closed before opening.');
@@ -170,8 +228,13 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         requireActive();
         const windowId = current?.id;
         if (!Number.isInteger(windowId) || windowId < 0) throw new Error('Open an existing Chrome window for this paired profile first.');
-        const opened = await chrome.tabs.create({ windowId, url: 'about:blank', active: false });
+        if (isForeground && typeof chrome.tabs.query === 'function') {
+          const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
+          if (activeTabs?.[0]?.id !== undefined) tab.previousActiveTabId = activeTabs[0].id;
+        }
+        const opened = await chrome.tabs.create({ windowId, url: 'about:blank', active: isForeground });
         tab.id = opened.id;
+        tab.activeTabId = opened.id;
         return windowId;
       })();
       try {
@@ -180,16 +243,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         requireActive();
         await groupTaskTab(tabId, windowId);
         requireActive();
-        await chrome.debugger.attach({ tabId }, '1.3');
-        requireActive();
-        if (laneHeaders) {
-          try { await installLaneHeaders({ tabId }, laneHeaders); }
-          catch { throw new Error('Could not configure lane headers for the paired task tab.'); }
-        }
-        if (Array.isArray(mockRoutes) && mockRoutes.length > 0) {
-          try { await installMockRoutes({ tabId }, mockRoutes); }
-          catch { throw new Error('Could not configure mock routes for the paired task tab.'); }
-        }
+        await attachTaskTab(tab, tabId);
         requireActive();
         const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo');
         requireActive();
@@ -201,15 +255,125 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       }
     } else if (op === 'close') {
       await closeTab(task, keepOpen);
+    } else if (op === 'list_tabs') {
+      const tab = tabs.get(task);
+      if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
+      const allIds = [tab.id, ...tab.popups];
+      const list = [];
+      for (const tid of allIds) {
+        const info = await chrome.tabs.get(tid).catch(() => null);
+        if (!info) continue;
+        list.push({
+          tabId: tid,
+          url: info.url || info.pendingUrl || '',
+          title: info.title || '',
+          isMain: tid === tab.id,
+          active: tid === (tab.activeTabId ?? tab.id),
+        });
+      }
+      result = { tabs: list };
+    } else if (op === 'switch_tab') {
+      const tab = tabs.get(task);
+      if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
+      const targetTabId = Number(requestedTabId);
+      if (targetTabId !== tab.id && !tab.popups.has(targetTabId)) {
+        throw new Error('Requested tabId does not belong to this task.');
+      }
+      const info = await chrome.tabs.get(targetTabId).catch(() => null);
+      if (!info) throw new Error('Requested tab no longer exists.');
+      if (!tab.attachedTabs.has(targetTabId)) {
+        await attachTaskTab(tab, targetTabId);
+      }
+      tab.activeTabId = targetTabId;
+      // 通知 Stagehand 清除旧 Tab 的 ExecutionContext 缓存并重新注册当前活跃 Tab 的上下文
+      await chrome.debugger.sendCommand({ tabId: targetTabId }, 'Runtime.disable').catch(() => {});
+      await chrome.debugger.sendCommand({ tabId: targetTabId }, 'Runtime.enable').catch(() => {});
+      if (tab.recording) {
+        if (tab.recordingTabId && tab.recordingTabId !== targetTabId) {
+          await chrome.debugger.sendCommand({ tabId: tab.recordingTabId }, 'Page.stopScreencast').catch(() => {});
+        }
+        await chrome.debugger.sendCommand({ tabId: targetTabId }, 'Page.startScreencast', tab.recordingParams || { format: 'jpeg', quality: 75, maxWidth: 1280, maxHeight: 900, everyNthFrame: 1 }).catch(() => {});
+        tab.recordingTabId = targetTabId;
+      }
+      if (tab.foreground) {
+        await chrome.tabs.update?.(targetTabId, { active: true }).catch?.(() => {});
+      }
+      result = { tabId: targetTabId, url: info.url || info.pendingUrl || '', title: info.title || '' };
+    } else if (op === 'start_recording') {
+      const tab = tabs.get(task);
+      if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
+      const targetTabId = tab.activeTabId ?? tab.id;
+      const scParams = {
+        format: 'jpeg',
+        quality: 78,
+        maxWidth: 1920,
+        maxHeight: 1080,
+        everyNthFrame: 1,
+      };
+      tab.recording = true;
+      tab.recordingTabId = targetTabId;
+      tab.recordingParams = scParams;
+      await chrome.debugger.sendCommand({ tabId: targetTabId }, 'Page.startScreencast', scParams);
+      result = { ok: true, tabId: targetTabId };
+    } else if (op === 'stop_recording') {
+      const tab = tabs.get(task);
+      if (!tab) {
+        result = { ok: true };
+      } else {
+        tab.recording = false;
+        const stopId = tab.recordingTabId ?? tab.activeTabId ?? tab.id;
+        tab.recordingTabId = undefined;
+        if (stopId !== undefined) {
+          await chrome.debugger.sendCommand({ tabId: stopId }, 'Page.stopScreencast').catch(() => {});
+        }
+        result = { ok: true };
+      }
+    } else if (op === 'open_tab') {
+      const tab = tabs.get(task);
+      if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
+      const mainInfo = await chrome.tabs.get(tab.id).catch(() => null);
+      if (!mainInfo) throw new Error('Main task tab no longer exists.');
+      const created = await chrome.tabs.create({
+        windowId: mainInfo.windowId,
+        url: requestedUrl || 'about:blank',
+        active: Boolean(tab.foreground),
+        openerTabId: tab.id,
+      });
+      if (created?.id === undefined) throw new Error('Could not open child tab.');
+      tab.popups.add(created.id);
+      if (created.windowId !== undefined) void groupTaskTab(created.id, created.windowId);
+      result = { tabId: created.id, url: created.url || created.pendingUrl || requestedUrl || '', title: created.title || '' };
+    } else if (op === 'set_dialog_handler') {
+      const tab = tabs.get(task);
+      if (!tab || tab.closing) throw new Error('Task tab session is unavailable');
+      tab.nextDialog = {
+        accept: action !== 'dismiss',
+        ...(promptText !== undefined ? { promptText: String(promptText) } : {}),
+      };
+      result = { ok: true, nextDialog: tab.nextDialog };
     } else if (op === 'command') {
       const tab = tabs.get(task);
       if (!tab || tab.closing || sessionId && !tab.children.has(sessionId)) throw new Error('Task tab session is unavailable');
-      if ((!allowed.test(method) && !['Network.enable', 'Network.disable', 'Target.setAutoAttach'].includes(method)) || denied.has(method)) {
+      if ((!allowed.test(method) && !allowedNetworkMethods.has(method)) || denied.has(method)) {
         throw new Error('Command unavailable in this task tab: ' + method);
       }
-      if (method !== 'Page.bringToFront'
+      const targetTabId = tab.activeTabId ?? tab.id;
+      if ((method !== 'Page.bringToFront' || tab.foreground)
           && !(tab.laneHeaders && (method === 'Target.setAutoAttach' || method === 'Network.disable'))) {
-        result = await chrome.debugger.sendCommand(sessionTarget(tab.id, sessionId), method, params || {});
+        let cmdParams = params ? { ...params } : {};
+        if (targetTabId !== tab.id && method === 'Runtime.evaluate' && cmdParams.contextId !== undefined) {
+          delete cmdParams.contextId;
+        }
+        try {
+          result = await chrome.debugger.sendCommand(sessionTarget(targetTabId, sessionId), method, cmdParams);
+        } catch (cmdErr) {
+          if (cmdParams.contextId !== undefined && /Cannot find context with specified id/i.test(String(cmdErr?.message || cmdErr))) {
+            delete cmdParams.contextId;
+            result = await chrome.debugger.sendCommand(sessionTarget(targetTabId, sessionId), method, cmdParams);
+          } else {
+            throw cmdErr;
+          }
+        }
       }
     } else if (op === 'reload') {
       if (tabs.size > 0) throw new Error('Active browser tasks are running; retry reload after tasks complete.');
@@ -246,7 +410,50 @@ function withoutLaneHeaders(headers, laneHeaders) {
 
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   for (const [task, tab] of tabs) {
-    if (tab.id !== tabId) continue;
+    const belongsToTask = tab.id === tabId || tab.attachedTabs?.has(tabId);
+    if (!belongsToTask) continue;
+    if (method === 'Page.screencastFrame') {
+      const target = sessionTarget(tabId, sessionId);
+      void chrome.debugger.sendCommand(target, 'Page.screencastFrameAck', { sessionId: params.sessionId }).catch(() => {});
+      if (tab.recording && typeof params.data === 'string' && params.data.length > 0 && params.data.length < 900_000) {
+        send({
+          type: 'event',
+          task,
+          sessionId,
+          method: 'AAP.screencastFrame',
+          params: {
+            data: params.data,
+            timestamp: params.metadata?.timestamp || (Date.now() / 1000),
+          },
+        });
+      }
+      break;
+    }
+    if (method === 'Page.javascriptDialogOpening') {
+      const target = sessionTarget(tabId, sessionId);
+      const handler = tab.nextDialog ?? { accept: tab.dialogPolicy !== 'dismiss' };
+      tab.nextDialog = null;
+      const handleParams = {
+        accept: handler.accept !== false,
+        ...(handler.promptText !== undefined ? { promptText: handler.promptText } : {}),
+      };
+      void chrome.debugger.sendCommand(target, 'Page.handleJavaScriptDialog', handleParams).catch(() => {});
+      send({
+        type: 'event',
+        task,
+        sessionId,
+        method: 'AAP.dialogHandled',
+        params: {
+          type: params.type || 'alert',
+          message: String(params.message || '').slice(0, 500),
+          defaultPrompt: params.defaultPrompt || '',
+          url: String(params.url || '').slice(0, 300),
+          handledAction: handleParams.accept ? 'accept' : 'dismiss',
+          ...(handleParams.promptText !== undefined ? { promptText: handleParams.promptText } : {}),
+        },
+      });
+      break;
+    }
     if (method === 'Fetch.requestPaused' && Array.isArray(tab.mockRoutes) && tab.mockRoutes.length > 0) {
       const target = sessionTarget(tabId, sessionId);
       const reqUrl = params.request?.url || '';
@@ -255,13 +462,42 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
         matchUrlPattern(r.urlPattern, reqUrl) && (!r.method || r.method === reqMethod)
       );
       if (matched) {
-        const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({ name, value: String(value) }));
-        void chrome.debugger.sendCommand(target, 'Fetch.fulfillRequest', {
-          requestId: params.requestId,
-          responseCode: matched.status ?? 200,
-          responseHeaders,
-          body: encodeBase64Utf8(matched.body ?? ''),
-        }).catch(() => {});
+        send({
+          type: 'event',
+          task,
+          sessionId,
+          method: 'AAP.mockRequestCaptured',
+          params: {
+            url: reqUrl,
+            method: reqMethod,
+            headers: params.request?.headers || {},
+            ...(typeof params.request?.postData === 'string' ? { postData: params.request.postData.slice(0, 4096) } : {}),
+            matchedPattern: matched.urlPattern,
+            status: matched.failReason ? 0 : (matched.status ?? 200),
+            ...(matched.failReason ? { failReason: matched.failReason } : {}),
+            ...(matched.delayMs ? { delayMs: matched.delayMs } : {}),
+          },
+        });
+        const fulfill = () => {
+          if (matched.failReason) {
+            return chrome.debugger.sendCommand(target, 'Fetch.failRequest', {
+              requestId: params.requestId,
+              errorReason: matched.failReason,
+            });
+          }
+          const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({ name, value: String(value) }));
+          return chrome.debugger.sendCommand(target, 'Fetch.fulfillRequest', {
+            requestId: params.requestId,
+            responseCode: matched.status ?? 200,
+            responseHeaders,
+            body: encodeBase64Utf8(matched.body ?? ''),
+          });
+        };
+        if (matched.delayMs > 0) {
+          setTimeout(() => { void fulfill().catch(() => {}); }, matched.delayMs);
+        } else {
+          void fulfill().catch(() => {});
+        }
       } else {
         void chrome.debugger.sendCommand(target, 'Fetch.continueRequest', {
           requestId: params.requestId,
@@ -271,6 +507,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     }
     if (method === 'Target.detachedFromTarget') forgetChild(tab, params.sessionId);
     if (tab.closing) break;
+    if (tabId !== (tab.activeTabId ?? tab.id) && method !== 'Page.downloadWillBegin' && method !== 'Page.downloadProgress') break;
     if (method === 'Target.attachedToTarget') {
       const { targetInfo, waitingForDebugger } = params;
       const type = targetInfo?.type;
