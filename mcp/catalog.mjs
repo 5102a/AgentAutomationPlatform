@@ -111,18 +111,31 @@ async function npmCli(env) {
 
 async function installDependencies(server, env) {
   const pkg = await readOptional(join(server.location, 'package.json'));
-  if (!pkg || !Object.keys(JSON.parse(pkg).dependencies ?? {}).length) return;
-  const lock = await readFile(join(server.location, 'package-lock.json'), 'utf8');
-  const fingerprint = createHash('sha256').update(process.platform).update(process.arch).update(pkg).update(lock).digest('hex');
-  const stamp = join(server.location, 'node_modules', '.aap-mcp-install');
-  if (await readOptional(stamp) === fingerprint) return;
-  const { command, args } = await stdio([await npmCli(env), 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], env);
-  try {
-    await run(command, args, { cwd: server.location, env, windowsHide: true, timeout: 240000, maxBuffer: 1024 * 1024 });
-  } catch (error) {
-    throw new Error(`MCP ${server.name} 的依赖安装失败：${error.stderr?.trim().slice(-900) || error.message}`);
+  if (pkg && Object.keys(JSON.parse(pkg).dependencies ?? {}).length) {
+    const lock = await readFile(join(server.location, 'package-lock.json'), 'utf8');
+    const fingerprint = createHash('sha256').update(process.platform).update(process.arch).update(pkg).update(lock).digest('hex');
+    const stamp = join(server.location, 'node_modules', '.aap-mcp-install');
+    if (await readOptional(stamp) !== fingerprint) {
+      const { command, args } = await stdio([await npmCli(env), 'ci', '--ignore-scripts', '--no-audit', '--no-fund'], env);
+      try {
+        await run(command, args, { cwd: server.location, env, windowsHide: true, timeout: 240000, maxBuffer: 1024 * 1024 });
+      } catch (error) {
+        throw new Error(`MCP ${server.name} 的依赖安装失败：${error.stderr?.trim().slice(-900) || error.message}`);
+      }
+      await writeFile(stamp, fingerprint);
+    }
   }
-  await writeFile(stamp, fingerprint);
+  if (process.platform === 'win32') {
+    const winSetup = join(server.location, 'setup-windows.mjs');
+    if (await isFile(winSetup)) {
+      const { command, args } = await stdio([winSetup, '--no-check'], env);
+      try {
+        await run(command, args, { cwd: server.location, env, windowsHide: true, timeout: 120000, maxBuffer: 1024 * 1024 });
+      } catch (error) {
+        throw new Error(`MCP ${server.name} 的 Windows 原生助手构建失败：${error.stderr?.trim().slice(-900) || error.message}`);
+      }
+    }
+  }
 }
 
 export async function install(servers, client, env) {

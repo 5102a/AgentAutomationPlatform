@@ -129,7 +129,10 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
     }
   }
 
+  const buildHint = platform === 'win32'
+    ? 'node mcp/computer_use/setup-windows.mjs (or "aap mcp install aap_computer_use")'
+    : 'cd mcp/computer_use/helper && cargo build --release';
   throw new Error(
-    `Desktop helper binary not found. Build it with "cd mcp/computer_use/helper && cargo build --release" or set AAP_COMPUTER_HELPER_BIN. Searched: ${candidates.join(', ')}`,
+    `Desktop helper binary not found. Build it with "${buildHint}" or set AAP_COMPUTER_HELPER_BIN. Searched: ${candidates.join(', ')}`,
   );
 }

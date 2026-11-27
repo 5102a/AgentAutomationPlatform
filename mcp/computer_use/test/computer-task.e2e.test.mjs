@@ -19,6 +19,7 @@ async function writeMockHelper(dir, stateFile) {
   const scriptPath = path.join(dir, 'mock-helper.mjs');
   const source = `
 import fs from 'node:fs';
+import path from 'node:path';
 import readline from 'node:readline';
 
 const stateFile = ${JSON.stringify(stateFile)};
@@ -54,7 +55,7 @@ rl.on('line', line => {
     result = state.cursor;
   } else if (req.method === 'capture') {
     if (req.params?.outputPath) {
-      fs.mkdirSync(req.params.outputPath.replace(/\\/[^/]+$/, ''), { recursive: true });
+      fs.mkdirSync(path.dirname(req.params.outputPath), { recursive: true });
       fs.writeFileSync(req.params.outputPath, pngBytes);
     }
     const win = state.windows.find(w => w.windowId === req.params?.windowId);

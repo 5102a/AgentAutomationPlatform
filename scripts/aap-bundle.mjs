@@ -88,6 +88,8 @@ async function discoverMcpPackages(root) {
 function shouldIncludeMcpPath(src) {
   const normalized = src.replaceAll('\\', '/');
   if (/(?:^|\/)node_modules(?:\/|$)/.test(normalized)) return false;
+  if (/(?:^|\/)bin(?:\/|$)/.test(normalized)) return false;
+  if (/(?:^|\/)target(?:\/|$)/.test(normalized)) return false;
   if (/(?:^|\/)test(?:\/|$)/.test(normalized)) return false;
   if (/\.test\.[cm]?js$/.test(normalized)) return false;
   return true;
