@@ -4,6 +4,7 @@ import { rm } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { maxLaneHeadersBytes, normalizeLaneHeaders } from './lane-headers.mjs';
+import { maxMockRoutesBytes, normalizeMockRoutes } from './mock-routes.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
@@ -24,6 +25,7 @@ const tasks = new Map(), requests = new Map();
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 let paired, instance, closing = false, nextId = 0;
 let supportsLaneHeaders = false;
+let supportsMockRoutes = false;
 
 function send(message) {
   const body = Buffer.from(JSON.stringify(message));
@@ -121,6 +123,7 @@ async function handleNative(message) {
     if (instance || !/^[0-9a-f-]{36}$/.test(message.instance ?? '')) throw new Error('Invalid extension instance.');
     instance = message.instance;
     supportsLaneHeaders = message.laneHeaders === true;
+    supportsMockRoutes = message.mockRoutes === true;
     for (const candidate of providers) {
       const candidateFiles = nativeFiles(configFile, candidate.name);
       const saved = await readState(candidateFiles.pairing);
@@ -257,6 +260,7 @@ async function handleNative(message) {
     sendCdp(task, { method: message.method, params: message.params, sessionId: message.sessionId || task.session });
   } else if (message.type === 'detached') {
     task.detached = true;
+    task.detachReason = typeof message.reason === 'string' ? message.reason : 'unknown';
     task.cleanupUnverified = message.cleanupUnverified === true;
     sendCdp(task, { method: 'Target.detachedFromTarget', params: { targetId: task.target?.targetId, sessionId: task.session } });
   }
@@ -280,7 +284,7 @@ async function closeTask(task, keepOpen) {
 
 async function cdp(task, { method, params, sessionId }) {
   if (method === 'Page.bringToFront' || method === 'Target.activateTarget' || !sessionId && method === 'Browser.close') return {};
-  if (task.detached || task.finish) throw new Error('The task tab is no longer connected.');
+  if (task.detached || task.finish) throw new Error('The task tab is no longer connected.' + (task.detachReason ? ` (${task.detachReason})` : ''));
   if (sessionId) {
     return extension('command', task.id, { method, params, sessionId: sessionId === task.session ? undefined : sessionId });
   }
@@ -316,22 +320,35 @@ function reply(res, code, object) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(object));
 }
 
-async function taskLaneHeaders(req) {
-  if (req.headers['transfer-encoding']) throw new Error('A fixed-length lane header payload is required.');
+async function taskOptions(req) {
+  if (req.headers['transfer-encoding']) throw new Error('A fixed-length task payload is required.');
   const size = Number(req.headers['content-length'] ?? 0);
-  if (size === 0) return undefined;
-  if (!supportsLaneHeaders || req.headers['content-type'] !== 'application/json'
-      || !Number.isSafeInteger(size) || size > maxLaneHeadersBytes + 16) {
-    throw new Error('Unsupported or oversized lane header payload.');
+  if (size === 0) return {};
+  const maxPayload = maxLaneHeadersBytes + maxMockRoutesBytes + 256;
+  if (req.headers['content-type'] !== 'application/json'
+      || !Number.isSafeInteger(size) || size > maxPayload) {
+    throw new Error('Unsupported or oversized task payload.');
   }
   try {
     const parts = [];
     for await (const part of req) parts.push(part);
     const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
-    if (!body || typeof body !== 'object' || Object.keys(body).length !== 1) throw new Error();
-    return normalizeLaneHeaders(body.laneHeaders);
-  } catch {
-    throw new Error('Invalid lane header payload.');
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
+    const allowedKeys = new Set(['laneHeaders', 'mockRoutes']);
+    if (Object.keys(body).some(k => !allowedKeys.has(k))) throw new Error();
+    let laneHeaders;
+    let mockRoutes;
+    if (body.laneHeaders !== undefined) {
+      if (!supportsLaneHeaders) throw new Error('Lane headers unsupported by extension.');
+      laneHeaders = normalizeLaneHeaders(body.laneHeaders);
+    }
+    if (body.mockRoutes !== undefined) {
+      if (!supportsMockRoutes) throw new Error('Mock routes unsupported by extension.');
+      mockRoutes = normalizeMockRoutes(body.mockRoutes);
+    }
+    return { laneHeaders, mockRoutes };
+  } catch (err) {
+    throw new Error(err?.message || 'Invalid task payload.');
   }
 }
 
@@ -343,7 +360,8 @@ const server = createServer(async (req, res) => {
   try {
     if (req.method === 'GET' && req.url === '/ready') {
       return reply(res, 200, { instance, provider: provider.name, protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
-        ...(supportsLaneHeaders && { laneHeaders: true }) });
+        ...(supportsLaneHeaders && { laneHeaders: true }),
+        ...(supportsMockRoutes && { mockRoutes: true }) });
     }
     if (req.method === 'POST' && req.url === '/reload') {
       if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });
@@ -352,16 +370,17 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && req.url === '/tasks') {
       const binding = paired;
-      if (tasks.size >= 20) return reply(res, 429, { error: 'Too many browser tasks.' });
+      if (tasks.size >= 100) return reply(res, 429, { error: 'Too many browser tasks.' });
       let laneHeaders;
+      let mockRoutes;
       try {
-        laneHeaders = await taskLaneHeaders(req);
+        ({ laneHeaders, mockRoutes } = await taskOptions(req));
       } catch (error) {
         return reply(res, 400, { error: error.message });
       }
       if (res.destroyed) return;
       if (paired !== binding) return reply(res, 404, {});
-      if (tasks.size >= 20) return reply(res, 429, { error: 'Too many browser tasks.' });
+      if (tasks.size >= 100) return reply(res, 429, { error: 'Too many browser tasks.' });
       const id = randomUUID();
       const task = { id, session: randomUUID(), key: randomBytes(32).toString('hex'), lane: Boolean(laneHeaders) };
       tasks.set(id, task);
@@ -369,7 +388,11 @@ const server = createServer(async (req, res) => {
         if (!res.writableFinished) void closeTask(task, false);
       });
       try {
-        const { targetInfo } = await extension('open', id, { background: true, ...(laneHeaders && { laneHeaders }) });
+        const { targetInfo } = await extension('open', id, {
+          background: true,
+          ...(laneHeaders && { laneHeaders }),
+          ...(mockRoutes && { mockRoutes }),
+        });
         if (task.finish || task.detached) throw new Error('The Stagehand task was closed before opening.');
         if (!targetInfo?.targetId || targetInfo.type !== 'page') throw new Error('Stagehand could not allocate a task tab.');
         task.target = { ...targetInfo, attached: true, url: 'about:blank' };

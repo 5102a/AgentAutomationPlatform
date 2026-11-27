@@ -28,8 +28,9 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
     }
     const actions = parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
     if (actions?.length > 1) {
-      const activations = parsed.data.filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'right_click' || op === 'drag' || op === 'press')
-        .map(({ id }) => normalizeSnapshotId(id).split('-').at(-1));
+      const activations = parsed.data
+        .filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'right_click' || op === 'drag')
+        .map(({ op, id }) => `${op}:${normalizeSnapshotId(id).split('-').at(-1)}`);
       if (operation || activations.length !== new Set(activations).size) {
         const error = browserFailure('WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'dispatch',
           'A protected operation accepts one action per dispatch. Repeated activations of the same target are also blocked.',
@@ -81,7 +82,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       if (writes) {
         if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
         else dispatched = true;
-        if (response.isError && !rejected) unresolved = true;
+        if (response.isError && !rejected && operation) unresolved = true;
       }
       lastError = response.isError
         ? target
@@ -94,7 +95,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
               'agent', 'Read a fresh snapshot and retry with the updated element IDs.', !dispatched ? 'not_dispatched' : 'unknown')
             : browserFailure('BROWSER_TOOL_FAILED', 'browser', 'The browser tool did not return a successful result.',
               'agent', 'Inspect the trace and use another observed route if the operation has no unconfirmed effect.')
-        : (writes || (name === 'run' && lastError?.effect === 'not_dispatched')) ? undefined : lastError;
+        : (writes || (name === 'run' && lastError?.effect === 'not_dispatched') || (!operation && name === 'snapshot' && lastError?.stage === 'target')) ? undefined : lastError;
       await trace.record('tool_result', {
         tool: name, durationMs: Math.round(performance.now() - started), ok: !response.isError,
         ...(response.isError && lastError && { error: lastError.code }),

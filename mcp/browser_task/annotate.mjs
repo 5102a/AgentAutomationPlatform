@@ -34,7 +34,10 @@ export function renderAnnotationsInPage(payload) {
     const item = items[i];
     let rect = null;
     if (item.xpath) {
-      const node = document.evaluate(item.xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+      let node = null;
+      try {
+        node = document.evaluate(item.xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+      } catch {}
       const el = node instanceof Element ? node : node?.parentElement;
       if (el instanceof Element) {
         const r = el.getBoundingClientRect();
@@ -43,7 +46,10 @@ export function renderAnnotationsInPage(payload) {
         }
       }
     } else if (item.selector) {
-      const el = document.querySelector(item.selector);
+      let el = null;
+      try {
+        el = document.querySelector(item.selector);
+      } catch {}
       if (el instanceof Element) {
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) {

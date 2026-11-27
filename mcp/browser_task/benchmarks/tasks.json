@@ -1,13 +1,68 @@
 {
-  "version": 1,
-  "description": "AAP Browser Use 多维度、去重、免登录真实端到端评测任务库（覆盖前端走查、用户链路回归、原子交互与并发核验）",
+  "version": 3,
+  "description": "AAP Browser Use 设备无关、三层分类（大类→子类→低/中/高复杂度）前端端到端回归集",
+  "taxonomy": {
+    "readonly-extraction": {
+      "label": "1. 只读提取与核验",
+      "subcategories": {
+        "structured-read": "1.1 结构化与路由读取",
+        "scale-and-verify": "1.2 长列表与并发核验"
+      }
+    },
+    "atomic-and-forms": {
+      "label": "2. 原子操作与表单交互",
+      "subcategories": {
+        "form-controls": "2.1 表单校验与联动控件",
+        "pointer-and-grid": "2.2 指针原子与数据表格"
+      }
+    },
+    "resilience-and-state": {
+      "label": "3. 抗干扰与状态机自愈",
+      "subcategories": {
+        "async-and-interference": "3.1 异步 DOM 与弹层干扰"
+      }
+    },
+    "frontend-boundaries": {
+      "label": "4. 复杂前端边界封装",
+      "subcategories": {
+        "shadow-and-iframe": "4.1 组件与跨文档边界"
+      }
+    },
+    "e2e-and-visual-qa": {
+      "label": "5. 业务链路与视觉验收",
+      "subcategories": {
+        "visual-and-style-qa": "5.1 视觉标注与样式走查",
+        "user-journey-e2e": "5.2 端到端用户链路"
+      }
+    },
+    "long-horizon-composite": {
+      "label": "6. 长程多维复合任务",
+      "subcategories": {
+        "workflow-workbench": "6.1 多步业务工作台长链路",
+        "cross-boundary-qa-journey": "6.2 跨边界交互与视觉走查复合链路"
+      }
+    },
+    "extension-and-network": {
+      "label": "7. 插件与网络代理能力",
+      "subcategories": {
+        "lane-and-mock": "7.1 泳道 Header 注入与接口 Mock 拦截"
+      }
+    }
+  },
   "dedupPolicy": {
     "maxSameModeJaccard": 0.79,
     "requireUniqueDimensionSet": true
   },
+  "efficiencyPolicy": {
+    "minEfficiencyRatio": 0.8,
+    "minJitterAllowanceMs": 1500
+  },
   "tasks": [
     {
-      "id": "B1",
+      "id": "F01",
+      "category": "readonly-extraction",
+      "subcategory": "structured-read",
+      "complexity": "low",
       "title": "HN 首页 Top 5 结构化只读提取",
       "difficulty": "L1",
       "mode": "readonly",
@@ -16,7 +71,10 @@
       "goal": "只读提取首页排名前 5 条帖子的标题、链接、得分（points）和评论数，返回 JSON 数组，不要点击进入详情页。"
     },
     {
-      "id": "B2",
+      "id": "F02",
+      "category": "readonly-extraction",
+      "subcategory": "structured-read",
+      "complexity": "high",
       "title": "Books Mystery 分类翻页筛选与排序",
       "difficulty": "L2",
       "mode": "readonly",
@@ -25,16 +83,23 @@
       "goal": "进入 Mystery 分类，查看第 1 页和第 2 页的所有图书，找出评分 >= 4 星且价格最低的 3 本书，返回 JSON（含 title, rating, price, stock）。"
     },
     {
-      "id": "B3",
+      "id": "F03",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "user-journey-e2e",
+      "complexity": "medium",
       "title": "TodoMVC SPA 中文增删改 + 双击编辑 + 悬停删除",
       "difficulty": "L3",
       "mode": "mutating",
+      "serialSelf": true,
       "dimensions": ["spa-crud", "cjk-input", "dblclick-inline-edit", "hover-reveal", "filter-tabs"],
       "startUrl": "https://demo.playwright.dev/todomvc/",
-      "goal": "1) 依次新增 3 条待办：\"测试任务一\"、\"完成架构评审\"、\"清理临时文件\"；2) 勾选完成第 2 条；3) 分别切换到 Active 和 Completed 核对数量；4) 切回 All，双击把第 1 条修改为\"测试任务一（已更新）\"，并删除第 3 条；5) 返回最终剩余待办列表与各视图计数 JSON。"
+      "goal": "0) 若页面已有残留旧待办，先清空现有待办；1) 依次新增 3 条待办：\"测试任务一\"、\"完成架构评审\"、\"清理临时文件\"；2) 勾选完成第 2 条；3) 分别切换到 Active 和 Completed 核对数量；4) 切回 All，双击把第 1 条修改为\"测试任务一（已更新）\"，并删除第 3 条；5) 返回最终剩余待办列表与各视图计数 JSON。"
     },
     {
-      "id": "B4",
+      "id": "F04",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "visual-and-style-qa",
+      "complexity": "medium",
       "title": "W3C BAD 页面视觉走查与 3 处编号标注截图",
       "difficulty": "L4",
       "mode": "readonly",
@@ -43,41 +108,425 @@
       "goal": "检查页面顶部横幅、左侧导航和主内容区，用 annotate 工具对页面上 3 处明显区域或问题打编号标注并输出截图，然后汇报 3 条简短发现。"
     },
     {
-      "id": "B5",
+      "id": "F05",
+      "category": "readonly-extraction",
+      "subcategory": "scale-and-verify",
+      "complexity": "high",
       "title": "Node Releases 三路并发交叉验证",
       "difficulty": "L5",
       "mode": "readonly",
       "dimensions": ["parallel-verify", "json-canonical-vote", "replica-cancel"],
       "startUrl": "https://nodejs.org/en/about/previous-releases",
-      "goal": "从页面表格中提取当前最新的 Active LTS 主版本号（如 v22）和最新的 Current 主版本号，仅返回 JSON {\"activeLts\": \"...\", \"current\": \"...\"}。",
+      "goal": "从页面版本表格中提取 Node.js v20 和 v18 的代号（Codename），仅返回 JSON {\"v20\": \"...\", \"v18\": \"...\"}。",
       "parallel": { "instances": 3, "strategy": "verify" }
     },
     {
-      "id": "B6",
-      "title": "HTML5 拖拽元素交换验证",
+      "id": "F06",
+      "category": "atomic-and-forms",
+      "subcategory": "pointer-and-grid",
+      "complexity": "medium",
+      "title": "研发看板 HTML5 拖拽卡片跨列移动",
       "difficulty": "L3",
       "mode": "mutating",
-      "dimensions": ["drag-and-drop", "dom-state-verify"],
-      "startUrl": "https://the-internet.herokuapp.com/drag_and_drop",
-      "goal": "先确认初始状态下左右两个方块的标题（A 和 B），使用 drag 原子操作把左侧方块拖到右侧方块上完成交换，验证交换后的左右标题并返回 JSON {\"before\": [...], \"after\": [...]}。"
+      "dimensions": ["drag-and-drop", "kanban-state"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/kanban",
+      "goal": "将「待处理」列中的 TASK-101 卡片通过 drag 原子操作拖拽到「已完成」列，验证底部状态文本更新为「待处理: 1 | 已完成: 1」，返回 JSON {\"moved\": \"TASK-101\", \"status\": \"...\"}。"
     },
     {
-      "id": "B7",
-      "title": "长页面滚动定位与浏览器前进后退导航",
-      "difficulty": "L3",
+      "id": "F07",
+      "category": "readonly-extraction",
+      "subcategory": "structured-read",
+      "complexity": "medium",
+      "title": "长页面滚动定位 + 详情导航与 history 后退回溯",
+      "difficulty": "L2",
       "mode": "readonly",
       "dimensions": ["scroll-viewport", "history-back-forward", "footer-evidence"],
-      "startUrl": "https://books.toscrape.com/",
-      "goal": "1) 向下滚动页面确认底部翻页信息；2) 进入 Travel 分类页记录页面标题与图书总数；3) 使用浏览器后退回到首页并验证已回到 All products 首页；4) 返回 JSON {\"travelTitle\": \"...\", \"travelCount\": ..., \"returnedHome\": true}。"
+      "startUrl": "{{FIXTURE_ORIGIN}}/scroll-history",
+      "goal": "1) 向下滚动页面并读取页脚校验码（AAP-FOOTER-2026）；2) 进入「进入版本详情页」读取构建版本号；3) 使用 history back 返回原页面验证已回到 /scroll-history，返回 JSON {\"footerCode\": \"...\", \"detailVersion\": \"...\", \"returnedPath\": \"...\"}。"
     },
     {
-      "id": "B8",
-      "title": "异步动态控件加载、启用输入框与抗 DOM 变更自愈",
+      "id": "F08",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "medium",
+      "title": "异步 DOM 变更：延迟移除复选框与动态启用输入框",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["async-dom-mutation", "enable-disable-input", "delayed-ui-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/async-controls",
+      "goal": "1) 点击「移除复选框」，等待异步完成后确认提示变为「已移除完成」；2) 点击「启用输入框」，等待输入框解除 disabled 并提示「输入框已启用」后，向该输入框填入「AAP-ASYNC-OK」；3) 返回 JSON {\"removeMsg\": \"...\", \"enableMsg\": \"...\", \"inputValue\": \"...\"}。"
+    },
+    {
+      "id": "F09",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "medium",
+      "title": "多步表单向导 + 校验失败自愈 + 下拉选择提交",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["multi-step-wizard", "form-validation-error", "select-dropdown"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/multi-step-form",
+      "goal": "1) 先直接点击「下一步」触发并记录错误提示；2) 填写项目名「AAP-Portal」、联系邮箱「qa@aap.dev」再点击「下一步」进入第 2 步；3) 下拉选择「生产环境」(prod) 并勾选「确认已通过灰度检查」，点击「提交工单」；4) 验证出现「提交成功」及摘要，返回 JSON {\"validationError\": \"...\", \"doneTitle\": \"...\", \"summary\": \"...\"}。"
+    },
+    {
+      "id": "F10",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "low",
+      "title": "抗干扰自愈：关闭全屏公告弹层并保存底层表单备注",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["modal-overlay-dismiss", "interference-self-heal", "form-save"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/modal-interference",
+      "goal": "页面初始被系统维护公告全屏弹层遮挡。请自动关闭该干扰弹层，然后在底层表单的「工单备注」输入框填入「抗干扰验证通过」并点击「保存备注」，确认结果文本更新后返回 JSON {\"result\": \"...\"}。"
+    },
+    {
+      "id": "F11",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "low",
+      "title": "防抖搜索输入与动态自动补全候选点击",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["debounce-search", "autocomplete-listbox"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/autocomplete",
+      "goal": "在搜索框中输入「Vue」，等待防抖候选列表出现后选择「Vue 3.5」，验证页面底部选中状态变为「已选择：Vue 3.5」，返回 JSON {\"selected\": \"...\"}。"
+    },
+    {
+      "id": "F12",
+      "category": "atomic-and-forms",
+      "subcategory": "pointer-and-grid",
+      "complexity": "low",
+      "title": "右键自定义上下文菜单打开与归档操作验证",
+      "difficulty": "L2",
+      "mode": "mutating",
+      "dimensions": ["right-click-context-menu", "menu-action-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/context-menu",
+      "goal": "对「订单 #ORD-9081」行使用 right_click 原子操作打开右键菜单，然后点击菜单中的「归档该订单」，验证状态文本更新为「状态：已归档 ORD-9081」，返回 JSON {\"status\": \"...\"}。"
+    },
+    {
+      "id": "F13",
+      "category": "atomic-and-forms",
+      "subcategory": "pointer-and-grid",
+      "complexity": "high",
+      "title": "监控数据表实时筛选 + 延迟降序排序 + 结构化核验",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["data-table-filter", "table-sort", "structured-extraction"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/data-table",
+      "goal": "1) 在筛选框输入「degraded」筛选异常服务；2) 点击「按延迟降序」按钮排序；3) 按当前表格顺序提取所有剩余服务名与 P95 延迟，返回 JSON 数组 [{\"name\": \"...\", \"latency\": 890}, ...]。"
+    },
+    {
+      "id": "F14",
+      "category": "readonly-extraction",
+      "subcategory": "scale-and-verify",
+      "complexity": "medium",
+      "title": "容器内滚动长列表定位第 65 行目标校验码",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["container-scroll", "long-list-search"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/virtual-list",
+      "goal": "在页面的滚动列表容器中定位第 65 行的内容，提取该行对应的校验码（格式如 TARGET-KEY-xxxx），返回 JSON {\"row\": 65, \"code\": \"...\"}。"
+    },
+    {
+      "id": "F15",
+      "category": "frontend-boundaries",
+      "subcategory": "shadow-and-iframe",
+      "complexity": "medium",
+      "title": "Shadow DOM Web Component 内部表单输入提交与宿主状态同步",
       "difficulty": "L4",
       "mode": "mutating",
-      "dimensions": ["async-dom-mutation", "interference-self-heal", "enable-disable-input"],
-      "startUrl": "https://the-internet.herokuapp.com/dynamic_controls",
-      "goal": "1) 点击 Remove 按钮移除复选框，等待异步加载完成并确认提示文本出现；2) 点击 Enable 按钮启用输入框，等待启用完成后在输入框填入 \"AAP_SELF_HEAL_OK\"；3) 返回 JSON {\"removedMessage\": \"...\", \"inputEnabled\": true, \"inputValue\": \"...\"}。"
+      "dimensions": ["shadow-dom-pierce", "custom-element-interaction"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/shadow-dom",
+      "goal": "在自定义元素 <aap-feedback-card> 的 Shadow DOM 内部输入框中填入「Shadow穿透正常」并点击「提交反馈」，验证组件状态和宿主页面状态文本都更新后，返回 JSON {\"componentStatus\": \"...\", \"hostOutput\": \"...\"}。"
+    },
+    {
+      "id": "F16",
+      "category": "frontend-boundaries",
+      "subcategory": "shadow-and-iframe",
+      "complexity": "high",
+      "title": "嵌套 Iframe 内部表单操作与 postMessage 跨文档回传验证",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["iframe-boundary", "cross-frame-postmessage"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/iframe-form",
+      "goal": "读取嵌套 iframe 中的内部令牌（如 IFRAME-TOKEN-7788），在 iframe 的输入框中填入该令牌并点击「回传主页面」，验证主页面顶部状态文本更新为「主页面状态：已收到 IFRAME-TOKEN-7788」，返回 JSON {\"token\": \"...\", \"parentMsg\": \"...\"}。"
+    },
+    {
+      "id": "F17",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "visual-and-style-qa",
+      "complexity": "high",
+      "title": "前端明显布局缺陷检测（溢出/遮挡/低对比度）与编号标注截图",
+      "difficulty": "L4",
+      "mode": "readonly",
+      "dimensions": ["css-style-inspection", "layout-defect-detection", "selector-annotate"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/visual-defects",
+      "goal": "1) 使用 query({ includeStyles: true }) 检查页面上的 #defect-overflow、#defect-overlap-a、#defect-overlap-b 和 #defect-contrast 的盒模型、溢出、位置重叠与颜色对比度；2) 一次性调用 annotate 使用 CSS selector 对这 3 处明显视觉缺陷（文本溢出截断、按钮被角标遮挡、低对比度按钮）打编号标注并输出截图；3) 返回 JSON 汇报 3 处缺陷类型与关键样式数据（如 overflowX、rect、color/backgroundColor）。"
+    },
+    {
+      "id": "F18",
+      "category": "atomic-and-forms",
+      "subcategory": "form-controls",
+      "complexity": "high",
+      "title": "级联动态下拉选择（大区→城市）与多选发布标签组合提交",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["cascader-dependent-select", "multi-checkbox-tags"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/cascader-widgets",
+      "goal": "1) 在「大区」下拉框选择「华南」(south)，等待「城市」下拉框解除 disabled 后选择「深圳」；2) 勾选发布标签中的「frontend」和「qa」两项复选框；3) 点击「生成配置摘要」，验证底部摘要文本更新为「摘要：south/深圳 | tags=frontend,qa」，返回 JSON {\"summary\": \"...\"}。"
+    },
+    {
+      "id": "F19",
+      "category": "resilience-and-state",
+      "subcategory": "async-and-interference",
+      "complexity": "high",
+      "title": "脏表单离开拦截弹窗：先继续编辑再二次确认放弃离开",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["unsaved-changes-guard", "confirm-dialog-recovery"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/unsaved-guard",
+      "goal": "1) 将「配置标题」修改为「未保存草稿」；2) 点击「离开页面」触发未保存提醒弹窗，先点击「继续编辑」确认仍停留在编辑页；3) 再次点击「离开页面」，这次点击「放弃修改并离开」，验证底部状态文本更新为「当前页面：已放弃修改并返回列表页」，返回 JSON {\"finalState\": \"...\"}。"
+    },
+    {
+      "id": "F20",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "user-journey-e2e",
+      "complexity": "high",
+      "title": "前端商城全链路端到端回归：搜索加购 + 购物车算账 + 结算确认",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["full-user-journey-e2e", "cart-state-math", "checkout-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/shop-journey",
+      "goal": "1) 搜索「键盘」并将「机械键盘 Pro」(¥499) 加入购物车 1 件；2) 清空搜索框，再将「人体工学鼠标」(¥199) 加入购物车 2 件；3) 核对购物车总价为「总价：¥897」；4) 点击「去结算」验证订单确认文本，返回 JSON {\"cartItems\": \"...\", \"total\": \"...\", \"orderDone\": \"...\"}。"
+    },
+    {
+      "id": "F21",
+      "category": "readonly-extraction",
+      "subcategory": "scale-and-verify",
+      "complexity": "low",
+      "title": "单页静态发布清单表格只读汇总统计",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["static-table-summary", "status-count-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/static-summary",
+      "goal": "只读解析页面上的版本发布清单表格，统计总行数以及状态为 ready 的模块名称列表，返回 JSON {\"totalRows\": 4, \"readyModules\": [\"...\"]}。"
+    },
+    {
+      "id": "F22",
+      "category": "frontend-boundaries",
+      "subcategory": "shadow-and-iframe",
+      "complexity": "low",
+      "title": "Shadow DOM 只读组件版本号与状态提取",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["shadow-dom-readonly", "badge-state-extract"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/shadow-readonly",
+      "goal": "只读穿透自定义元素 <aap-release-badge> 的 Shadow DOM，提取其中的版本号（如 AAP-REL-2026.11）和发布状态文本，返回 JSON {\"version\": \"...\", \"state\": \"...\"}。"
+    },
+    {
+      "id": "F23",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "visual-and-style-qa",
+      "complexity": "low",
+      "title": "单组件盒模型与尺寸样式轻量抽检（设计稿容差验证）",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["box-model-spot-check", "typography-metrics"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/box-model-check",
+      "goal": "使用 query({ includeStyles: true }) 检查 #hero-card 与 #cta-btn 的渲染宽高（width/height）、内边距（padding）、圆角（borderRadius）和字号（fontSize），判断 #cta-btn 是否满足 160x40 基准（允许 5% 容差），返回 JSON {\"heroCard\": {...}, \"ctaBtn\": {...}, \"withinTolerance\": true}。"
+    },
+    {
+      "id": "F24",
+      "category": "e2e-and-visual-qa",
+      "subcategory": "user-journey-e2e",
+      "complexity": "low",
+      "title": "单页多 Tab 切换与激活态/内容面板状态核验",
+      "difficulty": "L1",
+      "mode": "mutating",
+      "dimensions": ["tab-panel-switch", "aria-selected-state"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/tab-switcher",
+      "goal": "依次点击「规格参数」和「更新日志」Tab，记录每次切换后内容面板的文本，并确认最终「更新日志」Tab 处于激活状态，返回 JSON {\"specsText\": \"...\", \"changelogText\": \"...\"}。"
+    },
+    {
+      "id": "F25",
+      "category": "long-horizon-composite",
+      "subcategory": "workflow-workbench",
+      "complexity": "low",
+      "title": "长程复合(低)：发布工单台（关弹层→表筛选排序→异步解锁→校验自愈提交）",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["composite-modal-table", "composite-async-validation", "ticket-submit-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-release-desk",
+      "goal": "1) 关闭初始变更窗口公告弹层；2) 在服务表筛选「degraded」并点击「按P95延迟降序」，找出延迟最高的服务名；3) 点击「发起变更单」，等待异步检查完成解锁表单；4) 先故意留空邮箱点提交触发错误提示并记录，再填入该最高延迟服务名和邮箱「sre@aap.dev」提交；5) 核对受理结果，返回 JSON {\"topService\": \"...\", \"validationError\": \"...\", \"done\": \"...\"}。"
+    },
+    {
+      "id": "F26",
+      "category": "long-horizon-composite",
+      "subcategory": "workflow-workbench",
+      "complexity": "medium",
+      "title": "长程复合(中)：跨页工单流转（防抖选人→拖拽→右键验收→详情回执→history回退）",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-debounce-drag", "composite-context-route", "history-return-check"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-ops-flow",
+      "goal": "1) 在负责人搜索框输入「陈默」，等待防抖候选出现后选择「陈默 (FE-Lead)」；2) 将 OPS-301 卡片通过 drag 从「待处理」拖到「验收中」；3) 对 OPS-301 使用 right_click 打开右键菜单并点击「标记验收通过」；4) 点击出现的「查看验收回执」链接进入详情页读取回执编号；5) 使用 history back 返回原流转台确认路径回到 /composite-ops-flow，返回 JSON {\"owner\": \"...\", \"receiptCode\": \"...\", \"returnedPath\": \"...\"}。"
+    },
+    {
+      "id": "F27",
+      "category": "long-horizon-composite",
+      "subcategory": "workflow-workbench",
+      "complexity": "high",
+      "title": "长程复合(高)：全功能发布控制台（弹层→级联多选→脏表单拦截→异步预检→Shadow签发）",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-cascader-guard", "composite-async-shadow-sign", "console-e2e-verify"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-console",
+      "goal": "1) 关闭首次安全须知弹层；2) 级联选择大区「华东」(east) → 城市「上海」，并勾选标签 frontend 和 canary；3) 修改发布说明为「灰度发布v2」，点击「返回列表」触发脏表单离开拦截弹窗，再点「继续编辑」取消离开；4) 点击「触发预检」等待异步预检通过并解锁下方 Shadow DOM 签发区；5) 穿透 <aap-sign-pad> Shadow DOM 输入审批口令「APPROVE-2026」并点击「确认签发」；6) 核对主页面最终状态文本，返回 JSON {\"finalStatus\": \"...\"}。"
+    },
+    {
+      "id": "F28",
+      "category": "long-horizon-composite",
+      "subcategory": "cross-boundary-qa-journey",
+      "complexity": "low",
+      "title": "长程复合(低)：跨边界联动（Shadow DOM 读密钥→Iframe 回传→Tab 审计核验）",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["composite-shadow-to-iframe", "postmessage-audit-tab"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-boundary-sync",
+      "goal": "1) 穿透 <aap-secret-chip> Shadow DOM 读取动态密钥（如 KEY-SD-9942）；2) 在下方嵌套 iframe 的输入框填入该密钥并点击「校验并回传」；3) 点击「审计日志」Tab 确认面板已记录该密钥的审计通过条目，返回 JSON {\"key\": \"...\", \"auditLog\": \"...\"}。"
+    },
+    {
+      "id": "F29",
+      "category": "long-horizon-composite",
+      "subcategory": "cross-boundary-qa-journey",
+      "complexity": "medium",
+      "title": "长程复合(中)：商城下单 + 滚动生成验收单 + 样式缺陷检测与编号标注截图",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-shop-scroll", "composite-style-annotate"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-shop-qa",
+      "goal": "1) 搜索「显示器」将「4K 设计显示器」加入购物车 1 件，清空搜索再将「USB-C 扩展坞」加入购物车 2 件，核对总价为 ¥2897；2) 向下滚动点击「生成验收单」；3) 使用 query({ includeStyles: true }) 检查 #qa-overflow-note 的横向溢出与 #qa-low-contrast 的低对比度样式；4) 一次性调用 annotate 使用 CSS selector 对这 2 处视觉缺陷打编号标注并输出截图；5) 返回 JSON {\"total\": \"...\", \"defects\": [...]}。"
+    },
+    {
+      "id": "F30",
+      "category": "long-horizon-composite",
+      "subcategory": "cross-boundary-qa-journey",
+      "complexity": "high",
+      "title": "长程复合(高)：企业上线全栈验收（弹层→长列表→Iframe同步→Shadow放行→缺陷标注）",
+      "difficulty": "L5",
+      "mode": "mutating",
+      "dimensions": ["composite-enterprise-full-stack", "composite-iframe-shadow-visual", "release-gate-e2e"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/composite-enterprise-e2e",
+      "goal": "1) 关闭上线封网提醒弹层；2) 在批次长列表容器中定位第 45 行的批次号（BATCH-45-X9）；3) 在嵌套 iframe 中填入该批次号并选择环境「production」点击「同步配置」，确认主页面显示已同步；4) 穿透 Shadow DOM <aap-release-gate> 输入审批码「GO-LIVE」并点击「放行」，核对终态栏变为已放行；5) 使用 query({ includeStyles: true }) 检查 #final-banner-overflow 溢出与 #final-badge-overlap 遮挡问题，并一次性调用 annotate 标注这 2 处缺陷输出截图；6) 返回 JSON {\"batch\": \"...\", \"finalStatus\": \"...\", \"defects\": [...]}。"
+    },
+    {
+      "id": "F31",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "low",
+      "title": "插件临时泳道 Header 注入验证（主文档导航 + 前端 API 请求）",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["extension-lane-headers", "api-header-propagation"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/lane-echo",
+      "laneHeaders": {
+        "x-aap-lane": "canary-fe-01",
+        "x-test-swimlane": "staging-blue"
+      },
+      "goal": "读取页面显示的「文档请求泳道」和「API 请求泳道」，验证两者均准确携带注入的 canary-fe-01 与 staging-blue 泳道头，返回 JSON {\"docLane\": \"...\", \"apiLane\": \"...\"}。"
+    },
+    {
+      "id": "F32",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "medium",
+      "title": "插件接口 Mock 响应拦截：无后端闭环验证（GET 渲染 + POST 审批）",
+      "difficulty": "L3",
+      "mode": "mutating",
+      "dimensions": ["extension-mock-get", "extension-mock-post", "frontend-without-backend"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/mock-api-page",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/profile*",
+          "method": "GET",
+          "status": 200,
+          "body": { "user": "前端验收账号", "role": "FE-Owner", "quota": 99 }
+        },
+        {
+          "urlPattern": "*/api/v1/approve*",
+          "method": "POST",
+          "status": 200,
+          "body": { "approved": true, "ticketId": "MOCK-TK-888" }
+        }
+      ],
+      "goal": "页面依赖的两个后端接口尚未就绪，已通过插件 mockRoutes 注入真实格式模拟响应。请验证页面正确渲染出 Mock 用户信息与剩余额度 99，然后点击「提交审批」，确认审批结果显示「审批完成：MOCK-TK-888 (approved=true)」，返回 JSON {\"user\": \"...\", \"quota\": \"...\", \"approveResult\": \"...\"}。"
+    },
+    {
+      "id": "F33",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "high",
+      "title": "插件综合验证：临时泳道 Header + Mock 灰度配置 + 折扣结算闭环",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["extension-lane-plus-mock", "canary-discount-checkout"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/extension-combo",
+      "laneHeaders": {
+        "x-aap-lane": "qa-lane-99"
+      },
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/canary-config*",
+          "method": "GET",
+          "status": 200,
+          "body": { "featureFlag": "NEW_CHECKOUT_V2", "discountRate": 0.8 }
+        }
+      ],
+      "goal": "1) 验证页面命中测试泳道 qa-lane-99 并加载到 Mock 灰度开关 NEW_CHECKOUT_V2 (discount=0.8)；2) 保持订单金额 1000 并点击「执行 V2 折扣结算」；3) 验证结算结果为「结算成功：¥800 | lane=qa-lane-99」，返回 JSON {\"lane\": \"...\", \"flag\": \"...\", \"result\": \"...\"}。"
+    },
+    {
+      "id": "F34",
+      "category": "extension-and-network",
+      "subcategory": "lane-and-mock",
+      "complexity": "high",
+      "title": "插件多路并发验证：3 个自定义 Header + 3 个不同接口 Mock + 真实接口透传",
+      "difficulty": "L4",
+      "mode": "mutating",
+      "dimensions": ["extension-multi-headers", "extension-multi-mock-routes", "real-api-passthrough"],
+      "startUrl": "{{FIXTURE_ORIGIN}}/extension-multi-combo",
+      "laneHeaders": {
+        "x-aap-lane": "qa-lane-multi",
+        "x-test-swimlane": "staging-green",
+        "x-canary-group": "bucket-b"
+      },
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/v1/multi-user*",
+          "method": "GET",
+          "status": 200,
+          "body": { "user": "多接口测试员", "tier": "VIP" }
+        },
+        {
+          "urlPattern": "*/api/v1/multi-catalog*",
+          "method": "GET",
+          "status": 200,
+          "body": {
+            "items": [
+              { "id": "sku-1", "name": "云主机高配", "price": 500 },
+              { "id": "sku-2", "name": "SSD 数据盘", "price": 200 }
+            ]
+          }
+        },
+        {
+          "urlPattern": "*/api/v1/multi-order*",
+          "method": "POST",
+          "status": 201,
+          "headers": { "x-mock-source": "aap-ext" },
+          "body": { "orderId": "ORD-MULTI-777", "status": "created", "total": 700 }
+        }
+      ],
+      "goal": "1) 验证未 Mock 的真实接口 /api/lane-check 准确回显 3 个注入的泳道头（qa-lane-multi | staging-green | bucket-b）；2) 验证 2 个 GET Mock 接口正确渲染出用户「多接口测试员 (VIP)」和商品合计「¥700」；3) 点击「一键合并下单」触发第 3 个 POST Mock 接口，验证结果包含「ORD-MULTI-777」、「status=201」、「mockSrc=aap-ext」，返回 JSON {\"lanes\": \"...\", \"user\": \"...\", \"catalog\": \"...\", \"order\": \"...\"}。"
     }
   ]
 }

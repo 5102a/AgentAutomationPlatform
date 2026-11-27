@@ -1,0 +1,319 @@
+{
+  "version": 1,
+  "policy": {
+    "minEfficiencyRatio": 0.8,
+    "minJitterAllowanceMs": 1500
+  },
+  "tasks": {
+    "F01": {
+      "bestElapsedMs": 8275,
+      "lastElapsedMs": 14259,
+      "bestModelRequests": 1,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F02": {
+      "bestElapsedMs": 36214,
+      "lastElapsedMs": 79000,
+      "bestModelRequests": 6,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F03": {
+      "bestElapsedMs": 52141,
+      "lastElapsedMs": 69624,
+      "bestModelRequests": 10,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F04": {
+      "bestElapsedMs": 24104,
+      "lastElapsedMs": 83578,
+      "bestModelRequests": 3,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F05": {
+      "bestElapsedMs": 6790,
+      "lastElapsedMs": 18616,
+      "bestModelRequests": 1,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F06": {
+      "bestElapsedMs": 10622,
+      "lastElapsedMs": 82093,
+      "bestModelRequests": 2,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F07": {
+      "bestElapsedMs": 12671,
+      "lastElapsedMs": 50427,
+      "bestModelRequests": 4,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F08": {
+      "bestElapsedMs": 21839,
+      "lastElapsedMs": 84356,
+      "bestModelRequests": 5,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F09": {
+      "bestElapsedMs": 28937,
+      "lastElapsedMs": 96087,
+      "bestModelRequests": 8,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F10": {
+      "bestElapsedMs": 14137,
+      "lastElapsedMs": 51301,
+      "bestModelRequests": 3,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F11": {
+      "bestElapsedMs": 29028,
+      "lastElapsedMs": 64606,
+      "bestModelRequests": 4,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F12": {
+      "bestElapsedMs": 19859,
+      "lastElapsedMs": 44700,
+      "bestModelRequests": 3,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F13": {
+      "bestElapsedMs": 19331,
+      "lastElapsedMs": 42483,
+      "bestModelRequests": 3,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F14": {
+      "bestElapsedMs": 7861,
+      "lastElapsedMs": 98405,
+      "bestModelRequests": 1,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F15": {
+      "bestElapsedMs": 18494,
+      "lastElapsedMs": 42593,
+      "bestModelRequests": 2,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F16": {
+      "bestElapsedMs": 21631,
+      "lastElapsedMs": 33615,
+      "bestModelRequests": 2,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F17": {
+      "bestElapsedMs": 29399,
+      "lastElapsedMs": 50835,
+      "bestModelRequests": 3,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F18": {
+      "bestElapsedMs": 46883,
+      "lastElapsedMs": 67480,
+      "bestModelRequests": 5,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F19": {
+      "bestElapsedMs": 42450,
+      "lastElapsedMs": 76526,
+      "bestModelRequests": 6,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F20": {
+      "bestElapsedMs": 54296,
+      "lastElapsedMs": 121657,
+      "bestModelRequests": 7,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F21": {
+      "bestElapsedMs": 8835,
+      "lastElapsedMs": 9971,
+      "bestModelRequests": 1,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F22": {
+      "bestElapsedMs": 30961,
+      "lastElapsedMs": 52429,
+      "bestModelRequests": 3,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F23": {
+      "bestElapsedMs": 28966,
+      "lastElapsedMs": 28966,
+      "bestModelRequests": 2,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F24": {
+      "bestElapsedMs": 37528,
+      "lastElapsedMs": 44981,
+      "bestModelRequests": 3,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F25": {
+      "bestElapsedMs": 110070,
+      "lastElapsedMs": 110070,
+      "bestModelRequests": 13,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F26": {
+      "bestElapsedMs": 119211,
+      "lastElapsedMs": 119211,
+      "bestModelRequests": 15,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F27": {
+      "bestElapsedMs": 128643,
+      "lastElapsedMs": 128643,
+      "bestModelRequests": 18,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F28": {
+      "bestElapsedMs": 70002,
+      "lastElapsedMs": 70002,
+      "bestModelRequests": 5,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F29": {
+      "bestElapsedMs": 132600,
+      "lastElapsedMs": 132600,
+      "bestModelRequests": 20,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    },
+    "F30": {
+      "bestElapsedMs": 108113,
+      "lastElapsedMs": 108113,
+      "bestModelRequests": 11,
+      "updatedAt": "2026-11-27T13:47:45.357Z"
+    }
+  },
+  "milestones": [
+    {
+      "at": "2026-11-27T12:17:30.057Z",
+      "session": "existing",
+      "taskCount": 5,
+      "passed": 5,
+      "avgEfficiency": 1,
+      "totalElapsedMs": 102914
+    },
+    {
+      "at": "2026-11-27T12:39:58.333Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 6,
+      "passed": 6,
+      "avgEfficiency": 0.584,
+      "wallElapsedMs": 110103
+    },
+    {
+      "at": "2026-11-27T12:46:55.484Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 8,
+      "passed": 8,
+      "avgEfficiency": 0.969,
+      "wallElapsedMs": 122215
+    },
+    {
+      "at": "2026-11-27T12:51:35.128Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 10,
+      "passed": 10,
+      "avgEfficiency": 0.871,
+      "wallElapsedMs": 109474
+    },
+    {
+      "at": "2026-11-27T12:53:45.975Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 11,
+      "passed": 11,
+      "avgEfficiency": 0.813,
+      "wallElapsedMs": 106552
+    },
+    {
+      "at": "2026-11-27T13:03:04.592Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 13,
+      "passed": 13,
+      "avgEfficiency": 0.699,
+      "wallElapsedMs": 251752
+    },
+    {
+      "at": "2026-11-27T13:05:18.463Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 14,
+      "passed": 14,
+      "avgEfficiency": 0.723,
+      "wallElapsedMs": 115275
+    },
+    {
+      "at": "2026-11-27T13:13:10.261Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 15,
+      "passed": 15,
+      "avgEfficiency": 0.772,
+      "wallElapsedMs": 132809
+    },
+    {
+      "at": "2026-11-27T13:19:59.793Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 17,
+      "passed": 17,
+      "avgEfficiency": 0.567,
+      "wallElapsedMs": 131618
+    },
+    {
+      "at": "2026-11-27T13:25:50.880Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 19,
+      "passed": 19,
+      "avgEfficiency": 0.405,
+      "wallElapsedMs": 166351
+    },
+    {
+      "at": "2026-11-27T13:28:45.205Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 20,
+      "passed": 20,
+      "avgEfficiency": 0.643,
+      "wallElapsedMs": 156619
+    },
+    {
+      "at": "2026-11-27T13:34:36.246Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 24,
+      "passed": 24,
+      "avgEfficiency": 0.607,
+      "wallElapsedMs": 155903
+    },
+    {
+      "at": "2026-11-27T13:47:45.357Z",
+      "session": "existing",
+      "passK": "2/3",
+      "concurrency": 0,
+      "taskCount": 30,
+      "passed": 30,
+      "avgEfficiency": 0.496,
+      "wallElapsedMs": 149870
+    }
+  ]
+}

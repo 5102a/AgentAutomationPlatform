@@ -44,6 +44,23 @@ const laneAutoAttach = {
 };
 const sessionGone = error => /No session with given id|Session with given id not found|Target closed|Detached while handling command/i.test(error.message);
 
+function matchUrlPattern(pattern, url) {
+  const escaped = String(pattern || '').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
+  return new RegExp('^' + escaped + '$').test(String(url || ''));
+}
+
+function encodeBase64Utf8(str) {
+  const bytes = new TextEncoder().encode(String(str ?? ''));
+  let bin = '';
+  for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+  return btoa(bin);
+}
+
+async function installMockRoutes(target, mockRoutes) {
+  const patterns = mockRoutes.map(r => ({ urlPattern: r.urlPattern, requestStage: 'Request' }));
+  await chrome.debugger.sendCommand(target, 'Fetch.enable', { patterns });
+}
+
 async function installLaneHeaders(target, headers) {
   await chrome.debugger.sendCommand(target, 'Network.enable');
   await chrome.debugger.sendCommand(target, 'Network.setExtraHTTPHeaders', { headers });
@@ -63,8 +80,13 @@ async function installPausedServiceWorkerLane(target, headers, resume) {
 }
 
 async function removeTaskTabs(tab) {
+  const otherTaskTabIds = new Set();
+  for (const other of tabs.values()) {
+    if (other !== tab && other.id !== undefined) otherTaskTabIds.add(other.id);
+  }
+  const ids = [tab.id, ...[...tab.popups].filter(id => !otherTaskTabIds.has(id))];
   try {
-    await Promise.all([tab.id, ...tab.popups].map(id => chrome.tabs.remove(id).catch(async error => {
+    await Promise.all(ids.map(id => chrome.tabs.remove(id).catch(async error => {
       if (await chrome.tabs.get(id).catch(() => null)) throw error;
     })));
   } catch (error) {
@@ -126,19 +148,19 @@ function connect() {
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
       resolve();
     });
-    void identity().then(data => { if (native === port) port.postMessage({ type: 'hello', ...data, laneHeaders: true }); });
+    void identity().then(data => { if (native === port) port.postMessage({ type: 'hello', ...data, laneHeaders: true, mockRoutes: true }); });
   });
   return handshake;
 }
 
 const allowed = /^(Accessibility|CSS|DOM|DOMSnapshot|Emulation|Input|Page|Runtime)\./;
 const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, mockRoutes }) {
   try {
     let result = {};
     if (op === 'open') {
       if (tabs.has(task)) throw new Error('Task tab already exists');
-      const tab = { children: new Map(), popups: new Set(), laneHeaders };
+      const tab = { children: new Map(), popups: new Set(), laneHeaders, mockRoutes };
       tabs.set(task, tab);
       const requireActive = () => {
         if (native !== port || tab.closing || tabs.get(task) !== tab) throw new Error('The task tab was closed before opening.');
@@ -163,6 +185,10 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         if (laneHeaders) {
           try { await installLaneHeaders({ tabId }, laneHeaders); }
           catch { throw new Error('Could not configure lane headers for the paired task tab.'); }
+        }
+        if (Array.isArray(mockRoutes) && mockRoutes.length > 0) {
+          try { await installMockRoutes({ tabId }, mockRoutes); }
+          catch { throw new Error('Could not configure mock routes for the paired task tab.'); }
         }
         requireActive();
         const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo');
@@ -221,6 +247,28 @@ function withoutLaneHeaders(headers, laneHeaders) {
 chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
   for (const [task, tab] of tabs) {
     if (tab.id !== tabId) continue;
+    if (method === 'Fetch.requestPaused' && Array.isArray(tab.mockRoutes) && tab.mockRoutes.length > 0) {
+      const target = sessionTarget(tabId, sessionId);
+      const reqUrl = params.request?.url || '';
+      const reqMethod = String(params.request?.method || 'GET').toUpperCase();
+      const matched = tab.mockRoutes.find(r =>
+        matchUrlPattern(r.urlPattern, reqUrl) && (!r.method || r.method === reqMethod)
+      );
+      if (matched) {
+        const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({ name, value: String(value) }));
+        void chrome.debugger.sendCommand(target, 'Fetch.fulfillRequest', {
+          requestId: params.requestId,
+          responseCode: matched.status ?? 200,
+          responseHeaders,
+          body: encodeBase64Utf8(matched.body ?? ''),
+        }).catch(() => {});
+      } else {
+        void chrome.debugger.sendCommand(target, 'Fetch.continueRequest', {
+          requestId: params.requestId,
+        }).catch(() => {});
+      }
+      break;
+    }
     if (method === 'Target.detachedFromTarget') forgetChild(tab, params.sessionId);
     if (tab.closing) break;
     if (method === 'Target.attachedToTarget') {
@@ -257,21 +305,23 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     break;
   }
 });
-function disconnected(tabId) {
+function disconnected(tabId, reason = 'unknown') {
   for (const [task, tab] of tabs) {
     if (tab.id !== tabId) continue;
     if (!tab.closing) {
       if (tab.laneHeaders) reportDetached(task);
       else {
         void closeTab(task).catch(() => {});
-        send({ type: 'detached', task });
+        send({ type: 'detached', task, reason });
       }
     }
     break;
   }
 }
 chrome.tabs.onCreated.addListener(tab => {
+  if (tab.openerTabId === undefined) return;
   for (const task of tabs.values()) {
+    if (task.id === undefined) continue;
     if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) {
       task.popups.add(tab.id);
       if (tab.id !== undefined && tab.windowId !== undefined) void groupTaskTab(tab.id, tab.windowId);
@@ -280,9 +330,9 @@ chrome.tabs.onCreated.addListener(tab => {
 });
 chrome.tabs.onRemoved.addListener(tabId => {
   for (const task of tabs.values()) task.popups.delete(tabId);
-  disconnected(tabId);
+  disconnected(tabId, 'tab_removed');
 });
-chrome.debugger.onDetach.addListener(({ tabId }) => disconnected(tabId));
+chrome.debugger.onDetach.addListener(({ tabId }, reason) => disconnected(tabId, 'debugger_detach:' + (reason || 'unknown')));
 
 chrome.runtime.onMessage.addListener((request, sender, reply) => {
   if (sender.url !== chrome.runtime.getURL('pair.html')) return;

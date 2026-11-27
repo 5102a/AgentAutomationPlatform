@@ -99,6 +99,79 @@ export function createStagehandPairedBrowser(config, signal) {
     toolTimings.push({ tool: 'snapshot', totalMs: snap.ms, snapshotChars: snap.formattedTree.length });
     return text('URL: ' + snap.url + '\n\n' + snap.formattedTree);
   }, 'snapshot'));
+
+  server.registerTool('query', {
+    description: 'Strictly read-only DOM & computed style query by CSS selector (supports optional Shadow DOM pierce). Returns text, href, className, title, ariaLabel, value, checked, disabled, dataset, bounding rect, and optional full CSS box-model/typography/layout metrics for UI design fidelity QA.',
+    inputSchema: {
+      selector: z.string().trim().min(1).max(300).describe('CSS selector to inspect'),
+      limit: z.number().int().min(1).max(50).optional().describe('Max elements to return (default 30)'),
+      includeShadow: z.boolean().optional().describe('Also search open Shadow DOM roots (default false)'),
+      includeStyles: z.boolean().optional().describe('Include detailed CSS box model (margin/padding/borderRadius/width/height), typography (fontSize/fontWeight/lineHeight/fontFamily), and layout (display/position/zIndex/opacity/overflow) metrics (default false)'),
+    },
+  }, handle(async (page, { selector, limit = 30, includeShadow = false, includeStyles = false }) => {
+    const t0 = performance.now();
+    const matches = await page.evaluate(({ sel, max, pierce, withStyles }) => {
+      const found = [];
+      const collect = root => {
+        if (found.length >= max) return;
+        try {
+          for (const el of root.querySelectorAll(sel)) {
+            if (found.length >= max) break;
+            found.push(el);
+          }
+        } catch {}
+        if (pierce && found.length < max) {
+          for (const el of root.querySelectorAll('*')) {
+            if (el.shadowRoot) collect(el.shadowRoot);
+            if (found.length >= max) break;
+          }
+        }
+      };
+      collect(document);
+      return found.map(el => {
+        const r = el.getBoundingClientRect();
+        const style = window.getComputedStyle(el);
+        const dataset = el instanceof HTMLElement && el.dataset && Object.keys(el.dataset).length > 0
+          ? Object.fromEntries(Object.entries(el.dataset).slice(0, 8))
+          : undefined;
+        return {
+          tag: el.tagName.toLowerCase(),
+          text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240),
+          ...(el instanceof HTMLAnchorElement && el.href ? { href: el.href } : {}),
+          ...(typeof el.className === 'string' && el.className.trim() ? { className: el.className.trim().slice(0, 160) } : {}),
+          ...(el.getAttribute('title') ? { title: el.getAttribute('title').slice(0, 120) } : {}),
+          ...(el.getAttribute('aria-label') ? { ariaLabel: el.getAttribute('aria-label').slice(0, 120) } : {}),
+          ...('value' in el && typeof el.value === 'string' && el.value ? { value: el.value.slice(0, 160) } : {}),
+          ...('checked' in el && typeof el.checked === 'boolean' ? { checked: el.checked } : {}),
+          ...('disabled' in el && typeof el.disabled === 'boolean' ? { disabled: el.disabled } : {}),
+          ...(dataset ? { dataset } : {}),
+          overflowX: el.scrollWidth > el.clientWidth + 1,
+          overflowY: el.scrollHeight > el.clientHeight + 1,
+          rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
+          color: style.color,
+          backgroundColor: style.backgroundColor,
+          ...(withStyles ? {
+            styles: {
+              margin: `${style.marginTop} ${style.marginRight} ${style.marginBottom} ${style.marginLeft}`,
+              padding: `${style.paddingTop} ${style.paddingRight} ${style.paddingBottom} ${style.paddingLeft}`,
+              borderWidth: style.borderTopWidth,
+              borderRadius: style.borderRadius,
+              fontSize: style.fontSize,
+              fontWeight: style.fontWeight,
+              lineHeight: style.lineHeight,
+              fontFamily: style.fontFamily.slice(0, 80),
+              display: style.display,
+              position: style.position,
+              zIndex: style.zIndex,
+              opacity: style.opacity,
+            },
+          } : {}),
+        };
+      });
+    }, { sel: selector, max: limit, pierce: includeShadow, withStyles: includeStyles });
+    toolTimings.push({ tool: 'query', totalMs: Math.round(performance.now() - t0), count: matches.length });
+    return text(JSON.stringify({ url: page.url(), count: matches.length, matches }));
+  }, 'query'));
   server.registerTool('screenshot', {
     description: 'Capture the current authorized task tab. Set save: true to save a high-res PNG for the caller.',
     inputSchema: {
@@ -129,12 +202,13 @@ export function createStagehandPairedBrowser(config, signal) {
 
   const annotationItemSchema = z.object({
     id: z.string().min(1).max(60).optional().describe('Bracketed Stagehand element ID from the latest snapshot'),
+    selector: z.string().trim().min(1).max(300).optional().describe('CSS selector of the element to highlight and label'),
     box: z.object({
       x: z.number(),
       y: z.number(),
       width: z.number().positive(),
       height: z.number().positive(),
-    }).optional().describe('Fallback viewport bounding box when no snapshot ID fits'),
+    }).optional().describe('Fallback viewport bounding box when no snapshot ID or selector fits'),
     label: z.string().trim().min(1).max(120).describe('Short UI review / bug note shown next to the highlight'),
     severity: z.enum(['bug', 'warning', 'ok', 'info']).optional().describe('Color style: bug (red), warning (orange), ok (green), info (blue)'),
   });
@@ -161,6 +235,7 @@ export function createStagehandPairedBrowser(config, signal) {
         if (!xpath) throw new Error(`Snapshot ID "${item.id}" is missing or stale. Take a new snapshot first.`);
         return { xpath, label: item.label, severity };
       }
+      if (item.selector) return { selector: item.selector, label: item.label, severity };
       if (item.box) return { box: item.box, label: item.label, severity };
       throw new Error('Each annotation item must include either id or box.');
     });
@@ -213,7 +288,7 @@ export function createStagehandPairedBrowser(config, signal) {
     assertAllowedPage(url, config.origins);
     const marker = randomUUID();
     await page.evaluate(browserTargetIdentity, { op: 'watch', marker });
-    const snapshot = await page.snapshot({ includeIframes: false });
+    const snapshot = await page.snapshot({ includeIframes: true });
     const paths = [...new Set(Object.values(snapshot.xpathMap).map(targetXPath))];
     const identities = await page.evaluate(browserTargetIdentity, { paths, marker });
     if (page.url() !== url) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
@@ -290,7 +365,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const expectLink = action.op === 'click' && isPageLink(link, startPageUrl, config.origins)
         && Boolean(await readCurrentPageLink(page, xpath).catch(() => null));
       await showBrowserAction(page, target);
-      const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, targetXpath, expected: identity }, action,
+      const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
         randomUUID(), selector => page.deepLocator(selector));
       if (outcome === 'stale' || outcome === 'partial') {
         const dispatched = executed + Number(outcome === 'partial');

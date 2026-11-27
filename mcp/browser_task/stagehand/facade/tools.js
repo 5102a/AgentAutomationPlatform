@@ -164,6 +164,18 @@ export class StagehandFacadeTools {
             return { url: await page.url(), snapshot: this.options.compactSnapshot(snapshot) };
         });
     }
+    history(direction) {
+        return this.enqueue("run", async () => {
+            const page = await this.activePage();
+            this.snapshotsByPage.delete(page.pageId);
+            if (direction === "back") await page.evaluate(() => window.history.back());
+            else if (direction === "forward") await page.evaluate(() => window.history.forward());
+            else await page.evaluate(() => window.location.reload());
+            await new Promise(resolve => setTimeout(resolve, 450));
+            const snapshot = await this.snapshotNow({});
+            return { url: await page.url(), snapshot: this.options.compactSnapshot(snapshot) };
+        });
+    }
     runActions(actions) {
         return this.enqueue("run", ()=>this.runActionsNow(actions));
     }
@@ -197,6 +209,18 @@ export class StagehandFacadeTools {
                 ...snapshot.xpathMap
             }
         });
+        if (this.options.compactSnapshot && snapshot.urlMap && typeof snapshot.urlMap === "object") {
+            return snapshot.formattedTree.split(/\r?\n/).map(line => {
+                const m = /^\s*\[(\d+(?:-\d+)*)\]\s+link\b/.exec(line);
+                if (!m) return line;
+                const rawHref = snapshot.urlMap[m[1]];
+                if (typeof rawHref !== "string") return line;
+                const href = rawHref.trim();
+                if (!href || href === "#" || /^javascript:/i.test(href) || line.includes(href)) return line;
+                const clipped = href.length > 120 ? href.slice(0, 117) + "..." : href;
+                return `${line} (${clipped})`;
+            }).join("\n");
+        }
         return snapshot.formattedTree;
     }
     async screenshotNow(options) {

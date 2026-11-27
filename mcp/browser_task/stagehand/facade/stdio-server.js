@@ -30,6 +30,9 @@ const navigationInput = z.strictObject({
         return !url.username && !url.password;
     })
 });
+const historyInput = z.strictObject({
+    history: z.enum(["back", "forward", "reload"])
+});
 let facadeTools = facadeToolsFor(facadeSurfaceFromArgs(process.argv.slice(2)));
 if (aapTask) {
     const [run, ...rest] = facadeTools;
@@ -42,7 +45,8 @@ if (aapTask) {
             ...run.inputSchema,
             properties: {
                 ...(serialWrite ? { actions: run.inputSchema.properties.actions } : run.inputSchema.properties),
-                url: { type: "string", description: "HTTP(S) page to open and snapshot" }
+                url: { type: "string", description: "HTTP(S) page to open and snapshot" },
+                history: { type: "string", enum: ["back", "forward", "reload"], description: "Browser history navigation" }
             }
         }
     }, ...rest];
@@ -88,6 +92,10 @@ server.server.setRequestHandler(CallToolRequestSchema, async (request, extra)=>t
                         if (aapTask && Object.hasOwn(args, "url")) {
                             const { url } = navigationInput.parse(args);
                             return textResult(stringifyResult(await (await ensureResources()).tools.navigate(url)));
+                        }
+                        if (aapTask && Object.hasOwn(args, "history")) {
+                            const { history } = historyInput.parse(args);
+                            return textResult(stringifyResult(await (await ensureResources()).tools.history(history)));
                         }
                         if (serialWrite && Object.hasOwn(args, "code")) throw new Error("Use sequential actions in the single execution phase.");
                         const input = CodeModeRunInputSchema.parse(args);

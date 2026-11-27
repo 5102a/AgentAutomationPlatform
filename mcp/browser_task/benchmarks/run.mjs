@@ -1,32 +1,50 @@
 #!/usr/bin/env node
 /**
- * AAP Browser Use 多维度端到端评测运行器与去重守卫。
+ * AAP Browser Use 设备无关、多维度前端端到端回归运行器（支持任务间并行 + Pass@K 验收 + 80% 效率底线门禁）。
  * 用法：
  *   node mcp/browser_task/benchmarks/run.mjs --validate-only
- *   node mcp/browser_task/benchmarks/run.mjs --ids B1,B6,B7,B8 --session existing
+ *   node mcp/browser_task/benchmarks/run.mjs --check-baseline --update-baseline
+ *   node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --concurrency 6 --check-baseline --update-baseline
+ *   node mcp/browser_task/benchmarks/run.mjs --ids F06 --attempts 1 --min-passes 1
  */
-import { readFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { startFrontendFixtures } from './frontend-fixtures.mjs';
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(BENCH_DIR, '..');
 const TASKS_FILE = path.join(BENCH_DIR, 'tasks.json');
+const BASELINE_FILE = path.join(BENCH_DIR, 'baseline.json');
 const ENTRY = path.join(ROOT, 'aap-browser.mjs');
+
+const VALID_COMPLEXITIES = new Set(['low', 'medium', 'high']);
 
 export function validateBenchmarkRegistry(registry) {
   const errors = [];
   const seenIds = new Set();
   const seenSets = new Set();
   const maxJaccard = registry.dedupPolicy?.maxSameModeJaccard ?? 0.79;
+  const taxonomy = registry.taxonomy ?? null;
   const tasks = Array.isArray(registry.tasks) ? registry.tasks : [];
   if (tasks.length === 0) errors.push('tasks.json must contain at least one task.');
 
   for (const task of tasks) {
     if (!task.id || seenIds.has(task.id)) errors.push(`Duplicate or missing task id: ${task.id}`);
     seenIds.add(task.id);
+    if (taxonomy) {
+      if (!task.category || !taxonomy[task.category]) {
+        errors.push(`Task ${task.id} has unknown category: ${task.category}`);
+      } else if (!task.subcategory || !taxonomy[task.category].subcategories?.[task.subcategory]) {
+        errors.push(`Task ${task.id} has unknown subcategory "${task.subcategory}" under category "${task.category}"`);
+      }
+      if (!VALID_COMPLEXITIES.has(task.complexity)) {
+        errors.push(`Task ${task.id} must declare complexity in low|medium|high (got ${task.complexity})`);
+      }
+    }
     if (!Array.isArray(task.dimensions) || task.dimensions.length === 0) {
       errors.push(`Task ${task.id} must declare non-empty dimensions.`);
       continue;
@@ -53,19 +71,241 @@ export function validateBenchmarkRegistry(registry) {
   }
 
   const allDimensions = [...new Set(tasks.flatMap(t => t.dimensions ?? []))].sort();
-  return { ok: errors.length === 0, errors, taskCount: tasks.length, dimensionCount: allDimensions.length, allDimensions };
+  let matrixCoverage = null;
+  if (taxonomy) {
+    const missingSlots = [];
+    let totalSlots = 0;
+    for (const [cat, info] of Object.entries(taxonomy)) {
+      for (const sub of Object.keys(info.subcategories ?? {})) {
+        for (const comp of VALID_COMPLEXITIES) {
+          totalSlots++;
+          const hit = tasks.some(t => t.category === cat && t.subcategory === sub && t.complexity === comp);
+          if (!hit) missingSlots.push(`${cat}/${sub}/${comp}`);
+        }
+      }
+    }
+    matrixCoverage = {
+      coveredSlots: totalSlots - missingSlots.length,
+      totalSlots,
+      missingSlots,
+    };
+  }
+  return { ok: errors.length === 0, errors, taskCount: tasks.length, dimensionCount: allDimensions.length, ...(matrixCoverage ? { matrixCoverage } : {}), allDimensions };
+}
+
+export function evaluateEfficiency(result, baselineEntry, policy = {}) {
+  const minRatio = policy.minEfficiencyRatio ?? 0.8;
+  const jitterMs = policy.minJitterAllowanceMs ?? 1500;
+  if (!baselineEntry || !result.ok) return { ratio: null, withinFloor: result.ok, maxAllowedMs: null };
+  const bestMs = baselineEntry.bestElapsedMs;
+  const maxAllowedMs = Math.round(Math.max(bestMs / minRatio, bestMs + jitterMs));
+  const rawRatio = bestMs / Math.max(1, result.elapsedMs);
+  const ratio = Math.round(Math.min(1.5, rawRatio) * 1000) / 1000;
+  return { ratio, withinFloor: result.elapsedMs <= maxAllowedMs, bestMs, maxAllowedMs };
+}
+
+function median(values) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
+}
+
+function createSemaphore(limit) {
+  if (!limit || limit <= 0) return async fn => fn();
+  let active = 0;
+  const queue = [];
+  return async fn => {
+    if (active >= limit) {
+      await new Promise(resolve => queue.push(resolve));
+    }
+    active++;
+    try {
+      return await fn();
+    } finally {
+      active--;
+      const next = queue.shift();
+      if (next) next();
+    }
+  };
 }
 
 function parseCliArgs(argv) {
-  const opts = { validateOnly: false, ids: null, session: 'existing', timeoutMs: 180_000 };
+  const opts = {
+    validateOnly: false,
+    ids: null,
+    category: null,
+    subcategory: null,
+    complexity: null,
+    session: 'existing',
+    timeoutMs: 180_000,
+    updateBaseline: false,
+    checkBaseline: false,
+    clearLocks: true,
+    concurrency: 0,
+    attempts: 3,
+    minPasses: 2,
+  };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
     if (arg === '--validate-only') opts.validateOnly = true;
+    else if (arg === '--update-baseline') opts.updateBaseline = true;
+    else if (arg === '--check-baseline') opts.checkBaseline = true;
+    else if (arg === '--no-clear-locks') opts.clearLocks = false;
     else if (arg === '--ids' && argv[i + 1]) opts.ids = argv[++i].split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
+    else if (arg === '--category' && argv[i + 1]) opts.category = argv[++i].trim();
+    else if (arg === '--subcategory' && argv[i + 1]) opts.subcategory = argv[++i].trim();
+    else if (arg === '--complexity' && argv[i + 1]) opts.complexity = argv[++i].trim().toLowerCase();
     else if (arg === '--session' && argv[i + 1]) opts.session = argv[++i];
     else if (arg === '--timeout-ms' && argv[i + 1]) opts.timeoutMs = Number(argv[++i]) || 180_000;
+    else if (arg === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(0, Number(argv[++i]) || 0);
+    else if (arg === '--attempts' && argv[i + 1]) opts.attempts = Math.max(1, Number(argv[++i]) || 3);
+    else if (arg === '--min-passes' && argv[i + 1]) opts.minPasses = Math.max(1, Number(argv[++i]) || 2);
+    else if (arg === '--pass-k' && argv[i + 1]) {
+      const m = String(argv[++i]).match(/^(\d+)\s*\/\s*(\d+)$/);
+      if (m) {
+        opts.minPasses = Math.max(1, Number(m[1]));
+        opts.attempts = Math.max(opts.minPasses, Number(m[2]));
+      }
+    }
   }
+  opts.minPasses = Math.min(opts.minPasses, opts.attempts);
   return opts;
+}
+
+function withAttemptTag(urlStr, attemptIndex, addTag) {
+  if (!addTag) return urlStr;
+  try {
+    const u = new URL(urlStr);
+    u.searchParams.set('_aap_try', String(attemptIndex + 1));
+    return u.toString();
+  } catch {
+    return urlStr;
+  }
+}
+
+async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex) {
+  const t0 = Date.now();
+  const baseStartUrl = fixtureServer
+    ? task.startUrl.replaceAll('{{FIXTURE_ORIGIN}}', fixtureServer.origin)
+    : task.startUrl;
+  const startUrl = withAttemptTag(baseStartUrl, attemptIndex, task.mode !== 'readonly');
+  const useIsolated = Boolean(task.parallel) || opts.session === 'isolated';
+  const args = {
+    session: useIsolated ? 'isolated' : 'existing',
+    ...(!useIsolated ? { visible: true } : {}),
+    startUrl,
+    goal: task.goal,
+    timeoutMs: Math.min(opts.timeoutMs, 150_000),
+    ...(task.mode === 'readonly' && !task.parallel ? { mode: 'readonly' } : {}),
+    ...(task.parallel ? { parallel: task.parallel } : {}),
+    ...(task.laneHeaders ? { laneHeaders: task.laneHeaders } : {}),
+    ...(task.mockRoutes ? { mockRoutes: task.mockRoutes } : {}),
+  };
+  try {
+    let res;
+    for (let retry = 0; retry < 4; retry++) {
+      res = await client.callTool({ name: 'browser_task', arguments: args }, undefined, { timeout: opts.timeoutMs });
+      const errMsg = res.isError ? JSON.stringify(res.structuredContent ?? res.content ?? '') : '';
+      if (!res.isError || !errMsg.includes('Too many browser tasks')) break;
+      await new Promise(r => setTimeout(r, 1500 + retry * 1000));
+    }
+    const sc = res.structuredContent ?? {};
+    const elapsedMs = Date.now() - t0;
+    const ok = !res.isError;
+    const eff = evaluateEfficiency({ ok, elapsedMs }, baselineEntry, efficiencyPolicy);
+    return {
+      attempt: attemptIndex + 1,
+      ok,
+      elapsedMs,
+      modelRequests: sc.modelRequests ?? null,
+      efficiency: eff,
+      qualified: ok && (!opts.checkBaseline || !baselineEntry || eff.withinFloor !== false),
+      answerPreview: typeof sc.answer === 'string' ? sc.answer.slice(0, 160) : sc.answer ? JSON.stringify(sc.answer).slice(0, 160) : null,
+      error: res.isError ? (sc.error ?? res.content?.[0]?.text?.slice(0, 240)) : null,
+    };
+  } catch (err) {
+    return {
+      attempt: attemptIndex + 1,
+      ok: false,
+      elapsedMs: Date.now() - t0,
+      modelRequests: null,
+      efficiency: { ratio: null, withinFloor: false, maxAllowedMs: null },
+      qualified: false,
+      answerPreview: null,
+      error: String(err?.message || err).slice(0, 240),
+    };
+  }
+}
+
+async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot) {
+  const attempts = [];
+  const needSelfSerial = Boolean(task.serialSelf) || Boolean(task.parallel);
+
+  if (needSelfSerial) {
+    // 涉及同源持久化存储或内部已多实例并行的任务，自身 K 次串行执行并支持早停，同时仍与其他任务并行
+    let qualifiedSoFar = 0;
+    let passedSoFar = 0;
+    for (let i = 0; i < opts.attempts; i++) {
+      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i));
+      attempts.push(a);
+      if (a.ok) passedSoFar++;
+      if (a.qualified) qualifiedSoFar++;
+      const remaining = opts.attempts - (i + 1);
+      if (qualifiedSoFar >= opts.minPasses) break;
+      if (passedSoFar + remaining < opts.minPasses) break;
+      if (opts.checkBaseline && baselineEntry && qualifiedSoFar + remaining < opts.minPasses) break;
+    }
+  } else {
+    // 独立无跨 Tab 状态污染的任务，K 次尝试全部并行跑
+    const settled = await Promise.all(
+      Array.from({ length: opts.attempts }, (_, i) =>
+        withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i))
+      )
+    );
+    attempts.push(...settled);
+  }
+
+  const passedAttempts = attempts.filter(a => a.ok);
+  const qualifiedAttempts = attempts.filter(a => a.qualified);
+  const passedCount = passedAttempts.length;
+  const qualifiedCount = qualifiedAttempts.length;
+  const ok = passedCount >= opts.minPasses;
+  const withinFloor = !baselineEntry ? ok : qualifiedCount >= opts.minPasses;
+  const repElapsedMs = median(passedAttempts.map(a => a.elapsedMs)) ?? median(attempts.map(a => a.elapsedMs));
+  const repModelRequests = median(passedAttempts.map(a => a.modelRequests).filter(v => typeof v === 'number'));
+  const repEff = evaluateEfficiency({ ok, elapsedMs: repElapsedMs ?? 0 }, baselineEntry, efficiencyPolicy);
+  const sampleOk = passedAttempts[0];
+  const sampleErr = attempts.find(a => !a.ok);
+
+  const item = {
+    id: task.id,
+    category: task.category ?? null,
+    subcategory: task.subcategory ?? null,
+    complexity: task.complexity ?? null,
+    title: task.title,
+    difficulty: task.difficulty,
+    mode: task.mode,
+    dimensions: task.dimensions,
+    ok,
+    passK: `${passedCount}/${attempts.length} (need ${opts.minPasses})`,
+    qualifiedK: `${qualifiedCount}/${attempts.length}`,
+    elapsedMs: repElapsedMs,
+    modelRequests: repModelRequests,
+    efficiency: { ...repEff, withinFloor },
+    attempts: attempts.map(a => ({
+      attempt: a.attempt,
+      ok: a.ok,
+      elapsedMs: a.elapsedMs,
+      ratio: a.efficiency?.ratio ?? null,
+      qualified: a.qualified,
+      ...(a.error ? { error: a.error } : {}),
+    })),
+    answerPreview: sampleOk?.answerPreview ?? null,
+    error: ok ? null : (sampleErr?.error ?? 'Pass@K threshold not met'),
+  };
+  console.log(JSON.stringify(item));
+  return item;
 }
 
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
@@ -82,47 +322,114 @@ if (isCli) {
     process.exit(0);
   }
 
-  const selected = opts.ids
-    ? registry.tasks.filter(t => opts.ids.includes(t.id.toUpperCase()))
-    : registry.tasks;
-
-  const client = new Client({ name: 'aap-browser-benchmarks', version: '1.0.0' });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [ENTRY], env: { ...process.env } }));
-  const results = [];
+  let baseline = { version: 1, policy: registry.efficiencyPolicy ?? { minEfficiencyRatio: 0.8, minJitterAllowanceMs: 1500 }, tasks: {}, milestones: [] };
   try {
-    for (const task of selected) {
-      const t0 = Date.now();
-      const useIsolated = Boolean(task.parallel) || opts.session === 'isolated';
-      const args = {
-        session: useIsolated ? 'isolated' : 'existing',
-        ...(!useIsolated ? { visible: true } : {}),
-        startUrl: task.startUrl,
-        goal: task.goal,
-        ...(task.mode === 'readonly' && !task.parallel ? { mode: 'readonly' } : {}),
-        ...(task.parallel ? { parallel: task.parallel } : {}),
-      };
-      const res = await client.callTool({ name: 'browser_task', arguments: args }, undefined, { timeout: opts.timeoutMs });
-      const sc = res.structuredContent ?? {};
-      const item = {
-        id: task.id,
-        title: task.title,
-        difficulty: task.difficulty,
-        mode: task.mode,
-        dimensions: task.dimensions,
-        ok: !res.isError,
-        elapsedMs: Date.now() - t0,
-        modelRequests: sc.modelRequests ?? null,
-        answerPreview: typeof sc.answer === 'string' ? sc.answer.slice(0, 220) : sc.answer ? JSON.stringify(sc.answer).slice(0, 220) : null,
-        error: res.isError ? (sc.error ?? res.content?.[0]?.text?.slice(0, 260)) : null,
-      };
-      results.push(item);
-      console.log(JSON.stringify(item));
-    }
-  } finally {
-    await client.close();
+    baseline = JSON.parse(await readFile(BASELINE_FILE, 'utf8'));
+  } catch {}
+
+  const selected = registry.tasks.filter(t => {
+    if (opts.ids && !opts.ids.includes(t.id.toUpperCase())) return false;
+    if (opts.category && t.category !== opts.category) return false;
+    if (opts.subcategory && t.subcategory !== opts.subcategory) return false;
+    if (opts.complexity && t.complexity !== opts.complexity) return false;
+    return true;
+  });
+
+  if (opts.clearLocks) {
+    const opsDir = path.join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'browser-recovery', 'operations');
+    await rm(opsDir, { recursive: true, force: true }).catch(() => {});
   }
 
+  const needsFixtures = selected.some(t => String(t.startUrl || '').includes('{{FIXTURE_ORIGIN}}'));
+  const fixtureServer = needsFixtures ? await startFrontendFixtures() : null;
+
+  const suiteStart = Date.now();
+  const client = new Client({ name: 'aap-browser-benchmarks', version: '2.1.0' });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [ENTRY], env: { ...process.env } }));
+  const withSlot = createSemaphore(opts.concurrency);
+  let results = [];
+  try {
+    results = await Promise.all(
+      selected.map(task =>
+        runTaskPassK(client, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot)
+      )
+    );
+    // 保持按 tasks.json 顺序输出 summary
+    const order = new Map(selected.map((t, idx) => [t.id, idx]));
+    results.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+  } finally {
+    await client.close();
+    await fixtureServer?.close();
+  }
+
+  const wallElapsedMs = Date.now() - suiteStart;
   const passed = results.filter(r => r.ok).length;
-  console.log(JSON.stringify({ summary: { passed, total: results.length, passRate: `${passed}/${results.length}` } }, null, 2));
-  process.exit(passed === results.length ? 0 : 1);
+  const effRatios = results.map(r => r.efficiency?.ratio).filter(v => typeof v === 'number');
+  const avgEfficiency = effRatios.length
+    ? Math.round((effRatios.reduce((a, b) => a + b, 0) / effRatios.length) * 1000) / 1000
+    : 1;
+  const regressions = results.filter(r => r.ok && r.efficiency && r.efficiency.withinFloor === false).map(r => r.id);
+
+  const floorPassed = !opts.checkBaseline || avgEfficiency >= (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8);
+  if (opts.updateBaseline && passed === results.length && floorPassed) {
+    for (const r of results) {
+      const prev = baseline.tasks[r.id];
+      baseline.tasks[r.id] = {
+        bestElapsedMs: prev ? Math.min(prev.bestElapsedMs, r.elapsedMs) : r.elapsedMs,
+        lastElapsedMs: r.elapsedMs,
+        bestModelRequests: prev && prev.bestModelRequests && r.modelRequests
+          ? Math.min(prev.bestModelRequests, r.modelRequests)
+          : (r.modelRequests ?? prev?.bestModelRequests ?? null),
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    baseline.milestones = [
+      ...(baseline.milestones ?? []),
+      {
+        at: new Date().toISOString(),
+        session: opts.session,
+        passK: `${opts.minPasses}/${opts.attempts}`,
+        concurrency: opts.concurrency,
+        taskCount: results.length,
+        passed,
+        avgEfficiency,
+        wallElapsedMs,
+      },
+    ].slice(-30);
+    await writeFile(BASELINE_FILE, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+  }
+
+  const byCategory = {};
+  for (const r of results) {
+    const cat = r.category ?? 'uncategorized';
+    byCategory[cat] ??= { passed: 0, total: 0, ratios: [] };
+    byCategory[cat].total++;
+    if (r.ok) byCategory[cat].passed++;
+    if (typeof r.efficiency?.ratio === 'number') byCategory[cat].ratios.push(r.efficiency.ratio);
+  }
+  const categorySummary = Object.fromEntries(
+    Object.entries(byCategory).map(([cat, s]) => [
+      cat,
+      {
+        passRate: `${s.passed}/${s.total}`,
+        avgEfficiency: s.ratios.length ? Math.round((s.ratios.reduce((a, b) => a + b, 0) / s.ratios.length) * 1000) / 1000 : 1,
+      },
+    ])
+  );
+
+  const summary = {
+    passed,
+    total: results.length,
+    passRate: `${passed}/${results.length}`,
+    passK: `${opts.minPasses}/${opts.attempts}`,
+    concurrency: opts.concurrency,
+    wallElapsedMs,
+    avgEfficiency,
+    minEfficiencyFloor: registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8,
+    efficiencyRegressions: regressions,
+    byCategory: categorySummary,
+  };
+  console.log(JSON.stringify({ summary }, null, 2));
+  const failedGate = passed !== results.length || (opts.checkBaseline && avgEfficiency < (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8));
+  process.exit(failedGate ? 1 : 0);
 }

@@ -31,6 +31,11 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
               code: 'LANE_RUNTIME_UNAVAILABLE',
             });
           }
+          if (config.mockRoutes && status.mockRoutes !== true) {
+            throw Object.assign(new Error('The paired browser runtime does not support mock routes. Reload the AAP extension.'), {
+              code: 'MOCK_RUNTIME_UNAVAILABLE',
+            });
+          }
           origin = url;
           break;
         }
@@ -39,10 +44,15 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     await setTimeout(500, undefined, { signal });
   }
   if (!origin) throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile.');
+  const hasPayload = Boolean(config.laneHeaders || config.mockRoutes);
+  const payload = {
+    ...(config.laneHeaders && { laneHeaders: config.laneHeaders }),
+    ...(config.mockRoutes && { mockRoutes: config.mockRoutes }),
+  };
   const response = await fetch(origin + '/tasks', {
     method: 'POST', headers: { ...headers, 'aap-background': '1',
-      ...(config.laneHeaders && { 'content-type': 'application/json' }) },
-    ...(config.laneHeaders && { body: JSON.stringify({ laneHeaders: config.laneHeaders }) }),
+      ...(hasPayload && { 'content-type': 'application/json' }) },
+    ...(hasPayload && { body: JSON.stringify(payload) }),
     signal,
   });
   const task = await response.json();

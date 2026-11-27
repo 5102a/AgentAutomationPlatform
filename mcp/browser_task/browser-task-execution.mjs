@@ -59,7 +59,10 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       }
     }
     signal.throwIfAborted();
-    ledger = await openBrowserOperation(root, args, trace);
+    const isUnlockedReadOnly = args.mode === 'readonly' && !operation;
+    ledger = isUnlockedReadOnly
+      ? { last: () => undefined, set: async () => {}, close: async () => {} }
+      : await openBrowserOperation(root, args, trace);
     const reconcile = async ({ allowRelease = true } = {}) => {
       if (!operation) return { state: 'unknown', reason: 'AUTHORITATIVE_STATUS_REQUIRED' };
       const status = await readOperationStatus(operation, signal, laneHeaders);

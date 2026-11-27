@@ -117,8 +117,8 @@ test('resolveGatewayConfig preserves AsterGate defaults and supports custom gate
 test('estimateTaskBudget scales timeout and idle watchdog by task complexity', () => {
   const simple = estimateTaskBudget({ goal: 'Read the page title and H1 text.' });
   assert.equal(simple.complexity, 'simple');
-  assert.equal(simple.budgetMs, 45_000);
-  assert.equal(simple.idleTimeoutMs, 25_000);
+  assert.equal(simple.budgetMs, 65_000);
+  assert.equal(simple.idleTimeoutMs, 30_000);
 
   const standard = estimateTaskBudget({ goal: 'Fill the input with Hello and click Submit.' });
   assert.equal(standard.complexity, 'standard');

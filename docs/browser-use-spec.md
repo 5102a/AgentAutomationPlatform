@@ -20,7 +20,8 @@
 
 ### 2. 高信息密度页面感知
 - 紧凑无障碍快照在保留交互元素 ID 与层级的同时，直接附带链接关键 `href` 元数据，减少模型为获取链接地址或验证跳转目标而产生的无效点击与多轮往返。
-- 视觉验收支持高 DPI 精准编号标注（`annotate` / `browser_inspect`）并输出无损 PNG。
+- 视觉验收支持高 DPI 精准编号标注（`annotate` / `browser_inspect`，支持按元素 `id`、`selector` 或 `box` 框选标注并输出无损 PNG），并配合 `query({ selector, includeStyles: true })` 检测长宽高、内外边距、圆角、字体与溢出/遮挡。
+- **UI 稿还原验收口径**：允许浏览器与 Figma/设计稿之间的合理渲染容差（如 95%–99% 还原度、±2px 子像素/字体行高差异），重点关注整体排版范式、视觉观感、溢出/重叠缺陷与页面交互逻辑是否一致，不因 1px 渲染差异误报。
 
 ### 3. 只读与有副作用操作明确分离
 - **只读模式（`mode: "readonly"` 或只读并发副本）**：拦截写动作与非 GET/HEAD 网络请求，防止误点触发业务副作用，并天然支持多副本并行验证（`race` / `verify` / `auto`）。
@@ -41,3 +42,10 @@
   1. 每条用例必须声明 `id`、`difficulty`（`L1`–`L5`）、`mode`（`readonly` / `mutating`）、`dimensions`（覆盖的能力维度标签）与 `startUrl`；
   2. 禁止新增与已有用例维度集合完全相同或 Jaccard 重叠度 ≥ 80%（且同 `mode`）的重复用例；
   3. 优先收录免登录、公开稳定、能代表一类通用前端交互或视觉走查场景的用例。
+  4. **三层正交分层结构**：`tasks.json` 按 **7 大类 (`category`) → 11 子类 (`subcategory`) → 低/中/高三档复杂度 (`complexity`: `low` / `medium` / `high`)** 组织（包含独立「长程多维复合任务」与「插件与网络代理能力」大类，当前已 **34 条 Case / 33/33 全槽位满格覆盖**），支持按分类与复杂度过滤运行，并默认以 **无上限并行 + Pass@K (2/3) + 80% 效率底线** 验收。
+  5. **通过 33 条回归实测补齐的通用三端同构核心能力**：
+     - **插件网络代理能力（泳道 Header 注入 + 接口 Mock 拦截）**：支持 `laneHeaders` / `lanePreset` 注入测试泳道头，以及 `mockRoutes`（基于 CDP `Fetch.enable` / `Fetch.fulfillRequest`）拦截未就绪后端接口并返回真实契约格式的 Mock 响应，实现“后端未就绪前端先测闭环”，任务结束自动清理不污染其他标签页。
+     - **Shadow DOM & Iframe 跨文档穿透**：`page.snapshot({ includeIframes: true })`、多层 `//` Shadow DOM 与 `iframe[n]/html...` XPath 穿透、`deepElementFromPoint`、`composedPath()` 事件反重定向、`ownerDocument`/`defaultView` 跨 Realm 兼容。
+     - **后台无干扰按键兜底**：保持原 Chrome 窗口层级不变的后台 Tab 中，若 CDP `Input.dispatchKeyEvent` 未送达目标元素，自动以标准 DOM `KeyboardEvent` 兜底派发。
+     - **高并发无干扰隔离**：`mode: "readonly"` 无锁并发、Chrome 扩展 `onCreated` 并发竞态防护与跨任务活跃 Tab 关闭保护、`stagehand-native-host` 100 并发 Tab 支持。
+     - **只读 DOM/样式查询与轻量走查**：`query({ selector, includeShadow, includeStyles })` 支持盒模型/溢出/颜色对比度检测，配合 `annotate`（支持 ID / CSS selector / box）完成前端明显缺陷标注截图（允许 95%–99% 设计稿渲染容差）。

@@ -159,7 +159,7 @@ export function estimateTaskBudget({
   let score = 0;
   const reasons = [];
 
-  const interactiveRe = /\b(click|fill|type|select|submit|login|search|filter|upload|drag|scroll|navigate|open|edit|delete|toggle|create|add|paginate)\b|填写|输入|点击|选择|提交|搜索|筛选|切换|翻页|分页|下拉|上传|进入|新增|添加|勾选|修改|编辑|删除|双击/gi;
+  const interactiveRe = /\b(click|fill|type|select|submit|login|search|filter|upload|drag|scroll|navigate|open|edit|delete|toggle|create|add|paginate)\b|填写|输入|点击|选择|提交|搜索|筛选|切换|翻页|分页|下拉|上传|进入|新增|添加|勾选|修改|编辑|删除|双击|滚动|拖拽|右键/gi;
   const qaAnnotateRe = /\b(annotate|screenshot|visual|qa|audit|layout|highlight|bug|inspect|compare)\b|标注|截图|验收|对比|巡检|排版|溢出|截断|高亮/gi;
   const multiStepRe = /\b(then|after|all|every|each|multiple|pages|list|table|batch|step|next page)\b|然后|接着|依次|分别|多个|批量|所有|逐个|每一|多页|下一页|第\s*\d+\s*页|\d+\)/gi;
 
@@ -189,12 +189,12 @@ export function estimateTaskBudget({
   let idleTimeoutMs;
   if (score <= 1) {
     complexity = 'simple';
-    budgetMs = 45_000;
-    idleTimeoutMs = 25_000;
+    budgetMs = 65_000;
+    idleTimeoutMs = 30_000;
   } else if (score <= 4) {
     complexity = 'standard';
-    budgetMs = 95_000;
-    idleTimeoutMs = 35_000;
+    budgetMs = 120_000;
+    idleTimeoutMs = 40_000;
   } else {
     complexity = 'complex';
     budgetMs = Math.min(240_000, 120_000 + (score - 4) * 20_000);

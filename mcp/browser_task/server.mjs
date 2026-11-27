@@ -18,6 +18,7 @@ import { createIsolatedStagehandBrowser } from './stagehand-isolated-browser.mjs
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
 import { assertAllowedPage, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
+import { normalizeMockRoutes } from './mock-routes.mjs';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -52,7 +53,7 @@ const chromeExecutable = config.chromeExecutable || resolveDefaultChrome();
 const claudeExecutable = config.claudeExecutable || resolveDefaultClaude();
 if (!chromeExecutable) throw new Error('Chrome executable not found. Configure chromeExecutable in local.json.');
 if (!claudeExecutable) throw new Error('Claude CLI executable not found. Configure claudeExecutable in local.json.');
-const tools = ['snapshot', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
+const tools = ['snapshot', 'query', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const serverName = new URL(import.meta.url).searchParams.get('names') === 'canonical' ? 'aap_browser_use' : 'browser_task';
 const server = new McpServer({
@@ -234,6 +235,14 @@ server.registerTool('browser_task', {
     provider: z.string().max(100).optional().describe('Name of the registered browser profile to reuse when explicitly requested.'),
     lanePreset: z.string().trim().min(1).max(120).optional().describe('Name of a lane preset in local.json. Headers apply to requests across sites in this task session.'),
     laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('HTTP headers for this task only, overriding preset headers with the same name. Use non-secret routing values.'),
+    mockRoutes: z.array(z.strictObject({
+      urlPattern: z.string().trim().min(1).max(512).describe('CDP wildcard URL pattern to intercept (e.g. "*/api/v1/orders*").'),
+      method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']).optional().describe('Optional HTTP method filter.'),
+      status: z.number().int().min(100).max(599).optional().describe('Mock HTTP status code (default 200).'),
+      contentType: z.string().trim().min(1).max(160).optional().describe('Optional Content-Type header (default application/json for object bodies).'),
+      headers: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional extra HTTP response headers.'),
+      body: z.union([z.string(), z.record(z.string(), z.any()), z.array(z.any())]).optional().describe('Mock response body (string or JSON object/array matching real backend contract).'),
+    })).min(1).max(20).optional().describe('Task-scoped API response mocks intercepted via CDP Fetch. Useful when frontend is ready before backend.'),
     keepOpen: z.boolean().optional().describe('Keep the tabs opened for this task after it ends. Defaults to false.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory where lossless PNG screenshots and annotated bug captures are saved.'),
     returnImages: z.boolean().optional().describe('Include saved PNG screenshots as MCP image content blocks. Defaults to true.'),
@@ -272,7 +281,7 @@ function checkedTask(args, extra, options) {
     AbortSignal.any([extra.signal, tasks.signal]), budget);
 }
 
-async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, ...args }, extra) {
+async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRoutes, ...args }, extra) {
   let lane;
   try {
     lane = resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders });
@@ -280,8 +289,17 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, ...arg
     return failedBrowserTask(browserFailure('INVALID_LANE_HEADERS', 'input', error.message,
       'agent', 'Check the selected preset and task headers.'));
   }
+  let normalizedMockRoutes;
+  if (mockRoutes !== undefined) {
+    try {
+      normalizedMockRoutes = normalizeMockRoutes(mockRoutes);
+    } catch (error) {
+      return failedBrowserTask(browserFailure('INVALID_MOCK_ROUTES', 'input', error.message,
+        'agent', 'Check mockRoutes urlPattern, status, headers, and body.'));
+    }
+  }
   let laneOptions;
-  if (lane.headers) {
+  if (lane.headers || normalizedMockRoutes) {
     let selected = null;
     if (!parallel || parallel.readOnlyGoal) {
       if (args.session !== 'isolated' && lane.provider && args.provider && lane.provider !== args.provider) {
@@ -294,7 +312,11 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, ...arg
         return profileUnavailable();
       }
     }
-    laneOptions = { laneHeaders: lane.headers, selected };
+    laneOptions = {
+      ...(lane.headers && { laneHeaders: lane.headers }),
+      ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
+      selected,
+    };
   }
   if (!parallel) return checkedTask(args, extra, laneOptions);
   const fail = (text, parallelInfo) => failedBrowserTask(browserFailure(
@@ -363,7 +385,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recoveryHint, visible, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, selected } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recoveryHint, visible, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, mockRoutes, selected } = {}) {
   const started = performance.now();
   try {
     if (selected === undefined) selected = selectSession(startUrl, session, provider, config.browserProviders ?? []);
@@ -430,6 +452,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recove
       configFile, keepOpen, guard,
       screenshotDir: resolvedScreenshotDir,
       ...(laneHeaders && { laneHeaders }),
+      ...(mockRoutes && { mockRoutes }),
     } : null;
     await notify(existing ? 'Connecting to Chrome provider ' + existing.name : 'Starting a headless Chrome session');
     if (existing) {
@@ -489,7 +512,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', operation, recove
     const initialPrompt = preflight
       ? taskInput + `\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT ${preflight.url}]\n${preflight.formattedTree}`
       : taskInput;
-    const maxTurns = budget.complexity === 'simple' ? 8 : budget.complexity === 'standard' ? 14 : 20;
+    const maxTurns = budget.complexity === 'simple' ? 10 : budget.complexity === 'standard' ? 18 : 26;
     stage = 'agent';
     await trace?.record('browser_ready', { url: safeTraceUrl(preflight?.url), profile: existing?.name });
     task = query({

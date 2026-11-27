@@ -16,10 +16,17 @@ const resolveSnapshotXPath = (rawId) => {
   return matches.length === 1 ? input.xpathById[matches[0]] : undefined;
 };
 const selectors = [];
+const targetXPaths = [];
 for (const action of input.actions) {
   const xpath = resolveSnapshotXPath(action.id)?.replace(/\\/text\\(\\)(\\[\\d+\\])?$/iu, "");
   if (!xpath) return { staleId: action.id };
   selectors.push("xpath=" + xpath);
+  let targetXpath;
+  if (action.op === "drag") {
+    targetXpath = resolveSnapshotXPath(action.targetId)?.replace(/\\/text\\(\\)(\\[\\d+\\])?$/iu, "");
+    if (!targetXpath) return { staleId: action.targetId };
+  }
+  targetXPaths.push(targetXpath);
 }
 const startUrl = input.stopOnNavigation ? await stagehand.page.url() : undefined;
 let completed = 0;
@@ -30,7 +37,7 @@ for (const [index, action] of input.actions.entries()) {
   if (input.identities) {
     const xpath = selector.slice(6);
     const outcome = await (${guardedSnapshotAction.toString()})(stagehand.page, (${browserTargetIdentity.toString()}),
-      { xpath, expected: input.identities[xpath] }, action, input.marker + "-" + index, selector => stagehand.page.locator(selector));
+      { xpath, ...(targetXPaths[index] !== undefined ? { targetXpath: targetXPaths[index] } : {}), expected: input.identities[xpath] }, action, input.marker + "-" + index, selector => stagehand.page.locator(selector));
     if (outcome === "stale" || outcome === "partial") return { staleId: action.id, completed: completed + Number(outcome === "partial") };
     if (outcome !== "ok") return { blockedId: action.id, completed };
   } else switch (action.op) {
