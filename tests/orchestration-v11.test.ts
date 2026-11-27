@@ -104,7 +104,7 @@ test('v11d 端到端：主 Agent 编排写入路由决策并经 SDK 回读 + 上
     ]);
     const backend = localBackend(capabilities);
 
-    // 1. 派发带预算包络的树状编排任务并运行至 review
+    // 1. 派发带预算包络的树状编排任务并运行至子任务已绑定
     const leadId = randomUUID();
     const projectId = 'proj-v11-routing';
     await client.createTask({
@@ -134,8 +134,7 @@ test('v11d 端到端：主 Agent 编排写入路由决策并经 SDK 回读 + 上
     }, leadId);
 
     for (let i = 0; i < 10; i += 1) {
-      const snap = await client.getTask(leadId);
-      if (snap.task.status === 'review') break;
+      if ((await tasks.delegations(leadId)).length === 2) break;
       const claim = await tasks.claim(4000);
       assert.ok(claim);
       const output = await backend.execute(claim, AbortSignal.timeout(5000));
@@ -351,7 +350,15 @@ test('v11e 端到端：POST /approvals/:id/decision 批准后服务端自动续�
       const snap = await client.getTask(leadId);
       if (snap.task.status === 'review') break;
       const claim = await tasks.claim(4000);
-      assert.ok(claim, '主任务验收前应有可执行步骤');
+      if (!claim) {
+        const inbox = await client.getDecisionInbox();
+        assert.equal(inbox.pendingReviews.length, 1);
+        const child = await client.getTask(inbox.pendingReviews[0].id);
+        assert.notEqual(child.task.id, leadId);
+        assert.ok(child.delivery);
+        await client.decideTask(child.task.id, { decision: 'accept', version: child.task.version, sha256: child.delivery.sha256 });
+        continue;
+      }
       let output: JsonObject;
       try {
         output = await backend.execute(claim, AbortSignal.timeout(5000));

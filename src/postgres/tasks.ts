@@ -50,11 +50,17 @@ export const STEP_DEFER_PREFIX = 'task.defer:';
 interface StepDeferralPayload {
   readonly reason: string;
   readonly waitTaskIds: readonly string[];
+  readonly requireDeliveryTaskIds?: readonly string[];
 }
 
-/** 生成一条延期消息；`waitTaskIds` 是放行前必须落定的子任务。 */
-export function stepDeferral(reason: string, waitTaskIds: readonly string[] = []): string {
-  const payload: StepDeferralPayload = { reason, waitTaskIds: [...new Set(waitTaskIds)] };
+/** 指定 requireDeliveryTaskIds 时，等待对应任务验收，并在任一上游失败时重新领取。 */
+export function stepDeferral(
+  reason: string, waitTaskIds: readonly string[] = [], requireDeliveryTaskIds?: readonly string[],
+): string {
+  const payload: StepDeferralPayload = {
+    reason, waitTaskIds: [...new Set(waitTaskIds)],
+    ...(requireDeliveryTaskIds ? { requireDeliveryTaskIds: [...new Set(requireDeliveryTaskIds)] } : {}),
+  };
   return `${STEP_DEFER_PREFIX}${JSON.stringify(payload)}`;
 }
 
@@ -65,7 +71,11 @@ function parseDeferral(message: string): StepDeferralPayload {
     const waitTaskIds = Array.isArray(parsed.waitTaskIds)
       ? parsed.waitTaskIds.filter((id): id is string => typeof id === 'string' && id !== '')
       : [];
-    return { reason: typeof parsed.reason === 'string' ? parsed.reason : '', waitTaskIds };
+    const requireDeliveryTaskIds = Array.isArray(parsed.requireDeliveryTaskIds)
+      ? parsed.requireDeliveryTaskIds.filter((id: unknown): id is string => typeof id === 'string' && waitTaskIds.includes(id))
+      : undefined;
+    return { reason: typeof parsed.reason === 'string' ? parsed.reason : '', waitTaskIds,
+      ...(requireDeliveryTaskIds ? { requireDeliveryTaskIds } : {}) };
   } catch {
     return { reason: raw, waitTaskIds: [] };
   }
@@ -108,15 +118,20 @@ const runnable = `
   )
   AND NOT EXISTS (
     -- 延期闸门：被延期的步骤在它等着的子任务落定前不得被重新领取，否则会空转。
-    -- 闸门只认「明确放行」：等着的任务已交付，或已进入不可再前进的终态，或已完成
-    -- 全部步骤（此时交付回执已经写好、只因没人验收而停在 review）。
+    -- 普通交付要求通过验收。自举内部交接仍可使用已完成全部步骤的 review 回执。
     SELECT 1 FROM jsonb_array_elements_text(COALESCE(s.output->'waitTaskIds', '[]'::jsonb)) AS w(id)
     JOIN tasks wt ON wt.id::text = w.id
     WHERE NOT (
       wt.status IN ('delivered','rejected','failed')
-      OR (wt.status='review' AND NOT EXISTS (
-        SELECT 1 FROM steps ws WHERE ws.task_id=wt.id AND ws.version=wt.version AND ws.status<>'done'
-      ))
+      OR (wt.status='review' AND NOT (COALESCE(s.output->'requireDeliveryTaskIds', '[]'::jsonb) ? wt.id::text)
+        AND NOT EXISTS (
+          SELECT 1 FROM steps ws WHERE ws.task_id=wt.id AND ws.version=wt.version AND ws.status<>'done'
+        ))
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(s.output->'waitTaskIds') AS failed(id)
+      JOIN tasks ft ON ft.id::text = failed.id
+      WHERE s.output ? 'requireDeliveryTaskIds' AND ft.status IN ('rejected','failed')
     )
   )`;
 const taskReady = `NOT EXISTS (
@@ -513,7 +528,8 @@ export class PgTasks implements WorkQueue {
       const task = await lockTask(db, claim.taskId);
       // 闸门写进该步骤的 output：`runnable` 直接按它判定，下一轮正常完成时被
       // 交付回执整体替换，失败时被清空，天然自愈。
-      const gate: JsonObject = { waitTaskIds: [...deferral.waitTaskIds] };
+      const gate: JsonObject = { waitTaskIds: [...deferral.waitTaskIds],
+        ...(deferral.requireDeliveryTaskIds ? { requireDeliveryTaskIds: [...deferral.requireDeliveryTaskIds] } : {}) };
       const updated = task.version === claim.version && task.status === 'running' && (await db.query(`
         UPDATE steps SET status='queued', output=$4, error=NULL, lease_until=NULL
         WHERE id=$1 AND attempt=$2 AND task_id=$3 AND status='running' AND lease_until>clock_timestamp()
@@ -840,6 +856,23 @@ export class PgTasks implements WorkQueue {
     if (task.version !== request.version || receipt?.sha256 !== request.sha256 ||
         (task.status !== 'review' && task.status !== status)) {
       throw new TaskConflict('决定必须绑定当前待验收产物。');
+    }
+    if (task.workflow === LEAD_WORKFLOW_KEY && task.status === 'review' && status === 'delivered') {
+      // 旧运行时可能已为仍在执行的子任务生成父回执，验收前再检查一次。
+      const { rows: [blocked] } = await db.query<{ id: string; status: string }>(`
+        WITH children AS (
+          SELECT child.id, child.workflow, child.status FROM steps s
+          CROSS JOIN LATERAL jsonb_array_elements_text(s.output->'childTaskIds') AS ref(id)
+          JOIN tasks child ON child.id::text=ref.id
+          WHERE s.task_id=$1 AND s.version=$2 AND s.key=$3
+        )
+        SELECT id, status FROM children WHERE status <> 'delivered'
+          AND workflow <> 'agent.code-worktree.v1'
+          AND (workflow <> 'agent.code-review.v1'
+            OR NOT EXISTS (SELECT 1 FROM children WHERE workflow='agent.code-worktree.v1'))
+        ORDER BY id LIMIT 1
+      `, [id, request.version, LEAD_VERIFY_STEP_KEY]);
+      if (blocked) throw new TaskConflict(`必需子任务 ${blocked.id} 尚未交付（${blocked.status}），不能验收父任务。`);
     }
     if (task.status !== status) {
       await db.query('UPDATE tasks SET status=$2 WHERE id=$1', [id, status]);

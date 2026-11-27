@@ -519,11 +519,11 @@ export function leadOrchestrateWorkflow(): Workflow {
 // 重跑工厂自注册（M7 Wave 1A）：存储层不 import 编排层，方向是编排 → 存储。
 PgRerun.registerRerunWorkflow(LEAD_ORCHESTRATE_WORKFLOW_ID, leadOrchestrateWorkflow);
 
-/**
- * 主任务终验必须等到的子任务：只有代码子任务会交接出可合流的提交，也只有它们
- * 需要被独立交叉评审；纯分析/摘要子任务的终验不依赖下游读回，保持 M1/M2 的
- * 既有节奏。
- */
+function requiresChildDelivery(workflow: string, hasCode: boolean): boolean {
+  return workflow !== CODE_WORKTREE_WORKFLOW_ID && (!hasCode || workflow !== CODE_REVIEW_WORKFLOW_ID);
+}
+
+/* 自举的代码交付步骤等待边。普通子任务的验收状态由终验延期处理。 */
 export function leadVerifyGateTargets(
   childTaskIds: readonly string[],
   childWorkflows: readonly string[],
@@ -1628,11 +1628,7 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       children[key] = id;
     }
 
-    // 代码子任务必须先交付，主任务终验才能被领取：否则「有编码子任务」的计划会
-    // 在子任务还在 execute 时就开始汇总，看到的永远是尚未存在的交付。
-    //
-    // 代码子任务已经失败时不再绑它的边：失败的交付步骤永不再前进，绑上去就是
-    // 一条永久死锁（P0-3）。终验立即开放，进去读到失败状态并显式失败。
+    // 纯代码自举沿用步骤边。混合编排由终验统一等待，才能在任一必需子任务失败时解阻。
     const childrenForGate: Record<string, string | null | undefined> = Object.fromEntries(childTaskIdsByKey);
     const failedKeys = new Set<string>();
     for (const subtask of parsed.ordered) {
@@ -1644,18 +1640,18 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
         delete childrenForGate[subtask.key];
       }
     }
+    const hasCode = parsed.ordered.some(item => item.workflow === CODE_WORKTREE_WORKFLOW_ID);
+    const needsChildDelivery = parsed.ordered.some(item => requiresChildDelivery(item.workflow, hasCode));
     await bindLeadVerifyGate(
       tasks,
       claim.taskId,
       claim.version,
       childrenForGate,
       parsed.ordered
-        .filter(item => !failedKeys.has(item.key))
+        .filter(item => !needsChildDelivery && !failedKeys.has(item.key))
         .map(item => ({ key: item.key, workflow: item.workflow, taskId: childTaskIdsByKey.get(item.key) ?? '' })),
       { releaseIfEmpty: true },
     );
-    // 等待闸门与等待边同源：同样只登记「尚未落定」的子任务，防止终验在子任务
-    // 还在跑时就被领取并立刻看到空交付（正常路径与 P0-3 解阻路径共用）。
     return {
       projectId: parsed.projectId,
       planDigest: parsed.planDigest,
@@ -1669,9 +1665,7 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
   const verify: Capability = async (claim, signal) => {
     signal.throwIfAborted();
     const parsed = parseLeadOrchestrateInput(claim.input);
-    // 能领取到终验说明代码子任务已经跑完（等待边已放行）；先解除等待边，避免
-    // 本次验收失败后主任务被永远卡在不可领取的状态里。返工派单会重新绑定到
-    // 新一轮子任务，因此这里解除的只是「本次结算前」的旧边。
+    // 先清理上一轮自举等待边，后续返工由新一轮子任务重新绑定。
     await releaseLeadVerifyGate(tasks, claim.taskId, claim.version);
     const decomposed = claim.upstreams.decompose?.output;
     const delegated = claim.upstreams.delegate?.output;
@@ -1730,6 +1724,10 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
     // 这类复用不会在 `task_delegations` 里留下本版本的新行。因此核对口径是：
     // 优先取本版本的委派行，其次接受「与 delegate 回执一致、且同 key 同工作流
     // 同输入」的更早版本委派行；两者都不符合即失败。
+    const codeSubtasks = parsed.ordered.filter(item => item.workflow === CODE_WORKTREE_WORKFLOW_ID);
+    const requiredDeliveryIds: string[] = [];
+    const pendingDeliveryKeys: string[] = [];
+    const terminalChildren: string[] = [];
     const persistedDelegations = await tasks.delegations(claim.taskId);
     const delegationByKey = new Map(
       persistedDelegations
@@ -1775,7 +1773,7 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
         .map(needKey => delegated.children[needKey])
         .filter((id): id is string => typeof id === 'string')
         .sort();
-      const actualDeps = (await tasks.dependencies(expectedChildId, 1))
+      const actualDeps = (await tasks.dependencies(expectedChildId, childSnapshot.task.version))
         .map(dep => dep.taskId)
         .sort();
       if (
@@ -1785,6 +1783,14 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
       ) {
         throw new Error(`验收失败：子任务 ${subtask.key} 的跨任务依赖与拆解计划不一致。`);
       }
+      const { status, version: childVersion } = childSnapshot.task;
+      if (status === 'failed' || status === 'rejected') terminalChildren.push(subtask.key + ' (' + status + ')');
+      const requireDelivery = requiresChildDelivery(subtask.workflow, codeSubtasks.length > 0);
+      if (requireDelivery) {
+        requiredDeliveryIds.push(expectedChildId);
+        if (status !== 'delivered') pendingDeliveryKeys.push(subtask.key);
+        else if (!childSnapshot.delivery) throw new Error(`验收失败：子任务 ${subtask.key} 缺少本版交付回执。`);
+      }
       subtaskReceipts.push({
         key: subtask.key,
         title: subtask.title,
@@ -1792,7 +1798,16 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
         taskId: expectedChildId,
         needs: [...subtask.needs],
         upstreamTaskIds: expectedUpstreams,
+        ...(requireDelivery && childSnapshot.delivery && status === 'delivered'
+          ? { delivery: { version: childVersion, ...childSnapshot.delivery } } : {}),
       });
+    }
+    if (requiredDeliveryIds.length && terminalChildren.length) {
+      throw new Error(`验收失败：必需子任务未能交付：${terminalChildren.join('、')}`);
+    }
+    if (pendingDeliveryKeys.length) {
+      throw new Error(stepDeferral(`等待子任务验收：${pendingDeliveryKeys.join('、')}`,
+        delegated.childTaskIds, requiredDeliveryIds));
     }
 
     // ------------------------------------------------------------------
@@ -1802,7 +1817,6 @@ export function leadOrchestrateCapabilities(options: LeadOrchestrateCapabilityOp
     // 这一段，回执字节保持不变。一旦进入，所有判断都是 fail-closed：
     // 缺交付、缺评审、评审未放行或有 P0 都会写入阻断原因并显式拒绝交付。
     // ------------------------------------------------------------------
-    const codeSubtasks = parsed.ordered.filter(item => item.workflow === CODE_WORKTREE_WORKFLOW_ID);
     const reviewSubtaskCount = parsed.ordered.filter(item => item.workflow === CODE_REVIEW_WORKFLOW_ID).length;
     // 只统计本计划里的代码子任务（按计划拓扑序），不吸纳任何无关任务写在同项目
     // 其它任务作用域下的交付，避免用别人的提交凑数。定向返工会产生新子任务，

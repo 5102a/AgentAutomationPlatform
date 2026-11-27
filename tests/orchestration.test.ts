@@ -300,17 +300,29 @@ test('树状主 Agent 编排端到端：工作流发现、人工审批阻断与�
     const taskApprovals = await client.listApprovals();
     assert.ok(taskApprovals.some(item => item.id === approvalId && item.taskId === leadId && item.status === 'approved'));
 
-    // 驱动队列直至主任务进入 review（期间若有子任务被领取也可顺带推进或仅观察顺序）
-    let guard = 0;
-    while (guard < 20) {
-      guard += 1;
-      const snapshot = await client.getTask(leadId);
-      if (snapshot.task.status === 'review') break;
+    const runClaim = async (claim: NonNullable<Awaited<ReturnType<typeof tasks.claim>>>) => {
+      const result = await backend.execute(claim, AbortSignal.timeout(5000))
+        .then(output => ({ output }), error => ({ error: (error as Error).message }));
+      assert.equal(await tasks.finish(claim, result), true);
+    };
+    const acceptedChildren: string[] = [];
+    for (let i = 0; i < 20; i += 1) {
+      if ((await client.getTask(leadId)).task.status === 'review') break;
       const claim = await tasks.claim(4000);
-      assert.ok(claim, '主任务进入 review 前应有可执行步骤');
-      const output = await backend.execute(claim, AbortSignal.timeout(5000));
-      assert.equal(await tasks.finish(claim, { output }), true);
+      if (claim) {
+        await runClaim(claim);
+        continue;
+      }
+      const { pendingReviews } = await client.getDecisionInbox();
+      assert.deepEqual(pendingReviews.map(item => item.title),
+        [acceptedChildren.length ? '下游聚合统计' : '上游原始提取']);
+      const child = await client.getTask(pendingReviews[0].id);
+      assert.ok(child.delivery);
+      assert.equal((await client.getTask(leadId)).delivery, null, '子任务未验收时主任务没有交付物');
+      await client.decideTask(child.task.id, { decision: 'accept', version: child.task.version, sha256: child.delivery.sha256 });
+      acceptedChildren.push(child.task.id);
     }
+    assert.equal(acceptedChildren.length, 2);
 
     const leadDetail = await client.getTask(leadId);
     assert.equal(leadDetail.task.status, 'review');
@@ -334,11 +346,18 @@ test('树状主 Agent 编排端到端：工作流发现、人工审批阻断与�
       projectId: string;
       approvalId: string | null;
       childTaskIds: string[];
+      subtasks: { taskId: string; delivery: { version: number; sha256: string } }[];
     };
     assert.equal(receipt.schema, 'lead-orchestrate-receipt-v1');
     assert.equal(receipt.projectId, projectId);
     assert.equal(receipt.approvalId, approvalId);
-    assert.equal(receipt.childTaskIds.length, 2);
+    assert.deepEqual(receipt.childTaskIds, acceptedChildren);
+    for (const item of receipt.subtasks) {
+      const child = await client.getTask(item.taskId);
+      assert.equal(child.task.status, 'delivered');
+      assert.equal(item.delivery.version, child.task.version);
+      assert.equal(item.delivery.sha256, child.delivery?.sha256);
+    }
 
     // 收件箱中待审批已清空，待验收列表包含主任务
     const inboxAfter = await client.getDecisionInbox();
@@ -348,6 +367,17 @@ test('树状主 Agent 编排端到端：工作流发现、人工审批阻断与�
     // 交接摘要已写入共享上下文
     const leadContextsAfterVerify = await client.listTaskContexts(leadId, projectId);
     assert.ok(leadContextsAfterVerify.some(item => item.key === 'handoff_summary'));
+
+    // 旧运行时可能在普通子任务仍为 review 时已经生成父回执。
+    const unfinishedChild = await client.getTask(acceptedChildren[1]);
+    assert.ok(unfinishedChild.delivery);
+    await pool.query("UPDATE tasks SET status='review' WHERE id=$1", [unfinishedChild.task.id]);
+    await assert.rejects(client.decideTask(leadId, { decision: 'accept', version: 2, sha256: actualSha }),
+      (error: unknown) => error instanceof ApiError && error.status === 409 && /尚未交付/.test(error.message));
+    await client.decideTask(unfinishedChild.task.id, { decision: 'accept', version: unfinishedChild.task.version,
+      sha256: unfinishedChild.delivery.sha256 });
+    await client.decideTask(leadId, { decision: 'accept', version: 2, sha256: actualSha });
+    assert.equal((await client.getTask(leadId)).task.status, 'delivered');
 
     // 3. getTaskTree() 准确返回主任务、全部委派子任务与依赖关系
     const tree = await client.getTaskTree(leadId);
@@ -363,6 +393,30 @@ test('树状主 Agent 编排端到端：工作流发现、人工审批阻断与�
     assert.ok(extractNode && aggregateNode, '任务树应包含全部两个委派子任务');
     assert.deepEqual(extractNode.dependencies, []);
     assert.deepEqual(aggregateNode.dependencies, [{ taskId: extractNode.task.id, version: 1 }]);
+
+    const rejectedLeadId = randomUUID();
+    await client.createTask({ workflow: LEAD_ORCHESTRATE_WORKFLOW_ID, title: '子任务驳回',
+      input: { ...leadInput, requireApproval: false } }, rejectedLeadId);
+    let rejectedChild: string | undefined;
+    for (let i = 0; i < 20; i += 1) {
+      const claim = await tasks.claim(4000);
+      if (claim) {
+        await runClaim(claim);
+        continue;
+      }
+      if (rejectedChild) break;
+      const { pendingReviews } = await client.getDecisionInbox();
+      assert.deepEqual(pendingReviews.map(item => item.title), ['上游原始提取']);
+      const child = await client.getTask(pendingReviews[0].id);
+      assert.ok(child.delivery);
+      await client.decideTask(child.task.id, { decision: 'reject', version: child.task.version, sha256: child.delivery.sha256 });
+      rejectedChild = child.task.id;
+    }
+    assert.ok(rejectedChild);
+    const rejectedTree = await client.getTaskTree(rejectedLeadId);
+    assert.equal(rejectedTree.task.status, 'failed');
+    assert.equal(rejectedTree.children.find(child => child.task.id === rejectedChild)?.task.status, 'rejected');
+    assert.equal(rejectedTree.children.find(child => child.task.id !== rejectedChild)?.task.status, 'queued');
 
     // 4. 共享上下文权限隔离与私有草稿拒收
     const scopedUpstreamContext = await client.writeSharedContext({

@@ -146,9 +146,15 @@ const RUNNABLE = `
     JOIN tasks wt ON wt.id::text = w.id
     WHERE NOT (
       wt.status IN ('delivered','rejected','failed')
-      OR (wt.status='review' AND NOT EXISTS (
-        SELECT 1 FROM steps ws WHERE ws.task_id=wt.id AND ws.version=wt.version AND ws.status<>'done'
-      ))
+      OR (wt.status='review' AND NOT (COALESCE(s.output->'requireDeliveryTaskIds', '[]'::jsonb) ? wt.id::text)
+        AND NOT EXISTS (
+          SELECT 1 FROM steps ws WHERE ws.task_id=wt.id AND ws.version=wt.version AND ws.status<>'done'
+        ))
+    )
+    AND NOT EXISTS (
+      SELECT 1 FROM jsonb_array_elements_text(s.output->'waitTaskIds') AS failed(id)
+      JOIN tasks ft ON ft.id::text = failed.id
+      WHERE s.output ? 'requireDeliveryTaskIds' AND ft.status IN ('rejected','failed')
     )
   )`;
 
