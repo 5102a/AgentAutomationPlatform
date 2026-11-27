@@ -63,7 +63,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   trace                 全量 Trace 归档与根因/优化分析：list [--limit N] | analyze [--days N]
   task                  任务管理：list | get | submit | archive | unarchive | delete | tree |
                         trace | routing | rerun-plan | rerun | replan | decide | preview | watch
-  status [taskId]       终端实时状态 DAG（健康 + 遥测 + 待我决定 + 任务/步骤 DAG）
+  status [taskId]       Workflow 实例总览与任务 DAG
                         选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
   inbox                 查看「待我决定」收件箱（待审批 + 待验收）
   approval              人工审批：list | decide <approvalId>
@@ -195,13 +195,14 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - 所有进入终态（review/delivered/failed/rejected）的工作流默认自动脱敏归档到 ~/.local/share/aap/traces/dev/。
   - trace analyze 会聚合成功率、P95 耗时、失败根因聚类与 backupT3 降级热点，输出可执行优化建议，适合定期巡检。
 `,
-  status: `aap status — 终端实时状态 DAG 观测
+  status: `aap status — Workflow 实例总览与任务 DAG
 
 用法：
   aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--limit <N>] [--all] [--max-ticks <N>]
 
 说明：
-  - --limit 范围 1..50（默认 5）；--interval 最小 200ms（默认 1500ms）。
+  - 总览按 Workflow 分组，每个运行实例显示一行阶段。传任务 ID 展开详细 DAG。
+  - --limit 范围 1..50（终端默认 50、--json 默认 5）；--interval 最小 200ms（默认 1500ms）。
   - 配合 --watch --json 每轮输出一行 NDJSON 快照。
 `,
   approval: `aap approval — 人工审批管理

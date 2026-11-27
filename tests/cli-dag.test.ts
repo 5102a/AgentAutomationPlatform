@@ -231,7 +231,50 @@ test('renderStatusDagSnapshot：覆盖空态、待验收提示、watch 底栏与
   assert.match(rendered, /刷新于 12:34:56\s+间隔 1000ms.*Ctrl-C 退出/);
 });
 
-test('renderStatusDagSnapshot：携带 Trace 时展示 Workflow 详细指标、步骤耗时与内部 T3 Agent 状态', () => {
+test('Workflow 实例总览按类型分组，每张任务单一行展示当前版本的全部阶段', () => {
+  const time = '2026-11-25T09:01:00.000Z';
+  const snapshot: StatusDagSnapshot = {
+    apiUrl: 'http://127.0.0.1:8786',
+    sampledAt: time,
+    health: { ok: true, release: null },
+    release: { release: null },
+    observability: { tasks: { total: 3, byStatus: { running: 1, failed: 1, review: 1 } } },
+    inbox: null,
+    totalListedTasks: 3,
+    entries: [
+      {
+        task: taskSummary('aaaaaaaa-1', 'running', time, { title: '汇总 A', version: 2 }),
+        steps: [
+          step('old', 'old-stage', 'failed'),
+          step('s1', 'parse', 'done', [], { version: 2 }),
+          step('s2', 'summarize', 'running', ['s1'], { version: 2 }),
+          step('s3', 'compare', 'running', ['s1'], { version: 2 }),
+          step('s4', 'verify', 'queued', ['s2', 's3'], { version: 2, attempt: 0 }),
+        ],
+      },
+      {
+        task: taskSummary('bbbbbbbb-1', 'review', time, { title: '评审 B', workflow: 'agent.code-review.v1' }),
+        steps: [step('s5', 'review', 'done')],
+      },
+      {
+        task: taskSummary('cccccccc-1', 'failed', time, { title: '汇总 C' }),
+        steps: [
+          step('s6', 'parse', 'done'),
+          step('s7', 'summarize', 'failed', ['s6'], { error: '执行失败' }),
+          step('s8', 'verify', 'failed', ['s7'], { attempt: 0, error: '未执行' }),
+        ],
+      },
+    ],
+  };
+
+  const rendered = renderStatusDagSnapshot(snapshot);
+  assert.match(rendered, /Workflow 实例（展示 3\/3）/);
+  assert.match(rendered, /local\.jsonl-summary\.v1\n    ├─ aaaaaaaa 汇总 A    ✓ parse  ● summarize  ● compare  ○ verify\n    └─ cccccccc 汇总 C    ✓ parse  ✗ summarize  ○ verify  · 失败/);
+  assert.match(rendered, /agent\.code-review\.v1\n    └─ bbbbbbbb 评审 B    ✓ review  · 待验收/);
+  assert.doesNotMatch(rendered, /old-stage|执行失败|任务 DAG/);
+});
+
+test('renderStatusDagSnapshot：聚焦任务时展示 Trace、步骤耗时与内部 T3 Agent 状态', () => {
   const rootId = 'aaaaaaaa-1111-4111-8111-aaaaaaaaaaaa';
   const snapshot: StatusDagSnapshot = {
     apiUrl: 'http://127.0.0.1:8786',
@@ -241,6 +284,7 @@ test('renderStatusDagSnapshot：携带 Trace 时展示 Workflow 详细指标、�
     observability: { tasks: { total: 1, byStatus: { running: 1 } } },
     inbox: { totalPending: 0, pendingApprovals: [], pendingReviews: [] },
     totalListedTasks: 1,
+    focusedTaskId: rootId,
     entries: [{
       task: taskSummary(rootId, 'running', '2026-11-25T09:01:00.000Z', {
         workflow: 'agent.code-worktree.v1',

@@ -35,7 +35,8 @@ import {
  * - `aap workflow list | show <workflowId>`
  */
 
-const DEFAULT_STATUS_LIMIT = 5;
+const DEFAULT_JSON_STATUS_LIMIT = 5;
+const MAX_STATUS_LIMIT = 50;
 const DEFAULT_WATCH_INTERVAL_MS = 1500;
 
 export async function runHealth(ctx: CliContext): Promise<void> {
@@ -148,9 +149,11 @@ async function collectStatusSnapshot(
     const listed = await ctx.client.listTasks(options.signal).catch(() => []);
     totalListedTasks = listed.length;
     const focused = selectFocusTasks(listed, { limit: options.limit, includeAll: options.includeAll });
-    const loaded = await Promise.all(
-      focused.map(task => loadEntryForTask(ctx, task.id, task, options.signal)),
-    );
+    const loaded = await Promise.all(focused.map(async task => {
+      if (ctx.json) return loadEntryForTask(ctx, task.id, task, options.signal);
+      const detail = await ctx.client.getTask(task.id, options.signal).catch(() => null);
+      return detail ? { task: detail.task, steps: detail.steps } : { task };
+    }));
     entries = loaded.filter((item): item is StatusDagEntry => item !== null);
   }
 
@@ -175,7 +178,8 @@ export async function runStatus(
   const parsed: ParsedArgs = args ?? { positionals: [], flags: {} };
   const watch = flagBool(parsed, 'watch', false);
   const includeAll = flagBool(parsed, 'all', false);
-  const limit = flagNonNegativeInt(parsed, 'limit', { min: 1, max: 50 }) ?? DEFAULT_STATUS_LIMIT;
+  const limit = flagNonNegativeInt(parsed, 'limit', { min: 1, max: MAX_STATUS_LIMIT })
+    ?? (ctx.json ? DEFAULT_JSON_STATUS_LIMIT : MAX_STATUS_LIMIT);
   const intervalMs = flagNonNegativeInt(parsed, 'interval', { min: 200 }) ?? DEFAULT_WATCH_INTERVAL_MS;
   const maxTicks = flagNonNegativeInt(parsed, 'max-ticks', { min: 1 });
   // 接受 `aap status` 表格里展示的短 ID：状态面与操作面必须自洽（见 src/cli/task-id.ts）。

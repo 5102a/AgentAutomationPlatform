@@ -375,6 +375,9 @@ test('runCli：覆盖全部控制面命令域（status DAG / --watch / inbox / a
       return Response.json({ generatedAt: '2026-11-24T00:00:00.000Z', pendingApprovals: [], pendingReviews: [], totalPending: 0 });
     }
     if (pathname === '/api/v1/tasks') return Response.json([sampleTask]);
+    if (pathname === `/api/v1/tasks/${sampleTaskId}`) {
+      return Response.json({ task: sampleTask, steps: sampleSteps, delivery: null, cursor: 0, events: [] });
+    }
     if (pathname === `/api/v1/tasks/${sampleTaskId}/tree`) {
       return Response.json({
         task: sampleTask,
@@ -417,7 +420,11 @@ test('runCli：覆盖全部控制面命令域（status DAG / --watch / inbox / a
     assert.equal(code, EXIT_OK, `命令 ${argv.join(' ')} 失败：${io.err}`);
     assert.ok(io.out.length > 0);
     if (argv[0] === 'status') {
-      assert.match(io.out, /parse \[✓\] ──▶ summarize \[●\]/);
+      if (argv[1] === sampleTaskId) {
+        assert.match(io.out, /parse \[✓\] ──▶ summarize \[●\]/);
+      } else {
+        assert.match(io.out, /local\.jsonl-summary\.v1\n    └─ 11111111 状态观测任务    ✓ parse  ● summarize/);
+      }
     }
   }
 

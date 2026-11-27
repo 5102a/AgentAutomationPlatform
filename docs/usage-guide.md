@@ -129,10 +129,10 @@ cat payload.json | pnpm aap task submit \
   --input-file -
 ```
 
-### 第 3 步：在终端实时观测状态 DAG
+### 第 3 步：在终端实时观测 Workflow 实例
 
 ```bash
-# 单次查看平台概览与活跃任务 DAG
+# 单次查看按 Workflow 分组的实例总览
 pnpm aap status
 
 # 终端实时清屏刷新（默认 1500ms，Ctrl-C 退出）
@@ -142,12 +142,12 @@ pnpm aap status -w --interval 1000
 # 聚焦单棵任务委派树与步骤 DAG
 pnpm aap status <taskId> --watch
 
-# 查看更多任务或包含已交付任务
+# 限制为 10 张任务单，并包含已交付任务
 pnpm aap status --limit 10 --all
 ```
 
 图例含义：`●` 运行中、`◉` 待验收、`○` 排队中、`✓` 已完成/已交付、`✗` 失败、`⊘` 已退回。  
-线性步骤会单行展示（`plan [✓] ──▶ dispatch [●] ──▶ collect [○]`）；存在分叉或汇聚依赖时按拓扑分层并标出 `◀─ 上游步骤`。
+总览每张任务单一行，例如 `✓ plan  ● dispatch  ○ collect`。同一任务的多个并行步骤可以同时显示 `●`。指定任务 ID 后可查看详细 DAG，包括分叉、汇聚和上游依赖。
 
 ### 第 4 步：处理审批与异常重跑（按需）
 

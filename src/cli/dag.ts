@@ -482,9 +482,44 @@ export function renderTaskTreeDag(
   return lines;
 }
 
-/**
- * 渲染完整 `aap status` 终端看板（概览头 + 待决定提示 + 任务状态 DAG + 可选 watch 底栏）。
- */
+const INSTANCE_OUTCOME: Readonly<Record<string, string>> = {
+  review: '待验收',
+  delivered: '已交付',
+  rejected: '已退回',
+  failed: '失败',
+};
+
+function renderWorkflowInstances(entries: readonly StatusDagEntry[]): string[] {
+  const groups = new Map<string, StatusDagEntry[]>();
+  for (const entry of entries) {
+    const group = groups.get(entry.task.workflow) ?? [];
+    group.push(entry);
+    groups.set(entry.task.workflow, group);
+  }
+
+  const lines: string[] = [];
+  for (const [workflow, group] of groups) {
+    if (lines.length > 0) lines.push('');
+    lines.push(`  ${workflow}`);
+    group.forEach((entry, i) => {
+      const task = entry.task;
+      const connector = i === group.length - 1 ? '└─' : '├─';
+      const steps = (entry.steps ?? entry.tree?.root.steps ?? [])
+        .filter(step => step.version === task.version && step.status !== 'superseded');
+      const phases = steps.map(step => {
+        // 任务终止时，仓储会把尚未执行的后续步骤一并标为 failed。
+        const status = step.status === 'failed' && step.attempt === 0 ? 'queued' : step.status;
+        return `${statusIcon(status)} ${step.key}`;
+      }).join('  ');
+      const outcome = INSTANCE_OUTCOME[task.status];
+      lines.push(`    ${connector} ${shortHex(task.id)} ${compactText(task.title, 28)}    ${phases || '阶段不可得'}`
+        + (outcome ? `  · ${outcome}` : ''));
+    });
+  }
+  return lines;
+}
+
+/** 渲染 Workflow 实例总览，或指定任务的详细 DAG。 */
 export function renderStatusDagSnapshot(
   snapshot: StatusDagSnapshot,
   options: { readonly watch?: boolean; readonly intervalMs?: number; readonly lastError?: string | null } = {},
@@ -526,37 +561,22 @@ export function renderStatusDagSnapshot(
   if (snapshot.focusedTaskId) {
     lines.push(`任务 DAG（聚焦 ${shortHex(snapshot.focusedTaskId, 12)}）：`);
   } else {
-    lines.push(`任务 DAG（展示 ${snapshot.entries.length}/${snapshot.totalListedTasks}）：`);
+    lines.push(`Workflow 实例（展示 ${snapshot.entries.length}/${snapshot.totalListedTasks}）：`);
   }
 
   if (snapshot.entries.length === 0) {
     lines.push(archivedCount > 0
       ? `  当前无活跃任务（已归档 ${archivedCount} 条，运行 aap task list --archived 查看）。`
       : '  当前无任务。运行 aap task submit 派单。');
+  } else if (!snapshot.focusedTaskId) {
+    lines.push(...renderWorkflowInstances(snapshot.entries));
   } else {
-    const isCompletedStatus = (status: string) => status === 'delivered' || status === 'rejected';
     snapshot.entries.forEach((entry, idx) => {
+      if (idx > 0) lines.push('');
       const traceNodesById = entry.trace
         ? new Map(entry.trace.nodes.map(n => [n.taskId, n]))
         : undefined;
       const t = entry.task;
-      const compactCompleted = !snapshot.focusedTaskId && isCompletedStatus(t.status);
-      const prevWasCompact = idx > 0 && !snapshot.focusedTaskId && isCompletedStatus(snapshot.entries[idx - 1]!.task.status);
-      if (idx > 0 && !(compactCompleted && prevWasCompact)) lines.push('');
-
-      if (compactCompleted) {
-        const traceNode = traceNodesById?.get(t.id);
-        const extras: string[] = [];
-        const dur = traceNode?.execution?.totalDurationMs;
-        if (typeof dur === 'number' && dur > 0) extras.push(formatDuration(dur));
-        const commit = traceNode?.codeArtifacts?.commitSha;
-        if (commit) extras.push(`@${shortHex(commit, 7)}`);
-        const tail = extras.length > 0 ? ` · ${extras.join(' · ')}` : '';
-        lines.push(
-          `  ${statusIcon(t.status)} ${shortHex(t.id, 8)} [${t.status} v${t.version}] ${t.workflow} · ${compactText(t.title, 38)}${tail}`,
-        );
-        return;
-      }
 
       if (entry.tree) {
         lines.push(...renderTaskTreeDag(entry.tree, {
@@ -595,7 +615,7 @@ export function renderStatusDagSnapshot(
       : snapshot.sampledAt;
     lines.push(
       '',
-      `刷新于 ${ts}  间隔 ${options.intervalMs ?? 1500}ms  图例: ●运行 ◉待验收 ○排队 ✓完成 ✗失败  (Ctrl-C 退出)`,
+      `刷新于 ${ts}  间隔 ${options.intervalMs ?? 1500}ms  图例: ●运行 ◉待验收 ○未开始 ✓完成 ✗失败  (Ctrl-C 退出)`,
     );
   }
 

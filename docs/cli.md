@@ -5,7 +5,7 @@
 AAP 采用 **SDK 为核心、CLI 为薄接入层** 的清晰分层设计：
 
 - **程序接入（核心）**：[`@aap/sdk`](../packages/sdk/src/index.ts) 封装全部 HTTP 控制面、工作流发现、派单、审批、上下文、Worker 池与 SSE 事件流。
-- **命令行接入（CLI-First）**：[`src/cli/index.ts`](../src/cli/index.ts) 作为面向终端、脚本与外部 Agent 的统一命令行入口（`aap`），**所有业务与控制面命令一律通过 `@aap/sdk` 调用**（含 `aap status --watch` 终端实时任务状态 DAG），本机进程与不可变发版命令通过 `scripts/windows.pyw` 无控制台隐藏链执行。
+- **命令行接入（CLI-First）**：[`src/cli/index.ts`](../src/cli/index.ts) 作为面向终端、脚本与外部 Agent 的统一命令行入口（`aap`），**所有业务与控制面命令一律通过 `@aap/sdk` 调用**（含 `aap status --watch` 终端实时任务状态），本机进程与不可变发版命令通过 `scripts/windows.pyw` 无控制台隐藏链执行。
 
 任何外部系统既可以直接依赖 `@aap/sdk` 编程接入，也可以直接通过 `aap <命令> --json` 以命令行方式无侵入接入，两者语义完全同源。
 
@@ -42,7 +42,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 
 ## 全量命令速查
 
-### 1. 平台状态（终端实时 DAG）与工作流发现
+### 1. 平台状态与工作流发现
 
 ```text
 aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
@@ -55,7 +55,9 @@ aap workflow list [--json]
 aap workflow show <workflowId> [--json]
 ```
 
-> 说明：`aap status` 直接在终端渲染任务委派树与步骤 DAG（`●` 运行、`◉` 待验收、`○` 排队、`✓` 完成、`✗` 失败、`⊘` 退回）；加 `--watch`（或 `-w`）后按 `--interval`（默认 `1500ms`）在 shell 中实时清屏刷新，`--watch --json` 则按 **NDJSON** 每次刷新输出一行快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。只取一次状态可省略 `--watch`。
+> `aap status` 按 Workflow 分组，每张任务单占一行，横排当前版本的全部步骤（`●` 执行中、`○` 未开始、`✓` 完成、`✗` 失败）。指定任务 ID 可展开委派树、步骤 DAG 和 Trace。终端总览默认最多显示 50 张任务单，`--json` 默认 5 张。两者均可用 `--limit` 指定数量。
+>
+> `--watch`（或 `-w`）按 `--interval` 清屏刷新，默认 1500ms。`--watch --json` 每次输出一行 NDJSON 快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。
 
 ### 2. 任务全生命周期
 
