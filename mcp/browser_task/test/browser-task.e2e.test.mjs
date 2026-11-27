@@ -124,6 +124,22 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     assert.deepEqual(await readFile(configFile), originalConfig);
   });
 
+  await t.test('isolated Service Workers activate and send requests with task-scoped headers', async () => {
+    for (const [name, options] of [
+      ['lane-sw', { laneHeaders: { 'X-AAP-Test-Lane': 'service' } }],
+      ['lane-sw-default', {}],
+    ]) {
+      const result = checkSuccess(await task(name + '/', 'Read the threshold after the Service Worker activates.', options), name);
+      assert.equal(result.answer, 184);
+      assert.equal(result.tabCleanup.status, 'closed');
+      const { events } = fixture.route(name);
+      await waitFor(() => events.some(event => event.action === 'activated'), 'The page did not report Service Worker activation.');
+      assert.deepEqual(events.map(event => event.action), ['entry', 'sw.js', 'probe', 'activated']);
+      // The registration script loads before the Service Worker target is available.
+      assert.deepEqual(events.filter(event => !event.matched && !(options.laneHeaders && event.action === 'sw.js')), []);
+    }
+  });
+
   await t.test('runs simple, standard and complex browser QA tasks concurrently', async () => {
     const [simple, standard, complex] = (await Promise.all([
       task('simple', 'Read the threshold.'),

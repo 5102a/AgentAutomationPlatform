@@ -2,10 +2,16 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { on, once } from 'node:events';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { setImmediate } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import WebSocket, { WebSocketServer } from 'ws';
+import { createIsolatedLaneRelay } from './stagehand-isolated-lane.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
 import {
   chromeLocalStatePaths,
@@ -16,6 +22,150 @@ import {
   renderPosixNativeLauncher,
   writeState,
 } from './stagehand-native-state.mjs';
+
+test('paired lane resumes a paused Service Worker before its Network replies, including during keepOpen', async () => {
+  const laneHeaders = { 'x-test-lane': 'probe' };
+  const calls = [];
+  const replies = [];
+  const pendingNetwork = new Map();
+  const beforeResume = Promise.withResolvers();
+  let onDebugEvent;
+  const event = { addListener() {} };
+  const port = { postMessage: reply => replies.push(reply) };
+  const chrome = {
+    tabs: {
+      onCreated: event, onRemoved: event,
+      create: async () => ({ id: 7 }),
+      remove: async () => assert.fail('KeepOpen unexpectedly removed the task tab.'),
+    },
+    debugger: {
+      onEvent: { addListener(listener) { onDebugEvent = listener; } }, onDetach: event,
+      attach: async () => {},
+      detach: async () => { calls.push(['detach']); },
+      async sendCommand({ sessionId }, method, params) {
+        calls.push([method, sessionId, JSON.stringify(params?.headers ?? params?.filter)]);
+        if (sessionId?.startsWith('sw-')) {
+          if (method === 'Network.enable' || method === 'Network.setExtraHTTPHeaders' && Object.keys(params.headers).length) {
+            const command = Promise.withResolvers();
+            const queued = pendingNetwork.get(sessionId) ?? [];
+            pendingNetwork.set(sessionId, [...queued, command]);
+            return command.promise;
+          }
+          if (sessionId === 'sw-closing' && method === 'Target.setAutoAttach') await beforeResume.promise;
+          if (method === 'Runtime.runIfWaitingForDebugger') {
+            assert.equal(pendingNetwork.get(sessionId).length, 2);
+            for (const command of pendingNetwork.get(sessionId)) command.resolve();
+          }
+        }
+        return { targetInfo: { targetId: 'page', type: 'page' } };
+      },
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./stagehand-extension/worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port });
+  await respond(port, { id: 1, task: 'tab', op: 'open', laneHeaders });
+  assert.equal(replies.at(-1).result.targetInfo.targetId, 'page', 'Opening a page does not wait for a SharedWorker attachment.');
+  const filter = [{ type: 'iframe' }, { type: 'worker' }, { type: 'shared_worker' }, { type: 'service_worker' }, { exclude: true }];
+  assert.deepEqual(JSON.parse(calls.find(([method]) => method === 'Target.setAutoAttach')[2]), filter);
+
+  const attach = (sessionId, type) => onDebugEvent({ tabId: 7 }, 'Target.attachedToTarget', {
+    sessionId, targetInfo: { type }, waitingForDebugger: true,
+  });
+  const commands = sessionId => calls.filter(([, id]) => id === sessionId).map(([method]) => method);
+  const setup = ['Network.enable', 'Network.setExtraHTTPHeaders', 'Target.setAutoAttach'];
+  for (const [sessionId, type] of [['sw-running', 'service_worker'], ['shared', 'shared_worker']]) {
+    attach(sessionId, type);
+    await setImmediate();
+    assert.deepEqual(commands(sessionId), [...setup, 'Runtime.runIfWaitingForDebugger']);
+    assert.equal(replies.at(-1).params.sessionId, sessionId);
+  }
+  attach('sw-closing', 'service_worker');
+  const closing = respond(port, { id: 2, task: 'tab', op: 'close', keepOpen: true });
+  await setImmediate();
+  assert.deepEqual(commands('sw-closing'), setup);
+  assert.equal(calls.some(([method]) => method === 'detach'), false);
+  beforeResume.resolve();
+  await closing;
+  assert.equal(replies.at(-1).error, undefined);
+  assert.equal(replies.some(reply => reply.params?.sessionId === 'sw-closing'), false);
+  assert.deepEqual(calls.slice(-6), [
+    ['Runtime.runIfWaitingForDebugger', 'sw-closing', undefined],
+    ...[undefined, 'sw-running', 'shared', 'sw-closing'].map(id => ['Network.setExtraHTTPHeaders', id, '{}']),
+    ['detach'],
+  ]);
+});
+
+test('isolated lane relay forwards a paused Service Worker to Stagehand before Network replies', { timeout: 5000 }, async t => {
+  const cdp = createServer((_req, res) => res.end(JSON.stringify({
+    webSocketDebuggerUrl: 'ws://127.0.0.1:' + cdp.address().port,
+  })));
+  const sockets = new WebSocketServer({ server: cdp });
+  t.after(() => {
+    for (const socket of sockets.clients) socket.terminate();
+    sockets.close();
+    cdp.close();
+  });
+  cdp.listen(0, '127.0.0.1');
+  await once(cdp, 'listening');
+  const headers = { 'x-test-lane': 'probe' };
+  const relay = await createIsolatedLaneRelay('http://127.0.0.1:' + cdp.address().port, headers);
+  t.after(() => relay.close());
+  const connected = once(sockets, 'connection');
+  const stagehand = new WebSocket(relay.url);
+  const [chrome] = await connected;
+  await once(stagehand, 'open');
+  const received = socket => {
+    const messages = on(socket, 'message', { signal: t.signal });
+    return async () => JSON.parse((await messages.next()).value[0]);
+  };
+  const nextCommand = received(chrome);
+  const nextEvent = received(stagehand);
+  const send = (socket, payload) => socket.send(JSON.stringify(payload));
+  const attached = (sessionId, type, url = 'http://127.0.0.1/sw.js') => ({
+    method: 'Target.attachedToTarget', params: { sessionId, targetInfo: { type, url }, waitingForDebugger: true },
+  });
+  const reply = ({ id }) => send(chrome, { id, result: {} });
+  const serviceWorker = attached('site-worker', 'service_worker');
+  send(chrome, serviceWorker);
+  const enable = await nextCommand();
+  const setHeaders = await nextCommand();
+  assert.equal(enable.method, 'Network.enable');
+  assert.equal(setHeaders.method, 'Network.setExtraHTTPHeaders');
+  assert.deepEqual(setHeaders.params, { headers });
+  assert.equal(enable.sessionId, serviceWorker.params.sessionId);
+  assert.equal(setHeaders.sessionId, serviceWorker.params.sessionId);
+  assert.deepEqual(await nextEvent(), serviceWorker);
+  const resume = { id: 1, sessionId: serviceWorker.params.sessionId, method: 'Runtime.runIfWaitingForDebugger' };
+  send(stagehand, resume);
+  assert.deepEqual(await nextCommand(), resume);
+  for (const command of [enable, setHeaders, resume]) reply(command);
+  assert.deepEqual(await nextEvent(), { id: 1, result: {} });
+
+  const extension = attached('extension', 'service_worker', 'chrome-extension://extension/sw.js');
+  send(chrome, extension);
+  assert.deepEqual(await nextEvent(), extension);
+  const dedicatedWorker = attached('dedicated', 'worker');
+  send(chrome, dedicatedWorker);
+  for (const method of ['Network.enable', 'Network.setExtraHTTPHeaders', 'Target.setAutoAttach', 'Runtime.runIfWaitingForDebugger']) {
+    const command = await nextCommand();
+    assert.equal(command.sessionId, 'dedicated');
+    assert.equal(command.method, method);
+    reply(command);
+  }
+  assert.deepEqual(await nextEvent(), dedicatedWorker);
+
+  const closingWorker = attached('closing', 'service_worker');
+  send(chrome, closingWorker);
+  assert.equal((await nextCommand()).sessionId, 'closing');
+  assert.equal((await nextCommand()).sessionId, 'closing');
+  assert.deepEqual(await nextEvent(), closingWorker);
+  const closed = once(chrome, 'close');
+  stagehand.terminate();
+  await closed;
+});
 
 test('native browser pairing is isolated by provider and cannot be overwritten by a new approval', async () => {
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-native-pairing-'));

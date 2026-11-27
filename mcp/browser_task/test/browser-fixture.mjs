@@ -1,8 +1,9 @@
 import assert from 'node:assert/strict';
-import { once } from 'node:events';
+import { EventEmitter, once } from 'node:events';
 import { createServer } from 'node:http';
 
 const valueFrom = /\bThreshold (\d+)\b/;
+const serviceWorkerRoutes = new Set(['lane-sw', 'lane-sw-default']);
 const stagehand = name => 'mcp__stagehand__' + name;
 const page = body => '<!doctype html><meta charset="utf-8"><title>AAP fixture</title><main>' + body + '</main>';
 const answer = (value, ...sources) => ({ type: 'text', text: JSON.stringify({ completed: true, answer: value, sources }) });
@@ -38,6 +39,7 @@ function emitSse(res, body, block, id) {
 
 export async function startBrowserFixture() {
   const routes = new Map();
+  const activations = new EventEmitter();
   const errors = [];
   let modelCalls = 0;
   let origin;
@@ -126,8 +128,13 @@ export async function startBrowserFixture() {
           assert.match(evidence, /TARGET_IDENTITY_CHANGED/);
           block = { type: 'text', text: JSON.stringify({ completed: false, answer: 'Record moved', sources: [start.href] }) };
         }
+      } else if (serviceWorkerRoutes.has(name) && !last && !valueFrom.test(prompt)) {
+        if (!route(name).events.some(event => event.action === 'activated')) {
+          await once(activations, name, { signal: AbortSignal.timeout(8000) });
+        }
+        block = modelTool(tool('snapshot', {}));
       } else {
-        const match = valueFrom.exec(prompt);
+        const match = valueFrom.exec(last && serviceWorkerRoutes.has(name) ? evidence : prompt);
         assert.ok(match, 'Threshold missing from the browser snapshot for ' + name);
         block = answer(Number(match[1]), start.href);
       }
@@ -137,18 +144,43 @@ export async function startBrowserFixture() {
 
     const [name, action] = new URL(req.url, origin).pathname.split('/').filter(Boolean);
     if (!['simple', 'filter', 'qa', 'race', 'verify', 'disagree', 'auto', 'mixed',
-      'lost-applied', 'lost-missed', 'identity', 'lane-serial', 'lane-parallel', 'lane-default'].includes(name)) {
+      'lost-applied', 'lost-missed', 'identity', 'lane-serial', 'lane-parallel', 'lane-default'].includes(name) && !serviceWorkerRoutes.has(name)) {
       res.writeHead(404).end();
       return;
     }
     const state = route(name);
     if (name.startsWith('lane-')) {
-      const expectedLane = { 'lane-serial': 'temporary', 'lane-parallel': 'replica' }[name];
+      const expectedLane = { 'lane-serial': 'temporary', 'lane-parallel': 'replica', 'lane-sw': 'service' }[name];
       const expectedKeep = name === 'lane-serial' ? 'keep' : undefined;
       state.events.push({
         action: action ?? 'entry',
         matched: req.headers['x-aap-test-lane'] === expectedLane && req.headers['x-aap-test-keep'] === expectedKeep,
       });
+      if (serviceWorkerRoutes.has(name)) {
+        if (action === 'sw.js') {
+          return res.writeHead(200, { 'content-type': 'text/javascript' }).end(`
+            self.addEventListener('activate', event => {
+              event.waitUntil(fetch('probe/sw-push'));
+            });
+          `);
+        }
+        if (action === 'activated') activations.emit(name);
+        if (action) return res.writeHead(204).end();
+        return html(res, `<h1>Waiting for Service Worker</h1><script>
+          (async () => {
+            await navigator.serviceWorker.register('/${name}/sw.js');
+            const { active } = await navigator.serviceWorker.ready;
+            if (active.state !== 'activated') {
+              await new Promise(resolve => active.addEventListener('statechange', () => {
+                if (active.state === 'activated') resolve();
+              }));
+            }
+            const heading = document.querySelector('h1');
+            document.title = heading.textContent = 'Service Worker activated: Threshold 184';
+            await fetch('activated');
+          })();
+        </script>`);
+      }
       const remote = origin.replace('127.0.0.1', 'localhost') + '/' + name;
       if (action === 'redirect') return res.writeHead(302, { Location: remote + '/frame' }).end();
       if (action === 'frame') return html(res, '<h2>Cross-site frame</h2><img src="' + remote + '/resource">');

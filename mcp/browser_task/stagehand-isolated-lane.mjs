@@ -3,6 +3,7 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import WebSocket, { WebSocketServer } from 'ws';
 
+// A SharedWorker is handled only if Chrome reports its child session. Its internal fetches are outside lane coverage.
 const workerTypes = new Set(['worker', 'shared_worker', 'service_worker']);
 const workerAutoAttach = {
   autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
@@ -57,6 +58,16 @@ function bridgeWorkers(stagehand, chrome, headers) {
     const { sessionId, targetInfo, waitingForDebugger } = params;
     attached.add(sessionId);
     void (async () => {
+      if (targetInfo.type === 'service_worker' && waitingForDebugger) {
+        // Queue the headers before Stagehand resumes the target. Chrome can defer the Network replies until then.
+        const networkReady = Promise.all([
+          send(sessionId, 'Network.enable', {}),
+          send(sessionId, 'Network.setExtraHTTPHeaders', { headers }),
+        ]);
+        sendEvent();
+        await networkReady;
+        return;
+      }
       await send(sessionId, 'Network.enable', {});
       await send(sessionId, 'Network.setExtraHTTPHeaders', { headers });
       if (targetInfo.type === 'worker') await send(sessionId, 'Target.setAutoAttach', workerAutoAttach);

@@ -36,7 +36,7 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 `browser_task` 可选传入 `lanePreset` 和 `laneHeaders`。在本机 `local.json` 的 `lanePresets` 按需求登记 `{"预设名":{"provider":"ai-test","headers":{"x-example-lane":"test-example"}}}`，其中 `provider` 可省略。修改文件后重连 MCP。调用时可单独传 `laneHeaders`，也可与预设合用。头名按大小写不敏感处理，临时值覆盖同名预设值，其他预设值保留。有效头集合最多 4096 字节。临时值只在当前任务内生效。
 
-泳道头随任务会话的请求发送，包括跨站请求。只填写允许发给这些站点的测试路由值，避免凭据。配对会话需要支持泳道头的扩展和原生宿主。保留任务标签前会清除泳道头。指定 `session: "isolated"` 时仍使用匿名无头会话，并行只读副本沿用相同泳道头。声明 `operation` 时，权威状态查询沿用同一组头，恢复时需保持有效泳道头与实际会话一致。
+泳道头覆盖任务页面及其子资源（含跨站请求）、独立 Worker 的请求，以及配对和普通隔离会话中附加到任务的 Service Worker 发起的请求。SharedWorker 脚本的加载属于页面请求，SharedWorker 内部请求本期不在泳道头覆盖范围内。只填写允许发给这些站点的测试路由值，避免凭据。配对会话需要支持泳道头的扩展和原生宿主。保留任务标签前会清除泳道头。指定 `session: "isolated"` 时仍使用匿名无头会话，并行只读副本沿用相同泳道头并禁用 Service Worker。声明 `operation` 时，权威状态查询沿用同一组头，恢复时需保持有效泳道头与实际会话一致。
 
 `browser_task` 会并行准备模型连接和起始页，在独立 Chrome 或 Stagehand 配对会话中将首屏快照交给模型。同页已知目标可批量执行，导航或动作批次成功后会返回新快照。跨页操作使用当前页面的 ID，独立浏览器遇到异步内容时也可按页面状态等待。`modelRequests`、`usage` 与 `timings` 可用于对比往返次数、token 和耗时。独立会话以无头模式运行。已配对会话只在已有 Chrome 窗口内创建后台任务标签，保留当前窗口层级和选中的标签。需要观看时可手动选中 AAP 任务标签，想在完成后继续查看可设 `keepOpen: true`。
 

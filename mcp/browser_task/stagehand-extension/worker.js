@@ -36,9 +36,11 @@ const stateReply = message => ({ ...state, ...(message && { message }) });
 const sessionTarget = (tabId, sessionId) => ({ tabId, ...(sessionId && { sessionId }) });
 const send = payload => native?.postMessage(payload);
 const randomKey = () => Array.from(crypto.getRandomValues(new Uint8Array(32)), n => n.toString(16).padStart(2, '0')).join('');
+// Page targets may not auto-attach SharedWorkers, so their internal fetches are outside lane coverage.
+const laneChildTypes = new Set(['iframe', 'worker', 'shared_worker', 'service_worker']);
 const laneAutoAttach = {
   autoAttach: true, waitForDebuggerOnStart: true, flatten: true,
-  filter: [{ type: 'iframe' }, { type: 'worker' }, { exclude: true }],
+  filter: [...Array.from(laneChildTypes, type => ({ type })), { exclude: true }],
 };
 const sessionGone = error => /No session with given id|Session with given id not found|Target closed|Detached while handling command/i.test(error.message);
 
@@ -46,6 +48,18 @@ async function installLaneHeaders(target, headers) {
   await chrome.debugger.sendCommand(target, 'Network.enable');
   await chrome.debugger.sendCommand(target, 'Network.setExtraHTTPHeaders', { headers });
   await chrome.debugger.sendCommand(target, 'Target.setAutoAttach', laneAutoAttach);
+}
+
+async function installPausedServiceWorkerLane(target, headers, resume) {
+  // Chrome can defer both Network replies until this Service Worker resumes.
+  const networkReady = Promise.all([
+    chrome.debugger.sendCommand(target, 'Network.enable'),
+    chrome.debugger.sendCommand(target, 'Network.setExtraHTTPHeaders', { headers }),
+  ]);
+  void networkReady.catch(() => {});
+  await chrome.debugger.sendCommand(target, 'Target.setAutoAttach', laneAutoAttach);
+  await resume();
+  await networkReady;
 }
 
 async function removeTaskTabs(tab) {
@@ -210,17 +224,23 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     if (method === 'Target.detachedFromTarget') forgetChild(tab, params.sessionId);
     if (tab.closing) break;
     if (method === 'Target.attachedToTarget') {
-      if (tab.laneHeaders && !['iframe', 'worker'].includes(params.targetInfo.type)) break;
+      const { targetInfo, waitingForDebugger } = params;
+      const type = targetInfo?.type;
+      if (tab.laneHeaders && (!laneChildTypes.has(type) || typeof waitingForDebugger !== 'boolean')) break;
       const child = { parent: sessionId };
       tab.children.set(params.sessionId, child);
       if (tab.laneHeaders) {
         const target = sessionTarget(tabId, params.sessionId);
-        child.installing = installLaneHeaders(target, tab.laneHeaders);
+        const resume = () => {
+          if (tab.children.has(params.sessionId)) return chrome.debugger.sendCommand(target, 'Runtime.runIfWaitingForDebugger');
+        };
+        const pausedServiceWorker = type === 'service_worker' && waitingForDebugger;
+        child.installing = pausedServiceWorker
+          ? installPausedServiceWorkerLane(target, tab.laneHeaders, resume)
+          : installLaneHeaders(target, tab.laneHeaders);
         void child.installing.then(async () => {
           if (tab.closing || !tab.children.has(params.sessionId)) return;
-          if (params.targetInfo.type === 'worker') {
-            await chrome.debugger.sendCommand(target, 'Runtime.runIfWaitingForDebugger');
-          }
+          if (waitingForDebugger && type !== 'iframe' && !pausedServiceWorker) await resume();
           if (!tab.closing && tab.children.has(params.sessionId)) send({ type: 'event', task, sessionId, method, params });
         }).catch(error => {
           if (!tab.closing && tab.children.has(params.sessionId) && !sessionGone(error)) reportDetached(task);
