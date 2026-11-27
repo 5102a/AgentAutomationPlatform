@@ -148,3 +148,183 @@ test('lane tabs install scoped headers before navigation and worker resume, then
   assert.deepEqual(calls.slice(11), [['remove', 10]]);
   assert.match(replies.find(reply => reply.id === 4).error, /closed before opening/);
 });
+
+test('tab grouping creates one blue AAP group and reuses it across concurrent tasks and popups', async () => {
+  const groups = [];
+  const groupedCalls = [];
+  const updatedGroups = [];
+  let onCreated;
+  let nextTabId = 20;
+  const event = { addListener() {} };
+  const port = { postMessage() {} };
+  const chrome = {
+    tabs: {
+      onCreated: { addListener(fn) { onCreated = fn; } },
+      onRemoved: event,
+      create: async ({ windowId }) => {
+        const tab = { id: ++nextTabId, windowId };
+        onCreated?.({ ...tab, openerTabId: undefined });
+        return tab;
+      },
+      group: async ({ groupId, createProperties, tabIds }) => {
+        groupedCalls.push({ groupId, windowId: createProperties?.windowId, tabIds });
+        if (groupId !== undefined) return groupId;
+        const createdGroup = { id: 500 + groups.length, windowId: createProperties.windowId, title: '' };
+        groups.push(createdGroup);
+        return createdGroup.id;
+      },
+      remove: async () => {},
+    },
+    tabGroups: {
+      query: async ({ windowId, title }) => groups.filter(g => g.windowId === windowId && g.title === title),
+      update: async (id, props) => {
+        updatedGroups.push({ id, ...props });
+        const g = groups.find(item => item.id === id);
+        if (g && props.title) g.title = props.title;
+      },
+    },
+    debugger: {
+      onEvent: event, onDetach: event,
+      attach: async () => {},
+      sendCommand: async () => ({ targetInfo: { targetId: 'page', type: 'page' } }),
+    },
+    windows: { getLastFocused: async () => ({ id: 7 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port });
+  await Promise.all([
+    respond(port, { id: 1, task: 't1', op: 'open' }),
+    respond(port, { id: 2, task: 't2', op: 'open' }),
+  ]);
+  // Simulate a popup opened by t1 (tabId 21)
+  onCreated({ id: 99, windowId: 7, openerTabId: 21 });
+  await new Promise(resolve => setImmediate(resolve));
+
+  assert.equal(groups.length, 1);
+  assert.deepEqual(updatedGroups, [{ id: 500, title: 'AAP', color: 'blue', collapsed: false }]);
+  assert.equal(groupedCalls.length, 3);
+  assert.equal(groupedCalls[1].groupId, 500);
+  assert.equal(groupedCalls[2].groupId, 500);
+  assert.deepEqual([...groupedCalls[2].tabIds], [99]);
+});
+
+test('mockRoutes installs Fetch.enable, fulfills matching GET/POST routes with UTF-8 JSON, and continues unmatched requests', async () => {
+  const sent = [];
+  let onDebugEvent;
+  const event = { addListener() {} };
+  const port = { postMessage() {} };
+  const chrome = {
+    tabs: {
+      onCreated: event, onRemoved: event,
+      create: async () => ({ id: 31, windowId: 1 }),
+      remove: async () => {},
+    },
+    debugger: {
+      onEvent: { addListener(fn) { onDebugEvent = fn; } },
+      onDetach: event,
+      attach: async () => {},
+      sendCommand: async (_target, method, params) => {
+        sent.push({ method, params });
+        return { targetInfo: { targetId: 'page', type: 'page' } };
+      },
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port, TextEncoder, btoa });
+  const mockRoutes = [
+    { urlPattern: '*/api/v1/user*', method: 'GET', status: 200, headers: { 'content-type': 'application/json' }, body: '{"name":"测试"}' },
+    { urlPattern: '*/api/v1/order*', method: 'POST', status: 201, headers: { 'x-mock': '1', 'content-type': 'application/json' }, body: '{"id":"ORD-1"}' },
+  ];
+  await respond(port, { id: 1, task: 'mock-task', op: 'open', mockRoutes });
+  const enableCall = sent.find(c => c.method === 'Fetch.enable');
+  assert.equal(enableCall?.params?.patterns?.length, 2);
+
+  // 1) Matching GET request
+  onDebugEvent({ tabId: 31 }, 'Fetch.requestPaused', { requestId: 'r1', request: { url: 'http://127.0.0.1/api/v1/user?id=1', method: 'GET' } });
+  // 2) Matching POST request
+  onDebugEvent({ tabId: 31 }, 'Fetch.requestPaused', { requestId: 'r2', request: { url: 'http://127.0.0.1/api/v1/order', method: 'POST' } });
+  // 3) Unmatched method (GET on POST-only route) -> must continueRequest
+  onDebugEvent({ tabId: 31 }, 'Fetch.requestPaused', { requestId: 'r3', request: { url: 'http://127.0.0.1/api/v1/order', method: 'GET' } });
+
+  const fulfill1 = sent.find(c => c.method === 'Fetch.fulfillRequest' && c.params.requestId === 'r1');
+  const fulfill2 = sent.find(c => c.method === 'Fetch.fulfillRequest' && c.params.requestId === 'r2');
+  const cont3 = sent.find(c => c.method === 'Fetch.continueRequest' && c.params.requestId === 'r3');
+
+  assert.equal(fulfill1.params.responseCode, 200);
+  assert.equal(Buffer.from(fulfill1.params.body, 'base64').toString('utf8'), '{"name":"测试"}');
+  assert.equal(fulfill2.params.responseCode, 201);
+  assert.ok(fulfill2.params.responseHeaders.some(h => h.name === 'x-mock' && h.value === '1'));
+  assert.ok(cont3);
+});
+
+test('concurrent open/close isolates tabs without cross-killing and restores user environment on auto-close vs keepOpen', async () => {
+  const existingTabs = new Set([1, 2]); // User's original tabs must stay untouched
+  const detached = [];
+  let onCreated;
+  let nextTabId = 100;
+  const event = { addListener() {} };
+  const port = { postMessage() {} };
+  const chrome = {
+    tabs: {
+      onCreated: { addListener(fn) { onCreated = fn; } },
+      onRemoved: event,
+      create: async ({ windowId }) => {
+        const id = ++nextTabId;
+        existingTabs.add(id);
+        // Fire onCreated with openerTabId=undefined while peer tasks are still opening
+        onCreated?.({ id, windowId, openerTabId: undefined });
+        return { id, windowId };
+      },
+      remove: async id => { existingTabs.delete(id); },
+      get: async id => (existingTabs.has(id) ? { id } : null),
+    },
+    debugger: {
+      onEvent: event, onDetach: event,
+      attach: async () => {},
+      detach: async ({ tabId }) => { detached.push(tabId); },
+      sendCommand: async () => ({ targetInfo: { targetId: 'page', type: 'page' } }),
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port });
+
+  // Open 4 tasks concurrently (tabs 101, 102, 103, 104)
+  await Promise.all([
+    respond(port, { id: 1, task: 'c1', op: 'open' }),
+    respond(port, { id: 2, task: 'c2', op: 'open' }),
+    respond(port, { id: 3, task: 'c3', op: 'open' }),
+    respond(port, { id: 4, task: 'c4', op: 'open' }),
+  ]);
+  // Task c1 opens a popup (tab 201)
+  existingTabs.add(201);
+  onCreated({ id: 201, windowId: 1, openerTabId: 101 });
+
+  // Auto-close c1 & c2 (keepOpen: false): must close 101, popup 201, and 102; must NOT touch 103, 104, or user tabs 1, 2
+  await respond(port, { id: 5, task: 'c1', op: 'close', keepOpen: false });
+  await respond(port, { id: 6, task: 'c2', op: 'close', keepOpen: false });
+  assert.equal(existingTabs.has(101), false);
+  assert.equal(existingTabs.has(201), false);
+  assert.equal(existingTabs.has(102), false);
+  assert.equal(existingTabs.has(103), true);
+  assert.equal(existingTabs.has(104), true);
+  assert.equal(existingTabs.has(1), true);
+  assert.equal(existingTabs.has(2), true);
+
+  // Close c3 with keepOpen: true: must keep tab 103 open and detach debugger only
+  await respond(port, { id: 7, task: 'c3', op: 'close', keepOpen: true });
+  assert.equal(existingTabs.has(103), true);
+  assert.ok(detached.includes(103));
+
+  // Auto-close c4: environment restored to user's tabs + kept tab 103
+  await respond(port, { id: 8, task: 'c4', op: 'close', keepOpen: false });
+  assert.equal(existingTabs.has(104), false);
+  assert.deepEqual([...existingTabs].sort((a, b) => a - b), [1, 2, 103]);
+});

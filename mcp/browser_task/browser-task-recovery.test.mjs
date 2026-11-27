@@ -250,3 +250,24 @@ test('unverified cleanup allows positive reconciliation but still blocks replay 
   const applied = await call(() => assert.fail('Positive proof needs no writer'));
   assert.equal(applied.structuredContent.effect, 'applied');
 });
+
+test('readonly mode without declared operation runs concurrently without OPERATION_BUSY lock contention', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-readonly-conc-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const args = { goal: 'Read dashboard summary', startUrl: 'https://example.com/dash', mode: 'readonly' };
+  const started = [];
+  const gate = Promise.withResolvers();
+  const makeRun = id => async () => {
+    started.push(id);
+    if (started.length === 2) gate.resolve();
+    await gate.promise;
+    return { structuredContent: { answer: 'ok-' + id }, content: [{ type: 'text', text: 'ok-' + id }] };
+  };
+  const [r1, r2] = await Promise.all([
+    runCheckedBrowserTask(root, makeRun(1), args, new AbortController().signal),
+    runCheckedBrowserTask(root, makeRun(2), args, new AbortController().signal),
+  ]);
+  assert.equal(r1.isError, undefined);
+  assert.equal(r2.isError, undefined);
+  assert.equal(started.length, 2);
+});
