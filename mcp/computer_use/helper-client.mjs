@@ -1,0 +1,150 @@
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import readline from 'node:readline';
+
+/**
+ * 管理常驻 Rust Desktop Helper 子进程（NDJSON over stdio）。
+ * - 单进程串行或并发请求按 id 精准匹配；
+ * - 异常退出时拒绝在途请求并在下次调用自动重启；
+ * - 全程设置 windowsHide: true，遵守 AAP 跨平台隐藏链约束。
+ */
+export class HelperClient {
+  constructor(launchSpec, { requestTimeoutMs = 20_000 } = {}) {
+    this.launchSpec = launchSpec;
+    this.requestTimeoutMs = requestTimeoutMs;
+    this.child = null;
+    this.rl = null;
+    this.pending = new Map();
+    this.closed = false;
+  }
+
+  ensureStarted() {
+    if (this.closed) throw new Error('HelperClient has been closed.');
+    if (this.child && !this.child.killed && this.child.exitCode === null) return;
+
+    const child = spawn(this.launchSpec.command, this.launchSpec.args, {
+      stdio: ['pipe', 'pipe', 'pipe'],
+      windowsHide: true,
+    });
+    this.child = child;
+
+    let stderrTail = '';
+    child.stderr?.on('data', chunk => {
+      stderrTail = (stderrTail + chunk.toString('utf8')).slice(-1500);
+    });
+
+    const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
+    this.rl = rl;
+    rl.on('line', line => {
+      const trimmed = line.trim();
+      if (!trimmed) return;
+      let msg;
+      try {
+        msg = JSON.parse(trimmed);
+      } catch {
+        return;
+      }
+      const entry = this.pending.get(msg.id);
+      if (!entry) return;
+      this.pending.delete(msg.id);
+      clearTimeout(entry.timer);
+      if (msg.ok) {
+        entry.resolve(msg.result);
+      } else {
+        const err = new Error(msg.error?.message || 'Desktop helper returned an error.');
+        err.code = msg.error?.code || 'HELPER_ERROR';
+        entry.reject(err);
+      }
+    });
+
+    const failAll = reason => {
+      for (const [id, entry] of this.pending.entries()) {
+        this.pending.delete(id);
+        clearTimeout(entry.timer);
+        const err = new Error(`${reason}${stderrTail ? ` (${stderrTail.trim()})` : ''}`);
+        err.code = 'HELPER_EXITED';
+        entry.reject(err);
+      }
+      if (this.child === child) {
+        this.child = null;
+        this.rl = null;
+      }
+    };
+
+    child.on('error', err => failAll(`Helper process error: ${err.message}`));
+    child.on('exit', (code, signal) => {
+      rl.close();
+      failAll(`Helper process exited (code=${code}, signal=${signal})`);
+    });
+  }
+
+  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal } = {}) {
+    if (signal?.aborted) {
+      const err = new Error('Desktop helper call aborted.');
+      err.code = 'ABORTED';
+      throw err;
+    }
+    this.ensureStarted();
+    const id = randomUUID();
+    const payload = JSON.stringify({ id, method, params }) + '\n';
+
+    return await new Promise((resolve, reject) => {
+      const cleanup = () => {
+        clearTimeout(timer);
+        signal?.removeEventListener('abort', onAbort);
+      };
+      const onAbort = () => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        cleanup();
+        const err = new Error(`Desktop helper call '${method}' aborted.`);
+        err.code = 'ABORTED';
+        reject(err);
+      };
+      const timer = setTimeout(() => {
+        if (!this.pending.has(id)) return;
+        this.pending.delete(id);
+        cleanup();
+        const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
+        err.code = 'HELPER_TIMEOUT';
+        reject(err);
+      }, timeoutMs);
+      timer.unref?.();
+
+      signal?.addEventListener('abort', onAbort, { once: true });
+      this.pending.set(id, {
+        timer,
+        resolve: value => {
+          cleanup();
+          resolve(value);
+        },
+        reject: err => {
+          cleanup();
+          reject(err);
+        },
+      });
+
+      this.child.stdin.write(payload, err => {
+        if (err && this.pending.has(id)) {
+          this.pending.delete(id);
+          cleanup();
+          reject(err);
+        }
+      });
+    });
+  }
+
+  async close() {
+    this.closed = true;
+    const child = this.child;
+    this.child = null;
+    this.rl?.close();
+    this.rl = null;
+    if (child && child.exitCode === null && !child.killed) {
+      try {
+        child.stdin.end();
+      } catch {}
+      child.kill('SIGTERM');
+    }
+  }
+}

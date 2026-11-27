@@ -5,3 +5,5 @@ node_modules/
 dist/
 test-results/
 __pycache__/
+mcp/computer_use/helper/target/
+mcp/computer_use/bin/

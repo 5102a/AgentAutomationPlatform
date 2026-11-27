@@ -1,0 +1,16 @@
+[package]
+name = "aap-desktop-helper"
+version = "0.1.0"
+edition = "2021"
+description = "Cross-platform native desktop automation helper for AAP Computer Use MCP"
+
+[dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[profile.release]
+opt-level = 2
+lto = "thin"
+strip = true

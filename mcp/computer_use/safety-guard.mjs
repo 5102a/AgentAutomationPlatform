@@ -1,0 +1,105 @@
+export const HUMAN_INTERRUPT_THRESHOLD_PX = 40;
+
+/**
+ * 将 0..1000 归一化坐标转换为屏幕逻辑坐标。
+ */
+export function normalizedToLogical(normX, normY, logicalBounds) {
+  const x = logicalBounds.x + (Math.max(0, Math.min(1000, normX)) / 1000) * logicalBounds.width;
+  const y = logicalBounds.y + (Math.max(0, Math.min(1000, normY)) / 1000) * logicalBounds.height;
+  return {
+    x: Math.round(x * 10) / 10,
+    y: Math.round(y * 10) / 10,
+  };
+}
+
+/**
+ * 检测用户是否主动移动了鼠标（人工抢占熔断）。
+ */
+export function detectHumanTakeover(expectedCursor, actualCursor, thresholdPx = HUMAN_INTERRUPT_THRESHOLD_PX) {
+  if (!expectedCursor || !actualCursor) return null;
+  const dx = actualCursor.x - expectedCursor.x;
+  const dy = actualCursor.y - expectedCursor.y;
+  const distance = Math.hypot(dx, dy);
+  if (distance > thresholdPx) {
+    return {
+      code: 'HUMAN_TAKEOVER_DETECTED',
+      distancePx: Math.round(distance),
+      expectedCursor,
+      actualCursor,
+      recovery: {
+        mode: 'human',
+        action: 'User moved the pointer during automation. Task paused to avoid fighting for control.',
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * 校验当前前景窗口是否仍在允许的作用域内，并拦截敏感/密码弹窗。
+ */
+export function checkWindowGuard(windowSnapshot, { targetApp, targetWindowId } = {}) {
+  const focused = windowSnapshot.windows?.find(w => w.focused)
+    ?? (windowSnapshot.focusedWindowId
+      ? windowSnapshot.windows?.find(w => w.windowId === windowSnapshot.focusedWindowId)
+      : null);
+
+  if (focused?.sensitive) {
+    return {
+      ok: false,
+      code: 'SENSITIVE_WINDOW_BLOCKED',
+      message: `Refusing to automate sensitive window "${focused.appName}" (${focused.title || 'untitled'}).`,
+      recovery: {
+        mode: 'human',
+        action: 'Complete password, Keychain, or system permission prompt manually, then retry.',
+      },
+    };
+  }
+
+  if (targetWindowId !== undefined && focused && focused.windowId !== targetWindowId) {
+    return {
+      ok: false,
+      code: 'TARGET_WINDOW_CHANGED',
+      message: `Expected focused window ${targetWindowId}, but "${focused.appName}" (${focused.windowId}) is focused.`,
+      recovery: {
+        mode: 'agent',
+        action: 'Re-focus the target window or call desktop_windows to refresh window state.',
+      },
+    };
+  }
+
+  if (targetApp) {
+    const allowedList = Array.isArray(targetApp) ? targetApp : [targetApp];
+    const actual = (focused?.appName || windowSnapshot.focusedApp || '').trim().toLowerCase();
+    const matched = allowedList.some(item => {
+      const wanted = String(item || '').trim().toLowerCase();
+      return wanted && (actual === wanted || actual.includes(wanted));
+    });
+    if (actual && !matched) {
+      return {
+        ok: false,
+        code: 'TARGET_WINDOW_CHANGED',
+        message: `Expected focused app "${allowedList.join(' / ')}", but "${focused?.appName || windowSnapshot.focusedApp}" is focused.`,
+        recovery: {
+          mode: 'agent',
+          action: `Focus "${allowedList[0]}" before dispatching further input actions.`,
+        },
+      };
+    }
+  }
+
+  return { ok: true, focused };
+}
+
+/**
+ * 对写入 Trace 的动作参数脱敏：不记录 type_text 明文内容。
+ */
+export function sanitizeActionForTrace(actionParams) {
+  if (!actionParams || typeof actionParams !== 'object') return {};
+  const copy = { ...actionParams };
+  if (typeof copy.text === 'string') {
+    copy.textLength = copy.text.length;
+    delete copy.text;
+  }
+  return copy;
+}

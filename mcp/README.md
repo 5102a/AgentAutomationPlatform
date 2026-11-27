@@ -111,3 +111,26 @@ node mcp/browser_task/manage-stagehand-native.mjs reassign <providerName> "<Prof
 ### 旧版 Playwright Profile 迁移
 
 旧版 Playwright 扩展连接可能启动可见 Chrome。将值守任务的 Profile 迁移为 AAP Stagehand Runtime 配对，或用 `session: "isolated"` 启动无头 Chrome。
+
+## AAP Computer Use
+
+MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/mcp.json)。面向本机桌面原生应用与跨应用界面操作，与 `aap_browser_use` 互补（浏览器任务仍走 `aap_browser_use`）。
+
+底层采用 **Node.js MCP 协议层 + 统一 Rust 桌面 Helper**（[helper/Cargo.toml](computer_use/helper/Cargo.toml)，NDJSON over stdio 常驻子进程，无 `node-gyp` 原生编译依赖）。当前 **macOS 后端已实机实现**（CoreGraphics / ScreenCapture / `AXUIElement` / `CGEvent`），Windows 与 Linux 后端按同一 `DesktopBackend` trait 预留。
+
+| 工具 | 内部子模型 | 适用场景 | 使用边界 |
+| --- | --- | --- | --- |
+| `desktop_windows` | 无 | 查询显示器、DPI 缩放、可见窗口、前景应用与系统权限状态 | 纯只读，不截图、不触发键鼠 |
+| `desktop_inspect` | 无 | 截取全屏或指定窗口 PNG/JPEG + 提取精简无障碍控件树 | 单次只读检查，不做交互 |
+| `desktop_act` | 无 | 执行单步确定性键鼠、滚动、快捷键或应用激活（支持窗口焦点锁与敏感弹窗拦截） | 供上层 Agent 精确单步驱动 |
+| `desktop_task` | 有（默认固定 `deepseek-v4.1-flash`） | 多步自治桌面任务：直连 `/v1/messages` 跑 `observe → act → verify` 闭环，支持混合 A11y + 视觉定位、截图滑动窗口裁剪与人工抢占熔断 | 简单查看用 `desktop_windows` / `desktop_inspect` |
+| `desktop_trace` | 无 | 按 `traceId` 查询脱敏动作轨迹、结构化耗时拆解（模型/观测/A11y/截屏/动作/等待）、动作与定位方式计数及 Top 3 最慢步骤 | 只读本机记录，不记录输入明文 |
+
+### 配置与构建
+
+- **构建 Rust Helper**：`cd mcp/computer_use/helper && cargo build --release`（支持通过 `AAP_COMPUTER_HELPER_BIN` 覆盖路径）。
+- **独立 AAP 身份发包（macOS）**：运行 `node mcp/computer_use/scripts/bundle-macos-app.mjs` 可将 Helper 封装为无 Dock 图标的 `AAP Desktop Helper.app`（`CFBundleIdentifier: com.aap.desktop-helper`），支持通过 `AAP_MACOS_SIGN_IDENTITY` 签名，便于发包后以 AAP 独立名义授权。
+- **多屏、后台静默与自适应精度**：`desktop_task` 默认启用 `background: true`（优先 `AXPress` / `AXSetValue` 后台直驱，必要时 L2 微借用自动归还光标与焦点）与 `fidelity: "auto"`（按 A11y 密度、窗口尺寸、失败升级与局部 `region` 放大自动在 `fast` 768px JPEG / `balanced` 1280px JPEG+标尺 / `high` 1600px PNG 三档切换），并支持 `act_batch` 批量动作减少模型往返。
+- **本机配置**：默认读取 `~/.local/share/aap/mcp/computer_use/local.json`（参考 [配置示例](computer_use/local.example.json)）；若未单独创建，自动继承 `browser_task/local.json` 的 `gatewayUrl` 与 `credentialSettings`，模型默认固定为 `deepseek-v4.1-flash`。
+- **macOS 一键授权引导**：运行 `node mcp/computer_use/setup-macos.mjs --wait`（或直接在客户端内调用 `desktop_windows({ promptPermissions: true })`）。服务会通过 macOS 官方 `AXIsProcessTrustedWithOptions` 与 `CGRequestScreenCaptureAccess` 自动将当前宿主应用注册到「辅助功能」与「屏幕录制」列表并打开对应系统设置页，无需手动查找二进制路径，拨动开关即可。
+- **端到端离线回归**：运行 `pnpm run test:computer-mcp`（测试文件 [computer-task.e2e.test.mjs](computer_use/test/computer-task.e2e.test.mjs)），覆盖五项工具、VLM 闭环、截图裁剪、焦点锁、敏感弹窗拦截与脱敏轨迹。

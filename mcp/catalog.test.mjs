@@ -20,6 +20,11 @@ test('the host catalog discovers the browser MCP across win32/darwin/linux', asy
     assert.equal(rendered.mcpServers.aap_browser_use.command, process.execPath);
     assert.deepEqual(rendered.mcpServers.aap_browser_use.args, [browser.entry]);
   }
+  const computer = entries.find(entry => entry.name === 'aap_computer_use');
+  assert.ok(computer);
+  assert.match(computer.version, /^\d+\.\d+\.\d+/);
+  assert.equal(computer.supported, true);
+  assert.match(computer.entry, /computer_use[\\/]aap-computer\.mjs$/);
 });
 
 test('registration preserves unrelated entries and refuses an unknown same-name owner', async () => {
