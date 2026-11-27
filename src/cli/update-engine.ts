@@ -611,13 +611,30 @@ async function extractTarGz(archivePath: string, destDir: string): Promise<void>
 
 async function switchSymlinkAtomic(targetPath: string, linkPath: string): Promise<void> {
   await mkdir(dirname(linkPath), { recursive: true });
-  const tempLink = `${linkPath}.tmp-${process.pid}-${Date.now()}`;
+  const suffix = `${process.pid}-${Date.now()}`;
+  const tempLink = `${linkPath}.tmp-${suffix}`;
   const linkType = process.platform === 'win32' ? 'junction' : 'dir';
   await symlink(targetPath, tempLink, linkType);
   try {
     await rename(tempLink, linkPath);
   } catch (error) {
-    await rm(tempLink, { force: true }).catch(() => {});
+    // Windows 上 rename 不能直接覆盖已存在的目录联接（返回 EPERM/EEXIST）：
+    // 先把旧联接移至备份名，再将新联接就位；若就位失败则回滚旧联接。
+    const code = (error as NodeJS.ErrnoException).code;
+    if (process.platform === 'win32' && (code === 'EPERM' || code === 'EEXIST' || code === 'EACCES')) {
+      const backupLink = `${linkPath}.old-${suffix}`;
+      await rename(linkPath, backupLink);
+      try {
+        await rename(tempLink, linkPath);
+      } catch (swapError) {
+        await rename(backupLink, linkPath).catch(() => {});
+        await rm(tempLink, { force: true, recursive: true }).catch(() => {});
+        throw swapError;
+      }
+      await rm(backupLink, { force: true, recursive: true }).catch(() => {});
+      return;
+    }
+    await rm(tempLink, { force: true, recursive: true }).catch(() => {});
     throw error;
   }
 }

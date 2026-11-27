@@ -254,9 +254,22 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.ok(appliedV2.cliBinPath);
 
     // 验证完全脱离源码仓库的独立 CLI 垫片可直接在 /tmp 运行
-    const detachedOut = await execFileAsync(appliedV2.cliBinPath!, ['version', '--local', '--json'], {
+    const detachedCmd = process.platform === 'win32'
+      ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', appliedV2.cliBinPath!, 'version', '--local', '--json'] }
+      : { file: appliedV2.cliBinPath!, args: ['version', '--local', '--json'] };
+    const detachedOut = await execFileAsync(detachedCmd.file, detachedCmd.args, {
       cwd: workDir,
-      env: { PATH: process.env.PATH, HOME: process.env.HOME, AAP_UPDATE_HOME: updateHome },
+      env: {
+        PATH: process.env.PATH,
+        HOME: process.env.HOME,
+        ...(process.platform === 'win32' ? {
+          USERPROFILE: process.env.USERPROFILE,
+          ComSpec: process.env.ComSpec,
+          PATHEXT: process.env.PATHEXT,
+          SystemRoot: process.env.SystemRoot,
+        } : {}),
+        AAP_UPDATE_HOME: updateHome,
+      },
       windowsHide: true,
     });
     const detachedJson = JSON.parse(detachedOut.stdout);

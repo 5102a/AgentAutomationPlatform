@@ -85,7 +85,7 @@ test('017 rsi_stage_transitions 只追加：UPDATE / DELETE / TRUNCATE 都被 Po
     // 迁移 017 必须真的登记进 schema_migrations（版本 17）。
     const migrations = await f.pool.query<{ version: number }>(
       'SELECT version FROM schema_migrations ORDER BY version');
-    assert.equal(migrations.rows.at(-1)?.version, 17, '017 必须已登记为第 17 份迁移');
+    assert.equal(migrations.rows[16]?.version, 17, '017 必须已登记为第 17 份迁移');
 
     const inserted = await f.pool.query<{ id: string }>(`
       INSERT INTO rsi_stage_transitions(stage, from_state, to_state, reason, candidate_sha)
