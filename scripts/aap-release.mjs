@@ -708,6 +708,9 @@ export async function packRelease({ root = ROOT, sha, source = root } = {}) {
       } else if (to === 'plugins') {
         entry.plugins = 'plugins';
         variableRoots.push('plugins');
+      } else if (to === 'workflows') {
+        entry.workflows = 'workflows';
+        variableRoots.push('workflows');
       } else {
         entry.skills = '.agents/skills';
         variableRoots.push('.agents');
@@ -835,7 +838,7 @@ export async function verifyRelease({ root = ROOT, sha } = {}) {
   }
   // v2 声明的可变层入口同样必须指向清单内文件。
   for (const [name, key] of [['harness', entry.harness], ['skills', entry.skills],
-    ['plugins', entry.plugins]]) {
+    ['plugins', entry.plugins], ['workflows', entry.workflows]]) {
     if (key === undefined) continue;
     const root = safeRelative(key);
     if (![...declared.keys()].some(path => path.startsWith(`${root}/`))) {
