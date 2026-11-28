@@ -138,6 +138,45 @@ export async function createDesktopTrace(traceRoot) {
   };
 }
 
+export async function appendDesktopTraceIndex(traceRoot, entry) {
+  await mkdir(traceRoot, { recursive: true });
+  const indexPath = path.join(traceRoot, 'index.jsonl');
+  await appendFile(indexPath, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', 'utf8');
+}
+
+export async function listDesktopTraces(traceRoot, { limit = 20, tool, onlyFailed = false } = {}) {
+  const indexPath = path.join(traceRoot, 'index.jsonl');
+  try {
+    const raw = await readFile(indexPath, 'utf8');
+    const entries = raw
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map(line => {
+        try { return JSON.parse(line); } catch { return null; }
+      })
+      .filter(Boolean)
+      .reverse();
+
+    const filtered = entries.filter(item => {
+      if (tool && item.tool !== tool) return false;
+      if (onlyFailed && item.ok !== false && item.completed !== false) return false;
+      return true;
+    });
+
+    const maxItems = Math.max(1, Math.min(200, Number(limit) || 20));
+    return {
+      indexPath,
+      total: filtered.length,
+      traces: filtered.slice(0, maxItems),
+    };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      return { indexPath, total: 0, traces: [] };
+    }
+    throw err;
+  }
+}
+
 export async function readDesktopTrace(traceRoot, traceId, limit = 100) {
   if (!VALID_TRACE_ID.test(traceId)) {
     throw new Error('Invalid traceId format.');

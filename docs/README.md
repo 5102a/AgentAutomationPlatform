@@ -11,6 +11,7 @@
 | 想做什么 | 从哪里开始 | 接着核对 |
 | --- | --- | --- |
 | 快速部署、CLI 闭环与外部 Agent 接入 | [使用指南](usage-guide.md) | [CLI 命令行手册](cli.md)、[操作手册](operations.md) |
+| 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
 | 评审首版任务交付 MVP | [AAP 首版任务交付领域设计](ddd-delivery-v1.md) | 领域模型、四阶段协议、T3 角色、建设顺序和验收用例 |
 | 设计和组合工作流 | [AAP 工作流组合与分支设计 V1](workflow-composition-v1.md) | 三类定义、版本快照、DAG 分支规则和两个代码交付例子 |
 | 按任务类型定位入口与边界 | [工程 Harness 与上下文地图](harness.md) | [Agent 工作方法](agent-workflow.md)、[现行架构](architecture.md) |

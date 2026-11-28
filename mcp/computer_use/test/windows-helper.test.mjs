@@ -1,8 +1,14 @@
 import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { ensureFixtureAppBinary } from '../benchmarks/desktop-fixtures.mjs';
+import { validateBenchmarkRegistry } from '../benchmarks/run.mjs';
 import { HelperClient } from '../helper-client.mjs';
 import { buildWindowsHelper } from '../setup-windows.mjs';
 
+const MODULE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const skip = process.platform !== 'win32' ? 'Windows-only native desktop helper integration test' : false;
 
 test('Windows 原生桌面 Helper：编译、NDJSON 协议、多屏探测与截屏/等待调用', { skip }, async () => {
@@ -35,6 +41,14 @@ test('Windows 原生桌面 Helper：编译、NDJSON 协议、多屏探测与截�
     const waited = await client.call('perform_action', { action: 'wait', durationMs: 50 });
     assert.equal(waited.action, 'wait');
 
+    // 状态浮窗与手动退出接口契约校验（在未解锁会话下应优雅返回 shown: false 而不报错）
+    const ovShow = await client.call('overlay_show', { title: 'Test', detail: 'SelfCheck' });
+    assert.equal(typeof ovShow.shown, 'boolean');
+    const ovStat = await client.call('overlay_status');
+    assert.equal(typeof ovStat.aborted, 'boolean');
+    const ovHide = await client.call('overlay_hide');
+    assert.equal(ovHide.hidden, true);
+
     // 若当前桌面已解锁则校验真实 PNG/JPEG 截屏与网格绘制；若锁屏/无交互桌面则明确返回 DESKTOP_UNAVAILABLE。
     if (health.ready) {
       const cap = await client.call('capture', {
@@ -56,4 +70,14 @@ test('Windows 原生桌面 Helper：编译、NDJSON 协议、多屏探测与截�
   } finally {
     await client.close();
   }
+});
+
+test('Windows 原生桌面基准套件：tasks.json 去重校验与 WinForms FixtureApp 零依赖编译', { skip }, async () => {
+  const registry = JSON.parse(await readFile(path.join(MODULE_ROOT, 'benchmarks', 'tasks.json'), 'utf8'));
+  const summary = validateBenchmarkRegistry(registry);
+  assert.ok(summary.total >= 18);
+  assert.ok(summary.complexities.low > 0 && summary.complexities.medium > 0 && summary.complexities.high > 0);
+
+  const built = await ensureFixtureAppBinary();
+  assert.ok(built.exePath.endsWith('AapBenchmarkFixture.exe'));
 });

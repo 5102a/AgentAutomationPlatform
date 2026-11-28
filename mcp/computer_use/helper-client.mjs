@@ -15,7 +15,13 @@ export class HelperClient {
     this.child = null;
     this.rl = null;
     this.pending = new Map();
+    this.eventListeners = new Set();
     this.closed = false;
+  }
+
+  onEvent(listener) {
+    this.eventListeners.add(listener);
+    return () => this.eventListeners.delete(listener);
   }
 
   ensureStarted() {
@@ -42,6 +48,12 @@ export class HelperClient {
       try {
         msg = JSON.parse(trimmed);
       } catch {
+        return;
+      }
+      if (msg.event && !msg.id) {
+        for (const listener of this.eventListeners) {
+          try { listener(msg); } catch {}
+        }
         return;
       }
       const entry = this.pending.get(msg.id);

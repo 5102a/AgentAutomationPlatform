@@ -41,10 +41,32 @@ rl.on('line', line => {
   let result;
   if (req.method === 'health') {
     result = { platform: 'darwin', accessibilityTrusted: true, screenRecordingGranted: true, ready: true, hints: [] };
+  } else if (req.method === 'overlay_show') {
+    state.overlayShown = (state.overlayShown || 0) + 1;
+    state.overlayVisible = true;
+    writeState(state);
+    result = { shown: true, hotkey: 'Ctrl+Alt+F12' };
+    if (state.emitAbortAfterOverlayMs > 0) {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ event: 'user_abort', reason: 'overlay_button' }) + '\\n');
+      }, state.emitAbortAfterOverlayMs);
+    }
+  } else if (req.method === 'overlay_update') {
+    state.overlayUpdates = (state.overlayUpdates || 0) + 1;
+    writeState(state);
+    result = { updated: true, aborted: false };
+  } else if (req.method === 'overlay_hide') {
+    state.overlayVisible = false;
+    state.overlayHidden = (state.overlayHidden || 0) + 1;
+    writeState(state);
+    result = { hidden: true };
   } else if (req.method === 'list_windows') {
     result = {
       platform: 'darwin',
-      displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1440, height: 900 }, pixelWidth: 2880, pixelHeight: 1800, scaleFactor: 2 }],
+      displays: state.displays || [
+        { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1440, height: 900 }, pixelWidth: 2880, pixelHeight: 1800, scaleFactor: 2 },
+        { id: 2, isMain: false, bounds: { x: 1440, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
+      ],
       windows: state.windows,
       focusedApp: state.windows.find(w => w.focused)?.appName ?? null,
       focusedPid: state.windows.find(w => w.focused)?.pid ?? null,
@@ -59,7 +81,14 @@ rl.on('line', line => {
       fs.writeFileSync(req.params.outputPath, pngBytes);
     }
     const win = state.windows.find(w => w.windowId === req.params?.windowId);
-    const bounds = win?.bounds ?? { x: 0, y: 0, width: 1440, height: 900 };
+    const disp = (state.displays || [
+      { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1440, height: 900 } },
+      { id: 2, isMain: false, bounds: { x: 1440, y: 0, width: 1920, height: 1080 } },
+    ]).find(d => d.id === req.params?.displayId);
+    const bounds = win?.bounds ?? disp?.bounds ?? { x: 0, y: 0, width: 1440, height: 900 };
+    state.captures = state.captures || [];
+    state.captures.push({ mode: req.params?.mode, displayId: req.params?.displayId, drawGrid: req.params?.drawGrid, includeOcr: req.params?.includeOcr });
+    writeState(state);
     result = {
       mode: req.params?.mode || 'full',
       mimeType: 'image/png',
@@ -70,6 +99,11 @@ rl.on('line', line => {
       scaleY: bounds.height,
       path: req.params?.outputPath ?? null,
       base64: req.params?.includeBase64 === false ? undefined : ${JSON.stringify(TINY_PNG_BASE64)},
+      ...(req.params?.includeOcr ? {
+        ocrElements: [
+          { id: 't1', text: 'Play Daily Quest', center: { x: bounds.x + 200, y: bounds.y + 150 }, normX: 140, normY: 160, bounds: { x: bounds.x + 150, y: bounds.y + 135, width: 100, height: 30 } },
+        ],
+      } : {}),
     };
   } else if (req.method === 'accessibility_tree') {
     result = {
@@ -92,6 +126,38 @@ rl.on('line', line => {
       state.displayValue = '7';
     } else if (req.params.action === 'type_text' || req.params.action === 'ax_set_value') {
       state.displayValue = req.params.text;
+    } else if (req.params.action === 'clipboard_write') {
+      state.clipboard = req.params.text ?? '';
+    } else if (req.params.action === 'clipboard_read') {
+      writeState(state);
+      result = { action: 'clipboard_read', cursor: state.cursor, text: state.clipboard ?? '' };
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\\n');
+      return;
+    } else if (req.params.action === 'move_window') {
+      const w = state.windows.find(x => x.windowId === req.params.windowId) ?? state.windows[0];
+      if (w) { w.bounds.x = req.params.x; w.bounds.y = req.params.y; }
+      writeState(state);
+      result = { action: 'move_window', cursor: state.cursor, windowBounds: w?.bounds };
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\\n');
+      return;
+    } else if (req.params.action === 'resize_window') {
+      const w = state.windows.find(x => x.windowId === req.params.windowId) ?? state.windows[0];
+      if (w) { w.bounds.width = req.params.width; w.bounds.height = req.params.height; }
+      writeState(state);
+      result = { action: 'resize_window', cursor: state.cursor, windowBounds: w?.bounds };
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\\n');
+      return;
+    } else if (['minimize_window', 'maximize_window', 'restore_window', 'close_window'].includes(req.params.action)) {
+      const w = state.windows.find(x => x.windowId === req.params.windowId) ?? state.windows[0];
+      writeState(state);
+      result = { action: req.params.action, cursor: state.cursor, windowBounds: w?.bounds };
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\\n');
+      return;
+    } else if (req.params.action === 'wait_for_visual' || req.params.action === 'wait_for_settle') {
+      writeState(state);
+      result = { action: req.params.action, cursor: state.cursor, note: 'visual_changed=180ms diff=4.2' };
+      process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\\n');
+      return;
     }
     writeState(state);
     result = { action: req.params.action, cursor: state.cursor };
@@ -296,6 +362,247 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     });
     assert.equal(sensitiveRes.isError, true);
     assert.equal(sensitiveRes.structuredContent.error.code, 'SENSITIVE_WINDOW_BLOCKED');
+
+    // 7. New v1.1 capabilities: clipboard, window management, annotated ROI inspect, and unified trace index
+    state.windows = [
+      { windowId: 501, pid: 101, appName: 'Calculator', title: 'Calculator', bounds: { x: 100, y: 100, width: 320, height: 420 }, focused: true, sensitive: false },
+    ];
+    await writeFile(stateFile, JSON.stringify(state));
+
+    const clipWrite = await client.callTool({ name: 'desktop_act', arguments: { action: 'clipboard_write', text: 'AAP-CLIP-E2E' } });
+    assert.equal(clipWrite.isError, undefined);
+    const clipRead = await client.callTool({ name: 'desktop_act', arguments: { action: 'clipboard_read' } });
+    assert.equal(clipRead.structuredContent.result.text, 'AAP-CLIP-E2E');
+
+    const winResize = await client.callTool({ name: 'desktop_act', arguments: { action: 'resize_window', windowId: 501, width: 860, height: 620 } });
+    assert.equal(winResize.structuredContent.result.windowBounds.width, 860);
+
+    const annInspect = await client.callTool({
+      name: 'desktop_inspect',
+      arguments: {
+        windowId: 501,
+        region: { x: 0, y: 0, width: 800, height: 800 },
+        annotations: [{ elementId: 'e1', label: 'Key 7', severity: 'ok' }],
+        returnImage: false,
+      },
+    });
+    assert.equal(annInspect.isError, undefined);
+    assert.equal(annInspect.structuredContent.screenshot.annotationCount, 1);
+
+    const traceListAll = await client.callTool({ name: 'desktop_trace', arguments: { limit: 20 } });
+    assert.ok(traceListAll.structuredContent.total >= 5);
+    const traceListFailed = await client.callTool({ name: 'desktop_trace', arguments: { onlyFailed: true, limit: 20 } });
+    assert.ok(traceListFailed.structuredContent.total >= 1);
+  } finally {
+    await client.close().catch(() => {});
+    await new Promise(resolve => fakeGateway.close(resolve));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annotate, and recordVideo', async () => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'aap-cu-v11-'));
+  const stateFile = path.join(workDir, 'state.json');
+  const recDir = path.join(workDir, 'recordings');
+  await writeFile(stateFile, JSON.stringify({
+    cursor: { x: 145, y: 225 },
+    displayValue: 'READY_TOKEN',
+    clipboard: '',
+    actions: [],
+    windows: [
+      { windowId: 601, pid: 101, appName: 'Calculator', title: 'Calculator', bounds: { x: 100, y: 100, width: 640, height: 480 }, focused: true, sensitive: false },
+    ],
+  }));
+  const mockHelper = await writeMockHelper(workDir, stateFile);
+
+  let turn = 0;
+  const fakeGateway = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    turn += 1;
+    let content;
+    if (turn === 1) {
+      content = [
+        { type: 'tool_use', id: 't1', name: 'clipboard', input: { action: 'write', text: 'SYNC-99' } },
+        { type: 'tool_use', id: 't2', name: 'window_manage', input: { action: 'resize', width: 800, height: 600 } },
+        { type: 'tool_use', id: 't3', name: 'wait_for', input: { condition: 'text_appear', text: 'READY_TOKEN', timeoutMs: 1000 } },
+        { type: 'tool_use', id: 't4', name: 'annotate', input: { annotations: [{ elementId: 'e1', label: 'Verified Button', severity: 'ok' }] } },
+      ];
+    } else {
+      content = [
+        { type: 'tool_use', id: 't5', name: 'finish', input: { completed: true, answer: 'All v1.1 desktop tools verified.', blocked: 'none' } },
+      ];
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: `msg_${turn}`,
+      type: 'message',
+      role: 'assistant',
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 100, output_tokens: 40 },
+      content,
+    }));
+  });
+
+  await new Promise(resolve => fakeGateway.listen(0, '127.0.0.1', resolve));
+  const { port } = fakeGateway.address();
+  const configFile = path.join(workDir, 'local.json');
+  await writeFile(configFile, JSON.stringify({
+    gatewayUrl: `http://127.0.0.1:${port}/v1/messages`,
+    gatewayAuthToken: 'test-token',
+  }));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [ENTRY],
+    env: {
+      ...process.env,
+      AAP_COMPUTER_USE_CONFIG: configFile,
+      AAP_COMPUTER_HELPER_BIN: mockHelper,
+    },
+  });
+  const client = new Client({ name: 'computer-use-v11-client', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+    const taskRes = await client.callTool({
+      name: 'desktop_task',
+      arguments: {
+        goal: 'Exercise clipboard, window_manage, wait_for, annotate, and recording.',
+        targetWindowId: 601,
+        recordVideo: { mode: 'auto', format: 'html', speed: 1.5, dir: recDir, showCursor: true, showActionHud: true },
+        returnImages: false,
+      },
+    });
+    assert.equal(taskRes.isError, undefined);
+    const data = taskRes.structuredContent;
+    assert.equal(data.completed, true);
+    assert.equal(data.annotations.length, 1);
+    assert.equal(data.annotations[0].count, 1);
+    assert.ok(data.recording?.path);
+    assert.equal(data.recording.format, 'html');
+    assert.equal(data.recording.speed, 1.5);
+    assert.ok(data.recording.frameCount >= 2);
+  } finally {
+    await client.close().catch(() => {});
+    await new Promise(resolve => fakeGateway.close(resolve));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap_computer_use v1.2: vision-only mode, OCR, multi-display, drag_path, key_hold, visual wait, and user overlay abort', async () => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'aap-cu-v12-'));
+  const stateFile = path.join(workDir, 'state.json');
+  await writeFile(stateFile, JSON.stringify({
+    cursor: { x: 100, y: 100 },
+    displayValue: '0',
+    actions: [],
+    captures: [],
+    windows: [],
+  }));
+  const mockHelper = await writeMockHelper(workDir, stateFile);
+
+  let mode = 'vision_flow';
+  let turn = 0;
+  const fakeGateway = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    turn += 1;
+    if (mode === 'slow_for_abort') {
+      // Delay long enough so user_abort event fires mid-request
+      await new Promise(r => setTimeout(r, 1500));
+    }
+    let content;
+    if (turn === 1) {
+      content = [
+        { type: 'tool_use', id: 'v1', name: 'show_desktop', input: {} },
+        { type: 'tool_use', id: 'v2', name: 'switch_display', input: { displayId: 2 } },
+        { type: 'tool_use', id: 'v3', name: 'drag_path', input: { points: [{ x: 100, y: 100 }, { x: 300, y: 100 }, { x: 300, y: 300 }], durationMs: 200 } },
+        { type: 'tool_use', id: 'v4', name: 'key_hold', input: { key: 'w', durationMs: 300, useScanCode: true } },
+        { type: 'tool_use', id: 'v5', name: 'mouse_move_relative', input: { dx: 40, dy: -15 } },
+        { type: 'tool_use', id: 'v6', name: 'wait_for', input: { condition: 'visual_change', timeoutMs: 1000 } },
+      ];
+    } else {
+      content = [
+        { type: 'tool_use', id: 'v7', name: 'finish', input: { completed: true, answer: 'Vision + multi-display + paint/game primitives verified.', blocked: 'none' } },
+      ];
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: `msg_v12_${turn}`,
+      type: 'message',
+      role: 'assistant',
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 90, output_tokens: 30 },
+      content,
+    }));
+  });
+
+  await new Promise(resolve => fakeGateway.listen(0, '127.0.0.1', resolve));
+  const { port } = fakeGateway.address();
+  const configFile = path.join(workDir, 'local.json');
+  await writeFile(configFile, JSON.stringify({
+    gatewayUrl: `http://127.0.0.1:${port}/v1/messages`,
+    gatewayAuthToken: 'test-token',
+  }));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [ENTRY],
+    env: {
+      ...process.env,
+      AAP_COMPUTER_USE_CONFIG: configFile,
+      AAP_COMPUTER_HELPER_BIN: mockHelper,
+    },
+  });
+  const client = new Client({ name: 'computer-use-v12-client', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    // 1. Vision-only mode across multi-display with paint/game primitives + overlay lifecycle
+    const res = await client.callTool({
+      name: 'desktop_task',
+      arguments: {
+        goal: 'Switch to display 2, draw a path, hold W, rotate view, and wait for visual change.',
+        groundingMode: 'vision',
+        showIndicator: true,
+        returnImages: false,
+      },
+    });
+    assert.equal(res.isError, undefined);
+    assert.equal(res.structuredContent.completed, true);
+
+    const st1 = JSON.parse(await readFile(stateFile, 'utf8'));
+    assert.ok(st1.overlayShown >= 1, 'Expected overlay_show to be invoked');
+    assert.equal(st1.overlayVisible, false, 'Expected overlay_hide on task exit');
+    assert.ok(st1.captures.some(c => c.drawGrid === true && c.includeOcr === true), 'Expected vision mode to enable grid + OCR');
+    assert.ok(st1.captures.some(c => c.displayId === 2), 'Expected switch_display to capture display 2');
+    assert.ok(st1.actions.some(a => a.action === 'drag_path' && a.points.length === 3));
+    assert.ok(st1.actions.some(a => a.action === 'key_hold' && a.useScanCode === true));
+    assert.ok(st1.actions.some(a => a.action === 'mouse_move_relative' && a.dx === 40));
+    assert.ok(st1.actions.some(a => a.action === 'wait_for_visual'));
+
+    // 2. Manual user abort via overlay stop button immediately cancels running task
+    mode = 'slow_for_abort';
+    turn = 0;
+    st1.emitAbortAfterOverlayMs = 120;
+    await writeFile(stateFile, JSON.stringify(st1));
+
+    const abortRes = await client.callTool({
+      name: 'desktop_task',
+      arguments: {
+        goal: 'Long task that user will manually stop via overlay.',
+        groundingMode: 'vision',
+        showIndicator: true,
+        returnImages: false,
+      },
+    });
+    assert.equal(abortRes.isError, undefined);
+    assert.equal(abortRes.structuredContent.completed, false);
+    assert.equal(abortRes.structuredContent.blocked, 'user_cancelled');
+    assert.ok(abortRes.structuredContent.answer.includes('overlay_button'));
+
+    const st2 = JSON.parse(await readFile(stateFile, 'utf8'));
+    assert.equal(st2.overlayVisible, false, 'Overlay must hide after user abort');
   } finally {
     await client.close().catch(() => {});
     await new Promise(resolve => fakeGateway.close(resolve));

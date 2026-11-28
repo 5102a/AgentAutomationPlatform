@@ -118,20 +118,20 @@ node mcp/browser_task/manage-stagehand-native.mjs reassign <providerName> "<Prof
 
 ## AAP Computer Use
 
-MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/mcp.json)。面向本机桌面原生应用与跨应用界面操作，与 `aap_browser_use` 互补（浏览器任务仍走 `aap_browser_use`）。
+MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/mcp.json)，完整能力规格与端到端桌面评测库见 [Computer Use 能力规格](../docs/computer-use-spec.md)。面向本机桌面原生应用与跨应用界面操作，与 `aap_browser_use` 互补（浏览器任务仍走 `aap_browser_use`）。
 
 底层采用 **Node.js MCP 协议层 + 原生桌面 Helper**（NDJSON over stdio 常驻子进程，无 `node-gyp` 原生编译依赖）：
 - **macOS**：Rust 后端（[helper/Cargo.toml](computer_use/helper/Cargo.toml)，CoreGraphics / ScreenCapture / `AXUIElement` / `CGEvent` / Vision OCR）。
-- **Windows**：零外部工具链的原生 .NET Framework 4.x Helper（[DesktopHelper.cs](computer_use/helper-win/DesktopHelper.cs)，Win32 `SendInput` + `BitBlt`/`PrintWindow` + `UIAutomationClient` + Per-Monitor DPI 感知；由 Windows 自带 `csc.exe` 编译，运行 `aap mcp install aap_computer_use` 或 `node mcp/computer_use/setup-windows.mjs` 自动构建）。前置条件：需要已解锁的交互式 Windows 桌面会话；操作管理员提权（UAC）窗口需匹配权限级别。
+- **Windows**：零外部工具链的原生 .NET Framework 4.x Helper（[DesktopHelper.cs](computer_use/helper-win/DesktopHelper.cs)，Win32 `SendInput` + `BitBlt`/`PrintWindow` + `UIAutomationClient` + 剪贴板/窗口管理/标注与录屏叠加 + Per-Monitor DPI 感知；由 Windows 自带 `csc.exe` 编译，运行 `aap mcp install aap_computer_use` 或 `node mcp/computer_use/setup-windows.mjs` 自动构建）。前置条件：需要已解锁的交互式 Windows 桌面会话；操作管理员提权（UAC）窗口需匹配权限级别。
 - **Linux**：按同一 `DesktopBackend` trait 预留。
 
 | 工具 | 内部子模型 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- |
 | `desktop_windows` | 无 | 查询显示器、DPI 缩放、可见窗口、前景应用与系统权限状态 | 纯只读，不截图、不触发键鼠 |
-| `desktop_inspect` | 无 | 截取全屏或指定窗口 PNG/JPEG + 提取精简无障碍控件树 | 单次只读检查，不做交互 |
-| `desktop_act` | 无 | 执行单步确定性键鼠、滚动、快捷键或应用激活（支持窗口焦点锁与敏感弹窗拦截） | 供上层 Agent 精确单步驱动 |
-| `desktop_task` | 有（默认固定 `deepseek-v4.1-flash`） | 多步自治桌面任务：直连 `/v1/messages` 跑 `observe → act → verify` 闭环，支持混合 A11y + 视觉定位、截图滑动窗口裁剪与人工抢占熔断 | 简单查看用 `desktop_windows` / `desktop_inspect` |
-| `desktop_trace` | 无 | 按 `traceId` 查询脱敏动作轨迹、结构化耗时拆解（模型/观测/A11y/截屏/动作/等待）、动作与定位方式计数及 Top 3 最慢步骤 | 只读本机记录，不记录输入明文 |
+| `desktop_inspect` | 无 | 截取全屏、指定窗口或 `region` 局部区域 PNG/JPEG，支持 `annotations` 编号 UI 缺陷标注 + 提取含 `toggleState`/`isSelected`/`rangeValue` 的语义无障碍控件树 | 单次只读检查与验收标注，不做交互 |
+| `desktop_act` | 无 | 执行单步确定性键鼠、滚动、快捷键、剪贴板读写（`clipboard_read`/`clipboard_write`）、窗口生命周期（`move/resize/minimize/maximize/restore/close_window`）或后台 UIA 动作（支持窗口焦点锁与敏感弹窗拦截） | 供上层 Agent 精确单步驱动 |
+| `desktop_task` | 有（默认固定 `deepseek-v4.1-flash`） | 多步自治桌面任务：支持 `groundingMode`（`auto`/`a11y`/`vision`/`hybrid`）、Windows/macOS 原生 OCR、顶部可感知状态浮窗与手动退出（按钮或 `Ctrl+Alt+F12`）、多屏切换（`switch_display`）、桌面图标操作（`show_desktop`）、连续轨迹绘制（`drag_path`）、按键长按与扫描码（`key_hold`）、纯视觉变化等待（`wait_for`）、`clipboard`、`window_manage`、`annotate`、`recordVideo` 录屏及敏感窗口护栏 | 简单查看用 `desktop_windows` / `desktop_inspect` |
+| `desktop_trace` | 无 | 按 `traceId` 查询脱敏动作轨迹与耗时拆解，或省略 `traceId` 从 `traces/index.jsonl` 列表回捞最近 `desktop_task`/`desktop_inspect`/`desktop_act`/`desktop_windows` 轨迹（支持按工具/仅失败过滤） | 只读本机记录，不记录输入明文 |
 
 ### 配置与构建
 

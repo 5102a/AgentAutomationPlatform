@@ -41,9 +41,32 @@ export async function buildWindowsHelper({
     throw new Error(`Windows .NET Framework C# compiler not found at: ${csc}`);
   }
 
+  const winMetaDir = path.join(windowsDir, 'System32', 'WinMetadata');
+  const ocrWinmds = [
+    path.join(winMetaDir, 'Windows.Media.winmd'),
+    path.join(winMetaDir, 'Windows.Graphics.winmd'),
+    path.join(winMetaDir, 'Windows.Storage.winmd'),
+    path.join(winMetaDir, 'Windows.Foundation.winmd'),
+    path.join(winMetaDir, 'Windows.Globalization.winmd'),
+    path.join(fxDir, 'System.Runtime.dll'),
+    path.join(fxDir, 'System.Runtime.WindowsRuntime.dll'),
+    path.join(fxDir, 'System.Runtime.InteropServices.WindowsRuntime.dll'),
+    path.join(fxDir, 'System.Threading.Tasks.dll'),
+  ];
+  let hasWinrtOcr = true;
+  for (const ref of ocrWinmds) {
+    if (!await fileExists(ref)) {
+      hasWinrtOcr = false;
+      break;
+    }
+  }
+
   const sourcePath = path.join(MODULE_ROOT, 'helper-win', 'DesktopHelper.cs');
   const sourceBytes = await readFile(sourcePath);
-  const digest = createHash('sha256').update(sourceBytes).digest('hex');
+  const digest = createHash('sha256')
+    .update(sourceBytes)
+    .update(hasWinrtOcr ? ':ocr=winrt' : ':ocr=none')
+    .digest('hex');
 
   const outDir = path.join(MODULE_ROOT, 'bin', `win32-${arch}`);
   const outExe = path.join(outDir, 'aap-desktop-helper.exe');
@@ -52,7 +75,7 @@ export async function buildWindowsHelper({
   if (!force && await fileExists(outExe)) {
     const saved = await readFile(stampPath, 'utf8').catch(() => '');
     if (saved.trim() === digest) {
-      return { exePath: outExe, rebuilt: false, sha256: digest };
+      return { exePath: outExe, rebuilt: false, sha256: digest, hasWinrtOcr };
     }
   }
 
@@ -65,6 +88,7 @@ export async function buildWindowsHelper({
     path.join(wpfDir, 'UIAutomationClient.dll'),
     path.join(wpfDir, 'UIAutomationTypes.dll'),
     path.join(wpfDir, 'WindowsBase.dll'),
+    ...(hasWinrtOcr ? ocrWinmds : []),
   ];
 
   const args = [
@@ -72,6 +96,7 @@ export async function buildWindowsHelper({
     '/target:exe',
     '/platform:x64',
     '/optimize+',
+    ...(hasWinrtOcr ? ['/define:HAS_WINRT_OCR'] : []),
     ...refs.map(ref => `/reference:${ref}`),
     `/out:${outExe}`,
     sourcePath,
@@ -93,7 +118,7 @@ export async function buildWindowsHelper({
   }
 
   await writeFile(stampPath, `${digest}\n`, 'utf8');
-  return { exePath: outExe, rebuilt: true, sha256: digest };
+  return { exePath: outExe, rebuilt: true, sha256: digest, hasWinrtOcr };
 }
 
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);

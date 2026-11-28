@@ -21,7 +21,28 @@ namespace AapDesktopHelper
             MaxJsonLength = 64 * 1024 * 1024
         };
 
+        private static readonly object StdoutLock = new object();
         private static readonly Dictionary<string, AutomationElement> A11yCache = new Dictionary<string, AutomationElement>();
+
+        private static void WriteStdoutLine(object payload)
+        {
+            string serialized = Json.Serialize(payload);
+            lock (StdoutLock)
+            {
+                Console.WriteLine(serialized);
+                Console.Out.Flush();
+            }
+        }
+
+        private static void EmitEvent(string eventName, Dictionary<string, object> data)
+        {
+            var payload = new Dictionary<string, object> { { "event", eventName } };
+            if (data != null)
+            {
+                foreach (var kv in data) payload[kv.Key] = kv.Value;
+            }
+            WriteStdoutLine(payload);
+        }
 
         private static readonly string[] SensitiveProcessNames = new[]
         {
@@ -70,9 +91,9 @@ namespace AapDesktopHelper
                     response = ErrorResponse("", "PARSE_ERROR", "Failed to parse NDJSON request: " + ex.Message);
                 }
 
-                Console.WriteLine(Json.Serialize(response));
-                Console.Out.Flush();
+                WriteStdoutLine(response);
             }
+            StatusOverlayManager.Hide();
             return 0;
         }
 
@@ -104,6 +125,24 @@ namespace AapDesktopHelper
                         break;
                     case "perform_action":
                         result = HandlePerformAction(p);
+                        break;
+                    case "overlay_show":
+                        result = StatusOverlayManager.Show(
+                            GetString(p, "title") ?? "AAP Computer Use 运行中",
+                            GetString(p, "detail") ?? "点击「停止退出」或按 Ctrl+Alt+F12 可随时中断"
+                        );
+                        break;
+                    case "overlay_update":
+                        result = StatusOverlayManager.Update(
+                            GetString(p, "title"),
+                            GetString(p, "detail")
+                        );
+                        break;
+                    case "overlay_hide":
+                        result = StatusOverlayManager.Hide();
+                        break;
+                    case "overlay_status":
+                        result = StatusOverlayManager.Status();
                         break;
                     default:
                         return ErrorResponse(id, "UNKNOWN_METHOD", "Unknown method: " + method);
@@ -460,6 +499,18 @@ namespace AapDesktopHelper
                         {
                             DrawCoordinateGrid(g, outW, outH, effectiveDivisions);
                         }
+
+                        object rawAnnotations;
+                        if (p.TryGetValue("annotations", out rawAnnotations) && rawAnnotations != null)
+                        {
+                            DrawAnnotations(g, outW, outH, rawAnnotations);
+                        }
+
+                        object rawOverlay;
+                        if (p.TryGetValue("cursorOverlay", out rawOverlay) && rawOverlay is Dictionary<string, object>)
+                        {
+                            DrawCursorOverlay(g, outW, outH, (Dictionary<string, object>)rawOverlay);
+                        }
                     }
 
                     byte[] bytes = EncodeImage(finalBmp, format);
@@ -484,6 +535,11 @@ namespace AapDesktopHelper
                     };
                     if (savedPath != null) res["path"] = savedPath;
                     if (includeBase64) res["base64"] = Convert.ToBase64String(bytes);
+                    bool includeOcr = GetBool(p, "includeOcr", false);
+                    if (includeOcr)
+                    {
+                        res["ocrElements"] = RunNativeOcr(rawBmp, capX, capY, capW, capH);
+                    }
                     return res;
                 }
             }
@@ -568,6 +624,155 @@ namespace AapDesktopHelper
 
                     g.FillRectangle(bgBrush, 2, y + 2, 28, 14);
                     g.DrawString(label, font, fgBrush, 3, y + 2);
+                }
+            }
+        }
+
+        private static Color ResolveSeverityColor(string severity)
+        {
+            switch ((severity ?? "bug").ToLowerInvariant())
+            {
+                case "warning": return Color.FromArgb(245, 158, 11);
+                case "ok": return Color.FromArgb(16, 185, 129);
+                case "info": return Color.FromArgb(59, 130, 246);
+                default: return Color.FromArgb(239, 68, 68);
+            }
+        }
+
+        private static void DrawAnnotations(Graphics g, int width, int height, object rawAnnotations)
+        {
+            var items = rawAnnotations as System.Collections.IEnumerable;
+            if (items == null || rawAnnotations is string) return;
+
+            int index = 0;
+            using (var badgeFont = new Font("Segoe UI", 9.5f, FontStyle.Bold))
+            using (var labelFont = new Font("Segoe UI", 9f, FontStyle.Bold))
+            using (var whiteBrush = new SolidBrush(Color.White))
+            {
+                foreach (var obj in items)
+                {
+                    var item = obj as Dictionary<string, object>;
+                    if (item == null) continue;
+                    var box = item.ContainsKey("box") ? item["box"] as Dictionary<string, object> : null;
+                    if (box == null) continue;
+
+                    index++;
+                    double nx = Math.Max(0, Math.Min(1000, GetDouble(box, "x", 0)));
+                    double ny = Math.Max(0, Math.Min(1000, GetDouble(box, "y", 0)));
+                    double nw = Math.Max(4, Math.Min(1000 - nx, GetDouble(box, "width", 40)));
+                    double nh = Math.Max(4, Math.Min(1000 - ny, GetDouble(box, "height", 24)));
+
+                    float bx = (float)(nx / 1000.0 * width);
+                    float by = (float)(ny / 1000.0 * height);
+                    float bw = Math.Max(6f, (float)(nw / 1000.0 * width));
+                    float bh = Math.Max(6f, (float)(nh / 1000.0 * height));
+
+                    Color baseColor = ResolveSeverityColor(GetString(item, "severity"));
+                    string label = SafeTrim(GetString(item, "label")) ?? ("#" + index);
+                    string badgeText = index.ToString();
+
+                    using (var fillBrush = new SolidBrush(Color.FromArgb(36, baseColor)))
+                    using (var pen = new Pen(baseColor, 2.5f))
+                    using (var solidBrush = new SolidBrush(baseColor))
+                    using (var labelBg = new SolidBrush(Color.FromArgb(228, 15, 23, 42)))
+                    {
+                        g.FillRectangle(fillBrush, bx, by, bw, bh);
+                        g.DrawRectangle(pen, bx, by, bw, bh);
+
+                        SizeF badgeSize = g.MeasureString(badgeText, badgeFont);
+                        float badgeW = Math.Max(20f, badgeSize.Width + 6f);
+                        float badgeH = Math.Max(18f, badgeSize.Height + 2f);
+                        float tagY = by - badgeH - 3f;
+                        if (tagY < 2f) tagY = Math.Min(height - badgeH - 2f, by + 2f);
+                        float tagX = Math.Max(2f, Math.Min(width - badgeW - 2f, bx));
+
+                        g.FillRectangle(solidBrush, tagX, tagY, badgeW, badgeH);
+                        g.DrawString(badgeText, badgeFont, whiteBrush, tagX + (badgeW - badgeSize.Width) / 2f, tagY + 1f);
+
+                        SizeF textSize = g.MeasureString(label, labelFont);
+                        float lblW = Math.Min(width - 8f, textSize.Width + 10f);
+                        float lblH = Math.Max(badgeH, textSize.Height + 2f);
+                        float lblX = tagX + badgeW + 2f;
+                        if (lblX + lblW > width - 2f) lblX = Math.Max(2f, width - lblW - 2f);
+                        g.FillRectangle(labelBg, lblX, tagY, lblW, lblH);
+                        g.DrawRectangle(new Pen(baseColor, 1f), lblX, tagY, lblW, lblH);
+                        g.DrawString(label, labelFont, whiteBrush, new RectangleF(lblX + 4f, tagY + 1f, lblW - 6f, lblH));
+                    }
+                }
+            }
+        }
+
+        private static void DrawCursorOverlay(Graphics g, int width, int height, Dictionary<string, object> ov)
+        {
+            bool showCursor = GetBool(ov, "showCursor", true);
+            bool showActionHud = GetBool(ov, "showActionHud", true);
+            bool hasPoint = ov.ContainsKey("x") && ov.ContainsKey("y") && ov["x"] != null && ov["y"] != null;
+            bool ring = GetBool(ov, "ring", false);
+            string button = (GetString(ov, "button") ?? "left").ToLowerInvariant();
+            string hudText = SafeTrim(GetString(ov, "hudText"));
+
+            if (showCursor && hasPoint)
+            {
+                double nx = Math.Max(0, Math.Min(1000, GetDouble(ov, "x", 500)));
+                double ny = Math.Max(0, Math.Min(1000, GetDouble(ov, "y", 500)));
+                float cx = (float)(nx / 1000.0 * width);
+                float cy = (float)(ny / 1000.0 * height);
+
+                if (ring)
+                {
+                    Color ringColor = button == "right"
+                        ? Color.FromArgb(220, 168, 85, 247)
+                        : (button == "double" || button == "drag"
+                            ? Color.FromArgb(225, 245, 158, 11)
+                            : Color.FromArgb(225, 56, 189, 248));
+                    using (var outerPen = new Pen(ringColor, 3f))
+                    using (var innerBrush = new SolidBrush(Color.FromArgb(60, ringColor)))
+                    {
+                        g.FillEllipse(innerBrush, cx - 18f, cy - 18f, 36f, 36f);
+                        g.DrawEllipse(outerPen, cx - 18f, cy - 18f, 36f, 36f);
+                        g.DrawEllipse(outerPen, cx - 10f, cy - 10f, 20f, 20f);
+                    }
+                }
+
+                // Crisp virtual arrow pointer synchronized at (cx, cy)
+                PointF[] arrow = new[]
+                {
+                    new PointF(cx, cy),
+                    new PointF(cx, cy + 20f),
+                    new PointF(cx + 5.5f, cy + 15.5f),
+                    new PointF(cx + 9.5f, cy + 23f),
+                    new PointF(cx + 12.5f, cy + 21.5f),
+                    new PointF(cx + 8.5f, cy + 14f),
+                    new PointF(cx + 15f, cy + 14f)
+                };
+                using (var shadowBrush = new SolidBrush(Color.FromArgb(110, 0, 0, 0)))
+                using (var fillBrush = new SolidBrush(Color.FromArgb(245, 15, 23, 42)))
+                using (var borderPen = new Pen(Color.White, 1.8f))
+                {
+                    var shadow = arrow.Select(pt => new PointF(pt.X + 1.5f, pt.Y + 1.5f)).ToArray();
+                    g.FillPolygon(shadowBrush, shadow);
+                    g.FillPolygon(fillBrush, arrow);
+                    g.DrawPolygon(borderPen, arrow);
+                }
+            }
+
+            if (showActionHud && !string.IsNullOrEmpty(hudText))
+            {
+                using (var hudFont = new Font("Segoe UI", 10.5f, FontStyle.Bold))
+                using (var hudBg = new SolidBrush(Color.FromArgb(212, 15, 23, 42)))
+                using (var hudBorder = new Pen(Color.FromArgb(180, 56, 189, 248), 1.5f))
+                using (var hudTextBrush = new SolidBrush(Color.FromArgb(248, 250, 252)))
+                {
+                    SizeF sz = g.MeasureString(hudText, hudFont);
+                    float padX = 14f;
+                    float padY = 6f;
+                    float boxW = Math.Min(width - 24f, sz.Width + padX * 2f);
+                    float boxH = sz.Height + padY * 2f;
+                    float boxX = (width - boxW) / 2f;
+                    float boxY = Math.Max(8f, height - boxH - 14f);
+                    g.FillRectangle(hudBg, boxX, boxY, boxW, boxH);
+                    g.DrawRectangle(hudBorder, boxX, boxY, boxW, boxH);
+                    g.DrawString(hudText, hudFont, hudTextBrush, new RectangleF(boxX + padX, boxY + padY, boxW - padX * 2f, boxH - padY));
                 }
             }
         }
@@ -718,7 +923,9 @@ namespace AapDesktopHelper
                                 };
                                 if (!string.IsNullOrEmpty(name)) node["title"] = Truncate(name, 120);
                                 if (!string.IsNullOrEmpty(desc)) node["description"] = Truncate(desc, 120);
+                                if (!string.IsNullOrEmpty(autoId)) node["automationId"] = Truncate(autoId, 80);
                                 if (!string.IsNullOrEmpty(val)) node["value"] = Truncate(val, 120);
+                                AttachSemanticPatterns(el, node);
                                 elements.Add(node);
                             }
                         }
@@ -814,6 +1021,61 @@ namespace AapDesktopHelper
             }
             catch { }
             return null;
+        }
+
+        private static void AttachSemanticPatterns(AutomationElement el, Dictionary<string, object> node)
+        {
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
+                {
+                    var st = ((TogglePattern)pat).Current.ToggleState;
+                    node["toggleState"] = st == ToggleState.On ? "on" : (st == ToggleState.Off ? "off" : "indeterminate");
+                }
+            }
+            catch { }
+
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                {
+                    node["isSelected"] = ((SelectionItemPattern)pat).Current.IsSelected;
+                }
+            }
+            catch { }
+
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+                {
+                    var ec = ((ExpandCollapsePattern)pat).Current.ExpandCollapseState;
+                    node["expandCollapseState"] = ec == ExpandCollapseState.Expanded
+                        ? "expanded"
+                        : (ec == ExpandCollapseState.Collapsed
+                            ? "collapsed"
+                            : (ec == ExpandCollapseState.PartiallyExpanded ? "partially_expanded" : "leaf"));
+                }
+            }
+            catch { }
+
+            try
+            {
+                object pat;
+                if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out pat))
+                {
+                    var rv = ((RangeValuePattern)pat).Current;
+                    node["rangeValue"] = new Dictionary<string, object>
+                    {
+                        { "value", Math.Round(rv.Value, 3) },
+                        { "min", Math.Round(rv.Minimum, 3) },
+                        { "max", Math.Round(rv.Maximum, 3) }
+                    };
+                }
+            }
+            catch { }
         }
 
         // =========================================================================
@@ -959,6 +1221,218 @@ namespace AapDesktopHelper
                         note = PerformAxSetValue(A11yCache[eid], text);
                         break;
                     }
+                case "clipboard_read":
+                    {
+                        string clipText = ReadClipboardTextSafe();
+                        return new Dictionary<string, object>
+                        {
+                            { "action", action },
+                            { "cursor", HandleCursorPosition() },
+                            { "text", clipText ?? "" }
+                        };
+                    }
+                case "clipboard_write":
+                    {
+                        string text = GetString(p, "text") ?? "";
+                        WriteClipboardTextSafe(text);
+                        note = "clipboard_chars:" + text.Length;
+                        break;
+                    }
+                case "move_window":
+                    {
+                        IntPtr hwnd = ResolveWindowHandleRequired(p);
+                        int x = (int)Math.Round(RequireDouble(p, "x"));
+                        int y = (int)Math.Round(RequireDouble(p, "y"));
+                        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                        SetWindowPos(hwnd, IntPtr.Zero, x, y, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        RECT nr;
+                        TryGetWindowBounds(hwnd, out nr);
+                        return new Dictionary<string, object>
+                        {
+                            { "action", action },
+                            { "cursor", HandleCursorPosition() },
+                            { "windowBounds", RectObj(nr.Left, nr.Top, Math.Max(0, nr.Right - nr.Left), Math.Max(0, nr.Bottom - nr.Top)) }
+                        };
+                    }
+                case "resize_window":
+                    {
+                        IntPtr hwnd = ResolveWindowHandleRequired(p);
+                        int w = Math.Max(120, (int)Math.Round(RequireDouble(p, "width")));
+                        int h = Math.Max(80, (int)Math.Round(RequireDouble(p, "height")));
+                        if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
+                        SetWindowPos(hwnd, IntPtr.Zero, 0, 0, w, h, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+                        RECT nr;
+                        TryGetWindowBounds(hwnd, out nr);
+                        return new Dictionary<string, object>
+                        {
+                            { "action", action },
+                            { "cursor", HandleCursorPosition() },
+                            { "windowBounds", RectObj(nr.Left, nr.Top, Math.Max(0, nr.Right - nr.Left), Math.Max(0, nr.Bottom - nr.Top)) }
+                        };
+                    }
+                case "minimize_window":
+                    {
+                        IntPtr hwnd = ResolveWindowHandleRequired(p);
+                        ShowWindow(hwnd, SW_MINIMIZE);
+                        note = "minimized";
+                        break;
+                    }
+                case "maximize_window":
+                    {
+                        IntPtr hwnd = ResolveWindowHandleRequired(p);
+                        ShowWindow(hwnd, SW_MAXIMIZE);
+                        RECT nr;
+                        TryGetWindowBounds(hwnd, out nr);
+                        return new Dictionary<string, object>
+                        {
+                            { "action", action },
+                            { "cursor", HandleCursorPosition() },
+                            { "note", "maximized" },
+                            { "windowBounds", RectObj(nr.Left, nr.Top, Math.Max(0, nr.Right - nr.Left), Math.Max(0, nr.Bottom - nr.Top)) }
+                        };
+                    }
+                case "restore_window":
+                    {
+                        IntPtr hwnd = ResolveWindowHandleRequired(p);
+                        ShowWindow(hwnd, SW_RESTORE);
+                        RECT nr;
+                        TryGetWindowBounds(hwnd, out nr);
+                        return new Dictionary<string, object>
+                        {
+                            { "action", action },
+                            { "cursor", HandleCursorPosition() },
+                            { "note", "restored" },
+                            { "windowBounds", RectObj(nr.Left, nr.Top, Math.Max(0, nr.Right - nr.Left), Math.Max(0, nr.Bottom - nr.Top)) }
+                        };
+                    }
+                case "close_window":
+                    {
+                        IntPtr hwnd = ResolveWindowHandleRequired(p);
+                        PostMessage(hwnd, WM_CLOSE, IntPtr.Zero, IntPtr.Zero);
+                        note = "close_posted";
+                        break;
+                    }
+                case "mouse_down":
+                    {
+                        if (p.ContainsKey("x") && p.ContainsKey("y") && p["x"] != null && p["y"] != null)
+                        {
+                            MoveMouseAbsolute(GetDouble(p, "x", prevCursor.X), GetDouble(p, "y", prevCursor.Y));
+                        }
+                        string btn = (GetString(p, "button") ?? "left").ToLowerInvariant();
+                        uint flag = btn == "right" ? MOUSEEVENTF_RIGHTDOWN : (btn == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
+                        SendMouseButton(flag);
+                        break;
+                    }
+                case "mouse_up":
+                    {
+                        if (p.ContainsKey("x") && p.ContainsKey("y") && p["x"] != null && p["y"] != null)
+                        {
+                            MoveMouseAbsolute(GetDouble(p, "x", prevCursor.X), GetDouble(p, "y", prevCursor.Y));
+                        }
+                        string btn = (GetString(p, "button") ?? "left").ToLowerInvariant();
+                        uint flag = btn == "right" ? MOUSEEVENTF_RIGHTUP : (btn == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
+                        SendMouseButton(flag);
+                        break;
+                    }
+                case "mouse_move_relative":
+                    {
+                        int dx = GetInt(p, "dx", 0);
+                        int dy = GetInt(p, "dy", 0);
+                        var rel = new INPUT
+                        {
+                            type = INPUT_MOUSE,
+                            U = new InputUnion { mi = new MOUSEINPUT { dx = dx, dy = dy, dwFlags = MOUSEEVENTF_MOVE } }
+                        };
+                        SendInput(1, new[] { rel }, Marshal.SizeOf(typeof(INPUT)));
+                        break;
+                    }
+                case "drag_path":
+                    {
+                        var pts = ParsePointList(p, "points");
+                        if (pts.Count < 2) throw new HelperException("INVALID_PARAMS", "drag_path requires at least 2 points.");
+                        string btn = (GetString(p, "button") ?? "left").ToLowerInvariant();
+                        uint downFlag = btn == "right" ? MOUSEEVENTF_RIGHTDOWN : (btn == "middle" ? MOUSEEVENTF_MIDDLEDOWN : MOUSEEVENTF_LEFTDOWN);
+                        uint upFlag = btn == "right" ? MOUSEEVENTF_RIGHTUP : (btn == "middle" ? MOUSEEVENTF_MIDDLEUP : MOUSEEVENTF_LEFTUP);
+                        int totalDuration = Math.Max(80, Math.Min(15000, GetInt(p, "durationMs", 400)));
+                        int segCount = pts.Count - 1;
+                        int segDuration = Math.Max(12, totalDuration / segCount);
+
+                        MoveMouseAbsolute(pts[0].X, pts[0].Y);
+                        Thread.Sleep(15);
+                        SendMouseButton(downFlag);
+                        try
+                        {
+                            for (int s = 0; s < segCount; s++)
+                            {
+                                var a = pts[s];
+                                var b = pts[s + 1];
+                                int subSteps = Math.Max(2, segDuration / 12);
+                                for (int i = 1; i <= subSteps; i++)
+                                {
+                                    double t = (double)i / subSteps;
+                                    MoveMouseAbsolute(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
+                                    Thread.Sleep(Math.Max(4, segDuration / subSteps));
+                                }
+                            }
+                        }
+                        finally
+                        {
+                            SendMouseButton(upFlag);
+                        }
+                        if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
+                        note = "points:" + pts.Count;
+                        break;
+                    }
+                case "key_down":
+                    {
+                        string key = GetString(p, "key");
+                        if (string.IsNullOrEmpty(key)) throw new HelperException("INVALID_PARAMS", "key_down requires key.");
+                        bool scan = GetBool(p, "useScanCode", false);
+                        SendKeyEvent(MapVirtualKey(key), false, scan);
+                        break;
+                    }
+                case "key_up":
+                    {
+                        string key = GetString(p, "key");
+                        if (string.IsNullOrEmpty(key)) throw new HelperException("INVALID_PARAMS", "key_up requires key.");
+                        bool scan = GetBool(p, "useScanCode", false);
+                        SendKeyEvent(MapVirtualKey(key), true, scan);
+                        break;
+                    }
+                case "key_hold":
+                    {
+                        string key = GetString(p, "key");
+                        if (string.IsNullOrEmpty(key)) throw new HelperException("INVALID_PARAMS", "key_hold requires key.");
+                        int holdMs = Math.Max(40, Math.Min(10000, GetInt(p, "durationMs", 500)));
+                        bool scan = GetBool(p, "useScanCode", false);
+                        ushort vk = MapVirtualKey(key);
+                        SendKeyEvent(vk, false, scan);
+                        try { Thread.Sleep(holdMs); }
+                        finally { SendKeyEvent(vk, true, scan); }
+                        note = "held:" + holdMs + "ms";
+                        break;
+                    }
+                case "show_desktop":
+                    {
+                        SendKeyEvent(0x5B, false, false); // LWIN
+                        SendKeyEvent(0x44, false, false); // D
+                        SendKeyEvent(0x44, true, false);
+                        SendKeyEvent(0x5B, true, false);
+                        Thread.Sleep(180);
+                        note = "show_desktop";
+                        break;
+                    }
+                case "wait_for_settle":
+                    {
+                        note = RunVisualWait(p, "settle");
+                        break;
+                    }
+                case "wait_for_visual":
+                    {
+                        string vMode = (GetString(p, "mode") ?? "change").ToLowerInvariant();
+                        note = RunVisualWait(p, vMode);
+                        break;
+                    }
                 default:
                     throw new HelperException("UNKNOWN_ACTION", "Unsupported action: " + action);
             }
@@ -1008,7 +1482,101 @@ namespace AapDesktopHelper
                 ((ValuePattern)pat).SetValue(text);
                 return "uia:ValuePattern";
             }
-            throw new HelperException("A11Y_ACTION_UNSUPPORTED", "Element does not support ValuePattern.");
+            if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out pat))
+            {
+                double num;
+                if (double.TryParse(text, System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out num))
+                {
+                    var rv = (RangeValuePattern)pat;
+                    double clamped = Math.Max(rv.Current.Minimum, Math.Min(rv.Current.Maximum, num));
+                    rv.SetValue(clamped);
+                    return "uia:RangeValuePattern";
+                }
+            }
+            throw new HelperException("A11Y_ACTION_UNSUPPORTED", "Element does not support ValuePattern or RangeValuePattern.");
+        }
+
+        private static IntPtr ResolveWindowHandleRequired(Dictionary<string, object> p)
+        {
+            long? winId = GetNullableLong(p, "windowId");
+            int? pid = GetNullableInt(p, "pid");
+            string appName = GetString(p, "appName");
+            IntPtr hwnd = (winId.HasValue || pid.HasValue || !string.IsNullOrEmpty(appName))
+                ? ResolveFocusTarget(winId, pid, appName)
+                : GetForegroundWindow();
+            if (hwnd == IntPtr.Zero || !IsWindow(hwnd))
+            {
+                throw new HelperException("WINDOW_NOT_FOUND", "Target window does not exist.");
+            }
+            return hwnd;
+        }
+
+        private static string ReadClipboardTextSafe()
+        {
+            string result = "";
+            Exception captured = null;
+            var t = new Thread(() =>
+            {
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    try
+                    {
+                        if (System.Windows.Forms.Clipboard.ContainsText(System.Windows.Forms.TextDataFormat.UnicodeText))
+                        {
+                            result = System.Windows.Forms.Clipboard.GetText(System.Windows.Forms.TextDataFormat.UnicodeText);
+                        }
+                        else if (System.Windows.Forms.Clipboard.ContainsText())
+                        {
+                            result = System.Windows.Forms.Clipboard.GetText();
+                        }
+                        captured = null;
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        captured = ex;
+                        Thread.Sleep(40);
+                    }
+                }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            t.Join(3000);
+            if (captured != null)
+            {
+                throw new HelperException("CLIPBOARD_ERROR", "Failed to read clipboard: " + captured.Message);
+            }
+            return result;
+        }
+
+        private static void WriteClipboardTextSafe(string text)
+        {
+            Exception captured = null;
+            var t = new Thread(() =>
+            {
+                for (int attempt = 0; attempt < 4; attempt++)
+                {
+                    try
+                    {
+                        if (string.IsNullOrEmpty(text)) System.Windows.Forms.Clipboard.Clear();
+                        else System.Windows.Forms.Clipboard.SetText(text, System.Windows.Forms.TextDataFormat.UnicodeText);
+                        captured = null;
+                        return;
+                    }
+                    catch (Exception ex)
+                    {
+                        captured = ex;
+                        Thread.Sleep(40);
+                    }
+                }
+            });
+            t.SetApartmentState(ApartmentState.STA);
+            t.Start();
+            t.Join(3000);
+            if (captured != null)
+            {
+                throw new HelperException("CLIPBOARD_ERROR", "Failed to write clipboard: " + captured.Message);
+            }
         }
 
         private static IntPtr ResolveFocusTarget(long? winId, int? pid, string appName)
@@ -1157,18 +1725,29 @@ namespace AapDesktopHelper
             }
         }
 
-        private static void SendKeyEvent(ushort vk, bool keyUp)
+        private static void SendKeyEvent(ushort vk, bool keyUp, bool useScanCode = false)
         {
             uint flags = keyUp ? KEYEVENTF_KEYUP : 0;
             if (IsExtendedKey(vk)) flags |= KEYEVENTF_EXTENDEDKEY;
+            if (useScanCode)
+            {
+                uint sc = MapVirtualKey(vk, 0);
+                if (sc != 0)
+                {
+                    flags |= KEYEVENTF_SCANCODE;
+                    var scInp = KeyInput(0, (ushort)(sc & 0xFF), flags);
+                    SendInput(1, new[] { scInp }, Marshal.SizeOf(typeof(INPUT)));
+                    return;
+                }
+            }
             var inp = KeyInput(vk, 0, flags);
             SendInput(1, new[] { inp }, Marshal.SizeOf(typeof(INPUT)));
         }
 
         private static void SendKeyTap(ushort vk)
         {
-            SendKeyEvent(vk, false);
-            SendKeyEvent(vk, true);
+            SendKeyEvent(vk, false, false);
+            SendKeyEvent(vk, true, false);
         }
 
         private static INPUT KeyInput(ushort vk, ushort scan, uint flags)
@@ -1384,7 +1963,14 @@ namespace AapDesktopHelper
         private const int DWMWA_EXTENDED_FRAME_BOUNDS = 9;
         private const int DWMWA_CLOAKED = 14;
         private const uint PW_RENDERFULLCONTENT = 0x00000002;
+        private const int SW_MAXIMIZE = 3;
+        private const int SW_MINIMIZE = 6;
         private const int SW_RESTORE = 9;
+        private const uint SWP_NOSIZE = 0x0001;
+        private const uint SWP_NOMOVE = 0x0002;
+        private const uint SWP_NOZORDER = 0x0004;
+        private const uint SWP_NOACTIVATE = 0x0010;
+        private const uint WM_CLOSE = 0x0010;
 
         private const int SM_XVIRTUALSCREEN = 76;
         private const int SM_YVIRTUALSCREEN = 77;
@@ -1408,6 +1994,13 @@ namespace AapDesktopHelper
         private const uint KEYEVENTF_EXTENDEDKEY = 0x0001;
         private const uint KEYEVENTF_KEYUP = 0x0002;
         private const uint KEYEVENTF_UNICODE = 0x0004;
+        private const uint KEYEVENTF_SCANCODE = 0x0008;
+        private const uint MOD_ALT = 0x0001;
+        private const uint MOD_CONTROL = 0x0002;
+        private const uint VK_F12 = 0x7B;
+        private const int WM_HOTKEY = 0x0312;
+        private const int WS_EX_NOACTIVATE = 0x08000000;
+        private const int WS_EX_TOPMOST = 0x00000008;
 
         private delegate bool EnumWindowsProc(IntPtr hWnd, IntPtr lParam);
         private delegate bool MonitorEnumProc(IntPtr hMonitor, IntPtr hdcMonitor, ref RECT lprcMonitor, IntPtr dwData);
@@ -1469,6 +2062,8 @@ namespace AapDesktopHelper
         [DllImport("user32.dll")] private static extern bool IsWindowVisible(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool IsIconic(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);
+        [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
+        [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
         [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
@@ -1481,8 +2076,423 @@ namespace AapDesktopHelper
         [DllImport("user32.dll")] private static extern int GetSystemMetrics(int nIndex);
         [DllImport("user32.dll")] private static extern uint SendInput(uint nInputs, INPUT[] pInputs, int cbSize);
         [DllImport("user32.dll")] private static extern short VkKeyScan(char ch);
+        [DllImport("user32.dll")] private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+        [DllImport("user32.dll")] private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+        [DllImport("user32.dll")] private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
         [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out RECT pvAttribute, int cbAttribute);
         [DllImport("dwmapi.dll")] private static extern int DwmGetWindowAttribute(IntPtr hwnd, int dwAttribute, out int pvAttribute, int cbAttribute);
         [DllImport("shcore.dll")] private static extern int GetDpiForMonitor(IntPtr hmonitor, int dpiType, out uint dpiX, out uint dpiY);
+
+        // =========================================================================
+        // 9. Native Windows OCR, Visual Frame-Diff Wait & User Status Overlay HUD
+        // =========================================================================
+
+        private static List<PointF> ParsePointList(Dictionary<string, object> d, string key)
+        {
+            var pts = new List<PointF>();
+            object raw;
+            if (!d.TryGetValue(key, out raw) || raw == null) return pts;
+            var col = raw as System.Collections.IEnumerable;
+            if (col == null || raw is string) return pts;
+            foreach (var item in col)
+            {
+                var pt = item as Dictionary<string, object>;
+                if (pt == null) continue;
+                pts.Add(new PointF((float)RequireDouble(pt, "x"), (float)RequireDouble(pt, "y")));
+            }
+            return pts;
+        }
+
+        private static byte[] SampleRegionSignature(int x, int y, int w, int h)
+        {
+            const int S = 48;
+            using (var raw = CaptureScreenRegion(x, y, Math.Max(1, w), Math.Max(1, h)))
+            using (var small = new Bitmap(S, S, PixelFormat.Format24bppRgb))
+            {
+                using (var g = Graphics.FromImage(small))
+                {
+                    g.InterpolationMode = InterpolationMode.Bilinear;
+                    g.DrawImage(raw, 0, 0, S, S);
+                }
+                var sig = new byte[S * S];
+                int idx = 0;
+                for (int py = 0; py < S; py++)
+                {
+                    for (int px = 0; px < S; px++)
+                    {
+                        Color c = small.GetPixel(px, py);
+                        sig[idx++] = (byte)((c.R * 30 + c.G * 59 + c.B * 11) / 100);
+                    }
+                }
+                return sig;
+            }
+        }
+
+        private static double ComputeSignatureDiff(byte[] a, byte[] b)
+        {
+            if (a == null || b == null || a.Length != b.Length || a.Length == 0) return 0;
+            long sum = 0;
+            for (int i = 0; i < a.Length; i++) sum += Math.Abs(a[i] - b[i]);
+            return (double)sum / a.Length;
+        }
+
+        private static string RunVisualWait(Dictionary<string, object> p, string mode)
+        {
+            int timeoutMs = Math.Max(200, Math.Min(20000, GetInt(p, "timeoutMs", GetInt(p, "durationMs", 4000))));
+            double threshold = GetDouble(p, "threshold", 1.8);
+
+            int capX, capY, capW, capH;
+            long? winId = GetNullableLong(p, "windowId");
+            if (winId.HasValue && IsWindow(new IntPtr(winId.Value)))
+            {
+                RECT r;
+                TryGetWindowBounds(new IntPtr(winId.Value), out r);
+                capX = r.Left;
+                capY = r.Top;
+                capW = Math.Max(1, r.Right - r.Left);
+                capH = Math.Max(1, r.Bottom - r.Top);
+            }
+            else
+            {
+                var displays = EnumerateDisplays();
+                long? dispId = GetNullableLong(p, "displayId");
+                var chosen = dispId.HasValue
+                    ? displays.FirstOrDefault(d => Convert.ToInt64(d["id"]) == dispId.Value)
+                    : null;
+                if (chosen == null) chosen = displays.FirstOrDefault(d => Convert.ToBoolean(d["isMain"])) ?? displays[0];
+                var b = chosen["bounds"] as Dictionary<string, object>;
+                capX = (int)Math.Round(Convert.ToDouble(b["x"]));
+                capY = (int)Math.Round(Convert.ToDouble(b["y"]));
+                capW = Math.Max(1, (int)Math.Round(Convert.ToDouble(b["width"])));
+                capH = Math.Max(1, (int)Math.Round(Convert.ToDouble(b["height"])));
+            }
+
+            var region = p.ContainsKey("region") ? p["region"] as Dictionary<string, object> : null;
+            if (region != null)
+            {
+                double rx = Math.Max(0, Math.Min(1000, GetDouble(region, "x", 0)));
+                double ry = Math.Max(0, Math.Min(1000, GetDouble(region, "y", 0)));
+                double rw = Math.Max(1, Math.Min(1000 - rx, GetDouble(region, "width", 1000)));
+                double rh = Math.Max(1, Math.Min(1000 - ry, GetDouble(region, "height", 1000)));
+                capX = capX + (int)Math.Round((rx / 1000.0) * capW);
+                capY = capY + (int)Math.Round((ry / 1000.0) * capH);
+                capW = Math.Max(1, (int)Math.Round((rw / 1000.0) * capW));
+                capH = Math.Max(1, (int)Math.Round((rh / 1000.0) * capH));
+            }
+
+            var sw = Stopwatch.StartNew();
+            byte[] prev = SampleRegionSignature(capX, capY, capW, capH);
+            bool sawChange = false;
+            int stableCount = 0;
+
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                Thread.Sleep(180);
+                byte[] cur = SampleRegionSignature(capX, capY, capW, capH);
+                double diff = ComputeSignatureDiff(prev, cur);
+                prev = cur;
+                if (diff >= threshold)
+                {
+                    sawChange = true;
+                    stableCount = 0;
+                    if (mode == "change")
+                    {
+                        return "visual_changed=" + sw.ElapsedMilliseconds + "ms diff=" + Math.Round(diff, 2);
+                    }
+                }
+                else
+                {
+                    stableCount++;
+                    if (mode == "settle" && ((sawChange && stableCount >= 2) || stableCount >= 4))
+                    {
+                        return "settled=" + sw.ElapsedMilliseconds + "ms sawChange=" + (sawChange ? "true" : "false");
+                    }
+                }
+            }
+            return (mode == "change" ? "timeout_no_change=" : "settled_timeout=")
+                + sw.ElapsedMilliseconds + "ms sawChange=" + (sawChange ? "true" : "false");
+        }
+
+#if HAS_WINRT_OCR
+        private static T AwaitWinRt<T>(Windows.Foundation.IAsyncOperation<T> op, int timeoutMs = 4000)
+        {
+            var done = new ManualResetEventSlim(false);
+            op.Completed = (info, status) => done.Set();
+            if (!done.Wait(timeoutMs)) throw new TimeoutException("WinRT OCR operation timed out.");
+            return op.GetResults();
+        }
+#endif
+
+        private static List<Dictionary<string, object>> RunNativeOcr(Bitmap bmp, int capX, int capY, int capW, int capH)
+        {
+            var results = new List<Dictionary<string, object>>();
+#if HAS_WINRT_OCR
+            try
+            {
+                var engine = Windows.Media.Ocr.OcrEngine.TryCreateFromUserProfileLanguages();
+                if (engine == null) return results;
+
+                byte[] pngBytes = EncodeImage(bmp, "png");
+                Windows.Media.Ocr.OcrResult ocrRes;
+                using (var stream = new Windows.Storage.Streams.InMemoryRandomAccessStream())
+                {
+                    using (var writer = new Windows.Storage.Streams.DataWriter(stream.GetOutputStreamAt(0)))
+                    {
+                        writer.WriteBytes(pngBytes);
+                        AwaitWinRt(writer.StoreAsync());
+                    }
+                    stream.Seek(0);
+                    var decoder = AwaitWinRt(Windows.Graphics.Imaging.BitmapDecoder.CreateAsync(stream));
+                    using (var softwareBmp = AwaitWinRt(decoder.GetSoftwareBitmapAsync()))
+                    {
+                        ocrRes = AwaitWinRt(engine.RecognizeAsync(softwareBmp));
+                    }
+                }
+                if (ocrRes == null) return results;
+
+                double sx = (double)capW / Math.Max(1, bmp.Width);
+                double sy = (double)capH / Math.Max(1, bmp.Height);
+                int idx = 0;
+                foreach (var line in ocrRes.Lines)
+                {
+                    string text = SafeTrim(line.Text);
+                    if (string.IsNullOrEmpty(text)) continue;
+                    double minX = double.MaxValue, minY = double.MaxValue, maxX = 0, maxY = 0;
+                    foreach (var w in line.Words)
+                    {
+                        var r = w.BoundingRect;
+                        if (r.X < minX) minX = r.X;
+                        if (r.Y < minY) minY = r.Y;
+                        if (r.X + r.Width > maxX) maxX = r.X + r.Width;
+                        if (r.Y + r.Height > maxY) maxY = r.Y + r.Height;
+                    }
+                    if (maxX <= minX || maxY <= minY) continue;
+                    idx++;
+                    double lx = capX + minX * sx;
+                    double ly = capY + minY * sy;
+                    double lw = (maxX - minX) * sx;
+                    double lh = (maxY - minY) * sy;
+                    double cx = lx + lw / 2.0;
+                    double cy = ly + lh / 2.0;
+                    int nx = Math.Max(0, Math.Min(1000, (int)Math.Round(((cx - capX) / Math.Max(1, capW)) * 1000.0)));
+                    int ny = Math.Max(0, Math.Min(1000, (int)Math.Round(((cy - capY) / Math.Max(1, capH)) * 1000.0)));
+                    results.Add(new Dictionary<string, object>
+                    {
+                        { "id", "t" + idx },
+                        { "text", Truncate(text, 120) },
+                        { "center", PointObj(cx, cy) },
+                        { "normX", nx },
+                        { "normY", ny },
+                        { "bounds", RectObj(lx, ly, lw, lh) }
+                    });
+                    if (idx >= 120) break;
+                }
+            }
+            catch { }
+#endif
+            return results;
+        }
+
+        private sealed class StatusOverlayForm : System.Windows.Forms.Form
+        {
+            private readonly System.Windows.Forms.Label _titleLbl;
+            private readonly System.Windows.Forms.Label _detailLbl;
+            private readonly Action<string> _onAbort;
+            private const int HOTKEY_ID = 9001;
+
+            protected override bool ShowWithoutActivation { get { return true; } }
+
+            protected override System.Windows.Forms.CreateParams CreateParams
+            {
+                get
+                {
+                    var cp = base.CreateParams;
+                    cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE;
+                    return cp;
+                }
+            }
+
+            public StatusOverlayForm(string title, string detail, Action<string> onAbort)
+            {
+                _onAbort = onAbort;
+                FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
+                StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                TopMost = true;
+                ShowInTaskbar = false;
+                Opacity = 0.94;
+                BackColor = Color.FromArgb(15, 23, 42);
+                Size = new Size(460, 44);
+
+                var area = System.Windows.Forms.Screen.PrimaryScreen.WorkingArea;
+                Location = new Point(area.Left + (area.Width - Width) / 2, area.Top + 10);
+
+                var dot = new System.Windows.Forms.Panel
+                {
+                    BackColor = Color.FromArgb(34, 197, 94),
+                    Location = new Point(12, 16),
+                    Size = new Size(10, 10)
+                };
+                _titleLbl = new System.Windows.Forms.Label
+                {
+                    Text = title ?? "AAP Computer Use 运行中",
+                    ForeColor = Color.FromArgb(248, 250, 252),
+                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                    Location = new Point(28, 5),
+                    Size = new Size(305, 18),
+                    AutoEllipsis = true
+                };
+                _detailLbl = new System.Windows.Forms.Label
+                {
+                    Text = detail ?? "按 Ctrl+Alt+F12 或点击右侧按钮随时退出",
+                    ForeColor = Color.FromArgb(148, 163, 184),
+                    Font = new Font("Segoe UI", 8f),
+                    Location = new Point(28, 23),
+                    Size = new Size(305, 16),
+                    AutoEllipsis = true
+                };
+                var stopBtn = new System.Windows.Forms.Button
+                {
+                    Text = "停止退出",
+                    FlatStyle = System.Windows.Forms.FlatStyle.Flat,
+                    BackColor = Color.FromArgb(220, 38, 38),
+                    ForeColor = Color.White,
+                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                    Location = new Point(342, 8),
+                    Size = new Size(106, 28),
+                    Cursor = System.Windows.Forms.Cursors.Hand
+                };
+                stopBtn.FlatAppearance.BorderSize = 0;
+                stopBtn.Click += (s, e) => { if (_onAbort != null) _onAbort("overlay_button"); };
+
+                Controls.AddRange(new System.Windows.Forms.Control[] { dot, _titleLbl, _detailLbl, stopBtn });
+                Paint += (s, e) =>
+                {
+                    using (var pen = new Pen(Color.FromArgb(56, 189, 248), 1.5f))
+                    {
+                        e.Graphics.DrawRectangle(pen, 0, 0, Width - 1, Height - 1);
+                    }
+                };
+            }
+
+            public void SetTexts(string title, string detail)
+            {
+                if (!string.IsNullOrEmpty(title)) _titleLbl.Text = title;
+                if (!string.IsNullOrEmpty(detail)) _detailLbl.Text = detail;
+            }
+
+            protected override void OnHandleCreated(EventArgs e)
+            {
+                base.OnHandleCreated(e);
+                try { RegisterHotKey(Handle, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_F12); } catch { }
+            }
+
+            protected override void OnHandleDestroyed(EventArgs e)
+            {
+                try { UnregisterHotKey(Handle, HOTKEY_ID); } catch { }
+                base.OnHandleDestroyed(e);
+            }
+
+            protected override void WndProc(ref System.Windows.Forms.Message m)
+            {
+                if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
+                {
+                    if (_onAbort != null) _onAbort("hotkey_ctrl_alt_f12");
+                    return;
+                }
+                base.WndProc(ref m);
+            }
+        }
+
+        private static class StatusOverlayManager
+        {
+            private static readonly object Sync = new object();
+            private static Thread _uiThread;
+            private static StatusOverlayForm _form;
+            private static volatile bool _aborted;
+            private static volatile string _abortReason;
+
+            public static Dictionary<string, object> Show(string title, string detail)
+            {
+                if (!IsInteractiveDesktopAccessible())
+                {
+                    return new Dictionary<string, object> { { "shown", false }, { "reason", "desktop_unavailable" } };
+                }
+                lock (Sync)
+                {
+                    _aborted = false;
+                    _abortReason = null;
+                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated)
+                    {
+                        try { _form.BeginInvoke(new Action(() => _form.SetTexts(title, detail))); } catch { }
+                        return new Dictionary<string, object> { { "shown", true }, { "hotkey", "Ctrl+Alt+F12" } };
+                    }
+                    var ready = new ManualResetEventSlim(false);
+                    _uiThread = new Thread(() =>
+                    {
+                        try
+                        {
+                            var frm = new StatusOverlayForm(title, detail, reason =>
+                            {
+                                _aborted = true;
+                                _abortReason = reason;
+                                EmitEvent("user_abort", new Dictionary<string, object> { { "reason", reason } });
+                                try { if (_form != null && !_form.IsDisposed) _form.BeginInvoke(new Action(() => _form.Close())); } catch { }
+                            });
+                            frm.Shown += (s, e) => ready.Set();
+                            _form = frm;
+                            System.Windows.Forms.Application.Run(frm);
+                        }
+                        catch
+                        {
+                            ready.Set();
+                        }
+                        finally
+                        {
+                            lock (Sync) { _form = null; }
+                        }
+                    });
+                    _uiThread.IsBackground = true;
+                    _uiThread.SetApartmentState(ApartmentState.STA);
+                    _uiThread.Start();
+                    ready.Wait(1500);
+                    return new Dictionary<string, object> { { "shown", _form != null }, { "hotkey", "Ctrl+Alt+F12" } };
+                }
+            }
+
+            public static Dictionary<string, object> Update(string title, string detail)
+            {
+                lock (Sync)
+                {
+                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated)
+                    {
+                        try { _form.BeginInvoke(new Action(() => _form.SetTexts(title, detail))); } catch { }
+                        return new Dictionary<string, object> { { "updated", true }, { "aborted", _aborted } };
+                    }
+                    return new Dictionary<string, object> { { "updated", false }, { "aborted", _aborted } };
+                }
+            }
+
+            public static Dictionary<string, object> Hide()
+            {
+                lock (Sync)
+                {
+                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated)
+                    {
+                        try { _form.BeginInvoke(new Action(() => _form.Close())); } catch { }
+                    }
+                    return new Dictionary<string, object> { { "hidden", true } };
+                }
+            }
+
+            public static Dictionary<string, object> Status()
+            {
+                return new Dictionary<string, object>
+                {
+                    { "visible", _form != null && !_form.IsDisposed },
+                    { "aborted", _aborted },
+                    { "reason", _abortReason }
+                };
+            }
+        }
     }
 }

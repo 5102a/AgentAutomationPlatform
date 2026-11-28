@@ -11,7 +11,12 @@ import {
   normalizedToLogical,
   sanitizeActionForTrace,
 } from './safety-guard.mjs';
-import { createDesktopTrace, readDesktopTrace } from './trace.mjs';
+import {
+  appendDesktopTraceIndex,
+  createDesktopTrace,
+  listDesktopTraces,
+  readDesktopTrace,
+} from './trace.mjs';
 
 const config = await loadComputerConfig(process.env);
 const helperSpec = resolveHelperCommand(config, process.env);
@@ -19,9 +24,39 @@ const helper = new HelperClient(helperSpec);
 
 const server = new McpServer({
   name: 'aap_computer_use',
-  version: '1.0.0',
+  version: '1.2.0',
   title: 'AAP Computer Use',
 });
+
+const regionSchema = z.object({
+  x: z.number().min(0).max(1000),
+  y: z.number().min(0).max(1000),
+  width: z.number().min(1).max(1000),
+  height: z.number().min(1).max(1000),
+});
+
+const annotationItemSchema = z.object({
+  elementId: z.string().max(32).optional().describe('Accessibility elementId (e.g. "e5") to highlight.'),
+  box: regionSchema.optional().describe('Normalized 0-1000 bounding box to highlight.'),
+  label: z.string().min(1).max(120).describe('Short descriptive label for this annotation.'),
+  severity: z.enum(['bug', 'warning', 'ok', 'info']).optional().describe('Badge color theme (default bug).'),
+});
+
+const recordVideoSchema = z.union([
+  z.boolean(),
+  z.object({
+    enabled: z.boolean().optional(),
+    mode: z.enum(['auto', 'manual']).optional().describe('auto: record entire task; manual: model controls start/stop via recording tool.'),
+    maxDurationMs: z.number().int().min(5000).max(300000).optional(),
+    dir: z.string().max(500).optional().describe('Absolute output directory for recordings.'),
+    format: z.enum(['auto', 'mp4', 'webm', 'html']).optional(),
+    speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed multiplier ("auto" or 0.25..8).'),
+    showCursor: z.boolean().optional().describe('Show synchronized virtual cursor & click ring (default true).'),
+    showActionHud: z.boolean().optional().describe('Show current action / key HUD pill (default true).'),
+    region: regionSchema.optional().describe('Optional 0-1000 normalized sub-region to record.'),
+    maxDimension: z.number().int().min(480).max(1920).optional(),
+  }),
+]);
 
 function okResult(payload, images = []) {
   const content = [{ type: 'text', text: JSON.stringify(payload) }];
@@ -51,6 +86,7 @@ server.registerTool('desktop_windows', {
     promptPermissions: z.boolean().optional().describe('If true and permissions are missing on macOS, trigger the native macOS permission registration prompt and open System Settings.'),
   },
 }, async ({ appFilter, promptPermissions = false }) => {
+  const trace = await createDesktopTrace(config.traceRoot);
   try {
     const [health, list] = await Promise.all([
       promptPermissions
@@ -63,7 +99,16 @@ server.registerTool('desktop_windows', {
       ? list.windows.filter(w =>
           w.appName?.toLowerCase().includes(needle) || w.title?.toLowerCase().includes(needle))
       : list.windows;
+    await trace.record('desktop_windows', { appFilter, windowCount: windows.length, focusedApp: list.focusedApp });
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_windows',
+      ok: true,
+      windowCount: windows.length,
+      focusedApp: list.focusedApp,
+    }).catch(() => {});
     return okResult({
+      traceId: trace.id,
       platform: list.platform,
       permissions: health,
       focusedApp: list.focusedApp,
@@ -74,22 +119,32 @@ server.registerTool('desktop_windows', {
       windows,
     });
   } catch (err) {
-    return errResult(err.code || 'DESKTOP_WINDOWS_FAILED', err.message);
+    await trace.record('desktop_windows_error', { code: err.code, message: err.message }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_windows',
+      ok: false,
+      error: err.message,
+    }).catch(() => {});
+    return errResult(err.code || 'DESKTOP_WINDOWS_FAILED', err.message, { traceId: trace.id });
   }
 });
 
-// 2. desktop_inspect: 单次只读截屏 + 可选无障碍控件树
+// 2. desktop_inspect: 单次只读截屏 + 可选无障碍控件树 + ROI 区域裁剪 + 缺陷标注
 server.registerTool('desktop_inspect', {
   title: 'Desktop Inspect',
-  description: 'Read-only capture of full screen or a specific window plus optional accessibility element tree.',
+  description: 'Read-only capture of full screen or a specific window (optionally cropped to a normalized 0-1000 region or annotated with numbered bug/ok markers) plus optional accessibility element tree.',
   inputSchema: {
     mode: z.enum(['full', 'window']).optional().describe('Capture full display or a single window. Defaults to full unless windowId/targetApp is provided.'),
     displayId: z.number().int().optional(),
     windowId: z.number().int().optional(),
     targetApp: z.string().max(120).optional().describe('Find the frontmost matching window for this app name.'),
     includeAccessibility: z.boolean().optional().describe('Include interactive accessibility tree elements. Defaults to true.'),
+    includeOcr: z.boolean().optional().describe('Run native OS OCR on the captured image and return clickable text anchors (t1..tN).'),
     maxDimension: z.number().int().min(320).max(3840).optional().describe('Resize longest edge to at most this many pixels (default 1280).'),
     format: z.enum(['png', 'jpeg']).optional().describe('Image format (default png).'),
+    region: regionSchema.optional().describe('Optional 0-1000 normalized sub-region crop.'),
+    annotations: z.array(annotationItemSchema).max(20).optional().describe('Optional numbered UI acceptance annotations to draw onto the screenshot.'),
     returnImage: z.boolean().optional().describe('Include captured image as MCP image content block. Defaults to true.'),
   },
 }, async ({
@@ -98,10 +153,14 @@ server.registerTool('desktop_inspect', {
   windowId,
   targetApp,
   includeAccessibility = true,
+  includeOcr = false,
   maxDimension = 1280,
   format = 'png',
+  region,
+  annotations,
   returnImage = true,
 }) => {
+  const trace = await createDesktopTrace(config.traceRoot);
   try {
     const list = await helper.call('list_windows');
     let resolvedWindowId = windowId;
@@ -110,13 +169,51 @@ server.registerTool('desktop_inspect', {
       const match = list.windows.find(w => w.appName?.toLowerCase() === lower)
         ?? list.windows.find(w => w.appName?.toLowerCase().includes(lower));
       if (!match) {
-        return errResult('WINDOW_NOT_FOUND', `No visible window found for app "${targetApp}".`);
+        return errResult('WINDOW_NOT_FOUND', `No visible window found for app "${targetApp}".`, { traceId: trace.id });
       }
       resolvedWindowId = match.windowId;
     }
 
     const effectiveMode = mode ?? (resolvedWindowId !== undefined ? 'window' : 'full');
-    const trace = await createDesktopTrace(config.traceRoot);
+    const needA11yBeforeCap = includeAccessibility || Boolean(annotations?.some(a => a.elementId));
+    let accessibility = null;
+    if (needA11yBeforeCap) {
+      try {
+        accessibility = await helper.call('accessibility_tree', {
+          ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
+          maxDepth: 8,
+          maxNodes: 150,
+        });
+      } catch (axErr) {
+        accessibility = { error: axErr.message };
+      }
+    }
+
+    let resolvedAnnotations;
+    if (Array.isArray(annotations) && annotations.length > 0) {
+      const refWin = resolvedWindowId !== undefined
+        ? list.windows.find(w => w.windowId === resolvedWindowId)
+        : list.windows.find(w => w.focused);
+      const refBounds = accessibility?.windowBounds
+        ?? refWin?.bounds
+        ?? list.displays.find(d => d.isMain)?.bounds
+        ?? { x: 0, y: 0, width: 1280, height: 720 };
+      resolvedAnnotations = annotations.map(item => {
+        if (item.box) {
+          return { box: item.box, label: item.label, severity: item.severity || 'bug' };
+        }
+        const el = accessibility?.elements?.find(e => e.id === item.elementId);
+        if (!el?.bounds) {
+          throw new Error(`Annotation target "${item.elementId}" not found in accessibility tree.`);
+        }
+        const bx = Math.max(0, Math.min(1000, ((el.bounds.x - refBounds.x) / Math.max(1, refBounds.width)) * 1000));
+        const by = Math.max(0, Math.min(1000, ((el.bounds.y - refBounds.y) / Math.max(1, refBounds.height)) * 1000));
+        const bw = Math.max(8, Math.min(1000 - bx, (el.bounds.width / Math.max(1, refBounds.width)) * 1000));
+        const bh = Math.max(8, Math.min(1000 - by, (el.bounds.height / Math.max(1, refBounds.height)) * 1000));
+        return { box: { x: bx, y: by, width: bw, height: bh }, label: item.label, severity: item.severity || 'bug' };
+      });
+    }
+
     const outPath = path.join(config.screenshotRoot, `${trace.id}-inspect.${format}`);
     const cap = await helper.call('capture', {
       mode: effectiveMode,
@@ -126,27 +223,28 @@ server.registerTool('desktop_inspect', {
       format,
       outputPath: outPath,
       includeBase64: returnImage,
+      includeOcr,
+      ...(region ? { region } : {}),
+      ...(resolvedAnnotations ? { annotations: resolvedAnnotations } : {}),
     });
-
-    let accessibility = null;
-    if (includeAccessibility) {
-      try {
-        accessibility = await helper.call('accessibility_tree', {
-          ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
-          maxDepth: 6,
-          maxNodes: 120,
-        });
-      } catch (axErr) {
-        accessibility = { error: axErr.message };
-      }
-    }
 
     await trace.record('inspect', {
       mode: effectiveMode,
       windowId: resolvedWindowId,
       screenshotPath: cap.path,
       elementCount: accessibility?.elements?.length ?? 0,
+      hasRegion: Boolean(region),
+      annotationCount: resolvedAnnotations?.length ?? 0,
     });
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_inspect',
+      ok: true,
+      mode: effectiveMode,
+      targetApp,
+      windowId: resolvedWindowId,
+      screenshotPath: cap.path,
+    }).catch(() => {});
 
     const payload = {
       traceId: trace.id,
@@ -161,36 +259,64 @@ server.registerTool('desktop_inspect', {
         logicalBounds: cap.logicalBounds,
         scaleX: cap.scaleX,
         scaleY: cap.scaleY,
+        ...(resolvedAnnotations ? { annotationCount: resolvedAnnotations.length } : {}),
       },
-      accessibility,
+      ...(includeAccessibility ? { accessibility } : {}),
+      ...(Array.isArray(cap.ocrElements) ? { ocrElements: cap.ocrElements } : {}),
     };
 
     return okResult(payload, returnImage && cap.base64 ? [{ base64: cap.base64, mimeType: cap.mimeType }] : []);
   } catch (err) {
-    return errResult(err.code || 'DESKTOP_INSPECT_FAILED', err.message);
+    await trace.record('inspect_error', { code: err.code, message: err.message }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_inspect',
+      ok: false,
+      targetApp,
+      error: err.message,
+    }).catch(() => {});
+    return errResult(err.code || 'DESKTOP_INSPECT_FAILED', err.message, { traceId: trace.id });
   }
 });
 
-// 3. desktop_act: 确定性原子动作（无子模型；支持 ax_press / ax_set_value 后台零干扰操作）
+// 3. desktop_act: 确定性原子动作（无子模型；支持 ax_press / ax_set_value、剪贴板与窗口管理）
 server.registerTool('desktop_act', {
   title: 'Desktop Atomic Action',
-  description: 'Execute a single deterministic mouse, keyboard, scroll, app-focus, or background Accessibility (ax_press/ax_set_value) action with window focus and sensitive-prompt guards.',
+  description: 'Execute a single deterministic mouse, keyboard, scroll, clipboard, window-management, app-focus, or background Accessibility (ax_press/ax_set_value) action with window focus and sensitive-prompt guards.',
   inputSchema: {
-    action: z.enum(['move', 'click', 'double_click', 'right_click', 'drag', 'scroll', 'key_press', 'hotkey', 'type_text', 'focus_app', 'open_app', 'ax_press', 'ax_set_value', 'wait']),
-    coordinateSpace: z.enum(['logical', 'normalized']).optional().describe('Whether x/y are screen logical coordinates (default) or 0-1000 normalized within targetBounds/main display.'),
+    action: z.enum([
+      'move', 'click', 'double_click', 'right_click', 'drag', 'drag_path',
+      'mouse_down', 'mouse_up', 'mouse_move_relative', 'scroll',
+      'key_press', 'key_down', 'key_up', 'key_hold', 'hotkey', 'type_text',
+      'clipboard_read', 'clipboard_write',
+      'focus_app', 'open_app', 'show_desktop',
+      'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
+      'ax_press', 'ax_set_value', 'wait', 'wait_for_settle', 'wait_for_visual',
+    ]),
+    coordinateSpace: z.enum(['logical', 'normalized']).optional().describe('Whether x/y/points are screen logical coordinates (default) or 0-1000 normalized within targetBounds/main display.'),
     x: z.number().optional(),
     y: z.number().optional(),
     endX: z.number().optional(),
     endY: z.number().optional(),
+    dx: z.number().int().optional().describe('Relative horizontal pixel delta for mouse_move_relative.'),
+    dy: z.number().int().optional().describe('Relative vertical pixel delta for mouse_move_relative.'),
+    points: z.array(z.object({ x: z.number(), y: z.number() })).min(2).max(64).optional().describe('Ordered points for drag_path continuous drawing.'),
+    width: z.number().optional().describe('Logical width for resize_window.'),
+    height: z.number().optional().describe('Logical height for resize_window.'),
     button: z.enum(['left', 'right', 'middle']).optional(),
     deltaX: z.number().int().optional(),
     deltaY: z.number().int().optional(),
     text: z.string().max(4000).optional(),
     key: z.string().max(40).optional(),
     keys: z.array(z.string().max(40)).max(6).optional(),
+    useScanCode: z.boolean().optional().describe('Send hardware scan code (Windows) for games/DirectX apps.'),
+    mode: z.enum(['change', 'settle']).optional().describe('Mode for wait_for_visual.'),
+    region: regionSchema.optional().describe('Optional 0-1000 normalized region for wait_for_visual / wait_for_settle.'),
+    threshold: z.number().min(0.1).max(100).optional().describe('Pixel diff threshold for wait_for_visual.'),
+    displayId: z.number().int().optional(),
     appName: z.string().max(120).optional(),
     elementId: z.string().max(32).optional().describe('Accessibility element ID for background ax_press / ax_set_value.'),
-    windowId: z.number().int().optional().describe('Target windowId for background ax_press / ax_set_value.'),
+    windowId: z.number().int().optional().describe('Target windowId for background ax_press / ax_set_value or window management.'),
     targetApp: z.string().max(120).optional().describe('Enforce that this app is focused before dispatching physical input.'),
     targetWindowId: z.number().int().optional().describe('Enforce that this windowId is focused before dispatching physical input.'),
     durationMs: z.number().int().min(50).max(10_000).optional(),
@@ -199,13 +325,25 @@ server.registerTool('desktop_act', {
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     const winSnap = await helper.call('list_windows');
-    if (!['focus_app', 'open_app', 'wait', 'ax_press', 'ax_set_value'].includes(input.action)) {
+    const bypassFocusGuard = [
+      'focus_app', 'open_app', 'show_desktop', 'wait', 'wait_for_settle', 'wait_for_visual',
+      'ax_press', 'ax_set_value', 'clipboard_read', 'clipboard_write',
+      'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
+    ].includes(input.action);
+    if (!bypassFocusGuard) {
       const guard = checkWindowGuard(winSnap, {
         targetApp: input.targetApp,
         targetWindowId: input.targetWindowId,
       });
       if (!guard.ok) {
         await trace.record('guard_blocked', { code: guard.code, message: guard.message });
+        await appendDesktopTraceIndex(config.traceRoot, {
+          traceId: trace.id,
+          tool: 'desktop_act',
+          action: input.action,
+          ok: false,
+          error: guard.code,
+        }).catch(() => {});
         return errResult(guard.code, guard.message, { traceId: trace.id, recovery: guard.recovery });
       }
     }
@@ -232,10 +370,19 @@ server.registerTool('desktop_act', {
         params.endX = end.x;
         params.endY = end.y;
       }
+      if (Array.isArray(input.points)) {
+        params.points = input.points.map(pt => normalizedToLogical(pt.x, pt.y, refBounds));
+      }
     }
 
     const res = await helper.call('perform_action', params);
     await trace.record('atomic_action', { ...sanitizeActionForTrace(params), cursor: res.cursor });
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_act',
+      action: input.action,
+      ok: true,
+    }).catch(() => {});
     return okResult({
       traceId: trace.id,
       ok: true,
@@ -243,6 +390,13 @@ server.registerTool('desktop_act', {
     });
   } catch (err) {
     await trace.record('atomic_action_error', { code: err.code, message: err.message });
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_act',
+      action: input.action,
+      ok: false,
+      error: err.message,
+    }).catch(() => {});
     return errResult(err.code || 'DESKTOP_ACT_FAILED', err.message, { traceId: trace.id });
   }
 });
@@ -250,7 +404,7 @@ server.registerTool('desktop_act', {
 // 4. desktop_task: 内置 VLM 子模型（固定默认 deepseek-v4.1-flash）自治闭环
 server.registerTool('desktop_task', {
   title: 'Desktop Autonomous Task',
-  description: 'Run a multi-step autonomous desktop task using the built-in VLM sub-agent (default deepseek-v4.1-flash) with hybrid accessibility + vision grounding, focus guards, and human-takeover protection.',
+  description: 'Run a multi-step autonomous desktop task using the built-in VLM sub-agent (default deepseek-v4.1-flash) with hybrid accessibility + vision grounding, clipboard/window management, wait_for conditions, numbered UI annotations, optional video recording, focus guards, and human-takeover protection.',
   inputSchema: {
     goal: z.string().min(1).max(2000).describe('Concrete desktop goal to achieve and verify.'),
     targetApp: z.string().max(120).optional().describe('Restrict automation to this desktop application.'),
@@ -258,9 +412,12 @@ server.registerTool('desktop_task', {
     displayId: z.number().int().optional().describe('Restrict full-screen observation to a specific display ID in multi-monitor setups.'),
     background: z.boolean().optional().describe('Strict background micro-borrow mode that restores previous app focus after every physical action (default false: preserves existing window order without forcing focus back and forth).'),
     fidelity: z.enum(['auto', 'fast', 'high']).optional().describe('Adaptive visual fidelity: auto (default, adapts by A11y density, window size, and retry escalation), fast (768px JPEG), or high (1600px PNG).'),
+    groundingMode: z.enum(['auto', 'a11y', 'vision', 'hybrid']).optional().describe('Element grounding strategy: auto (default), a11y (accessibility tree only), vision (pure screenshot + coordinate grid + OCR + ROI zoom, ideal for games/canvases/cross-platform apps), or hybrid (both A11y and vision/OCR).'),
+    showIndicator: z.boolean().optional().describe('Show top floating status bar while Computer Use is active so the user can see it is running and click Stop or press Ctrl+Alt+F12 to abort immediately (default true).'),
     readOnly: z.boolean().optional().describe('Restrict sub-agent to read-only inspection and scrolling.'),
     maxSteps: z.number().int().min(1).max(30).optional().describe('Maximum tool actions (default 12).'),
     timeoutMs: z.number().int().min(10_000).max(300_000).optional().describe('Total task deadline in ms (default 90000).'),
+    recordVideo: recordVideoSchema.optional().describe('Optional dynamic process video recording of the target window/region with synchronized virtual cursor & action HUD.'),
     returnImages: z.boolean().optional().describe('Return final screenshot as MCP image block (default true).'),
   },
 }, async ({
@@ -270,9 +427,12 @@ server.registerTool('desktop_task', {
   displayId,
   background = false,
   fidelity = 'auto',
+  groundingMode = 'auto',
+  showIndicator = true,
   readOnly = false,
   maxSteps = 12,
   timeoutMs = 90_000,
+  recordVideo,
   returnImages = true,
 }, extra) => {
   const trace = await createDesktopTrace(config.traceRoot);
@@ -283,8 +443,11 @@ server.registerTool('desktop_task', {
     displayId,
     background,
     fidelity,
+    groundingMode,
+    showIndicator,
     readOnly,
     maxSteps,
+    recordVideo: Boolean(recordVideo),
     model: config.route,
   });
 
@@ -301,11 +464,27 @@ server.registerTool('desktop_task', {
       displayId,
       background,
       fidelity,
+      groundingMode,
+      showIndicator,
       readOnly,
       maxSteps,
       timeoutMs,
+      recordVideo,
       signal: extra?.signal,
     });
+
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_task',
+      ok: !result.error && result.completed !== false,
+      completed: result.completed,
+      blocked: result.blocked,
+      targetApp,
+      goal: goal.slice(0, 120),
+      steps: result.steps,
+      totalMs: result.timings?.totalMs,
+      recordingPath: result.recording?.path,
+    }).catch(() => {});
 
     const images = [];
     if (returnImages && result.screenshots?.length > 0) {
@@ -330,20 +509,34 @@ server.registerTool('desktop_task', {
     return okResult(result, images);
   } catch (err) {
     await trace.record('task_failed', { code: err.code, message: err.message });
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_task',
+      ok: false,
+      targetApp,
+      goal: goal.slice(0, 120),
+      error: err.message,
+    }).catch(() => {});
     return errResult(err.code || 'DESKTOP_TASK_FAILED', err.message, { traceId: trace.id });
   }
 });
 
-// 5. desktop_trace: 只读核对轨迹与截图路径
+// 5. desktop_trace: 只读核对轨迹与统一索引列表
 server.registerTool('desktop_trace', {
   title: 'Desktop Trace',
-  description: 'Read sanitized desktop automation trace events by traceId.',
+  description: 'Read sanitized desktop automation trace events by traceId, or omit traceId to list recent indexed traces from traces/index.jsonl.',
   inputSchema: {
-    traceId: z.string().min(8).max(80),
+    traceId: z.string().min(8).max(80).optional().describe('Specific traceId to read; omit to list recent traces.'),
     limit: z.number().int().min(1).max(500).optional(),
+    tool: z.enum(['desktop_task', 'desktop_inspect', 'desktop_act', 'desktop_windows']).optional().describe('Optional tool filter when listing traces.'),
+    onlyFailed: z.boolean().optional().describe('When listing traces, only return failed or incomplete runs.'),
   },
-}, async ({ traceId, limit = 100 }) => {
+}, async ({ traceId, limit = 100, tool, onlyFailed = false }) => {
   try {
+    if (!traceId) {
+      const list = await listDesktopTraces(config.traceRoot, { limit: Math.min(limit, 200), tool, onlyFailed });
+      return okResult(list);
+    }
     const data = await readDesktopTrace(config.traceRoot, traceId, limit);
     return okResult(data);
   } catch (err) {
