@@ -120,7 +120,6 @@ aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过
 aap run "<高难度目标>" --scale 3 --scale-strategy best --auto-accept --json   # 并发 3 路差异化探索，客观打分择优并自动归档落选候选
 aap run "<高难度目标>" --scale 3 --scale-strategy race --auto-accept --json   # 投机竞速：首个成功即中止其余等待并尽力取消未收口候选
 aap run "<蜂群高可靠交付>" --workflow agent.swarm-delivery.v1 --json          # 3 路正交并行评审（正确性/安全规范/跨模型契约）
-aap batch --from ./tasks.json --concurrency 3 --auto-accept --json
 aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
 aap preset save fullstack-board --from-plan ./.local/plans/board.json --json   # 固化 DAG 交付计划（经 validateDeliverPlan 校验）
 aap deliver --preset fullstack-board --integrate --json                        # 直接用预设跑整单 DAG（与 --plan 二选一）

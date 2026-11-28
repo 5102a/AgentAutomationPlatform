@@ -29,7 +29,7 @@
 
 | 能力 | 当前可用（本仓库代码） | 缺口与待办 |
 | --- | --- | --- |
-| 通用目标与新领域 | 任务内核、目标快照、工作流发现（6 个内置工作流）、ACP 短片与 JSONL 汇总两条已验证工作流、`local.llm-brief.v1` 受控 LLM 摘要 | 业务 Task-Agent 子轨（[business-track.ts](../src/rsi/business-track.ts)）尚未接入服务装配；更多领域能力登记与长期生产验证 |
+| 通用目标与新领域 | 任务内核、目标快照、工作流发现（6 个内置工作流）、ACP 短片与 JSONL 汇总两条已验证工作流、`local.llm-brief.v1` 受控 LLM 摘要 | 业务 Task-Agent 子轨（business-track.ts（已移除））尚未接入服务装配；更多领域能力登记与长期生产验证 |
 | 动态 Agent 组织 | 跨任务依赖、委派、幂等、Worker 租约、共享上下文两级围栏、人工审批门禁、`agent.lead-orchestrate.v1` 树状编排、动态组队路由与精准下游重跑 | 多单耦合并发与审批休眠恢复需要更多长期压测；组织形态仍是单机 |
 | 受控研发自举（M3） | `agent.code-worktree.v1` 隔离工作树编码、`agent.code-review.v1` 只读交叉评审、`mergeVerifiedCommits` 带回滚合流、`lead` 层自举核验与限次返工 | 真实自举试跑的记录分散在历史回执里；自举闭环用例（[self-hosting.test.ts](../tests/self-hosting.test.ts)）依赖真实 git 与绝对程序路径，需要在干净环境稳定复现 |
 | RSI 策略与治理 | 四作用域策略与 TCB 清单、仓库外四层盲测、统计门禁与 Compute-Matching、反作弊审计、Meta-Loop、v17 治理账本与人工审批 | 本地默认关闭（`AAP_RSI_ENABLED` 未开）；`uig` / `business` 两轨没有自动盲测沙箱，只能人工评审 |

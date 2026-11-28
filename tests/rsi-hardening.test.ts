@@ -73,11 +73,9 @@ test('plan.ts 模块加载期就拒绝越界白名单（不需要等到运行期
 test('TCB 清单补齐核心定义与裁决面，并且大小写/全角形式一致命中', () => {
   const added = [
     'src/rsi/plan.ts',
-    'src/rsi/business-track.ts',
     'src/rsi/roadmap.ts',
     'src/rsi/continuous.ts',
     'src/rsi/t3-session.ts',
-    'src/rsi/herdr-batch.ts',
     'src/postgres/tasks.ts',
     'src/server/http.ts',
   ];
@@ -118,7 +116,7 @@ test('isTcbProtected 堵住 NFKC / 全角斜杠混淆路径', () => {
 test('assertMutableChangeSet 在真实调用形态下拦下后续新增的 TCB 文件', () => {
   for (const file of [
     'src/rsi/plan.ts', 'src/rsi/continuous.ts', 'src/rsi/t3-session.ts',
-    'src/postgres/tasks.ts', 'src/server/http.ts', 'src/rsi/herdr-batch.ts',
+    'src/postgres/tasks.ts', 'src/server/http.ts',
   ]) {
     assert.throws(() => assertMutableChangeSet(['docs/harness.md', file]), /TCB 红线/, file);
   }

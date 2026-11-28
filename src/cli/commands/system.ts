@@ -35,7 +35,6 @@ import { buildWorkflowScaffold, SCAFFOLD_TEMPLATES } from '../workflow-scaffold.
  * - `aap version`
  * - `aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--limit N] [--all]`
  * - `aap observability`
- * - `aap workbench`
  * - `aap workflow list | show <workflowId>`
  */
 
@@ -76,15 +75,7 @@ export async function runVersion(ctx: CliContext, args?: ParsedArgs): Promise<vo
     return;
   }
   const info = await ctx.client.getRelease();
-  const lines = [
-    `主发行 SHA：${info.release ?? '（开发构建）'}`,
-  ];
-  if (info.uig) {
-    lines.push(
-      `UIG 独立通道：${shortId(info.uig.bundleSha256, 16)}（来源 ${shortId(info.uig.sourceSha, 12)}，激活于 ${info.uig.activatedAt ?? '-'}）`,
-    );
-  }
-  emitResult(ctx, info, lines.join('\n'));
+  emitResult(ctx, info, `主发行 SHA：${info.release ?? '（开发构建）'}`);
 }
 
 export async function runObservability(ctx: CliContext): Promise<void> {
@@ -274,18 +265,6 @@ export async function runStatus(
     process.off('SIGTERM', onAbort);
     ctx.signal?.removeEventListener('abort', onAbort);
   }
-}
-
-export async function runWorkbench(ctx: CliContext): Promise<void> {
-  const wb = await ctx.client.getWorkbench();
-  const table = renderTable(
-    ['ID', '状态', '版本', '工作流', '标题'],
-    wb.tasks.map(t => [shortId(t.id, 12), t.status, `v${t.version}`, t.workflow, t.title]),
-  );
-  const header = wb.source.title
-    ? `默认工作流：${wb.workflow} · 母片：${wb.source.title}（${wb.source.aspect}）\n`
-    : `默认工作流：${wb.workflow}\n`;
-  emitResult(ctx, wb, `${header}${table}`);
 }
 
 export async function runWorkflowCommand(

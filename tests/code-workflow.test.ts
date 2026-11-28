@@ -786,11 +786,9 @@ test('TCB 红线覆盖 RSI 定义/裁决面与任务内核写入口：入参阶�
   // 改写，统计门禁、选题来源与会话准入都会退化成候选自己起草的规则书。
   const decisionSurface = [
     'src/rsi/plan.ts',
-    'src/rsi/business-track.ts',
     'src/rsi/roadmap.ts',
     'src/rsi/continuous.ts',
     'src/rsi/t3-session.ts',
-    'src/rsi/herdr-batch.ts',
     'src/postgres/tasks.ts',
     'src/server/http.ts',
   ];
@@ -1295,21 +1293,21 @@ test('v21 自迭代：orderVerifyChecks 保证 build 先于 check；junction 挂
   const wt = await mkdtemp(join(tmpdir(), 'aap-nm-wt-'));
   try {
     await mkdir(join(host, 'node_modules', 'pkg-a'), { recursive: true });
-    await mkdir(join(host, 'apps', 'uig', 'node_modules', 'react'), { recursive: true });
+    await mkdir(join(host, 'packages', 'core', 'node_modules', 'pkg-b'), { recursive: true });
     await writeFile(join(host, 'node_modules', 'pkg-a', 'index.js'), 'export const ok = 1;\n', 'utf8');
-    await writeFile(join(host, 'apps', 'uig', 'node_modules', 'react', 'index.js'), 'export const r = 1;\n', 'utf8');
-    await mkdir(join(wt, 'apps', 'uig'), { recursive: true });
+    await writeFile(join(host, 'packages', 'core', 'node_modules', 'pkg-b', 'index.js'), 'export const r = 1;\n', 'utf8');
+    await mkdir(join(wt, 'packages', 'core'), { recursive: true });
 
     const mounted = await mountWorkspaceNodeModules(host, wt);
-    assert.deepEqual(mounted, ['node_modules', 'apps/uig/node_modules']);
-    assert.equal(await readFile(join(wt, 'apps', 'uig', 'node_modules', 'react', 'index.js'), 'utf8'), 'export const r = 1;\n');
+    assert.deepEqual(mounted, ['node_modules', 'packages/core/node_modules']);
+    assert.equal(await readFile(join(wt, 'packages', 'core', 'node_modules', 'pkg-b', 'index.js'), 'utf8'), 'export const r = 1;\n');
 
     await unmountWorkspaceNodeModules(wt);
     assert.equal(await stat(join(wt, 'node_modules')).then(() => true, () => false), false);
-    assert.equal(await stat(join(wt, 'apps', 'uig', 'node_modules')).then(() => true, () => false), false);
+    assert.equal(await stat(join(wt, 'packages', 'core', 'node_modules')).then(() => true, () => false), false);
     // 主仓真实 node_modules 必须完好无损
     assert.equal(await readFile(join(host, 'node_modules', 'pkg-a', 'index.js'), 'utf8'), 'export const ok = 1;\n');
-    assert.equal(await readFile(join(host, 'apps', 'uig', 'node_modules', 'react', 'index.js'), 'utf8'), 'export const r = 1;\n');
+    assert.equal(await readFile(join(host, 'packages', 'core', 'node_modules', 'pkg-b', 'index.js'), 'utf8'), 'export const r = 1;\n');
   } finally {
     await rm(wt, { recursive: true, force: true });
     await rm(host, { recursive: true, force: true });

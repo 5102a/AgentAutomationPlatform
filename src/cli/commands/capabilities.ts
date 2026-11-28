@@ -64,7 +64,7 @@ export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
     },
     entryCommands: {
       run: 'aap run "<目标>" [--preset <name> | --spec <file>] [--auto-accept] [--no-learn] [--dry-run] --json',
-      batch: 'aap batch --from <tasks.json> [--concurrency 3] [--auto-accept] --json',
+      deliver: 'aap deliver (--plan <plan.json> | --preset <name>) [--integrate] [--retries 0..3] [--report <file.md>] --json',
       recommend: 'aap workflow recommend "<目标>" --local --json',
       retry: 'aap task retry <taskId> --wait --json',
       preset: 'aap preset list | save <name> --spec <json>',

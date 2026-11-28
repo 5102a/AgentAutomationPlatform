@@ -171,22 +171,17 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/rsi/experiments.ts',
   'src/rsi/archive.ts',
   'src/rsi/anti-hack.ts',
-  'src/rsi/meta-loop.ts',
   'src/rsi/bench-runner.ts',
   'src/rsi/stats-gate.ts',
-  'src/rsi/plugin-sandbox.ts',
-  'src/rsi/digester.ts',
   // Wave 1C（P1-1）：自迭代的「定义与裁决面」本身。这些文件决定派发什么、按什么
   // 题面与判据派发、统计门禁如何裁决、连续选题如何落库、T3 会话是否可续用。
   // 任何一份被候选改写，都能让「选题定义、门禁阈值、会话准入」退化成候选自己
   // 起草的规则书：例如把 `stats-gate.ts` 的阈值放宽，或把 `continuous.ts` 的
   // 选题来源改成自己刚写入的记录。与 `runner.ts`/`review.ts` 同类，必须在 TCB 内。
   'src/rsi/plan.ts',
-  'src/rsi/business-track.ts',
   'src/rsi/roadmap.ts',
   'src/rsi/continuous.ts',
   'src/rsi/t3-session.ts',
-  'src/rsi/herdr-batch.ts',
   // 任务内核的写入口与服务端 HTTP 边界：派单、租约、对账与只读投影都从这里进出，
   // 候选能改就能伪造 Visa 之外的回执或放宽边界校验。
   'src/postgres/tasks.ts',
@@ -205,7 +200,6 @@ export const TCB_IMMUTABLE_PATHS: readonly string[] = [
   'src/rsi/optimizer-policy.ts',
   'src/orchestration/code-workflow.ts',
   'src/execution/external-action.ts',
-  'src/execution/authority-adapters.ts',
   'migrations/',
   '.claude/',
 ];

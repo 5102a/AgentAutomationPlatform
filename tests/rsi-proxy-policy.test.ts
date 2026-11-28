@@ -163,7 +163,7 @@ test('可变层作用域严格隔离 general / repo-aap / uig / business', () =>
   for (const layer of ['general', 'repo-aap', 'uig', 'business'] as const) {
     assert.equal(isMutableHarnessPath('src/rsi/policy.ts', layer), false);
     assert.equal(isMutableHarnessPath('src/rsi/anti-hack.ts', layer), false);
-    assert.equal(isMutableHarnessPath('src/execution/authority-adapters.ts', layer), false);
+    assert.equal(isMutableHarnessPath('src/execution/external-action.ts', layer), false);
     assert.equal(isMutableHarnessPath('../harness/general/a.md', layer), false);
     assert.equal(isMutableHarnessPath('harness/general/../repo-aap/a.md', layer), false);
     assert.equal(isMutableHarnessPath('C:/harness/general/a.md', layer), false);

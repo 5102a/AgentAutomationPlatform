@@ -16,7 +16,6 @@ import {
   runObservability,
   runStatus,
   runVersion,
-  runWorkbench,
   runWorkflowCommand,
 } from './commands/system.ts';
 import { runTaskCommand } from './commands/tasks.ts';
@@ -27,7 +26,6 @@ import { runDoctorCommand } from './commands/doctor.ts';
 import { runEndToEndCommand } from './commands/run.ts';
 import { runPresetCommand } from './commands/presets.ts';
 import { runCapabilitiesCommand } from './commands/capabilities.ts';
-import { runBatchCommand } from './commands/batch.ts';
 import { runDeliverCommand } from './commands/deliver.ts';
 import { runMemoryCommand } from './commands/memory.ts';
 import { runRepoCommand } from './commands/repo.ts';
@@ -68,7 +66,6 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；收口后默认自动提炼经验）
   deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | (--plan <plan.json> | --preset <name>) [--integrate] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
-  batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
   repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
   memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | prune | compact | remove
@@ -102,7 +99,6 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   rsi                   自迭代治理：status | improvements | roadmap | tracks |
                         audit-proposal | proposals | record-proposal | approve-proposal
   release               不可变发行管理：status | pack | verify | activate | rollback
-  workbench             查看工作台快照
 
 Agent 快速闭环（推荐始终加 --json）：
   1. 发现可用工作流与输入 Schema：
@@ -161,11 +157,6 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - --from-plan 读取交付计划并经 validateDeliverPlan 校验后固化为 DAG 计划预设（list 标为「DAG计划」），
     用 aap deliver --preset <name> 复用；它与 --from / --spec / --spec-file 互斥（同时传退出 2），
     文件不可读或计划不合法同样退出 2。
-`,
-  batch: `aap batch — 批量并发泛任务端到端交付
-
-用法：
-  aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--timeout-ms N] [--json]
 `,
   deliver: `aap deliver — 复杂任务（前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收
 
@@ -400,7 +391,7 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CLI_DOMAINS = [
-  'run', 'deliver', 'batch', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
+  'run', 'deliver', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
@@ -552,9 +543,6 @@ export async function runCli(
       case 'run':
         await runEndToEndCommand(ctx, [action, ...rest].filter((v): v is string => Boolean(v)), parsed);
         return EXIT_OK;
-      case 'batch':
-        await runBatchCommand(ctx, parsed);
-        return EXIT_OK;
       case 'deliver':
         return await runDeliverCommand(ctx, action, rest, parsed);
       case 'repo':
@@ -578,9 +566,6 @@ export async function runCli(
       case 'observability':
       case 'obs':
         await runObservability(ctx);
-        return EXIT_OK;
-      case 'workbench':
-        await runWorkbench(ctx);
         return EXIT_OK;
       case 'workflow':
       case 'workflows':

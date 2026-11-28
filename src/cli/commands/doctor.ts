@@ -8,6 +8,7 @@ import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import { readMergedWorkflowCatalog, type MergedWorkflowCatalog } from '../workflow-store.ts';
 import {
   collectLocalVersions,
+  readJsonSafe,
   resolveBrowserConfigPath,
   resolveGitHubTokenCandidates,
   resolveUpdateHome,
@@ -30,14 +31,6 @@ export interface DoctorReport {
 
 async function fileExists(target: string): Promise<boolean> {
   return access(target).then(() => true, () => false);
-}
-
-async function readJsonSafe<T>(filePath: string): Promise<T | null> {
-  try {
-    return JSON.parse(await readFile(filePath, 'utf8')) as T;
-  } catch {
-    return null;
-  }
 }
 
 interface T3SettingsShape {

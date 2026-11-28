@@ -345,7 +345,7 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 
 ### 4.1 与既有 RSI 插件沙箱的边界
 
-[plugin-sandbox.ts](../src/rsi/plugin-sandbox.ts) 已经解决了「RSI 候选插件不得在 TCB 宿主机 `import()`」：白名单前缀 `harness/general/plugins/` 与 `harness/repo-aap/plugins/`、`realpath` 包含性、`buildCredentialFreePluginEnv`、stdio JSON、字节上限、超时强杀。M4 **不改它**，而是新增一层面向**业务领域**的注册中心：
+plugin-sandbox.ts（已移除） 已经解决了「RSI 候选插件不得在 TCB 宿主机 `import()`」：白名单前缀 `harness/general/plugins/` 与 `harness/repo-aap/plugins/`、`realpath` 包含性、`buildCredentialFreePluginEnv`、stdio JSON、字节上限、超时强杀。M4 **不改它**，而是新增一层面向**业务领域**的注册中心：
 
 | 维度 | RSI 插件沙箱（既有） | 领域插件注册中心（M4 新增） |
 | --- | --- | --- |
@@ -355,7 +355,7 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 | 能力 | RSI 中间件 | 注册为工作流能力，进入正常派单 |
 | 外部动作 | 不允许 | 允许，但**只能**经 `createGuardedExternalExecutor` + `PgLedger` |
 
-复用而非复制：`buildCredentialFreePluginEnv`（[plugin-sandbox.ts](../src/rsi/plugin-sandbox.ts)）、`isTcbProtected`（[policy.ts](../src/rsi/policy.ts)）、`runHiddenCommand`（[code-workflow.ts](../src/orchestration/code-workflow.ts)，已导出，要求绝对程序路径）、Win32 Job Object 树杀（[windows.pyw](../scripts/windows.pyw) 的 `tree-argv`）全部直接调用，不另写第二份。**注意一个耦合**：直接 import `runHiddenCommand` 会让 `src/plugins/registry.ts` 依赖 `src/orchestration/code-workflow.ts`，而后者在 TCB 清单内。为避免把插件执行面挂在 TCB 文件上，Wave 1 的取舍是**只借用同一启动契约**（绝对路径 + 参数数组 + `windowsHide` + 经 `scripts/windows.pyw tree-argv`），把这份十来行的 argv 组装放进 `registry.ts` 自己的 `pluginRun`，并在测试里断言其 argv 前四段与 `runHiddenCommand` 的形态逐字一致。这样插件层不产生对 TCB 模块的 import 边，也不复制任何业务逻辑。
+复用而非复制：`buildCredentialFreePluginEnv`（plugin-sandbox.ts（已移除））、`isTcbProtected`（[policy.ts](../src/rsi/policy.ts)）、`runHiddenCommand`（[code-workflow.ts](../src/orchestration/code-workflow.ts)，已导出，要求绝对程序路径）、Win32 Job Object 树杀（[windows.pyw](../scripts/windows.pyw) 的 `tree-argv`）全部直接调用，不另写第二份。**注意一个耦合**：直接 import `runHiddenCommand` 会让 `src/plugins/registry.ts` 依赖 `src/orchestration/code-workflow.ts`，而后者在 TCB 清单内。为避免把插件执行面挂在 TCB 文件上，Wave 1 的取舍是**只借用同一启动契约**（绝对路径 + 参数数组 + `windowsHide` + 经 `scripts/windows.pyw tree-argv`），把这份十来行的 argv 组装放进 `registry.ts` 自己的 `pluginRun`，并在测试里断言其 argv 前四段与 `runHiddenCommand` 的形态逐字一致。这样插件层不产生对 TCB 模块的 import 边，也不复制任何业务逻辑。
 
 ### 4.2 `domain-plugin-v1` 清单与校验
 
@@ -517,7 +517,7 @@ Wave 3B 的对齐方式（fail-closed，不削弱任何防护）：
 
 ### 5.1 四轨预算与 STOP 不连坐
 
-四轨与 [policy.ts](../src/rsi/policy.ts) 的 `MUTABLE_PREFIXES` 一一对应：`general` / `repo-aap` / `uig` / `business`。现有停止语义已经是**按试验**的：`rsi_experiments.consecutive_failures` 与 `status = 'paused_stop'`（[009_rsi_experiments.sql](../migrations/009_rsi_experiments.sql)），`runMetaEvolutionCycle` 在进入时读该状态直接返回 `stopped_by_breaker`（[meta-loop.ts](../src/rsi/meta-loop.ts)）。缺口不在停止判定，而在**调度裁决**：
+四轨与 [policy.ts](../src/rsi/policy.ts) 的 `MUTABLE_PREFIXES` 一一对应：`general` / `repo-aap` / `uig` / `business`。现有停止语义已经是**按试验**的：`rsi_experiments.consecutive_failures` 与 `status = 'paused_stop'`（[009_rsi_experiments.sql](../migrations/009_rsi_experiments.sql)），`runMetaEvolutionCycle` 在进入时读该状态直接返回 `stopped_by_breaker`（meta-loop.ts（已移除））。缺口不在停止判定，而在**调度裁决**：
 
 - 没有任何地方把「四轨各自还能消耗多少」放在一张表里统一回答，于是并行开跑时先到先得；
 - 没有机制阻止「A 轨停了之后，把 A 的剩余预算挪给 B 轨」这种隐性越权；

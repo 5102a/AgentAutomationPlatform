@@ -14,7 +14,6 @@ import { migrate } from '../src/postgres/migrate.ts';
 import { PgTasks, stepDeferral, TaskMissing, type Workflow } from '../src/postgres/tasks.ts';
 import { PgTraceTree, type TraceTreeExternalReceipt } from '../src/postgres/trace-tree.ts';
 import { exportTraceTreeToDevArchive } from '../src/rsi/archive.ts';
-import { digestDevArchive } from '../src/rsi/digester.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -982,10 +981,6 @@ test('执行耗时/重试/延期/LLM 成本投影 + 脱敏冻结输入 + 回流 
     const archivedPath = await exportTraceTreeToDevArchive(archiveRoot, withInput);
     assert.ok(existsSync(archivedPath));
     assert.equal(existsSync(join(archiveRoot, '_restricted')), false);
-    const report = await digestDevArchive(archiveRoot);
-    assert.equal(report.analyzedRuns, 1);
-    assert.ok(report.failureClusters.some(c => c.category === 'timeout' && c.count >= 1));
-    assert.ok(report.wastedStepsSummary.includes('超时'));
   } finally {
     await rm(archiveRoot, { recursive: true, force: true });
     await f.teardown();

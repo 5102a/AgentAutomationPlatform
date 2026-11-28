@@ -183,6 +183,14 @@ async function readJsonOptional<T>(filePath: string): Promise<T | null> {
   }
 }
 
+export async function readJsonSafe<T>(filePath: string): Promise<T | null> {
+  try {
+    return JSON.parse(await readFile(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
 async function pathExists(filePath: string): Promise<boolean> {
   return lstat(filePath).then(() => true, () => false);
 }

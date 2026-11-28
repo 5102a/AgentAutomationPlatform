@@ -1577,7 +1577,6 @@ async function pathAbsent(target: string): Promise<boolean> {
 
 const WORKSPACE_NODE_MODULES = [
   'node_modules',
-  'apps/uig/node_modules',
   'packages/core/node_modules',
   'packages/sdk/node_modules',
 ] as const;
@@ -1585,9 +1584,9 @@ const WORKSPACE_NODE_MODULES = [
 /**
  * 为隔离工作树挂载主仓已安装的只读依赖入口（Windows 用 junction，POSIX 用 dir symlink）。
  *
- * 根因：pnpm workspace 子包依赖位于 `apps/uig/node_modules`、`packages/<pkg>/node_modules`，
- * 隔离工作树本身不携带这些目录，直接跑 `tsc -p tsconfig.json` 或 `vite build` 会因找不到
- * `react`/`three` 等子包依赖必然失败。`node_modules` 全在 `.gitignore` 中，不影响工作区洁净度。
+ * 根因：pnpm workspace 子包依赖位于 `packages/<pkg>/node_modules`，
+ * 隔离工作树本身不携带这些目录，直接跑 `tsc -p tsconfig.json` 会因找不到子包依赖失败。
+ * `node_modules` 全在 `.gitignore` 中，不影响工作区洁净度。
  */
 export async function mountWorkspaceNodeModules(repoRoot: string, worktreePath: string): Promise<string[]> {
   const mounted: string[] = [];

@@ -1,18 +1,17 @@
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { CliUsageError, flagBool, flagNonNegativeInt, parseArgv } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_ERROR, EXIT_OK } from '../format.ts';
 import type { LauncherRunResult } from '../launcher.ts';
-import { resolveRepoRoot } from '../update-engine.ts';
+import { readJsonSafe, resolveRepoRoot } from '../update-engine.ts';
 
 /**
  * 本机进程生命周期、校验、发版与备份命令域（全部无控制台隐藏链执行）：
  * - `aap service start|stop [--no-wait] [--wait-ms N]`
- * - `aap service build | test | browser-test | docs-check | harness-check | check-config | migrate`
+ * - `aap service build | test | docs-check | harness-check | check-config | migrate`
  * - `aap release <subcommand> [...passthrough args]`
- *   （支持 status / pack / verify / activate / rollback / uig-status / uig-pack / uig-verify / uig-activate / uig-rollback）
+ *   （支持 status / pack / verify / activate / rollback）
  * - `aap backup --out <dir>`
  * - `aap restore --from <dir> --artifacts <dir>`
  */
@@ -36,11 +35,6 @@ const RELEASE_SUBCOMMANDS = new Set([
   'verify',
   'activate',
   'rollback',
-  'uig-status',
-  'uig-pack',
-  'uig-verify',
-  'uig-activate',
-  'uig-rollback',
 ]);
 
 function tryParseJson(text: string): unknown {
@@ -185,14 +179,6 @@ async function runServiceRestart(
     noWait ? 'AAP 服务已停止并触发后台重启。' : 'AAP 服务已重启并就绪。',
   );
   return EXIT_OK;
-}
-
-async function readJsonSafe<T>(filePath: string): Promise<T | null> {
-  try {
-    return JSON.parse(await readFile(filePath, 'utf8')) as T;
-  } catch {
-    return null;
-  }
 }
 
 async function runServiceStatus(ctx: CliContext): Promise<number> {

@@ -17,10 +17,10 @@
 | 改动 CLI 观测面 | [终端 DAG 渲染器](../src/cli/dag.ts)、[CLI 入口](../src/cli/index.ts) | [任务 ID 解析](../src/cli/task-id.ts)、[CLI 手册](cli.md) | 表格里展示的短 ID 必须能回填到操作命令；渲染器保持纯函数、零第三方依赖 |
 | 改动 `aap deliver` DAG 编排 | [引擎](../src/cli/deliver-engine.ts)、[共享类型](../src/cli/deliver-types.ts) | [节点执行体](../src/cli/deliver-execute.ts)、[报告渲染](../src/cli/deliver-report.ts)、[集成合流](../src/cli/deliver-integrate.ts) | 依赖方向固定为 `types ← execute/report/integrate ← engine`，禁止反向导入形成环；四个既有公开面必须继续从 `deliver-engine.ts` re-export，`tests/deliver-and-repo.test.ts` 只从这里 import |
 | 树状编排与外部受理 | [主 Agent 树状编排](../src/orchestration/lead.ts)、[外部副作用受理](../src/execution/external-action.ts) | [共享上下文](../src/postgres/context.ts)、[人工审批](../src/postgres/approvals.ts)、[受控 LLM 摘要](../src/local/llm-workflow.ts) | 共享上下文拒收私有草稿并强制两级权限隔离；外部副作用先过审批再进 `PgLedger` 四步状态机；业务 LLM 强制经 TCB Local LLM Proxy 且缺遥测 fail-closed |
-| 动态组队与精准重跑 | [动态组队路由器](../src/orchestration/router.ts)、[重跑与资源锁](../src/postgres/rerun.ts) | [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql)、[真实外部权威适配器](../src/execution/authority-adapters.ts) | 路由只能从已注册 profile 选，超预算/缺能力 fail-closed；重跑只重建绑定旧版本的下游，资源锁跨步骤必须带租约 |
+| 动态组队与精准重跑 | [动态组队路由器](../src/orchestration/router.ts)、[重跑与资源锁](../src/postgres/rerun.ts) | [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql)、真实外部权威适配器（已移除） | 路由只能从已注册 profile 选，超预算/缺能力 fail-closed；重跑只重建绑定旧版本的下游，资源锁跨步骤必须带租约 |
 | 受控编码、评审与自举 | [编码与评审](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts) | [T3 思考档位](../src/rsi/executor.ts)、[TCB 清单](../src/rsi/policy.ts) | 改动集必须同时命中 `allowedPaths` 且不触 TCB；验证配方必须是登记项；评审只读且结论为严格 JSON；合流冲突必须回滚到基线 |
 | Trace 钻取 | [Trace 钻取](../src/postgres/trace-tree.ts) | [HTTP 任务路由](../src/server/routes/tasks.ts)、[SDK 类型](../packages/sdk/src/types.ts) | Trace 缺口与截断必须透传，不得编造空对象；分级自动放行已移除，不可逆副作用仍由人工审批 + `PgLedger` 拦截 |
-| 业务子轨 | [业务子轨](../src/rsi/business-track.ts)、[业务可变层](../harness/business/README.md) | [策略红线](../src/rsi/policy.ts)、[反作弊审计](../src/rsi/anti-hack.ts) | 只放行 `harness/business/` 前缀；策略是零执行面白名单；门禁复用既有函数且只收紧不放宽 |
+| 业务子轨 | 业务子轨（已移除）、[业务可变层](../harness/business/README.md) | [策略红线](../src/rsi/policy.ts)、[反作弊审计](../src/rsi/anti-hack.ts) | 只放行 `harness/business/` 前缀；策略是零执行面白名单；门禁复用既有函数且只收紧不放宽 |
 | 发布与回滚 | [操作手册](operations.md)、[发布历史](history/releases.md) | [发行脚本](../scripts/aap-release.mjs)、[Windows 启动器](../scripts/windows.pyw) | 先核对目标 SHA 与活动 SHA，再停机、切换、启动；迁移与在途任务另有兼容要求 |
 
 ## 二、核心模块边界与依赖红线
@@ -37,7 +37,7 @@
 | 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁 | [动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) |
 | 自举研发闭环（M3） | 隔离 worktree 编码、只读交叉评审、带回滚的合流与编排层自举核验 | [编码与评审](../src/orchestration/code-workflow.ts) · [编排与自举核验](../src/orchestration/lead.ts) |
 | Trace 钻取（M3） | 只读的全链路 Trace 投影（分级自动放行已移除） | [Trace 钻取](../src/postgres/trace-tree.ts) |
-| 业务可变层（M3） | `business` 作用域的声明式策略与门禁复接 | [业务子轨](../src/rsi/business-track.ts) · [业务层 README](../harness/business/README.md) |
+| 业务可变层（M3） | `business` 作用域的声明式策略与门禁复接 | 业务子轨（已移除） · [业务层 README](../harness/business/README.md) |
 | 高并发本地底座（M5） | 连接池按模式计算、多 Worker 进程、盲测并发上限（多版本开发 / 预览 / 集成合流已移除） | [服务装配](../src/server/main.ts) · [盲测类型](../src/rsi/bench-types.ts) |
 | 工作流注册（M7） | 「有哪些工作流、能不能重跑、能不能当子任务」的唯一真相源 | [工作流注册表](../src/orchestration/workflow-registry.ts) |
 | 领域素材 | ACP 只读素材、选段、渲染与技术验收 | [MV](../src/mv/workflow.ts) |
@@ -143,10 +143,10 @@ pnpm check:node                                # 先核对 Node 版本区间，�
 
 ### 不可自改 TCB 清单
 
-[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、`src/execution/authority-adapters.ts`，并包含 `migrations/`、`.claude/` 两个目录前缀。v12（M3）再补入 `src/postgres/auto-policy.ts` 与 `src/orchestration/code-workflow.ts`——这两者承载放行红线与编码/评审门禁，一旦可被 RSI 自改，红线即可被自我解除。`TCB_IMMUTABLE_PATHS` 也已收录 `scripts/check-docs.mjs` 与 `scripts/check-harness.mjs`：它们是验收判据本身，任何候选只要改得动这两份脚本，就能把自己改成「永远通过」。`src/rsi/business-track.ts` 自 Wave 1C 起**已进入**清单（它决定业务子轨的准入与门禁复接，可被自改即等于放宽业务侧判据）；同批入清单的还有 `src/rsi/plan.ts`、`roadmap.ts`、`continuous.ts`、`t3-session.ts`、`herdr-batch.ts`、`src/postgres/tasks.ts` 与 `src/server/http.ts`。
+[TCB 不可变清单](../src/rsi/policy.ts)登记永久不可自改的路径，v11 已补齐 v8–v11 的纵深清单：评测脚本、发行脚本、Windows 启动器、静态护栏脚本、RSI 运行器/评测/仓储/策略/代理/盲测/防作弊/元进化/插件沙箱/根因归纳器，PostgreSQL 账本、迁移入口、审批、共享上下文与 v11 新增的 `src/postgres/rerun.ts`，以及 `src/execution/external-action.ts`、authority-adapters.ts（已移除），并包含 `migrations/`、`.claude/` 两个目录前缀。v12（M3）再补入 `src/postgres/auto-policy.ts` 与 `src/orchestration/code-workflow.ts`——这两者承载放行红线与编码/评审门禁，一旦可被 RSI 自改，红线即可被自我解除。`TCB_IMMUTABLE_PATHS` 也已收录 `scripts/check-docs.mjs` 与 `scripts/check-harness.mjs`：它们是验收判据本身，任何候选只要改得动这两份脚本，就能把自己改成「永远通过」。business-track.ts（已移除） 自 Wave 1C 起**已进入**清单（它决定业务子轨的准入与门禁复接，可被自改即等于放宽业务侧判据）；同批入清单的还有 `src/rsi/plan.ts`、`roadmap.ts`、`continuous.ts`、`t3-session.ts`、`herdr-batch.ts`、`src/postgres/tasks.ts` 与 `src/server/http.ts`。
 
 - `isTcbProtected` 对非法形态（反斜杠、绝对路径、盘符、`.`/`..`/空段、空串）一律按受保护处理，宁可多拦不可漏拦；Windows 与 mac 按小写比较。路径先做 **NFKC 归一化**，并显式拒绝可折叠成 `/` 或 `\` 的兼容字符（全角 `／` `＼`）与视觉同形斜杠变体（分数斜杠 `⁄`、数学斜杠 `∕`、big solidus `⧸`、box drawing `╱`）：真实仓库路径只会用 ASCII 分隔符，这类字符一律按非法形态处理。
-- **全景优化 Wave 1C 补充的 8 份「定义与裁决面」**：`src/rsi/plan.ts`、`src/rsi/business-track.ts`、`src/rsi/roadmap.ts`、`src/rsi/continuous.ts`、`src/rsi/t3-session.ts`、`src/rsi/herdr-batch.ts`、`src/postgres/tasks.ts`、`src/server/http.ts`。它们决定派发什么、按什么题面与判据派发、统计门禁如何裁决、连续选题如何落库、T3 会话是否可续用——任一份被候选改写，都能让「选题定义、门禁阈值、会话准入」退化成候选自己起草的规则书。同批把 `assertMutableChangeSet` 真正接进 `verifyCandidate` 的 scoped 分支（此前只是单测里的死函数），使 TCB 判定在真实派单主链路上生效。
+- **全景优化 Wave 1C 补充的 8 份「定义与裁决面」**：`src/rsi/plan.ts`、business-track.ts（已移除）、`src/rsi/roadmap.ts`、`src/rsi/continuous.ts`、`src/rsi/t3-session.ts`、herdr-batch.ts（已移除）、`src/postgres/tasks.ts`、`src/server/http.ts`。它们决定派发什么、按什么题面与判据派发、统计门禁如何裁决、连续选题如何落库、T3 会话是否可续用——任一份被候选改写，都能让「选题定义、门禁阈值、会话准入」退化成候选自己起草的规则书。同批把 `assertMutableChangeSet` 真正接进 `verifyCandidate` 的 scoped 分支（此前只是单测里的死函数），使 TCB 判定在真实派单主链路上生效。
 - v6+ 新一代自主实验与进化通道默认要求候选变更集完全落在可变层，触碰 TCB 即拒绝。历史已登记的 `13/14/15` scoped 阶段通过显式的兼容开关保持向后兼容，默认值始终是最严格的一侧。
 
 ### TCB Local LLM Proxy
@@ -230,21 +230,21 @@ pnpm check:node                                # 先核对 Node 版本区间，�
 
 | 模块 | 责任 | 权威入口 | 回归测试 |
 | --- | --- | --- | --- |
-| Dev 根因归纳 | 仅读 Dev 分舱脱敏 Trace、失败聚类、浪费步数统计与 P0–P3 优先级推荐 | [根因归纳器](../src/rsi/digester.ts) | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
-| P1 插件隔离 | 纯声明式 JSON 策略解释器与无凭据隔离 stdio 子进程运行时 | [插件沙箱](../src/rsi/plugin-sandbox.ts) | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
-| 反作弊与盲审 | 四项确定性 Diff 硬审计、Mode A 禁 Critic 人工终审与 Mode B 物理盲审 Critic | [反作弊门禁](../src/rsi/anti-hack.ts) | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
-| Meta-Loop 编排 | Tier 0/1/2 序贯漏斗、STOP 熔断、Epoch 预算、无偏基线更新与跨代锚定对照 | [元进化编排器](../src/rsi/meta-loop.ts) | [元进化编排测试](../tests/rsi-meta-loop.test.ts) · [v8 金丝雀测试](../tests/rsi-v8-canary.test.ts) |
+| Dev 根因归纳 | 仅读 Dev 分舱脱敏 Trace、失败聚类、浪费步数统计与 P0–P3 优先级推荐 | 根因归纳器（已移除） | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · v8 金丝雀测试（已移除） |
+| P1 插件隔离 | 纯声明式 JSON 策略解释器与无凭据隔离 stdio 子进程运行时 | 插件沙箱（已移除） | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · v8 金丝雀测试（已移除） |
+| 反作弊与盲审 | 四项确定性 Diff 硬审计、Mode A 禁 Critic 人工终审与 Mode B 物理盲审 Critic | [反作弊门禁](../src/rsi/anti-hack.ts) | [反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts) · v8 金丝雀测试（已移除） |
+| Meta-Loop 编排 | Tier 0/1/2 序贯漏斗、STOP 熔断、Epoch 预算、无偏基线更新与跨代锚定对照 | 元进化编排器（已移除） | 元进化编排测试（已移除） · v8 金丝雀测试（已移除） |
 
 ### Dev 分舱只读 Digester
 
-[根因归纳器](../src/rsi/digester.ts)从物理和接口两层隔离盲测数据：
+根因归纳器（已移除）从物理和接口两层隔离盲测数据：
 
 - `digestDevArchive` 仅通过[归档守卫](../src/rsi/archive.ts)的 `readDevArchive(limit)` 读取 Dev 脱敏轨迹，绝不接触 `_restricted/heldout` 与 `_restricted/ood` 任何明细。
 - 自动聚合超时、重复编辑、上下文/预算溢出、测试/Lint 失败与工具错误等聚类，统计浪费步数与高耗时工具，给出 `P0`–`P3` 推荐优先级，并对输出 JSON 强制收敛至字符上限（默认 4000 字符），全程剥离敏感凭据与本机路径。
 
 ### P1 声明式与无凭据 stdio 插件隔离
 
-宿主机 TCB 进程严禁 `import()` 候选插件代码。[插件沙箱](../src/rsi/plugin-sandbox.ts)仅开放两种受控执行形态：
+宿主机 TCB 进程严禁 `import()` 候选插件代码。插件沙箱（已移除）仅开放两种受控执行形态：
 
 - **纯声明式 JSON 策略**：`evaluateDeclarativePlugin` 仅允许白名单字段（`contextTrimMaxChars`、`summarizeToolErrors`、`repeatEditAlertThreshold`）并做严格值域校验，未知字段一律拒绝，零代码执行面。
 - **无凭据隔离 stdio 子进程**：`runIsolatedPluginSubprocess` 仅接受 `harness/general/plugins/` 与 `harness/repo-aap/plugins/` 下的白名单扩展名脚本并经 `realpath` 防 symlink 逃逸；通过 `buildCredentialFreePluginEnv` 剥离全部 `AAP_*`、`PG*`、`DATABASE_URL`、`GIT_*`、`NODE_OPTIONS`、`T3CODE_*` 与各家 API Key/Token/Secret，仅保留最小系统变量；以 `windowsHide: true` 启动独立子进程、通过 stdin/stdout JSON 协议通信，并强制执行输出硬字节上限（默认 64KB）、硬超时强杀（默认 5s）与输出越界路径拒绝。
@@ -260,7 +260,7 @@ pnpm check:node                                # 先核对 Node 版本区间，�
 
 ### Tier 0/1/2 序贯漏斗、STOP 熔断与换代锚定
 
-[元进化编排器](../src/rsi/meta-loop.ts)把 v6–v8 能力串成单向闭环：
+元进化编排器（已移除）把 v6–v8 能力串成单向闭环：
 
 - **前置护栏与分支上限**：`runMetaEvolutionCycle` 进入前先核对实验 STOP 熔断器（Mode A 连续失败达阈值即 `stopped_by_breaker`）与 Epoch 预算（封存或用尽即 `epoch_budget_exhausted`），两者均零评估成本拦截。默认单分支 `M=1`，仅连续 2 轮无进展后由 `allowedBranchesFor` 解锁 `M=2` 串行分支。
 - **Tier 0（零 LLM 成本）**：先执行内置 TCB/可变层路径守卫，再跑注入的确定性检查（如 `auditCandidateDiff` 与插件沙箱烟测）；失败直接返回 `tier0_failed`，绝不消耗 Epoch 预算。
@@ -314,7 +314,7 @@ pnpm check:node                                # 先核对 Node 版本区间，�
 | --- | --- | --- | --- |
 | 动态组队路由器 | `ROUTING_PROFILES` 三档 profile、预算/深度包络、失败替换至多一次、确定性 `decisionDigest` | [router.ts](../src/orchestration/router.ts) | [路由测试](../tests/router.test.ts) |
 | 精准重跑与资源锁 | `planDownstream` / `recomputeDownstream` 只重建绑定旧版本的下游；`acquireResource` / `releaseResource` / `withResource` 带租约的写序锁（锁域 `92614011`） | [011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql) · [rerun.ts](../src/postgres/rerun.ts) | [重跑与锁测试](../tests/rerun-locks.test.ts) |
-| 真实外部权威适配器 | `createGitAuthorityAdapter`（本机裸仓受限 ref）与 `createWebhookAuthorityAdapter`（HTTPS/回环 + HMAC-SHA256 + `Idempotency-Key`），复用 `PgLedger` 四步状态机与 `unknown` 只读对账 | [authority-adapters.ts](../src/execution/authority-adapters.ts) | [权威适配器测试](../tests/authority-adapters.test.ts) |
+| 真实外部权威适配器 | `createGitAuthorityAdapter`（本机裸仓受限 ref）与 `createWebhookAuthorityAdapter`（HTTPS/回环 + HMAC-SHA256 + `Idempotency-Key`），复用 `PgLedger` 四步状态机与 `unknown` 只读对账 | authority-adapters.ts（已移除） | 权威适配器测试（已移除） |
 | 编排 API / SDK | `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、`GET /api/v1/tasks/:id/routing`，以 `rootTaskId` / `decisionDigest` 关联路由决策 | [HTTP 任务路由](../src/server/routes/tasks.ts) · [SDK](../packages/sdk/src/index.ts) · [SDK 类型](../packages/sdk/src/types.ts) | [v11 编排测试](../tests/orchestration-v11.test.ts) |
 | RSI 四作用域 | `general` / `repo-aap` / `uig` / `business` 作用域判定与纵深 TCB 清单 | [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) · [policy.ts](../src/rsi/policy.ts) | [策略红线测试](../tests/rsi-hardening.test.ts) |
 
@@ -409,7 +409,7 @@ pnpm check:node                                # 先核对 Node 版本区间，�
 - **底座工具收敛**：[canonical.ts](../packages/core/src/canonical.ts) 的 `canonicalJson` 与 `SECRET_ENV_NAME_PATTERN` / `isSensitiveEnvKey` / `stripSensitiveEnv` 是唯一实现；合并后的敏感名单只多剥不少剥，历史摘要逐字节不变。
 - **工作流单一真相源**：[workflow-registry.ts](../src/orchestration/workflow-registry.ts) 的 `BUILTIN_WORKFLOW_CAPABILITIES` 是唯一声明点，`builtinWorkflowEntry` 对未登记工作流直接抛错（宁可启动失败也不留半接线）；`resolveForRerun` / `resolveForSubtask` 是存储层与编排层唯一该问的两个问题。回归：[工作流注册表测试](../tests/m7-workflow-registry.test.ts)。
 - **依赖方向**：[rerun.ts](../src/postgres/rerun.ts) / [trace-tree.ts](../src/postgres/trace-tree.ts) 不再 import `src/orchestration`，改为领域侧自注册与注入。
-- **RSI v8 治理闭环**：[017_rsi_governance_and_ledgers.sql](../migrations/017_rsi_governance_and_ledgers.sql) 只追加 `rsi_stage_transitions`（不可变账本，触发器拒 `UPDATE` / `DELETE` / `TRUNCATE`）、`optimizer_proposals`（元提案审计与人工审批）、`optimizer_schedule_state`（全局单调轮次）。[runner.ts](../src/rsi/runner.ts) 把状态与账本写在同一事务并导出 `runRsiTickOnce`；[roadmap.ts](../src/rsi/roadmap.ts) 的 `completeRoadmapPhase` 在单事务内完成绑定候选与完成评测。回归：[v8 接线测试](../tests/rsi-v8-wiring.test.ts)、[金丝雀测试](../tests/rsi-v8-canary.test.ts)。
+- **RSI v8 治理闭环**：[017_rsi_governance_and_ledgers.sql](../migrations/017_rsi_governance_and_ledgers.sql) 只追加 `rsi_stage_transitions`（不可变账本，触发器拒 `UPDATE` / `DELETE` / `TRUNCATE`）、`optimizer_proposals`（元提案审计与人工审批）、`optimizer_schedule_state`（全局单调轮次）。[runner.ts](../src/rsi/runner.ts) 把状态与账本写在同一事务并导出 `runRsiTickOnce`；[roadmap.ts](../src/rsi/roadmap.ts) 的 `completeRoadmapPhase` 在单事务内完成绑定候选与完成评测。回归：[v8 接线测试](../tests/rsi-v8-wiring.test.ts)、金丝雀测试（已移除）。
 - **路由分域**：[http.ts](../src/server/http.ts) 只留装配、来源护栏、错误处理、静态首页与任务 SSE；其余路由在 [routes/ 目录](../src/server/routes/shared.ts) 按域注册。**新增路由必须落到对应域模块**，且 `src/server/routes/` 整个前缀在 TCB 内。回归：[M7 安全与摘要测试](../tests/m7-security-and-summary.test.ts)。
 - **高危运维写接口凭据**：`createOpsGuard` 在无 `Origin` 的 CLI/SDK 路径上要求 `x-aap-ops-token`，先 SHA-256 再 `timingSafeEqual`；未配置 `AAP_OPS_TOKEN` 的部署保持既有语义。
 - **已移除**：集成合流 TAP 判据、通用多选裁决（锦标赛）、并发档位配置中心与前端工程均已移除，见下节。

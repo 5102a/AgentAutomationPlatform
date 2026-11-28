@@ -81,13 +81,13 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 | --- | --- | --- | --- |
 | `v11a-router` | ① | `src/orchestration/router.ts`、`tests/router.test.ts` | 纯函数选型：三档 profile、预算/深度包络、失败替换至多一次、`decisionDigest` 确定性、非法输入 fail-closed；零数据库依赖；回归覆盖「同输入同摘要」「超预算不静默降档」「能力缺失报错」 |
 | `v11b-rerun-locks` | ② | `migrations/011_rerun_and_resource_locks.sql`、`src/postgres/migrate.ts`、`src/postgres/rerun.ts`、`tests/rerun-locks.test.ts` | 只追加迁移；`recomputeDownstream` 只重建绑定旧版本的下游且顺序稳定；资源锁幂等获取、租约失效自动释放、并发互斥；隔离 PG 回归全绿 |
-| `v11c-authority-adapters` | ③ | `src/execution/authority-adapters.ts`、`tests/authority-adapters.test.ts` | Git 裸仓与 Webhook 两适配器，复用既有四步状态机；真实撤权拒绝、超时 `unknown` 二次调用只对账、HMAC 与幂等键校验；真实 `git` 与本机回环 HTTP 实测 |
+| `v11c-authority-adapters` | ③ | authority-adapters.ts（已移除）、authority-adapters.test.ts（已移除） | Git 裸仓与 Webhook 两适配器，复用既有四步状态机；真实撤权拒绝、超时 `unknown` 二次调用只对账、HMAC 与幂等键校验；真实 `git` 与本机回环 HTTP 实测 |
 
 **Wave 1 + Wave 1.5 修复收口（2026-11-21）**，实际契约与验收结果：
 
 - [router.ts](../src/orchestration/router.ts)：`ROUTING_PROFILES` 三档（`economy` / `balanced` / `deep`，附 `modelTier` 与单任务成本上限）、`parseRoutingInput` / `acceptsRoutingInput`、`routePlan` / `routeSubtask`、`selectReplacement`。Wave 1.5 修正了四项关键语义：① 计划级 `totalCostMinor` / `totalSteps` 与单任务均强制 fail-closed（超预算抛 `RoutingBudgetError`，不静默放行）；② 深度按子任务自身 `requiredDepth`（默认 1）判定，`budget.maxDepth` 严格作为上限而非最小要求；③ `selectReplacement` 严禁对 `budget_exceeded` 升档且升档校验预算包络；④ 否决原因一律给出具体信号。[测试](../tests/router.test.ts)全覆盖。
 - [rerun.ts](../src/postgres/rerun.ts) 与 [011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql)：`planDownstream` 探测至 `MAX_RERUN_DEPTH + 1`（超 10 层显式抛 `TaskConflict`，不静默截断）；`recomputeDownstream` 前置校验所有候选工作流避免半截重跑，中段节点被跳过（`delivered`/`rejected`/`in-flight`）时其更深下游显式标 `upstream-skipped` 不产生幽灵版本，并用行锁复查收敛 `in-flight` 竞态；资源锁支持续租、过期抢占、幂等释放（锁域 `92614011`）。[测试](../tests/rerun-locks.test.ts)全覆盖。
-- [authority-adapters.ts](../src/execution/authority-adapters.ts)：`createGitAuthorityAdapter`（默认 `dry-run`，live 仅写本机裸仓 ref；Wave 1.5 修复 `inspect()` 必须核对回读 commit 与请求目标一致否则返 `unknown` 禁止误结算，并优先解析绝对 `gitPath`）与 `createWebhookAuthorityAdapter`（默认 `dry-run`，live 仅 `https:` 或回环，HMAC-SHA256 + `Idempotency-Key`）。[测试](../tests/authority-adapters.test.ts)全覆盖。
+- authority-adapters.ts（已移除）：`createGitAuthorityAdapter`（默认 `dry-run`，live 仅写本机裸仓 ref；Wave 1.5 修复 `inspect()` 必须核对回读 commit 与请求目标一致否则返 `unknown` 禁止误结算，并优先解析绝对 `gitPath`）与 `createWebhookAuthorityAdapter`（默认 `dry-run`，live 仅 `https:` 或回环，HMAC-SHA256 + `Idempotency-Key`）。测试（已移除）全覆盖。
 - [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 与 [policy.ts](../src/rsi/policy.ts)：补齐 v8–v11 `TCB_IMMUTABLE_PATHS` 纵深清单，并将 `rsi_candidates.scope_layer` 扩展至 `general` / `repo-aap` / `uig` / `business`。
 
 ### Wave 2（两路，依赖 Wave 1 接口）

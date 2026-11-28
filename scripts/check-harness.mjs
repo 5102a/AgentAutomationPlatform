@@ -582,7 +582,7 @@ const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'desktop_trace',
   'aap capabilities',
   'aap run',
-  'aap batch',
+  'aap deliver',
   'aap preset',
   'aap memory',
   'aap doctor',

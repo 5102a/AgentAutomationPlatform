@@ -99,7 +99,7 @@ v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：[基�
 
 ### 元进化闭环与反作弊运维
 
-v8 新增四个服务端模块以收口 Track B 元进化闭环：[根因归纳器](../src/rsi/digester.ts)、[插件沙箱](../src/rsi/plugin-sandbox.ts)、[反作弊门禁](../src/rsi/anti-hack.ts)与[元进化编排器](../src/rsi/meta-loop.ts)，对应回归与跨模块验收测试为[反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts)、[元进化编排测试](../tests/rsi-meta-loop.test.ts)与[v8 金丝雀测试](../tests/rsi-v8-canary.test.ts)（均已登记在 `package.json` 的 `test` 清单末尾）。
+v8 新增四个服务端模块以收口 Track B 元进化闭环：根因归纳器（已移除）、插件沙箱（已移除）、[反作弊门禁](../src/rsi/anti-hack.ts)与元进化编排器（已移除），对应回归与跨模块验收测试为[反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts)、元进化编排测试（已移除）与v8 金丝雀测试（已移除）（均已登记在 `package.json` 的 `test` 清单末尾）。
 
 - **Dev 只读归纳与单向信息流**：生成候选前通过 `digestDevArchive` 归纳 Dev 分舱脱敏 Trace（默认 4000 字符上限），它只读 `dev` 分区，严禁任何环节向 Proposer 或 Digester 暴露 `_restricted/heldout` 与 `_restricted/ood` 明细；盲测结果落盘后仅通过低比特聚合摘要 `summaries/<partition>/` 对外报告。
 - **P1 插件隔离运维**：候选中间件插件只允许声明式 JSON 白名单配置（`evaluateDeclarativePlugin`）或位于 `harness/general/plugins/` 下的无凭据隔离 stdio 子进程（`harness/repo-aap/plugins/` 目录已移除，该作用域当前没有插件）（`runIsolatedPluginSubprocess`）。严禁宿主机 `import()` 候选插件；子进程剥离 `AAP_*`、`PG*`、`DATABASE_URL`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`T3CODE_HOME` 等全部凭据，并受 64KB 输出上限、5s 超时强杀与 `windowsHide: true` 约束。
@@ -141,7 +141,7 @@ pythonw.exe scripts/windows.pyw release uig-rollback
 
 ### M3 受控编码与 Trace 钻取运维
 
-M3（v12）新增受控编码/评审工作流、只读 Trace 钻取与业务子轨（分级自动放行已移除）。对应回归（[编码与评审批次测试](../tests/code-workflow.test.ts)、[Trace 钻取测试](../tests/trace-tree.test.ts)、[业务子轨测试](../tests/rsi-business-track.test.ts)、[自举闭环测试](../tests/self-hosting.test.ts)、[API/SDK 测试](../tests/m3-api-sdk.test.ts)、[并发与恢复压测](../tests/midstate-stress.test.ts)）均登记在 [package.json](../package.json) 的 `test` 清单里。
+M3（v12）新增受控编码/评审工作流、只读 Trace 钻取与业务子轨（分级自动放行已移除）。对应回归（[编码与评审批次测试](../tests/code-workflow.test.ts)、[Trace 钻取测试](../tests/trace-tree.test.ts)、业务子轨测试（已移除）、[自举闭环测试](../tests/self-hosting.test.ts)、[API/SDK 测试](../tests/m3-api-sdk.test.ts)、[并发与恢复压测](../tests/midstate-stress.test.ts)）均登记在 [package.json](../package.json) 的 `test` 清单里。
 
 **受控编码与评审的环境变量**（[服务装配](../src/server/main.ts) 与[编码与评审模块](../src/orchestration/code-workflow.ts) 逐项）：
 
@@ -185,7 +185,7 @@ GET /api/v1/tasks/:id/trace-tree?maxDepth=<1..16>&maxNodes=<1..200>
 
 **业务子轨**
 
-- `business` 作用域目录为 [harness/business/](../harness/business/README.md)，当前有 README、`policies/structured-brief-policy.json`（候选档，`maxBulletCount: 7` / `maxSummaryChars: 1600`）与 `checklists/structured-brief-checklist.md`；`business-epoch-001` 业务子轨候选已通过四层门禁（确定性补丁审计 + 统计门禁的锚定 / Holdout 配对 / OOD 非劣 / 成本包络）与跨家族 Mode B 盲审后落入本目录。`src/rsi/business-track.ts` 已实现策略解析、补丁审计与统计门禁复接，但**尚未接入 `src/server`**：没有 HTTP 端点，也没有专用环境变量。
+- `business` 作用域目录为 [harness/business/](../harness/business/README.md)，当前有 README、`policies/structured-brief-policy.json`（候选档，`maxBulletCount: 7` / `maxSummaryChars: 1600`）与 `checklists/structured-brief-checklist.md`；`business-epoch-001` 业务子轨候选已通过四层门禁（确定性补丁审计 + 统计门禁的锚定 / Holdout 配对 / OOD 非劣 / 成本包络）与跨家族 Mode B 盲审后落入本目录。business-track.ts（已移除） 已实现策略解析、补丁审计与统计门禁复接，但**尚未接入 `src/server`**：没有 HTTP 端点，也没有专用环境变量。
 - 静态守卫：`node scripts/check-harness.mjs` 的 `checkBusinessHarnessScope` 禁止 `harness/business/` 内出现 `src/`、`packages/`、`.agents/skills/` 前缀；摘要里单独打印业务层文件数。
 - 题库与预算（`.local/rsi-bench/business-epoch-001/` 与独立 `rsi_epoch_budgets` 行）须在跑真实晋级前另行布置，尚未登记。
 
@@ -235,7 +235,7 @@ pnpm run migration-check                         # 同一条命令
 
 **领域插件（已移除）**
 
-v13 的领域插件注册中心（`src/plugins/`、`plugins/` 根与 `GET /api/v1/plugins`）已随 `975bc96` 移除，`AAP_PLUGINS_DIR` 不再被读取。RSI 侧的插件沙箱（`src/rsi/plugin-sandbox.ts`）仍然存在，但它只服务候选变更的隔离执行，与已移除的领域插件注册中心不是同一套东西。
+v13 的领域插件注册中心（`src/plugins/`、`plugins/` 根与 `GET /api/v1/plugins`）已随 `975bc96` 移除，`AAP_PLUGINS_DIR` 不再被读取。RSI 侧的插件沙箱（plugin-sandbox.ts（已移除））仍然存在，但它只服务候选变更的隔离执行，与已移除的领域插件注册中心不是同一套东西。
 
 **多轨优化器**
 

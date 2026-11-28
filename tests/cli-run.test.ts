@@ -639,11 +639,9 @@ test('aap preset 全生命周期、aap run --preset / --spec 与 aap task retry 
   }
 });
 
-test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错隔离）', async () => {
-  const workDir = await mkdtemp(join(tmpdir(), 'aap-batch-test-'));
-  const batchFile = join(workDir, 'batch.json');
+test('aap capabilities --json、preset capture 与 memory 自动注入', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-cap-test-'));
   const presetsDir = join(workDir, 'presets');
-  // batch 内部复用 executeSingleRunSpec，收口后默认写经验：隔离到临时库，避免污染宿主记忆库
   const env = { ...process.env, AAP_PRESETS_DIR: presetsDir, AAP_MEMORY_FILE: join(workDir, 'memories.json') };
 
   try {
@@ -660,14 +658,7 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
     assert.equal(capJson.schemaVersion, 1);
     assert.ok(capJson.workflows.some(w => w.id === 'agent.general-delivery.v1'));
     assert.ok(capJson.mcp.some(m => m.name === 'aap_browser_use'));
-    assert.ok(capJson.entryCommands.batch);
-
-    // 2. aap batch 并发执行 3 条（2 条成功自动验收 + 1 条故意指定不存在工作流触发单条容错隔离）
-    await writeFile(batchFile, JSON.stringify([
-      { goal: '修复空值校验', paths: ['src/cli'] },
-      { goal: '调研竞品并输出报告文档', workflow: 'agent.general-delivery.v1' },
-      { goal: '故意失败项', workflow: 'non.existent.v1' },
-    ]));
+    assert.ok(capJson.entryCommands.deliver);
 
     let seq = 0;
     const statusById = new Map<string, TaskDetail['task']['status']>();
@@ -698,27 +689,7 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
       },
     } as unknown as AapClient;
 
-    const batchIo = capture();
-    const batchCode = await runCli(
-      ['batch', '--from', batchFile, '--concurrency', '2', '--auto-accept', '--json'],
-      { env, client: batchClient, stdout: batchIo.stdout, stderr: batchIo.stderr },
-    );
-    assert.equal(batchCode, 0, batchIo.err);
-    const batchJson = JSON.parse(batchIo.out) as {
-      total: number;
-      succeeded: number;
-      failed: number;
-      items: Array<{ ok: boolean; status: string; autoAccepted?: boolean; error?: string }>;
-    };
-    assert.equal(batchJson.total, 3);
-    assert.equal(batchJson.succeeded, 2);
-    assert.equal(batchJson.failed, 1);
-    assert.equal(batchJson.items[0]?.autoAccepted, true);
-    assert.equal(batchJson.items[1]?.autoAccepted, true);
-    assert.equal(batchJson.items[2]?.ok, false);
-    assert.match(batchJson.items[2]?.error ?? '', /不存在/);
-
-    // 3. aap preset capture --from-task 自动剥离一次性 baseCommit，保留可复用 paths/stageEffort/acceptance
+    // 2. aap preset capture --from-task 自动剥离一次性 baseCommit，保留可复用 paths/stageEffort/acceptance
     const captureClient = {
       async getTask() {
         return makeFakeTaskDetail({
