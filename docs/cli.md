@@ -58,7 +58,7 @@ aap health [--json]
 aap doctor [--fix] [--json]
 aap version [--local | --all] [--json]
 aap update [status | check | apply | rollback] [options] [--json]
-aap trace [list | analyze] [--source workflow|browser|desktop|all] [--days N] [--limit N] [--json]
+aap trace [list | analyze] [--source workflow|browser|desktop|all] [--days N] [--limit N] [--emit-plan <file.json>] [--plan-workflow <id>] [--json]
 aap observability [--json]
 aap workbench [--json]
 aap workflow list [--local|--all] [--json]
@@ -97,6 +97,30 @@ aap workflow route "<目标描述>" [--workflow <id>] [--json]
 | `chain[].key` / `instance` / `model` / `effort` / `role` / `instanceReady` | T3 参考号、实例名、模型、思考强度、`primary`/`backup` 与实例就绪状态 |
 
 退出码：目标为空且未传 `--workflow`、指定的工作流不存在、或目录中没有可路由的已启用工作流，一律按用法错误退出 `2`；正常诊断（含 `ready=false`）退出 `0`，缺失项从回执读取而不是看退出码。
+
+#### Trace 分析到自改进派单：`aap trace analyze --emit-plan <file.json>`
+
+`aap trace analyze` 只诊断不行动，真正的闭环要有人把结论翻译成 `aap deliver` 的 DAG 计划。`--emit-plan` 把这一步固化下来：
+
+```bash
+aap trace analyze --days 7 --emit-plan ./.local/trace-deliver-plan.json --json
+aap deliver --plan ./.local/trace-deliver-plan.json --integrate --json
+```
+
+计划基于与分析完全相同的记录集合（同样受 `--source` / `--days` / `--workflow` / `--status` 过滤）；MCP 轨迹的失败聚类以工具名作为 `stepKey`。生成过程不连接服务端、不派单。
+
+| 维度 | 规则 |
+| --- | --- |
+| 节点来源 | 依次取**高频失败根因**（`topFailureReasons`，按次数降序）→ **慢工作流**（`slowSteps`，P95 ≥ 300s）→ **backup 降级热点**（同一 Provider/模型降级 ≥ 2 次） |
+| 节点数量 | 最多 3 个，`id` 依次为 `fix-1..fix-N`，节点间无依赖（可并行），每个高频问题单独成节点 |
+| 节点内容 | `title` 指出问题；`goal` 写明问题证据（次数、步骤、样本任务短 ID、最近错误）与最小可行修复方向；`acceptance` 给出可核对判据 |
+| 工作流 | 缺省 `agent.code-quick-fix.v1`，可用 `--plan-workflow <id>` 覆盖 |
+| 空分析兜底 | 无失败聚类、无慢工作流、无降级热点时生成**一个**「基线巡检与性能基线巩固」节点，保证产物始终是合法计划 |
+| 合法性 | 生成结果经 `validateDeliverPlan` 校验后才落盘；`--emit-plan` 自动递归创建父目录 |
+| 回执 | `--json` 额外带 `emittedPlanFile`（绝对路径）与 `emittedPlan`（完整计划对象），其余分析字段不变 |
+| 退出码 | `--emit-plan` 为空（含只写标志不带值）按用法错误退出 `2`，且不会先跑分析 |
+
+`src/cli/trace-plan.ts` 同时导出 `topFailureReasons` / `slowSteps` / `providerBackupFailures`，供脚本直接消费分析结论而不解析终端文本。
 
 #### 经验记忆库：自动注入与收口提炼
 

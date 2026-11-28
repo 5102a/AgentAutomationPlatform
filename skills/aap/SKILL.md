@@ -162,7 +162,7 @@ aap task decide <taskId> --decision accept --json
 - `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
 - `aap service start | stop | restart | check-config --json`：启停或一键重启本机 AAP 服务。
-- `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议；可直接派发 `agent.trace-optimize.v1` 进行定期自迭代。
+- `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 [--emit-plan <file.json>] [--plan-workflow <id>] --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议。`--emit-plan <file.json>` 把高频失败根因、慢工作流（P95 ≥ 300s）与 backup 降级热点翻译成可直接 `aap deliver --plan <file.json>` 执行的合法 DAG 计划（最多 3 个节点，`id` 为 `fix-1..fix-N`，节点工作流缺省 `agent.code-quick-fix.v1` 可用 `--plan-workflow` 覆盖，无异常时生成一个基线巡检与性能基线巩固节点），自动递归建父目录；回执带 `emittedPlanFile` 与 `emittedPlan`，空路径退出 `2`。也可以直接派发 `agent.trace-optimize.v1` 做定期自迭代。
 
 ### 工作流目录管理与创建自定义本地 Workflow
 

@@ -32,6 +32,13 @@ import {
   pruneMemories,
   recordMemoryOutcome,
 } from '../src/cli/memory-store.ts';
+import {
+  buildDeliverPlanFromTraceAnalysis,
+  providerBackupFailures,
+  slowSteps,
+  topFailureReasons,
+  TRACE_PLAN_DEFAULT_WORKFLOW,
+} from '../src/cli/trace-plan.ts';
 
 const exec = promisify(execFile);
 
@@ -1914,3 +1921,189 @@ test('aap workflow route：按目标自动路由、--workflow 显式指定、T3 
   }
 });
 
+
+test('buildDeliverPlanFromTraceAnalysis：高频根因/慢工作流/降级热点生成合法计划，空分析兜底基线节点', () => {
+  const analysis = {
+    totalTraces: 12,
+    delivered: 6,
+    failed: 5,
+    windowDays: 7,
+    failureClusters: [
+      { category: 'timeout', stepKey: 'design', count: 2, sampleTaskIds: ['aaaaaaaa-1111-4111-8111-111111111111'], sampleError: 'step timed out' },
+      { category: 'quota_or_rate_limit', stepKey: 'quick', count: 4, sampleTaskIds: ['bbbbbbbb-2222-4222-8222-222222222222'], sampleError: 'HTTP 429' },
+      { category: 'git_or_scope_guard', stepKey: 'develop', count: 1, sampleTaskIds: [], sampleError: '越出 allowedPaths' },
+      { category: 'receipt_or_acceptance', stepKey: 'review', count: 3, sampleTaskIds: ['cccccccc-3333-4333-8333-333333333333'], sampleError: '回执缺少 criteria' },
+    ],
+    providerBackupFailures: [
+      { provider: 'codex', model: 'gpt-6.2-sol', count: 3, sampleError: '429' },
+      { provider: 'claude', model: 'opus', count: 1, sampleError: 'single blip' },
+    ],
+    byWorkflow: [
+      { workflow: 'agent.code-quick-fix.v1', total: 5, failed: 2, p95DurationMs: 420_000, avgDurationMs: 210_000 },
+      { workflow: 'agent.code-delivery.v1', total: 4, failed: 1, p95DurationMs: 90_000, avgDurationMs: 60_000 },
+    ],
+    recommendations: [
+      '步骤 quick 出现 4 次限流/额度不足，建议检查主/备 Provider 顺序或降低该阶段并发/思考强度。',
+      '工作流 agent.code-quick-fix.v1 P95 耗时达 420s，建议对可并发检查项使用 DeepSeek 4.1 Flash（90 并发）或降低非关键阶段思考强度。',
+    ],
+  };
+
+  // 1. 三个纯函数按各自阈值筛选并排序
+  assert.deepEqual(topFailureReasons(analysis, 3).map(c => c.stepKey), ['quick', 'review', 'design']);
+  assert.deepEqual(slowSteps(analysis).map(w => w.workflow), ['agent.code-quick-fix.v1']);
+  assert.deepEqual(providerBackupFailures(analysis).map(b => `${b.provider}/${b.model}`), ['codex/gpt-6.2-sol']);
+
+  // 2. 生成计划必须直接通过 validateDeliverPlan，且最多 3 个独立节点 fix-1..fix-3
+  const plan = buildDeliverPlanFromTraceAnalysis(analysis);
+  const validated = validateDeliverPlan(plan);
+  assert.equal(validated.order.length, 3);
+  assert.deepEqual(plan.nodes.map(n => n.id), ['fix-1', 'fix-2', 'fix-3']);
+  for (const node of plan.nodes) {
+    assert.equal(node.workflow, TRACE_PLAN_DEFAULT_WORKFLOW);
+    assert.deepEqual(node.dependsOn, []);
+    assert.ok(node.goal.length > 0);
+    assert.ok((node.acceptance ?? []).length >= 2);
+  }
+  // 节点按高频优先录取：限流（4 次）→ 回执（3 次）→ 超时（2 次），1 次的 git 越界与慢工作流/降级让位
+  assert.match(plan.nodes[0]!.goal, /quota_or_rate_limit/);
+  assert.match(plan.nodes[0]!.goal, /并发|Provider/);
+  assert.match(plan.nodes[1]!.goal, /receipt_or_acceptance/);
+  assert.match(plan.nodes[2]!.goal, /timeout/);
+  assert.match(plan.nodes[0]!.goal, /bbbbbbbb/, '样本任务以短 ID 引用');
+  assert.equal(plan.goal?.includes('[Trace 优化建议]'), true);
+
+  // 3. 工作流覆盖、maxNodes 上限与 allowedPaths 透传
+  const narrowed = buildDeliverPlanFromTraceAnalysis(analysis, {
+    workflow: 'agent.code-delivery.v1',
+    maxNodes: 1,
+    allowedPaths: ['src', 'src', ' docs '],
+    repository: 'AgentAutomationPlatform',
+    baseCommit: 'a'.repeat(40),
+  });
+  assert.equal(narrowed.nodes.length, 1);
+  assert.equal(narrowed.nodes[0]!.workflow, 'agent.code-delivery.v1');
+  assert.deepEqual(narrowed.nodes[0]!.allowedPaths, ['src', 'docs']);
+  assert.equal(narrowed.repository, 'AgentAutomationPlatform');
+  assert.equal(narrowed.baseCommit, 'a'.repeat(40));
+  assert.throws(() => buildDeliverPlanFromTraceAnalysis(analysis, { maxNodes: 4 }), /1\.\.3/);
+  assert.throws(() => buildDeliverPlanFromTraceAnalysis(analysis, { maxNodes: 0 }), /1\.\.3/);
+
+  // 4. 无异常/建议时仍生成一个合法基线节点（id 仍从 fix-1 起）
+  for (const emptyAnalysis of [
+    { totalTraces: 0, delivered: 0, failed: 0, windowDays: null },
+    { totalTraces: 3, delivered: 3, failed: 0, windowDays: 30, failureClusters: [], byWorkflow: [{ workflow: 'x', total: 3, p95DurationMs: 1000 }], providerBackupFailures: [], recommendations: ['近期全部归档任务运行健康，无显著失败聚集或降级热点。'] },
+  ]) {
+    const baseline = buildDeliverPlanFromTraceAnalysis(emptyAnalysis);
+    assert.equal(baseline.nodes.length, 1);
+    assert.equal(baseline.nodes[0]!.id, 'fix-1');
+    assert.equal(baseline.nodes[0]!.title, '基线巡检与性能基线巩固');
+    assert.match(baseline.nodes[0]!.goal, /基线巡检|未发现显著失败聚集/);
+    assert.match(baseline.goal ?? '', /自动生成的自改进交付计划/);
+    assert.doesNotThrow(() => validateDeliverPlan(baseline));
+  }
+
+  // 5. 只有慢工作流 / 只有降级热点时也能落到对应节点类型
+  const slowOnly = buildDeliverPlanFromTraceAnalysis({ byWorkflow: [{ workflow: 'slow.wf', total: 2, p95DurationMs: 600_000 }] });
+  assert.equal(slowOnly.nodes[0]!.id, 'fix-1');
+  assert.match(slowOnly.nodes[0]!.title ?? '', /慢节点优化：slow\.wf/);
+  const backupOnly = buildDeliverPlanFromTraceAnalysis({ providerBackupFailures: [{ provider: 'p', model: 'm', count: 2 }] });
+  assert.match(backupOnly.nodes[0]!.title ?? '', /降级热点：p\/m/);
+  assert.doesNotThrow(() => validateDeliverPlan(backupOnly));
+});
+
+test('aap trace analyze --emit-plan：递归落盘合法计划、JSON 回执带 emittedPlanFile/emittedPlan、空路径退出 2', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-trace-plan-'));
+  const traceRoot = join(workDir, 'trace-archive');
+  const env = { ...process.env, AAP_TRACE_ARCHIVE_ROOT: traceRoot };
+  const run = (argv: readonly string[], runEnv: NodeJS.ProcessEnv = env) => {
+    const io = capture();
+    return runCli(argv, { env: runEnv, stdout: io.stdout, stderr: io.stderr })
+      .then(code => ({ code, out: io.out, err: io.err }));
+  };
+
+  try {
+    await mkdir(join(traceRoot, 'dev'), { recursive: true });
+    await writeFile(join(traceRoot, 'dev', 'trace-a.json'), JSON.stringify({
+      rootTaskId: '11111111-1111-4111-8111-111111111111',
+      nodes: [{
+        taskId: '11111111-1111-4111-8111-111111111111',
+        workflow: 'agent.code-quick-fix.v1',
+        status: 'failed',
+        updatedAt: new Date().toISOString(),
+        execution: { totalDurationMs: 45_000, retryCount: 1, deferCount: 0 },
+        steps: [{ key: 'quick', status: 'failed', error: 'HTTP 429 rate limit exceeded' }],
+      }],
+    }), 'utf8');
+    await writeFile(join(traceRoot, 'dev', 'trace-b.json'), JSON.stringify({
+      rootTaskId: '22222222-2222-4222-8222-222222222222',
+      nodes: [{
+        taskId: '22222222-2222-4222-8222-222222222222',
+        workflow: 'agent.code-quick-fix.v1',
+        status: 'failed',
+        updatedAt: new Date().toISOString(),
+        execution: { totalDurationMs: 30_000, retryCount: 0, deferCount: 0 },
+        steps: [{ key: 'quick', status: 'failed', error: 'HTTP 429 rate limit exceeded' }],
+      }],
+    }), 'utf8');
+
+    // 1. 不带 --emit-plan：回执结构保持原样，不出现 emittedPlan 字段
+    const plain = await run(['trace', 'analyze', '--json']);
+    assert.equal(plain.code, 0, plain.err);
+    const plainJson = JSON.parse(plain.out) as Record<string, unknown>;
+    assert.equal(plainJson.emittedPlan, undefined);
+    assert.equal(plainJson.emittedPlanFile, undefined);
+
+    // 2. --emit-plan <nested path> --json：递归建父目录、回执带绝对路径与完整计划、文件可被 validateDeliverPlan 接受
+    const planFile = join(workDir, 'out', 'nested', 'trace-plan.json');
+    const emitted = await run(['trace', 'analyze', '--json', '--emit-plan', planFile]);
+    assert.equal(emitted.code, 0, emitted.err);
+    const emittedJson = JSON.parse(emitted.out) as {
+      emittedPlanFile: string;
+      emittedPlan: { title: string; nodes: Array<{ id: string; workflow: string; goal: string }> };
+      failureClusters: Array<{ category: string }>;
+    };
+    assert.equal(emittedJson.emittedPlanFile, planFile);
+    assert.equal(emittedJson.emittedPlan.nodes.length, 1);
+    assert.equal(emittedJson.emittedPlan.nodes[0]!.id, 'fix-1');
+    assert.equal(emittedJson.emittedPlan.nodes[0]!.workflow, TRACE_PLAN_DEFAULT_WORKFLOW);
+    assert.match(emittedJson.emittedPlan.nodes[0]!.goal, /quota_or_rate_limit/);
+    assert.ok(emittedJson.failureClusters.some(c => c.category === 'quota_or_rate_limit'), '原有分析字段不得丢失');
+    const onDisk = JSON.parse(await readFile(planFile, 'utf8')) as unknown;
+    assert.deepEqual(validateDeliverPlan(onDisk).plan, emittedJson.emittedPlan, '落盘文件与回执计划一致且合法');
+
+    // 3. --plan-workflow 覆盖节点工作流
+    const customFile = join(workDir, 'out', 'custom.json');
+    const custom = await run(['trace', 'analyze', '--json', '--emit-plan', customFile, '--plan-workflow', 'agent.code-delivery.v1']);
+    assert.equal(custom.code, 0, custom.err);
+    const customJson = JSON.parse(custom.out) as { emittedPlan: { nodes: Array<{ workflow: string }> } };
+    assert.equal(customJson.emittedPlan.nodes[0]!.workflow, 'agent.code-delivery.v1');
+
+    // 4. 非 JSON 分支给出可读路径；无异常归档同样产出合法基线计划
+    const human = await run(['trace', 'analyze', '--emit-plan', join(workDir, 'out', 'human.json')]);
+    assert.equal(human.code, 0, human.err);
+    assert.match(human.out, /已生成自改进交付计划/);
+    const empty = await run(
+      ['trace', 'analyze', '--json', '--emit-plan', join(workDir, 'out', 'empty.json')],
+      { ...process.env, AAP_TRACE_ARCHIVE_ROOT: join(workDir, 'no-traces') },
+    );
+    assert.equal(empty.code, 0, empty.err);
+    const emptyJson = JSON.parse(empty.out) as { emittedPlan: { nodes: Array<{ id: string; title: string }> } };
+    assert.equal(emptyJson.emittedPlan.nodes[0]!.id, 'fix-1');
+    assert.equal(emptyJson.emittedPlan.nodes[0]!.title, '基线巡检与性能基线巩固');
+
+    // 5. --emit-plan 空值 / 只给标志不带值：用法错误 exit=2，且不得先落盘
+    const blankFile = join(workDir, 'out', 'blank.json');
+    const blank = await run(['trace', 'analyze', '--json', '--emit-plan', '   ']);
+    assert.equal(blank.code, 2);
+    assert.match((JSON.parse(blank.err) as { message: string }).message, /--emit-plan 需要非空的 JSON 文件路径/);
+    const bare = await run(['trace', 'analyze', '--json', '--emit-plan']);
+    assert.equal(bare.code, 2);
+    assert.match((JSON.parse(bare.err) as { message: string }).message, /--emit-plan 缺少取值/);
+    await assert.rejects(readFile(blankFile, 'utf8'));
+    const emptyPlanWorkflow = await run(['trace', 'analyze', '--json', '--emit-plan', blankFile, '--plan-workflow', '  ']);
+    assert.equal(emptyPlanWorkflow.code, 2);
+    assert.match((JSON.parse(emptyPlanWorkflow.err) as { message: string }).message, /--plan-workflow 需要非空的工作流 ID/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

@@ -75,7 +75,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         route "<目标>" [--workflow <id>] | enable <id> | disable <id> | add <file> | remove <id>
-  trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
+  trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N] [--emit-plan <file.json>]
   doctor                本机全链路自检与自愈：doctor [--fix] [--json]（含 t3-providers 实例一致性）
   task                  任务管理：list | get | submit | cancel | archive | unarchive | delete | tree |
                         trace | routing | rerun-plan | rerun | replan | decide | preview | watch
@@ -313,11 +313,15 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 
 用法：
   aap trace list [--source workflow|browser|desktop|all] [--workflow <id>] [--status <st>] [--limit <N>] [--dir <path>] [--json]
-  aap trace analyze [--source workflow|browser|desktop|all] [--days <N>] [--workflow <id>] [--dir <path>] [--json]
+  aap trace analyze [--source workflow|browser|desktop|all] [--days <N>] [--workflow <id>] [--dir <path>] [--emit-plan <file.json>] [--plan-workflow <id>] [--json]
 
 说明：
   - 默认 --source workflow 读取 ~/.local/share/aap/traces/dev/ 下的工作流归档；传 --source all|browser|desktop 可统一聚合 Browser Use 与 Computer Use 的 index.jsonl 轨迹。
   - trace analyze 会聚合成功率、P95 耗时、失败根因聚类与 backupT3 降级热点，输出可执行优化建议，适合定期巡检。
+  - --emit-plan <file.json> 把分析结论（高频失败根因 / 慢工作流 / 降级热点，最多 3 个节点，id 为 fix-1..fix-N）翻译成
+    可直接喂给 aap deliver --plan <file.json> 执行的合法 DAG 计划，自动递归创建父目录；无异常时生成一个基线巡检与性能基线巩固节点。
+    --json 回执额外带 emittedPlanFile（绝对路径）与 emittedPlan；--emit-plan 取值为空或仅传标志本身按用法错误退出 2。
+  - --plan-workflow <id> 指定计划节点的工作流，缺省 agent.code-quick-fix.v1。
 `,
   status: `aap status — Workflow 实例总览与任务 DAG
 
