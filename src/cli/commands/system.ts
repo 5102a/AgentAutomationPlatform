@@ -27,7 +27,9 @@ import {
   setLocalWorkflowEnabled,
 } from '../workflow-store.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
+import { buildWorkflowRoute, type RouteChainStep } from '../workflow-route.ts';
 import { buildWorkflowScaffold, SCAFFOLD_TEMPLATES } from '../workflow-scaffold.ts';
+import { readT3InstanceSnapshot } from '../t3-settings.ts';
 
 /**
  * 系统观测与工作流发现命令域（全部经 `@aap/sdk` 调用）：
@@ -431,6 +433,26 @@ export async function runWorkflowCommand(
     emitResult(ctx, result, `${header}${table}`);
     return;
   }
+  if (sub === 'route') {
+    const goalText = rest.join(' ').trim();
+    const explicitWorkflow = flagString(args, 'workflow')?.trim();
+    if (!explicitWorkflow && !goalText) {
+      throw new CliUsageError(
+        '请提供目标描述或 --workflow <id>。示例：aap workflow route "修复空值边界并补充单测" --json'
+        + ' 或 aap workflow route --workflow agent.code-delivery.v1 --json',
+      );
+    }
+    const [catalog, t3] = await Promise.all([
+      readMergedWorkflowCatalog({ env: ctx.env }),
+      readT3InstanceSnapshot(ctx.env),
+    ]);
+    const route = buildWorkflowRoute(catalog, t3, {
+      ...(goalText ? { goal: goalText } : {}),
+      ...(explicitWorkflow ? { workflowId: explicitWorkflow } : {}),
+    });
+    emitResult(ctx, route, renderWorkflowRoute(route));
+    return;
+  }
   if (sub === 'scaffold') {
     const id = requireArg(rest[0], 'workflowId');
     const template = flagEnum(args, 'template', SCAFFOLD_TEMPLATES) ?? 'general';
@@ -515,6 +537,46 @@ export async function runWorkflowCommand(
     return;
   }
   throw new CliUsageError(
-    `未知 workflow 子命令：${sub}。支持：list、show <workflowId>、recommend <目标>、scaffold <id>、validate <file>、enable <workflowId>、disable <workflowId>、add <filePath>、remove <workflowId>`,
+    `未知 workflow 子命令：${sub}。支持：list、show <workflowId>、recommend <目标>、route "<目标>" [--workflow <id>]、scaffold <id>、validate <file>、enable <workflowId>、disable <workflowId>、add <filePath>、remove <workflowId>`,
   );
+}
+
+function chainCell(step: RouteChainStep): string {
+  const parts = [
+    `${step.role === 'primary' ? '主' : '备'}:${step.key}`,
+    step.instance ?? '（实例未定义）',
+    step.model ?? '（模型未定义）',
+  ];
+  if (step.effort) parts.push(`effort=${step.effort}`);
+  parts.push(step.instanceReady ? '就绪' : '未就绪');
+  return parts.join(' · ');
+}
+
+/** 终端渲染：先给可执行结论（ready / 缺失实例），再按节点展开降级链。 */
+function renderWorkflowRoute(route: ReturnType<typeof buildWorkflowRoute>): string {
+  const lines = [
+    route.goal ? `目标：${route.goal}` : '目标：（未提供，由 --workflow 显式指定）',
+    `工作流：${route.workflow}（${route.workflowTitle}）`,
+    `推荐理由：${route.reasons.join('；') || '（无）'}`,
+    `就绪状态：${route.ready ? '就绪' : '未就绪'}`,
+    route.missingInstances.length > 0
+      ? `缺失实例：${route.missingInstances.join(', ')}（本机 T3 设置：${route.settingsPath}）`
+      : route.instancesConfigured
+        ? `缺失实例：无（本机 T3 设置：${route.settingsPath}）`
+        : `缺失实例：无法核对（未读到 providerInstances，本机 T3 设置：${route.settingsPath}）`,
+    ...(route.unresolvedRefs.length > 0
+      ? [`未解析引用：${route.unresolvedRefs.join(', ')}（工作流目录缺少对应 Provider 或 T3 定义）`]
+      : []),
+  ];
+  const rows = route.nodes.flatMap(node =>
+    node.chain.length === 0
+      ? [['-', node.key, node.stage, `${node.providerKey}（无 T3 绑定）`]]
+      : node.chain.map((step, index) => [
+        index === 0 ? String(route.nodes.indexOf(node) + 1) : '',
+        index === 0 ? node.key : '',
+        index === 0 ? node.stage : '',
+        chainCell(step),
+      ]));
+  lines.push('', renderTable(['#', '节点', '阶段', '降级链（主 → 备，末尾为实例就绪状态）'], rows));
+  return lines.join('\n');
 }

@@ -74,7 +74,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | prune | compact | remove
   capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
-                        enable <id> | disable <id> | add <file> | remove <id>
+                        route "<目标>" [--workflow <id>] | enable <id> | disable <id> | add <file> | remove <id>
   trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
   doctor                本机全链路自检与自愈：doctor [--fix] [--json]（含 t3-providers 实例一致性）
   task                  任务管理：list | get | submit | cancel | archive | unarchive | delete | tree |
@@ -287,11 +287,13 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap task preview <taskId> --json
   aap task decide <taskId> --decision accept --json
 `,
-  workflow: `aap workflow — 工作流发现、本机启用选择与本地工作流管理
+  workflow: `aap workflow — 工作流发现、本机启用选择、智能路由与本地工作流管理
 
 用法：
   aap workflow list [--local|--all] [--json]
   aap workflow show <workflowId> [--local] [--json]
+  aap workflow recommend "<目标描述>" [--local] [--json]
+  aap workflow route "<目标描述>" [--workflow <id>] [--json]
   aap workflow enable <workflowId> [--json]
   aap workflow disable <workflowId> [--json]
   aap workflow add <file.json> [--name <target.json>] [--json]
@@ -301,6 +303,10 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - 产品内置共享工作流随 aap 安装/更新自动同步；本机自定义与覆盖放在 ~/.local/share/aap/workflows/。
   - 默认 list/show 查询运行中的 AAP 服务；加 --local 或 --all 查看本机已安装的内置+本地目录与启用状态。
   - enable / disable / add / remove 修改本机目录，重启 AAP 服务后生效。
+  - route 纯离线诊断：按目标描述从本机合并目录推荐工作流（或 --workflow 显式指定），展开全部 DAG 节点的
+    defaultT3 + backupT3 降级链（实例、模型、思考强度、primary/backup），并比对 T3CODE_HOME（默认 ~/.t3）
+    userdata/settings.json 的 providerInstances 判定 ready / missingInstances；不连接服务端，不发派单。
+    目标为空且未传 --workflow、或指定的工作流不存在时按用法错误退出 2。
   - 派单前先调用 aap workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
 `,
   trace: `aap trace — 全量工作流 / Browser Use / Computer Use Trace 归档浏览、失败根因聚类与流程优化分析
@@ -499,7 +505,7 @@ export async function runCli(
     let client: AapClient;
     const isLocalWorkflow = (domain === 'workflow' || domain === 'workflows')
       && (flagBool(parsed, 'local', false) || flagBool(parsed, 'all', false)
-        || ['enable', 'disable', 'add', 'install', 'remove', 'rm', 'scaffold', 'validate'].includes(action ?? ''));
+        || ['enable', 'disable', 'add', 'install', 'remove', 'rm', 'scaffold', 'validate', 'route'].includes(action ?? ''));
     const isLocalPreset = (domain === 'preset' || domain === 'presets') && action !== 'capture';
     const isLocalMemory = domain === 'memory' && action !== 'learn';
     const isLocalDeliver = domain === 'deliver' && action === 'init';

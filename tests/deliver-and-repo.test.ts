@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -1718,3 +1718,199 @@ test('aap run / deliver 长需求守卫：goal.objective 自动截断 <=1400，o
   assert.ok(parsed.request.goal.objective.length <= 1500);
   assert.ok(parsed.request.input.originalRequest.length > 2000);
 });
+
+test('aap workflow route：按目标自动路由、--workflow 显式指定、T3 实例就绪/缺失识别与非法入参 exit=2', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-workflow-route-'));
+  const sharedDir = join(workDir, 'shared-workflows');
+  const localDir = join(workDir, 'local-workflows');
+  const t3Home = join(workDir, 't3');
+  const settingsFile = join(t3Home, 'userdata', 'settings.json');
+  const env: NodeJS.ProcessEnv = {
+    ...process.env,
+    AAP_SHARED_WORKFLOWS_DIR: sharedDir,
+    AAP_LOCAL_WORKFLOWS_DIR: localDir,
+    T3CODE_HOME: t3Home,
+    AAP_RSI_T3_HOME: undefined,
+  };
+
+  // 两个工作流各自带独立降级链：一个单节点、一个三节点，用来同时覆盖
+  // 「按目标选工作流」「沿 defaultT3/backupT3 展开链」「节点显式 t3 覆盖 Provider 默认」。
+  await mkdir(sharedDir, { recursive: true });
+  await writeFile(join(sharedDir, 'route-catalog.json'), `${JSON.stringify({
+    t3Providers: [
+      { key: 't3-route-primary', revision: 1, instance: 'claude-route-primary', model: 'primary-model', effort: 'high', capabilities: ['write_commit', 'single_agent'] },
+      { key: 't3-route-backup', revision: 1, instance: 'claude-route-backup', model: 'backup-model', effort: 'medium', capabilities: ['write_commit', 'single_agent'] },
+      { key: 't3-route-review', revision: 1, instance: 'claude-route-review', model: 'review-model', effort: 'high', capabilities: ['inspect'] },
+      { key: 't3-route-alt', revision: 1, instance: 'claude-route-alt', model: 'alt-model', effort: 'low', capabilities: ['inspect'] },
+    ],
+    providers: [
+      {
+        key: 'route.quick', revision: 1, stage: 'quick', protocol: 1,
+        rolePrompt: '完成最小修复并交候选提交。', requires: ['write_commit', 'single_agent'],
+        defaultT3: { key: 't3-route-primary', revision: 1 },
+        backupT3: [{ key: 't3-route-backup', revision: 1 }],
+      },
+      {
+        key: 'route.review', revision: 1, stage: 'review', protocol: 1,
+        rolePrompt: '独立只读评审并给出结论。', requires: ['inspect'],
+        defaultT3: { key: 't3-route-review', revision: 1 },
+        backupT3: [{ key: 't3-route-alt', revision: 1 }],
+      },
+    ],
+    workflows: [
+      {
+        key: 'local.route-quick.v1', revision: 1,
+        title: '路由快速修复', appliesWhen: '局部快速修复与边界校验', excludedWhen: '涉及架构重构',
+        delivery: '交候选提交与验证证据。', deliveryStep: 'quick',
+        nodes: [{ key: 'quick', stage: 'quick', protocol: 1, provider: { key: 'route.quick', revision: 1 }, needs: [] }],
+      },
+      {
+        key: 'local.route-review.v1', revision: 1,
+        title: '路由独立评审交付', appliesWhen: '架构重构与独立评审', excludedWhen: '单文件小改',
+        delivery: '交完整重构与评审结论。', deliveryStep: 'accept',
+        nodes: [
+          { key: 'develop', stage: 'quick', protocol: 1, provider: { key: 'route.quick', revision: 1 }, needs: [] },
+          {
+            key: 'review', stage: 'review', protocol: 1, provider: { key: 'route.review', revision: 1 },
+            t3: { key: 't3-route-alt', revision: 1 }, needs: ['develop'], reworkTo: 'develop',
+          },
+          { key: 'accept', stage: 'accept', protocol: 1, provider: { key: 'route.review', revision: 1 }, needs: ['review'] },
+        ],
+      },
+    ],
+  }, null, 2)}\n`);
+
+  const runRoute = async (argv: readonly string[]) => {
+    const io = capture();
+    const code = await runCli(['workflow', 'route', ...argv], { env, stdout: io.stdout, stderr: io.stderr });
+    return { code, io };
+  };
+
+  interface RouteJson {
+    goal: string;
+    workflow: string;
+    reasons: string[];
+    ready: boolean;
+    missingInstances: string[];
+    instancesConfigured: boolean;
+    settingsPath: string;
+    nodes: Array<{
+      key: string; stage: string; providerKey: string;
+      chain: Array<{ key: string; instance: string | null; model: string | null; effort: string | null; role: string; instanceReady: boolean }>;
+    }>;
+  }
+
+  try {
+    // 1. 未配置本机 T3 设置：仍按目标自动路由，但如实标注未配置与全部引用实例缺失
+    const noSettings = await runRoute(['修复空值边界并补充单测', '--json']);
+    assert.equal(noSettings.code, 0, noSettings.io.err);
+    const noSettingsJson = JSON.parse(noSettings.io.out) as RouteJson;
+    assert.equal(noSettingsJson.goal, '修复空值边界并补充单测');
+    assert.equal(noSettingsJson.workflow, 'local.route-quick.v1');
+    assert.ok(noSettingsJson.reasons.length > 0);
+    assert.equal(noSettingsJson.ready, false);
+    assert.equal(noSettingsJson.instancesConfigured, false);
+    assert.equal(noSettingsJson.settingsPath, settingsFile);
+    assert.deepEqual(noSettingsJson.missingInstances, ['claude-route-backup', 'claude-route-primary']);
+    assert.deepEqual(noSettingsJson.nodes[0]?.chain.map(step => step.role), ['primary', 'backup']);
+    assert.deepEqual(noSettingsJson.nodes[0]?.chain.map(step => step.instanceReady), [false, false]);
+
+    // 2. 本机实例齐备：ready=true，链上带实例名、模型与思考强度
+    await mkdir(join(t3Home, 'userdata'), { recursive: true });
+    await writeFile(settingsFile, `${JSON.stringify({
+      providerInstances: {
+        'claude-route-primary': { driver: 'claudeAgent', enabled: true },
+        'claude-route-backup': { driver: 'claudeAgent', enabled: true },
+        'claude-route-review': { driver: 'claudeAgent', enabled: true },
+        'claude-route-alt': { driver: 'claudeAgent', enabled: true },
+      },
+    }, null, 2)}\n`);
+    const ready = await runRoute(['修复空值边界并补充单测', '--json']);
+    assert.equal(ready.code, 0, ready.io.err);
+    const readyJson = JSON.parse(ready.io.out) as RouteJson;
+    assert.equal(readyJson.workflow, 'local.route-quick.v1');
+    assert.equal(readyJson.ready, true);
+    assert.equal(readyJson.instancesConfigured, true);
+    assert.deepEqual(readyJson.missingInstances, []);
+    assert.deepEqual(readyJson.nodes[0]?.chain.map(step => step.key), ['t3-route-primary@1', 't3-route-backup@1']);
+    assert.equal(readyJson.nodes[0]?.chain[0]?.instance, 'claude-route-primary');
+    assert.equal(readyJson.nodes[0]?.chain[0]?.model, 'primary-model');
+    assert.equal(readyJson.nodes[0]?.chain[0]?.effort, 'high');
+    assert.equal(readyJson.nodes[0]?.chain[0]?.instanceReady, true);
+
+    // 3. --workflow 显式指定：覆盖目标自动推荐，并如实记录覆盖原因
+    const explicit = await runRoute(['架构重构并补充独立评审', '--workflow', 'local.route-quick.v1', '--json']);
+    assert.equal(explicit.code, 0, explicit.io.err);
+    const explicitJson = JSON.parse(explicit.io.out) as RouteJson;
+    assert.equal(explicitJson.workflow, 'local.route-quick.v1');
+    assert.match(explicitJson.reasons.join('；'), /显式指定/);
+    assert.match(explicitJson.reasons.join('；'), /自动推荐为 local\.route-review\.v1/);
+
+    // 4. 多节点工作流：展开全部节点，节点显式 t3 优先于 Provider defaultT3
+    const multi = await runRoute(['架构重构并补充独立评审', '--json']);
+    assert.equal(multi.code, 0, multi.io.err);
+    const multiJson = JSON.parse(multi.io.out) as RouteJson;
+    assert.equal(multiJson.workflow, 'local.route-review.v1');
+    assert.deepEqual(multiJson.nodes.map(node => node.key), ['develop', 'review', 'accept']);
+    assert.deepEqual(multiJson.nodes[0]?.chain.map(step => step.key), ['t3-route-primary@1', 't3-route-backup@1']);
+    // 评审节点显式绑 t3-route-alt，备用链回落到 Provider 的 backupT3（t3-route-alt 已在主链，按 key@revision 去重）
+    assert.deepEqual(multiJson.nodes[1]?.chain.map(step => step.key), ['t3-route-alt@1']);
+    assert.equal(multiJson.nodes[1]?.chain[0]?.role, 'primary');
+    assert.equal(multiJson.nodes[1]?.chain[0]?.effort, 'low');
+    assert.equal(multiJson.ready, true);
+
+    // 5. 实例被显式 disabled 按缺失处理，且 ready 随之为 false
+    await writeFile(settingsFile, `${JSON.stringify({
+      providerInstances: {
+        'claude-route-primary': { driver: 'claudeAgent', enabled: true },
+        'claude-route-backup': { driver: 'claudeAgent', enabled: false },
+        'claude-route-review': { driver: 'claudeAgent', enabled: true },
+        'claude-route-alt': { driver: 'claudeAgent', enabled: true },
+      },
+    }, null, 2)}\n`);
+    const disabled = await runRoute(['修复空值边界并补充单测', '--json']);
+    assert.equal(disabled.code, 0, disabled.io.err);
+    const disabledJson = JSON.parse(disabled.io.out) as RouteJson;
+    assert.equal(disabledJson.ready, false);
+    assert.deepEqual(disabledJson.missingInstances, ['claude-route-backup']);
+
+    // 6. 目标为空且未传 --workflow：用法错误 exit=2
+    const empty = await runRoute(['--json']);
+    assert.equal(empty.code, 2);
+    assert.match((JSON.parse(empty.io.err) as { message: string }).message, /请提供目标描述或 --workflow/);
+
+    // 7. 指定不存在的工作流：用法错误 exit=2
+    const unknown = await runRoute(['--workflow', 'local.nope.v1', '--json']);
+    assert.equal(unknown.code, 2);
+    assert.match((JSON.parse(unknown.io.err) as { message: string }).message, /未找到工作流：local\.nope\.v1/);
+
+    // 8. 纯离线：route 归入本机命令后 client 是占位实现，任何 SDK 调用都会抛错；这里仍应成功退出
+    const offline = await runRoute(['--workflow', 'local.route-quick.v1', '--json']);
+    assert.equal(offline.code, 0, offline.io.err);
+    assert.equal((JSON.parse(offline.io.out) as RouteJson).workflow, 'local.route-quick.v1');
+
+    // 9. 被禁用的工作流仍可显式诊断（route 是诊断命令，不参与「已启用才可路由」的推荐范围）
+    await mkdir(localDir, { recursive: true });
+    await writeFile(join(localDir, 'selection.json'), `${JSON.stringify({ disabled: ['local.route-quick.v1'] })}\n`);
+    const disabledWf = await runRoute(['--workflow', 'local.route-quick.v1', '--json']);
+    assert.equal(disabledWf.code, 0, disabledWf.io.err);
+    const disabledWfJson = JSON.parse(disabledWf.io.out) as RouteJson & { workflowEnabled: boolean };
+    assert.equal(disabledWfJson.workflow, 'local.route-quick.v1');
+    assert.equal(disabledWfJson.workflowEnabled, false);
+    // 禁用后不再参与目标推荐：改由另一个已启用工作流承接
+    const afterDisable = await runRoute(['修复空值边界并补充单测', '--json']);
+    assert.equal(afterDisable.code, 0, afterDisable.io.err);
+    assert.equal((JSON.parse(afterDisable.io.out) as RouteJson).workflow, 'local.route-review.v1');
+    await writeFile(join(localDir, 'selection.json'), `${JSON.stringify({ disabled: [] })}\n`);
+
+    // 10. 文本模式同样给出可读结论（非 JSON 分支不为空）
+    const human = await runRoute(['--workflow', 'local.route-quick.v1']);
+    assert.equal(human.code, 0, human.io.err);
+    assert.match(human.io.out, /工作流：local\.route-quick\.v1/);
+    assert.match(human.io.out, /就绪状态/);
+    assert.match(human.io.out, /claude-route-backup/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+

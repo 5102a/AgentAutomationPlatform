@@ -136,6 +136,7 @@ aap task retry <taskId> --wait --json
 
 # 2. 或按需显式走细粒度分步闭环
 aap workflow recommend "<目标描述>" --local --json
+aap workflow route "<目标描述>" --json                 # 离线：推荐工作流 + 展开全部节点降级链 + 比对本机 T3 实例
 aap workflow list --json
 aap workflow show <workflowId> --json
 aap task submit --workflow <workflowId> --title "<标题>" --input '<JSON>' --wait --timeout-ms 300000 --json
@@ -150,6 +151,7 @@ aap task decide <taskId> --decision accept --json
 常用运维与全链路诊断：
 - `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制、GitHub 认证与 `t3-providers` 实例一致性；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap doctor` 的 `t3-providers` 项读取 `T3CODE_HOME`（默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，比对已启用工作流引用的 `t3Providers.instance`；缺失或未启用时输出 WARN 并列出本机可用实例名与映射建议，齐备时 OK。该项只产出 OK/WARN，不改变 doctor 退出码；设置文件缺失时如实 WARN。
+- `aap workflow route "<目标>" [--workflow <id>] --json`：**纯离线**路由与降级链诊断（不连服务端、不派单）。按目标描述从本机合并目录推荐工作流（或 `--workflow` 显式指定并覆盖推荐），展开该工作流全部 DAG 节点及其绑定的 `defaultT3` + `backupT3` 降级链（实例名、模型、思考强度、`primary`/`backup`，节点显式 `t3`/`backupT3` 优先，规则与 `compileDeliveryCatalog` 一致），比对本机 T3 `providerInstances` 后输出 `goal` / `workflow` / `reasons` / `ready` / `missingInstances` / `unresolvedRefs` / `settingsPath` / `instancesConfigured` / `nodes[{key,stage,providerKey,chain[{key,instance,model,effort,role,instanceReady}]}]`。派单前先用它判断「这个目标会落到哪个工作流、缺哪个实例，要不要先 `aap workflow add` 换绑」；目标为空且未传 `--workflow`、或工作流不存在按用法错误退出 `2`，诊断本身（即使 `ready=false`）退出 `0`。
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap memory list | add | learn --from-task <taskId> | search | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold 0.5..0.95] [--dry-run] | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run` 与 `aap deliver` **默认**在收口后自动提炼并回写正负反馈权重（`--no-learn` 关闭）。`prune` 淘汰 `failureHits >= 2 且 successHits === 0` 的噪声经验，并按 `--max-entries N` 把其余条目裁到容量上限；`--dry-run` 只返回 `removedIds` / `remaining` 不落盘。`compact` 语义归并近似经验：只在同一 `scope` 且同状态维度（`[成功]` / `[失败]` / 通用互不跨状态合并）内比较，相似度取 `pattern+tags` 词元集合的 Jaccard（中文按二元组、英文按词），`>= --threshold`（默认 `0.65`，允许 `0.5..0.95`，非法退出 `2`）归并到同簇代表条目（优先 `successHits` 高 → `hitCount` 高 → `updatedAt` 新），并累加 `hitCount`/`successHits`/`failureHits`、去重合并 `tags`；回执 `mergedGroups` / `removedCount` / `remaining` / `groups[{keptId,mergedIds,similarity}]`，`--dry-run` 只预览不落盘。长期自学习应先 `prune` 清噪声再 `compact` 收敛，避免重复经验挤满 200 条容量。
 - `aap repo list | register [path] [--name <alias>] | remove <name>`：多项目 Git 仓库注册表；服务端自动按 `repository` 动态路由至对应本地 Git 仓库隔离工作树。
@@ -173,6 +175,7 @@ AAP 工作流采用**两层目录**，安装 `aap` 后开箱即用：
 ```bash
 aap workflow list --local
 aap workflow show <workflowId> --local
+aap workflow route --workflow <workflowId> --json   # 离线查看该工作流全部节点绑定哪个 T3 实例、缺哪些
 aap workflow disable agent.code-delivery.v1
 aap workflow enable agent.code-delivery.v1
 aap workflow scaffold local.my-flow.v1 --template general --title "自定义泛任务" --install --json
