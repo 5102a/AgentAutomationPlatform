@@ -35,7 +35,6 @@ import {
   runInbox,
 } from './commands/decisions.ts';
 import { runWorkerCommand } from './commands/runtime.ts';
-import { runRsiCommand } from './commands/rsi.ts';
 import {
   runBackupCommand,
   runReleaseCommand,
@@ -96,8 +95,6 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 
 命令域（AAP 仓库工程专用 — 仅限 AAP 源码仓库内开发/发版使用）：
   service               build | test | docs-check | harness-check
-  rsi                   自迭代治理：status | improvements | roadmap | tracks |
-                        audit-proposal | proposals | record-proposal | approve-proposal
   release               不可变发行管理：status | pack | verify | activate | rollback
 
 Agent 快速闭环（推荐始终加 --json）：
@@ -393,7 +390,7 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 const CLI_DOMAINS = [
   'run', 'deliver', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
-  'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
+  'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
 const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'trace', 'traces']);
@@ -593,9 +590,6 @@ export async function runCli(
       case 'worker':
       case 'workers':
         await runWorkerCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'rsi':
-        await runRsiCommand(ctx, action, rest, parsed);
         return EXIT_OK;
       case 'service': {
         const clean = stripGlobalFlags(argv);

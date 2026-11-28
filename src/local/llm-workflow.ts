@@ -8,8 +8,8 @@ import { canonicalJson, type Capability, type Claim, type JsonObject } from '@aa
 import { artifactName, fileSha256 } from '../artifacts.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import type { Workflow } from '../postgres/tasks.ts';
-import { createRsiArchive, sanitizeArchiveObject, sanitizeArchiveText } from '../rsi/archive.ts';
-import type { ProxySessionHandle, ProxyTelemetry } from '../rsi/llm-proxy.ts';
+import { createRsiArchive, sanitizeArchiveObject, sanitizeArchiveText } from '../execution/trace-archive.ts';
+import type { ProxySessionHandle, ProxyTelemetry } from '../execution/llm-proxy.ts';
 
 export const LLM_BRIEF_WORKFLOW_ID = 'local.llm-brief.v1';
 export const DEFAULT_LLM_BRIEF_MODEL = 'deepseek-v4.1-flash';

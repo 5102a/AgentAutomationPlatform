@@ -195,7 +195,7 @@ sequenceDiagram
 
 **兼容现有入口。** 复用工作流发现、任务 ID、派单幂等、任务快照与事件。首版的阶段、待用户答复与待对账在代码交付任务的进度视图中公开。客户端从进度视图判断下一步，避免把 T3 线程结束、命令返回或本次等待超时当成整单交付。
 
-现有树状主 Agent 工作流要求调用方事先提供 `subtasks`。四阶段代码交付、统一上升协议和按角色派发 T3 都是本 MVP 的新增业务契约。 [现有 Core](../packages/core/src/index.ts) · [SDK 入口](../packages/sdk/src/index.ts) · [CLI 装配](../src/cli/index.ts) · [现有主 Agent 输入](../src/orchestration/lead.ts) · [T3 执行器](../src/rsi/executor.ts)
+现有树状主 Agent 工作流要求调用方事先提供 `subtasks`。四阶段代码交付、统一上升协议和按角色派发 T3 都是本 MVP 的新增业务契约。 [现有 Core](../packages/core/src/index.ts) · [SDK 入口](../packages/sdk/src/index.ts) · [CLI 装配](../src/cli/index.ts) · [现有主 Agent 输入](../src/orchestration/lead.ts) · [T3 执行器](../src/execution/t3-executor.ts)
 
 ## 8. 建设顺序
 

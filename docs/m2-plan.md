@@ -64,7 +64,7 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 ### 2.4 UIG 独立发版 + 首轮自迭代（板块 ④）
 
 - **独立发版通道**：`aap-release` 增加 UIG 独立打包/校验/激活/回滚子命令（`uig-pack` / `uig-verify` / `uig-activate` / `uig-rollback` / `uig-status`），产物落在 `.local/releases/uig/<bundleSha256>/`，指针落在 `.local/releases/uig-active.json`，与主发行 `active.json` 互不牵连；无独立 UIG 指针时自动回退到主发行内置 `dist/uig`。激活前强制 `uig-verify`，同摘要目录永不覆盖，事件追加 `.local/releases/uig-history.jsonl`；运维步骤见[操作手册 v11 章节](operations.md#v11-编排重跑uig-独立发版与纪元轮换运维)。
-- **`uig` 可变层与迁移**：新增只追加迁移 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 扩展 `rsi_candidates.scope_layer` 支持 `uig` 与 `business`（兼顾 M3）；`src/rsi/policy.ts` 同步补齐 v8–v11 的 `TCB_IMMUTABLE_PATHS` 并将 `uig → ['apps/uig/src/']`、`business → ['harness/business/']` 纳入作用域判定，`apps/uig` 只依赖 `@aap/sdk` 的红线继续由 `harness-check` 守卫。
+- **`uig` 可变层与迁移**：新增只追加迁移 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 扩展 `rsi_candidates.scope_layer` 支持 `uig` 与 `business`（兼顾 M3）；`src/execution/tcb-policy.ts` 同步补齐 v8–v11 的 `TCB_IMMUTABLE_PATHS` 并将 `uig → ['apps/uig/src/']`、`business → ['harness/business/']` 纳入作用域判定，`apps/uig` 只依赖 `@aap/sdk` 的红线继续由 `harness-check` 守卫。
 - **首轮自迭代**：扩展 browser.e2e.ts 建立「待我决定」审批 + 任务树验收的浏览器端到端决策步数/耗时基线；UIG RSI 候选须经 Tier 0（`vite build` + `check-harness`）+ 浏览器基线实测 + 跨家族盲审通过后晋级，并走 UIG 独立通道发版验证。
 
 ### 2.5 纪元轮换（板块 ⑤）
@@ -88,7 +88,7 @@ M1 证明了「一次拆解 → 一次审批 → 一次委派 → 一次验收�
 - [router.ts](../src/orchestration/router.ts)：`ROUTING_PROFILES` 三档（`economy` / `balanced` / `deep`，附 `modelTier` 与单任务成本上限）、`parseRoutingInput` / `acceptsRoutingInput`、`routePlan` / `routeSubtask`、`selectReplacement`。Wave 1.5 修正了四项关键语义：① 计划级 `totalCostMinor` / `totalSteps` 与单任务均强制 fail-closed（超预算抛 `RoutingBudgetError`，不静默放行）；② 深度按子任务自身 `requiredDepth`（默认 1）判定，`budget.maxDepth` 严格作为上限而非最小要求；③ `selectReplacement` 严禁对 `budget_exceeded` 升档且升档校验预算包络；④ 否决原因一律给出具体信号。[测试](../tests/router.test.ts)全覆盖。
 - [rerun.ts](../src/postgres/rerun.ts) 与 [011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql)：`planDownstream` 探测至 `MAX_RERUN_DEPTH + 1`（超 10 层显式抛 `TaskConflict`，不静默截断）；`recomputeDownstream` 前置校验所有候选工作流避免半截重跑，中段节点被跳过（`delivered`/`rejected`/`in-flight`）时其更深下游显式标 `upstream-skipped` 不产生幽灵版本，并用行锁复查收敛 `in-flight` 竞态；资源锁支持续租、过期抢占、幂等释放（锁域 `92614011`）。[测试](../tests/rerun-locks.test.ts)全覆盖。
 - authority-adapters.ts（已移除）：`createGitAuthorityAdapter`（默认 `dry-run`，live 仅写本机裸仓 ref；Wave 1.5 修复 `inspect()` 必须核对回读 commit 与请求目标一致否则返 `unknown` 禁止误结算，并优先解析绝对 `gitPath`）与 `createWebhookAuthorityAdapter`（默认 `dry-run`，live 仅 `https:` 或回环，HMAC-SHA256 + `Idempotency-Key`）。测试（已移除）全覆盖。
-- [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 与 [policy.ts](../src/rsi/policy.ts)：补齐 v8–v11 `TCB_IMMUTABLE_PATHS` 纵深清单，并将 `rsi_candidates.scope_layer` 扩展至 `general` / `repo-aap` / `uig` / `business`。
+- [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 与 [policy.ts](../src/execution/tcb-policy.ts)：补齐 v8–v11 `TCB_IMMUTABLE_PATHS` 纵深清单，并将 `rsi_candidates.scope_layer` 扩展至 `general` / `repo-aap` / `uig` / `business`。
 
 ### Wave 2（两路，依赖 Wave 1 接口）
 
@@ -101,7 +101,7 @@ Wave 1 交付后，Wave 2 只需按以下接口对接，不再改 Wave 1 的模�
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
 | `v11d-orchestration-api` | ①+② | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`tests/orchestration-v11.test.ts` | 编排工作流接入路由选型与重跑/锁，统一写入 `rootTaskId` 与 `decisionDigest` 关联键；新增 `GET /api/v1/tasks/:id/rerun-plan`、`POST /api/v1/tasks/:id/rerun`、`GET /api/v1/tasks/:id/routing`；SDK 同步；端到端覆盖「上游重交 → 只重跑受影响下游」 |
-| `v11e-uig-release-track` | ④ | `scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`scripts/windows.pyw`、`tests/release-uig-track.test.ts`、`tests/browser.e2e.ts` | UIG 独立打包/校验/激活/回滚（`.local/releases/uig/` + `uig-active.json`）；主发行与 UIG 发行双通道独立回滚；扩展 `browser.e2e.ts` 建立「待我决定」+ 任务树决策效率基线 |
+| `v11e-uig-release-track` | ④ | `scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`scripts/windows.pyw`、release-uig-track.test.ts（已移除）、browser.e2e.ts（已移除） | UIG 独立打包/校验/激活/回滚（`.local/releases/uig/` + `uig-active.json`）；主发行与 UIG 发行双通道独立回滚；扩展 `browser.e2e.ts` 建立「待我决定」+ 任务树决策效率基线 |
 
 **Wave 2 交付（`5ecd2af`）**，实际落点与契约：
 
@@ -124,7 +124,7 @@ Wave 1 交付后，Wave 2 只需按以下接口对接，不再改 Wave 1 的模�
 - **板块 ③ 真实外部权威写入（本机 live 实跑）**：本机 Git 裸仓真实写 `refs/aap/ops/live-git-1`，回执 `ea46ee23ce9d9621ab9756904598e815ffc717b1`，`git ls-remote` 只读核对与该回执逐字一致；同请求重放命中账本（`reused: true`）且 `for-each-ref` 输出前后完全不变（**零重写**）；撤权后再派发返回 `blocked_ledger`（「授权已撤销，不能预留新的副作用。」）且目标 ref 从未创建。HMAC Webhook live 首次投递超时落 `unknown`（`reservedMinor: 50` 占用保留），经一次**只读**对账收敛到 `succeeded`，全过程 `postCount: 1`、`getCount: 1`（绝不重发）。两端账本余额精确对账：Git `reservedMinor: 0 / spentMinor: 120`，Webhook `reservedMinor: 0 / spentMinor: 50`（cap 均为 500）。
 - **板块 ④ UIG 独立发版通道 + UIG RSI Iter 1**：`uig-pack` / `uig-verify` / `uig-activate` / `uig-status` 独立于主发行，打包前强制 `HEAD === sha` 且工作树干净；Iter 1 加固版（900ms 轮询 + `document.hidden` 跳过 + in-flight 去重 + 动态路由摘要）已通过跨家族 Mode B 物理盲审（Gemini 4 Neon 审纯 Diff，`blocked: false, findings: []`，Critic 只见 `diffText` 与 `changedFiles`），并在移除测试后门的真实浏览器闭环实测中产出最终 `uigBaseline`：`approvalClicks: 1`、`approvalDecisionMs: 874`、`reviewClicks: 2`、`reviewDecisionMs: 1199`、`totalDecisionClicks: 3`、`totalDecisionMs: 2073`、`pageErrors: []`。
 - **板块 ⑤ `epoch-002` 纪元轮换**：仓库外 `.local/rsi-bench/epoch-002/` 52 题参数变体题库（Dev 6 / Anchor 10 / Holdout 20 / OOD 16，规范化 `manifestSha256: 8f711003307d49ea3907d4d5ffdb1c93f53f321fcd640ca8cd32d7c2562f89a8`）健康探针全绿，已登记落库线上 PostgreSQL：`epoch-001` 保持 `usedEvals: 2/20` 且未封存，`epoch-002` 为 `usedEvals: 0/20`；跨代锚定对照写入 `rsi_epoch_budgets.anchor_comparison`（`pairedTaskCount: 52`、`pairingComplete: true`、`telemetryAllValid: true`、`netGainMean: 1`、`verifiedNetGeneralization: true`），幂等复核一致。**观测来源如实标注为确定性参考解对照**（`deterministic-reference-solution-control`）：Baseline_0 侧为未修复快照、Incumbent 侧为应用该题登记参考解后的快照，均为真实 sandbox + 宿主机独占回执，每题跑 3 次，全程未调用外部模型。该对照只验证题库判别力与配对落库链路，**不代表两个提交上 Task-Agent 的实际运行表现**。
-- **全量回归（30 份测试文件）**：`218/218` 通过、`0` 失败、`0` 跳过；`pnpm build`、`pnpm check`、`docs-check`（14 份 Markdown / 531 个库内链接）、`harness-check`（迁移 12 份）全绿；隔离浏览器 `tests/browser.e2e.ts` 输出 `{"result":"browser passed","recoveredAttempts":2,"media":{"duration":27.791667,"width":1080,"height":1920},"versions":[1,2],...}`。
+- **全量回归（30 份测试文件）**：`218/218` 通过、`0` 失败、`0` 跳过；`pnpm build`、`pnpm check`、`docs-check`（14 份 Markdown / 531 个库内链接）、`harness-check`（迁移 12 份）全绿；隔离浏览器 browser.e2e.ts（已移除） 输出 `{"result":"browser passed","recoveredAttempts":2,"media":{"duration":27.791667,"width":1080,"height":1920},"versions":[1,2],...}`。
 - **最终 v11 上线 SHA**：`3878e0a4bf0b9fdcb4c3c1611b4a0dc0149f91e5`（主发行 189 文件，UIG 独立发行 `bundleSha256: ed7e727887ad47a6203f748839a435ad950f2a1cbf29cba79f998c985955224f`、`sourceAnchored: true`），线上 `GET /api/v1/health` 与 `GET /api/v1/version` 均返回该值，`GET /` 首页与 UIG 发行包逐字节一致（`sha256: 53883268…7fe28c`）。
 
 ## 四、M2 验收门禁（Definition of Done）

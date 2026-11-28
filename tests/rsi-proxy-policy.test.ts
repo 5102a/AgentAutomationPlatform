@@ -7,16 +7,16 @@ import { test } from 'node:test';
 import {
   DEEPSEEK_MODEL, createHeadlessExecutor,
   type HarnessSpec, type RunCommand, type WorkOrder,
-} from '../src/rsi/executor.ts';
+} from '../src/execution/t3-executor.ts';
 import {
   createTcbLlmProxy, sanitizedSandboxEnv,
   type LlmProxyConfig, type ProxySessionHandle,
-} from '../src/rsi/llm-proxy.ts';
+} from '../src/execution/llm-proxy.ts';
 import {
   TCB_IMMUTABLE_PATHS, assertRoleHarness, canAutoApproveWithCritic,
   defaultRoleModelPolicy, isMutableHarnessPath, isTcbProtected,
   shouldTriggerStopBreaker, type RoleBinding,
-} from '../src/rsi/policy.ts';
+} from '../src/execution/tcb-policy.ts';
 
 const UPSTREAM_KEY = 'sk-host-tcb-only';
 const MODEL = DEEPSEEK_MODEL;
@@ -111,14 +111,12 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   for (const path of TCB_IMMUTABLE_PATHS) {
     assert.equal(isTcbProtected(path), true, path);
   }
-  assert.equal(isTcbProtected('src/rsi/runner.ts'), true);
+  assert.equal(isTcbProtected('src/execution/t3-executor.ts'), true);
   assert.equal(isTcbProtected('src/postgres/ledger.ts'), true);
-  // M4（v13）新增的验收判据与护栏：门禁脚本、多 Worker 注册表与受控优化器都必须
-  // 不可自改，否则候选能给自己签发许可。
   for (const path of [
     'scripts/check-migration-safety.mjs',
     'src/postgres/workers.ts',
-    'src/rsi/optimizer-policy.ts',
+    'src/execution/tcb-policy.ts',
   ]) {
     assert.equal(isTcbProtected(path), true, path);
   }
@@ -133,11 +131,11 @@ test('TCB 红线覆盖全部受保护文件与越界路径', () => {
   // 同目录的其它编排模块没有被连带保护（它们不在信任边界上）。
   assert.equal(isTcbProtected('src/orchestration/lead.ts'), false);
   // Case-insensitive on Windows.
-  assert.equal(isTcbProtected('SRC/RSI/Executor.ts'), true);
+  assert.equal(isTcbProtected('SRC/EXECUTION/T3-Executor.ts'), true);
   // Escapes and absolute forms are all protected.
   for (const path of [
     '../etc/passwd', 'src/../../x', 'C:/Windows/system32', 'c:/temp/x',
-    '\\\\server\\share', 'src\\rsi\\executor.ts', '/etc/hosts', '', '.', './src/rsi/runner.ts',
+    '\\\\server\\share', 'src\\execution\\t3-executor.ts', '/etc/hosts', '', '.', './src/execution/tcb-policy.ts',
   ]) {
     assert.equal(isTcbProtected(path), true, path);
   }
@@ -161,8 +159,8 @@ test('可变层作用域严格隔离 general / repo-aap / uig / business', () =>
   assert.equal(isMutableHarnessPath('harness/business/prompts/brief.md', 'uig'), false);
   // Never a TCB path, whatever the layer.
   for (const layer of ['general', 'repo-aap', 'uig', 'business'] as const) {
-    assert.equal(isMutableHarnessPath('src/rsi/policy.ts', layer), false);
-    assert.equal(isMutableHarnessPath('src/rsi/anti-hack.ts', layer), false);
+    assert.equal(isMutableHarnessPath('src/execution/tcb-policy.ts', layer), false);
+    assert.equal(isMutableHarnessPath('src/execution/t3-executor.ts', layer), false);
     assert.equal(isMutableHarnessPath('src/execution/external-action.ts', layer), false);
     assert.equal(isMutableHarnessPath('../harness/general/a.md', layer), false);
     assert.equal(isMutableHarnessPath('harness/general/../repo-aap/a.md', layer), false);

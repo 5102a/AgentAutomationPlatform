@@ -1,8 +1,6 @@
 import type { FastifyInstance } from 'fastify';
 import { goalBody } from '../../contracts.ts';
 import { CODE_DELIVERY } from '../../delivery/protocol.ts';
-import { readRsi } from '../../rsi/store.ts';
-import { continuousWorkOrders } from '../../rsi/continuous.ts';
 import { readObservability } from '../observability.ts';
 import { readUigReleaseInfo } from '../release-info.ts';
 import {
@@ -10,15 +8,11 @@ import {
 } from './shared.ts';
 
 // ---------------------------------------------------------------------------
-// M7 Wave 2A：运行期只读面（健康、版本、工作台、RSI 概览、可观测性、工作流发现）。
-//
-// 这一组全是只读投影，没有一条写路径，因此不经过 `denyOps`。它们依赖的仓储在未
-// 装配时各有各的语义：`/health` 按已装配能力求迁移门槛，`/rsi` 等直接读库，
-// 而 `/observability` 的 `databasePool` 字段在未注入池时整体省略（向后兼容）。
+// M7 Wave 2A：运行期只读面（健康、版本、工作台、可观测性、工作流发现）。
 // ---------------------------------------------------------------------------
 
 export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext): void {
-  const { tasks, releaseSha, uigActiveFile, observabilityPool, roadmap } = context;
+  const { tasks, releaseSha, uigActiveFile, observabilityPool } = context;
   const instanceId = process.env.AAP_SERVICE_INSTANCE_ID ?? '';
   const managedInstance = process.env.AAP_MANAGED === '1'
     && /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(instanceId);
@@ -73,10 +67,6 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
     tasks: await tasks.list(),
   }));
 
-  app.get(`${prefix}/rsi`, async (_, reply) => noStore(reply).send(await readRsi(tasks.pool)));
-  app.get(`${prefix}/aap/improvements`, async (_, reply) =>
-    noStore(reply).send(await continuousWorkOrders(tasks.pool)));
-  app.get(`${prefix}/aap/roadmap`, async (_, reply) => noStore(reply).send(await roadmap.snapshot()));
   app.get(`${prefix}/observability`, async (_, reply) =>
     noStore(reply).send(
       await readObservability(tasks.pool, { pool: observabilityPool })));

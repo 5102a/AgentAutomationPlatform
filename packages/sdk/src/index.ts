@@ -130,11 +130,6 @@ export function createClient(options: CreateClientOptions = {}) {
     getWorkbench: (signal?: AbortSignal) => request<Workbench>('/workbench', { signal }),
     /** 服务端健康检查（迁移完整性与活动发行探针）。 */
     getHealth: (signal?: AbortSignal) => request<HealthStatus>('/health', { signal }),
-    /** 只读 RSI 运行状态投影。 */
-    getRsi: (signal?: AbortSignal) => request<JsonObject>('/rsi', { signal }),
-    // Read-only programmatic views over the existing roadmap and Trace state.
-    listImprovements: (signal?: AbortSignal) => request<Improvement[]>('/aap/improvements', { signal }),
-    getRoadmap: (signal?: AbortSignal) => request<RoadmapSnapshot>('/aap/roadmap', { signal }),
     getObservability: (signal?: AbortSignal) => request<Observability>('/observability', { signal }),
     getRelease: (signal?: AbortSignal) => request<ReleaseInfo>('/version', { signal }),
     createTask: (input: CreateTask, idempotencyKey: string) => post<{ id: string }>('/tasks', input, idempotencyKey),
@@ -427,68 +422,6 @@ export function createClient(options: CreateClientOptions = {}) {
         headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
         ...(signal ? { signal } : {}),
       }),
-
-    /** 四轨真实状态投影与本轮确定性调度计划（只读，事务级只读属性由数据库强制）。 */
-    getOptimizerTracks: (signal?: AbortSignal) =>
-      request<OptimizerTracksView>('/rsi/optimizer/tracks', { signal }),
-
-    /**
-     * 审计一份元提案，**无副作用**：不落库、不改文件、不放行任何 TCB 或门禁放宽。
-     * 结构不合法同样返回裁决（`approved: false`），不抛 4xx。
-     */
-    auditOptimizerProposal: (proposal: JsonObject, signal?: AbortSignal) =>
-      request<OptimizerProposalAuditView>('/rsi/optimizer/audit-proposal', {
-        method: 'POST', body: JSON.stringify(proposal),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
-        ...(signal ? { signal } : {}),
-      }),
-
-    /**
-     * 列出已落库的元提案（M7 Wave 2A）。`limit` 取 1..500，缺省 50；
-     * 服务端按登记时间倒序返回。
-     */
-    listOptimizerProposals: (limit?: number, signal?: AbortSignal) => {
-      const qs = limit === undefined ? '' : '?' + new URLSearchParams({ limit: String(limit) });
-      return request<OptimizerProposalListView>('/rsi/optimizer/proposals' + qs, { signal });
-    },
-
-    /**
-     * 把一份元提案的审计结果落库。**幂等**：同一 `proposalId` + 同一载荷重复登记返回
-     * 既有记录；同一 id 带不同载荷再登记会被服务端拒绝（审计历史不可覆盖）。
-     * 落库**不等于**批准：需要人工审批的提案仍要调 `approveOptimizerProposal`。
-     */
-    recordOptimizerProposal: (proposal: JsonObject, signal?: AbortSignal) =>
-      request<OptimizerProposalStoredView>('/rsi/optimizer/proposals', {
-        method: 'POST', body: JSON.stringify(proposal),
-        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
-        ...(signal ? { signal } : {}),
-      }),
-
-    /**
-     * 人工批准一份需要审批的元提案（**高危**：批准后该提案获得可执行资格）。
-     *
-     * 已在 `createClient` 里提供 `opsToken` 时自动附带 `x-aap-ops-token`；服务端配置了
-     * `AAP_OPS_TOKEN` 而未提供时会被 403 拒绝，这是刻意的。
-     */
-    approveOptimizerProposal: (proposalId: string, approver: string, signal?: AbortSignal) =>
-      opsPost<OptimizerProposalStoredView>(
-        '/rsi/optimizer/proposals/' + encodeURIComponent(proposalId) + '/approve',
-        { approver },
-        signal,
-      ),
-
-    // -----------------------------------------------------------------------
-    // M5 / v14d：多版本并行开发（②）、隔离预览试跑（②）与集成合流（③）。
-    //
-    // 六条入口与六条 HTTP 路由一一对应。未装配对应仓储时服务端整组返回 503，
-    // SDK 不做任何本地兜底：调用方拿到的 503 就是「本机没装这条能力」。
-    //
-    // 幂等策略按入口分两类，刻意不统一：
-    //  - 建轨道 / 触发集成是**新资源**，第二个参数就是幂等键，重复提交返回同一行；
-    //  - 启停预览是**资源状态**（启动时已运行返回当前预览、停止时未运行返回
-    //    `alreadyStopped: true`），天然幂等，不引入幂等键。
-    // -----------------------------------------------------------------------
-
   };
 }
 

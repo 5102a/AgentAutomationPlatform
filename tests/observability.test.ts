@@ -36,10 +36,10 @@ test('SDK 公开入口保留旧调用并新增只读可观测性方法', async (
     baseUrl: 'http://127.0.0.1:8786/',
     fetch: (async (input: string | URL | Request) => {
       calls.push(String(input));
-      return new Response(JSON.stringify(calls.length === 1
-        ? { phases: [], active: null, attempts: [] }
-        : { generatedAt: '', tasks: { total: 0, byStatus: {} }, roadmap: [], activePhase: null,
-          workOrders: [], latestFailure: null }), {
+      return new Response(JSON.stringify({
+        generatedAt: '', tasks: { total: 0, byStatus: {} }, roadmap: [], activePhase: null,
+        workOrders: [], latestFailure: null,
+      }), {
         status: 200, headers: { 'content-type': 'application/json' },
       });
     }) as typeof fetch,
@@ -49,12 +49,9 @@ test('SDK 公开入口保留旧调用并新增只读可观测性方法', async (
     'replanTask', 'decideTask', 'eventsUrl']) {
     assert.equal(typeof (client as unknown as Record<string, unknown>)[key], 'function', key);
   }
-  const roadmap = await client.getRoadmap();
-  assert.equal(roadmap.active, null);
   const observability = await client.getObservability();
   assert.equal(observability.latestFailure, null);
   assert.deepEqual(calls, [
-    'http://127.0.0.1:8786/api/v1/aap/roadmap',
     'http://127.0.0.1:8786/api/v1/observability',
   ]);
   assert.equal(client.eventsUrl('11111111-2222-4333-8444-555555555555', 3),
@@ -84,7 +81,7 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
     const observability = await readObservability(pool);
     assert.equal(observability.tasks.total, 2);
     assert.equal(observability.tasks.byStatus.failed, 1);
-    assert.deepEqual(observability.roadmap.map(phase => phase.phaseNo), [1, 2, 3, 4, 5, 6, 7, 8]);
+    assert.deepEqual(observability.roadmap, []);
     assert.equal(observability.activePhase, null);
     assert.deepEqual(observability.workOrders, []);
     assert.equal(observability.latestFailure?.kind, 'step.failed');

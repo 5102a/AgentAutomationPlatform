@@ -20,8 +20,8 @@
 | 开发、委派、评测或自迭代 | [Agent 工作方法](agent-workflow.md) | [源代码入口](../AGENTS.md)、[版本与验收](history/releases.md) |
 | 受控编码、评审与自举（M3） | [工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环与-trace-钻取) | [编码与评审](../src/orchestration/code-workflow.ts)、[编排与自举核验](../src/orchestration/lead.ts)、[操作手册](operations.md#m3-受控编码与-trace-钻取运维) |
 | 全链路 Trace 钻取（M3） | [工程 Harness 的 v12 能力](harness.md#十三m3v12自举研发闭环与-trace-钻取) | [Trace 钻取仓储](../src/postgres/trace-tree.ts)、[操作手册的排查命令](operations.md#m3-受控编码与-trace-钻取运维) |
-| 多 Worker 池、零停机迁移护栏与受控优化器（M4） | [工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏与受控优化器) | [多 Worker 池](../src/postgres/workers.ts)、[迁移静态门禁](../scripts/check-migration-safety.mjs)、[多轨优化器](../src/rsi/optimizer-policy.ts) |
-| 高并发本地底座（M5 余留能力） | [工程 Harness 的 v14 能力](harness.md#十五m5v14高并发本地底座) | [服务装配](../src/server/main.ts)、[盲测并发类型](../src/rsi/bench-types.ts) |
+| 多 Worker 池、零停机迁移护栏与受控优化器（M4） | [工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏与受控优化器) | [多 Worker 池](../src/postgres/workers.ts)、[迁移静态门禁](../scripts/check-migration-safety.mjs)、多轨优化器（已移除） |
+| 高并发本地底座（M5 余留能力） | [工程 Harness 的 v14 能力](harness.md#十五m5v14高并发本地底座) | [服务装配](../src/server/main.ts)、盲测并发类型（已移除） |
 | 底座收敛与 RSI v8 治理（M7） | [工程 Harness 的 v17 能力](harness.md#十六v17m7底座收敛rsi-治理闭环与路由分域) | [canonical 底座](../packages/core/src/canonical.ts)、[工作流注册表](../src/orchestration/workflow-registry.ts)、[RSI 治理迁移](../migrations/017_rsi_governance_and_ledgers.sql) |
 | 已移除子系统（UIG / 多版本开发 / 集成合流 / 自动放行 / 插件 / 锦标赛） | [已移除子系统与归档口径](harness.md#十七已移除子系统与归档口径) | [现行架构的对照表](architecture.md#已移除子系统与保留的迁移) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |

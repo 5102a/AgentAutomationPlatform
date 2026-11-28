@@ -13,7 +13,7 @@ import { PgLedger } from '../src/postgres/ledger.ts';
 import { migrate } from '../src/postgres/migrate.ts';
 import { PgTasks, stepDeferral, TaskMissing, type Workflow } from '../src/postgres/tasks.ts';
 import { PgTraceTree, type TraceTreeExternalReceipt } from '../src/postgres/trace-tree.ts';
-import { exportTraceTreeToDevArchive } from '../src/rsi/archive.ts';
+import { exportTraceTreeToDevArchive } from '../src/execution/trace-archive.ts';
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';

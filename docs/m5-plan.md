@@ -23,7 +23,7 @@ M4（v13）已经让 AAP 具备「单机多 Worker 协同、零停机迁移护�
 | 便携 PG 启动参数 | **硬编码** `shared_buffers=32MB`、`max_connections=24` | [windows.pyw](../scripts/windows.pyw) |
 | 服务连接池 | **硬编码** `new pg.Pool({ max: 8 })` | [main.ts](../src/server/main.ts) |
 | Worker 进程数 | 单个 `worker` 角色；单进程并发默认 `1`，上限 `64` | [main.ts](../src/server/main.ts) · [workers.ts](../src/postgres/workers.ts) |
-| 盲测并发 | `MAX_PG_CONCURRENCY = 1`、`MAX_NON_PG_CONCURRENCY = 3` | [bench-types.ts](../src/rsi/bench-types.ts) |
+| 盲测并发 | `MAX_PG_CONCURRENCY = 1`、`MAX_NON_PG_CONCURRENCY = 3` | bench-types.ts（已移除） |
 | 合流 | 单批次按序 `cherry-pick`，冲突即回滚并停机升级给人 | `mergeVerifiedCommits` |
 | 回归 | 43 份 `469/469`（0 失败 0 跳过） | [package.json](../package.json) 的 `test` 清单 |
 | 发行 | 主发行 + UIG 独立通道，`previousSha` 保留、指针切换即回滚 | [aap-release.mjs](../scripts/aap-release.mjs) |
@@ -69,7 +69,7 @@ M5 的每一个设计取舍都服从这条原则：**只有当某个操作在物
 | --- | --- | --- |
 | **生产 `aap-release` 激活与回滚** | `isIrreversibleSideEffect` 的动作族 + 调用方自报 `approvalKind: 'release_activate'`；`PUT /api/v1/auto-policies/:workflow` 对不可逆工作流直接 409 | 集成批次只能产出 `ready_for_release`，**绝不自动激活**；「上线」永远是人工执行的 `aap-release` |
 | **不可逆外部副作用** | `createGuardedExternalExecutor` + `PgLedger` 四步状态机；缺审批零账本触碰 | 预览实例必须剥离全部外部动作配置，见 3.3 的「预览禁止项」 |
-| **TCB 清单改动** | [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` 与 `isTcbProtected` | 本设计新增的 TCB 条目（4.1、6.5）全部登记为**人工工单**；RSI 与 `agent.code-worktree.v1` 一律不得写入 |
+| **TCB 清单改动** | [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS` 与 `isTcbProtected` | 本设计新增的 TCB 条目（4.1、6.5）全部登记为**人工工单**；RSI 与 `agent.code-worktree.v1` 一律不得写入 |
 
 ### 1.5 不做的事（留 M6+）
 
@@ -161,9 +161,9 @@ claimIdleDelayMs() = 400 + floor(random() * 200)     // 400..599ms
 
 - 只在**空转**（`claim === null`）时抖动；错误重试路径保持 `400` 固定，便于运维按错误日志判断真实故障。
 - 不引入 `Math.random` 之外的随机源，也不改写 `claimFairStep` 的 SQL（`SKIP LOCKED` 已经保证正确性，抖动只为削峰）。
-- 单测断言：抖动值落在 `[400, 600)` 且**不存在**「所有实例返回同一值」的确定性（用 200 次采样断言至少两个不同值）。
+- 单测断言：抖动值落在 `400, 600)` 且**不存在**「所有实例返回同一值」的确定性（用 200 次采样断言至少两个不同值）。
 
-### 2.4 `src/rsi/bench-types.ts` 与 `src/rsi/bench-runner.ts`：盲测并发上限
+### 2.4 bench-types.ts（已移除） 与 bench-runner.ts（已移除）：盲测并发上限
 
 | 常量 | v13 | M5 | 依据 |
 | --- | --- | --- | --- |
@@ -172,7 +172,7 @@ claimIdleDelayMs() = 400 + floor(random() * 200)     // 400..599ms
 
 同步改动：
 
-- **注释与文档必须一起改**。[bench-types.ts](../src/rsi/bench-types.ts) 第 14 行的「便携 PG max_connections = 24，PG 题只允许 1 路」与 [bench-runner.ts](../src/rsi/bench-runner.ts) 的报错文案「必须是 1 到 1 的整数，保护便携 PG 的 max_connections」必须改为按新常量拼装；否则运维看到的是自相矛盾的提示。
+- **注释与文档必须一起改**。[bench-types.ts（已移除） 第 14 行的「便携 PG max_connections = 24，PG 题只允许 1 路」与 bench-runner.ts（已移除） 的报错文案「必须是 1 到 1 的整数，保护便携 PG 的 max_connections」必须改为按新常量拼装；否则运维看到的是自相矛盾的提示。
 - **`BenchConcurrencyConfig` 的字段注释**（`// 必须 >= 1 且 <= 1` / `// 必须 >= 1 且 <= 3`）同步改为引用常量，不写死数字。
 - **默认值不动**：`runBenchSuite` 的调用方若不传 `concurrency`，行为不变（`pgConcurrency=1` / `nonPgConcurrency=1` 的保守起步）。上限放开不等于默认放开。
 - [docs/architecture.md](architecture.md) 与 [docs/harness.md](harness.md) 中「`pgConcurrency=1`、`nonPgConcurrency=2~3`」的段落必须改成「上限 16 / 40，默认仍保守」，避免文档与代码各说一套。这两处文档改动**排在收口波次**统一落地（见 6.4），不在板块 ① 的工单白名单内。
@@ -434,7 +434,7 @@ CREATE INDEX idx_integration_batches_base
 
 ### 4.1 `src/orchestration/integration.ts`（纳入 `TCB_IMMUTABLE_PATHS`）
 
-这是 M5 的**唯一写 `main` 的入口**。它是信任边界本身：一个能改它的候选就能绕过全部门禁直接把代码推进生产分支，因此在 Wave 3A 追加进 [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS`（人工工单）。
+这是 M5 的**唯一写 `main` 的入口**。它是信任边界本身：一个能改它的候选就能绕过全部门禁直接把代码推进生产分支，因此在 Wave 3A 追加进 [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS`（人工工单）。
 
 导出：`runIntegrationBatch(options)`、`INTEGRATION_RESOURCE_KEY = 'integration:main'`、`MAX_REINTEGRATION_ROUNDS = 2`、`MAX_BATCH_TRACKS = 16`、`REGRESSION_CHECKS`、`IntegrationError`（稳定 `reason`）。
 
@@ -587,10 +587,10 @@ createIntegration(input, idempotencyKey?)  -> IntegrationBatchView
 
 | 工单 | 板块 | 允许改动/新建白名单 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v14a-concurrency-base` | ① | `src/server/main.ts`、`tests/worker-concurrency.test.ts`（新建） | `poolMax` 纯函数 + `AAP_PG_POOL_MAX` + 池上限 128；`DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 40`；领单抖动 `[400,600)`；启动日志三事件。`scripts/windows.pyw` 与 `.env` 不在本工单内（TCB → `v14h`） |
-| `v14b-dev-tracks` | ② | `src/postgres/dev-tracks.ts`（新建）、`tests/dev-tracks.test.ts`（新建） | `PgDevTracks` 全方法；状态机转移表逐条；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` 九类原因码。迁移 `015` 与 `migrate.ts` 登记 → **人工工单 `v14h`** |
-| `v14c-integration-gate` | ③ | `src/orchestration/integration.ts`（新建）、`tests/integration-gate.test.ts`（新建） | `integration:main` 串行仲裁、集成工作树复用 `mergeVerifiedCommits`、再整合 ≤2 轮 + 强制再评审、六类全量回归硬门禁（`skip` 即失败）、`git update-ref` CAS 推进；**绝不调用 `aap-release`** |
-| `v14g-bench-concurrency` | ① | `src/rsi/bench-types.ts`、`src/rsi/bench-runner.ts`、`tests/rsi-bench.test.ts` | `MAX_PG_CONCURRENCY = 16`、`MAX_NON_PG_CONCURRENCY = 40`；注释与报错文案同步；默认值不变；边界单测改为引用常量（`17` / `41` 被拒） |
+| `v14a-concurrency-base` | ① | `src/server/main.ts`、worker-concurrency.test.ts（已移除）（新建） | `poolMax` 纯函数 + `AAP_PG_POOL_MAX` + 池上限 128；`DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 40`；领单抖动 `[400,600)`；启动日志三事件。`scripts/windows.pyw` 与 `.env` 不在本工单内（TCB → `v14h`） |
+| `v14b-dev-tracks` | ② | `src/postgres/dev-tracks.ts`（新建）、dev-tracks.test.ts（已移除）（新建） | `PgDevTracks` 全方法；状态机转移表逐条；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` 九类原因码。迁移 `015` 与 `migrate.ts` 登记 → **人工工单 `v14h`** |
+| `v14c-integration-gate` | ③ | `src/orchestration/integration.ts`（新建）、integration-gate.test.ts（已移除）（新建） | `integration:main` 串行仲裁、集成工作树复用 `mergeVerifiedCommits`、再整合 ≤2 轮 + 强制再评审、六类全量回归硬门禁（`skip` 即失败）、`git update-ref` CAS 推进；**绝不调用 `aap-release`** |
+| `v14g-bench-concurrency` | ① | bench-types.ts（已移除）、bench-runner.ts（已移除）、rsi-bench.test.ts（已移除） | `MAX_PG_CONCURRENCY = 16`、`MAX_NON_PG_CONCURRENCY = 40`；注释与报错文案同步；默认值不变；边界单测改为引用常量（`17` / `41` 被拒） |
 
 > **为什么 `v14g` 单独一路**：它与 `v14a` 同属板块 ①，但落点文件完全不重叠（`src/rsi/*` vs `src/server/main.ts`），合并成一个工单只会让「并发上限」与「连接池」两件事在同一个提交里互相掩盖。文件互斥优先于主题聚合。
 
@@ -608,9 +608,9 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v14d-http-sdk` | ②③④ | `src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/index.ts`、`packages/sdk/src/types.ts`、`tests/m5-api-sdk.test.ts`（新建） | 六条路由 + 六个 SDK 方法 + 强类型；503 语义；幂等；`PgDevTracks` / `runIntegrationBatch` / 预览引擎在装配侧接线（api 与 worker 两侧同一份仓储） |
-| `v14f-uig-dev-tracks` | ②③ | `apps/uig/src/dev-tracks-panel.tsx`（新建）、`apps/uig/src/main.tsx`、`apps/uig/src/style.css`、`tests/browser.e2e.ts` | 仅经 `@aap/sdk`；默认折叠零请求；三块独立三态 fail-closed；未知态禁用启停；`pageErrors` 为空并产出 `devTracksPanelMs` |
-| `v14e-parallel-stress` | ①②③ | `tests/m5-concurrent-stress.test.ts`（新建） | ≥4 个开发版本同时编码+验证；≥2 个预览并行且互不可见；3 个批次中 2 个必冲突、1 个成功；断言 `main` 只推进一次、`integration_busy` 出现在预期位置、无 schema/端口/工作树残留 |
+| `v14d-http-sdk` | ②③④ | `src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/index.ts`、`packages/sdk/src/types.ts`、m5-api-sdk.test.ts（已移除）（新建） | 六条路由 + 六个 SDK 方法 + 强类型；503 语义；幂等；`PgDevTracks` / `runIntegrationBatch` / 预览引擎在装配侧接线（api 与 worker 两侧同一份仓储） |
+| `v14f-uig-dev-tracks` | ②③ | `apps/uig/src/dev-tracks-panel.tsx`（新建）、`apps/uig/src/main.tsx`、`apps/uig/src/style.css`、browser.e2e.ts（已移除） | 仅经 `@aap/sdk`；默认折叠零请求；三块独立三态 fail-closed；未知态禁用启停；`pageErrors` 为空并产出 `devTracksPanelMs` |
+| `v14e-parallel-stress` | ①②③ | m5-concurrent-stress.test.ts（已移除）（新建） | ≥4 个开发版本同时编码+验证；≥2 个预览并行且互不可见；3 个批次中 2 个必冲突、1 个成功；断言 `main` 只推进一次、`integration_busy` 出现在预期位置、无 schema/端口/工作树残留 |
 
 `src/server/main.ts` 在 `v14a`（Wave 1）与 `v14d`（Wave 2）各改一次，**顺序由波次保证**，不是同一波次内的竞争。
 
@@ -618,7 +618,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 
 **3A（TCB 对齐，人工）**：
 
-- [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` 追加 `'src/orchestration/integration.ts'`、`'src/orchestration/track-preview.ts'`、`'src/postgres/dev-tracks.ts'`；**不追加** `apps/uig/`（UIG 已是可变层）与 `packages/sdk/`（它是程序接入面，不在信任边界上）。
+- [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS` 追加 `'src/orchestration/integration.ts'`、`'src/orchestration/track-preview.ts'`、`'src/postgres/dev-tracks.ts'`；**不追加** `apps/uig/`（UIG 已是可变层）与 `packages/sdk/`（它是程序接入面，不在信任边界上）。
 - 断言 `isTcbProtected` 对三者返回 `true`，且 [tests/rsi-proxy-policy.test.ts](../tests/rsi-proxy-policy.test.ts) 的 TCB 用例继续通过。
 
 **3B（文档与登记，可自动）**：
@@ -644,7 +644,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | [migrate.ts](../src/postgres/migrate.ts) | `files` 数组登记 `015`（无 `NON_TRANSACTIONAL`） | 在 TCB 清单内 |
 | [windows.pyw](../scripts/windows.pyw) | `AAP_PG_MAX_CONNECTIONS` / `AAP_PG_SHARED_BUFFERS` / `AAP_WORKER_COUNT` + `worker-<n>.log` + `postgres.parameters` 日志 | 启动器是本机进程树的唯一受控入口 |
 | [check-harness.mjs](../scripts/check-harness.mjs) | 迁移份数断言 14 → 15（跟随 `015`） | 验收判据本身（`VERIFIER_SCRIPTS` + TCB） |
-| [policy.ts](../src/rsi/policy.ts) | TCB 追加 6.4-3A 三条 | 红线清单本身 |
+| [policy.ts](../src/execution/tcb-policy.ts) | TCB 追加 6.4-3A 三条 | 红线清单本身 |
 
 `v14h` 的验收（人工执行、逐步留证）：
 
@@ -695,7 +695,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | ① 便携 PG 参数化 | [windows.pyw](../scripts/windows.pyw) 的 `parse_pg_max_connections` / `parse_pg_shared_buffers` / `parse_worker_count` | `AAP_PG_MAX_CONNECTIONS` 默认 `200`（范围 `24..1000`）、`AAP_PG_SHARED_BUFFERS` 默认 `256MB`（上限 `4096MB`）、`AAP_WORKER_COUNT` 默认 `1`（范围 `1..16`），非法值启动期 fail-closed；启动日志 `postgres.parameters` |
 | ① 池上限 | [main.ts](../src/server/main.ts) 的 `resolvePoolMax` | `api=32` / `worker=max(32,min(100,并发+12))` / `rsi=8` / `migrate=2`，显式 `AAP_PG_POOL_MAX` 优先，`POOL_MAX_CEILING=128` |
 | ① 并发默认值 | `DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 40`、`WORKER_MAX_CONCURRENCY = 64` 不变 | 单进程 64 是硬天花板，整机 40 是建议值 |
-| ① 盲测并发上限 | [bench-types.ts](../src/rsi/bench-types.ts) 的 `MAX_PG_CONCURRENCY = 16` / `MAX_NON_PG_CONCURRENCY = 40` | 默认值仍从 1 起步，上限放开不等于默认放开 |
+| ① 盲测并发上限 | bench-types.ts（已移除） 的 `MAX_PG_CONCURRENCY = 16` / `MAX_NON_PG_CONCURRENCY = 40` | 默认值仍从 1 起步，上限放开不等于默认放开 |
 | ② 迁移 `015` | [015_feature_tracks_and_integration.sql](../migrations/015_feature_tracks_and_integration.sql) | 纯 Expand：只新建 `dev_tracks` / `integration_batches` 两表及其索引，零修改旧表；`check-migration-safety.mjs` 对 `001`–`015` 零违规 |
 | ② 开发版本仓储 | `dev-tracks.ts` 的 `PgDevTracks` | 状态机 `DEV_TRACK_TRANSITIONS` / `INTEGRATION_TRANSITIONS`；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` fail-closed；咨询锁 `(92614014, 1)` |
 | ② 隔离预览引擎 | `track-preview.ts` 的 `TrackPreviewManager` | 三重隔离（端口 / schema / 产物目录）；`MAX_PREVIEW_INSTANCES` 默认 4 / 上限 8；`windowsHide` + `stdin` 排水 + `taskkill /T /F` 树杀 |
@@ -726,8 +726,8 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | P1-6 | 跨基线同 sha 之外的分叉未被拦 | 轨道/候选与批次基线的祖先关系校验 `base_sha_diverged` | `dev-tracks-preview` |
 | P1-7 | 凭据剥离漏 `PG*` / 连接串 / `AWS_*` | 凭据剥离覆盖 `PG*` / 连接串 / `AWS_*` 与任意位置关键字 | `integration-workflow` |
 | P1-9 | 关键状态推进 `.catch(() => undefined)` 吞错 | CAS 前任一写失败立即 `batch_invalid`；CAS 后 `ready_for_release` 固定次数重试并明确上报 | `integration-workflow` |
-| P1-11 | `track-preview.ts` / `dev-tracks.ts` 未入 TCB | `TCB_IMMUTABLE_PATHS` 追加两条（见 [policy.ts](../src/rsi/policy.ts)） | `rsi-proxy-policy` |
+| P1-11 | `track-preview.ts` / `dev-tracks.ts` 未入 TCB | `TCB_IMMUTABLE_PATHS` 追加两条（见 [policy.ts](../src/execution/tcb-policy.ts)） | `rsi-proxy-policy` |
 | P1-12 | 门禁子进程缺工具路径 | 白名单透传 `AAP_RSI_PYTHONW` / `AAP_RSI_GIT` / `AAP_CODE_GIT` / `AAP_CHROME` | `integration-workflow` / `m5-concurrent-selfhosting-e2e` |
 | `todo>0` 拦截 | 全量回归出现 `todo` 可能被当作「无失败」放过 | 判据从 `skip` 扩到 `skip` 与 `todo` 双拦截 | `integration-workflow` |
 
-Wave 3B 收口的可验证断言：`tests/m5-concurrent-selfhosting-e2e.test.ts` 的场景 2B/2C **直接运行在裸的真实 `new PgDevTracks(pool)` 上**（零适配器、零补跳），最后一个用例从「缺陷钉」升级为正向联调——完整状态机逐跳落库、`dev_tracks.status === 'integrated'`、主仓检出 `main` 时推进后 `git status --porcelain === ''`。
+Wave 3B 收口的可验证断言：m5-concurrent-selfhosting-e2e.test.ts（已移除） 的场景 2B/2C **直接运行在裸的真实 `new PgDevTracks(pool)` 上**（零适配器、零补跳），最后一个用例从「缺陷钉」升级为正向联调——完整状态机逐跳落库、`dev_tracks.status === 'integrated'`、主仓检出 `main` 时推进后 `git status --porcelain === ''`。

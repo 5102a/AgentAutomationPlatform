@@ -17,7 +17,7 @@ import {
   llmBriefWorkflow,
   parseLlmBriefInput,
 } from '../src/local/llm-workflow.ts';
-import { createTcbLlmProxy, type LlmProxyConfig, type ProxySessionHandle } from '../src/rsi/llm-proxy.ts';
+import { createTcbLlmProxy, type LlmProxyConfig, type ProxySessionHandle } from '../src/execution/llm-proxy.ts';
 import { Check } from 'typebox/value';
 
 const UPSTREAM_KEY = 'sk-host-tcb-only-never-leak-9876543210';

@@ -1,6 +1,5 @@
 import type { Pool } from 'pg';
 import type { DatabasePoolView, Observability, ObservabilityFailure, TaskStatus } from '@aap/sdk';
-import { PgRoadmap } from '../rsi/roadmap.ts';
 
 const taskStatuses: readonly TaskStatus[] = ['queued', 'running', 'review', 'delivered', 'rejected', 'failed'];
 
@@ -125,7 +124,6 @@ export async function readObservability(
   pool: Pool,
   options: { readonly pool?: Pool | null } = {},
 ): Promise<Observability> {
-  const snapshot = await new PgRoadmap(pool).snapshot();
   const databasePool = await readDatabasePool(options.pool ?? null);
   const db = await pool.connect();
   let open = false;
@@ -136,13 +134,6 @@ export async function readObservability(
       'SELECT status, count(*)::int AS count FROM tasks WHERE archived_at IS NULL GROUP BY status');
     const { rows: [archivedRow] } = await db.query<{ archived: number }>(
       'SELECT count(*)::int AS archived FROM tasks WHERE archived_at IS NOT NULL');
-    const { rows: workOrders } = await db.query<{
-      stage: string; state: string; work_order: string | null; thread_id: string | null;
-      base_sha: string; candidate_sha: string | null; updated_at: Date;
-    }>(`
-      SELECT stage, state, work_order, thread_id, base_sha, candidate_sha, updated_at
-      FROM rsi_stages ORDER BY updated_at DESC, stage
-    `);
     const { rows: [taskFailure] } = await db.query<{
       kind: string; task_id: string; version: number; at: Date;
     }>(`
@@ -153,58 +144,23 @@ export async function readObservability(
     await db.query('COMMIT');
     open = false;
 
-    const failures: ObservabilityFailure[] = [];
-    if (taskFailure) {
-      failures.push({
+    const latestFailure: ObservabilityFailure | null = taskFailure
+      ? {
         source: 'task', at: taskFailure.at.toISOString(), kind: taskFailure.kind,
         taskId: taskFailure.task_id, version: taskFailure.version,
-      });
-    }
-    const roadmapFailure = snapshot.attempts
-      .filter(attempt => attempt.status === 'failed')
-      .sort((a, b) => a.updatedAt.localeCompare(b.updatedAt))
-      .at(-1);
-    if (roadmapFailure) {
-      failures.push({
-        source: 'roadmap', at: roadmapFailure.updatedAt,
-        kind: 'roadmap.attempt.failed', phaseNo: roadmapFailure.phaseNo,
-      });
-    }
-    failures.sort((a, b) => a.at.localeCompare(b.at));
+      }
+      : null;
 
-    // 状态清零只在 `byStatus` 里发生一次；这里复用同一份结果，避免同一批计数
-    // 被归一化两遍（total 与 byStatus 若走两次独立计算，将来任一处加过滤就可能
-    // 出现「总数与分项之和不相等」的静默漂移）。
     const statusCounts = byStatus(counts);
     const total = Object.values(statusCounts).reduce((sum, value) => sum + value, 0);
     const archived = archivedRow?.archived ?? 0;
     return {
       generatedAt: new Date().toISOString(),
       tasks: { total, archived, byStatus: statusCounts },
-      roadmap: snapshot.phases.map(phase => ({
-        phaseNo: phase.phaseNo,
-        status: phase.status,
-        baseSha: phase.baseSha,
-        candidateSha: phase.candidateSha,
-      })),
-      activePhase: snapshot.active
-        ? {
-          phaseNo: snapshot.active.phaseNo,
-          attemptId: snapshot.active.id,
-          status: snapshot.active.status,
-          threadId: snapshot.active.threadId,
-        }
-        : null,
-      workOrders: workOrders.map(row => ({
-        stage: row.stage,
-        state: row.state,
-        workOrder: row.work_order,
-        threadId: row.thread_id,
-        baseSha: row.base_sha,
-        candidateSha: row.candidate_sha,
-        updatedAt: row.updated_at.toISOString(),
-      })),
-      latestFailure: failures.at(-1) ?? null,
+      roadmap: [],
+      activePhase: null,
+      workOrders: [],
+      latestFailure,
       ...(databasePool === undefined ? {} : { databasePool }),
     };
   } catch (error) {

@@ -9,7 +9,7 @@
 
 本文是 M6（前端重设计）的**落地设计与文件互斥工单表**。承接基线是 M5（v14）双通道不可变上线 `c556dfb644dee3be9ff6ecf48345705fa82875c7`（主发行 229 文件、UIG 独立通道 `3637012a…caa58`、迁移 `015` 已对生产库只追加落地），此后的 `1a984da` 只隔离了 `windows-concurrency` 的测试配置、未重新发版。回执见[发布验收证据](history/releases.md)与[结构化回执](evidence/2026-11-21.json)。
 
-> **本文的性质**：第一至四节是设计与映射口径，第五至八节是波次、工单表、冻结契约与验收门禁。文中以代码字体书写的路径（例如 `apps/uig/src/app/shell.tsx`、`apps/uig/src/features/factory/scene-model.ts`、`tests/m6-scene-model.test.ts`）在对应波次交付前**并不存在**，因此一律不写成 Markdown 链接，避免制造死链；已存在的文件使用仓库相对链接，并由 `node scripts/check-docs.mjs` 与 `node scripts/check-harness.mjs` 核验。
+> **本文的性质**：第一至四节是设计与映射口径，第五至八节是波次、工单表、冻结契约与验收门禁。文中以代码字体书写的路径（例如 `apps/uig/src/app/shell.tsx`、`apps/uig/src/features/factory/scene-model.ts`、m6-scene-model.test.ts（已移除））在对应波次交付前**并不存在**，因此一律不写成 Markdown 链接，避免制造死链；已存在的文件使用仓库相对链接，并由 `node scripts/check-docs.mjs` 与 `node scripts/check-harness.mjs` 核验。
 >
 > **本文只改三个文件**：本文件、[知识库入口](README.md)、[路线与差距](roadmap.md)。它不触碰任何代码、构建配置、迁移或发行指针，提交前工作区必须干净。
 
@@ -32,13 +32,13 @@ M6 要把 AAP 的工作台从「一个能用的表单页」，换成**一座可�
 | 连接池遥测 | **没有任何 HTTP 投影**，只有启动期日志 `pool.configured` 与 `pool.budget_warning`；池实例经 `PgTasks.pool` 可达 | [main.ts](../src/server/main.ts) · [tasks.ts](../src/postgres/tasks.ts) |
 | 编排模型 | `agent.lead-orchestrate.v1`：子任务上限 **5**（`MAX_ORCHESTRATED_SUBTASKS`），委派深度上限 **3**（默认 2），`needs` 是同批兄弟 key，步骤为 `decompose` / `delegate` / `verify` | [lead.ts](../src/orchestration/lead.ts) |
 | 门禁 | 固定六项 `build` / `check` / `migration-check` / `docs-check` / `harness-check` / `full-regression`；单条回执字段 `name` / `exitCode` / `durationMs` / `failures` / `skipped` / `passed` | `integration.ts` · [types.ts](../packages/sdk/src/types.ts) |
-| 四轨优化器 | 固定顺序 `general` / `repo-aap` / `uig` / `business` | [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) |
+| 四轨优化器 | 固定顺序 `general` / `repo-aap` / `uig` / `business` | optimizer-policy.ts（已移除） |
 | UIG 现有实现 | M6 前基线为 14 个文件（10 个 `.tsx` + 1 个 `.ts` + 2 个 `.css` + 1 个 `vite-env.d.ts`；`check-harness` 只扫 `.ts` / `.tsx`，故报告 12 个源文件），旧 `style.css` 312 行、全手写 class、无 token、**无任何 canvas / 3D / 拓扑依赖**；`SYNC_INTERVAL_MS = 900`、状态轮询 7000ms。Phase 1 已把该文件换成 token 化的 `styles/app.css` + `styles/tokens.css` | main.tsx · app.css · tokens.css |
-| e2e 契约 | `tests/browser.e2e.ts` 全文 1014 行，headless Chromium、视口 1440×940、`locale: zh-CN`、**不传任何 `args`** | browser.e2e.ts |
+| e2e 契约 | browser.e2e.ts（已移除） 全文 1014 行，headless Chromium、视口 1440×940、`locale: zh-CN`、**不传任何 `args`** | browser.e2e.ts |
 | 构建 | Node `>=26.13.1 <27`、Vite 8.3.8、React 19.3.1、TS 6.0.3、`erasableSyntaxOnly`、`module: NodeNext`（相对导入带扩展名） | [package.json](../package.json) · [tsconfig.json](../tsconfig.json) |
 | 发行 | 入口必须是 `dist/uig/index.html`；逐文件 SHA-256、禁止符号链接、干净检出、顶层只允许 `uig-release.json` 与 `dist/`、**完全离线** | [aap-release.mjs](../scripts/aap-release.mjs) |
 | 服务端静态服务 | 只有 `GET /` → `index.html` 与静态根，**没有 SPA fallback** → 前端只能用 query 路由 | [http.ts](../src/server/http.ts) |
-| 信任边界 | `TCB_IMMUTABLE_PATHS` **不含** `apps/uig/` 与 `packages/sdk/`；RSI 的 `uig` 作用域只允许 `apps/uig/src/` | [policy.ts](../src/rsi/policy.ts) |
+| 信任边界 | `TCB_IMMUTABLE_PATHS` **不含** `apps/uig/` 与 `packages/sdk/`；RSI 的 `uig` 作用域只允许 `apps/uig/src/` | [policy.ts](../src/execution/tcb-policy.ts) |
 
 ### 1.3 五条硬不变量（M6 全程不可违反）
 
@@ -129,7 +129,7 @@ M6 要把 AAP 的工作台从「一个能用的表单页」，换成**一座可�
 | **6 门禁激光安检门** | 集成批次 | `listIntegrationBatches()` | 同上，跟随「并行开发面板」 |
 | **双通道发布前台** | 主发行 + UIG 通道 | `getRelease()`（30s 轮询）+ Phase 0 `release.uig` | 页面加载即可亮 |
 
-> 这条「街区跟随面板」的规则不是美术取舍，而是 e2e 硬约束：`tests/browser.e2e.ts` 在展开前把 `/api/v1/workers`、`/api/v1/plugins`、`/api/v1/rsi/optimizer/tracks`、`/api/v1/dev-tracks`、`/api/v1/integrations` 的请求数记在数组里并断言为 **0**。工厂是默认视图，若它在首屏就为 Worker 街区拉一次 `listWorkers()`，这条断言立刻失败。**画布与面板共享同一个 query 与同一份 `expanded` 状态：一处点亮，两处同时点亮，且全程只发一次请求。**
+> 这条「街区跟随面板」的规则不是美术取舍，而是 e2e 硬约束：browser.e2e.ts（已移除） 在展开前把 `/api/v1/workers`、`/api/v1/plugins`、`/api/v1/rsi/optimizer/tracks`、`/api/v1/dev-tracks`、`/api/v1/integrations` 的请求数记在数组里并断言为 **0**。工厂是默认视图，若它在首屏就为 Worker 街区拉一次 `listWorkers()`，这条断言立刻失败。**画布与面板共享同一个 query 与同一份 `expanded` 状态：一处点亮，两处同时点亮，且全程只发一次请求。**
 
 ### 2.5 全对象可点击投影：右侧毛玻璃抽屉
 
@@ -442,7 +442,7 @@ node scripts/check-docs.mjs && node scripts/check-harness.mjs                  #
 
 **Phase 1 独立验收**：
 
-- `browser-test` 全绿且 **`tests/browser.e2e.ts` 零改动**；
+- `browser-test` 全绿且 **browser.e2e.ts（已移除） 零改动**；
 - 折叠态五条路径请求数为 0；
 - `pageErrors` 为空、`>=400` 响应只有既有六类白名单；
 - 首屏（不含 `engine-3d`）≤ 400KB gz；
@@ -536,7 +536,7 @@ Phase 0 ──▶ Phase 1 ──▶ Phase 2 ──▶ Phase 3 ──▶ Phase 4
 
 ## 六、e2e 冻结契约（重构的唯一硬标准）
 
-本节把 `tests/browser.e2e.ts`（1014 行）里**任何重构都不得破坏**的事实集中列出，作为每个 Phase 的验收清单。行号对应当前基线（`1a984da`）。
+本节把 browser.e2e.ts（已移除）（1014 行）里**任何重构都不得破坏**的事实集中列出，作为每个 Phase 的验收清单。行号对应当前基线（`1a984da`）。
 
 ### 6.1 三层冻结策略
 
@@ -620,7 +620,7 @@ Phase 0 ──▶ Phase 1 ──▶ Phase 2 ──▶ Phase 3 ──▶ Phase 4
 
 ## 七、验收门禁（Definition of Done）
 
-1. **默认全屏工厂与 e2e 共存**：默认视图是 2.5D 办公工厂，`browser-test` 在**不改 `tests/browser.e2e.ts`** 的前提下全绿（Phase 1–3），`pageErrors` 与 `console.error` 为空，`>=400` 响应只有既有的六类白名单。
+1. **默认全屏工厂与 e2e 共存**：默认视图是 2.5D 办公工厂，`browser-test` 在**不改 browser.e2e.ts（已移除）** 的前提下全绿（Phase 1–3），`pageErrors` 与 `console.error` 为空，`>=400` 响应只有既有的六类白名单。
 2. **画布零新增请求**：折叠态下工厂不请求 `/workers`、`/plugins`、`/rsi/optimizer/tracks`、`/dev-tracks`、`/integrations`；展开面板时工厂与 DOM 面板**共用同一次读取**（总请求数不因画布而增加）。
 3. **拟人投影三方一致**：画布上的每间办公室 / 每个小人 / 每张桌 / 每条线束都能追溯到 SDK 真实字段（清单见 §2.2），且 DOM 抽屉里显示的档案与对应面板逐字段一致；不存在任何「画出来但没有数据来源」的对象。
 4. **状态未知诚实表达**：任一街区 503 时整体熄灯 + 告示牌 + 角色 `stuck` + 抽屉禁用写操作；`UnknownState` 的七条规则全部满足。
@@ -676,12 +676,12 @@ node scripts/aap-release.mjs uig-pack / uig-verify / uig-status
 
 ## 十、实施状态（Phase 0–4 已全部落地，回填）
 
-五波次已全部实现并合流到 `main`。下表是逐阶段的实施状态与**实测**结论；数字来自本机 `pnpm build`（Node 26.13.1 / vite 8.3.8 / Rolldown）与 `tests/browser.e2e.ts` 真实浏览器运行，不是估算。
+五波次已全部实现并合流到 `main`。下表是逐阶段的实施状态与**实测**结论；数字来自本机 `pnpm build`（Node 26.13.1 / vite 8.3.8 / Rolldown）与 browser.e2e.ts（已移除） 真实浏览器运行，不是估算。
 
 | Phase | 状态 | 落地证据（源码入口） | 实测结论 |
 | --- | --- | --- | --- |
 | 0 后端两处只读遥测 | ✅ 已落地 | [observability.ts](../src/server/observability.ts) 的 `databasePool`、[http.ts](../src/server/http.ts) 的 `version.uig`、[types.ts](../packages/sdk/src/types.ts)、[observability.test.ts](../tests/observability.test.ts) | 两处均只增字段；`databasePool` 只报 api 进程池（`mode` / `max` 由装配侧注入，缺省为 `null`）；`uig` 未注入时严格为 `null`，不编造 |
-| 1 设计系统与壳层 | ✅ 已落地 | tokens.css、components/ui/、side-rail.tsx、top-bar.tsx、command-palette.tsx、nav.ts、query.ts、store.ts | `tests/browser.e2e.ts` 零改动全绿；折叠态零请求；`.gate-skipped strong` 与 `.gate-failed strong` 的 computed color 逐字符相等（二者共用同一组 token） |
+| 1 设计系统与壳层 | ✅ 已落地 | tokens.css、components/ui/、side-rail.tsx、top-bar.tsx、command-palette.tsx、nav.ts、query.ts、store.ts | browser.e2e.ts（已移除） 零改动全绿；折叠态零请求；`.gate-skipped strong` 与 `.gate-failed strong` 的 computed color 逐字符相等（二者共用同一组 token） |
 | 2 拟人投影与业务页 | ✅ 已落地 | `projection.ts`（纯函数投影，`Availability` 四态）、`persona-drawer.tsx`、`office-card.tsx`、`platform-telemetry.tsx`、workers-view.tsx、plugins-view.tsx、`dev-tracks-view.tsx`、inbox-view.tsx、rsi-view.tsx | 抽屉 / 画布 / 拓扑共用同一份投影与同一个 `selectedEntity`；`/rsi.html` 静态页与原链接保留 |
 | 3 拓扑图（`@xyflow/react` v12） | ✅ 已落地 | `topology-view.tsx`（轻壳）→ `topology-screen.tsx`（引擎层，`lazy()`） | 引擎独立 chunk `topology-screen`，实测 **267.47KB raw / 85.02KB gz**；首屏不加载 |
 | 4 2.5D 体素办公工厂（Three.js / R3F） | ✅ 已落地（**独立 UIG 发版仍为人工单，本次未执行**） | `factory-view.tsx` → `factory-screen.tsx` → `factory-scene.tsx`；布局 `factory-layout.ts`；探针 `factory-probe.ts`；后处理 `factory-post.tsx` | 壳 `factory-screen` **12.38KB**、3D 场景 `factory-scene` **989.30KB raw / 257.79KB gz**，均为独立懒加载 chunk；`off` / `low` / `high` 三档与上下文丢失降级到内嵌拓扑 |

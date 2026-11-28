@@ -26,16 +26,16 @@ import { migrate } from '../postgres/migrate.ts';
 import { PgRerun } from '../postgres/rerun.ts';
 import { PgTasks } from '../postgres/tasks.ts';
 import { PgTraceTree } from '../postgres/trace-tree.ts';
-import { exportTraceTreeToDevArchive } from '../rsi/archive.ts';
-import { DEFAULT_PRODUCTION_PORT } from '../rsi/continuous.ts';
+import { exportTraceTreeToDevArchive } from '../execution/trace-archive.ts';
 import {
   DEFAULT_STALE_AFTER_MS, PgWorkerRegistry, WORKER_MAX_CONCURRENCY,
 } from '../postgres/workers.ts';
 import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, type AgentExecutor, type HarnessSpec, type WorkOrder,
-} from '../rsi/executor.ts';
+} from '../execution/t3-executor.ts';
 import { createApi } from './http.ts';
-import { runRsi } from '../rsi/runner.ts';
+
+const DEFAULT_PRODUCTION_PORT = 8786;
 const exec = promisify(execFile);
 
 /**
@@ -1522,8 +1522,6 @@ async function main(): Promise<void> {
         console.log(JSON.stringify({ event: 'workflow.retirement', retiredTaskIds, legacy }));
       }
       console.log('Database migration verified');
-    } else if (mode === 'rsi') {
-      await runRsi(pool, stop.signal);
     } else {
       const runRoot = process.env.AAP_ACP_RUN_ROOT;
       const title = process.env.AAP_SOURCE_TITLE ?? 'ACP 母片';
@@ -1572,9 +1570,6 @@ async function main(): Promise<void> {
             accepts: acceptsDeliveryInput,
           })),
           workers,
-          // 只读投影需要独立连接池：它要在自己的连接上开 REPEATABLE READ READ ONLY
-          // 事务，不能借用写路径的连接语义。
-          optimizerPool: pool,
           observabilityPool: pool,
           ...(opsToken === undefined ? {} : { opsToken }),
         });

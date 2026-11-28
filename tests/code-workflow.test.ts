@@ -8,7 +8,7 @@ import { promisify } from 'node:util';
 import { randomUUID } from 'node:crypto';
 import { localBackend, planSteps, type Capability, type Claim, type JsonObject } from '@aap/core';
 import { artifactName, fileSha256 } from '../src/artifacts.ts';
-import { isTcbProtected } from '../src/rsi/policy.ts';
+import { isTcbProtected } from '../src/execution/tcb-policy.ts';
 import {
   CODE_REVIEW_WORKFLOW_ID,
   CODE_WORKTREE_WORKFLOW_ID,
@@ -166,7 +166,7 @@ test('受控编码输入在边界拒绝越界路径与 TCB 触碰（fail-closed�
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['C:/secret.txt'] })), false);
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['src\\feature.ts'] })), false);
   // TCB 红线：精确文件、目录前缀与不带斜杠的目录条目都必须在入参阶段被拒。
-  assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['src/rsi/policy.ts'] })), false);
+  assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['src/execution/tcb-policy.ts'] })), false);
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['migrations/'] })), false);
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['migrations'] })), false);
   assert.equal(acceptsCodeWorktreeInput(worktreeInput('proj-a', { allowedPaths: ['.claude/settings.json'] })), false);
@@ -244,7 +244,7 @@ test('agent.code-worktree.v1 越界或触碰 TCB 的改动被拦截并清理隔�
   const { root } = await createRepo({
     'README.md': 'baseline\n',
     [allowedFile]: 'export const value = 1;\n',
-    'src/rsi/policy.ts': 'export const tcb = true;\n',
+    'src/execution/tcb-policy.ts': 'export const tcb = true;\n',
   });
   const artifactDir = await mkdtemp(join(tmpdir(), 'aap-code-artifacts-'));
   const worktreeRoot = await mkdtemp(join(tmpdir(), 'aap-code-wt-'));
@@ -269,7 +269,7 @@ test('agent.code-worktree.v1 越界或触碰 TCB 的改动被拦截并清理隔�
       artifactDir, repoRoot: root, worktreeRoot, gitBinary,
       codeExecutor: fileExecutor({
         [allowedFile]: 'export const value = 3;\n',
-        'src/rsi/policy.ts': 'export const tcb = false;\n',
+        'src/execution/tcb-policy.ts': 'export const tcb = false;\n',
       }),
     });
     await assert.rejects(
@@ -785,10 +785,10 @@ test('TCB 红线覆盖 RSI 定义/裁决面与任务内核写入口：入参阶�
   // 这些文件决定「派发什么、按什么判据裁决、会话能否续用」。它们一旦可被候选
   // 改写，统计门禁、选题来源与会话准入都会退化成候选自己起草的规则书。
   const decisionSurface = [
-    'src/rsi/plan.ts',
-    'src/rsi/roadmap.ts',
-    'src/rsi/continuous.ts',
-    'src/rsi/t3-session.ts',
+    'src/execution/t3-executor.ts',
+    'src/execution/tcb-policy.ts',
+    'src/execution/llm-proxy.ts',
+    'src/execution/trace-archive.ts',
     'src/postgres/tasks.ts',
     'src/server/http.ts',
   ];

@@ -54,7 +54,7 @@ M1 严格遵守[工程 Harness 红线](harness.md)：`packages/core` 零第三�
 
 ### Wave 3（收口、基线建立、自主进化试跑与上线）
 
-1. 在 `package.json` 登记全部 v10 新测试，扩展 `tests/browser.e2e.ts` 建立 UIG 决策效率浏览器评测基线；
+1. 在 `package.json` 登记全部 v10 新测试，扩展 browser.e2e.ts（已移除） 建立 UIG 决策效率浏览器评测基线；
 2. 跑通 1 次真实复合树状任务试点（拆子任务 → 触发人工审批暂停释放租约 → UIG 批准续跑 → 独立验收交付）；
 3. 基于已有 `epoch-001` 预算执行 Track B 第 2 轮自主进化（P1 插件或 P2 Skills 路由）并核验 Ladder 收紧与算力包络；
 4. 同步更新[现行架构](architecture.md)、[工程 Harness](harness.md)、[操作手册](operations.md)与[发布验收历史](history/releases.md)，运行 `build`、`test`、`browser-test`、`docs-check`、`harness-check`，经 `aap-release` 不可变打包并停机切换上线 **AAP v10**。

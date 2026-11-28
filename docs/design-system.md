@@ -61,7 +61,7 @@ tests/uig-design-system.test.ts 静态守卫。
 
 ### 2.5 门禁同色契约（不可改）
 
-`--gate-skipped-{fg,bg,border}` 必须逐条指向 `--gate-failed-*`。`tests/browser.e2e.ts` 会逐字节
+`--gate-skipped-{fg,bg,border}` 必须逐条指向 `--gate-failed-*`。browser.e2e.ts（已移除） 会逐字节
 比对 `.gate-skipped strong` 与 `.gate-failed strong` 的 computed color，两者必须完全相同；
 「跳过」不得退化成灰色。
 

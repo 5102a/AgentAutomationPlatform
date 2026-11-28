@@ -35,7 +35,6 @@ import {
 } from '../orchestration/code-workflow.ts';
 import type { Source } from '../mv/source.ts';
 import { defaultUigActiveFile } from './release-info.ts';
-import { PgRoadmap } from '../rsi/roadmap.ts';
 import { mvWorkflow } from '../mv/workflow.ts';
 import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
 import { acceptsLlmBriefInput, llmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
@@ -63,7 +62,6 @@ import type { CreateApiOptions } from './routes/contracts.ts';
 import { registerRuntimeRoutes } from './routes/runtime.ts';
 import { registerTaskRoutes } from './routes/tasks.ts';
 import { registerWorkerRoutes } from './routes/workers.ts';
-import { registerOptimizerRoutes } from './routes/optimizer.ts';
 
 export type {
   CreateApiOptions, RegisteredWorkflow,
@@ -303,8 +301,6 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     rerun: options.rerun ?? new PgRerun(tasks.pool, tasks),
     traceTree: options.traceTree ?? null,
     workers: options.workers ?? null,
-    optimizerPool: options.optimizerPool ?? null,
-    roadmap: new PgRoadmap(tasks.pool),
     clipWorkflowKey: mvWorkflow().key,
     opsGuard,
   };
@@ -312,7 +308,6 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   registerRuntimeRoutes(app, context);
   registerTaskRoutes(app, context);
   registerWorkerRoutes(app, context);
-  registerOptimizerRoutes(app, context);
 
   registerEventStream(app, tasks);
   return app;

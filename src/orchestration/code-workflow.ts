@@ -17,9 +17,8 @@ export { assertCodeReviewOutcome, CODE_REVIEW_RESULT_SCHEMA, codeReviewOutcomeSc
 export { VERIFY_CHECKS, type VerifyCheck } from '../delivery/code-checks.ts';
 import type { PgSharedContext } from '../postgres/context.ts';
 import type { Workflow } from '../postgres/tasks.ts';
-import { safeSystemEnv } from '../rsi/bench-sandbox.ts';
-import { DEEPSEEK_MODEL, SUPPORTED_HARNESSES, assertHarness, harnessCommand, type HarnessId } from '../rsi/executor.ts';
-import { TCB_IMMUTABLE_PATHS, isTcbProtected } from '../rsi/policy.ts';
+import { DEEPSEEK_MODEL, SUPPORTED_HARNESSES, assertHarness, harnessCommand, safeSystemEnv, type HarnessId } from '../execution/t3-executor.ts';
+import { TCB_IMMUTABLE_PATHS, isTcbProtected } from '../execution/tcb-policy.ts';
 
 // M3 v12a：受控隔离编码、只读交叉评审与无冲突合流。
 //

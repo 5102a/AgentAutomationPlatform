@@ -58,12 +58,6 @@ export interface CreateApiOptions {
    */
   workers?: PgWorkerRegistry;
   /**
-   * 多轨优化器只读投影用的连接池（M4 ④）。单独给出而不复用 `tasks.pool`，是因为
-   * 只读投影要在**自己的**连接上开 `REPEATABLE READ READ ONLY` 事务，不能借用
-   * 写路径的连接语义。未注入时 `/api/v1/rsi/optimizer/*` 返回 503。
-   */
-  optimizerPool?: Pool;
-  /**
    * 是否对外暴露受控编码 / 只读评审工作流。默认关闭：没有配置 git 基线与 T3 执行的
    * 隔离环境不应接单，因此派单入口与发现列表都不出现这两条工作流。
    */

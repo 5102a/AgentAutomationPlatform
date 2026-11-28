@@ -8,7 +8,6 @@ import type { PgTasks } from '../../postgres/tasks.ts';
 import type { PgTraceTree } from '../../postgres/trace-tree.ts';
 import type { PgWorkerRegistry } from '../../postgres/workers.ts';
 import type { Source } from '../../mv/source.ts';
-import type { PgRoadmap } from '../../rsi/roadmap.ts';
 import type { WorkflowRegistry } from '../../orchestration/workflow-registry.ts';
 import { opsGuardRequestOf, type OpsGuard } from './auth.ts';
 import type {
@@ -50,8 +49,6 @@ export interface ApiContext {
   readonly rerun: PgRerun;
   readonly traceTree: PgTraceTree | null;
   readonly workers: PgWorkerRegistry | null;
-  readonly optimizerPool: Pool | null;
-  readonly roadmap: PgRoadmap;
   /**
    * ACP 母片工作流的持久化键。`/workbench` 的 `workflow` 字段一直是它，与「这次装了
    * 哪些工作流」无关，因此由装配方单独给出，而不是从注册表里取第 0 项。

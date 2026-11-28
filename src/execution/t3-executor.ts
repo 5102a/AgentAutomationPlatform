@@ -1,7 +1,7 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
 import { sanitizedSandboxEnv, type ProxySessionHandle, type ProxyTelemetry } from './llm-proxy.ts';
-import { assertRoleHarness, type RoleModelPolicy, type RsiRole } from './policy.ts';
+import { assertRoleHarness, type RoleModelPolicy, type RsiRole } from './tcb-policy.ts';
 
 // The only model the RSI executors may use, in the bare form shared by the
 // cross-executor contract, T3 and real CLI output. Anything else must fail
@@ -596,4 +596,22 @@ export function createT3Executor(config: T3Config): AgentExecutor {
       return { status: 'unsupported', reason: 'T3 Code 没有公开取消入口，保留原会话对账。' };
     },
   };
+}
+
+
+const SAFE_ENV_NAMES = new Set([
+  'PATH', 'SYSTEMROOT', 'COMSPEC', 'PATHEXT', 'TEMP', 'TMP', 'USERPROFILE',
+  'SYSTEMDRIVE', 'WINDIR', 'HOMEDRIVE', 'HOMEPATH', 'NUMBER_OF_PROCESSORS',
+  'PROCESSOR_ARCHITECTURE',
+]);
+
+export function safeSystemEnv(
+  base: Readonly<Record<string, string | undefined>> = process.env,
+): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [name, value] of Object.entries(base)) {
+    if (value === undefined) continue;
+    if (SAFE_ENV_NAMES.has(name.toUpperCase())) env[name] = value;
+  }
+  return env;
 }

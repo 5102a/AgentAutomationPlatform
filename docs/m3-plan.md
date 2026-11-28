@@ -28,7 +28,7 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 ### 本轮已确认的边界决定
 
 1. **M3 只做「可自动化的研发闭环」**：开发、评审、返工、合流、回归全自动；生产 `aap-release` 激活仍保留人工确认，M3 不放开这一格。
-2. **①③④ 全部落在既有可变层内**：编码闭环写仓库源码，Trace 只读，业务子轨只在 `harness/business/`。TCB 清单（[policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS`）继续禁止 RSI 自改，M3 的 TCB 内改动只能由人工计划工单落地。
+2. **①③④ 全部落在既有可变层内**：编码闭环写仓库源码，Trace 只读，业务子轨只在 `harness/business/`。TCB 清单（[policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS`）继续禁止 RSI 自改，M3 的 TCB 内改动只能由人工计划工单落地。
 3. **②不是放宽审批，而是给审批做减法**：只对「纯本地、可逆、无外部副作用」类任务跳过人工点击，其余一律不跳过。
 
 ## 二、关键设计
@@ -39,15 +39,15 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 
 - 输入用 TypeBox 严格 schema（`additionalProperties: false`）：`projectId`、`title`、`goal`、`baseSha`（`^[a-f0-9]{40}$`）、`allowlist`（仓库相对路径或目录前缀，1–32 条）、`verify`（登记在册的验证配方 ID）、`budget`。`allowlist` 与 `verify` 均为必填，缺省直接 schema 拒绝。
   - **实际落地（以此为准）**：真实字段为 `projectId`、`worktreeLabel`、`baseRef?`（默认 `HEAD`）、`prompt`、`allowedPaths`（1–50 条）、`verifyChecks?`（`VERIFY_CHECKS` 子集）、`harness?`、`model?`、`effort?`、`cleanupOnVerify?`；没有 `title`、`goal`、`baseSha` 输入项与 `budget`，基线提交由 `baseRef` 在 prepare 阶段解析为 40 位 SHA。
-- 执行：在仓库外的 `.local/worktrees/<taskId>/` 建 detached worktree，复用 [runner.ts](../src/rsi/runner.ts) 已验证的 `git worktree add --detach` 与 `-c core.hooksPath=… -c commit.gpgsign=false` 形态；随后复用 `createT3Executor`（[executor.ts](../src/rsi/executor.ts)）以 `claude-code` harness 承载。
+- 执行：在仓库外的 `.local/worktrees/<taskId>/` 建 detached worktree，复用 runner.ts（已移除） 已验证的 `git worktree add --detach` 与 `-c core.hooksPath=… -c commit.gpgsign=false` 形态；随后复用 `createT3Executor`（[executor.ts](../src/execution/t3-executor.ts)）以 `claude-code` harness 承载。
   - **实际落地**：工作树落在 `artifactDir` 同级的 `.code-worktrees/`（可用 `worktreeRoot` 覆盖），目录名 `<worktreeLabel>-<taskId 前 8 位>`、分支 `aap/code/<worktreeLabel>-<baseSha 前 12 位>`。执行入口是**可注入**的：模块自带默认的 `createHarnessCodeExecutor` / `createHarnessReviewExecutor`（[code-workflow.ts](../src/orchestration/code-workflow.ts)，经 `runHiddenCommand` + `buildSanitizedHarnessEnv` 调本地 harness），而[服务装配](../src/server/main.ts) 的 `createCodeExecutors` 会**覆盖**两者——编码侧仍用 `createT3Executor`（`AAP_RSI_T3_EXE` / `_CLI` / `_PROVIDER`）启动 `code-worktree:<branch>` 会话并轮询 `inspect` 到终态，评审侧把 diff 落到仓库外临时目录后以 `--permission-mode plan` 只读调 `claude`，再用 `assertCodeReviewOutcome` 严格校验结论。
-- **前置放宽（必须显式记账）**：T3 适配器原先硬断言 `effort === 'high'` 且 argv 固定 `--option effort=high`，直接传 `medium` 会抛错。v12a/Wave 1.5 已把断言改为登记档位集合 `low` / `medium` / `high` / `xhigh` / `max` 并让 argv 取实际档位；集合外（含大小写变体与空串）在任何副作用之前直接拒绝。适配器未传时仍默认 `high` 以兼容历史回执；编码工作流 `agent.code-worktree.v1` 自身默认 `medium`，`high` 只给显式声明深度意图的子任务。`src/rsi/executor.ts` 在 TCB 清单内，此项只能由人工计划工单落地，RSI 自身不得自改。
-  - **实际落地**：[executor.ts](../src/rsi/executor.ts) 的 `T3_EFFORT_TIERS` 为 `['low', 'medium', 'high', 'xhigh', 'max']`，`DEFAULT_T3_EFFORT` 仍是 `'high'`；[code-workflow.ts](../src/orchestration/code-workflow.ts) 的 `DEFAULT_CODE_EFFORT = 'medium'`，两者是各自独立的默认值。
-- 白名单文件校验：改动集由 `git status --porcelain --untracked-files=all` 与 `git diff --name-only <baseSha>` 合并去重；每个路径必须命中工单 `allowlist`，且必须同时通过 `isTcbProtected`（复用 [policy.ts](../src/rsi/policy.ts)，不新建第二套路径判定）。任一不符即 fail-closed：不提交、不产出 SHA、不进入评审。
+- **前置放宽（必须显式记账）**：T3 适配器原先硬断言 `effort === 'high'` 且 argv 固定 `--option effort=high`，直接传 `medium` 会抛错。v12a/Wave 1.5 已把断言改为登记档位集合 `low` / `medium` / `high` / `xhigh` / `max` 并让 argv 取实际档位；集合外（含大小写变体与空串）在任何副作用之前直接拒绝。适配器未传时仍默认 `high` 以兼容历史回执；编码工作流 `agent.code-worktree.v1` 自身默认 `medium`，`high` 只给显式声明深度意图的子任务。`src/execution/t3-executor.ts` 在 TCB 清单内，此项只能由人工计划工单落地，RSI 自身不得自改。
+  - **实际落地**：[executor.ts](../src/execution/t3-executor.ts) 的 `T3_EFFORT_TIERS` 为 `['low', 'medium', 'high', 'xhigh', 'max']`，`DEFAULT_T3_EFFORT` 仍是 `'high'`；[code-workflow.ts](../src/orchestration/code-workflow.ts) 的 `DEFAULT_CODE_EFFORT = 'medium'`，两者是各自独立的默认值。
+- 白名单文件校验：改动集由 `git status --porcelain --untracked-files=all` 与 `git diff --name-only <baseSha>` 合并去重；每个路径必须命中工单 `allowlist`，且必须同时通过 `isTcbProtected`（复用 [policy.ts](../src/execution/tcb-policy.ts)，不新建第二套路径判定）。任一不符即 fail-closed：不提交、不产出 SHA、不进入评审。
   - **实际落地**：字段名为 `allowedPaths`；越界或命中 `TCB_IMMUTABLE_PATHS` 即在 verify 前失败。验收失败一律清理隔离工作树现场（`cleanupOnVerifyFailure`），成功时才由 `cleanupOnVerify` 决定保留或清理。
 - 受控验证门禁：`verify` 只接受登记配方（`check` / `build` / `test` / `docs-check` / `harness-check` 及其组合），不接受任意 shell 字符串。配方全绿才允许提交；任一非零退出即失败并保留工作树现场供对账。
   - **实际落地**：登记配方为 `VERIFY_CHECKS = ['check', 'docs-check', 'harness-check', 'build']`，**不含 `test`**；`verifyCheckCommand` 对未知配方直接抛错，argv 由固定程序路径拼装，绝不透传任意 shell 字符串。
-  - **注意**：`verifyChecks` 在 schema 里是**可选**项，缺省解析为空数组，即「不跑任何验证配方」也能通过派单校验——配方门禁只在显式给出时才生效。要保证「配方全绿才允许提交」，必须显式传 `verifyChecks`；`effort` 也只校验非空，档位合法性在 [executor.ts](../src/rsi/executor.ts) 的 `resolveT3Effort` 于执行期判定。
+  - **注意**：`verifyChecks` 在 schema 里是**可选**项，缺省解析为空数组，即「不跑任何验证配方」也能通过派单校验——配方门禁只在显式给出时才生效。要保证「配方全绿才允许提交」，必须显式传 `verifyChecks`；`effort` 也只校验非空，档位合法性在 [executor.ts](../src/execution/t3-executor.ts) 的 `resolveT3Effort` 于执行期判定。
 - 产出：`{ worktreePath, commitSha, changedFiles, verifyReceipts, artifactSha256 }`。`commitSha` 必须等于 `git rev-parse HEAD`，父提交必须等于 `baseSha`（单提交，不夹带历史）；否则判失败。
   - **实际落地**：交付回执字段为 `schema` / `projectId` / `baseSha` / `commitSha` / `branch` / `worktreePath` / `changedFiles` / `checksPassed` / `verifiedAt`，另附产物 `artifactId` / `sha256` / `bytes` / `worktreeRemoved`；没有 `verifyReceipts` 与 `artifactSha256`。`commitSha` 取自 `git rev-parse HEAD`，**基线约束实际是「后继关系」而不是「父提交必须等于 baseSha」**：要求 `HEAD !== baseSha`、`merge-base --is-ancestor baseSha HEAD` 成立、隔离工作区干净，并且改动数在 1..`MAX_CHANGED_FILES`(2000) 之间；因此一次执行提交多个提交是允许的，只要它们都从冻结基线派生。
 
@@ -55,11 +55,11 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 
 - **只读**：输入 `diffText`、`changedFiles`、`baseSha`、`commitSha` 与评审重点；不写工作树、不提交、不改数据库任务状态。
   - **实际落地**：输入为 `projectId`、`targetCommitSha`、`baseSha`、`allowedPaths`、`checklist?`；diff 由模块按 `baseSha..targetCommitSha` 自行计算，不接收外部 `diffText`。工作流步骤为 `prepare → review → verify`，其中 `review` 用 `--permission-mode plan` 只读 argv 调评审器。
-- 确定性审计复用 `auditCandidateDiff`（[anti-hack.ts](../src/rsi/anti-hack.ts)）：TCB 一票否决、新增行禁止伪造回执、禁止硬编码题号/评测路径/敏感环境变量读取、Diff 体量上限。工单 `allowlist` 越界由评审模块自身判定并记为 P0——两套判定都通过才算通过。
-  - **实际落地（重要差异）**：`code-workflow.ts` **不调用** `auditCandidateDiff`；它复用 [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` 与 `isTcbProtected` 对改动路径做 TCB/越界判定，并以 `allowedPaths` 为准。`auditCandidateDiff` 的四项硬规则只作用于 RSI 候选补丁（业务子轨见 2.4）。两处判定不合并，各自在自己的通道内 fail-closed。
+- 确定性审计复用 `auditCandidateDiff`（anti-hack.ts（已移除））：TCB 一票否决、新增行禁止伪造回执、禁止硬编码题号/评测路径/敏感环境变量读取、Diff 体量上限。工单 `allowlist` 越界由评审模块自身判定并记为 P0——两套判定都通过才算通过。
+  - **实际落地（重要差异）**：`code-workflow.ts` **不调用** `auditCandidateDiff`；它复用 [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS` 与 `isTcbProtected` 对改动路径做 TCB/越界判定，并以 `allowedPaths` 为准。`auditCandidateDiff` 的四项硬规则只作用于 RSI 候选补丁（业务子轨见 2.4）。两处判定不合并，各自在自己的通道内 fail-closed。
 - 输出结构化 JSON：`{ verdict: 'pass' | 'needs-fix', findings: [{ id, severity: 'P0' | 'P1', file, line?, summary, failureScenario }] }`。P0 阻断合流，P1 只记录；禁止用自由文本表达阻塞结论。
   - **实际落地**：结论 schema 为 `code-review-v1`：`{ schema, targetCommitSha, baseSha, readyToMerge, p0Findings: [{file, reason}], p1Findings: [{file, reason}], summary }`；没有 `verdict`、`findings`、`severity`、`line`、`failureScenario`。阻塞判据是 `readyToMerge === false` 或 `p0Findings.length > 0`，`assertCodeReviewOutcome` 把区间绑定（`targetCommitSha` / `baseSha` 必须与请求一致）与「有 P0 必须 `readyToMerge: false`」查死。落库到共享上下文 `code_review_delivery` 的记录形如 `{ schema, projectId, baseSha, targetCommitSha, readyToMerge, p0Count, p1Count, findings: { p0, p1 }, changedFiles, summary, reviewOutcomeSha256, verifiedAt }`。
-- 模型异构：评审角色与开发角色必须不同模型或不同执行入口，沿用 [policy.ts](../src/rsi/policy.ts) 的 `RoleModelPolicy` Mode B 同构要求；critic 角色无写权限。
+- 模型异构：评审角色与开发角色必须不同模型或不同执行入口，沿用 [policy.ts](../src/execution/tcb-policy.ts) 的 `RoleModelPolicy` Mode B 同构要求；critic 角色无写权限。
   - **实际落地（差异）**：编码与评审共用同一 `deepseek-v4.1-flash` 与 `claude-code` harness（`assertHarness` 只允许该模型），隔离靠**执行入口**：编码可写隔离工作树，评审以 `--permission-mode plan` 只读。这是「不同执行入口」，不是不同模型；文档不再声称评审角色是异构模型。
 - 评审失败只产出 findings，不自动改代码——修改一律回到 `agent.code-worktree.v1` 的新一轮工单。
 
@@ -134,8 +134,8 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 ### 2.4 业务 Task-Agent Harness 子轨（板块 ④）
 
 - 新增 business-track.ts（已移除） 与 `harness/business/`（README + 题库与指标声明位置）。
-- **无需新迁移**：`business` 已由 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 写入 `rsi_candidates.scope_layer` 约束，[policy.ts](../src/rsi/policy.ts) 已把 `business → ['harness/business/']` 纳入可变层判定。
-- 复用同一套门禁：`auditCandidateDiff`（传 `scopeLayer: 'business'`）与 `evaluateStatisticalGate`（[stats-gate.ts](../src/rsi/stats-gate.ts)）原样调用，不复制实现、不调参放宽。
+- **无需新迁移**：`business` 已由 [012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 写入 `rsi_candidates.scope_layer` 约束，[policy.ts](../src/execution/tcb-policy.ts) 已把 `business → ['harness/business/']` 纳入可变层判定。
+- 复用同一套门禁：`auditCandidateDiff`（传 `scopeLayer: 'business'`）与 `evaluateStatisticalGate`（stats-gate.ts（已移除））原样调用，不复制实现、不调参放宽。
 - 独立题库与预算：`.local/rsi-bench/business-epoch-001/`（仓库外，沿用既有约定），独立 `rsi_epoch_budgets` 行（`epoch_id` 前缀 `business-`）与独立 `max_evals`。
 - 物理隔离：business 轨道不得改动 `harness/repo-aap/`、`apps/uig/src/`、`.agents/skills/`（作用域判定已拒绝）；`harness-check` 增补一条结构守卫：`harness/business/` 内不得出现 `src/`、`packages/`、`apps/uig/` 的专属路径引用，与通用层去实体化同型。
 
@@ -163,9 +163,9 @@ M3 一次收口两件事：**目标中态总验收（Mid-State GA）**，以及 
 
 | 工单 | 板块 | 允许改动/新建白名单 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v12a-code-worktree` | ① | `src/orchestration/code-worktree.ts`、`src/rsi/executor.ts`、`tests/code-worktree.test.ts` | 隔离 worktree + 严格输入 schema + `allowlist` 与 `isTcbProtected` 双重判定 + 登记配方门禁 + 单提交 SHA；T3 适配器 `effort` 放宽为登记档位集合 `low` / `medium` / `high` / `xhigh` / `max`（默认 `high`，集合外拒绝）；越白名单改动 fail-closed 且不留提交；回归覆盖「越界文件拒绝」「验证失败不提交」「父提交不等于 baseSha 拒绝」。**实际**：`src/orchestration/code-workflow.ts` 与 `tests/code-workflow.test.ts`（`code-worktree.ts` 未创建），评审任务一并并入该模块 |
-| `v12b-code-review` | ① | `src/orchestration/code-review.ts`、`tests/code-review.test.ts` | 只读评审，复用 `auditCandidateDiff` 四项硬规则 + allowlist 判定；输出严格 P0/P1 JSON；`needs-fix` 不自动改代码；回归覆盖「P0 阻断」「P1 不阻断」「自由文本不出结论」「只读：工作树与任务状态零变化」。**实际**：并入 `code-workflow.ts` 与 `tests/code-workflow.test.ts`，**不调用** `auditCandidateDiff`，改为复用 `isTcbProtected` + `allowedPaths`；结论字段为 `readyToMerge` / `p0Findings` / `p1Findings` |
-| `v12c-auto-release-policy` | ② | `migrations/013_auto_release_policies.sql`、`src/postgres/migrate.ts`、`src/postgres/auto-policy.ts`、`tests/auto-policy.test.ts` | 只追加迁移并登记；策略表 + 决策审计表 + 单行熔断；五条硬红线为代码常量；隔离 PG 回归覆盖「全策略开启且未冻结时，外部副作用任务仍强制人工」「冻结后全量 manual」「缺历史 fail-closed」「决策表拒绝 UPDATE/DELETE」。**实际**：路径一致，但审计表名为 `auto_release_audit`（**不是** `auto_release_decisions`），决策枚举为 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen` |
+| `v12a-code-worktree` | ① | `src/orchestration/code-worktree.ts`、`src/execution/t3-executor.ts`、code-worktree.test.ts（已移除） | 隔离 worktree + 严格输入 schema + `allowlist` 与 `isTcbProtected` 双重判定 + 登记配方门禁 + 单提交 SHA；T3 适配器 `effort` 放宽为登记档位集合 `low` / `medium` / `high` / `xhigh` / `max`（默认 `high`，集合外拒绝）；越白名单改动 fail-closed 且不留提交；回归覆盖「越界文件拒绝」「验证失败不提交」「父提交不等于 baseSha 拒绝」。**实际**：`src/orchestration/code-workflow.ts` 与 `tests/code-workflow.test.ts`（`code-worktree.ts` 未创建），评审任务一并并入该模块 |
+| `v12b-code-review` | ① | `src/orchestration/code-review.ts`、code-review.test.ts（已移除） | 只读评审，复用 `auditCandidateDiff` 四项硬规则 + allowlist 判定；输出严格 P0/P1 JSON；`needs-fix` 不自动改代码；回归覆盖「P0 阻断」「P1 不阻断」「自由文本不出结论」「只读：工作树与任务状态零变化」。**实际**：并入 `code-workflow.ts` 与 `tests/code-workflow.test.ts`，**不调用** `auditCandidateDiff`，改为复用 `isTcbProtected` + `allowedPaths`；结论字段为 `readyToMerge` / `p0Findings` / `p1Findings` |
+| `v12c-auto-release-policy` | ② | `migrations/013_auto_release_policies.sql`、`src/postgres/migrate.ts`、`src/postgres/auto-policy.ts`、auto-policy.test.ts（已移除） | 只追加迁移并登记；策略表 + 决策审计表 + 单行熔断；五条硬红线为代码常量；隔离 PG 回归覆盖「全策略开启且未冻结时，外部副作用任务仍强制人工」「冻结后全量 manual」「缺历史 fail-closed」「决策表拒绝 UPDATE/DELETE」。**实际**：路径一致，但审计表名为 `auto_release_audit`（**不是** `auto_release_decisions`），决策枚举为 `auto_approved` / `manual_required` / `blocked_irreversible` / `blocked_frozen` |
 | `v12d-trace-tree` | ③ | `src/postgres/trace-tree.ts`、`tests/trace-tree.test.ts` | 只读投影；`rootTaskId` / `decisionDigest` / `operationKey` / 产物 SHA 回读；缺失进 `gaps` 不编造；节点与深度上限显式报错；回归覆盖「链路完整」「三类 gap 如实标注」「只读无写入」。**实际**：路径一致；上限是「入参超硬顶报错 + 树撞上限截断记 `*_truncated`」，gap 为 8 个下划线枚举 |
 
 ### Wave 2（三路，依赖 Wave 1 接口）
@@ -179,9 +179,9 @@ Wave 1 交付后，Wave 2 只按接口对接，不改 Wave 1 模块内部。下�
 
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v12e-orchestration-api` | ①+④ | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、business-track.ts（已移除）、`harness/business/`、`tests/orchestration-m3.test.ts` | 两段串行：先放开子工作流白名单并接入「并行开发 → 并行评审 → 限次返工 → 合流 → 回归」阶段机，再接业务子轨登记与 `harness-check` 结构守卫；新增 `GET /api/v1/tasks/:id/trace-tree`、`GET /api/v1/auto-release/policies`、`POST /api/v1/auto-release/freeze` 与 SDK 对应方法；端到端覆盖「一次真实开发闭环」与「合流冲突落 `merge_conflict`」。**实际**：拆成两次提交（`1fd2a7e` 编排 + `813cc6b` API/SDK）；自动放行端点真实路径为 `/api/v1/auto-policies`、`/api/v1/auto-policies/:workflow`、`/api/v1/auto-policies/freeze`、`/api/v1/auto-policies/unfreeze`、`/api/v1/auto-policies/audit`、`POST /api/v1/tasks/:id/auto-release`；回归文件为 `tests/self-hosting.test.ts` 与 `tests/m3-api-sdk.test.ts`（未创建 `orchestration-m3.test.ts`） |
-| `v12f-uig-trace-view` | ③ | `apps/uig/src/`、`tests/browser.e2e.ts` | 仅经 `@aap/sdk` 实现只读 Trace 钻取面板（目标 → 任务树/worktree SHA/评审结论 → 路由与成本 → 外部回执 → 产物 SHA，`gaps` 显式可见）；浏览器实测断言 `pageErrors` 为空并产出钻取耗时基线。**实际**：**已落地**——`apps/uig/src/trace-drilldown.tsx`（只读 Trace 钻取）与 `apps/uig/src/auto-policy-panel.tsx`（自动放行控制面板：熔断/解冻 + 审计回读）、共享文案 `labels.ts`；`tests/browser.e2e.ts` 增量覆盖钻取与放行面板，产出 `traceDrilldown` / `autoPolicy` 指标。经跨家族 Mode B 盲审与真实浏览器实测 |
-| `v12g-concurrency-stress` | ⑤ | `tests/concurrency-m3.test.ts`、`tests/support/` | ≥3 根任务耦合并发（含审批暂停/恢复）、Worker 停机重启在途收敛、回滚期间在途不被误杀；断言租约零丢失、零重复派发、`unknown` 全收敛。**实际**：文件为 `tests/midstate-stress.test.ts`（`concurrency-m3.test.ts` 未创建），四个压测用例覆盖并发 + 写序锁、审批休眠 → 重启 → 批量恢复、级联重跑与在途保护、停机收敛 + 全局熔断 |
+| `v12e-orchestration-api` | ①+④ | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、business-track.ts（已移除）、`harness/business/`、orchestration-m3.test.ts（已移除） | 两段串行：先放开子工作流白名单并接入「并行开发 → 并行评审 → 限次返工 → 合流 → 回归」阶段机，再接业务子轨登记与 `harness-check` 结构守卫；新增 `GET /api/v1/tasks/:id/trace-tree`、`GET /api/v1/auto-release/policies`、`POST /api/v1/auto-release/freeze` 与 SDK 对应方法；端到端覆盖「一次真实开发闭环」与「合流冲突落 `merge_conflict`」。**实际**：拆成两次提交（`1fd2a7e` 编排 + `813cc6b` API/SDK）；自动放行端点真实路径为 `/api/v1/auto-policies`、`/api/v1/auto-policies/:workflow`、`/api/v1/auto-policies/freeze`、`/api/v1/auto-policies/unfreeze`、`/api/v1/auto-policies/audit`、`POST /api/v1/tasks/:id/auto-release`；回归文件为 `tests/self-hosting.test.ts` 与 `tests/m3-api-sdk.test.ts`（未创建 `orchestration-m3.test.ts`） |
+| `v12f-uig-trace-view` | ③ | `apps/uig/src/`、browser.e2e.ts（已移除） | 仅经 `@aap/sdk` 实现只读 Trace 钻取面板（目标 → 任务树/worktree SHA/评审结论 → 路由与成本 → 外部回执 → 产物 SHA，`gaps` 显式可见）；浏览器实测断言 `pageErrors` 为空并产出钻取耗时基线。**实际**：**已落地**——`apps/uig/src/trace-drilldown.tsx`（只读 Trace 钻取）与 `apps/uig/src/auto-policy-panel.tsx`（自动放行控制面板：熔断/解冻 + 审计回读）、共享文案 `labels.ts`；browser.e2e.ts（已移除） 增量覆盖钻取与放行面板，产出 `traceDrilldown` / `autoPolicy` 指标。经跨家族 Mode B 盲审与真实浏览器实测 |
+| `v12g-concurrency-stress` | ⑤ | concurrency-m3.test.ts（已移除）、`tests/support/` | ≥3 根任务耦合并发（含审批暂停/恢复）、Worker 停机重启在途收敛、回滚期间在途不被误杀；断言租约零丢失、零重复派发、`unknown` 全收敛。**实际**：文件为 `tests/midstate-stress.test.ts`（`concurrency-m3.test.ts` 未创建），四个压测用例覆盖并发 + 写序锁、审批休眠 → 重启 → 批量恢复、级联重跑与在途保护、停机收敛 + 全局熔断 |
 
 ### Wave 3（收口、真实自举试跑与上线）
 
@@ -235,7 +235,7 @@ M3 之后，AAP 成为自己的研发执行方。边界如下：
 | 编码用 `createT3Executor` | **仍然用**：服务装配的 `createCodeExecutors` 构造 `createT3Executor` 并轮询会话到终态；模块自带 `createHarnessCodeExecutor` / `createHarnessReviewExecutor` 作为可覆盖的默认实现 | [main.ts](../src/server/main.ts) 的 `createCodeExecutors` |
 | 评审复用 `auditCandidateDiff` 四项硬规则 | 评审**不调用** `auditCandidateDiff`；TCB/越界判定由 `isTcbProtected` + `allowedPaths` 完成 | [code-workflow.ts](../src/orchestration/code-workflow.ts) import 仅 `TCB_IMMUTABLE_PATHS` / `isTcbProtected` |
 | 评审输出 `{ verdict, findings[{severity}] }` | 输出 `code-review-v1`：`{ readyToMerge, p0Findings[{file, reason}], p1Findings[{file, reason}], summary }` | `codeReviewOutcomeSchema` / `assertCodeReviewOutcome` |
-| 评审与开发异构模型 | 同一 `deepseek-v4.1-flash` + `claude-code` harness，隔离靠执行入口（编码可写、评审 `--permission-mode plan` 只读） | [executor.ts](../src/rsi/executor.ts) 的 `assertHarness` |
+| 评审与开发异构模型 | 同一 `deepseek-v4.1-flash` + `claude-code` harness，隔离靠执行入口（编码可写、评审 `--permission-mode plan` 只读） | [executor.ts](../src/execution/t3-executor.ts) 的 `assertHarness` |
 | 编排阶段 `decompose → develop → review → rework → merge → verify` | 固定三步 `decompose → delegate → verify`；开发/评审是两个子工作流，返工复用既有委派，合流在工作流之外 | `leadOrchestrateWorkflow()` |
 | 子工作流白名单 | `LEAD_SUBTASK_WORKFLOWS = ['local.jsonl-summary.v1', 'local.llm-brief.v1', 'agent.code-worktree.v1', 'agent.code-review.v1']` | [lead.ts](../src/orchestration/lead.ts) |
 | 合流冲突落 `merge_conflict` | 抛 `CodeMergeConflictError`，并把工作树回滚到 `expectedBaseSha` | `mergeVerifiedCommits` |
@@ -246,11 +246,11 @@ M3 之后，AAP 成为自己的研发执行方。边界如下：
 | Trace 钻取返回 `{ root, nodes, links, gaps }` | 返回 `{ rootTaskId, nodes, externalReceipts, costSummary, truncated, gaps }`；gap 为 8 个下划线枚举 | `TraceTreeSnapshot` |
 | Trace 上限「超限报错而不是截断」 | 两段式：入参超硬顶报错（`maxDepth ≤ 16`、`maxNodes ≤ 200`），树撞上限截断并记 `*_truncated` | `optionInteger` / `TRUNCATION_KINDS` |
 | 业务子轨并入 `v12e` 一起上线 | `business-track.ts` 与 `harness/business/` 已落地并有回归，但**未接入服务装配**，无 HTTP 端点与环境变量开关 | [main.ts](../src/server/main.ts) 无 business 引用 |
-| `v12f-uig-trace-view` 交付 UIG 钻取面板 | **已落地**：`trace-drilldown.tsx` + `auto-policy-panel.tsx` + `labels.ts`，仅经 `@aap/sdk`，经 Mode B 盲审与真实浏览器实测 | `apps/uig/src/` 新增三文件，`tests/browser.e2e.ts` 覆盖 |
-| `v12g` 测试文件 `tests/concurrency-m3.test.ts` | 实际为 [midstate-stress.test.ts](../tests/midstate-stress.test.ts) | `package.json` test 清单 |
-| `v12e` 测试文件 `tests/orchestration-m3.test.ts` | 实际为 [self-hosting.test.ts](../tests/self-hosting.test.ts) 与 [m3-api-sdk.test.ts](../tests/m3-api-sdk.test.ts) | 同上 |
+| `v12f-uig-trace-view` 交付 UIG 钻取面板 | **已落地**：`trace-drilldown.tsx` + `auto-policy-panel.tsx` + `labels.ts`，仅经 `@aap/sdk`，经 Mode B 盲审与真实浏览器实测 | `apps/uig/src/` 新增三文件，browser.e2e.ts（已移除） 覆盖 |
+| `v12g` 测试文件 concurrency-m3.test.ts（已移除） | 实际为 [midstate-stress.test.ts](../tests/midstate-stress.test.ts) | `package.json` test 清单 |
+| `v12e` 测试文件 orchestration-m3.test.ts（已移除） | 实际为 [self-hosting.test.ts](../tests/self-hosting.test.ts) 与 [m3-api-sdk.test.ts](../tests/m3-api-sdk.test.ts) | 同上 |
 | 自动化开关命名 | **不存在** `AAP_CODE_WORKFLOW_HARNESS` 这个变量，也没有 `/api/v1/auto-release/*` 路由；真实变量与路由见下两行与[操作手册](operations.md#m3-受控编码与-trace-钻取运维) | [main.ts](../src/server/main.ts) / [http.ts](../src/server/http.ts) |
 | 新增的编码类环境变量 | 真实变量：`AAP_CODE_WORKFLOW_ENABLED`（总开关）、`AAP_CODE_REPO_ROOT`、`AAP_CODE_EXECUTE_TIMEOUT_MS`、`AAP_CODE_REVIEW_TIMEOUT_MS`、`AAP_CODE_HARNESS_BIN`、`AAP_CODE_CLAUDE_BIN`、`AAP_RSI_T3_EXE` / `_CLI` / `_PROVIDER`、`AAP_RSI_PYTHONW`；无 `AAP_TRACE_TREE*` / `AAP_AUTO_RELEASE*` / `AAP_BUSINESS*` | [main.ts](../src/server/main.ts) / [code-workflow.ts](../src/orchestration/code-workflow.ts) |
-| TCB 清单新增项 | 新增 `src/postgres/auto-policy.ts`、`src/orchestration/code-workflow.ts`；business-track.ts（已移除） 后于全景优化 Wave 1C 一并纳入 | [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` |
+| TCB 清单新增项 | 新增 `src/postgres/auto-policy.ts`、`src/orchestration/code-workflow.ts`；business-track.ts（已移除） 后于全景优化 Wave 1C 一并纳入 | [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS` |
 
 `docs/history/releases.md` 与 `docs/evidence/` 的 v12 行留待最终发版后填入真实线上 SHA，本页不预填。

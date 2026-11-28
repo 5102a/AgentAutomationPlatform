@@ -32,7 +32,6 @@ test('CLI 架构分层红线：业务与控制面命令只经 @aap/sdk，不直�
     'src/cli/commands/tasks.ts',
     'src/cli/commands/decisions.ts',
     'src/cli/commands/runtime.ts',
-    'src/cli/commands/rsi.ts',
   ];
   for (const file of files) {
     const src = readFileSync(new URL(`../${file}`, import.meta.url), 'utf8');
@@ -162,7 +161,6 @@ test('SDK 路由覆盖一致性守卫：服务端全部 /api/v1 路由均在 @aa
     'src/server/routes/runtime.ts',
     'src/server/routes/tasks.ts',
     'src/server/routes/workers.ts',
-    'src/server/routes/optimizer.ts',
   ];
   const routes = new Set<string>();
   for (const file of routeFiles) {
@@ -171,7 +169,7 @@ test('SDK 路由覆盖一致性守卫：服务端全部 /api/v1 路由均在 @aa
       routes.add(match[1]!);
     }
   }
-  assert.ok(routes.size >= 22, `应发现至少 22 条 /api/v1 路由，实际 ${routes.size}`);
+  assert.ok(routes.size >= 15, `应发现至少 15 条 /api/v1 路由，实际 ${routes.size}`);
   // 校验每条路由的静态关键段在 SDK 中均有体现（动态参数 :id / :workflow / :version / :contextId 映射为拼接段）
   for (const route of routes) {
     const staticSegments = route
@@ -273,16 +271,7 @@ test('runCli：通过注入 fetch 走完整 @aap/sdk 链路（health / workflow 
   );
   assert.equal(JSON.parse(io3.out).id, '11111111-1111-4111-8111-111111111111');
 
-  // 4. rsi approve-proposal 必须透传 --ops-token 到 x-aap-ops-token
-  const io4 = capture();
-  assert.equal(
-    await runCli(['rsi', 'approve-proposal', 'prop-1', '--by', 'tester', '--ops-token', 'secret-ops-1', '--json'], { ...io4, fetch: mockFetch }),
-    EXIT_OK,
-  );
-  const approveReq = seenHeaders.find(item => item.url.endsWith('/api/v1/rsi/optimizer/proposals/prop-1/approve'));
-  assert.equal(approveReq?.opsToken, 'secret-ops-1');
-
-  // 5. task watch --until-terminal --no-reconnect --json（走 SDK watchTaskEvents）
+  // 4. task watch --until-terminal --no-reconnect --json（走 SDK watchTaskEvents）
   const io6 = capture();
   assert.equal(
     await runCli([
@@ -412,7 +401,6 @@ test('runCli：覆盖全部控制面命令域（status DAG / --watch / inbox / a
     ['status', '--watch', '--interval', '200', '--max-ticks', '1'],
     ['inbox'],
     ['approval', 'list', '--status', 'pending'],
-    ['rsi', 'tracks'],
     ['context', 'write', '--scope', 'project', '--scope-id', 'p1', '--project', 'p1', '--key', 'k1', '--payload', '{"a":1}'],
   ]) {
     const io = capture();
@@ -477,9 +465,6 @@ test('runCli：枚举/非负整数边界在进程内挡成 exit 2，且不发任
     // worker 整数边界
     ['worker', 'list', '--stale-ms', '0'],
     ['worker', 'reap', '--stale-ms', '-5'],
-    // rsi
-    ['rsi', 'proposals', '--limit', '501'],
-    ['rsi', 'proposals', '--limit', '0'],
   ];
 
   for (const argv of cases) {
@@ -504,7 +489,6 @@ test('runCli：合法边界值原样送到 @aap/sdk（含端点值），枚举�
 
   for (const argv of [
     ['approval', 'list', '--status', 'all'],
-    ['rsi', 'proposals', '--limit', '500'],
   ]) {
     const io = capture();
     const code = await runCli([...argv, '--json'], { ...io, fetch: mockFetch });
@@ -513,7 +497,6 @@ test('runCli：合法边界值原样送到 @aap/sdk（含端点值），枚举�
 
   // 断言查询串按原样透传到 SDK → HTTP，枚举与端点值都没有被 CLI 二次加工
   assert.ok(seen.includes('/api/v1/approvals?status=all'), seen.join('\n'));
-  assert.ok(seen.includes('/api/v1/rsi/optimizer/proposals?limit=500'), seen.join('\n'));
 });
 
 test('SDK 浏览器纯净度红线：packages/sdk/src 严禁导入任何 node:* 内置模块', () => {

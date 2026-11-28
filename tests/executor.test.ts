@@ -5,7 +5,7 @@ import {
   DEEPSEEK_MODEL, DEFAULT_T3_EFFORT, SUPPORTED_HARNESSES, T3_EFFORT_TIERS, assertHarness,
   createLocalExecutor, createT3Executor, harnessCommand, matchesWorkOrder, reconcileSession,
   telemetryState, type ExecutionIdentity, type RunCommand, type WorkOrder,
-} from '../src/rsi/executor.ts';
+} from '../src/execution/t3-executor.ts';
 
 const order: WorkOrder = {
   id: 'aap-phase-03',

@@ -63,7 +63,7 @@ M4 一次收口四件事，全部可在本机真实 PostgreSQL 与多进程下�
 | --- | --- | --- |
 | **生产 `aap-release` 激活与回滚** | `isIrreversibleSideEffect` 的 `release.activate` / `release.rollback` / `uig.activate` / `uig.rollback` 动作族，以及调用方自报 `approvalKind: 'release_activate'` 这条「表里插不进、但一经声明即按不可逆处理」的输入侧红线；`PUT /api/v1/auto-policies/:workflow` 在 `enabled === true` 时对不可逆工作流直接 409（[http.ts](../src/server/http.ts)），可落库的审批枚举只有 `external_action` / `budget` / `direction` / `delivery` | 板块 ② 新增的 `check-migration-safety` 与 v3 发行同样只能由人工执行；`v13b` 工单的发行相关改动**只能由人工计划工单落地** |
 | **不可逆外部副作用**（外部权威写、支付、对外发布） | [external-action.ts](../src/execution/external-action.ts) 的 `createGuardedExternalExecutor` 强制 `approvalId` + `PgLedger` 四步状态机；缺审批零账本触碰 | 板块 ③ 的外部动作类插件**只允许**经这条通道执行，见 4.4 |
-| **TCB 清单改动** | [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` 与 `isTcbProtected`：RSI 候选与 `agent.code-worktree.v1` 两条通道都一票否决 | M4 需要改 TCB 内文件（`migrate.ts`、`check-harness.mjs`、`aap-release.mjs`、`aap-release.d.mts`、`windows.pyw`），全部登记为**人工工单**，见第六节末表 |
+| **TCB 清单改动** | [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS` 与 `isTcbProtected`：RSI 候选与 `agent.code-worktree.v1` 两条通道都一票否决 | M4 需要改 TCB 内文件（`migrate.ts`、`check-harness.mjs`、`aap-release.mjs`、`aap-release.d.mts`、`windows.pyw`），全部登记为**人工工单**，见第六节末表 |
 
 三条红线的验收方式不变：任何一条被绕过，等价于 M4 整体失败，不进入 DoD。
 
@@ -203,7 +203,7 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 | **`92614014`** | **优化器轨道策略（板块 ④）** | **双参 `(92614014, 1)`** |
 | **`92614015`** | **RSI 独立评测尝试（`review.ts`，Wave 1C 迁入）** | **双参 `pg_advisory_xact_lock(92614015, hashtext(<评测绑定>))`** |
 
-> **已修（Wave 1C P2-1）**：[review.ts](../src/rsi/review.ts) 原先的 `reviewLock = 92614009` 与共享上下文共用同一键域（都是 `(92614009, hashtext(text))`）。两者绑定的字符串不同，实际碰撞概率极低，但这是键域**别名**而不是独立域——一次重构就能让两个不相干的子系统互相阻塞，且从锁等待日志上看不出来。全景优化 Wave 1C 已把它迁到本模块独占的 `92614015`，导出 `RSI_REVIEW_ADVISORY_LOCK`，并由 [rsi-hardening 测试](../tests/rsi-hardening.test.ts)对全部键做两两不重叠的静态断言。
+> **已修（Wave 1C P2-1）**：review.ts（已移除） 原先的 `reviewLock = 92614009` 与共享上下文共用同一键域（都是 `(92614009, hashtext(text))`）。两者绑定的字符串不同，实际碰撞概率极低，但这是键域**别名**而不是独立域——一次重构就能让两个不相干的子系统互相阻塞，且从锁等待日志上看不出来。全景优化 Wave 1C 已把它迁到本模块独占的 `92614015`，导出 `RSI_REVIEW_ADVISORY_LOCK`，并由 rsi-hardening 测试（已移除）对全部键做两两不重叠的静态断言。
 
 ### 2.4 能力亲和、公平轮转与负载感知
 
@@ -240,7 +240,7 @@ ALTER TABLE tasks ADD COLUMN root_task_id uuid;
 > [worker-pool.test.ts](../tests/worker-pool.test.ts)（单进程池：保活定时器、排水、僵尸回收、
 > `metadata` 省略保留现值）、[multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts)
 > （多进程故障转移与优雅排水压测）与 [m4-api-sdk.test.ts](../tests/m4-api-sdk.test.ts)（HTTP/SDK 投影）。
-> **没有** `tests/worker-registry.test.ts` 与 `tests/worker-failover.test.ts` 两个文件名。
+> **没有** worker-registry.test.ts（已移除） 与 worker-failover.test.ts（已移除） 两个文件名。
 
 `tests/worker-pool.test.ts`（真实 PostgreSQL）覆盖：能力亲和、负载感知公平领取、`SKIP LOCKED` 并发领取零重复、接管后迟到回执落 `late_receipt`、`draining` 拒绝新领取与停机收敛、心跳保活不覆写 `status`。多进程故障转移压测在 [multiprocess-worker-stress.test.ts](../tests/multiprocess-worker-stress.test.ts)，见 6.3。
 
@@ -355,7 +355,7 @@ plugin-sandbox.ts（已移除） 已经解决了「RSI 候选插件不得在 TCB
 | 能力 | RSI 中间件 | 注册为工作流能力，进入正常派单 |
 | 外部动作 | 不允许 | 允许，但**只能**经 `createGuardedExternalExecutor` + `PgLedger` |
 
-复用而非复制：`buildCredentialFreePluginEnv`（plugin-sandbox.ts（已移除））、`isTcbProtected`（[policy.ts](../src/rsi/policy.ts)）、`runHiddenCommand`（[code-workflow.ts](../src/orchestration/code-workflow.ts)，已导出，要求绝对程序路径）、Win32 Job Object 树杀（[windows.pyw](../scripts/windows.pyw) 的 `tree-argv`）全部直接调用，不另写第二份。**注意一个耦合**：直接 import `runHiddenCommand` 会让 `src/plugins/registry.ts` 依赖 `src/orchestration/code-workflow.ts`，而后者在 TCB 清单内。为避免把插件执行面挂在 TCB 文件上，Wave 1 的取舍是**只借用同一启动契约**（绝对路径 + 参数数组 + `windowsHide` + 经 `scripts/windows.pyw tree-argv`），把这份十来行的 argv 组装放进 `registry.ts` 自己的 `pluginRun`，并在测试里断言其 argv 前四段与 `runHiddenCommand` 的形态逐字一致。这样插件层不产生对 TCB 模块的 import 边，也不复制任何业务逻辑。
+复用而非复制：`buildCredentialFreePluginEnv`（plugin-sandbox.ts（已移除））、`isTcbProtected`（[policy.ts](../src/execution/tcb-policy.ts)）、`runHiddenCommand`（[code-workflow.ts](../src/orchestration/code-workflow.ts)，已导出，要求绝对程序路径）、Win32 Job Object 树杀（[windows.pyw](../scripts/windows.pyw) 的 `tree-argv`）全部直接调用，不另写第二份。**注意一个耦合**：直接 import `runHiddenCommand` 会让 `src/plugins/registry.ts` 依赖 `src/orchestration/code-workflow.ts`，而后者在 TCB 清单内。为避免把插件执行面挂在 TCB 文件上，Wave 1 的取舍是**只借用同一启动契约**（绝对路径 + 参数数组 + `windowsHide` + 经 `scripts/windows.pyw tree-argv`），把这份十来行的 argv 组装放进 `registry.ts` 自己的 `pluginRun`，并在测试里断言其 argv 前四段与 `runHiddenCommand` 的形态逐字一致。这样插件层不产生对 TCB 模块的 import 边，也不复制任何业务逻辑。
 
 ### 4.2 `domain-plugin-v1` 清单与校验
 
@@ -495,11 +495,11 @@ plugin-sandbox.ts（已移除） 已经解决了「RSI 候选插件不得在 TCB
 > `plugins/` 结构守卫落在 **TCB 内**的 [check-harness.mjs](../scripts/check-harness.mjs)
 > （随 `plugins/` 入 TCB 一起受保护），未另建 `check-plugin-safety.mjs`。
 
-`tests/domain-plugins.test.ts`：每条拒绝原因码各一条负样本；`compliance-audit` 端到端产出产物与 SHA-256；超时/输出超限/非法 JSON 三类都以固定原因码失败且**进程树被杀干净**。
+domain-plugins.test.ts（已移除）：每条拒绝原因码各一条负样本；`compliance-audit` 端到端产出产物与 SHA-256；超时/输出超限/非法 JSON 三类都以固定原因码失败且**进程树被杀干净**。
 
 ### 4.7 `plugins/` 入 TCB 与注册中心的唯一跨分支耦合
 
-Wave 3A（P1-11）把 `'plugins/'` 加进 [policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS`——RSI 候选与 `agent.code-worktree.v1` 一律不得改写插件清单或入口，否则就能绕过插件审查把任意代码塞进平台执行链。这与注册中心本身要加载 `plugins/<id>/run.mjs` 直接冲突：按字面前缀判定，合法插件入口会被误报成 `plugin_entry_tcb_protected`。
+Wave 3A（P1-11）把 `'plugins/'` 加进 [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS`——RSI 候选与 `agent.code-worktree.v1` 一律不得改写插件清单或入口，否则就能绕过插件审查把任意代码塞进平台执行链。这与注册中心本身要加载 `plugins/<id>/run.mjs` 直接冲突：按字面前缀判定，合法插件入口会被误报成 `plugin_entry_tcb_protected`。
 
 Wave 3B 的对齐方式（fail-closed，不削弱任何防护）：
 
@@ -517,7 +517,7 @@ Wave 3B 的对齐方式（fail-closed，不削弱任何防护）：
 
 ### 5.1 四轨预算与 STOP 不连坐
 
-四轨与 [policy.ts](../src/rsi/policy.ts) 的 `MUTABLE_PREFIXES` 一一对应：`general` / `repo-aap` / `uig` / `business`。现有停止语义已经是**按试验**的：`rsi_experiments.consecutive_failures` 与 `status = 'paused_stop'`（[009_rsi_experiments.sql](../migrations/009_rsi_experiments.sql)），`runMetaEvolutionCycle` 在进入时读该状态直接返回 `stopped_by_breaker`（meta-loop.ts（已移除））。缺口不在停止判定，而在**调度裁决**：
+四轨与 [policy.ts](../src/execution/tcb-policy.ts) 的 `MUTABLE_PREFIXES` 一一对应：`general` / `repo-aap` / `uig` / `business`。现有停止语义已经是**按试验**的：`rsi_experiments.consecutive_failures` 与 `status = 'paused_stop'`（[009_rsi_experiments.sql](../migrations/009_rsi_experiments.sql)），`runMetaEvolutionCycle` 在进入时读该状态直接返回 `stopped_by_breaker`（meta-loop.ts（已移除））。缺口不在停止判定，而在**调度裁决**：
 
 - 没有任何地方把「四轨各自还能消耗多少」放在一张表里统一回答，于是并行开跑时先到先得；
 - 没有机制阻止「A 轨停了之后，把 A 的剩余预算挪给 B 轨」这种隐性越权；
@@ -527,7 +527,7 @@ Wave 3B 的对齐方式（fail-closed，不削弱任何防护）：
 
 > **实际落地（以此为准）**：**没有**这份迁移，也没有 `optimizer_track_policies` /
 > `optimizer_track_audit` / `optimizer_control` 三张表，`92614014` 锁键未使用。
-> 四轨优化器是**纯函数 + 既有表只读投影**：[optimizer-policy.ts](../src/rsi/optimizer-policy.ts)
+> 四轨优化器是**纯函数 + 既有表只读投影**：optimizer-policy.ts（已移除）
 > 从既有 `rsi_experiments` 与 `rsi_epoch_budgets` 读出 `readMultiTrackSnapshot`，用
 > `planNextTrackAllocation` 做确定性轮转裁决（`round_robin_rotation` / `single_eligible_track` /
 > `all_tracks_halted`），并用 `auditOptimizerProposal` 对提案做纯函数审计。**不写任何新表**，
@@ -590,7 +590,7 @@ CREATE TRIGGER optimizer_track_audit_append_only_truncate
 
 函数体与触发器形态**照抄** [013_auto_release_policies.sql](../migrations/013_auto_release_policies.sql) 的 `auto_release_audit_append_only()`（该文件为每张只追加表各定义一个同名函数，仓库里**没有**共用的通用函数），两个触发器分别覆盖行级 `UPDATE OR DELETE` 与语句级 `TRUNCATE`。
 
-### 5.3 `src/rsi/optimizer-policy.ts`
+### 5.3 optimizer-policy.ts（已移除）
 
 > **实际落地（以此为准）**：导出的是纯函数与常量，**没有** `OptimizerPolicy` 仓储类，也没有
 > `readTracks` / `upsertTrack` / `readControl` / `freezeAll` / `unfreezeAll` / `listAudit` /
@@ -681,10 +681,10 @@ M4 的 Wave 1 工单**由 AAP 自己产出**，用 v12 已上线并实测过的�
 | --- | --- | --- | --- |
 | `v13a-worker-registry` | ① | `src/postgres/workers.ts`、`tests/worker-pool.test.ts`（迁移 `014` 与 `migrate.ts` 登记 → **人工工单 `v13h`**，因为 `migrations/` 整个目录在 TCB 内） | 两张新表纯 Expand；能力亲和、确定性公平领取、`SKIP LOCKED` 零重复领取、心跳粘性、优雅排水；`claim` 未传新参数时行为与 v12 逐字节一致 |
 | `v13b-migration-guard` | ② | `scripts/check-migration-safety.mjs`（新建）、`tests/migration-safety.test.ts`、`tests/release.test.ts`、`tests/harness.test.ts`（`scripts/check-harness.mjs`、`scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`scripts/windows.pyw` 全在 TCB 内 → **人工工单 `v13h`**） | 七类各一正一反；历史双锁放行 `002` / `012`；v1 与早期 v2 仍可 `verify`/`activate`/`rollback`；发行目录内起启动器回读版本 |
-| `v13c-plugin-registry` | ③ | `src/plugins/registry.ts`、`plugins/compliance-audit/`（`plugin.json`、`run.mjs`）、`tests/domain-plugins.test.ts` | 稳定拒绝原因码负样本；零凭据 env 断言；进程树杀干净；`compliance-audit` 端到端产物 + SHA-256；外部动作类无 `approvalId` 即拒且零账本触碰；`plugins/` TCB 与合法入口的对齐（4.7） |
-| `v13d-optimizer-policy` | ④ | `src/rsi/optimizer-policy.ts`、`tests/rsi-optimizer-policy.test.ts` | 多轨确定性裁决 fail-closed；单轨 STOP 不连坐；七类越权提案各一条负样本；阈值放宽强制人工审批 |
+| `v13c-plugin-registry` | ③ | `src/plugins/registry.ts`、`plugins/compliance-audit/`（`plugin.json`、`run.mjs`）、domain-plugins.test.ts（已移除） | 稳定拒绝原因码负样本；零凭据 env 断言；进程树杀干净；`compliance-audit` 端到端产物 + SHA-256；外部动作类无 `approvalId` 即拒且零账本触碰；`plugins/` TCB 与合法入口的对齐（4.7） |
+| `v13d-optimizer-policy` | ④ | optimizer-policy.ts（已移除）、rsi-optimizer-policy.test.ts（已移除） | 多轨确定性裁决 fail-closed；单轨 STOP 不连坐；七类越权提案各一条负样本；阈值放宽强制人工审批 |
 
-> **迁移与 `migrate.ts` 全部走人工工单 `v13h`（不是流程偷懒，是 TCB 硬约束）**。[policy.ts](../src/rsi/policy.ts) 的 `TCB_IMMUTABLE_PATHS` 里有 `'migrations/'` 这条**目录前缀**，因此 `isTcbProtected('migrations/014_worker_registry_and_fairness.sql')` 实测返回 `true`，`agent.code-worktree.v1` 在 verify 前就会 fail-closed。迁移与 `migrate.ts` 的登记由**同一份**人工工单一次落地，正好也避免两路各改同一文件造成冲突。
+> **迁移与 `migrate.ts` 全部走人工工单 `v13h`（不是流程偷懒，是 TCB 硬约束）**。[policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS` 里有 `'migrations/'` 这条**目录前缀**，因此 `isTcbProtected('migrations/014_worker_registry_and_fairness.sql')` 实测返回 `true`，`agent.code-worktree.v1` 在 verify 前就会 fail-closed。迁移与 `migrate.ts` 的登记由**同一份**人工工单一次落地，正好也避免两路各改同一文件造成冲突。
 
 ### 6.2 Wave 1.5（接口冻结，不写业务代码）
 
@@ -723,7 +723,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | 工单 | 板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
 | `v13e-cluster-api` | ①②③④ | `src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/index.ts`、`packages/sdk/src/types.ts`、`tests/m4-api-sdk.test.ts` | 六条新端点 + SDK 方法；插件装配走 `AAP_PLUGINS_DIR`；`resolveWindowsLauncher` 增加 `AAP_RELEASE_ROOT` 查找级；端到端覆盖「派单 → 插件执行 → 产物验收」与「drain → 不接新单 → stopped」 |
-| `v13f-uig-runtime-panel` | ①③④ | `apps/uig/src/platform-runtime-panel.tsx`、`apps/uig/src/main.tsx`、`apps/uig/src/style.css`、`tests/browser.e2e.ts` | 仅经 `@aap/sdk`；默认折叠、折叠态零请求；三块独立三态 fail-closed；Worker 块未知时禁用排水/回收；浏览器实测断言 `pageErrors` 为空并产出运行时面板指标 |
+| `v13f-uig-runtime-panel` | ①③④ | `apps/uig/src/platform-runtime-panel.tsx`、`apps/uig/src/main.tsx`、`apps/uig/src/style.css`、browser.e2e.ts（已移除） | 仅经 `@aap/sdk`；默认折叠、折叠态零请求；三块独立三态 fail-closed；Worker 块未知时禁用排水/回收；浏览器实测断言 `pageErrors` 为空并产出运行时面板指标 |
 | `v13g-worker-failover-stress` | ① | `tests/multiprocess-worker-stress.test.ts` | ≥3 个**独立子进程** Worker 共享一个隔离库；随机 `kill -9` 其中一个（含持有在途步骤的进程）；断言接管有界、零重复采纳（`late_receipt` 计数与 `done` 次数自洽）、零任务永久停在 `running`、排水后无租约残留 |
 
 ### 6.4 Wave 3（收口、真实自举实证与上线）
@@ -745,7 +745,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 > `aap-release.d.mts` 与 `scripts/windows.pyw` 落的是单文件启动器 + `AAP_LAUNCHER_ROOT`
 > 方案，没有清单版本 3；`plugins/` 已作为**目录前缀**追加进 `TCB_IMMUTABLE_PATHS`
 > （P1-11），与 `src/postgres/workers.ts` / `src/plugins/registry.ts` /
-> `src/rsi/optimizer-policy.ts` 一起受保护。
+> optimizer-policy.ts（已移除） 一起受保护。
 
 | 文件 | 实际改动 | 为什么 RSI / 编码工作流不能做 |
 | --- | --- | --- |
@@ -755,8 +755,8 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | `scripts/aap-release.mjs` | `SOURCES` 追加单文件启动器、`entry.launcher`、`plugins` 可变根、发行根 `.local/` 拒绝 | 发行是红线：`release.activate` 动作族永久豁免自动放行 |
 | `scripts/aap-release.d.mts` | `entry.launcher` / `entry.plugins` 类型 | 同上 |
 | `scripts/windows.pyw` | `AAP_LAUNCHER_ROOT` 覆盖、顶层不建 `.local`、`tree-argv` 持超时 | 启动器是本机进程树的唯一受控入口 |
-| `src/rsi/policy.ts` | `TCB_IMMUTABLE_PATHS` 追加 `plugins/`、`src/postgres/workers.ts`、`src/plugins/registry.ts`、`src/rsi/optimizer-policy.ts`、`scripts/check-migration-safety.mjs` | 红线清单本身 |
-| `src/postgres/workers.ts`、`src/plugins/registry.ts`、`src/rsi/optimizer-policy.ts`（**Wave 3 追加入 TCB**） | 文件追加进 `TCB_IMMUTABLE_PATHS` | 它们是调度、插件执行与门禁预算的信任边界；进入 TCB 之后不得再由 RSI 自改 |
+| `src/execution/tcb-policy.ts` | `TCB_IMMUTABLE_PATHS` 追加 `plugins/`、`src/postgres/workers.ts`、`src/plugins/registry.ts`、optimizer-policy.ts（已移除）、`scripts/check-migration-safety.mjs` | 红线清单本身 |
+| `src/postgres/workers.ts`、`src/plugins/registry.ts`、optimizer-policy.ts（已移除）（**Wave 3 追加入 TCB**） | 文件追加进 `TCB_IMMUTABLE_PATHS` | 它们是调度、插件执行与门禁预算的信任边界；进入 TCB 之后不得再由 RSI 自改 |
 
 > 上表与 `policy.ts` 的实际清单对齐是 Wave 3 的验收项之一：新增 TCB 条目必须与 `TCB_IMMUTABLE_PATHS` 逐字一致，且 `tests/rsi-proxy-policy.test.ts` 的 TCB 用例继续通过。
 
@@ -769,7 +769,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 
 `v13h` 的验收（人工执行、逐步留证）：
 
-1. `isTcbProtected` 对 `migrations/014_worker_registry_and_fairness.sql` 与 6.5 表列出的每个文件返回 `true`（[policy.ts](../src/rsi/policy.ts) 未放宽）；
+1. `isTcbProtected` 对 `migrations/014_worker_registry_and_fairness.sql` 与 6.5 表列出的每个文件返回 `true`（[policy.ts](../src/execution/tcb-policy.ts) 未放宽）；
 2. `migrate()` 在真实 PostgreSQL 上按序落 `014`，两张新表与索引齐备；
 3. 迁移落地后旧版（v12）发行仍可 `start` 并把在途任务做完——这是零停机承诺的可证伪断言；
 4. `check-harness.mjs` 接入迁移安全校验后，`001`–`014` 全部 `exit 0`；
@@ -826,14 +826,14 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 | 插件 I/O 走 stdin/stdout | I/O 落隔离目录的 `--input` / `--output` 文件；执行已核验字节的 `0o444` 只读副本（消除 TOCTOU） | `runPluginEntry` |
 | `business.compliance-audit.v1` + 能力 `.evaluate` | 工作流 `plugin.compliance-audit.v1`，能力 `.prepare` / `.execute` / `.verify` | registry.ts |
 | 外部动作守卫经 `createGuardedExternalExecutor` | `authorize` 只做审批 + `PgLedger.reserve`（绝不 dispatch）；`settle` 按真实回执收敛，失败不重跑 | `createLedgerDomainPluginActionGuard` |
-| `optimizer_track_policies` / `_audit` / `_control` 三表 + `OptimizerPolicy` 类 | 纯函数 `readMultiTrackSnapshot` / `planNextTrackAllocation` / `auditOptimizerProposal`，**不写新表** | [optimizer-policy.ts](../src/rsi/optimizer-policy.ts) |
+| `optimizer_track_policies` / `_audit` / `_control` 三表 + `OptimizerPolicy` 类 | 纯函数 `readMultiTrackSnapshot` / `planNextTrackAllocation` / `auditOptimizerProposal`，**不写新表** | optimizer-policy.ts（已移除） |
 | 优化器拒绝码 `proposal_*` 六类 | `tcb_immutable_violation` / `gate_relaxation_forbidden` / `stop_threshold_out_of_bounds` / `invalid_effort_tier` / `out_of_scope_path` / `missing_evidence_digest` / `invalid_proposal` 七类 | `OPTIMIZER_REJECTION_PRIORITY` |
 | HTTP 七个端点（含 `:id` 与 `/optimizer/*`） | **六条**：`GET /workers`、`POST /workers/:id/drain`、`POST /workers/reap`、`GET /plugins`、`GET /rsi/optimizer/tracks`、`POST /rsi/optimizer/audit-proposal` | [http.ts](../src/server/http.ts) |
 | `/health` 追加 `014` / `015` 前置 | 未追加（仅沿用 `002` 与装配自动放行时的 `013`） | 同上 |
 | SDK `getWorker` / `getPlugin` / `listPlugins` / `listOptimizerTracks` / `listOptimizerAudit` | `listWorkers` / `drainWorker` / `reapDeadWorkers` / `listDomainPlugins` / `getOptimizerTracks` / `auditOptimizerProposal` | [SDK](../packages/sdk/src/index.ts) · [类型](../packages/sdk/src/types.ts) |
 | UIG `cluster-view.tsx` + `plugin-registry-view.tsx` | 单文件 platform-runtime-panel.tsx，默认折叠、折叠态零请求、三块独立三态 fail-closed | browser.e2e.ts |
-| 测试文件名 `worker-registry` / `worker-failover` / `plugin-registry` / `business-compliance` / `optimizer-policy` / `m4-cluster-api` | 实为 [worker-pool](../tests/worker-pool.test.ts) / [multiprocess-worker-stress](../tests/multiprocess-worker-stress.test.ts) / [migration-safety](../tests/migration-safety.test.ts) / domain-plugins / [rsi-optimizer-policy](../tests/rsi-optimizer-policy.test.ts) / [m4-api-sdk](../tests/m4-api-sdk.test.ts) 六份 | [package.json](../package.json) 的 `test` 清单（43 份） |
-| TCB 追加 `workers.ts` / `registry.ts` / `optimizer-policy.ts` | 已追加，另外还追加了 `'plugins/'` 目录前缀与 `scripts/check-migration-safety.mjs` | [policy.ts](../src/rsi/policy.ts) |
+| 测试文件名 `worker-registry` / `worker-failover` / `plugin-registry` / `business-compliance` / `optimizer-policy` / `m4-cluster-api` | 实为 [worker-pool](../tests/worker-pool.test.ts) / [multiprocess-worker-stress](../tests/multiprocess-worker-stress.test.ts) / [migration-safety](../tests/migration-safety.test.ts) / domain-plugins / rsi-optimizer-policy（已移除） / [m4-api-sdk](../tests/m4-api-sdk.test.ts) 六份 | [package.json](../package.json) 的 `test` 清单（43 份） |
+| TCB 追加 `workers.ts` / `registry.ts` / `optimizer-policy.ts` | 已追加，另外还追加了 `'plugins/'` 目录前缀与 `scripts/check-migration-safety.mjs` | [policy.ts](../src/execution/tcb-policy.ts) |
 | `plugins/` 入 TCB 会误伤合法插件入口 | Wave 3B 用 `pluginEntryTcbProtected` 做「是否越出本插件目录」判定，物理围栏仍是 `realpath`；测试双向证明（见 4.7） | registry.ts · domain-plugins.test.ts |
 
 ### 9.1 v13 发布前门禁实测（本收口波次）

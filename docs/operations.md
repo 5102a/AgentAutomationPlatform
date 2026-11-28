@@ -91,15 +91,15 @@ M5（v14）在本仓库只保留高并发本地底座的可调参数；多版本
 
 ### 盲测基准与统计门禁运维
 
-v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：[基准类型](../src/rsi/bench-types.ts)、[盲测沙箱](../src/rsi/bench-sandbox.ts)、[盲测调度](../src/rsi/bench-runner.ts)与[统计门禁](../src/rsi/stats-gate.ts)，对应回归测试为[盲测沙箱测试](../tests/rsi-bench.test.ts)与[统计门禁测试](../tests/rsi-stats-gate.test.ts)（均已登记在 `package.json` 的 `test` 清单末尾）。
+v7 将盲测评测与统计学晋级门禁拆分为四个服务端模块：基准类型（已移除）、盲测沙箱（已移除）、盲测调度（已移除）与统计门禁（已移除），对应回归测试为盲测沙箱测试（已移除）与统计门禁测试（已移除）（均已登记在 `package.json` 的 `test` 清单末尾）。
 
 - **仓库外四层题库与完整性校验**：盲测题库放在仓库外，按 Dev（`dev`）、LLM Frozen Anchor（`anchor`）、Epochal Holdout（`holdout`）与 External OOD（`ood`）四层管理。`manifest.json` 必须逐文件登记除清单外全部题库文件的 SHA-256；所有题目快照目录必须彻底去除 `.git`（文件与目录）以防泄漏未来修复历史，断言脚本与参考解不得位于快照目录内。每次运行套件前 `verifyBenchManifest` 会重新校验清单与摘要；依赖升级或定期巡检时运行 `runBaselineHealthProbe`，核对 AAP 仓内 `pnpm-lock.yaml`（LF 归一化）的 `lockSha256` 漂移，并验证带参考解的题目满足「未打补丁不通过、打参考解后通过」。
-- **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/rsi/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数上限为 `pgConcurrency ≤ 16`（`MAX_PG_CONCURRENCY`，伴随便携 PG `max_connections` 默认提到 `200`）、`nonPgConcurrency ≤ 90`（`MAX_NON_PG_CONCURRENCY`，匹配上游 90 并发池，常规建议 50..72 路留余量）；**默认仍从 1 起步**，上限放开不等于默认放开。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
+- **隔离挂载、宿主机独占回执与并发上限**：`prepareTaskSandbox` 仅向 `aap-internal` + `repo-aap` 题目挂载 `harness/repo-aap` 与 `.agents/skills`，`external-ood` 题目只挂载 `harness/general`。每题使用独立一次性[本地 LLM Proxy](../src/execution/llm-proxy.ts)，Task-Agent 结束后立刻 `close()` 冻结权威遥测；随后 `evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占 JSON 回执（`verdict.json`），刻意丢弃 `stdout`/`stderr` 防伪造，缺回执、格式错误、异常退出、超时或遥测无效一律 fail-closed。并发参数上限为 `pgConcurrency ≤ 16`（`MAX_PG_CONCURRENCY`，伴随便携 PG `max_connections` 默认提到 `200`）、`nonPgConcurrency ≤ 90`（`MAX_NON_PG_CONCURRENCY`，匹配上游 90 并发池，常规建议 50..72 路留余量）；**默认仍从 1 起步**，上限放开不等于默认放开。中断恢复时通过 `BenchRunStore` 复用 `completed` 题目断点续跑，收到停机信号后停止派发新题并在 `abortGraceMs`（默认 5000ms）内收尾。
 - **统计门禁与无偏基线更新**：Dev 入闸要求 0 回归且净修好 ≥ 1 题或有效成本降幅 ≥ 15%；晋级门禁按 `taskId` 聚类聚合后执行确定性配对 Bootstrap 与 Ladder 自适应阈值，按三维成本执行离散 `1.0x/1.5x` 保守 Compute-Matching（`within_1x` 需质量显著增益或非劣下成本降 ≥ 15% 且 P50 墙钟不劣化；`between_1x_1_5x` 须显著击败 `1.5x` 基线；超过 `1.5x` 直接拒收）与相对 `Baseline_0` 的 `2.0x` 绝对包络（防跨代 Compute Creep），并同步校验 Anchor 稳定（$N \ge 10$）与 External OOD 非劣（$N \ge 16$）。候选晋级后必须用 `extractUnbiasedBaseline` 仅提取独立 `runIndex` 2..4 更新基线缓存，避免 $k=1$ 早停偏置；`computeManifestCalibration` 仅作事后诊断不拦截。详细契约见[工程 Harness v7 章节](harness.md#八v7-盲测沙箱与统计门禁)。
 
 ### 元进化闭环与反作弊运维
 
-v8 新增四个服务端模块以收口 Track B 元进化闭环：根因归纳器（已移除）、插件沙箱（已移除）、[反作弊门禁](../src/rsi/anti-hack.ts)与元进化编排器（已移除），对应回归与跨模块验收测试为[反作弊与插件测试](../tests/rsi-antihack-plugin.test.ts)、元进化编排测试（已移除）与v8 金丝雀测试（已移除）（均已登记在 `package.json` 的 `test` 清单末尾）。
+v8 新增四个服务端模块以收口 Track B 元进化闭环：根因归纳器（已移除）、插件沙箱（已移除）、反作弊门禁（已移除）与元进化编排器（已移除），对应回归与跨模块验收测试为反作弊与插件测试（已移除）、元进化编排测试（已移除）与v8 金丝雀测试（已移除）（均已登记在 `package.json` 的 `test` 清单末尾）。
 
 - **Dev 只读归纳与单向信息流**：生成候选前通过 `digestDevArchive` 归纳 Dev 分舱脱敏 Trace（默认 4000 字符上限），它只读 `dev` 分区，严禁任何环节向 Proposer 或 Digester 暴露 `_restricted/heldout` 与 `_restricted/ood` 明细；盲测结果落盘后仅通过低比特聚合摘要 `summaries/<partition>/` 对外报告。
 - **P1 插件隔离运维**：候选中间件插件只允许声明式 JSON 白名单配置（`evaluateDeclarativePlugin`）或位于 `harness/general/plugins/` 下的无凭据隔离 stdio 子进程（`harness/repo-aap/plugins/` 目录已移除，该作用域当前没有插件）（`runIsolatedPluginSubprocess`）。严禁宿主机 `import()` 候选插件；子进程剥离 `AAP_*`、`PG*`、`DATABASE_URL`、`OPENAI_API_KEY`、`ANTHROPIC_API_KEY`、`T3CODE_HOME` 等全部凭据，并受 64KB 输出上限、5s 超时强杀与 `windowsHide: true` 约束。
@@ -113,7 +113,7 @@ M1（v10）新增外置共享上下文、一等公民人工审批、外部副作
 - **共享上下文与审批迁移**：启动前执行 `migrate` 自动应用只追加迁移 [010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql)（新增 `shared_contexts` 与 `approval_requests`）。[context.ts](../src/postgres/context.ts) 阻断未授权跨单读与私有草稿字段（`_private`、`scratchpad`、`privateDraft: true`）；[approvals.ts](../src/postgres/approvals.ts) 保证终态不可篡改，审批未通过时严禁人工绕过数据库放行。
 - **树状编排与审批暂停续跑**：[lead.ts](../src/orchestration/lead.ts) 提供 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`）。当任务启用 `requireApproval` 时，委派步骤登记 `direction` 审批后立即释放 Worker 租约，不在执行器内阻塞占用连接；操作者在 UIG「待我决定」聚合收件箱（`GET /api/v1/inbox`）或通过 `POST /api/v1/approvals/:id/decision` 批准后，由 `advanceLeadApprovalStep` / 重规划推进版本续跑委派与独立验收，并可在任务树视图（`GET /api/v1/tasks/:id/tree`）核对子任务与跨任务依赖。
 - **外部副作用受理与只读对账**：[external-action.ts](../src/execution/external-action.ts) 要求先经 `ApprovalGate` 校验，再通过 `PgLedger` 四步状态机执行；一旦超时或返回未知状态（`unknown`），严禁重发第二次外部写请求，只允许调用只读 `reconcile` 查证回执后结算或释放。内置 ACP 权威动作适配器默认以零网络 `dry-run` 沙箱运行，不影响 `src/mv/` 的只读边界。
-- **业务侧 LLM 试点开关与脱敏回流**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`，`llm-tournament-workflow.ts` 实现 `local.llm-tournament.v1`（多选一/二/三高并发锦标赛）。Worker 仅在显式配置 `AAP_LLM_BRIEF_ENABLED=1` 或 `AAP_LLM_TOURNAMENT_ENABLED=1`（可选 `AAP_LLM_TOURNAMENT_MODEL` / `AAP_LLM_BRIEF_MODEL`、`AAP_LLM_ARCHIVE_ROOT`）时注册对应能力。执行强制经本机回环 [本地 LLM Proxy](../src/rsi/llm-proxy.ts) 转发，缺失权威 `usage` 或触发预算熔断一律 fail-closed；脱敏 Trace 仅回流至 Dev Archive `dev/` 分舱，严禁触碰 `_restricted/`。并发档位配置持久化在 `artifactDir` 同级的 `concurrency-profile.json`，经 `GET/PUT /api/v1/concurrency-profile` 与 `POST /api/v1/concurrency-profile/resolve`（或 Worker 视图内的 `并发档位配置面板`）读写。详细契约见[工程 Harness v10 章节](harness.md#十v10-中态骨架与协同能力)。
+- **业务侧 LLM 试点开关与脱敏回流**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`，`llm-tournament-workflow.ts` 实现 `local.llm-tournament.v1`（多选一/二/三高并发锦标赛）。Worker 仅在显式配置 `AAP_LLM_BRIEF_ENABLED=1` 或 `AAP_LLM_TOURNAMENT_ENABLED=1`（可选 `AAP_LLM_TOURNAMENT_MODEL` / `AAP_LLM_BRIEF_MODEL`、`AAP_LLM_ARCHIVE_ROOT`）时注册对应能力。执行强制经本机回环 [本地 LLM Proxy](../src/execution/llm-proxy.ts) 转发，缺失权威 `usage` 或触发预算熔断一律 fail-closed；脱敏 Trace 仅回流至 Dev Archive `dev/` 分舱，严禁触碰 `_restricted/`。并发档位配置持久化在 `artifactDir` 同级的 `concurrency-profile.json`，经 `GET/PUT /api/v1/concurrency-profile` 与 `POST /api/v1/concurrency-profile/resolve`（或 Worker 视图内的 `并发档位配置面板`）读写。详细契约见[工程 Harness v10 章节](harness.md#十v10-中态骨架与协同能力)。
 
 ### 从 v26 升级到 CLI-First
 
@@ -123,7 +123,7 @@ M1（v10）新增外置共享上下文、一等公民人工审批、外部副作
 
 ### v11 编排重跑、UIG 独立发版与纪元轮换运维
 
-M2（v11）在既有单发行通道之外新增 UIG 独立发行、编排只读/重跑端点与 `epoch-002` 纪元轮换运维，对应回归测试（[编排 v11 测试](../tests/orchestration-v11.test.ts)、[UIG 独立发行测试](../tests/release-uig-track.test.ts)）已登记在 [package.json](../package.json) 的 `test` 清单末尾。
+M2（v11）在既有单发行通道之外新增 UIG 独立发行、编排只读/重跑端点与 `epoch-002` 纪元轮换运维，对应回归测试（[编排 v11 测试](../tests/orchestration-v11.test.ts)、UIG 独立发行测试（已移除））已登记在 [package.json](../package.json) 的 `test` 清单末尾。
 
 - **编排只读与重跑端点**：`GET /api/v1/tasks/:id/rerun-plan?fromVersion=<n>` 只读返回受影响下游的确定性计划（`taskId`、`version`、`bindsVersion`、`depth`）；`POST /api/v1/tasks/:id/rerun` 以 `{ "fromVersion": <n> }` 触发精准重跑，返回 `planned` / `rerun` / `skipped` 三段；`GET /api/v1/tasks/:id/routing?projectId=<id>` 回读任务写入共享上下文的 `routing_decision`（`profile`、`rule`、`decisionDigest`、`rootTaskId` 等）。SDK 对应 `getRerunPlan`、`triggerRerun`、`getRoutingDecision`。重跑只重建真正绑定旧版本的下游，未绑定、已交付且未声明依赖的下游不动；中段节点被跳过时更深下游显式标 `upstream-skipped`，不产生幽灵版本（[rerun.ts](../src/postgres/rerun.ts)）。
 - **UIG 独立发版与双通道回滚**：[发行脚本](../scripts/aap-release.mjs)的 UIG 子命令从已构建的 `dist/uig` 打包独立不可变发行，产物落在 `.local/releases/uig/<bundleSha256>/`（含 `uig-release.json` 与逐文件 SHA-256），活动指针为 `.local/releases/uig-active.json`。它与主发行 `active.json` 完全分离：回滚 UIG 不改动后端主发行，回滚主发行也不影响已激活的独立 UIG；指针缺失或校验失败时，启动器回退主发行内置 `dist/uig`；同摘要目录永不覆盖，事件追加到 `.local/releases/uig-history.jsonl`。命令见下方清单，切换指针后需重启服务生效。
@@ -195,7 +195,7 @@ GET /api/v1/tasks/:id/trace-tree?maxDepth=<1..16>&maxNodes=<1..200>
 
 ### M4 多 Worker 池与零停机迁移门禁运维
 
-M4（v13）新增多 Worker 池、零停机迁移静态门禁与多轨优化器（开放领域插件已移除）。对应回归（[worker 池测试](../tests/worker-pool.test.ts)、[多进程故障转移压测](../tests/multiprocess-worker-stress.test.ts)、[迁移安全测试](../tests/migration-safety.test.ts)、[优化器策略测试](../tests/rsi-optimizer-policy.test.ts)、[API/SDK 测试](../tests/m4-api-sdk.test.ts)）均登记在 [package.json](../package.json) 的 `test` 清单里。
+M4（v13）新增多 Worker 池、零停机迁移静态门禁与多轨优化器（开放领域插件已移除）。对应回归（[worker 池测试](../tests/worker-pool.test.ts)、[多进程故障转移压测](../tests/multiprocess-worker-stress.test.ts)、[迁移安全测试](../tests/migration-safety.test.ts)、优化器策略测试（已移除）、[API/SDK 测试](../tests/m4-api-sdk.test.ts)）均登记在 [package.json](../package.json) 的 `test` 清单里。
 
 **Worker 池与排水**
 
@@ -285,7 +285,7 @@ pythonw.exe scripts/windows.pyw harness-check
 
 启动器**没有** `--help` 子命令；未知命令会记 `Unexpected command` 并以非 0 退出。零停机迁移门禁单独跑时用 `node scripts/check-migration-safety.mjs`（或 `pnpm run migration-check`），它已包含在 `harness-check` 里。
 
-`test` 与 [package.json 的 test 清单](../package.json)一致（含全部回归文件；`tests/browser.e2e.ts` 已随前端工作台移除，`test:service-lifecycle` 需单独运行）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。`pnpm test` / `pnpm build` 会先用 `scripts/check-node.mjs` 核对 Node 落在 `engines.node` 区间——不在区间时的报错是「bad option: --test-isolation=none」这类与版本无关的表象，先看版本。Windows 下单独运行 [进程树测试](../tests/windows-tree.test.ts) 时必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径。测试产物用隔离路径，`TMPDIR` 建议指向真实目录（macOS 的 `/var/folders` 是系统符号链接，`authority-adapters` 的裸仓守卫只放行 root 持有的系统别名）。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
+`test` 与 [package.json 的 test 清单](../package.json)一致（含全部回归文件；browser.e2e.ts（已移除） 已随前端工作台移除，`test:service-lifecycle` 需单独运行）。数据库测试通过 `AAP_TEST_DATABASE_URL` 使用独立测试库。`pnpm test` / `pnpm build` 会先用 `scripts/check-node.mjs` 核对 Node 落在 `engines.node` 区间——不在区间时的报错是「bad option: --test-isolation=none」这类与版本无关的表象，先看版本。Windows 下单独运行 [进程树测试](../tests/windows-tree.test.ts) 时必须先把 `AAP_RSI_PYTHONW` 设为绝对 `pythonw.exe` 路径。测试产物用隔离路径，`TMPDIR` 建议指向真实目录（macOS 的 `/var/folders` 是系统符号链接，`authority-adapters` 的裸仓守卫只放行 root 持有的系统别名）。迁移按顺序校验已应用脚本的哈希，任何结构改动追加新迁移。
 
 `harness-check` 运行[工程护栏脚本](../scripts/check-harness.mjs)，静态核对文档入口与库内链接、Skills frontmatter、core 的零依赖红线、迁移序号与登记一致性（当前 17 份）、**零停机迁移静态门禁**（与 `pnpm run migration-check` 同一实现）、通用层与业务层可变层的路径隔离，以及通用 Memory 的容量与去实体化。它只读仓库且零外部依赖，可用 `node scripts/check-harness.mjs --root <工作树副本>` 单独执行；回归用例见[harness 测试](../tests/harness.test.ts)。违规项以非 0 退出码返回并逐条列出，先修好再提交。
 
@@ -322,7 +322,7 @@ pythonw.exe scripts/windows.pyw release status
 
 ### 发行根与只读加载
 
-发行运行状态下，[运行器](../src/rsi/runner.ts)的 `runtimeHarnessRoot` 把 Harness 根解析为 `AAP_RELEASE_ROOT`（非空绝对路径时才生效，否则回退仓库根）。这意味着：
+发行运行状态下，运行器（已移除）的 `runtimeHarnessRoot` 把 Harness 根解析为 `AAP_RELEASE_ROOT`（非空绝对路径时才生效，否则回退仓库根）。这意味着：
 
 - 发行模式下 `harness/` 与 `.agents/skills/` 从随包绑定的不可变目录只读加载，不会在回滚后混用当前源码里的另一代可变层。
 - 该变量由启动器写入，不要手工把它指向相对路径或空串；非绝对路径会被忽略并回退到仓库根，只影响解析结果，不改变发行校验。
