@@ -11,15 +11,18 @@ import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import {
   addMemory,
   defaultMemoryFile,
+  learnMemoryFromTask,
   listMemories,
   matchRelevantMemories,
   removeMemory,
 } from '../memory-store.ts';
+import { resolveTaskId } from '../task-id.ts';
 
 /**
  * 本机跨会话经验记忆库（离线可用，`aap run` 自动匹配注入相关经验）：
  * - `aap memory list [--scope <scope>] [--tag <tag>] [--json]`
  * - `aap memory add --pattern "<场景>" --guidance "<经验>" [--scope global|<repo>] [--tags a,b] [--json]`
+ * - `aap memory learn --from-task <taskId> [--json]`（从 review/delivered/rejected/failed 任务提炼一条经验）
  * - `aap memory search "<目标>" [--scope <scope>] [--limit N] [--json]`
  * - `aap memory remove <id> [--json]`
  */
@@ -70,6 +73,30 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
+  if (sub === 'learn' || sub === 'distill') {
+    const rawTaskId = requireFlagString(args, 'from-task', '源任务 ID（支持短前缀）');
+    const taskId = await resolveTaskId(ctx, rawTaskId);
+    const detail = await ctx.client.getTask(taskId, ctx.signal);
+    let learned;
+    try {
+      learned = await learnMemoryFromTask(
+        detail.task,
+        detail.steps.map(step => ({ key: step.key, status: step.status, error: step.error })),
+        ctx.env,
+      );
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    const verb = learned.created ? '新沉淀经验' : '已按 scope+pattern 合并既有经验';
+    emitResult(
+      ctx,
+      learned,
+      `${verb} ${learned.entry.id}（scope=${learned.entry.scope}，来源任务 ${taskId.slice(0, 12)} · ${learned.sourceStatus}）\n`
+      + `触发场景：${learned.entry.pattern}\n${learned.entry.guidance}`,
+    );
+    return EXIT_OK;
+  }
+
   if (sub === 'search' || sub === 'match') {
     const query = rest.join(' ').trim();
     if (!query) {
@@ -99,5 +126,5 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
-  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、search、remove`);
+  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、remove`);
 }

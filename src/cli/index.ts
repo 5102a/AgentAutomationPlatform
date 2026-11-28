@@ -64,10 +64,10 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   -h, --help            查看帮助信息（可与具体命令域组合：aap task --help）
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
-  run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收）
+  run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；--learn 收口后提炼经验）
   batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
-  memory                跨会话经验记忆库（aap run 自动检索注入）：list | add | search | remove
+  memory                跨会话经验记忆库（aap run 自动检索注入）：list | add | learn --from-task <id> | search | remove
   capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
@@ -130,13 +130,15 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
                          [--repo <path>] [--base-commit <sha>] [--paths <a,b>] [--acceptance <标准1;标准2>]
                          [--input <json>] [--goal <json>] [--idempotency-key <uuid>]
                          [--scale <1..5>] [--scale-strategy best|race] [--save-preset <name>] [--report <file.md>]
-                         [--no-memory] [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
+                         [--learn] [--no-memory] [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
 
 说明：
   - 省略 --workflow 时自动按目标描述推荐最匹配工作流；在 Git 仓库内自动探测 repository 与 baseCommit。
   - 支持 --preset <name>（复用 aap preset save 沉淀的配方）或 --spec <file.json> 零转义派单。
   - 传 --scale <2..5> 开启高并发多候选缩放（Best-of-N 择优 --scale-strategy best 或投机竞速 race），自动注入差异化探索视角并归档落选候选。
   - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
+  - 传 --learn 在任务收口后自动提炼一条结构化经验（成功记目标+工作流+交付摘要，失败记根因）并按 scope+pattern 去重写入本机记忆库；
+    --no-wait 与 --dry-run 下任务尚未收口，自动跳过并如实标注。
   - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
 `,
   preset: `aap preset — 本机可复用泛任务预设管理
@@ -163,8 +165,14 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 用法：
   aap memory list [--scope <scope>] [--tag <tag>] [--json]
   aap memory add --pattern "<触发场景>" --guidance "<可执行经验>" [--scope global|<repo>] [--tags a,b] [--json]
+  aap memory learn --from-task <taskId> [--json]
   aap memory search "<目标描述>" [--scope <scope>] [--limit N] [--json]
   aap memory remove <id> [--json]
+
+说明：
+  - learn 从 review / delivered / rejected / failed 任务自动提炼一条结构化经验：成功任务记目标、工作流与交付摘要，
+    失败任务记失败步骤根因与复发规避；不写入任务 UUID 与绝对路径。
+  - 落库按 scope（仓库名，缺省 global）+ pattern（目标@工作流）去重：命中既有条目即覆盖更新，回执 created=false。
 `,
   doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证 / T3 Provider 实例一致性）
 

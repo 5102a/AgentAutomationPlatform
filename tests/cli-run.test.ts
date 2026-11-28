@@ -195,6 +195,194 @@ test('aap run：支持 --dry-run 预览推荐与 --auto-accept 端到端自动�
   assert.equal(runJson.nextAction.kind, 'done');
 });
 
+test('aap memory learn --from-task 与 aap run --learn：提炼、去重与失败根因', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-memory-learn-'));
+  const memFile = join(workDir, 'memories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_PRESETS_DIR: join(workDir, 'presets') };
+  const deliveredTaskId = 'aaaaaaaa-1111-4111-8111-111111111111';
+  const failedTaskId = 'bbbbbbbb-2222-4222-8222-222222222222';
+
+  const learnClient = {
+    async getTask(id: string) {
+      if (id === failedTaskId) {
+        return makeFakeTaskDetail(
+          {
+            id,
+            workflow: 'agent.code-quick-fix.v1',
+            title: '修复空值校验',
+            status: 'failed',
+            input: { repository: '/tmp/myrepo', baseCommit: 'a'.repeat(40), allowedPaths: ['src/cli'], originalRequest: '修复空值校验' },
+          },
+          {
+            steps: [{
+              id: 'step-q', version: 1, key: 'quick', status: 'failed', attempt: 2, upstreamIds: [],
+              error: 'allowedPaths 白名单越界：docs/cli.md', output: null,
+            }],
+          },
+        );
+      }
+      return makeFakeTaskDetail({
+        id,
+        workflow: 'agent.code-delivery.v1',
+        title: '新增导出接口',
+        status: 'delivered',
+        input: {
+          repository: '/tmp/myrepo',
+          baseCommit: 'b'.repeat(40),
+          allowedPaths: ['src/sdk', 'tests/sdk.test.ts'],
+          originalRequest: '新增导出接口并兼容旧调用方',
+        },
+        goal: { objective: '新增导出接口并兼容旧调用方', acceptance: ['接口与回归测试通过', '旧调用方零改动'] },
+      });
+    },
+  } as unknown as AapClient;
+
+  try {
+    // 1. 成功任务：提炼出目标 + 工作流 + 交付摘要，scope 取仓库名
+    const learnIo = capture();
+    const learnCode = await runCli(
+      ['memory', 'learn', '--from-task', deliveredTaskId, '--json'],
+      { env, client: learnClient, stdout: learnIo.stdout, stderr: learnIo.stderr },
+    );
+    assert.equal(learnCode, 0, learnIo.err);
+    const learned = JSON.parse(learnIo.out) as {
+      created: boolean;
+      scope: string;
+      pattern: string;
+      entry: { id: string; scope: string; pattern: string; guidance: string; tags: string[] };
+    };
+    assert.equal(learned.created, true);
+    assert.equal(learned.scope, 'myrepo');
+    assert.equal(learned.entry.scope, 'myrepo');
+    assert.match(learned.pattern, /新增导出接口并兼容旧调用方/);
+    assert.match(learned.pattern, /agent\.code-delivery\.v1/);
+    assert.match(learned.entry.guidance, /工作流：agent\.code-delivery\.v1（已交付）/);
+    assert.match(learned.entry.guidance, /验收标准：接口与回归测试通过；旧调用方零改动/);
+    assert.ok(learned.entry.tags.includes('delivered'));
+
+    // 2. 再次提炼同一任务：按 scope+pattern 去重合并，不新增条目
+    const againIo = capture();
+    const againCode = await runCli(
+      ['memory', 'learn', '--from-task', deliveredTaskId, '--json'],
+      { env, client: learnClient, stdout: againIo.stdout, stderr: againIo.stderr },
+    );
+    assert.equal(againCode, 0, againIo.err);
+    const again = JSON.parse(againIo.out) as { created: boolean; entry: { id: string } };
+    assert.equal(again.created, false);
+    assert.equal(again.entry.id, learned.entry.id);
+
+    // 3. 失败任务：提炼失败步骤根因与复发规避
+    const failIo = capture();
+    const failCode = await runCli(
+      ['memory', 'learn', '--from-task', failedTaskId, '--json'],
+      { env, client: learnClient, stdout: failIo.stdout, stderr: failIo.stderr },
+    );
+    assert.equal(failCode, 0, failIo.err);
+    const failed = JSON.parse(failIo.out) as { created: boolean; entry: { guidance: string; tags: string[] } };
+    assert.equal(failed.created, true);
+    assert.match(failed.entry.guidance, /失败根因：quick：allowedPaths 白名单越界/);
+    assert.match(failed.entry.guidance, /复发规避/);
+    assert.ok(failed.entry.tags.includes('failed'));
+
+    // 4. 记忆库内不含任务 UUID / 绝对路径（与 harness 去实体化判据同型）
+    const storeRaw = await readFile(memFile, 'utf8');
+    assert.equal(storeRaw.includes(deliveredTaskId), false);
+    assert.equal(storeRaw.includes('/tmp/myrepo'), false);
+    assert.equal(storeRaw.includes('a'.repeat(40)), false);
+
+    // 5. 未收口任务拒绝提炼（退出码 2）
+    const runningClient = {
+      async getTask() {
+        return makeFakeTaskDetail({ status: 'running' });
+      },
+    } as unknown as AapClient;
+    const runningIo = capture();
+    const runningCode = await runCli(
+      ['memory', 'learn', '--from-task', deliveredTaskId, '--json'],
+      { env, client: runningClient, stdout: runningIo.stdout, stderr: runningIo.stderr },
+    );
+    assert.equal(runningCode, 2);
+    assert.match(runningIo.err, /尚未收口/);
+
+    // 6. 缺少 --from-task 时给出用法错误
+    const missingIo = capture();
+    assert.equal(await runCli(['memory', 'learn', '--json'], { env, client: learnClient, stdout: missingIo.stdout, stderr: missingIo.stderr }), 2);
+
+    // 7. aap run --learn：单任务收口后自动提炼（成功任务记交付摘要）
+    const runLearnWorkflows: WorkflowInfo[] = [
+      { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
+    ];
+    let runStatus: TaskDetail['task']['status'] = 'review';
+    const runLearnClient = {
+      async listWorkflows() { return runLearnWorkflows; },
+      async createTask() {
+        return { id: 'cccccccc-3333-4333-8333-333333333333', status: 'queued', version: 1 };
+      },
+      async getTask() {
+        return makeFakeTaskDetail({
+          id: 'cccccccc-3333-4333-8333-333333333333',
+          status: runStatus,
+          workflow: 'agent.code-quick-fix.v1',
+          input: { repository: '/tmp/runrepo', allowedPaths: ['src/cli'], originalRequest: '修复空值校验报错' },
+          goal: { objective: '修复空值校验报错', acceptance: ['单测通过'] },
+        });
+      },
+      async *watchTaskEvents() {
+        yield { seq: 1, version: 1, kind: 'task.review', at: '2026-11-28T00:01:00Z', data: {} };
+      },
+      async getTaskPreview() {
+        return { contentType: 'application/json', bytes: new TextEncoder().encode(JSON.stringify({ ok: true })) };
+      },
+    } as unknown as AapClient;
+    const runLearnFile = join(workDir, 'run-learn-memories.json');
+    const runLearnEnv = { ...env, AAP_MEMORY_FILE: runLearnFile };
+    const runLearnIo = capture();
+    const runLearnCode = await runCli(
+      ['run', '修复空值校验报错', '--learn', '--json'],
+      { env: runLearnEnv, client: runLearnClient, stdout: runLearnIo.stdout, stderr: runLearnIo.stderr },
+    );
+    assert.equal(runLearnCode, 0, runLearnIo.err);
+    const runLearnJson = JSON.parse(runLearnIo.out) as {
+      learn: { created: boolean; scope: string; entry: { guidance: string } };
+      detail: TaskDetail;
+    };
+    assert.equal(runLearnJson.learn.created, true);
+    assert.equal(runLearnJson.learn.scope, 'runrepo');
+    assert.match(runLearnJson.learn.entry.guidance, /修复空值校验报错/);
+    const runStore = JSON.parse(await readFile(runLearnFile, 'utf8')) as { entries: Array<{ scope: string }> };
+    assert.equal(runStore.entries.length, 1);
+    assert.equal(runStore.entries[0]?.scope, 'runrepo');
+
+    // 8. aap run --learn --no-wait：任务未收口，如实跳过而非写入无意义经验
+    const noWaitIo = capture();
+    const noWaitFile = join(workDir, 'nowait-memories.json');
+    const noWaitCode = await runCli(
+      ['run', '修复空值校验报错', '--learn', '--no-wait', '--json'],
+      { env: { ...env, AAP_MEMORY_FILE: noWaitFile }, client: runLearnClient, stdout: noWaitIo.stdout, stderr: noWaitIo.stderr },
+    );
+    assert.equal(noWaitCode, 0, noWaitIo.err);
+    const noWaitJson = JSON.parse(noWaitIo.out) as { learn: { skipped?: boolean; created?: boolean } };
+    assert.equal(noWaitJson.learn.skipped, true);
+    assert.equal(noWaitJson.learn.created, undefined);
+    await assert.rejects(readFile(noWaitFile, 'utf8'), /ENOENT/);
+
+    // 9. 失败任务在 --learn 下也能沉淀根因（detail 状态 failed 的收口任务）
+    runStatus = 'failed';
+    const failRunIo = capture();
+    const failRunFile = join(workDir, 'failrun-memories.json');
+    const failRunCode = await runCli(
+      ['run', '修复空值校验报错', '--learn', '--json'],
+      { env: { ...env, AAP_MEMORY_FILE: failRunFile }, client: runLearnClient, stdout: failRunIo.stdout, stderr: failRunIo.stderr },
+    );
+    assert.equal(failRunCode, 0, failRunIo.err);
+    const failRunJson = JSON.parse(failRunIo.out) as { learn: { created: boolean; entry: { guidance: string } } };
+    assert.equal(failRunJson.learn.created, true);
+    assert.match(failRunJson.learn.entry.guidance, /失败根因/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
 test('aap workflow recommend --local 与 aap task list --search --limit', async () => {
   const recIo = capture();
   const recCode = await runCli(['workflow', 'recommend', '分析近期 trace 慢节点', '--local', '--json'], {

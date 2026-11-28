@@ -15,7 +15,7 @@ import {
 import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { buildTaskNextAction } from '../next-action.ts';
-import { matchRelevantMemories, recordMemoryHits } from '../memory-store.ts';
+import { learnMemoryFromTask, matchRelevantMemories, recordMemoryHits, type LearnedMemoryResult } from '../memory-store.ts';
 import { normalizeRunSpec, readPreset, savePreset, type TaskRunSpec } from '../presets.ts';
 import { collectTaskReport, writeTaskReportFile } from '../task-report.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
@@ -172,6 +172,41 @@ async function waitForOutcome(
     process.off('SIGINT', onAbort);
     externalSignal?.removeEventListener('abort', onAbort);
   }
+}
+
+/**
+ * `--learn`：把本轮收口任务提炼成一条经验并写入本机记忆库。
+ * 提炼/写入失败不阻断主交付（交付已经是既成事实），只把原因带回调用方输出。
+ */
+interface LearnOutcome {
+  readonly learned?: LearnedMemoryResult;
+  readonly error?: string;
+}
+
+async function learnFromFinishedTask(
+  ctx: CliContext,
+  detail: TaskDetail,
+): Promise<LearnOutcome> {
+  try {
+    const learned = await learnMemoryFromTask(
+      detail.task,
+      detail.steps.map(step => ({ key: step.key, status: step.status, error: step.error })),
+      ctx.env,
+    );
+    return { learned };
+  } catch (error) {
+    return { error: error instanceof Error ? error.message : String(error) };
+  }
+}
+
+/** `learn` 在 JSON 回执里的形态：成功平铺经验事实，失败给出不阻断交付的错误。 */
+function learnReceipt(outcome: LearnOutcome | undefined): Record<string, unknown> {
+  if (!outcome) return { skipped: true };
+  if (outcome.learned) {
+    const { entry, created, sourceTaskId, sourceStatus, workflow, scope, pattern } = outcome.learned;
+    return { created, scope, pattern, workflow, sourceTaskId, sourceStatus, entry };
+  }
+  return { error: outcome.error ?? '未知错误' };
 }
 
 export interface SingleRunExecutionResult {
@@ -409,6 +444,9 @@ export async function runEndToEndCommand(
 
   // 自动检索本机跨会话经验记忆库并附加到 originalRequest（可 --no-memory 关闭）
   const useMemory = !flagBool(args, 'no-memory', false);
+  const learnOnFinish = flagBool(args, 'learn', false);
+  // `--learn` 依赖收口事实：不等待（--no-wait）时任务尚未收口，静默跳过以免写出一条无意义经验。
+  const willLearn = learnOnFinish && !noWait && !dryRun;
   const matchedMemories = useMemory
     ? await matchRelevantMemories(goalText, {
         scope: basename(workspace.repository),
@@ -463,6 +501,7 @@ export async function runEndToEndCommand(
       ...(scale > 1 ? { scale, scaleStrategy, candidates: scaledCandidates } : {}),
       ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
       ...(matchedMemories.length > 0 ? { appliedMemories: matchedMemories.map(m => ({ id: m.id, scope: m.scope, pattern: m.pattern })) } : {}),
+      ...(learnOnFinish ? { learn: { enabled: true, skipped: !willLearn } } : {}),
       workspace: {
         repository: workspace.repository,
         repoName: basename(workspace.repository),
@@ -478,6 +517,7 @@ export async function runEndToEndCommand(
       `标题：${title}`,
       ...(scale > 1 ? [`并发缩放：${scale} 路候选（策略：${scaleStrategy}）`] : []),
       ...(savedPresetPath ? [`已顺手沉淀预设：${savePresetName} → ${savedPresetPath}`] : []),
+      ...(learnOnFinish ? [`收口后提炼经验：${willLearn ? '是' : '跳过（--dry-run 或 --no-wait 下不摘取）'}`] : []),
       `输入预览：${JSON.stringify(input)}`,
     ];
     emitResult(ctx, plan, lines.join('\n'));
@@ -546,6 +586,7 @@ export async function runEndToEndCommand(
             ...createdList.map(c => `aap task wait ${shortId(c.taskId, 12)} --json`),
           ],
         },
+        ...(learnOnFinish ? { learn: { skipped: true, reason: '--no-wait：任务尚未收口，未提炼经验' } } : {}),
       };
       emitResult(
         ctx,
@@ -658,6 +699,9 @@ export async function runEndToEndCommand(
           commands: ['aap status --json'],
         };
 
+    // `--learn` 只从胜出候选提炼一条经验（落选候选是探索噪声，不作为可复用知识沉淀）
+    const learnedOutcome = willLearn && winnerDetail ? await learnFromFinishedTask(ctx, winnerDetail) : undefined;
+
     const output = {
       scale,
       scaleStrategy,
@@ -689,6 +733,7 @@ export async function runEndToEndCommand(
       })),
       ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
       ...(reportFile ? { reportFile } : {}),
+      ...(learnOnFinish ? { learn: learnReceipt(learnedOutcome) } : {}),
       nextAction,
       ...(winnerDetail ? { detail: winnerDetail } : {}),
     };
@@ -709,6 +754,9 @@ export async function runEndToEndCommand(
         ]),
       ),
       ...(reportFile ? [`\n胜出者交付报告已落盘：${reportFile}`] : []),
+      ...(learnedOutcome?.learned
+        ? [`经验提炼：${learnedOutcome.learned.created ? '新沉淀' : '已合并'} ${learnedOutcome.learned.entry.id}（scope=${learnedOutcome.learned.entry.scope}）`]
+        : learnedOutcome?.error ? [`经验提炼失败（不阻断交付）：${learnedOutcome.error}`] : []),
       `\n下一步（${nextAction.kind}）：${nextAction.summary}`,
       ...nextAction.commands.map(cmd => `  $ ${cmd}`),
     ];
@@ -733,6 +781,7 @@ export async function runEndToEndCommand(
       workflow: selectedWorkflowId,
       title,
       reasons: recommendationReasons,
+      ...(learnOnFinish ? { learn: { skipped: true, reason: '--no-wait：任务尚未收口，未提炼经验' } } : {}),
       nextAction: {
         kind: 'watch_progress' as const,
         summary: `已提交任务 ${shortId(created.id, 12)}，可使用 status/watch 跟踪进度。`,
@@ -776,6 +825,7 @@ export async function runEndToEndCommand(
     const report = await collectTaskReport(ctx, detail.task.id, detail);
     await writeTaskReportFile(reportFile, report);
   }
+  const learnedOutcome = willLearn ? await learnFromFinishedTask(ctx, detail) : undefined;
   const currentSteps = detail.steps.filter(s => s.version === detail.task.version);
   const output = {
     workflow: selectedWorkflowId,
@@ -785,6 +835,7 @@ export async function runEndToEndCommand(
     ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
     ...(reportFile ? { reportFile } : {}),
     ...(previewSummary !== null ? { previewSummary } : {}),
+    ...(learnOnFinish ? { learn: learnReceipt(learnedOutcome) } : {}),
     nextAction,
     detail,
   };
@@ -797,6 +848,10 @@ export async function runEndToEndCommand(
     ),
     ...(reportFile ? [`\n交付报告已落盘：${reportFile}`] : []),
     ...(previewSummary ? ['\n交付物摘要：', previewSummary] : []),
+    ...(learnedOutcome?.learned
+      ? [`\n经验提炼：${learnedOutcome.learned.created ? '新沉淀' : '已按 scope+pattern 合并'} ${learnedOutcome.learned.entry.id}`
+        + `（scope=${learnedOutcome.learned.entry.scope} · ${learnedOutcome.learned.sourceStatus}）`]
+      : learnedOutcome?.error ? [`\n经验提炼失败（不阻断交付）：${learnedOutcome.error}`] : []),
     `\n下一步（${nextAction.kind}）：${nextAction.summary}`,
     ...nextAction.commands.map(cmd => `  $ ${cmd}`),
   ];

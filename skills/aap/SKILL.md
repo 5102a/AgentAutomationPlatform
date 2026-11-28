@@ -91,6 +91,8 @@ aap batch --from ./tasks.json --concurrency 3 --auto-accept --json
 aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
 aap preset capture my-flow --from-task <taskId> --json   # 从成功交付的任务一键提炼可复用预设
 aap memory add --pattern "Windows 子进程" --guidance "必须设置 windowsHide: true" --tags windows --json
+aap memory learn --from-task <taskId> --json              # 从已收口任务自动提炼一条结构化经验（成功记配方 / 失败记根因）
+aap run "<目标描述>" --learn --json                       # 任务收口后自动提炼经验并按 scope+pattern 去重写入本机记忆库
 aap run --preset weekly-audit --json                     # 自动检索并注入相关历史经验（--no-memory 关闭）
 
 # 2. 异步任务挂接等待 & 失败任务一键重试升级
@@ -114,6 +116,7 @@ aap task decide <taskId> --decision accept --json
 - `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制、GitHub 认证与 `t3-providers` 实例一致性；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap doctor` 的 `t3-providers` 项读取 `T3CODE_HOME`（默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，比对已启用工作流引用的 `t3Providers.instance`；缺失或未启用时输出 WARN 并列出本机可用实例名与映射建议，齐备时 OK。该项只产出 OK/WARN，不改变 doctor 退出码；设置文件缺失时如实 WARN。
 - `aap inbox --json`：查看待审批与待验收汇总。
+- `aap memory list | add | learn --from-task <taskId> | search | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条经验（成功记目标、工作流与交付摘要，失败记失败步骤根因），按 `scope+pattern` 去重写入；`aap run --learn` 在收口后自动执行同一路径。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
 - `aap service start | stop | restart | check-config --json`：启停或一键重启本机 AAP 服务。

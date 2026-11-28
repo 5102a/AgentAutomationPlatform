@@ -46,10 +46,10 @@ node --env-file-if-exists=.env dist/cli/index.js status
 
 ```text
 aap capabilities [--json]
-aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--dry-run] [--no-wait] [--json]
+aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--learn] [--dry-run] [--no-wait] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
-aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | search "<目标>" | remove <id> [--json]
+aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | learn --from-task <taskId> | search "<目标>" | remove <id> [--json]
 aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
@@ -66,6 +66,21 @@ aap workflow validate <file.json> [--json]
 ```
 
 > `aap status` 按 Workflow 分组，每张任务单占一行，横排当前版本的全部步骤（`●` 执行中、`○` 未开始、`✓` 完成、`✗` 失败）。指定任务 ID 可展开委派树、步骤 DAG 和 Trace。终端总览默认最多显示 50 张任务单，`--json` 默认 5 张。两者均可用 `--limit` 指定数量。
+
+#### 经验记忆库：自动注入与收口提炼
+
+`aap run` 默认检索本机经验库并注入 `originalRequest`（`--no-memory` 关闭）。记忆库路径由 `AAP_MEMORY_FILE` 覆盖，默认 `~/.local/share/aap/memory/entries.json`。
+
+两种沉淀入口，写入同一条 `scope + pattern` 去重路径（命中既有条目即覆盖 `guidance` 并刷新 `updatedAt`，回执 `created=false`）：
+
+| 入口 | 适用场景 |
+| --- | --- |
+| `aap memory add --pattern "<场景>" --guidance "<经验>"` | 手工记录不来自具体任务的通用经验 |
+| `aap memory learn --from-task <taskId>` / `aap run ... --learn` | 从已收口任务自动提炼 |
+
+提炼规则：仅接受 `review` / `delivered` / `rejected` / `failed` 任务（未收口返回退出码 `2`）。成功任务记目标、工作流、改动范围与验收标准；失败任务额外取失败步骤的 `error` 作为根因，并给出复发规避建议。`scope` 取 `input.repository` 的目录名（缺省 `global`），`pattern` 为「目标（工作流：<id>）」。提炼结果不含任务 UUID 与绝对路径。
+
+`aap run --learn` 在单任务收口后或 `--scale` 胜出候选收口后提炼一条；`--no-wait` 与 `--dry-run` 下任务尚未收口，自动跳过并在 JSON 里标注 `learn.skipped=true`。提炼失败不阻断交付，错误写入 `learn.error`。
 >
 > `--watch`（或 `-w`）按 `--interval` 清屏刷新，默认 1500ms。`--watch --json` 每次输出一行 NDJSON 快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。
 

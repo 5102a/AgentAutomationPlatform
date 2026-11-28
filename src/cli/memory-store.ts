@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 
 export interface MemoryEntry {
   readonly id: string;
@@ -81,6 +81,22 @@ export async function addMemory(
   },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<MemoryEntry> {
+  return (await upsertMemory(input, env)).entry;
+}
+
+/**
+ * 与 `addMemory` 同一条写入路径，但额外回报是新建还是覆盖。
+ * `aap memory learn` 需要如实告诉调用方「沉淀了新经验」还是「按 scope+pattern 合并了已有经验」。
+ */
+export async function upsertMemory(
+  input: {
+    readonly pattern: string;
+    readonly guidance: string;
+    readonly scope?: string;
+    readonly tags?: readonly string[];
+  },
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<{ readonly entry: MemoryEntry; readonly created: boolean }> {
   const pattern = input.pattern.trim();
   const guidance = input.guidance.trim();
   if (!pattern || !guidance) {
@@ -95,6 +111,7 @@ export async function addMemory(
   );
   const next = [...store.entries];
   let saved: MemoryEntry;
+  let created: boolean;
   if (existingIdx >= 0) {
     const prev = next[existingIdx]!;
     saved = {
@@ -104,6 +121,7 @@ export async function addMemory(
       updatedAt: now,
     };
     next[existingIdx] = saved;
+    created = false;
   } else {
     saved = {
       id: `mem_${randomUUID().replaceAll('-', '').slice(0, 12)}`,
@@ -116,9 +134,10 @@ export async function addMemory(
       updatedAt: now,
     };
     next.unshift(saved);
+    created = true;
   }
   await writeStore(next, env);
-  return saved;
+  return { entry: saved, created };
 }
 
 export async function removeMemory(id: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
@@ -176,4 +195,157 @@ export async function recordMemoryHits(ids: readonly string[], env: NodeJS.Proce
     return { ...e, hitCount: e.hitCount + 1, updatedAt: now };
   });
   if (changed) await writeStore(next, env);
+}
+
+// ---------------------------------------------------------------------------
+// 从任务回执提炼结构化经验（`aap memory learn --from-task` / `aap run --learn`）
+// ---------------------------------------------------------------------------
+
+/** 提炼所接受的终态范围：成功收口（待验收/已交付）与失败收口。 */
+const LEARN_TASK_STATUSES = new Set(['review', 'delivered', 'rejected', 'failed']);
+
+export interface LearnedMemoryInput {
+  readonly pattern: string;
+  readonly guidance: string;
+  readonly scope: string;
+  readonly tags: readonly string[];
+  /** 提炼来源任务；仅用于回执与去重，绝不落盘到经验正文。 */
+  readonly sourceTaskId: string;
+  readonly sourceStatus: string;
+  readonly workflow: string;
+}
+
+/** 提炼时可选传入的步骤快照，用于把失败根因写进经验。 */
+export interface DistillStep {
+  readonly key: string;
+  readonly status: string;
+  readonly error?: string | null;
+}
+
+/** 提炼所需的最小任务投影（源自 SDK `TaskDetail['task']`）。 */
+export interface DistillTask {
+  readonly id: string;
+  readonly title: string;
+  readonly workflow: string;
+  readonly status: string;
+  readonly input?: Readonly<Record<string, unknown>>;
+  readonly goal?: { readonly objective?: string; readonly acceptance?: readonly string[] } | null;
+}
+
+/**
+ * 把任务快照提炼成一条可复用经验。
+ *
+ * 设计约束：
+ * - 一律不写入任务 UUID、绝对盘符路径或具体源码文件路径（与 harness 的通用 Memory
+ *   去实体化判据同型）；工作流 ID 与仓库名是稳定标识，保留。
+ * - 成功（review / delivered）：经验 =「可复用交付配方」，记录目标、工作流与交付摘要；
+ *   失败（failed / rejected）：经验 =「失败根因与复发规避」，优先取失败步骤的真实错误。
+ * - `pattern` 只用目标与工作流生成，保证同一目标重复提炼时去重键稳定（同 scope+pattern 覆盖）。
+ */
+export function distillMemoryFromTask(
+  task: DistillTask,
+  steps: readonly DistillStep[] = [],
+): LearnedMemoryInput {
+  if (!LEARN_TASK_STATUSES.has(task.status)) {
+    throw new Error(
+      `任务 ${task.id} 当前状态为 ${task.status}，尚未收口。仅支持从 review / delivered / rejected / failed 任务提炼经验。`,
+    );
+  }
+  const input = task.input ?? {};
+  const objective = (task.goal?.objective ?? '').trim()
+    || (typeof input.originalRequest === 'string' ? input.originalRequest.trim() : '')
+    || task.title.trim()
+    || '（目标未记录）';
+  const acceptance = (task.goal?.acceptance ?? []).map(item => item.trim()).filter(Boolean);
+  const paths = Array.isArray(input.allowedPaths)
+    ? input.allowedPaths.filter((v): v is string => typeof v === 'string' && v.trim() !== '')
+    : [];
+  const repoRaw = typeof input.repository === 'string' ? input.repository.trim() : '';
+  const repoName = repoRaw ? basename(repoRaw.replace(/[\\/]+$/, '')) : '';
+
+  const scope = repoName || 'global';
+  const tags = [
+    'from-task',
+    task.status,
+    task.workflow,
+    ...(repoName ? [repoName] : []),
+  ];
+  const pattern = `${objective}（工作流：${task.workflow}）`;
+
+  const digest = objective.length > 120 ? `${objective.slice(0, 117)}...` : objective;
+  const successful = task.status === 'review' || task.status === 'delivered';
+  const lines: string[] = [];
+
+  if (successful) {
+    lines.push(`目标：${digest}`);
+    lines.push(`工作流：${task.workflow}（${task.status === 'delivered' ? '已交付' : '待验收'}）`);
+    if (paths.length > 0) lines.push(`改动范围：${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ' 等' : ''}`);
+    if (acceptance.length > 0) lines.push(`验收标准：${acceptance.slice(0, 4).join('；')}`);
+    lines.push('复用建议：同类目标优先复用该工作流与改动范围，可直接派发，或经 aap preset capture 固化为预设。');
+  } else {
+    lines.push(`失败目标：${digest}`);
+    lines.push(`工作流：${task.workflow}（${task.status === 'rejected' ? '被拒绝' : '失败'}）`);
+    if (paths.length > 0) lines.push(`改动范围：${paths.slice(0, 6).join(', ')}${paths.length > 6 ? ' 等' : ''}`);
+    const rootCauses = steps
+      .filter(step => step.status === 'failed' && step.error && step.error.trim())
+      .map(step => `${step.key}：${collapse(step.error!) }`);
+    if (rootCauses.length > 0) {
+      lines.push(`失败根因：${rootCauses.slice(0, 3).join('；')}`);
+    } else {
+      lines.push('失败根因：任务未记录失败步骤错误，需回看任务快照与 Trace 定位。');
+    }
+    lines.push('复发规避：同类目标派发前先对照上述根因，必要时拆分目标、缩小改动范围或补充验收标准。');
+  }
+
+  return {
+    pattern,
+    guidance: lines.join('\n'),
+    scope,
+    tags,
+    sourceTaskId: task.id,
+    sourceStatus: task.status,
+    workflow: task.workflow,
+  };
+}
+
+/** 步骤错误常带换行/长堆栈，压成单行并截断，避免经验正文难以检索。 */
+function collapse(text: string): string {
+  const flat = text.replace(/\s+/g, ' ').trim();
+  return flat.length > 160 ? `${flat.slice(0, 157)}...` : flat;
+}
+
+/**
+ * 单轮「从任务提炼经验并落库」结果。
+ * `created=false` 表示按 scope+pattern 命中了既有条目并合并覆盖（去重语义，不是失败）。
+ */
+export interface LearnedMemoryResult {
+  readonly entry: MemoryEntry;
+  readonly created: boolean;
+  readonly sourceTaskId: string;
+  readonly sourceStatus: string;
+  readonly workflow: string;
+  readonly scope: string;
+  readonly pattern: string;
+}
+
+/** 提炼并写入本机记忆库；`--learn` 与 `aap memory learn` 共用这一条路径。 */
+export async function learnMemoryFromTask(
+  task: DistillTask,
+  steps: readonly DistillStep[],
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<LearnedMemoryResult> {
+  const distilled = distillMemoryFromTask(task, steps);
+  const { entry, created } = await upsertMemory(
+    { pattern: distilled.pattern, guidance: distilled.guidance, scope: distilled.scope, tags: distilled.tags },
+    env,
+  );
+  return {
+    entry,
+    created,
+    sourceTaskId: distilled.sourceTaskId,
+    sourceStatus: distilled.sourceStatus,
+    workflow: distilled.workflow,
+    scope: distilled.scope,
+    pattern: distilled.pattern,
+  };
 }
