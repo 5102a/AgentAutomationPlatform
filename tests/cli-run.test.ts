@@ -199,4 +199,51 @@ test('aap workflow recommend --local 与 aap task list --search --limit', async 
   const filtered = JSON.parse(listIo.out) as TaskSummary[];
   assert.equal(filtered.length, 1);
   assert.equal(filtered[0]?.title, 'Beta feature');
+
+  // 验证内置泛任务工作流 agent.general-delivery.v1 可被推荐命中
+  const genIo = capture();
+  const genCode = await runCli(['workflow', 'recommend', '调研竞品并输出对比分析报告文档', '--local', '--json'], {
+    stdout: genIo.stdout,
+    stderr: genIo.stderr,
+  });
+  assert.equal(genCode, 0, genIo.err);
+  const genJson = JSON.parse(genIo.out) as { recommended: { id: string } | null };
+  assert.equal(genJson.recommended?.id, 'agent.general-delivery.v1');
+
+  // 验证 aap task archive --status 批量归档（先 --dry-run 再真实归档，且拒绝非终态）
+  const archivedCalls: string[] = [];
+  const batchClient = {
+    async listTasks() { return fakeTasks; },
+    async archiveTask(id: string) {
+      archivedCalls.push(id);
+      return { id, status: 'delivered', archivedAt: '2026-11-28T00:10:00Z' };
+    },
+  } as unknown as AapClient;
+
+  const badIo = capture();
+  const badCode = await runCli(['task', 'archive', '--status', 'running', '--json'], {
+    client: batchClient,
+    stdout: badIo.stdout,
+    stderr: badIo.stderr,
+  });
+  assert.equal(badCode, 2);
+
+  const dryBatchIo = capture();
+  const dryBatchCode = await runCli(['task', 'archive', '--status', 'delivered,failed', '--dry-run', '--json'], {
+    client: batchClient,
+    stdout: dryBatchIo.stdout,
+    stderr: dryBatchIo.stderr,
+  });
+  assert.equal(dryBatchCode, 0, dryBatchIo.err);
+  assert.equal(JSON.parse(dryBatchIo.out).count, 1);
+  assert.equal(archivedCalls.length, 0);
+
+  const realBatchIo = capture();
+  const realBatchCode = await runCli(['task', 'archive', '--status', 'delivered', '--json'], {
+    client: batchClient,
+    stdout: realBatchIo.stdout,
+    stderr: realBatchIo.stderr,
+  });
+  assert.equal(realBatchCode, 0, realBatchIo.err);
+  assert.deepEqual(archivedCalls, ['aaaa0000-0000-0000-0000-000000000001']);
 });

@@ -99,14 +99,14 @@ aap task decide <taskId> --decision accept --json
 - `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制与 GitHub 认证；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
-- `aap task archive <taskId>` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务归档与清理。
+- `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
 - `aap service start | stop | check-config --json`：启停本机 AAP 服务。
 - `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议；可直接派发 `agent.trace-optimize.v1` 进行定期自迭代。
 
 ### 工作流目录管理与创建自定义本地 Workflow
 
 AAP 工作流采用**两层目录**，安装 `aap` 后开箱即用：
-1. **产品内置共享目录**：随 `aap` 安装/更新自动同步（如 `agent.code-quick-fix.v1`、`agent.code-delivery.v1`），不依赖 AAP 源码仓库。
+1. **产品内置共享目录**：随 `aap` 安装/更新自动同步（如 `agent.general-delivery.v1` 泛任务端到端交付、`agent.code-quick-fix.v1`、`agent.code-delivery.v1`、`agent.trace-optimize.v1`），不依赖 AAP 源码仓库。
 2. **本机本地目录**：`~/.local/share/aap/workflows/`（可通过 `AAP_LOCAL_WORKFLOWS_DIR` 覆盖）。
    - `selection.json` 记录本机禁用的工作流 ID；
    - 其余 `*.json` 为本机新增或覆盖内置的工作流/Provider 定义（同 `key` 覆盖内置工作流，同 `key@revision` 覆盖 `t3Providers` / `providers`）。

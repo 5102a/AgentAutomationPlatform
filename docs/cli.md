@@ -76,6 +76,7 @@ aap task rerun-plan <taskId> [--from-version N] [--json]
 aap task rerun <taskId> [--from-version N] [--json]
 aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [--goal <json>] [--json]
 aap task decide <taskId> --decision accept|reject [--version N] [--sha256 <hex>] [--json]
+aap task archive <taskId> | --status delivered,failed,rejected [--workflow <id>] [--dry-run] [--json]
 aap task preview <taskId> [--version N] [--out <filePath>] [--json]
 aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 ```

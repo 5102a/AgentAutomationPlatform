@@ -1,0 +1,162 @@
+{
+  "providers": [
+    {
+      "key": "general.plan",
+      "revision": 1,
+      "stage": "design",
+      "protocol": 1,
+      "rolePrompt": "针对泛任务目标进行需求澄清与拆解：明确最终交付物形态（报告/方案/文档/数据/跨工具执行结果）、关键约束、验收清单与最小可行执行步骤；如涉及外部信息或页面/桌面操作，明确可验证的证据来源。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-design-gpt",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-accept-flash",
+          "revision": 1
+        },
+        {
+          "key": "t3-review-neon",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "key": "general.deliver",
+      "revision": 1,
+      "stage": "develop",
+      "protocol": 1,
+      "rolePrompt": "严格按规划方案执行泛任务并产出完整交付物（文档/分析报告/脚本/数据/工具执行回执）。所有关键结论必须附带真实可复现的证据来源，在 allowedPaths 范围内落盘交付文件并提交本地候选。",
+      "requires": [
+        "write_commit"
+      ],
+      "defaultT3": {
+        "key": "t3-develop-gpt",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-develop-flash",
+          "revision": 1
+        },
+        {
+          "key": "t3-develop-neon",
+          "revision": 1
+        }
+      ],
+      "verifyChecks": []
+    },
+    {
+      "key": "general.review",
+      "revision": 1,
+      "stage": "review",
+      "protocol": 2,
+      "rolePrompt": "跨模型只读独立评审本次泛任务交付候选：重点核查是否完整回应原始目标、事实与数据是否有真实依据、是否存在遗漏/逻辑矛盾/越界改动。按评审协议输出 P0/P1 意见与放行/返工结论。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-review-neon",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-design-gpt",
+          "revision": 1
+        },
+        {
+          "key": "t3-accept-flash",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "key": "general.accept",
+      "revision": 1,
+      "stage": "accept",
+      "protocol": 1,
+      "rolePrompt": "对照用户原始目标与验收标准逐项核验泛任务交付物完整性、格式规范与实测证据；确认全部达标后输出结构化终态交付摘要，若缺项则触发返工。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-accept-flash",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-design-gpt",
+          "revision": 1
+        },
+        {
+          "key": "t3-review-neon",
+          "revision": 1
+        }
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "key": "agent.general-delivery.v1",
+      "revision": 1,
+      "title": "泛任务端到端交付（规划 -> 产出 -> 独立评审 -> 验收）",
+      "appliesWhen": "非纯代码修改的通用复杂泛任务：调研分析、技术方案设计、文档编写、数据整理、审计报告或跨工具端到端交付。",
+      "excludedWhen": "仅需单步极速代码修复（用 agent.code-quick-fix.v1）或 Trace 根因自迭代（用 agent.trace-optimize.v1）。",
+      "delivery": "结构化规划、完整落盘交付物、跨模型独立评审结论与逐项验收证据。",
+      "deliveryStep": "accept",
+      "nodes": [
+        {
+          "key": "plan",
+          "stage": "design",
+          "protocol": 1,
+          "provider": {
+            "key": "general.plan",
+            "revision": 1
+          },
+          "needs": []
+        },
+        {
+          "key": "deliver",
+          "stage": "develop",
+          "protocol": 1,
+          "provider": {
+            "key": "general.deliver",
+            "revision": 1
+          },
+          "needs": [
+            "plan"
+          ]
+        },
+        {
+          "key": "review",
+          "stage": "review",
+          "protocol": 2,
+          "provider": {
+            "key": "general.review",
+            "revision": 1
+          },
+          "needs": [
+            "deliver"
+          ],
+          "reworkTo": "plan"
+        },
+        {
+          "key": "accept",
+          "stage": "accept",
+          "protocol": 1,
+          "provider": {
+            "key": "general.accept",
+            "revision": 1
+          },
+          "needs": [
+            "review"
+          ],
+          "reworkTo": "plan"
+        }
+      ]
+    }
+  ]
+}

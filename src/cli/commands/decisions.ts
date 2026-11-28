@@ -54,6 +54,14 @@ export async function runInbox(ctx: CliContext): Promise<void> {
       ['任务 ID', '版本', '工作流', '标题'],
       inbox.pendingReviews.map(t => [shortId(t.id, 12), `v${t.version}`, t.workflow, t.title]),
     ),
+    ...(inbox.totalPending > 0 ? [
+      '',
+      '快捷处理命令：',
+      ...inbox.pendingApprovals.slice(0, 5).map(a =>
+        `  $ aap approval decide ${shortId(a.id, 12)} --decision approved --by cli-operator --json`),
+      ...inbox.pendingReviews.slice(0, 5).map(t =>
+        `  $ aap task preview ${shortId(t.id, 12)} --json && aap task decide ${shortId(t.id, 12)} --decision accept --json`),
+    ] : []),
   ];
   emitResult(ctx, inbox, lines.join('\n'));
 }

@@ -520,6 +520,41 @@ export async function runTaskCommand(
   }
 
   if (sub === 'archive') {
+    const statusRaw = flagString(args, 'status')?.trim();
+    if (statusRaw) {
+      const allowedBatch = new Set(['delivered', 'failed', 'rejected']);
+      const statuses = statusRaw.split(',').map(s => s.trim()).filter(Boolean);
+      if (statuses.length === 0 || statuses.some(s => !allowedBatch.has(s))) {
+        throw new CliUsageError(
+          `批量归档 --status 仅允许终态（delivered,failed,rejected），收到：${statusRaw}`,
+        );
+      }
+      const workflowFilter = flagString(args, 'workflow')?.trim();
+      const dryRun = flagBool(args, 'dry-run', false);
+      const statusSet = new Set(statuses);
+      let candidates = await ctx.client.listTasks(ctx.signal);
+      candidates = candidates.filter(t => !t.archivedAt && statusSet.has(t.status));
+      if (workflowFilter) candidates = candidates.filter(t => t.workflow === workflowFilter);
+      if (dryRun) {
+        emitResult(
+          ctx,
+          { dryRun: true, count: candidates.length, taskIds: candidates.map(t => t.id) },
+          `[dry-run] 计划批量归档 ${candidates.length} 个终态任务：${candidates.map(t => shortId(t.id, 10)).join(', ') || '（无）'}`,
+        );
+        return;
+      }
+      const archivedIds: string[] = [];
+      for (const task of candidates) {
+        await ctx.client.archiveTask(task.id, ctx.signal);
+        archivedIds.push(task.id);
+      }
+      emitResult(
+        ctx,
+        { archived: archivedIds.length, taskIds: archivedIds },
+        `已批量归档 ${archivedIds.length} 个终态任务（可随时通过 aap task unarchive <id> 恢复）。`,
+      );
+      return;
+    }
     const id = await taskIdFromArgs(ctx, rest, requireArg);
     const result = await ctx.client.archiveTask(id, ctx.signal);
     emitResult(ctx, result, `已归档任务 ${result.id}（原状态：${result.status}，可随时通过 aap task unarchive 恢复）。`);
