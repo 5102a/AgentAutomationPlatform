@@ -42,6 +42,15 @@ import {
   topFailureReasons,
   TRACE_PLAN_DEFAULT_WORKFLOW,
 } from '../src/cli/trace-plan.ts';
+import {
+  AUDIT_MEMORY_TOTAL_THRESHOLD,
+  DEFAULT_AUDIT_MAX_LINES,
+  countSourceLines,
+  importSpecifiers,
+  runAudit,
+  scoreAuditChecks,
+  type AuditCheck,
+} from '../src/cli/audit.ts';
 
 const exec = promisify(execFile);
 
@@ -2298,4 +2307,278 @@ test('deliver 模块化拆分：deliver-engine 保持 100% 向后兼容的公开
     summary: '新版本摘要',
   });
   assert.deepEqual(extractNodeDeliverable(undefined), {});
+});
+
+// ---------------------------------------------------------------------------
+// `aap audit`：离线架构健康度与收敛性量化审计
+// ---------------------------------------------------------------------------
+
+/** 搭一个最小仓库骨架：目录缺失时 audit 会跳过的项显式补齐，保证判定只受被测项影响。 */
+async function scaffoldAuditRepo(base: string): Promise<string> {
+  const repo = join(base, 'audit-repo');
+  await mkdir(join(repo, 'packages', 'core', 'src'), { recursive: true });
+  await mkdir(join(repo, 'packages', 'sdk', 'src'), { recursive: true });
+  await mkdir(join(repo, 'src', 'cli', 'commands'), { recursive: true });
+  await writeFile(join(repo, 'packages', 'core', 'src', 'index.ts'), [
+    "import { randomUUID } from 'node:crypto';",
+    "import { canonical } from './canonical.ts';",
+    'export const id = () => randomUUID() + canonical;',
+    '',
+  ].join('\n'), 'utf8');
+  await writeFile(join(repo, 'packages', 'sdk', 'src', 'index.ts'), [
+    "import type { TaskDetail } from './types.ts';",
+    "export type * from './types.ts';",
+    "export const ping = (_detail: TaskDetail): string => 'pong';",
+    '',
+  ].join('\n'), 'utf8');
+  await writeFile(join(repo, 'src', 'cli', 'index.ts'), [
+    "import { createClient } from '@aap/sdk';",
+    "import { helper } from './helper.ts';",
+    'export const build = () => createClient() && helper();',
+    '',
+  ].join('\n'), 'utf8');
+  await writeFile(join(repo, 'src', 'cli', 'helper.ts'), 'export const helper = (): number => 1;\n', 'utf8');
+  return repo;
+}
+
+test('aap audit：健康仓库判 convergent / 100 分 / ok=true，回执字段齐备', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-audit-healthy-'));
+  const memFile = join(workDir, 'memories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPO_ROOT: '' };
+  try {
+    const repo = await scaffoldAuditRepo(workDir);
+    const io = capture();
+    const code = await runCli(['audit', '--json'], {
+      env: { ...env, AAP_REPO_ROOT: repo }, stdout: io.stdout, stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const report = JSON.parse(io.out) as {
+      ok: boolean;
+      score: number;
+      status: string;
+      maxLines: number;
+      checks: Array<{ name: string; status: string; summary: string; metrics: Record<string, unknown> }>;
+      oversizedFiles: unknown[];
+    };
+    assert.equal(report.ok, true);
+    assert.equal(report.score, 100);
+    assert.equal(report.status, 'convergent');
+    assert.equal(report.maxLines, DEFAULT_AUDIT_MAX_LINES);
+    assert.deepEqual(
+      report.checks.map(c => c.name),
+      ['core-purity', 'sdk-purity', 'cli-layering', 'file-complexity', 'memory-health'],
+    );
+    assert.ok(report.checks.every(c => c.status === 'ok'), JSON.stringify(report.checks));
+    assert.deepEqual(report.oversizedFiles, []);
+
+    // 直接 API 与 CLI 同源：同一仓库同一结论，避免两条路径各自漂移。
+    const direct = await runAudit({ repoRoot: repo, env });
+    assert.equal(direct.status, 'convergent');
+    assert.equal(direct.score, 100);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap audit：超大文件给 warn（不漂移），--max-lines 覆盖阈值且非法取值 exit=2', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-audit-oversized-'));
+  const memFile = join(workDir, 'memories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile };
+  try {
+    const repo = await scaffoldAuditRepo(workDir);
+    // 12 行的小文件在 --max-lines 10 下必然超限，且不影响任何红线项。
+    await writeFile(
+      join(repo, 'src', 'cli', 'big.ts'),
+      Array.from({ length: 12 }, (_, i) => `export const v${i} = ${i};`).join('\n') + '\n',
+      'utf8',
+    );
+    const io = capture();
+    const code = await runCli(['audit', '--max-lines', '10', '--json'], {
+      env: { ...env, AAP_REPO_ROOT: repo },
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const report = JSON.parse(io.out) as {
+      ok: boolean;
+      score: number;
+      status: string;
+      maxLines: number;
+      oversizedFiles: Array<{ path: string; lines: number }>;
+    };
+    assert.equal(report.status, 'warning');
+    assert.equal(report.ok, true, '只有 warn 时仍可继续交付');
+    assert.equal(report.score, 90);
+    assert.equal(report.maxLines, 10);
+    assert.deepEqual(report.oversizedFiles, [{ path: 'src/cli/big.ts', lines: 12 }]);
+
+    // 默认阈值 800 下同样这个文件不再超限：阈值真的被读进去而不是恒用默认值。
+    const defaultIo = capture();
+    await runCli(['audit', '--json'], {
+      env: { ...env, AAP_REPO_ROOT: repo },
+      stdout: defaultIo.stdout,
+      stderr: defaultIo.stderr,
+    });
+    const defaultReport = JSON.parse(defaultIo.out) as { status: string; oversizedFiles: unknown[] };
+    assert.equal(defaultReport.status, 'convergent');
+    assert.deepEqual(defaultReport.oversizedFiles, []);
+
+    for (const bad of ['0', '-3', '1.5', 'abc']) {
+      const badIo = capture();
+      const badCode = await runCli(['audit', `--max-lines=${bad}`, '--json'], {
+        env: { ...env, AAP_REPO_ROOT: repo },
+        stdout: badIo.stdout,
+        stderr: badIo.stderr,
+      });
+      assert.equal(badCode, 2, `--max-lines=${bad} 必须是用法错误：${badIo.out}${badIo.err}`);
+      const err = JSON.parse(badIo.err) as { kind: string; message: string };
+      assert.equal(err.kind, 'usage_error');
+      assert.match(err.message, /--max-lines/);
+    }
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap audit：core / sdk / cli 三条红线违规判 fail 且 drifted、ok=false、扣 35 分/条', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-audit-drifted-'));
+  const memFile = join(workDir, 'memories.json');
+  try {
+    const repo = await scaffoldAuditRepo(workDir);
+    // a) core 引入第三方包
+    await writeFile(join(repo, 'packages', 'core', 'src', 'bad.ts'), "import 'fastify';\nexport const x = 1;\n", 'utf8');
+    // b) sdk 引入 node: 内置模块
+    await writeFile(
+      join(repo, 'packages', 'sdk', 'src', 'bad.ts'),
+      "import { join } from 'node:path';\nexport const y = join('a', 'b');\n",
+      'utf8',
+    );
+    // c) CLI 绕过 SDK 直连数据库层与 pg
+    await writeFile(
+      join(repo, 'src', 'cli', 'bad.ts'),
+      "import pg from 'pg';\nimport { tasks } from '../postgres/tasks.ts';\nexport const z = () => [pg, tasks];\n",
+      'utf8',
+    );
+
+    const io = capture();
+    const code = await runCli(['audit', '--json'], {
+      env: { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPO_ROOT: repo },
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const report = JSON.parse(io.out) as {
+      ok: boolean;
+      score: number;
+      status: string;
+      checks: Array<{ name: string; status: string; metrics: Record<string, unknown> }>;
+    };
+    assert.equal(report.status, 'drifted');
+    assert.equal(report.ok, false);
+    // 三条红线各扣 35 分：100 - 105 被 clamp 到 0，不出现负分。
+    assert.equal(report.score, 0, '三条红线 35 分/条，总分下限 0');
+    const byName = new Map(report.checks.map(c => [c.name, c]));
+    for (const name of ['core-purity', 'sdk-purity', 'cli-layering']) {
+      assert.equal(byName.get(name)?.status, 'fail', `${name} 必须判 fail`);
+    }
+    // 红线项不污染 warn 级口径：复杂度与记忆库仍是独立结论。
+    assert.equal(byName.get('file-complexity')?.status, 'ok');
+    assert.equal(byName.get('memory-health')?.status, 'ok');
+    assert.deepEqual(byName.get('core-purity')?.metrics.violationPaths, ['packages/core/src/bad.ts']);
+    assert.deepEqual(byName.get('sdk-purity')?.metrics.violationPaths, ['packages/sdk/src/bad.ts']);
+    assert.deepEqual(byName.get('cli-layering')?.metrics.rules, ['pg', 'src/postgres/']);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap audit：记忆库超阈值或含噪声判 warn，评分与状态口径统一', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-audit-memory-'));
+  const memFile = join(workDir, 'memories.json');
+  try {
+    const repo = await scaffoldAuditRepo(workDir);
+    const entries = Array.from({ length: AUDIT_MEMORY_TOTAL_THRESHOLD + 1 }, (_, i) => memoryEntry({
+      id: `mem_${i}`,
+      scope: 'global',
+      pattern: `[成功] 目标${i}`,
+    }));
+    await writeMemoryFile(memFile, entries);
+    const io = capture();
+    const code = await runCli(['audit', '--json'], {
+      env: { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPO_ROOT: repo },
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const report = JSON.parse(io.out) as {
+      ok: boolean; score: number; status: string;
+      checks: Array<{ name: string; status: string; metrics: Record<string, unknown> }>;
+    };
+    assert.equal(report.status, 'warning');
+    assert.equal(report.ok, true);
+    assert.equal(report.score, 90);
+    const memory = report.checks.find(c => c.name === 'memory-health');
+    assert.equal(memory?.status, 'warn');
+    assert.equal(memory?.metrics.total, AUDIT_MEMORY_TOTAL_THRESHOLD + 1);
+    assert.equal(memory?.metrics.noiseEntries, 0);
+
+    // 噪声条目（失败 >= 2 且从未成功）也应把记忆库判成 warn。
+    await writeMemoryFile(memFile, [
+      memoryEntry({ id: 'mem_noise', scope: 'global', pattern: '[失败] 反复失败', failureHits: 3 }),
+      memoryEntry({ id: 'mem_ok', scope: 'global', pattern: '[成功] 正常', successHits: 2, failureHits: 1 }),
+    ]);
+    const noiseIo = capture();
+    await runCli(['audit', '--json'], {
+      env: { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPO_ROOT: repo },
+      stdout: noiseIo.stdout,
+      stderr: noiseIo.stderr,
+    });
+    const noiseReport = JSON.parse(noiseIo.out) as {
+      status: string;
+      checks: Array<{ name: string; status: string; metrics: Record<string, unknown> }>;
+    };
+    assert.equal(noiseReport.status, 'warning');
+    const noiseCheck = noiseReport.checks.find(c => c.name === 'memory-health');
+    assert.equal(noiseCheck?.metrics.noiseEntries, 1, '失败 >= 2 且 successHits === 0 才算噪声');
+    assert.equal(noiseCheck?.metrics.total, 2);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap audit：importSpecifiers 覆盖静态/副作用/动态/require 四种写法且忽略注释文案', () => {
+  const source = [
+    "import { a } from 'node:fs';",
+    "import type { B } from './types.ts';",
+    "import 'side-effect-module';",
+    "export { c } from '../shared/c.ts';",
+    "const d = await import('dynamic-module');",
+    "const e = require('cjs-module');",
+    "// 注释里举例：import('pg') 不算真实导入",
+    "/* 块注释里的 require('fastify') 同样不算 */",
+    'const text = "见 import(\'pg\') 的说明";',
+  ].join('\n');
+  const specifiers = new Set(importSpecifiers(source));
+  for (const expected of ['node:fs', './types.ts', 'side-effect-module', '../shared/c.ts', 'dynamic-module', 'cjs-module']) {
+    assert.ok(specifiers.has(expected), `应抽取 ${expected}，实际：${[...specifiers].join(', ')}`);
+  }
+  assert.ok(!specifiers.has('pg'), '行注释里的 import 不是导入');
+  assert.ok(!specifiers.has('fastify'), '块注释里的 require 不是导入');
+
+  // 行数口径：末尾单个换行不多算一行，空文件 0 行。
+  assert.equal(countSourceLines(''), 0);
+  assert.equal(countSourceLines('a\n'), 1);
+  assert.equal(countSourceLines('a\r\nb\r\n'), 2);
+});
+
+test('aap audit：scoreAuditChecks 覆盖 fail/warn 混合与 0 分下限', () => {
+  const check = (status: AuditCheck['status']): AuditCheck => ({ name: 'core-purity', status, summary: '-', metrics: {} });
+  assert.deepEqual(scoreAuditChecks([check('ok'), check('ok')]), { ok: true, score: 100, status: 'convergent' });
+  assert.deepEqual(scoreAuditChecks([check('ok'), check('warn')]), { ok: true, score: 90, status: 'warning' });
+  assert.deepEqual(scoreAuditChecks([check('warn'), check('warn')]), { ok: true, score: 80, status: 'warning' });
+  assert.deepEqual(scoreAuditChecks([check('fail'), check('warn')]), { ok: false, score: 55, status: 'drifted' });
+  assert.deepEqual(scoreAuditChecks([check('fail')]), { ok: false, score: 65, status: 'drifted' }, '单条红线扣 35 分');
+  assert.deepEqual(scoreAuditChecks([check('fail'), check('fail'), check('fail')]), { ok: false, score: 0, status: 'drifted' });
+  // 四红线下限 clamp 到 0，不出现负分。
+  assert.equal(scoreAuditChecks([check('fail'), check('fail'), check('fail'), check('fail')]).score, 0);
 });

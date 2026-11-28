@@ -57,6 +57,7 @@ aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope
 aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
+aap audit [--max-lines N] [--json]
 aap version [--local | --all] [--json]
 aap update [status | check | apply | rollback] [options] [--json]
 aap trace [list | analyze] [--source workflow|browser|desktop|all] [--days N] [--limit N] [--emit-plan <file.json>] [--plan-workflow <id>] [--json]
@@ -266,6 +267,42 @@ aap memory compact --scope AgentAutomationPlatform --threshold 0.75 --json
 | 已启用工作流未引用任何 `t3Providers` | OK | 提示未引用及本机可用实例数 |
 
 该项只产出 OK/WARN：不进入 `report.ok` 判定，也不改变 doctor 退出码。要换绑实例，用 `aap workflow add` 覆盖对应 `t3Providers`（同 `key@revision` 覆盖），或直接在 T3 Code 中启用缺失实例。
+
+#### 架构漂移与收敛性审计：`aap audit`
+
+```text
+aap audit [--max-lines N] [--json]
+```
+
+纯离线读取目标仓库源码（默认 AAP 仓库根，可用 `AAP_REPO_ROOT` 覆盖）与本机记忆库，把「架构是否漂移、是否还在收敛」变成一条可脚本化的量化结论。不连接 AAP 服务，不自动修复。
+
+JSON 回执结构：
+
+```json
+{
+  "ok": false,
+  "score": 90,
+  "status": "warning",
+  "repoRoot": "<绝对路径>",
+  "maxLines": 800,
+  "checks": [{ "name": "core-purity", "status": "ok", "summary": "...", "metrics": {} }],
+  "oversizedFiles": [{ "path": "src/cli/update-engine.ts", "lines": 1264 }]
+}
+```
+
+五项检查与判定口径：
+
+| 检查项 | 范围 | 规则 | 违规级别 |
+| --- | --- | --- | --- |
+| `core-purity` | `packages/core/src/**/*.ts` | 只允许 `node:` 标准库与相对导入 | 红线 fail |
+| `sdk-purity` | `packages/sdk/src/**/*.ts` | 不得导入任何 `node:` 内置模块 | 红线 fail |
+| `cli-layering` | `src/cli/**/*.ts` | 不得直接导入 `pg`、`src/postgres/`、`src/server/` | 红线 fail |
+| `file-complexity` | `src/cli/**/*.ts` + `packages/*/src/*.ts` | 统计文件数、平均/最大行数与超 `--max-lines` 清单 | warn |
+| `memory-health` | 本机记忆库 | 总条数 ≤ 150 且噪声（`failureHits >= 2 && successHits === 0`）为 0 | warn |
+
+评分：100 分起扣，任一红线 fail 扣 35 分并使 `status=drifted`、`ok=false`；每项 warn 扣 10 分（有 warn 无 fail 时 `status=warning`、`ok=true`）；全 ok 为 `convergent`、100 分、`ok=true`。`--max-lines` 默认 800，非正数或非整数按用法错误退出 2。
+
+退出码 `0` 只表示审计执行成功；是否漂移请读 `status` / `ok`（与 `aap doctor` 同型），便于 CI 按结论分流而不是把审计结果当成进程故障。
 
 ### 2. 任务全生命周期
 

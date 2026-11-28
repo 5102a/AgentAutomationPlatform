@@ -24,6 +24,7 @@ import { runTraceCommand } from './commands/trace.ts';
 import { runMcpCommand } from './commands/mcp.ts';
 import { runUpdateCommand } from './commands/update.ts';
 import { runDoctorCommand } from './commands/doctor.ts';
+import { runAuditCommand } from './commands/audit.ts';
 import { runEndToEndCommand } from './commands/run.ts';
 import { runPresetCommand } from './commands/presets.ts';
 import { runCapabilitiesCommand } from './commands/capabilities.ts';
@@ -77,6 +78,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
                         route "<目标>" [--workflow <id>] | enable <id> | disable <id> | add <file> | remove <id>
   trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N] [--emit-plan <file.json>]
   doctor                本机全链路自检与自愈：doctor [--fix] [--json]（含 t3-providers 实例一致性）
+  audit                 离线架构健康度与收敛性量化审计：audit [--max-lines N] [--json]（core/sdk 纯净度、CLI 分层、文件复杂度、记忆库健康，输出 0..100 分与 convergent|warning|drifted）
   task                  任务管理：list | get | submit | cancel | archive | unarchive | delete | tree |
                         trace | routing | rerun-plan | rerun | replan | decide | preview | watch
   status [taskId]       Workflow 实例总览与任务 DAG
@@ -234,6 +236,25 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - t3-providers 检查读取 T3CODE_HOME（默认 ~/.t3）下 userdata/settings.json 的 providerInstances，
     比对已启用工作流引用的 t3Providers.instance；缺失或未启用时输出 WARN，并列出本机可用实例名与映射建议。
   - 该项只产出 OK/WARN，不改变 doctor 的退出码与整体 ok 判定；设置文件缺失时如实 WARN。
+`,
+  audit: `aap audit — 离线架构健康度与收敛性量化审计（不连接服务，只读源码与本机记忆库）
+
+用法：
+  aap audit [--max-lines N] [--json]
+
+说明：
+  - 扫描目标仓库（默认 AAP 仓库根，可用 AAP_REPO_ROOT 覆盖），输出结构化报告：
+    { ok, score (0..100), status (convergent|warning|drifted), checks[], oversizedFiles[] }。
+  - 五项检查：
+    a) core-purity   packages/core/src/*.ts 只允许 node: 标准库与相对导入（红线）；
+    b) sdk-purity    packages/sdk/src/*.ts 不得导入任何 node: 内置模块（红线）；
+    c) cli-layering  src/cli/**/*.ts 不得直接导入 pg、src/postgres/ 或 src/server/（红线）；
+    d) file-complexity 统计 src/cli 与 packages/*/src 的文件数、平均/最大行数与超大文件清单；
+    e) memory-health 读取本机记忆库，统计总条数、命中、正负反馈与高失败零成功噪声条目。
+  - 评分：100 分起扣；任一红线 fail 扣 35 分且 status=drifted、ok=false；
+    每项 warn 扣 10 分（无 fail 时为 warning、ok=true）；全 ok 为 convergent、100 分、ok=true。
+  - --max-lines N 覆盖超大文件阈值（默认 800，必须为正整数；非法取值退出 2）。
+  - 退出码 0 只表示审计执行成功；是否漂移请看 status / ok 字段，便于脚本按结论分流。
 `,
   update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / 产品 Skill / Native Host）
 
@@ -410,12 +431,12 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CLI_DOMAINS = [
-  'run', 'deliver', 'batch', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
+  'run', 'deliver', 'batch', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'audit', 'observability', 'workbench', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'audit', 'capabilities', 'repo', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -559,6 +580,8 @@ export async function runCli(
         return await runUpdateCommand(ctx, action, rest, parsed);
       case 'doctor':
         return await runDoctorCommand(ctx, parsed);
+      case 'audit':
+        return await runAuditCommand(ctx, parsed);
       case 'run':
         await runEndToEndCommand(ctx, [action, ...rest].filter((v): v is string => Boolean(v)), parsed);
         return EXIT_OK;
