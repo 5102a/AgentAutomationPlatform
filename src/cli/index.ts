@@ -67,7 +67,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；收口后默认自动提炼经验）
-  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | --plan <plan.json> [--integrate] [--no-learn] [--report <file.md>] [--resume-from <prev-result.json>]
+  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | --plan <plan.json> [--integrate] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
   batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
   repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
@@ -165,13 +165,17 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 用法：
   aap deliver init "<复杂需求目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
   aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept]
-              [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N]
+              [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3]
               [--report <file.md>] [--resume-from <prev-result.json>] [--json]
 
 说明：
   - 按 dependsOn 拓扑并发调度，上游节点交付后自动将 candidateSha、改动文件与契约摘要注入下游节点；
   - 传 --integrate 在全部节点交付后按拓扑序自动安全 cherry-pick 合流至目标仓库并执行 finalVerify 验收命令；
   - 收口后默认自动提炼单节点与整单编排经验并回写记忆正负反馈；--no-learn 显式关闭（--learn 保留向后兼容）；
+  - 节点级自动重试：计划可用 defaultRetries（全节点默认）、节点用 retries 覆盖，--retries <0..3> 在命令行统一覆盖（优先于两者）；
+    节点终态为 failed/rejected/error 且仍有剩余次数时自动重新派单，本轮失败步骤 error 以「[上次尝试失败根因与规避提示]」拼入下次 goal，
+    每次重试使用新的幂等键；回执每个节点带 attempts（1 表示首次成功），报告在 attempts>1 时标注「（N次尝试）」。
+    --retries 非法取值（非整数或超出 0..3）按用法错误退出 2。
   - --report <file.md> 导出结构化 Markdown 端到端交付报告（概要、拓扑、节点表格、集成合流与 finalVerify 命令/exitCode/输出摘要、沉淀经验条数），
     JSON 回执额外返回 reportFile 绝对路径；--dry-run 下同样生成计划预览报告。
   - --resume-from <prev-result.json> 断点续跑：读取上一轮 aap deliver --json 完整回执，ok=true 且终态为 delivered/review 的节点直接复用

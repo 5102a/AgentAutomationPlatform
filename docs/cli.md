@@ -48,7 +48,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--no-learn] [--dry-run] [--no-wait] [--json]
 aap deliver init "<复杂目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
-aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--report <file.md>] [--resume-from <prev-result.json>] [--json]
+aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
@@ -95,7 +95,7 @@ aap workflow validate <file.json> [--json]
 | --- | --- |
 | 概要 | 标题、总体结果、执行模式（实跑 / dry-run）、仓库与仓库根目录、基线提交、总耗时、节点成功数、复用节点（`--resume-from`）、沉淀经验条数 |
 | 拓扑顺序 | 实际调度的节点顺序（`a → b → c`） |
-| 节点明细 | 每个节点的 ID、状态（`delivered` / `review` / `failed` / `rejected` / `skipped` / `error` / `dry-run`，含是否复用上一轮与是否自动验收）、`taskId`、`candidateSha`、耗时、改动文件、摘要或错误 |
+| 节点明细 | 每个节点的 ID、状态（`delivered` / `review` / `failed` / `rejected` / `skipped` / `error` / `dry-run`，含是否复用上一轮、是否自动验收、重试次数标注）、`taskId`、`candidateSha`、耗时、改动文件、摘要或错误 |
 | 全部改动文件 | 跨节点去重后的完整文件列表 |
 | 集成合流与 finalVerify | 合流结果、基线、目标分支、合流后 HEAD、合流节点，以及每条验收命令的 `exitCode` 汇总表与逐条输出摘要（代码围栏） |
 | 沉淀经验 | 本次沉淀的经验条数，或 `--no-learn` 关闭说明 |
@@ -119,6 +119,28 @@ aap deliver --plan .aap-plan.json --resume-from deliver-result.json --integrate 
 | `--dry-run` 同时给 `--resume-from` | 不派单也不复用，仍只输出计划预览 |
 
 JSON 回执新增 `resumedNodes`（拓扑序的复用节点 ID 列表，无复用时不出现）；Markdown 报告在概要表给出复用节点，节点明细的状态列标注「（复用上一轮）」。复用节点的本次耗时记为 0，`--integrate` 仍按拓扑序 cherry-pick 复用节点的 `candidateSha`，合流与 `finalVerify` 语义不变。文件不可读或结构不合法（非 JSON 对象、缺 `nodes` 数组）按用法错误退出 `2`，不会静默降级成整单重跑。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `loadResumeNodes` / `executeDeliverPlan`。
+
+#### DAG 节点级自动重试：`retries` / `defaultRetries` / `--retries <0..3>`
+
+节点失败后无需人工重跑整单：交付引擎会带失败根因自动重新派单同一节点。
+
+| 配置项 | 位置 | 说明 |
+| --- | --- | --- |
+| `defaultRetries` | 计划顶层（可选，`0..3`，缺省 `0`） | 所有节点的默认自动重试次数 |
+| `retries` | 单个节点（可选，`0..3`，缺省沿用 `defaultRetries`） | 覆盖该节点的重试次数 |
+| `--retries <0..3>` | 命令行 | 统一覆盖上述两者；非整数或越界按用法错误退出 `2` |
+
+判定与行为：
+
+| 情形 | 行为 |
+| --- | --- |
+| 节点终态为 `failed` / `rejected` / `error`，且 `attempts <= retries` | 立即重新派单，**每次重试使用新的幂等键**（同键会被服务端当成重复提交返回上一轮失败任务） |
+| 重试时注入的根因 | 取失败步骤的 `error`（`rejected` 额外给出「收敛到 allowedPaths / 补充证据」提示），以 `[上次尝试失败根因与规避提示]` 段落拼在 goal 末尾；无更细原因时给出通用自检提示 |
+| 成功（`delivered` / `review`），或重试次数耗尽 | 落终态；失败时 `error` 追加「（已尝试 N 次）」 |
+| `delivered` 以外的终态如 `skipped`（上游失败） | 不重试，由上游节点自身的重试决定是否恢复 |
+| `--dry-run` | 不派单，因此永远只尝试 1 次，回执不含 `attempts` |
+
+回执每个节点新增 `attempts`（实际尝试次数，`1` 表示首次成功，`--resume-from` 复用的节点原样保留上一轮数字）；Markdown 报告与终端表格仅在 `attempts > 1` 时标注「（N次尝试）」。中间失败尝试不写入自动学习输入，只有终态进入经验沉淀。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `buildDeliverRetryHint` / `executeDeliverPlan`。
 
 #### 记忆库噪声淘汰：`aap memory prune`
 

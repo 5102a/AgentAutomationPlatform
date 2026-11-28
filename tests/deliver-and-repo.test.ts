@@ -1033,6 +1033,413 @@ test('aap deliver --resume-from CLI：JSON 回执带 resumedNodes，非法文件
   }
 });
 
+test('validateDeliverPlan：retries / defaultRetries 只接受 0..3 整数，缺省不出现', () => {
+  // 合法：计划默认 2，节点覆盖 0 与 3
+  const { plan } = validateDeliverPlan({
+    title: '重试配置',
+    defaultRetries: 2,
+    nodes: [
+      { id: 'a', goal: 'A', retries: 0 },
+      { id: 'b', goal: 'B', retries: 3, dependsOn: ['a'] },
+      { id: 'c', goal: 'C', dependsOn: ['b'] },
+    ],
+  });
+  assert.equal(plan.defaultRetries, 2);
+  assert.equal(plan.nodes.find(n => n.id === 'a')?.retries, 0);
+  assert.equal(plan.nodes.find(n => n.id === 'b')?.retries, 3);
+  // 未声明 retries 的节点不落字段，交给 defaultRetries 兜底
+  assert.equal('retries' in (plan.nodes.find(n => n.id === 'c') ?? {}), false);
+
+  // 缺省：两个字段都不出现（默认 0 次重试）
+  const { plan: bare } = validateDeliverPlan({ title: '无重试', nodes: [{ id: 'a', goal: 'A' }] });
+  assert.equal(bare.defaultRetries, undefined);
+  assert.equal(bare.nodes[0]?.retries, undefined);
+
+  // 非法：越界、负数、非整数、字符串一律拒绝
+  for (const bad of [4, -1, 1.5, '2' as unknown as number]) {
+    assert.throws(
+      () => validateDeliverPlan({ title: '坏节点重试', nodes: [{ id: 'a', goal: 'A', retries: bad }] }),
+      /0\.\.3 的整数/,
+      `节点 retries=${String(bad)} 应被拒绝`,
+    );
+    assert.throws(
+      () => validateDeliverPlan({ title: '坏计划重试', defaultRetries: bad, nodes: [{ id: 'a', goal: 'A' }] }),
+      /0\.\.3 的整数/,
+      `defaultRetries=${String(bad)} 应被拒绝`,
+    );
+  }
+});
+
+test('aap deliver 节点级自动重试：失败根因注入下一次 goal、新幂等键、attempts 与报告标注、次数耗尽仍失败', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-deliver-retry-'));
+  const repoDir = join(workDir, 'retry-demo');
+  const memFile = join(workDir, 'memories.json');
+  const regFile = join(workDir, 'repositories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPOSITORIES_FILE: regFile };
+
+  try {
+    await exec('git', ['init', repoDir], { windowsHide: true });
+    await git(repoDir, ['config', 'user.email', 'test@aap.local']);
+    await git(repoDir, ['config', 'user.name', 'AAP Test']);
+    await writeFile(join(repoDir, 'README.md'), '# Retry Demo\n', 'utf8');
+    await git(repoDir, ['add', '.']);
+    await git(repoDir, ['commit', '-m', 'init']);
+    const baseSha = await git(repoDir, ['rev-parse', 'HEAD']);
+
+    await git(repoDir, ['checkout', '-b', 'cand-flaky', baseSha]);
+    await writeFile(join(repoDir, 'flaky.mjs'), 'export const flaky = "fixed";\n', 'utf8');
+    await git(repoDir, ['add', 'flaky.mjs']);
+    await git(repoDir, ['commit', '-m', 'feat(flaky): fix']);
+    const flakySha = await git(repoDir, ['rev-parse', 'HEAD']);
+    await git(repoDir, ['checkout', '-B', 'main', baseSha]);
+
+    const workflows: WorkflowInfo[] = [{
+      id: 'agent.code-quick-fix.v1',
+      title: '快速修复',
+      delivery: 'quick',
+      inputSchema: {},
+    }];
+
+    const makeDetail = (id: string, status: 'delivered' | 'failed', nodeId: string): TaskDetail => ({
+      task: {
+        id,
+        title: `[retry] ${nodeId}`,
+        workflow: 'agent.code-quick-fix.v1',
+        status,
+        version: 1,
+        input: {} as TaskDetail['task']['input'],
+        goal: null,
+        updatedAt: new Date().toISOString(),
+        archivedAt: null,
+      },
+      steps: [{
+        id: `step-${id}`,
+        version: 1,
+        key: 'quick',
+        status: status === 'delivered' ? 'done' : 'failed',
+        attempt: 1,
+        upstreamIds: [],
+        error: status === 'delivered' ? null : '验收命令 exit=1：TEST_FAILED_ALPHA',
+        output: status === 'delivered'
+          ? {
+            codeArtifacts: { commitSha: flakySha },
+            codeVerification: { commitSha: flakySha, changedFiles: ['flaky.mjs'] },
+            receipt: { candidateSha: flakySha, summary: 'flaky 已修复' },
+          }
+          : {},
+      }],
+      events: [],
+      cursor: 1,
+      delivery: null,
+    });
+
+    // 每个节点首次失败次数与后续行为可配置
+    let seq = 0;
+    const submits: { nodeId: string; goal: string; idempotencyKey: string }[] = [];
+    const failPlan: Record<string, { failures: number; alwaysFail?: boolean }> = {
+      flaky: { failures: 1 },
+      doomed: { failures: 99, alwaysFail: true },
+    };
+    const remainingFailures: Record<string, number> = { flaky: 1, doomed: 99 };
+
+    const fakeClient = {
+      async listWorkflows() { return workflows; },
+      async createTask(
+        req: { title: string; workflow: string; input: Record<string, unknown> },
+        idempotencyKey: string,
+      ) {
+        seq += 1;
+        const id = `00000000-0000-4000-8000-00000000040${seq}`;
+        const goal = String(req.input.originalRequest ?? '');
+        const nodeId = (['flaky', 'doomed'] as const)
+          .map(nid => ({ nid, at: goal.indexOf(nid) }))
+          .filter(item => item.at >= 0)
+          .sort((a, b) => a.at - b.at)[0]?.nid ?? 'flaky';
+        submits.push({ nodeId, goal, idempotencyKey });
+        const shouldFail = (remainingFailures[nodeId] ?? 0) > 0;
+        if (shouldFail) remainingFailures[nodeId] = (remainingFailures[nodeId] ?? 0) - 1;
+        taskResults.set(id, makeDetail(id, shouldFail ? 'failed' : 'delivered', nodeId));
+        return { id, status: 'queued' as const, version: 1, deduplicated: false };
+      },
+      async getTask(id: string) { return taskResults.get(id)!; },
+      async *watchTaskEvents() { /* already terminal */ },
+    } as unknown as AapClient;
+    const taskResults = new Map<string, TaskDetail>();
+
+    const ctx = {
+      json: true,
+      stdout: capture().stdout,
+      stderr: capture().stderr,
+      apiUrl: 'http://127.0.0.1:8786',
+      env,
+      client: fakeClient,
+      runLauncher: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    };
+
+    // 1. 节点级 retries=1：flaky 首次失败后自动重试并注入根因，二次成功 → attempts=2
+    const { plan, order } = validateDeliverPlan({
+      title: '自动重试编排',
+      repository: repoDir,
+      baseCommit: baseSha,
+      nodes: [{ id: 'flaky', title: '不稳定节点', goal: '实现 flaky 修复', workflow: 'agent.code-quick-fix.v1', retries: 1 }],
+    });
+    const res = await executeDeliverPlan(ctx, plan, order, { learn: false });
+    assert.equal(res.ok, true, '重试后成功应视为整单成功');
+    const flakyNode = res.nodes.find(n => n.id === 'flaky')!;
+    assert.equal(flakyNode.ok, true);
+    assert.equal(flakyNode.status, 'delivered');
+    assert.equal(flakyNode.attempts, 2, '首次失败 + 二次成功 = 2 次尝试');
+    assert.equal(flakyNode.candidateSha, flakySha);
+
+    const flakySubmits = submits.filter(s => s.nodeId === 'flaky');
+    assert.equal(flakySubmits.length, 2, 'flaky 应派单两次');
+    // 第一次不带根因，第二次带根因且注入的正是失败步骤的 error
+    assert.doesNotMatch(flakySubmits[0]!.goal, /\[上次尝试失败根因与规避提示\]/);
+    assert.match(flakySubmits[1]!.goal, /\[上次尝试失败根因与规避提示\]/);
+    assert.match(flakySubmits[1]!.goal, /TEST_FAILED_ALPHA/);
+    assert.match(flakySubmits[1]!.goal, /第 1 次尝试终态：failed/);
+    // 每次尝试都是新幂等键，否则服务端会把重试当成重复提交
+    assert.notEqual(flakySubmits[0]!.idempotencyKey, flakySubmits[1]!.idempotencyKey);
+    assert.match(flakySubmits[0]!.idempotencyKey, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
+
+    // 报告：attempts>1 时标注「（2次尝试）」
+    const markdown = formatDeliverReportMarkdown(res);
+    assert.match(markdown, /✅ delivered（2次尝试）/);
+
+    // 2. 次数耗尽：doomed 恒失败且 retries=2 → 共 3 次尝试，最终仍失败且带上尝试次数
+    submits.length = 0;
+    const { plan: doomedPlan, order: doomedOrder } = validateDeliverPlan({
+      title: '重试耗尽',
+      repository: repoDir,
+      baseCommit: baseSha,
+      nodes: [{ id: 'doomed', title: '必败节点', goal: '实现 doomed 修复', workflow: 'agent.code-quick-fix.v1', retries: 2 }],
+    });
+    const doomedRes = await executeDeliverPlan(ctx, doomedPlan, doomedOrder, { learn: false });
+    assert.equal(doomedRes.ok, false);
+    const doomedNode = doomedRes.nodes.find(n => n.id === 'doomed')!;
+    assert.equal(doomedNode.ok, false);
+    assert.equal(doomedNode.status, 'failed');
+    assert.equal(doomedNode.attempts, 3, '1 次首跑 + 2 次重试 = 3 次尝试');
+    assert.match(doomedNode.error ?? '', /已尝试 3 次/);
+    assert.equal(submits.length, 3, '超限后必须停止重试');
+    // 第 2、3 次尝试都带根因，且幂等键互不相同
+    assert.doesNotMatch(submits[0]!.goal, /\[上次尝试失败根因与规避提示\]/);
+    assert.match(submits[1]!.goal, /TEST_FAILED_ALPHA/);
+    assert.match(submits[2]!.goal, /TEST_FAILED_ALPHA/);
+    assert.equal(new Set(submits.map(s => s.idempotencyKey)).size, 3);
+    assert.match(formatDeliverReportMarkdown(doomedRes), /⚠️ failed（3次尝试）/);
+
+    // 3. 计划级 defaultRetries 兜底 + 命令行 override 优先
+    submits.length = 0;
+    remainingFailures.flaky = 1;
+    const { plan: defaultPlan, order: defaultOrder } = validateDeliverPlan({
+      title: '默认重试',
+      repository: repoDir,
+      baseCommit: baseSha,
+      defaultRetries: 1,
+      nodes: [{ id: 'flaky', title: '默认节点', goal: '实现 flaky 修复', workflow: 'agent.code-quick-fix.v1' }],
+    });
+    const defaultRes = await executeDeliverPlan(ctx, defaultPlan, defaultOrder, { learn: false });
+    assert.equal(defaultRes.nodes[0]?.attempts, 2, 'defaultRetries 应给未声明 retries 的节点兜底');
+
+    // override 为 0：命令行显式关闭重试，首次失败即终态
+    submits.length = 0;
+    remainingFailures.flaky = 1;
+    const overrideRes = await executeDeliverPlan(ctx, defaultPlan, defaultOrder, { learn: false, retries: 0 });
+    assert.equal(overrideRes.nodes[0]?.attempts, 1);
+    assert.equal(submits.length, 1, '--retries 0 应压过 defaultRetries');
+
+    // 4. dry-run 不派单也不重试，回执不带 attempts
+    const { plan: dryPlan, order: dryOrder } = validateDeliverPlan({
+      title: '预览重试',
+      repository: repoDir,
+      baseCommit: baseSha,
+      nodes: [{ id: 'flaky', goal: '实现 flaky 修复', workflow: 'agent.code-quick-fix.v1', retries: 3 }],
+    });
+    const dryRes = await executeDeliverPlan(ctx, dryPlan, dryOrder, { dryRun: true, learn: false });
+    assert.equal(dryRes.nodes[0]?.status, 'dry-run');
+    assert.equal(dryRes.nodes[0]?.attempts, undefined);
+    // 复用节点保留上一轮 attempts 事实
+    const resumed = loadResumeNodes({ nodes: [{ id: 'flaky', title: 'x', status: 'delivered', ok: true, attempts: 2 }] });
+    assert.equal(resumed.get('flaky')?.attempts, 2);
+
+    // 5. 长目标场景：根因必须送达，不能被 buildAutoInput 的 originalRequest 截断吃掉
+    submits.length = 0;
+    remainingFailures.flaky = 1;
+    const longGoal = `实现 flaky 修复：${'需要兼容既有 CLI 契约与文档同步。'.repeat(600)}`;
+    assert.ok(longGoal.length > 8000, '目标长度必须超过 originalRequest 的 7800 预算才能真正验证压缩');
+    const { plan: longPlan, order: longOrder } = validateDeliverPlan({
+      title: '长目标重试',
+      repository: repoDir,
+      baseCommit: baseSha,
+      nodes: [{ id: 'flaky', goal: longGoal, workflow: 'agent.code-quick-fix.v1', retries: 1 }],
+    });
+    const longRes = await executeDeliverPlan(ctx, longPlan, longOrder, { learn: false });
+    assert.equal(longRes.nodes[0]?.attempts, 2);
+    const longRetryGoal = submits.filter(s => s.nodeId === 'flaky')[1]!.goal;
+    assert.ok(longRetryGoal.length <= 7800, '派单文本不得超出 originalRequest 预算');
+    assert.match(longRetryGoal, /TEST_FAILED_ALPHA/, '长目标下失败根因仍必须送达');
+    assert.match(longRetryGoal, /\[上次尝试失败根因与规避提示\]/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap deliver --retries CLI：合法取值透传进重试循环，非法取值退出 2 且不派单', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-retries-cli-'));
+  const repoDir = join(workDir, 'retries-cli-demo');
+  const memFile = join(workDir, 'memories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPOSITORIES_FILE: join(workDir, 'repos.json') };
+
+  try {
+    await exec('git', ['init', repoDir], { windowsHide: true });
+    await git(repoDir, ['config', 'user.email', 'test@aap.local']);
+    await git(repoDir, ['config', 'user.name', 'AAP Test']);
+    await writeFile(join(repoDir, 'README.md'), '# Retries CLI\n', 'utf8');
+    await git(repoDir, ['add', '.']);
+    await git(repoDir, ['commit', '-m', 'init']);
+    const baseSha = await git(repoDir, ['rev-parse', 'HEAD']);
+
+    await git(repoDir, ['checkout', '-b', 'cand-core', baseSha]);
+    await writeFile(join(repoDir, 'core.mjs'), 'export const coreVersion = "r4";\n', 'utf8');
+    await git(repoDir, ['add', 'core.mjs']);
+    await git(repoDir, ['commit', '-m', 'feat(core): add core']);
+    const coreSha = await git(repoDir, ['rev-parse', 'HEAD']);
+    await git(repoDir, ['checkout', '-B', 'main', baseSha]);
+
+    const workflows: WorkflowInfo[] = [{
+      id: 'agent.code-quick-fix.v1',
+      title: '快速修复',
+      delivery: 'quick',
+      inputSchema: {},
+    }];
+    let dispatched = 0;
+    let failuresLeft = 0;
+    const goals: string[] = [];
+    const taskResults = new Map<string, TaskDetail>();
+    const detailFor = (id: string, status: 'delivered' | 'failed'): TaskDetail => ({
+      task: {
+        id,
+        title: '[cli retries] core',
+        workflow: 'agent.code-quick-fix.v1',
+        status,
+        version: 1,
+        input: {} as TaskDetail['task']['input'],
+        goal: null,
+        updatedAt: new Date().toISOString(),
+        archivedAt: null,
+      },
+      steps: [{
+        id: 'step-1',
+        version: 1,
+        key: 'quick',
+        status: status === 'delivered' ? 'done' : 'failed',
+        attempt: 1,
+        upstreamIds: [],
+        error: status === 'delivered' ? null : 'CLI_RETRY_ROOT_CAUSE',
+        output: status === 'delivered'
+          ? {
+            codeArtifacts: { commitSha: coreSha },
+            codeVerification: { commitSha: coreSha, changedFiles: ['core.mjs'] },
+            receipt: { candidateSha: coreSha, summary: 'core 已交付' },
+          }
+          : {},
+      }],
+      events: [],
+      cursor: 1,
+      delivery: null,
+    });
+    const fakeClient = {
+      async listWorkflows() { return workflows; },
+      async createTask(req: { input: Record<string, unknown> }) {
+        dispatched += 1;
+        const id = `00000000-0000-4000-8000-00000000060${dispatched}`;
+        goals.push(String(req.input.originalRequest ?? ''));
+        const failed = failuresLeft > 0;
+        if (failed) failuresLeft -= 1;
+        taskResults.set(id, detailFor(id, failed ? 'failed' : 'delivered'));
+        return { id, status: 'queued' as const, version: 1, deduplicated: false };
+      },
+      async getTask(id: string) { return taskResults.get(id)!; },
+      async *watchTaskEvents() { /* already terminal */ },
+    } as unknown as AapClient;
+
+    const { plan } = validateDeliverPlan({
+      title: 'CLI 重试',
+      repository: repoDir,
+      baseCommit: baseSha,
+      nodes: [{ id: 'core', goal: '实现 core', workflow: 'agent.code-quick-fix.v1' }],
+    });
+    const planPath = join(workDir, 'plan.json');
+    await writeFile(planPath, JSON.stringify(plan), 'utf8');
+
+    // 1. --retries 1 真的传到执行引擎：首次失败后自动重试一次并成功，attempts=2 且根因被注入
+    failuresLeft = 1;
+    dispatched = 0;
+    goals.length = 0;
+    const okIo = capture();
+    const okCode = await runCli(['deliver', '--plan', planPath, '--retries', '1', '--no-learn', '--json'], {
+      env, client: fakeClient, stdout: okIo.stdout, stderr: okIo.stderr,
+    });
+    assert.equal(okCode, 0, okIo.err);
+    const okParsed = JSON.parse(okIo.out) as DeliverExecutionResult;
+    assert.equal(okParsed.ok, true);
+    assert.equal(okParsed.nodes[0]?.attempts, 2, '--retries 1 应让失败节点重试一次后成功');
+    assert.equal(dispatched, 2);
+    assert.doesNotMatch(goals[0] ?? '', /\[上次尝试失败根因与规避提示\]/);
+    assert.match(goals[1] ?? '', /CLI_RETRY_ROOT_CAUSE/);
+
+    // 2. 不传 --retries（计划未配置）：同一场景首次失败即终态，attempts=1
+    failuresLeft = 1;
+    dispatched = 0;
+    const baseIo = capture();
+    const baseCode = await runCli(['deliver', '--plan', planPath, '--no-learn', '--json'], {
+      env, client: fakeClient, stdout: baseIo.stdout, stderr: baseIo.stderr,
+    });
+    assert.equal(baseCode, 1, '无重试配置时节点失败应退出 1');
+    const baseParsed = JSON.parse(baseIo.out) as DeliverExecutionResult;
+    assert.equal(baseParsed.nodes[0]?.attempts, 1);
+    assert.equal(dispatched, 1);
+
+    // 3. --retries 0 显式关闭；节点级 retries 被命令行覆盖也要生效
+    failuresLeft = 1;
+    dispatched = 0;
+    const planWithNodeRetries = join(workDir, 'plan-node-retries.json');
+    await writeFile(planWithNodeRetries, JSON.stringify({
+      title: 'CLI 覆盖节点重试',
+      repository: repoDir,
+      baseCommit: baseSha,
+      nodes: [{ id: 'core', goal: '实现 core', workflow: 'agent.code-quick-fix.v1', retries: 3 }],
+    }), 'utf8');
+    const zeroIo = capture();
+    const zeroCode = await runCli(['deliver', '--plan', planWithNodeRetries, '--retries', '0', '--no-learn', '--json'], {
+      env, client: fakeClient, stdout: zeroIo.stdout, stderr: zeroIo.stderr,
+    });
+    assert.equal(zeroCode, 1);
+    assert.equal((JSON.parse(zeroIo.out) as DeliverExecutionResult).nodes[0]?.attempts, 1, '--retries 0 应压过节点 retries');
+
+    // 4. 非法：越界、负数、非整数、空值、缺值、非数字一律用法错误退出 2，且不得先派单
+    dispatched = 0;
+    for (const bad of ['4', '-1', '1.5', '   ', 'abc']) {
+      const io = capture();
+      const code = await runCli(['deliver', '--plan', planPath, '--retries', bad, '--json'], {
+        env, client: fakeClient, stdout: io.stdout, stderr: io.stderr,
+      });
+      assert.equal(code, 2, `--retries ${bad} 应退出 2`);
+      assert.match(io.err, /--retries/, `--retries ${bad} 应给出用法错误`);
+    }
+    const missingIo = capture();
+    const missingCode = await runCli(['deliver', '--plan', planPath, '--retries', '--json'], {
+      env, client: fakeClient, stdout: missingIo.stdout, stderr: missingIo.stderr,
+    });
+    assert.equal(missingCode, 2);
+    assert.match(missingIo.err, /--retries/);
+    assert.equal(dispatched, 0, '所有用法错误都不得派单');
+  } finally {
+    await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('integrateDeliverResults：遇脏工作区安全拒绝', async () => {  const workDir = await mkdtemp(join(tmpdir(), 'aap-dirty-int-'));
   try {
     await exec('git', ['init', workDir], { windowsHide: true });

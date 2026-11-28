@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdir, readdir, writeFile } from 'node:fs/promises';
 import { basename, dirname, resolve } from 'node:path';
 import { promisify } from 'node:util';
@@ -26,6 +27,8 @@ export interface DeliverNodeSpec {
   readonly acceptance?: readonly string[];
   readonly timeoutMs?: number;
   readonly inheritBaseFrom?: string;
+  /** 该节点失败后自动重试的次数上限（0..3，缺省沿用 plan.defaultRetries，再缺省 0）。 */
+  readonly retries?: number;
 }
 
 export interface DeliverPlan {
@@ -35,6 +38,8 @@ export interface DeliverPlan {
   readonly baseCommit?: string;
   readonly concurrency?: number;
   readonly finalVerify?: readonly string[];
+  /** 所有节点共享的默认自动重试次数（0..3，缺省 0）。 */
+  readonly defaultRetries?: number;
   readonly nodes: readonly DeliverNodeSpec[];
 }
 
@@ -53,6 +58,8 @@ export interface DeliverNodeResult {
   readonly error?: string;
   /** 本次未派单，直接复用上一轮 `--resume-from` 结果中的交付物。 */
   readonly resumed?: boolean;
+  /** 实际尝试次数：1 表示首次成功。`skipped` / `dry-run` 本次未派单故不出现；`--resume-from` 复用节点保留上一轮数字。 */
+  readonly attempts?: number;
 }
 
 export interface VerifyCommandResult {
@@ -89,6 +96,23 @@ export interface DeliverExecutionResult {
   /** 本次是否开启收口后自动提炼经验（默认 true，`--no-learn` 为 false）。 */
   readonly learnEnabled: boolean;
   readonly learnedMemories?: number;
+}
+
+/** 自动重试次数上限：任何节点最多尝试 1 + 3 = 4 轮。 */
+export const MAX_DELIVER_RETRIES = 3;
+
+/**
+ * 校验并归一化重试次数（0..3 的整数）。
+ *
+ * 只在字段**出现**时校验：显式给了 `null` 或非法值一律抛错（宁可在开跑前失败，
+ * 也不要静默降级成 0 次重试让用户以为已经配置生效）；未出现返回 undefined。
+ */
+function normalizeRetries(raw: unknown, label: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_DELIVER_RETRIES) {
+    throw new Error(`${label} 必须是 0..${MAX_DELIVER_RETRIES} 的整数，收到：${JSON.stringify(raw)}`);
+  }
+  return raw;
 }
 
 /** 校验 DAG 合法性（非空、ID 唯一、依赖存在、无环）并返回拓扑排序后的节点 ID 列表。 */
@@ -130,6 +154,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
     const acceptance = Array.isArray(n.acceptance)
       ? n.acceptance.filter((a): a is string => typeof a === 'string' && a.trim() !== '').map(a => a.trim())
       : undefined;
+    const nodeRetries = normalizeRetries(n.retries, `节点 ${id}`);
     const spec: DeliverNodeSpec = {
       id,
       ...(typeof n.title === 'string' && n.title.trim() ? { title: n.title.trim() } : {}),
@@ -142,6 +167,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
       ...(typeof n.inheritBaseFrom === 'string' && n.inheritBaseFrom.trim()
         ? { inheritBaseFrom: n.inheritBaseFrom.trim() }
         : {}),
+      ...(nodeRetries !== undefined ? { retries: nodeRetries } : {}),
     };
     nodes.push(spec);
     nodeMap.set(id, spec);
@@ -192,6 +218,8 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
     ? obj.finalVerify.filter((c): c is string => typeof c === 'string' && c.trim() !== '').map(c => c.trim())
     : undefined;
 
+  const planRetries = normalizeRetries(obj.defaultRetries, 'defaultRetries');
+
   const plan: DeliverPlan = {
     title,
     ...(typeof obj.goal === 'string' && obj.goal.trim() ? { goal: obj.goal.trim() } : {}),
@@ -199,6 +227,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
     ...(typeof obj.baseCommit === 'string' && obj.baseCommit.trim() ? { baseCommit: obj.baseCommit.trim() } : {}),
     ...(typeof obj.concurrency === 'number' && obj.concurrency >= 1 ? { concurrency: Math.min(16, Math.floor(obj.concurrency)) } : {}),
     ...(finalVerify && finalVerify.length > 0 ? { finalVerify } : {}),
+    ...(planRetries !== undefined ? { defaultRetries: planRetries } : {}),
     nodes,
   };
   return { plan, order };
@@ -290,6 +319,10 @@ export function loadResumeNodes(prevResult: unknown): Map<string, DeliverNodeRes
       // 本次未派单，耗时按 0 计，避免把上一轮的耗时重复计入本轮总耗时。
       durationMs: 0,
       ...(typeof n.autoAccepted === 'boolean' ? { autoAccepted: n.autoAccepted } : {}),
+      // 重试次数属于「上一轮是怎么成功的」这一事实，复用时应原样保留。
+      ...(typeof n.attempts === 'number' && Number.isSafeInteger(n.attempts) && n.attempts > 0
+        ? { attempts: n.attempts }
+        : {}),
     });
   }
   return resumeNodes;
@@ -469,6 +502,61 @@ export async function integrateDeliverResults(
   }
 }
 
+/** 节点失败后是否允许自动重试：只有真跑且终态可重试的节点才重试（dry-run 永不重试）。 */
+const RETRYABLE_STATUSES: ReadonlySet<string> = new Set(['failed', 'rejected', 'error']);
+
+/**
+ * 从一次失败尝试提取「失败根因与规避提示」，拼进下一次重试的 goal。
+ *
+ * 根因来源优先级：任务快照里失败步骤的 `error` > 步骤上任意 `error` > 编排层异常信息 > 终态本身。
+ * 该文本会作为 `[上次尝试失败根因与规避提示]` 段落追加在 goal 末尾，供执行 Agent 规避同一个失败路径。
+ */
+export function buildDeliverRetryHint(input: {
+  readonly attempt: number;
+  readonly status: string;
+  readonly detail?: TaskDetail;
+  readonly error?: string;
+}): string {
+  const lines: string[] = ['[上次尝试失败根因与规避提示]', `- 第 ${input.attempt} 次尝试终态：${input.status}`];
+  const detail = input.detail;
+  if (detail) {
+    const steps = detail.steps.filter(s => s.version === detail.task.version);
+    const failedStepErrors = steps
+      .filter(s => s.status === 'failed' && (s.error ?? '').trim() !== '')
+      .map(s => `- 失败步骤 ${s.key}（第 ${s.attempt} 轮执行）：${(s.error ?? '').trim().slice(0, 400)}`);
+    if (failedStepErrors.length > 0) {
+      lines.push(...failedStepErrors);
+    } else {
+      const anyStepError = steps.find(s => (s.error ?? '').trim() !== '');
+      if (anyStepError) {
+        lines.push(`- 步骤错误 ${anyStepError.key}：${(anyStepError.error ?? '').trim().slice(0, 400)}`);
+      }
+    }
+    if (detail.task.status === 'rejected') {
+      lines.push('- 任务被拒绝通常意味着改动触碰红线或越出允许路径：把改动收敛到 allowedPaths 内，或补充证据说明为何必须改动。');
+    }
+  }
+  if (input.error && input.error.trim() !== '') {
+    lines.push(`- 编排层错误：${input.error.trim().slice(0, 400)}`);
+  }
+  if (lines.length === 2) {
+    lines.push('- 本次未取到更细的失败原因，请先自检输入契约、允许路径与验收命令，再决定实现方式。');
+  }
+  lines.push('- 请针对上述根因调整方案：不要重复同一失败路径；若原方案与约束冲突，缩小改动范围、补充验证证据或改用等效实现。');
+  return lines.join('\n');
+}
+
+/** 派单时 `input.originalRequest` 的字符预算（`buildAutoInput` 按 7800 截断，这里留出余量）。
+ *  重试根因拼在 goal 末尾，若不先压缩原 goal，长需求场景下根因会被截断——恰好是最需要送达的内容。 */
+const DELIVER_GOAL_BUDGET = 7600;
+
+function composeRetryGoal(goal: string, hint: string): string {
+  if (goal.length + hint.length + 2 <= DELIVER_GOAL_BUDGET) return `${goal}\n\n${hint}`;
+  const keep = Math.max(0, DELIVER_GOAL_BUDGET - hint.length - 2);
+  const head = keep > 3 ? `${goal.slice(0, keep - 3)}...` : '';
+  return head ? `${head}\n\n${hint}` : hint;
+}
+
 export async function executeDeliverPlan(
   ctx: CliContext,
   plan: DeliverPlan,
@@ -484,6 +572,8 @@ export async function executeDeliverPlan(
     readonly cwd?: string;
     /** 上一轮已完成的节点（`loadResumeNodes` 的结果）。命中且上游未被重跑的节点跳过派单。 */
     readonly resumeNodes?: ReadonlyMap<string, DeliverNodeResult>;
+    /** 命令行覆盖的自动重试次数（0..3）。给出时优先于节点与计划的 retries 配置。 */
+    readonly retries?: number;
   } = {},
 ): Promise<DeliverExecutionResult> {
   const startedAt = Date.now();
@@ -493,6 +583,9 @@ export async function executeDeliverPlan(
   const learn = options.learn ?? true;
   const concurrency = Math.max(1, Math.min(16, options.concurrency ?? plan.concurrency ?? 3));
   const defaultTimeoutMs = options.timeoutMs ?? 600_000;
+  // 自动重试次数：命令行 > 节点 > 计划默认 > 0。命令行覆盖值已在 CLI 层校验范围。
+  const resolveRetries = (node: DeliverNodeSpec): number =>
+    Math.max(0, Math.min(MAX_DELIVER_RETRIES, options.retries ?? node.retries ?? plan.defaultRetries ?? 0));
   // 断点续跑：dry-run 只做预览，节点本来就不会派单，因此不复用也不改写上一轮结论。
   // 只保留本轮计划里仍存在的节点，上一轮多出来的节点自然被忽略。
   const prevResults = dryRun ? undefined : options.resumeNodes;
@@ -581,60 +674,97 @@ export async function executeDeliverPlan(
       if (upstreamSha) nodeBaseCommit = upstreamSha;
     }
 
-    try {
-      const res = await executeSingleRunSpec(
-        ctx,
-        {
-          goal: goalWithMemories,
-          title: node.title ?? `[${plan.title}] ${node.id}`,
+    // 节点级自动重试：失败且仍有剩余次数时，把本轮失败根因拼进下一次派单的 goal，并用新的幂等键重新派单。
+    const maxRetries = dryRun ? 0 : resolveRetries(node);
+    const maxAttempts = maxRetries + 1;
+    let attempt = 1;
+    let retryHint: string | undefined;
+
+    for (;;) {
+      // 每次尝试都是独立派单，必须带新幂等键：沿用同一键会被服务端当成重复提交，
+      // 直接返回上一轮那个失败任务，重试等于没发生。
+      const attemptGoal = retryHint ? composeRetryGoal(goalWithMemories, retryHint) : goalWithMemories;
+      const idempotencyKey = randomUUID();
+      try {
+        const res = await executeSingleRunSpec(
+          ctx,
+          {
+            goal: attemptGoal,
+            title: node.title ?? `[${plan.title}] ${node.id}`,
+            ...(node.workflow ? { workflow: node.workflow } : {}),
+            repo: workspace.repoId,
+            ...(nodeBaseCommit ? { baseCommit: nodeBaseCommit } : {}),
+            ...(node.allowedPaths ? { paths: node.allowedPaths } : {}),
+            ...(node.acceptance ? { acceptance: node.acceptance } : {}),
+            timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
+          },
+          {
+            workflows,
+            workspace,
+            dryRun,
+            noWait: false,
+            autoAccept,
+            timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
+            idempotencyKey,
+          },
+        );
+
+        const status = dryRun
+          ? ('dry-run' as const)
+          : ((res.detail?.task.status as DeliverNodeResult['status']) ?? 'error');
+        const ok = dryRun || status === 'delivered' || status === 'review';
+        const deliverable = extractNodeDeliverable(res.detail);
+
+        // 失败且还有剩余重试次数：记录本轮根因，进入下一轮。成功或次数耗尽才落终态。
+        if (!ok && attempt < maxAttempts && RETRYABLE_STATUSES.has(status)) {
+          retryHint = buildDeliverRetryHint({
+            attempt,
+            status,
+            ...(res.detail ? { detail: res.detail } : {}),
+          });
+          // 尝试之间不落地中间结果：detailMap 只在终态记录，避免把失败尝试混进自动学习。
+          attempt += 1;
+          continue;
+        }
+
+        if (res.detail) detailMap.set(nodeId, res.detail);
+        resultMap.set(nodeId, {
+          id: nodeId,
+          title: res.title,
+          status,
+          ok,
+          workflow: res.workflow,
+          ...(res.id ? { taskId: res.id } : {}),
+          ...(deliverable.candidateSha ? { candidateSha: deliverable.candidateSha } : {}),
+          ...(deliverable.changedFiles ? { changedFiles: deliverable.changedFiles } : {}),
+          ...(deliverable.summary ? { summary: deliverable.summary } : {}),
+          durationMs: Date.now() - nodeStart,
+          ...(res.autoAccepted !== undefined ? { autoAccepted: res.autoAccepted } : {}),
+          ...(!ok ? { error: attempt > 1 ? `节点终态为 ${status}（已尝试 ${attempt} 次）` : `节点终态为 ${status}` } : {}),
+          // dry-run 未真正派单，不报「尝试次数」，避免把预览读成一次成功尝试。
+          ...(dryRun ? {} : { attempts: attempt }),
+        });
+        return;
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        // 编排层异常（派单/等待失败）同样可重试，下一轮把异常信息当根因注入。
+        if (attempt < maxAttempts) {
+          retryHint = buildDeliverRetryHint({ attempt, status: 'error', error: message });
+          attempt += 1;
+          continue;
+        }
+        resultMap.set(nodeId, {
+          id: nodeId,
+          title: node.title ?? node.id,
+          status: 'error',
+          ok: false,
           ...(node.workflow ? { workflow: node.workflow } : {}),
-          repo: workspace.repoId,
-          ...(nodeBaseCommit ? { baseCommit: nodeBaseCommit } : {}),
-          ...(node.allowedPaths ? { paths: node.allowedPaths } : {}),
-          ...(node.acceptance ? { acceptance: node.acceptance } : {}),
-          timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
-        },
-        {
-          workflows,
-          workspace,
-          dryRun,
-          noWait: false,
-          autoAccept,
-          timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
-        },
-      );
-
-      const status = dryRun
-        ? ('dry-run' as const)
-        : ((res.detail?.task.status as DeliverNodeResult['status']) ?? 'error');
-      const ok = dryRun || status === 'delivered' || status === 'review';
-      const deliverable = extractNodeDeliverable(res.detail);
-      if (res.detail) detailMap.set(nodeId, res.detail);
-
-      resultMap.set(nodeId, {
-        id: nodeId,
-        title: res.title,
-        status,
-        ok,
-        workflow: res.workflow,
-        ...(res.id ? { taskId: res.id } : {}),
-        ...(deliverable.candidateSha ? { candidateSha: deliverable.candidateSha } : {}),
-        ...(deliverable.changedFiles ? { changedFiles: deliverable.changedFiles } : {}),
-        ...(deliverable.summary ? { summary: deliverable.summary } : {}),
-        durationMs: Date.now() - nodeStart,
-        ...(res.autoAccepted !== undefined ? { autoAccepted: res.autoAccepted } : {}),
-        ...(!ok ? { error: `节点终态为 ${status}` } : {}),
-      });
-    } catch (error) {
-      resultMap.set(nodeId, {
-        id: nodeId,
-        title: node.title ?? node.id,
-        status: 'error',
-        ok: false,
-        ...(node.workflow ? { workflow: node.workflow } : {}),
-        durationMs: Date.now() - nodeStart,
-        error: error instanceof Error ? error.message : String(error),
-      });
+          durationMs: Date.now() - nodeStart,
+          ...(attempt > 1 ? { error: `${message}（已尝试 ${attempt} 次）` } : { error: message }),
+          ...(dryRun ? {} : { attempts: attempt }),
+        });
+        return;
+      }
     }
   };
 
@@ -804,7 +934,9 @@ export function formatDeliverReportMarkdown(result: DeliverExecutionResult): str
     const note = node.error ? `❌ ${node.error}` : (node.summary ?? node.title);
     lines.push([
       `| ${markdownCell(node.id, 60)}`,
-      `${node.ok ? '✅' : '⚠️'} ${node.status}${node.resumed ? '（复用上一轮）' : ''}${node.autoAccepted ? '（已自动验收）' : ''}`,
+      `${node.ok ? '✅' : '⚠️'} ${node.status}${node.resumed ? '（复用上一轮）' : ''}${node.autoAccepted ? '（已自动验收）' : ''}${
+        node.attempts !== undefined && node.attempts > 1 ? `（${node.attempts}次尝试）` : ''
+      }`,
       node.taskId ? `\`${node.taskId}\`` : '-',
       node.candidateSha ? `\`${node.candidateSha}\`` : '-',
       formatDuration(node.durationMs),

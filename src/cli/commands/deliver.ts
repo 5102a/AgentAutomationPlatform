@@ -4,6 +4,7 @@ import {
   CliUsageError,
   flagBool,
   flagInt,
+  flagNonNegativeInt,
   flagString,
   type ParsedArgs,
 } from '../args.ts';
@@ -14,6 +15,7 @@ import {
   buildDeliverTemplate,
   executeDeliverPlan,
   loadResumeNodes,
+  MAX_DELIVER_RETRIES,
   validateDeliverPlan,
   writeDeliverReportFile,
   type DeliverNodeResult,
@@ -85,6 +87,9 @@ export async function runDeliverCommand(
     throw new CliUsageError(`--timeout-ms 需要正整数，收到：${timeoutMs}`);
   }
 
+  // --retries <0..3>：命令行级自动重试覆盖（优先于节点与计划的 retries 配置）。
+  const retries = flagNonNegativeInt(args, 'retries', { min: 0, max: MAX_DELIVER_RETRIES });
+
   // --report <file.md>：把结构化 Markdown 端到端交付报告落盘，dry-run 下同样生成计划预览报告。
   // 取值在开跑前校验，避免整单交付跑完才因参数笔误报错。
   const reportPath = flagString(args, 'report', 'Markdown 报告文件路径')?.trim();
@@ -129,6 +134,7 @@ export async function runDeliverCommand(
     learn: !flagBool(args, 'no-learn', false),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(retries !== undefined ? { retries } : {}),
     ...(resumeNodes ? { resumeNodes } : {}),
   });
 
@@ -148,7 +154,7 @@ export async function runDeliverCommand(
     ['节点', '状态', '任务 ID', '候选 SHA', '耗时(s)', '说明'],
     result.nodes.map(n => [
       n.id,
-      n.status,
+      `${n.status}${n.attempts !== undefined && n.attempts > 1 ? `（${n.attempts}次尝试）` : ''}`,
       n.taskId ? shortId(n.taskId, 12) : '-',
       n.candidateSha ? n.candidateSha.slice(0, 10) : '-',
       (n.durationMs / 1000).toFixed(1),

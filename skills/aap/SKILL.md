@@ -29,6 +29,9 @@ aap deliver --plan .aap-plan.json --integrate --report ./deliver-report.md --jso
 aap deliver --plan .aap-plan.json --json > deliver-result.json
 aap deliver --plan .aap-plan.json --resume-from deliver-result.json --integrate --json
 
+# 3d. 节点级自动重试：失败节点带根因自动重新派单（0..3 次；计划 defaultRetries / 节点 retries / --retries 覆盖）
+aap deliver --plan .aap-plan.json --retries 2 --integrate --json
+
 # 4. 若含前端 UI，拉起本地服务后用 aap_browser_use（browser_inspect / browser_task）做真实页面视觉与交互验收
 # 5. 查看本仓库经验沉淀统计，后续同类需求将自动命中并按正负反馈加权排序；定期淘汰噪声经验
 aap memory stats --json
@@ -148,8 +151,9 @@ aap task decide <taskId> --decision accept --json
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap memory list | add | learn --from-task <taskId> | search | stats | prune [--max-entries N] [--dry-run] | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run` 与 `aap deliver` **默认**在收口后自动提炼并回写正负反馈权重（`--no-learn` 关闭）。`prune` 淘汰 `failureHits >= 2 且 successHits === 0` 的噪声经验，并按 `--max-entries N` 把其余条目裁到容量上限；`--dry-run` 只返回 `removedIds` / `remaining` 不落盘。
 - `aap repo list | register [path] [--name <alias>] | remove <name>`：多项目 Git 仓库注册表；服务端自动按 `repository` 动态路由至对应本地 Git 仓库隔离工作树。
-- `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--no-learn] [--report <file.md>] [--resume-from <prev-result.json>]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。`--report <file.md>` 把整单结果导出为结构化 Markdown 交付报告（概要、拓扑顺序、每节点状态/taskId/candidateSha/改动文件/耗时/摘要或错误、集成合流与 finalVerify 的命令+exitCode+输出摘要、沉淀经验条数），`--json` 回执新增 `reportFile` 绝对路径；`--dry-run` 下同样生成计划预览报告。
+- `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。`--report <file.md>` 把整单结果导出为结构化 Markdown 交付报告（概要、拓扑顺序、每节点状态/taskId/candidateSha/改动文件/耗时/摘要或错误、集成合流与 finalVerify 的命令+exitCode+输出摘要、沉淀经验条数），`--json` 回执新增 `reportFile` 绝对路径；`--dry-run` 下同样生成计划预览报告。
 - `aap deliver --resume-from <prev-result.json>`：断点续跑。读取上一轮 `aap deliver --json` 完整回执，`ok=true` 且终态为 `delivered`/`review` 的节点直接复用（保留原 `taskId`/`candidateSha`/`changedFiles`/`summary` 并标注 `resumed: true`），失败节点及其下游重新派单；任一上游本轮被重跑时该节点不得跳过，确保下游契约来自本轮真实产出。回执新增 `resumedNodes`（复用节点 ID 列表），报告概要增加「复用节点」行、节点状态标注「（复用上一轮）」；文件不可读或结构不合法按用法错误退出 `2`。
+- `aap deliver` 节点级自动重试：计划 `defaultRetries`（0..3，缺省 0）给全节点默认值，节点 `retries`（0..3）单独覆盖，`--retries <0..3>` 在命令行统一覆盖（非法取值退出 `2`）。节点终态为 `failed`/`rejected`/`error` 且仍有剩余次数时，自动把本轮失败步骤 `error` 以 `[上次尝试失败根因与规避提示]` 拼入下次 goal，并用新幂等键重新派单；回执每节点新增 `attempts`（1 表示首次成功），报告与终端表格仅在 `attempts > 1` 时标注「（N次尝试）」。`--dry-run` 不派单故恒为 1 次尝试且不带 `attempts`。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
