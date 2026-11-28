@@ -45,6 +45,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 ### 1. 平台状态与工作流发现
 
 ```text
+aap run "<目标描述>" [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--auto-accept] [--dry-run] [--no-wait] [--json]
 aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
@@ -53,8 +54,9 @@ aap update [status | check | apply | rollback] [options] [--json]
 aap trace [list | analyze] [--source workflow|browser|desktop|all] [--days N] [--limit N] [--json]
 aap observability [--json]
 aap workbench [--json]
-aap workflow list [--json]
-aap workflow show <workflowId> [--json]
+aap workflow list [--local|--all] [--json]
+aap workflow show <workflowId> [--local] [--json]
+aap workflow recommend "<目标描述>" [--local] [--json]
 ```
 
 > `aap status` 按 Workflow 分组，每张任务单占一行，横排当前版本的全部步骤（`●` 执行中、`○` 未开始、`✓` 完成、`✗` 失败）。指定任务 ID 可展开委派树、步骤 DAG 和 Trace。终端总览默认最多显示 50 张任务单，`--json` 默认 5 张。两者均可用 `--limit` 指定数量。
@@ -64,7 +66,7 @@ aap workflow show <workflowId> [--json]
 ### 2. 任务全生命周期
 
 ```text
-aap task list [--status queued|running|review|delivered|failed|rejected] [--workflow <id>] [--json]
+aap task list [--status queued|running|review|delivered|failed|rejected] [--workflow <id>] [--search <关键词>] [--limit N] [--json]
 aap task get <taskId> [--json]
 aap task submit --workflow <id> --title <标题> (--input <json> | --input-file <path|->) [--goal <json>] [--idempotency-key <uuid>] [--wait] [--json]
 aap task tree <taskId> [--json]

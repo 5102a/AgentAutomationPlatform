@@ -13,6 +13,7 @@ import {
 } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitJson, emitResult, renderTable, shortId } from '../format.ts';
+import { buildTaskNextAction } from '../next-action.ts';
 import { taskIdFromArgs } from '../task-id.ts';
 
 /**
@@ -53,6 +54,9 @@ function formatTaskDetail(detail: TaskDetail): string {
       ['步骤', '状态', '尝试', '错误'],
       currentSteps.map(s => [s.key, s.status, String(s.attempt), s.error ? s.error.slice(0, 80) : '-']),
     ),
+    '',
+    `下一步建议：${buildTaskNextAction(detail).summary}`,
+    ...buildTaskNextAction(detail).commands.map(cmd => `  $ ${cmd}`),
   ];
   return lines.join('\n');
 }
@@ -73,6 +77,11 @@ export async function runTaskCommand(
       );
     }
     const workflowFilter = flagString(args, 'workflow');
+    const searchFilter = flagString(args, 'search')?.trim().toLowerCase();
+    const limit = flagInt(args, 'limit');
+    if (limit !== undefined && limit <= 0) {
+      throw new CliUsageError(`--limit 需要正整数，收到：${limit}`);
+    }
     const archivedOnly = flagBool(args, 'archived', false);
     const includeAll = flagBool(args, 'all', false);
     const archivedMode = archivedOnly ? 'only' : includeAll ? 'include' : undefined;
@@ -81,6 +90,13 @@ export async function runTaskCommand(
       : await ctx.client.listTasks(ctx.signal);
     if (statusFilter) tasks = tasks.filter(t => t.status === statusFilter);
     if (workflowFilter) tasks = tasks.filter(t => t.workflow === workflowFilter);
+    if (searchFilter) {
+      tasks = tasks.filter(t =>
+        t.title.toLowerCase().includes(searchFilter)
+        || t.workflow.toLowerCase().includes(searchFilter)
+        || t.id.toLowerCase().includes(searchFilter));
+    }
+    if (limit !== undefined) tasks = tasks.slice(0, limit);
     const table = renderTable(
       ['ID', '状态', '版本', '工作流', '更新时间', '标题'],
       tasks.map(t => [

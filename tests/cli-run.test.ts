@@ -1,0 +1,202 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import type { TaskDetail, TaskSummary, WorkflowInfo } from '@aap/sdk';
+import type { AapClient } from '../src/cli/context.ts';
+import { runCli } from '../src/cli/index.ts';
+import { buildTaskNextAction } from '../src/cli/next-action.ts';
+import { recommendWorkflows } from '../src/cli/workflow-recommender.ts';
+
+function capture() {
+  let out = '';
+  let err = '';
+  return {
+    stdout: { write(chunk: string) { out += chunk; } },
+    stderr: { write(chunk: string) { err += chunk; } },
+    get out() { return out; },
+    get err() { return err; },
+  };
+}
+
+function makeFakeTaskDetail(overrides: Partial<TaskDetail['task']> = {}, extra: Partial<TaskDetail> = {}): TaskDetail {
+  const baseTask: TaskDetail['task'] = {
+    id: '11111111-2222-3333-4444-555555555555',
+    workflow: 'agent.code-quick-fix.v1',
+    title: '修复空值校验',
+    status: 'review',
+    version: 1,
+    input: { originalRequest: '修复空值校验' },
+    goal: { objective: '修复空值校验', acceptance: ['单测通过'] },
+    updatedAt: '2026-11-28T00:01:00.000Z',
+    ...overrides,
+  };
+  return {
+    task: baseTask,
+    steps: [
+      {
+        id: 'step-1',
+        version: baseTask.version,
+        key: 'quick',
+        status: baseTask.status === 'failed' ? 'failed' : 'done',
+        attempt: 1,
+        upstreamIds: [],
+        error: baseTask.status === 'failed' ? 'unit test failed' : null,
+        output: null,
+      },
+    ],
+    events: [],
+    cursor: 2,
+    delivery: baseTask.status === 'review' || baseTask.status === 'delivered'
+      ? {
+          sha256: 'a'.repeat(64),
+          previewUrl: `/api/v1/tasks/${baseTask.id}/preview`,
+        }
+      : null,
+    ...extra,
+  };
+}
+
+test('recommendWorkflows：按目标意图精准推荐工作流', () => {
+  const catalog = [
+    {
+      id: 'agent.code-quick-fix.v1',
+      title: '代码快速修复',
+      appliesWhen: '局部快速修复或小改补丁，单节点闭环',
+      excludedWhen: '跨服务架构重构',
+    },
+    {
+      id: 'agent.code-delivery.v1',
+      title: '标准代码交付',
+      appliesWhen: '多阶段设计、开发、跨模型独立评审与验收',
+      excludedWhen: '极小 typo 修改',
+    },
+    {
+      id: 'agent.trace-optimize.v1',
+      title: 'Trace 驱动自迭代优化',
+      appliesWhen: '分析 Trace 根因、慢节点与降级热点',
+      excludedWhen: '无 Trace 证据',
+    },
+  ];
+
+  const r1 = recommendWorkflows('修复空值边界校验报错', catalog);
+  assert.equal(r1.recommended?.id, 'agent.code-quick-fix.v1');
+
+  const r2 = recommendWorkflows('跨模块架构重构并经过独立评审完整交付', catalog);
+  assert.equal(r2.recommended?.id, 'agent.code-delivery.v1');
+
+  const r3 = recommendWorkflows('分析近 7 天 trace 慢节点与 backupT3 降级根因', catalog);
+  assert.equal(r3.recommended?.id, 'agent.trace-optimize.v1');
+});
+
+test('buildTaskNextAction：覆盖 review / failed / waiting_for_user / delivered 状态', () => {
+  const reviewAct = buildTaskNextAction(makeFakeTaskDetail({ status: 'review' }));
+  assert.equal(reviewAct.kind, 'accept_or_reject');
+  assert.ok(reviewAct.commands.some(c => c.includes('aap task decide') && c.includes('accept')));
+
+  const failedAct = buildTaskNextAction(makeFakeTaskDetail({ status: 'failed' }));
+  assert.equal(failedAct.kind, 'rerun_or_replan');
+  assert.ok(failedAct.summary.includes('unit test failed'));
+
+  const escalatedAct = buildTaskNextAction(makeFakeTaskDetail(
+    { status: 'running' },
+    { deliveryProgress: { stage: 'develop', state: 'waiting_for_user', reason: '需要确认接口兼容性', request: { question: '是否保留旧字段？' } } },
+  ));
+  assert.equal(escalatedAct.kind, 'respond_escalation');
+  assert.ok(escalatedAct.commands.some(c => c.includes('aap task respond')));
+
+  const doneAct = buildTaskNextAction(makeFakeTaskDetail({ status: 'delivered' }));
+  assert.equal(doneAct.kind, 'done');
+});
+
+test('aap run：支持 --dry-run 预览推荐与 --auto-accept 端到端自动收口', async () => {
+  const workflows: WorkflowInfo[] = [
+    { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
+    { id: 'agent.code-delivery.v1', title: '标准代码交付', inputSchema: {}, goalSchema: {} },
+  ];
+  let createdPayload: unknown = null;
+  let decidedPayload: unknown = null;
+  let currentStatus: TaskDetail['task']['status'] = 'review';
+
+  const fakeClient = {
+    async listWorkflows() { return workflows; },
+    async createTask(body: unknown) {
+      createdPayload = body;
+      return { id: '11111111-2222-3333-4444-555555555555', status: 'queued', version: 1 };
+    },
+    async getTask() {
+      return makeFakeTaskDetail({ status: currentStatus });
+    },
+    async *watchTaskEvents() {
+      yield { seq: 1, version: 1, kind: 'task.review', at: '2026-11-28T00:01:00.000Z', data: {} };
+    },
+    async getTaskPreview() {
+      return {
+        contentType: 'application/json',
+        bytes: new TextEncoder().encode(JSON.stringify({ summary: 'all checks passed' })),
+      };
+    },
+    async decideTask(_id: string, body: unknown) {
+      decidedPayload = body;
+      currentStatus = 'delivered';
+      return { id: '11111111-2222-3333-4444-555555555555', status: 'delivered', version: 1 };
+    },
+  } as unknown as AapClient;
+
+  // 1. --dry-run 不实际派单，返回自动推荐工作流与输入预览
+  const dryIo = capture();
+  const dryCode = await runCli(
+    ['run', '修复空值校验报错', '--paths', 'src/cli', '--acceptance', '单测通过;类型检查通过', '--dry-run', '--json'],
+    { client: fakeClient, stdout: dryIo.stdout, stderr: dryIo.stderr },
+  );
+  assert.equal(dryCode, 0, dryIo.err);
+  const dryJson = JSON.parse(dryIo.out) as { dryRun: boolean; workflow: string; request: { input: { allowedPaths: string[] }; goal: { acceptance: string[] } } };
+  assert.equal(dryJson.dryRun, true);
+  assert.equal(dryJson.workflow, 'agent.code-quick-fix.v1');
+  assert.deepEqual(dryJson.request.input.allowedPaths, ['src/cli']);
+  assert.deepEqual(dryJson.request.goal.acceptance, ['单测通过', '类型检查通过']);
+  assert.equal(createdPayload, null);
+
+  // 2. --auto-accept 端到端派单 -> 等待 review -> 自动预览并 accept -> delivered
+  const runIo = capture();
+  const runCode = await runCli(
+    ['run', '修复空值校验报错', '--auto-accept', '--json'],
+    { client: fakeClient, stdout: runIo.stdout, stderr: runIo.stderr },
+  );
+  assert.equal(runCode, 0, runIo.err);
+  const runJson = JSON.parse(runIo.out) as { autoAccepted: boolean; previewSummary: string; nextAction: { kind: string }; detail: TaskDetail };
+  assert.ok(createdPayload !== null);
+  assert.ok(decidedPayload !== null);
+  assert.equal(runJson.autoAccepted, true);
+  assert.ok(runJson.previewSummary.includes('all checks passed'));
+  assert.equal(runJson.detail.task.status, 'delivered');
+  assert.equal(runJson.nextAction.kind, 'done');
+});
+
+test('aap workflow recommend --local 与 aap task list --search --limit', async () => {
+  const recIo = capture();
+  const recCode = await runCli(['workflow', 'recommend', '分析近期 trace 慢节点', '--local', '--json'], {
+    stdout: recIo.stdout,
+    stderr: recIo.stderr,
+  });
+  assert.equal(recCode, 0, recIo.err);
+  const recJson = JSON.parse(recIo.out) as { recommended: { id: string } | null };
+  assert.equal(recJson.recommended?.id, 'agent.trace-optimize.v1');
+
+  const fakeTasks: TaskSummary[] = [
+    { id: 'aaaa0000-0000-0000-0000-000000000001', workflow: 'agent.code-quick-fix.v1', title: 'Alpha fix', status: 'delivered', version: 1, input: {}, updatedAt: '2026-11-28T00:01:00Z' },
+    { id: 'bbbb0000-0000-0000-0000-000000000002', workflow: 'agent.code-delivery.v1', title: 'Beta feature', status: 'running', version: 1, input: {}, updatedAt: '2026-11-28T00:02:00Z' },
+    { id: 'cccc0000-0000-0000-0000-000000000003', workflow: 'agent.code-quick-fix.v1', title: 'Beta hotfix', status: 'review', version: 1, input: {}, updatedAt: '2026-11-28T00:03:00Z' },
+  ];
+  const listClient = {
+    async listTasks() { return fakeTasks; },
+  } as unknown as AapClient;
+  const listIo = capture();
+  const listCode = await runCli(['task', 'list', '--search', 'beta', '--limit', '1', '--json'], {
+    client: listClient,
+    stdout: listIo.stdout,
+    stderr: listIo.stderr,
+  });
+  assert.equal(listCode, 0, listIo.err);
+  const filtered = JSON.parse(listIo.out) as TaskSummary[];
+  assert.equal(filtered.length, 1);
+  assert.equal(filtered[0]?.title, 'Beta feature');
+});

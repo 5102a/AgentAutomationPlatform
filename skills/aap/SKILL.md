@@ -73,20 +73,25 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 - API 地址强制 `127.0.0.1`（禁止 `localhost`，否则 CLI 主动拒绝，退出码 `2`）。
 - 所有接受 `<taskId>` 的命令都支持完整 UUID 或 `aap status` / `aap task list` 中的 4 位以上十六进制短前缀。
 
-### 标准派单与验收闭环
+### 标准派单与端到端交付闭环
+
+推荐优先使用 **`aap run`** 一站式端到端入口（自动探测 Git 上下文、智能推荐工作流、等待完成并返回结构化 `nextAction` 下一步命令）：
 ```bash
-# 1. 发现可用工作流与严格输入 Schema
+# 0. 先预览自动推荐的工作流与构造的输入（不实际派单）
+aap run "<目标描述>" --dry-run --json
+
+# 1. 一键派单并等待进入待验收/终态（需要自动收口时加 --auto-accept）
+aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过" --json
+
+# 2. 或按需显式走细粒度分步闭环
+aap workflow recommend "<目标描述>" --local --json
 aap workflow list --json
 aap workflow show <workflowId> --json
-
-# 2. 派单并等待进入待验收/终态（重试复用同一 --idempotency-key）
 aap task submit --workflow <workflowId> --title "<标题>" --input '<JSON>' --wait --timeout-ms 300000 --json
 
-# 3. 观测与预览产物
+# 3. 观测、预览与验收
 aap status [taskId] --json
 aap task preview <taskId> --json
-
-# 4. 验收或退回
 aap task decide <taskId> --decision accept --json
 ```
 

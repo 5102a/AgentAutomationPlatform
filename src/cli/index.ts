@@ -24,6 +24,7 @@ import { runTraceCommand } from './commands/trace.ts';
 import { runMcpCommand } from './commands/mcp.ts';
 import { runUpdateCommand } from './commands/update.ts';
 import { runDoctorCommand } from './commands/doctor.ts';
+import { runEndToEndCommand } from './commands/run.ts';
 import {
   runApprovalCommand,
   runContextCommand,
@@ -59,7 +60,8 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   -h, --help            查看帮助信息（可与具体命令域组合：aap task --help）
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
-  workflow              工作流目录与本机选择：list [--local|--all] | show <id> [--local] |
+  run "<目标>"          端到端泛任务交付统一入口（自动探测上下文、推荐工作流、等待与可选自动验收）
+  workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
   trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
   doctor                本机全链路自检与自愈：doctor [--fix] [--json]
@@ -112,6 +114,19 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap mcp install <名称...> [--client <Agent|all>]
   aap mcp install --all [--client <Agent|all>]
   aap mcp serve <名称>
+`,
+  run: `aap run — Agent-First 端到端泛任务交付统一入口
+
+用法：
+  aap run "<目标描述>" [--workflow <id>] [--title <标题>] [--repo <path>] [--base-commit <sha>]
+                       [--paths <a,b>] [--acceptance <标准1;标准2>] [--input <json>] [--goal <json>]
+                       [--idempotency-key <uuid>] [--no-wait] [--timeout-ms <ms>]
+                       [--auto-accept] [--dry-run] [--json]
+
+说明：
+  - 省略 --workflow 时自动按目标描述推荐最匹配工作流；在 Git 仓库内自动探测 repository 与 baseCommit。
+  - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
+  - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
 `,
   doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证）
 
@@ -279,7 +294,7 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CLI_DOMAINS = [
-  'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
+  'run', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
@@ -385,7 +400,12 @@ export async function runCli(
 
     let apiUrl = '';
     let client: AapClient;
-    const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain) || (domain === 'version' && flagBool(parsed, 'local', false));
+    const isLocalWorkflow = (domain === 'workflow' || domain === 'workflows')
+      && (flagBool(parsed, 'local', false) || flagBool(parsed, 'all', false)
+        || ['enable', 'disable', 'add', 'install', 'remove', 'rm'].includes(action ?? ''));
+    const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain)
+      || isLocalWorkflow
+      || (domain === 'version' && flagBool(parsed, 'local', false));
     if (isLocalOnly) {
       client = options.client ?? createPlaceholderClient();
     } else {
@@ -417,6 +437,9 @@ export async function runCli(
         return await runUpdateCommand(ctx, action, rest, parsed);
       case 'doctor':
         return await runDoctorCommand(ctx, parsed);
+      case 'run':
+        await runEndToEndCommand(ctx, [action, ...rest].filter((v): v is string => Boolean(v)), parsed);
+        return EXIT_OK;
       case 'health':
         await runHealth(ctx);
         return EXIT_OK;

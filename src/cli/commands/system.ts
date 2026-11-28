@@ -24,6 +24,7 @@ import {
   saveLocalWorkflowFile,
   setLocalWorkflowEnabled,
 } from '../workflow-store.ts';
+import { recommendWorkflows } from '../workflow-recommender.ts';
 
 /**
  * 系统观测与工作流发现命令域（全部经 `@aap/sdk` 调用）：
@@ -378,7 +379,34 @@ export async function runWorkflowCommand(
     );
     return;
   }
+  if (sub === 'recommend') {
+    const goalText = rest.join(' ').trim();
+    if (!goalText) {
+      throw new CliUsageError('请提供目标描述。示例：aap workflow recommend "修复空值边界并补充单测" --json');
+    }
+    const candidates = localOnly
+      ? (await readMergedWorkflowCatalog({ env: ctx.env })).workflows
+          .filter(w => w.enabled)
+          .map(w => ({
+            id: w.id,
+            title: w.title,
+            appliesWhen: w.appliesWhen,
+            excludedWhen: w.excludedWhen,
+            delivery: w.delivery,
+          }))
+      : (await ctx.client.listWorkflows()).map(w => ({ id: w.id, title: w.title }));
+    const result = recommendWorkflows(goalText, candidates);
+    const table = renderTable(
+      ['工作流 ID', '得分', '名称', '推荐理由'],
+      result.candidates.map(c => [c.id, String(c.score), c.title, c.reasons.join('；')]),
+    );
+    const header = result.recommended
+      ? `推荐工作流：${result.recommended.id}（得分 ${result.recommended.score}，${result.recommended.reasons.join('；')}）\n`
+      : '当前没有可用工作流。\n';
+    emitResult(ctx, result, `${header}${table}`);
+    return;
+  }
   throw new CliUsageError(
-    `未知 workflow 子命令：${sub}。支持：list、show <workflowId>、enable <workflowId>、disable <workflowId>、add <filePath>、remove <workflowId>`,
+    `未知 workflow 子命令：${sub}。支持：list、show <workflowId>、recommend <目标>、enable <workflowId>、disable <workflowId>、add <filePath>、remove <workflowId>`,
   );
 }
