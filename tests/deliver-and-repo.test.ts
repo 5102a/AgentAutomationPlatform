@@ -331,3 +331,26 @@ test('aap service status --json：离线/无服务时如实返回结构化状态
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('aap run / deliver 长需求守卫：goal.objective 自动截断 <=1400，originalRequest 保留完整需求', async () => {
+  const longGoal = '实现完整前后端任务看板：' + '详细接口契约与交互细节。'.repeat(220);
+  assert.ok(longGoal.length > 2000);
+  const io = capture();
+  const fakeClient = {
+    async listWorkflows() {
+      return [{ id: 'agent.code-quick-fix.v1', title: '快速修复', delivery: 'quick', inputSchema: {} }];
+    },
+  } as unknown as AapClient;
+  const code = await runCli(['run', longGoal, '--workflow', 'agent.code-quick-fix.v1', '--dry-run', '--json'], {
+    client: fakeClient,
+    stdout: io.stdout,
+    stderr: io.stderr,
+  });
+  assert.equal(code, 0, io.err);
+  const parsed = JSON.parse(io.out) as {
+    request: { title: string; input: { originalRequest: string }; goal: { objective: string } };
+  };
+  assert.ok(parsed.request.title.length <= 100);
+  assert.ok(parsed.request.goal.objective.length <= 1500);
+  assert.ok(parsed.request.input.originalRequest.length > 2000);
+});

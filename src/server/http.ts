@@ -270,7 +270,10 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
     }
     if (error && typeof error === 'object' && 'statusCode' in error &&
         typeof error.statusCode === 'number' && error.statusCode < 500) {
-      return reply.code(error.statusCode).send({ message: '请求参数或内容格式无效。' });
+      const validation = (error as { validation?: Array<{ instancePath?: string; message?: string }> }).validation;
+      const first = Array.isArray(validation) && validation.length > 0 ? validation[0] : undefined;
+      const detail = first ? `（${first.instancePath || '/'} ${first.message ?? ''}）` : '';
+      return reply.code(error.statusCode).send({ message: `请求参数或内容格式无效${detail}。` });
     }
     request.log.error(error);
     return reply.code(500).send({ message: '服务暂时无法完成操作，请查看本机日志。' });

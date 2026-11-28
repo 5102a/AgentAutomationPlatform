@@ -98,6 +98,12 @@ export async function detectWorkspaceContext(cwd: string): Promise<DetectedWorks
   }
 }
 
+function clampText(text: string, maxLen: number): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= maxLen) return trimmed;
+  return `${trimmed.slice(0, Math.max(1, maxLen - 3))}...`;
+}
+
 function buildAutoInput(
   workflowId: string,
   goalText: string,
@@ -111,6 +117,7 @@ function buildAutoInput(
 ): JsonObject {
   const base: Record<string, unknown> = {};
   const needsRepoFields = /^agent\./.test(workflowId);
+  const safeRequest = clampText(goalText, 7800);
   if (needsRepoFields) {
     base.repository = options.explicitRepo ? normalizeRepositoryId(options.explicitRepo) : workspace.repoId;
     const sha = options.explicitBaseCommit || workspace.baseCommit;
@@ -121,10 +128,10 @@ function buildAutoInput(
     base.allowedPaths = sanitizedExplicit && sanitizedExplicit.length > 0
       ? sanitizedExplicit
       : [...workspace.defaultAllowedPaths];
-    base.originalRequest = goalText;
+    base.originalRequest = safeRequest;
   } else {
-    base.prompt = goalText;
-    base.originalRequest = goalText;
+    base.prompt = safeRequest;
+    base.originalRequest = safeRequest;
     if (options.explicitRepo) base.repository = normalizeRepositoryId(options.explicitRepo);
   }
   return { ...base, ...(options.extraInput ?? {}) } as JsonObject;
@@ -135,9 +142,13 @@ function buildAutoGoal(
   acceptanceList: readonly string[],
   explicitGoal?: JsonObject,
 ): GoalSpec {
+  const safeAcceptance = acceptanceList
+    .map(item => clampText(item, 1400))
+    .filter(Boolean)
+    .slice(0, 12);
   const base: Record<string, unknown> = {
-    objective: goalText,
-    acceptance: acceptanceList.length > 0 ? [...acceptanceList] : ['目标达成并附可复现验证证据'],
+    objective: clampText(goalText, 1400),
+    acceptance: safeAcceptance.length > 0 ? safeAcceptance : ['目标达成并附可复现验证证据'],
   };
   return { ...base, ...(explicitGoal ?? {}) } as unknown as GoalSpec;
 }
@@ -305,8 +316,9 @@ export async function executeSingleRunSpec(
     recommendationReasons = rec.recommended.reasons;
   }
 
-  const title = spec.title?.trim()
+  const rawTitle = spec.title?.trim()
     || (goalText.length > 60 ? `${goalText.slice(0, 57)}...` : goalText);
+  const title = clampText(rawTitle, 95);
   const input = buildAutoInput(selectedWorkflowId, goalText, options.workspace, {
     ...(spec.repo ? { explicitRepo: spec.repo } : {}),
     ...(spec.baseCommit ? { explicitBaseCommit: spec.baseCommit } : {}),
