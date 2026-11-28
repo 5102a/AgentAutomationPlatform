@@ -1,5 +1,6 @@
 import { readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
@@ -23,9 +24,12 @@ const config = await loadComputerConfig(process.env);
 const helperSpec = resolveHelperCommand(config, process.env);
 const helper = new HelperClient(helperSpec);
 
+const serverDir = path.dirname(fileURLToPath(import.meta.url));
+const mcpVersion = JSON.parse(await readFile(path.join(serverDir, 'mcp.json'), 'utf8')).version || '1.3.0';
+
 const server = new McpServer({
   name: 'aap_computer_use',
-  version: '1.3.0',
+  version: mcpVersion,
   title: 'AAP Computer Use',
 });
 

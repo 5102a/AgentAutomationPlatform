@@ -17,7 +17,9 @@ import {
 if (!['win32', 'darwin', 'linux'].includes(process.platform)) {
   throw new Error('Unsupported platform for AAP Stagehand native host: ' + process.platform);
 }
-const root = path.dirname(fileURLToPath(import.meta.url));
+const root = process.argv[1]
+  ? path.dirname(path.resolve(process.argv[1]))
+  : path.dirname(fileURLToPath(import.meta.url));
 const configFile = path.resolve(process.env.AAP_BROWSER_TASK_CONFIG || path.join(homedir(), '.local/share/aap/mcp/browser_task/local.json'));
 const config = await readState(configFile);
 const requested = process.argv.slice(2).filter(Boolean);

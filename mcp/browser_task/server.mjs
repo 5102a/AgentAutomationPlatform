@@ -43,9 +43,10 @@ if (!chromeExecutable) throw new Error('Chrome executable not found. Configure c
 if (!claudeExecutable) throw new Error('Claude CLI executable not found. Configure claudeExecutable in local.json.');
 const tools = ['snapshot', 'query', 'diagnostics', 'devtools', 'recording', 'guide', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
+const mcpVersion = JSON.parse(await readFile(path.join(root, 'mcp.json'), 'utf8')).version || '1.4.0';
 const serverName = new URL(import.meta.url).searchParams.get('names') === 'canonical' ? 'aap_browser_use' : 'browser_task';
 const server = new McpServer({
-  name: serverName, version: '1.4.0',
+  name: serverName, version: mcpVersion,
   ...(serverName === 'aap_browser_use' && { title: 'AAP Browser Use' }),
 });
 const transport = new StdioServerTransport();

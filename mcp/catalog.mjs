@@ -25,8 +25,12 @@ export async function list() {
   const registry = [];
   const names = new Set();
   for (const directory of await readdir(root, { withFileTypes: true })) {
-    if (!directory.isDirectory() || !validName.test(directory.name)) continue;
+    if ((!directory.isDirectory() && !directory.isSymbolicLink()) || !validName.test(directory.name)) continue;
     const location = join(root, directory.name);
+    if (directory.isSymbolicLink()) {
+      const targetInfo = await stat(location).catch(() => null);
+      if (!targetInfo?.isDirectory()) continue;
+    }
     const manifest = await readOptional(join(location, 'mcp.json'));
     if (manifest === null) continue;
     const { name = directory.name, version: manifestVersion, description, entry, platforms } = JSON.parse(manifest);

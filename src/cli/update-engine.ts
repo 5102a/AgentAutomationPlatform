@@ -1012,8 +1012,12 @@ export async function applyUpdate(options: {
     bundleSourceDir = dirname(manifestFile);
   } else {
     if (!options.dryRun && !options.skipBuild && selected.has('cli')) {
-      const pnpmCmd = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm';
-      await exec(pnpmCmd, ['build'], { cwd: repoRoot, windowsHide: true, timeout: 180000 });
+      if (process.platform === 'win32') {
+        const comspec = env.ComSpec || process.env.ComSpec || 'cmd.exe';
+        await exec(comspec, ['/d', '/c', 'pnpm', 'build'], { cwd: repoRoot, env, windowsHide: true, timeout: 180000 });
+      } else {
+        await exec('pnpm', ['build'], { cwd: repoRoot, env, windowsHide: true, timeout: 180000 });
+      }
     }
     const bundleMod = await import(pathToFileURL(join(repoRoot, 'scripts', 'aap-bundle.mjs')).href) as {
       packBundle(opts: { root: string; outDir: string; releaseTag?: string }): Promise<{ manifest: ReleaseManifest }>;
@@ -1196,9 +1200,10 @@ export async function applyUpdate(options: {
             install(servers: readonly unknown[], client: string | undefined, env: NodeJS.ProcessEnv): Promise<unknown>;
           };
           const available = (await catalog.list()).filter(item => item.supported);
-          if (available.length > 0) {
-            await catalog.install(available, options.client, env);
+          if (available.length === 0) {
+            throw new Error(`未能从 ${catalogFile} 发现任何当前平台支持的 MCP，无法刷新客户端配置。`);
           }
+          await catalog.install(available, options.client, env);
         }
       }
       manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热切换至最新版；旧版直连会话可重连一次以启用热重载。');

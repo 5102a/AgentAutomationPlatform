@@ -6,7 +6,7 @@ import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promi
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import { runCli } from '../src/cli/index.ts';
 
@@ -342,6 +342,17 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.notEqual(gen2.generation, gen1.generation);
     const browserRealV2 = await realpath(join(syncedV2.currentMcpDir, 'browser_task'));
     assert.ok(browserRealV2.includes('v1.0.2'));
+
+    // 验证通过 junction 聚合后的 updates/current/mcp/catalog.mjs 在 Windows/POSIX 上均可发现全部 MCP 且返回稳定 current 入口
+    const currentCatalogMod = await import(`${pathToFileURL(join(syncedV2.currentMcpDir, 'catalog.mjs')).href}?t=${Date.now()}`) as {
+      list(): Promise<Array<{ name: string; entry: string }>>;
+    };
+    const discovered = await currentCatalogMod.list();
+    assert.ok(discovered.some(item => item.name === 'aap_browser_use'));
+    assert.ok(discovered.some(item => item.name === 'aap_computer_use'));
+    for (const item of discovered) {
+      assert.ok(item.entry.startsWith(syncedV2.currentMcpDir), `expected stable current path, got ${item.entry}`);
+    }
   } finally {
     ghServer.close();
     nativeServer.close();
