@@ -129,11 +129,13 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap run ["<目标描述>"] [--preset <name> | --spec <file.json|->] [--workflow <id>] [--title <标题>]
                          [--repo <path>] [--base-commit <sha>] [--paths <a,b>] [--acceptance <标准1;标准2>]
                          [--input <json>] [--goal <json>] [--idempotency-key <uuid>]
-                         [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
+                         [--scale <1..5>] [--scale-strategy best|race] [--save-preset <name>] [--report <file.md>]
+                         [--no-memory] [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
 
 说明：
   - 省略 --workflow 时自动按目标描述推荐最匹配工作流；在 Git 仓库内自动探测 repository 与 baseCommit。
   - 支持 --preset <name>（复用 aap preset save 沉淀的配方）或 --spec <file.json> 零转义派单。
+  - 传 --scale <2..5> 开启高并发多候选缩放（Best-of-N 择优 --scale-strategy best 或投机竞速 race），自动注入差异化探索视角并归档落选候选。
   - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
   - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
 `,

@@ -1,0 +1,239 @@
+{
+  "providers": [
+    {
+      "key": "swarm.plan",
+      "revision": 1,
+      "stage": "design",
+      "protocol": 1,
+      "rolePrompt": "拆解高可靠交付方案：梳理所有调用方、契约边界与验证计划，明确实现路径与可并行核查的验收维度。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-accept-flash",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-design-gpt",
+          "revision": 1
+        },
+        {
+          "key": "t3-review-neon",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "key": "swarm.deliver",
+      "revision": 1,
+      "stage": "develop",
+      "protocol": 1,
+      "rolePrompt": "严格按设计方案在隔离工作区实现改动、补充测试并跑完必要验证，提交本地 Git 候选与实测证据。对于相互独立的只读检查可充分并发执行。",
+      "requires": [
+        "write_commit"
+      ],
+      "defaultT3": {
+        "key": "t3-develop-flash",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-develop-gpt",
+          "revision": 1
+        },
+        {
+          "key": "t3-develop-neon",
+          "revision": 1
+        }
+      ],
+      "verifyChecks": []
+    },
+    {
+      "key": "swarm.review.correctness",
+      "revision": 1,
+      "stage": "review",
+      "protocol": 2,
+      "rolePrompt": "【蜂群评审视角 1/3 · 正确性与边界】只读独立评审指定候选 SHA：重点检查逻辑正确性、空值/异常边界、并发竞态、测试覆盖充分性，按 code-review-v1 评审协议输出 P0/P1 与合流结论。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-verify-flash",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-accept-flash",
+          "revision": 1
+        },
+        {
+          "key": "t3-review-neon",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "key": "swarm.review.security",
+      "revision": 1,
+      "stage": "review",
+      "protocol": 2,
+      "rolePrompt": "【蜂群评审视角 2/3 · 安全与平台规范】只读独立评审指定候选 SHA：重点检查路径越界/注入风险、错误恢复、资源清理、Windows 子进程无黑框隐藏链（windowsHide: true）与跨端兼容规范，按 code-review-v1 评审协议输出 P0/P1 与合流结论。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-accept-flash",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-verify-flash",
+          "revision": 1
+        },
+        {
+          "key": "t3-review-neon",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "key": "swarm.review.contract",
+      "revision": 1,
+      "stage": "review",
+      "protocol": 2,
+      "rolePrompt": "【蜂群评审视角 3/3 · 跨模型契约与架构】跨模型只读独立评审指定候选 SHA：重点检查对外 CLI/SDK/MCP 契约一致性、上下游文档/Skill/打包白名单是否同步、是否存在破坏性回归，按 code-review-v1 评审协议输出 P0/P1 与合流结论。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-review-neon",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-accept-flash",
+          "revision": 1
+        },
+        {
+          "key": "t3-design-gpt",
+          "revision": 1
+        }
+      ]
+    },
+    {
+      "key": "swarm.accept",
+      "revision": 1,
+      "stage": "accept",
+      "protocol": 1,
+      "rolePrompt": "汇聚三路蜂群独立评审结论（正确性/安全规范/跨模型契约），实测运行全部验收标准并核对证据链；全部达标后输出结构化终态交付摘要。",
+      "requires": [
+        "inspect"
+      ],
+      "defaultT3": {
+        "key": "t3-accept-flash",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-design-gpt",
+          "revision": 1
+        },
+        {
+          "key": "t3-review-neon",
+          "revision": 1
+        }
+      ]
+    }
+  ],
+  "workflows": [
+    {
+      "key": "agent.swarm-delivery.v1",
+      "revision": 1,
+      "title": "蜂群并行评审高可靠交付（规划 -> 实现 -> 3路正交并行评审 -> 汇总验收）",
+      "appliesWhen": "需要充分利用高并发算力进行多视角并行评审的高可靠/核心模块交付、安全敏感改动或复杂重构任务（swarm / 蜂群 / 多视角 / 并行评审）。",
+      "excludedWhen": "极小 typo 或单行补丁修复（用 agent.code-quick-fix.v1）。",
+      "delivery": "候选提交、三路正交并行评审结论（正确性 + 安全规范 + 跨模型契约）与逐项验收证据。",
+      "deliveryStep": "accept",
+      "nodes": [
+        {
+          "key": "plan",
+          "stage": "design",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.plan",
+            "revision": 1
+          },
+          "needs": []
+        },
+        {
+          "key": "deliver",
+          "stage": "develop",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.deliver",
+            "revision": 1
+          },
+          "needs": [
+            "plan"
+          ],
+          "reworkTo": "plan"
+        },
+        {
+          "key": "swarm-review-correctness",
+          "stage": "review",
+          "protocol": 2,
+          "provider": {
+            "key": "swarm.review.correctness",
+            "revision": 1
+          },
+          "needs": [
+            "deliver"
+          ],
+          "reworkTo": "deliver"
+        },
+        {
+          "key": "swarm-review-security",
+          "stage": "review",
+          "protocol": 2,
+          "provider": {
+            "key": "swarm.review.security",
+            "revision": 1
+          },
+          "needs": [
+            "deliver"
+          ],
+          "reworkTo": "deliver"
+        },
+        {
+          "key": "swarm-review-contract",
+          "stage": "review",
+          "protocol": 2,
+          "provider": {
+            "key": "swarm.review.contract",
+            "revision": 1
+          },
+          "needs": [
+            "deliver"
+          ],
+          "reworkTo": "deliver"
+        },
+        {
+          "key": "accept",
+          "stage": "accept",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.accept",
+            "revision": 1
+          },
+          "needs": [
+            "swarm-review-correctness",
+            "swarm-review-security",
+            "swarm-review-contract"
+          ],
+          "reworkTo": "plan"
+        }
+      ]
+    }
+  ]
+}

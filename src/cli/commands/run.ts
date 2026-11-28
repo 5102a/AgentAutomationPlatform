@@ -95,17 +95,82 @@ function buildAutoGoal(
   return { ...base, ...(explicitGoal ?? {}) } as unknown as GoalSpec;
 }
 
-async function waitForOutcome(ctx: CliContext, taskId: string, timeoutMs: number): Promise<TaskDetail> {
+const SCALE_PERSPECTIVES: readonly string[] = [
+  '最小改动与稳健优先：优先控制影响面与向后兼容，避免非必要重构。',
+  '边界条件与防御性校验优先：重点覆盖异常输入、并发竞态、失败恢复与完整单测。',
+  '简洁可维护与零冗余优先：追求清晰抽象、低复杂度与严格契约同步。',
+  '性能与高并发效率优先：重点优化延迟、批量并发吞吐与资源清理。',
+  '端到端可观测性与诊断优先：重点完善结构化回执、错误提示与可复现验证证据。',
+];
+
+export type ScaleStrategy = 'best' | 'race';
+
+export interface ScaledCandidateOutcome {
+  readonly index: number;
+  readonly perspective: string;
+  readonly taskId: string;
+  readonly idempotencyKey: string;
+  readonly status: string;
+  readonly score: number;
+  readonly durationMs: number;
+  readonly failedSteps: number;
+  readonly extraAttempts: number;
+  readonly previewSummary: string | null;
+  readonly archived?: boolean;
+  readonly error?: string;
+  readonly detail?: TaskDetail;
+}
+
+export function scoreScaledCandidate(
+  detail: TaskDetail | undefined,
+  previewSummary: string | null,
+  durationMs: number,
+): { score: number; failedSteps: number; extraAttempts: number } {
+  if (!detail) return { score: -100, failedSteps: 1, extraAttempts: 0 };
+  const currentSteps = detail.steps.filter(s => s.version === detail.task.version);
+  const failedSteps = currentSteps.filter(s => s.status === 'failed').length;
+  const extraAttempts = currentSteps.reduce((acc, s) => acc + Math.max(0, s.attempt - 1), 0);
+
+  let score = 0;
+  if (detail.task.status === 'delivered') {
+    score += 100;
+  } else if (detail.task.status === 'review' && detail.delivery?.sha256) {
+    score += 90;
+  } else if (detail.task.status === 'review') {
+    score += 70;
+  } else if (detail.task.status === 'failed' || detail.task.status === 'rejected') {
+    score += 0;
+  } else {
+    score += 20;
+  }
+
+  score += failedSteps === 0 ? 15 : -failedSteps * 10;
+  score += Math.max(0, 10 - extraAttempts * 2);
+  if (previewSummary && previewSummary.trim().length > 10) score += 5;
+  if (previewSummary && /"readyToMerge"\s*:\s*true/i.test(previewSummary)) score += 5;
+  // 轻微速度加分（最多 +3），作为同分决胜项
+  score += Math.max(0, 3 - Math.floor(durationMs / 60_000));
+  return { score, failedSteps, extraAttempts };
+}
+
+async function waitForOutcome(
+  ctx: CliContext,
+  taskId: string,
+  timeoutMs: number,
+  externalSignal?: AbortSignal,
+): Promise<TaskDetail> {
   const controller = new AbortController();
-  const onSig = () => controller.abort();
+  const onAbort = () => controller.abort();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   timer.unref?.();
-  process.once('SIGINT', onSig);
+  process.once('SIGINT', onAbort);
+  externalSignal?.addEventListener('abort', onAbort, { once: true });
   try {
     return await waitForTaskOutcome(ctx.client, taskId, controller.signal);
   } finally {
     clearTimeout(timer);
-    process.off('SIGINT', onSig);
+    process.off('SIGINT', onAbort);
+    externalSignal?.removeEventListener('abort', onAbort);
   }
 }
 
@@ -282,6 +347,15 @@ export async function runEndToEndCommand(
   if (timeoutMs <= 0) {
     throw new CliUsageError(`--timeout-ms 需要正整数，收到：${timeoutMs}`);
   }
+  const scale = flagInt(args, 'scale') ?? 1;
+  if (scale < 1 || scale > 5) {
+    throw new CliUsageError(`--scale 需在 1..5 之间，收到：${scale}`);
+  }
+  const rawScaleStrategy = (flagString(args, 'scale-strategy')?.trim() || 'best').toLowerCase();
+  if (rawScaleStrategy !== 'best' && rawScaleStrategy !== 'race') {
+    throw new CliUsageError(`--scale-strategy 仅支持 best 或 race，收到：${rawScaleStrategy}`);
+  }
+  const scaleStrategy: ScaleStrategy = rawScaleStrategy;
 
   const explicitWorkflow = flagString(args, 'workflow')?.trim() || loadedSpec.workflow;
   const explicitRepo = flagString(args, 'repo')?.trim() || loadedSpec.repo;
@@ -372,10 +446,21 @@ export async function runEndToEndCommand(
   }
 
   if (dryRun) {
+    const scaledCandidates = scale > 1
+      ? Array.from({ length: scale }, (_, idx) => {
+          const perspective = SCALE_PERSPECTIVES[idx % SCALE_PERSPECTIVES.length]!;
+          return {
+            index: idx + 1,
+            perspective,
+            title: `${title} [候选 ${idx + 1}/${scale}]`,
+          };
+        })
+      : undefined;
     const plan = {
       dryRun: true,
       workflow: selectedWorkflowId,
       reasons: recommendationReasons,
+      ...(scale > 1 ? { scale, scaleStrategy, candidates: scaledCandidates } : {}),
       ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
       ...(matchedMemories.length > 0 ? { appliedMemories: matchedMemories.map(m => ({ id: m.id, scope: m.scope, pattern: m.pattern })) } : {}),
       workspace: {
@@ -391,6 +476,7 @@ export async function runEndToEndCommand(
       `推荐理由：${recommendationReasons.join('；')}`,
       `工作区：${workspace.repository}${workspace.baseCommit ? ` @ ${shortId(workspace.baseCommit, 10)}` : ''}`,
       `标题：${title}`,
+      ...(scale > 1 ? [`并发缩放：${scale} 路候选（策略：${scaleStrategy}）`] : []),
       ...(savedPresetPath ? [`已顺手沉淀预设：${savePresetName} → ${savedPresetPath}`] : []),
       `输入预览：${JSON.stringify(input)}`,
     ];
@@ -399,11 +485,238 @@ export async function runEndToEndCommand(
   }
 
   const rawIdempotencyKey = flagString(args, 'idempotency-key')?.trim();
-  const idempotencyKey = rawIdempotencyKey
+  const baseIdempotencyKey = rawIdempotencyKey
     ? (/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/.test(rawIdempotencyKey)
       ? rawIdempotencyKey.toLowerCase()
       : rawIdempotencyKey)
     : randomUUID();
+
+  // Test-Time Compute Scaling：--scale 2..5 并发多候选探索（best 客观择优 / race 投机竞速）
+  if (scale > 1) {
+    const startedAt = Date.now();
+    const specs = Array.from({ length: scale }, (_, idx) => {
+      const perspective = SCALE_PERSPECTIVES[idx % SCALE_PERSPECTIVES.length]!;
+      const candGoal = `${enrichedGoalText}\n\n[并发探索候选 #${idx + 1}/${scale} · ${perspective}]`;
+      const candInput = buildAutoInput(selectedWorkflowId, candGoal, workspace, {
+        ...(explicitRepo ? { explicitRepo } : {}),
+        ...(explicitBaseCommit ? { explicitBaseCommit } : {}),
+        ...(explicitPaths ? { explicitPaths } : {}),
+        ...(extraInput ? { extraInput } : {}),
+      });
+      return {
+        index: idx + 1,
+        perspective,
+        title: `${title} [候选 ${idx + 1}/${scale}]`,
+        input: candInput,
+        idempotencyKey: rawIdempotencyKey ? `${baseIdempotencyKey}-c${idx + 1}` : randomUUID(),
+      };
+    });
+
+    const createdList = await Promise.all(
+      specs.map(async s => {
+        const created = await ctx.client.createTask(
+          { workflow: selectedWorkflowId, title: s.title, input: s.input, goal },
+          s.idempotencyKey,
+        );
+        return { ...s, taskId: created.id };
+      }),
+    );
+    if (matchedMemories.length > 0) {
+      await recordMemoryHits(matchedMemories.map(m => m.id), ctx.env).catch(() => {});
+    }
+
+    if (noWait) {
+      const payload = {
+        scale,
+        scaleStrategy,
+        workflow: selectedWorkflowId,
+        reasons: recommendationReasons,
+        taskIds: createdList.map(c => c.taskId),
+        candidates: createdList.map(c => ({
+          index: c.index,
+          taskId: c.taskId,
+          idempotencyKey: c.idempotencyKey,
+          perspective: c.perspective,
+        })),
+        nextAction: {
+          kind: 'watch_progress' as const,
+          summary: `已并发提交 ${scale} 路候选任务（策略：${scaleStrategy}），可使用 aap status --watch 实时观测。`,
+          commands: [
+            'aap status --watch',
+            ...createdList.map(c => `aap task wait ${shortId(c.taskId, 12)} --json`),
+          ],
+        },
+      };
+      emitResult(
+        ctx,
+        payload,
+        `已并发派发 ${scale} 路候选（策略：${scaleStrategy}，工作流：${selectedWorkflowId}）：\n${createdList.map(c => `  #${c.index} ${c.taskId}`).join('\n')}`,
+      );
+      return;
+    }
+
+    const raceController = new AbortController();
+    const outcomes: ScaledCandidateOutcome[] = await Promise.all(
+      createdList.map(async c => {
+        const cStart = Date.now();
+        try {
+          const detail = await waitForOutcome(
+            ctx,
+            c.taskId,
+            timeoutMs,
+            scaleStrategy === 'race' ? raceController.signal : undefined,
+          );
+          const durationMs = Date.now() - cStart;
+          let previewSummary: string | null = null;
+          if (detail.task.status === 'review' && detail.delivery?.sha256) {
+            const preview = await ctx.client.getTaskPreview(detail.task.id, detail.task.version).catch(() => null);
+            if (preview && (preview.contentType.includes('json') || preview.contentType.startsWith('text/'))) {
+              previewSummary = new TextDecoder('utf-8').decode(preview.bytes).slice(0, 600);
+            }
+          }
+          const isSuccess = detail.task.status === 'delivered'
+            || (detail.task.status === 'review' && Boolean(detail.delivery?.sha256));
+          if (scaleStrategy === 'race' && isSuccess && !raceController.signal.aborted) {
+            raceController.abort();
+          }
+          const scored = scoreScaledCandidate(detail, previewSummary, durationMs);
+          return {
+            index: c.index,
+            perspective: c.perspective,
+            taskId: c.taskId,
+            idempotencyKey: c.idempotencyKey,
+            status: detail.task.status,
+            score: scored.score,
+            durationMs,
+            failedSteps: scored.failedSteps,
+            extraAttempts: scored.extraAttempts,
+            previewSummary,
+            detail,
+          };
+        } catch (error) {
+          const durationMs = Date.now() - cStart;
+          const abortedByRace = scaleStrategy === 'race' && raceController.signal.aborted;
+          return {
+            index: c.index,
+            perspective: c.perspective,
+            taskId: c.taskId,
+            idempotencyKey: c.idempotencyKey,
+            status: abortedByRace ? 'cancelled_by_race' : 'error',
+            score: -100,
+            durationMs,
+            failedSteps: abortedByRace ? 0 : 1,
+            extraAttempts: 0,
+            previewSummary: null,
+            error: abortedByRace ? '已被先完成候选竞速胜出中止等待' : (error instanceof Error ? error.message : String(error)),
+          };
+        }
+      }),
+    );
+
+    const ranked = [...outcomes].sort((a, b) => b.score - a.score || a.durationMs - b.durationMs || a.index - b.index);
+    const winnerRaw = ranked[0]!;
+    let winnerDetail = winnerRaw.detail;
+    let autoAccepted = false;
+
+    if (winnerDetail && winnerDetail.task.status === 'review' && winnerDetail.delivery?.sha256 && autoAccept) {
+      await ctx.client.decideTask(winnerDetail.task.id, {
+        version: winnerDetail.task.version,
+        sha256: winnerDetail.delivery.sha256,
+        decision: 'accept',
+      });
+      autoAccepted = true;
+      winnerDetail = await ctx.client.getTask(winnerDetail.task.id);
+    }
+
+    // 尝试自动归档落选候选（仅当 client 支持 archiveTask 且落选者已处于终态/可归档态）
+    const archivedLosers: string[] = [];
+    const clientWithArchive = ctx.client as { archiveTask?: (id: string) => Promise<unknown> };
+    if (typeof clientWithArchive.archiveTask === 'function') {
+      for (const cand of ranked.slice(1)) {
+        if (['review', 'delivered', 'failed', 'rejected'].includes(cand.status)) {
+          try {
+            await clientWithArchive.archiveTask(cand.taskId);
+            archivedLosers.push(cand.taskId);
+          } catch {
+            // 归档失败不阻断主结果
+          }
+        }
+      }
+    }
+
+    const reportFile = flagString(args, 'report')?.trim();
+    if (reportFile && winnerDetail) {
+      const report = await collectTaskReport(ctx, winnerDetail.task.id, winnerDetail);
+      await writeTaskReportFile(reportFile, report);
+    }
+
+    const nextAction = winnerDetail
+      ? buildTaskNextAction(winnerDetail)
+      : {
+          kind: 'rerun_or_replan' as const,
+          summary: `全部 ${scale} 路候选均未产出可验收结果，请检查日志后重试。`,
+          commands: ['aap status --json'],
+        };
+
+    const output = {
+      scale,
+      scaleStrategy,
+      totalDurationMs: Date.now() - startedAt,
+      workflow: selectedWorkflowId,
+      reasons: recommendationReasons,
+      autoAccepted,
+      winner: {
+        index: winnerRaw.index,
+        taskId: winnerRaw.taskId,
+        status: winnerDetail?.task.status ?? winnerRaw.status,
+        score: winnerRaw.score,
+        durationMs: winnerRaw.durationMs,
+        perspective: winnerRaw.perspective,
+        ...(winnerRaw.previewSummary !== null ? { previewSummary: winnerRaw.previewSummary } : {}),
+      },
+      archivedLosers,
+      candidates: ranked.map(c => ({
+        index: c.index,
+        taskId: c.taskId,
+        status: c.taskId === winnerRaw.taskId && winnerDetail ? winnerDetail.task.status : c.status,
+        score: c.score,
+        durationMs: c.durationMs,
+        failedSteps: c.failedSteps,
+        extraAttempts: c.extraAttempts,
+        archived: archivedLosers.includes(c.taskId),
+        perspective: c.perspective,
+        ...(c.error ? { error: c.error } : {}),
+      })),
+      ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
+      ...(reportFile ? { reportFile } : {}),
+      nextAction,
+      ...(winnerDetail ? { detail: winnerDetail } : {}),
+    };
+
+    const lines = [
+      `并发缩放交付完成（${scale} 路 · 策略：${scaleStrategy} · 工作流：${selectedWorkflowId}）`,
+      `胜出候选：#${winnerRaw.index} ${winnerRaw.taskId}（${winnerDetail?.task.status ?? winnerRaw.status} · 得分 ${winnerRaw.score}${autoAccepted ? ' · 已自动验收' : ''}）`,
+      renderTable(
+        ['候选', '任务ID', '状态', '得分', '耗时(ms)', '失败步', '已归档'],
+        ranked.map(c => [
+          `#${c.index}${c.taskId === winnerRaw.taskId ? ' ★' : ''}`,
+          shortId(c.taskId, 12),
+          c.taskId === winnerRaw.taskId && winnerDetail ? winnerDetail.task.status : c.status,
+          String(c.score),
+          String(c.durationMs),
+          String(c.failedSteps),
+          archivedLosers.includes(c.taskId) ? '是' : '-',
+        ]),
+      ),
+      ...(reportFile ? [`\n胜出者交付报告已落盘：${reportFile}`] : []),
+      `\n下一步（${nextAction.kind}）：${nextAction.summary}`,
+      ...nextAction.commands.map(cmd => `  $ ${cmd}`),
+    ];
+    emitResult(ctx, output, lines.join('\n'));
+    return;
+  }
+
+  const idempotencyKey = baseIdempotencyKey;
 
   const created = await ctx.client.createTask(
     { workflow: selectedWorkflowId, title, input, goal },

@@ -83,8 +83,10 @@ aap capabilities --json
 # 0.5 预览自动推荐的工作流与构造的输入（不实际派单）
 aap run "<目标描述>" --dry-run --json
 
-# 1. 一键派单并等待进入待验收/终态（支持 --preset / --spec 复用高频配方，需要自动收口时加 --auto-accept）
+# 1. 一键派单并等待进入待验收/终态（支持 --preset / --spec 复用高频配方，--scale N 开启高并发 Best-of-N/竞速缩放，--auto-accept 自动收口）
 aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过" --json
+aap run "<高难度目标>" --scale 3 --scale-strategy best --auto-accept --json   # 并发 3 路差异化探索，客观打分择优并自动归档落选候选
+aap run "<蜂群高可靠交付>" --workflow agent.swarm-delivery.v1 --json          # 3 路正交并行评审（正确性/安全规范/跨模型契约）
 aap batch --from ./tasks.json --concurrency 3 --auto-accept --json
 aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
 aap preset capture my-flow --from-task <taskId> --json   # 从成功交付的任务一键提炼可复用预设

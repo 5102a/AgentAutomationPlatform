@@ -28,6 +28,7 @@ function tokenize(text: string): string[] {
 }
 
 const TRACE_SIGNAL = /\b(trace|latency|bottleneck|retry|fallback|backupt3|p95)\b|轨迹|根因|慢节点|降级|自迭代/i;
+const SWARM_SIGNAL = /\b(swarm|parallel|multi-review|high-assurance|critical|security-audit)\b|蜂群|多视角|高可靠|并发评审|并行评审|高并发/i;
 const QUICK_FIX_SIGNAL = /\b(fix|bug|typo|hotfix|patch|lint|quick|small|tweak)\b|修复|小改|快速|补丁|微调|边界校验|报错/i;
 const COMPLEX_DELIVERY_SIGNAL = /\b(architect|design|refactor|feature|migrate|cross-module|review|delivery|end-to-end|e2e)\b|重构|架构|新增|设计|独立评审|多模块|跨服务|端到端|完整交付/i;
 const GENERAL_TASK_SIGNAL = /\b(research|report|summary|summarize|brief|analyze|analysis|document|doc|plan|audit|jsonl|data)\b|调研|报告|摘要|总结|分析|文档|方案|审计|整理|泛任务/i;
@@ -42,6 +43,7 @@ export function recommendWorkflows(
   const trimmedGoal = goal.trim();
   const goalTokens = new Set(tokenize(trimmedGoal));
   const hasTrace = TRACE_SIGNAL.test(trimmedGoal);
+  const hasSwarm = SWARM_SIGNAL.test(trimmedGoal);
   const hasQuick = QUICK_FIX_SIGNAL.test(trimmedGoal);
   const hasComplex = COMPLEX_DELIVERY_SIGNAL.test(trimmedGoal);
   const hasGeneral = GENERAL_TASK_SIGNAL.test(trimmedGoal);
@@ -57,11 +59,15 @@ export function recommendWorkflows(
       score += 45;
       reasons.push('目标涉及 Trace 根因诊断或流程优化');
     }
+    if (hasSwarm && /swarm|蜂群|并行评审|多视角/.test(haystack)) {
+      score += 48;
+      reasons.push('目标需要高并发蜂群多视角并行评审');
+    }
     if (hasGeneral && /general|brief|summary|jsonl|泛任务|通用|摘要|调研/.test(haystack)) {
       score += 38;
       reasons.push('目标偏向泛任务/分析/总结/文档类交付');
     }
-    if (hasQuick && !hasComplex && /quick|fast|单节点|快速/.test(haystack)) {
+    if (hasQuick && !hasComplex && !hasSwarm && /quick|fast|单节点|快速/.test(haystack)) {
       score += 35;
       reasons.push('目标为局部快速修复，适合单节点闭环工作流');
     }

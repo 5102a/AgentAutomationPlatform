@@ -283,7 +283,12 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
   const sharedSnapshots = await loadWorkflowSnapshots({ localDir: null, extraCatalogFile: null });
   assert.deepEqual(
     sharedSnapshots.map(item => item.key),
-    [QUICK_FIX, CODE_DELIVERY, 'agent.general-delivery.v1', 'agent.trace-optimize.v1'],
+    [QUICK_FIX, CODE_DELIVERY, 'agent.general-delivery.v1', 'agent.swarm-delivery.v1', 'agent.trace-optimize.v1'],
+  );
+  const swarmDelivery = sharedSnapshots.find(item => item.key === 'agent.swarm-delivery.v1')!;
+  assert.deepEqual(
+    swarmDelivery.nodes.find(n => n.key === 'accept')?.needs,
+    ['swarm-review-correctness', 'swarm-review-security', 'swarm-review-contract'],
   );
 
   const temp = await realpath(await mkdtemp(join(tmpdir(), 'aap-wf-layers-')));

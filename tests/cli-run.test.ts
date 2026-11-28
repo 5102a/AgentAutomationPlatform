@@ -610,3 +610,107 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('aap run --scale（Best-of-N 择优与 Race 竞速）及 agent.swarm-delivery.v1 推荐', async () => {
+  // 1. 蜂群工作流自动推荐命中 agent.swarm-delivery.v1
+  const swarmRecIo = capture();
+  const swarmRecCode = await runCli(
+    ['workflow', 'recommend', '用蜂群多视角并行评审重构核心调度模块', '--local', '--json'],
+    { stdout: swarmRecIo.stdout, stderr: swarmRecIo.stderr },
+  );
+  assert.equal(swarmRecCode, 0, swarmRecIo.err);
+  const swarmRecJson = JSON.parse(swarmRecIo.out) as { recommended: { id: string } | null };
+  assert.equal(swarmRecJson.recommended?.id, 'agent.swarm-delivery.v1');
+
+  // 2. --scale 3 --scale-strategy best --auto-accept：候选 #1 失败，#2 review 有额外重试，#3 零重试且 readyToMerge 胜出并自动归档落选者
+  const workflows: WorkflowInfo[] = [
+    { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
+    { id: 'agent.swarm-delivery.v1', title: '蜂群并行评审高可靠交付', inputSchema: {}, goalSchema: {} },
+  ];
+  let seq = 0;
+  const acceptedIds: string[] = [];
+  const archivedIds: string[] = [];
+  const taskStates = new Map<string, TaskDetail>();
+
+  const scaleClient = {
+    async listWorkflows() { return workflows; },
+    async createTask(body: { title: string; workflow: string; input: Record<string, unknown> }) {
+      seq += 1;
+      const id = `00000000-0000-4000-8000-00000000000${seq}`;
+      if (seq === 1) {
+        taskStates.set(id, makeFakeTaskDetail({ id, title: body.title, status: 'failed' }));
+      } else if (seq === 2) {
+        taskStates.set(id, makeFakeTaskDetail({ id, title: body.title, status: 'review' }, {
+          steps: [{ id: 's2', version: 1, key: 'quick', status: 'done', attempt: 3, upstreamIds: [], error: null, output: null }],
+        }));
+      } else {
+        taskStates.set(id, makeFakeTaskDetail({ id, title: body.title, status: 'review' }));
+      }
+      return { id, status: 'queued', version: 1 };
+    },
+    async getTask(id: string) {
+      return taskStates.get(id)!;
+    },
+    async *watchTaskEvents(id: string) {
+      const detail = taskStates.get(id)!;
+      yield { seq: 1, version: 1, kind: detail.task.status === 'failed' ? 'task.failed' : 'task.review', at: '2026-11-28T00:01:00.000Z', data: {} };
+    },
+    async getTaskPreview(id: string) {
+      const ready = id.endsWith('3');
+      return {
+        contentType: 'application/json',
+        bytes: new TextEncoder().encode(JSON.stringify({ readyToMerge: ready, summary: `preview-${id.slice(-1)}` })),
+      };
+    },
+    async decideTask(id: string) {
+      acceptedIds.push(id);
+      const prev = taskStates.get(id)!;
+      taskStates.set(id, { ...prev, task: { ...prev.task, status: 'delivered' } });
+      return { id, status: 'delivered', version: 1 };
+    },
+    async archiveTask(id: string) {
+      archivedIds.push(id);
+      return { id, status: 'archived', archivedAt: '2026-11-28T00:02:00.000Z' };
+    },
+  } as unknown as AapClient;
+
+  // dry-run 预览 3 路缩放
+  const dryIo = capture();
+  const dryCode = await runCli(
+    ['run', '修复并发锁竞争问题', '--scale', '3', '--scale-strategy', 'best', '--dry-run', '--json'],
+    { client: scaleClient, stdout: dryIo.stdout, stderr: dryIo.stderr },
+  );
+  assert.equal(dryCode, 0, dryIo.err);
+  const dryJson = JSON.parse(dryIo.out) as { scale: number; scaleStrategy: string; candidates: Array<{ index: number }> };
+  assert.equal(dryJson.scale, 3);
+  assert.equal(dryJson.scaleStrategy, 'best');
+  assert.equal(dryJson.candidates.length, 3);
+
+  // best 策略自动择优 #3，自动 accept #3 并归档 #1 和 #2
+  const bestIo = capture();
+  const bestCode = await runCli(
+    ['run', '修复并发锁竞争问题', '--scale', '3', '--scale-strategy', 'best', '--auto-accept', '--json'],
+    { client: scaleClient, stdout: bestIo.stdout, stderr: bestIo.stderr },
+  );
+  assert.equal(bestCode, 0, bestIo.err);
+  const bestJson = JSON.parse(bestIo.out) as {
+    scale: number;
+    autoAccepted: boolean;
+    winner: { index: number; taskId: string; status: string };
+    archivedLosers: string[];
+    candidates: Array<{ index: number; score: number }>;
+  };
+  assert.equal(bestJson.scale, 3);
+  assert.equal(bestJson.autoAccepted, true);
+  assert.equal(bestJson.winner.index, 3);
+  assert.equal(bestJson.winner.status, 'delivered');
+  assert.deepEqual(acceptedIds, ['00000000-0000-4000-8000-000000000003']);
+  assert.equal(bestJson.archivedLosers.length, 2);
+  assert.equal(archivedIds.length, 2);
+
+  // 非法参数边界拦截
+  const badScaleIo = capture();
+  assert.equal(await runCli(['run', '测试', '--scale', '9', '--json'], { client: scaleClient, stdout: badScaleIo.stdout, stderr: badScaleIo.stderr }), 2);
+  const badStratIo = capture();
+  assert.equal(await runCli(['run', '测试', '--scale', '2', '--scale-strategy', 'invalid', '--json'], { client: scaleClient, stdout: badStratIo.stdout, stderr: badStratIo.stderr }), 2);
+});
