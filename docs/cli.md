@@ -57,72 +57,19 @@ aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope
 aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
-aap audit [--max-lines N] [--json]
 aap version [--local | --all] [--json]
 aap update [status | check | apply | rollback] [options] [--json]
-aap trace [list | analyze] [--source workflow|browser|desktop|all] [--days N] [--limit N] [--emit-plan <file.json>] [--plan-workflow <id>] [--json]
+aap trace [list | analyze] [--source workflow|browser|desktop|all] [--days N] [--limit N] [--json]
 aap observability [--json]
 aap workbench [--json]
 aap workflow list [--local|--all] [--json]
 aap workflow show <workflowId> [--local] [--json]
 aap workflow recommend "<目标描述>" [--local] [--json]
-aap workflow route "<目标描述>" [--workflow <id>] [--json]
 aap workflow scaffold <id> [--template quick|general|standard] [--title <标题>] [--out <file.json>] [--install] [--json]
 aap workflow validate <file.json> [--json]
 ```
 
 > `aap status` 按 Workflow 分组，每张任务单占一行，横排当前版本的全部步骤（`●` 执行中、`○` 未开始、`✓` 完成、`✗` 失败）。指定任务 ID 可展开委派树、步骤 DAG 和 Trace。终端总览默认最多显示 50 张任务单，`--json` 默认 5 张。两者均可用 `--limit` 指定数量。
-
-#### 智能路由与 Provider 降级链诊断：`aap workflow route`
-
-```text
-aap workflow route "<目标描述>" [--workflow <id>] [--json]
-```
-
-纯离线命令（不连接服务端、不派单、不写文件），读取本机合并工作流目录（内置共享 + `~/.local/share/aap/workflows/`）与本机 T3 设置，回答「这个目标会落到哪个工作流、它每个节点用哪个实例、换绑前缺什么」：
-
-1. **选工作流**：传目标描述时调用 `recommendWorkflows` 排序；传 `--workflow <id>` 时显式指定并覆盖自动推荐，若同时给了目标，`reasons` 会记下「自动推荐为 X，已按显式指定覆盖」。显式指定只在本机目录中查找，已禁用的工作流也能诊断（`workflowEnabled=false`）。
-2. **展开 DAG**：逐个节点解析阶段 Provider，再按与 `compileDeliveryCatalog` 一致的绑定规则取降级链：节点显式 `t3` / `backupT3` 优先，否则回落到 Provider 的 `defaultT3` / `backupT3`；按 `key@revision` 去重并保持主链在前。
-3. **核对实例**：读取 `T3CODE_HOME`（默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，`enabled !== false` 视为就绪（与 `aap doctor` 的 `t3-providers` 检查共用同一份解析层）。
-
-`--json` 回执字段：
-
-| 字段 | 说明 |
-| --- | --- |
-| `goal` / `workflow` / `workflowTitle` / `workflowSource` / `workflowEnabled` | 目标原文、选中的工作流与来源（`builtin` / `local` / `override`） |
-| `reasons` | 推荐或显式指定与覆盖的判定理由 |
-| `ready` | 全部节点链上实例均已就绪且无未解析引用；设置文件缺失时恒为 `false` |
-| `missingInstances` | 引用了但本机未启用（或不存在）的实例名，按名称排序 |
-| `unresolvedRefs` | 目录中找不到对应定义的 `key@revision`（Provider 或 T3 定义缺失） |
-| `settingsPath` / `instancesConfigured` | 实际读取的 settings.json 路径，以及是否真的读到 `providerInstances` |
-| `nodes[].key` / `stage` / `providerKey` / `chain[]` | 节点标识、阶段、阶段 Provider 参考号与降级链 |
-| `chain[].key` / `instance` / `model` / `effort` / `role` / `instanceReady` | T3 参考号、实例名、模型、思考强度、`primary`/`backup` 与实例就绪状态 |
-
-退出码：目标为空且未传 `--workflow`、指定的工作流不存在、或目录中没有可路由的已启用工作流，一律按用法错误退出 `2`；正常诊断（含 `ready=false`）退出 `0`，缺失项从回执读取而不是看退出码。
-
-#### Trace 分析到自改进派单：`aap trace analyze --emit-plan <file.json>`
-
-`aap trace analyze` 只诊断不行动，真正的闭环要有人把结论翻译成 `aap deliver` 的 DAG 计划。`--emit-plan` 把这一步固化下来：
-
-```bash
-aap trace analyze --days 7 --emit-plan ./.local/trace-deliver-plan.json --json
-aap deliver --plan ./.local/trace-deliver-plan.json --integrate --json
-```
-
-计划基于与分析完全相同的记录集合（同样受 `--source` / `--days` / `--workflow` / `--status` 过滤）；MCP 轨迹的失败聚类以工具名作为 `stepKey`。生成过程不连接服务端、不派单。
-
-| 维度 | 规则 |
-| --- | --- |
-| 节点来源 | 依次取**高频失败根因**（`topFailureReasons`，按次数降序）→ **慢工作流**（`slowSteps`，P95 ≥ 300s）→ **backup 降级热点**（同一 Provider/模型降级 ≥ 2 次） |
-| 节点数量 | 最多 3 个，`id` 依次为 `fix-1..fix-N`，节点间无依赖（可并行），每个高频问题单独成节点 |
-| 节点内容 | `title` 指出问题；`goal` 写明问题证据（次数、步骤、样本任务短 ID、最近错误）与最小可行修复方向；`acceptance` 给出可核对判据 |
-| 工作流 | 缺省 `agent.code-quick-fix.v1`，可用 `--plan-workflow <id>` 覆盖 |
-| 空分析兜底 | 无失败聚类、无慢工作流、无降级热点时生成**一个**「基线巡检与性能基线巩固」节点，保证产物始终是合法计划 |
-| 合法性 | 生成结果经 `validateDeliverPlan` 校验后才落盘；`--emit-plan` 自动递归创建父目录 |
-| 回执 | `--json` 额外带 `emittedPlanFile`（绝对路径）与 `emittedPlan`（完整计划对象），其余分析字段不变 |
-| 退出码 | `--emit-plan` 为空（含只写标志不带值）按用法错误退出 `2`，且不会先跑分析 |
-
-`src/cli/trace-plan.ts` 同时导出 `topFailureReasons` / `slowSteps` / `providerBackupFailures`，供脚本直接消费分析结论而不解析终端文本。
 
 #### 经验记忆库：自动注入与收口提炼
 
@@ -267,42 +214,6 @@ aap memory compact --scope AgentAutomationPlatform --threshold 0.75 --json
 | 已启用工作流未引用任何 `t3Providers` | OK | 提示未引用及本机可用实例数 |
 
 该项只产出 OK/WARN：不进入 `report.ok` 判定，也不改变 doctor 退出码。要换绑实例，用 `aap workflow add` 覆盖对应 `t3Providers`（同 `key@revision` 覆盖），或直接在 T3 Code 中启用缺失实例。
-
-#### 架构漂移与收敛性审计：`aap audit`
-
-```text
-aap audit [--max-lines N] [--json]
-```
-
-纯离线读取目标仓库源码（默认 AAP 仓库根，可用 `AAP_REPO_ROOT` 覆盖）与本机记忆库，把「架构是否漂移、是否还在收敛」变成一条可脚本化的量化结论。不连接 AAP 服务，不自动修复。
-
-JSON 回执结构：
-
-```json
-{
-  "ok": false,
-  "score": 90,
-  "status": "warning",
-  "repoRoot": "<绝对路径>",
-  "maxLines": 800,
-  "checks": [{ "name": "core-purity", "status": "ok", "summary": "...", "metrics": {} }],
-  "oversizedFiles": [{ "path": "src/cli/update-engine.ts", "lines": 1264 }]
-}
-```
-
-五项检查与判定口径：
-
-| 检查项 | 范围 | 规则 | 违规级别 |
-| --- | --- | --- | --- |
-| `core-purity` | `packages/core/src/**/*.ts` | 只允许 `node:` 标准库与相对导入 | 红线 fail |
-| `sdk-purity` | `packages/sdk/src/**/*.ts` | 不得导入任何 `node:` 内置模块 | 红线 fail |
-| `cli-layering` | `src/cli/**/*.ts` | 不得直接导入 `pg`、`src/postgres/`、`src/server/` | 红线 fail |
-| `file-complexity` | `src/cli/**/*.ts` + `packages/*/src/*.ts` | 统计文件数、平均/最大行数与超 `--max-lines` 清单 | warn |
-| `memory-health` | 本机记忆库 | 总条数 ≤ 150 且噪声（`failureHits >= 2 && successHits === 0`）为 0 | warn |
-
-评分：100 分起扣，任一红线 fail 扣 35 分并使 `status=drifted`、`ok=false`；每项 warn 扣 10 分（有 warn 无 fail 时 `status=warning`、`ok=true`）；全 ok 为 `convergent`、100 分、`ok=true`。`--max-lines` 默认 800，非正数或非整数按用法错误退出 2。
-
-退出码 `0` 只表示审计执行成功；是否漂移请读 `status` / `ok`（与 `aap doctor` 同型），便于 CI 按结论分流而不是把审计结果当成进程故障。
 
 ### 2. 任务全生命周期
 

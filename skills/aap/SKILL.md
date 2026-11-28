@@ -1,6 +1,6 @@
 ---
 name: aap
-description: AAP（Agent Automation Platform）产品使用指南：当需要使用 AAP Browser MCP（aap_browser_use：browser_profiles/extract/inspect/task/guide/trace）、AAP Computer Use MCP（aap_computer_use：desktop_windows/inspect/act/task/guide/trace）、通过 aap CLI 派发/观测/验收工作流任务、执行 aap doctor 体检、aap audit 架构审计、aap trace 跨端分析，或执行 aap update 版本检查、热更新与回滚时加载。
+description: AAP（Agent Automation Platform）产品使用指南：当需要使用 AAP Browser MCP（aap_browser_use：browser_profiles/extract/inspect/task/guide/trace）、AAP Computer Use MCP（aap_computer_use：desktop_windows/inspect/act/task/guide/trace）、通过 aap CLI 派发/观测/验收工作流任务、执行 aap doctor 体检、aap trace 跨端分析，或执行 aap update 版本检查、热更新与回滚时加载。
 ---
 
 # AAP 产品使用指南
@@ -138,7 +138,6 @@ aap task retry <taskId> --wait --json
 
 # 2. 或按需显式走细粒度分步闭环
 aap workflow recommend "<目标描述>" --local --json
-aap workflow route "<目标描述>" --json                 # 离线：推荐工作流 + 展开全部节点降级链 + 比对本机 T3 实例
 aap workflow list --json
 aap workflow show <workflowId> --json
 aap task submit --workflow <workflowId> --title "<标题>" --input '<JSON>' --wait --timeout-ms 300000 --json
@@ -153,8 +152,6 @@ aap task decide <taskId> --decision accept --json
 常用运维与全链路诊断：
 - `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制、GitHub 认证与 `t3-providers` 实例一致性；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap doctor` 的 `t3-providers` 项读取 `T3CODE_HOME`（默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，比对已启用工作流引用的 `t3Providers.instance`；缺失或未启用时输出 WARN 并列出本机可用实例名与映射建议，齐备时 OK。该项只产出 OK/WARN，不改变 doctor 退出码；设置文件缺失时如实 WARN。
-- `aap audit [--max-lines N] [--json]`：**纯离线**架构健康度与收敛性量化审计（不连服务端、不自动修复）。扫描目标仓库（默认 AAP 仓库根，`AAP_REPO_ROOT` 可覆盖）与本机记忆库，输出 `{ ok, score(0..100), status(convergent|warning|drifted), checks[], oversizedFiles[] }`，五项检查：`core-purity`（`packages/core/src` 只允许 `node:` 与相对导入，红线）、`sdk-purity`（`packages/sdk/src` 禁 `node:`，红线）、`cli-layering`（`src/cli` 禁 `pg` / `src/postgres/` / `src/server/`，红线）、`file-complexity`（CLI 与各包源文件的行数分布与超 `--max-lines` 清单，默认 800）、`memory-health`（记忆库总条数 ≤ 150 且 `failureHits >= 2 && successHits === 0` 噪声为 0）。评分 100 起扣：红线 fail 扣 35 且 `status=drifted`/`ok=false`；每项 warn 扣 10（无 fail 时 `warning`/`ok=true`）；全 ok 为 `convergent` 100 分。`--max-lines` 非正数或非整数退出 `2`；审计结论只看 `status`/`ok`，进程退出码 `0` 表示审计本身执行成功。定期跑它可在架构漂移扩散前先看到分数变化。
-- `aap workflow route "<目标>" [--workflow <id>] --json`：**纯离线**路由与降级链诊断（不连服务端、不派单）。按目标描述从本机合并目录推荐工作流（或 `--workflow` 显式指定并覆盖推荐），展开该工作流全部 DAG 节点及其绑定的 `defaultT3` + `backupT3` 降级链（实例名、模型、思考强度、`primary`/`backup`，节点显式 `t3`/`backupT3` 优先，规则与 `compileDeliveryCatalog` 一致），比对本机 T3 `providerInstances` 后输出 `goal` / `workflow` / `reasons` / `ready` / `missingInstances` / `unresolvedRefs` / `settingsPath` / `instancesConfigured` / `nodes[{key,stage,providerKey,chain[{key,instance,model,effort,role,instanceReady}]}]`。派单前先用它判断「这个目标会落到哪个工作流、缺哪个实例，要不要先 `aap workflow add` 换绑」；目标为空且未传 `--workflow`、或工作流不存在按用法错误退出 `2`，诊断本身（即使 `ready=false`）退出 `0`。
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap memory list | add | learn --from-task <taskId> | search | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold 0.5..0.95] [--dry-run] | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run` 与 `aap deliver` **默认**在收口后自动提炼并回写正负反馈权重（`--no-learn` 关闭）。`prune` 淘汰 `failureHits >= 2 且 successHits === 0` 的噪声经验，并按 `--max-entries N` 把其余条目裁到容量上限；`--dry-run` 只返回 `removedIds` / `remaining` 不落盘。`compact` 语义归并近似经验：只在同一 `scope` 且同状态维度（`[成功]` / `[失败]` / 通用互不跨状态合并）内比较，相似度取 `pattern+tags` 词元集合的 Jaccard（中文按二元组、英文按词），`>= --threshold`（默认 `0.65`，允许 `0.5..0.95`，非法退出 `2`）归并到同簇代表条目（优先 `successHits` 高 → `hitCount` 高 → `updatedAt` 新），并累加 `hitCount`/`successHits`/`failureHits`、去重合并 `tags`；回执 `mergedGroups` / `removedCount` / `remaining` / `groups[{keptId,mergedIds,similarity}]`，`--dry-run` 只预览不落盘。长期自学习应先 `prune` 清噪声再 `compact` 收敛，避免重复经验挤满 200 条容量。
 - `aap preset list | show <name> | save <name> (--from <file.json> | --spec <json> | --from-plan <plan.json|->) | capture <name> --from-task <taskId> | remove <name>`：本机可复用预设库，分两类——单任务配方（`aap run --preset`）与 DAG 计划预设（`aap deliver --preset`，由 `--from-plan` 固化的 `deliverPlan`）。`list` / `show` 用 `kind`（`single` / `dag`）标注类型，表格显示「单任务」/「DAG计划」。
@@ -167,7 +164,7 @@ aap task decide <taskId> --decision accept --json
 - `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
 - `aap service start | stop | restart | check-config --json`：启停或一键重启本机 AAP 服务。
-- `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 [--emit-plan <file.json>] [--plan-workflow <id>] --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议。`--emit-plan <file.json>` 把高频失败根因、慢工作流（P95 ≥ 300s）与 backup 降级热点翻译成可直接 `aap deliver --plan <file.json>` 执行的合法 DAG 计划（最多 3 个节点，`id` 为 `fix-1..fix-N`，节点工作流缺省 `agent.code-quick-fix.v1` 可用 `--plan-workflow` 覆盖，无异常时生成一个基线巡检与性能基线巩固节点），自动递归建父目录；回执带 `emittedPlanFile` 与 `emittedPlan`，空路径退出 `2`。也可以直接派发 `agent.trace-optimize.v1` 做定期自迭代。
+- `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议；可直接派发 `agent.trace-optimize.v1` 进行定期自迭代。
 
 ### 工作流目录管理与创建自定义本地 Workflow
 
@@ -180,7 +177,6 @@ AAP 工作流采用**两层目录**，安装 `aap` 后开箱即用：
 ```bash
 aap workflow list --local
 aap workflow show <workflowId> --local
-aap workflow route --workflow <workflowId> --json   # 离线查看该工作流全部节点绑定哪个 T3 实例、缺哪些
 aap workflow disable agent.code-delivery.v1
 aap workflow enable agent.code-delivery.v1
 aap workflow scaffold local.my-flow.v1 --template general --title "自定义泛任务" --install --json
@@ -203,7 +199,6 @@ AAP 的 CLI、MCP（含 `aap_browser_use` 与 `aap_computer_use`）、Chrome 扩
 ```bash
 aap version --local              # 离线查看全部组件当前版本与激活快照
 aap doctor                       # 一键体检全链路健康状态
-aap audit --json                 # 离线架构健康度与收敛性量化审计（0..100 分）
 aap update check                 # 检查 GitHub Releases 最新版本及差异
 aap update --client all          # 一键校验 SHA-256、升级全部组件并接入 MCP 热重载入口
 aap update --only mcp,skill      # 仅更新指定组件（cli,mcp,extension,native-host,skill）

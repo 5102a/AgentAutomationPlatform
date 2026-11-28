@@ -1,4 +1,4 @@
-import { mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
@@ -10,15 +10,13 @@ import {
 } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
-import { buildDeliverPlanFromTraceAnalysis, TRACE_PLAN_DEFAULT_WORKFLOW } from '../trace-plan.ts';
 
 /**
  * 零第三方依赖的 AAP Trace 归档浏览与根因/流程优化分析命令域：
  * - `aap trace list [--dir <path>] [--workflow <id>] [--status <st>] [--limit N] [--json]`
- * - `aap trace analyze [--dir <path>] [--days N] [--workflow <id>] [--json] [--emit-plan <file.json>]`
+ * - `aap trace analyze [--dir <path>] [--days N] [--workflow <id>] [--json]`
  *
  * 读取 `~/.local/share/aap/traces/dev/`（或 `AAP_TRACE_ARCHIVE_ROOT` / `--dir`）下的脱敏 Trace 快照。
- * `--emit-plan` 把分析结论翻译成可直接 `aap deliver --plan` 执行的 DAG 计划（见 `src/cli/trace-plan.ts`）。
  */
 
 interface ArchivedTraceStep {
@@ -457,25 +455,6 @@ export async function runTraceCommand(
   const workflowFilter = flagString(args, 'workflow');
   const statusFilter = flagString(args, 'status');
 
-  // --emit-plan <file.json>：把分析结论翻译成可直接 `aap deliver --plan` 执行的 DAG 计划。
-  // 取值在扫描归档之前校验，空值按用法错误（exit=2）处理，不先跑分析再失败。
-  let planPath: string | undefined;
-  let planWorkflow: string | undefined;
-  if (sub === 'analyze') {
-    planPath = flagString(args, 'emit-plan', 'JSON 计划文件路径')?.trim();
-    if (args.flags['emit-plan'] !== undefined && !planPath) {
-      throw new CliUsageError(
-        '--emit-plan 需要非空的 JSON 文件路径，示例：--emit-plan ./.local/trace-deliver-plan.json',
-      );
-    }
-    planWorkflow = flagString(args, 'plan-workflow', '工作流 ID')?.trim();
-    if (args.flags['plan-workflow'] !== undefined && !planWorkflow) {
-      throw new CliUsageError(
-        `--plan-workflow 需要非空的工作流 ID，缺省为 ${TRACE_PLAN_DEFAULT_WORKFLOW}。`,
-      );
-    }
-  }
-
   let records: ArchivedTraceRecord[] = [];
   if (source === 'workflow' || source === 'all') {
     records.push(...await readArchivedTraces(archiveRoot));
@@ -551,19 +530,6 @@ export async function runTraceCommand(
     for (const rec of report.recommendations) {
       lines.push(`- ${rec}`);
     }
-
-    if (planPath) {
-      const emittedPlan = buildDeliverPlanFromTraceAnalysis(report, {
-        ...(planWorkflow ? { workflow: planWorkflow } : {}),
-      });
-      const absPlanPath = resolve(planPath);
-      await mkdir(dirname(absPlanPath), { recursive: true });
-      await writeFile(absPlanPath, `${JSON.stringify(emittedPlan, null, 2)}\n`, 'utf8');
-      lines.push(`\n已生成自改进交付计划：${absPlanPath}（${emittedPlan.nodes.length} 个节点，可直接 aap deliver --plan 执行）`);
-      emitResult(ctx, { ...report, emittedPlanFile: absPlanPath, emittedPlan }, lines.join('\n'));
-      return;
-    }
-
     emitResult(ctx, report, lines.join('\n'));
     return;
   }
