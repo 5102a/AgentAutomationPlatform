@@ -43,7 +43,8 @@ export async function list() {
         (platforms !== undefined && (!Array.isArray(platforms) || platforms.some(platform => typeof platform !== 'string')))) {
       throw new Error(`MCP 登记格式无效：${directory.name}/mcp.json`);
     }
-    const file = await realpath(join(location, entry));
+    const stableEntry = join(location, entry);
+    const file = await realpath(stableEntry);
     const directoryPath = await realpath(location);
     if (!file.startsWith(directoryPath + sep) || !await isFile(file)) {
       throw new Error(`MCP 入口不在登记目录内：${directory.name}`);
@@ -53,7 +54,7 @@ export async function list() {
       if (names.has(registeredName)) throw new Error(`MCP 名称重复：${registeredName}`);
       names.add(registeredName);
     }
-    registry.push({ name, version, legacyName, description, entry: file, location,
+    registry.push({ name, version, legacyName, description, entry: stableEntry, realEntry: file, location,
       supported: !platforms || platforms.includes(process.platform) });
   }
   return registry.sort((a, b) => a.name.localeCompare(b.name));
@@ -80,9 +81,14 @@ function ensureSupported(server) {
   if (!server.supported) throw new Error(`当前平台不支持 MCP ${server.name}。`);
 }
 
-export async function config(server, env) {
+export async function config(server, env = process.env) {
   ensureSupported(server);
-  return { mcpServers: { [server.name]: await stdio([server.entry], env) } };
+  const supervisor = join(root, 'supervisor.mjs');
+  const useDirect = env?.AAP_MCP_DIRECT === '1';
+  const entryArgs = !useDirect && await isFile(supervisor)
+    ? [supervisor, server.name, server.entry]
+    : [server.entry];
+  return { mcpServers: { [server.name]: await stdio(entryArgs, env) } };
 }
 
 async function npmCli(env) {

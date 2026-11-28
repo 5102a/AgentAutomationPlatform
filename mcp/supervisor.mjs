@@ -1,0 +1,482 @@
+#!/usr/bin/env node
+/**
+ * AAP MCP 热重载常驻外壳（Supervisor Shim）。
+ *
+ * 架构：
+ *   AI Client ◄──(永不断开的 stdio JSON-RPC)──► supervisor.mjs ◄──(内部子进程 stdio)──► Worker (真实 MCP)
+ *
+ * 能力：
+ * 1. 保持与 AI 客户端的 stdio 管道永不断开，缓存并代为重放 MCP initialize 握手；
+ * 2. 自动检测入口真实路径（current symlink 切换）、.generation 标记文件或入口 mtime 变化；
+ * 3. 在途请求保护（Drain-then-Reload）：有在途调用时等待完成后再切换，空闲时立即热切；
+ * 4. 新 Worker 就绪后自动对比 tools/list 摘要，变化时推送标准 notifications/tools/list_changed；
+ * 5. 全程零第三方依赖，Windows 子进程严格设置 windowsHide: true。
+ */
+
+import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { watch } from 'node:fs';
+import { readFile, realpath, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
+
+const serverName = process.argv[2]?.trim();
+const rawEntryPath = process.argv[3]?.trim();
+
+if (!serverName || !rawEntryPath) {
+  process.stderr.write('Usage: node supervisor.mjs <server-name> <entry-path>\n');
+  process.exit(2);
+}
+
+const entryPath = resolve(rawEntryPath);
+const updateHome = process.env.AAP_UPDATE_HOME?.trim()
+  ? resolve(process.env.AAP_UPDATE_HOME.trim())
+  : join(homedir(), '.local', 'share', 'aap', 'updates');
+const generationFile = process.env.AAP_MCP_GENERATION_FILE?.trim()
+  ? resolve(process.env.AAP_MCP_GENERATION_FILE.trim())
+  : resolveGenerationFile(entryPath, updateHome);
+
+const WORKER_INIT_TIMEOUT_MS = Number(process.env.AAP_MCP_RELOAD_TIMEOUT_MS || 15_000);
+const WORKER_STOP_TIMEOUT_MS = 3_000;
+
+function resolveGenerationFile(targetEntry, home) {
+  // 若入口位于 <mcpRoot>/<dir>/<entry>.mjs，则同级父目录 <mcpRoot>/.generation 为默认标记文件；
+  // 否则回退到 <updateHome>/current/mcp/.generation。
+  const mcpRootCandidate = resolve(dirname(targetEntry), '..');
+  const defaultUpdateMcp = join(home, 'current', 'mcp');
+  const norm = p => (process.platform === 'win32' ? p.toLowerCase() : p);
+  if (norm(mcpRootCandidate) === norm(defaultUpdateMcp)) {
+    return join(defaultUpdateMcp, '.generation');
+  }
+  return join(mcpRootCandidate, '.generation');
+}
+
+function logInfo(message) {
+  process.stderr.write(`[aap-mcp-supervisor:${serverName}] ${message}\n`);
+}
+
+function writeClientMessage(msg) {
+  if (shuttingDown) return;
+  try {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
+  } catch {
+    // stdout 已关闭时忽略
+  }
+}
+
+async function computeTargetFingerprint() {
+  const realEntry = await realpath(entryPath).catch(() => entryPath);
+  const entryStat = await stat(realEntry).catch(() => null);
+  const genText = await readFile(generationFile, 'utf8').catch(() => '');
+  const mtime = entryStat ? `${Math.trunc(entryStat.mtimeMs)}:${entryStat.size}` : 'missing';
+  const genTrimmed = genText.trim();
+  return {
+    realEntry,
+    generation: genTrimmed,
+    fingerprint: `${realEntry}|${mtime}|${genTrimmed}`,
+  };
+}
+
+function hashTools(result) {
+  try {
+    const tools = Array.isArray(result?.tools) ? result.tools : [];
+    const normalized = tools
+      .map(t => ({ name: t.name, description: t.description ?? '', inputSchema: t.inputSchema ?? null }))
+      .sort((a, b) => String(a.name).localeCompare(String(b.name)));
+    return createHash('sha256').update(JSON.stringify(normalized)).digest('hex');
+  } catch {
+    return null;
+  }
+}
+
+// 运行态
+let shuttingDown = false;
+let worker = null;
+let workerFingerprint = null;
+let workerReady = false;
+let savedInitializeParams = null;
+let savedClientInitialized = false;
+let lastToolsHash = null;
+let reloadInProgress = null;
+let pendingReload = false;
+let internalSeq = 0;
+
+/** @type {Map<string, { resolve: (v: unknown) => void, reject: (e: Error) => void, timer: NodeJS.Timeout }>} */
+const internalPending = new Map();
+/** @type {Map<string | number, { id: string | number, method: string }>} */
+const clientInFlight = new Map();
+/** @type {Array<Record<string, unknown>>} */
+const queuedClientMessages = [];
+
+function createLineParser(onLine) {
+  let buffer = '';
+  return chunk => {
+    buffer += chunk.toString('utf8');
+    let idx;
+    while ((idx = buffer.indexOf('\n')) !== -1) {
+      const line = buffer.slice(0, idx).replace(/\r$/, '');
+      buffer = buffer.slice(idx + 1);
+      if (line.trim()) onLine(line);
+    }
+  };
+}
+
+function sendToWorker(targetWorker, msg) {
+  if (!targetWorker || targetWorker.killed || targetWorker.exitCode !== null) {
+    throw new Error('MCP worker is not running');
+  }
+  targetWorker.stdin.write(`${JSON.stringify(msg)}\n`);
+}
+
+function sendInternalRequest(targetWorker, method, params, timeoutMs = WORKER_INIT_TIMEOUT_MS) {
+  const id = `__aap_sup_${++internalSeq}`;
+  return new Promise((resolvePromise, rejectPromise) => {
+    const timer = setTimeout(() => {
+      internalPending.delete(id);
+      rejectPromise(new Error(`Internal worker request '${method}' timed out after ${timeoutMs}ms`));
+    }, timeoutMs);
+    timer.unref?.();
+    internalPending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer });
+    try {
+      sendToWorker(targetWorker, { jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) });
+    } catch (err) {
+      clearTimeout(timer);
+      internalPending.delete(id);
+      rejectPromise(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
+}
+
+async function stopWorker(targetWorker) {
+  if (!targetWorker || targetWorker.exitCode !== null || targetWorker.killed) return;
+  await new Promise(resolveStop => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(killTimer);
+      resolveStop();
+    };
+    const killTimer = setTimeout(() => {
+      try { targetWorker.kill('SIGKILL'); } catch {}
+      finish();
+    }, WORKER_STOP_TIMEOUT_MS);
+    killTimer.unref?.();
+    targetWorker.once('exit', finish);
+    try { targetWorker.stdin.end(); } catch {}
+    try { targetWorker.kill('SIGTERM'); } catch {}
+  });
+}
+
+function failInFlightRequests(reason) {
+  for (const [key, req] of clientInFlight.entries()) {
+    clientInFlight.delete(key);
+    writeClientMessage({
+      jsonrpc: '2.0',
+      id: req.id,
+      error: { code: -32000, message: reason },
+    });
+  }
+}
+
+function attachWorkerHandlers(child) {
+  const parseLine = createLineParser(line => {
+    let msg;
+    try {
+      msg = JSON.parse(line);
+    } catch {
+      return;
+    }
+    if (!msg || typeof msg !== 'object') return;
+
+    // 1. 内部握手/自检请求响应
+    if (typeof msg.id === 'string' && msg.id.startsWith('__aap_sup_')) {
+      const pending = internalPending.get(msg.id);
+      if (!pending) return;
+      internalPending.delete(msg.id);
+      clearTimeout(pending.timer);
+      if (msg.error) {
+        pending.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      } else {
+        pending.resolve(msg.result);
+      }
+      return;
+    }
+
+    // 2. 客户端请求响应
+    if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+      const req = clientInFlight.get(msg.id);
+      if (req) {
+        clientInFlight.delete(msg.id);
+        if (req.method === 'tools/list' && msg.result) {
+          lastToolsHash = hashTools(msg.result);
+        }
+      }
+      writeClientMessage(msg);
+      if (pendingReload && clientInFlight.size === 0 && !reloadInProgress && !shuttingDown) {
+        pendingReload = false;
+        void triggerReload('drained').catch(err => {
+          logInfo(`热重载失败（保留现状待下次重试）：${err.message}`);
+        });
+      }
+      return;
+    }
+
+    // 3. Worker 主动通知，直接透传给客户端
+    writeClientMessage(msg);
+  });
+
+  child.stdout.on('data', parseLine);
+
+  child.on('exit', (code, signal) => {
+    for (const [id, pending] of internalPending.entries()) {
+      internalPending.delete(id);
+      clearTimeout(pending.timer);
+      pending.reject(new Error(`Worker exited unexpectedly (code=${code}, signal=${signal})`));
+    }
+    if (worker === child) {
+      worker = null;
+      workerReady = false;
+      if (clientInFlight.size > 0) {
+        failInFlightRequests(`MCP worker '${serverName}' exited (code=${code}, signal=${signal}); retry will auto-restart.`);
+      }
+    }
+  });
+}
+
+async function spawnFreshWorker(target, replayHandshake) {
+  const child = spawn(process.execPath, [target.realEntry], {
+    stdio: ['pipe', 'pipe', 'inherit'],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      AAP_MCP_SUPERVISED: '1',
+      AAP_MCP_SERVER_NAME: serverName,
+      ...(target.generation ? { AAP_MCP_GENERATION: target.generation } : {}),
+    },
+  });
+  attachWorkerHandlers(child);
+
+  if (replayHandshake && savedInitializeParams) {
+    try {
+      await sendInternalRequest(child, 'initialize', savedInitializeParams);
+      if (savedClientInitialized) {
+        sendToWorker(child, { jsonrpc: '2.0', method: 'notifications/initialized' });
+      }
+      const toolsRes = await sendInternalRequest(child, 'tools/list', {}).catch(() => null);
+      const nextHash = toolsRes ? hashTools(toolsRes) : null;
+      const toolsChanged = Boolean(lastToolsHash && nextHash && nextHash !== lastToolsHash);
+      if (nextHash) lastToolsHash = nextHash;
+      return { child, toolsChanged };
+    } catch (err) {
+      await stopWorker(child);
+      throw err;
+    }
+  }
+
+  return { child, toolsChanged: false };
+}
+
+async function ensureWorkerStarted(replayHandshake) {
+  if (worker && workerReady && worker.exitCode === null && !worker.killed) return;
+  const target = await computeTargetFingerprint();
+  const { child } = await spawnFreshWorker(target, replayHandshake);
+  worker = child;
+  workerFingerprint = target.fingerprint;
+  workerReady = true;
+}
+
+async function triggerReload(reason) {
+  if (shuttingDown) return;
+  if (reloadInProgress) return reloadInProgress;
+  if (clientInFlight.size > 0) {
+    pendingReload = true;
+    return;
+  }
+
+  reloadInProgress = (async () => {
+    const target = await computeTargetFingerprint();
+    if (worker && workerReady && target.fingerprint === workerFingerprint) {
+      return;
+    }
+    const oldWorker = worker;
+    worker = null;
+    workerReady = false;
+
+    if (oldWorker) {
+      await stopWorker(oldWorker);
+    }
+
+    const { child, toolsChanged } = await spawnFreshWorker(target, Boolean(savedInitializeParams));
+    worker = child;
+    workerFingerprint = target.fingerprint;
+    workerReady = true;
+    logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
+    if (toolsChanged) {
+      writeClientMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+    }
+  })();
+
+  try {
+    await reloadInProgress;
+  } finally {
+    reloadInProgress = null;
+    flushQueuedMessages();
+  }
+}
+
+async function handleClientMessage(msg) {
+  if (!msg || typeof msg !== 'object') return;
+
+  // 记录 initialize 握手参数
+  if (msg.method === 'initialize') {
+    savedInitializeParams = msg.params ?? {};
+    if (reloadInProgress) await reloadInProgress.catch(() => {});
+    if (!worker || worker.exitCode !== null || worker.killed) {
+      const target = await computeTargetFingerprint();
+      const { child } = await spawnFreshWorker(target, false);
+      worker = child;
+      workerFingerprint = target.fingerprint;
+      workerReady = true;
+    }
+    if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+      clientInFlight.set(msg.id, { id: msg.id, method: 'initialize' });
+    }
+    sendToWorker(worker, msg);
+    return;
+  }
+
+  if (msg.method === 'notifications/initialized') {
+    savedClientInitialized = true;
+    if (reloadInProgress) await reloadInProgress.catch(() => {});
+    if (worker && worker.exitCode === null && !worker.killed) {
+      sendToWorker(worker, msg);
+    }
+    return;
+  }
+
+  // 若正在热重载，暂存消息待重载结束立即转发
+  if (reloadInProgress) {
+    queuedClientMessages.push(msg);
+    return;
+  }
+
+  // 空闲时在转发新请求前做一次轻量版本检测，实现“零延迟自动热切”
+  if (clientInFlight.size === 0) {
+    const target = await computeTargetFingerprint();
+    if (!worker || !workerReady || worker.exitCode !== null || worker.killed) {
+      await ensureWorkerStarted(Boolean(savedInitializeParams));
+    } else if (target.fingerprint !== workerFingerprint) {
+      await triggerReload('pre-request').catch(err => {
+        logInfo(`请求前热重载失败，尝试重新拉起：${err.message}`);
+      });
+      await ensureWorkerStarted(Boolean(savedInitializeParams));
+    }
+  } else {
+    const target = await computeTargetFingerprint();
+    if (target.fingerprint !== workerFingerprint) {
+      pendingReload = true;
+    }
+  }
+
+  if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+    clientInFlight.set(msg.id, { id: msg.id, method: String(msg.method ?? '') });
+  }
+  try {
+    sendToWorker(worker, msg);
+  } catch (err) {
+    if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+      clientInFlight.delete(msg.id);
+      writeClientMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: `Failed to dispatch to MCP worker: ${err instanceof Error ? err.message : String(err)}` },
+      });
+    }
+  }
+}
+
+function flushQueuedMessages() {
+  if (reloadInProgress || shuttingDown) return;
+  while (queuedClientMessages.length > 0 && !reloadInProgress) {
+    const next = queuedClientMessages.shift();
+    if (next) void handleClientMessage(next);
+  }
+}
+
+// 监听 .generation 所在目录，支持空闲时后台主动预热并推送 tools/list_changed
+let watchDebounce = null;
+const watchers = [];
+function startWatchers() {
+  const dirsToWatch = new Set([dirname(generationFile), dirname(entryPath)]);
+  for (const dir of dirsToWatch) {
+    try {
+      const w = watch(dir, { persistent: false }, () => {
+        if (shuttingDown) return;
+        clearTimeout(watchDebounce);
+        watchDebounce = setTimeout(async () => {
+          if (shuttingDown || !savedInitializeParams) return;
+          const target = await computeTargetFingerprint();
+          if (target.fingerprint === workerFingerprint) return;
+          if (clientInFlight.size > 0) {
+            pendingReload = true;
+            return;
+          }
+          await triggerReload('fs-watch').catch(err => {
+            logInfo(`后台监听热重载失败：${err.message}`);
+          });
+        }, 200);
+        watchDebounce.unref?.();
+      });
+      w.on('error', () => {});
+      watchers.push(w);
+    } catch {
+      // 目录尚未创建时忽略，请求前检测会自动兜底
+    }
+  }
+}
+
+startWatchers();
+
+let inboundChain = Promise.resolve();
+
+const parseClientLine = createLineParser(line => {
+  let msg;
+  try {
+    msg = JSON.parse(line);
+  } catch {
+    return;
+  }
+  inboundChain = inboundChain.then(() => handleClientMessage(msg)).catch(err => {
+    logInfo(`处理客户端消息失败：${err instanceof Error ? err.message : String(err)}`);
+    if (msg && Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+      clientInFlight.delete(msg.id);
+      writeClientMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+      });
+    }
+  });
+});
+
+process.stdin.on('data', parseClientLine);
+
+async function shutdown(code = 0) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  clearTimeout(watchDebounce);
+  for (const w of watchers) {
+    try { w.close(); } catch {}
+  }
+  if (worker) {
+    await stopWorker(worker);
+    worker = null;
+  }
+  process.exit(code);
+}
+
+process.stdin.on('end', () => { void shutdown(0); });
+process.stdin.on('close', () => { void shutdown(0); });
+process.on('SIGINT', () => { void shutdown(0); });
+process.on('SIGTERM', () => { void shutdown(0); });

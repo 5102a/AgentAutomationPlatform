@@ -18,7 +18,12 @@ test('the host catalog discovers the browser MCP across win32/darwin/linux', asy
   if (process.platform !== 'win32') {
     const rendered = await config(browser, process.env);
     assert.equal(rendered.mcpServers.aap_browser_use.command, process.execPath);
-    assert.deepEqual(rendered.mcpServers.aap_browser_use.args, [browser.entry]);
+    assert.equal(rendered.mcpServers.aap_browser_use.args.length, 3);
+    assert.match(rendered.mcpServers.aap_browser_use.args[0], /supervisor\.mjs$/);
+    assert.equal(rendered.mcpServers.aap_browser_use.args[1], 'aap_browser_use');
+    assert.equal(rendered.mcpServers.aap_browser_use.args[2], browser.entry);
+    const direct = await config(browser, { ...process.env, AAP_MCP_DIRECT: '1' });
+    assert.deepEqual(direct.mcpServers.aap_browser_use.args, [browser.entry]);
   }
   const computer = entries.find(entry => entry.name === 'aap_computer_use');
   assert.ok(computer);

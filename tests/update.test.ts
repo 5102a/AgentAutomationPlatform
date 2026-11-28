@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -18,6 +18,7 @@ import {
   compareSemver,
   planUpdate,
   rollbackUpdate,
+  syncCurrentMcpTree,
   type ReleaseManifest,
 } from '../src/cli/update-engine.ts';
 
@@ -304,6 +305,43 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     };
     const plan = planUpdate(localAfter, fakeFuture, { only: ['cli'] });
     assert.equal(plan[0]?.action, 'upgrade');
+
+    // 验证 syncCurrentMcpTree 聚合多 MCP 固定 current 指针 + .generation 热重载通知 + 回滚切换
+    const snapV1Mcp = join(updateHome, 'snapshots', 'v1.0.1', 'mcp');
+    const snapV2Mcp = join(updateHome, 'snapshots', 'v1.0.2', 'mcp');
+    for (const [snapDir, bundleDir, manifest] of [
+      [snapV1Mcp, bundleV1, v1.manifest],
+      [snapV2Mcp, bundleV2, v2.manifest],
+    ] as const) {
+      for (const [name, entry] of Object.entries(manifest.components.mcp)) {
+        const dest = join(snapDir, name);
+        await mkdir(dest, { recursive: true });
+        await execFileAsync('tar', ['-xzf', join(bundleDir, entry.asset), '-C', dest], { windowsHide: true });
+      }
+    }
+
+    const syncedV1 = await syncCurrentMcpTree(updateHome, join(updateHome, 'snapshots', 'v1.0.1'), {
+      release: 'v1.0.1',
+      gitSha: v1.manifest.gitSha,
+    });
+    assert.ok(syncedV1);
+    assert.ok(syncedV1.syncedDirs.includes('browser_task'));
+    assert.ok(syncedV1.syncedDirs.includes('computer_use'));
+    const gen1 = JSON.parse(await readFile(syncedV1.generationFile, 'utf8'));
+    assert.equal(gen1.release, 'v1.0.1');
+    const browserRealV1 = await realpath(join(syncedV1.currentMcpDir, 'browser_task'));
+    assert.ok(browserRealV1.includes('v1.0.1'));
+
+    const syncedV2 = await syncCurrentMcpTree(updateHome, join(updateHome, 'snapshots', 'v1.0.2'), {
+      release: 'v1.0.2',
+      gitSha: v2.manifest.gitSha,
+    });
+    assert.ok(syncedV2);
+    const gen2 = JSON.parse(await readFile(syncedV2.generationFile, 'utf8'));
+    assert.equal(gen2.release, 'v1.0.2');
+    assert.notEqual(gen2.generation, gen1.generation);
+    const browserRealV2 = await realpath(join(syncedV2.currentMcpDir, 'browser_task'));
+    assert.ok(browserRealV2.includes('v1.0.2'));
   } finally {
     ghServer.close();
     nativeServer.close();

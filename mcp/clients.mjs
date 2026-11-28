@@ -67,6 +67,11 @@ function isManagedBrowserEntry(candidate) {
   return /(?:^|\/)(?:mcp\/browser_task|browser-task-mcp)\/(?:aap-browser|server)\.mjs$/.test(norm);
 }
 
+function isManagedComputerEntry(candidate) {
+  const norm = normalized(candidate);
+  return /(?:^|\/)mcp\/computer_use\/(?:aap-computer|server)\.mjs$/.test(norm);
+}
+
 function approvedReplacement(previous, entry, legacyEntries) {
   if (!previous?.command) return false;
   if (!Array.isArray(previous.args)) return false;
@@ -75,7 +80,9 @@ function approvedReplacement(previous, entry, legacyEntries) {
   if ([entry, ...legacyEntries].some(candidate => candidate && normalized(oldEntry) === normalized(candidate))) {
     return true;
   }
-  return isManagedBrowserEntry(entry) && isManagedBrowserEntry(oldEntry);
+  if (isManagedBrowserEntry(entry) && isManagedBrowserEntry(oldEntry)) return true;
+  if (isManagedComputerEntry(entry) && isManagedComputerEntry(oldEntry)) return true;
+  return false;
 }
 
 function readStdioBlock(block) {

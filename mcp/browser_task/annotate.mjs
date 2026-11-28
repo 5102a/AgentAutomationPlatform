@@ -30,14 +30,52 @@ export function renderAnnotationsInPage(payload) {
   const vh = window.innerHeight;
   const placed = [];
 
+  const resolveDeepXPath = rawPath => {
+    const evalStep = (r, seg) => {
+      if (!r || !seg) return null;
+      const doc = r.nodeType === 9 ? r : (r.ownerDocument || document);
+      const expr = r.nodeType === 9 ? seg : (seg.startsWith('./') || seg.startsWith('/') ? seg.replace(/^\/+/, './') : './' + seg);
+      try {
+        const n = doc.evaluate(expr, r, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+        if (n) return n;
+      } catch {}
+      let cur = r;
+      for (const part of seg.replace(/^\/+/, '').split('/').filter(Boolean)) {
+        if (part.startsWith('text()')) return cur;
+        const m = /^([a-zA-Z0-9_:-]+)(?:\[(\d+)\])?$/.exec(part);
+        if (!m) return null;
+        const tag = m[1].toLowerCase();
+        const idx = m[2] ? Number(m[2]) - 1 : 0;
+        cur = Array.from(cur.children ?? []).filter(c => c.tagName.toLowerCase() === tag)[idx];
+        if (!cur) return null;
+      }
+      return cur;
+    };
+    const evalInDoc = (doc, xp) => {
+      if (!doc || !xp) return null;
+      const im = /^(.*?\/iframe(?:\[\d+\])?)(\/html(?:\[\d+\])?\/.*)$/i.exec(xp);
+      if (im) {
+        const fr = evalInDoc(doc, im[1]);
+        try { return fr?.contentDocument ? evalInDoc(fr.contentDocument, im[2]) : null; } catch { return null; }
+      }
+      if (!xp.includes('//')) return evalStep(doc, xp);
+      const segs = xp.split('//');
+      let cur = evalStep(doc, segs[0]);
+      for (let k = 1; k < segs.length && cur; k++) {
+        const host = cur.nodeType === 3 ? cur.parentElement : cur;
+        if (!host?.shadowRoot) return null;
+        cur = evalStep(host.shadowRoot, segs[k]);
+      }
+      return cur;
+    };
+    try { return evalInDoc(document, rawPath); } catch { return null; }
+  };
+
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     let rect = null;
     if (item.xpath) {
-      let node = null;
-      try {
-        node = document.evaluate(item.xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-      } catch {}
+      const node = resolveDeepXPath(item.xpath);
       const el = node instanceof Element ? node : node?.parentElement;
       if (el instanceof Element) {
         const r = el.getBoundingClientRect();

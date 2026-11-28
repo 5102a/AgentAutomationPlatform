@@ -108,8 +108,15 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       const element = find(path);
       if (!element || element.nodeType !== 1) return [path, null, true];
       const nodes = [element, recordOf(element), ...Array.from(element.labels ?? [])].filter(Boolean);
-      const changed = entries.some(entry => nodes.some(node => node.contains(entry.target)
-        || (entry.type === 'childList' && entry.target.contains(node))));
+      const changed = entries.some(entry => nodes.some(node => {
+        if (node.contains(entry.target)) return true;
+        if (entry.type === 'childList' && entry.removedNodes?.length) {
+          for (const removed of entry.removedNodes) {
+            if (removed === node || removed.contains?.(node)) return true;
+          }
+        }
+        return false;
+      }));
       return [path, describe(element), changed];
     });
     return Object.fromEntries(descriptions.map(([path, identity, changed]) => [path, !changed ? identity : null]));
@@ -179,25 +186,49 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     if (!(element instanceof ownerWin.HTMLElement) && !(element instanceof ownerWin.SVGElement)) return 'blocked';
     if (element.matches(':disabled') || element.closest('[inert]') || !element.getClientRects().length) return 'blocked';
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    let rect = element.getBoundingClientRect();
-    let cx = rect.left + rect.width / 2;
-    let cy = rect.top + rect.height / 2;
-    let hit = deepElementFromPoint(ownerDoc, cx, cy);
-    // 若中心点被 sticky/fixed 顶栏或底栏遮挡，自动微调视口滚动避让一次
-    if (hit && !element.contains(hit)) {
-      const hitCs = ownerWin.getComputedStyle(hit);
-      if (hitCs.position === 'sticky' || hitCs.position === 'fixed' || hit.closest?.('[style*="sticky"],[style*="fixed"]')) {
-        const hitRect = hit.getBoundingClientRect();
+    const matchesHit = hit => {
+      if (!hit) return false;
+      if (element.contains(hit) || hit.contains(element)) return true;
+      const lbl = hit.closest?.('label');
+      if (lbl && lbl.control === element) return true;
+      return false;
+    };
+    const sampleHit = () => {
+      const r = element.getBoundingClientRect();
+      const first = element.getClientRects()[0] || r;
+      const dx = Math.min(8, r.width * 0.2);
+      const dy = Math.min(8, r.height * 0.2);
+      const pts = [
+        [r.left + r.width / 2, r.top + r.height / 2],
+        [first.left + first.width / 2, first.top + first.height / 2],
+        [r.left + dx, r.top + dy],
+        [r.right - dx, r.top + dy],
+        [r.left + dx, r.bottom - dy],
+        [r.right - dx, r.bottom - dy],
+      ];
+      let firstHit = null;
+      for (const [px, py] of pts) {
+        if (px < 0 || py < 0 || px > ownerWin.innerWidth || py > ownerWin.innerHeight) continue;
+        const h = deepElementFromPoint(ownerDoc, px, py);
+        if (!firstHit) firstHit = h;
+        if (matchesHit(h)) return { hit: h, cx: px, cy: py, ok: true };
+      }
+      return { hit: firstHit, cx: r.left + r.width / 2, cy: r.top + r.height / 2, ok: false };
+    };
+    let probe = sampleHit();
+    // 若采样点被 sticky/fixed 顶栏或底栏遮挡，自动微调视口滚动避让一次
+    if (!probe.ok && probe.hit) {
+      const hitCs = ownerWin.getComputedStyle(probe.hit);
+      if (hitCs.position === 'sticky' || hitCs.position === 'fixed' || probe.hit.closest?.('[style*="sticky"],[style*="fixed"]')) {
+        const hitRect = probe.hit.getBoundingClientRect();
         const shift = hitRect.top < ownerWin.innerHeight / 2 ? -(hitRect.height + 24) : (hitRect.height + 24);
         ownerWin.scrollBy({ top: shift, behavior: 'instant' });
-        rect = element.getBoundingClientRect();
-        cx = rect.left + rect.width / 2;
-        cy = rect.top + rect.height / 2;
-        hit = deepElementFromPoint(ownerDoc, cx, cy);
+        probe = sampleHit();
       }
     }
-    if (!hit || !element.contains(hit) || typeof element.click !== 'function') return 'blocked';
+    if (!probe.ok) return 'blocked';
     if (!valid()) return 'stale';
+    const { cx, cy } = probe;
     if (op === 'right_click') {
       const opts = { bubbles: true, cancelable: true, composed: true, view: ownerWin, button: 2, buttons: 2, clientX: cx, clientY: cy };
       element.dispatchEvent(new ownerWin.MouseEvent('mousedown', opts));
@@ -205,9 +236,19 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       element.dispatchEvent(new ownerWin.MouseEvent('contextmenu', opts));
       return 'ok';
     }
-    element.click();
+    const triggerClick = () => {
+      if (typeof element.click === 'function') {
+        element.click();
+      } else {
+        const opts = { bubbles: true, cancelable: true, composed: true, view: ownerWin, button: 0, buttons: 1, clientX: cx, clientY: cy };
+        element.dispatchEvent(new ownerWin.MouseEvent('mousedown', opts));
+        element.dispatchEvent(new ownerWin.MouseEvent('mouseup', opts));
+        element.dispatchEvent(new ownerWin.MouseEvent('click', opts));
+      }
+    };
+    triggerClick();
     if (op === 'dblclick') {
-      element.click();
+      triggerClick();
       element.dispatchEvent(new ownerWin.MouseEvent('dblclick', {
         bubbles: true,
         cancelable: true,

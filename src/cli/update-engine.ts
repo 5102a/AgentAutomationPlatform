@@ -1,5 +1,5 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { chmod, cp, lstat, mkdir, open, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -127,6 +127,7 @@ export interface UpdateApplyResult {
   readonly gitSha: string;
   readonly snapshotDir: string;
   readonly extensionCurrentDir: string;
+  readonly mcpCurrentDir?: string;
   readonly cliBinPath?: string;
   readonly globalCliLink?: string;
   readonly skillLinks?: readonly string[];
@@ -142,6 +143,7 @@ export interface UpdateRollbackResult {
   readonly toRelease: string;
   readonly snapshotDir: string;
   readonly extensionCurrentDir: string;
+  readonly mcpCurrentDir?: string;
   readonly cliBinPath?: string;
   readonly extensionReloads: readonly ExtensionReloadAttempt[];
   readonly manualActions: readonly string[];
@@ -757,6 +759,70 @@ async function syncDirectoryAtomic(sourceDir: string, targetDir: string): Promis
   }
 }
 
+const MCP_SHARED_ROOT_FILES = ['catalog.mjs', 'clients.mjs', 'stdio.pyw', 'supervisor.mjs'] as const;
+
+export async function syncCurrentMcpTree(
+  updateHome: string,
+  snapshotDir: string,
+  meta: { readonly release: string; readonly gitSha: string },
+): Promise<{ readonly currentMcpDir: string; readonly syncedDirs: readonly string[]; readonly generationFile: string } | null> {
+  const snapMcpBase = join(snapshotDir, 'mcp');
+  const pkgEntries = await readdir(snapMcpBase, { withFileTypes: true }).catch(() => []);
+  const pkgDirs = pkgEntries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
+  if (pkgDirs.length === 0) return null;
+
+  const currentMcpDir = join(updateHome, 'current', 'mcp');
+  await mkdir(currentMcpDir, { recursive: true });
+
+  // 1. 同步共享入口文件与 shared/ 目录（取快照内首个完整 MCP 包的共享层）
+  let sharedSynced = false;
+  const syncedDirs: string[] = [];
+  for (const pkgName of pkgDirs) {
+    const pkgMcpRoot = join(snapMcpBase, pkgName, 'mcp');
+    if (!await pathExists(pkgMcpRoot)) continue;
+
+    if (!sharedSynced) {
+      for (const fileName of MCP_SHARED_ROOT_FILES) {
+        const srcFile = join(pkgMcpRoot, fileName);
+        if (await pathExists(srcFile)) {
+          await cp(srcFile, join(currentMcpDir, fileName), { dereference: false });
+        }
+      }
+      const srcSharedDir = join(pkgMcpRoot, 'shared');
+      if (await pathExists(srcSharedDir)) {
+        await syncDirectoryAtomic(srcSharedDir, join(currentMcpDir, 'shared'));
+      }
+      sharedSynced = true;
+    }
+
+    // 2. 为该包内的真实 MCP 模块目录（含 mcp.json）原子切换 current 指针
+    const subEntries = await readdir(pkgMcpRoot, { withFileTypes: true }).catch(() => []);
+    for (const sub of subEntries) {
+      if (!sub.isDirectory()) continue;
+      const subDir = join(pkgMcpRoot, sub.name);
+      if (!await pathExists(join(subDir, 'mcp.json'))) continue;
+      await switchSymlinkAtomic(subDir, join(currentMcpDir, sub.name));
+      syncedDirs.push(sub.name);
+    }
+  }
+
+  if (syncedDirs.length === 0) return null;
+
+  // 3. 原子写入版本代次标记，通知已运行的 MCP Supervisor 无感热重载
+  const generationFile = join(currentMcpDir, '.generation');
+  await writeFileAtomic(
+    generationFile,
+    `${JSON.stringify({
+      release: meta.release,
+      gitSha: meta.gitSha,
+      generation: randomUUID(),
+      updatedAt: new Date().toISOString(),
+    }, null, 2)}\n`,
+  );
+
+  return { currentMcpDir, syncedDirs, generationFile };
+}
+
 export async function triggerExtensionReloads(
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
@@ -1091,47 +1157,74 @@ export async function applyUpdate(options: {
       }
     }
 
-    // 4. 应用 MCP 依赖安装与客户端配置刷新
-    // github 源或显式 --manifest 包源优先使用快照内解压的新版 MCP；本地源码目录源使用仓库目录
+    // 4. 应用 MCP 依赖安装、固定 current 指针切换、热重载代次通知与客户端配置刷新
+    let mcpCurrentDir: string | undefined;
     if (selected.has('mcp')) {
-      const useSnapshotAssets = source === 'github' || Boolean(options.manifestPath);
       const mcpNames = Object.keys(targetManifest.components.mcp);
-      const snapshotCatalog = useSnapshotAssets && mcpNames.length > 0
-        ? join(snapshotDir, 'mcp', mcpNames[0]!, 'mcp', 'catalog.mjs')
-        : null;
-      const catalogFile = snapshotCatalog && await pathExists(snapshotCatalog)
-        ? snapshotCatalog
-        : join(repoRoot, 'mcp', 'catalog.mjs');
-      if (await pathExists(catalogFile)) {
-        const catalog = await import(pathToFileURL(catalogFile).href) as {
+      // 4.1 先在快照目录内为每个新解压的 MCP 安装依赖并构建原生助手（在切换 current 指针之前就绪，零空窗期）
+      for (const name of mcpNames) {
+        const snapCatalog = join(snapshotDir, 'mcp', name, 'mcp', 'catalog.mjs');
+        if (!await pathExists(snapCatalog)) continue;
+        const catalog = await import(`${pathToFileURL(snapCatalog).href}?v=${Date.now()}-${name}`) as {
           list(): Promise<Array<{ name: string; supported: boolean }>>;
           install(servers: readonly unknown[], client: string | undefined, env: NodeJS.ProcessEnv): Promise<unknown>;
         };
         const available = (await catalog.list()).filter(item => item.supported);
         if (available.length > 0) {
-          await catalog.install(available, options.client, env);
+          await catalog.install(available, undefined, env);
         }
       }
-      manualActions.push('已运行的 AI 客户端会话需重连 MCP 以切换到新进程（新开会话自动使用最新版）。');
+
+      // 4.2 原子切换 updates/current/mcp/<dir> 指针并写入 .generation，触发已连接 MCP Supervisor 热重载
+      const syncedMcp = await syncCurrentMcpTree(updateHome, snapshotDir, {
+        release: targetManifest.release,
+        gitSha: targetManifest.gitSha,
+      });
+      if (syncedMcp) {
+        mcpCurrentDir = syncedMcp.currentMcpDir;
+      }
+
+      // 4.3 如指定 --client，将固定 updates/current/mcp Supervisor 入口写入对应客户端配置
+      if (options.client) {
+        const currentCatalog = mcpCurrentDir ? join(mcpCurrentDir, 'catalog.mjs') : null;
+        const catalogFile = currentCatalog && await pathExists(currentCatalog)
+          ? currentCatalog
+          : join(repoRoot, 'mcp', 'catalog.mjs');
+        if (await pathExists(catalogFile)) {
+          const catalog = await import(`${pathToFileURL(catalogFile).href}?reg=${Date.now()}`) as {
+            list(): Promise<Array<{ name: string; supported: boolean }>>;
+            install(servers: readonly unknown[], client: string | undefined, env: NodeJS.ProcessEnv): Promise<unknown>;
+          };
+          const available = (await catalog.list()).filter(item => item.supported);
+          if (available.length > 0) {
+            await catalog.install(available, options.client, env);
+          }
+        }
+      }
+      manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热切换至最新版；旧版直连会话可重连一次以启用热重载。');
     }
 
-    // 5. 按需更新 Native Messaging Host 注册
+    // 5. 按需更新 Native Messaging Host 注册（优先指向固定 updates/current/mcp 路径）
     if (selected.has('native-host')) {
-      const useSnapshotAssets = source === 'github' || Boolean(options.manifestPath);
       const nativePlan = plan.find(item => item.component === 'native-host');
-      const snapshotSetup = useSnapshotAssets
-        ? join(snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs')
-        : null;
-      const setupScript = snapshotSetup && await pathExists(snapshotSetup)
-        ? snapshotSetup
-        : join(repoRoot, 'mcp/browser_task/setup-stagehand-native.mjs');
+      const currentNativeSetup = join(updateHome, 'current', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
+      const snapshotSetup = join(snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
+      const setupScript = await pathExists(currentNativeSetup)
+        ? currentNativeSetup
+        : await pathExists(snapshotSetup)
+          ? snapshotSetup
+          : join(repoRoot, 'mcp/browser_task/setup-stagehand-native.mjs');
       const browserConfig = resolveBrowserConfigPath(env);
       const launcherFile = join(dirname(browserConfig), 'stagehand-native-host', 'launcher.txt');
       const launcherText = await readFile(launcherFile, 'utf8').catch(() => '');
-      const needsDetachFromRepo = source === 'github' && Boolean(snapshotSetup) && !launcherText.includes(snapshotDir);
-      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsDetachFromRepo) && await pathExists(setupScript) && await pathExists(browserConfig)) {
+      const expectedCurrentPrefix = join(updateHome, 'current', 'mcp', 'browser_task');
+      const needsSwitchToCurrent = await pathExists(currentNativeSetup) && !launcherText.includes(expectedCurrentPrefix);
+      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitchToCurrent) && await pathExists(setupScript) && await pathExists(browserConfig)) {
         await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env, windowsHide: true, timeout: 30000 });
         applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
+        if (!selected.has('extension')) {
+          extensionReloads = await triggerExtensionReloads(env, options.fetchImpl);
+        }
       }
     }
 
@@ -1181,6 +1274,7 @@ export async function applyUpdate(options: {
       gitSha: targetManifest.gitSha,
       snapshotDir,
       extensionCurrentDir,
+      ...(mcpCurrentDir ? { mcpCurrentDir } : {}),
       ...(cliBinPath ? { cliBinPath } : {}),
       ...(globalCliLink ? { globalCliLink } : {}),
       ...(skillLinks.length > 0 ? { skillLinks } : {}),
@@ -1262,12 +1356,24 @@ export async function rollbackUpdate(options: {
     await syncDirectoryAtomic(join(skillSnapshotBase, entry.name), currentSkillDir);
     await linkGlobalSkillDirs(entry.name, currentSkillDir, env);
   }
-  const targetNativeSetup = join(target.snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
+  let mcpCurrentDir: string | undefined;
+  const syncedMcp = await syncCurrentMcpTree(updateHome, target.snapshotDir, {
+    release: target.release,
+    gitSha: target.gitSha,
+  });
+  if (syncedMcp) {
+    mcpCurrentDir = syncedMcp.currentMcpDir;
+  }
+
+  const currentNativeSetup = join(updateHome, 'current', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
+  const targetNativeSetup = await pathExists(currentNativeSetup)
+    ? currentNativeSetup
+    : join(target.snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
   const browserConfig = resolveBrowserConfigPath(env);
   if (await pathExists(targetNativeSetup) && await pathExists(browserConfig)) {
     await exec(process.execPath, [targetNativeSetup, '--all'], { cwd: dirname(targetNativeSetup), env, windowsHide: true, timeout: 30000 }).catch(() => {});
   }
-  manualActions.push('已运行的 AI 客户端会话需重连 MCP 以使用回滚后的版本。');
+  manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热回滚至目标版本；旧版直连会话请重连一次。');
 
   const nextState: UpdateState = {
     schemaVersion: 1,
@@ -1287,6 +1393,7 @@ export async function rollbackUpdate(options: {
     toRelease: target.release,
     snapshotDir: target.snapshotDir,
     extensionCurrentDir,
+    ...(mcpCurrentDir ? { mcpCurrentDir } : {}),
     ...(cliBinPath ? { cliBinPath } : {}),
     extensionReloads,
     manualActions,

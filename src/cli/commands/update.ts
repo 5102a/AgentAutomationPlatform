@@ -160,6 +160,7 @@ export async function runUpdateCommand(
     ...(dryRun ? [] : [
       `快照目录：${result.snapshotDir}`,
       ...(result.cliBinPath ? [`独立 CLI 入口：${result.globalCliLink ?? result.cliBinPath}`] : []),
+      ...(result.mcpCurrentDir ? [`MCP 固定入口：${result.mcpCurrentDir}（已通知热重载）`] : []),
       ...(result.skillLinks?.length ? [`全局 Skill 软链：${result.skillLinks.join(', ')}`] : []),
       ...result.extensionReloads.map(item =>
         `扩展重载 [${item.provider}]：${item.reloaded ? '已自动触发' : `未自动重载（${item.reason ?? '未知原因'}）`}`,

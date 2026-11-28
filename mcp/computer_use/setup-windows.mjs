@@ -7,7 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -61,10 +61,19 @@ export async function buildWindowsHelper({
     }
   }
 
-  const sourcePath = path.join(MODULE_ROOT, 'helper-win', 'DesktopHelper.cs');
-  const sourceBytes = await readFile(sourcePath);
-  const digest = createHash('sha256')
-    .update(sourceBytes)
+  const helperWinDir = path.join(MODULE_ROOT, 'helper-win');
+  const csFiles = (await readdir(helperWinDir))
+    .filter(name => name.endsWith('.cs'))
+    .sort()
+    .map(name => path.join(helperWinDir, name));
+  if (csFiles.length === 0) {
+    throw new Error(`No C# source files found under: ${helperWinDir}`);
+  }
+  const hasher = createHash('sha256');
+  for (const file of csFiles) {
+    hasher.update(path.basename(file)).update('\0').update(await readFile(file)).update('\0');
+  }
+  const digest = hasher
     .update(hasWinrtOcr ? ':ocr=winrt' : ':ocr=none')
     .digest('hex');
 
@@ -99,7 +108,7 @@ export async function buildWindowsHelper({
     ...(hasWinrtOcr ? ['/define:HAS_WINRT_OCR'] : []),
     ...refs.map(ref => `/reference:${ref}`),
     `/out:${outExe}`,
-    sourcePath,
+    ...csFiles,
   ];
 
   try {

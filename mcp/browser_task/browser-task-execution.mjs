@@ -59,7 +59,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       }
     }
     signal.throwIfAborted();
-    const isUnlockedReadOnly = args.mode === 'readonly' && !operation;
+    const isUnlockedReadOnly = (args.mode === 'readonly' || args.guideMode === 'copilot') && !operation;
     ledger = isUnlockedReadOnly
       ? { last: () => undefined, set: async () => {}, close: async () => {} }
       : await openBrowserOperation(root, args, trace);
@@ -115,7 +115,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       unresolvedPrior = false;
     }
     signal.throwIfAborted();
-    guard = guardBrowserTools(trace, ledger, operation, signal, laneHeaders, { readOnlyMode: args.mode === 'readonly' });
+    guard = guardBrowserTools(trace, ledger, operation, signal, laneHeaders, { readOnlyMode: args.mode === 'readonly' || args.guideMode === 'copilot' });
     const result = await run(trace, guard);
     await guard.settled();
     if (ledger.last()?.state === 'applied' && operation) return reconciled(result.isError ? undefined : result);

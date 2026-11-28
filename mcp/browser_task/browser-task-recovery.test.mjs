@@ -288,3 +288,62 @@ test('appendBrowserTraceIndex and listBrowserTraces support unified trace indexi
   const extractOnly = await listBrowserTraces(root, { tool: 'browser_extract' });
   assert.deepEqual(extractOnly.map(x => x.traceId), ['t-1']);
 });
+
+test('readonly guard allows navigation press keys without write misclassification while blocking mutating actions', async t => {
+  const { isMutatingAction } = await import('./browser-task-guard.mjs');
+  for (const safe of [
+    { op: 'scroll', id: '0-1', deltaX: 0, deltaY: 300 },
+    { op: 'hover', id: '0-2' },
+    { op: 'press', id: '0-3', key: 'Escape' },
+    { op: 'press', id: '0-3', key: 'PageDown' },
+    { op: 'press', id: '0-3', key: 'ArrowDown' },
+    { op: 'press', id: '0-3', key: 'Shift+Tab' },
+  ]) {
+    assert.equal(isMutatingAction(safe), false);
+  }
+  for (const mutating of [
+    { op: 'click', id: '0-4' },
+    { op: 'fill', id: '0-5', value: 'hello' },
+    { op: 'press', id: '0-6', key: 'Enter' },
+    { op: 'press', id: '0-6', key: ' ' },
+    { op: 'press', id: '0-6', key: 'Control+v' },
+  ]) {
+    assert.equal(isMutatingAction(mutating), true);
+  }
+
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-readonly-nav-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const result = await runCheckedBrowserTask(root, async (_trace, guard) => {
+    const navRes = await guard.callTool('run', {
+      actions: [
+        { op: 'press', id: '0-1', key: 'Escape' },
+        { op: 'press', id: '0-1', key: 'PageDown' },
+      ],
+    }, async () => success);
+    assert.equal(navRes.isError, undefined);
+    assert.equal(guard.dispatched(), false);
+
+    const enterRes = await guard.callTool('run', {
+      actions: [{ op: 'press', id: '0-1', key: 'Enter' }],
+    }, () => assert.fail('Enter must be blocked in readonly mode'));
+    assert.equal(enterRes.isError, true);
+    assert.match(enterRes.content[0].text, /READ_ONLY_MODE/);
+    assert.match(enterRes.content[0].text, /mode="auto"/);
+    return success;
+  }, { goal: 'Inspect paginated list', startUrl: 'https://example.com/list', mode: 'readonly' }, new AbortController().signal);
+  assert.equal(result.isError, undefined);
+});
+
+test('copilot guideMode without operation runs unlocked and enforces readOnlyMode guard', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-copilot-guard-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const result = await runCheckedBrowserTask(root, async (_trace, guard) => {
+    const blocked = await guard.callTool('run', {
+      actions: [{ op: 'click', id: '0-9' }],
+    }, () => assert.fail('Copilot mode must not click directly'));
+    assert.equal(blocked.isError, true);
+    assert.match(blocked.content[0].text, /READ_ONLY_MODE/);
+    return success;
+  }, { goal: 'Guide user to click submit', startUrl: 'https://example.com/form', guideMode: 'copilot' }, new AbortController().signal);
+  assert.equal(result.isError, undefined);
+});

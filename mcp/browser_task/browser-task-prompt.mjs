@@ -8,7 +8,7 @@ export function browserTaskSystemPrompt({ paired, preflight, serialWrite = false
         ? 'NARRATED ONBOARDING MODE: Live onboarding highlights are automatically displayed before each action (and recorded in video/screenshots). You may also call guide({ action: "show", markers, banner }) for explicit callouts.'
         : '',
     readOnlyMode
-      ? 'READ-ONLY MODE: Do not dispatch mutating actions (click/fill/type/press/select/drag). Use snapshot, run({follow}), run({url}), run({history:"back"|"forward"|"reload"}), run({actions:[{op:"scroll"|"hover",...}]}), screenshot, guide, and annotate.'
+      ? 'READ-ONLY MODE: Do not dispatch mutating actions (click/fill/type/select/drag/upload or Enter/Space submit keys). Use snapshot, query, run({follow}), run({url}), run({history:"back"|"forward"|"reload"}), run({actions:[{op:"scroll"|"hover",...}]}), non-mutating navigation keys (Escape/PageDown/PageUp/Arrow*/Home/End/Tab), screenshot, guide, and annotate.'
       : protectedWrite
         ? 'Send exactly one action per run({actions:[...]}). Each possible write is checked before another may be dispatched. Use the returned snapshot for the next action.'
         : 'Use the latest evidence. Batch independent actions. Never activate a target twice in the same batch. Copy the exact snapshot ID text shown inside square brackets, removing only the brackets themselves (snapshot "[0-25] button Step B" means id: "0-25"; never strip a numeric prefix or renumber). Reuse the snapshot returned by run.',

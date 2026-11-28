@@ -1,11 +1,24 @@
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { statSync } from 'node:fs';
+import { isAbsolute } from 'node:path';
 import readline from 'node:readline';
 
+function readBinaryStamp(command) {
+  if (typeof command !== 'string' || !isAbsolute(command)) return null;
+  try {
+    const info = statSync(command);
+    return `${Math.trunc(info.mtimeMs)}:${info.size}`;
+  } catch {
+    return null;
+  }
+}
+
 /**
- * 管理常驻 Rust Desktop Helper 子进程（NDJSON over stdio）。
+ * 管理常驻 Desktop Helper 子进程（NDJSON over stdio）。
  * - 单进程串行或并发请求按 id 精准匹配；
  * - 异常退出时拒绝在途请求并在下次调用自动重启；
+ * - 检测到原生 Helper 二进制更新且当前空闲时自动热重启；
  * - 全程设置 windowsHide: true，遵守 AAP 跨平台隐藏链约束。
  */
 export class HelperClient {
@@ -14,6 +27,7 @@ export class HelperClient {
     this.requestTimeoutMs = requestTimeoutMs;
     this.child = null;
     this.rl = null;
+    this.binaryStamp = null;
     this.pending = new Map();
     this.eventListeners = new Set();
     this.closed = false;
@@ -26,8 +40,26 @@ export class HelperClient {
 
   ensureStarted() {
     if (this.closed) throw new Error('HelperClient has been closed.');
-    if (this.child && !this.child.killed && this.child.exitCode === null) return;
+    if (this.child && !this.child.killed && this.child.exitCode === null) {
+      // 空闲时检查 Helper 二进制是否已重编/更新，若是则无缝重启到新版
+      if (this.pending.size === 0 && this.binaryStamp) {
+        const latestStamp = readBinaryStamp(this.launchSpec.command);
+        if (latestStamp && latestStamp !== this.binaryStamp) {
+          const stale = this.child;
+          this.child = null;
+          this.rl?.close();
+          this.rl = null;
+          try { stale.stdin.end(); } catch {}
+          try { stale.kill('SIGTERM'); } catch {}
+        } else {
+          return;
+        }
+      } else {
+        return;
+      }
+    }
 
+    this.binaryStamp = readBinaryStamp(this.launchSpec.command);
     const child = spawn(this.launchSpec.command, this.launchSpec.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,

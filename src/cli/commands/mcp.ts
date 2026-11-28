@@ -29,6 +29,8 @@ function resolveSnapshotCatalog(env: NodeJS.ProcessEnv): string | null {
   const updateHome = env.AAP_UPDATE_HOME?.trim()
     ? resolve(env.AAP_UPDATE_HOME.trim())
     : join(homedir(), '.local', 'share', 'aap', 'updates');
+  const currentCatalog = join(updateHome, 'current', 'mcp', 'catalog.mjs');
+  if (existsSync(currentCatalog)) return currentCatalog;
   const statePath = join(updateHome, 'state.json');
   if (!existsSync(statePath)) return null;
   try {

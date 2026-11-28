@@ -7,6 +7,24 @@ const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.t
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
 const snapshotChangedError = /^(?:StagehandFacadeInputError:\s*)?SNAPSHOT_CHANGED:/;
 
+const NON_MUTATING_OPS = new Set(['scroll', 'hover']);
+const NON_MUTATING_PRESS_KEYS = new Set([
+  'escape', 'esc',
+  'pagedown', 'pageup',
+  'arrowdown', 'arrowup', 'arrowleft', 'arrowright',
+  'home', 'end', 'tab', 'shift+tab',
+]);
+
+export function isMutatingAction(action) {
+  if (!action || typeof action !== 'object') return true;
+  if (NON_MUTATING_OPS.has(action.op)) return false;
+  if (action.op === 'press') {
+    const key = typeof action.key === 'string' ? action.key.trim().toLowerCase() : '';
+    if (NON_MUTATING_PRESS_KEYS.has(key)) return false;
+  }
+  return true;
+}
+
 export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders, { readOnlyMode = false } = {}) {
   let unresolved = false;
   let pending = false;
@@ -21,10 +39,15 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
     if (parsed && !parsed.success) {
       return { isError: true, content: [{ type: 'text', text: 'INVALID_ACTION: Use one to ten supported actions with current snapshot IDs.' }] };
     }
-    const nonMutatingOps = new Set(['scroll', 'hover']);
-    const writes = Boolean(parsed?.success && parsed.data.some(({ op }) => !nonMutatingOps.has(op)));
+    const writes = Boolean(parsed?.success && parsed.data.some(isMutatingAction));
     if (readOnlyMode && writes) {
-      return { isError: true, content: [{ type: 'text', text: 'READ_ONLY_MODE: Mutating page actions are blocked in readonly mode. Use snapshot, follow, history, scroll, hover, screenshot, or annotate.' }] };
+      return {
+        isError: true,
+        content: [{
+          type: 'text',
+          text: 'READ_ONLY_MODE: Mutating page actions (click/fill/type/select/drag/upload/submit keys) are blocked in readonly mode. Allowed read-only actions: snapshot, query, follow, history, scroll, hover, navigation keys (Escape/PageDown/PageUp/Arrow*/Home/End/Tab), screenshot, guide, or annotate. If reading this page requires clicking SPA tabs, filters, or pagination, retry with mode="auto" or mode="interactive".',
+        }],
+      };
     }
     const actions = parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
     if (actions?.length > 1) {

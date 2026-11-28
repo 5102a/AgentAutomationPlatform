@@ -95,7 +95,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
   await t.test('public tool discovery uses no configured Chrome profile', async () => {
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map(tool => tool.name).sort(),
-      ['browser_extract', 'browser_inspect', 'browser_profiles', 'browser_task', 'browser_trace']);
+      ['browser_extract', 'browser_guide', 'browser_inspect', 'browser_profiles', 'browser_task', 'browser_trace']);
     assert.deepEqual(checkSuccess(await call('browser_profiles'), 'profiles').providers, []);
   });
 

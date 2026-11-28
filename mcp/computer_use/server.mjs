@@ -4,6 +4,7 @@ import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { z } from 'zod';
 import { runDesktopAgentTask } from './agent-loop.mjs';
+import { boundsToNormalizedBox } from './tools-schema.mjs';
 import { HelperClient } from './helper-client.mjs';
 import { loadComputerConfig, resolveGatewayAuthToken, resolveHelperCommand } from './platform.mjs';
 import {
@@ -206,11 +207,7 @@ server.registerTool('desktop_inspect', {
         if (!el?.bounds) {
           throw new Error(`Annotation target "${item.elementId}" not found in accessibility tree.`);
         }
-        const bx = Math.max(0, Math.min(1000, ((el.bounds.x - refBounds.x) / Math.max(1, refBounds.width)) * 1000));
-        const by = Math.max(0, Math.min(1000, ((el.bounds.y - refBounds.y) / Math.max(1, refBounds.height)) * 1000));
-        const bw = Math.max(8, Math.min(1000 - bx, (el.bounds.width / Math.max(1, refBounds.width)) * 1000));
-        const bh = Math.max(8, Math.min(1000 - by, (el.bounds.height / Math.max(1, refBounds.height)) * 1000));
-        return { box: { x: bx, y: by, width: bw, height: bh }, label: item.label, severity: item.severity || 'bug' };
+        return { box: boundsToNormalizedBox(el.bounds, refBounds, { minSize: 8 }), label: item.label, severity: item.severity || 'bug' };
       });
     }
 

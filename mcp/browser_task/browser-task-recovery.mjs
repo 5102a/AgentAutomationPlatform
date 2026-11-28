@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readFile, unlink } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { readTailJsonlEntries } from '../shared/trace-index.mjs';
 
 export function browserFailure(code, stage, message, mode, action, effect = 'not_dispatched') {
   return { code, stage, message, effect, recovery: { mode, action } };
@@ -16,7 +17,8 @@ export function safeTraceUrl(value) {
   }
 }
 
-async function append(file, entry) {
+// 操作恢复账本专用：带 fsync，保证崩溃后写状态一致性
+async function appendDurable(file, entry) {
   const handle = await open(file, 'a', 0o600);
   try {
     await handle.writeFile(JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n');
@@ -26,12 +28,17 @@ async function append(file, entry) {
   }
 }
 
+// 普通轨迹与索引写入：免 fsync，避免 Windows NTFS 上每步多耗 5-20ms
+async function appendTraceLine(file, entry) {
+  await appendFile(file, JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n', { encoding: 'utf8', mode: 0o600 });
+}
+
 export async function createBrowserTrace(root) {
   const id = randomUUID();
   const directory = path.join(root, 'traces');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, id + '.jsonl');
-  const record = (event, fields = {}) => append(file, { event, ...fields });
+  const record = (event, fields = {}) => appendTraceLine(file, { event, ...fields });
   await record('trace_started');
   return { id, record };
 }
@@ -44,31 +51,20 @@ export async function appendBrowserTraceIndex(root, entry) {
   const directory = path.join(root, 'traces');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, 'index.jsonl');
-  await append(file, entry);
+  await appendTraceLine(file, entry);
 }
 
 export async function listBrowserTraces(root, { limit = 30, tool, onlyFailed = false } = {}) {
   const file = path.join(root, 'traces', 'index.jsonl');
-  let raw;
-  try {
-    raw = await readFile(file, 'utf8');
-  } catch (error) {
-    if (error?.code === 'ENOENT') return [];
-    throw error;
-  }
-  const rows = [];
-  for (const line of raw.split('\n')) {
-    const trimmed = line.trim();
-    if (!trimmed) continue;
-    try {
-      const item = JSON.parse(trimmed);
-      if (tool && item.tool !== tool) continue;
-      if (onlyFailed && item.ok !== false) continue;
-      rows.push(item);
-    } catch {}
-  }
-  const capped = Math.max(1, Math.min(200, Number(limit) || 30));
-  return rows.slice(-capped).reverse();
+  const { entries } = await readTailJsonlEntries(file, {
+    limit,
+    filter: item => {
+      if (tool && item.tool !== tool) return false;
+      if (onlyFailed && item.ok !== false) return false;
+      return true;
+    },
+  });
+  return entries;
 }
 
 const hash = value => createHash('sha256').update(JSON.stringify(value)).digest('hex');
@@ -126,7 +122,7 @@ export async function openBrowserOperation(root, { goal, startUrl, session, prov
     }
     const set = async (state, fields = {}) => {
       const entry = { state, binding, traceId: trace.id, ...fields };
-      await append(file, entry);
+      await appendDurable(file, entry);
       last = entry;
     };
     return { last: () => last, set, close };

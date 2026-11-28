@@ -136,6 +136,17 @@ rl.on('line', line => {
       ],
     };
   } else if (req.method === 'perform_action') {
+    if (state.elevatedFocusLock && (req.params.action === 'focus_app' || req.params.action === 'focus_pid')) {
+      process.stdout.write(JSON.stringify({
+        id: req.id,
+        ok: false,
+        error: {
+          code: 'FOREGROUND_LOCKED_BY_ELEVATED_WINDOW',
+          message: "Foreground is held by elevated process 'AdminGame' (pid=9999); Windows UIPI prevents non-elevated focus switch.",
+        },
+      }) + '\\n');
+      return;
+    }
     state.actions.push(req.params);
     if (req.params.action === 'click') {
       state.cursor = { x: req.params.x, y: req.params.y };
@@ -734,6 +745,20 @@ test('aap_computer_use v1.3: desktop_guide, narrate mode, and copilot human-in-t
     assert.equal(copilotToolsReceived.includes('guide_step'), true, 'Copilot mode must expose guide_step');
     const stAfterCopilot = JSON.parse(await readFile(stateFile, 'utf8'));
     assert.equal(stAfterCopilot.guideVisible, false);
+
+    // 4. Elevated foreground lock (Windows UIPI) fast-fails immediately with blocked='permission'
+    const lockedState = JSON.parse(await readFile(stateFile, 'utf8'));
+    lockedState.elevatedFocusLock = true;
+    await writeFile(stateFile, JSON.stringify(lockedState));
+    const uipiRes = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Open Notepad while elevated window holds focus', targetApp: 'Notepad', returnImages: false },
+    });
+    assert.equal(uipiRes.structuredContent.completed, false);
+    assert.equal(uipiRes.structuredContent.blocked, 'permission');
+    assert.equal(uipiRes.structuredContent.error?.code, 'FOREGROUND_LOCKED_BY_ELEVATED_WINDOW');
+    assert.match(uipiRes.structuredContent.answer, /UIPI/);
+    assert.match(uipiRes.structuredContent.answer, /copilot/);
   } finally {
     await client.close().catch(() => {});
     await new Promise(resolve => fakeGateway.close(resolve));

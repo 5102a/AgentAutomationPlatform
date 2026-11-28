@@ -1,29 +1,27 @@
 import { randomUUID } from 'node:crypto';
-import { access, mkdir, mkdtemp, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { encodeRecordingFrames, normalizeClipRect } from './screencast-recorder.mjs';
+import { normalizeClipRect } from './screencast-recorder.mjs';
 import {
   ANNOTATE_CONTAINER_ID,
   SEVERITY_STYLES,
   clearAnnotationsInPage,
   renderAnnotationsInPage,
 } from './annotate.mjs';
-import {
-  GUIDE_CONTAINER_ID,
-  GUIDE_STYLE_THEME,
-  clearGuideInPage,
-  renderGuideInPage,
-  waitForUserActionInPage,
-} from './guide-overlay.mjs';
+import { GUIDE_CONTAINER_ID, clearGuideInPage } from './guide-overlay.mjs';
+import { registerPairedDevtoolsTool } from './paired-devtools.mjs';
+import { narratePairedAction, registerPairedGuideTool } from './paired-guide.mjs';
+import { createPairedRecordingController, registerPairedRecordingTool } from './paired-recording.mjs';
 import { formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
+
+const MAX_INLINE_PNG_PREVIEW_BYTES = 220_000;
 
 export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
@@ -39,9 +37,8 @@ export function createStagehandPairedBrowser(config, signal) {
   let cleanup;
   let seenDialogCount = 0;
   let seenDownloadCount = 0;
-  let recordingState = null;
-  let savedRecording = null;
   let narrateStepSeq = 0;
+  const recording = createPairedRecordingController({ config, getActiveSession: () => activeSession });
 
   async function currentUrl(page) {
     return await page.evaluate(() => location.href).catch(() => page.url());
@@ -62,10 +59,13 @@ export function createStagehandPairedBrowser(config, signal) {
         if (!el) return null;
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0 ? { x: r.x, y: r.y, width: r.width, height: r.height, scale: 1 } : null;
+        return r.width > 0 && r.height > 0
+          ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
+          : null;
       }, clipSelector);
       if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
       params.clip = box;
+      params.captureBeyondViewport = true;
     } else if (clip) {
       const rect = normalizeClipRect(clip);
       params.clip = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 };
@@ -149,8 +149,9 @@ export function createStagehandPairedBrowser(config, signal) {
           if (closing) throw new Error('Browser session closed.');
           signal.throwIfAborted();
           const page = await ensureConnected();
-          assertAllowedPage(await currentUrl(page), config.origins);
-          const result = await operation(page, input);
+          const preUrl = await currentUrl(page);
+          assertAllowedPage(preUrl, config.origins);
+          const result = await operation(page, input, { preUrl });
           assertAllowedPage(await currentUrl(page), config.origins);
           return result;
         } catch (error) {
@@ -166,8 +167,8 @@ export function createStagehandPairedBrowser(config, signal) {
   server.registerTool('snapshot', {
     description: 'Read the authorized page and hydrate element IDs. Set full: true to include navigation and other content outside the main area.',
     inputSchema: { full: z.boolean().optional() },
-  }, handle(async (page, { full = false }) => {
-    const snap = await takeSnapshot(page, full);
+  }, handle(async (page, { full = false }, { preUrl }) => {
+    const snap = await takeSnapshot(page, full, preUrl);
     toolTimings.push({ tool: 'snapshot', totalMs: snap.ms, snapshotChars: snap.formattedTree.length });
     return text('URL: ' + snap.url + '\n\n' + snap.formattedTree);
   }, 'snapshot'));
@@ -256,141 +257,7 @@ export function createStagehandPairedBrowser(config, signal) {
     return text(JSON.stringify(diag));
   }, 'diagnostics'));
 
-  server.registerTool('devtools', {
-    description: 'DevTools / CDP debugging operations on the current authorized task tab: storage_get/storage_set/storage_clear (localStorage, sessionStorage, cookies), network_emulate (offline, latencyMs, downloadKbps, uploadKbps, cacheDisabled), performance_metrics (CDP Performance.getMetrics + navigation timing), and emulate_env (timezoneId, geolocation, cpuThrottleRate).',
-    inputSchema: {
-      action: z.enum(['storage_get', 'storage_set', 'storage_clear', 'network_emulate', 'performance_metrics', 'emulate_env']),
-      scope: z.enum(['localStorage', 'sessionStorage', 'cookies']).optional(),
-      key: z.string().max(256).optional(),
-      value: z.string().max(4096).optional(),
-      offline: z.boolean().optional(),
-      latencyMs: z.number().min(0).max(10_000).optional(),
-      downloadKbps: z.number().min(-1).max(1_000_000).optional(),
-      uploadKbps: z.number().min(-1).max(1_000_000).optional(),
-      cacheDisabled: z.boolean().optional(),
-      timezoneId: z.string().trim().min(1).max(100).optional(),
-      cpuThrottleRate: z.number().min(1).max(20).optional(),
-      media: z.enum(['screen', 'print']).optional(),
-      reducedMotion: z.enum(['reduce', 'no-preference']).optional(),
-      geolocation: z.strictObject({
-        latitude: z.number().min(-90).max(90),
-        longitude: z.number().min(-180).max(180),
-        accuracy: z.number().min(1).max(10000).optional(),
-      }).optional(),
-    },
-  }, handle(async (page, input) => {
-    const t0 = performance.now();
-    const curUrl = await currentUrl(page);
-    assertAllowedPage(curUrl, config.origins);
-    let result;
-    if (input.action === 'storage_get' || input.action === 'storage_set' || input.action === 'storage_clear') {
-      const scope = input.scope || 'localStorage';
-      if (scope === 'cookies') {
-        if (input.action === 'storage_get') {
-          const { cookies = [] } = await page.sendCDP('Network.getCookies', { urls: [curUrl] });
-          const filtered = input.key ? cookies.filter(c => c.name === input.key) : cookies;
-          result = { scope: 'cookies', cookies: filtered.map(c => ({ name: c.name, value: c.value, domain: c.domain, path: c.path })) };
-        } else if (input.action === 'storage_set') {
-          if (!input.key) throw new Error('key is required for storage_set.');
-          await page.sendCDP('Network.setCookie', { name: input.key, value: input.value ?? '', url: curUrl });
-          result = { scope: 'cookies', set: input.key };
-        } else {
-          if (input.key) {
-            await page.sendCDP('Network.deleteCookies', { name: input.key, url: curUrl });
-            result = { scope: 'cookies', deleted: input.key };
-          } else {
-            const { cookies = [] } = await page.sendCDP('Network.getCookies', { urls: [curUrl] });
-            for (const c of cookies) await page.sendCDP('Network.deleteCookies', { name: c.name, url: curUrl });
-            result = { scope: 'cookies', cleared: cookies.length };
-          }
-        }
-      } else {
-        result = await page.evaluate(({ action, scope, key, value }) => {
-          const store = scope === 'sessionStorage' ? window.sessionStorage : window.localStorage;
-          if (action === 'storage_get') {
-            if (key) return { scope, key, value: store.getItem(key) };
-            const entries = {};
-            for (let i = 0; i < store.length; i++) {
-              const k = store.key(i);
-              if (k !== null) entries[k] = store.getItem(k);
-            }
-            return { scope, entries };
-          }
-          if (action === 'storage_set') {
-            if (!key) throw new Error('key is required for storage_set.');
-            store.setItem(key, value ?? '');
-            return { scope, set: key, value: value ?? '' };
-          }
-          if (key) {
-            store.removeItem(key);
-            return { scope, removed: key };
-          }
-          store.clear();
-          return { scope, cleared: true };
-        }, { action: input.action, scope, key: input.key, value: input.value });
-      }
-    } else if (input.action === 'network_emulate') {
-      if (input.cacheDisabled !== undefined) {
-        await page.sendCDP('Network.setCacheDisabled', { cacheDisabled: input.cacheDisabled });
-      }
-      const offline = Boolean(input.offline);
-      const latency = input.latencyMs ?? 0;
-      const downloadThroughput = input.downloadKbps === undefined || input.downloadKbps < 0 ? -1 : Math.round((input.downloadKbps * 1024) / 8);
-      const uploadThroughput = input.uploadKbps === undefined || input.uploadKbps < 0 ? -1 : Math.round((input.uploadKbps * 1024) / 8);
-      await page.sendCDP('Network.emulateNetworkConditions', { offline, latency, downloadThroughput, uploadThroughput });
-      result = { offline, latencyMs: latency, downloadThroughput, uploadThroughput, ...(input.cacheDisabled !== undefined ? { cacheDisabled: input.cacheDisabled } : {}) };
-    } else if (input.action === 'performance_metrics') {
-      await page.sendCDP('Performance.enable', {}).catch(() => {});
-      const { metrics = [] } = await page.sendCDP('Performance.getMetrics', {});
-      const picked = {};
-      for (const m of metrics) {
-        if (['Nodes', 'Documents', 'LayoutCount', 'RecalcStyleCount', 'JSHeapUsedSize', 'JSHeapTotalSize', 'TaskDuration', 'ScriptDuration'].includes(m.name)) {
-          picked[m.name] = Math.round(m.value * 1000) / 1000;
-        }
-      }
-      const nav = await page.evaluate(() => {
-        const e = performance.getEntriesByType?.('navigation')?.[0];
-        if (!e) return null;
-        return {
-          domContentLoadedMs: Math.round(e.domContentLoadedEventEnd),
-          loadEventMs: Math.round(e.loadEventEnd),
-          transferSize: e.transferSize ?? 0,
-        };
-      }).catch(() => null);
-      result = { metrics: picked, navigation: nav };
-    } else if (input.action === 'emulate_env') {
-      const applied = {};
-      if (input.timezoneId) {
-        await page.sendCDP('Emulation.setTimezoneOverride', { timezoneId: input.timezoneId });
-        applied.timezoneId = input.timezoneId;
-      }
-      if (input.cpuThrottleRate !== undefined) {
-        await page.sendCDP('Emulation.setCPUThrottlingRate', { rate: input.cpuThrottleRate });
-        applied.cpuThrottleRate = input.cpuThrottleRate;
-      }
-      if (input.media || input.reducedMotion) {
-        const features = [];
-        if (input.reducedMotion) features.push({ name: 'prefers-reduced-motion', value: input.reducedMotion });
-        await page.sendCDP('Emulation.setEmulatedMedia', {
-          ...(input.media ? { media: input.media } : {}),
-          ...(features.length ? { features } : {}),
-        });
-        if (input.media) applied.media = input.media;
-        if (input.reducedMotion) applied.reducedMotion = input.reducedMotion;
-      }
-      if (input.geolocation) {
-        await page.sendCDP('Emulation.setGeolocationOverride', {
-          latitude: input.geolocation.latitude,
-          longitude: input.geolocation.longitude,
-          accuracy: input.geolocation.accuracy ?? 50,
-        });
-        applied.geolocation = input.geolocation;
-      }
-      result = { applied };
-    }
-    toolTimings.push({ tool: 'devtools', action: input.action, totalMs: Math.round(performance.now() - t0) });
-    return text(JSON.stringify(result));
-  }, 'devtools'));
+  registerPairedDevtoolsTool({ server, handle, config, currentUrl, toolTimings, text });
 
   server.registerTool('screenshot', {
     description: 'Capture the current authorized task tab. Supports fullPage: true for full scrollable page screenshots, clipSelector for element-only screenshots, or clip ({x,y,width,height}) for custom region screenshots. Set save: true to save a lossless PNG for the caller.',
@@ -409,10 +276,16 @@ export function createStagehandPairedBrowser(config, signal) {
     const t0 = performance.now();
     const captureOpts = { fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}) };
     if (save && config.screenshotDir) {
-      const { filePath, captureMs, writeMs } = await savePng(page, fullPage ? 'fullpage' : (clipSelector || clip) ? 'clip' : 'capture', [], captureOpts);
-      const tPreview = performance.now();
-      const preview = await captureRawImage(page, { format: 'jpeg', quality: 45, ...captureOpts });
-      const previewMs = Math.round(performance.now() - tPreview);
+      const { image, filePath, captureMs, writeMs } = await savePng(page, fullPage ? 'fullpage' : (clipSelector || clip) ? 'clip' : 'capture', [], captureOpts);
+      let previewBytes = image;
+      let previewMime = 'image/png';
+      let previewMs = 0;
+      if (fullPage || image.length > MAX_INLINE_PNG_PREVIEW_BYTES) {
+        const tPreview = performance.now();
+        previewBytes = await captureRawImage(page, { format: 'jpeg', quality: 45, ...captureOpts });
+        previewMime = 'image/jpeg';
+        previewMs = Math.round(performance.now() - tPreview);
+      }
       toolTimings.push({
         tool: 'screenshot', save: true, fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}),
         totalMs: Math.round(performance.now() - t0), captureMs, writeMs, previewMs,
@@ -420,7 +293,7 @@ export function createStagehandPairedBrowser(config, signal) {
       return {
         content: [
           { type: 'text', text: JSON.stringify({ saved: filePath, url: await currentUrl(page), fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}) }) },
-          { type: 'image', mimeType: 'image/jpeg', data: preview.toString('base64') },
+          { type: 'image', mimeType: previewMime, data: previewBytes.toString('base64') },
         ],
       };
     }
@@ -429,57 +302,7 @@ export function createStagehandPairedBrowser(config, signal) {
     return { content: [{ type: 'image', mimeType: 'image/jpeg', data: image.toString('base64') }] };
   }, 'screenshot'));
 
-  server.registerTool('recording', {
-    description: 'Control in-viewport dynamic video recording at exact action boundaries: start (optionally cropped to clipSelector or custom clip {x,y,width,height}), stop (finalizes and saves video), or status.',
-    inputSchema: {
-      action: z.enum(['start', 'stop', 'status']),
-      clipSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to crop the recorded video to this element region.'),
-      clip: z.strictObject({
-        x: z.number().min(0),
-        y: z.number().min(0),
-        width: z.number().min(16),
-        height: z.number().min(16),
-      }).optional().describe('Optional custom viewport pixel region {x, y, width, height} to record.'),
-      maxDurationMs: z.number().int().min(5_000).max(300_000).optional().describe('Optional max recording duration in milliseconds.'),
-      format: z.enum(['auto', 'mp4', 'webm', 'html']).optional().describe('Optional video format override.'),
-      speed: z.union([z.literal('auto'), z.number().min(0.25).max(8)]).optional().describe('Uniform playback speed for the entire clip ("auto", or 0.25..8x).'),
-      showCursor: z.boolean().optional().describe('Show virtual cursor arrow and click ring in the recording (default true).'),
-      showActionHud: z.boolean().optional().describe('Show left/right click badge and keyboard key HUD in the recording (default true).'),
-    },
-  }, handle(async (page, input) => {
-    const t0 = performance.now();
-    if (input.action === 'status') {
-      const info = {
-        active: Boolean(recordingState),
-        ...(recordingState ? { elapsedMs: Date.now() - recordingState.startedAt, clip: recordingState.clip ?? null } : {}),
-        ...(savedRecording ? { lastRecording: savedRecording } : {}),
-      };
-      toolTimings.push({ tool: 'recording', action: 'status', totalMs: Math.round(performance.now() - t0) });
-      return text(JSON.stringify(info));
-    }
-    if (input.action === 'start') {
-      const hasOverride = Boolean(input.clipSelector || input.clip || input.maxDurationMs || input.format || input.speed !== undefined);
-      if (recordingState && !hasOverride) {
-        toolTimings.push({ tool: 'recording', action: 'start:already_active', totalMs: Math.round(performance.now() - t0) });
-        return text(JSON.stringify({ started: true, alreadyActive: true, clip: recordingState.clip ?? null, maxDurationMs: recordingState.maxDurationMs }));
-      }
-      if (recordingState) await finalizeRecording();
-      await startTaskRecording(page, {
-        ...(input.clipSelector ? { clipSelector: input.clipSelector } : {}),
-        ...(input.clip ? { clip: input.clip } : {}),
-        ...(input.maxDurationMs ? { maxDurationMs: input.maxDurationMs } : {}),
-        ...(input.format ? { format: input.format } : {}),
-        ...(input.speed !== undefined ? { speed: input.speed } : {}),
-        ...(input.showCursor !== undefined ? { showCursor: input.showCursor } : {}),
-        ...(input.showActionHud !== undefined ? { showActionHud: input.showActionHud } : {}),
-      });
-      toolTimings.push({ tool: 'recording', action: 'start', totalMs: Math.round(performance.now() - t0) });
-      return text(JSON.stringify({ started: true, clip: recordingState?.clip ?? null, maxDurationMs: recordingState?.maxDurationMs }));
-    }
-    const rec = await finalizeRecording();
-    toolTimings.push({ tool: 'recording', action: 'stop', totalMs: Math.round(performance.now() - t0) });
-    return text(JSON.stringify({ stopped: true, recording: rec }));
-  }, 'recording'));
+  registerPairedRecordingTool({ server, handle, recording, toolTimings, text });
 
   const annotationItemSchema = z.object({
     id: z.string().min(1).max(60).optional().describe('Bracketed Stagehand element ID from the latest snapshot'),
@@ -562,10 +385,10 @@ export function createStagehandPairedBrowser(config, signal) {
       }
     }
   }, 'annotate'));
-  async function takeSnapshot(page, full = false) {
+  async function takeSnapshot(page, full = false, knownUrl = null) {
     const t0 = performance.now();
     latest = undefined;
-    const url = await currentUrl(page);
+    const url = knownUrl || await currentUrl(page);
     assertAllowedPage(url, config.origins);
     const marker = randomUUID();
     await page.evaluate(browserTargetIdentity, { op: 'watch', marker });
@@ -757,33 +580,17 @@ export function createStagehandPairedBrowser(config, signal) {
         : 0;
       if (config.guideMode === 'narrate') {
         narrateStepSeq += 1;
-        const rect = await page.evaluate(xp => {
-          const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-          const node = el?.nodeType === 3 ? el.parentElement : el;
-          if (!node || node.nodeType !== 1) return null;
-          node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-          const r = node.getBoundingClientRect();
-          return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-        }, xpath).catch(() => null);
-        if (rect) {
-          const stepTitle = `${action.op}${action.value ? `: ${String(action.value).slice(0, 24)}` : ''}`;
-          await page.evaluate(renderGuideInPage, {
-            containerId: GUIDE_CONTAINER_ID,
-            themes: GUIDE_STYLE_THEME,
-            markers: [{ box: rect, step: String(narrateStepSeq), title: stepTitle, style: 'action' }],
-            banner: `步骤 ${narrateStepSeq} · ${stepTitle}`,
-            interactiveNext: false,
-          }).catch(() => {});
-        }
+        await narratePairedAction(page, xpath, action, narrateStepSeq);
       }
+      const recState = recording.getState();
       await showBrowserAction(page, target, action.op, xpath, {
-        showCursor: recordingState ? recordingState.showCursor : (config.recordVideo?.showCursor !== false),
-        showActionHud: recordingState ? recordingState.showActionHud : (config.recordVideo?.showActionHud !== false),
+        showCursor: recState ? recState.showCursor : (config.recordVideo?.showCursor !== false),
+        showActionHud: recState ? recState.showActionHud : (config.recordVideo?.showActionHud !== false),
         ...(action.key ? { key: action.key } : {}),
       });
-      if (recordingState) {
+      if (recState) {
         await new Promise(r => setTimeout(r, 40));
-        await captureRecordingKeyframe(page, 'pre');
+        await recording.captureKeyframe(page, 'pre');
       }
       const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
         randomUUID(), selector => page.deepLocator(selector));
@@ -793,9 +600,9 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       if (outcome !== 'ok') throw new Error(`TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is disabled, covered or unavailable. Take a fresh snapshot.`);
       executed += 1;
-      if (recordingState) {
+      if (recording.isActive()) {
         await new Promise(r => setTimeout(r, 80));
-        await captureRecordingKeyframe(page, 'post');
+        await recording.captureKeyframe(page, 'post');
       }
       if (blankHref && activeSession?.openTab && activeSession?.listTabs) {
         await new Promise(r => setTimeout(r, 150));
@@ -834,169 +641,15 @@ export function createStagehandPairedBrowser(config, signal) {
     return text(`${sideEvents}Executed ${executed}/${actions.length} action(s)${note}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'run'));
 
-  server.registerTool('guide', {
-    description: 'Render live click-through onboarding highlight boxes and step cards directly inside the current tab. Use action="step" in copilot mode to highlight the target for the human, wait until the human clicks/changes the page or clicks Next, then clear and return a fresh snapshot.',
-    inputSchema: {
-      action: z.enum(['show', 'clear', 'step']),
-      markers: z.array(z.strictObject({
-        id: z.string().min(1).max(32).optional().describe('Snapshot element ID from latest snapshot.'),
-        selector: z.string().trim().min(1).max(300).optional().describe('CSS selector to highlight.'),
-        box: z.strictObject({ x: z.number(), y: z.number(), width: z.number().min(8), height: z.number().min(8) }).optional(),
-        step: z.string().max(24).optional(),
-        title: z.string().max(120).optional(),
-        instruction: z.string().max(300).optional(),
-        style: z.enum(['action', 'focus', 'warning', 'ok']).optional(),
-      })).min(1).max(12).optional(),
-      banner: z.string().max(300).optional(),
-      waitMode: z.enum(['auto', 'manual', 'none']).optional().describe('auto (default in step): advance on user click/DOM/URL change or Next button; manual: Next button only; none: show without waiting.'),
-      timeoutMs: z.number().int().min(1000).max(60000).optional(),
-    },
-  }, handle(async (page, { action, markers = [], banner, waitMode, timeoutMs = 30000 }) => {
-    const t0 = performance.now();
-    if (action === 'clear') {
-      await page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
-      toolTimings.push({ tool: 'guide', action: 'clear', totalMs: Math.round(performance.now() - t0) });
-      return text(JSON.stringify({ cleared: true }));
-    }
-    const resolved = [];
-    for (const m of markers) {
-      let box = m.box;
-      if (!box && m.id && latest?.ids) {
-        const nid = normalizeSnapshotId(m.id);
-        const xp = Object.hasOwn(latest.ids, nid) ? targetXPath(latest.ids[nid]) : null;
-        if (xp) {
-          box = await page.evaluate(x => {
-            const el = document.evaluate(x, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-            const node = el?.nodeType === 3 ? el.parentElement : el;
-            if (!node || node.nodeType !== 1) return null;
-            node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-            const r = node.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-          }, xp).catch(() => null);
-        }
-      }
-      resolved.push({
-        ...(m.selector ? { selector: m.selector } : {}),
-        ...(box ? { box } : {}),
-        ...(m.step ? { step: m.step } : {}),
-        ...(m.title ? { title: m.title } : {}),
-        ...(m.instruction ? { instruction: m.instruction } : {}),
-        style: m.style || 'action',
-      });
-    }
-    const interactiveNext = action === 'step' && (waitMode !== 'none');
-    const rendered = await page.evaluate(renderGuideInPage, {
-      containerId: GUIDE_CONTAINER_ID,
-      themes: GUIDE_STYLE_THEME,
-      markers: resolved,
-      banner: banner || (interactiveNext ? '请按高亮指引操作，完成后自动继续或点击「已完成，下一步」' : ''),
-      interactiveNext,
-    });
-    if (recordingState) {
-      await new Promise(r => setTimeout(r, 80));
-      await captureRecordingKeyframe(page, 'guide');
-    }
-    if (action === 'show' || waitMode === 'none') {
-      toolTimings.push({ tool: 'guide', action, count: rendered.count, totalMs: Math.round(performance.now() - t0) });
-      return text(JSON.stringify({ action, count: rendered.count }));
-    }
-    // Keep each in-page evaluate short: some extension transports time out a single long
-    // CDP evaluate after ~12s, which made a 45s human wait fail and forced a re-guide.
-    const totalWaitMs = Math.max(500, Math.min(60_000, timeoutMs));
-    const waitDeadline = Date.now() + totalWaitMs;
-    let waited = { reason: 'timeout', url: page.url() };
-    while (Date.now() < waitDeadline) {
-      const slice = Math.max(500, Math.min(8_000, waitDeadline - Date.now()));
-      waited = await page.evaluate(waitForUserActionInPage, {
-        containerId: GUIDE_CONTAINER_ID,
-        waitMode: waitMode || 'auto',
-        timeoutMs: slice,
-      });
-      if (waited.reason !== 'timeout') break;
-    }
-    await page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
-    const snap = await takeSnapshot(page);
-    toolTimings.push({ tool: 'guide', action: 'step', advanceReason: waited.reason, totalMs: Math.round(performance.now() - t0) });
-    return text(`Guide step advanced (${waited.reason}).\nURL: ${snap.url}\n\n${snap.formattedTree}`);
-  }, 'guide'));
-
-  async function captureRecordingKeyframe(page, tag = 'kf') {
-    if (!recordingState) return;
-    if (Date.now() - recordingState.startedAt >= recordingState.maxDurationMs) return;
-    const img = await page.sendCDP('Page.captureScreenshot', { format: 'jpeg', quality: 78 }).catch(() => null);
-    if (!img?.data || !recordingState) return;
-    const seq = ++recordingState.kfSeq;
-    const file = path.join(recordingState.framesDir, `kf-${String(seq).padStart(4, '0')}-${tag}.jpg`);
-    await writeFile(file, Buffer.from(img.data, 'base64')).catch(() => {});
-    recordingState.anchorFrames.push({ file, timestampMs: Date.now() });
-  }
-
-  async function startTaskRecording(page, overrides = {}) {
-    if (!activeSession?.startRecording || recordingState) return;
-    const baseCfg = config.recordVideo ?? {
-      enabled: true,
-      mode: 'manual',
-      maxDurationMs: 120_000,
-      dir: config.recordingDir || path.join(path.dirname(config.configFile), 'recordings'),
-      format: 'auto',
-    };
-    const maxDurationMs = overrides.maxDurationMs ?? baseCfg.maxDurationMs ?? 120_000;
-    const format = overrides.format ?? baseCfg.format ?? 'auto';
-    const speed = overrides.speed ?? baseCfg.speed ?? 'auto';
-    const showCursor = overrides.showCursor !== undefined ? overrides.showCursor : (baseCfg.showCursor !== false);
-    const showActionHud = overrides.showActionHud !== undefined ? overrides.showActionHud : (baseCfg.showActionHud !== false);
-    const outDir = baseCfg.dir;
-    const clipSelector = overrides.clipSelector ?? baseCfg.clipSelector;
-    let clip = overrides.clip ? normalizeClipRect(overrides.clip) : baseCfg.clip;
-    const vp = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => null);
-    if (!clip && clipSelector) {
-      const rect = await page.evaluate(sel => {
-        const el = document.querySelector(sel);
-        if (!el) return null;
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        const r = el.getBoundingClientRect();
-        return r.width >= 16 && r.height >= 16 ? { x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height } : null;
-      }, clipSelector).catch(() => null);
-      if (rect) clip = normalizeClipRect(rect);
-    }
-    const framesDir = await mkdtemp(path.join(tmpdir(), 'aap-screencast-'));
-    recordingState = { framesDir, anchorFrames: [], kfSeq: 0, startedAt: Date.now(), maxDurationMs, format, speed, showCursor, showActionHud, outDir, clip, viewport: vp };
-    await activeSession.startRecording({
-      framesDir,
-      maxDurationMs,
-    });
-    await captureRecordingKeyframe(page, 'start');
-  }
-
-  async function finalizeRecording() {
-    if (!recordingState) return savedRecording;
-    const state = recordingState;
-    try {
-      const page = activeSession?.page;
-      if (page) await captureRecordingKeyframe(page, 'end');
-      recordingState = null;
-      const stopped = await activeSession?.stopRecording?.().catch(() => ({ frames: [], truncatedByLimit: false }));
-      const allFrames = [
-        ...state.anchorFrames,
-        ...(stopped?.frames ?? []),
-      ].sort((a, b) => a.timestampMs - b.timestampMs);
-      savedRecording = await encodeRecordingFrames({
-        frames: allFrames,
-        framesDir: state.framesDir,
-        outDir: state.outDir,
-        format: state.format,
-        speed: state.speed,
-        maxDurationMs: state.maxDurationMs,
-        truncatedByLimit: stopped?.truncatedByLimit,
-        clip: state.clip,
-        viewport: state.viewport,
-      });
-    } catch {
-      recordingState = null;
-      savedRecording = null;
-    }
-    return savedRecording;
-  }
+  registerPairedGuideTool({
+    server,
+    handle,
+    getLatest: () => latest,
+    takeSnapshot,
+    recording,
+    toolTimings,
+    text,
+  });
 
   function finish(forceClose = false) {
     closing = true;
@@ -1004,7 +657,7 @@ export function createStagehandPairedBrowser(config, signal) {
       if (activeSession?.page) {
         await activeSession.page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
       }
-      await finalizeRecording().catch(() => {});
+      await recording.finalize().catch(() => {});
       const session = await connection?.catch(() => undefined);
       return session ? session.finish(!forceClose && config.keepOpen) : { status: 'not-opened' };
     })();
@@ -1012,11 +665,12 @@ export function createStagehandPairedBrowser(config, signal) {
   async function bootstrap() {
     signal.throwIfAborted();
     const page = await ensureConnected();
-    assertAllowedPage(await currentUrl(page), config.origins);
+    const initialUrl = await currentUrl(page);
+    assertAllowedPage(initialUrl, config.origins);
     if (config.recordVideo?.enabled && config.recordVideo.mode !== 'manual') {
-      await startTaskRecording(page).catch(() => {});
+      await recording.start(page).catch(() => {});
     }
-    const snap = await takeSnapshot(page);
+    const snap = await takeSnapshot(page, false, initialUrl);
     toolTimings.push({ tool: 'preflight_snapshot', totalMs: snap.ms, snapshotChars: snap.formattedTree.length });
     return { url: snap.url, formattedTree: snap.formattedTree };
   }
@@ -1027,7 +681,7 @@ export function createStagehandPairedBrowser(config, signal) {
     finish,
     diagnostics: async () => (activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null),
     screenshots: () => [...savedScreenshots],
-    recording: () => savedRecording,
+    recording: () => recording.getSaved(),
     timings: () => ({
       connect: { ...connectTimings },
       tools: [...toolTimings],

@@ -90,11 +90,12 @@ async function sendUnpairedStatus() {
 }
 function extension(op, task, args = {}) {
   const id = ++nextId;
+  const timeoutMs = op === 'command' && args?.method === 'Page.captureScreenshot' ? 15000 : 12000;
   return new Promise((resolve, reject) => {
     const deadline = setTimeout(() => {
       requests.delete(id);
       reject(new Error('The Stagehand extension did not respond.'));
-    }, 12000);
+    }, timeoutMs);
     deadline.unref();
     requests.set(id, { resolve, reject, deadline });
     try { send({ type: 'request', op, task, id, ...args }); }
@@ -365,6 +366,11 @@ async function closeTask(task, keepOpen) {
   return task.finish ??= (async () => {
     if (task.lane && !task.target) keepOpen = false;
     clearTimeout(task.timer);
+    if (task.recording?.active) {
+      task.recording.active = false;
+      clearTimeout(task.recording.timer);
+      if (!task.detached) void extension('stop_recording', task.id).catch(() => {});
+    }
     try {
       if (!task.detached) await extension('close', task.id, { keepOpen });
       return { status: task.cleanupUnverified ? 'unverified' : keepOpen && !task.detached ? 'kept' : 'closed' };
@@ -413,6 +419,28 @@ async function cdp(task, { method, params, sessionId }) {
 const localRequest = req => !req.headers.origin && req.headers.host === '127.0.0.1:' + server.address()?.port;
 function reply(res, code, object) {
   res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' }).end(JSON.stringify(object));
+}
+
+async function readJsonBody(req, maxBytes = 64 * 1024) {
+  const contentLength = Number(req.headers['content-length'] ?? 0);
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    throw new Error('Request payload exceeds maximum allowed size.');
+  }
+  const parts = [];
+  let total = 0;
+  for await (const part of req) {
+    total += part.length;
+    if (total > maxBytes) throw new Error('Request payload exceeds maximum allowed size.');
+    parts.push(part);
+  }
+  const raw = Buffer.concat(parts).toString('utf8').trim();
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    throw new Error('Invalid JSON request payload.');
+  }
 }
 
 async function taskOptions(req) {
@@ -546,9 +574,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && switchTabMatch) {
       const task = tasks.get(switchTabMatch[1]);
       if (!task) return reply(res, 404, { error: 'Task not found.' });
-      const parts = [];
-      for await (const part of req) parts.push(part);
-      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      const body = await readJsonBody(req);
       const result = await extension('switch_tab', task.id, { tabId: body.tabId });
       return reply(res, 200, result);
     }
@@ -556,9 +582,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && openTabMatch) {
       const task = tasks.get(openTabMatch[1]);
       if (!task) return reply(res, 404, { error: 'Task not found.' });
-      const parts = [];
-      for await (const part of req) parts.push(part);
-      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      const body = await readJsonBody(req);
       const result = await extension('open_tab', task.id, { url: body.url });
       return reply(res, 200, result);
     }
@@ -566,9 +590,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && dialogMatch) {
       const task = tasks.get(dialogMatch[1]);
       if (!task) return reply(res, 404, { error: 'Task not found.' });
-      const parts = [];
-      for await (const part of req) parts.push(part);
-      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      const body = await readJsonBody(req);
       const result = await extension('set_dialog_handler', task.id, {
         action: body.action,
         ...(body.promptText !== undefined ? { promptText: body.promptText } : {}),
@@ -579,9 +601,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && recStartMatch) {
       const task = tasks.get(recStartMatch[1]);
       if (!task) return reply(res, 404, { error: 'Task not found.' });
-      const parts = [];
-      for await (const part of req) parts.push(part);
-      const body = JSON.parse(Buffer.concat(parts).toString('utf8') || '{}');
+      const body = await readJsonBody(req);
       if (typeof body.framesDir !== 'string' || !path.isAbsolute(body.framesDir)) {
         return reply(res, 400, { error: 'framesDir must be an absolute path.' });
       }

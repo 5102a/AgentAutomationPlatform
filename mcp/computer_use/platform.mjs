@@ -1,12 +1,9 @@
-import { execFile } from 'node:child_process';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { promisify } from 'node:util';
-
-const execFileAsync = promisify(execFile);
+import { resolveSharedGatewayAuthToken } from '../shared/gateway-auth.mjs';
 
 export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
 export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18082/v1/messages';
@@ -78,28 +75,13 @@ export async function loadComputerConfig(env = process.env, home = homedir()) {
  * 解析网关鉴权 Token（不泄露到日志或子进程）。
  */
 export async function resolveGatewayAuthToken(config, env = process.env, signal) {
-  let secret = env.AAP_COMPUTER_USE_AUTH_TOKEN?.trim()
-    || env.AAP_BROWSER_TASK_AUTH_TOKEN?.trim()
-    || config.gatewayAuthToken?.trim();
-
-  if (!secret && config.credentialSettings) {
-    const settings = JSON.parse(await readFile(config.credentialSettings, 'utf8'));
-    secret = settings.env?.ANTHROPIC_AUTH_TOKEN?.trim() || settings.env?.ANTHROPIC_API_KEY?.trim();
-    if (!secret && typeof settings.apiKeyHelper === 'string' && path.isAbsolute(settings.apiKeyHelper.trim())) {
-      const helper = settings.apiKeyHelper.trim();
-      const { stdout } = await execFileAsync(helper, [], {
-        timeout: 10_000,
-        windowsHide: true,
-        ...(signal ? { signal } : {}),
-      });
-      secret = stdout.trim();
-    }
-  }
-
-  if (!secret && !config.allowEmptyAuth) {
-    throw new Error('Gateway credential missing. Configure credentialSettings or gatewayAuthToken in local.json.');
-  }
-  return secret || '';
+  return await resolveSharedGatewayAuthToken({
+    config,
+    env,
+    envKeys: ['AAP_COMPUTER_USE_AUTH_TOKEN', 'AAP_BROWSER_TASK_AUTH_TOKEN'],
+    signal,
+    missingMessage: 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in local.json.',
+  });
 }
 
 /**

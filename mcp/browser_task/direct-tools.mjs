@@ -1,0 +1,604 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir, writeFile } from 'node:fs/promises';
+import path from 'node:path';
+import { z } from 'zod';
+import {
+  ANNOTATE_CONTAINER_ID,
+  SEVERITY_STYLES,
+  clearAnnotationsInPage,
+  renderAnnotationsInPage,
+} from './annotate.mjs';
+import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
+import {
+  GUIDE_CONTAINER_ID,
+  GUIDE_STYLE_THEME,
+  renderGuideInPage,
+} from './guide-overlay.mjs';
+import { resolveLaneHeaders } from './lane-headers.mjs';
+import { normalizeMockRoutes } from './mock-routes.mjs';
+import { compactSnapshot } from './platform.mjs';
+import { assertAllowedPage, selectSession } from './session-routing.mjs';
+import { connectStagehandNative } from './stagehand-native-client.mjs';
+import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
+
+const directAnnotationSchema = z.object({
+  selector: z.string().trim().min(1).max(300).optional().describe('CSS selector to highlight (e.g. "#price", ".btn-primary")'),
+  box: z.object({
+    x: z.number(),
+    y: z.number(),
+    width: z.number().positive(),
+    height: z.number().positive(),
+  }).optional().describe('Explicit viewport bounding box when no CSS selector is given'),
+  label: z.string().trim().min(1).max(120).describe('Short UI review / bug annotation label'),
+  severity: z.enum(['bug', 'warning', 'ok', 'info']).optional().describe('Color style: bug (red), warning (orange), ok (green), info (blue)'),
+});
+
+export function registerDirectBrowserTools({
+  server,
+  config,
+  configFile,
+  recoveryRoot,
+  tasks,
+  schemas: { startUrl, mockRouteSchema, viewportSchema, clipRectSchema, colorSchemeSchema },
+  compactDiagnostics,
+  summarizeDiagnosticsCounts,
+}) {
+  /**
+   * 统一的直连工具生命周期包装：创建 trace、选择并连接 stagehand-native 会话、
+   * 导航到 startUrl 并校验站点白名单、异常时安全关闭 tab 并记录失败索引。
+   */
+  async function withDirectPairedSession({
+    toolName,
+    errorCode,
+    startUrl: targetUrl,
+    provider,
+    lanePreset,
+    laneHeaders,
+    mockRoutes,
+    viewport,
+    colorScheme,
+    foreground = false,
+    dialogPolicy,
+    timeoutMs = 25_000,
+    traceStartFields = {},
+    extraSignal,
+    execute,
+  }) {
+    const started = performance.now();
+    const signal = AbortSignal.any([extraSignal, tasks.signal, AbortSignal.timeout(timeoutMs)]);
+    const trace = await createBrowserTrace(recoveryRoot).catch(() => null);
+    let session;
+    let selectedProviderName;
+    try {
+      await trace?.record('task_started', {
+        tool: toolName,
+        url: safeTraceUrl(targetUrl),
+        ...traceStartFields,
+      });
+      const lane = (lanePreset || laneHeaders)
+        ? resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders })
+        : { headers: undefined, provider: undefined };
+      const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
+      const selected = selectSession(targetUrl, 'existing', provider || lane.provider, config.browserProviders ?? []);
+      if (!selected || selected.transport !== 'stagehand-native') {
+        throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
+      }
+      selectedProviderName = selected.name;
+      const tConn = performance.now();
+      session = await connectStagehandNative({
+        name: selected.name,
+        profileDirectoryName: selected.profileDirectoryName,
+        configFile,
+        background: !foreground,
+        ...(foreground && { foreground: true }),
+        ...(dialogPolicy && { dialogPolicy }),
+        ...(viewport && { viewport }),
+        ...(colorScheme && { colorScheme }),
+        ...(lane.headers && { laneHeaders: lane.headers }),
+        ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
+      }, { signal });
+      const nativeConnectMs = Math.round(performance.now() - tConn);
+
+      const tGoto = performance.now();
+      await session.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+      const gotoMs = Math.round(performance.now() - tGoto);
+
+      const closeSession = async (keepOpen = false) => {
+        const s = session;
+        session = null;
+        return s ? await s.finish(keepOpen) : undefined;
+      };
+
+      return await execute({
+        session,
+        selected,
+        trace,
+        started,
+        nativeConnectMs,
+        gotoMs,
+        closeSession,
+      });
+    } catch (error) {
+      const tabCleanup = session ? await session.finish(false).catch(() => ({ status: 'unverified' })) : undefined;
+      const elapsedMs = Math.round(performance.now() - started);
+      const detail = String(error.message || error);
+      await trace?.record('task_failed', {
+        tool: toolName,
+        provider: selectedProviderName,
+        elapsedMs,
+        detail: detail.slice(0, 300),
+        tabCleanup: tabCleanup?.status,
+      }).catch(() => {});
+      if (trace) {
+        await appendBrowserTraceIndex(recoveryRoot, {
+          traceId: trace.id,
+          tool: toolName,
+          ok: false,
+          elapsedMs,
+          provider: selectedProviderName,
+          url: safeTraceUrl(targetUrl),
+          errorCode,
+        }).catch(() => {});
+      }
+      return {
+        isError: true,
+        content: [{ type: 'text', text: detail }],
+        structuredContent: { ...(trace && { traceId: trace.id }), ...(tabCleanup && { tabCleanup }) },
+      };
+    }
+  }
+
+  server.registerTool('browser_profiles', {
+    description: [
+      'Read-only discovery of registered Chrome profiles and live pairing status (< 50ms, no LLM, no browser tab opened).',
+      'USE FOR: discovering valid `provider` names, Chrome display names, default profile, and whether each paired profile is currently online before calling other browser tools.',
+      'DO NOT USE FOR: opening pages or mutating profile configuration.',
+    ].join(' '),
+    inputSchema: {},
+  }, async () => {
+    const started = performance.now();
+    const latestConfig = (await readState(configFile)) ?? config;
+    const providers = (latestConfig.browserProviders ?? []).filter(item => item.enabled !== false);
+    const profileNames = await readChromeProfileNames();
+    const list = await Promise.all(providers.map(async item => {
+      const files = nativeFiles(configFile, item.name);
+      const binding = await readState(files.pairing);
+      const endpoint = await readState(files.endpoint);
+      let online = false;
+      if (binding && endpoint?.port) {
+        online = await fetch(`http://127.0.0.1:${endpoint.port}/ready`, {
+          headers: { authorization: 'Bearer ' + binding.token },
+          signal: AbortSignal.timeout(1500),
+        }).then(r => r.ok).catch(() => false);
+      }
+      return {
+        provider: item.name,
+        displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
+        profileDirectoryName: item.profileDirectoryName,
+        default: item.default === true,
+        transport: item.transport || 'playwright',
+        paired: Boolean(binding),
+        online,
+        origins: item.origins ?? [],
+      };
+    }));
+    const output = { providers: list, elapsedMs: Math.round(performance.now() - started) };
+    return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+  });
+
+  server.registerTool('browser_extract', {
+    description: [
+      'Fast read-only single-page content & selector extractor (~0.6s, no internal LLM).',
+      'USE FOR: reading page title, visible text, or specific CSS selector text/links/attributes from a known URL (including authenticated internal pages via paired Chrome profiles).',
+      'DO NOT USE FOR: clicking buttons, filling forms, or multi-step flows (use browser_task), or UI screenshots/annotations (use browser_inspect).',
+      'BOUNDARIES: strictly read-only; opens one tab in the AAP group and closes it immediately after extraction.',
+    ].join(' '),
+    inputSchema: {
+      startUrl: startUrl.describe('HTTP or HTTPS page to read'),
+      provider: z.string().max(100).optional().describe('Registered Chrome profile provider name (defaults to default provider).'),
+      selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors whose matched elements text/href/value will be extracted.'),
+      maxTextChars: z.number().int().min(200).max(50_000).optional().describe('Maximum characters of page body innerText to return. Defaults to 8000.'),
+      includeSnapshot: z.boolean().optional().describe('Also include the Stagehand accessibility snapshot tree. Defaults to false.'),
+      lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
+      laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
+      mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Optional task-scoped API mocks intercepted via CDP Fetch.'),
+      viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag.'),
+      colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
+      foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
+      dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
+    },
+  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy }, extra) => {
+    return await withDirectPairedSession({
+      toolName: 'browser_extract',
+      errorCode: 'BROWSER_EXTRACT_FAILED',
+      startUrl: targetUrl,
+      provider,
+      lanePreset,
+      laneHeaders,
+      mockRoutes,
+      viewport,
+      colorScheme,
+      foreground,
+      dialogPolicy,
+      timeoutMs: 25_000,
+      extraSignal: extra.signal,
+      traceStartFields: {
+        selectorCount: selectors.length,
+        includeSnapshot,
+        hasLaneHeaders: Boolean(lanePreset || laneHeaders),
+        hasMockRoutes: Boolean(mockRoutes?.length),
+        ...(viewport && { viewport }),
+        ...(colorScheme && { colorScheme }),
+      },
+      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession }) => {
+        assertAllowedPage(session.page.url(), selected.origins);
+        const tEval = performance.now();
+        const extracted = await session.page.evaluate(({ selectors: selList, limit, origins }) => {
+          if (!origins.includes(location.origin)) throw new Error('Browser went outside the site registered for this session.');
+          const title = document.title || '';
+          const rawText = (document.body?.innerText || '').trim();
+          const text = rawText.length > limit ? rawText.slice(0, limit) : rawText;
+          const matches = {};
+          for (const sel of selList) {
+            const nodes = Array.from(document.querySelectorAll(sel)).slice(0, 20);
+            matches[sel] = nodes.map(el => ({
+              tag: el.tagName.toLowerCase(),
+              text: (el.textContent || '').trim().slice(0, 500),
+              ...(el instanceof HTMLAnchorElement && el.href ? { href: el.href } : {}),
+              ...('value' in el && typeof el.value === 'string' && el.value ? { value: el.value.slice(0, 500) } : {}),
+            }));
+          }
+          return { title, url: location.href, text, truncated: rawText.length > limit, totalTextChars: rawText.length, matches };
+        }, { selectors, limit: maxTextChars, origins: selected.origins });
+        assertAllowedPage(extracted.url, selected.origins);
+        const extractMs = Math.round(performance.now() - tEval);
+
+        let snapshot;
+        let snapshotMs = 0;
+        if (includeSnapshot) {
+          const tSnap = performance.now();
+          assertAllowedPage(session.page.url(), selected.origins);
+          snapshot = compactSnapshot((await session.page.snapshot({ includeIframes: false })).formattedTree);
+          snapshotMs = Math.round(performance.now() - tSnap);
+        }
+        if (session.page.url() !== extracted.url) throw new Error('The page navigated during extraction. Retry against the intended page.');
+
+        const diagnostics = compactDiagnostics(await session.getDiagnostics?.());
+        const tFinish = performance.now();
+        const tabCleanup = await closeSession(false);
+        const tabCleanupMs = Math.round(performance.now() - tFinish);
+
+        const elapsedMs = Math.round(performance.now() - started);
+        const timings = { nativeConnectMs, gotoMs, extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs };
+        const diagnosticsCounts = summarizeDiagnosticsCounts(diagnostics);
+        await trace?.record('task_completed', {
+          tool: 'browser_extract',
+          provider: selected.name,
+          url: safeTraceUrl(extracted.url),
+          elapsedMs,
+          timings,
+          totalTextChars: extracted.totalTextChars,
+          ...(diagnosticsCounts && { diagnosticsCounts }),
+          tabCleanup: tabCleanup?.status,
+        }).catch(() => {});
+        if (trace) {
+          await appendBrowserTraceIndex(recoveryRoot, {
+            traceId: trace.id,
+            tool: 'browser_extract',
+            ok: true,
+            elapsedMs,
+            provider: selected.name,
+            url: safeTraceUrl(extracted.url),
+            ...(diagnosticsCounts && { diagnosticsCounts }),
+          }).catch(() => {});
+        }
+        const output = {
+          ...(trace && { traceId: trace.id }),
+          provider: selected.name,
+          ...extracted,
+          ...(snapshot !== undefined && { snapshot }),
+          ...(diagnostics && { diagnostics }),
+          tabCleanup,
+          elapsedMs,
+          timings,
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+      },
+    });
+  });
+
+  server.registerTool('browser_inspect', {
+    description: [
+      'Fast direct UI visual inspection, bug annotation overlay, and lossless PNG screenshot (~0.7s, no internal LLM).',
+      'USE FOR: UI acceptance, visual checks, or drawing numbered bug/warning/ok/info highlights (by CSS selector or viewport box) and returning a lossless PNG screenshot.',
+      'DO NOT USE FOR: multi-step clicks/form interactions (use browser_task) or text-only data extraction without screenshots (use browser_extract).',
+      'BOUNDARIES: read-only on page state (temporary overlay is auto-removed after PNG capture); opens one tab in the AAP group and auto-closes it unless keepOpen: true.',
+    ].join(' '),
+    inputSchema: {
+      startUrl: startUrl.describe('HTTP or HTTPS page to inspect'),
+      provider: z.string().max(100).optional().describe('Name of the registered Chrome profile provider (defaults to the default provider).'),
+      visible: z.boolean().optional().describe('Compatibility option. The capture preserves the current tab and window focus unless foreground: true is set.'),
+      foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
+      dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
+      viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag (e.g. {width:390,height:844,mobile:true}).'),
+      colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
+      lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
+      laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
+      mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Optional task-scoped API mocks intercepted via CDP Fetch.'),
+      keepOpen: z.boolean().optional().describe('Keep the task tab open after capture. Defaults to false.'),
+      captureScreenshot: z.boolean().optional().describe('Save a lossless PNG screenshot. Defaults to true.'),
+      fullPage: z.boolean().optional().describe('Capture full scrollable page beyond the viewport. Defaults to false.'),
+      clipSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to capture a cropped screenshot of a single element.'),
+      clip: clipRectSchema.optional().describe('Optional custom viewport pixel region {x, y, width, height} to capture a region screenshot.'),
+      annotations: z.array(directAnnotationSchema).max(20).optional().describe('Optional numbered UI bug highlights drawn before capturing the PNG.'),
+      screenshotDir: z.string().max(512).optional().describe('Optional absolute directory to save the PNG.'),
+      returnImages: z.boolean().optional().describe('Include the PNG as an MCP image content block. Defaults to true.'),
+    },
+  }, async ({
+    startUrl: targetUrl,
+    provider,
+    foreground = false,
+    dialogPolicy,
+    viewport,
+    colorScheme,
+    lanePreset,
+    laneHeaders,
+    mockRoutes,
+    keepOpen = false,
+    captureScreenshot = true,
+    fullPage = false,
+    clipSelector,
+    clip,
+    annotations = [],
+    screenshotDir,
+    returnImages = true,
+  }, extra) => {
+    return await withDirectPairedSession({
+      toolName: 'browser_inspect',
+      errorCode: 'BROWSER_INSPECT_FAILED',
+      startUrl: targetUrl,
+      provider,
+      lanePreset,
+      laneHeaders,
+      mockRoutes,
+      viewport,
+      colorScheme,
+      foreground,
+      dialogPolicy,
+      timeoutMs: 30_000,
+      extraSignal: extra.signal,
+      traceStartFields: {
+        annotationCount: annotations.length,
+        captureScreenshot,
+        fullPage,
+        clipped: Boolean(clipSelector || clip),
+        hasLaneHeaders: Boolean(lanePreset || laneHeaders),
+        hasMockRoutes: Boolean(mockRoutes?.length),
+        ...(viewport && { viewport }),
+        ...(colorScheme && { colorScheme }),
+      },
+      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession }) => {
+        const resolvedScreenshotDir = screenshotDir?.trim()
+          ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
+          : path.join(path.dirname(configFile), 'screenshots');
+
+        const finalUrl = session.page.url();
+        assertAllowedPage(finalUrl, selected.origins);
+        const tSnap = performance.now();
+        const snap = await session.page.snapshot({ includeIframes: false });
+        if (session.page.url() !== finalUrl) throw new Error('The page navigated during inspection. Retry against the intended page.');
+        const snapshotMs = Math.round(performance.now() - tSnap);
+
+        let placed = [];
+        let overlayMs = 0;
+        let captureMs = 0;
+        let writeMs = 0;
+        let cleanupMs = 0;
+        let screenshotPath = null;
+        let pngBytes = null;
+
+        if (annotations.length > 0) {
+          const tOverlay = performance.now();
+          assertAllowedPage(session.page.url(), selected.origins);
+          placed = await session.page.evaluate(renderAnnotationsInPage, {
+            containerId: ANNOTATE_CONTAINER_ID,
+            items: annotations.map(item => ({
+              ...(item.selector ? { selector: item.selector } : {}),
+              ...(item.box ? { box: item.box } : {}),
+              label: item.label,
+              severity: item.severity ?? 'bug',
+            })),
+            styles: SEVERITY_STYLES,
+          });
+          overlayMs = Math.round(performance.now() - tOverlay);
+        }
+
+        try {
+          if (captureScreenshot || placed.length > 0) {
+            if (session.page.url() !== finalUrl) throw new Error('The page navigated before screenshot capture.');
+            const tCap = performance.now();
+            if (fullPage || clipSelector || clip) {
+              const capParams = { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) };
+              if (clipSelector) {
+                const box = await session.page.evaluate(sel => {
+                  const el = document.querySelector(sel);
+                  if (!el) return null;
+                  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+                  const r = el.getBoundingClientRect();
+                  return r.width > 0 && r.height > 0
+                    ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
+                    : null;
+                }, clipSelector);
+                if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
+                capParams.clip = box;
+                capParams.captureBeyondViewport = true;
+              } else if (clip) {
+                capParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
+              }
+              const capRes = await session.page.sendCDP('Page.captureScreenshot', capParams);
+              pngBytes = Buffer.from(capRes.data, 'base64');
+            } else {
+              pngBytes = await session.page.screenshot({ type: 'png' });
+            }
+            if (session.page.url() !== finalUrl) throw new Error('The page navigated during screenshot capture.');
+            captureMs = Math.round(performance.now() - tCap);
+            const tWrite = performance.now();
+            await mkdir(resolvedScreenshotDir, { recursive: true });
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+            const prefix = placed.length > 0 ? 'annotated' : 'capture';
+            screenshotPath = path.join(resolvedScreenshotDir, `${prefix}-${stamp}-${randomUUID().slice(0, 6)}.png`);
+            await writeFile(screenshotPath, pngBytes);
+            writeMs = Math.round(performance.now() - tWrite);
+          }
+        } finally {
+          if (placed.length > 0 && !keepOpen && session.page.url() === finalUrl) {
+            const tClean = performance.now();
+            await session.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+            cleanupMs = Math.round(performance.now() - tClean);
+          }
+        }
+
+        if (session.page.url() !== finalUrl) throw new Error('The page navigated during inspection. Retry against the intended page.');
+        const diagnostics = compactDiagnostics(await session.getDiagnostics?.());
+        const tFinish = performance.now();
+        const tabCleanup = await closeSession(keepOpen);
+        const tabCleanupMs = Math.round(performance.now() - tFinish);
+
+        const elapsedMs = Math.round(performance.now() - started);
+        const timings = {
+          nativeConnectMs,
+          gotoMs,
+          snapshotMs,
+          overlayMs,
+          captureMs,
+          writeMs,
+          cleanupMs,
+          tabCleanupMs,
+        };
+        const diagnosticsCounts = summarizeDiagnosticsCounts(diagnostics);
+        await trace?.record('task_completed', {
+          tool: 'browser_inspect',
+          provider: selected.name,
+          url: safeTraceUrl(finalUrl),
+          elapsedMs,
+          timings,
+          annotationsPlaced: placed.length,
+          screenshotBytes: pngBytes?.length ?? 0,
+          ...(diagnosticsCounts && { diagnosticsCounts }),
+          tabCleanup: tabCleanup?.status,
+        }).catch(() => {});
+        if (trace) {
+          await appendBrowserTraceIndex(recoveryRoot, {
+            traceId: trace.id,
+            tool: 'browser_inspect',
+            ok: true,
+            elapsedMs,
+            provider: selected.name,
+            url: safeTraceUrl(finalUrl),
+            annotationsPlaced: placed.length,
+            ...(diagnosticsCounts && { diagnosticsCounts }),
+          }).catch(() => {});
+        }
+
+        const output = {
+          ...(trace && { traceId: trace.id }),
+          url: finalUrl,
+          provider: selected.name,
+          tabCleanup,
+          ...(screenshotPath && {
+            screenshot: {
+              path: screenshotPath,
+              bytes: pngBytes.length,
+              ...(fullPage ? { fullPage: true } : {}),
+              ...(clipSelector ? { clipSelector } : {}),
+              ...(clip ? { clip } : {}),
+              annotations: placed,
+            },
+          }),
+          ...(diagnostics && { diagnostics }),
+          snapshot: compactSnapshot(snap.formattedTree),
+          elapsedMs,
+          timings,
+        };
+        const content = [{ type: 'text', text: JSON.stringify(output) }];
+        if (returnImages && pngBytes) {
+          content.push({ type: 'image', mimeType: 'image/png', data: pngBytes.toString('base64') });
+        }
+        return { content, structuredContent: output };
+      },
+    });
+  });
+
+  server.registerTool('browser_guide', {
+    description: [
+      'Open a page in a paired Chrome tab and render real-time click-through onboarding highlight boxes, step badges, and instruction cards directly inside that tab (strictly tab-scoped, zero interference to other tabs).',
+      'Set keepOpen=true (default) so the user can see and interact with the guided page directly, or returnImage=true to also capture a PNG snapshot with the live guide overlay.',
+    ].join(' '),
+    inputSchema: {
+      startUrl: startUrl.describe('HTTP or HTTPS page to display onboarding guides on.'),
+      markers: z.array(z.strictObject({
+        selector: z.string().trim().min(1).max(300).optional().describe('CSS selector of the target element to highlight.'),
+        box: z.strictObject({ x: z.number(), y: z.number(), width: z.number().min(8), height: z.number().min(8) }).optional(),
+        step: z.string().max(24).optional(),
+        title: z.string().max(120).optional(),
+        instruction: z.string().max(300).optional(),
+        style: z.enum(['action', 'focus', 'warning', 'ok']).optional(),
+      })).min(1).max(12).describe('Onboarding guide markers to draw on the page.'),
+      banner: z.string().max(300).optional().describe('Optional bottom onboarding banner text.'),
+      provider: z.string().max(100).optional().describe('Registered Chrome profile provider name.'),
+      keepOpen: z.boolean().optional().describe('Keep the guided tab open for human interaction (default true).'),
+      foreground: z.boolean().optional().describe('Bring the guided tab to foreground (default true).'),
+      returnImage: z.boolean().optional().describe('Also return a PNG screenshot of the guided page (default false).'),
+    },
+  }, async ({ startUrl: targetUrl, markers, banner, provider, keepOpen = true, foreground = true, returnImage = false }, extra) => {
+    return await withDirectPairedSession({
+      toolName: 'browser_guide',
+      errorCode: 'BROWSER_GUIDE_FAILED',
+      startUrl: targetUrl,
+      provider,
+      foreground,
+      timeoutMs: 25_000,
+      extraSignal: extra.signal,
+      execute: async ({ session, selected, trace, started, closeSession }) => {
+        assertAllowedPage(session.page.url(), selected.origins);
+        const rendered = await session.page.evaluate(renderGuideInPage, {
+          containerId: GUIDE_CONTAINER_ID,
+          themes: GUIDE_STYLE_THEME,
+          markers,
+          banner: banner || '',
+          interactiveNext: false,
+        });
+        let shotBase64;
+        if (returnImage) {
+          const png = await session.page.screenshot({ type: 'png' });
+          shotBase64 = png.toString('base64');
+        }
+        const tabCleanup = await closeSession(keepOpen);
+        const elapsedMs = Math.round(performance.now() - started);
+        await trace?.record('task_completed', { tool: 'browser_guide', provider: selected.name, count: rendered.count, keepOpen, elapsedMs });
+        if (trace) {
+          await appendBrowserTraceIndex(recoveryRoot, {
+            traceId: trace.id,
+            tool: 'browser_guide',
+            ok: true,
+            elapsedMs,
+            provider: selected.name,
+            url: safeTraceUrl(targetUrl),
+          }).catch(() => {});
+        }
+        const payload = {
+          ...(trace && { traceId: trace.id }),
+          ok: true,
+          url: targetUrl,
+          count: rendered.count,
+          keepOpen,
+          elapsedMs,
+          tabCleanup,
+        };
+        const content = [{ type: 'text', text: JSON.stringify(payload) }];
+        if (shotBase64) content.push({ type: 'image', data: shotBase64, mimeType: 'image/png' });
+        return { structuredContent: payload, content };
+      },
+    });
+  });
+}

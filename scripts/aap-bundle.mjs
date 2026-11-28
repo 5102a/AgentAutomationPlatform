@@ -34,6 +34,8 @@ const MCP_SHARED_FILES = [
   'mcp/catalog.mjs',
   'mcp/clients.mjs',
   'mcp/stdio.pyw',
+  'mcp/supervisor.mjs',
+  'mcp/shared',
 ];
 
 async function pathExists(target) {
@@ -157,7 +159,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
         if (!await pathExists(from)) continue;
         const to = join(mcpStage, shared);
         await mkdir(dirname(to), { recursive: true });
-        await cp(from, to, { dereference: false });
+        await cp(from, to, { recursive: true, dereference: false });
       }
       await cp(
         join(resolvedRoot, 'mcp', item.dir),

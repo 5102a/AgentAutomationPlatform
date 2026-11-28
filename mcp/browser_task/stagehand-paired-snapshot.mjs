@@ -37,9 +37,10 @@ export function isPageLink(href, currentUrl, origins) {
   if (typeof href !== 'string' || !href) return false;
   const target = URL.parse(href, currentUrl);
   const current = new URL(currentUrl);
+  const isSpaHashRoute = target?.hash?.startsWith('#/') && target.hash !== current.hash;
   return Boolean(target && /^https?:$/.test(target.protocol) && !target.username && !target.password
     && origins.includes(target.origin)
-    && (target.origin !== current.origin || target.pathname !== current.pathname || target.search !== current.search));
+    && (target.origin !== current.origin || target.pathname !== current.pathname || target.search !== current.search || isSpaHashRoute));
 }
 
 export async function readCurrentPageLink(page, xpath) {
@@ -60,13 +61,16 @@ export async function resolvePairedLink(page, snapshot, id, origins) {
 }
 
 export async function waitForPairedNavigation(page, previousUrl, expectLink, origins, signal) {
+  const readHref = () => (typeof page.evaluate === 'function'
+    ? page.evaluate(() => location.href).catch(() => page.url())
+    : Promise.resolve(page.url()));
   if (expectLink) {
     const deadline = performance.now() + 850;
-    while (page.url() === previousUrl && performance.now() < deadline) {
+    while (await readHref() === previousUrl && performance.now() < deadline) {
       await setTimeout(30, undefined, { signal });
     }
   }
-  const current = page.url();
+  const current = await readHref();
   if (current === previousUrl) return false;
   assertAllowedPage(current, origins);
   if (expectLink && isPageLink(current, previousUrl, origins)) {

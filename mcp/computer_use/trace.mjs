@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { readTailJsonlEntries } from '../shared/trace-index.mjs';
 
 const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 
@@ -146,35 +147,19 @@ export async function appendDesktopTraceIndex(traceRoot, entry) {
 
 export async function listDesktopTraces(traceRoot, { limit = 20, tool, onlyFailed = false } = {}) {
   const indexPath = path.join(traceRoot, 'index.jsonl');
-  try {
-    const raw = await readFile(indexPath, 'utf8');
-    const entries = raw
-      .split(/\r?\n/)
-      .filter(Boolean)
-      .map(line => {
-        try { return JSON.parse(line); } catch { return null; }
-      })
-      .filter(Boolean)
-      .reverse();
-
-    const filtered = entries.filter(item => {
+  const { total, entries } = await readTailJsonlEntries(indexPath, {
+    limit,
+    filter: item => {
       if (tool && item.tool !== tool) return false;
       if (onlyFailed && item.ok !== false && item.completed !== false) return false;
       return true;
-    });
-
-    const maxItems = Math.max(1, Math.min(200, Number(limit) || 20));
-    return {
-      indexPath,
-      total: filtered.length,
-      traces: filtered.slice(0, maxItems),
-    };
-  } catch (err) {
-    if (err?.code === 'ENOENT') {
-      return { indexPath, total: 0, traces: [] };
-    }
-    throw err;
-  }
+    },
+  });
+  return {
+    indexPath,
+    total,
+    traces: entries,
+  };
 }
 
 export async function readDesktopTrace(traceRoot, traceId, limit = 100) {

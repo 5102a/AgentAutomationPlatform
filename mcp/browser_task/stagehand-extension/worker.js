@@ -228,6 +228,10 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         requireActive();
         const windowId = current?.id;
         if (!Number.isInteger(windowId) || windowId < 0) throw new Error('Open an existing Chrome window for this paired profile first.');
+        tab.windowId = windowId;
+        if (isForeground && current?.state === 'minimized' && typeof chrome.windows?.update === 'function') {
+          await chrome.windows.update(windowId, { state: 'normal', focused: true }).catch?.(() => {});
+        }
         if (isForeground && typeof chrome.tabs.query === 'function') {
           const activeTabs = await chrome.tabs.query({ windowId, active: true }).catch(() => []);
           if (activeTabs?.[0]?.id !== undefined) tab.previousActiveTabId = activeTabs[0].id;
@@ -361,6 +365,13 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       if ((method !== 'Page.bringToFront' || tab.foreground)
           && !(tab.laneHeaders && (method === 'Target.setAutoAttach' || method === 'Network.disable'))) {
         let cmdParams = params ? { ...params } : {};
+        if (method === 'Page.captureScreenshot' && Number.isInteger(tab.windowId)
+            && typeof chrome.windows?.get === 'function' && typeof chrome.windows?.update === 'function') {
+          const win = await chrome.windows.get(tab.windowId).catch(() => null);
+          if (win?.state === 'minimized') {
+            await chrome.windows.update(tab.windowId, { state: 'normal', focused: false }).catch(() => {});
+          }
+        }
         if (targetTabId !== tab.id && method === 'Runtime.evaluate' && cmdParams.contextId !== undefined) {
           delete cmdParams.contextId;
         }
