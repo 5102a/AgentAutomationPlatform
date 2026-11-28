@@ -1,6 +1,5 @@
 import { mkdir, writeFile } from 'node:fs/promises';
 import { dirname, isAbsolute } from 'node:path';
-import { sanitizedSandboxEnv, type ProxySessionHandle, type ProxyTelemetry } from './llm-proxy.ts';
 import { assertRoleHarness, type RoleModelPolicy, type RsiRole } from './tcb-policy.ts';
 
 // The only model the RSI executors may use, in the bare form shared by the
@@ -219,48 +218,15 @@ export interface HeadlessConfig {
   // Absolute marker path owned by the caller. Writing it releases the Win32
   // process tree through scripts/windows.pyw; the executor never guesses.
   readonly cancelMarkerPath?: (order: WorkOrder) => string;
-  // Starts the TCB local LLM proxy for one work order. The sandbox receives only
-  // the loopback URL and the one-shot session token.
-  readonly proxyFactory?: (order: WorkOrder) => Promise<ProxySessionHandle>;
 }
 
-// The harness output does not expose a turn or tool-call count, so those fields
-// are derived only from authoritative proxy traffic.
-function executionTelemetry(
-  proxied: ProxyTelemetry | undefined,
-  steps: number,
-): ExecutionTelemetry {
-  if (!proxied) {
-    // Without the TCB proxy there is no authoritative usage or cost evidence.
-    return {
-      uncachedInputTokens: 0,
-      cachedInputTokens: 0,
-      outputTokens: 0,
-      effectiveCost: 0,
-      steps,
-      toolCalls: 0,
-      wallMs: 0,
-      telemetryValid: false,
-    };
-  }
+function emptyTelemetry(): ExecutionTelemetry {
   return {
-    uncachedInputTokens: proxied.uncachedInputTokens,
-    cachedInputTokens: proxied.cachedInputTokens,
-    outputTokens: proxied.outputTokens,
-    effectiveCost: proxied.effectiveCost,
-    steps,
-    toolCalls: 0,
-    wallMs: proxied.wallMs,
-    telemetryValid: proxied.telemetryValid,
+    uncachedInputTokens: 0, cachedInputTokens: 0, outputTokens: 0,
+    effectiveCost: 0, steps: 0, toolCalls: 0, wallMs: 0, telemetryValid: false,
   };
 }
 
-/**
- * Headless executor for one role. It keeps the fixed argv contract, validates the
- * role binding before anything runs, routes every model call through the TCB
- * proxy and reports the proxy's authoritative telemetry. Cancellation is a marker
- * file, which lets the Windows tree runner end the whole process tree.
- */
 export function createHeadlessExecutor(config: HeadlessConfig): AgentExecutor {
   const model = config.model ?? DEEPSEEK_MODEL;
   if (!SUPPORTED_HARNESSES.includes(config.harness)) {
@@ -276,7 +242,6 @@ export function createHeadlessExecutor(config: HeadlessConfig): AgentExecutor {
   }
   const sessionId = (order: WorkOrder) => `headless-${order.id}`;
   const runs = new Map<string, ExecutionTelemetry>();
-  const proxies = new Map<string, ProxySessionHandle>();
 
   return {
     id: 'headless',
@@ -291,29 +256,12 @@ export function createHeadlessExecutor(config: HeadlessConfig): AgentExecutor {
       }
       if (spec.harness !== config.harness) throw new Error('无头执行 harness 与配置不符。');
 
-      const proxy = config.proxyFactory ? await config.proxyFactory(order) : undefined;
-      if (proxy) proxies.set(order.id, proxy);
-      const env = proxy
-        ? sanitizedSandboxEnv(config.env ?? {}, proxy)
-        : config.env;
-      let proxied: ProxyTelemetry | undefined;
-      let steps = 0;
-      try {
-        await config.run(commandFor(spec, order.prompt), {
-          cwd: order.cwd,
-          ...(env ? { env } : {}),
-          timeout: config.timeout ?? 30000,
-        });
-        proxied = proxy?.telemetry();
-        // One upstream request is one observed model turn; nothing else is claimed.
-        steps = proxied?.requests ?? 0;
-      } finally {
-        if (proxy) {
-          await proxy.close().catch(() => undefined);
-          proxies.delete(order.id);
-        }
-      }
-      runs.set(order.id, executionTelemetry(proxied, steps));
+      await config.run(commandFor(spec, order.prompt), {
+        cwd: order.cwd,
+        ...(config.env ? { env: config.env } : {}),
+        timeout: config.timeout ?? 30000,
+      });
+      runs.set(order.id, emptyTelemetry());
       return {
         status: 'started',
         sessionId: sessionId(order),
@@ -352,9 +300,6 @@ export function createHeadlessExecutor(config: HeadlessConfig): AgentExecutor {
       } catch {
         return { status: 'unknown', reason: '写入取消标记失败，取消结果未知。' };
       }
-      // The proxy token dies with the run, so a cancelled order cannot keep billing.
-      proxies.get(order.id)?.revoke();
-      proxies.delete(order.id);
       return { status: 'cancelled', sessionId: sessionId(order) };
     },
   };

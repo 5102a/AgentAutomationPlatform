@@ -8,7 +8,6 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { localBackend, type JsonObject } from '@aap/core';
 import { ApiError, createClient } from '@aap/sdk';
-import { jsonlCapabilities } from '../src/local/workflow.ts';
 import { PgApprovals } from '../src/postgres/approvals.ts';
 import { PgSharedContext } from '../src/postgres/context.ts';
 import { PgLedger } from '../src/postgres/ledger.ts';
@@ -117,7 +116,7 @@ async function fixture(): Promise<ApiFixture> {
     traceTree: new PgTraceTree(pool),
     tempRoot,
     artifactDir,
-    backend: localBackend(jsonlCapabilities(artifactDir)),
+    backend: localBackend(new Map()),
     app: null,
     client: null,
     async start(options = {}) {

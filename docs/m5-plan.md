@@ -9,13 +9,13 @@
 
 本文是 M5（v14）的落地设计与**文件互斥工单表**。承接基线是 v13 双通道不可变上线 `868f8cbbf1817631ddb1c6ba6ac8b53faf647126`（主发行 219 文件、UIG 独立通道 `e443cf6e…13ebb4`、迁移 `014` 已对生产库只追加落地），回执见[发布验收证据](history/releases.md)的 M4 行与[结构化回执](evidence/2026-11-21.json)的 `m4FinalVerification`。
 
-> **本文的性质**：第一至五节是**设计与工单表**。文中以代码字体书写的路径（例如 `src/postgres/dev-tracks.ts`、`migrations/015_feature_tracks_and_integration.sql`）在对应波次交付前**并不存在**，因此一律不写成 Markdown 链接，避免制造死链；已存在的文件使用仓库相对链接，并由 `node scripts/check-docs.mjs` 与 `node scripts/check-harness.mjs` 核验。
+> **本文的性质**：第一至五节是**设计与工单表**。文中以代码字体书写的路径（例如 dev-tracks.ts（已移除）、`migrations/015_feature_tracks_and_integration.sql`）在对应波次交付前**并不存在**，因此一律不写成 Markdown 链接，避免制造死链；已存在的文件使用仓库相对链接，并由 `node scripts/check-docs.mjs` 与 `node scripts/check-harness.mjs` 核验。
 
 ## 一、M5 定位、闭环愿景与串并行边界
 
 ### 1.1 承接的 v13 基线（如实引用）
 
-M4（v13）已经让 AAP 具备「单机多 Worker 协同、零停机迁移护栏、开放领域插件、多轨受控优化器」，并把 [agent.code-worktree.v1](../src/orchestration/code-workflow.ts) 与 `agent.lead-orchestrate.v1`（[lead.ts](../src/orchestration/lead.ts)）的自举闭环跑上线。但这条闭环目前仍是**一次只推进一个需求**的形态：一条工单一个工作树、一次合流、一次发版。M5 要解决的不是「能不能自己改自己」，而是「**能不能同时改很多处、各自独立试跑、再安全地合到一起**」。
+M4（v13）已经让 AAP 具备「单机多 Worker 协同、零停机迁移护栏、开放领域插件、多轨受控优化器」，并把 [agent.code-worktree.v1](../src/orchestration/code-workflow.ts) 与 `agent.lead-orchestrate.v1`（lead.ts（已移除））的自举闭环跑上线。但这条闭环目前仍是**一次只推进一个需求**的形态：一条工单一个工作树、一次合流、一次发版。M5 要解决的不是「能不能自己改自己」，而是「**能不能同时改很多处、各自独立试跑、再安全地合到一起**」。
 
 | 维度 | v13（`868f8cbb`）实测状态 | 权威来源 |
 | --- | --- | --- |
@@ -330,7 +330,7 @@ CREATE INDEX idx_integration_batches_base
 
 **迁移登记**：[migrate.ts](../src/postgres/migrate.ts) 的 `files` 数组追加 `'015_feature_tracks_and_integration.sql'`；`015` **不需要** `NON_TRANSACTIONAL` 登记（本迁移全部是空表的 `CREATE TABLE` / `CREATE INDEX`，单事务安全；M4 已确认 `migrate.ts` 只有单一事务这一条路径）。`check-migration-safety.mjs` 必须对本文件 `exit 0`——若被拦，说明 DDL 与护栏口径不一致，**先改 DDL 而不是补白名单**。
 
-### 3.2 `src/postgres/dev-tracks.ts`：`PgDevTracks`
+### 3.2 dev-tracks.ts（已移除）：`PgDevTracks`
 
 新模块，不修改任何既有仓储。导出 `PgDevTracks` 类、`DEV_TRACK_STATUSES`、`DEV_TRACK_LOCK = 92614014`、`MAX_TRACK_KEY_CHARS = 64`、错误类型 `DevTrackError`（带稳定 `reason`）。
 
@@ -381,7 +381,7 @@ CREATE INDEX idx_integration_batches_base
 
 **并发与锁**：所有写方法在自己的 `db.transaction` 里先取 `pg_advisory_xact_lock(92614014, 1)`。注意本仓库的既有约束：**会话级锁必须在 `BEGIN REPEATABLE READ` 之前取**，否则快照过期；本模块只用 `pg_advisory_xact_lock`（事务级），不涉及该问题，但要在模块注释里写清，避免后来者改成会话锁时踩坑。事务隔离级别用 `READ COMMITTED`（默认），因为守卫读的是刚刚被锁保护的行，不需要快照隔离。
 
-### 3.3 `src/orchestration/track-preview.ts`：隔离试跑引擎
+### 3.3 track-preview.ts（已移除）：隔离试跑引擎
 
 预览是 M5「并行」的物理载体：**每个开发版本都能起一对自己的 `api + worker`，互不干扰，也绝不碰线上数据。**
 
@@ -432,7 +432,7 @@ CREATE INDEX idx_integration_batches_base
 
 ## 四、板块 ③：集成合流工作树、冲突再整合、上线前全量回归与回滚门禁（`v14c`）
 
-### 4.1 `src/orchestration/integration.ts`（纳入 `TCB_IMMUTABLE_PATHS`）
+### 4.1 integration.ts（已移除）（纳入 `TCB_IMMUTABLE_PATHS`）
 
 这是 M5 的**唯一写 `main` 的入口**。它是信任边界本身：一个能改它的候选就能绕过全部门禁直接把代码推进生产分支，因此在 Wave 3A 追加进 [policy.ts](../src/execution/tcb-policy.ts) 的 `TCB_IMMUTABLE_PATHS`（人工工单）。
 
@@ -588,8 +588,8 @@ createIntegration(input, idempotencyKey?)  -> IntegrationBatchView
 | 工单 | 板块 | 允许改动/新建白名单 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
 | `v14a-concurrency-base` | ① | `src/server/main.ts`、worker-concurrency.test.ts（已移除）（新建） | `poolMax` 纯函数 + `AAP_PG_POOL_MAX` + 池上限 128；`DEFAULT_WORKER_CONCURRENCY = 8`、`WORKER_RECOMMENDED_CONCURRENCY = 40`；领单抖动 `[400,600)`；启动日志三事件。`scripts/windows.pyw` 与 `.env` 不在本工单内（TCB → `v14h`） |
-| `v14b-dev-tracks` | ② | `src/postgres/dev-tracks.ts`（新建）、dev-tracks.test.ts（已移除）（新建） | `PgDevTracks` 全方法；状态机转移表逐条；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` 九类原因码。迁移 `015` 与 `migrate.ts` 登记 → **人工工单 `v14h`** |
-| `v14c-integration-gate` | ③ | `src/orchestration/integration.ts`（新建）、integration-gate.test.ts（已移除）（新建） | `integration:main` 串行仲裁、集成工作树复用 `mergeVerifiedCommits`、再整合 ≤2 轮 + 强制再评审、六类全量回归硬门禁（`skip` 即失败）、`git update-ref` CAS 推进；**绝不调用 `aap-release`** |
+| `v14b-dev-tracks` | ② | dev-tracks.ts（已移除）（新建）、dev-tracks.test.ts（已移除）（新建） | `PgDevTracks` 全方法；状态机转移表逐条；评审绑定 `headSha`（`review_stale`）；`assertIntegrable` 九类原因码。迁移 `015` 与 `migrate.ts` 登记 → **人工工单 `v14h`** |
+| `v14c-integration-gate` | ③ | integration.ts（已移除）（新建）、integration-gate.test.ts（已移除）（新建） | `integration:main` 串行仲裁、集成工作树复用 `mergeVerifiedCommits`、再整合 ≤2 轮 + 强制再评审、六类全量回归硬门禁（`skip` 即失败）、`git update-ref` CAS 推进；**绝不调用 `aap-release`** |
 | `v14g-bench-concurrency` | ① | bench-types.ts（已移除）、bench-runner.ts（已移除）、rsi-bench.test.ts（已移除） | `MAX_PG_CONCURRENCY = 16`、`MAX_NON_PG_CONCURRENCY = 40`；注释与报错文案同步；默认值不变；边界单测改为引用常量（`17` / `41` 被拒） |
 
 > **为什么 `v14g` 单独一路**：它与 `v14a` 同属板块 ①，但落点文件完全不重叠（`src/rsi/*` vs `src/server/main.ts`），合并成一个工单只会让「并发上限」与「连接池」两件事在同一个提交里互相掩盖。文件互斥优先于主题聚合。
@@ -709,7 +709,7 @@ Wave 1 收口后，把接口冻结成可被 Wave 2 直接调用的形状，**不
 - **池上限越界是报错而非截断告警**：设计稿曾写「超 128 截断并告警」，实现改为**显式抛错**——截断会让运维误以为配置生效，连接超时会表现成「莫名其妙的慢」，比启动就失败更难查。
 - **预览 schema 带 8 位哈希后缀**：`previewSchemaName` 派生 `aap_preview_<可读前缀≤23>_<8位sha256>`，并为「同 schema 双实例」增加拒绝路径（Wave 2C P1-1）。这比设计稿 3.3 的「`shortId` 为 track id 前 8 位」更强：同一 track 的不同并行实例不会撞名。
 - **集成多了一个执行器直连层**：Wave 2A 曾因 P0-1 在 HTTP 层临时写 `createIntegrationStoreBridge` 补跳状态机；Wave 3B 在 `src` 侧根治 P0-1 后**已摘除该桥接**，集成执行器直接注入真实 `PgDevTracks`（两侧逐字段同形，零适配层）。
-- **准入拒绝码是十类而非九类**：设计稿 3.2 列九类，实现把 `verification` 拆成 `verification_missing` / `verification_failed` 两类（见 `src/postgres/dev-tracks.ts` 的 `DevTrackRejectCode`）。
+- **准入拒绝码是十类而非九类**：设计稿 3.2 列九类，实现把 `verification` 拆成 `verification_missing` / `verification_failed` 两类（见 dev-tracks.ts（已移除） 的 `DevTrackRejectCode`）。
 - **集成批次转为 `failed` 的路径显式化了 CAS 之后写库失败**：CAS 前任一关键状态写失败立即 `batch_invalid` 阻断（`main` 未动）；CAS 后 `ready_for_release` 写失败重试一次，仍失败也报 `batch_invalid`（`main` 已动，需人工对齐）。这是 Wave 2C P0-1/P1-9 的落地形态。
 
 ### 9.3 Wave 2C 审计：4 P0 + 8 P1 + `todo>0` 拦截加固（全部已根治）

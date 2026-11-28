@@ -42,14 +42,14 @@ M1 严格遵守[工程 Harness 红线](harness.md)：`packages/core` 零第三�
 | 工单 | 所属板块 | 允许改动/新建白名单 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
 | `v10a-context-approvals` | 板块 2 · 状态层 | `migrations/010_shared_context_and_approvals.sql`、`src/postgres/migrate.ts`、`src/postgres/context.ts`、`src/postgres/approvals.ts`、`tests/context-approvals.test.ts` | 只追加 `shared_contexts`（`task`/`project` 两级权限、拒绝越权跨单读、拒收私有草稿）与 `approval_requests`（创建、待决列表、幂等批准/驳回、审批状态校验）；隔离 PG 回归全绿 |
-| `v10b-external-action` | 板块 3 · 外部受理层 | `src/execution/external-action.ts`、`tests/external-action.test.ts` | `ExternalActionAdapter` 与四步状态机（`PgLedger` 预占 → 审批门禁校验 → 幂等派发 → 权威回执对账）；超时进入 `unknown` 严禁重发；内置 ACP 权威动作安全干跑/沙箱适配（不触碰 `src/mv/`） |
-| `v10c-llm-workflow` | 板块 5 · 业务 LLM 试点 | `src/local/llm-workflow.ts`、`tests/llm-workflow.test.ts` | 新增 `local.llm-brief.v1`（`prepare → execute → verify`），强制经 `createLocalLlmProxy` 转发并按权威 `usage` 计量，缺失遥测 fail-closed，交付 JSON 产物 SHA-256，支持脱敏 Trace 回流 Dev Archive |
+| `v10b-external-action` | 板块 3 · 外部受理层 | external-action.ts（已移除）、external-action.test.ts（已移除） | `ExternalActionAdapter` 与四步状态机（`PgLedger` 预占 → 审批门禁校验 → 幂等派发 → 权威回执对账）；超时进入 `unknown` 严禁重发；内置 ACP 权威动作安全干跑/沙箱适配（不触碰 mv（已移除）） |
+| `v10c-llm-workflow` | 板块 5 · 业务 LLM 试点 | llm-workflow.ts（已移除）、llm-workflow.test.ts（已移除） | 新增 `local.llm-brief.v1`（`prepare → execute → verify`），强制经 `createLocalLlmProxy` 转发并按权威 `usage` 计量，缺失遥测 fail-closed，交付 JSON 产物 SHA-256，支持脱敏 Trace 回流 Dev Archive |
 
 ### Wave 2（两路并行集成）
 
 | 工单 | 所属板块 | 核心落点 | 核心契约与独立验收 |
 | --- | --- | --- | --- |
-| `v10d-lead-orchestration-api` | 板块 1 · 组织与 API/SDK | `src/orchestration/lead.ts`、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、`tests/orchestration.test.ts` | 注册 `agent.lead-orchestrate.v1`（主 Agent 拆解 `goal`、受深度/并发/预算约束委派子任务、独立验收与有限局部返工）；HTTP/SDK 装配新工作流及任务树、共享上下文、审批读写端点 |
+| `v10d-lead-orchestration-api` | 板块 1 · 组织与 API/SDK | lead.ts（已移除）、`src/server/http.ts`、`src/server/main.ts`、`packages/sdk/src/`、orchestration.test.ts（已移除） | 注册 `agent.lead-orchestrate.v1`（主 Agent 拆解 `goal`、受深度/并发/预算约束委派子任务、独立验收与有限局部返工）；HTTP/SDK 装配新工作流及任务树、共享上下文、审批读写端点 |
 | `v10e-uig-inbox-tree` | 板块 4 · UIG 与独立发布预备 | `apps/uig/src/`、`scripts/aap-release.mjs`、`scripts/aap-release.d.mts`、`tests/release.test.ts` | 仅经 `@aap/sdk` 实现「待我决定」聚合收件箱（审批 + 终验）与任务树/依赖/上下文视图；`aap-release` 清单追加独立 `uig` 摘要元数据（向下兼容 v1/v2 回滚） |
 
 ### Wave 3（收口、基线建立、自主进化试跑与上线）

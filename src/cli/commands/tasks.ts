@@ -26,7 +26,6 @@ import { taskIdFromArgs } from '../task-id.ts';
  * - `aap task tree <taskId>`
  * - `aap task trace <taskId> [--max-depth N] [--max-nodes N] [--steps] [--export <filePath>]`
  * - `aap task replay <filePath> [--dry-run] [--wait]`
- * - `aap task routing <taskId> --project <projectId>`
  * - `aap task rerun-plan <taskId> [--from-version N]`
  * - `aap task rerun <taskId> --from-version N`
  * - `aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [--goal <json> | --goal-file <path>]`
@@ -370,18 +369,6 @@ export async function runTaskCommand(
     return;
   }
 
-  if (sub === 'routing') {
-    const id = await taskIdFromArgs(ctx, rest, requireArg);
-    const projectId = requireFlagString(args, 'project', '项目 ID');
-    const routing = await ctx.client.getRoutingDecision(id, projectId);
-    emitResult(
-      ctx,
-      routing,
-      `路由档位：${routing.profile}（${routing.rule}）\n预估成本：${routing.totalCostMinor} · 预估步数：${routing.totalSteps}\n摘要：${routing.decisionDigest}`,
-    );
-    return;
-  }
-
   if (sub === 'rerun-plan') {
     const id = await taskIdFromArgs(ctx, rest, requireArg);
     const fromVersion = flagInt(args, 'from-version');
@@ -688,7 +675,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、retry、wait、report、cancel、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、retry、wait、report、cancel、archive、unarchive、delete、tree、trace、replay、rerun-plan、rerun、replan、decide、preview、watch、respond`,
   );
 }
 

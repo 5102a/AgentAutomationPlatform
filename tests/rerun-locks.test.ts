@@ -6,7 +6,30 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import pg from 'pg';
 import { localBackend } from '@aap/core';
-import { jsonlCapabilities, jsonlWorkflow } from '../src/local/workflow.ts';
+import { writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import type { Capability } from '@aap/core';
+import { artifactName } from '../src/artifacts.ts';
+
+function jsonlWorkflow(): Workflow {
+  return {
+    key: 'test.rerun-single.v1',
+    steps: [{ key: 'work', capability: 'test.rerun.work', needs: [] }],
+    deliveryStep: 'work',
+  };
+}
+PgRerun.registerRerunWorkflow('test.rerun-single.v1', jsonlWorkflow);
+function jsonlCapabilities(artifactDir: string): Map<string, Capability> {
+  return new Map([['test.rerun.work', async (claim) => {
+    const file = artifactName(claim.taskId, 'json');
+    const body = JSON.stringify({ input: claim.input, version: claim.version });
+    await writeFile(join(artifactDir, file), body, 'utf8');
+    return {
+      file, mime: 'application/json', size: Buffer.byteLength(body),
+      sha256: createHash('sha256').update(body).digest('hex'),
+    };
+  }]]);
+}
 import { migrate } from '../src/postgres/migrate.ts';
 import { TaskConflict } from '../src/postgres/tasks.ts';
 import { PgRerun, MAX_RESOURCE_KEY_CHARS } from '../src/postgres/rerun.ts';
@@ -407,13 +430,6 @@ test('未知工作流与不存在的上游版本都显式拒绝', { skip }, asyn
   }
 });
 
-test('jsonlWorkflow 的交付步骤与重跑重建一致，确保重跑不会换掉执行能力', () => {
-  const workflow = jsonlWorkflow();
-  assert.equal(workflow.key, 'local.jsonl-summary.v1');
-  assert.equal(workflow.deliveryStep, 'verify');
-  assert.deepEqual(workflow.steps.map(step => step.key), ['parse', 'summarize', 'verify']);
-});
-
 test('A→B→C 中段 B 已交付被跳过时，C 必须标记 upstream-skipped 且不产生幽灵版本', { skip }, async () => {
   const f = await fixture();
   try {
@@ -490,7 +506,7 @@ test('内置工作流随模块加载自注册，两参构造的 PgRerun 无需�
   try {
     // `single` 是 `jsonlWorkflow()`，它的模块已在测试文件顶部加载。
     assert.ok(
-      PgRerun.registeredRerunWorkflowKeys().includes('local.jsonl-summary.v1'),
+      PgRerun.registeredRerunWorkflowKeys().includes('test.rerun-single.v1'),
       '加载 local/workflow.ts 后 jsonl 的工厂必须已登记',
     );
     // 装配侧未注入 resolver：`fixture()` 里就是 `new PgRerun(main, tasks)`。

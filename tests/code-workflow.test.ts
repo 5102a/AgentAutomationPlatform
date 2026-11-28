@@ -787,7 +787,6 @@ test('TCB 红线覆盖 RSI 定义/裁决面与任务内核写入口：入参阶�
   const decisionSurface = [
     'src/execution/t3-executor.ts',
     'src/execution/tcb-policy.ts',
-    'src/execution/llm-proxy.ts',
     'src/execution/trace-archive.ts',
     'src/postgres/tasks.ts',
     'src/server/http.ts',

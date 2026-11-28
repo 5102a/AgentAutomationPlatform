@@ -11,10 +11,11 @@ import {
 } from '../src/server/http.ts';
 import { readObservability } from '../src/server/observability.ts';
 import { migrate } from '../src/postgres/migrate.ts';
-import { PgTasks } from '../src/postgres/tasks.ts';
+import { PgTasks, type Workflow } from '../src/postgres/tasks.ts';
 import { PgWorkerRegistry } from '../src/postgres/workers.ts';
-import { mvWorkflow } from '../src/mv/workflow.ts';
-import { jsonlWorkflow } from '../src/local/workflow.ts';
+
+const testFlowA: Workflow = { key: 'test.flow-a.v1', steps: [{ key: 'work', capability: 'test.work', needs: [] }], deliveryStep: 'work' };
+const testFlowB: Workflow = { key: 'test.flow-b.v1', steps: [{ key: 'work', capability: 'test.work', needs: [] }], deliveryStep: 'work' };
 
 const url = process.env.AAP_TEST_DATABASE_URL;
 const skip = !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database';
@@ -45,7 +46,7 @@ test('SDK 公开入口保留旧调用并新增只读可观测性方法', async (
     }) as typeof fetch,
   });
   // Existing entry points stay untouched.
-  for (const key of ['listWorkflows', 'listTasks', 'getWorkbench', 'createTask', 'getTask',
+  for (const key of ['listWorkflows', 'listTasks', 'createTask', 'getTask',
     'replanTask', 'decideTask', 'eventsUrl']) {
     assert.equal(typeof (client as unknown as Record<string, unknown>)[key], 'function', key);
   }
@@ -67,8 +68,8 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
   try {
     await migrate(pool);
     const tasks = new PgTasks(pool);
-    const mv = mvWorkflow();
-    const summary = jsonlWorkflow();
+    const mv = testFlowA;
+    const summary = testFlowB;
     const mvId = randomUUID();
     const summaryId = randomUUID();
     await tasks.submit(mvId, { title: 'ACP 短片', input: { targetSeconds: 30, sourceRef: 'f'.repeat(64) } }, mv);
@@ -98,7 +99,7 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
     process.env.AAP_RELEASE_SHA = 'a'.repeat(40);
     // 显式指向不存在的 UIG 指针：不让用例依赖工作目录里恰好有没有 `.local/releases/`。
     const app = await createApi(tasks, null, {
-      port: 8786, artifactDir: uiDir, uiDir, uigActiveFile: join(uiDir, 'uig-active.json'),
+      port: 8786, artifactDir: uiDir, uiDir,
     });
     try {
       const reply = await app.inject({ method: 'GET', url: '/api/v1/observability',
@@ -117,7 +118,7 @@ test('只读可观测性复用任务、路线图与 Trace 且不泄漏秘密、�
       assert.equal(version.statusCode, 200);
       // M6 Phase 0 追加了只读 `uig`（独立 UIG 通道指针）字段：既有的 `release` 逐字不变，
       // 这里没有活动指针，因此该字段如实为 null（区分「没有独立通道」与「旧服务端」）。
-      assert.deepEqual(JSON.parse(version.body), { release: 'a'.repeat(40), uig: null });
+      assert.deepEqual(JSON.parse(version.body), { release: 'a'.repeat(40) });
       assert.equal(version.headers['cache-control'], 'no-store');
       // No write route was added for observability.
       const write = await app.inject({ method: 'POST', url: '/api/v1/observability',
@@ -149,7 +150,7 @@ test('装配 worker 池或开发版本仓储时，/health 在缺 014 / 015 上�
   const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
   const uiDir = await mkdtemp(join(tmpdir(), 'aap-obs-health-'));
   const appOptions = {
-    port: 8786, artifactDir: uiDir, uiDir, uigActiveFile: join(uiDir, 'uig-active.json'),
+    port: 8786, artifactDir: uiDir, uiDir,
   };
   const headers = { host: '127.0.0.1:8786' };
   try {

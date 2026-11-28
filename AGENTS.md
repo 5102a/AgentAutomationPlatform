@@ -13,7 +13,7 @@
 - `packages/core/src/index.ts` 导出任务规划、`WorkQueue` 和 `ExecutionBackend`。核心只依赖运行时标准库。
 - `packages/sdk/src/index.ts` 是程序接入核心入口。先用 `listWorkflows()` 读可用工作流和输入 Schema，派单时保存幂等键，之后按任务 ID 读快照和事件。
 - `src/cli/index.ts` 是 CLI-First 薄接入层（`pnpm aap` / `bin.aap`）。控制面与业务命令只经 `@aap/sdk` 调用（含 `aap status --watch` 终端实时状态 DAG 观测），本机进程与发版命令经 `scripts/windows.pyw` 无控制台隐藏链转发；详见 [CLI 手册](docs/cli.md)。
-- `src/server` 做装配与 HTTP 边界校验。`src/postgres` 负责状态和租约。`src/mv` 只负责 ACP 的只读素材、渲染与技术验收。
+- `src/server` 做装配与 HTTP 边界校验。`src/postgres` 负责状态和租约。mv（已移除） 只负责 ACP 的只读素材、渲染与技术验收。
 - 新执行器实现 `ExecutionBackend`，在服务入口配置。Herdr 协议、管道和子进程细节留在 `src/execution`。执行输出通过 Worker 提交，由任务版本和租约决定能否采纳。
 
 ## 仓库级 Skills 索引
@@ -24,7 +24,6 @@
 | --- | --- | --- |
 | 新增工作流 | [add-workflow](.agents/skills/add-workflow/SKILL.md) | 注册工作流、输入 Schema、步骤能力与产物验收 |
 | MCP 开发与实机回归 | [mcp-and-benchmark](.agents/skills/mcp-and-benchmark/SKILL.md) | Browser/Computer MCP 开发、热重载、隐藏链与 65+24 Benchmark |
-| 新增 RSI 选题 | [add-rsi-topic](.agents/skills/add-rsi-topic/SKILL.md) | 真实 Trace 取证、允许路径、可信评测配方与晋级 |
 | 发版与回滚 | [release-and-rollback](.agents/skills/release-and-rollback/SKILL.md) | 统一 GitHub Releases 热更新发版、本机不可变发行、激活与回滚 |
 | 数据库迁移 | [db-migration](.agents/skills/db-migration/SKILL.md) | 只追加迁移、版本登记、摘要冲突与数据兼容 |
 

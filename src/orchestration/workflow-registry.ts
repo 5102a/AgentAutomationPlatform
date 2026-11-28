@@ -69,10 +69,6 @@ export interface WorkflowRegistry {
  * - `agent.code-*.v1`：依赖真实工作树与提交，重跑语义未定义，只作为子任务存在。
  */
 export const BUILTIN_WORKFLOW_CAPABILITIES = {
-  'mv.excerpt.v1': { supportsRerun: false, subtaskEligible: false },
-  'local.jsonl-summary.v1': { supportsRerun: true, subtaskEligible: true },
-  'local.llm-brief.v1': { supportsRerun: true, subtaskEligible: true },
-  'agent.lead-orchestrate.v1': { supportsRerun: true, subtaskEligible: false },
   'agent.code-delivery.v1': { supportsRerun: false, subtaskEligible: false },
   'agent.code-quick-fix.v1': { supportsRerun: false, subtaskEligible: false },
   'agent.code-worktree.v1': { supportsRerun: false, subtaskEligible: true },

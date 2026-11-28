@@ -2,17 +2,16 @@ import type { FastifyInstance } from 'fastify';
 import { goalBody } from '../../contracts.ts';
 import { CODE_DELIVERY } from '../../delivery/protocol.ts';
 import { readObservability } from '../observability.ts';
-import { readUigReleaseInfo } from '../release-info.ts';
 import {
   missingMigrationsMessage, noStore, prefix, requiredMigrationVersions, type ApiContext,
 } from './shared.ts';
 
 // ---------------------------------------------------------------------------
-// M7 Wave 2A：运行期只读面（健康、版本、工作台、可观测性、工作流发现）。
+// M7 Wave 2A：运行期只读面（健康、版本、可观测性、工作流发现）。
 // ---------------------------------------------------------------------------
 
 export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext): void {
-  const { tasks, releaseSha, uigActiveFile, observabilityPool } = context;
+  const { tasks, releaseSha, observabilityPool } = context;
   const instanceId = process.env.AAP_SERVICE_INSTANCE_ID ?? '';
   const managedInstance = process.env.AAP_MANAGED === '1'
     && /^(?:[a-f0-9]{32}|[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})$/.test(instanceId);
@@ -44,28 +43,8 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
   });
 
   // 只读版本回执：启动器用它确认实际运行的发行 SHA，与数据库身份无关。
-  // `uig` 是独立 UIG 发版通道的活动指针投影：它只报告 `.local/releases/uig-active.json`
-  // 的内容，指针缺失或不可读时平稳返回 null（绝不 500）。注意它描述的是**指针**，
-  // 切换指针后仍需重启服务才会真正换掉 `AAP_UI_DIR` 所服务的 UI。
   app.get(`${prefix}/version`, async (_, reply) =>
-    noStore(reply).send({
-      release: releaseSha,
-      uig: uigActiveFile === null ? null : await readUigReleaseInfo(uigActiveFile),
-    }));
-
-  app.get(`${prefix}/workbench`, async (_, reply) => noStore(reply).send({
-    // `workflow` 恒为 ACP 母片工作流的键（与既有行为逐字一致）：它描述的是**这个服务
-    // 对着哪条母片接单**，与插件工作流是否注册无关。
-    workflow: context.clipWorkflowKey,
-    source: context.source
-      ? {
-        title: context.source.title,
-        aspect: context.source.aspect,
-        confirmedAt: context.source.confirmedAt,
-      }
-      : { title: '', aspect: '', confirmedAt: '' },
-    tasks: await tasks.list(),
-  }));
+    noStore(reply).send({ release: releaseSha }));
 
   app.get(`${prefix}/observability`, async (_, reply) =>
     noStore(reply).send(

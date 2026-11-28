@@ -27,18 +27,10 @@ import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
 import { setTimeout as pause } from 'node:timers/promises';
 import { Type } from 'typebox';
-import { Check } from 'typebox/value';
-import { clipInput, jsonlInput } from '../contracts.ts';
 import {
   acceptsCodeReviewInput, acceptsCodeWorktreeInput,
   codeReviewInput, codeReviewWorkflow, codeWorktreeInput, codeWorktreeWorkflow,
 } from '../orchestration/code-workflow.ts';
-import type { Source } from '../mv/source.ts';
-import { defaultUigActiveFile } from './release-info.ts';
-import { mvWorkflow } from '../mv/workflow.ts';
-import { acceptsJsonlInput, jsonlWorkflow } from '../local/workflow.ts';
-import { acceptsLlmBriefInput, llmBriefInput, llmBriefWorkflow } from '../local/llm-workflow.ts';
-import { acceptsLeadOrchestrateInput, leadOrchestrateInput, leadOrchestrateWorkflow } from '../orchestration/lead.ts';
 import { ApprovalConflict, ApprovalMissing, PgApprovals } from '../postgres/approvals.ts';
 import { ContextAccessDenied, ContextMissing, PgSharedContext } from '../postgres/context.ts';
 import { PgRerun } from '../postgres/rerun.ts';
@@ -83,45 +75,16 @@ const prefix = '/api/v1';
 // 半接线状态会重新出现。
 // ---------------------------------------------------------------------------
 function assembleWorkflows(
-  source: Source | null,
   options: CreateApiOptions,
 ): readonly RegisteredWorkflow[] {
   if (options.includeBuiltinWorkflows === false) {
     return [...(options.workflows ?? [])];
   }
-  // 主 Agent 编排可派发的子工作流必须与本次装配的能力位同源：子工作流的 Worker
-  // 能力没挂载时，派单成功只会把子任务永久留在 queued（主任务最终以
-  // `delivery_missing` 失败）。这里只从 `options` 派生，绝不另读 `process.env`，
-  // 否则测试/预览实例的开关与真实能力位会不一致。
-  const enabledSubtasks: readonly string[] = [
-    'local.jsonl-summary.v1',
-    ...(options.enableLlmBrief === true ? ['local.llm-brief.v1'] : []),
-    ...(options.enableCodeWorkflows === true
-      ? ['agent.code-worktree.v1', 'agent.code-review.v1'] : []),
-  ];
   const builtin = [
     ...(options.enableCodeDelivery === true ? [{
       title: '代码交付（设计、开发、评审、验收）', inputSchema: codeDeliveryInput,
       flow: codeDeliveryWorkflow(), accepts: acceptsDeliveryInput,
     }] : []),
-    {
-      title: '本地 JSON 行汇总', inputSchema: jsonlInput, flow: jsonlWorkflow(),
-      accepts: acceptsJsonlInput,
-    },
-    ...(options.enableLlmBrief === true ? [
-      // LLM 摘要与受控编码同一理由：Worker 只在 AAP_LLM_BRIEF_ENABLED=1 时挂载
-      // `local.llm-brief.*` 能力，未开启就注册只会派单成功、任务永远 queued。
-      {
-        title: '受控 LLM 摘要', inputSchema: llmBriefInput, flow: llmBriefWorkflow(),
-        accepts: acceptsLlmBriefInput,
-      },
-    ] : []),
-    {
-      title: '主 Agent 树状编排', inputSchema: leadOrchestrateInput, flow: leadOrchestrateWorkflow(),
-      accepts: (input: unknown) => acceptsLeadOrchestrateInput(input, enabledSubtasks),
-    },
-    // 受控编码与只读交叉评审只有在显式开启时才暴露：隔离环境没有 git 基线与
-    // T3 执行入口，静默接单只会把任务卡在执行期失败。
     ...(options.enableCodeWorkflows === true ? [
       {
         title: '受控隔离编码', inputSchema: codeWorktreeInput, flow: codeWorktreeWorkflow(),
@@ -133,24 +96,7 @@ function assembleWorkflows(
       },
     ] : []),
   ];
-  // The ACP workflow is only registered when a confirmed source is configured.
-  // A machine without AAP_ACP_RUN_ROOT still serves the non-ACP workflows.
-  const acp: RegisteredWorkflow[] = source
-    ? [{
-      title: 'ACP 短片', inputSchema: clipInput, flow: mvWorkflow(),
-      accepts: (input: unknown) => acceptsClipInput(input),
-      prepare: (input: JsonObject, previous?: JsonObject) => {
-        if (previous && previous.sourceRef !== source.sourceRef) throw new TaskConflict('原计划冻结的 ACP 母片不可用。');
-        return { targetSeconds: input.targetSeconds, sourceRef: source.sourceRef };
-      },
-    }]
-    : [];
-  return [...acp, ...builtin, ...(options.workflows ?? [])];
-}
-
-/** ACP 输入的边界判定：只做形状校验，母片引用由 `prepare` 冻结。 */
-function acceptsClipInput(input: unknown): boolean {
-  return Check(clipInput, input);
+  return [...builtin, ...(options.workflows ?? [])];
 }
 
 /**
@@ -197,26 +143,15 @@ function toRegistryEntries(
  *  4. 依次调用各域路由模块（`src/server/routes/*`）；
  *  5. 返回实例，由调用方 `listen` 或 `inject`。
  */
-export async function createApi(tasks: PgTasks, source: Source | null, options: CreateApiOptions) {
+export async function createApi(tasks: PgTasks, _source: unknown, options: CreateApiOptions) {
   const authority = `127.0.0.1:${options.port}`;
   const origin = `http://${authority}`;
   // 发行启动器注入已验证的发行 SHA；未设活动发行时保持为空，不伪造版本。
   const releaseSha = typeof process.env.AAP_RELEASE_SHA === 'string' &&
     /^[a-f0-9]{40}$/.test(process.env.AAP_RELEASE_SHA) ? process.env.AAP_RELEASE_SHA : null;
-  /**
-   * 独立 UIG 活动指针的只读来源。装配侧可以显式给出（预览实例与隔离测试必须给，
-   * 否则会读到宿主上生产通道的指针）；缺省按 `defaultUigActiveFile` 的优先级解析。
-   */
-  const uigActiveFile = options.uigActiveFile !== undefined
-    ? options.uigActiveFile
-    : defaultUigActiveFile();
-  /**
-   * 只读可观测性的连接池探针来源。装配侧显式给出（生产传进程内的 `pg.Pool`），
-   * 未给出时 `databasePool` 字段整体省略——旧版消费方与既有测试因此零破坏。
-   */
   const observabilityPool = options.observabilityPool ?? null;
 
-  const workflows = assembleWorkflows(source, options);
+  const workflows = assembleWorkflows(options);
   const registry = createWorkflowRegistry(toRegistryEntries(workflows));
   if (registry.size !== workflows.length) throw new Error('工作流注册 ID 重复。');
 
@@ -293,15 +228,14 @@ export async function createApi(tasks: PgTasks, source: Source | null, options: 
   }
 
   const context: ApiContext = {
-    tasks, source, options, origin, authority, releaseSha,
-    uigActiveFile: hasStaticUi ? uigActiveFile : null, observabilityPool,
+    tasks, options, origin, authority, releaseSha,
+    observabilityPool,
     workflows, registry,
     contexts: options.contexts ?? new PgSharedContext(tasks.pool),
     approvals: options.approvals ?? new PgApprovals(tasks.pool),
     rerun: options.rerun ?? new PgRerun(tasks.pool, tasks),
     traceTree: options.traceTree ?? null,
     workers: options.workers ?? null,
-    clipWorkflowKey: mvWorkflow().key,
     opsGuard,
   };
 

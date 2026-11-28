@@ -2,15 +2,13 @@ import type {
   ApprovalDecisionRequest, ApprovalListQuery, ApprovalView,
   CancelTaskResult,
   CreateTask, DecisionInboxView,
-  HealthStatus, Improvement,
+  HealthStatus,
   JsonObject, Observability,
-  OptimizerProposalAuditView, OptimizerProposalListView, OptimizerProposalStoredView,
-  OptimizerTracksView, ReapWorkersResult,
-  ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView, RoadmapSnapshot,
-  RoutingDecisionView,
+  ReapWorkersResult,
+  ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView,
   SharedContextView,
   TaskContextQuery, TaskDecision, TaskDetail, TaskEscalationAnswer, TaskEvent, TaskPreviewPayload, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
-  TraceTreeSnapshotView, WatchTaskEventsOptions, Workbench,
+  TraceTreeSnapshotView, WatchTaskEventsOptions,
   WorkerHeartbeatView, WorkerListView,
   WorkflowInfo, WriteSharedContextRequest,
 } from './types.ts';
@@ -127,7 +125,6 @@ export function createClient(options: CreateClientOptions = {}) {
     },
     findTasksByPrefix: (idPrefix: string, signal?: AbortSignal) =>
       request<Pick<TaskSummary, 'id' | 'title'>[]>(`/tasks/by-prefix/${encodeURIComponent(idPrefix)}`, { signal }),
-    getWorkbench: (signal?: AbortSignal) => request<Workbench>('/workbench', { signal }),
     /** 服务端健康检查（迁移完整性与活动发行探针）。 */
     getHealth: (signal?: AbortSignal) => request<HealthStatus>('/health', { signal }),
     getObservability: (signal?: AbortSignal) => request<Observability>('/observability', { signal }),
@@ -191,11 +188,6 @@ export function createClient(options: CreateClientOptions = {}) {
     },
     triggerRerun: (id: string, fromVersion: number) =>
       post<RerunOutcomeView>(taskPath(id) + '/rerun', { fromVersion }),
-    getRoutingDecision: (id: string, projectId: string, signal?: AbortSignal) =>
-      request<RoutingDecisionView>(
-        taskPath(id) + '/routing?' + new URLSearchParams({ projectId }),
-        { signal },
-      ),
     decideTask: (id: string, input: TaskDecision) => post<{ status: TaskStatus }>(taskPath(id) + '/decision', input),
     /**
      * 主动取消任务（`queued` / `running` / `review`）。

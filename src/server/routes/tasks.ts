@@ -8,16 +8,14 @@ import {
 } from '../../contracts.ts';
 import type {
   ApprovalDecisionRequest, ApprovalView, DecisionInboxView, RerunOutcomeView, RerunPlanView,
-  RoutingDecisionView, SharedContextView, TaskDecision, TaskDelegationEdge, TaskStep,
+  SharedContextView, TaskDecision, TaskDelegationEdge, TaskStep,
   TaskTreeNode, TaskTreeView, TraceTreeOptions, TraceTreeSnapshotView, WriteSharedContextRequest,
 } from '@aap/sdk';
 import { TASK_ID_PREFIX_PATTERN } from '@aap/sdk';
 import type { ApprovalRecord } from '../../postgres/approvals.ts';
 import { ContextAccessDenied, ContextMissing, type SharedContextRecord } from '../../postgres/context.ts';
 import { TaskConflict, TaskMissing } from '../../postgres/tasks.ts';
-import { advanceLeadApprovalStep, LEAD_ORCHESTRATE_WORKFLOW_ID } from '../../orchestration/lead.ts';
 import { MAX_TRACE_DEPTH, MAX_TRACE_NODES } from '../../postgres/trace-tree.ts';
-import { ROUTING_PROFILE_IDS, ROUTING_TIERS } from '../../orchestration/router.ts';
 import { artifactExtension, artifactFile, fileSha256 } from '../../artifacts.ts';
 import {
   hasSqlState, isPlainObject, isoString, noStore, prefix, type ApiContext,
@@ -80,9 +78,6 @@ const rerunPlanQuery = Type.Object({
 }, { additionalProperties: false });
 const rerunTriggerBody = Type.Object({
   fromVersion: Type.Integer({ minimum: 1, maximum: MAX_VERSION }),
-}, { additionalProperties: false });
-const routingQuery = Type.Object({
-  projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
 }, { additionalProperties: false });
 // 取消请求体整体可选：`POST /tasks/:id/cancel` 不带 body 也必须可用。
 // `Type.Union([..., Type.Null()])` 是 Fastify 下「可以没有 body」的写法（实测省略
@@ -150,78 +145,6 @@ function asApprovalView(record: ApprovalRecord): ApprovalView {
 
 function isFiniteNonNegative(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0;
-}
-
-function isNonEmptyText(value: unknown): value is string {
-  return typeof value === 'string' && value.trim().length > 0;
-}
-
-function isProfileId(value: unknown): value is RoutingDecisionView['profile'] {
-  return typeof value === 'string' && (ROUTING_PROFILE_IDS as readonly string[]).includes(value);
-}
-
-function isModelTier(value: unknown): boolean {
-  return typeof value === 'string' && (ROUTING_TIERS as readonly string[]).includes(value);
-}
-
-function isRoutedSubtask(value: unknown): boolean {
-  if (!isPlainObject(value)) return false;
-  return isNonEmptyText(value.key)
-    && isProfileId(value.profile)
-    && isModelTier(value.modelTier)
-    && isNonEmptyText(value.rule)
-    && isFiniteNonNegative(value.estimatedCostMinor)
-    && isFiniteNonNegative(value.estimatedSteps)
-    && isFiniteNonNegative(value.requiredDepth)
-    && Array.isArray(value.rejected)
-    && value.rejected.every(rejected =>
-      isPlainObject(rejected) && isProfileId(rejected.profile) && isNonEmptyText(rejected.reason));
-}
-
-/**
- * 把共享上下文里的 `routing_decision` 记录校验并映射为对外契约视图。
- *
- * 历史记录可能来自旧版本或人工写入，因此这里按 `lead-routing-decision-v1` 的
- * 基本结构逐字段核对，绝不把存储内容盲转型后直接返回；不符合契约即 409。
- */
-function routingDecisionOf(
-  record: SharedContextRecord,
-  taskVersion: number,
-): Omit<RoutingDecisionView, 'projectId' | 'contextId' | 'contextVersion' | 'createdAt'> {
-  const payload = record.payload;
-  const invalid = (detail: string): never => {
-    throw new TaskConflict(
-      `任务 ${record.scopeId} 的路由决策记录 ${record.id} 不符合 lead-routing-decision-v1 契约：${detail}`,
-    );
-  };
-  if (!isPlainObject(payload)) return invalid('payload 必须是 JSON 对象。');
-  if (payload.schema !== 'lead-routing-decision-v1') return invalid('schema 必须为 lead-routing-decision-v1。');
-  if (!isNonEmptyText(payload.planKey)) return invalid('planKey 必须是非空字符串。');
-  if (!isNonEmptyText(payload.rootTaskId)) return invalid('rootTaskId 必须是非空字符串。');
-  if (!isNonEmptyText(payload.taskId)) return invalid('taskId 必须是非空字符串。');
-  if (!isProfileId(payload.profile)) return invalid('profile 必须是 economy、balanced 或 deep 之一。');
-  if (!isNonEmptyText(payload.rule)) return invalid('rule 必须是非空字符串。');
-  if (!isFiniteNonNegative(payload.totalCostMinor)) return invalid('totalCostMinor 必须是有限非负数。');
-  if (!isFiniteNonNegative(payload.totalSteps)) return invalid('totalSteps 必须是有限非负数。');
-  if (!isNonEmptyText(payload.decisionDigest)) return invalid('decisionDigest 必须是非空字符串。');
-  const taskVersionOfPayload = payload.taskVersion === undefined ? taskVersion : payload.taskVersion;
-  if (!Number.isSafeInteger(taskVersionOfPayload) || (taskVersionOfPayload as number) < 1) {
-    return invalid('taskVersion 必须是大于等于 1 的整数。');
-  }
-  if (!Array.isArray(payload.subtasks)) return invalid('subtasks 必须是数组。');
-  if (!payload.subtasks.every(isRoutedSubtask)) return invalid('subtasks 的每一项都必须包含合法的路由字段。');
-  return {
-    planKey: payload.planKey,
-    rootTaskId: payload.rootTaskId,
-    taskId: payload.taskId,
-    taskVersion: taskVersionOfPayload as number,
-    profile: payload.profile,
-    rule: payload.rule,
-    totalCostMinor: payload.totalCostMinor,
-    totalSteps: payload.totalSteps,
-    decisionDigest: payload.decisionDigest,
-    subtasks: payload.subtasks as RoutingDecisionView['subtasks'],
-  };
 }
 
 function assertValidContextPayload(payload: unknown): boolean {
@@ -472,23 +395,6 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
     });
     // 树状编排审批门禁：批准后必须由服务端把主任务推进到可重入的新计划版本，
     // 否则 Worker 释放租约后无人续跑，任务会永久停在被审批阻断的状态。
-    //
-    // 只有「direction」审批才携带编排门禁语义；其它类型（例如后续的发布类审批）
-    // 批准后不改动任务版本。续跑只用审批记录自身的 taskId，不信任请求体。
-    if (record.status === 'approved' && record.kind === 'direction') {
-      // 该任务若不是树状编排工作流，则不是编排门禁，保持既有行为。
-      // 用 TaskMissing 兜底：审批绑定的任务已被清理时只保留审批结果，不制造 500。
-      const detail = await tasks.snapshot(record.taskId).catch(error => {
-        if (error instanceof TaskMissing) return null;
-        throw error;
-      });
-      if (detail && detail.task.workflow === LEAD_ORCHESTRATE_WORKFLOW_ID) {
-        // 幂等：重复提交同一批准时任务早已越过签发版本，此时不改动版本。
-        if (detail.task.status !== 'delivered' && detail.task.version <= record.taskVersion) {
-          await advanceLeadApprovalStep(tasks, approvals, record.taskId);
-        }
-      }
-    }
     return noStore(reply).send(asApprovalView(record));
   });
 
@@ -555,38 +461,6 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
         planned: outcome.planned.map(item => ({ ...item })),
         rerun: outcome.rerun.map(item => ({ ...item })),
         skipped: outcome.skipped.map(item => ({ ...item })),
-      };
-      return noStore(reply).send(view);
-    },
-  );
-
-  app.get<{ Params: { id: string }; Querystring: { projectId: string } }>(
-    `${prefix}/tasks/:id/routing`,
-    { schema: { params: idParams, querystring: routingQuery } },
-    async (request, reply) => {
-      const detail = await tasks.snapshot(request.params.id);
-      const deps = await tasks.dependencies(request.params.id, detail.task.version);
-      const records = await contexts.readAuthorizedContexts(
-        {
-          taskId: request.params.id,
-          projectId: request.query.projectId.trim(),
-          authorizedUpstreamTaskIds: deps.map(dep => dep.taskId),
-        },
-        {
-          scope: 'task',
-          scopeId: request.params.id,
-          key: 'routing_decision',
-          latestOnly: true,
-        },
-      );
-      const latest = records[0];
-      if (!latest) throw new ContextMissing('当前任务尚未记录路由决策。');
-      const view: RoutingDecisionView = {
-        ...routingDecisionOf(latest, detail.task.version),
-        projectId: latest.projectId,
-        contextId: latest.id,
-        contextVersion: latest.version,
-        createdAt: latest.createdAt,
       };
       return noStore(reply).send(view);
     },

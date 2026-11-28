@@ -22,7 +22,7 @@ description: 新增或扩展 AAP 工作流时加载，覆盖注册、输入 Sche
 | 工作流注册、请求校验、SSE 与预览 | [HTTP 边界](../../../src/server/http.ts) 的 `createApi`：`workflows` 数组、`RegisteredWorkflow`、`POST /api/v1/tasks` |
 | 服务装配与环境开关 | [服务入口](../../../src/server/main.ts)：`capabilities` Map、`AAP_EXECUTION_BACKEND` |
 | 请求、目标与决定 Schema | [请求契约](../../../src/contracts.ts)：`submitBody`、`goalBody`、`decisionBody` |
-| 可直接照搬的最小实现 | [JSONL 工作流](../../../src/local/workflow.ts)：`jsonlWorkflow()`、`jsonlCapabilities()` |
+| 可直接照搬的最小实现 | JSONL 工作流（已移除）：`jsonlWorkflow()`、`jsonlCapabilities()` |
 | 步骤计划与执行接口 | [核心导出](../../../packages/core/src/index.ts)、[步骤规划](../../../packages/core/src/plan.ts) |
 | 持久化计划与验收步骤 | [任务仓储](../../../src/postgres/tasks.ts)：`Workflow`、`addPlan` |
 | 产物命名与扩展名 | [产物工具](../../../src/artifacts.ts)：`artifactName`、`artifactExtension` |

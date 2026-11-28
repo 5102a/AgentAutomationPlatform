@@ -7,7 +7,6 @@ import type { PgRerun } from '../../postgres/rerun.ts';
 import type { PgTasks } from '../../postgres/tasks.ts';
 import type { PgTraceTree } from '../../postgres/trace-tree.ts';
 import type { PgWorkerRegistry } from '../../postgres/workers.ts';
-import type { Source } from '../../mv/source.ts';
 import type { WorkflowRegistry } from '../../orchestration/workflow-registry.ts';
 import { opsGuardRequestOf, type OpsGuard } from './auth.ts';
 import type {
@@ -33,12 +32,10 @@ export const prefix = '/api/v1';
 /** 装配完成后交给各域路由的上下文；字段与既有 `createApi` 内部变量一一对应。 */
 export interface ApiContext {
   readonly tasks: PgTasks;
-  readonly source: Source | null;
   readonly options: CreateApiOptions;
   readonly origin: string;
   readonly authority: string;
   readonly releaseSha: string | null;
-  readonly uigActiveFile: string | null;
   readonly observabilityPool: Pool | null;
   /** 工作流发现列表用的原始条目（含插件工作流，顺序即对外顺序）。 */
   readonly workflows: readonly RegisteredWorkflow[];
@@ -49,11 +46,6 @@ export interface ApiContext {
   readonly rerun: PgRerun;
   readonly traceTree: PgTraceTree | null;
   readonly workers: PgWorkerRegistry | null;
-  /**
-   * ACP 母片工作流的持久化键。`/workbench` 的 `workflow` 字段一直是它，与「这次装了
-   * 哪些工作流」无关，因此由装配方单独给出，而不是从注册表里取第 0 项。
-   */
-  readonly clipWorkflowKey: string;
   /** 高危运维写路由的独立凭据守卫（未配置时保持既有语义）。 */
   readonly opsGuard: OpsGuard;
 }

@@ -30,7 +30,7 @@ M6 要把 AAP 的工作台从「一个能用的表单页」，换成**一座可�
 | `GET /api/v1/version` | 响应体恰好 `{ release: string \| null }`；来源是启动器注入的 `AAP_RELEASE_SHA` | [http.ts](../src/server/http.ts) · [windows.pyw](../scripts/windows.pyw) |
 | UIG 独立通道指针 | `.local/releases/uig-active.json`：`version` / `bundleSha256` / `sourceSha` / `previousBundleSha256` / `activatedAt`；**`src/` 下无任何代码读它**，只有 [aap-release.mjs](../scripts/aap-release.mjs) 与 [windows.pyw](../scripts/windows.pyw) 读 | [aap-release.mjs](../scripts/aap-release.mjs) · [windows.pyw](../scripts/windows.pyw) |
 | 连接池遥测 | **没有任何 HTTP 投影**，只有启动期日志 `pool.configured` 与 `pool.budget_warning`；池实例经 `PgTasks.pool` 可达 | [main.ts](../src/server/main.ts) · [tasks.ts](../src/postgres/tasks.ts) |
-| 编排模型 | `agent.lead-orchestrate.v1`：子任务上限 **5**（`MAX_ORCHESTRATED_SUBTASKS`），委派深度上限 **3**（默认 2），`needs` 是同批兄弟 key，步骤为 `decompose` / `delegate` / `verify` | [lead.ts](../src/orchestration/lead.ts) |
+| 编排模型 | `agent.lead-orchestrate.v1`：子任务上限 **5**（`MAX_ORCHESTRATED_SUBTASKS`），委派深度上限 **3**（默认 2），`needs` 是同批兄弟 key，步骤为 `decompose` / `delegate` / `verify` | lead.ts（已移除） |
 | 门禁 | 固定六项 `build` / `check` / `migration-check` / `docs-check` / `harness-check` / `full-regression`；单条回执字段 `name` / `exitCode` / `durationMs` / `failures` / `skipped` / `passed` | `integration.ts` · [types.ts](../packages/sdk/src/types.ts) |
 | 四轨优化器 | 固定顺序 `general` / `repo-aap` / `uig` / `business` | optimizer-policy.ts（已移除） |
 | UIG 现有实现 | M6 前基线为 14 个文件（10 个 `.tsx` + 1 个 `.ts` + 2 个 `.css` + 1 个 `vite-env.d.ts`；`check-harness` 只扫 `.ts` / `.tsx`，故报告 12 个源文件），旧 `style.css` 312 行、全手写 class、无 token、**无任何 canvas / 3D / 拓扑依赖**；`SYNC_INTERVAL_MS = 900`、状态轮询 7000ms。Phase 1 已把该文件换成 token 化的 `styles/app.css` + `styles/tokens.css` | main.tsx · app.css · tokens.css |

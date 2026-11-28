@@ -34,15 +34,15 @@ flowchart LR
 | HTTP 和程序接入 | Fastify、工作流发现、请求校验和 SSE；`@aap/sdk` 是唯一程序接入核心。[HTTP](../src/server/http.ts) · [SDK](../packages/sdk/src/index.ts) · [协议类型](../packages/sdk/src/types.ts) |
 | 命令行接入（CLI-First） | 面向终端、脚本与外部 Agent 的统一 `aap` CLI 薄接入层：控制面/业务命令全部只经 `@aap/sdk` 调用（`--json` 与稳定退出码），本机进程与不可变发版经 `scripts/windows.pyw` 隐藏链转发。[CLI 入口](../src/cli/index.ts) · [CLI 手册](cli.md) |
 | 持久状态 | 任务、计划版本、依赖、委派、步骤、游标、账本、评测、外置共享上下文与人工审批。[PgTasks](../src/postgres/tasks.ts) · [迁移](../migrations/) · [上下文与审批迁移](../migrations/010_shared_context_and_approvals.sql) · [账本](../src/postgres/ledger.ts) · [共享上下文](../src/postgres/context.ts) · [人工审批](../src/postgres/approvals.ts) |
-| 执行与领域能力 | 本地 Worker、可替换执行后端、受控外部副作用受理、业务侧 LLM 试点与树状主 Agent 编排。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · [外部副作用受理](../src/execution/external-action.ts) · 真实外部权威适配器（已移除） · [MV](../src/mv/workflow.ts) · [JSONL](../src/local/workflow.ts) · [受控 LLM 摘要](../src/local/llm-workflow.ts) · [主 Agent 树状编排](../src/orchestration/lead.ts) |
-| 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁。[动态组队路由器](../src/orchestration/router.ts) · [重跑与资源锁](../src/postgres/rerun.ts) · [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql) |
-| 自主研发与交叉评审闭环（M3） | 受控隔离 worktree 编码（`agent.code-worktree.v1`）与只读交叉评审（`agent.code-review.v1`）同处一个模块；路径白名单 + `isTcbProtected` 双重判定、登记验证配方门禁、从冻结基线派生的提交 SHA、带回滚的 `cherry-pick` 合流。[编码与评审批次](../src/orchestration/code-workflow.ts) · [编排白名单与自举核验](../src/orchestration/lead.ts) · [T3 思考档位](../src/execution/t3-executor.ts) |
+| 执行与领域能力 | 本地 Worker、可替换执行后端、受控外部副作用受理、业务侧 LLM 试点与树状主 Agent 编排。[服务装配](../src/server/main.ts) · [Herdr Worker](../src/execution/herdr.ts) · 外部副作用受理（已移除） · 真实外部权威适配器（已移除） · MV（已移除） · JSONL（已移除） · 受控 LLM 摘要（已移除） · 主 Agent 树状编排（已移除） |
+| 动态组队与精准重跑 | 纯函数路由选型、下游影响域重跑与共享资源写序仲裁锁。动态组队路由器（已移除） · [重跑与资源锁](../src/postgres/rerun.ts) · [重跑与资源锁迁移](../migrations/011_rerun_and_resource_locks.sql) |
+| 自主研发与交叉评审闭环（M3） | 受控隔离 worktree 编码（`agent.code-worktree.v1`）与只读交叉评审（`agent.code-review.v1`）同处一个模块；路径白名单 + `isTcbProtected` 双重判定、登记验证配方门禁、从冻结基线派生的提交 SHA、带回滚的 `cherry-pick` 合流。[编码与评审批次](../src/orchestration/code-workflow.ts) · 编排白名单与自举核验（已移除） · [T3 思考档位](../src/execution/t3-executor.ts) |
 | 工作流单一真相源（M7） | 「有哪些工作流、能不能重跑、能不能当子任务」的唯一声明点；能力位统一由 `BUILTIN_WORKFLOW_CAPABILITIES` 给出，存储层与编排层只问 `resolveForRerun` / `resolveForSubtask`，因此 `src/postgres` 不再反向依赖 `src/orchestration`。[工作流注册表](../src/orchestration/workflow-registry.ts) |
 | 分级自动放行（M3） | 低风险可逆任务连续达标后跳过人工点击；五类不可逆副作用为代码级硬红线。自动放行策略仓储 · [策略与审计迁移](../migrations/013_auto_release_policies.sql) |
 | 全链路 Trace 钻取（M3） | 只读投影，按 `rootTaskId` 贯通目标 → 任务树 → 编码/评审 → 路由与成本 → 外部回执 → 产物 SHA；缺口与截断如实透传。[Trace 钻取仓储](../src/postgres/trace-tree.ts) |
 | 业务 Task-Agent Harness 子轨（M3） | `business` 作用域里的声明式策略与门禁复接；复用反作弊审计与统计门禁，不复制实现。业务子轨（已移除） · [业务可变层](../harness/business/README.md) |
 | RSI | Trace 选题、隔离执行、独立评测、对账和自动验收。选题（已移除） · 运行器（已移除） · 评测（已移除） · [T3](../src/execution/t3-executor.ts) |
-| RSI 策略与沙箱 | 角色模型策略、四作用域可变层与不可自改 TCB 清单。[策略红线](../src/execution/tcb-policy.ts) · [本地 LLM Proxy](../src/execution/llm-proxy.ts) · 闭卷 Prompt 与只读 Harness 根（已移除） · [作用域扩展迁移](../migrations/012_rsi_scope_layers.sql) |
+| RSI 策略与沙箱 | 角色模型策略、四作用域可变层与不可自改 TCB 清单。[策略红线](../src/execution/tcb-policy.ts) · 本地 LLM Proxy（已移除） · 闭卷 Prompt 与只读 Harness 根（已移除） · [作用域扩展迁移](../migrations/012_rsi_scope_layers.sql) |
 | RSI 试验与归档 | 双模式试验、逐题评测与纪元预算仓储；Dev 与 Held-out/OOD 的物理分舱与单向信息流。试验仓储（已移除） · [归档守卫](../src/execution/trace-archive.ts) · [试验迁移](../migrations/009_rsi_experiments.sql) |
 | RSI 盲测与统计门禁 | 仓库外四层盲测契约、SHA-256 锁与去 `.git` 沙箱、宿主机独占回执、分车道调度与统计门禁。基准类型（已移除） · 盲测沙箱（已移除） · 盲测调度（已移除） · 统计门禁（已移除） |
 | RSI 闭环编排与反作弊 | Dev 只读根因归纳、P1 声明式/无凭据子进程插件隔离、确定性反作弊与 Mode A/B 盲审、Tier 0/1/2 元进化漏斗与换代锚定。根因归纳器（已移除） · 插件沙箱（已移除） · 反作弊门禁（已移除） · 元进化编排器（已移除） |
@@ -80,7 +80,7 @@ M7（v17）再追加底座工具收敛、工作流单一真相源、RSI v8 治�
 v6 把 RSI 的运行约束拆成四个可独立核对的模块，它们都留在服务端，不进公共包，也不被 SDK 直接引用。
 
 - [策略与 TCB 红线](../src/execution/tcb-policy.ts)：四个角色各自的 harness、模型、provider 与费率；Mode A 熔断与 Mode B 异构判定；v11 起四个可变层 `general` / `repo-aap` / `uig` / `business` 的作用域判定（`uig → apps/uig/src/`，`business → harness/business/`）；永久不可自改的 v8–v11 纵深 TCB 路径清单与非法路径的保守拒绝。
-- [本地 LLM Proxy](../src/execution/llm-proxy.ts)：沙箱凭据隔离的唯一通道。真实上游 Key 只留在宿主进程，沙箱拿到一次性 Token 与回环地址；代理做会话校验、模型白名单、预算限制与权威 usage 计量，遥测缺失时 fail-closed。
+- 本地 LLM Proxy（已移除）：沙箱凭据隔离的唯一通道。真实上游 Key 只留在宿主进程，沙箱拿到一次性 Token 与回环地址；代理做会话校验、模型白名单、预算限制与权威 usage 计量，遥测缺失时 fail-closed。
 - 试验仓储（已移除）与[试验迁移](../migrations/009_rsi_experiments.sql)：试验持有顶层预算池，候选承载预注册 Change Manifest 与事后校准矩阵，逐题评测按唯一绑定可断点续跑，基线按 `(base_sha, bench_version, model_spec, compute_tier)` 缓存，纪元 Holdout 预算消耗即计数、封存后拒绝再评。
 - [归档守卫](../src/execution/trace-archive.ts)：Dev 归档对 Digester 与 Proposer 可读；Held-out 与 OOD 明细只进 `_restricted/<partition>/`，对外只有固定字段的低比特聚合判决 `summaries/<partition>/`，任何明细键在写入前即被拒绝。
 
@@ -92,7 +92,7 @@ v7 在 v6 的策略与试验仓储之上新增仓库外四层盲测沙箱、分�
 
 - 基准类型（已移除）：强类型定义四层盲测套件（Dev / LLM Frozen Anchor / Epochal Holdout / External OOD）、`1.0x/1.5x` 计算档位、`pg`/`non-pg` 资源车道、`BenchManifest` 与宿主机独占回执 `HostExclusiveVerdict`。
 - 盲测沙箱（已移除）：`verifyBenchManifest` 对仓库外题库执行全量文件 SHA-256 校验与去 `.git` 历史检查（拒绝未登记文件、符号链接及混入快照的断言脚本/参考解）；`prepareTaskSandbox` 按 `domain` 与 `scopeLayer` 挂载双作用域 Overlay（`external-ood` 题目只挂 `harness/general`，绝不挂载 `harness/repo-aap` 与 `.agents/skills`）；`evaluateTaskIsolated` 在独立宿主机临时目录收取断言脚本写入的独占回执并刻意丢弃 `stdout`/`stderr` 防伪造，缺回执或异常一律 fail-closed；`runBaselineHealthProbe` 核对 `pnpm-lock.yaml` 的 `lockSha256` 锁漂移与参考解红绿翻转。
-- 盲测调度（已移除）：`createConcurrencyGate` 按 `pg`（上限 `MAX_PG_CONCURRENCY=16`）与 `non-pg`（上限 `MAX_NON_PG_CONCURRENCY=90`，匹配上游 90 并发池）双车道独立限流；**默认仍保守**，调用方不传 `concurrency` 时行为与 v13 一致。v14 把便携 PG 的 `max_connections` 默认提到 `200`（`AAP_PG_MAX_CONNECTIONS`），因此 PG 车道才有 16 路的物理余量；每题独立分配一次性[本地 LLM Proxy](../src/execution/llm-proxy.ts)，执行完毕立即 `close()` 冻结权威遥测后再进入宿主机打分；支持基于试验仓储（已移除）持久化记录断点续跑与 `AbortSignal` 优雅收尾。
+- 盲测调度（已移除）：`createConcurrencyGate` 按 `pg`（上限 `MAX_PG_CONCURRENCY=16`）与 `non-pg`（上限 `MAX_NON_PG_CONCURRENCY=90`，匹配上游 90 并发池）双车道独立限流；**默认仍保守**，调用方不传 `concurrency` 时行为与 v13 一致。v14 把便携 PG 的 `max_connections` 默认提到 `200`（`AAP_PG_MAX_CONNECTIONS`），因此 PG 车道才有 16 路的物理余量；每题独立分配一次性本地 LLM Proxy（已移除），执行完毕立即 `close()` 冻结权威遥测后再进入宿主机打分；支持基于试验仓储（已移除）持久化记录断点续跑与 `AbortSignal` 优雅收尾。
 - 统计门禁（已移除）：零第三方依赖的确定性门禁引擎。`aggregateByTask` 按 `taskId` 聚合防伪重复，配合固定种子 `pairedClusterBootstrap` 与随 $M \cdot T$ 收紧的 `ladderThreshold` 评估 Holdout、Anchor 与 External OOD；三维成本采用离散 `1.0x/1.5x` 保守 Compute-Matching（超越 `1.0x` 必须显著击败 `1.5x` 基线，超过 `1.5x` 直接拒收），叠加相对创世基线 `Baseline_0` 的 `2.0x` 绝对包络防跨代 Compute Creep；另提供 Tier 1 Dev 零回归入闸、`extractUnbiasedBaseline`（仅取独立 `runIndex` 2..4 更新基线缓存）与仅作诊断的 `computeManifestCalibration`。
 
 详细约束见[工程 Harness 的 v7 能力](harness.md#八v7-盲测沙箱与统计门禁)，日常巡检与恢复步骤见[操作手册](operations.md#盲测基准与统计门禁运维)。
@@ -113,9 +113,9 @@ v8 在 v6 策略/归档与 v7 盲测/统计门禁之上补齐 Track B（Meta-Lev
 M1（v10）在单机底座与 Track B 元进化之上打通协同骨架，全部服务端模块遵守 `packages/core` 零第三方依赖的红线：
 
 - **外置共享上下文与一等公民人工审批**：只追加迁移 [010_shared_context_and_approvals.sql](../migrations/010_shared_context_and_approvals.sql) 新增 `shared_contexts` 与 `approval_requests` 表；[context.ts](../src/postgres/context.ts)（`PgSharedContext`）实施 `task` / `project` 两级权限围栏，阻断未授权跨单读与私有草稿写入（`_private`、`scratchpad`、`privateDraft: true`）；[approvals.ts](../src/postgres/approvals.ts)（`PgApprovals`）按 `idempotency_key` 幂等建单，终态不可篡改，并提供 `assertApproved` 硬门禁。
-- **统一外部副作用受理层**：[external-action.ts](../src/execution/external-action.ts) 抽象 `ExternalActionAdapter`、`createGuardedExternalExecutor` 与 `createAcpAuthorityAdapter`；前置强制人工审批校验，再走 `PgLedger` 四步状态机（`reserve → dispatch → 外部调用 → settle/markUnknown`），超时或未知回执严禁重发、仅允许只读 `reconcile` 对账收敛；ACP 适配器默认运行于零网络 `dry-run` 沙箱，不触碰 `src/mv/`。
-- **业务侧受控 LLM 工作流试点**：[llm-workflow.ts](../src/local/llm-workflow.ts) 实现 `local.llm-brief.v1`（`prepare → execute → verify`），强制经本机回环 [本地 LLM Proxy](../src/execution/llm-proxy.ts) 转发并按权威 `usage` 计量，缺失遥测或预算超限一律 fail-closed，原子落盘 JSON 产物按 SHA-256 验收，并支持 `exportSanitizedBusinessTrace` 将脱敏业务摘要回流至 Dev Archive（仅写 `dev/`，绝不触碰 `_restricted/`）。
-- **树状主 Agent 编排与协同 API/SDK**：[lead.ts](../src/orchestration/lead.ts) 实现 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`），在拆解阶段校验子任务 DAG 无环与委派深度上限并将计划写入共享上下文，委派阶段可选触发 `direction` 审批并释放 Worker 租约等待人工决定（批准后经 `advanceLeadApprovalStep` 重入续跑），最终独立核对委派记录、跨任务依赖、共享上下文与回执哈希。[HTTP](../src/server/routes/tasks.ts) 与 [SDK](../packages/sdk/src/index.ts) 同步装配任务树（`/api/v1/tasks/:id/tree`）、共享上下文（`/api/v1/tasks/:id/contexts`、`/api/v1/contexts`）、审批（`/api/v1/approvals`、`/api/v1/approvals/:id/decision`）与决策聚合收件箱（`/api/v1/inbox`）端点。
+- **统一外部副作用受理层**：external-action.ts（已移除） 抽象 `ExternalActionAdapter`、`createGuardedExternalExecutor` 与 `createAcpAuthorityAdapter`；前置强制人工审批校验，再走 `PgLedger` 四步状态机（`reserve → dispatch → 外部调用 → settle/markUnknown`），超时或未知回执严禁重发、仅允许只读 `reconcile` 对账收敛；ACP 适配器默认运行于零网络 `dry-run` 沙箱，不触碰 mv（已移除）。
+- **业务侧受控 LLM 工作流试点**：llm-workflow.ts（已移除） 实现 `local.llm-brief.v1`（`prepare → execute → verify`），强制经本机回环 本地 LLM Proxy（已移除） 转发并按权威 `usage` 计量，缺失遥测或预算超限一律 fail-closed，原子落盘 JSON 产物按 SHA-256 验收，并支持 `exportSanitizedBusinessTrace` 将脱敏业务摘要回流至 Dev Archive（仅写 `dev/`，绝不触碰 `_restricted/`）。
+- **树状主 Agent 编排与协同 API/SDK**：lead.ts（已移除） 实现 `agent.lead-orchestrate.v1`（`decompose → delegate → verify`），在拆解阶段校验子任务 DAG 无环与委派深度上限并将计划写入共享上下文，委派阶段可选触发 `direction` 审批并释放 Worker 租约等待人工决定（批准后经 `advanceLeadApprovalStep` 重入续跑），最终独立核对委派记录、跨任务依赖、共享上下文与回执哈希。[HTTP](../src/server/routes/tasks.ts) 与 [SDK](../packages/sdk/src/index.ts) 同步装配任务树（`/api/v1/tasks/:id/tree`）、共享上下文（`/api/v1/tasks/:id/contexts`、`/api/v1/contexts`）、审批（`/api/v1/approvals`、`/api/v1/approvals/:id/decision`）与决策聚合收件箱（`/api/v1/inbox`）端点。
 
 详细契约见[工程 Harness 的 v10 能力](harness.md#十v10-中态骨架与协同能力)，日常运维与验证步骤见[操作手册](operations.md#v10-中态协同与外部受理运维)。
 
@@ -123,7 +123,7 @@ M1（v10）在单机底座与 Track B 元进化之上打通协同骨架，全部
 
 M2（v11）把 M1 的一次性演示变成动态、可重入的运行态，结构变更只追加迁移 `011`、`012`。
 
-- **动态组队路由器**：[router.ts](../src/orchestration/router.ts) 是纯函数选型模块，不碰数据库、不发起执行。`ROUTING_PROFILES` 登记 `economy` / `balanced` / `deep` 三档（含 `modelTier` 与单任务成本上限），`routePlan` 对整份计划做计划级校验、`routeSubtask` 对单个子任务选型、`selectReplacement` 在失败时至多替换一次（`MAX_REPLACEMENTS_PER_SUBTASK = 1`，`budget_exceeded` 严禁升档）。每次选型给出由规范化输入计算的 `decisionDigest`，同输入同摘要；超预算、缺能力、非法输入一律抛 `RoutingBudgetError` 显式失败，绝不静默降档或回退到最贵档。
+- **动态组队路由器**：router.ts（已移除） 是纯函数选型模块，不碰数据库、不发起执行。`ROUTING_PROFILES` 登记 `economy` / `balanced` / `deep` 三档（含 `modelTier` 与单任务成本上限），`routePlan` 对整份计划做计划级校验、`routeSubtask` 对单个子任务选型、`selectReplacement` 在失败时至多替换一次（`MAX_REPLACEMENTS_PER_SUBTASK = 1`，`budget_exceeded` 严禁升档）。每次选型给出由规范化输入计算的 `decisionDigest`，同输入同摘要；超预算、缺能力、非法输入一律抛 `RoutingBudgetError` 显式失败，绝不静默降档或回退到最贵档。
 - **精准下游重跑与共享资源写序仲裁锁**：[011_rerun_and_resource_locks.sql](../migrations/011_rerun_and_resource_locks.sql) 只追加 `shared_resource_locks` 表。[rerun.ts](../src/postgres/rerun.ts) 的 `PgRerun` 提供 `planDownstream`（沿 `task_dependencies` 只探测真正绑定旧版本的下游，深度上限 `MAX_RERUN_DEPTH = 10`）与 `recomputeDownstream`（经既有 `replan` 产生新版本，前置校验全部候选工作流避免半截重跑，返回确定性排序的 `{ planned, rerun, skipped }`）；资源锁提供 `acquireResource` / `releaseResource` / `withResource`，咨询锁域独占 `92614011`（与共享上下文 `92614009`、审批 `92614010` 分离）。
 - **真实外部权威适配器**：authority-adapters.ts（已移除） 在不改 `PgLedger` 四步状态机的前提下新增两个 `ExternalActionAdapter`。`createGitAuthorityAdapter`（默认 `dry-run`，live 仅写绝对路径本机裸仓的受限 ref 命名空间，`inspect()` 核对回读 commit 与请求目标一致否则返 `unknown` 禁止误结算）与 `createWebhookAuthorityAdapter`（默认 `dry-run`，live 仅 `https:` 或回环端点，HMAC-SHA256 签名 + `Idempotency-Key`）。超时/未知回执严禁重发，只走只读 `reconcile` 对账；撤权后 `reserve` 在触碰外部系统前被拒。
 - **RSI 四作用域扩展与 TCB 纵深清单**：[012_rsi_scope_layers.sql](../migrations/012_rsi_scope_layers.sql) 把 `rsi_candidates.scope_layer` 从 `general` / `repo-aap` 扩展到 `uig` / `business`。[policy.ts](../src/execution/tcb-policy.ts) 同步补齐四作用域判定与纵深 `TCB_IMMUTABLE_PATHS` 清单，任何越界或 TCB 命中即拒绝。注意 `uig` 作用域现在只保留在策略与迁移里：UIG 代码已移除（见文末），`optimizer-policy.ts` 因此把该轨标注为 `evaluationSupported: false`。
@@ -136,7 +136,7 @@ M2（v11）把 M1 的一次性演示变成动态、可重入的运行态，结�
 M3（v12）在 v10/v11 之上补上「AAP 自己研发交付」的闭环与运维面，结构变更只追加迁移 `013`。
 
 - **自主研发与交叉评审闭环**：[code-workflow.ts](../src/orchestration/code-workflow.ts) 在一个模块内提供两条工作流。`agent.code-worktree.v1`（`prepare → execute → verify`）在 `artifactDir` 同级的 `.code-worktrees/` 建隔离工作树与 `aap/code/<label>-<baseSha 前 12 位>` 分支，输入 `allowedPaths`（1–50 条）与 `verifyChecks`（`check` / `docs-check` / `harness-check` / `build`），改动集用 `git status --porcelain --untracked-files=all` 与 `git diff --name-only` 合并去重后逐条比对白名单与 `isTcbProtected`，越界即 fail-closed 且清理现场，配方全绿才提交。`agent.code-review.v1`（`prepare → review → verify`）按 `baseSha..targetCommitSha` 自算 diff，以只读无头模式调评审器，结论必须是 `code-review-v1` 严格 JSON，区间绑定与「有 P0 必须不放行」由 `assertCodeReviewOutcome` 查死。合流由独立导出的 `mergeVerifiedCommits` 完成：按拓扑序 `cherry-pick`，任一步冲突即回滚到 `expectedBaseSha` 并抛 `CodeMergeConflictError`。
-- **编排放开与自举核验**：[lead.ts](../src/orchestration/lead.ts) 把 `subtasks[].workflow` 放开为 `LEAD_SUBTASK_WORKFLOWS`，每项都有独立校验器与计划工厂；`verify` 阶段由 `collectSelfHostingCommits` 只读汇总 `code_worktree_delivery` 与 `code_review_delivery` 共享上下文，按子任务拓扑序核对「每个提交都有放行评审且 P0 为 0」，阻断时写 `self_hosting_review_gate` 并让主任务失败；编码子任务给自己「写通过」或其它工作流伪造的记录一律记 `review_forged` 并阻断。
+- **编排放开与自举核验**：lead.ts（已移除） 把 `subtasks[].workflow` 放开为 `LEAD_SUBTASK_WORKFLOWS`，每项都有独立校验器与计划工厂；`verify` 阶段由 `collectSelfHostingCommits` 只读汇总 `code_worktree_delivery` 与 `code_review_delivery` 共享上下文，按子任务拓扑序核对「每个提交都有放行评审且 P0 为 0」，阻断时写 `self_hosting_review_gate` 并让主任务失败；编码子任务给自己「写通过」或其它工作流伪造的记录一律记 `review_forged` 并阻断。
 - **全链路 Trace 钻取**：[trace-tree.ts](../src/postgres/trace-tree.ts) 的 `PgTraceTree.readTraceTree` 在 `REPEATABLE READ READ ONLY` 事务里只发 `SELECT`，以 `rootTaskId` 为根沿依赖与委派边展开，逐节点给出 `routing`、`codeArtifacts`、`approvals`、`operationKeys` 与 `delivery` SHA；入参超硬顶（深度 16 / 节点 200）报错，树撞上限截断并记 `*_truncated`，三类缺口如实进 `gaps`，绝不静默截断或编造空对象。
 - **业务 Task-Agent Harness 子轨**：business-track.ts（已移除） 与 [harness/business/](../harness/business/README.md) 启用 v11 预留的 `business` 作用域，`auditBusinessCandidate` 复用反作弊审计，`evaluateBusinessCandidateGate` 在统计门禁之上只收紧。该子轨**尚未接入服务装配**，当前以模块与回归的形式存在。
 - **HTTP API 与 SDK**：新增 `GET /api/v1/tasks/:id/trace-tree`；[SDK](../packages/sdk/src/index.ts) 对应 `getTraceTree`。`agent.code-worktree.v1` 与 `agent.code-review.v1` 只有在 `AAP_CODE_WORKFLOW_ENABLED=1` 时才出现在发现列表并由 Worker 挂载能力。
@@ -152,7 +152,7 @@ M4（v13）主题是单机可实证的多 Worker 协同、零停机迁移护栏�
 - **零停机迁移静态门禁**：[check-migration-safety.mjs](../scripts/check-migration-safety.mjs) 覆盖七类破坏性 DDL，并对 PL/pgSQL 美元引号块体递归扫描、对动态 `EXECUTE` 直接拒绝；历史 `002` / `012` 按「文件名 + LF SHA-256 + 违例码白名单」双锁放行。该门禁已并入 `harness-check`，也登记为 `pnpm run migration-check`。
 - **多轨受控优化器（纯函数）**：optimizer-policy.ts（已移除） 的 `readMultiTrackSnapshot` + `planNextTrackAllocation`（单轨 STOP 不连坐，确定性 `digest`）+ `auditOptimizerProposal`（七类零放宽拒绝码，阈值放宽强制人工审批）。**不新增表**，只读既有 `rsi_experiments` / `rsi_epoch_budgets`。
 - **HTTP/SDK**：`GET/POST /api/v1/workers*`、`GET /api/v1/rsi/optimizer/tracks`、`POST /api/v1/rsi/optimizer/audit-proposal` 与对应 SDK 方法。
-- **已移除**：v13 引入的开放领域插件注册中心（`src/plugins/` 与 `plugins/` 根）与 UIG 运行态面板已移除；`TCB_IMMUTABLE_PATHS` 里的 `plugins/` 前缀一并删掉，避免守卫引用不存在的目录。
+- **已移除**：v13 引入的开放领域插件注册中心（plugins（已移除） 与 `plugins/` 根）与 UIG 运行态面板已移除；`TCB_IMMUTABLE_PATHS` 里的 `plugins/` 前缀一并删掉，避免守卫引用不存在的目录。
 
 详细契约见[工程 Harness 的 v13 能力](harness.md#十四m4v13多-worker零停机迁移护栏与受控优化器)。
 
@@ -168,7 +168,7 @@ M5（v14）目前只保留「高并发本地底座」这一项能力，多版本
 
 M7（v17）把重复实现、散落的真相源与混在巨石模块里的判据收成一份，并把 RSI 治理面从内存纯函数推到可追溯的持久账本。结构变更只追加迁移 `017`。
 
-- **底座工具收敛（`@aap/core`）**：[canonical.ts](../packages/core/src/canonical.ts) 提供 `canonicalJson`（键按码点序稳定排序、跳过 `undefined`、递归规范化）与 `SECRET_ENV_NAME_PATTERN` / `isSensitiveEnvKey` / `stripSensitiveEnv`，替换掉此前分散在 `src/local`、`src/orchestration`、`src/postgres`、`src/rsi` 的多份私有实现。合并只多剥不少剥，因此任何一侧都不会因合并而放宽。
+- **底座工具收敛（`@aap/core`）**：[canonical.ts](../packages/core/src/canonical.ts) 提供 `canonicalJson`（键按码点序稳定排序、跳过 `undefined`、递归规范化）与 `SECRET_ENV_NAME_PATTERN` / `isSensitiveEnvKey` / `stripSensitiveEnv`，替换掉此前分散在 local（已移除）、`src/orchestration`、`src/postgres`、rsi（已移除） 的多份私有实现。合并只多剥不少剥，因此任何一侧都不会因合并而放宽。
 - **工作流单一真相源**：[workflow-registry.ts](../src/orchestration/workflow-registry.ts) 的 `BUILTIN_WORKFLOW_CAPABILITIES` 是「有哪些工作流、能不能重跑、能不能当子任务」的唯一声明点；`builtinWorkflowEntry` 对未登记的工作流直接抛错（宁可启动失败，也不要「注册了但不知道能不能重跑」）。该模块不 import `src/local/*` 或其它编排模块，不与 `lead.ts` 形成模块环。
 - **斩断 `src/postgres → src/orchestration` 反向依赖**：[rerun.ts](../src/postgres/rerun.ts) 改为领域侧自注册（`PgRerun.registerRerunWorkflow`）加可选注入，[trace-tree.ts](../src/postgres/trace-tree.ts) 改用本地默认工作流 ID 加 `options.reviewWorkflowId` 注入；既有的两参 `new PgRerun(pool, tasks)` 调用点零改动。
 - **RSI v8 治理闭环**：[017_rsi_governance_and_ledgers.sql](../migrations/017_rsi_governance_and_ledgers.sql) 只追加三张零破坏表：`rsi_stage_transitions`（阶段跃迁不可变账本，`BEFORE UPDATE / DELETE / TRUNCATE` 由触发器直接报错）、`optimizer_proposals`（元提案审计与人审批落库）、`optimizer_schedule_state`（全局单调轮次的严格轮转）。optimizer-policy.ts（已移除） 补每轨 `evaluationSupported` 诚实标注（`uig` / `business` 没有自动盲测沙箱，就不声称支持），runner.ts（已移除） 把状态与账本写在同一事务并导出可注入依赖的 `runRsiTickOnce`，roadmap.ts（已移除） 的 `completeRoadmapPhase` 在单事务内完成「绑定候选 + 完成评测」。
@@ -183,9 +183,9 @@ M7（v17）把重复实现、散落的真相源与混在巨石模块里的判据
 | 子系统 | 原入口 | 现状 | 保留的迁移 |
 | --- | --- | --- | --- |
 | 前端工作台 UIG（含 M6 双视图大盘、拟人投影、体素工厂、拓扑图、设计系统令牌、独立 UIG 发版通道） | `apps/uig/` | 已移除；观测面由 `aap status` 终端 DAG 承担 | 无（历史带 UI 入口的发行仍可校验、独立装配 UIG 与回滚） |
-| 多版本并行开发、隔离预览、集成合流 | `src/postgres/dev-tracks.ts`、`src/orchestration/track-preview.ts`、`src/orchestration/integration.ts`、`src/orchestration/tap-parser.ts` | 已移除；`dev_tracks` / `integration_batches` 表保留但无读写方 | `015`、`016` |
-| 分级自动放行（auto-policy） | `src/postgres/auto-policy.ts`、`src/server/routes/auto-policy.ts` | 已移除；不可逆副作用仍由人工审批 + `PgLedger` 硬门禁拦截 | `013` |
-| 开放领域插件注册中心 | `src/plugins/registry.ts`、`plugins/` 根 | 已移除 | 无 |
-| 并发档位配置中心与 Best-of-N 锦标赛 | `src/orchestration/tournament.ts`、`src/orchestration/concurrency-*.ts` | 已移除；在途锦标赛任务按[升级规则](operations.md#从-v26-升级到-cli-first)收口 | 无 |
+| 多版本并行开发、隔离预览、集成合流 | dev-tracks.ts（已移除）、track-preview.ts（已移除）、integration.ts（已移除）、tap-parser.ts（已移除） | 已移除；`dev_tracks` / `integration_batches` 表保留但无读写方 | `015`、`016` |
+| 分级自动放行（auto-policy） | auto-policy.ts（已移除）、auto-policy.ts（已移除） | 已移除；不可逆副作用仍由人工审批 + `PgLedger` 硬门禁拦截 | `013` |
+| 开放领域插件注册中心 | registry.ts（已移除）、`plugins/` 根 | 已移除 | 无 |
+| 并发档位配置中心与 Best-of-N 锦标赛 | tournament.ts（已移除）、`src/orchestration/concurrency-*.ts` | 已移除；在途锦标赛任务按[升级规则](operations.md#从-v26-升级到-cli-first)收口 | 无 |
 
 `rsi_stage_transitions` / `optimizer_proposals` / `optimizer_schedule_state`（`017`）与 `worker_heartbeats` / `worker_step_leases`（`014`）仍在使用，不属于残留。`rsi_candidates.scope_layer` 的 `uig` 取值同样保留在策略与迁移里，用于把已移除的上游诚实标注为「无自动评测」。
