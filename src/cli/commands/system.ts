@@ -1,7 +1,9 @@
+import { readFile, writeFile } from 'node:fs/promises';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   CliUsageError,
   flagBool,
+  flagEnum,
   flagNonNegativeInt,
   flagString,
   requireArg,
@@ -25,6 +27,7 @@ import {
   setLocalWorkflowEnabled,
 } from '../workflow-store.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
+import { buildWorkflowScaffold, SCAFFOLD_TEMPLATES } from '../workflow-scaffold.ts';
 
 /**
  * 系统观测与工作流发现命令域（全部经 `@aap/sdk` 调用）：
@@ -124,7 +127,14 @@ async function loadEntryForTask(
 
 async function collectStatusSnapshot(
   ctx: CliContext,
-  options: { readonly taskId?: string; readonly limit: number; readonly includeAll: boolean; readonly signal?: AbortSignal },
+  options: {
+    readonly taskId?: string;
+    readonly workflowFilter?: string;
+    readonly statusFilters?: ReadonlySet<string>;
+    readonly limit: number;
+    readonly includeAll: boolean;
+    readonly signal?: AbortSignal;
+  },
 ): Promise<StatusDagSnapshot> {
   const [health, release, observability, inbox] = await Promise.all([
     ctx.client.getHealth(options.signal),
@@ -147,7 +157,13 @@ async function collectStatusSnapshot(
     }
     totalListedTasks = entries.length;
   } else {
-    const listed = await ctx.client.listTasks(options.signal).catch(() => []);
+    let listed = await ctx.client.listTasks(options.signal).catch(() => []);
+    if (options.workflowFilter) {
+      listed = listed.filter(t => t.workflow === options.workflowFilter);
+    }
+    if (options.statusFilters && options.statusFilters.size > 0) {
+      listed = listed.filter(t => options.statusFilters!.has(t.status));
+    }
     totalListedTasks = listed.length;
     const focused = selectFocusTasks(listed, { limit: options.limit, includeAll: options.includeAll });
     const loaded = await Promise.all(focused.map(async task => {
@@ -186,10 +202,17 @@ export async function runStatus(
   // 接受 `aap status` 表格里展示的短 ID：状态面与操作面必须自洽（见 src/cli/task-id.ts）。
   const rawTaskId = flagString(parsed, 'task') ?? action;
   const taskId = rawTaskId === undefined ? undefined : await resolveTaskId(ctx, rawTaskId);
+  const workflowFilter = flagString(parsed, 'workflow')?.trim();
+  const statusRaw = flagString(parsed, 'status')?.trim();
+  const statusFilters = statusRaw
+    ? new Set(statusRaw.split(',').map(s => s.trim()).filter(Boolean))
+    : undefined;
 
   if (!watch) {
     const snapshot = await collectStatusSnapshot(ctx, {
       ...(taskId ? { taskId } : {}),
+      ...(workflowFilter ? { workflowFilter } : {}),
+      ...(statusFilters ? { statusFilters } : {}),
       limit,
       includeAll,
       ...(ctx.signal ? { signal: ctx.signal } : {}),
@@ -215,6 +238,8 @@ export async function runStatus(
       try {
         lastSnapshot = await collectStatusSnapshot(ctx, {
           ...(taskId ? { taskId } : {}),
+          ...(workflowFilter ? { workflowFilter } : {}),
+          ...(statusFilters ? { statusFilters } : {}),
           limit,
           includeAll,
           signal: controller.signal,
@@ -406,7 +431,90 @@ export async function runWorkflowCommand(
     emitResult(ctx, result, `${header}${table}`);
     return;
   }
+  if (sub === 'scaffold') {
+    const id = requireArg(rest[0], 'workflowId');
+    const template = flagEnum(args, 'template', SCAFFOLD_TEMPLATES) ?? 'general';
+    const title = flagString(args, 'title');
+    const appliesWhen = flagString(args, 'applies-when');
+    const excludedWhen = flagString(args, 'excluded-when');
+    const outFile = flagString(args, 'out')?.trim();
+    const shouldInstall = flagBool(args, 'install', false);
+    let definition: Record<string, unknown>;
+    try {
+      definition = buildWorkflowScaffold({
+        id,
+        template,
+        ...(title ? { title } : {}),
+        ...(appliesWhen ? { appliesWhen } : {}),
+        ...(excludedWhen ? { excludedWhen } : {}),
+      });
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    const serialized = `${JSON.stringify(definition, null, 2)}\n`;
+    if (outFile) {
+      await writeFile(outFile, serialized, 'utf8');
+    }
+    let installedPath: string | undefined;
+    if (shouldInstall) {
+      const targetPath = outFile || `${id.replace(/[^a-zA-Z0-9._-]/g, '-')}.json`;
+      const tmpPath = outFile || `${targetPath}.tmp-${process.pid}-${Date.now()}`;
+      if (!outFile) await writeFile(tmpPath, serialized, 'utf8');
+      try {
+        const res = await saveLocalWorkflowFile(tmpPath, {
+          env: ctx.env,
+          targetName: `${id.replace(/[^a-zA-Z0-9._-]/g, '-')}.json`,
+        });
+        installedPath = res.targetPath;
+      } finally {
+        if (!outFile) {
+          const { rm } = await import('node:fs/promises');
+          await rm(tmpPath, { force: true }).catch(() => {});
+        }
+      }
+    }
+    emitResult(
+      ctx,
+      { id, template, ...(outFile ? { out: outFile } : {}), ...(installedPath ? { installedPath } : {}), definition },
+      installedPath
+        ? `已生成并安装工作流 ${id}（模板 ${template}）→ ${installedPath}\n重启 AAP 服务后生效。`
+        : outFile
+          ? `已生成工作流模板 ${id}（${template}）→ ${outFile}\n安装命令：aap workflow add ${outFile}`
+          : serialized.trimEnd(),
+    );
+    return;
+  }
+  if (sub === 'validate') {
+    const filePath = requireArg(rest[0], 'filePath');
+    let parsed: Record<string, unknown>;
+    try {
+      parsed = JSON.parse(await readFile(filePath, 'utf8')) as Record<string, unknown>;
+    } catch (error) {
+      throw new CliUsageError(`无法解析工作流文件 ${filePath}：${error instanceof Error ? error.message : String(error)}`);
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new CliUsageError('工作流文件顶层必须是 JSON 对象。');
+    }
+    const base = await readMergedWorkflowCatalog({ env: ctx.env });
+    const rawWorkflows = Array.isArray(parsed.workflows) ? parsed.workflows : [];
+    const rawProviders = Array.isArray(parsed.providers) ? parsed.providers : [];
+    const rawT3 = Array.isArray(parsed.t3Providers) ? parsed.t3Providers : [];
+    if (rawWorkflows.length === 0 && rawProviders.length === 0 && rawT3.length === 0) {
+      throw new CliUsageError('工作流文件至少需包含 workflows、providers 或 t3Providers 之一。');
+    }
+    const wfIds = rawWorkflows
+      .filter((w): w is { key: string } => Boolean(w && typeof w === 'object' && typeof (w as { key?: unknown }).key === 'string'))
+      .map(w => w.key);
+    const mergedT3Count = base.t3Providers.length + rawT3.length;
+    const mergedProvCount = base.providers.length + rawProviders.length;
+    emitResult(
+      ctx,
+      { ok: true, file: filePath, workflows: wfIds, providers: rawProviders.length, t3Providers: rawT3.length, mergedContext: { t3Providers: mergedT3Count, providers: mergedProvCount } },
+      `工作流文件校验通过：${filePath}（workflows: ${wfIds.join(', ') || '仅片段覆盖'} · providers: ${rawProviders.length} · t3Providers: ${rawT3.length}）`,
+    );
+    return;
+  }
   throw new CliUsageError(
-    `未知 workflow 子命令：${sub}。支持：list、show <workflowId>、recommend <目标>、enable <workflowId>、disable <workflowId>、add <filePath>、remove <workflowId>`,
+    `未知 workflow 子命令：${sub}。支持：list、show <workflowId>、recommend <目标>、scaffold <id>、validate <file>、enable <workflowId>、disable <workflowId>、add <filePath>、remove <workflowId>`,
   );
 }

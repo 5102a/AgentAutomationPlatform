@@ -49,7 +49,7 @@ aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--auto-accept] [--dry-run] [--no-wait] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..10] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
-aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
+aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
 aap version [--local | --all] [--json]
@@ -60,6 +60,8 @@ aap workbench [--json]
 aap workflow list [--local|--all] [--json]
 aap workflow show <workflowId> [--local] [--json]
 aap workflow recommend "<目标描述>" [--local] [--json]
+aap workflow scaffold <id> [--template quick|general|standard] [--title <标题>] [--out <file.json>] [--install] [--json]
+aap workflow validate <file.json> [--json]
 ```
 
 > `aap status` 按 Workflow 分组，每张任务单占一行，横排当前版本的全部步骤（`●` 执行中、`○` 未开始、`✓` 完成、`✗` 失败）。指定任务 ID 可展开委派树、步骤 DAG 和 Trace。终端总览默认最多显示 50 张任务单，`--json` 默认 5 张。两者均可用 `--limit` 指定数量。

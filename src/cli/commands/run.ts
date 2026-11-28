@@ -15,7 +15,7 @@ import {
 import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { buildTaskNextAction } from '../next-action.ts';
-import { normalizeRunSpec, readPreset, type TaskRunSpec } from '../presets.ts';
+import { normalizeRunSpec, readPreset, savePreset, type TaskRunSpec } from '../presets.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
 
 const exec = promisify(execFile);
@@ -338,11 +338,29 @@ export async function runEndToEndCommand(
   });
   const goal = buildAutoGoal(goalText, acceptanceList, explicitGoal);
 
+  // 可选：顺手沉淀为可复用预设（自动剥离一次性 baseCommit，越用越好用）
+  const savePresetName = flagString(args, 'save-preset')?.trim();
+  let savedPresetPath: string | undefined;
+  if (savePresetName) {
+    const presetToSave: TaskRunSpec = {
+      workflow: selectedWorkflowId,
+      title,
+      goal: goalText,
+      ...(explicitPaths && explicitPaths.length > 0 ? { paths: explicitPaths } : {}),
+      ...(acceptanceList.length > 0 ? { acceptance: acceptanceList } : {}),
+      ...(extraInput ? { input: extraInput } : {}),
+      ...(autoAccept ? { autoAccept: true } : {}),
+    };
+    const saved = await savePreset(savePresetName, presetToSave, ctx.env);
+    savedPresetPath = saved.file;
+  }
+
   if (dryRun) {
     const plan = {
       dryRun: true,
       workflow: selectedWorkflowId,
       reasons: recommendationReasons,
+      ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
       workspace: {
         repository: workspace.repository,
         repoName: basename(workspace.repository),
@@ -356,6 +374,7 @@ export async function runEndToEndCommand(
       `推荐理由：${recommendationReasons.join('；')}`,
       `工作区：${workspace.repository}${workspace.baseCommit ? ` @ ${shortId(workspace.baseCommit, 10)}` : ''}`,
       `标题：${title}`,
+      ...(savedPresetPath ? [`已顺手沉淀预设：${savePresetName} → ${savedPresetPath}`] : []),
       `输入预览：${JSON.stringify(input)}`,
     ];
     emitResult(ctx, plan, lines.join('\n'));

@@ -429,7 +429,7 @@ export async function runCli(
     let client: AapClient;
     const isLocalWorkflow = (domain === 'workflow' || domain === 'workflows')
       && (flagBool(parsed, 'local', false) || flagBool(parsed, 'all', false)
-        || ['enable', 'disable', 'add', 'install', 'remove', 'rm'].includes(action ?? ''));
+        || ['enable', 'disable', 'add', 'install', 'remove', 'rm', 'scaffold', 'validate'].includes(action ?? ''));
     const isLocalPreset = (domain === 'preset' || domain === 'presets') && action !== 'capture';
     const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain)
       || isLocalWorkflow

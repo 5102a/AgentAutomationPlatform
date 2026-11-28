@@ -127,6 +127,8 @@ aap workflow list --local
 aap workflow show <workflowId> --local
 aap workflow disable agent.code-delivery.v1
 aap workflow enable agent.code-delivery.v1
+aap workflow scaffold local.my-flow.v1 --template general --title "自定义泛任务" --install --json
+aap workflow validate ./my-workflow.json --json
 aap workflow add ./my-workflow.json --name my-workflow.json
 aap workflow remove local.my-quick-fix.v1
 ```

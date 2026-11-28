@@ -8,6 +8,8 @@ import type { AapClient } from '../src/cli/context.ts';
 import { runCli } from '../src/cli/index.ts';
 import { buildTaskNextAction } from '../src/cli/next-action.ts';
 import { recommendWorkflows } from '../src/cli/workflow-recommender.ts';
+import { compileDeliveryCatalog } from '../src/delivery/composition.ts';
+import { readMergedWorkflowCatalog } from '../src/cli/workflow-store.ts';
 
 function capture() {
   let out = '';
@@ -492,6 +494,38 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
     assert.equal(waitJson.status, 'delivered');
     assert.equal(waitJson.autoAccepted, true);
     assert.equal(waitJson.nextAction.kind, 'done');
+
+    // 5. aap workflow scaffold (quick & general) -> validate -> 合并真实 compileDeliveryCatalog 零报错
+    const scaffoldFile = join(workDir, 'local.demo.v1.json');
+    const scafIo = capture();
+    const scafCode = await runCli(
+      ['workflow', 'scaffold', 'local.demo.v1', '--template', 'general', '--title', '自定义调研交付', '--out', scaffoldFile, '--json'],
+      { env, stdout: scafIo.stdout, stderr: scafIo.stderr },
+    );
+    assert.equal(scafCode, 0, scafIo.err);
+    const scafJson = JSON.parse(scafIo.out) as { definition: { providers: unknown[]; workflows: unknown[] } };
+
+    const valIo = capture();
+    const valCode = await runCli(['workflow', 'validate', scaffoldFile, '--json'], { env, stdout: valIo.stdout, stderr: valIo.stderr });
+    assert.equal(valCode, 0, valIo.err);
+    assert.equal(JSON.parse(valIo.out).ok, true);
+
+    const baseMerged = await readMergedWorkflowCatalog({ localDir: null, extraCatalogFile: null });
+    const compiled = compileDeliveryCatalog({
+      t3Providers: [...baseMerged.t3Providers],
+      providers: [...baseMerged.providers, ...scafJson.definition.providers],
+      workflows: [...baseMerged.workflows.map(w => w.raw), ...scafJson.definition.workflows],
+    });
+    assert.ok(compiled.some(w => w.key === 'local.demo.v1'));
+
+    // 6. aap run --save-preset --dry-run 顺手沉淀预设
+    const saveRunIo = capture();
+    const saveRunCode = await runCli(
+      ['run', '调研并输出对比报告', '--paths', 'docs/', '--save-preset', 'auto-saved-demo', '--dry-run', '--json'],
+      { env, client: batchClient, stdout: saveRunIo.stdout, stderr: saveRunIo.stderr },
+    );
+    assert.equal(saveRunCode, 0, saveRunIo.err);
+    assert.equal(JSON.parse(saveRunIo.out).savedPreset?.name, 'auto-saved-demo');
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
