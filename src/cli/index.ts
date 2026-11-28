@@ -28,7 +28,9 @@ import { runEndToEndCommand } from './commands/run.ts';
 import { runPresetCommand } from './commands/presets.ts';
 import { runCapabilitiesCommand } from './commands/capabilities.ts';
 import { runBatchCommand } from './commands/batch.ts';
+import { runDeliverCommand } from './commands/deliver.ts';
 import { runMemoryCommand } from './commands/memory.ts';
+import { runRepoCommand } from './commands/repo.ts';
 import {
   runApprovalCommand,
   runContextCommand,
@@ -65,9 +67,11 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；--learn 收口后提炼经验）
+  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | --plan <plan.json> [--integrate] [--learn]
   batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
+  repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
-  memory                跨会话经验记忆库（aap run 自动检索注入）：list | add | learn --from-task <id> | search | remove
+  memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | remove
   capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
@@ -155,6 +159,25 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 
 用法：
   aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--timeout-ms N] [--json]
+`,
+  deliver: `aap deliver — 复杂任务（前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收
+
+用法：
+  aap deliver init "<复杂需求目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
+  aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept]
+              [--learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--json]
+
+说明：
+  - 按 dependsOn 拓扑并发调度，上游节点交付后自动将 candidateSha、改动文件与契约摘要注入下游节点；
+  - 传 --integrate 在全部节点交付后按拓扑序自动安全 cherry-pick 合流至目标仓库并执行 finalVerify 验收命令；
+  - 传 --learn 在收口后自动提炼单节点与整单编排经验并回写记忆正负反馈。
+`,
+  repo: `aap repo — 本机多项目 Git 仓库注册表（离线可用，服务端按仓库名动态隔离路由）
+
+用法：
+  aap repo list [--json]
+  aap repo register [path] [--name <alias>] [--json]
+  aap repo remove <name> [--json]
 `,
   capabilities: `aap capabilities — Agent-First 一键能力发现（离线可用）
 
@@ -350,12 +373,12 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CLI_DOMAINS = [
-  'run', 'batch', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
+  'run', 'deliver', 'batch', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -461,10 +484,12 @@ export async function runCli(
         || ['enable', 'disable', 'add', 'install', 'remove', 'rm', 'scaffold', 'validate'].includes(action ?? ''));
     const isLocalPreset = (domain === 'preset' || domain === 'presets') && action !== 'capture';
     const isLocalMemory = domain === 'memory' && action !== 'learn';
+    const isLocalDeliver = domain === 'deliver' && action === 'init';
     const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain)
       || isLocalWorkflow
       || isLocalPreset
       || isLocalMemory
+      || isLocalDeliver
       || (domain === 'version' && flagBool(parsed, 'local', false));
     if (isLocalOnly) {
       client = options.client ?? createPlaceholderClient();
@@ -503,6 +528,10 @@ export async function runCli(
       case 'batch':
         await runBatchCommand(ctx, parsed);
         return EXIT_OK;
+      case 'deliver':
+        return await runDeliverCommand(ctx, action, rest, parsed);
+      case 'repo':
+        return await runRepoCommand(ctx, action, rest, parsed);
       case 'preset':
       case 'presets':
         return await runPresetCommand(ctx, action, rest, parsed);

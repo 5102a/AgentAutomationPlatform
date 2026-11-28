@@ -13,6 +13,7 @@ import {
   CODE_DELIVERY, acceptsDeliveryInput, deliveryStages, receiptContract, receiptError,
   type DeliveryAttempt, type DeliveryRole, type StageReceipt,
 } from '../delivery/protocol.ts';
+import { resolveRegisteredRepositoryRoot } from '../delivery/repo-registry.ts';
 
 export interface DeliveryTransport {
   profile: string;
@@ -167,7 +168,9 @@ export function codeDeliveryCapabilities(options: {
       }
       return reconciling(reason, { unknownCount });
     };
-    const repoRoot = await assertGitRepoRoot(options.repoRoot, { signal });
+    const resolvedRepoRoot = await resolveRegisteredRepositoryRoot(input.repository, options.repoRoot);
+    const repoRoot = await assertGitRepoRoot(resolvedRepoRoot, { signal });
+    const isSelfRepo = resolve(repoRoot).toLowerCase() === resolve(options.repoRoot).toLowerCase();
     const worktrees = join(options.artifactDir, '.code-delivery');
     const worktree = join(worktrees, attempt.id);
     const base = stage === 'review' || stage === 'accept' ? candidateSha : input.baseCommit;
@@ -375,7 +378,7 @@ export function codeDeliveryCapabilities(options: {
     if (receipt.verdict === 'needs_rework') return output;
     if (stage === 'develop' || stage === 'quick') {
       if (head !== receipt.candidateSha || head === base) throw new Error('开发回执必须指向本阶段实际产生的候选提交。');
-      const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, true);
+      const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, isSelfRepo);
       const checks = node?.provider.verifyChecks ?? [];
       const checksPassed = checks.length ? await runCodeVerificationChecks({ repoRoot, worktreePath: worktree,
         baseSha: base, checks, signal, ...(options.checkRunner ? { checkRunner: options.checkRunner } : {}) }) : [];

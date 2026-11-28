@@ -15,7 +15,8 @@ import {
 import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { buildTaskNextAction } from '../next-action.ts';
-import { learnMemoryFromTask, matchRelevantMemories, recordMemoryHits, type LearnedMemoryResult } from '../memory-store.ts';
+import { learnMemoryFromTask, matchRelevantMemories, recordMemoryHits, recordMemoryOutcome, type LearnedMemoryResult } from '../memory-store.ts';
+import { registerRepository } from '../../delivery/repo-registry.ts';
 import { normalizeRunSpec, readPreset, savePreset, type TaskRunSpec } from '../presets.ts';
 import { collectTaskReport, writeTaskReportFile } from '../task-report.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
@@ -462,6 +463,9 @@ export async function runEndToEndCommand(
     ctx.client.listWorkflows(ctx.signal),
     detectWorkspaceContext(explicitRepo || process.cwd()),
   ]);
+  if (workspace.isGitRepo && !dryRun) {
+    await registerRepository(workspace.repoId, workspace.repository, ctx.env).catch(() => {});
+  }
   if (workflows.length === 0) {
     throw new CliUsageError('当前 AAP 服务未注册任何可用工作流，请先检查 aap workflow list。');
   }
@@ -906,6 +910,10 @@ export async function runEndToEndCommand(
     await writeTaskReportFile(reportFile, report);
   }
   const learnedOutcome = willLearn ? await learnFromFinishedTask(ctx, detail) : undefined;
+  if (matchedMemories.length > 0 && ['review', 'delivered', 'failed', 'rejected'].includes(detail.task.status)) {
+    const succeeded = detail.task.status === 'review' || detail.task.status === 'delivered';
+    await recordMemoryOutcome(matchedMemories.map(m => m.id), succeeded, ctx.env).catch(() => {});
+  }
   const currentSteps = detail.steps.filter(s => s.version === detail.task.version);
   const output = {
     workflow: selectedWorkflowId,

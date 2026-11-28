@@ -5,7 +5,27 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 
 # AAP 产品使用指南
 
-本 Skill 面向**跨项目使用 AAP 产品**（CLI + Browser MCP + Computer Use MCP + 热更新体系），不涉及修改 AAP 平台源码。
+本 Skill 面向**跨项目使用 AAP 产品**（CLI + 多项目 DAG 交付编排 + Browser MCP + Computer Use MCP + 自学习记忆 + 热更新体系），不涉及修改 AAP 平台源码。
+
+## 零、外部 Agent 端到端交付复杂需求（如前后端全栈）标准 SOP
+
+当你需要作为单个外部 Agent，在任意本地 Git 项目中完成包含前后端或多模块的复杂需求交付时，按以下 5 步执行：
+
+```bash
+# 1. 能力发现与环境自检（离线可用）
+aap capabilities --json
+aap repo register . --json   # 登记当前外部项目仓库（aap run / aap deliver 也会自动登记）
+
+# 2. 生成或编写复杂任务 DAG 交付计划（按 dependsOn 编排后端契约 -> 前端消费 / 多模块并行）
+aap deliver init "<复杂需求目标>" --template fullstack --out .aap-plan.json --json
+
+# 3. 一键执行 DAG 并发交付 + 契约接力 + 自动 cherry-pick 合流 + 端到端测试验收 + 自动沉淀经验
+aap deliver --plan .aap-plan.json --integrate --learn --json
+
+# 4. 若含前端 UI，拉起本地服务后用 aap_browser_use（browser_inspect / browser_task）做真实页面视觉与交互验收
+# 5. 查看本仓库经验沉淀统计，后续同类需求将自动命中并按正负反馈加权排序
+aap memory stats --json
+```
 
 ---
 
@@ -117,7 +137,9 @@ aap task decide <taskId> --decision accept --json
 - `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制、GitHub 认证与 `t3-providers` 实例一致性；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap doctor` 的 `t3-providers` 项读取 `T3CODE_HOME`（默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，比对已启用工作流引用的 `t3Providers.instance`；缺失或未启用时输出 WARN 并列出本机可用实例名与映射建议，齐备时 OK。该项只产出 OK/WARN，不改变 doctor 退出码；设置文件缺失时如实 WARN。
 - `aap inbox --json`：查看待审批与待验收汇总。
-- `aap memory list | add | learn --from-task <taskId> | search | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条经验（成功记目标、工作流与交付摘要，失败记失败步骤根因），按 `scope+pattern` 去重写入；`aap run --learn` 在收口后自动执行同一路径。
+- `aap memory list | add | learn --from-task <taskId> | search | stats | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run --learn` 与 `aap deliver --learn` 在收口后自动提炼并回写正负反馈权重。
+- `aap repo list | register [path] [--name <alias>] | remove <name>`：多项目 Git 仓库注册表；服务端自动按 `repository` 动态路由至对应本地 Git 仓库隔离工作树。
+- `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--learn]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。

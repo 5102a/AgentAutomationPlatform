@@ -1,0 +1,723 @@
+import { execFile } from 'node:child_process';
+import { readdir } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
+import { promisify } from 'node:util';
+import type { TaskDetail } from '@aap/sdk';
+import type { CliContext } from './context.ts';
+import {
+  learnMemoryFromTask,
+  matchRelevantMemories,
+  recordMemoryHits,
+  recordMemoryOutcome,
+  upsertMemory,
+} from './memory-store.ts';
+import { detectWorkspaceContext, executeSingleRunSpec, type DetectedWorkspaceContext } from './commands/run.ts';
+import { registerRepository } from '../delivery/repo-registry.ts';
+
+const execFileAsync = promisify(execFile);
+
+export interface DeliverNodeSpec {
+  readonly id: string;
+  readonly title?: string;
+  readonly goal: string;
+  readonly workflow?: string;
+  readonly dependsOn?: readonly string[];
+  readonly allowedPaths?: readonly string[];
+  readonly acceptance?: readonly string[];
+  readonly timeoutMs?: number;
+  readonly inheritBaseFrom?: string;
+}
+
+export interface DeliverPlan {
+  readonly title: string;
+  readonly goal?: string;
+  readonly repository?: string;
+  readonly baseCommit?: string;
+  readonly concurrency?: number;
+  readonly finalVerify?: readonly string[];
+  readonly nodes: readonly DeliverNodeSpec[];
+}
+
+export interface DeliverNodeResult {
+  readonly id: string;
+  readonly title: string;
+  readonly status: 'delivered' | 'review' | 'failed' | 'rejected' | 'skipped' | 'dry-run' | 'error';
+  readonly ok: boolean;
+  readonly workflow?: string;
+  readonly taskId?: string;
+  readonly candidateSha?: string;
+  readonly changedFiles?: readonly string[];
+  readonly summary?: string;
+  readonly durationMs: number;
+  readonly autoAccepted?: boolean;
+  readonly error?: string;
+}
+
+export interface VerifyCommandResult {
+  readonly command: string;
+  readonly ok: boolean;
+  readonly exitCode: number;
+  readonly outputTail: string;
+}
+
+export interface IntegrationResult {
+  readonly attempted: boolean;
+  readonly ok: boolean;
+  readonly baseCommit: string;
+  readonly integrationSha?: string;
+  readonly targetBranch?: string;
+  readonly mergedNodes: readonly { readonly id: string; readonly candidateSha: string }[];
+  readonly verifyResults: readonly VerifyCommandResult[];
+  readonly error?: string;
+}
+
+export interface DeliverExecutionResult {
+  readonly title: string;
+  readonly repository: string;
+  readonly repoRoot: string;
+  readonly baseCommit: string | null;
+  readonly dryRun: boolean;
+  readonly ok: boolean;
+  readonly totalDurationMs: number;
+  readonly order: readonly string[];
+  readonly nodes: readonly DeliverNodeResult[];
+  readonly integration?: IntegrationResult;
+  readonly learnedMemories?: number;
+}
+
+/** 校验 DAG 合法性（非空、ID 唯一、依赖存在、无环）并返回拓扑排序后的节点 ID 列表。 */
+export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan; readonly order: readonly string[] } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('交付计划必须是 JSON 对象。');
+  }
+  const obj = raw as Record<string, unknown>;
+  const title = typeof obj.title === 'string' && obj.title.trim() ? obj.title.trim() : '复杂任务端到端交付计划';
+  if (!Array.isArray(obj.nodes) || obj.nodes.length === 0) {
+    throw new Error('交付计划必须包含非空 nodes 数组。');
+  }
+
+  const nodes: DeliverNodeSpec[] = [];
+  const nodeMap = new Map<string, DeliverNodeSpec>();
+  for (let i = 0; i < obj.nodes.length; i += 1) {
+    const item = obj.nodes[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) {
+      throw new Error(`第 ${i + 1} 个节点必须是 JSON 对象。`);
+    }
+    const n = item as Record<string, unknown>;
+    const id = typeof n.id === 'string' ? n.id.trim() : '';
+    if (!id || !/^[A-Za-z0-9._-]+$/.test(id)) {
+      throw new Error(`第 ${i + 1} 个节点 id 无效（仅允许字母/数字/._-）：${String(n.id ?? '')}`);
+    }
+    if (nodeMap.has(id)) {
+      throw new Error(`节点 id 重复：${id}`);
+    }
+    const goal = typeof n.goal === 'string' ? n.goal.trim() : '';
+    if (!goal) {
+      throw new Error(`节点 ${id} 必须提供非空 goal。`);
+    }
+    const dependsOn = Array.isArray(n.dependsOn)
+      ? n.dependsOn.filter((d): d is string => typeof d === 'string' && d.trim() !== '').map(d => d.trim())
+      : [];
+    const allowedPaths = Array.isArray(n.allowedPaths)
+      ? n.allowedPaths.filter((p): p is string => typeof p === 'string' && p.trim() !== '').map(p => p.trim())
+      : undefined;
+    const acceptance = Array.isArray(n.acceptance)
+      ? n.acceptance.filter((a): a is string => typeof a === 'string' && a.trim() !== '').map(a => a.trim())
+      : undefined;
+    const spec: DeliverNodeSpec = {
+      id,
+      ...(typeof n.title === 'string' && n.title.trim() ? { title: n.title.trim() } : {}),
+      goal,
+      ...(typeof n.workflow === 'string' && n.workflow.trim() ? { workflow: n.workflow.trim() } : {}),
+      dependsOn,
+      ...(allowedPaths && allowedPaths.length > 0 ? { allowedPaths } : {}),
+      ...(acceptance && acceptance.length > 0 ? { acceptance } : {}),
+      ...(typeof n.timeoutMs === 'number' && n.timeoutMs > 0 ? { timeoutMs: Math.floor(n.timeoutMs) } : {}),
+      ...(typeof n.inheritBaseFrom === 'string' && n.inheritBaseFrom.trim()
+        ? { inheritBaseFrom: n.inheritBaseFrom.trim() }
+        : {}),
+    };
+    nodes.push(spec);
+    nodeMap.set(id, spec);
+  }
+
+  for (const node of nodes) {
+    for (const dep of node.dependsOn ?? []) {
+      if (!nodeMap.has(dep)) {
+        throw new Error(`节点 ${node.id} 依赖的未知上游节点：${dep}`);
+      }
+      if (dep === node.id) {
+        throw new Error(`节点 ${node.id} 不能依赖自身。`);
+      }
+    }
+    if (node.inheritBaseFrom && !(node.dependsOn ?? []).includes(node.inheritBaseFrom)) {
+      throw new Error(`节点 ${node.id} 的 inheritBaseFrom(${node.inheritBaseFrom}) 必须包含在 dependsOn 中。`);
+    }
+  }
+
+  // Kahn 拓扑排序检测环
+  const inDegree = new Map<string, number>();
+  const children = new Map<string, string[]>();
+  for (const node of nodes) {
+    inDegree.set(node.id, (node.dependsOn ?? []).length);
+    children.set(node.id, []);
+  }
+  for (const node of nodes) {
+    for (const dep of node.dependsOn ?? []) {
+      children.get(dep)!.push(node.id);
+    }
+  }
+  const queue = nodes.filter(n => inDegree.get(n.id) === 0).map(n => n.id);
+  const order: string[] = [];
+  while (queue.length > 0) {
+    const cur = queue.shift()!;
+    order.push(cur);
+    for (const next of children.get(cur) ?? []) {
+      const deg = (inDegree.get(next) ?? 1) - 1;
+      inDegree.set(next, deg);
+      if (deg === 0) queue.push(next);
+    }
+  }
+  if (order.length !== nodes.length) {
+    throw new Error('交付计划存在循环依赖，无法执行 DAG 拓扑排序。');
+  }
+
+  const finalVerify = Array.isArray(obj.finalVerify)
+    ? obj.finalVerify.filter((c): c is string => typeof c === 'string' && c.trim() !== '').map(c => c.trim())
+    : undefined;
+
+  const plan: DeliverPlan = {
+    title,
+    ...(typeof obj.goal === 'string' && obj.goal.trim() ? { goal: obj.goal.trim() } : {}),
+    ...(typeof obj.repository === 'string' && obj.repository.trim() ? { repository: obj.repository.trim() } : {}),
+    ...(typeof obj.baseCommit === 'string' && obj.baseCommit.trim() ? { baseCommit: obj.baseCommit.trim() } : {}),
+    ...(typeof obj.concurrency === 'number' && obj.concurrency >= 1 ? { concurrency: Math.min(16, Math.floor(obj.concurrency)) } : {}),
+    ...(finalVerify && finalVerify.length > 0 ? { finalVerify } : {}),
+    nodes,
+  };
+  return { plan, order };
+}
+
+/** 从任务快照提取候选提交 SHA、改动文件列表与交付摘要。 */
+export function extractNodeDeliverable(detail: TaskDetail | undefined): {
+  readonly candidateSha?: string;
+  readonly changedFiles?: readonly string[];
+  readonly summary?: string;
+} {
+  if (!detail) return {};
+  const steps = detail.steps.filter(s => s.version === detail.task.version);
+  let candidateSha: string | undefined;
+  let changedFiles: string[] | undefined;
+  let summary: string | undefined;
+
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const out = steps[i]?.output as Record<string, unknown> | null | undefined;
+    if (!out) continue;
+    const codeArtifacts = out.codeArtifacts as Record<string, unknown> | undefined;
+    const codeVerification = out.codeVerification as Record<string, unknown> | undefined;
+    const receipt = out.receipt as Record<string, unknown> | undefined;
+    if (!candidateSha) {
+      const sha = (typeof codeArtifacts?.commitSha === 'string' && codeArtifacts.commitSha)
+        || (typeof codeVerification?.commitSha === 'string' && codeVerification.commitSha)
+        || (typeof receipt?.candidateSha === 'string' && receipt.candidateSha);
+      if (sha && /^[a-f0-9]{40}$/i.test(sha)) candidateSha = sha.toLowerCase();
+    }
+    if (!changedFiles && Array.isArray(codeVerification?.changedFiles)) {
+      changedFiles = codeVerification.changedFiles.filter((f): f is string => typeof f === 'string');
+    }
+    if (!summary && typeof receipt?.summary === 'string' && receipt.summary.trim()) {
+      summary = receipt.summary.trim().slice(0, 320);
+    }
+  }
+  return {
+    ...(candidateSha ? { candidateSha } : {}),
+    ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+    ...(summary ? { summary } : {}),
+  };
+}
+
+function buildUpstreamContextPrompt(
+  node: DeliverNodeSpec,
+  completedResults: ReadonlyMap<string, DeliverNodeResult>,
+): string {
+  const deps = node.dependsOn ?? [];
+  if (deps.length === 0) return node.goal;
+  const lines: string[] = [node.goal, '', '[上游已完成节点的交付契约与产出]'];
+  for (const depId of deps) {
+    const res = completedResults.get(depId);
+    if (!res) continue;
+    const parts = [`- 上游节点 ${depId}（${res.title}）：状态=${res.status}`];
+    if (res.candidateSha) parts.push(`commit=${res.candidateSha.slice(0, 12)}`);
+    if (res.changedFiles && res.changedFiles.length > 0) {
+      parts.push(`改动文件=${res.changedFiles.slice(0, 8).join(', ')}`);
+    }
+    if (res.summary) parts.push(`摘要=${res.summary}`);
+    lines.push(parts.join(' | '));
+  }
+  lines.push('请严格对齐上游契约与接口定义，确保最终合流无冲突、前后端/跨模块字段一致。');
+  return lines.join('\n');
+}
+
+async function runHiddenGit(repoRoot: string, args: readonly string[]): Promise<string> {
+  const { stdout } = await execFileAsync('git', [...args], {
+    cwd: repoRoot,
+    windowsHide: true,
+    timeout: 60_000,
+  });
+  return stdout.trim();
+}
+
+async function runVerifyCommand(repoRoot: string, command: string, env: NodeJS.ProcessEnv): Promise<VerifyCommandResult> {
+  const isWin = process.platform === 'win32';
+  const file = isWin ? (env.ComSpec || 'C:\\Windows\\System32\\cmd.exe') : '/bin/sh';
+  const args = isWin ? ['/d', '/c', command] : ['-lc', command];
+  try {
+    const { stdout, stderr } = await execFileAsync(file, args, {
+      cwd: repoRoot,
+      env,
+      windowsHide: true,
+      timeout: 300_000,
+      maxBuffer: 4 * 1024 * 1024,
+    });
+    const combined = `${stdout}\n${stderr}`.trim();
+    return {
+      command,
+      ok: true,
+      exitCode: 0,
+      outputTail: combined.length > 600 ? combined.slice(-600) : combined,
+    };
+  } catch (error) {
+    const err = error as { code?: number; stdout?: string; stderr?: string; message?: string };
+    const combined = `${err.stdout ?? ''}\n${err.stderr ?? ''}\n${err.message ?? ''}`.trim();
+    return {
+      command,
+      ok: false,
+      exitCode: typeof err.code === 'number' ? err.code : 1,
+      outputTail: combined.length > 800 ? combined.slice(-800) : combined,
+    };
+  }
+}
+
+/** 按拓扑序将所有已交付节点的 candidateSha 安全 cherry-pick 合流至目标仓库，并执行 finalVerify。 */
+export async function integrateDeliverResults(
+  repoRoot: string,
+  baseCommit: string,
+  order: readonly string[],
+  resultMap: ReadonlyMap<string, DeliverNodeResult>,
+  options: {
+    readonly targetBranch?: string;
+    readonly finalVerify?: readonly string[];
+    readonly env?: NodeJS.ProcessEnv;
+  } = {},
+): Promise<IntegrationResult> {
+  const env = options.env ?? process.env;
+  const mergedNodes: Array<{ id: string; candidateSha: string }> = [];
+  const verifyResults: VerifyCommandResult[] = [];
+  const seenShas = new Set<string>();
+
+  try {
+    const dirty = await runHiddenGit(repoRoot, ['status', '--porcelain']);
+    if (dirty) {
+      return {
+        attempted: true,
+        ok: false,
+        baseCommit,
+        mergedNodes,
+        verifyResults,
+        error: `目标仓库工作区不干净，无法安全合流：\n${dirty.slice(0, 300)}`,
+      };
+    }
+
+    if (options.targetBranch) {
+      const exists = await runHiddenGit(repoRoot, ['rev-parse', '--verify', `refs/heads/${options.targetBranch}`])
+        .then(() => true, () => false);
+      if (exists) {
+        await runHiddenGit(repoRoot, ['checkout', options.targetBranch]);
+      } else {
+        await runHiddenGit(repoRoot, ['checkout', '-b', options.targetBranch, baseCommit]);
+      }
+    }
+
+    for (const nodeId of order) {
+      const res = resultMap.get(nodeId);
+      if (!res?.ok || !res.candidateSha) continue;
+      if (seenShas.has(res.candidateSha)) continue;
+      seenShas.add(res.candidateSha);
+
+      // 若该提交已是当前 HEAD 的祖先（如通过 inheritBaseFrom 链式继承），直接跳过重复 cherry-pick
+      const alreadyAncestor = await runHiddenGit(repoRoot, ['merge-base', '--is-ancestor', res.candidateSha, 'HEAD'])
+        .then(() => true, () => false);
+      if (alreadyAncestor) {
+        mergedNodes.push({ id: nodeId, candidateSha: res.candidateSha });
+        continue;
+      }
+
+      try {
+        await runHiddenGit(repoRoot, ['cherry-pick', res.candidateSha]);
+        mergedNodes.push({ id: nodeId, candidateSha: res.candidateSha });
+      } catch (cpError) {
+        await runHiddenGit(repoRoot, ['cherry-pick', '--abort']).catch(() => {});
+        return {
+          attempted: true,
+          ok: false,
+          baseCommit,
+          ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+          mergedNodes,
+          verifyResults,
+          error: `合流节点 ${nodeId}（${res.candidateSha.slice(0, 12)}）发生冲突，已自动中止 cherry-pick：${cpError instanceof Error ? cpError.message : String(cpError)}`,
+        };
+      }
+    }
+
+    const integrationSha = await runHiddenGit(repoRoot, ['rev-parse', 'HEAD']);
+
+    for (const cmd of options.finalVerify ?? []) {
+      const check = await runVerifyCommand(repoRoot, cmd, env);
+      verifyResults.push(check);
+      if (!check.ok) {
+        return {
+          attempted: true,
+          ok: false,
+          baseCommit,
+          integrationSha,
+          ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+          mergedNodes,
+          verifyResults,
+          error: `集成验收命令失败（exit=${check.exitCode}）：${cmd}`,
+        };
+      }
+    }
+
+    return {
+      attempted: true,
+      ok: true,
+      baseCommit,
+      integrationSha,
+      ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+      mergedNodes,
+      verifyResults,
+    };
+  } catch (error) {
+    return {
+      attempted: true,
+      ok: false,
+      baseCommit,
+      ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+      mergedNodes,
+      verifyResults,
+      error: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+export async function executeDeliverPlan(
+  ctx: CliContext,
+  plan: DeliverPlan,
+  order: readonly string[],
+  options: {
+    readonly dryRun?: boolean;
+    readonly autoAccept?: boolean;
+    readonly integrate?: boolean;
+    readonly targetBranch?: string;
+    readonly learn?: boolean;
+    readonly concurrency?: number;
+    readonly timeoutMs?: number;
+    readonly cwd?: string;
+  } = {},
+): Promise<DeliverExecutionResult> {
+  const startedAt = Date.now();
+  const dryRun = options.dryRun ?? false;
+  const autoAccept = options.autoAccept ?? true;
+  const learn = options.learn ?? false;
+  const concurrency = Math.max(1, Math.min(16, options.concurrency ?? plan.concurrency ?? 3));
+  const defaultTimeoutMs = options.timeoutMs ?? 600_000;
+
+  const [workflows, workspace] = await Promise.all([
+    ctx.client.listWorkflows(ctx.signal),
+    detectWorkspaceContext(plan.repository || options.cwd || process.cwd()),
+  ]);
+  if (workflows.length === 0) {
+    throw new Error('当前 AAP 服务未注册任何可用工作流。');
+  }
+  if (workspace.isGitRepo && !dryRun) {
+    await registerRepository(workspace.repoId, workspace.repository, ctx.env).catch(() => {});
+  }
+
+  const baseCommit = plan.baseCommit || workspace.baseCommit;
+  const nodeMap = new Map(plan.nodes.map(n => [n.id, n]));
+  const resultMap = new Map<string, DeliverNodeResult>();
+  const detailMap = new Map<string, TaskDetail>();
+  const remaining = new Set(order);
+  const running = new Set<string>();
+  const allMatchedMemoryIds = new Set<string>();
+
+  const runNode = async (nodeId: string): Promise<void> => {
+    const node = nodeMap.get(nodeId)!;
+    const nodeStart = Date.now();
+
+    // 检查上游是否有失败
+    const failedDep = (node.dependsOn ?? []).find(dep => {
+      const r = resultMap.get(dep);
+      return r && !r.ok;
+    });
+    if (failedDep) {
+      resultMap.set(nodeId, {
+        id: nodeId,
+        title: node.title ?? node.id,
+        status: 'skipped',
+        ok: false,
+        durationMs: 0,
+        error: `上游节点 ${failedDep} 未成功交付，已跳过。`,
+      });
+      return;
+    }
+
+    const effectiveGoal = buildUpstreamContextPrompt(node, resultMap);
+    // 匹配历史经验并注入
+    const matched = await matchRelevantMemories(effectiveGoal, {
+      scope: workspace.repoId,
+      limit: 3,
+      env: ctx.env,
+    }).catch(() => []);
+    for (const m of matched) allMatchedMemoryIds.add(m.id);
+    if (!dryRun && matched.length > 0) {
+      await recordMemoryHits(matched.map(m => m.id), ctx.env).catch(() => {});
+    }
+
+    const goalWithMemories = matched.length > 0
+      ? `${effectiveGoal}\n\n[历史经验参考]\n${matched.map(m => `- (${m.scope}) ${m.pattern}: ${m.guidance}`).join('\n')}`
+      : effectiveGoal;
+
+    let nodeBaseCommit = baseCommit ?? undefined;
+    if (node.inheritBaseFrom) {
+      const upstreamSha = resultMap.get(node.inheritBaseFrom)?.candidateSha;
+      if (upstreamSha) nodeBaseCommit = upstreamSha;
+    }
+
+    try {
+      const res = await executeSingleRunSpec(
+        ctx,
+        {
+          goal: goalWithMemories,
+          title: node.title ?? `[${plan.title}] ${node.id}`,
+          ...(node.workflow ? { workflow: node.workflow } : {}),
+          repo: workspace.repoId,
+          ...(nodeBaseCommit ? { baseCommit: nodeBaseCommit } : {}),
+          ...(node.allowedPaths ? { paths: node.allowedPaths } : {}),
+          ...(node.acceptance ? { acceptance: node.acceptance } : {}),
+          timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
+        },
+        {
+          workflows,
+          workspace,
+          dryRun,
+          noWait: false,
+          autoAccept,
+          timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
+        },
+      );
+
+      const status = dryRun
+        ? ('dry-run' as const)
+        : ((res.detail?.task.status as DeliverNodeResult['status']) ?? 'error');
+      const ok = dryRun || status === 'delivered' || status === 'review';
+      const deliverable = extractNodeDeliverable(res.detail);
+      if (res.detail) detailMap.set(nodeId, res.detail);
+
+      resultMap.set(nodeId, {
+        id: nodeId,
+        title: res.title,
+        status,
+        ok,
+        workflow: res.workflow,
+        ...(res.id ? { taskId: res.id } : {}),
+        ...(deliverable.candidateSha ? { candidateSha: deliverable.candidateSha } : {}),
+        ...(deliverable.changedFiles ? { changedFiles: deliverable.changedFiles } : {}),
+        ...(deliverable.summary ? { summary: deliverable.summary } : {}),
+        durationMs: Date.now() - nodeStart,
+        ...(res.autoAccepted !== undefined ? { autoAccepted: res.autoAccepted } : {}),
+        ...(!ok ? { error: `节点终态为 ${status}` } : {}),
+      });
+    } catch (error) {
+      resultMap.set(nodeId, {
+        id: nodeId,
+        title: node.title ?? node.id,
+        status: 'error',
+        ok: false,
+        ...(node.workflow ? { workflow: node.workflow } : {}),
+        durationMs: Date.now() - nodeStart,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
+  };
+
+  // DAG 拓扑并发调度主循环
+  while (remaining.size > 0 || running.size > 0) {
+    const ready: string[] = [];
+    for (const id of order) {
+      if (!remaining.has(id)) continue;
+      const deps = nodeMap.get(id)!.dependsOn ?? [];
+      if (deps.every(dep => resultMap.has(dep))) {
+        ready.push(id);
+      }
+    }
+    if (ready.length === 0 && running.size === 0) {
+      break;
+    }
+    const slots = Math.max(0, concurrency - running.size);
+    const toLaunch = ready.slice(0, slots);
+    if (toLaunch.length === 0) {
+      await new Promise(r => setTimeout(r, 25));
+      continue;
+    }
+
+    const activePromises: Promise<void>[] = [];
+    for (const id of toLaunch) {
+      remaining.delete(id);
+      running.add(id);
+      const p = runNode(id).finally(() => {
+        running.delete(id);
+      });
+      activePromises.push(p);
+    }
+    await Promise.race(activePromises);
+  }
+
+  const orderedResults = order.map(id => resultMap.get(id)!).filter(Boolean);
+  const allNodesOk = orderedResults.every(r => r.ok);
+
+  let integration: IntegrationResult | undefined;
+  if (!dryRun && options.integrate && allNodesOk && workspace.isGitRepo && baseCommit) {
+    integration = await integrateDeliverResults(workspace.repository, baseCommit, order, resultMap, {
+      ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+      ...(plan.finalVerify ? { finalVerify: plan.finalVerify } : {}),
+      env: ctx.env,
+    });
+  }
+
+  const overallOk = allNodesOk && (!integration || integration.ok);
+
+  // 回写命中记忆的正负反馈
+  if (!dryRun && allMatchedMemoryIds.size > 0) {
+    await recordMemoryOutcome([...allMatchedMemoryIds], overallOk, ctx.env).catch(() => {});
+  }
+
+  // 自动提炼经验（单节点 + 整单编排经验）
+  let learnedMemories = 0;
+  if (!dryRun && learn) {
+    for (const detail of detailMap.values()) {
+      const ok = await learnMemoryFromTask(
+        detail.task,
+        detail.steps.map(s => ({ key: s.key, status: s.status, error: s.error })),
+        ctx.env,
+      ).then(() => true, () => false);
+      if (ok) learnedMemories += 1;
+    }
+    const planSummary = `[${overallOk ? '成功' : '失败'}] DAG 交付：${plan.title.slice(0, 80)}`;
+    const guidance = [
+      `目标：${(plan.goal ?? plan.title).slice(0, 140)}`,
+      `拓扑顺序：${order.join(' -> ')}`,
+      `结果：${orderedResults.filter(r => r.ok).length}/${orderedResults.length} 节点成功${integration ? `，集成合流=${integration.ok ? '通过' : '失败'}` : ''}`,
+      ...(integration?.error ? [`集成失败原因：${integration.error.slice(0, 180)}`] : []),
+    ].join('\n');
+    const saved = await upsertMemory(
+      {
+        scope: workspace.repoId,
+        pattern: planSummary,
+        guidance,
+        tags: ['deliver-dag', overallOk ? 'delivered' : 'failed', workspace.repoId],
+      },
+      ctx.env,
+    ).then(() => true, () => false);
+    if (saved) learnedMemories += 1;
+  }
+
+  return {
+    title: plan.title,
+    repository: workspace.repoId,
+    repoRoot: workspace.repository,
+    baseCommit,
+    dryRun,
+    ok: overallOk,
+    totalDurationMs: Date.now() - startedAt,
+    order,
+    nodes: orderedResults,
+    ...(integration ? { integration } : {}),
+    ...(learn ? { learnedMemories } : {}),
+  };
+}
+
+/** 根据当前项目目录结构生成标准复杂任务（前后端全栈 / 多模块）DAG 交付计划模板。 */
+export async function buildDeliverTemplate(
+  goal: string,
+  template: 'fullstack' | 'modular',
+  workspace: DetectedWorkspaceContext,
+): Promise<DeliverPlan> {
+  const dirs = await readdir(workspace.repository, { withFileTypes: true })
+    .then(entries => entries.filter(e => e.isDirectory() && !e.name.startsWith('.') && e.name !== 'node_modules').map(e => e.name))
+    .catch(() => [] as string[]);
+
+  const findDir = (candidates: readonly string[], fallback: string) =>
+    candidates.find(c => dirs.some(d => d.toLowerCase() === c)) ?? fallback;
+
+  if (template === 'fullstack') {
+    const backendDir = findDir(['backend', 'server', 'api', 'src'], 'server');
+    const frontendDir = findDir(['frontend', 'web', 'client', 'public', 'ui'], 'web');
+    const testDir = findDir(['tests', 'test', 'e2e'], 'tests');
+    return {
+      title: `全栈端到端交付：${goal.slice(0, 48)}`,
+      goal,
+      repository: workspace.repoId,
+      ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+      concurrency: 2,
+      finalVerify: ['npm test'],
+      nodes: [
+        {
+          id: 'backend',
+          title: '后端 API 与数据逻辑实现',
+          goal: `围绕总目标「${goal}」，实现后端 REST API、数据持久化、参数校验与单元测试，并在提交说明与回执摘要中清晰列出 API 端点与 JSON 契约。`,
+          workflow: 'agent.code-quick-fix.v1',
+          allowedPaths: [backendDir, testDir],
+          acceptance: ['后端接口完整实现并通过单元测试'],
+        },
+        {
+          id: 'frontend',
+          title: '前端页面与交互实现',
+          goal: `围绕总目标「${goal}」，严格对齐上游后端 API 契约实现前端页面 UI、状态管理、交互操作与错误提示，确保零控制台报错。`,
+          workflow: 'agent.code-quick-fix.v1',
+          dependsOn: ['backend'],
+          allowedPaths: [frontendDir],
+          acceptance: ['前端页面完整对接后端 API 且交互正常'],
+        },
+      ],
+    };
+  }
+
+  return {
+    title: `多模块端到端交付：${goal.slice(0, 48)}`,
+    goal,
+    repository: workspace.repoId,
+    ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+    concurrency: 3,
+    finalVerify: ['npm test'],
+    nodes: [
+      {
+        id: 'core',
+        title: '核心契约与基础模块',
+        goal: `围绕总目标「${goal}」，实现共享类型、核心逻辑与单元测试。`,
+        workflow: 'agent.code-quick-fix.v1',
+        allowedPaths: workspace.defaultAllowedPaths.slice(0, 4),
+        acceptance: ['核心逻辑实现且单测通过'],
+      },
+      {
+        id: 'integration',
+        title: '上层接入与端到端回归',
+        goal: `围绕总目标「${goal}」，基于上游核心模块完成上层接入与端到端回归测试。`,
+        workflow: 'agent.code-quick-fix.v1',
+        dependsOn: ['core'],
+        allowedPaths: workspace.defaultAllowedPaths.slice(0, 6),
+        acceptance: ['端到端回归通过'],
+      },
+    ],
+  };
+}

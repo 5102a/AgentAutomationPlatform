@@ -11,6 +11,7 @@ import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import {
   addMemory,
   defaultMemoryFile,
+  getMemoryStats,
   learnMemoryFromTask,
   listMemories,
   matchRelevantMemories,
@@ -118,6 +119,17 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
+  if (sub === 'stats' || sub === 'summary') {
+    const stats = await getMemoryStats(ctx.env);
+    const scopes = Object.entries(stats.byScope).map(([k, v]) => `${k}=${v}`).join(', ') || '无';
+    emitResult(
+      ctx,
+      stats,
+      `经验记忆库统计（${stats.file}）：共 ${stats.total} 条 · 总命中 ${stats.totalHits} · 正反馈 ${stats.totalSuccessHits} · 负反馈 ${stats.totalFailureHits}\n作用域分布：${scopes}`,
+    );
+    return EXIT_OK;
+  }
+
   if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
     const id = requireArg(rest[0], 'memoryId');
     const removed = await removeMemory(id, ctx.env);
@@ -126,5 +138,5 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
-  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、remove`);
+  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、stats、remove`);
 }

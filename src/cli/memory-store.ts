@@ -10,6 +10,8 @@ export interface MemoryEntry {
   readonly guidance: string;
   readonly tags: readonly string[];
   readonly hitCount: number;
+  readonly successHits?: number;
+  readonly failureHits?: number;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
@@ -176,10 +178,16 @@ export async function matchRelevantMemories(
     if (score === 0) continue;
     if (targetScope && entryScope === targetScope) score += 8;
     score += Math.min(10, entry.hitCount);
+    const successHits = entry.successHits ?? 0;
+    const failureHits = entry.failureHits ?? 0;
+    if (successHits + failureHits > 0) {
+      const rate = successHits / (successHits + failureHits);
+      score += Math.round((rate - 0.5) * 16); // 成功率高最多 +8，反复失败最多 -8
+    }
     scored.push({ ...entry, score });
   }
 
-  scored.sort((a, b) => b.score - a.score || b.hitCount - a.hitCount);
+  scored.sort((a, b) => b.score - a.score || (b.successHits ?? 0) - (a.successHits ?? 0) || b.hitCount - a.hitCount);
   return scored.slice(0, limit);
 }
 
@@ -195,6 +203,63 @@ export async function recordMemoryHits(ids: readonly string[], env: NodeJS.Proce
     return { ...e, hitCount: e.hitCount + 1, updatedAt: now };
   });
   if (changed) await writeStore(next, env);
+}
+
+/**
+ * 任务收口后对本次注入的记忆条目回写正/负反馈权重，实现「越用越好用」的自适应排序。
+ */
+export async function recordMemoryOutcome(
+  ids: readonly string[],
+  succeeded: boolean,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  if (ids.length === 0) return;
+  const idSet = new Set(ids);
+  const store = await readStore(env);
+  const now = new Date().toISOString();
+  let changed = false;
+  const next = store.entries.map(e => {
+    if (!idSet.has(e.id)) return e;
+    changed = true;
+    return {
+      ...e,
+      successHits: (e.successHits ?? 0) + (succeeded ? 1 : 0),
+      failureHits: (e.failureHits ?? 0) + (succeeded ? 0 : 1),
+      updatedAt: now,
+    };
+  });
+  if (changed) await writeStore(next, env);
+}
+
+export interface MemoryStats {
+  readonly file: string;
+  readonly total: number;
+  readonly totalHits: number;
+  readonly totalSuccessHits: number;
+  readonly totalFailureHits: number;
+  readonly byScope: Readonly<Record<string, number>>;
+}
+
+export async function getMemoryStats(env: NodeJS.ProcessEnv = process.env): Promise<MemoryStats> {
+  const store = await readStore(env);
+  const byScope: Record<string, number> = {};
+  let totalHits = 0;
+  let totalSuccessHits = 0;
+  let totalFailureHits = 0;
+  for (const e of store.entries) {
+    byScope[e.scope] = (byScope[e.scope] ?? 0) + 1;
+    totalHits += e.hitCount;
+    totalSuccessHits += e.successHits ?? 0;
+    totalFailureHits += e.failureHits ?? 0;
+  }
+  return {
+    file: defaultMemoryFile(env),
+    total: store.entries.length,
+    totalHits,
+    totalSuccessHits,
+    totalFailureHits,
+    byScope,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -270,10 +335,10 @@ export function distillMemoryFromTask(
     task.workflow,
     ...(repoName ? [repoName] : []),
   ];
-  const pattern = `${objective}（工作流：${task.workflow}）`;
-
   const digest = objective.length > 120 ? `${objective.slice(0, 117)}...` : objective;
   const successful = task.status === 'review' || task.status === 'delivered';
+  // 带状态维度与精炼目标摘要，既保证去重键稳定，又避免同目标的失败教训覆盖既有成功配方
+  const pattern = `[${successful ? '成功' : '失败'}] ${digest}（工作流：${task.workflow}）`;
   const lines: string[] = [];
 
   if (successful) {
