@@ -355,6 +355,44 @@ export const INTERNAL_DESKTOP_TOOLS = [
     },
   },
   {
+    name: 'guide_step',
+    description: 'Render live click-through onboarding guide overlays (highlight boxes, step badges, instruction cards, and banner) directly on the real desktop screen. In copilot mode, use waitMode="visual_change" (default) or "manual" so the human can perform the highlighted action and the agent automatically advances once screen changes or user presses Ctrl+Alt+N.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        markers: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 12,
+          items: {
+            type: 'object',
+            properties: {
+              elementId: { type: 'string', description: 'Optional A11y ("e5") or OCR ("t3") elementId from latest observation.' },
+              box: {
+                type: 'object',
+                properties: {
+                  x: { type: 'number', minimum: 0, maximum: 1000 },
+                  y: { type: 'number', minimum: 0, maximum: 1000 },
+                  width: { type: 'number', minimum: 1, maximum: 1000 },
+                  height: { type: 'number', minimum: 1, maximum: 1000 },
+                },
+                required: ['x', 'y', 'width', 'height'],
+              },
+              step: { type: 'string', description: 'Step badge text, e.g. "1" or "Step 1".' },
+              title: { type: 'string', description: 'Short instruction headline.' },
+              instruction: { type: 'string', description: 'Detailed guidance for the human or viewer.' },
+              style: { type: 'string', enum: ['action', 'focus', 'warning', 'ok'] },
+            },
+          },
+        },
+        banner: { type: 'string', description: 'Bottom banner text summarizing the current step.' },
+        waitMode: { type: 'string', enum: ['visual_change', 'manual', 'none'], description: 'visual_change (default in copilot): wait until screen pixels change OR user presses Ctrl+Alt+N; manual: wait only for Ctrl+Alt+N; none: show briefly without waiting.' },
+        timeoutMs: { type: 'number', minimum: 1000, maximum: 60000, description: 'Max wait time for human action in ms (default 30000).' },
+      },
+      required: ['markers'],
+    },
+  },
+  {
     name: 'finish',
     description: 'Finish the task once the goal is verified or clearly blocked.',
     input_schema: {
@@ -376,6 +414,7 @@ export function buildDesktopSystemPrompt({
   platform = process.platform,
   recordVideoMode = null,
   groundingMode = 'auto',
+  guideMode = 'off',
 }) {
   const osName = platform === 'win32' ? 'Windows' : platform === 'darwin' ? 'macOS' : 'Linux';
   const modKey = platform === 'darwin' ? 'cmd' : 'ctrl';
@@ -403,6 +442,11 @@ export function buildDesktopSystemPrompt({
     ...(recordVideoMode === 'manual'
       ? ['RECORDING (MANUAL MODE): Call recording({ action: "start" }) before the key interaction segment and recording({ action: "stop" }) once finished.']
       : []),
+    ...(guideMode === 'copilot'
+      ? ['HUMAN-IN-THE-LOOP COPILOT MODE: Do NOT click, type, or send any input yourself. Instead, inspect the screen, call guide_step({ markers, banner, waitMode: "visual_change" }) to highlight the exact next target on the user\'s screen and instruct the human what to do, then verify the updated screen after the human acts. Repeat until the goal is achieved, then call finish.']
+      : guideMode === 'narrate'
+        ? ['NARRATED ONBOARDING MODE: Live click-through guide highlights are automatically shown for each action (and captured in video/screenshots). You may also call guide_step({ ..., waitMode: "none" }) to present explicit onboarding callouts.']
+        : []),
     'If two attempts on the same target fail, try an alternative path (e.g. observe({ region }) zoom, keyboard shortcut, or another visible control) or stop and report clearly.',
     'Never attempt to bypass password prompts, Keychain/UAC dialogs, MFA, CAPTCHA, anti-cheat, or system permission prompts—call finish(completed=false, blocked=...) immediately.',
     'Always end by calling finish({ completed, answer, blocked }) once verified.',
@@ -635,6 +679,7 @@ export async function runDesktopAgentTask({
   background = false,
   fidelity = 'auto',
   groundingMode = 'auto',
+  guideMode = 'off',
   showIndicator = true,
   readOnly = false,
   maxSteps = 12,
@@ -657,11 +702,15 @@ export async function runDesktopAgentTask({
   const startedAt = performance.now();
   const userAbortController = new AbortController();
   let userAbortedReason = null;
+  const userNextWaiters = new Set();
   const unsubscribeEvents = typeof helper.onEvent === 'function'
     ? helper.onEvent(ev => {
         if (ev?.event === 'user_abort') {
           userAbortedReason = ev.reason || 'user';
           userAbortController.abort(new Error(`User aborted Computer Use (${userAbortedReason})`));
+        } else if (ev?.event === 'user_next') {
+          for (const resolve of userNextWaiters) resolve(ev.reason || 'hotkey');
+          userNextWaiters.clear();
         }
       })
     : () => {};
@@ -672,9 +721,19 @@ export async function runDesktopAgentTask({
     AbortSignal.timeout(timeoutMs),
   ]);
 
-  let activeTools = readOnly
-    ? INTERNAL_DESKTOP_TOOLS.filter(t => ['list_windows', 'observe', 'switch_display', 'scroll', 'wait', 'wait_for', 'clipboard', 'annotate', 'recording', 'finish'].includes(t.name))
-    : INTERNAL_DESKTOP_TOOLS;
+  const effectiveReadOnly = readOnly || guideMode === 'copilot';
+  let activeTools = effectiveReadOnly
+    ? INTERNAL_DESKTOP_TOOLS.filter(t => [
+        'list_windows', 'observe', 'switch_display', 'scroll', 'wait', 'wait_for', 'clipboard', 'annotate', 'recording',
+        ...(guideMode !== 'off' ? ['guide_step'] : []),
+        'finish',
+      ].includes(t.name))
+    : (guideMode === 'off'
+        ? INTERNAL_DESKTOP_TOOLS.filter(t => t.name !== 'guide_step')
+        : INTERNAL_DESKTOP_TOOLS);
+  if (guideMode === 'copilot') {
+    activeTools = activeTools.filter(t => !['scroll', 'clipboard'].includes(t.name));
+  }
   if (!recConfig) {
     activeTools = activeTools.filter(t => t.name !== 'recording');
   }
@@ -740,6 +799,7 @@ export async function runDesktopAgentTask({
       const cap = await helper.call('capture', {
         mode: useWin ? 'window' : 'full',
         ...(useWin ? { windowId: effectiveWindowId, compositeWindow: !background } : displayId !== undefined ? { displayId } : {}),
+        ...(guideMode !== 'off' ? { forceScreen: true } : {}),
         maxDimension: recConfig.maxDimension || 1280,
         format: 'jpeg',
         outputPath: framePath,
@@ -753,6 +813,7 @@ export async function runDesktopAgentTask({
           button: button || 'left',
           ring: Boolean(ring),
           hudText,
+          ...(guideMode !== 'off' ? { hudPosition: 'guide' } : {}),
         },
       }, { signal: deadline });
       recState.frames.push({
@@ -784,6 +845,58 @@ export async function runDesktopAgentTask({
       await trace.record('recording_saved', encoded).catch(() => {});
     }
     return encoded;
+  };
+
+  const NARRATE_A11Y_ACTIONS = new Set(['ax_press', 'ax_toggle', 'ax_set_value', 'ax_select', 'ax_expand', 'ax_collapse', 'ax_focus']);
+  const NARRATE_PHYSICAL_ACTIONS = new Set(['click', 'double_click', 'right_click', 'type_text', 'drag', 'drag_path', 'hotkey', 'key_hold']);
+  let narrateStepSeq = 0;
+  const NARRATE_VERBS = {
+    click: '点击', double_click: '双击', right_click: '右键点击', type_text: '输入', drag: '拖动', drag_path: '绘制',
+    hotkey: '按键', key_hold: '按住', ax_press: '点击', ax_toggle: '勾选/切换', ax_set_value: '填写',
+    ax_select: '选择', ax_expand: '展开', ax_collapse: '收起', ax_focus: '聚焦',
+  };
+  /**
+   * Narrate 模式：在每个可操作步骤前，把目标元素放大高亮到桌面浮层，并让该帧进入录屏。
+   * 覆盖单步动作与 act_batch 批量动作，避免模型批量执行时漏掉引导。
+   */
+  const narrateAction = async (toolName, toolInput, step) => {
+    if (guideMode !== 'narrate') return;
+    if (!NARRATE_A11Y_ACTIONS.has(toolName) && !NARRATE_PHYSICAL_ACTIONS.has(toolName)) return;
+    let narrateBox = null;
+    let el = null;
+    if (toolInput?.elementId) {
+      el = latestA11y?.elements?.find(e => e.id === toolInput.elementId)
+        || latestOcrElements?.find(e => e.id === toolInput.elementId)
+        || null;
+      const refB = latestCapture?.logicalBounds || latestA11y?.windowBounds || { x: 0, y: 0, width: 1280, height: 720 };
+      if (el?.bounds) {
+        const bx = Math.max(0, Math.min(1000, ((el.bounds.x - refB.x) / Math.max(1, refB.width)) * 1000));
+        const by = Math.max(0, Math.min(1000, ((el.bounds.y - refB.y) / Math.max(1, refB.height)) * 1000));
+        narrateBox = {
+          x: bx,
+          y: by,
+          width: Math.max(24, Math.min(1000 - bx, (el.bounds.width / Math.max(1, refB.width)) * 1000)),
+          height: Math.max(24, Math.min(1000 - by, (el.bounds.height / Math.max(1, refB.height)) * 1000)),
+        };
+      }
+    } else if (typeof toolInput?.x === 'number' && typeof toolInput?.y === 'number') {
+      narrateBox = { x: Math.max(0, toolInput.x - 30), y: Math.max(0, toolInput.y - 20), width: 60, height: 40 };
+    }
+    if (!narrateBox) return;
+    const nStep = ++narrateStepSeq;
+    const verb = NARRATE_VERBS[toolName] || '操作';
+    const nTitle = `${verb}${el?.title ? `：${el.title}` : ''}`.slice(0, 80);
+    const narrateGuide = await helper.call('guide_show', {
+      ...(effectiveWindowId !== undefined ? { windowId: effectiveWindowId } : effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
+      markers: [{ box: narrateBox, step: String(nStep), title: nTitle, style: 'action' }],
+      banner: `自动演示 · 步骤 ${nStep}: ${nTitle}`,
+    }, { signal: deadline }).catch(err => ({ shown: false, error: err?.message }));
+    await trace.record('narrate_guide', {
+      step: nStep, modelStep: step, action: toolName, elementId: toolInput?.elementId ?? null, windowId: effectiveWindowId ?? null,
+      shown: narrateGuide?.shown ?? null, error: narrateGuide?.error ?? null, box: narrateBox,
+    });
+    await new Promise(resolve => setTimeout(resolve, 350));
+    await captureRecordingFrame({ hudText: `Step ${nStep}: ${nTitle}` });
   };
 
   const resolveMatchingWindow = winSnap => {
@@ -1274,11 +1387,12 @@ export async function runDesktopAgentTask({
 
   const system = buildDesktopSystemPrompt({
     targetApp,
-    readOnly,
+    readOnly: effectiveReadOnly,
     background,
     platform: initialObs.winSnap?.platform || process.platform,
     recordVideoMode: recConfig?.mode || null,
     groundingMode,
+    guideMode,
   });
   const displaysSummary = Array.isArray(initialObs.winSnap?.displays)
     ? initialObs.winSnap.displays.map(d => `displayId=${d.id}${d.isMain ? '(MAIN)' : ''} bounds=${JSON.stringify(d.bounds)} scale=${d.scaleFactor}`).join('; ')
@@ -1389,7 +1503,7 @@ export async function runDesktopAgentTask({
           detail: `Step ${stepCount}/${maxSteps}: ${call.name} · Ctrl+Alt+F12 退出`,
         }).catch(() => {});
       }
-      const isReadOnlyTool = ['list_windows', 'observe', 'switch_display', 'wait', 'wait_for', 'annotate', 'recording'].includes(call.name)
+      const isReadOnlyTool = ['list_windows', 'observe', 'switch_display', 'wait', 'wait_for', 'annotate', 'recording', 'guide_step'].includes(call.name)
         || (call.name === 'clipboard' && input.action === 'read');
       const isMutating = !isReadOnlyTool;
 
@@ -1501,6 +1615,7 @@ export async function runDesktopAgentTask({
           try {
             for (let i = 0; i < batch.length; i++) {
               const item = batch[i];
+              await narrateAction(item.type, item, stepCount);
               await executeSingleAction(item.type, item, stepCount, borrowCtx);
               completedInBatch.push(`${item.type}${item.elementId ? `(${item.elementId})` : ''}`);
             }
@@ -1741,6 +1856,95 @@ export async function runDesktopAgentTask({
           continue;
         }
 
+        if (call.name === 'guide_step') {
+          lastToolWasPlainObserve = false;
+          const items = Array.isArray(input.markers) ? input.markers : [];
+          if (items.length === 0) throw new Error('guide_step requires at least one marker.');
+          const refBounds = latestCapture?.logicalBounds || latestA11y?.windowBounds || { x: 0, y: 0, width: 1280, height: 720 };
+          const resolvedMarkers = items.map((m, i) => {
+            let box = m.box;
+            if (!box && m.elementId) {
+              const el = latestA11y?.elements?.find(e => e.id === m.elementId)
+                || latestOcrElements?.find(e => e.id === m.elementId);
+              if (el?.bounds) {
+                const bx = Math.max(0, Math.min(1000, ((el.bounds.x - refBounds.x) / Math.max(1, refBounds.width)) * 1000));
+                const by = Math.max(0, Math.min(1000, ((el.bounds.y - refBounds.y) / Math.max(1, refBounds.height)) * 1000));
+                const bw = Math.max(12, Math.min(1000 - bx, (el.bounds.width / Math.max(1, refBounds.width)) * 1000));
+                const bh = Math.max(12, Math.min(1000 - by, (el.bounds.height / Math.max(1, refBounds.height)) * 1000));
+                box = { x: bx, y: by, width: bw, height: bh };
+              }
+            }
+            if (!box) throw new Error(`guide_step marker #${i + 1} requires box or resolvable elementId.`);
+            return {
+              box,
+              step: m.step || String(stepCount),
+              title: m.title || '',
+              instruction: m.instruction || '',
+              style: m.style || 'action',
+            };
+          });
+          const banner = input.banner
+            || (guideMode === 'copilot'
+              ? `步骤 ${stepCount}：请按高亮指引操作（完成后自动继续，或按 Ctrl+Alt+N 下一步 / Ctrl+Alt+F12 退出）`
+              : `步骤 ${stepCount}：${resolvedMarkers[0]?.title || ''}`);
+          const guideShowRes = await helper.call('guide_show', {
+            ...(effectiveWindowId !== undefined ? { windowId: effectiveWindowId } : effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
+            markers: resolvedMarkers,
+            banner,
+          }, { signal: deadline }).catch(err => ({ shown: false, error: err.message }));
+          await captureRecordingFrame({ hudText: `Guide: ${resolvedMarkers[0]?.title || banner.slice(0, 32)}` });
+          await trace.record('guide_step', { step: stepCount, markerCount: resolvedMarkers.length, waitMode: input.waitMode || (guideMode === 'copilot' ? 'visual_change' : 'none'), shown: guideShowRes?.shown });
+
+          const waitMode = input.waitMode || (guideMode === 'copilot' ? 'visual_change' : 'none');
+          let advanceReason = 'shown';
+          if (waitMode !== 'none') {
+            const maxWait = Math.max(1000, Math.min(60_000, Number(input.timeoutMs) || 30_000));
+            const nextPromise = new Promise(resolve => {
+              const fn = reason => resolve({ reason });
+              userNextWaiters.add(fn);
+              deadline.addEventListener('abort', () => {
+                userNextWaiters.delete(fn);
+                resolve({ reason: 'aborted' });
+              }, { once: true });
+            });
+            if (waitMode === 'manual') {
+              const timerP = new Promise(resolve => setTimeout(() => resolve({ reason: 'timeout' }), maxWait));
+              const res = await Promise.race([nextPromise, timerP]);
+              advanceReason = res.reason;
+            } else {
+              const visualP = helper.call('perform_action', {
+                action: 'wait_for_visual',
+                mode: 'change',
+                ...(effectiveWindowId !== undefined ? { windowId: effectiveWindowId } : effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
+                timeoutMs: maxWait,
+              }, { signal: deadline }).then(r => ({ reason: r?.note || 'visual_change' })).catch(() => ({ reason: 'visual_error' }));
+              const res = await Promise.race([nextPromise, visualP]);
+              advanceReason = res.reason;
+            }
+            await helper.call('guide_clear', {}).catch(() => {});
+          }
+
+          const postObs = await captureObservation(`step-${stepCount}`, targetApp || effectiveWindowId ? 'window' : 'full', groundingMode !== 'vision');
+          toolResults.push({
+            type: 'tool_result',
+            tool_use_id: call.id,
+            content: [
+              {
+                type: 'text',
+                text: [
+                  `guide_step completed (${resolvedMarkers.length} markers, advance=${advanceReason}).`,
+                  `Focused app: ${postObs.winSnap.focusedApp || 'unknown'}`,
+                  formatElementsSummary(postObs.a11y, postObs.ocrElements),
+                ].join('\n'),
+              },
+              ...(postObs.cap.base64
+                ? [{ type: 'image', source: { type: 'base64', media_type: postObs.cap.mimeType || 'image/jpeg', data: postObs.cap.base64 } }]
+                : []),
+            ],
+          });
+          continue;
+        }
+
         if (call.name === 'recording') {
           if (!recConfig || !recState) {
             toolResults.push({
@@ -1826,6 +2030,7 @@ export async function runDesktopAgentTask({
         }
 
         lastToolWasPlainObserve = false;
+        await narrateAction(call.name, input, stepCount);
         if (call.name === 'focus_app') {
           const focusStart = performance.now();
           const params = { action: 'focus_app', appName: input.appName };
@@ -1914,6 +2119,9 @@ export async function runDesktopAgentTask({
     throw err;
   } finally {
     unsubscribeEvents();
+    if (guideMode !== 'off') {
+      await helper.call('guide_clear').catch(() => {});
+    }
     if (showIndicator) {
       await helper.call('overlay_hide').catch(() => {});
     }

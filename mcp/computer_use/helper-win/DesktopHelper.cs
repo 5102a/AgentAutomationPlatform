@@ -94,6 +94,7 @@ namespace AapDesktopHelper
 
                 WriteStdoutLine(response);
             }
+            GuideOverlayManager.Clear();
             StatusOverlayManager.Hide();
             return 0;
         }
@@ -144,6 +145,15 @@ namespace AapDesktopHelper
                         break;
                     case "overlay_status":
                         result = StatusOverlayManager.Status();
+                        break;
+                    case "guide_show":
+                        result = GuideOverlayManager.Show(p);
+                        break;
+                    case "guide_clear":
+                        result = GuideOverlayManager.Clear();
+                        break;
+                    case "guide_status":
+                        result = GuideOverlayManager.Status();
                         break;
                     default:
                         return ErrorResponse(id, "UNKNOWN_METHOD", "Unknown method: " + method);
@@ -401,6 +411,7 @@ namespace AapDesktopHelper
             bool drawGrid = GetBool(p, "drawGrid", false);
             int gridDivisions = GetInt(p, "gridDivisions", 0);
             bool compositeWindow = GetBool(p, "compositeWindow", true);
+            bool forceScreen = GetBool(p, "forceScreen", false);
 
             int capX, capY, capW, capH;
             IntPtr targetHwnd = IntPtr.Zero;
@@ -466,7 +477,7 @@ namespace AapDesktopHelper
             try
             {
                 bool isForeground = targetHwnd != IntPtr.Zero && targetHwnd == GetForegroundWindow();
-                if (mode == "window" && targetHwnd != IntPtr.Zero && region == null && (!compositeWindow || !isForeground))
+                if (mode == "window" && targetHwnd != IntPtr.Zero && region == null && !forceScreen && (!compositeWindow || !isForeground))
                 {
                     rawBmp = CaptureWindowDirect(targetHwnd, capW, capH);
                 }
@@ -711,6 +722,7 @@ namespace AapDesktopHelper
             bool ring = GetBool(ov, "ring", false);
             string button = (GetString(ov, "button") ?? "left").ToLowerInvariant();
             string hudText = SafeTrim(GetString(ov, "hudText"));
+            string hudPosition = (SafeTrim(GetString(ov, "hudPosition")) ?? "bottom").ToLowerInvariant();
 
             if (showCursor && hasPoint)
             {
@@ -770,7 +782,9 @@ namespace AapDesktopHelper
                     float boxW = Math.Min(width - 24f, sz.Width + padX * 2f);
                     float boxH = sz.Height + padY * 2f;
                     float boxX = (width - boxW) / 2f;
-                    float boxY = Math.Max(8f, height - boxH - 14f);
+                    float boxY = hudPosition == "top" ? 14f
+                        : hudPosition == "guide" ? Math.Max(8f, height - boxH - 96f)
+                        : Math.Max(8f, height - boxH - 14f);
                     g.FillRectangle(hudBg, boxX, boxY, boxW, boxH);
                     g.DrawRectangle(hudBorder, boxX, boxY, boxW, boxH);
                     g.DrawString(hudText, hudFont, hudTextBrush, new RectangleF(boxX + padX, boxY + padY, boxW - padX * 2f, boxH - padY));
@@ -2065,7 +2079,10 @@ namespace AapDesktopHelper
         private const uint MOD_CONTROL = 0x0002;
         private const byte VK_MENU = 0x12;
         private const uint VK_F12 = 0x7B;
+        private const uint VK_N = 0x4E;
         private const int WM_HOTKEY = 0x0312;
+        private const int WS_EX_TRANSPARENT = 0x00000020;
+        private const int WS_EX_LAYERED = 0x00080000;
         private const int WS_EX_NOACTIVATE = 0x08000000;
         private const int WS_EX_TOPMOST = 0x00000008;
 
@@ -2209,7 +2226,7 @@ namespace AapDesktopHelper
 
         private static string RunVisualWait(Dictionary<string, object> p, string mode)
         {
-            int timeoutMs = Math.Max(200, Math.Min(20000, GetInt(p, "timeoutMs", GetInt(p, "durationMs", 4000))));
+            int timeoutMs = Math.Max(200, Math.Min(60000, GetInt(p, "timeoutMs", GetInt(p, "durationMs", 4000))));
             double threshold = GetDouble(p, "threshold", 1.8);
 
             int capX, capY, capW, capH;
@@ -2252,6 +2269,10 @@ namespace AapDesktopHelper
             }
 
             var sw = Stopwatch.StartNew();
+            // Give a freshly shown guide overlay / action HUD one paint cycle to settle before
+            // taking the baseline; otherwise the overlay's own first paint is reported as a
+            // human action and copilot steps advance without the user clicking.
+            if (mode == "change") Thread.Sleep(600);
             byte[] prev = SampleRegionSignature(capX, capY, capW, capH);
             bool sawChange = false;
             int stableCount = 0;
@@ -2369,7 +2390,9 @@ namespace AapDesktopHelper
             private readonly System.Windows.Forms.Label _titleLbl;
             private readonly System.Windows.Forms.Label _detailLbl;
             private readonly Action<string> _onAbort;
+            private readonly Action<string> _onNext;
             private const int HOTKEY_ID = 9001;
+            private const int HOTKEY_NEXT_ID = 9002;
 
             protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -2383,9 +2406,10 @@ namespace AapDesktopHelper
                 }
             }
 
-            public StatusOverlayForm(string title, string detail, Action<string> onAbort)
+            public StatusOverlayForm(string title, string detail, Action<string> onAbort, Action<string> onNext = null)
             {
                 _onAbort = onAbort;
+                _onNext = onNext;
                 FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
                 StartPosition = System.Windows.Forms.FormStartPosition.Manual;
                 TopMost = true;
@@ -2455,20 +2479,23 @@ namespace AapDesktopHelper
             {
                 base.OnHandleCreated(e);
                 try { RegisterHotKey(Handle, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_F12); } catch { }
+                try { RegisterHotKey(Handle, HOTKEY_NEXT_ID, MOD_CONTROL | MOD_ALT, VK_N); } catch { }
             }
 
             protected override void OnHandleDestroyed(EventArgs e)
             {
                 try { UnregisterHotKey(Handle, HOTKEY_ID); } catch { }
+                try { UnregisterHotKey(Handle, HOTKEY_NEXT_ID); } catch { }
                 base.OnHandleDestroyed(e);
             }
 
             protected override void WndProc(ref System.Windows.Forms.Message m)
             {
-                if (m.Msg == WM_HOTKEY && m.WParam.ToInt32() == HOTKEY_ID)
+                if (m.Msg == WM_HOTKEY)
                 {
-                    if (_onAbort != null) _onAbort("hotkey_ctrl_alt_f12");
-                    return;
+                    int id = m.WParam.ToInt32();
+                    if (id == HOTKEY_ID && _onAbort != null) { _onAbort("hotkey_ctrl_alt_f12"); return; }
+                    if (id == HOTKEY_NEXT_ID && _onNext != null) { _onNext("hotkey_ctrl_alt_n"); return; }
                 }
                 base.WndProc(ref m);
             }
@@ -2509,6 +2536,9 @@ namespace AapDesktopHelper
                                 _abortReason = reason;
                                 EmitEvent("user_abort", new Dictionary<string, object> { { "reason", reason } });
                                 try { if (_form != null && !_form.IsDisposed) _form.BeginInvoke(new Action(() => _form.Close())); } catch { }
+                            }, reason =>
+                            {
+                                EmitEvent("user_next", new Dictionary<string, object> { { "reason", reason } });
                             });
                             frm.Shown += (s, e) => ready.Set();
                             _form = frm;
@@ -2580,6 +2610,316 @@ namespace AapDesktopHelper
                     { "aborted", _aborted },
                     { "reason", _abortReason }
                 };
+            }
+        }
+
+        // =========================================================================
+        // 10. Real-Time Click-Through Onboarding Guide Overlay (WS_EX_TRANSPARENT)
+        // =========================================================================
+
+        private sealed class GuideMarkerItem
+        {
+            public double X;
+            public double Y;
+            public double W;
+            public double H;
+            public string Step;
+            public string Title;
+            public string Instruction;
+            public string Style;
+        }
+
+        private sealed class GuideOverlayForm : System.Windows.Forms.Form
+        {
+            private static readonly Color ChromaKey = Color.FromArgb(255, 1, 2, 3);
+            private List<GuideMarkerItem> _markers = new List<GuideMarkerItem>();
+            private string _banner = "";
+
+            protected override bool ShowWithoutActivation { get { return true; } }
+
+            protected override System.Windows.Forms.CreateParams CreateParams
+            {
+                get
+                {
+                    var cp = base.CreateParams;
+                    cp.ExStyle |= WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT;
+                    return cp;
+                }
+            }
+
+            public GuideOverlayForm(Rectangle bounds, List<GuideMarkerItem> markers, string banner)
+            {
+                FormBorderStyle = System.Windows.Forms.FormBorderStyle.None;
+                StartPosition = System.Windows.Forms.FormStartPosition.Manual;
+                TopMost = true;
+                ShowInTaskbar = false;
+                BackColor = ChromaKey;
+                TransparencyKey = ChromaKey;
+                DoubleBuffered = true;
+                Bounds = bounds;
+                _markers = markers ?? new List<GuideMarkerItem>();
+                _banner = banner ?? "";
+            }
+
+            public void UpdateGuide(Rectangle bounds, List<GuideMarkerItem> markers, string banner)
+            {
+                if (Bounds != bounds) Bounds = bounds;
+                _markers = markers ?? new List<GuideMarkerItem>();
+                _banner = banner ?? "";
+                Invalidate();
+            }
+
+            private static Color StyleColor(string style)
+            {
+                switch ((style ?? "action").ToLowerInvariant())
+                {
+                    case "warning": return Color.FromArgb(245, 158, 11);
+                    case "ok": return Color.FromArgb(16, 185, 129);
+                    case "focus": return Color.FromArgb(168, 85, 247);
+                    default: return Color.FromArgb(56, 189, 248);
+                }
+            }
+
+            protected override void OnPaint(System.Windows.Forms.PaintEventArgs e)
+            {
+                base.OnPaint(e);
+                var g = e.Graphics;
+                g.SmoothingMode = SmoothingMode.AntiAlias;
+                g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+
+                int w = Math.Max(1, ClientSize.Width);
+                int h = Math.Max(1, ClientSize.Height);
+
+                using (var badgeFont = new Font("Segoe UI", 11f, FontStyle.Bold))
+                using (var titleFont = new Font("Segoe UI", 10.5f, FontStyle.Bold))
+                using (var descFont = new Font("Segoe UI", 9.5f))
+                using (var whiteBrush = new SolidBrush(Color.White))
+                using (var cardBg = new SolidBrush(Color.FromArgb(242, 15, 23, 42)))
+                using (var mutedBrush = new SolidBrush(Color.FromArgb(203, 213, 225)))
+                {
+                    int idx = 0;
+                    foreach (var m in _markers)
+                    {
+                        idx++;
+                        float bx = (float)(m.X / 1000.0 * w);
+                        float by = (float)(m.Y / 1000.0 * h);
+                        float bw = Math.Max(18f, (float)(m.W / 1000.0 * w));
+                        float bh = Math.Max(18f, (float)(m.H / 1000.0 * h));
+                        Color accent = StyleColor(m.Style);
+
+                        using (var outerPen = new Pen(Color.FromArgb(150, accent), 6f))
+                        using (var innerPen = new Pen(accent, 2.5f))
+                        using (var accentBrush = new SolidBrush(accent))
+                        {
+                            g.DrawRectangle(outerPen, bx - 3f, by - 3f, bw + 6f, bh + 6f);
+                            g.DrawRectangle(innerPen, bx, by, bw, bh);
+
+                            string stepTxt = string.IsNullOrEmpty(m.Step) ? idx.ToString() : m.Step;
+                            SizeF badgeSz = g.MeasureString(stepTxt, badgeFont);
+                            float badgeW = Math.Max(26f, badgeSz.Width + 10f);
+                            float badgeH = Math.Max(24f, badgeSz.Height + 4f);
+                            float badgeX = Math.Max(6f, Math.Min(w - badgeW - 6f, bx - 4f));
+                            float badgeY = Math.Max(6f, by - badgeH - 6f);
+                            g.FillRectangle(accentBrush, badgeX, badgeY, badgeW, badgeH);
+                            g.DrawString(stepTxt, badgeFont, whiteBrush, badgeX + (badgeW - badgeSz.Width) / 2f, badgeY + 2f);
+
+                            string ttl = m.Title ?? "";
+                            string ins = m.Instruction ?? "";
+                            if (!string.IsNullOrEmpty(ttl) || !string.IsNullOrEmpty(ins))
+                            {
+                                SizeF ttlSz = string.IsNullOrEmpty(ttl) ? SizeF.Empty : g.MeasureString(ttl, titleFont, 340);
+                                SizeF insSz = string.IsNullOrEmpty(ins) ? SizeF.Empty : g.MeasureString(ins, descFont, 340);
+                                float cardW = Math.Max(160f, Math.Min(360f, Math.Max(ttlSz.Width, insSz.Width) + 22f));
+                                float cardH = (ttlSz.Height > 0 ? ttlSz.Height + 4f : 0f) + (insSz.Height > 0 ? insSz.Height + 4f : 0f) + 14f;
+                                float cardX = Math.Max(8f, Math.Min(w - cardW - 8f, badgeX + badgeW + 6f));
+                                float cardY = by + bh + 10f;
+                                if (cardY + cardH > h - 72f) cardY = Math.Max(8f, by - cardH - 10f);
+
+                                g.FillRectangle(cardBg, cardX, cardY, cardW, cardH);
+                                g.DrawRectangle(innerPen, cardX, cardY, cardW, cardH);
+                                float cy = cardY + 7f;
+                                if (!string.IsNullOrEmpty(ttl))
+                                {
+                                    g.DrawString(ttl, titleFont, whiteBrush, new RectangleF(cardX + 10f, cy, cardW - 20f, ttlSz.Height + 4f));
+                                    cy += ttlSz.Height + 3f;
+                                }
+                                if (!string.IsNullOrEmpty(ins))
+                                {
+                                    g.DrawString(ins, descFont, mutedBrush, new RectangleF(cardX + 10f, cy, cardW - 20f, insSz.Height + 4f));
+                                }
+                            }
+                        }
+                    }
+
+                    if (!string.IsNullOrEmpty(_banner))
+                    {
+                        using (var bannerFont = new Font("Segoe UI", 11.5f, FontStyle.Bold))
+                        using (var borderPen = new Pen(Color.FromArgb(56, 189, 248), 2f))
+                        {
+                            SizeF sz = g.MeasureString(_banner, bannerFont, Math.Max(300, w - 120));
+                            float bw = Math.Min(w - 40f, sz.Width + 36f);
+                            float bh = sz.Height + 18f;
+                            float bx = (w - bw) / 2f;
+                            float by = Math.Max(60f, h - bh - 36f);
+                            g.FillRectangle(cardBg, bx, by, bw, bh);
+                            g.DrawRectangle(borderPen, bx, by, bw, bh);
+                            g.DrawString(_banner, bannerFont, whiteBrush, new RectangleF(bx + 18f, by + 9f, bw - 36f, bh - 12f));
+                        }
+                    }
+                }
+            }
+        }
+
+        private static class GuideOverlayManager
+        {
+            private static readonly object Sync = new object();
+            private static GuideOverlayForm _form;
+            private static int _markerCount;
+
+            private static Rectangle ResolveTargetBounds(Dictionary<string, object> p)
+            {
+                long? winId = GetNullableLong(p, "windowId");
+                if (winId.HasValue && IsWindow(new IntPtr(winId.Value)))
+                {
+                    RECT r;
+                    if (TryGetWindowBounds(new IntPtr(winId.Value), out r) && r.Right > r.Left && r.Bottom > r.Top)
+                    {
+                        return new Rectangle(r.Left, r.Top, r.Right - r.Left, r.Bottom - r.Top);
+                    }
+                }
+                var displays = EnumerateDisplays();
+                long? dispId = GetNullableLong(p, "displayId");
+                var chosen = dispId.HasValue
+                    ? displays.FirstOrDefault(d => Convert.ToInt64(d["id"]) == dispId.Value)
+                    : null;
+                if (chosen == null) chosen = displays.FirstOrDefault(d => Convert.ToBoolean(d["isMain"])) ?? displays.FirstOrDefault();
+                if (chosen != null)
+                {
+                    var b = chosen["bounds"] as Dictionary<string, object>;
+                    return new Rectangle(
+                        (int)Math.Round(Convert.ToDouble(b["x"])),
+                        (int)Math.Round(Convert.ToDouble(b["y"])),
+                        Math.Max(100, (int)Math.Round(Convert.ToDouble(b["width"]))),
+                        Math.Max(100, (int)Math.Round(Convert.ToDouble(b["height"])))
+                    );
+                }
+                return System.Windows.Forms.Screen.PrimaryScreen.Bounds;
+            }
+
+            private static List<GuideMarkerItem> ParseMarkers(Dictionary<string, object> p)
+            {
+                var list = new List<GuideMarkerItem>();
+                object raw;
+                if (!p.TryGetValue("markers", out raw) || raw == null) return list;
+                var items = raw as System.Collections.IEnumerable;
+                if (items == null || raw is string) return list;
+                foreach (var obj in items)
+                {
+                    var d = obj as Dictionary<string, object>;
+                    if (d == null) continue;
+                    var box = d.ContainsKey("box") ? d["box"] as Dictionary<string, object> : null;
+                    if (box == null) continue;
+                    list.Add(new GuideMarkerItem
+                    {
+                        X = Math.Max(0, Math.Min(1000, GetDouble(box, "x", 0))),
+                        Y = Math.Max(0, Math.Min(1000, GetDouble(box, "y", 0))),
+                        W = Math.Max(4, Math.Min(1000, GetDouble(box, "width", 80))),
+                        H = Math.Max(4, Math.Min(1000, GetDouble(box, "height", 40))),
+                        Step = SafeTrim(GetString(d, "step")),
+                        Title = SafeTrim(GetString(d, "title")),
+                        Instruction = SafeTrim(GetString(d, "instruction")),
+                        Style = SafeTrim(GetString(d, "style")) ?? "action"
+                    });
+                }
+                return list;
+            }
+
+            public static Dictionary<string, object> Show(Dictionary<string, object> p)
+            {
+                if (!IsInteractiveDesktopAccessible())
+                {
+                    return new Dictionary<string, object> { { "shown", false }, { "reason", "desktop_unavailable" } };
+                }
+                var bounds = ResolveTargetBounds(p);
+                var markers = ParseMarkers(p);
+                string banner = SafeTrim(GetString(p, "banner")) ?? "";
+                lock (Sync)
+                {
+                    _markerCount = markers.Count;
+                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated)
+                    {
+                        try { _form.BeginInvoke(new Action(() => _form.UpdateGuide(bounds, markers, banner))); } catch { }
+                        return new Dictionary<string, object> { { "shown", true }, { "markerCount", _markerCount } };
+                    }
+                }
+                // Create the form outside the lock: the worker thread must acquire Sync to publish
+                // _form before Shown fires, so waiting while holding Sync would deadlock for the
+                // full timeout and make the first guide appear one frame late.
+                var ready = new ManualResetEventSlim(false);
+                var t = new Thread(() =>
+                {
+                    GuideOverlayForm localFrm = null;
+                    try
+                    {
+                        localFrm = new GuideOverlayForm(bounds, markers, banner);
+                        localFrm.Shown += (s, e) => ready.Set();
+                        lock (Sync) { _form = localFrm; }
+                        System.Windows.Forms.Application.Run(localFrm);
+                    }
+                    catch
+                    {
+                        ready.Set();
+                    }
+                    finally
+                    {
+                        lock (Sync)
+                        {
+                            if (object.ReferenceEquals(_form, localFrm)) _form = null;
+                        }
+                    }
+                });
+                t.IsBackground = true;
+                t.SetApartmentState(ApartmentState.STA);
+                t.Start();
+                ready.Wait(3000);
+                lock (Sync)
+                {
+                    return new Dictionary<string, object> { { "shown", _form != null && !_form.IsDisposed }, { "markerCount", _markerCount } };
+                }
+            }
+
+            public static Dictionary<string, object> Clear()
+            {
+                GuideOverlayForm target;
+                lock (Sync)
+                {
+                    target = _form;
+                    _markerCount = 0;
+                }
+                if (target != null && !target.IsDisposed && target.IsHandleCreated)
+                {
+                    var closed = new ManualResetEventSlim(false);
+                    try
+                    {
+                        target.FormClosed += (s, e) => closed.Set();
+                        target.BeginInvoke(new Action(() => target.Close()));
+                        closed.Wait(800);
+                    }
+                    catch { }
+                }
+                return new Dictionary<string, object> { { "cleared", true } };
+            }
+
+            public static Dictionary<string, object> Status()
+            {
+                lock (Sync)
+                {
+                    return new Dictionary<string, object>
+                    {
+                        { "visible", _form != null && !_form.IsDisposed },
+                        { "markerCount", _markerCount }
+                    };
+                }
             }
         }
     }

@@ -60,6 +60,24 @@ rl.on('line', line => {
     state.overlayHidden = (state.overlayHidden || 0) + 1;
     writeState(state);
     result = { hidden: true };
+  } else if (req.method === 'guide_show') {
+    state.guideShown = (state.guideShown || 0) + 1;
+    state.guideVisible = true;
+    state.lastGuideMarkers = req.params?.markers || [];
+    writeState(state);
+    result = { shown: true, markerCount: state.lastGuideMarkers.length };
+    if (state.emitNextAfterGuideMs > 0) {
+      setTimeout(() => {
+        process.stdout.write(JSON.stringify({ event: 'user_next', reason: 'hotkey_ctrl_alt_n' }) + '\\n');
+      }, state.emitNextAfterGuideMs);
+    }
+  } else if (req.method === 'guide_clear') {
+    state.guideVisible = false;
+    state.guideCleared = (state.guideCleared || 0) + 1;
+    writeState(state);
+    result = { cleared: true };
+  } else if (req.method === 'guide_status') {
+    result = { visible: Boolean(state.guideVisible), markerCount: (state.lastGuideMarkers || []).length };
   } else if (req.method === 'list_windows') {
     result = {
       platform: 'darwin',
@@ -603,6 +621,119 @@ test('aap_computer_use v1.2: vision-only mode, OCR, multi-display, drag_path, ke
 
     const st2 = JSON.parse(await readFile(stateFile, 'utf8'));
     assert.equal(st2.overlayVisible, false, 'Overlay must hide after user abort');
+  } finally {
+    await client.close().catch(() => {});
+    await new Promise(resolve => fakeGateway.close(resolve));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap_computer_use v1.3: desktop_guide, narrate mode, and copilot human-in-the-loop mode', async () => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'aap-cu-v13-'));
+  const stateFile = path.join(workDir, 'state.json');
+  await writeFile(stateFile, JSON.stringify({
+    cursor: { x: 100, y: 100 },
+    displayValue: '0',
+    actions: [],
+    captures: [],
+    emitNextAfterGuideMs: 80,
+    windows: [
+      { windowId: 701, pid: 101, appName: 'Calculator', title: 'Calculator', bounds: { x: 100, y: 100, width: 640, height: 480 }, focused: true, sensitive: false },
+    ],
+  }));
+  const mockHelper = await writeMockHelper(workDir, stateFile);
+
+  let scenario = 'narrate';
+  let turn = 0;
+  let copilotToolsReceived = [];
+  const fakeGateway = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    turn += 1;
+    let content;
+    if (scenario === 'narrate') {
+      content = turn === 1
+        ? [{ type: 'tool_use', id: 'n1', name: 'click', input: { elementId: 'e1' } }]
+        : [{ type: 'tool_use', id: 'n2', name: 'finish', input: { completed: true, answer: 'Narrated click done.', blocked: 'none' } }];
+    } else {
+      copilotToolsReceived = (body.tools || []).map(t => t.name);
+      content = turn === 1
+        ? [{ type: 'tool_use', id: 'c1', name: 'guide_step', input: { markers: [{ box: { x: 100, y: 100, width: 120, height: 60 }, step: '1', title: 'Click Equip' }], waitMode: 'manual', timeoutMs: 2000 } }]
+        : [{ type: 'tool_use', id: 'c2', name: 'finish', input: { completed: true, answer: 'Human completed guided step.', blocked: 'none' } }];
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({
+      id: `msg_v13_${scenario}_${turn}`,
+      type: 'message',
+      role: 'assistant',
+      stop_reason: 'tool_use',
+      usage: { input_tokens: 80, output_tokens: 25 },
+      content,
+    }));
+  });
+
+  await new Promise(resolve => fakeGateway.listen(0, '127.0.0.1', resolve));
+  const { port } = fakeGateway.address();
+  const configFile = path.join(workDir, 'local.json');
+  await writeFile(configFile, JSON.stringify({
+    gatewayUrl: `http://127.0.0.1:${port}/v1/messages`,
+    gatewayAuthToken: 'test-token',
+  }));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [ENTRY],
+    env: {
+      ...process.env,
+      AAP_COMPUTER_USE_CONFIG: configFile,
+      AAP_COMPUTER_HELPER_BIN: mockHelper,
+    },
+  });
+  const client = new Client({ name: 'computer-use-v13-client', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    // 1. Direct desktop_guide tool (show / status / clear)
+    const gShow = await client.callTool({
+      name: 'desktop_guide',
+      arguments: {
+        action: 'show',
+        displayId: 1,
+        markers: [{ box: { x: 120, y: 200, width: 180, height: 70 }, step: '1', title: 'Open Bag', instruction: 'Click here' }],
+        banner: 'Step 1 of 2',
+      },
+    });
+    assert.equal(gShow.isError, undefined);
+    assert.equal(gShow.structuredContent.result.shown, true);
+    const gClear = await client.callTool({ name: 'desktop_guide', arguments: { action: 'clear' } });
+    assert.equal(gClear.structuredContent.result.cleared, true);
+
+    // 2. Narrate mode shows live guide before action and cleans up on finish
+    scenario = 'narrate';
+    turn = 0;
+    const narrateRes = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Click 7 with onboarding narration', targetWindowId: 701, guideMode: 'narrate', returnImages: false },
+    });
+    assert.equal(narrateRes.structuredContent.completed, true);
+    const stAfterNarrate = JSON.parse(await readFile(stateFile, 'utf8'));
+    assert.ok(stAfterNarrate.guideShown >= 2);
+    assert.equal(stAfterNarrate.guideVisible, false);
+
+    // 3. Copilot mode blocks mutating tools, renders guide_step, advances on user_next hotkey, and clears guide
+    scenario = 'copilot';
+    turn = 0;
+    const copilotRes = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Guide human to click Equip tab', targetWindowId: 701, guideMode: 'copilot', groundingMode: 'vision', returnImages: false },
+    });
+    assert.equal(copilotRes.structuredContent.completed, true);
+    assert.equal(copilotToolsReceived.includes('click'), false, 'Copilot mode must not expose mutating click tool');
+    assert.equal(copilotToolsReceived.includes('guide_step'), true, 'Copilot mode must expose guide_step');
+    const stAfterCopilot = JSON.parse(await readFile(stateFile, 'utf8'));
+    assert.equal(stAfterCopilot.guideVisible, false);
   } finally {
     await client.close().catch(() => {});
     await new Promise(resolve => fakeGateway.close(resolve));

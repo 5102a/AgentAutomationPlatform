@@ -24,7 +24,7 @@ const helper = new HelperClient(helperSpec);
 
 const server = new McpServer({
   name: 'aap_computer_use',
-  version: '1.2.0',
+  version: '1.3.0',
   title: 'AAP Computer Use',
 });
 
@@ -413,6 +413,7 @@ server.registerTool('desktop_task', {
     background: z.boolean().optional().describe('Strict background micro-borrow mode that restores previous app focus after every physical action (default false: preserves existing window order without forcing focus back and forth).'),
     fidelity: z.enum(['auto', 'fast', 'high']).optional().describe('Adaptive visual fidelity: auto (default, adapts by A11y density, window size, and retry escalation), fast (768px JPEG), or high (1600px PNG).'),
     groundingMode: z.enum(['auto', 'a11y', 'vision', 'hybrid']).optional().describe('Element grounding strategy: auto (default), a11y (accessibility tree only), vision (pure screenshot + coordinate grid + OCR + ROI zoom, ideal for games/canvases/cross-platform apps), or hybrid (both A11y and vision/OCR).'),
+    guideMode: z.enum(['off', 'narrate', 'copilot']).optional().describe('Real-time on-screen onboarding guide mode: off (default), narrate (display live step highlights while automating so screenshots/videos include onboarding callouts), or copilot (strictly read-only human-in-the-loop: draw click-through screen guide highlights and wait for the human to act before advancing).'),
     showIndicator: z.boolean().optional().describe('Show top floating status bar while Computer Use is active so the user can see it is running and click Stop or press Ctrl+Alt+F12 to abort immediately (default true).'),
     readOnly: z.boolean().optional().describe('Restrict sub-agent to read-only inspection and scrolling.'),
     maxSteps: z.number().int().min(1).max(30).optional().describe('Maximum tool actions (default 12).'),
@@ -428,6 +429,7 @@ server.registerTool('desktop_task', {
   background = false,
   fidelity = 'auto',
   groundingMode = 'auto',
+  guideMode = 'off',
   showIndicator = true,
   readOnly = false,
   maxSteps = 12,
@@ -444,6 +446,7 @@ server.registerTool('desktop_task', {
     background,
     fidelity,
     groundingMode,
+    guideMode,
     showIndicator,
     readOnly,
     maxSteps,
@@ -465,6 +468,7 @@ server.registerTool('desktop_task', {
       background,
       fidelity,
       groundingMode,
+      guideMode,
       showIndicator,
       readOnly,
       maxSteps,
@@ -521,14 +525,71 @@ server.registerTool('desktop_task', {
   }
 });
 
-// 5. desktop_trace: 只读核对轨迹与统一索引列表
+// 5. desktop_guide: 实时屏幕透明鼠标穿透引导浮层（支持 Onboarding 引导与人机协作）
+const guideMarkerSchema = z.object({
+  box: regionSchema.describe('Normalized 0-1000 bounding box on target display/window.'),
+  step: z.string().max(24).optional().describe('Step badge label (e.g. "1").'),
+  title: z.string().max(120).optional().describe('Short onboarding headline.'),
+  instruction: z.string().max(300).optional().describe('Detailed user instruction.'),
+  style: z.enum(['action', 'focus', 'warning', 'ok']).optional(),
+});
+
+server.registerTool('desktop_guide', {
+  title: 'Desktop Live Guide Overlay',
+  description: 'Display or clear real-time click-through onboarding highlight boxes and instruction cards directly on the live desktop screen (zero memory access, zero input injection, safe for games and elevated windows).',
+  inputSchema: {
+    action: z.enum(['show', 'clear', 'status']),
+    displayId: z.number().int().optional().describe('Target displayId to draw the overlay on.'),
+    windowId: z.number().int().optional().describe('Optional target windowId bounds.'),
+    markers: z.array(guideMarkerSchema).min(1).max(12).optional().describe('Guide markers to display when action="show".'),
+    banner: z.string().max(300).optional().describe('Optional bottom banner text.'),
+  },
+}, async ({ action, displayId, windowId, markers, banner }) => {
+  const trace = await createDesktopTrace(config.traceRoot);
+  try {
+    let res;
+    if (action === 'show') {
+      if (!markers?.length) return errResult('INVALID_PARAMS', 'desktop_guide(show) requires non-empty markers.', { traceId: trace.id });
+      res = await helper.call('guide_show', {
+        ...(displayId !== undefined ? { displayId } : {}),
+        ...(windowId !== undefined ? { windowId } : {}),
+        markers,
+        ...(banner ? { banner } : {}),
+      });
+    } else if (action === 'clear') {
+      res = await helper.call('guide_clear', {});
+    } else {
+      res = await helper.call('guide_status', {});
+    }
+    await trace.record('desktop_guide', { action, markerCount: markers?.length ?? 0, result: res });
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_guide',
+      action,
+      ok: true,
+    }).catch(() => {});
+    return okResult({ traceId: trace.id, ok: true, result: res });
+  } catch (err) {
+    await trace.record('desktop_guide_error', { action, code: err.code, message: err.message }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_guide',
+      action,
+      ok: false,
+      error: err.message,
+    }).catch(() => {});
+    return errResult(err.code || 'DESKTOP_GUIDE_FAILED', err.message, { traceId: trace.id });
+  }
+});
+
+// 6. desktop_trace: 只读核对轨迹与统一索引列表
 server.registerTool('desktop_trace', {
   title: 'Desktop Trace',
   description: 'Read sanitized desktop automation trace events by traceId, or omit traceId to list recent indexed traces from traces/index.jsonl.',
   inputSchema: {
     traceId: z.string().min(8).max(80).optional().describe('Specific traceId to read; omit to list recent traces.'),
     limit: z.number().int().min(1).max(500).optional(),
-    tool: z.enum(['desktop_task', 'desktop_inspect', 'desktop_act', 'desktop_windows']).optional().describe('Optional tool filter when listing traces.'),
+    tool: z.enum(['desktop_task', 'desktop_inspect', 'desktop_act', 'desktop_windows', 'desktop_guide']).optional().describe('Optional tool filter when listing traces.'),
     onlyFailed: z.boolean().optional().describe('When listing traces, only return failed or incomplete runs.'),
   },
 }, async ({ traceId, limit = 100, tool, onlyFailed = false }) => {
