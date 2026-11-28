@@ -35,7 +35,7 @@ import { taskIdFromArgs } from '../task-id.ts';
  * - `aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal]`
  */
 
-const TERMINAL_EVENT_KINDS = new Set(['task.review', 'task.decided', 'task.delivered', 'step.failed', 'task.invalid_receipt']);
+const TERMINAL_EVENT_KINDS = new Set(['task.review', 'task.decided', 'task.delivered', 'task.cancelled', 'step.failed', 'task.invalid_receipt']);
 const VALID_TASK_STATUSES = new Set(['queued', 'running', 'review', 'delivered', 'rejected', 'failed']);
 
 function formatTaskDetail(detail: TaskDetail): string {

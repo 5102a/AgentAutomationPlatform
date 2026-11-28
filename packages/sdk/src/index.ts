@@ -499,15 +499,15 @@ export async function waitForTaskOutcome(
   signal?: AbortSignal,
 ): Promise<TaskDetail> {
   const settled = (detail: TaskDetail) => ['review', 'delivered', 'failed', 'rejected'].includes(detail.task.status)
-    || detail.deliveryProgress?.state === 'waiting_for_user' || detail.deliveryProgress?.state === 'reconciling';
+    || detail.deliveryProgress?.state === 'waiting_for_user';
   try {
     const initial = await client.getTask(taskId, signal);
     if (settled(initial)) return initial;
     for await (const event of client.watchTaskEvents(taskId, {
       after: initial.cursor, reconnect: true, ...(signal ? { signal } : {}),
     })) {
-      if (['task.review', 'task.decided', 'task.delivered', 'step.failed', 'task.invalid_receipt',
-        'delivery.waiting_for_user', 'delivery.reconciling'].includes(event.kind)) {
+      if (['task.review', 'task.decided', 'task.delivered', 'task.cancelled', 'step.failed', 'task.invalid_receipt',
+        'delivery.waiting_for_user'].includes(event.kind)) {
         const latest = await client.getTask(taskId);
         if (settled(latest)) return latest;
       }

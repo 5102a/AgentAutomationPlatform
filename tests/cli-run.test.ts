@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TaskDetail, TaskSummary, WorkflowInfo } from '@aap/sdk';
-import { ApiError } from '@aap/sdk';
+import { ApiError, waitForTaskOutcome } from '@aap/sdk';
 import type { AapClient } from '../src/cli/context.ts';
 import { runCli } from '../src/cli/index.ts';
 import { resolveServiceHostRoot } from '../src/cli/launcher.ts';
@@ -1160,4 +1160,27 @@ test('aap run --scale-strategy race：胜出后尽力取消未收口落败候选
   const bestOut = JSON.parse(bestIo.out) as { cancelledLosers?: string[] };
   assert.equal(bestOut.cancelledLosers, undefined, 'best 策略回执不应出现 cancelledLosers');
   assert.equal(cancelled.length, 2, 'best 策略不得额外调用 cancelTask');
+});
+
+test('waitForTaskOutcome：忽略 delivery.reconciling 续租中间态，直至真正到达终态或取消', async () => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  let stage: 'reconciling' | 'cancelled' = 'reconciling';
+  const fakeClient = {
+    async getTask() {
+      if (stage === 'reconciling') {
+        return {
+          ...makeFakeTaskDetail({ id, status: 'queued' }),
+          deliveryProgress: { state: 'reconciling' as const, stage: 'quick', reason: '等待 T3 交回回执' },
+        };
+      }
+      return makeFakeTaskDetail({ id, status: 'rejected' });
+    },
+    async *watchTaskEvents() {
+      yield { seq: 2, kind: 'delivery.reconciling', version: 1, data: {}, at: '2026-11-28T00:00:01Z' };
+      stage = 'cancelled';
+      yield { seq: 3, kind: 'task.cancelled', version: 1, data: {}, at: '2026-11-28T00:00:02Z' };
+    },
+  };
+  const detail = await waitForTaskOutcome(fakeClient, id);
+  assert.equal(detail.task.status, 'rejected');
 });
