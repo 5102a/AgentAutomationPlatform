@@ -100,6 +100,154 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
   }
 });
 
+test('aap doctor 的 t3-providers 检查：缺失实例 WARN 并给出映射建议，齐备时 OK，无设置文件时如实 WARN', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-doctor-t3-'));
+  const updateHome = join(workDir, 'updates');
+  const t3Home = join(workDir, 't3');
+  const settingsFile = join(t3Home, 'userdata', 'settings.json');
+  const workflowsDir = join(workDir, 'workflows');
+  const baseEnv: NodeJS.ProcessEnv = {
+    ...process.env,
+    AAP_UPDATE_HOME: updateHome,
+    AAP_REPO_ROOT: REPO_ROOT,
+    AAP_BROWSER_TASK_CONFIG: join(workDir, 'browser', 'local.json'),
+    T3CODE_HOME: t3Home,
+    // 隔离内置共享工作流目录，让核对范围只由本用例写出的样例决定，避免依赖宿主安装态。
+    AAP_SHARED_WORKFLOWS_DIR: join(workDir, 'shared-workflows'),
+    AAP_LOCAL_WORKFLOWS_DIR: workflowsDir,
+    AAP_GITHUB_TOKEN: undefined,
+    GITHUB_TOKEN: undefined,
+    GH_TOKEN: undefined,
+  };
+
+  const runDoctor = async (env: NodeJS.ProcessEnv) => {
+    const io = capture();
+    const code = await runCli(['doctor', '--json'], { env, stdout: io.stdout, stderr: io.stderr });
+    assert.equal(code, 0, io.err);
+    const json = JSON.parse(io.out) as {
+      ok: boolean;
+      fixed: string[];
+      checks: Array<{ id: string; status: string; summary: string; detail?: string; fixHint?: string }>;
+    };
+    assert.equal(json.ok, true);
+    const item = json.checks.find(c => c.id === 't3-providers');
+    assert.ok(item, 'doctor 必须输出 t3-providers 检查项');
+    return { json, item };
+  };
+
+  const writeWorkflow = async (
+    t3Providers: Array<Record<string, unknown>>,
+    nodeBackupT3?: Array<Record<string, unknown>>,
+  ) => {
+    await mkdir(workflowsDir, { recursive: true });
+    await writeFile(join(workflowsDir, 't3-consistency.json'), `${JSON.stringify({
+      t3Providers,
+      providers: [{
+        key: 't3.consistency', revision: 1, stage: 'quick', protocol: 1,
+        rolePrompt: '按任务单完成最小修复并保留证据。',
+        requires: ['write_commit', 'single_agent'],
+        defaultT3: { key: 't3-consistency-default', revision: 1 },
+        backupT3: [{ key: 't3-consistency-provider-backup', revision: 1 }],
+      }],
+      workflows: [{
+        key: 'local.t3-consistency.v1', revision: 1,
+        title: 'T3 一致性检查样例', appliesWhen: '', excludedWhen: '',
+        delivery: '交候选提交。', deliveryStep: 'quick',
+        nodes: [{
+          key: 'quick', stage: 'quick', protocol: 1,
+          provider: { key: 't3.consistency', revision: 1 },
+          ...(nodeBackupT3 ? { backupT3: nodeBackupT3 } : {}),
+          needs: [],
+        }],
+      }],
+    }, null, 2)}\n`);
+  };
+
+  const writeSettings = async (instances: Record<string, { driver: string; enabled?: boolean }>) => {
+    await mkdir(join(t3Home, 'userdata'), { recursive: true });
+    await writeFile(settingsFile, `${JSON.stringify({ providerInstances: instances }, null, 2)}\n`);
+  };
+
+  const t3Provider = (instance: string) => ({
+    key: 't3-consistency-default', revision: 1, instance, model: 'demo-model',
+    capabilities: ['write_commit', 'single_agent'], singleAgentPolicy: 'claude-workspace-deny',
+  });
+
+  // Provider 级备用 T3：默认情况下会参与核对（第 1~5 例统一提供本机实例，第 6 例验证可被节点覆盖）。
+  const providerBackupInstance = 'claude-provider-backup';
+  const providerBackupRef = { key: 't3-consistency-provider-backup', revision: 1 };
+  const providerBackupT3 = { ...t3Provider(providerBackupInstance), key: providerBackupRef.key };
+
+  try {
+    // 1. 无本机 T3 设置文件：如实 WARN，且不影响 report.ok
+    await writeWorkflow([t3Provider('claude-demo'), providerBackupT3]);
+    const missingSettings = await runDoctor(baseEnv);
+    assert.equal(missingSettings.item.status, 'warn');
+    assert.match(missingSettings.item.summary, /providerInstances/);
+
+    // 2. 已启用工作流引用的实例缺失：WARN，并列出本机可用实例名与映射建议
+    await writeSettings({
+      'claude-available': { driver: 'claudeAgent', enabled: true },
+      [providerBackupInstance]: { driver: 'claudeAgent', enabled: true },
+    });
+    const missingInstance = await runDoctor(baseEnv);
+    assert.equal(missingInstance.item.status, 'warn');
+    assert.match(missingInstance.item.summary, /claude-demo/);
+    assert.match(missingInstance.item.summary, /claude-available/);
+    assert.match(missingInstance.item.summary, /映射建议/);
+    assert.match(missingInstance.item.summary, /claude-demo → claude-available/);
+    assert.equal(missingInstance.item.detail, settingsFile);
+    assert.equal(missingInstance.json.ok, true);
+
+    // 3. 实例存在但被禁用：仍按缺失处理
+    await writeSettings({
+      'claude-demo': { driver: 'claudeAgent', enabled: false },
+      [providerBackupInstance]: { driver: 'claudeAgent', enabled: true },
+    });
+    const disabledInstance = await runDoctor(baseEnv);
+    assert.equal(disabledInstance.item.status, 'warn');
+    assert.match(disabledInstance.item.summary, /claude-demo/);
+
+    // 4. 引用实例已启用：OK，退出码与 report.ok 语义不变
+    await writeSettings({
+      'claude-demo': { driver: 'claudeAgent', enabled: true },
+      [providerBackupInstance]: { driver: 'claudeAgent', enabled: true },
+      'claude-off': { driver: 'claudeAgent', enabled: false },
+    });
+    const ready = await runDoctor(baseEnv);
+    assert.equal(ready.item.status, 'ok');
+    assert.match(ready.item.summary, /claude-demo/);
+    assert.match(ready.item.summary, new RegExp(providerBackupInstance));
+    assert.equal(ready.json.ok, true);
+
+    // 5. 停用工作流后不再参与核对：回到 OK 且不影响其它检查项
+    await writeFile(join(workflowsDir, 'selection.json'), `${JSON.stringify({ disabled: ['local.t3-consistency.v1'] })}\n`);
+    const skipped = await runDoctor(baseEnv);
+    assert.equal(skipped.item.status, 'ok');
+    assert.match(skipped.item.summary, /未引用/);
+    assert.ok(skipped.json.checks.some(c => c.id === 'mcp-current'));
+
+    // 6. 节点显式 backupT3 覆盖 Provider 的 backupT3：未被采用的 Provider 备份实例不参与判定。
+    //    本机未启用 claude-provider-backup，但节点已改用 t3-consistency-unused，因此仍应 OK。
+    await writeFile(join(workflowsDir, 'selection.json'), `${JSON.stringify({ disabled: [] })}\n`);
+    await writeSettings({
+      'claude-demo': { driver: 'claudeAgent', enabled: true },
+      'claude-unused-backup': { driver: 'claudeAgent', enabled: true },
+    });
+    await writeWorkflow(
+      [t3Provider('claude-demo'), { ...t3Provider('claude-unused-backup'), key: 't3-consistency-unused', revision: 1 }],
+      [{ key: 't3-consistency-unused', revision: 1 }],
+    );
+    const overriddenBackup = await runDoctor(baseEnv);
+    assert.equal(overriddenBackup.item.status, 'ok');
+    assert.match(overriddenBackup.item.summary, /claude-demo/);
+    assert.match(overriddenBackup.item.summary, /claude-unused-backup/);
+    assert.doesNotMatch(overriddenBackup.item.summary, new RegExp(providerBackupInstance));
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
 test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rollback，以及 SHA 篡改拦截', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'aap-update-e2e-'));
   const updateHome = join(workDir, 'updates');

@@ -69,6 +69,19 @@ aap workflow validate <file.json> [--json]
 >
 > `--watch`（或 `-w`）按 `--interval` 清屏刷新，默认 1500ms。`--watch --json` 每次输出一行 NDJSON 快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。
 
+#### `aap doctor` 的 t3-providers 一致性检查
+
+`aap doctor` 额外输出 `t3-providers` 检查项：读取 T3 Code 设置（`T3CODE_HOME`，默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，比对**当前已启用工作流**引用的全部 `t3Providers.instance`（含节点显式 `t3`/`backupT3` 与 Provider 的 `defaultT3`/`backupT3` 间接引用，按 `key@revision` 覆盖后解析）。
+
+| 情形 | 状态 | 输出 |
+| --- | --- | --- |
+| 引用实例均存在且 `enabled !== false` | OK | 列出生效实例名 |
+| 实例缺失或 `enabled: false` | WARN | 缺失实例名、本机可用实例名、引用位置（`workflow:instance`）与映射建议 `缺失实例 → 本机可用实例` |
+| `settings.json` 或 `providerInstances` 缺失 | WARN | 如实提示设置文件路径 |
+| 已启用工作流未引用任何 `t3Providers` | OK | 提示未引用及本机可用实例数 |
+
+该项只产出 OK/WARN：不进入 `report.ok` 判定，也不改变 doctor 退出码。要换绑实例，用 `aap workflow add` 覆盖对应 `t3Providers`（同 `key@revision` 覆盖），或直接在 T3 Code 中启用缺失实例。
+
 ### 2. 任务全生命周期
 
 ```text

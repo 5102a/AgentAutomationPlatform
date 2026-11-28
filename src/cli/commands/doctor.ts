@@ -1,9 +1,11 @@
 import { access, readFile } from 'node:fs/promises';
-import { dirname, join } from 'node:path';
+import { homedir } from 'node:os';
+import { dirname, join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { flagBool, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
+import { readMergedWorkflowCatalog, type MergedWorkflowCatalog } from '../workflow-store.ts';
 import {
   collectLocalVersions,
   resolveBrowserConfigPath,
@@ -36,6 +38,132 @@ async function readJsonSafe<T>(filePath: string): Promise<T | null> {
   } catch {
     return null;
   }
+}
+
+interface T3SettingsShape {
+  readonly providerInstances?: Record<string, { readonly driver?: string; readonly enabled?: boolean }>;
+}
+
+/** 本机 T3 Code 设置目录：优先显式 T3CODE_HOME / AAP_RSI_T3_HOME，否则 ~/.t3。 */
+function resolveT3Home(env: NodeJS.ProcessEnv = process.env): string {
+  const explicit = env.T3CODE_HOME?.trim() || env.AAP_RSI_T3_HOME?.trim();
+  return explicit ? resolve(explicit) : join(homedir(), '.t3');
+}
+
+function resolveT3SettingsPath(env: NodeJS.ProcessEnv = process.env): string {
+  return join(resolveT3Home(env), 'userdata', 'settings.json');
+}
+
+export interface T3ProvidersCheckResult {
+  readonly status: 'ok' | 'warn';
+  readonly summary: string;
+  readonly detail: string;
+  readonly fixHint?: string;
+}
+
+interface T3Reference {
+  readonly workflow: string;
+  readonly instance: string;
+  readonly source: string;
+}
+
+function refLabel(ref: unknown): string {
+  if (!ref || typeof ref !== 'object') return '';
+  const entry = ref as { key?: unknown; revision?: unknown };
+  return typeof entry.key === 'string' ? `${entry.key}@${String(entry.revision ?? 1)}` : '';
+}
+
+function collectReferences(
+  workflow: MergedWorkflowCatalog['workflows'][number],
+  providersByKey: ReadonlyMap<string, Record<string, unknown>>,
+  t3Providers: MergedWorkflowCatalog['t3Providers'],
+): T3Reference[] {
+  const nodes = Array.isArray(workflow.raw.nodes) ? workflow.raw.nodes as Array<Record<string, unknown>> : [];
+  const result: T3Reference[] = [];
+  for (const node of nodes) {
+    const provider = providersByKey.get(refLabel(node.provider));
+    // 与 compileDeliveryCatalog 的绑定规则一致：节点显式 t3/backupT3 优先，否则回落到 Provider 的 defaultT3/backupT3。
+    const primary = refLabel(node.t3) || (provider ? refLabel(provider.defaultT3) : '');
+    const nodeBackups = Array.isArray(node.backupT3) ? node.backupT3 : null;
+    const providerBackups = provider && Array.isArray(provider.backupT3) ? provider.backupT3 : [];
+    const backups = (nodeBackups ?? providerBackups).map((ref: unknown) => refLabel(ref));
+    for (const id of new Set([primary, ...backups])) {
+      if (!id) continue;
+      const entry = t3Providers.find(item => refLabel(item) === id) as { instance?: unknown } | undefined;
+      if (typeof entry?.instance !== 'string' || entry.instance.trim() === '') continue;
+      result.push({ workflow: workflow.id, instance: entry.instance.trim(), source: id });
+    }
+  }
+  return result;
+}
+
+/**
+ * t3-providers 一致性检查：比对已启用工作流引用的 t3Providers.instance 与本机 T3 providerInstances。
+ * 只产出 ok/warn，绝不改变 doctor 的 report.ok 与退出码语义。
+ */
+export async function checkT3Providers(
+  env: NodeJS.ProcessEnv = process.env,
+  catalog?: MergedWorkflowCatalog,
+): Promise<T3ProvidersCheckResult> {
+  const settingsPath = resolveT3SettingsPath(env);
+  const settings = await readJsonSafe<T3SettingsShape>(settingsPath);
+  const instances = settings?.providerInstances;
+  if (!instances || typeof instances !== 'object') {
+    return {
+      status: 'warn',
+      summary: `未找到本机 T3 providerInstances（${settingsPath}）`,
+      detail: settingsPath,
+      fixHint: '确认 T3 Code 已安装并至少配置一个 Provider 实例（T3CODE_HOME 或 ~/.t3）',
+    };
+  }
+  const available = Object.entries(instances)
+    .filter(([, value]) => value?.enabled !== false)
+    .map(([name]) => name)
+    .sort();
+  let merged: MergedWorkflowCatalog;
+  try {
+    merged = catalog ?? await readMergedWorkflowCatalog({ env });
+  } catch (error) {
+    return {
+      status: 'warn',
+      summary: `工作流目录读取失败，无法核对 t3Providers：${error instanceof Error ? error.message : String(error)}`,
+      detail: settingsPath,
+    };
+  }
+  const enabledWorkflows = merged.workflows.filter(item => item.enabled);
+  // provider 定义按 key@revision 覆盖；工作流节点可能通过 provider 的 defaultT3/backupT3 间接引用。
+  const providersByKey = new Map<string, Record<string, unknown>>();
+  for (const provider of merged.providers) {
+    const id = refLabel(provider);
+    if (id) providersByKey.set(id, provider);
+  }
+  const referenced = enabledWorkflows.flatMap(workflow =>
+    collectReferences(workflow, providersByKey, merged.t3Providers));
+  const referencedInstances = [...new Set(referenced.map(item => item.instance))].sort();
+  if (referencedInstances.length === 0) {
+    return {
+      status: 'ok',
+      summary: `已启用工作流未引用 t3Providers（本机 ${available.length} 个可用实例）`,
+      detail: settingsPath,
+    };
+  }
+  const missing = referencedInstances.filter(name => !available.includes(name));
+  if (missing.length === 0) {
+    return {
+      status: 'ok',
+      summary: `已启用工作流引用的 ${referencedInstances.length} 个实例均已启用（${referencedInstances.join(', ')}）`,
+      detail: settingsPath,
+    };
+  }
+  const affected = [...new Set(referenced.filter(item => missing.includes(item.instance))
+    .map(item => `${item.workflow}:${item.instance}`))];
+  const suggestions = missing.map(name => `${name} → ${available[0] ?? '<本机无可用实例>'}`).join('，');
+  return {
+    status: 'warn',
+    summary: `缺失或未启用的 T3 实例：${missing.join(', ')}（本机可用：${available.join(', ') || '无'}），引用位置：${affected.join(', ')}，映射建议：${suggestions}`,
+    detail: settingsPath,
+    fixHint: `在 T3 Code 启用缺失实例，或用 aap workflow add 覆盖对应 t3Providers.instance`,
+  };
 }
 
 export async function runDoctorChecks(
@@ -189,6 +317,16 @@ export async function runDoctorChecks(
     id: 'github-auth',
     status: tokens.length > 0 ? 'ok' : 'warn',
     summary: tokens.length > 0 ? `已就绪（${tokens.length} 个候选凭据源，支持失败自动降级）` : '未检测到 GitHub Token（私有仓需登录 gh auth login）',
+  });
+
+  // 8. 已启用工作流引用的 T3 Provider 实例与本机 T3 设置一致性
+  const t3Providers = await checkT3Providers(env);
+  checks.push({
+    id: 't3-providers',
+    status: t3Providers.status,
+    summary: t3Providers.summary,
+    detail: t3Providers.detail,
+    ...(t3Providers.fixHint ? { fixHint: t3Providers.fixHint } : {}),
   });
 
   const ok = checks.every(item => item.status !== 'fail');

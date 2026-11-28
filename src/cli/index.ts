@@ -72,7 +72,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
   trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
-  doctor                本机全链路自检与自愈：doctor [--fix] [--json]
+  doctor                本机全链路自检与自愈：doctor [--fix] [--json]（含 t3-providers 实例一致性）
   task                  任务管理：list | get | submit | archive | unarchive | delete | tree |
                         trace | routing | rerun-plan | rerun | replan | decide | preview | watch
   status [taskId]       Workflow 实例总览与任务 DAG
@@ -166,10 +166,15 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap memory search "<目标描述>" [--scope <scope>] [--limit N] [--json]
   aap memory remove <id> [--json]
 `,
-  doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证）
+  doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证 / T3 Provider 实例一致性）
 
 用法：
   aap doctor [--fix] [--json]
+
+说明：
+  - t3-providers 检查读取 T3CODE_HOME（默认 ~/.t3）下 userdata/settings.json 的 providerInstances，
+    比对已启用工作流引用的 t3Providers.instance；缺失或未启用时输出 WARN，并列出本机可用实例名与映射建议。
+  - 该项只产出 OK/WARN，不改变 doctor 的退出码与整体 ok 判定；设置文件缺失时如实 WARN。
 `,
   update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / 产品 Skill / Native Host）
 
