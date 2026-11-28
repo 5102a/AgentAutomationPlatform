@@ -153,7 +153,7 @@ aap deliver --plan ./.local/trace-deliver-plan.json --integrate --json
 | 集成合流与 finalVerify | 合流结果、基线、目标分支、合流后 HEAD、合流节点，以及每条验收命令的 `exitCode` 汇总表与逐条输出摘要（代码围栏） |
 | 沉淀经验 | 本次沉淀的经验条数，或 `--no-learn` 关闭说明 |
 
-报告文本不含时间戳与随机数，同一份执行结果始终渲染成同一份 Markdown，便于比对与 CI 快照回归；表格单元格内的 `|` 与换行会被转义，`finalVerify` 输出以代码围栏（检测到 ``` 时自动加长围栏）逐条附在命令汇总表之后，避免撑破表格。`--dry-run --report <file.md>` 同样生成「交付计划预览」报告（含各节点预览状态，标注未执行合流）。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `formatDeliverReportMarkdown` / `writeDeliverReportFile`。
+报告文本不含时间戳与随机数，同一份执行结果始终渲染成同一份 Markdown，便于比对与 CI 快照回归；表格单元格内的 `|` 与换行会被转义，`finalVerify` 输出以代码围栏（检测到 ``` 时自动加长围栏）逐条附在命令汇总表之后，避免撑破表格。`--dry-run --report <file.md>` 同样生成「交付计划预览」报告（含各节点预览状态，标注未执行合流）。实现见 [deliver-report.ts](../src/cli/deliver-report.ts) 的 `formatDeliverReportMarkdown` / `writeDeliverReportFile`；`deliver-engine.ts` 仍原样 re-export 这两个函数，既有调用方无需改动。
 
 #### DAG 断点续跑：`aap deliver --resume-from <prev-result.json>`
 
@@ -193,7 +193,7 @@ JSON 回执新增 `resumedNodes`（拓扑序的复用节点 ID 列表，无复�
 | `delivered` 以外的终态如 `skipped`（上游失败） | 不重试，由上游节点自身的重试决定是否恢复 |
 | `--dry-run` | 不派单，因此永远只尝试 1 次，回执不含 `attempts` |
 
-回执每个节点新增 `attempts`（实际尝试次数，`1` 表示首次成功，`--resume-from` 复用的节点原样保留上一轮数字）；Markdown 报告与终端表格仅在 `attempts > 1` 时标注「（N次尝试）」。中间失败尝试不写入自动学习输入，只有终态进入经验沉淀。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `buildDeliverRetryHint` / `executeDeliverPlan`。
+回执每个节点新增 `attempts`（实际尝试次数，`1` 表示首次成功，`--resume-from` 复用的节点原样保留上一轮数字）；Markdown 报告与终端表格仅在 `attempts > 1` 时标注「（N次尝试）」。中间失败尝试不写入自动学习输入，只有终态进入经验沉淀。实现见 [deliver-execute.ts](../src/cli/deliver-execute.ts) 的 `buildDeliverRetryHint` 与 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `executeDeliverPlan`（两者均从 `deliver-engine.ts` re-export，既有调用方无需改动）。
 
 #### DAG 交付计划固化与复用：`aap preset save --from-plan` / `aap deliver --preset <name>`
 

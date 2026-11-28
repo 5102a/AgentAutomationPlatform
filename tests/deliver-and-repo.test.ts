@@ -15,10 +15,13 @@ import {
   resolveRegisteredRepositoryRoot,
 } from '../src/delivery/repo-registry.ts';
 import {
+  buildDeliverRetryHint,
   executeDeliverPlan,
+  extractNodeDeliverable,
   formatDeliverReportMarkdown,
   integrateDeliverResults,
   loadResumeNodes,
+  MAX_DELIVER_RETRIES,
   validateDeliverPlan,
   writeDeliverReportFile,
   type DeliverExecutionResult,
@@ -2253,4 +2256,46 @@ test('aap trace analyze --emit-plan：递归落盘合法计划、JSON 回执带 
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
+});
+
+test('deliver 模块化拆分：deliver-engine 保持 100% 向后兼容的公开面', () => {
+  // 拆分（Round 9）后 `deliver-engine.ts` 仍是唯一稳定入口：既有调用方的 import 名一律不改。
+  assert.equal(MAX_DELIVER_RETRIES, 3, '重试上限常量仍从 deliver-engine 导出');
+  for (const [name, fn] of Object.entries({
+    validateDeliverPlan,
+    loadResumeNodes,
+    extractNodeDeliverable,
+    executeDeliverPlan,
+    buildDeliverRetryHint,
+    formatDeliverReportMarkdown,
+    writeDeliverReportFile,
+    integrateDeliverResults,
+  })) {
+    assert.equal(typeof fn, 'function', `${name} 必须继续从 deliver-engine 以函数形式导出`);
+  }
+
+  // 行为面抽查：交付物提取仍按版本过滤步骤、从后往前取最新一条 receipt。
+  const detail = {
+    task: { id: 't1', version: 2 },
+    steps: [
+      { key: 's1', version: 1, attempt: 1, status: 'delivered', output: { receipt: { summary: '旧版本摘要' } } },
+      {
+        key: 's2',
+        version: 2,
+        attempt: 1,
+        status: 'delivered',
+        output: {
+          codeArtifacts: { commitSha: 'A'.repeat(40) },
+          codeVerification: { changedFiles: ['src/a.ts'] },
+          receipt: { summary: '新版本摘要' },
+        },
+      },
+    ],
+  } as unknown as TaskDetail;
+  assert.deepEqual(extractNodeDeliverable(detail), {
+    candidateSha: 'a'.repeat(40),
+    changedFiles: ['src/a.ts'],
+    summary: '新版本摘要',
+  });
+  assert.deepEqual(extractNodeDeliverable(undefined), {});
 });

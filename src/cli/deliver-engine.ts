@@ -1,118 +1,78 @@
-import { execFile } from 'node:child_process';
-import { randomUUID } from 'node:crypto';
-import { mkdir, readdir, writeFile } from 'node:fs/promises';
-import { basename, dirname, resolve } from 'node:path';
-import { promisify } from 'node:util';
+import { readdir } from 'node:fs/promises';
 import type { TaskDetail } from '@aap/sdk';
 import type { CliContext } from './context.ts';
 import {
   learnMemoryFromTask,
-  matchRelevantMemories,
-  recordMemoryHits,
   recordMemoryOutcome,
   upsertMemory,
 } from './memory-store.ts';
-import { detectWorkspaceContext, executeSingleRunSpec, type DetectedWorkspaceContext } from './commands/run.ts';
+import { detectWorkspaceContext, type DetectedWorkspaceContext } from './commands/run.ts';
 import { registerRepository } from '../delivery/repo-registry.ts';
+import {
+  MAX_DELIVER_RETRIES,
+  normalizeRetries,
+  type DeliverExecutionResult,
+  type DeliverNodeResult,
+  type DeliverNodeSpec,
+  type DeliverPlan,
+  type IntegrationResult,
+} from './deliver-types.ts';
+import { integrateDeliverResults } from './deliver-integrate.ts';
+import { buildDeliverRetryHint, createNodeRunner } from './deliver-execute.ts';
 
-const execFileAsync = promisify(execFile);
+// 向后兼容：历史调用方与测试只从 `deliver-engine.ts` 引入，这里原样转出拆分后的全部公开面，
+// 保证 `commands/deliver.ts`、`commands/presets.ts`、`trace-plan.ts`、`tests/deliver-and-repo.test.ts`
+// 的既有 import 零改动。
+export {
+  MAX_DELIVER_RETRIES,
+  type DeliverExecutionResult,
+  type DeliverNodeResult,
+  type DeliverNodeSpec,
+  type DeliverPlan,
+  type IntegrationResult,
+  type VerifyCommandResult,
+} from './deliver-types.ts';
+export type { DeliverNodeRunnerDeps, DeliverableExtractor } from './deliver-execute.ts';
+export { buildDeliverRetryHint } from './deliver-execute.ts';
+export { integrateDeliverResults } from './deliver-integrate.ts';
+export { formatDeliverReportMarkdown, writeDeliverReportFile } from './deliver-report.ts';
 
-export interface DeliverNodeSpec {
-  readonly id: string;
-  readonly title?: string;
-  readonly goal: string;
-  readonly workflow?: string;
-  readonly dependsOn?: readonly string[];
-  readonly allowedPaths?: readonly string[];
-  readonly acceptance?: readonly string[];
-  readonly timeoutMs?: number;
-  readonly inheritBaseFrom?: string;
-  /** 该节点失败后自动重试的次数上限（0..3，缺省沿用 plan.defaultRetries，再缺省 0）。 */
-  readonly retries?: number;
-}
-
-export interface DeliverPlan {
-  readonly title: string;
-  readonly goal?: string;
-  readonly repository?: string;
-  readonly baseCommit?: string;
-  readonly concurrency?: number;
-  readonly finalVerify?: readonly string[];
-  /** 所有节点共享的默认自动重试次数（0..3，缺省 0）。 */
-  readonly defaultRetries?: number;
-  readonly nodes: readonly DeliverNodeSpec[];
-}
-
-export interface DeliverNodeResult {
-  readonly id: string;
-  readonly title: string;
-  readonly status: 'delivered' | 'review' | 'failed' | 'rejected' | 'skipped' | 'dry-run' | 'error';
-  readonly ok: boolean;
-  readonly workflow?: string;
-  readonly taskId?: string;
+/** 从任务快照提取候选提交 SHA、改动文件列表与交付摘要。 */
+export function extractNodeDeliverable(detail: TaskDetail | undefined): {
   readonly candidateSha?: string;
   readonly changedFiles?: readonly string[];
   readonly summary?: string;
-  readonly durationMs: number;
-  readonly autoAccepted?: boolean;
-  readonly error?: string;
-  /** 本次未派单，直接复用上一轮 `--resume-from` 结果中的交付物。 */
-  readonly resumed?: boolean;
-  /** 实际尝试次数：1 表示首次成功。`skipped` / `dry-run` 本次未派单故不出现；`--resume-from` 复用节点保留上一轮数字。 */
-  readonly attempts?: number;
-}
+} {
+  if (!detail) return {};
+  const steps = detail.steps.filter(s => s.version === detail.task.version);
+  let candidateSha: string | undefined;
+  let changedFiles: string[] | undefined;
+  let summary: string | undefined;
 
-export interface VerifyCommandResult {
-  readonly command: string;
-  readonly ok: boolean;
-  readonly exitCode: number;
-  readonly outputTail: string;
-}
-
-export interface IntegrationResult {
-  readonly attempted: boolean;
-  readonly ok: boolean;
-  readonly baseCommit: string;
-  readonly integrationSha?: string;
-  readonly targetBranch?: string;
-  readonly mergedNodes: readonly { readonly id: string; readonly candidateSha: string }[];
-  readonly verifyResults: readonly VerifyCommandResult[];
-  readonly error?: string;
-}
-
-export interface DeliverExecutionResult {
-  readonly title: string;
-  readonly repository: string;
-  readonly repoRoot: string;
-  readonly baseCommit: string | null;
-  readonly dryRun: boolean;
-  readonly ok: boolean;
-  readonly totalDurationMs: number;
-  readonly order: readonly string[];
-  readonly nodes: readonly DeliverNodeResult[];
-  readonly integration?: IntegrationResult;
-  /** 本次从 `--resume-from` 上一轮结果中直接复用、未重新派单的节点 ID（拓扑序）。 */
-  readonly resumedNodes?: readonly string[];
-  /** 本次是否开启收口后自动提炼经验（默认 true，`--no-learn` 为 false）。 */
-  readonly learnEnabled: boolean;
-  readonly learnedMemories?: number;
-}
-
-/** 自动重试次数上限：任何节点最多尝试 1 + 3 = 4 轮。 */
-export const MAX_DELIVER_RETRIES = 3;
-
-/**
- * 校验并归一化重试次数（0..3 的整数）。
- *
- * 只在字段**出现**时校验：显式给了 `null` 或非法值一律抛错（宁可在开跑前失败，
- * 也不要静默降级成 0 次重试让用户以为已经配置生效）；未出现返回 undefined。
- */
-function normalizeRetries(raw: unknown, label: string): number | undefined {
-  if (raw === undefined) return undefined;
-  if (typeof raw !== 'number' || !Number.isSafeInteger(raw) || raw < 0 || raw > MAX_DELIVER_RETRIES) {
-    throw new Error(`${label} 必须是 0..${MAX_DELIVER_RETRIES} 的整数，收到：${JSON.stringify(raw)}`);
+  for (let i = steps.length - 1; i >= 0; i -= 1) {
+    const out = steps[i]?.output as Record<string, unknown> | null | undefined;
+    if (!out) continue;
+    const codeArtifacts = out.codeArtifacts as Record<string, unknown> | undefined;
+    const codeVerification = out.codeVerification as Record<string, unknown> | undefined;
+    const receipt = out.receipt as Record<string, unknown> | undefined;
+    if (!candidateSha) {
+      const sha = (typeof codeArtifacts?.commitSha === 'string' && codeArtifacts.commitSha)
+        || (typeof codeVerification?.commitSha === 'string' && codeVerification.commitSha)
+        || (typeof receipt?.candidateSha === 'string' && receipt.candidateSha);
+      if (sha && /^[a-f0-9]{40}$/i.test(sha)) candidateSha = sha.toLowerCase();
+    }
+    if (!changedFiles && Array.isArray(codeVerification?.changedFiles)) {
+      changedFiles = codeVerification.changedFiles.filter((f): f is string => typeof f === 'string');
+    }
+    if (!summary && typeof receipt?.summary === 'string' && receipt.summary.trim()) {
+      summary = receipt.summary.trim().slice(0, 320);
+    }
   }
-  return raw;
+  return {
+    ...(candidateSha ? { candidateSha } : {}),
+    ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+    ...(summary ? { summary } : {}),
+  };
 }
 
 /** 校验 DAG 合法性（非空、ID 唯一、依赖存在、无环）并返回拓扑排序后的节点 ID 列表。 */
@@ -233,44 +193,6 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
   return { plan, order };
 }
 
-/** 从任务快照提取候选提交 SHA、改动文件列表与交付摘要。 */
-export function extractNodeDeliverable(detail: TaskDetail | undefined): {
-  readonly candidateSha?: string;
-  readonly changedFiles?: readonly string[];
-  readonly summary?: string;
-} {
-  if (!detail) return {};
-  const steps = detail.steps.filter(s => s.version === detail.task.version);
-  let candidateSha: string | undefined;
-  let changedFiles: string[] | undefined;
-  let summary: string | undefined;
-
-  for (let i = steps.length - 1; i >= 0; i -= 1) {
-    const out = steps[i]?.output as Record<string, unknown> | null | undefined;
-    if (!out) continue;
-    const codeArtifacts = out.codeArtifacts as Record<string, unknown> | undefined;
-    const codeVerification = out.codeVerification as Record<string, unknown> | undefined;
-    const receipt = out.receipt as Record<string, unknown> | undefined;
-    if (!candidateSha) {
-      const sha = (typeof codeArtifacts?.commitSha === 'string' && codeArtifacts.commitSha)
-        || (typeof codeVerification?.commitSha === 'string' && codeVerification.commitSha)
-        || (typeof receipt?.candidateSha === 'string' && receipt.candidateSha);
-      if (sha && /^[a-f0-9]{40}$/i.test(sha)) candidateSha = sha.toLowerCase();
-    }
-    if (!changedFiles && Array.isArray(codeVerification?.changedFiles)) {
-      changedFiles = codeVerification.changedFiles.filter((f): f is string => typeof f === 'string');
-    }
-    if (!summary && typeof receipt?.summary === 'string' && receipt.summary.trim()) {
-      summary = receipt.summary.trim().slice(0, 320);
-    }
-  }
-  return {
-    ...(candidateSha ? { candidateSha } : {}),
-    ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
-    ...(summary ? { summary } : {}),
-  };
-}
-
 /** 可断点复用的节点终态：只有真正交付完成的节点才允许跳过派单。 */
 const RESUMABLE_STATUSES: ReadonlySet<string> = new Set(['delivered', 'review']);
 
@@ -326,235 +248,6 @@ export function loadResumeNodes(prevResult: unknown): Map<string, DeliverNodeRes
     });
   }
   return resumeNodes;
-}
-
-function buildUpstreamContextPrompt(
-  node: DeliverNodeSpec,
-  completedResults: ReadonlyMap<string, DeliverNodeResult>,
-): string {
-  const deps = node.dependsOn ?? [];
-  if (deps.length === 0) return node.goal;
-  const lines: string[] = [node.goal, '', '[上游已完成节点的交付契约与产出]'];
-  for (const depId of deps) {
-    const res = completedResults.get(depId);
-    if (!res) continue;
-    const parts = [`- 上游节点 ${depId}（${res.title}）：状态=${res.status}`];
-    if (res.candidateSha) parts.push(`commit=${res.candidateSha.slice(0, 12)}`);
-    if (res.changedFiles && res.changedFiles.length > 0) {
-      parts.push(`改动文件=${res.changedFiles.slice(0, 8).join(', ')}`);
-    }
-    if (res.summary) parts.push(`摘要=${res.summary}`);
-    lines.push(parts.join(' | '));
-  }
-  lines.push('请严格对齐上游契约与接口定义，确保最终合流无冲突、前后端/跨模块字段一致。');
-  return lines.join('\n');
-}
-
-async function runHiddenGit(repoRoot: string, args: readonly string[]): Promise<string> {
-  const { stdout } = await execFileAsync('git', [...args], {
-    cwd: repoRoot,
-    windowsHide: true,
-    timeout: 60_000,
-  });
-  return stdout.trim();
-}
-
-async function runVerifyCommand(repoRoot: string, command: string, env: NodeJS.ProcessEnv): Promise<VerifyCommandResult> {
-  const isWin = process.platform === 'win32';
-  const file = isWin ? (env.ComSpec || 'C:\\Windows\\System32\\cmd.exe') : '/bin/sh';
-  const args = isWin ? ['/d', '/c', command] : ['-lc', command];
-  try {
-    const { stdout, stderr } = await execFileAsync(file, args, {
-      cwd: repoRoot,
-      env,
-      windowsHide: true,
-      timeout: 300_000,
-      maxBuffer: 4 * 1024 * 1024,
-    });
-    const combined = `${stdout}\n${stderr}`.trim();
-    return {
-      command,
-      ok: true,
-      exitCode: 0,
-      outputTail: combined.length > 600 ? combined.slice(-600) : combined,
-    };
-  } catch (error) {
-    const err = error as { code?: number; stdout?: string; stderr?: string; message?: string };
-    const combined = `${err.stdout ?? ''}\n${err.stderr ?? ''}\n${err.message ?? ''}`.trim();
-    return {
-      command,
-      ok: false,
-      exitCode: typeof err.code === 'number' ? err.code : 1,
-      outputTail: combined.length > 800 ? combined.slice(-800) : combined,
-    };
-  }
-}
-
-/** 按拓扑序将所有已交付节点的 candidateSha 安全 cherry-pick 合流至目标仓库，并执行 finalVerify。 */
-export async function integrateDeliverResults(
-  repoRoot: string,
-  baseCommit: string,
-  order: readonly string[],
-  resultMap: ReadonlyMap<string, DeliverNodeResult>,
-  options: {
-    readonly targetBranch?: string;
-    readonly finalVerify?: readonly string[];
-    readonly env?: NodeJS.ProcessEnv;
-  } = {},
-): Promise<IntegrationResult> {
-  const env = options.env ?? process.env;
-  const mergedNodes: Array<{ id: string; candidateSha: string }> = [];
-  const verifyResults: VerifyCommandResult[] = [];
-  const seenShas = new Set<string>();
-
-  try {
-    const dirty = await runHiddenGit(repoRoot, ['status', '--porcelain']);
-    if (dirty) {
-      return {
-        attempted: true,
-        ok: false,
-        baseCommit,
-        mergedNodes,
-        verifyResults,
-        error: `目标仓库工作区不干净，无法安全合流：\n${dirty.slice(0, 300)}`,
-      };
-    }
-
-    if (options.targetBranch) {
-      const exists = await runHiddenGit(repoRoot, ['rev-parse', '--verify', `refs/heads/${options.targetBranch}`])
-        .then(() => true, () => false);
-      if (exists) {
-        await runHiddenGit(repoRoot, ['checkout', options.targetBranch]);
-      } else {
-        await runHiddenGit(repoRoot, ['checkout', '-b', options.targetBranch, baseCommit]);
-      }
-    }
-
-    for (const nodeId of order) {
-      const res = resultMap.get(nodeId);
-      if (!res?.ok || !res.candidateSha) continue;
-      if (seenShas.has(res.candidateSha)) continue;
-      seenShas.add(res.candidateSha);
-
-      // 若该提交已是当前 HEAD 的祖先（如通过 inheritBaseFrom 链式继承），直接跳过重复 cherry-pick
-      const alreadyAncestor = await runHiddenGit(repoRoot, ['merge-base', '--is-ancestor', res.candidateSha, 'HEAD'])
-        .then(() => true, () => false);
-      if (alreadyAncestor) {
-        mergedNodes.push({ id: nodeId, candidateSha: res.candidateSha });
-        continue;
-      }
-
-      try {
-        await runHiddenGit(repoRoot, ['cherry-pick', res.candidateSha]);
-        mergedNodes.push({ id: nodeId, candidateSha: res.candidateSha });
-      } catch (cpError) {
-        await runHiddenGit(repoRoot, ['cherry-pick', '--abort']).catch(() => {});
-        return {
-          attempted: true,
-          ok: false,
-          baseCommit,
-          ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
-          mergedNodes,
-          verifyResults,
-          error: `合流节点 ${nodeId}（${res.candidateSha.slice(0, 12)}）发生冲突，已自动中止 cherry-pick：${cpError instanceof Error ? cpError.message : String(cpError)}`,
-        };
-      }
-    }
-
-    const integrationSha = await runHiddenGit(repoRoot, ['rev-parse', 'HEAD']);
-
-    for (const cmd of options.finalVerify ?? []) {
-      const check = await runVerifyCommand(repoRoot, cmd, env);
-      verifyResults.push(check);
-      if (!check.ok) {
-        return {
-          attempted: true,
-          ok: false,
-          baseCommit,
-          integrationSha,
-          ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
-          mergedNodes,
-          verifyResults,
-          error: `集成验收命令失败（exit=${check.exitCode}）：${cmd}`,
-        };
-      }
-    }
-
-    return {
-      attempted: true,
-      ok: true,
-      baseCommit,
-      integrationSha,
-      ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
-      mergedNodes,
-      verifyResults,
-    };
-  } catch (error) {
-    return {
-      attempted: true,
-      ok: false,
-      baseCommit,
-      ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
-      mergedNodes,
-      verifyResults,
-      error: error instanceof Error ? error.message : String(error),
-    };
-  }
-}
-
-/** 节点失败后是否允许自动重试：只有真跑且终态可重试的节点才重试（dry-run 永不重试）。 */
-const RETRYABLE_STATUSES: ReadonlySet<string> = new Set(['failed', 'rejected', 'error']);
-
-/**
- * 从一次失败尝试提取「失败根因与规避提示」，拼进下一次重试的 goal。
- *
- * 根因来源优先级：任务快照里失败步骤的 `error` > 步骤上任意 `error` > 编排层异常信息 > 终态本身。
- * 该文本会作为 `[上次尝试失败根因与规避提示]` 段落追加在 goal 末尾，供执行 Agent 规避同一个失败路径。
- */
-export function buildDeliverRetryHint(input: {
-  readonly attempt: number;
-  readonly status: string;
-  readonly detail?: TaskDetail;
-  readonly error?: string;
-}): string {
-  const lines: string[] = ['[上次尝试失败根因与规避提示]', `- 第 ${input.attempt} 次尝试终态：${input.status}`];
-  const detail = input.detail;
-  if (detail) {
-    const steps = detail.steps.filter(s => s.version === detail.task.version);
-    const failedStepErrors = steps
-      .filter(s => s.status === 'failed' && (s.error ?? '').trim() !== '')
-      .map(s => `- 失败步骤 ${s.key}（第 ${s.attempt} 轮执行）：${(s.error ?? '').trim().slice(0, 400)}`);
-    if (failedStepErrors.length > 0) {
-      lines.push(...failedStepErrors);
-    } else {
-      const anyStepError = steps.find(s => (s.error ?? '').trim() !== '');
-      if (anyStepError) {
-        lines.push(`- 步骤错误 ${anyStepError.key}：${(anyStepError.error ?? '').trim().slice(0, 400)}`);
-      }
-    }
-    if (detail.task.status === 'rejected') {
-      lines.push('- 任务被拒绝通常意味着改动触碰红线或越出允许路径：把改动收敛到 allowedPaths 内，或补充证据说明为何必须改动。');
-    }
-  }
-  if (input.error && input.error.trim() !== '') {
-    lines.push(`- 编排层错误：${input.error.trim().slice(0, 400)}`);
-  }
-  if (lines.length === 2) {
-    lines.push('- 本次未取到更细的失败原因，请先自检输入契约、允许路径与验收命令，再决定实现方式。');
-  }
-  lines.push('- 请针对上述根因调整方案：不要重复同一失败路径；若原方案与约束冲突，缩小改动范围、补充验证证据或改用等效实现。');
-  return lines.join('\n');
-}
-
-/** 派单时 `input.originalRequest` 的字符预算（`buildAutoInput` 按 7800 截断，这里留出余量）。
- *  重试根因拼在 goal 末尾，若不先压缩原 goal，长需求场景下根因会被截断——恰好是最需要送达的内容。 */
-const DELIVER_GOAL_BUDGET = 7600;
-
-function composeRetryGoal(goal: string, hint: string): string {
-  if (goal.length + hint.length + 2 <= DELIVER_GOAL_BUDGET) return `${goal}\n\n${hint}`;
-  const keep = Math.max(0, DELIVER_GOAL_BUDGET - hint.length - 2);
-  const head = keep > 3 ? `${goal.slice(0, keep - 3)}...` : '';
-  return head ? `${head}\n\n${hint}` : hint;
 }
 
 export async function executeDeliverPlan(
@@ -613,160 +306,23 @@ export async function executeDeliverPlan(
   const running = new Set<string>();
   const allMatchedMemoryIds = new Set<string>();
 
-  const runNode = async (nodeId: string): Promise<void> => {
-    const node = nodeMap.get(nodeId)!;
-    const nodeStart = Date.now();
-
-    // 断点续跑：复用上一轮已完成节点。上下游契约一致性优先于省一次派单，因此以下任一情况都
-    // 必须重跑：任一上游本轮被重跑（`resumed !== true`，含被跳过或失败的上游）、上游已不在本轮
-    // 计划内、或上游结果缺失。只有整条上游链本次都命中复用，才跳过派单。
-    const reused = prevResultMap.get(nodeId);
-    if (reused) {
-      const rerunDep = (node.dependsOn ?? []).find(dep => resultMap.get(dep)?.resumed !== true);
-      if (rerunDep === undefined) {
-        // 复用上一轮交付物；标题以本轮计划为准，耗时只计本次（跳过了派单）。
-        resultMap.set(nodeId, {
-          ...reused,
-          title: node.title ?? reused.title,
-          durationMs: Date.now() - nodeStart,
-          resumed: true,
-        });
-        return;
-      }
-    }
-
-    // 检查上游是否有失败
-    const failedDep = (node.dependsOn ?? []).find(dep => {
-      const r = resultMap.get(dep);
-      return r && !r.ok;
-    });
-    if (failedDep) {
-      resultMap.set(nodeId, {
-        id: nodeId,
-        title: node.title ?? node.id,
-        status: 'skipped',
-        ok: false,
-        durationMs: 0,
-        error: `上游节点 ${failedDep} 未成功交付，已跳过。`,
-      });
-      return;
-    }
-
-    const effectiveGoal = buildUpstreamContextPrompt(node, resultMap);
-    // 匹配历史经验并注入
-    const matched = await matchRelevantMemories(effectiveGoal, {
-      scope: workspace.repoId,
-      limit: 3,
-      env: ctx.env,
-    }).catch(() => []);
-    for (const m of matched) allMatchedMemoryIds.add(m.id);
-    if (!dryRun && matched.length > 0) {
-      await recordMemoryHits(matched.map(m => m.id), ctx.env).catch(() => {});
-    }
-
-    const goalWithMemories = matched.length > 0
-      ? `${effectiveGoal}\n\n[历史经验参考]\n${matched.map(m => `- (${m.scope}) ${m.pattern}: ${m.guidance}`).join('\n')}`
-      : effectiveGoal;
-
-    let nodeBaseCommit = baseCommit ?? undefined;
-    if (node.inheritBaseFrom) {
-      const upstreamSha = resultMap.get(node.inheritBaseFrom)?.candidateSha;
-      if (upstreamSha) nodeBaseCommit = upstreamSha;
-    }
-
-    // 节点级自动重试：失败且仍有剩余次数时，把本轮失败根因拼进下一次派单的 goal，并用新的幂等键重新派单。
-    const maxRetries = dryRun ? 0 : resolveRetries(node);
-    const maxAttempts = maxRetries + 1;
-    let attempt = 1;
-    let retryHint: string | undefined;
-
-    for (;;) {
-      // 每次尝试都是独立派单，必须带新幂等键：沿用同一键会被服务端当成重复提交，
-      // 直接返回上一轮那个失败任务，重试等于没发生。
-      const attemptGoal = retryHint ? composeRetryGoal(goalWithMemories, retryHint) : goalWithMemories;
-      const idempotencyKey = randomUUID();
-      try {
-        const res = await executeSingleRunSpec(
-          ctx,
-          {
-            goal: attemptGoal,
-            title: node.title ?? `[${plan.title}] ${node.id}`,
-            ...(node.workflow ? { workflow: node.workflow } : {}),
-            repo: workspace.repoId,
-            ...(nodeBaseCommit ? { baseCommit: nodeBaseCommit } : {}),
-            ...(node.allowedPaths ? { paths: node.allowedPaths } : {}),
-            ...(node.acceptance ? { acceptance: node.acceptance } : {}),
-            timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
-          },
-          {
-            workflows,
-            workspace,
-            dryRun,
-            noWait: false,
-            autoAccept,
-            timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
-            idempotencyKey,
-          },
-        );
-
-        const status = dryRun
-          ? ('dry-run' as const)
-          : ((res.detail?.task.status as DeliverNodeResult['status']) ?? 'error');
-        const ok = dryRun || status === 'delivered' || status === 'review';
-        const deliverable = extractNodeDeliverable(res.detail);
-
-        // 失败且还有剩余重试次数：记录本轮根因，进入下一轮。成功或次数耗尽才落终态。
-        if (!ok && attempt < maxAttempts && RETRYABLE_STATUSES.has(status)) {
-          retryHint = buildDeliverRetryHint({
-            attempt,
-            status,
-            ...(res.detail ? { detail: res.detail } : {}),
-          });
-          // 尝试之间不落地中间结果：detailMap 只在终态记录，避免把失败尝试混进自动学习。
-          attempt += 1;
-          continue;
-        }
-
-        if (res.detail) detailMap.set(nodeId, res.detail);
-        resultMap.set(nodeId, {
-          id: nodeId,
-          title: res.title,
-          status,
-          ok,
-          workflow: res.workflow,
-          ...(res.id ? { taskId: res.id } : {}),
-          ...(deliverable.candidateSha ? { candidateSha: deliverable.candidateSha } : {}),
-          ...(deliverable.changedFiles ? { changedFiles: deliverable.changedFiles } : {}),
-          ...(deliverable.summary ? { summary: deliverable.summary } : {}),
-          durationMs: Date.now() - nodeStart,
-          ...(res.autoAccepted !== undefined ? { autoAccepted: res.autoAccepted } : {}),
-          ...(!ok ? { error: attempt > 1 ? `节点终态为 ${status}（已尝试 ${attempt} 次）` : `节点终态为 ${status}` } : {}),
-          // dry-run 未真正派单，不报「尝试次数」，避免把预览读成一次成功尝试。
-          ...(dryRun ? {} : { attempts: attempt }),
-        });
-        return;
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error);
-        // 编排层异常（派单/等待失败）同样可重试，下一轮把异常信息当根因注入。
-        if (attempt < maxAttempts) {
-          retryHint = buildDeliverRetryHint({ attempt, status: 'error', error: message });
-          attempt += 1;
-          continue;
-        }
-        resultMap.set(nodeId, {
-          id: nodeId,
-          title: node.title ?? node.id,
-          status: 'error',
-          ok: false,
-          ...(node.workflow ? { workflow: node.workflow } : {}),
-          durationMs: Date.now() - nodeStart,
-          ...(attempt > 1 ? { error: `${message}（已尝试 ${attempt} 次）` } : { error: message }),
-          ...(dryRun ? {} : { attempts: attempt }),
-        });
-        return;
-      }
-    }
-  };
+  const runNode = createNodeRunner({
+    ctx,
+    plan,
+    workspace,
+    workflows,
+    nodeMap,
+    prevResultMap,
+    resultMap,
+    detailMap,
+    matchedMemoryIds: allMatchedMemoryIds,
+    baseCommit,
+    dryRun,
+    autoAccept,
+    defaultTimeoutMs,
+    resolveRetries,
+    extractDeliverable: extractNodeDeliverable,
+  });
 
   // DAG 拓扑并发调度主循环
   while (remaining.size > 0 || running.size > 0) {
@@ -865,152 +421,6 @@ export async function executeDeliverPlan(
     learnEnabled: learn,
     ...(learn ? { learnedMemories } : {}),
   };
-}
-
-/** 把任意文本压成可安全放进 Markdown 表格单元格的单行片段。 */
-function markdownCell(value: string, maxLength = 200): string {
-  const flattened = value.replace(/\r?\n/g, ' ⏎ ').replace(/\|/g, '\\|').trim();
-  if (flattened.length <= maxLength) return flattened;
-  return `${flattened.slice(0, maxLength)}…`;
-}
-
-/** 代码围栏内使用的多行文本：命中 ``` 时改成更长的围栏，避免提前闭合。 */
-function markdownFenceBlock(value: string): string {
-  const body = value.replace(/\r\n/g, '\n').trimEnd();
-  const fence = body.includes('```') ? '````' : '```';
-  return [fence, body, fence].join('\n');
-}
-
-function formatDuration(ms: number): string {
-  return `${(ms / 1000).toFixed(2)}s`;
-}
-
-/**
- * 把 `aap deliver` 的执行结果渲染为结构化 Markdown 端到端交付报告。
- *
- * 报告为纯函数输出，不含时间戳与随机数：同一份 `DeliverExecutionResult` 始终生成同一份文本，
- * 便于调用方比对、入库与在 CI 中做快照回归。
- */
-export function formatDeliverReportMarkdown(result: DeliverExecutionResult): string {
-  const verifyCount = result.integration?.verifyResults.length ?? 0;
-  const lines: string[] = [
-    `# ${result.dryRun ? 'AAP DAG 交付计划预览（dry-run）' : 'AAP DAG 端到端交付报告'}：${result.title}`,
-    '',
-    '## 概要',
-    '',
-    '| 项目 | 内容 |',
-    '| --- | --- |',
-    `| 总体结果 | ${result.ok ? '✅ 成功' : '❌ 失败'} |`,
-    `| 执行模式 | ${result.dryRun ? 'dry-run（仅预览，不派单）' : '实跑'} |`,
-    `| 仓库 | \`${result.repository}\` |`,
-    `| 仓库根目录 | \`${result.repoRoot}\` |`,
-    `| 基线提交 | ${result.baseCommit ? `\`${result.baseCommit}\`` : '（未解析到基线，按各节点当前 HEAD）'} |`,
-    `| 总耗时 | ${formatDuration(result.totalDurationMs)} (${result.totalDurationMs}ms) |`,
-    `| 节点 | ${result.nodes.filter(n => n.ok).length}/${result.nodes.length} 成功 |`,
-    `| 复用节点 | ${result.resumedNodes && result.resumedNodes.length > 0
-      ? `${result.resumedNodes.length} 个：${result.resumedNodes.map(id => `\`${id}\``).join(', ')}`
-      : '（无）'} |`,
-    `| 沉淀经验 | ${result.learnEnabled
-      ? (result.learnedMemories !== undefined ? `${result.learnedMemories} 条` : '已开启（无沉淀）')
-      : '已关闭（--no-learn）'} |`,
-  ];
-
-  lines.push(
-    '',
-    '## 拓扑顺序',
-    '',
-    result.order.length > 0 ? result.order.map(id => `\`${id}\``).join(' → ') : '（空）',
-    '',
-    '## 节点明细',
-    '',
-    '| 节点 | 状态 | taskId | candidateSha | 耗时 | 改动文件 | 摘要 / 错误 |',
-    '| --- | --- | --- | --- | --- | --- | --- |',
-  );
-
-  for (const node of result.nodes) {
-    const changed = node.changedFiles && node.changedFiles.length > 0
-      ? `${node.changedFiles.length} 个：${node.changedFiles.join(', ')}`
-      : '-';
-    const note = node.error ? `❌ ${node.error}` : (node.summary ?? node.title);
-    lines.push([
-      `| ${markdownCell(node.id, 60)}`,
-      `${node.ok ? '✅' : '⚠️'} ${node.status}${node.resumed ? '（复用上一轮）' : ''}${node.autoAccepted ? '（已自动验收）' : ''}${
-        node.attempts !== undefined && node.attempts > 1 ? `（${node.attempts}次尝试）` : ''
-      }`,
-      node.taskId ? `\`${node.taskId}\`` : '-',
-      node.candidateSha ? `\`${node.candidateSha}\`` : '-',
-      formatDuration(node.durationMs),
-      markdownCell(changed),
-      markdownCell(note),
-    ].join(' | ') + ' |');
-  }
-
-  const changedFiles = [...new Set(result.nodes.flatMap(n => n.changedFiles ?? []))];
-  if (changedFiles.length > 0) {
-    lines.push('', '## 全部改动文件', '', ...changedFiles.map(file => `- \`${file}\``));
-  }
-
-  lines.push('', '## 集成合流与 finalVerify', '');
-  if (!result.integration) {
-    lines.push(
-      result.dryRun
-        ? 'dry-run 未执行合流（不修改仓库）。'
-        : '未执行集成合流（未传 `--integrate`，或存在未成功交付节点）。',
-    );
-  } else {
-    const integration = result.integration;
-    lines.push(
-      '| 项目 | 内容 |',
-      '| --- | --- |',
-      `| 合流结果 | ${integration.ok ? '✅ 通过' : '❌ 失败'} |`,
-      `| 合流基线 | \`${integration.baseCommit}\` |`,
-      `| 目标分支 | ${integration.targetBranch ? `\`${integration.targetBranch}\`` : '（当前分支）'} |`,
-      `| 合流后 HEAD | ${integration.integrationSha ? `\`${integration.integrationSha}\`` : '（未生成）'} |`,
-      `| 合流节点 | ${integration.mergedNodes.length > 0
-        ? integration.mergedNodes.map(m => `${m.id}@${m.candidateSha.slice(0, 12)}`).join(', ')
-        : '（无）'} |`,
-      `| 验收命令 | ${verifyCount} 条 |`,
-    );
-    if (integration.error) {
-      lines.push('', `**合流失败原因**：${integration.error}`);
-    }
-    if (verifyCount > 0) {
-      lines.push(
-        '',
-        '| # | 验收命令 | 结果 | exitCode |',
-        '| --- | --- | --- | --- |',
-        ...integration.verifyResults.map((v, index) => (
-          `| ${index + 1} | ${markdownCell(v.command, 160)} | ${v.ok ? '✅ 通过' : '❌ 失败'} | ${v.exitCode} |`
-        )),
-      );
-      for (const [index, v] of integration.verifyResults.entries()) {
-        const tail = v.outputTail.trim();
-        lines.push(
-          '',
-          `### finalVerify #${index + 1}：\`${markdownCell(v.command, 160)}\``,
-          '',
-          tail ? markdownFenceBlock(tail) : '（无输出）',
-        );
-      }
-    }
-  }
-
-  lines.push('', '## 沉淀经验', '', result.learnEnabled
-    ? `本次共沉淀 ${result.learnedMemories ?? 0} 条经验（各节点自学习 + 整单 DAG 编排经验）。`
-    : '本次未沉淀经验（`--no-learn` 显式关闭）。', '');
-
-  return lines.join('\n');
-}
-
-/** 把 Markdown 报告写入指定路径（自动创建父目录），返回绝对路径。 */
-export async function writeDeliverReportFile(
-  outPath: string,
-  result: DeliverExecutionResult,
-): Promise<string> {
-  const absPath = resolve(outPath);
-  await mkdir(dirname(absPath), { recursive: true });
-  await writeFile(absPath, formatDeliverReportMarkdown(result), 'utf8');
-  return absPath;
 }
 
 /** 根据当前项目目录结构生成标准复杂任务（前后端全栈 / 多模块）DAG 交付计划模板。 */
