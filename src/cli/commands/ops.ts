@@ -16,6 +16,7 @@ import type { LauncherRunResult } from '../launcher.ts';
 const SERVICE_MODES = new Set([
   'start',
   'stop',
+  'restart',
   'build',
   'test',
   'docs-check',
@@ -137,6 +138,50 @@ async function runServiceLifecycle(
   });
 }
 
+async function runServiceRestart(
+  ctx: CliContext,
+  rawRest: readonly string[],
+): Promise<number> {
+  const parsed = parseArgv(rawRest);
+  const unknownFlag = Object.keys(parsed.flags).find(name => name !== 'no-wait' && name !== 'wait-ms');
+  const extraArgument = unknownFlag ? `--${unknownFlag}` : parsed.positionals[0];
+  if (extraArgument !== undefined) {
+    throw new CliUsageError(`未知 service restart 参数：${extraArgument}`);
+  }
+  const noWait = flagBool(parsed, 'no-wait');
+  const waitMs = flagNonNegativeInt(parsed, 'wait-ms', { min: 1 });
+
+  const stopArgs = ['service-stop'];
+  if (waitMs !== undefined) stopArgs.push('--wait-ms', String(waitMs));
+  const stopped = await ctx.runLauncher(stopArgs);
+  const stopReceipt = tryParseJson(stopped.stdout);
+  const stopOk = isServiceReceipt(stopReceipt) ? stopReceipt.ok : stopped.exitCode === EXIT_OK;
+  if (!stopOk) {
+    if (ctx.json) emitResult(ctx, { ok: false, phase: 'stop', stop: stopReceipt ?? stopped.stdout.trim() });
+    else ctx.stderr.write((stopped.stderr.trim() || 'AAP 服务停止失败，已中止重启。') + '\n');
+    return stopped.exitCode || EXIT_ERROR;
+  }
+
+  const startArgs = ['service-start'];
+  if (noWait) startArgs.push('--no-wait');
+  if (waitMs !== undefined) startArgs.push('--wait-ms', String(waitMs));
+  const started = await ctx.runLauncher(startArgs);
+  const startReceipt = tryParseJson(started.stdout);
+  const startOk = isServiceReceipt(startReceipt) ? startReceipt.ok : started.exitCode === EXIT_OK;
+  if (!startOk) {
+    if (ctx.json) emitResult(ctx, { ok: false, phase: 'start', stop: stopReceipt, start: startReceipt ?? started.stdout.trim() });
+    else ctx.stderr.write((started.stderr.trim() || 'AAP 服务重启拉起失败。') + '\n');
+    return started.exitCode || EXIT_ERROR;
+  }
+
+  emitResult(
+    ctx,
+    { ok: true, restarted: true, stop: stopReceipt, start: startReceipt },
+    noWait ? 'AAP 服务已停止并触发后台重启。' : 'AAP 服务已重启并就绪。',
+  );
+  return EXIT_OK;
+}
+
 export async function runServiceCommand(
   ctx: CliContext,
   action: string | undefined,
@@ -149,6 +194,7 @@ export async function runServiceCommand(
   }
 
   if (action === 'start' || action === 'stop') return runServiceLifecycle(ctx, action, rawRest);
+  if (action === 'restart') return runServiceRestart(ctx, rawRest);
   return executeLauncher(ctx, [action, ...rawRest]);
 }
 

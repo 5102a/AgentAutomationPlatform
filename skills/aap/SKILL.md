@@ -115,7 +115,7 @@ aap task decide <taskId> --decision accept --json
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
-- `aap service start | stop | check-config --json`：启停本机 AAP 服务。
+- `aap service start | stop | restart | check-config --json`：启停或一键重启本机 AAP 服务。
 - `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议；可直接派发 `agent.trace-optimize.v1` 进行定期自迭代。
 
 ### 工作流目录管理与创建自定义本地 Workflow

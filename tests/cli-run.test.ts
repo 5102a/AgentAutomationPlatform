@@ -713,4 +713,26 @@ test('aap run --scale（Best-of-N 择优与 Race 竞速）及 agent.swarm-delive
   assert.equal(await runCli(['run', '测试', '--scale', '9', '--json'], { client: scaleClient, stdout: badScaleIo.stdout, stderr: badScaleIo.stderr }), 2);
   const badStratIo = capture();
   assert.equal(await runCli(['run', '测试', '--scale', '2', '--scale-strategy', 'invalid', '--json'], { client: scaleClient, stdout: badStratIo.stdout, stderr: badStratIo.stderr }), 2);
+
+  // 3. aap service restart 一键优雅重启（先 stop 再 start）
+  const launcherCalls: string[][] = [];
+  const restartIo = capture();
+  const restartCode = await runCli(['service', 'restart', '--json'], {
+    stdout: restartIo.stdout,
+    stderr: restartIo.stderr,
+    runLauncher: async (launcherArgs) => {
+      launcherCalls.push([...launcherArgs]);
+      const isStop = launcherArgs[0] === 'service-stop';
+      return {
+        exitCode: 0,
+        stdout: JSON.stringify(isStop ? { ok: true, stopped: true } : { ok: true, ready: true }),
+        stderr: '',
+      };
+    },
+  });
+  assert.equal(restartCode, 0, restartIo.err);
+  assert.deepEqual(launcherCalls, [['service-stop'], ['service-start']]);
+  const restartJson = JSON.parse(restartIo.out) as { ok: boolean; restarted: boolean };
+  assert.equal(restartJson.ok, true);
+  assert.equal(restartJson.restarted, true);
 });

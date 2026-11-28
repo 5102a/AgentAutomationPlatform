@@ -130,6 +130,7 @@ aap rsi approve-proposal <proposalId> --by <approver> [--ops-token <token>] [--j
 ```text
 aap service start [--no-wait] [--wait-ms N] [--json]
 aap service stop [--no-wait] [--wait-ms N] [--json]
+aap service restart [--no-wait] [--wait-ms N] [--json]
 aap service build | test | docs-check | harness-check | check-config | migrate [--json]
 aap release status | pack | verify | activate | rollback [options] [--json]
 aap update status [--json]
