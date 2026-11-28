@@ -83,6 +83,7 @@ export function normalizeDesktopRecordVideo(input, defaultDir) {
 }
 
 let cachedFfmpeg;
+let cachedVfrFlag;
 export async function resolveFfmpeg() {
   if (cachedFfmpeg !== undefined) return cachedFfmpeg;
   const candidate = process.env.AAP_FFMPEG_PATH?.trim() || 'ffmpeg';
@@ -93,6 +94,22 @@ export async function resolveFfmpeg() {
     cachedFfmpeg = null;
   }
   return cachedFfmpeg;
+}
+
+// ffmpeg 6+ replaced `-vsync` with `-fps_mode` and newer builds reject `-vsync` outright,
+// so pick the flag the installed build actually understands instead of failing the encode.
+async function resolveVfrFlag(ffmpeg) {
+  if (cachedVfrFlag !== undefined) return cachedVfrFlag;
+  let major = null;
+  try {
+    const { stdout } = await execFileAsync(ffmpeg, ['-version'], { timeout: 5000, windowsHide: true });
+    const m = /ffmpeg version\s+n?(\d+)\./.exec(stdout);
+    if (m) major = Number(m[1]);
+  } catch {
+    major = null;
+  }
+  cachedVfrFlag = major !== null && major >= 6 ? ['-fps_mode', 'vfr'] : ['-vsync', 'vfr'];
+  return cachedVfrFlag;
 }
 
 export function resolveUniformSpeed(frames, speed = 'auto') {
@@ -198,6 +215,7 @@ export async function encodeDesktopRecording({
     targetFormat = 'html';
   }
   const outPath = path.join(outDir, `${baseName}.${targetFormat}`);
+  const vfrFlag = (targetFormat === 'html') ? [] : await resolveVfrFlag(ffmpeg);
 
   // Scale all frames to the first frame's even dimensions so window resizes never break ffmpeg concat
   const firstW = Math.max(2, (frames[0].width || 1280) - ((frames[0].width || 1280) % 2));
@@ -219,10 +237,25 @@ export async function encodeDesktopRecording({
       const listPath = path.join(framesDir, 'frames.txt');
       await writeFile(listPath, concatLines.join('\n') + '\n', 'utf8');
 
-      const args = targetFormat === 'webm'
-        ? ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, '-vsync', 'vfr', '-c:v', 'libvpx-vp9', '-crf', '32', '-b:v', '0', '-pix_fmt', 'yuv420p', outPath]
-        : ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, '-vsync', 'vfr', '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath];
-      await execFileAsync(ffmpeg, args, { timeout: 60_000, windowsHide: true });
+      const buildArgs = flag => (targetFormat === 'webm'
+        ? ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libvpx-vp9', '-crf', '32', '-b:v', '0', '-pix_fmt', 'yuv420p', outPath]
+        : ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', '23', '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath]);
+      // Version probing cannot read every build string (git snapshots report `N-123456`), so retry
+      // once with the other VFR flag when ffmpeg reports the option itself does not exist.
+      const alternatives = vfrFlag[0] === '-fps_mode' ? [vfrFlag, ['-vsync', 'vfr']] : [vfrFlag, ['-fps_mode', 'vfr']];
+      let encodeError = null;
+      for (const flag of alternatives) {
+        try {
+          await execFileAsync(ffmpeg, buildArgs(flag), { timeout: 60_000, windowsHide: true });
+          encodeError = null;
+          break;
+        } catch (err) {
+          encodeError = err;
+          const detail = `${err?.stderr || ''}${err?.message || ''}`;
+          if (!/Unrecognized option|Option not found|option .* not found/i.test(detail)) break;
+        }
+      }
+      if (encodeError) throw encodeError;
     }
     const info = await stat(outPath);
     return {

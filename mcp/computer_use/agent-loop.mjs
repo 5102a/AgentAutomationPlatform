@@ -1196,7 +1196,10 @@ export async function runDesktopAgentTask({
     if (recState?.active) {
       await captureRecordingFrame({ hudText: payload.completed ? 'Done' : 'End' });
     }
-    const recording = await stopAndEncodeRecording().catch(() => null);
+    const recording = await stopAndEncodeRecording().catch(async err => {
+      await trace.record('recording_failed', { error: String(err?.message || err).slice(0, 300) }).catch(() => {});
+      return null;
+    });
     const totalMs = Math.round(performance.now() - startedAt);
     const summary = trace.summarize(totalMs);
     await trace.record('task_summary', summary).catch(() => {});

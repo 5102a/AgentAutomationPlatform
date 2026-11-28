@@ -114,6 +114,25 @@ export async function launchFixtureApp(helper, {
     throw new Error(`FixtureApp (scene=${scene}, pid=${proc.pid}) did not appear in list_windows within ${timeoutMs}ms.`);
   }
 
+  // The WinForms fixture is DPI-unaware, so on mixed-DPI desktops Windows
+  // virtualizes the coordinates it receives and the window can land outside
+  // the requested monitor (which empties the UIA tree: every element reports
+  // IsOffscreen). Re-anchor it through the DPI-aware helper; move_window uses
+  // SWP_NOACTIVATE so the desktop focus is never stolen.
+  const offX = Math.abs((windowInfo.bounds?.x ?? x) - x);
+  const offY = Math.abs((windowInfo.bounds?.y ?? y) - y);
+  if (offX > 24 || offY > 24) {
+    try {
+      await helper.call('perform_action', { action: 'move_window', windowId: windowInfo.windowId, x, y });
+      await new Promise(r => setTimeout(r, 150));
+      const list = await helper.call('list_windows');
+      const moved = list.windows.find(w => w.windowId === windowInfo.windowId);
+      if (moved) windowInfo = moved;
+    } catch {
+      // Placement is best-effort: keep the window at its original position.
+    }
+  }
+
   return {
     proc,
     pid: proc.pid,
@@ -122,7 +141,8 @@ export async function launchFixtureApp(helper, {
     stateFile,
     async readState() {
       const raw = await readFile(stateFile, 'utf8');
-      return JSON.parse(raw);
+      // FixtureApp may emit a UTF-8 BOM; strip it before parsing.
+      return JSON.parse(raw.replace(/^\uFEFF/, ''));
     },
     async close() {
       try { proc.kill(); } catch {}

@@ -53,7 +53,8 @@ namespace AapDesktopHelper
         private static readonly string[] SensitiveTitleKeywords = new[]
         {
             "user account control", "用户帐户控制", "windows security", "windows 安全",
-            "credential", "凭据", "enter password", "输入密码", "unlock vault", "解锁"
+            "credential", "凭据", "enter password", "输入密码", "unlock vault", "解锁",
+            "password manager", "1password", "bitwarden", "keepass", "master password"
         };
 
         [STAThread]
@@ -1154,6 +1155,10 @@ namespace AapDesktopHelper
                     {
                         string text = GetString(p, "text") ?? "";
                         SendUnicodeText(text);
+                        // SendInput only queues WM_CHAR, and a later UIA pattern call (ax_press/ax_set_value)
+                        // is marshalled across threads without draining that queue, so it can read a
+                        // half-typed field. Wait until the focused control actually holds the text.
+                        WaitForTypedTextApplied(text, 600);
                         break;
                     }
                 case "key_press":
@@ -1633,7 +1638,37 @@ namespace AapDesktopHelper
         private static void FocusWindow(IntPtr hwnd)
         {
             if (IsIconic(hwnd)) ShowWindow(hwnd, SW_RESTORE);
-            SetForegroundWindow(hwnd);
+            if (GetForegroundWindow() == hwnd) return;
+
+            // A background helper process cannot always call SetForegroundWindow
+            // because of the foreground lock. Attach to the current foreground
+            // thread to share input state, then fall back to the classic Alt-key
+            // pulse workaround (which also makes Windows grant foreground rights).
+            uint fgPid;
+            uint fgThread = GetWindowThreadProcessId(GetForegroundWindow(), out fgPid);
+            uint curThread = GetCurrentThreadId();
+            bool attached = false;
+            try
+            {
+                if (fgThread != 0 && fgThread != curThread)
+                {
+                    attached = AttachThreadInput(curThread, fgThread, true);
+                }
+                BringWindowToTop(hwnd);
+                SetForegroundWindow(hwnd);
+            }
+            finally
+            {
+                if (attached) AttachThreadInput(curThread, fgThread, false);
+            }
+
+            for (int attempt = 0; attempt < 10 && GetForegroundWindow() != hwnd; attempt++)
+            {
+                keybd_event(VK_MENU, 0, 0, UIntPtr.Zero);
+                SetForegroundWindow(hwnd);
+                keybd_event(VK_MENU, 0, KEYEVENTF_KEYUP, UIntPtr.Zero);
+                Thread.Sleep(30);
+            }
         }
 
         // =========================================================================
@@ -1701,6 +1736,37 @@ namespace AapDesktopHelper
                 U = new InputUnion { mi = new MOUSEINPUT { mouseData = unchecked((uint)delta), dwFlags = flag } }
             };
             SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
+        }
+
+        // Poll the focused element until the injected text has been applied, so a following UIA
+        // pattern call cannot run against a partially typed field. Falls back to a bounded grace
+        // period when the control exposes no readable value (canvas, browser text areas, passwords).
+        private static void WaitForTypedTextApplied(string expected, int timeoutMs)
+        {
+            if (string.IsNullOrEmpty(expected)) return;
+            var sw = Stopwatch.StartNew();
+            int unreadable = 0;
+            while (sw.ElapsedMilliseconds < timeoutMs)
+            {
+                string current = null;
+                try
+                {
+                    var focused = AutomationElement.FocusedElement;
+                    if (focused != null) current = ReadElementValue(focused);
+                }
+                catch { current = null; }
+                if (current == null)
+                {
+                    if (++unreadable >= 3) break;
+                }
+                else if (current.EndsWith(expected, StringComparison.Ordinal) || current.Contains(expected))
+                {
+                    return;
+                }
+                Thread.Sleep(20);
+            }
+            // Unconfirmable or mismatched value: still give queued WM_CHAR time to be dispatched.
+            Thread.Sleep(Math.Min(300, 40 + expected.Length * 12));
         }
 
         private static void SendUnicodeText(string text)
@@ -1997,6 +2063,7 @@ namespace AapDesktopHelper
         private const uint KEYEVENTF_SCANCODE = 0x0008;
         private const uint MOD_ALT = 0x0001;
         private const uint MOD_CONTROL = 0x0002;
+        private const byte VK_MENU = 0x12;
         private const uint VK_F12 = 0x7B;
         private const int WM_HOTKEY = 0x0312;
         private const int WS_EX_NOACTIVATE = 0x08000000;
@@ -2065,6 +2132,10 @@ namespace AapDesktopHelper
         [DllImport("user32.dll")] private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int X, int Y, int cx, int cy, uint uFlags);
         [DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool SetForegroundWindow(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool BringWindowToTop(IntPtr hWnd);
+        [DllImport("user32.dll")] private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool fAttach);
+        [DllImport("user32.dll")] private static extern void keybd_event(byte bVk, byte bScan, uint dwFlags, UIntPtr dwExtraInfo);
+        [DllImport("kernel32.dll")] private static extern uint GetCurrentThreadId();
         [DllImport("user32.dll")] private static extern int GetWindowLong(IntPtr hWnd, int nIndex);
         [DllImport("user32.dll")] private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
         [DllImport("user32.dll")] private static extern int GetWindowTextLength(IntPtr hWnd);
@@ -2427,6 +2498,7 @@ namespace AapDesktopHelper
                         return new Dictionary<string, object> { { "shown", true }, { "hotkey", "Ctrl+Alt+F12" } };
                     }
                     var ready = new ManualResetEventSlim(false);
+                    StatusOverlayForm ownForm = null;
                     _uiThread = new Thread(() =>
                     {
                         try
@@ -2440,6 +2512,7 @@ namespace AapDesktopHelper
                             });
                             frm.Shown += (s, e) => ready.Set();
                             _form = frm;
+                            ownForm = frm;
                             System.Windows.Forms.Application.Run(frm);
                         }
                         catch
@@ -2448,7 +2521,9 @@ namespace AapDesktopHelper
                         }
                         finally
                         {
-                            lock (Sync) { _form = null; }
+                            // Only clear our own instance: a hide+show pair may already have installed
+                            // a newer form, and nulling it here would make the next call report shown=false.
+                            lock (Sync) { if (ReferenceEquals(_form, ownForm)) _form = null; }
                         }
                     });
                     _uiThread.IsBackground = true;
@@ -2474,14 +2549,27 @@ namespace AapDesktopHelper
 
             public static Dictionary<string, object> Hide()
             {
+                StatusOverlayForm form;
                 lock (Sync)
                 {
-                    if (_form != null && !_form.IsDisposed && _form.IsHandleCreated)
-                    {
-                        try { _form.BeginInvoke(new Action(() => _form.Close())); } catch { }
-                    }
-                    return new Dictionary<string, object> { { "hidden", true } };
+                    form = _form;
                 }
+                if (form != null && !form.IsDisposed && form.IsHandleCreated)
+                {
+                    try { form.BeginInvoke(new Action(() => form.Close())); } catch { }
+                }
+                // Bounded wait for the overlay thread to finish teardown so an immediate Show()
+                // creates a fresh window instead of racing the previous close.
+                var sw = Stopwatch.StartNew();
+                while (sw.ElapsedMilliseconds < 800)
+                {
+                    lock (Sync)
+                    {
+                        if (_form == null || _form.IsDisposed) break;
+                    }
+                    Thread.Sleep(15);
+                }
+                return new Dictionary<string, object> { { "hidden", true } };
             }
 
             public static Dictionary<string, object> Status()

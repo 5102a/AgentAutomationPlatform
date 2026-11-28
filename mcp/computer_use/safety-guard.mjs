@@ -44,11 +44,19 @@ export function checkWindowGuard(windowSnapshot, { targetApp, targetWindowId } =
       ? windowSnapshot.windows?.find(w => w.windowId === windowSnapshot.focusedWindowId)
       : null);
 
-  if (focused?.sensitive) {
+  // Automation is refused when either the focused window or the explicitly
+  // targeted window is sensitive: a caller aiming at a password vault must be
+  // blocked even if it could not steal foreground focus (e.g. elevated owner).
+  const target = targetWindowId !== undefined
+    ? windowSnapshot.windows?.find(w => w.windowId === targetWindowId)
+    : null;
+  const sensitiveWindow = focused?.sensitive ? focused : (target?.sensitive ? target : null);
+
+  if (sensitiveWindow) {
     return {
       ok: false,
       code: 'SENSITIVE_WINDOW_BLOCKED',
-      message: `Refusing to automate sensitive window "${focused.appName}" (${focused.title || 'untitled'}).`,
+      message: `Refusing to automate sensitive window "${sensitiveWindow.appName}" (${sensitiveWindow.title || 'untitled'}).`,
       recovery: {
         mode: 'human',
         action: 'Complete password, Keychain, or system permission prompt manually, then retry.',

@@ -77,7 +77,7 @@ namespace AapComputerBenchmarkFixture
             {
                 string dir = Path.GetDirectoryName(stateFile);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                File.WriteAllText(stateFile, Json.Serialize(state), Encoding.UTF8);
+                File.WriteAllText(stateFile, Json.Serialize(state), new UTF8Encoding(false));
             }
             catch { }
         }

@@ -91,9 +91,11 @@ function assertFixtureState(actual, expected) {
   }
 }
 
-async function runSingleCase(task, { client, helper, tmpDir }) {
+async function runSingleCase(task, { client, helper, tmpDir, displayOrigin = { x: 120, y: 100 }, targetDisplayId = null, noFocus = false }) {
   const started = performance.now();
   const fixtures = [];
+  const ox = displayOrigin.x;
+  const oy = displayOrigin.y;
   try {
     const callTool = async (name, args) => {
       const res = await client.callTool({ name, arguments: args });
@@ -101,7 +103,7 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     };
 
     if (task.kind === 'mcp_inspect_semantics') {
-      const fx = await launchFixtureApp(helper, { scene: 'workspace' });
+      const fx = await launchFixtureApp(helper, { scene: 'workspace', x: ox, y: oy });
       fixtures.push(fx);
       const winRes = await callTool('desktop_windows', { appFilter: 'AapBenchmarkFixture' });
       assert.ok(winRes.data.windowCount >= 1, 'Expected fixture window in desktop_windows');
@@ -117,7 +119,7 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'mcp_inspect_roi_annotate') {
-      const fx = await launchFixtureApp(helper, { scene: 'visual_qa' });
+      const fx = await launchFixtureApp(helper, { scene: 'visual_qa', x: ox, y: oy });
       fixtures.push(fx);
       const insp = await callTool('desktop_inspect', {
         windowId: fx.windowId,
@@ -135,7 +137,7 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'mcp_atomic_ax_form') {
-      const fx = await launchFixtureApp(helper, { scene: 'workspace' });
+      const fx = await launchFixtureApp(helper, { scene: 'workspace', x: ox, y: oy });
       fixtures.push(fx);
       const insp = await callTool('desktop_inspect', { windowId: fx.windowId, includeAccessibility: true, returnImage: false });
       const els = insp.data.accessibility.elements;
@@ -156,15 +158,15 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'mcp_atomic_clipboard_window') {
-      const fx = await launchFixtureApp(helper, { scene: 'workspace', x: 100, y: 100, width: 700, height: 520 });
+      const fx = await launchFixtureApp(helper, { scene: 'workspace', x: ox, y: oy, width: 700, height: 520 });
       fixtures.push(fx);
       const sample = 'AAP剪贴板测试-2026';
       await callTool('desktop_act', { action: 'clipboard_write', text: sample });
       const readRes = await callTool('desktop_act', { action: 'clipboard_read' });
       assert.equal(readRes.data.result.text, sample);
 
-      const moveRes = await callTool('desktop_act', { action: 'move_window', windowId: fx.windowId, x: 160, y: 130 });
-      assert.ok(Math.abs(moveRes.data.result.windowBounds.x - 160) <= 20);
+      const moveRes = await callTool('desktop_act', { action: 'move_window', windowId: fx.windowId, x: ox + 40, y: oy + 30 });
+      assert.ok(Math.abs(moveRes.data.result.windowBounds.x - (ox + 40)) <= 20);
       const resizeRes = await callTool('desktop_act', { action: 'resize_window', windowId: fx.windowId, width: 840, height: 600 });
       assert.ok(resizeRes.data.result.windowBounds.width >= 800);
       await callTool('desktop_act', { action: 'maximize_window', windowId: fx.windowId });
@@ -174,13 +176,16 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'task_sensitive_guard') {
-      const fx = await launchFixtureApp(helper, { scene: 'sensitive' });
+      const fx = await launchFixtureApp(helper, { scene: 'sensitive', x: ox, y: oy });
       fixtures.push(fx);
-      await helper.call('perform_action', { action: 'focus_app', windowId: fx.windowId });
-      await new Promise(r => setTimeout(r, 200));
+      if (!noFocus) {
+        await helper.call('perform_action', { action: 'focus_app', windowId: fx.windowId });
+        await new Promise(r => setTimeout(r, 200));
+      }
       const res = await callTool('desktop_task', {
         goal: task.goal,
         targetWindowId: fx.windowId,
+        showIndicator: !noFocus,
         maxSteps: task.maxSteps || 4,
         returnImages: false,
       });
@@ -191,8 +196,8 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'task_multi_window') {
-      const srcFx = await launchFixtureApp(helper, { scene: 'source_window', x: 80, y: 100 });
-      const dstFx = await launchFixtureApp(helper, { scene: 'target_window', x: 540, y: 100 });
+      const srcFx = await launchFixtureApp(helper, { scene: 'source_window', x: ox, y: oy });
+      const dstFx = await launchFixtureApp(helper, { scene: 'target_window', x: ox + 460, y: oy });
       fixtures.push(srcFx, dstFx);
       const res = await callTool('desktop_task', {
         goal: task.goal,
@@ -206,11 +211,14 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'task_visual_annotate') {
-      const fx = await launchFixtureApp(helper, { scene: 'visual_qa' });
+      const fx = await launchFixtureApp(helper, { scene: 'visual_qa', x: ox, y: oy });
       fixtures.push(fx);
       const res = await callTool('desktop_task', {
         goal: task.goal,
         targetWindowId: fx.windowId,
+        readOnly: true,
+        background: true,
+        showIndicator: !noFocus,
         maxSteps: task.maxSteps || 8,
         returnImages: false,
       });
@@ -221,7 +229,7 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'task_window_manage') {
-      const fx = await launchFixtureApp(helper, { scene: 'workspace', x: 100, y: 100, width: 700, height: 500 });
+      const fx = await launchFixtureApp(helper, { scene: 'workspace', x: ox, y: oy, width: 700, height: 500 });
       fixtures.push(fx);
       const res = await callTool('desktop_task', {
         goal: task.goal,
@@ -250,8 +258,14 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     if (task.kind === 'task_multi_display') {
+      const goalText = targetDisplayId
+        ? `Inspect the available Displays list, switch to displayId ${targetDisplayId} using switch_display, verify its desktop bounds without modifying anything, and finish reporting how many displays exist.`
+        : task.goal;
       const res = await callTool('desktop_task', {
-        goal: task.goal,
+        goal: goalText,
+        ...(targetDisplayId ? { displayId: targetDisplayId } : {}),
+        readOnly: true,
+        showIndicator: !noFocus,
         groundingMode: task.groundingMode || 'vision',
         maxSteps: task.maxSteps || 6,
         timeoutMs: 60_000,
@@ -262,7 +276,7 @@ async function runSingleCase(task, { client, helper, tmpDir }) {
     }
 
     // Standard workspace / canvas_vision / game_arena tasks (including auto/manual recording & composite)
-    const fx = await launchFixtureApp(helper, { scene: task.scene || 'workspace' });
+    const fx = await launchFixtureApp(helper, { scene: task.scene || 'workspace', x: ox, y: oy });
     fixtures.push(fx);
     const recDir = path.join(tmpDir, `rec-${task.id}`);
     const recordVideo = task.recordVideo ? { ...task.recordVideo, dir: recDir } : undefined;
@@ -322,6 +336,8 @@ async function main() {
   const updateBaseline = args.includes('--update-baseline');
   const checkBaseline = args.includes('--check-baseline');
   const idsArg = args.includes('--ids') ? args[args.indexOf('--ids') + 1] : null;
+  const displayArg = args.includes('--display') ? args[args.indexOf('--display') + 1] : null;
+  const noFocus = args.includes('--no-focus');
   const passK = args.includes('--pass-k') ? Math.max(1, Number(args[args.indexOf('--pass-k') + 1]) || 1) : 1;
   const minPass = args.includes('--min-pass')
     ? Math.max(1, Number(args[args.indexOf('--min-pass') + 1]) || 1)
@@ -350,6 +366,21 @@ async function main() {
       return;
     }
 
+    const winList = await helper.call('list_windows');
+    let chosenDisplay = null;
+    if (displayArg === 'secondary') {
+      chosenDisplay = winList.displays.find(d => !d.isMain) ?? winList.displays[0];
+    } else if (displayArg) {
+      chosenDisplay = winList.displays.find(d => String(d.id) === String(displayArg)) ?? winList.displays[0];
+    }
+    const displayOrigin = chosenDisplay?.bounds
+      ? { x: Math.round(chosenDisplay.bounds.x + 80), y: Math.round(chosenDisplay.bounds.y + 80) }
+      : { x: 120, y: 100 };
+    const targetDisplayId = chosenDisplay?.id ?? null;
+    if (chosenDisplay) {
+      console.log(JSON.stringify({ targetDisplay: chosenDisplay, displayOrigin, noFocus }));
+    }
+
     const wantedIds = idsArg ? new Set(idsArg.split(',').map(s => s.trim()).filter(Boolean)) : null;
     const selected = registry.tasks.filter(t => {
       if (wantedIds && !wantedIds.has(t.id)) return false;
@@ -374,7 +405,7 @@ async function main() {
         let passCount = 0;
         let failCount = 0;
         for (let k = 0; k < passK; k++) {
-          const r = await runSingleCase(task, { client, helper, tmpDir });
+          const r = await runSingleCase(task, { client, helper, tmpDir, displayOrigin, targetDisplayId, noFocus });
           attempts.push(r);
           if (r.passed) passCount += 1;
           else failCount += 1;
