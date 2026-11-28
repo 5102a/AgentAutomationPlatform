@@ -107,6 +107,132 @@ async function waitForOutcome(ctx: CliContext, taskId: string, timeoutMs: number
   }
 }
 
+export interface SingleRunExecutionResult {
+  readonly dryRun?: boolean;
+  readonly workflow: string;
+  readonly reasons: readonly string[];
+  readonly idempotencyKey?: string;
+  readonly id?: string;
+  readonly title: string;
+  readonly autoAccepted?: boolean;
+  readonly previewSummary?: string | null;
+  readonly nextAction?: ReturnType<typeof buildTaskNextAction>;
+  readonly detail?: TaskDetail;
+  readonly request?: { readonly workflow: string; readonly title: string; readonly input: JsonObject; readonly goal: GoalSpec };
+}
+
+export async function executeSingleRunSpec(
+  ctx: CliContext,
+  spec: TaskRunSpec,
+  options: {
+    readonly workflows: readonly { readonly id: string; readonly title: string }[];
+    readonly workspace: DetectedWorkspaceContext;
+    readonly dryRun: boolean;
+    readonly noWait: boolean;
+    readonly autoAccept: boolean;
+    readonly timeoutMs: number;
+    readonly idempotencyKey?: string;
+  },
+): Promise<SingleRunExecutionResult> {
+  const goalText = spec.goal?.trim() ?? '';
+  if (!goalText) {
+    throw new CliUsageError('任务规格缺少有效的 goal 目标描述。');
+  }
+  let selectedWorkflowId = spec.workflow?.trim();
+  let recommendationReasons: readonly string[] = [];
+  if (selectedWorkflowId) {
+    if (!options.workflows.some(w => w.id === selectedWorkflowId)) {
+      throw new CliUsageError(
+        `工作流 ${selectedWorkflowId} 不存在。可用工作流：${options.workflows.map(w => w.id).join(', ')}`,
+      );
+    }
+    recommendationReasons = ['显式指定 workflow'];
+  } else {
+    const rec = recommendWorkflows(goalText, options.workflows);
+    if (!rec.recommended) {
+      throw new CliUsageError('未能从可用工作流中匹配到候选，请显式指定 workflow。');
+    }
+    selectedWorkflowId = rec.recommended.id;
+    recommendationReasons = rec.recommended.reasons;
+  }
+
+  const title = spec.title?.trim()
+    || (goalText.length > 60 ? `${goalText.slice(0, 57)}...` : goalText);
+  const input = buildAutoInput(selectedWorkflowId, goalText, options.workspace, {
+    ...(spec.repo ? { explicitRepo: spec.repo } : {}),
+    ...(spec.baseCommit ? { explicitBaseCommit: spec.baseCommit } : {}),
+    ...(spec.paths ? { explicitPaths: spec.paths } : {}),
+    ...(spec.input ? { extraInput: spec.input } : {}),
+  });
+  const goal = buildAutoGoal(goalText, spec.acceptance ?? [], spec.goalSpec);
+
+  if (options.dryRun) {
+    return {
+      dryRun: true,
+      workflow: selectedWorkflowId,
+      reasons: recommendationReasons,
+      title,
+      request: { workflow: selectedWorkflowId, title, input, goal },
+    };
+  }
+
+  const idempotencyKey = options.idempotencyKey?.trim() || randomUUID();
+  const created = await ctx.client.createTask(
+    { workflow: selectedWorkflowId, title, input, goal },
+    idempotencyKey,
+  );
+  if (options.noWait) {
+    return {
+      id: created.id,
+      idempotencyKey,
+      workflow: selectedWorkflowId,
+      reasons: recommendationReasons,
+      title,
+      nextAction: {
+        kind: 'watch_progress',
+        summary: `已提交任务 ${shortId(created.id, 12)}，可使用 status/watch 跟踪进度。`,
+        commands: [
+          `aap status ${shortId(created.id, 12)} --watch`,
+          `aap task watch ${shortId(created.id, 12)} --until-terminal --json`,
+        ],
+      },
+    };
+  }
+
+  let detail = await waitForOutcome(ctx, created.id, options.timeoutMs);
+  let autoAccepted = false;
+  let previewSummary: string | null = null;
+  const effectiveAutoAccept = spec.autoAccept ?? options.autoAccept;
+
+  if (detail.task.status === 'review' && detail.delivery?.sha256) {
+    const preview = await ctx.client.getTaskPreview(detail.task.id, detail.task.version).catch(() => null);
+    if (preview && (preview.contentType.includes('json') || preview.contentType.startsWith('text/'))) {
+      previewSummary = new TextDecoder('utf-8').decode(preview.bytes).slice(0, 600);
+    }
+    if (effectiveAutoAccept) {
+      await ctx.client.decideTask(detail.task.id, {
+        version: detail.task.version,
+        sha256: detail.delivery.sha256,
+        decision: 'accept',
+      });
+      autoAccepted = true;
+      detail = await ctx.client.getTask(detail.task.id);
+    }
+  }
+
+  return {
+    id: detail.task.id,
+    idempotencyKey,
+    workflow: selectedWorkflowId,
+    reasons: recommendationReasons,
+    title,
+    autoAccepted,
+    previewSummary,
+    nextAction: buildTaskNextAction(detail),
+    detail,
+  };
+}
+
 /**
  * `aap run "<目标描述>"` — Agent-First 端到端泛任务交付统一入口。
  *

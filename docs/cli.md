@@ -45,7 +45,9 @@ node --env-file-if-exists=.env dist/cli/index.js status
 ### 1. 平台状态与工作流发现
 
 ```text
+aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--auto-accept] [--dry-run] [--no-wait] [--json]
+aap batch --from <tasks.json|-> [--concurrency 1..10] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | remove <name> [--json]
 aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]

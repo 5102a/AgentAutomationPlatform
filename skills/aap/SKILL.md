@@ -77,11 +77,15 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 
 推荐优先使用 **`aap run`** 一站式端到端入口（自动探测 Git 上下文、智能推荐工作流、等待完成并返回结构化 `nextAction` 下一步命令）：
 ```bash
-# 0. 先预览自动推荐的工作流与构造的输入（不实际派单）
+# 0. 新会话一键发现本机全部工作流、预设与 MCP 能力（离线可用）
+aap capabilities --json
+
+# 0.5 预览自动推荐的工作流与构造的输入（不实际派单）
 aap run "<目标描述>" --dry-run --json
 
 # 1. 一键派单并等待进入待验收/终态（支持 --preset / --spec 复用高频配方，需要自动收口时加 --auto-accept）
 aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过" --json
+aap batch --from ./tasks.json --concurrency 3 --auto-accept --json
 aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
 aap run --preset weekly-audit --json
 

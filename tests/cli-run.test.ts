@@ -360,3 +360,85 @@ test('aap preset 全生命周期、aap run --preset / --spec 与 aap task retry 
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错隔离）', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-batch-test-'));
+  const batchFile = join(workDir, 'batch.json');
+  const presetsDir = join(workDir, 'presets');
+  const env = { ...process.env, AAP_PRESETS_DIR: presetsDir };
+
+  try {
+    // 1. aap capabilities --json 离线返回工作流、MCP 与入口契约
+    const capIo = capture();
+    const capCode = await runCli(['capabilities', '--json'], { env, stdout: capIo.stdout, stderr: capIo.stderr });
+    assert.equal(capCode, 0, capIo.err);
+    const capJson = JSON.parse(capIo.out) as {
+      schemaVersion: number;
+      workflows: Array<{ id: string }>;
+      mcp: Array<{ name: string }>;
+      entryCommands: Record<string, string>;
+    };
+    assert.equal(capJson.schemaVersion, 1);
+    assert.ok(capJson.workflows.some(w => w.id === 'agent.general-delivery.v1'));
+    assert.ok(capJson.mcp.some(m => m.name === 'aap_browser_use'));
+    assert.ok(capJson.entryCommands.batch);
+
+    // 2. aap batch 并发执行 3 条（2 条成功自动验收 + 1 条故意指定不存在工作流触发单条容错隔离）
+    await writeFile(batchFile, JSON.stringify([
+      { goal: '修复空值校验', paths: ['src/cli'] },
+      { goal: '调研竞品并输出报告文档', workflow: 'agent.general-delivery.v1' },
+      { goal: '故意失败项', workflow: 'non.existent.v1' },
+    ]));
+
+    let seq = 0;
+    const statusById = new Map<string, TaskDetail['task']['status']>();
+    const batchClient = {
+      async listWorkflows(): Promise<WorkflowInfo[]> {
+        return [
+          { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
+          { id: 'agent.general-delivery.v1', title: '泛任务端到端交付', inputSchema: {}, goalSchema: {} },
+        ];
+      },
+      async createTask() {
+        const id = `11111111-2222-3333-4444-55555555550${++seq}`;
+        statusById.set(id, 'review');
+        return { id, status: 'queued', version: 1 };
+      },
+      async getTask(id: string) {
+        return makeFakeTaskDetail({ id, status: statusById.get(id) ?? 'review' });
+      },
+      async *watchTaskEvents() {
+        yield { seq: 1, version: 1, kind: 'task.review', at: '2026-11-28T00:01:00Z', data: {} };
+      },
+      async getTaskPreview() {
+        return { contentType: 'text/plain', bytes: new TextEncoder().encode('ok') };
+      },
+      async decideTask(id: string) {
+        statusById.set(id, 'delivered');
+        return { id, status: 'delivered', version: 1 };
+      },
+    } as unknown as AapClient;
+
+    const batchIo = capture();
+    const batchCode = await runCli(
+      ['batch', '--from', batchFile, '--concurrency', '2', '--auto-accept', '--json'],
+      { env, client: batchClient, stdout: batchIo.stdout, stderr: batchIo.stderr },
+    );
+    assert.equal(batchCode, 0, batchIo.err);
+    const batchJson = JSON.parse(batchIo.out) as {
+      total: number;
+      succeeded: number;
+      failed: number;
+      items: Array<{ ok: boolean; status: string; autoAccepted?: boolean; error?: string }>;
+    };
+    assert.equal(batchJson.total, 3);
+    assert.equal(batchJson.succeeded, 2);
+    assert.equal(batchJson.failed, 1);
+    assert.equal(batchJson.items[0]?.autoAccepted, true);
+    assert.equal(batchJson.items[1]?.autoAccepted, true);
+    assert.equal(batchJson.items[2]?.ok, false);
+    assert.match(batchJson.items[2]?.error ?? '', /不存在/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

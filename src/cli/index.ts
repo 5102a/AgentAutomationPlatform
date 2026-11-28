@@ -26,6 +26,8 @@ import { runUpdateCommand } from './commands/update.ts';
 import { runDoctorCommand } from './commands/doctor.ts';
 import { runEndToEndCommand } from './commands/run.ts';
 import { runPresetCommand } from './commands/presets.ts';
+import { runCapabilitiesCommand } from './commands/capabilities.ts';
+import { runBatchCommand } from './commands/batch.ts';
 import {
   runApprovalCommand,
   runContextCommand,
@@ -62,7 +64,9 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收）
+  batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
   preset                可复用泛任务预设库：list | show <name> | save <name> | remove <name>
+  capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
   trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
@@ -138,6 +142,16 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap preset show <name> [--json]
   aap preset save <name> (--from <file.json> | --spec <json> | --spec-file <path|->) [--json]
   aap preset remove <name> [--json]
+`,
+  batch: `aap batch — 批量并发泛任务端到端交付
+
+用法：
+  aap batch --from <tasks.json|-> [--concurrency 1..10] [--auto-accept] [--no-wait] [--dry-run] [--timeout-ms N] [--json]
+`,
+  capabilities: `aap capabilities — Agent-First 一键能力发现（离线可用）
+
+用法：
+  aap capabilities [--json]
 `,
   doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证）
 
@@ -306,12 +320,12 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CLI_DOMAINS = [
-  'run', 'preset', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
+  'run', 'batch', 'preset', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'preset', 'presets', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'preset', 'presets', 'capabilities', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -452,9 +466,14 @@ export async function runCli(
       case 'run':
         await runEndToEndCommand(ctx, [action, ...rest].filter((v): v is string => Boolean(v)), parsed);
         return EXIT_OK;
+      case 'batch':
+        await runBatchCommand(ctx, parsed);
+        return EXIT_OK;
       case 'preset':
       case 'presets':
         return await runPresetCommand(ctx, action, rest, parsed);
+      case 'capabilities':
+        return await runCapabilitiesCommand(ctx);
       case 'health':
         await runHealth(ctx);
         return EXIT_OK;
