@@ -87,9 +87,11 @@ aap run "<目标描述>" --dry-run --json
 aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过" --json
 aap batch --from ./tasks.json --concurrency 3 --auto-accept --json
 aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
+aap preset capture my-flow --from-task <taskId> --json   # 从成功交付的任务一键提炼可复用预设
 aap run --preset weekly-audit --json
 
-# 2. 失败任务一键重试升级（自动合并覆盖参数并可选等待自动验收）
+# 2. 异步任务挂接等待 & 失败任务一键重试升级
+aap task wait <taskId> --auto-accept --json
 aap task retry <taskId> --wait --json
 
 # 2. 或按需显式走细粒度分步闭环

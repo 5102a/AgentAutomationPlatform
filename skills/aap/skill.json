@@ -1,5 +1,5 @@
 {
   "name": "aap",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "AAP（Agent Automation Platform）产品使用指南：Browser Use 与 Computer Use MCP 精准路由、热重载与并发/防重放、AAP CLI 工作流管理与跨端 Trace/Doctor 诊断、以及跨机器一键热更新与回滚。"
 }

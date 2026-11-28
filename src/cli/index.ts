@@ -135,12 +135,13 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
   - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
 `,
-  preset: `aap preset — 本机可复用泛任务预设管理（离线可用）
+  preset: `aap preset — 本机可复用泛任务预设管理
 
 用法：
   aap preset list [--json]
   aap preset show <name> [--json]
   aap preset save <name> (--from <file.json> | --spec <json> | --spec-file <path|->) [--json]
+  aap preset capture <name> --from-task <taskId> [--auto-accept] [--json]
   aap preset remove <name> [--json]
 `,
   batch: `aap batch — 批量并发泛任务端到端交付
@@ -325,7 +326,7 @@ const CLI_DOMAINS = [
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'preset', 'presets', 'capabilities', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -429,8 +430,10 @@ export async function runCli(
     const isLocalWorkflow = (domain === 'workflow' || domain === 'workflows')
       && (flagBool(parsed, 'local', false) || flagBool(parsed, 'all', false)
         || ['enable', 'disable', 'add', 'install', 'remove', 'rm'].includes(action ?? ''));
+    const isLocalPreset = (domain === 'preset' || domain === 'presets') && action !== 'capture';
     const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain)
       || isLocalWorkflow
+      || isLocalPreset
       || (domain === 'version' && flagBool(parsed, 'local', false));
     if (isLocalOnly) {
       client = options.client ?? createPlaceholderClient();

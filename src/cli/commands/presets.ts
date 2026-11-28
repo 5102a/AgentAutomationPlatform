@@ -1,9 +1,12 @@
 import { readFile } from 'node:fs/promises';
+import type { JsonObject } from '@aap/sdk';
 import {
   CliUsageError,
+  flagBool,
   flagString,
   readJsonObjectFlag,
   requireArg,
+  requireFlagString,
   type ParsedArgs,
 } from '../args.ts';
 import type { CliContext } from '../context.ts';
@@ -15,13 +18,15 @@ import {
   readPreset,
   savePreset,
 } from '../presets.ts';
+import { resolveTaskId } from '../task-id.ts';
 
 /**
- * 本机可复用泛任务预设管理（离线可用）：
- * - `aap preset list [--json]`
- * - `aap preset show <name> [--json]`
- * - `aap preset save <name> (--from <file.json> | --spec <json> | --spec-file <path|->) [--json]`
- * - `aap preset remove <name> [--json]`
+ * 本机可复用泛任务预设管理：
+ * - `aap preset list [--json]`（离线）
+ * - `aap preset show <name> [--json]`（离线）
+ * - `aap preset save <name> (--from <file.json> | --spec <json> | --spec-file <path|->) [--json]`（离线）
+ * - `aap preset capture <name> --from-task <taskId> [--auto-accept] [--json]`（从已执行任务提炼可复用配方）
+ * - `aap preset remove <name> [--json]`（离线）
  */
 export async function runPresetCommand(
   ctx: CliContext,
@@ -83,6 +88,50 @@ export async function runPresetCommand(
     return EXIT_OK;
   }
 
+  if (sub === 'capture') {
+    const name = requireArg(rest[0], 'preset 名称');
+    const rawTaskId = requireFlagString(args, 'from-task', '源任务 ID（支持短前缀）');
+    const taskId = await resolveTaskId(ctx, rawTaskId);
+    const detail = await ctx.client.getTask(taskId, ctx.signal);
+    const taskInput = (detail.task.input ?? {}) as Record<string, unknown>;
+    // 剥离一次性环境字段（如 baseCommit / repository / originalRequest），保留可复用配置
+    const reusableInput: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(taskInput)) {
+      if (['baseCommit', 'repository', 'originalRequest', 'allowedPaths'].includes(k)) continue;
+      reusableInput[k] = v;
+    }
+    const paths = Array.isArray(taskInput.allowedPaths)
+      ? taskInput.allowedPaths.filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+      : undefined;
+    const goalText = detail.task.goal?.objective
+      || (typeof taskInput.originalRequest === 'string' ? taskInput.originalRequest : detail.task.title);
+    const acceptance = Array.isArray(detail.task.goal?.acceptance)
+      ? detail.task.goal.acceptance.filter((v): v is string => typeof v === 'string' && Boolean(v.trim()))
+      : undefined;
+    const autoAccept = flagBool(args, 'auto-accept', false);
+
+    try {
+      const saved = await savePreset(name, {
+        workflow: detail.task.workflow,
+        title: detail.task.title,
+        goal: goalText,
+        description: `从任务 ${detail.task.id.slice(0, 12)} 提炼的可复用配方`,
+        ...(paths && paths.length > 0 ? { paths } : {}),
+        ...(acceptance && acceptance.length > 0 ? { acceptance } : {}),
+        ...(Object.keys(reusableInput).length > 0 ? { input: reusableInput as JsonObject } : {}),
+        ...(autoAccept ? { autoAccept: true } : {}),
+      }, ctx.env);
+      emitResult(
+        ctx,
+        { ...saved, sourceTaskId: detail.task.id },
+        `已从任务 ${detail.task.id.slice(0, 12)} 提炼预设 ${saved.name} → ${saved.file}\n复用方式：aap run --preset ${saved.name} --json`,
+      );
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    return EXIT_OK;
+  }
+
   if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
     const name = requireArg(rest[0], 'preset 名称');
     let removed: boolean;
@@ -98,5 +147,5 @@ export async function runPresetCommand(
     return EXIT_OK;
   }
 
-  throw new CliUsageError(`未知 preset 子命令：${sub}。支持：list、show <name>、save <name>、remove <name>`);
+  throw new CliUsageError(`未知 preset 子命令：${sub}。支持：list、show <name>、save <name>、capture <name> --from-task <taskId>、remove <name>`);
 }

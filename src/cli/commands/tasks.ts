@@ -534,6 +534,32 @@ export async function runTaskCommand(
     return;
   }
 
+  if (sub === 'wait') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const waitTimeoutMs = flagInt(args, 'timeout-ms');
+    if (waitTimeoutMs !== undefined && waitTimeoutMs <= 0) {
+      throw new CliUsageError(`--timeout-ms 需要正整数，收到：${waitTimeoutMs}`);
+    }
+    let detail = await waitForTaskTerminal(ctx, id, waitTimeoutMs);
+    let autoAccepted = false;
+    if (flagBool(args, 'auto-accept', false) && detail.task.status === 'review' && detail.delivery?.sha256) {
+      await ctx.client.decideTask(detail.task.id, {
+        version: detail.task.version,
+        sha256: detail.delivery.sha256,
+        decision: 'accept',
+      });
+      autoAccepted = true;
+      detail = await ctx.client.getTask(detail.task.id);
+    }
+    const nextAction = buildTaskNextAction(detail);
+    emitResult(
+      ctx,
+      { id: detail.task.id, status: detail.task.status, version: detail.task.version, autoAccepted, nextAction, detail },
+      `${formatTaskDetail(detail)}${autoAccepted ? '\n（已自动验收）' : ''}`,
+    );
+    return;
+  }
+
   if (sub === 'watch') {
     const id = await taskIdFromArgs(ctx, rest, requireArg);
     const after = flagInt(args, 'after') ?? 0;
@@ -625,7 +651,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、retry、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、retry、wait、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
   );
 }
 

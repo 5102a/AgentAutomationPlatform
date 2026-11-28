@@ -210,6 +210,7 @@ export interface TraceAnalysisReport {
     readonly sampleError: string;
   }[];
   readonly recommendations: readonly string[];
+  readonly suggestedCommands: readonly string[];
 }
 
 export function analyzeArchivedTraces(
@@ -321,6 +322,15 @@ export function analyzeArchivedTraces(
     recommendations.push('近期全部归档任务运行健康，无显著失败聚集或降级热点。');
   }
 
+  const suggestedCommands: string[] = [];
+  if (failureClusters[0]?.sampleTaskIds[0]) {
+    const sampleId = shortId(failureClusters[0].sampleTaskIds[0], 12);
+    suggestedCommands.push(`aap task trace ${sampleId} --steps --json`);
+  }
+  if (failureClusters.length > 0 || providerBackupFailures.some(b => b.count >= 2)) {
+    suggestedCommands.push('aap run --workflow agent.trace-optimize.v1 "基于近期 Trace 失败热点优化工作流与提示词" --dry-run --json');
+  }
+
   return {
     archiveRoot,
     windowDays,
@@ -334,6 +344,7 @@ export function analyzeArchivedTraces(
     failureClusters,
     providerBackupFailures,
     recommendations,
+    suggestedCommands,
   };
 }
 

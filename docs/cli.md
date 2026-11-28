@@ -48,7 +48,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--auto-accept] [--dry-run] [--no-wait] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..10] [--auto-accept] [--no-wait] [--dry-run] [--json]
-aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | remove <name> [--json]
+aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
 aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
@@ -82,6 +82,7 @@ aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [-
 aap task decide <taskId> --decision accept|reject [--version N] [--sha256 <hex>] [--json]
 aap task archive <taskId> | --status delivered,failed,rejected [--workflow <id>] [--dry-run] [--json]
 aap task preview <taskId> [--version N] [--out <filePath>] [--json]
+aap task wait <taskId> [--timeout-ms N] [--auto-accept] [--json]
 aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 ```
 

@@ -438,6 +438,60 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
     assert.equal(batchJson.items[1]?.autoAccepted, true);
     assert.equal(batchJson.items[2]?.ok, false);
     assert.match(batchJson.items[2]?.error ?? '', /不存在/);
+
+    // 3. aap preset capture --from-task 自动剥离一次性 baseCommit，保留可复用 paths/stageEffort/acceptance
+    const captureClient = {
+      async getTask() {
+        return makeFakeTaskDetail({
+          workflow: 'agent.general-delivery.v1',
+          title: '竞品分析报告',
+          status: 'delivered',
+          input: {
+            repository: '/tmp/repo',
+            baseCommit: 'a'.repeat(40),
+            allowedPaths: ['docs/'],
+            originalRequest: '调研竞品并输出报告',
+            stageEffort: { design: 'high' },
+          },
+          goal: { objective: '调研竞品并输出报告', acceptance: ['附带数据来源'] },
+        });
+      },
+    } as unknown as AapClient;
+    const capPresetIo = capture();
+    const capPresetCode = await runCli(
+      ['preset', 'capture', 'captured-report', '--from-task', '11111111-2222-3333-4444-555555555555', '--auto-accept', '--json'],
+      { env, client: captureClient, stdout: capPresetIo.stdout, stderr: capPresetIo.stderr },
+    );
+    assert.equal(capPresetCode, 0, capPresetIo.err);
+    const captured = JSON.parse(capPresetIo.out) as { spec: { workflow: string; paths: string[]; input: Record<string, unknown>; autoAccept: boolean } };
+    assert.equal(captured.spec.workflow, 'agent.general-delivery.v1');
+    assert.deepEqual(captured.spec.paths, ['docs/']);
+    assert.equal(captured.spec.autoAccept, true);
+    assert.equal(captured.spec.input.baseCommit, undefined);
+    assert.deepEqual(captured.spec.input.stageEffort, { design: 'high' });
+
+    // 4. aap task wait --auto-accept 挂接等待异步任务并自动验收
+    let waitStatus: TaskDetail['task']['status'] = 'review';
+    const waitClient = {
+      async getTask() { return makeFakeTaskDetail({ status: waitStatus }); },
+      async *watchTaskEvents() {
+        yield { seq: 1, version: 1, kind: 'task.review', at: '2026-11-28T00:01:00Z', data: {} };
+      },
+      async decideTask() {
+        waitStatus = 'delivered';
+        return { id: '11111111-2222-3333-4444-555555555555', version: 1, status: 'delivered' };
+      },
+    } as unknown as AapClient;
+    const waitIo = capture();
+    const waitCode = await runCli(
+      ['task', 'wait', '11111111-2222-3333-4444-555555555555', '--auto-accept', '--json'],
+      { client: waitClient, stdout: waitIo.stdout, stderr: waitIo.stderr },
+    );
+    assert.equal(waitCode, 0, waitIo.err);
+    const waitJson = JSON.parse(waitIo.out) as { status: string; autoAccepted: boolean; nextAction: { kind: string } };
+    assert.equal(waitJson.status, 'delivered');
+    assert.equal(waitJson.autoAccepted, true);
+    assert.equal(waitJson.nextAction.kind, 'done');
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
