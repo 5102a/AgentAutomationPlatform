@@ -455,9 +455,18 @@ async function verifyLocalAsset(
   }
 }
 
+async function resolveTarBinary(): Promise<string> {
+  if (process.platform === 'win32') {
+    const systemTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (await pathExists(systemTar)) return systemTar;
+  }
+  return 'tar';
+}
+
 async function extractTarGz(archivePath: string, destDir: string): Promise<void> {
   await mkdir(destDir, { recursive: true });
-  await exec('tar', ['-xzf', archivePath, '-C', destDir], { windowsHide: true, timeout: 120000 });
+  const tarBin = await resolveTarBinary();
+  await exec(tarBin, ['-xzf', archivePath, '-C', destDir], { windowsHide: true, timeout: 120000 });
 }
 
 async function switchSymlinkAtomic(targetPath: string, linkPath: string): Promise<void> {

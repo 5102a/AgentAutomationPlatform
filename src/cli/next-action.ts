@@ -41,17 +41,29 @@ export function buildTaskNextAction(detail: TaskDetail): AgentNextAction {
     const failedStep = steps
       .filter(s => s.version === task.version && s.status === 'failed')
       .at(-1);
-    const reason = failedStep?.error
-      ? `（失败步骤 ${failedStep.key}：${failedStep.error.slice(0, 120)}）`
+    const errText = failedStep?.error ?? '';
+    const reason = errText
+      ? `（失败步骤 ${failedStep!.key}：${errText.slice(0, 120)}）`
       : '';
+    const isAllowedPathsError = /allowedPaths/i.test(errText);
+    const commands = isAllowedPathsError
+      ? [
+          `aap task retry ${sid} --input '{"allowedPaths":["."]}' --wait --json`,
+          `aap task trace ${sid} --steps --json`,
+          `aap task replan ${sid} --json`,
+        ]
+      : [
+          `aap task retry ${sid} --wait --json`,
+          `aap task trace ${sid} --steps --json`,
+          `aap task replan ${sid} --json`,
+          `aap task rerun ${sid} --json`,
+        ];
     return {
       kind: 'rerun_or_replan',
-      summary: `任务 ${sid} 当前状态为 ${task.status}${reason}，建议查看步骤轨迹后重规划或重跑。`,
-      commands: [
-        `aap task trace ${sid} --steps --json`,
-        `aap task replan ${sid} --json`,
-        `aap task rerun ${sid} --json`,
-      ],
+      summary: isAllowedPathsError
+        ? `任务 ${sid} 因改动超出 allowedPaths 白名单被安全拦截${reason}，建议放宽 allowedPaths 后一键重试。`
+        : `任务 ${sid} 当前状态为 ${task.status}${reason}，建议查看步骤轨迹后重试或重规划。`,
+      commands,
     };
   }
 

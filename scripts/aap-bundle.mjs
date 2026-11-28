@@ -63,9 +63,18 @@ async function resolveGitSha(root, explicitSha) {
   }
 }
 
+async function resolveTarBinary() {
+  if (process.platform === 'win32') {
+    const systemTar = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe');
+    if (await pathExists(systemTar)) return systemTar;
+  }
+  return 'tar';
+}
+
 async function createTarGz(sourceDir, outFile) {
   await mkdir(dirname(outFile), { recursive: true });
-  await exec('tar', ['-czf', outFile, '-C', sourceDir, '.'], { windowsHide: true, timeout: 120000 });
+  const tarBin = await resolveTarBinary();
+  await exec(tarBin, ['-czf', outFile, '-C', sourceDir, '.'], { windowsHide: true, timeout: 120000 });
   const info = await stat(outFile);
   return {
     bytes: info.size,

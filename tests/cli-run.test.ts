@@ -102,6 +102,24 @@ test('buildTaskNextAction：覆盖 review / failed / waiting_for_user / delivere
   assert.equal(failedAct.kind, 'rerun_or_replan');
   assert.ok(failedAct.summary.includes('unit test failed'));
 
+  const scopeFailedAct = buildTaskNextAction(makeFakeTaskDetail(
+    { status: 'failed' },
+    {
+      steps: [{
+        id: 'step-scope',
+        version: 1,
+        key: 'quick',
+        status: 'failed',
+        attempt: 1,
+        upstreamIds: [],
+        error: '改动越出 allowedPaths 白名单（docs/cli.md），拒绝交付。',
+        output: null,
+      }],
+    },
+  ));
+  assert.equal(scopeFailedAct.kind, 'rerun_or_replan');
+  assert.ok(scopeFailedAct.commands[0]?.includes('allowedPaths'));
+
   const escalatedAct = buildTaskNextAction(makeFakeTaskDetail(
     { status: 'running' },
     { deliveryProgress: { stage: 'develop', state: 'waiting_for_user', reason: '需要确认接口兼容性', request: { question: '是否保留旧字段？' } } },
