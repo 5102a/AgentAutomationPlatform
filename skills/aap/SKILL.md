@@ -22,6 +22,9 @@ aap deliver init "<复杂需求目标>" --template fullstack --out .aap-plan.jso
 # 3. 一键执行 DAG 并发交付 + 契约接力 + 自动 cherry-pick 合流 + 端到端测试验收 + 自动沉淀经验（默认开启，--no-learn 关闭）
 aap deliver --plan .aap-plan.json --integrate --json
 
+# 3b. 导出结构化 Markdown 端到端交付报告（--dry-run 下同样生成计划预览报告）
+aap deliver --plan .aap-plan.json --integrate --report ./deliver-report.md --json
+
 # 4. 若含前端 UI，拉起本地服务后用 aap_browser_use（browser_inspect / browser_task）做真实页面视觉与交互验收
 # 5. 查看本仓库经验沉淀统计，后续同类需求将自动命中并按正负反馈加权排序；定期淘汰噪声经验
 aap memory stats --json
@@ -141,7 +144,7 @@ aap task decide <taskId> --decision accept --json
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap memory list | add | learn --from-task <taskId> | search | stats | prune [--max-entries N] [--dry-run] | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run` 与 `aap deliver` **默认**在收口后自动提炼并回写正负反馈权重（`--no-learn` 关闭）。`prune` 淘汰 `failureHits >= 2 且 successHits === 0` 的噪声经验，并按 `--max-entries N` 把其余条目裁到容量上限；`--dry-run` 只返回 `removedIds` / `remaining` 不落盘。
 - `aap repo list | register [path] [--name <alias>] | remove <name>`：多项目 Git 仓库注册表；服务端自动按 `repository` 动态路由至对应本地 Git 仓库隔离工作树。
-- `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--no-learn]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。
+- `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--no-learn] [--report <file.md>]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。`--report <file.md>` 把整单结果导出为结构化 Markdown 交付报告（概要、拓扑顺序、每节点状态/taskId/candidateSha/改动文件/耗时/摘要或错误、集成合流与 finalVerify 的命令+exitCode+输出摘要、沉淀经验条数），`--json` 回执新增 `reportFile` 绝对路径；`--dry-run` 下同样生成计划预览报告。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。

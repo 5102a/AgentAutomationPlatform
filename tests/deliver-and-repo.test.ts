@@ -16,8 +16,11 @@ import {
 } from '../src/delivery/repo-registry.ts';
 import {
   executeDeliverPlan,
+  formatDeliverReportMarkdown,
   integrateDeliverResults,
   validateDeliverPlan,
+  writeDeliverReportFile,
+  type DeliverExecutionResult,
 } from '../src/cli/deliver-engine.ts';
 import {
   addMemory,
@@ -422,6 +425,203 @@ test('aap memory prune：淘汰高失败零成功条目、按容量裁剪低分�
     const badCode = await runCli(['memory', 'prune', '--max-entries', '0', '--json'], { env: cliEnv, stdout: badIo.stdout, stderr: badIo.stderr });
     assert.equal(badCode, 2);
     assert.match(badIo.err, /--max-entries 需要正整数/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap deliver --report：Markdown 端到端交付报告落盘内容与 JSON reportFile 字段', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-deliver-report-'));
+  const repoDir = join(workDir, 'report-demo');
+  const memFile = join(workDir, 'memories.json');
+  const regFile = join(workDir, 'repositories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPOSITORIES_FILE: regFile };
+
+  try {
+    await exec('git', ['init', repoDir], { windowsHide: true });
+    await git(repoDir, ['config', 'user.email', 'test@aap.local']);
+    await git(repoDir, ['config', 'user.name', 'AAP Test']);
+    await writeFile(join(repoDir, 'README.md'), '# Report Demo\n', 'utf8');
+    await git(repoDir, ['add', '.']);
+    await git(repoDir, ['commit', '-m', 'init']);
+    const baseSha = await git(repoDir, ['rev-parse', 'HEAD']);
+
+    // 单节点候选提交 + 一条会通过的 finalVerify 命令
+    await git(repoDir, ['checkout', '-b', 'cand-core', baseSha]);
+    await writeFile(join(repoDir, 'core.mjs'), 'export const coreVersion = "r2";\n', 'utf8');
+    await writeFile(join(repoDir, 'verify.mjs'), 'console.log("REPORT_VERIFY_OK");\n', 'utf8');
+    await git(repoDir, ['add', 'core.mjs', 'verify.mjs']);
+    await git(repoDir, ['commit', '-m', 'feat(core): add core module']);
+    const coreSha = await git(repoDir, ['rev-parse', 'HEAD']);
+    await git(repoDir, ['checkout', '-B', 'main', baseSha]);
+
+    const workflows: WorkflowInfo[] = [{
+      id: 'agent.code-quick-fix.v1',
+      title: '快速修复',
+      delivery: 'quick',
+      inputSchema: {},
+    }];
+    let seq = 0;
+    const fakeClient = {
+      async listWorkflows() { return workflows; },
+      async createTask(req: { title: string; workflow: string; input: Record<string, unknown>; goal?: Record<string, unknown> }) {
+        seq += 1;
+        const id = `00000000-0000-4000-8000-00000000010${seq}`;
+        return { id, status: 'queued' as const, version: 1, deduplicated: false };
+      },
+      async getTask(id: string) {
+        const detail: TaskDetail = {
+          task: {
+            id,
+            title: '[报告测试] core',
+            workflow: 'agent.code-quick-fix.v1',
+            status: 'delivered',
+            version: 1,
+            input: {} as TaskDetail['task']['input'],
+            goal: null,
+            updatedAt: new Date().toISOString(),
+            archivedAt: null,
+          },
+          steps: [{
+            id: 'step-1',
+            version: 1,
+            key: 'quick',
+            status: 'done',
+            attempt: 1,
+            upstreamIds: [],
+            error: null,
+            output: {
+              codeArtifacts: { commitSha: coreSha },
+              codeVerification: { commitSha: coreSha, changedFiles: ['core.mjs', 'verify.mjs'] },
+              receipt: { candidateSha: coreSha, summary: '已实现 core.mjs（含 | 管道字符转义检查）' },
+            },
+          }],
+          events: [],
+          cursor: 1,
+          delivery: null,
+        };
+        return detail;
+      },
+      async *watchTaskEvents() { /* already delivered */ },
+    } as unknown as AapClient;
+
+    const { plan, order } = validateDeliverPlan({
+      title: '报告导出编排',
+      repository: repoDir,
+      baseCommit: baseSha,
+      finalVerify: ['node verify.mjs'],
+      nodes: [{ id: 'core', title: '核心模块', goal: '实现 core.mjs', workflow: 'agent.code-quick-fix.v1' }],
+    });
+
+    const io = capture();
+    const res = await executeDeliverPlan(
+      {
+        json: true,
+        stdout: io.stdout,
+        stderr: io.stderr,
+        apiUrl: 'http://127.0.0.1:8786',
+        env,
+        client: fakeClient,
+        runLauncher: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      },
+      plan,
+      order,
+      { integrate: true, learn: false },
+    );
+    assert.equal(res.ok, true, io.err);
+    assert.equal(res.integration?.ok, true);
+
+    // 1. 纯函数渲染：标题、仓库、基线、总体结果、总耗时、拓扑、节点表格、合流与 finalVerify、沉淀经验
+    const markdown = formatDeliverReportMarkdown(res);
+    assert.match(markdown, /^# AAP DAG 端到端交付报告：报告导出编排/m);
+    assert.match(markdown, /## 概要/);
+    assert.match(markdown, /## 拓扑顺序/);
+    assert.match(markdown, /## 节点明细/);
+    assert.match(markdown, /## 集成合流与 finalVerify/);
+    assert.match(markdown, /## 沉淀经验/);
+    const normalized = (value: string) => value.replace(/\\/g, '/').toLowerCase();
+    assert.ok(normalized(markdown).includes(normalized(repoDir)), '报告必须写明仓库根目录');
+    assert.ok(markdown.includes(baseSha), '报告必须写明基线提交');
+    assert.ok(markdown.includes(coreSha), '报告必须写明节点 candidateSha');
+    assert.match(markdown, /✅ 成功/);
+    assert.match(markdown, /\| 总耗时 \| \d+\.\d{2}s \(\d+ms\) \|/);
+    assert.match(markdown, /\| core \| ✅ delivered/);
+    assert.match(markdown, /2 个：core\.mjs, verify\.mjs/);
+    assert.match(markdown, /`node verify\.mjs`/);
+    assert.match(markdown, /REPORT_VERIFY_OK/);
+    assert.match(markdown, /### finalVerify #1：`node verify\.mjs`/);
+    assert.match(markdown, /本次未沉淀经验（`--no-learn` 显式关闭）/);
+    // 表格单元格里的 `|` 必须转义，避免撑破 Markdown 表格
+    assert.ok(markdown.includes('含 \\| 管道字符转义检查'), '摘要中的竖线必须转义');
+    // 同一份结果渲染两次必须完全一致（报告不含时间戳/随机数）
+    assert.equal(formatDeliverReportMarkdown(res), markdown);
+
+    // 2. 落盘：自动创建父目录并返回绝对路径
+    const reportPath = join(workDir, 'out', 'nested', 'deliver-report.md');
+    const written = await writeDeliverReportFile(reportPath, res);
+    assert.equal(written, reportPath);
+    assert.equal(await readFile(reportPath, 'utf8'), markdown);
+
+    // 3. CLI：--report 在 JSON 回执中返回 reportFile，且文件内容与纯函数一致
+    await git(repoDir, ['checkout', '-B', 'main', baseSha]);
+    const planPath = join(workDir, 'plan.json');
+    await writeFile(planPath, JSON.stringify(plan), 'utf8');
+    const cliReport = join(workDir, 'out', 'cli-report.md');
+    const cliIo = capture();
+    const cliCode = await runCli(['deliver', '--plan', planPath, '--integrate', '--no-learn', '--report', cliReport, '--json'], {
+      env,
+      client: fakeClient,
+      stdout: cliIo.stdout,
+      stderr: cliIo.stderr,
+    });
+    assert.equal(cliCode, 0, cliIo.err);
+    const cliJson = JSON.parse(cliIo.out) as DeliverExecutionResult & { reportFile?: string };
+    assert.equal(cliJson.reportFile, cliReport);
+    assert.equal(cliJson.ok, true);
+    const cliMarkdown = await readFile(cliReport, 'utf8');
+    assert.match(cliMarkdown, /^# AAP DAG 端到端交付报告：报告导出编排/m);
+    assert.ok(cliMarkdown.includes(coreSha));
+
+    // 4. dry-run 同样生成计划预览报告，且回执带 reportFile
+    const dryReport = join(workDir, 'out', 'dry-report.md');
+    const dryIo = capture();
+    const dryCode = await runCli(['deliver', '--plan', planPath, '--dry-run', '--report', dryReport, '--json'], {
+      env,
+      client: fakeClient,
+      stdout: dryIo.stdout,
+      stderr: dryIo.stderr,
+    });
+    assert.equal(dryCode, 0, dryIo.err);
+    const dryJson = JSON.parse(dryIo.out) as DeliverExecutionResult & { reportFile?: string };
+    assert.equal(dryJson.reportFile, dryReport);
+    assert.equal(dryJson.dryRun, true);
+    const dryMarkdown = await readFile(dryReport, 'utf8');
+    assert.match(dryMarkdown, /^# AAP DAG 交付计划预览（dry-run）：报告导出编排/m);
+    assert.match(dryMarkdown, /dry-run 未执行合流（不修改仓库）/);
+    assert.match(dryMarkdown, /\| core \| ✅ dry-run/);
+
+    // 5. 空路径 / 无取值是用法错误（退出码 2），且不得先跑交付
+    const emptyIo = capture();
+    const emptyCode = await runCli(['deliver', '--plan', planPath, '--report', '   ', '--json'], {
+      env, client: fakeClient, stdout: emptyIo.stdout, stderr: emptyIo.stderr,
+    });
+    assert.equal(emptyCode, 2);
+    assert.match(emptyIo.err, /--report 需要非空的 Markdown 文件路径/);
+
+    // 6. 报告路径不可写：交付结论保留，但回执带 reportError、退出码 1、stderr 有说明
+    const blocker = join(workDir, 'blocker.txt');
+    await writeFile(blocker, 'x', 'utf8');
+    const badIo = capture();
+    const badCode = await runCli(
+      ['deliver', '--plan', planPath, '--dry-run', '--report', join(blocker, 'nested', 'r.md'), '--json'],
+      { env, client: fakeClient, stdout: badIo.stdout, stderr: badIo.stderr },
+    );
+    assert.equal(badCode, 1);
+    const badJson = JSON.parse(badIo.out) as DeliverExecutionResult & { reportFile?: string; reportError?: string };
+    assert.equal(badJson.reportFile, undefined);
+    assert.equal(badJson.ok, true, '交付结论不受写报告失败影响');
+    assert.match(badJson.reportError ?? '', /写入报告/);
+    assert.match(badIo.err, /写入报告/);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

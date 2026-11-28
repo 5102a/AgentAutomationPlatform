@@ -14,12 +14,13 @@ import {
   buildDeliverTemplate,
   executeDeliverPlan,
   validateDeliverPlan,
+  writeDeliverReportFile,
 } from '../deliver-engine.ts';
 
 /**
  * `aap deliver` — 复杂任务（如前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收：
  * - `aap deliver init "<目标>" [--template fullstack|modular] [--out <plan.json>] [--json]`
- * - `aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--json]`
+ * - `aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--report <file.md>] [--json]`
  */
 export async function runDeliverCommand(
   ctx: CliContext,
@@ -82,6 +83,13 @@ export async function runDeliverCommand(
     throw new CliUsageError(`--timeout-ms 需要正整数，收到：${timeoutMs}`);
   }
 
+  // --report <file.md>：把结构化 Markdown 端到端交付报告落盘，dry-run 下同样生成计划预览报告。
+  // 取值在开跑前校验，避免整单交付跑完才因参数笔误报错。
+  const reportPath = flagString(args, 'report', 'Markdown 报告文件路径')?.trim();
+  if (args.flags.report !== undefined && !reportPath) {
+    throw new CliUsageError('--report 需要非空的 Markdown 文件路径，示例：--report ./deliver-report.md');
+  }
+
   const result = await executeDeliverPlan(ctx, validated.plan, validated.order, {
     dryRun: flagBool(args, 'dry-run', false),
     autoAccept: !flagBool(args, 'no-auto-accept', false),
@@ -92,6 +100,18 @@ export async function runDeliverCommand(
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   });
+
+  // 报告在交付结果确定后落盘。写盘失败不回滚已完成的交付，但要在回执里如实标出，
+  // 否则调用方会以为自己拿到了报告文件。
+  let reportFile: string | undefined;
+  let reportError: string | undefined;
+  if (reportPath) {
+    try {
+      reportFile = await writeDeliverReportFile(reportPath, result);
+    } catch (error) {
+      reportError = `交付已完成，但写入报告 ${reportPath} 失败：${error instanceof Error ? error.message : String(error)}`;
+    }
+  }
 
   const table = renderTable(
     ['节点', '状态', '任务 ID', '候选 SHA', '耗时(s)', '说明'],
@@ -122,7 +142,21 @@ export async function runDeliverCommand(
   } else if (!result.learnEnabled) {
     lines.push('自动沉淀经验：已关闭（--no-learn）');
   }
+  if (reportFile) {
+    lines.push(`交付报告：${reportFile}`);
+  } else if (reportError) {
+    lines.push(`交付报告：写入失败（${reportError}）`);
+  }
 
-  emitResult(ctx, result, lines.join('\n'));
+  const payload = {
+    ...result,
+    ...(reportFile ? { reportFile } : {}),
+    ...(reportError ? { reportError } : {}),
+  };
+  emitResult(ctx, payload, lines.join('\n'));
+  if (reportError) {
+    ctx.stderr.write(`${reportError}\n`);
+    return EXIT_ERROR;
+  }
   return result.ok ? EXIT_OK : EXIT_ERROR;
 }

@@ -48,7 +48,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--no-learn] [--dry-run] [--no-wait] [--json]
 aap deliver init "<复杂目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
-aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--json]
+aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--report <file.md>] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
@@ -86,6 +86,21 @@ aap workflow validate <file.json> [--json]
 `aap run` 与 `aap deliver` **默认**在任务收口后自动提炼经验（`aap run` 单任务收口或 `--scale` 胜出候选收口后提炼一条，`aap deliver` 提炼各节点与整单编排经验并回写正负反馈）。`--no-learn` 显式关闭；`--learn` 保留向后兼容，语义仍是开启。`--no-wait` 与 `--dry-run` 下任务尚未收口，自动跳过并在 JSON 里标注 `learn.skipped=true`。提炼失败不阻断交付，错误写入 `learn.error`。
 
 `--scale-strategy race` 在胜出候选出现后，会尽力对仍未收口的落败候选调用 `aap task cancel` 同一条服务端路径：回执 `cancelledLosers` 列出成功取消的任务 ID，`cancelledLoserErrors` 逐项记录取消失败的原因（不阻断胜出结果）；已进入 `review`/`failed`/`rejected` 的候选不会被取消。
+
+#### DAG 交付报告：`aap deliver --report <file.md>`
+
+`aap deliver --plan <plan.json> --report <file.md>` 在交付收口后把整单结果渲染成结构化 Markdown 报告并落盘（自动创建父目录），`--json` 回执额外带 `reportFile`（绝对路径）；不带 `--report` 时回执结构不变。
+
+| 报告章节 | 内容 |
+| --- | --- |
+| 概要 | 标题、总体结果、执行模式（实跑 / dry-run）、仓库与仓库根目录、基线提交、总耗时、节点成功数、沉淀经验条数 |
+| 拓扑顺序 | 实际调度的节点顺序（`a → b → c`） |
+| 节点明细 | 每个节点的 ID、状态（`delivered` / `review` / `failed` / `rejected` / `skipped` / `error` / `dry-run`，含是否自动验收）、`taskId`、`candidateSha`、耗时、改动文件、摘要或错误 |
+| 全部改动文件 | 跨节点去重后的完整文件列表 |
+| 集成合流与 finalVerify | 合流结果、基线、目标分支、合流后 HEAD、合流节点，以及每条验收命令的 `exitCode` 汇总表与逐条输出摘要（代码围栏） |
+| 沉淀经验 | 本次沉淀的经验条数，或 `--no-learn` 关闭说明 |
+
+报告文本不含时间戳与随机数，同一份执行结果始终渲染成同一份 Markdown，便于比对与 CI 快照回归；表格单元格内的 `|` 与换行会被转义，`finalVerify` 输出以代码围栏（检测到 ``` 时自动加长围栏）逐条附在命令汇总表之后，避免撑破表格。`--dry-run --report <file.md>` 同样生成「交付计划预览」报告（含各节点预览状态，标注未执行合流）。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `formatDeliverReportMarkdown` / `writeDeliverReportFile`。
 
 #### 记忆库噪声淘汰：`aap memory prune`
 
