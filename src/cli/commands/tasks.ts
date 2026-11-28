@@ -14,6 +14,7 @@ import {
 import type { CliContext } from '../context.ts';
 import { emitJson, emitResult, renderTable, shortId } from '../format.ts';
 import { buildTaskNextAction } from '../next-action.ts';
+import { collectTaskReport, renderTaskReportMarkdown, writeTaskReportFile } from '../task-report.ts';
 import { taskIdFromArgs } from '../task-id.ts';
 
 /**
@@ -495,6 +496,23 @@ export async function runTaskCommand(
     return;
   }
 
+  if (sub === 'report') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const outFile = flagString(args, 'out')?.trim();
+    const report = await collectTaskReport(ctx, id);
+    if (outFile) {
+      await writeTaskReportFile(outFile, report);
+      emitResult(
+        ctx,
+        { ...report, out: outFile },
+        `已生成端到端交付报告：${outFile}（${report.task.status} · v${report.task.version}）`,
+      );
+      return;
+    }
+    emitResult(ctx, report, renderTaskReportMarkdown(report));
+    return;
+  }
+
   if (sub === 'preview') {
     const id = await taskIdFromArgs(ctx, rest, requireArg);
     let version = flagInt(args, 'version');
@@ -651,7 +669,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、retry、wait、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、retry、wait、report、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
   );
 }
 

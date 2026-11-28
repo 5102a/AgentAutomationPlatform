@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -526,6 +526,39 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
     );
     assert.equal(saveRunCode, 0, saveRunIo.err);
     assert.equal(JSON.parse(saveRunIo.out).savedPreset?.name, 'auto-saved-demo');
+
+    // 7. aap task report --out 生成结构化 Markdown 端到端交付报告
+    const reportPath = join(workDir, 'delivery-report.md');
+    const reportClient = {
+      async getTask() { return makeFakeTaskDetail({ status: 'delivered', title: '端到端交付验收测试' }); },
+      async getTraceTree() {
+        return {
+          rootTaskId: '11111111-2222-3333-4444-555555555555',
+          truncated: false,
+          gaps: [],
+          nodes: [],
+          externalReceipts: [],
+          costSummary: { estimatedRoutingCostMinor: 0, ledgerSettledMinor: 0 },
+          executionSummary: { totalDurationMs: 4250, retryCount: 1, deferCount: 0, failedStepCount: 0, totalTokens: 1200, actualLlmCost: 0.02 },
+        };
+      },
+      async getTaskPreview() {
+        return { contentType: 'text/plain', bytes: new TextEncoder().encode('final deliverable content') };
+      },
+    } as unknown as AapClient;
+    const repIo = capture();
+    const repCode = await runCli(
+      ['task', 'report', '11111111-2222-3333-4444-555555555555', '--out', reportPath, '--json'],
+      { client: reportClient, stdout: repIo.stdout, stderr: repIo.stderr },
+    );
+    assert.equal(repCode, 0, repIo.err);
+    const repJson = JSON.parse(repIo.out) as { out: string; metrics: { totalDurationMs: number; totalTokens: number } };
+    assert.equal(repJson.out, reportPath);
+    assert.equal(repJson.metrics.totalDurationMs, 4250);
+    assert.equal(repJson.metrics.totalTokens, 1200);
+    const md = await readFile(reportPath, 'utf8');
+    assert.match(md, /AAP 端到端交付报告：端到端交付验收测试/);
+    assert.match(md, /final deliverable content/);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

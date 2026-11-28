@@ -84,6 +84,7 @@ aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [-
 aap task decide <taskId> --decision accept|reject [--version N] [--sha256 <hex>] [--json]
 aap task archive <taskId> | --status delivered,failed,rejected [--workflow <id>] [--dry-run] [--json]
 aap task preview <taskId> [--version N] [--out <filePath>] [--json]
+aap task report <taskId> [--out <report.md>] [--json]
 aap task wait <taskId> [--timeout-ms N] [--auto-accept] [--json]
 aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 ```

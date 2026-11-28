@@ -16,6 +16,7 @@ import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { buildTaskNextAction } from '../next-action.ts';
 import { normalizeRunSpec, readPreset, savePreset, type TaskRunSpec } from '../presets.ts';
+import { collectTaskReport, writeTaskReportFile } from '../task-report.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
 
 const exec = promisify(execFile);
@@ -438,12 +439,19 @@ export async function runEndToEndCommand(
   }
 
   const nextAction = buildTaskNextAction(detail);
+  const reportFile = flagString(args, 'report')?.trim();
+  if (reportFile) {
+    const report = await collectTaskReport(ctx, detail.task.id, detail);
+    await writeTaskReportFile(reportFile, report);
+  }
   const currentSteps = detail.steps.filter(s => s.version === detail.task.version);
   const output = {
     workflow: selectedWorkflowId,
     reasons: recommendationReasons,
     idempotencyKey,
     autoAccepted,
+    ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
+    ...(reportFile ? { reportFile } : {}),
     ...(previewSummary !== null ? { previewSummary } : {}),
     nextAction,
     detail,
@@ -455,6 +463,7 @@ export async function runEndToEndCommand(
       ['步骤', '状态', '尝试', '错误'],
       currentSteps.map(s => [s.key, s.status, String(s.attempt), s.error ? s.error.slice(0, 80) : '-']),
     ),
+    ...(reportFile ? [`\n交付报告已落盘：${reportFile}`] : []),
     ...(previewSummary ? ['\n交付物摘要：', previewSummary] : []),
     `\n下一步（${nextAction.kind}）：${nextAction.summary}`,
     ...nextAction.commands.map(cmd => `  $ ${cmd}`),

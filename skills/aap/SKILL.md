@@ -100,9 +100,10 @@ aap workflow list --json
 aap workflow show <workflowId> --json
 aap task submit --workflow <workflowId> --title "<标题>" --input '<JSON>' --wait --timeout-ms 300000 --json
 
-# 3. 观测、预览与验收
+# 3. 观测、预览、导出交付报告与验收
 aap status [taskId] --json
 aap task preview <taskId> --json
+aap task report <taskId> --out ./delivery-report.md --json
 aap task decide <taskId> --decision accept --json
 ```
 

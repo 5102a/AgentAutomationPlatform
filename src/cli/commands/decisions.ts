@@ -63,7 +63,19 @@ export async function runInbox(ctx: CliContext): Promise<void> {
         `  $ aap task preview ${shortId(t.id, 12)} --json && aap task decide ${shortId(t.id, 12)} --decision accept --json`),
     ] : []),
   ];
-  emitResult(ctx, inbox, lines.join('\n'));
+  const suggestedActions = [
+    ...inbox.pendingApprovals.map(a => ({
+      kind: 'approval' as const,
+      id: a.id,
+      command: `aap approval decide ${shortId(a.id, 12)} --decision approved --by cli-operator --json`,
+    })),
+    ...inbox.pendingReviews.map(t => ({
+      kind: 'review' as const,
+      id: t.id,
+      command: `aap task preview ${shortId(t.id, 12)} --json && aap task decide ${shortId(t.id, 12)} --decision accept --json`,
+    })),
+  ];
+  emitResult(ctx, { ...inbox, suggestedActions }, lines.join('\n'));
 }
 
 export async function runApprovalCommand(
