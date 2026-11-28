@@ -18,6 +18,17 @@ export interface TaskRunSpec {
   readonly autoAccept?: boolean;
   readonly timeoutMs?: number;
   readonly description?: string;
+  /**
+   * 固化在预设里的复杂 DAG 交付计划（`aap preset save --from-plan`）。
+   * 单任务预设不带该字段；DAG 计划预设通常只有 `deliverPlan`（外加 `title` / `description` 展示信息），
+   * 由 `aap deliver --preset <name>` 取出后再次 `validateDeliverPlan` 再执行。
+   */
+  readonly deliverPlan?: Record<string, unknown>;
+}
+
+/** 预设类型：单任务配方（aap run --preset）或 DAG 交付计划（aap deliver --preset）。 */
+export function presetKind(spec: TaskRunSpec): 'single' | 'dag' {
+  return spec.deliverPlan ? 'dag' : 'single';
 }
 
 export interface StoredPreset {
@@ -67,6 +78,17 @@ export function normalizeRunSpec(raw: unknown): TaskRunSpec {
   if (typeof obj.autoAccept === 'boolean') spec.autoAccept = obj.autoAccept;
   if (typeof obj.timeoutMs === 'number' && Number.isInteger(obj.timeoutMs) && obj.timeoutMs > 0) {
     spec.timeoutMs = obj.timeoutMs;
+  }
+  if (obj.deliverPlan !== undefined) {
+    if (!obj.deliverPlan || typeof obj.deliverPlan !== 'object' || Array.isArray(obj.deliverPlan)) {
+      throw new Error('deliverPlan 必须是 JSON 对象（即 aap deliver --plan 使用的交付计划）。');
+    }
+    spec.deliverPlan = obj.deliverPlan as Record<string, unknown>;
+  }
+  // 单任务预设用 goal/workflow 定位任务，DAG 计划预设用 deliverPlan 描述整单编排；
+  // 三者全缺的规格既不能派单也不是合法计划，按无效规格拒绝，避免存下一个「看似成功」的空预设。
+  if (!spec.goal && !spec.workflow && !spec.deliverPlan) {
+    throw new Error('任务规格必须至少提供 goal、workflow 或 deliverPlan 之一。');
   }
   return spec as TaskRunSpec;
 }

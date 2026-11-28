@@ -67,7 +67,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；收口后默认自动提炼经验）
-  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | --plan <plan.json> [--integrate] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
+  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | (--plan <plan.json> | --preset <name>) [--integrate] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
   batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
   repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
@@ -146,14 +146,21 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
     --no-learn 显式关闭（--learn 保留向后兼容，语义仍是开启）；--no-wait 与 --dry-run 下任务尚未收口，自动跳过并如实标注。
   - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
 `,
-  preset: `aap preset — 本机可复用泛任务预设管理
+  preset: `aap preset — 本机可复用泛任务预设管理（单任务配方 / DAG 交付计划）
 
 用法：
   aap preset list [--json]
   aap preset show <name> [--json]
   aap preset save <name> (--from <file.json> | --spec <json> | --spec-file <path|->) [--json]
+  aap preset save <name> --from-plan <plan.json|-> [--json]
   aap preset capture <name> --from-task <taskId> [--auto-accept] [--json]
   aap preset remove <name> [--json]
+
+说明：
+  - save 默认沉淀单任务配方（goal / workflow / paths / acceptance 等），用 aap run --preset <name> 复用。
+  - --from-plan 读取交付计划并经 validateDeliverPlan 校验后固化为 DAG 计划预设（list 标为「DAG计划」），
+    用 aap deliver --preset <name> 复用；它与 --from / --spec / --spec-file 互斥（同时传退出 2），
+    文件不可读或计划不合法同样退出 2。
 `,
   batch: `aap batch — 批量并发泛任务端到端交付
 
@@ -164,11 +171,13 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 
 用法：
   aap deliver init "<复杂需求目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
-  aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept]
+  aap deliver (--plan <plan.json|-> | --preset <name>) [--integrate] [--target-branch <branch>] [--no-auto-accept]
               [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3]
               [--report <file.md>] [--resume-from <prev-result.json>] [--json]
 
 说明：
+  - --plan <plan.json|-> 与 --preset <name> 二选一（同时传按用法错误退出 2）；--preset 读取 aap preset save --from-plan
+    固化的 deliverPlan 并再次经 validateDeliverPlan 校验后执行（预设不存在或不含 deliverPlan 同样退出 2）。
   - 按 dependsOn 拓扑并发调度，上游节点交付后自动将 candidateSha、改动文件与契约摘要注入下游节点；
   - 传 --integrate 在全部节点交付后按拓扑序自动安全 cherry-pick 合流至目标仓库并执行 finalVerify 验收命令；
   - 收口后默认自动提炼单节点与整单编排经验并回写记忆正负反馈；--no-learn 显式关闭（--learn 保留向后兼容）；

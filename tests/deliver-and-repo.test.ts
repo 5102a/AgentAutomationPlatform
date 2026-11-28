@@ -1671,6 +1671,153 @@ test('aap deliver --retries CLI：合法取值透传进重试循环，非法取�
   }
 });
 
+test('aap preset save --from-plan 与 aap deliver --preset：DAG 计划预设固化、复用与用法错误', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-preset-plan-'));
+  const env = {
+    ...process.env,
+    AAP_PRESETS_DIR: join(workDir, 'presets'),
+    AAP_MEMORY_FILE: join(workDir, 'memories.json'),
+    AAP_REPOSITORIES_FILE: join(workDir, 'repositories.json'),
+  };
+
+  try {
+    const plan = {
+      title: '预设 DAG 交付',
+      concurrency: 2,
+      nodes: [
+        { id: 'api', title: '接口层', goal: '实现 api 模块', workflow: 'agent.code-quick-fix.v1' },
+        { id: 'ui', title: '展示层', goal: '实现 ui 模块', workflow: 'agent.code-quick-fix.v1', dependsOn: ['api'] },
+      ],
+    };
+    const planPath = join(workDir, 'plan.json');
+    await writeFile(planPath, JSON.stringify(plan), 'utf8');
+
+    // 1. save --from-plan：校验后以 deliverPlan 存入，回执 kind=dag
+    const saveIo = capture();
+    const saveCode = await runCli(['preset', 'save', 'board-dag', '--from-plan', planPath, '--json'], {
+      env, stdout: saveIo.stdout, stderr: saveIo.stderr,
+    });
+    assert.equal(saveCode, 0, saveIo.err);
+    const saved = JSON.parse(saveIo.out) as {
+      kind: string;
+      spec: { deliverPlan: { nodes: unknown[]; title: string }; goal?: string };
+    };
+    assert.equal(saved.kind, 'dag');
+    assert.equal(saved.spec.deliverPlan.nodes.length, 2);
+    assert.equal(saved.spec.deliverPlan.title, '预设 DAG 交付');
+    assert.equal(saved.spec.goal, undefined, 'DAG 计划预设不应凭空带上 goal');
+
+    // 向后兼容：既有单任务预设照旧保存，类型标为 single
+    const singleIo = capture();
+    const singleCode = await runCli(
+      ['preset', 'save', 'quick-fix', '--spec', JSON.stringify({ goal: '修复空值校验', workflow: 'agent.code-quick-fix.v1' }), '--json'],
+      { env, stdout: singleIo.stdout, stderr: singleIo.stderr },
+    );
+    assert.equal(singleCode, 0, singleIo.err);
+    assert.equal((JSON.parse(singleIo.out) as { kind: string }).kind, 'single');
+
+    // 2. list / show 标注类型
+    const listIo = capture();
+    const listCode = await runCli(['preset', 'list', '--json'], { env, stdout: listIo.stdout, stderr: listIo.stderr });
+    assert.equal(listCode, 0, listIo.err);
+    const listed = JSON.parse(listIo.out) as { total: number; presets: { name: string; kind: string }[] };
+    assert.equal(listed.total, 2);
+    assert.deepEqual(listed.presets.map(p => [p.name, p.kind]), [['board-dag', 'dag'], ['quick-fix', 'single']]);
+
+    const showIo = capture();
+    const showCode = await runCli(['preset', 'show', 'board-dag', '--json'], { env, stdout: showIo.stdout, stderr: showIo.stderr });
+    assert.equal(showCode, 0, showIo.err);
+    const shown = JSON.parse(showIo.out) as { kind: string; spec: { deliverPlan: { nodes: { id: string }[] } } };
+    assert.equal(shown.kind, 'dag');
+    assert.deepEqual(shown.spec.deliverPlan.nodes.map(n => n.id), ['api', 'ui']);
+
+    // 3. deliver --preset --dry-run 执行：读预设计划并按拓扑预览，回执带 planPreset
+    const workflows: WorkflowInfo[] = [{
+      id: 'agent.code-quick-fix.v1', title: '快速修复', delivery: 'quick', inputSchema: {},
+    }];
+    const fakeClient = {
+      async listWorkflows() { return workflows; },
+      async createTask() { throw new Error('dry-run 不应派单'); },
+    } as unknown as AapClient;
+    const dryIo = capture();
+    const dryCode = await runCli(['deliver', '--preset', 'board-dag', '--dry-run', '--no-learn', '--json'], {
+      env, client: fakeClient, stdout: dryIo.stdout, stderr: dryIo.stderr,
+    });
+    assert.equal(dryCode, 0, dryIo.err);
+    const dryJson = JSON.parse(dryIo.out) as DeliverExecutionResult & { planPreset?: string };
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.planPreset, 'board-dag');
+    assert.deepEqual(dryJson.order, ['api', 'ui']);
+    assert.deepEqual(dryJson.nodes.map(n => n.status), ['dry-run', 'dry-run']);
+
+    // 4. 用法错误一律退出 2 且不派单
+    const cases: { argv: string[]; pattern: RegExp }[] = [
+      { argv: ['deliver', '--preset', 'board-dag', '--plan', planPath, '--json'], pattern: /--preset 与 --plan 不能同时指定/ },
+      { argv: ['deliver', '--preset', 'nope', '--json'], pattern: /未找到预设/ },
+      { argv: ['deliver', '--preset', 'quick-fix', '--json'], pattern: /不是 DAG 计划预设/ },
+      { argv: ['deliver', '--preset', '   ', '--json'], pattern: /--preset 需要非空的预设名称/ },
+      { argv: ['deliver', '--json'], pattern: /--plan|--preset/ },
+    ];
+    for (const { argv, pattern } of cases) {
+      const io = capture();
+      const code = await runCli(argv, { env, client: fakeClient, stdout: io.stdout, stderr: io.stderr });
+      assert.equal(code, 2, `${argv.join(' ')} 应退出 2：${io.err}`);
+      assert.match(io.err, pattern);
+    }
+
+    // 5. save --from-plan 的互斥与非法输入
+    const saveCases: { argv: string[]; pattern: RegExp }[] = [
+      {
+        argv: ['preset', 'save', 'bad', '--from-plan', planPath, '--spec', '{"goal":"x"}', '--json'],
+        pattern: /--from-plan 与 --from \/ --spec \/ --spec-file 不能同时指定/,
+      },
+      {
+        argv: ['preset', 'save', 'bad', '--from-plan', planPath, '--from', planPath, '--json'],
+        pattern: /不能同时指定/,
+      },
+      { argv: ['preset', 'save', 'bad', '--from-plan', join(workDir, 'nope.json'), '--json'], pattern: /无法读取交付计划/ },
+      { argv: ['preset', 'save', 'bad', '--from-plan', '   ', '--json'], pattern: /--from-plan 需要非空的交付计划文件路径/ },
+    ];
+    for (const { argv, pattern } of saveCases) {
+      const io = capture();
+      const code = await runCli(argv, { env, stdout: io.stdout, stderr: io.stderr });
+      assert.equal(code, 2, `${argv.join(' ')} 应退出 2：${io.err}`);
+      assert.match(io.err, pattern);
+    }
+
+    const invalidPlan = join(workDir, 'invalid-plan.json');
+    await writeFile(invalidPlan, JSON.stringify({ nodes: [{ id: 'a', goal: 'A', dependsOn: ['missing'] }] }), 'utf8');
+    const invalidIo = capture();
+    const invalidCode = await runCli(['preset', 'save', 'bad', '--from-plan', invalidPlan, '--json'], {
+      env, stdout: invalidIo.stdout, stderr: invalidIo.stderr,
+    });
+    assert.equal(invalidCode, 2);
+    assert.match(invalidIo.err, /交付计划不合法/);
+    // 非法计划不得落盘成预设
+    const afterIo = capture();
+    await runCli(['preset', 'list', '--json'], { env, stdout: afterIo.stdout, stderr: afterIo.stderr });
+    assert.equal((JSON.parse(afterIo.out) as { total: number }).total, 2, '失败的 save 不应留下预设备份');
+
+    // 6. 空规格预设被拒绝（normalizeRunSpec 新校验），既有带 goal 的预设不受影响
+    const emptyIo = capture();
+    const emptyCode = await runCli(['preset', 'save', 'empty-one', '--spec', '{}', '--json'], {
+      env, stdout: emptyIo.stdout, stderr: emptyIo.stderr,
+    });
+    assert.equal(emptyCode, 2);
+    assert.match(emptyIo.err, /goal、workflow 或 deliverPlan/);
+
+    // 7. aap run --preset 指向 DAG 计划预设时明确指路到 aap deliver
+    const runIo = capture();
+    const runCode = await runCli(['run', '--preset', 'board-dag', '--dry-run', '--json'], {
+      env, client: fakeClient, stdout: runIo.stdout, stderr: runIo.stderr,
+    });
+    assert.equal(runCode, 2);
+    assert.match(runIo.err, /aap deliver --preset board-dag/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
+  }
+});
+
 test('integrateDeliverResults：遇脏工作区安全拒绝', async () => {  const workDir = await mkdtemp(join(tmpdir(), 'aap-dirty-int-'));
   try {
     await exec('git', ['init', workDir], { windowsHide: true });

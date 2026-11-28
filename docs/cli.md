@@ -49,9 +49,10 @@ aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--no-learn] [--dry-run] [--no-wait] [--json]
 aap deliver init "<复杂目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
 aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>] [--json]
+aap deliver --preset <name> [同上选项] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
-aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
+aap preset list | show <name> | save <name> (--from <file.json> | --spec <json> | --from-plan <plan.json|->) | capture <name> --from-task <taskId> | remove <name> [--json]
 aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | learn --from-task <taskId> | search "<目标>" | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold <0.5..0.95>] [--dry-run] | remove <id> [--json]
 aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
@@ -193,6 +194,28 @@ JSON 回执新增 `resumedNodes`（拓扑序的复用节点 ID 列表，无复�
 | `--dry-run` | 不派单，因此永远只尝试 1 次，回执不含 `attempts` |
 
 回执每个节点新增 `attempts`（实际尝试次数，`1` 表示首次成功，`--resume-from` 复用的节点原样保留上一轮数字）；Markdown 报告与终端表格仅在 `attempts > 1` 时标注「（N次尝试）」。中间失败尝试不写入自动学习输入，只有终态进入经验沉淀。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `buildDeliverRetryHint` / `executeDeliverPlan`。
+
+#### DAG 交付计划固化与复用：`aap preset save --from-plan` / `aap deliver --preset <name>`
+
+复杂 DAG 计划可以先沉淀成预设，重复派单时不必再带一份 JSON 文件：
+
+```bash
+aap preset save fullstack-board --from-plan ./.local/plans/board.json --json   # 校验后固化为 DAG 计划预设
+aap preset list --json                                                         # 该预设类型显示为「DAG计划」
+aap deliver --preset fullstack-board --dry-run --json                          # 预览
+aap deliver --preset fullstack-board --integrate --json                        # 实跑
+```
+
+| 维度 | 规则 |
+| --- | --- |
+| 存入内容 | `--from-plan` 读取计划后先经 `validateDeliverPlan` 校验，存入 `TaskRunSpec.deliverPlan`（已归一化的合法 `DeliverPlan`）；`-` 表示从 stdin 读取 |
+| 预设类型 | 带 `deliverPlan` 的预设标为「DAG计划」，其余仍为「单任务」；`aap preset list` 表格与 `--json` 回执的 `kind`（`single` / `dag`）标注类型，`aap preset show` 回执同样带 `kind` |
+| 规格校验 | `normalizeRunSpec` 要求至少提供 `goal`、`workflow` 或 `deliverPlan` 之一；`deliverPlan` 必须是 JSON 对象。既有全部单任务预设不受影响 |
+| 互斥 | `--from-plan` 与 `--from` / `--spec` / `--spec-file` 同时传按用法错误退出 `2`；文件不可读、非 JSON 或 DAG 不合法同样退出 `2`（计划必须在保存时就合法，不等到派单才炸） |
+| 执行 | `aap deliver --preset <name>` 取出 `deliverPlan` 后**再次** `validateDeliverPlan`，其余选项与 `--plan` 完全一致；`--json` 回执额外带 `planPreset` |
+| 错误 | `--preset` 与 `--plan` 同时传、预设不存在、或预设不含 `deliverPlan`（单任务配方误用）一律用法错误退出 `2` |
+
+`aap run --preset` 只接受单任务配方：指向 DAG 计划预设时会直接提示改用 `aap deliver --preset <name>`。实现见 [presets.ts](../src/cli/presets.ts) 的 `normalizeRunSpec` / `presetKind` 与 [deliver.ts](../src/cli/commands/deliver.ts)。
 
 #### 记忆库噪声淘汰：`aap memory prune`
 

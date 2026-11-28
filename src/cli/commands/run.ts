@@ -420,6 +420,12 @@ export async function runEndToEndCommand(
     if (!stored) {
       throw new CliUsageError(`未找到预设：${presetName}。请先运行 aap preset list 查看。`);
     }
+    // DAG 计划预设没有单任务目标，只有 deliverPlan；直接指到正确的复用入口，别让用户看到泛化的「缺少目标」。
+    if (stored.spec.deliverPlan && !stored.spec.goal && !stored.spec.workflow) {
+      throw new CliUsageError(
+        `预设 ${presetName} 是 DAG 计划预设，请改用 aap deliver --preset ${presetName} 复用。`,
+      );
+    }
     loadedSpec = stored.spec;
   } else if (specPath) {
     try {

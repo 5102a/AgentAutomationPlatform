@@ -10,6 +10,7 @@ import {
 } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_ERROR, EXIT_OK, renderTable, shortId } from '../format.ts';
+import { readPreset } from '../presets.ts';
 import { detectWorkspaceContext } from './run.ts';
 import {
   buildDeliverTemplate,
@@ -24,7 +25,7 @@ import {
 /**
  * `aap deliver` — 复杂任务（如前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收：
  * - `aap deliver init "<目标>" [--template fullstack|modular] [--out <plan.json>] [--json]`
- * - `aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--report <file.md>] [--resume-from <prev-result.json>] [--json]`
+ * - `aap deliver (--plan <plan.json|-> | --preset <name>) [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--report <file.md>] [--resume-from <prev-result.json>] [--json]`
  */
 export async function runDeliverCommand(
   ctx: CliContext,
@@ -54,28 +55,58 @@ export async function runDeliverCommand(
     return EXIT_OK;
   }
 
-  const planPath = flagString(args, 'plan')?.trim() || (action && !action.startsWith('--') ? action : undefined);
-  if (!planPath) {
-    throw new CliUsageError(
-      '必须通过 --plan <plan.json|-> 指定交付计划，或运行 aap deliver init "<目标>" 生成模板。',
-    );
+  // --preset <name>：直接复用 `aap preset save --from-plan` 固化的 DAG 交付计划。
+  const presetName = flagString(args, 'preset')?.trim();
+  if (args.flags.preset !== undefined && !presetName) {
+    throw new CliUsageError('--preset 需要非空的预设名称，示例：--preset fullstack-delivery');
+  }
+  const explicitPlanPath = flagString(args, 'plan')?.trim();
+  const positionalPlanPath = action && !action.startsWith('--') ? action : undefined;
+  const planPath = explicitPlanPath || positionalPlanPath;
+  if (presetName && planPath) {
+    throw new CliUsageError('--preset 与 --plan 不能同时指定：请择一提供 DAG 交付计划来源。');
   }
 
   let rawParsed: unknown;
-  try {
-    const rawText = planPath === '-'
-      ? (ctx.stdin ? await ctx.stdin() : '')
-      : await readFile(planPath, 'utf8');
-    rawParsed = JSON.parse(rawText);
-  } catch (error) {
-    throw new CliUsageError(`无法读取交付计划 ${planPath}：${error instanceof Error ? error.message : String(error)}`);
+  let planSource: string;
+  if (presetName) {
+    const found = await readPreset(presetName, ctx.env);
+    if (!found) {
+      throw new CliUsageError(`未找到预设：${presetName}。运行 aap preset list 查看已有预设。`);
+    }
+    if (!found.spec.deliverPlan) {
+      throw new CliUsageError(
+        `预设 ${presetName} 不是 DAG 计划预设（缺少 deliverPlan）。改用 aap run --preset ${presetName}，或用 aap preset save ${presetName} --from-plan <plan.json> 覆盖为交付计划。`,
+      );
+    }
+    rawParsed = found.spec.deliverPlan;
+    planSource = `预设 ${presetName}（${found.file}）`;
+  } else {
+    if (!planPath) {
+      throw new CliUsageError(
+        '必须通过 --plan <plan.json|-> 指定交付计划，或 --preset <name> 复用已固化预设，或运行 aap deliver init "<目标>" 生成模板。',
+      );
+    }
+    try {
+      const rawText = planPath === '-'
+        ? (ctx.stdin ? await ctx.stdin() : '')
+        : await readFile(planPath, 'utf8');
+      rawParsed = JSON.parse(rawText);
+    } catch (error) {
+      throw new CliUsageError(`无法读取交付计划 ${planPath}：${error instanceof Error ? error.message : String(error)}`);
+    }
+    planSource = planPath;
   }
 
   let validated;
   try {
     validated = validateDeliverPlan(rawParsed);
   } catch (error) {
-    throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    throw new CliUsageError(
+      presetName
+        ? `预设 ${presetName} 中的交付计划不合法：${error instanceof Error ? error.message : String(error)}`
+        : (error instanceof Error ? error.message : String(error)),
+    );
   }
 
   const concurrency = flagInt(args, 'concurrency');
@@ -164,6 +195,7 @@ export async function runDeliverCommand(
 
   const lines = [
     `DAG 端到端交付${result.dryRun ? '（dry-run）' : ''}：${result.title}（${result.ok ? '成功' : '失败'}）`,
+    ...(presetName ? [`计划来源：${planSource}`] : []),
     `仓库：${result.repository} | 拓扑：${result.order.join(' -> ')}`,
     table,
   ];
@@ -190,6 +222,7 @@ export async function runDeliverCommand(
 
   const payload = {
     ...result,
+    ...(presetName ? { planPreset: presetName } : {}),
     ...(reportFile ? { reportFile } : {}),
     ...(reportError ? { reportError } : {}),
   };
