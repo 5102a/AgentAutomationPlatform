@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 import { CliUsageError, flagBool, flagNonNegativeInt, parseArgv } from '../args.ts';
@@ -195,7 +196,12 @@ async function readJsonSafe<T>(filePath: string): Promise<T | null> {
 }
 
 async function runServiceStatus(ctx: CliContext): Promise<number> {
-  const hostRoot = resolve(ctx.env.AAP_LAUNCHER_ROOT?.trim() || ctx.env.AAP_HOST_ROOT?.trim() || resolveRepoRoot(ctx.env));
+  let hostRoot = resolve(ctx.env.AAP_LAUNCHER_ROOT?.trim() || ctx.env.AAP_HOST_ROOT?.trim() || resolveRepoRoot(ctx.env));
+  if (!ctx.env.AAP_LAUNCHER_ROOT?.trim() && !ctx.env.AAP_HOST_ROOT?.trim()
+    && !existsSync(join(hostRoot, '.local', 'service'))
+    && (existsSync(join(process.cwd(), '.local', 'service')) || existsSync(join(process.cwd(), '.local', 'releases')))) {
+    hostRoot = resolve(process.cwd());
+  }
   const apiUrl = (ctx.env.AAP_API_URL?.trim() || `http://127.0.0.1:${ctx.env.AAP_PORT?.trim() || '8786'}`).replace(/\/+$/, '');
   const [current, active] = await Promise.all([
     readJsonSafe<{ instanceId?: string; pid?: number }>(join(hostRoot, '.local', 'service', 'current.json')),
