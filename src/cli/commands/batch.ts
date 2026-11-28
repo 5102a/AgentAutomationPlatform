@@ -18,17 +18,19 @@ interface BatchItemResult {
   readonly workflow?: string;
   readonly taskId?: string;
   readonly status?: string;
+  readonly durationMs?: number;
   readonly autoAccepted?: boolean;
   readonly nextAction?: unknown;
   readonly error?: string;
 }
 
 /**
- * `aap batch --from <tasks.json|-> [--concurrency N] [--auto-accept] [--no-wait] [--dry-run] [--json]`
+ * `aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]`
  *
  * 面向多任务并行端到端交付的批量编排入口：
  * - 单条任务失败隔离，不中断其余并发任务；
- * - 统一返回汇总指标与每条任务的 taskId / status / nextAction。
+ * - 支持高达 30 路并发，充分释放 DeepSeek v4.1 Flash 高并发吞吐；
+ * - 统一返回汇总指标与每条任务的 taskId / status / durationMs / nextAction。
  */
 export async function runBatchCommand(
   ctx: CliContext,
@@ -40,8 +42,8 @@ export async function runBatchCommand(
   }
 
   const concurrency = flagInt(args, 'concurrency') ?? 3;
-  if (concurrency < 1 || concurrency > 10) {
-    throw new CliUsageError(`--concurrency 必须在 1..10 之间，收到：${concurrency}`);
+  if (concurrency < 1 || concurrency > 30) {
+    throw new CliUsageError(`--concurrency 必须在 1..30 之间，收到：${concurrency}`);
   }
   const timeoutMs = flagInt(args, 'timeout-ms') ?? 600_000;
   if (timeoutMs <= 0) {
@@ -86,6 +88,7 @@ export async function runBatchCommand(
     throw new CliUsageError('当前 AAP 服务未注册任何可用工作流。');
   }
 
+  const startedAt = Date.now();
   const results: BatchItemResult[] = new Array(specs.length);
   let cursor = 0;
 
@@ -95,6 +98,7 @@ export async function runBatchCommand(
       cursor += 1;
       if (idx >= specs.length) return;
       const spec = specs[idx]!;
+      const itemStart = Date.now();
       try {
         const res = await executeSingleRunSpec(ctx, spec, {
           workflows,
@@ -112,6 +116,7 @@ export async function runBatchCommand(
           workflow: res.workflow,
           ...(res.id ? { taskId: res.id } : {}),
           status,
+          durationMs: Date.now() - itemStart,
           ...(res.autoAccepted !== undefined ? { autoAccepted: res.autoAccepted } : {}),
           ...(res.nextAction ? { nextAction: res.nextAction } : {}),
         };
@@ -122,6 +127,7 @@ export async function runBatchCommand(
           title: spec.title ?? spec.goal ?? `#${idx + 1}`,
           ...(spec.workflow ? { workflow: spec.workflow } : {}),
           status: 'error',
+          durationMs: Date.now() - itemStart,
           error: error instanceof Error ? error.message : String(error),
         };
       }
@@ -132,9 +138,11 @@ export async function runBatchCommand(
 
   const succeeded = results.filter(r => r.ok).length;
   const failed = results.length - succeeded;
+  const totalDurationMs = Date.now() - startedAt;
   const summary = {
     dryRun,
     concurrency,
+    totalDurationMs,
     total: results.length,
     succeeded,
     failed,

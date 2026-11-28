@@ -151,7 +151,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   batch: `aap batch — 批量并发泛任务端到端交付
 
 用法：
-  aap batch --from <tasks.json|-> [--concurrency 1..10] [--auto-accept] [--no-wait] [--dry-run] [--timeout-ms N] [--json]
+  aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--timeout-ms N] [--json]
 `,
   capabilities: `aap capabilities — Agent-First 一键能力发现（离线可用）
 
