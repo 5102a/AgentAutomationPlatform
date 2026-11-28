@@ -408,6 +408,55 @@ export async function runTaskCommand(
     return;
   }
 
+  if (sub === 'retry') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const current = await ctx.client.getTask(id);
+    const inputOverride = await readJsonObjectFlag(args, 'input', { required: false, stdin: ctx.stdin });
+    const goalOverride = await readJsonObjectFlag(args, 'goal', { required: false, stdin: ctx.stdin });
+    const mergedInput = inputOverride
+      ? ({ ...(current.task.input ?? {}), ...inputOverride } as JsonObject)
+      : current.task.input;
+    const mergedGoal = goalOverride
+      ? ({ ...(current.task.goal ?? {}), ...goalOverride } as unknown as GoalSpec)
+      : (current.task.goal ?? undefined);
+    const replanned = await ctx.client.replanTask(id, {
+      version: current.task.version,
+      input: mergedInput,
+      ...(mergedGoal ? { goal: mergedGoal } : {}),
+    });
+    const wait = flagBool(args, 'wait', false);
+    if (!wait) {
+      emitResult(
+        ctx,
+        { id, previousVersion: current.task.version, version: replanned.version, nextAction: buildTaskNextAction({ ...current, task: { ...current.task, version: replanned.version, status: 'queued' } }) },
+        `已一键重试任务 ${id}：v${current.task.version} → v${replanned.version}（已重新入队）。`,
+      );
+      return;
+    }
+    const waitTimeoutMs = flagInt(args, 'timeout-ms');
+    if (waitTimeoutMs !== undefined && waitTimeoutMs <= 0) {
+      throw new CliUsageError(`--timeout-ms 需要正整数，收到：${waitTimeoutMs}`);
+    }
+    let detail = await waitForTaskTerminal(ctx, id, waitTimeoutMs);
+    let autoAccepted = false;
+    if (flagBool(args, 'auto-accept', false) && detail.task.status === 'review' && detail.delivery?.sha256) {
+      await ctx.client.decideTask(detail.task.id, {
+        version: detail.task.version,
+        sha256: detail.delivery.sha256,
+        decision: 'accept',
+      });
+      autoAccepted = true;
+      detail = await ctx.client.getTask(detail.task.id);
+    }
+    const nextAction = buildTaskNextAction(detail);
+    emitResult(
+      ctx,
+      { id, previousVersion: current.task.version, version: detail.task.version, autoAccepted, nextAction, detail },
+      `${formatTaskDetail(detail)}${autoAccepted ? '\n（已自动验收）' : ''}`,
+    );
+    return;
+  }
+
   if (sub === 'replan') {
     const id = await taskIdFromArgs(ctx, rest, requireArg);
     const detail = await ctx.client.getTask(id);
@@ -576,7 +625,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、retry、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
   );
 }
 

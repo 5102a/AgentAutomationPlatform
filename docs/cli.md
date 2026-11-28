@@ -45,7 +45,8 @@ node --env-file-if-exists=.env dist/cli/index.js status
 ### 1. 平台状态与工作流发现
 
 ```text
-aap run "<目标描述>" [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--auto-accept] [--dry-run] [--no-wait] [--json]
+aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--auto-accept] [--dry-run] [--no-wait] [--json]
+aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | remove <name> [--json]
 aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
@@ -74,6 +75,7 @@ aap task trace <taskId> [--max-depth N] [--max-nodes N] [--json]
 aap task routing <taskId> --project <projectId> [--json]
 aap task rerun-plan <taskId> [--from-version N] [--json]
 aap task rerun <taskId> [--from-version N] [--json]
+aap task retry <taskId> [--input <json>] [--goal <json>] [--wait] [--auto-accept] [--json]
 aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [--goal <json>] [--json]
 aap task decide <taskId> --decision accept|reject [--version N] [--sha256 <hex>] [--json]
 aap task archive <taskId> | --status delivered,failed,rejected [--workflow <id>] [--dry-run] [--json]

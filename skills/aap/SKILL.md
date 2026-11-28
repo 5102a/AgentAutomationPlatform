@@ -80,8 +80,13 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 # 0. 先预览自动推荐的工作流与构造的输入（不实际派单）
 aap run "<目标描述>" --dry-run --json
 
-# 1. 一键派单并等待进入待验收/终态（需要自动收口时加 --auto-accept）
+# 1. 一键派单并等待进入待验收/终态（支持 --preset / --spec 复用高频配方，需要自动收口时加 --auto-accept）
 aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过" --json
+aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
+aap run --preset weekly-audit --json
+
+# 2. 失败任务一键重试升级（自动合并覆盖参数并可选等待自动验收）
+aap task retry <taskId> --wait --json
 
 # 2. 或按需显式走细粒度分步闭环
 aap workflow recommend "<目标描述>" --local --json

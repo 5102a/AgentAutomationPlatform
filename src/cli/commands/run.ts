@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { readFile } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { waitForTaskOutcome, type GoalSpec, type JsonObject, type TaskDetail } from '@aap/sdk';
@@ -14,6 +15,7 @@ import {
 import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { buildTaskNextAction } from '../next-action.ts';
+import { normalizeRunSpec, readPreset, type TaskRunSpec } from '../presets.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
 
 const exec = promisify(execFile);
@@ -116,28 +118,62 @@ export async function runEndToEndCommand(
   positionals: readonly string[],
   args: ParsedArgs,
 ): Promise<void> {
-  const goalText = positionals.join(' ').trim() || flagString(args, 'goal-text')?.trim() || '';
+  // 支持通过 --preset <name> 或 --spec <file|-> 加载可复用泛任务规格
+  let loadedSpec: TaskRunSpec = {};
+  const presetName = flagString(args, 'preset')?.trim();
+  const specPath = flagString(args, 'spec')?.trim();
+  if (presetName && specPath) {
+    throw new CliUsageError('--preset 与 --spec 不可同时指定。');
+  }
+  if (presetName) {
+    const stored = await readPreset(presetName, ctx.env);
+    if (!stored) {
+      throw new CliUsageError(`未找到预设：${presetName}。请先运行 aap preset list 查看。`);
+    }
+    loadedSpec = stored.spec;
+  } else if (specPath) {
+    try {
+      const rawText = specPath === '-'
+        ? (ctx.stdin ? await ctx.stdin() : '')
+        : await readFile(specPath, 'utf8');
+      loadedSpec = normalizeRunSpec(JSON.parse(rawText));
+    } catch (error) {
+      throw new CliUsageError(`无法读取任务规格 ${specPath}：${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  const goalText = positionals.join(' ').trim() || flagString(args, 'goal-text')?.trim() || loadedSpec.goal || '';
   if (!goalText) {
-    throw new CliUsageError('请提供任务目标描述。示例：aap run "修复边界校验并补充单测" --json');
+    throw new CliUsageError('请提供任务目标描述，或通过 --preset / --spec 指定任务规格。示例：aap run "修复边界校验并补充单测" --json');
   }
 
   const dryRun = flagBool(args, 'dry-run', false);
   const noWait = flagBool(args, 'no-wait', false);
-  const autoAccept = flagBool(args, 'auto-accept', false);
-  const timeoutMs = flagInt(args, 'timeout-ms') ?? 600_000;
+  const autoAccept = flagBool(args, 'auto-accept', loadedSpec.autoAccept ?? false);
+  const timeoutMs = flagInt(args, 'timeout-ms') ?? loadedSpec.timeoutMs ?? 600_000;
   if (timeoutMs <= 0) {
     throw new CliUsageError(`--timeout-ms 需要正整数，收到：${timeoutMs}`);
   }
 
-  const explicitWorkflow = flagString(args, 'workflow')?.trim();
-  const explicitRepo = flagString(args, 'repo')?.trim();
-  const explicitBaseCommit = flagString(args, 'base-commit')?.trim();
+  const explicitWorkflow = flagString(args, 'workflow')?.trim() || loadedSpec.workflow;
+  const explicitRepo = flagString(args, 'repo')?.trim() || loadedSpec.repo;
+  const explicitBaseCommit = flagString(args, 'base-commit')?.trim() || loadedSpec.baseCommit;
   const pathsRaw = flagString(args, 'paths')?.trim();
-  const explicitPaths = pathsRaw ? pathsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+  const explicitPaths = pathsRaw
+    ? pathsRaw.split(',').map(s => s.trim()).filter(Boolean)
+    : loadedSpec.paths;
   const acceptanceRaw = flagString(args, 'acceptance')?.trim();
-  const acceptanceList = acceptanceRaw ? acceptanceRaw.split(/[;；]/).map(s => s.trim()).filter(Boolean) : [];
-  const extraInput = await readJsonObjectFlag(args, 'input', { required: false, stdin: ctx.stdin });
-  const explicitGoal = await readJsonObjectFlag(args, 'goal', { required: false, stdin: ctx.stdin });
+  const acceptanceList = acceptanceRaw
+    ? acceptanceRaw.split(/[;；]/).map(s => s.trim()).filter(Boolean)
+    : [...(loadedSpec.acceptance ?? [])];
+  const cliExtraInput = await readJsonObjectFlag(args, 'input', { required: false, stdin: ctx.stdin });
+  const extraInput: JsonObject | undefined = loadedSpec.input || cliExtraInput
+    ? ({ ...(loadedSpec.input ?? {}), ...(cliExtraInput ?? {}) } as JsonObject)
+    : undefined;
+  const cliExplicitGoal = await readJsonObjectFlag(args, 'goal', { required: false, stdin: ctx.stdin });
+  const explicitGoal: JsonObject | undefined = loadedSpec.goalSpec || cliExplicitGoal
+    ? ({ ...(loadedSpec.goalSpec ?? {}), ...(cliExplicitGoal ?? {}) } as JsonObject)
+    : undefined;
 
   const [workflows, workspace] = await Promise.all([
     ctx.client.listWorkflows(ctx.signal),
@@ -166,6 +202,7 @@ export async function runEndToEndCommand(
   }
 
   const title = flagString(args, 'title')?.trim()
+    || loadedSpec.title
     || (goalText.length > 60 ? `${goalText.slice(0, 57)}...` : goalText);
   const input = buildAutoInput(selectedWorkflowId, goalText, workspace, {
     ...(explicitRepo ? { explicitRepo } : {}),

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TaskDetail, TaskSummary, WorkflowInfo } from '@aap/sdk';
 import type { AapClient } from '../src/cli/context.ts';
@@ -246,4 +249,114 @@ test('aap workflow recommend --local 与 aap task list --search --limit', async 
   });
   assert.equal(realBatchCode, 0, realBatchIo.err);
   assert.deepEqual(archivedCalls, ['aaaa0000-0000-0000-0000-000000000001']);
+});
+
+test('aap preset 全生命周期、aap run --preset / --spec 与 aap task retry --wait --auto-accept', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-preset-test-'));
+  const presetsDir = join(workDir, 'presets');
+  const specFile = join(workDir, 'task-spec.json');
+  const env = { ...process.env, AAP_PRESETS_DIR: presetsDir };
+  const workflows: WorkflowInfo[] = [
+    { id: 'agent.general-delivery.v1', title: '泛任务端到端交付', inputSchema: {}, goalSchema: {} },
+    { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
+  ];
+
+  try {
+    // 1. aap preset save -> list -> show
+    const saveIo = capture();
+    const saveCode = await runCli(
+      ['preset', 'save', 'weekly-report', '--spec', JSON.stringify({
+        workflow: 'agent.general-delivery.v1',
+        goal: '汇总本周交付与指标报告',
+        paths: ['docs/'],
+        acceptance: ['含数据表', '无错别字'],
+        autoAccept: true,
+      }), '--json'],
+      { env, stdout: saveIo.stdout, stderr: saveIo.stderr },
+    );
+    assert.equal(saveCode, 0, saveIo.err);
+
+    const listIo = capture();
+    const listCode = await runCli(['preset', 'list', '--json'], { env, stdout: listIo.stdout, stderr: listIo.stderr });
+    assert.equal(listCode, 0, listIo.err);
+    assert.equal(JSON.parse(listIo.out).total, 1);
+
+    const showIo = capture();
+    const showCode = await runCli(['preset', 'show', 'weekly-report', '--json'], { env, stdout: showIo.stdout, stderr: showIo.stderr });
+    assert.equal(showCode, 0, showIo.err);
+    assert.equal(JSON.parse(showIo.out).spec.workflow, 'agent.general-delivery.v1');
+
+    // 2. aap run --preset weekly-report --dry-run
+    const fakeClient = {
+      async listWorkflows() { return workflows; },
+    } as unknown as AapClient;
+    const presetRunIo = capture();
+    const presetRunCode = await runCli(['run', '--preset', 'weekly-report', '--dry-run', '--json'], {
+      env,
+      client: fakeClient,
+      stdout: presetRunIo.stdout,
+      stderr: presetRunIo.stderr,
+    });
+    assert.equal(presetRunCode, 0, presetRunIo.err);
+    const presetRunJson = JSON.parse(presetRunIo.out) as { workflow: string; request: { input: { allowedPaths: string[] }; goal: { acceptance: string[] } } };
+    assert.equal(presetRunJson.workflow, 'agent.general-delivery.v1');
+    assert.deepEqual(presetRunJson.request.input.allowedPaths, ['docs/']);
+    assert.deepEqual(presetRunJson.request.goal.acceptance, ['含数据表', '无错别字']);
+
+    // 3. aap run --spec <file.json> --dry-run
+    await writeFile(specFile, JSON.stringify({
+      goal: '修复空值校验',
+      paths: ['src/cli'],
+    }));
+    const specRunIo = capture();
+    const specRunCode = await runCli(['run', '--spec', specFile, '--dry-run', '--json'], {
+      env,
+      client: fakeClient,
+      stdout: specRunIo.stdout,
+      stderr: specRunIo.stderr,
+    });
+    assert.equal(specRunCode, 0, specRunIo.err);
+    assert.equal(JSON.parse(specRunIo.out).workflow, 'agent.code-quick-fix.v1');
+
+    // 4. aap preset remove
+    const rmIo = capture();
+    const rmCode = await runCli(['preset', 'remove', 'weekly-report', '--json'], { env, stdout: rmIo.stdout, stderr: rmIo.stderr });
+    assert.equal(rmCode, 0, rmIo.err);
+    assert.equal(JSON.parse(rmIo.out).removed, true);
+
+    // 5. aap task retry --wait --auto-accept
+    let version = 1;
+    let status: TaskDetail['task']['status'] = 'failed';
+    let replannedInput: unknown = null;
+    const retryClient = {
+      async getTask() { return makeFakeTaskDetail({ version, status }); },
+      async replanTask(_id: string, body: { version: number; input: unknown }) {
+        replannedInput = body.input;
+        version = body.version + 1;
+        status = 'review';
+        return { id: '11111111-2222-3333-4444-555555555555', version, status: 'queued' };
+      },
+      async *watchTaskEvents() {
+        yield { seq: 3, version: 2, kind: 'task.review', at: '2026-11-28T00:05:00Z', data: {} };
+      },
+      async decideTask() {
+        status = 'delivered';
+        return { id: '11111111-2222-3333-4444-555555555555', version: 2, status: 'delivered' };
+      },
+    } as unknown as AapClient;
+    const retryIo = capture();
+    const retryCode = await runCli(
+      ['task', 'retry', '11111111-2222-3333-4444-555555555555', '--input', '{"stageEffort":{"quick":"high"}}', '--wait', '--auto-accept', '--json'],
+      { client: retryClient, stdout: retryIo.stdout, stderr: retryIo.stderr },
+    );
+    assert.equal(retryCode, 0, retryIo.err);
+    const retryJson = JSON.parse(retryIo.out) as { previousVersion: number; version: number; autoAccepted: boolean; nextAction: { kind: string } };
+    assert.equal(retryJson.previousVersion, 1);
+    assert.equal(retryJson.version, 2);
+    assert.equal(retryJson.autoAccepted, true);
+    assert.equal(retryJson.nextAction.kind, 'done');
+    assert.deepEqual((replannedInput as { stageEffort?: { quick?: string } })?.stageEffort, { quick: 'high' });
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
 });

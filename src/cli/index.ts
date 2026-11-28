@@ -25,6 +25,7 @@ import { runMcpCommand } from './commands/mcp.ts';
 import { runUpdateCommand } from './commands/update.ts';
 import { runDoctorCommand } from './commands/doctor.ts';
 import { runEndToEndCommand } from './commands/run.ts';
+import { runPresetCommand } from './commands/presets.ts';
 import {
   runApprovalCommand,
   runContextCommand,
@@ -60,7 +61,8 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   -h, --help            查看帮助信息（可与具体命令域组合：aap task --help）
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
-  run "<目标>"          端到端泛任务交付统一入口（自动探测上下文、推荐工作流、等待与可选自动验收）
+  run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收）
+  preset                可复用泛任务预设库：list | show <name> | save <name> | remove <name>
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
   trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
@@ -118,15 +120,24 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   run: `aap run — Agent-First 端到端泛任务交付统一入口
 
 用法：
-  aap run "<目标描述>" [--workflow <id>] [--title <标题>] [--repo <path>] [--base-commit <sha>]
-                       [--paths <a,b>] [--acceptance <标准1;标准2>] [--input <json>] [--goal <json>]
-                       [--idempotency-key <uuid>] [--no-wait] [--timeout-ms <ms>]
-                       [--auto-accept] [--dry-run] [--json]
+  aap run ["<目标描述>"] [--preset <name> | --spec <file.json|->] [--workflow <id>] [--title <标题>]
+                         [--repo <path>] [--base-commit <sha>] [--paths <a,b>] [--acceptance <标准1;标准2>]
+                         [--input <json>] [--goal <json>] [--idempotency-key <uuid>]
+                         [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
 
 说明：
   - 省略 --workflow 时自动按目标描述推荐最匹配工作流；在 Git 仓库内自动探测 repository 与 baseCommit。
+  - 支持 --preset <name>（复用 aap preset save 沉淀的配方）或 --spec <file.json> 零转义派单。
   - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
   - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
+`,
+  preset: `aap preset — 本机可复用泛任务预设管理（离线可用）
+
+用法：
+  aap preset list [--json]
+  aap preset show <name> [--json]
+  aap preset save <name> (--from <file.json> | --spec <json> | --spec-file <path|->) [--json]
+  aap preset remove <name> [--json]
 `,
   doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证）
 
@@ -290,16 +301,17 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
   contexts: 'context',
   workers: 'worker',
   traces: 'trace',
+  presets: 'preset',
   obs: 'observability',
 };
 
 const CLI_DOMAINS = [
-  'run', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
+  'run', 'preset', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'preset', 'presets', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -440,6 +452,9 @@ export async function runCli(
       case 'run':
         await runEndToEndCommand(ctx, [action, ...rest].filter((v): v is string => Boolean(v)), parsed);
         return EXIT_OK;
+      case 'preset':
+      case 'presets':
+        return await runPresetCommand(ctx, action, rest, parsed);
       case 'health':
         await runHealth(ctx);
         return EXIT_OK;
