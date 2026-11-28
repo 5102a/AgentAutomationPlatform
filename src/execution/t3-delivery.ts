@@ -246,7 +246,10 @@ export function codeDeliveryCapabilities(options: {
       const projectId = await transport.register(worktree, label, signal);
       await save({ ...attempt, projectId });
       const launchPrompt = '读取当前工作树的 ' + inputName + '，按其任务和回执契约执行。'
-        + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : '');
+        + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : '')
+        + (stage === 'quick' || stage === 'develop'
+          ? ' 提交前务必核对 git diff --name-only 全部改动都在 allowedPaths 白名单内；若工作树通过 junction 挂载 node_modules，运行 pnpm 可加 PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false 或直接用 node 调用本地工具。'
+          : '');
       const totalCandidates = Math.max(1, t3Chain.length);
       let startedThreadId: string | undefined;
       let lastLaunchError: string | undefined;
