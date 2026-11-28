@@ -10,6 +10,7 @@ import { resolveServiceHostRoot } from '../src/cli/launcher.ts';
 import { buildTaskNextAction } from '../src/cli/next-action.ts';
 import { recommendWorkflows } from '../src/cli/workflow-recommender.ts';
 import { compileDeliveryCatalog } from '../src/delivery/composition.ts';
+import { acceptsDeliveryInput } from '../src/delivery/protocol.ts';
 import { readMergedWorkflowCatalog } from '../src/cli/workflow-store.ts';
 
 function capture() {
@@ -172,12 +173,25 @@ test('aap run：支持 --dry-run 预览推荐与 --auto-accept 端到端自动�
     { client: fakeClient, stdout: dryIo.stdout, stderr: dryIo.stderr },
   );
   assert.equal(dryCode, 0, dryIo.err);
-  const dryJson = JSON.parse(dryIo.out) as { dryRun: boolean; workflow: string; request: { input: { allowedPaths: string[] }; goal: { acceptance: string[] } } };
+  const dryJson = JSON.parse(dryIo.out) as { dryRun: boolean; workflow: string; request: { input: { repository: string; allowedPaths: string[] }; goal: { acceptance: string[] } } };
   assert.equal(dryJson.dryRun, true);
   assert.equal(dryJson.workflow, 'agent.code-quick-fix.v1');
   assert.deepEqual(dryJson.request.input.allowedPaths, ['src/cli']);
   assert.deepEqual(dryJson.request.goal.acceptance, ['单测通过', '类型检查通过']);
+  assert.equal(acceptsDeliveryInput(dryJson.request.input), true, '自动构造的 input 必须通过真实服务端 acceptsDeliveryInput 校验');
   assert.equal(createdPayload, null);
+
+  // 1b. 零参数（省略 --repo 与 --paths）的 --dry-run 也必须通过真实服务端 acceptsDeliveryInput 校验
+  const zeroArgIo = capture();
+  const zeroArgCode = await runCli(
+    ['run', '修复空值校验报错', '--dry-run', '--json'],
+    { client: fakeClient, stdout: zeroArgIo.stdout, stderr: zeroArgIo.stderr },
+  );
+  assert.equal(zeroArgCode, 0, zeroArgIo.err);
+  const zeroArgJson = JSON.parse(zeroArgIo.out) as { request: { input: { repository: string; allowedPaths: string[] } } };
+  assert.match(zeroArgJson.request.input.repository, /^[A-Za-z0-9._-]+$/);
+  assert.ok(!zeroArgJson.request.input.allowedPaths.includes('.'));
+  assert.equal(acceptsDeliveryInput(zeroArgJson.request.input), true, '零参数 aap run 生成的 input 必须直接满足 codeDeliveryInput 契约');
 
   // 2. --auto-accept 端到端派单 -> 等待 review -> 自动预览并 accept -> delivered
   const runIo = capture();
@@ -509,7 +523,7 @@ test('aap preset 全生命周期、aap run --preset / --spec 与 aap task retry 
     assert.equal(presetRunCode, 0, presetRunIo.err);
     const presetRunJson = JSON.parse(presetRunIo.out) as { workflow: string; request: { input: { allowedPaths: string[] }; goal: { acceptance: string[] } } };
     assert.equal(presetRunJson.workflow, 'agent.general-delivery.v1');
-    assert.deepEqual(presetRunJson.request.input.allowedPaths, ['docs/']);
+    assert.deepEqual(presetRunJson.request.input.allowedPaths, ['docs']);
     assert.deepEqual(presetRunJson.request.goal.acceptance, ['含数据表', '无错别字']);
 
     // 3. aap run --spec <file.json> --dry-run

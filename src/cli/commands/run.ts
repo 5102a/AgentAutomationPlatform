@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
+import { readdir, readFile, stat } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { promisify } from 'node:util';
 import { waitForTaskOutcome, type GoalSpec, type JsonObject, type TaskDetail } from '@aap/sdk';
@@ -26,30 +26,73 @@ export interface DetectedWorkspaceContext {
   readonly cwd: string;
   readonly isGitRepo: boolean;
   readonly repository: string;
+  readonly repoId: string;
   readonly baseCommit: string | null;
+  readonly defaultAllowedPaths: readonly string[];
+}
+
+const RESERVED_TOP_DIRS = new Set(['.git', '.local', '.agents', '.env', 'node_modules', 'dist', '.github']);
+const PREFERRED_TOP_DIRS = ['src', 'packages', 'tests', 'docs', 'skills', 'workflows', 'scripts', 'mcp'];
+
+function normalizeRepositoryId(raw: string): string {
+  const trimmed = raw.trim();
+  const base = /[\\/:]/.test(trimmed) ? basename(trimmed.replace(/[\\/]+$/, '')) : trimmed;
+  const sanitized = base.replace(/[^A-Za-z0-9._-]+/g, '-').replace(/^-+|-+$/g, '');
+  return sanitized || 'workspace';
+}
+
+async function detectDefaultAllowedPaths(repoRoot: string): Promise<string[]> {
+  try {
+    const entries = await readdir(repoRoot, { withFileTypes: true });
+    const dirNames = new Set(
+      entries
+        .filter(e => e.isDirectory() && !e.name.startsWith('.') && !RESERVED_TOP_DIRS.has(e.name.toLowerCase()) && /^[A-Za-z0-9._-]+$/.test(e.name))
+        .map(e => e.name),
+    );
+    const ordered: string[] = [];
+    for (const pref of PREFERRED_TOP_DIRS) {
+      if (dirNames.has(pref)) ordered.push(pref);
+    }
+    for (const name of [...dirNames].sort()) {
+      if (!ordered.includes(name) && ordered.length < 12) ordered.push(name);
+    }
+    return ordered.length > 0 ? ordered : ['src'];
+  } catch {
+    return ['src'];
+  }
 }
 
 export async function detectWorkspaceContext(cwd: string): Promise<DetectedWorkspaceContext> {
-  const resolvedCwd = resolve(cwd);
+  let targetDir = resolve(cwd);
+  const existsAsDir = await stat(targetDir).then(s => s.isDirectory(), () => false);
+  if (!existsAsDir) {
+    targetDir = resolve(process.cwd());
+  }
   try {
     const [{ stdout: topOut }, { stdout: headOut }] = await Promise.all([
-      exec('git', ['rev-parse', '--show-toplevel'], { cwd: resolvedCwd, windowsHide: true, timeout: 5000 }),
-      exec('git', ['rev-parse', 'HEAD'], { cwd: resolvedCwd, windowsHide: true, timeout: 5000 }),
+      exec('git', ['rev-parse', '--show-toplevel'], { cwd: targetDir, windowsHide: true, timeout: 5000 }),
+      exec('git', ['rev-parse', 'HEAD'], { cwd: targetDir, windowsHide: true, timeout: 5000 }),
     ]);
-    const repoRoot = topOut.trim() || resolvedCwd;
+    const repoRoot = topOut.trim() || targetDir;
     const sha = headOut.trim();
+    const defaultAllowedPaths = await detectDefaultAllowedPaths(repoRoot);
     return {
-      cwd: resolvedCwd,
+      cwd: targetDir,
       isGitRepo: true,
       repository: repoRoot,
+      repoId: normalizeRepositoryId(repoRoot),
       baseCommit: /^[a-f0-9]{40}$/i.test(sha) ? sha.toLowerCase() : null,
+      defaultAllowedPaths,
     };
   } catch {
+    const defaultAllowedPaths = await detectDefaultAllowedPaths(targetDir);
     return {
-      cwd: resolvedCwd,
+      cwd: targetDir,
       isGitRepo: false,
-      repository: resolvedCwd,
+      repository: targetDir,
+      repoId: normalizeRepositoryId(targetDir),
       baseCommit: null,
+      defaultAllowedPaths,
     };
   }
 }
@@ -68,17 +111,20 @@ function buildAutoInput(
   const base: Record<string, unknown> = {};
   const needsRepoFields = /^agent\./.test(workflowId);
   if (needsRepoFields) {
-    base.repository = options.explicitRepo || workspace.repository;
+    base.repository = options.explicitRepo ? normalizeRepositoryId(options.explicitRepo) : workspace.repoId;
     const sha = options.explicitBaseCommit || workspace.baseCommit;
     if (sha) base.baseCommit = sha;
-    base.allowedPaths = options.explicitPaths && options.explicitPaths.length > 0
-      ? [...options.explicitPaths]
-      : ['.'];
+    const sanitizedExplicit = options.explicitPaths
+      ?.map(p => p.trim().replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/\/+$/, ''))
+      .filter(p => p.length > 0 && p !== '.');
+    base.allowedPaths = sanitizedExplicit && sanitizedExplicit.length > 0
+      ? sanitizedExplicit
+      : [...workspace.defaultAllowedPaths];
     base.originalRequest = goalText;
   } else {
     base.prompt = goalText;
     base.originalRequest = goalText;
-    if (options.explicitRepo) base.repository = options.explicitRepo;
+    if (options.explicitRepo) base.repository = normalizeRepositoryId(options.explicitRepo);
   }
   return { ...base, ...(options.extraInput ?? {}) } as JsonObject;
 }
