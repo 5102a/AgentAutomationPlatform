@@ -6,6 +6,7 @@ import { test } from 'node:test';
 import type { TaskDetail, TaskSummary, WorkflowInfo } from '@aap/sdk';
 import type { AapClient } from '../src/cli/context.ts';
 import { runCli } from '../src/cli/index.ts';
+import { resolveServiceHostRoot } from '../src/cli/launcher.ts';
 import { buildTaskNextAction } from '../src/cli/next-action.ts';
 import { recommendWorkflows } from '../src/cli/workflow-recommender.ts';
 import { compileDeliveryCatalog } from '../src/delivery/composition.ts';
@@ -585,6 +586,26 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
     assert.equal(memRunJson.appliedMemories.length, 1);
     assert.equal(memRunJson.appliedMemories[0]?.id, addedMem.id);
     assert.match(memRunJson.request.input.originalRequest, /windowsHide: true/);
+
+    // 9. 独立安装版 CLI 缺少 .env 时，自动以含 .env 的当前工作目录作为宿主机运行根
+    const snapPlatform = join(workDir, 'updates', 'snapshots', 'v0.1.23', 'platform');
+    const snapLauncher = join(snapPlatform, 'scripts', 'windows.pyw');
+    const hostDir = join(workDir, 'host-repo');
+    const { mkdir } = await import('node:fs/promises');
+    await mkdir(join(snapPlatform, 'scripts'), { recursive: true });
+    await mkdir(hostDir, { recursive: true });
+    await writeFile(snapLauncher, '# stub\n');
+    await writeFile(join(hostDir, '.env'), 'AAP_PORT=8786\n');
+    const prevCwd = process.cwd();
+    try {
+      process.chdir(hostDir);
+      const cleanEnv = { ...process.env };
+      delete cleanEnv.AAP_LAUNCHER_ROOT;
+      const resolvedHost = resolveServiceHostRoot(snapLauncher, cleanEnv);
+      assert.equal(resolvedHost.toLowerCase(), hostDir.toLowerCase());
+    } finally {
+      process.chdir(prevCwd);
+    }
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

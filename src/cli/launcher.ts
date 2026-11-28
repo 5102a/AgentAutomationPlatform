@@ -70,7 +70,7 @@ function resolvePythonw(env: NodeJS.ProcessEnv): string {
   throw new Error('未找到 pythonw.exe，请设置 AAP_RSI_PYTHONW 指向绝对路径。');
 }
 
-function resolveServiceHostRoot(launcherPath: string, env: NodeJS.ProcessEnv): string {
+export function resolveServiceHostRoot(launcherPath: string, env: NodeJS.ProcessEnv): string {
   const configured = env.AAP_LAUNCHER_ROOT?.trim();
   if (configured) {
     if (!isAbsolute(configured) || !statSync(configured, { throwIfNoEntry: false })?.isDirectory()) {
@@ -86,6 +86,14 @@ function resolveServiceHostRoot(launcherPath: string, env: NodeJS.ProcessEnv): s
   if (basename(releases) === 'releases' && basename(local) === '.local'
     && /^[a-f0-9]{40}$/.test(basename(launcherRoot))) {
     return dirname(local);
+  }
+  // 独立安装的 CLI 位于 updates/snapshots/<release>/platform，无本地 .env/.local：
+  // 若当前工作目录包含 .env 或 .local/releases，则自动以此作为宿主机运行根。
+  if (!existsSync(join(launcherRoot, '.env'))) {
+    const cwd = process.cwd();
+    if (existsSync(join(cwd, '.env')) || existsSync(join(cwd, '.local', 'releases'))) {
+      return realpathSync(cwd);
+    }
   }
   return launcherRoot;
 }
@@ -189,7 +197,12 @@ export function createDefaultLauncherRunner(env: NodeJS.ProcessEnv = process.env
       // Python owns the wait deadline and the detached supervisor, while execFile waits for the receipt.
       return runCaptured(program, [launcherPath, ...args], {
         cwd: hostRoot,
-        env: { ...env, AAP_SERVICE_CLI_NODE: process.execPath, PYTHONUTF8: '1' },
+        env: {
+          ...env,
+          AAP_LAUNCHER_ROOT: hostRoot,
+          AAP_SERVICE_CLI_NODE: process.execPath,
+          PYTHONUTF8: '1',
+        },
         ...(controllerTimeout === undefined ? {} : { timeout: controllerTimeout }),
       });
     }
