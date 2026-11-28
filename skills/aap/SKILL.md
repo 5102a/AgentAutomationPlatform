@@ -99,11 +99,41 @@ aap memory compact --dry-run --json                      # 语义归并：同 sc
 
 ---
 
-## 四、AAP CLI（`aap`）任务闭环与运维诊断
+## 四、AAP CLI（`aap`）完整说明书与运维诊断
 
-面向脚本与 Agent 时**始终加 `--json`**。关键约束：
-- API 地址强制 `127.0.0.1`（禁止 `localhost`，否则 CLI 主动拒绝，退出码 `2`）。
-- 所有接受 `<taskId>` 的命令都支持完整 UUID 或 `aap status` / `aap task list` 中的 4 位以上十六进制短前缀。
+面向脚本与 Agent 时**始终加 `--json`**。任意命令域均可执行 `aap <命令域> --help` 获取该域完整参数说明。
+
+### 全局选项与稳定退出码
+- **全局选项**：`--api <url>`（默认 `AAP_API_URL` 或 `http://127.0.0.1:${AAP_PORT:-8786}`，**强制 `127.0.0.1`，禁止 `localhost`**）、`--ops-token <token>`（默认 `AAP_OPS_TOKEN`）、`--json`（纯 JSON 输出）、`-h, --help`（查看帮助）。
+- **退出码契约**：`0` 成功 ｜ `2` 参数/用法错误 ｜ `3` API 4xx ｜ `4` API 5xx/503 ｜ `5` 网络不可达 ｜ `1` 其它未知错误。
+- **任务短 ID**：所有接受 `<taskId>` 的命令都支持完整 UUID 或 `aap status` / `aap task list` 中的 4 位以上十六进制短前缀。
+
+### 全量命令域速查（24 个命令域全覆盖）
+
+| 分类 | 命令域与常用子命令 | 用途 |
+| --- | --- | --- |
+| **端到端交付** | `aap run "<目标>" [--preset\|--spec\|--workflow\|--paths\|--acceptance\|--scale N --scale-strategy best\|race\|--auto-accept\|--no-learn\|--dry-run]` | 单任务一站式端到端交付（自动探测 Git、推荐工作流、等待并提炼经验） |
+| | `aap deliver init "<目标>"` / `aap deliver (--plan <file> \| --preset <name>) [--integrate\|--retries 0..3\|--report <md>\|--resume-from <json>]` | 复杂多模块/前后端 DAG 编排、契约接力、安全合流与断点续跑 |
+| | `aap capabilities` | 离线一键发现全部工作流、预设、记忆库与 MCP 能力 |
+| | `aap repo list \| register [path] [--name <alias>] \| remove <name>` | 多项目 Git 仓库注册表（跨项目动态路由） |
+| | `aap preset list \| show \| save (--from\|--spec\|--from-plan) \| capture --from-task <id> \| remove` | 可复用单任务配方与 DAG 计划预设库 |
+| | `aap memory list \| add \| learn --from-task <id> \| search \| stats \| prune \| compact \| remove` | 跨会话自学习经验库（自动检索注入与正负反馈） |
+| **任务与协作** | `aap task list \| get \| submit \| retry \| wait \| report \| cancel \| archive \| unarchive \| delete \| tree \| trace \| replay \| rerun-plan \| rerun \| replan \| decide \| preview \| watch \| respond` | 任务全生命周期控制面与产物预览验收 |
+| | `aap workflow list [--local\|--all] \| show \| recommend "<目标>" \| enable \| disable \| scaffold \| validate \| add \| remove` | 两层工作流目录管理与意图推荐 |
+| | `aap status [taskId] [--watch\|-w] [--interval <ms>] [--limit N] [--all]` | 终端实时 Workflow 总览与步骤 DAG |
+| | `aap inbox` | 待我决定收件箱（待审批 + 待验收） |
+| | `aap approval list \| decide <approvalId> --decision approved\|rejected --by <actor>` | 人工审批管理 |
+| | `aap context list <taskId> \| get <contextId> \| write --scope task\|project ...` | 跨任务/项目共享上下文读写 |
+| **可观测与诊断** | `aap health` | 服务端健康探针与数据库迁移完整性 |
+| | `aap observability` | 任务分布、数据库连接池水位与最近失败摘要 |
+| | `aap trace list [--source workflow\|browser\|desktop\|all] \| analyze [--days N]` | 跨端（工作流 + Browser + Desktop）全量 Trace 聚合与根因分析 |
+| | `aap doctor [--fix]` | 本机全链路体检与自愈（Node/CLI/MCP/扩展/Helper/T3 实例一致性） |
+| **本机服务与 MCP** | `aap service status \| start \| stop \| restart \| check-config \| migrate`（仓内开发另含 `build\|test\|docs-check\|harness-check`） | 本机 AAP 服务生命周期与配置检查（Windows 全程无黑框隐藏链） |
+| | `aap worker list \| drain <workerId> \| reap` | 多 Worker 池观测、优雅排水与失联回收 |
+| | `aap mcp list \| config <name> \| install <name\|--all> [--client <agent\|all>] \| serve <name>` | 本机 MCP 目录、客户端配置安装与热重载入口 |
+| | `aap version [--local\|--all]` / `aap update [status\|check\|apply\|rollback]` | 全组件版本查看、GitHub Releases 一键热更新与回滚 |
+| **运维与发版** | `aap backup --out <dir>` / `aap restore --from <dir> --artifacts <dir>` | 隔离数据备份与恢复 |
+| | `aap release status \| pack \| verify \| activate \| rollback` | 本机不可变服务端发行管理（源码仓发版专用） |
 
 ### 标准派单与端到端交付闭环
 
