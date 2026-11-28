@@ -1,15 +1,25 @@
 ---
 name: aap
-description: AAP（Agent Automation Platform）产品使用指南：当需要使用 AAP Browser MCP（aap_browser_use 及其 browser_profiles/extract/inspect/task/trace 工具）、通过 aap CLI 派发/观测/验收工作流任务、选择启用或创建自定义本地 workflow，或执行 aap update 版本检查、一键升级与回滚时加载。
+description: AAP（Agent Automation Platform）产品使用指南：当需要使用 AAP Browser MCP（aap_browser_use：browser_profiles/extract/inspect/task/guide/trace）、AAP Computer Use MCP（aap_computer_use：desktop_windows/inspect/act/task/guide/trace）、通过 aap CLI 派发/观测/验收工作流任务、执行 aap doctor 体检、aap trace 跨端分析，或执行 aap update 版本检查、热更新与回滚时加载。
 ---
 
 # AAP 产品使用指南
 
-本 Skill 面向**跨项目使用 AAP 产品**（CLI + Browser MCP + 更新体系），不涉及修改 AAP 平台源码。
+本 Skill 面向**跨项目使用 AAP 产品**（CLI + Browser MCP + Computer Use MCP + 热更新体系），不涉及修改 AAP 平台源码。
 
 ---
 
-## 一、Browser MCP（`aap_browser_use`）精准路由
+## 一、Browser Use vs Computer Use 精准选型
+
+| 任务场景 | 优先选择 | 原因 |
+| --- | --- | --- |
+| 网页读取、表单填写、前端 UI 验收、登录态后台交互、网页录屏 | **`aap_browser_use`** | 直接走 Chrome 扩展 + CDP + DOM/无障碍快照，后台标签页执行不抢键鼠、更快更稳 |
+| 原生桌面应用（WinForms/WPF/Electron/微信/Excel/IDE/系统弹窗）、多显示器操作、Canvas 绘图、游戏按键长按、非浏览器区域截屏/OCR | **`aap_computer_use`** | 基于原生无障碍树（UIA/AX）+ WinRT OCR + 物理键鼠与实时录屏 |
+| 混合流程（如先在浏览器下载文件，再用桌面软件打开处理） | **组合调用** | 网页段用 `aap_browser_use`，桌面段用 `aap_computer_use`，轨迹均可用 `aap trace --source all` 聚合 |
+
+---
+
+## 二、Browser MCP（`aap_browser_use`）精准路由
 
 优先按任务复杂度选择最小工具，避免用重型 Agent 跑简单只读任务：
 
@@ -18,24 +28,46 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 | 查询已配对 Chrome Profile 与在线状态 | `browser_profiles` | `< 50ms` | 纯只读，不打开标签页；不确定 `provider` 时先调它 |
 | 单页只读提取文本、标题、链接或 CSS 选择器 | `browser_extract` | `~0.6s` | 严格只读，无内部 LLM，不交互不截图；可复用登录态 |
 | 确定性 UI 视觉验收、按选择器/坐标画编号标注并输出无损 PNG | `browser_inspect` | `~0.7s` | 单页检查，无内部 LLM；`severity` 支持 `bug`/`warning`/`ok`/`info` |
-| 多步交互（填表、点击、筛选、翻页、跨页）或自主 UI 巡检 | `browser_task` | `~6–20s` | 内置子模型循环；在已配对 Chrome 的蓝色 `AAP` 标签分组后台执行，自动关页（传 `keepOpen: true` 保留） |
-| 排障或写操作对账 | `browser_trace` | 本地秒读 | 用 `browser_task` 返回的 `traceId` 查最近 100 条脱敏轨迹，跨 MCP 重启可查 |
+| 多步交互（填表、点击、筛选、翻页、跨页）或自主 UI 巡检 | `browser_task` | `~6–20s` | 内置子模型循环；在已配对 Chrome 蓝色 `AAP` 分组后台执行（传 `keepOpen: true` 保留）；支持 `recordVideo` 录屏回放 |
+| 实时带教导览与人机协同（页面高亮气泡 + 步骤讲解 / 接管） | `browser_guide` | 按步骤 | 支持 `narrate`（边做边讲）与 `copilot`（人机协同不锁写操作）两种模式 |
+| 排障或写操作对账 | `browser_trace` | 本地秒读 | 用返回的 `traceId` 查最近 100 条脱敏轨迹，跨 MCP 重启可查 |
 
-### 1. 多副本并发（`browser_task` 的 `parallel` 参数）
+### 1. 只读模式 vs 交互读取（`mode` 参数）
+- `mode: "readonly"`：拦截点击/输入/表单提交等变更动作（放行 `scroll`、`hover` 与导航按键如 `PageDown`/`Arrow*`/`Escape`/`Tab`），适合纯阅读页面。
+- `mode: "auto"`（默认）：SPA 页面需要先点击标签页/展开筛选面板才能看到数据时使用 `auto`；有真实业务写副作用时务必配 `operation: { id, statusUrl }`。
+
+### 2. 多副本并发（`browser_task` 的 `parallel` 参数）
 仅用于可安全读取的页面（独立匿名无头会话，拦截非 GET/HEAD，不复用登录态）：
 - `strategy: "race"`（`instances: 2..3`）：多路竞速，首个完成即取消其余副本。
 - `strategy: "verify"`：严格多数一致交叉验证，建议在 `goal` 中约定稳定 JSON 输出格式。
 - `strategy: "auto"`：先起 1 路，首屏 3.5s 无证据、后续 6.5s 无进展或遇到 502/503/504 时自动补路。
 - **混合读写**：把只读预查放进 `parallel.readOnlyGoal`，多数一致后再由唯一实例执行主 `goal`（主写阶段可复用登录态）。
 
-### 2. 写操作防重放与恢复纪律
+### 3. 写操作防重放与恢复纪律
 - 有业务副作用的写操作必须传稳定 `operation: { id, statusUrl }`（`statusUrl` 与 `startUrl` 同源，只读 GET 返回 `{ operationId, state: "applied" | "not_applied" | "unknown" }`）。
 - 失败、超时或收到 `RECONCILIATION_REQUIRED` 时，**先查 `browser_trace({ traceId })` 或沿用原 `operation.id` 发起只读对账**，严禁换新 ID 盲目重放写操作。
 - 严格遵循回执中的 `error.recovery`（`mode: "agent"` 可按指引恢复；`mode: "human"` 如登录/MFA/验证码/权限须升级人工）。
 
 ---
 
-## 二、AAP CLI（`aap`）任务闭环
+## 三、Computer Use MCP（`aap_computer_use`）精准路由
+
+| 场景 | 工具 | 关键能力与边界 |
+| --- | --- | --- |
+| 枚举当前桌面显示器、窗口列表与前台焦点状态 | `desktop_windows` | 纯只读，先定位目标窗口 `windowId` / 进程名 |
+| 截取指定窗口或屏幕、读取 UIA 无障碍元素树与 WinRT OCR 文字 | `desktop_inspect` | 确定性单次观察，支持视觉标注与坐标定位 |
+| 执行单个原子桌面动作（点击、输入、快捷键、拖拽、滚动、剪贴板、窗口管理） | `desktop_act` | 适合已知精确目标的确定性操作；`type_text` 降级输入自动聚焦并分块防丢字 |
+| 自主多步桌面任务（内置 VLM 观察→规划→执行循环） | `desktop_task` | 支持 `mode: "vision"` 纯视觉/OCR、`drag_path`、`key_hold`、`wait_for` 视觉等待、`recordVideo` 录屏；默认带敏感窗口与焦点守卫 |
+| 桌面实时导览与人机协同（透明悬浮框高亮 + 进度条 + 热键接管） | `desktop_guide` | 支持 `narrate` 与 `copilot` 模式；用户按 `Ctrl+Alt+N` 接管、`Ctrl+Alt+F12` 紧急中止（可即时打断视觉等待） |
+| 查询最近桌面任务轨迹与录屏/截图产物 | `desktop_trace` | 本地秒读脱敏轨迹索引与详情 |
+
+### 桌面执行关键安全边界
+- **Windows UIPI 提权窗口**：若前台被管理员权限窗口占用，非提权 Helper 无法切换焦点，会立即返回 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`（`blocked: "permission"`），需提示用户先最小化/关闭提权窗口，严禁盲目重试。
+- **敏感窗口拦截**：涉及密码管理器、系统 UAC、支付确认等敏感窗口时自动阻断并升级人工接管。
+
+---
+
+## 四、AAP CLI（`aap`）任务闭环与运维诊断
 
 面向脚本与 Agent 时**始终加 `--json`**。关键约束：
 - API 地址强制 `127.0.0.1`（禁止 `localhost`，否则 CLI 主动拒绝，退出码 `2`）。
@@ -58,12 +90,13 @@ aap task preview <taskId> --json
 aap task decide <taskId> --decision accept --json
 ```
 
-常用运维观测：
+常用运维与全链路诊断：
+- `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制与 GitHub 认证；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
-- `aap task archive <taskId>` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务归档（`status` 仅显示归档数量，可随时原样恢复）；仅已归档任务允许物理删除。
+- `aap task archive <taskId>` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务归档与清理。
 - `aap service start | stop | check-config --json`：启停本机 AAP 服务。
-- `aap trace list --json` / `aap trace analyze --days 7 --json`：浏览全量归档 Trace（默认落盘在 `~/.local/share/aap/traces/dev/`）、聚类失败根因与降级热点并生成流程优化建议；可直接派发内置工作流 `agent.trace-optimize.v1` 进行定期架构与工作流自迭代优化。
+- `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议；可直接派发 `agent.trace-optimize.v1` 进行定期自迭代。
 
 ### 工作流目录管理与创建自定义本地 Workflow
 
@@ -74,81 +107,36 @@ AAP 工作流采用**两层目录**，安装 `aap` 后开箱即用：
    - 其余 `*.json` 为本机新增或覆盖内置的工作流/Provider 定义（同 `key` 覆盖内置工作流，同 `key@revision` 覆盖 `t3Providers` / `providers`）。
 
 ```bash
-# 查看本机已安装的内置 + 本地工作流及启用状态（后端未启动也可用）
 aap workflow list --local
 aap workflow show <workflowId> --local
-
-# 按需选择启用或禁用某个内置/本地工作流（重启 AAP 服务后生效）
 aap workflow disable agent.code-delivery.v1
 aap workflow enable agent.code-delivery.v1
-
-# 安装或移除自定义本地工作流
 aap workflow add ./my-workflow.json --name my-workflow.json
 aap workflow remove local.my-quick-fix.v1
-```
-
-#### 自定义本地 Workflow JSON 示例
-本地 JSON 支持**局部片段**（`t3Providers`、`providers`、`workflows` 均可选），可直接复用内置的 `providers` / `t3Providers`，也可只覆盖本机 T3 实例/模型：
-
-```json
-{
-  "t3Providers": [
-    {
-      "key": "t3-local-fast",
-      "revision": 1,
-      "instance": "claude-dsv41",
-      "model": "deepseek-v4.1-flash",
-      "effort": "medium",
-      "capabilities": ["write_commit", "single_agent"],
-      "singleAgentPolicy": "claude-workspace-deny",
-      "basePrompt": "在隔离工作区完成最小改动并保留验证证据。"
-    }
-  ],
-  "workflows": [
-    {
-      "key": "local.my-quick-fix.v1",
-      "revision": 1,
-      "title": "本机自定义快速修复",
-      "appliesWhen": "本机项目局部修复，单 Agent 可直接验证。",
-      "excludedWhen": "跨服务变更或需要独立评审。",
-      "delivery": "候选提交与逐项验证证据。",
-      "deliveryStep": "quick",
-      "nodes": [
-        {
-          "key": "quick",
-          "stage": "quick",
-          "protocol": 1,
-          "provider": { "key": "code.quick-fix", "revision": 2 },
-          "t3": { "key": "t3-local-fast", "revision": 1 },
-          "needs": []
-        }
-      ]
-    }
-  ]
-}
 ```
 
 编写自定义工作流的关键门禁：
 - DAG 必须有唯一入口节点（`needs: []`），`deliveryStep` 必须位于 `nodes` 末尾且阶段为 `quick` 或 `accept`。
 - `stage: "quick"` 为单节点闭环，绑定的 T3 Provider 必须同时声明 `capabilities: ["write_commit", "single_agent"]` 与 `singleAgentPolicy: "claude-workspace-deny"`。
-- 思考强度、并发与 Fast 开关支持三层配置：① 内置共享默认路由（Codex GPT-6.2 Sol 额度充裕，承接 `design` / `develop` 默认 `reasoningEffort=high` + `serviceTier=priority`；Gemini 4 Neon 额度较少，精准用于 `review` 跨模型家族独立评审 `effort=high`；DeepSeek 4.1 Flash 支持最高 90 并发，承接 `quick` / `accept`（`effort=high`）与 `verify-compatible`（`effort=low`），并发有收益时充分并发），且各阶段均内置 `backupT3` 自动降级链（按 `codex → claude-dsv41 → claude-gemini4-neon` 顺序，主 Provider 启动失败时自动切换下一个备用 Provider）；② 本机 `~/.local/share/aap/workflows/` 通过 `t3Providers` / `backupT3` 的 `effort` / `fast` / `maxConcurrency` / `options` 持久化覆盖；③ 单次派单在 `--input` 中传可选 `stageEffort`（如 `{"design":"xhigh","review":"xhigh"}`）动态覆写当次任务的阶段思考强度。
-- 含业务分支（`branches`）的决策节点最多 3 条直接互斥分支；使用 `aap workflow add` 安装后重启 AAP 服务生效。
+- 思考强度与降级链支持三层配置：内置默认路由 + 本机 `~/.local/share/aap/workflows/` 持久化覆盖 + 单次派单 `--input` 中传 `stageEffort`。
 
 ---
 
-## 三、版本观测、一键更新与回滚
+## 五、版本观测、一键热更新与回滚
 
-AAP 的 CLI、MCP、Chrome 扩展、Native Host 与本产品 Skill 统一按 GitHub Release 版本锁定，可完全脱离源码仓库独立运行（全局入口 `~/.local/bin/aap`）：
+AAP 的 CLI、MCP（含 `aap_browser_use` 与 `aap_computer_use`）、Chrome 扩展、Native Host 与本产品 Skill 统一按 GitHub Release 版本锁定，可完全脱离源码仓库独立运行：
 
 ```bash
 aap version --local              # 离线查看全部组件当前版本与激活快照
+aap doctor                       # 一键体检全链路健康状态
 aap update check                 # 检查 GitHub Releases 最新版本及差异
-aap update --client all          # 一键校验 SHA-256 并升级全部组件与客户端配置
+aap update --client all          # 一键校验 SHA-256、升级全部组件并接入 MCP 热重载入口
 aap update --only mcp,skill      # 仅更新指定组件（cli,mcp,extension,native-host,skill）
-aap update rollback              # 一键整组回滚到上一已验证快照
+aap update rollback              # 一键整组热回滚到上一已验证快照
 ```
 
-### 更新后的生效规则与排障
-1. **Chrome 扩展**：文件固定同步至 `~/.local/share/aap/updates/extensions/stagehand/current`。Chrome 首次加载该目录并配对后，后续 `aap update` 会通过 Native Host 自动触发在线扩展重载（保留配对凭据，弹窗右上角显示当前版本号）。
-2. **AI 客户端 MCP**：新开会话自动使用最新版；已打开的旧会话需在客户端重连一次 MCP。
-3. **私有仓库认证**：自动读取 `AAP_GITHUB_TOKEN` / `GITHUB_TOKEN` / `gh auth token` / 本机 `git credential`。若本机默认 `gh` 账号无仓库权限但有独立配置目录，可前置 `GH_CONFIG_DIR="$HOME/.config/gh-5102a" aap update --client all`。
+### 更新后的热生效规则与排障
+1. **已连接 MCP 无感热重载（无需新起对话）**：各 AI 客户端通过 `aap update --client all` 接入固定入口 `updates/current/mcp/supervisor.mjs` 后，后续每次 `aap update` 或 `aap update rollback` 都会先装好依赖与原生助手，再原子切换 `updates/current/mcp/<dir>` 并更新 `.generation`。Supervisor 会在空闲时（或在途任务返回后）自动热切新版 Worker，并在工具列表变更时推送 `notifications/tools/list_changed`。
+2. **Chrome 扩展与 Native Host**：扩展同步至 `updates/extensions/stagehand/current`，Native Host 固定指向 `updates/current/mcp/browser_task/stagehand-native-host.mjs`；升级/回滚时自动触发在线扩展 `/reload` 并拉起新版宿主。
+3. **Desktop Helper 热切**：Windows `aap-desktop-helper.exe` 随 MCP Worker 热切同步更新，且 `HelperClient` 在空闲调用前自动检测二进制变更并优雅重启。
+4. **私有仓库认证容错**：自动按 `AAP_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` → `gh` keyring → `git credential` 链式降级，若环境变量 PAT 无权限会自动回退到有权限的 keyring 凭据。

@@ -23,6 +23,7 @@ import { runTaskCommand } from './commands/tasks.ts';
 import { runTraceCommand } from './commands/trace.ts';
 import { runMcpCommand } from './commands/mcp.ts';
 import { runUpdateCommand } from './commands/update.ts';
+import { runDoctorCommand } from './commands/doctor.ts';
 import {
   runApprovalCommand,
   runContextCommand,
@@ -60,7 +61,8 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   workflow              工作流目录与本机选择：list [--local|--all] | show <id> [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
-  trace                 全量 Trace 归档与根因/优化分析：list [--limit N] | analyze [--days N]
+  trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
+  doctor                本机全链路自检与自愈：doctor [--fix] [--json]
   task                  任务管理：list | get | submit | archive | unarchive | delete | tree |
                         trace | routing | rerun-plan | rerun | replan | decide | preview | watch
   status [taskId]       Workflow 实例总览与任务 DAG
@@ -110,6 +112,11 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap mcp install <名称...> [--client <Agent|all>]
   aap mcp install --all [--client <Agent|all>]
   aap mcp serve <名称>
+`,
+  doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证）
+
+用法：
+  aap doctor [--fix] [--json]
 `,
   update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / 产品 Skill / Native Host）
 
@@ -185,14 +192,14 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - enable / disable / add / remove 修改本机目录，重启 AAP 服务后生效。
   - 派单前先调用 aap workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
 `,
-  trace: `aap trace — 全量工作流 Trace 归档浏览、失败根因聚类与流程优化分析
+  trace: `aap trace — 全量工作流 / Browser Use / Computer Use Trace 归档浏览、失败根因聚类与流程优化分析
 
 用法：
-  aap trace list [--workflow <id>] [--status <st>] [--limit <N>] [--dir <path>] [--json]
-  aap trace analyze [--days <N>] [--workflow <id>] [--dir <path>] [--json]
+  aap trace list [--source workflow|browser|desktop|all] [--workflow <id>] [--status <st>] [--limit <N>] [--dir <path>] [--json]
+  aap trace analyze [--source workflow|browser|desktop|all] [--days <N>] [--workflow <id>] [--dir <path>] [--json]
 
 说明：
-  - 所有进入终态（review/delivered/failed/rejected）的工作流默认自动脱敏归档到 ~/.local/share/aap/traces/dev/。
+  - 默认 --source workflow 读取 ~/.local/share/aap/traces/dev/ 下的工作流归档；传 --source all|browser|desktop 可统一聚合 Browser Use 与 Computer Use 的 index.jsonl 轨迹。
   - trace analyze 会聚合成功率、P95 耗时、失败根因聚类与 backupT3 降级热点，输出可执行优化建议，适合定期巡检。
 `,
   status: `aap status — Workflow 实例总览与任务 DAG
@@ -272,12 +279,12 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
 };
 
 const CLI_DOMAINS = [
-  'status', 'health', 'version', 'update', 'observability', 'workbench', 'workflow', 'trace',
+  'status', 'health', 'version', 'update', 'doctor', 'observability', 'workbench', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -408,6 +415,8 @@ export async function runCli(
         return await runMcpCommand(ctx, action, rest, parsed);
       case 'update':
         return await runUpdateCommand(ctx, action, rest, parsed);
+      case 'doctor':
+        return await runDoctorCommand(ctx, parsed);
       case 'health':
         await runHealth(ctx);
         return EXIT_OK;

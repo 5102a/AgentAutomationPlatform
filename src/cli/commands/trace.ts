@@ -1,8 +1,9 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import {
   CliUsageError,
+  flagEnum,
   flagNonNegativeInt,
   flagString,
   type ParsedArgs,
@@ -336,6 +337,92 @@ export function analyzeArchivedTraces(
   };
 }
 
+const TRACE_SOURCES = ['workflow', 'browser', 'desktop', 'all'] as const;
+type TraceSource = (typeof TRACE_SOURCES)[number];
+
+async function readMcpIndexTraces(
+  indexPath: string,
+  workflowLabel: 'mcp:aap_browser_use' | 'mcp:aap_computer_use',
+): Promise<ArchivedTraceRecord[]> {
+  let raw: string;
+  try {
+    raw = await readFile(indexPath, 'utf8');
+  } catch (error) {
+    const code = error && typeof error === 'object' && 'code' in error ? (error as { code?: unknown }).code : undefined;
+    if (code === 'ENOENT') return [];
+    throw error;
+  }
+  const records: ArchivedTraceRecord[] = [];
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    let item: Record<string, unknown>;
+    try {
+      item = JSON.parse(trimmed) as Record<string, unknown>;
+    } catch {
+      continue;
+    }
+    const id = typeof item.traceId === 'string' ? item.traceId : '';
+    if (!id) continue;
+    const rawStatus = typeof item.status === 'string'
+      ? item.status
+      : (item.ok === true ? 'completed' : 'failed');
+    const normalizedStatus = rawStatus === 'completed' || rawStatus === 'ok' || rawStatus === 'delivered'
+      ? 'delivered'
+      : 'failed';
+    const tool = typeof item.tool === 'string' ? item.tool : 'task';
+    const summary = typeof item.goal === 'string'
+      ? item.goal
+      : (typeof item.summary === 'string' ? item.summary : tool);
+    const errText = typeof item.errorCode === 'string'
+      ? `${item.errorCode}${typeof item.error === 'string' ? `: ${item.error}` : ''}`
+      : (typeof item.error === 'string' ? item.error : '');
+    const recordedAt = typeof item.at === 'string'
+      ? item.at
+      : (typeof item.updatedAt === 'string' ? item.updatedAt : (typeof item.createdAt === 'string' ? item.createdAt : ''));
+    const elapsedMs = typeof item.elapsedMs === 'number'
+      ? item.elapsedMs
+      : (typeof item.durationMs === 'number' ? item.durationMs : 0);
+    records.push({
+      file: indexPath,
+      runId: id,
+      taskId: id,
+      title: String(summary).slice(0, 120),
+      workflow: `${workflowLabel}:${tool}`,
+      status: normalizedStatus,
+      recordedAt,
+      totalDurationMs: elapsedMs,
+      retryCount: 0,
+      deferCount: 0,
+      backupSwitchCount: 0,
+      failedSteps: normalizedStatus === 'failed' && errText
+        ? [{ key: tool, error: errText }]
+        : [],
+      backupFailures: [],
+    });
+  }
+  return records;
+}
+
+export async function readMcpArchivedTraces(
+  source: Exclude<TraceSource, 'workflow'>,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<ArchivedTraceRecord[]> {
+  const results: ArchivedTraceRecord[] = [];
+  if (source === 'browser' || source === 'all') {
+    const cfg = env.AAP_BROWSER_TASK_CONFIG?.trim()
+      ? resolve(env.AAP_BROWSER_TASK_CONFIG.trim())
+      : join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'local.json');
+    const browserIndex = join(dirname(cfg), 'browser-recovery', 'traces', 'index.jsonl');
+    results.push(...await readMcpIndexTraces(browserIndex, 'mcp:aap_browser_use'));
+  }
+  if (source === 'desktop' || source === 'all') {
+    const desktopIndex = join(homedir(), '.local', 'share', 'aap', 'mcp', 'computer_use', 'traces', 'index.jsonl');
+    results.push(...await readMcpIndexTraces(desktopIndex, 'mcp:aap_computer_use'));
+  }
+  return results.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
+}
+
 export async function runTraceCommand(
   ctx: CliContext,
   action: string | undefined,
@@ -343,12 +430,20 @@ export async function runTraceCommand(
   args: ParsedArgs,
 ): Promise<void> {
   const sub = action ?? 'list';
+  const source = flagEnum(args, 'source', TRACE_SOURCES) ?? 'workflow';
   const dirOverride = flagString(args, 'dir');
   const archiveRoot = dirOverride ? resolve(dirOverride) : defaultTraceArchiveRoot(ctx.env);
   const workflowFilter = flagString(args, 'workflow');
   const statusFilter = flagString(args, 'status');
 
-  let records = await readArchivedTraces(archiveRoot);
+  let records: ArchivedTraceRecord[] = [];
+  if (source === 'workflow' || source === 'all') {
+    records.push(...await readArchivedTraces(archiveRoot));
+  }
+  if (source !== 'workflow') {
+    records.push(...await readMcpArchivedTraces(source, ctx.env));
+  }
+  records.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
   if (workflowFilter) records = records.filter(r => r.workflow === workflowFilter);
   if (statusFilter) records = records.filter(r => r.status === statusFilter);
 

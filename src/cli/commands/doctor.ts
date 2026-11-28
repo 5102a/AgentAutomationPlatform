@@ -1,0 +1,220 @@
+import { access, readFile } from 'node:fs/promises';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { flagBool, type ParsedArgs } from '../args.ts';
+import type { CliContext } from '../context.ts';
+import { emitResult, EXIT_OK, renderTable } from '../format.ts';
+import {
+  collectLocalVersions,
+  resolveBrowserConfigPath,
+  resolveGitHubTokenCandidates,
+  resolveUpdateHome,
+  triggerExtensionReloads,
+} from '../update-engine.ts';
+
+export interface DoctorCheckItem {
+  readonly id: string;
+  readonly status: 'ok' | 'warn' | 'fail';
+  readonly summary: string;
+  readonly detail?: string;
+  readonly fixHint?: string;
+}
+
+export interface DoctorReport {
+  readonly ok: boolean;
+  readonly fixed: readonly string[];
+  readonly checks: readonly DoctorCheckItem[];
+}
+
+async function fileExists(target: string): Promise<boolean> {
+  return access(target).then(() => true, () => false);
+}
+
+async function readJsonSafe<T>(filePath: string): Promise<T | null> {
+  try {
+    return JSON.parse(await readFile(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+export async function runDoctorChecks(
+  env: NodeJS.ProcessEnv = process.env,
+  { fix = false }: { readonly fix?: boolean } = {},
+): Promise<DoctorReport> {
+  const checks: DoctorCheckItem[] = [];
+  const fixed: string[] = [];
+  const updateHome = resolveUpdateHome(env);
+  const local = await collectLocalVersions({ updateHome, env });
+
+  // 1. Node 版本检查
+  const nodeVer = process.versions.node;
+  const [major = 0, minor = 0, patch = 0] = nodeVer.split('.').map(n => Number.parseInt(n, 10) || 0);
+  const nodeOk = major === 26 && (minor > 13 || (minor === 13 && patch >= 1));
+  checks.push({
+    id: 'node',
+    status: nodeOk ? 'ok' : 'fail',
+    summary: `Node v${nodeVer}`,
+    ...(nodeOk ? {} : { fixHint: '需要 Node >=26.13.1 <27' }),
+  });
+
+  // 2. CLI 独立垫片与激活快照
+  const shimPath = join(updateHome, 'bin', process.platform === 'win32' ? 'aap.cmd' : 'aap');
+  const shimReady = await fileExists(shimPath);
+  checks.push({
+    id: 'cli-shim',
+    status: shimReady && local.activeUpdate ? 'ok' : 'warn',
+    summary: local.activeUpdate
+      ? `${local.activeUpdate.release} (${shimReady ? '独立垫片就绪' : '缺少垫片'})`
+      : `仅源码态 (v${local.cli.version})`,
+    detail: shimPath,
+    ...(shimReady ? {} : { fixHint: '运行 aap update --client all 生成独立 CLI 垫片' }),
+  });
+
+  // 3. MCP 固定 current 指针与 Supervisor 热重载入口
+  const currentMcpDir = join(updateHome, 'current', 'mcp');
+  const supervisorFile = join(currentMcpDir, 'supervisor.mjs');
+  const catalogFile = join(currentMcpDir, 'catalog.mjs');
+  const genFile = join(currentMcpDir, '.generation');
+  const hasCurrentMcp = await fileExists(supervisorFile) && await fileExists(catalogFile);
+  let discoveredCount = 0;
+  let discoveredNames: string[] = [];
+  if (hasCurrentMcp) {
+    try {
+      const catalog = await import(`${pathToFileURL(catalogFile).href}?doctor=${Date.now()}`) as {
+        list(): Promise<Array<{ name: string; version: string; supported: boolean }>>;
+        install(servers: readonly unknown[], client: string | undefined, envObj: NodeJS.ProcessEnv): Promise<unknown>;
+      };
+      const servers = (await catalog.list()).filter(s => s.supported);
+      discoveredCount = servers.length;
+      discoveredNames = servers.map(s => `${s.name}@${s.version}`);
+      if (fix && servers.length > 0) {
+        await catalog.install(servers, 'all', env).then(() => {
+          fixed.push('已刷新全部 AI 客户端 MCP 配置至 Supervisor 固定入口');
+        }).catch(() => {});
+      }
+    } catch {
+      discoveredCount = 0;
+    }
+  }
+  const hasGen = await fileExists(genFile);
+  checks.push({
+    id: 'mcp-current',
+    status: hasCurrentMcp && discoveredCount > 0 && hasGen ? 'ok' : 'warn',
+    summary: hasCurrentMcp && discoveredCount > 0
+      ? `${discoveredCount} 个 MCP 就绪 (${discoveredNames.join(', ')})`
+      : '尚未建立固定 updates/current/mcp 热重载指针',
+    detail: currentMcpDir,
+    ...(hasCurrentMcp && discoveredCount > 0
+      ? {}
+      : { fixHint: '运行 aap update --client all 初始化固定 MCP 热重载入口' }),
+  });
+
+  // 4. Native Messaging Host 固定路径检查
+  const browserConfigPath = resolveBrowserConfigPath(env);
+  const launcherFile = join(dirname(browserConfigPath), 'stagehand-native-host', 'launcher.txt');
+  const launcherText = await readFile(launcherFile, 'utf8').catch(() => '');
+  const expectedCurrentPrefix = join(updateHome, 'current', 'mcp', 'browser_task');
+  const nativePinned = Boolean(launcherText && launcherText.includes(expectedCurrentPrefix));
+  checks.push({
+    id: 'native-host',
+    status: !launcherText ? 'warn' : nativePinned ? 'ok' : 'warn',
+    summary: !launcherText
+      ? '尚未注册 Chrome Native Host'
+      : nativePinned
+        ? '已固定指向 updates/current/mcp/browser_task'
+        : '已注册但仍指向具体快照/源码路径',
+    detail: launcherFile,
+    ...(nativePinned ? {} : { fixHint: '运行 aap update --only native-host --force 切换至固定路径' }),
+  });
+
+  // 5. Chrome 扩展版本与在线 /ready 探测
+  const extVer = local.extension.stagehand.installedVersion;
+  const browserConfig = await readJsonSafe<{
+    browserProviders?: Array<{ name: string; enabled?: boolean; transport?: string }>;
+  }>(browserConfigPath);
+  const nativeProviders = (browserConfig?.browserProviders ?? []).filter(
+    p => p.enabled !== false && p.transport === 'stagehand-native',
+  );
+  const onlineProviders: string[] = [];
+  for (const provider of nativeProviders) {
+    const prefix = join(dirname(browserConfigPath), `stagehand-native-${provider.name}`);
+    const pairing = await readJsonSafe<{ token?: string; instance?: string }>(`${prefix}.json`);
+    const endpoint = await readJsonSafe<{ port?: number; instance?: string }>(`${prefix}.endpoint.json`);
+    if (!pairing?.token || !endpoint?.port || pairing.instance !== endpoint.instance) continue;
+    try {
+      const res = await fetch(`http://127.0.0.1:${endpoint.port}/ready`, {
+        headers: { authorization: `Bearer ${pairing.token}` },
+        signal: AbortSignal.timeout(2000),
+      });
+      if (res.ok) onlineProviders.push(provider.name);
+    } catch {
+      // offline
+    }
+  }
+  if (fix && onlineProviders.length > 0) {
+    const reloaded = await triggerExtensionReloads(env).catch(() => []);
+    const okReloads = reloaded.filter(r => r.reloaded).map(r => r.provider);
+    if (okReloads.length > 0) fixed.push(`已触发扩展热重载：${okReloads.join(', ')}`);
+  }
+  checks.push({
+    id: 'extension',
+    status: extVer ? (onlineProviders.length > 0 || nativeProviders.length === 0 ? 'ok' : 'warn') : 'warn',
+    summary: extVer
+      ? `v${extVer}（在线 ${onlineProviders.length}/${nativeProviders.length}${onlineProviders.length ? `: ${onlineProviders.join(', ')}` : ''}）`
+      : '扩展尚未同步到 updates/extensions/stagehand/current',
+    detail: local.extension.stagehand.currentDir,
+  });
+
+  // 6. Windows Desktop Helper 可用性
+  if (process.platform === 'win32') {
+    const helperRel = join('bin', `win32-${process.arch}`, 'aap-desktop-helper.exe');
+    const helperCurrent = join(currentMcpDir, 'computer_use', helperRel);
+    const helperRepo = join(local.repoRoot, 'mcp', 'computer_use', helperRel);
+    const currentReady = await fileExists(helperCurrent);
+    const repoReady = await fileExists(helperRepo);
+    const helperReady = currentReady || repoReady;
+    checks.push({
+      id: 'desktop-helper',
+      status: helperReady ? 'ok' : 'warn',
+      summary: helperReady ? 'aap-desktop-helper.exe 已就绪' : '未找到已编译的 aap-desktop-helper.exe',
+      detail: currentReady ? helperCurrent : helperRepo,
+      ...(helperReady ? {} : { fixHint: '运行 aap mcp install aap_computer_use 构建原生助手' }),
+    });
+  }
+
+  // 7. GitHub Releases 凭据链可用性
+  const tokens = await resolveGitHubTokenCandidates(env, '5102a/AgentAutomationPlatform');
+  checks.push({
+    id: 'github-auth',
+    status: tokens.length > 0 ? 'ok' : 'warn',
+    summary: tokens.length > 0 ? `已就绪（${tokens.length} 个候选凭据源，支持失败自动降级）` : '未检测到 GitHub Token（私有仓需登录 gh auth login）',
+  });
+
+  const ok = checks.every(item => item.status !== 'fail');
+  return { ok, fixed, checks };
+}
+
+export async function runDoctorCommand(
+  ctx: CliContext,
+  args: ParsedArgs,
+): Promise<number> {
+  const fix = flagBool(args, 'fix', false);
+  const report = await runDoctorChecks(ctx.env, { fix });
+  const table = renderTable(
+    ['检查项', '状态', '摘要', '建议'],
+    report.checks.map(c => [
+      c.id,
+      c.status === 'ok' ? 'OK' : c.status === 'warn' ? 'WARN' : 'FAIL',
+      c.summary,
+      c.fixHint ?? '-',
+    ]),
+  );
+  const lines = [
+    `AAP 环境体检：${report.ok ? '健康' : '存在阻断项'}`,
+    table,
+    ...(report.fixed.length > 0 ? ['\n自动修复回执：', ...report.fixed.map(f => `- ${f}`)] : []),
+  ];
+  emitResult(ctx, report, lines.join('\n'));
+  return report.ok ? EXIT_OK : 1;
+}

@@ -1,0 +1,52 @@
+---
+name: mcp-and-benchmark
+description: 开发、优化、打包或实机回归 AAP Browser Use 与 Computer Use MCP 时加载，覆盖共享层、热重载 Supervisor、Windows 无黑框隐藏链与 65+24 端到端 Benchmark 规范。
+---
+
+# MCP 开发与实机端到端回归（mcp-and-benchmark）
+
+## 触发条件
+
+- 修改 `mcp/browser_task/`、`mcp/computer_use/`、`mcp/shared/`、`mcp/supervisor.mjs`、`mcp/catalog.mjs` 或 `mcp/clients.mjs`。
+- 调整 Chrome 扩展 `stagehand-extension/worker.js` 或 Windows 原生桌面助手 `helper-win/*.cs`。
+- 需要执行 Browser Use（65 条）与 Computer Use（24 条）真实端到端 Benchmark 回归。
+
+## 权威源码入口
+
+| 事项 | 权威入口 |
+| --- | --- |
+| 跨 MCP 共享层（视频编码/认证/尾窗 Trace） | [mcp/shared/](../../../mcp/shared/) |
+| MCP 无感热重载常驻外壳 | [mcp/supervisor.mjs](../../../mcp/supervisor.mjs)、[mcp/supervisor.test.mjs](../../../mcp/supervisor.test.mjs) |
+| MCP 注册发现与客户端配置迁移 | [mcp/catalog.mjs](../../../mcp/catalog.mjs)、[mcp/clients.mjs](../../../mcp/clients.mjs) |
+| Browser Use 服务端与配对浏览器 | [mcp/browser_task/server.mjs](../../../mcp/browser_task/server.mjs)、[mcp/browser_task/stagehand-paired-browser.mjs](../../../mcp/browser_task/stagehand-paired-browser.mjs) |
+| Computer Use 服务端与 VLM 循环 | [mcp/computer_use/server.mjs](../../../mcp/computer_use/server.mjs)、[mcp/computer_use/agent-loop.mjs](../../../mcp/computer_use/agent-loop.mjs) |
+| Windows 原生桌面助手（partial class） | [mcp/computer_use/helper-win/DesktopHelper.cs](../../../mcp/computer_use/helper-win/DesktopHelper.cs)、[mcp/computer_use/setup-windows.mjs](../../../mcp/computer_use/setup-windows.mjs) |
+| 统一 Release 打包清单 | [scripts/aap-bundle.mjs](../../../scripts/aap-bundle.mjs) |
+| 产品使用指南（对外同步） | [skills/aap/SKILL.md](../../../skills/aap/SKILL.md) |
+
+## 分步开发与 Agent-First 同步规范
+
+1. **共享逻辑下沉**：两端共用的编码、认证、索引逻辑统一放在 `mcp/shared/`，确认已包含在 `scripts/aap-bundle.mjs` 的 `MCP_SHARED_FILES` 中。
+2. **Windows 隐藏链红线**：所有子进程设置 `windowsHide: true`，stdio MCP 入口通过 `mcp/stdio.pyw` 包装；禁止弹出控制台黑框或修改用户终端配置。
+3. **固定 `current` 路径意识**：涉及目录遍历（如 `catalog.mjs`）必须兼容 Windows junction（`isSymbolicLink()` + `stat().isDirectory()`）；涉及路径持久化（如 `setup-stagehand-native.mjs`）避免把 `updates/current/mcp/...` 解引用为带版本号的快照路径。
+4. **上下游同步**：新增或改名公开工具、参数或重要能力时，同步更新 `mcp/*/mcp.json` 版本号、`skills/aap/SKILL.md` 与对应单测，运行 `pnpm run check:harness` 校验无漂移。
+
+## 验证与实机 Benchmark 命令
+
+```powershell
+# 1. 快速单测与门禁（含 Supervisor 热重载、Catalog、Shared、Extension Worker）
+pnpm run test:mcp-unit
+pnpm run test:computer-mcp
+pnpm run test:browser-mcp
+pnpm run check:docs && pnpm run check:harness && pnpm run check
+
+# 2. 全量实机端到端 Benchmark（必须在非沙箱真实桌面/配对 Chrome 下串行执行，禁止覆盖 baseline.json）
+node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --concurrency 6 --check-baseline
+node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
+```
+
+## 实机回归注意事项
+
+- **禁止并行跑两套 Benchmark**：防止 Chrome 与桌面应用争抢前台焦点。
+- **Windows UIPI 检查**：跑 Computer Use 24 条前确认前台无管理员权限（`TokenElevation=1`）全屏窗口占用，否则非提权 Helper 会触发 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`。
+- **禁止特化拟合**：任何 Benchmark 失败修复必须基于通用机制，不得针对具体测试用例 ID 或固定标题写特判。

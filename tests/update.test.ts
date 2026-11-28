@@ -16,6 +16,7 @@ import {
   checkUpdate,
   collectLocalVersions,
   compareSemver,
+  fetchGitHubRelease,
   planUpdate,
   rollbackUpdate,
   syncCurrentMcpTree,
@@ -353,6 +354,72 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     for (const item of discovered) {
       assert.ok(item.entry.startsWith(syncedV2.currentMcpDir), `expected stable current path, got ${item.entry}`);
     }
+
+    // 验证 aap doctor --json 在隔离环境下正常运行并返回完整检查项
+    const doctorIo = capture();
+    const doctorCode = await runCli(['doctor', '--json'], {
+      env: testEnv,
+      stdout: doctorIo.stdout,
+      stderr: doctorIo.stderr,
+    });
+    assert.equal(doctorCode, 0, doctorIo.err);
+    const doctorJson = JSON.parse(doctorIo.out) as { ok: boolean; checks: Array<{ id: string; status: string }> };
+    assert.equal(doctorJson.ok, true);
+    assert.ok(doctorJson.checks.some(c => c.id === 'mcp-current' && c.status === 'ok'));
+
+    // 验证 fetchGitHubRelease 在前一个 Token 返回 404 时自动降级到下一个候选 Token
+    const seenAuths: string[] = [];
+    const fallbackRes = await fetchGitHubRelease({
+      repo: '5102a/AgentAutomationPlatform',
+      version: 'v1.0.2',
+      apiBaseUrl: 'https://mock.github.local',
+      env: {
+        ...testEnv,
+        AAP_GITHUB_TOKEN: 'bad-pat-token',
+        GITHUB_TOKEN: 'good-oauth-token',
+      },
+      fetchImpl: (async (url: string | URL | Request, init?: RequestInit) => {
+        const auth = String((init?.headers as Record<string, string> | undefined)?.Authorization ?? '');
+        const href = String(url);
+        if (href.includes('/releases/tags/')) {
+          seenAuths.push(auth);
+          if (auth === 'Bearer bad-pat-token') {
+            return new Response('Not Found', { status: 404 });
+          }
+          return new Response(JSON.stringify({
+            tag_name: 'v1.0.2',
+            assets: [{ name: 'release-manifest.json', url: 'https://mock.github.local/m.json', browser_download_url: 'https://mock.github.local/m.json' }],
+          }), { status: 200 });
+        }
+        return new Response(JSON.stringify(v2.manifest), { status: 200 });
+      }) as typeof fetch,
+    });
+    assert.equal(fallbackRes.manifest.release, 'v1.0.2');
+    assert.equal(fallbackRes.token, 'good-oauth-token');
+    assert.deepEqual(seenAuths, ['Bearer bad-pat-token', 'Bearer good-oauth-token']);
+
+    // 验证 aap trace list --source browser --json 可读取 Browser Use 统一索引
+    const browserTracesDir = join(browserConfigDir, 'browser-recovery', 'traces');
+    await mkdir(browserTracesDir, { recursive: true });
+    await writeFile(join(browserTracesDir, 'index.jsonl'), `${JSON.stringify({
+      traceId: 'tr_demo_001',
+      tool: 'browser_task',
+      status: 'completed',
+      goal: 'smoke test',
+      elapsedMs: 1200,
+      at: new Date().toISOString(),
+    })}\n`);
+    const traceIo = capture();
+    const traceCode = await runCli(['trace', 'list', '--source', 'browser', '--json'], {
+      env: testEnv,
+      stdout: traceIo.stdout,
+      stderr: traceIo.stderr,
+    });
+    assert.equal(traceCode, 0, traceIo.err);
+    const traceJson = JSON.parse(traceIo.out) as { total: number; traces: Array<{ taskId: string; workflow: string }> };
+    assert.equal(traceJson.total, 1);
+    assert.equal(traceJson.traces[0]?.taskId, 'tr_demo_001');
+    assert.equal(traceJson.traces[0]?.workflow, 'mcp:aap_browser_use:browser_task');
   } finally {
     ghServer.close();
     nativeServer.close();

@@ -17,7 +17,8 @@ description: 从已验收候选打包、校验、激活或回滚本机不可变�
 
 | 事项 | 权威入口 |
 | --- | --- |
-| 打包、校验、激活、回滚、状态 | [发行脚本](../../../scripts/aap-release.mjs)：`packRelease`、`verifyRelease`、`activateRelease`、`rollbackRelease`、`releaseStatus` |
+| 跨平台统一发版包（CLI/MCP/扩展/Skill） | [统一打包脚本](../../../scripts/aap-bundle.mjs)、[更新引擎](../../../src/cli/update-engine.ts)、[GitHub Release 工作流](../../../.github/workflows/release.yml) |
+| 服务端本机不可变发行（打包/校验/激活/回滚） | [发行脚本](../../../scripts/aap-release.mjs)：`packRelease`、`verifyRelease`、`activateRelease`、`rollbackRelease`、`releaseStatus` |
 | Windows 无控制台入口与发行启动 | [Windows 启动器](../../../scripts/windows.pyw)：`release` 分支、`active_release`、`AAP_RELEASE_SHA` |
 | 线上版本与健康回执 | [HTTP 边界](../../../src/server/http.ts)：`GET /api/v1/version`、`GET /api/v1/health` |
 | 停机、激活、回滚顺序 | [操作手册](../../../docs/operations.md) |
@@ -25,7 +26,14 @@ description: 从已验收候选打包、校验、激活或回滚本机不可变�
 | 验收记录位置 | [发布与验收历史](../../../docs/history/releases.md) |
 | 发布相关回归 | [发行测试](../../../tests/release.test.ts) |
 
-## 分步操作规范
+## 跨平台统一发版与热更新（GitHub Releases + `aap update`）
+
+1. 按语义化版本同步更新受影响组件的版本号：`package.json`（CLI）、`mcp/browser_task/mcp.json`、`mcp/computer_use/mcp.json`、`mcp/browser_task/stagehand-extension/manifest.json`、`skills/aap/skill.json`。
+2. 确认上下游同步：`skills/aap/SKILL.md`、`docs/cli.md`、测试与 `pnpm run check:docs && pnpm run check:harness && pnpm run check && pnpm run test:mcp-unit` 全绿。
+3. 提交后打带注释 tag `v<version>` 并推送 `main` 与 tag；GitHub Actions `AAP Release` 自动打包校验并发布 Release 资产。
+4. 本机激活与核对：`aap update --client all`（或 `--source local --version v<version> --client all`），随后执行 `aap doctor` 核对 CLI 垫片、`updates/current/mcp` 热重载指针、扩展重载、Native Host 固定路径与客户端配置；回滚执行 `aap update rollback`。
+
+## 服务端本机不可变发行分步规范
 
 1. 确定目标 40 位小写 Git SHA，并确认该 SHA 就是打包检出的 `HEAD` 且工作区干净；`packRelease` 会拒绝不符或脏的检出。
 2. 先在干净检出完成构建（`build`），再打包。发行只包含 `dist`、`packages/*/dist`、`packages/*/package.json`、`migrations`、`package.json` 与 `pnpm-lock.yaml`。

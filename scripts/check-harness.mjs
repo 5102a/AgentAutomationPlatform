@@ -567,6 +567,86 @@ async function checkMigrationSafety(root, report) {
   return result.violations.length;
 }
 
+const REQUIRED_PRODUCT_SKILL_TOKENS = [
+  'browser_profiles',
+  'browser_extract',
+  'browser_inspect',
+  'browser_task',
+  'browser_guide',
+  'browser_trace',
+  'desktop_windows',
+  'desktop_inspect',
+  'desktop_act',
+  'desktop_task',
+  'desktop_guide',
+  'desktop_trace',
+  'aap doctor',
+  'aap update',
+  'aap trace',
+  'supervisor.mjs',
+];
+
+const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+// Agent-First 上下游防漂移守卫：校验打包白名单、组件语义版本与产品 Skill 工具名覆盖一致性。
+async function checkMcpAndProductSkillSync(root, report) {
+  let checked = 0;
+  const bundlePath = join(root, 'scripts', 'aap-bundle.mjs');
+  if (await exists(bundlePath)) {
+    const bundleSource = await readFile(bundlePath, 'utf8');
+    for (const requiredShared of ['mcp/supervisor.mjs', 'mcp/shared', 'mcp/catalog.mjs', 'mcp/clients.mjs']) {
+      if (!bundleSource.includes(requiredShared)) {
+        report(`scripts/aap-bundle.mjs 的 MCP_SHARED_FILES 缺少必需共享项：${requiredShared}`);
+      }
+    }
+    checked += 1;
+  }
+
+  const mcpDir = join(root, 'mcp');
+  if (await exists(mcpDir)) {
+    const entries = await readdir(mcpDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of entries) {
+      if (!entry.isDirectory()) continue;
+      const manifestFile = join(mcpDir, entry.name, 'mcp.json');
+      if (!await exists(manifestFile)) continue;
+      try {
+        const meta = JSON.parse(await readFile(manifestFile, 'utf8'));
+        if (typeof meta.version !== 'string' || !SEMVER_PATTERN.test(meta.version)) {
+          report(`mcp/${entry.name}/mcp.json 版本号无效：${String(meta.version)}`);
+        }
+        checked += 1;
+      } catch {
+        report(`mcp/${entry.name}/mcp.json 不是合法 JSON`);
+      }
+    }
+  }
+
+  const productSkillMeta = join(root, 'skills', 'aap', 'skill.json');
+  const productSkillDoc = join(root, 'skills', 'aap', 'SKILL.md');
+  if (await exists(productSkillMeta)) {
+    try {
+      const meta = JSON.parse(await readFile(productSkillMeta, 'utf8'));
+      if (typeof meta.version !== 'string' || !SEMVER_PATTERN.test(meta.version)) {
+        report(`skills/aap/skill.json 版本号无效：${String(meta.version)}`);
+      }
+      checked += 1;
+    } catch {
+      report('skills/aap/skill.json 不是合法 JSON');
+    }
+  }
+  if (await exists(productSkillDoc)) {
+    const doc = await readFile(productSkillDoc, 'utf8');
+    for (const token of REQUIRED_PRODUCT_SKILL_TOKENS) {
+      if (!doc.includes(token)) {
+        report(`skills/aap/SKILL.md 缺少关键产品入口/工具说明：${token}（请同步更新产品 Skill 避免上下游漂移）`);
+      }
+    }
+    checked += 1;
+  }
+
+  return checked;
+}
+
 async function main() {
   const root = parseRoot(process.argv.slice(2));
   const violations = [];
@@ -581,6 +661,7 @@ async function main() {
   const generalFiles = await checkGeneralHarnessScope(root, report);
   const businessFiles = await checkBusinessHarnessScope(root, report);
   const generalEntries = await checkGeneralMemory(root, report);
+  const syncChecks = await checkMcpAndProductSkillSync(root, report);
   if (violations.length) {
     console.error(`工程 Harness 检查失败：${violations.length} 项违规。`);
     for (const item of violations) console.error(`- ${item}`);
@@ -594,7 +675,7 @@ async function main() {
     + `迁移 ${migrations} 份`
     + '（零停机静态门禁通过）、'
     + `通用层文件 ${generalFiles} 个、业务层文件 ${businessFiles} 个、`
-    + `通用 Memory 条目 ${generalEntries} 条。`,
+    + `通用 Memory 条目 ${generalEntries} 条、上下游同步检查 ${syncChecks} 项。`,
   );
 }
 

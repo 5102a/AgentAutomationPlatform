@@ -48,6 +48,11 @@ export async function sha256File(filePath) {
   return hash.digest('hex');
 }
 
+export async function sha256NormalizedTextFile(filePath) {
+  const text = (await readFile(filePath, 'utf8')).replaceAll('\r\n', '\n');
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 async function resolveGitSha(root, explicitSha) {
   if (explicitSha) return explicitSha;
   try {
@@ -220,9 +225,9 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
       };
     }
 
-    // 5. Native Host 脚本摘要
+    // 5. Native Host 脚本摘要（跨平台统一 LF 换行后再算 SHA-256，消除 Windows/Linux 假差异）
     const nativeHostScript = join(resolvedRoot, 'mcp/browser_task/stagehand-native-host.mjs');
-    const nativeHostSha256 = await sha256File(nativeHostScript);
+    const nativeHostSha256 = await sha256NormalizedTextFile(nativeHostScript);
 
     const manifest = {
       schemaVersion: 1,

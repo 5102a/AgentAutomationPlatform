@@ -47,8 +47,10 @@ node --env-file-if-exists=.env dist/cli/index.js status
 ```text
 aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
+aap doctor [--fix] [--json]
 aap version [--local | --all] [--json]
 aap update [status | check | apply | rollback] [options] [--json]
+aap trace [list | analyze] [--source workflow|browser|desktop|all] [--days N] [--limit N] [--json]
 aap observability [--json]
 aap workbench [--json]
 aap workflow list [--json]

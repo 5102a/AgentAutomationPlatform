@@ -1,4 +1,4 @@
-import { execFile, spawn } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { chmod, cp, lstat, mkdir, open, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
@@ -6,10 +6,16 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
+import {
+  downloadAndVerifyAsset,
+  fetchGitHubRelease,
+  resolveGitHubTokenCandidates,
+  type GitHubReleaseAsset,
+} from './github-release.ts';
+
+export { fetchGitHubRelease, resolveGitHubTokenCandidates, type GitHubReleaseAsset };
 
 const exec = promisify(execFile);
-const DIGEST = /^[a-f0-9]{64}$/;
-const DEFAULT_GITHUB_API = 'https://api.github.com';
 const DEFAULT_UPDATE_REPO = '5102a/AgentAutomationPlatform';
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const CLI_SHIM_MARKER = '# AAP-MANAGED-CLI-SHIM';
@@ -187,6 +193,11 @@ async function sha256File(filePath: string): Promise<string> {
   return hash.digest('hex');
 }
 
+async function sha256NormalizedTextFile(filePath: string): Promise<string> {
+  const text = (await readFile(filePath, 'utf8')).replaceAll('\r\n', '\n');
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
 async function writeFileAtomic(filePath: string, content: string): Promise<void> {
   await mkdir(dirname(filePath), { recursive: true });
   const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -295,7 +306,7 @@ export async function collectLocalVersions(options: {
 
   const nativeHostScript = join(repoRoot, 'mcp/browser_task/stagehand-native-host.mjs');
   const scriptSha256 = await pathExists(nativeHostScript)
-    ? await sha256File(nativeHostScript)
+    ? await sha256NormalizedTextFile(nativeHostScript)
     : (state?.current?.components.nativeHostSha256 ?? null);
   const browserConfig = resolveBrowserConfigPath(env);
   const launcherFile = join(dirname(browserConfig), 'stagehand-native-host', 'launcher.txt');
@@ -353,142 +364,6 @@ export async function resolveGitHubRepo(
     // fall through
   }
   return DEFAULT_UPDATE_REPO;
-}
-
-async function readGitCredentialToken(repo: string): Promise<string | undefined> {
-  return new Promise(resolveToken => {
-    const child = spawn('git', ['credential', 'fill'], {
-      env: { ...process.env, GIT_TERMINAL_PROMPT: '0' },
-      windowsHide: true,
-      stdio: ['pipe', 'pipe', 'ignore'],
-    });
-    let stdout = '';
-    const timer = setTimeout(() => {
-      child.kill();
-      resolveToken(undefined);
-    }, 4000);
-    timer.unref();
-    child.stdout.on('data', chunk => { stdout += String(chunk); });
-    child.on('error', () => { clearTimeout(timer); resolveToken(undefined); });
-    child.on('close', code => {
-      clearTimeout(timer);
-      if (code !== 0) {
-        resolveToken(undefined);
-        return;
-      }
-      const match = /^password=(.+)$/m.exec(stdout);
-      resolveToken(match?.[1]?.trim() || undefined);
-    });
-    child.stdin.end(`protocol=https\nhost=github.com\npath=${repo}.git\n\n`);
-  });
-}
-
-async function resolveGitHubToken(env: NodeJS.ProcessEnv, repo?: string): Promise<string | undefined> {
-  const fromEnv = env.AAP_GITHUB_TOKEN?.trim() || env.GITHUB_TOKEN?.trim() || env.GH_TOKEN?.trim();
-  if (fromEnv) return fromEnv;
-  try {
-    const { stdout } = await exec('gh', ['auth', 'token'], { windowsHide: true, timeout: 4000 });
-    const token = stdout.trim();
-    if (token) return token;
-  } catch {
-    // fallback to git credential helper
-  }
-  if (repo) {
-    return readGitCredentialToken(repo);
-  }
-  return undefined;
-}
-
-interface GitHubReleaseAsset {
-  readonly name: string;
-  readonly url: string;
-  readonly browser_download_url: string;
-}
-
-interface GitHubReleaseResponse {
-  readonly tag_name: string;
-  readonly assets: readonly GitHubReleaseAsset[];
-}
-
-export async function fetchGitHubRelease(options: {
-  readonly repo: string;
-  readonly version?: string;
-  readonly env?: NodeJS.ProcessEnv;
-  readonly apiBaseUrl?: string;
-  readonly fetchImpl?: typeof fetch;
-}): Promise<{
-  readonly manifest: ReleaseManifest;
-  readonly assets: ReadonlyMap<string, GitHubReleaseAsset>;
-  readonly token?: string;
-}> {
-  const env = options.env ?? process.env;
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const apiBase = (options.apiBaseUrl ?? env.AAP_GITHUB_API_URL ?? DEFAULT_GITHUB_API).replace(/\/+$/, '');
-  const token = await resolveGitHubToken(env, options.repo);
-  const headers: Record<string, string> = {
-    Accept: 'application/vnd.github+json',
-    'User-Agent': 'aap-cli-updater',
-    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-  };
-
-  const endpoint = options.version
-    ? `${apiBase}/repos/${options.repo}/releases/tags/${encodeURIComponent(options.version)}`
-    : `${apiBase}/repos/${options.repo}/releases/latest`;
-  const res = await fetchImpl(endpoint, { headers });
-  if (!res.ok) {
-    // 公开仓库在共享出口 IP 遇到 api.github.com 限流（403/429）且无 token 时，自动降级走 github.com 直链下载（不计入 API 配额）
-    if (!token && apiBase === DEFAULT_GITHUB_API && (res.status === 403 || res.status === 429)) {
-      const directManifestUrl = options.version
-        ? `https://github.com/${options.repo}/releases/download/${encodeURIComponent(options.version)}/release-manifest.json`
-        : `https://github.com/${options.repo}/releases/latest/download/release-manifest.json`;
-      const directRes = await fetchImpl(directManifestUrl, { headers: { 'User-Agent': 'aap-cli-updater' }, redirect: 'follow' });
-      if (directRes.ok) {
-        const manifest = (await directRes.json()) as ReleaseManifest;
-        if (manifest?.schemaVersion !== 1 || !manifest.components) {
-          throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
-        }
-        const tagBase = `https://github.com/${options.repo}/releases/download/${encodeURIComponent(manifest.release)}`;
-        const directAssets = new Map<string, GitHubReleaseAsset>();
-        const registerAsset = (name: string) => {
-          const url = `${tagBase}/${encodeURIComponent(name)}`;
-          directAssets.set(name, { name, url, browser_download_url: url });
-        };
-        registerAsset('release-manifest.json');
-        registerAsset(manifest.components.cli.asset);
-        for (const item of Object.values(manifest.components.mcp)) registerAsset(item.asset);
-        for (const item of Object.values(manifest.components.extension)) registerAsset(item.asset);
-        for (const item of Object.values(manifest.components.skill ?? {})) registerAsset(item.asset);
-        return { manifest, assets: directAssets };
-      }
-    }
-    const hint = (res.status === 401 || res.status === 403 || res.status === 404) && !token
-      ? '（如为私有仓库或触发 GitHub API 限流，请配置 GITHUB_TOKEN 或登录 gh auth login）'
-      : '';
-    throw new Error(`查询 GitHub Release 失败（HTTP ${res.status}）：${endpoint}${hint}`);
-  }
-  const release = (await res.json()) as GitHubReleaseResponse;
-  const assets = new Map<string, GitHubReleaseAsset>();
-  for (const asset of release.assets ?? []) {
-    assets.set(asset.name, asset);
-  }
-  const manifestAsset = assets.get('release-manifest.json');
-  if (!manifestAsset) {
-    throw new Error(`GitHub Release ${release.tag_name} 缺少 release-manifest.json 资产。`);
-  }
-  const manifestRes = await fetchImpl(token ? manifestAsset.url : manifestAsset.browser_download_url, {
-    headers: {
-      ...headers,
-      Accept: 'application/octet-stream',
-    },
-  });
-  if (!manifestRes.ok) {
-    throw new Error(`下载 release-manifest.json 失败（HTTP ${manifestRes.status}）。`);
-  }
-  const manifest = (await manifestRes.json()) as ReleaseManifest;
-  if (manifest?.schemaVersion !== 1 || !manifest.components) {
-    throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
-  }
-  return { manifest, assets, ...(token ? { token } : {}) };
 }
 
 export function planUpdate(
@@ -563,32 +438,6 @@ export function planUpdate(
     });
   }
   return plan;
-}
-
-async function downloadAndVerifyAsset(
-  asset: GitHubReleaseAsset,
-  expected: { readonly sha256: string; readonly bytes: number },
-  destFile: string,
-  options: { readonly token?: string; readonly fetchImpl?: typeof fetch },
-): Promise<void> {
-  const fetchImpl = options.fetchImpl ?? fetch;
-  const headers: Record<string, string> = {
-    Accept: 'application/octet-stream',
-    'User-Agent': 'aap-cli-updater',
-    ...(options.token ? { Authorization: `Bearer ${options.token}` } : {}),
-  };
-  const res = await fetchImpl(options.token ? asset.url : asset.browser_download_url, { headers });
-  if (!res.ok) throw new Error(`下载发行资产 ${asset.name} 失败（HTTP ${res.status}）。`);
-  const bytes = Buffer.from(await res.arrayBuffer());
-  if (bytes.length !== expected.bytes) {
-    throw new Error(`资产 ${asset.name} 大小不符（预期 ${expected.bytes}，实际 ${bytes.length}）。`);
-  }
-  const actualSha = createHash('sha256').update(bytes).digest('hex');
-  if (!DIGEST.test(expected.sha256) || actualSha !== expected.sha256) {
-    throw new Error(`资产 ${asset.name} SHA-256 校验失败（预期 ${expected.sha256}，实际 ${actualSha}）。`);
-  }
-  await mkdir(dirname(destFile), { recursive: true });
-  await writeFile(destFile, bytes);
 }
 
 async function verifyLocalAsset(
