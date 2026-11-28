@@ -359,13 +359,21 @@ function matchesAllowedPaths(file: string, allowedPaths: readonly string[]): boo
 
 // 每个改动文件都必须同时满足：落在白名单内，且不在 TCB 红线之内。越界与
 // TCB 各自报错，便于调用方与测试稳定区分两类 fail-closed 原因。
-function assertAllowedChangeSet(changedFiles: readonly string[], allowedPaths: readonly string[], includeNestedPaths = false): void {
+function assertAllowedChangeSet(
+  changedFiles: readonly string[],
+  allowedPaths: readonly string[],
+  includeNestedPaths = false,
+  enforceTcb = true,
+): void {
   for (const file of changedFiles) {
-    if (isTcbProtected(file)) {
+    if (enforceTcb && isTcbProtected(file)) {
       throw new Error(`改动触碰不可自改的 TCB 红线（${file}），拒绝交付。`);
     }
     const allowed = includeNestedPaths
-      ? allowedPaths.some(path => file === path || file.startsWith(path + '/'))
+      ? allowedPaths.some(path => {
+          const clean = path.replace(/\/+$/, '');
+          return file === clean || file.startsWith(clean + '/');
+        })
       : matchesAllowedPaths(file, allowedPaths);
     if (!allowed) {
       throw new Error(`改动越出 allowedPaths 白名单（${file}），拒绝交付。`);
@@ -728,7 +736,7 @@ export async function changedFilesBetween(
 
 export async function assertCommittedCodeChanges(
   repoRoot: string, baseSha: string, headSha: string, allowedPaths: readonly string[],
-  git: GitRunOptions = {}, includeNestedPaths = false,
+  git: GitRunOptions = {}, includeNestedPaths = false, enforceTcb = true,
 ): Promise<string[]> {
   if (headSha === baseSha) throw new Error('隔离执行没有产生有效的新提交，拒绝交付。');
   const ancestor = await runGit(repoRoot, ['merge-base', '--is-ancestor', baseSha, headSha], git).then(() => true, () => false);
@@ -737,7 +745,7 @@ export async function assertCommittedCodeChanges(
   const changedFiles = await changedFilesBetween(repoRoot, baseSha, headSha, git);
   if (!changedFiles.length) throw new Error('隔离执行没有产生任何文件改动，拒绝交付。');
   if (changedFiles.length > MAX_CHANGED_FILES) throw new Error('改动文件数超过上限 ' + MAX_CHANGED_FILES + '，拒绝交付。');
-  assertAllowedChangeSet(changedFiles, allowedPaths, includeNestedPaths);
+  assertAllowedChangeSet(changedFiles, allowedPaths, includeNestedPaths, enforceTcb);
   return changedFiles;
 }
 

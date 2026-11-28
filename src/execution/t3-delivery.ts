@@ -378,7 +378,7 @@ export function codeDeliveryCapabilities(options: {
     if (receipt.verdict === 'needs_rework') return output;
     if (stage === 'develop' || stage === 'quick') {
       if (head !== receipt.candidateSha || head === base) throw new Error('开发回执必须指向本阶段实际产生的候选提交。');
-      const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, isSelfRepo);
+      const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, true, isSelfRepo);
       const checks = node?.provider.verifyChecks ?? [];
       const checksPassed = checks.length ? await runCodeVerificationChecks({ repoRoot, worktreePath: worktree,
         baseSha: base, checks, signal, ...(options.checkRunner ? { checkRunner: options.checkRunner } : {}) }) : [];
