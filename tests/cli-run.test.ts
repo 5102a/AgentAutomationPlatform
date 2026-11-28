@@ -274,6 +274,24 @@ test('aap memory learn --from-task 与 aap run --learn：提炼、去重与失�
     assert.match(learned.entry.guidance, /验收标准：接口与回归测试通过；旧调用方零改动/);
     assert.ok(learned.entry.tags.includes('delivered'));
 
+    // 1b. 不传 options.client 时，memory learn 必须创建真实 SDK client（不能落入 LOCAL_ONLY_DOMAINS 占位客户端）
+    const fetchIo = capture();
+    const fakeTaskPayload = await learnClient.getTask(deliveredTaskId);
+    const fetchCode = await runCli(
+      ['memory', 'learn', '--from-task', deliveredTaskId, '--api', 'http://127.0.0.1:8786', '--json'],
+      {
+        env,
+        fetch: (async () => new Response(JSON.stringify(fakeTaskPayload), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })) as unknown as typeof fetch,
+        stdout: fetchIo.stdout,
+        stderr: fetchIo.stderr,
+      },
+    );
+    assert.equal(fetchCode, 0, fetchIo.err);
+    assert.equal((JSON.parse(fetchIo.out) as { created: boolean }).created, false);
+
     // 2. 再次提炼同一任务：按 scope+pattern 去重合并，不新增条目
     const againIo = capture();
     const againCode = await runCli(

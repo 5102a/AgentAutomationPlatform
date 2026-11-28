@@ -351,7 +351,7 @@ const CLI_DOMAINS = [
   'rsi', 'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'memory', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'trace', 'traces']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -456,9 +456,11 @@ export async function runCli(
       && (flagBool(parsed, 'local', false) || flagBool(parsed, 'all', false)
         || ['enable', 'disable', 'add', 'install', 'remove', 'rm', 'scaffold', 'validate'].includes(action ?? ''));
     const isLocalPreset = (domain === 'preset' || domain === 'presets') && action !== 'capture';
+    const isLocalMemory = domain === 'memory' && action !== 'learn';
     const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain)
       || isLocalWorkflow
       || isLocalPreset
+      || isLocalMemory
       || (domain === 'version' && flagBool(parsed, 'local', false));
     if (isLocalOnly) {
       client = options.client ?? createPlaceholderClient();
