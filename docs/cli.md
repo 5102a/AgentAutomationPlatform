@@ -52,7 +52,7 @@ aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-
 aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
-aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | learn --from-task <taskId> | search "<目标>" | stats | prune [--max-entries N] [--dry-run] | remove <id> [--json]
+aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | learn --from-task <taskId> | search "<目标>" | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold <0.5..0.95>] [--dry-run] | remove <id> [--json]
 aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
@@ -152,6 +152,30 @@ JSON 回执新增 `resumedNodes`（拓扑序的复用节点 ID 列表，无复�
 | 超出容量：给出 `--max-entries N` 且剩余条目多于 N | 其余条目按成功率与命中数从低到高淘汰至 N 条（同分先淘汰更旧的） |
 
 `--dry-run` 只计算并返回 `removedIds` / `remaining`，不写盘。`aap memory prune --max-entries 50 --dry-run --json` 可用于先复核再执行。
+
+#### 记忆库语义归并：`aap memory compact`
+
+`prune` 按失败计数与容量做「减法」，但长时间自学习会写进大量意思相同、措辞略有差异的经验（同一目标换个说法再来一次），它们各自都没到淘汰线，却会把 200 条容量挤满。`aap memory compact` 在**不丢信息**的前提下把这些近似条目压成一条：
+
+```bash
+aap memory compact --dry-run --json     # 先看归并分组
+aap memory compact --scope AgentAutomationPlatform --threshold 0.75 --json
+```
+
+| 维度 | 规则 |
+| --- | --- |
+| 比较范围 | 只在**同一 `scope`** 且**同状态维度**内比较；`[成功]` / `[失败]` / 通用三种维度互不跨状态合并（成功配方与失败教训信息价值相反） |
+| 相似度 | `pattern + tags` 词元集合的 Jaccard 相似度。中文按**二元组（bigram）**切分，英文/数字按词切分，因此中文长句无空格也能正确比对 |
+| 归并判据 | 相似度 `>= --threshold`（默认 `0.65`，允许 `0.5..0.95`；越界或非数值按用法错误退出 `2`） |
+| 代表条目 | 优先保留 `successHits` 高 → `hitCount` 高 → `updatedAt` 新 → `id` 字典序靠前者；`pattern` / `guidance` 取代表条目的正文 |
+| 计数合并 | 同簇累加 `hitCount` / `successHits` / `failureHits`，`updatedAt` 取簇内最新 |
+| 标签合并 | `tags` 按小写去重合并，保留首次出现的原始大小写 |
+
+回执字段：`mergedGroups`（归并组数）、`removedCount`（被吸收条目数）、`remaining`（归并后条数）、`threshold`、`dryRun`，以及 `groups[]`（每项 `keptId` / `mergedIds` / `similarity`，`similarity` 是该组内被吸收条目与代表条目的**最低** Jaccard 相似度，取 3 位小数）。
+
+`--dry-run` 只返回分组与计数，不写盘，回执内容与真实执行完全一致；`--scope` 只压缩指定作用域，缺省逐 scope 分桶处理。
+
+典型的周期性治理顺序是先 `prune` 清噪声，再 `compact` 合并近似条目。`compact` 不使用大模型、不联网，同一库快照多次执行结果一致（幂等：已归并的库再跑一次 `mergedGroups = 0`）。
 >
 > `--watch`（或 `-w`）按 `--interval` 清屏刷新，默认 1500ms。`--watch --json` 每次输出一行 NDJSON 快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。
 

@@ -25,7 +25,9 @@ import {
 } from '../src/cli/deliver-engine.ts';
 import {
   addMemory,
+  compactMemories,
   getMemoryStats,
+  listMemories,
   matchRelevantMemories,
   pruneMemories,
   recordMemoryOutcome,
@@ -47,6 +49,35 @@ function capture() {
 async function git(cwd: string, args: readonly string[]): Promise<string> {
   const { stdout } = await exec('git', [...args], { cwd, windowsHide: true });
   return stdout.trim();
+}
+
+/** 直接写入记忆库文件：归并测试需要确定的 hitCount / successHits / updatedAt，走 addMemory 无法构造。 */
+function memoryEntry(overrides: {
+  id: string;
+  scope: string;
+  pattern: string;
+  tags?: readonly string[];
+  hitCount?: number;
+  successHits?: number;
+  failureHits?: number;
+  updatedAt?: string;
+}): Record<string, unknown> {
+  return {
+    id: overrides.id,
+    scope: overrides.scope,
+    pattern: overrides.pattern,
+    guidance: `经验正文：${overrides.pattern}`,
+    tags: [...(overrides.tags ?? [])],
+    hitCount: overrides.hitCount ?? 0,
+    successHits: overrides.successHits ?? 0,
+    failureHits: overrides.failureHits ?? 0,
+    createdAt: '2026-01-01T00:00:00.000Z',
+    updatedAt: overrides.updatedAt ?? '2026-01-01T00:00:00.000Z',
+  };
+}
+
+async function writeMemoryFile(file: string, entries: readonly Record<string, unknown>[]): Promise<void> {
+  await writeFile(file, `${JSON.stringify({ schemaVersion: 1, entries }, null, 2)}\n`, 'utf8');
 }
 
 test('多项目仓库注册表：register / list / resolve / remove 与 CLI aap repo 闭环', async () => {
@@ -426,6 +457,199 @@ test('aap memory prune：淘汰高失败零成功条目、按容量裁剪低分�
     const badCode = await runCli(['memory', 'prune', '--max-entries', '0', '--json'], { env: cliEnv, stdout: badIo.stdout, stderr: badIo.stderr });
     assert.equal(badCode, 2);
     assert.match(badIo.err, /--max-entries 需要正整数/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap memory compact：中英文近义条目按 scope+状态维度聚类归并、累加计数与标签，不跨桶误合并', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-mem-compact-'));
+  const memFile = join(workDir, 'memories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile };
+  const WF = 'agent.code-quick-fix.v1';
+  const zhPattern = (suffix: string) => `[成功] Windows 子进程隐藏启动${suffix}（工作流：${WF}）`;
+  const enPattern = (suffix: string) => `[成功] Add memory compact semantic merge dedupe${suffix}（工作流：${WF}）`;
+
+  try {
+    await writeMemoryFile(memFile, [
+      // 中文近义对：zhA 成功次数更高，必须作为代表条目保留
+      memoryEntry({
+        id: 'mem_zh_success_a', scope: 'demo', pattern: zhPattern(''),
+        tags: ['from-task', 'delivered', 'demo'],
+        hitCount: 3, successHits: 5, updatedAt: '2026-03-01T00:00:00.000Z',
+      }),
+      memoryEntry({
+        id: 'mem_zh_success_b', scope: 'demo', pattern: zhPattern('方式'),
+        tags: ['from-task', 'review', 'DEMO', 'Windows'],
+        hitCount: 2, successHits: 1, failureHits: 1, updatedAt: '2026-03-02T00:00:00.000Z',
+      }),
+      // 同 scope 的 [失败] 维度：文本几乎相同，但绝不与 [成功] 合并
+      memoryEntry({
+        id: 'mem_zh_failed', scope: 'demo', pattern: `[失败] Windows 子进程隐藏启动（工作流：${WF}）`,
+        tags: ['from-task', 'failed', 'demo'], hitCount: 4, failureHits: 3,
+      }),
+      // 不同 scope 的同文本条目：绝不跨 scope 合并
+      memoryEntry({
+        id: 'mem_zh_other_scope', scope: 'other-repo', pattern: zhPattern(''),
+        tags: ['from-task', 'delivered', 'other-repo'], hitCount: 2, successHits: 2,
+      }),
+      // 同 scope 同维度但主题不同：不能被误合并
+      memoryEntry({
+        id: 'mem_zh_distinct', scope: 'demo', pattern: `[成功] 记忆库语义归并压缩重复经验（工作流：${WF}）`,
+        tags: ['from-task', 'delivered', 'demo'], hitCount: 1, successHits: 1,
+      }),
+      // 英文近义对：中文二元组之外的英文词元也要能聚类
+      memoryEntry({
+        id: 'mem_en_success_a', scope: 'demo', pattern: enPattern(''),
+        tags: ['from-task', 'delivered', 'demo'], hitCount: 1, successHits: 2,
+      }),
+      memoryEntry({
+        id: 'mem_en_success_b', scope: 'demo', pattern: enPattern(' pass'),
+        tags: ['from-task', 'review', 'demo'], hitCount: 2, successHits: 1, failureHits: 2,
+      }),
+    ]);
+
+    // 1. dry-run：只预览、不落盘，回执字段齐全
+    const preview = await compactMemories({ dryRun: true }, env);
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.threshold, 0.65);
+    assert.equal(preview.mergedGroups, 2, '中文与英文各一组');
+    assert.equal(preview.removedCount, 2);
+    assert.equal(preview.remaining, 5);
+    assert.equal((await listMemories({ env })).length, 7, '--dry-run 不得写盘');
+
+    const zhGroup = preview.groups.find(g => g.keptId === 'mem_zh_success_a');
+    assert.ok(zhGroup, '中文簇必须保留 successHits 更高的 zhA 作为代表');
+    assert.deepEqual(zhGroup.mergedIds, ['mem_zh_success_b']);
+    assert.ok(zhGroup.similarity >= 0.65 && zhGroup.similarity < 1, `相似度应在阈值内：${zhGroup.similarity}`);
+    assert.equal(zhGroup.similarity, 0.818);
+
+    const enGroup = preview.groups.find(g => g.keptId === 'mem_en_success_a');
+    assert.ok(enGroup, '英文簇必须保留 successHits 更高的 enA 作为代表');
+    assert.deepEqual(enGroup.mergedIds, ['mem_en_success_b']);
+    assert.equal(enGroup.similarity, 0.85);
+
+    // 跨状态、跨 scope、不同主题的条目一条都不许进入任何簇
+    const touched = new Set(preview.groups.flatMap(g => [g.keptId, ...g.mergedIds]));
+    for (const survivor of ['mem_zh_failed', 'mem_zh_other_scope', 'mem_zh_distinct']) {
+      assert.ok(!touched.has(survivor), `${survivor} 绝不能被归并`);
+    }
+
+    // 2. 实际执行：计数累加、标签按小写去重合并、取簇内最新时间
+    const applied = await compactMemories({}, env);
+    assert.equal(applied.mergedGroups, 2);
+    assert.equal(applied.removedCount, 2);
+    assert.equal(applied.remaining, 5);
+
+    const afterStats = await getMemoryStats(env);
+    assert.equal(afterStats.total, 5, '被吸收条目必须真正移除');
+    // 总命中不得因归并丢失：3+2+4+2+1+1+2 = 15
+    assert.equal(afterStats.totalHits, 15, '归并必须累加而不是丢弃命中计数');
+    // 正反馈：zhA 5 + zhB 1 + otherScope 2 + distinct 1 + enA 2 + enB 1 = 12
+    assert.equal(afterStats.totalSuccessHits, 12, '正反馈必须累加');
+    // 负反馈：zhFailed 3 + zhB 1 + enB 2 = 6
+    assert.equal(afterStats.totalFailureHits, 6, '负反馈必须累加');
+
+    const merged = (await listMemories({ env })).find(e => e.id === 'mem_zh_success_a');
+    assert.ok(merged);
+    assert.equal(merged.hitCount, 5, '3 + 2');
+    assert.equal(merged.successHits, 6, '5 + 1');
+    assert.equal(merged.failureHits, 1);
+    assert.equal(merged.updatedAt, '2026-03-02T00:00:00.000Z', '取簇内最新 updatedAt');
+    assert.equal(merged.scope, 'demo');
+    // 代表条目的 pattern / guidance 正文保持不变（不丢信息）
+    assert.equal(merged.pattern, zhPattern(''));
+    assert.equal(merged.guidance, `经验正文：${zhPattern('')}`);
+    // 标签按小写键去重：DEMO 与 demo 合并，只保留首次出现的大小写
+    assert.deepEqual(merged.tags, ['from-task', 'delivered', 'demo', 'review', 'Windows']);
+
+    const mergedEn = (await listMemories({ env })).find(e => e.id === 'mem_en_success_a');
+    assert.ok(mergedEn);
+    assert.equal(mergedEn.hitCount, 3);
+    assert.equal(mergedEn.successHits, 3);
+    assert.equal(mergedEn.failureHits, 2);
+    assert.deepEqual(mergedEn.tags, ['from-task', 'delivered', 'demo', 'review']);
+
+    // 3. 幂等：已归并的库再跑一次没有任何分组
+    const again = await compactMemories({}, env);
+    assert.equal(again.mergedGroups, 0);
+    assert.equal(again.removedCount, 0);
+    assert.equal(again.remaining, 5);
+    assert.deepEqual(again.groups, []);
+
+    // 4. 阈值：更严格时同一对不再合并，更宽松时仍合并
+    await writeMemoryFile(memFile, [
+      memoryEntry({ id: 'mem_thr_a', scope: 'demo', pattern: zhPattern(''), tags: ['demo'], successHits: 2 }),
+      memoryEntry({ id: 'mem_thr_b', scope: 'demo', pattern: zhPattern('方式'), tags: ['demo'], successHits: 1 }),
+    ]);
+    const strict = await compactMemories({ threshold: 0.95, dryRun: true }, env);
+    assert.equal(strict.threshold, 0.95);
+    assert.equal(strict.mergedGroups, 0, '0.818 < 0.95 不得合并');
+    const loose = await compactMemories({ threshold: 0.5, dryRun: true }, env);
+    assert.equal(loose.mergedGroups, 1, '0.818 >= 0.5 应合并');
+
+    // 5. --scope 只压缩指定作用域
+    await writeMemoryFile(memFile, [
+      memoryEntry({ id: 'mem_s_a', scope: 'repo-a', pattern: zhPattern(''), tags: ['demo'], successHits: 2 }),
+      memoryEntry({ id: 'mem_s_b', scope: 'repo-a', pattern: zhPattern('方式'), tags: ['demo'], successHits: 1 }),
+      memoryEntry({ id: 'mem_s_c', scope: 'repo-b', pattern: zhPattern(''), tags: ['demo'], successHits: 2 }),
+      memoryEntry({ id: 'mem_s_d', scope: 'repo-b', pattern: zhPattern('方式'), tags: ['demo'], successHits: 1 }),
+    ]);
+    const scoped = await compactMemories({ scope: 'repo-a', dryRun: true }, env);
+    assert.equal(scoped.scope, 'repo-a');
+    assert.equal(scoped.mergedGroups, 1);
+    assert.equal(scoped.remaining, 3, '只统计并压缩 repo-a：4 条中移除 1 条');
+
+    // 6. 非法阈值由库函数拒绝
+    await assert.rejects(() => compactMemories({ threshold: 0.49 }, env), /0\.5\.\.0\.95/);
+    await assert.rejects(() => compactMemories({ threshold: 0.96 }, env), /0\.5\.\.0\.95/);
+
+    // 7. CLI 子命令：--dry-run 回执字段与落盘行为
+    const cliFile = join(workDir, 'cli-memories.json');
+    const cliEnv = { ...process.env, AAP_MEMORY_FILE: cliFile };
+    await writeMemoryFile(cliFile, [
+      memoryEntry({ id: 'mem_cli_a', scope: 'demo', pattern: zhPattern(''), tags: ['demo'], hitCount: 2, successHits: 4 }),
+      memoryEntry({ id: 'mem_cli_b', scope: 'demo', pattern: zhPattern('方式'), tags: ['review'], hitCount: 1, successHits: 1 }),
+      memoryEntry({ id: 'mem_cli_c', scope: 'demo', pattern: `[失败] Windows 子进程隐藏启动（工作流：${WF}）`, tags: ['failed'] }),
+    ]);
+    const dryIo = capture();
+    const dryCode = await runCli(['memory', 'compact', '--dry-run', '--json'], { env: cliEnv, stdout: dryIo.stdout, stderr: dryIo.stderr });
+    assert.equal(dryCode, 0, dryIo.err);
+    const dryJson = JSON.parse(dryIo.out) as {
+      dryRun: boolean; threshold: number; mergedGroups: number; removedCount: number; remaining: number;
+      groups: Array<{ keptId: string; mergedIds: string[]; similarity: number }>;
+    };
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.threshold, 0.65);
+    assert.equal(dryJson.mergedGroups, 1);
+    assert.equal(dryJson.removedCount, 1);
+    assert.equal(dryJson.remaining, 2);
+    // 这组夹具的 tags 是 demo / review（与上方不同），Jaccard 因此是 0.789 而非 0.818
+    assert.deepEqual(dryJson.groups, [{ keptId: 'mem_cli_a', mergedIds: ['mem_cli_b'], similarity: 0.789 }]);
+    assert.equal((await listMemories({ env: cliEnv })).length, 3, '--dry-run 不得写盘');
+
+    const applyIo = capture();
+    const applyCode = await runCli(['memory', 'compact', '--threshold', '0.75', '--json'], { env: cliEnv, stdout: applyIo.stdout, stderr: applyIo.stderr });
+    assert.equal(applyCode, 0, applyIo.err);
+    const applyJson = JSON.parse(applyIo.out) as { dryRun: boolean; threshold: number; mergedGroups: number; removedCount: number; remaining: number };
+    assert.equal(applyJson.dryRun, false);
+    assert.equal(applyJson.threshold, 0.75, '--threshold 必须透传到库函数');
+    assert.equal(applyJson.mergedGroups, 1);
+    assert.equal(applyJson.removedCount, 1);
+    assert.equal(applyJson.remaining, 2);
+    assert.equal((await listMemories({ env: cliEnv })).length, 2);
+
+    // 8. 非法 --threshold 是用法错误（退出码 2，且不动库）
+    for (const bad of ['0.49', '0.96', 'abc']) {
+      const badIo = capture();
+      const badCode = await runCli(['memory', 'compact', '--threshold', bad, '--json'], { env: cliEnv, stdout: badIo.stdout, stderr: badIo.stderr });
+      assert.equal(badCode, 2, `--threshold ${bad} 应以退出码 2 拒绝`);
+      assert.match(badIo.err, /--threshold 需要 0\.5\.\.0\.95 之间的数值/);
+    }
+    const missingValueIo = capture();
+    const missingValueCode = await runCli(['memory', 'compact', '--threshold', '--json'], { env: cliEnv, stdout: missingValueIo.stdout, stderr: missingValueIo.stderr });
+    assert.equal(missingValueCode, 2);
+    assert.equal((await listMemories({ env: cliEnv })).length, 2, '非法参数不得改动记忆库');
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

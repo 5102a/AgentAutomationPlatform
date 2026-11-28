@@ -1,6 +1,7 @@
 import {
   CliUsageError,
   flagBool,
+  flagBoundedNumber,
   flagInt,
   flagString,
   requireArg,
@@ -11,13 +12,17 @@ import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import {
   addMemory,
+  compactMemories,
   defaultMemoryFile,
   getMemoryStats,
   learnMemoryFromTask,
   listMemories,
   matchRelevantMemories,
+  MAX_COMPACT_THRESHOLD,
+  MIN_COMPACT_THRESHOLD,
   pruneMemories,
   removeMemory,
+  type CompactMemoriesResult,
   type PruneMemoriesResult,
 } from '../memory-store.ts';
 import { resolveTaskId } from '../task-id.ts';
@@ -29,6 +34,7 @@ import { resolveTaskId } from '../task-id.ts';
  * - `aap memory learn --from-task <taskId> [--json]`（从 review/delivered/rejected/failed 任务提炼一条经验）
  * - `aap memory search "<目标>" [--scope <scope>] [--limit N] [--json]`
  * - `aap memory prune [--max-entries N] [--dry-run] [--json]`（淘汰反复失败的低质经验并裁剪到容量上限）
+ * - `aap memory compact [--scope <scope>] [--threshold 0.5..0.95] [--dry-run] [--json]`（语义相似度归并去重）
  * - `aap memory remove <id> [--json]`
  */
 export async function runMemoryCommand(
@@ -134,7 +140,46 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
-  if (sub === 'prune' || sub === 'gc' || sub === 'compact') {
+  if (sub === 'compact' || sub === 'merge') {
+    const scope = flagString(args, 'scope');
+    const threshold = flagBoundedNumber(args, 'threshold', {
+      min: MIN_COMPACT_THRESHOLD,
+      max: MAX_COMPACT_THRESHOLD,
+      label: '0.5..0.95',
+    });
+    const dryRun = flagBool(args, 'dry-run', false);
+    let compacted: CompactMemoriesResult;
+    try {
+      compacted = await compactMemories(
+        {
+          ...(scope ? { scope } : {}),
+          ...(threshold !== undefined ? { threshold } : {}),
+          dryRun,
+        },
+        ctx.env,
+      );
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    const phase = dryRun ? '预览' : '已执行';
+    const detail = compacted.mergedGroups === 0
+      ? '没有达到相似度阈值的重复经验。'
+      : renderTable(
+          ['保留条目', '归并条目', '最低相似度'],
+          compacted.groups.map(g => [g.keptId, g.mergedIds.join(','), g.similarity.toFixed(3)]),
+        );
+    emitResult(
+      ctx,
+      compacted,
+      `记忆库语义归并${phase}（${compacted.file}）：归并 ${compacted.mergedGroups} 组 · 移除 ${compacted.removedCount} 条 · 保留 ${compacted.remaining} 条`
+      + `（阈值 Jaccard >= ${compacted.threshold}${compacted.scope ? `，作用域 ${compacted.scope}` : ''}）`
+      + (dryRun ? '（--dry-run 未落盘）' : '')
+      + `\n${detail}`,
+    );
+    return EXIT_OK;
+  }
+
+  if (sub === 'prune' || sub === 'gc') {
     const maxEntries = flagInt(args, 'max-entries');
     if (maxEntries !== undefined && maxEntries < 1) {
       throw new CliUsageError(`--max-entries 需要正整数，收到：${maxEntries}`);
@@ -185,5 +230,5 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
-  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、stats、prune、remove`);
+  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、stats、prune、compact、remove`);
 }

@@ -68,7 +68,7 @@ export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
       recommend: 'aap workflow recommend "<目标>" --local --json',
       retry: 'aap task retry <taskId> --wait --json',
       preset: 'aap preset list | save <name> --spec <json>',
-      memory: 'aap memory list | add --pattern "<场景>" --guidance "<经验>" | search "<目标>" | prune [--max-entries N] [--dry-run]',
+      memory: 'aap memory list | add --pattern "<场景>" --guidance "<经验>" | search "<目标>" | prune [--max-entries N] [--dry-run] | compact [--threshold 0.5..0.95] [--dry-run]',
       trace: 'aap trace analyze --source all --days 7 --json',
       doctor: 'aap doctor [--fix] --json',
       update: 'aap update --client all --json',

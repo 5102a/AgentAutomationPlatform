@@ -222,6 +222,28 @@ export function flagNonNegativeInt(
   return n;
 }
 
+/**
+ * 读取有界数值标志（`--name 0.65`），用于小数阈值。
+ *
+ * 与 `flagNonNegativeInt` 同型：缺失返回 undefined，越界或非数值一律抛 `CliUsageError`，
+ * 让脚本稳定拿到退出码 2。`label` 用于把「0.5..0.95」这类业务区间写进提示语。
+ */
+export function flagBoundedNumber(
+  args: ParsedArgs,
+  name: string,
+  options: { readonly min: number; readonly max: number; readonly label?: string },
+): number | undefined {
+  const rangeText = options.label ?? `${options.min}..${options.max}`;
+  const raw = readValue(args, name, `${rangeText} 的数值`).raw;
+  if (raw === undefined) return undefined;
+  const trimmed = raw.trim();
+  const n = trimmed === '' ? Number.NaN : Number(trimmed);
+  if (!Number.isFinite(n) || n < options.min || n > options.max) {
+    throw new CliUsageError(`参数 --${name} 需要 ${rangeText} 之间的数值，收到：${raw}`);
+  }
+  return n;
+}
+
 /** 把白名单渲染成「a、b 或 c」形式，供用法错误提示复用。 */
 function describeChoices(allowed: readonly string[]): string {
   if (allowed.length <= 1) return allowed.join('');

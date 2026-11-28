@@ -371,6 +371,280 @@ export async function getMemoryStats(env: NodeJS.ProcessEnv = process.env): Prom
 }
 
 // ---------------------------------------------------------------------------
+// 记忆库语义归并压缩（`aap memory compact`）
+// ---------------------------------------------------------------------------
+
+/** 默认归并阈值：同 scope、同状态维度下 Jaccard 相似度 >= 0.65 视为同簇。 */
+export const DEFAULT_COMPACT_THRESHOLD = 0.65;
+/** `compactMemories` 接受的阈值下界。 */
+export const MIN_COMPACT_THRESHOLD = 0.5;
+/** `compactMemories` 接受的阈值上界。 */
+export const MAX_COMPACT_THRESHOLD = 0.95;
+
+export interface CompactMemoriesOptions {
+  /** 只压缩该作用域；缺省按 scope 分桶后逐桶压缩。 */
+  readonly scope?: string;
+  /** Jaccard 相似度阈值，取值 0.5..0.95，缺省 0.65。 */
+  readonly threshold?: number;
+  /** 只预览不落盘。 */
+  readonly dryRun?: boolean;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+/** 一个被归并的簇：代表条目、被吸收条目与簇内最低相似度。 */
+export interface CompactedMemoryGroup {
+  readonly keptId: string;
+  readonly mergedIds: readonly string[];
+  /**
+   * 簇内被吸收条目与代表条目的**最低** Jaccard 相似度（保留 3 位小数）。
+   * 取最小值是为了让回执的断言直接成立：组内每一项合并都达到阈值。
+   */
+  readonly similarity: number;
+}
+
+export interface CompactMemoriesResult {
+  readonly file: string;
+  readonly dryRun: boolean;
+  readonly threshold: number;
+  readonly scope?: string;
+  readonly mergedGroups: number;
+  readonly removedCount: number;
+  readonly remaining: number;
+  readonly groups: readonly CompactedMemoryGroup[];
+}
+
+/**
+ * CJK 与其它无空格文字区段。用码点区间判断而不是正则字符类：中文长句没有空格时，
+ * 仍需按二元组切出词元，否则整句会退化成 0 个 token，相似度恒为 0。
+ */
+function isCjkCodePoint(code: number): boolean {
+  return (code >= 0x3400 && code <= 0x4dbf) // CJK 扩展 A
+    || (code >= 0x4e00 && code <= 0x9fff) // CJK 基本区
+    || (code >= 0xf900 && code <= 0xfaff) // CJK 兼容区
+    || (code >= 0x3040 && code <= 0x30ff) // 平假名 / 片假名
+    || (code >= 0xac00 && code <= 0xd7af); // 谚文音节
+}
+
+/** 拉丁/数字词元；长度 1 的字符区分度太低，直接丢弃。 */
+const WORD_RUN = /[a-z0-9]+/g;
+
+/**
+ * 把文本切成连续的中文/假名/谚文区段，供二元组切分。
+ * 逐码点扫描（而非正则字符类）是为了让区间在本文件里可读、可扩展。
+ */
+function splitCjkRuns(text: string): string[] {
+  const runs: string[] = [];
+  let current = '';
+  for (const ch of text) {
+    if (isCjkCodePoint(ch.codePointAt(0) ?? 0)) {
+      current += ch;
+    } else if (current !== '') {
+      runs.push(current);
+      current = '';
+    }
+  }
+  if (current !== '') runs.push(current);
+  return runs;
+}
+
+/**
+ * 相似度词元集合：英文按词、中文按二元组（bigram）。
+ *
+ * 只用 pattern + tags（含状态前缀与工作流标签），不读 guidance —— guidance 常是大段
+ * 自由文本，会把不同场景的条目拉到一起，反而更容易误合并。
+ */
+function similarityTokens(text: string): Set<string> {
+  const tokens = new Set<string>();
+  const lower = text.toLowerCase();
+  for (const match of lower.matchAll(WORD_RUN)) {
+    if (match[0].length >= 2) tokens.add(match[0]);
+  }
+  for (const run of splitCjkRuns(lower)) {
+    if (run.length === 1) {
+      tokens.add(run);
+      continue;
+    }
+    for (let i = 0; i + 1 < run.length; i += 1) tokens.add(run.slice(i, i + 2));
+  }
+  return tokens;
+}
+
+function entryTokens(entry: MemoryEntry): Set<string> {
+  return similarityTokens(`${entry.pattern}\n${entry.tags.join('\n')}`);
+}
+
+function jaccard(a: ReadonlySet<string>, b: ReadonlySet<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersection = 0;
+  for (const token of a) {
+    if (b.has(token)) intersection += 1;
+  }
+  const union = a.size + b.size - intersection;
+  return union === 0 ? 0 : intersection / union;
+}
+
+/**
+ * 状态维度：`learn` 写入的 pattern 以 `[成功]` / `[失败]` 开头，手工条目视为通用。
+ * 三种维度互不跨状态合并 —— 成功配方与失败教训的信息价值相反，合并会互相污染。
+ */
+function statusDimension(pattern: string): string {
+  const match = /^\s*(?:\[|【)\s*(成功|失败)\s*(?:\]|】)/.exec(pattern);
+  return match ? match[1]! : 'general';
+}
+
+/** 代表条目优先序：成功次数高 > 命中多 > 更新晚 > ID 稳定。 */
+function compareRepresentative(a: MemoryEntry, b: MemoryEntry): number {
+  return (b.successHits ?? 0) - (a.successHits ?? 0)
+    || b.hitCount - a.hitCount
+    || b.updatedAt.localeCompare(a.updatedAt)
+    || a.id.localeCompare(b.id);
+}
+
+/** 归并一个簇：保留代表条目的正文，累加计数并去重合并标签。 */
+function mergeCluster(entries: readonly MemoryEntry[]): MemoryEntry {
+  const rep = entries[0]!;
+  const tags: string[] = [];
+  const seen = new Set<string>();
+  let hitCount = 0;
+  let successHits = 0;
+  let failureHits = 0;
+  let updatedAt = rep.updatedAt;
+  for (const entry of entries) {
+    hitCount += entry.hitCount;
+    successHits += entry.successHits ?? 0;
+    failureHits += entry.failureHits ?? 0;
+    if (entry.updatedAt > updatedAt) updatedAt = entry.updatedAt;
+    for (const tag of entry.tags) {
+      const trimmed = tag.trim();
+      const key = trimmed.toLowerCase();
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      tags.push(trimmed);
+    }
+  }
+  return { ...rep, tags, hitCount, successHits, failureHits, updatedAt };
+}
+
+function roundSimilarity(value: number): number {
+  return Math.round(value * 1000) / 1000;
+}
+
+/**
+ * 语义归并压缩：把同 scope、同状态维度、表达同一件事的重复经验合并成一条。
+ *
+ * 判据与取舍：
+ * - 只在 `scope` + 状态维度（成功 / 失败 / 通用）相同的桶内比较，绝不跨桶；
+ * - 相似度 = pattern+tags 词元集合的 Jaccard；中文按二元组切分，英文按词；
+ * - 贪心聚类：桶内条目先按代表优先序排序，再逐条与已有簇的**代表条目**比对，
+ *   命中最相似的一簇（同分取先建立的簇）。因此代表一定是最优条目、聚类顺序确定，
+ *   同一库快照多次执行结果一致。
+ * - 簇内累加 `hitCount` / `successHits` / `failureHits`，标签按小写键去重合并，
+ *   `guidance` / `pattern` 保留代表条目的，`updatedAt` 取簇内最新；
+ * - `dryRun` 只返回结果不落盘，回执与真实执行完全一致。
+ *
+ * 这样长期自学习写入的近似经验会持续收敛，而不是把 200 条容量挤满。
+ */
+export async function compactMemories(
+  options: CompactMemoriesOptions = {},
+  env: NodeJS.ProcessEnv = options.env ?? process.env,
+): Promise<CompactMemoriesResult> {
+  const threshold = options.threshold ?? DEFAULT_COMPACT_THRESHOLD;
+  if (typeof threshold !== 'number' || !Number.isFinite(threshold)
+    || threshold < MIN_COMPACT_THRESHOLD || threshold > MAX_COMPACT_THRESHOLD) {
+    throw new Error(
+      `相似度阈值需要 0.5..0.95 之间的数值，收到：${String(options.threshold)}`,
+    );
+  }
+  const dryRun = options.dryRun ?? false;
+  const scopeArg = options.scope?.trim() ?? '';
+  const scopeFilter = scopeArg ? scopeArg.toLowerCase() : undefined;
+
+  const store = await readStore(env);
+  const buckets = new Map<string, MemoryEntry[]>();
+  for (const entry of store.entries) {
+    if (scopeFilter && entry.scope.toLowerCase() !== scopeFilter) continue;
+    const key = `${entry.scope.toLowerCase()}::${statusDimension(entry.pattern)}`;
+    const bucket = buckets.get(key);
+    if (bucket) bucket.push(entry);
+    else buckets.set(key, [entry]);
+  }
+
+  const replacements = new Map<string, MemoryEntry>();
+  const removedIds = new Set<string>();
+  const groups: CompactedMemoryGroup[] = [];
+
+  for (const bucket of buckets.values()) {
+    if (bucket.length < 2) continue;
+    const members = [...bucket].sort(compareRepresentative);
+    const clusters: Array<{
+      readonly rep: MemoryEntry;
+      readonly tokens: ReadonlySet<string>;
+      readonly entries: MemoryEntry[];
+      readonly mergedIds: string[];
+      minSimilarity: number;
+    }> = [];
+    for (const entry of members) {
+      const tokens = entryTokens(entry);
+      let bestIdx = -1;
+      let bestSimilarity = 0;
+      for (let i = 0; i < clusters.length; i += 1) {
+        const similarity = jaccard(tokens, clusters[i]!.tokens);
+        if (similarity >= threshold && similarity > bestSimilarity) {
+          bestIdx = i;
+          bestSimilarity = similarity;
+        }
+      }
+      if (bestIdx >= 0) {
+        const cluster = clusters[bestIdx]!;
+        cluster.entries.push(entry);
+        cluster.mergedIds.push(entry.id);
+        cluster.minSimilarity = Math.min(cluster.minSimilarity, bestSimilarity);
+      } else {
+        clusters.push({
+          rep: entry,
+          tokens,
+          entries: [entry],
+          mergedIds: [],
+          minSimilarity: 1,
+        });
+      }
+    }
+    for (const cluster of clusters) {
+      if (cluster.mergedIds.length === 0) continue;
+      replacements.set(cluster.rep.id, mergeCluster(cluster.entries));
+      for (const mergedId of cluster.mergedIds) removedIds.add(mergedId);
+      groups.push({
+        keptId: cluster.rep.id,
+        mergedIds: [...cluster.mergedIds],
+        similarity: roundSimilarity(cluster.minSimilarity),
+      });
+    }
+  }
+
+  const next: MemoryEntry[] = [];
+  for (const entry of store.entries) {
+    if (removedIds.has(entry.id)) continue;
+    next.push(replacements.get(entry.id) ?? entry);
+  }
+
+  if (!dryRun && removedIds.size > 0) {
+    await writeStore(next, env);
+  }
+
+  return {
+    file: defaultMemoryFile(env),
+    dryRun,
+    threshold,
+    ...(scopeArg ? { scope: scopeArg } : {}),
+    mergedGroups: groups.length,
+    removedCount: removedIds.size,
+    // 与写盘一致：writeStore 会按 MAX_MEMORY_ENTRIES 截断，回执不夸大实际留存条数
+    remaining: Math.min(next.length, MAX_MEMORY_ENTRIES),
+    groups,
+  };
+}
+
+// ---------------------------------------------------------------------------
 // 从任务回执提炼结构化经验（`aap memory learn --from-task` / `aap run --learn`）
 // ---------------------------------------------------------------------------
 

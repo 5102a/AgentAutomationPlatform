@@ -36,6 +36,7 @@ aap deliver --plan .aap-plan.json --retries 2 --integrate --json
 # 5. 查看本仓库经验沉淀统计，后续同类需求将自动命中并按正负反馈加权排序；定期淘汰噪声经验
 aap memory stats --json
 aap memory prune --max-entries 100 --dry-run --json
+aap memory compact --dry-run --json                      # 语义归并：同 scope 同状态维度下近似经验合并成一条
 ```
 
 ---
@@ -125,6 +126,7 @@ aap preset capture my-flow --from-task <taskId> --json   # 从成功交付的任
 aap memory add --pattern "Windows 子进程" --guidance "必须设置 windowsHide: true" --tags windows --json
 aap memory learn --from-task <taskId> --json              # 从已收口任务自动提炼一条结构化经验（成功记配方 / 失败记根因）
 aap memory prune --max-entries 100 --dry-run --json       # 预览淘汰反复失败的低质经验并裁剪到容量上限（去掉 --dry-run 落盘）
+aap memory compact --threshold 0.7 --dry-run --json       # 预览语义归并：同 scope 同状态维度的近似经验合并成一条（去掉 --dry-run 落盘）
 aap run "<目标描述>" --json                               # 收口后默认自动提炼经验并按 scope+pattern 去重写入本机记忆库（--no-learn 关闭）
 aap run --preset weekly-audit --json                     # 自动检索并注入相关历史经验（--no-memory 关闭）
 
@@ -149,7 +151,7 @@ aap task decide <taskId> --decision accept --json
 - `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制、GitHub 认证与 `t3-providers` 实例一致性；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap doctor` 的 `t3-providers` 项读取 `T3CODE_HOME`（默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，比对已启用工作流引用的 `t3Providers.instance`；缺失或未启用时输出 WARN 并列出本机可用实例名与映射建议，齐备时 OK。该项只产出 OK/WARN，不改变 doctor 退出码；设置文件缺失时如实 WARN。
 - `aap inbox --json`：查看待审批与待验收汇总。
-- `aap memory list | add | learn --from-task <taskId> | search | stats | prune [--max-entries N] [--dry-run] | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run` 与 `aap deliver` **默认**在收口后自动提炼并回写正负反馈权重（`--no-learn` 关闭）。`prune` 淘汰 `failureHits >= 2 且 successHits === 0` 的噪声经验，并按 `--max-entries N` 把其余条目裁到容量上限；`--dry-run` 只返回 `removedIds` / `remaining` 不落盘。
+- `aap memory list | add | learn --from-task <taskId> | search | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold 0.5..0.95] [--dry-run] | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run` 与 `aap deliver` **默认**在收口后自动提炼并回写正负反馈权重（`--no-learn` 关闭）。`prune` 淘汰 `failureHits >= 2 且 successHits === 0` 的噪声经验，并按 `--max-entries N` 把其余条目裁到容量上限；`--dry-run` 只返回 `removedIds` / `remaining` 不落盘。`compact` 语义归并近似经验：只在同一 `scope` 且同状态维度（`[成功]` / `[失败]` / 通用互不跨状态合并）内比较，相似度取 `pattern+tags` 词元集合的 Jaccard（中文按二元组、英文按词），`>= --threshold`（默认 `0.65`，允许 `0.5..0.95`，非法退出 `2`）归并到同簇代表条目（优先 `successHits` 高 → `hitCount` 高 → `updatedAt` 新），并累加 `hitCount`/`successHits`/`failureHits`、去重合并 `tags`；回执 `mergedGroups` / `removedCount` / `remaining` / `groups[{keptId,mergedIds,similarity}]`，`--dry-run` 只预览不落盘。长期自学习应先 `prune` 清噪声再 `compact` 收敛，避免重复经验挤满 200 条容量。
 - `aap repo list | register [path] [--name <alias>] | remove <name>`：多项目 Git 仓库注册表；服务端自动按 `repository` 动态路由至对应本地 Git 仓库隔离工作树。
 - `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。`--report <file.md>` 把整单结果导出为结构化 Markdown 交付报告（概要、拓扑顺序、每节点状态/taskId/candidateSha/改动文件/耗时/摘要或错误、集成合流与 finalVerify 的命令+exitCode+输出摘要、沉淀经验条数），`--json` 回执新增 `reportFile` 绝对路径；`--dry-run` 下同样生成计划预览报告。
 - `aap deliver --resume-from <prev-result.json>`：断点续跑。读取上一轮 `aap deliver --json` 完整回执，`ok=true` 且终态为 `delivered`/`review` 的节点直接复用（保留原 `taskId`/`candidateSha`/`changedFiles`/`summary` 并标注 `resumed: true`），失败节点及其下游重新派单；任一上游本轮被重跑时该节点不得跳过，确保下游契约来自本轮真实产出。回执新增 `resumedNodes`（复用节点 ID 列表），报告概要增加「复用节点」行、节点状态标注「（复用上一轮）」；文件不可读或结构不合法按用法错误退出 `2`。

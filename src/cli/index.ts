@@ -71,7 +71,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
   repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
-  memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | prune | remove
+  memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | prune | compact | remove
   capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
@@ -203,6 +203,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap memory search "<目标描述>" [--scope <scope>] [--limit N] [--json]
   aap memory stats [--json]
   aap memory prune [--max-entries N] [--dry-run] [--json]
+  aap memory compact [--scope <scope>] [--threshold <0.5..0.95>] [--dry-run] [--json]
   aap memory remove <id> [--json]
 
 说明：
@@ -211,6 +212,9 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - 落库按 scope（仓库名，缺省 global）+ pattern（目标@工作流）去重：命中既有条目即覆盖更新，回执 created=false。
   - prune 淘汰噪声经验：failureHits >= 2 且 successHits === 0 的条目一律移除；给出 --max-entries N 时其余条目按
     成功率与命中数排序裁剪到 N 条。--dry-run 只预览 removedIds / remaining 不落盘，回执字段 remaining 为淘汰后条数。
+  - compact 做语义归并：同一 scope 且同状态维度（[成功] / [失败] / 通用互不跨状态合并）内，按 pattern+tags 的
+    词元集合（中文二元组 + 英文词元）计算 Jaccard 相似度，>= --threshold（默认 0.65）归并到同簇代表条目并累加
+    命中与正负反馈计数、去重合并 tags；--dry-run 只预览 groups / removedCount / remaining 不落盘。
 `,
   doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证 / T3 Provider 实例一致性）
 
