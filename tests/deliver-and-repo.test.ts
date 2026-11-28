@@ -316,3 +316,18 @@ test('integrateDeliverResults：遇脏工作区安全拒绝', async () => {
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('aap service status --json：离线/无服务时如实返回结构化状态', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-svc-status-'));
+  const env = { ...process.env, AAP_HOST_ROOT: workDir, AAP_API_URL: 'http://127.0.0.1:19999' };
+  try {
+    const io = capture();
+    const code = await runCli(['service', 'status', '--json'], { env, stdout: io.stdout, stderr: io.stderr });
+    assert.equal(code, 0, io.err);
+    const parsed = JSON.parse(io.out) as { running: boolean; apiUrl: string };
+    assert.equal(parsed.running, false);
+    assert.equal(parsed.apiUrl, 'http://127.0.0.1:19999');
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

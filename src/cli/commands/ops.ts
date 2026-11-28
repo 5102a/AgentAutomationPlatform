@@ -1,7 +1,10 @@
+import { readFile } from 'node:fs/promises';
+import { join, resolve } from 'node:path';
 import { CliUsageError, flagBool, flagNonNegativeInt, parseArgv } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_ERROR, EXIT_OK } from '../format.ts';
 import type { LauncherRunResult } from '../launcher.ts';
+import { resolveRepoRoot } from '../update-engine.ts';
 
 /**
  * 本机进程生命周期、校验、发版与备份命令域（全部无控制台隐藏链执行）：
@@ -14,6 +17,7 @@ import type { LauncherRunResult } from '../launcher.ts';
  */
 
 const SERVICE_MODES = new Set([
+  'status',
   'start',
   'stop',
   'restart',
@@ -182,20 +186,72 @@ async function runServiceRestart(
   return EXIT_OK;
 }
 
+async function readJsonSafe<T>(filePath: string): Promise<T | null> {
+  try {
+    return JSON.parse(await readFile(filePath, 'utf8')) as T;
+  } catch {
+    return null;
+  }
+}
+
+async function runServiceStatus(ctx: CliContext): Promise<number> {
+  const hostRoot = resolve(ctx.env.AAP_LAUNCHER_ROOT?.trim() || ctx.env.AAP_HOST_ROOT?.trim() || resolveRepoRoot(ctx.env));
+  const apiUrl = (ctx.env.AAP_API_URL?.trim() || `http://127.0.0.1:${ctx.env.AAP_PORT?.trim() || '8786'}`).replace(/\/+$/, '');
+  const [current, active] = await Promise.all([
+    readJsonSafe<{ instanceId?: string; pid?: number }>(join(hostRoot, '.local', 'service', 'current.json')),
+    readJsonSafe<{ sha?: string; previousSha?: string; activatedAt?: string }>(join(hostRoot, '.local', 'releases', 'active.json')),
+  ]);
+
+  let health: { ok: boolean; release?: string } | null = null;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 3000);
+    try {
+      const res = await fetch(`${apiUrl}/api/v1/health`, { signal: controller.signal });
+      if (res.ok) {
+        health = (await res.json()) as { ok: boolean; release?: string };
+      }
+    } finally {
+      clearTimeout(timer);
+    }
+  } catch {
+    health = null;
+  }
+
+  const running = Boolean(health?.ok);
+  const payload = {
+    running,
+    apiUrl,
+    hostRoot,
+    pid: current?.pid ?? null,
+    instanceId: current?.instanceId ?? null,
+    activeRelease: active?.sha ?? null,
+    runningRelease: health?.release ?? null,
+    activatedAt: active?.activatedAt ?? null,
+  };
+  const summary = running
+    ? `AAP 服务运行中（${apiUrl}，PID=${payload.pid ?? 'unknown'}，release=${(payload.runningRelease ?? '-').slice(0, 12)}）`
+    : `AAP 服务未运行（${apiUrl}，当前激活发行=${(payload.activeRelease ?? '-').slice(0, 12)}）`;
+  emitResult(ctx, payload, summary);
+  return EXIT_OK;
+}
+
 export async function runServiceCommand(
   ctx: CliContext,
   action: string | undefined,
   rawRest: readonly string[],
 ): Promise<number> {
-  if (!action || !SERVICE_MODES.has(action)) {
+  const resolved = action ?? 'status';
+  if (!SERVICE_MODES.has(resolved)) {
     throw new CliUsageError(
-      `未知 service 子命令：${action ?? '（空）'}。支持：${[...SERVICE_MODES].join('、')}`,
+      `未知 service 子命令：${resolved}。支持：${[...SERVICE_MODES].join('、')}`,
     );
   }
 
-  if (action === 'start' || action === 'stop') return runServiceLifecycle(ctx, action, rawRest);
-  if (action === 'restart') return runServiceRestart(ctx, rawRest);
-  return executeLauncher(ctx, [action, ...rawRest]);
+  if (resolved === 'status') return runServiceStatus(ctx);
+  if (resolved === 'start' || resolved === 'stop') return runServiceLifecycle(ctx, resolved, rawRest);
+  if (resolved === 'restart') return runServiceRestart(ctx, rawRest);
+  return executeLauncher(ctx, [resolved, ...rawRest]);
 }
 
 export async function runReleaseCommand(

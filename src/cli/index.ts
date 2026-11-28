@@ -90,8 +90,8 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   health                健康探针与迁移完整性
 
 命令域（本机服务与运行运维）：
-  service               本机服务启停（Windows、Linux、macOS）：
-                        start | stop | restart [--no-wait] [--wait-ms N] |
+  service               本机服务启停与状态（Windows、Linux、macOS）：
+                        status | start | stop | restart [--no-wait] [--wait-ms N] |
                         check-config | migrate
   worker                多 Worker 池：list | drain <workerId> | reap
   observability         任务分布、连接池水位与路线图遥测

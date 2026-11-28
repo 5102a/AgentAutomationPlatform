@@ -320,8 +320,12 @@ export async function readJsonObjectFlag(
   try {
     parsed = JSON.parse(raw);
   } catch (error) {
+    const msg = error instanceof Error ? error.message : String(error);
+    const psHint = msg.includes('Expected property name') || process.platform === 'win32'
+      ? `（提示：PowerShell 下内联 JSON 引号易被吞，建议改用 --${flagName}-file <path.json> 或 --spec <plan.json>）`
+      : '';
     throw new CliUsageError(
-      `--${flagName} 不是合法 JSON：${error instanceof Error ? error.message : String(error)}`,
+      `--${flagName} 不是合法 JSON：${msg}${psHint}`,
     );
   }
   if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
