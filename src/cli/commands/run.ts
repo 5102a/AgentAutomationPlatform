@@ -15,6 +15,7 @@ import {
 import type { CliContext } from '../context.ts';
 import { emitResult, renderTable, shortId } from '../format.ts';
 import { buildTaskNextAction } from '../next-action.ts';
+import { matchRelevantMemories, recordMemoryHits } from '../memory-store.ts';
 import { normalizeRunSpec, readPreset, savePreset, type TaskRunSpec } from '../presets.ts';
 import { collectTaskReport, writeTaskReportFile } from '../task-report.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
@@ -331,7 +332,21 @@ export async function runEndToEndCommand(
   const title = flagString(args, 'title')?.trim()
     || loadedSpec.title
     || (goalText.length > 60 ? `${goalText.slice(0, 57)}...` : goalText);
-  const input = buildAutoInput(selectedWorkflowId, goalText, workspace, {
+
+  // 自动检索本机跨会话经验记忆库并附加到 originalRequest（可 --no-memory 关闭）
+  const useMemory = !flagBool(args, 'no-memory', false);
+  const matchedMemories = useMemory
+    ? await matchRelevantMemories(goalText, {
+        scope: basename(workspace.repository),
+        limit: 3,
+        env: ctx.env,
+      }).catch(() => [])
+    : [];
+  const enrichedGoalText = matchedMemories.length > 0
+    ? `${goalText}\n\n[历史经验参考]\n${matchedMemories.map(m => `- (${m.scope}) ${m.pattern}: ${m.guidance}`).join('\n')}`
+    : goalText;
+
+  const input = buildAutoInput(selectedWorkflowId, enrichedGoalText, workspace, {
     ...(explicitRepo ? { explicitRepo } : {}),
     ...(explicitBaseCommit ? { explicitBaseCommit } : {}),
     ...(explicitPaths ? { explicitPaths } : {}),
@@ -362,6 +377,7 @@ export async function runEndToEndCommand(
       workflow: selectedWorkflowId,
       reasons: recommendationReasons,
       ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
+      ...(matchedMemories.length > 0 ? { appliedMemories: matchedMemories.map(m => ({ id: m.id, scope: m.scope, pattern: m.pattern })) } : {}),
       workspace: {
         repository: workspace.repository,
         repoName: basename(workspace.repository),
@@ -393,6 +409,9 @@ export async function runEndToEndCommand(
     { workflow: selectedWorkflowId, title, input, goal },
     idempotencyKey,
   );
+  if (matchedMemories.length > 0) {
+    await recordMemoryHits(matchedMemories.map(m => m.id), ctx.env).catch(() => {});
+  }
 
   if (noWait) {
     const payload = {

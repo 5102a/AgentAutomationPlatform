@@ -584,6 +584,7 @@ const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'aap run',
   'aap batch',
   'aap preset',
+  'aap memory',
   'aap doctor',
   'aap update',
   'aap trace',

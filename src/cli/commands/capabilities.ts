@@ -2,6 +2,7 @@ import { access } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
+import { listMemories } from '../memory-store.ts';
 import { listPresets } from '../presets.ts';
 import { collectLocalVersions, resolveUpdateHome } from '../update-engine.ts';
 import { readMergedWorkflowCatalog } from '../workflow-store.ts';
@@ -12,10 +13,11 @@ import { readMergedWorkflowCatalog } from '../workflow-store.ts';
  */
 export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
   const updateHome = resolveUpdateHome(ctx.env);
-  const [local, workflowCatalog, presets, supervisorReady] = await Promise.all([
+  const [local, workflowCatalog, presets, memories, supervisorReady] = await Promise.all([
     collectLocalVersions({ updateHome, env: ctx.env }),
     readMergedWorkflowCatalog({ env: ctx.env }),
     listPresets(ctx.env),
+    listMemories({ env: ctx.env }),
     access(join(updateHome, 'current', 'mcp', 'supervisor.mjs')).then(() => true, () => false),
   ]);
 
@@ -52,6 +54,7 @@ export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
       goal: p.spec.goal ?? null,
       description: p.spec.description ?? null,
     })),
+    memories: { total: memories.length },
     mcp: mcpServers,
     extension: {
       stagehand: local.extension.stagehand.installedVersion ?? local.extension.stagehand.repoVersion,
@@ -65,6 +68,7 @@ export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
       recommend: 'aap workflow recommend "<目标>" --local --json',
       retry: 'aap task retry <taskId> --wait --json',
       preset: 'aap preset list | save <name> --spec <json>',
+      memory: 'aap memory list | add --pattern "<场景>" --guidance "<经验>" | search "<目标>"',
       trace: 'aap trace analyze --source all --days 7 --json',
       doctor: 'aap doctor [--fix] --json',
       update: 'aap update --client all --json',

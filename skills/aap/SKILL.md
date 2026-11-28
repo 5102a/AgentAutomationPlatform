@@ -88,7 +88,8 @@ aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过
 aap batch --from ./tasks.json --concurrency 3 --auto-accept --json
 aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
 aap preset capture my-flow --from-task <taskId> --json   # 从成功交付的任务一键提炼可复用预设
-aap run --preset weekly-audit --json
+aap memory add --pattern "Windows 子进程" --guidance "必须设置 windowsHide: true" --tags windows --json
+aap run --preset weekly-audit --json                     # 自动检索并注入相关历史经验（--no-memory 关闭）
 
 # 2. 异步任务挂接等待 & 失败任务一键重试升级
 aap task wait <taskId> --auto-accept --json

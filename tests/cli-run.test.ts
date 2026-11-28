@@ -559,6 +559,32 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
     const md = await readFile(reportPath, 'utf8');
     assert.match(md, /AAP 端到端交付报告：端到端交付验收测试/);
     assert.match(md, /final deliverable content/);
+
+    // 8. aap memory add/search/list -> aap run 自动注入相关经验
+    const memFile = join(workDir, 'memories.json');
+    const memEnv = { ...env, AAP_MEMORY_FILE: memFile };
+    const addMemIo = capture();
+    const addMemCode = await runCli(
+      ['memory', 'add', '--pattern', 'Windows 子进程隐藏链', '--guidance', '所有子进程必须设 windowsHide: true', '--tags', 'windows,subprocess', '--json'],
+      { env: memEnv, stdout: addMemIo.stdout, stderr: addMemIo.stderr },
+    );
+    assert.equal(addMemCode, 0, addMemIo.err);
+    const addedMem = JSON.parse(addMemIo.out) as { id: string };
+    assert.ok(addedMem.id.startsWith('mem_'));
+
+    const memRunIo = capture();
+    const memRunCode = await runCli(
+      ['run', '修复 Windows 子进程弹框问题', '--dry-run', '--json'],
+      { env: memEnv, client: batchClient, stdout: memRunIo.stdout, stderr: memRunIo.stderr },
+    );
+    assert.equal(memRunCode, 0, memRunIo.err);
+    const memRunJson = JSON.parse(memRunIo.out) as {
+      appliedMemories: Array<{ id: string }>;
+      request: { input: { originalRequest: string } };
+    };
+    assert.equal(memRunJson.appliedMemories.length, 1);
+    assert.equal(memRunJson.appliedMemories[0]?.id, addedMem.id);
+    assert.match(memRunJson.request.input.originalRequest, /windowsHide: true/);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
