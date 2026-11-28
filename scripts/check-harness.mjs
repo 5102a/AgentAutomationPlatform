@@ -607,6 +607,15 @@ async function checkMcpAndProductSkillSync(root, report) {
     checked += 1;
   }
 
+  const releasePath = join(root, 'scripts', 'aap-release.mjs');
+  if (await exists(releasePath)) {
+    const releaseSource = await readFile(releasePath, 'utf8');
+    if (!releaseSource.includes("'workflows'")) {
+      report("scripts/aap-release.mjs 未将 'workflows' 纳入不可变发行白名单");
+    }
+    checked += 1;
+  }
+
   const mcpDir = join(root, 'mcp');
   if (await exists(mcpDir)) {
     const entries = await readdir(mcpDir, { withFileTypes: true }).catch(() => []);

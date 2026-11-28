@@ -25,7 +25,7 @@ const DIGEST = /^[a-f0-9]{64}$/;
 // 发行（如生产 v11 / v12）因此逐字节保持原校验路径，`verifyRelease` 与
 // `rollbackRelease` 的向下兼容代价为零行。
 const MANAGED_ROOTS_V1 = ['dist', 'migrations', 'packages'];
-const MANAGED_ROOTS_V2 = ['dist', 'migrations', 'packages', 'harness', '.agents', 'plugins'];
+const MANAGED_ROOTS_V2 = ['dist', 'migrations', 'packages', 'harness', '.agents', 'plugins', 'workflows'];
 const TOP_FILES = ['package.json', 'pnpm-lock.yaml'];
 // `scripts/windows.pyw` 是发行启动链自身的可信启动器（`src/server/main.ts` 的
 // `resolveWindowsLauncher` 从包根向下查找它，`runGit` 也用它隐藏控制台）。
@@ -44,6 +44,8 @@ const VARIABLE_SOURCES = [
   // 文件都进 `manifest.files` 并逐个校验 SHA-256。插件不在可变层白名单内，RSI 不得
   // 写它；发行只按打包当时的字节做完整性校验。
   ['plugins', 'plugins'],
+  // 产品内置共享工作流目录（声明式 DAG 与 Provider 路由），目录存在且非空才纳入发行并逐文件校验 SHA-256。
+  ['workflows', 'workflows'],
 ];
 // 只复制运行需要的内容；.env、数据目录、模型凭据一律不进入发行。
 const SOURCES = [
