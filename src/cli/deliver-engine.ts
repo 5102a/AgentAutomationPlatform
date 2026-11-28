@@ -51,6 +51,8 @@ export interface DeliverNodeResult {
   readonly durationMs: number;
   readonly autoAccepted?: boolean;
   readonly error?: string;
+  /** 本次未派单，直接复用上一轮 `--resume-from` 结果中的交付物。 */
+  readonly resumed?: boolean;
 }
 
 export interface VerifyCommandResult {
@@ -82,6 +84,8 @@ export interface DeliverExecutionResult {
   readonly order: readonly string[];
   readonly nodes: readonly DeliverNodeResult[];
   readonly integration?: IntegrationResult;
+  /** 本次从 `--resume-from` 上一轮结果中直接复用、未重新派单的节点 ID（拓扑序）。 */
+  readonly resumedNodes?: readonly string[];
   /** 本次是否开启收口后自动提炼经验（默认 true，`--no-learn` 为 false）。 */
   readonly learnEnabled: boolean;
   readonly learnedMemories?: number;
@@ -236,6 +240,59 @@ export function extractNodeDeliverable(detail: TaskDetail | undefined): {
     ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
     ...(summary ? { summary } : {}),
   };
+}
+
+/** 可断点复用的节点终态：只有真正交付完成的节点才允许跳过派单。 */
+const RESUMABLE_STATUSES: ReadonlySet<string> = new Set(['delivered', 'review']);
+
+/**
+ * 从上一轮 `aap deliver --json` 的完整回执中提取可复用节点。
+ *
+ * 只接受 `ok === true` 且终态为 `delivered` / `review` 的节点；`failed` / `rejected` /
+ * `skipped` / `error` / `dry-run` 以及 `ok=false` 的节点一律不进入重用集合，下一轮会重新执行。
+ *
+ * 结构不合法（不是 JSON 对象、缺 `nodes` 数组）时抛错，由 CLI 转成用法错误（exit=2），
+ * 避免把「读错文件」静默当成「没有可复用节点」而整单重跑。
+ */
+export function loadResumeNodes(prevResult: unknown): Map<string, DeliverNodeResult> {
+  if (!prevResult || typeof prevResult !== 'object' || Array.isArray(prevResult)) {
+    throw new Error('上一轮交付结果必须是 JSON 对象（即 aap deliver --json 的完整回执）。');
+  }
+  const nodes = (prevResult as Record<string, unknown>).nodes;
+  if (!Array.isArray(nodes)) {
+    throw new Error('上一轮交付结果缺少 nodes 数组，无法识别可复用节点。');
+  }
+
+  const resumeNodes = new Map<string, DeliverNodeResult>();
+  for (const item of nodes) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const n = item as Record<string, unknown>;
+    const id = typeof n.id === 'string' ? n.id.trim() : '';
+    const status = typeof n.status === 'string' ? n.status : '';
+    if (!id || n.ok !== true || !RESUMABLE_STATUSES.has(status)) continue;
+
+    const changedFiles = Array.isArray(n.changedFiles)
+      ? n.changedFiles.filter((f): f is string => typeof f === 'string')
+      : undefined;
+
+    resumeNodes.set(id, {
+      id,
+      title: typeof n.title === 'string' && n.title.trim() ? n.title.trim() : id,
+      status: status as 'delivered' | 'review',
+      ok: true,
+      ...(typeof n.workflow === 'string' && n.workflow.trim() ? { workflow: n.workflow.trim() } : {}),
+      ...(typeof n.taskId === 'string' && n.taskId.trim() ? { taskId: n.taskId.trim() } : {}),
+      ...(typeof n.candidateSha === 'string' && /^[a-f0-9]{40}$/i.test(n.candidateSha)
+        ? { candidateSha: n.candidateSha.toLowerCase() }
+        : {}),
+      ...(changedFiles && changedFiles.length > 0 ? { changedFiles } : {}),
+      ...(typeof n.summary === 'string' && n.summary.trim() ? { summary: n.summary.trim() } : {}),
+      // 本次未派单，耗时按 0 计，避免把上一轮的耗时重复计入本轮总耗时。
+      durationMs: 0,
+      ...(typeof n.autoAccepted === 'boolean' ? { autoAccepted: n.autoAccepted } : {}),
+    });
+  }
+  return resumeNodes;
 }
 
 function buildUpstreamContextPrompt(
@@ -425,6 +482,8 @@ export async function executeDeliverPlan(
     readonly concurrency?: number;
     readonly timeoutMs?: number;
     readonly cwd?: string;
+    /** 上一轮已完成的节点（`loadResumeNodes` 的结果）。命中且上游未被重跑的节点跳过派单。 */
+    readonly resumeNodes?: ReadonlyMap<string, DeliverNodeResult>;
   } = {},
 ): Promise<DeliverExecutionResult> {
   const startedAt = Date.now();
@@ -434,6 +493,13 @@ export async function executeDeliverPlan(
   const learn = options.learn ?? true;
   const concurrency = Math.max(1, Math.min(16, options.concurrency ?? plan.concurrency ?? 3));
   const defaultTimeoutMs = options.timeoutMs ?? 600_000;
+  // 断点续跑：dry-run 只做预览，节点本来就不会派单，因此不复用也不改写上一轮结论。
+  // 只保留本轮计划里仍存在的节点，上一轮多出来的节点自然被忽略。
+  const prevResults = dryRun ? undefined : options.resumeNodes;
+  const prevResultMap = new Map<string, DeliverNodeResult>();
+  for (const [id, res] of prevResults ?? []) {
+    if (plan.nodes.some(node => node.id === id)) prevResultMap.set(id, res);
+  }
 
   const [workflows, workspace] = await Promise.all([
     ctx.client.listWorkflows(ctx.signal),
@@ -457,6 +523,24 @@ export async function executeDeliverPlan(
   const runNode = async (nodeId: string): Promise<void> => {
     const node = nodeMap.get(nodeId)!;
     const nodeStart = Date.now();
+
+    // 断点续跑：复用上一轮已完成节点。上下游契约一致性优先于省一次派单，因此以下任一情况都
+    // 必须重跑：任一上游本轮被重跑（`resumed !== true`，含被跳过或失败的上游）、上游已不在本轮
+    // 计划内、或上游结果缺失。只有整条上游链本次都命中复用，才跳过派单。
+    const reused = prevResultMap.get(nodeId);
+    if (reused) {
+      const rerunDep = (node.dependsOn ?? []).find(dep => resultMap.get(dep)?.resumed !== true);
+      if (rerunDep === undefined) {
+        // 复用上一轮交付物；标题以本轮计划为准，耗时只计本次（跳过了派单）。
+        resultMap.set(nodeId, {
+          ...reused,
+          title: node.title ?? reused.title,
+          durationMs: Date.now() - nodeStart,
+          resumed: true,
+        });
+        return;
+      }
+    }
 
     // 检查上游是否有失败
     const failedDep = (node.dependsOn ?? []).find(dep => {
@@ -587,6 +671,7 @@ export async function executeDeliverPlan(
   }
 
   const orderedResults = order.map(id => resultMap.get(id)!).filter(Boolean);
+  const resumedNodes = orderedResults.filter(r => r.resumed).map(r => r.id);
   const allNodesOk = orderedResults.every(r => r.ok);
 
   let integration: IntegrationResult | undefined;
@@ -645,6 +730,7 @@ export async function executeDeliverPlan(
     totalDurationMs: Date.now() - startedAt,
     order,
     nodes: orderedResults,
+    ...(resumedNodes.length > 0 ? { resumedNodes } : {}),
     ...(integration ? { integration } : {}),
     learnEnabled: learn,
     ...(learn ? { learnedMemories } : {}),
@@ -691,6 +777,9 @@ export function formatDeliverReportMarkdown(result: DeliverExecutionResult): str
     `| 基线提交 | ${result.baseCommit ? `\`${result.baseCommit}\`` : '（未解析到基线，按各节点当前 HEAD）'} |`,
     `| 总耗时 | ${formatDuration(result.totalDurationMs)} (${result.totalDurationMs}ms) |`,
     `| 节点 | ${result.nodes.filter(n => n.ok).length}/${result.nodes.length} 成功 |`,
+    `| 复用节点 | ${result.resumedNodes && result.resumedNodes.length > 0
+      ? `${result.resumedNodes.length} 个：${result.resumedNodes.map(id => `\`${id}\``).join(', ')}`
+      : '（无）'} |`,
     `| 沉淀经验 | ${result.learnEnabled
       ? (result.learnedMemories !== undefined ? `${result.learnedMemories} 条` : '已开启（无沉淀）')
       : '已关闭（--no-learn）'} |`,
@@ -715,7 +804,7 @@ export function formatDeliverReportMarkdown(result: DeliverExecutionResult): str
     const note = node.error ? `❌ ${node.error}` : (node.summary ?? node.title);
     lines.push([
       `| ${markdownCell(node.id, 60)}`,
-      `${node.ok ? '✅' : '⚠️'} ${node.status}${node.autoAccepted ? '（已自动验收）' : ''}`,
+      `${node.ok ? '✅' : '⚠️'} ${node.status}${node.resumed ? '（复用上一轮）' : ''}${node.autoAccepted ? '（已自动验收）' : ''}`,
       node.taskId ? `\`${node.taskId}\`` : '-',
       node.candidateSha ? `\`${node.candidateSha}\`` : '-',
       formatDuration(node.durationMs),

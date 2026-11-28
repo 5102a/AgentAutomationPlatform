@@ -18,6 +18,7 @@ import {
   executeDeliverPlan,
   formatDeliverReportMarkdown,
   integrateDeliverResults,
+  loadResumeNodes,
   validateDeliverPlan,
   writeDeliverReportFile,
   type DeliverExecutionResult,
@@ -627,8 +628,412 @@ test('aap deliver --report：Markdown 端到端交付报告落盘内容与 JSON 
   }
 });
 
-test('integrateDeliverResults：遇脏工作区安全拒绝', async () => {
-  const workDir = await mkdtemp(join(tmpdir(), 'aap-dirty-int-'));
+test('loadResumeNodes：只提取 ok 且 delivered/review 的节点，非法结构抛错', () => {
+  const sha = 'b'.repeat(40);
+  const map = loadResumeNodes({
+    nodes: [
+      { id: 'done', title: '已完成', status: 'delivered', ok: true, taskId: 't-1', candidateSha: sha, changedFiles: ['a.ts'], summary: '摘要', durationMs: 1234 },
+      { id: 'reviewed', title: '待验收', status: 'review', ok: true, taskId: 't-2' },
+      { id: 'failed', title: '失败', status: 'failed', ok: false, error: 'x' },
+      { id: 'rejected', title: '拒绝', status: 'rejected', ok: true },
+      { id: 'errored', title: '异常', status: 'error', ok: true },
+      { id: 'skipped', title: '跳过', status: 'skipped', ok: false },
+      { id: 'preview', title: '预览', status: 'dry-run', ok: true },
+      { id: '', title: '空 ID', status: 'delivered', ok: true },
+      'not-an-object',
+    ],
+  });
+  // 只有真正交付完成（且 ok=true）的节点进入复用集合
+  assert.deepEqual([...map.keys()], ['done', 'reviewed']);
+  const done = map.get('done')!;
+  assert.equal(done.candidateSha, sha);
+  assert.deepEqual(done.changedFiles, ['a.ts']);
+  assert.equal(done.summary, '摘要');
+  // 复用节点本次未派单，耗时不得把上一轮数字重复计入本轮
+  assert.equal(done.durationMs, 0);
+  assert.equal(map.get('reviewed')!.candidateSha, undefined);
+
+  assert.throws(() => loadResumeNodes(null), /必须是 JSON 对象/);
+  assert.throws(() => loadResumeNodes([]), /必须是 JSON 对象/);
+  assert.throws(() => loadResumeNodes({ title: '缺 nodes' }), /缺少 nodes 数组/);
+});
+
+test('aap deliver --resume-from：上游成功节点跳过复用、失败节点重跑、下游契约透传且 --integrate 合流成功', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-deliver-resume-'));
+  const repoDir = join(workDir, 'resume-demo');
+  const memFile = join(workDir, 'memories.json');
+  const regFile = join(workDir, 'repositories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPOSITORIES_FILE: regFile };
+
+  try {
+    // 1. 真实 Git 仓库：三个候选提交（contract → backend → frontend），用于 cherry-pick 合流
+    await exec('git', ['init', repoDir], { windowsHide: true });
+    await git(repoDir, ['config', 'user.email', 'test@aap.local']);
+    await git(repoDir, ['config', 'user.name', 'AAP Test']);
+    await writeFile(join(repoDir, 'README.md'), '# Resume Demo\n', 'utf8');
+    await git(repoDir, ['add', '.']);
+    await git(repoDir, ['commit', '-m', 'init']);
+    const baseSha = await git(repoDir, ['rev-parse', 'HEAD']);
+
+    await git(repoDir, ['checkout', '-b', 'cand-contract', baseSha]);
+    await writeFile(join(repoDir, 'contract.mjs'), 'export const CONTRACT = "v1";\n', 'utf8');
+    await git(repoDir, ['add', 'contract.mjs']);
+    await git(repoDir, ['commit', '-m', 'feat(contract): add shared contract']);
+    const contractSha = await git(repoDir, ['rev-parse', 'HEAD']);
+
+    await git(repoDir, ['checkout', '-b', 'cand-backend', baseSha]);
+    await writeFile(
+      join(repoDir, 'server.mjs'),
+      'import { CONTRACT } from "./contract.mjs";\nexport const api = () => CONTRACT;\n',
+      'utf8',
+    );
+    await git(repoDir, ['add', 'server.mjs']);
+    await git(repoDir, ['commit', '-m', 'feat(backend): consume contract']);
+    const backendSha = await git(repoDir, ['rev-parse', 'HEAD']);
+
+    await git(repoDir, ['checkout', '-b', 'cand-frontend', baseSha]);
+    await writeFile(
+      join(repoDir, 'web.mjs'),
+      'import { api } from "./server.mjs";\nconsole.log("RESUME_OK:" + api());\n',
+      'utf8',
+    );
+    await git(repoDir, ['add', 'web.mjs']);
+    await git(repoDir, ['commit', '-m', 'feat(frontend): consume api']);
+    const frontendSha = await git(repoDir, ['rev-parse', 'HEAD']);
+    await git(repoDir, ['checkout', '-B', 'main', baseSha]);
+
+    const workflows: WorkflowInfo[] = [{
+      id: 'agent.code-quick-fix.v1',
+      title: '快速修复',
+      delivery: 'quick',
+      inputSchema: {},
+    }];
+
+    // 2. 每个节点的交付脚本：backend 第一次失败、第二次成功；contract/frontend 一次成功
+    const nodeShas: Record<string, string> = { contract: contractSha, backend: backendSha, frontend: frontendSha };
+    const nodeFiles: Record<string, string[]> = {
+      contract: ['contract.mjs'],
+      backend: ['server.mjs'],
+      frontend: ['web.mjs'],
+    };
+    let seq = 0;
+    const submitted: { nodeId: string; prompt: string }[] = [];
+    let backendFailuresLeft = 1;
+    const taskResults = new Map<string, TaskDetail>();
+
+    const makeDetail = (id: string, nodeId: string, status: 'delivered' | 'failed'): TaskDetail => ({
+      task: {
+        id,
+        title: `[resume] ${nodeId}`,
+        workflow: 'agent.code-quick-fix.v1',
+        status,
+        version: 1,
+        input: {} as TaskDetail['task']['input'],
+        goal: null,
+        updatedAt: new Date().toISOString(),
+        archivedAt: null,
+      },
+      steps: [{
+        id: `step-${nodeId}`,
+        version: 1,
+        key: 'quick',
+        status: status === 'delivered' ? 'done' : 'failed',
+        attempt: 1,
+        upstreamIds: [],
+        error: status === 'delivered' ? null : '首次尝试失败',
+        output: status === 'delivered'
+          ? {
+            codeArtifacts: { commitSha: nodeShas[nodeId] },
+            codeVerification: { commitSha: nodeShas[nodeId], changedFiles: nodeFiles[nodeId] },
+            receipt: { candidateSha: nodeShas[nodeId], summary: `${nodeId} 已交付` },
+          }
+          : {},
+      }],
+      events: [],
+      cursor: 1,
+      delivery: null,
+    });
+
+    const fakeClient = {
+      async listWorkflows() { return workflows; },
+      async createTask(req: { title: string; workflow: string; input: Record<string, unknown> }) {
+        seq += 1;
+        const id = `00000000-0000-4000-8000-00000000020${seq}`;
+        const prompt = String(req.input.originalRequest ?? '');
+        // 节点识别：prompt 以该节点自身 goal 开头，取最早出现的节点 ID（上游契约块在其后）
+        const nodeId = (['contract', 'backend', 'frontend'] as const)
+          .map(id => ({ id, at: prompt.indexOf(id) }))
+          .filter(item => item.at >= 0)
+          .sort((a, b) => a.at - b.at)[0]?.id ?? 'contract';
+        submitted.push({ nodeId, prompt });
+        const failed = nodeId === 'backend' && backendFailuresLeft > 0;
+        if (failed) backendFailuresLeft -= 1;
+        taskResults.set(id, makeDetail(id, nodeId, failed ? 'failed' : 'delivered'));
+        return { id, status: 'queued' as const, version: 1, deduplicated: false };
+      },
+      async getTask(id: string) { return taskResults.get(id)!; },
+      async *watchTaskEvents() { /* already terminal */ },
+    } as unknown as AapClient;
+
+    const ctx = {
+      json: true,
+      stdout: capture().stdout,
+      stderr: capture().stderr,
+      apiUrl: 'http://127.0.0.1:8786',
+      env,
+      client: fakeClient,
+      runLauncher: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+    };
+    const { plan, order } = validateDeliverPlan({
+      title: '断点续跑编排',
+      repository: repoDir,
+      baseCommit: baseSha,
+      finalVerify: ['node web.mjs'],
+      nodes: [
+        { id: 'contract', title: '共享契约', goal: '实现 contract（共享契约）', workflow: 'agent.code-quick-fix.v1' },
+        { id: 'backend', title: '后端模块', goal: '实现 backend 消费契约', workflow: 'agent.code-quick-fix.v1', dependsOn: ['contract'] },
+        { id: 'frontend', title: '前端模块', goal: '实现 frontend 消费后端', workflow: 'agent.code-quick-fix.v1', dependsOn: ['backend'] },
+      ],
+    });
+
+    // 3. 第一轮：contract 成功、backend 失败、frontend 因上游失败被跳过
+    const first = await executeDeliverPlan(ctx, plan, order, { learn: false });
+    assert.equal(first.ok, false);
+    const firstMap = new Map(first.nodes.map(n => [n.id, n]));
+    assert.equal(firstMap.get('contract')?.ok, true);
+    assert.equal(firstMap.get('backend')?.ok, false);
+    assert.equal(firstMap.get('frontend')?.status, 'skipped');
+    assert.equal(first.resumedNodes, undefined, '首轮不得出现 resumedNodes');
+    const firstRoundSubmits = submitted.length;
+    assert.equal(firstRoundSubmits, 2, 'frontend 上游失败应被跳过，不派单');
+
+    // 4. 第二轮 --resume-from：只复用 contract，backend 重跑，frontend 因其上游重跑必须重跑
+    const firstResultJson = JSON.parse(JSON.stringify(first)) as unknown;
+    const resumeNodes = loadResumeNodes(firstResultJson);
+    assert.deepEqual([...resumeNodes.keys()], ['contract']);
+    const firstContractTaskId = firstMap.get('contract')!.taskId;
+    assert.ok(firstContractTaskId);
+
+    const second = await executeDeliverPlan(ctx, plan, order, {
+      learn: false,
+      integrate: true,
+      resumeNodes,
+    });
+    assert.equal(second.ok, true);
+    assert.deepEqual(second.resumedNodes, ['contract']);
+
+    const secondMap = new Map(second.nodes.map(n => [n.id, n]));
+    // contract：跳过派单，保留原 taskId/candidateSha/changedFiles/summary
+    const resumedContract = secondMap.get('contract')!;
+    assert.equal(resumedContract.resumed, true);
+    assert.equal(resumedContract.taskId, firstContractTaskId);
+    assert.equal(resumedContract.candidateSha, contractSha);
+    assert.deepEqual(resumedContract.changedFiles, ['contract.mjs']);
+    assert.equal(resumedContract.summary, 'contract 已交付');
+    assert.equal(resumedContract.durationMs, 0);
+    // backend 与 frontend：必须重跑，且不得带 resumed 标记
+    assert.notEqual(secondMap.get('backend')?.resumed, true);
+    assert.notEqual(secondMap.get('frontend')?.resumed, true);
+    const secondRoundSubmits = submitted.slice(firstRoundSubmits);
+    assert.deepEqual(secondRoundSubmits.map(s => s.nodeId).sort(), ['backend', 'frontend']);
+    // 下游契约仍透传：frontend 的 prompt 带 backend 本轮 candidateSha 与上游契约段
+    const frontendPrompt = secondRoundSubmits.find(s => s.nodeId === 'frontend')!.prompt;
+    assert.match(frontendPrompt, /上游已完成节点的交付契约与产出/);
+    assert.match(frontendPrompt, new RegExp(backendSha.slice(0, 12)));
+    // --integrate：复用节点的 candidateSha 同样参与合流并按拓扑序落盘
+    assert.equal(second.integration?.ok, true, second.integration?.error ?? '集成合流应成功');
+    assert.deepEqual(
+      second.integration?.mergedNodes.map(m => m.id),
+      ['contract', 'backend', 'frontend'],
+    );
+    assert.match(second.integration?.verifyResults[0]?.outputTail ?? '', /RESUME_OK:v1/);
+    assert.match(await readFile(join(repoDir, 'contract.mjs'), 'utf8'), /CONTRACT = "v1"/);
+    assert.match(await readFile(join(repoDir, 'web.mjs'), 'utf8'), /RESUME_OK/);
+
+    // 5. 报告体现复用节点
+    const markdown = formatDeliverReportMarkdown(second);
+    assert.match(markdown, /复用节点 \| 1 个：`contract`/);
+    assert.match(markdown, /\| contract \| ✅ delivered（复用上一轮）/);
+    assert.match(markdown, /本次未沉淀经验（`--no-learn` 显式关闭）/);
+
+    // 6. 「命中但上游本轮被重跑」必须重跑：上一轮只有 backend 成功、contract 未成功，
+    //    此时 contract 重新派单，backend 虽在复用集合里也不得跳过。
+    const upstreamRerunResume = loadResumeNodes({
+      nodes: [
+        { id: 'backend', title: '后端模块', status: 'delivered', ok: true, taskId: 'prev-backend', candidateSha: backendSha },
+      ],
+    });
+    assert.deepEqual([...upstreamRerunResume.keys()], ['backend']);
+
+    const beforeThird = submitted.length;
+    const third = await executeDeliverPlan(ctx, plan, order, { learn: false, resumeNodes: upstreamRerunResume });
+    assert.equal(third.ok, true);
+    // contract 未命中→重跑；backend 命中但上游重跑→重跑；frontend 上游重跑→重跑
+    assert.equal(third.resumedNodes, undefined, '上游被重跑时下游不得标注复用');
+    const thirdMap = new Map(third.nodes.map(n => [n.id, n]));
+    assert.notEqual(thirdMap.get('backend')?.resumed, true);
+    const thirdSubmits = submitted.slice(beforeThird).map(s => s.nodeId).sort();
+    assert.deepEqual(thirdSubmits, ['backend', 'contract', 'frontend']);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap deliver --resume-from CLI：JSON 回执带 resumedNodes，非法文件/格式退出 2', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-resume-cli-'));
+  const repoDir = join(workDir, 'cli-resume-demo');
+  const memFile = join(workDir, 'memories.json');
+  const regFile = join(workDir, 'repositories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_REPOSITORIES_FILE: regFile };
+
+  try {
+    await exec('git', ['init', repoDir], { windowsHide: true });
+    await git(repoDir, ['config', 'user.email', 'test@aap.local']);
+    await git(repoDir, ['config', 'user.name', 'AAP Test']);
+    await writeFile(join(repoDir, 'README.md'), '# CLI Resume\n', 'utf8');
+    await git(repoDir, ['add', '.']);
+    await git(repoDir, ['commit', '-m', 'init']);
+    const baseSha = await git(repoDir, ['rev-parse', 'HEAD']);
+
+    await git(repoDir, ['checkout', '-b', 'cand-core', baseSha]);
+    await writeFile(join(repoDir, 'core.mjs'), 'export const coreVersion = "r3";\n', 'utf8');
+    await git(repoDir, ['add', 'core.mjs']);
+    await git(repoDir, ['commit', '-m', 'feat(core): add core']);
+    const coreSha = await git(repoDir, ['rev-parse', 'HEAD']);
+    await git(repoDir, ['checkout', '-B', 'main', baseSha]);
+
+    const workflows: WorkflowInfo[] = [{
+      id: 'agent.code-quick-fix.v1',
+      title: '快速修复',
+      delivery: 'quick',
+      inputSchema: {},
+    }];
+    let dispatched = 0;
+    const fakeClient = {
+      async listWorkflows() { return workflows; },
+      async createTask() {
+        dispatched += 1;
+        return { id: `00000000-0000-4000-8000-00000000030${dispatched}`, status: 'queued' as const, version: 1, deduplicated: false };
+      },
+      async getTask(id: string) {
+        const detail: TaskDetail = {
+          task: {
+            id,
+            title: '[cli resume] core',
+            workflow: 'agent.code-quick-fix.v1',
+            status: 'delivered',
+            version: 1,
+            input: {} as TaskDetail['task']['input'],
+            goal: null,
+            updatedAt: new Date().toISOString(),
+            archivedAt: null,
+          },
+          steps: [{
+            id: 'step-1',
+            version: 1,
+            key: 'quick',
+            status: 'done',
+            attempt: 1,
+            upstreamIds: [],
+            error: null,
+            output: {
+              codeArtifacts: { commitSha: coreSha },
+              codeVerification: { commitSha: coreSha, changedFiles: ['core.mjs'] },
+              receipt: { candidateSha: coreSha, summary: 'core 已交付' },
+            },
+          }],
+          events: [],
+          cursor: 1,
+          delivery: null,
+        };
+        return detail;
+      },
+      async *watchTaskEvents() { /* already delivered */ },
+    } as unknown as AapClient;
+
+    const { plan } = validateDeliverPlan({
+      title: 'CLI 断点续跑',
+      repository: repoDir,
+      baseCommit: baseSha,
+      nodes: [{ id: 'core', title: '核心模块', goal: '实现 core', workflow: 'agent.code-quick-fix.v1' }],
+    });
+    const planPath = join(workDir, 'plan.json');
+    await writeFile(planPath, JSON.stringify(plan), 'utf8');
+
+    // 上一轮结果：core 已交付
+    const prevPath = join(workDir, 'prev-result.json');
+    await writeFile(prevPath, JSON.stringify({
+      title: 'CLI 断点续跑',
+      ok: true,
+      nodes: [{
+        id: 'core',
+        title: '核心模块',
+        status: 'delivered',
+        ok: true,
+        taskId: '00000000-0000-4000-8000-0000000009aa',
+        candidateSha: coreSha,
+        changedFiles: ['core.mjs'],
+        summary: 'core 已交付',
+        durationMs: 4321,
+      }],
+    }), 'utf8');
+
+    const io = capture();
+    const code = await runCli(['deliver', '--plan', planPath, '--resume-from', prevPath, '--no-learn', '--json'], {
+      env,
+      client: fakeClient,
+      stdout: io.stdout,
+      stderr: io.stderr,
+    });
+    assert.equal(code, 0, io.err);
+    const parsed = JSON.parse(io.out) as DeliverExecutionResult;
+    assert.deepEqual(parsed.resumedNodes, ['core']);
+    assert.equal(parsed.nodes[0]?.resumed, true);
+    assert.equal(parsed.nodes[0]?.taskId, '00000000-0000-4000-8000-0000000009aa');
+    assert.equal(parsed.nodes[0]?.candidateSha, coreSha);
+    assert.equal(dispatched, 0, '命中复用节点不得派单');
+
+    // 文件不存在 / 非 JSON / 缺 nodes：一律用法错误退出 2，且不派单
+    const missing = join(workDir, 'nope.json');
+    const missingIo = capture();
+    const missingCode = await runCli(['deliver', '--plan', planPath, '--resume-from', missing, '--json'], {
+      env, client: fakeClient, stdout: missingIo.stdout, stderr: missingIo.stderr,
+    });
+    assert.equal(missingCode, 2);
+    assert.match(missingIo.err, /无法读取上一轮交付结果/);
+
+    const notJson = join(workDir, 'not-json.json');
+    await writeFile(notJson, '{oops', 'utf8');
+    const notJsonIo = capture();
+    const notJsonCode = await runCli(['deliver', '--plan', planPath, '--resume-from', notJson, '--json'], {
+      env, client: fakeClient, stdout: notJsonIo.stdout, stderr: notJsonIo.stderr,
+    });
+    assert.equal(notJsonCode, 2);
+    assert.match(notJsonIo.err, /无法读取上一轮交付结果/);
+
+    const badShape = join(workDir, 'bad-shape.json');
+    await writeFile(badShape, JSON.stringify({ title: '缺 nodes' }), 'utf8');
+    const badShapeIo = capture();
+    const badShapeCode = await runCli(['deliver', '--plan', planPath, '--resume-from', badShape, '--json'], {
+      env, client: fakeClient, stdout: badShapeIo.stdout, stderr: badShapeIo.stderr,
+    });
+    assert.equal(badShapeCode, 2);
+    assert.match(badShapeIo.err, /--resume-from 文件格式不合法/);
+
+    // 空取值同样是用法错误
+    const emptyIo = capture();
+    const emptyCode = await runCli(['deliver', '--plan', planPath, '--resume-from', '   ', '--json'], {
+      env, client: fakeClient, stdout: emptyIo.stdout, stderr: emptyIo.stderr,
+    });
+    assert.equal(emptyCode, 2);
+    assert.match(emptyIo.err, /--resume-from 需要非空的 JSON 文件路径/);
+    assert.equal(dispatched, 0, '所有用法错误都不得先派单');
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('integrateDeliverResults：遇脏工作区安全拒绝', async () => {  const workDir = await mkdtemp(join(tmpdir(), 'aap-dirty-int-'));
   try {
     await exec('git', ['init', workDir], { windowsHide: true });
     await writeFile(join(workDir, 'dirty.txt'), 'untracked\n', 'utf8');

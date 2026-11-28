@@ -48,7 +48,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--no-learn] [--dry-run] [--no-wait] [--json]
 aap deliver init "<复杂目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
-aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--report <file.md>] [--json]
+aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--report <file.md>] [--resume-from <prev-result.json>] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
@@ -93,14 +93,32 @@ aap workflow validate <file.json> [--json]
 
 | 报告章节 | 内容 |
 | --- | --- |
-| 概要 | 标题、总体结果、执行模式（实跑 / dry-run）、仓库与仓库根目录、基线提交、总耗时、节点成功数、沉淀经验条数 |
+| 概要 | 标题、总体结果、执行模式（实跑 / dry-run）、仓库与仓库根目录、基线提交、总耗时、节点成功数、复用节点（`--resume-from`）、沉淀经验条数 |
 | 拓扑顺序 | 实际调度的节点顺序（`a → b → c`） |
-| 节点明细 | 每个节点的 ID、状态（`delivered` / `review` / `failed` / `rejected` / `skipped` / `error` / `dry-run`，含是否自动验收）、`taskId`、`candidateSha`、耗时、改动文件、摘要或错误 |
+| 节点明细 | 每个节点的 ID、状态（`delivered` / `review` / `failed` / `rejected` / `skipped` / `error` / `dry-run`，含是否复用上一轮与是否自动验收）、`taskId`、`candidateSha`、耗时、改动文件、摘要或错误 |
 | 全部改动文件 | 跨节点去重后的完整文件列表 |
 | 集成合流与 finalVerify | 合流结果、基线、目标分支、合流后 HEAD、合流节点，以及每条验收命令的 `exitCode` 汇总表与逐条输出摘要（代码围栏） |
 | 沉淀经验 | 本次沉淀的经验条数，或 `--no-learn` 关闭说明 |
 
 报告文本不含时间戳与随机数，同一份执行结果始终渲染成同一份 Markdown，便于比对与 CI 快照回归；表格单元格内的 `|` 与换行会被转义，`finalVerify` 输出以代码围栏（检测到 ``` 时自动加长围栏）逐条附在命令汇总表之后，避免撑破表格。`--dry-run --report <file.md>` 同样生成「交付计划预览」报告（含各节点预览状态，标注未执行合流）。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `formatDeliverReportMarkdown` / `writeDeliverReportFile`。
+
+#### DAG 断点续跑：`aap deliver --resume-from <prev-result.json>`
+
+```bash
+aap deliver --plan .aap-plan.json --json > deliver-result.json   # 第一轮（可能有节点失败）
+aap deliver --plan .aap-plan.json --resume-from deliver-result.json --integrate --json
+```
+
+`--resume-from` 读取上一轮 `aap deliver --json` 的**完整回执**，把其中 `ok === true` 且终态为 `delivered` / `review` 的节点直接复用，不再派单：
+
+| 判据 | 行为 |
+| --- | --- |
+| 节点命中，且**全部上游本轮也命中复用** | 跳过派单，保留原 `taskId` / `candidateSha` / `changedFiles` / `summary`，结果标注 `resumed: true` |
+| 节点命中，但任一上游本轮被重跑（上游失败后重跑、上游未命中或已从计划移除） | 必须重跑，保证下游读到的是本轮真实契约 |
+| 节点未命中（`failed` / `rejected` / `skipped` / `error` / `dry-run`，或 `ok !== true`） | 正常派单重跑 |
+| `--dry-run` 同时给 `--resume-from` | 不派单也不复用，仍只输出计划预览 |
+
+JSON 回执新增 `resumedNodes`（拓扑序的复用节点 ID 列表，无复用时不出现）；Markdown 报告在概要表给出复用节点，节点明细的状态列标注「（复用上一轮）」。复用节点的本次耗时记为 0，`--integrate` 仍按拓扑序 cherry-pick 复用节点的 `candidateSha`，合流与 `finalVerify` 语义不变。文件不可读或结构不合法（非 JSON 对象、缺 `nodes` 数组）按用法错误退出 `2`，不会静默降级成整单重跑。实现见 [deliver-engine.ts](../src/cli/deliver-engine.ts) 的 `loadResumeNodes` / `executeDeliverPlan`。
 
 #### 记忆库噪声淘汰：`aap memory prune`
 

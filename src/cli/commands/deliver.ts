@@ -13,14 +13,16 @@ import { detectWorkspaceContext } from './run.ts';
 import {
   buildDeliverTemplate,
   executeDeliverPlan,
+  loadResumeNodes,
   validateDeliverPlan,
   writeDeliverReportFile,
+  type DeliverNodeResult,
 } from '../deliver-engine.ts';
 
 /**
  * `aap deliver` — 复杂任务（如前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收：
  * - `aap deliver init "<目标>" [--template fullstack|modular] [--out <plan.json>] [--json]`
- * - `aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--report <file.md>] [--json]`
+ * - `aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--report <file.md>] [--resume-from <prev-result.json>] [--json]`
  */
 export async function runDeliverCommand(
   ctx: CliContext,
@@ -90,6 +92,34 @@ export async function runDeliverCommand(
     throw new CliUsageError('--report 需要非空的 Markdown 文件路径，示例：--report ./deliver-report.md');
   }
 
+  // --resume-from <prev-result.json>：读取上一轮 aap deliver --json 回执，复用其中已完成节点。
+  // 读取与结构校验都放在开跑之前，非法文件或格式一律按用法错误（exit=2）处理，
+  // 不把「读错文件」静默当成「无可复用节点」而整单重跑。
+  const resumePath = flagString(args, 'resume-from', '上一轮 deliver 结果 JSON 路径')?.trim();
+  if (args.flags['resume-from'] !== undefined && !resumePath) {
+    throw new CliUsageError(
+      '--resume-from 需要非空的 JSON 文件路径，示例：--resume-from ./deliver-result.json',
+    );
+  }
+  let resumeNodes: Map<string, DeliverNodeResult> | undefined;
+  if (resumePath) {
+    let prevParsed: unknown;
+    try {
+      prevParsed = JSON.parse(await readFile(resumePath, 'utf8'));
+    } catch (error) {
+      throw new CliUsageError(
+        `无法读取上一轮交付结果 ${resumePath}：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+    try {
+      resumeNodes = loadResumeNodes(prevParsed);
+    } catch (error) {
+      throw new CliUsageError(
+        `--resume-from 文件格式不合法（${resumePath}）：${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
   const result = await executeDeliverPlan(ctx, validated.plan, validated.order, {
     dryRun: flagBool(args, 'dry-run', false),
     autoAccept: !flagBool(args, 'no-auto-accept', false),
@@ -99,6 +129,7 @@ export async function runDeliverCommand(
     learn: !flagBool(args, 'no-learn', false),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    ...(resumeNodes ? { resumeNodes } : {}),
   });
 
   // 报告在交付结果确定后落盘。写盘失败不回滚已完成的交付，但要在回执里如实标出，
@@ -121,7 +152,7 @@ export async function runDeliverCommand(
       n.taskId ? shortId(n.taskId, 12) : '-',
       n.candidateSha ? n.candidateSha.slice(0, 10) : '-',
       (n.durationMs / 1000).toFixed(1),
-      n.error ? `错误: ${n.error.slice(0, 48)}` : (n.summary?.slice(0, 48) ?? n.title),
+      n.error ? `错误: ${n.error.slice(0, 48)}` : (n.summary?.slice(0, 48) ?? n.title) + (n.resumed ? '（复用）' : ''),
     ]),
   );
 
@@ -141,6 +172,9 @@ export async function runDeliverCommand(
     lines.push(`自动沉淀经验：${result.learnedMemories} 条`);
   } else if (!result.learnEnabled) {
     lines.push('自动沉淀经验：已关闭（--no-learn）');
+  }
+  if (result.resumedNodes && result.resumedNodes.length > 0) {
+    lines.push(`复用上一轮节点（--resume-from）：${result.resumedNodes.join(', ')}`);
   }
   if (reportFile) {
     lines.push(`交付报告：${reportFile}`);
