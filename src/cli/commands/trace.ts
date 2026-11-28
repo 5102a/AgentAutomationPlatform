@@ -21,8 +21,10 @@ import { emitResult, renderTable, shortId } from '../format.ts';
 
 interface ArchivedTraceStep {
   readonly key?: string;
+  readonly stepKey?: string;
   readonly status?: string;
   readonly attempt?: number;
+  readonly durationMs?: number;
   readonly error?: string | null;
   readonly output?: {
     readonly executionRoute?: {
@@ -125,34 +127,40 @@ export async function readArchivedTraces(archiveRoot: string): Promise<ArchivedT
       : (typeof parsed.at === 'string' ? parsed.at : '');
     const totalDurationMs = typeof rootNode?.execution?.totalDurationMs === 'number'
       ? rootNode.execution.totalDurationMs
-      : 0;
+      : (typeof parsed.durationMs === 'number' ? parsed.durationMs : 0);
     const retryCount = typeof rootNode?.execution?.retryCount === 'number'
       ? rootNode.execution.retryCount
-      : 0;
+      : (typeof parsed.retryCount === 'number' ? parsed.retryCount : 0);
     const deferCount = typeof rootNode?.execution?.deferCount === 'number'
       ? rootNode.execution.deferCount
-      : 0;
+      : (typeof parsed.deferCount === 'number' ? parsed.deferCount : 0);
 
     const failedSteps: Array<{ key: string; error: string }> = [];
     const backupFailures: Array<{ provider: string; model: string; error: string }> = [];
     let backupSwitchCount = 0;
 
+    const allSteps: ArchivedTraceStep[] = [];
     for (const node of nodes) {
-      for (const step of node.steps ?? []) {
-        if (step.status === 'failed' && typeof step.error === 'string' && step.error.trim()) {
-          failedSteps.push({ key: step.key ?? 'unknown', error: step.error.trim() });
-        }
-        const route = step.output?.executionRoute;
-        if (route && typeof route.backupIndex === 'number' && route.backupIndex > 0) {
-          backupSwitchCount += 1;
-        }
-        for (const item of route?.backupHistory ?? []) {
-          backupFailures.push({
-            provider: item.provider ?? 'unknown',
-            model: item.model ?? 'unknown',
-            error: item.error ?? 'unknown',
-          });
-        }
+      for (const step of node.steps ?? []) allSteps.push(step);
+    }
+    if (allSteps.length === 0 && Array.isArray(parsed.steps)) {
+      for (const step of parsed.steps as ArchivedTraceStep[]) allSteps.push(step);
+    }
+
+    for (const step of allSteps) {
+      if (step.status === 'failed' && typeof step.error === 'string' && step.error.trim()) {
+        failedSteps.push({ key: step.key ?? step.stepKey ?? 'unknown', error: step.error.trim() });
+      }
+      const route = step.output?.executionRoute;
+      if (route && typeof route.backupIndex === 'number' && route.backupIndex > 0) {
+        backupSwitchCount += 1;
+      }
+      for (const item of route?.backupHistory ?? []) {
+        backupFailures.push({
+          provider: item.provider ?? 'unknown',
+          model: item.model ?? 'unknown',
+          error: item.error ?? 'unknown',
+        });
       }
     }
 

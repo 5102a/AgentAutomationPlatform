@@ -517,11 +517,28 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
         }],
       }],
     }));
+    await writeFile(join(traceRoot, 'dev', 'trace-2-flat.json'), JSON.stringify({
+      rootTaskId: '22222222-2222-4222-8222-222222222222',
+      workflow: QUICK_FIX,
+      status: 'failed',
+      durationMs: 43_446,
+      retryCount: 1,
+      deferCount: 0,
+      at: new Date().toISOString(),
+      steps: [{
+        stepKey: 'quick',
+        status: 'failed',
+        durationMs: 43_446,
+        error: '改动越出 allowedPaths 白名单（docs/cli.md），拒绝交付。',
+      }],
+    }));
     const archived = await readArchivedTraces(traceRoot);
     const analysis = analyzeArchivedTraces(archived, traceRoot, 7);
-    assert.equal(analysis.totalTraces, 1);
-    assert.equal(analysis.failed, 1);
-    assert.equal(analysis.failureClusters[0]?.category, 'quota_or_rate_limit');
+    assert.equal(analysis.totalTraces, 2);
+    assert.equal(analysis.failed, 2);
+    assert.ok(analysis.failureClusters.some(c => c.category === 'quota_or_rate_limit'));
+    assert.ok(analysis.failureClusters.some(c => c.category === 'git_or_scope_guard'));
+    assert.ok(analysis.byWorkflow.find(w => w.workflow === QUICK_FIX)?.avgDurationMs === 43_446);
     assert.ok(analysis.recommendations.some(r => r.includes('design')));
 
     const empty = await loadWorkflowSnapshots({
