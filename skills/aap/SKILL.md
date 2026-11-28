@@ -162,7 +162,7 @@ aap task decide <taskId> --decision accept --json
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
-- `aap service start | stop | restart | check-config --json`：启停或一键重启本机 AAP 服务。
+- `aap service status | start | stop | restart | check-config --json`：查看运行状态、启停或一键重启本机 AAP 服务。
 - `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议；可直接派发 `agent.trace-optimize.v1` 进行定期自迭代。
 
 ### 工作流目录管理与创建自定义本地 Workflow
@@ -191,21 +191,36 @@ aap workflow remove local.my-quick-fix.v1
 
 ---
 
-## 五、版本观测、一键热更新与回滚
+## 五、版本观测、一键热更新与回滚（标准更新 SOP）
 
-AAP 的 CLI、MCP（含 `aap_browser_use` 与 `aap_computer_use`）、Chrome 扩展、Native Host 与本产品 Skill 统一按 GitHub Release 版本锁定，可完全脱离源码仓库独立运行：
+AAP 的 CLI、内置 `workflows/`、MCP（含 `aap_browser_use` 与 `aap_computer_use`）、Chrome 扩展、Native Host 与本产品 Skill 统一按 GitHub Release 版本锁定，可完全脱离源码仓库独立运行。
 
+### 标准更新 SOP（消费侧 Agent 按序执行）
 ```bash
-aap version --local              # 离线查看全部组件当前版本与激活快照
-aap doctor                       # 一键体检全链路健康状态
-aap update check                 # 检查 GitHub Releases 最新版本及差异
-aap update --client all          # 一键校验 SHA-256、升级全部组件并接入 MCP 热重载入口
+# 1. 检查当前版本与最新 Release 差异
+aap version --local --json
+aap update check --json
+
+# 2. 一键校验 SHA-256、升级全部 5 类组件并接入 MCP 无感热重载入口
+aap update --client all --json
+
+# 3. 若本机运行着常驻 AAP 服务端（api / worker），必须重启以加载新版服务端与工作流
+aap service status --json       # 若 running=true，执行下一行重启
+aap service restart --json
+
+# 4. 全链路体检与收口确认（离线 Chrome Profile 可加 --fix 或手动刷新 chrome://extensions）
+aap doctor --json
+```
+
+常用补充命令：
+```bash
 aap update --only mcp,skill      # 仅更新指定组件（cli,mcp,extension,native-host,skill）
-aap update rollback              # 一键整组热回滚到上一已验证快照
+aap update rollback              # 一键整组热回滚到上一已验证快照（若跑了服务端，回滚后同样执行 aap service restart）
 ```
 
 ### 更新后的热生效规则与排障
 1. **已连接 MCP 无感热重载（无需新起对话）**：各 AI 客户端通过 `aap update --client all` 接入固定入口 `updates/current/mcp/supervisor.mjs` 后，后续每次 `aap update` 或 `aap update rollback` 都会先装好依赖与原生助手，再原子切换 `updates/current/mcp/<dir>` 并更新 `.generation`。Supervisor 会在空闲时（或在途任务返回后）自动热切新版 Worker，并在工具列表变更时推送 `notifications/tools/list_changed`。
-2. **Chrome 扩展与 Native Host**：扩展同步至 `updates/extensions/stagehand/current`，Native Host 固定指向 `updates/current/mcp/browser_task/stagehand-native-host.mjs`；升级/回滚时自动触发在线扩展 `/reload` 并拉起新版宿主。
+2. **Chrome 扩展与 Native Host**：扩展同步至 `updates/extensions/stagehand/current`，Native Host 固定指向 `updates/current/mcp/browser_task/stagehand-native-host.mjs`；升级/回滚时自动触发在线扩展 `/reload` 并拉起新版宿主。若更新时对应 Chrome Profile 未打开（`extensionReloads` 报离线），下次打开 Chrome 后在 `chrome://extensions` 点击刷新或执行 `aap doctor --fix` 即可生效。
 3. **Desktop Helper 热切**：Windows `aap-desktop-helper.exe` 随 MCP Worker 热切同步更新，且 `HelperClient` 在空闲调用前自动检测二进制变更并优雅重启。
-4. **私有仓库认证容错**：自动按 `AAP_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` → `gh` keyring → `git credential` 链式降级，若环境变量 PAT 无权限会自动回退到有权限的 keyring 凭据。
+4. **常驻 AAP 服务端需手动重启**：`aap update` 只原子更新 CLI、内置 `workflows/`、MCP、Chrome 扩展、Native Host 与全局 Skill，**不会自动重启后台正在运行的 AAP 服务端（`api` / `worker`）**。若本机部署并运行了 AAP 服务端，更新后执行 `aap service restart --json`（并用 `aap service status --json` 确认新版本就绪）即可切到新版服务端。
+5. **私有仓库认证容错**：自动按 `AAP_GITHUB_TOKEN` / `GITHUB_TOKEN` / `GH_TOKEN` → `gh` keyring → `git credential` 链式降级，若环境变量 PAT 无权限会自动回退到有权限的 keyring 凭据。
