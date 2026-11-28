@@ -27,6 +27,32 @@ export interface TaskDecision {
 export type TaskStatus = 'queued' | 'running' | 'review' | 'delivered' | 'rejected' | 'failed';
 export type StepStatus = 'queued' | 'running' | 'done' | 'failed' | 'superseded';
 
+/**
+ * 取消任务的入参（`POST /api/v1/tasks/:id/cancel`）。
+ *
+ * `reason` 只是审计线索：写进 `task.cancelled` 事件，不改变取消语义。省略即不记录。
+ */
+export interface CancelTaskRequest {
+  reason?: string;
+}
+
+/**
+ * 取消任务的回执。
+ *
+ * - `cancelled`：本次调用真的改动了状态；
+ * - `alreadyCancelled`：任务此前已是 `rejected`（取消或验收驳回），本次是幂等重放；
+ * - `supersededStepIds`：本次真正从 `queued`/`running` 翻成 `superseded` 的步骤 ID。
+ */
+export interface CancelTaskResult {
+  readonly id: string;
+  readonly status: TaskStatus;
+  readonly version: number;
+  readonly cancelled: boolean;
+  readonly alreadyCancelled: boolean;
+  readonly supersededStepIds: readonly string[];
+  readonly eventSeq: number;
+}
+
 export interface TaskSummary {
   id: string;
   title: string;

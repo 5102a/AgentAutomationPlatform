@@ -81,6 +81,8 @@ aap workflow validate <file.json> [--json]
 提炼规则：仅接受 `review` / `delivered` / `rejected` / `failed` 任务（未收口返回退出码 `2`）。成功任务记目标、工作流、改动范围与验收标准；失败任务额外取失败步骤的 `error` 作为根因，并给出复发规避建议。`scope` 取 `input.repository` 的目录名（缺省 `global`），`pattern` 为「目标（工作流：<id>）」。提炼结果不含任务 UUID 与绝对路径。
 
 `aap run --learn` 在单任务收口后或 `--scale` 胜出候选收口后提炼一条；`--no-wait` 与 `--dry-run` 下任务尚未收口，自动跳过并在 JSON 里标注 `learn.skipped=true`。提炼失败不阻断交付，错误写入 `learn.error`。
+
+`--scale-strategy race` 在胜出候选出现后，会尽力对仍未收口的落败候选调用 `aap task cancel` 同一条服务端路径：回执 `cancelledLosers` 列出成功取消的任务 ID，`cancelledLoserErrors` 逐项记录取消失败的原因（不阻断胜出结果）；已进入 `review`/`failed`/`rejected` 的候选不会被取消。
 >
 > `--watch`（或 `-w`）按 `--interval` 清屏刷新，默认 1500ms。`--watch --json` 每次输出一行 NDJSON 快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。
 
@@ -111,6 +113,7 @@ aap task rerun <taskId> [--from-version N] [--json]
 aap task retry <taskId> [--input <json>] [--goal <json>] [--wait] [--auto-accept] [--json]
 aap task replan <taskId> [--version N] [--input <json> | --input-file <path>] [--goal <json>] [--json]
 aap task decide <taskId> --decision accept|reject [--version N] [--sha256 <hex>] [--json]
+aap task cancel <taskId> [--reason <文本>] [--json]
 aap task archive <taskId> | --status delivered,failed,rejected [--workflow <id>] [--dry-run] [--json]
 aap task preview <taskId> [--version N] [--out <filePath>] [--json]
 aap task report <taskId> [--out <report.md>] [--json]
@@ -118,7 +121,9 @@ aap task wait <taskId> [--timeout-ms N] [--auto-accept] [--json]
 aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 ```
 
-> **任务 ID 写法**：所有收 `<taskId>` 的命令（`task get|tree|trace|routing|rerun-plan|rerun|replan|decide|preview|watch` 与 `aap status <taskId>`）都接受两种形态——完整 UUID，或 **`aap status` / `aap task list` 表格里展示的 4 位以上十六进制前缀**（如 `10f7a2b5-cc50`）。CLI 通过 SDK 在服务端查全部历史任务。前缀唯一时解析为完整 UUID，零命中或多命中返回退出码 `2`，多命中时列出候选。对尚未支持前缀查询的旧服务使用完整 UUID。`--json` 输出使用完整 UUID。解析逻辑见 [task-id.ts](../src/cli/task-id.ts)。
+> **任务 ID 写法**：所有收 `<taskId>` 的命令（`task get|tree|trace|routing|rerun-plan|rerun|replan|decide|cancel|preview|watch` 与 `aap status <taskId>`）都接受两种形态——完整 UUID，或 **`aap status` / `aap task list` 表格里展示的 4 位以上十六进制前缀**（如 `10f7a2b5-cc50`）。CLI 通过 SDK 在服务端查全部历史任务。前缀唯一时解析为完整 UUID，零命中或多命中返回退出码 `2`，多命中时列出候选。对尚未支持前缀查询的旧服务使用完整 UUID。`--json` 输出使用完整 UUID。解析逻辑见 [task-id.ts](../src/cli/task-id.ts)。
+>
+> **取消任务**：`aap task cancel <taskId> [--reason <文本>]` 只接受 `queued` / `running` / `review`。取消把本版本未完成步骤翻成 `superseded`、清空租约、任务转 `rejected` 并追加 `task.cancelled` 事件；同时解除等它的跨任务编排等待边，避免主任务卡在 `running`。`--json` 回执含 `cancelled` / `alreadyCancelled` / `supersededStepIds`。已 `rejected` 的任务幂等返回（`alreadyCancelled=true`，退出码 `0`），`delivered` / `failed` 返回退出码 `3`（HTTP 409）。取消是终态操作，不产生数据库迁移；与 `aap task archive` 配合可先取消再归档。
 >
 > 说明：`aap task watch --json` 采用 **NDJSON**（每行一个 `TaskEvent` JSON）实时流式输出，`Ctrl-C` 优雅退出返回 `0`；`aap task preview --json` 对 JSON 产物直接输出解析后的 JSON 本体，非 JSON 文本输出 `{ contentType, text }`，二进制产物输出元数据并配合 `--out` 落盘；`aap task submit --wait` 支持 `--timeout-ms N`。
 

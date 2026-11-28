@@ -22,6 +22,7 @@ import { taskIdFromArgs } from '../task-id.ts';
  * - `aap task list [--status <status>] [--workflow <wf>]`
  * - `aap task get <taskId>`
  * - `aap task submit --workflow <wf> --title <title> (--input <json> | --input-file <path>) [--goal <json> | --goal-file <path>] [--idempotency-key <uuid>] [--wait]`
+ * - `aap task cancel <taskId> [--reason <text>]`
  * - `aap task tree <taskId>`
  * - `aap task trace <taskId> [--max-depth N] [--max-nodes N] [--steps] [--export <filePath>]`
  * - `aap task replay <filePath> [--dry-run] [--wait]`
@@ -612,6 +613,24 @@ export async function runTaskCommand(
     return;
   }
 
+  if (sub === 'cancel') {
+    const id = await taskIdFromArgs(ctx, rest, requireArg);
+    const reason = flagString(args, 'reason')?.trim();
+    const result = await ctx.client.cancelTask(id, {
+      ...(reason ? { reason } : {}),
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
+    });
+    const head = result.alreadyCancelled
+      ? `任务 ${result.id} 此前已取消（状态：${result.status}），本次未做改动。`
+      : `已取消任务 ${result.id}（v${result.version}）：${result.supersededStepIds.length} 个未完成步骤已标记 superseded，状态转为 ${result.status}。`;
+    emitResult(
+      ctx,
+      result,
+      `${head}${reason && !result.alreadyCancelled ? `\n取消原因：${reason}` : ''}\n可随时通过 aap task archive ${shortId(result.id, 12)} 归档。`,
+    );
+    return;
+  }
+
   if (sub === 'archive') {
     const statusRaw = flagString(args, 'status')?.trim();
     if (statusRaw) {
@@ -669,7 +688,7 @@ export async function runTaskCommand(
   }
 
   throw new CliUsageError(
-    `未知 task 子命令：${sub}。支持：list、get、submit、retry、wait、report、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
+    `未知 task 子命令：${sub}。支持：list、get、submit、retry、wait、report、cancel、archive、unarchive、delete、tree、trace、replay、routing、rerun-plan、rerun、replan、decide、preview、watch、respond`,
   );
 }
 

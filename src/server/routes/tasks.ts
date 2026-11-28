@@ -84,6 +84,13 @@ const rerunTriggerBody = Type.Object({
 const routingQuery = Type.Object({
   projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
 }, { additionalProperties: false });
+// 取消请求体整体可选：`POST /tasks/:id/cancel` 不带 body 也必须可用。
+// `Type.Union([..., Type.Null()])` 是 Fastify 下「可以没有 body」的写法（实测省略
+// Content-Type 时 body 解析为 null）；不是可空字段——`reason` 缺省才是空。
+const cancelBody = Type.Object({
+  reason: Type.Optional(Type.String({ maxLength: 2000 })),
+}, { additionalProperties: false });
+const cancelTaskBody = Type.Union([cancelBody, Type.Null()]);
 const traceTreeQuery = Type.Object({
   maxDepth: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,3}$' })),
   maxNodes: Type.Optional(Type.String({ pattern: '^[1-9][0-9]{0,4}$' })),
@@ -630,6 +637,11 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
     }
     return { status: await tasks.decide(request.params.id, request.body) };
   });
+
+  app.post<{ Params: { id: string }; Body: Static<typeof cancelTaskBody> }>(`${prefix}/tasks/:id/cancel`, {
+    schema: { params: idParams, body: cancelTaskBody },
+  }, async (request, reply) =>
+    noStore(reply).send(await tasks.cancelTask(request.params.id, request.body?.reason)));
 
   app.post<{ Params: { id: string } }>(`${prefix}/tasks/:id/archive`, {
     schema: { params: idParams },

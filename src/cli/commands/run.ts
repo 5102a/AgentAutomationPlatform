@@ -731,6 +731,32 @@ export async function runEndToEndCommand(
       }
     }
 
+    // race 策略：胜出者出现后，尽力取消其余仍未收口的候选，避免它们继续占用 Worker。
+    // 只对「非终态」候选发取消（cancelled_by_race / error 只是本地等待中止，服务端
+    // 任务本身可能仍在 queued/running）；已 review/failed/rejected 的不再取消。
+    // 这里是尽力而为：任何失败都不影响胜出结果，原因逐项带回 cancelledLoserErrors。
+    const cancelledLosers: string[] = [];
+    const cancelledLoserErrors: { taskId: string; error: string }[] = [];
+    const clientWithCancel = ctx.client as {
+      cancelTask?: (id: string, options?: { reason?: string }) => Promise<unknown>;
+    };
+    if (scaleStrategy === 'race' && winnerDetail && typeof clientWithCancel.cancelTask === 'function') {
+      for (const cand of ranked.slice(1)) {
+        if (['review', 'delivered', 'failed', 'rejected'].includes(cand.status)) continue;
+        try {
+          await clientWithCancel.cancelTask(cand.taskId, {
+            reason: `竞速胜出候选 ${winnerRaw.taskId} 已完成，取消落败候选。`,
+          });
+          cancelledLosers.push(cand.taskId);
+        } catch (error) {
+          cancelledLoserErrors.push({
+            taskId: cand.taskId,
+            error: error instanceof Error ? error.message : String(error),
+          });
+        }
+      }
+    }
+
     const reportFile = flagString(args, 'report')?.trim();
     if (reportFile && winnerDetail) {
       const report = await collectTaskReport(ctx, winnerDetail.task.id, winnerDetail);
@@ -765,6 +791,8 @@ export async function runEndToEndCommand(
         ...(winnerRaw.previewSummary !== null ? { previewSummary: winnerRaw.previewSummary } : {}),
       },
       archivedLosers,
+      ...(scaleStrategy === 'race' ? { cancelledLosers } : {}),
+      ...(cancelledLoserErrors.length > 0 ? { cancelledLoserErrors } : {}),
       candidates: ranked.map(c => ({
         index: c.index,
         taskId: c.taskId,
@@ -774,6 +802,7 @@ export async function runEndToEndCommand(
         failedSteps: c.failedSteps,
         extraAttempts: c.extraAttempts,
         archived: archivedLosers.includes(c.taskId),
+        ...(cancelledLosers.includes(c.taskId) ? { cancelled: true } : {}),
         perspective: c.perspective,
         ...(c.error ? { error: c.error } : {}),
       })),
@@ -800,6 +829,11 @@ export async function runEndToEndCommand(
         ]),
       ),
       ...(reportFile ? [`\n胜出者交付报告已落盘：${reportFile}`] : []),
+      ...(cancelledLosers.length > 0
+        ? [`竞速落败候选已尽力取消 ${cancelledLosers.length} 个：${cancelledLosers.map(id => shortId(id, 12)).join('、')}`] : []),
+      ...(cancelledLoserErrors.length > 0
+        ? [`取消失败 ${cancelledLoserErrors.length} 个（不阻断交付）：${cancelledLoserErrors
+          .map(item => `${shortId(item.taskId, 12)}（${item.error}）`).join('、')}`] : []),
       ...(learnedOutcome?.learned
         ? [`经验提炼：${learnedOutcome.learned.created ? '新沉淀' : '已合并'} ${learnedOutcome.learned.entry.id}（scope=${learnedOutcome.learned.entry.scope}）`]
         : learnedOutcome?.error ? [`经验提炼失败（不阻断交付）：${learnedOutcome.error}`] : []),

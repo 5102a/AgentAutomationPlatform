@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { ancestors, branchTarget, COMPOSED_CAPABILITY, descendants, pinnedSnapshot, publicWorkflowInput, skippedNodes, SNAPSHOT_KEY, snapshotWorkflow, type WorkflowSnapshot } from '../delivery/composition.ts';
 import { CODE_DELIVERY, reworkStage, type DeliveryAttempt, type DeliveryProgress, type DeliveryStage, type StageReceipt } from '../delivery/protocol.ts';
 import type { Pool, PoolClient } from 'pg';
-import type { GoalSpec, TaskDecision, TaskDetail, TaskEvent, TaskStatus, TaskStep, TaskSummary } from '@aap/sdk';
+import type { CancelTaskResult, GoalSpec, TaskDecision, TaskDetail, TaskEvent, TaskStatus, TaskStep, TaskSummary } from '@aap/sdk';
 import { canonicalJson, planSteps, type Claim, type JsonObject, type JsonValue, type StepSpec, type WorkQueue } from '@aap/core';
 
 export interface Workflow {
@@ -33,6 +33,15 @@ function goalData(goal?: GoalSpec | null): JsonObject {
 
 export class TaskConflict extends Error {}
 export class TaskMissing extends Error {}
+
+/**
+ * 允许主动取消的状态。
+ *
+ * `review` 也在内：待验收任务尚未对下游生效（`taskReady` 只认 `delivered`），
+ * 放弃它是调用方的正当选择。越过这三档的终态（`delivered` / `failed`）一律拒绝——
+ * 它们要么已有被依赖的交付，要么已经记录了失败证据，取消只会抹掉事实。
+ */
+export const CANCELLABLE_STATUSES: readonly TaskStatus[] = ['queued', 'running', 'review'];
 
 /**
  * 步骤级「延期等待」标记。
@@ -175,7 +184,7 @@ const LEAD_VERIFY_STEP_KEY = 'verify';
  * 走自己的边，不会把旧失败重新绑回来。
  */
 async function unblockWaitingLeads(db: PoolClient, failedTaskId: string, failedVersion: number,
-  failedStepId: string, failedStepKey: string) {
+  failedStepId: string, failedStepKey: string, kind = 'subtask_failed_unblocked') {
   // 走到这里的等待边有两种：直接指向失败的交付步骤，或（历史数据/人工改图）
   // 指向该任务里任何一行步骤。失败任务的任何一步都不可能再变 done，因此按
   // 「失败任务 + 未被领取的编排终验」整体解除，绝不逐条猜是哪一步。
@@ -199,7 +208,7 @@ async function unblockWaitingLeads(db: PoolClient, failedTaskId: string, failedV
       WHERE d.step_id=$1 AND u.id=d.upstream_id AND u.task_id=$2
       RETURNING d.upstream_id
     `, [lead.id, failedTaskId]);
-    await event(db, lead.task_id, lead.version, 'subtask_failed_unblocked', {
+    await event(db, lead.task_id, lead.version, kind, {
       failedTaskId, failedVersion, failedStepKey, failedStepId, unblockedStepId: lead.id,
       removedUpstreamIds: removed.rows.map(row => (row as { upstream_id: string }).upstream_id),
     });
@@ -992,6 +1001,71 @@ export class PgTasks implements WorkQueue {
       WHERE t.id=$1 AND t.version=$2 AND t.status IN ('review','delivered','rejected') AND s.status='done'
     `, [id, version]);
     return delivery(receipt?.output ?? null, receipt?.workflow ?? '');
+  }
+
+  /**
+   * 主动取消任务（`POST /api/v1/tasks/:id/cancel`）。
+   *
+   * 语义与边界：
+   * - 只有 `queued` / `running` / `review` 可取消；`delivered` / `failed` 抛
+   *   `TaskConflict`。`review` 也允许：待验收任务尚未对下游生效（`taskReady` 只认
+   *   `delivered`），放弃它是调用方的正当选择。
+   * - 已为 `rejected` 时**幂等**返回 `cancelled=false` / `alreadyCancelled=true`，
+   *   不写事件、不改步骤——重复取消（例如竞速里两路同时收口）不该被当成错误。
+   * - 取消把本版本所有 `queued` / `running` 步骤翻成 `superseded` 并清空
+   *   `lease_until`：这与重规划（`restartPlan`）用的是同一档状态，Worker 的
+   *   `runnable` 与 Worker 池的 `RUNNABLE` 都只认 `queued`/`running`，因此取消后
+   *   在途步骤即便继续跑完，`finish` 的持有租约复检也必然落空，回执只会记成
+   *   `step.late_receipt`，绝不会把已取消的任务重新推回 running。
+   * - 这里**不**清空 `output` / 不写 `error`：被取消的步骤保留既有输出作为现场，
+   *   排查时能看清它停在哪一步；终止事实由 `task.cancelled` 事件表达。
+   * - 终局解除：取消同样是「永不再前进」，等它的编排终验必须被放行，否则主任务
+   *   会永久卡在 `running`（与失败路径同一口径，事件 kind 区别于
+   *   `subtask_failed_unblocked`）。
+   * - 任务图只在状态与步骤行上改动，没有任何 schema 变化，因此不需要迁移。
+   */
+  async cancelTask(id: string, reason?: string): Promise<CancelTaskResult> {
+    const trimmedReason = typeof reason === 'string' ? reason.trim() : '';
+    return this.transaction(async db => {
+      const task = await lockTask(db, id);
+      if (task.status === 'rejected') {
+        return { id: task.id, status: task.status, version: task.version, cancelled: false,
+          alreadyCancelled: true, supersededStepIds: [], eventSeq: task.event_seq };
+      }
+      if (!CANCELLABLE_STATUSES.includes(task.status)) {
+        throw new TaskConflict(
+          `只有 queued、running 或 review 状态的任务可以取消，任务 ${task.id} 当前状态为 ${task.status}。`,
+        );
+      }
+      // 先锁住要改的步骤行再改状态：租约续期（`renew`）只碰步骤行、不锁任务行，
+      // 先取步骤锁能让「取消」与「交回执」严格串行，不留下半取消的窗口。
+      const { rows: pending } = await db.query<{ id: string; key: string; attempt: number }>(`
+        SELECT id, key, attempt FROM steps
+        WHERE task_id=$1 AND version=$2 AND status IN ('queued','running')
+        ORDER BY position FOR UPDATE
+      `, [task.id, task.version]);
+      if (pending.length) {
+        await db.query(`
+          UPDATE steps SET status='superseded', lease_until=NULL
+          WHERE task_id=$1 AND version=$2 AND status IN ('queued','running')
+        `, [task.id, task.version]);
+      }
+      await db.query("UPDATE tasks SET status='rejected' WHERE id=$1", [task.id]);
+      await event(db, task.id, task.version, 'task.cancelled', {
+        previousStatus: task.status,
+        supersededStepIds: pending.map(step => step.id),
+        ...(trimmedReason ? { reason: trimmedReason } : {}),
+      });
+      // 放行等它的编排终验。锚点用第一个被取代的步骤；没有未完成步骤时（只可能
+      // 是 `review` 任务，其步骤全为 done）仍然按任务 ID 解除等待边。
+      const anchor = pending[0] ?? { id: '', key: '' };
+      await unblockWaitingLeads(db, task.id, task.version, anchor.id, anchor.key, 'subtask_cancelled_unblocked');
+      const { rows: [updated] } = await db.query<{ event_seq: number }>(
+        'SELECT event_seq FROM tasks WHERE id=$1', [task.id]);
+      return { id: task.id, status: 'rejected' as const, version: task.version, cancelled: true,
+        alreadyCancelled: false, supersededStepIds: pending.map(step => step.id),
+        eventSeq: updated?.event_seq ?? task.event_seq };
+    });
   }
 
   /**

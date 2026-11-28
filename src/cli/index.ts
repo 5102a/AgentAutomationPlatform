@@ -73,7 +73,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
                         enable <id> | disable <id> | add <file> | remove <id>
   trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
   doctor                本机全链路自检与自愈：doctor [--fix] [--json]（含 t3-providers 实例一致性）
-  task                  任务管理：list | get | submit | archive | unarchive | delete | tree |
+  task                  任务管理：list | get | submit | cancel | archive | unarchive | delete | tree |
                         trace | routing | rerun-plan | rerun | replan | decide | preview | watch
   status [taskId]       Workflow 实例总览与任务 DAG
                         选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
@@ -135,7 +135,8 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 说明：
   - 省略 --workflow 时自动按目标描述推荐最匹配工作流；在 Git 仓库内自动探测 repository 与 baseCommit。
   - 支持 --preset <name>（复用 aap preset save 沉淀的配方）或 --spec <file.json> 零转义派单。
-  - 传 --scale <2..5> 开启高并发多候选缩放（Best-of-N 择优 --scale-strategy best 或投机竞速 race），自动注入差异化探索视角并归档落选候选。
+  - 传 --scale <2..5> 开启高并发多候选缩放（Best-of-N 择优 --scale-strategy best 或投机竞速 race），自动注入差异化探索视角并归档落选候选；
+    race 策略胜出后还会尽力取消其余未收口候选，回执 cancelledLosers / cancelledLoserErrors 如实记录结果（失败不阻断交付）。
   - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
   - 传 --learn 在任务收口后自动提炼一条结构化经验（成功记目标+工作流+交付摘要，失败记根因）并按 scope+pattern 去重写入本机记忆库；
     --no-wait 与 --dry-run 下任务尚未收口，自动跳过并如实标注。
@@ -206,6 +207,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
                   [--wait] [--timeout-ms <ms>]
   aap task preview <taskId> [--version <N>] [--out <filePath>]
   aap task decide <taskId> --decision accept|reject [--version <N>] [--sha256 <hex>]
+  aap task cancel <taskId> [--reason <text>]           # 取消 queued/running/review 任务（未完成步骤转 superseded）
   aap task archive <taskId>                            # 归档 delivered / rejected / failed 任务
   aap task unarchive <taskId>                          # 将已归档任务原样恢复到原状态
   aap task delete <taskId>                             # 仅允许删除已归档的任务
@@ -224,6 +226,8 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - --idempotency-key 可省略（自动生成小写 UUID）；重试同一请求时请复用相同 UUID（大写 UUID 会自动转小写）。
   - --wait 会订阅事件流直到任务进入 review / delivered / rejected / failed；配合 --json 返回完整任务快照（任务 ID 在 .task.id）。
   - decide 省略 --version 与 --sha256 时会自动读取任务当前版本与交付物摘要。
+  - cancel 只接受 queued / running / review；未完成步骤转 superseded、租约被清空、任务转 rejected；
+    已 rejected 的任务幂等返回（alreadyCancelled=true），delivered / failed 返回冲突。
 
 示例：
   # 代码快速修复（单节点闭环）

@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import type { TaskDetail, TaskSummary, WorkflowInfo } from '@aap/sdk';
+import { ApiError } from '@aap/sdk';
 import type { AapClient } from '../src/cli/context.ts';
 import { runCli } from '../src/cli/index.ts';
 import { resolveServiceHostRoot } from '../src/cli/launcher.ts';
@@ -973,4 +974,190 @@ test('aap run --scale（Best-of-N 择优与 Race 竞速）及 agent.swarm-delive
   const restartJson = JSON.parse(restartIo.out) as { ok: boolean; restarted: boolean };
   assert.equal(restartJson.ok, true);
   assert.equal(restartJson.restarted, true);
+});
+
+test('aap task cancel：短 ID 解析、幂等重放、原因透传与终端冲突', async () => {
+  const fullId = 'abcd1234-0000-4000-8000-000000000001';
+  const cancelCalls: { id: string; options?: { reason?: string } }[] = [];
+  const cancelledIds = new Set<string>();
+  const cancelClient = {
+    async findTasksByPrefix(prefix: string) {
+      assert.equal(prefix, 'abcd1234');
+      return [{ id: fullId, title: '取消目标' }];
+    },
+    async cancelTask(id: string, options?: { reason?: string }) {
+      cancelCalls.push({ id, ...(options ? { options } : {}) });
+      if (cancelledIds.has(id)) {
+        return {
+          id, status: 'rejected', version: 1, cancelled: false, alreadyCancelled: true,
+          supersededStepIds: [], eventSeq: 4,
+        };
+      }
+      cancelledIds.add(id);
+      return {
+        id, status: 'rejected', version: 1, cancelled: true, alreadyCancelled: false,
+        supersededStepIds: ['step-a', 'step-b'], eventSeq: 3,
+      };
+    },
+  } as unknown as AapClient;
+
+  // 1. 短 ID 前缀被解析成完整 UUID，--reason 透传到 SDK
+  const firstIo = capture();
+  const firstCode = await runCli(
+    ['task', 'cancel', 'abcd1234', '--reason', '竞速落败，回收 Worker', '--json'],
+    { client: cancelClient, stdout: firstIo.stdout, stderr: firstIo.stderr },
+  );
+  assert.equal(firstCode, 0, firstIo.err);
+  const first = JSON.parse(firstIo.out) as {
+    id: string; status: string; cancelled: boolean; alreadyCancelled: boolean; supersededStepIds: string[];
+  };
+  assert.equal(first.id, fullId);
+  assert.equal(first.status, 'rejected');
+  assert.equal(first.cancelled, true);
+  assert.equal(first.alreadyCancelled, false);
+  assert.deepEqual(first.supersededStepIds, ['step-a', 'step-b']);
+  assert.deepEqual(cancelCalls, [{ id: fullId, options: { reason: '竞速落败，回收 Worker' } }]);
+
+  // 2. 再次取消同一任务：幂等返回 alreadyCancelled=true，退出码仍为 0
+  const againIo = capture();
+  const againCode = await runCli(['task', 'cancel', fullId, '--json'], {
+    client: cancelClient,
+    stdout: againIo.stdout,
+    stderr: againIo.stderr,
+  });
+  assert.equal(againCode, 0, againIo.err);
+  const again = JSON.parse(againIo.out) as { cancelled: boolean; alreadyCancelled: boolean };
+  assert.equal(again.cancelled, false);
+  assert.equal(again.alreadyCancelled, true);
+
+  // 3. 不传 --reason 时绝不发送 reason 字段（空串会被服务端当成真实原因记录下来）
+  assert.equal(cancelCalls[1]?.options?.reason, undefined);
+
+  // 4. 完全省略 --reason 的文本输出不出现空「取消原因：」
+  const textIo = capture();
+  assert.equal(await runCli(['task', 'cancel', fullId], {
+    client: cancelClient, stdout: textIo.stdout, stderr: textIo.stderr,
+  }), 0);
+  assert.match(textIo.out, /此前已取消/);
+  assert.doesNotMatch(textIo.out, /取消原因：/);
+
+  // 5. 服务端对终态（delivered/failed）的 409 冲突原样上抛为 ApiError（退出码 3），不在本地吞掉
+  const conflictClient = {
+    async cancelTask() {
+      throw new ApiError(409, '只有 queued、running 或 review 状态的任务可以取消，任务已交付。');
+    },
+  } as unknown as AapClient;
+  const conflictIo = capture();
+  const conflictCode = await runCli(['task', 'cancel', fullId, '--json'], {
+    client: conflictClient,
+    stdout: conflictIo.stdout,
+    stderr: conflictIo.stderr,
+  });
+  assert.equal(conflictCode, 3, '终态取消冲突必须透传为退出码 3');
+  assert.match(conflictIo.err, /只有 queued、running 或 review/);
+
+  // 6. 缺少任务 ID 时是用法错误（退出码 2）
+  const missingIo = capture();
+  assert.equal(await runCli(['task', 'cancel', '--json'], {
+    client: cancelClient, stdout: missingIo.stdout, stderr: missingIo.stderr,
+  }), 2);
+});
+
+test('aap run --scale-strategy race：胜出后尽力取消未收口落败候选，取消失败不阻断交付', async () => {
+  const workflows: WorkflowInfo[] = [
+    { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
+  ];
+  let seq = 0;
+  const winnerId = '00000000-0000-4000-8000-000000000001';
+  const slowLoserId = '00000000-0000-4000-8000-000000000002';
+  const failingCancelLoserId = '00000000-0000-4000-8000-000000000003';
+  const taskStates = new Map<string, TaskDetail>();
+  const cancelled: { id: string; reason?: string }[] = [];
+
+  const raceClient = {
+    async listWorkflows() { return workflows; },
+    async createTask(body: { title: string }) {
+      seq += 1;
+      const id = `00000000-0000-4000-8000-00000000000${seq}`;
+      // 只有 #1 立即收口为可验收；#2 / #3 停在 running，模拟被竞速中止等待的落败候选。
+      taskStates.set(id, makeFakeTaskDetail({ id, title: body.title, status: seq === 1 ? 'review' : 'running' }, {
+        delivery: seq === 1 ? { sha256: 'a'.repeat(64), previewUrl: `/api/v1/tasks/${id}/preview` } : null,
+      }));
+      return { id, status: 'queued', version: 1 };
+    },
+    async getTask(id: string) {
+      return taskStates.get(id)!;
+    },
+    async *watchTaskEvents(id: string, options?: { signal?: AbortSignal }) {
+      // 胜出候选立刻给出 review 事件；落败候选一直等到被竞速中止，
+      // 或 800ms 兜底（best 策略下没有 abort，避免用例白等整个 --timeout-ms）。
+      if (id === winnerId) {
+        yield { seq: 1, version: 1, kind: 'task.review', at: '2026-11-28T00:01:00.000Z', data: {} };
+        return;
+      }
+      await new Promise<void>(resolve => {
+        if (options?.signal?.aborted) return resolve();
+        options?.signal?.addEventListener('abort', () => resolve(), { once: true });
+        setTimeout(resolve, 800).unref?.();
+      });
+      return;
+    },
+    async getTaskPreview() {
+      return { contentType: 'application/json', bytes: new TextEncoder().encode(JSON.stringify({ readyToMerge: true })) };
+    },
+    async cancelTask(id: string, options?: { reason?: string }) {
+      cancelled.push({ id, ...(options?.reason !== undefined ? { reason: options.reason } : {}) });
+      if (id === failingCancelLoserId) throw new ApiError(409, '任务已进入交付终态，无法取消。');
+      const prev = taskStates.get(id)!;
+      taskStates.set(id, { ...prev, task: { ...prev.task, status: 'rejected' } });
+      return {
+        id, status: 'rejected', version: 1, cancelled: true, alreadyCancelled: false,
+        supersededStepIds: ['step-x'], eventSeq: 2,
+      };
+    },
+    async archiveTask(id: string) {
+      return { id, status: 'rejected', archivedAt: '2026-11-28T00:02:00.000Z' };
+    },
+  } as unknown as AapClient;
+
+  const io = capture();
+  const code = await runCli(
+    ['run', '竞速回收资源', '--scale', '3', '--scale-strategy', 'race', '--timeout-ms', '5000', '--json'],
+    { client: raceClient, stdout: io.stdout, stderr: io.stderr },
+  );
+  assert.equal(code, 0, io.err);
+  const out = JSON.parse(io.out) as {
+    scaleStrategy: string;
+    winner: { taskId: string; status: string };
+    cancelledLosers: string[];
+    cancelledLoserErrors: Array<{ taskId: string; error: string }>;
+    candidates: Array<{ taskId: string; cancelled?: boolean; status: string }>;
+  };
+  assert.equal(out.scaleStrategy, 'race');
+  assert.equal(out.winner.taskId, winnerId);
+  assert.equal(out.winner.status, 'review');
+
+  // 胜出者本身绝不被取消；两个非终态落败候选都被尽力取消（一个成功、一个失败）
+  assert.ok(!out.cancelledLosers.includes(winnerId));
+  assert.deepEqual(out.cancelledLosers, [slowLoserId]);
+  assert.equal(out.cancelledLoserErrors.length, 1);
+  assert.equal(out.cancelledLoserErrors[0]?.taskId, failingCancelLoserId);
+  assert.match(out.cancelledLoserErrors[0]?.error ?? '', /无法取消/);
+  assert.deepEqual(cancelled.map(item => item.id).sort(), [slowLoserId, failingCancelLoserId].sort());
+  // 取消原因带上胜出候选，便于排障时定位是哪一路赢了
+  for (const item of cancelled) assert.match(item.reason ?? '', /竞速胜出候选 00000000-0000-4000-8000-000000000001/);
+  // 成功取消的候选在 candidates 里标注 cancelled: true
+  assert.equal(out.candidates.find(c => c.taskId === slowLoserId)?.cancelled, true);
+  assert.equal(out.candidates.find(c => c.taskId === failingCancelLoserId)?.cancelled, undefined);
+
+  // best 策略下不触发取消：同样的客户端，落败候选只是归档
+  const bestIo = capture();
+  const bestCode = await runCli(
+    ['run', '择优不取消', '--scale', '2', '--scale-strategy', 'best', '--timeout-ms', '5000', '--json'],
+    { client: raceClient, stdout: bestIo.stdout, stderr: bestIo.stderr },
+  );
+  assert.equal(bestCode, 0, bestIo.err);
+  const bestOut = JSON.parse(bestIo.out) as { cancelledLosers?: string[] };
+  assert.equal(bestOut.cancelledLosers, undefined, 'best 策略回执不应出现 cancelledLosers');
+  assert.equal(cancelled.length, 2, 'best 策略不得额外调用 cancelTask');
 });

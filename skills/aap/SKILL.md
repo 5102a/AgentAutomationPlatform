@@ -86,6 +86,7 @@ aap run "<目标描述>" --dry-run --json
 # 1. 一键派单并等待进入待验收/终态（支持 --preset / --spec 复用高频配方，--scale N 开启高并发 Best-of-N/竞速缩放，--auto-accept 自动收口）
 aap run "<目标描述>" --paths src/cli --acceptance "单测通过;门禁通过" --json
 aap run "<高难度目标>" --scale 3 --scale-strategy best --auto-accept --json   # 并发 3 路差异化探索，客观打分择优并自动归档落选候选
+aap run "<高难度目标>" --scale 3 --scale-strategy race --auto-accept --json   # 投机竞速：首个成功即中止其余等待并尽力取消未收口候选
 aap run "<蜂群高可靠交付>" --workflow agent.swarm-delivery.v1 --json          # 3 路正交并行评审（正确性/安全规范/跨模型契约）
 aap batch --from ./tasks.json --concurrency 3 --auto-accept --json
 aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal":"分析近期 Trace 慢节点并优化"}' --json
@@ -118,6 +119,7 @@ aap task decide <taskId> --decision accept --json
 - `aap inbox --json`：查看待审批与待验收汇总。
 - `aap memory list | add | learn --from-task <taskId> | search | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条经验（成功记目标、工作流与交付摘要，失败记失败步骤根因），按 `scope+pattern` 去重写入；`aap run --learn` 在收口后自动执行同一路径。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
+- `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
 - `aap service start | stop | restart | check-config --json`：启停或一键重启本机 AAP 服务。
 - `aap trace list [--source workflow|browser|desktop|all] --json` / `aap trace analyze [--source all] --days 7 --json`：一站式浏览与聚类分析工作流归档、Browser Use 与 Computer Use 全量轨迹并生成优化建议；可直接派发 `agent.trace-optimize.v1` 进行定期自迭代。

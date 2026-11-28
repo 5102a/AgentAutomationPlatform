@@ -1,5 +1,6 @@
 import type {
   ApprovalDecisionRequest, ApprovalListQuery, ApprovalView,
+  CancelTaskResult,
   CreateTask, DecisionInboxView,
   HealthStatus, Improvement,
   JsonObject, Observability,
@@ -201,6 +202,23 @@ export function createClient(options: CreateClientOptions = {}) {
         { signal },
       ),
     decideTask: (id: string, input: TaskDecision) => post<{ status: TaskStatus }>(taskPath(id) + '/decision', input),
+    /**
+     * 主动取消任务（`queued` / `running` / `review`）。
+     *
+     * 服务端语义：未完成步骤翻成 `superseded`、清空租约、任务转 `rejected` 并追加
+     * `task.cancelled` 事件；已是 `rejected` 时幂等返回（`alreadyCancelled=true`），
+     * `delivered` / `failed` 抛 409。
+     *
+     * `options.reason` 只是审计线索；`options.signal` 允许调用方放弃等待——
+     * 竞速收口场景里取消落败候选是尽力而为，服务端的取消请求本身已经发出。
+     */
+    cancelTask: (id: string, options: { readonly reason?: string; readonly signal?: AbortSignal } = {}) =>
+      request<CancelTaskResult>(taskPath(id) + '/cancel', {
+        method: 'POST',
+        body: JSON.stringify(options.reason === undefined ? {} : { reason: options.reason }),
+        headers: { 'content-type': 'application/json', 'x-aap-client': 'sdk' },
+        ...(options.signal ? { signal: options.signal } : {}),
+      }),
     archiveTask: (id: string, signal?: AbortSignal) =>
       request<{ id: string; status: TaskStatus; archivedAt: string }>(taskPath(id) + '/archive', {
         method: 'POST',

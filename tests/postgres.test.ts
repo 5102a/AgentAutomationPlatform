@@ -427,3 +427,86 @@ test('task-ID prefix route finds historical tasks beyond the recent-list limit',
     await admin.end();
   }
 });
+
+test('cancelTask supersedes in-flight work, keeps late receipts out, and is idempotent', {
+  skip: !url && 'Set AAP_TEST_DATABASE_URL to a disposable PostgreSQL database',
+}, async () => {
+  const schema = `aap_cancel_${randomUUID().replaceAll('-', '')}`;
+  const admin = new pg.Pool({ connectionString: url });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const pool = new pg.Pool({ connectionString: url, options: `-c search_path=${schema}` });
+  const tasks = new PgTasks(pool);
+  const single: Workflow = {
+    key: 'test.cancel.v1',
+    steps: [{ key: 'work', capability: 'test.cancel.work', needs: [] }],
+    deliveryStep: 'work',
+  };
+  try {
+    await migrate(pool);
+
+    // 1. 在途持租任务被取消：步骤转 superseded、租约清空，迟到的 finish 只能记 late_receipt。
+    const runningId = randomUUID();
+    await tasks.submit(runningId, { title: 'in flight', input: {} }, single);
+    const claim = await tasks.claim(60_000);
+    assert.ok(claim);
+    assert.equal(claim.taskId, runningId);
+
+    const cancelled = await tasks.cancelTask(runningId, ' 竞速落败 ');
+    assert.equal(cancelled.cancelled, true);
+    assert.equal(cancelled.alreadyCancelled, false);
+    assert.equal(cancelled.status, 'rejected');
+    assert.deepEqual(cancelled.supersededStepIds, [claim.stepId]);
+
+    // 迟到回执被拒绝，任务绝不因此重新前进
+    assert.equal(await tasks.finish(claim, { output: { artifactId: randomUUID(), sha256: 'd'.repeat(64) } }), false);
+    // 已取消步骤不可续租，也不可再被领取
+    assert.equal(await tasks.renew(claim, 60_000), false);
+    assert.equal(await tasks.claim(60_000), null);
+
+    const afterCancel = await tasks.snapshot(runningId);
+    assert.equal(afterCancel.task.status, 'rejected');
+    assert.equal(afterCancel.steps[0]?.status, 'superseded');
+    assert.ok(afterCancel.events.some(event => event.kind === 'step.late_receipt'));
+    assert.equal(afterCancel.events.some(event => event.kind === 'task.delivered'), false);
+    const cancelledEvent = afterCancel.events.find(event => event.kind === 'task.cancelled');
+    assert.ok(cancelledEvent, '必须追加 task.cancelled 事件');
+    assert.equal(cancelledEvent.data.previousStatus, 'running');
+    assert.equal(cancelledEvent.data.reason, '竞速落败');
+
+    // 2. 幂等重放：已 rejected 不再写事件、不再改步骤
+    const replay = await tasks.cancelTask(runningId);
+    assert.equal(replay.cancelled, false);
+    assert.equal(replay.alreadyCancelled, true);
+    assert.deepEqual(replay.supersededStepIds, []);
+    assert.equal(replay.eventSeq, afterCancel.cursor);
+    assert.deepEqual(
+      (await tasks.snapshot(runningId)).events.filter(event => event.kind === 'task.cancelled').length,
+      1,
+    );
+
+    // 3. review 状态可取消，且步骤全为 done 时没有 superseded
+    const reviewId = randomUUID();
+    await tasks.submit(reviewId, { title: 'pending review', input: {} }, single);
+    const reviewClaim = await tasks.claim(60_000);
+    assert.ok(reviewClaim);
+    await tasks.finish(reviewClaim, { output: { artifactId: randomUUID(), sha256: 'e'.repeat(64) } });
+    assert.equal((await tasks.snapshot(reviewId)).task.status, 'review');
+    const reviewCancel = await tasks.cancelTask(reviewId);
+    assert.equal(reviewCancel.cancelled, true);
+    assert.deepEqual(reviewCancel.supersededStepIds, []);
+
+    // 4. 终态一律冲突：delivered 不可取消
+    const deliveredId = randomUUID();
+    await tasks.submit(deliveredId, { title: 'accepted', input: {} }, single);
+    const deliveredClaim = await tasks.claim(60_000);
+    assert.ok(deliveredClaim);
+    assert.equal(deliveredClaim.taskId, deliveredId);
+    await tasks.finish(deliveredClaim, { output: { artifactId: randomUUID(), sha256: 'f'.repeat(64) } });
+    await tasks.decide(deliveredId, { version: 1, sha256: 'f'.repeat(64), decision: 'accept' });
+    await assert.rejects(() => tasks.cancelTask(deliveredId), TaskConflict);
+  } finally {
+    await pool.end();
+    await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`);
+    await admin.end();
+  }
+});
