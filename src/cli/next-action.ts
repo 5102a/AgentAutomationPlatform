@@ -48,7 +48,7 @@ export function buildTaskNextAction(detail: TaskDetail): AgentNextAction {
     const isAllowedPathsError = /allowedPaths/i.test(errText);
     const commands = isAllowedPathsError
       ? [
-          `aap task retry ${sid} --input '{"allowedPaths":["."]}' --wait --json`,
+          `aap task retry ${sid} --input '{"allowedPaths":["src","tests","docs","skills"]}' --wait --json`,
           `aap task trace ${sid} --steps --json`,
           `aap task replan ${sid} --json`,
         ]
