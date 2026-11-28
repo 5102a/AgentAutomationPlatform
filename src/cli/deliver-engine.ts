@@ -82,6 +82,8 @@ export interface DeliverExecutionResult {
   readonly order: readonly string[];
   readonly nodes: readonly DeliverNodeResult[];
   readonly integration?: IntegrationResult;
+  /** 本次是否开启收口后自动提炼经验（默认 true，`--no-learn` 为 false）。 */
+  readonly learnEnabled: boolean;
   readonly learnedMemories?: number;
 }
 
@@ -428,7 +430,8 @@ export async function executeDeliverPlan(
   const startedAt = Date.now();
   const dryRun = options.dryRun ?? false;
   const autoAccept = options.autoAccept ?? true;
-  const learn = options.learn ?? false;
+  // 收口后自动提炼经验默认开启；调用方显式传 false（--no-learn）才关闭。
+  const learn = options.learn ?? true;
   const concurrency = Math.max(1, Math.min(16, options.concurrency ?? plan.concurrency ?? 3));
   const defaultTimeoutMs = options.timeoutMs ?? 600_000;
 
@@ -643,6 +646,7 @@ export async function executeDeliverPlan(
     order,
     nodes: orderedResults,
     ...(integration ? { integration } : {}),
+    learnEnabled: learn,
     ...(learn ? { learnedMemories } : {}),
   };
 }

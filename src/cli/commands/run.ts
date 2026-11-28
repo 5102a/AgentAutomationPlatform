@@ -233,7 +233,7 @@ async function waitForOutcome(
 }
 
 /**
- * `--learn`：把本轮收口任务提炼成一条经验并写入本机记忆库。
+ * 收口后自动学习：把本轮收口任务提炼成一条经验并写入本机记忆库（默认开启，`--no-learn` 关闭）。
  * 提炼/写入失败不阻断主交付（交付已经是既成事实），只把原因带回调用方输出。
  */
 interface LearnOutcome {
@@ -258,7 +258,10 @@ async function learnFromFinishedTask(
 }
 
 /** `learn` 在 JSON 回执里的形态：成功平铺经验事实，失败给出不阻断交付的错误。 */
-function learnReceipt(outcome: LearnOutcome | undefined): Record<string, unknown> {
+function learnReceipt(outcome: LearnOutcome | undefined, disabled = false): Record<string, unknown> {
+  if (disabled) {
+    return { skipped: true, disabled: true, reason: '--no-learn：已显式关闭自动经验提炼' };
+  }
   if (!outcome) return { skipped: true };
   if (outcome.learned) {
     const { entry, created, sourceTaskId, sourceStatus, workflow, scope, pattern } = outcome.learned;
@@ -506,8 +509,10 @@ export async function runEndToEndCommand(
 
   // 自动检索本机跨会话经验记忆库并附加到 originalRequest（可 --no-memory 关闭）
   const useMemory = !flagBool(args, 'no-memory', false);
-  const learnOnFinish = flagBool(args, 'learn', false);
-  // `--learn` 依赖收口事实：不等待（--no-wait）时任务尚未收口，静默跳过以免写出一条无意义经验。
+  // 收口后自动提炼经验默认开启，--no-learn 显式关闭（--learn 保留向后兼容，语义仍是开启）。
+  const learnDisabled = flagBool(args, 'no-learn', false);
+  const learnOnFinish = !learnDisabled;
+  // 提炼依赖收口事实：不等待（--no-wait）或预览（--dry-run）时静默跳过，以免写出无意义经验。
   const willLearn = learnOnFinish && !noWait && !dryRun;
   const matchedMemories = useMemory
     ? await matchRelevantMemories(goalText, {
@@ -563,7 +568,7 @@ export async function runEndToEndCommand(
       ...(scale > 1 ? { scale, scaleStrategy, candidates: scaledCandidates } : {}),
       ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
       ...(matchedMemories.length > 0 ? { appliedMemories: matchedMemories.map(m => ({ id: m.id, scope: m.scope, pattern: m.pattern })) } : {}),
-      ...(learnOnFinish ? { learn: { enabled: true, skipped: !willLearn } } : {}),
+      ...(learnOnFinish ? { learn: { enabled: true, skipped: !willLearn } } : { learn: learnReceipt(undefined, true) }),
       workspace: {
         repository: workspace.repository,
         repoName: basename(workspace.repository),
@@ -579,7 +584,7 @@ export async function runEndToEndCommand(
       `标题：${title}`,
       ...(scale > 1 ? [`并发缩放：${scale} 路候选（策略：${scaleStrategy}）`] : []),
       ...(savedPresetPath ? [`已顺手沉淀预设：${savePresetName} → ${savedPresetPath}`] : []),
-      ...(learnOnFinish ? [`收口后提炼经验：${willLearn ? '是' : '跳过（--dry-run 或 --no-wait 下不摘取）'}`] : []),
+      ...(learnOnFinish ? [`收口后提炼经验：${willLearn ? '是' : '跳过（--dry-run 或 --no-wait 下不摘取）'}`] : ['收口后提炼经验：否（--no-learn）']),
       `输入预览：${JSON.stringify(input)}`,
     ];
     emitResult(ctx, plan, lines.join('\n'));
@@ -648,7 +653,7 @@ export async function runEndToEndCommand(
             ...createdList.map(c => `aap task wait ${shortId(c.taskId, 12)} --json`),
           ],
         },
-        ...(learnOnFinish ? { learn: { skipped: true, reason: '--no-wait：任务尚未收口，未提炼经验' } } : {}),
+        ...(learnOnFinish ? { learn: { skipped: true, reason: '--no-wait：任务尚未收口，未提炼经验' } } : { learn: learnReceipt(undefined, true) }),
       };
       emitResult(
         ctx,
@@ -824,7 +829,7 @@ export async function runEndToEndCommand(
       })),
       ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
       ...(reportFile ? { reportFile } : {}),
-      ...(learnOnFinish ? { learn: learnReceipt(learnedOutcome) } : {}),
+      ...(learnOnFinish ? { learn: learnReceipt(learnedOutcome) } : { learn: learnReceipt(undefined, true) }),
       nextAction,
       ...(winnerDetail ? { detail: winnerDetail } : {}),
     };
@@ -877,7 +882,7 @@ export async function runEndToEndCommand(
       workflow: selectedWorkflowId,
       title,
       reasons: recommendationReasons,
-      ...(learnOnFinish ? { learn: { skipped: true, reason: '--no-wait：任务尚未收口，未提炼经验' } } : {}),
+      ...(learnOnFinish ? { learn: { skipped: true, reason: '--no-wait：任务尚未收口，未提炼经验' } } : { learn: learnReceipt(undefined, true) }),
       nextAction: {
         kind: 'watch_progress' as const,
         summary: `已提交任务 ${shortId(created.id, 12)}，可使用 status/watch 跟踪进度。`,
@@ -935,7 +940,7 @@ export async function runEndToEndCommand(
     ...(savedPresetPath ? { savedPreset: { name: savePresetName, file: savedPresetPath } } : {}),
     ...(reportFile ? { reportFile } : {}),
     ...(previewSummary !== null ? { previewSummary } : {}),
-    ...(learnOnFinish ? { learn: learnReceipt(learnedOutcome) } : {}),
+    ...(learnOnFinish ? { learn: learnReceipt(learnedOutcome) } : { learn: learnReceipt(undefined, true) }),
     nextAction,
     detail,
   };

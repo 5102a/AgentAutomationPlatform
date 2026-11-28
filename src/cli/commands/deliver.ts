@@ -19,7 +19,7 @@ import {
 /**
  * `aap deliver` — 复杂任务（如前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收：
  * - `aap deliver init "<目标>" [--template fullstack|modular] [--out <plan.json>] [--json]`
- * - `aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--auto-accept] [--learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--json]`
+ * - `aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--json]`
  */
 export async function runDeliverCommand(
   ctx: CliContext,
@@ -87,7 +87,8 @@ export async function runDeliverCommand(
     autoAccept: !flagBool(args, 'no-auto-accept', false),
     integrate: flagBool(args, 'integrate', false),
     ...(flagString(args, 'target-branch') ? { targetBranch: flagString(args, 'target-branch')!.trim() } : {}),
-    learn: flagBool(args, 'learn', false),
+    // 收口后自动沉淀经验默认开启，--no-learn 显式关闭（--learn 保留向后兼容，语义仍是开启）。
+    learn: !flagBool(args, 'no-learn', false),
     ...(concurrency !== undefined ? { concurrency } : {}),
     ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   });
@@ -118,6 +119,8 @@ export async function runDeliverCommand(
   }
   if (result.learnedMemories !== undefined) {
     lines.push(`自动沉淀经验：${result.learnedMemories} 条`);
+  } else if (!result.learnEnabled) {
+    lines.push('自动沉淀经验：已关闭（--no-learn）');
   }
 
   emitResult(ctx, result, lines.join('\n'));

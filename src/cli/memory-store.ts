@@ -21,7 +21,8 @@ interface MemoryStoreFile {
   readonly entries: readonly MemoryEntry[];
 }
 
-const MAX_ENTRIES = 200;
+/** 记忆库硬上限：写入时按此截断，`aap memory prune --max-entries` 也不接受超过该值的容量。 */
+export const MAX_MEMORY_ENTRIES = 200;
 
 export function defaultMemoryFile(env: NodeJS.ProcessEnv = process.env): string {
   const override = env.AAP_MEMORY_FILE?.trim();
@@ -54,7 +55,7 @@ async function readStore(env: NodeJS.ProcessEnv = process.env): Promise<MemorySt
 async function writeStore(entries: readonly MemoryEntry[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const file = defaultMemoryFile(env);
   await mkdir(dirname(file), { recursive: true });
-  const payload: MemoryStoreFile = { schemaVersion: 1, entries: entries.slice(0, MAX_ENTRIES) };
+  const payload: MemoryStoreFile = { schemaVersion: 1, entries: entries.slice(0, MAX_MEMORY_ENTRIES) };
   await writeFile(file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
 }
 
@@ -149,6 +150,113 @@ export async function removeMemory(id: string, env: NodeJS.ProcessEnv = process.
   if (next.length === store.entries.length) return false;
   await writeStore(next, env);
   return true;
+}
+
+// ---------------------------------------------------------------------------
+// 记忆库噪声淘汰（`aap memory prune`）
+// ---------------------------------------------------------------------------
+
+/** 默认淘汰阈值：反复失败且从未成功过的条目视为噪声。 */
+const DEFAULT_PRUNE_FAILURE_HITS = 2;
+
+export interface PruneMemoriesOptions {
+  /** 保留容量上限；与写入硬上限 `MAX_MEMORY_ENTRIES` 取较小值，不传则只做噪声淘汰。 */
+  readonly maxEntries?: number;
+  /** 只预览不落盘。 */
+  readonly dryRun?: boolean;
+  /** 噪声判据的失败次数阈值（默认 2），必须与 `successHits === 0` 同时成立。 */
+  readonly failureHitsThreshold?: number;
+  readonly env?: NodeJS.ProcessEnv;
+}
+
+export interface PruneMemoriesResult {
+  readonly file: string;
+  readonly dryRun: boolean;
+  readonly maxEntries: number;
+  readonly failureHitsThreshold: number;
+  readonly removedCount: number;
+  readonly removedIds: readonly string[];
+  /** 被淘汰条目的完整快照，便于 dry-run 时人工复核。 */
+  readonly removedEntries: readonly MemoryEntry[];
+  /** 淘汰后保留的条目数。 */
+  readonly remaining: number;
+}
+
+/**
+ * 记忆库质量分：成功率高、命中多、失败少者得分高；无任何正负反馈的条目按中性 0.5 计。
+ * 只用确定性字段，保证同一库快照多次计算排序一致。
+ */
+function memoryQualityScore(entry: MemoryEntry): number {
+  const success = entry.successHits ?? 0;
+  const failure = entry.failureHits ?? 0;
+  const total = success + failure;
+  const rate = total === 0 ? 0.5 : success / total;
+  return rate * 100 + Math.min(20, entry.hitCount) - failure * 5;
+}
+
+/**
+ * 淘汰记忆库噪声：
+ * - 高失败低胜率：`failureHits >= 阈值` 且 `successHits === 0` 的条目直接淘汰；
+ * - 超过容量上限：其余条目按质量分升序、同分按 `updatedAt` 升序（更旧先淘汰）裁到上限。
+ *
+ * `dryRun` 只计算不落盘；返回的 `removedIds` / `remaining` 与真实执行完全一致。
+ */
+export async function pruneMemories(
+  options: PruneMemoriesOptions = {},
+  env: NodeJS.ProcessEnv = options.env ?? process.env,
+): Promise<PruneMemoriesResult> {
+  const failureHitsThreshold = options.failureHitsThreshold ?? DEFAULT_PRUNE_FAILURE_HITS;
+  if (!Number.isSafeInteger(failureHitsThreshold) || failureHitsThreshold < 1) {
+    throw new Error(`淘汰阈值需要正整数，收到：${String(options.failureHitsThreshold)}`);
+  }
+  const maxEntries = options.maxEntries === undefined
+    ? MAX_MEMORY_ENTRIES
+    : Math.min(MAX_MEMORY_ENTRIES, options.maxEntries);
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 1) {
+    throw new Error(`容量上限需要正整数，收到：${String(options.maxEntries)}`);
+  }
+  const dryRun = options.dryRun ?? false;
+
+  const store = await readStore(env);
+  let kept: MemoryEntry[] = [];
+  const removed: MemoryEntry[] = [];
+
+  // 1. 噪声淘汰（与容量无关：即使库里很空也要清掉反复失败的低质经验）
+  for (const entry of store.entries) {
+    const noise = (entry.failureHits ?? 0) >= failureHitsThreshold && (entry.successHits ?? 0) === 0;
+    if (noise) removed.push(entry);
+    else kept.push(entry);
+  }
+
+  // 2. 容量淘汰：保留质量分最高的一批，淘汰项仍按原始顺序追加，回执可复现
+  if (kept.length > maxEntries) {
+    const ranked = [...kept].sort(
+      (a, b) => memoryQualityScore(b) - memoryQualityScore(a)
+        || b.updatedAt.localeCompare(a.updatedAt),
+    );
+    const drop = new Set(ranked.slice(maxEntries).map(e => e.id));
+    const survivors: MemoryEntry[] = [];
+    for (const entry of kept) {
+      if (drop.has(entry.id)) removed.push(entry);
+      else survivors.push(entry);
+    }
+    kept = survivors;
+  }
+
+  if (!dryRun && removed.length > 0) {
+    await writeStore(kept, env);
+  }
+
+  return {
+    file: defaultMemoryFile(env),
+    dryRun,
+    maxEntries,
+    failureHitsThreshold,
+    removedCount: removed.length,
+    removedIds: removed.map(e => e.id),
+    removedEntries: removed,
+    remaining: kept.length,
+  };
 }
 
 export async function matchRelevantMemories(

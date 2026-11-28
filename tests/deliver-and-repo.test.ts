@@ -23,6 +23,7 @@ import {
   addMemory,
   getMemoryStats,
   matchRelevantMemories,
+  pruneMemories,
   recordMemoryOutcome,
 } from '../src/cli/memory-store.ts';
 
@@ -202,7 +203,7 @@ test('aap deliver 端到端编排：DAG 契约接力、真实 Git cherry-pick �
       async *watchTaskEvents() { /* already delivered */ },
     } as unknown as AapClient;
 
-    // 3. 执行 DAG 计划 + --integrate 自动合流 + finalVerify 联调 + --learn 自学习
+    // 3. 执行 DAG 计划 + --integrate 自动合流 + finalVerify 联调 + 默认自动学习（不传 learn 选项）
     const { plan, order } = validateDeliverPlan({
       title: '全栈联调交付测试',
       repository: repoDir,
@@ -227,7 +228,7 @@ test('aap deliver 端到端编排：DAG 契约接力、真实 Git cherry-pick �
       },
       plan,
       order,
-      { integrate: true, learn: true },
+      { integrate: true },
     );
 
     assert.equal(res.ok, true);
@@ -238,11 +239,34 @@ test('aap deliver 端到端编排：DAG 契约接力、真实 Git cherry-pick �
     assert.equal(res.integration?.mergedNodes.length, 2);
     assert.equal(res.integration?.verifyResults[0]?.ok, true);
     assert.match(res.integration?.verifyResults[0]?.outputTail ?? '', /FULLSTACK_OK:v1/);
+    // 未传 learn 选项时默认自动学习：2 个节点 + 1 条整单编排经验
+    assert.equal(res.learnEnabled, true);
     assert.ok((res.learnedMemories ?? 0) >= 3);
 
     // 验证集成后目标仓库同时包含 server.mjs 和 web.mjs
     assert.match(await readFile(join(repoDir, 'server.mjs'), 'utf8'), /apiVersion/);
     assert.match(await readFile(join(repoDir, 'web.mjs'), 'utf8'), /FULLSTACK_OK/);
+
+    // 4. --no-learn（learn: false）关闭自动学习：回执 learnEnabled=false 且不写经验
+    const offMemFile = join(workDir, 'memories-off.json');
+    const offIo = capture();
+    const offRes = await executeDeliverPlan(
+      {
+        json: true,
+        stdout: offIo.stdout,
+        stderr: offIo.stderr,
+        apiUrl: 'http://127.0.0.1:8786',
+        env: { ...env, AAP_MEMORY_FILE: offMemFile },
+        client: fakeClient,
+        runLauncher: async () => ({ exitCode: 0, stdout: '', stderr: '' }),
+      },
+      plan,
+      order,
+      { learn: false },
+    );
+    assert.equal(offRes.learnEnabled, false);
+    assert.equal(offRes.learnedMemories, undefined);
+    await assert.rejects(readFile(offMemFile, 'utf8'), /ENOENT/, '--no-learn 下不得写经验库');
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
@@ -304,6 +328,105 @@ test('自学习记忆正负反馈加权与 aap memory stats', async () => {
   }
 });
 
+test('aap memory prune：淘汰高失败零成功条目、按容量裁剪低分条目，--dry-run 只预览', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-mem-prune-'));
+  const memFile = join(workDir, 'memories.json');
+  const env = { ...process.env, AAP_MEMORY_FILE: memFile };
+
+  try {
+    // 噪声条目：反复失败且从未成功
+    const noisy = await addMemory({ scope: 'demo', pattern: '噪声经验-全部失败', guidance: '不可复用的错误做法' }, env);
+    await recordMemoryOutcome([noisy.id], false, env);
+    await recordMemoryOutcome([noisy.id], false, env);
+
+    // 失败 1 次仍保留（未达阈值）
+    const onceFailed = await addMemory({ scope: 'demo', pattern: '一次失败待观察', guidance: '有待验证' }, env);
+    await recordMemoryOutcome([onceFailed.id], false, env);
+
+    // 失败多次但有成功记录：不是噪声，靠容量裁决
+    const resilient = await addMemory({ scope: 'demo', pattern: '失败后成功过', guidance: '验证过可用' }, env);
+    await recordMemoryOutcome([resilient.id], false, env);
+    await recordMemoryOutcome([resilient.id], false, env);
+    await recordMemoryOutcome([resilient.id], true, env);
+
+    // 高质量条目：多次成功
+    const gold = await addMemory({ scope: 'demo', pattern: '高胜率经验', guidance: '可直接复用' }, env);
+    await recordMemoryOutcome([gold.id], true, env);
+    await recordMemoryOutcome([gold.id], true, env);
+    await recordMemoryOutcome([gold.id], true, env);
+
+    // 无反馈条目（中性分）
+    const neutral = await addMemory({ scope: 'demo', pattern: '尚未使用', guidance: '中性' }, env);
+
+    // 1. dry-run 预览：只淘汰噪声，不落盘
+    const preview = await pruneMemories({ dryRun: true }, env);
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.failureHitsThreshold, 2);
+    assert.deepEqual(preview.removedIds, [noisy.id]);
+    assert.equal(preview.remaining, 4);
+    assert.equal((await getMemoryStats(env)).total, 5, '--dry-run 不得写盘');
+
+    // 2. 实际执行：噪声条目消失，remaining 与预览一致
+    const applied = await pruneMemories({}, env);
+    assert.equal(applied.removedCount, 1);
+    assert.deepEqual(applied.removedIds, [noisy.id]);
+    assert.equal(applied.remaining, 4);
+    const statsAfterNoise = await getMemoryStats(env);
+    assert.equal(statsAfterNoise.total, 4);
+    const remainingPatterns = statsAfterNoise.byScope.demo;
+    assert.equal(remainingPatterns, 4);
+
+    // 3. 容量淘汰：裁到 2 条时保留高胜率与中性分，先淘汰失败过的低分条目
+    const capped = await pruneMemories({ maxEntries: 2 }, env);
+    assert.equal(capped.maxEntries, 2);
+    assert.equal(capped.remaining, 2);
+    assert.equal(capped.removedCount, 2);
+    assert.ok(!capped.removedIds.includes(gold.id), '多次成功的经验必须保留');
+    assert.equal((await getMemoryStats(env)).total, 2);
+
+    // 4. 非法容量被拒绝
+    await assert.rejects(() => pruneMemories({ maxEntries: 0 }, env), /容量上限需要正整数/);
+
+    // 5. CLI 子命令：--dry-run 回执字段与落盘行为
+    const cliFile = join(workDir, 'cli-memories.json');
+    const cliEnv = { ...process.env, AAP_MEMORY_FILE: cliFile };
+    const noisy2 = await addMemory({ scope: 'demo', pattern: 'CLI 噪声', guidance: '反复失败' }, cliEnv);
+    await recordMemoryOutcome([noisy2.id], false, cliEnv);
+    await recordMemoryOutcome([noisy2.id], false, cliEnv);
+    const keep = await addMemory({ scope: 'demo', pattern: 'CLI 保留', guidance: '成功' }, cliEnv);
+    await recordMemoryOutcome([keep.id], true, cliEnv);
+
+    const dryIo = capture();
+    const dryCode = await runCli(['memory', 'prune', '--dry-run', '--json'], { env: cliEnv, stdout: dryIo.stdout, stderr: dryIo.stderr });
+    assert.equal(dryCode, 0, dryIo.err);
+    const dryJson = JSON.parse(dryIo.out) as {
+      dryRun: boolean; removedCount: number; removedIds: string[]; remaining: number; maxEntries: number;
+    };
+    assert.equal(dryJson.dryRun, true);
+    assert.equal(dryJson.removedCount, 1);
+    assert.deepEqual(dryJson.removedIds, [noisy2.id]);
+    assert.equal(dryJson.remaining, 1);
+    assert.equal((await getMemoryStats(cliEnv)).total, 2, '--dry-run 不得写盘');
+
+    const applyIo = capture();
+    const applyCode = await runCli(['memory', 'prune', '--max-entries', '5', '--json'], { env: cliEnv, stdout: applyIo.stdout, stderr: applyIo.stderr });
+    assert.equal(applyCode, 0, applyIo.err);
+    const applyJson = JSON.parse(applyIo.out) as { dryRun: boolean; removedCount: number; remaining: number };
+    assert.equal(applyJson.dryRun, false);
+    assert.equal(applyJson.removedCount, 1);
+    assert.equal(applyJson.remaining, 1);
+    assert.equal((await getMemoryStats(cliEnv)).total, 1);
+
+    // 6. 非法 --max-entries 是用法错误（退出码 2）
+    const badIo = capture();
+    const badCode = await runCli(['memory', 'prune', '--max-entries', '0', '--json'], { env: cliEnv, stdout: badIo.stdout, stderr: badIo.stderr });
+    assert.equal(badCode, 2);
+    assert.match(badIo.err, /--max-entries 需要正整数/);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
 test('integrateDeliverResults：遇脏工作区安全拒绝', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'aap-dirty-int-'));
   try {
@@ -332,9 +455,13 @@ test('aap service status --json：离线/无服务时如实返回结构化状态
   }
 });
 
-test('aap run / deliver 长需求守卫：goal.objective 自动截断 <=1400，originalRequest 保留完整需求', async () => {
+test('aap run / deliver 长需求守卫：goal.objective 自动截断 <=1400，originalRequest 保留完整需求', async (t) => {
   const longGoal = '实现完整前后端任务看板：' + '详细接口契约与交互细节。'.repeat(220);
   assert.ok(longGoal.length > 2000);
+  // dry-run 不派单、不写经验，仍隔离记忆库以免读到宿主历史经验影响输入预览
+  const memDir = await mkdtemp(join(tmpdir(), 'aap-long-guard-memory-'));
+  t.after(() => rm(memDir, { recursive: true, force: true }));
+  const env = { ...process.env, AAP_MEMORY_FILE: join(memDir, 'memories.json') };
   const io = capture();
   const fakeClient = {
     async listWorkflows() {
@@ -342,6 +469,7 @@ test('aap run / deliver 长需求守卫：goal.objective 自动截断 <=1400，o
     },
   } as unknown as AapClient;
   const code = await runCli(['run', longGoal, '--workflow', 'agent.code-quick-fix.v1', '--dry-run', '--json'], {
+    env,
     client: fakeClient,
     stdout: io.stdout,
     stderr: io.stderr,

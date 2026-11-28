@@ -66,12 +66,12 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   -h, --help            查看帮助信息（可与具体命令域组合：aap task --help）
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
-  run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；--learn 收口后提炼经验）
-  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | --plan <plan.json> [--integrate] [--learn]
+  run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；收口后默认自动提炼经验）
+  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | --plan <plan.json> [--integrate] [--no-learn]
   batch                 批量并发泛任务端到端交付：batch --from <tasks.json> [--concurrency N] [--auto-accept]
   repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
-  memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | remove
+  memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | prune | remove
   capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
@@ -134,7 +134,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
                          [--repo <path>] [--base-commit <sha>] [--paths <a,b>] [--acceptance <标准1;标准2>]
                          [--input <json>] [--goal <json>] [--idempotency-key <uuid>]
                          [--scale <1..5>] [--scale-strategy best|race] [--save-preset <name>] [--report <file.md>]
-                         [--learn] [--no-memory] [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
+                         [--no-learn] [--no-memory] [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
 
 说明：
   - 省略 --workflow 时自动按目标描述推荐最匹配工作流；在 Git 仓库内自动探测 repository 与 baseCommit。
@@ -142,8 +142,8 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - 传 --scale <2..5> 开启高并发多候选缩放（Best-of-N 择优 --scale-strategy best 或投机竞速 race），自动注入差异化探索视角并归档落选候选；
     race 策略胜出后还会尽力取消其余未收口候选，回执 cancelledLosers / cancelledLoserErrors 如实记录结果（失败不阻断交付）。
   - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
-  - 传 --learn 在任务收口后自动提炼一条结构化经验（成功记目标+工作流+交付摘要，失败记根因）并按 scope+pattern 去重写入本机记忆库；
-    --no-wait 与 --dry-run 下任务尚未收口，自动跳过并如实标注。
+  - 任务收口后默认自动提炼一条结构化经验（成功记目标+工作流+交付摘要，失败记根因）并按 scope+pattern 去重写入本机记忆库；
+    --no-learn 显式关闭（--learn 保留向后兼容，语义仍是开启）；--no-wait 与 --dry-run 下任务尚未收口，自动跳过并如实标注。
   - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
 `,
   preset: `aap preset — 本机可复用泛任务预设管理
@@ -165,12 +165,12 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 用法：
   aap deliver init "<复杂需求目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
   aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept]
-              [--learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--json]
+              [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--json]
 
 说明：
   - 按 dependsOn 拓扑并发调度，上游节点交付后自动将 candidateSha、改动文件与契约摘要注入下游节点；
   - 传 --integrate 在全部节点交付后按拓扑序自动安全 cherry-pick 合流至目标仓库并执行 finalVerify 验收命令；
-  - 传 --learn 在收口后自动提炼单节点与整单编排经验并回写记忆正负反馈。
+  - 收口后默认自动提炼单节点与整单编排经验并回写记忆正负反馈；--no-learn 显式关闭（--learn 保留向后兼容）。
 `,
   repo: `aap repo — 本机多项目 Git 仓库注册表（离线可用，服务端按仓库名动态隔离路由）
 
@@ -191,12 +191,16 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap memory add --pattern "<触发场景>" --guidance "<可执行经验>" [--scope global|<repo>] [--tags a,b] [--json]
   aap memory learn --from-task <taskId> [--json]
   aap memory search "<目标描述>" [--scope <scope>] [--limit N] [--json]
+  aap memory stats [--json]
+  aap memory prune [--max-entries N] [--dry-run] [--json]
   aap memory remove <id> [--json]
 
 说明：
   - learn 从 review / delivered / rejected / failed 任务自动提炼一条结构化经验：成功任务记目标、工作流与交付摘要，
     失败任务记失败步骤根因与复发规避；不写入任务 UUID 与绝对路径。
   - 落库按 scope（仓库名，缺省 global）+ pattern（目标@工作流）去重：命中既有条目即覆盖更新，回执 created=false。
+  - prune 淘汰噪声经验：failureHits >= 2 且 successHits === 0 的条目一律移除；给出 --max-entries N 时其余条目按
+    成功率与命中数排序裁剪到 N 条。--dry-run 只预览 removedIds / remaining 不落盘，回执字段 remaining 为淘汰后条数。
 `,
   doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证 / T3 Provider 实例一致性）
 

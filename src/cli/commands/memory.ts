@@ -1,5 +1,6 @@
 import {
   CliUsageError,
+  flagBool,
   flagInt,
   flagString,
   requireArg,
@@ -15,7 +16,9 @@ import {
   learnMemoryFromTask,
   listMemories,
   matchRelevantMemories,
+  pruneMemories,
   removeMemory,
+  type PruneMemoriesResult,
 } from '../memory-store.ts';
 import { resolveTaskId } from '../task-id.ts';
 
@@ -25,6 +28,7 @@ import { resolveTaskId } from '../task-id.ts';
  * - `aap memory add --pattern "<场景>" --guidance "<经验>" [--scope global|<repo>] [--tags a,b] [--json]`
  * - `aap memory learn --from-task <taskId> [--json]`（从 review/delivered/rejected/failed 任务提炼一条经验）
  * - `aap memory search "<目标>" [--scope <scope>] [--limit N] [--json]`
+ * - `aap memory prune [--max-entries N] [--dry-run] [--json]`（淘汰反复失败的低质经验并裁剪到容量上限）
  * - `aap memory remove <id> [--json]`
  */
 export async function runMemoryCommand(
@@ -130,6 +134,49 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
+  if (sub === 'prune' || sub === 'gc' || sub === 'compact') {
+    const maxEntries = flagInt(args, 'max-entries');
+    if (maxEntries !== undefined && maxEntries < 1) {
+      throw new CliUsageError(`--max-entries 需要正整数，收到：${maxEntries}`);
+    }
+    const dryRun = flagBool(args, 'dry-run', false);
+    let pruned: PruneMemoriesResult;
+    try {
+      pruned = await pruneMemories(
+        {
+          ...(maxEntries !== undefined ? { maxEntries } : {}),
+          dryRun,
+          env: ctx.env,
+        },
+        ctx.env,
+      );
+    } catch (error) {
+      throw new CliUsageError(error instanceof Error ? error.message : String(error));
+    }
+    const scope = dryRun ? '预览' : '已执行';
+    const detail = pruned.removedCount === 0
+      ? '没有需要淘汰的经验条目。'
+      : renderTable(
+          ['ID', '作用域', '正反馈', '负反馈', '触发场景'],
+          pruned.removedEntries.map(e => [
+            e.id,
+            e.scope,
+            String(e.successHits ?? 0),
+            String(e.failureHits ?? 0),
+            e.pattern.slice(0, 40),
+          ]),
+        );
+    emitResult(
+      ctx,
+      pruned,
+      `记忆库淘汰${scope}（${pruned.file}）：淘汰 ${pruned.removedCount} 条，保留 ${pruned.remaining} 条`
+      + `（判据：失败≥${pruned.failureHitsThreshold} 且零成功，或超出容量 ${pruned.maxEntries}）`
+      + (dryRun ? '（--dry-run 未落盘）' : '')
+      + `\n${detail}`,
+    );
+    return EXIT_OK;
+  }
+
   if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
     const id = requireArg(rest[0], 'memoryId');
     const removed = await removeMemory(id, ctx.env);
@@ -138,5 +185,5 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
-  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、stats、remove`);
+  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、stats、prune、remove`);
 }

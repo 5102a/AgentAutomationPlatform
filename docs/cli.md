@@ -46,13 +46,13 @@ node --env-file-if-exists=.env dist/cli/index.js status
 
 ```text
 aap capabilities [--json]
-aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--learn] [--dry-run] [--no-wait] [--json]
+aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--no-learn] [--dry-run] [--no-wait] [--json]
 aap deliver init "<复杂目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
-aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--json]
+aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--json]
 aap batch --from <tasks.json|-> [--concurrency 1..30] [--auto-accept] [--no-wait] [--dry-run] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json>) | capture <name> --from-task <taskId> | remove <name> [--json]
-aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | learn --from-task <taskId> | search "<目标>" | stats | remove <id> [--json]
+aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | learn --from-task <taskId> | search "<目标>" | stats | prune [--max-entries N] [--dry-run] | remove <id> [--json]
 aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
@@ -79,13 +79,24 @@ aap workflow validate <file.json> [--json]
 | 入口 | 适用场景 |
 | --- | --- |
 | `aap memory add --pattern "<场景>" --guidance "<经验>"` | 手工记录不来自具体任务的通用经验 |
-| `aap memory learn --from-task <taskId>` / `aap run ... --learn` | 从已收口任务自动提炼 |
+| `aap memory learn --from-task <taskId>` / `aap run` / `aap deliver`（默认开启） | 从已收口任务自动提炼 |
 
 提炼规则：仅接受 `review` / `delivered` / `rejected` / `failed` 任务（未收口返回退出码 `2`）。成功任务记目标、工作流、改动范围与验收标准；失败任务额外取失败步骤的 `error` 作为根因，并给出复发规避建议。`scope` 取 `input.repository` 的目录名（缺省 `global`），`pattern` 为「目标（工作流：<id>）」。提炼结果不含任务 UUID 与绝对路径。
 
-`aap run --learn` 在单任务收口后或 `--scale` 胜出候选收口后提炼一条；`--no-wait` 与 `--dry-run` 下任务尚未收口，自动跳过并在 JSON 里标注 `learn.skipped=true`。提炼失败不阻断交付，错误写入 `learn.error`。
+`aap run` 与 `aap deliver` **默认**在任务收口后自动提炼经验（`aap run` 单任务收口或 `--scale` 胜出候选收口后提炼一条，`aap deliver` 提炼各节点与整单编排经验并回写正负反馈）。`--no-learn` 显式关闭；`--learn` 保留向后兼容，语义仍是开启。`--no-wait` 与 `--dry-run` 下任务尚未收口，自动跳过并在 JSON 里标注 `learn.skipped=true`。提炼失败不阻断交付，错误写入 `learn.error`。
 
 `--scale-strategy race` 在胜出候选出现后，会尽力对仍未收口的落败候选调用 `aap task cancel` 同一条服务端路径：回执 `cancelledLosers` 列出成功取消的任务 ID，`cancelledLoserErrors` 逐项记录取消失败的原因（不阻断胜出结果）；已进入 `review`/`failed`/`rejected` 的候选不会被取消。
+
+#### 记忆库噪声淘汰：`aap memory prune`
+
+记忆库会被反复失败的低质经验污染，容量也有硬上限（写入时按 200 条截断）。`aap memory prune` 做一轮确定性治理，回执 `removedCount` / `removedIds` / `removedEntries` / `remaining`：
+
+| 判据 | 行为 |
+| --- | --- |
+| 噪声经验：`failureHits >= 2` 且 `successHits === 0` | 无论库容量多大都淘汰 |
+| 超出容量：给出 `--max-entries N` 且剩余条目多于 N | 其余条目按成功率与命中数从低到高淘汰至 N 条（同分先淘汰更旧的） |
+
+`--dry-run` 只计算并返回 `removedIds` / `remaining`，不写盘。`aap memory prune --max-entries 50 --dry-run --json` 可用于先复核再执行。
 >
 > `--watch`（或 `-w`）按 `--interval` 清屏刷新，默认 1500ms。`--watch --json` 每次输出一行 NDJSON 快照。首次采集失败返回对应错误码。已有快照时保留最近一次成功的内容，在终端提示错误，在 JSON 中附 `error` 并等待下轮刷新。脚本和测试可用 `--max-ticks` 限制刷新次数。
 

@@ -133,7 +133,11 @@ test('buildTaskNextAction：覆盖 review / failed / waiting_for_user / delivere
   assert.equal(doneAct.kind, 'done');
 });
 
-test('aap run：支持 --dry-run 预览推荐与 --auto-accept 端到端自动收口', async () => {
+test('aap run：支持 --dry-run 预览推荐与 --auto-accept 端到端自动收口', async (t) => {
+  // 收口后自动学习默认开启，隔离记忆库避免污染宿主 ~/.local/share/aap
+  const memDir = await mkdtemp(join(tmpdir(), 'aap-run-auto-accept-'));
+  t.after(() => rm(memDir, { recursive: true, force: true }));
+  const runEnv = { ...process.env, AAP_MEMORY_FILE: join(memDir, 'memories.json') };
   const workflows: WorkflowInfo[] = [
     { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
     { id: 'agent.code-delivery.v1', title: '标准代码交付', inputSchema: {}, goalSchema: {} },
@@ -198,19 +202,28 @@ test('aap run：支持 --dry-run 预览推荐与 --auto-accept 端到端自动�
   const runIo = capture();
   const runCode = await runCli(
     ['run', '修复空值校验报错', '--auto-accept', '--json'],
-    { client: fakeClient, stdout: runIo.stdout, stderr: runIo.stderr },
+    { env: runEnv, client: fakeClient, stdout: runIo.stdout, stderr: runIo.stderr },
   );
   assert.equal(runCode, 0, runIo.err);
-  const runJson = JSON.parse(runIo.out) as { autoAccepted: boolean; previewSummary: string; nextAction: { kind: string }; detail: TaskDetail };
+  const runJson = JSON.parse(runIo.out) as {
+    autoAccepted: boolean;
+    previewSummary: string;
+    nextAction: { kind: string };
+    learn: { created: boolean; scope: string };
+    detail: TaskDetail;
+  };
   assert.ok(createdPayload !== null);
   assert.ok(decidedPayload !== null);
   assert.equal(runJson.autoAccepted, true);
   assert.ok(runJson.previewSummary.includes('all checks passed'));
   assert.equal(runJson.detail.task.status, 'delivered');
   assert.equal(runJson.nextAction.kind, 'done');
+  // 未传 --learn 也默认提炼经验（自动学习默认开启）；该假任务没有 repository，scope 落 global
+  assert.equal(runJson.learn.created, true);
+  assert.equal(runJson.learn.scope, 'global');
 });
 
-test('aap memory learn --from-task 与 aap run --learn：提炼、去重与失败根因', async () => {
+test('aap memory learn --from-task 与 aap run 默认自动学习：提炼、去重与失败根因', async () => {
   const workDir = await mkdtemp(join(tmpdir(), 'aap-memory-learn-'));
   const memFile = join(workDir, 'memories.json');
   const env = { ...process.env, AAP_MEMORY_FILE: memFile, AAP_PRESETS_DIR: join(workDir, 'presets') };
@@ -341,7 +354,7 @@ test('aap memory learn --from-task 与 aap run --learn：提炼、去重与失�
     const missingIo = capture();
     assert.equal(await runCli(['memory', 'learn', '--json'], { env, client: learnClient, stdout: missingIo.stdout, stderr: missingIo.stderr }), 2);
 
-    // 7. aap run --learn：单任务收口后自动提炼（成功任务记交付摘要）
+    // 7. aap run 默认自动学习：不传 --learn 也在单任务收口后提炼（成功任务记交付摘要）
     const runLearnWorkflows: WorkflowInfo[] = [
       { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
     ];
@@ -371,7 +384,7 @@ test('aap memory learn --from-task 与 aap run --learn：提炼、去重与失�
     const runLearnEnv = { ...env, AAP_MEMORY_FILE: runLearnFile };
     const runLearnIo = capture();
     const runLearnCode = await runCli(
-      ['run', '修复空值校验报错', '--learn', '--json'],
+      ['run', '修复空值校验报错', '--json'],
       { env: runLearnEnv, client: runLearnClient, stdout: runLearnIo.stdout, stderr: runLearnIo.stderr },
     );
     assert.equal(runLearnCode, 0, runLearnIo.err);
@@ -411,6 +424,29 @@ test('aap memory learn --from-task 与 aap run --learn：提炼、去重与失�
     const failRunJson = JSON.parse(failRunIo.out) as { learn: { created: boolean; entry: { guidance: string } } };
     assert.equal(failRunJson.learn.created, true);
     assert.match(failRunJson.learn.entry.guidance, /失败根因/);
+
+    // 10. --no-learn 显式关闭自动学习：默认开启的相反面，回执标注 skipped 且不写盘
+    runStatus = 'review';
+    const noLearnIo = capture();
+    const noLearnFile = join(workDir, 'nolearn-memories.json');
+    const noLearnCode = await runCli(
+      ['run', '修复空值校验报错', '--no-learn', '--json'],
+      { env: { ...env, AAP_MEMORY_FILE: noLearnFile }, client: runLearnClient, stdout: noLearnIo.stdout, stderr: noLearnIo.stderr },
+    );
+    assert.equal(noLearnCode, 0, noLearnIo.err);
+    const noLearnJson = JSON.parse(noLearnIo.out) as { learn: { skipped?: boolean; created?: boolean } };
+    assert.equal(noLearnJson.learn.skipped, true);
+    assert.equal(noLearnJson.learn.created, undefined);
+    await assert.rejects(readFile(noLearnFile, 'utf8'), /ENOENT/);
+
+    // 11. --no-learn 与 --learn 同时给出时，关闭语义优先（后者仅保留向后兼容）
+    const bothIo = capture();
+    const bothCode = await runCli(
+      ['run', '修复空值校验报错', '--learn', '--no-learn', '--json'],
+      { env: { ...env, AAP_MEMORY_FILE: join(workDir, 'both-memories.json') }, client: runLearnClient, stdout: bothIo.stdout, stderr: bothIo.stderr },
+    );
+    assert.equal(bothCode, 0, bothIo.err);
+    assert.equal((JSON.parse(bothIo.out) as { learn: { skipped?: boolean } }).learn.skipped, true);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
@@ -607,7 +643,8 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
   const workDir = await mkdtemp(join(tmpdir(), 'aap-batch-test-'));
   const batchFile = join(workDir, 'batch.json');
   const presetsDir = join(workDir, 'presets');
-  const env = { ...process.env, AAP_PRESETS_DIR: presetsDir };
+  // batch 内部复用 executeSingleRunSpec，收口后默认写经验：隔离到临时库，避免污染宿主记忆库
+  const env = { ...process.env, AAP_PRESETS_DIR: presetsDir, AAP_MEMORY_FILE: join(workDir, 'memories.json') };
 
   try {
     // 1. aap capabilities --json 离线返回工作流、MCP 与入口契约
@@ -850,7 +887,11 @@ test('aap capabilities --json 与 aap batch 并发批量交付（含单条容错
   }
 });
 
-test('aap run --scale（Best-of-N 择优与 Race 竞速）及 agent.swarm-delivery.v1 推荐', async () => {
+test('aap run --scale（Best-of-N 择优与 Race 竞速）及 agent.swarm-delivery.v1 推荐', async (t) => {
+  // 收口后自动学习默认开启：隔离记忆库，避免污染宿主 ~/.local/share/aap
+  const memDir = await mkdtemp(join(tmpdir(), 'aap-scale-memory-'));
+  t.after(() => rm(memDir, { recursive: true, force: true }));
+  const scaleEnv = { ...process.env, AAP_MEMORY_FILE: join(memDir, 'memories.json') };
   // 1. 蜂群工作流自动推荐命中 agent.swarm-delivery.v1
   const swarmRecIo = capture();
   const swarmRecCode = await runCli(
@@ -929,7 +970,7 @@ test('aap run --scale（Best-of-N 择优与 Race 竞速）及 agent.swarm-delive
   const bestIo = capture();
   const bestCode = await runCli(
     ['run', '修复并发锁竞争问题', '--scale', '3', '--scale-strategy', 'best', '--auto-accept', '--json'],
-    { client: scaleClient, stdout: bestIo.stdout, stderr: bestIo.stderr },
+    { env: scaleEnv, client: scaleClient, stdout: bestIo.stdout, stderr: bestIo.stderr },
   );
   assert.equal(bestCode, 0, bestIo.err);
   const bestJson = JSON.parse(bestIo.out) as {
@@ -1063,7 +1104,11 @@ test('aap task cancel：短 ID 解析、幂等重放、原因透传与终端冲�
   }), 2);
 });
 
-test('aap run --scale-strategy race：胜出后尽力取消未收口落败候选，取消失败不阻断交付', async () => {
+test('aap run --scale-strategy race：胜出后尽力取消未收口落败候选，取消失败不阻断交付', async (t) => {
+  // 胜出候选收口后默认自动学习：隔离记忆库，避免污染宿主 ~/.local/share/aap
+  const memDir = await mkdtemp(join(tmpdir(), 'aap-race-memory-'));
+  t.after(() => rm(memDir, { recursive: true, force: true }));
+  const raceEnv = { ...process.env, AAP_MEMORY_FILE: join(memDir, 'memories.json') };
   const workflows: WorkflowInfo[] = [
     { id: 'agent.code-quick-fix.v1', title: '代码快速修复', inputSchema: {}, goalSchema: {} },
   ];
@@ -1123,7 +1168,7 @@ test('aap run --scale-strategy race：胜出后尽力取消未收口落败候选
   const io = capture();
   const code = await runCli(
     ['run', '竞速回收资源', '--scale', '3', '--scale-strategy', 'race', '--timeout-ms', '5000', '--json'],
-    { client: raceClient, stdout: io.stdout, stderr: io.stderr },
+    { env: raceEnv, client: raceClient, stdout: io.stdout, stderr: io.stderr },
   );
   assert.equal(code, 0, io.err);
   const out = JSON.parse(io.out) as {
@@ -1154,7 +1199,7 @@ test('aap run --scale-strategy race：胜出后尽力取消未收口落败候选
   const bestIo = capture();
   const bestCode = await runCli(
     ['run', '择优不取消', '--scale', '2', '--scale-strategy', 'best', '--timeout-ms', '5000', '--json'],
-    { client: raceClient, stdout: bestIo.stdout, stderr: bestIo.stderr },
+    { env: raceEnv, client: raceClient, stdout: bestIo.stdout, stderr: bestIo.stderr },
   );
   assert.equal(bestCode, 0, bestIo.err);
   const bestOut = JSON.parse(bestIo.out) as { cancelledLosers?: string[] };

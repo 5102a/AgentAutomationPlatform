@@ -19,12 +19,13 @@ aap repo register . --json   # 登记当前外部项目仓库（aap run / aap de
 # 2. 生成或编写复杂任务 DAG 交付计划（按 dependsOn 编排后端契约 -> 前端消费 / 多模块并行）
 aap deliver init "<复杂需求目标>" --template fullstack --out .aap-plan.json --json
 
-# 3. 一键执行 DAG 并发交付 + 契约接力 + 自动 cherry-pick 合流 + 端到端测试验收 + 自动沉淀经验
-aap deliver --plan .aap-plan.json --integrate --learn --json
+# 3. 一键执行 DAG 并发交付 + 契约接力 + 自动 cherry-pick 合流 + 端到端测试验收 + 自动沉淀经验（默认开启，--no-learn 关闭）
+aap deliver --plan .aap-plan.json --integrate --json
 
 # 4. 若含前端 UI，拉起本地服务后用 aap_browser_use（browser_inspect / browser_task）做真实页面视觉与交互验收
-# 5. 查看本仓库经验沉淀统计，后续同类需求将自动命中并按正负反馈加权排序
+# 5. 查看本仓库经验沉淀统计，后续同类需求将自动命中并按正负反馈加权排序；定期淘汰噪声经验
 aap memory stats --json
+aap memory prune --max-entries 100 --dry-run --json
 ```
 
 ---
@@ -113,7 +114,8 @@ aap preset save weekly-audit --spec '{"workflow":"agent.trace-optimize.v1","goal
 aap preset capture my-flow --from-task <taskId> --json   # 从成功交付的任务一键提炼可复用预设
 aap memory add --pattern "Windows 子进程" --guidance "必须设置 windowsHide: true" --tags windows --json
 aap memory learn --from-task <taskId> --json              # 从已收口任务自动提炼一条结构化经验（成功记配方 / 失败记根因）
-aap run "<目标描述>" --learn --json                       # 任务收口后自动提炼经验并按 scope+pattern 去重写入本机记忆库
+aap memory prune --max-entries 100 --dry-run --json       # 预览淘汰反复失败的低质经验并裁剪到容量上限（去掉 --dry-run 落盘）
+aap run "<目标描述>" --json                               # 收口后默认自动提炼经验并按 scope+pattern 去重写入本机记忆库（--no-learn 关闭）
 aap run --preset weekly-audit --json                     # 自动检索并注入相关历史经验（--no-memory 关闭）
 
 # 2. 异步任务挂接等待 & 失败任务一键重试升级
@@ -137,9 +139,9 @@ aap task decide <taskId> --decision accept --json
 - `aap doctor [--fix] [--json]`：一键体检 Node、CLI 垫片、`updates/current/mcp` 热重载指针、Native Host 固定路径、Chrome 扩展在线状态、Desktop Helper 二进制、GitHub 认证与 `t3-providers` 实例一致性；加 `--fix` 自动修复客户端配置与触发扩展重载。
 - `aap doctor` 的 `t3-providers` 项读取 `T3CODE_HOME`（默认 `~/.t3`）下 `userdata/settings.json` 的 `providerInstances`，比对已启用工作流引用的 `t3Providers.instance`；缺失或未启用时输出 WARN 并列出本机可用实例名与映射建议，齐备时 OK。该项只产出 OK/WARN，不改变 doctor 退出码；设置文件缺失时如实 WARN。
 - `aap inbox --json`：查看待审批与待验收汇总。
-- `aap memory list | add | learn --from-task <taskId> | search | stats | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run --learn` 与 `aap deliver --learn` 在收口后自动提炼并回写正负反馈权重。
+- `aap memory list | add | learn --from-task <taskId> | search | stats | prune [--max-entries N] [--dry-run] | remove`：本机跨会话经验库。`learn` 从 review/delivered/rejected/failed 任务提炼一条带状态维度的经验（成功与失败互不覆盖），按 `scope+pattern` 去重写入；`aap run` 与 `aap deliver` **默认**在收口后自动提炼并回写正负反馈权重（`--no-learn` 关闭）。`prune` 淘汰 `failureHits >= 2 且 successHits === 0` 的噪声经验，并按 `--max-entries N` 把其余条目裁到容量上限；`--dry-run` 只返回 `removedIds` / `remaining` 不落盘。
 - `aap repo list | register [path] [--name <alias>] | remove <name>`：多项目 Git 仓库注册表；服务端自动按 `repository` 动态路由至对应本地 Git 仓库隔离工作树。
-- `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--learn]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。
+- `aap deliver init "<目标>" [--template fullstack|modular] [--out plan.json]` / `aap deliver --plan <plan.json> [--integrate] [--target-branch <branch>] [--no-learn]`：复杂多模块/前后端需求 DAG 拓扑编排、上游契约接力、安全合流与 `finalVerify` 端到端验收。
 - `aap approval decide <approvalId> --decision approved|rejected --by <actor> --json`：处理人工审批。
 - `aap task cancel <taskId> [--reason <文本>]`：取消 queued/running/review 任务（未完成步骤转 `superseded`、清空租约、任务转 `rejected` 并记 `task.cancelled` 事件）；已 `rejected` 幂等返回，`delivered`/`failed` 冲突。`--scale --scale-strategy race` 胜出后会自动尽力取消其余未收口候选，回执字段 `cancelledLosers` / `cancelledLoserErrors`。
 - `aap task archive <taskId>` / `aap task archive --status delivered,failed,rejected [--dry-run]` / `aap task unarchive <taskId>` / `aap task delete <taskId>`：对已完成/取消/失败任务单条或批量归档与清理。
