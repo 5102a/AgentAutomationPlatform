@@ -2,6 +2,7 @@ import {
   CliUsageError,
   flagBool,
   flagBoundedNumber,
+  flagEnum,
   flagInt,
   flagString,
   requireArg,
@@ -14,26 +15,39 @@ import {
   addMemory,
   compactMemories,
   defaultMemoryFile,
+  effectiveMemoryKind,
+  effectiveMemoryStatus,
+  effectiveMemoryTier,
+  getMemory,
   getMemoryStats,
   learnMemoryFromTask,
   listMemories,
   matchRelevantMemories,
   MAX_COMPACT_THRESHOLD,
+  MEMORY_KINDS,
+  MEMORY_TIERS,
   MIN_COMPACT_THRESHOLD,
   pruneMemories,
   removeMemory,
+  supersedeMemory,
+  updateMemory,
   type CompactMemoriesResult,
+  type MemoryLineage,
   type PruneMemoriesResult,
 } from '../memory-store.ts';
 import { resolveTaskId } from '../task-id.ts';
 
 /**
- * 本机跨会话经验记忆库（离线可用，`aap run` 自动匹配注入相关经验）：
- * - `aap memory list [--scope <scope>] [--tag <tag>] [--json]`
- * - `aap memory add --pattern "<场景>" --guidance "<经验>" [--scope global|<repo>] [--tags a,b] [--json]`
+ * 本机跨会话经验记忆库（离线可用，统一由 AAP 本机资产目录托管，零污染消费者仓库）：
+ * - `aap memory list [--scope <scope>] [--tag <tag>] [--kind guidance|fact|decision|negative_constraint] [--tier pinned|working|ephemeral] [--include-superseded] [--json]`
+ * - `aap memory get <id> [--json]`
+ * - `aap memory add --pattern "<场景>" --guidance "<经验>" [--scope global|<repo>] [--tags a,b] [--kind ...] [--tier ...] [--source-task <id>] [--artifact-sha <sha>] [--supersedes <id>] [--json]`
+ * - `aap memory update <id> [--pattern ...] [--guidance ...] [--scope ...] [--tags a,b] [--kind ...] [--tier ...] [--json]`
+ * - `aap memory supersede <id> [--by <marker>] [--json]`
  * - `aap memory learn --from-task <taskId> [--json]`（从 review/delivered/rejected/failed 任务提炼一条经验）
- * - `aap memory search "<目标>" [--scope <scope>] [--limit N] [--json]`
- * - `aap memory prune [--max-entries N] [--dry-run] [--json]`（淘汰反复失败的低质经验并裁剪到容量上限）
+ * - `aap memory search "<目标>" [--scope <scope>] [--limit N] [--max-chars N] [--json]`
+ * - `aap memory stats [--json]`
+ * - `aap memory prune [--max-entries N] [--dry-run] [--json]`（淘汰噪声/已失效条目并按分层保留分裁剪到容量上限，淘汰项自动归档）
  * - `aap memory compact [--scope <scope>] [--threshold 0.5..0.95] [--dry-run] [--json]`（语义相似度归并去重）
  * - `aap memory remove <id> [--json]`
  */
@@ -49,23 +63,44 @@ export async function runMemoryCommand(
   if (sub === 'list') {
     const scope = flagString(args, 'scope');
     const tag = flagString(args, 'tag');
+    const kind = flagEnum(args, 'kind', MEMORY_KINDS);
+    const tier = flagEnum(args, 'tier', MEMORY_TIERS);
+    const includeSuperseded = flagBool(args, 'include-superseded', false);
     const entries = await listMemories({
       ...(scope ? { scope } : {}),
       ...(tag ? { tag } : {}),
+      ...(kind ? { kind } : {}),
+      ...(tier ? { tier } : {}),
+      ...(includeSuperseded ? { includeSuperseded: true } : {}),
       env: ctx.env,
     });
     const table = renderTable(
-      ['ID', '作用域', '命中', '标签', '触发场景', '经验指引'],
+      ['ID', '层级', '类型', '作用域', '命中', '触发场景', '经验指引'],
       entries.map(e => [
         e.id,
+        effectiveMemoryTier(e),
+        effectiveMemoryKind(e),
         e.scope,
         String(e.hitCount),
-        e.tags.join(',') || '-',
-        e.pattern.slice(0, 32),
-        e.guidance.slice(0, 48),
+        e.pattern.slice(0, 28),
+        e.guidance.slice(0, 44),
       ]),
     );
     emitResult(ctx, { file, total: entries.length, entries }, `经验记忆库：${file}（共 ${entries.length} 条）\n${table}`);
+    return EXIT_OK;
+  }
+
+  if (sub === 'get' || sub === 'show') {
+    const id = requireArg(rest[0], 'memoryId');
+    const entry = await getMemory(id, ctx.env);
+    if (!entry) throw new CliUsageError(`未找到经验条目：${id}`);
+    emitResult(
+      ctx,
+      entry,
+      `经验条目 ${entry.id}（${effectiveMemoryTier(entry)} / ${effectiveMemoryKind(entry)} / ${effectiveMemoryStatus(entry)}）\n`
+      + `作用域：${entry.scope} · 命中：${entry.hitCount}（正 ${entry.successHits ?? 0} / 负 ${entry.failureHits ?? 0}）\n`
+      + `触发场景：${entry.pattern}\n经验指引：${entry.guidance}`,
+    );
     return EXIT_OK;
   }
 
@@ -75,12 +110,68 @@ export async function runMemoryCommand(
     const scope = flagString(args, 'scope') ?? 'global';
     const tagsRaw = flagString(args, 'tags');
     const tags = tagsRaw ? tagsRaw.split(',').map(s => s.trim()).filter(Boolean) : [];
-    const saved = await addMemory({ pattern, guidance, scope, tags }, ctx.env);
+    const kind = flagEnum(args, 'kind', MEMORY_KINDS);
+    const tier = flagEnum(args, 'tier', MEMORY_TIERS);
+    const sourceTaskId = flagString(args, 'source-task');
+    const artifactSha = flagString(args, 'artifact-sha');
+    const approvalId = flagString(args, 'approval-id');
+    const supersedesId = flagString(args, 'supersedes');
+    const lineage: MemoryLineage | undefined = (sourceTaskId || artifactSha || approvalId)
+      ? {
+          ...(sourceTaskId ? { sourceTaskId } : {}),
+          ...(artifactSha ? { artifactSha } : {}),
+          ...(approvalId ? { approvalId } : {}),
+        }
+      : undefined;
+    const saved = await addMemory({
+      pattern,
+      guidance,
+      scope,
+      tags,
+      ...(kind ? { kind } : {}),
+      ...(tier ? { tier } : {}),
+      ...(lineage ? { lineage } : {}),
+      ...(supersedesId ? { supersedesId } : {}),
+    }, ctx.env);
     emitResult(
       ctx,
       saved,
-      `已沉淀经验 ${saved.id}（scope=${saved.scope}）：${saved.pattern} → ${saved.guidance}`,
+      `已沉淀经验 ${saved.id}（scope=${saved.scope}, tier=${effectiveMemoryTier(saved)}, kind=${effectiveMemoryKind(saved)}）：${saved.pattern} → ${saved.guidance}`,
     );
+    return EXIT_OK;
+  }
+
+  if (sub === 'update' || sub === 'edit') {
+    const id = requireArg(rest[0], 'memoryId');
+    const pattern = flagString(args, 'pattern');
+    const guidance = flagString(args, 'guidance');
+    const scope = flagString(args, 'scope');
+    const tagsRaw = flagString(args, 'tags');
+    const kind = flagEnum(args, 'kind', MEMORY_KINDS);
+    const tier = flagEnum(args, 'tier', MEMORY_TIERS);
+    if (pattern === undefined && guidance === undefined && scope === undefined && tagsRaw === undefined && kind === undefined && tier === undefined) {
+      throw new CliUsageError('update 至少需要指定一个修改字段（--pattern / --guidance / --scope / --tags / --kind / --tier）。');
+    }
+    const tags = tagsRaw !== undefined ? tagsRaw.split(',').map(s => s.trim()).filter(Boolean) : undefined;
+    const updated = await updateMemory(id, {
+      ...(pattern !== undefined ? { pattern } : {}),
+      ...(guidance !== undefined ? { guidance } : {}),
+      ...(scope !== undefined ? { scope } : {}),
+      ...(tags !== undefined ? { tags } : {}),
+      ...(kind !== undefined ? { kind } : {}),
+      ...(tier !== undefined ? { tier } : {}),
+    }, ctx.env);
+    if (!updated) throw new CliUsageError(`未找到经验条目：${id}`);
+    emitResult(ctx, updated, `已更新经验条目 ${updated.id}（tier=${effectiveMemoryTier(updated)}, kind=${effectiveMemoryKind(updated)}）`);
+    return EXIT_OK;
+  }
+
+  if (sub === 'supersede') {
+    const id = requireArg(rest[0], 'memoryId');
+    const by = flagString(args, 'by') ?? 'manual';
+    const updated = await supersedeMemory(id, by, ctx.env);
+    if (!updated) throw new CliUsageError(`未找到经验条目：${id}`);
+    emitResult(ctx, updated, `已将经验条目 ${updated.id} 标记为失效（supersededBy=${updated.supersededBy ?? by}）`);
     return EXIT_OK;
   }
 
@@ -116,14 +207,19 @@ export async function runMemoryCommand(
     const scope = flagString(args, 'scope');
     const limit = flagInt(args, 'limit') ?? 5;
     if (limit <= 0) throw new CliUsageError(`--limit 需要正整数，收到：${limit}`);
+    const maxChars = flagInt(args, 'max-chars');
+    if (maxChars !== undefined && maxChars < 1) {
+      throw new CliUsageError(`--max-chars 需要正整数，收到：${maxChars}`);
+    }
     const matches = await matchRelevantMemories(query, {
       ...(scope ? { scope } : {}),
       limit,
+      ...(maxChars !== undefined ? { maxChars } : {}),
       env: ctx.env,
     });
     const table = renderTable(
-      ['ID', '得分', '作用域', '触发场景', '经验指引'],
-      matches.map(m => [m.id, String(m.score), m.scope, m.pattern.slice(0, 32), m.guidance.slice(0, 56)]),
+      ['ID', '层级', '得分', '作用域', '触发场景', '经验指引'],
+      matches.map(m => [m.id, effectiveMemoryTier(m), String(m.score), m.scope, m.pattern.slice(0, 28), m.guidance.slice(0, 50)]),
     );
     emitResult(ctx, { query, total: matches.length, matches }, `匹配到 ${matches.length} 条相关经验：\n${table}`);
     return EXIT_OK;
@@ -132,10 +228,11 @@ export async function runMemoryCommand(
   if (sub === 'stats' || sub === 'summary') {
     const stats = await getMemoryStats(ctx.env);
     const scopes = Object.entries(stats.byScope).map(([k, v]) => `${k}=${v}`).join(', ') || '无';
+    const tiers = `pinned=${stats.byTier.pinned}, working=${stats.byTier.working}, ephemeral=${stats.byTier.ephemeral}`;
     emitResult(
       ctx,
       stats,
-      `经验记忆库统计（${stats.file}）：共 ${stats.total} 条 · 总命中 ${stats.totalHits} · 正反馈 ${stats.totalSuccessHits} · 负反馈 ${stats.totalFailureHits}\n作用域分布：${scopes}`,
+      `经验记忆库统计（${stats.file}）：共 ${stats.total}/${stats.budget.maxEntries} 条（活跃 ${stats.active} / 失效 ${stats.superseded}） · 总命中 ${stats.totalHits} · 正反馈 ${stats.totalSuccessHits} · 负反馈 ${stats.totalFailureHits}\n分层分布：${tiers}（单作用域上限 ${stats.budget.maxEntriesPerScope} · 注入预算 ${stats.budget.defaultInjectionCharBudget} 字符）\n作用域分布：${scopes}`,
     );
     return EXIT_OK;
   }
@@ -230,5 +327,5 @@ export async function runMemoryCommand(
     return EXIT_OK;
   }
 
-  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、add、learn --from-task <taskId>、search、stats、prune、compact、remove`);
+  throw new CliUsageError(`未知 memory 子命令：${sub}。支持：list、get、add、update、supersede、learn --from-task <taskId>、search、stats、prune、compact、remove`);
 }

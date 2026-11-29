@@ -41,11 +41,32 @@ const taskContextItemParams = Type.Object({
   id: uuid,
   contextId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
 });
+const contextKindSchema = Type.Union([
+  Type.Literal('fact'),
+  Type.Literal('decision'),
+  Type.Literal('negative_constraint'),
+]);
+const contextEvidenceLineageSchema = Type.Object({
+  sourceTaskId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  artifactSha: Type.Optional(Type.String({ minLength: 1, maxLength: 128, pattern: '\\S' })),
+  approvalId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  derivedFromContextIds: Type.Optional(Type.Array(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }), { maxItems: 50 })),
+  reason: Type.Optional(Type.String({ minLength: 1, maxLength: 1000, pattern: '\\S' })),
+}, { additionalProperties: false });
+const contextIdParams = Type.Object({ id: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }) });
+const supersedeContextBody = Type.Union([
+  Type.Object({
+    supersededBy: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  }, { additionalProperties: false }),
+  Type.Null(),
+]);
 const taskContextsQuery = Type.Object({
   projectId: Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }),
   scope: Type.Optional(Type.Union([Type.Literal('task'), Type.Literal('project')])),
   scopeId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
   key: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
+  kind: Type.Optional(contextKindSchema),
+  includeSuperseded: Type.Optional(Type.Union([Type.Literal('true'), Type.Literal('false')])),
   latestOnly: Type.Optional(Type.Union([Type.Literal('true'), Type.Literal('false')])),
   contextId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
 }, { additionalProperties: false });
@@ -60,6 +81,9 @@ const writeContextBody = Type.Object({
   authorTaskId: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' }), Type.Null()])),
   payload: workflowInput,
   visibility: Type.Optional(Type.Union([Type.Literal('scoped'), Type.Literal('project_shared')])),
+  kind: Type.Optional(contextKindSchema),
+  evidenceLineage: Type.Optional(contextEvidenceLineageSchema),
+  supersedesContextId: Type.Optional(Type.String({ minLength: 1, maxLength: 200, pattern: '\\S' })),
 }, { additionalProperties: false });
 const approvalsQuery = Type.Object({
   status: Type.Optional(Type.Union([Type.Literal('pending'), Type.Literal('all')])),
@@ -120,6 +144,16 @@ function asContextView(record: SharedContextRecord): SharedContextView {
     authorTaskId: record.authorTaskId,
     payload: record.payload as JsonObject,
     visibility: record.visibility,
+    kind: record.kind,
+    evidenceLineage: {
+      ...(record.evidenceLineage.sourceTaskId ? { sourceTaskId: record.evidenceLineage.sourceTaskId } : {}),
+      ...(record.evidenceLineage.artifactSha ? { artifactSha: record.evidenceLineage.artifactSha } : {}),
+      ...(record.evidenceLineage.approvalId ? { approvalId: record.evidenceLineage.approvalId } : {}),
+      ...(record.evidenceLineage.derivedFromContextIds ? { derivedFromContextIds: [...record.evidenceLineage.derivedFromContextIds] } : {}),
+      ...(record.evidenceLineage.reason ? { reason: record.evidenceLineage.reason } : {}),
+    },
+    supersededBy: record.supersededBy,
+    supersededAt: record.supersededAt,
     createdAt: record.createdAt,
   };
 }
@@ -317,6 +351,8 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
       ...(request.query.scope !== undefined ? { scope: request.query.scope } : {}),
       ...(request.query.scopeId !== undefined ? { scopeId: request.query.scopeId.trim() } : {}),
       ...(request.query.key !== undefined ? { key: request.query.key.trim() } : {}),
+      ...(request.query.kind !== undefined ? { kind: request.query.kind } : {}),
+      ...(request.query.includeSuperseded !== undefined ? { includeSuperseded: request.query.includeSuperseded === 'true' } : {}),
       ...(request.query.latestOnly !== undefined ? { latestOnly: request.query.latestOnly === 'true' } : {}),
     });
     return noStore(reply).send(records.map(asContextView));
@@ -358,6 +394,9 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
         authorTaskId: request.body.authorTaskId ?? null,
         payload: request.body.payload,
         ...(request.body.visibility !== undefined ? { visibility: request.body.visibility } : {}),
+        ...(request.body.kind !== undefined ? { kind: request.body.kind } : {}),
+        ...(request.body.evidenceLineage !== undefined ? { evidenceLineage: request.body.evidenceLineage } : {}),
+        ...(request.body.supersedesContextId !== undefined ? { supersedesContextId: request.body.supersedesContextId.trim() } : {}),
       });
       return reply.code(201).header('cache-control', 'no-store').send(asContextView(record));
     } catch (error) {
@@ -367,6 +406,21 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
       }
       throw error;
     }
+  });
+
+  app.post<{ Params: { id: string }; Body: { supersededBy?: string } | null }>(`${prefix}/contexts/:id/supersede`, {
+    schema: { params: contextIdParams, body: supersedeContextBody },
+  }, async (request, reply) => {
+    const marker = request.body?.supersededBy?.trim() || 'manual';
+    const record = await contexts.supersedeContext(request.params.id.trim(), marker);
+    return noStore(reply).send(asContextView(record));
+  });
+
+  app.delete<{ Params: { id: string } }>(`${prefix}/contexts/:id`, {
+    schema: { params: contextIdParams },
+  }, async (request, reply) => {
+    const result = await contexts.deleteContext(request.params.id.trim());
+    return noStore(reply).send(result);
   });
 
   app.get<{ Querystring: ApprovalsQuery }>(`${prefix}/approvals`, {
@@ -393,6 +447,38 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
       decisionBy: request.body.decisionBy?.trim() || 'operator',
       decisionNote: request.body.decisionNote ?? null,
     });
+    // 审议轨迹沉淀：人工审批否决后，自动写入一条项目级 negative_constraint 共享上下文，
+    // 供同项目后续任务前置避坑（写入失败不阻断审批终态返回）。
+    if (record.status === 'rejected') {
+      const payloadProjectId = typeof record.payload.projectId === 'string' && record.payload.projectId.trim()
+        ? record.payload.projectId.trim()
+        : 'default';
+      await contexts.writeContext({
+        scope: 'project',
+        scopeId: payloadProjectId,
+        projectId: payloadProjectId,
+        key: `approval_rejected:${record.kind}:${record.id}`,
+        authorTaskId: record.taskId,
+        visibility: 'project_shared',
+        kind: 'negative_constraint',
+        evidenceLineage: {
+          sourceTaskId: record.taskId,
+          approvalId: record.id,
+          ...(record.decisionNote ? { reason: record.decisionNote } : {}),
+        },
+        payload: {
+          approvalId: record.id,
+          approvalKind: record.kind,
+          taskId: record.taskId,
+          taskVersion: record.taskVersion,
+          title: record.title,
+          reason: record.reason,
+          decisionBy: record.decisionBy,
+          decisionNote: record.decisionNote,
+          decidedAt: record.decidedAt,
+        },
+      }).catch(() => undefined);
+    }
     // 树状编排审批门禁：批准后必须由服务端把主任务推进到可重入的新计划版本，
     // 否则 Worker 释放租约后无人续跑，任务会永久停在被审批阻断的状态。
     return noStore(reply).send(asApprovalView(record));
@@ -455,6 +541,13 @@ export function registerTaskRoutes(app: FastifyInstance, context: ApiContext): v
     { schema: { params: idParams, body: rerunTriggerBody } },
     async (request, reply) => {
       const outcome = await rerun.recomputeDownstream(request.params.id, request.body.fromVersion);
+      if (outcome.rerun.length > 0) {
+        const affectedTasks = [request.params.id, ...outcome.rerun.map(item => item.taskId)];
+        await contexts.supersedeByAuthorTasks(
+          affectedTasks,
+          `rerun:${request.params.id}:v${request.body.fromVersion}`,
+        ).catch(() => 0);
+      }
       const view: RerunOutcomeView = {
         taskId: outcome.taskId,
         fromVersion: outcome.fromVersion,

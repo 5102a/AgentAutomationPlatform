@@ -6,7 +6,9 @@ import type {
   JsonObject, Observability,
   ReapWorkersResult,
   ReleaseInfo, ReplanTask, RerunOutcomeView, RerunPlanView,
+  DeleteSharedContextResponse,
   SharedContextView,
+  SupersedeSharedContextRequest,
   TaskContextQuery, TaskDecision, TaskDetail, TaskEscalationAnswer, TaskEvent, TaskPreviewPayload, TaskStatus, TaskSummary, TaskTreeView, TraceTreeOptions,
   TraceTreeSnapshotView, WatchTaskEventsOptions,
   WorkerHeartbeatView, WorkerListView,
@@ -151,6 +153,8 @@ export function createClient(options: CreateClientOptions = {}) {
       if (query.scope !== undefined) params.set('scope', query.scope);
       if (query.scopeId !== undefined) params.set('scopeId', query.scopeId);
       if (query.key !== undefined) params.set('key', query.key);
+      if (query.kind !== undefined) params.set('kind', query.kind);
+      if (query.includeSuperseded !== undefined) params.set('includeSuperseded', String(query.includeSuperseded));
       if (query.latestOnly !== undefined) params.set('latestOnly', String(query.latestOnly));
       if (query.contextId !== undefined) params.set('contextId', query.contextId);
       return request<SharedContextView[]>(
@@ -165,6 +169,13 @@ export function createClient(options: CreateClientOptions = {}) {
         { signal },
       ),
     writeSharedContext: (input: WriteSharedContextRequest) => post<SharedContextView>('/contexts', input),
+    supersedeSharedContext: (contextId: string, input: SupersedeSharedContextRequest = {}) =>
+      post<SharedContextView>(`/contexts/${encodeURIComponent(contextId)}/supersede`, input),
+    deleteSharedContext: (contextId: string) =>
+      request<DeleteSharedContextResponse>(`/contexts/${encodeURIComponent(contextId)}`, {
+        method: 'DELETE',
+        headers: { 'x-aap-client': 'sdk' },
+      }),
     /**
      * 列出审批请求。兼容既有单参 `AbortSignal`，也可传 `ApprovalListQuery` 并在第二参数传 `AbortSignal`。
      */

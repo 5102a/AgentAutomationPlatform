@@ -509,3 +509,81 @@ test('PgApprovals 幂等创建、冲突拦截、待审队列、终态不可篡�
     await f.teardown();
   }
 });
+
+test('PgSharedContext Phase 1：血缘字段、类型过滤、原子失效链、重跑批量失效与删除 CRUD', { skip }, async () => {
+  const f = await fixture();
+  try {
+    const pool = f.connect();
+    await migrate(pool);
+    const store = new PgSharedContext(pool);
+    const principal: ContextReadPrincipal = {
+      taskId: 'task-reader',
+      projectId: 'proj-lineage',
+    };
+
+    const v1 = await store.writeContext({
+      scope: 'project',
+      scopeId: 'proj-lineage',
+      projectId: 'proj-lineage',
+      key: 'db_policy',
+      authorTaskId: 'task-old',
+      visibility: 'project_shared',
+      kind: 'fact',
+      evidenceLineage: { sourceTaskId: 'task-old', artifactSha: 'a'.repeat(64) },
+      payload: { rule: 'legacy' },
+    });
+    assert.equal(v1.kind, 'fact');
+    assert.equal(v1.evidenceLineage.artifactSha, 'a'.repeat(64));
+    assert.equal(v1.supersededBy, null);
+
+    // 写入新版本并原子替代 v1
+    const v2 = await store.writeContext({
+      scope: 'project',
+      scopeId: 'proj-lineage',
+      projectId: 'proj-lineage',
+      key: 'db_policy',
+      authorTaskId: 'task-new',
+      visibility: 'project_shared',
+      kind: 'decision',
+      evidenceLineage: { sourceTaskId: 'task-new', derivedFromContextIds: [v1.id] },
+      supersedesContextId: v1.id,
+      payload: { rule: 'append-only' },
+    });
+
+    const active = await store.readAuthorizedContexts(principal);
+    assert.equal(active.some(c => c.id === v1.id), false, '默认读取应过滤已失效记录');
+    assert.equal(active.some(c => c.id === v2.id), true);
+
+    const withSuperseded = await store.readAuthorizedContexts(principal, { includeSuperseded: true });
+    assert.equal(withSuperseded.find(c => c.id === v1.id)?.supersededBy, v2.id);
+
+    const decisions = await store.readAuthorizedContexts(principal, { kind: 'decision' });
+    assert.equal(decisions.length, 1);
+    assert.equal(decisions[0]?.id, v2.id);
+
+    // 模拟上游重跑：按作者任务批量失效
+    const invalidatedCount = await store.supersedeByAuthorTasks(['task-new'], 'rerun:task-new:v2');
+    assert.equal(invalidatedCount, 1);
+    assert.equal((await store.readAuthorizedContexts(principal)).length, 0);
+
+    // 手工 supersede 与 delete
+    const neg = await store.writeContext({
+      scope: 'project',
+      scopeId: 'proj-lineage',
+      projectId: 'proj-lineage',
+      key: 'approval_rejected:direction:appr-1',
+      authorTaskId: 'task-x',
+      visibility: 'project_shared',
+      kind: 'negative_constraint',
+      evidenceLineage: { sourceTaskId: 'task-x', approvalId: 'appr-1', reason: '超出预算' },
+      payload: { reason: '超出预算' },
+    });
+    const supNeg = await store.supersedeContext(neg.id, 'resolved-by-v3');
+    assert.equal(supNeg.supersededBy, 'resolved-by-v3');
+    const delRes = await store.deleteContext(neg.id);
+    assert.equal(delRes.deleted, true);
+    await assert.rejects(store.assertCanReadContext(principal, neg.id), ContextMissing);
+  } finally {
+    await f.teardown();
+  }
+});

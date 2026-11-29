@@ -3,6 +3,15 @@ import type { Pool, PoolClient } from 'pg';
 
 export type ContextScope = 'task' | 'project';
 export type ContextVisibility = 'scoped' | 'project_shared';
+export type ContextKind = 'fact' | 'decision' | 'negative_constraint';
+
+export interface ContextEvidenceLineage {
+  readonly sourceTaskId?: string;
+  readonly artifactSha?: string;
+  readonly approvalId?: string;
+  readonly derivedFromContextIds?: readonly string[];
+  readonly reason?: string;
+}
 
 export interface SharedContextRecord {
   readonly id: string;
@@ -14,6 +23,10 @@ export interface SharedContextRecord {
   readonly authorTaskId: string | null;
   readonly payload: Record<string, unknown>;
   readonly visibility: ContextVisibility;
+  readonly kind: ContextKind;
+  readonly evidenceLineage: ContextEvidenceLineage;
+  readonly supersededBy: string | null;
+  readonly supersededAt: string | null;
   readonly createdAt: string;
 }
 
@@ -26,12 +39,17 @@ export interface WriteSharedContextInput {
   readonly authorTaskId?: string | null;
   readonly payload: Record<string, unknown>;
   readonly visibility?: ContextVisibility;
+  readonly kind?: ContextKind;
+  readonly evidenceLineage?: ContextEvidenceLineage;
+  readonly supersedesContextId?: string;
 }
 
 export interface ReadSharedContextQuery {
   readonly scope?: ContextScope;
   readonly scopeId?: string;
   readonly key?: string;
+  readonly kind?: ContextKind;
+  readonly includeSuperseded?: boolean;
   readonly latestOnly?: boolean;
   readonly limit?: number;
 }
@@ -60,6 +78,7 @@ export class ContextMissing extends Error {
 const CONTEXT_VERSION_LOCK = 92614009;
 const CONTEXT_SCOPES: readonly ContextScope[] = ['task', 'project'];
 const CONTEXT_VISIBILITIES: readonly ContextVisibility[] = ['scoped', 'project_shared'];
+const CONTEXT_KINDS: readonly ContextKind[] = ['fact', 'decision', 'negative_constraint'];
 const FORBIDDEN_TOP_LEVEL_KEYS = ['_private', 'scratchpad'] as const;
 
 interface SharedContextRow {
@@ -72,6 +91,10 @@ interface SharedContextRow {
   author_task_id: string | null;
   payload: Record<string, unknown>;
   visibility: ContextVisibility;
+  kind?: ContextKind;
+  evidence_lineage?: ContextEvidenceLineage | null;
+  superseded_by?: string | null;
+  superseded_at?: Date | string | null;
   created_at: Date | string;
 }
 
@@ -190,6 +213,43 @@ function iso(value: Date | string): string {
   return value instanceof Date ? value.toISOString() : new Date(value).toISOString();
 }
 
+function validateEvidenceLineage(value: unknown): ContextEvidenceLineage {
+  if (value === undefined || value === null) return {};
+  if (!isPlainObject(value)) {
+    throw new Error('共享上下文 evidenceLineage 必须是纯 JSON 对象。');
+  }
+  const out: {
+    sourceTaskId?: string;
+    artifactSha?: string;
+    approvalId?: string;
+    derivedFromContextIds?: string[];
+    reason?: string;
+  } = {};
+  if (value.sourceTaskId !== undefined && value.sourceTaskId !== null) {
+    out.sourceTaskId = nonEmptyText(value.sourceTaskId, '血缘来源任务 ID', 200);
+  }
+  if (value.artifactSha !== undefined && value.artifactSha !== null) {
+    out.artifactSha = nonEmptyText(value.artifactSha, '血缘产物 SHA', 128);
+  }
+  if (value.approvalId !== undefined && value.approvalId !== null) {
+    out.approvalId = nonEmptyText(value.approvalId, '血缘审批 ID', 200);
+  }
+  if (value.reason !== undefined && value.reason !== null) {
+    out.reason = nonEmptyText(value.reason, '血缘说明', 1000);
+  }
+  if (value.derivedFromContextIds !== undefined && value.derivedFromContextIds !== null) {
+    if (!Array.isArray(value.derivedFromContextIds)) {
+      throw new Error('血缘上游上下文 ID 列表必须是数组。');
+    }
+    const ids = new Set<string>();
+    for (const item of value.derivedFromContextIds) {
+      ids.add(nonEmptyText(item, '血缘上游上下文 ID', 200));
+    }
+    if (ids.size > 0) out.derivedFromContextIds = [...ids];
+  }
+  return out;
+}
+
 function recordOf(row: SharedContextRow): SharedContextRecord {
   return {
     id: row.id,
@@ -201,6 +261,10 @@ function recordOf(row: SharedContextRow): SharedContextRecord {
     authorTaskId: row.author_task_id,
     payload: row.payload,
     visibility: row.visibility,
+    kind: row.kind ?? 'fact',
+    evidenceLineage: isPlainObject(row.evidence_lineage) ? (row.evidence_lineage as ContextEvidenceLineage) : {},
+    supersededBy: row.superseded_by ?? null,
+    supersededAt: row.superseded_at ? iso(row.superseded_at) : null,
     createdAt: iso(row.created_at),
   };
 }
@@ -274,8 +338,16 @@ export class PgSharedContext {
     const visibility = input.visibility === undefined
       ? 'scoped'
       : oneOf(input.visibility, CONTEXT_VISIBILITIES, '可见性');
+    const kind = input.kind === undefined
+      ? 'fact'
+      : oneOf(input.kind, CONTEXT_KINDS, '上下文类型');
+    const evidenceLineage = validateEvidenceLineage(input.evidenceLineage);
+    const supersedesContextId = input.supersedesContextId === undefined
+      ? null
+      : nonEmptyText(input.supersedesContextId, '被替代上下文 ID', 200);
     const payload = validatePayload(input.payload);
     const serialized = JSON.stringify(payload);
+    const serializedLineage = JSON.stringify(evidenceLineage);
     const lockScopeKey = JSON.stringify([scope, scopeId, key]);
 
     return this.transaction(async db => {
@@ -291,12 +363,19 @@ export class PgSharedContext {
       const nextVersion = Number(nextRow?.next_version ?? 1);
       const { rows: [inserted] } = await db.query<SharedContextRow>(`
         INSERT INTO shared_contexts(
-          id, scope, scope_id, project_id, key, version, author_task_id, payload, visibility
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9)
+          id, scope, scope_id, project_id, key, version, author_task_id, payload, visibility, kind, evidence_lineage
+        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, $9, $10, $11::jsonb)
         RETURNING *
-      `, [id, scope, scopeId, projectId, key, nextVersion, authorTaskId, serialized, visibility]);
+      `, [id, scope, scopeId, projectId, key, nextVersion, authorTaskId, serialized, visibility, kind, serializedLineage]);
       if (!inserted) {
         throw new Error('共享上下文写入失败。');
+      }
+      if (supersedesContextId) {
+        await db.query(`
+          UPDATE shared_contexts
+          SET superseded_by = $2, superseded_at = now()
+          WHERE id = $1 AND superseded_by IS NULL
+        `, [supersedesContextId, id]);
       }
       return recordOf(inserted);
     });
@@ -317,6 +396,9 @@ export class PgSharedContext {
       )`,
     ];
 
+    if (!query?.includeSuperseded) {
+      predicates.push('superseded_by IS NULL');
+    }
     if (query?.scope !== undefined) {
       params.push(oneOf(query.scope, CONTEXT_SCOPES, '查询作用域'));
       predicates.push(`scope = $${params.length}`);
@@ -328,6 +410,10 @@ export class PgSharedContext {
     if (query?.key !== undefined) {
       params.push(nonEmptyText(query.key, '查询上下文键名', 200));
       predicates.push(`key = $${params.length}`);
+    }
+    if (query?.kind !== undefined) {
+      params.push(oneOf(query.kind, CONTEXT_KINDS, '查询上下文类型'));
+      predicates.push(`kind = $${params.length}`);
     }
 
     let limitClause = '';
@@ -381,5 +467,47 @@ export class PgSharedContext {
       );
     }
     return record;
+  }
+
+  async supersedeContext(
+    contextId: string,
+    supersededBy = 'manual',
+  ): Promise<SharedContextRecord> {
+    const id = nonEmptyText(contextId, '上下文记录 ID', 200);
+    const marker = nonEmptyText(supersededBy, '失效替代标记', 200);
+    const { rows: [updated] } = await this.pool.query<SharedContextRow>(`
+      UPDATE shared_contexts
+      SET superseded_by = COALESCE(superseded_by, $2),
+          superseded_at = COALESCE(superseded_at, now())
+      WHERE id = $1
+      RETURNING *
+    `, [id, marker]);
+    if (!updated) {
+      throw new ContextMissing(`共享上下文 ${id} 不存在。`);
+    }
+    return recordOf(updated);
+  }
+
+  async supersedeByAuthorTasks(
+    taskIds: readonly string[],
+    supersededBy: string,
+  ): Promise<number> {
+    const uniqueIds = [...new Set(taskIds.map(t => t.trim()).filter(Boolean))];
+    if (uniqueIds.length === 0) return 0;
+    const marker = nonEmptyText(supersededBy, '失效替代标记', 200);
+    const { rowCount } = await this.pool.query(`
+      UPDATE shared_contexts
+      SET superseded_by = $2, superseded_at = now()
+      WHERE author_task_id = ANY($1::text[])
+        AND superseded_by IS NULL
+        AND (scope = 'project' OR visibility = 'project_shared')
+    `, [uniqueIds, marker]);
+    return rowCount ?? 0;
+  }
+
+  async deleteContext(contextId: string): Promise<{ readonly id: string; readonly deleted: boolean }> {
+    const id = nonEmptyText(contextId, '上下文记录 ID', 200);
+    const { rowCount } = await this.pool.query('DELETE FROM shared_contexts WHERE id = $1', [id]);
+    return { id, deleted: (rowCount ?? 0) > 0 };
   }
 }

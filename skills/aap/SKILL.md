@@ -28,9 +28,10 @@ aap deliver --plan .aap-plan.json --integrate --retries 2 --report ./deliver-rep
 # 高频计划可用 aap preset save <name> --from-plan <plan.json> 固化，后续直接 aap deliver --preset <name>
 
 # 4. 含前端 UI 时，拉起本地服务后用 aap_browser_use（browser_inspect / browser_task）做真实页面验收
-# 5. 定期维护本机自学习经验库（先 prune 清噪声，再 compact 语义归并）
-aap memory prune --max-entries 100 --dry-run --json
-aap memory compact --dry-run --json
+# 5. 定期维护本机分层经验库与离线 AutoDream 巩固（所有资产统一托管在 ~/.local/share/aap/，零污染业务仓库）
+aap memory stats --json
+aap dream run --dry-run --json
+# 仅在确认后才将已批准的 Skill 草案显式安装到用户客户端目录：aap dream draft install <draftId> --client claude|codex|cursor|agents
 ```
 
 ### 2. 单任务快速端到端交付（`aap run`）

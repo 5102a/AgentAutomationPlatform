@@ -1,7 +1,19 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { basename, dirname, join, resolve } from 'node:path';
+import { basename, dirname, join } from 'node:path';
+import { resolveMemoryArchiveDir, resolveMemoryFile } from './aap-home.ts';
+
+export type MemoryKind = 'guidance' | 'fact' | 'decision' | 'negative_constraint';
+export type MemoryTier = 'pinned' | 'working' | 'ephemeral';
+export type MemoryStatus = 'active' | 'superseded' | 'archived';
+
+export interface MemoryLineage {
+  readonly sourceTaskId?: string;
+  readonly artifactSha?: string;
+  readonly approvalId?: string;
+  readonly derivedFromIds?: readonly string[];
+  readonly source?: string;
+}
 
 export interface MemoryEntry {
   readonly id: string;
@@ -9,25 +21,102 @@ export interface MemoryEntry {
   readonly pattern: string;
   readonly guidance: string;
   readonly tags: readonly string[];
+  readonly kind?: MemoryKind;
+  readonly tier?: MemoryTier;
+  readonly status?: MemoryStatus;
+  readonly supersededBy?: string;
+  readonly lineage?: MemoryLineage;
   readonly hitCount: number;
   readonly successHits?: number;
   readonly failureHits?: number;
+  readonly lastHitAt?: string;
   readonly createdAt: string;
   readonly updatedAt: string;
 }
 
 interface MemoryStoreFile {
-  readonly schemaVersion: 1;
+  readonly schemaVersion: 1 | 2;
   readonly entries: readonly MemoryEntry[];
 }
 
-/** 记忆库硬上限：写入时按此截断，`aap memory prune --max-entries` 也不接受超过该值的容量。 */
+/** 记忆库全局容量硬上限：写入时按此截断，`aap memory prune --max-entries` 也不接受超过该值的容量。 */
 export const MAX_MEMORY_ENTRIES = 200;
+/** 单作用域容量预算：防止单个项目刷屏挤占全局预算，超限时按保留分淘汰低优先级条目并归档。 */
+export const MAX_ENTRIES_PER_SCOPE = 40;
+/** 默认单次召回注入字符预算：避免记忆变多后反向拖垮 Agent 上下文。 */
+export const DEFAULT_INJECTION_CHAR_BUDGET = 1600;
+
+export const MEMORY_KINDS: readonly MemoryKind[] = ['guidance', 'fact', 'decision', 'negative_constraint'];
+export const MEMORY_TIERS: readonly MemoryTier[] = ['pinned', 'working', 'ephemeral'];
 
 export function defaultMemoryFile(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.AAP_MEMORY_FILE?.trim();
-  if (override) return resolve(override);
-  return join(homedir(), '.local', 'share', 'aap', 'memory', 'entries.json');
+  return resolveMemoryFile(env);
+}
+
+export function defaultMemoryArchiveDir(env: NodeJS.ProcessEnv = process.env): string {
+  return resolveMemoryArchiveDir(env);
+}
+
+export function effectiveMemoryKind(entry: MemoryEntry): MemoryKind {
+  return entry.kind ?? 'guidance';
+}
+
+export function effectiveMemoryTier(entry: MemoryEntry): MemoryTier {
+  if (entry.tier) return entry.tier;
+  return effectiveMemoryKind(entry) === 'negative_constraint' ? 'pinned' : 'working';
+}
+
+export function effectiveMemoryStatus(entry: MemoryEntry): MemoryStatus {
+  if (entry.status) return entry.status;
+  return entry.supersededBy ? 'superseded' : 'active';
+}
+
+/**
+ * 综合保留分（用于存储预算裁剪与自然遗忘）：
+ * - pinned 层永久保底（+1000，不随时间衰减）；
+ * - working 层 30 天半衰期，ephemeral 层 7 天半衰期；
+ * - 结合命中率、成功/失败反馈与新鲜度确定性打分。
+ */
+export function memoryRetentionScore(entry: MemoryEntry, nowMs: number = Date.now()): number {
+  const tier = effectiveMemoryTier(entry);
+  const tierBase = tier === 'pinned' ? 1000 : tier === 'working' ? 100 : 0;
+  const success = entry.successHits ?? 0;
+  const failure = entry.failureHits ?? 0;
+  const total = success + failure;
+  const rate = total === 0 ? 0.5 : success / total;
+  const quality = rate * 100 + Math.min(20, entry.hitCount) - failure * 5;
+  if (tier === 'pinned') {
+    return tierBase + quality;
+  }
+  const refTime = Date.parse(entry.lastHitAt ?? entry.updatedAt);
+  const ageDays = Number.isFinite(refTime) ? Math.max(0, (nowMs - refTime) / 86_400_000) : 0;
+  const halfLifeDays = tier === 'working' ? 30 : 7;
+  const decay = Math.pow(0.5, ageDays / halfLifeDays);
+  return tierBase + quality * decay;
+}
+
+async function archiveEntries(
+  entries: readonly MemoryEntry[],
+  reason: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<string | null> {
+  if (entries.length === 0) return null;
+  // 若调用方通过 AAP_MEMORY_FILE 指定了独立测试文件路径且未显式设置 AAP_MEMORY_ARCHIVE_DIR，
+  // 归档文件就近放在该文件同级的 archive/ 目录，避免写到宿主 ~/.local/share/aap。
+  const archiveDir = env.AAP_MEMORY_ARCHIVE_DIR?.trim()
+    ? resolveMemoryArchiveDir(env)
+    : env.AAP_MEMORY_FILE?.trim()
+      ? join(dirname(resolveMemoryFile(env)), 'archive')
+      : resolveMemoryArchiveDir(env);
+  await mkdir(archiveDir, { recursive: true });
+  const stamp = new Date().toISOString().replaceAll(':', '-').replaceAll('.', '-');
+  const file = join(archiveDir, `${stamp}-${reason}-${randomUUID().slice(0, 8)}.json`);
+  await writeFile(
+    file,
+    `${JSON.stringify({ archivedAt: new Date().toISOString(), reason, count: entries.length, entries }, null, 2)}\n`,
+    'utf8',
+  );
+  return file;
 }
 
 function tokenize(text: string): string[] {
@@ -43,27 +132,99 @@ async function readStore(env: NodeJS.ProcessEnv = process.env): Promise<MemorySt
   try {
     const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<MemoryStoreFile>;
     const entries = Array.isArray(parsed.entries) ? parsed.entries : [];
-    return { schemaVersion: 1, entries };
+    return { schemaVersion: 2, entries };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
-      return { schemaVersion: 1, entries: [] };
+      return { schemaVersion: 2, entries: [] };
     }
     throw error;
   }
 }
 
-async function writeStore(entries: readonly MemoryEntry[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
+/**
+ * 写入存储并强制执行分层预算：
+ * 1. 单 scope 活跃条目超过 `MAX_ENTRIES_PER_SCOPE` 时，按保留分淘汰最低分条目并归档；
+ * 2. 全局总条目超过 `MAX_MEMORY_ENTRIES` 时，按保留分裁剪并归档；
+ * 3. `pinned` 层始终享有最高保底分，不会被普通 `working`/`ephemeral` 挤出。
+ */
+async function writeStore(
+  entries: readonly MemoryEntry[],
+  env: NodeJS.ProcessEnv = process.env,
+  enforceBudget = true,
+): Promise<void> {
   const file = defaultMemoryFile(env);
   await mkdir(dirname(file), { recursive: true });
-  const payload: MemoryStoreFile = { schemaVersion: 1, entries: entries.slice(0, MAX_MEMORY_ENTRIES) };
+
+  let kept = [...entries];
+  const evicted: MemoryEntry[] = [];
+  if (enforceBudget) {
+    const nowMs = Date.now();
+    // 单 scope 活跃条目预算裁剪
+    const byScope = new Map<string, MemoryEntry[]>();
+    for (const e of kept) {
+      if (effectiveMemoryStatus(e) !== 'active') continue;
+      const key = e.scope.toLowerCase();
+      const list = byScope.get(key) ?? [];
+      list.push(e);
+      byScope.set(key, list);
+    }
+    const dropIds = new Set<string>();
+    for (const list of byScope.values()) {
+      if (list.length <= MAX_ENTRIES_PER_SCOPE) continue;
+      const ranked = [...list].sort(
+        (a, b) => memoryRetentionScore(b, nowMs) - memoryRetentionScore(a, nowMs)
+          || b.updatedAt.localeCompare(a.updatedAt),
+      );
+      for (const item of ranked.slice(MAX_ENTRIES_PER_SCOPE)) {
+        dropIds.add(item.id);
+      }
+    }
+    if (dropIds.size > 0) {
+      const nextKept: MemoryEntry[] = [];
+      for (const e of kept) {
+        if (dropIds.has(e.id)) evicted.push({ ...e, status: 'archived' });
+        else nextKept.push(e);
+      }
+      kept = nextKept;
+    }
+    // 全局容量预算裁剪
+    if (kept.length > MAX_MEMORY_ENTRIES) {
+      const ranked = [...kept].sort(
+        (a, b) => memoryRetentionScore(b, nowMs) - memoryRetentionScore(a, nowMs)
+          || b.updatedAt.localeCompare(a.updatedAt),
+      );
+      const globalDrop = new Set(ranked.slice(MAX_MEMORY_ENTRIES).map(e => e.id));
+      const nextKept: MemoryEntry[] = [];
+      for (const e of kept) {
+        if (globalDrop.has(e.id)) evicted.push({ ...e, status: 'archived' });
+        else nextKept.push(e);
+      }
+      kept = nextKept;
+    }
+    if (evicted.length > 0) {
+      await archiveEntries(evicted, 'budget-evict', env).catch(() => null);
+    }
+  }
+
+  const payload: MemoryStoreFile = { schemaVersion: 2, entries: kept.slice(0, MAX_MEMORY_ENTRIES) };
   await writeFile(file, `${JSON.stringify(payload, null, 2)}\n`, 'utf8');
 }
 
 export async function listMemories(
-  options: { readonly scope?: string; readonly tag?: string; readonly env?: NodeJS.ProcessEnv } = {},
+  options: {
+    readonly scope?: string;
+    readonly tag?: string;
+    readonly kind?: MemoryKind;
+    readonly tier?: MemoryTier;
+    readonly includeSuperseded?: boolean;
+    readonly env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<readonly MemoryEntry[]> {
   const store = await readStore(options.env);
   let entries = [...store.entries];
+  if (!options.includeSuperseded) {
+    entries = entries.filter(e => effectiveMemoryStatus(e) === 'active');
+  }
   if (options.scope) {
     const target = options.scope.trim().toLowerCase();
     entries = entries.filter(e => e.scope.toLowerCase() === target);
@@ -72,16 +233,37 @@ export async function listMemories(
     const targetTag = options.tag.trim().toLowerCase();
     entries = entries.filter(e => e.tags.some(t => t.toLowerCase() === targetTag));
   }
+  if (options.kind) {
+    entries = entries.filter(e => effectiveMemoryKind(e) === options.kind);
+  }
+  if (options.tier) {
+    entries = entries.filter(e => effectiveMemoryTier(e) === options.tier);
+  }
   return entries.sort((a, b) => b.hitCount - a.hitCount || b.updatedAt.localeCompare(a.updatedAt));
 }
 
+export async function getMemory(
+  id: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<MemoryEntry | null> {
+  const trimmed = id.trim();
+  const store = await readStore(env);
+  return store.entries.find(e => e.id === trimmed) ?? null;
+}
+
+export interface UpsertMemoryInput {
+  readonly pattern: string;
+  readonly guidance: string;
+  readonly scope?: string;
+  readonly tags?: readonly string[];
+  readonly kind?: MemoryKind;
+  readonly tier?: MemoryTier;
+  readonly lineage?: MemoryLineage;
+  readonly supersedesId?: string;
+}
+
 export async function addMemory(
-  input: {
-    readonly pattern: string;
-    readonly guidance: string;
-    readonly scope?: string;
-    readonly tags?: readonly string[];
-  },
+  input: UpsertMemoryInput,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<MemoryEntry> {
   return (await upsertMemory(input, env)).entry;
@@ -92,12 +274,7 @@ export async function addMemory(
  * `aap memory learn` 需要如实告诉调用方「沉淀了新经验」还是「按 scope+pattern 合并了已有经验」。
  */
 export async function upsertMemory(
-  input: {
-    readonly pattern: string;
-    readonly guidance: string;
-    readonly scope?: string;
-    readonly tags?: readonly string[];
-  },
+  input: UpsertMemoryInput,
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ readonly entry: MemoryEntry; readonly created: boolean }> {
   const pattern = input.pattern.trim();
@@ -107,10 +284,14 @@ export async function upsertMemory(
   }
   const scope = input.scope?.trim() || 'global';
   const tags = [...new Set((input.tags ?? []).map(t => t.trim().toLowerCase()).filter(Boolean))];
+  const kind: MemoryKind = input.kind ?? 'guidance';
+  const tier: MemoryTier = input.tier ?? (kind === 'negative_constraint' ? 'pinned' : 'working');
   const now = new Date().toISOString();
   const store = await readStore(env);
   const existingIdx = store.entries.findIndex(
-    e => e.scope.toLowerCase() === scope.toLowerCase() && e.pattern.toLowerCase() === pattern.toLowerCase(),
+    e => effectiveMemoryStatus(e) === 'active'
+      && e.scope.toLowerCase() === scope.toLowerCase()
+      && e.pattern.toLowerCase() === pattern.toLowerCase(),
   );
   const next = [...store.entries];
   let saved: MemoryEntry;
@@ -121,6 +302,10 @@ export async function upsertMemory(
       ...prev,
       guidance,
       tags: tags.length > 0 ? tags : prev.tags,
+      kind: input.kind ?? prev.kind ?? kind,
+      tier: input.tier ?? prev.tier ?? tier,
+      status: 'active',
+      ...(input.lineage ? { lineage: { ...(prev.lineage ?? {}), ...input.lineage } } : {}),
       updatedAt: now,
     };
     next[existingIdx] = saved;
@@ -132,6 +317,10 @@ export async function upsertMemory(
       pattern,
       guidance,
       tags,
+      kind,
+      tier,
+      status: 'active',
+      ...(input.lineage ? { lineage: input.lineage } : {}),
       hitCount: 0,
       createdAt: now,
       updatedAt: now,
@@ -139,16 +328,95 @@ export async function upsertMemory(
     next.unshift(saved);
     created = true;
   }
+  if (input.supersedesId) {
+    const supId = input.supersedesId.trim();
+    for (let i = 0; i < next.length; i += 1) {
+      const item = next[i]!;
+      if (item.id === supId && item.id !== saved.id) {
+        next[i] = { ...item, status: 'superseded', supersededBy: saved.id, updatedAt: now };
+      }
+    }
+  }
   await writeStore(next, env);
   return { entry: saved, created };
+}
+
+export interface UpdateMemoryPatch {
+  readonly pattern?: string;
+  readonly guidance?: string;
+  readonly scope?: string;
+  readonly tags?: readonly string[];
+  readonly kind?: MemoryKind;
+  readonly tier?: MemoryTier;
+  readonly lineage?: MemoryLineage;
+}
+
+export async function updateMemory(
+  id: string,
+  patch: UpdateMemoryPatch,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<MemoryEntry | null> {
+  const trimmed = id.trim();
+  const store = await readStore(env);
+  const idx = store.entries.findIndex(e => e.id === trimmed);
+  if (idx < 0) return null;
+  const prev = store.entries[idx]!;
+  const pattern = patch.pattern !== undefined ? patch.pattern.trim() : prev.pattern;
+  const guidance = patch.guidance !== undefined ? patch.guidance.trim() : prev.guidance;
+  if (!pattern || !guidance) {
+    throw new Error('更新后的 pattern 与 guidance 均不能为空。');
+  }
+  const tags = patch.tags !== undefined
+    ? [...new Set(patch.tags.map(t => t.trim().toLowerCase()).filter(Boolean))]
+    : prev.tags;
+  const updated: MemoryEntry = {
+    ...prev,
+    pattern,
+    guidance,
+    scope: patch.scope !== undefined ? (patch.scope.trim() || prev.scope) : prev.scope,
+    tags,
+    ...(patch.kind !== undefined ? { kind: patch.kind } : {}),
+    ...(patch.tier !== undefined ? { tier: patch.tier } : {}),
+    ...(patch.lineage !== undefined ? { lineage: { ...(prev.lineage ?? {}), ...patch.lineage } } : {}),
+    updatedAt: new Date().toISOString(),
+  };
+  const next = [...store.entries];
+  next[idx] = updated;
+  await writeStore(next, env);
+  return updated;
+}
+
+export async function supersedeMemory(
+  id: string,
+  supersededBy = 'manual',
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<MemoryEntry | null> {
+  const trimmed = id.trim();
+  const marker = supersededBy.trim() || 'manual';
+  const store = await readStore(env);
+  const idx = store.entries.findIndex(e => e.id === trimmed);
+  if (idx < 0) return null;
+  const prev = store.entries[idx]!;
+  const updated: MemoryEntry = {
+    ...prev,
+    status: 'superseded',
+    supersededBy: prev.supersededBy ?? marker,
+    updatedAt: new Date().toISOString(),
+  };
+  const next = [...store.entries];
+  next[idx] = updated;
+  await writeStore(next, env, false);
+  return updated;
 }
 
 export async function removeMemory(id: string, env: NodeJS.ProcessEnv = process.env): Promise<boolean> {
   const trimmed = id.trim();
   const store = await readStore(env);
+  const target = store.entries.find(e => e.id === trimmed);
+  if (!target) return false;
   const next = store.entries.filter(e => e.id !== trimmed);
-  if (next.length === store.entries.length) return false;
-  await writeStore(next, env);
+  await archiveEntries([{ ...target, status: 'archived' }], 'remove', env).catch(() => null);
+  await writeStore(next, env, false);
   return true;
 }
 
@@ -220,18 +488,24 @@ export async function pruneMemories(
   const store = await readStore(env);
   let kept: MemoryEntry[] = [];
   const removed: MemoryEntry[] = [];
+  const nowMs = Date.now();
 
-  // 1. 噪声淘汰（与容量无关：即使库里很空也要清掉反复失败的低质经验）
+  // 1. 噪声与失效淘汰（pinned 层免疫噪声自动淘汰；已失效 superseded 条目直接归档清理）
   for (const entry of store.entries) {
-    const noise = (entry.failureHits ?? 0) >= failureHitsThreshold && (entry.successHits ?? 0) === 0;
-    if (noise) removed.push(entry);
+    const status = effectiveMemoryStatus(entry);
+    const tier = effectiveMemoryTier(entry);
+    const noise = tier !== 'pinned'
+      && (entry.failureHits ?? 0) >= failureHitsThreshold
+      && (entry.successHits ?? 0) === 0;
+    if (status !== 'active' || noise) removed.push(entry);
     else kept.push(entry);
   }
 
-  // 2. 容量淘汰：保留质量分最高的一批，淘汰项仍按原始顺序追加，回执可复现
+  // 2. 容量淘汰：按分层保留分（pinned > working > ephemeral，叠加时间衰减与质量分）排序
   if (kept.length > maxEntries) {
     const ranked = [...kept].sort(
-      (a, b) => memoryQualityScore(b) - memoryQualityScore(a)
+      (a, b) => memoryRetentionScore(b, nowMs) - memoryRetentionScore(a, nowMs)
+        || memoryQualityScore(b) - memoryQualityScore(a)
         || b.updatedAt.localeCompare(a.updatedAt),
     );
     const drop = new Set(ranked.slice(maxEntries).map(e => e.id));
@@ -244,7 +518,8 @@ export async function pruneMemories(
   }
 
   if (!dryRun && removed.length > 0) {
-    await writeStore(kept, env);
+    await archiveEntries(removed.map(e => ({ ...e, status: 'archived' as const })), 'prune', env).catch(() => null);
+    await writeStore(kept, env, false);
   }
 
   return {
@@ -261,7 +536,13 @@ export async function pruneMemories(
 
 export async function matchRelevantMemories(
   query: string,
-  options: { readonly scope?: string; readonly limit?: number; readonly env?: NodeJS.ProcessEnv } = {},
+  options: {
+    readonly scope?: string;
+    readonly limit?: number;
+    readonly maxChars?: number;
+    readonly minScore?: number;
+    readonly env?: NodeJS.ProcessEnv;
+  } = {},
 ): Promise<readonly (MemoryEntry & { readonly score: number })[]> {
   const store = await readStore(options.env);
   if (store.entries.length === 0) return [];
@@ -269,9 +550,12 @@ export async function matchRelevantMemories(
   const tokens = new Set(tokenize(queryLower));
   const targetScope = options.scope?.trim().toLowerCase();
   const limit = options.limit ?? 3;
+  const maxChars = options.maxChars ?? DEFAULT_INJECTION_CHAR_BUDGET;
+  const minScore = options.minScore ?? 10;
 
   const scored: Array<MemoryEntry & { score: number }> = [];
   for (const entry of store.entries) {
+    if (effectiveMemoryStatus(entry) !== 'active') continue;
     const entryScope = entry.scope.toLowerCase();
     if (targetScope && entryScope !== 'global' && entryScope !== targetScope) continue;
 
@@ -285,6 +569,8 @@ export async function matchRelevantMemories(
     }
     if (score === 0) continue;
     if (targetScope && entryScope === targetScope) score += 8;
+    if (effectiveMemoryTier(entry) === 'pinned') score += 12;
+    if (effectiveMemoryKind(entry) === 'negative_constraint') score += 6;
     score += Math.min(10, entry.hitCount);
     const successHits = entry.successHits ?? 0;
     const failureHits = entry.failureHits ?? 0;
@@ -292,11 +578,22 @@ export async function matchRelevantMemories(
       const rate = successHits / (successHits + failureHits);
       score += Math.round((rate - 0.5) * 16); // 成功率高最多 +8，反复失败最多 -8
     }
+    if (score < minScore) continue;
     scored.push({ ...entry, score });
   }
 
   scored.sort((a, b) => b.score - a.score || (b.successHits ?? 0) - (a.successHits ?? 0) || b.hitCount - a.hitCount);
-  return scored.slice(0, limit);
+  const selected: Array<MemoryEntry & { score: number }> = [];
+  let usedChars = 0;
+  for (const item of scored) {
+    if (selected.length >= limit) break;
+    const cost = item.pattern.length + item.guidance.length + 32;
+    // 预算裁剪：至少保证最高分第 1 条可注入，后续条目严格受字符预算约束
+    if (selected.length > 0 && maxChars > 0 && usedChars + cost > maxChars) continue;
+    selected.push(item);
+    usedChars += cost;
+  }
+  return selected;
 }
 
 export async function recordMemoryHits(ids: readonly string[], env: NodeJS.ProcessEnv = process.env): Promise<void> {
@@ -308,9 +605,9 @@ export async function recordMemoryHits(ids: readonly string[], env: NodeJS.Proce
   const next = store.entries.map(e => {
     if (!idSet.has(e.id)) return e;
     changed = true;
-    return { ...e, hitCount: e.hitCount + 1, updatedAt: now };
+    return { ...e, hitCount: e.hitCount + 1, lastHitAt: now, updatedAt: now };
   });
-  if (changed) await writeStore(next, env);
+  if (changed) await writeStore(next, env, false);
 }
 
 /**
@@ -336,26 +633,44 @@ export async function recordMemoryOutcome(
       updatedAt: now,
     };
   });
-  if (changed) await writeStore(next, env);
+  if (changed) await writeStore(next, env, false);
 }
 
 export interface MemoryStats {
   readonly file: string;
   readonly total: number;
+  readonly active: number;
+  readonly superseded: number;
   readonly totalHits: number;
   readonly totalSuccessHits: number;
   readonly totalFailureHits: number;
   readonly byScope: Readonly<Record<string, number>>;
+  readonly byTier: Readonly<Record<MemoryTier, number>>;
+  readonly byKind: Readonly<Record<MemoryKind, number>>;
+  readonly budget: {
+    readonly maxEntries: number;
+    readonly maxEntriesPerScope: number;
+    readonly defaultInjectionCharBudget: number;
+    readonly utilizationRatio: number;
+  };
 }
 
 export async function getMemoryStats(env: NodeJS.ProcessEnv = process.env): Promise<MemoryStats> {
   const store = await readStore(env);
   const byScope: Record<string, number> = {};
+  const byTier: Record<MemoryTier, number> = { pinned: 0, working: 0, ephemeral: 0 };
+  const byKind: Record<MemoryKind, number> = { guidance: 0, fact: 0, decision: 0, negative_constraint: 0 };
+  let active = 0;
+  let superseded = 0;
   let totalHits = 0;
   let totalSuccessHits = 0;
   let totalFailureHits = 0;
   for (const e of store.entries) {
     byScope[e.scope] = (byScope[e.scope] ?? 0) + 1;
+    byTier[effectiveMemoryTier(e)] += 1;
+    byKind[effectiveMemoryKind(e)] += 1;
+    if (effectiveMemoryStatus(e) === 'active') active += 1;
+    else superseded += 1;
     totalHits += e.hitCount;
     totalSuccessHits += e.successHits ?? 0;
     totalFailureHits += e.failureHits ?? 0;
@@ -363,10 +678,20 @@ export async function getMemoryStats(env: NodeJS.ProcessEnv = process.env): Prom
   return {
     file: defaultMemoryFile(env),
     total: store.entries.length,
+    active,
+    superseded,
     totalHits,
     totalSuccessHits,
     totalFailureHits,
     byScope,
+    byTier,
+    byKind,
+    budget: {
+      maxEntries: MAX_MEMORY_ENTRIES,
+      maxEntriesPerScope: MAX_ENTRIES_PER_SCOPE,
+      defaultInjectionCharBudget: DEFAULT_INJECTION_CHAR_BUDGET,
+      utilizationRatio: Number((store.entries.length / MAX_MEMORY_ENTRIES).toFixed(3)),
+    },
   };
 }
 

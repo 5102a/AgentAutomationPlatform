@@ -1,4 +1,4 @@
-import type { ApprovalDecisionRequest, ContextScope, ContextVisibility } from '@aap/sdk';
+import type { ApprovalDecisionRequest, ContextEvidenceLineage, ContextKind, ContextScope, ContextVisibility } from '@aap/sdk';
 import {
   CliUsageError,
   flagBool,
@@ -37,6 +37,7 @@ const APPROVAL_DECISIONS: readonly ApprovalDecisionRequest['decision'][] = [
 ];
 const CONTEXT_SCOPES: readonly ContextScope[] = ['task', 'project'];
 const CONTEXT_VISIBILITIES: readonly ContextVisibility[] = ['scoped', 'project_shared'];
+const CONTEXT_KINDS: readonly ContextKind[] = ['fact', 'decision', 'negative_constraint'];
 
 export async function runInbox(ctx: CliContext): Promise<void> {
   const inbox = await ctx.client.getDecisionInbox();
@@ -128,16 +129,28 @@ export async function runContextCommand(
     const scope = flagEnum(args, 'scope', CONTEXT_SCOPES);
     const scopeId = flagString(args, 'scope-id');
     const key = flagString(args, 'key');
+    const kind = flagEnum(args, 'kind', CONTEXT_KINDS);
+    const includeSuperseded = flagBool(args, 'include-superseded', false);
     const latestOnly = flagBool(args, 'latest-only', false);
     const records = await ctx.client.listTaskContexts(taskId, projectId, {
       ...(scope ? { scope } : {}),
       ...(scopeId ? { scopeId } : {}),
       ...(key ? { key } : {}),
+      ...(kind ? { kind } : {}),
+      ...(includeSuperseded ? { includeSuperseded: true } : {}),
       ...(latestOnly ? { latestOnly: true } : {}),
     });
     const table = renderTable(
-      ['上下文 ID', '作用域', '键', '版本', '可见性', '创建时间'],
-      records.map(r => [shortId(r.id, 12), `${r.scope}:${shortId(r.scopeId, 10)}`, r.key, `v${r.version}`, r.visibility, r.createdAt.slice(0, 19)]),
+      ['上下文 ID', '类型', '作用域', '键', '版本', '状态', '创建时间'],
+      records.map(r => [
+        shortId(r.id, 12),
+        r.kind,
+        `${r.scope}:${shortId(r.scopeId, 10)}`,
+        r.key,
+        `v${r.version}`,
+        r.supersededBy ? `已失效(${shortId(r.supersededBy, 10)})` : '有效',
+        r.createdAt.slice(0, 19),
+      ]),
     );
     emitResult(ctx, records, table);
     return;
@@ -160,7 +173,24 @@ export async function runContextCommand(
       throw new CliUsageError('必须通过 --payload 或 --payload-file 提供 JSON 对象。');
     }
     const visibility = flagEnum(args, 'visibility', CONTEXT_VISIBILITIES);
+    const kind = flagEnum(args, 'kind', CONTEXT_KINDS);
     const authorTaskId = flagString(args, 'author-task');
+    const sourceTaskId = flagString(args, 'source-task');
+    const artifactSha = flagString(args, 'artifact-sha');
+    const approvalId = flagString(args, 'approval-id');
+    const derivedFromRaw = flagString(args, 'derived-from');
+    const lineageReason = flagString(args, 'reason');
+    const supersedesContextId = flagString(args, 'supersedes');
+    const derivedFromContextIds = derivedFromRaw
+      ? derivedFromRaw.split(',').map(s => s.trim()).filter(Boolean)
+      : undefined;
+    const evidenceLineage: ContextEvidenceLineage = {
+      ...(sourceTaskId ? { sourceTaskId } : {}),
+      ...(artifactSha ? { artifactSha } : {}),
+      ...(approvalId ? { approvalId } : {}),
+      ...(derivedFromContextIds && derivedFromContextIds.length > 0 ? { derivedFromContextIds } : {}),
+      ...(lineageReason ? { reason: lineageReason } : {}),
+    };
     const record = await ctx.client.writeSharedContext({
       scope,
       scopeId,
@@ -169,9 +199,25 @@ export async function runContextCommand(
       payload,
       ...(authorTaskId ? { authorTaskId } : {}),
       ...(visibility ? { visibility } : {}),
+      ...(kind ? { kind } : {}),
+      ...(Object.keys(evidenceLineage).length > 0 ? { evidenceLineage } : {}),
+      ...(supersedesContextId ? { supersedesContextId } : {}),
     });
-    emitResult(ctx, record, `已写入共享上下文：${record.id}（${record.key} v${record.version}）`);
+    emitResult(ctx, record, `已写入共享上下文：${record.id}（${record.key} v${record.version}，类型 ${record.kind}）`);
     return;
   }
-  throw new CliUsageError(`未知 context 子命令：${sub}。支持：list、get、write`);
+  if (sub === 'supersede') {
+    const contextId = requireArg(rest[0], 'contextId');
+    const by = flagString(args, 'by');
+    const record = await ctx.client.supersedeSharedContext(contextId, by ? { supersededBy: by } : {});
+    emitResult(ctx, record, `已将共享上下文 ${record.id} 标记为失效（supersededBy=${record.supersededBy ?? 'manual'}）`);
+    return;
+  }
+  if (sub === 'remove' || sub === 'delete') {
+    const contextId = requireArg(rest[0], 'contextId');
+    const result = await ctx.client.deleteSharedContext(contextId);
+    emitResult(ctx, result, result.deleted ? `已删除共享上下文：${result.id}` : `未找到共享上下文：${result.id}`);
+    return;
+  }
+  throw new CliUsageError(`未知 context 子命令：${sub}。支持：list、get、write、supersede、remove`);
 }

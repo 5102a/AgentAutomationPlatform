@@ -52,7 +52,8 @@ aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-
 aap deliver --preset <name> [同上选项] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json> | --from-plan <plan.json|->) | capture <name> --from-task <taskId> | remove <name> [--json]
-aap memory list | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] | learn --from-task <taskId> | search "<目标>" | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold <0.5..0.95>] [--dry-run] | remove <id> [--json]
+aap memory list [--scope <scope>] [--kind guidance|fact|decision|negative_constraint] [--tier pinned|working|ephemeral] [--include-superseded] | get <id> | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] [--kind ...] [--tier ...] [--supersedes <id>] | update <id> [...] | supersede <id> [--by <marker>] | learn --from-task <taskId> | search "<目标>" [--max-chars N] | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold <0.5..0.95>] [--dry-run] | remove <id> [--json]
+aap dream status | run [--scope <scope>] [--since <days>] [--max-drafts <1..3>] [--min-hits <N>] [--dry-run] | list [--limit N] | show <runId> | draft (list|show|edit|approve|reject|install|remove) [--json]
 aap status [taskId] [--task <id>] [--workflow <id>] [--status <s1,s2>] [--watch|-w] [--interval <ms>] [--max-ticks <N>] [--limit N] [--all] [--json]
 aap health [--json]
 aap doctor [--fix] [--json]
@@ -247,9 +248,11 @@ aap task watch <taskId> [--after N] [--no-reconnect] [--until-terminal] [--json]
 aap inbox [--json]
 aap approval list [--status pending|all] [--task <taskId>] [--json]
 aap approval decide <approvalId> --decision approved|rejected|cancelled [--by <actor>] [--note <text>] [--json]
-aap context list <taskId> --project <projectId> [--scope task|project] [--scope-id <id>] [--key <key>] [--latest-only] [--json]
+aap context list <taskId> --project <projectId> [--scope task|project] [--scope-id <id>] [--key <key>] [--kind fact|decision|negative_constraint] [--include-superseded] [--latest-only] [--json]
 aap context get <taskId> <contextId> --project <projectId> [--json]
-aap context write --scope task|project --scope-id <id> --project <projectId> --key <key> (--payload <json> | --payload-file <path>) [--visibility scoped|project_shared] [--json]
+aap context write --scope task|project --scope-id <id> --project <projectId> --key <key> (--payload <json> | --payload-file <path>) [--visibility scoped|project_shared] [--kind fact|decision|negative_constraint] [--source-task <id>] [--artifact-sha <sha>] [--approval-id <id>] [--supersedes <contextId>] [--json]
+aap context supersede <contextId> [--by <marker>] [--json]
+aap context remove <contextId> [--json]
 ```
 
 ### 4. 运行态治理（Worker 池）

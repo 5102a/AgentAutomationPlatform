@@ -164,6 +164,8 @@ export interface TaskContextQuery {
   scope?: ContextScope;
   scopeId?: string;
   key?: string;
+  kind?: ContextKind;
+  includeSuperseded?: boolean;
   latestOnly?: boolean;
   contextId?: string;
 }
@@ -312,6 +314,15 @@ export interface Improvement {
 
 export type ContextScope = 'task' | 'project';
 export type ContextVisibility = 'scoped' | 'project_shared';
+export type ContextKind = 'fact' | 'decision' | 'negative_constraint';
+
+export interface ContextEvidenceLineage {
+  sourceTaskId?: string;
+  artifactSha?: string;
+  approvalId?: string;
+  derivedFromContextIds?: string[];
+  reason?: string;
+}
 
 export interface SharedContextView {
   id: string;
@@ -323,6 +334,10 @@ export interface SharedContextView {
   authorTaskId: string | null;
   payload: JsonObject;
   visibility: ContextVisibility;
+  kind: ContextKind;
+  evidenceLineage: ContextEvidenceLineage;
+  supersededBy: string | null;
+  supersededAt: string | null;
   createdAt: string;
 }
 
@@ -334,6 +349,18 @@ export interface WriteSharedContextRequest {
   authorTaskId?: string | null;
   payload: JsonObject;
   visibility?: ContextVisibility;
+  kind?: ContextKind;
+  evidenceLineage?: ContextEvidenceLineage;
+  supersedesContextId?: string;
+}
+
+export interface SupersedeSharedContextRequest {
+  supersededBy?: string;
+}
+
+export interface DeleteSharedContextResponse {
+  id: string;
+  deleted: boolean;
 }
 
 export type ApprovalKind = 'external_action' | 'budget' | 'direction' | 'delivery';

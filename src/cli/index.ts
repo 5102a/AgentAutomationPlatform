@@ -28,6 +28,7 @@ import { runPresetCommand } from './commands/presets.ts';
 import { runCapabilitiesCommand } from './commands/capabilities.ts';
 import { runDeliverCommand } from './commands/deliver.ts';
 import { runMemoryCommand } from './commands/memory.ts';
+import { runDreamCommand } from './commands/dream.ts';
 import { runRepoCommand } from './commands/repo.ts';
 import {
   runApprovalCommand,
@@ -67,7 +68,8 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
   deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | (--plan <plan.json> | --preset <name>) [--integrate] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
   repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
-  memory                跨会话经验记忆库（aap run 自动检索注入与正负反馈）：list | add | learn --from-task <id> | search | stats | prune | compact | remove
+  memory                跨会话经验记忆库（分层+预算+衰减，由 AAP 本机目录统一托管）：list | get | add | update | supersede | learn --from-task <id> | search | stats | prune | compact | remove
+  dream                 离线 AutoDream 巩固与克制草案管理（托管于 AAP 本机目录）：status | run | list | show <runId> | draft (list|show|edit|approve|reject|install|remove)
   capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
   workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
                         enable <id> | disable <id> | add <file> | remove <id>
@@ -79,7 +81,7 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
                         选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
   inbox                 查看「待我决定」收件箱（待审批 + 待验收）
   approval              人工审批：list | decide <approvalId>
-  context               共享上下文：list | get | write
+  context               共享上下文（血缘+失效+CRUD）：list | get | write | supersede | remove
   mcp                   本机 MCP 目录：list | config | install | serve
   update                统一版本检查、一键升级与回滚：status | check | apply | rollback
   version               发行版本信息（支持 --local / --all 查看全组件版本）
@@ -551,6 +553,8 @@ export async function runCli(
         return await runCapabilitiesCommand(ctx);
       case 'memory':
         return await runMemoryCommand(ctx, action, rest, parsed);
+      case 'dream':
+        return await runDreamCommand(ctx, action, rest, parsed);
       case 'health':
         await runHealth(ctx);
         return EXIT_OK;
