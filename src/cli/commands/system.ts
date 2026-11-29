@@ -27,6 +27,7 @@ import {
   setLocalWorkflowEnabled,
 } from '../workflow-store.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
+import { getQuotaSummary } from '../../delivery/quota-router.ts';
 import { buildWorkflowScaffold, SCAFFOLD_TEMPLATES } from '../workflow-scaffold.ts';
 
 /**
@@ -399,7 +400,8 @@ export async function runWorkflowCommand(
             delivery: w.delivery,
           }))
       : (await ctx.client.listWorkflows()).map(w => ({ id: w.id, title: w.title }));
-    const result = recommendWorkflows(goalText, candidates);
+    const quotaSummary = await getQuotaSummary(ctx.env).catch(() => undefined);
+    const result = recommendWorkflows(goalText, candidates, quotaSummary ? { quotaSummary } : {});
     const table = renderTable(
       ['工作流 ID', '得分', '名称', '推荐理由'],
       result.candidates.map(c => [c.id, String(c.score), c.title, c.reasons.join('；')]),
@@ -407,7 +409,7 @@ export async function runWorkflowCommand(
     const header = result.recommended
       ? `推荐工作流：${result.recommended.id}（得分 ${result.recommended.score}，${result.recommended.reasons.join('；')}）\n`
       : '当前没有可用工作流。\n';
-    emitResult(ctx, result, `${header}${table}`);
+    emitResult(ctx, { ...result, ...(quotaSummary ? { quota: quotaSummary } : {}) }, `${header}${table}`);
     return;
   }
   if (sub === 'scaffold') {

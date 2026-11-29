@@ -19,8 +19,8 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 aap capabilities --json
 aap repo register . --json
 
-# 2. 生成或固化 DAG 计划，按 dependsOn 编排上游契约 -> 下游消费
-aap deliver init "<复杂需求目标>" --template fullstack --out .aap-plan.json --json
+# 2. 生成或固化 DAG 计划，按 dependsOn 编排上游契约 -> 下游消费（tiered 为三级异构阶梯蜂群模板）
+aap deliver init "<复杂需求目标>" --template fullstack|modular|tiered --out .aap-plan.json --json
 
 # 3. 执行 DAG 并发交付、自动 cherry-pick 合流、验收与默认经验沉淀（--no-learn 关闭）
 aap deliver --plan .aap-plan.json --integrate --retries 2 --report ./deliver-report.md --json

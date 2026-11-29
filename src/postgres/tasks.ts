@@ -113,10 +113,8 @@ export const DELIVERY_READY = `
   ))
   AND (s.capability NOT LIKE '${COMPOSED_CAPABILITY}%' OR NOT EXISTS (
     SELECT 1 FROM steps sibling WHERE sibling.task_id=s.task_id AND sibling.version=s.version
-      AND sibling.id<>s.id AND (
-        (sibling.status='running' AND sibling.lease_until > clock_timestamp())
-        OR sibling.output->'deliveryAttempt'->>'status'='waiting_for_user'
-      )
+      AND sibling.id<>s.id
+      AND sibling.output->'deliveryAttempt'->>'status'='waiting_for_user'
   ))`;
 const runnable = `
   (s.status='queued' OR (s.status='running' AND s.lease_until <= clock_timestamp()))

@@ -122,6 +122,31 @@
       ]
     },
     {
+      "key": "swarm.synthesize",
+      "revision": 1,
+      "stage": "synthesize",
+      "protocol": 1,
+      "rolePrompt": "你是多版本竞标融合与裁决工程师。对比上游多路竞标候选的 diff 统计、改动范围与实测证据：若单一候选全面领先则直接采用（tournament）；若各有所长则取长补短合成最优版本（crossover）并重跑全量验证，最终交付唯一高质量 candidateSha。",
+      "requires": [
+        "write_commit"
+      ],
+      "defaultT3": {
+        "key": "t3-develop-gpt",
+        "revision": 1
+      },
+      "backupT3": [
+        {
+          "key": "t3-develop-neon",
+          "revision": 1
+        },
+        {
+          "key": "t3-develop-flash",
+          "revision": 1
+        }
+      ],
+      "verifyChecks": []
+    },
+    {
       "key": "swarm.accept",
       "revision": 1,
       "stage": "accept",
@@ -232,6 +257,123 @@
             "swarm-review-contract"
           ],
           "reworkTo": "plan"
+        }
+      ]
+    },
+    {
+      "key": "agent.tiered-swarm.v1",
+      "revision": 1,
+      "title": "三级异构阶梯蜂群交付（Flash 情报蒸馏 -> Gemini 战略定案 -> 3路 Flash 并发竞标 -> GPT 择优融合 -> Gemini 终审 -> Flash 验收）",
+      "appliesWhen": "追求最高质量与效率的复杂/核心端到端任务，需要多版本竞标与取长补短融合，并最大化利用无限预算模型（DeepSeek Flash）保护稀缺高阶模型（Gemini / GPT）配额（tiered / 阶梯蜂群 / 多版本 / 竞标 / 融合 / 最优解）。",
+      "excludedWhen": "极小 typo 或单行补丁修复（用 agent.code-quick-fix.v1）。",
+      "delivery": "经情报蒸馏、战略定案、三路并发竞标与跨版本融合后的唯一最优提交、独立终审结论与逐项验收证据。",
+      "deliveryStep": "accept",
+      "nodes": [
+        {
+          "key": "scout",
+          "stage": "scout",
+          "protocol": 1,
+          "provider": {
+            "key": "code.scout",
+            "revision": 1
+          },
+          "needs": []
+        },
+        {
+          "key": "design",
+          "stage": "design",
+          "protocol": 1,
+          "provider": {
+            "key": "code.design.architect",
+            "revision": 1
+          },
+          "needs": [
+            "scout"
+          ],
+          "reworkTo": "scout"
+        },
+        {
+          "key": "bid-minimal",
+          "stage": "develop",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.deliver",
+            "revision": 1
+          },
+          "needs": [
+            "design"
+          ],
+          "reworkTo": "design",
+          "strategyPrompt": "【竞标视角 A · 最小改动与稳健优先】优先控制改动面与向后兼容，避免非必要重构，确保零回归。"
+        },
+        {
+          "key": "bid-robust",
+          "stage": "develop",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.deliver",
+            "revision": 1
+          },
+          "needs": [
+            "design"
+          ],
+          "reworkTo": "design",
+          "strategyPrompt": "【竞标视角 B · 边界防御与完备测试优先】重点加固异常输入、并发竞态、失败恢复路径，并补齐高覆盖边界单测。"
+        },
+        {
+          "key": "bid-clean",
+          "stage": "develop",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.deliver",
+            "revision": 1
+          },
+          "needs": [
+            "design"
+          ],
+          "reworkTo": "design",
+          "strategyPrompt": "【竞标视角 C · 高内聚与可维护性优先】追求清晰抽象、低复杂度、零冗余代码与严格上下游契约同步。"
+        },
+        {
+          "key": "synthesize",
+          "stage": "synthesize",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.synthesize",
+            "revision": 1
+          },
+          "needs": [
+            "bid-minimal",
+            "bid-robust",
+            "bid-clean"
+          ],
+          "reworkTo": "design"
+        },
+        {
+          "key": "review",
+          "stage": "review",
+          "protocol": 2,
+          "provider": {
+            "key": "swarm.review.contract",
+            "revision": 1
+          },
+          "needs": [
+            "synthesize"
+          ],
+          "reworkTo": "synthesize"
+        },
+        {
+          "key": "accept",
+          "stage": "accept",
+          "protocol": 1,
+          "provider": {
+            "key": "swarm.accept",
+            "revision": 1
+          },
+          "needs": [
+            "review"
+          ],
+          "reworkTo": "synthesize"
         }
       ]
     }

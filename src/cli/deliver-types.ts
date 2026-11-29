@@ -23,6 +23,28 @@ export function normalizeRetries(raw: unknown, label: string): number | undefine
   return raw;
 }
 
+/**
+ * 校验并归一化失败升档工作流列表（例如 DeepSeek 快修失败后自动升档至标准/蜂群交付）。
+ * 仅在字段出现时校验：显式给非数组、空串元素或超长列表一律抛错。
+ */
+export function normalizeEscalationWorkflows(raw: unknown, label: string): readonly string[] | undefined {
+  if (raw === undefined) return undefined;
+  if (!Array.isArray(raw)) {
+    throw new Error(`${label} 必须是工作流 ID 字符串数组，收到：${JSON.stringify(raw)}`);
+  }
+  if (raw.length > MAX_DELIVER_RETRIES) {
+    throw new Error(`${label} 最多允许 ${MAX_DELIVER_RETRIES} 级升档，收到 ${raw.length} 项。`);
+  }
+  const normalized: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== 'string' || item.trim() === '') {
+      throw new Error(`${label} 的每一项必须是非空工作流 ID 字符串。`);
+    }
+    normalized.push(item.trim());
+  }
+  return normalized.length > 0 ? normalized : undefined;
+}
+
 export interface DeliverNodeSpec {
   readonly id: string;
   readonly title?: string;
@@ -35,6 +57,8 @@ export interface DeliverNodeSpec {
   readonly inheritBaseFrom?: string;
   /** 该节点失败后自动重试的次数上限（0..3，缺省沿用 plan.defaultRetries，再缺省 0）。 */
   readonly retries?: number;
+  /** 该节点失败重试时的阶梯升档工作流列表（第 2 次尝试取 [0]，第 3 次取 [1]，以此类推）。 */
+  readonly escalationWorkflows?: readonly string[];
 }
 
 export interface DeliverPlan {
@@ -46,6 +70,8 @@ export interface DeliverPlan {
   readonly finalVerify?: readonly string[];
   /** 所有节点共享的默认自动重试次数（0..3，缺省 0）。 */
   readonly defaultRetries?: number;
+  /** 所有节点共享的默认失败升档工作流阶梯。 */
+  readonly defaultEscalationWorkflows?: readonly string[];
   readonly nodes: readonly DeliverNodeSpec[];
 }
 
@@ -66,6 +92,8 @@ export interface DeliverNodeResult {
   readonly resumed?: boolean;
   /** 实际尝试次数：1 表示首次成功。`skipped` / `dry-run` 本次未派单故不出现；`--resume-from` 复用节点保留上一轮数字。 */
   readonly attempts?: number;
+  /** 若触发了阶梯升档重试，记录每次尝试实际使用的工作流轨迹。 */
+  readonly escalatedWorkflows?: readonly string[];
 }
 
 export interface VerifyCommandResult {

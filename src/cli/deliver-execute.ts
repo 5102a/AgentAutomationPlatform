@@ -208,14 +208,28 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
     }
 
     // 节点级自动重试：失败且仍有剩余次数时，把本轮失败根因拼进下一次派单的 goal，并用新的幂等键重新派单。
+    // 若配置了阶梯升档工作流（escalationWorkflows / defaultEscalationWorkflows），第 2..N 轮自动切到更高能力工作流接管。
+    const escalationChain = node.escalationWorkflows ?? plan.defaultEscalationWorkflows ?? [];
     const maxRetries = dryRun ? 0 : resolveRetries(node);
     const maxAttempts = maxRetries + 1;
     let attempt = 1;
     let retryHint: string | undefined;
+    const workflowTrail: string[] = [];
+
+    const resolveAttemptWorkflow = (currentAttempt: number): string | undefined => {
+      if (currentAttempt <= 1 || escalationChain.length === 0) return node.workflow;
+      const candidate = escalationChain[Math.min(currentAttempt - 2, escalationChain.length - 1)];
+      // 仅在目录已注册该工作流（或调用方显式透传）时切换到升档工作流
+      if (candidate && (workflows.length === 0 || workflows.some(w => w.id === candidate))) {
+        return candidate;
+      }
+      return node.workflow;
+    };
 
     for (;;) {
       // 每次尝试都是独立派单，必须带新幂等键：沿用同一键会被服务端当成重复提交，
       // 直接返回上一轮那个失败任务，重试等于没发生。
+      const attemptWorkflow = resolveAttemptWorkflow(attempt);
       const attemptGoal = retryHint ? composeRetryGoal(goalWithMemories, retryHint) : goalWithMemories;
       const idempotencyKey = randomUUID();
       try {
@@ -224,7 +238,7 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
           {
             goal: attemptGoal,
             title: node.title ?? `[${plan.title}] ${node.id}`,
-            ...(node.workflow ? { workflow: node.workflow } : {}),
+            ...(attemptWorkflow ? { workflow: attemptWorkflow } : {}),
             repo: workspace.repoId,
             ...(nodeBaseCommit ? { baseCommit: nodeBaseCommit } : {}),
             ...(node.allowedPaths ? { paths: node.allowedPaths } : {}),
@@ -241,6 +255,7 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
             idempotencyKey,
           },
         );
+        workflowTrail.push(res.workflow);
 
         const status = dryRun
           ? ('dry-run' as const)
@@ -250,17 +265,22 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
 
         // 失败且还有剩余重试次数：记录本轮根因，进入下一轮。成功或次数耗尽才落终态。
         if (!ok && attempt < maxAttempts && RETRYABLE_STATUSES.has(status)) {
-          retryHint = buildDeliverRetryHint({
+          const nextWorkflow = resolveAttemptWorkflow(attempt + 1);
+          const baseHint = buildDeliverRetryHint({
             attempt,
             status,
             ...(res.detail ? { detail: res.detail } : {}),
           });
+          retryHint = nextWorkflow && nextWorkflow !== res.workflow
+            ? `${baseHint}\n- 阶梯升档：第 ${attempt + 1} 次尝试已从 ${res.workflow} 自动升档至 ${nextWorkflow} 接管。`
+            : baseHint;
           // 尝试之间不落地中间结果：detailMap 只在终态记录，避免把失败尝试混进自动学习。
           attempt += 1;
           continue;
         }
 
         if (res.detail) detailMap.set(nodeId, res.detail);
+        const escalated = !dryRun && workflowTrail.length > 1 && new Set(workflowTrail).size > 1;
         resultMap.set(nodeId, {
           id: nodeId,
           title: res.title,
@@ -276,25 +296,33 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
           ...(!ok ? { error: attempt > 1 ? `节点终态为 ${status}（已尝试 ${attempt} 次）` : `节点终态为 ${status}` } : {}),
           // dry-run 未真正派单，不报「尝试次数」，避免把预览读成一次成功尝试。
           ...(dryRun ? {} : { attempts: attempt }),
+          ...(escalated ? { escalatedWorkflows: workflowTrail } : {}),
         });
         return;
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
+        if (attemptWorkflow) workflowTrail.push(attemptWorkflow);
         // 编排层异常（派单/等待失败）同样可重试，下一轮把异常信息当根因注入。
         if (attempt < maxAttempts) {
-          retryHint = buildDeliverRetryHint({ attempt, status: 'error', error: message });
+          const nextWorkflow = resolveAttemptWorkflow(attempt + 1);
+          const baseHint = buildDeliverRetryHint({ attempt, status: 'error', error: message });
+          retryHint = nextWorkflow && nextWorkflow !== attemptWorkflow
+            ? `${baseHint}\n- 阶梯升档：第 ${attempt + 1} 次尝试已自动升档至 ${nextWorkflow} 接管。`
+            : baseHint;
           attempt += 1;
           continue;
         }
+        const escalated = !dryRun && workflowTrail.length > 1 && new Set(workflowTrail).size > 1;
         resultMap.set(nodeId, {
           id: nodeId,
           title: node.title ?? node.id,
           status: 'error',
           ok: false,
-          ...(node.workflow ? { workflow: node.workflow } : {}),
+          ...(attemptWorkflow ? { workflow: attemptWorkflow } : {}),
           durationMs: Date.now() - nodeStart,
           ...(attempt > 1 ? { error: `${message}（已尝试 ${attempt} 次）` } : { error: message }),
           ...(dryRun ? {} : { attempts: attempt }),
+          ...(escalated ? { escalatedWorkflows: workflowTrail } : {}),
         });
         return;
       }

@@ -22,6 +22,11 @@ const t3OptionValue = Type.Union([
   Type.String({ minLength: 1, maxLength: 120 }),
   Type.Boolean(),
 ]);
+const quotaTier = Type.Union([
+  Type.Literal('unlimited'),
+  Type.Literal('moderate'),
+  Type.Literal('scarce'),
+]);
 const t3 = Type.Object({
   ...ref.properties,
   instance: key,
@@ -29,6 +34,7 @@ const t3 = Type.Object({
   model: label,
   effort: Type.Optional(key),
   fast: Type.Optional(Type.Boolean()),
+  quotaTier: Type.Optional(quotaTier),
   maxConcurrency: Type.Optional(Type.Integer({ minimum: 1, maximum: 1024 })),
   options: Type.Optional(Type.Record(key, t3OptionValue)),
   capabilities,
@@ -52,6 +58,7 @@ const node = Type.Object({
   provider: ref, t3: Type.Optional(ref), backupT3: Type.Optional(Type.Array(ref, { maxItems: 8 })), needs: list,
   branches: Type.Optional(Type.Array(branch, { minItems: 2, maxItems: 32 })),
   reworkTo: Type.Optional(key),
+  strategyPrompt: Type.Optional(prompt),
 }, { additionalProperties: false });
 const workflow = Type.Object({
   ...ref.properties,
@@ -65,6 +72,7 @@ const catalog = Type.Object({
   t3Providers: Type.Array(t3, { minItems: 1, maxItems: 64 }),
 }, { additionalProperties: false });
 
+export type QuotaTier = Static<typeof quotaTier>;
 export type T3Provider = Static<typeof t3>;
 export type T3Endpoint = Static<typeof endpointSchema>;
 type NodeDefinition = Static<typeof node>;
@@ -176,11 +184,11 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
         throw new Error('节点阶段类型、协议版本或 Provider 引用不匹配。');
       }
       if (item.protocol === 2 && item.stage !== 'review') throw new Error('评审协议 2 只适用于只读评审阶段。');
-      if (role.verifyChecks?.length && item.stage !== 'quick' && item.stage !== 'develop') {
-        throw new Error('宿主编码检查只适用于编码或快速修复阶段。');
+      if (role.verifyChecks?.length && item.stage !== 'quick' && item.stage !== 'develop' && item.stage !== 'synthesize') {
+        throw new Error('宿主编码检查只适用于编码、融合或快速修复阶段。');
       }
       const required = item.stage === 'quick' ? ['write_commit', 'single_agent'] as const
-        : item.stage === 'develop' ? ['write_commit'] as const : ['inspect'] as const;
+        : (item.stage === 'develop' || item.stage === 'synthesize') ? ['write_commit'] as const : ['inspect'] as const;
       const neededCaps = [...role.requires, ...required];
       if (neededCaps.some(need => !target.capabilities.includes(need))) {
         throw new Error('T3 Provider 缺少阶段所需能力。');

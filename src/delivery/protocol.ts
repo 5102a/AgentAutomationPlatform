@@ -7,7 +7,15 @@ import { assertCodeReviewOutcome, codeReviewOutcomeSchema, type CodeReviewScope 
 export const CODE_DELIVERY = 'agent.code-delivery.v1';
 export const deliveryStages = ['design', 'develop', 'review', 'accept'] as const;
 export type DeliveryStage = typeof deliveryStages[number];
-export const deliveryStageSchema = Type.Union([Type.Literal('design'), Type.Literal('develop'), Type.Literal('review'), Type.Literal('accept'), Type.Literal('quick')], {
+export const deliveryStageSchema = Type.Union([
+  Type.Literal('scout'),
+  Type.Literal('design'),
+  Type.Literal('develop'),
+  Type.Literal('synthesize'),
+  Type.Literal('review'),
+  Type.Literal('accept'),
+  Type.Literal('quick'),
+], {
   description: '当前派发的阶段角色。逐字抄写 expected.stage，与 DAG 节点名称可能不同。',
 });
 export type DeliveryRole = Static<typeof deliveryStageSchema>;
@@ -89,9 +97,14 @@ export const stageReceiptSchema = Type.Object({
     description: '仅有业务分叉的节点填写。使用本轮 Schema 列出的固定分支值，选择依据写入 evidence。',
   })),
   evidence: Type.Optional(textList('顶层执行证据，passed、needs_rework 或 failed 时必填。记录检查方法和实际结果。补充的兼容性、边界和回归检查也放这里。')),
+  contextPack: Type.Optional(text('情报采集阶段通过时交精炼上下文包（含关键文件路径与行号、调用方、核心类型契约、测试基线与风险点），供下游高阶设计直接使用。')),
   plan: Type.Optional(text('设计通过时交可执行方案，含计划改动范围及需保留的行为。')),
   verification: Type.Optional(textList('设计通过时交验证计划，写明如何检查新行为和受影响的既有行为。')),
-  candidateSha: Type.Optional(sha('开发或快速修复通过时交本轮实际产生的本地提交。评审与验收逐字抄写本轮收到的候选提交。')),
+  candidateSha: Type.Optional(sha('开发、融合或快速修复通过时交本轮实际产生的本地提交。评审与验收逐字抄写本轮收到的候选提交。')),
+  selectedCandidateSha: Type.Optional(sha('融合阶段采用纯竞标择优（tournament）时胜出的上游候选提交 SHA。')),
+  synthesisMode: Type.Optional(Type.Union([Type.Literal('tournament'), Type.Literal('crossover')], {
+    description: '融合阶段采用的策略：tournament（直接择优采用某一候选）或 crossover（综合多个候选优点合成新提交）。',
+  })),
   reviewOutcome: Type.Optional(codeReviewOutcomeSchema),
   findings: Type.Optional(Type.Array(text('一项阻塞问题，说明影响和复现证据。'), {
     maxItems: 25, description: '独立评审通过时显式填写空数组 []。',
@@ -120,7 +133,8 @@ export type DeliveryAttempt = JsonObject & {
 export type DeliveryProgress = JsonObject & { deliveryAttempt?: DeliveryAttempt };
 
 const passedFields = {
-  design: ['plan', 'verification'], develop: ['candidateSha'], review: ['findings'],
+  scout: ['contextPack'],
+  design: ['plan', 'verification'], develop: ['candidateSha'], synthesize: ['candidateSha'], review: ['findings'],
   accept: ['criteria'], quick: ['candidateSha', 'criteria'],
 } as const satisfies Record<DeliveryRole, readonly (keyof StageReceipt)[]>;
 

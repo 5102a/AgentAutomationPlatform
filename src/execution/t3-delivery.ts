@@ -9,6 +9,7 @@ import { assertCommittedCodeChanges, assertGitRepoRoot, readFrozenReview, runCod
 import { deliveryInstructions } from '../delivery/instructions.ts';
 import type { CodeReviewScope } from '../delivery/code-review.ts';
 import { ancestors, branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, publicWorkflowInput, resolveT3ThreadOptions, type T3Provider } from '../delivery/composition.ts';
+import { recordQuotaUsage } from '../delivery/quota-router.ts';
 import {
   CODE_DELIVERY, acceptsDeliveryInput, deliveryStages, receiptContract, receiptError,
   type DeliveryAttempt, type DeliveryRole, type StageReceipt,
@@ -117,7 +118,7 @@ export function codeDeliveryCapabilities(options: {
 }): Map<string, Capability> {
   const codes: Array<[string, DeliveryRole]> = [
     ...(options.transport ? deliveryStages.map(stage => [CODE_DELIVERY + ':' + stage, stage] as [string, DeliveryRole]) : []),
-    ...(options.composedTransport ? [...deliveryStages, 'quick' as const].map(stage => [COMPOSED_CAPABILITY + stage, stage] as [string, DeliveryRole]) : []),
+    ...(options.composedTransport ? ['scout' as const, 'synthesize' as const, ...deliveryStages, 'quick' as const].map(stage => [COMPOSED_CAPABILITY + stage, stage] as [string, DeliveryRole]) : []),
   ];
   return new Map(codes.map(([capability, stage]) => [capability, async (claim: Claim, signal: AbortSignal) => {
     const composed = capability.startsWith(COMPOSED_CAPABILITY);
@@ -138,9 +139,27 @@ export function codeDeliveryCapabilities(options: {
     const prior = await options.tasks.deliveryCheckpoint(claim);
     const upstreams = Object.fromEntries(Object.entries(claim.upstreams).flatMap(([key, entry]) =>
       Object.entries({ ...(composed ? entry.output.stageHistory as JsonObject : {}), [key]: entry.output.receipt }))) as Record<string, StageReceipt>;
-    const candidates = new Set(Object.values(upstreams).filter(receipt => receipt?.stage === 'develop').map(receipt => receipt.candidateSha));
-    if (candidates.size > 1) throw new Error('上游提供了不同的候选提交。');
-    const candidateSha = candidates.values().next().value;
+    const synthCandidates = new Set(
+      Object.values(upstreams)
+        .filter(receipt => receipt?.stage === 'synthesize' && typeof receipt.candidateSha === 'string')
+        .map(receipt => receipt.candidateSha!),
+    );
+    const devCandidateEntries = Object.entries(upstreams)
+      .filter(([, receipt]) => receipt?.stage === 'develop' && typeof receipt.candidateSha === 'string')
+      .map(([nodeKey, receipt]) => ({ nodeKey, receipt, candidateSha: receipt.candidateSha! }));
+    const devCandidates = new Set(devCandidateEntries.map(entry => entry.candidateSha));
+    let candidateSha: string | undefined;
+    if (stage === 'synthesize') {
+      if (devCandidates.size === 0) throw new Error('融合阶段缺少上游开发候选提交。');
+      // 融合阶段允许多个不同上游候选，不绑定单一 candidateSha；工作区从 input.baseCommit 启动
+      candidateSha = undefined;
+    } else if (synthCandidates.size > 0) {
+      if (synthCandidates.size > 1) throw new Error('上游提供了不同的融合候选提交。');
+      candidateSha = synthCandidates.values().next().value;
+    } else {
+      if (devCandidates.size > 1) throw new Error('上游提供了不同的候选提交。');
+      candidateSha = devCandidates.values().next().value;
+    }
     const payload = { taskId: claim.taskId, version: claim.version, stage, input, goal, upstreams, feedback: prior.feedback ?? null,
       ...(snapshot ? { snapshotId: snapshot.id, node: claim.key } : {}) };
     const inputDigest = formatHash(payload);
@@ -210,14 +229,29 @@ export function codeDeliveryCapabilities(options: {
       ? snapshot.nodes
           .filter(candidate => ancestors(snapshot.nodes, claim.key).has(candidate.key) && candidate.key in upstreams)
           .map(candidate => candidate.key)
-      : stage === 'quick'
+      : stage === 'quick' || stage === 'scout'
         ? []
-        : deliveryStages.slice(0, Math.max(0, deliveryStages.indexOf(stage)));
+        : deliveryStages.slice(0, Math.max(0, (deliveryStages as readonly string[]).indexOf(stage)));
+    const candidateBundles = stage === 'synthesize'
+      ? await Promise.all(devCandidateEntries.map(async entry => {
+        const diffStat = await runGit(repoRoot, ['diff', '--stat', `${input.baseCommit}..${entry.candidateSha}`], { signal })
+          .catch(() => '');
+        return {
+          nodeKey: entry.nodeKey,
+          candidateSha: entry.candidateSha,
+          summary: entry.receipt.summary,
+          evidence: entry.receipt.evidence ?? [],
+          diffStat: diffStat.slice(0, 2000),
+        };
+      }))
+      : undefined;
     const profile = {
-      expected, payload, candidateSha, outputName,
+      expected, payload,
+      ...(stage === 'synthesize' ? { candidateBundles } : { candidateSha }),
+      outputName,
       ...(reviewScope && reviewedRange ? { reviewScope: { ...reviewScope, changedFiles: reviewedRange.changedFiles,
         diffSha256: reviewedRange.diffSha256 } } : {}),
-      ...receiptContract(expected, goal, candidateSha, choices, reviewScope, reworkTargets),
+      ...receiptContract(expected, goal, stage === 'synthesize' ? undefined : candidateSha, choices, reviewScope, reworkTargets),
       instructions: node?.instructions ?? deliveryInstructions(stage, node),
     };
     if (!attempt.projectId) {
@@ -228,7 +262,12 @@ export function codeDeliveryCapabilities(options: {
         const path = join(worktree, inputName);
         const entry = await lstat(path);
         if (!entry.isFile() || entry.size > 1024 * 1024) throw error;
-        const stored = JSON.parse(await readFile(path, 'utf8')) as Partial<typeof profile>;
+        const stored = JSON.parse(await readFile(path, 'utf8')) as {
+          payload?: unknown;
+          expected?: unknown;
+          outputName?: string;
+          candidateSha?: string;
+        };
         // Keep the original instructions when a previously written attempt resumes.
         if (formatHash(stored.payload) !== inputDigest || canonicalJson(stored.expected) !== canonicalJson(expected)
           || stored.outputName !== outputName || stored.candidateSha !== candidateSha) throw error;
@@ -250,7 +289,7 @@ export function codeDeliveryCapabilities(options: {
       await save({ ...attempt, projectId });
       const launchPrompt = '读取当前工作树的 ' + inputName + '，按其任务和回执契约执行。'
         + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : '')
-        + (stage === 'quick' || stage === 'develop'
+        + (stage === 'quick' || stage === 'develop' || stage === 'synthesize'
           ? ' 提交前务必核对 git diff --name-only 全部改动都在 allowedPaths 白名单内；若工作树通过 junction 挂载 node_modules，运行 pnpm 可加 PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false 或直接用 node 调用本地工具。'
           : '');
       const totalCandidates = Math.max(1, t3Chain.length);
@@ -357,8 +396,18 @@ export function codeDeliveryCapabilities(options: {
       ':(exclude)' + inputName, ':(exclude)' + outputName,
       ...(node?.t3.singleAgentPolicy ? [':(exclude)' + policyFile] : [])], { signal });
     const head = await runGit(worktree, ['rev-parse', 'HEAD'], { signal });
-    if (await currentStatus() || (stage !== 'develop' && stage !== 'quick' && head !== base)) throw new Error('阶段结束时隔离工作树含非预期改动。');
+    const writesCommit = stage === 'develop' || stage === 'quick' || stage === 'synthesize';
+    if (await currentStatus() || (!writesCommit && head !== base)) throw new Error('阶段结束时隔离工作树含非预期改动。');
     const activeT3 = t3Chain[activeBackupIndex];
+    if (activeT3?.quotaTier) {
+      await recordQuotaUsage({
+        tier: activeT3.quotaTier,
+        model: activeT3.model,
+        provider: activeT3.instance,
+        stage,
+        taskId: claim.taskId,
+      }).catch(() => {});
+    }
     const output: JsonObject = { receipt: receipt as unknown as JsonObject,
       threadId: attempt.threadId!, projectId: attempt.projectId!,
       ...(activeT3 ? {
@@ -376,8 +425,8 @@ export function codeDeliveryCapabilities(options: {
     }
     if (receipt.verdict === 'failed') return output;
     if (receipt.verdict === 'needs_rework') return output;
-    if (stage === 'develop' || stage === 'quick') {
-      if (head !== receipt.candidateSha || head === base) throw new Error('开发回执必须指向本阶段实际产生的候选提交。');
+    if (writesCommit) {
+      if (head !== receipt.candidateSha || head === base) throw new Error('开发或融合回执必须指向本阶段实际产生的候选提交。');
       const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, true, isSelfRepo);
       const checks = node?.provider.verifyChecks ?? [];
       const checksPassed = checks.length ? await runCodeVerificationChecks({ repoRoot, worktreePath: worktree,

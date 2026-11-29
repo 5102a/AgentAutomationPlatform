@@ -4,6 +4,7 @@ import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import { listMemories } from '../memory-store.ts';
 import { listPresets } from '../presets.ts';
+import { getQuotaSummary } from '../../delivery/quota-router.ts';
 import { collectLocalVersions, resolveUpdateHome } from '../update-engine.ts';
 import { readMergedWorkflowCatalog } from '../workflow-store.ts';
 
@@ -13,11 +14,12 @@ import { readMergedWorkflowCatalog } from '../workflow-store.ts';
  */
 export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
   const updateHome = resolveUpdateHome(ctx.env);
-  const [local, workflowCatalog, presets, memories, supervisorReady] = await Promise.all([
+  const [local, workflowCatalog, presets, memories, quotaSummary, supervisorReady] = await Promise.all([
     collectLocalVersions({ updateHome, env: ctx.env }),
     readMergedWorkflowCatalog({ env: ctx.env }),
     listPresets(ctx.env),
     listMemories({ env: ctx.env }),
+    getQuotaSummary(ctx.env),
     access(join(updateHome, 'current', 'mcp', 'supervisor.mjs')).then(() => true, () => false),
   ]);
 
@@ -55,6 +57,7 @@ export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
       description: p.spec.description ?? null,
     })),
     memories: { total: memories.length },
+    quota: quotaSummary,
     mcp: mcpServers,
     extension: {
       stagehand: local.extension.stagehand.installedVersion ?? local.extension.stagehand.repoVersion,

@@ -20,6 +20,7 @@ import { registerRepository } from '../../delivery/repo-registry.ts';
 import { normalizeRunSpec, readPreset, savePreset, type TaskRunSpec } from '../presets.ts';
 import { collectTaskReport, writeTaskReportFile } from '../task-report.ts';
 import { recommendWorkflows } from '../workflow-recommender.ts';
+import { getQuotaSummary } from '../../delivery/quota-router.ts';
 
 const exec = promisify(execFile);
 
@@ -311,7 +312,8 @@ export async function executeSingleRunSpec(
     }
     recommendationReasons = ['显式指定 workflow'];
   } else {
-    const rec = recommendWorkflows(goalText, options.workflows);
+    const quotaSummary = await getQuotaSummary(ctx.env).catch(() => undefined);
+    const rec = recommendWorkflows(goalText, options.workflows, quotaSummary ? { quotaSummary } : {});
     if (!rec.recommended) {
       throw new CliUsageError('未能从可用工作流中匹配到候选，请显式指定 workflow。');
     }
@@ -501,7 +503,8 @@ export async function runEndToEndCommand(
     }
     recommendationReasons = ['用户通过 --workflow 显式指定'];
   } else {
-    const rec = recommendWorkflows(goalText, workflows);
+    const quotaSummary = await getQuotaSummary(ctx.env).catch(() => undefined);
+    const rec = recommendWorkflows(goalText, workflows, quotaSummary ? { quotaSummary } : {});
     if (!rec.recommended) {
       throw new CliUsageError('未能从可用工作流中匹配到候选，请显式传入 --workflow <id>。');
     }

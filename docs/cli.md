@@ -47,7 +47,7 @@ node --env-file-if-exists=.env dist/cli/index.js status
 ```text
 aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--no-learn] [--dry-run] [--no-wait] [--json]
-aap deliver init "<复杂目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
+aap deliver init "<复杂目标>" [--template fullstack|modular|tiered] [--out <plan.json>] [--json]
 aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>] [--json]
 aap deliver --preset <name> [同上选项] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]

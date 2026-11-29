@@ -39,8 +39,8 @@ export async function runDeliverCommand(
       throw new CliUsageError('请提供复杂任务目标。示例：aap deliver init "实现任务看板前后端功能" --template fullstack --out plan.json');
     }
     const rawTemplate = (flagString(args, 'template') ?? 'fullstack').trim().toLowerCase();
-    if (rawTemplate !== 'fullstack' && rawTemplate !== 'modular') {
-      throw new CliUsageError(`未知模板类型：${rawTemplate}，支持：fullstack、modular`);
+    if (rawTemplate !== 'fullstack' && rawTemplate !== 'modular' && rawTemplate !== 'tiered') {
+      throw new CliUsageError(`未知模板类型：${rawTemplate}，支持：fullstack、modular、tiered`);
     }
     const workspace = await detectWorkspaceContext(process.cwd());
     const plan = await buildDeliverTemplate(goal, rawTemplate, workspace);

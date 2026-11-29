@@ -10,6 +10,7 @@ import { detectWorkspaceContext, type DetectedWorkspaceContext } from './command
 import { registerRepository } from '../delivery/repo-registry.ts';
 import {
   MAX_DELIVER_RETRIES,
+  normalizeEscalationWorkflows,
   normalizeRetries,
   type DeliverExecutionResult,
   type DeliverNodeResult,
@@ -115,6 +116,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
       ? n.acceptance.filter((a): a is string => typeof a === 'string' && a.trim() !== '').map(a => a.trim())
       : undefined;
     const nodeRetries = normalizeRetries(n.retries, `节点 ${id}`);
+    const escalationWorkflows = normalizeEscalationWorkflows(n.escalationWorkflows, `节点 ${id} 的 escalationWorkflows`);
     const spec: DeliverNodeSpec = {
       id,
       ...(typeof n.title === 'string' && n.title.trim() ? { title: n.title.trim() } : {}),
@@ -128,6 +130,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
         ? { inheritBaseFrom: n.inheritBaseFrom.trim() }
         : {}),
       ...(nodeRetries !== undefined ? { retries: nodeRetries } : {}),
+      ...(escalationWorkflows ? { escalationWorkflows } : {}),
     };
     nodes.push(spec);
     nodeMap.set(id, spec);
@@ -179,6 +182,10 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
     : undefined;
 
   const planRetries = normalizeRetries(obj.defaultRetries, 'defaultRetries');
+  const defaultEscalationWorkflows = normalizeEscalationWorkflows(
+    obj.defaultEscalationWorkflows,
+    'defaultEscalationWorkflows',
+  );
 
   const plan: DeliverPlan = {
     title,
@@ -188,6 +195,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
     ...(typeof obj.concurrency === 'number' && obj.concurrency >= 1 ? { concurrency: Math.min(16, Math.floor(obj.concurrency)) } : {}),
     ...(finalVerify && finalVerify.length > 0 ? { finalVerify } : {}),
     ...(planRetries !== undefined ? { defaultRetries: planRetries } : {}),
+    ...(defaultEscalationWorkflows ? { defaultEscalationWorkflows } : {}),
     nodes,
   };
   return { plan, order };
@@ -423,10 +431,10 @@ export async function executeDeliverPlan(
   };
 }
 
-/** 根据当前项目目录结构生成标准复杂任务（前后端全栈 / 多模块）DAG 交付计划模板。 */
+/** 根据当前项目目录结构生成标准复杂任务（前后端全栈 / 多模块 / 三级异构阶梯蜂群）DAG 交付计划模板。 */
 export async function buildDeliverTemplate(
   goal: string,
-  template: 'fullstack' | 'modular',
+  template: 'fullstack' | 'modular' | 'tiered',
   workspace: DetectedWorkspaceContext,
 ): Promise<DeliverPlan> {
   const dirs = await readdir(workspace.repository, { withFileTypes: true })
@@ -435,6 +443,41 @@ export async function buildDeliverTemplate(
 
   const findDir = (candidates: readonly string[], fallback: string) =>
     candidates.find(c => dirs.some(d => d.toLowerCase() === c)) ?? fallback;
+
+  if (template === 'tiered') {
+    const corePaths = workspace.defaultAllowedPaths.slice(0, 4);
+    const testDir = findDir(['tests', 'test', 'e2e'], 'tests');
+    return {
+      title: `三级异构阶梯蜂群交付：${goal.slice(0, 44)}`,
+      goal,
+      repository: workspace.repoId,
+      ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+      concurrency: 3,
+      defaultRetries: 2,
+      defaultEscalationWorkflows: ['agent.code-delivery.v1', 'agent.tiered-swarm.v1'],
+      finalVerify: ['npm test'],
+      nodes: [
+        {
+          id: 'core-tiered',
+          title: '核心架构与多版本竞标融合实现',
+          goal: `围绕总目标「${goal}」，由无限预算模型做情报蒸馏与三路并发竞标、高阶模型定案融合与终审，产出高质量核心提交。`,
+          workflow: 'agent.tiered-swarm.v1',
+          allowedPaths: corePaths,
+          acceptance: ['核心功能完整实现、经多版本竞标融合与独立终审通过'],
+        },
+        {
+          id: 'tests-and-docs',
+          title: '边缘单测补全与文档同步（失败自动阶梯升档）',
+          goal: `基于上游核心提交，补齐边界/异常场景单测与对外文档契约同步，默认由无限预算模型快速闭环，若遇阻碍自动阶梯升档。`,
+          workflow: 'agent.code-quick-fix.v1',
+          dependsOn: ['core-tiered'],
+          inheritBaseFrom: 'core-tiered',
+          allowedPaths: [...new Set([testDir, 'docs', ...corePaths.slice(0, 2)])],
+          acceptance: ['新增单测与全量回归全部通过，文档与契约同步无漂移'],
+        },
+      ],
+    };
+  }
 
   if (template === 'fullstack') {
     const backendDir = findDir(['backend', 'server', 'api', 'src'], 'server');
