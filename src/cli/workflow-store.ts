@@ -38,6 +38,11 @@ export interface RawCatalogWorkflowEntry {
   readonly raw: Record<string, unknown>;
 }
 
+export interface SkippedCatalogFile {
+  readonly file: string;
+  readonly error: string;
+}
+
 export interface MergedWorkflowCatalog {
   readonly sharedDir: string | null;
   readonly localDir: string | null;
@@ -45,6 +50,8 @@ export interface MergedWorkflowCatalog {
   readonly t3Providers: readonly Record<string, unknown>[];
   readonly providers: readonly Record<string, unknown>[];
   readonly workflows: readonly RawCatalogWorkflowEntry[];
+  /** 舱壁隔离跳过的语法损坏或结构非法的工作流 JSON 文件。 */
+  readonly skippedFiles?: readonly SkippedCatalogFile[];
 }
 
 export interface WorkflowStoreOptions {
@@ -91,7 +98,10 @@ export function assertFragmentObject(raw: unknown, sourcePath: string): CatalogF
   return obj as CatalogFragment;
 }
 
-export async function readDirectoryFragments(dirPath: string): Promise<Array<{ path: string; data: CatalogFragment }>> {
+export async function readDirectoryFragments(
+  dirPath: string,
+  skipped?: SkippedCatalogFile[],
+): Promise<Array<{ path: string; data: CatalogFragment }>> {
   let entries;
   try {
     entries = await readdir(dirPath, { withFileTypes: true });
@@ -111,8 +121,16 @@ export async function readDirectoryFragments(dirPath: string): Promise<Array<{ p
   const result: Array<{ path: string; data: CatalogFragment }> = [];
   for (const name of files) {
     const filePath = join(dirPath, name);
-    const parsed = JSON.parse(await readFile(filePath, 'utf8')) as unknown;
-    result.push({ path: filePath, data: assertFragmentObject(parsed, filePath) });
+    try {
+      const parsed = JSON.parse(await readFile(filePath, 'utf8')) as unknown;
+      result.push({ path: filePath, data: assertFragmentObject(parsed, filePath) });
+    } catch (error) {
+      if (!skipped) throw error;
+      skipped.push({
+        file: filePath,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
   return result;
 }
@@ -180,8 +198,9 @@ export async function readMergedWorkflowCatalog(
   options: WorkflowStoreOptions = {},
 ): Promise<MergedWorkflowCatalog> {
   const { sharedDir, localDir, extraFile } = resolveWorkflowDirs(options);
-  const sharedFragments = sharedDir ? await readDirectoryFragments(sharedDir) : [];
-  const localFragments = localDir ? await readDirectoryFragments(localDir) : [];
+  const skippedFiles: SkippedCatalogFile[] = [];
+  const sharedFragments = sharedDir ? await readDirectoryFragments(sharedDir, skippedFiles) : [];
+  const localFragments = localDir ? await readDirectoryFragments(localDir, skippedFiles) : [];
   const extraFragments: Array<{ path: string; data: CatalogFragment }> = [];
   if (extraFile) {
     const parsed = JSON.parse(await readFile(extraFile, 'utf8')) as unknown;
@@ -248,6 +267,7 @@ export async function readMergedWorkflowCatalog(
     t3Providers: [...t3Providers.values()],
     providers: [...providers.values()],
     workflows: items,
+    ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
   };
 }
 

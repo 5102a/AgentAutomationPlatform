@@ -256,6 +256,7 @@
             "swarm-review-security",
             "swarm-review-contract"
           ],
+          "minRequiredNeeds": 2,
           "reworkTo": "plan"
         }
       ]
@@ -347,6 +348,7 @@
             "bid-robust",
             "bid-clean"
           ],
+          "minRequiredNeeds": 1,
           "reworkTo": "design"
         },
         {

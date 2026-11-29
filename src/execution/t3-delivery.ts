@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, writeFile } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, type Claim, type JsonObject, type Capability } from '@aap/core';
@@ -110,10 +110,26 @@ const singleAgentSettings = JSON.stringify({ permissions: { deny: [
   'Agent', 'Task', 'Workflow', 'Skill(ultracode)', 'mcp__t3_orchestrator', 'mcp__t3-orchestrator',
 ] } });
 
+export const DEFAULT_MAX_STAGE_DURATION_MS = 15 * 60_000;
+
+async function cleanupDeliveryWorktree(repoRoot: string, worktreePath: string): Promise<void> {
+  try {
+    await runGit(repoRoot, ['worktree', 'remove', '--force', worktreePath]);
+  } catch {
+    // 忽略 worktree remove 失败，继续用 rm 兜底
+  }
+  await rm(worktreePath, { recursive: true, force: true }).catch(() => {});
+  await runGit(repoRoot, ['worktree', 'prune']).catch(() => {});
+}
+
 export function codeDeliveryCapabilities(options: {
   tasks: PgTasks; repoRoot: string; artifactDir: string; transport?: DeliveryTransport;
   composedTransport?: (provider: T3Provider, overrideEffort?: string) => DeliveryTransport;
   pollMs?: number; waitMs?: number; maxUnknownReconciles?: number;
+  /** 阶段墙钟超时看门狗上限（毫秒），默认 15 分钟；超时后自动止损并尝试切换下一个 backupT3。 */
+  maxStageDurationMs?: number;
+  /** 阶段终结或故障切换后自动清理临时隔离 worktree，默认 true。 */
+  cleanupWorktree?: boolean;
   checkRunner?: CodeCheckRunner;
 }): Map<string, Capability> {
   const codes: Array<[string, DeliveryRole]> = [
@@ -167,8 +183,12 @@ export function codeDeliveryCapabilities(options: {
     let transport = resolveTransport(activeBackupIndex);
     let attempt: DeliveryAttempt = prior.deliveryAttempt ?? {
       id: randomUUID(), status: 'dispatching', inputDigest, profile: transport.profile,
+      startedAt: Date.now(),
       ...(t3Chain.length > 1 ? { backupIndex: 0 } : {}),
     };
+    if (attempt.startedAt === undefined) {
+      attempt = { ...attempt, startedAt: Date.now() };
+    }
     if (attempt.inputDigest !== inputDigest || attempt.profile !== transport.profile) {
       throw new Error('本轮输入或 T3 执行配置已变化。');
     }
@@ -177,21 +197,69 @@ export function codeDeliveryCapabilities(options: {
       return options.tasks.saveDeliveryCheckpoint(claim, { ...prior, deliveryAttempt: next });
     };
     const maxUnknownReconciles = options.maxUnknownReconciles ?? 5;
+    const envMaxStageMs = Number.parseInt(process.env.AAP_MAX_STAGE_DURATION_MS ?? '', 10);
+    const maxStageDurationMs = options.maxStageDurationMs
+      ?? (Number.isSafeInteger(envMaxStageMs) && envMaxStageMs > 0 ? envMaxStageMs : DEFAULT_MAX_STAGE_DURATION_MS);
+    const shouldCleanupWorktree = options.cleanupWorktree !== false;
     const reconciling = (reason: string, patch?: Partial<DeliveryAttempt>) => ({
       ...prior, reason, deliveryAttempt: { ...attempt, ...patch, status: 'reconciling', resumeAt: Date.now() + 10_000 },
     });
-    const escalateOnUnknown = (reason: string) => {
-      const unknownCount = (attempt.unknownCount ?? 0) + 1;
-      if (unknownCount >= maxUnknownReconciles) {
-        throw new Error(`T3 会话连续 ${unknownCount} 次无法确认状态，已终止并上升：${reason}`);
-      }
-      return reconciling(reason, { unknownCount });
-    };
     const resolvedRepoRoot = await resolveRegisteredRepositoryRoot(input.repository, options.repoRoot);
     const repoRoot = await assertGitRepoRoot(resolvedRepoRoot, { signal });
     const isSelfRepo = resolve(repoRoot).toLowerCase() === resolve(options.repoRoot).toLowerCase();
     const worktrees = join(options.artifactDir, '.code-delivery');
     const worktree = join(worktrees, attempt.id);
+    /**
+     * P0/P2 全生命周期故障自愈切换：
+     * 运行期 poll=failed、回执 repair 后仍无效、连续 unknown 达上限、或触发墙钟看门狗超时时，
+     * 若仍有下一个 backupT3，清理当前失败 worktree 并自动切换到下一备用模型重跑本阶段；
+     * 仅当整条 t3Chain 全部耗尽时返回 null，交由调用方抛出终态错误。
+     */
+    const failoverToNextBackup = async (reason: string): Promise<JsonObject | null> => {
+      const nextIndex = activeBackupIndex + 1;
+      if (nextIndex >= t3Chain.length) {
+        if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
+        return null;
+      }
+      const failedT3 = t3Chain[activeBackupIndex];
+      const history = [
+        ...(attempt.backupHistory ?? []),
+        ...(failedT3 ? [{ provider: failedT3.instance, model: failedT3.model, error: reason }] : []),
+      ];
+      if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
+      const nextTransport = resolveTransport(nextIndex);
+      const nextAttempt: DeliveryAttempt = {
+        id: randomUUID(),
+        status: 'reconciling',
+        inputDigest,
+        profile: nextTransport.profile,
+        backupIndex: nextIndex,
+        backupHistory: history,
+        startedAt: Date.now(),
+        resumeAt: Date.now() + 1_000,
+      };
+      return {
+        ...prior,
+        reason: `主/前序模型失败（${reason}），已自动切换至 backupT3[${nextIndex}]（${t3Chain[nextIndex]?.model}）自愈重跑。`,
+        deliveryAttempt: nextAttempt,
+      };
+    };
+    const escalateOnUnknown = async (reason: string): Promise<JsonObject> => {
+      const unknownCount = (attempt.unknownCount ?? 0) + 1;
+      if (unknownCount >= maxUnknownReconciles) {
+        const switched = await failoverToNextBackup(`T3 会话连续 ${unknownCount} 次无法确认状态：${reason}`);
+        if (switched) return switched;
+        throw new Error(`T3 会话连续 ${unknownCount} 次无法确认状态，已终止并上升：${reason}`);
+      }
+      return reconciling(reason, { unknownCount });
+    };
+    // P2 墙钟看门狗前置检查：仅对已真正启动线程（threadId 存在）的在途阶段校验超时，避免把 git worktree 准备工作误判为模型卡死
+    if (attempt.threadId && attempt.startedAt !== undefined && Date.now() - attempt.startedAt >= maxStageDurationMs) {
+      const stallReason = `阶段 ${claim.key} 运行超过墙钟上限 ${maxStageDurationMs}ms（看门狗止损）`;
+      const switched = await failoverToNextBackup(stallReason);
+      if (switched) return switched;
+      throw new Error(`${stallReason}，且无可用备用模型，已终止并上升。`);
+    }
     const base = stage === 'review' || stage === 'accept' ? candidateSha : input.baseCommit;
     if (!base || await runGit(repoRoot, ['rev-parse', '--verify', base + '^{commit}'], { signal }) !== base) {
       throw new Error('阶段的仓库基线或候选提交不可读。');
@@ -303,7 +371,7 @@ export function codeDeliveryCapabilities(options: {
         }
         try {
           startedThreadId = await transport.start(worktree, projectId, label, launchPrompt, signal);
-          await save({ ...attempt, projectId, threadId: startedThreadId, status: 'running' });
+          await save({ ...attempt, projectId, threadId: startedThreadId, status: 'running', startedAt: Date.now() });
           break;
         } catch (error) {
           signal.throwIfAborted();
@@ -327,7 +395,7 @@ export function codeDeliveryCapabilities(options: {
     if (!attempt.threadId) {
       const found = await transport.find(worktree, attempt.projectId!, label, signal).catch(() => undefined);
       signal.throwIfAborted();
-      if (!found) return escalateOnUnknown('未能唯一认回已发起的 T3 线程。');
+      if (!found) return await escalateOnUnknown('未能唯一认回已发起的 T3 线程。');
       await save({ ...attempt, threadId: found, status: 'running', unknownCount: 0 });
     }
     const readAndValidateReceipt = async () => {
@@ -359,6 +427,8 @@ export function codeDeliveryCapabilities(options: {
           raw = parsed;
           break;
         }
+        const switched = await failoverToNextBackup('T3 线程异常终止且未产出有效回执：' + error);
+        if (switched) return switched;
         throw new Error('T3 线程异常终止且未产出有效回执，已终止并上升：' + error);
       }
       if (state === 'settled') {
@@ -373,7 +443,15 @@ export function codeDeliveryCapabilities(options: {
           signal.throwIfAborted();
           return reconciling(error, { unknownCount: 0 });
         }
+        const switched = await failoverToNextBackup('T3 线程已完成但回执仍无效：' + error);
+        if (switched) return switched;
         throw new Error('T3 线程已完成但回执仍无效，已终止并上升：' + error);
+      }
+      if (attempt.startedAt !== undefined && Date.now() - attempt.startedAt >= maxStageDurationMs) {
+        const stallReason = `阶段 ${claim.key} 运行超过墙钟上限 ${maxStageDurationMs}ms（看门狗止损）`;
+        const switched = await failoverToNextBackup(stallReason);
+        if (switched) return switched;
+        throw new Error(`${stallReason}，且无可用备用模型，已终止并上升。`);
       }
       if (state === 'unknown') problem = 'T3 会话状态或关联身份尚未确认。';
       else problem = '等待 T3 完成并交回回执。';
@@ -381,7 +459,13 @@ export function codeDeliveryCapabilities(options: {
     } while (Date.now() < deadline);
     const invalid = receiptError(raw, expected, goal, candidateSha, reviewScope, reworkTargets);
     if (invalid) {
-      if (lastState === 'unknown') return escalateOnUnknown(problem);
+      if (attempt.startedAt !== undefined && Date.now() - attempt.startedAt >= maxStageDurationMs) {
+        const stallReason = `阶段 ${claim.key} 运行超过墙钟上限 ${maxStageDurationMs}ms（看门狗止损）`;
+        const switched = await failoverToNextBackup(stallReason);
+        if (switched) return switched;
+        throw new Error(`${stallReason}，且无可用备用模型，已终止并上升。`);
+      }
+      if (lastState === 'unknown') return await escalateOnUnknown(problem);
       return reconciling(problem, { unknownCount: 0 });
     }
     let receipt = raw as StageReceipt;
@@ -423,8 +507,14 @@ export function codeDeliveryCapabilities(options: {
     if (receipt.verdict === 'needs_user_input') {
       return { ...output, deliveryAttempt: { ...attempt, status: 'waiting_for_user' } };
     }
-    if (receipt.verdict === 'failed') return output;
-    if (receipt.verdict === 'needs_rework') return output;
+    if (receipt.verdict === 'failed') {
+      if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
+      return output;
+    }
+    if (receipt.verdict === 'needs_rework') {
+      if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
+      return output;
+    }
     if (writesCommit) {
       if (head !== receipt.candidateSha || head === base) throw new Error('开发或融合回执必须指向本阶段实际产生的候选提交。');
       const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, true, isSelfRepo);
@@ -436,6 +526,7 @@ export function codeDeliveryCapabilities(options: {
       }
       output.codeVerification = { commitSha: head, changedFiles, checksPassed };
     }
+    if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
     if (snapshot ? claim.key !== snapshot.deliveryStep : stage !== 'accept') return output;
     const commitSha = stage === 'quick' ? receipt.candidateSha! : candidateSha!;
     const reviewOutcomes = snapshot?.nodes.filter(node => node.provider.protocol === 2)

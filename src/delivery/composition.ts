@@ -56,6 +56,7 @@ const branch = Type.Object({ to: key, when: Type.Optional(key) }, { additionalPr
 const node = Type.Object({
   key, stage: deliveryStageSchema, protocol,
   provider: ref, t3: Type.Optional(ref), backupT3: Type.Optional(Type.Array(ref, { maxItems: 8 })), needs: list,
+  minRequiredNeeds: Type.Optional(Type.Integer({ minimum: 1, maximum: 32 })),
   branches: Type.Optional(Type.Array(branch, { minItems: 2, maxItems: 32 })),
   reworkTo: Type.Optional(key),
   strategyPrompt: Type.Optional(prompt),
@@ -174,6 +175,9 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
     for (const item of nodes) {
       if (seen.has(item.key) || item.needs.some(key => !seen.has(key))) {
         throw new Error('DAG 有重复节点、循环或未声明的依赖。');
+      }
+      if (item.minRequiredNeeds !== undefined && item.minRequiredNeeds > item.needs.length) {
+        throw new Error(`节点 ${item.key} 的 minRequiredNeeds(${item.minRequiredNeeds}) 不能大于其依赖数(${item.needs.length})。`);
       }
       if (item.reworkTo && item.reworkTo !== item.key && !seen.has(item.reworkTo)) {
         throw new Error('返工目标必须是当前节点或其上游。');

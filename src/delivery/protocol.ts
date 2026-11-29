@@ -129,6 +129,7 @@ export type DeliveryAttempt = JsonObject & {
   resumeAt?: number;
   repairAsked?: boolean;
   unknownCount?: number;
+  startedAt?: number;
 };
 export type DeliveryProgress = JsonObject & { deliveryAttempt?: DeliveryAttempt };
 

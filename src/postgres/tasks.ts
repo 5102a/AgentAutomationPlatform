@@ -729,6 +729,17 @@ export class PgTasks implements WorkQueue {
       const error = receipt?.verdict === 'failed'
         ? receipt.summary
         : (invalidTargetReason ?? limitExceededReason)!;
+      if (snapshot && await this.canTolerateStepFailure(db, task, snapshot, claim.key)) {
+        const toleratedOutput: JsonObject = {
+          ...output,
+          workflowBranchSkipped: true,
+          workflowBranchFailedTolerated: true,
+          toleratedError: error,
+        };
+        await db.query("UPDATE steps SET status='done',output=$2,error=$3,lease_until=NULL WHERE id=$1", [claim.stepId, toleratedOutput, error]);
+        await event(db, task.id, claim.version, 'step.failed_tolerated', { key: claim.key, stepId: claim.stepId, error, receipt: output.receipt! });
+        return true;
+      }
       await db.query("UPDATE steps SET status='failed',output=$2,error=$3,lease_until=NULL WHERE id=$1", [claim.stepId, output, error]);
       await event(db, task.id, claim.version, 'step.failed', { key: claim.key, stepId: claim.stepId, error, receipt: output.receipt! });
       await failTask(db, task, { id: claim.stepId, key: claim.key }, ABORTED_STEP_ERROR);
@@ -751,6 +762,43 @@ export class PgTasks implements WorkQueue {
       globalReworkCount: globalReworkCount + 1,
       receipt: output.receipt!,
     });
+    return true;
+  }
+
+  /**
+   * P1 并发扇出法定数降级判定（Quorum / Min-K-of-N）：
+   * 仅当失败步骤的所有直接下游节点都显式声明了 `minRequiredNeeds`，且扣除所有已失败/容错失败上游后
+   * 仍可能满足法定数时返回 true，允许该失败分支被隔离跳过而不判死整张任务单。
+   */
+  private async canTolerateStepFailure(
+    db: PoolClient,
+    task: TaskRow,
+    snapshot: WorkflowSnapshot,
+    failedKey: string,
+  ): Promise<boolean> {
+    const dependents = snapshot.nodes.filter(node => node.needs.includes(failedKey));
+    if (dependents.length === 0) return false;
+    if (dependents.some(dep => dep.minRequiredNeeds === undefined)) return false;
+    const { rows } = await db.query<{ key: string; status: string; tolerated: boolean }>(`
+      SELECT key, status, COALESCE((output->>'workflowBranchFailedTolerated')::boolean, false) AS tolerated
+      FROM steps WHERE task_id=$1 AND version=$2
+    `, [task.id, task.version]);
+    const byKey = new Map(rows.map(row => [row.key, row]));
+    for (const dep of dependents) {
+      let failedCount = 0;
+      for (const need of dep.needs) {
+        if (need === failedKey) {
+          failedCount += 1;
+          continue;
+        }
+        const row = byKey.get(need);
+        if (!row || row.status === 'failed' || row.tolerated) {
+          failedCount += 1;
+        }
+      }
+      const possibleOk = dep.needs.length - failedCount;
+      if (possibleOk < dep.minRequiredNeeds!) return false;
+    }
     return true;
   }
 
@@ -790,19 +838,32 @@ export class PgTasks implements WorkQueue {
         const transitioned = await this.advanceDelivery(db, task, claim, result.output, snapshot);
         if (transitioned !== null) return transitioned;
       }
+      const tolerateFailure = !completed && Boolean(snapshot)
+        && await this.canTolerateStepFailure(db, task, snapshot!, claim.key);
+      const nextStatus = completed || tolerateFailure ? 'done' : 'failed';
+      const nextOutput: JsonObject | null = completed
+        ? result.output
+        : tolerateFailure
+          ? { workflowBranchSkipped: true, workflowBranchFailedTolerated: true, toleratedError: result.error }
+          : null;
       const updated = task.version === claim.version && task.status === 'running' && (await db.query(`
         UPDATE steps SET status=$4, output=$5, error=$6, lease_until=NULL
         WHERE id=$1 AND attempt=$2 AND task_id=$3 AND status='running' AND lease_until>clock_timestamp()
-      `, [claim.stepId, claim.attempt, task.id, completed ? 'done' : 'failed',
-        completed ? result.output : null, completed ? null : result.error])).rowCount === 1;
+      `, [claim.stepId, claim.attempt, task.id, nextStatus, nextOutput, completed ? null : result.error])).rowCount === 1;
       if (!updated) {
         await event(db, task.id, claim.version, 'step.late_receipt', data);
         return false;
       }
-      await event(db, task.id, claim.version, completed ? 'step.completed' : 'step.failed', data);
-      if (!completed) {
+      await event(
+        db,
+        task.id,
+        claim.version,
+        completed ? 'step.completed' : tolerateFailure ? 'step.failed_tolerated' : 'step.failed',
+        data,
+      );
+      if (!completed && !tolerateFailure) {
         await failTask(db, task, { id: claim.stepId, key: claim.key }, ABORTED_STEP_ERROR);
-      } else {
+      } else if (completed) {
         if (snapshot) {
           const node = snapshot.nodes.find(node => node.key === claim.key);
           if (node?.branches) {
