@@ -82,9 +82,25 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     globalThis[changes]?.stop();
     const entries = [];
     let overflow = false;
+    const isAapOverlay = node => Boolean(
+      node && node.nodeType === 1 && (
+        node.tagName === 'AAP-VISUAL'
+        || /^(?:__browser_task_|__aap_)/.test(node.id || '')
+      )
+    );
+    const isOverlayMutation = record => {
+      if (isAapOverlay(record.target)) return true;
+      if (record.type === 'childList') {
+        const touched = [...record.addedNodes, ...record.removedNodes];
+        if (touched.length > 0 && touched.every(isAapOverlay)) return true;
+      }
+      return false;
+    };
     const add = records => {
-      if (entries.length + records.length > 2048) overflow = true;
-      if (!overflow) entries.push(...records);
+      const filtered = records.filter(r => !isOverlayMutation(r));
+      if (!filtered.length) return;
+      if (entries.length + filtered.length > 2048) overflow = true;
+      if (!overflow) entries.push(...filtered);
     };
     const observer = new MutationObserver(add);
     const stop = () => {

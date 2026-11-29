@@ -74,6 +74,16 @@ test('resolveDefaultChrome and resolveDefaultClaude detect macOS, Linux, and Win
   );
   assert.equal(
     resolveDefaultChrome(
+      'linux',
+      p => p === '/home/dev/.cache/ms-playwright/chromium-1237/chrome-linux64/chrome' || p === '/usr/bin/chromium',
+      {},
+      '/home/dev',
+      () => ['chromium-1208', 'chromium-1237'],
+    ),
+    '/home/dev/.cache/ms-playwright/chromium-1237/chrome-linux64/chrome',
+  );
+  assert.equal(
+    resolveDefaultChrome(
       'win32',
       p => p === 'C:\\Users\\dev\\AppData\\Local\\Google\\Chrome\\Application\\chrome.exe',
       { LOCALAPPDATA: 'C:\\Users\\dev\\AppData\\Local' },

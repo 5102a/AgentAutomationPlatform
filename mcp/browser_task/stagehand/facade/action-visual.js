@@ -69,11 +69,11 @@ export async function showBrowserAction(page, target, op = 'click', xpath = null
                 if (ring) ring.remove();
                 let cursor = document.getElementById('__browser_task_virtual_pointer');
                 if (!cursor) {
-                    cursor = document.createElement('div');
+                    cursor = document.createElement('aap-visual');
                     cursor.id = '__browser_task_virtual_pointer';
                     cursor.setAttribute('aria-hidden', 'true');
                     Object.assign(cursor.style, {
-                        all: 'initial', position: 'fixed', pointerEvents: 'none', zIndex: '2147483647',
+                        all: 'initial', display: 'block', position: 'fixed', pointerEvents: 'none', zIndex: '2147483647',
                         left: '0', top: '0', width: '0', height: '0',
                         transition: 'transform 110ms ease-out',
                     });
@@ -82,7 +82,7 @@ export async function showBrowserAction(page, target, op = 'click', xpath = null
                         '<path d="M4 2 L4 22 L9.5 17 L13.5 25 L16.8 23.4 L12.8 15.5 L20 15.5 Z" fill="#155eef" stroke="#ffffff" stroke-width="2" stroke-linejoin="round"/>' +
                         '</svg>' +
                         '<div id="__aap_ptr_badge" style="position:absolute;left:22px;top:18px;background:#155eef;color:#fff;font:700 10px/1.2 system-ui,sans-serif;padding:2px 6px;border-radius:4px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,0.35);"></div>';
-                    (document.body || document.documentElement).append(cursor);
+                    (document.documentElement || document.body).append(cursor);
                 }
                 const badge = cursor.querySelector('#__aap_ptr_badge');
                 if (badge) {
@@ -102,36 +102,36 @@ export async function showBrowserAction(page, target, op = 'click', xpath = null
             if (showCursor && hasPoint && (isLeftClick || isRightClick || isKeyOp)) {
                 let ring = document.getElementById('__browser_task_click_ring');
                 if (ring) ring.remove();
-                ring = document.createElement('div');
+                ring = document.createElement('aap-visual');
                 ring.id = '__browser_task_click_ring';
                 ring.setAttribute('aria-hidden', 'true');
                 const color = isRightClick ? '#f97316' : isLeftClick ? '#ef4444' : '#155eef';
                 const bg = isRightClick ? 'rgba(249,115,22,0.20)' : isLeftClick ? 'rgba(239,68,68,0.18)' : 'rgba(21,94,239,0.14)';
                 Object.assign(ring.style, {
-                    all: 'initial', position: 'fixed', pointerEvents: 'none', zIndex: '2147483646', boxSizing: 'border-box',
+                    all: 'initial', display: 'block', position: 'fixed', pointerEvents: 'none', zIndex: '2147483646', boxSizing: 'border-box',
                     left: Math.round(x - 20) + 'px', top: Math.round(y - 20) + 'px', width: '40px', height: '40px',
                     border: '3px solid ' + color, borderRadius: '50%',
                     background: bg,
                     boxShadow: '0 0 0 4px ' + bg,
                 });
-                (document.body || document.documentElement).append(ring);
+                (document.documentElement || document.body).append(ring);
                 setTimeout(() => { if (ring.isConnected) ring.remove(); }, 850);
             }
             if (showActionHud && keyHudText) {
                 let hud = document.getElementById('__browser_task_action_hud');
                 if (!hud) {
-                    hud = document.createElement('div');
+                    hud = document.createElement('aap-visual');
                     hud.id = '__browser_task_action_hud';
                     hud.setAttribute('aria-hidden', 'true');
                     Object.assign(hud.style, {
-                        all: 'initial', position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)',
+                        all: 'initial', display: 'block', position: 'fixed', left: '50%', bottom: '18px', transform: 'translateX(-50%)',
                         zIndex: '2147483647', pointerEvents: 'none',
                         background: 'rgba(15, 23, 42, 0.88)', color: '#f8fafc',
                         border: '1px solid rgba(148, 163, 184, 0.45)', borderRadius: '8px',
                         padding: '6px 14px', font: '600 13px/1.3 system-ui, -apple-system, sans-serif',
                         boxShadow: '0 6px 20px rgba(0,0,0,0.35)', whiteSpace: 'nowrap',
                     });
-                    (document.body || document.documentElement).append(hud);
+                    (document.documentElement || document.body).append(hud);
                 }
                 hud.textContent = keyHudText;
                 clearTimeout(hud.__browserTaskTimeout);

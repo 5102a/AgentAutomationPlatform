@@ -5,10 +5,11 @@ import { showBrowserAction } from './action-visual.js';
 
 test('browser actions render the cursor alone without highlighting the target', async () => {
     const elements = [];
+    const byId = new Map();
     const document = {
-        getElementById: () => undefined,
-        createElement: () => ({ style: {}, setAttribute() {} }),
-        body: { append: node => elements.push(node) },
+        getElementById: id => byId.get(id),
+        createElement: () => ({ style: {}, setAttribute() {}, querySelector: () => null, remove() {} }),
+        body: { append: node => { elements.push(node); if (node.id) byId.set(node.id, node); } },
     };
     const page = {
         evaluate: (fn, args) => runInNewContext('(' + fn.toString() + ')(args)', {
@@ -21,6 +22,10 @@ test('browser actions render the cursor alone without highlighting the target', 
         highlight: async () => { highlighted = true; },
     });
     assert.equal(highlighted, false);
-    assert.deepEqual(elements.map(e => e.id), ['__browser_task_virtual_pointer']);
-    assert.equal(elements[0].style.transform, 'translate(88px,108px)');
+    assert.deepEqual(elements.map(e => e.id), [
+        '__browser_task_virtual_pointer',
+        '__browser_task_click_ring',
+        '__browser_task_action_hud',
+    ]);
+    assert.equal(elements[0].style.transform, 'translate(96px,118px)');
 });

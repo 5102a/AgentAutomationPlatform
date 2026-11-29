@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs';
+import { existsSync, readdirSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
 
@@ -56,6 +56,32 @@ export function resolveSubprocessCommand(
   return { command, args: [...args] };
 }
 
+function resolvePlaywrightLinuxChromes(home, env = process.env, readDir = readdirSync) {
+  const roots = [
+    env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+    home ? path.posix.join(home, '.cache', 'ms-playwright') : '',
+  ].filter(Boolean);
+  const candidates = [];
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = readDir(root);
+    } catch {
+      continue;
+    }
+    const revs = entries
+      .filter(name => /^chromium-\d+$/.test(name))
+      .sort((a, b) => Number(b.slice('chromium-'.length)) - Number(a.slice('chromium-'.length)));
+    for (const rev of revs) {
+      candidates.push(
+        path.posix.join(root, rev, 'chrome-linux64', 'chrome'),
+        path.posix.join(root, rev, 'chrome-linux', 'chrome'),
+      );
+    }
+  }
+  return candidates;
+}
+
 /**
  * 探测各平台默认 Chrome / Chromium 可执行文件路径。
  */
@@ -63,6 +89,8 @@ export function resolveDefaultChrome(
   platform = process.platform,
   exists = existsSync,
   env = process.env,
+  home = homedir(),
+  readDir = readdirSync,
 ) {
   const localAppData = env.LOCALAPPDATA?.trim();
   const candidates = platform === 'darwin'
@@ -76,6 +104,7 @@ export function resolveDefaultChrome(
       ? [
           '/usr/bin/google-chrome',
           '/usr/bin/google-chrome-stable',
+          ...resolvePlaywrightLinuxChromes(home, env, readDir),
           '/usr/bin/chromium',
           '/usr/bin/chromium-browser',
           '/snap/bin/chromium',
