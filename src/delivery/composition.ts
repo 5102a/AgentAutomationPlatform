@@ -73,6 +73,7 @@ const catalog = Type.Object({
   t3Providers: Type.Array(t3, { minItems: 1, maxItems: 64 }),
 }, { additionalProperties: false });
 
+export { t3 as t3ProviderSchema, provider as stageProviderSchema };
 export type QuotaTier = Static<typeof quotaTier>;
 export type T3Provider = Static<typeof t3>;
 export type T3Endpoint = Static<typeof endpointSchema>;

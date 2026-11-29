@@ -236,6 +236,7 @@ export async function createApi(tasks: PgTasks, _source: unknown, options: Creat
     rerun: options.rerun ?? new PgRerun(tasks.pool, tasks),
     traceTree: options.traceTree ?? null,
     workers: options.workers ?? null,
+    workflowCatalogHealth: options.workflowCatalogHealth ?? null,
     opsGuard,
   };
 

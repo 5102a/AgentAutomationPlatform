@@ -41,6 +41,14 @@ export interface RawCatalogWorkflowEntry {
 export interface SkippedCatalogFile {
   readonly file: string;
   readonly error: string;
+  readonly id?: string;
+}
+
+export interface LayeredCatalogEntry {
+  readonly id: string;
+  readonly layer: 'shared' | 'local';
+  readonly file: string;
+  readonly raw: Record<string, unknown>;
 }
 
 export interface MergedWorkflowCatalog {
@@ -50,7 +58,17 @@ export interface MergedWorkflowCatalog {
   readonly t3Providers: readonly Record<string, unknown>[];
   readonly providers: readonly Record<string, unknown>[];
   readonly workflows: readonly RawCatalogWorkflowEntry[];
-  /** 舱壁隔离跳过的语法损坏或结构非法的工作流 JSON 文件。 */
+  /** 每个 provider(key@revision) 来源文件映射，便于舱壁诊断定位坏条目。 */
+  readonly providerOrigins?: Readonly<Record<string, string>>;
+  /** 每个 t3Provider(key@revision) 来源文件映射，便于舱壁诊断定位坏条目。 */
+  readonly t3ProviderOrigins?: Readonly<Record<string, string>>;
+  /** 共享层 t3Provider 候选项（用于本机覆盖非法时自动回退至同版本合法共享定义）。 */
+  readonly sharedT3Providers?: Readonly<Record<string, LayeredCatalogEntry>>;
+  /** 共享层 provider 候选项（用于本机覆盖非法时自动回退至同版本合法共享定义）。 */
+  readonly sharedProviders?: Readonly<Record<string, LayeredCatalogEntry>>;
+  /** 共享层 workflow 候选项（用于本机覆盖非法时自动回退至同键合法共享定义）。 */
+  readonly sharedWorkflows?: Readonly<Record<string, RawCatalogWorkflowEntry>>;
+  /** 舱壁隔离跳过的语法损坏或结构非法的工作流/Provider/选择文件。 */
   readonly skippedFiles?: readonly SkippedCatalogFile[];
 }
 
@@ -164,17 +182,25 @@ async function writeWorkflowSelection(localDir: string, disabled: readonly strin
   await writeFile(filePath, `${JSON.stringify({ disabled: normalized }, null, 2)}\n`, 'utf8');
 }
 
-function revisionKey(entry: Record<string, unknown>, kind: string, sourcePath: string): string {
-  const key = entry.key;
-  const revision = entry.revision;
+function revisionKey(entry: unknown, kind: string, sourcePath: string): string {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`${kind} 必须是 JSON 对象：${sourcePath}`);
+  }
+  const obj = entry as Record<string, unknown>;
+  const key = obj.key;
+  const revision = obj.revision;
   if (typeof key !== 'string' || key.trim() === '' || typeof revision !== 'number' || !Number.isInteger(revision)) {
     throw new Error(`${kind} 缺少有效的 key 或整数 revision：${sourcePath}`);
   }
   return `${key}@${revision}`;
 }
 
-function workflowKey(entry: Record<string, unknown>, sourcePath: string): string {
-  const key = entry.key;
+function workflowKey(entry: unknown, sourcePath: string): string {
+  if (!entry || typeof entry !== 'object' || Array.isArray(entry)) {
+    throw new Error(`workflow 必须是 JSON 对象：${sourcePath}`);
+  }
+  const obj = entry as Record<string, unknown>;
+  const key = obj.key;
   if (typeof key !== 'string' || key.trim() === '') {
     throw new Error(`workflow 缺少有效的 key：${sourcePath}`);
   }
@@ -197,18 +223,50 @@ export function resolveWorkflowDirs(options: WorkflowStoreOptions) {
 export async function readMergedWorkflowCatalog(
   options: WorkflowStoreOptions = {},
 ): Promise<MergedWorkflowCatalog> {
-  const { sharedDir, localDir, extraFile } = resolveWorkflowDirs(options);
+  const env = options.env ?? process.env;
+  const sharedDir = options.sharedDir === undefined ? defaultSharedWorkflowsDir(env) : options.sharedDir;
+  const localDir = options.localDir === undefined ? defaultLocalWorkflowsDir(env) : options.localDir;
+  const rawExtraFile = options.extraCatalogFile === undefined
+    ? (env.AAP_CODE_DELIVERY_CATALOG?.trim() || null)
+    : options.extraCatalogFile;
   const skippedFiles: SkippedCatalogFile[] = [];
+
+  let extraFile: string | null = null;
+  if (rawExtraFile) {
+    if (!isAbsolute(rawExtraFile)) {
+      skippedFiles.push({
+        id: '<extra-catalog>',
+        file: rawExtraFile,
+        error: 'AAP_CODE_DELIVERY_CATALOG 必须是绝对路径。',
+      });
+    } else {
+      extraFile = rawExtraFile;
+    }
+  }
+
   const sharedFragments = sharedDir ? await readDirectoryFragments(sharedDir, skippedFiles) : [];
   const localFragments = localDir ? await readDirectoryFragments(localDir, skippedFiles) : [];
   const extraFragments: Array<{ path: string; data: CatalogFragment }> = [];
   if (extraFile) {
-    const parsed = JSON.parse(await readFile(extraFile, 'utf8')) as unknown;
-    extraFragments.push({ path: extraFile, data: assertFragmentObject(parsed, extraFile) });
+    try {
+      const parsed = JSON.parse(await readFile(extraFile, 'utf8')) as unknown;
+      extraFragments.push({ path: extraFile, data: assertFragmentObject(parsed, extraFile) });
+    } catch (error) {
+      skippedFiles.push({
+        id: '<extra-catalog>',
+        file: extraFile,
+        error: error instanceof Error ? error.message : String(error),
+      });
+    }
   }
 
   const t3Providers = new Map<string, Record<string, unknown>>();
   const providers = new Map<string, Record<string, unknown>>();
+  const sharedT3Providers: Record<string, LayeredCatalogEntry> = {};
+  const sharedProviders: Record<string, LayeredCatalogEntry> = {};
+  const sharedWorkflowRaw = new Map<string, { file: string; raw: Record<string, unknown> }>();
+  const t3ProviderOrigins: Record<string, string> = {};
+  const providerOrigins: Record<string, string> = {};
   const workflows = new Map<string, Record<string, unknown>>();
   const sharedKeys = new Set<string>();
   const originByKey = new Map<string, { source: WorkflowSourceKind; file: string }>();
@@ -219,19 +277,38 @@ export async function readMergedWorkflowCatalog(
   ) => {
     for (const { path, data } of fragments) {
       for (const item of data.t3Providers ?? []) {
-        t3Providers.set(revisionKey(item, 't3Provider', path), item);
+        try {
+          const id = revisionKey(item, 't3Provider', path);
+          if (layer === 'shared') sharedT3Providers[id] = { id, layer: 'shared', file: path, raw: item };
+          t3Providers.set(id, item);
+          t3ProviderOrigins[id] = path;
+        } catch (error) {
+          skippedFiles.push({ id: '<invalid-t3Provider>', file: path, error: error instanceof Error ? error.message : String(error) });
+        }
       }
       for (const item of data.providers ?? []) {
-        providers.set(revisionKey(item, 'provider', path), item);
+        try {
+          const id = revisionKey(item, 'provider', path);
+          if (layer === 'shared') sharedProviders[id] = { id, layer: 'shared', file: path, raw: item };
+          providers.set(id, item);
+          providerOrigins[id] = path;
+        } catch (error) {
+          skippedFiles.push({ id: '<invalid-provider>', file: path, error: error instanceof Error ? error.message : String(error) });
+        }
       }
       for (const item of data.workflows ?? []) {
-        const key = workflowKey(item, path);
-        workflows.set(key, item);
-        if (layer === 'shared') {
-          sharedKeys.add(key);
-          originByKey.set(key, { source: 'builtin', file: path });
-        } else {
-          originByKey.set(key, { source: sharedKeys.has(key) ? 'override' : 'local', file: path });
+        try {
+          const key = workflowKey(item, path);
+          workflows.set(key, item);
+          if (layer === 'shared') {
+            sharedKeys.add(key);
+            sharedWorkflowRaw.set(key, { file: path, raw: item });
+            originByKey.set(key, { source: 'builtin', file: path });
+          } else {
+            originByKey.set(key, { source: sharedKeys.has(key) ? 'override' : 'local', file: path });
+          }
+        } catch (error) {
+          skippedFiles.push({ id: '<invalid-workflow>', file: path, error: error instanceof Error ? error.message : String(error) });
         }
       }
     }
@@ -241,24 +318,40 @@ export async function readMergedWorkflowCatalog(
   apply(localFragments, 'local');
   apply(extraFragments, 'local');
 
-  const selection = await readWorkflowSelection(localDir);
+  let selection: WorkflowSelectionFile = { disabled: [] };
+  try {
+    selection = await readWorkflowSelection(localDir);
+  } catch (error) {
+    skippedFiles.push({
+      id: '<invalid-selection>',
+      file: localDir ? join(localDir, SELECTION_FILE_NAME) : SELECTION_FILE_NAME,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
   const disabledSet = new Set(selection.disabled);
+
+  const toEntry = (id: string, raw: Record<string, unknown>, origin: { source: WorkflowSourceKind; file: string }): RawCatalogWorkflowEntry => ({
+    id,
+    title: typeof raw.title === 'string' ? raw.title : id,
+    revision: typeof raw.revision === 'number' ? raw.revision : 1,
+    source: origin.source,
+    enabled: !disabledSet.has(id),
+    file: origin.file,
+    appliesWhen: typeof raw.appliesWhen === 'string' ? raw.appliesWhen : '',
+    excludedWhen: typeof raw.excludedWhen === 'string' ? raw.excludedWhen : '',
+    delivery: typeof raw.delivery === 'string' ? raw.delivery : '',
+    raw,
+  });
 
   const items: RawCatalogWorkflowEntry[] = [...workflows.entries()].map(([id, raw]) => {
     const origin = originByKey.get(id) ?? { source: 'builtin' as const, file: '' };
-    return {
-      id,
-      title: typeof raw.title === 'string' ? raw.title : id,
-      revision: typeof raw.revision === 'number' ? raw.revision : 1,
-      source: origin.source,
-      enabled: !disabledSet.has(id),
-      file: origin.file,
-      appliesWhen: typeof raw.appliesWhen === 'string' ? raw.appliesWhen : '',
-      excludedWhen: typeof raw.excludedWhen === 'string' ? raw.excludedWhen : '',
-      delivery: typeof raw.delivery === 'string' ? raw.delivery : '',
-      raw,
-    };
+    return toEntry(id, raw, origin);
   });
+
+  const sharedWorkflows: Record<string, RawCatalogWorkflowEntry> = {};
+  for (const [id, info] of sharedWorkflowRaw.entries()) {
+    sharedWorkflows[id] = toEntry(id, info.raw, { source: 'builtin', file: info.file });
+  }
 
   return {
     sharedDir,
@@ -266,6 +359,11 @@ export async function readMergedWorkflowCatalog(
     disabled: selection.disabled,
     t3Providers: [...t3Providers.values()],
     providers: [...providers.values()],
+    providerOrigins,
+    t3ProviderOrigins,
+    sharedT3Providers,
+    sharedProviders,
+    sharedWorkflows,
     workflows: items,
     ...(skippedFiles.length > 0 ? { skippedFiles } : {}),
   };

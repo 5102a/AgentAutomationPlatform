@@ -131,7 +131,12 @@ export type DeliveryAttempt = JsonObject & {
   unknownCount?: number;
   startedAt?: number;
 };
-export type DeliveryProgress = JsonObject & { deliveryAttempt?: DeliveryAttempt };
+export type DeliveryProgress = JsonObject & {
+  deliveryAttempt?: DeliveryAttempt;
+  /** 阶段校验通过后、销毁隔离工作树前落盘的已验证终态输出，防止 finish() 前崩溃丢失唯一证据。 */
+  verifiedOutput?: JsonObject;
+  verifiedInputDigest?: string;
+};
 
 const passedFields = {
   scout: ['contextPack'],

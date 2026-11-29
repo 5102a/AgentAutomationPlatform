@@ -469,7 +469,7 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
       }),
     });
     const designCap = caps.get('agent.delivery.composed:design')!;
-    const out = await designCap({
+    const designClaim = {
       taskId: randomUUID(),
       stepId: randomUUID(),
       key: 'design',
@@ -485,7 +485,14 @@ test('两层工作流目录：加载仓库共享 workflows/，本机目录同 ke
       },
       goal: { objective: '验证自动 backup', acceptance: ['降级成功'] },
       upstreams: {},
-    } as unknown as Parameters<typeof designCap>[0], new AbortController().signal);
+    } as unknown as Parameters<typeof designCap>[0];
+    // Round 4 补充 #7：register 成功而 start 抛错且 find 无法确认时，强制通过 failoverToNextBackup 切全新隔离 worktree 防止双活，
+    // 模拟调度器按 reconciling 重入直至 backupT3 链收敛交付。
+    let out = await designCap(designClaim, new AbortController().signal);
+    for (let hop = 0; hop < 4 && (out.deliveryAttempt as { status?: string } | undefined)?.status === 'reconciling'; hop += 1) {
+      checkpointState = out as Record<string, unknown>;
+      out = await designCap(designClaim, new AbortController().signal);
+    }
     assert.deepEqual(triedProviders, ['codex', 'claude-dsv41', 'claude-gemini4-neon']);
     assert.equal(out.threadId, 'thread-neon-1');
     const savedAttempt = (checkpointState as { deliveryAttempt?: { backupIndex?: number; backupHistory?: unknown[] } }).deliveryAttempt;

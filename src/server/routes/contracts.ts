@@ -84,6 +84,18 @@ export interface CreateApiOptions {
    */
   uigActiveFile?: string;
   /**
+   * 工作流目录加载健康状态（Round 3 P0-3）：
+   * 仅在生产 API 装配加载目录后传入；当配置了工作流目录但全部工作流均因损坏/不兼容被拒载导致
+   * 零可用工作流时，`GET /api/v1/health` 返回 503 `{ ok: false, reason }` 阻止就绪探针误放行。
+   * 省略时（例如隔离 HTTP 单测未加载工作流目录）保持原有 200 ok 行为。
+   */
+  workflowCatalogHealth?: {
+    readonly ok: boolean;
+    readonly reason?: string;
+    readonly loadedCount: number;
+    readonly skippedInvalidCount: number;
+  };
+  /**
    * 高危运维写接口的独立凭据（M7 Wave 2A / RSI P0-5）。
    *
    * 缺省读 `AAP_OPS_TOKEN`（去首尾空白后非空才生效）。未配置时保持既有

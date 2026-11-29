@@ -38,6 +38,19 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
     if (missing.length > 0) {
       return reply.code(500).send({ message: missingMigrationsMessage(missing, requiredVersions) });
     }
+    if (
+      context.workflowCatalogHealth
+      && (!context.workflowCatalogHealth.ok || context.workflowCatalogHealth.loadedCount === 0)
+    ) {
+      if (managedInstance) noStore(reply).header('x-aap-service-instance', instanceId);
+      return reply.code(503).send({
+        ok: false,
+        release: releaseSha,
+        reason: context.workflowCatalogHealth.reason ?? '工作流目录当前零可用工作流，请检查工作流配置。',
+        loadedWorkflows: context.workflowCatalogHealth.loadedCount,
+        skippedInvalidCount: context.workflowCatalogHealth.skippedInvalidCount,
+      });
+    }
     if (managedInstance) noStore(reply).header('x-aap-service-instance', instanceId);
     return { ok: true, release: releaseSha };
   });

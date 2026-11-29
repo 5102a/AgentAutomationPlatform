@@ -1,3 +1,5 @@
+import { createHash } from 'node:crypto';
+
 /**
  * `aap deliver` 的共享契约：DAG 计划、节点结果、集成合流结果与执行回执。
  *
@@ -5,6 +7,40 @@
  * 因此 `deliver-engine` / `deliver-report` / `deliver-integrate` 都可以安全依赖它，
  * 不会形成循环导入。
  */
+
+function stableCanonicalJson(value: unknown): string {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(item => stableCanonicalJson(item)).join(',')}]`;
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).filter(k => obj[k] !== undefined).sort();
+  return `{${keys.map(k => `${JSON.stringify(k)}:${stableCanonicalJson(obj[k])}`).join(',')}}`;
+}
+
+/**
+ * 计算单个交付节点的规范化契约指纹（SHA-256）：
+ * 绑定仓库标识、基线提交及节点核心规范，防止 `--resume-from` 跨仓库、跨基线或改写 goal 后错误复用旧产物。
+ */
+export function computeDeliverNodeSpecDigest(input: {
+  readonly repository: string;
+  readonly baseCommit: string | null;
+  readonly node: Pick<
+    DeliverNodeSpec,
+    'id' | 'goal' | 'workflow' | 'dependsOn' | 'allowedPaths' | 'acceptance' | 'inheritBaseFrom'
+  >;
+}): string {
+  const payload = {
+    repository: input.repository.trim().toLowerCase(),
+    baseCommit: input.baseCommit ? input.baseCommit.trim().toLowerCase() : null,
+    id: input.node.id.trim(),
+    goal: input.node.goal.trim(),
+    workflow: input.node.workflow?.trim() ?? null,
+    dependsOn: [...(input.node.dependsOn ?? [])].map(s => s.trim()).sort(),
+    allowedPaths: [...(input.node.allowedPaths ?? [])].map(s => s.trim()).sort(),
+    acceptance: [...(input.node.acceptance ?? [])].map(s => s.trim()),
+    inheritBaseFrom: input.node.inheritBaseFrom?.trim() ?? null,
+  };
+  return createHash('sha256').update(stableCanonicalJson(payload)).digest('hex');
+}
 
 /** 自动重试次数上限：任何节点最多尝试 1 + 3 = 4 轮。 */
 export const MAX_DELIVER_RETRIES = 3;
@@ -94,6 +130,16 @@ export interface DeliverNodeResult {
   readonly attempts?: number;
   /** 若触发了阶梯升档重试，记录每次尝试实际使用的工作流轨迹。 */
   readonly escalatedWorkflows?: readonly string[];
+  /** 节点契约规范指纹（SHA-256），供 `--resume-from` 严格核验，杜绝跨仓库/跨基线/改 goal 冒充复用。 */
+  readonly specDigest?: string;
+}
+
+/** `--resume-from` 加载出的节点复用元数据（含来源仓库与基线信息）。 */
+export interface ResumeNodeEntry {
+  readonly node: DeliverNodeResult;
+  readonly sourceRepository?: string;
+  readonly sourceRepoRoot?: string;
+  readonly sourceBaseCommit?: string | null;
 }
 
 export interface VerifyCommandResult {
@@ -111,6 +157,10 @@ export interface IntegrationResult {
   readonly targetBranch?: string;
   readonly mergedNodes: readonly { readonly id: string; readonly candidateSha: string }[];
   readonly verifyResults: readonly VerifyCommandResult[];
+  /** 合流冲突或 finalVerify 失败时是否已原子回滚至合流前基线（零半成品污染）。 */
+  readonly rolledBack?: boolean;
+  /** 分支 ref 已安全原子推进，但主工作区存在并发未提交改动而跳过覆盖时的非致命提示。 */
+  readonly warning?: string;
   readonly error?: string;
 }
 

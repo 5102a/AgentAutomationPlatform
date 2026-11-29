@@ -1,4 +1,7 @@
+import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { resolve } from 'node:path';
+import { promisify } from 'node:util';
 import type { TaskDetail } from '@aap/sdk';
 import type { CliContext } from './context.ts';
 import {
@@ -6,11 +9,33 @@ import {
   recordMemoryHits,
 } from './memory-store.ts';
 import { executeSingleRunSpec, type DetectedWorkspaceContext } from './commands/run.ts';
-import type {
-  DeliverNodeResult,
-  DeliverNodeSpec,
-  DeliverPlan,
+import {
+  computeDeliverNodeSpecDigest,
+  type DeliverNodeResult,
+  type DeliverNodeSpec,
+  type DeliverPlan,
 } from './deliver-types.ts';
+
+const execFileAsync = promisify(execFile);
+
+async function isCommitReachableInRepo(repoRoot: string, sha: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--verify', `${sha}^{commit}`], {
+      cwd: repoRoot,
+      windowsHide: true,
+      timeout: 15_000,
+    });
+    return stdout.trim().toLowerCase() === sha.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
+export interface ResumeOriginMeta {
+  readonly repository?: string;
+  readonly repoRoot?: string;
+  readonly baseCommit?: string | null;
+}
 
 /**
  * 单个 DAG 节点的执行体：契约接力、历史经验注入、节点级自动重试与终态落库。
@@ -114,6 +139,8 @@ export interface DeliverNodeRunnerDeps {
   readonly workflows: readonly { readonly id: string; readonly title: string }[];
   readonly nodeMap: ReadonlyMap<string, DeliverNodeSpec>;
   readonly prevResultMap: ReadonlyMap<string, DeliverNodeResult>;
+  readonly resumeOriginMeta?: ResumeOriginMeta;
+  readonly integrate?: boolean;
   readonly resultMap: Map<string, DeliverNodeResult>;
   readonly detailMap: Map<string, TaskDetail>;
   readonly matchedMemoryIds: Set<string>;
@@ -135,6 +162,8 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
     workflows,
     nodeMap,
     prevResultMap,
+    resumeOriginMeta,
+    integrate,
     resultMap,
     detailMap,
     matchedMemoryIds,
@@ -149,20 +178,122 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
   return async (nodeId: string): Promise<void> => {
     const node = nodeMap.get(nodeId)!;
     const nodeStart = Date.now();
+    const expectedSpecDigest = computeDeliverNodeSpecDigest({
+      repository: workspace.repoId,
+      baseCommit,
+      node,
+    });
 
-    // 断点续跑：复用上一轮已完成节点。上下游契约一致性优先于省一次派单，因此以下任一情况都
-    // 必须重跑：任一上游本轮被重跑（`resumed !== true`，含被跳过或失败的上游）、上游已不在本轮
-    // 计划内、或上游结果缺失。只有整条上游链本次都命中复用，才跳过派单。
+    // Round 3 P1-3 严格可信契约与权威核对：
+    // 复用上一轮已完成节点前，必须同时满足：
+    // 1. 整条上游依赖链均已命中复用（`resumed === true`）；
+    // 2. 必须存在顶层来源元数据（`resumeOriginMeta`），且 `repository` 与 `baseCommit` 均存在并与当前一致
+    //    （严禁通过删除顶层 repository/baseCommit 绕过跨仓库/跨基线检查）；
+    // 3. 若节点带 `specDigest`：必须与当前规范指纹完全匹配；
+    // 4. 若旧格式无 `specDigest`：要求顶层 `repository` 与 `baseCommit` 均非空且一致，
+    //    且若提供 `taskId` 且非 `dryRun`，通过 `ctx.client.getTask(taskId)` 核对服务端权威任务状态确为
+    //    `delivered`/`review` 且工作流/交付 SHA 一致；无法核对或不一致一律拒绝复用重新派单！
+    // 5. 若节点带 `candidateSha` 且处于 Git 仓库，该提交必须在当前仓库对象库可达。
     const reused = prevResultMap.get(nodeId);
     if (reused) {
       const rerunDep = (node.dependsOn ?? []).find(dep => resultMap.get(dep)?.resumed !== true);
-      if (rerunDep === undefined) {
-        // 复用上一轮交付物；标题以本轮计划为准，耗时只计本次（跳过了派单）。
+      let canReuse = rerunDep === undefined;
+
+      // 强制要求顶层 repository 与 baseCommit 存在且匹配（杜绝缺元数据绕过）
+      if (canReuse) {
+        if (!resumeOriginMeta) {
+          canReuse = false;
+        } else {
+          const prevRepo = resumeOriginMeta.repository?.trim();
+          const hasBaseCommit = resumeOriginMeta.baseCommit !== undefined;
+          if (!prevRepo || !hasBaseCommit) {
+            canReuse = false;
+          } else {
+            if (prevRepo.toLowerCase() !== workspace.repoId.trim().toLowerCase()) {
+              canReuse = false;
+            }
+            if (
+              canReuse
+              && resumeOriginMeta.repoRoot !== undefined
+              && resolve(resumeOriginMeta.repoRoot).toLowerCase() !== resolve(workspace.repository).toLowerCase()
+            ) {
+              canReuse = false;
+            }
+            if (
+              canReuse
+              && (resumeOriginMeta.baseCommit?.toLowerCase() ?? null) !== (baseCommit?.toLowerCase() ?? null)
+            ) {
+              canReuse = false;
+            }
+          }
+        }
+      }
+
+      if (canReuse) {
+        if (reused.specDigest !== undefined && reused.specDigest !== expectedSpecDigest) {
+          canReuse = false;
+        }
+        if (canReuse && reused.workflow && node.workflow && reused.workflow !== node.workflow) {
+          canReuse = false;
+        }
+        // Round 4 P1-3 根治：非 dryRun 模式下，无论回执是否带有匹配的 specDigest，
+        // 一律强制要求具备有效 taskId，并向服务端 getTask 权威核对任务确为 delivered/review 且
+        // workflow 与 candidateSha 一致，彻底封堵“伪造 specDigest + 缺/假 taskId”跳过派单！
+        if (canReuse && !dryRun) {
+          const authTaskId = reused.taskId?.trim();
+          if (!authTaskId || typeof ctx.client.getTask !== 'function') {
+            canReuse = false;
+          } else {
+            try {
+              const authDetail = await ctx.client.getTask(authTaskId, ctx.signal);
+              const authStatus = authDetail?.task?.status;
+              if (authStatus !== 'delivered' && authStatus !== 'review') {
+                canReuse = false;
+              }
+              if (canReuse && node.workflow && authDetail.task.workflow !== node.workflow) {
+                canReuse = false;
+              }
+              if (canReuse && reused.workflow && authDetail.task.workflow !== reused.workflow) {
+                canReuse = false;
+              }
+              if (canReuse) {
+                const authDeliverable = extractDeliverable(authDetail);
+                // 终轮收口 #6：双向核对 candidateSha，服务端存在权威 SHA 时本地缺失或不一致一律拒绝复用
+                const expectedSha = authDeliverable.candidateSha?.toLowerCase();
+                const localSha = reused.candidateSha?.toLowerCase();
+                if (expectedSha !== localSha) {
+                  canReuse = false;
+                }
+                const authInput = authDetail.task.input as Record<string, unknown> | undefined;
+                if (
+                  canReuse
+                  && reused.specDigest === undefined
+                  && typeof authInput?.originalRequest === 'string'
+                  && authInput.originalRequest.trim() !== ''
+                  && !authInput.originalRequest.includes(node.goal.trim())
+                ) {
+                  canReuse = false;
+                }
+              }
+            } catch {
+              canReuse = false;
+            }
+          }
+        }
+      }
+
+      if (canReuse && reused.candidateSha && workspace.isGitRepo) {
+        const reachable = await isCommitReachableInRepo(workspace.repository, reused.candidateSha);
+        if (!reachable) canReuse = false;
+      }
+      if (canReuse) {
+        // 复用上一轮交付物；标题以本轮计划为准，本次未派单耗时记为 0，并记录当前 specDigest。
         resultMap.set(nodeId, {
           ...reused,
           title: node.title ?? reused.title,
-          durationMs: Date.now() - nodeStart,
+          durationMs: 0,
           resumed: true,
+          specDigest: expectedSpecDigest,
         });
         return;
       }
@@ -181,6 +312,7 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
         ok: false,
         durationMs: 0,
         error: `上游节点 ${failedDep} 未成功交付，已跳过。`,
+        specDigest: expectedSpecDigest,
       });
       return;
     }
@@ -297,6 +429,7 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
           // dry-run 未真正派单，不报「尝试次数」，避免把预览读成一次成功尝试。
           ...(dryRun ? {} : { attempts: attempt }),
           ...(escalated ? { escalatedWorkflows: workflowTrail } : {}),
+          specDigest: expectedSpecDigest,
         });
         return;
       } catch (error) {
@@ -323,6 +456,7 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
           ...(attempt > 1 ? { error: `${message}（已尝试 ${attempt} 次）` } : { error: message }),
           ...(dryRun ? {} : { attempts: attempt }),
           ...(escalated ? { escalatedWorkflows: workflowTrail } : {}),
+          specDigest: expectedSpecDigest,
         });
         return;
       }

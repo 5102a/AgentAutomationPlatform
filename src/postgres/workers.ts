@@ -1,4 +1,4 @@
-import { DELIVERY_READY } from './tasks.ts';
+import { DELIVERY_READY, QUORUM_READY } from './tasks.ts';
 import type { Pool, PoolClient } from 'pg';
 import type { Claim, JsonObject } from '@aap/core';
 
@@ -71,6 +71,13 @@ export interface RegisterWorkerInput {
   readonly inflight?: number;
   readonly releaseSha?: string | null;
   readonly metadata?: JsonObject;
+  /**
+   * 显式自愈复活标志（Round 4 P1-2b）：
+   * 仅当同一存活 Worker 进程因瞬态网络/DB 抖动被超时回收为 `stopped` 时，传 `revive: true`
+   * 将 `stopped` 记录原子恢复为 `active`（绝不撤销外部运维显式下发的 `draining`）。
+   * 省略或 `false` 时保持既有粘性语义：普通心跳不会把 `stopped`/`draining` 改回 `active`。
+   */
+  readonly revive?: boolean;
 }
 
 export interface ListWorkersOptions {
@@ -140,6 +147,7 @@ const RUNNABLE = `
     SELECT 1 FROM dependencies d JOIN steps u ON u.id=d.upstream_id
     WHERE d.step_id=s.id AND u.status <> 'done'
   )
+  AND ${QUORUM_READY}
   AND NOT EXISTS (
     -- 延期闸门：被延期的步骤在它等着的子任务落定前不得被重新领取，否则会空转。
     SELECT 1 FROM jsonb_array_elements_text(COALESCE(s.output->'waitTaskIds', '[]'::jsonb)) AS w(id)
@@ -333,6 +341,7 @@ export class PgWorkerRegistry {
     const metadata = input.metadata === undefined || input.metadata === null
       ? null
       : metadataObject(input.metadata);
+    const revive = input.revive === true;
 
     const { rows: [row] } = await this.pool.query<WorkerRow>(`
       INSERT INTO worker_heartbeats(
@@ -347,13 +356,30 @@ export class PgWorkerRegistry {
         max_concurrency = EXCLUDED.max_concurrency,
         -- release_sha 是可选的启动期元数据：心跳省略它时不得把已记录的 SHA 抹掉。
         release_sha = COALESCE(EXCLUDED.release_sha, worker_heartbeats.release_sha),
-        -- metadata 同一口径：省略时保留库内现值，绝不静默清空。
-        metadata = COALESCE($8::jsonb, worker_heartbeats.metadata),
+        -- metadata 同一口径：省略时保留库内现值，绝不静默清空；若已有显式排水意图（_drainRequested），心跳不得将其覆盖抹除。
+        metadata = CASE
+          WHEN COALESCE((worker_heartbeats.metadata->>'_drainRequested')::boolean, false)
+            THEN COALESCE($8::jsonb, worker_heartbeats.metadata) || '{"_drainRequested":true}'::jsonb
+          ELSE COALESCE($8::jsonb, worker_heartbeats.metadata)
+        END,
         inflight = COALESCE($6::int, worker_heartbeats.inflight),
+        -- 粘性保护：普通心跳不改 status；仅当显式 revive=true 且库内为未显式排水的 stopped（非 _drainRequested）时自愈恢复 active，绝不撤销 draining→stopped 意图。
+        status = CASE
+          WHEN $9::boolean AND worker_heartbeats.status = 'stopped'
+            AND COALESCE((worker_heartbeats.metadata->>'_drainRequested')::boolean, false) = false
+          THEN 'active'
+          ELSE worker_heartbeats.status
+        END,
+        drained_at = CASE
+          WHEN $9::boolean AND worker_heartbeats.status = 'stopped'
+            AND COALESCE((worker_heartbeats.metadata->>'_drainRequested')::boolean, false) = false
+          THEN NULL
+          ELSE worker_heartbeats.drained_at
+        END,
         last_heartbeat_at = clock_timestamp()
       RETURNING *
     `, [workerId, host, pid, JSON.stringify(capabilities), maxConcurrency, inflight,
-      releaseSha, metadata === null ? null : JSON.stringify(metadata)]);
+      releaseSha, metadata === null ? null : JSON.stringify(metadata), revive]);
     if (!row) throw new WorkerRegistryError('Worker 注册失败。');
     return recordOf(row);
   }
@@ -378,11 +404,12 @@ export class PgWorkerRegistry {
     return (rowCount ?? 0) > 0;
   }
 
-  /** 显式结束排水或停机，让该 id 重新接单；同时刷新心跳并可选重置在途数。 */
+  /** 显式结束排水或停机，让该 id 重新接单；同时刷新心跳、清除排水标记并可选重置在途数。 */
   async resumeWorker(workerId: string, at?: Date | string): Promise<WorkerRecord> {
     const id = nonEmptyText(workerId, 'Worker ID');
     const { rows: [row] } = await this.pool.query<WorkerRow>(`
       UPDATE worker_heartbeats SET status='active', drained_at=NULL, inflight=0,
+        metadata = COALESCE(metadata, '{}'::jsonb) - '_drainRequested',
         last_heartbeat_at=COALESCE($2::timestamptz, clock_timestamp())
       WHERE worker_id=$1
       RETURNING *
@@ -395,13 +422,15 @@ export class PgWorkerRegistry {
    * 请求排水：不再领新单，已在途的步骤照常完成。
    *
    * 幂等；已 `stopped` 的记录不会被降级回 `draining`（停机更终态）。
-   * 请求排水时若本来就没有在途步骤，直接记下排空时刻。
+   * 请求排水时若本来就没有在途步骤，直接记下排空时刻；同时在 metadata 中持久化 `_drainRequested` 标记，
+   * 确保即使后续被超时回收为 `stopped`，存活进程也不得经 `revive: true` 绕过排水意图恢复接单。
    */
   async requestDrain(workerId: string, at?: Date | string): Promise<WorkerRecord> {
     const id = nonEmptyText(workerId, 'Worker ID');
     const { rows: [row] } = await this.pool.query<WorkerRow>(`
       UPDATE worker_heartbeats
       SET status='draining',
+        metadata = COALESCE(metadata, '{}'::jsonb) || '{"_drainRequested":true}'::jsonb,
         drained_at = CASE WHEN inflight = 0
           THEN COALESCE(drained_at, COALESCE($2::timestamptz, clock_timestamp()))
           ELSE NULL END

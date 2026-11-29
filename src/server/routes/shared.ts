@@ -46,6 +46,8 @@ export interface ApiContext {
   readonly rerun: PgRerun;
   readonly traceTree: PgTraceTree | null;
   readonly workers: PgWorkerRegistry | null;
+  /** 工作流目录加载健康门禁状态（可选；仅生产装配或显式测试传入）。 */
+  readonly workflowCatalogHealth: CreateApiOptions['workflowCatalogHealth'] | null;
   /** 高危运维写路由的独立凭据守卫（未配置时保持既有语义）。 */
   readonly opsGuard: OpsGuard;
 }

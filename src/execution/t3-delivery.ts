@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { lstat, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
-import { isAbsolute, join, resolve } from 'node:path';
+import { link, lstat, mkdir, readFile, realpath, rename, rm, writeFile } from 'node:fs/promises';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalJson, type Claim, type JsonObject, type Capability } from '@aap/core';
 import type { GoalSpec } from '@aap/sdk';
@@ -94,6 +94,95 @@ export function createT3DeliveryTransport(
 }
 
 const formatHash = (value: unknown) => createHash('sha256').update(canonicalJson(value)).digest('hex');
+
+/**
+ * 基于 `(taskId, version, stepKey, attemptId)` 生成确定性 UUID v5-like ID，
+ * 避免终态产物落盘后崩溃重入产生新的随机文件名或孤儿产物文件。
+ */
+function deterministicDeliveryArtifactId(
+  taskId: string,
+  version: number,
+  stepKey: string,
+  attemptId: string,
+): string {
+  const bytes = createHash('sha256')
+    .update(`aap-delivery-artifact-v1:${taskId}:${version}:${stepKey}:${attemptId}`)
+    .digest()
+    .subarray(0, 16);
+  bytes[6] = (bytes[6]! & 0x0f) | 0x50;
+  bytes[8] = (bytes[8]! & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
+const WINDOWS_TRANSIENT_RENAME_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+/**
+ * 原子写入确定性交付产物（Round 4 P1-1）：
+ * 先写入同目录临时文件 `${artifactPath}.tmp-${randomUUID()}`，再带 Windows 瞬态重试执行 `rename`。
+ * 若目标文件已存在（并发/崩溃重入），校验现有文件 SHA-256 与本次内容完全一致后清理临时文件并幂等复用，
+ * 绝不产生半写残缺 JSON 文件，也绝不覆盖不同内容！
+ */
+async function writeDeterministicArtifactAtomically(
+  artifactPath: string,
+  artifactId: string,
+  content: string,
+  contentSha: string,
+): Promise<void> {
+  await mkdir(dirname(artifactPath), { recursive: true });
+  const verifyExistingOrThrow = async (): Promise<boolean> => {
+    try {
+      const existing = await readFile(artifactPath, 'utf8');
+      const existingSha = createHash('sha256').update(existing).digest('hex');
+      if (existingSha !== contentSha) {
+        throw new Error(`确定性交付产物 ${artifactId}.json 已存在且内容校验不一致，拒绝覆盖。`);
+      }
+      return true;
+    } catch (readErr) {
+      if ((readErr as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
+      throw readErr;
+    }
+  };
+
+  if (await verifyExistingOrThrow()) return;
+
+  const tmpPath = `${artifactPath}.tmp-${randomUUID()}`;
+  await writeFile(tmpPath, content, 'utf8');
+  try {
+    const maxAttempts = 6;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      // 每次 rename 前若目标已由并发/重入落盘，直接校验一致并清理临时文件
+      if (await verifyExistingOrThrow()) {
+        await rm(tmpPath, { force: true }).catch(() => {});
+        return;
+      }
+      try {
+        // 终轮收口 #4：使用内核级排他 link() 落盘（目标若已存在直接 EEXIST，绝不覆盖并发写入的完整文件）
+        await link(tmpPath, artifactPath);
+        await rm(tmpPath, { force: true }).catch(() => {});
+        return;
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException)?.code;
+        if (code === 'EEXIST' || await verifyExistingOrThrow()) {
+          await rm(tmpPath, { force: true }).catch(() => {});
+          return;
+        }
+        if (code === 'EXDEV' || code === 'EPERM' && process.platform !== 'win32') {
+          await rename(tmpPath, artifactPath);
+          return;
+        }
+        if (attempt < maxAttempts && code && WINDOWS_TRANSIENT_RENAME_CODES.has(code)) {
+          await delay(20 * attempt);
+          continue;
+        }
+        throw error;
+      }
+    }
+  } catch (error) {
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw error;
+  }
+}
 
 export async function assertSingleAgentProvider(home: string, provider: string) {
   const settings = JSON.parse(await readFile(join(home, 'userdata', 'settings.json'), 'utf8')) as {
@@ -209,16 +298,39 @@ export function codeDeliveryCapabilities(options: {
     const isSelfRepo = resolve(repoRoot).toLowerCase() === resolve(options.repoRoot).toLowerCase();
     const worktrees = join(options.artifactDir, '.code-delivery');
     const worktree = join(worktrees, attempt.id);
+    const writesCommit = stage === 'develop' || stage === 'quick' || stage === 'synthesize';
+
+    // 红军 P1-1 防御：若前一次执行已校验通过并把终态结果写入 checkpoint（在 cleanupDeliveryWorktree 之前），
+    // Worker 在 tasks.finish() 前崩溃重入时，无需重新派发、也不依赖已销毁的工作树：
+    // 核对 inputDigest 一致且（若 writesCommit）候选提交在目标仓库 Git 对象库仍可达，直接幂等返回该已验证输出。
+    if (prior.verifiedOutput && prior.verifiedInputDigest === inputDigest) {
+      const verifiedOut = prior.verifiedOutput;
+      const verifiedReceipt = verifiedOut.receipt as unknown as StageReceipt | undefined;
+      const verifiedSha = verifiedReceipt?.candidateSha
+        ?? (verifiedOut.codeVerification as { commitSha?: string } | undefined)?.commitSha;
+      let commitReachable = true;
+      if (writesCommit && verifiedReceipt?.verdict === 'passed') {
+        commitReachable = Boolean(
+          verifiedSha
+          && await runGit(repoRoot, ['rev-parse', '--verify', verifiedSha + '^{commit}'], { signal })
+            .then(sha => sha === verifiedSha, () => false),
+        );
+      }
+      if (commitReachable) {
+        if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
+        return verifiedOut;
+      }
+    }
     /**
      * P0/P2 全生命周期故障自愈切换：
      * 运行期 poll=failed、回执 repair 后仍无效、连续 unknown 达上限、或触发墙钟看门狗超时时，
      * 若仍有下一个 backupT3，清理当前失败 worktree 并自动切换到下一备用模型重跑本阶段；
      * 仅当整条 t3Chain 全部耗尽时返回 null，交由调用方抛出终态错误。
      */
-    const failoverToNextBackup = async (reason: string): Promise<JsonObject | null> => {
+    const failoverToNextBackup = async (reason: string, cleanupWhenExhausted = true): Promise<JsonObject | null> => {
       const nextIndex = activeBackupIndex + 1;
       if (nextIndex >= t3Chain.length) {
-        if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
+        if (cleanupWhenExhausted && shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
         return null;
       }
       const failedT3 = t3Chain[activeBackupIndex];
@@ -353,8 +465,6 @@ export function codeDeliveryCapabilities(options: {
             || await readFile(path, 'utf8') !== singleAgentSettings) throw error;
         });
       }
-      const projectId = await transport.register(worktree, label, signal);
-      await save({ ...attempt, projectId });
       const launchPrompt = '读取当前工作树的 ' + inputName + '，按其任务和回执契约执行。'
         + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : '')
         + (stage === 'quick' || stage === 'develop' || stage === 'synthesize'
@@ -367,15 +477,39 @@ export function codeDeliveryCapabilities(options: {
         if (idx !== activeBackupIndex) {
           activeBackupIndex = idx;
           transport = resolveTransport(idx);
-          await save({ ...attempt, projectId, profile: transport.profile, backupIndex: idx });
+          // 蓝军基线补充 #7：切换至不同 T3 实例时必须清空上一个实例的 projectId，强制新实例重新 register()
+          const { projectId: _staleProjectId, threadId: _staleThreadId, ...attemptWithoutIds } = attempt;
+          await save({ ...attemptWithoutIds, profile: transport.profile, backupIndex: idx });
         }
+        let currentProjectId: string | undefined;
         try {
-          startedThreadId = await transport.start(worktree, projectId, label, launchPrompt, signal);
-          await save({ ...attempt, projectId, threadId: startedThreadId, status: 'running', startedAt: Date.now() });
+          // 红蓝对抗加固（漏洞 #2）：将 transport.register 纳入 backupT3 容错循环，主实例注册失败可无缝切备用。
+          currentProjectId = attempt.projectId ?? await transport.register(worktree, label, signal);
+          if (!attempt.projectId) await save({ ...attempt, projectId: currentProjectId });
+          startedThreadId = await transport.start(worktree, currentProjectId, label, launchPrompt, signal);
+          await save({ ...attempt, projectId: currentProjectId, threadId: startedThreadId, status: 'running', startedAt: Date.now() });
           break;
         } catch (error) {
           signal.throwIfAborted();
           const message = error instanceof Error ? error.message : 'T3 派发响应未知。';
+          // Round 3+4 补充 #7：若 transport.register() 已成功而 transport.start() 抛错（可能是响应丢失但远端线程实际已启动），
+          // 先调用一次 transport.find() 对账：
+          // - 若认回已启动线程 -> 直接接管，杜绝同一 worktree 起双活线程；
+          // - 若 find() 抛临时异常或返回 undefined（无法确认远端是否真的未启动线程）-> 严禁在当前同一个 worktree 上继续起备用模型！
+          //   直接跳出循环调用 failoverToNextBackup(message)，在全新 attempt.id + 全新隔离 worktree 上启动下一个备用模型！
+          if (currentProjectId) {
+            const recoveredThreadId = await transport.find(worktree, currentProjectId, label, signal).catch(() => undefined);
+            signal.throwIfAborted();
+            if (recoveredThreadId) {
+              startedThreadId = recoveredThreadId;
+              await save({ ...attempt, projectId: currentProjectId, threadId: recoveredThreadId, status: 'running', startedAt: Date.now(), unknownCount: 0 });
+              break;
+            }
+            // 终轮收口 #7：无备用模型仍需走 escalateOnUnknown 对账时，严禁提前删除旧 worktree（保留原线程已写回执）
+            const switched = await failoverToNextBackup(message, false);
+            if (switched) return switched;
+            return await escalateOnUnknown(message);
+          }
           lastLaunchError = message;
           const failedT3 = t3Chain[idx];
           const history = [
@@ -384,12 +518,13 @@ export function codeDeliveryCapabilities(options: {
           ];
           attempt = { ...attempt, backupHistory: history };
           if (idx + 1 >= totalCandidates) {
-            return reconciling(lastLaunchError);
+            // 红蓝对抗加固（漏洞 #5）：整条 t3Chain 派发全部失败时走有界 escalateOnUnknown 计数止损，避免无限空转。
+            return await escalateOnUnknown(lastLaunchError);
           }
         }
       }
       if (!startedThreadId) {
-        return reconciling(lastLaunchError ?? 'T3 派发响应未知。');
+        return await escalateOnUnknown(lastLaunchError ?? 'T3 派发响应未知。');
       }
     }
     if (!attempt.threadId) {
@@ -480,7 +615,6 @@ export function codeDeliveryCapabilities(options: {
       ':(exclude)' + inputName, ':(exclude)' + outputName,
       ...(node?.t3.singleAgentPolicy ? [':(exclude)' + policyFile] : [])], { signal });
     const head = await runGit(worktree, ['rev-parse', 'HEAD'], { signal });
-    const writesCommit = stage === 'develop' || stage === 'quick' || stage === 'synthesize';
     if (await currentStatus() || (!writesCommit && head !== base)) throw new Error('阶段结束时隔离工作树含非预期改动。');
     const activeT3 = t3Chain[activeBackupIndex];
     if (activeT3?.quotaTier) {
@@ -507,11 +641,21 @@ export function codeDeliveryCapabilities(options: {
     if (receipt.verdict === 'needs_user_input') {
       return { ...output, deliveryAttempt: { ...attempt, status: 'waiting_for_user' } };
     }
+    const persistVerifiedBeforeCleanup = async (finalOutput: JsonObject) => {
+      await options.tasks.saveDeliveryCheckpoint(claim, {
+        ...prior,
+        deliveryAttempt: attempt,
+        verifiedOutput: finalOutput,
+        verifiedInputDigest: inputDigest,
+      });
+    };
     if (receipt.verdict === 'failed') {
+      await persistVerifiedBeforeCleanup(output);
       if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
       return output;
     }
     if (receipt.verdict === 'needs_rework') {
+      await persistVerifiedBeforeCleanup(output);
       if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
       return output;
     }
@@ -526,22 +670,29 @@ export function codeDeliveryCapabilities(options: {
       }
       output.codeVerification = { commitSha: head, changedFiles, checksPassed };
     }
-    if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
-    if (snapshot ? claim.key !== snapshot.deliveryStep : stage !== 'accept') return output;
-    const commitSha = stage === 'quick' ? receipt.candidateSha! : candidateSha!;
-    const reviewOutcomes = snapshot?.nodes.filter(node => node.provider.protocol === 2)
-      .map(node => upstreams[node.key]?.reviewOutcome).filter(outcome => outcome?.targetCommitSha === commitSha) ?? [];
-    const codeArtifacts: JsonObject = { commitSha };
-    if (reviewOutcomes.length) {
-      codeArtifacts.reviewReadyToMerge = reviewOutcomes.every(outcome => outcome?.readyToMerge === true);
-      codeArtifacts.p0Count = reviewOutcomes.reduce((count, outcome) => count + (outcome?.p0Findings.length ?? 0), 0);
+    let finalOutput: JsonObject = output;
+    if (snapshot ? claim.key === snapshot.deliveryStep : stage === 'accept') {
+      const commitSha = stage === 'quick' ? receipt.candidateSha! : candidateSha!;
+      const reviewOutcomes = snapshot?.nodes.filter(node => node.provider.protocol === 2)
+        .map(node => upstreams[node.key]?.reviewOutcome).filter(outcome => outcome?.targetCommitSha === commitSha) ?? [];
+      const codeArtifacts: JsonObject = { commitSha };
+      if (reviewOutcomes.length) {
+        codeArtifacts.reviewReadyToMerge = reviewOutcomes.every(outcome => outcome?.readyToMerge === true);
+        codeArtifacts.p0Count = reviewOutcomes.reduce((count, outcome) => count + (outcome?.p0Findings.length ?? 0), 0);
+      }
+      const artifactId = deterministicDeliveryArtifactId(claim.taskId, claim.version, claim.key, attempt.id);
+      const content = JSON.stringify({ taskId: claim.taskId, version: claim.version, workflow: snapshot?.key ?? CODE_DELIVERY,
+        ...(snapshot ? { snapshotId: snapshot.id } : {}), candidateSha: commitSha,
+        stages: { ...upstreams, [claim.key]: receipt } }, null, 2);
+      const contentSha = createHash('sha256').update(content).digest('hex');
+      const artifactPath = join(options.artifactDir, artifactId + '.json');
+      await writeDeterministicArtifactAtomically(artifactPath, artifactId, content, contentSha);
+      finalOutput = { ...output, ...(snapshot ? { codeArtifacts } : {}), artifactId, sha256: contentSha,
+        bytes: Buffer.byteLength(content) };
     }
-    const artifactId = randomUUID();
-    const content = JSON.stringify({ taskId: claim.taskId, version: claim.version, workflow: snapshot?.key ?? CODE_DELIVERY,
-      ...(snapshot ? { snapshotId: snapshot.id } : {}), candidateSha: commitSha,
-      stages: { ...upstreams, [claim.key]: receipt } }, null, 2);
-    await writeFile(join(options.artifactDir, artifactId + '.json'), content, { flag: 'wx' });
-    return { ...output, ...(snapshot ? { codeArtifacts } : {}), artifactId, sha256: createHash('sha256').update(content).digest('hex'),
-      bytes: Buffer.byteLength(content) };
+    // 红军 P1-1 防御：必须在 cleanupDeliveryWorktree 销毁唯一回执文件之前把已验证输出落入 DB checkpoint
+    await persistVerifiedBeforeCleanup(finalOutput);
+    if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
+    return finalOutput;
   }]));
 }

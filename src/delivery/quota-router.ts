@@ -1,6 +1,7 @@
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import type { QuotaTier } from './composition.ts';
 
 /**
@@ -69,21 +70,113 @@ export function resolveQuotaLedgerFile(env: NodeJS.ProcessEnv = process.env): st
   return join(home, 'quota-ledger.json');
 }
 
+function isQuotaUsageRecord(r: unknown): r is QuotaUsageRecord {
+  if (!r || typeof r !== 'object' || Array.isArray(r)) return false;
+  const obj = r as Partial<QuotaUsageRecord>;
+  return typeof obj.timestamp === 'number'
+    && Number.isFinite(obj.timestamp)
+    && (obj.tier === 'unlimited' || obj.tier === 'moderate' || obj.tier === 'scarce')
+    && typeof obj.model === 'string'
+    && typeof obj.provider === 'string';
+}
+
+/**
+ * 统一账本解析器（Round 4 补充 #8）：
+ * - 原生解析零锁原子追加的 NDJSON（每行一条独立 JSON 记录，自动跳过空行与任何残缺/损坏行）；
+ * - 向前兼容旧版单 JSON 对象 `{ schemaVersion: 1, records: [...] }`（甚至允许旧版 JSON 对象后面
+ *   已由新进程直接追加了若干 NDJSON 行，按结构切分全部无损读出！）。
+ */
+function parseQuotaLedgerContent(rawText: string): QuotaUsageRecord[] {
+  const trimmed = rawText.trim();
+  if (!trimmed) return [];
+
+  // 快速路径：完整旧版 JSON 对象（且后面无追加 NDJSON 行）
+  if (trimmed.startsWith('{')) {
+    try {
+      const whole = JSON.parse(trimmed) as Partial<QuotaLedgerFile> | QuotaUsageRecord;
+      if (whole && typeof whole === 'object' && Array.isArray((whole as Partial<QuotaLedgerFile>).records)) {
+        return (whole as Partial<QuotaLedgerFile>).records!.filter(isQuotaUsageRecord);
+      }
+      if (isQuotaUsageRecord(whole)) {
+        return [whole];
+      }
+    } catch {
+      // 可能是多行 NDJSON，或「旧版多行 JSON 对象 + 尾部追加 NDJSON 行」混合态，继续走混合解析
+    }
+  }
+
+  const records: QuotaUsageRecord[] = [];
+  let remainder = rawText;
+
+  // 若开头是旧版多行 pretty-printed `{ "schemaVersion": 1, "records": [...] }` 且尾部被追加了 NDJSON 行，
+  // 先剥离并解析开头的顶层 JSON 对象，再逐行解析剩余 NDJSON 行，确保零丢账。
+  if (trimmed.startsWith('{') && trimmed.includes('"records"')) {
+    const startIdx = rawText.indexOf('{');
+    let depth = 0;
+    let inString = false;
+    let escaped = false;
+    let endIdx = -1;
+    for (let i = startIdx; i < rawText.length; i += 1) {
+      const ch = rawText[i]!;
+      if (inString) {
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          inString = false;
+        }
+      } else if (ch === '"') {
+        inString = true;
+      } else if (ch === '{') {
+        depth += 1;
+      } else if (ch === '}') {
+        depth -= 1;
+        if (depth === 0) {
+          endIdx = i;
+          break;
+        }
+      }
+    }
+    if (endIdx > startIdx) {
+      try {
+        const head = JSON.parse(rawText.slice(startIdx, endIdx + 1)) as Partial<QuotaLedgerFile> | QuotaUsageRecord;
+        if (head && typeof head === 'object' && Array.isArray((head as Partial<QuotaLedgerFile>).records)) {
+          for (const rec of (head as Partial<QuotaLedgerFile>).records!) {
+            if (isQuotaUsageRecord(rec)) records.push(rec);
+          }
+          remainder = rawText.slice(endIdx + 1);
+        }
+      } catch {
+        // 忽略开头不合法片段，交由逐行 NDJSON 解析器尽力恢复
+      }
+    }
+  }
+
+  for (const line of remainder.split(/\r?\n/)) {
+    const item = line.trim();
+    if (!item) continue;
+    try {
+      const parsed = JSON.parse(item) as unknown;
+      if (isQuotaUsageRecord(parsed)) {
+        records.push(parsed);
+      } else if (parsed && typeof parsed === 'object' && Array.isArray((parsed as Partial<QuotaLedgerFile>).records)) {
+        for (const rec of (parsed as Partial<QuotaLedgerFile>).records!) {
+          if (isQuotaUsageRecord(rec)) records.push(rec);
+        }
+      }
+    } catch {
+      // 自动跳过任何残缺或半写行，绝不拖垮账本读取
+    }
+  }
+  return records;
+}
+
 export async function readQuotaLedger(env: NodeJS.ProcessEnv = process.env): Promise<QuotaLedgerFile> {
   const file = resolveQuotaLedgerFile(env);
   try {
-    const raw = JSON.parse(await readFile(file, 'utf8')) as Partial<QuotaLedgerFile>;
-    const records = Array.isArray(raw.records)
-      ? raw.records.filter((r): r is QuotaUsageRecord =>
-        Boolean(r)
-        && typeof r === 'object'
-        && typeof r.timestamp === 'number'
-        && Number.isFinite(r.timestamp)
-        && (r.tier === 'unlimited' || r.tier === 'moderate' || r.tier === 'scarce')
-        && typeof r.model === 'string'
-        && typeof r.provider === 'string')
-      : [];
-    return { schemaVersion: 1, records };
+    const text = await readFile(file, 'utf8');
+    return { schemaVersion: 1, records: parseQuotaLedgerContent(text) };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
       return { schemaVersion: 1, records: [] };
@@ -92,35 +185,48 @@ export async function readQuotaLedger(env: NodeJS.ProcessEnv = process.env): Pro
   }
 }
 
+const WINDOWS_TRANSIENT_FS_CODES = new Set(['EPERM', 'EBUSY', 'EACCES']);
+
+async function withWindowsFsRetry(fn: () => Promise<void>): Promise<void> {
+  const maxAttempts = 6;
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    try {
+      await fn();
+      return;
+    } catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      if (attempt < maxAttempts && code && WINDOWS_TRANSIENT_FS_CODES.has(code)) {
+        await delay(10 * attempt);
+        continue;
+      }
+      throw error;
+    }
+  }
+}
+
+/** 零锁原子追加 NDJSON 配额记录：通过 OS 级 `O_APPEND` 消除跨进程文件锁竞态，前导+尾随换行隔离残缺尾行。 */
 export async function recordQuotaUsage(
   entry: Omit<QuotaUsageRecord, 'timestamp'> & { readonly timestamp?: number },
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<QuotaLedgerFile> {
-  const now = entry.timestamp ?? Date.now();
-  const cutoff = now - QUOTA_WINDOW_MS * 2;
-  const current = await readQuotaLedger(env);
-  const nextRecords = [
-    ...current.records.filter(r => r.timestamp >= cutoff),
-    {
-      timestamp: now,
-      tier: entry.tier,
-      model: entry.model,
-      provider: entry.provider,
-      ...(entry.stage ? { stage: entry.stage } : {}),
-      ...(entry.taskId ? { taskId: entry.taskId } : {}),
-    },
-  ];
-  const next: QuotaLedgerFile = { schemaVersion: 1, records: nextRecords };
   const file = resolveQuotaLedgerFile(env);
   await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, `${JSON.stringify(next, null, 2)}\n`, 'utf8');
-  return next;
+  const record: QuotaUsageRecord = {
+    timestamp: entry.timestamp ?? Date.now(),
+    tier: entry.tier,
+    model: entry.model,
+    provider: entry.provider,
+    ...(entry.stage ? { stage: entry.stage } : {}),
+    ...(entry.taskId ? { taskId: entry.taskId } : {}),
+  };
+  await withWindowsFsRetry(() => appendFile(file, `\n${JSON.stringify(record)}\n`, 'utf8'));
+  return readQuotaLedger(env);
 }
 
 export async function resetQuotaLedger(env: NodeJS.ProcessEnv = process.env): Promise<void> {
   const file = resolveQuotaLedgerFile(env);
   await mkdir(dirname(file), { recursive: true });
-  await writeFile(file, `${JSON.stringify({ schemaVersion: 1, records: [] }, null, 2)}\n`, 'utf8');
+  await withWindowsFsRetry(() => writeFile(file, '', 'utf8'));
 }
 
 export function summarizeQuotaLedger(

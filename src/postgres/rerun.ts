@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import { TaskConflict, TaskMissing, type PgTasks, type TaskUpstream, type Workflow } from './tasks.ts';
+import { TaskBusyError, TaskConflict, TaskMissing, type PgTasks, type TaskUpstream, type Workflow } from './tasks.ts';
 
 /**
  * 上游重交精准重跑 + 共享资源写序仲裁锁（M2 / v11 板块 ②，Wave 1.5 修复收口）。
@@ -246,7 +246,8 @@ export class PgRerun {
   /**
    * 反向遍历 `task_dependencies`，只收集**真正绑定到 `fromVersion`** 的下游。
    * 探测至 `MAX_RERUN_DEPTH + 1` 层，真正发现超限立即报错而非静默截断。
-   * 结果按 `(depth, taskId)` 稳定排序，直接用于展示与重跑。
+   * 结果对受影响子图执行严格 **Kahn 拓扑排序**（按子图实际依赖入度排序，而非仅按最短路径深度），
+   * 确保菱形或“直连 + 间接”依赖中所有受影响上游必然严格先于汇合节点排在前面。
    */
   async planDownstream(taskId: string, fromVersion: number): Promise<RerunPlan> {
     const root = taskIdOf(taskId);
@@ -278,11 +279,81 @@ export class PgRerun {
       throw new TaskConflict(`下游依赖深度超过上限 ${MAX_RERUN_DEPTH}，拒绝自动重跑。`);
     }
 
-    const sorted = [...rows].sort((a, b) => a.depth - b.depth || (a.task_id < b.task_id ? -1 : a.task_id > b.task_id ? 1 : a.version - b.version));
+    if (rows.length <= 1) {
+      return {
+        taskId: root,
+        fromVersion: version,
+        items: rows.map(row => ({
+          taskId: row.task_id,
+          version: row.version,
+          bindsVersion: row.binds_version,
+          depth: row.depth,
+        })),
+      };
+    }
+
+    // 查出受影响子图内部的所有依赖边，执行严格 Kahn 拓扑排序
+    const nodeKey = (id: string, ver: number) => `${id}@${ver}`;
+    const itemByKey = new Map<string, DependencyRow>();
+    const inDegree = new Map<string, number>();
+    const children = new Map<string, string[]>();
+    for (const row of rows) {
+      const key = nodeKey(row.task_id, row.version);
+      itemByKey.set(key, row);
+      inDegree.set(key, 0);
+      children.set(key, []);
+    }
+
+    const taskIds = [...new Set(rows.map(r => r.task_id))];
+    const { rows: edges } = await this.pool.query<{
+      task_id: string; version: number; upstream_id: string; upstream_version: number;
+    }>(`
+      SELECT task_id, version, upstream_id, upstream_version
+      FROM task_dependencies
+      WHERE task_id = ANY($1::uuid[])
+    `, [taskIds]);
+
+    const seenEdge = new Set<string>();
+    for (const edge of edges) {
+      const toKey = nodeKey(edge.task_id, edge.version);
+      const fromKey = nodeKey(edge.upstream_id, edge.upstream_version);
+      if (!itemByKey.has(toKey) || !itemByKey.has(fromKey) || fromKey === toKey) continue;
+      const edgeId = `${fromKey}->${toKey}`;
+      if (seenEdge.has(edgeId)) continue;
+      seenEdge.add(edgeId);
+      children.get(fromKey)!.push(toKey);
+      inDegree.set(toKey, (inDegree.get(toKey) ?? 0) + 1);
+    }
+
+    const compareKey = (aKey: string, bKey: string): number => {
+      const a = itemByKey.get(aKey)!;
+      const b = itemByKey.get(bKey)!;
+      return a.depth - b.depth
+        || (a.task_id < b.task_id ? -1 : a.task_id > b.task_id ? 1 : a.version - b.version);
+    };
+
+    const ready = [...itemByKey.keys()].filter(k => (inDegree.get(k) ?? 0) === 0).sort(compareKey);
+    const topo: DependencyRow[] = [];
+    while (ready.length > 0) {
+      const current = ready.shift()!;
+      topo.push(itemByKey.get(current)!);
+      for (const next of children.get(current) ?? []) {
+        const nextDeg = (inDegree.get(next) ?? 1) - 1;
+        inDegree.set(next, nextDeg);
+        if (nextDeg === 0) {
+          ready.push(next);
+          ready.sort(compareKey);
+        }
+      }
+    }
+    if (topo.length !== rows.length) {
+      throw new TaskConflict('下游依赖子图存在循环依赖，拒绝自动重跑。');
+    }
+
     return {
       taskId: root,
       fromVersion: version,
-      items: sorted.map(row => ({
+      items: topo.map(row => ({
         taskId: row.task_id,
         version: row.version,
         bindsVersion: row.binds_version,
@@ -326,7 +397,8 @@ export class PgRerun {
     const triggered = new Set<string>([plan.taskId]);
     advanced.set(plan.taskId, rootState.version);
 
-    const ordered = [...plan.items].sort((a, b) => a.depth - b.depth || (a.taskId < b.taskId ? -1 : 1));
+    // 直接遵循 planDownstream 产出的严格 Kahn 拓扑序，确保所有受影响上游必然先于汇合下游处理。
+    const ordered = [...plan.items];
 
     // 前置检查：所有非终态、版本匹配的候选下游必须拥有已登记重跑规则，防止半截重跑。
     for (const item of ordered) {
@@ -340,7 +412,7 @@ export class PgRerun {
       }
     }
 
-    // 按深度升序处理，保证上游先于更深层重跑。
+    // 按 Kahn 拓扑序处理，保证所有上游先于汇合下游重跑。
     for (const item of ordered) {
       const { rows: [state] } = await this.pool.query<TaskStateRow>(`
         SELECT t.id, t.version, t.status, t.workflow, p.input
@@ -352,6 +424,72 @@ export class PgRerun {
         continue;
       }
       if (state.version !== item.version) {
+        // Round 3 P1-2 防御（严格完整上游绑定核对）：
+        // 核对原版本 `item.version` 的全部直接上游，与新版本 `state.version` 的当前直接上游逐一比对：
+        // - 必须至少有一条直接上游在本轮触发了升级（triggered）；
+        // - 所有在本轮触发升级的直接上游，在新版本中必须都已绑定到本轮对应的 `advanced.get(dep.taskId)`；
+        // - 所有未受本轮影响的直接上游，在新版本中必须仍保留原绑定版本（无无关增删/改绑）；
+        // - 全部完全匹配，才视为已由本轮完整升级并恢复传播 `(taskId -> state.version)`；
+        //   若新版本只绑定了部分上游（如另一条分支仍在旧版）而本身仍可重规划，必须补齐改绑产生新版本！
+        if (state.version > item.version) {
+          const oldDeps = await this.currentUpstreams(item.taskId, item.version);
+          const currentDeps = await this.currentUpstreams(item.taskId, state.version);
+          const triggeredOldDeps = oldDeps.filter(dep => triggered.has(dep.taskId));
+          const expectedRebound = new Map<string, number>(
+            oldDeps.map(dep => [dep.taskId, advanced.get(dep.taskId) ?? dep.version]),
+          );
+          const currentMap = new Map<string, number>(
+            currentDeps.map(dep => [dep.taskId, dep.version]),
+          );
+          const exactMatch = triggeredOldDeps.length > 0
+            && currentMap.size === expectedRebound.size
+            && [...expectedRebound.entries()].every(([upId, upVer]) => currentMap.get(upId) === upVer);
+
+          if (exactMatch) {
+            advanced.set(item.taskId, state.version);
+            triggered.add(item.taskId);
+            planned.push({ ...item, toVersion: state.version, reason: 'already-replanned' });
+            skipped.push({ ...item, toVersion: state.version, reason: 'already-replanned' });
+            continue;
+          }
+
+          // 若新版本已绑定到本轮部分触发上游，但仍有其他受影响上游尚未对齐（例如菱形依赖中断或半绑定），
+          // 且任务当前非终态非在途、且不涉及无关解绑，则基于当前版本补齐改绑全部受影响上游。
+          const hasAnyCurrentBindingToThisRun = triggeredOldDeps.some(
+            dep => currentMap.get(dep.taskId) === advanced.get(dep.taskId),
+          );
+          const hasMissingOrStaleTriggeredUpstream = triggeredOldDeps.some(
+            dep => currentMap.has(dep.taskId) && currentMap.get(dep.taskId) !== advanced.get(dep.taskId),
+          );
+          if (
+            hasAnyCurrentBindingToThisRun
+            && hasMissingOrStaleTriggeredUpstream
+            && state.status !== 'delivered'
+            && state.status !== 'rejected'
+          ) {
+            const workflow = this.workflowFor(state.workflow);
+            const patchedRebound: TaskUpstream[] = currentDeps.map(dep => ({
+              taskId: dep.taskId,
+              version: advanced.get(dep.taskId) ?? dep.version,
+            }));
+            const inFlight = await this.hasLiveRunningStep(item.taskId, state.version);
+            if (!inFlight) {
+              planned.push(item);
+              const patchedVersion = await this.replanIfIdle(item.taskId, state.version, workflow, patchedRebound);
+              if (patchedVersion !== null) {
+                advanced.set(item.taskId, patchedVersion);
+                triggered.add(item.taskId);
+                rerun.push({ ...item, toVersion: patchedVersion });
+                continue;
+              }
+              skipped.push({ ...item, reason: 'in-flight' });
+              continue;
+            }
+            planned.push(item);
+            skipped.push({ ...item, reason: 'in-flight' });
+            continue;
+          }
+        }
         planned.push({ ...item, toVersion: state.version, reason: 'already-replanned' });
         skipped.push({ ...item, toVersion: state.version, reason: 'already-replanned' });
         continue;
@@ -434,8 +572,9 @@ export class PgRerun {
   }
 
   /**
-   * 对目标任务行先加 `FOR UPDATE` 核对不存在活跃租约步骤后再调用 `PgTasks.replan`，
-   * 缩小并闭环 `in-flight` 竞态窗口。
+   * 通过 `PgTasks.replan(..., { requireIdle: true })` 在持有 `lockTask` 行锁的单个事务内
+   * 原子完成「无活跃租约步骤校验 + 版本递增重规划」，彻底消除检查与重规划之间的 TOCTOU 窗口。
+   * 命中 `TaskBusyError` 时返回 `null`，由调用方标记为 `skipped: 'in-flight'`。
    */
   private async replanIfIdle(
     taskId: string,
@@ -443,24 +582,20 @@ export class PgRerun {
     workflow: Workflow,
     upstreams: readonly TaskUpstream[],
   ): Promise<number | null> {
-    const busy = await this.tasks.transaction(async db => {
-      await db.query('SELECT 1 FROM tasks WHERE id=$1 FOR UPDATE', [taskId]);
-      const { rows: [running] } = await db.query<{ live: boolean }>(`
-        SELECT EXISTS (
-          SELECT 1 FROM steps
-          WHERE task_id=$1 AND version=$2 AND status='running' AND lease_until > clock_timestamp()
-        ) AS live
-      `, [taskId, expectedVersion]);
-      return Boolean(running?.live);
-    });
-    if (busy) return null;
-    return this.tasks.replan(
-      taskId,
-      expectedVersion,
-      workflow,
-      previous => previous,
-      upstreams,
-    );
+    try {
+      return await this.tasks.replan(
+        taskId,
+        expectedVersion,
+        workflow,
+        previous => previous,
+        upstreams,
+        undefined,
+        { requireIdle: true },
+      );
+    } catch (error) {
+      if (error instanceof TaskBusyError) return null;
+      throw error;
+    }
   }
 
   /**

@@ -12,7 +12,7 @@ import { localBackend, type Claim, type ExecutionBackend } from '@aap/core';
 import { herdrBackend } from '../execution/herdr.ts';
 import { assertSingleAgentProvider, codeDeliveryCapabilities, createT3DeliveryTransport } from '../execution/t3-delivery.ts';
 import { snapshotWorkflow, type T3Provider } from '../delivery/composition.ts';
-import { loadWorkflowSnapshots } from '../delivery/workflow-catalog.ts';
+import { inspectWorkflowCatalog, type WorkflowCatalogInspection } from '../delivery/workflow-catalog.ts';
 import { acceptsDeliveryInput, codeDeliveryInput } from '../delivery/protocol.ts';
 import { RETIRED_WORKFLOWS } from '../orchestration/workflow-registry.ts';
 import {
@@ -1175,7 +1175,10 @@ export interface WorkerRunSummary {
   readonly abandoned: number;
   /** `markStopped` 交还的、原本仍被本 Worker 持有的步骤数。 */
   readonly releasedStepCount: number;
-  readonly status: 'stopped';
+  /** 正常收尾为 `stopped`；被 DB 外部回收或全槽异常退出为 `faulted`（进程须以非零退出码交由 Supervisor 重启）。 */
+  readonly status: 'stopped' | 'faulted';
+  /** 仅 `status === 'faulted'` 时给出具体故障原因。 */
+  readonly faultReason?: string;
 }
 
 export interface WorkerPoolRuntime {
@@ -1226,12 +1229,16 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   const log = options.log ?? ((event: Record<string, unknown>) => console.log(JSON.stringify(event)));
   const capabilities = [...new Set(options.capabilities)];
 
-  const heartbeatInput = () => ({
+  const heartbeatInput = (revive = false) => ({
     workerId, host, pid, capabilities, maxConcurrency,
     ...(releaseSha === null ? {} : { releaseSha }),
     metadata: { backend: backend.id, release: releaseSha },
+    ...(revive ? { revive: true } : {}),
   });
-  await registry.registerOrHeartbeat(heartbeatInput());
+  const initialRecord = await registry.registerOrHeartbeat(heartbeatInput());
+  if (initialRecord.status !== 'active') {
+    throw new Error(`Worker ${workerId} 启动注册返回非 active 状态（${initialRecord.status}），拒绝在已被回收/停机状态下运行。`);
+  }
   log({ event: 'worker.registered', workerId, host, pid, capabilities, maxConcurrency, releaseSha });
 
   const drain = new AbortController();
@@ -1241,6 +1248,82 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   let failed = 0;
   let abandoned = 0;
   let drainTimer: ReturnType<typeof setTimeout> | undefined;
+  const slotCount = Math.max(1, maxConcurrency);
+  let activeSlots = slotCount;
+  let faultReason: string | undefined;
+  const MAX_CONSECUTIVE_REVIVE_FAILURES = 3;
+  let consecutiveReviveFailures = 0;
+  let reviveInFlight: Promise<boolean> | null = null;
+
+  function triggerFault(reason: string): void {
+    if (faultReason) return;
+    faultReason = reason;
+    log({ event: 'worker.faulted', workerId, reason });
+    force.abort(new Error(reason));
+  }
+
+  /**
+   * Round 4 P1-2b：进程内自愈重注册。
+   * 当存活 Worker 因瞬态 DB 抖动在库中被超时回收为 `stopped`（非本进程主动排水/强停，也非外部 `draining`），
+   * 优先调用 `registerOrHeartbeat({ revive: true })` 就地恢复为 `active` 继续领单，避免退出连坐关停 API 及同机其他 Worker；
+   * 仅当连续自愈重注册失败达到上限（3 次）时才触发 `triggerFault`。
+   */
+  function attemptSelfRevive(source: 'heartbeat' | 'keepalive'): Promise<boolean> {
+    if (drain.signal.aborted || force.signal.aborted) return Promise.resolve(false);
+    if (reviveInFlight) return reviveInFlight;
+    const run = (async () => {
+      try {
+        const revived = await registry.registerOrHeartbeat(heartbeatInput(true));
+        if (drain.signal.aborted || force.signal.aborted) return false;
+        if (revived.status === 'active') {
+          consecutiveReviveFailures = 0;
+          log({ event: 'worker.self_revived', workerId, source });
+          return true;
+        }
+        if (revived.status === 'draining' || (revived.status === 'stopped' && revived.metadata._drainRequested === true)) {
+          consecutiveReviveFailures = 0;
+          log({ event: 'worker.remote_drain_detected', workerId, source });
+          requestDrain();
+          return false;
+        }
+        consecutiveReviveFailures += 1;
+        log({
+          event: 'worker.revive_failed',
+          workerId,
+          source,
+          attempt: consecutiveReviveFailures,
+          maxAttempts: MAX_CONSECUTIVE_REVIVE_FAILURES,
+          status: revived.status,
+        });
+        if (consecutiveReviveFailures >= MAX_CONSECUTIVE_REVIVE_FAILURES) {
+          triggerFault(
+            `Worker ${workerId} 连续 ${consecutiveReviveFailures} 次自愈重注册仍处于非 active 状态（${revived.status}），触发故障退出。`,
+          );
+        }
+        return false;
+      } catch (error) {
+        if (drain.signal.aborted || force.signal.aborted) return false;
+        consecutiveReviveFailures += 1;
+        const reason = String((error as Error)?.message ?? error);
+        log({
+          event: 'worker.revive_failed',
+          workerId,
+          source,
+          attempt: consecutiveReviveFailures,
+          maxAttempts: MAX_CONSECUTIVE_REVIVE_FAILURES,
+          reason,
+        });
+        if (consecutiveReviveFailures >= MAX_CONSECUTIVE_REVIVE_FAILURES) {
+          triggerFault(`Worker ${workerId} 连续 ${consecutiveReviveFailures} 次自愈重注册失败（${reason}），触发故障退出。`);
+        }
+        return false;
+      } finally {
+        reviveInFlight = null;
+      }
+    })();
+    reviveInFlight = run;
+    return run;
+  }
 
   function requestDrain(): void {
     if (drain.signal.aborted) return;
@@ -1264,7 +1347,26 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   }
 
   const heartbeatTimer = setInterval(() => {
-    void registry.registerOrHeartbeat(heartbeatInput()).catch(error => {
+    if (activeSlots <= 0 || force.signal.aborted) return;
+    void registry.registerOrHeartbeat(heartbeatInput()).then(record => {
+      // Round 4 P1-2b：若本 Worker 在 DB 中因超时抖动被回收为 stopped（非本进程主动排水/强停），
+      // 先执行进程内自愈重注册（revive: true）原地恢复 active，不连坐关停 API 与其他 Worker；
+      // 仅在连续自愈失败达上限（3 次）时才触发 faulted 退出。
+      if (record.status === 'active') {
+        consecutiveReviveFailures = 0;
+      } else if (record.status === 'stopped') {
+        if (!drain.signal.aborted && !force.signal.aborted) {
+          void attemptSelfRevive('heartbeat');
+        }
+      } else if (record.status === 'draining') {
+        if (!drain.signal.aborted) {
+          log({ event: 'worker.remote_drain_detected', workerId });
+          requestDrain();
+        }
+      } else if (!drain.signal.aborted && !force.signal.aborted) {
+        triggerFault(`Worker ${workerId} 心跳检测到非预期状态（${String(record.status)}），触发故障退出。`);
+      }
+    }).catch(error => {
       // 心跳失败不中止在途执行（租约续期由 `tasks.renew` 独立维持），但必须可见。
       log({ event: 'worker.heartbeat_failed', workerId, reason: String((error as Error)?.message ?? error) });
     });
@@ -1280,10 +1382,19 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   const keepaliveMs = Math.max(1000, Math.min(10_000, Math.floor(staleAfterMs / 3)));
   let keepaliveStopped = false;
   const keepaliveTimer = setInterval(() => {
-    if (keepaliveStopped) return;
+    if (keepaliveStopped || activeSlots <= 0 || force.signal.aborted) return;
     void registry.heartbeat(workerId).then(alive => {
-      // 记录已被停机（本进程排水收尾或他人回收）：停止保活，绝不复活。
-      if (!alive) keepaliveStopped = true;
+      // 若轻量保活发现记录已变 stopped：非本进程主动排水/强停时先尝试进程内自愈重注册，
+      // 恢复后继续保持轻量保活；仅在主动停机或连续自愈失败超限时停止。
+      if (!alive) {
+        if (drain.signal.aborted || force.signal.aborted) {
+          keepaliveStopped = true;
+        } else {
+          void attemptSelfRevive('keepalive');
+        }
+      } else {
+        consecutiveReviveFailures = 0;
+      }
     }).catch(error => {
       log({ event: 'worker.keepalive_failed', workerId, reason: String((error as Error)?.message ?? error) });
     });
@@ -1308,73 +1419,156 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   const sleep = (ms: number, signal: AbortSignal) =>
     pause(ms, undefined, { signal }).catch(() => undefined);
 
-  // 一个领取—执行循环。排水信号只阻止**领取**，在途执行继续跑完。
+  /**
+   * 幂等回执落库（有界指数退避重试，绝不将成功 output 覆盖为 error，也绝不因 DB 瞬断杀死槽位循环）。
+   */
+  async function persistFinishWithRetry(
+    claim: Claim,
+    payload: { output: Awaited<ReturnType<ExecutionBackend['execute']>> } | { error: string },
+  ): Promise<{ ok: true; wrote: boolean } | { ok: false; lastError: unknown }> {
+    const maxAttempts = 3;
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        const wrote = await tasks.finish(claim, payload);
+        return { ok: true, wrote };
+      } catch (error) {
+        lastError = error;
+        log({
+          event: 'worker.finish_retry',
+          workerId,
+          stepId: claim.stepId,
+          key: claim.key,
+          attempt,
+          maxAttempts,
+          kind: 'output' in payload ? 'output' : 'error',
+          reason: String((error as Error)?.message ?? error),
+        });
+        if (attempt < maxAttempts && !force.signal.aborted) {
+          await sleep(100 * (2 ** (attempt - 1)), force.signal);
+        }
+      }
+    }
+    log({
+      event: 'worker.finish_persist_failed',
+      workerId,
+      stepId: claim.stepId,
+      key: claim.key,
+      kind: 'output' in payload ? 'output' : 'error',
+      reason: String((lastError as Error)?.message ?? lastError),
+    });
+    return { ok: false, lastError };
+  }
+
+  // 一个领取—执行循环。排水信号只阻止**领取**，在途执行继续跑完；
+  // 任何瞬态 DB/网络异常都不得让槽位静默退出，仅在显式排水或强制停止时退出。
   async function loop(): Promise<void> {
-    while (!drain.signal.aborted && !force.signal.aborted) {
-      let claim: Claim | null;
-      try {
-        claim = await registry.claimFairStep({ workerId, leaseMs });
-      } catch (error) {
-        log({ event: 'worker.claim_failed', workerId, reason: String((error as Error)?.message ?? error) });
-        await sleep(400, force.signal);
-        continue;
-      }
-      if (!claim) {
-        // 真的没单才抖动；错误重试路径保持固定 400ms（见 claimIdleDelayMs 的说明）。
-        await sleep(claimIdleDelayMs(), force.signal);
-        continue;
-      }
-      claimed += 1;
-      const stale = new AbortController();
-      const lease = new AbortController();
-      const renewing = (async () => {
-        while (!lease.signal.aborted) {
-          await sleep(Math.max(1, Math.floor(leaseMs / 3)), lease.signal);
-          if (lease.signal.aborted) return;
-          if (!await tasks.renew(claim!, leaseMs)) {
-            stale.abort(new Error('步骤租约已被他人接管。'));
-            return;
+    let consecutiveFinishFailures = 0;
+    try {
+      while (!drain.signal.aborted && !force.signal.aborted) {
+        let claim: Claim | null;
+        try {
+          claim = await registry.claimFairStep({ workerId, leaseMs });
+        } catch (error) {
+          log({ event: 'worker.claim_failed', workerId, reason: String((error as Error)?.message ?? error) });
+          await sleep(400, force.signal);
+          continue;
+        }
+        if (!claim) {
+          // 真的没单才抖动；错误重试路径保持固定 400ms（见 claimIdleDelayMs 的说明）。
+          await sleep(claimIdleDelayMs(), force.signal);
+          continue;
+        }
+        claimed += 1;
+        const stale = new AbortController();
+        const lease = new AbortController();
+        const renewing = (async () => {
+          while (!lease.signal.aborted) {
+            await sleep(Math.max(1, Math.floor(leaseMs / 3)), lease.signal);
+            if (lease.signal.aborted) return;
+            if (!await tasks.renew(claim!, leaseMs)) {
+              stale.abort(new Error('步骤租约已被他人接管。'));
+              return;
+            }
           }
-        }
-      })().catch(error => {
-        if (!lease.signal.aborted) stale.abort(error);
-      });
-      let wrote = false;
-      try {
-        const output = await backend.execute(claim, AbortSignal.any([force.signal, stale.signal]));
-        wrote = await tasks.finish(claim, { output });
-        if (wrote) completed += 1;
-      } catch (error) {
-        if (force.signal.aborted) {
-          // 强制停止绝不写伪造回执：租约到期后由既有「running 且租约过期」分支接管。
-          abandoned += 1;
-          log({ event: 'worker.step_abandoned', workerId, stepId: claim.stepId, key: claim.key });
-        } else {
-          const message = error instanceof Error ? error.message.slice(0, 400) : '步骤执行失败';
-          wrote = await tasks.finish(claim, { error: message });
-          if (wrote) failed += 1;
-        }
-      } finally {
-        lease.abort();
-        await renewing;
-        // 只有真正写了回执的领取才摘掉所有权映射：强制放弃的步骤必须保留映射，
-        // 交给 `markStopped` 的租约交还路径精确回收。
-        if (wrote) {
-          await registry.releaseStep(workerId, claim.stepId).catch(error => {
-            log({
-              event: 'worker.release_failed', workerId, stepId: claim.stepId,
-              reason: String((error as Error)?.message ?? error),
-            });
-          });
-          if (options.onStepFinished) {
-            await Promise.resolve(options.onStepFinished(claim)).catch(error => {
+        })().catch(error => {
+          if (!lease.signal.aborted) stale.abort(error);
+        });
+        let wrote = false;
+        let finishPersisted = true;
+        try {
+          // 将「步骤执行」与「回执写库」彻底解耦：执行成功后的回执写库失败绝不得覆盖为 error 回执。
+          let execResult:
+            | { ok: true; output: Awaited<ReturnType<ExecutionBackend['execute']>> }
+            | { ok: false; error: unknown };
+          try {
+            const output = await backend.execute(claim, AbortSignal.any([force.signal, stale.signal]));
+            execResult = { ok: true, output };
+          } catch (error) {
+            execResult = { ok: false, error };
+          }
+
+          if (execResult.ok) {
+            const persisted = await persistFinishWithRetry(claim, { output: execResult.output });
+            finishPersisted = persisted.ok;
+            if (persisted.ok && persisted.wrote) {
+              wrote = true;
+              completed += 1;
+            }
+          } else if (force.signal.aborted) {
+            // 强制停止绝不写伪造回执：租约到期后由既有「running 且租约过期」分支接管。
+            abandoned += 1;
+            log({ event: 'worker.step_abandoned', workerId, stepId: claim.stepId, key: claim.key });
+          } else {
+            const message = execResult.error instanceof Error ? execResult.error.message.slice(0, 400) : '步骤执行失败';
+            const persisted = await persistFinishWithRetry(claim, { error: message });
+            finishPersisted = persisted.ok;
+            if (persisted.ok && persisted.wrote) {
+              wrote = true;
+              failed += 1;
+            }
+          }
+        } finally {
+          lease.abort();
+          await renewing;
+          // 只有真正写了回执的领取才摘掉所有权映射：强制放弃或回执写库失败的步骤保留映射，
+          // 交由租约过期回收或 `markStopped` 精确回收，避免幽灵占用或伪造终态。
+          if (wrote) {
+            await registry.releaseStep(workerId, claim.stepId).catch(error => {
               log({
-                event: 'worker.trace_archive_failed', workerId, taskId: claim.taskId, stepId: claim.stepId,
+                event: 'worker.release_failed', workerId, stepId: claim.stepId,
                 reason: String((error as Error)?.message ?? error),
               });
             });
+            if (options.onStepFinished) {
+              await Promise.resolve(options.onStepFinished(claim)).catch(error => {
+                log({
+                  event: 'worker.trace_archive_failed', workerId, taskId: claim.taskId, stepId: claim.stepId,
+                  reason: String((error as Error)?.message ?? error),
+                });
+              });
+            }
           }
         }
+        if (!finishPersisted) {
+          consecutiveFinishFailures += 1;
+          const backoffMs = Math.min(5000, 400 * (2 ** Math.min(4, consecutiveFinishFailures - 1)));
+          await sleep(backoffMs, force.signal);
+        } else {
+          consecutiveFinishFailures = 0;
+        }
+      }
+    } catch (unexpectedError) {
+      log({
+        event: 'worker.slot_unexpected_exit',
+        workerId,
+        reason: String((unexpectedError as Error)?.message ?? unexpectedError),
+      });
+    } finally {
+      activeSlots = Math.max(0, activeSlots - 1);
+      if (activeSlots === 0 && !drain.signal.aborted && !force.signal.aborted) {
+        log({ event: 'worker.all_slots_exited_unexpectedly', workerId });
+        triggerFault(`Worker ${workerId} 全部消费槽位异常退出（activeSlots=0），触发故障退出。`);
       }
     }
   }
@@ -1384,7 +1578,7 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
   options.forceSignal?.addEventListener('abort', forceStop, { once: true });
   if (options.drainSignal?.aborted) requestDrain();
   if (options.forceSignal?.aborted) forceStop();
-  const runtimes = Array.from({ length: Math.max(1, maxConcurrency) }, () => loop());
+  const runtimes = Array.from({ length: slotCount }, () => loop());
   const all = Promise.all(runtimes).catch(() => undefined);
 
   const done = (async (): Promise<WorkerRunSummary> => {
@@ -1405,14 +1599,21 @@ export async function startWorkerPool(options: StartWorkerPoolOptions): Promise<
     clearTimeout(drainTimer);
     options.drainSignal?.removeEventListener('abort', requestDrain);
     options.forceSignal?.removeEventListener('abort', forceStop);
-    const stopped = await registry.markStopped(workerId);
+    const stopped = await registry.markStopped(workerId).catch(() => ({
+      workerId, status: 'stopped' as const, releasedStepCount: 0, inflight: 0,
+    }));
+    const finalStatus = faultReason ? ('faulted' as const) : ('stopped' as const);
     log({
-      event: 'worker.stopped', workerId, claimed, completed, failed,
+      event: faultReason ? 'worker.stopped_faulted' : 'worker.stopped',
+      workerId, claimed, completed, failed,
       abandoned, releasedStepCount: stopped.releasedStepCount,
+      ...(faultReason ? { faultReason } : {}),
     });
     return {
       workerId, claimed, completed, failed, abandoned,
-      releasedStepCount: stopped.releasedStepCount, status: 'stopped',
+      releasedStepCount: stopped.releasedStepCount,
+      status: finalStatus,
+      ...(faultReason ? { faultReason } : {}),
     };
   })();
 
@@ -1545,10 +1746,33 @@ async function main(): Promise<void> {
       };
       const hasDefaultT3Endpoint =
         isAbsolute(endpoint.home) && isAbsolute(endpoint.executable) && isAbsolute(endpoint.cli);
-      const snapshots = await loadWorkflowSnapshots({
+      const catalogInspection: WorkflowCatalogInspection = await inspectWorkflowCatalog({
         env: process.env,
         ...(hasDefaultT3Endpoint ? { endpoint } : {}),
       });
+      const snapshots = catalogInspection.workflows
+        .filter(item => item.enabled)
+        .map(item => item.snapshot);
+      const skippedInvalidCount = catalogInspection.skippedInvalid?.length ?? 0;
+      const catalogConfigured = Boolean(
+        catalogInspection.sharedDir || catalogInspection.localDir || process.env.AAP_CODE_DELIVERY_CATALOG?.trim(),
+      );
+      // Round 4 P0-3：只要配置/启用了工作流目录，无论 skippedInvalidCount 是否 > 0（含空目录或全部被禁用），
+      // 只要 loadedWorkflows === 0，健康探针一律 fail-closed 返回 503！
+      const workflowCatalogHealth = catalogConfigured && snapshots.length === 0
+        ? {
+            ok: false,
+            loadedCount: 0,
+            skippedInvalidCount,
+            reason: skippedInvalidCount > 0
+              ? `工作流目录全部拒载导致零可用工作流（跳过 ${skippedInvalidCount} 项无效定义），请检查工作流配置。`
+              : '工作流目录已配置但未加载到任何可用工作流（目录为空或全部被禁用），请检查工作流目录配置。',
+          }
+        : {
+            ok: true,
+            loadedCount: snapshots.length,
+            skippedInvalidCount,
+          };
       const deliveryEnabled = process.env.AAP_CODE_DELIVERY_ENABLED === '1';
       const deliveryRoot = process.env.AAP_CODE_DELIVERY_REPO
         || process.env.AAP_CODE_REPO_ROOT
@@ -1570,6 +1794,7 @@ async function main(): Promise<void> {
             accepts: acceptsDeliveryInput,
           })),
           workers,
+          workflowCatalogHealth,
           observabilityPool: pool,
           ...(opsToken === undefined ? {} : { opsToken }),
         });
@@ -1663,7 +1888,9 @@ async function main(): Promise<void> {
             : {}),
         });
         const summary = await runtime.done;
-        if (managed && process.env.AAP_SERVICE_INSTANCE_ID
+        if (summary.status === 'faulted') {
+          process.exitCode = 1;
+        } else if (managed && process.env.AAP_SERVICE_INSTANCE_ID
           && (summary.abandoned > 0 || forceWorkerStop.signal.aborted)) {
           process.exitCode = 1;
         }

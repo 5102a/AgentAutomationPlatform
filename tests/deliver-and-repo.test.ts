@@ -1187,16 +1187,19 @@ test('aap deliver --resume-from CLI：JSON 回执带 resumedNodes，非法文件
     const planPath = join(workDir, 'plan.json');
     await writeFile(planPath, JSON.stringify(plan), 'utf8');
 
-    // 上一轮结果：core 已交付
+    // 上一轮结果：core 已交付（完整顶层 repository/baseCommit 元数据）
     const prevPath = join(workDir, 'prev-result.json');
     await writeFile(prevPath, JSON.stringify({
       title: 'CLI 断点续跑',
+      repository: 'cli-resume-demo',
+      baseCommit: baseSha,
       ok: true,
       nodes: [{
         id: 'core',
         title: '核心模块',
         status: 'delivered',
         ok: true,
+        workflow: 'agent.code-quick-fix.v1',
         taskId: '00000000-0000-4000-8000-0000000009aa',
         candidateSha: coreSha,
         changedFiles: ['core.mjs'],

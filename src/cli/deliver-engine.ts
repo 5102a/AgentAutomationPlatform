@@ -9,6 +9,7 @@ import {
 import { detectWorkspaceContext, type DetectedWorkspaceContext } from './commands/run.ts';
 import { registerRepository } from '../delivery/repo-registry.ts';
 import {
+  computeDeliverNodeSpecDigest,
   MAX_DELIVER_RETRIES,
   normalizeEscalationWorkflows,
   normalizeRetries,
@@ -19,12 +20,13 @@ import {
   type IntegrationResult,
 } from './deliver-types.ts';
 import { integrateDeliverResults } from './deliver-integrate.ts';
-import { buildDeliverRetryHint, createNodeRunner } from './deliver-execute.ts';
+import { buildDeliverRetryHint, createNodeRunner, type ResumeOriginMeta } from './deliver-execute.ts';
 
 // 向后兼容：历史调用方与测试只从 `deliver-engine.ts` 引入，这里原样转出拆分后的全部公开面，
 // 保证 `commands/deliver.ts`、`commands/presets.ts`、`trace-plan.ts`、`tests/deliver-and-repo.test.ts`
 // 的既有 import 零改动。
 export {
+  computeDeliverNodeSpecDigest,
   MAX_DELIVER_RETRIES,
   type DeliverExecutionResult,
   type DeliverNodeResult,
@@ -33,7 +35,7 @@ export {
   type IntegrationResult,
   type VerifyCommandResult,
 } from './deliver-types.ts';
-export type { DeliverNodeRunnerDeps, DeliverableExtractor } from './deliver-execute.ts';
+export type { DeliverNodeRunnerDeps, DeliverableExtractor, ResumeOriginMeta } from './deliver-execute.ts';
 export { buildDeliverRetryHint } from './deliver-execute.ts';
 export { integrateDeliverResults } from './deliver-integrate.ts';
 export { formatDeliverReportMarkdown, writeDeliverReportFile } from './deliver-report.ts';
@@ -201,6 +203,15 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
   return { plan, order };
 }
 
+const RESUME_ORIGIN_META = new WeakMap<ReadonlyMap<string, DeliverNodeResult>, ResumeOriginMeta>();
+
+/** 读取 `loadResumeNodes` 附着在返回 Map 上的来源仓库/基线元信息。 */
+export function getResumeOriginMeta(
+  resumeNodes: ReadonlyMap<string, DeliverNodeResult> | undefined,
+): ResumeOriginMeta | undefined {
+  return resumeNodes ? RESUME_ORIGIN_META.get(resumeNodes) : undefined;
+}
+
 /** 可断点复用的节点终态：只有真正交付完成的节点才允许跳过派单。 */
 const RESUMABLE_STATUSES: ReadonlySet<string> = new Set(['delivered', 'review']);
 
@@ -210,6 +221,9 @@ const RESUMABLE_STATUSES: ReadonlySet<string> = new Set(['delivered', 'review'])
  * 只接受 `ok === true` 且终态为 `delivered` / `review` 的节点；`failed` / `rejected` /
  * `skipped` / `error` / `dry-run` 以及 `ok=false` 的节点一律不进入重用集合，下一轮会重新执行。
  *
+ * 同时提取顶层 `repository` / `repoRoot` / `baseCommit` 元数据与节点级 `specDigest`，
+ * 供执行层严格校验复用契约，防止跨仓库、跨基线或修改 goal 后错误复用旧产物。
+ *
  * 结构不合法（不是 JSON 对象、缺 `nodes` 数组）时抛错，由 CLI 转成用法错误（exit=2），
  * 避免把「读错文件」静默当成「没有可复用节点」而整单重跑。
  */
@@ -217,9 +231,23 @@ export function loadResumeNodes(prevResult: unknown): Map<string, DeliverNodeRes
   if (!prevResult || typeof prevResult !== 'object' || Array.isArray(prevResult)) {
     throw new Error('上一轮交付结果必须是 JSON 对象（即 aap deliver --json 的完整回执）。');
   }
-  const nodes = (prevResult as Record<string, unknown>).nodes;
+  const top = prevResult as Record<string, unknown>;
+  const nodes = top.nodes;
   if (!Array.isArray(nodes)) {
     throw new Error('上一轮交付结果缺少 nodes 数组，无法识别可复用节点。');
+  }
+  if (top.repository !== undefined && (typeof top.repository !== 'string' || !top.repository.trim())) {
+    throw new Error('上一轮交付结果的 repository 字段格式无效。');
+  }
+  if (top.repoRoot !== undefined && (typeof top.repoRoot !== 'string' || !top.repoRoot.trim())) {
+    throw new Error('上一轮交付结果的 repoRoot 字段格式无效。');
+  }
+  if (
+    top.baseCommit !== undefined
+    && top.baseCommit !== null
+    && (typeof top.baseCommit !== 'string' || !/^[a-f0-9]{40}$/i.test(top.baseCommit.trim()))
+  ) {
+    throw new Error('上一轮交付结果的 baseCommit 字段格式无效（须为 40 位十六进制 SHA 或 null）。');
   }
 
   const resumeNodes = new Map<string, DeliverNodeResult>();
@@ -253,8 +281,22 @@ export function loadResumeNodes(prevResult: unknown): Map<string, DeliverNodeRes
       ...(typeof n.attempts === 'number' && Number.isSafeInteger(n.attempts) && n.attempts > 0
         ? { attempts: n.attempts }
         : {}),
+      ...(typeof n.specDigest === 'string' && /^[a-f0-9]{64}$/i.test(n.specDigest.trim())
+        ? { specDigest: n.specDigest.trim().toLowerCase() }
+        : {}),
     });
   }
+
+  const originMeta: ResumeOriginMeta = {
+    ...(typeof top.repository === 'string' && top.repository.trim() ? { repository: top.repository.trim() } : {}),
+    ...(typeof top.repoRoot === 'string' && top.repoRoot.trim() ? { repoRoot: top.repoRoot.trim() } : {}),
+    ...(top.baseCommit === null
+      ? { baseCommit: null }
+      : typeof top.baseCommit === 'string' && top.baseCommit.trim()
+        ? { baseCommit: top.baseCommit.trim().toLowerCase() }
+        : {}),
+  };
+  RESUME_ORIGIN_META.set(resumeNodes, originMeta);
   return resumeNodes;
 }
 
@@ -313,6 +355,7 @@ export async function executeDeliverPlan(
   const remaining = new Set(order);
   const running = new Set<string>();
   const allMatchedMemoryIds = new Set<string>();
+  const resumeOriginMeta = dryRun ? undefined : getResumeOriginMeta(options.resumeNodes);
 
   const runNode = createNodeRunner({
     ctx,
@@ -321,6 +364,8 @@ export async function executeDeliverPlan(
     workflows,
     nodeMap,
     prevResultMap,
+    ...(resumeOriginMeta ? { resumeOriginMeta } : {}),
+    integrate: options.integrate ?? false,
     resultMap,
     detailMap,
     matchedMemoryIds: allMatchedMemoryIds,

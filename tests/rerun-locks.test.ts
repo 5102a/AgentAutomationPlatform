@@ -25,7 +25,7 @@ function jsonlCapabilities(artifactDir: string): Map<string, Capability> {
     const body = JSON.stringify({ input: claim.input, version: claim.version });
     await writeFile(join(artifactDir, file), body, 'utf8');
     return {
-      file, mime: 'application/json', size: Buffer.byteLength(body),
+      artifactId: file, file, mime: 'application/json', size: Buffer.byteLength(body),
       sha256: createHash('sha256').update(body).digest('hex'),
     };
   }]]);

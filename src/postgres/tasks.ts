@@ -33,6 +33,16 @@ function goalData(goal?: GoalSpec | null): JsonObject {
 
 export class TaskConflict extends Error {}
 export class TaskMissing extends Error {}
+/**
+ * 当 `replan(..., { requireIdle: true })` 在任务行锁事务内检测到仍有活跃租约的 running 步骤时抛出，
+ * 供 `PgRerun` 原子识别并跳过 `in-flight` 节点，彻底消灭检查与重规划之间的 TOCTOU 窗口。
+ */
+export class TaskBusyError extends TaskConflict {
+  constructor(message = '任务当前仍有活跃执行中的步骤，拒绝原子重规划。') {
+    super(message);
+    this.name = 'TaskBusyError';
+  }
+}
 
 /**
  * 允许主动取消的状态。
@@ -116,6 +126,21 @@ export const DELIVERY_READY = `
       AND sibling.id<>s.id
       AND sibling.output->'deliveryAttempt'->>'status'='waiting_for_user'
   ))`;
+export const QUORUM_READY = `
+  (s.capability NOT LIKE '${COMPOSED_CAPABILITY}%' OR NOT EXISTS (
+    SELECT 1 FROM plans qp,
+      LATERAL jsonb_array_elements(COALESCE(qp.input->'${SNAPSHOT_KEY}'->'nodes', '[]'::jsonb)) AS qn
+    WHERE qp.task_id=s.task_id AND qp.version=s.version
+      AND qn->>'key' = s.key
+      AND qn ? 'minRequiredNeeds'
+      AND (
+        SELECT count(*)::int FROM dependencies qd JOIN steps qu ON qu.id=qd.upstream_id
+        WHERE qd.step_id=s.id
+          AND qu.status = 'done'
+          AND COALESCE(qu.output->>'workflowBranchSkipped','false') <> 'true'
+          AND COALESCE(qu.output->>'workflowBranchFailedTolerated','false') <> 'true'
+      ) < (qn->>'minRequiredNeeds')::int
+  ))`;
 const runnable = `
   (s.status='queued' OR (s.status='running' AND s.lease_until <= clock_timestamp()))
   AND ${DELIVERY_READY}
@@ -123,6 +148,7 @@ const runnable = `
     SELECT 1 FROM dependencies d JOIN steps u ON u.id=d.upstream_id
     WHERE d.step_id=s.id AND u.status <> 'done'
   )
+  AND ${QUORUM_READY}
   AND NOT EXISTS (
     -- 延期闸门：被延期的步骤在它等着的子任务落定前不得被重新领取，否则会空转。
     -- 普通交付要求通过验收。自举内部交接仍可使用已完成全部步骤的 review 回执。
@@ -378,12 +404,26 @@ export class PgTasks implements WorkQueue {
   }
 
   async replan(id: string, expectedVersion: number, workflow: Workflow,
-    revise: (previous: JsonObject) => JsonObject, upstreams?: readonly TaskUpstream[], goal?: GoalSpec) {
+    revise: (previous: JsonObject) => JsonObject, upstreams?: readonly TaskUpstream[], goal?: GoalSpec,
+    options?: { readonly requireIdle?: boolean }) {
     return this.transaction(async db => {
       await db.query(`SELECT pg_advisory_xact_lock(${GRAPH_LOCK})`);
       const task = await lockTask(db, id);
       if (task.version !== expectedVersion || task.status === 'delivered') {
         throw new TaskConflict('任务版本已变化或任务已交付。');
+      }
+      if (options?.requireIdle) {
+        // 终轮收口 #5：在持有任务行锁的同时对所有 status='running' 步骤行加 FOR UPDATE 锁，
+        // 阻塞等待并发未提交的 renew() 事务完成后再判断 lease_until，彻底消灭续租与重规划竞态！
+        const { rows: runningRows } = await db.query<{ live: boolean }>(`
+          SELECT (lease_until > clock_timestamp()) AS live
+          FROM steps
+          WHERE task_id=$1 AND version=$2 AND status='running'
+          FOR UPDATE
+        `, [id, task.version]);
+        if (runningRows.some(row => row.live)) {
+          throw new TaskBusyError();
+        }
       }
       if (task.workflow !== workflow.key) throw new TaskConflict('当前版本缺少原计划的工作流。');
       const { rows: [previous] } = await db.query<StoredPlan>(
@@ -670,7 +710,7 @@ export class PgTasks implements WorkQueue {
     const attempt = output.deliveryAttempt as unknown as DeliveryAttempt;
     const pause = attempt?.status === 'waiting_for_user' || attempt?.status === 'reconciling';
     if (!pause && receipt?.verdict !== 'needs_rework' && receipt?.verdict !== 'failed') return null;
-    if (task.version !== claim.version || task.status !== 'running' || (await db.query(`
+    if (task.version !== claim.version || (task.status !== 'running' && task.status !== 'queued') || (await db.query(`
       SELECT 1 FROM steps WHERE id=$1 AND task_id=$2 AND version=$3 AND attempt=$4
         AND status='running' AND lease_until>clock_timestamp() FOR UPDATE
     `, [claim.stepId, task.id, claim.version, claim.attempt])).rowCount !== 1) {
@@ -679,7 +719,15 @@ export class PgTasks implements WorkQueue {
     }
     if (pause) {
       await db.query("UPDATE steps SET status='queued',output=$2,lease_until=NULL WHERE id=$1", [claim.stepId, output]);
-      await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [task.id]);
+      // 红蓝对抗加固（漏洞 #1）：仅当同版本不再有其他在途 running 步骤时，才把任务回退为 queued，
+      // 防止并发兄弟节点进入 reconciling 时误改 tasks.status 导致正在运行的兄弟节点完成回执被判为 late_receipt。
+      const { rows: [otherRunning] } = await db.query(
+        "SELECT 1 FROM steps WHERE task_id=$1 AND version=$2 AND id<>$3 AND status='running' AND lease_until>clock_timestamp() LIMIT 1",
+        [task.id, claim.version, claim.stepId],
+      );
+      if (!otherRunning) {
+        await db.query("UPDATE tasks SET status='queued' WHERE id=$1", [task.id]);
+      }
       await event(db, task.id, claim.version, 'delivery.' + attempt.status, {
         stage: claim.key, attemptId: attempt.id, ...(receipt ? { receipt: output.receipt! } : {}),
       });
@@ -779,41 +827,83 @@ export class PgTasks implements WorkQueue {
     const dependents = snapshot.nodes.filter(node => node.needs.includes(failedKey));
     if (dependents.length === 0) return false;
     if (dependents.some(dep => dep.minRequiredNeeds === undefined)) return false;
-    const { rows } = await db.query<{ key: string; status: string; tolerated: boolean }>(`
-      SELECT key, status, COALESCE((output->>'workflowBranchFailedTolerated')::boolean, false) AS tolerated
+    const { rows } = await db.query<{ key: string; status: string; tolerated: boolean; branch_skipped: boolean }>(`
+      SELECT key, status,
+        COALESCE((output->>'workflowBranchFailedTolerated')::boolean, false) AS tolerated,
+        COALESCE((output->>'workflowBranchSkipped')::boolean, false) AS branch_skipped
       FROM steps WHERE task_id=$1 AND version=$2
     `, [task.id, task.version]);
     const byKey = new Map(rows.map(row => [row.key, row]));
     for (const dep of dependents) {
-      let failedCount = 0;
+      let unavailableCount = 0;
       for (const need of dep.needs) {
         if (need === failedKey) {
-          failedCount += 1;
+          unavailableCount += 1;
           continue;
         }
         const row = byKey.get(need);
-        if (!row || row.status === 'failed' || row.tolerated) {
-          failedCount += 1;
+        if (!row || row.status === 'failed' || row.tolerated || row.branch_skipped) {
+          unavailableCount += 1;
         }
       }
-      const possibleOk = dep.needs.length - failedCount;
+      const possibleOk = dep.needs.length - unavailableCount;
       if (possibleOk < dep.minRequiredNeeds!) return false;
     }
     return true;
   }
 
-  private async recordBranchSkips(db: PoolClient, task: TaskRow, snapshot: WorkflowSnapshot) {
+  private async recordBranchSkips(db: PoolClient, task: TaskRow, snapshot: WorkflowSnapshot): Promise<boolean> {
     const { rows } = await db.query<{ key: string; receipt: StageReceipt }>(`
       SELECT key,output->'receipt' AS receipt FROM steps
       WHERE task_id=$1 AND version=$2 AND status='done' AND output->'receipt' IS NOT NULL
     `, [task.id, task.version]);
     const keys = skippedNodes(snapshot, new Map(rows.map(row => [row.key, row.receipt])));
-    if (!keys.length) return;
+    if (!keys.length) return false;
     const { rows: skipped } = await db.query<{ key: string; id: string }>(`
       UPDATE steps SET status='done',output='{"workflowBranchSkipped":true}'::jsonb WHERE task_id=$1 AND version=$2
         AND key=ANY($3::text[]) AND status='queued' RETURNING id,key
     `, [task.id, task.version, keys]);
     for (const step of skipped) await event(db, task.id, task.version, 'step.skipped', { key: step.key, stepId: step.id });
+
+    // Round 3 补充 #7：业务分叉跳过（workflowBranchSkipped）同样可能导致下游汇合节点的可用上游数低于
+    // minRequiredNeeds 法定数；此处检查受影响汇合节点，一旦不可能满足法定数，立即 failTask 止损，
+    // 防止汇合节点被永远挂起或在非法法定数下错误执行。
+    if (skipped.length > 0) {
+      const skippedKeySet = new Set(skipped.map(s => s.key));
+      const { rows: allSteps } = await db.query<{
+        id: string; key: string; status: string; tolerated: boolean; branch_skipped: boolean;
+      }>(`
+        SELECT id, key, status,
+          COALESCE((output->>'workflowBranchFailedTolerated')::boolean, false) AS tolerated,
+          COALESCE((output->>'workflowBranchSkipped')::boolean, false) AS branch_skipped
+        FROM steps WHERE task_id=$1 AND version=$2
+      `, [task.id, task.version]);
+      const byKey = new Map(allSteps.map(row => [row.key, row]));
+      for (const node of snapshot.nodes) {
+        if (node.minRequiredNeeds === undefined) continue;
+        if (!node.needs.some(need => skippedKeySet.has(need))) continue;
+        const nodeStep = byKey.get(node.key);
+        if (!nodeStep || nodeStep.branch_skipped || nodeStep.status === 'done' || nodeStep.status === 'failed') continue;
+        let unavailableCount = 0;
+        for (const need of node.needs) {
+          const upstream = byKey.get(need);
+          if (!upstream || upstream.status === 'failed' || upstream.tolerated || upstream.branch_skipped) {
+            unavailableCount += 1;
+          }
+        }
+        const possibleOk = node.needs.length - unavailableCount;
+        if (possibleOk < node.minRequiredNeeds) {
+          const quorumErr = `汇合节点 ${node.key} 剩余可用上游（${possibleOk}）低于最小法定数 minRequiredNeeds=${node.minRequiredNeeds}，任务终止。`;
+          await db.query("UPDATE steps SET status='failed', error=$2, lease_until=NULL WHERE id=$1", [nodeStep.id, quorumErr]);
+          await event(db, task.id, task.version, 'step.failed', {
+            key: node.key, stepId: nodeStep.id, error: quorumErr, quorumUnsatisfied: true,
+          });
+          await failTask(db, task, { id: nodeStep.id, key: node.key }, ABORTED_STEP_ERROR);
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   async finish(claim: Claim, result: { output: JsonObject } | { error: string }) {
@@ -846,10 +936,19 @@ export class PgTasks implements WorkQueue {
         : tolerateFailure
           ? { workflowBranchSkipped: true, workflowBranchFailedTolerated: true, toleratedError: result.error }
           : null;
-      const updated = task.version === claim.version && task.status === 'running' && (await db.query(`
-        UPDATE steps SET status=$4, output=$5, error=$6, lease_until=NULL
+      // Round 4 P1-1：
+      // - 正常完成（completed）：写入新 output；
+      // - 容错失败（tolerateFailure）：使用 SQL JSONB 合并 `COALESCE(output, '{}'::jsonb) || $5::jsonb`，
+      //   完整保留步骤已有 checkpoint（如 deliveryAttempt / verifiedOutput）并叠加容错跳过标记；
+      // - 失败（!completed && !tolerateFailure）：保留已有 output checkpoint（绝不擦除为 NULL）。
+      const updated = task.version === claim.version && (task.status === 'running' || task.status === 'queued') && (await db.query(`
+        UPDATE steps SET status=$4, output=CASE
+          WHEN $7 THEN $5::jsonb
+          WHEN $8 THEN COALESCE(output, '{}'::jsonb) || $5::jsonb
+          ELSE COALESCE(output, $5::jsonb)
+        END, error=$6, lease_until=NULL
         WHERE id=$1 AND attempt=$2 AND task_id=$3 AND status='running' AND lease_until>clock_timestamp()
-      `, [claim.stepId, claim.attempt, task.id, nextStatus, nextOutput, completed ? null : result.error])).rowCount === 1;
+      `, [claim.stepId, claim.attempt, task.id, nextStatus, nextOutput, completed ? null : result.error, completed, tolerateFailure])).rowCount === 1;
       if (!updated) {
         await event(db, task.id, claim.version, 'step.late_receipt', data);
         return false;
@@ -871,7 +970,8 @@ export class PgTasks implements WorkQueue {
             const target = branchTarget(node, receipt?.deliveryPath);
             if (!target || receipt.verdict !== 'passed') throw new Error('分流回执缺少唯一的已通过业务分支。');
             await event(db, task.id, claim.version, 'delivery.branch_selected', { from: node.key, to: target, path: receipt.deliveryPath! });
-            await this.recordBranchSkips(db, task, snapshot);
+            const quorumFailed = await this.recordBranchSkips(db, task, snapshot);
+            if (quorumFailed) return true;
           }
         }
         const { rows: [pending] } = await db.query(
