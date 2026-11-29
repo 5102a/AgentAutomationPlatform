@@ -103,6 +103,8 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
     path.join(MODULE_ROOT, 'bin', `${platform}-${process.arch}`, binName),
     path.join(MODULE_ROOT, 'helper', 'target', 'release', binName),
     path.join(MODULE_ROOT, 'helper', 'target', 'debug', binName),
+    ...(config?.stateDir ? [path.join(config.stateDir, 'bin', `${platform}-${process.arch}`, binName)] : []),
+    ...(platform === 'darwin' ? [path.join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName)] : []),
   ];
 
   for (const candidate of candidates) {
