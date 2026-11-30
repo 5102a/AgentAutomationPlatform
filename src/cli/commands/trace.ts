@@ -393,15 +393,25 @@ async function readMcpIndexTraces(
     const summary = typeof item.goal === 'string'
       ? item.goal
       : (typeof item.summary === 'string' ? item.summary : tool);
+    const errSummary = typeof item.errorSummary === 'string' && item.errorSummary.trim()
+      ? item.errorSummary.trim()
+      : (typeof item.error === 'string' && item.error.trim() ? item.error.trim() : '');
     const errText = typeof item.errorCode === 'string'
-      ? `${item.errorCode}${typeof item.error === 'string' ? `: ${item.error}` : ''}`
-      : (typeof item.error === 'string' ? item.error : '');
+      ? `${item.errorCode}${errSummary ? `: ${errSummary}` : ''}`
+      : errSummary;
+    // 兼容三类 MCP 索引时间戳与耗时字段：Browser Use 写 time/elapsedMs，Computer Use 写 ts/totalMs，通用/测试写 at/durationMs
     const recordedAt = typeof item.at === 'string'
       ? item.at
-      : (typeof item.updatedAt === 'string' ? item.updatedAt : (typeof item.createdAt === 'string' ? item.createdAt : ''));
+      : (typeof item.time === 'string'
+        ? item.time
+        : (typeof item.ts === 'string'
+          ? item.ts
+          : (typeof item.updatedAt === 'string' ? item.updatedAt : (typeof item.createdAt === 'string' ? item.createdAt : ''))));
     const elapsedMs = typeof item.elapsedMs === 'number'
       ? item.elapsedMs
-      : (typeof item.durationMs === 'number' ? item.durationMs : 0);
+      : (typeof item.totalMs === 'number'
+        ? item.totalMs
+        : (typeof item.durationMs === 'number' ? item.durationMs : 0));
     records.push({
       file: indexPath,
       runId: id,

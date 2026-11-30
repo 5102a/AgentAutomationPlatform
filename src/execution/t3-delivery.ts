@@ -365,7 +365,14 @@ export function codeDeliveryCapabilities(options: {
       }
       return reconciling(reason, { unknownCount });
     };
-    // P2 墙钟看门狗前置检查：仅对已真正启动线程（threadId 存在）的在途阶段校验超时，避免把 git worktree 准备工作误判为模型卡死
+    // P2 墙钟看门狗前置检查：同时覆盖已启动 threadId 与无 threadId 反复重入超过上限的场景，防止租约重入风暴（如 73 次空转）
+    const maxStageReentries = 40;
+    if (claim.attempt > maxStageReentries && !attempt.threadId) {
+      const stormReason = `阶段 ${claim.key} 在未建立 T3 会话的情况下重入 ${claim.attempt} 次（超过上限 ${maxStageReentries}）`;
+      const switched = await failoverToNextBackup(stormReason);
+      if (switched) return switched;
+      throw new Error(`${stormReason}，已熔断并上升。`);
+    }
     if (attempt.threadId && attempt.startedAt !== undefined && Date.now() - attempt.startedAt >= maxStageDurationMs) {
       const stallReason = `阶段 ${claim.key} 运行超过墙钟上限 ${maxStageDurationMs}ms（看门狗止损）`;
       const switched = await failoverToNextBackup(stallReason);
@@ -373,8 +380,11 @@ export function codeDeliveryCapabilities(options: {
       throw new Error(`${stallReason}，且无可用备用模型，已终止并上升。`);
     }
     const base = stage === 'review' || stage === 'accept' ? candidateSha : input.baseCommit;
-    if (!base || await runGit(repoRoot, ['rev-parse', '--verify', base + '^{commit}'], { signal }) !== base) {
-      throw new Error('阶段的仓库基线或候选提交不可读。');
+    const resolvedBase = base
+      ? await runGit(repoRoot, ['rev-parse', '--verify', base + '^{commit}'], { signal }).catch(() => null)
+      : null;
+    if (!base || resolvedBase !== base) {
+      throw new Error(`阶段的仓库基线或候选提交不可读（repo=${repoRoot}, ref=${base || '<empty>'}）。请确认目标仓库存在该 commit。`);
     }
     const label = 'AAP ' + claim.key + ' ' + attempt.id;
     const workingAt = await lstat(worktree).catch(error => {

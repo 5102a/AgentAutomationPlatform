@@ -585,17 +585,27 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.equal(fallbackRes.token, 'good-oauth-token');
     assert.deepEqual(seenAuths, ['Bearer bad-pat-token', 'Bearer good-oauth-token']);
 
-    // 验证 aap trace list --source browser --json 可读取 Browser Use 统一索引
+    // 验证 aap trace list / analyze --source browser --json 可读取 Browser Use 的 time + errorSummary 字段
     const browserTracesDir = join(browserConfigDir, 'browser-recovery', 'traces');
     await mkdir(browserTracesDir, { recursive: true });
-    await writeFile(join(browserTracesDir, 'index.jsonl'), `${JSON.stringify({
-      traceId: 'tr_demo_001',
-      tool: 'browser_task',
-      status: 'completed',
-      goal: 'smoke test',
-      elapsedMs: 1200,
-      at: new Date().toISOString(),
-    })}\n`);
+    await writeFile(join(browserTracesDir, 'index.jsonl'), [
+      JSON.stringify({
+        traceId: 'tr_demo_001',
+        tool: 'browser_task',
+        ok: true,
+        elapsedMs: 1200,
+        time: new Date().toISOString(),
+      }),
+      JSON.stringify({
+        traceId: 'tr_demo_002',
+        tool: 'browser_extract',
+        ok: false,
+        elapsedMs: 850,
+        errorCode: 'BROWSER_EXTRACT_FAILED',
+        errorSummary: 'Browser went outside the site registered for this session',
+        time: new Date().toISOString(),
+      }),
+    ].join('\n') + '\n');
     const traceIo = capture();
     const traceCode = await runCli(['trace', 'list', '--source', 'browser', '--json'], {
       env: testEnv,
@@ -603,10 +613,23 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
       stderr: traceIo.stderr,
     });
     assert.equal(traceCode, 0, traceIo.err);
-    const traceJson = JSON.parse(traceIo.out) as { total: number; traces: Array<{ taskId: string; workflow: string }> };
-    assert.equal(traceJson.total, 1);
-    assert.equal(traceJson.traces[0]?.taskId, 'tr_demo_001');
-    assert.equal(traceJson.traces[0]?.workflow, 'mcp:aap_browser_use:browser_task');
+    const traceJson = JSON.parse(traceIo.out) as { total: number; traces: Array<{ taskId: string; workflow: string; recordedAt: string }> };
+    assert.equal(traceJson.total, 2);
+    assert.ok(traceJson.traces.every(t => t.recordedAt.length > 0));
+    assert.ok(traceJson.traces.some(t => t.taskId === 'tr_demo_001' && t.workflow === 'mcp:aap_browser_use:browser_task'));
+
+    const analyzeIo = capture();
+    const analyzeCode = await runCli(['trace', 'analyze', '--source', 'browser', '--days', '7', '--json'], {
+      env: testEnv,
+      stdout: analyzeIo.stdout,
+      stderr: analyzeIo.stderr,
+    });
+    assert.equal(analyzeCode, 0, analyzeIo.err);
+    const analyzeJson = JSON.parse(analyzeIo.out) as { totalTraces: number; delivered: number; failed: number; failureClusters: Array<{ sampleError: string }> };
+    assert.equal(analyzeJson.totalTraces, 2);
+    assert.equal(analyzeJson.delivered, 1);
+    assert.equal(analyzeJson.failed, 1);
+    assert.match(analyzeJson.failureClusters[0]?.sampleError ?? '', /BROWSER_EXTRACT_FAILED.*outside the site/);
   } finally {
     ghServer.close();
     nativeServer.close();

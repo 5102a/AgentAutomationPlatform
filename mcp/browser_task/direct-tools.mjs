@@ -123,6 +123,7 @@ export function registerDirectBrowserTools({
       const tabCleanup = session ? await session.finish(false).catch(() => ({ status: 'unverified' })) : undefined;
       const elapsedMs = Math.round(performance.now() - started);
       const detail = String(error.message || error);
+      const errorSummary = detail.replace(/\s+/g, ' ').trim().slice(0, 180);
       await trace?.record('task_failed', {
         tool: toolName,
         provider: selectedProviderName,
@@ -139,6 +140,7 @@ export function registerDirectBrowserTools({
           provider: selectedProviderName,
           url: safeTraceUrl(targetUrl),
           errorCode,
+          ...(errorSummary && { errorSummary }),
         }).catch(() => {});
       }
       return {
@@ -234,8 +236,7 @@ export function registerDirectBrowserTools({
       execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const tEval = performance.now();
-        const extracted = await session.page.evaluate(({ selectors: selList, limit, origins }) => {
-          if (!origins.includes(location.origin)) throw new Error('Browser went outside the site registered for this session.');
+        const extracted = await session.page.evaluate(({ selectors: selList, limit }) => {
           const title = document.title || '';
           const rawText = (document.body?.innerText || '').trim();
           const text = rawText.length > limit ? rawText.slice(0, limit) : rawText;
@@ -250,7 +251,7 @@ export function registerDirectBrowserTools({
             }));
           }
           return { title, url: location.href, text, truncated: rawText.length > limit, totalTextChars: rawText.length, matches };
-        }, { selectors, limit: maxTextChars, origins: selected.origins });
+        }, { selectors, limit: maxTextChars });
         assertAllowedPage(extracted.url, selected.origins);
         const extractMs = Math.round(performance.now() - tEval);
 

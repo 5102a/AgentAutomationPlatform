@@ -339,10 +339,17 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
   ]);
   signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
   let lastProgressAt = performance.now();
-  const touchProgress = () => { lastProgressAt = performance.now(); };
+  let hadFirstToolOrResponse = false;
+  const touchProgress = (isToolActivity = false) => {
+    lastProgressAt = performance.now();
+    if (isToolActivity) hadFirstToolOrResponse = true;
+  };
+  // 首轮冷启动（大型 SPA 首屏 snapshot + 首次模型响应）放宽至至少 40s，避免 22s-25s 误杀
+  const firstTurnGraceMs = Math.min(budget.budgetMs - 2000, Math.max(budget.idleTimeoutMs, 40_000));
   const idleWatchdog = setInterval(() => {
-    if (performance.now() - lastProgressAt >= budget.idleTimeoutMs) {
-      idleController.abort(new Error(`Browser task stalled (no progress for ${Math.round(budget.idleTimeoutMs / 1000)}s; estimated budget ${Math.round(budget.budgetMs / 1000)}s)`));
+    const threshold = hadFirstToolOrResponse ? budget.idleTimeoutMs : firstTurnGraceMs;
+    if (performance.now() - lastProgressAt >= threshold) {
+      idleController.abort(new Error(`Browser task stalled (no progress for ${Math.round(threshold / 1000)}s; estimated budget ${Math.round(budget.budgetMs / 1000)}s)`));
     }
   }, 2000);
   idleWatchdog.unref();
@@ -487,7 +494,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     let result;
     const collectEvents = async () => {
       for await (const event of task) {
-        touchProgress();
+        touchProgress(event.type === 'assistant' || event.type === 'result');
         if (event.type === 'assistant') for (const part of event.message.content) {
           if (part.type === 'tool_use' && allowedTools.includes(part.name)) {
             actions++;
@@ -627,6 +634,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
           'agent', stage === 'gateway' ? 'Check model gateway availability before retrying.'
             : 'Inspect the trace. Refresh the page evidence or use a different observed route before retrying.');
     const failedElapsedMs = Math.round(performance.now() - started);
+    const errorSummary = message.replace(/\s+/g, ' ').trim().slice(0, 180);
     await trace?.record('task_failed', { stage, error: failure.code, detail: message.slice(0, 300), elapsedMs: failedElapsedMs, browserActions: actions, tabCleanup: tabCleanup?.status }).catch(() => {});
     if (trace) {
       await appendBrowserTraceIndex(recoveryRoot, {
@@ -638,6 +646,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         url: safeTraceUrl(startUrl),
         browserActions: actions,
         errorCode: failure.code,
+        ...(errorSummary && { errorSummary }),
         stage,
       }).catch(() => {});
     }

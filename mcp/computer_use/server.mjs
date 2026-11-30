@@ -478,16 +478,28 @@ server.registerTool('desktop_task', {
       signal: extra?.signal,
     });
 
+    const ok = !result.error && result.completed !== false;
+    const errorSummary = !ok
+      ? String(result.error?.message || result.answer || (result.blocked && result.blocked !== 'none' ? `blocked:${result.blocked}` : 'task incomplete'))
+          .replace(/\s+/g, ' ')
+          .trim()
+          .slice(0, 180)
+      : undefined;
+    const errorCode = !ok
+      ? (result.error?.code || (result.blocked && result.blocked !== 'none' ? `BLOCKED_${String(result.blocked).toUpperCase()}` : (result.completed === false ? 'MAX_STEPS_OR_INCOMPLETE' : 'DESKTOP_TASK_FAILED')))
+      : undefined;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_task',
-      ok: !result.error && result.completed !== false,
+      ok,
       completed: result.completed,
       blocked: result.blocked,
       targetApp,
       goal: goal.slice(0, 120),
       steps: result.steps,
       totalMs: result.timings?.totalMs,
+      ...(errorCode && { errorCode }),
+      ...(errorSummary && { errorSummary }),
       recordingPath: result.recording?.path,
     }).catch(() => {});
 

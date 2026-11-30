@@ -39,6 +39,43 @@ function buildElevatedFocusLockAnswer(err) {
   return `${detail} Windows UIPI 阻止普通权限进程切换前台焦点或注入输入。建议先最小化/切离管理员权限窗口后重试，或改用 guideMode: "copilot" 人机协作引导模式。`;
 }
 
+// macOS 常见系统应用中英文名称映射（用户/模型传中文名如「计算器」时，open -a 需要英文 bundle 名）
+const MACOS_APP_ALIASES = new Map([
+  ['计算器', 'Calculator'],
+  ['访达', 'Finder'],
+  ['终端', 'Terminal'],
+  ['备忘录', 'Notes'],
+  ['日历', 'Calendar'],
+  ['邮件', 'Mail'],
+  ['信息', 'Messages'],
+  ['音乐', 'Music'],
+  ['照片', 'Photos'],
+  ['预览', 'Preview'],
+  ['文本编辑', 'TextEdit'],
+  ['活动监视器', 'Activity Monitor'],
+  ['系统设置', 'System Settings'],
+  ['系统偏好设置', 'System Settings'],
+  ['提醒事项', 'Reminders'],
+  ['地图', 'Maps'],
+  ['时钟', 'Clock'],
+  ['天气', 'Weather'],
+  ['语音备忘录', 'Voice Memos'],
+  ['快捷指令', 'Shortcuts'],
+  ['微信', 'WeChat'],
+  ['飞书', 'Feishu'],
+]);
+
+export function resolveDesktopAppCandidates(appName, platform = process.platform) {
+  const trimmed = String(appName ?? '').trim();
+  if (!trimmed) return [];
+  const list = [trimmed];
+  if (platform === 'darwin') {
+    const mapped = MACOS_APP_ALIASES.get(trimmed);
+    if (mapped && !list.includes(mapped)) list.push(mapped);
+  }
+  return list;
+}
+
 export async function runDesktopAgentTask({
   helper,
   config,
@@ -730,7 +767,20 @@ export async function runDesktopAgentTask({
         allowedApps.push(existingMatch.appName);
       }
     } else {
-      await helper.call('perform_action', { action: 'focus_app', appName: targetApp }, { signal: deadline });
+      const candidates = resolveDesktopAppCandidates(targetApp);
+      let focused = false;
+      let lastFocusErr = null;
+      for (const candidate of candidates) {
+        try {
+          await helper.call('perform_action', { action: 'focus_app', appName: candidate }, { signal: deadline });
+          if (!allowedApps.includes(candidate)) allowedApps.push(candidate);
+          focused = true;
+          break;
+        } catch (err) {
+          lastFocusErr = err;
+        }
+      }
+      if (!focused && lastFocusErr) throw lastFocusErr;
       const afterFocus = await helper.call('list_windows', {}, { signal: deadline });
       initialWinSnap = afterFocus;
       if (afterFocus.focusedApp && afterFocus.focusedApp !== beforeFocus.focusedApp) {

@@ -14,6 +14,7 @@ import {
   resolveSubprocessCommand,
 } from './platform.mjs';
 import { buildHeadlessChromeArgs, restartProfileWithSessionCookies } from './headless-profile.mjs';
+import { assertAllowedPage, isAllowedPageUrl, selectSession } from './session-routing.mjs';
 import { posixNativeMessagingDirs } from './stagehand-native-state.mjs';
 
 test('buildBaseEnv strips model/proxy secrets on all platforms and isolates Windows vars to win32', () => {
@@ -270,4 +271,25 @@ test('restartProfileWithSessionCookies preserves only session cookies across res
   assert.equal(offlineRes.preservedSessionCookies, 0);
   assert.equal(offlineRes.restoredSessionCookies, 0);
 });
+
+test('session-routing supports wildcard subdomains, Feishu/Lark tenant redirects, and diagnostic error messages', () => {
+  const providers = [
+    { name: 'ai-bytedance', enabled: true, default: true, origins: ['https://ai.feishu.cn'] },
+    { name: 'ai-test', enabled: true, origins: [] },
+  ];
+  const feishuSession = selectSession('https://ai.feishu.cn/drive/home/', 'existing', 'ai-bytedance', providers);
+  assert.equal(isAllowedPageUrl('https://bytedance.larkoffice.com/drive/home/', feishuSession.origins), true);
+  assert.equal(isAllowedPageUrl('https://yikaikaitong.feishu.cn/drive/home/', feishuSession.origins), true);
+  assert.equal(isAllowedPageUrl('https://evil.example.com/', feishuSession.origins), false);
+  assert.throws(
+    () => assertAllowedPage('https://evil.example.com/phish', feishuSession.origins),
+    /actual=https:\/\/evil\.example\.com.*allowed=/,
+  );
+
+  // 普通非飞书域名不跨根域放行
+  const genericSession = selectSession('https://example.org/docs', 'existing', 'ai-test', providers);
+  assert.equal(isAllowedPageUrl('https://example.org/other', genericSession.origins), true);
+  assert.equal(isAllowedPageUrl('https://other-site.org/', genericSession.origins), false);
+});
+
 
