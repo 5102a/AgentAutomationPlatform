@@ -12,6 +12,39 @@ export async function readNativeBinding(config) {
   return binding;
 }
 
+/**
+ * 轻量探活：这个 provider 的宿主现在在不在。
+ *
+ * 只读端点文件 + 打一次 /ready，不建立 CDP 会话、不开标签页，因此几百毫秒内就能
+ * 在多个 Profile 之间挑出真正可用的那个。Windows 与 macOS 走完全相同的路径
+ * （端点文件在用户目录，127.0.0.1 回环），不需要任何平台分支。
+ */
+export async function probeNativeProvider(config, { signal = AbortSignal.timeout(2500) } = {}) {
+  const files = nativeFiles(config.configFile, config.name);
+  const binding = await readState(files.pairing);
+  if (binding?.version !== 1 || binding.provider !== config.name
+      || !/^[0-9a-f-]{36}$/.test(binding.instance) || !/^[0-9a-f]{64}$/.test(binding.token)) {
+    return { reachable: false, reason: 'not-paired' };
+  }
+  const endpoint = await readState(files.endpoint);
+  if (endpoint?.instance !== binding.instance
+      || !Number.isInteger(endpoint.port) || endpoint.port <= 0 || endpoint.port > 65535) {
+    return { reachable: false, reason: 'no-endpoint' };
+  }
+  try {
+    const res = await fetch('http://127.0.0.1:' + endpoint.port + '/ready', {
+      headers: { authorization: 'Bearer ' + binding.token },
+      signal,
+    });
+    if (!res.ok) return { reachable: false, reason: 'not-ready' };
+    const status = await res.json();
+    if (status.instance !== binding.instance) return { reachable: false, reason: 'instance-mismatch' };
+    return { reachable: true, reason: 'ready' };
+  } catch {
+    return { reachable: false, reason: 'unreachable' };
+  }
+}
+
 export async function connectStagehandNative(config, { signal = AbortSignal.timeout(25000) } = {}) {
   const files = nativeFiles(config.configFile, config.name);
   const binding = await readNativeBinding(config);

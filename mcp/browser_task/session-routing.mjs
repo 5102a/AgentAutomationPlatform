@@ -79,6 +79,37 @@ export function selectSession(startUrl, session, name, providers, extraOrigins =
   return null;
 }
 
+/**
+ * 在候选 provider 里挑一个当前真的能连上的。
+ *
+ * 背景：此前只按配置挑 provider（默认项优先），谁掉线都不管。装了多个 Profile 的机器上，
+ * 只要默认那个的 Chrome 窗口关了，所有任务都会以 AUTH_OR_PROFILE_REQUIRED 失败——
+ * 而另一个 Profile 明明好好的。真实场景里这就是"整个浏览器能力突然不可用"。
+ *
+ * 规则：
+ * - 显式点名 provider 时不回退。用户说了用哪个，连不上就该报错，不能偷偷换一个。
+ * - 自动选择时按顺序探活，第一个活着的胜出；需要跨平台，因此探活方式是传入的。
+ * - 全都探不通时返回首选候选，让上游报出原本该报的错（保留诊断信息，
+ *   而不是把"全都离线"伪装成配置错误）。
+ */
+export async function selectReachableSession(startUrl, session, name, providers, extraOrigins, probe) {
+  const primary = selectSession(startUrl, session, name, providers, extraOrigins);
+  if (!primary || name || typeof probe !== 'function') return { session: primary, fellBackFrom: null };
+  const enabled = providers.filter(provider => provider.enabled !== false);
+  // 备用池 = 首选 + 其余已启用 provider。不收窄到"同样覆盖该站点"：
+  // 一个配了 origins=[]（接受任意站点）的备用 Profile 正是最该被考虑的那个。
+  const ordered = [primary, ...enabled.filter(provider => provider.name !== primary.name)];
+  for (const candidate of ordered) {
+    if (await probe(candidate).catch(() => false)) {
+      return {
+        session: { ...candidate, origins: collectAllowedOrigins(new URL(startUrl).origin, candidate, extraOrigins) },
+        fellBackFrom: candidate.name === primary.name ? null : primary.name,
+      };
+    }
+  }
+  return { session: primary, fellBackFrom: null };
+}
+
 export function assertAllowedPage(url, origins) {
   if (!isAllowedPageUrl(url, origins)) {
     let actual = url;

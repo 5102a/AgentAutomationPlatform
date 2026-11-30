@@ -335,8 +335,19 @@ export function resolveEffectiveParallel(args, explicitParallel, config = {}) {
     && !args.operation
     && !args.keepOpen
     && !args.foreground
+    // visible 请求的是"用户能看见的标签页"，而只读副本只能跑在后台或 headless 里。
+    // 漏掉这一条会让 visible+readonly 这种完全合理的组合被判成并行副本，然后在
+    // server.mjs 里以 INVALID_EXECUTION_SCOPE 失败——调用方根本没要并行。
+    && !args.visible
     && !args.recordVideo
     && (!args.guideMode || args.guideMode === 'off');
+
+  // 显式给了 parallel 时，scope 冲突要在进入并行分支前就拒绝，并说清楚是哪个参数冲突，
+  // 而不是让调用方自己去猜"我明明没要 visible 为什么报 visible/keepOpen"。
+  if (explicitParallel) {
+    if (explicitParallel.instances === 1 && !explicitParallel.readOnlyGoal) return null;
+    return explicitParallel;
+  }
   if (!isPureReadOnly) return null;
 
   const configured = config?.defaultReadOnlyParallel;

@@ -168,6 +168,9 @@ function parseCliArgs(argv) {
         opts.attempts = Math.max(opts.minPasses, Number(m[2]));
       }
     }
+    // 允许指向另一份任务注册表（例如针对具体业务站点的专用压测集），
+    // 这样同一套运行器、同一套 Pass@K 与效率门禁可以复用到真实站点上。
+    else if (arg === '--tasks' && argv[i + 1]) opts.tasksFile = path.resolve(argv[++i]);
   }
   opts.minPasses = Math.min(opts.minPasses, opts.attempts);
   return opts;
@@ -211,6 +214,7 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
         ...(task.viewport ? { viewport: task.viewport } : {}),
         ...(task.colorScheme ? { colorScheme: task.colorScheme } : {}),
         ...(task.foreground ? { foreground: true } : {}),
+        ...(task.provider ? { provider: task.provider } : {}),
         ...(task.dialogPolicy ? { dialogPolicy: task.dialogPolicy } : {}),
         ...(task.recordVideo ? { recordVideo: task.recordVideo } : {}),
       }
@@ -386,7 +390,7 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isCli) {
   const opts = parseCliArgs(process.argv.slice(2));
-  const registry = JSON.parse(await readFile(TASKS_FILE, 'utf8'));
+  const registry = JSON.parse(await readFile(opts.tasksFile ?? TASKS_FILE, 'utf8'));
   const check = validateBenchmarkRegistry(registry);
   if (!check.ok) {
     console.error(JSON.stringify(check, null, 2));

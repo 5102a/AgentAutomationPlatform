@@ -53,7 +53,9 @@ test('protected writes reconcile with their original lane and actual profile, pr
   assert.equal((await run(args, unexpected)).structuredContent.effect, 'applied');
   assert.deepEqual(probes, [['GET', 'example-routing-value', 'application/json', undefined]]);
   assert.equal((await readOperationStatus({ ...operation, statusUrl: startUrl + '/redirect' }, signal, laneHeaders)).state, 'unknown');
-  assert.equal(probes.length, 2);
+  // 重定向被 redirect:'error' 拒绝，表现为不可达，因此会按"瞬时失败"重试两次（默认 retries=2），
+  // 共 3 次请求；这是刻意的：网络层抖动不该直接升级人工。
+  assert.equal(probes.length, 4);
 
   assert.equal((await run(legacy, lost)).structuredContent.error.code, 'RECONCILIATION_REQUIRED');
   const implicit = await run({ ...legacy, selectedSession, laneHeaders }, unexpected);

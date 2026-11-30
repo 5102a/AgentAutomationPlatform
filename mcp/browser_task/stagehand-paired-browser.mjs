@@ -99,8 +99,29 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     return { image, filePath, captureMs, writeMs };
   }
+  /**
+   * 建立（或重建）到原生宿主的任务连接。
+   *
+   * 要点：连接失败**不能**被缓存。此前 `connection ??=` 会把失败态钉死，
+   * 后续每一次工具调用都拿到同一个 rejected promise，直到整个任务结束——
+   * 扩展只是短暂重载了、Chrome 只是卡了一下，任务就已经被判死了。
+   * 现在失败即清除缓存，下一次调用重新尝试（受 connectAttempts 上限约束，
+   * 避免对确实离线的浏览器无限重连）。
+   */
+  let connectAttempts = 0;
   async function ensureConnected() {
-    const session = await (connection ??= (async () => {
+    if (connection) {
+      try {
+        return (await connection).page;
+      } catch {
+        connection = undefined;   // 上一次连接已经死了，允许重建
+      }
+    }
+    if (connectAttempts >= 3) {
+      throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile and retry.');
+    }
+    connectAttempts += 1;
+    const pending = (async () => {
       const tConn = performance.now();
       const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) };
       const session = await connectStagehandNative(config, options);
@@ -117,9 +138,16 @@ export function createStagehandPairedBrowser(config, signal) {
         await session.finish();
         throw error;
       }
-    })());
-    activeSession = session;
-    return session.page;
+    })();
+    connection = pending;
+    try {
+      const session = await pending;
+      activeSession = session;
+      return session.page;
+    } catch (error) {
+      if (connection === pending) connection = undefined;
+      throw error;
+    }
   }
 
   async function formatRecentSideEvents() {
@@ -138,6 +166,15 @@ export function createStagehandPairedBrowser(config, signal) {
         lines.push(`[Download observed: filename="${dl.suggestedFilename}" state=${dl.state} url=${dl.url}]`);
       }
       seenDownloadCount = diag.downloads.length;
+    }
+    // 之前超时的命令可能在宿主放弃等待之后才真正落到页面上。必须让 Agent 知道，
+    // 否则它会以为没生效而重做一遍 —— 重复点击/重复提交正是最难挽回的事故。
+    if (Array.isArray(diag.lateReplies) && diag.lateReplies.length > 0) {
+      for (const late of diag.lateReplies) {
+        lines.push(late.ok
+          ? `[Late command completed after timeout: ${late.method ?? late.op}. The page may already reflect this action — re-read the page before retrying it.]`
+          : `[Late command failed after timeout: ${late.method ?? late.op} (${late.error ?? 'unknown'}). It is safe to retry.]`);
+      }
     }
     return lines.length ? lines.join('\n') + '\n' : '';
   }
@@ -461,7 +498,8 @@ export function createStagehandPairedBrowser(config, signal) {
       return text(`Switched to tab ${switched.tabId} (${snap.url})\n\n${snap.formattedTree}`);
     }
     if (wait !== undefined) {
-      const deadline = Date.now() + (wait.timeoutMs ?? 10_000);
+      const waitBudget = wait.timeoutMs ?? 10_000;
+      const deadline = Date.now() + waitBudget;
       if (wait.ms && !wait.text && !wait.textGone && !wait.selector) {
         await new Promise(resolve => setTimeout(resolve, wait.ms));
       } else {
@@ -483,7 +521,18 @@ export function createStagehandPairedBrowser(config, signal) {
           if (ok) { matched = true; break; }
           await new Promise(resolve => setTimeout(resolve, 200));
         }
-        if (!matched) throw new Error('WAIT_TIMEOUT: Condition did not match within timeoutMs.');
+        if (!matched) {
+          // 说清楚"哪个条件、等了多久、现在页面上是什么"，Agent 才能判断是继续等、
+          // 换个选择器，还是这条路径根本走不通。只说"没匹配"等于让它盲目重试。
+          const waited = waitBudget >= 1000 ? `${Math.round(waitBudget / 1000)}s` : `${waitBudget}ms`;
+          const conditions = [
+            wait.text && `text to appear: ${JSON.stringify(String(wait.text).slice(0, 80))}`,
+            wait.textGone && `text to disappear: ${JSON.stringify(String(wait.textGone).slice(0, 80))}`,
+            wait.selector && `selector to be visible: ${JSON.stringify(String(wait.selector).slice(0, 120))}`,
+          ].filter(Boolean).join(' AND ');
+          const currentUrl = await currentUrl(page).catch(() => '');
+          throw new Error(`WAIT_TIMEOUT: waited ${waited} for ${conditions || 'the condition'}, but it never became true on ${currentUrl || 'the current page'}. Re-read the page before waiting again; the flow may have gone down a different path.`);
+        }
       }
       const snap = await takeSnapshot(page);
       const sideEvents = await formatRecentSideEvents();

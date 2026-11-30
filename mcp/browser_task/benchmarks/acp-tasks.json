@@ -1,0 +1,124 @@
+{
+  "version": 1,
+  "description": "ACP 本机创作生产台（http://127.0.0.1:5174）只读端到端压测集。全部为只读任务，不触发任何业务写入或人工决策，可安全重复运行。",
+  "taxonomy": {
+    "acp-home": {
+      "label": "1. 首页与导航骨架",
+      "subcategories": {
+        "nav-and-shell": "1.1 导航与外壳渲染"
+      }
+    },
+    "acp-sections": {
+      "label": "2. 功能分区只读巡检",
+      "subcategories": {
+        "section-scan": "2.1 分区内容与交互件枚举"
+      }
+    },
+    "acp-resilience": {
+      "label": "3. 复杂前端抗干扰",
+      "subcategories": {
+        "stress-and-recover": "3.1 反复快照与视觉采集"
+      }
+    }
+  },
+  "dedupPolicy": { "maxSameModeJaccard": 0.9 },
+  "efficiencyPolicy": { "minEfficiencyRatio": 0.5, "minJitterAllowanceMs": 5000 },
+  "tasks": [
+    {
+      "id": "A01",
+      "category": "acp-home",
+      "subcategory": "nav-and-shell",
+      "complexity": "low",
+      "title": "ACP 首页外壳与左侧导航结构提取",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["shell-render", "nav-enumeration", "structured-json"],
+      "startUrl": "http://127.0.0.1:5174/",
+      "goal": "只读提取当前页面左侧或顶部导航栏里所有可点的功能分区名称与链接目标，返回 JSON 数组 [{name, href}]。不要点击进入任何分区。"
+    },
+    {
+      "id": "A02",
+      "category": "acp-sections",
+      "subcategory": "section-scan",
+      "complexity": "medium",
+      "title": "项目分区列表与空态识别",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["section-nav", "list-read", "empty-state"],
+      "startUrl": "http://127.0.0.1:5174/projects",
+      "goal": "只读读取项目分区页面：提取当前展示的项目数量、每个项目的标题（如果有），并明确说明是否处于空列表状态。返回 JSON {count, titles, empty}。不要创建或修改任何项目。"
+    },
+    {
+      "id": "A03",
+      "category": "acp-sections",
+      "subcategory": "section-scan",
+      "complexity": "medium",
+      "title": "任务分区状态与筛选项枚举",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["section-nav", "filter-enumeration", "state-read"],
+      "startUrl": "http://127.0.0.1:5174/tasks",
+      "goal": "只读读取任务分区页面：枚举页面上可用的筛选控件（按钮/下拉/标签）名称，并统计当前列出的任务条目数量。返回 JSON {filters, rowCount}。不要提交任何筛选变更或取消任务。"
+    },
+    {
+      "id": "A04",
+      "category": "acp-sections",
+      "subcategory": "section-scan",
+      "complexity": "medium",
+      "title": "素材库分区内容与元信息提取",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["section-nav", "media-metadata"],
+      "startUrl": "http://127.0.0.1:5174/assets",
+      "goal": "只读读取素材库页面：提取素材总数和每种素材类型（图片/视频/音频等）的计数，返回 JSON {total, byType}。不要上传、删除或修改任何素材。"
+    },
+    {
+      "id": "A05",
+      "category": "acp-sections",
+      "subcategory": "section-scan",
+      "complexity": "medium",
+      "title": "工作流分区定义列表读取",
+      "difficulty": "L1",
+      "mode": "readonly",
+      "dimensions": ["section-nav", "workflow-enumeration"],
+      "startUrl": "http://127.0.0.1:5174/workflows",
+      "goal": "只读读取工作流分区：列出页面上展示的所有工作流名称与描述摘要，返回 JSON 数组 [{name, summary}]。不要启动或修改任何工作流。"
+    },
+    {
+      "id": "A06",
+      "category": "acp-sections",
+      "subcategory": "section-scan",
+      "complexity": "high",
+      "title": "设置分区配置项分组枚举",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["section-nav", "settings-scope", "form-enumeration"],
+      "startUrl": "http://127.0.0.1:5174/settings",
+      "goal": "只读读取设置分区：按分组列出所有可配置项的名称与当前显示值，返回 JSON {groups: [{group, items: [{label, value}]}]}。绝对不要修改任何配置项。"
+    },
+    {
+      "id": "A07",
+      "category": "acp-resilience",
+      "subcategory": "stress-and-recover",
+      "complexity": "high",
+      "title": "导航抖动后状态收敛验证",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["rapid-nav", "state-convergence", "self-heal"],
+      "startUrl": "http://127.0.0.1:5174/",
+      "goal": "只读压力测试：依次访问路径 / 、/projects 、/tasks 、/assets 、/workflows ，每次到达后立即读取页面标题与当前激活的导航项，最后返回 JSON 数组 [{path, title, activeNav}]。全程只读，不要触发任何写操作。"
+    },
+    {
+      "id": "A08",
+      "category": "acp-resilience",
+      "subcategory": "stress-and-recover",
+      "complexity": "high",
+      "title": "复杂页面视觉快照稳定性",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["visual-capture", "screenshot-stability", "annotation"],
+      "startUrl": "http://127.0.0.1:5174/projects",
+      "goal": "只读视觉采集：对当前页面依次截取整页截图与视口截图各一张，然后确认两张截图都能正常获取（报告各自字节大小量级即可）。全程只读。"
+    }
+  ]
+}

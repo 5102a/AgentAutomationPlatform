@@ -70,8 +70,20 @@ aap dream run --dry-run --json
 
 **硬纪律**：
 - 纯阅读用 `mode: "readonly"`；SPA 需点标签/展开筛选用 `mode: "auto"`。
+- `visible` 与 `keepOpen` 不能和只读副本并发同时使用（副本只跑后台/headless）。想要可见标签页就别用 `mode: "readonly"` 的并发副本，或显式 `parallel.instances: 1`。
 - 有业务写副作用时**必须**传稳定 `operation: { id, statusUrl }`；失败、超时或收到 `RECONCILIATION_REQUIRED` 时，先查 `browser_trace` 或沿用原 `operation.id` 只读对账，**严禁换新 ID 盲目重放**。
 - 严格遵循 `error.recovery`（`mode: "human"` 如登录/MFA/验证码/权限须升级人工）。
+
+**自愈行为**（无需调用方干预，但要知道它们存在）：
+
+| 场景 | 自动处理 | 调用方该做什么 |
+| --- | --- | --- |
+| 选中的 Profile 离线 | 自动回退到另一个在线 Profile，并记 `provider_failover` 轨迹 | 不用管；若想锁定某个 Profile 就显式传 `provider` |
+| 任务标签被关闭/回收 | 原地重建标签并导航回最后已知页面 | 收到 `TASK_TAB_RECREATED` 后**重新快照**再操作，不要重开任务 |
+| 标签重建失败（超过 3 次） | 判定任务不可继续 | 收到 `TASK_TAB_DETACHED` 立即停止重试，重开任务 |
+| 截图等不到合成帧 | 主动触发重绘再截，不再傻等超时 | 不用管 |
+| 扩展超时但命令其实执行了 | 在下次诊断里报告 `lateReplies` | 看到迟到成功提示时先重读页面，不要盲目重做写操作 |
+| 连接建立失败 | 清除失败缓存并重试（最多 3 次） | 不用管 |
 
 ---
 

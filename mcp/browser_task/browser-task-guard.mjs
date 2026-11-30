@@ -7,6 +7,37 @@ const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.t
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
 const snapshotChangedError = /^(?:StagehandFacadeInputError:\s*)?SNAPSHOT_CHANGED:/;
 
+/**
+ * 基础设施层失败：标签页漂移、扩展无响应。
+ *
+ * 这类失败与页面的业务记录无关，重拍快照、重新定位元素都不会有帮助；真实 trace 里调用方
+ * 正是对它们做了最多 9 次连续重试，白白烧掉 321 次调用。因此单独归类，并在 recovery
+ * 里直接告诉调用方"不要原样重试"，而不是让它自己去猜。
+ *
+ * 用正则而不是结构化字段：这些错误串要穿过 extension → 原生宿主 → Stagehand 包装层
+ * 才能到 guard，中间任何一层重建 Error 都会丢掉自定义属性，而底层文案是稳定的。
+ */
+const infrastructurePatterns = [
+  {
+    code: 'TASK_TAB_RECREATED',
+    pattern: /^-?(?:\d+\s*)?-?\s*The task tab was recreated after it was detached/i,
+  },
+  {
+    code: 'TASK_TAB_DETACHED',
+    pattern: /^-?(?:\d+\s*)?(?:\(unknown\)\s*)?-?\s*The task tab is no longer connected\./i,
+  },
+  {
+    code: 'EXTENSION_UNRESPONSIVE',
+    pattern: /^-?(?:\d+\s*)?-?\s*The Stagehand extension did not respond\.?$/i,
+  },
+];
+
+function infrastructureError(text) {
+  const normalized = String(text ?? '').replace(/\s+/g, ' ').trim();
+  for (const item of infrastructurePatterns) if (item.pattern.test(normalized)) return item.code;
+  return null;
+}
+
 const NON_MUTATING_OPS = new Set(['scroll', 'hover']);
 const NON_MUTATING_PRESS_KEYS = new Set([
   'escape', 'esc',
@@ -113,8 +144,9 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       const response = await handler();
       taskSignal.throwIfAborted();
       const errText = response.content?.[0]?.text ?? '';
-      const target = response.isError && targetError.exec(errText);
-      const snapshotChanged = response.isError && snapshotChangedError.test(errText);
+      const infrastructure = response.isError && infrastructureError(errText);
+      const target = !infrastructure && response.isError && targetError.exec(errText);
+      const snapshotChanged = !infrastructure && response.isError && snapshotChangedError.test(errText);
       const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged);
       if (writes) {
         if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
@@ -122,7 +154,16 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
         if (response.isError && !rejected && operation) unresolved = true;
       }
       lastError = response.isError
-        ? target
+        ? infrastructure
+          ? infrastructure === 'TASK_TAB_RECREATED'
+            ? browserFailure('TASK_TAB_RECREATED', 'browser', 'The task tab was detached and has been rebuilt on a fresh document.',
+              'agent', 'Take a new snapshot before acting: every previous snapshot ID belonged to the old document. The tab is already back on the same page — do not reopen the task.')
+            : infrastructure === 'TASK_TAB_DETACHED'
+            ? browserFailure('TASK_TAB_DETACHED', 'browser', 'The task tab was detached by the browser and could not be rebuilt.',
+              'agent', 'Stop retrying this task. Reopen the task tab (new browser_task call) before any further action; repeated calls on the detached tab cannot succeed.')
+            : browserFailure('EXTENSION_UNRESPONSIVE', 'browser', 'The browser extension stopped answering this command.',
+              'agent', 'Retry this single command once; if it fails again, keep the task open and capture a lighter view (snapshot or clip screenshot) rather than repeating the same call.')
+          : target
           ? browserFailure(target[1], 'target', target[1] === 'TARGET_IDENTITY_CHANGED'
             ? 'The snapshot reference no longer identifies the same page record.'
             : 'The checked page target cannot be operated in its current state.',

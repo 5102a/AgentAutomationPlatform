@@ -132,12 +132,37 @@ export async function openBrowserOperation(root, { goal, startUrl, session, prov
   }
 }
 
-export async function readOperationStatus(operation, signal, laneHeaders) {
+export async function readOperationStatus(operation, signal, laneHeaders, { retries = 2 } = {}) {
+  // 对账端点是"暂时连不上"还是"连上了但状态未定"，语义完全不同：
+  // 前者重试几次通常就恢复，后者才需要升级人工。此前两者都返回 unknown，
+  // 于是网络抖动一次就把任务推给人工，而它本来完全可以自愈。
+  let attempt = 0;
+  for (;;) {
+    const result = await readOperationStatusOnce(operation, signal, laneHeaders);
+    const transient = result.reason === 'STATUS_UNREACHABLE' || /^STATUS_HTTP_5\d\d$/.test(result.reason ?? '');
+    if (!transient || attempt >= retries) return result;
+    signal?.throwIfAborted?.();
+    attempt += 1;
+    await new Promise(resolve => setTimeout(resolve, 400 * attempt));
+  }
+}
+
+/** 是否可以重试同一个 operation 状态查询（用于上游决定"再试一次"还是"升级人工"）。 */
+export function isTransientStatusReason(reason) {
+  return reason === 'STATUS_UNREACHABLE' || /^STATUS_HTTP_5\d\d$/.test(reason ?? '');
+}
+
+async function readOperationStatusOnce(operation, signal, laneHeaders) {
   try {
+    // signal 可能不存在（独立对账调用、测试、恢复路径）。直接把它塞进
+    // AbortSignal.any 会抛 TypeError，再被下面的 catch 吞成 STATUS_UNREACHABLE——
+    // 表现为"对账端点永远连不上"，比真正的网络故障更难排查。
+    const signals = [AbortSignal.timeout(5000)];
+    if (signal instanceof AbortSignal) signals.unshift(signal);
     const response = await fetch(operation.statusUrl, {
       method: 'GET', redirect: 'error', cache: 'no-store',
       headers: { ...laneHeaders, accept: 'application/json' },
-      signal: AbortSignal.any([signal, AbortSignal.timeout(5000)]),
+      signal: AbortSignal.any(signals),
     });
     if (!response.ok) {
       await response.body?.cancel().catch(() => {});

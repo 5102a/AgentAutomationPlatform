@@ -7,6 +7,7 @@ import { WebSocketServer } from 'ws';
 import { maxLaneHeadersBytes, normalizeLaneHeaders } from './lane-headers.mjs';
 import { maxMockRoutesBytes, normalizeMockRoutes } from './mock-routes.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
+import { recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
 
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const [, , configFile, requestedProvider] = process.argv;
@@ -89,13 +90,82 @@ async function sendUnpairedStatus() {
     overview,
   });
 }
+/**
+ * 扩展请求的错误必须自带"还能不能重试"的信息。
+ *
+ * 此前所有超时都抛同一句 "The Stagehand extension did not respond."，上层无法区分
+ * "扩展忙不过来，重试一次就好" 和 "这条任务的标签页已经永久失效，重试一万次也没用"。
+ * 真实 trace 里同一失败签名连续重试最多到 9 次，合计 321 次可避免的调用。
+ */
+function extensionError(message, { retryable, code, reason } = {}) {
+  const error = new Error(message);
+  if (retryable !== undefined) error.retryable = retryable;
+  if (code) error.code = code;
+  if (reason) error.detachReason = reason;
+  return error;
+}
+
+/**
+ * 超时之后迟到到达的应答。
+ *
+ * 超时只是"宿主不再等这条请求"，扩展那头并没有停：一条点按命令可能在宿主已经
+ * 报错之后才真正落到页面上。如果此时悄悄丢掉应答，调用方就会以为"没生效"而重试，
+ * 造成重复提交这类最坏的副作用。因此把迟到应答记下来，由下一次读取时上报。
+ */
+const lateByTask = new Map();
+/**
+ * 已超时请求的墓碑：id → { task, op, method }。
+ * 应答迟到时必须知道它属于哪条任务，否则无法把"副作用可能已经发生"归到正确的任务上。
+ * 墓碑保留 5 分钟足够覆盖最长的迟到应答，且总量有上限，不会无限增长。
+ */
+const timedOutRequests = new Map();
+const TIMED_OUT_TTL_MS = 5 * 60 * 1000;
+
+function rememberLateReply(message) {
+  const tomb = timedOutRequests.get(message.id);
+  if (!tomb) return;
+  timedOutRequests.delete(message.id);
+  const list = lateByTask.get(tomb.task) ?? [];
+  if (list.length >= 20) list.shift();
+  list.push({
+    id: message.id,
+    op: tomb.op,
+    method: tomb.method,
+    ok: !message.error,
+    ...(message.error && { error: String(message.error).slice(0, 200) }),
+  });
+  lateByTask.set(tomb.task, list);
+}
+
+/** 取走并清空某条任务的迟到应答，供调用方在继续操作前核对副作用。 */
+function drainLateReplies(taskId) {
+  const list = lateByTask.get(taskId);
+  if (!list) return [];
+  lateByTask.delete(taskId);
+  return list;
+}
+
+function pruneTimedOutRequests() {
+  const cutoff = Date.now() - TIMED_OUT_TTL_MS;
+  for (const [id, tomb] of timedOutRequests) {
+    if (tomb.at < cutoff) timedOutRequests.delete(id);
+  }
+}
+
 function extension(op, task, args = {}) {
   const id = ++nextId;
   const timeoutMs = op === 'command' && args?.method === 'Page.captureScreenshot' ? 15000 : 12000;
   return new Promise((resolve, reject) => {
     const deadline = setTimeout(() => {
       requests.delete(id);
-      reject(new Error('The Stagehand extension did not respond.'));
+      // 留一块墓碑：这条命令在扩展那头可能还在跑，迟到应答必须能被认领。
+      if (timedOutRequests.size >= 200) pruneTimedOutRequests();
+      timedOutRequests.set(id, { task, op, method: args?.method, at: Date.now() });
+      // 超时是"扩展这条请求没回来"：连接可能还在，但该任务是否还活着无法由这里断定，
+      // 因此标记为可重试；真正的永久失效由 extension 回传的 'detached' 事件负责标记。
+      reject(extensionError('The Stagehand extension did not respond.', {
+        retryable: true, code: 'EXTENSION_TIMEOUT',
+      }));
     }, timeoutMs);
     deadline.unref();
     requests.set(id, { resolve, reject, deadline });
@@ -119,6 +189,9 @@ function disconnectTasks() {
     task.socket?.terminate();
   }
   tasks.clear();
+  // 扩展断开意味着这些任务全部作废：迟到应答与墓碑一并清掉，不留悬空引用。
+  lateByTask.clear();
+  timedOutRequests.clear();
 }
 
 async function handleNative(message) {
@@ -260,7 +333,11 @@ async function handleNative(message) {
   }
   if (message.type === 'reply') {
     const pending = requests.get(message.id);
-    if (!pending) return;
+    if (!pending) {
+      // 宿主已经放弃等待这条请求，但它其实执行完了 —— 记下来供副作用核对。
+      rememberLateReply(message);
+      return;
+    }
     requests.delete(message.id);
     clearTimeout(pending.deadline);
     if (message.error) pending.reject(new Error(message.error));
@@ -293,6 +370,11 @@ async function handleNative(message) {
       return;
     }
     recordDiagnosticEvent(task, message.method, message.params);
+    // 记住最后已知地址：标签被摘除后要靠它把新标签导航回同一张页面。
+    if (message.method === 'Page.frameNavigated' && !message.params?.frame?.parentId && typeof message.params?.frame?.url === 'string'
+        && /^https?:/i.test(message.params.frame.url)) {
+      task.lastUrl = message.params.frame.url;
+    }
     sendCdp(task, { method: message.method, params: message.params, sessionId: message.sessionId || task.session });
   } else if (message.type === 'detached') {
     task.detached = true;
@@ -390,6 +472,11 @@ async function closeTask(task, keepOpen) {
       return { status: 'unverified' };
     } finally {
       tasks.delete(task.id);
+      // 任务结束就没人会再来核对它的迟到应答了，必须就地清掉，否则长跑进程会一直攒。
+      lateByTask.delete(task.id);
+      for (const [id, tomb] of timedOutRequests) {
+        if (tomb.task === task.id) timedOutRequests.delete(id);
+      }
       if (task.socket) setTimeout(() => task.socket.terminate(), 3000).unref();
     }
   })();
@@ -397,7 +484,16 @@ async function closeTask(task, keepOpen) {
 
 async function cdp(task, { method, params, sessionId }) {
   if ((method === 'Page.bringToFront' && !task.foreground) || method === 'Target.activateTarget' || !sessionId && method === 'Browser.close') return {};
-  if (task.detached || task.finish) throw new Error('The task tab is no longer connected.' + (task.detachReason ? ` (${task.detachReason})` : ''));
+  // 任务标签被浏览器摘除后，这一条 CDP 连接就永久废了；但如果宿主仍在这里，
+  // 说明扩展还活着，只是那张标签没了。此时唯一正确的做法是原地换一张新标签、
+  // 导航回最后已知地址，让调用方同一条连接继续跑，而不是把任务判死。
+  if (task.detached || task.finish) {
+    const healed = await recoverTaskTab(task);
+    if (healed) throw recreatedTabError('The task tab was recreated after it was detached; the previous page document is gone.');
+    throw extensionError('The task tab is no longer connected.' + (task.detachReason ? ` (${task.detachReason})` : ''), {
+      retryable: false, code: 'TASK_TAB_DETACHED', reason: task.detachReason,
+    });
+  }
   if (sessionId) {
     return extension('command', task.id, { method, params, sessionId: sessionId === task.session ? undefined : sessionId });
   }
@@ -426,6 +522,43 @@ async function cdp(task, { method, params, sessionId }) {
       break;
   }
   throw new Error('Command unavailable at browser scope: ' + method);
+}
+
+/**
+ * 原地重建已被浏览器摘除的任务标签。
+ *
+ * 真实 trace 里 "The task tab is no longer connected" 有 90% 的致命率：标签一旦被
+ * 用户关掉、被 Memory Saver 回收、或被 Chrome 因崩溃/扩展重载而 detach，整条任务
+ * 就废了，而调用方往往还要在它上面白试好几次。但绝大多数情况下扩展本身是好的，
+ * 只是那张标签没了——重开一张、导航回最后已知地址，任务就能继续。
+ *
+ * 设计约束：
+ * - 只有"标签没了"能重建。进程结束、用户主动取消、任务已收尾都不重建。
+ * - 每条任务最多重建 3 次，避免与用户关标签的手速打成死循环。
+ * - 重建后必须让调用方重新拿快照：旧快照 ID 属于旧文档，继续用会命中
+ *   TARGET_IDENTITY_CHANGED。因此重建后的第一条命令直接返回可读错误而不是静默继续。
+ * - 只重放导航，不重放业务动作——重放点击可能产生重复副作用，那比失败更糟。
+ */
+async function recoverTaskTab(task) {
+  return runTabRecovery(task, {
+    openTab: () => extension('open', task.id, {
+      background: !task.foreground,
+      foreground: Boolean(task.foreground),
+      ...(task.dialogPolicy && { dialogPolicy: task.dialogPolicy }),
+      ...(task.downloadDir && { downloadDir: task.downloadDir }),
+    }),
+    navigate: url => extension('command', task.id, { method: 'Page.navigate', params: { url } }).catch(() => {}),
+    onState: async target => {
+      task.target = target;
+      task.detached = false;
+      task.detachReason = undefined;
+      task.cleanupUnverified = false;
+      if (!task.timer) {
+        task.timer = setTimeout(() => void closeTask(task, false), 20000);
+        task.timer.unref();
+      }
+    },
+  });
 }
 
 const localRequest = req => !req.headers.origin && req.headers.host === '127.0.0.1:' + server.address()?.port;
@@ -573,7 +706,9 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && diagMatch) {
       const task = tasks.get(diagMatch[1]);
       if (!task) return reply(res, 404, { error: 'Task not found.' });
-      return reply(res, 200, task.diagnostics);
+      // 迟到应答随诊断一起上报：调用方在"超时后想重试一次"之前，先看看上一次其实有没有生效。
+      const late = drainLateReplies(task.id);
+      return reply(res, 200, { ...task.diagnostics, ...(late.length > 0 && { lateReplies: late }) });
     }
     const tabsMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/tabs$/);
     if (req.method === 'GET' && tabsMatch) {
@@ -725,6 +860,9 @@ async function stop() {
   for (const request of requests.values()) { clearTimeout(request.deadline); request.reject(new Error('Extension disconnected.')); }
   requests.clear();
   for (const task of tasks.values()) { clearTimeout(task.timer); task.detached = true; task.socket?.terminate(); }
+  tasks.clear();
+  lateByTask.clear();
+  timedOutRequests.clear();
   server.closeAllConnections();
   server.close();
 }

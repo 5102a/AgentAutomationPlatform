@@ -16,8 +16,9 @@ import {
 import { createStagehandPairedBrowser } from './stagehand-paired-browser.mjs';
 import { createIsolatedStagehandBrowser } from './stagehand-isolated-browser.mjs';
 import { readState } from './stagehand-native-state.mjs';
+import { probeNativeProvider } from './stagehand-native-client.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
-import { assertAllowedPage, selectSession } from './session-routing.mjs';
+import { assertAllowedPage, selectReachableSession, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { normalizeRecordVideo } from './screencast-recorder.mjs';
@@ -263,7 +264,10 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
   const selectedStrategy = strategy === 'auto' && readOnlyGoal && instances > 1 ? 'verify' : strategy;
   if (strategy === 'verify' && instances < 2) return fail('Verification requires at least two read replicas.');
   if (!readOnlyGoal && (args.visible || args.keepOpen)) {
-    return fail('Read-only replicas run in background tabs or headless sessions and do not support visible or keepOpen.');
+    const conflicting = [args.visible && 'visible', args.keepOpen && 'keepOpen'].filter(Boolean).join(' / ');
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input',
+      `Read-only replicas run in background tabs or headless sessions, so "${conflicting}" cannot be combined with a read-only replica run.`,
+      'agent', 'Drop visible/keepOpen for this read-only call, set mode to auto/interactive if you really need a visible tab, or set parallel.instances to 1.'));
   }
 
   const started = performance.now();
@@ -343,7 +347,18 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
   const started = performance.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   try {
-    if (selected === undefined) selected = selectSession(startUrl, session, provider, latestConfig.browserProviders ?? []);
+    if (selected === undefined) {
+      // 自动选择时做一次探活：默认 Profile 的窗口关着时，回退到另一个确实在线的 Profile，
+      // 而不是让整条任务以 AUTH_OR_PROFILE_REQUIRED 失败。显式点名 provider 时不回退。
+      const choice = await selectReachableSession(
+        startUrl, session, provider, latestConfig.browserProviders ?? [], [],
+        candidate => probeNativeProvider({ ...candidate, configFile }).then(result => result.reachable),
+      );
+      selected = choice.session;
+      if (choice.fellBackFrom) {
+        await trace?.record('provider_failover', { from: choice.fellBackFrom, to: selected?.name ?? null }).catch(() => {});
+      }
+    }
   } catch {
     return profileUnavailable(trace?.id);
   }
@@ -488,7 +503,16 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const initialPrompt = preflight
       ? taskInput + `\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT ${preflight.url}]\n${preflight.formattedTree}`
       : taskInput;
-    const maxTurns = budget.complexity === 'simple' ? 10 : budget.complexity === 'standard' ? 18 : 26;
+    // 轮次上限必须跟着时间预算走，而不是写死几个数字。
+    // 真实 ACP 压测里，一个正常的"读素材库并统计类型"任务需要 30+ 轮，
+    // 撞上硬编码的 26 轮就被判失败（Reached maximum number of turns），
+    // 而它其实只用了 141 秒里的很小一部分——时间预算还有大量余地。
+    // 这里按预算折算轮次，保底不低于原值，并把上限抬到足以完成复杂页面巡检。
+    const turnsByBudget = Math.ceil(budget.budgetMs / 4000);
+    const maxTurns = Math.max(
+      budget.complexity === 'simple' ? 14 : budget.complexity === 'standard' ? 24 : 36,
+      Math.min(60, turnsByBudget),
+    );
     stage = 'agent';
     await trace?.record('browser_ready', { url: safeTraceUrl(preflight?.url), profile: existing?.name });
     task = query({
@@ -636,6 +660,9 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const message = signal.aborted ? abortMessage : String(error.message || error);
     const tabCleanup = await browser?.finish(signal.aborted).catch(() => ({ status: 'unverified' }));
     const auth = /pairing|not paired|profile.*mismatch|native messaging|unauthorized|extension is not|stagehand is offline|credential missing|invalid api key/i.test(message);
+    // 轮次耗尽和时间耗尽都会让任务停在"差一点就完成"，但补救方式完全不同：
+    // 轮次用完可以续跑，时间用完只能缩小目标。必须让调用方区分。
+    const turnsExhausted = /maximum number of turns/i.test(message);
     const gateMessages = {
       login: 'Sign in to the required site in the selected Chrome Profile.',
       mfa: 'Complete the requested second-factor verification on the site.',
@@ -643,14 +670,24 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       permission: 'Have the business system owner verify the account has the required permission.',
     };
     const actionError = guard?.lastError();
+    // 基础设施失败（标签页被浏览器摘除、扩展不再应答）此前会被压成笼统的 BROWSER_EXECUTION_FAILED，
+    // 调用方看不到"原样重试没用"这个关键差异，于是在永久失效的标签页上反复重试。这里透传真实原因。
+    const infrastructureError = !signal.aborted && (actionError?.code === 'TASK_TAB_DETACHED' || actionError?.code === 'EXTENSION_UNRESPONSIVE')
+      ? actionError : null;
     const failure = !signal.aborted && (actionError?.stage === 'target' || actionError?.code === 'WRITE_BATCH_REQUIRES_SINGLE_ACTION') ? actionError
-      : !signal.aborted && error?.code === 'LANE_RUNTIME_UNAVAILABLE'
+      : infrastructureError
+        ? infrastructureError
+        : !signal.aborted && error?.code === 'LANE_RUNTIME_UNAVAILABLE'
         ? browserFailure('LANE_RUNTIME_UNAVAILABLE', 'profile', 'The paired browser runtime does not support lane headers.',
           'human', 'Update the AAP extension and native host for the paired Profile and reconnect.')
       : blocked ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
         'human', gateMessages[blocked])
       : auth ? browserFailure('AUTH_OR_PROFILE_REQUIRED', stage, 'The browser or model session requires login, valid credentials or pairing.',
         'human', 'Check the selected Profile, site login and provider credentials. Resume after restoring the required access.')
+        : turnsExhausted && !signal.aborted
+          ? browserFailure('AGENT_TURNS_EXHAUSTED', stage,
+            `The browser agent used all ${maxTurns} of its interaction turns before finishing this goal.`,
+            'agent', 'Narrow this call to one section or one question, or raise timeoutMs so the turn budget grows, then retry. The page state is consistent; no action is left half-applied.')
         : browserFailure(signal.aborted ? 'TASK_TIMEOUT_OR_CANCELLED' : 'BROWSER_EXECUTION_FAILED', stage,
           signal.aborted ? abortMessage : 'Browser execution ended before the requested result could be verified.',
           'agent', stage === 'gateway' ? 'Check model gateway availability before retrying.'

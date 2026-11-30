@@ -184,6 +184,12 @@ async function attachTaskTab(tab, tabId) {
   await chrome.debugger.sendCommand({ tabId }, 'Page.enable').catch(() => {});
   await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable').catch(() => {});
   await chrome.debugger.sendCommand({ tabId }, 'Network.enable').catch(() => {});
+  // 后台标签页的合成器会被 Chrome 降频甚至完全停摆，此时 Page.captureScreenshot 没有新帧可取，
+  // 会一直挂到调用方超时（真实 trace 里 screenshot 失败的 p90 是 20s、中位 12s）。
+  // 这里只做"不抢用户焦点"的两件事：让页面认为自己是 focused（定时器/动画照常跑），
+  // 并把生命周期钉在 active（不被 Memory Saver 冻结）。真正出帧由截图路径主动触发。
+  await chrome.debugger.sendCommand({ tabId }, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+  await chrome.debugger.sendCommand({ tabId }, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
   if (tab.downloadDir) {
     await chrome.debugger.sendCommand({ tabId }, 'Page.setDownloadBehavior', {
       behavior: 'allow',
@@ -217,6 +223,37 @@ const allowedNetworkMethods = new Set([
   'Target.setAutoAttach',
 ]);
 const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);
+
+/**
+ * 截图专属的"主动出帧"。
+ *
+ * 后台标签页不会持续合成新帧，所以 Page.captureScreenshot 往往不是在算像素，而是在等一个
+ * 永远不来的帧，最后以 12–20s 超时收场（真实 trace 里的典型形态）。改一次设备度量会强制
+ * 合成器产出一帧，代价是页面重排一次，远小于白白等 15s。
+ *
+ * 只对捕获类命令生效，且必须逐字还原原参数——它改的是页面布局，泄漏出去会让后续操作看到
+ * 错误的视口。还原失败也不阻断截图，因为截图本身已经拿到了。
+ */
+async function nudgeFrameForCapture(target, method, params) {
+  if (method !== 'Page.captureScreenshot') return null;
+  const requested = params?.clip;
+  // 有 clip/captureBeyondViewport 时视口尺寸已经被调用方显式覆盖，再动度量会改变结果，跳过。
+  if (requested || params?.captureBeyondViewport) return null;
+  const origin = await chrome.debugger.sendCommand(target, 'Page.getLayoutMetrics').catch(() => null);
+  const viewport = origin?.cssVisualViewport;
+  if (!viewport || !(viewport.clientWidth > 0) || !(viewport.clientHeight > 0)) return null;
+  const restore = {
+    width: viewport.clientWidth,
+    height: viewport.clientHeight,
+    ...(typeof origin.cssDevicePixelRatio === 'number' ? { deviceScaleFactor: origin.cssDevicePixelRatio } : {}),
+  };
+  // 多 1px 再还原：合成器只要看到度量变化就会重绘一帧。
+  await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', { ...restore, width: restore.width + 1 })
+    .catch(() => {});
+  return async () => {
+    await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', restore).catch(() => {});
+  };
+}
 async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText }) {
   try {
     let result = {};
@@ -393,7 +430,12 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           delete cmdParams.contextId;
         }
         try {
-          result = await chrome.debugger.sendCommand(sessionTarget(targetTabId, sessionId), method, cmdParams);
+          const restoreFrame = await nudgeFrameForCapture(sessionTarget(targetTabId, sessionId), method, cmdParams).catch(() => null);
+          try {
+            result = await chrome.debugger.sendCommand(sessionTarget(targetTabId, sessionId), method, cmdParams);
+          } finally {
+            if (restoreFrame) await restoreFrame();
+          }
         } catch (cmdErr) {
           if (cmdParams.contextId !== undefined && /Cannot find context with specified id/i.test(String(cmdErr?.message || cmdErr))) {
             delete cmdParams.contextId;
