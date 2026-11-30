@@ -97,7 +97,7 @@ function parseCliArgs(argv) {
       continue;
     }
     const key = token.slice(2);
-    if (['json', 'default', 'all'].includes(key)) {
+    if (['json', 'default', 'all', 'replace'].includes(key)) {
       flags[key] = true;
       continue;
     }
@@ -383,16 +383,26 @@ async function exportProfileCookies(configFile, provider) {
     background: true,
   }, { signal: AbortSignal.timeout(25_000) });
   try {
-    const res = await session.page.sendCDP('Storage.getCookies', {});
+    // 必须走 tab 级 Network.getAllCookies（绑定当前 tab 所在 Profile 的 StoragePartition）。
+    // 不能使用不带 browserContextId 的 Storage.getCookies：在桌面 Chrome 多 Profile 共进程模式下会误返回最后活跃/默认 Profile 的 Cookie，导致跨账号串流。
+    const res = await session.page.sendCDP('Network.getAllCookies', {}).catch(error => {
+      if (/Command unavailable/i.test(String(error?.message || ''))) {
+        throw new Error(
+          `Profile「${provider.name}」的 AAP Stagehand 扩展不支持按 Profile 隔离导出（缺少 Network.getAllCookies）。`
+          + '请先执行 aap update --client all 并在该 Chrome Profile 重载扩展后重试。',
+        );
+      }
+      throw error;
+    });
     return Array.isArray(res?.cookies) ? res.cookies : [];
   } finally {
     await session.finish(false).catch(() => {});
   }
 }
 
-async function importProfileCookies(configFile, provider, rawCookies) {
+async function importProfileCookies(configFile, provider, rawCookies, { replace = false } = {}) {
   const sanitized = rawCookies.map(sanitizeCookieForImport).filter(Boolean);
-  if (sanitized.length === 0) return { imported: 0, total: rawCookies.length };
+  if (sanitized.length === 0 && !replace) return { imported: 0, total: rawCookies.length, cleared: false };
   const session = await connectStagehandNative({
     name: provider.name,
     profileDirectoryName: provider.profileDirectoryName,
@@ -400,22 +410,25 @@ async function importProfileCookies(configFile, provider, rawCookies) {
     background: true,
   }, { signal: AbortSignal.timeout(30_000) });
   try {
+    if (replace) {
+      await session.page.sendCDP('Network.clearBrowserCookies', {});
+    }
     const BATCH = 200;
     let imported = 0;
     for (let i = 0; i < sanitized.length; i += BATCH) {
       const batch = sanitized.slice(i, i + BATCH);
       try {
-        await session.page.sendCDP('Storage.setCookies', { cookies: batch });
+        await session.page.sendCDP('Network.setCookies', { cookies: batch });
         imported += batch.length;
       } catch {
-        // 批量遇到个别异常 Cookie 时逐条降级，保证其余登录态完整导入
+        // 批量遇到个别异常 Cookie 或旧扩展未放行 Network.setCookies 时逐条降级 Network.setCookie
         for (const cookie of batch) {
           const ok = await session.page.sendCDP('Network.setCookie', cookie).then(() => true, () => false);
           if (ok) imported += 1;
         }
       }
     }
-    return { imported, total: rawCookies.length };
+    return { imported, total: rawCookies.length, cleared: Boolean(replace) };
   } finally {
     await session.finish(false).catch(() => {});
   }
@@ -510,13 +523,14 @@ async function main() {
         results.push({ name, ok: false, error: '目标机器未配置同名 Profile' });
         continue;
       }
-      const res = await importProfileCookies(configFile, provider, cookies);
+      const res = await importProfileCookies(configFile, provider, cookies, { replace: Boolean(flags.replace) });
       results.push({ name, ok: true, ...res });
     }
     if (jsonMode) console.log(JSON.stringify({ ok: true, results }, null, 2));
     else {
       for (const r of results) {
-        console.log(r.ok ? `✅ ${r.name}: 已导入 ${r.imported}/${r.total} 条 Cookie` : `❌ ${r.name}: ${r.error}`);
+        const suffix = r.cleared ? '（已先清空旧 Cookie）' : '';
+        console.log(r.ok ? `✅ ${r.name}: 已导入 ${r.imported}/${r.total} 条 Cookie${suffix}` : `❌ ${r.name}: ${r.error}`);
       }
     }
     return;

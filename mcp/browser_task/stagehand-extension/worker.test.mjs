@@ -331,3 +331,47 @@ test('concurrent open/close isolates tabs without cross-killing and restores use
   assert.equal(existingTabs.has(104), false);
   assert.deepEqual([...existingTabs].sort((a, b) => a - b), [1, 2, 103]);
 });
+
+test('profile-scoped Network cookie CDP commands are allowlisted on task tabs', async () => {
+  const sent = [];
+  const replies = [];
+  const event = { addListener() {} };
+  const port = { postMessage: reply => replies.push(reply) };
+  const chrome = {
+    tabs: {
+      onCreated: event,
+      onRemoved: event,
+      create: async () => ({ id: 42, windowId: 1 }),
+      remove: async () => {},
+    },
+    debugger: {
+      onEvent: event,
+      onDetach: event,
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async (_target, method, params) => {
+        sent.push({ method, params });
+        if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: 'page', type: 'page' } };
+        if (method === 'Network.getAllCookies') return { cookies: [{ name: 'sid', value: 'abc', domain: '.example.com' }] };
+        return {};
+      },
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port });
+  await respond(port, { id: 1, task: 'cookie-sync', op: 'open' });
+  await respond(port, { id: 2, task: 'cookie-sync', op: 'command', method: 'Network.getAllCookies', params: {} });
+  await respond(port, { id: 3, task: 'cookie-sync', op: 'command', method: 'Network.clearBrowserCookies', params: {} });
+  await respond(port, { id: 4, task: 'cookie-sync', op: 'command', method: 'Network.setCookies', params: { cookies: [] } });
+  assert.equal(replies[1]?.error, undefined);
+  assert.equal(replies[1]?.result?.cookies?.[0]?.name, 'sid');
+  assert.equal(replies[2]?.error, undefined);
+  assert.equal(replies[3]?.error, undefined);
+  assert.deepEqual(
+    sent.filter(item => item.method.startsWith('Network.')).map(item => item.method),
+    ['Network.enable', 'Network.getAllCookies', 'Network.clearBrowserCookies', 'Network.setCookies'],
+  );
+});
