@@ -106,7 +106,11 @@ export async function runUpdateCommand(
       `已回滚：${result.fromRelease} → ${result.toRelease}`,
       `快照目录：${result.snapshotDir}`,
       ...result.extensionReloads.map(item =>
-        `扩展重载 [${item.provider}]：${item.reloaded ? '已自动触发' : `未自动重载（${item.reason ?? '未知原因'}）`}`,
+        `扩展重载 [${item.provider}]：${
+          item.reloaded
+            ? (item.method === 'headless-restart' ? '已自动重启无头实例' : '已自动触发')
+            : `未自动重载（${item.reason ?? '未知原因'}）`
+        }`,
       ),
       ...result.manualActions.map(note => `提示：${note}`),
     ];
@@ -163,7 +167,11 @@ export async function runUpdateCommand(
       ...(result.mcpCurrentDir ? [`MCP 固定入口：${result.mcpCurrentDir}（已通知热重载）`] : []),
       ...(result.skillLinks?.length ? [`全局 Skill 软链：${result.skillLinks.join(', ')}`] : []),
       ...result.extensionReloads.map(item =>
-        `扩展重载 [${item.provider}]：${item.reloaded ? '已自动触发' : `未自动重载（${item.reason ?? '未知原因'}）`}`,
+        `扩展重载 [${item.provider}]：${
+          item.reloaded
+            ? (item.method === 'headless-restart' ? '已自动重启无头实例' : '已自动触发')
+            : `未自动重载（${item.reason ?? '未知原因'}）`
+        }`,
       ),
       ...result.manualActions.map(note => `提示：${note}`),
     ]),

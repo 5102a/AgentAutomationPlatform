@@ -273,10 +273,11 @@ export async function runDoctorChecks(
       // offline
     }
   }
-  if (fix && onlineProviders.length > 0) {
+  const hasHeadlessProviders = nativeProviders.some(p => (p as { headless?: boolean }).headless === true);
+  if (fix && (onlineProviders.length > 0 || hasHeadlessProviders)) {
     const reloaded = await triggerExtensionReloads(env).catch(() => []);
     const okReloads = reloaded.filter(r => r.reloaded).map(r => r.provider);
-    if (okReloads.length > 0) fixed.push(`已触发扩展热重载：${okReloads.join(', ')}`);
+    if (okReloads.length > 0) fixed.push(`已触发扩展热重载/无头实例重启：${okReloads.join(', ')}`);
   }
   checks.push({
     id: 'extension',

@@ -122,6 +122,7 @@ export interface UpdateCheckResult {
 export interface ExtensionReloadAttempt {
   readonly provider: string;
   readonly reloaded: boolean;
+  readonly method?: 'reload' | 'headless-restart';
   readonly reason?: string;
 }
 
@@ -700,25 +701,76 @@ export async function syncCurrentMcpTree(
   return { currentMcpDir, syncedDirs, generationFile };
 }
 
+async function resolveHeadlessProfileScript(
+  env: NodeJS.ProcessEnv,
+  updateHome?: string,
+  repoRoot?: string,
+): Promise<string | null> {
+  const candidates = [
+    join(resolve(updateHome ?? resolveUpdateHome(env)), 'current', 'mcp', 'browser_task', 'headless-profile.mjs'),
+    join(resolve(repoRoot ?? resolveRepoRoot(env)), 'mcp', 'browser_task', 'headless-profile.mjs'),
+  ];
+  for (const candidate of candidates) {
+    if (await pathExists(candidate)) return candidate;
+  }
+  return null;
+}
+
 export async function triggerExtensionReloads(
   env: NodeJS.ProcessEnv = process.env,
   fetchImpl: typeof fetch = fetch,
+  options: {
+    readonly updateHome?: string;
+    readonly repoRoot?: string;
+    readonly restartHeadless?: (provider: string) => Promise<void>;
+  } = {},
 ): Promise<readonly ExtensionReloadAttempt[]> {
   const configFile = resolveBrowserConfigPath(env);
-  const config = await readJsonOptional<{ browserProviders?: Array<{ name: string; enabled?: boolean; transport?: string }> }>(
-    configFile,
-  );
+  const config = await readJsonOptional<{
+    browserProviders?: Array<{ name: string; enabled?: boolean; transport?: string; headless?: boolean }>;
+  }>(configFile);
   if (!config?.browserProviders?.length) return [];
   const stateDir = dirname(configFile);
   const results: ExtensionReloadAttempt[] = [];
+  let cachedHeadlessScript: string | null | undefined;
   for (const item of config.browserProviders) {
     if (item.enabled === false || item.transport !== 'stagehand-native') continue;
     if (!/^[A-Za-z0-9_-]{1,40}$/.test(item.name)) continue;
+
+    // Linux --headless=new 下 chrome.runtime.reload() 不会自动唤醒 Service Worker 重连 Native Host，
+    // 直接重启对应无头实例以重新加载最新扩展并保持持久 user-data 登录态。
+    if (item.headless === true) {
+      try {
+        if (options.restartHeadless) {
+          await options.restartHeadless(item.name);
+        } else {
+          if (cachedHeadlessScript === undefined) {
+            cachedHeadlessScript = await resolveHeadlessProfileScript(env, options.updateHome, options.repoRoot);
+          }
+          if (!cachedHeadlessScript) {
+            results.push({ provider: item.name, reloaded: false, method: 'headless-restart', reason: '未找到 headless-profile.mjs' });
+            continue;
+          }
+          await exec(process.execPath, [cachedHeadlessScript, 'restart', item.name, '--json'], {
+            cwd: dirname(cachedHeadlessScript),
+            env: { ...env, AAP_BROWSER_TASK_CONFIG: configFile },
+            windowsHide: true,
+            timeout: 30_000,
+          });
+        }
+        results.push({ provider: item.name, reloaded: true, method: 'headless-restart' });
+      } catch (error) {
+        const msg = error instanceof Error ? error.message : String(error);
+        results.push({ provider: item.name, reloaded: false, method: 'headless-restart', reason: `无头实例重启失败：${msg.split('\n')[0]}` });
+      }
+      continue;
+    }
+
     const prefix = join(stateDir, `stagehand-native-${item.name}`);
     const pairing = await readJsonOptional<{ token?: string; instance?: string }>(`${prefix}.json`);
     const endpoint = await readJsonOptional<{ port?: number; instance?: string }>(`${prefix}.endpoint.json`);
     if (!pairing?.token || !endpoint?.port || pairing.instance !== endpoint.instance) {
-      results.push({ provider: item.name, reloaded: false, reason: '扩展未在线或未配对' });
+      results.push({ provider: item.name, reloaded: false, method: 'reload', reason: '扩展未在线或未配对' });
       continue;
     }
     try {
@@ -728,13 +780,13 @@ export async function triggerExtensionReloads(
         signal: AbortSignal.timeout(4000),
       });
       if (res.ok) {
-        results.push({ provider: item.name, reloaded: true });
+        results.push({ provider: item.name, reloaded: true, method: 'reload' });
       } else {
         const body = await res.json().catch(() => ({})) as { error?: string };
-        results.push({ provider: item.name, reloaded: false, reason: body.error ?? `HTTP ${res.status}` });
+        results.push({ provider: item.name, reloaded: false, method: 'reload', reason: body.error ?? `HTTP ${res.status}` });
       }
     } catch {
-      results.push({ provider: item.name, reloaded: false, reason: '扩展当前离线（未打开对应 Chrome Profile）' });
+      results.push({ provider: item.name, reloaded: false, method: 'reload', reason: '扩展当前离线（未打开对应 Chrome Profile）' });
     }
   }
   return results;
@@ -1012,17 +1064,11 @@ export async function applyUpdate(options: {
       globalCliLink = shim.globalCliLink;
     }
 
-    // 3. 应用 Chrome 扩展到固定 current 目录并尝试自动重载
+    // 3. 同步 Chrome 扩展到固定 current 目录（待 MCP 与 Native Host 就绪后统一触发重载/无头重启）
+    let extensionSynced = false;
     if (selected.has('extension') && await pathExists(join(snapshotDir, 'extensions', 'stagehand'))) {
       await syncDirectoryAtomic(join(snapshotDir, 'extensions', 'stagehand'), extensionCurrentDir);
-      extensionReloads = await triggerExtensionReloads(env, options.fetchImpl);
-      const anyFailed = extensionReloads.some(item => !item.reloaded);
-      if (extensionReloads.length === 0 || anyFailed) {
-        manualActions.push(
-          `Chrome 扩展已同步至 ${extensionCurrentDir}（v${targetManifest.components.extension.stagehand?.version ?? ''}）。`
-          + '如 Chrome 尚未自动重载，请打开 chrome://extensions 点击刷新（首次使用可改为加载该固定目录）。',
-        );
-      }
+      extensionSynced = true;
     }
 
     // 3.5 同步 AAP 产品使用指南 Skill 到固定目录并软链至各 Agent 全局 skills 目录
@@ -1087,6 +1133,7 @@ export async function applyUpdate(options: {
     }
 
     // 5. 按需更新 Native Messaging Host 注册（优先指向固定 updates/current/mcp 路径）
+    let nativeHostUpdated = false;
     if (selected.has('native-host')) {
       const nativePlan = plan.find(item => item.component === 'native-host');
       const currentNativeSetup = join(updateHome, 'current', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
@@ -1104,9 +1151,18 @@ export async function applyUpdate(options: {
       if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitchToCurrent) && await pathExists(setupScript) && await pathExists(browserConfig)) {
         await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env, windowsHide: true, timeout: 30000 });
         applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
-        if (!selected.has('extension')) {
-          extensionReloads = await triggerExtensionReloads(env, options.fetchImpl);
-        }
+        nativeHostUpdated = true;
+      }
+    }
+
+    // 5.5 扩展或 Native Host 更新完成后统一触发重载（桌面端热重载，headless 实例自动重启以加载新版扩展与 Native Host）
+    if (extensionSynced || nativeHostUpdated) {
+      extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, { updateHome, repoRoot });
+      if (extensionSynced && (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded))) {
+        manualActions.push(
+          `Chrome 扩展已同步至 ${extensionCurrentDir}（v${targetManifest.components.extension.stagehand?.version ?? ''}）。`
+          + '如 Chrome 尚未自动重载，请打开 chrome://extensions 点击刷新（首次使用可改为加载该固定目录）。',
+        );
       }
     }
 
@@ -1223,12 +1279,10 @@ export async function rollbackUpdate(options: {
     cliBinPath = shim.cliBinPath;
   }
 
+  let extensionRolledBack = false;
   if (await pathExists(extSnapshot)) {
     await syncDirectoryAtomic(extSnapshot, extensionCurrentDir);
-    extensionReloads = await triggerExtensionReloads(env, options.fetchImpl);
-    if (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded)) {
-      manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
-    }
+    extensionRolledBack = true;
   }
   const skillSnapshotBase = join(target.snapshotDir, 'skills');
   const skillEntries = await readdir(skillSnapshotBase, { withFileTypes: true }).catch(() => []);
@@ -1254,6 +1308,12 @@ export async function rollbackUpdate(options: {
   const browserConfig = resolveBrowserConfigPath(env);
   if (await pathExists(targetNativeSetup) && await pathExists(browserConfig)) {
     await exec(process.execPath, [targetNativeSetup, '--all'], { cwd: dirname(targetNativeSetup), env, windowsHide: true, timeout: 30000 }).catch(() => {});
+  }
+  if (extensionRolledBack) {
+    extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, { updateHome });
+    if (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded)) {
+      manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
+    }
   }
   manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热回滚至目标版本；旧版直连会话请重连一次。');
 

@@ -20,6 +20,7 @@ import {
   planUpdate,
   rollbackUpdate,
   syncCurrentMcpTree,
+  triggerExtensionReloads,
   type ReleaseManifest,
 } from '../src/cli/update-engine.ts';
 
@@ -612,3 +613,45 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('triggerExtensionReloads：headless provider 走无头重启而非 POST /reload，桌面 provider 仍走 /reload', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-headless-reload-'));
+  const browserConfigFile = join(workDir, 'local.json');
+  const token = 'b'.repeat(64);
+  const instance = '22222222-3333-4444-5555-666666666666';
+  const fetchedUrls: string[] = [];
+  const restarted: string[] = [];
+
+  await writeFile(browserConfigFile, JSON.stringify({
+    browserProviders: [
+      { name: 'devbox-headless', enabled: true, transport: 'stagehand-native', headless: true },
+      { name: 'desktop-chrome', enabled: true, transport: 'stagehand-native' },
+    ],
+  }));
+  await writeFile(join(workDir, 'stagehand-native-desktop-chrome.json'), JSON.stringify({ version: 1, instance, token }));
+  await writeFile(join(workDir, 'stagehand-native-desktop-chrome.endpoint.json'), JSON.stringify({ instance, port: 19999 }));
+
+  try {
+    const results = await triggerExtensionReloads(
+      { ...process.env, AAP_BROWSER_TASK_CONFIG: browserConfigFile },
+      (async (url: string | URL | Request) => {
+        fetchedUrls.push(String(url));
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch,
+      {
+        restartHeadless: async provider => {
+          restarted.push(provider);
+        },
+      },
+    );
+    assert.deepEqual(restarted, ['devbox-headless']);
+    assert.deepEqual(fetchedUrls, ['http://127.0.0.1:19999/reload']);
+    assert.deepEqual(results, [
+      { provider: 'devbox-headless', reloaded: true, method: 'headless-restart' },
+      { provider: 'desktop-chrome', reloaded: true, method: 'reload' },
+    ]);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
