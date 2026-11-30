@@ -13,7 +13,7 @@ import {
   resolveSafeTmpDir,
   resolveSubprocessCommand,
 } from './platform.mjs';
-import { buildHeadlessChromeArgs } from './headless-profile.mjs';
+import { buildHeadlessChromeArgs, restartProfileWithSessionCookies } from './headless-profile.mjs';
 import { posixNativeMessagingDirs } from './stagehand-native-state.mjs';
 
 test('buildBaseEnv strips model/proxy secrets on all platforms and isolates Windows vars to win32', () => {
@@ -229,3 +229,45 @@ test('buildHeadlessChromeArgs and Linux NativeMessagingDirs support persistent h
   assert.ok(dirs.includes('/home/dev/.config/chromium/NativeMessagingHosts'));
   assert.ok(dirs.includes('/home/dev/.config/google-chrome-for-testing/NativeMessagingHosts'));
 });
+
+test('restartProfileWithSessionCookies preserves only session cookies across restart and tolerates offline profiles', async () => {
+  const order = [];
+  let reimported = null;
+  const onlineRes = await restartProfileWithSessionCookies('ai-bytedance', {
+    provider: { name: 'ai-bytedance' },
+    isOnline: async () => true,
+    exportCookies: async () => {
+      order.push('export');
+      return [
+        { name: 'x_lsc_pcd_token', value: 'tok1', domain: '.larkoffice.com', session: true },
+        { name: 'persistent_id', value: 'p1', domain: '.larkoffice.com', session: false, expires: 1999999999 },
+      ];
+    },
+    stop: async () => { order.push('stop'); },
+    start: async () => { order.push('start'); return { ok: true, name: 'ai-bytedance', pid: 101, port: 23456 }; },
+    importCookies: async cookies => {
+      order.push('import');
+      reimported = cookies;
+      return { imported: cookies.length, total: cookies.length };
+    },
+  });
+  assert.deepEqual(order, ['export', 'stop', 'start', 'import']);
+  assert.deepEqual(reimported.map(c => c.name), ['x_lsc_pcd_token']);
+  assert.equal(onlineRes.preservedSessionCookies, 1);
+  assert.equal(onlineRes.restoredSessionCookies, 1);
+
+  // 离线状态不阻断重启
+  const offlineOrder = [];
+  const offlineRes = await restartProfileWithSessionCookies('ai-test', {
+    provider: { name: 'ai-test' },
+    isOnline: async () => false,
+    exportCookies: async () => { throw new Error('should not export when offline'); },
+    stop: async () => { offlineOrder.push('stop'); },
+    start: async () => { offlineOrder.push('start'); return { ok: true, name: 'ai-test', pid: 102, port: 23457 }; },
+    importCookies: async () => { throw new Error('should not import when none preserved'); },
+  });
+  assert.deepEqual(offlineOrder, ['stop', 'start']);
+  assert.equal(offlineRes.preservedSessionCookies, 0);
+  assert.equal(offlineRes.restoredSessionCookies, 0);
+});
+

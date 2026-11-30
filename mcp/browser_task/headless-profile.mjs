@@ -434,6 +434,48 @@ async function importProfileCookies(configFile, provider, rawCookies, { replace 
   }
 }
 
+export async function restartProfileWithSessionCookies(name, {
+  provider,
+  isOnline,
+  exportCookies,
+  stop,
+  start,
+  importCookies,
+}) {
+  // 重启前尝试抓取内存中的纯会话级（无 expires）Cookie，重启后回灌，避免飞书等依赖 session cookie 的租户掉登
+  let sessionCookies = [];
+  if (provider && await isOnline().catch(() => false)) {
+    const allCookies = await exportCookies().catch(() => []);
+    sessionCookies = Array.isArray(allCookies) ? allCookies.filter(c => c?.session === true) : [];
+  }
+  await stop();
+  const started = await start();
+  let restoredSessionCookies = 0;
+  if (sessionCookies.length > 0 && provider) {
+    const res = await importCookies(sessionCookies).catch(() => null);
+    restoredSessionCookies = res?.imported ?? 0;
+  }
+  return {
+    ...started,
+    name: started?.name ?? name,
+    preservedSessionCookies: sessionCookies.length,
+    restoredSessionCookies,
+  };
+}
+
+async function restartOne(configFile, root, name, flags) {
+  const config = await readState(configFile);
+  const provider = (config?.browserProviders ?? []).find(item => item.name === name);
+  return await restartProfileWithSessionCookies(name, {
+    provider,
+    isOnline: async () => (await checkEndpointReady(configFile, name)).online,
+    exportCookies: () => exportProfileCookies(configFile, provider),
+    stop: () => stopOne(configFile, name),
+    start: () => startOne(configFile, root, name, flags),
+    importCookies: cookies => importProfileCookies(configFile, provider, cookies, { replace: false }),
+  });
+}
+
 async function main() {
   const root = resolveRoot();
   const configFile = resolveConfigFile();
@@ -557,11 +599,15 @@ async function main() {
     if (names.length === 0) throw new Error('用法：node headless-profile.mjs restart <name|--all> [--json]');
     const results = [];
     for (const name of names) {
-      await stopOne(configFile, name);
-      results.push(await startOne(configFile, root, name, flags));
+      results.push(await restartOne(configFile, root, name, flags));
     }
     if (jsonMode) console.log(JSON.stringify({ ok: true, results }, null, 2));
-    else for (const r of results) console.log(`🔄 已重启无头 Profile「${r.name}」（PID=${r.pid}, 127.0.0.1:${r.port}）`);
+    else for (const r of results) {
+      const cookieNote = r.preservedSessionCookies > 0
+        ? `，已回灌 ${r.restoredSessionCookies}/${r.preservedSessionCookies} 条会话 Cookie`
+        : '';
+      console.log(`🔄 已重启无头 Profile「${r.name}」（PID=${r.pid}, 127.0.0.1:${r.port}${cookieNote}）`);
+    }
     return;
   }
 
