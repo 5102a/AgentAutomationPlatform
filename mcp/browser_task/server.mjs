@@ -209,7 +209,7 @@ function checkedTask(args, extra, options) {
   const budget = estimateTaskBudget({ goal: args.goal, timeoutMs: args.timeoutMs });
   return runBrowserTaskWithinDeadline(recoveryRoot,
     (trace, guard, signal) => runBrowserTask(args, { ...extra, signal }, { ...options, trace, guard }),
-    options?.laneHeaders ? { ...args, laneHeaders: options.laneHeaders, selectedSession: options.selected } : args,
+    options?.laneHeaders || options?.mockRoutes ? { ...args, laneHeaders: options.laneHeaders, selectedSession: options.selected } : args,
     AbortSignal.any([extra.signal, tasks.signal]), budget);
 }
 
@@ -239,8 +239,16 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
       return failedBrowserTask(browserFailure('LANE_PROVIDER_CONFLICT', 'input', 'The requested provider differs from the lane preset provider.',
         'agent', 'Use the lane preset provider or an isolated session.'));
     }
+    let fellBackFrom = null;
     try {
-      selected = selectSession(args.startUrl, args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? []);
+      // lane / mock 分支同样要走探活回退：带 mockRoutes 的任务此前只要默认 Profile 关窗
+      // 就直接报 AUTH_OR_PROFILE_REQUIRED，而另一个 Profile 明明可用。
+      const choice = await selectReachableSession(
+        args.startUrl, args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [], [],
+        candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
+      );
+      selected = choice.session;
+      fellBackFrom = choice.fellBackFrom;
     } catch {
       return profileUnavailable();
     }
@@ -248,6 +256,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
       ...(lane.headers && { laneHeaders: lane.headers }),
       ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
       selected,
+      ...(fellBackFrom && { failoverFrom: fellBackFrom }),
     };
   }
   if (!effectiveParallel) return checkedTask(args, extra, laneOptions);
@@ -343,9 +352,12 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, visible, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, mockRoutes, selected } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, visible, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
+  if (failoverFrom) {
+    await trace?.record('provider_failover', { from: failoverFrom, to: selected?.name ?? null }).catch(() => {});
+  }
   try {
     if (selected === undefined) {
       // 自动选择时做一次探活：默认 Profile 的窗口关着时，回退到另一个确实在线的 Profile，

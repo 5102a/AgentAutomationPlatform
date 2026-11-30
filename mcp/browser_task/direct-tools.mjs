@@ -17,8 +17,8 @@ import {
 import { resolveLaneHeaders } from './lane-headers.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { compactSnapshot } from './platform.mjs';
-import { assertAllowedPage, selectSession } from './session-routing.mjs';
-import { connectStagehandNative } from './stagehand-native-client.mjs';
+import { assertAllowedPage, selectReachableSession } from './session-routing.mjs';
+import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 
 const directAnnotationSchema = z.object({
@@ -80,9 +80,19 @@ export function registerDirectBrowserTools({
         ? resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders })
         : { headers: undefined, provider: undefined };
       const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
-      const selected = selectSession(targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? []);
+      // 与 browser_task 用同一套选路规则：显式点名 provider 时不回退，自动选择时
+      // 探活并回退到真正在线的那个。此前这里只按配置选，默认 Profile 关窗就让
+      // browser_extract / browser_inspect 全部报 "Stagehand is offline"。
+      const choice = await selectReachableSession(
+        targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
+        candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
+      );
+      const selected = choice.session;
       if (!selected || selected.transport !== 'stagehand-native') {
         throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
+      }
+      if (choice.fellBackFrom) {
+        await trace.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
       }
       selectedProviderName = selected.name;
       const tConn = performance.now();

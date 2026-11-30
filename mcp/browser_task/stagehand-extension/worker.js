@@ -593,10 +593,18 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             body: encodeBase64Utf8(matched.body ?? ''),
           });
         };
+        // 请求已经被 Fetch 域暂停，必须有人把它放行，否则页面会一直转圈。
+        // 任何一条路径——延迟超时、tab 已关闭、 fulfill 本身失败——都要有兜底放行。
+        const release = () => {
+          void chrome.debugger.sendCommand(target, 'Fetch.continueRequest', { requestId: params.requestId }).catch(() => {});
+        };
         if (matched.delayMs > 0) {
-          setTimeout(() => { void fulfill().catch(() => {}); }, matched.delayMs);
+          setTimeout(() => {
+            if (tab.closing || tabs.get(task) !== tab) { release(); return; }
+            void fulfill().catch(release);
+          }, matched.delayMs);
         } else {
-          void fulfill().catch(() => {});
+          void fulfill().catch(release);
         }
       } else {
         void chrome.debugger.sendCommand(target, 'Fetch.continueRequest', {

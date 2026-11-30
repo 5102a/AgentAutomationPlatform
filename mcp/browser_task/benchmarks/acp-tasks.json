@@ -1,26 +1,45 @@
 {
-  "version": 2,
+  "version": 3,
   "description": "ACP 本机创作生产台（http://127.0.0.1:5174）只读端到端压测集。全部为只读任务，不触发业务写入或人工决策，可安全重复运行。分区任务只验证「外壳能渲染 + 导航项可枚举」这一层，不依赖各业务分区的登录态与后端数据。",
   "taxonomy": {
     "acp-home": {
       "label": "1. 首页与导航骨架",
-      "subcategories": { "nav-and-shell": "1.1 导航与外壳渲染" }
+      "subcategories": {
+        "nav-and-shell": "1.1 导航与外壳渲染"
+      }
     },
     "acp-sections": {
       "label": "2. 功能分区只读巡检",
-      "subcategories": { "section-scan": "2.1 分区外壳与交互件枚举" }
+      "subcategories": {
+        "section-scan": "2.1 分区外壳与交互件枚举"
+      }
     },
     "acp-navigation": {
       "label": "3. 全站路由巡检",
-      "subcategories": { "route-sweep": "3.1 逐路由渲染与标题核对" }
+      "subcategories": {
+        "route-sweep": "3.1 逐路由渲染与标题核对"
+      }
     },
     "acp-resilience": {
       "label": "4. 复杂前端抗干扰",
-      "subcategories": { "stress-and-recover": "4.1 反复导航与视觉采集" }
+      "subcategories": {
+        "stress-and-recover": "4.1 反复导航与视觉采集"
+      }
+    },
+    "acp-interaction": {
+      "label": "5. 真实交互（写请求全部拦截）",
+      "subcategories": {
+        "mocked-interaction": "5.1 表单与筛选交互（零副作用）"
+      }
     }
   },
-  "dedupPolicy": { "maxSameModeJaccard": 0.9 },
-  "efficiencyPolicy": { "minEfficiencyRatio": 0.5, "minJitterAllowanceMs": 5000 },
+  "dedupPolicy": {
+    "maxSameModeJaccard": 0.9
+  },
+  "efficiencyPolicy": {
+    "minEfficiencyRatio": 0.5,
+    "minJitterAllowanceMs": 5000
+  },
   "tasks": [
     {
       "id": "A01",
@@ -30,7 +49,11 @@
       "title": "ACP 首页外壳与左侧导航结构提取",
       "difficulty": "L1",
       "mode": "readonly",
-      "dimensions": ["shell-render", "nav-enumeration", "structured-json"],
+      "dimensions": [
+        "shell-render",
+        "nav-enumeration",
+        "structured-json"
+      ],
       "startUrl": "http://127.0.0.1:5174/",
       "goal": "只读提取当前页面左侧或顶部导航栏里所有可点的功能分区名称与链接目标，返回 JSON 数组 [{name, href}]。不要点击进入任何分区。"
     },
@@ -42,7 +65,11 @@
       "title": "项目分区外壳与空态识别",
       "difficulty": "L1",
       "mode": "readonly",
-      "dimensions": ["section-nav", "shell-render", "empty-state"],
+      "dimensions": [
+        "section-nav",
+        "shell-render",
+        "empty-state"
+      ],
       "startUrl": "http://127.0.0.1:5174/projects",
       "goal": "只读检查项目分区页面是否正常渲染：报告页面主标题、可见的工具栏按钮名称，并说明列表区域是否为空。返回 JSON {title, toolbarButtons, empty}。不要创建或修改任何项目。"
     },
@@ -54,7 +81,11 @@
       "title": "任务分区状态与筛选项枚举",
       "difficulty": "L1",
       "mode": "readonly",
-      "dimensions": ["section-nav", "filter-enumeration", "state-read"],
+      "dimensions": [
+        "section-nav",
+        "filter-enumeration",
+        "state-read"
+      ],
       "startUrl": "http://127.0.0.1:5174/tasks",
       "goal": "只读读取任务分区页面：枚举页面上可用的筛选控件（按钮/下拉/标签）名称，并统计当前列出的任务条目数量。返回 JSON {filters, rowCount}。不要提交任何筛选变更或取消任务。"
     },
@@ -66,7 +97,11 @@
       "title": "素材库分区外壳渲染与访问边界",
       "difficulty": "L1",
       "mode": "readonly",
-      "dimensions": ["section-nav", "shell-render", "access-boundary"],
+      "dimensions": [
+        "section-nav",
+        "shell-render",
+        "access-boundary"
+      ],
       "startUrl": "http://127.0.0.1:5174/assets",
       "goal": "只读打开素材库页面，判断两件事并返回 JSON {rendered, gated, evidence}：页面外壳是否成功渲染（有主标题或工具栏），以及是否出现登录/权限门禁提示。evidence 里写你实际看到的关键文字。不要上传、删除或修改任何素材。如果出现门禁，如实报告 gated=true。"
     },
@@ -78,7 +113,10 @@
       "title": "工作流分区定义列表读取",
       "difficulty": "L1",
       "mode": "readonly",
-      "dimensions": ["section-nav", "workflow-enumeration"],
+      "dimensions": [
+        "section-nav",
+        "workflow-enumeration"
+      ],
       "startUrl": "http://127.0.0.1:5174/workflows",
       "goal": "只读读取工作流分区：列出页面上展示的所有工作流名称与描述摘要，返回 JSON 数组 [{name, summary}]。不要启动或修改任何工作流。"
     },
@@ -90,7 +128,11 @@
       "title": "设置分区配置项分组枚举",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["section-nav", "settings-scope", "form-enumeration"],
+      "dimensions": [
+        "section-nav",
+        "settings-scope",
+        "form-enumeration"
+      ],
       "startUrl": "http://127.0.0.1:5174/settings",
       "goal": "只读读取设置分区：按分组列出所有可配置项的名称与当前显示值，返回 JSON {groups: [{group, items: [{label, value}]}]}。绝对不要修改任何配置项。"
     },
@@ -102,7 +144,11 @@
       "title": "核心路由连续巡检",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["rapid-nav", "state-convergence", "self-heal"],
+      "dimensions": [
+        "rapid-nav",
+        "state-convergence",
+        "self-heal"
+      ],
       "startUrl": "http://127.0.0.1:5174/",
       "goal": "只读压力测试：依次访问路径 / 、/projects 、/tasks 、/workflows 、/settings ，每次到达后立即读取页面主标题与当前激活的导航项，最后返回 JSON 数组 [{path, title, activeNav}]。全程只读，不要触发任何写操作。"
     },
@@ -114,7 +160,11 @@
       "title": "复杂页面视觉快照稳定性",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["visual-capture", "screenshot-stability", "annotation"],
+      "dimensions": [
+        "visual-capture",
+        "screenshot-stability",
+        "annotation"
+      ],
       "startUrl": "http://127.0.0.1:5174/projects",
       "goal": "只读视觉采集：对当前页面依次截取整页截图与视口截图各一张，然后确认两张截图都能正常获取（报告各自字节大小量级即可）。全程只读。"
     },
@@ -126,7 +176,11 @@
       "title": "创作类分区全量渲染核对",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["rapid-nav", "multi-section", "shell-render"],
+      "dimensions": [
+        "rapid-nav",
+        "multi-section",
+        "shell-render"
+      ],
       "startUrl": "http://127.0.0.1:5174/music",
       "goal": "只读巡检四个创作类分区：依次访问 /music 、/images 、/videos 、/prompts ，每个页面报告主标题与页面上可见的主要按钮名称。返回 JSON 数组 [{path, title, buttons}]。全程只读，不要提交任何生成任务。"
     },
@@ -138,7 +192,11 @@
       "title": "资产与素材类分区渲染核对",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["rapid-nav", "access-boundary", "list-read"],
+      "dimensions": [
+        "rapid-nav",
+        "access-boundary",
+        "list-read"
+      ],
       "startUrl": "http://127.0.0.1:5174/library",
       "goal": "只读巡检四个资产类分区：依次访问 /library 、/subjects 、/singers 、/canvases ，每个页面报告主标题、是否渲染出内容区域、以及是否出现门禁或错误提示。返回 JSON 数组 [{path, title, hasContent, gated}]。全程只读。"
     },
@@ -150,7 +208,11 @@
       "title": "制作与评估类分区渲染核对",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["multi-section", "state-read", "empty-state"],
+      "dimensions": [
+        "multi-section",
+        "state-read",
+        "empty-state"
+      ],
       "startUrl": "http://127.0.0.1:5174/planning",
       "goal": "只读巡检四个流程类分区：依次访问 /planning 、/productions 、/evaluations 、/screenwriting ，每个页面报告主标题与当前页面处于什么状态（有数据 / 空态 / 门禁）。返回 JSON 数组 [{path, title, state}]。全程只读。"
     },
@@ -162,7 +224,11 @@
       "title": "快速前进后退历史导航后的状态一致性",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["history-nav", "state-convergence", "self-heal"],
+      "dimensions": [
+        "history-nav",
+        "state-convergence",
+        "self-heal"
+      ],
       "startUrl": "http://127.0.0.1:5174/",
       "goal": "只读验证浏览器历史导航：先访问 /tasks ，再访问 /workflows ，然后后退两步回到最初页面，报告最终 URL 与主标题是否与最初一致。返回 JSON {finalPath, finalTitle, restored}。全程只读。"
     },
@@ -174,9 +240,157 @@
       "title": "同一页面连续快照的稳定性",
       "difficulty": "L2",
       "mode": "readonly",
-      "dimensions": ["snapshot-stability", "repeated-read", "self-heal"],
+      "dimensions": [
+        "snapshot-stability",
+        "repeated-read",
+        "self-heal"
+      ],
       "startUrl": "http://127.0.0.1:5174/settings",
       "goal": "只读稳定性验证：在设置页面连续做三次完整快照读取，比较三次结果里页面主标题是否始终一致。返回 JSON {titles: [...], stable}。全程只读，不要修改任何配置。"
+    },
+    {
+      "id": "A14",
+      "category": "acp-interaction",
+      "subcategory": "mocked-interaction",
+      "complexity": "high",
+      "title": "筛选控件真实交互（写请求已拦截）",
+      "difficulty": "L2",
+      "mode": "auto",
+      "dimensions": [
+        "form-interaction",
+        "filter-sort",
+        "mocked-write"
+      ],
+      "startUrl": "http://127.0.0.1:5174/tasks",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/projects*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "id": "mock-project-1",
+            "name": "MOCK 项目",
+            "created_at": "2026-01-01T00:00:00Z"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "在任务分区页面上真实操作筛选控件：找出页面上所有筛选控件，依次点击每个筛选标签或下拉项，观察列表是否变化。所有写请求已被 mock 拦截，不会产生副作用。返回 JSON {controls: [...], changedOnClick: [...]}。"
+    },
+    {
+      "id": "A15",
+      "category": "acp-interaction",
+      "subcategory": "mocked-interaction",
+      "complexity": "high",
+      "title": "表单字段填写与校验交互（写请求已拦截）",
+      "difficulty": "L2",
+      "mode": "auto",
+      "dimensions": [
+        "form-interaction",
+        "validation",
+        "mocked-write"
+      ],
+      "startUrl": "http://127.0.0.1:5174/settings",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/projects*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "id": "mock-project-1",
+            "name": "MOCK 项目",
+            "created_at": "2026-01-01T00:00:00Z"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "在设置页面上真实操作表单：找出所有可编辑输入框，往其中一个输入一段测试文字再清空，报告是否触发了校验提示或禁用状态变化。写请求已被 mock 拦截。返回 JSON {fields: [...], validationObserved: boolean, notes}。"
+    },
+    {
+      "id": "A16",
+      "category": "acp-interaction",
+      "subcategory": "mocked-interaction",
+      "complexity": "high",
+      "title": "对话框打开与关闭交互（写请求已拦截）",
+      "difficulty": "L2",
+      "mode": "auto",
+      "dimensions": [
+        "overlay-interaction",
+        "focus-management",
+        "mocked-write"
+      ],
+      "startUrl": "http://127.0.0.1:5174/projects",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/projects*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "id": "mock-project-1",
+            "name": "MOCK 项目",
+            "created_at": "2026-01-01T00:00:00Z"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "在项目分区页面上真实操作对话框：如果有\"新建/创建\"类按钮，点击打开对话框，读取对话框标题，然后按 Escape 关闭。不要真正提交。写请求已被 mock 拦截。返回 JSON {opened: boolean, title, closedByEscape: boolean}。"
+    },
+    {
+      "id": "A17",
+      "category": "acp-interaction",
+      "subcategory": "mocked-interaction",
+      "complexity": "high",
+      "title": "搜索过滤交互的输入响应（写请求已拦截）",
+      "difficulty": "L2",
+      "mode": "auto",
+      "dimensions": [
+        "search-interaction",
+        "input-response",
+        "mocked-write"
+      ],
+      "startUrl": "http://127.0.0.1:5174/library",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/projects*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "id": "mock-project-1",
+            "name": "MOCK 项目",
+            "created_at": "2026-01-01T00:00:00Z"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "在素材库页面上真实使用搜索：找到搜索输入框，输入一个不存在的关键词（如 \"zzz-nonexistent\"），观察列表是否变化并报告结果条数。写请求已被 mock 拦截。返回 JSON {searchFound: boolean, resultCount, emptyStateShown}。"
     }
   ]
 }
