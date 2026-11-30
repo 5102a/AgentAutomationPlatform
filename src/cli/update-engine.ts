@@ -528,16 +528,24 @@ export async function switchPlatformAndInstallShim(
 
   if (process.platform === 'win32') {
     const cmdPath = join(binDir, 'aap.cmd');
-    // Node 26 开启 NODE_USE_ENV_PROXY=1 时 undici 不匹配 NO_PROXY CIDR（如 127.0.0.0/8），必须补齐环回字面量避免 127.0.0.1 被送进代理
+    // Node 26 开启 NODE_USE_ENV_PROXY=1 时 undici 不匹配 NO_PROXY CIDR（如 127.0.0.0/8），必须补齐环回字面量避免 127.0.0.1 被送进代理。
+    // 使用括号块包裹 node 调用与 exit /b：cmd.exe 会一次性把整个块读入内存，即使 aap update 期间覆写 aap.cmd 也不会按旧字节偏移续读或重复执行。
     const cmdBody = [
       '@echo off',
+      'setlocal',
       'if not defined NODE_USE_ENV_PROXY set NODE_USE_ENV_PROXY=1',
       'if defined NO_PROXY (set "NO_PROXY=%NO_PROXY%,127.0.0.1,localhost,::1") else (set "NO_PROXY=127.0.0.1,localhost,::1")',
       'if defined no_proxy (set "no_proxy=%no_proxy%,127.0.0.1,localhost,::1") else (set "no_proxy=127.0.0.1,localhost,::1")',
-      `"${nodeBin}" "${entryJs}" %*`,
+      '(',
+      `  "${nodeBin}" "${entryJs}" %*`,
+      '  call exit /b %%ERRORLEVEL%%',
+      ')',
       '',
     ].join('\r\n');
-    await writeFileAtomic(cmdPath, cmdBody);
+    const currentCmd = await readFile(cmdPath, 'utf8').catch(() => null);
+    if (currentCmd !== cmdBody) {
+      await writeFileAtomic(cmdPath, cmdBody);
+    }
     return { cliBinPath: cmdPath };
   }
 
@@ -552,8 +560,11 @@ export async function switchPlatformAndInstallShim(
     `exec ${shellQuote(nodeBin)} ${shellQuote(entryJs)} "$@"`,
     '',
   ].join('\n');
-  await writeFileAtomic(shPath, shBody);
-  await chmod(shPath, 0o755);
+  const currentSh = await readFile(shPath, 'utf8').catch(() => null);
+  if (currentSh !== shBody) {
+    await writeFileAtomic(shPath, shBody);
+    await chmod(shPath, 0o755);
+  }
 
   let globalCliLink: string | undefined;
   if (env.AAP_SKIP_GLOBAL_BIN !== '1') {

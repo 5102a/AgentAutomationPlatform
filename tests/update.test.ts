@@ -19,6 +19,7 @@ import {
   fetchGitHubRelease,
   planUpdate,
   rollbackUpdate,
+  switchPlatformAndInstallShim,
   syncCurrentMcpTree,
   triggerExtensionReloads,
   type ReleaseManifest,
@@ -677,4 +678,58 @@ test('triggerExtensionReloads：headless provider 走无头重启而非 POST /re
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('Windows aap.cmd 垫片在运行期间被就地覆写时不会偏移续读或重复执行，且正确透传退出码', {
+  skip: process.platform !== 'win32' ? 'Windows-only cmd.exe self-overwrite regression test' : false,
+}, async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-cmd-self-overwrite-'));
+  const updateHome = join(workDir, 'updates');
+  const snapshotDir = join(workDir, 'snapshot');
+  const entryDir = join(snapshotDir, 'platform', 'dist', 'cli');
+  const markerFile = join(workDir, 'runs.txt');
+  await mkdir(entryDir, { recursive: true });
+
+  // 模拟一个会就地改写正在运行的 aap.cmd（改变长度并插入干扰行）且支持指定退出码的 CLI 入口
+  await writeFile(join(entryDir, 'index.js'), [
+    "import { appendFileSync, writeFileSync } from 'node:fs';",
+    "const [cmdPath, marker, exitCodeRaw] = process.argv.slice(2);",
+    "appendFileSync(marker, 'run\\n');",
+    "writeFileSync(cmdPath, ['@echo off', 'rem ' + 'X'.repeat(300), 'echo SHOULD_NOT_RUN', ''].join('\\r\\n'));",
+    "process.exit(Number(exitCodeRaw || '0'));",
+    '',
+  ].join('\n'));
+
+  try {
+    const { cliBinPath } = await switchPlatformAndInstallShim(updateHome, snapshotDir);
+    const cmdExe = process.env.ComSpec || 'C:\\Windows\\System32\\cmd.exe';
+    const okRun = await execFileAsync(cmdExe, ['/d', '/c', cliBinPath, cliBinPath, markerFile, '0'], {
+      cwd: workDir,
+      windowsHide: true,
+    });
+    assert.equal(okRun.stderr.trim(), '');
+    assert.doesNotMatch(okRun.stdout, /SHOULD_NOT_RUN/);
+    const runsAfterOk = (await readFile(markerFile, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(runsAfterOk.length, 1);
+
+    // 恢复垫片并验证非 0 退出码透传
+    await switchPlatformAndInstallShim(updateHome, snapshotDir);
+    await assert.rejects(
+      () => execFileAsync(cmdExe, ['/d', '/c', cliBinPath, cliBinPath, markerFile, '7'], {
+        cwd: workDir,
+        windowsHide: true,
+      }),
+      (err: unknown) => {
+        const e = err as { code?: number; stderr?: string };
+        assert.equal(e.code, 7);
+        assert.equal((e.stderr ?? '').trim(), '');
+        return true;
+      },
+    );
+    const runsAfterFail = (await readFile(markerFile, 'utf8')).trim().split(/\r?\n/);
+    assert.equal(runsAfterFail.length, 2);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
 
