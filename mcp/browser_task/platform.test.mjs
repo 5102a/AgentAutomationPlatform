@@ -10,8 +10,11 @@ import {
   resolveDefaultChrome,
   resolveDefaultClaude,
   resolveGatewayConfig,
+  resolveSafeTmpDir,
   resolveSubprocessCommand,
 } from './platform.mjs';
+import { buildHeadlessChromeArgs } from './headless-profile.mjs';
+import { posixNativeMessagingDirs } from './stagehand-native-state.mjs';
 
 test('buildBaseEnv strips model/proxy secrets on all platforms and isolates Windows vars to win32', () => {
   const source = {
@@ -197,4 +200,32 @@ test('parseBrowserTaskOutput parses plain, fenced, prose-wrapped, and double-enc
   );
   assert.equal(proseWithBraces.answer, '42');
   assert.deepEqual(proseWithBraces.sources, ['http://127.0.0.1/']);
+});
+
+test('resolveSafeTmpDir and buildBaseEnv shorten overly long POSIX TMPDIR for Chromium sockets', () => {
+  const longTmp = '/home/user/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-6eKyxM';
+  assert.equal(resolveSafeTmpDir('linux', { TMPDIR: longTmp }, p => p === '/tmp'), '/tmp');
+  assert.equal(resolveSafeTmpDir('linux', { TMPDIR: '/var/tmp' }, p => p === '/tmp'), '/var/tmp');
+
+  const env = buildBaseEnv({ PATH: '/usr/bin', TMPDIR: longTmp }, 'linux');
+  if (process.platform !== 'win32') {
+    assert.equal(env.TMPDIR, '/tmp');
+  }
+});
+
+test('buildHeadlessChromeArgs and Linux NativeMessagingDirs support persistent headless extension profiles', () => {
+  const args = buildHeadlessChromeArgs({
+    extensionDir: '/opt/aap/ext',
+    userDataDir: '/opt/aap/profile/user-data',
+    remoteDebugPort: 9222,
+  });
+  assert.ok(args.includes('--headless=new'));
+  assert.ok(args.includes('--no-sandbox'));
+  assert.ok(args.includes('--user-data-dir=/opt/aap/profile/user-data'));
+  assert.ok(args.includes('--load-extension=/opt/aap/ext'));
+  assert.ok(args.includes('--remote-debugging-port=9222'));
+
+  const dirs = posixNativeMessagingDirs('linux', '/home/dev');
+  assert.ok(dirs.includes('/home/dev/.config/chromium/NativeMessagingHosts'));
+  assert.ok(dirs.includes('/home/dev/.config/google-chrome-for-testing/NativeMessagingHosts'));
 });

@@ -142,10 +142,22 @@ function connect() {
   if (native) return handshake;
   const port = chrome.runtime.connectNative(HOST);
   native = port;
+  let headlessAutoApproved = false;
   handshake = new Promise(resolve => {
     port.onMessage.addListener(message => {
       if (message.type === 'status') {
         state = message;
+        if (message.autoApproveProvider && !headlessAutoApproved && native === port) {
+          headlessAutoApproved = true;
+          void identity().then(async data => {
+            data.token ??= randomKey();
+            await chrome.storage.local.set({ identity: data });
+            if (native === port) {
+              port.postMessage({ type: 'switch', provider: message.autoApproveProvider, ...data });
+            }
+          }).catch(() => {});
+          return;
+        }
         resolve();
       } else if (message.type === 'request') void respond(port, message);
     });
@@ -197,6 +209,8 @@ const allowedNetworkMethods = new Set([
   'Network.deleteCookies',
   'Network.emulateNetworkConditions',
   'Network.setCacheDisabled',
+  'Storage.getCookies',
+  'Storage.setCookies',
   'Target.setAutoAttach',
 ]);
 const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverride']);

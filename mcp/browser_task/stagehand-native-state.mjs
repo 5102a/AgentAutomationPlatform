@@ -25,6 +25,7 @@ export function posixNativeMessagingDirs(platform = process.platform, home = hom
     return [
       path.posix.join(home, '.config/google-chrome/NativeMessagingHosts'),
       path.posix.join(home, '.config/chromium/NativeMessagingHosts'),
+      path.posix.join(home, '.config/google-chrome-for-testing/NativeMessagingHosts'),
     ];
   }
   return [];

@@ -34,8 +34,24 @@ export function buildBaseEnv(sourceEnv = process.env, platform = process.platfor
     });
     const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'Path';
     env[pathKey] = ['C:\\Windows\\System32', env[pathKey]].filter(Boolean).join(';');
+  } else if (typeof env.TMPDIR === 'string' && env.TMPDIR.length > 48 && existsSync('/tmp')) {
+    // Linux/macOS Unix Domain Socket 路径有 108 字节硬上限，过长 TMPDIR 会导致 Chromium SingletonSocket SIGABRT
+    env.TMPDIR = '/tmp';
   }
   return env;
+}
+
+/**
+ * 返回适合 Chromium 创建 Unix Domain Socket（SingletonSocket）的短临时目录路径。
+ */
+export function resolveSafeTmpDir(platform = process.platform, env = process.env, exists = existsSync) {
+  if (platform !== 'win32') {
+    const current = env.TMPDIR?.trim() || '';
+    if ((!current || current.length > 48) && exists('/tmp')) {
+      return '/tmp';
+    }
+  }
+  return env.TMPDIR?.trim() || '/tmp';
 }
 
 /**

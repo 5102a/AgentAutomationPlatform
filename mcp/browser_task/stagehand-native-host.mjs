@@ -36,7 +36,7 @@ function send(message) {
   process.stdout.write(Buffer.concat([header, body]));
 }
 function status(message, options = {}) {
-  const { canApprove = false, canUnpair = false, candidates, overview } = typeof options === 'boolean'
+  const { canApprove = false, canUnpair = false, candidates, overview, autoApproveProvider } = typeof options === 'boolean'
     ? { canApprove: options }
     : options;
   send({
@@ -46,6 +46,7 @@ function status(message, options = {}) {
     canUnpair,
     ...(candidates ? { candidates } : {}),
     ...(overview ? { overview } : {}),
+    ...(autoApproveProvider ? { autoApproveProvider } : {}),
   });
 }
 async function collectOverview() {
@@ -134,6 +135,17 @@ async function handleNative(message) {
         provider = candidate;
         files = candidateFiles;
         await listen(saved);
+        return;
+      }
+    }
+    const headlessProvider = process.env.AAP_STAGEHAND_HEADLESS_PROVIDER?.trim();
+    if (headlessProvider) {
+      const target = providers.find(item => item.name === headlessProvider && item.headless === true);
+      if (target) {
+        status('无头模式自动配对中（' + target.name + '）…', {
+          canApprove: true,
+          autoApproveProvider: target.name,
+        });
         return;
       }
     }

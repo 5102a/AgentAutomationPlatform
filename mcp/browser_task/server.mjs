@@ -15,6 +15,7 @@ import {
 } from './platform.mjs';
 import { createStagehandPairedBrowser } from './stagehand-paired-browser.mjs';
 import { createIsolatedStagehandBrowser } from './stagehand-isolated-browser.mjs';
+import { readState } from './stagehand-native-state.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
 import { assertAllowedPage, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
@@ -212,9 +213,10 @@ function checkedTask(args, extra, options) {
 }
 
 async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRoutes, ...args }, extra) {
+  const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   let lane;
   try {
-    lane = resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders });
+    lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders });
   } catch (error) {
     return failedBrowserTask(browserFailure('INVALID_LANE_HEADERS', 'input', error.message,
       'agent', 'Check the selected preset and task headers.'));
@@ -237,7 +239,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
           'agent', 'Use the lane preset provider or an isolated session.'));
       }
       try {
-        selected = selectSession(args.startUrl, args.session ?? 'auto', args.provider || lane.provider, config.browserProviders ?? []);
+        selected = selectSession(args.startUrl, args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? []);
       } catch {
         return profileUnavailable();
       }
@@ -317,8 +319,9 @@ function profileUnavailable(traceId) {
 
 async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, visible, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, mockRoutes, selected } = {}) {
   const started = performance.now();
+  const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   try {
-    if (selected === undefined) selected = selectSession(startUrl, session, provider, config.browserProviders ?? []);
+    if (selected === undefined) selected = selectSession(startUrl, session, provider, latestConfig.browserProviders ?? []);
   } catch {
     return profileUnavailable(trace?.id);
   }

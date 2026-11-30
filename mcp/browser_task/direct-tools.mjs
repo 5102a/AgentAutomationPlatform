@@ -75,11 +75,12 @@ export function registerDirectBrowserTools({
         url: safeTraceUrl(targetUrl),
         ...traceStartFields,
       });
+      const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
       const lane = (lanePreset || laneHeaders)
-        ? resolveLaneHeaders(config.lanePresets, { lanePreset, laneHeaders })
+        ? resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders })
         : { headers: undefined, provider: undefined };
       const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
-      const selected = selectSession(targetUrl, 'existing', provider || lane.provider, config.browserProviders ?? []);
+      const selected = selectSession(targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? []);
       if (!selected || selected.transport !== 'stagehand-native') {
         throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
       }
