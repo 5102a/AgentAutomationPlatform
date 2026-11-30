@@ -13,9 +13,46 @@ export async function readNativeBinding(config) {
 }
 
 /**
+ * 建任务时带独立超时与一次重试。
+ *
+ * MV3 扩展的 Service Worker 可能正好在请求到达的瞬间被回收，表现为连接挂住或
+ * 立刻断开。此前这条请求完全依赖外层 signal，宿主一旦卡住就一直挂着；现在给它
+ * 自己的超时，并在"没有创建成功"时重试一次——创建任务本身是幂等的（宿主每次
+ * 发一个新 id），重试安全。
+ */
+async function createTaskWithRetry(origin, headers, payload, hasPayload, signal) {
+  let lastError;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    signal.throwIfAborted();
+    try {
+      const timeout = AbortSignal.timeout(8000);
+      const response = await fetch(origin + '/tasks', {
+        method: 'POST',
+        headers: {
+          ...headers,
+          'aap-background': payload.foreground === true ? '0' : '1',
+          ...(hasPayload && { 'content-type': 'application/json' }),
+        },
+        ...(hasPayload && { body: JSON.stringify(payload) }),
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
+      });
+      const body = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(body.error || 'AAP Stagehand could not create a task.');
+      return body;
+    } catch (error) {
+      lastError = error;
+      if (signal.aborted) throw error;
+      // 404/401 是确定性的配对问题，重试无益。
+      if (/pair|unauthor|forbid/i.test(String(error.message ?? ''))) throw error;
+      await new Promise(resolve => setTimeout(resolve, 300));
+    }
+  }
+  throw lastError;
+}
+
+/**
  * 轻量探活：这个 provider 的宿主现在在不在。
  *
- * 只读端点文件 + 打一次 /ready，不建立 CDP 会话、不开标签页，因此几百毫秒内就能
  * 在多个 Profile 之间挑出真正可用的那个。Windows 与 macOS 走完全相同的路径
  * （端点文件在用户目录，127.0.0.1 回环），不需要任何平台分支。
  */
@@ -85,14 +122,7 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     ...(config.dialogPolicy && { dialogPolicy: config.dialogPolicy }),
     ...(config.downloadDir && { downloadDir: config.downloadDir }),
   };
-  const response = await fetch(origin + '/tasks', {
-    method: 'POST', headers: { ...headers, 'aap-background': config.foreground ? '0' : '1',
-      ...(hasPayload && { 'content-type': 'application/json' }) },
-    ...(hasPayload && { body: JSON.stringify(payload) }),
-    signal,
-  });
-  const task = await response.json();
-  if (!response.ok) throw new Error(task.error || 'AAP Stagehand could not create a task.');
+  const task = await createTaskWithRetry(origin, headers, payload, hasPayload, signal);
   if (!/^[a-f0-9-]{36}$/.test(task.id) || !/^[a-f0-9]{64}$/.test(task.key)) throw new Error('Invalid AAP Stagehand task.');
   let stage, cleanup;
   let activePage;

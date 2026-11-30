@@ -32,6 +32,35 @@ const identity = () => identityPromise ??= (async () => {
   await chrome.storage.local.set({ identity: fresh });
   return fresh;
 })();
+
+/**
+ * 任务活跃期间保持 Service Worker 存活。
+ *
+ * MV3 的 Service Worker 在约 30 秒空闲后会被 Chrome 回收，此时正在处理的 CDP 命令
+ * 连同原生消息端口一起消失——上层看到的是 "The Stagehand extension did not respond."，
+ * 而且它在长跑页面巡检里表现为间歇性失败（真实压测中 20 个路由有 2 个中招）。
+ *
+ * chrome.alarms 最短周期就是 30 秒，救不了 30 秒内的回收；但扩展在 active 期间只要
+ * 持续有事件或调用，就不会被判定空闲。这里用一个自续的短定时器，在有活跃任务时每
+ * 20 秒做一次极轻量的 keepalive（读一次 storage），从而把整条任务钉在存活状态。
+ * 没有活跃任务时立刻停止，不浪费电量。
+ */
+let keepaliveTimer = null;
+function keepServiceWorkerAlive() {
+  if (keepaliveTimer || tabs.size === 0) return;
+  // 保活是纯优化：宿主环境若没有定时器能力（受限沙箱、测试桩），必须安静跳过，
+  // 绝不能因此让任务创建失败。
+  if (typeof setInterval !== 'function') return;
+  keepaliveTimer = setInterval(() => {
+    if (tabs.size === 0) {
+      clearInterval(keepaliveTimer);
+      keepaliveTimer = null;
+      return;
+    }
+    // 任何一次扩展 API 调用都会刷新 Service Worker 的空闲计时。
+    void chrome.storage.local.get('identity').catch(() => {});
+  }, 20_000);
+}
 const stateReply = message => ({ ...state, ...(message && { message }) });
 const sessionTarget = (tabId, sessionId) => ({ tabId, ...(sessionId && { sessionId }) });
 const send = payload => native?.postMessage(payload);
@@ -274,6 +303,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         activeTabId: undefined,
       };
       tabs.set(task, tab);
+      keepServiceWorkerAlive();
       const requireActive = () => {
         if (native !== port || tab.closing || tabs.get(task) !== tab) throw new Error('The task tab was closed before opening.');
       };
