@@ -270,6 +270,10 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
   const token = 'a'.repeat(64);
   const instance = '11111111-2222-3333-4444-555555555555';
   const nativeServer = createServer((req, res) => {
+    if (req.method === 'GET' && req.url === '/ready' && req.headers.authorization === `Bearer ${token}`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true }));
+      return;
+    }
     if (req.method === 'POST' && req.url === '/reload' && req.headers.authorization === `Bearer ${token}`) {
       reloadCount += 1;
       res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ ok: true, reloading: true }));
@@ -424,6 +428,40 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     });
     const detachedJson = JSON.parse(detachedOut.stdout);
     assert.equal(detachedJson.activeUpdate.release, 'v1.0.2');
+
+    // 验证独立 CLI 垫片在存在 HTTP_PROXY 且 NO_PROXY 仅含 CIDR 127.0.0.0/8 时，仍能直连 127.0.0.1（不被 Node 26 undici 送进代理）
+    const shimContent = await readFile(appliedV2.cliBinPath!, 'utf8');
+    assert.match(shimContent, /127\.0\.0\.1,localhost,::1/);
+    const doctorWithCidrProxy = await execFileAsync(
+      detachedCmd.file,
+      process.platform === 'win32'
+        ? ['/d', '/c', appliedV2.cliBinPath!, 'doctor', '--json']
+        : ['doctor', '--json'],
+      {
+        cwd: workDir,
+        env: {
+          PATH: process.env.PATH,
+          HOME: process.env.HOME,
+          ...(process.platform === 'win32' ? {
+            USERPROFILE: process.env.USERPROFILE,
+            ComSpec: process.env.ComSpec,
+            PATHEXT: process.env.PATHEXT,
+            SystemRoot: process.env.SystemRoot,
+          } : {}),
+          AAP_UPDATE_HOME: updateHome,
+          AAP_BROWSER_TASK_CONFIG: browserConfigFile,
+          HTTP_PROXY: 'http://127.0.0.1:1',
+          http_proxy: 'http://127.0.0.1:1',
+          NO_PROXY: 'localhost,127.0.0.0/8',
+          no_proxy: 'localhost,127.0.0.0/8',
+        },
+        windowsHide: true,
+      },
+    );
+    const proxyDoctorJson = JSON.parse(doctorWithCidrProxy.stdout) as { checks: Array<{ id: string; status: string; summary: string }> };
+    const extCheck = proxyDoctorJson.checks.find(c => c.id === 'extension');
+    assert.equal(extCheck?.status, 'ok', JSON.stringify(extCheck));
+    assert.match(extCheck?.summary ?? '', /在线 1\/1/);
 
     // 回滚到 v1.0.1
     const rolled = await rollbackUpdate({ updateHome, env: testEnv });

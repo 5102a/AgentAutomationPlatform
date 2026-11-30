@@ -527,7 +527,15 @@ export async function switchPlatformAndInstallShim(
 
   if (process.platform === 'win32') {
     const cmdPath = join(binDir, 'aap.cmd');
-    const cmdBody = `@echo off\r\nif not defined NODE_USE_ENV_PROXY set NODE_USE_ENV_PROXY=1\r\n"${nodeBin}" "${entryJs}" %*\r\n`;
+    // Node 26 开启 NODE_USE_ENV_PROXY=1 时 undici 不匹配 NO_PROXY CIDR（如 127.0.0.0/8），必须补齐环回字面量避免 127.0.0.1 被送进代理
+    const cmdBody = [
+      '@echo off',
+      'if not defined NODE_USE_ENV_PROXY set NODE_USE_ENV_PROXY=1',
+      'if defined NO_PROXY (set "NO_PROXY=%NO_PROXY%,127.0.0.1,localhost,::1") else (set "NO_PROXY=127.0.0.1,localhost,::1")',
+      'if defined no_proxy (set "no_proxy=%no_proxy%,127.0.0.1,localhost,::1") else (set "no_proxy=127.0.0.1,localhost,::1")',
+      `"${nodeBin}" "${entryJs}" %*`,
+      '',
+    ].join('\r\n');
     await writeFileAtomic(cmdPath, cmdBody);
     return { cliBinPath: cmdPath };
   }
@@ -537,6 +545,9 @@ export async function switchPlatformAndInstallShim(
     '#!/bin/sh',
     CLI_SHIM_MARKER,
     'export NODE_USE_ENV_PROXY="${NODE_USE_ENV_PROXY:-1}"',
+    // Node 26 开启 NODE_USE_ENV_PROXY=1 时 undici 不匹配 NO_PROXY CIDR（如 127.0.0.0/8），补齐环回字面量确保 127.0.0.1 直连
+    'export NO_PROXY="${NO_PROXY:+${NO_PROXY},}127.0.0.1,localhost,::1"',
+    'export no_proxy="${no_proxy:+${no_proxy},}127.0.0.1,localhost,::1"',
     `exec ${shellQuote(nodeBin)} ${shellQuote(entryJs)} "$@"`,
     '',
   ].join('\n');
