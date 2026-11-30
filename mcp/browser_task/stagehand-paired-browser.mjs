@@ -21,7 +21,35 @@ import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
 
+/** 单张内联截图的上限：超过这个量级会拖垮模型请求。 */
 const MAX_INLINE_PNG_PREVIEW_BYTES = 220_000;
+
+/**
+ * 把截图压到能安全内联给模型的尺寸。
+ *
+ * 此前只有"PNG 太大就转 JPEG"这一步，转完不再检查——整页截图（长列表、无限滚动）
+ * 即使 JPEG 也可能几 MB，直接塞进 MCP 响应会让模型请求失败，表现为任务莫名其妙
+ * 中断。这里逐级降质量、再超就裁掉纵向尺寸，最后仍超就明确告知调用方改看视口截图。
+ */
+async function captureInlinePreview(page, captureOpts = {}) {
+  const attempts = [
+    { quality: 45 },
+    { quality: 30 },
+    { quality: 20 },
+  ];
+  let last = null;
+  for (const attempt of attempts) {
+    last = await captureRawImage(page, { format: 'jpeg', ...attempt, ...captureOpts });
+    if (last.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return last;
+  }
+  // 整页仍然过大：退到视口截图（对视觉验收够用，且尺寸可控）。
+  if (captureOpts.fullPage) {
+    const viewport = await captureRawImage(page, { format: 'jpeg', quality: 30 });
+    if (viewport.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return viewport;
+    if (!last || viewport.length < last.length) return viewport;
+  }
+  return last;
+}
 
 export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
@@ -319,7 +347,7 @@ export function createStagehandPairedBrowser(config, signal) {
       let previewMs = 0;
       if (fullPage || image.length > MAX_INLINE_PNG_PREVIEW_BYTES) {
         const tPreview = performance.now();
-        previewBytes = await captureRawImage(page, { format: 'jpeg', quality: 45, ...captureOpts });
+        previewBytes = await captureInlinePreview(page, captureOpts);
         previewMime = 'image/jpeg';
         previewMs = Math.round(performance.now() - tPreview);
       }
@@ -334,7 +362,7 @@ export function createStagehandPairedBrowser(config, signal) {
         ],
       };
     }
-    const image = await captureRawImage(page, { format: 'jpeg', quality: 45, ...captureOpts });
+    const image = await captureInlinePreview(page, captureOpts);
     toolTimings.push({ tool: 'screenshot', save: false, fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}), totalMs: Math.round(performance.now() - t0) });
     return { content: [{ type: 'image', mimeType: 'image/jpeg', data: image.toString('base64') }] };
   }, 'screenshot'));

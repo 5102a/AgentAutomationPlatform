@@ -200,6 +200,7 @@ test('POSIX native host helpers derive extension ID, manifest dirs, and safely q
   assert.deepEqual(posixNativeMessagingDirs('linux', '/home/dev'), [
     '/home/dev/.config/google-chrome/NativeMessagingHosts',
     '/home/dev/.config/chromium/NativeMessagingHosts',
+    '/home/dev/.config/google-chrome-for-testing/NativeMessagingHosts',
   ]);
   assert.deepEqual(posixNativeMessagingDirs('win32', 'C:\\Users\\dev'), []);
   assert.deepEqual(chromeLocalStatePaths('darwin', '/Users/dev'), [
@@ -210,8 +211,14 @@ test('POSIX native host helpers derive extension ID, manifest dirs, and safely q
     'C:\\Users\\dev\\AppData\\Local\\Google\\Chrome\\User Data\\Local State',
   ]);
   const script = renderPosixNativeLauncher('/usr/local/bin/node', "/tmp/a'b/host.mjs", '/tmp/local.json', 'ai');
-  assert.ok(script.startsWith('#!/bin/sh\nexec '));
-  assert.ok(script.includes("'/tmp/a'\\''b/host.mjs'"));
+  assert.ok(script.startsWith('#!/bin/sh\n'));
+  assert.ok(script.includes("'/tmp/a'\\''b/host.mjs'"), 'unsafe path segments must stay shell-quoted');
+  // node 由 nvm/Homebrew 管理时升级会删掉旧 execPath，因此启动器必须带回退链，
+  // 否则会在 Chrome 启动原生宿主时静默失败，表现为浏览器能力整体不可用。
+  assert.ok(script.includes('[ -x \'/usr/local/bin/node\' ]'), 'preferred node path is tried first');
+  assert.ok(script.includes('/opt/homebrew/bin/node'), 'macOS Apple Silicon fallback present');
+  assert.ok(script.includes('command -v node'), 'falls back to PATH lookup');
+  assert.ok(script.includes('exec "$NODE"'), 'runs the resolved node, not a hardcoded path');
 });
 
 test('multi-profile native host pairs multiple Chrome profiles independently and auto-routes reconnects', async () => {

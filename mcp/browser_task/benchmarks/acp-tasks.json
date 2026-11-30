@@ -1,24 +1,22 @@
 {
-  "version": 1,
-  "description": "ACP 本机创作生产台（http://127.0.0.1:5174）只读端到端压测集。全部为只读任务，不触发任何业务写入或人工决策，可安全重复运行。",
+  "version": 2,
+  "description": "ACP 本机创作生产台（http://127.0.0.1:5174）只读端到端压测集。全部为只读任务，不触发业务写入或人工决策，可安全重复运行。分区任务只验证「外壳能渲染 + 导航项可枚举」这一层，不依赖各业务分区的登录态与后端数据。",
   "taxonomy": {
     "acp-home": {
       "label": "1. 首页与导航骨架",
-      "subcategories": {
-        "nav-and-shell": "1.1 导航与外壳渲染"
-      }
+      "subcategories": { "nav-and-shell": "1.1 导航与外壳渲染" }
     },
     "acp-sections": {
       "label": "2. 功能分区只读巡检",
-      "subcategories": {
-        "section-scan": "2.1 分区内容与交互件枚举"
-      }
+      "subcategories": { "section-scan": "2.1 分区外壳与交互件枚举" }
+    },
+    "acp-navigation": {
+      "label": "3. 全站路由巡检",
+      "subcategories": { "route-sweep": "3.1 逐路由渲染与标题核对" }
     },
     "acp-resilience": {
-      "label": "3. 复杂前端抗干扰",
-      "subcategories": {
-        "stress-and-recover": "3.1 反复快照与视觉采集"
-      }
+      "label": "4. 复杂前端抗干扰",
+      "subcategories": { "stress-and-recover": "4.1 反复导航与视觉采集" }
     }
   },
   "dedupPolicy": { "maxSameModeJaccard": 0.9 },
@@ -41,12 +39,12 @@
       "category": "acp-sections",
       "subcategory": "section-scan",
       "complexity": "medium",
-      "title": "项目分区列表与空态识别",
+      "title": "项目分区外壳与空态识别",
       "difficulty": "L1",
       "mode": "readonly",
-      "dimensions": ["section-nav", "list-read", "empty-state"],
+      "dimensions": ["section-nav", "shell-render", "empty-state"],
       "startUrl": "http://127.0.0.1:5174/projects",
-      "goal": "只读读取项目分区页面：提取当前展示的项目数量、每个项目的标题（如果有），并明确说明是否处于空列表状态。返回 JSON {count, titles, empty}。不要创建或修改任何项目。"
+      "goal": "只读检查项目分区页面是否正常渲染：报告页面主标题、可见的工具栏按钮名称，并说明列表区域是否为空。返回 JSON {title, toolbarButtons, empty}。不要创建或修改任何项目。"
     },
     {
       "id": "A03",
@@ -65,12 +63,12 @@
       "category": "acp-sections",
       "subcategory": "section-scan",
       "complexity": "medium",
-      "title": "素材库分区内容与元信息提取",
+      "title": "素材库分区外壳渲染与访问边界",
       "difficulty": "L1",
       "mode": "readonly",
-      "dimensions": ["section-nav", "media-metadata"],
+      "dimensions": ["section-nav", "shell-render", "access-boundary"],
       "startUrl": "http://127.0.0.1:5174/assets",
-      "goal": "只读读取素材库页面：提取素材总数和每种素材类型（图片/视频/音频等）的计数，返回 JSON {total, byType}。不要上传、删除或修改任何素材。"
+      "goal": "只读打开素材库页面，判断两件事并返回 JSON {rendered, gated, evidence}：页面外壳是否成功渲染（有主标题或工具栏），以及是否出现登录/权限门禁提示。evidence 里写你实际看到的关键文字。不要上传、删除或修改任何素材。如果出现门禁，如实报告 gated=true。"
     },
     {
       "id": "A05",
@@ -98,15 +96,15 @@
     },
     {
       "id": "A07",
-      "category": "acp-resilience",
-      "subcategory": "stress-and-recover",
+      "category": "acp-navigation",
+      "subcategory": "route-sweep",
       "complexity": "high",
-      "title": "导航抖动后状态收敛验证",
+      "title": "核心路由连续巡检",
       "difficulty": "L2",
       "mode": "readonly",
       "dimensions": ["rapid-nav", "state-convergence", "self-heal"],
       "startUrl": "http://127.0.0.1:5174/",
-      "goal": "只读压力测试：依次访问路径 / 、/projects 、/tasks 、/assets 、/workflows ，每次到达后立即读取页面标题与当前激活的导航项，最后返回 JSON 数组 [{path, title, activeNav}]。全程只读，不要触发任何写操作。"
+      "goal": "只读压力测试：依次访问路径 / 、/projects 、/tasks 、/workflows 、/settings ，每次到达后立即读取页面主标题与当前激活的导航项，最后返回 JSON 数组 [{path, title, activeNav}]。全程只读，不要触发任何写操作。"
     },
     {
       "id": "A08",
@@ -119,6 +117,66 @@
       "dimensions": ["visual-capture", "screenshot-stability", "annotation"],
       "startUrl": "http://127.0.0.1:5174/projects",
       "goal": "只读视觉采集：对当前页面依次截取整页截图与视口截图各一张，然后确认两张截图都能正常获取（报告各自字节大小量级即可）。全程只读。"
+    },
+    {
+      "id": "A09",
+      "category": "acp-navigation",
+      "subcategory": "route-sweep",
+      "complexity": "high",
+      "title": "创作类分区全量渲染核对",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["rapid-nav", "multi-section", "shell-render"],
+      "startUrl": "http://127.0.0.1:5174/music",
+      "goal": "只读巡检四个创作类分区：依次访问 /music 、/images 、/videos 、/prompts ，每个页面报告主标题与页面上可见的主要按钮名称。返回 JSON 数组 [{path, title, buttons}]。全程只读，不要提交任何生成任务。"
+    },
+    {
+      "id": "A10",
+      "category": "acp-navigation",
+      "subcategory": "route-sweep",
+      "complexity": "high",
+      "title": "资产与素材类分区渲染核对",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["rapid-nav", "access-boundary", "list-read"],
+      "startUrl": "http://127.0.0.1:5174/library",
+      "goal": "只读巡检四个资产类分区：依次访问 /library 、/subjects 、/singers 、/canvases ，每个页面报告主标题、是否渲染出内容区域、以及是否出现门禁或错误提示。返回 JSON 数组 [{path, title, hasContent, gated}]。全程只读。"
+    },
+    {
+      "id": "A11",
+      "category": "acp-navigation",
+      "subcategory": "route-sweep",
+      "complexity": "high",
+      "title": "制作与评估类分区渲染核对",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["multi-section", "state-read", "empty-state"],
+      "startUrl": "http://127.0.0.1:5174/planning",
+      "goal": "只读巡检四个流程类分区：依次访问 /planning 、/productions 、/evaluations 、/screenwriting ，每个页面报告主标题与当前页面处于什么状态（有数据 / 空态 / 门禁）。返回 JSON 数组 [{path, title, state}]。全程只读。"
+    },
+    {
+      "id": "A12",
+      "category": "acp-resilience",
+      "subcategory": "stress-and-recover",
+      "complexity": "high",
+      "title": "快速前进后退历史导航后的状态一致性",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["history-nav", "state-convergence", "self-heal"],
+      "startUrl": "http://127.0.0.1:5174/",
+      "goal": "只读验证浏览器历史导航：先访问 /tasks ，再访问 /workflows ，然后后退两步回到最初页面，报告最终 URL 与主标题是否与最初一致。返回 JSON {finalPath, finalTitle, restored}。全程只读。"
+    },
+    {
+      "id": "A13",
+      "category": "acp-resilience",
+      "subcategory": "stress-and-recover",
+      "complexity": "high",
+      "title": "同一页面连续快照的稳定性",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": ["snapshot-stability", "repeated-read", "self-heal"],
+      "startUrl": "http://127.0.0.1:5174/settings",
+      "goal": "只读稳定性验证：在设置页面连续做三次完整快照读取，比较三次结果里页面主标题是否始终一致。返回 JSON {titles: [...], stable}。全程只读，不要修改任何配置。"
     }
   ]
 }

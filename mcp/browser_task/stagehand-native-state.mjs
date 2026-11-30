@@ -66,9 +66,23 @@ export function shellQuote(value) {
   return `'${String(value).replaceAll("'", "'\\''")}'`;
 }
 export function renderPosixNativeLauncher(nodePath, hostScript, configFile, providerName) {
+  // macOS/Linux 上 node 常由 nvm、Homebrew 或 asdf 管理，升级后旧的 execPath 直接消失，
+  // 原生宿主会在 Chrome 启动时静默退出，表现为"浏览器能力整体不可用"。
+  // 因此把写死的路径降级为"首选"：它不存在时按顺序回退到常见位置与 PATH。
+  const fallbacks = [
+    nodePath,
+    '/opt/homebrew/bin/node',
+    '/usr/local/bin/node',
+    '/usr/bin/node',
+  ];
+  const tried = fallbacks.map(p => `[ -x ${shellQuote(p)} ] && NODE=${shellQuote(p)}`).join('\n');
   return [
     '#!/bin/sh',
-    `exec ${shellQuote(nodePath)} ${shellQuote(hostScript)} ${shellQuote(configFile)} ${shellQuote(providerName)}`,
+    'NODE=',
+    tried,
+    '[ -n "$NODE" ] || NODE=$(command -v node 2>/dev/null)',
+    'if [ -z "$NODE" ]; then echo "AAP Stagehand: node not found" >&2; exit 1; fi',
+    `exec "$NODE" ${shellQuote(hostScript)} ${shellQuote(configFile)} ${shellQuote(providerName)}`,
     '',
   ].join('\n');
 }
