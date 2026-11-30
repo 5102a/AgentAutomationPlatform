@@ -5,6 +5,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { ensureFixtureAppBinary } from '../benchmarks/desktop-fixtures.mjs';
 import { validateBenchmarkRegistry } from '../benchmarks/run.mjs';
+import { resolveDesktopAppCandidates } from '../agent-loop.mjs';
 import { HelperClient } from '../helper-client.mjs';
 import { buildWindowsHelper } from '../setup-windows.mjs';
 
@@ -80,4 +81,12 @@ test('Windows 原生桌面基准套件：tasks.json 去重校验与 WinForms Fix
 
   const built = await ensureFixtureAppBinary();
   assert.ok(built.exePath.endsWith('AapBenchmarkFixture.exe'));
+});
+
+test('resolveDesktopAppCandidates 支持 Windows 与 macOS 中文应用名别名映射', () => {
+  assert.deepEqual(resolveDesktopAppCandidates('记事本', 'win32'), ['记事本', 'notepad', 'Notepad']);
+  assert.deepEqual(resolveDesktopAppCandidates('微信', 'win32'), ['微信', 'WeChat', 'Weixin']);
+  assert.deepEqual(resolveDesktopAppCandidates('飞书', 'win32'), ['飞书', 'Feishu', 'Lark']);
+  assert.deepEqual(resolveDesktopAppCandidates('计算器', 'darwin'), ['计算器', 'Calculator']);
+  assert.deepEqual(resolveDesktopAppCandidates('Notepad', 'win32'), ['Notepad']);
 });

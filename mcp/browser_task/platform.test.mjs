@@ -207,6 +207,8 @@ test('resolveSafeTmpDir and buildBaseEnv shorten overly long POSIX TMPDIR for Ch
   const longTmp = '/home/user/.t3/userdata/antigravity-tmp/ac0a3dfd6ddd/run-6eKyxM';
   assert.equal(resolveSafeTmpDir('linux', { TMPDIR: longTmp }, p => p === '/tmp'), '/tmp');
   assert.equal(resolveSafeTmpDir('linux', { TMPDIR: '/var/tmp' }, p => p === '/tmp'), '/var/tmp');
+  assert.equal(resolveSafeTmpDir('win32', { TEMP: 'C:\\Users\\dev\\AppData\\Local\\Temp' }), 'C:\\Users\\dev\\AppData\\Local\\Temp');
+  assert.equal(resolveSafeTmpDir('win32', { TMP: 'D:\\Temp' }), 'D:\\Temp');
 
   const env = buildBaseEnv({ PATH: '/usr/bin', TMPDIR: longTmp }, 'linux');
   if (process.platform !== 'win32') {
@@ -215,16 +217,27 @@ test('resolveSafeTmpDir and buildBaseEnv shorten overly long POSIX TMPDIR for Ch
 });
 
 test('buildHeadlessChromeArgs and Linux NativeMessagingDirs support persistent headless extension profiles', () => {
-  const args = buildHeadlessChromeArgs({
+  const linuxArgs = buildHeadlessChromeArgs({
     extensionDir: '/opt/aap/ext',
     userDataDir: '/opt/aap/profile/user-data',
     remoteDebugPort: 9222,
+    platform: 'linux',
   });
-  assert.ok(args.includes('--headless=new'));
-  assert.ok(args.includes('--no-sandbox'));
-  assert.ok(args.includes('--user-data-dir=/opt/aap/profile/user-data'));
-  assert.ok(args.includes('--load-extension=/opt/aap/ext'));
-  assert.ok(args.includes('--remote-debugging-port=9222'));
+  assert.ok(linuxArgs.includes('--headless=new'));
+  assert.ok(linuxArgs.includes('--no-sandbox'));
+  assert.ok(linuxArgs.includes('--disable-dev-shm-usage'));
+  assert.ok(linuxArgs.includes('--user-data-dir=/opt/aap/profile/user-data'));
+  assert.ok(linuxArgs.includes('--load-extension=/opt/aap/ext'));
+  assert.ok(linuxArgs.includes('--remote-debugging-port=9222'));
+
+  const winArgs = buildHeadlessChromeArgs({
+    extensionDir: 'C:\\aap\\ext',
+    userDataDir: 'C:\\aap\\profile\\user-data',
+    platform: 'win32',
+  });
+  assert.ok(winArgs.includes('--headless=new'));
+  assert.ok(!winArgs.includes('--disable-dev-shm-usage'));
+  assert.ok(winArgs.includes('--user-data-dir=C:\\aap\\profile\\user-data'));
 
   const dirs = posixNativeMessagingDirs('linux', '/home/dev');
   assert.ok(dirs.includes('/home/dev/.config/chromium/NativeMessagingHosts'));

@@ -65,6 +65,31 @@ const MACOS_APP_ALIASES = new Map([
   ['飞书', 'Feishu'],
 ]);
 
+// Windows 常见系统与主流桌面应用中英文/进程名映射（适配 Win32 进程名与窗口标题匹配）
+const WINDOWS_APP_ALIASES = new Map([
+  ['计算器', ['CalculatorApp', 'Calculator']],
+  ['记事本', ['notepad', 'Notepad']],
+  ['画图', ['mspaint', 'Paint']],
+  ['文件资源管理器', ['explorer', 'Explorer']],
+  ['资源管理器', ['explorer', 'Explorer']],
+  ['终端', ['WindowsTerminal', 'wt', 'powershell', 'cmd']],
+  ['Windows 终端', ['WindowsTerminal', 'wt']],
+  ['命令提示符', ['cmd']],
+  ['任务管理器', ['Taskmgr']],
+  ['设置', ['SystemSettings', 'Settings']],
+  ['系统设置', ['SystemSettings', 'Settings']],
+  ['照片', ['Photos', 'Microsoft.Photos']],
+  ['浏览器', ['msedge', 'Microsoft Edge']],
+  ['Edge', ['msedge', 'Microsoft Edge']],
+  ['Chrome', ['chrome', 'Google Chrome']],
+  ['谷歌浏览器', ['chrome', 'Google Chrome']],
+  ['微信', ['WeChat', 'Weixin']],
+  ['飞书', ['Feishu', 'Lark']],
+  ['企微', ['WXWork']],
+  ['企业微信', ['WXWork']],
+  ['钉钉', ['DingTalk']],
+]);
+
 export function resolveDesktopAppCandidates(appName, platform = process.platform) {
   const trimmed = String(appName ?? '').trim();
   if (!trimmed) return [];
@@ -72,6 +97,13 @@ export function resolveDesktopAppCandidates(appName, platform = process.platform
   if (platform === 'darwin') {
     const mapped = MACOS_APP_ALIASES.get(trimmed);
     if (mapped && !list.includes(mapped)) list.push(mapped);
+  } else if (platform === 'win32') {
+    const mapped = WINDOWS_APP_ALIASES.get(trimmed);
+    if (mapped) {
+      for (const alias of mapped) {
+        if (!list.includes(alias)) list.push(alias);
+      }
+    }
   }
   return list;
 }
@@ -162,7 +194,7 @@ export async function runDesktopAgentTask({
   const screenshots = [];
   const annotatedShots = [];
   const actionLog = [];
-  const allowedApps = targetApp ? [targetApp] : [];
+  const allowedApps = targetApp ? resolveDesktopAppCandidates(targetApp) : [];
   let effectiveWindowId = targetWindowId;
   let effectiveDisplayId = displayId;
   let lastActionErrorStreak = 0;

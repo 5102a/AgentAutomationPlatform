@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Linux 无界面环境永驻 Chrome Profile 管理器：
+// 跨平台无界面永驻 Chrome Profile 管理器（支持 Linux / Windows / macOS）：
 // 启动带 AAP Stagehand 扩展的持久化 --headless=new Chromium 实例，自动完成 Native Messaging 配对并保持登录态。
 import { execFile, spawn } from 'node:child_process';
 import { existsSync, realpathSync } from 'node:fs';
@@ -65,11 +65,12 @@ export function buildHeadlessChromeArgs({
   userDataDir,
   remoteDebugPort,
   windowSize = '1440,900',
+  platform = process.platform,
 }) {
   const args = [
     '--headless=new',
     '--no-sandbox',
-    '--disable-dev-shm-usage',
+    ...(platform === 'linux' ? ['--disable-dev-shm-usage'] : []),
     '--disable-gpu',
     '--no-first-run',
     '--no-default-browser-check',
@@ -85,6 +86,11 @@ export function buildHeadlessChromeArgs({
   }
   args.push('about:blank');
   return args;
+}
+
+function defaultHeadlessDisplayName(name, platform = process.platform) {
+  const label = platform === 'win32' ? 'Windows Headless' : platform === 'darwin' ? 'macOS Headless' : 'Linux Headless';
+  return `${name} (${label})`;
 }
 
 function parseCliArgs(argv) {
@@ -120,7 +126,7 @@ async function ensureConfigAndRegisterNative(configFile, root, providerSpec, set
     for (const item of config.browserProviders) item.default = false;
   }
   if (existing) {
-    existing.displayName = providerSpec.displayName || existing.displayName || `${providerSpec.name} (Linux Headless)`;
+    existing.displayName = providerSpec.displayName || existing.displayName || defaultHeadlessDisplayName(providerSpec.name);
     existing.profileDirectoryName = 'Default';
     existing.transport = 'stagehand-native';
     existing.enabled = true;
@@ -131,7 +137,7 @@ async function ensureConfigAndRegisterNative(configFile, root, providerSpec, set
   } else {
     config.browserProviders.push({
       name: providerSpec.name,
-      displayName: providerSpec.displayName || `${providerSpec.name} (Linux Headless)`,
+      displayName: providerSpec.displayName || defaultHeadlessDisplayName(providerSpec.name),
       profileDirectoryName: 'Default',
       origins: providerSpec.origins ?? [],
       default: Boolean(setDefault || !config.browserProviders.some(item => item.default)),
@@ -161,19 +167,36 @@ async function stopOne(configFile, name) {
   const pid = state?.pid;
   let stopped = false;
   if (isPidAlive(pid)) {
-    try {
-      process.kill(pid, 'SIGTERM');
-    } catch {}
-    const deadline = Date.now() + 5000;
-    while (Date.now() < deadline && isPidAlive(pid)) {
-      await delay(150);
-    }
-    if (isPidAlive(pid)) {
+    if (process.platform === 'win32') {
+      const taskkill = path.win32.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      await execFileAsync(taskkill, ['/PID', String(pid), '/T', '/F'], {
+        windowsHide: true,
+        timeout: 10_000,
+      }).catch(() => {
+        try {
+          process.kill(pid);
+        } catch {}
+      });
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && isPidAlive(pid)) {
+        await delay(150);
+      }
+      stopped = !isPidAlive(pid);
+    } else {
       try {
-        process.kill(pid, 'SIGKILL');
+        process.kill(pid, 'SIGTERM');
       } catch {}
+      const deadline = Date.now() + 5000;
+      while (Date.now() < deadline && isPidAlive(pid)) {
+        await delay(150);
+      }
+      if (isPidAlive(pid)) {
+        try {
+          process.kill(pid, 'SIGKILL');
+        } catch {}
+      }
+      stopped = !isPidAlive(pid);
     }
-    stopped = !isPidAlive(pid);
   }
   await rm(sf, { force: true });
   return { name, pid: pid ?? null, stopped, wasRunning: Boolean(pid && (stopped || !isPidAlive(pid))) };
@@ -259,7 +282,7 @@ async function startOne(configFile, root, name, flags) {
   const args = buildHeadlessChromeArgs({ extensionDir, userDataDir, remoteDebugPort });
   const env = {
     ...process.env,
-    TMPDIR: resolveSafeTmpDir(),
+    ...(process.platform !== 'win32' ? { TMPDIR: resolveSafeTmpDir() } : {}),
     AAP_STAGEHAND_HEADLESS_PROVIDER: name,
     AAP_BROWSER_TASK_CONFIG: configFile,
   };

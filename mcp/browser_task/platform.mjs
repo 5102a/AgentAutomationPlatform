@@ -1,5 +1,5 @@
 import { existsSync, readdirSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 
 export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
@@ -42,16 +42,17 @@ export function buildBaseEnv(sourceEnv = process.env, platform = process.platfor
 }
 
 /**
- * 返回适合 Chromium 创建 Unix Domain Socket（SingletonSocket）的短临时目录路径。
+ * 返回适合 Chromium 创建临时文件 / Unix Domain Socket（SingletonSocket）的临时目录路径。
  */
 export function resolveSafeTmpDir(platform = process.platform, env = process.env, exists = existsSync) {
-  if (platform !== 'win32') {
-    const current = env.TMPDIR?.trim() || '';
-    if ((!current || current.length > 48) && exists('/tmp')) {
-      return '/tmp';
-    }
+  if (platform === 'win32') {
+    return env.TEMP?.trim() || env.TMP?.trim() || env.TMPDIR?.trim() || tmpdir();
   }
-  return env.TMPDIR?.trim() || '/tmp';
+  const current = env.TMPDIR?.trim() || '';
+  if ((!current || current.length > 48) && exists('/tmp')) {
+    return '/tmp';
+  }
+  return current || '/tmp';
 }
 
 /**
