@@ -1,5 +1,6 @@
 .local/
 .env
+.env.bak*
 /aap.service.json
 node_modules/
 dist/
