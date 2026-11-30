@@ -64,7 +64,7 @@ aap dream run --dry-run --json
 | 查询已配对 Chrome Profile 与在线状态 | `browser_profiles` | `< 50ms` | 纯只读；不确定 `provider` 时先调它 |
 | 单页只读提取文本、标题、链接或选择器 | `browser_extract` | `~0.6s` | 严格只读，无内部 LLM；可复用登录态 |
 | 确定性 UI 视觉验收、画编号标注并输出 PNG | `browser_inspect` | `~0.7s` | 单页检查，无内部 LLM；`severity` 支持 `bug`/`warning`/`ok`/`info` |
-| 多步交互（填表、点击、翻页、跨页）或自主巡检 | `browser_task` | `~6–20s` | 在已配对 Chrome 蓝色 `AAP` 分组后台执行（`keepOpen: true` 保留）；支持 `recordVideo` 与只读 `parallel` 多副本（`race`/`verify`/`auto`） |
+| 多步交互（填表、点击、翻页、跨页）或自主巡检 | `browser_task` | `~6–20s` | 在已配对 Chrome 蓝色 `AAP` 分组后台执行（`keepOpen: true` 保留）；无副作用只读模式（`mode: "readonly"`）默认 3 并发独立执行并合并最优/成功片段（支持 `merge`/`race`/`verify`/`auto`，可设 `parallel.instances: 1` 关闭） |
 | 实时带教导览与人机协同 | `browser_guide` | 按步骤 | 支持 `narrate` 与 `copilot`（不锁写操作） |
 | 排障或写操作对账 | `browser_trace` | 本地秒读 | 用 `traceId` 查最近 100 条脱敏轨迹，跨重启可查 |
 

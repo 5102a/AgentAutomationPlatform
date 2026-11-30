@@ -1,6 +1,6 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { browserTaskSystemPrompt } from './browser-task-prompt.mjs';
-import { runReadReplicas } from './browser-task-parallel.mjs';
+import { resolveEffectiveParallel, runReadReplicas } from './browser-task-parallel.mjs';
 import { appendBrowserTraceIndex, browserFailure, createBrowserTrace, listBrowserTraces, readBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import { failedBrowserTask, runBrowserTaskWithinDeadline } from './browser-task-execution.mjs';
 import {
@@ -117,7 +117,7 @@ server.registerTool('browser_task', {
     goal: z.string().trim().min(1).max(4000).describe('The intended browser task and the desired result'),
     startUrl: startUrl.describe('HTTP or HTTPS page at which to start'),
     recoveryHint: z.string().trim().min(1).max(1200).optional().describe('Fresh evidence or an alternate observed route from the caller. Keep the original goal and operation ID for recovery.'),
-    mode: z.enum(['auto', 'readonly', 'interactive']).optional().describe('Execution mode: auto (default, recommended for most read and write tasks, including clicking SPA tabs/filters/pagination), readonly (strict zero-click/zero-form-input mode; allows snapshot, follow, scroll, hover, and navigation keys like Escape/PageDown/Arrow* only), interactive (explicit full atomic actions).'),
+    mode: z.enum(['auto', 'readonly', 'interactive']).optional().describe('Execution mode: auto (default, recommended for most read and write tasks, including clicking SPA tabs/filters/pagination), readonly (strict zero-click/zero-form-input mode; allows snapshot, follow, scroll, hover, and navigation keys like Escape/PageDown/Arrow* only, and defaults to 3 independent parallel lanes with best/merged synthesis unless parallel.instances is set to 1), interactive (explicit full atomic actions).'),
     guideMode: z.enum(['off', 'narrate', 'copilot']).optional().describe('Real-time in-tab onboarding guide overlay mode: off (default), narrate (highlight each automated step so screenshots/videos include onboarding callouts), or copilot (human-in-the-loop: highlight target and wait for human click/Next before advancing).'),
     visible: z.boolean().optional().describe('Compatibility option for existing sessions. The browser keeps its current focus and window order unless foreground: true is set. Isolated sessions are headless.'),
     foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (restores original active tab on close). Defaults to false (zero-interference background execution).'),
@@ -160,9 +160,9 @@ server.registerTool('browser_task', {
     }).optional().describe('Protect a single consequential business operation across retries and MCP restarts.'),
     parallel: z.strictObject({
       instances: z.number().int().min(1).max(3),
-      strategy: z.enum(['auto', 'race', 'verify']).default('race').describe('auto hedges a stalled read, or requires a majority for mixed preparation. race launches all replicas. verify requires a strict majority.'),
+      strategy: z.enum(['auto', 'race', 'verify', 'merge']).default('merge').describe('merge (default) runs all replicas independently, early-exits on majority consensus, or synthesizes the best/merged result from all successful replicas and partial findings. auto hedges a stalled read, or requires a majority for mixed preparation. race returns the first completed replica. verify requires a strict majority.'),
       readOnlyGoal: z.string().trim().min(1).max(4000).optional().describe('For mixed work, specify the read-only preparation goal. Only one worker executes the main goal after preparation succeeds.'),
-    }).optional().describe('Opt-in independent read-only replicas. Each uses a fresh anonymous headless session. Only use for endpoints safe to read. The goal is read-only unless readOnlyGoal is supplied.'),
+    }).optional().describe('Independent read-only replicas. Automatically defaults to {instances: 3, strategy: "merge"} for side-effect-free mode="readonly" tasks (set instances: 1 to force single-lane). Supports both isolated headless browsers and isolated background tabs in a paired Chrome profile. The goal is read-only unless readOnlyGoal is supplied.'),
   },
 }, runBrowserTaskRequest);
 
@@ -230,19 +230,18 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
         'agent', 'Check mockRoutes urlPattern, status, headers, and body.'));
     }
   }
+  const effectiveParallel = resolveEffectiveParallel(args, parallel, latestConfig);
   let laneOptions;
   if (lane.headers || normalizedMockRoutes) {
     let selected = null;
-    if (!parallel || parallel.readOnlyGoal) {
-      if (args.session !== 'isolated' && lane.provider && args.provider && lane.provider !== args.provider) {
-        return failedBrowserTask(browserFailure('LANE_PROVIDER_CONFLICT', 'input', 'The requested provider differs from the lane preset provider.',
-          'agent', 'Use the lane preset provider or an isolated session.'));
-      }
-      try {
-        selected = selectSession(args.startUrl, args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? []);
-      } catch {
-        return profileUnavailable();
-      }
+    if (args.session !== 'isolated' && lane.provider && args.provider && lane.provider !== args.provider) {
+      return failedBrowserTask(browserFailure('LANE_PROVIDER_CONFLICT', 'input', 'The requested provider differs from the lane preset provider.',
+        'agent', 'Use the lane preset provider or an isolated session.'));
+    }
+    try {
+      selected = selectSession(args.startUrl, args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? []);
+    } catch {
+      return profileUnavailable();
     }
     laneOptions = {
       ...(lane.headers && { laneHeaders: lane.headers }),
@@ -250,21 +249,21 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
       selected,
     };
   }
-  if (!parallel) return checkedTask(args, extra, laneOptions);
+  if (!effectiveParallel) return checkedTask(args, extra, laneOptions);
   const fail = (text, parallelInfo) => failedBrowserTask(browserFailure(
     parallelInfo ? 'READ_REPLICA_FAILED' : 'INVALID_EXECUTION_SCOPE', parallelInfo ? 'browser' : 'input', text,
     'agent', parallelInfo ? 'Inspect the replica traces and retry only the read phase, using another observed route or read strategy.'
-      : 'Choose anonymous read-only replicas or use a single authorized Profile session.'), undefined,
+      : 'Choose read-only replicas without foreground/keepOpen options or use a single authorized Profile session.'), undefined,
     parallelInfo && { parallel: parallelInfo });
-  const { instances, strategy, readOnlyGoal } = parallel;
+  const { instances, strategy, readOnlyGoal, autoDefault } = effectiveParallel;
   if (args.operation && !readOnlyGoal) {
     return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Read replicas cannot execute a business operation.',
       'agent', 'Remove operation for read-only replicas or provide parallel.readOnlyGoal before the single write phase.'));
   }
   const selectedStrategy = strategy === 'auto' && readOnlyGoal && instances > 1 ? 'verify' : strategy;
   if (strategy === 'verify' && instances < 2) return fail('Verification requires at least two read replicas.');
-  if (!readOnlyGoal && (args.session === 'existing' || args.provider || args.visible || args.keepOpen)) {
-    return fail('Read-only replicas use anonymous headless sessions. In a mixed task, existing Profile options apply only to the single execution phase.');
+  if (!readOnlyGoal && (args.visible || args.keepOpen)) {
+    return fail('Read-only replicas run in background tabs or headless sessions and do not support visible or keepOpen.');
   }
 
   const started = performance.now();
@@ -273,21 +272,44 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
     ? Math.min(300_000, executionBudget + estimateTaskBudget({ goal: readOnlyGoal }).budgetMs)
     : executionBudget;
   const signal = AbortSignal.any([extra.signal, tasks.signal, AbortSignal.timeout(totalBudget)]);
-  const readArgs = { goal: readOnlyGoal ?? args.goal, startUrl: args.startUrl, session: 'isolated', timeoutMs: totalBudget, returnImages: false };
+  const readArgs = readOnlyGoal
+    ? { goal: readOnlyGoal, startUrl: args.startUrl, session: 'isolated', timeoutMs: totalBudget, returnImages: false }
+    : {
+        goal: args.goal,
+        startUrl: args.startUrl,
+        mode: 'readonly',
+        session: args.session ?? 'auto',
+        provider: args.provider || lane.provider,
+        foreground: false,
+        keepOpen: false,
+        dialogPolicy: args.dialogPolicy,
+        viewport: args.viewport,
+        colorScheme: args.colorScheme,
+        screenshotDir: args.screenshotDir,
+        returnImages: args.returnImages ?? false,
+        timeoutMs: totalBudget,
+      };
   const reads = await runReadReplicas({
     instances, strategy: selectedStrategy, signal,
     run: async (childSignal, progress) => {
       const trace = await createBrowserTrace(recoveryRoot);
+      const replicaLaneOptions = laneOptions
+        ? (readOnlyGoal
+            ? { laneHeaders: laneOptions.laneHeaders, selected: null }
+            : { laneHeaders: laneOptions.laneHeaders, mockRoutes: laneOptions.mockRoutes, selected: laneOptions.selected })
+        : undefined;
       return runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, {
-        readOnly: true, progress, trace, ...(laneOptions && { laneHeaders: laneOptions.laneHeaders, selected: null }),
+        readOnly: true, progress, trace, ...replicaLaneOptions,
       });
     },
   });
   const parallelInfo = {
     instances, strategy, route: instances === 1 ? 'single' : selectedStrategy === 'auto' ? 'hedge' : selectedStrategy,
+    ...(autoDefault ? { autoDefault: true } : {}),
+    ...(reads.synthesis ? { synthesis: reads.synthesis } : {}),
     elapsedMs: reads.elapsedMs, matchingReplicas: reads.matchingReplicas, replicas: reads.reports,
   };
-  if (signal.aborted || !reads.winner) {
+  if (!reads.winner || (signal.aborted && selectedStrategy !== 'merge')) {
     return fail(signal.aborted ? 'The browser task time budget ended before preparation finished.'
       : selectedStrategy === 'verify' ? 'The read replicas did not reach a matching majority.' : 'No read replica completed the task.', parallelInfo);
   }

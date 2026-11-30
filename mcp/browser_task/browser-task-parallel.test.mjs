@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { runReadReplicas } from './browser-task-parallel.mjs';
+import { resolveEffectiveParallel, runReadReplicas, synthesizeReadReplicaResults } from './browser-task-parallel.mjs';
 
 const success = (answer, source = 'https://example.test/') => ({
   structuredContent: { completed: true, answer, sources: [source] },
@@ -123,4 +123,97 @@ test('auto uses an early transient signal for one backup and avoids duplicating 
   const outcome = await result;
   assert.deepEqual(outcome.reports.map(r => r.trigger), ['initial', 'transient-http', undefined]);
   assert.deepEqual(outcome.reports.map(r => r.status), ['failed', 'succeeded', 'skipped']);
+});
+
+test('resolveEffectiveParallel defaults side-effect-free readonly tasks to 3-way merge and allows explicit opt-out', () => {
+  assert.deepEqual(
+    resolveEffectiveParallel({ mode: 'readonly', goal: 'Read status' }, undefined, {}),
+    { instances: 3, strategy: 'merge', autoDefault: true },
+  );
+  // 写操作、前台、保留标签页、录屏、导览模式不自动并发
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', operation: { id: 'op1' } }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', keepOpen: true }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', foreground: true }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', recordVideo: true }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', guideMode: 'copilot' }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'auto' }, undefined, {}), null);
+  // 显式传 instances: 1 或配置 defaultReadOnlyParallel: false 关闭默认三并发
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly' }, { instances: 1, strategy: 'merge' }, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly' }, undefined, { defaultReadOnlyParallel: false }), null);
+  assert.deepEqual(
+    resolveEffectiveParallel({ mode: 'readonly' }, undefined, { defaultReadOnlyParallel: 2 }),
+    { instances: 2, strategy: 'merge', autoDefault: true },
+  );
+});
+
+test('merge strategy early-exits on majority consensus across 3 parallel lanes', async () => {
+  const { calls, result } = start(3, 'merge');
+  await Promise.resolve();
+  assert.equal(calls.length, 3);
+  calls[0].resolve(success({ title: 'Report', total: 42 }, 'https://example.test/a'));
+  calls[2].resolve(success({ total: 42, title: 'Report' }, 'https://example.test/b'));
+  const outcome = await result;
+  assert.equal(outcome.synthesis.mode, 'consensus');
+  assert.deepEqual(outcome.matchingReplicas, [1, 3]);
+  assert.deepEqual(outcome.sources, ['https://example.test/a', 'https://example.test/b']);
+  assert.equal(calls[1].signal.aborted, true);
+  calls[1].resolve(incomplete);
+});
+
+test('merge strategy combines complementary fields across succeeded and partial lanes', async () => {
+  const { calls, result } = start(3, 'merge');
+  await Promise.resolve();
+  // 赛道 1 完整成功但缺少 stock；赛道 2 部分成功拿到了 stock 与 rating；赛道 3 完整成功且与赛道 1 在 title 上达成共识
+  calls[0].resolve(success({ title: 'Widget', price: 99, stock: 'N/A' }, 'https://example.test/p1'));
+  calls[1].resolve({
+    structuredContent: {
+      completed: false,
+      answer: { stock: 18, rating: 4.9 },
+      sources: ['https://example.test/p2'],
+    },
+  });
+  calls[2].resolve(success({ title: 'Widget', price: 99, sku: 'W-100' }, 'https://example.test/p3'));
+  const outcome = await result;
+  assert.equal(outcome.synthesis.mode, 'object_merge');
+  assert.equal(outcome.synthesis.partialMerged, false);
+  assert.deepEqual(outcome.winner.structuredContent.answer, {
+    title: 'Widget',
+    price: 99,
+    stock: 18,
+    sku: 'W-100',
+    rating: 4.9,
+  });
+  assert.deepEqual([...outcome.sources].sort(), [
+    'https://example.test/p1',
+    'https://example.test/p2',
+    'https://example.test/p3',
+  ]);
+});
+
+test('merge strategy unions deduplicated items from array answers and salvages partial results when all lanes are partial', () => {
+  const arrayOutcome = synthesizeReadReplicaResults([
+    { id: 1, status: 'succeeded', elapsedMs: 1000, result: success([{ id: 1, name: 'A' }, { id: 2, name: 'B' }], 'https://a.test/') },
+    { id: 2, status: 'succeeded', elapsedMs: 1200, result: success([{ id: 2, name: 'B' }, { id: 3, name: 'C' }], 'https://b.test/') },
+    { id: 3, status: 'failed', elapsedMs: 1500, result: { isError: true, content: [{ type: 'text', text: 'timeout' }] } },
+  ]);
+  assert.equal(arrayOutcome.synthesis.mode, 'array_merge');
+  assert.deepEqual(arrayOutcome.winner.structuredContent.answer, [
+    { id: 1, name: 'A' },
+    { id: 2, name: 'B' },
+    { id: 3, name: 'C' },
+  ]);
+  assert.deepEqual(arrayOutcome.sources, ['https://a.test/', 'https://b.test/']);
+
+  // 三条赛道都只完成了部分子任务时，组合各赛道已成功部分而非直接丢弃
+  const partialOutcome = synthesizeReadReplicaResults([
+    { id: 1, status: 'failed', elapsedMs: 800, result: { structuredContent: { completed: false, answer: { stepA: 'ok-a' }, sources: ['https://s1.test/'] } } },
+    { id: 2, status: 'failed', elapsedMs: 900, result: { structuredContent: { completed: false, answer: { stepB: 'ok-b' }, sources: ['https://s2.test/'] } } },
+    { id: 3, status: 'failed', elapsedMs: 1100, result: { isError: true, content: [{ type: 'text', text: 'network error' }] } },
+  ]);
+  assert.equal(partialOutcome.synthesis.mode, 'partial_object_merge');
+  assert.equal(partialOutcome.synthesis.partialMerged, true);
+  assert.equal(partialOutcome.winner.structuredContent.partialMerged, true);
+  assert.equal(partialOutcome.winner.structuredContent.completed, false);
+  assert.deepEqual(partialOutcome.winner.structuredContent.answer, { stepA: 'ok-a', stepB: 'ok-b' });
+  assert.deepEqual(partialOutcome.sources, ['https://s1.test/', 'https://s2.test/']);
 });
