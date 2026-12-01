@@ -53,8 +53,18 @@ const identity = () => identityPromise ??= (async () => {
  *
  * chrome.alarms 最短周期就是 30 秒，救不了 30 秒内的回收；但扩展在 active 期间只要
  * 持续有事件或调用，就不会被判定空闲。这里用一个自续的短定时器，在有活跃任务时每
- * 20 秒做一次极轻量的 keepalive（读一次 storage），从而把整条任务钉在存活状态。
+ * 10 秒做一次极轻量的 keepalive（读一次 storage），从而把整条任务钉在存活状态。
  * 没有活跃任务时立刻停止，不浪费电量。
+ *
+ * 为什么是 10 秒而不是 20 秒：长跑压测里发现一条极为整齐的规律——
+ * 慢导航的耗时几乎等于它距上一条命令的间隔：
+ *
+ *     26838ms 耗时 ← 27s 间隔      35282ms 耗时 ← 35s 间隔
+ *     15814ms 耗时 ← 16s 间隔      53058ms 耗时 ← 53s 间隔
+ *
+ * 这不是"页面加载慢"（同一页面单独测只要 200ms），而是命令到达时
+ * Service Worker 已被回收、需要冷启动。20 秒的保活间隔贴着回收阈值，
+ * Chrome 一旦把定时器稍稍节流就会漏掉，收紧到 10 秒留出余量。
  */
 let keepaliveTimer = null;
 function keepServiceWorkerAlive() {
@@ -70,7 +80,7 @@ function keepServiceWorkerAlive() {
     }
     // 任何一次扩展 API 调用都会刷新 Service Worker 的空闲计时。
     void chrome.storage.local.get('identity').catch(() => {});
-  }, 20_000);
+  }, 10_000);
 }
 const stateReply = message => ({ ...state, ...(message && { message }) });
 const sessionTarget = (tabId, sessionId) => ({ tabId, ...(sessionId && { sessionId }) });
