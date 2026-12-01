@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { access, mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { normalizeClipRect } from './screencast-recorder.mjs';
@@ -96,23 +97,15 @@ export function createStagehandPairedBrowser(config, signal) {
    * 再超就退到视口截图；仍超则明确告知调用方改看视口。
    */
   async function captureInlinePreview(page, captureOpts = {}) {
-    const attempts = [
-      { quality: 45 },
-      { quality: 30 },
-      { quality: 20 },
-    ];
-    let last = null;
-    for (const attempt of attempts) {
-      last = await captureRawImage(page, { format: 'jpeg', ...attempt, ...captureOpts });
-      if (last.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return last;
+    for (const quality of [45, 30, 20]) {
+      const preview = await captureRawImage(page, { format: 'jpeg', quality, ...captureOpts });
+      if (preview.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return preview;
     }
-    // 整页仍然过大：退到视口截图（对视觉验收够用，且尺寸可控）。
-    if (captureOpts.fullPage) {
+    if (captureOpts.fullPage && !captureOpts.clipSelector && !captureOpts.clip) {
       const viewport = await captureRawImage(page, { format: 'jpeg', quality: 30 });
       if (viewport.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return viewport;
-      if (!last || viewport.length < last.length) return viewport;
     }
-    return last;
+    return null;
   }
 
   async function savePng(page, prefix, annotations = [], captureOpts = {}) {
@@ -343,7 +336,7 @@ export function createStagehandPairedBrowser(config, signal) {
   registerPairedDevtoolsTool({ server, handle, config, currentUrl, toolTimings, text });
 
   server.registerTool('screenshot', {
-    description: 'Capture the current authorized task tab. Supports fullPage: true for full scrollable page screenshots, clipSelector for element-only screenshots, or clip ({x,y,width,height}) for custom region screenshots. Set save: true to save a lossless PNG for the caller.',
+    description: 'Capture the current authorized task tab. Supports fullPage: true for full scrollable page screenshots, clipSelector for element-only screenshots, or clip ({x,y,width,height}) for custom region screenshots. Set save: true to save a lossless PNG for the caller. If the inline preview is unavailable, use the returned saved path.',
     inputSchema: {
       save: z.boolean().optional().describe('Save a lossless PNG to disk and attach it to the task output.'),
       fullPage: z.boolean().optional().describe('Capture the full scrollable page beyond the viewport (default false).'),
@@ -363,9 +356,9 @@ export function createStagehandPairedBrowser(config, signal) {
       let previewBytes = image;
       let previewMime = 'image/png';
       let previewMs = 0;
-      if (fullPage || image.length > MAX_INLINE_PNG_PREVIEW_BYTES) {
+      if (image.length > MAX_INLINE_PNG_PREVIEW_BYTES) {
         const tPreview = performance.now();
-        previewBytes = await captureInlinePreview(page, captureOpts);
+        previewBytes = await captureInlinePreview(page, captureOpts).catch(() => null);
         previewMime = 'image/jpeg';
         previewMs = Math.round(performance.now() - tPreview);
       }
@@ -375,12 +368,17 @@ export function createStagehandPairedBrowser(config, signal) {
       });
       return {
         content: [
-          { type: 'text', text: JSON.stringify({ saved: filePath, url: await currentUrl(page), fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}) }) },
-          { type: 'image', mimeType: previewMime, data: previewBytes.toString('base64') },
+          { type: 'text', text: JSON.stringify({
+            saved: filePath, url: await currentUrl(page), fullPage,
+            ...(clipSelector && { clipSelector }), ...(clip && { clip }),
+            ...(!previewBytes && { previewUnavailable: true }),
+          }) },
+          ...(previewBytes ? [{ type: 'image', mimeType: previewMime, data: previewBytes.toString('base64') }] : []),
         ],
       };
     }
     const image = await captureInlinePreview(page, captureOpts);
+    if (!image) throw new Error('INLINE_SCREENSHOT_TOO_LARGE: Clip to a smaller region or use save: true to get the PNG path.');
     toolTimings.push({ tool: 'screenshot', save: false, fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}), totalMs: Math.round(performance.now() - t0) });
     return { content: [{ type: 'image', mimeType: 'image/jpeg', data: image.toString('base64') }] };
   }, 'screenshot'));
@@ -513,7 +511,7 @@ export function createStagehandPairedBrowser(config, signal) {
   }
 
   server.registerTool('run', {
-    description: 'Navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload). Returns a fresh snapshot.',
+    description: 'Provide exactly one top-level operation per call. Navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload). Returns a fresh snapshot.',
     inputSchema: {
       url: z.url({ protocol: /^https?$/ }).optional(),
       follow: z.string().max(60).optional().describe('ID of an observed link to open in this task tab for read-only navigation.'),
@@ -524,6 +522,8 @@ export function createStagehandPairedBrowser(config, signal) {
         selector: z.string().trim().min(1).max(300).optional().describe('Wait until a DOM element matching this CSS selector exists and is visible.'),
         ms: z.number().int().min(100).max(15_000).optional().describe('Optional fixed pause in milliseconds.'),
         timeoutMs: z.number().int().min(500).max(20_000).optional().describe('Max wait time in milliseconds (default 10000).'),
+      }).refine(wait => wait.text || wait.textGone || wait.selector || wait.ms, {
+        message: 'Provide at least one of wait.text, wait.textGone, wait.selector or wait.ms.',
       }).optional().describe('Wait for a UI condition or brief delay, then return a fresh snapshot.'),
       tab: z.strictObject({
         action: z.enum(['list', 'switch', 'open']),
@@ -576,25 +576,26 @@ export function createStagehandPairedBrowser(config, signal) {
       const waitBudget = wait.timeoutMs ?? 10_000;
       const deadline = Date.now() + waitBudget;
       if (wait.ms && !wait.text && !wait.textGone && !wait.selector) {
-        await new Promise(resolve => setTimeout(resolve, wait.ms));
+        await delay(wait.ms, undefined, { signal });
       } else {
         let matched = false;
         while (Date.now() <= deadline) {
           signal.throwIfAborted();
-          const ok = await page.evaluate(({ textNeedle, goneNeedle, sel }) => {
-            const bodyText = document.body?.innerText || '';
-            if (textNeedle && !bodyText.includes(textNeedle)) return false;
-            if (goneNeedle && bodyText.includes(goneNeedle)) return false;
+          const result = await page.evaluate(({ textNeedle, goneNeedle, sel }) => {
             if (sel) {
-              const el = document.querySelector(sel);
-              if (!el) return false;
+              let el;
+              try { el = document.querySelector(sel); }
+              catch { return 'invalid_selector'; }
+              if (!el || getComputedStyle(el).visibility !== 'visible') return false;
               const r = el.getBoundingClientRect();
-              if (r.width === 0 && r.height === 0) return false;
+              if (r.width === 0 || r.height === 0) return false;
             }
-            return true;
+            const bodyText = document.body?.innerText || '';
+            return (!textNeedle || bodyText.includes(textNeedle)) && (!goneNeedle || !bodyText.includes(goneNeedle));
           }, { textNeedle: wait.text || '', goneNeedle: wait.textGone || '', sel: wait.selector || '' }).catch(() => false);
-          if (ok) { matched = true; break; }
-          await new Promise(resolve => setTimeout(resolve, 200));
+          if (result === 'invalid_selector') throw new Error('INVALID_WAIT_SELECTOR: Provide a valid CSS selector for wait.selector.');
+          if (result) { matched = true; break; }
+          await delay(200, undefined, { signal });
         }
         if (!matched) {
           // 说清楚"哪个条件、等了多久、现在页面上是什么"，Agent 才能判断是继续等、

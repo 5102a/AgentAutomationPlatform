@@ -28,7 +28,7 @@
 | `src/` | +71,872 / −42,725 | 29,147 行（后端 + CLI） |
 | 测试（`tests/` + `*.test.mjs`） | +60,047 / −33,257 | 24,221 行 |
 | `mcp/` | +45,367 / −6,718 | 45,497 行（Browser + Computer Use） |
-| `apps/uig/` | +41,031 / −41,031 | **0 行（全部删除）** |
+| `apps/uig/` | +41,031 / −41,031 | **0 行（已移除）** |
 | `scripts/` | +12,360 / −1,509 | 10,851 行 |
 | `docs/` | +10,064 / −1,511 | 8,553 行 |
 
@@ -111,7 +111,7 @@
 
 ### E3 · M6 3D 前端（19 提交，+28,218 / −1,890）
 
-**做了什么**：`apps/uig/`——obsidian cyber 设计系统、体素工厂（isometric office、infrastructure districts）、React Flow 拓扑图、2.5D 办公室、7 套皮肤。
+**做了什么**：`apps/uig/`（已移除）中的 obsidian cyber 设计系统、体素工厂（isometric office、infrastructure districts）、React Flow 拓扑图、2.5D 办公室、7 套皮肤。
 
 **为什么**：`docs/m6-uig-plan.md` 要一个"赛博体素剖面工作台"来做可视化运维。
 

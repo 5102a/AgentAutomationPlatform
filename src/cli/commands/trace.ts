@@ -75,8 +75,9 @@ export function defaultTraceArchiveRoot(env: NodeJS.ProcessEnv = process.env): s
 
 function classifyFailureReason(error: string): string {
   const lower = error.toLowerCase();
-  if (/429|rate.?limit|quota|额度|限流|budget/.test(lower)) return 'quota_or_rate_limit';
+  if (/429|rate.?limit|quota|额度|限流/.test(lower)) return 'quota_or_rate_limit';
   if (/timeout|timed out|超时|etimedout/.test(lower)) return 'timeout';
+  if (/budget/.test(lower)) return 'quota_or_rate_limit';
   if (/receipt|schema|回执|验收|criteria/.test(lower)) return 'receipt_or_acceptance';
   if (/allowedpaths|越界|工作树|worktree|基线|commit/.test(lower)) return 'git_or_scope_guard';
   if (/unrecognized_model|provider|not found|未找到|不可用/.test(lower)) return 'provider_or_model_error';
@@ -306,6 +307,8 @@ export function analyzeArchivedTraces(
   for (const cluster of failureClusters.slice(0, 3)) {
     if (cluster.category === 'quota_or_rate_limit') {
       recommendations.push(`步骤 ${cluster.stepKey} 出现 ${cluster.count} 次限流/额度不足，建议检查主/备 Provider 顺序或降低该阶段并发/思考强度。`);
+    } else if (cluster.category === 'timeout' && cluster.stepKey.startsWith('browser_')) {
+      recommendations.push(`工具 ${cluster.stepKey} 出现 ${cluster.count} 次超时，先用 browser_trace 和完整 traceId 检查卡在哪个浏览器步骤。`);
     } else if (cluster.category === 'timeout') {
       recommendations.push(`步骤 ${cluster.stepKey} 出现 ${cluster.count} 次超时，建议拆分任务粒度或调低 stageEffort（如 high -> low）。`);
     } else if (cluster.category === 'receipt_or_acceptance') {
@@ -331,11 +334,17 @@ export function analyzeArchivedTraces(
   }
 
   const suggestedCommands: string[] = [];
-  if (failureClusters[0]?.sampleTaskIds[0]) {
-    const sampleId = shortId(failureClusters[0].sampleTaskIds[0], 12);
-    suggestedCommands.push(`aap task trace ${sampleId} --steps --json`);
+  const sample = failureClusters[0]?.sampleTaskIds[0];
+  if (sample) {
+    const record = records.find(r => r.taskId === sample);
+    if (record?.workflow.startsWith('mcp:aap_browser_use:')) {
+      suggestedCommands.push('aap trace list --source browser --status failed --json');
+    } else {
+      suggestedCommands.push(`aap task trace ${shortId(sample, 12)} --steps --json`);
+    }
   }
-  if (failureClusters.length > 0 || providerBackupFailures.some(b => b.count >= 2)) {
+  if (records.some(r => !r.workflow.startsWith('mcp:aap_browser_use:') && r.failedSteps.length)
+      || providerBackupFailures.some(b => b.count >= 2)) {
     suggestedCommands.push('aap run --workflow agent.trace-optimize.v1 "基于近期 Trace 失败热点优化工作流与提示词" --dry-run --json');
   }
 
@@ -375,12 +384,13 @@ async function readMcpIndexTraces(
   for (const line of raw.split(/\r?\n/)) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    let item: Record<string, unknown>;
+    let item: Record<string, unknown> | null;
     try {
-      item = JSON.parse(trimmed) as Record<string, unknown>;
+      item = JSON.parse(trimmed);
     } catch {
       continue;
     }
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const id = typeof item.traceId === 'string' ? item.traceId : '';
     if (!id) continue;
     const rawStatus = typeof item.status === 'string'

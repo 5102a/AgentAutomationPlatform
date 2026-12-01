@@ -72,7 +72,7 @@ aap dream run --dry-run --json
 
 **硬纪律**：
 - 纯阅读用 `mode: "readonly"`；SPA 需点标签/展开筛选用 `mode: "auto"`。
-- `visible` 与 `keepOpen` 不能和只读副本并发同时使用（副本只跑后台/headless）。想要可见标签页就别用 `mode: "readonly"` 的并发副本，或显式 `parallel.instances: 1`。
+- `visible`、`foreground`、`keepOpen`、引导、录屏和自定义下载目录用于单实例执行。默认只读调度会自动走单实例。显式并发只读请求同时携带这些选项会返回 `INVALID_EXECUTION_SCOPE`，可设置 `parallel.instances: 1`。混合任务的这些选项用于单实例执行阶段。
 - 有业务写副作用时**必须**传稳定 `operation: { id, statusUrl }`；失败、超时或收到 `RECONCILIATION_REQUIRED` 时，先查 `browser_trace` 或沿用原 `operation.id` 只读对账，**严禁换新 ID 盲目重放**。
 - 严格遵循 `error.recovery`（`mode: "human"` 如登录/MFA/验证码/权限须升级人工）。
 

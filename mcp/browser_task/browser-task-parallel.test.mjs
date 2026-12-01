@@ -136,6 +136,8 @@ test('resolveEffectiveParallel defaults side-effect-free readonly tasks to 3-way
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', foreground: true }, undefined, {}), null);
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', recordVideo: true }, undefined, {}), null);
   assert.equal(resolveEffectiveParallel({ mode: 'readonly', guideMode: 'copilot' }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', downloadDir: '/tmp/aap-downloads' }, undefined, {}), null);
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', recordVideo: { enabled: false } }, undefined, {})?.instances, 3);
   assert.equal(resolveEffectiveParallel({ mode: 'auto' }, undefined, {}), null);
   // 显式传 instances: 1 或配置 defaultReadOnlyParallel: false 关闭默认三并发
   assert.equal(resolveEffectiveParallel({ mode: 'readonly' }, { instances: 1, strategy: 'merge' }, {}), null);

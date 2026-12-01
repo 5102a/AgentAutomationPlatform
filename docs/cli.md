@@ -70,6 +70,8 @@ aap workflow validate <file.json> [--json]
 
 > `aap status` 按 Workflow 分组，每张任务单占一行，横排当前版本的全部步骤（`●` 执行中、`○` 未开始、`✓` 完成、`✗` 失败）。指定任务 ID 可展开委派树、步骤 DAG 和 Trace。终端总览默认最多显示 50 张任务单，`--json` 默认 5 张。两者均可用 `--limit` 指定数量。
 
+`aap trace --source browser` 跳过损坏的索引行。分析将浏览器任务超时归为 `timeout`。用 `aap trace list --source browser --status failed --json` 取完整 `runId`，再交给 `browser_trace` 查看失败步骤。
+
 #### 经验记忆库：自动注入与收口提炼
 
 `aap run` 默认检索本机经验库并注入 `originalRequest`（`--no-memory` 关闭）。记忆库路径由 `AAP_MEMORY_FILE` 覆盖，默认 `~/.local/share/aap/memory/entries.json`。

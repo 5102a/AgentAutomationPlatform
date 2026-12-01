@@ -1,6 +1,6 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { browserTaskSystemPrompt } from './browser-task-prompt.mjs';
-import { resolveEffectiveParallel, runReadReplicas } from './browser-task-parallel.mjs';
+import { readReplicaConflicts, resolveEffectiveParallel, runReadReplicas } from './browser-task-parallel.mjs';
 import { appendBrowserTraceIndex, browserFailure, createBrowserTrace, listBrowserTraces, readBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import { failedBrowserTask, runBrowserTaskWithinDeadline } from './browser-task-execution.mjs';
 import {
@@ -164,7 +164,7 @@ server.registerTool('browser_task', {
       instances: z.number().int().min(1).max(3),
       strategy: z.enum(['auto', 'race', 'verify', 'merge']).default('merge').describe('merge (default) runs all replicas independently, early-exits on majority consensus, or synthesizes the best/merged result from all successful replicas and partial findings. auto hedges a stalled read, or requires a majority for mixed preparation. race returns the first completed replica. verify requires a strict majority.'),
       readOnlyGoal: z.string().trim().min(1).max(4000).optional().describe('For mixed work, specify the read-only preparation goal. Only one worker executes the main goal after preparation succeeds.'),
-    }).optional().describe('Independent read-only replicas. Automatically defaults to {instances: 3, strategy: "merge"} for side-effect-free mode="readonly" tasks (set instances: 1 to force single-lane). Supports both isolated headless browsers and isolated background tabs in a paired Chrome profile. The goal is read-only unless readOnlyGoal is supplied.'),
+    }).optional().describe('Independent read-only replicas. Automatically defaults to {instances: 3, strategy: "merge"} for side-effect-free mode="readonly" tasks (set instances: 1 to force single-lane). Supports both isolated headless browsers and isolated background tabs in a paired Chrome profile. The goal is read-only unless readOnlyGoal is supplied. Foreground, visible, keepOpen, guideMode, recording and download-directory options apply to single execution.'),
   },
 }, runBrowserTaskRequest);
 
@@ -233,6 +233,14 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
     }
   }
   const effectiveParallel = resolveEffectiveParallel(args, parallel, latestConfig);
+  if (effectiveParallel && !effectiveParallel.readOnlyGoal) {
+    const conflicts = readReplicaConflicts(args);
+    if (conflicts.length) {
+      return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input',
+        `Read replicas cannot honor: ${conflicts.join(', ')}.`,
+        'agent', 'Set parallel.instances to 1 or remove the conflicting options.'));
+    }
+  }
   if (lane.urlPrefixes && (args.session === 'isolated' || effectiveParallel?.readOnlyGoal)) {
     return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input',
       'Scoped lane headers require paired Chrome for all phases.', 'agent', 'Use an existing Chrome Profile without isolated read preparation.'));
@@ -269,7 +277,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
   const fail = (text, parallelInfo) => failedBrowserTask(browserFailure(
     parallelInfo ? 'READ_REPLICA_FAILED' : 'INVALID_EXECUTION_SCOPE', parallelInfo ? 'browser' : 'input', text,
     'agent', parallelInfo ? 'Inspect the replica traces and retry only the read phase, using another observed route or read strategy.'
-      : 'Choose read-only replicas without foreground/keepOpen options or use a single authorized Profile session.'), undefined,
+      : 'Set parallel.instances to at least 2 for verification.'), undefined,
     parallelInfo && { parallel: parallelInfo });
   const { instances, strategy, readOnlyGoal, autoDefault } = effectiveParallel;
   if (args.operation && !readOnlyGoal) {
@@ -278,12 +286,6 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
   }
   const selectedStrategy = strategy === 'auto' && readOnlyGoal && instances > 1 ? 'verify' : strategy;
   if (strategy === 'verify' && instances < 2) return fail('Verification requires at least two read replicas.');
-  if (!readOnlyGoal && (args.visible || args.keepOpen)) {
-    const conflicting = [args.visible && 'visible', args.keepOpen && 'keepOpen'].filter(Boolean).join(' / ');
-    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input',
-      `Read-only replicas run in background tabs or headless sessions, so "${conflicting}" cannot be combined with a read-only replica run.`,
-      'agent', 'Drop visible/keepOpen for this read-only call, set mode to auto/interactive if you really need a visible tab, or set parallel.instances to 1.'));
-  }
 
   const started = performance.now();
   const executionBudget = estimateTaskBudget({ goal: args.goal, timeoutMs: args.timeoutMs }).budgetMs;

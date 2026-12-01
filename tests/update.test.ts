@@ -629,6 +629,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     const browserTracesDir = join(browserConfigDir, 'browser-recovery', 'traces');
     await mkdir(browserTracesDir, { recursive: true });
     await writeFile(join(browserTracesDir, 'index.jsonl'), [
+      'null', '[]', '"invalid record"', '{',
       JSON.stringify({
         traceId: 'tr_demo_001',
         tool: 'browser_task',
@@ -645,6 +646,12 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
         errorSummary: 'Browser went outside the site registered for this session',
         time: new Date().toISOString(),
       }),
+      JSON.stringify({
+        traceId: 'tr_timeout', tool: 'browser_task', ok: false, elapsedMs: 150036,
+        errorCode: 'TASK_TIMEOUT_OR_CANCELLED',
+        errorSummary: 'Browser task cancelled or timed out (budget 150s, complexity=explicit)',
+        time: new Date().toISOString(),
+      }),
     ].join('\n') + '\n');
     const traceIo = capture();
     const traceCode = await runCli(['trace', 'list', '--source', 'browser', '--json'], {
@@ -654,7 +661,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     });
     assert.equal(traceCode, 0, traceIo.err);
     const traceJson = JSON.parse(traceIo.out) as { total: number; traces: Array<{ taskId: string; workflow: string; recordedAt: string }> };
-    assert.equal(traceJson.total, 2);
+    assert.equal(traceJson.total, 3);
     assert.ok(traceJson.traces.every(t => t.recordedAt.length > 0));
     assert.ok(traceJson.traces.some(t => t.taskId === 'tr_demo_001' && t.workflow === 'mcp:aap_browser_use:browser_task'));
 
@@ -665,11 +672,13 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
       stderr: analyzeIo.stderr,
     });
     assert.equal(analyzeCode, 0, analyzeIo.err);
-    const analyzeJson = JSON.parse(analyzeIo.out) as { totalTraces: number; delivered: number; failed: number; failureClusters: Array<{ sampleError: string }> };
-    assert.equal(analyzeJson.totalTraces, 2);
+    const analyzeJson = JSON.parse(analyzeIo.out) as { totalTraces: number; delivered: number; failed: number; failureClusters: Array<{ category: string; sampleError: string }>; suggestedCommands: string[] };
+    assert.equal(analyzeJson.totalTraces, 3);
     assert.equal(analyzeJson.delivered, 1);
-    assert.equal(analyzeJson.failed, 1);
-    assert.match(analyzeJson.failureClusters[0]?.sampleError ?? '', /BROWSER_EXTRACT_FAILED.*outside the site/);
+    assert.equal(analyzeJson.failed, 2);
+    assert.ok(analyzeJson.failureClusters.some(c => /BROWSER_EXTRACT_FAILED.*outside the site/.test(c.sampleError)));
+    assert.equal(analyzeJson.failureClusters.find(c => c.sampleError.startsWith('TASK_TIMEOUT_OR_CANCELLED'))?.category, 'timeout');
+    assert.deepEqual(analyzeJson.suggestedCommands, ['aap trace list --source browser --status failed --json']);
   } finally {
     ghServer.close();
     nativeServer.close();

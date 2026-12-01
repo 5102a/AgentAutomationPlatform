@@ -18,10 +18,14 @@
 - **键盘与表单类**：`fill`、`type`、`press`（单键与组合键）、`select`、`upload`（基于 CDP `DOM.setFileInputFiles` 的无系统弹窗本地文件上传）。
 - **导航、宿主事件与观测类**：`url`、`follow`（按已观察链接 ID 跳转）、`history`（`back` / `forward` / `reload`）、`wait`（`text` / `textGone` / `selector` / `ms` 显式等待原语）、`tab`（`list` / `switch` 多标签页协同）、`dialog`（`alert` / `confirm` / `prompt` / `beforeunload` 原生弹窗策略与单次预设）、`diagnostics`（控制台错误、未捕获异常、4xx/5xx 失败请求、弹窗、下载与 Mock 捕获载荷观测）、`snapshot`、`screenshot`（支持 `fullPage` 整页长截图与 `clipSelector` 局部元素截图）、`annotate`。
 
+配对会话的 `run` 每次仅接受一个顶层操作。等待必须给出至少一个条件或固定时长。选择器等待检查元素可见性，非法 CSS 选择器会返回 `INVALID_WAIT_SELECTOR`。
+
 ### 2. 高信息密度页面感知
 - 紧凑无障碍快照在保留交互元素 ID 与层级的同时，直接附带链接关键 `href` 元数据，减少模型为获取链接地址或验证跳转目标而产生的无效点击与多轮往返。
 - 视觉验收支持高 DPI 精准编号标注（`annotate` / `browser_inspect`，支持按元素 `id`、`selector` 或 `box` 框选标注并输出无损 PNG），并配合 `query({ selector, includeStyles: true })` 检测长宽高、内外边距、圆角、字体与溢出/遮挡。
 - **UI 稿还原验收口径**：允许浏览器与 Figma/设计稿之间的合理渲染容差（如 95%–99% 还原度、±2px 子像素/字体行高差异），重点关注整体排版范式、视觉观感、溢出/重叠缺陷与页面交互逻辑是否一致，不因 1px 渲染差异误报。
+
+截图调用保存 PNG 后，即使预览采集失败或超过内联上限，也会返回已保存路径和 `previewUnavailable: true`。模型只获取大小受限的内联预览。
 
 ### 3. 只读与有副作用操作明确分离
 - **只读模式（`mode: "readonly"` 或只读并发副本）**：拦截写动作与非 GET/HEAD 网络请求，防止误点触发业务副作用，并天然支持多副本并行验证（`race` / `verify` / `auto`）。
@@ -52,3 +56,5 @@
      - **后台无干扰按键兜底**：保持原 Chrome 窗口层级不变的后台 Tab 中，若 CDP `Input.dispatchKeyEvent` 未送达目标元素，自动以标准 DOM `KeyboardEvent` 兜底派发。
      - **高并发无干扰隔离**：`mode: "readonly"` 无锁并发、Chrome 扩展 `onCreated` 并发竞态防护与跨任务活跃 Tab 关闭保护、`stagehand-native-host` 100 并发 Tab 支持。
      - **只读 DOM/样式查询与轻量走查**：`query({ selector, includeShadow, includeStyles })` 支持盒模型/溢出/颜色对比度检测，配合 `annotate`（支持 ID / CSS selector / box）完成前端明显缺陷标注截图（允许 95%–99% 设计稿渲染容差）。
+
+五轮对抗回归的基线、实机结果和已知缺口见[验收回执](evidence/browser-adversarial-2026-12-01.json)。

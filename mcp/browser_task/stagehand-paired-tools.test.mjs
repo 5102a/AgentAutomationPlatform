@@ -1,0 +1,114 @@
+import assert from 'node:assert/strict';
+import { mkdtemp, readFile, rm } from 'node:fs/promises';
+import { registerHooks } from 'node:module';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { runInNewContext } from 'node:vm';
+import { Client } from '@modelcontextprotocol/sdk/client/index.js';
+import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+
+const clientModule = './stagehand-native-client.mjs';
+const hooks = registerHooks({
+  resolve(specifier, context, next) {
+    if (specifier === clientModule && context.parentURL?.endsWith('/stagehand-paired-browser.mjs')) {
+      const source = 'export async function connectStagehandNative(config) { return config.testSession; }';
+      return { url: 'data:text/javascript,' + encodeURIComponent(source), shortCircuit: true };
+    }
+    return next(specifier, context);
+  },
+});
+const { createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
+hooks.deregister();
+
+async function pairedTools(t, { screenshotDir, capture } = {}) {
+  const origin = 'http://127.0.0.1:9753';
+  const location = { href: origin + '/' };
+  const dom = {
+    location,
+    document: {
+      body: { innerText: 'Visible button' },
+      querySelector(selector) {
+        if (selector === '[') throw new SyntaxError('Invalid selector');
+        return { visibility: selector === '#hidden' ? 'hidden' : 'visible', getBoundingClientRect: () => ({ width: 30, height: 20 }) };
+      },
+    },
+    getComputedStyle: el => ({ visibility: el.visibility }),
+  };
+  const page = {
+    goto: async () => ({ status: 200 }),
+    url: () => location.href,
+    evaluate: async (expression, input) => typeof expression === 'string'
+      ? { currentUrl: location.href, readyState: 'complete', hasMainContent: true }
+      : expression.name === 'browserTargetIdentity' || expression.name === 'clearGuideInPage'
+        ? {}
+        : runInNewContext('(' + expression + ')(input)', { ...dom, input }),
+    snapshot: async () => ({ xpathMap: {}, urlMap: {}, formattedTree: '[0-1] button Visible button' }),
+    sendCDP: capture,
+  };
+  const task = createStagehandPairedBrowser({
+    origins: [origin], startUrl: location.href, screenshotDir,
+    testSession: { page, finish: async () => ({ status: 'closed' }) },
+  }, AbortSignal.timeout(5_000));
+  const client = new Client({ name: 'paired-tools-test', version: '1.0.0' });
+  const [clientPort, serverPort] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await task.finish(true); await client.close(); await task.server.close(); });
+  await task.server.connect(serverPort);
+  await client.connect(clientPort);
+  return (name, args) => client.callTool({ name, arguments: args });
+}
+
+test('paired wait rejects empty or invalid conditions and waits for a visible element', async t => {
+  const call = await pairedTools(t);
+  const empty = await call('run', { wait: {} });
+  assert.equal(empty.isError, true);
+  assert.match(empty.content[0].text, /Provide at least one/);
+  const bad = await call('run', { wait: { selector: '[' } });
+  assert.equal(bad.isError, true);
+  assert.match(bad.content[0].text, /INVALID_WAIT_SELECTOR/);
+  const hidden = await call('run', { wait: { selector: '#hidden', timeoutMs: 500 } });
+  assert.equal(hidden.isError, true);
+  assert.match(hidden.content[0].text, /WAIT_TIMEOUT/);
+  const visible = await call('run', { wait: { selector: '#visible', text: 'Visible button' } });
+  assert.equal(visible.isError, undefined);
+  assert.match(visible.content[0].text, /Wait condition satisfied/);
+});
+
+test('paired screenshot reports a saved PNG even when the inline preview fails', async t => {
+  const screenshotDir = await mkdtemp(path.join(tmpdir(), 'aap-paired-tools-'));
+  t.after(() => rm(screenshotDir, { recursive: true, force: true }));
+  const png = Buffer.alloc(230_000, 123);
+  const call = await pairedTools(t, { screenshotDir, capture: async (_method, { format }) => {
+    if (format !== 'png') throw new Error('Injected preview capture failure');
+    return { data: png.toString('base64') };
+  } });
+  const result = await call('screenshot', { save: true, fullPage: true });
+  assert.equal(result.isError, undefined);
+  const receipt = JSON.parse(result.content[0].text);
+  assert.equal(receipt.previewUnavailable, true);
+  assert.deepEqual(await readFile(receipt.saved), png);
+  assert.equal(result.content.length, 1);
+});
+
+test('paired screenshot does not attach an oversized inline preview', async t => {
+  const encoded = Buffer.alloc(230_000).toString('base64');
+  const call = await pairedTools(t, { capture: async () => ({ data: encoded }) });
+  const result = await call('screenshot', { clip: { x: 0, y: 0, width: 50, height: 50 } });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /INLINE_SCREENSHOT_TOO_LARGE/);
+  assert.equal(result.content.some(item => item.type === 'image'), false);
+});
+
+test('paired full-page screenshot reuses the small PNG for its preview', async t => {
+  const screenshotDir = await mkdtemp(path.join(tmpdir(), 'aap-paired-tools-'));
+  t.after(() => rm(screenshotDir, { recursive: true, force: true }));
+  const formats = [];
+  const call = await pairedTools(t, { screenshotDir, capture: async (_method, { format }) => {
+    formats.push(format);
+    return { data: Buffer.from('synthetic image').toString('base64') };
+  } });
+  const result = await call('screenshot', { save: true, fullPage: true });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(formats, ['png']);
+  assert.equal(result.content[1].mimeType, 'image/png');
+});

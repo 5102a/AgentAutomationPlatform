@@ -1,0 +1,106 @@
+{
+  "date": "2026-12-01",
+  "baseline": "08e0612bd04b5b5619cdf23e973df228205ff513",
+  "candidate": {
+    "branch": "codex/browser-adversarial",
+    "browserMcpVersion": "1.4.27"
+  },
+  "installed": {
+    "release": "v0.1.72",
+    "gitSha": "744fd9db6960ba06a35726b2c8ff3aadde62be7c",
+    "updated": false
+  },
+  "environment": {
+    "os": "Windows",
+    "node": "26.13.1",
+    "pairedChrome": "ai / Profile 1",
+    "browserFixture": "ephemeral loopback HTTP",
+    "isolatedAgentGateway": "deterministic fixture"
+  },
+  "rounds": [
+    {
+      "round": 1,
+      "surface": "aap trace list --source browser",
+      "counterexample": "JSONL includes a valid entry plus null and a truncated line",
+      "baseline": "CLI exit 1 reading traceId from null",
+      "candidate": "CLI exit 0 and valid records retained",
+      "regression": "tests/update.test.ts"
+    },
+    {
+      "round": 2,
+      "surface": "aap trace analyze --source browser",
+      "counterexample": "TASK_TIMEOUT_OR_CANCELLED contains a wall-clock budget",
+      "baseline": "quota_or_rate_limit and a workflow-task trace suggestion",
+      "candidate": "timeout and a Browser Use trace lookup",
+      "regression": "tests/update.test.ts"
+    },
+    {
+      "round": 3,
+      "surface": "paired run({wait})",
+      "counterexample": "empty wait, CSS visibility:hidden, malformed CSS selector and visible control",
+      "baseline": "empty and hidden succeed, invalid CSS becomes WAIT_TIMEOUT",
+      "candidate": "reject empty, wait times out on hidden, invalid CSS is explicit, visible succeeds",
+      "regression": "mcp/browser_task/stagehand-paired-tools.test.mjs"
+    },
+    {
+      "round": 4,
+      "surface": "browser_task parallel read replicas",
+      "counterexample": "explicit parallel foreground and other single-execution options",
+      "baseline": "foreground is dropped and the background task succeeds",
+      "candidate": "INVALID_EXECUTION_SCOPE for explicit read-only replicas and automatic single execution when parallel is omitted",
+      "regression": "mcp/browser_task/test/browser-task.e2e.test.mjs"
+    },
+    {
+      "round": 5,
+      "surface": "paired screenshot",
+      "counterexample": "fail JPEG after PNG write, or return an oversized inline image",
+      "baseline": "saved capture appears to fail or sends an oversized image",
+      "candidate": "saved-path receipt survives preview failure, limits inline size, and reuses small PNG",
+      "regression": "mcp/browser_task/stagehand-paired-tools.test.mjs"
+    }
+  ],
+  "checks": {
+    "nodeVersionGuard": "passed",
+    "build": "passed",
+    "check": "passed",
+    "docs": "passed after marking removed historical UIG paths in the clean checkout",
+    "harness": "passed",
+    "mcpUnit": {
+      "passed": 235,
+      "failed": 0
+    },
+    "browserE2E": {
+      "passed": 12,
+      "failed": 0,
+      "model": "deterministic fixture"
+    },
+    "releaseAndCliTraceFixture": "passed",
+    "benchmarkManifest": {
+      "passed": true,
+      "cases": 65,
+      "dimensions": 175
+    },
+    "compiledCliOnInstalledTraceIndex": {
+      "list": "passed",
+      "analyze": "passed",
+      "sampleWindowDays": 1,
+      "failedBrowserTasksClassifiedAsTimeout": 35
+    },
+    "pairedChromeWait": {
+      "baselineAndCandidate": "executed on the same AI Profile",
+      "candidate": "passed",
+      "tabCleanup": "closed"
+    },
+    "pairedChromeScreenshots": {
+      "fullPage": "extension did not respond before PNG saved",
+      "viewport": "extension did not respond before PNG saved",
+      "tabCleanup": "closed for both"
+    }
+  },
+  "unverified": [
+    "65-case live benchmark execution",
+    "macOS and Linux live Chrome",
+    "real model behavior",
+    "production rollout"
+  ]
+}

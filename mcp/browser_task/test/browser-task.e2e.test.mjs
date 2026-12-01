@@ -99,6 +99,16 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     assert.deepEqual(checkSuccess(await call('browser_profiles'), 'profiles').providers, []);
   });
 
+  await t.test('explicit read replicas reject options that would be silently discarded', async () => {
+    for (const [option, value] of Object.entries({ foreground: true, recordVideo: true, guideMode: 'copilot', downloadDir: path.join(dir, 'downloads') })) {
+      const result = await task('simple', 'Read the fixture', {
+        mode: 'readonly', parallel: { instances: 2, strategy: 'race' }, [option]: value,
+      });
+      assert.equal(result.structuredContent?.error?.code, 'INVALID_EXECUTION_SCOPE', option);
+      assert.match(result.structuredContent.error.message, new RegExp(option));
+    }
+  });
+
   await t.test('lane headers cover isolated navigation, cross-site resources and parallel reads without changing the config', async () => {
     const originalConfig = await readFile(configFile);
     const conflict = await task('lane-serial', 'Read the threshold.', {
