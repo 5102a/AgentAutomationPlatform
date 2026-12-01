@@ -376,7 +376,41 @@ Runtime request failed: GET /workbench/tasks?limit=25&offset=0 -> HTTP 500
 重发会重置 `done`，"goto 自己抛超时"这条退出路径被抵消；若底层真的挂住
 （不是抛超时），循环会永远转下去。
 
-## 十三、尚未解决
+## 十三、Linux 真机验证（2026-12-01）
+
+此前三端验证以代码路径审查与单元测试为主。这一轮在一台真实的 Debian 13
+（x86_64，Node v26.13.1 便携版）上跑了实际检查，不是模拟：
+
+**平台检查 9/9 通过**（`scripts/cross-platform-check.mjs`）：
+- Native Messaging 目录正确落在 `~/.config/google-chrome/`、`~/.config/chromium/`、
+  `~/.config/google-chrome-for-testing/`
+- Local State 路径正确
+- 三端模拟（darwin/linux/win32）形态全部正确，互不串味
+- POSIX 启动器通过真实的 `sh -n` 语法解析
+
+**启动器实机执行验证**（这一步模拟测不出来）：
+
+```
+$ ./launcher.sh
+{"argv":["/tmp/aap-check/cfg.json","default"],"node":"v26.13.1"}
+```
+
+生成的脚本在真实 Linux 上可执行、参数正确落位、用对了 node 版本。
+
+**回退链实机验证**——这一条对应之前修的"node 路径写死导致 nvm/Homebrew
+升级后浏览器能力整体失效"：把主路径指向 `/nonexistent/nvm/v18/bin/node`，
+启动器正确回退到 `/usr/local/bin/node` 并成功执行：
+
+```
+$ ./launcher-fb.sh
+{"argv":["/tmp/aap-check/cfg.json","fallback-test"],"node":"v26.13.1"}
+```
+
+**仍缺 macOS 实机**：当前环境没有可访问的 Mac。
+`macos-parity.test.mjs`（19 项）与 `cross-platform-check.mjs` 的 darwin 模拟
+覆盖了路径推导与启动器生成，但"在 Mac 上真的跑起来"仍未验证。
+
+## 十四、尚未解决
 
 - 交互任务单例耗时 73-120s（每次操作一次模型调用），属正常开销。
 - **并发下的扩展卡死尚未解决**：`chrome.debugger` 是共享资源，
