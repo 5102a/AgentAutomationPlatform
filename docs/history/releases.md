@@ -54,3 +54,7 @@
 - [四层弹窗验收](../evidence/browser-four-layer-modal-2026-12-02.json)
 
 本轮实机证据覆盖 Windows 和配对 Chrome 隔离页面。生产站点、其他平台实机、Chrome 原生下载目录路由以及更深的弹窗仍待验证。
+
+## AAP v0.1.74 Doctor 修复
+
+Windows 上的 Doctor 可自动识别 T3 Code 桌面版生成的 `t3.cmd`。Windows 候选构建在没有 T3 路径覆盖变量的环境中查询本机目录，确认 `claude-opendesign-go`、`claude-opendesign-neon`、`codex` 均可用。回归覆盖含空格和百分号的启动路径，并核对只读会话在查询后撤销。

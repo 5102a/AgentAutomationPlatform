@@ -42,7 +42,7 @@ aap dream run --dry-run --json
 - 高频配方用 `aap preset save` / `aap preset capture --from-task <id>` 沉淀，用 `aap run --preset <name>` 复用。
 
 ### 3. 跨端诊断与自迭代
-- `aap doctor [--fix] --json`：体检 Node、CLI、MCP、Chrome 扩展、Native Host、Desktop Helper、GitHub 认证，并根据 T3 实时目录核对工作流引用的实例。T3 离线或查询失败时报告无法验证。
+- `aap doctor [--fix] --json`：体检 Node、CLI、MCP、Chrome 扩展、Native Host、Desktop Helper、GitHub 认证，并根据 T3 实时目录核对工作流引用的实例。Windows 可自动识别 T3 Code 桌面版的 `t3.cmd`。T3 离线或查询失败时报告无法验证。
 - `aap trace analyze --source all --days 7 --json`：聚合分析工作流、Browser 与 Desktop 全量轨迹并生成优化建议。
 
 ---

@@ -207,7 +207,7 @@ aap memory compact --scope AgentAutomationPlatform --threshold 0.75 --json
 
 `aap doctor` 的 `t3-providers` 检查项从本机 T3 服务查询实时实例目录，包含 T3 默认提供的实例。它比对**当前已启用工作流**引用的全部 `t3Providers.instance`，含节点显式 `t3`/`backupT3` 与 Provider 的 `defaultT3`/`backupT3` 间接引用，按 `key@revision` 覆盖后解析。查询使用 `T3CODE_HOME`、`AAP_RSI_T3_HOME` 或默认 `~/.t3` 下的运行地址，由本机 T3 CLI 签发有效期一分钟的只读会话，查询结束后撤销。
 
-macOS 和 Linux 使用本机 `t3`，Windows 使用原生 `t3.exe`。也可通过 `AAP_RSI_T3_EXE` 和 `AAP_RSI_T3_CLI` 指定桌面版的可执行文件和 CLI 入口，均填写绝对路径。
+macOS 和 Linux 使用本机 `t3`。Windows 优先查找原生 `t3.exe`，也会自动识别 T3 Code 桌面版生成的 `t3.cmd`。也可通过 `AAP_RSI_T3_EXE` 和 `AAP_RSI_T3_CLI` 指定桌面版的可执行文件和 CLI 入口，均填写绝对路径。
 
 | 情形 | 状态 | 输出 |
 | --- | --- | --- |

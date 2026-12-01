@@ -108,7 +108,7 @@ test('aap doctor 以 T3 实时目录检查实例，并在查询后撤销只读�
   const t3Home = join(workDir, 't3');
   const settingsFile = join(t3Home, 'userdata', 'settings.json');
   const runtimeFile = join(t3Home, 'userdata', 'server-runtime.json');
-  const fixture = join(workDir, 't3.mjs');
+  const fixture = join(workDir, 't3 CLI %fixture%.mjs');
   const authLog = join(workDir, 'auth.jsonl');
   const origin = 'http://127.0.0.1:3773';
   const workflowsDir = join(workDir, 'workflows');
@@ -284,6 +284,21 @@ test('aap doctor 以 T3 实时目录检查实例，并在查询后撤销只读�
       ['auth', 'session', 'issue', '--scope', 'orchestration:read', '--ttl', '1m', '--label', 'AAP doctor', '--json', '--base-dir', t3Home],
       ['auth', 'session', 'revoke', 'test-session', '--base-dir', t3Home],
     ]).flat());
+
+    if (process.platform === 'win32') {
+      const bin = join(t3Home, 'bin');
+      await mkdir(bin);
+      await writeFile(join(bin, 't3.cmd'), [
+        '@echo off',
+        "rem Written by T3 Code: runs the desktop app's bundled t3 CLI.",
+        `"${process.execPath.replaceAll('%', '%%')}" "${fixture.replaceAll('%', '%%')}" %*`,
+      ].join('\r\n'));
+      const detected = await runDoctor({ ...baseEnv, AAP_RSI_T3_EXE: undefined, AAP_RSI_T3_CLI: undefined });
+      assert.equal(detected.item.status, 'ok', detected.item.summary);
+      assert.equal(rpcCalls, 6);
+      const detectedCommands = (await readFile(authLog, 'utf8')).trim().split('\n').slice(-2).map(line => JSON.parse(line));
+      assert.deepEqual(detectedCommands, commands.slice(-2));
+    }
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

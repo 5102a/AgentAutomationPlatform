@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { accessSync, constants, statSync } from 'node:fs';
+import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { delimiter, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
@@ -52,6 +53,27 @@ function readProviders(url: URL): Promise<ProviderSnapshot[]> {
   });
 }
 
+function isExecutableFile(path: string): boolean {
+  try {
+    accessSync(path, constants.X_OK);
+    return statSync(path).isFile();
+  } catch {
+    return false;
+  }
+}
+
+async function findDesktopCli(directories: string[]) {
+  for (const directory of directories) {
+    const shim = await readFile(join(directory, 't3.cmd'), 'utf8').catch(() => '');
+    if (!/^rem Written by T3 Code: runs the desktop app's bundled t3 CLI\.\r?$/m.test(shim)) continue;
+    // Read the generated forwarding line to launch Electron directly with no console shell.
+    const command = /^"([^"\r\n]+\.exe)"[ \t]+"([^"\r\n]+\.mjs)"[ \t]+%\*[ \t]*\r?$/im.exec(shim);
+    if (!command) continue;
+    const [, executable, entry] = command.map(part => part.replaceAll('%%', '%'));
+    if (isAbsolute(executable) && isAbsolute(entry) && isExecutableFile(executable)) return { executable, entry };
+  }
+}
+
 export async function readAvailableT3Instances(
   home: string,
   runtimePath: string,
@@ -64,29 +86,27 @@ export async function readAvailableT3Instances(
 
   const executable = env.AAP_RSI_T3_EXE?.trim() ?? '';
   const entry = env.AAP_RSI_T3_CLI?.trim() ?? '';
-  const name = process.platform === 'win32' ? 't3.exe' : 't3';
-  const version = typeof runtime?.serverVersion === 'string' ? runtime.serverVersion : '';
-  const installed = [
-    ...(/^[0-9][\w.-]*$/.test(version) ? [join(home, 'runtime', 'versions', version, name)] : []),
-    join(home, 'bin', name),
-    join(homedir(), '.t3', 'bin', name),
-    ...(env.PATH ?? env.Path ?? '').split(delimiter).filter(isAbsolute).map(dir => join(dir, name)),
-  ];
-  const configured = isAbsolute(executable) && isAbsolute(entry);
-  const cli = configured ? executable : installed.find(path => {
-    try {
-      accessSync(path, constants.X_OK);
-      return statSync(path).isFile();
-    } catch {
-      return false;
-    }
-  });
+  let cli = isAbsolute(executable) && isAbsolute(entry) ? { executable, entry } : undefined;
+  if (!cli) {
+    const name = process.platform === 'win32' ? 't3.exe' : 't3';
+    const version = typeof runtime?.serverVersion === 'string' ? runtime.serverVersion : '';
+    const directories = [
+      ...(/^[0-9][\w.-]*$/.test(version) ? [join(home, 'runtime', 'versions', version)] : []),
+      join(home, 'bin'),
+      join(homedir(), '.t3', 'bin'),
+      ...(env.PATH ?? env.Path ?? '').split(delimiter).filter(isAbsolute),
+    ];
+    const native = directories.map(dir => join(dir, name)).find(isExecutableFile);
+    if (native) cli = { executable: native, entry: '' };
+    else if (process.platform === 'win32') cli = await findDesktopCli(directories);
+  }
   if (!cli) throw new Error('未找到 T3 CLI');
 
-  const run = (args: string[]) => exec(cli, [
-    ...(configured ? [entry] : []), 'auth', 'session', ...args, '--base-dir', home,
+  const { executable: program, entry: script } = cli;
+  const run = (args: string[]) => exec(program, [
+    ...(script ? [script] : []), 'auth', 'session', ...args, '--base-dir', home,
   ], {
-    env: configured ? { ...env, ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1' } : env,
+    env: script ? { ...env, ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1' } : env,
     windowsHide: true, timeout: TIMEOUT_MS,
   });
   const issued = await run([
