@@ -49,3 +49,34 @@ test('WAIT_TIMEOUT 使用独立变量名记录当前地址', async () => {
   const before = source.slice(Math.max(0, idx - 400), idx);
   assert.match(before, /observedUrl/, '应当用与函数同名的变量记录地址，避免遮蔽');
 });
+
+/**
+ * 闭包作用域一致性。
+ *
+ * 真实缺陷：captureInlinePreview 与 savePng 依赖 captureRawImage，
+ * 但后者定义在 createStagehandPairedBrowser 内部，前两者却在顶层，
+ * 运行时报 "captureRawImage is not defined"——截图能力整个失效，
+ * 而错误信息只说"未定义"，很难联想到作用域。
+ *
+ * 这里断言三个函数处在同一深度，防止重构时被拆散。
+ */
+test('截图相关函数必须在同一个闭包里', async () => {
+  const source = await readFile(new URL('./stagehand-paired-browser.mjs', DIR), 'utf8');
+  const lines = source.split(/\r?\n/);
+  const depthAt = [];
+  let depth = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    depthAt[i] = depth;
+    for (const ch of lines[i]) {
+      if (ch === '{') depth += 1;
+      if (ch === '}') depth -= 1;
+    }
+  }
+  const locate = name => lines.findIndex(l => l.includes(`async function ${name}(`));
+  const raw = locate('captureRawImage');
+  const inline = locate('captureInlinePreview');
+  const save = locate('savePng');
+  assert.ok(raw > 0 && inline > 0 && save > 0, '三个函数都应存在');
+  assert.equal(depthAt[inline], depthAt[raw], 'captureInlinePreview 必须与 captureRawImage 同深度');
+  assert.equal(depthAt[save], depthAt[raw], 'savePng 必须与 captureRawImage 同深度');
+});

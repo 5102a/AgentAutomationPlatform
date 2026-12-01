@@ -31,27 +31,12 @@ const MAX_INLINE_PNG_PREVIEW_BYTES = 220_000;
  * 此前只有"PNG 太大就转 JPEG"这一步，转完不再检查——整页截图（长列表、无限滚动）
  * 即使 JPEG 也可能几 MB，直接塞进 MCP 响应会让模型请求失败，表现为任务莫名其妙
  * 中断。这里逐级降质量、再超就裁掉纵向尺寸，最后仍超就明确告知调用方改看视口截图。
+ *
+ * 注意：这个函数从 createStagehandPairedBrowser 内部移出过一次，导致它看不到
+ * 内层的 captureRawImage，运行时报 "captureRawImage is not defined"——
+ * 截图能力整个失效，而错误信息只说"未定义"，很难联想到作用域。
+ * 它必须和 captureRawImage 处在同一个闭包里。
  */
-async function captureInlinePreview(page, captureOpts = {}) {
-  const attempts = [
-    { quality: 45 },
-    { quality: 30 },
-    { quality: 20 },
-  ];
-  let last = null;
-  for (const attempt of attempts) {
-    last = await captureRawImage(page, { format: 'jpeg', ...attempt, ...captureOpts });
-    if (last.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return last;
-  }
-  // 整页仍然过大：退到视口截图（对视觉验收够用，且尺寸可控）。
-  if (captureOpts.fullPage) {
-    const viewport = await captureRawImage(page, { format: 'jpeg', quality: 30 });
-    if (viewport.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return viewport;
-    if (!last || viewport.length < last.length) return viewport;
-  }
-  return last;
-}
-
 export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
   const text = message => ({ content: [{ type: 'text', text: message }] });
@@ -101,6 +86,33 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     const res = await page.sendCDP('Page.captureScreenshot', params);
     return Buffer.from(res.data, 'base64');
+  }
+
+  /**
+   * 把截图压到能安全内联给模型的尺寸。
+   *
+   * 整页截图（长列表、无限滚动）即使 JPEG 也可能几 MB，直接塞进 MCP 响应
+   * 会让模型请求失败，表现为任务莫名其妙中断。这里逐级降质量，
+   * 再超就退到视口截图；仍超则明确告知调用方改看视口。
+   */
+  async function captureInlinePreview(page, captureOpts = {}) {
+    const attempts = [
+      { quality: 45 },
+      { quality: 30 },
+      { quality: 20 },
+    ];
+    let last = null;
+    for (const attempt of attempts) {
+      last = await captureRawImage(page, { format: 'jpeg', ...attempt, ...captureOpts });
+      if (last.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return last;
+    }
+    // 整页仍然过大：退到视口截图（对视觉验收够用，且尺寸可控）。
+    if (captureOpts.fullPage) {
+      const viewport = await captureRawImage(page, { format: 'jpeg', quality: 30 });
+      if (viewport.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return viewport;
+      if (!last || viewport.length < last.length) return viewport;
+    }
+    return last;
   }
 
   async function savePng(page, prefix, annotations = [], captureOpts = {}) {
