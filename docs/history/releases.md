@@ -43,3 +43,14 @@
 - 发行与候选通过完整 Git SHA 关联。检出仓库后可用 `git show <SHA>` 查看改动，在 Windows 使用[隐藏命令入口](../operations.md)。
 - 阶段验收记录和候选建立关联，生产验收另记实际在运行的 SHA。同一候选的已验收与已部署状态分别读取。
 - 历史界面设计保留为[三版离线原型](workbench-prototype.html)。它只演示界面，当前生产能力以代码和真实验证为准。
+
+## AAP v0.1.73 Browser Use 发版验收
+
+候选基线为本机 CLI v0.1.72 和 Browser Use 1.4.26。候选包含 CLI 0.1.73、Browser Use 1.4.29 和 AAP 产品 Skill 1.8.11。包含 Browser 轨迹诊断、受控同源小文件保存、标注证据复用、并行选项校验和任务状态核验改进。四层网页弹窗完整任务通过，最终只提交一次，服务端与模型回执一致。
+
+- [五轮对抗验收](../evidence/browser-adversarial-2026-12-01.json)
+- [真实任务收敛比较](../evidence/browser-task-convergence-2026-12-01.json)
+- [二十轮红蓝对抗](../evidence/browser-red-blue-2026-12-02.json)
+- [四层弹窗验收](../evidence/browser-four-layer-modal-2026-12-02.json)
+
+本轮实机证据覆盖 Windows 和配对 Chrome 隔离页面。生产站点、其他平台实机、Chrome 原生下载目录路由以及更深的弹窗仍待验证。
