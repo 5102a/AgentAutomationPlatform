@@ -31,9 +31,33 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
     if (deadline.aborted) onAbort();
     else deadline.addEventListener('abort', onAbort, { once: true });
   });
+
+  /**
+   * 死线到点后，先给内层一点时间把自己的真实原因交出来。
+   *
+   * 这里此前是直接 Promise.race：deadline 一响，cancelled 立刻 resolve，
+   * 于是内层精心分类的错误（watchdog 的 "stalled (no progress for Ns)"、
+   * 基础设施的 TASK_TAB_DETACHED、网关不通等）全部被一句
+   * "reached its deadline or was cancelled" 盖掉。
+   *
+   * 基准里 12 个失败任务全报这一句、elapsedMs 精确等于预算，
+   * 就是被这里吃掉的——排查时完全看不出到底是卡在哪一步。
+   *
+   * abort 事件是同步派发的，内层的 catch 通常在一个事件循环内就能跑完；
+   * 给 1.5 秒足够它构造结构化错误并返回，同时不会让调用方多等。
+   */
+  const runPromise = runCheckedBrowserTask(root, (trace, guard) => run(trace, guard, deadline), args, deadline, status);
   try {
-    if (deadline.aborted) return await cancelled;
-    return await Promise.race([runCheckedBrowserTask(root, (trace, guard) => run(trace, guard, deadline), args, deadline, status), cancelled]);
+    if (deadline.aborted) {
+      const settled = await Promise.race([
+        runPromise.catch(() => null),
+        new Promise(resolve => setTimeout(() => resolve(null), 1500)),
+      ]);
+      // 内层若给出了结构化错误，用它；否则退回通用的超时文案。
+      if (settled && settled.isError) return settled;
+      return await cancelled;
+    }
+    return await Promise.race([runPromise, cancelled]);
   } finally {
     deadline.removeEventListener('abort', onAbort);
   }
@@ -160,7 +184,29 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     if (guard.dispatched()) await ledger.set('returned');
     return result;
   } catch (error) {
+    const detail = String(error?.message ?? error ?? '').trim().slice(0, 300);
+    const code = typeof error?.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
+    /**
+     * abort 时也要先看内层给的错误码。
+     *
+     * 这里此前是"只要 signal.aborted 且没有副作用，就一律返回
+     * TASK_TIMEOUT_OR_CANCELLED"。于是 watchdog 丢出来的
+     * "Browser task stalled (no progress for 40s)"、扩展不可应答、
+     * 网关不通这些已经分类好的原因，全部被一句
+     * "stopped before dispatch" 盖掉——排查时看不出卡在哪一步。
+     *
+     * 现在只有在内层没给出任何具体原因时，才退化成通用超时文案。
+     * 有具体错误码/信息就原样透传，那是调用方唯一能据此判断的依据。
+     */
     if (signal.aborted && !status.mayHaveEffect()) {
+      if (code && code !== 'ABORT_ERR') {
+        return fail(browserFailure(code, 'browser', detail,
+          'agent', 'Inspect the trace for the failing step, then retry the same task if the action is still required.'));
+      }
+      if (detail && !/^This operation was aborted|AbortError$/i.test(detail)) {
+        return fail(browserFailure('BROWSER_TASK_FAILED', 'browser', detail,
+          'agent', 'Inspect the trace for the failing step, then retry the same task if the action is still required.'));
+      }
       return fail(browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task stopped before dispatch.',
         'agent', 'Inspect the trace and retry after the page is reachable.'));
     }
@@ -168,8 +214,6 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     // 压测里任务 A19 就是这么失败的——真正的问题是页面操作超时，
     // 调用方却被告知去检查日志权限，方向完全错了。
     // 现在把原始错误带出来，只在确实无法归类时才退化成笼统描述。
-    const detail = String(error?.message ?? error ?? '').trim().slice(0, 300);
-    const code = typeof error?.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
     const looksLikeJournal = /journal|ledger|recovery state|EACCES|EPERM|EBUSY/i.test(detail);
     if (!looksLikeJournal && detail) {
       return fail(browserFailure(code ?? 'BROWSER_TASK_FAILED', 'browser',
