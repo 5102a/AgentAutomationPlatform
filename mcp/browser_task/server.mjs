@@ -431,6 +431,17 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
   const requestedTools = new Set();
   let successfulTools = 0;
   const browserSources = new Set();
+  // 轮次上限必须跟着时间预算走，而不是写死几个数字。
+  // 真实 ACP 压测里，一个正常的"读素材库并统计类型"任务需要 30+ 轮，
+  // 撞上硬编码的 26 轮就被判失败（Reached maximum number of turns），
+  // 而它其实只用了 141 秒里的很小一部分——时间预算还有大量余地。
+  // 这里按预算折算轮次，保底不低于原值，并把上限抬到足以完成复杂页面巡检。
+  //
+  // 注意作用域：这个值在 stopTask 里赋值、在 collectEvents 里读取，
+  // 必须声明在两者共同的父作用域。此前它写在 stopTask 内部，
+  // 于是"轮次耗尽"这条分支一旦走到就抛 ReferenceError，
+  // 而这个错误当时又被上层统一吞成"恢复日志打不开"，掩盖了好几个版本。
+  let maxTurns = 0;
   const stopTask = () => {
     rejectCancelled?.(signal.reason);
     void browser?.finish(true).catch(() => {});
@@ -529,7 +540,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     // 而它其实只用了 141 秒里的很小一部分——时间预算还有大量余地。
     // 这里按预算折算轮次，保底不低于原值，并把上限抬到足以完成复杂页面巡检。
     const turnsByBudget = Math.ceil(budget.budgetMs / 4000);
-    const maxTurns = Math.max(
+    maxTurns = Math.max(
       budget.complexity === 'simple' ? 14 : budget.complexity === 'standard' ? 24 : 36,
       Math.min(60, turnsByBudget),
     );

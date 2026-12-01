@@ -142,12 +142,27 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       'agent', 'Review the trace and use an alternate observed route to the same business target.'));
     if (guard.dispatched()) await ledger.set('returned');
     return result;
-  } catch {
+  } catch (error) {
     if (signal.aborted && !status.mayHaveEffect()) {
       return fail(browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task stopped before dispatch.',
         'agent', 'Inspect the trace and retry after the page is reachable.'));
     }
-    return fail(browserFailure('RECOVERY_STATE_UNAVAILABLE', 'journal', 'The browser recovery journal could not be safely opened or updated.',
+    // 这里曾把所有异常统一报成"恢复日志打不开"，真实原因被整个吞掉：
+    // 压测里任务 A19 就是这么失败的——真正的问题是页面操作超时，
+    // 调用方却被告知去检查日志权限，方向完全错了。
+    // 现在把原始错误带出来，只在确实无法归类时才退化成笼统描述。
+    const detail = String(error?.message ?? error ?? '').trim().slice(0, 300);
+    const code = typeof error?.code === 'string' && /^[A-Z0-9_]+$/.test(error.code) ? error.code : null;
+    const looksLikeJournal = /journal|ledger|recovery state|EACCES|EPERM|EBUSY/i.test(detail);
+    if (!looksLikeJournal && detail) {
+      return fail(browserFailure(code ?? 'BROWSER_TASK_FAILED', 'browser',
+        detail,
+        'agent', 'Inspect the trace for the failing step, then retry the same task if the action is still required.'));
+    }
+    return fail(browserFailure('RECOVERY_STATE_UNAVAILABLE', 'journal',
+      detail
+        ? `The browser recovery journal could not be safely opened or updated. (${detail})`
+        : 'The browser recovery journal could not be safely opened or updated.',
       'human', 'Check local journal access and the last trace before retrying the action.', 'unknown'));
   } finally {
     await guard?.settled();

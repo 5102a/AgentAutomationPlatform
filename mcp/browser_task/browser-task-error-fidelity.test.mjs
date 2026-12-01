@@ -1,0 +1,39 @@
+import assert from 'node:assert/strict';
+import { readFile } from 'node:fs/promises';
+import { test } from 'node:test';
+
+/**
+ * 任务失败时不能把真实错误吞掉。
+ *
+ * 这里锁的是一个真实事故：压测任务 A19 失败时，调用方收到的是
+ * RECOVERY_STATE_UNAVAILABLE（"恢复日志打不开，请人工检查日志权限"），
+ * 而真正的原因是页面操作超时。catch 块无条件把所有异常归到"日志问题"，
+ * 把调用方的排查方向带偏到完全无关的地方，还错误地升级成人工处理。
+ *
+ * 下面的断言确保：只有确实像日志错误的才归到 journal，
+ * 其余必须带上原始错误信息并以 agent 模式重试。
+ */
+
+const source = await readFile(new URL('./browser-task-execution.mjs', import.meta.url), 'utf8');
+
+test('catch 块接收 error 参数，而不是直接丢掉', () => {
+  assert.match(source, /catch\s*\(\s*error\s*\)\s*\{/, 'catch 必须捕获 error，否则真实原因无从得知');
+  assert.doesNotMatch(source, /catch\s*\{\s*\n\s*if \(signal\.aborted/, '不应存在无条件吞错的 catch');
+});
+
+test('分类依据来自原始错误内容', () => {
+  assert.match(source, /looksLikeJournal/, '应当按错误内容判断是不是日志问题');
+  assert.match(source, /journal\|ledger\|recovery state/i, '日志类错误的判定模式必须存在');
+});
+
+test('非日志错误保留原始信息并交回 agent 重试', () => {
+  assert.match(source, /BROWSER_TASK_FAILED/, '非日志错误应有独立的错误码，不能伪装成日志问题');
+  assert.match(source, /detail/, '原始错误信息必须被带出去');
+});
+
+test('日志类错误才升级为人工处理', () => {
+  const idx = source.indexOf('RECOVERY_STATE_UNAVAILABLE');
+  assert.ok(idx > 0);
+  const tail = source.slice(idx, idx + 400);
+  assert.match(tail, /'human'/, '日志类错误仍应升级人工');
+});

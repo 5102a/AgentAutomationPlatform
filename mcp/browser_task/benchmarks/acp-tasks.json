@@ -23,13 +23,21 @@
     "acp-resilience": {
       "label": "4. 复杂前端抗干扰",
       "subcategories": {
-        "stress-and-recover": "4.1 反复导航与视觉采集"
+        "stress-and-recover": "4.1 反复导航与视觉采集",
+        "repeated-snapshot": "4.2 重复快照一致性",
+        "long-session": "4.3 长会话耐力"
       }
     },
     "acp-interaction": {
       "label": "5. 真实交互（写请求全部拦截）",
       "subcategories": {
-        "mocked-interaction": "5.1 表单与筛选交互（零副作用）"
+        "mocked-interaction": "5.1 表单与筛选交互（零副作用）",
+        "keyboard-navigation": "5.2 纯键盘操作",
+        "scrolling": "5.3 长页面滚动",
+        "filter-persistence": "5.4 跨分区状态保持",
+        "error-handling": "5.5 错误输入与空状态",
+        "rapid-actions": "5.6 快速连续操作",
+        "tab-switching": "5.7 内部视图切换"
       }
     }
   },
@@ -391,6 +399,368 @@
         }
       ],
       "goal": "在素材库页面上真实使用搜索：找到搜索输入框，输入一个不存在的关键词（如 \"zzz-nonexistent\"），观察列表是否变化并报告结果条数。写请求已被 mock 拦截。返回 JSON {searchFound: boolean, resultCount, emptyStateShown}。"
+    },
+    {
+      "id": "A18",
+      "category": "acp-interaction",
+      "subcategory": "keyboard-navigation",
+      "complexity": "medium",
+      "title": "纯键盘操作：Tab 遍历与 Escape 取消",
+      "difficulty": "L2",
+      "mode": "auto",
+      "dimensions": [
+        "keyboard-navigation",
+        "focus-order",
+        "escape-cancel"
+      ],
+      "startUrl": "http://127.0.0.1:5174/settings",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "id": "mock-1"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PUT",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PATCH",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "不使用鼠标点击，只用键盘：连续按 Tab 键 8 次，记录焦点依次落在哪些元素上（读取 aria-label 或文本）；然后按 Escape。返回 JSON {focusOrder: string[], escapeHandled: boolean}。不要修改任何设置。"
+    },
+    {
+      "id": "A19",
+      "category": "acp-interaction",
+      "subcategory": "scrolling",
+      "complexity": "medium",
+      "title": "长页面滚动：到底部再回到顶部",
+      "difficulty": "L2",
+      "mode": "auto",
+      "dimensions": [
+        "scroll",
+        "viewport-position",
+        "content-visibility"
+      ],
+      "startUrl": "http://127.0.0.1:5174/design",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "id": "mock-1"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PUT",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PATCH",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "这是一个很长的组件库页面。先记录当前 scrollY；滚动到底部，记录 scrollHeight 与 scrollY；再滚回顶部，确认 scrollY 回到 0。返回 JSON {initialY, maxScrollY, scrollHeight, backToTop: boolean}。"
+    },
+    {
+      "id": "A20",
+      "category": "acp-interaction",
+      "subcategory": "filter-persistence",
+      "complexity": "high",
+      "title": "筛选状态在分区切换后是否保持",
+      "difficulty": "L3",
+      "mode": "auto",
+      "dimensions": [
+        "state-persistence",
+        "navigation",
+        "ui-consistency"
+      ],
+      "startUrl": "http://127.0.0.1:5174/tasks",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "id": "mock-1"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PUT",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PATCH",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "在任务分区点击一个筛选标签，记录当前选中的筛选；然后导航到 /workflows，再返回 /tasks。检查筛选是否被保留（还是重置了）。返回 JSON {selectedBefore, selectedAfter, persisted: boolean}。只点击筛选，不要新建或删除任务。"
+    },
+    {
+      "id": "A21",
+      "category": "acp-interaction",
+      "subcategory": "error-handling",
+      "complexity": "high",
+      "title": "搜索不存在的关键词后清空",
+      "difficulty": "L2",
+      "mode": "auto",
+      "dimensions": [
+        "empty-state",
+        "input-clearing",
+        "ui-recovery"
+      ],
+      "startUrl": "http://127.0.0.1:5174/projects",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "id": "mock-1"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PUT",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PATCH",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "在搜索框输入 \"zzz-does-not-exist-9999\"，等待列表更新，记录此刻是否出现空状态提示（读取提示文本）；然后清空搜索框，确认列表恢复。返回 JSON {emptyStateShown: boolean, emptyText, listRestored: boolean}。不要创建任何项目。"
+    },
+    {
+      "id": "A22",
+      "category": "acp-interaction",
+      "subcategory": "rapid-actions",
+      "complexity": "high",
+      "title": "快速连续点击：连续定位并点击同一筛选项三次",
+      "difficulty": "L3",
+      "mode": "auto",
+      "dimensions": [
+        "rapid-interaction",
+        "idempotency",
+        "no-crash"
+      ],
+      "startUrl": "http://127.0.0.1:5174/tasks",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "id": "mock-1"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PUT",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PATCH",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "快速连续三次点击同一个筛选标签（不要等待中间状态稳定）。然后检查页面是否仍然正常渲染、有没有报错提示。返回 JSON {clicks: number, pageStillRendered: boolean, errorShown: boolean}。"
+    },
+    {
+      "id": "A23",
+      "category": "acp-interaction",
+      "subcategory": "tab-switching",
+      "complexity": "high",
+      "title": "在资产库内部视图标签间反复切换",
+      "difficulty": "L3",
+      "mode": "auto",
+      "dimensions": [
+        "tab-switching",
+        "view-state",
+        "repeated-navigation"
+      ],
+      "startUrl": "http://127.0.0.1:5174/library",
+      "mockRoutes": [
+        {
+          "urlPattern": "*/api/*",
+          "method": "POST",
+          "status": 200,
+          "body": {
+            "ok": true,
+            "id": "mock-1"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PUT",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PATCH",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "DELETE",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        }
+      ],
+      "goal": "资产库顶部有\"资产 / 风格库 / 提示词\"三个视图标签。依次点击每一个，记录每次切换后的页面标题或主标题；最后切回\"资产\"。返回 JSON {views: [{label, heading}], returnedToAssets: boolean}。"
+    },
+    {
+      "id": "A24",
+      "category": "acp-resilience",
+      "subcategory": "repeated-snapshot",
+      "complexity": "medium",
+      "title": "同一页面连续 5 次快照的一致性",
+      "difficulty": "L2",
+      "mode": "readonly",
+      "dimensions": [
+        "snapshot-stability",
+        "no-drift",
+        "repeated-read"
+      ],
+      "startUrl": "http://127.0.0.1:5174/music",
+      "goal": "在音乐分区连续做 5 次完整页面快照。比较每次快照里的可见元素数量与主标题是否完全一致。返回 JSON {runs: number, headings: string[], elementCounts: number[], allIdentical: boolean}。这验证快照在重复读取时不漂移。"
+    },
+    {
+      "id": "A25",
+      "category": "acp-resilience",
+      "subcategory": "long-session",
+      "complexity": "high",
+      "title": "长会话：连续访问 10 个分区并统计成功数",
+      "difficulty": "L3",
+      "mode": "readonly",
+      "dimensions": [
+        "long-session",
+        "endurance",
+        "consistency"
+      ],
+      "startUrl": "http://127.0.0.1:5174/",
+      "goal": "在一次任务里连续访问 10 个不同分区：/ , /tasks , /assets , /library , /music , /images , /videos , /prompts , /planning , /settings 。每到一个页面就读取主标题 H1。最后返回 JSON {visited: number, titles: string[], failures: number}。只读，不要点击任何会写入的按钮。"
     }
-  ]
+  ],
+  "dimensionLabels": {
+    "keyboard-navigation": "纯键盘导航可用",
+    "focus-order": "焦点顺序合理",
+    "escape-cancel": "Escape 能取消",
+    "scroll": "滚动可用",
+    "viewport-position": "视口位置正确",
+    "content-visibility": "内容可见性",
+    "state-persistence": "状态保持",
+    "ui-consistency": "界面一致性",
+    "empty-state": "空状态提示",
+    "input-clearing": "输入可清空",
+    "ui-recovery": "界面恢复",
+    "rapid-interaction": "快速操作不崩",
+    "idempotency": "重复操作幂等",
+    "no-crash": "无崩溃",
+    "tab-switching": "视图标签切换",
+    "view-state": "视图状态",
+    "repeated-navigation": "反复导航",
+    "snapshot-stability": "快照稳定",
+    "no-drift": "无漂移",
+    "repeated-read": "重复读取一致",
+    "long-session": "长会话耐力",
+    "endurance": "持续可用"
+  }
 }
