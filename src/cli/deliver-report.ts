@@ -100,6 +100,7 @@ export function formatDeliverReportMarkdown(result: DeliverExecutionResult): str
       `| 合流结果 | ${integration.ok ? '✅ 通过' : '❌ 失败'} |`,
       `| 合流基线 | \`${integration.baseCommit}\` |`,
       `| 目标分支 | ${integration.targetBranch ? `\`${integration.targetBranch}\`` : '（当前分支）'} |`,
+      ...(integration.mergeQueueItemId ? [`| 合流队列单号 | \`${integration.mergeQueueItemId}\` |`] : []),
       `| 合流后 HEAD | ${integration.integrationSha ? `\`${integration.integrationSha}\`` : '（未生成）'} |`,
       `| 合流节点 | ${integration.mergedNodes.length > 0
         ? integration.mergedNodes.map(m => `${m.id}@${m.candidateSha.slice(0, 12)}`).join(', ')

@@ -39,9 +39,25 @@ export interface QuotaTierStatus {
   readonly exhausted: boolean;
 }
 
+export type RoutingPolicy = 'conserve' | 'unlimited_quality';
+
+/**
+ * 解析当前配额路由策略：
+ * - `conserve`（默认）：配额稀缺优先保护稀缺模型，低难度任务先快修再升档；
+ * - `unlimited_quality`：无限 Token / 质量与低延迟优先，跳过快修试错，直接启动分权并发或阶梯蜂群。
+ */
+export function resolveRoutingPolicy(env: NodeJS.ProcessEnv = process.env): RoutingPolicy {
+  const raw = env.AAP_ROUTING_POLICY?.trim().toLowerCase();
+  if (raw === 'unlimited_quality' || raw === 'unlimited' || raw === 'quality') {
+    return 'unlimited_quality';
+  }
+  return 'conserve';
+}
+
 export interface QuotaSummary {
   readonly windowMs: number;
   readonly generatedAt: string;
+  readonly routingPolicy: RoutingPolicy;
   readonly tiers: Readonly<Record<QuotaTier, QuotaTierStatus>>;
 }
 
@@ -49,6 +65,7 @@ export type TaskComplexity = 'trivial' | 'standard' | 'complex' | 'critical';
 
 export interface TieredStrategyPlan {
   readonly complexity: TaskComplexity;
+  readonly routingPolicy: RoutingPolicy;
   readonly preferredWorkflow: string;
   readonly escalationWorkflows: readonly string[];
   readonly scarceAvailable: boolean;
@@ -247,6 +264,7 @@ export function summarizeQuotaLedger(
   return {
     windowMs: QUOTA_WINDOW_MS,
     generatedAt: new Date(nowMs).toISOString(),
+    routingPolicy: resolveRoutingPolicy(env),
     tiers: {
       unlimited: {
         tier: 'unlimited',
@@ -294,18 +312,64 @@ export function classifyTaskComplexity(goal: string): TaskComplexity {
 }
 
 /**
- * 基于任务复杂度与三级配额实时水位，给出最优端到端编排与失败升档策略。
+ * 基于任务复杂度、路由策略与三级配额实时水位，给出最优端到端编排与失败升档策略。
  */
-export function selectTieredStrategy(goal: string, quota: QuotaSummary): TieredStrategyPlan {
+export function selectTieredStrategy(
+  goal: string,
+  quota: QuotaSummary,
+  options: { readonly routingPolicy?: RoutingPolicy } = {},
+): TieredStrategyPlan {
   const complexity = classifyTaskComplexity(goal);
-  const scarceAvailable = !quota.tiers.scarce.exhausted;
-  const moderateAvailable = !quota.tiers.moderate.exhausted;
+  const routingPolicy = options.routingPolicy ?? quota.routingPolicy ?? 'conserve';
+  const scarceAvailable = routingPolicy === 'unlimited_quality' || !quota.tiers.scarce.exhausted;
+  const moderateAvailable = routingPolicy === 'unlimited_quality' || !quota.tiers.moderate.exhausted;
   const reasons: string[] = [];
+
+  if (routingPolicy === 'unlimited_quality') {
+    if (complexity === 'trivial') {
+      reasons.push('unlimited_quality 模式下的极简微调：先快速闭环，失败立即升档至三权分立交付。');
+      return {
+        complexity,
+        routingPolicy,
+        preferredWorkflow: 'agent.code-quick-fix.v1',
+        escalationWorkflows: ['agent.separation-delivery.v1'],
+        scarceAvailable,
+        moderateAvailable,
+        degraded: false,
+        reasons,
+      };
+    }
+    if (complexity === 'critical') {
+      reasons.push('unlimited_quality 模式高复杂度任务：跳过试错，直接启动三级异构阶梯蜂群（情报蒸馏 + 3路竞标融合 + 独立终审）。');
+      return {
+        complexity,
+        routingPolicy,
+        preferredWorkflow: 'agent.tiered-swarm.v1',
+        escalationWorkflows: ['agent.separation-delivery.v1'],
+        scarceAvailable,
+        moderateAvailable,
+        degraded: false,
+        reasons,
+      };
+    }
+    reasons.push('unlimited_quality 模式：取消快修试错，直接启动三权分立交付（契约 + 开发//红队隔离并行 + 物理盲审与极简审计）。');
+    return {
+      complexity,
+      routingPolicy,
+      preferredWorkflow: 'agent.separation-delivery.v1',
+      escalationWorkflows: ['agent.tiered-swarm.v1'],
+      scarceAvailable,
+      moderateAvailable,
+      degraded: false,
+      reasons,
+    };
+  }
 
   if (complexity === 'trivial') {
     reasons.push('任务为轻量局部改动，优先由无限预算模型（DeepSeek Flash）单节点闭环处理，零消耗稀缺配额。');
     return {
       complexity,
+      routingPolicy,
       preferredWorkflow: 'agent.code-quick-fix.v1',
       escalationWorkflows: moderateAvailable ? ['agent.code-delivery.v1'] : [],
       scarceAvailable,
@@ -320,6 +384,7 @@ export function selectTieredStrategy(goal: string, quota: QuotaSummary): TieredS
       reasons.push('高复杂度/高质量要求且三级配额健康：启用三级异构阶梯蜂群（Flash 情报+3路竞标 -> GPT 融合 -> Gemini 战略定案与终审）。');
       return {
         complexity,
+        routingPolicy,
         preferredWorkflow: 'agent.tiered-swarm.v1',
         escalationWorkflows: ['agent.swarm-delivery.v1'],
         scarceAvailable,
@@ -335,6 +400,7 @@ export function selectTieredStrategy(goal: string, quota: QuotaSummary): TieredS
     );
     return {
       complexity,
+      routingPolicy,
       preferredWorkflow: 'agent.swarm-delivery.v1',
       escalationWorkflows: ['agent.code-delivery.v1'],
       scarceAvailable,
@@ -349,6 +415,7 @@ export function selectTieredStrategy(goal: string, quota: QuotaSummary): TieredS
       reasons.push('中等偏复杂任务：默认启用标准多阶段交付（含独立评审），失败后可自动升档至蜂群/阶梯竞标。');
       return {
         complexity,
+        routingPolicy,
         preferredWorkflow: 'agent.code-delivery.v1',
         escalationWorkflows: scarceAvailable
           ? ['agent.tiered-swarm.v1', 'agent.swarm-delivery.v1']
@@ -362,6 +429,7 @@ export function selectTieredStrategy(goal: string, quota: QuotaSummary): TieredS
     reasons.push('中等配额（GPT）已耗尽：使用蜂群/无限预算路径执行并避免高配额消耗。');
     return {
       complexity,
+      routingPolicy,
       preferredWorkflow: 'agent.swarm-delivery.v1',
       escalationWorkflows: ['agent.code-quick-fix.v1'],
       scarceAvailable,
@@ -375,6 +443,7 @@ export function selectTieredStrategy(goal: string, quota: QuotaSummary): TieredS
   reasons.push('常规任务：先走低成本快修/标准路径，失败时按阶梯自动升档至标准交付或三级阶梯蜂群。');
   return {
     complexity,
+    routingPolicy,
     preferredWorkflow: 'agent.code-quick-fix.v1',
     escalationWorkflows: scarceAvailable
       ? ['agent.code-delivery.v1', 'agent.tiered-swarm.v1']

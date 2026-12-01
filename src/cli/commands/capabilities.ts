@@ -5,6 +5,7 @@ import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import { listMemories } from '../memory-store.ts';
 import { listPresets } from '../presets.ts';
 import { getQuotaSummary } from '../../delivery/quota-router.ts';
+import { listRuntimeSlots } from '../../execution/runtime-slots.ts';
 import { collectLocalVersions, resolveUpdateHome } from '../update-engine.ts';
 import { readMergedWorkflowCatalog } from '../workflow-store.ts';
 
@@ -14,12 +15,13 @@ import { readMergedWorkflowCatalog } from '../workflow-store.ts';
  */
 export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
   const updateHome = resolveUpdateHome(ctx.env);
-  const [local, workflowCatalog, presets, memories, quotaSummary, supervisorReady] = await Promise.all([
+  const [local, workflowCatalog, presets, memories, quotaSummary, runtimeSlots, supervisorReady] = await Promise.all([
     collectLocalVersions({ updateHome, env: ctx.env }),
     readMergedWorkflowCatalog({ env: ctx.env }),
     listPresets(ctx.env),
     listMemories({ env: ctx.env }),
     getQuotaSummary(ctx.env),
+    listRuntimeSlots({ env: ctx.env }).catch(() => []),
     access(join(updateHome, 'current', 'mcp', 'supervisor.mjs')).then(() => true, () => false),
   ]);
 
@@ -58,16 +60,24 @@ export async function runCapabilitiesCommand(ctx: CliContext): Promise<number> {
     })),
     memories: { total: memories.length },
     quota: quotaSummary,
+    runtimeSlots: {
+      total: runtimeSlots.length,
+      occupied: runtimeSlots.filter(s => s.state === 'occupied').length,
+      stale: runtimeSlots.filter(s => s.state === 'stale').length,
+      free: runtimeSlots.filter(s => s.state === 'free').length,
+    },
     mcp: mcpServers,
     extension: {
       stagehand: local.extension.stagehand.installedVersion ?? local.extension.stagehand.repoVersion,
     },
-    skill: {
-      aap: local.skill.aap.installedVersion ?? local.skill.aap.repoVersion,
-    },
+    skill: Object.fromEntries(
+      Object.entries(local.skill).map(([name, info]) => [name, info.installedVersion ?? info.repoVersion]),
+    ),
     entryCommands: {
       run: 'aap run "<目标>" [--preset <name> | --spec <file>] [--auto-accept] [--no-learn] [--dry-run] --json',
-      deliver: 'aap deliver (--plan <plan.json> | --preset <name>) [--integrate] [--retries 0..3] [--report <file.md>] --json',
+      deliver: 'aap deliver (--plan <plan.json> | --preset <name>) [--integrate] [--merge-queue] [--retries 0..3] [--report <file.md>] --json',
+      slot: 'aap slot list | reclaim [--json]',
+      mergeQueue: 'aap merge-queue list | drain | retry <itemId> | remove <itemId> [--repo <path>] [--json]',
       recommend: 'aap workflow recommend "<目标>" --local --json',
       retry: 'aap task retry <taskId> --wait --json',
       preset: 'aap preset list | save <name> --spec <json>',

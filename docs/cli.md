@@ -47,9 +47,11 @@ node --env-file-if-exists=.env dist/cli/index.js status
 ```text
 aap capabilities [--json]
 aap run ["<目标描述>"] [--preset <name> | --spec <file.json>] [--workflow <id>] [--paths <a,b>] [--acceptance <标准1;标准2>] [--scale <1..5>] [--scale-strategy best|race] [--auto-accept] [--no-learn] [--dry-run] [--no-wait] [--json]
-aap deliver init "<复杂目标>" [--template fullstack|modular|tiered] [--out <plan.json>] [--json]
-aap deliver --plan <plan.json|-> [--integrate] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>] [--json]
+aap deliver init "<复杂目标>" [--template fullstack|frontend|backend|separation|modular|tiered] [--out <plan.json>] [--json]
+aap deliver --plan <plan.json|-> [--integrate] [--merge-queue] [--target-branch <branch>] [--no-auto-accept] [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>] [--json]
 aap deliver --preset <name> [同上选项] [--json]
+aap slot list | reclaim [--json]
+aap merge-queue list | drain [--max-cas-retries N] | retry <itemId> | remove <itemId> [--repo <path>] [--json]
 aap repo list | register [path] [--name <alias>] | remove <name> [--json]
 aap preset list | show <name> | save <name> (--from <file.json> | --spec <json> | --from-plan <plan.json|->) | capture <name> --from-task <taskId> | remove <name> [--json]
 aap memory list [--scope <scope>] [--kind guidance|fact|decision|negative_constraint] [--tier pinned|working|ephemeral] [--include-superseded] | get <id> | add --pattern "<场景>" --guidance "<经验>" [--scope <scope>] [--tags a,b] [--kind ...] [--tier ...] [--supersedes <id>] | update <id> [...] | supersede <id> [--by <marker>] | learn --from-task <taskId> | search "<目标>" [--max-chars N] | stats | prune [--max-entries N] [--dry-run] | compact [--scope <scope>] [--threshold <0.5..0.95>] [--dry-run] | remove <id> [--json]

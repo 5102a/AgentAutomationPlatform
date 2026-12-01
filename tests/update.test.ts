@@ -85,6 +85,7 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
     assert.ok(manifest.components.mcp.aap_browser_use);
     assert.ok(manifest.components.extension.stagehand);
     assert.ok(manifest.components.skill?.aap);
+    assert.ok(manifest.components.skill?.['product-delivery']);
 
     const verified = await verifyBundle(bundleDir);
     assert.equal(verified.ok, true);
@@ -450,6 +451,8 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.equal(reloadCount, 1);
     const installedSkill = await readFile(join(updateHome, 'skills', 'aap', 'current', 'SKILL.md'), 'utf8');
     assert.match(installedSkill, /name:\s*aap/);
+    const installedProductSkill = await readFile(join(updateHome, 'skills', 'product-delivery', 'current', 'SKILL.md'), 'utf8');
+    assert.match(installedProductSkill, /name:\s*product-delivery/);
 
     // 升级到 v1.0.2
     const appliedV2 = await applyUpdate({
@@ -559,7 +562,10 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
       for (const [name, entry] of Object.entries(manifest.components.mcp)) {
         const dest = join(snapDir, name);
         await mkdir(dest, { recursive: true });
-        await execFileAsync('tar', ['-xzf', join(bundleDir, entry.asset), '-C', dest], { windowsHide: true });
+        const tarBin = process.platform === 'win32'
+          ? join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'tar.exe')
+          : 'tar';
+        await execFileAsync(tarBin, ['-xzf', join(bundleDir, entry.asset), '-C', dest], { windowsHide: true });
       }
     }
 

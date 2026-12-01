@@ -15,22 +15,34 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 
 ## 一、端到端交付标准 SOP
 
-### 1. 复杂多模块 / 前后端全栈需求（`aap deliver`）
+### 1. 复杂多模块 / 前后端全栈 / 三权分立并发需求（`aap deliver`）
 ```bash
+# 0. 若多模型 Token 充足，开启无限算力质量优先路由（跳过 quick-fix 试错，直起三权分立/蜂群工作流）
+export AAP_ROUTING_POLICY=unlimited_quality
+
 # 1. 离线能力发现与仓库登记（aap run / deliver 也会自动登记）
 aap capabilities --json
 aap repo register . --json
 
-# 2. 生成或固化 DAG 计划，按 dependsOn 编排上游契约 -> 下游消费（tiered 为三级异构阶梯蜂群模板）
-aap deliver init "<复杂需求目标>" --template fullstack|modular|tiered --out .aap-plan.json --json
+# 2. 生成或固化 DAG 计划：
+#    - fullstack（冻结契约总线 -> 后端/前端Mock/红队E2E三路并行 -> 真接口E2E）
+#    - frontend / backend / separation（三权分立：物理隔离红队 + 盲审 + 反过度设计 + 浏览器硬裁判）
+#    - modular / tiered（多模块 / 三级异构阶梯蜂群）
+aap deliver init "<复杂需求目标>" --template fullstack|frontend|backend|separation|modular|tiered --out .aap-plan.json --json
 
-# 3. 执行 DAG 并发交付、自动 cherry-pick 合流、验收与默认经验沉淀（--no-learn 关闭）
-aap deliver --plan .aap-plan.json --integrate --retries 2 --report ./deliver-report.md --json
+# 3. 执行 DAG 并发交付；多并发需求合入同一主分支时加 --merge-queue 走持久化串行 Rebase 队列
+aap deliver --plan .aap-plan.json --integrate --merge-queue --retries 2 --report ./deliver-report.md --json
 # 若某轮有节点失败，用 --resume-from <上轮result.json> 断点续跑，只重跑失败节点及其下游
 # 高频计划可用 aap preset save <name> --from-plan <plan.json> 固化，后续直接 aap deliver --preset <name>
 
-# 4. 含前端 UI 时，拉起本地服务后用 aap_browser_use（browser_inspect / browser_task）做真实页面验收
-# 5. 定期维护本机分层经验库与离线 AutoDream 巩固（所有资产统一托管在 ~/.local/share/aap/，零污染业务仓库）
+# 4. 并发工厂基础设施与异步一屏决策卡
+aap slot list --json            # 查看动态运行槽位池（隔离端口/测试库/浏览器 Profile）；僵尸清理：aap slot reclaim
+aap merge-queue list --json     # 查看并发合流队列；串行排干：aap merge-queue drain；单条重试：aap merge-queue retry <id>
+aap inbox --json                # 批量处理 Gate 1（契约/上升）与 Gate 2（终审放行）一屏压缩决策卡
+
+# 5. 含前端 UI 时，绑定槽位端口拉起本地服务后用 aap_browser_use（browser_inspect / browser_task）做真机验收
+#    完整产品研发三权分立 SOP、7 态状态矩阵与盲审纪律见同级产品 Skill：`product-delivery`
+# 6. 定期维护本机分层经验库与离线 AutoDream 巩固（所有资产统一托管在 ~/.local/share/aap/，零污染业务仓库）
 aap memory stats --json
 aap dream run --dry-run --json
 # 仅在确认后才将已批准的 Skill 草案显式安装到用户客户端目录：aap dream draft install <draftId> --client claude|codex|cursor|agents
@@ -38,6 +50,7 @@ aap dream run --dry-run --json
 
 ### 2. 单任务快速端到端交付（`aap run`）
 - 优先使用 `aap run "<目标>" --json`（自动探测 Git、推荐工作流、注入相关历史经验、等待终态并返回 `nextAction`，收口后默认自动提炼经验）。
+- 内置三权分立工作流：`agent.separation-delivery.v1`（立法契约 → 开发//红队隔离测试 → 物理盲审+极简审计 → 独立验收）、`agent.frontend-delivery.v1`（7 态状态矩阵 + `aap_browser_use` 真机硬裁判）、`agent.backend-delivery.v1`（接口/DB 契约 + 红队边界对抗）、`agent.swarm-delivery.v1`（4 路正交并行盲审含反过度设计）。
 - 不确定路由时先加 `--dry-run --json` 预览；高难度任务可用 `--scale 3 --scale-strategy best|race` 做多候选择优/竞速；异步跟进或失败升级用 `aap task wait` / `aap task retry`。
 - 高频配方用 `aap preset save` / `aap preset capture --from-task <id>` 沉淀，用 `aap run --preset <name>` 复用。
 

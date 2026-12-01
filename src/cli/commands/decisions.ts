@@ -39,44 +39,72 @@ const CONTEXT_SCOPES: readonly ContextScope[] = ['task', 'project'];
 const CONTEXT_VISIBILITIES: readonly ContextVisibility[] = ['scoped', 'project_shared'];
 const CONTEXT_KINDS: readonly ContextKind[] = ['fact', 'decision', 'negative_constraint'];
 
+export interface DecisionCard {
+  readonly gate: 'gate1_contract_or_escalation' | 'gate2_final_review';
+  readonly kind: 'approval' | 'review';
+  readonly id: string;
+  readonly taskId: string;
+  readonly title: string;
+  readonly summary: string;
+  readonly recommendedAction: string;
+  readonly command: string;
+}
+
 export async function runInbox(ctx: CliContext): Promise<void> {
   const inbox = await ctx.client.getDecisionInbox();
+  const decisionCards: DecisionCard[] = [
+    ...inbox.pendingApprovals.map(a => ({
+      gate: 'gate1_contract_or_escalation' as const,
+      kind: 'approval' as const,
+      id: a.id,
+      taskId: a.taskId,
+      title: a.title,
+      summary: `[${a.kind}] 任务 ${shortId(a.taskId, 12)} 等待人工拍板/契约确认`,
+      recommendedAction: '核对契约或上升问题后放行，或附 --note 退回修订',
+      command: `aap approval decide ${shortId(a.id, 12)} --decision approved --by cli-operator --json`,
+    })),
+    ...inbox.pendingReviews.map(t => ({
+      gate: 'gate2_final_review' as const,
+      kind: 'review' as const,
+      id: t.id,
+      taskId: t.id,
+      title: t.title,
+      summary: `[${t.workflow} v${t.version}] 已通过自动验证与独立评审，待终审放行`,
+      recommendedAction: '查看验收证据包与截图后一键放行（多单并发配合 aap merge-queue drain 串行合入）',
+      command: `aap task preview ${shortId(t.id, 12)} --json && aap task decide ${shortId(t.id, 12)} --decision accept --json`,
+    })),
+  ];
+
   const lines = [
     `待我决定：共 ${inbox.totalPending} 项（生成于 ${inbox.generatedAt}）`,
     '',
-    `待审批（${inbox.pendingApprovals.length}）：`,
+    `待审批 / Gate 1（${inbox.pendingApprovals.length}）：`,
     renderTable(
       ['审批 ID', '类型', '任务 ID', '标题'],
       inbox.pendingApprovals.map(a => [shortId(a.id, 12), a.kind, shortId(a.taskId, 12), a.title]),
     ),
     '',
-    `待验收（${inbox.pendingReviews.length}）：`,
+    `待验收 / Gate 2（${inbox.pendingReviews.length}）：`,
     renderTable(
       ['任务 ID', '版本', '工作流', '标题'],
       inbox.pendingReviews.map(t => [shortId(t.id, 12), `v${t.version}`, t.workflow, t.title]),
     ),
-    ...(inbox.totalPending > 0 ? [
+    ...(decisionCards.length > 0 ? [
       '',
-      '快捷处理命令：',
-      ...inbox.pendingApprovals.slice(0, 5).map(a =>
-        `  $ aap approval decide ${shortId(a.id, 12)} --decision approved --by cli-operator --json`),
-      ...inbox.pendingReviews.slice(0, 5).map(t =>
-        `  $ aap task preview ${shortId(t.id, 12)} --json && aap task decide ${shortId(t.id, 12)} --decision accept --json`),
+      '一屏压缩决策卡（按闸门归类）：',
+      ...decisionCards.slice(0, 8).map((card, idx) =>
+        `  [${idx + 1}] (${card.gate === 'gate1_contract_or_escalation' ? 'Gate 1' : 'Gate 2'}) ${card.title}\n`
+        + `      摘要：${card.summary}\n`
+        + `      建议：${card.recommendedAction}\n`
+        + `      执行：$ ${card.command}`),
     ] : []),
   ];
-  const suggestedActions = [
-    ...inbox.pendingApprovals.map(a => ({
-      kind: 'approval' as const,
-      id: a.id,
-      command: `aap approval decide ${shortId(a.id, 12)} --decision approved --by cli-operator --json`,
-    })),
-    ...inbox.pendingReviews.map(t => ({
-      kind: 'review' as const,
-      id: t.id,
-      command: `aap task preview ${shortId(t.id, 12)} --json && aap task decide ${shortId(t.id, 12)} --decision accept --json`,
-    })),
-  ];
-  emitResult(ctx, { ...inbox, suggestedActions }, lines.join('\n'));
+  const suggestedActions = decisionCards.map(c => ({
+    kind: c.kind,
+    id: c.id,
+    command: c.command,
+  }));
+  emitResult(ctx, { ...inbox, decisionCards, suggestedActions }, lines.join('\n'));
 }
 
 export async function runApprovalCommand(

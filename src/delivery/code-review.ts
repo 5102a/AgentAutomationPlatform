@@ -8,6 +8,18 @@ const sha40 = Type.String({ pattern: '^[a-f0-9]{40}$' });
 const findingSchema = Type.Object({
   file: Type.String({ minLength: 1, maxLength: 512, pattern: '\\S' }),
   reason: Type.String({ minLength: 1, maxLength: 4000, pattern: '\\S' }),
+  evidence: Type.Optional(Type.String({
+    minLength: 1,
+    maxLength: 4000,
+    pattern: '\\S',
+    description: '可核验的复现命令、报错输出或具体反例；启用无证据不得否决门禁时 P0 必填。',
+  })),
+  contractRef: Type.Optional(Type.String({
+    minLength: 1,
+    maxLength: 500,
+    pattern: '\\S',
+    description: '所违背的冻结契约条款或验收标准编号（如 AC-2、contract.json#POST /orders）。',
+  })),
 }, { additionalProperties: false });
 
 export const codeReviewOutcomeSchema = Type.Object({
@@ -23,6 +35,8 @@ export const codeReviewOutcomeSchema = Type.Object({
 export interface CodeReviewFinding {
   readonly file: string;
   readonly reason: string;
+  readonly evidence?: string;
+  readonly contractRef?: string;
 }
 
 export interface CodeReviewOutcome {
@@ -38,6 +52,8 @@ export interface CodeReviewOutcome {
 export interface CodeReviewScope {
   readonly baseSha: string;
   readonly targetCommitSha: string;
+  /** 开启后，每条 P0 阻断项必须附带可核验的 evidence 或 contractRef，杜绝无证据挑刺。 */
+  readonly requireP0Evidence?: boolean;
 }
 
 export function assertCodeReviewOutcome(
@@ -57,6 +73,15 @@ export function assertCodeReviewOutcome(
   for (const finding of [...outcome.p0Findings, ...outcome.p1Findings]) {
     if (finding.file.trim() === '' || finding.reason.trim() === '') {
       throw new Error('评审结论包含空的 file 或 reason。');
+    }
+  }
+  if (expected.requireP0Evidence) {
+    for (const finding of outcome.p0Findings) {
+      const hasEvidence = typeof finding.evidence === 'string' && finding.evidence.trim() !== '';
+      const hasContractRef = typeof finding.contractRef === 'string' && finding.contractRef.trim() !== '';
+      if (!hasEvidence && !hasContractRef) {
+        throw new Error('P0 阻塞项必须附带可核验的 evidence（复现命令/报错/反例）或 contractRef（违背的契约条款），禁止无证据否决。');
+      }
     }
   }
   if (outcome.p0Findings.length > 0 && outcome.readyToMerge) {

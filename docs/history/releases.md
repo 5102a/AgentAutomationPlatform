@@ -58,3 +58,7 @@
 ## AAP v0.1.74 Doctor 修复
 
 Windows 上的 Doctor 可自动识别 T3 Code 桌面版生成的 `t3.cmd`。Windows 候选构建在没有 T3 路径覆盖变量的环境中查询本机目录，确认 `claude-opendesign-go`、`claude-opendesign-neon`、`codex` 均可用。回归覆盖含空格和百分号的启动路径，并核对只读会话在查询后撤销。
+
+## AAP v0.1.75 三权分立与高并发工厂交付
+
+候选包含 CLI `0.1.75`、AAP 产品 Skill `1.9.0` 与新增产品研发 Skill `product-delivery` `1.0.0`。新增 L3 物理上下文投影（`upstreamProjection`: `full` / `contract_only` / `blind_diff`）、独立红队阶段（`redteam`）与目录硬隔离（`pathGuard`: `tests_only` / `source_only`）、无证据不得否决门禁（`requireP0Evidence`）、无限算力路由策略（`AAP_ROUTING_POLICY=unlimited_quality`）、动态运行槽位池（`aap slot`）、持久化并发合流队列（`aap merge-queue` / `aap deliver --integrate --merge-queue`）与一屏决策收件箱（`aap inbox` `decisionCards`）；新增 L2 三权分立工作流（`agent.separation-delivery.v1` / `agent.frontend-delivery.v1` / `agent.backend-delivery.v1`）、蜂群第 4 路奥卡姆反过度设计评审（`swarm.review.simplicity`）与 6 类 `aap deliver init` 模板；更新引擎、能力发现、发布打包与 Harness 守卫全量适配多 Skill 扫描。本轮在 Windows + Node 26.13.1 验证 `build`、`check`、`check:docs`、`check:harness`、打包校验与非 PG 全量单元测试全部通过；隔离 PostgreSQL 依赖用例留待带库环境复验。

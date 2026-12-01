@@ -95,6 +95,8 @@ export interface DeliverNodeSpec {
   readonly retries?: number;
   /** 该节点失败重试时的阶梯升档工作流列表（第 2 次尝试取 [0]，第 3 次取 [1]，以此类推）。 */
   readonly escalationWorkflows?: readonly string[];
+  /** 是否在执行该节点时从动态槽位池申请独占端口/测试库/浏览器 Profile。 */
+  readonly needsRuntimeSlot?: boolean;
 }
 
 export interface DeliverPlan {
@@ -108,6 +110,8 @@ export interface DeliverPlan {
   readonly defaultRetries?: number;
   /** 所有节点共享的默认失败升档工作流阶梯。 */
   readonly defaultEscalationWorkflows?: readonly string[];
+  /** 开启后，--integrate 阶段通过持久化合流队列串行基于最新 HEAD 自动 Rebase 合入，避免多并发需求 CAS 撞车。 */
+  readonly mergeQueue?: boolean;
   readonly nodes: readonly DeliverNodeSpec[];
 }
 
@@ -161,6 +165,8 @@ export interface IntegrationResult {
   readonly rolledBack?: boolean;
   /** 分支 ref 已安全原子推进，但主工作区存在并发未提交改动而跳过覆盖时的非致命提示。 */
   readonly warning?: string;
+  /** 若经持久化合流队列执行，记录对应的队列条目 ID。 */
+  readonly mergeQueueItemId?: string;
   readonly error?: string;
 }
 

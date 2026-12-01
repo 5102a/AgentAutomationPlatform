@@ -635,27 +635,50 @@ async function checkMcpAndProductSkillSync(root, report) {
     }
   }
 
-  const productSkillMeta = join(root, 'skills', 'aap', 'skill.json');
-  const productSkillDoc = join(root, 'skills', 'aap', 'SKILL.md');
-  if (await exists(productSkillMeta)) {
-    try {
-      const meta = JSON.parse(await readFile(productSkillMeta, 'utf8'));
-      if (typeof meta.version !== 'string' || !SEMVER_PATTERN.test(meta.version)) {
-        report(`skills/aap/skill.json 版本号无效：${String(meta.version)}`);
+  const productSkillsDir = join(root, 'skills');
+  if (await exists(productSkillsDir)) {
+    const skillDirs = await readdir(productSkillsDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of skillDirs) {
+      if (!entry.isDirectory()) continue;
+      const skillMetaFile = join(productSkillsDir, entry.name, 'skill.json');
+      const skillDocFile = join(productSkillsDir, entry.name, 'SKILL.md');
+      if (await exists(skillMetaFile)) {
+        try {
+          const meta = JSON.parse(await readFile(skillMetaFile, 'utf8'));
+          if (typeof meta.version !== 'string' || !SEMVER_PATTERN.test(meta.version)) {
+            report(`skills/${entry.name}/skill.json 版本号无效：${String(meta.version)}`);
+          }
+          if (meta.name && meta.name !== entry.name) {
+            report(`skills/${entry.name}/skill.json 的 name(${meta.name}) 与目录名不一致`);
+          }
+          checked += 1;
+        } catch {
+          report(`skills/${entry.name}/skill.json 不是合法 JSON`);
+        }
       }
-      checked += 1;
-    } catch {
-      report('skills/aap/skill.json 不是合法 JSON');
-    }
-  }
-  if (await exists(productSkillDoc)) {
-    const doc = await readFile(productSkillDoc, 'utf8');
-    for (const token of REQUIRED_PRODUCT_SKILL_TOKENS) {
-      if (!doc.includes(token)) {
-        report(`skills/aap/SKILL.md 缺少关键产品入口/工具说明：${token}（请同步更新产品 Skill 避免上下游漂移）`);
+      if (await exists(skillDocFile)) {
+        const doc = await readFile(skillDocFile, 'utf8');
+        const fields = frontmatter(doc);
+        if (!fields) {
+          report(`skills/${entry.name}/SKILL.md 缺少合法的 YAML frontmatter`);
+        } else {
+          if (fields.get('name') !== entry.name) {
+            report(`skills/${entry.name}/SKILL.md 的 name 必须等于目录名 ${entry.name}`);
+          }
+          if ((fields.get('description') ?? '').trim().length < 10) {
+            report(`skills/${entry.name}/SKILL.md 的 description 至少需要 10 个字符`);
+          }
+        }
+        if (entry.name === 'aap') {
+          for (const token of REQUIRED_PRODUCT_SKILL_TOKENS) {
+            if (!doc.includes(token)) {
+              report(`skills/aap/SKILL.md 缺少关键产品入口/工具说明：${token}（请同步更新产品 Skill 避免上下游漂移）`);
+            }
+          }
+        }
+        checked += 1;
       }
     }
-    checked += 1;
   }
 
   return checked;

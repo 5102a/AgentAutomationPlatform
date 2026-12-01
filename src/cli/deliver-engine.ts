@@ -20,6 +20,7 @@ import {
   type IntegrationResult,
 } from './deliver-types.ts';
 import { integrateDeliverResults } from './deliver-integrate.ts';
+import { integrateViaMergeQueue } from './merge-queue.ts';
 import { buildDeliverRetryHint, createNodeRunner, type ResumeOriginMeta } from './deliver-execute.ts';
 
 // 向后兼容：历史调用方与测试只从 `deliver-engine.ts` 引入，这里原样转出拆分后的全部公开面，
@@ -133,6 +134,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
         : {}),
       ...(nodeRetries !== undefined ? { retries: nodeRetries } : {}),
       ...(escalationWorkflows ? { escalationWorkflows } : {}),
+      ...(n.needsRuntimeSlot === true ? { needsRuntimeSlot: true } : {}),
     };
     nodes.push(spec);
     nodeMap.set(id, spec);
@@ -198,6 +200,7 @@ export function validateDeliverPlan(raw: unknown): { readonly plan: DeliverPlan;
     ...(finalVerify && finalVerify.length > 0 ? { finalVerify } : {}),
     ...(planRetries !== undefined ? { defaultRetries: planRetries } : {}),
     ...(defaultEscalationWorkflows ? { defaultEscalationWorkflows } : {}),
+    ...(obj.mergeQueue === true ? { mergeQueue: true } : {}),
     nodes,
   };
   return { plan, order };
@@ -308,6 +311,7 @@ export async function executeDeliverPlan(
     readonly dryRun?: boolean;
     readonly autoAccept?: boolean;
     readonly integrate?: boolean;
+    readonly mergeQueue?: boolean;
     readonly targetBranch?: string;
     readonly learn?: boolean;
     readonly concurrency?: number;
@@ -415,11 +419,28 @@ export async function executeDeliverPlan(
 
   let integration: IntegrationResult | undefined;
   if (!dryRun && options.integrate && allNodesOk && workspace.isGitRepo && baseCommit) {
-    integration = await integrateDeliverResults(workspace.repository, baseCommit, order, resultMap, {
-      ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
-      ...(plan.finalVerify ? { finalVerify: plan.finalVerify } : {}),
-      env: ctx.env,
-    });
+    const useMergeQueue = options.mergeQueue ?? plan.mergeQueue ?? false;
+    if (useMergeQueue) {
+      const queued = await integrateViaMergeQueue(
+        {
+          title: plan.title,
+          repoRoot: workspace.repository,
+          baseCommit,
+          order,
+          resultMap,
+          ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+          ...(plan.finalVerify ? { finalVerify: plan.finalVerify } : {}),
+        },
+        { env: ctx.env },
+      );
+      integration = { ...queued.integration, mergeQueueItemId: queued.item.id };
+    } else {
+      integration = await integrateDeliverResults(workspace.repository, baseCommit, order, resultMap, {
+        ...(options.targetBranch ? { targetBranch: options.targetBranch } : {}),
+        ...(plan.finalVerify ? { finalVerify: plan.finalVerify } : {}),
+        env: ctx.env,
+      });
+    }
   }
 
   const overallOk = allNodesOk && (!integration || integration.ok);
@@ -476,10 +497,12 @@ export async function executeDeliverPlan(
   };
 }
 
-/** 根据当前项目目录结构生成标准复杂任务（前后端全栈 / 多模块 / 三级异构阶梯蜂群）DAG 交付计划模板。 */
+export type DeliverTemplateKind = 'fullstack' | 'frontend' | 'backend' | 'separation' | 'modular' | 'tiered';
+
+/** 根据当前项目目录结构生成标准复杂任务（全栈契约并发 / 纯前端 / 纯后端 / 三权分立 / 多模块 / 三级异构阶梯蜂群）DAG 交付计划模板。 */
 export async function buildDeliverTemplate(
   goal: string,
-  template: 'fullstack' | 'modular' | 'tiered',
+  template: DeliverTemplateKind,
   workspace: DetectedWorkspaceContext,
 ): Promise<DeliverPlan> {
   const dirs = await readdir(workspace.repository, { withFileTypes: true })
@@ -524,34 +547,167 @@ export async function buildDeliverTemplate(
     };
   }
 
+  if (template === 'separation') {
+    const corePaths = workspace.defaultAllowedPaths.slice(0, 6);
+    const testDir = findDir(['tests', 'test', 'e2e'], 'tests');
+    return {
+      title: `三权分立并发交付：${goal.slice(0, 44)}`,
+      goal,
+      repository: workspace.repoId,
+      ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+      concurrency: 3,
+      mergeQueue: true,
+      defaultRetries: 1,
+      defaultEscalationWorkflows: ['agent.tiered-swarm.v1'],
+      finalVerify: ['npm test'],
+      nodes: [
+        {
+          id: 'delivery',
+          title: '三权分立闭环（立法契约 -> 开发//红队隔离 -> 盲审+极简审计 -> 独立验收）',
+          goal: `围绕总目标「${goal}」，采用三权分立交付流程：先冻结契约与验收边界，再由业务实现与红队测试隔离并行、经无证据不得否决的物理盲审与奥卡姆极简审计后完成独立验收。`,
+          workflow: 'agent.separation-delivery.v1',
+          allowedPaths: [...new Set([...corePaths, testDir])],
+          acceptance: ['严格满足冻结契约与边界条件', '红队测试与全量回归通过', '经物理盲审与极简审计零 P0 放行'],
+        },
+      ],
+    };
+  }
+
+  if (template === 'frontend') {
+    const frontendDir = findDir(['frontend', 'web', 'client', 'app', 'apps', 'ui', 'src'], 'src');
+    const testDir = findDir(['tests', 'test', 'e2e'], 'tests');
+    const contractDir = findDir(['docs', 'contracts', 'shared'], 'docs');
+    return {
+      title: `前端分权与真机验收交付：${goal.slice(0, 44)}`,
+      goal,
+      repository: workspace.repoId,
+      ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+      concurrency: 3,
+      mergeQueue: true,
+      defaultRetries: 1,
+      defaultEscalationWorkflows: ['agent.tiered-swarm.v1'],
+      finalVerify: ['npm test'],
+      nodes: [
+        {
+          id: 'contract',
+          title: '立法阶段：前端交互状态矩阵与接口契约冻结',
+          goal: `围绕总目标「${goal}」，扫描可复用组件与样式体系，输出冻结的前端状态矩阵（正常态/Loading/空态/接口报错/超长文案/权限不足/快速连点防抖）与数据接口契约。`,
+          workflow: 'agent.code-quick-fix.v1',
+          allowedPaths: [contractDir],
+          acceptance: ['状态矩阵覆盖全部 7 类核心交互态且无歧义'],
+        },
+        {
+          id: 'frontend-ui',
+          title: '行政阶段：前端页面、组件与交互实现',
+          goal: `严格按上游冻结的状态矩阵实现前端 UI、状态管理、错误兜底与交互细节，使用 agent.frontend-delivery.v1 经盲审与浏览器硬裁判验收。`,
+          workflow: 'agent.frontend-delivery.v1',
+          dependsOn: ['contract'],
+          allowedPaths: [frontendDir, testDir],
+          needsRuntimeSlot: true,
+          acceptance: ['实现全部状态矩阵交互', 'aap_browser_use 实测零 console.error 与零未捕获异常', '多视口布局验收截图留证'],
+        },
+      ],
+    };
+  }
+
+  if (template === 'backend') {
+    const backendDir = findDir(['backend', 'server', 'api', 'src'], 'src');
+    const testDir = findDir(['tests', 'test', 'e2e'], 'tests');
+    const contractDir = findDir(['docs', 'contracts', 'shared'], 'docs');
+    return {
+      title: `后端分权与红队对抗交付：${goal.slice(0, 44)}`,
+      goal,
+      repository: workspace.repoId,
+      ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
+      concurrency: 3,
+      mergeQueue: true,
+      defaultRetries: 1,
+      defaultEscalationWorkflows: ['agent.tiered-swarm.v1'],
+      finalVerify: ['npm test'],
+      nodes: [
+        {
+          id: 'contract',
+          title: '立法阶段：接口 Schema、DB 兼容与回滚契约冻结',
+          goal: `围绕总目标「${goal}」，分析上下游调用方与表结构，冻结请求/响应 Schema、错误码、幂等语义、权限边界与灰度回滚方案。`,
+          workflow: 'agent.code-quick-fix.v1',
+          allowedPaths: [contractDir],
+          acceptance: ['接口 Schema、错误码、边界约束与回滚方案完整冻结'],
+        },
+        {
+          id: 'backend-service',
+          title: '行政+红队阶段：后端服务实现与独立红队边界对抗',
+          goal: `严格按上游冻结契约实现后端服务，通过 agent.backend-delivery.v1 由独立红队测试覆盖非法入参、并发幂等与越权场景并完成盲审验收。`,
+          workflow: 'agent.backend-delivery.v1',
+          dependsOn: ['contract'],
+          allowedPaths: [backendDir, testDir],
+          needsRuntimeSlot: true,
+          acceptance: ['核心接口与持久层完整实现', '独立红队边界/并发/越权测试全绿', '盲审与上线风险审计零 P0'],
+        },
+      ],
+    };
+  }
+
   if (template === 'fullstack') {
     const backendDir = findDir(['backend', 'server', 'api', 'src'], 'server');
     const frontendDir = findDir(['frontend', 'web', 'client', 'public', 'ui'], 'web');
     const testDir = findDir(['tests', 'test', 'e2e'], 'tests');
+    const contractDir = findDir(['contracts', 'shared', 'docs'], 'docs');
     return {
-      title: `全栈端到端交付：${goal.slice(0, 48)}`,
+      title: `全栈冻结契约并发交付：${goal.slice(0, 46)}`,
       goal,
       repository: workspace.repoId,
       ...(workspace.baseCommit ? { baseCommit: workspace.baseCommit } : {}),
-      concurrency: 2,
+      concurrency: 3,
+      mergeQueue: true,
+      defaultRetries: 1,
+      defaultEscalationWorkflows: ['agent.separation-delivery.v1', 'agent.tiered-swarm.v1'],
       finalVerify: ['npm test'],
       nodes: [
         {
-          id: 'backend',
-          title: '后端 API 与数据逻辑实现',
-          goal: `围绕总目标「${goal}」，实现后端 REST API、数据持久化、参数校验与单元测试，并在提交说明与回执摘要中清晰列出 API 端点与 JSON 契约。`,
+          id: 'contract',
+          title: '立法阶段：前后端冻结契约总线（API Schema + 状态矩阵）',
+          goal: `围绕总目标「${goal}」，冻结机器可校验的接口契约（请求/响应字段、类型、空值语义、错误码）与前端 7 态交互矩阵，作为前后端与红队并发开发的唯一权威基线。`,
           workflow: 'agent.code-quick-fix.v1',
+          allowedPaths: [contractDir],
+          acceptance: ['前后端共享接口契约与前端交互状态矩阵已冻结落盘'],
+        },
+        {
+          id: 'backend',
+          title: '后端轨道：按冻结契约实现 API 与数据逻辑（零等待并行）',
+          goal: `严格对齐上游冻结契约实现后端 API、参数校验、持久层与契约测试；禁止私自偏离已冻结字段与错误码。`,
+          workflow: 'agent.backend-delivery.v1',
+          dependsOn: ['contract'],
           allowedPaths: [backendDir, testDir],
-          acceptance: ['后端接口完整实现并通过单元测试'],
+          acceptance: ['后端接口与冻结契约 100% 对齐并通过红队/单元测试'],
         },
         {
           id: 'frontend',
-          title: '前端页面与交互实现',
-          goal: `围绕总目标「${goal}」，严格对齐上游后端 API 契约实现前端页面 UI、状态管理、交互操作与错误提示，确保零控制台报错。`,
-          workflow: 'agent.code-quick-fix.v1',
-          dependsOn: ['backend'],
+          title: '前端轨道：基于冻结契约与 Mock 实现页面交互（不等后端并行）',
+          goal: `严格对齐上游冻结契约生成类型定义与高保真 Mock（含慢网、空态与报错态），并行实现前端页面 UI 与交互状态管理，零控制台报错。`,
+          workflow: 'agent.frontend-delivery.v1',
+          dependsOn: ['contract'],
           allowedPaths: [frontendDir],
-          acceptance: ['前端页面完整对接后端 API 且交互正常'],
+          needsRuntimeSlot: true,
+          acceptance: ['前端页面完整覆盖状态矩阵且在 Mock 态下浏览器实测零报错'],
+        },
+        {
+          id: 'redteam-e2e',
+          title: '独立红队轨道：只看冻结契约编写全链路 E2E 验收用例',
+          goal: `仅依据上游冻结契约与验收标准编写端到端全链路与对抗边界测试（严禁修改业务源码），覆盖主流程、异常态、连点防抖与字段一致性。`,
+          workflow: 'agent.code-quick-fix.v1',
+          dependsOn: ['contract'],
+          allowedPaths: [testDir],
+          acceptance: ['端到端红队验收测试脚本已独立提交'],
+        },
+        {
+          id: 'e2e-accept',
+          title: '全链路裁判：撤掉 Mock 起真实前后端服务跑 E2E 与浏览器实测',
+          goal: `合流前后端与红队用例，在独占动态运行槽位启动真实后端与前端服务，使用 aap_browser_use 跑通全链路操作→真实请求→落库刷新核验并留存截图与零报错证据。`,
+          workflow: 'agent.code-quick-fix.v1',
+          dependsOn: ['backend', 'frontend', 'redteam-e2e'],
+          allowedPaths: [backendDir, frontendDir, testDir],
+          needsRuntimeSlot: true,
+          acceptance: ['真实接口联调全链路通过', '浏览器实测零 console.error 与零 5xx'],
         },
       ],
     };

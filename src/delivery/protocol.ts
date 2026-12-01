@@ -11,6 +11,7 @@ export const deliveryStageSchema = Type.Union([
   Type.Literal('scout'),
   Type.Literal('design'),
   Type.Literal('develop'),
+  Type.Literal('redteam'),
   Type.Literal('synthesize'),
   Type.Literal('review'),
   Type.Literal('accept'),
@@ -140,7 +141,7 @@ export type DeliveryProgress = JsonObject & {
 
 const passedFields = {
   scout: ['contextPack'],
-  design: ['plan', 'verification'], develop: ['candidateSha'], synthesize: ['candidateSha'], review: ['findings'],
+  design: ['plan', 'verification'], develop: ['candidateSha'], redteam: ['candidateSha'], synthesize: ['candidateSha'], review: ['findings'],
   accept: ['criteria'], quick: ['candidateSha', 'criteria'],
 } as const satisfies Record<DeliveryRole, readonly (keyof StageReceipt)[]>;
 
@@ -181,6 +182,12 @@ export function receiptContract(expected: ReceiptIdentity, goal: GoalSpec, candi
       }) } : {}),
       ...(reviewScope ? { reviewOutcome: { ...codeReviewOutcomeSchema, properties: { ...codeReviewOutcomeSchema.properties,
         baseSha: Type.Literal(reviewScope.baseSha), targetCommitSha: Type.Literal(reviewScope.targetCommitSha),
+        ...(reviewScope.requireP0Evidence ? {
+          p0Findings: {
+            ...codeReviewOutcomeSchema.properties.p0Findings,
+            description: '阻断合流的问题（无证据不得否决：每条 P0 必须附带 evidence 或 contractRef）；无阻断时为 []。',
+          },
+        } : {}),
       } } } : {}),
       ...(branchChoices ? { deliveryPath: { ...stageReceiptSchema.properties.deliveryPath, enum: branchChoices } } : {}),
       ...(reworkTargets?.length ? { reworkTarget: { ...stageReceiptSchema.properties.reworkTarget, enum: [...reworkTargets] } } : {}),

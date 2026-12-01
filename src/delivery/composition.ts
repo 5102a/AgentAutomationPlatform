@@ -27,6 +27,15 @@ const quotaTier = Type.Union([
   Type.Literal('moderate'),
   Type.Literal('scarce'),
 ]);
+const upstreamProjectionSchema = Type.Union([
+  Type.Literal('full'),
+  Type.Literal('contract_only'),
+  Type.Literal('blind_diff'),
+]);
+const pathGuardSchema = Type.Union([
+  Type.Literal('tests_only'),
+  Type.Literal('source_only'),
+]);
 const t3 = Type.Object({
   ...ref.properties,
   instance: key,
@@ -51,6 +60,14 @@ const provider = Type.Object({
   requires: capabilities,
   defaultT3: ref,
   backupT3: Type.Optional(Type.Array(ref, { maxItems: 8 })),
+  /** 物理上下文投影模式：full（默认全量）、contract_only（仅契约与情报）、blind_diff（剥离开发自证辩解）。 */
+  upstreamProjection: Type.Optional(upstreamProjectionSchema),
+  /** 写目录硬分权：tests_only（仅允许测试文件）或 source_only（禁止改写测试文件）。 */
+  pathGuard: Type.Optional(pathGuardSchema),
+  /** 无证据不得否决：评审协议 2 启用后，P0 必须附带 evidence 或 contractRef。 */
+  requireP0Evidence: Type.Optional(Type.Boolean()),
+  /** 是否需要宿主在执行期动态分配独占运行槽位（端口、测试库 Schema、独立 Chrome Profile）。 */
+  needsRuntimeSlot: Type.Optional(Type.Boolean()),
 }, { additionalProperties: false });
 const branch = Type.Object({ to: key, when: Type.Optional(key) }, { additionalProperties: false });
 const node = Type.Object({
@@ -60,6 +77,10 @@ const node = Type.Object({
   branches: Type.Optional(Type.Array(branch, { minItems: 2, maxItems: 32 })),
   reworkTo: Type.Optional(key),
   strategyPrompt: Type.Optional(prompt),
+  upstreamProjection: Type.Optional(upstreamProjectionSchema),
+  pathGuard: Type.Optional(pathGuardSchema),
+  requireP0Evidence: Type.Optional(Type.Boolean()),
+  needsRuntimeSlot: Type.Optional(Type.Boolean()),
 }, { additionalProperties: false });
 const workflow = Type.Object({
   ...ref.properties,
@@ -75,6 +96,8 @@ const catalog = Type.Object({
 
 export { t3 as t3ProviderSchema, provider as stageProviderSchema };
 export type QuotaTier = Static<typeof quotaTier>;
+export type UpstreamProjection = Static<typeof upstreamProjectionSchema>;
+export type PathGuard = Static<typeof pathGuardSchema>;
 export type T3Provider = Static<typeof t3>;
 export type T3Endpoint = Static<typeof endpointSchema>;
 type NodeDefinition = Static<typeof node>;
@@ -189,11 +212,11 @@ export function compileDeliveryCatalog(raw: unknown, endpoint?: T3Endpoint): Wor
         throw new Error('节点阶段类型、协议版本或 Provider 引用不匹配。');
       }
       if (item.protocol === 2 && item.stage !== 'review') throw new Error('评审协议 2 只适用于只读评审阶段。');
-      if (role.verifyChecks?.length && item.stage !== 'quick' && item.stage !== 'develop' && item.stage !== 'synthesize') {
-        throw new Error('宿主编码检查只适用于编码、融合或快速修复阶段。');
+      if (role.verifyChecks?.length && item.stage !== 'quick' && item.stage !== 'develop' && item.stage !== 'synthesize' && item.stage !== 'redteam') {
+        throw new Error('宿主编码检查只适用于编码、红队测试、融合或快速修复阶段。');
       }
       const required = item.stage === 'quick' ? ['write_commit', 'single_agent'] as const
-        : (item.stage === 'develop' || item.stage === 'synthesize') ? ['write_commit'] as const : ['inspect'] as const;
+        : (item.stage === 'develop' || item.stage === 'synthesize' || item.stage === 'redteam') ? ['write_commit'] as const : ['inspect'] as const;
       const neededCaps = [...role.requires, ...required];
       if (neededCaps.some(need => !target.capabilities.includes(need))) {
         throw new Error('T3 Provider 缺少阶段所需能力。');
@@ -306,4 +329,81 @@ export function skippedNodes(snapshot: WorkflowSnapshot, receipts: ReadonlyMap<s
     })) skipped.add(node.key);
   }
   return [...skipped];
+}
+
+const TEST_PATH_SEGMENT = /(?:^|\/)(?:tests?|__tests__|e2e|specs?)(?:\/|$)/i;
+const TEST_FILE_SUFFIX = /\.(?:test|spec)\.[A-Za-z0-9]+$/i;
+
+/** 判断相对仓库路径是否属于测试文件（用于红队/开发写目录硬分权）。 */
+export function isTestFilePath(filePath: string): boolean {
+  const normalized = filePath.replaceAll('\\', '/').replace(/^\.\//, '');
+  return TEST_PATH_SEGMENT.test(normalized) || TEST_FILE_SUFFIX.test(normalized);
+}
+
+/**
+ * 写目录硬分权校验：
+ * - `tests_only`：所有改动文件必须位于测试目录或测试文件命名模式内（防红队改业务源码）；
+ * - `source_only`：禁止改动任何测试文件（防开发私改红队验收测试作弊过关）。
+ */
+export function assertPathGuard(changedFiles: readonly string[], guard: PathGuard | undefined): void {
+  if (!guard) return;
+  if (guard === 'tests_only') {
+    const violations = changedFiles.filter(f => !isTestFilePath(f));
+    if (violations.length > 0) {
+      throw new Error(`写目录硬分权拦截（tests_only）：测试/红队阶段严禁修改非测试文件：${violations.slice(0, 8).join('、')}`);
+    }
+    return;
+  }
+  if (guard === 'source_only') {
+    const violations = changedFiles.filter(f => isTestFilePath(f));
+    if (violations.length > 0) {
+      throw new Error(`写目录硬分权拦截（source_only）：业务实现阶段严禁修改红队/测试文件：${violations.slice(0, 8).join('、')}`);
+    }
+  }
+}
+
+const IMPL_STAGES = new Set<string>(['develop', 'synthesize', 'quick']);
+const CONTRACT_STAGES = new Set<string>(['scout', 'design']);
+
+/**
+ * 物理上下文隔离投影（真分权核心原语）：
+ * - `full`（默认）：原样透传全部上游回执；
+ * - `contract_only`：仅保留 `scout` / `design` 契约与侦察情报，物理屏蔽一切实现与评审上下文；
+ * - `blind_diff`：面向独立司法盲审，保留契约与红队规格，但物理剥离 `develop` / `synthesize` / `quick`
+ *   节点的 `summary` / `evidence` 等自证辩解字段，仅留结构锚点（`stage` / `verdict` / `candidateSha`）。
+ */
+export function projectUpstreams(
+  upstreams: Readonly<Record<string, StageReceipt>>,
+  projection: UpstreamProjection | undefined,
+): Record<string, Record<string, unknown>> {
+  if (!projection || projection === 'full') {
+    return upstreams as unknown as Record<string, Record<string, unknown>>;
+  }
+  const projected: Record<string, Record<string, unknown>> = {};
+  for (const [nodeKey, receipt] of Object.entries(upstreams)) {
+    if (!receipt || typeof receipt !== 'object') continue;
+    if (projection === 'contract_only') {
+      if (CONTRACT_STAGES.has(receipt.stage)) {
+        projected[nodeKey] = receipt as unknown as Record<string, unknown>;
+      }
+      continue;
+    }
+    if (projection === 'blind_diff') {
+      if (IMPL_STAGES.has(receipt.stage)) {
+        projected[nodeKey] = {
+          taskId: receipt.taskId,
+          stage: receipt.stage,
+          attemptId: receipt.attemptId,
+          inputDigest: receipt.inputDigest,
+          verdict: receipt.verdict,
+          ...(receipt.candidateSha ? { candidateSha: receipt.candidateSha } : {}),
+          ...(receipt.synthesisMode ? { synthesisMode: receipt.synthesisMode } : {}),
+          blindedByHost: true,
+        };
+      } else {
+        projected[nodeKey] = receipt as unknown as Record<string, unknown>;
+      }
+    }
+  }
+  return projected;
 }

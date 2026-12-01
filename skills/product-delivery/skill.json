@@ -1,0 +1,5 @@
+{
+  "name": "product-delivery",
+  "version": "1.0.0",
+  "description": "面向无限 Token 与高并发多需求的互联网产品三权分立交付指南：冻结契约与前端 7 态状态矩阵、开发与红队测试物理隔离、盲审与奥卡姆反过度设计、aap_browser_use 真机硬裁判、动态槽位与持久化 Merge Queue。"
+}

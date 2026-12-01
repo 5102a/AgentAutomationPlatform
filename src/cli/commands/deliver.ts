@@ -20,12 +20,17 @@ import {
   validateDeliverPlan,
   writeDeliverReportFile,
   type DeliverNodeResult,
+  type DeliverTemplateKind,
 } from '../deliver-engine.ts';
 
+const DELIVER_TEMPLATES: readonly DeliverTemplateKind[] = [
+  'fullstack', 'frontend', 'backend', 'separation', 'modular', 'tiered',
+];
+
 /**
- * `aap deliver` — 复杂任务（如前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收：
- * - `aap deliver init "<目标>" [--template fullstack|modular] [--out <plan.json>] [--json]`
- * - `aap deliver (--plan <plan.json|-> | --preset <name>) [--integrate] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--report <file.md>] [--resume-from <prev-result.json>] [--json]`
+ * `aap deliver` — 复杂任务（全栈契约并发 / 纯前端 / 纯后端 / 三权分立 / 多模块 / 阶梯蜂群）DAG 编排、契约接力、自动合流与端到端验收：
+ * - `aap deliver init "<目标>" [--template fullstack|frontend|backend|separation|modular|tiered] [--out <plan.json>] [--json]`
+ * - `aap deliver (--plan <plan.json|-> | --preset <name>) [--integrate] [--merge-queue] [--target-branch <branch>] [--auto-accept] [--no-learn] [--dry-run] [--concurrency N] [--timeout-ms N] [--report <file.md>] [--resume-from <prev-result.json>] [--json]`
  */
 export async function runDeliverCommand(
   ctx: CliContext,
@@ -39,11 +44,11 @@ export async function runDeliverCommand(
       throw new CliUsageError('请提供复杂任务目标。示例：aap deliver init "实现任务看板前后端功能" --template fullstack --out plan.json');
     }
     const rawTemplate = (flagString(args, 'template') ?? 'fullstack').trim().toLowerCase();
-    if (rawTemplate !== 'fullstack' && rawTemplate !== 'modular' && rawTemplate !== 'tiered') {
-      throw new CliUsageError(`未知模板类型：${rawTemplate}，支持：fullstack、modular、tiered`);
+    if (!(DELIVER_TEMPLATES as readonly string[]).includes(rawTemplate)) {
+      throw new CliUsageError(`未知模板类型：${rawTemplate}，支持：${DELIVER_TEMPLATES.join('、')}`);
     }
     const workspace = await detectWorkspaceContext(process.cwd());
-    const plan = await buildDeliverTemplate(goal, rawTemplate, workspace);
+    const plan = await buildDeliverTemplate(goal, rawTemplate as DeliverTemplateKind, workspace);
     const outPath = flagString(args, 'out')?.trim();
     if (outPath) {
       const absOut = resolve(outPath);
@@ -156,10 +161,14 @@ export async function runDeliverCommand(
     }
   }
 
+  const mergeQueueFlag = args.flags['merge-queue'] !== undefined
+    ? flagBool(args, 'merge-queue', false)
+    : undefined;
   const result = await executeDeliverPlan(ctx, validated.plan, validated.order, {
     dryRun: flagBool(args, 'dry-run', false),
     autoAccept: !flagBool(args, 'no-auto-accept', false),
     integrate: flagBool(args, 'integrate', false),
+    ...(mergeQueueFlag !== undefined ? { mergeQueue: mergeQueueFlag } : {}),
     ...(flagString(args, 'target-branch') ? { targetBranch: flagString(args, 'target-branch')!.trim() } : {}),
     // 收口后自动沉淀经验默认开启，--no-learn 显式关闭（--learn 保留向后兼容，语义仍是开启）。
     learn: !flagBool(args, 'no-learn', false),

@@ -8,13 +8,14 @@ import type { PgTasks } from '../postgres/tasks.ts';
 import { assertCommittedCodeChanges, assertGitRepoRoot, readFrozenReview, runCodeVerificationChecks, runGit, runHiddenCommand, toolingEnvironment, type CodeCheckRunner } from '../orchestration/code-workflow.ts';
 import { deliveryInstructions } from '../delivery/instructions.ts';
 import type { CodeReviewScope } from '../delivery/code-review.ts';
-import { ancestors, branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, publicWorkflowInput, resolveT3ThreadOptions, type T3Provider } from '../delivery/composition.ts';
+import { ancestors, assertPathGuard, branchTarget, COMPOSED_CAPABILITY, pinnedSnapshot, projectUpstreams, publicWorkflowInput, resolveT3ThreadOptions, type T3Provider } from '../delivery/composition.ts';
 import { recordQuotaUsage } from '../delivery/quota-router.ts';
 import {
   CODE_DELIVERY, acceptsDeliveryInput, deliveryStages, receiptContract, receiptError,
   type DeliveryAttempt, type DeliveryRole, type StageReceipt,
 } from '../delivery/protocol.ts';
 import { resolveRegisteredRepositoryRoot } from '../delivery/repo-registry.ts';
+import { acquireRuntimeSlot, releaseRuntimeSlot, type RuntimeSlotLease } from './runtime-slots.ts';
 
 export interface DeliveryTransport {
   profile: string;
@@ -223,7 +224,7 @@ export function codeDeliveryCapabilities(options: {
 }): Map<string, Capability> {
   const codes: Array<[string, DeliveryRole]> = [
     ...(options.transport ? deliveryStages.map(stage => [CODE_DELIVERY + ':' + stage, stage] as [string, DeliveryRole]) : []),
-    ...(options.composedTransport ? ['scout' as const, 'synthesize' as const, ...deliveryStages, 'quick' as const].map(stage => [COMPOSED_CAPABILITY + stage, stage] as [string, DeliveryRole]) : []),
+    ...(options.composedTransport ? ['scout' as const, 'redteam' as const, 'synthesize' as const, ...deliveryStages, 'quick' as const].map(stage => [COMPOSED_CAPABILITY + stage, stage] as [string, DeliveryRole]) : []),
   ];
   return new Map(codes.map(([capability, stage]) => [capability, async (claim: Claim, signal: AbortSignal) => {
     const composed = capability.startsWith(COMPOSED_CAPABILITY);
@@ -252,11 +253,17 @@ export function codeDeliveryCapabilities(options: {
     const devCandidateEntries = Object.entries(upstreams)
       .filter(([, receipt]) => receipt?.stage === 'develop' && typeof receipt.candidateSha === 'string')
       .map(([nodeKey, receipt]) => ({ nodeKey, receipt, candidateSha: receipt.candidateSha! }));
+    const redteamCandidateEntries = Object.entries(upstreams)
+      .filter(([, receipt]) => receipt?.stage === 'redteam' && typeof receipt.candidateSha === 'string')
+      .map(([nodeKey, receipt]) => ({ nodeKey, receipt, candidateSha: receipt.candidateSha! }));
     const devCandidates = new Set(devCandidateEntries.map(entry => entry.candidateSha));
     let candidateSha: string | undefined;
     if (stage === 'synthesize') {
       if (devCandidates.size === 0) throw new Error('融合阶段缺少上游开发候选提交。');
       // 融合阶段允许多个不同上游候选，不绑定单一 candidateSha；工作区从 input.baseCommit 启动
+      candidateSha = undefined;
+    } else if (stage === 'redteam') {
+      // 红队测试阶段只看冻结契约、在独立基线工作树编写测试，严禁绑定任何开发候选
       candidateSha = undefined;
     } else if (synthCandidates.size > 0) {
       if (synthCandidates.size > 1) throw new Error('上游提供了不同的融合候选提交。');
@@ -265,7 +272,12 @@ export function codeDeliveryCapabilities(options: {
       if (devCandidates.size > 1) throw new Error('上游提供了不同的候选提交。');
       candidateSha = devCandidates.values().next().value;
     }
-    const payload = { taskId: claim.taskId, version: claim.version, stage, input, goal, upstreams, feedback: prior.feedback ?? null,
+    const effectiveProjection = node?.upstreamProjection ?? node?.provider.upstreamProjection;
+    const effectivePathGuard = node?.pathGuard ?? node?.provider.pathGuard;
+    const requireP0Evidence = node?.requireP0Evidence ?? node?.provider.requireP0Evidence ?? false;
+    const needsRuntimeSlot = node?.needsRuntimeSlot ?? node?.provider.needsRuntimeSlot ?? false;
+    const projectedUpstreams = projectUpstreams(upstreams, effectiveProjection);
+    const payload = { taskId: claim.taskId, version: claim.version, stage, input, goal, upstreams: projectedUpstreams, feedback: prior.feedback ?? null,
       ...(snapshot ? { snapshotId: snapshot.id, node: claim.key } : {}) };
     const inputDigest = formatHash(payload);
     let activeBackupIndex = prior.deliveryAttempt?.backupIndex ?? 0;
@@ -298,7 +310,7 @@ export function codeDeliveryCapabilities(options: {
     const isSelfRepo = resolve(repoRoot).toLowerCase() === resolve(options.repoRoot).toLowerCase();
     const worktrees = join(options.artifactDir, '.code-delivery');
     const worktree = join(worktrees, attempt.id);
-    const writesCommit = stage === 'develop' || stage === 'quick' || stage === 'synthesize';
+    const writesCommit = stage === 'develop' || stage === 'quick' || stage === 'synthesize' || stage === 'redteam';
 
     // 红军 P1-1 防御：若前一次执行已校验通过并把终态结果写入 checkpoint（在 cleanupDeliveryWorktree 之前），
     // Worker 在 tasks.finish() 前崩溃重入时，无需重新派发、也不依赖已销毁的工作树：
@@ -405,7 +417,7 @@ export function codeDeliveryCapabilities(options: {
     }
 
     const reviewScope: CodeReviewScope | undefined = node?.provider.protocol === 2
-      ? { baseSha: input.baseCommit, targetCommitSha: base } : undefined;
+      ? { baseSha: input.baseCommit, targetCommitSha: base, ...(requireP0Evidence ? { requireP0Evidence: true } : {}) } : undefined;
     const reviewedRange = reviewScope ? await readFrozenReview(worktree, reviewScope, { signal }) : undefined;
     const inputName = '.aap-stage-input.json';
     const outputName = '.aap-stage-receipt.json';
@@ -419,7 +431,7 @@ export function codeDeliveryCapabilities(options: {
       ? snapshot.nodes
           .filter(candidate => ancestors(snapshot.nodes, claim.key).has(candidate.key) && candidate.key in upstreams)
           .map(candidate => candidate.key)
-      : stage === 'quick' || stage === 'scout'
+      : stage === 'quick' || stage === 'scout' || stage === 'redteam'
         ? []
         : deliveryStages.slice(0, Math.max(0, (deliveryStages as readonly string[]).indexOf(stage)));
     const candidateBundles = stage === 'synthesize'
@@ -435,9 +447,39 @@ export function codeDeliveryCapabilities(options: {
         };
       }))
       : undefined;
+    const redteamBundles = (stage === 'review' || stage === 'accept' || stage === 'synthesize') && redteamCandidateEntries.length > 0
+      ? await Promise.all(redteamCandidateEntries.map(async entry => {
+        const diffStat = await runGit(repoRoot, ['diff', '--stat', `${input.baseCommit}..${entry.candidateSha}`], { signal })
+          .catch(() => '');
+        return {
+          nodeKey: entry.nodeKey,
+          candidateSha: entry.candidateSha,
+          summary: entry.receipt.summary,
+          evidence: entry.receipt.evidence ?? [],
+          diffStat: diffStat.slice(0, 2000),
+        };
+      }))
+      : undefined;
+    let runtimeSlot: RuntimeSlotLease | undefined;
+    if (needsRuntimeSlot) {
+      runtimeSlot = await acquireRuntimeSlot(`${claim.taskId}:${claim.key}:${attempt.id}`);
+    }
+    try {
     const profile = {
       expected, payload,
       ...(stage === 'synthesize' ? { candidateBundles } : { candidateSha }),
+      ...(redteamBundles ? { redteamBundles } : {}),
+      ...(runtimeSlot ? {
+        runtimeSlot: {
+          slotId: runtimeSlot.slotId,
+          frontendPort: runtimeSlot.frontendPort,
+          backendPort: runtimeSlot.backendPort,
+          previewPort: runtimeSlot.previewPort,
+          testDbSchema: runtimeSlot.testDbSchema,
+          browserProfile: runtimeSlot.browserProfile,
+          envVars: runtimeSlot.envVars,
+        },
+      } : {}),
       outputName,
       ...(reviewScope && reviewedRange ? { reviewScope: { ...reviewScope, changedFiles: reviewedRange.changedFiles,
         diffSha256: reviewedRange.diffSha256 } } : {}),
@@ -477,7 +519,7 @@ export function codeDeliveryCapabilities(options: {
       }
       const launchPrompt = '读取当前工作树的 ' + inputName + '，按其任务和回执契约执行。'
         + (stage === 'quick' ? ' 本轮为单 Agent 快速修复，请直接定位、修改、验证和交付，禁止启动 Workflow、子 Agent 或其他会话。' : '')
-        + (stage === 'quick' || stage === 'develop' || stage === 'synthesize'
+        + (stage === 'quick' || stage === 'develop' || stage === 'synthesize' || stage === 'redteam'
           ? ' 提交前务必核对 git diff --name-only 全部改动都在 allowedPaths 白名单内；若工作树通过 junction 挂载 node_modules，运行 pnpm 可加 PNPM_CONFIG_VERIFY_DEPS_BEFORE_RUN=false 或直接用 node 调用本地工具。'
           : '');
       const totalCandidates = Math.max(1, t3Chain.length);
@@ -670,8 +712,9 @@ export function codeDeliveryCapabilities(options: {
       return output;
     }
     if (writesCommit) {
-      if (head !== receipt.candidateSha || head === base) throw new Error('开发或融合回执必须指向本阶段实际产生的候选提交。');
+      if (head !== receipt.candidateSha || head === base) throw new Error('开发、红队或融合回执必须指向本阶段实际产生的候选提交。');
       const changedFiles = await assertCommittedCodeChanges(worktree, base, head, input.allowedPaths, { signal }, true, isSelfRepo);
+      assertPathGuard(changedFiles, effectivePathGuard);
       const checks = node?.provider.verifyChecks ?? [];
       const checksPassed = checks.length ? await runCodeVerificationChecks({ repoRoot, worktreePath: worktree,
         baseSha: base, checks, signal, ...(options.checkRunner ? { checkRunner: options.checkRunner } : {}) }) : [];
@@ -704,5 +747,10 @@ export function codeDeliveryCapabilities(options: {
     await persistVerifiedBeforeCleanup(finalOutput);
     if (shouldCleanupWorktree) await cleanupDeliveryWorktree(repoRoot, worktree);
     return finalOutput;
+    } finally {
+      if (runtimeSlot) {
+        await releaseRuntimeSlot(runtimeSlot).catch(() => {});
+      }
+    }
   }]));
 }

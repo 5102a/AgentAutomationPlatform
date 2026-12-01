@@ -26,6 +26,7 @@ description: 新增或扩展 AAP 工作流时加载，覆盖注册、输入 Sche
 | 步骤计划与执行接口 | [核心导出](../../../packages/core/src/index.ts)、[步骤规划](../../../packages/core/src/plan.ts) |
 | 持久化计划与验收步骤 | [任务仓储](../../../src/postgres/tasks.ts)：`Workflow`、`addPlan` |
 | 产物命名与扩展名 | [产物工具](../../../src/artifacts.ts)：`artifactName`、`artifactExtension` |
+| 声明式组合工作流与分权原语 | [组合编译](../../../src/delivery/composition.ts)（`upstreamProjection` / `pathGuard` / `requireP0Evidence` / `needsRuntimeSlot` / `redteam`）、[产品分权工作流](../../../workflows/product-delivery.json) |
 | 任务类型路线与红线 | [工程 Harness 与上下文地图](../../../docs/harness.md) |
 
 ## 分步操作规范

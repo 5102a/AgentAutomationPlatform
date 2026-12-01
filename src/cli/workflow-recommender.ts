@@ -1,4 +1,4 @@
-import type { QuotaSummary } from '../delivery/quota-router.ts';
+import type { QuotaSummary, RoutingPolicy } from '../delivery/quota-router.ts';
 
 export interface WorkflowCandidateInfo {
   readonly id: string;
@@ -31,6 +31,9 @@ function tokenize(text: string): string[] {
 
 const TRACE_SIGNAL = /\b(trace|latency|bottleneck|retry|fallback|backupt3|p95)\b|轨迹|根因|慢节点|降级|自迭代/i;
 const TIERED_SWARM_SIGNAL = /\b(tiered|tournament|crossover|synthesize|best-of-n|multi-version|bid)\b|阶梯蜂群|多版本|竞标|融合|最优解|最高质量/i;
+const SEPARATION_SIGNAL = /\b(separation|redteam|red-team|blind-review|adversarial|checks-and-balances)\b|分权|三权分立|红队|盲审|对抗评审|反过度设计/i;
+const FRONTEND_SIGNAL = /\b(frontend|react|vue|css|html|ui|ux|component|page|responsive|browser-accept|playwright)\b|前端|页面|组件|交互|视觉|动效|表单|弹窗|状态矩阵|浏览器验收/i;
+const BACKEND_SIGNAL = /\b(backend|api|endpoint|rest|graphql|database|sql|schema|idempotent|concurrency|transaction|auth)\b|后端|接口|数据库|表结构|幂等|越权|事务|并发/i;
 const SWARM_SIGNAL = /\b(swarm|parallel|multi-review|high-assurance|critical|security-audit)\b|蜂群|多视角|高可靠|并发评审|并行评审|高并发/i;
 const QUICK_FIX_SIGNAL = /\b(fix|bug|typo|hotfix|patch|lint|quick|small|tweak)\b|修复|小改|快速|补丁|微调|边界校验|报错/i;
 const COMPLEX_DELIVERY_SIGNAL = /\b(architect|design|refactor|feature|migrate|cross-module|review|delivery|end-to-end|e2e)\b|重构|架构|新增|设计|独立评审|多模块|跨服务|端到端|完整交付/i;
@@ -38,10 +41,11 @@ const GENERAL_TASK_SIGNAL = /\b(research|report|summary|summarize|brief|analyze|
 
 export interface RecommendWorkflowOptions {
   readonly quotaSummary?: QuotaSummary;
+  readonly routingPolicy?: RoutingPolicy;
 }
 
 /**
- * 基于目标描述、工作流元数据（title / appliesWhen / excludedWhen）及可选三级配额水位进行推荐排序。
+ * 基于目标描述、工作流元数据（title / appliesWhen / excludedWhen）及可选三级配额水位/路由策略进行推荐排序。
  */
 export function recommendWorkflows(
   goal: string,
@@ -52,11 +56,16 @@ export function recommendWorkflows(
   const goalTokens = new Set(tokenize(trimmedGoal));
   const hasTrace = TRACE_SIGNAL.test(trimmedGoal);
   const hasTieredSwarm = TIERED_SWARM_SIGNAL.test(trimmedGoal);
+  const hasSeparation = SEPARATION_SIGNAL.test(trimmedGoal);
+  const hasFrontend = FRONTEND_SIGNAL.test(trimmedGoal);
+  const hasBackend = BACKEND_SIGNAL.test(trimmedGoal);
   const hasSwarm = SWARM_SIGNAL.test(trimmedGoal);
   const hasQuick = QUICK_FIX_SIGNAL.test(trimmedGoal);
   const hasComplex = COMPLEX_DELIVERY_SIGNAL.test(trimmedGoal);
   const hasGeneral = GENERAL_TASK_SIGNAL.test(trimmedGoal);
-  const scarceExhausted = options.quotaSummary?.tiers.scarce.exhausted === true;
+  const routingPolicy: RoutingPolicy = options.routingPolicy ?? options.quotaSummary?.routingPolicy ?? 'conserve';
+  const isUnlimitedQuality = routingPolicy === 'unlimited_quality';
+  const scarceExhausted = !isUnlimitedQuality && options.quotaSummary?.tiers.scarce.exhausted === true;
 
   const scored: WorkflowRecommendation[] = workflows.map(wf => {
     let score = 10;
@@ -64,6 +73,9 @@ export function recommendWorkflows(
     const haystack = `${wf.id} ${wf.title} ${wf.appliesWhen ?? ''} ${wf.delivery ?? ''}`.toLowerCase();
     const excluded = (wf.excludedWhen ?? '').toLowerCase();
     const isTieredWorkflow = /tiered-swarm|阶梯蜂群|多版本|竞标|融合/.test(haystack);
+    const isSeparationWorkflow = /separation-delivery|三权分立|分权/.test(haystack);
+    const isFrontendWorkflow = /frontend-delivery|前端/.test(haystack);
+    const isBackendWorkflow = /backend-delivery|后端/.test(haystack);
 
     // 1. 语义意图与工作流定位匹配
     if (hasTrace && /trace|optimize|自迭代/.test(haystack)) {
@@ -73,6 +85,18 @@ export function recommendWorkflows(
     if (hasTieredSwarm && isTieredWorkflow) {
       score += 56;
       reasons.push('目标需要三级异构阶梯蜂群（情报蒸馏 + 多路并发竞标 + 跨版本融合）');
+    }
+    if (hasFrontend && !hasBackend && isFrontendWorkflow) {
+      score += 52;
+      reasons.push('目标为前端产品开发，匹配状态矩阵 + 盲审 + 真机浏览器硬裁判工作流');
+    }
+    if (hasBackend && !hasFrontend && isBackendWorkflow) {
+      score += 52;
+      reasons.push('目标为后端服务开发，匹配红队隔离测试 + 并发幂等/越权盲审工作流');
+    }
+    if (hasSeparation && isSeparationWorkflow) {
+      score += 54;
+      reasons.push('目标明确要求三权分立（红队隔离测试 + 物理盲审 + 反过度设计审计）');
     }
     if (hasSwarm && /swarm|蜂群|并行评审|多视角/.test(haystack) && !isTieredWorkflow) {
       score += 48;
@@ -85,7 +109,7 @@ export function recommendWorkflows(
       score += 38;
       reasons.push('目标偏向泛任务/分析/总结/文档类交付');
     }
-    if (hasQuick && !hasComplex && !hasSwarm && !hasTieredSwarm && /quick|fast|单节点|快速/.test(haystack)) {
+    if (hasQuick && !hasComplex && !hasSwarm && !hasTieredSwarm && !hasSeparation && !isUnlimitedQuality && /quick|fast|单节点|快速/.test(haystack)) {
       score += 35;
       reasons.push('目标为局部快速修复，适合单节点闭环工作流');
     }
@@ -94,8 +118,19 @@ export function recommendWorkflows(
       reasons.push('目标涉及设计/重构/跨模块交付，适合带独立评审的标准工作流');
     }
 
-    // 1.5 预算感知：当稀缺高阶配额（scarce / Gemini）耗尽时，自动降低强依赖稀缺模型的工作流权重，并提升替代蜂群/标准交付权重
-    if (scarceExhausted && isTieredWorkflow) {
+    // 1.5 预算与无限算力路由感知
+    if (isUnlimitedQuality) {
+      if (isSeparationWorkflow || isFrontendWorkflow || isBackendWorkflow) {
+        score += 22;
+        reasons.push('unlimited_quality 策略：优先启用三权分立/红队盲审交付而非快修试错');
+      } else if (isTieredWorkflow && (hasComplex || hasSwarm || hasTieredSwarm)) {
+        score += 20;
+        reasons.push('unlimited_quality 策略：高复杂度任务直接启用三级阶梯竞标融合');
+      } else if (/quick/.test(wf.id) && !/typo|错别字|注释|format/.test(trimmedGoal)) {
+        score -= 15;
+        reasons.push('unlimited_quality 策略：非极简微调避免先快修试错拉长墙钟耗时');
+      }
+    } else if (scarceExhausted && isTieredWorkflow) {
       score -= 65;
       reasons.push('配额降级：稀缺高阶模型（scarce）当前窗口已耗尽，优先推荐 Flash+GPT 蜂群或标准交付');
     } else if (scarceExhausted && hasTieredSwarm && /swarm|delivery|并行评审|标准/.test(haystack)) {

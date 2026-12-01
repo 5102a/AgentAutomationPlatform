@@ -27,6 +27,7 @@ import { runEndToEndCommand } from './commands/run.ts';
 import { runPresetCommand } from './commands/presets.ts';
 import { runCapabilitiesCommand } from './commands/capabilities.ts';
 import { runDeliverCommand } from './commands/deliver.ts';
+import { runMergeQueueCommand, runSlotCommand } from './commands/factory.ts';
 import { runMemoryCommand } from './commands/memory.ts';
 import { runDreamCommand } from './commands/dream.ts';
 import { runRepoCommand } from './commands/repo.ts';
@@ -65,7 +66,9 @@ export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行�
 
 命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
   run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；收口后默认自动提炼经验）
-  deliver               复杂任务（如前后端全栈/多模块）DAG 编排交付：init "<目标>" | (--plan <plan.json> | --preset <name>) [--integrate] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
+  deliver               复杂任务（全栈契约并发/前端/后端/三权分立/多模块/阶梯蜂群）DAG 编排交付：init "<目标>" | (--plan <plan.json> | --preset <name>) [--integrate] [--merge-queue] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
+  slot                  动态运行槽位池（多并发端口/测试库/浏览器 Profile 隔离）：list | reclaim
+  merge-queue           持久化并发合流队列（串行自动 Rebase + 回归验证 + 原子 CAS）：list | drain | retry <itemId> | remove <itemId>
   repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
   preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
   memory                跨会话经验记忆库（分层+预算+衰减，由 AAP 本机目录统一托管）：list | get | add | update | supersede | learn --from-task <id> | search | stats | prune | compact | remove
@@ -157,11 +160,11 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
     用 aap deliver --preset <name> 复用；它与 --from / --spec / --spec-file 互斥（同时传退出 2），
     文件不可读或计划不合法同样退出 2。
 `,
-  deliver: `aap deliver — 复杂任务（前后端全栈 / 多模块）DAG 编排、契约接力、自动合流与端到端验收
+  deliver: `aap deliver — 复杂任务（全栈契约并发 / 纯前端 / 纯后端 / 三权分立 / 多模块 / 阶梯蜂群）DAG 编排、契约接力、自动合流与端到端验收
 
 用法：
-  aap deliver init "<复杂需求目标>" [--template fullstack|modular] [--out <plan.json>] [--json]
-  aap deliver (--plan <plan.json|-> | --preset <name>) [--integrate] [--target-branch <branch>] [--no-auto-accept]
+  aap deliver init "<复杂需求目标>" [--template fullstack|frontend|backend|separation|modular|tiered] [--out <plan.json>] [--json]
+  aap deliver (--plan <plan.json|-> | --preset <name>) [--integrate] [--merge-queue] [--target-branch <branch>] [--no-auto-accept]
               [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3]
               [--report <file.md>] [--resume-from <prev-result.json>] [--json]
 
@@ -170,6 +173,8 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
     固化的 deliverPlan 并再次经 validateDeliverPlan 校验后执行（预设不存在或不含 deliverPlan 同样退出 2）。
   - 按 dependsOn 拓扑并发调度，上游节点交付后自动将 candidateSha、改动文件与契约摘要注入下游节点；
   - 传 --integrate 在全部节点交付后按拓扑序自动安全 cherry-pick 合流至目标仓库并执行 finalVerify 验收命令；
+  - 传 --merge-queue（或在计划中设 mergeQueue: true）走持久化合流队列，并发交付时按 FIFO 串行基于最新 HEAD 自动 Rebase + 回归验证 + 原子 CAS 合入；
+  - 节点配置 needsRuntimeSlot: true 时自动申请独占动态运行槽位（端口/测试库/Chrome Profile），完工自动释放；
   - 收口后默认自动提炼单节点与整单编排经验并回写记忆正负反馈；--no-learn 显式关闭（--learn 保留向后兼容）；
   - 节点级自动重试：计划可用 defaultRetries（全节点默认）、节点用 retries 覆盖，--retries <0..3> 在命令行统一覆盖（优先于两者）；
     节点终态为 failed/rejected/error 且仍有剩余次数时自动重新派单，本轮失败步骤 error 以「[上次尝试失败根因与规避提示]」拼入下次 goal，
@@ -180,6 +185,20 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   - --resume-from <prev-result.json> 断点续跑：读取上一轮 aap deliver --json 完整回执，ok=true 且终态为 delivered/review 的节点直接复用
     （保留原 taskId/candidateSha/changedFiles/summary，节点标注 resumed=true），只重新派发失败节点及其下游；上游本轮被重跑时下游必须重跑。
     JSON 回执额外返回 resumedNodes 节点 ID 列表；非法文件或格式按用法错误退出 2。
+`,
+  slot: `aap slot — 动态运行槽位池（离线可用，为并发前后端任务隔离端口/测试库/浏览器 Profile）
+
+用法：
+  aap slot list [--json]
+  aap slot reclaim [--json]
+`,
+  'merge-queue': `aap merge-queue — 持久化并发合流队列（离线可用，解决多并发需求 CAS 合入撞车）
+
+用法：
+  aap merge-queue list [--repo <path>] [--json]
+  aap merge-queue drain [--repo <path>] [--max-cas-retries N] [--json]
+  aap merge-queue retry <itemId> [--repo <path>] [--json]
+  aap merge-queue remove <itemId> [--repo <path>] [--json]
 `,
   repo: `aap repo — 本机多项目 Git 仓库注册表（离线可用，服务端按仓库名动态隔离路由）
 
@@ -386,16 +405,18 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
   workers: 'worker',
   traces: 'trace',
   presets: 'preset',
+  slots: 'slot',
+  mq: 'merge-queue',
   obs: 'observability',
 };
 
 const CLI_DOMAINS = [
-  'run', 'deliver', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workflow', 'trace',
+  'run', 'deliver', 'slot', 'merge-queue', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'trace', 'traces']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'trace', 'traces', 'slot', 'slots', 'merge-queue', 'mq']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -544,6 +565,12 @@ export async function runCli(
         return EXIT_OK;
       case 'deliver':
         return await runDeliverCommand(ctx, action, rest, parsed);
+      case 'slot':
+      case 'slots':
+        return await runSlotCommand(ctx, action, rest);
+      case 'merge-queue':
+      case 'mq':
+        return await runMergeQueueCommand(ctx, action, rest, parsed);
       case 'repo':
         return await runRepoCommand(ctx, action, rest, parsed);
       case 'preset':

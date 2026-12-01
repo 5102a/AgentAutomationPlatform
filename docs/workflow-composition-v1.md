@@ -79,3 +79,14 @@ flowchart TD
 ```
 
 这个快照在设计节点有 **2 条**直接业务分支。直接路线使用开发 Provider，实现并验证新增字段。兼容路线可以绑定另一个开发 Provider，先保留旧回执契约，再由兼容性验证节点复跑旧调用方。两条路线共享设计、评审和验收 Provider。AAP 在汇合处等待实际选中的路径，并确保评审与验收绑定该路径交回的同一个候选 SHA。
+
+## 三权分立与高并发扩展原语（V1.1）
+
+阶段 Provider 与 DAG 节点支持以下物理硬分权字段（实现见 `src/delivery/composition.ts` 与 `src/execution/t3-delivery.ts`）：
+
+- **`stage: "redteam"` + `pathGuard: "tests_only" | "source_only"`**：允许独立红队测试节点与 `develop` 节点并行执行并物理隔离写目录（红队仅允许提交测试文件，开发不可改写红队验收测试）。
+- **`upstreamProjection: "full" | "contract_only" | "blind_diff"`**：宿主在写入 `.aap-stage-input.json` 前按投影规则物理裁剪上游上下文；`blind_diff` 剥离开发阶段的自证 `summary` 与 `evidence` 实现真盲审，`contract_only` 仅保留 `scout` / `design` 契约情报。
+- **`requireP0Evidence: true`**：评审协议 2 启用无证据不得否决门禁，每条 `p0Findings` 必须携带可核验的 `evidence` 或 `contractRef`。
+- **`needsRuntimeSlot: true`**：宿主通过 `src/execution/runtime-slots.ts` 为验收/联调节点动态分配独占端口段、测试库 Schema 与浏览器 Profile，结束后自动释放。
+
+对应内置三权分立工作流见 `workflows/product-delivery.json`（`agent.separation-delivery.v1`、`agent.frontend-delivery.v1`、`agent.backend-delivery.v1`），配套研发 SOP 见 `skills/product-delivery/SKILL.md`。

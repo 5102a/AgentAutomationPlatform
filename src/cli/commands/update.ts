@@ -48,13 +48,15 @@ export function formatLocalVersions(local: LocalVersionSnapshot): string {
       ? `已同步 (${local.extension.stagehand.currentDir})`
       : '仅源码目录',
   ]);
-  rows.push([
-    'skill:aap',
-    local.skill.aap.installedVersion ?? local.skill.aap.repoVersion ?? '-',
-    local.skill.aap.installedVersion
-      ? `已同步 (${local.skill.aap.currentDir})`
-      : '仅源码目录',
-  ]);
+  for (const [name, info] of Object.entries(local.skill)) {
+    rows.push([
+      `skill:${name}`,
+      info.installedVersion ?? info.repoVersion ?? '-',
+      info.installedVersion
+        ? `已同步 (${info.currentDir})`
+        : '仅源码目录',
+    ]);
+  }
   rows.push([
     'native-host',
     `proto-v${local.nativeHost.protocolVersion}`,

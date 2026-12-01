@@ -9,6 +9,7 @@ import {
   recordMemoryHits,
 } from './memory-store.ts';
 import { executeSingleRunSpec, type DetectedWorkspaceContext } from './commands/run.ts';
+import { acquireRuntimeSlot, releaseRuntimeSlot, type RuntimeSlotLease } from '../execution/runtime-slots.ts';
 import {
   computeDeliverNodeSpecDigest,
   type DeliverNodeResult,
@@ -365,28 +366,47 @@ export function createNodeRunner(deps: DeliverNodeRunnerDeps): (nodeId: string) 
       const attemptGoal = retryHint ? composeRetryGoal(goalWithMemories, retryHint) : goalWithMemories;
       const idempotencyKey = randomUUID();
       try {
-        const res = await executeSingleRunSpec(
-          ctx,
-          {
-            goal: attemptGoal,
-            title: node.title ?? `[${plan.title}] ${node.id}`,
-            ...(attemptWorkflow ? { workflow: attemptWorkflow } : {}),
-            repo: workspace.repoId,
-            ...(nodeBaseCommit ? { baseCommit: nodeBaseCommit } : {}),
-            ...(node.allowedPaths ? { paths: node.allowedPaths } : {}),
-            ...(node.acceptance ? { acceptance: node.acceptance } : {}),
-            timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
-          },
-          {
-            workflows,
-            workspace,
-            dryRun,
-            noWait: false,
-            autoAccept,
-            timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
-            idempotencyKey,
-          },
-        );
+        let slotLease: RuntimeSlotLease | undefined;
+        let runGoal = attemptGoal;
+        if (!dryRun && node.needsRuntimeSlot) {
+          slotLease = await acquireRuntimeSlot(`deliver:${plan.title.slice(0, 32)}:${nodeId}:a${attempt}`, { env: ctx.env });
+          runGoal = `${attemptGoal}\n\n[动态运行槽位隔离配置 · slot-${slotLease.slotId}]\n`
+            + `- 前端端口：AAP_FRONTEND_PORT=${slotLease.frontendPort}（PORT=${slotLease.frontendPort}）\n`
+            + `- 后端端口：AAP_BACKEND_PORT=${slotLease.backendPort}\n`
+            + `- 预览端口：AAP_PREVIEW_PORT=${slotLease.previewPort}\n`
+            + `- 测试数据库 Schema：AAP_TEST_DB_SCHEMA=${slotLease.testDbSchema}\n`
+            + `- 独立浏览器 Profile：AAP_BROWSER_PROFILE=${slotLease.browserProfile}\n`
+            + '启动本地服务或调用 aap_browser_use 验收时请绑定以上隔离端口与 Profile，避免与并发任务冲突。';
+        }
+        let res;
+        try {
+          res = await executeSingleRunSpec(
+            ctx,
+            {
+              goal: runGoal,
+              title: node.title ?? `[${plan.title}] ${node.id}`,
+              ...(attemptWorkflow ? { workflow: attemptWorkflow } : {}),
+              repo: workspace.repoId,
+              ...(nodeBaseCommit ? { baseCommit: nodeBaseCommit } : {}),
+              ...(node.allowedPaths ? { paths: node.allowedPaths } : {}),
+              ...(node.acceptance ? { acceptance: node.acceptance } : {}),
+              timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
+            },
+            {
+              workflows,
+              workspace,
+              dryRun,
+              noWait: false,
+              autoAccept,
+              timeoutMs: node.timeoutMs ?? defaultTimeoutMs,
+              idempotencyKey,
+            },
+          );
+        } finally {
+          if (slotLease) {
+            await releaseRuntimeSlot(slotLease).catch(() => {});
+          }
+        }
         workflowTrail.push(res.workflow);
 
         const status = dryRun

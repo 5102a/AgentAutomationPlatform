@@ -72,6 +72,12 @@ export interface UpdateState {
   readonly previous?: UpdateState['current'];
 }
 
+export interface LocalSkillVersionEntry {
+  readonly repoVersion: string | null;
+  readonly installedVersion: string | null;
+  readonly currentDir: string;
+}
+
 export interface LocalVersionSnapshot {
   readonly repoRoot: string;
   readonly updateHome: string;
@@ -87,12 +93,8 @@ export interface LocalVersionSnapshot {
       readonly currentDir: string;
     };
   };
-  readonly skill: {
-    readonly aap: {
-      readonly repoVersion: string | null;
-      readonly installedVersion: string | null;
-      readonly currentDir: string;
-    };
+  readonly skill: Readonly<Record<string, LocalSkillVersionEntry>> & {
+    readonly aap: LocalSkillVersionEntry;
   };
   readonly nativeHost: {
     readonly protocolVersion: number;
@@ -307,11 +309,37 @@ export async function collectLocalVersions(options: {
   const currentExtDir = join(updateHome, 'extensions', 'stagehand', 'current');
   const installedExtManifest = await readJsonOptional<{ version?: string }>(join(currentExtDir, 'manifest.json'));
 
-  const repoSkillMeta = await readJsonOptional<{ version?: string }>(
-    join(repoRoot, 'skills/aap/skill.json'),
-  );
-  const currentSkillDir = join(updateHome, 'skills', 'aap', 'current');
-  const installedSkillMeta = await readJsonOptional<{ version?: string }>(join(currentSkillDir, 'skill.json'));
+  const skillMap: Record<string, LocalSkillVersionEntry> = {};
+  const repoSkillsRoot = join(repoRoot, 'skills');
+  const repoSkillEntries = await readdir(repoSkillsRoot, { withFileTypes: true }).catch(() => []);
+  const discoveredSkillNames = new Set<string>(['aap']);
+  for (const entry of repoSkillEntries) {
+    if (!entry.isDirectory()) continue;
+    if (await pathExists(join(repoSkillsRoot, entry.name, 'skill.json'))) {
+      discoveredSkillNames.add(entry.name);
+    }
+  }
+  const installedSkillsRoot = join(updateHome, 'skills');
+  const installedSkillEntries = await readdir(installedSkillsRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of installedSkillEntries) {
+    if (!entry.isDirectory()) continue;
+    if (await pathExists(join(installedSkillsRoot, entry.name, 'current', 'skill.json'))) {
+      discoveredSkillNames.add(entry.name);
+    }
+  }
+  for (const name of Object.keys(state?.current?.components.skill ?? {})) {
+    discoveredSkillNames.add(name);
+  }
+  for (const skillName of [...discoveredSkillNames].sort()) {
+    const repoMeta = await readJsonOptional<{ version?: string }>(join(repoSkillsRoot, skillName, 'skill.json'));
+    const currentDir = join(installedSkillsRoot, skillName, 'current');
+    const installedMeta = await readJsonOptional<{ version?: string }>(join(currentDir, 'skill.json'));
+    skillMap[skillName] = {
+      repoVersion: repoMeta?.version ?? null,
+      installedVersion: installedMeta?.version ?? null,
+      currentDir,
+    };
+  }
 
   const nativeHostScript = join(repoRoot, 'mcp/browser_task/stagehand-native-host.mjs');
   const scriptSha256 = await pathExists(nativeHostScript)
@@ -333,13 +361,7 @@ export async function collectLocalVersions(options: {
         currentDir: currentExtDir,
       },
     },
-    skill: {
-      aap: {
-        repoVersion: repoSkillMeta?.version ?? null,
-        installedVersion: installedSkillMeta?.version ?? null,
-        currentDir: currentSkillDir,
-      },
-    },
+    skill: skillMap as LocalVersionSnapshot['skill'],
     nativeHost: {
       protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
       scriptSha256,
@@ -424,8 +446,9 @@ export function planUpdate(
   }
   if (selected.has('skill')) {
     for (const [name, entry] of Object.entries(target.components.skill ?? {})) {
-      const currentVer = name === 'aap'
-        ? (local.skill.aap.installedVersion ?? local.skill.aap.repoVersion)
+      const localSkill = local.skill[name];
+      const currentVer = localSkill
+        ? (localSkill.installedVersion ?? localSkill.repoVersion)
         : (local.activeUpdate?.components.skill?.[name] ?? null);
       plan.push({
         component: `skill:${name}`,
@@ -847,6 +870,12 @@ export async function checkUpdate(options: {
     for (const [name, info] of Object.entries(local.mcp)) {
       mcpEntries[name] = { version: info.version, dir: info.dir, entry: info.entry, asset: '', bytes: 0, sha256: '' };
     }
+    const localSkillEntries: Record<string, ReleaseAssetEntry> = {};
+    for (const [name, info] of Object.entries(local.skill)) {
+      if (info.repoVersion) {
+        localSkillEntries[name] = { version: info.repoVersion, asset: '', bytes: 0, sha256: '' };
+      }
+    }
     targetManifest = {
       schemaVersion: 1,
       release: `v${local.cli.version}`,
@@ -864,18 +893,7 @@ export async function checkUpdate(options: {
             sha256: '',
           },
         },
-        ...(local.skill.aap.repoVersion
-          ? {
-              skill: {
-                aap: {
-                  version: local.skill.aap.repoVersion,
-                  asset: '',
-                  bytes: 0,
-                  sha256: '',
-                },
-              },
-            }
-          : {}),
+        ...(Object.keys(localSkillEntries).length > 0 ? { skill: localSkillEntries } : {}),
         nativeHost: {
           protocolVersion: local.nativeHost.protocolVersion,
           scriptSha256: local.nativeHost.scriptSha256 ?? '',
