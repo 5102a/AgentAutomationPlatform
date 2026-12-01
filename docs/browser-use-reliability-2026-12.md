@@ -204,7 +204,65 @@ Error: Navigation was superseded by a new request
 - **导航自愈改为边导航边轮询**：ACP 120 次导航 100% 成功且全部 ≤248ms，
   原 p99 为 38 秒。
 
-## 十一、尚未解决
+## 十一、第四轮：ACP 前端调优与一次闭包回归
+
+### 11.1 三个新的审计维度
+
+此前只覆盖确定性布局度量（溢出、对比度、点击目标）。这轮补上
+`scripts/ux-audit.mjs`（加载态、焦点管理、键盘可达、动效支持、语义结构）
+与 `scripts/error-state-audit.mjs`（用 mockRoutes 把接口打成 500）。
+
+基线结果：18 个路由在焦点可见、reduced-motion、h1、键盘可达上全部达标；
+7 个路由在接口失败时都有可读提示，没有空白或卡在加载态。
+
+### 11.2 修掉的两处真实 UX 缺陷
+
+**错误信息暴露技术细节**。接口失败时界面直接渲染 SDK 拼的技术串：
+
+```
+Runtime request failed: GET /workbench/tasks?limit=25&offset=0 -> HTTP 500
+处理建议：Check Runtime Host logs; retry after resolving the underlying error.
+```
+
+普通用户看到 HTTP 状态码、API 路径和英文排查建议，既看不懂也不知道下一步做什么。
+在 `formatApiError` 这一层做用户化改写（SDK 的详细错误保留给调试）：
+
+```
+暂时读不到数据。请稍后重试；若持续出现，检查数据服务是否在运行。
+（GET /workbench/tasks · HTTP 500）
+```
+
+顺带修掉两处绕过共用格式化函数、自己拼 "Runtime 处理失败（HTTP 500）" 的地方。
+
+**项目列表缺页面级标题**。同一页面在两种状态下标题层级不一致：
+回收站分支用 PageHeader（h1），项目分支只用 Section（h2），
+于是项目视图没有任何一级标题，屏幕阅读器无法定位页面主题。
+
+### 11.3 一次自己造成的回归
+
+改用 `navigateWithHealing` 时，`captureInlinePreview` 与 `savePng`
+被留在了顶层，而它们依赖的 `captureRawImage` 在 `createStagehandPairedBrowser`
+内部。运行时抛 `captureRawImage is not defined`——**截图能力整个失效**，
+交互压测从 10/10 掉到 6/10。
+
+这个缺陷的隐蔽之处在于错误信息："未定义"看起来像拼写错误或漏了 import，
+很难联想到是闭包作用域；而且它只在真正调用截图时才触发。
+
+修法：把两个函数移回同一个闭包，并加断言三者深度一致的测试。
+
+**更普遍的教训**：这已经是第二次踩到同类问题（第一次是 `maxTurns`
+跨函数读取）。两次的错误信息都只是"未定义"，从信息本身看不出是作用域问题。
+为此新增 `scripts/check-modules.mjs`，把"每个生产模块都能被成功导入、
+关键导出真的可调用"接入 `test:mcp-unit` 作为第一道门。
+静态扫描假阳性太多（字符串内容、模板占位、对象方法都会被误判），
+直接加载模块更可靠。
+
+### 11.4 红蓝对抗扩到十一种
+
+新增恶意页面（脚本抛错并塞死主线程）、极深 DOM 与超长文本、
+连续失败风暴。三种全部抵御，11/11。
+
+## 十二、尚未解决
 
 - 交互任务单例耗时 73-120s（每次操作一次模型调用），属正常开销。
 - 慢导航仍间歇出现（dev 约 5%，production 约 1%），已不再转化为失败，
