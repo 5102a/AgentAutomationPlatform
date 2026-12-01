@@ -758,7 +758,21 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     clearInterval(idleWatchdog);
     proxy?.close();
     await browser?.finish().catch(() => {});
-    await rm(workspace, { recursive: true, force: true, maxRetries: 4, retryDelay: 150 }).catch(() => {});
+    /**
+     * 任务 workspace 清理。
+     *
+     * 这里此前是 rm(..., {maxRetries:4}).catch(() => {})——失败被完全吞掉。
+     * 实测在开发机上累积了 91 个 local-browser-task-* 目录（最早的跨了几天，
+     * 单个 13MB）。这些目录里是 chrome 配置与下载物，长期堆积会吃掉磁盘。
+     *
+     * Windows 上任务结束时浏览器子进程常常还没完全释放文件句柄，
+     * 单次 rm 失败很常见。这里提高重试次数与间隔，并在最终失败时
+     * 留一行日志——静默丢弃会让这类泄漏一直存在却没人知道。
+     */
+    await rm(workspace, { recursive: true, force: true, maxRetries: 8, retryDelay: 250 })
+      .catch(error => {
+        console.error(`[aap-browser] 临时工作目录未能清理: ${workspace} (${String(error?.message ?? error).slice(0, 120)})`);
+      });
   }
 }
 const startUrlSchema = startUrl;
