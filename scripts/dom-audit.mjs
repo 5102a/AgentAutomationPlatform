@@ -167,10 +167,25 @@ for (const route of ROUTES) {
     attempt += 1;
     try {
       await pages.goto(ORIGIN + route, { waitUntil: 'domcontentloaded', timeoutMs: 20000 });
-      await sleep(900);
-      const audit = await pages.evaluate(AUDIT).catch(() =>
-        pages.sendCDP('Runtime.evaluate', { expression: AUDIT, returnByValue: true })
-          .then(reply => reply?.result?.value ?? null));
+
+      // 必须轮询等到页面真的渲染出内容，而不是固定 sleep。
+      // Vite dev server 冷编译一个分区要好几秒，固定 900ms 会测到一个
+      // 只有加载骨架的空壳，于是报出"页面空白"——假红；测得太早而恰好
+      // 有标题时又会漏掉真正的问题——假绿。两种都会让结论不可信。
+      //
+      // 就绪判据：正文达到阈值 **且** 已经出现分级标题。
+      // 只看正文长度不够——加载骨架本身就有约 200 个字，
+      // 阈值定低了会把"还没渲染"误判成"已就绪"。
+      let audit = null;
+      const MIN_TEXT = 40;
+      const ready = a => (a?.bodyTextLen ?? 0) >= MIN_TEXT && (a?.headingCount ?? 0) > 0;
+      for (let warm = 0; warm < 15; warm += 1) {
+        audit = await pages.evaluate(AUDIT).catch(() =>
+          pages.sendCDP('Runtime.evaluate', { expression: AUDIT, returnByValue: true })
+            .then(reply => reply?.result?.value ?? null));
+        if (ready(audit)) break;
+        await sleep(400);
+      }
       // 路由校验：显式声明了期望时，标题不符或非预期重定向都视为失败，
       // 否则「路由回退到首页」会被当成巡检通过（这是本脚本最容易给出假绿的地方）。
       const actualUrl = await pages.evaluate('location.pathname').catch(() => null);
