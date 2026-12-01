@@ -419,7 +419,19 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       method: 'notifications/progress', params: { progressToken, progress: ++notifications, message },
     }).catch(() => {});
   };
-  const heartbeat = setInterval(() => void notify('Browser task is running'), 7000);
+  /**
+   * 心跳要说明"距上次真实进展多久"，而不只是"还在跑"。
+   *
+   * 7.2% 的导航会卡到 20–53 秒（见 docs/browser-use-reliability-2026-12.md 12.7），
+   * 这段时间里固定文案的心跳让调用方无法区分"正常推进中"和"卡住了"。
+   * 带上停滞时长后，上层与用户都能判断该继续等还是该介入。
+   */
+  const heartbeat = setInterval(() => {
+    const stalledMs = Math.round(performance.now() - lastProgressAt);
+    void notify(stalledMs >= 10_000
+      ? `Browser task is running (no progress for ${Math.round(stalledMs / 1000)}s)`
+      : 'Browser task is running');
+  }, 7000);
   heartbeat.unref();
   let proxy;
   let browser;
