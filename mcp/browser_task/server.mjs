@@ -777,4 +777,29 @@ process.stdin.once('end', () => {
   destroyGatewayAgents();
   void server.close().catch(() => {});
 });
+
+/**
+ * 进程级最后一道防线。
+ *
+ * 红蓝对抗里"加载中途切走"这个攻击让整个进程直接退出：底层 CDP 连接
+ * 收到一条 "Navigation was superseded by a new request" 的 rejection，
+ * 没有人 catch，Node 判定为未处理的 Promise 拒绝并杀掉了进程。
+ *
+ * 后果比单条任务失败严重得多——它会让正在跑的所有任务一起死，
+ * 而上层 MCP 客户端看到的只是"服务没了"。
+ *
+ * 这里记录并继续运行。真正需要终止的错误仍会通过正常路径暴露，
+ * 不需要靠进程崩溃来传递。
+ */
+process.on('unhandledRejection', reason => {
+  const message = String(reason?.message ?? reason ?? '').slice(0, 300);
+  // 导航被新请求取代是并发操作的正常结果，不该刷成噪音
+  const expected = /superseded|Target closed|Detached while handling|has been closed/i.test(message);
+  if (!expected) console.error(`[aap-browser] unhandled rejection: ${message}`);
+});
+process.on('uncaughtException', error => {
+  const message = String(error?.message ?? error ?? '').slice(0, 300);
+  console.error(`[aap-browser] uncaught exception: ${message}`);
+});
+
 await server.connect(transport);

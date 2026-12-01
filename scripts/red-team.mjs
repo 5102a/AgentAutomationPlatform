@@ -38,6 +38,24 @@ const record = (attack, ok, detail, ms) => {
   console.log(`${ok ? 'SURVIVED' : 'FAILED  '} ${attack.padEnd(28)} ${String(ms).padStart(6)}ms  ${detail}`);
 };
 
+/**
+ * 进程级守卫。
+ *
+ * 底层 CDP 库在 Page.frameNavigated 事件回调里直接 throw，
+ * 事件回调没有人能 catch，Node 于是判定为未处理的 Promise 拒绝并杀掉进程。
+ * 攻击"加载中途切走"正好触发它——这既是红方要打的目标，
+ * 也说明实测脚本自己必须先活下来才能拿到完整结果。
+ *
+ * 生产侧的同类守卫在 server.mjs 里。
+ */
+for (const event of ['unhandledRejection', 'uncaughtException']) {
+  process.on(event, reason => {
+    const message = String(reason?.message ?? reason ?? '').slice(0, 200);
+    const expected = /superseded|Target closed|Detached while handling|has been closed/i.test(message);
+    if (!expected) console.error(`[red-team] ${event}: ${message}`);
+  });
+}
+
 /** 攻击 1：反复快速导航，让快照与导航竞态 */
 async function attackRapidNavigation() {
   const started = Date.now();
@@ -148,8 +166,61 @@ async function attackRecoveryAfterFailure() {
   record('故障后恢复正常工作', ok, ok ? '标题正常渲染' : '无法恢复', ms);
 }
 
+/** 攻击 6：连续 30 次导航不中断，检验长会话耐力 */
+async function attackEndurance() {
+  const started = Date.now();
+  const routes = ['/tasks', '/assets', '/library', '/music', '/design', '/settings'];
+  let ok = 0;
+  const total = 30;
+  for (let i = 0; i < total; i += 1) {
+    const route = routes[i % routes.length];
+    try {
+      await page.goto(ORIGIN + route, { waitUntil: 'domcontentloaded', timeoutMs: 30_000 });
+      ok += 1;
+    } catch {
+      // 单次失败不立刻判死：重试一次能过就算自愈成功
+      await sleep(300);
+      const recovered = await page.goto(ORIGIN + route, { waitUntil: 'domcontentloaded', timeoutMs: 30_000 }).then(() => true, () => false);
+      if (recovered) ok += 1;
+    }
+  }
+  const ms = Date.now() - started;
+  record('30 次长会话导航', ok === total, `${ok}/${total} 成功`, ms);
+}
+
+/** 攻击 7：页面加载中途切走（制造半完成状态） */
+async function attackInterruptMidLoad() {
+  const started = Date.now();
+  let ok = 0;
+  for (let i = 0; i < 4; i += 1) {
+    const nav = page.goto(ORIGIN + '/design', { waitUntil: 'domcontentloaded', timeoutMs: 30_000 });
+    await sleep(150);
+    // 在加载中途强行切到另一个页面
+    await page.goto(ORIGIN + '/tasks', { waitUntil: 'domcontentloaded', timeoutMs: 30_000 }).catch(() => {});
+    await nav.catch(() => {});
+    await sleep(400);
+    const ready = await page.evaluate('document.readyState').catch(() => null);
+    if (ready === 'complete' || ready === 'interactive') ok += 1;
+  }
+  const ms = Date.now() - started;
+  record('加载中途切走', ok === 4, `${ok}/4 事后页面可用`, ms);
+}
+
+/** 攻击 8：错误页必须被识别，不能当成成功 */
+async function attackErrorMessageQuality() {
+  const started = Date.now();
+  const outcome = await page.goto('http://127.0.0.1:59999/', { waitUntil: 'domcontentloaded', timeoutMs: 8000 })
+    .then(async () => ({ ok: true, url: await page.evaluate('location.href').catch(() => '') }),
+      error => ({ ok: false, msg: String(error?.message ?? error) }));
+  const ms = Date.now() - started;
+  const isErrorPage = outcome.ok && /^chrome-error:/i.test(outcome.url || '');
+  record('错误页可被识别', isErrorPage || !outcome.ok,
+    outcome.ok ? (isErrorPage ? '识别为错误页' : '误判为成功') : '直接拒绝', ms);
+}
+
 console.log('=== 红蓝对抗：主动制造故障 ===\n');
-for (const attack of [attackRapidNavigation, attackSnapshotDuringNavigation, attackExtremeViewport, attackInvalidNavigation, attackRecoveryAfterFailure]) {
+for (const attack of [attackRapidNavigation, attackSnapshotDuringNavigation, attackExtremeViewport,
+  attackInvalidNavigation, attackRecoveryAfterFailure, attackEndurance, attackInterruptMidLoad, attackErrorMessageQuality]) {
   try {
     await attack();
   } catch (error) {
