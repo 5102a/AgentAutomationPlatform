@@ -458,6 +458,24 @@ export function createStagehandPairedBrowser(config, signal) {
   }, 'annotate'));
   async function takeSnapshot(page, full = false, knownUrl = null) {
     const t0 = performance.now();
+    // 启动阶段的真实竞态：任务刚创建、页面还在导航时采集快照，
+    // 文档会在采集过程中被替换，于是每次都在 786ms 左右抛 SNAPSHOT_CHANGED，
+    // 整条任务还没做任何动作就失败了（compress 后表现为笼统的
+    // BROWSER_EXECUTION_FAILED，看不出真实原因）。
+    // 这里等页面稳定后重试一次：这是一次读操作，重试没有任何副作用。
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        return await captureOnce(page, full, knownUrl, t0);
+      } catch (error) {
+        const raced = /SNAPSHOT_CHANGED/.test(String(error?.message ?? error));
+        if (!raced || attempt >= 1) throw error;
+        await page.waitForLoadState?.('domcontentloaded', { timeout: 5000 }).catch(() => {});
+        await new Promise(resolve => setTimeout(resolve, 250));
+      }
+    }
+  }
+
+  async function captureOnce(page, full, knownUrl, t0) {
     latest = undefined;
     const url = knownUrl || await currentUrl(page);
     assertAllowedPage(url, config.origins);
@@ -466,7 +484,18 @@ export function createStagehandPairedBrowser(config, signal) {
     const snapshot = await page.snapshot({ includeIframes: true });
     const paths = [...new Set(Object.values(snapshot.xpathMap).map(targetXPath))];
     const identities = await page.evaluate(browserTargetIdentity, { paths, marker });
-    if (await currentUrl(page) !== url) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
+    // 只比较路径，不比较完整 URL。
+    // ACP 的资产库会在挂载时把自己的地址改写成 /library?category=… 或
+    // /library?view=…，这是应用自己的规范化行为，页面并没有"导航到别处"。
+    // 此前比的是完整 URL，于是每次在 /library 上取快照都误判成 SNAPSHOT_CHANGED，
+    // 任务连一次操作都还没做就失败了。
+    const sameDocument = (before, after) => {
+      try {
+        const a = new URL(before), b = new URL(after);
+        return a.origin === b.origin && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
+      } catch { return before === after; }
+    };
+    if (!sameDocument(await currentUrl(page), url)) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
     latest = { url, ids: snapshot.xpathMap, links: snapshot.urlMap, identities };
     return { url, formattedTree: formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap), ms: Math.round(performance.now() - t0) };
   }

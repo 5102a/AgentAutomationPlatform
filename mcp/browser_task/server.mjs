@@ -720,7 +720,12 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
             `The browser agent used all ${maxTurns} of its interaction turns before finishing this goal.`,
             'agent', 'Narrow this call to one section or one question, or raise timeoutMs so the turn budget grows, then retry. The page state is consistent; no action is left half-applied.')
         : browserFailure(signal.aborted ? 'TASK_TIMEOUT_OR_CANCELLED' : 'BROWSER_EXECUTION_FAILED', stage,
-          signal.aborted ? abortMessage : 'Browser execution ended before the requested result could be verified.',
+          // 这里此前写死一句通用描述，把 message 里真正的原因整个丢掉：
+          // 压测里 SNAPSHOT_CHANGED 这类明确可读的错误，到调用方手上变成了
+          // "Browser execution ended before the requested result could be verified"，
+          // 完全无法据此判断该重试还是该换做法。保留原始信息，只在没有信息时才用通用文案。
+          signal.aborted ? abortMessage
+            : (message && message.trim()) || 'Browser execution ended before the requested result could be verified.',
           'agent', stage === 'gateway' ? 'Check model gateway availability before retrying.'
             : 'Inspect the trace. Refresh the page evidence or use a different observed route before retrying.');
     const failedElapsedMs = Math.round(performance.now() - started);
