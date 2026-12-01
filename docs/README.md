@@ -25,6 +25,7 @@
 | 底座收敛与 RSI v8 治理（M7） | [工程 Harness 的 v17 能力](harness.md#十六v17m7底座收敛rsi-治理闭环与路由分域) | [canonical 底座](../packages/core/src/canonical.ts)、[工作流注册表](../src/orchestration/workflow-registry.ts)、[RSI 治理迁移](../migrations/017_rsi_governance_and_ledgers.sql) |
 | 已移除子系统（UIG / 多版本开发 / 集成合流 / 自动放行 / 插件 / 锦标赛） | [已移除子系统与归档口径](harness.md#十七已移除子系统与归档口径) | [现行架构的对照表](architecture.md#已移除子系统与保留的迁移) |
 | 查线上版本与历史证据 | [版本与验收](history/releases.md) | [结构化回执](evidence/2026-11-21.json)、在线 `GET /api/v1/version` |
+| 复盘十一天里改了什么、每笔为什么改 | [全量改动审计](history/change-audit-2026-12.md) | 355 个提交的规模、动机与留存率，含被推翻的 43.6% |
 | 按作业类型直接加载 Skill | [仓库级 Skills 索引](harness.md#六仓库级-skills-索引) | 新增工作流、新增 RSI 选题、发版回滚、数据库迁移 |
 
 ## 从理解到使用，再到迭代
