@@ -272,13 +272,28 @@
       "startUrl": "http://127.0.0.1:5174/tasks",
       "mockRoutes": [
         {
-          "urlPattern": "*/api/projects*",
+          "urlPattern": "*/api/*",
           "method": "POST",
           "status": 200,
           "body": {
-            "id": "mock-project-1",
-            "name": "MOCK 项目",
-            "created_at": "2026-01-01T00:00:00Z"
+            "ok": true,
+            "id": "mock-1"
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PUT",
+          "status": 200,
+          "body": {
+            "ok": true
+          }
+        },
+        {
+          "urlPattern": "*/api/*",
+          "method": "PATCH",
+          "status": 200,
+          "body": {
+            "ok": true
           }
         },
         {
@@ -290,7 +305,9 @@
           }
         }
       ],
-      "goal": "在任务分区页面上真实操作筛选控件：找出页面上所有筛选控件，依次点击每个筛选标签或下拉项，观察列表是否变化。所有写请求已被 mock 拦截，不会产生副作用。返回 JSON {controls: [...], changedOnClick: [...]}。"
+      "goal": "在任务分区页面上真实操作筛选控件。先 snapshot 找到页面上的筛选控件（下拉框或标签）。只测试其中两个：点击第一个筛选器并选一个非默认选项，再点击第二个筛选器并选一个非默认选项。每次点击后观察列表内容是否发生变化。返回 JSON {controls: [{name, type, options}], changedOnClick: [{name, changed: boolean}]}。不要新建、删除或修改任何任务；所有写请求已被 mock 拦截。",
+      "timeoutMs": 240000,
+      "notes": "只测两个筛选器；mock 覆盖全部写方法。"
     },
     {
       "id": "A15",

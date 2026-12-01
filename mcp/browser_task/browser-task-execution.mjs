@@ -48,8 +48,24 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
   let trace;
   let ledger;
   let guard;
+  // 这个标志回答的是"上一条同名操作是否可能已经落地"，而不是
+  // "本次调用是否可能写了东西"。它在读到 ledger 之前无从判断，
+  // 所以先给 true（保守），到第 107 行按真实状态覆盖。
+  //
+  // 但"保守"不能无限延伸：如果超时发生在读 ledger 之前（例如打开浏览器
+  // 阶段就超了），本次调用一个动作都没派发过，此时把它报成
+  // RECONCILIATION_REQUIRED（"可能有写操作到达站点，需人工核对"）
+  // 会把调用方引向完全不存在的问题。真实压测里 A14/A20 就这样被误判——
+  // 它们只是筛选点击，写请求还被 mock 拦着。
   let unresolvedPrior = true;
-  status.mayHaveEffect = () => unresolvedPrior || Boolean(guard?.dispatched());
+  let ledgerRead = false;
+  status.mayHaveEffect = () => {
+    // 读到 ledger 之前：本次调用若还没创建 guard，就是一个动作都没派发过，
+    // 此时宣称"可能有写操作到达站点"会把调用方引向不存在的问题。
+    // 只有在读 ledger 之后，unresolvedPrior 才有意义。
+    if (!ledgerRead) return Boolean(guard?.dispatched());
+    return unresolvedPrior || Boolean(guard?.dispatched());
+  };
   try {
     trace = await createBrowserTrace(root);
     status.traceId = trace.id;
@@ -105,6 +121,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     }
     const last = ledger.last();
     unresolvedPrior = ['dispatching', 'cleanup_unverified'].includes(last?.state);
+    ledgerRead = true;
     if (last?.state === 'applied' && operation) {
       await trace.record('replay_prevented', { state: 'applied', previousTraceId: last.traceId });
       return reconciled();

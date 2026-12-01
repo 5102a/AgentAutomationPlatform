@@ -540,9 +540,15 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     // 而它其实只用了 141 秒里的很小一部分——时间预算还有大量余地。
     // 这里按预算折算轮次，保底不低于原值，并把上限抬到足以完成复杂页面巡检。
     const turnsByBudget = Math.ceil(budget.budgetMs / 4000);
+    // 上限不该写死 60。真实压测里 A18（记录 8 次 Tab 后的焦点顺序）
+    // 用了 38 轮还在推进，说明"轮次"与"时间"是两种独立的预算：
+    // 简单操作快但轮次多，复杂操作慢但轮次少。
+    // 只要时间预算还宽裕，就不该因为轮次先撞顶而被判失败——
+    // 那会把"模型把任务拆得太细"误判成"能力不足"。
+    // 因此上限跟着时间预算走，同时给一个足够高的绝对上限防止失控。
     maxTurns = Math.max(
       budget.complexity === 'simple' ? 14 : budget.complexity === 'standard' ? 24 : 36,
-      Math.min(60, turnsByBudget),
+      Math.min(120, turnsByBudget),
     );
     stage = 'agent';
     await trace?.record('browser_ready', { url: safeTraceUrl(preflight?.url), profile: existing?.name });
