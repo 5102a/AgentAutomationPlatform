@@ -411,7 +411,8 @@
       "dimensions": [
         "keyboard-navigation",
         "focus-order",
-        "escape-cancel"
+        "escape-cancel",
+        "batch-keys"
       ],
       "startUrl": "http://127.0.0.1:5174/settings",
       "mockRoutes": [
@@ -449,7 +450,8 @@
           }
         }
       ],
-      "goal": "不使用鼠标点击，只用键盘：连续按 Tab 键 8 次，记录焦点依次落在哪些元素上（读取 aria-label 或文本）；然后按 Escape。返回 JSON {focusOrder: string[], escapeHandled: boolean}。不要修改任何设置。"
+      "goal": "不使用鼠标点击，只用键盘。先做一次 snapshot 找到页面焦点起点附近的元素，然后用 run 的 actions 传一个 op=\"keys\" 的批量按键：keys = [\"Tab\",\"Tab\",\"Tab\",\"Tab\",\"Tab\",\"Tab\",\"Tab\",\"Tab\"]（8 次 Tab），delayMs=120。这批按键会作用在当前焦点上，不需要 id。然后读取 document.activeElement 的 aria-label 或文本，记为最终焦点。再传一次 op=\"keys\"，keys=[\"Escape\"]，确认页面没有异常。返回 JSON {tabsPressed: number, finalFocus, escapeHandled}。不要修改任何设置。",
+      "notes": "使用 keys 批量按键：纯键盘操作不需要为每次 Tab 重做快照。"
     },
     {
       "id": "A19",
@@ -761,6 +763,7 @@
     "no-drift": "无漂移",
     "repeated-read": "重复读取一致",
     "long-session": "长会话耐力",
-    "endurance": "持续可用"
+    "endurance": "持续可用",
+    "batch-keys": "批量按键"
   }
 }

@@ -645,6 +645,30 @@ export function createStagehandPairedBrowser(config, signal) {
     if (!latest || latest.url !== startPageUrl) {
       throw new Error('TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot is missing or stale. Take a new snapshot.');
     }
+    // "keys" 不针对任何元素，只往当前焦点派发按键，因此不需要快照 ID。
+    // 必须先于下面的 XPath 解析把它挑出来——否则会因为缺 id 直接报
+    // TARGET_IDENTITY_CHANGED，而它本来就跟目标身份无关。
+    // 纯键盘任务（连续 Tab 遍历焦点、方向键选择）因此可以从 N 轮压到 1 轮。
+    let executed = 0;
+    let navigationWaitMs = 0;
+    let navigatedMidBatch = false;
+    for (const action of actions) {
+      if (action.op !== 'keys') continue;
+      const pause = action.delayMs ?? 80;
+      for (const key of action.keys) {
+        await page.keyPress(key);
+        // 给浏览器一轮事件循环处理焦点移动；太快会导致焦点还没切换
+        // 就把下一个按键派发到了旧元素上。
+        if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
+        executed += 1;
+      }
+    }
+    actions = actions.filter(action => action.op !== 'keys');
+    if (!actions.length) {
+      const snap = await takeSnapshot(page);
+      toolTimings.push({ tool: 'run', mode: 'keys', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
+      return text(`Pressed ${executed} key(s) on the focused element.\n\n${snap.formattedTree}`);
+    }
     const resolvedXPaths = actions.map(action => {
       const id = normalizeSnapshotId(action.id);
       const xpath = Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
@@ -659,9 +683,6 @@ export function createStagehandPairedBrowser(config, signal) {
       return { xpath: targetXPath(xpath), targetXpath, link: latest.links?.[id], identity: latest.identities[targetXPath(xpath)] };
     });
     latest = undefined;
-    let executed = 0;
-    let navigationWaitMs = 0;
-    let navigatedMidBatch = false;
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
       const { xpath, targetXpath, link, identity } = resolvedXPaths[i];

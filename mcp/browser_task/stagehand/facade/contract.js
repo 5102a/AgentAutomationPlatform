@@ -296,6 +296,17 @@ export const RefActionSchema = z.discriminatedUnion("op", [
         id: z.string().min(1),
         key: z.string().min(1)
     }),
+    // 在当前焦点上连续按键，不需要目标元素。
+    //
+    // 真实场景：纯键盘操作（连续 Tab 遍历焦点、方向键选择、连续 Escape）
+    // 每一步都会改变焦点，而 "press" 要求先有 id——于是按 N 次 Tab
+    // 就得做 N 次快照，一个"记录焦点顺序"的任务能烧掉几十轮预算。
+    // 这个操作按顺序派发按键，一次调用走完整个序列。
+    z.strictObject({
+        op: z.literal("keys"),
+        keys: z.array(z.string().min(1)).min(1).max(30),
+        delayMs: z.number().min(0).max(2000).optional()
+    }),
     z.strictObject({
         op: z.literal("select"),
         id: z.string().min(1),
