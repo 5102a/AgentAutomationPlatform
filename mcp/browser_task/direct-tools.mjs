@@ -55,6 +55,7 @@ export function registerDirectBrowserTools({
     provider,
     lanePreset,
     laneHeaders,
+    laneUrlPrefixes,
     mockRoutes,
     viewport,
     colorScheme,
@@ -77,9 +78,7 @@ export function registerDirectBrowserTools({
         ...traceStartFields,
       });
       const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
-      const lane = (lanePreset || laneHeaders)
-        ? resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders })
-        : { headers: undefined, provider: undefined };
+      const lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
       const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
       // 与 browser_task 用同一套选路规则：显式点名 provider 时不回退，自动选择时
       // 探活并回退到真正在线的那个。此前这里只按配置选，默认 Profile 关窗就让
@@ -107,6 +106,7 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
         ...(lane.headers && { laneHeaders: lane.headers }),
+        ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
         ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
       }, { signal });
       const nativeConnectMs = Math.round(performance.now() - tConn);
@@ -218,13 +218,14 @@ export function registerDirectBrowserTools({
       includeSnapshot: z.boolean().optional().describe('Also include the Stagehand accessibility snapshot tree. Defaults to false.'),
       lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
       laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
+      laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Absolute HTTP(S) URL prefixes for scoped lane headers.'),
       mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Optional task-scoped API mocks intercepted via CDP Fetch.'),
       viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag.'),
       colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
       foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
     },
-  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy }, extra) => {
+  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy }, extra) => {
     return await withDirectPairedSession({
       toolName: 'browser_extract',
       errorCode: 'BROWSER_EXTRACT_FAILED',
@@ -232,6 +233,7 @@ export function registerDirectBrowserTools({
       provider,
       lanePreset,
       laneHeaders,
+      laneUrlPrefixes,
       mockRoutes,
       viewport,
       colorScheme,
@@ -340,6 +342,7 @@ export function registerDirectBrowserTools({
       colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
       lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
       laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
+      laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Absolute HTTP(S) URL prefixes for scoped lane headers.'),
       mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Optional task-scoped API mocks intercepted via CDP Fetch.'),
       keepOpen: z.boolean().optional().describe('Keep the task tab open after capture. Defaults to false.'),
       captureScreenshot: z.boolean().optional().describe('Save a lossless PNG screenshot. Defaults to true.'),
@@ -359,6 +362,7 @@ export function registerDirectBrowserTools({
     colorScheme,
     lanePreset,
     laneHeaders,
+    laneUrlPrefixes,
     mockRoutes,
     keepOpen = false,
     captureScreenshot = true,
@@ -376,6 +380,7 @@ export function registerDirectBrowserTools({
       provider,
       lanePreset,
       laneHeaders,
+      laneUrlPrefixes,
       mockRoutes,
       viewport,
       colorScheme,

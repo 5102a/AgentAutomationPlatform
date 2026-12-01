@@ -36,7 +36,9 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 `browser_task` 可选传入 `lanePreset` 和 `laneHeaders`。在本机 `local.json` 的 `lanePresets` 按需求登记 `{"预设名":{"provider":"ai-test","headers":{"x-example-lane":"test-example"}}}`，其中 `provider` 可省略。修改文件后重连 MCP。调用时可单独传 `laneHeaders`，也可与预设合用。头名按大小写不敏感处理，临时值覆盖同名预设值，其他预设值保留。有效头集合最多 4096 字节。临时值只在当前任务内生效。
 
-泳道头覆盖任务页面及其子资源（含跨站请求）、独立 Worker 的请求，以及配对和普通隔离会话中附加到任务的 Service Worker 发起的请求。SharedWorker 脚本的加载属于页面请求，SharedWorker 内部请求本期不在泳道头覆盖范围内。只填写允许发给这些站点的测试路由值，避免凭据。配对会话需要支持泳道头的扩展和原生宿主。保留任务标签前会清除泳道头。指定 `session: "isolated"` 时仍使用匿名无头会话，并行只读副本沿用相同泳道头并禁用 Service Worker。声明 `operation` 时，权威状态查询沿用同一组头，恢复时需保持有效泳道头与实际会话一致。
+配对 Chrome 的 `browser_task`、`browser_extract` 和 `browser_inspect` 可传 `laneUrlPrefixes`，或在预设中配置 `urlPrefixes`。调用值优先于预设。前缀为 1–16 个绝对 HTTP(S) URL，不含凭据、查询参数或片段。Chrome 扩展需要所有站点访问权限，以便通过 DNR 会话规则同时匹配 AAP 任务标签页和 URL，例如 `https://api.example.test/v1/`。规则在 AAP 主任务页和主动创建的子页首次导航前生效。网站自行打开的弹窗只有被识别为任务子页并由任务切换接管后才应用。没有任务标签页归属的 Worker 请求不在此模式覆盖范围内。独立会话和强制使用独立会话的并行预读阶段会拒绝该模式。任务结束或保留任务标签前撤销规则。
+
+省略 URL 范围时沿用会话级泳道头，覆盖任务页面及其子资源（含跨站请求）、独立 Worker，以及配对和普通隔离会话中附加到任务的 Service Worker 请求。SharedWorker 脚本的加载属于页面请求，SharedWorker 内部请求本期不在泳道头覆盖范围内。只填写允许发给这些站点的测试路由值，避免凭据。并行隔离只读副本禁用 Service Worker。声明 `operation` 时，权威状态查询遵循同一 URL 范围，恢复时需保持有效泳道头、URL 范围与实际会话一致。
 
 `browser_task` 会并行准备模型连接和起始页，在独立 Chrome 或 Stagehand 配对会话中将首屏快照交给模型。同页已知目标可批量执行，导航或动作批次成功后会返回新快照。跨页操作使用当前页面的 ID，独立浏览器遇到异步内容时也可按页面状态等待。`modelRequests`、`usage` 与 `timings` 可用于对比往返次数、token 和耗时。独立会话以无头模式运行。已配对会话只在已有 Chrome 窗口内创建后台任务标签，保留当前窗口层级和选中的标签。需要观看时可手动选中 AAP 任务标签，想在完成后继续查看可设 `keepOpen: true`。
 

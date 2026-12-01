@@ -1,5 +1,6 @@
 export const laneHeadersEnv = 'STAGEHAND_AAP_LANE_HEADERS';
 export const maxLaneHeadersBytes = 4096;
+export const maxLaneUrlPrefixesBytes = 8192;
 const headerName = /^[!#$%&'*+.^_`|~0-9a-z-]{1,128}$/i;
 const headerValue = /^[ -~]{0,1024}$/;
 const reserved = /^(?:accept|authorization|connection|content-length|cookie2?|date|dnt|expect|host|keep-alive|origin|referer|te|trailer|transfer-encoding|upgrade|via|set-cookie|user-agent|x-api-key|api-key|x-auth-token|x-csrf-token|x-xsrf-token|x-http-method-override|x-http-method|x-method-override|__proto__|constructor|prototype)$|^(?:access-control-request-|proxy-|sec-)/i;
@@ -26,8 +27,22 @@ export function normalizeLaneHeaders(value) {
   return Object.freeze(headers);
 }
 
-export function resolveLaneHeaders(presets, { lanePreset, laneHeaders }) {
-  if (lanePreset === undefined && laneHeaders === undefined) return {};
+export function normalizeLaneUrlPrefixes(value) {
+  const invalid = () => new Error('Lane URL prefixes must be 1–16 absolute HTTP(S) URLs without credentials, queries or fragments.');
+  if (!Array.isArray(value) || value.length < 1 || value.length > 16) throw invalid();
+  const prefixes = value.map(prefix => {
+    if (typeof prefix !== 'string' || !/^https?:\/\//i.test(prefix) || /[\s\\?#]/.test(prefix)) throw invalid();
+    const url = URL.parse(prefix);
+    if (!url || !url.hostname || url.username || url.password) throw invalid();
+    return url.href;
+  });
+  const sorted = [...new Set(prefixes)].sort();
+  if (Buffer.byteLength(JSON.stringify(sorted)) > maxLaneUrlPrefixesBytes) throw invalid();
+  return sorted;
+}
+
+export function resolveLaneHeaders(presets, { lanePreset, laneHeaders, laneUrlPrefixes }) {
+  if (lanePreset === undefined && laneHeaders === undefined && laneUrlPrefixes === undefined) return {};
   let preset;
   let persistent;
   if (lanePreset !== undefined) {
@@ -35,15 +50,18 @@ export function resolveLaneHeaders(presets, { lanePreset, laneHeaders }) {
     preset = presets[lanePreset];
     if (!isRecord(preset) || (preset.provider !== undefined && (typeof preset.provider !== 'string'
         || !preset.provider || preset.provider.length > 100 || preset.provider.trim() !== preset.provider))
-        || Object.keys(preset).some(key => key !== 'provider' && key !== 'headers')) {
-      throw new Error('The selected lane preset must contain headers and may specify a provider.');
+        || Object.keys(preset).some(key => !['provider', 'headers', 'urlPrefixes'].includes(key))) {
+      throw new Error('The selected lane preset must contain headers and may specify a provider and URL prefixes.');
     }
     persistent = normalizeLaneHeaders(preset.headers);
   }
   const temporary = laneHeaders === undefined ? undefined : normalizeLaneHeaders(laneHeaders);
+  const scope = laneUrlPrefixes !== undefined ? laneUrlPrefixes : preset?.urlPrefixes;
+  if (scope !== undefined && !persistent && !temporary) throw new Error('Lane URL prefixes require lane headers.');
   return {
     provider: preset?.provider,
     headers: persistent && temporary ? normalizeLaneHeaders({ ...persistent, ...temporary }) : persistent ?? temporary,
+    ...(scope !== undefined && { urlPrefixes: normalizeLaneUrlPrefixes(scope) }),
   };
 }
 

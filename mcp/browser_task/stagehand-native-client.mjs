@@ -99,6 +99,11 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
       if (ready?.ok) {
         const status = await ready.json();
         if (status.instance === binding.instance) {
+          if (config.laneUrlPrefixes && status.laneUrlPrefixes !== true) {
+            throw Object.assign(new Error('The paired browser runtime does not support scoped lane headers.'), {
+              code: 'LANE_RUNTIME_UNAVAILABLE',
+            });
+          }
           if (config.laneHeaders && status.laneHeaders !== true) {
             throw Object.assign(new Error('The paired browser runtime does not support lane headers.'), {
               code: 'LANE_RUNTIME_UNAVAILABLE',
@@ -117,9 +122,10 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     await setTimeout(500, undefined, { signal });
   }
   if (!origin) throw new Error('AAP Stagehand is offline. Open the paired Chrome Profile.');
-  const hasPayload = Boolean(config.laneHeaders || config.mockRoutes || config.foreground || config.dialogPolicy || config.downloadDir);
+  const hasPayload = Boolean(config.laneHeaders || config.laneUrlPrefixes || config.mockRoutes || config.foreground || config.dialogPolicy || config.downloadDir);
   const payload = {
     ...(config.laneHeaders && { laneHeaders: config.laneHeaders }),
+    ...(config.laneUrlPrefixes && { laneUrlPrefixes: config.laneUrlPrefixes }),
     ...(config.mockRoutes && { mockRoutes: config.mockRoutes }),
     ...(config.foreground === true && { foreground: true }),
     ...(config.dialogPolicy && { dialogPolicy: config.dialogPolicy }),

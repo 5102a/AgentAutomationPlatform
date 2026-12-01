@@ -153,6 +153,83 @@ test('lane tabs install scoped headers before navigation and worker resume, then
   assert.match(replies.find(reply => reply.id === 4).error, /closed before opening/);
 });
 
+test('DNR installs and removes only owned tab rules, including close during installation', async () => {
+  const order = [];
+  const replies = [];
+  const firstOwned = 1_000_000_000;
+  const rules = new Map([[3, { id: 3 }], [firstOwned, { id: firstOwned }]]);
+  let permission = true;
+  let nextTab = 9;
+  let pause;
+  const event = { addListener() {} };
+  const port = { postMessage: reply => replies.push(reply) };
+  const chrome = {
+    declarativeNetRequest: {
+      getSessionRules: async () => [...rules.values()],
+      updateSessionRules: async ({ addRules = [], removeRuleIds = [] }) => {
+        if (addRules.length && pause) {
+          pause.started.resolve();
+          await pause.finish.promise;
+        }
+        for (const id of removeRuleIds) rules.delete(id);
+        for (const rule of addRules) rules.set(rule.id, rule);
+        order.push(addRules.length ? 'add' : 'remove');
+      },
+    },
+    permissions: { contains: async () => permission },
+    tabs: {
+      onCreated: event, onRemoved: event,
+      create: async () => ({ id: nextTab++, windowId: 1 }),
+      remove: async id => order.push('close:' + id),
+    },
+    debugger: {
+      onEvent: event, onDetach: event,
+      attach: async () => {},
+      detach: async () => order.push('detach'),
+      sendCommand: async (_, method) => {
+        order.push(method);
+        return { targetInfo: { targetId: 'page', type: 'page' } };
+      },
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port });
+  const scoped = { laneHeaders: { 'x-lane': 'test' }, laneUrlPrefixes: ['https://api.test/v1+/'] };
+  await respond(port, { id: 1, task: 'lane', op: 'open', ...scoped });
+  assert.equal(replies.at(-1).error, undefined);
+  const rule = rules.get(firstOwned);
+  assert.equal(JSON.stringify(rule.condition.tabIds), '[9]');
+  assert.equal(JSON.stringify(rule.condition.excludedResourceTypes), '["websocket"]');
+  const match = new RegExp(rule.condition.regexFilter);
+  assert.ok(match.test('https://api.test/v1+/items'));
+  for (const excluded of ['https://apiXtest/v1+/items', 'https://api.test/v11/items', 'https://cdn.test/v1+/items']) {
+    assert.equal(match.test(excluded), false);
+  }
+  assert.equal(rule.action.requestHeaders[0].operation, 'set');
+  assert.ok(order.indexOf('add') < order.indexOf('Target.getTargetInfo'));
+  assert.ok(!order.includes('Network.setExtraHTTPHeaders'));
+  await respond(port, { id: 2, task: 'lane', op: 'close', keepOpen: true });
+  assert.deepEqual(order.slice(-2), ['remove', 'detach']);
+  assert.deepEqual([...rules.keys()], [3]);
+
+  permission = false;
+  await respond(port, { id: 3, task: 'denied', op: 'open', ...scoped });
+  assert.match(replies.at(-1).error, /Chrome access/);
+  assert.equal(order.at(-1), 'close:10');
+  permission = true;
+  pause = { started: Promise.withResolvers(), finish: Promise.withResolvers() };
+  const opening = respond(port, { id: 4, task: 'cancelling', op: 'open', ...scoped });
+  await pause.started.promise;
+  const closing = respond(port, { id: 5, task: 'cancelling', op: 'close' });
+  pause.finish.resolve();
+  await Promise.all([opening, closing]);
+  assert.deepEqual(order.slice(-3), ['add', 'remove', 'close:11']);
+  assert.deepEqual([...rules.keys()], [3]);
+});
+
 test('tab grouping creates one blue AAP group and reuses it across concurrent tasks and popups', async () => {
   const groups = [];
   const groupedCalls = [];

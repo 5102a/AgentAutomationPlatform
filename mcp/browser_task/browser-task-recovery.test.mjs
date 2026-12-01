@@ -66,6 +66,43 @@ test('protected writes reconcile with their original lane and actual profile, pr
   }
 });
 
+test('scoped lanes bind recovery to the same prefixes and scope status request headers', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-scoped-recovery-'));
+  const probes = [];
+  const site = createServer((req, res) => {
+    probes.push([req.url, req.headers['x-test-lane']]);
+    res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+      operationId: req.url.split('/').at(-1), state: 'applied',
+    }));
+  }).listen(0, '127.0.0.1');
+  t.after(async () => {
+    site.close();
+    site.closeAllConnections();
+    await rm(root, { recursive: true, force: true });
+  });
+  await once(site, 'listening');
+  const origin = 'http://127.0.0.1:' + site.address().port;
+  for (const [id, statusPath] of [['inside', '/allowed/inside'], ['outside', '/other/outside']]) {
+    const args = {
+      goal: 'Submit once', startUrl: origin + '/allowed/',
+      operation: { id, statusUrl: origin + statusPath },
+      laneHeaders: { 'x-test-lane': 'scoped' }, laneUrlPrefixes: [origin + '/allowed/'],
+      selectedSession: { name: 'test', profileDirectoryName: 'Profile 2' },
+    };
+    const run = (taskArgs, task) => runCheckedBrowserTask(root, task, taskArgs, new AbortController().signal);
+    const result = await run(args, async (_trace, guard) => {
+      await guard.callTool('run', input, async () => aborted);
+      return aborted;
+    });
+    assert.equal(result.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+    const unexpected = () => assert.fail('Recovery must not dispatch another task');
+    const conflict = await run({ ...args, laneUrlPrefixes: [origin + '/other/'] }, unexpected);
+    assert.equal(conflict.structuredContent.error.code, 'OPERATION_ID_CONFLICT');
+    assert.equal((await run(args, unexpected)).structuredContent.effect, 'applied');
+  }
+  assert.deepEqual(probes, [['/allowed/inside', 'scoped'], ['/other/outside', undefined]]);
+});
+
 test('lost receipt blocks writes until a read-only, matching final status is available', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'aap-recovery-test-'));
   let state = 'unknown';

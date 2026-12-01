@@ -1,6 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { normalizeLaneHeaders, resolveLaneHeaders } from './lane-headers.mjs';
+import { normalizeLaneHeaders, normalizeLaneUrlPrefixes, resolveLaneHeaders } from './lane-headers.mjs';
+
+test('scoped lane prefixes are canonical, explicit, and require headers', () => {
+  const laneHeaders = { 'x-lane': 'test' };
+  const presets = { test: { headers: laneHeaders, urlPrefixes: ['https://B.test:443/api/', 'http://a.test'] } };
+  assert.deepEqual(resolveLaneHeaders(presets, { lanePreset: 'test' }).urlPrefixes, ['http://a.test/', 'https://b.test/api/']);
+  assert.deepEqual(resolveLaneHeaders(presets, {
+    lanePreset: 'test', laneUrlPrefixes: ['https://target.test/', 'https://target.test'],
+  }).urlPrefixes, ['https://target.test/']);
+  assert.throws(() => resolveLaneHeaders({}, { laneUrlPrefixes: ['https://b.test/'] }), /require lane headers/);
+  for (const invalid of [[], ['*'], ['https://user:secret@b.test/'], ['https://b.test/?q=secret'],
+    ['https://b.test/#secret'], [' https://b.test/'], ['https://b.test\\/api/'], ['ftp://b.test/']]) {
+    assert.throws(() => normalizeLaneUrlPrefixes(invalid), error => !error.message.includes('secret'));
+  }
+});
 
 test('lane headers normalize one or multiple entries and only override matching preset values', () => {
   const presets = { story: { provider: 'ai-test', headers: { 'X-Lane': 'original', 'X-Keep': 'kept' } } };

@@ -4,7 +4,7 @@ import { mkdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
-import { maxLaneHeadersBytes, normalizeLaneHeaders } from './lane-headers.mjs';
+import { maxLaneHeadersBytes, maxLaneUrlPrefixesBytes, normalizeLaneHeaders, normalizeLaneUrlPrefixes } from './lane-headers.mjs';
 import { maxMockRoutesBytes, normalizeMockRoutes } from './mock-routes.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 import { recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
@@ -27,6 +27,7 @@ const tasks = new Map(), requests = new Map();
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 let paired, instance, closing = false, nextId = 0;
 let supportsLaneHeaders = false;
+let supportsLaneUrlPrefixes = false;
 let supportsMockRoutes = false;
 
 function send(message) {
@@ -224,6 +225,7 @@ async function handleNative(message) {
     if (instance || !/^[0-9a-f-]{36}$/.test(message.instance ?? '')) throw new Error('Invalid extension instance.');
     instance = message.instance;
     supportsLaneHeaders = message.laneHeaders === true;
+    supportsLaneUrlPrefixes = supportsLaneHeaders && message.laneUrlPrefixes === true;
     supportsMockRoutes = message.mockRoutes === true;
     for (const candidate of providers) {
       const candidateFiles = nativeFiles(configFile, candidate.name);
@@ -617,7 +619,7 @@ async function taskOptions(req) {
   if (req.headers['transfer-encoding']) throw new Error('A fixed-length task payload is required.');
   const size = Number(req.headers['content-length'] ?? 0);
   if (size === 0) return {};
-  const maxPayload = maxLaneHeadersBytes + maxMockRoutesBytes + 256;
+  const maxPayload = maxLaneHeadersBytes + maxLaneUrlPrefixesBytes + maxMockRoutesBytes + 256;
   if (req.headers['content-type'] !== 'application/json'
       || !Number.isSafeInteger(size) || size > maxPayload) {
     throw new Error('Unsupported or oversized task payload.');
@@ -627,9 +629,10 @@ async function taskOptions(req) {
     for await (const part of req) parts.push(part);
     const body = JSON.parse(Buffer.concat(parts).toString('utf8'));
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new Error();
-    const allowedKeys = new Set(['laneHeaders', 'mockRoutes', 'foreground', 'dialogPolicy', 'downloadDir']);
+    const allowedKeys = new Set(['laneHeaders', 'laneUrlPrefixes', 'mockRoutes', 'foreground', 'dialogPolicy', 'downloadDir']);
     if (Object.keys(body).some(k => !allowedKeys.has(k))) throw new Error();
     let laneHeaders;
+    let laneUrlPrefixes;
     let mockRoutes;
     let foreground = false;
     let dialogPolicy;
@@ -637,6 +640,10 @@ async function taskOptions(req) {
     if (body.laneHeaders !== undefined) {
       if (!supportsLaneHeaders) throw new Error('Lane headers unsupported by extension.');
       laneHeaders = normalizeLaneHeaders(body.laneHeaders);
+    }
+    if (body.laneUrlPrefixes !== undefined) {
+      if (!laneHeaders || !supportsLaneUrlPrefixes) throw new Error('Scoped lane headers require a compatible extension.');
+      laneUrlPrefixes = normalizeLaneUrlPrefixes(body.laneUrlPrefixes);
     }
     if (body.mockRoutes !== undefined) {
       if (!supportsMockRoutes) throw new Error('Mock routes unsupported by extension.');
@@ -656,7 +663,7 @@ async function taskOptions(req) {
       }
       downloadDir = body.downloadDir;
     }
-    return { laneHeaders, mockRoutes, foreground, dialogPolicy, downloadDir };
+    return { laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir };
   } catch (err) {
     throw new Error(err?.message || 'Invalid task payload.');
   }
@@ -671,6 +678,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'GET' && req.url === '/ready') {
       return reply(res, 200, { instance, provider: provider.name, protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
         ...(supportsLaneHeaders && { laneHeaders: true }),
+        ...(supportsLaneUrlPrefixes && { laneUrlPrefixes: true }),
         ...(supportsMockRoutes && { mockRoutes: true }) });
     }
     if (req.method === 'POST' && req.url === '/reload') {
@@ -682,12 +690,13 @@ const server = createServer(async (req, res) => {
       const binding = paired;
       if (tasks.size >= 100) return reply(res, 429, { error: 'Too many browser tasks.' });
       let laneHeaders;
+      let laneUrlPrefixes;
       let mockRoutes;
       let foreground = false;
       let dialogPolicy;
       let downloadDir;
       try {
-        ({ laneHeaders, mockRoutes, foreground = false, dialogPolicy, downloadDir } = await taskOptions(req));
+        ({ laneHeaders, laneUrlPrefixes, mockRoutes, foreground = false, dialogPolicy, downloadDir } = await taskOptions(req));
       } catch (error) {
         return reply(res, 400, { error: error.message });
       }
@@ -714,6 +723,7 @@ const server = createServer(async (req, res) => {
           ...(dialogPolicy && { dialogPolicy }),
           ...(downloadDir && { downloadDir }),
           ...(laneHeaders && { laneHeaders }),
+          ...(laneUrlPrefixes && { laneUrlPrefixes }),
           ...(mockRoutes && { mockRoutes }),
         });
         if (task.finish || task.detached) throw new Error('The Stagehand task was closed before opening.');

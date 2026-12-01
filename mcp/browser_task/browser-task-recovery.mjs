@@ -79,10 +79,10 @@ async function lastOperationEntry(file) {
   }
 }
 
-export async function openBrowserOperation(root, { goal, startUrl, session, provider, operation, laneHeaders, selectedSession }, trace) {
+export async function openBrowserOperation(root, { goal, startUrl, session, provider, operation, laneHeaders, laneUrlPrefixes, selectedSession }, trace) {
   const target = [startUrl, session ?? 'auto', provider ?? null];
   const key = hash(operation ? ['declared', operation.id] : ['implicit', goal, ...target]);
-  const lane = laneHeaders && ['lane', selectedSession ? [selectedSession.name, selectedSession.profileDirectoryName] : 'isolated', laneHeaders];
+  const lane = laneHeaders && ['lane', selectedSession ? [selectedSession.name, selectedSession.profileDirectoryName] : 'isolated', laneHeaders, ...(laneUrlPrefixes ? [laneUrlPrefixes] : [])];
   const binding = hash(operation ? [...target, goal, operation.statusUrl ?? null, ...(lane ? [lane] : [])] : target);
   const directory = path.join(root, 'operations');
   await mkdir(directory, { recursive: true, mode: 0o700 });

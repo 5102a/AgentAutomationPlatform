@@ -5,6 +5,8 @@ description: AAP（Agent Automation Platform）产品使用指南：当需要使
 
 # AAP 产品使用指南
 
+配对 Chrome 可用 `laneHeaders` 配合 `laneUrlPrefixes`，将泳道头限制到本次任务标签页的指定 HTTP(S) URL 前缀。预设中的对应字段为 `urlPrefixes`。该模式依赖支持 DNR 会话规则的 AAP 扩展和 Chrome 站点访问权限。
+
 本 Skill 面向**跨项目使用 AAP 产品**（CLI + 多项目 DAG 交付编排 + Browser MCP + Computer Use MCP + 自学习记忆 + 热更新体系），不涉及修改 AAP 平台源码。
 
 > **零重复原则**：具体子命令参数、可用工作流与输入 Schema 以实时 CLI 输出为准——新会话先执行 `aap capabilities --json`，任一命令域的详细参数直接查 `aap <命令域> --help`（全局入口 `aap --help`），本文档只沉淀 SOP、选型路由、边界与防踩坑纪律。

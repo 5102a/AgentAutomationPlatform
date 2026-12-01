@@ -1,6 +1,17 @@
 const HOST = 'com.aap.stagehand';
 const GROUP_TITLE = 'AAP';
 const tabs = new Map();
+const firstScopedRuleId = 1_000_000_000;
+let nextScopedRuleId = firstScopedRuleId;
+const dnr = chrome.declarativeNetRequest;
+// Session rules outlive a service worker restart, but the task map does not.
+const scopedRulesReady = (async () => {
+  if (!dnr) return false;
+  const rules = await dnr.getSessionRules();
+  const removeRuleIds = rules.filter(rule => rule.id >= firstScopedRuleId).map(rule => rule.id);
+  if (removeRuleIds.length) await dnr.updateSessionRules({ removeRuleIds });
+  return true;
+})().catch(() => false);
 let native, state = { message: '正在连接本机 AAP…' };
 let handshake;
 let identityPromise;
@@ -96,6 +107,40 @@ async function installLaneHeaders(target, headers) {
   await chrome.debugger.sendCommand(target, 'Target.setAutoAttach', laneAutoAttach);
 }
 
+function installScopedLaneHeaders(tab, tabId) {
+  if (tab.closing) throw new Error('The scoped lane task is closing.');
+  const existing = tab.scopedInstalls.get(tabId);
+  if (existing) return existing;
+  const requestHeaders = Object.entries(tab.laneHeaders).map(([header, value]) => ({
+    header, value, operation: 'set',
+  }));
+  const addRules = tab.laneUrlPrefixes.map(prefix => ({
+    id: nextScopedRuleId++,
+    action: { type: 'modifyHeaders', requestHeaders },
+    condition: {
+      tabIds: [tabId],
+      // An implicit resource filter omits main-frame navigation.
+      excludedResourceTypes: ['websocket'],
+      regexFilter: '^' + prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'),
+      isUrlFilterCaseSensitive: true,
+    },
+  }));
+  const installation = (async () => {
+    if (!await scopedRulesReady || !await chrome.permissions.contains({ origins: ['<all_urls>'] })) {
+      throw new Error('Scoped lane headers require Chrome access to all sites.');
+    }
+    if (tab.closing) throw new Error('The scoped lane task is closing.');
+    try {
+      await dnr.updateSessionRules({ addRules });
+    } catch {
+      throw new Error('Chrome could not register the scoped lane rules.');
+    }
+    return addRules.map(rule => rule.id);
+  })();
+  tab.scopedInstalls.set(tabId, installation);
+  return installation;
+}
+
 async function installPausedServiceWorkerLane(target, headers, resume) {
   // Chrome can defer both Network replies until this Service Worker resumes.
   const networkReady = Promise.all([
@@ -133,10 +178,20 @@ function closeTab(task, keepOpen = false) {
     try {
       await tab.created.catch(() => {});
       if (tab.id === undefined) return;
+      if (tab.laneUrlPrefixes) {
+        try {
+          const installs = await Promise.allSettled(tab.scopedInstalls.values());
+          const removeRuleIds = installs.flatMap(item => item.status === 'fulfilled' ? item.value : []);
+          if (removeRuleIds.length) await dnr.updateSessionRules({ removeRuleIds });
+        } catch {
+          await removeTaskTabs(tab);
+          throw new Error('Could not verify scoped lane rule cleanup.');
+        }
+      }
       const attachedList = [...(tab.attachedTabs ?? [tab.id])];
       if (tab.keepOpen) {
         try {
-          if (tab.laneHeaders) {
+          if (tab.laneHeaders && !tab.laneUrlPrefixes) {
             await Promise.allSettled([...tab.children.values()].map(child => child.installing));
             for (const tid of attachedList) {
               await Promise.all([undefined, ...tab.children.keys()].map(async sessionId => {
@@ -197,10 +252,11 @@ function connect() {
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
       resolve();
     });
-    void identity().then(data => {
+    void Promise.all([identity(), scopedRulesReady]).then(([data, scopedLanes]) => {
       if (native === port) port.postMessage({
         type: 'hello', ...data,
         laneHeaders: true, mockRoutes: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true,
+        ...(scopedLanes && { laneUrlPrefixes: true }),
       });
     });
   });
@@ -225,7 +281,9 @@ async function attachTaskTab(tab, tabId) {
       downloadPath: tab.downloadDir,
     }).catch(() => {});
   }
-  if (tab.laneHeaders) {
+  if (tab.laneUrlPrefixes) {
+    await installScopedLaneHeaders(tab, tabId);
+  } else if (tab.laneHeaders) {
     try { await installLaneHeaders({ tabId }, tab.laneHeaders); }
     catch { throw new Error('Could not configure lane headers for the paired task tab.'); }
   }
@@ -283,7 +341,7 @@ async function nudgeFrameForCapture(target, method, params) {
     await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', restore).catch(() => {});
   };
 }
-async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText }) {
+async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText }) {
   try {
     let result = {};
     if (op === 'open') {
@@ -294,6 +352,8 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         popups: new Set(),
         attachedTabs: new Set(),
         laneHeaders,
+        laneUrlPrefixes,
+        scopedInstalls: new Map(),
         mockRoutes,
         foreground: isForeground,
         dialogPolicy: dialogPolicy === 'dismiss' ? 'dismiss' : 'accept',
@@ -423,14 +483,25 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       if (!mainInfo) throw new Error('Main task tab no longer exists.');
       const created = await chrome.tabs.create({
         windowId: mainInfo.windowId,
-        url: requestedUrl || 'about:blank',
+        url: tab.laneUrlPrefixes ? 'about:blank' : requestedUrl || 'about:blank',
         active: Boolean(tab.foreground),
         openerTabId: tab.id,
       });
       if (created?.id === undefined) throw new Error('Could not open child tab.');
       tab.popups.add(created.id);
       if (created.windowId !== undefined) void groupTaskTab(created.id, created.windowId);
-      result = { tabId: created.id, url: created.url || created.pendingUrl || requestedUrl || '', title: created.title || '' };
+      let opened = created;
+      if (tab.laneUrlPrefixes) {
+        try {
+          await installScopedLaneHeaders(tab, created.id);
+          if (tab.closing) throw new Error('The scoped lane task is closing.');
+          if (requestedUrl) opened = await chrome.tabs.update(created.id, { url: requestedUrl });
+        } catch (error) {
+          await chrome.tabs.remove(created.id);
+          throw error;
+        }
+      }
+      result = { tabId: created.id, url: opened?.url || opened?.pendingUrl || requestedUrl || '', title: opened?.title || '' };
     } else if (op === 'set_dialog_handler') {
       const tab = tabs.get(task);
       if (!tab || tab.closing) throw new Error('Task tab session is unavailable');
@@ -447,7 +518,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       }
       const targetTabId = tab.activeTabId ?? tab.id;
       if ((method !== 'Page.bringToFront' || tab.foreground)
-          && !(tab.laneHeaders && (method === 'Target.setAutoAttach' || method === 'Network.disable'))) {
+          && !(tab.laneHeaders && !tab.laneUrlPrefixes && (method === 'Target.setAutoAttach' || method === 'Network.disable'))) {
         let cmdParams = params ? { ...params } : {};
         if (method === 'Page.captureScreenshot' && Number.isInteger(tab.windowId)
             && typeof chrome.windows?.get === 'function' && typeof chrome.windows?.update === 'function') {
@@ -570,7 +641,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
           params: {
             url: reqUrl,
             method: reqMethod,
-            headers: params.request?.headers || {},
+            headers: withoutLaneHeaders(params.request?.headers || {}, tab.laneHeaders ?? {}),
             ...(typeof params.request?.postData === 'string' ? { postData: params.request.postData.slice(0, 4096) } : {}),
             matchedPattern: matched.urlPattern,
             status: matched.failReason ? 0 : (matched.status ?? 200),
@@ -619,10 +690,11 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     if (method === 'Target.attachedToTarget') {
       const { targetInfo, waitingForDebugger } = params;
       const type = targetInfo?.type;
-      if (tab.laneHeaders && (!laneChildTypes.has(type) || typeof waitingForDebugger !== 'boolean')) break;
+      const legacyLane = tab.laneHeaders && !tab.laneUrlPrefixes;
+      if (legacyLane && (!laneChildTypes.has(type) || typeof waitingForDebugger !== 'boolean')) break;
       const child = { parent: sessionId };
       tab.children.set(params.sessionId, child);
-      if (tab.laneHeaders) {
+      if (legacyLane) {
         const target = sessionTarget(tabId, params.sessionId);
         const resume = () => {
           if (tab.children.has(params.sessionId)) return chrome.debugger.sendCommand(target, 'Runtime.runIfWaitingForDebugger');

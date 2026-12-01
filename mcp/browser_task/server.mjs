@@ -128,8 +128,9 @@ server.registerTool('browser_task', {
     downloadDir: z.string().max(512).optional().describe('Optional absolute directory where browser downloads are saved for verification.'),
     session: z.enum(['auto', 'isolated', 'existing']).optional().describe('Reuse the registered login session for this site, or request an isolated browser.'),
     provider: z.string().max(100).optional().describe('Name of the registered browser profile to reuse when explicitly requested.'),
-    lanePreset: z.string().trim().min(1).max(120).optional().describe('Name of a lane preset in local.json. Headers apply to requests across sites in this task session.'),
+    lanePreset: z.string().trim().min(1).max(120).optional().describe('Name of a lane preset in local.json.'),
     laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('HTTP headers for this task only, overriding preset headers with the same name. Use non-secret routing values.'),
+    laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Absolute HTTP(S) URL prefixes for scoped lane headers in a paired Chrome task.'),
     mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Task-scoped API response mocks intercepted via CDP Fetch (supports delayMs and failReason). Useful when frontend is ready before backend.'),
     keepOpen: z.boolean().optional().describe('Keep the tabs opened for this task after it ends. Defaults to false.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory where lossless PNG screenshots and annotated bug captures are saved.'),
@@ -209,15 +210,15 @@ function checkedTask(args, extra, options) {
   const budget = estimateTaskBudget({ goal: args.goal, timeoutMs: args.timeoutMs });
   return runBrowserTaskWithinDeadline(recoveryRoot,
     (trace, guard, signal) => runBrowserTask(args, { ...extra, signal }, { ...options, trace, guard }),
-    options?.laneHeaders || options?.mockRoutes ? { ...args, laneHeaders: options.laneHeaders, selectedSession: options.selected } : args,
+    options?.laneHeaders || options?.mockRoutes ? { ...args, laneHeaders: options.laneHeaders, laneUrlPrefixes: options.laneUrlPrefixes, selectedSession: options.selected } : args,
     AbortSignal.any([extra.signal, tasks.signal]), budget);
 }
 
-async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRoutes, ...args }, extra) {
+async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, ...args }, extra) {
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   let lane;
   try {
-    lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders });
+    lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
   } catch (error) {
     return failedBrowserTask(browserFailure('INVALID_LANE_HEADERS', 'input', error.message,
       'agent', 'Check the selected preset and task headers.'));
@@ -232,6 +233,10 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
     }
   }
   const effectiveParallel = resolveEffectiveParallel(args, parallel, latestConfig);
+  if (lane.urlPrefixes && (args.session === 'isolated' || effectiveParallel?.readOnlyGoal)) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input',
+      'Scoped lane headers require paired Chrome for all phases.', 'agent', 'Use an existing Chrome Profile without isolated read preparation.'));
+  }
   let laneOptions;
   if (lane.headers || normalizedMockRoutes) {
     let selected = null;
@@ -244,7 +249,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
       // lane / mock 分支同样要走探活回退：带 mockRoutes 的任务此前只要默认 Profile 关窗
       // 就直接报 AUTH_OR_PROFILE_REQUIRED，而另一个 Profile 明明可用。
       const choice = await selectReachableSession(
-        args.startUrl, args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [], [],
+        args.startUrl, lane.urlPrefixes ? 'existing' : args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [], [],
         candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
       );
       selected = choice.session;
@@ -254,6 +259,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
     }
     laneOptions = {
       ...(lane.headers && { laneHeaders: lane.headers }),
+      ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
       ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
       selected,
       ...(fellBackFrom && { failoverFrom: fellBackFrom }),
@@ -309,7 +315,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, mockRo
       const replicaLaneOptions = laneOptions
         ? (readOnlyGoal
             ? { laneHeaders: laneOptions.laneHeaders, selected: null }
-            : { laneHeaders: laneOptions.laneHeaders, mockRoutes: laneOptions.mockRoutes, selected: laneOptions.selected })
+            : { laneHeaders: laneOptions.laneHeaders, mockRoutes: laneOptions.mockRoutes, laneUrlPrefixes: laneOptions.laneUrlPrefixes, selected: laneOptions.selected })
         : undefined;
       return runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, {
         readOnly: true, progress, trace, ...replicaLaneOptions,
@@ -352,7 +358,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, visible, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, mockRoutes, selected, failoverFrom } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, visible, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   if (failoverFrom) {
@@ -440,6 +446,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     await mkdir(resolvedDownloadDir, { recursive: true });
     const resolvedRecordVideo = normalizeRecordVideo(recordVideo, path.join(path.dirname(configFile), 'recordings'));
     const effectiveViewport = viewport || resolvedRecordVideo?.targetViewport;
+    if (laneUrlPrefixes && !selected) throw new Error('Scoped lane headers require paired Chrome.');
     if (!selected && (visible || foreground || keepOpen)) throw new Error('Viewing or keeping a task tab requires an already paired Chrome Profile. Isolated sessions run headlessly.');
     if (selected && selected.transport !== 'stagehand-native') throw new Error('Background automation requires AAP Stagehand Runtime pairing for this Chrome Profile.');
     const effectiveForeground = foreground || guideMode === 'copilot';
@@ -455,6 +462,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       ...(effectiveViewport && { viewport: effectiveViewport }),
       ...(colorScheme && { colorScheme }),
       ...(laneHeaders && { laneHeaders }),
+      ...(laneUrlPrefixes && { laneUrlPrefixes }),
       ...(mockRoutes && { mockRoutes }),
     } : null;
     await notify(existing ? 'Connecting to Chrome provider ' + existing.name : 'Starting a headless Chrome session');
@@ -690,7 +698,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       : infrastructureError
         ? infrastructureError
         : !signal.aborted && error?.code === 'LANE_RUNTIME_UNAVAILABLE'
-        ? browserFailure('LANE_RUNTIME_UNAVAILABLE', 'profile', 'The paired browser runtime does not support lane headers.',
+        ? browserFailure('LANE_RUNTIME_UNAVAILABLE', 'profile', message,
           'human', 'Update the AAP extension and native host for the paired Profile and reconnect.')
       : blocked ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
         'human', gateMessages[blocked])
