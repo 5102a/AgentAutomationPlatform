@@ -593,8 +593,13 @@ export function createStagehandPairedBrowser(config, signal) {
             wait.textGone && `text to disappear: ${JSON.stringify(String(wait.textGone).slice(0, 80))}`,
             wait.selector && `selector to be visible: ${JSON.stringify(String(wait.selector).slice(0, 120))}`,
           ].filter(Boolean).join(' AND ');
-          const currentUrl = await currentUrl(page).catch(() => '');
-          throw new Error(`WAIT_TIMEOUT: waited ${waited} for ${conditions || 'the condition'}, but it never became true on ${currentUrl || 'the current page'}. Re-read the page before waiting again; the flow may have gone down a different path.`);
+          // 这里曾写 const currentUrl = await currentUrl(page)：
+          // 同名声明在同一作用域内会遮蔽外层函数，右侧求值时变量仍处于
+          // 暂时性死区，必然抛 "Cannot access 'currentUrl' before initialization"。
+          // 也就是说 WAIT_TIMEOUT 这条诊断路径从来没成功输出过，
+          // 调用方看到的始终是一个莫名的 TDZ 错误，而不是"等什么条件超时了"。
+          const observedUrl = await currentUrl(page).catch(() => '');
+          throw new Error(`WAIT_TIMEOUT: waited ${waited} for ${conditions || 'the condition'}, but it never became true on ${observedUrl || 'the current page'}. Re-read the page before waiting again; the flow may have gone down a different path.`);
         }
       }
       const snap = await takeSnapshot(page);
