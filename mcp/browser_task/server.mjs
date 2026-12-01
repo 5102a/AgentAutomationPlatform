@@ -2,7 +2,7 @@ import { query } from '@anthropic-ai/claude-agent-sdk';
 import { browserTaskSystemPrompt } from './browser-task-prompt.mjs';
 import { readReplicaConflicts, resolveEffectiveParallel, runReadReplicas } from './browser-task-parallel.mjs';
 import { appendBrowserTraceIndex, browserFailure, createBrowserTrace, listBrowserTraces, readBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
-import { failedBrowserTask, runBrowserTaskWithinDeadline } from './browser-task-execution.mjs';
+import { failedBrowserTask, runBrowserTaskWithinDeadline, verifyDownloadArtifacts } from './browser-task-execution.mjs';
 import {
   buildBaseEnv,
   compactSnapshot,
@@ -125,7 +125,7 @@ server.registerTool('browser_task', {
     dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native alert/confirm/prompt/beforeunload dialogs (default "accept").'),
     viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag (e.g. {width:390,height:844,mobile:true}).'),
     colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
-    downloadDir: z.string().max(512).optional().describe('Optional absolute directory where browser downloads are saved for verification.'),
+    downloadDir: z.string().max(512).optional().describe('Optional absolute directory for browser downloads. For paired Chrome, AAP verifies observed downloads in this directory before reporting delivery.'),
     session: z.enum(['auto', 'isolated', 'existing']).optional().describe('Reuse the registered login session for this site, or request an isolated browser.'),
     provider: z.string().max(100).optional().describe('Name of the registered browser profile to reuse when explicitly requested.'),
     lanePreset: z.string().trim().min(1).max(120).optional().describe('Name of a lane preset in local.json.'),
@@ -362,6 +362,7 @@ function profileUnavailable(traceId) {
 
 async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, visible, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
+  const startedAt = Date.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
   if (failoverFrom) {
     await trace?.record('provider_failover', { from: failoverFrom, to: selected?.name ?? null }).catch(() => {});
@@ -643,6 +644,12 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const findings = parsedOutput.findings;
     const screenshots = browser.screenshots?.() ?? [];
     const diagnostics = compactDiagnostics(await browser.diagnostics?.());
+    if (existing && downloadDir?.trim() && diagnostics?.downloads?.length
+        && !await verifyDownloadArtifacts(resolvedDownloadDir, diagnostics.downloads, startedAt, signal)) {
+      throw Object.assign(new Error('An observed browser download could not be verified in the requested directory.'), {
+        code: 'DOWNLOAD_ARTIFACT_UNVERIFIED',
+      });
+    }
     const browserTimings = browser.timings?.();
     const modelTimings = proxy.timings();
     const tCleanup = performance.now();
@@ -731,6 +738,9 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         : !signal.aborted && error?.code === 'LANE_RUNTIME_UNAVAILABLE'
         ? browserFailure('LANE_RUNTIME_UNAVAILABLE', 'profile', message,
           'human', 'Update the AAP extension and native host for the paired Profile and reconnect.')
+      : !signal.aborted && error?.code === 'DOWNLOAD_ARTIFACT_UNVERIFIED'
+        ? browserFailure(error.code, 'browser', message, 'human',
+          'Check Chrome’s download history for this task and verify the actual file location before repeating the download.', 'unknown')
       : blocked ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
         'human', gateMessages[blocked])
       : auth ? browserFailure('AUTH_OR_PROFILE_REQUIRED', stage, 'The browser or model session requires login, valid credentials or pairing.',

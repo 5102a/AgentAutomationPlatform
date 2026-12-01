@@ -1,5 +1,9 @@
 import assert from 'node:assert/strict';
-import { readFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { failedBrowserTask, runCheckedBrowserTask, verifyDownloadArtifacts } from './browser-task-execution.mjs';
+import { browserFailure } from './browser-task-recovery.mjs';
 import { test } from 'node:test';
 
 /**
@@ -36,4 +40,33 @@ test('日志类错误才升级为人工处理', () => {
   assert.ok(idx > 0);
   const tail = source.slice(idx, idx + 400);
   assert.match(tail, /'human'/, '日志类错误仍应升级人工');
+});
+
+test('download receipt only accepts new, finalized files in the requested directory', async t => {
+  const directory = await mkdtemp(path.join(tmpdir(), 'aap-download-proof-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const existing = path.join(directory, 'report.csv');
+  await writeFile(existing, 'old');
+  await utimes(existing, new Date(0), new Date(0));
+  const startedAt = Date.now();
+  await writeFile(path.join(directory, 'report.csv.crdownload'), 'partial');
+  const download = { suggestedFilename: 'report.csv', state: 'inProgress' };
+  assert.equal(await verifyDownloadArtifacts(directory, [download], startedAt, AbortSignal.timeout(4000)), false);
+  await writeFile(path.join(directory, 'report (1).csv'), 'done');
+  assert.equal(await verifyDownloadArtifacts(directory, [download], startedAt, AbortSignal.timeout(4000)), true);
+  assert.equal(await verifyDownloadArtifacts(directory, [{...download, state:'canceled'}], startedAt, AbortSignal.timeout(4000)), false);
+});
+
+test('download delivery failure is retained when the preceding action needs reconciliation', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-download-recovery-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = AbortSignal.timeout(4000);
+  const detail = browserFailure('DOWNLOAD_ARTIFACT_UNVERIFIED', 'browser', 'Missing file', 'human', 'Verify the file before retrying.', 'unknown');
+  const task = { goal: 'Export test CSV', startUrl: 'https://example.test/' };
+  const result = await runCheckedBrowserTask(root, async (trace, guard) => {
+    await guard.callTool('run', {actions:[{op:'click',id:'0-1'}]}, async () => ({content:[{type:'text',text:'Clicked'}]}));
+    return failedBrowserTask(detail, trace.id, { tabCleanup: { status: 'closed' } });
+  }, task, signal);
+  assert.equal(result.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.deepEqual(result.structuredContent.deliveryError, detail);
 });

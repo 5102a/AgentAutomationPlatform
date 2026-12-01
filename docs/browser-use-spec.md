@@ -31,6 +31,8 @@
 - **只读模式（`mode: "readonly"` 或只读并发副本）**：拦截写动作与非 GET/HEAD 网络请求，防止误点触发业务副作用，并天然支持多副本并行验证（`race` / `verify` / `auto`）。
 - **交互/写模式（`mode: "interactive"` / `auto`）**：派发前执行元素身份防漂移校验；声明 `operation: { id, statusUrl }` 的受保护业务写强制单步派发、意图落盘、权威只读对账与跨重启锁保护。
 
+配对 Chrome 任务指定 `downloadDir` 时，AAP 会核验观察到的下载是否在该目录生成新文件。无法确认时，任务报告 `DOWNLOAD_ARTIFACT_UNVERIFIED`。若此前的操作需要对账，下载原因随 `RECONCILIATION_REQUIRED` 的 `deliveryError` 返回。
+
 ### 4. 抗干扰与自愈能力
 - **非破坏性干扰自愈**：面对人为误触、短暂弹层遮挡、页面滚动偏移或 DOM 异步重渲染导致的 `SNAPSHOT_CHANGED` / 0-dispatched `TARGET_IDENTITY_CHANGED` / 元素短时不可见，工具层自动滚入视口并允许 Agent 刷新快照、回正路由后继续执行，不误锁任务。
 - **SPA 提交容错**：`press`（如 `Enter`）在 `keydown` 已送达目标元素并触发前端框架立即卸载输入框时，不再将紧随的 `keyup` 误判为目标偏移。
@@ -58,3 +60,5 @@
      - **只读 DOM/样式查询与轻量走查**：`query({ selector, includeShadow, includeStyles })` 支持盒模型/溢出/颜色对比度检测，配合 `annotate`（支持 ID / CSS selector / box）完成前端明显缺陷标注截图（允许 95%–99% 设计稿渲染容差）。
 
 五轮对抗回归的基线、实机结果和已知缺口见[验收回执](evidence/browser-adversarial-2026-12-01.json)。
+
+[20 轮真实模型任务回执](evidence/browser-task-convergence-2026-12-01.json)按最终交付判定结果，记录了重复场景及配对 Chrome 下载目录缺口。

@@ -1,3 +1,6 @@
+import { readdir, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import {
   browserFailure, createBrowserTrace, openBrowserOperation, readOperationStatus, safeTraceUrl,
 } from './browser-task-recovery.mjs';
@@ -6,6 +9,30 @@ import { guardBrowserTools } from './browser-task-guard.mjs';
 export function failedBrowserTask(error, traceId, fields = {}) {
   const structuredContent = { ...fields, traceId, error };
   return { isError: true, structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] };
+}
+
+export async function verifyDownloadArtifacts(directory, downloads, startedAt, signal) {
+  if (downloads.some(item => item.state === 'canceled')) return false;
+  const pending = downloads.map(item => item.suggestedFilename);
+  const deadline = performance.now() + 2_000;
+  do {
+    signal.throwIfAborted();
+    const entries = await readdir(directory, { withFileTypes: true });
+    const files = await Promise.all(entries.filter(entry => entry.isFile() && !entry.name.endsWith('.crdownload'))
+      .map(async entry => ({ name: entry.name, mtime: (await stat(path.join(directory, entry.name)).catch(() => null))?.mtimeMs })));
+    const available = new Set(files.filter(file => file.mtime >= startedAt).map(file => file.name));
+    const unmatched = pending.filter(name => {
+      if (typeof name !== 'string' || !name || /[\\/]/.test(name)) return true;
+      const sameName = [...available].find(file => file === name)
+        ?? [...available].find(file => file.replace(/ \(\d+\)(?=\.[^.]+$|$)/, '') === name);
+      if (!sameName) return true;
+      available.delete(sameName);
+      return false;
+    });
+    if (!unmatched.length) return true;
+    if (performance.now() >= deadline) return false;
+    await delay(200, undefined, { signal });
+  } while (true);
 }
 
 export async function runBrowserTaskWithinDeadline(root, run, args, signal, budget) {
@@ -162,14 +189,19 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     guard = guardBrowserTools(trace, ledger, operation, signal, statusHeaders, { readOnlyMode: args.mode === 'readonly' || args.guideMode === 'copilot' });
     const result = await run(trace, guard);
     await guard.settled();
-    if (ledger.last()?.state === 'applied' && operation) return reconciled(result.isError ? undefined : result);
+    const deliveryError = result.structuredContent?.error?.code === 'DOWNLOAD_ARTIFACT_UNVERIFIED'
+      ? result.structuredContent.error : undefined;
+    if (ledger.last()?.state === 'applied' && operation) {
+      if (deliveryError) return fail({ ...deliveryError, effect: 'applied' });
+      return reconciled(result.isError ? undefined : result);
+    }
     if (guard.dispatched() && result.structuredContent?.tabCleanup?.status === 'unverified') {
       await ledger.set('cleanup_unverified');
       return await unresolved({ reason: 'CLEANUP_NOT_CONFIRMED' }, { tabCleanup: { status: 'unverified' } });
     }
     if (guard.uncertain() || (result.isError && guard.dispatched())) {
       const { tabCleanup, budget } = result.structuredContent ?? {};
-      return await unresolved(undefined, { tabCleanup, budget });
+      return await unresolved(undefined, { tabCleanup, budget, ...(deliveryError && { deliveryError }) });
     }
     if (result.isError) return result;
     if (operation && guard.dispatched()) {

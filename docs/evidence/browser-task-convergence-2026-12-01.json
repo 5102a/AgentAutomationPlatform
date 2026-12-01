@@ -1,0 +1,599 @@
+{
+  "date": "2026-12-01",
+  "baseline": "027c058216a0c8c076fe46d31a698518f65c2053",
+  "candidate": {
+    "branch": "codex/browser-adversarial",
+    "browserMcpVersion": "1.4.28"
+  },
+  "environment": {
+    "os": "Windows",
+    "node": "26.13.1",
+    "chrome": "paired AI Profile 1",
+    "model": "deepseek-v4.1-flash",
+    "gateway": "installed Browser Use model route",
+    "browserSite": "local synthetic pages",
+    "serial": true
+  },
+  "acceptance": "One MCP browser_task call per round with a full user goal. Pass requires outcome-specific evidence, including actual on-disk artifacts where requested. A recovered inner tool error is not a failed delivery.",
+  "cases": [
+    {
+      "id": "release-table",
+      "route": "/static-summary",
+      "checks": "4 条发布清单记录及正确的 3 个可发布模块"
+    },
+    {
+      "id": "change-request",
+      "route": "/composite-release-desk",
+      "checks": "实际发生查找和工单操作，最高延迟的异常服务与受理回执一致"
+    },
+    {
+      "id": "tab-approval",
+      "route": "/multi-tab-main",
+      "checks": "在两个任务标签间切换，返回实际审批码和审批通过回执"
+    },
+    {
+      "id": "chart-evidence",
+      "route": "/canvas-svg-chart",
+      "checks": "切换 Q3 后返回营收，验收目录中存在真实画布区域 PNG"
+    },
+    {
+      "id": "file-exchange",
+      "route": "/upload-download",
+      "checks": "上传文件首行、导出名、指定目录中的实际 CSV 三项均需要验证"
+    },
+    {
+      "id": "virtual-review",
+      "route": "/modern-virtual-richtext",
+      "checks": "选中第 120 项、用实际识别码填写、按键形成标签，提交后得到评审回执"
+    },
+    {
+      "id": "enterprise-release",
+      "route": "/composite-enterprise-e2e",
+      "checks": "长列表和跨文档表单完成批次配置，同步放行回执及至少 2 项标注 PNG"
+    },
+    {
+      "id": "tab-message",
+      "route": "/cross-tab-bus-main",
+      "checks": "返回子页 ACK、主页面收到的内容和两个标签页切换证据"
+    },
+    {
+      "id": "long-page",
+      "route": "/responsive-dark-long",
+      "checks": "返回底部校验码，并保存带 fullPage 标记且覆盖长页尺寸的有效 PNG"
+    },
+    {
+      "id": "action-recording",
+      "route": "/modern-motion-stability",
+      "checks": "审批回执、至少两帧的实际录屏和有效区域 PNG 齐全"
+    }
+  ],
+  "overview": {
+    "passed": 17,
+    "total": 20,
+    "blockingFailures": [
+      5,
+      11,
+      16
+    ],
+    "recoveredToolErrors": 10
+  },
+  "comparableCohorts": [
+    {
+      "phase": "baseline",
+      "rounds": [
+        5,
+        6,
+        7,
+        9,
+        10
+      ],
+      "passed": 4,
+      "total": 5,
+      "blockingFailures": [
+        5
+      ],
+      "recoveredToolErrors": 4
+    },
+    {
+      "phase": "download directory verification",
+      "rounds": [
+        11,
+        12,
+        13,
+        14,
+        15
+      ],
+      "passed": 4,
+      "total": 5,
+      "blockingFailures": [
+        11
+      ],
+      "recoveredToolErrors": 1
+    },
+    {
+      "phase": "verification with preserved reconciliation detail",
+      "rounds": [
+        16,
+        17,
+        18,
+        19,
+        20
+      ],
+      "passed": 4,
+      "total": 5,
+      "blockingFailures": [
+        16
+      ],
+      "recoveredToolErrors": 3
+    }
+  ],
+  "downloadEvidence": [
+    {
+      "round": 5,
+      "actualDirectory": "Chrome default Downloads",
+      "expectedDirectoryFileCount": 0,
+      "bytes": 37,
+      "ownedTestFileRemovedFromDownloads": true
+    },
+    {
+      "round": 11,
+      "actualDirectory": "Chrome default Downloads",
+      "expectedDirectoryFileCount": 0,
+      "bytes": 37,
+      "ownedTestFileRemovedFromDownloads": true
+    },
+    {
+      "round": 16,
+      "actualDirectory": "Chrome default Downloads",
+      "expectedDirectoryFileCount": 0,
+      "bytes": 37,
+      "ownedTestFileRemovedFromDownloads": true
+    }
+  ],
+  "conclusion": "Artifact false-success was eliminated on retest. The paired profile still saved the CSV to the default directory in all three runs, so that delivery failure did not converge.",
+  "limits": [
+    "Only the stated 10 task flows in this Windows Chrome profile were exercised.",
+    "External production websites and other platform installations were outside this comparison.",
+    "The Chrome download routing cause remains unconfirmed on the installed extension."
+  ],
+  "rounds": [
+    {
+      "round": 1,
+      "case": "release-table",
+      "ok": true,
+      "traceId": "bdc881fb-2aef-42a4-9b50-5ad820bd3a8b",
+      "elapsedMs": 8946,
+      "modelRequests": 2,
+      "tabCleanup": "closed",
+      "browserTools": 1
+    },
+    {
+      "round": 2,
+      "case": "change-request",
+      "ok": true,
+      "traceId": "35e5f814-adf7-4a83-8590-46a8b41ddfd0",
+      "elapsedMs": 37805,
+      "modelRequests": 9,
+      "tabCleanup": "closed",
+      "browserTools": 8,
+      "stepsWithErrors": [
+        {
+          "tool": "run",
+          "error": "TARGET_IDENTITY_CHANGED",
+          "durationMs": 2654,
+          "detail": "TARGET_IDENTITY_CHANGED (1 actions dispatched): Snapshot ID \"0-3\" no longer matches its business target. Take a fresh snapshot."
+        }
+      ]
+    },
+    {
+      "round": 3,
+      "case": "tab-approval",
+      "ok": true,
+      "traceId": "3033a183-bb04-4cb8-a159-e80cd51e4290",
+      "elapsedMs": 24533,
+      "modelRequests": 7,
+      "tabCleanup": "closed",
+      "browserTools": 6
+    },
+    {
+      "round": 4,
+      "case": "chart-evidence",
+      "ok": true,
+      "traceId": "6d711e75-bd08-405f-9a75-135a44b0df64",
+      "elapsedMs": 10357,
+      "modelRequests": 3,
+      "tabCleanup": "closed",
+      "browserTools": 2,
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 13967,
+          "width": 724,
+          "height": 284
+        }
+      ]
+    },
+    {
+      "round": 5,
+      "case": "file-exchange",
+      "ok": false,
+      "traceId": "714a74d2-4a65-4409-8708-42ea8240d17c",
+      "elapsedMs": 10361,
+      "modelRequests": 3,
+      "tabCleanup": "closed",
+      "browserTools": 2,
+      "error": "ACCEPTANCE_MISMATCH"
+    },
+    {
+      "round": 6,
+      "case": "virtual-review",
+      "ok": true,
+      "traceId": "22b8a653-3822-4f62-bf33-3b3e428a62d7",
+      "elapsedMs": 68874,
+      "modelRequests": 22,
+      "tabCleanup": "closed",
+      "browserTools": 25,
+      "stepsWithErrors": [
+        {
+          "tool": "run",
+          "error": "TARGET_IDENTITY_CHANGED",
+          "durationMs": 364,
+          "detail": "TARGET_IDENTITY_CHANGED (2 actions dispatched): Snapshot ID \"0-90\" no longer matches its business target. Take a fresh snapshot."
+        }
+      ],
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 57391,
+          "width": 2000,
+          "height": 500
+        }
+      ]
+    },
+    {
+      "round": 7,
+      "case": "enterprise-release",
+      "ok": true,
+      "traceId": "8d7180b8-3139-40cc-a60c-6676864d1ba7",
+      "elapsedMs": 34339,
+      "modelRequests": 11,
+      "tabCleanup": "closed",
+      "browserTools": 10,
+      "stepsWithErrors": [
+        {
+          "tool": "annotate",
+          "error": "BROWSER_TOOL_FAILED",
+          "durationMs": 10,
+          "detail": "No annotation targets were visible in the viewport."
+        },
+        {
+          "tool": "annotate",
+          "error": "BROWSER_TOOL_FAILED",
+          "durationMs": 4,
+          "detail": "Snapshot ID \"1-219\" is missing or stale. Take a new snapshot first."
+        }
+      ],
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 197112,
+          "width": 3840,
+          "height": 1710
+        }
+      ]
+    },
+    {
+      "round": 8,
+      "case": "tab-message",
+      "ok": true,
+      "traceId": "65030d5f-8ead-4bb3-8097-7b46f2f90d7e",
+      "elapsedMs": 25568,
+      "modelRequests": 9,
+      "tabCleanup": "closed",
+      "browserTools": 8,
+      "stepsWithErrors": [
+        {
+          "tool": "run",
+          "error": "BROWSER_TOOL_FAILED",
+          "durationMs": 5,
+          "detail": "That ID is not a current authorized page link. Read the current page or use the appropriate UI action."
+        }
+      ]
+    },
+    {
+      "round": 9,
+      "case": "long-page",
+      "ok": true,
+      "traceId": "a3d7112f-e556-47ab-ae0f-2a5d17ac76fc",
+      "elapsedMs": 9989,
+      "modelRequests": 2,
+      "tabCleanup": "closed",
+      "browserTools": 1,
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 136930,
+          "width": 3810,
+          "height": 3620
+        }
+      ]
+    },
+    {
+      "round": 10,
+      "case": "action-recording",
+      "ok": true,
+      "traceId": "e7e1b423-9908-41c2-9873-b86ffa5a4b59",
+      "elapsedMs": 42423,
+      "modelRequests": 9,
+      "tabCleanup": "closed",
+      "browserTools": 7,
+      "stepsWithErrors": [
+        {
+          "tool": "screenshot",
+          "error": "EXTENSION_UNRESPONSIVE",
+          "durationMs": 15009,
+          "detail": "-32000 The Stagehand extension did not respond."
+        }
+      ],
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 46944,
+          "width": 3744,
+          "height": 444
+        },
+        {
+          "type": "mp4",
+          "bytes": 21100
+        }
+      ],
+      "recording": {
+        "format": "mp4",
+        "frames": 24,
+        "durationMs": 8107,
+        "speed": 1.5
+      }
+    },
+    {
+      "round": 11,
+      "case": "file-exchange",
+      "ok": false,
+      "traceId": "a2aa598a-c402-4a3d-b201-c34a27eb1044",
+      "elapsedMs": 17019,
+      "modelRequests": null,
+      "tabCleanup": "closed",
+      "browserTools": 3,
+      "error": "RECONCILIATION_REQUIRED",
+      "stageError": "An observed browser download could not be verified in the requested directory."
+    },
+    {
+      "round": 12,
+      "case": "virtual-review",
+      "ok": true,
+      "traceId": "647b0597-e6de-40b0-854e-5d9d23e65e53",
+      "elapsedMs": 30964,
+      "modelRequests": 10,
+      "tabCleanup": "closed",
+      "browserTools": 9,
+      "stepsWithErrors": [
+        {
+          "tool": "run",
+          "error": "TARGET_IDENTITY_CHANGED",
+          "durationMs": 371,
+          "detail": "TARGET_IDENTITY_CHANGED (1 actions dispatched): Snapshot ID \"0-50\" no longer matches its business target. Take a fresh snapshot."
+        }
+      ]
+    },
+    {
+      "round": 13,
+      "case": "enterprise-release",
+      "ok": true,
+      "traceId": "3ec4858d-d653-41b8-b8a3-573c71b6314b",
+      "elapsedMs": 65738,
+      "modelRequests": 15,
+      "tabCleanup": "closed",
+      "browserTools": 15,
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 183826,
+          "width": 3840,
+          "height": 1710
+        },
+        {
+          "type": "png",
+          "bytes": 183112,
+          "width": 3840,
+          "height": 1710
+        },
+        {
+          "type": "png",
+          "bytes": 29265,
+          "width": 2400,
+          "height": 400
+        },
+        {
+          "type": "png",
+          "bytes": 228823,
+          "width": 3810,
+          "height": 2316
+        }
+      ]
+    },
+    {
+      "round": 14,
+      "case": "long-page",
+      "ok": true,
+      "traceId": "18302bd4-c3c5-4997-9d1e-a6bf220e38e8",
+      "elapsedMs": 10846,
+      "modelRequests": 2,
+      "tabCleanup": "closed",
+      "browserTools": 1,
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 136930,
+          "width": 3810,
+          "height": 3620
+        }
+      ]
+    },
+    {
+      "round": 15,
+      "case": "action-recording",
+      "ok": true,
+      "traceId": "584e3974-adbb-49ea-8f98-dd2bfb561ac0",
+      "elapsedMs": 33302,
+      "modelRequests": 11,
+      "tabCleanup": "closed",
+      "browserTools": 10,
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 46944,
+          "width": 3744,
+          "height": 444
+        },
+        {
+          "type": "mp4",
+          "bytes": 17098
+        }
+      ],
+      "recording": {
+        "format": "mp4",
+        "frames": 20,
+        "durationMs": 10768,
+        "speed": 1.5
+      }
+    },
+    {
+      "round": 16,
+      "case": "file-exchange",
+      "ok": false,
+      "traceId": "09cf081f-d6d0-411b-9463-5b69b05dc22b",
+      "elapsedMs": 17130,
+      "modelRequests": null,
+      "tabCleanup": "closed",
+      "browserTools": 3,
+      "error": "RECONCILIATION_REQUIRED",
+      "deliveryError": "DOWNLOAD_ARTIFACT_UNVERIFIED",
+      "stageError": "An observed browser download could not be verified in the requested directory."
+    },
+    {
+      "round": 17,
+      "case": "virtual-review",
+      "ok": true,
+      "traceId": "aad0b88a-bf13-4253-bbb5-0290d7f6364b",
+      "elapsedMs": 27930,
+      "modelRequests": 10,
+      "tabCleanup": "closed",
+      "browserTools": 9,
+      "stepsWithErrors": [
+        {
+          "tool": "run",
+          "error": "TARGET_IDENTITY_CHANGED",
+          "durationMs": 196,
+          "detail": "TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot ID \"0-90\" no longer matches its business target. Take a fresh snapshot."
+        }
+      ]
+    },
+    {
+      "round": 18,
+      "case": "enterprise-release",
+      "ok": true,
+      "traceId": "b9f6409e-7cd3-4675-9a11-7047aea5b701",
+      "elapsedMs": 42712,
+      "modelRequests": 11,
+      "tabCleanup": "closed",
+      "browserTools": 11,
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 169075,
+          "width": 3840,
+          "height": 1710
+        },
+        {
+          "type": "png",
+          "bytes": 182514,
+          "width": 3840,
+          "height": 1710
+        },
+        {
+          "type": "png",
+          "bytes": 228836,
+          "width": 3810,
+          "height": 2316
+        }
+      ]
+    },
+    {
+      "round": 19,
+      "case": "long-page",
+      "ok": true,
+      "traceId": "916bdef4-f730-412c-88ef-599c34571547",
+      "elapsedMs": 28653,
+      "modelRequests": 4,
+      "tabCleanup": "closed",
+      "browserTools": 3,
+      "stepsWithErrors": [
+        {
+          "tool": "screenshot",
+          "error": "EXTENSION_UNRESPONSIVE",
+          "durationMs": 15013,
+          "detail": "-32000 The Stagehand extension did not respond."
+        }
+      ],
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 137683,
+          "width": 3840,
+          "height": 3620
+        }
+      ]
+    },
+    {
+      "round": 20,
+      "case": "action-recording",
+      "ok": true,
+      "traceId": "eacf7af0-095c-4ac4-8eca-19a0e7f47e9f",
+      "elapsedMs": 59804,
+      "modelRequests": 15,
+      "tabCleanup": "closed",
+      "browserTools": 15,
+      "stepsWithErrors": [
+        {
+          "tool": "screenshot",
+          "error": "EXTENSION_UNRESPONSIVE",
+          "durationMs": 15025,
+          "detail": "-32000 The Stagehand extension did not respond."
+        }
+      ],
+      "artifacts": [
+        {
+          "type": "png",
+          "bytes": 44479,
+          "width": 3744,
+          "height": 364
+        },
+        {
+          "type": "png",
+          "bytes": 77576,
+          "width": 3744,
+          "height": 568
+        },
+        {
+          "type": "mp4",
+          "bytes": 34347
+        }
+      ],
+      "recording": {
+        "format": "mp4",
+        "frames": 25,
+        "durationMs": 8967,
+        "speed": 1.5
+      }
+    }
+  ]
+}
