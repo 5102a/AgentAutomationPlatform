@@ -19,6 +19,7 @@ import { normalizeMockRoutes } from './mock-routes.mjs';
 import { compactSnapshot } from './platform.mjs';
 import { assertAllowedPage, selectReachableSession } from './session-routing.mjs';
 import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
+import { navigateWithHealing } from './stagehand-navigation-heal.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 
 const directAnnotationSchema = z.object({
@@ -111,7 +112,10 @@ export function registerDirectBrowserTools({
       const nativeConnectMs = Math.round(performance.now() - tConn);
 
       const tGoto = performance.now();
-      await session.page.goto(targetUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+      await navigateWithHealing(session.page, targetUrl, {
+        timeoutMs: 20_000,
+        readState: () => session.page.evaluate('({ currentUrl: location.href, readyState: document.readyState })'),
+      });
       const gotoMs = Math.round(performance.now() - tGoto);
 
       const closeSession = async (keepOpen = false) => {

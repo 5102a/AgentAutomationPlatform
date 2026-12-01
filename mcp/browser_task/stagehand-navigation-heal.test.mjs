@@ -1,0 +1,80 @@
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { isNavigationSettled, navigateWithHealing } from './stagehand-navigation-heal.mjs';
+
+/**
+ * 导航超时自愈的边界。
+ *
+ * 这条能力的价值在于"页面其实好了、只是完成信号没来"时不误报失败；
+ * 风险在于把真正的失败也吞掉。下面两个方向都要锁住。
+ */
+
+test('文档仍在 loading 时不算就绪', () => {
+  assert.equal(isNavigationSettled({ currentUrl: 'http://x.test/a', expectedUrl: 'http://x.test/a', readyState: 'loading' }), false);
+});
+
+test('同源但路径不同、且没有规范化迹象时不算就绪', () => {
+  // 导航到了错误页面却被判成就绪，比慢更危险
+  assert.equal(isNavigationSettled({ currentUrl: 'http://x.test/other', expectedUrl: 'http://x.test/a', readyState: 'complete' }), false);
+});
+
+test('同源同路径即可就绪', () => {
+  assert.equal(isNavigationSettled({ currentUrl: 'http://x.test/a', expectedUrl: 'http://x.test/a', readyState: 'complete' }), true);
+});
+
+test('同源的规范化地址（带查询串）可以接受', () => {
+  // ACP 的 /subjects 会把自己改写成 /library?category=person
+  assert.equal(isNavigationSettled({ currentUrl: 'http://x.test/library?category=person', expectedUrl: 'http://x.test/subjects', readyState: 'complete' }), true);
+});
+
+test('规范化不允许退化成站点根路径', () => {
+  assert.equal(isNavigationSettled({ currentUrl: 'http://x.test/', expectedUrl: 'http://x.test/a', readyState: 'complete' }), false);
+});
+
+test('readyState 缺失或非法时保守判定为未就绪', () => {
+  for (const value of [undefined, null, 0, {}, '']) {
+    assert.equal(isNavigationSettled({ currentUrl: 'http://x.test/a', expectedUrl: 'http://x.test/a', readyState: value }), false);
+  }
+});
+
+test('正常导航不触发自愈', async () => {
+  const page = { goto: async () => {} };
+  const result = await navigateWithHealing(page, 'http://x.test/a', { readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'complete' }) });
+  assert.equal(result.healedFromTimeout, false);
+});
+
+test('超时但页面已就绪时自愈成功', async () => {
+  const page = { goto: async () => { throw new Error('page.goto: Timeout 20000ms exceeded.'); } };
+  const result = await navigateWithHealing(page, 'http://x.test/a', {
+    readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'complete' }),
+  });
+  assert.equal(result.healedFromTimeout, true);
+});
+
+test('超时且页面确实没就绪时，错误必须原样抛出', async () => {
+  const page = { goto: async () => { throw new Error('page.goto: Timeout 20000ms exceeded.'); } };
+  await assert.rejects(
+    () => navigateWithHealing(page, 'http://x.test/a', { readState: () => ({ currentUrl: 'http://x.test/other', readyState: 'complete' }) }),
+    /Timeout/,
+  );
+});
+
+test('非超时错误绝不走自愈（连接断开、地址非法会立刻失败）', async () => {
+  for (const message of ['Target closed', 'Cannot navigate to invalid URL', 'net::ERR_CONNECTION_REFUSED']) {
+    const page = { goto: async () => { throw new Error(message); } };
+    let probed = false;
+    await assert.rejects(
+      () => navigateWithHealing(page, 'http://x.test/a', { readState: () => { probed = true; return { currentUrl: 'http://x.test/a', readyState: 'complete' }; } }),
+      new RegExp(message.slice(0, 12)),
+    );
+    assert.equal(probed, false, '非超时错误不应再去探测页面');
+  }
+});
+
+test('探针本身抛错时，仍按原始超时错误失败', async () => {
+  const page = { goto: async () => { throw new Error('Timeout 20000ms exceeded'); } };
+  await assert.rejects(
+    () => navigateWithHealing(page, 'http://x.test/a', { readState: () => { throw new Error('probe exploded'); } }),
+    /Timeout/,
+  );
+});

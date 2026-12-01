@@ -17,6 +17,7 @@ import { createPairedRecordingController, registerPairedRecordingTool } from './
 import { formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
+import { navigateWithHealing } from './stagehand-navigation-heal.mjs';
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
@@ -157,7 +158,12 @@ export function createStagehandPairedBrowser(config, signal) {
       try {
         assertAllowedPage(config.startUrl, config.origins);
         const tGoto = performance.now();
-        await session.page.goto(config.startUrl, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+        // 超时后先回读页面真实状态：真实压测里约 3% 的导航会卡在"页面早就好了、
+        // 完成信号却没来"，直接判失败会让调用方白白重试一次完整连接。
+        await navigateWithHealing(session.page, config.startUrl, {
+          timeoutMs: 20_000,
+          readState: () => session.page.evaluate('({ currentUrl: location.href, readyState: document.readyState })'),
+        });
         connectTimings.gotoMs = Math.round(performance.now() - tGoto);
         connectTimings.totalMs = Math.round(performance.now() - tConn);
         activeSession = session;
@@ -589,7 +595,10 @@ export function createStagehandPairedBrowser(config, signal) {
       assertAllowedPage(url, config.origins);
       latest = undefined;
       const previousUrl = await currentUrl(page);
-      await page.goto(url, { waitUntil: 'domcontentloaded', timeoutMs: 20_000 });
+      await navigateWithHealing(page, url, {
+        timeoutMs: 20_000,
+        readState: () => page.evaluate('({ currentUrl: location.href, readyState: document.readyState })'),
+      });
       const tNavigation = performance.now();
       if (follow !== undefined) await waitForPairedNavigation(page, previousUrl, true, config.origins, signal);
       const navigationWaitMs = Math.round(performance.now() - tNavigation);
