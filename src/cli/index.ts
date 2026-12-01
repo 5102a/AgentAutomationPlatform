@@ -221,8 +221,8 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap doctor [--fix] [--json]
 
 说明：
-  - t3-providers 检查读取 T3CODE_HOME（默认 ~/.t3）下 userdata/settings.json 的 providerInstances，
-    比对已启用工作流引用的 t3Providers.instance；缺失或未启用时输出 WARN，并列出本机可用实例名与映射建议。
+  - t3-providers 查询本机 T3 实时实例目录，比对已启用工作流引用的 t3Providers.instance；
+    实例不可用或无法查询目录时输出 WARN。
   - 该项只产出 OK/WARN，不改变 doctor 的退出码与整体 ok 判定；设置文件缺失时如实 WARN。
 `,
   update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / 产品 Skill / Native Host）

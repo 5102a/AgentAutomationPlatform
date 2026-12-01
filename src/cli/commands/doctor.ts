@@ -5,6 +5,7 @@ import { pathToFileURL } from 'node:url';
 import { flagBool, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
+import { readAvailableT3Instances } from '../t3-provider-catalog.ts';
 import { readMergedWorkflowCatalog, type MergedWorkflowCatalog } from '../workflow-store.ts';
 import {
   collectLocalVersions,
@@ -33,18 +34,10 @@ async function fileExists(target: string): Promise<boolean> {
   return access(target).then(() => true, () => false);
 }
 
-interface T3SettingsShape {
-  readonly providerInstances?: Record<string, { readonly driver?: string; readonly enabled?: boolean }>;
-}
-
 /** 本机 T3 Code 设置目录：优先显式 T3CODE_HOME / AAP_RSI_T3_HOME，否则 ~/.t3。 */
 function resolveT3Home(env: NodeJS.ProcessEnv = process.env): string {
   const explicit = env.T3CODE_HOME?.trim() || env.AAP_RSI_T3_HOME?.trim();
   return explicit ? resolve(explicit) : join(homedir(), '.t3');
-}
-
-function resolveT3SettingsPath(env: NodeJS.ProcessEnv = process.env): string {
-  return join(resolveT3Home(env), 'userdata', 'settings.json');
 }
 
 export interface T3ProvidersCheckResult {
@@ -91,28 +84,15 @@ function collectReferences(
 }
 
 /**
- * t3-providers 一致性检查：比对已启用工作流引用的 t3Providers.instance 与本机 T3 providerInstances。
+ * t3-providers 一致性检查：比对已启用工作流引用的实例与 T3 运行时目录。
  * 只产出 ok/warn，绝不改变 doctor 的 report.ok 与退出码语义。
  */
 export async function checkT3Providers(
   env: NodeJS.ProcessEnv = process.env,
   catalog?: MergedWorkflowCatalog,
 ): Promise<T3ProvidersCheckResult> {
-  const settingsPath = resolveT3SettingsPath(env);
-  const settings = await readJsonSafe<T3SettingsShape>(settingsPath);
-  const instances = settings?.providerInstances;
-  if (!instances || typeof instances !== 'object') {
-    return {
-      status: 'warn',
-      summary: `未找到本机 T3 providerInstances（${settingsPath}）`,
-      detail: settingsPath,
-      fixHint: '确认 T3 Code 已安装并至少配置一个 Provider 实例（T3CODE_HOME 或 ~/.t3）',
-    };
-  }
-  const available = Object.entries(instances)
-    .filter(([, value]) => value?.enabled !== false)
-    .map(([name]) => name)
-    .sort();
+  const home = resolveT3Home(env);
+  const runtimePath = join(home, 'userdata', 'server-runtime.json');
   let merged: MergedWorkflowCatalog;
   try {
     merged = catalog ?? await readMergedWorkflowCatalog({ env });
@@ -120,7 +100,7 @@ export async function checkT3Providers(
     return {
       status: 'warn',
       summary: `工作流目录读取失败，无法核对 t3Providers：${error instanceof Error ? error.message : String(error)}`,
-      detail: settingsPath,
+      detail: runtimePath,
     };
   }
   const enabledWorkflows = merged.workflows.filter(item => item.enabled);
@@ -136,26 +116,36 @@ export async function checkT3Providers(
   if (referencedInstances.length === 0) {
     return {
       status: 'ok',
-      summary: `已启用工作流未引用 t3Providers（本机 ${available.length} 个可用实例）`,
-      detail: settingsPath,
+      summary: '已启用工作流未引用 t3Providers',
+      detail: runtimePath,
+    };
+  }
+  let available: string[];
+  try {
+    available = await readAvailableT3Instances(home, runtimePath, env);
+  } catch (error) {
+    return {
+      status: 'warn',
+      summary: `无法验证 T3 实例（${error instanceof Error ? error.message : '查询失败'}）`,
+      detail: runtimePath,
+      fixHint: '确认本机 T3 服务正在运行，并核对 T3 数据目录和 CLI',
     };
   }
   const missing = referencedInstances.filter(name => !available.includes(name));
   if (missing.length === 0) {
     return {
       status: 'ok',
-      summary: `已启用工作流引用的 ${referencedInstances.length} 个实例均已启用（${referencedInstances.join(', ')}）`,
-      detail: settingsPath,
+      summary: `已启用工作流引用的 ${referencedInstances.length} 个 T3 实例均可用（${referencedInstances.join(', ')}）`,
+      detail: runtimePath,
     };
   }
   const affected = [...new Set(referenced.filter(item => missing.includes(item.instance))
     .map(item => `${item.workflow}:${item.instance}`))];
-  const suggestions = missing.map(name => `${name} → ${available[0] ?? '<本机无可用实例>'}`).join('，');
   return {
     status: 'warn',
-    summary: `缺失或未启用的 T3 实例：${missing.join(', ')}（本机可用：${available.join(', ') || '无'}），引用位置：${affected.join(', ')}，映射建议：${suggestions}`,
-    detail: settingsPath,
-    fixHint: `在 T3 Code 启用缺失实例，或用 aap workflow add 覆盖对应 t3Providers.instance`,
+    summary: `T3 实例不可用（${missing.join(', ')}），本机可用（${available.join(', ') || '无'}），引用位置（${affected.join(', ')}）`,
+    detail: runtimePath,
+    fixHint: '在 T3 Code 检查对应实例的运行状态，或用 aap workflow add 覆盖对应 t3Providers.instance',
   };
 }
 
@@ -313,7 +303,7 @@ export async function runDoctorChecks(
     summary: tokens.length > 0 ? `已就绪（${tokens.length} 个候选凭据源，支持失败自动降级）` : '未检测到 GitHub Token（私有仓需登录 gh auth login）',
   });
 
-  // 8. 已启用工作流引用的 T3 Provider 实例与本机 T3 设置一致性
+  // 8. 已启用工作流引用的实例与 T3 运行时目录的一致性
   const t3Providers = await checkT3Providers(env);
   checks.push({
     id: 't3-providers',
