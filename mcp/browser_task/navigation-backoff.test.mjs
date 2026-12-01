@@ -103,3 +103,16 @@ test('退避不会改变失败语义：一直没就绪仍然抛出原始超时',
     /Timeout/,
   );
 });
+
+test('探针单次调用有上限，不会撞满宿主那条 12 秒超时', async () => {
+  // 压测里有一批导航恰好卡在 15.8 秒 = 12s 宿主超时 + 重试。
+  // 探针是"看一眼状态"，本可以在几秒内放弃并重试。
+  const { evaluateWhenReady } = await import('./stagehand-navigation-heal.mjs');
+  const t0 = Date.now();
+  await assert.rejects(
+    () => evaluateWhenReady(() => new Promise(() => {}), { retries: 4, delayMs: 50, timeoutMs: 300 }),
+    /probe timed out/,
+  );
+  const ms = Date.now() - t0;
+  assert.ok(ms < 2000, `探针应在两秒内放弃，实际 ${ms}ms`);
+});

@@ -63,17 +63,37 @@ export function isContextNotReadyError(error) {
  * 与"重试到成功"的区别：只有识别得出的暂时性错误才重试，其它错误立刻抛出。
  * 把真正的失败也重试会掩盖问题，那比慢更糟。
  *
+ * 另有一道单次调用的时间上限：探针是"看一眼状态"，不该和真正的操作共用
+ * 那条 12 秒的宿主超时。压测里有一批导航恰好卡在 15.8 秒（12s 超时 + 重试），
+ * 就是探针自己撞上了长超时——它本可以在 3 秒内放弃并重试。
+ *
  * @param evaluate  () => page.evaluate(expr)
  * @param retries   最多重试次数（不含首次）
  * @param delayMs   每次重试前的等待；上下文通常几十毫秒内就好
+ * @param timeoutMs 单次调用的上限；0 表示不额外限制
  */
-export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120 } = {}) {
+export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120, timeoutMs = 3000 } = {}) {
   let lastError = null;
+  let timeouts = 0;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
     try {
-      return await evaluate();
+      if (!timeoutMs) return await evaluate();
+      return await Promise.race([
+        evaluate(),
+        new Promise((_, reject) => {
+          const timer = setTimeout(() => reject(Object.assign(new Error('probe timed out'), { probeTimeout: true })), timeoutMs);
+          timer.unref?.();
+        }),
+      ]);
     } catch (error) {
       lastError = error;
+      if (error?.probeTimeout) {
+        // 超时只再试一次：页面真的卡死时，反复等 3 秒只会让调用方白等更久。
+        timeouts += 1;
+        if (timeouts >= 2) throw error;
+        await new Promise(r => setTimeout(r, delayMs));
+        continue;
+      }
       if (!isContextNotReadyError(error)) throw error;
       if (attempt < retries) await new Promise(r => setTimeout(r, delayMs * (attempt + 1)));
     }
