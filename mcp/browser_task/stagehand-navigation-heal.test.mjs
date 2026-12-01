@@ -144,12 +144,14 @@ test('探针本身抛错时，仍按原始超时错误失败', async () => {
 // ---- 边导航边轮询 ----
 
 test('页面先就绪时立即返回，不等 goto 自己的超时', async () => {
-  // goto 要「挂」很久才返回，但页面其实 50ms 就好了
+  // goto 要「挂」很久才返回，但页面其实很快就好了。
+  // 探针从 probeStartAfterMs 之后才开始；把它调小以验证自愈本身有效。
   const page = { goto: () => new Promise(() => {}) };
   const started = Date.now();
   const result = await navigateWithHealing(page, 'http://x.test/a', {
     pollMs: 20,
     settleAfterMs: 40,
+    probeStartAfterMs: 100,
     readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'complete' }),
   });
   const elapsed = Date.now() - started;

@@ -19,7 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { connectStagehandNative } from '../mcp/browser_task/stagehand-native-client.mjs';
 import { readState } from '../mcp/browser_task/stagehand-native-state.mjs';
 import { selectSession } from '../mcp/browser_task/session-routing.mjs';
-import { navigateWithHealing } from '../mcp/browser_task/stagehand-navigation-heal.mjs';
+import { navigateWithHealing, evaluateWhenReady } from '../mcp/browser_task/stagehand-navigation-heal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -30,6 +30,8 @@ const argOf = (name, fallback) => {
 const ORIGIN = argOf('--origin', 'http://127.0.0.1:5174').replace(/\/+$/, '');
 const ROUNDS = Number.parseInt(argOf('--rounds', '50'), 10) || 50;
 const OUT = path.resolve(argOf('--out', path.join(HERE, '..', '.local', 'stability-soak.json')));
+// 进度单独落盘，避免被外层管道缓冲吞掉；每次运行截断重写。
+const PROGRESS = OUT.replace(/\.json$/, '') + '.progress.jsonl';
 const CONFIG = path.join(os.homedir(), '.local/share/aap/mcp/browser_task/local.json');
 
 const ROUTES = ['/', '/tasks', '/assets', '/library', '/music', '/design', '/settings', '/workflows'];
@@ -58,7 +60,7 @@ let consecutiveFailures = 0;
 let maxConsecutiveFailures = 0;
 
 console.log(`开始统计：${ROUNDS} 轮 × ${ROUTES.length} 路由 = ${ROUNDS * ROUTES.length} 次导航`);
-console.log('每 10 轮打印一次进度。\n');
+console.log(`每 5 轮打印一次进度；每轮结束也会追加到 ${path.basename(PROGRESS)}，供外部观察。\n`);
 
 for (let round = 1; round <= ROUNDS; round += 1) {
   for (const route of ROUTES) {
@@ -74,15 +76,20 @@ for (let round = 1; round <= ROUNDS; round += 1) {
         timeoutMs: 45_000,
         readState: () => page.evaluate('({ currentUrl: location.href, readyState: document.readyState })'),
       });
-      // 确认页面真的渲染出了内容，而不是只返回了 HTTP 200
+      // 确认页面真的渲染出了内容，而不是只返回了 HTTP 200。
+      // 按**时间预算**而不是固定次数：evaluateWhenReady 每次可能重试几次才成功，
+      // 按次数算会让预算在少数几轮里耗尽，把会渲染的页面误判成失败。
       let rendered = false;
-      for (let i = 0; i < 10; i += 1) {
-        const ok = await page.evaluate('Boolean(document.querySelector("h1") || (document.body && document.body.innerText.length > 40))')
-          .catch(() => false);
+      const renderDeadline = Date.now() + 15000;
+      while (Date.now() < renderDeadline) {
+        const ok = await evaluateWhenReady(
+          () => page.evaluate('Boolean(document.querySelector("h1") || (document.body && document.body.innerText.length > 40))'),
+          { retries: 2, delayMs: 100 },
+        ).catch(() => false);
         if (ok) { rendered = true; break; }
-        await sleep(200);
+        await sleep(150);
       }
-      if (!rendered) throw new Error('页面没有渲染出内容');
+      if (!rendered) throw new Error('页面在 15 秒内没有渲染出内容');
       rows.push({ round, route, ok: true, ms: Date.now() - t0, healedFromTimeout: Boolean(healed?.healedFromTimeout) });
       consecutiveFailures = 0;
     } catch (error) {
@@ -91,12 +98,23 @@ for (let round = 1; round <= ROUNDS; round += 1) {
       maxConsecutiveFailures = Math.max(maxConsecutiveFailures, consecutiveFailures);
     }
     await sleep(80);
+    // 每完成一次导航就写一行真实进度。长跑时外层管道会把 stdout 缓冲到退出，
+    // 一旦被 timeout 杀掉就什么都看不到；JSONL 追加写让任何时刻都能读到真实进度。
+    await fs.appendFile(PROGRESS, JSON.stringify({
+      at: new Date().toISOString(),
+      round, route, rows: rows.length,
+      fails: rows.filter(r => !r.ok).length,
+      lastMs: rows.at(-1)?.ms ?? 0,
+      elapsedSec: Math.round((Date.now() - startedAt) / 1000),
+    }) + '\n').catch(() => {});
   }
-  if (round % 10 === 0) {
+  if (round % 5 === 0) {
     const done = rows.length;
     const fails = rows.filter(r => !r.ok).length;
     const elapsed = Math.round((Date.now() - startedAt) / 1000);
-    console.log(`  第 ${round}/${ROUNDS} 轮 · ${done} 次 · 失败 ${fails} · 连续失败 ${maxConsecutiveFailures} · ${elapsed}s`);
+    const rate = elapsed > 0 ? (done / elapsed).toFixed(2) : '0';
+    const pct = ((round / ROUNDS) * 100).toFixed(0);
+    console.log(`  第 ${round}/${ROUNDS} 轮 (${pct}%) · ${done} 次 · 失败 ${fails} · ${elapsed}s · ${rate} 次/秒`);
   }
 }
 

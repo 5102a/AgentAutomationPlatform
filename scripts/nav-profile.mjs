@@ -73,15 +73,20 @@ for (let round = 1; round <= ROUNDS; round += 1) {
 
       const readyStart = Date.now();
       for (let i = 0; i < 25; i += 1) {
-        const probe = await page.evaluate(`(() => ({
-          state: document.readyState,
-          len: document.body ? document.body.innerText.length : 0,
-          h1: Boolean(document.querySelector('h1')),
-        }))()`).catch(() => null);
+        // 导航刚完成时 CDP 会报 "main world not ready"，每次白等满 1 秒超时。
+        // 不包这一层，readyMs 里混入的全是超时等待，根本不是渲染耗时。
+        const probe = await evaluateWhenReady(
+          () => page.evaluate(`(() => ({
+            state: document.readyState,
+            len: document.body ? document.body.innerText.length : 0,
+            h1: Boolean(document.querySelector('h1')),
+          }))()`),
+          { retries: 2, delayMs: 100 },
+        ).catch(() => null);
         row.renders += 1;
         row.readyState = probe?.state ?? null;
         if (probe && (probe.h1 || probe.len > 40)) { row.ok = true; break; }
-        await sleep(200);
+        await sleep(150);
       }
       row.readyMs = Date.now() - readyStart;
       if (!row.ok) row.error = `未渲染 readyState=${row.readyState}`;

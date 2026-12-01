@@ -35,6 +35,52 @@ export const STANDARD_PROBE = `(() => {
   };
 })()`;
 
+/**
+ * 判断一个错误是不是"执行上下文还没准备好"。
+ *
+ * 真实诊断（scripts/nav-timing-probe.mjs）里最刺眼的一条：
+ *   evaluate#1 FAILED: main world not ready for frame 46FD...
+ * 三次 evaluate 各花了整整 1000ms —— 它们不是"慢"，而是等满了超时才报错。
+ *
+ * 这是导航刚发生时 CDP 的典型状态：新文档的执行上下文还在建立。
+ * 它几乎立刻就会消失，属于"暂时性"，但所有调用方都把它当成永久失败，
+ * 于是每个探针白等 1 秒、渲染判定白等最多 12 秒。
+ *
+ * 相关文案在不同 Chrome 版本里不完全一致，这里一并认：
+ *   - main world not ready for frame
+ *   - Execution context was destroyed
+ *   - Cannot find context with specified id
+ *   - No frame for given id / frame was detached
+ */
+export function isContextNotReadyError(error) {
+  const message = String(error?.message ?? error ?? '');
+  return /main world not ready|execution context was destroyed|cannot find context with specified id|no frame for given id|frame (?:was )?detached|Cannot find default execution context/i.test(message);
+}
+
+/**
+ * 求值，并把"上下文未就绪"当成可快速重试的暂时状态。
+ *
+ * 与"重试到成功"的区别：只有识别得出的暂时性错误才重试，其它错误立刻抛出。
+ * 把真正的失败也重试会掩盖问题，那比慢更糟。
+ *
+ * @param evaluate  () => page.evaluate(expr)
+ * @param retries   最多重试次数（不含首次）
+ * @param delayMs   每次重试前的等待；上下文通常几十毫秒内就好
+ */
+export async function evaluateWhenReady(evaluate, { retries = 4, delayMs = 120 } = {}) {
+  let lastError = null;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    try {
+      return await evaluate();
+    } catch (error) {
+      lastError = error;
+      if (!isContextNotReadyError(error)) throw error;
+      if (attempt < retries) await new Promise(r => setTimeout(r, delayMs * (attempt + 1)));
+    }
+  }
+  throw lastError;
+}
+
 /** 页面是否真的已经可用：地址对得上，且文档不再是 loading。 */
 export function isNavigationSettled({ currentUrl, expectedUrl, readyState, bodyTextLength, hasMainContent }) {
   if (typeof readyState !== 'string' || !readyState) return false;
@@ -84,7 +130,16 @@ export async function navigateWithHealing(page, url, {
   waitUntil = 'domcontentloaded',
   readState,
   pollMs = 1000,
+  pollMaxMs = 4000,
   settleAfterMs = 1200,
+  /**
+   * 导航刚发出的这段空窗里探针必然失败且要付满额超时，等过去再开始探测。
+   *
+   * 默认取 pollMs 的 1.5 倍而不是硬编码：调用方把节奏调快（测试、或本来就知道
+   * 页面很轻的场景）时，探测起点应当跟着前移，否则"调快了探针节奏"根本不起作用。
+   * 下限 500ms：再短就会撞进导航的空窗里，每条探针白付一次超时。
+   */
+  probeStartAfterMs = Math.max(500, Math.round(pollMs * 1.5)),
 } = {}) {
   const started = Date.now();
 
@@ -142,18 +197,64 @@ export async function navigateWithHealing(page, url, {
 
   let settledSince = null;
   let firstProbe = true;
+  let attempt = 0;
+  let lastSignature = null;
   while (!done) {
     // 首轮探针不等待：很多"卡住的导航"在 goto 发出后几十毫秒内页面就已经就绪，
     // 先等满一个 pollMs 才开始检查，等于把最短的自愈路径也拖成 1 秒。
     // 用 setImmediate 让出一次事件循环：goto 若立即失败（地址非法、连接断开），
     // 应先落到 done=true，而不是被探针抢在前面去读一个根本不存在的页面。
-    if (firstProbe) await new Promise(resolve => setImmediate(resolve));
-    else await new Promise(resolve => setTimeout(resolve, pollMs));
+    if (firstProbe) {
+      await new Promise(resolve => setImmediate(resolve));
+    } else {
+      /**
+       * 探针间隔按指数退避，上限 pollMaxMs。
+       *
+       * 这里踩过一个真实的坑：遍历 480 次导航时，整个压测比预期慢了 4 倍以上，
+       * 原因是——CDP 拥塞时 goto 变慢，而固定 pollMs 的探针本身也要走同一条 CDP，
+       * 等于"越卡越敲"。探针请求与正在等待的导航排队互相拖累，
+       * 把一个 1 秒的等待滚成几十秒。
+       *
+       * 退避的含义很直接：页面若真的卡住了，早 300ms 发现也没有价值；
+       * 而页面正常时，首轮探针（无等待）就已经命中。
+       */
+      const wait = Math.min(pollMs * 2 ** Math.min(attempt, 4), pollMaxMs);
+      await new Promise(resolve => setTimeout(resolve, wait));
+      attempt += 1;
+    }
     firstProbe = false;
     if (done) break;
-    const state = await Promise.resolve(readState()).catch(() => null);
+    /**
+     * 导航刚发出时不探针。
+     *
+     * 实测（scripts/nav-timing-probe.mjs）：任务标签页是 about:blank 时
+     * evaluate 会以 "main world not ready" 永久失败——不是等几十毫秒就好，
+     * 而是根本没有可求值的主世界，每条探针白等满 1 秒超时。
+     * 而 goto 之后同一条 evaluate 只要 11ms。
+     *
+     * 结论：only-after-navigation-start。goto 发出后的头一小段时间里，
+     * 页面处于"旧文档已卸载、新文档还没建立"的空窗，此时探针不但读不到东西，
+     * 还要付满额超时。干脆等过这段空窗再开始探测。
+     */
+    const elapsed = Date.now() - started;
+    if (elapsed < probeStartAfterMs) continue;
+    const state = await evaluateWhenReady(readState, { retries: 2, delayMs: 100 }).catch(() => null);
+    /**
+     * 状态有任何推进就重置退避。
+     *
+     * 退避只该用于"页面毫无变化"的僵局；一旦文档状态在往前走（loading→interactive），
+     * 说明渲染进程是活的，此时继续退避只会让自愈变慢——测过的反面例子是：
+     * 页面 1.5 秒就绪，但退避已涨到 4 秒，结果要等到第 4 秒才探测到。
+     */
+    const signature = state ? `${state.readyState}|${state.bodyTextLength ?? ''}` : 'null';
+    if (signature !== lastSignature) {
+      lastSignature = signature;
+      attempt = 0;
+    }
     if (!state || !isNavigationSettled({ ...state, expectedUrl: url })) {
       settledSince = null;
+      // 探针本身失败（页面崩、调试器断）也算一次失败，退避继续增长
+      if (!state) attempt += 1;
       continue;
     }
     settledSince ??= Date.now();
