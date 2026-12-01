@@ -18,6 +18,10 @@ export function isNavigationSettled({ currentUrl, expectedUrl, readyState }) {
   if (typeof readyState !== 'string' || !readyState) return false;
   if (readyState === 'loading') return false;
   if (typeof currentUrl !== 'string' || !currentUrl) return false;
+  // 浏览器错误页是一个"加载成功"的文档，但目标根本没到达。
+  // 不排除它，导航到不可达地址会返回成功，调用方以为页面已经到了。
+  if (/^chrome-error:/i.test(currentUrl)) return false;
+  if (/^about:(?!blank)/i.test(currentUrl)) return false;
   if (typeof expectedUrl !== 'string' || !expectedUrl) return true;
   try {
     const actual = new URL(currentUrl);
@@ -75,6 +79,21 @@ export async function navigateWithHealing(page, url, {
     }
   }
 
+  /**
+   * goto 报告成功但落在浏览器错误页时，必须当成失败。
+   *
+   * 红方对抗发现的真实问题：导航到不可达端口，goto 在 91ms 就"成功"返回，
+   * 实际地址是 chrome-error://chromewebdata/。调用方以为到了目标页，
+   * 后续所有操作都落在一个错误页上，且不会有任何报错指向真正原因。
+   */
+  const assertNotErrorPage = async () => {
+    const state = await Promise.resolve(readState()).catch(() => null);
+    if (state && /^chrome-error:/i.test(String(state.currentUrl ?? ''))) {
+      throw new Error(`NAVIGATION_FAILED: ${url} did not load (the browser shows its error page). Check the address and that the service is running.`);
+    }
+    return state;
+  };
+
   // 有探针时"边导航边轮询"。
   //
   // 真实压测里约 1-5% 的导航，页面在 1 秒内就已 complete、pending 请求为 0、
@@ -109,7 +128,11 @@ export async function navigateWithHealing(page, url, {
   }
 
   const outcome = await gotoPromise;
-  if (outcome === 'ok') return { healedFromTimeout: settledSince !== null, ms: Date.now() - started };
+  if (outcome === 'ok') {
+    // goto 说成功还不够：错误页也是"加载成功"的文档。
+    await assertNotErrorPage();
+    return { healedFromTimeout: settledSince !== null, ms: Date.now() - started };
+  }
   if (await healOrThrow(outcome.error)) return { healedFromTimeout: true, ms: Date.now() - started };
   throw outcome.error;
 }

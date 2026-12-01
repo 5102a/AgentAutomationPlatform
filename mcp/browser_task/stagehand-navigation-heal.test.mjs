@@ -120,3 +120,41 @@ test('就绪状态必须连续保持一段时间，短暂 complete 不算', asyn
   });
   assert.equal(result.healedFromTimeout, false, '短暂 complete 不应被判为已就绪');
 });
+
+// ---- 浏览器错误页 ----
+
+test('落在 chrome-error 页不算就绪', () => {
+  assert.equal(isNavigationSettled({
+    currentUrl: 'chrome-error://chromewebdata/',
+    expectedUrl: 'http://127.0.0.1:59999/',
+    readyState: 'complete',
+  }), false);
+});
+
+test('落在 about:blank 以外的 about 页不算就绪', () => {
+  assert.equal(isNavigationSettled({
+    currentUrl: 'about:blank',
+    expectedUrl: 'http://x.test/a',
+    readyState: 'complete',
+  }), false, 'about:blank 不是目标地址');
+});
+
+test('goto 成功但落在错误页时，必须抛 NAVIGATION_FAILED', async () => {
+  // 红方对抗抓到的真实问题：导航到不可达端口，goto 在 91ms
+  // 就"成功"返回，实际地址是 chrome-error://chromewebdata/
+  const page = { goto: async () => {} };
+  await assert.rejects(
+    () => navigateWithHealing(page, 'http://127.0.0.1:59999/', {
+      readState: () => ({ currentUrl: 'chrome-error://chromewebdata/', readyState: 'complete' }),
+    }),
+    /NAVIGATION_FAILED/,
+  );
+});
+
+test('goto 成功且落在正确页面时正常返回', async () => {
+  const page = { goto: async () => {} };
+  const result = await navigateWithHealing(page, 'http://x.test/a', {
+    readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'complete' }),
+  });
+  assert.equal(result.healedFromTimeout, false);
+});
