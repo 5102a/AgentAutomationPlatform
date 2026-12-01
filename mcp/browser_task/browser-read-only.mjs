@@ -98,11 +98,43 @@ server.registerTool('snapshot', {
   inputSchema: z.strictObject({}),
 }, handle(async page => text(await observe(page))));
 
+/**
+ * 只读截图。
+ *
+ * 这里曾经是 z.strictObject({})，而任务提示词（browser-task-prompt.mjs 第 17 行）
+ * 明确教 Agent 用 screenshot({save:true, fullPage:true}) 截整页。
+ * 参数校验会直接拒绝带参调用，Agent 于是反复重试直到 150 秒超时——
+ * A08「整页 + 视口两张截图」在压测里就是这样挂掉的，且 modelRequests 为 null
+ * （一次模型请求都没发出，全耗在校验失败后的重试上）。
+ *
+ * 现在按提示词承诺的签名接收参数，并且始终返回 JPEG（quality 55）而不是 PNG：
+ * 截图会随工具结果进入模型请求，2.5MB 的 PNG 会显著拖慢每一轮。
+ */
 server.registerTool('screenshot', {
-  description: 'Capture the current viewport as read-only visual evidence.',
-  inputSchema: z.strictObject({}),
-}, handle(async page => {
-  const bytes = await page.screenshot({ type: 'jpeg', quality: 55, timeout: 8000 });
+  description: 'Capture read-only visual evidence. Supports fullPage and clip, always returns a compressed JPEG.',
+  inputSchema: z.strictObject({
+    save: z.boolean().optional(),
+    fullPage: z.boolean().optional(),
+    clipSelector: z.string().trim().min(1).max(300).optional(),
+    clip: z.object({
+      x: z.number(), y: z.number(), width: z.number().positive(), height: z.number().positive(),
+    }).optional(),
+  }),
+}, handle(async (page, args = {}) => {
+  const options = { type: 'jpeg', quality: 55, timeout: 15_000 };
+  if (args.fullPage === true) options.fullPage = true;
+  if (args.clip) options.clip = args.clip;
+  if (args.clipSelector) {
+    // 元素截图：先量出它的位置再按区域截，避免依赖 Playwright 的 locator 接口。
+    const box = await page.evaluate(`(() => {
+      const el = document.querySelector(${JSON.stringify(args.clipSelector)});
+      if (!el) return null;
+      const r = el.getBoundingClientRect();
+      return { x: Math.max(0, r.left), y: Math.max(0, r.top), width: r.width, height: r.height };
+    })()`).catch(() => null);
+    if (box && box.width > 0 && box.height > 0) options.clip = box;
+  }
+  const bytes = await page.screenshot(options);
   return { content: [{ type: 'image', mimeType: 'image/jpeg', data: bytes.toString('base64') }] };
 }));
 
