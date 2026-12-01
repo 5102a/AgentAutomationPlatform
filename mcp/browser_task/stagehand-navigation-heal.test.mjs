@@ -78,3 +78,45 @@ test('探针本身抛错时，仍按原始超时错误失败', async () => {
     /Timeout/,
   );
 });
+
+// ---- 边导航边轮询 ----
+
+test('页面先就绪时立即返回，不等 goto 自己的超时', async () => {
+  // goto 要「挂」很久才返回，但页面其实 50ms 就好了
+  const page = { goto: () => new Promise(() => {}) };
+  const started = Date.now();
+  const result = await navigateWithHealing(page, 'http://x.test/a', {
+    pollMs: 20,
+    settleAfterMs: 40,
+    readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'complete' }),
+  });
+  const elapsed = Date.now() - started;
+  assert.equal(result.healedFromTimeout, true);
+  assert.ok(elapsed < 1500, `应当立即返回，实际等了 ${elapsed}ms`);
+});
+
+test('页面一直没就绪时不提前返回，等 goto 自己结束', async () => {
+  const page = { goto: async () => { await new Promise(r => setTimeout(r, 120)); } };
+  const result = await navigateWithHealing(page, 'http://x.test/a', {
+    pollMs: 20,
+    settleAfterMs: 40,
+    readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'loading' }),
+  });
+  assert.equal(result.healedFromTimeout, false);
+});
+
+test('就绪状态必须连续保持一段时间，短暂 complete 不算', async () => {
+  // 前两次探测就绪、之后掉回 loading：模拟跳转中的旧文档
+  let calls = 0;
+  const page = { goto: async () => { await new Promise(r => setTimeout(r, 200)); } };
+  const result = await navigateWithHealing(page, 'http://x.test/a', {
+    pollMs: 20,
+    settleAfterMs: 120,
+    readState: () => {
+      calls += 1;
+      const readyState = calls <= 2 ? 'complete' : 'loading';
+      return { currentUrl: 'http://x.test/a', readyState };
+    },
+  });
+  assert.equal(result.healedFromTimeout, false, '短暂 complete 不应被判为已就绪');
+});

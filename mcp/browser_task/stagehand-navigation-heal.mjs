@@ -44,22 +44,72 @@ export function isNavigationSettled({ currentUrl, expectedUrl, readyState }) {
  * @param options.readState 返回 { currentUrl, readyState } 的探针
  * @returns { healedFromTimeout: boolean, ms: number }
  */
-export async function navigateWithHealing(page, url, { timeoutMs = 20_000, waitUntil = 'domcontentloaded', readState } = {}) {
+export async function navigateWithHealing(page, url, {
+  timeoutMs = 20_000,
+  waitUntil = 'domcontentloaded',
+  readState,
+  pollMs = 1000,
+  settleAfterMs = 1200,
+} = {}) {
   const started = Date.now();
-  try {
-    await page.goto(url, { waitUntil, timeoutMs });
-    return { healedFromTimeout: false, ms: Date.now() - started };
-  } catch (error) {
-    // 只有超时才考虑自愈；导航被取消、地址非法、连接断开都不该被吞掉。
+
+  const healOrThrow = async error => {
     const message = String(error?.message ?? error);
+    // 只有超时才考虑自愈；导航被取消、地址非法、连接断开都不该被吞掉。
     if (!/timeout|Timeout/i.test(message)) throw error;
     // 探针失败（页面已崩、调试器断开）时保留原始超时错误，
     // 否则调用方会看到一个与真实原因无关的探针异常。
     let state = null;
     try { state = await Promise.resolve(readState?.()); } catch { state = null; }
-    if (state && isNavigationSettled({ ...state, expectedUrl: url })) {
+    if (state && isNavigationSettled({ ...state, expectedUrl: url })) return true;
+    throw error;
+  };
+
+  if (typeof readState !== 'function') {
+    try {
+      await page.goto(url, { waitUntil, timeoutMs });
+      return { healedFromTimeout: false, ms: Date.now() - started };
+    } catch (error) {
+      if (await healOrThrow(error)) return { healedFromTimeout: true, ms: Date.now() - started };
+      throw error;
+    }
+  }
+
+  // 有探针时"边导航边轮询"。
+  //
+  // 真实压测里约 1-5% 的导航，页面在 1 秒内就已 complete、pending 请求为 0、
+  // 正文完整，但 goto 仍会拖到 20-40 秒才返回。等它自己超时再补救意味着
+  // 调用方白等全程；这里改成一旦探针确认"地址到位且文档不再 loading"，
+  // 就立刻判定完成并返回，把那段无意义的等待直接砍掉。
+  //
+  // settleAfterMs 是必要的：页面在跳转过程中也会短暂出现 complete，
+  // 立刻判定会把"还没被替换掉的旧文档"当成新页面。要求就绪状态
+  // 连续保持一小段时间才认定。
+  let done = false;
+  const gotoPromise = page.goto(url, { waitUntil, timeoutMs })
+    .then(() => 'ok', error => ({ error }))
+    .finally(() => { done = true; });
+
+  let settledSince = null;
+  while (!done) {
+    await new Promise(resolve => setTimeout(resolve, pollMs));
+    if (done) break;
+    const state = await Promise.resolve(readState()).catch(() => null);
+    if (!state || !isNavigationSettled({ ...state, expectedUrl: url })) {
+      settledSince = null;
+      continue;
+    }
+    settledSince ??= Date.now();
+    if (Date.now() - settledSince >= settleAfterMs) {
+      // 页面确实就绪了：不再等原始超时。goto 继续在后台跑完即可，
+      // 它可能稍后抛超时，但那已经不影响我们，吞掉即可。
+      void gotoPromise;
       return { healedFromTimeout: true, ms: Date.now() - started };
     }
-    throw error;
   }
+
+  const outcome = await gotoPromise;
+  if (outcome === 'ok') return { healedFromTimeout: settledSince !== null, ms: Date.now() - started };
+  if (await healOrThrow(outcome.error)) return { healedFromTimeout: true, ms: Date.now() - started };
+  throw outcome.error;
 }
