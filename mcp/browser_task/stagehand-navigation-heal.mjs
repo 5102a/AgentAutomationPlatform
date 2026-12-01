@@ -13,8 +13,30 @@
  * 什么都不检查就直接吞掉超时会掩盖真正的失败，那比慢更糟。
  */
 
+/**
+ * 标准探针：读取判断"导航是否真的就绪"所需的全部状态。
+ *
+ * 之前三处调用各写一遍 `({ currentUrl: location.href, readyState: document.readyState })`，
+ * 于是谁也没带正文长度——SPA 在 pushState 之后、组件渲染之前的空窗里，
+ * 地址已经对了但 DOM 还是旧路由，会被误判成就绪。
+ *
+ * hasMainContent 的判定要足够宽松：ACP 的空列表页确实只有几句提示语，
+ * 把门槛定高会让空状态页永远等不到"就绪"。这里只排除"几乎没有任何可见内容"。
+ */
+export const STANDARD_PROBE = `(() => {
+  const text = document.body ? document.body.innerText : '';
+  const h1 = document.querySelector('h1, [role="heading"][aria-level="1"]');
+  const main = document.querySelector('main, [role="main"]');
+  return {
+    currentUrl: location.href,
+    readyState: document.readyState,
+    bodyTextLength: text ? text.trim().length : 0,
+    hasMainContent: Boolean(h1) || Boolean(main),
+  };
+})()`;
+
 /** 页面是否真的已经可用：地址对得上，且文档不再是 loading。 */
-export function isNavigationSettled({ currentUrl, expectedUrl, readyState }) {
+export function isNavigationSettled({ currentUrl, expectedUrl, readyState, bodyTextLength, hasMainContent }) {
   if (typeof readyState !== 'string' || !readyState) return false;
   if (readyState === 'loading') return false;
   if (typeof currentUrl !== 'string' || !currentUrl) return false;
@@ -22,6 +44,15 @@ export function isNavigationSettled({ currentUrl, expectedUrl, readyState }) {
   // 不排除它，导航到不可达地址会返回成功，调用方以为页面已经到了。
   if (/^chrome-error:/i.test(currentUrl)) return false;
   if (/^about:(?!blank)/i.test(currentUrl)) return false;
+  /**
+   * 地址对了还不够：SPA 在 pushState 之后、组件真正渲染之前，
+   * location.href 已经是新地址，但 DOM 还是上一个路由的内容。
+   * 只比 URL 就把这段"空窗"判成就绪，调用方会在一个还没渲染的页面上操作。
+   *
+   * 这两个可选项由调用方的探针提供；老探针不提供时保持原有语义（只看地址与 readyState），
+   * 避免因为升级探针而破坏已有调用。
+   */
+  if (Number.isFinite(bodyTextLength) && bodyTextLength < 40 && hasMainContent === false) return false;
   if (typeof expectedUrl !== 'string' || !expectedUrl) return true;
   try {
     const actual = new URL(currentUrl);
@@ -110,8 +141,15 @@ export async function navigateWithHealing(page, url, {
     .finally(() => { done = true; });
 
   let settledSince = null;
+  let firstProbe = true;
   while (!done) {
-    await new Promise(resolve => setTimeout(resolve, pollMs));
+    // 首轮探针不等待：很多"卡住的导航"在 goto 发出后几十毫秒内页面就已经就绪，
+    // 先等满一个 pollMs 才开始检查，等于把最短的自愈路径也拖成 1 秒。
+    // 用 setImmediate 让出一次事件循环：goto 若立即失败（地址非法、连接断开），
+    // 应先落到 done=true，而不是被探针抢在前面去读一个根本不存在的页面。
+    if (firstProbe) await new Promise(resolve => setImmediate(resolve));
+    else await new Promise(resolve => setTimeout(resolve, pollMs));
+    firstProbe = false;
     if (done) break;
     const state = await Promise.resolve(readState()).catch(() => null);
     if (!state || !isNavigationSettled({ ...state, expectedUrl: url })) {
@@ -131,7 +169,10 @@ export async function navigateWithHealing(page, url, {
   if (outcome === 'ok') {
     // goto 说成功还不够：错误页也是"加载成功"的文档。
     await assertNotErrorPage();
-    return { healedFromTimeout: settledSince !== null, ms: Date.now() - started };
+    // 这里永远不算自愈：goto 自己返回了，探针只是恰好也看到了就绪状态。
+    // 把"我探测到就绪"当成自愈会让绝大多数正常导航被统计成 heals，
+    // 指标失去意义——自愈的定义是"goto 没按时返回，但页面其实好了"。
+    return { healedFromTimeout: false, ms: Date.now() - started };
   }
   if (await healOrThrow(outcome.error)) return { healedFromTimeout: true, ms: Date.now() - started };
   throw outcome.error;

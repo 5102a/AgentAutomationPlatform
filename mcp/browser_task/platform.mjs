@@ -100,6 +100,46 @@ function resolvePlaywrightLinuxChromes(home, env = process.env, readDir = readdi
 }
 
 /**
+ * macOS 上的 Playwright / puppeteer 浏览器桶。
+ *
+ * 与 Linux 分支对等：很多人机器上没装正式 Chrome，但跑过 Playwright 集成测试，
+ * 桶里就有一份可用的 Chromium。缺了这条探测，这类 Mac 上 resolveDefaultChrome
+ * 会直接返回 null，表现为"浏览器能力不可用"，而实际环境完全够用。
+ *
+ * 目录结构随版本变过：新版是 chrome-mac-arm64/Google Chrome for Testing.app，
+ * 旧版是 chrome-mac/Chromium.app，两者都要探测。
+ */
+function resolvePlaywrightDarwinChromes(home, env = process.env, readDir = readdirSync) {
+  const roots = [
+    env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+    home ? path.posix.join(home, 'Library', 'Caches', 'ms-playwright') : '',
+    home ? path.posix.join(home, '.cache', 'ms-playwright') : '',
+  ].filter(Boolean);
+  const candidates = [];
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = readDir(root);
+    } catch {
+      continue;
+    }
+    const revs = entries
+      .filter(name => /^chromium-\d+$/.test(name))
+      .sort((a, b) => Number(b.slice('chromium-'.length)) - Number(a.slice('chromium-'.length)));
+    for (const rev of revs) {
+      // Apple Silicon 与 Intel 的产物目录不同，按 Apple Silicon 优先排序
+      for (const dist of ['chrome-mac-arm64', 'chrome-mac-x64', 'chrome-mac']) {
+        candidates.push(
+          path.posix.join(root, rev, dist, 'Google Chrome for Testing.app', 'Contents', 'MacOS', 'Google Chrome for Testing'),
+          path.posix.join(root, rev, dist, 'Chromium.app', 'Contents', 'MacOS', 'Chromium'),
+        );
+      }
+    }
+  }
+  return candidates;
+}
+
+/**
  * 探测各平台默认 Chrome / Chromium 可执行文件路径。
  */
 export function resolveDefaultChrome(
@@ -116,6 +156,8 @@ export function resolveDefaultChrome(
         '/Applications/Google Chrome Canary.app/Contents/MacOS/Google Chrome Canary',
         '/Applications/Chromium.app/Contents/MacOS/Chromium',
         '/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge',
+        '/Applications/Brave Browser.app/Contents/MacOS/Brave Browser',
+        ...resolvePlaywrightDarwinChromes(home, env, readDir),
       ]
     : platform === 'linux'
       ? [

@@ -193,20 +193,24 @@ test('native browser pairing is isolated by provider and cannot be overwritten b
 test('POSIX native host helpers derive extension ID, manifest dirs, and safely quoted launcher', () => {
   const id = extensionIdFromManifestKey(Buffer.from('test-key').toString('base64'));
   assert.match(id, /^[a-p]{32}$/);
-  assert.deepEqual(posixNativeMessagingDirs('darwin', '/Users/dev'), [
+  // 用"必需项都在"代替深比较：目录集合随浏览器产品线增长（CfT / Brave），
+  // 锁死完整数组会让"新增一个正确目录"被误报成回归。
+  const darwinDirs = posixNativeMessagingDirs('darwin', '/Users/dev');
+  for (const required of [
     '/Users/dev/Library/Application Support/Google/Chrome/NativeMessagingHosts',
     '/Users/dev/Library/Application Support/Chromium/NativeMessagingHosts',
-  ]);
+  ]) assert.ok(darwinDirs.includes(required), `缺少必需目录：${required}`);
   assert.deepEqual(posixNativeMessagingDirs('linux', '/home/dev'), [
     '/home/dev/.config/google-chrome/NativeMessagingHosts',
     '/home/dev/.config/chromium/NativeMessagingHosts',
     '/home/dev/.config/google-chrome-for-testing/NativeMessagingHosts',
   ]);
   assert.deepEqual(posixNativeMessagingDirs('win32', 'C:\\Users\\dev'), []);
-  assert.deepEqual(chromeLocalStatePaths('darwin', '/Users/dev'), [
+  const darwinStates = chromeLocalStatePaths('darwin', '/Users/dev');
+  for (const required of [
     '/Users/dev/Library/Application Support/Google/Chrome/Local State',
     '/Users/dev/Library/Application Support/Chromium/Local State',
-  ]);
+  ]) assert.ok(darwinStates.includes(required), `缺少必需 Local State：${required}`);
   assert.deepEqual(chromeLocalStatePaths('win32', 'C:\\Users\\dev', {}), [
     'C:\\Users\\dev\\AppData\\Local\\Google\\Chrome\\User Data\\Local State',
   ]);

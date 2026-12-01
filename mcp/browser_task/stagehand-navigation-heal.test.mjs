@@ -37,10 +37,72 @@ test('readyState 缺失或非法时保守判定为未就绪', () => {
   }
 });
 
+test('SPA 空窗：地址已变但 DOM 还没渲染，不算就绪', () => {
+  // pushState 之后、组件渲染之前：href 已经是新路由，正文还是空的。
+  // 只比 URL 会把这个瞬间判成就绪，调用方随后在一个空页面上操作。
+  assert.equal(
+    isNavigationSettled({
+      currentUrl: 'http://x.test/tasks',
+      expectedUrl: 'http://x.test/tasks',
+      readyState: 'complete',
+      bodyTextLength: 0,
+      hasMainContent: false,
+    }),
+    false,
+    '空 DOM 不算就绪',
+  );
+});
+
+test('正文短但有主内容骨架时算就绪（空列表页是正常状态）', () => {
+  // ACP 的空状态页只有一句提示语，不能因为文本短就一直等。
+  assert.equal(
+    isNavigationSettled({
+      currentUrl: 'http://x.test/tasks',
+      expectedUrl: 'http://x.test/tasks',
+      readyState: 'complete',
+      bodyTextLength: 12,
+      hasMainContent: true,
+    }),
+    true,
+  );
+});
+
+test('正文足够长时即使没有 h1/main 也算就绪', () => {
+  assert.equal(
+    isNavigationSettled({
+      currentUrl: 'http://x.test/tasks',
+      expectedUrl: 'http://x.test/tasks',
+      readyState: 'complete',
+      bodyTextLength: 200,
+      hasMainContent: false,
+    }),
+    true,
+  );
+});
+
+test('不提供正文长度时保持原有语义（只看地址与 readyState）', () => {
+  // 老调用方不传新字段不能被判成未就绪，否则升级会让他们全部超时。
+  assert.equal(
+    isNavigationSettled({ currentUrl: 'http://x.test/a', expectedUrl: 'http://x.test/a', readyState: 'complete' }),
+    true,
+  );
+});
+
 test('正常导航不触发自愈', async () => {
   const page = { goto: async () => {} };
   const result = await navigateWithHealing(page, 'http://x.test/a', { readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'complete' }) });
   assert.equal(result.healedFromTimeout, false);
+});
+
+test('慢一点但自己返回的导航也不算自愈', async () => {
+  // 语义边界：自愈的定义是"goto 没按时返回，但页面其实已经好了"。
+  // 只要 goto 自己成功返回，哪怕中途探针看到过就绪，也不是自愈。
+  // 否则统计里绝大多数正常导航都会被算成 heal，指标完全失去意义。
+  const page = { goto: async () => { await new Promise(r => setTimeout(r, 30)); } };
+  const result = await navigateWithHealing(page, 'http://x.test/a', {
+    readState: () => ({ currentUrl: 'http://x.test/a', readyState: 'complete' }),
+  });
+  assert.equal(result.healedFromTimeout, false, 'goto 自己返回时不应记作自愈');
 });
 
 test('超时但页面已就绪时自愈成功', async () => {

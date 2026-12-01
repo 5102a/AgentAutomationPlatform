@@ -17,7 +17,9 @@ const LINUX_HOME = '/home/alice';
 
 test('macOS 的 Native Messaging 目录用 Library/Application Support', () => {
   const dirs = posixNativeMessagingDirs('darwin', MAC_HOME);
-  assert.equal(dirs.length, 2);
+  // 不锁数量：产品线会增加（CfT / Brave），锁死长度会让"新增正确目录"变成失败。
+  // 要锁的是形状与必需的成员。
+  assert.ok(dirs.length >= 2, JSON.stringify(dirs));
   assert.ok(dirs.every(d => d.startsWith(MAC_HOME + '/Library/Application Support/')), '必须是 Library/Application Support 下');
   assert.ok(dirs.some(d => d.includes('Google/Chrome/NativeMessagingHosts')));
   assert.ok(dirs.some(d => d.includes('Chromium/NativeMessagingHosts')));
@@ -34,9 +36,10 @@ test('macOS 路径不含 Windows 分隔符或 Linux 配置目录', () => {
 
 test('macOS 的 Local State 路径正确', () => {
   const paths = chromeLocalStatePaths('darwin', MAC_HOME);
-  assert.equal(paths.length, 2);
+  assert.ok(paths.length >= 2, JSON.stringify(paths));
   assert.ok(paths.some(p => p === MAC_HOME + '/Library/Application Support/Google/Chrome/Local State'));
   assert.ok(paths.some(p => p === MAC_HOME + '/Library/Application Support/Chromium/Local State'));
+  assert.ok(paths.every(p => p.endsWith('/Local State')), '每一条都必须指向 Local State 文件');
 });
 
 test('Linux 用 .config，且包含 chrome-for-testing', () => {

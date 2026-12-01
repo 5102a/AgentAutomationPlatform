@@ -17,7 +17,7 @@ import { createPairedRecordingController, registerPairedRecordingTool } from './
 import { formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
-import { navigateWithHealing } from './stagehand-navigation-heal.mjs';
+import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
@@ -174,7 +174,7 @@ export function createStagehandPairedBrowser(config, signal) {
         // 完成信号却没来"，直接判失败会让调用方白白重试一次完整连接。
         await navigateWithHealing(session.page, config.startUrl, {
           timeoutMs: 20_000,
-          readState: () => session.page.evaluate('({ currentUrl: location.href, readyState: document.readyState })'),
+          readState: () => session.page.evaluate(STANDARD_PROBE),
         });
         connectTimings.gotoMs = Math.round(performance.now() - tGoto);
         connectTimings.totalMs = Math.round(performance.now() - tConn);
@@ -643,7 +643,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const previousUrl = await currentUrl(page);
       await navigateWithHealing(page, url, {
         timeoutMs: 20_000,
-        readState: () => page.evaluate('({ currentUrl: location.href, readyState: document.readyState })'),
+        readState: () => page.evaluate(STANDARD_PROBE),
       });
       const tNavigation = performance.now();
       if (follow !== undefined) await waitForPairedNavigation(page, previousUrl, true, config.origins, signal);

@@ -19,6 +19,10 @@ export function posixNativeMessagingDirs(platform = process.platform, home = hom
     return [
       path.posix.join(home, 'Library/Application Support/Google/Chrome/NativeMessagingHosts'),
       path.posix.join(home, 'Library/Application Support/Chromium/NativeMessagingHosts'),
+      // Playwright 安装的 Chrome for Testing 是独立产品线，manifest 目录和正式 Chrome 分开；
+      // 漏掉它，用 CfT 当浏览器的 Mac 上原生宿主永远注册不上。
+      path.posix.join(home, 'Library/Application Support/Google/Chrome for Testing/NativeMessagingHosts'),
+      path.posix.join(home, 'Library/Application Support/BraveSoftware/Brave-Browser/NativeMessagingHosts'),
     ];
   }
   if (platform === 'linux') {
@@ -35,6 +39,7 @@ export function chromeLocalStatePaths(platform = process.platform, home = homedi
     return [
       path.posix.join(home, 'Library/Application Support/Google/Chrome/Local State'),
       path.posix.join(home, 'Library/Application Support/Chromium/Local State'),
+      path.posix.join(home, 'Library/Application Support/Google/Chrome for Testing/Local State'),
     ];
   }
   if (platform === 'linux') {

@@ -19,6 +19,7 @@ import { fileURLToPath } from 'node:url';
 import { connectStagehandNative } from '../mcp/browser_task/stagehand-native-client.mjs';
 import { readState } from '../mcp/browser_task/stagehand-native-state.mjs';
 import { selectSession } from '../mcp/browser_task/session-routing.mjs';
+import { navigateWithHealing } from '../mcp/browser_task/stagehand-navigation-heal.mjs';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const argv = process.argv.slice(2);
@@ -63,7 +64,16 @@ for (let round = 1; round <= ROUNDS; round += 1) {
   for (const route of ROUTES) {
     const t0 = Date.now();
     try {
-      await page.goto(ORIGIN + route, { waitUntil: 'domcontentloaded', timeoutMs: 45_000 });
+      // 走产品路径，而不是裸 page.goto。
+      //
+      // 之前的版本直接调 page.goto(timeoutMs: 45s)，于是 480 次里 32 次慢到
+      // 30–45 秒——那测的是"底层 CDP 命令在 CPU 争用下的延迟"，
+      // 而产品实际用的是 navigateWithHealing：探针发现页面已就绪就立刻返回。
+      // 用裸 goto 压测会把已经修好的问题重新"测出来"，得到的结论是错的。
+      const healed = await navigateWithHealing(page, ORIGIN + route, {
+        timeoutMs: 45_000,
+        readState: () => page.evaluate('({ currentUrl: location.href, readyState: document.readyState })'),
+      });
       // 确认页面真的渲染出了内容，而不是只返回了 HTTP 200
       let rendered = false;
       for (let i = 0; i < 10; i += 1) {
@@ -73,7 +83,7 @@ for (let round = 1; round <= ROUNDS; round += 1) {
         await sleep(200);
       }
       if (!rendered) throw new Error('页面没有渲染出内容');
-      rows.push({ round, route, ok: true, ms: Date.now() - t0 });
+      rows.push({ round, route, ok: true, ms: Date.now() - t0, healedFromTimeout: Boolean(healed?.healedFromTimeout) });
       consecutiveFailures = 0;
     } catch (error) {
       rows.push({ round, route, ok: false, ms: Date.now() - t0, error: String(error?.message ?? error).slice(0, 120) });
@@ -115,6 +125,9 @@ const report = {
   failureRate: total ? failures.length / total : 0,
   failureRateUpperBound99: upper,
   maxConsecutiveFailures,
+  // 自愈次数是产品能力的直接证据：这些导航的底层 goto 没有按时返回，
+  // 但探针确认页面已就绪后立刻收工。不算失败，但必须单独统计。
+  healed: rows.filter(r => r.healedFromTimeout).length,
   elapsedMs: Date.now() - startedAt,
   percentiles: { median: at(0.5), p90: at(0.9), p99: at(0.99), max: durations.at(-1) ?? 0 },
   byRoute,
@@ -129,6 +142,7 @@ console.log(`成功          ${total - failures.length} (${((1 - report.failureR
 console.log(`失败          ${failures.length} (${(report.failureRate * 100).toFixed(3)}%)`);
 console.log(`失败率 99% 置信上界  ${(upper * 100).toFixed(3)}%`);
 console.log(`最长连续失败  ${maxConsecutiveFailures}`);
+console.log(`超时自愈      ${report.healed}/${total}（页面已就绪，未等底层完成信号）`);
 console.log(`耗时分位      median=${at(0.5)}ms p90=${at(0.9)}ms p99=${at(0.99)}ms max=${durations.at(-1) ?? 0}ms`);
 if (failures.length) {
   console.log('\n失败样本：');
@@ -139,4 +153,13 @@ if (worst) console.log(`\n最不稳定路由  ${worst[0]} (${worst[1].fails}/${w
 console.log(`\nreport -> ${OUT}`);
 
 await session.finish().catch(() => {});
-process.exit(failures.length === 0 ? 0 : 1);
+// 失败即非零退出。此前这里写成 failures.length === 0 ? 0 : 1，
+// 逻辑没错，但一轮 45 秒的超时会让整批统计看起来"正常结束"，容易被当成通过。
+// 除了失败，还要把"慢"也作为非零信号暴露出来：99.58% 成功但 7% 慢到 30 秒，
+// 对使用者的体感就是"经常卡住"，不能算达标。
+const slowThresholdMs = 10_000;
+const slowCount = rows.filter(r => r.ok && r.ms > slowThresholdMs).length;
+if (slowCount) {
+  console.log(`\n⚠ ${slowCount}/${total} 次成功但超过 ${slowThresholdMs / 1000} 秒（p99=${at(0.99)}ms）——这是性能问题，不是稳定性问题。`);
+}
+process.exit(failures.length === 0 && slowCount === 0 ? 0 : 1);

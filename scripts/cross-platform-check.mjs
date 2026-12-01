@@ -12,7 +12,7 @@
  */
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import { writeFile, chmod, mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir, homedir } from 'node:os';
@@ -22,7 +22,10 @@ import {
   renderPosixNativeLauncher,
 } from '../mcp/browser_task/stagehand-native-state.mjs';
 
-const DIR = 'E:/code/AgentAutomationPlatform/mcp/browser_task';
+// 从脚本自身位置推导仓库内的模块目录。写死绝对路径会让这个"在任意 Mac 上
+// clone 后就能跑"的自检脚本在别的机器上直接找不到模块。
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const DIR = path.resolve(HERE, '..', 'mcp', 'browser_task');
 const platform = process.platform;
 const results = [];
 
@@ -92,24 +95,71 @@ if (platform === 'darwin') {
   });
 }
 
-// ---- 2. POSIX 启动器（Windows 上也能生成，只是不执行） ----
-if (platform !== 'win32') {
-  console.log('\nPOSIX 启动器：');
+// ---- 2. 三端路径推导（纯函数，不依赖当前平台） ----
+// 只在当前平台上验证是不够的：在 Windows 上开发时，macOS 分支永远不会被执行，
+// 而它恰恰是最难实机验证的一端。纯函数形式可以在这里把三端一起验一遍。
+console.log('\n三端路径推导（模拟）：');
+{
+  const cases = [
+    { platform: 'darwin', home: '/Users/probe', forbidden: ['\\', 'AppData', '/.config/'] },
+    { platform: 'linux', home: '/home/probe', forbidden: ['\\', 'AppData', 'Library/Application Support'] },
+  ];
+  for (const c of cases) {
+    check(`${c.platform} 路径形态正确`, () => {
+      const d = posixNativeMessagingDirs(c.platform, c.home);
+      const s = chromeLocalStatePaths(c.platform, c.home, {});
+      if (!d.length || !s.length) throw new Error('未返回路径');
+      for (const p of [...d, ...s]) {
+        if (!p.startsWith(c.home + '/')) throw new Error(`不在 home 下：${p}`);
+        for (const bad of c.forbidden) {
+          if (p.includes(bad)) throw new Error(`混入 ${bad}：${p}`);
+        }
+      }
+      return `${d.length} 个宿主目录 / ${s.length} 个 Local State`;
+    });
+  }
+  check('darwin 包含 Chrome for Testing 目录', () => {
+    const d = posixNativeMessagingDirs('darwin', '/Users/probe');
+    if (!d.some(p => p.includes('Chrome for Testing'))) {
+      throw new Error('缺少 CfT 目录：用 Playwright 浏览器的 Mac 会注册不上原生宿主');
+    }
+    return 'CfT 已覆盖';
+  });
+  check('win32 不返回 POSIX 目录', () => {
+    if (posixNativeMessagingDirs('win32', 'C:\\Users\\probe').length) throw new Error('应返回空');
+    return '走注册表';
+  });
+}
+// 注意 renderPosixNativeLauncher 的签名是四个位置参数：
+//   (nodePath, hostScript, configFile, providerName)
+// 早先这里误传了一个对象，生成出 exec "$NODE" 'undefined' 'undefined' 'undefined'，
+// 而检查只断言了 shebang，于是"启动器有 Bug"被报成了 ok。这里同时断言参数落位。
+console.log('\nPOSIX 启动器：');
+{
+  const probe = {
+    node: '/usr/local/bin/node',
+    host: '/tmp/aap-probe/host.mjs',
+    config: '/tmp/aap-probe/local.json',
+    provider: 'default',
+  };
   let launcher = null;
   try {
-    launcher = renderPosixNativeLauncher({
-      nodePath: process.execPath,
-      scriptPath: '/tmp/aap-probe/host.mjs',
-      configPath: '/tmp/aap-probe/local.json',
-    });
+    launcher = renderPosixNativeLauncher(probe.node, probe.host, probe.config, probe.provider);
     if (!launcher.startsWith('#!')) throw new Error('缺少 shebang');
-    console.log('  ok   启动器脚本可生成且有 shebang');
-    results.push({ name: 'launcher', ok: true, detail: 'shebang ok' });
+    if (launcher.includes('undefined')) throw new Error('生成结果里出现 undefined，参数没有落位');
+    const execLine = launcher.split('\n').find(line => line.startsWith('exec '));
+    if (!execLine) throw new Error('缺少 exec 行');
+    for (const [label, value] of Object.entries({ host: probe.host, config: probe.config, provider: probe.provider })) {
+      if (!execLine.includes(value)) throw new Error(`exec 行缺少 ${label}：${execLine}`);
+    }
+    if (!execLine.includes('"$NODE"')) throw new Error('exec 必须使用探测出来的 $NODE');
+    console.log('  ok   启动器脚本参数落位正确');
+    results.push({ name: 'launcher', ok: true, detail: '参数落位 ok' });
   } catch (error) {
     console.log(`  FAIL 启动器生成 — ${String(error?.message ?? error).slice(0, 100)}`);
     results.push({ name: 'launcher', ok: false, detail: String(error?.message ?? error) });
   }
-  if (launcher) {
+  if (launcher && platform !== 'win32') {
     const tmp = await mkdtemp(path.join(tmpdir(), 'aap-launcher-'));
     const file = path.join(tmp, 'launcher.sh');
     try {

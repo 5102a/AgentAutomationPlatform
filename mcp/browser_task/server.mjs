@@ -797,11 +797,23 @@ process.stdin.once('end', () => {
  * 这里记录并继续运行。真正需要终止的错误仍会通过正常路径暴露，
  * 不需要靠进程崩溃来传递。
  */
+const expectedRejections = { total: 0, lastLogAt: 0 };
 process.on('unhandledRejection', reason => {
   const message = String(reason?.message ?? reason ?? '').slice(0, 300);
-  // 导航被新请求取代是并发操作的正常结果，不该刷成噪音
-  const expected = /superseded|Target closed|Detached while handling|has been closed/i.test(message);
-  if (!expected) console.error(`[aap-browser] unhandled rejection: ${message}`);
+  // 并发操作与扩展重启产生的 rejection 属于预期内，但如果完全静默，
+  // 扩展持续掉线就变成"看起来一切正常"。所以计数并按分钟节流上报：
+  // 第一次立刻打，之后同一类错误每分钟最多一行，带上累计次数。
+  const expected = /superseded|Target closed|Detached while handling|has been closed|did not respond|EXTENSION_TIMEOUT/i.test(message);
+  if (!expected) {
+    console.error(`[aap-browser] unhandled rejection: ${message}`);
+    return;
+  }
+  expectedRejections.total += 1;
+  const now = Date.now();
+  if (now - expectedRejections.lastLogAt >= 60_000) {
+    expectedRejections.lastLogAt = now;
+    console.error(`[aap-browser] 预期内 rejection ×${expectedRejections.total}（最近：${message}）`);
+  }
 });
 process.on('uncaughtException', error => {
   const message = String(error?.message ?? error ?? '').slice(0, 300);

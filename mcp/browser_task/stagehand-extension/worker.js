@@ -224,7 +224,16 @@ function closeTab(task, keepOpen = false) {
 }
 function connect() {
   if (native) return handshake;
-  const port = chrome.runtime.connectNative(HOST);
+  // connectNative 会同步抛错（宿主未注册、清单损坏、被策略禁用）。
+  // 调用方既有 fire-and-forget 的监听器，也有 await 的路径，任何一条都不能
+  // 因为"宿主暂时不在"而让扩展崩掉——扩展死了，连 30 秒 alarm 都不会再触发。
+  let port;
+  try {
+    port = chrome.runtime.connectNative(HOST);
+  } catch (error) {
+    state = { message: error?.message || '无法连接本机 AAP 宿主。' };
+    return Promise.resolve();
+  }
   native = port;
   let headlessAutoApproved = false;
   handshake = new Promise(resolve => {
@@ -248,9 +257,13 @@ function connect() {
     port.onDisconnect.addListener(() => {
       if (native !== port) return;
       native = undefined;
+      reconnectAttempt = 0;
       state = { message: chrome.runtime.lastError?.message || '本机 AAP 已断开。' };
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
       resolve();
+      // 断连后只靠 30 秒的 alarm 重连太慢：宿主正在等的命令会挂起到超时。
+      // 这里主动退避重连，把"服务端重启/扩展重载"的恢复时间从最坏 30 秒压到数百毫秒。
+      scheduleReconnect();
     });
     void Promise.all([identity(), scopedRulesReady]).then(([data, scopedLanes]) => {
       if (native === port) port.postMessage({
@@ -261,6 +274,34 @@ function connect() {
     });
   });
   return handshake;
+}
+
+/**
+ * 断连后的主动重连。
+ *
+ * connectNative 连续失败会抛错（宿主不存在、配置损坏），必须捕获，
+ * 否则未处理的异常会让 Service Worker 直接死掉，之后 alarm 也不会再触发。
+ *
+ * 重连上限存在的原因不是"放弃"，而是：真正的重连兜底是 30 秒的 alarm，
+ * 这里只是把常见场景（宿主重启、扩展重载）的快路径做出来。
+ */
+const RECONNECT_DELAYS_MS = [150, 400, 1000, 2500, 5000];
+let reconnectAttempt = 0;
+let reconnectTimer = null;
+function scheduleReconnect() {
+  if (reconnectTimer || typeof setTimeout !== 'function') return;
+  const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+  reconnectAttempt += 1;
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    if (native) return;
+    try {
+      void connect();
+    } catch {
+      // connectNative 同步抛错时也要继续排下一次
+    }
+    if (!native) scheduleReconnect();
+  }, delay);
 }
 
 async function attachTaskTab(tab, tabId) {

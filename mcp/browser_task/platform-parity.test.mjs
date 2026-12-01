@@ -22,10 +22,14 @@ const HOME = '/Users/tester';
 
 test('macOS：Native Messaging 目录与 Local State 路径都落在 Library 下', () => {
   const dirs = posixNativeMessagingDirs('darwin', HOME);
-  assert.deepEqual(dirs, [
+  // 用"包含"而不是深比较：目录集合会随浏览器产品线增长，
+  // 这里要锁的是两条必需路径都在，且没有混入别的平台形态。
+  for (const required of [
     '/Users/tester/Library/Application Support/Google/Chrome/NativeMessagingHosts',
     '/Users/tester/Library/Application Support/Chromium/NativeMessagingHosts',
-  ]);
+  ]) {
+    assert.ok(dirs.includes(required), `缺少必需目录：${required}`);
+  }
   const states = chromeLocalStatePaths('darwin', HOME);
   assert.ok(states.every(p => p.includes('/Library/Application Support/')));
   assert.ok(states.every(p => p.endsWith('/Local State')));
