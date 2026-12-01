@@ -218,9 +218,66 @@ async function attackErrorMessageQuality() {
     outcome.ok ? (isErrorPage ? '识别为错误页' : '误判为成功') : '直接拒绝', ms);
 }
 
+/** 攻击 9：注入会抛异常的页面（检验求值失败不拖垮任务） */
+async function attackThrowingPage() {
+  const started = Date.now();
+  // data: URL 里放一段会抛错的脚本，再注入循环阻塞
+  const hostile = 'data:text/html,' + encodeURIComponent(
+    '<html><body><h1>hostile</h1><script>window.onerror=()=>true;setTimeout(()=>{while(true){}},0)</script></body></html>');
+  const loaded = await page.goto(hostile, { waitUntil: 'domcontentloaded', timeoutMs: 10_000 }).then(() => true, () => false);
+  await sleep(500);
+  // 页面主线程已被占死，求值应当超时——关键是它不能把整个进程挂掉
+  const evaluated = await page.evaluate('1+1').catch(() => null);
+  // 之后必须还能导航到正常页面
+  const recovered = await page.goto(ORIGIN + '/tasks', { waitUntil: 'domcontentloaded', timeoutMs: 30_000 }).then(() => true, () => false);
+  const ms = Date.now() - started;
+  record('恶意页面不拖垮任务', loaded && recovered, `加载=${loaded} 求值=${evaluated ?? '超时'} 恢复=${recovered}`, ms);
+}
+
+/** 攻击 10：极深 DOM 与超长文本（检验快照规模） */
+async function attackHeavyDom() {
+  const started = Date.now();
+  const nested = 'data:text/html,' + encodeURIComponent(
+    '<html><body>' + '<div>'.repeat(200) + 'x'.repeat(100000) + '</div>'.repeat(200) + '</body></html>');
+  const loaded = await page.goto(nested, { waitUntil: 'domcontentloaded', timeoutMs: 15_000 }).then(() => true, () => false);
+  // 读页面长度应当成功，且不能在合理时间内爆炸
+  const length = await page.evaluate('document.body.innerText.length').catch(() => null);
+  const recovered = await page.goto(ORIGIN + '/tasks', { waitUntil: 'domcontentloaded', timeoutMs: 30_000 }).then(() => true, () => false);
+  const ms = Date.now() - started;
+  record('极深DOM与超长文本', loaded && recovered, `加载=${loaded} 长度=${length ?? '失败'} 恢复=${recovered}`, ms);
+}
+
+/** 攻击 11：连续快速失败（检验不会积压成雪崩） */
+async function attackFailureStorm() {
+  const started = Date.now();
+  let rejected = 0;
+  const total = 8;
+  for (let i = 0; i < total; i += 1) {
+    const failed = await page.goto('http://127.0.0.1:59999/', { waitUntil: 'domcontentloaded', timeoutMs: 5000 })
+      .then(async () => {
+        const url = await page.evaluate('location.href').catch(() => '');
+        return /^chrome-error:/i.test(url || '');
+      }, () => true);
+    if (failed) rejected += 1;
+  }
+  // 风暴之后必须还能正常导航
+  const recovered = await page.goto(ORIGIN + '/settings', { waitUntil: 'domcontentloaded', timeoutMs: 30_000 })
+    .then(async () => {
+      for (let i = 0; i < 12; i += 1) {
+        const heading = await page.evaluate('document.querySelector("h1")?.textContent || ""').catch(() => '');
+        if (heading.trim()) return true;
+        await sleep(250);
+      }
+      return false;
+    }, () => false);
+  const ms = Date.now() - started;
+  record('连续失败风暴', rejected === total && recovered, `${rejected}/${total} 被正确识别，恢复=${recovered}`, ms);
+}
+
 console.log('=== 红蓝对抗：主动制造故障 ===\n');
 for (const attack of [attackRapidNavigation, attackSnapshotDuringNavigation, attackExtremeViewport,
-  attackInvalidNavigation, attackRecoveryAfterFailure, attackEndurance, attackInterruptMidLoad, attackErrorMessageQuality]) {
+  attackInvalidNavigation, attackRecoveryAfterFailure, attackEndurance, attackInterruptMidLoad,
+  attackErrorMessageQuality, attackThrowingPage, attackHeavyDom, attackFailureStorm]) {
   try {
     await attack();
   } catch (error) {
