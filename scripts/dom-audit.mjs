@@ -102,7 +102,21 @@ function normalizeRoute(raw) {
 const AUDIT = `(() => {
   const doc = document.documentElement;
   const rect = el => { const r = el.getBoundingClientRect(); return { w: Math.round(r.width), h: Math.round(r.height) }; };
-  const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  // 只把"用户真的看得见、点得着"的元素纳入度量。
+  // 1x1 的 <input type="file"> 是隐藏上传控件的标准做法（由可见按钮触发），
+  // 把它算成"点击目标过小"会让审计报出一堆假阳性，真正的问题反而被淹没。
+  const visible = el => {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 1 || r.height <= 1) return false;
+    const st = getComputedStyle(el);
+    if (st.visibility === 'hidden' || st.display === 'none' || Number(st.opacity) === 0) return false;
+    // 通过 clip / 1px 定位藏起来的元素同样不算
+    if (/rect\(0px, 0px, 0px, 0px\)/.test(st.clip)) return false;
+    if (st.clipPath && /inset\(50%\)/.test(st.clipPath)) return false;
+    if (el.getAttribute('aria-hidden') === 'true') return false;
+    if (el.getAttribute('tabindex') === '-1' && el.tagName === 'INPUT' && el.type === 'file') return false;
+    return true;
+  };
   const smallTargets = [];
   const tinyText = [];
   for (const el of document.querySelectorAll('button,a,[role=button],input,select,textarea')) {
