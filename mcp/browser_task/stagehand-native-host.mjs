@@ -152,9 +152,33 @@ function pruneTimedOutRequests() {
   }
 }
 
+/**
+ * 每条命令等多久。
+ *
+ * 这里的预算必须比调用方愿意等的时间更长，否则会出现"调用方还在正常等待，
+ * 宿主先一步判死刑"的假超时：命令其实还在扩展里正常推进，只是被我们提前放弃了。
+ * 真实压测里 /planning、/screenwriting、/videos 分别耗时 19.5s、15.2s、24.9s，
+ * 全部高于 12s，于是每次都被当成"扩展无响应"。
+ *
+ * 因此：
+ * - 导航类命令给 28s，比调用方统一的 20s 多留 8s 余量，让调用方自己的超时先到期；
+ * - 调用方显式传了 timeoutMs 就再往上抬，永远不窄于调用方愿意等的时长；
+ * - 截图单独一档（15s），其余命令维持原来的 12s。
+ */
+const NAVIGATION_METHODS = new Set([
+  'Page.navigate', 'Page.reload', 'Page.navigateToHistoryEntry', 'Page.getNavigationHistory',
+]);
+function commandTimeout(args) {
+  const caller = Number.isFinite(args?.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : 0;
+  const method = args?.method;
+  if (NAVIGATION_METHODS.has(method)) return Math.max(28_000, caller + 8_000);
+  if (method === 'Page.captureScreenshot') return Math.max(15_000, caller + 2_000);
+  return Math.max(12_000, caller + 2_000);
+}
+
 function extension(op, task, args = {}) {
   const id = ++nextId;
-  const timeoutMs = op === 'command' && args?.method === 'Page.captureScreenshot' ? 15000 : 12000;
+  const timeoutMs = op === 'command' ? commandTimeout(args) : 12_000;
   return new Promise((resolve, reject) => {
     const deadline = setTimeout(() => {
       requests.delete(id);
