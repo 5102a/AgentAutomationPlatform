@@ -110,13 +110,30 @@ export async function openBrowserGateway({ config, gateway, route, signal, allow
           if (!headersReceived) upstream.destroy(new Error('upstream_header_timeout'));
         }, UPSTREAM_HEADER_TIMEOUT_MS);
         headerTimer.unref?.();
+        /**
+         * 首个 SSE 事件的超时。
+         *
+         * 基准里 A02/A08 超时且 modelRequests 为 null——请求发出去了，
+         * 但从没收到 message_start，所以 models 集合一直为空，
+         * 上层据此判定"网关没有确认模型"。
+         *
+         * header 已经到了、body 却迟迟不来，这是一种既不算失败也不算成功的
+         * 中间态。没有这道超时，它只会静静挂到任务死线，然后报成
+         * "到达截止时间"，把真正的原因（网关不吐数据）完全盖掉。
+         */
+        const firstEventTimer = setTimeout(() => {
+          if (models.size === 0) upstream.destroy(new Error('upstream_first_event_timeout'));
+        }, UPSTREAM_HEADER_TIMEOUT_MS * 2);
+        firstEventTimer.unref?.();
         upstreams.add(upstream);
         upstream.on('close', () => {
           clearTimeout(headerTimer);
+          clearTimeout(firstEventTimer);
           upstreams.delete(upstream);
         });
         upstream.on('error', () => {
           clearTimeout(headerTimer);
+          clearTimeout(firstEventTimer);
           if (retryOnce()) return;
           if (!response.headersSent) response.writeHead(502);
           response.end();
