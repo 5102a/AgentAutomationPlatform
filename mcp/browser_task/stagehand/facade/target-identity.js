@@ -146,6 +146,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   const element = find(xpath);
   const valid = () => Boolean(expected && element?.isConnected && find(xpath) === element && describe(element) === expected);
   if (!valid()) return 'stale';
+  if (op === 'check') return 'ok';
   if (op === 'scroll') {
     if (element instanceof Element) {
       const ownerWin = (element.ownerDocument || document).defaultView || window;

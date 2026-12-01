@@ -189,7 +189,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     guard = guardBrowserTools(trace, ledger, operation, signal, statusHeaders, { readOnlyMode: args.mode === 'readonly' || args.guideMode === 'copilot' });
     const result = await run(trace, guard);
     await guard.settled();
-    const deliveryError = result.structuredContent?.error?.code === 'DOWNLOAD_ARTIFACT_UNVERIFIED'
+    const deliveryError = ['DOWNLOAD_ARTIFACT_UNVERIFIED', 'DOWNLOAD_REDIRECT_BLOCKED'].includes(result.structuredContent?.error?.code)
       ? result.structuredContent.error : undefined;
     if (ledger.last()?.state === 'applied' && operation) {
       if (deliveryError) return fail({ ...deliveryError, effect: 'applied' });
@@ -200,8 +200,8 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       return await unresolved({ reason: 'CLEANUP_NOT_CONFIRMED' }, { tabCleanup: { status: 'unverified' } });
     }
     if (guard.uncertain() || (result.isError && guard.dispatched())) {
-      const { tabCleanup, budget } = result.structuredContent ?? {};
-      return await unresolved(undefined, { tabCleanup, budget, ...(deliveryError && { deliveryError }) });
+      const { tabCleanup, budget, downloadArtifacts } = result.structuredContent ?? {};
+      return await unresolved(undefined, { tabCleanup, budget, ...(deliveryError && { deliveryError }), ...(downloadArtifacts?.length > 0 && { downloadArtifacts }) });
     }
     if (result.isError) return result;
     if (operation && guard.dispatched()) {

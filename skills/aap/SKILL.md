@@ -74,7 +74,7 @@ aap dream run --dry-run --json
 - 纯阅读用 `mode: "readonly"`；SPA 需点标签/展开筛选用 `mode: "auto"`。
 - `visible`、`foreground`、`keepOpen`、引导、录屏和自定义下载目录用于单实例执行。默认只读调度会自动走单实例。显式并发只读请求同时携带这些选项会返回 `INVALID_EXECUTION_SCOPE`，可设置 `parallel.instances: 1`。混合任务的这些选项用于单实例执行阶段。
 - 有业务写副作用时**必须**传稳定 `operation: { id, statusUrl }`；失败、超时或收到 `RECONCILIATION_REQUIRED` 时，先查 `browser_trace` 或沿用原 `operation.id` 只读对账，**严禁换新 ID 盲目重放**。
-- 配对 Chrome 下载任务可指定 `downloadDir`。收到 `DOWNLOAD_ARTIFACT_UNVERIFIED` 或同码的 `deliveryError` 时，先核对 Chrome 下载记录和实际文件位置。
+- 配对 Chrome 下载任务可指定 `downloadDir`。已观察的同源声明式小文件下载可直接返回 `downloadArtifacts`，按其中的实际路径核验。收到 `DOWNLOAD_ARTIFACT_UNVERIFIED` 或同码的 `deliveryError` 时，先核对 Chrome 下载记录和实际文件位置。
 - 严格遵循 `error.recovery`（`mode: "human"` 如登录/MFA/验证码/权限须升级人工）。
 
 **自愈行为**（无需调用方干预，但要知道它们存在）：

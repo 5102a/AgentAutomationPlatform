@@ -15,7 +15,7 @@ import { GUIDE_CONTAINER_ID, clearGuideInPage } from './guide-overlay.mjs';
 import { registerPairedDevtoolsTool } from './paired-devtools.mjs';
 import { narratePairedAction, registerPairedGuideTool } from './paired-guide.mjs';
 import { createPairedRecordingController, registerPairedRecordingTool } from './paired-recording.mjs';
-import { formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
+import { fetchPairedDownload, formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedDownload, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
@@ -42,6 +42,8 @@ export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
   const text = message => ({ content: [{ type: 'text', text: message }] });
   const savedScreenshots = [];
+  const savedDownloads = [];
+  const attemptedDownloadLinks = new Set();
   const toolTimings = [];
   const connectTimings = { nativeConnectMs: 0, gotoMs: 0, totalMs: 0 };
   let connection;
@@ -446,7 +448,13 @@ export function createStagehandPairedBrowser(config, signal) {
       const saved = await savePng(page, 'annotated', placed);
       captureMs = saved.captureMs;
       writeMs = saved.writeMs;
-      return text(JSON.stringify({ annotated: placed, screenshotPath: saved.filePath, url: page.url() }));
+      const preview = saved.image.length <= MAX_INLINE_PNG_PREVIEW_BYTES;
+      const receipt = text(JSON.stringify({
+        annotated: placed, screenshotPath: saved.filePath, url: page.url(),
+        ...(!preview && { previewUnavailable: true }),
+      }));
+      if (preview) receipt.content.push({ type: 'image', mimeType: 'image/png', data: saved.image.toString('base64') });
+      return receipt;
     } finally {
       if (!keepOverlay) {
         const tClean = performance.now();
@@ -511,10 +519,11 @@ export function createStagehandPairedBrowser(config, signal) {
   }
 
   server.registerTool('run', {
-    description: 'Provide exactly one top-level operation per call. Navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload). Returns a fresh snapshot.',
+    description: 'Provide exactly one top-level operation per call. Save an observed same-origin download link by ID with download (small files, explicit task downloadDir), or navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload). Returns a fresh snapshot.',
     inputSchema: {
       url: z.url({ protocol: /^https?$/ }).optional(),
       follow: z.string().max(60).optional().describe('ID of an observed link to open in this task tab for read-only navigation.'),
+      download: z.string().min(1).max(60).optional().describe('Observed link ID to export to the task download directory. Only a same-origin link with the HTML download attribute is eligible.'),
       history: z.enum(['back', 'forward', 'reload']).optional().describe('Navigate browser history: back, forward, or reload.'),
       wait: z.strictObject({
         text: z.string().trim().min(1).max(200).optional().describe('Wait until this visible text appears on the page.'),
@@ -536,10 +545,26 @@ export function createStagehandPairedBrowser(config, signal) {
       }).optional().describe('Preset how the next native browser alert/confirm/prompt/beforeunload dialog should be handled.'),
       actions: z.array(RefActionSchema).min(1).max(10).optional(),
     },
-  }, handle(async (page, { url, follow, history, wait, tab, dialog, actions }) => {
+  }, handle(async (page, { url, follow, download, history, wait, tab, dialog, actions }, { preUrl }) => {
     const t0 = performance.now();
-    if ([url, follow, history, wait, tab, dialog, actions].filter(value => value !== undefined).length !== 1) {
-      throw new Error('Provide exactly one of url, follow, history, wait, tab, dialog or actions.');
+    if ([url, follow, download, history, wait, tab, dialog, actions].filter(value => value !== undefined).length !== 1) {
+      throw new Error('Provide exactly one of url, follow, download, history, wait, tab, dialog or actions.');
+    }
+    if (download !== undefined) {
+      const id = normalizeSnapshotId(download);
+      const target = config.exportDownloadLinks && await resolvePairedDownload(page, latest, id, preUrl);
+      const xpath = target && targetXPath(target.xpath);
+      const expected = xpath && latest.identities?.[xpath];
+      if (!expected || await page.evaluate(browserTargetIdentity, { op: 'check', xpath, expected }) !== 'ok') throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Export requires an observed same-origin download link and an explicit downloadDir.');
+      const downloads = (await activeSession?.getDiagnostics?.())?.downloads ?? [];
+      if (attemptedDownloadLinks.has(target.href) || downloads.some(item => item.url === target.href)) {
+        throw new Error('A download for this link was already attempted in this task. Verify its original result before repeating it.');
+      }
+      attemptedDownloadLinks.add(target.href);
+      const file = await fetchPairedDownload(page, target, preUrl, config.downloadDir, signal);
+      savedDownloads.push(file);
+      toolTimings.push({ tool: 'run', mode: 'download', totalMs: Math.round(performance.now() - t0) });
+      return text(JSON.stringify({ downloaded: file }));
     }
     if (dialog !== undefined) {
       if (!activeSession?.setNextDialog) throw new Error('Native dialog control is unavailable in this session.');
@@ -695,6 +720,20 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       return { xpath: targetXPath(xpath), targetXpath, link: latest.links?.[id], identity: latest.identities[targetXPath(xpath)] };
     });
+    if (config.exportDownloadLinks) {
+      for (const [index, action] of actions.entries()) {
+        if (action.op !== 'click') continue;
+        const eligible = await page.evaluate(xpath => {
+          try {
+            const anchor = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
+              ?.closest?.('a[download][href]');
+            return Boolean(anchor && /^https?:$/.test(anchor.protocol) && anchor.origin === location.origin
+              && anchor.href !== location.href && !anchor.hash && !anchor.username && !anchor.password && !anchor.hasAttribute('onclick'));
+          } catch { return false; }
+        }, resolvedXPaths[index].xpath);
+        if (eligible) throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Save this same-origin link with run({download: observedLinkId}) to use the requested directory.');
+      }
+    }
     latest = undefined;
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
@@ -835,6 +874,7 @@ export function createStagehandPairedBrowser(config, signal) {
     finish,
     diagnostics: async () => (activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null),
     screenshots: () => [...savedScreenshots],
+    downloadArtifacts: () => [...savedDownloads],
     recording: () => recording.getSaved(),
     timings: () => ({
       connect: { ...connectTimings },

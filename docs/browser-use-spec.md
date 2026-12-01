@@ -33,6 +33,10 @@
 
 配对 Chrome 任务指定 `downloadDir` 时，AAP 会核验观察到的下载是否在该目录生成新文件。无法确认时，任务报告 `DOWNLOAD_ARTIFACT_UNVERIFIED`。若此前的操作需要对账，下载原因随 `RECONCILIATION_REQUIRED` 的 `deliveryError` 返回。
 
+指定下载目录时，常规交互任务可通过页面已经观察到的同源 HTML 下载链接交付最多 384 KiB 的文件。回执的 `downloadArtifacts` 提供实际路径、字节数和来源。该通路会保留目录中的旧文件。遇到重定向时返回 `DOWNLOAD_REDIRECT_BLOCKED`，目标地址不会被请求。Chrome 原生下载、依赖点击脚本生成的文件和跨站下载仍按各自的浏览器路径处理。
+
+标注操作复用已经捕获的 PNG 提供预览。超出内联大小上限时，回执提供保存路径和实际标注信息。
+
 ### 4. 抗干扰与自愈能力
 - **非破坏性干扰自愈**：面对人为误触、短暂弹层遮挡、页面滚动偏移或 DOM 异步重渲染导致的 `SNAPSHOT_CHANGED` / 0-dispatched `TARGET_IDENTITY_CHANGED` / 元素短时不可见，工具层自动滚入视口并允许 Agent 刷新快照、回正路由后继续执行，不误锁任务。
 - **SPA 提交容错**：`press`（如 `Enter`）在 `keydown` 已送达目标元素并触发前端框架立即卸载输入框时，不再将紧随的 `keyup` 误判为目标偏移。
@@ -62,3 +66,5 @@
 五轮对抗回归的基线、实机结果和已知缺口见[验收回执](evidence/browser-adversarial-2026-12-01.json)。
 
 [20 轮真实模型任务回执](evidence/browser-task-convergence-2026-12-01.json)按最终交付判定结果，记录了重复场景及配对 Chrome 下载目录缺口。
+
+[20 轮红蓝对抗回执](evidence/browser-red-blue-2026-12-02.json)记录完整任务失败、蓝军改动及相同输入复测。

@@ -1,3 +1,5 @@
+import { link, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import path from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { compactSnapshot } from './platform.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
@@ -58,6 +60,82 @@ export async function resolvePairedLink(page, snapshot, id, origins) {
   if (!isPageLink(observed, snapshot.url, origins)) return null;
   const current = await readCurrentPageLink(page, snapshot.ids[id]);
   return current === new URL(observed, snapshot.url).href && page.url() === snapshot.url ? current : null;
+}
+
+export async function resolvePairedDownload(page, snapshot, id, currentUrl) {
+  if (snapshot?.url !== currentUrl || !Object.hasOwn(snapshot.ids, id) || !Object.hasOwn(snapshot.links ?? {}, id)) return null;
+  const observed = URL.parse(snapshot.links[id], currentUrl);
+  if (!observed || !/^https?:$/.test(observed.protocol) || observed.origin !== new URL(currentUrl).origin
+      || observed.username || observed.password || observed.hash || observed.href === currentUrl) return null;
+  const proposed = await page.evaluate(({ xpath, url, href }) => {
+    if (location.href !== url) return null;
+    const node = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    const anchor = (node?.nodeType === 3 ? node.parentElement : node)?.closest?.('a[download][href]');
+    return anchor && anchor.href === href && !anchor.hasAttribute('onclick') ? anchor.getAttribute('download') : null;
+  }, { xpath: snapshot.ids[id], url: currentUrl, href: observed.href });
+  if (typeof proposed !== 'string') return null;
+  const filename = proposed || decodeURIComponent(observed.pathname.split('/').at(-1));
+  if (!filename || filename.length > 180 || /[<>:"/\\|?*\x00-\x1f]|^[ .]|[ .]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/iu.test(filename)) {
+    throw new Error('The download link does not provide a safe filename.');
+  }
+  return { href: observed.href, filename, xpath: snapshot.ids[id], downloadAttribute: proposed };
+}
+
+export async function fetchPairedDownload(page, target, currentUrl, directory, signal) {
+  const destination = await realpath(directory);
+  const folder = await mkdtemp(path.join(destination, '.aap-download-'));
+  const temporary = path.join(folder, 'response');
+  try {
+    signal.throwIfAborted();
+    const result = await page.evaluate(async ({ href, url, xpath, downloadAttribute, limit }) => {
+      if (location.href !== url) throw new Error('The page changed before the download.');
+      const node = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+      const anchor = (node?.nodeType === 3 ? node.parentElement : node)?.closest?.('a[download][href]');
+      if (!anchor || anchor.href !== href || anchor.getAttribute('download') !== downloadAttribute || anchor.hasAttribute('onclick')) {
+        throw new Error('The download link changed before dispatch.');
+      }
+      const response = await fetch(href, { method: 'GET', mode: 'same-origin', redirect: 'manual', signal: AbortSignal.timeout(8_000) });
+      if (response.type === 'opaqueredirect') return { redirectBlocked: true };
+      if (response.status !== 200 || response.url !== href || !response.body) throw new Error('The download link did not return a complete file.');
+      const reader = response.body.getReader();
+      let bytes = 0;
+      let value = '';
+      try {
+        for (;;) {
+          const next = await reader.read();
+          if (next.done) break;
+          bytes += next.value.length;
+          if (bytes > limit) throw new Error('The download exceeds the 384 KiB paired link export limit.');
+          for (let offset = 0; offset < next.value.length; offset += 8192) {
+            value += String.fromCharCode(...next.value.subarray(offset, offset + 8192));
+          }
+        }
+      } finally {
+        await reader.cancel().catch(() => {});
+      }
+      return { base64: btoa(value), contentType: response.headers.get('content-type') ?? undefined };
+    }, { href: target.href, url: currentUrl, xpath: target.xpath, downloadAttribute: target.downloadAttribute, limit: 384 * 1024 });
+    signal.throwIfAborted();
+    if (result.redirectBlocked) throw new Error('DOWNLOAD_REDIRECT_BLOCKED: The download link redirected. Its destination was not requested.');
+    const content = Buffer.from(result.base64, 'base64');
+    if (content.length > 384 * 1024) throw new Error('The download exceeds the 384 KiB paired link export limit.');
+    await writeFile(temporary, content, { flag: 'wx' });
+    const ext = path.extname(target.filename);
+    for (let index = 0; index < 100; index++) {
+      signal.throwIfAborted();
+      const filename = index ? path.basename(target.filename, ext) + ' (' + index + ')' + ext : target.filename;
+      const actual = path.join(destination, filename);
+      try {
+        await link(temporary, actual);
+        return { path: actual, filename, bytes: content.length, contentType: result.contentType, source: 'paired-link' };
+      } catch (error) {
+        if (error.code !== 'EEXIST') throw error;
+      }
+    }
+    throw new Error('Could not allocate an unused download filename.');
+  } finally {
+    await rm(folder, { recursive: true, force: true }).catch(() => {});
+  }
 }
 
 export async function waitForPairedNavigation(page, previousUrl, expectLink, origins, signal) {

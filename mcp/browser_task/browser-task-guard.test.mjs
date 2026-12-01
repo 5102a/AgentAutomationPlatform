@@ -66,3 +66,24 @@ test('infrastructure phrasing inside an unrelated message is not misclassified',
   const error = h.guard.lastError();
   assert.equal(error.code, 'BROWSER_TOOL_FAILED');
 });
+
+test('a paired link export is blocked before dispatch in readonly mode', async () => {
+  const guard = guardBrowserTools({ record: async () => {} }, { set: async () => {} },
+    undefined, new AbortController().signal, undefined, { readOnlyMode: true });
+  const result = await guard.callTool('run', { download: '0-7' }, async () => {
+    assert.fail('readonly export handler was dispatched');
+  });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /READ_ONLY_MODE/);
+  assert.equal(guard.dispatched(), false);
+});
+
+test('a blocked paired download redirect retains its reason after diagnostics', async () => {
+  const guard = guardBrowserTools({ record: async () => {} }, { set: async () => {} },
+    undefined, new AbortController().signal, undefined, {});
+  await guard.callTool('run', { download: '0-7' }, async () => failureText(
+    'DOWNLOAD_REDIRECT_BLOCKED: The download link redirected. Its destination was not requested.'));
+  await guard.callTool('diagnostics', {}, async () => ({ content: [] }));
+  assert.equal(guard.lastError()?.code, 'DOWNLOAD_REDIRECT_BLOCKED');
+  assert.equal(guard.lastError()?.effect, 'unknown');
+});

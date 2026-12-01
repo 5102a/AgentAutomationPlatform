@@ -70,17 +70,19 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
     if (parsed && !parsed.success) {
       return { isError: true, content: [{ type: 'text', text: 'INVALID_ACTION: Use one to ten supported actions with current snapshot IDs.' }] };
     }
-    const writes = Boolean(parsed?.success && parsed.data.some(isMutatingAction));
+    const download = name === 'run' && typeof input.download === 'string';
+    const writes = download || Boolean(parsed?.success && parsed.data.some(isMutatingAction));
     if (readOnlyMode && writes) {
       return {
         isError: true,
         content: [{
           type: 'text',
-          text: 'READ_ONLY_MODE: Mutating page actions (click/fill/type/select/drag/upload/submit keys) are blocked in readonly mode. Allowed read-only actions: snapshot, query, follow, history, scroll, hover, navigation keys (Escape/PageDown/PageUp/Arrow*/Home/End/Tab), screenshot, guide, or annotate. If reading this page requires clicking SPA tabs, filters, or pagination, retry with mode="auto" or mode="interactive".',
+          text: 'READ_ONLY_MODE: Mutating page actions and file export (click/fill/type/select/drag/upload/download/submit keys) are blocked in readonly mode. Allowed read-only actions: snapshot, query, follow, history, scroll, hover, navigation keys (Escape/PageDown/PageUp/Arrow*/Home/End/Tab), screenshot, guide, or annotate. If reading this page requires clicking SPA tabs, filters, or pagination, retry with mode="auto" or mode="interactive".',
         }],
       };
     }
-    const actions = parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
+    const actions = download ? [{ op: 'download', id: traceRef(input.download) }]
+      : parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
     if (actions?.length > 1) {
       const activations = parsed.data
         .filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'right_click' || op === 'drag')
@@ -145,6 +147,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       taskSignal.throwIfAborted();
       const errText = response.content?.[0]?.text ?? '';
       const infrastructure = response.isError && infrastructureError(errText);
+      const downloadRedirect = download && response.isError && errText.startsWith('DOWNLOAD_REDIRECT_BLOCKED:');
       const target = !infrastructure && response.isError && targetError.exec(errText);
       const snapshotChanged = !infrastructure && response.isError && snapshotChangedError.test(errText);
       const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged);
@@ -154,7 +157,10 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
         if (response.isError && !rejected && operation) unresolved = true;
       }
       lastError = response.isError
-        ? infrastructure
+        ? downloadRedirect
+          ? browserFailure('DOWNLOAD_REDIRECT_BLOCKED', 'browser', errText.slice('DOWNLOAD_REDIRECT_BLOCKED:'.length).trim(),
+            'agent', 'Use a different observed, direct download link if the user requested another attempt.', 'unknown')
+        : infrastructure
           ? infrastructure === 'TASK_TAB_RECREATED'
             ? browserFailure('TASK_TAB_RECREATED', 'browser', 'The task tab was detached and has been rebuilt on a fresh document.',
               'agent', 'Take a new snapshot before acting: every previous snapshot ID belonged to the old document. The tab is already back on the same page — do not reopen the task.')

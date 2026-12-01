@@ -40,11 +40,14 @@ async function pairedTools(t, { screenshotDir, capture } = {}) {
     url: () => location.href,
     evaluate: async (expression, input) => typeof expression === 'string'
       ? { currentUrl: location.href, readyState: 'complete', hasMainContent: true }
-      : expression.name === 'browserTargetIdentity' || expression.name === 'clearGuideInPage'
+      : expression.name === 'renderAnnotationsInPage'
+        ? [{ label: 'Fixture target' }]
+        : ['browserTargetIdentity', 'clearGuideInPage', 'clearAnnotationsInPage'].includes(expression.name)
         ? {}
         : runInNewContext('(' + expression + ')(input)', { ...dom, input }),
     snapshot: async () => ({ xpathMap: {}, urlMap: {}, formattedTree: '[0-1] button Visible button' }),
     sendCDP: capture,
+    screenshot: async ({ type }) => Buffer.from((await capture('Page.captureScreenshot', { format: type })).data, 'base64'),
   };
   const task = createStagehandPairedBrowser({
     origins: [origin], startUrl: location.href, screenshotDir,
@@ -111,4 +114,23 @@ test('paired full-page screenshot reuses the small PNG for its preview', async t
   assert.equal(result.isError, undefined);
   assert.deepEqual(formats, ['png']);
   assert.equal(result.content[1].mimeType, 'image/png');
+});
+
+test('paired annotation returns its existing capture for visual verification', async t => {
+  const screenshotDir = await mkdtemp(path.join(tmpdir(), 'aap-paired-annotation-'));
+  t.after(() => rm(screenshotDir, { recursive: true, force: true }));
+  let captures = 0;
+  const png = Buffer.from('test image');
+  const call = await pairedTools(t, { screenshotDir, capture: async () => {
+    captures += 1;
+    return { data: png.toString('base64') };
+  } });
+  const result = await call('annotate', { items: [{ selector: 'button', label: 'Fixture target' }] });
+  assert.equal(result.isError, undefined);
+  const receipt = JSON.parse(result.content[0].text);
+  assert.equal(receipt.annotated.length, 1);
+  assert.deepEqual(await readFile(receipt.screenshotPath), png);
+  assert.equal(result.content[1].mimeType, 'image/png');
+  assert.equal(result.content[1].data, png.toString('base64'));
+  assert.equal(captures, 1);
 });
