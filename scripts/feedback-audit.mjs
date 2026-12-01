@@ -49,11 +49,28 @@ const COLLECT = `(() => {
     const st = getComputedStyle(el);
     return st.visibility !== 'hidden' && st.display !== 'none' && Number(st.opacity) > 0 && !el.disabled;
   };
+  /**
+   * 已经处于选中态的标签不要当作探针。
+   *
+   * 之前把"全部资产/全部类型/每页数量"报成"点击无反应"，其实它们本来就是当前项——
+   * 点击当前标签没有变化是正确行为，不是缺陷。这类误报会让审计结论不可信，
+   * 比漏报更糟（会诱导去"修"一个没坏的东西）。
+   */
+  const alreadyActive = el => {
+    if (el.getAttribute('aria-selected') === 'true') return true;
+    if (el.getAttribute('aria-checked') === 'true') return true;
+    if (el.getAttribute('aria-pressed') === 'true') return true;
+    if (el.getAttribute('data-state') === 'active' || el.getAttribute('data-state') === 'checked') return true;
+    const cls = String(el.className || '');
+    if (/\\b(is-active|active|selected|current)\\b/.test(cls)) return true;
+    return false;
+  };
   // 排除会改变数据或导航走的按钮
   const UNSAFE = /删除|移除|清空|提交|保存|发布|确认|授权|付款|购买|注销|退出|新建|创建|上传|导入|重置|发行|定稿|不认可|开始|执行|生成|运行|取消任务/;
   const out = [];
-  for (const el of document.querySelectorAll('button,[role="button"]')) {
+  for (const el of document.querySelectorAll('button,[role="button"],[role="tab"],[role="radio"]')) {
     if (!visible(el)) continue;
+    if (alreadyActive(el)) continue;
     const label = (el.getAttribute('aria-label') || el.textContent || '').trim().slice(0, 30);
     if (!label || UNSAFE.test(label)) continue;
     // 只取不产生副作用的：标签页切换、筛选、展开收起、视图切换
@@ -72,7 +89,19 @@ const CHECK = `(() => {
     || /loading|busy|spin/i.test(String(el.className))) : false;
   const spinner = document.querySelectorAll('[class*="spinner"],[class*="loading"],[role="progressbar"],[aria-busy="true"]').length > 0;
   const toast = document.querySelectorAll('[role="alert"],[class*="toast"],[class*="alert"]').length > 0;
-  return JSON.stringify({ disabled, busy, spinner, toast });
+  /**
+   * 下拉菜单/弹层也是合法反馈。
+   *
+   * "切换皮肤""切换深浅模式""更多操作"这类控件点下去不该直接改页面，
+   * 而是先展开菜单。只盯着 disabled/spinner/toast 会把"菜单正常展开了"
+   * 误报成"点击无反应"——这是审计脚本自己的漏判，不是产品缺陷。
+   */
+  const menuOpen = el ? Boolean(el.getAttribute('aria-expanded') === 'true'
+    || el.getAttribute('aria-haspopup') && document.querySelector('[role="menu"],[role="listbox"],[role="dialog"]'))
+    : false;
+  const expanded = el ? el.getAttribute('aria-expanded') === 'true' : false;
+  const popup = document.querySelectorAll('[role="menu"],[role="listbox"],[role="dialog"],[data-state="open"]').length;
+  return JSON.stringify({ disabled, busy, spinner, toast, menuOpen, expanded, popup });
 })()`;
 
 const config = await readState(CONFIG);
@@ -122,7 +151,7 @@ async function runRoute(route) {
       if (fb) feedback = fb;
       if (cur) after = cur;
       // 已经拿到反馈信号就不必再等
-      if (fb?.disabled || fb?.busy || fb?.spinner || fb?.toast) break;
+      if (fb?.disabled || fb?.busy || fb?.spinner || fb?.toast || fb?.expanded || fb?.popup > 0) break;
       if (cur && (cur.url !== before.url || Math.abs(cur.len - before.len) > 20)) break;
     }
 
@@ -133,7 +162,10 @@ async function runRoute(route) {
       // 节点数变化超过 5% 也算视图变了：筛选/切换视图常常保持文本长度但重排内容
       || Math.abs(after.nodes - before.nodes) > before.nodes * 0.05
     ));
-    const anyFeedback = Boolean(feedback?.disabled || feedback?.busy || feedback?.spinner || feedback?.toast);
+    const anyFeedback = Boolean(
+      feedback?.disabled || feedback?.busy || feedback?.spinner || feedback?.toast
+      || feedback?.expanded || feedback?.popup > 0,
+    );
     rows.push({ route, label: probe.label, anyFeedback, contentChanged, navigated, feedback, before, after });
     console.log(`${route.padEnd(11)} ${probe.label.padEnd(22)} 反馈=${anyFeedback ? 'Y' : 'N'} 变化=${contentChanged ? 'Y' : 'N'}${navigated ? ' 跳转=Y' : ''}`);
     // 点击可能已经跳走到别的页面，回到本路由继续下一个探针
