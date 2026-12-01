@@ -44,7 +44,10 @@ async function createTaskWithRetry(origin, headers, payload, hasPayload, signal)
       if (signal.aborted) throw error;
       // 404/401 是确定性的配对问题，重试无益。
       if (/pair|unauthor|forbid/i.test(String(error.message ?? ''))) throw error;
-      await new Promise(resolve => setTimeout(resolve, 300));
+      // 注意：本模块的 setTimeout 来自 node:timers/promises，是"等待 ms 毫秒"，
+      // 不是回调风格。此前这里写成 setTimeout(resolve, 300)，delay 收到的是函数，
+      // 于是每一次重试都会抛 ERR_INVALID_ARG_TYPE，把真实的首个错误盖掉。
+      await setTimeout(300);
     }
   }
   throw lastError;

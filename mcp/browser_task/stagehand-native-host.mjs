@@ -161,7 +161,8 @@ function pruneTimedOutRequests() {
  * 全部高于 12s，于是每次都被当成"扩展无响应"。
  *
  * 因此：
- * - 导航类命令给 28s，比调用方统一的 20s 多留 8s 余量，让调用方自己的超时先到期；
+ * - 导航类命令给 45s：实测 /assets 这类重页面最慢到过 21.3s，28s 仍会误杀；
+ *   比调用方统一的 20s 多留足够余量，让调用方自己的超时先到期；
  * - 调用方显式传了 timeoutMs 就再往上抬，永远不窄于调用方愿意等的时长；
  * - 截图单独一档（15s），其余命令维持原来的 12s。
  */
@@ -171,7 +172,7 @@ const NAVIGATION_METHODS = new Set([
 function commandTimeout(args) {
   const caller = Number.isFinite(args?.timeoutMs) && args.timeoutMs > 0 ? args.timeoutMs : 0;
   const method = args?.method;
-  if (NAVIGATION_METHODS.has(method)) return Math.max(28_000, caller + 8_000);
+  if (NAVIGATION_METHODS.has(method)) return Math.max(45_000, caller + 8_000);
   if (method === 'Page.captureScreenshot') return Math.max(15_000, caller + 2_000);
   return Math.max(12_000, caller + 2_000);
 }
