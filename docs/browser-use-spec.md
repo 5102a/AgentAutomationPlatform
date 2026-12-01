@@ -68,3 +68,5 @@
 [20 轮真实模型任务回执](evidence/browser-task-convergence-2026-12-01.json)按最终交付判定结果，记录了重复场景及配对 Chrome 下载目录缺口。
 
 [20 轮红蓝对抗回执](evidence/browser-red-blue-2026-12-02.json)记录完整任务失败、蓝军改动及相同输入复测。
+
+[四层网页弹窗红蓝回执](evidence/browser-four-layer-modal-2026-12-02.json)记录了取消重开、逐层关闭、外层字段保留与唯一提交的实机结果。
