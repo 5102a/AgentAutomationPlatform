@@ -175,6 +175,7 @@ aap service check-config --json
 | 查询已配对 Chrome Profile 与在线状态 | `browser_profiles` | `< 50ms` | 纯只读；不确定 `provider` 时先调它 |
 | 单页只读提取文本、标题、链接或选择器 | `browser_extract` | `~0.2–0.6s` | 严格只读，无内部 LLM；支持登录态、`waitFor`（SPA 就绪等待）、泳道头、Mock 与运行时诊断 |
 | 确定性 UI 视觉验收、画编号标注并输出 PNG | `browser_inspect` | `~0.3–0.7s` | 单页检查，无内部 LLM；`severity` 支持 `bug`/`warning`/`ok`/`info`，支持 `waitFor`、`fullPage`/`clipSelector` |
+| 按明确选择器执行已知同源流程 | `browser_batch` | 单次传入 `click` / `fill` / `select` / `read` 步骤，无内部模型，首错停止；未知效果先核对再重试 |
 | 多步交互（填表、点击、翻页、跨页）或自主巡检 | `browser_task` | `~5–20s` | 在已配对 Chrome 蓝色 `AAP` 分组后台执行（进程内轻量循环 + 重命令错峰闸门）；独立无头 `mode: "readonly"` 默认 3 并发，配对 Chrome 默认单副本把并发槽留给多任务并行 |
 | 实时带教导览与人机协同 | `browser_guide` | 按步骤 | 支持 `narrate` 与 `copilot`（不锁写操作），默认 `keepOpen: true` 留给用户交互 |
 | 排障或写操作对账 | `browser_trace` | 本地秒读 | 用 `traceId` 查最近 100 条脱敏轨迹，跨重启可查 |
@@ -243,8 +244,13 @@ aap update check --json
 aap update --client all --json
 
 # 3. 若本机常驻运行着 AAP 服务端（api / worker），必须重启以加载新版服务端与工作流
-aap service status --json       # 若 running=true，执行下一行
+aap service status --json       # 若 running=true，执行下一行（同时展示隔离自愈重启次数）
 aap service restart --json
+
+# 3b. 7×24 无人值守保活（支持 macOS launchd / Linux systemd --user / Windows 计划任务无黑框）
+aap service install-daemon --dry-run --json
+aap service install-daemon --json
+aap service daemon-status --json
 
 # 4. 全链路体检确认（离线 Chrome Profile 可加 --fix 或手动刷新 chrome://extensions）
 aap doctor --json

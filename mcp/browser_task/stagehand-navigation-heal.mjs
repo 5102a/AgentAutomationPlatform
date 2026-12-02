@@ -289,7 +289,14 @@ export async function navigateWithHealing(page, url, {
        * 而页面正常时，首轮探针（无等待）就已经命中。
        */
       const wait = Math.min(pollMs * 2 ** Math.min(attempt, 4), pollMaxMs);
-      await new Promise(resolve => setTimeout(resolve, wait));
+      let timer;
+      try {
+        await Promise.race([gotoPromise, new Promise(resolve => {
+          timer = setTimeout(resolve, wait);
+        })]);
+      } finally {
+        clearTimeout(timer);
+      }
       attempt += 1;
     }
     firstProbe = false;

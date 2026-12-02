@@ -35,6 +35,8 @@
 
 此外，指定下载目录时，常规交互任务也可通过页面已经观察到的同源 HTML 下载链接直拉最多 384 KiB 的文件（回执 `downloadArtifacts` 提供实际路径、字节数和来源，遇到重定向返回 `DOWNLOAD_REDIRECT_BLOCKED`）。
 
+已知选择器的同源流程可使用 `browser_batch` 一次提交动作与读取条件，跳过模型往返。浏览器导航成功后立即结束等待，慢导航保留原有自愈探测。
+
 `browser_task` 默认通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，省去每次任务冷启动外部 CLI 子进程的开销（可通过 `AAP_BROWSER_AGENT_RUNTIME=claude` 切回 CLI 子进程模式）。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
 
 标注操作复用已经捕获的 PNG 提供预览。超出内联大小上限时，回执提供保存路径和实际标注信息。

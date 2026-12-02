@@ -34,6 +34,7 @@ import {
   DEEPSEEK_MODEL, assertHarness, createT3Executor, type AgentExecutor, type HarnessSpec, type WorkOrder,
 } from '../execution/t3-executor.ts';
 import { createApi } from './http.ts';
+import { ControlPlaneWatchdog, watchdogOptionsFromEnv } from './watchdog.ts';
 
 const DEFAULT_PRODUCTION_PORT = 8786;
 const exec = promisify(execFile);
@@ -1783,6 +1784,15 @@ async function main(): Promise<void> {
       if (mode === 'api') {
         const port = Number(process.env.AAP_PORT ?? DEFAULT_PRODUCTION_PORT);
         if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('AAP_PORT 必须是有效端口。');
+        const watchdogEnabled = (process.env.AAP_WATCHDOG_ENABLED ?? '1').trim() !== '0';
+        const watchdog = watchdogEnabled
+          ? new ControlPlaneWatchdog(watchdogOptionsFromEnv({
+            pool,
+            workers,
+            artifactDir,
+            onLog: entry => console.log(JSON.stringify(entry)),
+          }, process.env))
+          : null;
         const app = await createApi(tasks, null, {
           port, artifactDir,
           contexts, approvals, rerun, traceTree,
@@ -1796,14 +1806,17 @@ async function main(): Promise<void> {
           workers,
           workflowCatalogHealth,
           observabilityPool: pool,
+          ...(watchdog ? { watchdogSnapshot: () => watchdog.snapshot() } : {}),
           ...(opsToken === undefined ? {} : { opsToken }),
         });
         try {
           await app.listen({ host: '127.0.0.1', port });
+          watchdog?.start();
           if (!stop.signal.aborted) {
             await new Promise<void>(done => stop.signal.addEventListener('abort', () => done(), { once: true }));
           }
         } finally {
+          await watchdog?.stop();
           await app.close();
         }
       } else {

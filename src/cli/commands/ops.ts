@@ -1,9 +1,12 @@
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
-import { CliUsageError, flagBool, flagNonNegativeInt, parseArgv } from '../args.ts';
+import { CliUsageError, flagBool, flagNonNegativeInt, flagString, parseArgv } from '../args.ts';
 import type { CliContext } from '../context.ts';
+import {
+  installServiceDaemon, readServiceDaemonStatus, resolveDaemonPythonPath, uninstallServiceDaemon,
+} from '../daemon.ts';
 import { emitResult, EXIT_ERROR, EXIT_OK } from '../format.ts';
-import type { LauncherRunResult } from '../launcher.ts';
+import { resolveRepoLauncher, resolveServiceHostRoot, type LauncherRunResult } from '../launcher.ts';
 import { readJsonSafe, resolveRepoRoot } from '../update-engine.ts';
 
 /**
@@ -21,6 +24,9 @@ const SERVICE_MODES = new Set([
   'start',
   'stop',
   'restart',
+  'install-daemon',
+  'uninstall-daemon',
+  'daemon-status',
   'build',
   'test',
   'docs-check',
@@ -193,6 +199,14 @@ async function runServiceStatus(ctx: CliContext): Promise<number> {
     readJsonSafe<{ instanceId?: string; pid?: number }>(join(hostRoot, '.local', 'service', 'current.json')),
     readJsonSafe<{ sha?: string; previousSha?: string; activatedAt?: string }>(join(hostRoot, '.local', 'releases', 'active.json')),
   ]);
+  const instanceState = current?.instanceId
+    ? await readJsonSafe<{
+      autoRestart?: boolean;
+      restarts?: Record<string, number>;
+      pendingRestarts?: string[];
+      crashLoop?: { specKey: string; count: number; windowSeconds: number; lastExitCode: number };
+    }>(join(hostRoot, '.local', 'service', current.instanceId, 'state.json'))
+    : null;
 
   let health: { ok: boolean; release?: string } | null = null;
   try {
@@ -211,6 +225,8 @@ async function runServiceStatus(ctx: CliContext): Promise<number> {
   }
 
   const running = Boolean(health?.ok);
+  const restarts = instanceState?.restarts ?? {};
+  const totalRestarts = Object.values(restarts).reduce((sum, n) => sum + (Number.isFinite(n) ? n : 0), 0);
   const payload = {
     running,
     apiUrl,
@@ -220,12 +236,56 @@ async function runServiceStatus(ctx: CliContext): Promise<number> {
     activeRelease: active?.sha ?? null,
     runningRelease: health?.release ?? null,
     activatedAt: active?.activatedAt ?? null,
+    autoRestart: instanceState?.autoRestart ?? null,
+    restarts,
+    ...(instanceState?.pendingRestarts?.length ? { pendingRestarts: instanceState.pendingRestarts } : {}),
+    ...(instanceState?.crashLoop ? { crashLoop: instanceState.crashLoop } : {}),
   };
+  const restartSuffix = totalRestarts > 0 ? `，累计隔离自愈重启 ${totalRestarts} 次` : '';
   const summary = running
-    ? `AAP 服务运行中（${apiUrl}，PID=${payload.pid ?? 'unknown'}，release=${(payload.runningRelease ?? '-').slice(0, 12)}）`
+    ? `AAP 服务运行中（${apiUrl}，PID=${payload.pid ?? 'unknown'}，release=${(payload.runningRelease ?? '-').slice(0, 12)}${restartSuffix}）`
     : `AAP 服务未运行（${apiUrl}，当前激活发行=${(payload.activeRelease ?? '-').slice(0, 12)}）`;
   emitResult(ctx, payload, summary);
   return EXIT_OK;
+}
+
+async function runServiceDaemon(
+  ctx: CliContext,
+  action: 'install-daemon' | 'uninstall-daemon' | 'daemon-status',
+  rawRest: readonly string[],
+): Promise<number> {
+  const parsed = parseArgv(rawRest);
+  const allowed = new Set(['dry-run', 'platform', 'python']);
+  const unknownFlag = Object.keys(parsed.flags).find(name => !allowed.has(name));
+  const extraArgument = unknownFlag ? `--${unknownFlag}` : parsed.positionals[0];
+  if (extraArgument !== undefined) {
+    throw new CliUsageError(`未知 service ${action} 参数：${extraArgument}`);
+  }
+  const dryRun = flagBool(parsed, 'dry-run');
+  const platformOverride = flagString(parsed, 'platform') as NodeJS.Platform | undefined;
+  const targetPlatform = platformOverride ?? process.platform;
+  if (targetPlatform !== 'win32' && targetPlatform !== 'darwin' && targetPlatform !== 'linux') {
+    throw new CliUsageError(`不支持的平台：${targetPlatform}（可选：win32 / darwin / linux）`);
+  }
+  const { launcherPath } = resolveRepoLauncher(import.meta.url, ctx.env);
+  const hostRoot = resolveServiceHostRoot(launcherPath, ctx.env);
+  const pythonPath = flagString(parsed, 'python') ?? resolveDaemonPythonPath(ctx.env, targetPlatform);
+
+  const opts = {
+    platform: targetPlatform,
+    hostRoot,
+    launcherPath,
+    pythonPath,
+    dryRun,
+  };
+  const result = action === 'install-daemon'
+    ? await installServiceDaemon(opts)
+    : action === 'uninstall-daemon'
+      ? await uninstallServiceDaemon(opts)
+      : await readServiceDaemonStatus(opts);
+
+  emitResult(ctx, result, result.message);
+  return result.ok ? EXIT_OK : EXIT_ERROR;
 }
 
 export async function runServiceCommand(
@@ -243,6 +303,9 @@ export async function runServiceCommand(
   if (resolved === 'status') return runServiceStatus(ctx);
   if (resolved === 'start' || resolved === 'stop') return runServiceLifecycle(ctx, resolved, rawRest);
   if (resolved === 'restart') return runServiceRestart(ctx, rawRest);
+  if (resolved === 'install-daemon' || resolved === 'uninstall-daemon' || resolved === 'daemon-status') {
+    return runServiceDaemon(ctx, resolved, rawRest);
+  }
   return executeLauncher(ctx, [resolved, ...rawRest]);
 }
 

@@ -1,5 +1,5 @@
 // Serialized into the page by both Stagehand runtimes.
-export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, deltaX = 0, deltaY = 600 }) {
+export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600 }) {
   const normalize = text => (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
   const evalStep = (root, seg) => {
     if (!root || !seg) return null;
@@ -143,8 +143,23 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     const guard = globalThis[guardKey];
     return guard?.marker === marker ? guard.finish() : undefined;
   }
-  const element = find(xpath);
-  const valid = () => Boolean(expected && element?.isConnected && find(xpath) === element && describe(element) === expected);
+  const resolveTarget = () => {
+    if (selector === undefined) return find(xpath);
+    const matches = document.querySelectorAll(selector);
+    if (matches.length > 1) throw new Error('ambiguous');
+    return matches[0];
+  };
+  if (selector !== undefined && location.origin !== origin) return 'outside';
+  let element;
+  try { element = resolveTarget(); }
+  catch (error) { return error.message === 'ambiguous' ? 'ambiguous' : 'invalid'; }
+  if (selector !== undefined && !element) return 'missing';
+  const valid = () => {
+    try {
+      return Boolean(element?.isConnected && resolveTarget() === element
+        && (selector !== undefined || (expected && describe(element) === expected)));
+    } catch { return false; }
+  };
   if (!valid()) return 'stale';
   if (op === 'check') return 'ok';
   if (op === 'scroll') {
@@ -202,6 +217,18 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     const ownerWin = ownerDoc.defaultView || window;
     if (!(element instanceof ownerWin.HTMLElement) && !(element instanceof ownerWin.SVGElement)) return 'blocked';
     if (element.matches(':disabled') || element.closest('[inert]') || !element.getClientRects().length) return 'blocked';
+    if (selector !== undefined) {
+      if (element.closest('[aria-disabled="true"]') || ownerWin.getComputedStyle(element).visibility !== 'visible'
+          || element.matches('input[type="file"]')) return 'blocked';
+      const link = element.closest('a[href]');
+      const submit = element.closest('button[type="submit"],button:not([type]),input[type="submit"],input[type="image"]');
+      const form = submit?.form;
+      const target = link?.target || (form && (submit.getAttribute('formtarget') ?? form.target))
+        || ((link || form) && document.querySelector('base[target]')?.target);
+      const action = link?.href || (form && (submit.hasAttribute('formaction') ? submit.formAction : form.action));
+      if ((target && target.toLowerCase() !== '_self') || link?.hasAttribute('download')) return 'blocked';
+      if (action && new URL(action, location.href).origin !== origin) return 'outside';
+    }
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const matchesHit = hit => {
       if (!hit) return false;

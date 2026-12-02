@@ -253,6 +253,7 @@ export async function createApi(tasks: PgTasks, _source: unknown, options: Creat
   const context: ApiContext = {
     tasks, options, origin, authority, releaseSha,
     observabilityPool,
+    watchdogSnapshot: options.watchdogSnapshot ?? null,
     workflows, registry,
     contexts: options.contexts ?? new PgSharedContext(tasks.pool),
     approvals: options.approvals ?? new PgApprovals(tasks.pool),

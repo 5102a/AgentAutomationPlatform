@@ -371,11 +371,11 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap rsi record-proposal (--proposal <json> | --proposal-file <path|->)
   aap rsi approve-proposal <proposalId> --by <approver> [--ops-token <token>]
 `,
-  service: `aap service — 本机服务生命周期与工程检查
+  service: `aap service — 本机服务生命周期、7×24 守护与工程检查
 
 用法：
-  aap service start [--no-wait] [--wait-ms <N>]
-  aap service stop [--no-wait] [--wait-ms <N>]
+  aap service status | start | stop | restart [--no-wait] [--wait-ms <N>]
+  aap service install-daemon | uninstall-daemon | daemon-status [--platform win32|darwin|linux] [--dry-run] [--json]
   aap service build | test | docs-check | harness-check | check-config | migrate
 `,
   release: `aap release — 本机不可变发行管理

@@ -9,6 +9,7 @@ import {
   clearAnnotationsInPage,
   renderAnnotationsInPage,
 } from './annotate.mjs';
+import { browserBatchSteps, browserBatchTimeout, runBrowserBatch, withBatchDeadline } from './browser-batch.mjs';
 import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import {
   GUIDE_CONTAINER_ID,
@@ -186,10 +187,11 @@ export function registerDirectBrowserTools({
       const nativeConnectMs = Math.round(performance.now() - tConn);
 
       const tGoto = performance.now();
-      await navigateWithHealing(session.page, targetUrl, {
+      const navigate = () => navigateWithHealing(session.page, targetUrl, {
         timeoutMs: 20_000,
         readState: () => session.page.evaluate(STANDARD_PROBE),
       });
+      await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
       const gotoMs = Math.round(performance.now() - tGoto);
       const waitMs = waitFor ? await runDirectWaitFor(session.page, waitFor, signal) : 0;
 
@@ -208,6 +210,7 @@ export function registerDirectBrowserTools({
         gotoMs,
         waitMs,
         closeSession,
+        signal,
       });
     } catch (error) {
       const tabCleanup = session ? await session.finish(false).catch(() => ({ status: 'unverified' })) : undefined;
@@ -236,7 +239,11 @@ export function registerDirectBrowserTools({
       return {
         isError: true,
         content: [{ type: 'text', text: detail }],
-        structuredContent: { ...(trace && { traceId: trace.id }), ...(tabCleanup && { tabCleanup }) },
+        structuredContent: {
+          ...(trace && { traceId: trace.id }),
+          ...(tabCleanup && { tabCleanup }),
+          ...(toolName === 'browser_batch' && { completedSteps: 0, effect: 'not_dispatched', ...error.batch, message: detail }),
+        },
       };
     }
   }
@@ -398,6 +405,51 @@ export function registerDirectBrowserTools({
           tabCleanup,
           elapsedMs,
           timings,
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+      },
+    });
+  });
+
+  server.registerTool('browser_batch', {
+    description: [
+      'Execute up to 20 explicit CSS-selector steps in one paired Chrome tab, without an internal model.',
+      'Use for known same-origin flows: click, fill a text field, select by value, and read or confirm visible text.',
+      'Use waitForNavigation on clicks expected to navigate. Steps stop at the first failure; an unknown effect must be reconciled before retry.',
+      'For consequential business submissions use browser_task with an operation ID and authoritative status URL.',
+    ].join(' '),
+    inputSchema: {
+      startUrl,
+      provider: z.string().optional().describe('Configured paired Chrome profile.'),
+      steps: browserBatchSteps,
+      timeoutMs: browserBatchTimeout,
+    },
+  }, async ({ startUrl: targetUrl, provider, steps, timeoutMs = 15_000 }, extra) => {
+    const tool = 'browser_batch';
+    return withDirectPairedSession({
+      toolName: tool,
+      errorCode: 'BROWSER_BATCH_FAILED',
+      startUrl: targetUrl,
+      provider,
+      timeoutMs,
+      extraSignal: extra.signal,
+      traceStartFields: { ops: steps.map(step => step.op) },
+      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession, signal }) => {
+        const tBatch = performance.now();
+        const result = await runBrowserBatch(session.page, steps, targetUrl, signal);
+        const batchMs = Math.round(performance.now() - tBatch);
+        const tFinish = performance.now();
+        const tabCleanup = await closeSession();
+        const tabCleanupMs = Math.round(performance.now() - tFinish);
+        const elapsedMs = Math.round(performance.now() - started);
+        const timings = { nativeConnectMs, gotoMs, batchMs, tabCleanupMs };
+        const entry = {
+          tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
+        };
+        await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
+        if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, traceId: trace.id, ok: true }).catch(() => {});
+        const output = {
+          ...(trace && { traceId: trace.id }), provider: selected.name, ...result, tabCleanup, elapsedMs, timings,
         };
         return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
       },

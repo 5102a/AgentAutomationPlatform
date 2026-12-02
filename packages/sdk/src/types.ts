@@ -293,6 +293,42 @@ export interface Observability {
    * 与本版 SDK 完全兼容）；注入但读取数据库上限失败时 `pgMaxConnections` 为 null。
    */
   databasePool?: DatabasePoolView;
+  /**
+   * 控制面 7×24 后台巡检器与主动告警通知统计。未注入巡检器时该字段省略。
+   */
+  watchdog?: ObservabilityWatchdog;
+}
+
+export interface ObservabilityWatchdogAlert {
+  readonly dedupKey: string;
+  readonly event: 'task.stalled' | 'task.failed' | 'task.needs_human' | 'service.degraded' | 'service.recovered';
+  readonly severity: 'info' | 'warning' | 'critical';
+  readonly title: string;
+  readonly summary: string;
+  readonly at: string;
+  readonly taskId?: string;
+  readonly delivered: boolean;
+}
+
+export interface ObservabilityWatchdog {
+  readonly enabled: boolean;
+  readonly running: boolean;
+  readonly intervalMs: number;
+  readonly tickCount: number;
+  readonly lastTickAt: string | null;
+  readonly lastError: string | null;
+  readonly reapedStepsTotal: number;
+  readonly reclaimedSlotsTotal: number;
+  readonly cleanedOrphanWorktreesTotal: number;
+  readonly activeWorkers: number | null;
+  readonly notifier: {
+    readonly webhookCount: number;
+    readonly deliveredCount: number;
+    readonly failedCount: number;
+    readonly suppressedCount: number;
+    readonly activeAlertKeys: readonly string[];
+    readonly recentAlerts: readonly ObservabilityWatchdogAlert[];
+  };
 }
 
 export interface Improvement {

@@ -1,4 +1,5 @@
 import type { JsonObject } from '@aap/core';
+import type { ObservabilityWatchdog } from '@aap/sdk';
 import type { Pool } from 'pg';
 import type { PgApprovals } from '../../postgres/approvals.ts';
 import type { PgSharedContext } from '../../postgres/context.ts';
@@ -77,6 +78,8 @@ export interface CreateApiOptions {
    * 未注入时该字段整体省略：既有消费方与既有测试对响应形状零感知，向后兼容。
    */
   observabilityPool?: Pool;
+  /** 可选控制面 7×24 巡检器只读快照回调（未注入时 `/observability` 省略 `watchdog` 字段）。 */
+  watchdogSnapshot?: () => ObservabilityWatchdog | undefined;
   /**
    * 独立 UIG 活动指针文件的路径（M6 Phase 0）。缺省按 `defaultUigActiveFile()` 解析：
    * `AAP_UIG_ACTIVE_FILE` → 发行模式下的可写宿主根 → 当前工作目录。

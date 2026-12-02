@@ -1,5 +1,5 @@
 import type { Pool } from 'pg';
-import type { DatabasePoolView, Observability, ObservabilityFailure, TaskStatus } from '@aap/sdk';
+import type { DatabasePoolView, Observability, ObservabilityFailure, ObservabilityWatchdog, TaskStatus } from '@aap/sdk';
 
 const taskStatuses: readonly TaskStatus[] = ['queued', 'running', 'review', 'delivered', 'rejected', 'failed'];
 
@@ -122,9 +122,13 @@ function byStatus(counts: Array<{ status: string; count: number }>): Record<Task
  */
 export async function readObservability(
   pool: Pool,
-  options: { readonly pool?: Pool | null } = {},
+  options: {
+    readonly pool?: Pool | null;
+    readonly watchdog?: (() => ObservabilityWatchdog | undefined) | null;
+  } = {},
 ): Promise<Observability> {
   const databasePool = await readDatabasePool(options.pool ?? null);
+  const watchdog = options.watchdog ? options.watchdog() : undefined;
   const db = await pool.connect();
   let open = false;
   try {
@@ -162,6 +166,7 @@ export async function readObservability(
       workOrders: [],
       latestFailure,
       ...(databasePool === undefined ? {} : { databasePool }),
+      ...(watchdog === undefined ? {} : { watchdog }),
     };
   } catch (error) {
     if (open) await db.query('ROLLBACK');

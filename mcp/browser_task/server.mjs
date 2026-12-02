@@ -146,7 +146,7 @@ server.registerTool('browser_task', {
   description: [
     'Autonomous multi-step browser agent (uses internal LLM loop, typically 6-20s).',
     'USE FOR: multi-step interactions (fill forms, click, filter, paginate, cross-page navigation) or autonomous UI QA exploration + bug annotation.',
-    'DO NOT USE FOR: checking available profiles (use browser_profiles), simple single-page reading (use browser_extract), or deterministic screenshot/annotation when selectors/boxes are already known (use browser_inspect).',
+    'DO NOT USE FOR: checking available profiles (use browser_profiles), simple single-page reading (use browser_extract), known selector steps (use browser_batch), or deterministic screenshot/annotation when selectors/boxes are already known (use browser_inspect).',
     'BOUNDARIES: reuses paired Chrome login sessions inside an isolated AAP tab group and auto-closes its own tabs (never touches user tabs). Does not request passwords/cookies.',
     'For one consequential business operation, supply a stable operation.id and an authoritative statusUrl. Follow error.recovery and consult browser_trace when recovery is needed.',
   ].join(' '),
@@ -214,11 +214,11 @@ function summarizeDiagnosticsCounts(diag) {
 }
 
 server.registerTool('browser_trace', {
-  description: 'Read a local redacted browser trajectory by traceId, or omit traceId to list recent indexed traces across browser_task / browser_extract / browser_inspect for diagnostics and optimization.',
+  description: 'Read a local redacted browser trajectory by traceId, or omit traceId to list recent indexed traces across browser_task / browser_extract / browser_inspect / browser_batch for diagnostics and optimization.',
   inputSchema: {
     traceId: z.string().uuid().optional().describe('Specific trace ID to inspect step-by-step events. Omit to list recent traces from index.jsonl.'),
     limit: z.number().int().min(1).max(200).optional().describe('When listing recent traces, maximum items to return (default 30).'),
-    tool: z.enum(['browser_task', 'browser_extract', 'browser_inspect', 'browser_guide']).optional().describe('Optional tool filter when listing recent traces.'),
+    tool: z.enum(['browser_task', 'browser_extract', 'browser_inspect', 'browser_guide', 'browser_batch']).optional().describe('Optional tool filter when listing recent traces.'),
     onlyFailed: z.boolean().optional().describe('When listing recent traces, return only failed executions.'),
   },
 }, async ({ traceId, limit, tool, onlyFailed }) => {

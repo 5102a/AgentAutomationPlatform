@@ -284,9 +284,11 @@ aap rsi approve-proposal <proposalId> --by <approver> [--ops-token <token>] [--j
 本机服务命令使用宿主配置。启动器按本次实例的端口与 Worker 身份确认就绪。Windows 从 CLI 到原生子进程沿用隐藏启动链。
 
 ```text
+aap service status [--json]
 aap service start [--no-wait] [--wait-ms N] [--json]
 aap service stop [--no-wait] [--wait-ms N] [--json]
 aap service restart [--no-wait] [--wait-ms N] [--json]
+aap service install-daemon | uninstall-daemon | daemon-status [--platform win32|darwin|linux] [--dry-run] [--json]
 aap service build | test | docs-check | harness-check | check-config | migrate [--json]
 aap release status | pack | verify | activate | rollback [options] [--json]
 aap update status [--json]
@@ -296,6 +298,8 @@ aap update rollback [--to <release>] [--json]
 aap backup --out <dir> [--json]
 aap restore --from <dir> --artifacts <dir> [--json]
 ```
+
+配对 Chrome 的确定性批量调用使用 MCP `browser_batch`，可由 `aap mcp` 配置客户端接入。参数与失败回执见 [AAP Browser Use MCP](../mcp/README.md#aap-browser-use)。
 
 > **本机开发态秒级热切**：仅修改了 MCP / Chrome 扩展 / Native Host 时，直接运行 `aap update --source local --only mcp,extension,native-host --json` 即可跳过 CLI `pnpm build` 完成打包、切换 `updates/current/mcp`、同步扩展并自动触发在线 Chrome 扩展 `/reload` 与 Native Host 重启。同 `package.json` 版本号下重复执行 `--source local` 会自动派生不可变快照（`v<ver>-local.<ts>`），绝不覆盖旧快照，随时可用 `aap update rollback` 回退。
 

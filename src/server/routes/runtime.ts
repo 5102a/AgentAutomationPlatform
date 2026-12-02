@@ -61,7 +61,10 @@ export function registerRuntimeRoutes(app: FastifyInstance, context: ApiContext)
 
   app.get(`${prefix}/observability`, async (_, reply) =>
     noStore(reply).send(
-      await readObservability(tasks.pool, { pool: observabilityPool })));
+      await readObservability(tasks.pool, {
+        pool: observabilityPool,
+        watchdog: context.watchdogSnapshot,
+      })));
 
   // 工作流目录向秘书提供派单 Schema，代码交付同时公开必需的目标契约。
   // 元数据。顺序即注册顺序（内置在前、插件在后），调用方不需要自己排序。

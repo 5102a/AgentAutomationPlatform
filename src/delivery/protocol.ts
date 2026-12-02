@@ -133,6 +133,8 @@ export type DeliveryAttempt = JsonObject & {
   lastErrorFingerprint?: string;
   identicalErrorStreak?: number;
   startedAt?: number;
+  lastProgressAt?: number;
+  lastProgressSignature?: string;
 };
 export type DeliveryProgress = JsonObject & {
   deliveryAttempt?: DeliveryAttempt;

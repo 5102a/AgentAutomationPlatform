@@ -1,5 +1,6 @@
 import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import type { JsonObject, JsonValue } from '@aap/core';
+import type { ObservabilityWatchdog } from '@aap/sdk';
 import type { Pool } from 'pg';
 import type { PgApprovals } from '../../postgres/approvals.ts';
 import type { PgSharedContext } from '../../postgres/context.ts';
@@ -37,6 +38,7 @@ export interface ApiContext {
   readonly authority: string;
   readonly releaseSha: string | null;
   readonly observabilityPool: Pool | null;
+  readonly watchdogSnapshot: (() => ObservabilityWatchdog | undefined) | null;
   /** 工作流发现列表用的原始条目（含插件工作流，顺序即对外顺序）。 */
   readonly workflows: readonly RegisteredWorkflow[];
   /** 唯一的工作流真相源（派单与重规划都问它）。 */

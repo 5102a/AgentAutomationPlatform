@@ -93,6 +93,11 @@ export async function runObservability(ctx: CliContext): Promise<void> {
     obs.latestFailure
       ? `最近失败：${obs.latestFailure.source} · ${obs.latestFailure.kind}（${obs.latestFailure.at}）`
       : '最近失败：无',
+    ...(obs.watchdog
+      ? [
+          `7×24 巡检：${obs.watchdog.running ? '运行中' : '已停'}（周期 ${obs.watchdog.intervalMs}ms，累计 ${obs.watchdog.tickCount} 轮，回收租约 ${obs.watchdog.reapedStepsTotal}，回收槽位 ${obs.watchdog.reclaimedSlotsTotal}，清理孤儿目录 ${obs.watchdog.cleanedOrphanWorktreesTotal}，活跃告警 ${obs.watchdog.notifier.activeAlertKeys.length}，Webhook 投递 ${obs.watchdog.notifier.deliveredCount}）`,
+        ]
+      : []),
   ];
   emitResult(ctx, obs, lines.join('\n'));
 }

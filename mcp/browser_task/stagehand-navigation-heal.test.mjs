@@ -94,6 +94,16 @@ test('正常导航不触发自愈', async () => {
   assert.equal(result.healedFromTimeout, false);
 });
 
+test('导航在轮询间隔内完成时立即返回', async () => {
+  const url = 'https://example.test/complete';
+  const page = { goto: () => new Promise(resolve => setTimeout(resolve, 30)) };
+  const result = await navigateWithHealing(page, url, {
+    readState: () => ({ currentUrl: url, readyState: 'complete' }),
+  });
+  assert.equal(result.healedFromTimeout, false);
+  assert.ok(result.ms < 500, `导航完成后不应继续等轮询，实际 ${result.ms}ms`);
+});
+
 test('慢一点但自己返回的导航也不算自愈', async () => {
   // 语义边界：自愈的定义是"goto 没按时返回，但页面其实已经好了"。
   // 只要 goto 自己成功返回，哪怕中途探针看到过就绪，也不是自愈。

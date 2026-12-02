@@ -1,5 +1,7 @@
 """Local AAP service supervisor and Windows hidden argv launcher."""
 import ctypes
+import hashlib
+import hmac
 import http.client
 import json
 import os
@@ -10,10 +12,13 @@ import signal
 import socket
 import subprocess
 import sys
+import threading
 import time
 import traceback
+import urllib.request
 import uuid
 from contextlib import ExitStack
+from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from urllib.parse import urlsplit
 
@@ -706,7 +711,112 @@ def worker_identity_env(worker_count, ordinal, host, launcher_pid):
 
 
 LOG_ROTATE_MAX_BYTES = 20 * 1024 * 1024
-LOG_ROTATE_BACKUPS = 3
+LOG_ROTATE_BACKUPS = 5
+DEFAULT_SUPERVISOR_MAX_RESTARTS = 5
+DEFAULT_SUPERVISOR_RESTART_WINDOW_S = 600.0
+DEFAULT_SUPERVISOR_BACKOFF_S = (1.0, 2.0, 5.0, 15.0, 30.0)
+
+
+def parse_bool_flag(raw, default=True):
+    if raw is None or str(raw).strip() == "":
+        return default
+    text = str(raw).strip().lower()
+    if text in ("1", "true", "yes", "on"):
+        return True
+    if text in ("0", "false", "no", "off"):
+        return False
+    return default
+
+
+def parse_backoff_schedule(raw):
+    if raw is None or str(raw).strip() == "":
+        return list(DEFAULT_SUPERVISOR_BACKOFF_S)
+    values = []
+    for part in str(raw).split(","):
+        part = part.strip()
+        if not part:
+            continue
+        try:
+            sec = float(part)
+        except ValueError:
+            return list(DEFAULT_SUPERVISOR_BACKOFF_S)
+        if sec < 0 or sec > 3600:
+            return list(DEFAULT_SUPERVISOR_BACKOFF_S)
+        values.append(sec)
+    return values or list(DEFAULT_SUPERVISOR_BACKOFF_S)
+
+
+def supervisor_resilience_config(env):
+    auto_restart = parse_bool_flag(env.get("AAP_SUPERVISOR_AUTO_RESTART"), default=True)
+    try:
+        max_restarts = max(0, min(100, int(str(env.get("AAP_SUPERVISOR_MAX_RESTARTS", DEFAULT_SUPERVISOR_MAX_RESTARTS)).strip())))
+    except ValueError:
+        max_restarts = DEFAULT_SUPERVISOR_MAX_RESTARTS
+    try:
+        window_s = max(1.0, min(86400.0, float(str(env.get("AAP_SUPERVISOR_RESTART_WINDOW_S", DEFAULT_SUPERVISOR_RESTART_WINDOW_S)).strip())))
+    except ValueError:
+        window_s = DEFAULT_SUPERVISOR_RESTART_WINDOW_S
+    try:
+        log_max_bytes = max(1024, int(str(env.get("AAP_LOG_MAX_BYTES", LOG_ROTATE_MAX_BYTES)).strip()))
+    except ValueError:
+        log_max_bytes = LOG_ROTATE_MAX_BYTES
+    try:
+        log_backups = max(1, min(20, int(str(env.get("AAP_LOG_BACKUPS", LOG_ROTATE_BACKUPS)).strip())))
+    except ValueError:
+        log_backups = LOG_ROTATE_BACKUPS
+    return {
+        "autoRestart": auto_restart,
+        "maxRestarts": max_restarts,
+        "restartWindowS": window_s,
+        "backoffS": parse_backoff_schedule(env.get("AAP_SUPERVISOR_BACKOFF_S")),
+        "logMaxBytes": log_max_bytes,
+        "logBackups": log_backups,
+        "alertWebhookUrls": [u.strip() for u in str(env.get("AAP_ALERT_WEBHOOK_URL", "")).split(",") if u.strip()],
+        "alertWebhookSecret": str(env.get("AAP_ALERT_WEBHOOK_SECRET", "")).strip(),
+    }
+
+
+def emit_supervisor_alert(urls, secret, event, severity, title, summary, details=None, log=None):
+    """Best-effort async webhook notification from the supervisor; never blocks the main loop."""
+    if not urls:
+        return
+    payload_obj = {
+        "event": event,
+        "severity": severity,
+        "timestamp": datetime.now(timezone.utc).isoformat().replace("+00:00", "Z"),
+        "source": "aap-supervisor",
+        "title": title,
+        "summary": summary,
+        "text": f"[AAP {severity.upper()}] {title}: {summary}",
+        "details": details or {},
+    }
+    body = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json; charset=utf-8",
+        "User-Agent": "AAP-Supervisor/1.0",
+        "X-AAP-Event": event,
+    }
+    if secret:
+        sig = hmac.new(secret.encode("utf-8"), body, hashlib.sha256).hexdigest()
+        headers["X-AAP-Signature-256"] = f"sha256={sig}"
+
+    def _deliver():
+        for url in urls:
+            try:
+                parsed = urlsplit(url)
+                if parsed.scheme not in ("http", "https"):
+                    continue
+                req = urllib.request.Request(url, data=body, headers=headers, method="POST")
+                with urllib.request.urlopen(req, timeout=3.0):
+                    pass
+            except Exception as err:
+                if log is not None:
+                    try:
+                        print(f"supervisor.alert_failed url={url} error={err}", file=log, flush=True)
+                    except Exception:
+                        pass
+
+    threading.Thread(target=_deliver, daemon=True).start()
 
 
 def rotate_log_if_needed(path, max_bytes=LOG_ROTATE_MAX_BYTES, backups=LOG_ROTATE_BACKUPS):
@@ -1311,23 +1421,38 @@ class Supervisor:
         self.state = {"instanceId": instance_id, "pid": os.getpid(),
                       "ownerToken": process_token(os.getpid()), "status": "starting"}
         self.config, self.env, self.pg = service_config(env_settings())
+        self.resilience = supervisor_resilience_config(self.env)
+        self.role_specs = {}
+        self.child_streams = {}
+        self.restart_history = {}
+        self.restart_totals = {}
+        self.pending_restarts = {}
         self.start_deadline = time.monotonic() + self.config["startTimeoutMs"] / 1000
         self.state.update({"port": self.config["port"], "stopTimeoutMs": self.config["stopTimeoutMs"],
                            "startTimeoutMs": self.config["startTimeoutMs"],
+                           "autoRestart": self.resilience["autoRestart"],
+                           "restarts": {},
                            "workerIds": [f"aap-{instance_id}-{ordinal}" for ordinal in
                                          range(1, self.config["workerCount"] + 1)]})
         self.env["AAP_SERVICE_INSTANCE_ID"] = instance_id
 
     def refresh_children(self):
         self.state["children"] = [{**metadata, "pid": child.export_pid()} for metadata, child in self.children]
+        self.state["restarts"] = dict(self.restart_totals)
+        if self.pending_restarts:
+            self.state["pendingRestarts"] = sorted(self.pending_restarts.keys())
+        else:
+            self.state.pop("pendingRestarts", None)
 
     def update(self, **values):
         self.state.update(values)
         self.refresh_children()
         write_state(self.state_path, self.state)
 
-    def spawn(self, args, role, *, cwd=ROOT, stream=None, managed=False, extra_env=None):
+    def spawn(self, args, role, *, cwd=ROOT, stream=None, managed=False, extra_env=None, spec_key=None):
         metadata = {"role": role}
+        if spec_key:
+            metadata["specKey"] = spec_key
         worker_id = (extra_env or {}).get("AAP_WORKER_ID")
         if worker_id:
             metadata["workerId"] = worker_id
@@ -1336,9 +1461,19 @@ class Supervisor:
         env = self.env | (extra_env or {}) | ({"AAP_MANAGED": "1"} if managed else {})
         child = OwnedProcess(args, stream or self.log, env, cwd, self.lock, pid_path, managed)
         self.resources.callback(child.close)
+        if stream is not None and stream is not self.log:
+            self.child_streams[id(child)] = stream
         self.children.append((metadata, child))
         self.update()
         return child
+
+    def _close_child_stream(self, child):
+        stream = self.child_streams.pop(id(child), None)
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
 
     def stop_requested(self):
         return self.stop_signal or self.request_path.is_file()
@@ -1410,10 +1545,23 @@ class Supervisor:
                     probe.settimeout(.25)
                     if probe.connect_ex(("127.0.0.1", port)) == 0:
                         raise RuntimeError("Portable PostgreSQL port is already in use")
-                stream = self.resources.enter_context((LOCAL / "postgres.log").open("ab"))
+                pg_log_path = LOCAL / "postgres.log"
+                rotate_log_if_needed(pg_log_path, self.resilience["logMaxBytes"], self.resilience["logBackups"])
+                stream = pg_log_path.open("ab")
                 tcp_only = ["-c", "unix_socket_directories="] if os.name != "nt" else []
-                self.database = self.spawn([self.pg["postgres"], "-D", data, "-h", "127.0.0.1", "-p", str(port),
-                                            *config["postgresArgs"], *tcp_only], "postgres", stream=stream)
+                pg_args = [self.pg["postgres"], "-D", data, "-h", "127.0.0.1", "-p", str(port),
+                           *config["postgresArgs"], *tcp_only]
+                self.role_specs["postgres"] = {
+                    "role": "postgres",
+                    "args": pg_args,
+                    "log": "postgres.log",
+                    "cwd": ROOT,
+                    "managed": False,
+                    "extra_env": {},
+                    "pgData": data,
+                    "pgPort": port,
+                }
+                self.database = self.spawn(pg_args, "postgres", stream=stream, spec_key="postgres")
                 applied = True
             while True:
                 if self.database is not None and self.database.poll() is not None:
@@ -1459,10 +1607,12 @@ class Supervisor:
             env = {}
             cwd = ROOT
             path = LOCAL / item["log"]
-            rotate_log_if_needed(path)
-            stream = self.resources.enter_context(path.open("ab"))
+            rotate_log_if_needed(path, self.resilience["logMaxBytes"], self.resilience["logBackups"])
+            stream = path.open("ab")
+            spec_key = role
             if role == "worker":
                 env["AAP_WORKER_ID"] = self.state["workerIds"][item["ordinal"] - 1]
+                spec_key = f"worker-{item['ordinal']}"
             if role == "api":
                 self.state["apiLogOffset"] = stream.tell()
                 ui_release = uig_release or release
@@ -1470,14 +1620,142 @@ class Supervisor:
                     env["AAP_UI_DIR"] = str(ui_release["ui"].parent)
                 if release:
                     cwd = release["folder"]
-            self.spawn(node_command(self.config, main, role), role, stream=stream, cwd=cwd,
-                       managed=True, extra_env=env)
+            cmd = node_command(self.config, main, role)
+            self.role_specs[spec_key] = {
+                "role": role,
+                "args": cmd,
+                "log": item["log"],
+                "cwd": cwd,
+                "managed": True,
+                "extra_env": dict(env),
+            }
+            self.spawn(cmd, role, stream=stream, cwd=cwd, managed=True, extra_env=env, spec_key=spec_key)
 
     def children_running(self):
         for info, child in self.children:
             if child.poll() is not None:
                 raise RuntimeError(f"{info['role']} exited with code {child.poll()}; "
                                    f"{describe_process_exit(self.config['workerCount'])}")
+
+    def _restart_role(self, spec_key):
+        spec = self.role_specs[spec_key]
+        path = LOCAL / spec["log"]
+        rotate_log_if_needed(path, self.resilience["logMaxBytes"], self.resilience["logBackups"])
+        stream = path.open("ab")
+        if spec["role"] == "api":
+            self.state["apiLogOffset"] = stream.tell()
+        if spec["role"] == "postgres":
+            # Ensure no stale postmaster is occupying the port before relaunching portable PG.
+            with socket.socket() as probe:
+                probe.settimeout(.25)
+                if probe.connect_ex(("127.0.0.1", spec["pgPort"])) == 0:
+                    stream.close()
+                    raise RuntimeError("Portable PostgreSQL port is already in use during auto-restart")
+            child = self.spawn(spec["args"], "postgres", stream=stream, spec_key=spec_key)
+            self.database = child
+        else:
+            child = self.spawn(spec["args"], spec["role"], stream=stream, cwd=spec["cwd"],
+                               managed=spec["managed"], extra_env=spec["extra_env"], spec_key=spec_key)
+        count = self.restart_totals.get(spec_key, 0)
+        print(f"supervisor.restarted role={spec_key} pid={child.export_pid()} totalRestarts={count}",
+              file=self.log, flush=True)
+        emit_supervisor_alert(
+            self.resilience["alertWebhookUrls"],
+            self.resilience["alertWebhookSecret"],
+            "service.recovered",
+            "info",
+            f"AAP 子进程 {spec_key} 已自动重启恢复",
+            f"角色 {spec_key} 已重新拉起（新 PID={child.export_pid()}，累计重启 {count} 次）。",
+            {"role": spec["role"], "specKey": spec_key, "pid": child.export_pid(), "totalRestarts": count},
+            log=self.log,
+        )
+
+    def supervise_running(self):
+        """Run-phase monitor: isolate and auto-restart crashed roles with exponential backoff."""
+        if not self.resilience["autoRestart"]:
+            self.children_running()
+            return
+
+        now = time.monotonic()
+        exited = [(info, child) for info, child in self.children if child.poll() is not None]
+        for info, child in exited:
+            code = child.poll()
+            spec_key = info.get("specKey") or info["role"]
+            # Clean up residual processes and file handles for the exited child only.
+            if not child.quiet():
+                try:
+                    child.kill()
+                except OSError:
+                    pass
+            child.close()
+            child.pid_path.unlink(missing_ok=True)
+            self._close_child_stream(child)
+            self.children = [(m, c) for m, c in self.children if c is not child]
+            if child is self.database:
+                self.database = None
+
+            if spec_key not in self.role_specs:
+                self.update()
+                raise RuntimeError(f"{info['role']} exited with code {code}; "
+                                   f"{describe_process_exit(self.config['workerCount'])}")
+
+            window = self.resilience["restartWindowS"]
+            max_restarts = self.resilience["maxRestarts"]
+            history = [ts for ts in self.restart_history.get(spec_key, []) if now - ts <= window]
+            history.append(now)
+            self.restart_history[spec_key] = history
+            self.restart_totals[spec_key] = self.restart_totals.get(spec_key, 0) + 1
+
+            if len(history) > max_restarts:
+                reason = (f"{spec_key} crash-looped ({len(history)} exits within {int(window)}s, "
+                          f"last exit code {code}); circuit breaker tripped")
+                print(f"supervisor.crash_loop {reason}", file=self.log, flush=True)
+                self.state["crashLoop"] = {"specKey": spec_key, "count": len(history),
+                                           "windowSeconds": window, "lastExitCode": code}
+                self.update()
+                emit_supervisor_alert(
+                    self.resilience["alertWebhookUrls"],
+                    self.resilience["alertWebhookSecret"],
+                    "service.degraded",
+                    "critical",
+                    f"AAP 子进程 {spec_key} 触发崩溃循环熔断",
+                    reason,
+                    {"role": info["role"], "specKey": spec_key, "exitCode": code,
+                     "recentRestarts": len(history), "maxRestarts": max_restarts},
+                    log=self.log,
+                )
+                raise RuntimeError(reason)
+
+            schedule = self.resilience["backoffS"]
+            delay_s = schedule[min(len(history) - 1, len(schedule) - 1)]
+            self.pending_restarts[spec_key] = {
+                "dueAt": now + delay_s,
+                "exitCode": code,
+                "attempt": len(history),
+            }
+            print(f"supervisor.role_exited role={spec_key} exitCode={code} "
+                  f"restartingIn={delay_s:.2f}s recent={len(history)}/{max_restarts}",
+                  file=self.log, flush=True)
+            self.update()
+            emit_supervisor_alert(
+                self.resilience["alertWebhookUrls"],
+                self.resilience["alertWebhookSecret"],
+                "service.degraded",
+                "warning",
+                f"AAP 子进程 {spec_key} 异常退出，正在自动恢复",
+                f"角色 {spec_key} 退出码 {code}，将在 {delay_s:.1f}s 后隔离重启（窗口内第 {len(history)}/{max_restarts} 次）。",
+                {"role": info["role"], "specKey": spec_key, "exitCode": code,
+                 "delaySeconds": delay_s, "recentRestarts": len(history), "maxRestarts": max_restarts},
+                log=self.log,
+            )
+
+        due_keys = [key for key, item in self.pending_restarts.items() if now >= item["dueAt"]]
+        for spec_key in due_keys:
+            self.pending_restarts.pop(spec_key, None)
+            if self.stop_requested():
+                break
+            self._restart_role(spec_key)
+            self.update()
 
     def start(self):
         self.start_roles()
@@ -1496,10 +1774,11 @@ class Supervisor:
                 break
             time.sleep(POLL_SECONDS)
         while not self.stop_requested():
-            self.children_running()
+            self.supervise_running()
             time.sleep(POLL_SECONDS)
 
     def stop(self, *, graceful):
+        self.pending_restarts.clear()
         request = read_state(self.request_path) or {}
         stop_seconds = self.config["stopTimeoutMs"] / 1000
         deadline = time.monotonic() + (stop_seconds if graceful else min(stop_seconds, 8))
@@ -1559,6 +1838,14 @@ class Supervisor:
         end = time.monotonic() + 2
         while any(not child.quiet() for child in remaining) and time.monotonic() < end:
             time.sleep(POLL_SECONDS)
+        for child in remaining:
+            self._close_child_stream(child)
+        for stream in list(self.child_streams.values()):
+            try:
+                stream.close()
+            except OSError:
+                pass
+        self.child_streams.clear()
         if any(not child.quiet() for child in remaining):
             return "residual", "A service process tree is still present; see .local/launcher.log"
         if forced:
@@ -1809,8 +2096,9 @@ def main():
     control = mode in ("service-start", "service-stop")
     try:
         ensure_local()
+        rotate_log_if_needed(LOCAL / "launcher.log")
         with (LOCAL / "launcher.log").open("a", encoding="utf-8") as log:
-            if control or mode in ("start", "stop", "service-supervise"):
+            if control or mode in ("start", "stop", "service-supervise", "service-foreground"):
                 SERVICE.mkdir(exist_ok=True)
             try:
                 if control:
@@ -1825,6 +2113,12 @@ def main():
                         return 1
                     with admission:
                         return serve(log, uuid.uuid4().hex, legacy=True, admission=admission)
+                if mode == "service-foreground":
+                    admission = controller_lock(time.monotonic() + START_TIMEOUT_MS / 1000)
+                    if admission is None:
+                        return 1
+                    with admission:
+                        return serve(log, uuid.uuid4().hex, legacy=False, admission=admission)
                 if mode == "service-supervise":
                     if len(args) != 1 or not INSTANCE_ID.fullmatch(args[0]):
                         raise ValueError("Invalid service supervisor invocation")

@@ -23,6 +23,8 @@ export interface DeliveryTransport {
   start(workspace: string, project: string, label: string, message: string, signal: AbortSignal): Promise<string>;
   find(workspace: string, project: string, label: string, signal: AbortSignal): Promise<string | undefined>;
   poll(workspace: string, thread: string, project: string, label: string, signal: AbortSignal): Promise<'running' | 'settled' | 'failed' | 'unknown'>;
+  /** 可选：返回当前线程活动水位指纹，用于无进展卡死（No-Progress Stall）看门狗。 */
+  probeActivity?(workspace: string, thread: string, project: string, label: string, signal: AbortSignal): Promise<string | null>;
   repair?(workspace: string, thread: string, reason: string, signal: AbortSignal): Promise<void>;
 }
 
@@ -54,7 +56,22 @@ export function createT3DeliveryTransport(
     cwd, program: executable, args: [cli, ...args], timeoutMs: 20_000, signal, label: 'T3 Code',
     env: { ...toolingEnvironment(), T3CODE_HOME: home, ELECTRON_RUN_AS_NODE: '1', T3CODE_DESKTOP_CLI_LAUNCHER: '1' },
   });
-  type Thread = { threadId?: string; title?: string; status?: string; projectId?: string; providerInstanceId?: string; model?: string };
+  type Thread = {
+    threadId?: string;
+    title?: string;
+    status?: string;
+    projectId?: string;
+    providerInstanceId?: string;
+    model?: string;
+    updatedAt?: string;
+    lastActivityAt?: string;
+    messageCount?: number;
+  };
+  type ThreadShowResult = {
+    thread?: Thread;
+    messages?: Array<{ id?: string; role?: string; updatedAt?: string; createdAt?: string; text?: string; content?: string }>;
+  };
+  const lastActivityByThread = new Map<string, string>();
   return {
     profile,
     async register(cwd, label, signal) {
@@ -82,14 +99,30 @@ export function createT3DeliveryTransport(
         + ' 请按当前工作区 .aap-stage-input.json 的 receiptSchema 补正 .aap-stage-receipt.json，保留已有候选和实测结果。'], signal);
     },
     async poll(cwd, threadId, project, label, signal) {
-      const result = JSON.parse(await run(cwd, ['thread', 'show', '--json', '--messages', '1', threadId], signal)) as { thread?: Thread };
+      const result = JSON.parse(await run(cwd, ['thread', 'show', '--json', '--messages', '1', threadId], signal)) as ThreadShowResult;
       const thread = result.thread;
       if (thread?.threadId !== threadId || thread.projectId !== project || thread.title !== label
           || thread.providerInstanceId !== provider || thread.model !== model) return 'unknown';
+      const lastMsg = Array.isArray(result.messages) && result.messages.length > 0
+        ? result.messages[result.messages.length - 1]
+        : undefined;
+      const activitySig = [
+        thread.status ?? '',
+        thread.updatedAt ?? '',
+        thread.lastActivityAt ?? '',
+        String(thread.messageCount ?? ''),
+        lastMsg?.id ?? '',
+        lastMsg?.updatedAt ?? lastMsg?.createdAt ?? '',
+        String((lastMsg?.text ?? lastMsg?.content ?? '').length),
+      ].join('|');
+      lastActivityByThread.set(threadId, activitySig);
       const status = thread.status?.toLowerCase();
       if (['idle', 'done', 'completed', 'ready'].includes(status ?? '')) return 'settled';
       if (['failed', 'interrupted', 'error', 'cancelled', 'canceled'].includes(status ?? '')) return 'failed';
       return ['active', 'running', 'working', 'starting', 'pending', 'queued', 'waiting'].includes(status ?? '') ? 'running' : 'unknown';
+    },
+    async probeActivity(_cwd, threadId) {
+      return lastActivityByThread.get(threadId) ?? null;
     },
   };
 }
@@ -201,6 +234,16 @@ const singleAgentSettings = JSON.stringify({ permissions: { deny: [
 ] } });
 
 export const DEFAULT_MAX_STAGE_DURATION_MS = 15 * 60_000;
+export const DEFAULT_MAX_STAGE_IDLE_MS = 5 * 60_000;
+
+async function computeWorktreeActivitySignature(worktree: string, receiptPath: string, signal: AbortSignal): Promise<string> {
+  const receiptStat = await lstat(receiptPath).catch(() => null);
+  const receiptPart = receiptStat ? `${receiptStat.size}:${Math.trunc(receiptStat.mtimeMs)}` : 'none';
+  const gitHead = await runGit(worktree, ['rev-parse', 'HEAD'], { signal }).catch(() => '');
+  const gitStatus = await runGit(worktree, ['status', '--porcelain', '--untracked-files=all'], { signal }).catch(() => '');
+  const statusHash = gitStatus ? createHash('sha256').update(gitStatus).digest('hex').slice(0, 12) : 'clean';
+  return `${receiptPart}|${gitHead.slice(0, 12)}|${statusHash}`;
+}
 
 async function cleanupDeliveryWorktree(repoRoot: string, worktreePath: string): Promise<void> {
   try {
@@ -218,6 +261,8 @@ export function codeDeliveryCapabilities(options: {
   pollMs?: number; waitMs?: number; maxUnknownReconciles?: number;
   /** 阶段墙钟超时看门狗上限（毫秒），默认 15 分钟；超时后自动止损并尝试切换下一个 backupT3。 */
   maxStageDurationMs?: number;
+  /** 阶段无进展卡死看门狗上限（毫秒），默认 5 分钟；连续无线程/工作树进展时提前止损并切备用模型。 */
+  maxStageIdleMs?: number;
   /** 阶段终结或故障切换后自动清理临时隔离 worktree，默认 true。 */
   cleanupWorktree?: boolean;
   checkRunner?: CodeCheckRunner;
@@ -290,6 +335,9 @@ export function codeDeliveryCapabilities(options: {
     if (attempt.startedAt === undefined) {
       attempt = { ...attempt, startedAt: Date.now() };
     }
+    if (attempt.lastProgressAt === undefined) {
+      attempt = { ...attempt, lastProgressAt: attempt.startedAt ?? Date.now() };
+    }
     if (attempt.inputDigest !== inputDigest || attempt.profile !== transport.profile) {
       throw new Error('本轮输入或 T3 执行配置已变化。');
     }
@@ -301,6 +349,9 @@ export function codeDeliveryCapabilities(options: {
     const envMaxStageMs = Number.parseInt(process.env.AAP_MAX_STAGE_DURATION_MS ?? '', 10);
     const maxStageDurationMs = options.maxStageDurationMs
       ?? (Number.isSafeInteger(envMaxStageMs) && envMaxStageMs > 0 ? envMaxStageMs : DEFAULT_MAX_STAGE_DURATION_MS);
+    const envMaxIdleMs = Number.parseInt(process.env.AAP_MAX_STAGE_IDLE_MS ?? '', 10);
+    const maxStageIdleMs = options.maxStageIdleMs
+      ?? (Number.isSafeInteger(envMaxIdleMs) && envMaxIdleMs > 0 ? envMaxIdleMs : DEFAULT_MAX_STAGE_IDLE_MS);
     const shouldCleanupWorktree = options.cleanupWorktree !== false;
     const reconciling = (reason: string, patch?: Partial<DeliveryAttempt>) => ({
       ...prior, reason, deliveryAttempt: { ...attempt, ...patch, status: 'reconciling', resumeAt: Date.now() + 10_000 },
@@ -414,6 +465,12 @@ export function codeDeliveryCapabilities(options: {
       const switched = await failoverToNextBackup(stallReason);
       if (switched) return switched;
       throw new Error(`${stallReason}，且无可用备用模型，已终止并上升。`);
+    }
+    if (attempt.threadId && attempt.lastProgressAt !== undefined && Date.now() - attempt.lastProgressAt >= maxStageIdleMs) {
+      const idleReason = `阶段 ${claim.key} 连续 ${maxStageIdleMs}ms 无新进展（无进展看门狗止损）`;
+      const switched = await failoverToNextBackup(idleReason);
+      if (switched) return switched;
+      throw new Error(`${idleReason}，且无可用备用模型，已终止并上升。`);
     }
     const base = stage === 'review' || stage === 'accept' ? candidateSha : input.baseCommit;
     const resolvedBase = base
@@ -664,6 +721,24 @@ export function codeDeliveryCapabilities(options: {
         if (switched) return switched;
         throw new Error(`${stallReason}，且无可用备用模型，已终止并上升。`);
       }
+      if (state === 'running') {
+        const threadAct = transport.probeActivity
+          ? await transport.probeActivity(worktree, attempt.threadId!, attempt.projectId!, label, signal).catch(() => null)
+          : null;
+        const wtAct = await computeWorktreeActivitySignature(worktree, receiptPath, signal).catch(() => '');
+        const combinedSig = `${threadAct ?? ''}|${wtAct}`;
+        const nowMs = Date.now();
+        if (attempt.lastProgressSignature === undefined) {
+          attempt = { ...attempt, lastProgressSignature: combinedSig, lastProgressAt: attempt.lastProgressAt ?? nowMs };
+        } else if (combinedSig !== attempt.lastProgressSignature) {
+          attempt = { ...attempt, lastProgressSignature: combinedSig, lastProgressAt: nowMs };
+        } else if (attempt.lastProgressAt !== undefined && nowMs - attempt.lastProgressAt >= maxStageIdleMs) {
+          const idleReason = `阶段 ${claim.key} 连续 ${maxStageIdleMs}ms 无新进展（无进展看门狗止损）`;
+          const switched = await failoverToNextBackup(idleReason);
+          if (switched) return switched;
+          throw new Error(`${idleReason}，且无可用备用模型，已终止并上升。`);
+        }
+      }
       if (state === 'unknown') problem = 'T3 会话状态或关联身份尚未确认。';
       else problem = '等待 T3 完成并交回回执。';
       await delay(options.pollMs ?? 1500, undefined, { signal });
@@ -676,8 +751,18 @@ export function codeDeliveryCapabilities(options: {
         if (switched) return switched;
         throw new Error(`${stallReason}，且无可用备用模型，已终止并上升。`);
       }
+      if (attempt.lastProgressAt !== undefined && Date.now() - attempt.lastProgressAt >= maxStageIdleMs) {
+        const idleReason = `阶段 ${claim.key} 连续 ${maxStageIdleMs}ms 无新进展（无进展看门狗止损）`;
+        const switched = await failoverToNextBackup(idleReason);
+        if (switched) return switched;
+        throw new Error(`${idleReason}，且无可用备用模型，已终止并上升。`);
+      }
       if (lastState === 'unknown') return await escalateOnUnknown(problem);
-      return reconciling(problem, { unknownCount: 0 });
+      return reconciling(problem, {
+        unknownCount: 0,
+        ...(attempt.lastProgressAt !== undefined ? { lastProgressAt: attempt.lastProgressAt } : {}),
+        ...(attempt.lastProgressSignature !== undefined ? { lastProgressSignature: attempt.lastProgressSignature } : {}),
+      });
     }
     let receipt = raw as StageReceipt;
     if (receipt.verdict === 'passed' && node?.branches && !branchTarget(node, receipt.deliveryPath)) {

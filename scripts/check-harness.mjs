@@ -570,6 +570,7 @@ async function checkMigrationSafety(root, report) {
 const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'browser_profiles',
   'browser_extract',
+  'browser_batch',
   'browser_inspect',
   'browser_task',
   'browser_guide',
