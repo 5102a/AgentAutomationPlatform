@@ -27,6 +27,7 @@ namespace AapDesktopHelper
             int? pidParam = GetNullableInt(p, "pid");
             int maxDepth = Math.Max(1, Math.Min(12, GetInt(p, "maxDepth", 6)));
             int maxNodes = Math.Max(1, Math.Min(500, GetInt(p, "maxNodes", 120)));
+            int maxMs = Math.Max(200, Math.Min(10000, GetInt(p, "maxMs", 2500)));
 
             IntPtr hwnd = IntPtr.Zero;
             if (windowId.HasValue)
@@ -58,9 +59,11 @@ namespace AapDesktopHelper
             double winW = Math.Max(1, winRect.Right - winRect.Left);
             double winH = Math.Max(1, winRect.Bottom - winRect.Top);
 
-            A11yCache.Clear();
+            long cacheWinKey = hwnd.ToInt64();
+            var localCache = new Dictionary<string, AutomationElement>();
             var elements = new List<Dictionary<string, object>>();
             bool truncated = false;
+            var walkWatch = Stopwatch.StartNew();
 
             AutomationElement root;
             try
@@ -80,7 +83,7 @@ namespace AapDesktopHelper
 
                 while (queue.Count > 0)
                 {
-                    if (elements.Count >= maxNodes)
+                    if (elements.Count >= maxNodes || walkWatch.ElapsedMilliseconds >= maxMs)
                     {
                         truncated = true;
                         break;
@@ -106,7 +109,7 @@ namespace AapDesktopHelper
                             string autoId = SafeTrim(cur.AutomationId);
                             string desc = !string.IsNullOrEmpty(help) ? help : autoId;
                             bool isPassword = cur.IsPassword;
-                            string val = isPassword ? null : ReadElementValue(el);
+                            string val = isPassword ? null : ReadElementValueForRole(el, role);
 
                             bool interesting = IsInteractiveRole(role)
                                 || !string.IsNullOrEmpty(name)
@@ -115,7 +118,7 @@ namespace AapDesktopHelper
                             if (interesting)
                             {
                                 string eid = "e" + (elements.Count + 1);
-                                A11yCache[eid] = el;
+                                localCache[eid] = el;
 
                                 double cx = br.X + br.Width / 2.0;
                                 double cy = br.Y + br.Height / 2.0;
@@ -138,7 +141,7 @@ namespace AapDesktopHelper
                                 if (!string.IsNullOrEmpty(desc)) node["description"] = Truncate(desc, 120);
                                 if (!string.IsNullOrEmpty(autoId)) node["automationId"] = Truncate(autoId, 80);
                                 if (!string.IsNullOrEmpty(val)) node["value"] = Truncate(val, 120);
-                                AttachSemanticPatterns(el, node);
+                                AttachSemanticPatternsForRole(el, role, node);
                                 elements.Add(node);
                             }
                         }
@@ -149,6 +152,11 @@ namespace AapDesktopHelper
                             int siblingGuard = 0;
                             while (child != null && siblingGuard < 200)
                             {
+                                if (walkWatch.ElapsedMilliseconds >= maxMs)
+                                {
+                                    truncated = true;
+                                    break;
+                                }
                                 queue.Enqueue(Tuple.Create(child, depth + 1));
                                 child = walker.GetNextSibling(child);
                                 siblingGuard++;
@@ -161,6 +169,7 @@ namespace AapDesktopHelper
                     }
                 }
             }
+            StoreA11yCache(cacheWinKey, localCache);
 
             return new Dictionary<string, object>
             {
@@ -236,59 +245,80 @@ namespace AapDesktopHelper
             return null;
         }
 
-        private static void AttachSemanticPatterns(AutomationElement el, Dictionary<string, object> node)
+        private static string ReadElementValueForRole(AutomationElement el, string role)
         {
-            try
+            if (role != "text_field" && role != "text_area" && role != "combo_box" && role != "slider" && role != "spinner" && role != "custom")
             {
-                object pat;
-                if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
-                {
-                    var st = ((TogglePattern)pat).Current.ToggleState;
-                    node["toggleState"] = st == ToggleState.On ? "on" : (st == ToggleState.Off ? "off" : "indeterminate");
-                }
+                return null;
             }
-            catch { }
+            return ReadElementValue(el);
+        }
 
-            try
+        private static void AttachSemanticPatternsForRole(AutomationElement el, string role, Dictionary<string, object> node)
+        {
+            if (role == "check_box" || role == "radio_button" || role == "button" || role == "menu_item" || role == "custom")
             {
-                object pat;
-                if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                try
                 {
-                    node["isSelected"] = ((SelectionItemPattern)pat).Current.IsSelected;
-                }
-            }
-            catch { }
-
-            try
-            {
-                object pat;
-                if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
-                {
-                    var ec = ((ExpandCollapsePattern)pat).Current.ExpandCollapseState;
-                    node["expandCollapseState"] = ec == ExpandCollapseState.Expanded
-                        ? "expanded"
-                        : (ec == ExpandCollapseState.Collapsed
-                            ? "collapsed"
-                            : (ec == ExpandCollapseState.PartiallyExpanded ? "partially_expanded" : "leaf"));
-                }
-            }
-            catch { }
-
-            try
-            {
-                object pat;
-                if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out pat))
-                {
-                    var rv = ((RangeValuePattern)pat).Current;
-                    node["rangeValue"] = new Dictionary<string, object>
+                    object pat;
+                    if (el.TryGetCurrentPattern(TogglePattern.Pattern, out pat))
                     {
-                        { "value", Math.Round(rv.Value, 3) },
-                        { "min", Math.Round(rv.Minimum, 3) },
-                        { "max", Math.Round(rv.Maximum, 3) }
-                    };
+                        var st = ((TogglePattern)pat).Current.ToggleState;
+                        node["toggleState"] = st == ToggleState.On ? "on" : (st == ToggleState.Off ? "off" : "indeterminate");
+                    }
                 }
+                catch { }
             }
-            catch { }
+
+            if (role == "radio_button" || role == "tab" || role == "list_item" || role == "tree_item" || role == "dataitem")
+            {
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(SelectionItemPattern.Pattern, out pat))
+                    {
+                        node["isSelected"] = ((SelectionItemPattern)pat).Current.IsSelected;
+                    }
+                }
+                catch { }
+            }
+
+            if (role == "combo_box" || role == "tree_item" || role == "menu_item" || role == "button" || role == "splitbutton")
+            {
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(ExpandCollapsePattern.Pattern, out pat))
+                    {
+                        var ec = ((ExpandCollapsePattern)pat).Current.ExpandCollapseState;
+                        node["expandCollapseState"] = ec == ExpandCollapseState.Expanded
+                            ? "expanded"
+                            : (ec == ExpandCollapseState.Collapsed
+                                ? "collapsed"
+                                : (ec == ExpandCollapseState.PartiallyExpanded ? "partially_expanded" : "leaf"));
+                    }
+                }
+                catch { }
+            }
+
+            if (role == "slider" || role == "scroll_bar" || role == "spinner" || role == "progressbar")
+            {
+                try
+                {
+                    object pat;
+                    if (el.TryGetCurrentPattern(RangeValuePattern.Pattern, out pat))
+                    {
+                        var rv = ((RangeValuePattern)pat).Current;
+                        node["rangeValue"] = new Dictionary<string, object>
+                        {
+                            { "value", Math.Round(rv.Value, 3) },
+                            { "min", Math.Round(rv.Minimum, 3) },
+                            { "max", Math.Round(rv.Maximum, 3) }
+                        };
+                    }
+                }
+                catch { }
+            }
         }
 
     }

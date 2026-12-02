@@ -123,63 +123,75 @@ namespace AapDesktopHelper
                     outH = Math.Max(1, (int)Math.Round(outH * ratio));
                 }
 
-                using (var finalBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb))
+                int effectiveDivisions = gridDivisions > 0 ? gridDivisions : (drawGrid ? 10 : 0);
+                object rawAnnotations = null;
+                bool hasAnnotations = p.TryGetValue("annotations", out rawAnnotations) && rawAnnotations != null;
+                object rawOverlay = null;
+                bool hasOverlay = p.TryGetValue("cursorOverlay", out rawOverlay) && rawOverlay is Dictionary<string, object>;
+                bool needsRedraw = outW != rawBmp.Width || outH != rawBmp.Height || effectiveDivisions > 0 || hasAnnotations || hasOverlay;
+
+                byte[] bytes;
+                if (!needsRedraw)
                 {
-                    using (var g = Graphics.FromImage(finalBmp))
-                    {
-                        g.InterpolationMode = InterpolationMode.HighQualityBicubic;
-                        g.CompositingQuality = CompositingQuality.HighQuality;
-                        g.SmoothingMode = SmoothingMode.AntiAlias;
-                        g.DrawImage(rawBmp, 0, 0, outW, outH);
-
-                        int effectiveDivisions = gridDivisions > 0 ? gridDivisions : (drawGrid ? 10 : 0);
-                        if (effectiveDivisions > 0)
-                        {
-                            DrawCoordinateGrid(g, outW, outH, effectiveDivisions);
-                        }
-
-                        object rawAnnotations;
-                        if (p.TryGetValue("annotations", out rawAnnotations) && rawAnnotations != null)
-                        {
-                            DrawAnnotations(g, outW, outH, rawAnnotations);
-                        }
-
-                        object rawOverlay;
-                        if (p.TryGetValue("cursorOverlay", out rawOverlay) && rawOverlay is Dictionary<string, object>)
-                        {
-                            DrawCursorOverlay(g, outW, outH, (Dictionary<string, object>)rawOverlay);
-                        }
-                    }
-
-                    byte[] bytes = EncodeImage(finalBmp, format);
-                    string savedPath = null;
-                    if (!string.IsNullOrEmpty(outputPath))
-                    {
-                        string dir = Path.GetDirectoryName(outputPath);
-                        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
-                        File.WriteAllBytes(outputPath, bytes);
-                        savedPath = outputPath;
-                    }
-
-                    var res = new Dictionary<string, object>
-                    {
-                        { "mode", mode },
-                        { "mimeType", format == "jpeg" ? "image/jpeg" : "image/png" },
-                        { "imageWidth", outW },
-                        { "imageHeight", outH },
-                        { "logicalBounds", RectObj(capX, capY, capW, capH) },
-                        { "scaleX", Math.Round((double)outW / capW, 4) },
-                        { "scaleY", Math.Round((double)outH / capH, 4) }
-                    };
-                    if (savedPath != null) res["path"] = savedPath;
-                    if (includeBase64) res["base64"] = Convert.ToBase64String(bytes);
-                    bool includeOcr = GetBool(p, "includeOcr", false);
-                    if (includeOcr)
-                    {
-                        res["ocrElements"] = RunNativeOcr(rawBmp, capX, capY, capW, capH);
-                    }
-                    return res;
+                    bytes = EncodeImage(rawBmp, format);
                 }
+                else
+                {
+                    using (var finalBmp = new Bitmap(outW, outH, PixelFormat.Format24bppRgb))
+                    {
+                        using (var g = Graphics.FromImage(finalBmp))
+                        {
+                            g.InterpolationMode = InterpolationMode.HighQualityBicubic;
+                            g.CompositingQuality = CompositingQuality.HighQuality;
+                            g.SmoothingMode = SmoothingMode.AntiAlias;
+                            g.DrawImage(rawBmp, 0, 0, outW, outH);
+
+                            if (effectiveDivisions > 0)
+                            {
+                                DrawCoordinateGrid(g, outW, outH, effectiveDivisions);
+                            }
+
+                            if (hasAnnotations)
+                            {
+                                DrawAnnotations(g, outW, outH, rawAnnotations);
+                            }
+
+                            if (hasOverlay)
+                            {
+                                DrawCursorOverlay(g, outW, outH, (Dictionary<string, object>)rawOverlay);
+                            }
+                        }
+                        bytes = EncodeImage(finalBmp, format);
+                    }
+                }
+
+                string savedPath = null;
+                if (!string.IsNullOrEmpty(outputPath))
+                {
+                    string dir = Path.GetDirectoryName(outputPath);
+                    if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+                    File.WriteAllBytes(outputPath, bytes);
+                    savedPath = outputPath;
+                }
+
+                var res = new Dictionary<string, object>
+                {
+                    { "mode", mode },
+                    { "mimeType", format == "jpeg" ? "image/jpeg" : "image/png" },
+                    { "imageWidth", outW },
+                    { "imageHeight", outH },
+                    { "logicalBounds", RectObj(capX, capY, capW, capH) },
+                    { "scaleX", Math.Round((double)outW / capW, 4) },
+                    { "scaleY", Math.Round((double)outH / capH, 4) }
+                };
+                if (savedPath != null) res["path"] = savedPath;
+                if (includeBase64) res["base64"] = Convert.ToBase64String(bytes);
+                bool includeOcr = GetBool(p, "includeOcr", false);
+                if (includeOcr)
+                {
+                    res["ocrElements"] = RunNativeOcr(rawBmp, capX, capY, capW, capH);
+                }
+                return res;
             }
             finally
             {

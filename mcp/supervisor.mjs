@@ -16,7 +16,7 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { watch } from 'node:fs';
-import { readFile, realpath, stat } from 'node:fs/promises';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 
@@ -64,16 +64,37 @@ function writeClientMessage(msg) {
   }
 }
 
+async function computeModuleDirStamp(entryFile) {
+  const dir = dirname(entryFile);
+  const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
+  let latestMtime = 0;
+  let totalSize = 0;
+  let count = 0;
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const name = entry.name;
+    if (!name.endsWith('.mjs') || name.endsWith('.test.mjs')) continue;
+    const info = await stat(join(dir, name)).catch(() => null);
+    if (!info) continue;
+    count += 1;
+    totalSize += info.size;
+    const m = Math.trunc(info.mtimeMs);
+    if (m > latestMtime) latestMtime = m;
+  }
+  return `${count}:${latestMtime}:${totalSize}`;
+}
+
 async function computeTargetFingerprint() {
   const realEntry = await realpath(entryPath).catch(() => entryPath);
   const entryStat = await stat(realEntry).catch(() => null);
   const genText = await readFile(generationFile, 'utf8').catch(() => '');
   const mtime = entryStat ? `${Math.trunc(entryStat.mtimeMs)}:${entryStat.size}` : 'missing';
+  const dirStamp = await computeModuleDirStamp(realEntry);
   const genTrimmed = genText.trim();
   return {
     realEntry,
     generation: genTrimmed,
-    fingerprint: `${realEntry}|${mtime}|${genTrimmed}`,
+    fingerprint: `${realEntry}|${mtime}|${dirStamp}|${genTrimmed}`,
   };
 }
 

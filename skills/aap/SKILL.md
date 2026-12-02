@@ -173,9 +173,9 @@ aap service check-config --json
 | 场景 | 工具 | 典型耗时 | 关键边界 |
 | --- | --- | --- | --- |
 | 查询已配对 Chrome Profile 与在线状态 | `browser_profiles` | `< 50ms` | 纯只读；不确定 `provider` 时先调它 |
-| 单页只读提取文本、标题、链接或选择器 | `browser_extract` | `~0.2–0.6s` | 严格只读，无内部 LLM；支持登录态、泳道头、Mock 与运行时诊断 |
-| 确定性 UI 视觉验收、画编号标注并输出 PNG | `browser_inspect` | `~0.3–0.7s` | 单页检查，无内部 LLM；`severity` 支持 `bug`/`warning`/`ok`/`info`，支持 `fullPage`/`clipSelector` |
-| 多步交互（填表、点击、翻页、跨页）或自主巡检 | `browser_task` | `~5–20s` | 在已配对 Chrome 蓝色 `AAP` 分组后台执行；无副作用只读模式（`mode: "readonly"`）默认 3 并发（支持 `merge`/`race`/`verify`/`auto`，可设 `parallel.instances: 1` 关闭） |
+| 单页只读提取文本、标题、链接或选择器 | `browser_extract` | `~0.2–0.6s` | 严格只读，无内部 LLM；支持登录态、`waitFor`（SPA 就绪等待）、泳道头、Mock 与运行时诊断 |
+| 确定性 UI 视觉验收、画编号标注并输出 PNG | `browser_inspect` | `~0.3–0.7s` | 单页检查，无内部 LLM；`severity` 支持 `bug`/`warning`/`ok`/`info`，支持 `waitFor`、`fullPage`/`clipSelector` |
+| 多步交互（填表、点击、翻页、跨页）或自主巡检 | `browser_task` | `~5–20s` | 在已配对 Chrome 蓝色 `AAP` 分组后台执行（进程内轻量循环 + 重命令错峰闸门）；独立无头 `mode: "readonly"` 默认 3 并发，配对 Chrome 默认单副本把并发槽留给多任务并行 |
 | 实时带教导览与人机协同 | `browser_guide` | 按步骤 | 支持 `narrate` 与 `copilot`（不锁写操作），默认 `keepOpen: true` 留给用户交互 |
 | 排障或写操作对账 | `browser_trace` | 本地秒读 | 用 `traceId` 查最近 100 条脱敏轨迹，跨重启可查 |
 
@@ -220,7 +220,7 @@ aap service check-config --json
 | 枚举显示器、窗口列表与前台焦点 | `desktop_windows` | 纯只读，先定位 `windowId` / 进程名 |
 | 截屏、读取 UIA 无障碍树与 WinRT OCR | `desktop_inspect` | 确定性单次观察与视觉标注 |
 | 执行单个原子桌面动作（点击/输入/快捷键/拖拽/滚动/剪贴板/窗口） | `desktop_act` | 适合已知精确目标的确定性操作 |
-| 自主多步桌面任务（VLM 观察→规划→执行） | `desktop_task` | 支持 `mode: "vision"`、`drag_path`、`key_hold`、`wait_for`、`recordVideo`；带敏感窗口守卫 |
+| 自主多步桌面任务（VLM 观察→规划→执行） | `desktop_task` | 支持 `mode: "vision"`、`drag_path`、`key_hold`、`wait_for`、`recordVideo`；带桌面独占互斥锁（忙时排队或返 `DESKTOP_BUSY`）、进度心跳与敏感窗口守卫 |
 | 桌面实时导览与人机协同 | `desktop_guide` | `Ctrl+Alt+N` 人工接管、`Ctrl+Alt+F12` 紧急中止 |
 | 查询最近桌面轨迹与录屏/截图产物 | `desktop_trace` | 本地秒读脱敏轨迹 |
 
@@ -239,7 +239,7 @@ AAP 的 CLI、内置 `workflows/`、MCP、Chrome 扩展、Native Host 与产品 
 aap version --local --json
 aap update check --json
 
-# 2. 一键校验 SHA-256、升级全部 5 类组件并接入 MCP 无感热重载入口
+# 2. 一键校验 SHA-256、升级全部 5 类组件并接入 MCP 无感热重载入口（开发态本机秒级热切 MCP/扩展可用 --source local --only mcp,extension,native-host）
 aap update --client all --json
 
 # 3. 若本机常驻运行着 AAP 服务端（api / worker），必须重启以加载新版服务端与工作流

@@ -8,6 +8,8 @@ import { runDesktopAgentTask } from './agent-loop.mjs';
 import { boundsToNormalizedBox } from './tools-schema.mjs';
 import { HelperClient } from './helper-client.mjs';
 import { loadComputerConfig, resolveGatewayAuthToken, resolveHelperCommand } from './platform.mjs';
+import { destroySharedMessageAgents } from './vlm-client.mjs';
+import { pruneExpiredArtifacts } from '../shared/artifact-gc.mjs';
 import {
   checkWindowGuard,
   normalizedToLogical,
@@ -31,6 +33,50 @@ configureDesktopTraceMeta({
   component: 'aap_computer_use',
   componentVersion: mcpVersion,
 });
+
+// 启动后异步清理超期 7 天的旧截图与录屏临时帧目录，避免长期堆积占盘
+void pruneExpiredArtifacts({
+  targets: [
+    { dir: config.screenshotRoot, extensions: ['.png', '.jpg', '.jpeg'] },
+    { dir: path.join(config.stateDir || path.dirname(config.screenshotRoot), 'recordings'), prefixes: ['.frames-'] },
+  ],
+}).catch(() => {});
+
+// 桌面独占互斥锁：串行化会操作键鼠/焦点的桌面任务，避免多 Agent 并发抢夺前台窗口与状态浮窗
+let desktopMutexTail = Promise.resolve();
+async function withDesktopExclusiveLease(label, { signal, waitTimeoutMs = 30_000 } = {}, fn) {
+  const prev = desktopMutexTail;
+  let release;
+  desktopMutexTail = new Promise(resolve => { release = resolve; });
+  const waitSignal = AbortSignal.any([
+    ...(signal ? [signal] : []),
+    AbortSignal.timeout(waitTimeoutMs),
+  ]);
+  try {
+    await new Promise((resolve, reject) => {
+      if (waitSignal.aborted) {
+        reject(Object.assign(new Error(`Another desktop automation task is already running (${label}).`), { code: 'DESKTOP_BUSY' }));
+        return;
+      }
+      const onAbort = () => {
+        reject(Object.assign(new Error(`Timed out waiting for desktop automation lease (${label}).`), { code: 'DESKTOP_BUSY' }));
+      };
+      waitSignal.addEventListener('abort', onAbort, { once: true });
+      prev.catch(() => {}).then(() => {
+        waitSignal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
+  } catch (err) {
+    release();
+    throw err;
+  }
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
 
 const server = new McpServer({
   name: 'aap_computer_use',
@@ -78,8 +124,35 @@ function okResult(payload, images = []) {
   return { content, structuredContent: payload };
 }
 
+function defaultDesktopRecovery(code) {
+  const humanCodes = new Set([
+    'SENSITIVE_WINDOW_BLOCKED',
+    'FOREGROUND_LOCKED_BY_ELEVATED_WINDOW',
+    'PERMISSION_DENIED',
+    'DESKTOP_UNAVAILABLE',
+    'HUMAN_TAKEOVER_DETECTED',
+  ]);
+  if (humanCodes.has(code)) {
+    return {
+      mode: 'human',
+      action: 'Unlock the desktop, dismiss sensitive/elevated windows, or grant OS accessibility/screen-recording permission before retrying.',
+    };
+  }
+  if (code === 'DESKTOP_BUSY') {
+    return {
+      mode: 'agent',
+      action: 'Wait briefly for the active desktop task to finish and retry.',
+    };
+  }
+  return {
+    mode: 'agent',
+    action: 'Inspect desktop_windows or desktop_trace to verify target window state and retry with updated parameters.',
+  };
+}
+
 function errResult(code, message, extra = {}) {
-  const payload = { error: { code, message }, ...extra };
+  const recovery = extra.recovery ?? defaultDesktopRecovery(code);
+  const payload = { error: { code, message, recovery }, ...extra, recovery };
   return {
     isError: true,
     structuredContent: payload,
@@ -381,7 +454,9 @@ server.registerTool('desktop_act', {
       }
     }
 
-    const res = await helper.call('perform_action', params);
+    const res = await (bypassFocusGuard
+      ? helper.call('perform_action', params)
+      : withDesktopExclusiveLease(`desktop_act:${input.action}`, { waitTimeoutMs: 15_000 }, () => helper.call('perform_action', params)));
     await trace.record('atomic_action', { ...sanitizeActionForTrace(params), cursor: res.cursor });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
@@ -460,9 +535,27 @@ server.registerTool('desktop_task', {
     model: config.route,
   });
 
+  const progressToken = extra?._meta?.progressToken;
+  let progressSeq = 0;
+  let lastProgressAt = performance.now();
+  const notifyProgress = message => {
+    if (progressToken === undefined || typeof extra?.sendNotification !== 'function') return;
+    void extra.sendNotification({
+      method: 'notifications/progress',
+      params: { progressToken, progress: ++progressSeq, message },
+    }).catch(() => {});
+  };
+  const heartbeat = setInterval(() => {
+    const stalledMs = Math.round(performance.now() - lastProgressAt);
+    notifyProgress(stalledMs >= 10_000
+      ? `Desktop task is running (no progress for ${Math.round(stalledMs / 1000)}s)`
+      : 'Desktop task is running');
+  }, 7000);
+  heartbeat.unref?.();
+
   try {
     const authToken = await resolveGatewayAuthToken(config, process.env, extra?.signal);
-    const result = await runDesktopAgentTask({
+    const runTaskBody = () => runDesktopAgentTask({
       helper,
       config,
       authToken,
@@ -481,7 +574,19 @@ server.registerTool('desktop_task', {
       timeoutMs,
       recordVideo,
       signal: extra?.signal,
+      onProgress: ev => {
+        lastProgressAt = performance.now();
+        if (ev?.kind === 'tool_start' && ev.tool) {
+          notifyProgress(`Desktop step ${ev.step}: ${ev.tool}`);
+        }
+      },
     });
+    const result = readOnly && guideMode === 'off'
+      ? await runTaskBody()
+      : await withDesktopExclusiveLease(`desktop_task:${targetApp || 'desktop'}`, {
+          signal: extra?.signal,
+          waitTimeoutMs: Math.min(timeoutMs, 30_000),
+        }, runTaskBody);
 
     const ok = !result.error && result.completed !== false;
     const stopReason = ok
@@ -572,6 +677,7 @@ server.registerTool('desktop_task', {
     trace.markIndexed?.();
     return errResult(err.code || 'DESKTOP_TASK_FAILED', err.message, { traceId: trace.id });
   } finally {
+    clearInterval(heartbeat);
     if (!trace.isIndexed?.()) {
       await appendDesktopTraceIndex(config.traceRoot, {
         traceId: trace.id,
@@ -669,6 +775,7 @@ server.registerTool('desktop_trace', {
 });
 
 const shutdown = async () => {
+  destroySharedMessageAgents();
   await helper.close().catch(() => {});
 };
 process.once('SIGINT', () => { void shutdown().finally(() => process.exit(0)); });

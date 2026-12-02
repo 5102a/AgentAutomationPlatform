@@ -32,7 +32,7 @@
 整个项目以 **Agent-First（AI Agent 为第一公民）** 方式维护与迭代。任何功能改动若未同步更新上下游契约、Skill、打包或门禁，对消费方 Agent 即等同于信息漂移。每次迭代必须同步收口：
 
 1. **源码与测试同步**：改动逻辑时同步补充或更新对应单测/端到端回归（MCP 侧跑 `pnpm run test:mcp-unit`）。
-2. **打包与热更新同步**：新增共享文件或运行时模块时，同步核对 [scripts/aap-bundle.mjs](scripts/aap-bundle.mjs) 白名单与 `updates/current/*` 固定指针路径，保证已连接 MCP 无感热切。
+2. **打包与热更新同步**：新增共享文件或运行时模块时，同步核对 [scripts/aap-bundle.mjs](scripts/aap-bundle.mjs) 白名单与 `updates/current/*` 固定指针路径，保证已连接 MCP 无感热切。区分**本机热切生效**与**正式发版**：改完 MCP / 扩展 / Native Host 且验收通过后，可直接执行本机可回滚热切（`aap update --source local --only mcp,extension,native-host --json`；全量用 `aap update --source local --client all --json`），由 `update-engine` 自动同步固定目录并向在线扩展发 `POST /reload`，不推远端、不碰服务端/DB，不要让用户手工去扩展页点击刷新；正式打 tag / 推远端 / 切换服务端发行仍遵循 [release-and-rollback](.agents/skills/release-and-rollback/SKILL.md)。
 3. **对外契约与 Skill 同步**：新增或变更 CLI 命令（含 `--json` 输出结构）、MCP 公开工具或运维入口时，同步更新 [skills/aap/SKILL.md](skills/aap/SKILL.md)、[docs/cli.md](docs/cli.md) 及对应 `.agents/skills/*`。
 4. **静态门禁收口**：交付前必须通过 `pnpm run build && pnpm run check && pnpm run check:docs && pnpm run check:harness`（`check:harness` 自动拦截文档断链、打包遗漏与产品 Skill 工具名漂移）。
 

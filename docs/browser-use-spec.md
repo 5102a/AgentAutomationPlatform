@@ -31,9 +31,11 @@
 - **只读模式（`mode: "readonly"` 或只读并发副本）**：拦截写动作与非 GET/HEAD 网络请求，防止误点触发业务副作用，并天然支持多副本并行验证（`race` / `verify` / `auto`）。
 - **交互/写模式（`mode: "interactive"` / `auto`）**：派发前执行元素身份防漂移校验；声明 `operation: { id, statusUrl }` 的受保护业务写强制单步派发、意图落盘、权威只读对账与跨重启锁保护。
 
-配对 Chrome 任务指定 `downloadDir` 时，AAP 会核验观察到的下载是否在该目录生成新文件。无法确认时，任务报告 `DOWNLOAD_ARTIFACT_UNVERIFIED`。若此前的操作需要对账，下载原因随 `RECONCILIATION_REQUIRED` 的 `deliveryError` 返回。
+配对 Chrome 任务指定 `downloadDir` 时，扩展通过 `chrome.downloads` 追踪任务触发的原生下载并在完成后由 Native Host 原子搬运至目标 `downloadDir`（不覆盖已有文件），同时 AAP 核验该目录生成新文件；无法确认时报告 `DOWNLOAD_ARTIFACT_UNVERIFIED`。若此前的操作需要对账，下载原因随 `RECONCILIATION_REQUIRED` 的 `deliveryError` 返回。
 
-指定下载目录时，常规交互任务可通过页面已经观察到的同源 HTML 下载链接交付最多 384 KiB 的文件。回执的 `downloadArtifacts` 提供实际路径、字节数和来源。该通路会保留目录中的旧文件。遇到重定向时返回 `DOWNLOAD_REDIRECT_BLOCKED`，目标地址不会被请求。Chrome 原生下载、依赖点击脚本生成的文件和跨站下载仍按各自的浏览器路径处理。
+此外，指定下载目录时，常规交互任务也可通过页面已经观察到的同源 HTML 下载链接直拉最多 384 KiB 的文件（回执 `downloadArtifacts` 提供实际路径、字节数和来源，遇到重定向返回 `DOWNLOAD_REDIRECT_BLOCKED`）。
+
+`browser_task` 默认通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，省去每次任务冷启动外部 CLI 子进程的开销（可通过 `AAP_BROWSER_AGENT_RUNTIME=claude` 切回 CLI 子进程模式）。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
 
 标注操作复用已经捕获的 PNG 提供预览。超出内联大小上限时，回执提供保存路径和实际标注信息。
 

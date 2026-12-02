@@ -27,8 +27,8 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | 工具 | 内部子模型 | 典型耗时 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- | --- |
 | `browser_profiles` | 无 | `< 50ms` | 查询已登记的 Chrome Profile、显示名、默认项与实时在线状态 | 纯只读，不打开网页、不改配置 |
-| `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
-| `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
+| `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
+| `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
 | `browser_task` | 有（默认 `deepseek-v4.1-flash`） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
 | `browser_trace` | 无 | 本机文件读取 | 按 `traceId` 读取单次详细轨迹，或省略 `traceId` 从 `traces/index.jsonl` 列表回捞最近 `browser_task` / `browser_extract` / `browser_inspect` 轨迹（支持按工具/仅失败过滤） | 只读本机记录 |
 
@@ -48,7 +48,7 @@ Stagehand 配对会话遇到较大的页面快照时，会优先返回唯一的�
 
 ### 单任务并发
 
-省略 `parallel` 时，无写操作与单实例专用选项的 `mode: "readonly"` 任务默认启动三个副本。其他任务走单实例。只读验收可传 `parallel: { instances: 3, strategy: "race" }`，取首个完整结果并取消其余副本。需要交叉验证时传 `strategy: "verify"`。两个实例须一致，三个实例须至少两个答案一致。工具会规范化 JSON 对象键顺序和字符串空白。建议在目标中指定稳定的答案格式。未达到一致时返回各副本结果和来源，供调用方核对。
+省略 `parallel` 时，走独立无头会话的无写操作 `mode: "readonly"` 任务默认启动三个副本；走配对 Chrome 会话时默认走单副本（避免单个任务裂变占满同一 `chrome.debugger` 通道，把并发槽留给外部并发的多个独立任务，且宿主内置重命令错峰闸门保障多标签并行稳定）。其他任务走单实例。只读验收可传 `parallel: { instances: 3, strategy: "race" }`，取首个完整结果并取消其余副本。需要交叉验证时传 `strategy: "verify"`。两个实例须一致，三个实例须至少两个答案一致。工具会规范化 JSON 对象键顺序和字符串空白。建议在目标中指定稳定的答案格式。未达到一致时返回各副本结果和来源，供调用方核对。
 
 传入 `strategy: "auto"` 时，普通只读任务先启动一个副本。首屏超过 3.5 秒仍未取得证据，或之后 6.5 秒没有新页面证据时启动备份。没有其他副本在运行且遇到明确失败时立即补位。首路出现 502、503 或 504 且站点未返回 Retry-After 时，也会提前启动一个备份。最多使用 `instances` 个副本。完成后取消运行中的副本，标记未启动的副本为 `skipped`。混合任务配置多个副本时，自动路由要求预查多数一致再启动执行阶段。回执的 `parallel.route`、`replicas[].trigger` 和 `startedAfterMs` 可用来核对实际行为。
 

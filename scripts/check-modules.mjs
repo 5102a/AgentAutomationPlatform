@@ -23,6 +23,7 @@ const SKIP = new Set([
   'server.mjs', 'aap-browser.mjs', 'stagehand-profile.mjs',
   'headless-profile.mjs', 'stagehand-native-host.mjs',
   'setup-stagehand-native.mjs',   // 安装脚本，导入即写注册表
+  'manage-stagehand-native.mjs',  // CLI 管理脚本，导入即探测所有本机端口
   'stagehand-win.mjs',            // 入口，导入即开始监听 stdio
   'stagehand-isolated-browser.mjs', // 入口
   'stagehand-isolated-lane.mjs',  // 入口
@@ -57,6 +58,9 @@ const critical = [
   ['session-routing.mjs', ['selectSession', 'selectReachableSession']],
   ['stagehand-native-state.mjs', ['chromeLocalStatePaths', 'posixNativeMessagingDirs', 'renderPosixNativeLauncher']],
   ['mock-routes.mjs', ['normalizeMockRoutes', 'createMockRouteEvaluator', 'hasAdvancedMockRoutes', 'stripMockRoutesForExtension']],
+  ['stagehand-heavy-gate.mjs', ['createHeavyCommandGate', 'isHeavyExtensionOp', 'resolveHeavyConcurrency']],
+  ['stagehand-download-delivery.mjs', ['deliverDownloadedFile', 'allocateUniquePath', 'sanitizeDownloadFilename']],
+  ['browser-agent-loop.mjs', ['runInProcessBrowserAgent', 'compactBrowserMessages']],
 ];
 
 console.log('\n关键导出：');
@@ -75,4 +79,4 @@ for (const [name, exports] of critical) {
 }
 
 console.log(failed ? `\n${failed} 项失败` : '\n全部通过');
-process.exit(failed ? 1 : 0);
+process.exitCode = failed ? 1 : 0;

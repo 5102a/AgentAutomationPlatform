@@ -1,12 +1,7 @@
-import { Agent as HttpAgent, request as httpRequest } from 'node:http';
-import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
-
-const sharedHttpAgent = new HttpAgent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 30_000 });
-const sharedHttpsAgent = new HttpsAgent({ keepAlive: true, maxSockets: 8, keepAliveMsecs: 30_000 });
-const RETRYABLE_STATUSES = new Set([502, 503, 504]);
-const REQUEST_TIMEOUT_MS = 45_000;
+import { callAnthropicMessages, destroySharedMessageAgents } from '../shared/messages-client.mjs';
 
 export const MAX_RETAINED_IMAGES = 2;
+export { destroySharedMessageAgents };
 
 /**
  * 滑动窗口上下文裁剪：
@@ -102,69 +97,21 @@ export function formatElementsSummary(a11y, ocrElements) {
   return parts.length ? parts.join('\n\n') : 'No accessibility or OCR elements available.';
 }
 
-export async function callMessagesApi({ gatewayUrl, authToken, route, system, messages, tools, maxTokens = 1024, signal }) {
-  const payload = JSON.stringify({
+export async function callMessagesApi({ gatewayUrl, authToken, route, system, messages, tools, maxTokens = 1024, signal, onProgress }) {
+  return await callAnthropicMessages({
+    url: gatewayUrl,
+    authToken,
     model: route,
-    max_tokens: maxTokens,
-    thinking: { type: 'disabled' },
     system,
-    tools,
     messages,
+    tools,
+    maxTokens,
+    stream: true,
+    signal,
+    headerTimeoutMs: 20_000,
+    firstEventTimeoutMs: 35_000,
+    idleTimeoutMs: 30_000,
+    maxRetries: 2,
+    onProgress,
   });
-
-  const isHttps = gatewayUrl.startsWith('https:');
-  const reqFn = isHttps ? httpsRequest : httpRequest;
-  const agent = isHttps ? sharedHttpsAgent : sharedHttpAgent;
-
-  const attemptOnce = () => new Promise((resolve, reject) => {
-    const req = reqFn(gatewayUrl, {
-      method: 'POST',
-      agent,
-      signal,
-      timeout: REQUEST_TIMEOUT_MS,
-      headers: {
-        ...(authToken ? { authorization: `Bearer ${authToken}`, 'x-api-key': authToken } : {}),
-        'anthropic-version': '2023-06-01',
-        'content-type': 'application/json',
-        'content-length': Buffer.byteLength(payload),
-      },
-    }, res => {
-      const chunks = [];
-      res.on('data', c => chunks.push(c));
-      res.on('end', () => {
-        const text = Buffer.concat(chunks).toString('utf8');
-        const status = res.statusCode ?? 500;
-        if (status >= 200 && status < 300) {
-          try {
-            resolve({ status, body: JSON.parse(text) });
-          } catch (err) {
-            reject(new Error(`Invalid JSON from model gateway: ${err.message}`));
-          }
-          return;
-        }
-        const err = new Error(`Model gateway HTTP ${status}: ${text.slice(0, 400)}`);
-        err.status = status;
-        reject(err);
-      });
-    });
-
-    req.on('timeout', () => {
-      req.destroy(new Error(`Model gateway request timed out after ${REQUEST_TIMEOUT_MS}ms`));
-    });
-    req.on('error', reject);
-    req.write(payload);
-    req.end();
-  });
-
-  try {
-    return await attemptOnce();
-  } catch (err) {
-    const retryable = RETRYABLE_STATUSES.has(err?.status)
-      || /Invalid JSON from model gateway|ECONNRESET|socket hang up/i.test(String(err?.message || ''));
-    if (retryable && !signal?.aborted) {
-      await new Promise(r => setTimeout(r, 350));
-      return await attemptOnce();
-    }
-    throw err;
-  }
 }

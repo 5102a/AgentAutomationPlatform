@@ -13,7 +13,10 @@
 4. **验收产物齐备**：支持 `desktop_inspect` / `annotate` 编号 UI 缺陷标注 PNG、归一化 `region` ROI 局部裁剪，以及 `recordVideo` 窗口/区域动态录屏（整段恒定倍速 MP4/HTML 回放 + 同帧同步虚拟光标/点击光圈 + 可配置操作/按键 HUD）。
 5. **全链路统一 Trace 回捞**：`desktop_windows`、`desktop_inspect`、`desktop_act`、`desktop_task` 统一落盘明细 `.jsonl` 并追加写入 `traces/index.jsonl`，支持 `desktop_trace` 按 `traceId` 读取或省略 `traceId` 按工具/失败筛选回捞。
 
-## 2. MCP 工具契约（v1.2.0）
+## 2. MCP 工具契约（v1.3.8）
+
+- **并发隔离与健壮性**：`desktop_task`（非只读）与物理键鼠 `desktop_act` 通过服务端桌面独占互斥租约串行保护（超时返回结构化 `DESKTOP_BUSY`），Windows 原生 Helper 按 `windowId` 分桶隔离 `A11yCache`（跨窗口 `desktop_inspect` 不清空在途任务控件引用），单次 UIA 遍历受时间预算保护并在无缩放/无叠加截屏时走免重绘快速编码；
+- **流式 VLM、进度心跳与统一自愈**：`desktop_task` 复用 `mcp/shared/messages-client.mjs`（SSE 流式、首事件/空闲超时、429/5xx 退避重试），每步及周期发送 `notifications/progress` 心跳，错误回执统一携带 `recovery: { mode, action }`。
 
 | 工具 | 内部子模型 | 能力与新增特性 |
 | --- | --- | --- |
@@ -37,19 +40,19 @@
 
 | 平台 | Helper 实现 | 前置条件 | 当前验收状态 |
 | --- | --- | --- | --- |
-| Windows | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）已实机验证；18 条原生 WinForms 真机基准需在未锁屏桌面运行 |
+| Windows | `helper-win/DesktopHelper.cs`（内置 `.NET 4.x csc.exe` 零依赖编译） | 已解锁的交互式桌面会话；操作提权窗口需匹配权限 | Helper 编译、NDJSON 协议、离线全工具 E2E（含录屏/标注/剪贴板/窗口管理/Trace 索引）与 24 条原生 WinForms 真机基准已实机验收通过 |
 | macOS | `helper/` Rust 二进制（CoreGraphics / AXUIElement / Vision OCR） | 系统「辅助功能」与「屏幕录制」授权 | 基础协议已实现；v1.1 剪贴板/窗口管理/标注叠加待 macOS 实机补齐与验收 |
 | Linux | 预留同协议 `DesktopBackend` | X11 / Wayland 桌面会话与 AT-SPI | 待实现与实机验收 |
 
 ## 5. 分层端到端基准套件（`mcp/computer_use/benchmarks/`）
 
-为避免单靠 mock 测试掩盖真实桌面问题，仓库提供零外部依赖的原生 WinForms 测试应用 [FixtureApp.cs](../mcp/computer_use/benchmarks/FixtureApp.cs)、18 条分层去重（Jaccard < 0.79）基准任务 [tasks.json](../mcp/computer_use/benchmarks/tasks.json) 与执行器 [run.mjs](../mcp/computer_use/benchmarks/run.mjs)：
+为避免单靠 mock 测试掩盖真实桌面问题，仓库提供零外部依赖的原生 WinForms 测试应用 [FixtureApp.cs](../mcp/computer_use/benchmarks/FixtureApp.cs)、24 条分层去重（Jaccard < 0.79）基准任务 [tasks.json](../mcp/computer_use/benchmarks/tasks.json) 与执行器 [run.mjs](../mcp/computer_use/benchmarks/run.mjs)：
 
-- **A. 结构化感知与原子能力（`C01`–`C05`）**：语义 A11y 状态、ROI 裁剪与标注、后台 UIA 填表/滑块、剪贴板读写与窗口生命周期、敏感密码窗口安全护栏硬拦截。
+- **A. 结构化感知与原子能力（`C01`–`C05`、`C19`）**：语义 A11y 状态、ROI 裁剪与标注、后台 UIA 填表/滑块、剪贴板读写与窗口生命周期、敏感密码窗口安全护栏硬拦截、纯视觉 + 原生 OCR 锚点提取。
 - **B. 表单、快捷键与指针原语（`C06`–`C09`）**：中文工单表单、下拉框与滑块、`Ctrl+K` 快捷键与剪贴板、右键上下文菜单与双击卡片。
-- **C. 异步等待、弹窗与拖拽（`C10`–`C12`）**：`wait_for(text_appear)` 异步确认、原生模态弹窗、跨控件拖拽投放。
-- **D. 窗口管理与多窗口协同（`C13`–`C14`）**：窗口尺寸/坐标调整、跨 Source/Target 双原生窗口令牌同步。
-- **E. 验收产物与综合长链路（`C15`–`C18`）**：视觉缺陷自动标注 PNG、自动 1.5x 录屏、手动分段录屏、多阶段综合工作流与统一 Trace 回捞。
+- **C. 异步等待、弹窗与拖拽（`C10`–`C12`、`C20`）**：`wait_for(text_appear)` 异步确认、原生模态弹窗、跨控件拖拽投放、纯视觉帧差等待（`visual_change` / `visual_settle`）。
+- **D. 窗口管理、多屏与多窗口协同（`C13`–`C14`、`C21`）**：窗口尺寸/坐标调整、跨 Source/Target 双原生窗口令牌同步、多显示器切换。
+- **E. 验收产物、创意绘图/游戏控制与人工接管（`C15`–`C18`、`C22`–`C24`）**：视觉缺陷自动标注 PNG、自动 1.5x 录屏、手动分段录屏、多阶段综合工作流、`drag_path` 连续绘制、`key_hold` 扫描码长按及浮窗/快捷键即时人工中止。
 
 常用命令：
 ```powershell

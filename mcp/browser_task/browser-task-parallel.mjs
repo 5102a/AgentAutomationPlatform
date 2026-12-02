@@ -334,15 +334,23 @@ export function readReplicaConflicts({ visible, foreground, keepOpen, guideMode,
 /**
  * 解析本次 browser_task 实际生效的并发配置：
  * - 调用方显式传 parallel 时尊重显式配置（instances: 1 且无 readOnlyGoal 时走单实例）；
- * - 未显式传 parallel 且为无副作用只读任务（mode === 'readonly' 且无写操作/录制/前台/保留标签页/人机导览）时，
- *   默认开启 3 并发独立执行并合并最优/成功片段（可通过 local.json 的 defaultReadOnlyParallel 调整或设为 false/1 关闭）。
+ * - 未显式传 parallel 且为无副作用只读任务（mode === 'readonly' 且无写操作/录制/前台/保留标签页/人机导览）时：
+ *   - 走独立无头 Chrome（paired !== true）默认开启 3 并发独立执行并合并（可通过 defaultReadOnlyParallel 调整）；
+ *   - 走配对 Chrome（paired === true）默认不把单任务裂变 3 副本（避免多副本挤占同一 chrome.debugger 通道，
+ *     把并发槽留给外部并发的多个独立任务；可通过 defaultPairedReadOnlyParallel 显式开启）。
  */
-export function resolveEffectiveParallel(args, explicitParallel, config = {}) {
+export function resolveEffectiveParallel(args, explicitParallel, config = {}, runtime = {}) {
   if (explicitParallel) {
     if (explicitParallel.instances === 1 && !explicitParallel.readOnlyGoal) return null;
     return explicitParallel;
   }
   if (args.mode !== 'readonly' || args.operation || readReplicaConflicts(args).length) return null;
+
+  if (runtime?.paired === true) {
+    const pairedConfigured = config?.defaultPairedReadOnlyParallel;
+    if (!Number.isInteger(pairedConfigured) || pairedConfigured <= 1) return null;
+    return { instances: Math.max(1, Math.min(3, pairedConfigured)), strategy: 'merge', autoDefault: true };
+  }
 
   const configured = config?.defaultReadOnlyParallel;
   if (configured === false || configured === 0 || configured === 1) return null;

@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { normalizeClipRect } from './screencast-recorder.mjs';
+import { transcodePngBufferToJpeg } from '../shared/video-encoder.mjs';
 import {
   ANNOTATE_CONTAINER_ID,
   SEVERITY_STYLES,
@@ -133,7 +134,7 @@ export function createStagehandPairedBrowser(config, signal) {
         timings: { captureMs, writeMs },
       });
     }
-    return { image, filePath, captureMs, writeMs };
+    return { image, filePath, url, captureMs, writeMs };
   }
   /**
    * 建立（或重建）到原生宿主的任务连接。
@@ -229,8 +230,10 @@ export function createStagehandPairedBrowser(config, signal) {
           const page = await ensureConnected();
           const preUrl = await currentUrl(page);
           assertAllowedPage(preUrl, config.origins);
-          const result = await operation(page, input, { preUrl });
-          assertAllowedPage(await currentUrl(page), config.origins);
+          let postUrl;
+          const setPostUrl = value => { if (typeof value === 'string' && value) postUrl = value; };
+          const result = await operation(page, input, { preUrl, setPostUrl });
+          assertAllowedPage(postUrl ?? await currentUrl(page), config.origins);
           return result;
         } catch (error) {
           return { ...text(String(error.message || error)), isError: true };
@@ -245,8 +248,9 @@ export function createStagehandPairedBrowser(config, signal) {
   server.registerTool('snapshot', {
     description: 'Read the authorized page and hydrate element IDs. Set full: true to include navigation and other content outside the main area.',
     inputSchema: { full: z.boolean().optional() },
-  }, handle(async (page, { full = false }, { preUrl }) => {
+  }, handle(async (page, { full = false }, { preUrl, setPostUrl }) => {
     const snap = await takeSnapshot(page, full, preUrl);
+    setPostUrl(snap.url);
     toolTimings.push({ tool: 'snapshot', totalMs: snap.ms, snapshotChars: snap.formattedTree.length });
     return text(`${budgetWarningPrefix()}URL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'snapshot'));
@@ -259,9 +263,9 @@ export function createStagehandPairedBrowser(config, signal) {
       includeShadow: z.boolean().optional().describe('Also search open Shadow DOM roots (default false)'),
       includeStyles: z.boolean().optional().describe('Include detailed CSS box model (margin/padding/borderRadius/width/height), typography (fontSize/fontWeight/lineHeight/fontFamily), and layout (display/position/zIndex/opacity/overflow) metrics (default false)'),
     },
-  }, handle(async (page, { selector, limit = 30, includeShadow = false, includeStyles = false }) => {
+  }, handle(async (page, { selector, limit = 30, includeShadow = false, includeStyles = false }, { setPostUrl }) => {
     const t0 = performance.now();
-    const matches = await page.evaluate(({ sel, max, pierce, withStyles }) => {
+    const { href, matches } = await page.evaluate(({ sel, max, pierce, withStyles }) => {
       const found = [];
       const collect = root => {
         if (found.length >= max) return;
@@ -279,7 +283,9 @@ export function createStagehandPairedBrowser(config, signal) {
         }
       };
       collect(document);
-      return found.map(el => {
+      return {
+        href: location.href,
+        matches: found.map(el => {
         const r = el.getBoundingClientRect();
         const style = window.getComputedStyle(el);
         const dataset = el instanceof HTMLElement && el.dataset && Object.keys(el.dataset).length > 0
@@ -318,10 +324,12 @@ export function createStagehandPairedBrowser(config, signal) {
             },
           } : {}),
         };
-      });
+      }),
+      };
     }, { sel: selector, max: limit, pierce: includeShadow, withStyles: includeStyles });
+    setPostUrl(href);
     toolTimings.push({ tool: 'query', totalMs: Math.round(performance.now() - t0), count: matches.length });
-    return text(JSON.stringify({ url: page.url(), count: matches.length, matches }));
+    return text(JSON.stringify({ url: href || page.url(), count: matches.length, matches }));
   }, 'query'));
   server.registerTool('diagnostics', {
     description: 'Strictly read-only runtime diagnostics for the current browser task: consoleErrors, pageErrors, failedRequests (HTTP >= 400 or network failure), handled native dialogs, observed file downloads, captured mock requests, and WebSocket frames.',
@@ -350,17 +358,21 @@ export function createStagehandPairedBrowser(config, signal) {
         height: z.number().min(16),
       }).optional().describe('Optional custom viewport pixel region {x, y, width, height} to crop.'),
     },
-  }, handle(async (page, { save = false, fullPage = false, clipSelector, clip } = {}) => {
+  }, handle(async (page, { save = false, fullPage = false, clipSelector, clip } = {}, { setPostUrl }) => {
     const t0 = performance.now();
     const captureOpts = { fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}) };
     if (save && config.screenshotDir) {
-      const { image, filePath, captureMs, writeMs } = await savePng(page, fullPage ? 'fullpage' : (clipSelector || clip) ? 'clip' : 'capture', [], captureOpts);
+      const { image, filePath, url: savedUrl, captureMs, writeMs } = await savePng(page, fullPage ? 'fullpage' : (clipSelector || clip) ? 'clip' : 'capture', [], captureOpts);
+      setPostUrl(savedUrl);
       let previewBytes = image;
       let previewMime = 'image/png';
       let previewMs = 0;
       if (image.length > MAX_INLINE_PNG_PREVIEW_BYTES) {
         const tPreview = performance.now();
-        previewBytes = await captureInlinePreview(page, captureOpts).catch(() => null);
+        previewBytes = await transcodePngBufferToJpeg(image, { maxBytes: MAX_INLINE_PNG_PREVIEW_BYTES }).catch(() => null);
+        if (!previewBytes) {
+          previewBytes = await captureInlinePreview(page, captureOpts).catch(() => null);
+        }
         previewMime = 'image/jpeg';
         previewMs = Math.round(performance.now() - tPreview);
       }
@@ -371,7 +383,7 @@ export function createStagehandPairedBrowser(config, signal) {
       return {
         content: [
           { type: 'text', text: JSON.stringify({
-            saved: filePath, url: await currentUrl(page), fullPage,
+            saved: filePath, url: savedUrl, fullPage,
             ...(clipSelector && { clipSelector }), ...(clip && { clip }),
             ...(!previewBytes && { previewUnavailable: true }),
           }) },
@@ -532,8 +544,26 @@ export function createStagehandPairedBrowser(config, signal) {
   async function executeWaitCondition(page, wait) {
     const waitBudget = wait.timeoutMs ?? 10_000;
     const deadline = Date.now() + waitBudget;
-    if (wait.ms && !wait.text && !wait.textGone && !wait.selector) {
+    if (wait.ms && !wait.text && !wait.textGone && !wait.selector && !wait.settled) {
       await delay(wait.ms, undefined, { signal });
+      return;
+    }
+    if (wait.settled && !wait.text && !wait.textGone && !wait.selector) {
+      const settleDeadline = Math.min(deadline, Date.now() + Math.min(waitBudget, 2_000));
+      while (Date.now() <= settleDeadline) {
+        signal.throwIfAborted();
+        const busy = await page.evaluate(() => {
+          if (typeof document.getAnimations !== 'function') return false;
+          return document.getAnimations().some(anim => {
+            if (anim.playState !== 'running') return false;
+            const timing = anim.effect?.getComputedTiming?.();
+            return timing && Number.isFinite(timing.endTime) && timing.endTime > 0 && timing.endTime < 5000;
+          });
+        }).catch(() => false);
+        if (!busy) break;
+        await delay(80, undefined, { signal });
+      }
+      if (wait.ms) await delay(wait.ms, undefined, { signal });
       return;
     }
     let matched = false;
@@ -589,9 +619,10 @@ export function createStagehandPairedBrowser(config, signal) {
         textGone: z.string().trim().min(1).max(200).optional().describe('Wait until this text disappears from the page.'),
         selector: z.string().trim().min(1).max(300).optional().describe('Wait until a DOM element matching this CSS selector exists and is visible.'),
         ms: z.number().int().min(100).max(15_000).optional().describe('Optional fixed pause in milliseconds.'),
+        settled: z.boolean().optional().describe('Wait briefly for active finite CSS transitions/animations to finish before taking the snapshot.'),
         timeoutMs: z.number().int().min(500).max(20_000).optional().describe('Max wait time in milliseconds (default 10000).'),
-      }).refine(wait => wait.text || wait.textGone || wait.selector || wait.ms, {
-        message: 'Provide at least one of wait.text, wait.textGone, wait.selector or wait.ms.',
+      }).refine(wait => wait.text || wait.textGone || wait.selector || wait.ms || wait.settled, {
+        message: 'Provide at least one of wait.text, wait.textGone, wait.selector, wait.ms or wait.settled.',
       }).optional().describe('Wait for a UI condition or brief delay, then return a fresh snapshot.'),
       tab: z.strictObject({
         action: z.enum(['list', 'switch', 'open']),
@@ -604,7 +635,7 @@ export function createStagehandPairedBrowser(config, signal) {
       }).optional().describe('Preset how the next native browser alert/confirm/prompt/beforeunload dialog should be handled.'),
       actions: z.array(RefActionSchema).min(1).max(10).optional(),
     },
-  }, handle(async (page, { url, follow, download, history, wait, tab, dialog, actions }, { preUrl }) => {
+  }, handle(async (page, { url, follow, download, history, wait, tab, dialog, actions }, { preUrl, setPostUrl }) => {
     const t0 = performance.now();
     const primaryCount = [url, follow, download, history, tab, dialog, actions].filter(value => value !== undefined).length;
     const waitOnly = primaryCount === 0 && wait !== undefined;
@@ -854,6 +885,7 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     if (wait !== undefined) await executeWaitCondition(page, wait);
     const snap = await takeSnapshot(page);
+    setPostUrl(snap.url);
     const sideEvents = await formatRecentSideEvents();
     toolTimings.push({
       tool: 'run',

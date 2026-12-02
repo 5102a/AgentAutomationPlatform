@@ -30,6 +30,12 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 2. **Windows 隐藏链红线**：所有子进程设置 `windowsHide: true`，stdio MCP 入口通过 `mcp/stdio.pyw` 包装；禁止弹出控制台黑框或修改用户终端配置。
 3. **固定 `current` 路径意识**：涉及目录遍历（如 `catalog.mjs`）必须兼容 Windows junction（`isSymbolicLink()` + `stat().isDirectory()`）；涉及路径持久化（如 `setup-stagehand-native.mjs`）避免把 `updates/current/mcp/...` 解引用为带版本号的快照路径。
 4. **上下游同步**：新增或改名公开工具、参数或重要能力时，同步更新 `mcp/*/mcp.json` 版本号、`skills/aap/SKILL.md` 与对应单测，运行 `pnpm run check:harness` 校验无漂移。
+5. **本机一键热更新生效（非远端发版）**：改完 MCP / Chrome 扩展 / Native Host 并通过单测与门禁后，**直接用统一热更新命令将改动热切到本机生效**（可随时 `aap update rollback`、不推远端、不碰服务端与数据库），**禁止让用户手动打开 `chrome://extensions` 点刷新**（仅当 Chrome 未打开导致回执 `extensionReloads` 报离线跳过时，才提醒打开 Chrome）：
+   - 仅改 MCP / 扩展 / Native Host（无需重编 CLI `dist/`，同版本重复热切自动派生不可变 `-local.<ts>` 快照）：
+     `aap update --source local --only mcp,extension,native-host --json`
+   - 同时改了 CLI / Skill 全量本机热切：
+     `aap update --source local --client all --json`
+   - 热切后可用 `aap update status --json` 或 `aap doctor --json` 核验最新已激活版本与在线重载回执。
 
 ## 验证与实机 Benchmark 命令
 

@@ -146,6 +146,17 @@ test('resolveEffectiveParallel defaults side-effect-free readonly tasks to 3-way
     resolveEffectiveParallel({ mode: 'readonly' }, undefined, { defaultReadOnlyParallel: 2 }),
     { instances: 2, strategy: 'merge', autoDefault: true },
   );
+  // 配对 Chrome 路由下默认不把单只读任务裂变 3 副本，避免挤占同一 chrome.debugger 通道；
+  // 显式传 parallel 或配置 defaultPairedReadOnlyParallel 仍可开启。
+  assert.equal(resolveEffectiveParallel({ mode: 'readonly', goal: 'Read status' }, undefined, {}, { paired: true }), null);
+  assert.deepEqual(
+    resolveEffectiveParallel({ mode: 'readonly', goal: 'Read status' }, undefined, { defaultPairedReadOnlyParallel: 2 }, { paired: true }),
+    { instances: 2, strategy: 'merge', autoDefault: true },
+  );
+  assert.deepEqual(
+    resolveEffectiveParallel({ mode: 'readonly', goal: 'Read status' }, { instances: 3, strategy: 'race' }, {}, { paired: true }),
+    { instances: 3, strategy: 'race' },
+  );
 });
 
 test('merge strategy early-exits on majority consensus across 3 parallel lanes', async () => {

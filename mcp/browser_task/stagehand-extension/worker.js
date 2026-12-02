@@ -647,6 +647,8 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         dialogPolicy: dialogPolicy === 'dismiss' ? 'dismiss' : 'accept',
         nextDialog: null,
         downloadDir: typeof downloadDir === 'string' && downloadDir ? downloadDir : undefined,
+        pendingDownloads: [],
+        startedAt: Date.now(),
         previousActiveTabId: undefined,
         activeTabId: undefined,
       };
@@ -1197,6 +1199,16 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
         });
         break;
       }
+    } else if (method === 'Page.downloadWillBegin') {
+      if (tab.downloadDir) {
+        tab.pendingDownloads.push({
+          guid: params.guid,
+          url: String(params.url || ''),
+          suggestedFilename: String(params.suggestedFilename || ''),
+          at: Date.now(),
+        });
+        if (tab.pendingDownloads.length > 50) tab.pendingDownloads.shift();
+      }
     } else if (tab.laneHeaders && method.startsWith('Network.')) {
       if (params.request?.headers) params = { ...params, request: { ...params.request, headers: withoutLaneHeaders(params.request.headers, tab.laneHeaders) } };
       if (method === 'Network.requestWillBeSentExtraInfo' && params.headers) {
@@ -1235,6 +1247,58 @@ chrome.tabs.onRemoved.addListener(tabId => {
   disconnected(tabId, 'tab_removed');
 });
 chrome.debugger.onDetach.addListener(({ tabId }, reason) => disconnected(tabId, 'debugger_detach:' + (reason || 'unknown')));
+
+if (chrome.downloads?.onChanged && typeof chrome.downloads.onChanged.addListener === 'function'
+    && typeof chrome.downloads.search === 'function') {
+  chrome.downloads.onChanged.addListener(delta => {
+    if (delta?.state?.current !== 'complete' || typeof delta.id !== 'number') return;
+    if (tabs.size === 0) return;
+    void (async () => {
+      const items = await chrome.downloads.search({ id: delta.id }).catch(() => []);
+      const item = items?.[0];
+      if (!item?.filename) return;
+      const itemBase = String(item.filename).split(/[\\/]/).pop() || '';
+      const itemUrls = new Set([item.finalUrl, item.url].filter(Boolean));
+      const itemStartMs = item.startTime ? Date.parse(item.startTime) : Date.now();
+      let matchedTask = null;
+      let matchedPending = null;
+      for (const [taskId, tab] of tabs) {
+        if (!tab.downloadDir || tab.closing) continue;
+        const pending = tab.pendingDownloads.find(p =>
+          (p.url && itemUrls.has(p.url))
+          || (p.suggestedFilename && itemBase && (itemBase === p.suggestedFilename || itemBase.replace(/ \(\d+\)(?=\.[^.]+$|$)/, '') === p.suggestedFilename)),
+        );
+        if (pending) {
+          matchedTask = taskId;
+          matchedPending = pending;
+          break;
+        }
+        if (!matchedTask && Number.isFinite(itemStartMs) && itemStartMs >= tab.startedAt - 2000) {
+          matchedTask = taskId;
+        }
+      }
+      if (!matchedTask) return;
+      const tab = tabs.get(matchedTask);
+      if (matchedPending && tab) {
+        const idx = tab.pendingDownloads.indexOf(matchedPending);
+        if (idx >= 0) tab.pendingDownloads.splice(idx, 1);
+      }
+      send({
+        type: 'event',
+        task: matchedTask,
+        method: 'AAP.downloadCompleted',
+        params: {
+          downloadId: item.id,
+          guid: matchedPending?.guid,
+          url: item.finalUrl || item.url || '',
+          filename: item.filename,
+          suggestedFilename: matchedPending?.suggestedFilename || itemBase,
+          fileSize: typeof item.fileSize === 'number' ? item.fileSize : undefined,
+        },
+      });
+    })();
+  });
+}
 
 chrome.runtime.onMessage.addListener((request, sender, reply) => {
   if (sender.url !== chrome.runtime.getURL('pair.html')) return;

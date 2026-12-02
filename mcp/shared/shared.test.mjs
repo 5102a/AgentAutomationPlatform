@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
+import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -7,6 +9,8 @@ import { clearAapRuntimeVersionCache, getCachedAapRuntimeVersion, resolveAapRunt
 import { resolveSharedGatewayAuthToken } from './gateway-auth.mjs';
 import { readTailJsonlEntries } from './trace-index.mjs';
 import { buildFrameDurations, resolveUniformSpeed } from './video-encoder.mjs';
+import { callAnthropicMessages, destroySharedMessageAgents } from './messages-client.mjs';
+import { pruneExpiredArtifacts } from './artifact-gc.mjs';
 
 test('readTailJsonlEntries reads tail window in reverse order and skips truncated first line', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-shared-tail-'));
@@ -139,4 +143,60 @@ test('resolveAapRuntimeVersion resolves env > state.json > package.json and cach
   const fromUpdateHome = resolveAapRuntimeVersion({ component: 'aap_browser_use', env: { AAP_UPDATE_HOME: updatesDir } });
   assert.equal(fromUpdateHome.aapVersion, 'v0.1.77');
   assert.equal(fromUpdateHome.gitSha, 'fedcba987654');
+});
+
+test('callAnthropicMessages parses SSE streams and retries transient 429 responses', async t => {
+  let attempts = 0;
+  const server = createServer(async (req, res) => {
+    attempts += 1;
+    await new Response(req).text();
+    if (attempts === 1) {
+      res.writeHead(429, { 'retry-after': '0' }).end('rate limited');
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'demo', usage: { input_tokens: 42 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'hello' } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 7 } })}\n\n`);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); destroySharedMessageAgents(); });
+
+  let progressTicks = 0;
+  const { body } = await callAnthropicMessages({
+    url: `http://127.0.0.1:${server.address().port}/v1/messages`,
+    model: 'demo',
+    messages: [{ role: 'user', content: 'hi' }],
+    onProgress: () => { progressTicks += 1; },
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(attempts, 2);
+  assert.equal(body.model, 'demo');
+  assert.equal(body.content[0].text, 'hello');
+  assert.deepEqual(body.usage, { input_tokens: 42, output_tokens: 7 });
+  assert.ok(progressTicks >= 3);
+});
+
+test('pruneExpiredArtifacts deletes only expired entries matching prefix/extension filters', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-artifact-gc-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const oldShot = path.join(dir, 'old.png');
+  const freshShot = path.join(dir, 'fresh.png');
+  const oldKeep = path.join(dir, 'keep.json');
+  await writeFile(oldShot, 'x');
+  await writeFile(freshShot, 'y');
+  await writeFile(oldKeep, 'z');
+  const oldDate = new Date(Date.now() - 10 * 24 * 3600 * 1000);
+  await utimes(oldShot, oldDate, oldDate);
+  await utimes(oldKeep, oldDate, oldDate);
+
+  const res = await pruneExpiredArtifacts({
+    targets: [{ dir, extensions: ['.png'], maxAgeMs: 3 * 24 * 3600 * 1000 }],
+  });
+  assert.equal(res.deleted, 1);
+  const remaining = (await readdir(dir)).sort();
+  assert.deepEqual(remaining, ['fresh.png', 'keep.json']);
 });

@@ -14,6 +14,8 @@ import {
 } from './mock-routes.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 import { recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
+import { createHeavyCommandGate } from './stagehand-heavy-gate.mjs';
+import { deliverDownloadedFile } from './stagehand-download-delivery.mjs';
 
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const [, , configFile, requestedProvider] = process.argv;
@@ -30,6 +32,7 @@ if (providers.length === 0) throw new Error('Stagehand native provider is not co
 let provider = singleMode ? providers[0] : null;
 let files = provider ? nativeFiles(configFile, provider.name) : null;
 const tasks = new Map(), requests = new Map();
+const heavyGate = createHeavyCommandGate();
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 let paired, instance, closing = false, nextId = 0;
 let supportsLaneHeaders = false;
@@ -186,24 +189,26 @@ function commandTimeout(args) {
 }
 
 function extension(op, task, args = {}) {
-  const id = ++nextId;
-  const timeoutMs = op === 'command' ? commandTimeout(args) : 12_000;
-  return new Promise((resolve, reject) => {
-    const deadline = setTimeout(() => {
-      requests.delete(id);
-      // 留一块墓碑：这条命令在扩展那头可能还在跑，迟到应答必须能被认领。
-      if (timedOutRequests.size >= 200) pruneTimedOutRequests();
-      timedOutRequests.set(id, { task, op, method: args?.method, at: Date.now() });
-      // 超时是"扩展这条请求没回来"：连接可能还在，但该任务是否还活着无法由这里断定，
-      // 因此标记为可重试；真正的永久失效由 extension 回传的 'detached' 事件负责标记。
-      reject(extensionError('The Stagehand extension did not respond.', {
-        retryable: true, code: 'EXTENSION_TIMEOUT',
-      }));
-    }, timeoutMs);
-    deadline.unref();
-    requests.set(id, { resolve, reject, deadline });
-    try { send({ type: 'request', op, task, id, ...args }); }
-    catch (error) { clearTimeout(deadline); requests.delete(id); reject(error); }
+  return heavyGate.run(op, args, () => {
+    const id = ++nextId;
+    const timeoutMs = op === 'command' ? commandTimeout(args) : 12_000;
+    return new Promise((resolve, reject) => {
+      const deadline = setTimeout(() => {
+        requests.delete(id);
+        // 留一块墓碑：这条命令在扩展那头可能还在跑，迟到应答必须能被认领。
+        if (timedOutRequests.size >= 200) pruneTimedOutRequests();
+        timedOutRequests.set(id, { task, op, method: args?.method, at: Date.now() });
+        // 超时是"扩展这条请求没回来"：连接可能还在，但该任务是否还活着无法由这里断定，
+        // 因此标记为可重试；真正的永久失效由 extension 回传的 'detached' 事件负责标记。
+        reject(extensionError('The Stagehand extension did not respond.', {
+          retryable: true, code: 'EXTENSION_TIMEOUT',
+        }));
+      }, timeoutMs);
+      deadline.unref();
+      requests.set(id, { resolve, reject, deadline });
+      try { send({ type: 'request', op, task, id, ...args }); }
+      catch (error) { clearTimeout(deadline); requests.delete(id); reject(error); }
+    });
   });
 }
 function sendCdp(task, message) {
@@ -530,6 +535,35 @@ function recordDiagnosticEvent(task, method, params) {
       existing.receivedBytes = params.receivedBytes;
       existing.totalBytes = params.totalBytes;
     }
+  } else if (method === 'AAP.downloadCompleted') {
+    const existing = (params.guid && diag.downloads.find(d => d.guid === params.guid))
+      || diag.downloads.find(d => d.url === params.url && d.suggestedFilename === params.suggestedFilename);
+    const entry = existing || {
+      guid: params.guid || `chrome-dl-${params.downloadId ?? Date.now()}`,
+      url: String(params.url || '').slice(0, 500),
+      suggestedFilename: params.suggestedFilename || '',
+      state: 'completed',
+      timestamp: Date.now(),
+    };
+    if (!existing) pushBounded(diag.downloads, entry);
+    entry.state = 'completed';
+    if (typeof params.fileSize === 'number' && params.fileSize >= 0) {
+      entry.receivedBytes = params.fileSize;
+      entry.totalBytes = params.fileSize;
+    }
+    if (task.downloadDir && typeof params.filename === 'string' && path.isAbsolute(params.filename)) {
+      void deliverDownloadedFile(params.filename, task.downloadDir, entry.suggestedFilename || params.suggestedFilename)
+        .then(receipt => {
+          entry.savedPath = receipt.path;
+          entry.receivedBytes = receipt.bytes;
+          entry.totalBytes = receipt.bytes;
+          entry.suggestedFilename = path.basename(receipt.path);
+          entry.deliveredToDownloadDir = true;
+        })
+        .catch(error => {
+          entry.deliveryError = String(error?.message || error).slice(0, 200);
+        });
+    }
   }
 }
 
@@ -733,7 +767,8 @@ const server = createServer(async (req, res) => {
         ...(supportsLaneHeaders && { laneHeaders: true }),
         ...(supportsLaneUrlPrefixes && { laneUrlPrefixes: true }),
         ...(supportsMockRoutes && { mockRoutes: true }),
-        ...(supportsMockRouteHandlers && { mockRouteHandlers: true }) });
+        ...(supportsMockRouteHandlers && { mockRouteHandlers: true }),
+        heavyGate: heavyGate.stats() });
     }
     if (req.method === 'POST' && req.url === '/reload') {
       if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });

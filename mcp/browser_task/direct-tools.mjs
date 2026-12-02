@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { mkdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
+import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import {
   ANNOTATE_CONTAINER_ID,
@@ -21,6 +22,73 @@ import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } 
 import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
+
+const directWaitForSchema = z.strictObject({
+  text: z.string().trim().min(1).max(200).optional().describe('Wait until this visible text appears on the page.'),
+  selector: z.string().trim().min(1).max(300).optional().describe('Wait until a DOM element matching this CSS selector exists and is visible.'),
+  settled: z.boolean().optional().describe('Wait briefly for active finite CSS transitions/animations to finish.'),
+  ms: z.number().int().min(50).max(15_000).optional().describe('Optional fixed pause in milliseconds after navigation.'),
+  timeoutMs: z.number().int().min(500).max(20_000).optional().describe('Max wait timeout in milliseconds (default 10000).'),
+}).refine(w => w.text || w.selector || w.settled || w.ms, {
+  message: 'waitFor requires at least one of text, selector, settled, or ms.',
+});
+
+async function runDirectWaitFor(page, waitFor, signal) {
+  if (!waitFor) return 0;
+  const started = performance.now();
+  const budgetMs = waitFor.timeoutMs ?? 10_000;
+  const deadline = Date.now() + budgetMs;
+
+  if (waitFor.selector || waitFor.text) {
+    let matched = false;
+    while (Date.now() <= deadline) {
+      signal?.throwIfAborted();
+      const status = await page.evaluate(({ sel, needle }) => {
+        if (sel) {
+          let el;
+          try { el = document.querySelector(sel); }
+          catch { return 'invalid_selector'; }
+          if (!el || getComputedStyle(el).visibility !== 'visible') return false;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) return false;
+        }
+        if (needle) {
+          const text = document.body?.innerText || '';
+          if (!text.includes(needle)) return false;
+        }
+        return true;
+      }, { sel: waitFor.selector || '', needle: waitFor.text || '' }).catch(() => false);
+      if (status === 'invalid_selector') throw new Error('INVALID_WAIT_SELECTOR: Provide a valid CSS selector for waitFor.selector.');
+      if (status === true) { matched = true; break; }
+      await delay(150, undefined, { signal });
+    }
+    if (!matched) {
+      throw new Error(`WAIT_TIMEOUT: waitFor condition was not satisfied within ${budgetMs}ms.`);
+    }
+  }
+
+  if (waitFor.settled) {
+    const settleDeadline = Math.min(deadline, Date.now() + 2_000);
+    while (Date.now() <= settleDeadline) {
+      signal?.throwIfAborted();
+      const busy = await page.evaluate(() => {
+        if (typeof document.getAnimations !== 'function') return false;
+        return document.getAnimations().some(anim => {
+          if (anim.playState !== 'running') return false;
+          const timing = anim.effect?.getComputedTiming?.();
+          return timing && Number.isFinite(timing.endTime) && timing.endTime > 0 && timing.endTime < 5000;
+        });
+      }).catch(() => false);
+      if (!busy) break;
+      await delay(80, undefined, { signal });
+    }
+  }
+
+  if (waitFor.ms) {
+    await delay(waitFor.ms, undefined, { signal });
+  }
+  return Math.round(performance.now() - started);
+}
 
 const directAnnotationSchema = z.object({
   selector: z.string().trim().min(1).max(300).optional().describe('CSS selector to highlight (e.g. "#price", ".btn-primary")'),
@@ -66,6 +134,7 @@ export function registerDirectBrowserTools({
     colorScheme,
     foreground = false,
     dialogPolicy,
+    waitFor,
     timeoutMs = 25_000,
     traceStartFields = {},
     extraSignal,
@@ -122,6 +191,7 @@ export function registerDirectBrowserTools({
         readState: () => session.page.evaluate(STANDARD_PROBE),
       });
       const gotoMs = Math.round(performance.now() - tGoto);
+      const waitMs = waitFor ? await runDirectWaitFor(session.page, waitFor, signal) : 0;
 
       const closeSession = async (keepOpen = false) => {
         const s = session;
@@ -136,6 +206,7 @@ export function registerDirectBrowserTools({
         started,
         nativeConnectMs,
         gotoMs,
+        waitMs,
         closeSession,
       });
     } catch (error) {
@@ -229,8 +300,9 @@ export function registerDirectBrowserTools({
       colorScheme: colorSchemeSchema.optional().describe('Optional emulated prefers-color-scheme ("light" or "dark").'),
       foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
+      waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before extraction (selector, visible text, CSS animation settled, or ms pause).'),
     },
-  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy }, extra) => {
+  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
     return await withDirectPairedSession({
       toolName: 'browser_extract',
       errorCode: 'BROWSER_EXTRACT_FAILED',
@@ -244,17 +316,19 @@ export function registerDirectBrowserTools({
       colorScheme,
       foreground,
       dialogPolicy,
-      timeoutMs: 25_000,
+      waitFor,
+      timeoutMs: waitFor?.timeoutMs ? Math.min(45_000, 25_000 + waitFor.timeoutMs) : 25_000,
       extraSignal: extra.signal,
       traceStartFields: {
         selectorCount: selectors.length,
         includeSnapshot,
+        hasWaitFor: Boolean(waitFor),
         hasLaneHeaders: Boolean(lanePreset || laneHeaders),
         hasMockRoutes: Boolean(mockRoutes?.length),
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession }) => {
+      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const tEval = performance.now();
         const extracted = await session.page.evaluate(({ selectors: selList, limit }) => {
@@ -292,7 +366,7 @@ export function registerDirectBrowserTools({
         const tabCleanupMs = Math.round(performance.now() - tFinish);
 
         const elapsedMs = Math.round(performance.now() - started);
-        const timings = { nativeConnectMs, gotoMs, extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs };
+        const timings = { nativeConnectMs, gotoMs, ...(waitMs > 0 ? { waitMs } : {}), extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs };
         const diagnosticsCounts = summarizeDiagnosticsCounts(diagnostics);
         await trace?.record('task_completed', {
           tool: 'browser_extract',
@@ -357,6 +431,7 @@ export function registerDirectBrowserTools({
       annotations: z.array(directAnnotationSchema).max(20).optional().describe('Optional numbered UI bug highlights drawn before capturing the PNG.'),
       screenshotDir: z.string().max(512).optional().describe('Optional absolute directory to save the PNG.'),
       returnImages: z.boolean().optional().describe('Include the PNG as an MCP image content block. Defaults to true.'),
+      waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before snapshot/annotation/screenshot (selector, visible text, CSS animation settled, or ms pause).'),
     },
   }, async ({
     startUrl: targetUrl,
@@ -377,6 +452,7 @@ export function registerDirectBrowserTools({
     annotations = [],
     screenshotDir,
     returnImages = true,
+    waitFor,
   }, extra) => {
     return await withDirectPairedSession({
       toolName: 'browser_inspect',
@@ -391,19 +467,21 @@ export function registerDirectBrowserTools({
       colorScheme,
       foreground,
       dialogPolicy,
-      timeoutMs: 30_000,
+      waitFor,
+      timeoutMs: waitFor?.timeoutMs ? Math.min(50_000, 30_000 + waitFor.timeoutMs) : 30_000,
       extraSignal: extra.signal,
       traceStartFields: {
         annotationCount: annotations.length,
         captureScreenshot,
         fullPage,
         clipped: Boolean(clipSelector || clip),
+        hasWaitFor: Boolean(waitFor),
         hasLaneHeaders: Boolean(lanePreset || laneHeaders),
         hasMockRoutes: Boolean(mockRoutes?.length),
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession }) => {
+      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
         const resolvedScreenshotDir = screenshotDir?.trim()
           ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
           : path.join(path.dirname(configFile), 'screenshots');

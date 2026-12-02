@@ -1,4 +1,4 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { mkdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
@@ -23,6 +23,63 @@ export async function resolveFfmpeg() {
     cachedFfmpeg = null;
   }
   return cachedFfmpeg;
+}
+
+const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+
+function runFfmpegPipe(ffmpeg, args, inputBuffer, timeoutMs = 4000) {
+  return new Promise(resolve => {
+    const child = spawn(ffmpeg, args, { stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true });
+    const chunks = [];
+    let settled = false;
+    const done = value => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve(value);
+    };
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      done(null);
+    }, timeoutMs);
+    timer.unref();
+    child.stdout.on('data', chunk => chunks.push(chunk));
+    child.on('error', () => done(null));
+    child.on('close', code => {
+      if (code !== 0 || chunks.length === 0) return done(null);
+      done(Buffer.concat(chunks));
+    });
+    child.stdin.on('error', () => {});
+    child.stdin.end(inputBuffer);
+  });
+}
+
+/**
+ * 本地内存管道将已有无损 PNG 缩图转码为体积受限的 JPEG 预览，
+ * 避免为了内联预览再次向浏览器发多次 CDP Page.captureScreenshot。
+ */
+export async function transcodePngBufferToJpeg(pngBuffer, { maxBytes = 220_000, maxWidth = 1280 } = {}) {
+  if (!Buffer.isBuffer(pngBuffer) || pngBuffer.length < 8 || !pngBuffer.subarray(0, 8).equals(PNG_SIGNATURE)) {
+    return null;
+  }
+  const ffmpeg = await resolveFfmpeg();
+  if (!ffmpeg) return null;
+  const profiles = [
+    { width: maxWidth, q: 7 },
+    { width: Math.min(maxWidth, 1024), q: 12 },
+    { width: Math.min(maxWidth, 800), q: 18 },
+  ];
+  for (const { width, q } of profiles) {
+    const out = await runFfmpegPipe(ffmpeg, [
+      '-hide_banner', '-loglevel', 'error',
+      '-f', 'image2pipe', '-vcodec', 'png', '-i', 'pipe:0',
+      '-vf', `scale='min(${width},iw)':-2`,
+      '-frames:v', '1', '-q:v', String(q),
+      '-f', 'image2pipe', '-vcodec', 'mjpeg', 'pipe:1',
+    ], pngBuffer);
+    if (out && out.length > 0 && out.length <= maxBytes) return out;
+  }
+  return null;
 }
 
 // ffmpeg 6+ replaced `-vsync` with `-fps_mode` and newer builds reject `-vsync` outright,

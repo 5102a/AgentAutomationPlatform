@@ -120,10 +120,12 @@ function shouldIncludeExtensionPath(src) {
 /**
  * 将当前仓库构建产物、MCP 与 Chrome 扩展打包为统一 Release 资产目录。
  */
-export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitSha } = {}) {
+export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitSha, only } = {}) {
   if (!outDir) throw new Error('必须指定 --out 输出目录。');
   const resolvedRoot = resolve(root);
   const resolvedOut = resolve(outDir);
+  const selected = Array.isArray(only) && only.length > 0 ? new Set(only) : null;
+  const includeCli = !selected || selected.has('cli');
   const pkg = JSON.parse(await readFile(join(resolvedRoot, 'package.json'), 'utf8'));
   const cliVersion = pkg.version;
   if (typeof cliVersion !== 'string' || !SEMVER.test(cliVersion)) {
@@ -136,31 +138,35 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
   const stageBase = await mkdtemp(join(tmpdir(), 'aap-bundle-'));
 
   try {
-    // 1. 打包 CLI + Server 平台包
-    const platformStage = join(stageBase, 'platform');
-    await mkdir(platformStage, { recursive: true });
-    for (const rel of PLATFORM_SOURCES) {
-      const from = join(resolvedRoot, rel);
-      if (!await pathExists(from)) {
-        throw new Error(`缺少已构建的平台文件：${rel}（请先执行 pnpm build）`);
+    // 1. 打包 CLI + Server 平台包（若显式 --only 排除了 cli 且未构建 dist，则跳过平台包以支持纯 MCP/扩展秒级热切）
+    let platformAsset = '';
+    let platformMeta = { bytes: 0, sha256: '' };
+    if (includeCli) {
+      const platformStage = join(stageBase, 'platform');
+      await mkdir(platformStage, { recursive: true });
+      for (const rel of PLATFORM_SOURCES) {
+        const from = join(resolvedRoot, rel);
+        if (!await pathExists(from)) {
+          throw new Error(`缺少已构建的平台文件：${rel}（请先执行 pnpm build）`);
+        }
+        const to = join(platformStage, rel);
+        await mkdir(dirname(to), { recursive: true });
+        await cp(from, to, { recursive: true, dereference: false });
       }
-      const to = join(platformStage, rel);
-      await mkdir(dirname(to), { recursive: true });
-      await cp(from, to, { recursive: true, dereference: false });
+      // 将内部 workspace 包 @aap/core 与 @aap/sdk 固化到 platform/node_modules/@aap/，
+      // 使独立解压后的 dist/cli/index.js 完全脱离源码仓库、零外部依赖开箱运行。
+      for (const pkgName of ['core', 'sdk']) {
+        const destPkg = join(platformStage, 'node_modules', '@aap', pkgName);
+        await mkdir(destPkg, { recursive: true });
+        await cp(join(platformStage, 'packages', pkgName, 'dist'), join(destPkg, 'dist'), {
+          recursive: true,
+          dereference: false,
+        });
+        await cp(join(platformStage, 'packages', pkgName, 'package.json'), join(destPkg, 'package.json'));
+      }
+      platformAsset = `aap-platform-${cliVersion}.tar.gz`;
+      platformMeta = await createTarGz(platformStage, join(resolvedOut, platformAsset));
     }
-    // 将内部 workspace 包 @aap/core 与 @aap/sdk 固化到 platform/node_modules/@aap/，
-    // 使独立解压后的 dist/cli/index.js 完全脱离源码仓库、零外部依赖开箱运行。
-    for (const pkgName of ['core', 'sdk']) {
-      const destPkg = join(platformStage, 'node_modules', '@aap', pkgName);
-      await mkdir(destPkg, { recursive: true });
-      await cp(join(platformStage, 'packages', pkgName, 'dist'), join(destPkg, 'dist'), {
-        recursive: true,
-        dereference: false,
-      });
-      await cp(join(platformStage, 'packages', pkgName, 'package.json'), join(destPkg, 'package.json'));
-    }
-    const platformAsset = `aap-platform-${cliVersion}.tar.gz`;
-    const platformMeta = await createTarGz(platformStage, join(resolvedOut, platformAsset));
 
     // 2. 打包每个已登记的 MCP
     const mcpList = await discoverMcpPackages(resolvedRoot);

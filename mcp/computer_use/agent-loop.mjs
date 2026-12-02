@@ -129,6 +129,7 @@ export async function runDesktopAgentTask({
   recordVideo = null,
   ablation = {},
   signal,
+  onProgress,
 }) {
   const optOcr = ablation.ocr !== false;
   const optPruneOcrText = ablation.pruneOcrText !== false;
@@ -906,7 +907,9 @@ export async function runDesktopAgentTask({
       messages: prunedMessages,
       tools: activeTools,
       signal: deadline,
+      onProgress: () => onProgress?.({ kind: 'model_stream', turn: modelRequests }),
     });
+    onProgress?.({ kind: 'model_turn', turn: modelRequests });
     const reqMs = Math.round(performance.now() - reqStart);
     totalInputTokens += body.usage?.input_tokens ?? 0;
     totalOutputTokens += body.usage?.output_tokens ?? 0;
@@ -944,6 +947,7 @@ export async function runDesktopAgentTask({
 
     const toolResults = [];
     for (const call of toolUses) {
+      onProgress?.({ kind: 'tool_start', tool: call.name, step: stepCount + 1 });
       const input = call.input ?? {};
       if (call.name === 'finish') {
         await trace.record('task_finished', {

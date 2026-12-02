@@ -146,22 +146,24 @@ namespace AapDesktopHelper
                 case "ax_press":
                     {
                         string eid = GetString(p, "elementId");
-                        if (string.IsNullOrEmpty(eid) || !A11yCache.ContainsKey(eid))
+                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid);
+                        if (targetEl == null)
                         {
                             throw new HelperException("A11Y_ELEMENT_NOT_FOUND", "Cached accessibility element not found: " + eid);
                         }
-                        note = PerformAxPress(A11yCache[eid]);
+                        note = PerformAxPress(targetEl);
                         break;
                     }
                 case "ax_set_value":
                     {
                         string eid = GetString(p, "elementId");
                         string text = GetString(p, "text") ?? "";
-                        if (string.IsNullOrEmpty(eid) || !A11yCache.ContainsKey(eid))
+                        var targetEl = ResolveCachedA11yElement(GetNullableLong(p, "windowId"), eid);
+                        if (targetEl == null)
                         {
                             throw new HelperException("A11Y_ELEMENT_NOT_FOUND", "Cached accessibility element not found: " + eid);
                         }
-                        note = PerformAxSetValue(A11yCache[eid], text);
+                        note = PerformAxSetValue(targetEl, text);
                         break;
                     }
                 case "clipboard_read":

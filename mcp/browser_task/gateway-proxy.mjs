@@ -48,7 +48,7 @@ export async function openBrowserGateway({ config, gateway, route, signal, allow
       payload.stream = true;
       delete payload.output_config;
       delete payload.reasoning_effort;
-      payload.max_tokens = 1536;
+      payload.max_tokens = Math.min(4096, Math.max(1536, Number(payload.max_tokens) || 1536));
       if (Array.isArray(payload.tools)) payload.tools = payload.tools.filter(tool => allowedTools.includes(tool.name));
       const body = JSON.stringify(payload);
 

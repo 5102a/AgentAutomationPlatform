@@ -297,6 +297,8 @@ aap backup --out <dir> [--json]
 aap restore --from <dir> --artifacts <dir> [--json]
 ```
 
+> **本机开发态秒级热切**：仅修改了 MCP / Chrome 扩展 / Native Host 时，直接运行 `aap update --source local --only mcp,extension,native-host --json` 即可跳过 CLI `pnpm build` 完成打包、切换 `updates/current/mcp`、同步扩展并自动触发在线 Chrome 扩展 `/reload` 与 Native Host 重启。同 `package.json` 版本号下重复执行 `--source local` 会自动派生不可变快照（`v<ver>-local.<ts>`），绝不覆盖旧快照，随时可用 `aap update rollback` 回退。
+
 `start --no-wait` 在启动请求获确认后返回。`stop` 默认等排水完成、受管进程退出、实例锁释放，才报告停止成功。`stop --no-wait` 在目标实例确认停止请求后返回。超时、强停或进程残留会在 JSON 回执中区分。Windows 的 `pythonw.exe scripts/windows.pyw stop` 保留提交停止请求后立即返回的行为。
 
 ## 本机 MCP 目录

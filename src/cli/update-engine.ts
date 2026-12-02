@@ -989,13 +989,22 @@ export async function applyUpdate(options: {
       }
     }
     const bundleMod = await import(pathToFileURL(join(repoRoot, 'scripts', 'aap-bundle.mjs')).href) as {
-      packBundle(opts: { root: string; outDir: string; releaseTag?: string }): Promise<{ manifest: ReleaseManifest }>;
+      packBundle(opts: { root: string; outDir: string; releaseTag?: string; only?: readonly string[] }): Promise<{ manifest: ReleaseManifest }>;
     };
     const stagingBundleDir = join(updateHome, '.staging-bundle', `${process.pid}-${Date.now()}`);
+    // 本地开发态重复热切时，优先使用当前仓库 package.json 版本号；
+    // 若同版本快照目录已存在且未显式指定 --version，自动派生唯一不可变本地标签（v<ver>-local.<ts>），
+    // 既不覆盖已有快照也不静默丢弃新改动，并保留一键 rollback 能力。
+    const repoPkg = await readJsonOptional<{ version?: string }>(join(repoRoot, 'package.json'));
+    const baseTag = options.version?.trim() || `v${repoPkg?.version || local.cli.version}`;
+    const resolvedLocalTag = !options.version && await pathExists(join(updateHome, 'snapshots', baseTag))
+      ? `${baseTag}-local.${Date.now()}`
+      : baseTag;
     const packed = await bundleMod.packBundle({
       root: repoRoot,
       outDir: stagingBundleDir,
-      ...(options.version ? { releaseTag: options.version } : {}),
+      releaseTag: resolvedLocalTag,
+      only: [...selected],
     });
     targetManifest = packed.manifest;
     bundleSourceDir = stagingBundleDir;

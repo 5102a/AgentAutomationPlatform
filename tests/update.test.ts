@@ -827,4 +827,69 @@ test('Windows aap.cmd 垫片在运行期间被就地覆写时不会偏移续读�
   }
 });
 
+test('local 热更新：--only mcp,extension 无需 dist/ 且同版本重复热切自动生成不可变新快照生效', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-local-hotupdate-'));
+  const fakeRepo = join(workDir, 'repo');
+  const updateHome = join(workDir, 'updates');
+  const browserConfigFile = join(workDir, 'browser-local.json');
+  try {
+    // 构造一个没有 dist/ 的最小本地仓库（验证 --only mcp,extension 不强依赖 CLI 构建产物）
+    await mkdir(join(fakeRepo, 'scripts'), { recursive: true });
+    await mkdir(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-extension'), { recursive: true });
+    await mkdir(join(fakeRepo, 'mcp', 'shared'), { recursive: true });
+    const bundleSrc = await readFile(join(REPO_ROOT, 'scripts', 'aap-bundle.mjs'), 'utf8');
+    await writeFile(join(fakeRepo, 'scripts', 'aap-bundle.mjs'), bundleSrc, 'utf8');
+    await writeFile(join(fakeRepo, 'package.json'), JSON.stringify({ name: 'aap-test', version: '0.1.99' }), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'mcp.json'), JSON.stringify({
+      name: 'aap_browser_use',
+      version: '1.4.34',
+      entry: 'aap-browser.mjs',
+      platforms: [process.platform],
+    }), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'aap-browser.mjs'), '// v1\n', 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-native-host.mjs'), '// host v1\n', 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-native-state.mjs'),
+      await readFile(join(REPO_ROOT, 'mcp', 'browser_task', 'stagehand-native-state.mjs'), 'utf8'), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-extension', 'manifest.json'),
+      await readFile(join(REPO_ROOT, 'mcp', 'browser_task', 'stagehand-extension', 'manifest.json'), 'utf8'), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-extension', 'worker.js'), '// ext v1\n', 'utf8');
+    await writeFile(browserConfigFile, JSON.stringify({ browserProviders: [] }), 'utf8');
+
+    const env = {
+      ...process.env,
+      AAP_UPDATE_HOME: updateHome,
+      AAP_BROWSER_TASK_CONFIG: browserConfigFile,
+      AAP_SKIP_GLOBAL_BIN: '1',
+    };
+
+    const first = await applyUpdate({
+      source: 'local',
+      only: ['extension'],
+      repoRoot: fakeRepo,
+      updateHome,
+      env,
+    });
+    assert.equal(first.ok, true);
+    assert.equal(first.release, 'v0.1.99');
+    assert.equal(await readFile(join(first.extensionCurrentDir, 'worker.js'), 'utf8'), '// ext v1\n');
+
+    // 修改扩展代码但不改根 package.json 版本号，再次执行 --source local，必须派生新的本地快照并生效 v2
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-extension', 'worker.js'), '// ext v2\n', 'utf8');
+    const second = await applyUpdate({
+      source: 'local',
+      only: ['extension'],
+      repoRoot: fakeRepo,
+      updateHome,
+      env,
+    });
+    assert.equal(second.ok, true);
+    assert.match(second.release, /^v0\.1\.99-local\.\d+$/);
+    assert.notEqual(second.snapshotDir, first.snapshotDir);
+    assert.equal(await readFile(join(second.extensionCurrentDir, 'worker.js'), 'utf8'), '// ext v2\n');
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+
 

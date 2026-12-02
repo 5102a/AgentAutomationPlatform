@@ -1,0 +1,329 @@
+import { Agent as HttpAgent, request as httpRequest } from 'node:http';
+import { Agent as HttpsAgent, request as httpsRequest } from 'node:https';
+import { setTimeout as sleep } from 'node:timers/promises';
+
+let sharedHttpAgent = null;
+let sharedHttpsAgent = null;
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+
+function getSharedAgent(isHttps) {
+  if (isHttps) {
+    sharedHttpsAgent ??= new HttpsAgent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30_000 });
+    return sharedHttpsAgent;
+  }
+  sharedHttpAgent ??= new HttpAgent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30_000 });
+  return sharedHttpAgent;
+}
+
+export function destroySharedMessageAgents() {
+  sharedHttpAgent?.destroy();
+  sharedHttpsAgent?.destroy();
+  sharedHttpAgent = null;
+  sharedHttpsAgent = null;
+}
+
+function parseRetryAfterMs(headerValue) {
+  if (!headerValue) return null;
+  const seconds = Number(headerValue);
+  if (Number.isFinite(seconds) && seconds >= 0) return Math.min(10_000, Math.round(seconds * 1000));
+  const dateMs = Date.parse(String(headerValue));
+  if (Number.isFinite(dateMs)) return Math.max(0, Math.min(10_000, dateMs - Date.now()));
+  return null;
+}
+
+/**
+ * 解析 Anthropic Messages SSE 流，兼容 JSON 与 event-stream 两种响应形态。
+ */
+export function createAnthropicSseAccumulator({ onEvent } = {}) {
+  const blocks = [];
+  const inputJsonBuffers = new Map();
+  const usage = { input_tokens: 0, output_tokens: 0 };
+  let stopReason = 'end_turn';
+  let model = null;
+  let receivedEvents = 0;
+
+  function processLine(line) {
+    if (!line.startsWith('data:')) return;
+    const raw = line.slice(5).trim();
+    if (!raw || raw === '[DONE]') return;
+    let evt;
+    try { evt = JSON.parse(raw); } catch { return; }
+    receivedEvents += 1;
+    onEvent?.(evt);
+    if (evt.type === 'message_start' && evt.message) {
+      if (evt.message.model) model = evt.message.model;
+      if (typeof evt.message.usage?.input_tokens === 'number') usage.input_tokens = evt.message.usage.input_tokens;
+      if (typeof evt.message.usage?.output_tokens === 'number') usage.output_tokens = evt.message.usage.output_tokens;
+    } else if (evt.type === 'content_block_start') {
+      const idx = evt.index ?? blocks.length;
+      const b = evt.content_block || {};
+      if (b.type === 'tool_use') {
+        blocks[idx] = { type: 'tool_use', id: b.id, name: b.name, input: b.input && typeof b.input === 'object' ? b.input : {} };
+        inputJsonBuffers.set(idx, '');
+      } else if (b.type === 'text') {
+        blocks[idx] = { type: 'text', text: b.text || '' };
+      } else {
+        blocks[idx] = b;
+      }
+    } else if (evt.type === 'content_block_delta') {
+      const idx = evt.index ?? (blocks.length - 1);
+      const block = blocks[idx];
+      if (!block) return;
+      if (evt.delta?.type === 'text_delta' && typeof evt.delta.text === 'string') {
+        block.text = (block.text || '') + evt.delta.text;
+      } else if (evt.delta?.type === 'input_json_delta' && typeof evt.delta.partial_json === 'string') {
+        inputJsonBuffers.set(idx, (inputJsonBuffers.get(idx) || '') + evt.delta.partial_json);
+      }
+    } else if (evt.type === 'content_block_stop') {
+      const idx = evt.index;
+      if (inputJsonBuffers.has(idx)) {
+        const jsonStr = inputJsonBuffers.get(idx).trim();
+        inputJsonBuffers.delete(idx);
+        if (jsonStr && blocks[idx]?.type === 'tool_use') {
+          try { blocks[idx].input = JSON.parse(jsonStr); } catch {}
+        }
+      }
+    } else if (evt.type === 'message_delta') {
+      if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
+      if (typeof evt.usage?.output_tokens === 'number') usage.output_tokens = evt.usage.output_tokens;
+    } else if (evt.type === 'error' && evt.error) {
+      const err = new Error(`Model stream error: ${evt.error.message || evt.error.type || 'unknown'}`);
+      err.code = evt.error.type || 'STREAM_ERROR';
+      throw err;
+    }
+  }
+
+  function finalize() {
+    // 兜底冲刷未触发 content_block_stop 的残余 JSON 缓冲
+    for (const [idx, buf] of inputJsonBuffers.entries()) {
+      const jsonStr = buf.trim();
+      if (jsonStr && blocks[idx]?.type === 'tool_use') {
+        try { blocks[idx].input = JSON.parse(jsonStr); } catch {}
+      }
+    }
+    inputJsonBuffers.clear();
+    return {
+      model,
+      content: blocks.filter(Boolean),
+      stop_reason: stopReason,
+      usage,
+      receivedEvents,
+    };
+  }
+
+  return { processLine, finalize, getReceivedEvents: () => receivedEvents };
+}
+
+/**
+ * 跨 Browser Use / Computer Use 共享的 Anthropic `/v1/messages` 流式客户端：
+ * - 支持 SSE 流式与普通 JSON 双兼容；
+ * - 独立 Header 超时 + 首事件超时 + 流空闲超时，避免挂死到任务死线；
+ * - 对 429/502/503/504 与瞬时断连执行带抖动退避重试（尊重 Retry-After）。
+ */
+export async function callAnthropicMessages({
+  url,
+  authToken,
+  model,
+  system,
+  messages,
+  tools,
+  maxTokens = 1536,
+  stream = true,
+  thinking = { type: 'disabled' },
+  signal,
+  headerTimeoutMs = 20_000,
+  firstEventTimeoutMs = 35_000,
+  idleTimeoutMs = 30_000,
+  maxRetries = 2,
+  onProgress,
+}) {
+  const payload = JSON.stringify({
+    model,
+    max_tokens: maxTokens,
+    ...(thinking ? { thinking } : {}),
+    ...(system !== undefined ? { system } : {}),
+    ...(Array.isArray(tools) && tools.length > 0 ? { tools } : {}),
+    messages,
+    stream,
+  });
+
+  const isHttps = url.startsWith('https:');
+  const reqFn = isHttps ? httpsRequest : httpRequest;
+  const agent = getSharedAgent(isHttps);
+
+  const attemptOnce = () => new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(signal.reason ?? new Error('Request aborted.'));
+      return;
+    }
+    let settled = false;
+    let headerTimer;
+    let firstEventTimer;
+    let idleTimer;
+
+    const cleanup = () => {
+      clearTimeout(headerTimer);
+      clearTimeout(firstEventTimer);
+      clearTimeout(idleTimer);
+    };
+    const finishOk = val => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(val);
+    };
+    const finishErr = err => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const req = reqFn(url, {
+      method: 'POST',
+      agent,
+      signal,
+      headers: {
+        ...(authToken ? { authorization: `Bearer ${authToken}`, 'x-api-key': authToken } : {}),
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+        'content-length': Buffer.byteLength(payload),
+      },
+    }, res => {
+      clearTimeout(headerTimer);
+      const status = res.statusCode ?? 502;
+      const contentType = String(res.headers['content-type'] || '');
+      const retryAfterMs = parseRetryAfterMs(res.headers['retry-after']);
+
+      if (status < 200 || status >= 300) {
+        const chunks = [];
+        res.on('data', c => chunks.push(c));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          const err = new Error(`Model gateway HTTP ${status}: ${text.slice(0, 400)}`);
+          err.status = status;
+          if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
+          finishErr(err);
+        });
+        res.on('error', finishErr);
+        return;
+      }
+
+      if (!contentType.includes('event-stream')) {
+        const chunks = [];
+        const resetIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => req.destroy(Object.assign(new Error(`Model gateway response stalled after ${idleTimeoutMs}ms`), { code: 'UPSTREAM_IDLE_TIMEOUT' })), idleTimeoutMs);
+          idleTimer.unref?.();
+        };
+        resetIdle();
+        res.on('data', c => {
+          chunks.push(c);
+          resetIdle();
+          onProgress?.();
+        });
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          try {
+            finishOk({ status, body: JSON.parse(text) });
+          } catch (err) {
+            finishErr(Object.assign(new Error(`Invalid JSON from model gateway: ${err.message}`), { retryable: true }));
+          }
+        });
+        res.on('error', finishErr);
+        return;
+      }
+
+      const acc = createAnthropicSseAccumulator({
+        onEvent: () => {
+          clearTimeout(firstEventTimer);
+          onProgress?.();
+        },
+      });
+      let buffer = '';
+      res.setEncoding('utf8');
+
+      firstEventTimer = setTimeout(() => {
+        if (acc.getReceivedEvents() === 0) {
+          req.destroy(Object.assign(new Error(`Model gateway sent headers but no SSE event within ${firstEventTimeoutMs}ms`), {
+            code: 'UPSTREAM_FIRST_EVENT_TIMEOUT',
+            retryable: true,
+          }));
+        }
+      }, firstEventTimeoutMs);
+      firstEventTimer.unref?.();
+
+      const resetIdle = () => {
+        clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          req.destroy(Object.assign(new Error(`Model SSE stream stalled for ${idleTimeoutMs}ms`), {
+            code: 'UPSTREAM_IDLE_TIMEOUT',
+            retryable: acc.getReceivedEvents() === 0,
+          }));
+        }, idleTimeoutMs);
+        idleTimer.unref?.();
+      };
+      resetIdle();
+
+      res.on('data', chunk => {
+        resetIdle();
+        buffer += chunk;
+        let nl;
+        try {
+          while ((nl = buffer.indexOf('\n')) !== -1) {
+            const line = buffer.slice(0, nl).trimEnd();
+            buffer = buffer.slice(nl + 1);
+            acc.processLine(line);
+          }
+        } catch (err) {
+          req.destroy(err);
+          finishErr(err);
+        }
+      });
+      res.on('end', () => {
+        try {
+          if (buffer.trim()) acc.processLine(buffer.trimEnd());
+          const body = acc.finalize();
+          if (body.receivedEvents === 0) {
+            finishErr(Object.assign(new Error('Model SSE stream ended without events.'), { retryable: true }));
+            return;
+          }
+          finishOk({ status, body });
+        } catch (err) {
+          finishErr(err);
+        }
+      });
+      res.on('error', finishErr);
+    });
+
+    headerTimer = setTimeout(() => {
+      req.destroy(Object.assign(new Error(`Model gateway header timeout after ${headerTimeoutMs}ms`), {
+        code: 'UPSTREAM_HEADER_TIMEOUT',
+        retryable: true,
+      }));
+    }, headerTimeoutMs);
+    headerTimer.unref?.();
+
+    req.on('error', finishErr);
+    req.write(payload);
+    req.end();
+  });
+
+  let lastErr;
+  for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
+    try {
+      return await attemptOnce();
+    } catch (err) {
+      lastErr = err;
+      const isRetryable = RETRYABLE_STATUSES.has(err?.status)
+        || err?.retryable === true
+        || /ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|Invalid JSON/i.test(String(err?.message || ''));
+      if (!isRetryable || attempt >= maxRetries || signal?.aborted) {
+        throw err;
+      }
+      const backoffMs = err?.retryAfterMs ?? Math.min(4000, 350 * (2 ** attempt) + Math.floor(Math.random() * 120));
+      await sleep(backoffMs, undefined, { signal }).catch(() => {});
+    }
+  }
+  throw lastErr;
+}

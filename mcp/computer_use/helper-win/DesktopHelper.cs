@@ -23,7 +23,40 @@ namespace AapDesktopHelper
         };
 
         private static readonly object StdoutLock = new object();
-        private static readonly Dictionary<string, AutomationElement> A11yCache = new Dictionary<string, AutomationElement>();
+        private static readonly Dictionary<long, Dictionary<string, AutomationElement>> A11yCacheByWindow = new Dictionary<long, Dictionary<string, AutomationElement>>();
+        private static readonly LinkedList<long> A11yCacheOrder = new LinkedList<long>();
+        private static long LastA11yWindowId = 0;
+
+        private static void StoreA11yCache(long windowId, Dictionary<string, AutomationElement> map)
+        {
+            A11yCacheByWindow[windowId] = map;
+            A11yCacheOrder.Remove(windowId);
+            A11yCacheOrder.AddLast(windowId);
+            while (A11yCacheOrder.Count > 16)
+            {
+                long oldest = A11yCacheOrder.First.Value;
+                A11yCacheOrder.RemoveFirst();
+                A11yCacheByWindow.Remove(oldest);
+            }
+            LastA11yWindowId = windowId;
+        }
+
+        private static AutomationElement ResolveCachedA11yElement(long? windowId, string eid)
+        {
+            if (string.IsNullOrEmpty(eid)) return null;
+            Dictionary<string, AutomationElement> bucket;
+            if (windowId.HasValue && A11yCacheByWindow.TryGetValue(windowId.Value, out bucket))
+            {
+                AutomationElement el;
+                if (bucket.TryGetValue(eid, out el)) return el;
+            }
+            if (LastA11yWindowId != 0 && A11yCacheByWindow.TryGetValue(LastA11yWindowId, out bucket))
+            {
+                AutomationElement el;
+                if (bucket.TryGetValue(eid, out el)) return el;
+            }
+            return null;
+        }
 
         private static void WriteStdoutLine(object payload)
         {
