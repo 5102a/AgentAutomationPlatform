@@ -135,13 +135,15 @@ export async function openBrowserOperation(root, { goal, startUrl, session, prov
     const reconcileInterrupted = last?.binding === binding && ['applied', 'dispatching', 'cleanup_unverified'].includes(last.state);
     return { error: { ...failure, previousTraceId: owner?.traceId }, reconcileInterrupted };
   }
-  const close = async () => {
-    await handle.close();
-    await unlink(lock);
-  };
+  const close = () => unlink(lock);
   try {
-    await handle.writeFile(JSON.stringify({ pid: process.pid, traceId: trace.id }));
-    await handle.sync();
+    // The exclusive lock file represents ownership; an interrupted task need not keep its handle open.
+    try {
+      await handle.writeFile(JSON.stringify({ pid: process.pid, traceId: trace.id }));
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
     let last = await lastOperationEntry(file);
     if (last && last.binding !== binding) {
       await close();

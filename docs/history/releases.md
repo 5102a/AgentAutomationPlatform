@@ -103,3 +103,10 @@ Windows 上的 Doctor 可自动识别 T3 Code 桌面版生成的 `t3.cmd`。Wind
 - **POSIX Native Host 启动器首选 Node 优先级修复**：`mcp/browser_task/stagehand-native-state.mjs` 的 `renderPosixNativeLauncher` 为后续系统回退路径补齐 `[ -z "$NODE" ] &&` 守卫，防止 `/usr/bin/node` 反向覆盖 fnm/nvm 首选 Node 26；`aap update` 检测到旧版无守卫 `launcher.sh` 时自动触发重写自愈。
 
 
+
+
+## v0.1.83 Browser Use
+
+- Windows 配对 Chrome AI Profile 实机候选通过 65/65，Pass 2/3、并发 6，59 条达到原有单项速度门槛。冻结基线 SHA-256 为 `b4075d1eeff0c1ad1e246f028cf1894255fd50c07ca00214b8187c1e71354f28`。
+- 以每任务成功尝试的代表耗时统计，冻结基线 P50 / P95 为 11.15 / 40.14 秒，候选为 8.91 / 43.11 秒。并发全页截图仍存在长尾。
+- 配对链接导航完成后直接校验来源及显式就绪条件，操作日志持久化锁标记后释放文件句柄，结构化结果保留页面和工具证据中要求的字段、单位与限定信息。284 项 MCP 单测与 12 项浏览器端到端检查通过。

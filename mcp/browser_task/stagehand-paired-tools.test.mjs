@@ -21,7 +21,7 @@ const hooks = registerHooks({
 const { createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
 hooks.deregister();
 
-async function pairedTools(t, { screenshotDir, capture } = {}) {
+async function pairedTools(t, { screenshotDir, capture, navigation } = {}) {
   const origin = 'http://127.0.0.1:9753';
   const location = { href: origin + '/' };
   const dom = {
@@ -36,16 +36,24 @@ async function pairedTools(t, { screenshotDir, capture } = {}) {
     getComputedStyle: el => ({ visibility: el.visibility }),
   };
   const page = {
-    goto: async () => ({ status: 200 }),
+    goto: async url => {
+      location.href = navigation?.redirect && url.endsWith('/next') ? navigation.redirect : url;
+      return { status: 200 };
+    },
+    waitForLoadState: async state => { navigation?.loadStates.push(state); },
     url: () => location.href,
     evaluate: async (expression, input) => typeof expression === 'string'
       ? { currentUrl: location.href, readyState: 'complete', hasMainContent: true }
+      : navigation && input === '/html/body/a'
+        ? origin + '/next'
       : expression.name === 'renderAnnotationsInPage'
         ? [{ label: 'Fixture target' }]
         : ['browserTargetIdentity', 'clearGuideInPage', 'clearAnnotationsInPage'].includes(expression.name)
         ? {}
         : runInNewContext('(' + expression + ')(input)', { ...dom, input }),
-    snapshot: async () => ({ xpathMap: {}, urlMap: {}, formattedTree: '[0-1] button Visible button' }),
+    snapshot: async () => navigation && location.href === origin + '/'
+      ? { xpathMap: { '0-1': '/html/body/a' }, urlMap: { '0-1': origin + '/next' }, formattedTree: '[0-1] link Next page' }
+      : { xpathMap: {}, urlMap: {}, formattedTree: '[0-1] button Visible button' },
     sendCDP: capture,
     screenshot: async ({ type }) => Buffer.from((await capture('Page.captureScreenshot', { format: type })).data, 'base64'),
   };
@@ -159,4 +167,24 @@ test('paired run supports compound url+wait, rejects ambiguous combos with PRE_D
   assert.equal(waitTimeout.isError, true);
   assert.match(waitTimeout.content[0].text, /WAIT_TIMEOUT:/);
   assert.match(waitTimeout.content[0].text, /Current page snapshot/);
+});
+
+test('paired follow uses the committed document, with optional explicit readiness and no second network-idle wait', async t => {
+  const navigation = { loadStates: [] };
+  const call = await pairedTools(t, { navigation });
+  assert.match((await call('snapshot', {})).content[0].text, /Next page/);
+  const result = await call('run', { follow: '0-1', wait: { text: 'Visible button' } });
+  assert.equal(result.isError, undefined);
+  assert.match(result.content[0].text, /Navigated to http:\/\/127\.0\.0\.1:9753\/next \(wait satisfied\)/);
+  assert.deepEqual(navigation.loadStates, []);
+});
+
+test('paired follow rejects a committed cross-origin redirect before reading the target', async t => {
+  const navigation = { loadStates: [], redirect: 'https://outside.example/landing' };
+  const call = await pairedTools(t, { navigation });
+  await call('snapshot', {});
+  const result = await call('run', { follow: '0-1', wait: { text: 'Visible button' } });
+  assert.equal(result.isError, true);
+  assert.match(result.content[0].text, /outside the site registered/);
+  assert.deepEqual(navigation.loadStates, []);
 });

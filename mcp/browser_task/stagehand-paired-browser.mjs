@@ -720,13 +720,13 @@ export function createStagehandPairedBrowser(config, signal) {
       if (new URL(url).username || new URL(url).password) throw new Error('URL credentials are not accepted.');
       assertAllowedPage(url, config.origins);
       latest = undefined;
-      const previousUrl = await currentUrl(page);
       await navigateWithHealing(page, url, {
         timeoutMs: 20_000,
         readState: () => page.evaluate(STANDARD_PROBE),
       });
       const tNavigation = performance.now();
-      if (follow !== undefined) await waitForPairedNavigation(page, previousUrl, true, config.origins, signal);
+      signal.throwIfAborted();
+      assertAllowedPage(await currentUrl(page), config.origins);
       const navigationWaitMs = Math.round(performance.now() - tNavigation);
       if (wait !== undefined) await executeWaitCondition(page, wait);
       const snap = await takeSnapshot(page);
