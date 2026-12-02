@@ -80,7 +80,11 @@ export function renderPosixNativeLauncher(nodePath, hostScript, configFile, prov
     '/usr/local/bin/node',
     '/usr/bin/node',
   ];
-  const tried = fallbacks.map(p => `[ -x ${shellQuote(p)} ] && NODE=${shellQuote(p)}`).join('\n');
+  const tried = fallbacks
+    .map((p, idx) => (idx === 0
+      ? `[ -x ${shellQuote(p)} ] && NODE=${shellQuote(p)}`
+      : `[ -z "$NODE" ] && [ -x ${shellQuote(p)} ] && NODE=${shellQuote(p)}`))
+    .join('\n');
   return [
     '#!/bin/sh',
     'NODE=',

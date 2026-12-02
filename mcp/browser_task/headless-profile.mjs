@@ -2,6 +2,7 @@
 // 跨平台无界面永驻 Chrome Profile 管理器（支持 Linux / Windows / macOS）：
 // 启动带 AAP Stagehand 扩展的持久化 --headless=new Chromium 实例，自动完成 Native Messaging 配对并保持登录态。
 import { execFile, spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { existsSync, realpathSync } from 'node:fs';
 import { mkdir, open, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
@@ -11,7 +12,7 @@ import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { resolveDefaultChrome, resolveSafeTmpDir } from './platform.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
-import { nativeFiles, nativeHostName, posixNativeMessagingDirs, readState, writeState } from './stagehand-native-state.mjs';
+import { extensionIdFromManifestKey, nativeFiles, nativeHostName, posixNativeMessagingDirs, readState, writeState } from './stagehand-native-state.mjs';
 
 const execFileAsync = promisify(execFile);
 const VALID_NAME = /^[A-Za-z0-9_-]{1,40}$/;
@@ -103,7 +104,7 @@ function parseCliArgs(argv) {
       continue;
     }
     const key = token.slice(2);
-    if (['json', 'default', 'all', 'replace'].includes(key)) {
+    if (['json', 'default', 'all', 'replace', 'skip-register', 'force-reload-extension'].includes(key)) {
       flags[key] = true;
       continue;
     }
@@ -117,7 +118,99 @@ function parseCliArgs(argv) {
   return { command: positional[0] || 'status', target: positional[1], flags };
 }
 
-async function ensureConfigAndRegisterNative(configFile, root, providerSpec, setDefault) {
+export function resolveUpdateExtensionDir(env = process.env) {
+  const updateHome = env.AAP_UPDATE_HOME?.trim();
+  if (updateHome) {
+    return path.join(path.resolve(updateHome), 'extensions', 'stagehand', 'current');
+  }
+  const aapHome = env.AAP_DATA_DIR?.trim() || env.AAP_HOME?.trim();
+  if (aapHome) {
+    return path.join(path.resolve(aapHome), 'updates', 'extensions', 'stagehand', 'current');
+  }
+  return path.join(homedir(), '.local', 'share', 'aap', 'updates', 'extensions', 'stagehand', 'current');
+}
+
+/**
+ * 读取当前磁盘扩展目录的 version 与 worker.js 指纹，若与 Chrome Preferences 中已登记的
+ * Service Worker 版本或上次 state.json 记录不一致，则在 Chrome 启动前清理
+ * `<userDataDir>/Default/Service Worker` 缓存并重置 Preferences 里的 SW 版本标记。
+ *
+ * 根因：Linux `--headless=new` 使用同一 `--load-extension=.../current` 路径重启已有
+ * `--user-data-dir` 时，Chromium 会继续复用磁盘缓存里的旧版 MV3 Service Worker 脚本
+ * （实测升级 1.2.5 -> 1.2.6 后仍跑旧 worker.js，导致 `/ready` 缺少新能力标志）。
+ * 清理 `Default/Service Worker` 不触碰 Cookies、Local Storage、IndexedDB 及
+ * `Local Extension Settings`（配对凭据与登录态 100% 保留）。
+ */
+export async function invalidateStaleExtensionServiceWorker({
+  userDataDir,
+  extensionDir,
+  prevState = null,
+  force = false,
+}) {
+  let extensionVersion = null;
+  let extensionId = null;
+  let extensionWorkerSha256 = null;
+  try {
+    const manifest = JSON.parse(await readFile(path.join(extensionDir, 'manifest.json'), 'utf8'));
+    if (typeof manifest?.version === 'string' && manifest.version.trim()) {
+      extensionVersion = manifest.version.trim();
+    }
+    if (typeof manifest?.key === 'string' && manifest.key.trim()) {
+      extensionId = extensionIdFromManifestKey(manifest.key);
+    }
+  } catch {}
+  try {
+    const workerBytes = await readFile(path.join(extensionDir, 'worker.js'));
+    extensionWorkerSha256 = createHash('sha256').update(workerBytes).digest('hex');
+  } catch {}
+
+  const prefsPath = path.join(userDataDir, 'Default', 'Preferences');
+  let prefs = null;
+  let prefsSwVersion = null;
+  if (extensionId && existsSync(prefsPath)) {
+    try {
+      prefs = JSON.parse(await readFile(prefsPath, 'utf8'));
+      const extEntry = prefs?.extensions?.settings?.[extensionId];
+      if (typeof extEntry?.service_worker_registration_info?.version === 'string') {
+        prefsSwVersion = extEntry.service_worker_registration_info.version.trim();
+      }
+    } catch {
+      prefs = null;
+    }
+  }
+
+  const versionChanged = Boolean(
+    extensionVersion && (
+      (prefsSwVersion && prefsSwVersion !== extensionVersion)
+      || (prevState?.extensionVersion && prevState.extensionVersion !== extensionVersion)
+    ),
+  );
+  const workerChanged = Boolean(
+    extensionWorkerSha256
+    && prevState?.extensionWorkerSha256
+    && prevState.extensionWorkerSha256 !== extensionWorkerSha256,
+  );
+  const needsInvalidate = Boolean(force || versionChanged || workerChanged);
+
+  if (needsInvalidate) {
+    await rm(path.join(userDataDir, 'Default', 'Service Worker'), { recursive: true, force: true }).catch(() => {});
+    if (prefs && extensionId && prefs.extensions?.settings?.[extensionId]) {
+      const extEntry = prefs.extensions.settings[extensionId];
+      delete extEntry.service_worker_registration_info;
+      extEntry.has_started_service_worker = false;
+      await writeState(prefsPath, prefs).catch(() => {});
+    }
+  }
+
+  return {
+    extensionVersion,
+    extensionWorkerSha256,
+    previousSwVersion: prefsSwVersion,
+    invalidated: needsInvalidate,
+  };
+}
+
+async function ensureConfigAndRegisterNative(configFile, root, providerSpec, setDefault, { skipRegister = false } = {}) {
   await mkdir(path.dirname(configFile), { recursive: true });
   const config = (await readState(configFile)) ?? { browserProviders: [] };
   config.browserProviders ??= [];
@@ -149,16 +242,27 @@ async function ensureConfigAndRegisterNative(configFile, root, providerSpec, set
   }
   await writeState(configFile, config);
 
-  const setupScript = path.join(root, 'setup-stagehand-native.mjs');
-  if (existsSync(setupScript)) {
-    await execFileAsync(process.execPath, [setupScript, '--all'], {
-      cwd: root,
-      env: { ...process.env, AAP_BROWSER_TASK_CONFIG: configFile },
-      windowsHide: true,
-      timeout: 30_000,
-    });
+  if (!skipRegister) {
+    const setupScript = path.join(root, 'setup-stagehand-native.mjs');
+    if (existsSync(setupScript)) {
+      await execFileAsync(process.execPath, [setupScript, '--all'], {
+        cwd: root,
+        env: { ...process.env, AAP_BROWSER_TASK_CONFIG: configFile },
+        windowsHide: true,
+        timeout: 30_000,
+      });
+    }
   }
   return config;
+}
+
+async function waitForEndpointOffline(configFile, name, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const ready = await checkEndpointReady(configFile, name);
+    if (!ready.online) return;
+    await delay(100);
+  }
 }
 
 async function stopOne(configFile, name) {
@@ -198,11 +302,16 @@ async function stopOne(configFile, name) {
       stopped = !isPidAlive(pid);
     }
   }
+  // 等待旧 stagehand-native-host 进程退出并清掉旧 endpoint.json，
+  // 防止紧随其后的 startOne 在新实例上线前误命中即将退出的旧端口。
+  await waitForEndpointOffline(configFile, name, 3000);
+  const files = nativeFiles(configFile, name);
+  await rm(files.endpoint, { force: true }).catch(() => {});
   await rm(sf, { force: true });
-  return { name, pid: pid ?? null, stopped, wasRunning: Boolean(pid && (stopped || !isPidAlive(pid))) };
+  return { name, pid: pid ?? null, stopped, wasRunning: Boolean(pid && (stopped || !isPidAlive(pid))), prevState: state };
 }
 
-async function startOne(configFile, root, name, flags) {
+async function startOne(configFile, root, name, flags, { prevStateHint = null } = {}) {
   if (!VALID_NAME.test(name)) {
     throw new Error(`无效的 Profile 名称（仅允许 1-40 位字母、数字、_ 或 -）：${name}`);
   }
@@ -225,9 +334,9 @@ async function startOne(configFile, root, name, flags) {
     displayName: flags['display-name'],
     userDataDir,
     origins,
-  }, Boolean(flags.default));
+  }, Boolean(flags.default), { skipRegister: Boolean(flags['skip-register']) });
 
-  const prevState = await readState(sf);
+  const prevState = (await readState(sf)) ?? prevStateHint;
   const currentReady = await checkEndpointReady(configFile, name);
   if (prevState?.pid && isPidAlive(prevState.pid) && currentReady.online) {
     return {
@@ -249,7 +358,7 @@ async function startOne(configFile, root, name, flags) {
   if (!chromeBin || !existsSync(chromeBin)) {
     throw new Error('未找到可用的 Chrome/Chromium 可执行文件，请通过 --chrome 指定。');
   }
-  const updateExtDir = path.join(homedir(), '.local', 'share', 'aap', 'updates', 'extensions', 'stagehand', 'current');
+  const updateExtDir = resolveUpdateExtensionDir(process.env);
   const extensionDir = path.resolve(
     flags['extension-dir']?.trim()
     || (existsSync(path.join(updateExtDir, 'manifest.json')) ? updateExtDir : path.join(root, 'stagehand-extension')),
@@ -274,10 +383,19 @@ async function startOne(configFile, root, name, flags) {
       }
     }
   }
-  // 清理上次异常退出遗留的 Singleton 锁，防止新实例启动失败
+  // 清理上次异常退出遗留的 Singleton 锁与陈旧 endpoint.json，确保新实例上线校验不命中旧端口
   for (const lockName of ['SingletonLock', 'SingletonSocket', 'SingletonCookie']) {
     await rm(path.join(userDataDir, lockName), { force: true }).catch(() => {});
   }
+  await rm(nativeFiles(configFile, name).endpoint, { force: true }).catch(() => {});
+
+  // 扩展版本或 worker.js 变化时失效 Chromium 磁盘 MV3 Service Worker 缓存，防止继续运行旧扩展代码
+  const swMeta = await invalidateStaleExtensionServiceWorker({
+    userDataDir,
+    extensionDir,
+    prevState,
+    force: Boolean(flags['force-reload-extension']),
+  });
 
   const args = buildHeadlessChromeArgs({ extensionDir, userDataDir, remoteDebugPort });
   const env = {
@@ -305,6 +423,8 @@ async function startOne(configFile, root, name, flags) {
     pid: child.pid,
     chromeBin,
     extensionDir,
+    ...(swMeta.extensionVersion ? { extensionVersion: swMeta.extensionVersion } : {}),
+    ...(swMeta.extensionWorkerSha256 ? { extensionWorkerSha256: swMeta.extensionWorkerSha256 } : {}),
     userDataDir,
     logFile,
     remoteDebugPort: remoteDebugPort ?? null,
@@ -331,6 +451,8 @@ async function startOne(configFile, root, name, flags) {
         userDataDir,
         logFile,
         remoteDebugPort: remoteDebugPort ?? null,
+        ...(swMeta.extensionVersion ? { extensionVersion: swMeta.extensionVersion } : {}),
+        serviceWorkerInvalidated: swMeta.invalidated,
       };
     }
     await delay(300);
@@ -398,13 +520,13 @@ async function readStdinText() {
   return Buffer.concat(chunks).toString('utf8');
 }
 
-async function exportProfileCookies(configFile, provider) {
+async function exportProfileCookies(configFile, provider, { timeoutMs = 15_000 } = {}) {
   const session = await connectStagehandNative({
     name: provider.name,
     profileDirectoryName: provider.profileDirectoryName,
     configFile,
     background: true,
-  }, { signal: AbortSignal.timeout(25_000) });
+  }, { signal: AbortSignal.timeout(timeoutMs) });
   try {
     // 必须走 tab 级 Network.getAllCookies（绑定当前 tab 所在 Profile 的 StoragePartition）。
     // 不能使用不带 browserContextId 的 Storage.getCookies：在桌面 Chrome 多 Profile 共进程模式下会误返回最后活跃/默认 Profile 的 Cookie，导致跨账号串流。
@@ -423,7 +545,7 @@ async function exportProfileCookies(configFile, provider) {
   }
 }
 
-async function importProfileCookies(configFile, provider, rawCookies, { replace = false } = {}) {
+async function importProfileCookies(configFile, provider, rawCookies, { replace = false, timeoutMs = 20_000 } = {}) {
   const sanitized = rawCookies.map(sanitizeCookieForImport).filter(Boolean);
   if (sanitized.length === 0 && !replace) return { imported: 0, total: rawCookies.length, cleared: false };
   const session = await connectStagehandNative({
@@ -431,7 +553,7 @@ async function importProfileCookies(configFile, provider, rawCookies, { replace 
     profileDirectoryName: provider.profileDirectoryName,
     configFile,
     background: true,
-  }, { signal: AbortSignal.timeout(30_000) });
+  }, { signal: AbortSignal.timeout(timeoutMs) });
   try {
     if (replace) {
       await session.page.sendCDP('Network.clearBrowserCookies', {});
@@ -489,13 +611,17 @@ export async function restartProfileWithSessionCookies(name, {
 async function restartOne(configFile, root, name, flags) {
   const config = await readState(configFile);
   const provider = (config?.browserProviders ?? []).find(item => item.name === name);
+  let stoppedPrevState = null;
   return await restartProfileWithSessionCookies(name, {
     provider,
     isOnline: async () => (await checkEndpointReady(configFile, name)).online,
-    exportCookies: () => exportProfileCookies(configFile, provider),
-    stop: () => stopOne(configFile, name),
-    start: () => startOne(configFile, root, name, flags),
-    importCookies: cookies => importProfileCookies(configFile, provider, cookies, { replace: false }),
+    exportCookies: () => exportProfileCookies(configFile, provider, { timeoutMs: 12_000 }),
+    stop: async () => {
+      const stopped = await stopOne(configFile, name);
+      stoppedPrevState = stopped.prevState ?? null;
+    },
+    start: () => startOne(configFile, root, name, flags, { prevStateHint: stoppedPrevState }),
+    importCookies: cookies => importProfileCookies(configFile, provider, cookies, { replace: false, timeoutMs: 15_000 }),
   });
 }
 

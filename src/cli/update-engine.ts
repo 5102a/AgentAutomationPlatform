@@ -756,6 +756,8 @@ export async function triggerExtensionReloads(
   options: {
     readonly updateHome?: string;
     readonly repoRoot?: string;
+    readonly skipRegister?: boolean;
+    readonly forceReloadExtension?: boolean;
     readonly restartHeadless?: (provider: string) => Promise<void>;
   } = {},
 ): Promise<readonly ExtensionReloadAttempt[]> {
@@ -765,6 +767,7 @@ export async function triggerExtensionReloads(
   }>(configFile);
   if (!config?.browserProviders?.length) return [];
   const stateDir = dirname(configFile);
+  const resolvedUpdateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
   const results: ExtensionReloadAttempt[] = [];
   let cachedHeadlessScript: string | null | undefined;
   for (const item of config.browserProviders) {
@@ -779,17 +782,25 @@ export async function triggerExtensionReloads(
           await options.restartHeadless(item.name);
         } else {
           if (cachedHeadlessScript === undefined) {
-            cachedHeadlessScript = await resolveHeadlessProfileScript(env, options.updateHome, options.repoRoot);
+            cachedHeadlessScript = await resolveHeadlessProfileScript(env, resolvedUpdateHome, options.repoRoot);
           }
           if (!cachedHeadlessScript) {
             results.push({ provider: item.name, reloaded: false, method: 'headless-restart', reason: '未找到 headless-profile.mjs' });
             continue;
           }
-          await exec(process.execPath, [cachedHeadlessScript, 'restart', item.name, '--json'], {
+          const restartArgs = [
+            cachedHeadlessScript,
+            'restart',
+            item.name,
+            ...(options.skipRegister ? ['--skip-register'] : []),
+            ...(options.forceReloadExtension ? ['--force-reload-extension'] : []),
+            '--json',
+          ];
+          await exec(process.execPath, restartArgs, {
             cwd: dirname(cachedHeadlessScript),
-            env: { ...env, AAP_BROWSER_TASK_CONFIG: configFile },
+            env: { ...env, AAP_BROWSER_TASK_CONFIG: configFile, AAP_UPDATE_HOME: resolvedUpdateHome },
             windowsHide: true,
-            timeout: 30_000,
+            timeout: 45_000,
           });
         }
         results.push({ provider: item.name, reloaded: true, method: 'headless-restart' });
@@ -1173,20 +1184,36 @@ export async function applyUpdate(options: {
           ? snapshotSetup
           : join(repoRoot, 'mcp/browser_task/setup-stagehand-native.mjs');
       const browserConfig = resolveBrowserConfigPath(env);
-      const launcherFile = join(dirname(browserConfig), 'stagehand-native-host', 'launcher.txt');
+      const nativeHostDir = join(dirname(browserConfig), 'stagehand-native-host');
+      const launcherFile = join(nativeHostDir, 'launcher.txt');
       const launcherText = await readFile(launcherFile, 'utf8').catch(() => '');
       const expectedCurrentPrefix = join(updateHome, 'current', 'mcp', 'browser_task');
       const needsSwitchToCurrent = await pathExists(currentNativeSetup) && !launcherText.includes(expectedCurrentPrefix);
-      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitchToCurrent) && await pathExists(setupScript) && await pathExists(browserConfig)) {
+      // POSIX 旧版 launcher.sh 缺少 [ -z "$NODE" ] 守卫，会导致 /usr/bin/node 覆盖首选新版 node；检测到时自动重写修复。
+      const launcherShText = process.platform !== 'win32'
+        ? await readFile(join(nativeHostDir, 'launcher.sh'), 'utf8').catch(() => '')
+        : '';
+      const needsPosixLauncherFix = process.platform !== 'win32'
+        && Boolean(launcherShText)
+        && !launcherShText.includes('[ -z "$NODE" ] && [ -x ');
+      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitchToCurrent || needsPosixLauncherFix) && await pathExists(setupScript) && await pathExists(browserConfig)) {
         await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env, windowsHide: true, timeout: 30000 });
         applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
         nativeHostUpdated = true;
       }
     }
 
-    // 5.5 扩展或 Native Host 更新完成后统一触发重载（桌面端热重载，headless 实例自动重启以加载新版扩展与 Native Host）
-    if (extensionSynced || nativeHostUpdated) {
-      extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, { updateHome, repoRoot });
+    // 5.5 扩展、Native Host 或 Browser MCP 更新完成后统一触发重载
+    // （桌面端热重载；headless 实例自动重启并强制失效 Chromium 磁盘 Service Worker 缓存，同时避免重复写 launcher.sh）
+    const browserMcpChanged = selected.has('mcp')
+      && plan.some(item => item.component === 'mcp:aap_browser_use' && item.action !== 'unchanged');
+    if (extensionSynced || nativeHostUpdated || browserMcpChanged) {
+      extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, {
+        updateHome,
+        repoRoot,
+        skipRegister: nativeHostUpdated,
+        forceReloadExtension: extensionSynced,
+      });
       if (extensionSynced && (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded))) {
         manualActions.push(
           `Chrome 扩展已同步至 ${extensionCurrentDir}（v${targetManifest.components.extension.stagehand?.version ?? ''}）。`
@@ -1335,12 +1362,18 @@ export async function rollbackUpdate(options: {
     ? currentNativeSetup
     : join(target.snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
   const browserConfig = resolveBrowserConfigPath(env);
+  let nativeHostSetupRan = false;
   if (await pathExists(targetNativeSetup) && await pathExists(browserConfig)) {
-    await exec(process.execPath, [targetNativeSetup, '--all'], { cwd: dirname(targetNativeSetup), env, windowsHide: true, timeout: 30000 }).catch(() => {});
+    nativeHostSetupRan = await exec(process.execPath, [targetNativeSetup, '--all'], { cwd: dirname(targetNativeSetup), env, windowsHide: true, timeout: 30000 })
+      .then(() => true, () => false);
   }
-  if (extensionRolledBack) {
-    extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, { updateHome });
-    if (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded)) {
+  if (extensionRolledBack || nativeHostSetupRan) {
+    extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, {
+      updateHome,
+      skipRegister: nativeHostSetupRan,
+      forceReloadExtension: extensionRolledBack,
+    });
+    if (extensionRolledBack && (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded))) {
       manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
     }
   }

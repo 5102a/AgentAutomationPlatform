@@ -747,6 +747,28 @@ test('triggerExtensionReloads：headless provider 走无头重启而非 POST /re
       { provider: 'devbox-headless', reloaded: true, method: 'headless-restart' },
       { provider: 'desktop-chrome', reloaded: true, method: 'reload' },
     ]);
+
+    // 验证不传自定义 restartHeadless 时，会把 --skip-register / --force-reload-extension 与 AAP_UPDATE_HOME 传给 headless-profile.mjs
+    const fakeUpdateHome = join(workDir, 'fake-updates');
+    const fakeHeadlessDir = join(fakeUpdateHome, 'current', 'mcp', 'browser_task');
+    const recordedFile = join(workDir, 'headless-invoked.json');
+    await mkdir(fakeHeadlessDir, { recursive: true });
+    await writeFile(join(fakeHeadlessDir, 'headless-profile.mjs'), [
+      "import { writeFileSync } from 'node:fs';",
+      `writeFileSync(${JSON.stringify(recordedFile)}, JSON.stringify({ argv: process.argv.slice(2), updateHome: process.env.AAP_UPDATE_HOME, config: process.env.AAP_BROWSER_TASK_CONFIG }));`,
+      'console.log(JSON.stringify({ ok: true }));',
+      '',
+    ].join('\n'));
+    const scriptResults = await triggerExtensionReloads(
+      { ...process.env, AAP_BROWSER_TASK_CONFIG: browserConfigFile },
+      (async () => new Response(JSON.stringify({ ok: true }), { status: 200 })) as typeof fetch,
+      { updateHome: fakeUpdateHome, skipRegister: true, forceReloadExtension: true },
+    );
+    assert.equal(scriptResults.find(r => r.provider === 'devbox-headless')?.reloaded, true);
+    const invoked = JSON.parse(await readFile(recordedFile, 'utf8')) as { argv: string[]; updateHome: string; config: string };
+    assert.deepEqual(invoked.argv, ['restart', 'devbox-headless', '--skip-register', '--force-reload-extension', '--json']);
+    assert.equal(invoked.updateHome, resolve(fakeUpdateHome));
+    assert.equal(invoked.config, browserConfigFile);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

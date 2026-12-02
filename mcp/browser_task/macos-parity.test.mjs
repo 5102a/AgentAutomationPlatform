@@ -98,6 +98,9 @@ test('启动器把写死的 node 路径降级为首选而不是唯一', () => {
   assert.ok(execLine.includes('"$NODE"'), 'exec 必须用探测出来的 $NODE，不能写死路径');
   const guard = lines.find(l => l.includes('/gone/nvm/old/bin/node'));
   assert.ok(/\[ -x .* \] && NODE=/.test(guard), '写死路径必须有 -x 存在性检查：' + guard);
+  // 后续回退路径必须加 [ -z "$NODE" ] 守卫，防止 /usr/bin/node 反向覆盖已命中的首选新版 node（fnm/nvm）
+  const sysFallback = lines.find(l => l.includes('/usr/bin/node'));
+  assert.ok(/\[ -z "\$NODE" \] && \[ -x '\/usr\/bin\/node' \] && NODE=/.test(sysFallback), '系统回退路径不得覆盖首选 node：' + sysFallback);
 });
 
 test('启动器对含空格与引号的路径做转义', () => {

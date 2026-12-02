@@ -94,4 +94,12 @@ Windows 上的 Doctor 可自动识别 T3 Code 桌面版生成的 `t3.cmd`。Wind
 - **可编程拦截与真实响应体改写**：新增 `stage: "request" | "response" | "both"` 与 `handler`（支持箭头函数/函数表达式/函数体，携带任务内持久化 `state`）。`handler` 源码由 Native Host 剥离并运行在本机 Node.js `vm` 沙箱（禁用动态代码生成、不暴露宿主 globals、单次 500ms 超时），完全不受 Chrome MV3 CSP 与页面 CSP/反篡改限制；支持动态放行、改写请求（URL/方法/头/体）、静态或动态 Mock 响应、`failReason` 断网模拟及读取并改写真实后端响应体（自动剥离 `content-encoding`/`content-length`/`transfer-encoding`）。扩展侧 `mock_eval` 具备 3s 超时与断连自动 `continueRequest`/`continueResponse` 兜底，绝不挂死页面。
 - **跨域 CORS 自动兜底（`autoCors`，默认 `true`）**：跨域 `OPTIONS` 预检请求自动回复 `204` 并回显 `Origin` / `Access-Control-Request-Headers` / `Access-Control-Request-Method`；跨域 Mock 响应缺省 `Access-Control-Allow-Origin` 时自动按请求 `Origin` 补齐 `Access-Control-Allow-Origin`、`Access-Control-Allow-Credentials: true` 与 `Vary: Origin`（同源请求与用户显式声明的 CORS 头保持原样，可设 `autoCors: false` 关闭以测试 CORS 异常）。
 
+## AAP v0.1.79 Linux Headless 重启扩展热切与 POSIX Native Launcher 修复
+
+候选包含 CLI `0.1.79` 与 Browser Use MCP `1.4.33`。
+
+- **Headless Chromium 扩展 Service Worker 缓存失效**：`mcp/browser_task/headless-profile.mjs` 新增 `invalidateStaleExtensionServiceWorker`，在启动前比对磁盘扩展 `manifest.json` 版本与 `worker.js` SHA-256（支持 `--force-reload-extension`），当扩展版本或脚本变更时清理 `<userDataDir>/Default/Service Worker` 缓存并重置 `Preferences` 中的 SW 版本标记（保留 Cookies 与 `Local Extension Settings` 配对凭据），修复 Linux `--headless=new` 同路径重启后仍复用旧版 MV3 Service Worker 导致新能力标志缺失的问题。
+- **消除 `headless-restart` 旧端口竞态与冗余重写**：`stopOne` 等待旧 Native Host 端点下线并删除陈旧 `endpoint.json`；`startOne` 支持 `AAP_UPDATE_HOME`/`AAP_DATA_DIR`/`AAP_HOME` 解析扩展目录并新增 `--skip-register`；`src/cli/update-engine.ts` 在 `applyUpdate` / `rollbackUpdate` 中向 `headless-profile.mjs restart` 透传 `--skip-register`、`--force-reload-extension` 与 `AAP_UPDATE_HOME`，并在 Browser MCP 变更时也触发重载。
+- **POSIX Native Host 启动器首选 Node 优先级修复**：`mcp/browser_task/stagehand-native-state.mjs` 的 `renderPosixNativeLauncher` 为后续系统回退路径补齐 `[ -z "$NODE" ] &&` 守卫，防止 `/usr/bin/node` 反向覆盖 fnm/nvm 首选 Node 26；`aap update` 检测到旧版无守卫 `launcher.sh` 时自动触发重写自愈。
+
 
