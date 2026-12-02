@@ -56,6 +56,7 @@ const critical = [
   ['browser-task-recovery.mjs', ['browserFailure', 'readOperationStatus']],
   ['session-routing.mjs', ['selectSession', 'selectReachableSession']],
   ['stagehand-native-state.mjs', ['chromeLocalStatePaths', 'posixNativeMessagingDirs', 'renderPosixNativeLauncher']],
+  ['mock-routes.mjs', ['normalizeMockRoutes', 'createMockRouteEvaluator', 'hasAdvancedMockRoutes', 'stripMockRoutesForExtension']],
 ];
 
 console.log('\n关键导出：');

@@ -1,4 +1,5 @@
 import { setTimeout } from 'node:timers/promises';
+import { hasAdvancedMockRoutes } from './mock-routes.mjs';
 import { createStagehandRuntime } from './stagehand-profile.mjs';
 import { nativeFiles, readState } from './stagehand-native-state.mjs';
 
@@ -111,6 +112,11 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
           }
           if (config.mockRoutes && status.mockRoutes !== true) {
             throw Object.assign(new Error('The paired browser runtime does not support mock routes. Reload the AAP extension.'), {
+              code: 'MOCK_RUNTIME_UNAVAILABLE',
+            });
+          }
+          if (config.mockRoutes && hasAdvancedMockRoutes(config.mockRoutes) && status.mockRouteHandlers !== true) {
+            throw Object.assign(new Error('The paired browser runtime does not support programmable/composite mock routes. Update and reload the AAP extension.'), {
               code: 'MOCK_RUNTIME_UNAVAILABLE',
             });
           }

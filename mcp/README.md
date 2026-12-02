@@ -27,8 +27,8 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | 工具 | 内部子模型 | 典型耗时 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- | --- |
 | `browser_profiles` | 无 | `< 50ms` | 查询已登记的 Chrome Profile、显示名、默认项与实时在线状态 | 纯只读，不打开网页、不改配置 |
-| `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`laneHeaders`、`mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
-| `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `laneHeaders`、`mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
+| `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
+| `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
 | `browser_task` | 有（默认 `deepseek-v4.1-flash`） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
 | `browser_trace` | 无 | 本机文件读取 | 按 `traceId` 读取单次详细轨迹，或省略 `traceId` 从 `traces/index.jsonl` 列表回捞最近 `browser_task` / `browser_extract` / `browser_inspect` 轨迹（支持按工具/仅失败过滤） | 只读本机记录 |
 

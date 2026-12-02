@@ -86,6 +86,13 @@ const startUrl = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
 const mockRouteSchema = z.strictObject({
   urlPattern: z.string().trim().min(1).max(512).describe('CDP wildcard URL pattern to intercept (e.g. "*/api/v1/orders*").'),
   method: z.enum(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD', 'OPTIONS']).optional().describe('Optional HTTP method filter.'),
+  stage: z.enum(['request', 'response', 'both']).optional().describe('Interception phase: "request" (default, mock/modify before sending to backend), "response" (let real backend respond then inspect/rewrite status, headers, or body), or "both".'),
+  requestHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional request header matchers (case-insensitive header names; values support exact match or "*" wildcard, e.g. {"x-role":"admin","content-type":"*json*"}).'),
+  requestBodyContains: z.string().min(1).max(2048).optional().describe('Optional substring matcher against request body (postData).'),
+  requestBodyRegex: z.string().min(1).max(512).optional().describe('Optional regular expression matcher against request body (postData).'),
+  requestBodyJson: z.any().optional().describe('Optional JSON subset deep-matcher against parsed JSON request body (e.g. {"operationName":"CreateOrder","variables":{"amount":100}}).'),
+  handler: z.string().trim().min(1).max(16_384).optional().describe('Optional JavaScript function (e.g. "({ phase, request, response, state }) => ...") executed in a host-side Node.js VM sandbox (bypasses browser MV3/page CSP & CORS). Return false/null to skip, true to apply static route fields, {action:"continue", url?, method?, headers?, postData?} to pass/modify request, {action:"fulfill", status?, headers?, body?, bodyBase64?, delayMs?} to mock or rewrite response, or {action:"fail", failReason} to simulate network error.'),
+  autoCors: z.boolean().optional().describe('Automatically answer cross-origin OPTIONS preflight with 204 and inject Access-Control-Allow-Origin/Credentials headers when missing on cross-origin mocked responses (default true; set false to test CORS errors).'),
   delayMs: z.number().int().min(0).max(15_000).optional().describe('Optional artificial latency in milliseconds to test loading states.'),
   failReason: z.enum([
     'Failed', 'Aborted', 'TimedOut', 'AccessDenied', 'ConnectionClosed',
@@ -148,7 +155,7 @@ server.registerTool('browser_task', {
     lanePreset: z.string().trim().min(1).max(120).optional().describe('Name of a lane preset in local.json.'),
     laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('HTTP headers for this task only, overriding preset headers with the same name. Use non-secret routing values.'),
     laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Absolute HTTP(S) URL prefixes for scoped lane headers in a paired Chrome task.'),
-    mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Task-scoped API response mocks intercepted via CDP Fetch (supports delayMs and failReason). Useful when frontend is ready before backend.'),
+    mockRoutes: z.array(mockRouteSchema).min(1).max(20).optional().describe('Task-scoped API mocks & response rewriters via CDP Fetch + host Node.js VM sandbox (supports URL + method + requestHeaders + requestBody* composite matching, stage: "request"|"response"|"both", JS handler code without browser CSP limits, delayMs, and failReason).'),
     keepOpen: z.boolean().optional().describe('Keep the tabs opened for this task after it ends. Defaults to false.'),
     screenshotDir: z.string().max(512).optional().describe('Optional absolute directory where lossless PNG screenshots and annotated bug captures are saved.'),
     recordVideo: z.union([

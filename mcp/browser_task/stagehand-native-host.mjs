@@ -5,7 +5,13 @@ import path from 'node:path';
 import { createServer } from 'node:http';
 import { WebSocketServer } from 'ws';
 import { maxLaneHeadersBytes, maxLaneUrlPrefixesBytes, normalizeLaneHeaders, normalizeLaneUrlPrefixes } from './lane-headers.mjs';
-import { maxMockRoutesBytes, normalizeMockRoutes } from './mock-routes.mjs';
+import {
+  createMockRouteEvaluator,
+  hasAdvancedMockRoutes,
+  maxMockRoutesBytes,
+  normalizeMockRoutes,
+  stripMockRoutesForExtension,
+} from './mock-routes.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 import { recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
 
@@ -29,6 +35,7 @@ let paired, instance, closing = false, nextId = 0;
 let supportsLaneHeaders = false;
 let supportsLaneUrlPrefixes = false;
 let supportsMockRoutes = false;
+let supportsMockRouteHandlers = false;
 
 function send(message) {
   const body = Buffer.from(JSON.stringify(message));
@@ -227,6 +234,7 @@ async function handleNative(message) {
     supportsLaneHeaders = message.laneHeaders === true;
     supportsLaneUrlPrefixes = supportsLaneHeaders && message.laneUrlPrefixes === true;
     supportsMockRoutes = message.mockRoutes === true;
+    supportsMockRouteHandlers = supportsMockRoutes && message.mockRouteHandlers === true;
     for (const candidate of providers) {
       const candidateFiles = nativeFiles(configFile, candidate.name);
       const saved = await readState(candidateFiles.pairing);
@@ -372,6 +380,48 @@ async function handleNative(message) {
     return;
   }
   if (!paired) throw new Error('Stagehand extension is not paired.');
+  if (message.type === 'mock_eval') {
+    const evalId = message.evalId;
+    const targetTask = tasks.get(message.task);
+    if (!targetTask?.mockEvaluator) {
+      try { send({ type: 'mock_eval_reply', evalId, decision: { action: 'continue' } }); } catch {}
+      return;
+    }
+    let decision;
+    try {
+      decision = targetTask.mockEvaluator.evaluate({
+        phase: message.phase,
+        request: message.request,
+        response: message.response ?? null,
+      });
+    } catch (error) {
+      decision = { action: 'continue', handlerError: String(error?.message || error).slice(0, 500) };
+    }
+    if (decision?.handlerError) {
+      pushBounded(targetTask.diagnostics.capturedRequests, {
+        url: String(message.request?.url || '').slice(0, 500),
+        method: String(message.request?.method || 'GET').toUpperCase(),
+        phase: message.phase === 'response' ? 'response' : 'request',
+        action: 'handlerError',
+        ...(decision.matchedPattern ? { matchedPattern: decision.matchedPattern } : {}),
+        error: decision.handlerError,
+        timestamp: Date.now(),
+      });
+    }
+    try {
+      send({ type: 'mock_eval_reply', evalId, decision });
+    } catch (error) {
+      try {
+        send({
+          type: 'mock_eval_reply',
+          evalId,
+          decision: { action: 'continue' },
+          error: String(error?.message || error).slice(0, 200),
+        });
+      } catch {}
+    }
+    return;
+  }
   const task = tasks.get(message.task);
   if (!task) return;
   if (message.type === 'event') {
@@ -648,6 +698,9 @@ async function taskOptions(req) {
     if (body.mockRoutes !== undefined) {
       if (!supportsMockRoutes) throw new Error('Mock routes unsupported by extension.');
       mockRoutes = normalizeMockRoutes(body.mockRoutes);
+      if (hasAdvancedMockRoutes(mockRoutes) && !supportsMockRouteHandlers) {
+        throw new Error('Programmable mock routes require a reloaded AAP extension.');
+      }
     }
     if (body.foreground !== undefined) {
       if (typeof body.foreground !== 'boolean') throw new Error('foreground must be a boolean.');
@@ -679,7 +732,8 @@ const server = createServer(async (req, res) => {
       return reply(res, 200, { instance, provider: provider.name, protocolVersion: NATIVE_HOST_PROTOCOL_VERSION,
         ...(supportsLaneHeaders && { laneHeaders: true }),
         ...(supportsLaneUrlPrefixes && { laneUrlPrefixes: true }),
-        ...(supportsMockRoutes && { mockRoutes: true }) });
+        ...(supportsMockRoutes && { mockRoutes: true }),
+        ...(supportsMockRouteHandlers && { mockRouteHandlers: true }) });
     }
     if (req.method === 'POST' && req.url === '/reload') {
       if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });
@@ -704,12 +758,15 @@ const server = createServer(async (req, res) => {
       if (paired !== binding) return reply(res, 404, {});
       if (tasks.size >= 100) return reply(res, 429, { error: 'Too many browser tasks.' });
       const id = randomUUID();
+      const mockEvaluator = mockRoutes ? createMockRouteEvaluator(mockRoutes) : undefined;
+      const extensionMockRoutes = mockRoutes ? stripMockRoutesForExtension(mockRoutes) : undefined;
       const task = {
         id,
         session: randomUUID(),
         key: randomBytes(32).toString('hex'),
         lane: Boolean(laneHeaders),
         foreground,
+        ...(mockEvaluator ? { mockEvaluator } : {}),
         diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
       };
       tasks.set(id, task);
@@ -724,7 +781,7 @@ const server = createServer(async (req, res) => {
           ...(downloadDir && { downloadDir }),
           ...(laneHeaders && { laneHeaders }),
           ...(laneUrlPrefixes && { laneUrlPrefixes }),
-          ...(mockRoutes && { mockRoutes }),
+          ...(extensionMockRoutes && { mockRoutes: extensionMockRoutes }),
         });
         if (task.finish || task.detached) throw new Error('The Stagehand task was closed before opening.');
         if (!targetInfo?.targetId || targetInfo.type !== 'page') throw new Error('Stagehand could not allocate a task tab.');

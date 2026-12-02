@@ -86,4 +86,12 @@ Windows 上的 Doctor 可自动识别 T3 Code 桌面版生成的 `t3.cmd`。Wind
   - `src/cli/workflow-recommender.ts` 收窄 `isSeparationWorkflow` 匹配范围，修复通用「三权分立」目标与前后端分权工作流同分按字母序错选 `agent.backend-delivery.v1` 的问题，并保持显式前后端分权需求优先命中对应垂直工作流。
   - 修正 4 处单测（`tests/cli-run.test.ts`、`tests/deliver-and-repo.test.ts`、`tests/update.test.ts`、`mcp/browser_task/stagehand-paired-snapshot.test.mjs`）在软链接 `TMPDIR` 下的路径断言，并补齐软链接合流队列、工作树清理守卫、`AAP_HOME` 与分权推荐回归用例。
 
+## AAP v0.1.78 Browser Use 组合条件与可编程 Mock 引擎（含自动 CORS 兜底）
+
+候选包含 CLI `0.1.78`、Browser Use MCP `1.4.32`、Stagehand Chrome 扩展 `1.2.6` 与 AAP 产品 Skill `1.9.2`。
+
+- **组合条件匹配**：`mockRoutes` 新增 `requestHeaders`（大小写不敏感 + `*` 通配符）、`requestBodyContains`、`requestBodyRegex`、`requestBodyJson`（JSON 深度子集匹配），在无 `handler` 的 Request 阶段直接在扩展侧快路径零 IPC 往返执行。
+- **可编程拦截与真实响应体改写**：新增 `stage: "request" | "response" | "both"` 与 `handler`（支持箭头函数/函数表达式/函数体，携带任务内持久化 `state`）。`handler` 源码由 Native Host 剥离并运行在本机 Node.js `vm` 沙箱（禁用动态代码生成、不暴露宿主 globals、单次 500ms 超时），完全不受 Chrome MV3 CSP 与页面 CSP/反篡改限制；支持动态放行、改写请求（URL/方法/头/体）、静态或动态 Mock 响应、`failReason` 断网模拟及读取并改写真实后端响应体（自动剥离 `content-encoding`/`content-length`/`transfer-encoding`）。扩展侧 `mock_eval` 具备 3s 超时与断连自动 `continueRequest`/`continueResponse` 兜底，绝不挂死页面。
+- **跨域 CORS 自动兜底（`autoCors`，默认 `true`）**：跨域 `OPTIONS` 预检请求自动回复 `204` 并回显 `Origin` / `Access-Control-Request-Headers` / `Access-Control-Request-Method`；跨域 Mock 响应缺省 `Access-Control-Allow-Origin` 时自动按请求 `Origin` 补齐 `Access-Control-Allow-Origin`、`Access-Control-Allow-Credentials: true` 与 `Vary: Origin`（同源请求与用户显式声明的 CORS 头保持原样，可设 `autoCors: false` 关闭以测试 CORS 异常）。
+
 

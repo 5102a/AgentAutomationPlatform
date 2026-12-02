@@ -94,9 +94,13 @@ const laneAutoAttach = {
 };
 const sessionGone = error => /No session with given id|Session with given id not found|Target closed|Detached while handling command/i.test(error.message);
 
-function matchUrlPattern(pattern, url) {
+function matchWildcard(pattern, value) {
   const escaped = String(pattern || '').replace(/[.+?^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '.*');
-  return new RegExp('^' + escaped + '$').test(String(url || ''));
+  return new RegExp('^' + escaped + '$').test(String(value || ''));
+}
+
+function matchUrlPattern(pattern, url) {
+  return matchWildcard(pattern, url);
 }
 
 function encodeBase64Utf8(str) {
@@ -106,8 +110,238 @@ function encodeBase64Utf8(str) {
   return btoa(bin);
 }
 
+function decodeBase64Utf8(b64) {
+  if (typeof b64 !== 'string' || !b64 || typeof atob !== 'function') return '';
+  try {
+    const bin = atob(b64);
+    if (typeof TextDecoder === 'function') {
+      const bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+      return new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+    }
+    return bin;
+  } catch {
+    return '';
+  }
+}
+
+function extractRequestPostData(request) {
+  if (!request) return '';
+  if (typeof request.postData === 'string') return request.postData;
+  if (Array.isArray(request.postDataEntries) && request.postDataEntries.length > 0) {
+    let out = '';
+    for (const entry of request.postDataEntries) {
+      if (typeof entry?.bytes === 'string') out += decodeBase64Utf8(entry.bytes);
+    }
+    return out;
+  }
+  return '';
+}
+
+function lowercaseHeaderMap(headers) {
+  const out = {};
+  if (!headers || typeof headers !== 'object') return out;
+  for (const [k, v] of Object.entries(headers)) {
+    if (v === undefined || v === null) continue;
+    out[k.toLowerCase()] = String(v);
+  }
+  return out;
+}
+
+function jsonSubsetMatch(expected, actual) {
+  if (expected === null || typeof expected !== 'object') return actual === expected;
+  if (Array.isArray(expected)) {
+    if (!Array.isArray(actual) || actual.length !== expected.length) return false;
+    for (let i = 0; i < expected.length; i++) {
+      if (!jsonSubsetMatch(expected[i], actual[i])) return false;
+    }
+    return true;
+  }
+  if (actual === null || typeof actual !== 'object' || Array.isArray(actual)) return false;
+  for (const [key, val] of Object.entries(expected)) {
+    if (!Object.prototype.hasOwnProperty.call(actual, key)) return false;
+    if (!jsonSubsetMatch(val, actual[key])) return false;
+  }
+  return true;
+}
+
+function matchMockRouteCondition(route, reqUrl, reqMethod, reqHeaders, reqPostData) {
+  if (!matchUrlPattern(route.urlPattern, reqUrl)) return false;
+  if (route.method && route.method !== reqMethod) return false;
+  if (route.requestHeaders) {
+    const lowerReq = lowercaseHeaderMap(reqHeaders);
+    for (const [headerName, pattern] of Object.entries(route.requestHeaders)) {
+      if (!Object.prototype.hasOwnProperty.call(lowerReq, headerName)) return false;
+      const actual = lowerReq[headerName];
+      if (pattern === '*') continue;
+      if (pattern.includes('*')) {
+        if (!matchWildcard(pattern, actual)) return false;
+      } else if (actual !== pattern) {
+        return false;
+      }
+    }
+  }
+  const postData = typeof reqPostData === 'string' ? reqPostData : '';
+  if (route.requestBodyContains !== undefined && !postData.includes(route.requestBodyContains)) return false;
+  if (route.requestBodyRegex !== undefined) {
+    try {
+      if (!new RegExp(route.requestBodyRegex).test(postData)) return false;
+    } catch {
+      return false;
+    }
+  }
+  if (route.requestBodyJson !== undefined) {
+    try {
+      const parsed = JSON.parse(postData);
+      if (!jsonSubsetMatch(route.requestBodyJson, parsed)) return false;
+    } catch {
+      return false;
+    }
+  }
+  return true;
+}
+
+function buildFetchPatterns(mockRoutes) {
+  const seen = new Set();
+  const patterns = [];
+  const push = (urlPattern, requestStage) => {
+    const key = requestStage + '\0' + urlPattern;
+    if (seen.has(key)) return;
+    seen.add(key);
+    patterns.push({ urlPattern, requestStage });
+  };
+  for (const route of mockRoutes) {
+    const stage = route.stage || 'request';
+    if (stage === 'request' || stage === 'both') push(route.urlPattern, 'Request');
+    if (stage === 'response' || stage === 'both') push(route.urlPattern, 'Response');
+  }
+  return patterns;
+}
+
+const HOP_OR_ENCODING_HEADERS = new Set(['content-encoding', 'content-length', 'transfer-encoding']);
+function toCdpResponseHeaders(headers) {
+  return Object.entries(headers || {})
+    .filter(([name]) => !HOP_OR_ENCODING_HEADERS.has(String(name).toLowerCase()))
+    .map(([name, value]) => ({ name, value: String(value) }));
+}
+
+function extractUrlOrigin(str) {
+  if (typeof str !== 'string' || !str) return '';
+  if (typeof URL === 'function') {
+    try { return new URL(str).origin; } catch {}
+  }
+  const m = /^(https?:\/\/[^/?#]+)/i.exec(str.trim());
+  return m ? m[1].toLowerCase() : '';
+}
+
+function isCrossOriginRequest(reqUrl, reqOrigin) {
+  if (typeof reqOrigin !== 'string') return false;
+  const origin = reqOrigin.trim();
+  if (!origin) return false;
+  if (origin === 'null') return true;
+  const targetOrigin = extractUrlOrigin(reqUrl);
+  const sourceOrigin = extractUrlOrigin(origin);
+  return Boolean(targetOrigin && sourceOrigin && targetOrigin !== sourceOrigin);
+}
+
+function applyAutoCorsHeaders(headers, reqUrl, rawReqHeaders, autoCors = true) {
+  const out = {};
+  for (const [k, v] of Object.entries(headers || {})) {
+    if (v === undefined || v === null) continue;
+    out[k.toLowerCase()] = String(v);
+  }
+  if (autoCors === false) return out;
+  const lowerReq = lowercaseHeaderMap(rawReqHeaders);
+  const origin = lowerReq.origin?.trim();
+  if (!isCrossOriginRequest(reqUrl, origin)) return out;
+  if (!Object.prototype.hasOwnProperty.call(out, 'access-control-allow-origin')) {
+    out['access-control-allow-origin'] = origin;
+    if (origin !== 'null' && !Object.prototype.hasOwnProperty.call(out, 'access-control-allow-credentials')) {
+      out['access-control-allow-credentials'] = 'true';
+    }
+    const existingVary = out.vary || '';
+    const varyParts = existingVary.split(',').map(s => s.trim().toLowerCase()).filter(Boolean);
+    if (!varyParts.includes('origin')) {
+      out.vary = existingVary ? `${existingVary}, Origin` : 'Origin';
+    }
+  }
+  return out;
+}
+
+function tryBuildCorsPreflight(mockRoutes, reqUrl, reqMethod, rawReqHeaders) {
+  if (reqMethod !== 'OPTIONS') return null;
+  const lowerReq = lowercaseHeaderMap(rawReqHeaders);
+  const origin = lowerReq.origin?.trim();
+  const acrm = (lowerReq['access-control-request-method'] || '').trim().toUpperCase();
+  if (!acrm || !isCrossOriginRequest(reqUrl, origin)) return null;
+  const matched = mockRoutes.find(route => {
+    if (route.autoCors === false) return false;
+    const stage = route.stage || 'request';
+    if (stage === 'response') return false;
+    if (!matchUrlPattern(route.urlPattern, reqUrl)) return false;
+    if (route.method && route.method !== acrm) return false;
+    return true;
+  });
+  if (!matched) return null;
+  const acrh = (lowerReq['access-control-request-headers'] || '').trim();
+  const methods = [...new Set(['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', acrm])];
+  return {
+    action: 'fulfill',
+    corsPreflight: true,
+    status: 204,
+    headers: {
+      'access-control-allow-origin': origin,
+      ...(origin !== 'null' ? { 'access-control-allow-credentials': 'true' } : {}),
+      'access-control-allow-methods': methods.join(', '),
+      'access-control-allow-headers': acrh || 'content-type, authorization',
+      'access-control-max-age': '600',
+      vary: 'Origin, Access-Control-Request-Method, Access-Control-Request-Headers',
+    },
+    body: '',
+    matchedPattern: matched.urlPattern,
+  };
+}
+
+let nextMockEvalId = 0;
+const pendingMockEvals = new Map();
+function clearPendingMockEvals(reason) {
+  for (const [evalId, pending] of pendingMockEvals) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(reason || 'Native host disconnected.'));
+    pendingMockEvals.delete(evalId);
+  }
+}
+function resolveMockEvalReply(message) {
+  const pending = pendingMockEvals.get(message.evalId);
+  if (!pending) return;
+  pendingMockEvals.delete(message.evalId);
+  clearTimeout(pending.timer);
+  if (message.error) pending.reject(new Error(message.error));
+  else pending.resolve(message.decision || { action: 'continue' });
+}
+function evaluateMockWithHost(task, payload, timeoutMs = 3000) {
+  if (!native) return Promise.reject(new Error('Native host unavailable.'));
+  const evalId = ++nextMockEvalId;
+  return new Promise((resolve, reject) => {
+    const timer = typeof setTimeout === 'function'
+      ? setTimeout(() => {
+          pendingMockEvals.delete(evalId);
+          reject(new Error('Mock handler evaluation timed out.'));
+        }, timeoutMs)
+      : 0;
+    pendingMockEvals.set(evalId, { resolve, reject, timer });
+    try {
+      send({ type: 'mock_eval', evalId, task, ...payload });
+    } catch (error) {
+      clearTimeout(timer);
+      pendingMockEvals.delete(evalId);
+      reject(error);
+    }
+  });
+}
+
 async function installMockRoutes(target, mockRoutes) {
-  const patterns = mockRoutes.map(r => ({ urlPattern: r.urlPattern, requestStage: 'Request' }));
+  const patterns = buildFetchPatterns(mockRoutes);
   await chrome.debugger.sendCommand(target, 'Fetch.enable', { patterns });
 }
 
@@ -263,11 +497,13 @@ function connect() {
         }
         resolve();
       } else if (message.type === 'request') void respond(port, message);
+      else if (message.type === 'mock_eval_reply') resolveMockEvalReply(message);
     });
     port.onDisconnect.addListener(() => {
       if (native !== port) return;
       native = undefined;
       reconnectAttempt = 0;
+      clearPendingMockEvals('Native host disconnected.');
       state = { message: chrome.runtime.lastError?.message || '本机 AAP 已断开。' };
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
       resolve();
@@ -278,7 +514,7 @@ function connect() {
     void Promise.all([identity(), scopedRulesReady]).then(([data, scopedLanes]) => {
       if (native === port) port.postMessage({
         type: 'hello', ...data,
-        laneHeaders: true, mockRoutes: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true,
+        laneHeaders: true, mockRoutes: true, mockRouteHandlers: true, foreground: true, multiTab: true, dialogs: true, downloadEvents: true,
         ...(scopedLanes && { laneUrlPrefixes: true }),
       });
     });
@@ -406,6 +642,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         laneUrlPrefixes,
         scopedInstalls: new Map(),
         mockRoutes,
+        requestCache: new Map(),
         foreground: isForeground,
         dialogPolicy: dialogPolicy === 'dismiss' ? 'dismiss' : 'accept',
         nextDialog: null,
@@ -678,12 +915,38 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     }
     if (method === 'Fetch.requestPaused' && Array.isArray(tab.mockRoutes) && tab.mockRoutes.length > 0) {
       const target = sessionTarget(tabId, sessionId);
+      const phase = (params.responseStatusCode !== undefined || params.responseErrorReason !== undefined) ? 'response' : 'request';
       const reqUrl = params.request?.url || '';
       const reqMethod = String(params.request?.method || 'GET').toUpperCase();
-      const matched = tab.mockRoutes.find(r =>
-        matchUrlPattern(r.urlPattern, reqUrl) && (!r.method || r.method === reqMethod)
-      );
-      if (matched) {
+      const rawReqHeaders = params.request?.headers || {};
+      let reqPostData = extractRequestPostData(params.request);
+
+      const hasResponsePhaseRoute = tab.mockRoutes.some(r => r.stage === 'response' || r.stage === 'both');
+      if (phase === 'request' && hasResponsePhaseRoute && params.networkId && tab.requestCache) {
+        if (tab.requestCache.size >= 200) {
+          const oldestKey = tab.requestCache.keys().next().value;
+          if (oldestKey !== undefined) tab.requestCache.delete(oldestKey);
+        }
+        tab.requestCache.set(params.networkId, {
+          url: reqUrl,
+          method: reqMethod,
+          headers: rawReqHeaders,
+          postData: reqPostData,
+        });
+      } else if (phase === 'response' && params.networkId && tab.requestCache?.has(params.networkId)) {
+        const cached = tab.requestCache.get(params.networkId);
+        tab.requestCache.delete(params.networkId);
+        if (!reqPostData && cached?.postData) reqPostData = cached.postData;
+      }
+
+      // 请求已经被 Fetch 域暂停，必须有人把它放行，否则页面会一直转圈。
+      // 任何一条路径——延迟超时、评估超时、tab 已关闭、fulfill/continue 本身失败——都要有兜底放行。
+      const release = () => {
+        const releaseMethod = phase === 'response' ? 'Fetch.continueResponse' : 'Fetch.continueRequest';
+        void chrome.debugger.sendCommand(target, releaseMethod, { requestId: params.requestId }).catch(() => {});
+      };
+
+      const executeFulfillOrFail = (decision, captureMeta) => {
         send({
           type: 'event',
           task,
@@ -692,47 +955,218 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
           params: {
             url: reqUrl,
             method: reqMethod,
-            headers: withoutLaneHeaders(params.request?.headers || {}, tab.laneHeaders ?? {}),
-            ...(typeof params.request?.postData === 'string' ? { postData: params.request.postData.slice(0, 4096) } : {}),
-            matchedPattern: matched.urlPattern,
-            status: matched.failReason ? 0 : (matched.status ?? 200),
-            ...(matched.failReason ? { failReason: matched.failReason } : {}),
-            ...(matched.delayMs ? { delayMs: matched.delayMs } : {}),
+            phase,
+            action: decision.corsPreflight ? 'corsPreflight' : (decision.action || (decision.failReason ? 'fail' : 'fulfill')),
+            headers: withoutLaneHeaders(rawReqHeaders, tab.laneHeaders ?? {}),
+            ...(reqPostData ? { postData: reqPostData.slice(0, 4096) } : {}),
+            matchedPattern: captureMeta.matchedPattern,
+            status: decision.failReason ? 0 : (decision.status ?? 200),
+            ...(decision.failReason ? { failReason: decision.failReason } : {}),
+            ...(decision.delayMs ? { delayMs: decision.delayMs } : {}),
           },
         });
         const fulfill = () => {
-          if (matched.failReason) {
+          if (decision.failReason) {
             return chrome.debugger.sendCommand(target, 'Fetch.failRequest', {
               requestId: params.requestId,
-              errorReason: matched.failReason,
+              errorReason: decision.failReason,
             });
           }
-          const responseHeaders = Object.entries(matched.headers || {}).map(([name, value]) => ({ name, value: String(value) }));
+          const finalHeaders = captureMeta.applyAutoCors
+            ? applyAutoCorsHeaders(decision.headers || {}, reqUrl, rawReqHeaders, decision.autoCors !== false)
+            : (decision.headers || {});
+          const responseHeaders = toCdpResponseHeaders(finalHeaders);
+          const bodyBase64 = typeof decision.bodyBase64 === 'string'
+            ? decision.bodyBase64
+            : encodeBase64Utf8(decision.body ?? '');
           return chrome.debugger.sendCommand(target, 'Fetch.fulfillRequest', {
             requestId: params.requestId,
-            responseCode: matched.status ?? 200,
+            responseCode: decision.status ?? 200,
             responseHeaders,
-            body: encodeBase64Utf8(matched.body ?? ''),
+            body: bodyBase64,
           });
         };
-        // 请求已经被 Fetch 域暂停，必须有人把它放行，否则页面会一直转圈。
-        // 任何一条路径——延迟超时、tab 已关闭、 fulfill 本身失败——都要有兜底放行。
-        const release = () => {
-          void chrome.debugger.sendCommand(target, 'Fetch.continueRequest', { requestId: params.requestId }).catch(() => {});
-        };
-        if (matched.delayMs > 0) {
+        if (decision.delayMs > 0) {
           setTimeout(() => {
             if (tab.closing || tabs.get(task) !== tab) { release(); return; }
             void fulfill().catch(release);
-          }, matched.delayMs);
+          }, decision.delayMs);
         } else {
           void fulfill().catch(release);
         }
-      } else {
-        void chrome.debugger.sendCommand(target, 'Fetch.continueRequest', {
-          requestId: params.requestId,
-        }).catch(() => {});
+      };
+
+      const lowerReqHeaders = lowercaseHeaderMap(rawReqHeaders);
+      const isCorsPreflight = phase === 'request'
+        && reqMethod === 'OPTIONS'
+        && Boolean(lowerReqHeaders['access-control-request-method'])
+        && isCrossOriginRequest(reqUrl, lowerReqHeaders.origin);
+
+      const phaseCandidates = tab.mockRoutes.filter(r => {
+        const stage = r.stage || 'request';
+        if (stage !== 'both' && stage !== phase) return false;
+        if (isCorsPreflight && r.autoCors !== false && !r.hasHandler && r.method !== 'OPTIONS') return false;
+        return matchUrlPattern(r.urlPattern, reqUrl) && (!r.method || r.method === reqMethod);
+      });
+
+      if (phaseCandidates.length === 0) {
+        if (isCorsPreflight) {
+          const preflight = tryBuildCorsPreflight(tab.mockRoutes, reqUrl, reqMethod, rawReqHeaders);
+          if (preflight) {
+            executeFulfillOrFail(preflight, { matchedPattern: preflight.matchedPattern, applyAutoCors: false });
+            break;
+          }
+        }
+        release();
+        break;
       }
+
+      // 快路径：Request 阶段且全部候选路由均为声明式（无编码 handler），直接在扩展本地同步处理，零 IPC 往返。
+      if (phase === 'request' && !phaseCandidates.some(r => r.hasHandler)) {
+        const matched = phaseCandidates.find(r =>
+          matchMockRouteCondition(r, reqUrl, reqMethod, rawReqHeaders, reqPostData)
+        );
+        if (matched) {
+          executeFulfillOrFail(matched, { matchedPattern: matched.urlPattern, applyAutoCors: true });
+        } else {
+          if (isCorsPreflight) {
+            const preflight = tryBuildCorsPreflight(tab.mockRoutes, reqUrl, reqMethod, rawReqHeaders);
+            if (preflight) {
+              executeFulfillOrFail(preflight, { matchedPattern: preflight.matchedPattern, applyAutoCors: false });
+              break;
+            }
+          }
+          release();
+        }
+        break;
+      }
+
+      // 编码拦截器 / Response 改写路径：交给 Node.js Native Host 在隔离 vm 沙箱中评估，完全绕过 MV3 CSP 限制。
+      void (async () => {
+        try {
+          let responsePayload;
+          if (phase === 'response') {
+            let body = '';
+            let base64Encoded = false;
+            let bodyUnavailable = false;
+            let truncated = false;
+            if (!params.responseErrorReason) {
+              try {
+                const bodyRes = await chrome.debugger.sendCommand(target, 'Fetch.getResponseBody', {
+                  requestId: params.requestId,
+                });
+                body = typeof bodyRes?.body === 'string' ? bodyRes.body : '';
+                base64Encoded = Boolean(bodyRes?.base64Encoded);
+                if (body.length > 524_288) {
+                  body = body.slice(0, 524_288);
+                  truncated = true;
+                }
+              } catch {
+                bodyUnavailable = true;
+              }
+            } else {
+              bodyUnavailable = true;
+            }
+            responsePayload = {
+              status: params.responseStatusCode ?? 0,
+              statusText: params.responseStatusText || '',
+              headers: params.responseHeaders || [],
+              body,
+              base64Encoded,
+              ...(params.responseErrorReason ? { errorReason: params.responseErrorReason } : {}),
+              ...(truncated ? { truncated: true } : {}),
+              ...(bodyUnavailable ? { bodyUnavailable: true } : {}),
+            };
+          }
+          if (tab.closing || tabs.get(task) !== tab) { release(); return; }
+          const decision = await evaluateMockWithHost(task, {
+            phase,
+            request: {
+              url: reqUrl,
+              method: reqMethod,
+              headers: rawReqHeaders,
+              postData: reqPostData.slice(0, 262_144),
+              ...(params.resourceType ? { resourceType: params.resourceType } : {}),
+            },
+            ...(responsePayload ? { response: responsePayload } : {}),
+          });
+          if (tab.closing || tabs.get(task) !== tab) { release(); return; }
+          if (!decision || decision.action === 'continue') {
+            if (phase === 'request' && decision?.requestOverride) {
+              const ov = decision.requestOverride;
+              const cmd = { requestId: params.requestId };
+              if (ov.url !== undefined) cmd.url = ov.url;
+              if (ov.method !== undefined) cmd.method = ov.method;
+              if (ov.headers !== undefined) {
+                cmd.headers = Object.entries(ov.headers).map(([name, value]) => ({ name, value: String(value) }));
+              }
+              if (ov.postData !== undefined) cmd.postData = encodeBase64Utf8(ov.postData);
+              if (params.networkId && tab.requestCache?.has(params.networkId)) {
+                const prev = tab.requestCache.get(params.networkId);
+                tab.requestCache.set(params.networkId, {
+                  url: ov.url ?? prev.url,
+                  method: ov.method ?? prev.method,
+                  headers: ov.headers ?? prev.headers,
+                  postData: ov.postData ?? prev.postData,
+                });
+              }
+              send({
+                type: 'event',
+                task,
+                sessionId,
+                method: 'AAP.mockRequestCaptured',
+                params: {
+                  url: ov.url ?? reqUrl,
+                  method: ov.method ?? reqMethod,
+                  phase,
+                  action: 'modifyRequest',
+                  headers: withoutLaneHeaders(ov.headers ?? rawReqHeaders, tab.laneHeaders ?? {}),
+                  ...((ov.postData ?? reqPostData) ? { postData: String(ov.postData ?? reqPostData).slice(0, 4096) } : {}),
+                  matchedPattern: decision.matchedPattern || phaseCandidates[0]?.urlPattern || '',
+                },
+              });
+              await chrome.debugger.sendCommand(target, 'Fetch.continueRequest', cmd).catch(release);
+              return;
+            }
+            if (phase === 'response' && decision?.responseOverride) {
+              const ov = decision.responseOverride;
+              const cmd = { requestId: params.requestId };
+              if (ov.status !== undefined) cmd.responseCode = ov.status;
+              if (ov.headers !== undefined) {
+                cmd.responseHeaders = Object.entries(ov.headers).map(([name, value]) => ({ name, value: String(value) }));
+              }
+              send({
+                type: 'event',
+                task,
+                sessionId,
+                method: 'AAP.mockRequestCaptured',
+                params: {
+                  url: reqUrl,
+                  method: reqMethod,
+                  phase,
+                  action: 'modifyResponseHeaders',
+                  headers: withoutLaneHeaders(rawReqHeaders, tab.laneHeaders ?? {}),
+                  matchedPattern: decision.matchedPattern || phaseCandidates[0]?.urlPattern || '',
+                  status: ov.status ?? params.responseStatusCode ?? 200,
+                },
+              });
+              await chrome.debugger.sendCommand(target, 'Fetch.continueResponse', cmd).catch(release);
+              return;
+            }
+            release();
+            return;
+          }
+          if (decision.action === 'fulfill' || decision.action === 'fail') {
+            executeFulfillOrFail(decision, {
+              matchedPattern: decision.matchedPattern || phaseCandidates[0]?.urlPattern || '',
+            });
+            return;
+          }
+          release();
+        } catch {
+          release();
+        }
+      })();
       break;
     }
     if (method === 'Target.detachedFromTarget') forgetChild(tab, params.sessionId);
