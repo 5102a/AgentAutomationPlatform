@@ -73,9 +73,10 @@ export function recommendWorkflows(
     const haystack = `${wf.id} ${wf.title} ${wf.appliesWhen ?? ''} ${wf.delivery ?? ''}`.toLowerCase();
     const excluded = (wf.excludedWhen ?? '').toLowerCase();
     const isTieredWorkflow = /tiered-swarm|阶梯蜂群|多版本|竞标|融合/.test(haystack);
-    const isSeparationWorkflow = /separation-delivery|三权分立|分权/.test(haystack);
     const isFrontendWorkflow = /frontend-delivery|前端/.test(haystack);
     const isBackendWorkflow = /backend-delivery|后端/.test(haystack);
+    const isSeparationWorkflow = /separation-delivery|三权分立/.test(haystack)
+      || (/分权/.test(haystack) && !isFrontendWorkflow && !isBackendWorkflow);
 
     // 1. 语义意图与工作流定位匹配
     if (hasTrace && /trace|optimize|自迭代/.test(haystack)) {
@@ -97,6 +98,9 @@ export function recommendWorkflows(
     if (hasSeparation && isSeparationWorkflow) {
       score += 54;
       reasons.push('目标明确要求三权分立（红队隔离测试 + 物理盲审 + 反过度设计审计）');
+    } else if (hasSeparation && ((hasFrontend && !hasBackend && isFrontendWorkflow) || (hasBackend && !hasFrontend && isBackendWorkflow))) {
+      score += 10;
+      reasons.push('目标同时要求分权盲审与垂直领域验收');
     }
     if (hasSwarm && /swarm|蜂群|并行评审|多视角/.test(haystack) && !isTieredWorkflow) {
       score += 48;
@@ -120,7 +124,10 @@ export function recommendWorkflows(
 
     // 1.5 预算与无限算力路由感知
     if (isUnlimitedQuality) {
-      if (isSeparationWorkflow || isFrontendWorkflow || isBackendWorkflow) {
+      if (isSeparationWorkflow) {
+        score += 24;
+        reasons.push('unlimited_quality 策略：优先启用三权分立/红队盲审交付而非快修试错');
+      } else if (isFrontendWorkflow || isBackendWorkflow) {
         score += 22;
         reasons.push('unlimited_quality 策略：优先启用三权分立/红队盲审交付而非快修试错');
       } else if (isTieredWorkflow && (hasComplex || hasSwarm || hasTieredSwarm)) {

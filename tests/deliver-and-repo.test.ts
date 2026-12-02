@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -100,7 +100,7 @@ test('多项目仓库注册表：register / list / resolve / remove 与 CLI aap 
     assert.equal(regOut.repository.name, 'my-fullstack-app');
 
     const resolved = await resolveRegisteredRepositoryRoot('my-fullstack-app', workDir, env);
-    assert.equal(resolved.toLowerCase(), repoDir.toLowerCase());
+    assert.equal(resolved.toLowerCase(), (await realpath(repoDir)).toLowerCase());
 
     const listed = await listRegisteredRepositories(env);
     assert.equal(listed.length, 1);

@@ -1461,11 +1461,11 @@ export async function assertConfinedWorktree(worktreeRoot: string, worktreePath:
     if (rel.split(/[\\/]/).some(segment => segment === '..')) return false;
     return true;
   };
-  if (!inside(root, target)) {
-    throw new Error(`拒绝删除 worktreeRoot 之外的目录（${truncate(worktreePath, 200)}）。`);
-  }
   const realRoot = await realpath(root).catch(() => root);
   const realTarget = await realpath(target).catch(() => null);
+  if (!inside(root, target) && !inside(realRoot, target)) {
+    throw new Error(`拒绝删除 worktreeRoot 之外的目录（${truncate(worktreePath, 200)}）。`);
+  }
   if (realTarget !== null && !inside(realRoot, realTarget)) {
     throw new Error(`拒绝删除指向 worktreeRoot 之外的目录（${truncate(worktreePath, 200)}）。`);
   }
@@ -1687,8 +1687,12 @@ export async function cleanupWorktree(
     const dirGone = await pathAbsent(target).catch(() => false);
     const stillRegistered = pruned
       ? await listWorktrees(root, options).then(
-        entries => entries.some(entry =>
-          comparablePath(resolve(entry.path)) === comparablePath(target)),
+        async entries => {
+          for (const entry of entries) {
+            if (await samePath(entry.path, target)) return true;
+          }
+          return false;
+        },
         // 登记读不出来就无法证明已清理干净，按残留处理（fail-closed）。
         () => true,
       )
@@ -1852,8 +1856,13 @@ export function codeWorktreeCapabilities(options: CodeWorktreeCapabilityOptions)
 
     let created = false;
     const entries = await listWorktrees(root, git);
-    const registered = entries.find(entry =>
-      comparablePath(resolve(entry.path)) === comparablePath(resolve(worktreePath)));
+    let registered: (typeof entries)[number] | undefined;
+    for (const entry of entries) {
+      if (await samePath(entry.path, worktreePath)) {
+        registered = entry;
+        break;
+      }
+    }
     if (registered) {
       if (registered.branch !== branch) {
         throw new Error('同名隔离工作树已登记到其它分支，拒绝复用。');

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -460,6 +460,12 @@ test('L3 无限算力路由策略（unlimited_quality）与前后端/分权推�
 
     const recBe = recommendWorkflows('新增后端支付回调接口与数据库事务幂等校验', candidates, { quotaSummary: summary });
     assert.equal(recBe.recommended?.id, 'agent.backend-delivery.v1');
+
+    const recSep = recommendWorkflows('三权分立高可靠产品交付', candidates);
+    assert.equal(recSep.recommended?.id, 'agent.separation-delivery.v1');
+
+    const recSepFe = recommendWorkflows('三权分立做前端订单页面组件开发', candidates);
+    assert.equal(recSepFe.recommended?.id, 'agent.frontend-delivery.v1');
   } finally {
     await rm(temp, { recursive: true, force: true });
   }
@@ -570,11 +576,17 @@ test('L3 持久化并发合流队列：同基线多单串行自动 Rebase 合入
     assert.equal(await readFile(join(repoDir, 'd.txt'), 'utf8'), 'hello D\n');
     await assert.rejects(() => readFile(join(repoDir, 'bad.txt'), 'utf8'));
 
-    // 验证 CLI aap merge-queue list / retry / remove
+    // 验证 CLI aap merge-queue list / retry / remove（含软链接路径与真实路径一致命中同一队列）
     const listIo = capture();
     assert.equal(await runCli(['merge-queue', 'list', '--repo', repoDir, '--json'], { env, stdout: listIo.stdout, stderr: listIo.stderr }), 0);
     const listed = JSON.parse(listIo.out) as { items: Array<{ id: string; status: string }> };
     assert.equal(listed.items.length, 6);
+
+    if (process.platform !== 'win32') {
+      const symlinkRepo = join(temp, 'repo-symlink');
+      await symlink(repoDir, symlinkRepo);
+      assert.equal((await listMergeQueue(symlinkRepo, { env })).items.length, 6);
+    }
 
     const retried = await retryMergeQueueItem(repoDir, itemC2.id.slice(0, 8), { env });
     assert.equal(retried.status, 'queued');

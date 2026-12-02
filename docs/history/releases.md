@@ -72,3 +72,18 @@ Windows 上的 Doctor 可自动识别 T3 Code 桌面版生成的 `t3.cmd`。Wind
 - **Computer Use MCP 跨端体验优化**：`checkWindowGuard` 在保持 `SENSITIVE_WINDOW_BLOCKED` 红线前提下放行同 PID/同应用子窗口与 Sheet 切换（修复 macOS `TARGET_WINDOW_CHANGED` 误杀）；`act_batch` 中途失败汇报精确已执行/剩余步骤并附最新观测；连续无变化或重复无效点击自动升级高清晰度捕获并引导切换 A11y/快捷键。
 - **Workflow 引擎稳健性**：`aap run` 派单前执行 `verifyDispatchPreflight` 校验本机 Git `baseCommit` 可达性；`t3-delivery.ts` 新增连续相同错误指纹熔断（3 次即切备/止损）与总重入硬上限；只读阶段隔离工作树忽略 `.DS_Store` / `Thumbs.db` / `.tsbuildinfo` 等无害临时文件并在报错中列出精确脏文件清单。
 
+## AAP v0.1.77 macOS / Linux 跨平台兼容修复
+
+基于 macOS 与 Linux 云机 `n37-098-074` 双端实测暴露的跨平台缺陷完成集中修复，候选包含 CLI `0.1.77`、Browser Use MCP `1.4.31` 与 Computer Use MCP `1.3.7`。
+
+- **软链接路径归一化（macOS `/var -> /private/var`、Linux `/home -> /data00/home`）**：
+  - `src/cli/merge-queue.ts` 的 `repoQueueKey` 与队列读写入口统一经 `realpathSync`（不存在时回退 `resolve`）归一化仓库根路径，消除编程接口与 `aap merge-queue` CLI 在软链接路径下的 SHA-256 队列键失配。
+  - `src/orchestration/code-workflow.ts` 的 `assertConfinedWorktree` 允许 `execute` 阶段 `realpath` 后的工作树路径落在 `realpath(worktreeRoot)` 之下（同时保留防 symlink 逃逸与越界红线），并将 `listWorktrees` 匹配切换为 `samePath`，修复 macOS/Linux 隔离工作树与临时分支清理误拒泄漏。
+- **跨平台工具链与 `AAP_HOME` 路径语义对齐**：
+  - `scripts/check-modules.mjs` 与 `scripts/deploy-local-mcp.mjs` 移除硬编码 Windows 盘符路径 `E:/code/AgentAutomationPlatform`，改用 `import.meta.url` 动态解析仓库目录，恢复 `pnpm run test:mcp-unit` 在 macOS / Linux 上的可执行性。
+  - `mcp/shared/aap-version.mjs` 与 `src/execution/trace-archive.ts` 修正 `AAP_HOME` / `AAP_DATA_DIR` / `AAP_UPDATE_HOME` 解析逻辑，与 `src/cli/aap-home.ts` 保持一致（不再对 `AAP_HOME` 重复拼接 `.local/share/aap`）。
+- **推荐排序与单测跨端适配**：
+  - `src/cli/workflow-recommender.ts` 收窄 `isSeparationWorkflow` 匹配范围，修复通用「三权分立」目标与前后端分权工作流同分按字母序错选 `agent.backend-delivery.v1` 的问题，并保持显式前后端分权需求优先命中对应垂直工作流。
+  - 修正 4 处单测（`tests/cli-run.test.ts`、`tests/deliver-and-repo.test.ts`、`tests/update.test.ts`、`mcp/browser_task/stagehand-paired-snapshot.test.mjs`）在软链接 `TMPDIR` 下的路径断言，并补齐软链接合流队列、工作树清理守卫、`AAP_HOME` 与分权推荐回归用例。
+
+

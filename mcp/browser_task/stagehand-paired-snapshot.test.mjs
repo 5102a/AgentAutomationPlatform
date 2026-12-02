@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, readdir, realpath, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { runInNewContext } from 'node:vm';
@@ -110,7 +110,7 @@ test('paired downloads write exact bytes without replacing an existing file', as
     const result = await fetchPairedDownload(page, target, 'https://example.test/start', directory, new AbortController().signal);
     assert.equal(calls, 1);
     assert.deepEqual(result, {
-      path: path.join(directory, '报告 export (1).csv'), filename: '报告 export (1).csv',
+      path: path.join(await realpath(directory), '报告 export (1).csv'), filename: '报告 export (1).csv',
       bytes: bytes.length, contentType: 'text/csv; charset=utf-8', source: 'paired-link',
     });
     assert.deepEqual(await readFile(result.path), bytes);

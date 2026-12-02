@@ -24,7 +24,11 @@ function readJsonSyncSafe(filePath) {
 function defaultStateFile(env = process.env) {
   const custom = env.AAP_UPDATE_STATE_FILE?.trim();
   if (custom) return path.resolve(custom);
-  const home = env.AAP_HOME?.trim() || env.HOME || env.USERPROFILE || homedir();
+  const updateHome = env.AAP_UPDATE_HOME?.trim();
+  if (updateHome) return path.join(path.resolve(updateHome), 'state.json');
+  const aapHome = env.AAP_DATA_DIR?.trim() || env.AAP_HOME?.trim();
+  if (aapHome) return path.join(path.resolve(aapHome), 'updates', 'state.json');
+  const home = env.HOME || env.USERPROFILE || homedir();
   return path.join(home, '.local', 'share', 'aap', 'updates', 'state.json');
 }
 

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
@@ -113,4 +113,30 @@ test('resolveAapRuntimeVersion resolves env > state.json > package.json and cach
   const cached1 = getCachedAapRuntimeVersion({ component: 'aap_browser_use', stateFile });
   const cached2 = getCachedAapRuntimeVersion({ component: 'aap_browser_use', stateFile });
   assert.equal(cached1, cached2);
+
+  // Verify AAP_HOME points directly to the AAP data directory (<AAP_HOME>/updates/state.json)
+  // without double-appending .local/share/aap, and AAP_UPDATE_HOME points to updates/.
+  const aapHomeDir = path.join(dir, 'custom-aap-home');
+  const updatesDir = path.join(aapHomeDir, 'updates');
+  await mkdir(updatesDir, { recursive: true });
+  await writeFile(path.join(updatesDir, 'state.json'), JSON.stringify({
+    current: {
+      release: 'v0.1.77',
+      gitSha: 'fedcba9876543210',
+      components: {
+        cli: '0.1.77',
+        mcp: { aap_browser_use: '1.4.31' },
+        extension: { stagehand: '1.2.5' },
+      },
+    },
+  }), 'utf8');
+  const fromAapHome = resolveAapRuntimeVersion({ component: 'aap_browser_use', env: { AAP_HOME: aapHomeDir } });
+  assert.equal(fromAapHome.aapVersion, 'v0.1.77');
+  assert.equal(fromAapHome.componentVersion, '1.4.31');
+  assert.equal(fromAapHome.extensionVersion, '1.2.5');
+  assert.equal(fromAapHome.gitSha, 'fedcba987654');
+
+  const fromUpdateHome = resolveAapRuntimeVersion({ component: 'aap_browser_use', env: { AAP_UPDATE_HOME: updatesDir } });
+  assert.equal(fromUpdateHome.aapVersion, 'v0.1.77');
+  assert.equal(fromUpdateHome.gitSha, 'fedcba987654');
 });

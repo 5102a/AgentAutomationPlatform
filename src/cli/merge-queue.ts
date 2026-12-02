@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { realpathSync } from 'node:fs';
 import { mkdir, open, readFile, rename, rm, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
@@ -88,8 +89,17 @@ export function resolveMergeQueueDir(options: Pick<MergeQueueOptions, 'queueDir'
   return join(homedir(), '.local', 'share', 'aap', 'merge-queue');
 }
 
+function canonicalRepoRoot(repoRoot: string): string {
+  const resolved = resolve(repoRoot);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    return resolved;
+  }
+}
+
 function repoQueueKey(repoRoot: string): string {
-  const normalized = resolve(repoRoot);
+  const normalized = canonicalRepoRoot(repoRoot);
   const canonical = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
   return createHash('sha256').update(canonical).digest('hex').slice(0, 16);
 }
@@ -177,13 +187,14 @@ async function withRepoQueueLock<T>(
 }
 
 async function readQueueFileUnlocked(repoRoot: string, options: MergeQueueOptions): Promise<MergeQueueFile> {
-  const file = queueFilePath(repoRoot, options);
+  const canonicalRoot = canonicalRepoRoot(repoRoot);
+  const file = queueFilePath(canonicalRoot, options);
   try {
     const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<MergeQueueFile>;
     if (parsed && parsed.schemaVersion === 1 && Array.isArray(parsed.items)) {
       return {
         schemaVersion: 1,
-        repoRoot: parsed.repoRoot ?? resolve(repoRoot),
+        repoRoot: parsed.repoRoot ?? canonicalRoot,
         updatedAt: parsed.updatedAt ?? new Date().toISOString(),
         items: parsed.items as MergeQueueItem[],
       };
@@ -195,7 +206,7 @@ async function readQueueFileUnlocked(repoRoot: string, options: MergeQueueOption
   }
   return {
     schemaVersion: 1,
-    repoRoot: resolve(repoRoot),
+    repoRoot: canonicalRoot,
     updatedAt: new Date().toISOString(),
     items: [],
   };
@@ -206,11 +217,12 @@ async function writeQueueFileUnlocked(
   items: readonly MergeQueueItem[],
   options: MergeQueueOptions,
 ): Promise<MergeQueueFile> {
-  const file = queueFilePath(repoRoot, options);
+  const canonicalRoot = canonicalRepoRoot(repoRoot);
+  const file = queueFilePath(canonicalRoot, options);
   await mkdir(dirname(file), { recursive: true });
   const payload: MergeQueueFile = {
     schemaVersion: 1,
-    repoRoot: resolve(repoRoot),
+    repoRoot: canonicalRoot,
     updatedAt: new Date().toISOString(),
     items,
   };
@@ -238,7 +250,7 @@ export async function enqueueMergeItem(
   },
   options: MergeQueueOptions = {},
 ): Promise<MergeQueueItem> {
-  const absRepo = resolve(input.repoRoot);
+  const absRepo = canonicalRepoRoot(input.repoRoot);
   if (input.nodes.length === 0) {
     throw new Error('入队合流失败：至少需要一个包含 candidateSha 的节点。');
   }
@@ -269,7 +281,7 @@ export async function listMergeQueue(
   repoRoot: string,
   options: MergeQueueOptions = {},
 ): Promise<MergeQueueFile> {
-  return readQueueFileUnlocked(resolve(repoRoot), options);
+  return readQueueFileUnlocked(canonicalRepoRoot(repoRoot), options);
 }
 
 /** 将失败/冲突项重新置回 `queued`，等待下一次 `drainMergeQueue` 重试。 */
@@ -278,7 +290,7 @@ export async function retryMergeQueueItem(
   itemIdPrefix: string,
   options: MergeQueueOptions = {},
 ): Promise<MergeQueueItem> {
-  const absRepo = resolve(repoRoot);
+  const absRepo = canonicalRepoRoot(repoRoot);
   const needle = itemIdPrefix.trim().toLowerCase();
   return withRepoQueueLock(absRepo, options, async () => {
     const current = await readQueueFileUnlocked(absRepo, options);
@@ -306,7 +318,7 @@ export async function removeMergeQueueItem(
   itemIdPrefix: string,
   options: MergeQueueOptions = {},
 ): Promise<MergeQueueItem> {
-  const absRepo = resolve(repoRoot);
+  const absRepo = canonicalRepoRoot(repoRoot);
   const needle = itemIdPrefix.trim().toLowerCase();
   return withRepoQueueLock(absRepo, options, async () => {
     const current = await readQueueFileUnlocked(absRepo, options);
@@ -344,7 +356,7 @@ export async function drainMergeQueue(
   repoRoot: string,
   options: MergeQueueOptions = {},
 ): Promise<MergeQueueDrainResult> {
-  const absRepo = resolve(repoRoot);
+  const absRepo = canonicalRepoRoot(repoRoot);
   const maxCasRetries = options.maxCasRetries ?? DEFAULT_MAX_CAS_RETRIES;
 
   return withRepoQueueLock(absRepo, options, async () => {
@@ -452,7 +464,7 @@ export async function integrateViaMergeQueue(
       item: {
         id: randomUUID(),
         title: input.title,
-        repoRoot: resolve(input.repoRoot),
+        repoRoot: canonicalRepoRoot(input.repoRoot),
         ...(input.targetBranch ? { targetBranch: input.targetBranch } : {}),
         baseCommit: input.baseCommit,
         order: [...input.order],

@@ -11,9 +11,9 @@
  */
 import { readdir } from 'node:fs/promises';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const DIR = 'E:/code/AgentAutomationPlatform/mcp/browser_task';
+const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp', 'browser_task');
 
 /**
  * 这些模块在导入时会连浏览器、读本机配置，或本身就是可执行入口，

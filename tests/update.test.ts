@@ -599,8 +599,12 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     const discovered = await currentCatalogMod.list();
     assert.ok(discovered.some(item => item.name === 'aap_browser_use'));
     assert.ok(discovered.some(item => item.name === 'aap_computer_use'));
+    const realCurrentMcpDir = await realpath(syncedV2.currentMcpDir);
     for (const item of discovered) {
-      assert.ok(item.entry.startsWith(syncedV2.currentMcpDir), `expected stable current path, got ${item.entry}`);
+      assert.ok(
+        item.entry.startsWith(syncedV2.currentMcpDir) || item.entry.startsWith(realCurrentMcpDir),
+        `expected stable current path, got ${item.entry}`,
+      );
     }
 
     // 验证 aap doctor --json 在隔离环境下正常运行并返回完整检查项

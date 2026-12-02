@@ -15,12 +15,16 @@
  *    由 Chrome 重新拉起宿主，新代码才真正生效。
  */
 import { execFileSync } from 'node:child_process';
-import { readFileSync, copyFileSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, copyFileSync, readdirSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
-const ROOT = 'E:/code/AgentAutomationPlatform';
-const NODE26 = path.join(ROOT, '.local/node-v26.13.1-win-x64/node.exe');
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const WIN_BUNDLED_NODE26 = path.join(ROOT, '.local/node-v26.13.1-win-x64/node.exe');
+const NODE26 = process.platform === 'win32' && existsSync(WIN_BUNDLED_NODE26)
+  ? WIN_BUNDLED_NODE26
+  : process.execPath;
 const HOME = os.homedir();
 const CURRENT = path.join(HOME, '.local/share/aap/updates/current/mcp/browser_task');
 

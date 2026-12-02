@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFile, spawn } from 'node:child_process';
-import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve, sep } from 'node:path';
 import { test } from 'node:test';
@@ -675,6 +675,14 @@ test('cleanupWorktree 守卫拒绝越界目录与非受控分支名', async () =
     const inner = join(root, codeWorktreeDirName('feature-work', randomUUID()));
     await mkdir(inner);
     assert.equal(await assertConfinedWorktree(root, inner), resolve(inner));
+    const realInner = await realpath(inner);
+    assert.equal(await assertConfinedWorktree(root, realInner), resolve(realInner));
+    if (process.platform !== 'win32') {
+      const rootLink = join(outside, 'wt-root-link');
+      await symlink(root, rootLink);
+      assert.equal(await assertConfinedWorktree(rootLink, realInner), resolve(realInner));
+      await assert.rejects(assertConfinedWorktree(rootLink, await realpath(root)), /worktreeRoot 之外/);
+    }
     await assert.rejects(assertConfinedWorktree(root, root), /worktreeRoot 之外/);
     await assert.rejects(assertConfinedWorktree(root, outside), /worktreeRoot 之外/);
     await assert.rejects(assertConfinedWorktree(root, join(root, '..', 'escape')), /worktreeRoot 之外/);

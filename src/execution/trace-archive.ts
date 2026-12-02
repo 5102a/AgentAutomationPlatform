@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import type { TraceTreeSnapshotView } from '@aap/sdk';
 
 /**
@@ -359,8 +359,11 @@ export function resolveArchiveAapVersion(env: NodeJS.ProcessEnv = process.env): 
   let stateCliVersion: string | null = null;
   let stateSha: string | null = null;
   try {
+    const aapHomeOverride = env.AAP_DATA_DIR?.trim() || env.AAP_HOME?.trim();
     const stateFile = env.AAP_UPDATE_STATE_FILE?.trim()
-      || join(env.AAP_HOME?.trim() || homedir(), '.local', 'share', 'aap', 'updates', 'state.json');
+      || (env.AAP_UPDATE_HOME?.trim() ? join(resolve(env.AAP_UPDATE_HOME.trim()), 'state.json') : null)
+      || (aapHomeOverride ? join(resolve(aapHomeOverride), 'updates', 'state.json') : null)
+      || join(homedir(), '.local', 'share', 'aap', 'updates', 'state.json');
     const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as {
       current?: { release?: string; gitSha?: string; components?: { cli?: string } };
     };

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -849,7 +849,7 @@ test('aap capabilities --json、preset capture 与 memory 自动注入', async (
       const cleanEnv = { ...process.env };
       delete cleanEnv.AAP_LAUNCHER_ROOT;
       const resolvedHost = resolveServiceHostRoot(snapLauncher, cleanEnv);
-      assert.equal(resolvedHost.toLowerCase(), hostDir.toLowerCase());
+      assert.equal(resolvedHost.toLowerCase(), (await realpath(hostDir)).toLowerCase());
     } finally {
       process.chdir(prevCwd);
     }
