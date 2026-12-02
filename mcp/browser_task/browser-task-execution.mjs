@@ -2,7 +2,7 @@ import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
-  browserFailure, createBrowserTrace, openBrowserOperation, readOperationStatus, safeTraceUrl,
+  appendBrowserTraceIndex, browserFailure, createBrowserTrace, openBrowserOperation, readOperationStatus, safeTraceUrl,
 } from './browser-task-recovery.mjs';
 import { guardBrowserTools } from './browser-task-guard.mjs';
 
@@ -95,10 +95,15 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
   const statusUrl = operation?.statusUrl && URL.parse(operation.statusUrl)?.href;
   const statusHeaders = !laneUrlPrefixes || (statusUrl && laneUrlPrefixes.some(prefix => statusUrl.startsWith(prefix)))
     ? laneHeaders : undefined;
-  const fail = error => failedBrowserTask(error, trace?.id, operation && { operationId: operation.id });
+  const fail = error => {
+    finalResult = failedBrowserTask(error, trace?.id, operation && { operationId: operation.id });
+    return finalResult;
+  };
   let trace;
   let ledger;
   let guard;
+  let finalResult;
+  const startedAtPerf = performance.now();
   // 这个标志回答的是"上一条同名操作是否可能已经落地"，而不是
   // "本次调用是否可能写了东西"。它在读到 ledger 之前无从判断，
   // 所以先给 true（保守），到第 107 行按真实状态覆盖。
@@ -153,13 +158,15 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
         'unknown');
       const detail = { ...error, ...(status?.reason && { reason: status.reason }), previousTraceId: ledger.last()?.traceId };
       await trace.record('recovery_required', { code: detail.code, mode: detail.recovery.mode, reason: detail.reason }).catch(() => {});
-      return failedBrowserTask(detail, trace.id, { ...fields, operationId: operation?.id });
+      finalResult = failedBrowserTask(detail, trace.id, { ...fields, operationId: operation?.id });
+      return finalResult;
     };
     const reconciled = output => {
       const structuredContent = { ...output?.structuredContent, traceId: trace.id, operationId: operation.id,
         effect: 'applied', reconciled: true };
       structuredContent.answer ??= 'Authoritative status confirmed that the operation was applied.';
-      return { structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }, ...(output?.content.slice(1) ?? [])] };
+      finalResult = { structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }, ...(output?.content.slice(1) ?? [])] };
+      return finalResult;
     };
     if (ledger.error) {
       if (ledger.reconcileInterrupted) {
@@ -188,6 +195,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     signal.throwIfAborted();
     guard = guardBrowserTools(trace, ledger, operation, signal, statusHeaders, { readOnlyMode: args.mode === 'readonly' || args.guideMode === 'copilot' });
     const result = await run(trace, guard);
+    finalResult = result;
     await guard.settled();
     const deliveryError = ['DOWNLOAD_ARTIFACT_UNVERIFIED', 'DOWNLOAD_REDIRECT_BLOCKED'].includes(result.structuredContent?.error?.code)
       ? result.structuredContent.error : undefined;
@@ -259,7 +267,31 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       'human', 'Check local journal access and the last trace before retrying the action.', 'unknown'));
   } finally {
     await guard?.settled();
+    // 仅在本次调用未遗留前序未决写操作、且本次确实未派发任何写动作时，清理意外残留的 dispatching 态
+    if (ledger && !ledger.error && !unresolvedPrior && guard && !guard.dispatched() && ledger.last?.()?.state === 'dispatching') {
+      await ledger.set?.('not_dispatched').catch(() => {});
+    }
     await ledger?.close?.().catch(() => {});
     await trace?.record('request_finished').catch(() => {});
+    // 兜底写入统一索引，避免早退、并发中止或恢复层拦截导致明细文件与 index.jsonl 脱节
+    if (trace && !trace.isIndexed?.()) {
+      const ok = Boolean(finalResult && !finalResult.isError);
+      const errObj = finalResult?.structuredContent?.error;
+      const errCode = !ok ? (errObj?.code || (signal.aborted ? 'TASK_TIMEOUT_OR_CANCELLED' : 'BROWSER_TASK_FAILED')) : undefined;
+      const errSummary = !ok && errObj?.message
+        ? String(errObj.message).replace(/\s+/g, ' ').trim().slice(0, 180)
+        : undefined;
+      await appendBrowserTraceIndex(root, {
+        traceId: trace.id,
+        tool: 'browser_task',
+        ok,
+        elapsedMs: Math.round(performance.now() - startedAtPerf),
+        provider: args.provider ?? args.session ?? 'auto',
+        url: safeTraceUrl(startUrl),
+        ...(errCode ? { errorCode: errCode } : {}),
+        ...(errSummary ? { errorSummary: errSummary } : {}),
+      }).catch(() => {});
+      trace.markIndexed?.();
+    }
   }
 }

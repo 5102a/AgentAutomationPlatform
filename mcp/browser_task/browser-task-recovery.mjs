@@ -1,7 +1,29 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFile, mkdir, open, readFile, unlink } from 'node:fs/promises';
 import path from 'node:path';
+import { getCachedAapRuntimeVersion } from '../shared/aap-version.mjs';
 import { readTailJsonlEntries } from '../shared/trace-index.mjs';
+
+let configuredTraceMeta = { component: 'aap_browser_use' };
+
+export function configureBrowserTraceMeta(meta = {}) {
+  configuredTraceMeta = { component: 'aap_browser_use', ...meta };
+}
+
+function browserTraceVersionFields(overrides = {}) {
+  const runtime = getCachedAapRuntimeVersion(configuredTraceMeta);
+  return {
+    aapVersion: overrides.aapVersion ?? runtime.aapVersion,
+    ...(overrides.componentVersion ?? runtime.componentVersion
+      ? { componentVersion: overrides.componentVersion ?? runtime.componentVersion }
+      : {}),
+    ...(overrides.extensionVersion ?? runtime.extensionVersion
+      ? { extensionVersion: overrides.extensionVersion ?? runtime.extensionVersion }
+      : {}),
+    ...(overrides.gitSha ?? runtime.gitSha ? { gitSha: overrides.gitSha ?? runtime.gitSha } : {}),
+    platform: overrides.platform ?? runtime.platform,
+  };
+}
 
 export function browserFailure(code, stage, message, mode, action, effect = 'not_dispatched') {
   return { code, stage, message, effect, recovery: { mode, action } };
@@ -33,14 +55,20 @@ async function appendTraceLine(file, entry) {
   await appendFile(file, JSON.stringify({ time: new Date().toISOString(), ...entry }) + '\n', { encoding: 'utf8', mode: 0o600 });
 }
 
-export async function createBrowserTrace(root) {
+export async function createBrowserTrace(root, meta = {}) {
   const id = randomUUID();
   const directory = path.join(root, 'traces');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, id + '.jsonl');
+  let indexed = false;
   const record = (event, fields = {}) => appendTraceLine(file, { event, ...fields });
-  await record('trace_started');
-  return { id, record };
+  await record('trace_started', { ...browserTraceVersionFields(meta), ...meta });
+  return {
+    id,
+    record,
+    markIndexed: () => { indexed = true; },
+    isIndexed: () => indexed,
+  };
 }
 
 export async function readBrowserTrace(root, id) {
@@ -51,7 +79,7 @@ export async function appendBrowserTraceIndex(root, entry) {
   const directory = path.join(root, 'traces');
   await mkdir(directory, { recursive: true, mode: 0o700 });
   const file = path.join(directory, 'index.jsonl');
-  await appendTraceLine(file, entry);
+  await appendTraceLine(file, { ...browserTraceVersionFields(entry), ...entry });
 }
 
 export async function listBrowserTraces(root, { limit = 30, tool, onlyFailed = false } = {}) {

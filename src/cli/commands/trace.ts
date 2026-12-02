@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import {
   CliUsageError,
+  flagBool,
   flagEnum,
   flagNonNegativeInt,
   flagString,
@@ -58,6 +59,10 @@ interface ArchivedTraceRecord {
   readonly title: string;
   readonly workflow: string;
   readonly status: string;
+  readonly aapVersion: string;
+  readonly componentVersion?: string;
+  readonly platform?: string;
+  readonly stopReason?: string;
   readonly recordedAt: string;
   readonly totalDurationMs: number;
   readonly retryCount: number;
@@ -65,6 +70,13 @@ interface ArchivedTraceRecord {
   readonly backupSwitchCount: number;
   readonly failedSteps: readonly { readonly key: string; readonly error: string }[];
   readonly backupFailures: readonly { readonly provider: string; readonly model: string; readonly error: string }[];
+}
+
+function normalizeAapVersion(value: unknown): string {
+  if (typeof value !== 'string') return 'legacy/unknown';
+  const trimmed = value.trim();
+  if (!trimmed || trimmed === 'unknown') return 'legacy/unknown';
+  return /^\d+\.\d+\.\d+/.test(trimmed) ? `v${trimmed}` : trimmed;
 }
 
 export function defaultTraceArchiveRoot(env: NodeJS.ProcessEnv = process.env): string {
@@ -75,6 +87,8 @@ export function defaultTraceArchiveRoot(env: NodeJS.ProcessEnv = process.env): s
 
 function classifyFailureReason(error: string): string {
   const lower = error.toLowerCase();
+  if (/sensitive_window_blocked|sensitive_blocked|blocked_sensitive|human_takeover/.test(lower)) return 'safety_guard_blocked';
+  if (/max_steps_reached|max_steps_or_incomplete|agent_turns_exhausted/.test(lower)) return 'step_or_turn_limit';
   if (/429|rate.?limit|quota|额度|限流/.test(lower)) return 'quota_or_rate_limit';
   if (/timeout|timed out|超时|etimedout/.test(lower)) return 'timeout';
   if (/budget/.test(lower)) return 'quota_or_rate_limit';
@@ -165,6 +179,14 @@ export async function readArchivedTraces(archiveRoot: string): Promise<ArchivedT
       }
     }
 
+    const aapObj = parsed.aap && typeof parsed.aap === 'object' && !Array.isArray(parsed.aap)
+      ? (parsed.aap as Record<string, unknown>)
+      : null;
+    const aapVersion = normalizeAapVersion(parsed.aapVersion ?? aapObj?.release ?? aapObj?.cliVersion);
+    const platform = typeof parsed.platform === 'string'
+      ? parsed.platform
+      : (typeof aapObj?.platform === 'string' ? aapObj.platform : undefined);
+
     records.push({
       file: filePath,
       runId: entry.name.replace(/\.json$/, ''),
@@ -172,6 +194,8 @@ export async function readArchivedTraces(archiveRoot: string): Promise<ArchivedT
       title,
       workflow,
       status,
+      aapVersion,
+      ...(platform ? { platform } : {}),
       recordedAt,
       totalDurationMs,
       retryCount,
@@ -185,6 +209,17 @@ export async function readArchivedTraces(archiveRoot: string): Promise<ArchivedT
   return records.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
 }
 
+export interface TraceVersionSummary {
+  readonly aapVersion: string;
+  readonly total: number;
+  readonly delivered: number;
+  readonly failed: number;
+  readonly successRate: number;
+  readonly avgDurationMs: number;
+  readonly p95DurationMs: number;
+  readonly totalRetries: number;
+}
+
 export interface TraceAnalysisReport {
   readonly archiveRoot: string;
   readonly windowDays: number | null;
@@ -194,6 +229,7 @@ export interface TraceAnalysisReport {
   readonly review: number;
   readonly rejected: number;
   readonly successRate: number;
+  readonly byVersion: readonly TraceVersionSummary[];
   readonly byWorkflow: readonly {
     readonly workflow: string;
     readonly total: number;
@@ -233,6 +269,38 @@ export function analyzeArchivedTraces(
   const rejected = records.filter(r => r.status === 'rejected').length;
   const completedTotal = delivered + failed + rejected;
   const successRate = completedTotal > 0 ? Math.round((delivered / completedTotal) * 1000) / 10 : 100;
+
+  const verMap = new Map<string, ArchivedTraceRecord[]>();
+  for (const r of records) {
+    const ver = r.aapVersion || 'legacy/unknown';
+    const list = verMap.get(ver) ?? [];
+    list.push(r);
+    verMap.set(ver, list);
+  }
+  const byVersion: TraceVersionSummary[] = [...verMap.entries()].map(([aapVersion, items]) => {
+    const d = items.filter(i => i.status === 'delivered').length;
+    const f = items.filter(i => i.status === 'failed').length;
+    const rj = items.filter(i => i.status === 'rejected').length;
+    const denom = d + f + rj;
+    const durations = items.map(i => i.totalDurationMs).filter(v => v > 0).sort((a, b) => a - b);
+    const avgDurationMs = durations.length > 0
+      ? Math.round(durations.reduce((s, v) => s + v, 0) / durations.length)
+      : 0;
+    return {
+      aapVersion,
+      total: items.length,
+      delivered: d,
+      failed: f,
+      successRate: denom > 0 ? Math.round((d / denom) * 1000) / 10 : 100,
+      avgDurationMs,
+      p95DurationMs: percentile(durations, 95),
+      totalRetries: items.reduce((s, i) => s + i.retryCount, 0),
+    };
+  }).sort((a, b) => {
+    if (a.aapVersion === 'legacy/unknown') return 1;
+    if (b.aapVersion === 'legacy/unknown') return -1;
+    return b.aapVersion.localeCompare(a.aapVersion, undefined, { numeric: true });
+  });
 
   const wfMap = new Map<string, ArchivedTraceRecord[]>();
   for (const r of records) {
@@ -357,6 +425,7 @@ export function analyzeArchivedTraces(
     review,
     rejected,
     successRate,
+    byVersion,
     byWorkflow,
     failureClusters,
     providerBackupFailures,
@@ -393,12 +462,22 @@ async function readMcpIndexTraces(
     if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
     const id = typeof item.traceId === 'string' ? item.traceId : '';
     if (!id) continue;
+    const stopReason = typeof item.stopReason === 'string' && item.stopReason.trim()
+      ? item.stopReason.trim()
+      : (item.blocked === 'sensitive'
+        ? 'sensitive_blocked'
+        : (typeof item.blocked === 'string' && item.blocked !== 'none' ? `blocked:${item.blocked}` : undefined));
+    const isSafetyGuardBlocked = stopReason === 'sensitive_blocked'
+      || item.blocked === 'sensitive'
+      || item.errorCode === 'SENSITIVE_WINDOW_BLOCKED';
     const rawStatus = typeof item.status === 'string'
       ? item.status
-      : (item.ok === true ? 'completed' : 'failed');
+      : (isSafetyGuardBlocked
+        ? 'blocked'
+        : (item.ok === true && item.completed !== false ? 'completed' : 'failed'));
     const normalizedStatus = rawStatus === 'completed' || rawStatus === 'ok' || rawStatus === 'delivered'
       ? 'delivered'
-      : 'failed';
+      : (rawStatus === 'blocked' ? 'rejected' : 'failed');
     const tool = typeof item.tool === 'string' ? item.tool : 'task';
     const summary = typeof item.goal === 'string'
       ? item.goal
@@ -408,7 +487,14 @@ async function readMcpIndexTraces(
       : (typeof item.error === 'string' && item.error.trim() ? item.error.trim() : '');
     const errText = typeof item.errorCode === 'string'
       ? `${item.errorCode}${errSummary ? `: ${errSummary}` : ''}`
-      : errSummary;
+      : (errSummary || (stopReason && normalizedStatus !== 'delivered' ? stopReason : ''));
+    const aapVersion = normalizeAapVersion(item.aapVersion ?? item.version);
+    const componentVersion = typeof item.componentVersion === 'string' && item.componentVersion.trim()
+      ? item.componentVersion.trim()
+      : undefined;
+    const platform = typeof item.platform === 'string' && item.platform.trim()
+      ? item.platform.trim()
+      : undefined;
     // 兼容三类 MCP 索引时间戳与耗时字段：Browser Use 写 time/elapsedMs，Computer Use 写 ts/totalMs，通用/测试写 at/durationMs
     const recordedAt = typeof item.at === 'string'
       ? item.at
@@ -429,12 +515,16 @@ async function readMcpIndexTraces(
       title: String(summary).slice(0, 120),
       workflow: `${workflowLabel}:${tool}`,
       status: normalizedStatus,
+      aapVersion,
+      ...(componentVersion ? { componentVersion } : {}),
+      ...(platform ? { platform } : {}),
+      ...(stopReason ? { stopReason } : {}),
       recordedAt,
       totalDurationMs: elapsedMs,
       retryCount: 0,
       deferCount: 0,
       backupSwitchCount: 0,
-      failedSteps: normalizedStatus === 'failed' && errText
+      failedSteps: normalizedStatus !== 'delivered' && errText
         ? [{ key: tool, error: errText }]
         : [],
       backupFailures: [],
@@ -474,6 +564,9 @@ export async function runTraceCommand(
   const archiveRoot = dirOverride ? resolve(dirOverride) : defaultTraceArchiveRoot(ctx.env);
   const workflowFilter = flagString(args, 'workflow');
   const statusFilter = flagString(args, 'status');
+  const aapVersionFilterRaw = flagString(args, 'aap-version') ?? flagString(args, 'version');
+  const aapVersionFilter = aapVersionFilterRaw ? normalizeAapVersion(aapVersionFilterRaw) : undefined;
+  const byVersionFlag = flagBool(args, 'by-version', false);
 
   let records: ArchivedTraceRecord[] = [];
   if (source === 'workflow' || source === 'all') {
@@ -485,14 +578,16 @@ export async function runTraceCommand(
   records.sort((a, b) => b.recordedAt.localeCompare(a.recordedAt));
   if (workflowFilter) records = records.filter(r => r.workflow === workflowFilter);
   if (statusFilter) records = records.filter(r => r.status === statusFilter);
+  if (aapVersionFilter) records = records.filter(r => r.aapVersion === aapVersionFilter);
 
   if (sub === 'list') {
     const limit = flagNonNegativeInt(args, 'limit', { max: 500 }) ?? 20;
     const sliced = limit > 0 ? records.slice(0, limit) : records;
     const table = renderTable(
-      ['任务 ID', '工作流', '状态', '耗时(s)', '重试', '降级', '时间'],
+      ['任务 ID', 'AAP版本', '工作流', '状态', '耗时(s)', '重试', '降级', '时间'],
       sliced.map(r => [
         shortId(r.taskId, 12),
+        r.aapVersion,
         r.workflow,
         r.status,
         r.totalDurationMs > 0 ? (r.totalDurationMs / 1000).toFixed(1) : '-',
@@ -520,9 +615,25 @@ export async function runTraceCommand(
     }
     const report = analyzeArchivedTraces(records, archiveRoot, days ?? null);
     const lines = [
-      `Trace 分析报告（目录：${report.archiveRoot}${report.windowDays ? `，近 ${report.windowDays} 天` : ''}）`,
-      `总计：${report.totalTraces} | 已交付 ${report.delivered} · 失败 ${report.failed} · 待验收 ${report.review} · 退回 ${report.rejected} | 成功率 ${report.successRate}%`,
+      `Trace 分析报告（目录：${report.archiveRoot}${report.windowDays ? `，近 ${report.windowDays} 天` : ''}${aapVersionFilter ? `，版本 ${aapVersionFilter}` : ''}）`,
+      `总计：${report.totalTraces} | 已交付 ${report.delivered} · 失败 ${report.failed} · 待验收 ${report.review} · 退回/拦截 ${report.rejected} | 成功率 ${report.successRate}%`,
     ];
+    if (report.byVersion.length > 0 && (byVersionFlag || report.byVersion.some(v => v.aapVersion !== 'legacy/unknown'))) {
+      lines.push('\n按 AAP 版本汇总：');
+      lines.push(renderTable(
+        ['AAP 版本', '总数', '交付', '失败', '成功率', '均耗(s)', 'P95(s)', '重试'],
+        report.byVersion.map(v => [
+          v.aapVersion,
+          String(v.total),
+          String(v.delivered),
+          String(v.failed),
+          `${v.successRate}%`,
+          (v.avgDurationMs / 1000).toFixed(1),
+          (v.p95DurationMs / 1000).toFixed(1),
+          String(v.totalRetries),
+        ]),
+      ));
+    }
     if (report.byWorkflow.length > 0) {
       lines.push('\n按工作流汇总：');
       lines.push(renderTable(

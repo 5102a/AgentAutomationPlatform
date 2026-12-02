@@ -1,7 +1,15 @@
 import { query } from '@anthropic-ai/claude-agent-sdk';
 import { browserTaskSystemPrompt } from './browser-task-prompt.mjs';
 import { readReplicaConflicts, resolveEffectiveParallel, runReadReplicas } from './browser-task-parallel.mjs';
-import { appendBrowserTraceIndex, browserFailure, createBrowserTrace, listBrowserTraces, readBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
+import {
+  appendBrowserTraceIndex,
+  browserFailure,
+  configureBrowserTraceMeta,
+  createBrowserTrace,
+  listBrowserTraces,
+  readBrowserTrace,
+  safeTraceUrl,
+} from './browser-task-recovery.mjs';
 import { failedBrowserTask, runBrowserTaskWithinDeadline, verifyDownloadArtifacts } from './browser-task-execution.mjs';
 import {
   buildBaseEnv,
@@ -18,7 +26,7 @@ import { createIsolatedStagehandBrowser } from './stagehand-isolated-browser.mjs
 import { readState } from './stagehand-native-state.mjs';
 import { probeNativeProvider } from './stagehand-native-client.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
-import { assertAllowedPage, selectReachableSession, selectSession } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, selectReachableSession, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { normalizeRecordVideo } from './screencast-recorder.mjs';
@@ -46,6 +54,15 @@ if (!claudeExecutable) throw new Error('Claude CLI executable not found. Configu
 const tools = ['snapshot', 'query', 'diagnostics', 'devtools', 'recording', 'guide', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const mcpVersion = JSON.parse(await readFile(path.join(root, 'mcp.json'), 'utf8')).version || '1.4.0';
+configureBrowserTraceMeta({
+  component: 'aap_browser_use',
+  componentVersion: mcpVersion,
+  extensionVersion: pairedStagehandVersion,
+});
+const cachedProviderProbe = createCachedProviderProbe(
+  candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
+  { negativeTtlMs: 30_000 },
+);
 const serverName = new URL(import.meta.url).searchParams.get('names') === 'canonical' ? 'aap_browser_use' : 'browser_task';
 const server = new McpServer({
   name: serverName, version: mcpVersion,
@@ -258,7 +275,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
       // 就直接报 AUTH_OR_PROFILE_REQUIRED，而另一个 Profile 明明可用。
       const choice = await selectReachableSession(
         args.startUrl, lane.urlPrefixes ? 'existing' : args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [], [],
-        candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
+        cachedProviderProbe,
       );
       selected = choice.session;
       fellBackFrom = choice.fellBackFrom;
@@ -373,7 +390,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       // 而不是让整条任务以 AUTH_OR_PROFILE_REQUIRED 失败。显式点名 provider 时不回退。
       const choice = await selectReachableSession(
         startUrl, session, provider, latestConfig.browserProviders ?? [], [],
-        candidate => probeNativeProvider({ ...candidate, configFile }).then(result => result.reachable),
+        cachedProviderProbe,
       );
       selected = choice.session;
       if (choice.fellBackFrom) {
@@ -381,6 +398,19 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       }
     }
   } catch {
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        tool: 'browser_task',
+        ok: false,
+        elapsedMs: Math.round(performance.now() - started),
+        provider: provider ?? session ?? 'auto',
+        url: safeTraceUrl(startUrl),
+        errorCode: 'PROFILE_UNAVAILABLE',
+        errorSummary: 'The requested paired browser profile is unavailable for this origin.',
+      }).catch(() => {});
+      trace.markIndexed?.();
+    }
     return profileUnavailable(trace?.id);
   }
 
@@ -479,6 +509,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const existing = selected ? {
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: selected.origins, startUrl,
       configFile, keepOpen, guard,
+      deadlineAt: startedAt + budget.budgetMs,
+      budgetMs: budget.budgetMs,
       screenshotDir: resolvedScreenshotDir,
       downloadDir: resolvedDownloadDir,
       exportDownloadLinks: Boolean(downloadDir?.trim()),
@@ -712,6 +744,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         browserActions: actions,
         ...(diagnosticsCounts && { diagnosticsCounts }),
       }).catch(() => {});
+      trace.markIndexed?.();
     }
     return { content, structuredContent: output };
   } catch (error) {
@@ -720,7 +753,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       : `Browser task cancelled or timed out (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`;
     const message = signal.aborted ? abortMessage : String(error.message || error);
     const tabCleanup = await browser?.finish(signal.aborted).catch(() => ({ status: 'unverified' }));
-    const auth = /pairing|not paired|profile.*mismatch|native messaging|unauthorized|extension is not|stagehand is offline|credential missing|invalid api key/i.test(message);
+    const authRedirect = /AUTH_REDIRECT_REQUIRED:/i.test(message);
+    const auth = !authRedirect && /pairing|not paired|profile.*mismatch|native messaging|unauthorized|extension is not|stagehand is offline|credential missing|invalid api key/i.test(message);
     // 轮次耗尽和时间耗尽都会让任务停在"差一点就完成"，但补救方式完全不同：
     // 轮次用完可以续跑，时间用完只能缩小目标。必须让调用方区分。
     const turnsExhausted = /maximum number of turns/i.test(message);
@@ -735,7 +769,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     // 调用方看不到"原样重试没用"这个关键差异，于是在永久失效的标签页上反复重试。这里透传真实原因。
     const infrastructureError = !signal.aborted && (actionError?.code === 'TASK_TAB_DETACHED' || actionError?.code === 'EXTENSION_UNRESPONSIVE')
       ? actionError : null;
-    const failure = !signal.aborted && (actionError?.stage === 'target' || ['WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'DOWNLOAD_REDIRECT_BLOCKED'].includes(actionError?.code)) ? actionError
+    const failure = !signal.aborted && (actionError?.stage === 'target' || ['WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'DOWNLOAD_REDIRECT_BLOCKED', 'USER_ACCESS_REQUIRED'].includes(actionError?.code)) ? actionError
       : infrastructureError
         ? infrastructureError
         : !signal.aborted && error?.code === 'LANE_RUNTIME_UNAVAILABLE'
@@ -744,6 +778,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       : !signal.aborted && error?.code === 'DOWNLOAD_ARTIFACT_UNVERIFIED'
         ? browserFailure(error.code, 'browser', message, 'human',
           'Check Chrome’s download history for this task and verify the actual file location before repeating the download.', 'unknown')
+      : authRedirect ? browserFailure('USER_ACCESS_REQUIRED', 'access', message.replace(/^.*AUTH_REDIRECT_REQUIRED:\s*/i, ''),
+        'human', 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.')
       : blocked ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
         'human', gateMessages[blocked])
       : auth ? browserFailure('AUTH_OR_PROFILE_REQUIRED', stage, 'The browser or model session requires login, valid credentials or pairing.',
@@ -777,6 +813,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         ...(errorSummary && { errorSummary }),
         stage,
       }).catch(() => {});
+      trace.markIndexed?.();
     }
     const artifacts = browser?.downloadArtifacts?.() ?? [];
     return failedBrowserTask(failure, trace?.id, { tabCleanup, budget, ...(artifacts.length > 0 && { downloadArtifacts: artifacts }) });

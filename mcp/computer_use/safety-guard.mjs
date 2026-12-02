@@ -65,6 +65,31 @@ export function checkWindowGuard(windowSnapshot, { targetApp, targetWindowId } =
   }
 
   if (targetWindowId !== undefined && focused && focused.windowId !== targetWindowId) {
+    // 同 PID 或同应用名的子窗口/弹窗/Sheet 切换（例如 macOS 保存框、模态弹窗、同应用多标签窗）
+    // 属于同一应用上下文内流转，不误杀为 TARGET_WINDOW_CHANGED；敏感弹窗已在上一步拦截。
+    const samePid = typeof target?.pid === 'number' && target.pid > 0 && focused.pid === target.pid;
+    const targetAppNorm = (target?.appName || '').trim().toLowerCase();
+    const focusedAppNorm = (focused.appName || '').trim().toLowerCase();
+    const sameAppName = Boolean(targetAppNorm && focusedAppNorm && targetAppNorm === focusedAppNorm);
+    let matchesAllowedApp = true;
+    if (targetApp) {
+      const allowedList = Array.isArray(targetApp) ? targetApp : [targetApp];
+      matchesAllowedApp = allowedList.some(item => {
+        const wanted = String(item || '').trim().toLowerCase();
+        return wanted && (focusedAppNorm === wanted || focusedAppNorm.includes(wanted));
+      });
+    }
+    if ((samePid || sameAppName) && matchesAllowedApp) {
+      return {
+        ok: true,
+        focused,
+        windowTransition: {
+          from: targetWindowId,
+          to: focused.windowId,
+          reason: samePid ? 'same_pid_window' : 'same_app_window',
+        },
+      };
+    }
     return {
       ok: false,
       code: 'TARGET_WINDOW_CHANGED',

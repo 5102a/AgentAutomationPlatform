@@ -62,3 +62,13 @@ Windows 上的 Doctor 可自动识别 T3 Code 桌面版生成的 `t3.cmd`。Wind
 ## AAP v0.1.75 三权分立与高并发工厂交付
 
 候选包含 CLI `0.1.75`、AAP 产品 Skill `1.9.0` 与新增产品研发 Skill `product-delivery` `1.0.0`。新增 L3 物理上下文投影（`upstreamProjection`: `full` / `contract_only` / `blind_diff`）、独立红队阶段（`redteam`）与目录硬隔离（`pathGuard`: `tests_only` / `source_only`）、无证据不得否决门禁（`requireP0Evidence`）、无限算力路由策略（`AAP_ROUTING_POLICY=unlimited_quality`）、动态运行槽位池（`aap slot`）、持久化并发合流队列（`aap merge-queue` / `aap deliver --integrate --merge-queue`）与一屏决策收件箱（`aap inbox` `decisionCards`）；新增 L2 三权分立工作流（`agent.separation-delivery.v1` / `agent.frontend-delivery.v1` / `agent.backend-delivery.v1`）、蜂群第 4 路奥卡姆反过度设计评审（`swarm.review.simplicity`）与 6 类 `aap deliver init` 模板；更新引擎、能力发现、发布打包与 Harness 守卫全量适配多 Skill 扫描。本轮在 Windows + Node 26.13.1 验证 `build`、`check`、`check:docs`、`check:harness`、打包校验与非 PG 全量单元测试全部通过；隔离 PostgreSQL 依赖用例留待带库环境复验。
+
+## AAP v0.1.76 跨端 Trace 版本化与全链路可靠性优化
+
+基于 Windows、macOS 与 Linux `cn-devbox` 三端全量历史 Trace 归因分析落地通用优化，候选包含 CLI `0.1.76`、Browser Use MCP `1.4.30`、Computer Use MCP `1.3.6` 与 AAP 产品 Skill `1.9.1`。
+
+- **Trace 版本打标与可观测性治理**：新增统一运行时版本解析器（`mcp/shared/aap-version.mjs` 与 `src/execution/trace-archive.ts`），在 Workflow Dev Archive、Browser MCP 与 Computer Use MCP 三条轨迹链路的首事件与 `index.jsonl` 自动写入 `aapVersion` / `componentVersion` / `platform`；`aap trace list/analyze` 新增 `--aap-version` 筛选、`--by-version` 版本趋势汇总与 `safety_guard_blocked` 分类；修复 `SK_KEY` 正则缺词边界导致 `"aap-task-trace-v2"` 误脱敏为 `"aap-ta[REDACTED]"` 的缺陷；补齐 Browser/Desktop `finally` 兜底索引与显式 `stopReason`；Fastify 使用 `LogController` 对高频只读轮询 GET 200 降噪（消除 `api.log` 膨胀）并在 `scripts/windows.pyw` 新增 20MB×3 日志轮转。
+- **Browser Use MCP 提效**：`run` 支持无歧义组合 `url`/`follow`/`history`/`actions` 搭配 `wait` 单次执行；0 派发快照失效（`TARGET_IDENTITY_CHANGED`）与 `WAIT_TIMEOUT` 自动附带最新页面快照减少冗余轮次；剩余预算低于 20% 注入时间预算预警；新增 `provider.authOrigins` 与企业 SSO 跳转放行/识别（`AUTH_REDIRECT_REQUIRED` → `USER_ACCESS_REQUIRED`）；新增 30s 负缓存 Provider 探活熔断（消除离线 Profile 重复探测）与预派发拒收账本 `not_dispatched` 清理（防僵尸 `dispatching`）。
+- **Computer Use MCP 跨端体验优化**：`checkWindowGuard` 在保持 `SENSITIVE_WINDOW_BLOCKED` 红线前提下放行同 PID/同应用子窗口与 Sheet 切换（修复 macOS `TARGET_WINDOW_CHANGED` 误杀）；`act_batch` 中途失败汇报精确已执行/剩余步骤并附最新观测；连续无变化或重复无效点击自动升级高清晰度捕获并引导切换 A11y/快捷键。
+- **Workflow 引擎稳健性**：`aap run` 派单前执行 `verifyDispatchPreflight` 校验本机 Git `baseCommit` 可达性；`t3-delivery.ts` 新增连续相同错误指纹熔断（3 次即切备/止损）与总重入硬上限；只读阶段隔离工作树忽略 `.DS_Store` / `Thumbs.db` / `.tsbuildinfo` 等无害临时文件并在报错中列出精确脏文件清单。
+

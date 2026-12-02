@@ -248,7 +248,7 @@ export function createStagehandPairedBrowser(config, signal) {
   }, handle(async (page, { full = false }, { preUrl }) => {
     const snap = await takeSnapshot(page, full, preUrl);
     toolTimings.push({ tool: 'snapshot', totalMs: snap.ms, snapshotChars: snap.formattedTree.length });
-    return text('URL: ' + snap.url + '\n\n' + snap.formattedTree);
+    return text(`${budgetWarningPrefix()}URL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'snapshot'));
 
   server.registerTool('query', {
@@ -518,8 +518,67 @@ export function createStagehandPairedBrowser(config, signal) {
     return { url, formattedTree: formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap), ms: Math.round(performance.now() - t0) };
   }
 
+  function budgetWarningPrefix() {
+    if (!Number.isFinite(config.deadlineAt) || !Number.isFinite(config.budgetMs)) return '';
+    const remainingMs = config.deadlineAt - Date.now();
+    const warnThresholdMs = Math.max(15_000, Math.round(config.budgetMs * 0.2));
+    if (remainingMs > 0 && remainingMs <= warnThresholdMs) {
+      const secs = Math.max(1, Math.round(remainingMs / 1000));
+      return `[TIME BUDGET WARNING: ~${secs}s remaining — stop new exploration and return your verified JSON answer now.]\n`;
+    }
+    return '';
+  }
+
+  async function executeWaitCondition(page, wait) {
+    const waitBudget = wait.timeoutMs ?? 10_000;
+    const deadline = Date.now() + waitBudget;
+    if (wait.ms && !wait.text && !wait.textGone && !wait.selector) {
+      await delay(wait.ms, undefined, { signal });
+      return;
+    }
+    let matched = false;
+    while (Date.now() <= deadline) {
+      signal.throwIfAborted();
+      const result = await page.evaluate(({ textNeedle, goneNeedle, sel }) => {
+        if (sel) {
+          let el;
+          try { el = document.querySelector(sel); }
+          catch { return 'invalid_selector'; }
+          if (!el || getComputedStyle(el).visibility !== 'visible') return false;
+          const r = el.getBoundingClientRect();
+          if (r.width === 0 || r.height === 0) return false;
+        }
+        const bodyText = document.body?.innerText || '';
+        return (!textNeedle || bodyText.includes(textNeedle)) && (!goneNeedle || !bodyText.includes(goneNeedle));
+      }, { textNeedle: wait.text || '', goneNeedle: wait.textGone || '', sel: wait.selector || '' }).catch(() => false);
+      if (result === 'invalid_selector') throw new Error('INVALID_WAIT_SELECTOR: Provide a valid CSS selector for wait.selector.');
+      if (result) { matched = true; break; }
+      await delay(200, undefined, { signal });
+    }
+    if (!matched) {
+      const waited = waitBudget >= 1000 ? `${Math.round(waitBudget / 1000)}s` : `${waitBudget}ms`;
+      const conditions = [
+        wait.text && `text to appear: ${JSON.stringify(String(wait.text).slice(0, 80))}`,
+        wait.textGone && `text to disappear: ${JSON.stringify(String(wait.textGone).slice(0, 80))}`,
+        wait.selector && `selector to be visible: ${JSON.stringify(String(wait.selector).slice(0, 120))}`,
+      ].filter(Boolean).join(' AND ');
+      const observedUrl = await currentUrl(page).catch(() => '');
+      const freshSnap = await takeSnapshot(page).catch(() => null);
+      const snapAppendix = freshSnap
+        ? `\n\nCurrent page snapshot (${freshSnap.url}):\n${freshSnap.formattedTree.slice(0, 2500)}`
+        : '';
+      throw new Error(`WAIT_TIMEOUT: waited ${waited} for ${conditions || 'the condition'}, but it never became true on ${observedUrl || 'the current page'}. Use the current page state below instead of blind waiting.${snapAppendix}`);
+    }
+  }
+
+  async function staleSnapshotError(page, headline) {
+    const fresh = await takeSnapshot(page).catch(() => null);
+    if (!fresh) return new Error(`${headline} Take a fresh snapshot.`);
+    return new Error(`${headline} Fresh snapshot attached below — retry directly with these updated IDs:\nURL: ${fresh.url}\n\n${fresh.formattedTree}`);
+  }
+
   server.registerTool('run', {
-    description: 'Provide exactly one top-level operation per call. Save an observed same-origin download link by ID with download (small files, explicit task downloadDir), or navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload). Returns a fresh snapshot.',
+    description: 'Provide one primary top-level operation per call (url, follow, download, history, wait, tab, dialog, or actions). You may optionally combine wait with url, follow, history, or actions in the same call to wait immediately after that operation. Save an observed same-origin download link by ID with download (small files, explicit task downloadDir), or navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload). Returns a fresh snapshot.',
     inputSchema: {
       url: z.url({ protocol: /^https?$/ }).optional(),
       follow: z.string().max(60).optional().describe('ID of an observed link to open in this task tab for read-only navigation.'),
@@ -547,8 +606,12 @@ export function createStagehandPairedBrowser(config, signal) {
     },
   }, handle(async (page, { url, follow, download, history, wait, tab, dialog, actions }, { preUrl }) => {
     const t0 = performance.now();
-    if ([url, follow, download, history, wait, tab, dialog, actions].filter(value => value !== undefined).length !== 1) {
-      throw new Error('Provide exactly one of url, follow, download, history, wait, tab, dialog or actions.');
+    const primaryCount = [url, follow, download, history, tab, dialog, actions].filter(value => value !== undefined).length;
+    const waitOnly = primaryCount === 0 && wait !== undefined;
+    const waitWithSupportedPrimary = wait !== undefined && primaryCount === 1
+      && (url !== undefined || follow !== undefined || history !== undefined || actions !== undefined);
+    if (!(primaryCount === 1 && wait === undefined) && !waitOnly && !waitWithSupportedPrimary) {
+      throw new Error('PRE_DISPATCH_REJECTED (0 actions dispatched): Provide exactly one of url, follow, download, history, wait, tab, dialog or actions (or pair wait with one of url/follow/history/actions).');
     }
     if (download !== undefined) {
       const id = normalizeSnapshotId(download);
@@ -597,53 +660,12 @@ export function createStagehandPairedBrowser(config, signal) {
       toolTimings.push({ tool: 'run', mode: 'tab:switch', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
       return text(`Switched to tab ${switched.tabId} (${snap.url})\n\n${snap.formattedTree}`);
     }
-    if (wait !== undefined) {
-      const waitBudget = wait.timeoutMs ?? 10_000;
-      const deadline = Date.now() + waitBudget;
-      if (wait.ms && !wait.text && !wait.textGone && !wait.selector) {
-        await delay(wait.ms, undefined, { signal });
-      } else {
-        let matched = false;
-        while (Date.now() <= deadline) {
-          signal.throwIfAborted();
-          const result = await page.evaluate(({ textNeedle, goneNeedle, sel }) => {
-            if (sel) {
-              let el;
-              try { el = document.querySelector(sel); }
-              catch { return 'invalid_selector'; }
-              if (!el || getComputedStyle(el).visibility !== 'visible') return false;
-              const r = el.getBoundingClientRect();
-              if (r.width === 0 || r.height === 0) return false;
-            }
-            const bodyText = document.body?.innerText || '';
-            return (!textNeedle || bodyText.includes(textNeedle)) && (!goneNeedle || !bodyText.includes(goneNeedle));
-          }, { textNeedle: wait.text || '', goneNeedle: wait.textGone || '', sel: wait.selector || '' }).catch(() => false);
-          if (result === 'invalid_selector') throw new Error('INVALID_WAIT_SELECTOR: Provide a valid CSS selector for wait.selector.');
-          if (result) { matched = true; break; }
-          await delay(200, undefined, { signal });
-        }
-        if (!matched) {
-          // 说清楚"哪个条件、等了多久、现在页面上是什么"，Agent 才能判断是继续等、
-          // 换个选择器，还是这条路径根本走不通。只说"没匹配"等于让它盲目重试。
-          const waited = waitBudget >= 1000 ? `${Math.round(waitBudget / 1000)}s` : `${waitBudget}ms`;
-          const conditions = [
-            wait.text && `text to appear: ${JSON.stringify(String(wait.text).slice(0, 80))}`,
-            wait.textGone && `text to disappear: ${JSON.stringify(String(wait.textGone).slice(0, 80))}`,
-            wait.selector && `selector to be visible: ${JSON.stringify(String(wait.selector).slice(0, 120))}`,
-          ].filter(Boolean).join(' AND ');
-          // 这里曾写 const currentUrl = await currentUrl(page)：
-          // 同名声明在同一作用域内会遮蔽外层函数，右侧求值时变量仍处于
-          // 暂时性死区，必然抛 "Cannot access 'currentUrl' before initialization"。
-          // 也就是说 WAIT_TIMEOUT 这条诊断路径从来没成功输出过，
-          // 调用方看到的始终是一个莫名的 TDZ 错误，而不是"等什么条件超时了"。
-          const observedUrl = await currentUrl(page).catch(() => '');
-          throw new Error(`WAIT_TIMEOUT: waited ${waited} for ${conditions || 'the condition'}, but it never became true on ${observedUrl || 'the current page'}. Re-read the page before waiting again; the flow may have gone down a different path.`);
-        }
-      }
+    if (waitOnly) {
+      await executeWaitCondition(page, wait);
       const snap = await takeSnapshot(page);
       const sideEvents = await formatRecentSideEvents();
       toolTimings.push({ tool: 'run', mode: 'wait', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
-      return text(`${sideEvents}Wait condition satisfied.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
+      return text(`${budgetWarningPrefix()}${sideEvents}Wait condition satisfied.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
     }
     if (history !== undefined) {
       latest = undefined;
@@ -653,14 +675,15 @@ export function createStagehandPairedBrowser(config, signal) {
       await new Promise(resolve => setTimeout(resolve, 450));
       const newUrl = await currentUrl(page);
       assertAllowedPage(newUrl, config.origins);
+      if (wait !== undefined) await executeWaitCondition(page, wait);
       const snap = await takeSnapshot(page);
       const sideEvents = await formatRecentSideEvents();
-      toolTimings.push({ tool: 'run', mode: `history:${history}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length });
-      return text(`${sideEvents}History ${history} -> ${snap.url}\n\n${snap.formattedTree}`);
+      toolTimings.push({ tool: 'run', mode: wait ? `history:${history}+wait` : `history:${history}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length });
+      return text(`${budgetWarningPrefix()}${sideEvents}History ${history}${wait ? ' + wait' : ''} -> ${snap.url}\n\n${snap.formattedTree}`);
     }
     if (follow !== undefined) {
       url = await resolvePairedLink(page, latest, normalizeSnapshotId(follow), config.origins);
-      if (!url) throw new Error('That ID is not a current authorized page link. Read the current page or use the appropriate UI action.');
+      if (!url) throw await staleSnapshotError(page, 'TARGET_IDENTITY_CHANGED (0 actions dispatched): That ID is not a current authorized page link.');
     }
     if (url) {
       if (new URL(url).username || new URL(url).password) throw new Error('URL credentials are not accepted.');
@@ -674,14 +697,15 @@ export function createStagehandPairedBrowser(config, signal) {
       const tNavigation = performance.now();
       if (follow !== undefined) await waitForPairedNavigation(page, previousUrl, true, config.origins, signal);
       const navigationWaitMs = Math.round(performance.now() - tNavigation);
+      if (wait !== undefined) await executeWaitCondition(page, wait);
       const snap = await takeSnapshot(page);
       const sideEvents = await formatRecentSideEvents();
-      toolTimings.push({ tool: 'run', mode: follow === undefined ? 'url' : 'follow', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length, navigationWaitMs });
-      return text(`${sideEvents}Navigated to ${snap.url}\n\n${snap.formattedTree}`);
+      toolTimings.push({ tool: 'run', mode: `${follow === undefined ? 'url' : 'follow'}${wait ? '+wait' : ''}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length, navigationWaitMs });
+      return text(`${budgetWarningPrefix()}${sideEvents}Navigated to ${snap.url}${wait ? ' (wait satisfied)' : ''}\n\n${snap.formattedTree}`);
     }
     const startPageUrl = await currentUrl(page);
     if (!latest || latest.url !== startPageUrl) {
-      throw new Error('TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot is missing or stale. Take a new snapshot.');
+      throw await staleSnapshotError(page, 'TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot is missing or stale.');
     }
     // "keys" 不针对任何元素，只往当前焦点派发按键，因此不需要快照 ID。
     // 必须先于下面的 XPath 解析把它挑出来——否则会因为缺 id 直接报
@@ -703,23 +727,29 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     actions = actions.filter(action => action.op !== 'keys');
     if (!actions.length) {
+      if (wait !== undefined) await executeWaitCondition(page, wait);
       const snap = await takeSnapshot(page);
-      toolTimings.push({ tool: 'run', mode: 'keys', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
-      return text(`Pressed ${executed} key(s) on the focused element.\n\n${snap.formattedTree}`);
+      toolTimings.push({ tool: 'run', mode: wait ? 'keys+wait' : 'keys', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
+      return text(`${budgetWarningPrefix()}Pressed ${executed} key(s) on the focused element${wait ? ' (wait satisfied)' : ''}.\n\n${snap.formattedTree}`);
     }
-    const resolvedXPaths = actions.map(action => {
+    const resolvedXPaths = [];
+    for (const action of actions) {
       const id = normalizeSnapshotId(action.id);
       const xpath = Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
-      if (!xpath) throw new Error(`TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot ID "${action.id}" is missing or stale. Copy the exact ID text inside brackets from the latest snapshot (e.g. "[0-25]" -> "0-25"); do not strip prefixes. Take a new snapshot if needed.`);
+      if (!xpath) {
+        throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot ID "${action.id}" is missing or stale. Copy the exact ID text inside brackets from the latest snapshot (e.g. "[0-25]" -> "0-25"); do not strip prefixes.`);
+      }
       let targetXpath;
       if (action.op === 'drag') {
         const tid = normalizeSnapshotId(action.targetId);
         const dest = Object.hasOwn(latest.ids, tid) ? latest.ids[tid] : undefined;
-        if (!dest) throw new Error(`TARGET_IDENTITY_CHANGED (0 actions dispatched): Drag target ID "${action.targetId}" is missing or stale. Take a new snapshot.`);
+        if (!dest) {
+          throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (0 actions dispatched): Drag target ID "${action.targetId}" is missing or stale.`);
+        }
         targetXpath = targetXPath(dest);
       }
-      return { xpath: targetXPath(xpath), targetXpath, link: latest.links?.[id], identity: latest.identities[targetXPath(xpath)] };
-    });
+      resolvedXPaths.push({ xpath: targetXPath(xpath), targetXpath, link: latest.links?.[id], identity: latest.identities[targetXPath(xpath)] });
+    }
     if (config.exportDownloadLinks) {
       for (const [index, action] of actions.entries()) {
         if (action.op !== 'click') continue;
@@ -789,6 +819,9 @@ export function createStagehandPairedBrowser(config, signal) {
         randomUUID(), selector => page.deepLocator(selector));
       if (outcome === 'stale' || outcome === 'partial') {
         const dispatched = executed + Number(outcome === 'partial');
+        if (dispatched === 0) {
+          throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot ID "${action.id}" no longer matches its business target.`);
+        }
         throw new Error(`TARGET_IDENTITY_CHANGED (${dispatched} actions dispatched): Snapshot ID "${action.id}" no longer matches its business target. Take a fresh snapshot.`);
       }
       if (outcome !== 'ok') throw new Error(`TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is disabled, covered or unavailable. Take a fresh snapshot.`);
@@ -819,11 +852,12 @@ export function createStagehandPairedBrowser(config, signal) {
         break;
       }
     }
+    if (wait !== undefined) await executeWaitCondition(page, wait);
     const snap = await takeSnapshot(page);
     const sideEvents = await formatRecentSideEvents();
     toolTimings.push({
       tool: 'run',
-      mode: 'actions',
+      mode: wait ? 'actions+wait' : 'actions',
       count: executed,
       totalMs: Math.round(performance.now() - t0),
       snapshotMs: snap.ms,
@@ -831,7 +865,7 @@ export function createStagehandPairedBrowser(config, signal) {
       navigationWaitMs,
     });
     const note = navigatedMidBatch ? ` (stopped early after navigation to ${snap.url})` : '';
-    return text(`${sideEvents}Executed ${executed}/${actions.length} action(s)${note}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
+    return text(`${budgetWarningPrefix()}${sideEvents}Executed ${executed}/${actions.length} action(s)${note}${wait ? ' + wait satisfied' : ''}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'run'));
 
   registerPairedGuideTool({

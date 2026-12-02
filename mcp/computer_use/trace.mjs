@@ -1,9 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import { appendFile, mkdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
+import { getCachedAapRuntimeVersion } from '../shared/aap-version.mjs';
 import { readTailJsonlEntries } from '../shared/trace-index.mjs';
 
 const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
+
+let configuredDesktopTraceMeta = { component: 'aap_computer_use' };
+
+export function configureDesktopTraceMeta(meta = {}) {
+  configuredDesktopTraceMeta = { component: 'aap_computer_use', ...meta };
+}
+
+function desktopTraceVersionFields(overrides = {}) {
+  const runtime = getCachedAapRuntimeVersion(configuredDesktopTraceMeta);
+  return {
+    aapVersion: overrides.aapVersion ?? runtime.aapVersion,
+    ...(overrides.componentVersion ?? runtime.componentVersion
+      ? { componentVersion: overrides.componentVersion ?? runtime.componentVersion }
+      : {}),
+    ...(overrides.gitSha ?? runtime.gitSha ? { gitSha: overrides.gitSha ?? runtime.gitSha } : {}),
+    platform: overrides.platform ?? runtime.platform,
+  };
+}
 
 /**
  * 从脱敏事件流实时聚合耗时拆解、步骤次数、定位命中方式与最慢步骤（Top 3），
@@ -113,21 +132,28 @@ export function summarizeTraceEvents(events) {
   };
 }
 
-export async function createDesktopTrace(traceRoot) {
+export async function createDesktopTrace(traceRoot, meta = {}) {
   await mkdir(traceRoot, { recursive: true });
   const id = `cu_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const file = path.join(traceRoot, `${id}.jsonl`);
   const recordedEvents = [];
+  const versionFields = { ...desktopTraceVersionFields(meta), ...meta };
+  let indexed = false;
+  let stampedFirstEvent = false;
 
   return {
     id,
     file,
+    markIndexed: () => { indexed = true; },
+    isIndexed: () => indexed,
     async record(event, data = {}) {
       const entry = {
         ts: new Date().toISOString(),
         event,
+        ...(!stampedFirstEvent ? versionFields : {}),
         ...data,
       };
+      stampedFirstEvent = true;
       recordedEvents.push(entry);
       await appendFile(file, JSON.stringify(entry) + '\n', 'utf8');
     },
@@ -142,7 +168,7 @@ export async function createDesktopTrace(traceRoot) {
 export async function appendDesktopTraceIndex(traceRoot, entry) {
   await mkdir(traceRoot, { recursive: true });
   const indexPath = path.join(traceRoot, 'index.jsonl');
-  await appendFile(indexPath, JSON.stringify({ ts: new Date().toISOString(), ...entry }) + '\n', 'utf8');
+  await appendFile(indexPath, JSON.stringify({ ts: new Date().toISOString(), ...desktopTraceVersionFields(entry), ...entry }) + '\n', 'utf8');
 }
 
 export async function listDesktopTraces(traceRoot, { limit = 20, tool, onlyFailed = false } = {}) {

@@ -368,19 +368,43 @@ export function codeDeliveryCapabilities(options: {
         deliveryAttempt: nextAttempt,
       };
     };
+    const normalizeErrorFingerprint = (raw: string): string => raw
+      .replace(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, '<uuid>')
+      .replace(/\b[0-9a-f]{40}\b/gi, '<sha>')
+      .replace(/\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z/g, '<ts>')
+      .replace(/\b\d+(?:ms|s)\b/g, '<dur>')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 160);
+    const maxIdenticalErrorStreak = 3;
     const escalateOnUnknown = async (reason: string): Promise<JsonObject> => {
       const unknownCount = (attempt.unknownCount ?? 0) + 1;
+      const fp = normalizeErrorFingerprint(reason);
+      const identicalErrorStreak = attempt.lastErrorFingerprint === fp
+        ? (attempt.identicalErrorStreak ?? 1) + 1
+        : 1;
+      if (identicalErrorStreak >= maxIdenticalErrorStreak && unknownCount < maxUnknownReconciles) {
+        const streakReason = `T3 会话连续 ${identicalErrorStreak} 次出现相同错误指纹（熔断防空转）：${reason}`;
+        const switched = await failoverToNextBackup(streakReason);
+        if (switched) return switched;
+        throw new Error(`${streakReason}，已终止并上升。`);
+      }
       if (unknownCount >= maxUnknownReconciles) {
         const switched = await failoverToNextBackup(`T3 会话连续 ${unknownCount} 次无法确认状态：${reason}`);
         if (switched) return switched;
         throw new Error(`T3 会话连续 ${unknownCount} 次无法确认状态，已终止并上升：${reason}`);
       }
-      return reconciling(reason, { unknownCount });
+      return reconciling(reason, { unknownCount, lastErrorFingerprint: fp, identicalErrorStreak });
     };
-    // P2 墙钟看门狗前置检查：同时覆盖已启动 threadId 与无 threadId 反复重入超过上限的场景，防止租约重入风暴（如 73 次空转）
+    // P2 墙钟看门狗与总重入硬上限：
+    // 1) 无 threadId 反复重入超过 40 次直接熔断；
+    // 2) 无论是否已建 threadId，单阶段总 attempt 超过 45 次直接熔断（防止 73 次空转风暴）。
     const maxStageReentries = 40;
-    if (claim.attempt > maxStageReentries && !attempt.threadId) {
-      const stormReason = `阶段 ${claim.key} 在未建立 T3 会话的情况下重入 ${claim.attempt} 次（超过上限 ${maxStageReentries}）`;
+    const maxTotalStageAttempts = 45;
+    if ((claim.attempt > maxStageReentries && !attempt.threadId) || claim.attempt > maxTotalStageAttempts) {
+      const stormReason = !attempt.threadId
+        ? `阶段 ${claim.key} 在未建立 T3 会话的情况下重入 ${claim.attempt} 次（超过上限 ${maxStageReentries}）`
+        : `阶段 ${claim.key} 累计执行重入 ${claim.attempt} 次（超过硬上限 ${maxTotalStageAttempts}）`;
       const switched = await failoverToNextBackup(stormReason);
       if (switched) return switched;
       throw new Error(`${stormReason}，已熔断并上升。`);
@@ -665,9 +689,25 @@ export function codeDeliveryCapabilities(options: {
     }
     const currentStatus = () => runGit(worktree, ['status', '--porcelain', '--untracked-files=all', '--', '.',
       ':(exclude)' + inputName, ':(exclude)' + outputName,
+      ':(exclude).DS_Store', ':(exclude)**/.DS_Store', ':(exclude)Thumbs.db',
+      ':(exclude)__pycache__/**', ':(exclude).pytest_cache/**',
+      ':(exclude).tsbuildinfo', ':(exclude)**/*.tsbuildinfo',
       ...(node?.t3.singleAgentPolicy ? [':(exclude)' + policyFile] : [])], { signal });
     const head = await runGit(worktree, ['rev-parse', 'HEAD'], { signal });
-    if (await currentStatus() || (!writesCommit && head !== base)) throw new Error('阶段结束时隔离工作树含非预期改动。');
+    const dirtyStatus = await currentStatus();
+    if (dirtyStatus || (!writesCommit && head !== base)) {
+      const reasons: string[] = [];
+      if (dirtyStatus) {
+        const files = dirtyStatus.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        const preview = files.slice(0, 10).join(', ');
+        const suffix = files.length > 10 ? ` 等共 ${files.length} 项` : '';
+        reasons.push(`脏文件：${preview}${suffix}`);
+      }
+      if (!writesCommit && head !== base) {
+        reasons.push(`只读阶段 HEAD 漂移：${base.slice(0, 10)} -> ${head.slice(0, 10)}`);
+      }
+      throw new Error(`阶段结束时隔离工作树含非预期改动（${reasons.join('；')}）。`);
+    }
     const activeT3 = t3Chain[activeBackupIndex];
     if (activeT3?.quotaTier) {
       await recordQuotaUsage({

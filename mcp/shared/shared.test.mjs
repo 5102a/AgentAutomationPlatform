@@ -3,6 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { clearAapRuntimeVersionCache, getCachedAapRuntimeVersion, resolveAapRuntimeVersion } from './aap-version.mjs';
 import { resolveSharedGatewayAuthToken } from './gateway-auth.mjs';
 import { readTailJsonlEntries } from './trace-index.mjs';
 import { buildFrameDurations, resolveUniformSpeed } from './video-encoder.mjs';
@@ -75,4 +76,41 @@ test('video-encoder uniform speed and frame durations stay deterministic', () =>
   assert.equal(timed[0].durMs, 6000);
   assert.equal(timed[1].durMs, 5000);
   assert.equal(timed[2].durMs, 400);
+});
+
+test('resolveAapRuntimeVersion resolves env > state.json > package.json and caches cleanly', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-ver-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const stateFile = path.join(dir, 'state.json');
+  await writeFile(stateFile, JSON.stringify({
+    current: {
+      release: 'v0.1.76',
+      gitSha: 'abcdef1234567890',
+      components: {
+        cli: '0.1.76',
+        mcp: { aap_browser_use: '1.4.30' },
+        extension: { stagehand: '1.2.6' },
+      },
+    },
+  }), 'utf8');
+
+  const fromState = resolveAapRuntimeVersion({ component: 'aap_browser_use', stateFile, env: {} });
+  assert.equal(fromState.aapVersion, 'v0.1.76');
+  assert.equal(fromState.componentVersion, '1.4.30');
+  assert.equal(fromState.extensionVersion, '1.2.6');
+  assert.equal(fromState.gitSha, 'abcdef123456');
+  assert.equal(fromState.platform, process.platform);
+
+  const fromEnv = resolveAapRuntimeVersion({
+    component: 'aap_browser_use',
+    stateFile,
+    env: { AAP_RELEASE: '0.2.0', AAP_RELEASE_SHA: '1122334455667788' },
+  });
+  assert.equal(fromEnv.aapVersion, 'v0.2.0');
+  assert.equal(fromEnv.gitSha, '112233445566');
+
+  clearAapRuntimeVersionCache();
+  const cached1 = getCachedAapRuntimeVersion({ component: 'aap_browser_use', stateFile });
+  const cached2 = getCachedAapRuntimeVersion({ component: 'aap_browser_use', stateFile });
+  assert.equal(cached1, cached2);
 });

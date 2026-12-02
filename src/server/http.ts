@@ -1,5 +1,5 @@
 import { acceptsDeliveryInput, codeDeliveryInput, codeDeliveryWorkflow } from '../delivery/protocol.ts';
-import fastify, { type FastifyInstance, type FastifyReply } from 'fastify';
+import fastify, { LogController, type FastifyInstance, type FastifyReply } from 'fastify';
 import type { JsonObject } from '@aap/core';
 import fastifyStatic from '@fastify/static';
 
@@ -161,10 +161,33 @@ export async function createApi(tasks: PgTasks, _source: unknown, options: Creat
     : resolveOpsTokenFromEnv();
   const opsGuard: OpsGuard = createOpsGuard({ origin, opsToken });
 
+  const logAllHttp = process.env.AAP_HTTP_LOG_ALL === '1';
+  const QUIET_POLLING_GET_ROUTES = /^\/api\/v1\/(?:health|version|observability|inbox|tasks)(?:\/)?(?:\?.*)?$/;
+
   const app = fastify({
-    bodyLimit: 262144, logger: true,
+    bodyLimit: 262144,
+    logger: true,
+    ...(!logAllHttp ? { logController: new LogController({ disableRequestLogging: true }) } : {}),
     ajv: { customOptions: { removeAdditional: false, coerceTypes: false } },
   });
+
+  if (!logAllHttp) {
+    // 降低高频只读轮询（/health、/version、/observability、/inbox、/tasks）的 info 日志噪音，
+    // 防止 api.log 膨胀至数百 MB；所有写请求、4xx/5xx 错响应与 >=1s 慢请求保持全量 info/warn 记录。
+    app.addHook('onResponse', async (request, reply) => {
+      const status = reply.statusCode;
+      const elapsedMs = Math.round(reply.elapsedTime);
+      const isQuietPoll = request.method === 'GET'
+        && status < 400
+        && elapsedMs < 1000
+        && QUIET_POLLING_GET_ROUTES.test(request.url);
+      if (isQuietPoll) {
+        request.log.debug({ method: request.method, url: request.url, statusCode: status, elapsedMs }, 'request completed');
+        return;
+      }
+      request.log.info({ method: request.method, url: request.url, statusCode: status, elapsedMs }, 'request completed');
+    });
+  }
 
   app.addHook('onRequest', async (request, reply) => {
     reply.header('x-content-type-options', 'nosniff')

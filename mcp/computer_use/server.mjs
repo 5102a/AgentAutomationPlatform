@@ -15,6 +15,7 @@ import {
 } from './safety-guard.mjs';
 import {
   appendDesktopTraceIndex,
+  configureDesktopTraceMeta,
   createDesktopTrace,
   listDesktopTraces,
   readDesktopTrace,
@@ -26,6 +27,10 @@ const helper = new HelperClient(helperSpec);
 
 const serverDir = path.dirname(fileURLToPath(import.meta.url));
 const mcpVersion = JSON.parse(await readFile(path.join(serverDir, 'mcp.json'), 'utf8')).version || '1.3.0';
+configureDesktopTraceMeta({
+  component: 'aap_computer_use',
+  componentVersion: mcpVersion,
+});
 
 const server = new McpServer({
   name: 'aap_computer_use',
@@ -479,6 +484,23 @@ server.registerTool('desktop_task', {
     });
 
     const ok = !result.error && result.completed !== false;
+    const stopReason = ok
+      ? 'completed'
+      : result.blocked === 'sensitive' || result.error?.code === 'SENSITIVE_WINDOW_BLOCKED'
+        ? 'sensitive_blocked'
+        : result.blocked === 'permission'
+          ? 'permission_blocked'
+          : result.blocked === 'user_cancelled'
+            ? 'user_cancelled'
+            : result.blocked && result.blocked !== 'none'
+              ? `blocked:${result.blocked}`
+              : result.error?.code === 'ABORT_ERR' || /timeout|aborted/i.test(String(result.error?.message || ''))
+                ? 'timeout'
+                : result.error
+                  ? 'error'
+                  : result.completed === false
+                    ? 'max_steps_reached'
+                    : 'error';
     const errorSummary = !ok
       ? String(result.error?.message || result.answer || (result.blocked && result.blocked !== 'none' ? `blocked:${result.blocked}` : 'task incomplete'))
           .replace(/\s+/g, ' ')
@@ -486,7 +508,12 @@ server.registerTool('desktop_task', {
           .slice(0, 180)
       : undefined;
     const errorCode = !ok
-      ? (result.error?.code || (result.blocked && result.blocked !== 'none' ? `BLOCKED_${String(result.blocked).toUpperCase()}` : (result.completed === false ? 'MAX_STEPS_OR_INCOMPLETE' : 'DESKTOP_TASK_FAILED')))
+      ? (result.error?.code
+        || (stopReason === 'sensitive_blocked'
+          ? 'SENSITIVE_WINDOW_BLOCKED'
+          : (result.blocked && result.blocked !== 'none'
+            ? `BLOCKED_${String(result.blocked).toUpperCase()}`
+            : (stopReason === 'max_steps_reached' ? 'MAX_STEPS_REACHED' : 'DESKTOP_TASK_FAILED'))))
       : undefined;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
@@ -494,6 +521,7 @@ server.registerTool('desktop_task', {
       ok,
       completed: result.completed,
       blocked: result.blocked,
+      stopReason,
       targetApp,
       goal: goal.slice(0, 120),
       steps: result.steps,
@@ -502,6 +530,7 @@ server.registerTool('desktop_task', {
       ...(errorSummary && { errorSummary }),
       recordingPath: result.recording?.path,
     }).catch(() => {});
+    trace.markIndexed?.();
 
     const images = [];
     if (returnImages && result.screenshots?.length > 0) {
@@ -525,16 +554,37 @@ server.registerTool('desktop_task', {
 
     return okResult(result, images);
   } catch (err) {
-    await trace.record('task_failed', { code: err.code, message: err.message });
+    const isAbort = err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || /aborted|timeout/i.test(String(err?.message || ''));
+    const stopReason = isAbort ? 'timeout' : 'error';
+    await trace.record('task_failed', { code: err.code, stopReason, message: err.message }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_task',
       ok: false,
+      completed: false,
+      stopReason,
+      errorCode: err.code || (isAbort ? 'DESKTOP_TASK_TIMEOUT' : 'DESKTOP_TASK_FAILED'),
+      errorSummary: String(err.message || err).replace(/\s+/g, ' ').trim().slice(0, 180),
       targetApp,
       goal: goal.slice(0, 120),
       error: err.message,
     }).catch(() => {});
+    trace.markIndexed?.();
     return errResult(err.code || 'DESKTOP_TASK_FAILED', err.message, { traceId: trace.id });
+  } finally {
+    if (!trace.isIndexed?.()) {
+      await appendDesktopTraceIndex(config.traceRoot, {
+        traceId: trace.id,
+        tool: 'desktop_task',
+        ok: false,
+        completed: false,
+        stopReason: 'aborted',
+        errorCode: 'DESKTOP_TASK_ABORTED',
+        targetApp,
+        goal: goal.slice(0, 120),
+      }).catch(() => {});
+      trace.markIndexed?.();
+    }
   }
 });
 

@@ -5,6 +5,8 @@ const actionSchema = RefActionSchema.array().min(1).max(10);
 const traceRef = id => typeof id === 'string' && /^\s*\[?\d+(?:-\d+)*\]?\s*$/u.test(id) ? id.trim() : undefined;
 
 const targetError = /^(?:StagehandFacadeInputError:\s*)?(TARGET_IDENTITY_CHANGED|TARGET_UNAVAILABLE) \((\d+) actions dispatched\)/;
+const preDispatchRejectedError = /^(?:StagehandFacadeInputError:\s*)?(?:PRE_DISPATCH_REJECTED \(0 actions dispatched\)|Provide exactly one of |INVALID_WAIT_SELECTOR:|Upload file (?:path must be absolute|does not exist):)/;
+const authRedirectError = /^(?:StagehandFacadeInputError:\s*)?AUTH_REDIRECT_REQUIRED:/;
 const snapshotChangedError = /^(?:StagehandFacadeInputError:\s*)?SNAPSHOT_CHANGED:/;
 
 /**
@@ -148,9 +150,11 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       const errText = response.content?.[0]?.text ?? '';
       const infrastructure = response.isError && infrastructureError(errText);
       const downloadRedirect = download && response.isError && errText.startsWith('DOWNLOAD_REDIRECT_BLOCKED:');
+      const authRedirect = !infrastructure && response.isError && authRedirectError.test(errText);
+      const preDispatchRejected = !infrastructure && response.isError && preDispatchRejectedError.test(errText);
       const target = !infrastructure && response.isError && targetError.exec(errText);
       const snapshotChanged = !infrastructure && response.isError && snapshotChangedError.test(errText);
-      const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged);
+      const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged || preDispatchRejected || authRedirect);
       if (writes) {
         if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
         else dispatched = true;
@@ -160,6 +164,9 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
         ? downloadRedirect
           ? browserFailure('DOWNLOAD_REDIRECT_BLOCKED', 'browser', errText.slice('DOWNLOAD_REDIRECT_BLOCKED:'.length).trim(),
             'agent', 'Use a different observed, direct download link if the user requested another attempt.', 'unknown')
+        : authRedirect
+          ? browserFailure('USER_ACCESS_REQUIRED', 'access', errText.slice(errText.indexOf('AUTH_REDIRECT_REQUIRED:') + 'AUTH_REDIRECT_REQUIRED:'.length).trim(),
+            'human', 'Sign in to the site in the selected Chrome Profile, or add the SSO origin to provider.authOrigins in local.json.', !dispatched ? 'not_dispatched' : 'unknown')
         : infrastructure
           ? infrastructure === 'TASK_TAB_RECREATED'
             ? browserFailure('TASK_TAB_RECREATED', 'browser', 'The task tab was detached and has been rebuilt on a fresh document.',

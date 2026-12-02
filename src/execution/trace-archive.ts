@@ -1,4 +1,6 @@
+import { readFileSync } from 'node:fs';
 import { mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import type { TraceTreeSnapshotView } from '@aap/sdk';
 
@@ -30,6 +32,12 @@ export interface RsiArchiveOptions {
   readonly maxDevEntries?: number;
   readonly maxAgeMs?: number;
   readonly secrets?: readonly string[];
+  readonly aapVersion?: {
+    readonly release: string;
+    readonly cliVersion?: string | null;
+    readonly gitSha?: string | null;
+    readonly platform?: string;
+  };
 }
 
 export interface DevArchiveEntry {
@@ -59,7 +67,9 @@ const USER_PATH = '<USER_PATH>';
 
 const POSTGRES_URL = /postgres(?:ql)?:\/\/[^\s"'<>]+/g;
 const BEARER_TOKEN = /Bearer\s+[A-Za-z0-9._-]{8,}/g;
-const SK_KEY = /sk-[A-Za-z0-9_-]{8,}/g;
+// 必须要求词边界（前一个字符不能是字母/数字/下划线/连字符）且长度 >= 12，
+// 避免把 "aap-task-trace-v2" 中的 "sk-trace-v2" 误判为 sk- 密钥。
+const SK_KEY = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}/g;
 const ASSIGNED_SECRET = /(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,"';}]+/gi;
 const WINDOWS_USER_PATH = /[A-Za-z]:\\Users\\[^\s"'<>]+/g;
 const MAC_USER_PATH = /\/Users\/[^\s"'<>]+/g;
@@ -320,6 +330,72 @@ export function createRsiArchive(archiveRoot: string, options: RsiArchiveOptions
   };
 }
 
+export interface ArchiveAapVersionMeta {
+  readonly release: string;
+  readonly cliVersion?: string | null;
+  readonly gitSha?: string | null;
+  readonly platform: string;
+}
+
+let cachedWorkflowAapVersion: ArchiveAapVersionMeta | null = null;
+
+function normalizeReleaseTag(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  return /^\d+\.\d+\.\d+/.test(trimmed) ? `v${trimmed}` : trimmed;
+}
+
+export function resolveArchiveAapVersion(env: NodeJS.ProcessEnv = process.env): ArchiveAapVersionMeta {
+  const customEnv = env !== process.env;
+  if (!customEnv && cachedWorkflowAapVersion) return cachedWorkflowAapVersion;
+
+  const envRelease = normalizeReleaseTag(env.AAP_RELEASE ?? env.AAP_VERSION);
+  const envSha = typeof env.AAP_RELEASE_SHA === 'string' && env.AAP_RELEASE_SHA.trim()
+    ? env.AAP_RELEASE_SHA.trim().slice(0, 12)
+    : null;
+
+  let stateRelease: string | null = null;
+  let stateCliVersion: string | null = null;
+  let stateSha: string | null = null;
+  try {
+    const stateFile = env.AAP_UPDATE_STATE_FILE?.trim()
+      || join(env.AAP_HOME?.trim() || homedir(), '.local', 'share', 'aap', 'updates', 'state.json');
+    const parsed = JSON.parse(readFileSync(stateFile, 'utf8')) as {
+      current?: { release?: string; gitSha?: string; components?: { cli?: string } };
+    };
+    stateRelease = normalizeReleaseTag(parsed?.current?.release ?? parsed?.current?.components?.cli);
+    stateCliVersion = typeof parsed?.current?.components?.cli === 'string' && parsed.current.components.cli.trim()
+      ? parsed.current.components.cli.trim()
+      : null;
+    stateSha = typeof parsed?.current?.gitSha === 'string' && parsed.current.gitSha.trim()
+      ? parsed.current.gitSha.trim().slice(0, 12)
+      : null;
+  } catch {
+    // state.json absent or unreadable
+  }
+
+  let pkgVersion: string | null = null;
+  try {
+    const pkg = JSON.parse(readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as { version?: string };
+    if (typeof pkg?.version === 'string' && pkg.version.trim()) pkgVersion = pkg.version.trim();
+  } catch {
+    // ignore
+  }
+
+  const release = envRelease ?? stateRelease ?? normalizeReleaseTag(pkgVersion) ?? 'unknown';
+  const cliVersion = stateCliVersion ?? pkgVersion ?? (release !== 'unknown' ? release.replace(/^v/, '') : null);
+  const gitSha = envSha ?? stateSha ?? null;
+  const resolved: ArchiveAapVersionMeta = {
+    release,
+    ...(cliVersion ? { cliVersion } : {}),
+    ...(gitSha ? { gitSha } : {}),
+    platform: process.platform,
+  };
+  if (!customEnv) cachedWorkflowAapVersion = resolved;
+  return resolved;
+}
+
 /**
  * 将全链路 `TraceTreeSnapshotView` 映射为 `Digester` 可直接消费的脱敏 Dev Archive 条目。
  *
@@ -352,8 +428,19 @@ export async function exportTraceTreeToDevArchive(
       ...(step.error !== null ? { error: step.error } : {}),
     })));
 
+  const aapMeta = options.aapVersion
+    ? {
+        release: normalizeReleaseTag(options.aapVersion.release) ?? 'unknown',
+        ...(options.aapVersion.cliVersion ? { cliVersion: options.aapVersion.cliVersion } : {}),
+        ...(options.aapVersion.gitSha ? { gitSha: options.aapVersion.gitSha.slice(0, 12) } : {}),
+        platform: options.aapVersion.platform ?? process.platform,
+      }
+    : resolveArchiveAapVersion();
+
   const payload: Record<string, unknown> = {
     schema: 'aap-task-trace-v2',
+    aapVersion: aapMeta.release,
+    aap: aapMeta,
     track,
     workflow,
     rootTaskId: snapshot.rootTaskId,

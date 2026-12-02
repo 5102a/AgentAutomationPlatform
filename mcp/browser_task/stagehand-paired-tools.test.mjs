@@ -134,3 +134,29 @@ test('paired annotation returns its existing capture for visual verification', a
   assert.equal(result.content[1].data, png.toString('base64'));
   assert.equal(captures, 1);
 });
+
+test('paired run supports compound url+wait, rejects ambiguous combos with PRE_DISPATCH_REJECTED, and self-heals stale snapshot with fresh snapshot', async t => {
+  const call = await pairedTools(t);
+  // 1. Compound url + wait executes cleanly in 1 call
+  const navWait = await call('run', { url: 'http://127.0.0.1:9753/', wait: { text: 'Visible button' } });
+  assert.equal(navWait.isError, undefined);
+  assert.match(navWait.content[0].text, /Navigated to http:\/\/127\.0\.0\.1:9753\/ \(wait satisfied\)/);
+
+  // 2. Ambiguous combo url + actions fails pre-dispatch with 0 actions dispatched
+  const badCombo = await call('run', { url: 'http://127.0.0.1:9753/', actions: [{ op: 'click', id: '0-1' }] });
+  assert.equal(badCombo.isError, true);
+  assert.match(badCombo.content[0].text, /PRE_DISPATCH_REJECTED \(0 actions dispatched\)/);
+
+  // 3. Stale/missing snapshot ID attaches fresh snapshot directly to error text
+  const stale = await call('run', { actions: [{ op: 'click', id: '9-999' }] });
+  assert.equal(stale.isError, true);
+  assert.match(stale.content[0].text, /TARGET_IDENTITY_CHANGED \(0 actions dispatched\)/);
+  assert.match(stale.content[0].text, /Fresh snapshot attached below/);
+  assert.match(stale.content[0].text, /\[0-1\] button Visible button/);
+
+  // 4. WAIT_TIMEOUT also attaches current page snapshot
+  const waitTimeout = await call('run', { wait: { selector: '#hidden', timeoutMs: 500 } });
+  assert.equal(waitTimeout.isError, true);
+  assert.match(waitTimeout.content[0].text, /WAIT_TIMEOUT:/);
+  assert.match(waitTimeout.content[0].text, /Current page snapshot/);
+});

@@ -1078,12 +1078,21 @@ export async function runDesktopAgentTask({
           if (batch.length === 0) throw new Error('act_batch requires at least one action.');
           const borrowCtx = { borrowed: false, prevPid: null, prevCursor: null };
           const completedInBatch = [];
+          let batchError = null;
+          let failedIndex = -1;
           try {
             for (let i = 0; i < batch.length; i++) {
               const item = batch[i];
-              await narrateAction(item.type, item, stepCount);
-              await executeSingleAction(item.type, item, stepCount, borrowCtx, i === 0 ? preActionWinSnap : null);
-              completedInBatch.push(`${item.type}${item.elementId ? `(${item.elementId})` : ''}`);
+              try {
+                await narrateAction(item.type, item, stepCount);
+                await executeSingleAction(item.type, item, stepCount, borrowCtx, i === 0 ? preActionWinSnap : null);
+                completedInBatch.push(`${item.type}${item.elementId ? `(${item.elementId})` : ''}`);
+              } catch (err) {
+                if (isElevatedFocusLockError(err)) throw err;
+                batchError = err;
+                failedIndex = i;
+                break;
+              }
             }
           } finally {
             if (borrowCtx.borrowed) {
@@ -1094,6 +1103,56 @@ export async function runDesktopAgentTask({
                 await helper.call('perform_action', { action: 'focus_pid', pid: borrowCtx.prevPid }, { signal: deadline }).catch(() => {});
               }
             }
+          }
+          if (batchError) {
+            lastActionErrorStreak += 1;
+            const failedItem = batch[failedIndex];
+            const remaining = batch.slice(failedIndex).map(it => `${it.type}${it.elementId ? `(${it.elementId})` : ''}`);
+            await trace.record('action_error', {
+              step: stepCount,
+              tool: 'act_batch',
+              failedIndex,
+              completedCount: completedInBatch.length,
+              totalCount: batch.length,
+              code: batchError.code,
+              message: batchError.message,
+            });
+            const escalateDetail = lastActionErrorStreak >= 2;
+            const postObs = await captureObservation(`step-${stepCount}`, targetApp || effectiveWindowId ? 'window' : 'full', true, {
+              highDetail: escalateDetail,
+            });
+            toolResults.push({
+              type: 'tool_result',
+              tool_use_id: call.id,
+              is_error: true,
+              content: [
+                {
+                  type: 'text',
+                  text: [
+                    `Batch stopped at step ${failedIndex + 1}/${batch.length} (${failedItem?.type || 'unknown'}${failedItem?.elementId ? `:${failedItem.elementId}` : ''}): ${batchError.message}`,
+                    `Already executed (${completedInBatch.length}): ${completedInBatch.length > 0 ? completedInBatch.join(' -> ') : 'none'}`,
+                    `Remaining unexecuted (${remaining.length}): ${remaining.join(' -> ')}`,
+                    'Do NOT repeat already executed steps; continue from the remaining steps using the fresh observation below.',
+                    ...(escalateDetail
+                      ? ['ESCALATION: Repeated errors/no-change detected. Upgraded capture to high detail — prefer A11y elementId (e#), ax_press, or hotkey over raw coordinates.']
+                      : []),
+                    `Focused app: ${postObs.winSnap.focusedApp || 'unknown'} (fidelity: ${postObs.spec.tier})`,
+                    formatElementsSummary(postObs.a11y, postObs.ocrElements),
+                  ].join('\n'),
+                },
+                ...(postObs.cap.base64
+                  ? [{
+                      type: 'image',
+                      source: {
+                        type: 'base64',
+                        media_type: postObs.cap.mimeType || 'image/jpeg',
+                        data: postObs.cap.base64,
+                      },
+                    }]
+                  : []),
+              ],
+            });
+            continue;
           }
           // Only run wait_for_settle when explicitly requested via waitForSettleMs and batch does not end with wait
           const endsWithWait = batch[batch.length - 1]?.type === 'wait';
@@ -1118,7 +1177,10 @@ export async function runDesktopAgentTask({
               await trace.record('wait_for_settle', { step: stepCount, durationMs: settleDurationMs, note: settleRes.note });
             }
           }
-          const postObs = await captureObservation(`step-${stepCount}`, targetApp || effectiveWindowId ? 'window' : 'full', true);
+          const escalateNoChange = sawNoChange && lastActionErrorStreak >= 2;
+          const postObs = await captureObservation(`step-${stepCount}`, targetApp || effectiveWindowId ? 'window' : 'full', true, {
+            highDetail: escalateNoChange,
+          });
           toolResults.push({
             type: 'tool_result',
             tool_use_id: call.id,
@@ -1127,9 +1189,11 @@ export async function runDesktopAgentTask({
                 type: 'text',
                 text: [
                   `Batch succeeded (${completedInBatch.length} actions): ${completedInBatch.join(' -> ')}${settleNote}`,
-                  ...(sawNoChange
-                    ? ['WARNING: No visual UI change was detected after this batch. Do NOT repeat the exact same coordinates—adjust coordinates or use an alternative control.']
-                    : []),
+                  ...(escalateNoChange
+                    ? ['ESCALATION: 2+ consecutive actions caused no UI change. Upgraded observation to high detail. Stop using raw coordinates — use a listed A11y elementId (e# / ax_press), OCR id (t#), or a keyboard shortcut (hotkey) instead.']
+                    : sawNoChange
+                      ? ['WARNING: No visual UI change was detected after this batch. Do NOT repeat the exact same coordinates—adjust coordinates, pick an A11y/OCR elementId, or use a hotkey.']
+                      : []),
                   `Focused app: ${postObs.winSnap.focusedApp || 'unknown'} (fidelity: ${postObs.spec.tier})`,
                   formatElementsSummary(postObs.a11y, postObs.ocrElements),
                 ].join('\n'),
@@ -1556,12 +1620,44 @@ export async function runDesktopAgentTask({
         }
         lastActionErrorStreak += 1;
         await trace.record('action_error', { step: stepCount, tool: call.name, code: err.code, message: err.message });
-        toolResults.push({
-          type: 'tool_result',
-          tool_use_id: call.id,
-          is_error: true,
-          content: [{ type: 'text', text: `Action "${call.name}" failed: ${err.message}` }],
-        });
+        const escalateOnDuplicateOrStreak = err.code === 'DUPLICATE_INEFFECTIVE_CLICK' || lastActionErrorStreak >= 2;
+        if (escalateOnDuplicateOrStreak) {
+          const freshObs = await captureObservation(`step-${stepCount}-esc`, targetApp || effectiveWindowId ? 'window' : 'full', true, {
+            highDetail: true,
+          }).catch(() => null);
+          toolResults.push({
+            type: 'tool_result',
+            tool_use_id: call.id,
+            is_error: true,
+            content: [
+              {
+                type: 'text',
+                text: [
+                  `Action "${call.name}" failed: ${err.message}`,
+                  'ESCALATION: Upgraded observation to high detail. Stop using repeated raw coordinates — use an A11y elementId (e# / ax_press), OCR id (t#), or a keyboard shortcut (hotkey).',
+                  ...(freshObs ? [`Focused app: ${freshObs.winSnap.focusedApp || 'unknown'} (fidelity: ${freshObs.spec.tier})`, formatElementsSummary(freshObs.a11y, freshObs.ocrElements)] : []),
+                ].join('\n'),
+              },
+              ...(freshObs?.cap?.base64
+                ? [{
+                    type: 'image',
+                    source: {
+                      type: 'base64',
+                      media_type: freshObs.cap.mimeType || 'image/jpeg',
+                      data: freshObs.cap.base64,
+                    },
+                  }]
+                : []),
+            ],
+          });
+        } else {
+          toolResults.push({
+            type: 'tool_result',
+            tool_use_id: call.id,
+            is_error: true,
+            content: [{ type: 'text', text: `Action "${call.name}" failed: ${err.message}` }],
+          });
+        }
       }
     }
 

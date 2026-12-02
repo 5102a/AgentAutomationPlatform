@@ -400,6 +400,41 @@ export async function executeSingleRunSpec(
 }
 
 /**
+ * 派单前轻量预检（Preflight）：
+ * 在提交任务前确认 `baseCommit` 在本机目标 Git 仓库中可达，避免 Worker 领单后在
+ * `design#1` 0s 报 `git rev-parse: fatal: Needed a single revision`。
+ */
+export async function verifyDispatchPreflight(
+  workspace: DetectedWorkspaceContext,
+  input: JsonObject,
+  options: { readonly skipPreflight?: boolean } = {},
+): Promise<void> {
+  if (options.skipPreflight) return;
+  const rawBaseCommit = typeof input.baseCommit === 'string' ? input.baseCommit.trim() : '';
+  if (!rawBaseCommit) return;
+  if (!/^[a-f0-9]{40}$/i.test(rawBaseCommit)) {
+    throw new CliUsageError(
+      `派单前预检失败：baseCommit 必须是 40 位十六进制提交 SHA，收到：${rawBaseCommit}`,
+    );
+  }
+  if (!workspace.isGitRepo) return;
+  try {
+    const { stdout } = await exec(
+      'git',
+      ['rev-parse', '--verify', '--end-of-options', `${rawBaseCommit}^{commit}`],
+      { cwd: workspace.repository, windowsHide: true, timeout: 5000 },
+    );
+    if (!stdout.trim()) {
+      throw new Error('empty rev-parse output');
+    }
+  } catch {
+    throw new CliUsageError(
+      `派单前预检失败：基线提交 ${rawBaseCommit} 在仓库 ${workspace.repository} 中不可达或不存在（请确认提交 SHA，或省略 --base-commit 使用当前 HEAD）。`,
+    );
+  }
+}
+
+/**
  * `aap run "<目标描述>"` — Agent-First 端到端泛任务交付统一入口。
  *
  * 自动完成：工作区上下文探测 -> 工作流智能推荐（或显式指定）-> 构造输入与目标 ->
@@ -599,6 +634,9 @@ export async function runEndToEndCommand(
     emitResult(ctx, plan, lines.join('\n'));
     return;
   }
+
+  const noPreflight = flagBool(args, 'no-preflight', false);
+  await verifyDispatchPreflight(workspace, input, { skipPreflight: noPreflight });
 
   const rawIdempotencyKey = flagString(args, 'idempotency-key')?.trim();
   const baseIdempotencyKey = rawIdempotencyKey

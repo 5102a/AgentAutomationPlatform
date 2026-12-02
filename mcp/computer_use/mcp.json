@@ -1,6 +1,6 @@
 {
   "name": "aap_computer_use",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "description": "控制本机桌面应用，查询窗口、截屏与无障碍检查、执行原子动作及内置 VLM 自治任务",
   "entry": "aap-computer.mjs",
   "platforms": [

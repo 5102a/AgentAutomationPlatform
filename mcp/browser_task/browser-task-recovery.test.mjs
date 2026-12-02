@@ -373,6 +373,42 @@ test('readonly guard allows navigation press keys without write misclassificatio
   assert.equal(result.isError, undefined);
 });
 
+test('runCheckedBrowserTask guarantees fallback trace indexing, stamps version metadata, and resets dispatching on pre-dispatch reject', async t => {
+  const { configureBrowserTraceMeta, listBrowserTraces, readBrowserTrace } = await import('./browser-task-recovery.mjs');
+  configureBrowserTraceMeta({ component: 'aap_browser_use', componentVersion: '1.4.30', extensionVersion: '1.2.6' });
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-fallback-idx-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  // 1. Pre-dispatch rejected write must reset ledger to not_dispatched AND guarantee fallback index entry
+  const res1 = await runCheckedBrowserTask(root, async (_trace, guard) => {
+    const rejected = await guard.callTool('run', {
+      actions: [{ op: 'click', id: '0-1' }],
+    }, async () => ({
+      isError: true,
+      content: [{ type: 'text', text: 'PRE_DISPATCH_REJECTED (0 actions dispatched): Provide exactly one of url or actions.' }],
+    }));
+    assert.equal(rejected.isError, true);
+    assert.equal(guard.dispatched(), false);
+    return { isError: true, structuredContent: { error: { code: 'BROWSER_TOOL_FAILED', message: 'pre-dispatch' } }, content: [{ type: 'text', text: 'err' }] };
+  }, { goal: 'Pre-dispatch reject test', startUrl: 'https://example.com/form' }, new AbortController().signal);
+  assert.equal(res1.isError, true);
+
+  // Follow-up run with identical goal must NOT trigger RECONCILIATION_REQUIRED (no zombie dispatching!)
+  const res2 = await runCheckedBrowserTask(root, async () => success, {
+    goal: 'Pre-dispatch reject test', startUrl: 'https://example.com/form',
+  }, new AbortController().signal);
+  assert.equal(res2.isError, undefined);
+
+  // Both traces must be present in index.jsonl with version metadata
+  const indexed = await listBrowserTraces(root, { limit: 10 });
+  assert.equal(indexed.length, 2);
+  assert.equal(indexed[0].componentVersion, '1.4.30');
+  assert.equal(indexed[0].platform, process.platform);
+  const events = await readBrowserTrace(root, indexed[0].traceId);
+  assert.equal(events[0].event, 'trace_started');
+  assert.equal(events[0].componentVersion, '1.4.30');
+});
+
 test('copilot guideMode without operation runs unlocked and enforces readOnlyMode guard', async t => {
   const root = await mkdtemp(path.join(tmpdir(), 'aap-copilot-guard-'));
   t.after(() => rm(root, { recursive: true, force: true }));

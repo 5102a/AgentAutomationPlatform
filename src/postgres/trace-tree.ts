@@ -317,7 +317,8 @@ const TRACE_REDACTED = '[REDACTED]';
 const TRACE_USER_PATH = '<USER_PATH>';
 const TRACE_POSTGRES_URL = /postgres(?:ql)?:\/\/[^\s"'<>]+/g;
 const TRACE_BEARER_TOKEN = /Bearer\s+[A-Za-z0-9._-]{8,}/g;
-const TRACE_SK_KEY = /sk-[A-Za-z0-9_-]{8,}/g;
+// 要求前置边界，防止 "aap-task-trace-v2" 等普通标识符内的 "sk-..." 被误脱敏。
+const TRACE_SK_KEY = /(?<![A-Za-z0-9_-])sk-[A-Za-z0-9_-]{12,}/g;
 const TRACE_ASSIGNED_SECRET = /(?:api[_-]?key|token|secret|password)\s*[:=]\s*[^\s,"';}]+/gi;
 const TRACE_WINDOWS_USER_PATH = /[A-Za-z]:\\Users\\[^\s"'<>]+/g;
 const TRACE_MAC_USER_PATH = /\/Users\/[^\s"'<>]+/g;

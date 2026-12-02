@@ -324,8 +324,8 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   trace: `aap trace — 全量工作流 / Browser Use / Computer Use Trace 归档浏览、失败根因聚类与流程优化分析
 
 用法：
-  aap trace list [--source workflow|browser|desktop|all] [--workflow <id>] [--status <st>] [--limit <N>] [--dir <path>] [--json]
-  aap trace analyze [--source workflow|browser|desktop|all] [--days <N>] [--workflow <id>] [--dir <path>] [--json]
+  aap trace list [--source workflow|browser|desktop|all] [--aap-version <ver>] [--workflow <id>] [--status <st>] [--limit <N>] [--dir <path>] [--json]
+  aap trace analyze [--source workflow|browser|desktop|all] [--aap-version <ver>] [--by-version] [--days <N>] [--workflow <id>] [--dir <path>] [--json]
 
 说明：
   - 默认 --source workflow 读取 ~/.local/share/aap/traces/dev/ 下的工作流归档；传 --source all|browser|desktop 可统一聚合 Browser Use 与 Computer Use 的 index.jsonl 轨迹。

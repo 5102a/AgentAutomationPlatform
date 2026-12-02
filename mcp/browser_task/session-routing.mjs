@@ -45,9 +45,15 @@ export function isAllowedPageUrl(url, origins) {
 }
 
 function collectAllowedOrigins(startOrigin, provider, extraOrigins = []) {
-  const list = [startOrigin, ...(provider?.origins ?? []), ...(provider?.allowedDomains ?? []), ...extraOrigins];
+  const list = [
+    startOrigin,
+    ...(provider?.origins ?? []),
+    ...(provider?.allowedDomains ?? []),
+    ...(provider?.authOrigins ?? []),
+    ...extraOrigins,
+  ];
   // 同根域名自动放行（例如 ai.feishu.cn 重定向到 yikaikaitong.feishu.cn / accounts.feishu.cn）；
-  // 常见飞书/Lark 双域租户重定向自动放行，避免正常登录态跳转被误判越界。
+  // 常见飞书/Lark/字节 SSO 登录态跳转自动放行，避免正常登录态跳转被误判越界。
   try {
     const startHost = new URL(startOrigin).hostname.toLowerCase();
     const parts = startHost.split('.');
@@ -56,13 +62,58 @@ function collectAllowedOrigins(startOrigin, provider, extraOrigins = []) {
       if (rootDomain === 'feishu.cn' || rootDomain === 'larkoffice.com') {
         list.push('*.feishu.cn', '*.larkoffice.com');
       } else if (rootDomain === 'bytedance.net' || rootDomain === 'bytedance.com' || rootDomain === 'byted.org') {
-        list.push(`*.${rootDomain}`);
+        list.push(`*.${rootDomain}`, 'https://accounts.feishu.cn', 'https://passport.feishu.cn', 'https://sso.bytedance.com', 'https://login.bytedance.net');
       }
     }
   } catch {
     // ignore
   }
   return [...new Set(list.filter(Boolean))];
+}
+
+const AUTH_HOST_PATTERN = /^(?:accounts|passport|sso|login|signin|auth|oauth|idp)\./i;
+
+export function isAuthRedirectUrl(url) {
+  try {
+    const parsed = new URL(url);
+    if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') return false;
+    return AUTH_HOST_PATTERN.test(parsed.hostname) || /^\/(?:oauth|sso|login|signin|auth)\b/i.test(parsed.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 带短 TTL 负缓存的 Provider 探活包装器：
+ * 避免离线默认 Profile（如已关闭的 Chrome 窗口）在连续任务中被重复探活数百次。
+ * 仅缓存 `false`（离线），并在超过 `negativeTtlMs` 或显式 `invalidate()` 后重新探活。
+ */
+export function createCachedProviderProbe(probe, { negativeTtlMs = 30_000, now = () => Date.now() } = {}) {
+  const negativeCache = new Map();
+  const cachedProbe = async candidate => {
+    const key = candidate?.name ? `${candidate.name}::${candidate.profileDirectoryName ?? ''}` : null;
+    if (key) {
+      const expiresAt = negativeCache.get(key);
+      if (expiresAt !== undefined && now() < expiresAt) return false;
+    }
+    const reachable = await probe(candidate).catch(() => false);
+    if (key) {
+      if (reachable) negativeCache.delete(key);
+      else negativeCache.set(key, now() + negativeTtlMs);
+    }
+    return reachable;
+  };
+  cachedProbe.invalidate = name => {
+    if (!name) {
+      negativeCache.clear();
+      return;
+    }
+    for (const key of negativeCache.keys()) {
+      if (key.startsWith(`${name}::`)) negativeCache.delete(key);
+    }
+  };
+  cachedProbe.clear = () => negativeCache.clear();
+  return cachedProbe;
 }
 
 export function selectSession(startUrl, session, name, providers, extraOrigins = []) {
@@ -114,6 +165,9 @@ export function assertAllowedPage(url, origins) {
   if (!isAllowedPageUrl(url, origins)) {
     let actual = url;
     try { actual = new URL(url).origin; } catch {}
+    if (isAuthRedirectUrl(url)) {
+      throw new Error(`AUTH_REDIRECT_REQUIRED: Browser redirected to authentication page (${actual}) outside registered site origins (${origins.slice(0, 6).join(', ')}). Sign in manually or add this origin to provider.authOrigins.`);
+    }
     throw new Error(`Browser went outside the site registered for this session (actual=${actual}, allowed=${origins.slice(0, 6).join(', ')}).`);
   }
 }

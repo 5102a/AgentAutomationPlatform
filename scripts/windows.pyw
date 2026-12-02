@@ -705,6 +705,28 @@ def worker_identity_env(worker_count, ordinal, host, launcher_pid):
     return {"AAP_WORKER_ID": f"{head}{suffix}"}
 
 
+LOG_ROTATE_MAX_BYTES = 20 * 1024 * 1024
+LOG_ROTATE_BACKUPS = 3
+
+
+def rotate_log_if_needed(path, max_bytes=LOG_ROTATE_MAX_BYTES, backups=LOG_ROTATE_BACKUPS):
+    """Rotate oversized launcher/service logs before appending so api.log never grows unbounded."""
+    try:
+        if not path.exists() or path.stat().st_size < max_bytes:
+            return
+        oldest = path.with_name(f"{path.name}.{backups}")
+        if oldest.exists():
+            oldest.unlink()
+        for idx in range(backups - 1, 0, -1):
+            src = path.with_name(f"{path.name}.{idx}")
+            dst = path.with_name(f"{path.name}.{idx + 1}")
+            if src.exists():
+                src.replace(dst)
+        path.replace(path.with_name(f"{path.name}.1"))
+    except OSError:
+        pass
+
+
 def role_plan(worker_count, rsi_enabled, host, launcher_pid):
     """启动顺序：api → count 个 worker → 至多一个 rsi（RSI 进程锁本来只允许单实例）。"""
     plan = [{"role": "api", "log": "api.log", "extra_env": {}}]
@@ -1437,6 +1459,7 @@ class Supervisor:
             env = {}
             cwd = ROOT
             path = LOCAL / item["log"]
+            rotate_log_if_needed(path)
             stream = self.resources.enter_context(path.open("ab"))
             if role == "worker":
                 env["AAP_WORKER_ID"] = self.state["workerIds"][item["ordinal"] - 1]

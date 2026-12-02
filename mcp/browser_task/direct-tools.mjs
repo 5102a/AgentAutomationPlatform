@@ -17,7 +17,7 @@ import {
 import { resolveLaneHeaders } from './lane-headers.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { compactSnapshot } from './platform.mjs';
-import { assertAllowedPage, selectReachableSession } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } from './session-routing.mjs';
 import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
@@ -44,6 +44,11 @@ export function registerDirectBrowserTools({
   compactDiagnostics,
   summarizeDiagnosticsCounts,
 }) {
+  const cachedProviderProbe = createCachedProviderProbe(
+    candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
+    { negativeTtlMs: 30_000 },
+  );
+
   /**
    * 统一的直连工具生命周期包装：创建 trace、选择并连接 stagehand-native 会话、
    * 导航到 startUrl 并校验站点白名单、异常时安全关闭 tab 并记录失败索引。
@@ -85,7 +90,7 @@ export function registerDirectBrowserTools({
       // browser_extract / browser_inspect 全部报 "Stagehand is offline"。
       const choice = await selectReachableSession(
         targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
-        candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
+        cachedProviderProbe,
       );
       const selected = choice.session;
       if (!selected || selected.transport !== 'stagehand-native') {

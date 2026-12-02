@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { selectReachableSession, selectSession } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, isAuthRedirectUrl, selectReachableSession, selectSession } from './session-routing.mjs';
 
 /**
  * Provider 健康回退。
@@ -75,4 +75,54 @@ test('原有 selectSession 行为保持不变', () => {
   );
   assert.equal(selectSession(URL_, 'existing', undefined, [{ name: 'a', origins: ['http://127.0.0.1:5174'] }]).name, 'a');
   assert.throws(() => selectSession(URL_, 'existing', undefined, []), /No registered browser provider/);
+});
+
+test('enterprise SSO authOrigins allowed and unconfigured auth redirects throw AUTH_REDIRECT_REQUIRED', () => {
+  const ssoProviders = [
+    { name: 'corp', default: true, origins: ['https://lark-devops.bytedance.net'], authOrigins: ['https://id.custom-sso.example'] },
+  ];
+  const session = selectSession('https://lark-devops.bytedance.net/dashboard', 'existing', undefined, ssoProviders);
+  assert.doesNotThrow(() => assertAllowedPage('https://accounts.feishu.cn/accounts/page/login', session.origins));
+  assert.doesNotThrow(() => assertAllowedPage('https://id.custom-sso.example/oauth2/authorize', session.origins));
+  assert.equal(isAuthRedirectUrl('https://sso.other-corp.com/login'), true);
+  assert.throws(
+    () => assertAllowedPage('https://sso.other-corp.com/login', session.origins),
+    /AUTH_REDIRECT_REQUIRED:/,
+  );
+  assert.throws(
+    () => assertAllowedPage('https://evil.example.com/phish', session.origins),
+    /Browser went outside the site registered/,
+  );
+});
+
+test('createCachedProviderProbe caches offline provider within TTL and re-probes after expiry or invalidate', async () => {
+  let clock = 1000;
+  let calls = 0;
+  let aiOnline = false;
+  const probe = createCachedProviderProbe(
+    async p => {
+      calls += 1;
+      return p.name === 'ai' ? aiOnline : true;
+    },
+    { negativeTtlMs: 30_000, now: () => clock },
+  );
+
+  // First selection probes ai (offline) -> falls back to default
+  const r1 = await selectReachableSession(URL_, 'existing', undefined, providers, [], probe);
+  assert.equal(r1.session.name, 'default');
+  assert.equal(r1.fellBackFrom, 'ai');
+  assert.equal(calls, 2);
+
+  // Second selection within TTL skips probing ai (only probes default)
+  clock += 5_000;
+  const r2 = await selectReachableSession(URL_, 'existing', undefined, providers, [], probe);
+  assert.equal(r2.session.name, 'default');
+  assert.equal(calls, 3);
+
+  // After TTL expires and ai comes back online, re-probe selects ai
+  aiOnline = true;
+  clock += 30_000;
+  const r3 = await selectReachableSession(URL_, 'existing', undefined, providers, [], probe);
+  assert.equal(r3.session.name, 'ai');
+  assert.equal(r3.fellBackFrom, null);
 });
