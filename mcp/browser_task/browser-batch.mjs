@@ -72,6 +72,7 @@ export async function runBrowserBatch(page, steps, startUrl, signal) {
   const origin = new URL(startUrl).origin;
   const output = [];
   let mutated = false;
+  let dispatchUncertain = false;
   let index = 0;
   try {
     for (const step of steps) {
@@ -84,18 +85,20 @@ export async function runBrowserBatch(page, steps, startUrl, signal) {
             ? { status: await page.evaluate(browserTargetIdentity, { selector: step.selector, origin, op: 'click' }) }
             : await page.evaluate(inspectOrSet, { step, origin }));
         } catch {
-          if (step.op !== 'read') mutated = true;
+          if (step.op !== 'read') mutated = dispatchUncertain = true;
           throw new Error('BATCH_PAGE_CONTEXT: Browser command ended without a confirmed result.');
         }
         if (!result?.status) {
-          if (step.op !== 'read') mutated = true;
+          if (step.op !== 'read') mutated = dispatchUncertain = true;
           throw new Error('BATCH_PAGE_CONTEXT: Browser command ended without a confirmed result.');
         }
         if (result.status === 'ok') {
           if (step.op !== 'read') mutated = true;
           if (step.waitForNavigation) {
+            dispatchUncertain = true;
             while (page.url() === beforeUrl) await delay(20, undefined, { signal });
             if (new URL(page.url()).origin !== origin) throw new Error(stepErrors.outside);
+            dispatchUncertain = false;
           }
           output.push({ op: step.op, ...(step.op === 'read' && { text: result.text }) });
           index += 1;
@@ -111,6 +114,7 @@ export async function runBrowserBatch(page, steps, startUrl, signal) {
   } catch (error) {
     const detail = signal.aborted ? 'BATCH_TIMEOUT_OR_CANCELLED: Batch stopped before verification.' : error.message;
     throw Object.assign(new Error(detail), {
+      dispatchUncertain,
       batch: {
         completedSteps: index,
         ...(index < steps.length && { failedStep: index + 1 }),

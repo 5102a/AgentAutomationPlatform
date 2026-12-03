@@ -133,3 +133,10 @@ test('a refused redirect leaves no downloaded file or temporary output', async (
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test('paired snapshots show grounded CSS id hints on actionable elements', () => {
+  const tree = '[0-1] button: Save\n[0-2] StaticText: Example';
+  const identity = JSON.stringify(['BUTTON', [['id', 'save-draft']]]);
+  assert.equal(formatPairedSnapshot(tree, false, undefined, { '0-1': identity, '0-2': identity }),
+    '[0-1] button: Save [CSS #save-draft]\n[0-2] StaticText: Example');
+});

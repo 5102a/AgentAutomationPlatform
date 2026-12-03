@@ -35,7 +35,7 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 
 浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页；支持 `keepOpen` 的工具可主动保留任务页。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
 
-`browser_batch` 接收 `startUrl`、可选 `provider`、最多 20 个 `steps` 和可选总超时。每步传 `op` 与唯一的 CSS `selector`。`fill` 适用于文本输入框和文本域，`select` 按原生单选下拉框的 `value` 选择，`read` 可用 `text` 等待可见文本精确匹配。预期改变 URL 的点击设置 `waitForNavigation: true`。调用返回逐步结果、耗时和清理回执。失败回执包含 `completedSteps`、失败步骤与 `effect`，效果未知时先核对页面状态再重试。有业务副作用的提交沿用 `browser_task` 的 `operation` 对账路径。
+`browser_batch` 接收 `startUrl`、可选 `provider`、最多 20 个 `steps` 和可选总超时。每步传 `op` 与唯一的 CSS `selector`。`fill` 适用于文本输入框和文本域，`select` 按原生单选下拉框的 `value` 选择，`read` 可用 `text` 等待可见文本精确匹配。预期改变 URL 的点击设置 `waitForNavigation: true`。调用返回逐步结果、耗时和清理回执。失败回执包含 `completedSteps`、失败步骤与 `effect`，效果未知时先核对页面状态再重试。有业务副作用的提交沿用 `browser_task` 的 `operation` 对账路径。普通配对 `browser_task` 在掌握唯一选择器后可以复用相同执行器，将完整动作和读取校验合并到一个模型回合。
 
 `browser_task` 可选传入 `lanePreset` 和 `laneHeaders`。在本机 `local.json` 的 `lanePresets` 按需求登记 `{"预设名":{"provider":"ai-test","headers":{"x-example-lane":"test-example"}}}`，其中 `provider` 可省略。修改文件后重连 MCP。调用时可单独传 `laneHeaders`，也可与预设合用。头名按大小写不敏感处理，临时值覆盖同名预设值，其他预设值保留。有效头集合最多 4096 字节。临时值只在当前任务内生效。
 

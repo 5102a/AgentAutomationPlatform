@@ -22,6 +22,7 @@ import { compactSnapshot } from './platform.mjs';
 import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } from './session-routing.mjs';
 import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
+import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 
 const directWaitForSchema = z.strictObject({
@@ -573,29 +574,25 @@ export function registerDirectBrowserTools({
           if (captureScreenshot || placed.length > 0) {
             if (session.page.url() !== finalUrl) throw new Error('The page navigated before screenshot capture.');
             const tCap = performance.now();
-            if (fullPage || clipSelector || clip) {
-              const capParams = { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) };
-              if (clipSelector) {
-                const box = await session.page.evaluate(sel => {
-                  const el = document.querySelector(sel);
-                  if (!el) return null;
-                  el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-                  const r = el.getBoundingClientRect();
-                  return r.width > 0 && r.height > 0
-                    ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
-                    : null;
-                }, clipSelector);
-                if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
-                capParams.clip = box;
-                capParams.captureBeyondViewport = true;
-              } else if (clip) {
-                capParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
-              }
-              const capRes = await session.page.sendCDP('Page.captureScreenshot', capParams);
-              pngBytes = Buffer.from(capRes.data, 'base64');
-            } else {
-              pngBytes = await session.page.screenshot({ type: 'png' });
+            const capParams = { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) };
+            if (clipSelector) {
+              const box = await session.page.evaluate(sel => {
+                const el = document.querySelector(sel);
+                if (!el) return null;
+                el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0
+                  ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
+                  : null;
+              }, clipSelector);
+              if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
+              capParams.clip = box;
+              capParams.captureBeyondViewport = true;
+            } else if (clip) {
+              capParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
             }
+            const capRes = await capturePairedScreenshot(session.page, capParams);
+            pngBytes = Buffer.from(capRes.data, 'base64');
             if (session.page.url() !== finalUrl) throw new Error('The page navigated during screenshot capture.');
             captureMs = Math.round(performance.now() - tCap);
             const tWrite = performance.now();

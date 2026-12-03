@@ -1,3 +1,4 @@
+import { browserBatchSteps } from './browser-batch.mjs';
 import { browserFailure, readOperationStatus, safeTraceUrl } from './browser-task-recovery.mjs';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 
@@ -67,13 +68,20 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
   let writeFinished;
   const callTool = async (name, input, handler, taskSignal = signal) => {
     taskSignal.throwIfAborted();
+    const batch = name === 'batch' ? browserBatchSteps.safeParse(input.steps) : undefined;
+    if (batch) {
+      const activations = batch.success ? batch.data.filter(step => step.op === 'click').map(step => step.selector) : [];
+      if (!batch.success || operation || readOnlyMode || new Set(activations).size !== activations.length) {
+        return { isError: true, content: [{ type: 'text', text: 'PRE_DISPATCH_REJECTED (0 actions dispatched): Batch unavailable for this task or activates the same selector twice.' }] };
+      }
+    }
     const hasActions = name === 'run' && Object.hasOwn(input, 'actions');
     const parsed = hasActions ? actionSchema.safeParse(input.actions) : undefined;
     if (parsed && !parsed.success) {
       return { isError: true, content: [{ type: 'text', text: 'INVALID_ACTION: Use one to ten supported actions with current snapshot IDs.' }] };
     }
     const download = name === 'run' && typeof input.download === 'string';
-    const writes = download || Boolean(parsed?.success && parsed.data.some(isMutatingAction));
+    const writes = download || (batch ? batch.data.some(step => step.op !== 'read') : Boolean(parsed?.success && parsed.data.some(isMutatingAction)));
     if (readOnlyMode && writes) {
       return {
         isError: true,
@@ -84,8 +92,8 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       };
     }
     const actions = download ? [{ op: 'download', id: traceRef(input.download) }]
-      : parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
-    if (actions?.length > 1) {
+      : batch ? batch.data.map(({ op }) => ({ op })) : parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
+    if (parsed && actions?.length > 1) {
       const activations = parsed.data
         .filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'right_click' || op === 'drag')
         .map(({ op, id }) => `${op}:${normalizeSnapshotId(id).split('-').at(-1)}`);
@@ -98,7 +106,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
         return { isError: true, content: [{ type: 'text', text: JSON.stringify(error) }], structuredContent: { error } };
       }
     }
-    if ((name === 'run' && (pending || unresolved)) || (writes && verifiedApplied)) {
+    if (((name === 'run' || writes) && (pending || unresolved)) || (writes && verifiedApplied)) {
       const detail = browserFailure('RECONCILIATION_REQUIRED', 'dispatch', 'A browser action may still have changed state.',
         operation?.statusUrl ? 'agent' : 'human',
         operation?.statusUrl ? 'Call browser_task again using the same operation ID to reconcile before any new write.'
@@ -154,11 +162,14 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       const preDispatchRejected = !infrastructure && response.isError && preDispatchRejectedError.test(errText);
       const target = !infrastructure && response.isError && targetError.exec(errText);
       const snapshotChanged = !infrastructure && response.isError && snapshotChangedError.test(errText);
-      const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged || preDispatchRejected || authRedirect);
+      const rejected = Boolean((target && Number(target[2]) === 0) || snapshotChanged || preDispatchRejected || authRedirect
+        || (batch && response.structuredContent?.effect === 'not_dispatched'));
       if (writes) {
         if (rejected) await ledger.set(dispatched ? 'dispatching' : 'not_dispatched');
         else dispatched = true;
-        if (response.isError && !rejected && operation) unresolved = true;
+        if (response.isError && !rejected && (operation || (batch && response.structuredContent?.dispatchUncertain !== false))) {
+          unresolved = true;
+        }
       }
       lastError = response.isError
         ? downloadRedirect

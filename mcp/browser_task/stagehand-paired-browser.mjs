@@ -12,6 +12,7 @@ import {
   clearAnnotationsInPage,
   renderAnnotationsInPage,
 } from './annotate.mjs';
+import { browserBatchSteps, runBrowserBatch } from './browser-batch.mjs';
 import { GUIDE_CONTAINER_ID, clearGuideInPage } from './guide-overlay.mjs';
 import { registerPairedDevtoolsTool } from './paired-devtools.mjs';
 import { narratePairedAction, registerPairedGuideTool } from './paired-guide.mjs';
@@ -23,6 +24,28 @@ import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
+
+export async function capturePairedScreenshot(page, params, assist = true) {
+  const capture = () => page.sendCDP('Page.captureScreenshot', {
+    ...params,
+    ...(params.format === 'png' && { optimizeForSpeed: true }),
+  });
+  if (!assist) return capture();
+
+  let wake;
+  // A low-resolution screencast keeps hidden tabs rendering without changing their viewport or focus.
+  const timer = setTimeout(() => {
+    wake = page.sendCDP('Page.startScreencast', { format: 'jpeg', quality: 20, maxWidth: 64, maxHeight: 64 })
+      .then(() => true, () => false);
+  }, 800);
+  timer.unref();
+  try {
+    return await capture();
+  } finally {
+    clearTimeout(timer);
+    if (wake && await wake) await page.sendCDP('Page.stopScreencast', {}).catch(() => {});
+  }
+}
 
 /** 单张内联截图的上限：超过这个量级会拖垮模型请求。 */
 const MAX_INLINE_PNG_PREVIEW_BYTES = 220_000;
@@ -63,9 +86,6 @@ export function createStagehandPairedBrowser(config, signal) {
   }
 
   async function captureRawImage(page, { format = 'png', quality, fullPage = false, clipSelector, clip } = {}) {
-    if (!fullPage && !clipSelector && !clip) {
-      return await page.screenshot({ type: format, ...(quality !== undefined ? { quality } : {}) });
-    }
     const params = {
       format,
       ...(format === 'jpeg' && quality !== undefined ? { quality } : {}),
@@ -88,7 +108,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const rect = normalizeClipRect(clip);
       params.clip = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 };
     }
-    const res = await page.sendCDP('Page.captureScreenshot', params);
+    const res = await capturePairedScreenshot(page, params, !recording.isActive());
     return Buffer.from(res.data, 'base64');
   }
 
@@ -255,6 +275,38 @@ export function createStagehandPairedBrowser(config, signal) {
     return text(`${budgetWarningPrefix()}URL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'snapshot'));
 
+  if (config.allowBatch) {
+    server.registerTool('batch', {
+      description: 'Execute ordered same-origin steps in one call, using unique CSS selectors grounded in the current task. Supports click, fill, select and verified text reads. Stops at the first error.',
+      inputSchema: { steps: browserBatchSteps },
+    }, handle(async (page, { steps }, { preUrl, setPostUrl }) => {
+      const started = performance.now();
+      const batchSignal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
+      if (steps.some(step => step.op !== 'read')) latest = undefined;
+      try {
+        const result = await runBrowserBatch(page, steps, preUrl, batchSignal);
+        setPostUrl(result.url);
+        return text(JSON.stringify(result));
+      } catch (error) {
+        if (!error.batch) throw error;
+        const observed = error.batch.effect === 'unknown' && !error.dispatchUncertain && !signal.aborted
+          ? await takeSnapshot(page).catch(() => null) : null;
+        if (observed) setPostUrl(observed.url);
+        const result = text(JSON.stringify({
+          error: error.message, ...error.batch,
+          ...(observed && { next: 'Use the current page evidence before any new step. Do not repeat completed steps.' }),
+        }) + (observed ? '\n\n' + observed.formattedTree : ''));
+        return {
+          ...result,
+          structuredContent: { ...error.batch, dispatchUncertain: !observed },
+          isError: true,
+        };
+      } finally {
+        toolTimings.push({ tool: 'batch', count: steps.length, totalMs: Math.round(performance.now() - started) });
+      }
+    }, 'batch'));
+  }
+
   server.registerTool('query', {
     description: 'Strictly read-only DOM & computed style query by CSS selector (supports optional Shadow DOM pierce). Returns text, href, className, title, ariaLabel, value, checked, disabled, dataset, bounding rect, and optional full CSS box-model/typography/layout metrics for UI design fidelity QA.',
     inputSchema: {
@@ -370,9 +422,6 @@ export function createStagehandPairedBrowser(config, signal) {
       if (image.length > MAX_INLINE_PNG_PREVIEW_BYTES) {
         const tPreview = performance.now();
         previewBytes = await transcodePngBufferToJpeg(image, { maxBytes: MAX_INLINE_PNG_PREVIEW_BYTES }).catch(() => null);
-        if (!previewBytes) {
-          previewBytes = await captureInlinePreview(page, captureOpts).catch(() => null);
-        }
         previewMime = 'image/jpeg';
         previewMs = Math.round(performance.now() - tPreview);
       }
@@ -527,7 +576,10 @@ export function createStagehandPairedBrowser(config, signal) {
     };
     if (!sameDocument(await currentUrl(page), url)) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
     latest = { url, ids: snapshot.xpathMap, links: snapshot.urlMap, identities };
-    return { url, formattedTree: formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap), ms: Math.round(performance.now() - t0) };
+    const batchIdentities = config.allowBatch ? Object.fromEntries(Object.entries(snapshot.xpathMap)
+      .filter(([, xpath]) => !xpath.includes('//') && !/\/iframe(?:\[|\/)/i.test(xpath))
+      .map(([id, xpath]) => [id, identities?.[targetXPath(xpath)]])) : undefined;
+    return { url, formattedTree: formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap, batchIdentities), ms: Math.round(performance.now() - t0) };
   }
 
   function budgetWarningPrefix() {

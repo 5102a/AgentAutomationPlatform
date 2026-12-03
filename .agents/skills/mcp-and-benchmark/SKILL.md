@@ -51,7 +51,7 @@ node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --concurrency 6 --check-ba
 node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 ```
 
-`browser_batch` 的回归覆盖唯一选择器、跨页等待、结果校验与中途失败回执。与其他浏览器工具竞速时使用同一配对 Profile 和独立测试页，计入开页、动作、验证及关页。
+`browser_batch` 的回归覆盖唯一选择器、跨页等待、结果校验与中途失败回执。普通配对 `browser_task` 复用同一个批量执行器，检查中途中断的副作用记录以及只读、导览和受保护任务的适用边界。与其他浏览器工具竞速时使用同一配对 Profile 和独立测试页，计入开页、动作、验证及关页。并发截图对照同时核对保存产物的尺寸、PNG 格式和完成状态。
 
 ## 实机回归注意事项
 

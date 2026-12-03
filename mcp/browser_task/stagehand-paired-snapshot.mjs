@@ -18,8 +18,21 @@ function enrichSnapshotLinks(tree, links) {
   }).join('\n');
 }
 
-export function formatPairedSnapshot(tree, full = false, links = undefined) {
-  const enriched = enrichSnapshotLinks(tree, links);
+export function formatPairedSnapshot(tree, full = false, links = undefined, identityMap = undefined) {
+  let enriched = enrichSnapshotLinks(tree, links);
+  if (identityMap) {
+    let annotated = 0;
+    enriched = enriched.split('\n').map(line => {
+      const id = /^\s*\[(\d+(?:-\d+)*)\] (?:button|link|textbox|combobox|checkbox|radio|spinbutton|tab)\b/.exec(line)?.[1];
+      const identity = id && identityMap[id];
+      if (!identity || annotated >= 24) return line;
+      const [, attributes] = JSON.parse(identity);
+      const attr = attributes.find(([name, value]) => name === 'id' && /^[A-Za-z_][\w-]{0,79}$/.test(value));
+      if (!attr) return line;
+      annotated += 1;
+      return line + ' [CSS #' + attr[1] + ']';
+    }).join('\n');
+  }
   const mainBudget = 12_000;
   if (full || enriched.length <= mainBudget) return compactSnapshot(enriched);
   const lines = enriched.split(/\r?\n/);

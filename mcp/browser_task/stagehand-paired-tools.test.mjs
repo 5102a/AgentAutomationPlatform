@@ -18,10 +18,10 @@ const hooks = registerHooks({
     return next(specifier, context);
   },
 });
-const { createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
+const { capturePairedScreenshot, createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
 hooks.deregister();
 
-async function pairedTools(t, { screenshotDir, capture, navigation } = {}) {
+async function pairedTools(t, { screenshotDir, capture, navigation, allowBatch = false, evaluateBatch } = {}) {
   const origin = 'http://127.0.0.1:9753';
   const location = { href: origin + '/' };
   const dom = {
@@ -46,6 +46,8 @@ async function pairedTools(t, { screenshotDir, capture, navigation } = {}) {
       ? { currentUrl: location.href, readyState: 'complete', hasMainContent: true }
       : navigation && input === '/html/body/a'
         ? origin + '/next'
+      : evaluateBatch && (expression.name === 'inspectOrSet' || input?.op === 'click')
+        ? evaluateBatch(expression, input)
       : expression.name === 'renderAnnotationsInPage'
         ? [{ label: 'Fixture target' }]
         : ['browserTargetIdentity', 'clearGuideInPage', 'clearAnnotationsInPage'].includes(expression.name)
@@ -58,7 +60,7 @@ async function pairedTools(t, { screenshotDir, capture, navigation } = {}) {
     screenshot: async ({ type }) => Buffer.from((await capture('Page.captureScreenshot', { format: type })).data, 'base64'),
   };
   const task = createStagehandPairedBrowser({
-    origins: [origin], startUrl: location.href, screenshotDir,
+    origins: [origin], startUrl: location.href, screenshotDir, allowBatch,
     testSession: { page, finish: async () => ({ status: 'closed' }) },
   }, AbortSignal.timeout(5_000));
   const client = new Client({ name: 'paired-tools-test', version: '1.0.0' });
@@ -89,8 +91,9 @@ test('paired screenshot reports a saved PNG even when the inline preview fails',
   const screenshotDir = await mkdtemp(path.join(tmpdir(), 'aap-paired-tools-'));
   t.after(() => rm(screenshotDir, { recursive: true, force: true }));
   const png = Buffer.alloc(230_000, 123);
-  const call = await pairedTools(t, { screenshotDir, capture: async (_method, { format }) => {
-    if (format !== 'png') throw new Error('Injected preview capture failure');
+  const captures = [];
+  const call = await pairedTools(t, { screenshotDir, capture: async (_method, { format, optimizeForSpeed }) => {
+    captures.push({ format, optimizeForSpeed });
     return { data: png.toString('base64') };
   } });
   const result = await call('screenshot', { save: true, fullPage: true });
@@ -98,6 +101,7 @@ test('paired screenshot reports a saved PNG even when the inline preview fails',
   const receipt = JSON.parse(result.content[0].text);
   assert.equal(receipt.previewUnavailable, true);
   assert.deepEqual(await readFile(receipt.saved), png);
+  assert.deepEqual(captures, [{ format: 'png', optimizeForSpeed: true }]);
   assert.equal(result.content.length, 1);
 });
 
@@ -187,4 +191,38 @@ test('paired follow rejects a committed cross-origin redirect before reading the
   assert.equal(result.isError, true);
   assert.match(result.content[0].text, /outside the site registered/);
   assert.deepEqual(navigation.loadStates, []);
+});
+
+test('paired batch runs ordered steps on the current tab and returns verified evidence', async t => {
+  const executed = [];
+  const call = await pairedTools(t, { allowBatch: true, evaluateBatch: (_fn, input) => {
+    executed.push(input.step?.op ?? input.op);
+    if (input.op === 'click') return 'ok';
+    return input.step.op === 'read' ? { status: 'ok', text: 'Saved' } : { status: 'ok' };
+  } });
+  const result = await call('batch', { steps: [
+    { op: 'fill', selector: '#name', value: 'Example' },
+    { op: 'click', selector: '#save' },
+    { op: 'read', selector: '#status', text: 'Saved' },
+  ] });
+  assert.equal(result.isError, undefined);
+  assert.deepEqual(executed, ['fill', 'click', 'read']);
+  assert.equal(JSON.parse(result.content[0].text).steps.at(-1).text, 'Saved');
+});
+
+test('a stalled paired screenshot wakes and stops a temporary screencast', async () => {
+  const calls = [];
+  const capture = Promise.withResolvers();
+  const keepAlive = setTimeout(() => capture.reject(new Error('Capture did not wake')), 2_000);
+  try {
+    const result = await capturePairedScreenshot({ async sendCDP(method) {
+      calls.push(method);
+      if (method === 'Page.captureScreenshot') return capture.promise;
+      if (method === 'Page.startScreencast') capture.resolve({ data: 'frame' });
+    } }, { format: 'png' });
+    assert.equal(result.data, 'frame');
+    assert.deepEqual(calls, ['Page.captureScreenshot', 'Page.startScreencast', 'Page.stopScreencast']);
+  } finally {
+    clearTimeout(keepAlive);
+  }
 });

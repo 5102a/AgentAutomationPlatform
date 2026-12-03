@@ -64,7 +64,7 @@ test('batch stops on an uncertain write and never dispatches later actions', asy
     { op: 'fill', selector: 'input', value: 'x' }, { op: 'click', selector: 'button' },
     { op: 'click', selector: '#confirm' },
   ], start, signal()), error => error.batch.completedSteps === 1 && error.batch.failedStep === 2
-    && error.batch.effect === 'unknown');
+    && error.batch.effect === 'unknown' && error.dispatchUncertain);
   assert.deepEqual(calls, ['fill', 'click']);
 });
 
@@ -77,4 +77,13 @@ test('batch deadline interrupts a pending read', async () => {
   } finally {
     clearTimeout(keepAlive);
   }
+});
+
+test('an unsuccessful post-write read does not make the completed action unacknowledged', async () => {
+  const page = { url: () => start, evaluate: async (_fn, { step }) =>
+    ({ status: step.op === 'read' ? 'ambiguous' : 'ok' }) };
+  await assert.rejects(runBrowserBatch(page, [
+    { op: 'fill', selector: 'input', value: 'x' }, { op: 'read', selector: 'output' },
+  ], start, signal()), error => error.batch.completedSteps === 1 && error.batch.failedStep === 2
+    && error.batch.effect === 'unknown' && error.dispatchUncertain === false);
 });

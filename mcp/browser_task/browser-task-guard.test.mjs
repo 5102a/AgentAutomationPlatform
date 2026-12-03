@@ -87,3 +87,43 @@ test('a blocked paired download redirect retains its reason after diagnostics', 
   assert.equal(guard.lastError()?.code, 'DOWNLOAD_REDIRECT_BLOCKED');
   assert.equal(guard.lastError()?.effect, 'unknown');
 });
+
+test('deterministic batch records prior dispatch and blocks a new write after an uncertain step', async () => {
+  const states = [];
+  const signal = new AbortController().signal;
+  const guard = guardBrowserTools({ record: async () => {} }, { set: async state => states.push(state) }, undefined, signal);
+  const steps = [{ op: 'fill', selector: '#name', value: 'example' }, { op: 'read', selector: '#result', text: 'Saved' }];
+  const result = await guard.callTool('batch', { steps }, async () => ({
+    ...failureText('Batch stopped after filling the input.'),
+    structuredContent: { effect: 'unknown', completedSteps: 1 },
+  }));
+  assert.equal(result.isError, true);
+  assert.deepEqual(states, ['dispatching']);
+  assert.equal(guard.uncertain(), true);
+  await guard.callTool('snapshot', {}, async () => ({ content: [] }));
+  const blocked = await guard.callTool('batch', { steps }, async () => assert.fail('repeated side effect'));
+  assert.equal(blocked.isError, true);
+});
+
+test('batch is rejected before dispatch for protected operations and readonly tasks', async () => {
+  const steps = [{ op: 'click', selector: '#save' }];
+  for (const [operation, readOnlyMode] of [[{ id: 'save' }, false], [undefined, true]]) {
+    const guard = guardBrowserTools({ record: async () => {} }, { set: async () => {} },
+      operation, new AbortController().signal, undefined, { readOnlyMode });
+    const result = await guard.callTool('batch', { steps }, async () => assert.fail('forbidden batch dispatched'));
+    assert.equal(result.isError, true);
+    assert.equal(guard.dispatched(), false);
+  }
+});
+
+test('a confirmed partial batch with fresh evidence allows a new verified step', async () => {
+  const signal = new AbortController().signal;
+  const guard = guardBrowserTools({ record: async () => {} }, { set: async () => {} }, undefined, signal);
+  await guard.callTool('batch', { steps: [{ op: 'click', selector: '#open' }, { op: 'read', selector: '#receipt' }] },
+    async () => ({ ...failureText('Fresh page evidence'), structuredContent: { completedSteps: 1, effect: 'unknown', dispatchUncertain: false } }));
+  assert.equal(guard.dispatched(), true);
+  assert.equal(guard.uncertain(), false);
+  const continued = await guard.callTool('batch', { steps: [{ op: 'fill', selector: '#email', value: 'qa@example.test' }] },
+    async () => ({ content: [{ type: 'text', text: 'Filled' }] }));
+  assert.equal(continued.isError, undefined);
+});
