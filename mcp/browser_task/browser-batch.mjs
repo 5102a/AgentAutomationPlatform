@@ -14,7 +14,7 @@ export const browserBatchSteps = z.array(z.discriminatedUnion('op', [
 
 export const browserBatchTimeout = timeoutMs.optional().describe('Total timeout in milliseconds, including navigation (default 15000).');
 
-function inspectOrSet({ step, origin }) {
+function inspectOrSet({ step, origin, probe }) {
   if (location.origin !== origin) return { status: 'outside' };
   let matches;
   try { matches = document.querySelectorAll(step.selector); }
@@ -43,6 +43,7 @@ function inspectOrSet({ step, origin }) {
   } else {
     return { status: 'blocked' };
   }
+  if (probe) return { status: 'ok' };
   Object.getOwnPropertyDescriptor(prototype, 'value').set.call(el, step.value);
   el.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
   el.dispatchEvent(new Event('change', { bubbles: true }));
@@ -77,23 +78,29 @@ export async function runBrowserBatch(page, steps, startUrl, signal) {
   try {
     for (const step of steps) {
       const beforeUrl = page.url();
+      let probe = false;
       while (true) {
         signal.throwIfAborted();
+        const canDispatch = step.op !== 'read' && !probe;
         let result;
         try {
           result = await withBatchDeadline(signal, async () => step.op === 'click'
-            ? { status: await page.evaluate(browserTargetIdentity, { selector: step.selector, origin, op: 'click' }) }
-            : await page.evaluate(inspectOrSet, { step, origin }));
+            ? { status: await page.evaluate(browserTargetIdentity, { selector: step.selector, origin, op: probe ? 'check' : 'click' }) }
+            : await page.evaluate(inspectOrSet, { step, origin, probe }));
         } catch {
-          if (step.op !== 'read') mutated = dispatchUncertain = true;
+          if (canDispatch) mutated = dispatchUncertain = true;
           throw new Error('BATCH_PAGE_CONTEXT: Browser command ended without a confirmed result.');
         }
         if (!result?.status) {
-          if (step.op !== 'read') mutated = dispatchUncertain = true;
+          if (canDispatch) mutated = dispatchUncertain = true;
           throw new Error('BATCH_PAGE_CONTEXT: Browser command ended without a confirmed result.');
         }
         if (result.status === 'ok') {
-          if (step.op !== 'read') mutated = true;
+          if (probe) {
+            probe = false;
+            continue;
+          }
+          if (canDispatch) mutated = true;
           if (step.waitForNavigation) {
             dispatchUncertain = true;
             while (page.url() === beforeUrl) await delay(20, undefined, { signal });
@@ -105,6 +112,8 @@ export async function runBrowserBatch(page, steps, startUrl, signal) {
           break;
         }
         if (result.status !== 'missing') throw new Error(stepErrors[result.status] ?? 'BATCH_STEP_FAILED: Browser step failed.');
+        // A pending readiness check cannot send a write when the deadline passes.
+        probe = step.op !== 'read';
         await delay(20, undefined, { signal });
       }
     }

@@ -65,6 +65,7 @@ const MAX_INLINE_PNG_PREVIEW_BYTES = 220_000;
 export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
   const text = message => ({ content: [{ type: 'text', text: message }] });
+  const visited = new Set();
   const savedScreenshots = [];
   const savedDownloads = [];
   const attemptedDownloadLinks = new Set();
@@ -294,7 +295,7 @@ export function createStagehandPairedBrowser(config, signal) {
         if (observed) setPostUrl(observed.url);
         const result = text(JSON.stringify({
           error: error.message, ...error.batch,
-          ...(observed && { next: 'Use the current page evidence before any new step. Do not repeat completed steps.' }),
+          ...(!error.dispatchUncertain && { next: 'Inspect the failed step on the current page before continuing. For select steps, query the options for their actual values. Do not repeat completed steps.' }),
         }) + (observed ? '\n\n' + observed.formattedTree : ''));
         return {
           ...result,
@@ -575,6 +576,7 @@ export function createStagehandPairedBrowser(config, signal) {
       } catch { return before === after; }
     };
     if (!sameDocument(await currentUrl(page), url)) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
+    visited.add(url);
     latest = { url, ids: snapshot.xpathMap, links: snapshot.urlMap, identities };
     const batchIdentities = config.allowBatch ? Object.fromEntries(Object.entries(snapshot.xpathMap)
       .filter(([, xpath]) => !xpath.includes('//') && !/\/iframe(?:\[|\/)/i.test(xpath))
@@ -990,6 +992,7 @@ export function createStagehandPairedBrowser(config, signal) {
     server,
     bootstrap,
     finish,
+    visited: () => visited,
     diagnostics: async () => (activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null),
     screenshots: () => [...savedScreenshots],
     downloadArtifacts: () => [...savedDownloads],

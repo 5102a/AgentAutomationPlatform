@@ -87,3 +87,42 @@ test('an unsuccessful post-write read does not make the completed action unackno
   ], start, signal()), error => error.batch.completedSteps === 1 && error.batch.failedStep === 2
     && error.batch.effect === 'unknown' && error.dispatchUncertain === false);
 });
+
+test('waiting for a missing option never leaves an unacknowledged write', async () => {
+  const controller = new AbortController();
+  const attempted = [];
+  const page = {
+    url: () => start,
+    async evaluate(_fn, { step, probe }) {
+      attempted.push([step.selector, probe]);
+      if (step.selector === '#first') return { status: 'ok' };
+      if (!probe) return { status: 'missing' };
+      controller.abort();
+      return new Promise(() => {});
+    },
+  };
+
+  await assert.rejects(runBrowserBatch(page, [
+    { op: 'fill', selector: '#first', value: 'x' },
+    { op: 'select', selector: '#options', value: 'value' },
+  ], start, controller.signal), error => error.batch.completedSteps === 1
+    && error.batch.failedStep === 2 && !error.dispatchUncertain);
+  assert.deepEqual(attempted, [['#first', false], ['#options', false], ['#options', true]]);
+});
+
+test('a control becoming ready causes one dispatch after the read-only probe', async () => {
+  const attempted = [];
+  const page = {
+    url: () => start,
+    async evaluate(_fn, { probe }) {
+      attempted.push(probe);
+      return { status: attempted.length === 1 ? 'missing' : 'ok' };
+    },
+  };
+
+  const result = await runBrowserBatch(page, [
+    { op: 'select', selector: '#options', value: 'value' },
+  ], start, signal());
+  assert.deepEqual(attempted, [false, true, false]);
+  assert.deepEqual(result.steps, [{ op: 'select' }]);
+});
