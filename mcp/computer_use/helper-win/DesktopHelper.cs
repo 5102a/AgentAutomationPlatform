@@ -344,7 +344,8 @@ namespace AapDesktopHelper
                 if (IsWindowCloaked(hwnd)) return true;
 
                 int style = GetWindowLong(hwnd, GWL_EXSTYLE);
-                if ((style & WS_EX_TOOLWINDOW) != 0) return true;
+                IntPtr owner = GetWindow(hwnd, GW_OWNER);
+                if ((style & WS_EX_TOOLWINDOW) != 0 && (hwnd != foreground || owner == IntPtr.Zero)) return true;
 
                 RECT rect;
                 if (!TryGetWindowBounds(hwnd, out rect)) return true;
@@ -375,6 +376,7 @@ namespace AapDesktopHelper
                     { "sensitive", sensitive }
                 };
                 if (displayId != null) entry["displayId"] = displayId;
+                if (owner != IntPtr.Zero) entry["ownerWindowId"] = (ulong)owner.ToInt64();
                 windows.Add(entry);
 
                 if (focused)

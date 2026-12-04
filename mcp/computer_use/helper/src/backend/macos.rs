@@ -1081,6 +1081,7 @@ impl DesktopBackend for MacosBackend {
                 .map(|d| d.id);
             windows.push(WindowInfo {
                 window_id,
+                owner_window_id: None,
                 pid,
                 app_name,
                 title,

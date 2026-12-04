@@ -1,8 +1,9 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   checkWindowGuard,
+  findOwnedForegroundWindow,
   normalizedToLogical,
   sanitizeActionForTrace,
 } from './safety-guard.mjs';
@@ -27,6 +28,27 @@ export {
   pruneMessageImages,
   resolveAdaptiveCaptureSpec,
 };
+
+function matchesResult(a11y, { text, title }) {
+  // Windows clips at 120 code units; macOS uses a trailing ellipsis for clipped text.
+  if (a11y?.truncated || [text, title].some(field => field && (field.length >= 120 || field.endsWith('…')))) return false;
+  const matches = a11y?.elements?.filter(el => !el.sensitive && el.bounds?.width > 0 && el.bounds?.height > 0
+    && (title ? el.title === title : [el.title, el.value].includes(text)));
+  return matches?.length === 1 && (!title || matches[0].value === text);
+}
+
+async function hasPngHeader(file) {
+  const handle = await open(file, 'r');
+  try {
+    const header = Buffer.alloc(24);
+    const { bytesRead } = await handle.read(header);
+    return bytesRead === header.length && header.subarray(0, 8).equals(Buffer.from('89504e470d0a1a0a', 'hex'))
+      && header.toString('ascii', 12, 16) === 'IHDR'
+      && header.readUInt32BE(16) > 0 && header.readUInt32BE(20) > 0;
+  } finally {
+    await handle.close();
+  }
+}
 
 function isElevatedFocusLockError(err) {
   if (!err) return false;
@@ -197,6 +219,7 @@ export async function runDesktopAgentTask({
   const actionLog = [];
   const allowedApps = targetApp ? resolveDesktopAppCandidates(targetApp) : [];
   let effectiveWindowId = targetWindowId;
+  let ownedWindowAnchorId;
   let effectiveDisplayId = displayId;
   let lastActionErrorStreak = 0;
   let lastToolWasPlainObserve = false;
@@ -339,6 +362,11 @@ export async function runDesktopAgentTask({
       const byId = winSnap.windows?.find(w => w.windowId === effectiveWindowId);
       if (byId) return byId;
     }
+    if (ownedWindowAnchorId !== undefined) {
+      const anchor = winSnap.windows?.find(w => w.windowId === ownedWindowAnchorId);
+      ownedWindowAnchorId = undefined;
+      if (anchor) return anchor;
+    }
     for (const candidate of allowedApps) {
       const lower = candidate.toLowerCase();
       const exact = winSnap.windows?.find(w => w.appName?.toLowerCase() === lower);
@@ -353,14 +381,23 @@ export async function runDesktopAgentTask({
     tag,
     mode = effectiveWindowId ? 'window' : 'full',
     includeA11y = true,
-    { overrideDisplayId, highDetail = false, region, prefetchedWinSnap = null } = {},
+    { overrideDisplayId, highDetail = false, region, prefetchedWinSnap = null, exactWindow = false, verifyResult, skipCaptureOnMatch = false, windowCaptureError } = {},
   ) => {
     const obsStart = performance.now();
     const listStart = performance.now();
     const winSnap = prefetchedWinSnap || await helper.call('list_windows', {}, { signal: deadline });
     latestWinSnap = winSnap;
     const listWindowsMs = prefetchedWinSnap ? 0 : Math.round(performance.now() - listStart);
-    const matchedWin = resolveMatchingWindow(winSnap);
+    let matchedWin = resolveMatchingWindow(winSnap);
+    if (windowCaptureError && !matchedWin) throw windowCaptureError;
+    if (!exactWindow && mode === 'window' && matchedWin) {
+      const anchor = winSnap.windows?.find(w => w.windowId === ownedWindowAnchorId) ?? matchedWin;
+      const owned = findOwnedForegroundWindow(winSnap, anchor);
+      if (owned) {
+        ownedWindowAnchorId = anchor.windowId;
+        matchedWin = owned;
+      }
+    }
     // Auto-rebind if previously bound windowId closed/recreated so observation never fails with stale WINDOW_NOT_FOUND
     if (matchedWin && matchedWin.windowId !== effectiveWindowId) {
       effectiveWindowId = matchedWin.windowId;
@@ -391,6 +428,19 @@ export async function runDesktopAgentTask({
       a11yMs = Math.round(performance.now() - a11yStart);
     }
     latestA11y = a11y;
+    const verified = verifyResult?.(a11y, resolvedWinId, winSnap) === true;
+    if (verified && skipCaptureOnMatch) {
+      await trace.record('observe', {
+        tag,
+        windowId: resolvedWinId,
+        durationMs: Math.round(performance.now() - obsStart),
+        listWindowsMs,
+        a11yMs,
+        captureMs: 0,
+        a11yCount: a11y.elements.length,
+      });
+      return { verified: true };
+    }
     const spec = resolveAdaptiveCaptureSpec({
       fidelity,
       groundingMode,
@@ -410,18 +460,27 @@ export async function runDesktopAgentTask({
     const drawGrid = optGrid && spec.drawGrid;
     const gridDivisions = drawGrid ? spec.gridDivisions : 0;
     const capStart = performance.now();
-    const cap = await helper.call('capture', {
-      mode: useWindowMode ? 'window' : 'full',
-      ...(useWindowMode ? { windowId: resolvedWinId, compositeWindow: !background } : targetDispId !== undefined ? { displayId: targetDispId } : {}),
-      maxDimension: spec.maxDimension,
-      format: spec.format,
-      outputPath: shotPath,
-      includeBase64: true,
-      drawGrid,
-      gridDivisions,
-      includeOcr: needOcr,
-      ...(region ? { region } : {}),
-    }, { signal: deadline });
+    let cap;
+    try {
+      cap = await helper.call('capture', {
+        mode: useWindowMode ? 'window' : 'full',
+        ...(useWindowMode ? { windowId: resolvedWinId, compositeWindow: !background } : targetDispId !== undefined ? { displayId: targetDispId } : {}),
+        maxDimension: spec.maxDimension,
+        format: spec.format,
+        outputPath: shotPath,
+        includeBase64: true,
+        drawGrid,
+        gridDivisions,
+        includeOcr: needOcr,
+        ...(region ? { region } : {}),
+      }, { signal: deadline });
+    } catch (err) {
+      if (err.code !== 'WINDOW_NOT_FOUND' || !useWindowMode || exactWindow || windowCaptureError) throw err;
+      await trace.record('observation_window_changed', { tag, windowId: resolvedWinId });
+      return await captureObservation(tag, mode, includeA11y, {
+        overrideDisplayId, highDetail, region, verifyResult, skipCaptureOnMatch, windowCaptureError: err,
+      });
+    }
     const captureMs = Math.round(performance.now() - capStart);
     const durationMs = Math.round(performance.now() - obsStart);
     latestCapture = cap;
@@ -429,6 +488,8 @@ export async function runDesktopAgentTask({
     if (cap.path) screenshots.push({ tag, path: cap.path, mimeType: cap.mimeType, fidelityTier: spec.tier });
     await trace.record('observe', {
       tag,
+      windowId: resolvedWinId,
+      ownerWindowId: matchedWin?.ownerWindowId,
       durationMs,
       listWindowsMs,
       a11yMs,
@@ -442,7 +503,7 @@ export async function runDesktopAgentTask({
       ocrCount: latestOcrElements.length,
       hasRegion: Boolean(region),
     });
-    return { winSnap, cap, a11y, ocrElements: latestOcrElements, spec };
+    return { winSnap, cap, a11y, ocrElements: latestOcrElements, spec, verified };
   };
 
   /**
@@ -740,6 +801,7 @@ export async function runDesktopAgentTask({
       const res = await helper.call('perform_action', { action: 'show_desktop' }, { signal: deadline });
       const durationMs = Math.round(performance.now() - actStart);
       effectiveWindowId = undefined;
+      ownedWindowAnchorId = undefined;
       await captureRecordingFrame({ hudText: 'Show Desktop' });
       actionLog.push({ step: stepNum, tool: 'show_desktop', targeting: 'none', durationMs });
       await trace.record('action', { step: stepNum, action: 'show_desktop', targeting: 'none', durationMs });
@@ -776,6 +838,22 @@ export async function runDesktopAgentTask({
       timings: { totalMs, ...summary.breakdownMs },
       metrics: { counts: summary.counts, slowestSteps: summary.slowestSteps },
     };
+  };
+
+  const finishTask = async ({ completed, blocked = 'none', answer, verifiedBy }) => {
+    deadline.throwIfAborted();
+    await trace.record('task_finished', { completed, blocked, ...(verifiedBy ? { verifiedBy } : {}) });
+    return await finalizeResult({
+      completed,
+      blocked,
+      answer,
+      steps: stepCount,
+      actions: actionLog,
+      modelRequests,
+      usage: { inputTokens: totalInputTokens, outputTokens: totalOutputTokens },
+      screenshots,
+      traceId: trace.id,
+    });
   };
 
   const runLoop = async () => {
@@ -894,8 +972,9 @@ export async function runDesktopAgentTask({
     },
   ];
 
-  while (stepCount < maxSteps) {
+  while (stepCount <= maxSteps) {
     deadline.throwIfAborted();
+    const verificationOnly = stepCount === maxSteps;
     const prunedMessages = pruneMessageImages(messages, MAX_RETAINED_IMAGES, { compactText: optPruneOcrText });
     modelRequests += 1;
     const reqStart = performance.now();
@@ -903,9 +982,9 @@ export async function runDesktopAgentTask({
       gatewayUrl: config.gatewayUrl,
       authToken,
       route: config.route,
-      system,
+      system: verificationOnly ? system + "\nThe action budget is exhausted. Call finish now with completed=true only if the existing evidence verifies the entire goal. Do not request another action or observation." : system,
       messages: prunedMessages,
-      tools: activeTools,
+      tools: verificationOnly ? activeTools.filter(tool => tool.name === "finish") : activeTools,
       signal: deadline,
       onProgress: () => onProgress?.({ kind: 'model_stream', turn: modelRequests }),
     });
@@ -925,8 +1004,9 @@ export async function runDesktopAgentTask({
     const assistantContent = Array.isArray(body.content) ? body.content : [];
     messages.push({ role: 'assistant', content: assistantContent });
 
-    const toolUses = assistantContent.filter(b => b.type === 'tool_use');
+    const toolUses = assistantContent.filter(b => b.type === 'tool_use' && (!verificationOnly || b.name === 'finish'));
     if (toolUses.length === 0) {
+      if (verificationOnly) break;
       const textAnswer = assistantContent
         .filter(b => b.type === 'text')
         .map(b => b.text)
@@ -949,24 +1029,22 @@ export async function runDesktopAgentTask({
     for (const call of toolUses) {
       onProgress?.({ kind: 'tool_start', tool: call.name, step: stepCount + 1 });
       const input = call.input ?? {};
+      const localAnswer = toolUses.length === 1 && guideMode === 'off' && recConfig?.mode !== 'manual'
+        && typeof input.finishAnswer === 'string' ? input.finishAnswer.trim() : '';
       if (call.name === 'finish') {
-        await trace.record('task_finished', {
-          completed: Boolean(input.completed),
-          blocked: input.blocked ?? 'none',
-        });
-        return await finalizeResult({
+        return await finishTask({
           completed: Boolean(input.completed),
           blocked: input.blocked ?? 'none',
           answer: String(input.answer ?? ''),
-          steps: stepCount,
-          actions: actionLog,
-          modelRequests,
-          usage: { inputTokens: totalInputTokens, outputTokens: totalOutputTokens },
-          screenshots,
-          traceId: trace.id,
         });
       }
 
+      if (stepCount >= maxSteps) {
+        toolResults.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: [{
+          type: 'text', text: 'The action budget is exhausted. No action was dispatched.',
+        }] });
+        continue;
+      }
       stepCount += 1;
       if (showIndicator) {
         void helper.call('overlay_update', {
@@ -1004,6 +1082,10 @@ export async function runDesktopAgentTask({
       }
 
       try {
+        if (preActionWinSnap && ownedWindowAnchorId !== undefined && effectiveWindowId !== undefined &&
+            !preActionWinSnap.windows?.some(window => window.windowId === effectiveWindowId)) {
+          throw Object.assign(new Error('The owned window closed before this action was dispatched.'), { code: 'WINDOW_NOT_FOUND' });
+        }
         if (call.name === 'list_windows') {
           const winSnap = await helper.call('list_windows', {}, { signal: deadline });
           const needle = input.appFilter?.trim().toLowerCase();
@@ -1038,7 +1120,10 @@ export async function runDesktopAgentTask({
             continue;
           }
           lastToolWasPlainObserve = isPlainObserve;
-          if (typeof input.windowId === 'number') effectiveWindowId = input.windowId;
+          if (typeof input.windowId === 'number') {
+            effectiveWindowId = input.windowId;
+            ownedWindowAnchorId = undefined;
+          }
           const obs = await captureObservation(
             `step-${stepCount}`,
             input.mode || (targetApp || effectiveWindowId ? 'window' : 'full'),
@@ -1047,6 +1132,7 @@ export async function runDesktopAgentTask({
               overrideDisplayId: input.displayId,
               highDetail: Boolean(input.highDetail),
               region: input.region,
+              exactWindow: typeof input.windowId === 'number',
             },
           );
           toolResults.push({
@@ -1080,6 +1166,12 @@ export async function runDesktopAgentTask({
           lastToolWasPlainObserve = false;
           const batch = Array.isArray(input.actions) ? input.actions.slice(0, 8) : [];
           if (batch.length === 0) throw new Error('act_batch requires at least one action.');
+          const resultWindowId = effectiveWindowId;
+          const checks = input.verify;
+          const hasChecks = Array.isArray(checks) && checks.length >= 1 && checks.length <= 8
+            && checks.every(check => typeof check?.text === 'string' && check.text.trim()
+              && (check.title === undefined || (typeof check.title === 'string' && check.title.trim())));
+          const changedChecks = hasChecks && latestA11y && checks.some(check => !matchesResult(latestA11y, check));
           const borrowCtx = { borrowed: false, prevPid: null, prevCursor: null };
           const completedInBatch = [];
           let batchError = null;
@@ -1182,9 +1274,19 @@ export async function runDesktopAgentTask({
             }
           }
           const escalateNoChange = sawNoChange && lastActionErrorStreak >= 2;
+          const canVerify = changedChecks && resultWindowId !== undefined;
           const postObs = await captureObservation(`step-${stepCount}`, targetApp || effectiveWindowId ? 'window' : 'full', true, {
             highDetail: escalateNoChange,
+            verifyResult: canVerify ? (a11y, windowId, snap) => windowId === resultWindowId
+              && checkWindowGuard(snap, {}).ok && checks.every(check => matchesResult(a11y, check)) : undefined,
+            skipCaptureOnMatch: Boolean(localAnswer),
           });
+          if (hasChecks) {
+            await trace.record('batch_verification', { step: stepCount, checkCount: checks.length, verified: postObs.verified === true });
+          }
+          if (localAnswer && postObs.verified) {
+            return await finishTask({ completed: true, answer: localAnswer, verifiedBy: 'batch' });
+          }
           toolResults.push({
             type: 'tool_result',
             tool_use_id: call.id,
@@ -1193,6 +1295,9 @@ export async function runDesktopAgentTask({
                 type: 'text',
                 text: [
                   `Batch succeeded (${completedInBatch.length} actions): ${completedInBatch.join(' -> ')}${settleNote}`,
+                  ...(input.verify !== undefined ? [postObs.verified
+                    ? 'Exact result checks passed in the fresh accessibility state.'
+                    : 'Exact result checks were not confirmed. Inspect this fresh state before continuing.'] : []),
                   ...(escalateNoChange
                     ? ['ESCALATION: 2+ consecutive actions caused no UI change. Upgraded observation to high detail. Stop using raw coordinates — use a listed A11y elementId (e# / ax_press), OCR id (t#), or a keyboard shortcut (hotkey) instead.']
                     : sawNoChange
@@ -1250,6 +1355,7 @@ export async function runDesktopAgentTask({
           lastToolWasPlainObserve = false;
           effectiveDisplayId = Number(input.displayId);
           effectiveWindowId = undefined;
+          ownedWindowAnchorId = undefined;
           const obs = await captureObservation(`step-${stepCount}`, 'full', groundingMode !== 'vision', {
             overrideDisplayId: effectiveDisplayId,
           });
@@ -1367,20 +1473,36 @@ export async function runDesktopAgentTask({
             maxDimension: 1600,
             format: 'png',
             outputPath: annPath,
-            includeBase64: true,
+            includeBase64: false,
             ...(input.region ? { region: input.region } : {}),
             annotations: resolved,
           }, { signal: deadline });
+          if (cap.path !== annPath || cap.mimeType !== 'image/png' || !await hasPngHeader(annPath)) {
+            throw new Error('The annotation capture did not save a valid PNG at the requested output path.');
+          }
+          const withinImage = ({ box: { x, y, width, height } }) =>
+            [x, y, width, height].every(Number.isFinite) && x >= 0 && y >= 0 && width > 0 && height > 0
+            && x + width <= 1000 && y + height <= 1000;
+          const sameBounds = cap.logicalBounds && latestCapture?.logicalBounds
+            && ['x', 'y', 'width', 'height'].every(key => cap.logicalBounds[key] === latestCapture.logicalBounds[key]);
+          const verified = cap.annotationCount === resolved.length && sameBounds && !input.region && resolved.every(withinImage);
           const entry = { path: cap.path, count: resolved.length, labels: resolved.map(r => r.label) };
           annotatedShots.push(entry);
-          if (cap.path) screenshots.push({ tag: `annotated-${annotatedShots.length}`, path: cap.path, mimeType: 'image/png', fidelityTier: 'high' });
-          await trace.record('annotate', entry);
+          screenshots.push({ tag: `annotated-${annotatedShots.length}`, path: cap.path, mimeType: 'image/png', fidelityTier: 'high' });
+          await trace.record('annotate', { ...entry, verified });
+          const receipt = verified
+            ? `Annotation capture succeeded. Verified ${entry.count} numbered marker(s) in the PNG saved at ${entry.path}.`
+            : `PNG saved at ${entry.path}. Review the saved preview to confirm the requested markers.`;
+          if (verified && localAnswer && !input.includePreview) {
+            return await finishTask({ completed: true, answer: `${localAnswer}\n${receipt}`, verifiedBy: 'annotation' });
+          }
+          const preview = input.includePreview || !verified ? await readFile(annPath, { signal: deadline }) : null;
           toolResults.push({
             type: 'tool_result',
             tool_use_id: call.id,
             content: [
-              { type: 'text', text: `Annotated screenshot saved (${resolved.length} markers): ${cap.path}` },
-              ...(cap.base64 ? [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: cap.base64 } }] : []),
+              { type: 'text', text: receipt },
+              ...(preview ? [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: preview.toString('base64') } }] : []),
             ],
           });
           continue;
@@ -1624,10 +1746,11 @@ export async function runDesktopAgentTask({
         }
         lastActionErrorStreak += 1;
         await trace.record('action_error', { step: stepCount, tool: call.name, code: err.code, message: err.message });
+        const ownedWindowClosed = err.code === 'WINDOW_NOT_FOUND' && ownedWindowAnchorId !== undefined;
         const escalateOnDuplicateOrStreak = err.code === 'DUPLICATE_INEFFECTIVE_CLICK' || lastActionErrorStreak >= 2;
-        if (escalateOnDuplicateOrStreak) {
+        if (ownedWindowClosed || escalateOnDuplicateOrStreak) {
           const freshObs = await captureObservation(`step-${stepCount}-esc`, targetApp || effectiveWindowId ? 'window' : 'full', true, {
-            highDetail: true,
+            highDetail: escalateOnDuplicateOrStreak,
           }).catch(() => null);
           toolResults.push({
             type: 'tool_result',
@@ -1638,7 +1761,9 @@ export async function runDesktopAgentTask({
                 type: 'text',
                 text: [
                   `Action "${call.name}" failed: ${err.message}`,
-                  'ESCALATION: Upgraded observation to high detail. Stop using repeated raw coordinates — use an A11y elementId (e# / ax_press), OCR id (t#), or a keyboard shortcut (hotkey).',
+                  ownedWindowClosed
+                    ? 'The previous dialog is no longer available. Inspect the fresh window evidence before deciding what to do next; do not reuse the old dialog targets.'
+                    : 'ESCALATION: Upgraded observation to high detail. Stop using repeated raw coordinates — use an A11y elementId (e# / ax_press), OCR id (t#), or a keyboard shortcut (hotkey).',
                   ...(freshObs ? [`Focused app: ${freshObs.winSnap.focusedApp || 'unknown'} (fidelity: ${freshObs.spec.tier})`, formatElementsSummary(freshObs.a11y, freshObs.ocrElements)] : []),
                 ].join('\n'),
               },

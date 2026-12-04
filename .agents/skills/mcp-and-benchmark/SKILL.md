@@ -1,6 +1,6 @@
 ---
 name: mcp-and-benchmark
-description: 开发、优化、打包或实机回归 AAP Browser Use 与 Computer Use MCP 时加载，覆盖共享层、热重载 Supervisor、Windows 无黑框隐藏链与 65+24 端到端 Benchmark 规范。
+description: 开发、优化、打包或实机回归 AAP Browser Use 与 Computer Use MCP 时加载，覆盖共享层、热重载 Supervisor、Windows 无黑框隐藏链与 65+65 端到端 Benchmark 规范。
 ---
 
 # MCP 开发与实机端到端回归（mcp-and-benchmark）
@@ -9,7 +9,7 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 
 - 修改 `mcp/browser_task/`、`mcp/computer_use/`、`mcp/shared/`、`mcp/supervisor.mjs`、`mcp/catalog.mjs` 或 `mcp/clients.mjs`。
 - 调整 Chrome 扩展 `stagehand-extension/worker.js` 或 Windows 原生桌面助手 `helper-win/*.cs`。
-- 需要执行 Browser Use（65 条）与 Computer Use（24 条）真实端到端 Benchmark 回归。
+- 需要执行 Browser Use（65 条）与 Computer Use（65 条）真实端到端 Benchmark 回归。
 
 ## 权威源码入口
 
@@ -56,5 +56,5 @@ node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 ## 实机回归注意事项
 
 - **禁止并行跑两套 Benchmark**：防止 Chrome 与桌面应用争抢前台焦点。
-- **Windows UIPI 检查**：跑 Computer Use 24 条前确认前台无管理员权限（`TokenElevation=1`）全屏窗口占用，否则非提权 Helper 会触发 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`。
+- **Windows UIPI 检查**：跑 Computer Use 65 条前确认前台无管理员权限（`TokenElevation=1`）全屏窗口占用，否则非提权 Helper 会触发 `FOREGROUND_LOCKED_BY_ELEVATED_WINDOW`。
 - **禁止特化拟合**：任何 Benchmark 失败修复必须基于通用机制，不得针对具体测试用例 ID 或固定标题写特判。

@@ -31,10 +31,12 @@ export function pruneMessageImages(messages, maxImages = MAX_RETAINED_IMAGES, { 
   if (dropCount === 0) return messages;
 
   const toDrop = new Set(imageLocations.slice(0, dropCount).map(loc => `${loc.m}:${loc.b}:${loc.c ?? -1}`));
-  const prunedMsgIndices = new Set(imageLocations.slice(0, dropCount).map(loc => loc.m));
+  const prunedRootIndices = new Set(imageLocations.slice(0, dropCount).filter(loc => !loc.nested).map(loc => loc.m));
 
   const compactOldElementText = text => {
     if (!compactText || typeof text !== 'string' || text.length < 400) return text;
+    const observed = text.replace(/(^|\n)Observed desktop elements:\n[\s\S]*?\nEnd of desktop elements\.(?=\n|$)/u, '$1[earlier UI element list omitted]');
+    if (observed !== text) return observed;
     return text
       .replace(/OCR clickable text elements[\s\S]*$/u, '[earlier OCR element list omitted]')
       .replace(/Initial UI elements:[\s\S]*$/u, '[earlier UI element list omitted]');
@@ -42,24 +44,26 @@ export function pruneMessageImages(messages, maxImages = MAX_RETAINED_IMAGES, { 
 
   return messages.map((msg, m) => {
     if (!Array.isArray(msg.content)) return msg;
-    const isOldMsg = prunedMsgIndices.has(m);
+    const isOldRoot = prunedRootIndices.has(m);
     return {
       ...msg,
       content: msg.content.map((block, b) => {
         if (block?.type === 'image' && toDrop.has(`${m}:${b}:-1`)) {
           return { type: 'text', text: '[earlier screenshot omitted to save context]' };
         }
-        if (block?.type === 'text' && isOldMsg) {
+        if (block?.type === 'text' && isOldRoot) {
           return { ...block, text: compactOldElementText(block.text) };
         }
         if (block?.type === 'tool_result' && Array.isArray(block.content)) {
+          const hadImage = block.content.some(inner => inner?.type === 'image');
+          const stillHasImage = block.content.some((inner, c) => inner?.type === 'image' && !toDrop.has(`${m}:${b}:${c}`));
           return {
             ...block,
             content: block.content.map((inner, c) => {
               if (inner?.type === 'image' && toDrop.has(`${m}:${b}:${c}`)) {
                 return { type: 'text', text: '[earlier screenshot omitted to save context]' };
               }
-              if (inner?.type === 'text' && isOldMsg) {
+              if (inner?.type === 'text' && hadImage && !stillHasImage) {
                 return { ...inner, text: compactOldElementText(inner.text) };
               }
               return inner;
@@ -94,7 +98,7 @@ export function formatElementsSummary(a11y, ocrElements) {
     const ocrLines = ocrElements.slice(0, 120).map(el => `${el.id} [OCR] (${el.normX},${el.normY}) "${el.text}"`);
     parts.push(`OCR clickable text elements (use click({ elementId: "t..." }) for exact hits):\n${ocrLines.join('\n')}`);
   }
-  return parts.length ? parts.join('\n\n') : 'No accessibility or OCR elements available.';
+  return parts.length ? `Observed desktop elements:\n${parts.join('\n\n')}\nEnd of desktop elements.` : 'No accessibility or OCR elements available.';
 }
 
 export async function callMessagesApi({ gatewayUrl, authToken, route, system, messages, tools, maxTokens = 1024, signal, onProgress }) {

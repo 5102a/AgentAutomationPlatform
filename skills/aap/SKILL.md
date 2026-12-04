@@ -218,10 +218,10 @@ aap service check-config --json
 
 | 场景 | 工具 | 关键能力与边界 |
 | --- | --- | --- |
-| 枚举显示器、窗口列表与前台焦点 | `desktop_windows` | 纯只读，先定位 `windowId` / 进程名 |
+| 枚举显示器、窗口列表与前台焦点 | `desktop_windows` | 纯只读，先定位 `windowId` / 进程名。Windows 所属窗口可带 `ownerWindowId` |
 | 截屏、读取 UIA 无障碍树与 WinRT OCR | `desktop_inspect` | 确定性单次观察与视觉标注 |
 | 执行单个原子桌面动作（点击/输入/快捷键/拖拽/滚动/剪贴板/窗口） | `desktop_act` | 适合已知精确目标的确定性操作 |
-| 自主多步桌面任务（VLM 观察→规划→执行） | `desktop_task` | 支持 `mode: "vision"`、`drag_path`、`key_hold`、`wait_for`、`recordVideo`；带桌面独占互斥锁（忙时排队或返 `DESKTOP_BUSY`）、进度心跳与敏感窗口守卫 |
+| 自主多步桌面任务（VLM 观察→规划→执行，支持本地批量验收与标注回执） | `desktop_task` | 支持 `mode: "vision"`、`drag_path`、`key_hold`、`wait_for`、`recordVideo`；带桌面独占互斥锁（忙时排队或返 `DESKTOP_BUSY`）、进度心跳与敏感窗口守卫 |
 | 桌面实时导览与人机协同 | `desktop_guide` | `Ctrl+Alt+N` 人工接管、`Ctrl+Alt+F12` 紧急中止 |
 | 查询最近桌面轨迹与录屏/截图产物 | `desktop_trace` | 本地秒读脱敏轨迹 |
 

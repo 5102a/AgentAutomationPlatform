@@ -126,6 +126,7 @@ namespace AapDesktopHelper
                 int effectiveDivisions = gridDivisions > 0 ? gridDivisions : (drawGrid ? 10 : 0);
                 object rawAnnotations = null;
                 bool hasAnnotations = p.TryGetValue("annotations", out rawAnnotations) && rawAnnotations != null;
+                int annotationCount = 0;
                 object rawOverlay = null;
                 bool hasOverlay = p.TryGetValue("cursorOverlay", out rawOverlay) && rawOverlay is Dictionary<string, object>;
                 bool needsRedraw = outW != rawBmp.Width || outH != rawBmp.Height || effectiveDivisions > 0 || hasAnnotations || hasOverlay;
@@ -153,7 +154,7 @@ namespace AapDesktopHelper
 
                             if (hasAnnotations)
                             {
-                                DrawAnnotations(g, outW, outH, rawAnnotations);
+                                annotationCount = DrawAnnotations(g, outW, outH, rawAnnotations);
                             }
 
                             if (hasOverlay)
@@ -185,6 +186,7 @@ namespace AapDesktopHelper
                     { "scaleY", Math.Round((double)outH / capH, 4) }
                 };
                 if (savedPath != null) res["path"] = savedPath;
+                if (hasAnnotations) res["annotationCount"] = annotationCount;
                 if (includeBase64) res["base64"] = Convert.ToBase64String(bytes);
                 bool includeOcr = GetBool(p, "includeOcr", false);
                 if (includeOcr)
@@ -289,10 +291,10 @@ namespace AapDesktopHelper
             }
         }
 
-        private static void DrawAnnotations(Graphics g, int width, int height, object rawAnnotations)
+        private static int DrawAnnotations(Graphics g, int width, int height, object rawAnnotations)
         {
             var items = rawAnnotations as System.Collections.IEnumerable;
-            if (items == null || rawAnnotations is string) return;
+            if (items == null || rawAnnotations is string) return 0;
 
             int index = 0;
             using (var badgeFont = new Font("Segoe UI", 9.5f, FontStyle.Bold))
@@ -353,6 +355,7 @@ namespace AapDesktopHelper
                     }
                 }
             }
+            return index;
         }
 
         private static void DrawCursorOverlay(Graphics g, int width, int height, Dictionary<string, object> ov)

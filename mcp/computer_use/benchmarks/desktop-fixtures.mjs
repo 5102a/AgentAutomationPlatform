@@ -1,6 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { createHash, randomUUID } from 'node:crypto';
-import { access, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { createHash } from 'node:crypto';
+import { access, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -29,8 +29,10 @@ export async function ensureFixtureAppBinary({ force = false, env = process.env 
     throw new Error(`csc.exe not found at ${csc}`);
   }
 
-  const srcPath = path.join(BENCH_ROOT, 'FixtureApp.cs');
-  const digest = createHash('sha256').update(await readFile(srcPath)).digest('hex');
+  const sources = ['FixtureApp.cs', 'WorkflowFixture.cs'].map(name => path.join(BENCH_ROOT, name));
+  const hash = createHash('sha256');
+  for (const source of sources) hash.update(await readFile(source)).update('\0');
+  const digest = hash.digest('hex');
   const cacheDir = path.join(BENCH_ROOT, '.cache');
   const outExe = path.join(cacheDir, 'AapBenchmarkFixture.exe');
   const stampPath = path.join(cacheDir, '.fixture.sha256');
@@ -55,7 +57,7 @@ export async function ensureFixtureAppBinary({ force = false, env = process.env 
     '/optimize+',
     ...refs.map(r => `/reference:${r}`),
     `/out:${outExe}`,
-    srcPath,
+    ...sources,
   ];
   await execFileAsync(csc, args, {
     windowsHide: true,
@@ -80,10 +82,19 @@ export async function launchFixtureApp(helper, {
   timeoutMs = 10_000,
 } = {}) {
   const { exePath } = await ensureFixtureAppBinary();
-  const stateFile = path.join(os.tmpdir(), `aap-cu-bench-${scene}-${randomUUID().slice(0, 8)}.json`);
+  const tempRoot = path.resolve(os.tmpdir());
+  const dataDir = await mkdtemp(path.join(tempRoot, 'aap-cu-bench-'));
+  const stateFile = path.join(dataDir, 'state.json');
+  const cleanup = async () => {
+    if (path.dirname(dataDir) !== tempRoot || !path.basename(dataDir).startsWith('aap-cu-bench-')) {
+      throw new Error('Unexpected desktop fixture directory');
+    }
+    await rm(dataDir, { recursive: true, force: true });
+  };
   const cliArgs = [
     '--scene', scene,
     '--state-file', stateFile,
+    '--data-dir', dataDir,
     '--x', String(x),
     '--y', String(y),
     '--width', String(width),
@@ -97,21 +108,23 @@ export async function launchFixtureApp(helper, {
   });
 
   let windowInfo = null;
+  let spawnError;
+  proc.once('error', error => { spawnError = error; });
   const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const list = await helper.call('list_windows');
-    const found = list.windows.find(w => w.pid === proc.pid);
-    if (found) {
-      windowInfo = found;
-      break;
+  try {
+    while (Date.now() < deadline) {
+      if (spawnError) throw spawnError;
+      if (proc.exitCode !== null) throw new Error(`FixtureApp exited (${proc.exitCode}) for scene ${scene}.`);
+      const list = await helper.call('list_windows');
+      windowInfo = list.windows.find(w => w.pid === proc.pid);
+      if (windowInfo) break;
+      await new Promise(r => setTimeout(r, 150));
     }
-    await new Promise(r => setTimeout(r, 150));
-  }
-
-  if (!windowInfo) {
+    if (!windowInfo) throw new Error(`FixtureApp (scene=${scene}, pid=${proc.pid}) did not appear in list_windows within ${timeoutMs}ms.`);
+  } catch (error) {
     try { proc.kill(); } catch {}
-    await rm(stateFile, { force: true }).catch(() => {});
-    throw new Error(`FixtureApp (scene=${scene}, pid=${proc.pid}) did not appear in list_windows within ${timeoutMs}ms.`);
+    await cleanup().catch(() => {});
+    throw error;
   }
 
   // The WinForms fixture is DPI-unaware, so on mixed-DPI desktops Windows
@@ -139,6 +152,7 @@ export async function launchFixtureApp(helper, {
     windowId: windowInfo.windowId,
     window: windowInfo,
     stateFile,
+    dataDir,
     async readState() {
       const raw = await readFile(stateFile, 'utf8');
       // FixtureApp may emit a UTF-8 BOM; strip it before parsing.
@@ -147,7 +161,7 @@ export async function launchFixtureApp(helper, {
     async close() {
       try { proc.kill(); } catch {}
       await new Promise(r => setTimeout(r, 150));
-      await rm(stateFile, { force: true }).catch(() => {});
+      await cleanup();
     },
   };
 }

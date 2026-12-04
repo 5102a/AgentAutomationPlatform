@@ -132,7 +132,7 @@ MCP 服务标识为 `aap_computer_use`，源码在 [computer_use](computer_use/m
 
 | 工具 | 内部子模型 | 适用场景 | 使用边界 |
 | --- | --- | --- | --- |
-| `desktop_windows` | 无 | 查询显示器、DPI 缩放、可见窗口、前景应用与系统权限状态 | 纯只读，不截图、不触发键鼠 |
+| `desktop_windows` | 无 | 查询显示器、DPI 缩放、可见窗口、前景应用与系统权限状态。Windows 所属窗口可带 `ownerWindowId` | 纯只读，不截图、不触发键鼠 |
 | `desktop_inspect` | 无 | 截取全屏、指定窗口或 `region` 局部区域 PNG/JPEG，支持 `annotations` 编号 UI 缺陷标注 + 提取含 `toggleState`/`isSelected`/`rangeValue` 的语义无障碍控件树 | 单次只读检查与验收标注，不做交互 |
 | `desktop_act` | 无 | 执行单步确定性键鼠、滚动、快捷键、剪贴板读写（`clipboard_read`/`clipboard_write`）、窗口生命周期（`move/resize/minimize/maximize/restore/close_window`）或后台 UIA 动作（支持窗口焦点锁与敏感弹窗拦截） | 供上层 Agent 精确单步驱动 |
 | `desktop_task` | 有（默认固定 `deepseek-v4.1-flash`） | 多步自治桌面任务：支持 `groundingMode`（`auto`/`a11y`/`vision`/`hybrid`）、Windows/macOS 原生 OCR、顶部可感知状态浮窗与手动退出（按钮或 `Ctrl+Alt+F12`）、多屏切换（`switch_display`）、桌面图标操作（`show_desktop`）、连续轨迹绘制（`drag_path`）、按键长按与扫描码（`key_hold`）、纯视觉变化等待（`wait_for`）、`clipboard`、`window_manage`、`annotate`、`recordVideo` 录屏及敏感窗口护栏 | 简单查看用 `desktop_windows` / `desktop_inspect` |

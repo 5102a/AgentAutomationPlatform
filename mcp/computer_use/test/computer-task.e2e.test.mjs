@@ -94,6 +94,14 @@ rl.on('line', line => {
   } else if (req.method === 'cursor_position') {
     result = state.cursor;
   } else if (req.method === 'capture') {
+    if (state.pendingModalClose === req.params?.windowId && state.pendingModalClose !== undefined) {
+      state.windows = state.windows.filter(w => w.windowId !== state.pendingModalClose);
+      state.windows.find(w => w.windowId === 501).focused = true;
+      delete state.pendingModalClose;
+      writeState(state);
+      process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { code: 'WINDOW_NOT_FOUND', message: 'Window closed before capture' } }) + '\\n');
+      return;
+    }
     if (req.params?.outputPath) {
       fs.mkdirSync(path.dirname(req.params.outputPath), { recursive: true });
       fs.writeFileSync(req.params.outputPath, pngBytes);
@@ -116,6 +124,7 @@ rl.on('line', line => {
       scaleX: bounds.width,
       scaleY: bounds.height,
       path: req.params?.outputPath ?? null,
+      annotationCount: req.params?.annotations?.length,
       base64: req.params?.includeBase64 === false ? undefined : ${JSON.stringify(TINY_PNG_BASE64)},
       ...(req.params?.includeOcr ? {
         ocrElements: [
@@ -132,7 +141,7 @@ rl.on('line', line => {
       truncated: false,
       elements: [
         { id: 'e1', role: 'AXButton', title: '7', bounds: { x: 120, y: 200, width: 50, height: 50 }, center: { x: 145, y: 225 }, normX: 140, normY: 298, enabled: true, focused: false, sensitive: false },
-        { id: 'e2', role: 'AXStaticText', value: state.displayValue, bounds: { x: 120, y: 120, width: 280, height: 40 }, center: { x: 260, y: 140 }, normX: 500, normY: 95, enabled: true, focused: false, sensitive: false },
+        { id: 'e2', role: 'AXStaticText', title: 'Display', value: state.displayValue.slice(0, 120), bounds: { x: 120, y: 120, width: 280, height: 40 }, center: { x: 260, y: 140 }, normX: 500, normY: 95, enabled: true, focused: false, sensitive: false },
       ],
     };
   } else if (req.method === 'perform_action') {
@@ -153,6 +162,7 @@ rl.on('line', line => {
       state.displayValue = '7';
     } else if (req.params.action === 'ax_press') {
       state.displayValue = '7';
+      if (state.closeOnPress === req.params.windowId && state.closeOnPress !== undefined) state.pendingModalClose = state.closeOnPress;
     } else if (req.params.action === 'type_text' || req.params.action === 'ax_set_value') {
       state.displayValue = req.params.text;
     } else if (req.params.action === 'clipboard_write') {
@@ -220,6 +230,21 @@ test('pruneMessageImages keeps only the latest N screenshots and compacts old OC
   assert.equal(pruned[3].content[0].content[1].type, 'image');
 });
 
+test('compacts only old visual blocks and keeps adjacent receipts and fresh controls', () => {
+  const observation = `Observed desktop elements:\n${'A11y control '.repeat(35)}\nEnd of desktop elements.`;
+  const makeResult = (id, note, screen) => ({
+    type: 'tool_result', tool_use_id: id,
+    content: [{ type: 'text', text: `Action accepted: ${note}\n${observation}\nRetain this receipt` }, screen],
+  });
+  const img = { type: 'image', source: { type: 'base64', media_type: 'image/png', data: TINY_PNG_BASE64 } };
+  const input = [{ role: 'user', content: [makeResult('old', 'first', img), makeResult('new', 'second', img)] }];
+  const [oldResult, freshResult] = pruneMessageImages(input, 1)[0].content;
+  assert.match(oldResult.content[0].text, /earlier UI element list omitted/);
+  assert.match(oldResult.content[0].text, /Retain this receipt/);
+  assert.match(freshResult.content[0].text, /A11y control/);
+  assert.equal(freshResult.content[1], img);
+});
+
 test('resolveAdaptiveCaptureSpec selects fast / balanced / high automatically without app-specific hardcoding', () => {
   // Structured A11y-rich compact window -> fast (768px JPEG, no grid)
   assert.deepEqual(
@@ -257,16 +282,18 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
 
   // Fake Anthropic /v1/messages server asserting fixed model deepseek-v4.1-flash
   const receivedModels = [];
+  const receivedTools = [];
   let turn = 0;
   const fakeGateway = createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     receivedModels.push(body.model);
+    receivedTools.push(body.tools.map(tool => tool.name));
     turn += 1;
 
     let responseBody;
-    if (turn === 1) {
+    if (turn === 1 || turn === 3 || turn === 4) {
       responseBody = {
         id: 'msg_1',
         type: 'message',
@@ -280,12 +307,23 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
           input: {
             actions: [
               { type: 'click', elementId: 'e1' },
-              { type: 'type_text', elementId: 'e2', text: 'SECRET_TOKEN_42', submit: false },
+              { type: 'type_text', elementId: 'e2', text: turn === 1 ? 'SECRET_TOKEN_42' : turn === 3 ? '924' : '7'.repeat(121), submit: false },
             ],
+            verify: [{ title: 'Display', text: turn === 4 ? '7'.repeat(120) : '924' }],
+            finishAnswer: 'Display verified.',
           },
         }],
       };
+    } else if (turn === 6) {
+      responseBody = { stop_reason: 'tool_use', content: [
+        { type: 'tool_use', id: 'modal_click', name: 'click', input: { elementId: 'e1' } },
+      ] };
     } else {
+      if (turn === 7) {
+        const result = body.messages.at(-1).content.find(block => block.tool_use_id === 'modal_click');
+        assert.equal(result.is_error, undefined);
+        assert.match(result.content[0].text, /Action "click" succeeded/);
+      }
       responseBody = {
         id: 'msg_2',
         type: 'message',
@@ -352,7 +390,7 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
 
     const taskRes = await client.callTool({
       name: 'desktop_task',
-      arguments: { goal: 'Click 7 and type value', targetApp: 'Calculator', background: true, maxSteps: 6 },
+      arguments: { goal: 'Click 7 and type value', targetApp: 'Calculator', background: true, maxSteps: 1 },
     });
     assert.equal(taskRes.isError, undefined);
     assert.equal(taskRes.structuredContent.completed, true);
@@ -361,6 +399,7 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     assert.equal(taskRes.structuredContent.actions[0].mode, 'background_ax');
     assert.equal(taskRes.structuredContent.actions[1].mode, 'background_ax');
     assert.equal(taskRes.structuredContent.modelRequests, 2);
+    assert.deepEqual(receivedTools[1], ['finish']);
     assert.deepEqual(receivedModels, ['deepseek-v4.1-flash', 'deepseek-v4.1-flash']);
 
     // 5. desktop_trace verifies sanitized text AND structured step timing/count summary
@@ -378,6 +417,37 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     assert.equal(traceRes.structuredContent.summary.counts.actionCount, 2);
     assert.equal(traceRes.structuredContent.summary.counts.targeting.a11yId, 2);
     assert.equal(Array.isArray(traceRes.structuredContent.summary.slowestSteps), true);
+
+    const capturesBeforeVerification = JSON.parse(await readFile(stateFile, 'utf8')).captures.length;
+    const locallyVerified = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Set the display to 924', targetApp: 'Calculator', background: true, maxSteps: 1 },
+    });
+    assert.equal(locallyVerified.structuredContent.completed, true);
+    assert.equal(locallyVerified.structuredContent.answer, 'Display verified.');
+    assert.equal(locallyVerified.structuredContent.modelRequests, 1);
+    assert.equal(JSON.parse(await readFile(stateFile, 'utf8')).captures.length - capturesBeforeVerification, 1);
+
+    const clippedValue = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Set a long value', targetApp: 'Calculator', background: true, maxSteps: 1 },
+    });
+    assert.equal(clippedValue.structuredContent.modelRequests, 2);
+    assert.deepEqual(receivedTools[4], ['finish']);
+
+    const modalState = JSON.parse(await readFile(stateFile, 'utf8'));
+    modalState.windows = [
+      { ...modalState.windows[1], focused: false },
+      { ...modalState.windows[1], windowId: 503, ownerWindowId: 501, focused: true },
+    ];
+    modalState.closeOnPress = 503;
+    await writeFile(stateFile, JSON.stringify(modalState));
+    const modalTask = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Confirm the modal once', targetWindowId: 501, maxSteps: 1 },
+    });
+    assert.equal(modalTask.structuredContent.completed, true);
+    assert.equal(modalTask.structuredContent.actions.length, 1);
 
     // 6. Sensitive window blocks automation immediately
     const state = JSON.parse(await readFile(stateFile, 'utf8'));
@@ -446,7 +516,9 @@ test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annota
 
   let turn = 0;
   const fakeGateway = createServer(async (req, res) => {
-    for await (const _ of req) {}
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
     turn += 1;
     let content;
     if (turn === 1) {
@@ -456,10 +528,17 @@ test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annota
         { type: 'tool_use', id: 't3', name: 'wait_for', input: { condition: 'text_appear', text: 'READY_TOKEN', timeoutMs: 1000 } },
         { type: 'tool_use', id: 't4', name: 'annotate', input: { annotations: [{ elementId: 'e1', label: 'Verified Button', severity: 'ok' }] } },
       ];
-    } else {
+    } else if (turn === 2) {
+      const annotationResult = body.messages.at(-1).content.find(block => block.tool_use_id === 't4');
+      assert.equal(annotationResult.content.length, 1);
+      assert.match(annotationResult.content[0].text, /Verified 1 numbered marker/);
       content = [
         { type: 'tool_use', id: 't5', name: 'finish', input: { completed: true, answer: 'All v1.1 desktop tools verified.', blocked: 'none' } },
       ];
+    } else {
+      content = [{ type: 'tool_use', id: 't6', name: 'annotate', input: {
+        annotations: [{ elementId: 'e1', label: 'Saved Button', severity: 'ok' }], finishAnswer: 'Evidence saved.',
+      } }];
     }
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end(JSON.stringify({
@@ -511,6 +590,15 @@ test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annota
     assert.equal(data.recording.format, 'html');
     assert.equal(data.recording.speed, 1.5);
     assert.ok(data.recording.frameCount >= 2);
+
+    const verifiedAnnotation = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Save an annotated screenshot', targetWindowId: 601, returnImages: false },
+    });
+    assert.equal(verifiedAnnotation.structuredContent.completed, true);
+    assert.equal(verifiedAnnotation.structuredContent.modelRequests, 1);
+    assert.match(verifiedAnnotation.structuredContent.answer, /Verified 1 numbered marker/);
+    assert.deepEqual(verifiedAnnotation.structuredContent.annotations[0].labels, ['Saved Button']);
   } finally {
     await client.close().catch(() => {});
     await new Promise(resolve => fakeGateway.close(resolve));

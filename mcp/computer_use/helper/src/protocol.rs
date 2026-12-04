@@ -94,6 +94,8 @@ pub struct DisplayInfo {
 #[serde(rename_all = "camelCase")]
 pub struct WindowInfo {
     pub window_id: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub owner_window_id: Option<u64>,
     pub pid: i32,
     pub app_name: String,
     pub title: String,

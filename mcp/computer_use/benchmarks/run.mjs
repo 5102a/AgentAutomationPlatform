@@ -8,7 +8,7 @@
  * - `--check-baseline`: 对比 baseline.json 做回归门禁。
  */
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { access, mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -17,11 +17,12 @@ import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js'
 import { HelperClient } from '../helper-client.mjs';
 import { loadComputerConfig, resolveHelperCommand } from '../platform.mjs';
 import { ensureFixtureAppBinary, launchFixtureApp } from './desktop-fixtures.mjs';
+import { config as resolveMcpConfig, list as listMcpServers } from '../../catalog.mjs';
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const TASKS_PATH = path.join(BENCH_DIR, 'tasks.json');
 const BASELINE_PATH = path.join(BENCH_DIR, 'baseline.json');
-const SERVER_PATH = path.resolve(BENCH_DIR, '..', 'server.mjs');
+const LEVELS = ['low', 'medium', 'high'];
 
 function tokenize(text) {
   return new Set(
@@ -47,15 +48,23 @@ export function validateBenchmarkRegistry(registry) {
   const seenIds = new Set();
   const byMajor = {};
   const byCategory = {};
+  const slots = new Set();
   const byComplexity = { low: 0, medium: 0, high: 0 };
   let representativeCount = 0;
+  const taxonomy = registry.taxonomy;
+  assert.ok(taxonomy && Object.keys(taxonomy).length > 0, 'Missing desktop benchmark taxonomy');
+  const expectedSlots = Object.entries(taxonomy).flatMap(([major, group]) =>
+    Object.keys(group.subcategories).flatMap(subcategory => LEVELS.map(level => [major, subcategory, level].join('/'))));
   const tokenSets = [];
 
   for (const t of registry.tasks) {
     assert.ok(t.id && !seenIds.has(t.id), `Duplicate or missing task id: ${t.id}`);
     seenIds.add(t.id);
     assert.ok(t.majorCategory, `Missing majorCategory on ${t.id}`);
-    assert.ok(['low', 'medium', 'high'].includes(t.complexity), `Invalid complexity on ${t.id}`);
+    assert.ok(LEVELS.includes(t.complexity), `Invalid complexity on ${t.id}`);
+    assert.ok(taxonomy[t.majorCategory]?.subcategories?.[t.subcategory], `Unknown taxonomy slot on ${t.id}`);
+    slots.add([t.majorCategory, t.subcategory, t.complexity].join('/'));
+    if (t.kind === 'task_workflow') validateWorkflowEvidence(t);
     byMajor[t.majorCategory] = (byMajor[t.majorCategory] || 0) + 1;
     byCategory[t.category] = (byCategory[t.category] || 0) + 1;
     byComplexity[t.complexity] += 1;
@@ -70,12 +79,16 @@ export function validateBenchmarkRegistry(registry) {
     tokenSets.push({ id: t.id, toks });
   }
 
-  assert.ok(byComplexity.low > 0 && byComplexity.medium > 0 && byComplexity.high > 0, 'Must cover low, medium, and high complexity.');
+  const gaps = expectedSlots.filter(slot => !slots.has(slot));
+  assert.deepEqual(gaps, [], 'Missing desktop complexity slots');
   return {
     total: registry.tasks.length,
     representativeCount,
     majorCategories: byMajor,
     categories: byCategory,
+    subcategoryCount: expectedSlots.length / LEVELS.length,
+    filledSlots: slots.size,
+    expectedSlots: expectedSlots.length,
     complexities: byComplexity,
   };
 }
@@ -91,14 +104,78 @@ function assertFixtureState(actual, expected) {
   }
 }
 
+function validateWorkflowEvidence(task) {
+  assert.ok(task.scene && task.goal, `Workflow ${task.id} must declare a scene and goal`);
+  assert.ok(Object.keys(task.assertState ?? {}).length ||
+    task.assertReadBack?.length || task.assertArtifacts?.length ||
+    Object.keys(task.assertHandoff ?? {}).length || task.expectMinAnnotations,
+  `Workflow ${task.id} must declare an independent pass condition`);
+  if (task.assertHandoff || task.assertReadBack?.some(read => read.window === 'companion')) {
+    assert.ok(task.companionScene, `Workflow ${task.id} requires a companion window`);
+  }
+  for (const file of [...(task.assertArtifacts ?? []).map(artifact => artifact.file), ...(task.assertAbsentArtifacts ?? [])]) {
+    assert.ok(typeof file === 'string' && /^[A-Za-z0-9][A-Za-z0-9._-]+$/.test(file) && file !== 'state.json',
+      `Unsafe fixture artifact name on ${task.id}: ${file}`);
+  }
+  for (const artifact of task.assertArtifacts ?? []) {
+    assert.ok(typeof artifact.text === 'string' || artifact.format === 'png' || artifact.format === 'rtf',
+      `Missing artifact assertion on ${task.id}`);
+  }
+}
+
+async function assertFileFormat(file, format) {
+  const data = await readFile(file);
+  if (format === 'png') {
+    assert.equal(data.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', 'Expected a PNG signature');
+    assert.ok(data.length > 100, 'PNG is empty');
+  } else {
+    assert.ok(data.toString('ascii', 0, 5).startsWith('{\\rtf'), 'Expected an RTF document');
+  }
+}
+
+async function assertWorkflowEvidence(task, fx, companion, result) {
+  assert.equal(result.completed, true, 'Desktop workflow did not complete');
+  const state = await fx.readState();
+  assertFixtureState(state, task.assertState);
+  const other = companion ? await companion.readState() : null;
+  for (const [target, source] of Object.entries(task.assertHandoff ?? {})) {
+    assert.ok(typeof other?.[source] === 'string' && other[source], `Missing source value ${source}`);
+    assert.equal(state[target], other[source], `Handoff ${target} did not match the source window`);
+  }
+  const answer = JSON.stringify(result.answer ?? '');
+  for (const check of task.assertReadBack ?? []) {
+    const value = (check.window === 'companion' ? other : state)?.[check.key];
+    assert.ok(typeof value === 'string' && value, `Fixture read-back field is empty: ${check.key}`);
+    assert.ok(answer.includes(JSON.stringify(value.trim()).slice(1, -1)), `Answer did not contain fixture field ${check.key}`);
+  }
+  for (const artifact of task.assertArtifacts ?? []) {
+    const file = path.join(fx.dataDir, artifact.file);
+    if (artifact.format) await assertFileFormat(file, artifact.format);
+    if (typeof artifact.text === 'string') {
+      const actual = (await readFile(file, 'utf8')).replace(/\r\n/g, '\n');
+      assert.equal(actual, artifact.text, `Unexpected file content: ${artifact.file}`);
+    }
+  }
+  for (const artifact of task.assertAbsentArtifacts ?? []) {
+    await assert.rejects(access(path.join(fx.dataDir, artifact)), { code: 'ENOENT' }, `Unexpected file: ${artifact}`);
+  }
+  if (task.expectMinAnnotations) {
+    assert.ok(result.annotations?.length >= task.expectMinAnnotations, 'Expected numbered screenshot annotations');
+    await assertFileFormat(result.annotations[0].path, 'png');
+  }
+}
+
 async function runSingleCase(task, { client, helper, tmpDir, displayOrigin = { x: 120, y: 100 }, targetDisplayId = null, noFocus = false }) {
   const started = performance.now();
   const fixtures = [];
+  let traceId = null;
   const ox = displayOrigin.x;
   const oy = displayOrigin.y;
   try {
     const callTool = async (name, args) => {
-      const res = await client.callTool({ name, arguments: args });
+      const timeout = Math.max(60_000, (args.timeoutMs ?? 0) + 5_000);
+      const res = await client.callTool({ name, arguments: args }, undefined, { timeout });
+      traceId = res.structuredContent?.traceId ?? traceId;
       return { raw: res, data: res.structuredContent };
     };
 
@@ -275,6 +352,35 @@ async function runSingleCase(task, { client, helper, tmpDir, displayOrigin = { x
       return { passed: true, durationMs: Math.round(performance.now() - started), traceId: res.data.traceId, steps: res.data.steps };
     }
 
+    if (task.kind === 'task_workflow') {
+      const fx = await launchFixtureApp(helper, { scene: task.scene, x: ox, y: oy });
+      fixtures.push(fx);
+      let companion;
+      if (task.companionScene) {
+        companion = await launchFixtureApp(helper, { scene: task.companionScene, x: ox + 280, y: oy + 70 });
+        fixtures.push(companion);
+      }
+      const res = await callTool('desktop_task', {
+        goal: task.goal,
+        ...(companion ? { targetApp: fx.window.appName } : { targetWindowId: fx.windowId }),
+        ...(task.readOnly && { readOnly: true, background: true }),
+        ...(task.groundingMode && { groundingMode: task.groundingMode }),
+        showIndicator: !noFocus,
+        maxSteps: task.maxSteps,
+        timeoutMs: task.complexity === 'high' ? 150_000 : 90_000,
+        returnImages: false,
+      });
+      assert.ok(!res.raw.isError && res.data, JSON.stringify(res.raw.content));
+      await assertWorkflowEvidence(task, fx, companion, res.data);
+      if (task.expectWindowBounds) {
+        const snapshot = await helper.call('list_windows');
+        const bounds = snapshot.windows.find(window => window.windowId === fx.windowId)?.bounds;
+        assert.ok(bounds?.width >= task.expectWindowBounds.minWidth && bounds?.height >= task.expectWindowBounds.minHeight,
+          'Window did not reach the expected dimensions');
+      }
+      return { passed: true, durationMs: Math.round(performance.now() - started), traceId: res.data.traceId, steps: res.data.steps };
+    }
+
     // Standard workspace / canvas_vision / game_arena tasks (including auto/manual recording & composite)
     const fx = await launchFixtureApp(helper, { scene: task.scene || 'workspace', x: ox, y: oy });
     fixtures.push(fx);
@@ -321,6 +427,7 @@ async function runSingleCase(task, { client, helper, tmpDir, displayOrigin = { x
       passed: false,
       durationMs: Math.round(performance.now() - started),
       error: err.message,
+      traceId,
     };
   } finally {
     for (const fx of fixtures) {
@@ -389,9 +496,13 @@ async function main() {
     });
 
     const tmpDir = await mkdtemp(path.join(os.tmpdir(), 'aap-cu-bench-run-'));
+    const desktopServer = (await listMcpServers()).find(server => server.name === 'aap_computer_use');
+    assert.ok(desktopServer, 'Computer Use MCP is missing from the catalog');
+    const entry = process.env.AAP_COMPUTER_BENCH_ENTRY;
+    const selectedServer = entry ? { ...desktopServer, entry: path.resolve(entry) } : desktopServer;
+    const { mcpServers } = await resolveMcpConfig(selectedServer, { ...process.env, AAP_MCP_DIRECT: '1' });
     const transport = new StdioClientTransport({
-      command: process.execPath,
-      args: [SERVER_PATH],
+      ...mcpServers[desktopServer.name],
       env: { ...process.env },
       stderr: 'pipe',
     });
@@ -399,13 +510,16 @@ async function main() {
     await client.connect(transport);
 
     const results = [];
+    const suiteStarted = performance.now();
     try {
       for (const task of selected) {
         const attempts = [];
         let passCount = 0;
         let failCount = 0;
         for (let k = 0; k < passK; k++) {
+          const attemptStarted = performance.now();
           const r = await runSingleCase(task, { client, helper, tmpDir, displayOrigin, targetDisplayId, noFocus });
+          r.durationMs = Math.round(performance.now() - attemptStarted);
           attempts.push(r);
           if (r.passed) passCount += 1;
           else failCount += 1;
@@ -418,6 +532,7 @@ async function main() {
           id: task.id,
           majorCategory: task.majorCategory,
           category: task.category,
+          subcategory: task.subcategory,
           complexity: task.complexity,
           passed: passCount >= minPass,
           passAt1: attempts[0]?.passed === true,
@@ -426,6 +541,7 @@ async function main() {
           attempts: attempts.length,
           avgDurationMs: Math.round(attempts.reduce((s, a) => s + a.durationMs, 0) / attempts.length),
           lastError: attempts.find(a => !a.passed)?.error || null,
+          attemptResults: attempts,
         });
       }
     } finally {
@@ -443,6 +559,7 @@ async function main() {
       minPass,
       representativeOnly,
       total: results.length,
+      wallMs: Math.round(performance.now() - suiteStarted),
       passed: passedTotal,
       passRate: Number((passedTotal / Math.max(1, results.length)).toFixed(4)),
       passAt1Rate: Number((passAt1Total / Math.max(1, results.length)).toFixed(4)),
@@ -477,4 +594,7 @@ async function main() {
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isCli) {
   await main();
+  // All owned fixtures and MCP handles have been closed before this point.
+  await new Promise(resolve => process.stdout.write('', resolve));
+  process.exit(process.exitCode ?? 0);
 }

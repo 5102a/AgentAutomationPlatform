@@ -781,6 +781,7 @@ const shutdown = async () => {
 process.once('SIGINT', () => { void shutdown().finally(() => process.exit(0)); });
 process.once('SIGTERM', () => { void shutdown().finally(() => process.exit(0)); });
 process.once('beforeExit', () => { void shutdown(); });
+process.stdin.once('end', () => { void shutdown(); });
 
 const transport = new StdioServerTransport();
 await server.connect(transport);

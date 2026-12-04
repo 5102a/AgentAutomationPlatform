@@ -35,6 +35,23 @@ export function detectHumanTakeover(expectedCursor, actualCursor, thresholdPx = 
   return null;
 }
 
+// Ownership is optional. A matching app name alone does not identify a dialog.
+export function findOwnedForegroundWindow(snapshot, anchor) {
+  if (!anchor || anchor.sensitive || !(anchor.pid > 0)) return null;
+  const windows = snapshot.windows ?? [];
+  const byId = new Map(windows.map(window => [window.windowId, window]));
+  const focused = byId.get(snapshot.focusedWindowId) ?? windows.find(window => window.focused);
+  if (!focused || focused.windowId === anchor.windowId || focused.sensitive || focused.pid !== anchor.pid) return null;
+
+  const seen = new Set();
+  for (let owner = focused; owner && owner.pid === anchor.pid && !owner.sensitive && !seen.has(owner.windowId);) {
+    if (owner.ownerWindowId === anchor.windowId) return focused;
+    seen.add(owner.windowId);
+    owner = byId.get(owner.ownerWindowId);
+  }
+  return null;
+}
+
 /**
  * 校验当前前景窗口是否仍在允许的作用域内，并拦截敏感/密码弹窗。
  */

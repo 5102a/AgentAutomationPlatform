@@ -76,8 +76,18 @@ test('Windows 原生桌面 Helper：编译、NDJSON 协议、多屏探测与截�
 test('Windows 原生桌面基准套件：tasks.json 去重校验与 WinForms FixtureApp 零依赖编译', { skip }, async () => {
   const registry = JSON.parse(await readFile(path.join(MODULE_ROOT, 'benchmarks', 'tasks.json'), 'utf8'));
   const summary = validateBenchmarkRegistry(registry);
-  assert.ok(summary.total >= 18);
-  assert.ok(summary.complexities.low > 0 && summary.complexities.medium > 0 && summary.complexities.high > 0);
+  assert.equal(summary.total, 65);
+  assert.equal(summary.subcategoryCount, 17);
+  assert.equal(summary.filledSlots, 51);
+  assert.equal(summary.expectedSlots, 51);
+  const workflow = registry.tasks.find(task => task.kind === 'task_workflow' && task.assertArtifacts);
+  const unsafeArtifacts = { ...registry, tasks: registry.tasks.map(task => task.id === workflow.id
+    ? { ...task, assertArtifacts: [{ file: '../outside.txt', text: '' }] } : task) };
+  assert.throws(() => validateBenchmarkRegistry(unsafeArtifacts), /Unsafe fixture artifact name/);
+  const uniqueSlot = registry.tasks.find(task => registry.tasks.filter(other => other.majorCategory === task.majorCategory
+    && other.subcategory === task.subcategory && other.complexity === task.complexity).length === 1);
+  assert.throws(() => validateBenchmarkRegistry({ ...registry, tasks: registry.tasks.filter(task => task.id !== uniqueSlot.id) }),
+    /Missing desktop complexity slots/);
 
   const built = await ensureFixtureAppBinary();
   assert.ok(built.exePath.endsWith('AapBenchmarkFixture.exe'));

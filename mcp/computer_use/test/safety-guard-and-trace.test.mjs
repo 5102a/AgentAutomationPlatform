@@ -3,8 +3,22 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import { checkWindowGuard } from '../safety-guard.mjs';
+import { checkWindowGuard, findOwnedForegroundWindow } from '../safety-guard.mjs';
 import { appendDesktopTraceIndex, configureDesktopTraceMeta, createDesktopTrace } from '../trace.mjs';
+
+test('follows only a proven owned non-sensitive foreground window', () => {
+  const anchor = { windowId: 10, pid: 20 };
+  const dialog = { windowId: 11, ownerWindowId: 10, pid: 20 };
+  const nested = { windowId: 12, ownerWindowId: 11, pid: 20 };
+  const focused = properties => {
+    const child = { ...nested, ...properties };
+    return findOwnedForegroundWindow({ windows: [anchor, dialog, child], focusedWindowId: child.windowId }, anchor);
+  };
+  assert.deepEqual(focused({}), nested);
+  for (const rejected of [{ ownerWindowId: undefined }, { ownerWindowId: 12 }, { pid: 21 }, { sensitive: true }]) {
+    assert.equal(focused(rejected), null);
+  }
+});
 
 test('checkWindowGuard allows same-PID and same-app child window transitions while blocking sensitive or other apps', () => {
   const samePidSnap = {

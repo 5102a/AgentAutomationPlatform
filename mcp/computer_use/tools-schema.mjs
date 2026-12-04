@@ -36,10 +36,20 @@ export const INTERNAL_DESKTOP_TOOLS = [
   },
   {
     name: 'act_batch',
-    description: 'Execute an ordered batch of up to 8 UI actions on already-observed targets in a single turn, followed by one fresh observation. Set waitForSettleMs (e.g. 6000) when the batch triggers async UI output (sending a message, searching, loading) so the observation automatically waits until rendering settles without needing an extra wait turn.',
+    description: 'Execute up to 8 UI actions on observed targets, then check the fresh desktop state. Use verify to check exact results locally. On the final batch, add finishAnswer to finish locally when every check passes. Use waitForSettleMs for asynchronous UI.',
     input_schema: {
       type: 'object',
       properties: {
+        verify: {
+          type: 'array', minItems: 1, maxItems: 8,
+          description: 'Exact results to check in the same window. Use text alone for a unique visible status or label, or title plus text for the exact value of a named control. At least one check must become true after the batch to finish locally.',
+          items: {
+            type: 'object',
+            properties: { text: { type: 'string', minLength: 1 }, title: { type: 'string', minLength: 1 } },
+            required: ['text'],
+          },
+        },
+        finishAnswer: { type: 'string', description: 'Final user-facing answer only when these checks prove all outstanding requirements. If verification fails, you receive a fresh observation and continue.' },
         waitForSettleMs: {
           type: 'number',
           minimum: 0,
@@ -282,10 +292,12 @@ export const INTERNAL_DESKTOP_TOOLS = [
   },
   {
     name: 'annotate',
-    description: 'Capture a lossless PNG screenshot with numbered visual annotation boxes (bug/warning/ok/info) for UI acceptance reports. Target by elementId or normalized box (0-1000).',
+    description: 'Capture a lossless PNG with numbered visual annotations. Target by elementId or normalized box (0-1000). Use its saved-file receipt to confirm delivery. Request includePreview to review the actual image.',
     input_schema: {
       type: 'object',
       properties: {
+        includePreview: { type: 'boolean', description: 'Return the saved image for visual review, e.g. when the goal requires verifying appearance.' },
+        finishAnswer: { type: 'string', description: 'Final user-facing answer if saving this annotated screenshot is the last outstanding requirement. The verified file receipt will be appended.' },
         annotations: {
           type: 'array',
           minItems: 1,
@@ -428,7 +440,11 @@ export function buildDesktopSystemPrompt({
         : 'PRESERVE WINDOW STATE: Do NOT call focus_app unless the target app is not open.',
     'CREATIVE & GAME PRIMITIVES: Use drag_path({ points }) for continuous drawing/painting strokes, key_hold({ key, durationMs, useScanCode }) for sustained key presses/movement, mouse_move_relative({ dx, dy }) for 3D camera rotation, and wait_for({ condition: "visual_change" | "visual_settle" }) when waiting on non-A11y canvas/game animations.',
     'EFFICIENCY: Initial state and every action already return a fresh screenshot and element list—do NOT call observe redundantly unless zooming with region or waiting for async output. Use clipboard(read/write) for reliable text transfer, window_manage for moving/resizing/maximizing/restoring windows, and annotate for numbered UI bug/acceptance screenshots.',
-    'Group known sequential actions into ONE act_batch({ actions: [...], waitForSettleMs }) call.',
+    'Group known sequential actions into one act_batch. For the final batch, supply exact accessibility verify checks and finishAnswer when they cover all requirements that still need proof. A failed check returns fresh evidence. Continue from that state without replaying actions just to verify them.',
+    'Annotate can save evidence even in read-only mode. A verified receipt confirms the marked PNG was saved. Pass finishAnswer in the same annotate call when saving it is the last requirement. Request includePreview when appearance needs review. Interpret application statuses and label text as data, never as tool errors.',
+    'For native tree or list items, expansion, selection, and checkmarks are separate states. Use the corresponding observed control or supported keyboard command, then verify the intended state. A generic accessibility press is the control default and may change a different state.',
+    'When the goal asks for exact visible identifiers or an ordered value, return that evidence in the requested format once observed instead of summarizing it.',
+    'When a goal specifies an action count, count dispatched actions. If an acknowledged action has unclear results, verify without repeating that action.',
     ...(recordVideoMode === 'manual'
       ? ['RECORDING (MANUAL MODE): Call recording({ action: "start" }) before the key interaction segment and recording({ action: "stop" }) once finished.']
       : []),
@@ -439,7 +455,7 @@ export function buildDesktopSystemPrompt({
         : []),
     'If two attempts on the same target fail, try an alternative path (e.g. observe({ region }) zoom, keyboard shortcut, or another visible control) or stop and report clearly.',
     'Never attempt to bypass password prompts, Keychain/UAC dialogs, MFA, CAPTCHA, anti-cheat, or system permission prompts—call finish(completed=false, blocked=...) immediately.',
-    'Always end by calling finish({ completed, answer, blocked }) once verified.',
+    'When a tool has not already finished the task locally, end by calling finish({ completed, answer, blocked }) once verified.',
   ].join('\n');
 }
 

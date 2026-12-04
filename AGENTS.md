@@ -23,7 +23,7 @@
 | 作业 | Skill | 适用场景 |
 | --- | --- | --- |
 | 新增工作流 | [add-workflow](.agents/skills/add-workflow/SKILL.md) | 注册工作流、输入 Schema、步骤能力与产物验收 |
-| MCP 开发与实机回归 | [mcp-and-benchmark](.agents/skills/mcp-and-benchmark/SKILL.md) | Browser/Computer MCP 开发、热重载、隐藏链与 65+24 Benchmark |
+| MCP 开发与实机回归 | [mcp-and-benchmark](.agents/skills/mcp-and-benchmark/SKILL.md) | Browser/Computer MCP 开发、热重载、隐藏链与 65+65 Benchmark |
 | 发版与回滚 | [release-and-rollback](.agents/skills/release-and-rollback/SKILL.md) | 统一 GitHub Releases 热更新发版、本机不可变发行、激活与回滚 |
 | 数据库迁移 | [db-migration](.agents/skills/db-migration/SKILL.md) | 只追加迁移、版本登记、摘要冲突与数据兼容 |
 

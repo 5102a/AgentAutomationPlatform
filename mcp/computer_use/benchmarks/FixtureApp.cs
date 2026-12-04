@@ -8,7 +8,7 @@ using System.Windows.Forms;
 
 namespace AapComputerBenchmarkFixture
 {
-    internal static class Program
+    internal static partial class Program
     {
         private static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
 
@@ -20,6 +20,7 @@ namespace AapComputerBenchmarkFixture
 
             string scene = GetArg(args, "--scene") ?? "workspace";
             string stateFile = GetArg(args, "--state-file") ?? Path.Combine(Path.GetTempPath(), "aap-cu-fixture-state.json");
+            string dataDir = GetArg(args, "--data-dir");
             string titleOverride = GetArg(args, "--title");
             int x = GetIntArg(args, "--x", 120);
             int y = GetIntArg(args, "--y", 100);
@@ -47,9 +48,31 @@ namespace AapComputerBenchmarkFixture
                 case "game_arena":
                     mainForm = BuildGameArenaForm(stateFile, titleOverride ?? "AAP Game Arena Fixture", x, y, 720, 480);
                     break;
-                default:
+                case "workspace":
                     mainForm = BuildWorkspaceForm(stateFile, titleOverride ?? "AAP Desktop Benchmark Studio", x, y, w, h);
                     break;
+                case "inventory":
+                    mainForm = BuildInventory(stateFile, dataDir, titleOverride ?? "AAP Dispatch Queue", x, y, w, h);
+                    break;
+                case "project_tree":
+                    mainForm = BuildProjectTree(stateFile, titleOverride ?? "AAP Project Explorer", x, y, w, h);
+                    break;
+                case "editor":
+                    mainForm = BuildEditor(stateFile, dataDir, titleOverride ?? "AAP Document Editor", x, y, w, h);
+                    break;
+                case "operations":
+                    mainForm = BuildOperations(stateFile, dataDir, titleOverride ?? "AAP Operations Desk", x, y, w, h);
+                    break;
+                case "handoff_source":
+                case "handoff_target":
+                    bool source = scene == "handoff_source";
+                    mainForm = BuildHandoff(stateFile, titleOverride ?? (source ? "AAP Handoff Source" : "AAP Handoff Destination"), x, y, source);
+                    break;
+                case "canvas_tools":
+                    mainForm = BuildCanvasTools(stateFile, dataDir, titleOverride ?? "AAP Drawing Tools", x, y, w, h);
+                    break;
+                default:
+                    throw new ArgumentException("Unknown desktop fixture scene: " + scene);
             }
 
             Application.Run(mainForm);

@@ -123,6 +123,8 @@ namespace AapDesktopHelper
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
         [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);
+        private const uint GW_OWNER = 4;
+        [DllImport("user32.dll")] private static extern IntPtr GetWindow(IntPtr hWnd, uint command);
         [DllImport("user32.dll")] private static extern IntPtr GetForegroundWindow();
         [DllImport("user32.dll")] private static extern bool EnumWindows(EnumWindowsProc lpEnumFunc, IntPtr lParam);
         [DllImport("user32.dll")] private static extern bool IsWindow(IntPtr hWnd);

@@ -13,7 +13,7 @@
 4. **验收产物齐备**：支持 `desktop_inspect` / `annotate` 编号 UI 缺陷标注 PNG、归一化 `region` ROI 局部裁剪，以及 `recordVideo` 窗口/区域动态录屏（整段恒定倍速 MP4/HTML 回放 + 同帧同步虚拟光标/点击光圈 + 可配置操作/按键 HUD）。
 5. **全链路统一 Trace 回捞**：`desktop_windows`、`desktop_inspect`、`desktop_act`、`desktop_task` 统一落盘明细 `.jsonl` 并追加写入 `traces/index.jsonl`，支持 `desktop_trace` 按 `traceId` 读取或省略 `traceId` 按工具/失败筛选回捞。
 
-## 2. MCP 工具契约（v1.3.8）
+## 2. MCP 工具契约（v1.3.9）
 
 - **并发隔离与健壮性**：`desktop_task`（非只读）与物理键鼠 `desktop_act` 通过服务端桌面独占互斥租约串行保护（超时返回结构化 `DESKTOP_BUSY`），Windows 原生 Helper 按 `windowId` 分桶隔离 `A11yCache`（跨窗口 `desktop_inspect` 不清空在途任务控件引用），单次 UIA 遍历受时间预算保护并在无缩放/无叠加截屏时走免重绘快速编码；
 - **流式 VLM、进度心跳与统一自愈**：`desktop_task` 复用 `mcp/shared/messages-client.mjs`（SSE 流式、首事件/空闲超时、429/5xx 退避重试），每步及周期发送 `notifications/progress` 心跳，错误回执统一携带 `recovery: { mode, action }`。
@@ -46,13 +46,31 @@
 
 ## 5. 分层端到端基准套件（`mcp/computer_use/benchmarks/`）
 
-为避免单靠 mock 测试掩盖真实桌面问题，仓库提供零外部依赖的原生 WinForms 测试应用 [FixtureApp.cs](../mcp/computer_use/benchmarks/FixtureApp.cs)、24 条分层去重（Jaccard < 0.79）基准任务 [tasks.json](../mcp/computer_use/benchmarks/tasks.json) 与执行器 [run.mjs](../mcp/computer_use/benchmarks/run.mjs)：
+题库包含 [65 条 Windows 原生桌面任务](../mcp/computer_use/benchmarks/tasks.json)，覆盖 9 个大类、17 个小类。每个小类均含低、中、高三档，验证 51/51 个分类槽。低档通常验证一个界面动作或状态，中档连接多个操作或状态，高档验证多阶段恢复、跨窗口交接或多份独立证据。
 
-- **A. 结构化感知与原子能力（`C01`–`C05`、`C19`）**：语义 A11y 状态、ROI 裁剪与标注、后台 UIA 填表/滑块、剪贴板读写与窗口生命周期、敏感密码窗口安全护栏硬拦截、纯视觉 + 原生 OCR 锚点提取。
-- **B. 表单、快捷键与指针原语（`C06`–`C09`）**：中文工单表单、下拉框与滑块、`Ctrl+K` 快捷键与剪贴板、右键上下文菜单与双击卡片。
-- **C. 异步等待、弹窗与拖拽（`C10`–`C12`、`C20`）**：`wait_for(text_appear)` 异步确认、原生模态弹窗、跨控件拖拽投放、纯视觉帧差等待（`visual_change` / `visual_settle`）。
-- **D. 窗口管理、多屏与多窗口协同（`C13`–`C14`、`C21`）**：窗口尺寸/坐标调整、跨 Source/Target 双原生窗口令牌同步、多显示器切换。
-- **E. 验收产物、创意绘图/游戏控制与人工接管（`C15`–`C18`、`C22`–`C24`）**：视觉缺陷自动标注 PNG、自动 1.5x 录屏、手动分段录屏、多阶段综合工作流、`drag_path` 连续绘制、`key_hold` 扫描码长按及浮窗/快捷键即时人工中止。
+| 大类 | 小类 | 任务示例 |
+| --- | --- | --- |
+| 结构化与视觉感知 | 控件与窗口语义、纯视觉与画布读回 | 分别读出两个窗口的动态参照、在绘图画布识别并标注运行时印记 |
+| 表单与输入控件 | 字段联动与提交、键鼠与界面交互 | 邮箱校验失败后重新提交、日期与容量、父子控件解锁和复位 |
+| 桌面数据操作 | 表格筛选排序与编辑、树形导航与节点维护 | 原生表格排序与非法单元格值恢复、树节点改名并归档 |
+| 文档与本地文件 | 富文本查改与格式、原生文件对话框与保存 | 文档查找、撤销、加粗后保存 RTF、拒绝覆盖源文件后另存 |
+| 异步与状态恢复 | 后台任务等待取消与重试、模态与编辑状态恢复 | 取消在途同步并重试、继续编辑后再次确认放弃草稿 |
+| 窗口、显示与跨窗口协作 | 窗口生命周期与多屏、跨窗口交接与读回 | 最大化、还原与调整边界，跨独立进程交接动态码 |
+| 验收证据与产物 | 截图标注与录屏证据、可落盘产物与综合验收 | 导出真实 CSV、画布图像与截图标注双证据 |
+| 画布与交互场景 | 绘制变更与撤销、视图和连续输入控制 | 画笔颜色、撤销笔迹、画布缩放、原生键盘输入 |
+| 原子操作与安全边界 | 权限取消与只读防护 | 敏感窗口防护、只读文档、审批草稿取消与无文件副作用 |
+
+[原生夹具](../mcp/computer_use/benchmarks/FixtureApp.cs)及[新增工作流窗口](../mcp/computer_use/benchmarks/WorkflowFixture.cs)使用实际 WinForms 控件、Windows 文件对话框、剪贴板和独立窗口。业务输入使用合成数据，每个窗口的文件读写置于自己的临时目录。[运行器](../mcp/computer_use/benchmarks/run.mjs)使用窗口控件事件产生的状态、实际落盘文件、动态读回值、截图格式或窗口边界判定通过。仅模型报告完成无法通过新增用例。
+
+历史 [24 条基线](../mcp/computer_use/benchmarks/baseline.json)保留原始 ID 和评测记录。新增场景当前以 Windows WinForms 为实机入口，macOS 和 Linux 复用任务分类与可观察验收口径，各自的原生场景和实机通过结果需要分别验证。
+
+### 原生窗口与观测契约
+
+Windows Helper 可通过窗口条目的可选字段 `ownerWindowId` 报告实际的窗口所属关系。任务在同一进程的所属模态窗口取得焦点后观察该窗口，关闭后回到原窗口。未报告归属时沿用显式窗口绑定。macOS 的辅助功能及窗口截图由现有原生后端提供，Linux 后端当前仍返回不支持能力，均不借用未经证实的窗口关系。
+
+模型观察的历史控件清单随对应旧截图折叠，同一响应中的最新观察和各动作回执仍保留。动作或观察用尽步骤预算后，只允许根据已有证据调用一次完成确认。
+
+最后一批动作可附带完成答复及精确结果校验。同一窗口的新辅助功能树证实所有条件且至少一项从不满足变为满足时，本地结束任务并省去结束截图。证据不足时仍返回新观察。取证时窗口关闭或切换会重新识别所属窗口并仅重试观察一次，已发出的动作无需重放。Windows 标注截图由原生绘制计数和实际落盘 PNG 共同出具回执。保存标注是最后一项要求时，可用回执直接完成。需要视觉判定或绘制计数缺失时，模型读取同一张落盘图。
 
 常用命令：
 ```powershell
@@ -60,6 +78,6 @@
 pnpm run test:computer-mcp
 node mcp/computer_use/benchmarks/run.mjs --validate-only
 
-# 2. 在已解锁的 Windows 交互式桌面运行真机端到端基准并固化基线
-node mcp/computer_use/benchmarks/run.mjs --pass-k 1 --update-baseline
+# 2. 在已解锁的 Windows 交互式桌面运行真机端到端基准并检查已登记用例
+node mcp/computer_use/benchmarks/run.mjs --pass-k 1 --check-baseline
 ```
