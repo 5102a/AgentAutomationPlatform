@@ -11,6 +11,7 @@ import {
 } from './annotate.mjs';
 import { browserBatchSteps, browserBatchTimeout, runBrowserBatch, withBatchDeadline } from './browser-batch.mjs';
 import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
+import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
 import {
   GUIDE_CONTAINER_ID,
   GUIDE_STYLE_THEME,
@@ -142,17 +143,20 @@ export function registerDirectBrowserTools({
     timeoutMs = 25_000,
     traceStartFields = {},
     extraSignal,
+    extraMeta,
     execute,
   }) {
     const started = performance.now();
     const signal = AbortSignal.any([extraSignal, tasks.signal, AbortSignal.timeout(timeoutMs)]);
-    const trace = await createBrowserTrace(recoveryRoot).catch(() => null);
+    const traceCtx = extractTraceContextFromMeta(extraMeta);
+    const trace = await createBrowserTrace(recoveryRoot, { tool: toolName, ...traceCtx }).catch(() => null);
     let session;
     let selectedProviderName;
     try {
       await trace?.record('task_started', {
         tool: toolName,
         url: safeTraceUrl(targetUrl),
+        ...traceCtx,
         ...traceStartFields,
       });
       const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
@@ -230,6 +234,7 @@ export function registerDirectBrowserTools({
       if (trace) {
         await appendBrowserTraceIndex(recoveryRoot, {
           traceId: trace.id,
+          ...traceCtx,
           tool: toolName,
           ok: false,
           elapsedMs,
@@ -258,35 +263,76 @@ export function registerDirectBrowserTools({
       'DO NOT USE FOR: opening pages or mutating profile configuration.',
     ].join(' '),
     inputSchema: {},
-  }, async () => {
+  }, async (_args, extra) => {
     const started = performance.now();
-    const latestConfig = (await readState(configFile)) ?? config;
-    const providers = (latestConfig.browserProviders ?? []).filter(item => item.enabled !== false);
-    const profileNames = await readChromeProfileNames();
-    const list = await Promise.all(providers.map(async item => {
-      const files = nativeFiles(configFile, item.name);
-      const binding = await readState(files.pairing);
-      const endpoint = await readState(files.endpoint);
-      let online = false;
-      if (binding && endpoint?.port) {
-        online = await fetch(`http://127.0.0.1:${endpoint.port}/ready`, {
-          headers: { authorization: 'Bearer ' + binding.token },
-          signal: AbortSignal.timeout(1500),
-        }).then(r => r.ok).catch(() => false);
+    const traceCtx = extractTraceContextFromMeta(extra?._meta);
+    const trace = await createBrowserTrace(recoveryRoot, { tool: 'browser_profiles', ...traceCtx }).catch(() => null);
+    try {
+      const latestConfig = (await readState(configFile)) ?? config;
+      const providers = (latestConfig.browserProviders ?? []).filter(item => item.enabled !== false);
+      const profileNames = await readChromeProfileNames();
+      const list = await Promise.all(providers.map(async item => {
+        const files = nativeFiles(configFile, item.name);
+        const binding = await readState(files.pairing);
+        const endpoint = await readState(files.endpoint);
+        let online = false;
+        if (binding && endpoint?.port) {
+          online = await fetch(`http://127.0.0.1:${endpoint.port}/ready`, {
+            headers: { authorization: 'Bearer ' + binding.token },
+            signal: AbortSignal.timeout(1500),
+          }).then(r => r.ok).catch(() => false);
+        }
+        return {
+          provider: item.name,
+          displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
+          profileDirectoryName: item.profileDirectoryName,
+          default: item.default === true,
+          transport: item.transport || 'stagehand-native',
+          paired: Boolean(binding),
+          online,
+          origins: item.origins ?? [],
+        };
+      }));
+      const elapsedMs = Math.round(performance.now() - started);
+      await trace?.record('browser_profiles', {
+        providerCount: list.length,
+        onlineCount: list.filter(p => p.online).length,
+        elapsedMs,
+      }).catch(() => {});
+      if (trace) {
+        await appendBrowserTraceIndex(recoveryRoot, {
+          traceId: trace.id,
+          ...traceCtx,
+          tool: 'browser_profiles',
+          ok: true,
+          elapsedMs,
+          providerCount: list.length,
+          onlineCount: list.filter(p => p.online).length,
+        }).catch(() => {});
+      }
+      const output = { providers: list, elapsedMs, ...(trace && { traceId: trace.id }) };
+      return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+    } catch (err) {
+      const elapsedMs = Math.round(performance.now() - started);
+      const message = String(err?.message || err);
+      await trace?.record('task_failed', { tool: 'browser_profiles', detail: message.slice(0, 300), elapsedMs }).catch(() => {});
+      if (trace) {
+        await appendBrowserTraceIndex(recoveryRoot, {
+          traceId: trace.id,
+          ...traceCtx,
+          tool: 'browser_profiles',
+          ok: false,
+          elapsedMs,
+          errorCode: 'BROWSER_PROFILES_FAILED',
+          errorSummary: message.slice(0, 180),
+        }).catch(() => {});
       }
       return {
-        provider: item.name,
-        displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
-        profileDirectoryName: item.profileDirectoryName,
-        default: item.default === true,
-        transport: item.transport || 'stagehand-native',
-        paired: Boolean(binding),
-        online,
-        origins: item.origins ?? [],
+        isError: true,
+        content: [{ type: 'text', text: message }],
+        structuredContent: { ok: false, error: { code: 'BROWSER_PROFILES_FAILED', message }, ...(trace && { traceId: trace.id }) },
       };
-    }));
-    const output = { providers: list, elapsedMs: Math.round(performance.now() - started) };
-    return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
+    }
   });
 
   server.registerTool('browser_extract', {
@@ -329,6 +375,7 @@ export function registerDirectBrowserTools({
       waitFor,
       timeoutMs: waitFor?.timeoutMs ? Math.min(45_000, 25_000 + waitFor.timeoutMs) : 25_000,
       extraSignal: extra.signal,
+      extraMeta: extra?._meta,
       traceStartFields: {
         selectorCount: selectors.length,
         includeSnapshot,
@@ -492,6 +539,7 @@ export function registerDirectBrowserTools({
       ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
       timeoutMs,
       extraSignal: extra.signal,
+      extraMeta: extra?._meta,
       traceStartFields: { ops: steps.map(step => step.op), replayUrl: sanitizeReplayUrl(targetUrl), ...(dryRun ? { dryRun: true } : {}) },
       execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession, signal }) => {
         const cleanStart = sanitizeReplayUrl(targetUrl);
@@ -669,6 +717,7 @@ export function registerDirectBrowserTools({
       waitFor,
       timeoutMs: waitFor?.timeoutMs ? Math.min(50_000, 30_000 + waitFor.timeoutMs) : 30_000,
       extraSignal: extra.signal,
+      extraMeta: extra?._meta,
       traceStartFields: {
         annotationCount: annotations.length,
         captureScreenshot,
@@ -925,6 +974,7 @@ export function registerDirectBrowserTools({
       foreground,
       timeoutMs: 25_000,
       extraSignal: extra.signal,
+      extraMeta: extra?._meta,
       execute: async ({ session, selected, trace, started, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const rendered = await session.page.evaluate(renderGuideInPage, {

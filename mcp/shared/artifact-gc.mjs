@@ -6,7 +6,7 @@ import { atomicWriteText } from './atomic-fs.mjs';
 /**
  * 生成 Browser / Desktop 共用的默认滚动 GC 目标配置（单一权威来源，供 doctor 与两端 MCP 复用）。
  */
-export function buildDefaultGcTargets({ browserRoot, computerRoot, includeTmp = false } = {}) {
+export function buildDefaultGcTargets({ browserRoot, computerRoot, hubTracesDir, runtimeTracesDir, includeTmp = false } = {}) {
   const targets = [];
   if (browserRoot) {
     targets.push(
@@ -22,6 +22,16 @@ export function buildDefaultGcTargets({ browserRoot, computerRoot, includeTmp = 
       { dir: path.join(computerRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
       { dir: path.join(computerRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
       { dir: path.join(computerRoot, 'traces'), extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+    );
+  }
+  if (hubTracesDir) {
+    targets.push(
+      { dir: hubTracesDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 800, maxBytes: 150 * 1024 * 1024 },
+    );
+  }
+  if (runtimeTracesDir) {
+    targets.push(
+      { dir: runtimeTracesDir, extensions: ['.jsonl'], excludeNames: ['events.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 100, maxBytes: 50 * 1024 * 1024 },
     );
   }
   if (includeTmp) {

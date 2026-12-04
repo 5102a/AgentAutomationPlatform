@@ -19,6 +19,7 @@ import { existsSync, watch } from 'node:fs';
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
 import { resolveAapUpdateHome } from './shared/aap-paths.mjs';
+import { appendRuntimeEvent } from './shared/trace-engine.mjs';
 
 const serverName = process.argv[2]?.trim();
 const rawEntryPath = process.argv[3]?.trim();
@@ -276,6 +277,16 @@ function attachWorkerHandlers(child) {
       if (clientInFlight.size > 0) {
         failInFlightRequests(`MCP worker '${serverName}' exited (code=${code}, signal=${signal}); retry will auto-restart.`);
       }
+      if (!shuttingDown && code !== 0) {
+        void appendRuntimeEvent({
+          component: `supervisor:${serverName}`,
+          kind: 'worker_exited',
+          code,
+          signal,
+          aliveMs,
+          inFlightFailed: clientInFlight.size,
+        });
+      }
       if (!shuttingDown && code !== 0 && aliveMs < 60_000) {
         const now = Date.now();
         recentCrashTimes.push(now);
@@ -284,6 +295,12 @@ function attachWorkerHandlers(child) {
           badFingerprints.add(crashedTarget.fingerprint);
           recentCrashTimes.length = 0;
           logInfo(`新版 worker 60s 内连续崩溃 3 次，拉黑坏指纹并自动回切上一稳定版本（${lastGoodTarget.realEntry}）`);
+          void appendRuntimeEvent({
+            component: `supervisor:${serverName}`,
+            kind: 'worker_crash_rollback',
+            badFingerprint: crashedTarget.fingerprint,
+            restoredEntry: lastGoodTarget.realEntry,
+          });
         }
       }
     }
@@ -341,6 +358,12 @@ async function ensureWorkerStarted(replayHandshake) {
     if (lastGoodTarget && target.fingerprint !== lastGoodTarget.fingerprint) {
       badFingerprints.add(target.fingerprint);
       logInfo(`worker 启动失败，自动回滚上一稳定版本（${lastGoodTarget.realEntry}）：${err.message}`);
+      void appendRuntimeEvent({
+        component: `supervisor:${serverName}`,
+        kind: 'worker_start_rollback',
+        error: String(err?.message || err).slice(0, 200),
+        restoredEntry: lastGoodTarget.realEntry,
+      });
       const { child } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
       worker = child;
       workerFingerprint = lastGoodTarget.fingerprint;
@@ -387,12 +410,25 @@ async function triggerReload(reason) {
       workerReady = true;
       lastGoodTarget = target;
       logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
+      void appendRuntimeEvent({
+        component: `supervisor:${serverName}`,
+        kind: 'worker_reloaded',
+        reason,
+        toolsChanged,
+        entry: target.realEntry,
+      });
       if (toolsChanged) {
         writeClientMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       }
     } catch (reloadErr) {
       badFingerprints.add(target.fingerprint);
       logInfo(`新版 worker 热切握手失败，自动拉黑并回滚旧版（reason=${reason}）：${reloadErr.message}`);
+      void appendRuntimeEvent({
+        component: `supervisor:${serverName}`,
+        kind: 'worker_reload_rollback',
+        reason,
+        error: String(reloadErr?.message || reloadErr).slice(0, 200),
+      });
       if (prevTarget) {
         const { child } = await spawnFreshWorker(prevTarget, Boolean(savedInitializeParams));
         worker = child;

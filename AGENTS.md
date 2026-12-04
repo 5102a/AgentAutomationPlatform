@@ -14,7 +14,7 @@ AAP 定位为 **Personal Agent 物理外骨骼（Exoskeleton）**：空闲态零
 
 - `mcp/hub.mjs`：统一精简外骨骼 MCP 入口（纯 `node:*`，11 核心工具 / `<5KB` Schema，按需直通 Browser/Desktop/配方编译/Web Dry-Run 与安全护栏）。
 - `mcp/supervisor.mjs`、`mcp/catalog.mjs`、`mcp/clients.mjs`、`mcp/stdio.pyw`：跨宿主 MCP 零断连热重载监督器、目录发现与多客户端安装器（支持 `aap`、`aap_browser_use`、`aap_computer_use`）。
-- `mcp/shared/`：零第三方依赖共享可靠性与四原语存储底座（`aap-paths.mjs` 统一路径解析、`state-kernel.mjs` 单文件 `node:sqlite` WAL ≤5 表、`cross-process-lease.mjs` OS 跨进程文件租约锁、`atomic-fs.mjs` 双版本信封原子写、`artifact-gc.mjs` 滚动 GC、`messages-client.mjs`、`trace-index.mjs`、`video-encoder.mjs`）。
+- `mcp/shared/`：零第三方依赖共享可靠性与四原语存储底座（`aap-paths.mjs` 统一路径解析、`state-kernel.mjs` 单文件 `node:sqlite` WAL ≤5 表、`cross-process-lease.mjs` OS 跨进程文件租约锁、`atomic-fs.mjs` 双版本信封原子写、`artifact-gc.mjs` 滚动 GC、`messages-client.mjs`、`trace-engine.mjs` 全链路统一轨迹与诊断优化引擎、`trace-index.mjs`、`video-encoder.mjs`）。
 - `mcp/browser_task/`：真实登录态与隔离无头 Browser Use MCP（含 MV3 Chrome 扩展与 Native Host）。
 - `mcp/computer_use/`：Windows / macOS / Linux 原生桌面 Computer Use MCP（含 C# Win Helper）。
 - `src/cli/index.ts`：极简本机外骨骼 CLI（`aap mcp|doctor|update|recipe|trace|version`，纯 `node:*` 零外部依赖）；详见 [CLI 手册](docs/cli.md)。

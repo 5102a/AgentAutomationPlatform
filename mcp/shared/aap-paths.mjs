@@ -45,3 +45,15 @@ export function resolveBrowserTracesDir(env = process.env) {
 export function resolveComputerTracesDir(env = process.env) {
   return path.join(path.dirname(resolveComputerConfigPath(env)), 'traces');
 }
+
+export function resolveHubTracesDir(env = process.env) {
+  return path.join(resolveAapDataDir(env), 'traces', 'hub');
+}
+
+export function resolveRuntimeTracesDir(env = process.env) {
+  return path.join(resolveAapDataDir(env), 'traces', 'runtime');
+}
+
+export function resolveRuntimeEventsPath(env = process.env) {
+  return path.join(resolveRuntimeTracesDir(env), 'events.jsonl');
+}

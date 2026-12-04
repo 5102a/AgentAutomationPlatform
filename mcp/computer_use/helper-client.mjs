@@ -3,6 +3,7 @@ import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import readline from 'node:readline';
+import { appendRuntimeEvent } from '../shared/trace-engine.mjs';
 
 function readBinaryStamp(command) {
   if (typeof command !== 'string' || !isAbsolute(command)) return null;
@@ -30,12 +31,27 @@ export class HelperClient {
     this.binaryStamp = null;
     this.pending = new Map();
     this.eventListeners = new Set();
+    this.diagnosticListeners = new Set();
     this.closed = false;
   }
 
   onEvent(listener) {
     this.eventListeners.add(listener);
     return () => this.eventListeners.delete(listener);
+  }
+
+  onDiagnostic(listener) {
+    this.diagnosticListeners.add(listener);
+    return () => this.diagnosticListeners.delete(listener);
+  }
+
+  emitDiagnostic(entry, { persistRuntime = false } = {}) {
+    for (const listener of this.diagnosticListeners) {
+      try { listener(entry); } catch {}
+    }
+    if (persistRuntime) {
+      void appendRuntimeEvent({ component: 'desktop_helper', ...entry });
+    }
   }
 
   ensureStarted() {
@@ -45,6 +61,7 @@ export class HelperClient {
       if (this.pending.size === 0 && this.binaryStamp) {
         const latestStamp = readBinaryStamp(this.launchSpec.command);
         if (latestStamp && latestStamp !== this.binaryStamp) {
+          this.emitDiagnostic({ kind: 'helper_binary_reloaded', command: this.launchSpec.command }, { persistRuntime: true });
           const stale = this.child;
           this.child = null;
           this.rl?.close();
@@ -117,14 +134,27 @@ export class HelperClient {
       }
     };
 
-    child.on('error', err => failAll(`Helper process error: ${err.message}`));
+    child.on('error', err => {
+      this.emitDiagnostic({ kind: 'helper_process_error', message: String(err?.message || err).slice(0, 200) }, { persistRuntime: true });
+      failAll(`Helper process error: ${err.message}`);
+    });
     child.on('exit', (code, signal) => {
       rl.close();
+      if (!this.closed && this.child === child && code !== 0) {
+        this.emitDiagnostic({
+          kind: 'helper_exited',
+          code,
+          signal,
+          pendingCount: this.pending.size,
+          stderrTail: stderrTail.trim().slice(-240),
+        }, { persistRuntime: true });
+      }
       failAll(`Helper process exited (code=${code}, signal=${signal})`);
     });
   }
 
   poisonAndRestart(reason = 'HELPER_TIMEOUT') {
+    this.emitDiagnostic({ kind: 'helper_restarted', reason, pendingCount: this.pending.size }, { persistRuntime: true });
     const child = this.child;
     this.child = null;
     this.rl?.close();
@@ -159,8 +189,9 @@ export class HelperClient {
     const payload = JSON.stringify({ id, method, params }) + '\n';
     const isReadOnlyMethod = ['health', 'ping', 'list_windows', 'capture', 'accessibility_tree', 'cursor_position', 'overlay_status', 'guide_status'].includes(method);
 
+    const started = performance.now();
     try {
-      return await new Promise((resolve, reject) => {
+      const res = await new Promise((resolve, reject) => {
         const cleanup = () => {
           clearTimeout(timer);
           signal?.removeEventListener('abort', onAbort);
@@ -205,7 +236,22 @@ export class HelperClient {
           }
         });
       });
+      const durationMs = Math.round(performance.now() - started);
+      if (durationMs >= 1500) {
+        this.emitDiagnostic({ kind: 'helper_slow_rpc', method, durationMs });
+      }
+      return res;
     } catch (err) {
+      const durationMs = Math.round(performance.now() - started);
+      if (err?.code !== 'ABORTED') {
+        this.emitDiagnostic({
+          kind: 'helper_rpc_error',
+          method,
+          code: err?.code || 'HELPER_ERROR',
+          message: String(err?.message || err).slice(0, 200),
+          durationMs,
+        });
+      }
       if (err?.code === 'HELPER_TIMEOUT' || err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH') {
         this.poisonAndRestart(err.code);
         if (isReadOnlyMethod && !_retried && !signal?.aborted) {

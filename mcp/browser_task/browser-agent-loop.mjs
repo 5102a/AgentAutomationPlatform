@@ -1,6 +1,7 @@
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { callAnthropicMessages } from '../shared/messages-client.mjs';
+import { sanitizeTraceText } from '../shared/trace-engine.mjs';
 
 const TOOL_PREFIX = 'mcp__stagehand__';
 const MAX_RETAINED_SNAPSHOTS = 2;
@@ -155,6 +156,7 @@ export async function runInProcessBrowserAgent({
   onProgress,
   onToolUse,
   onToolResult,
+  onModelTurn,
 }) {
   const client = new Client({ name: 'aap-browser-inprocess-loop', version: '1.0.0' });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
@@ -196,7 +198,7 @@ export async function runInProcessBrowserAgent({
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
       const compacted = compactBrowserMessages(messages);
-      const sendTurn = async maxTokens => {
+      const sendTurn = async (maxTokens, upgraded = false) => {
         modelRequests += 1;
         const started = performance.now();
         const { body } = await callAnthropicMessages({
@@ -211,27 +213,46 @@ export async function runInProcessBrowserAgent({
           signal,
           onProgress: () => onProgress?.(false),
         });
-        requestDurationsMs.push(Math.round(performance.now() - started));
+        const durationMs = Math.round(performance.now() - started);
+        requestDurationsMs.push(durationMs);
         if (typeof body.model === 'string' && body.model.trim()) {
           models.add(body.model.trim());
         }
-        totalUsage.input_tokens += body.usage?.input_tokens || 0;
-        totalUsage.output_tokens += body.usage?.output_tokens || 0;
+        const inTok = body.usage?.input_tokens || 0;
+        const outTok = body.usage?.output_tokens || 0;
+        totalUsage.input_tokens += inTok;
+        totalUsage.output_tokens += outTok;
         onProgress?.(true);
-        return {
-          content: Array.isArray(body.content) ? body.content : [],
-          stopReason: body.stop_reason || 'end_turn',
-        };
+        const content = Array.isArray(body.content) ? body.content : [];
+        const stopReason = body.stop_reason || 'end_turn';
+        const plannedTools = content.filter(b => b.type === 'tool_use').map(b => String(b.name || '').replace(TOOL_PREFIX, ''));
+        const thoughtSummary = sanitizeTraceText(
+          content.filter(b => b.type === 'text').map(b => b.text).join(' '),
+          200,
+        );
+        await onModelTurn?.({
+          turn: modelRequests,
+          model: typeof body.model === 'string' && body.model.trim() ? body.model.trim() : model,
+          durationMs,
+          stopReason,
+          inputTokens: inTok,
+          outputTokens: outTok,
+          messageCount: compacted.length,
+          plannedTools,
+          ...(thoughtSummary ? { thoughtSummary } : {}),
+          ...(upgraded ? { maxTokensUpgraded: true } : {}),
+        });
+        return { content, stopReason };
       };
 
-      let turnReply = await sendTurn(upgradedMaxTokens ? 4096 : 1536);
+      let turnReply = await sendTurn(upgradedMaxTokens ? 4096 : 1536, false);
       let contentBlocks = turnReply.content;
       let toolUses = contentBlocks.filter(block => block.type === 'tool_use');
 
       // 最终 JSON 输出因 1536 token 上限被截断时，自动提升至 4096 重试当前轮次一次
       if (toolUses.length === 0 && turnReply.stopReason === 'max_tokens' && !upgradedMaxTokens) {
         upgradedMaxTokens = true;
-        turnReply = await sendTurn(4096);
+        turnReply = await sendTurn(4096, true);
         contentBlocks = turnReply.content;
         toolUses = contentBlocks.filter(block => block.type === 'tool_use');
       }

@@ -11,15 +11,16 @@
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
-import { resolveBrowserConfigPath, resolveComputerConfigPath } from './shared/aap-paths.mjs';
 import { getCachedAapRuntimeVersion } from './shared/aap-version.mjs';
 import { readJsonlTolerant } from './shared/atomic-fs.mjs';
 import { probeL2Gateway } from './shared/gateway-auth.mjs';
 import {
   ADVANCED_TOPICS,
   createStdioMcpChild,
+  handleHubRecipeTool,
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
   parseStructuredPayload,
+  runHubElicitationFlow,
 } from './shared/hub-stdio.mjs';
 import {
   compileRecipeArtifactFromTraceEvents,
@@ -27,12 +28,21 @@ import {
   openStateKernel,
   renderRecipeSteps,
 } from './shared/state-kernel.mjs';
+import {
+  VALID_TRACE_ID,
+  buildDownstreamTraceMeta,
+  createUnifiedTrace,
+  executeHubTraceQuery,
+  extractHubToolOutcome,
+  extractTraceContextFromMeta,
+  resolveDomainTracesDir,
+  sanitizeTraceArgs,
+} from './shared/trace-engine.mjs';
 
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.93';
-const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.94';
 
 export const HUB_TOOLS = [
   {
@@ -191,15 +201,21 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_trace',
-    description: 'Read sanitized execution trace or list recent traces for browser or desktop.',
+    description: 'Inspect execution traces, root-cause diagnosis, optimization insights, or runtime events across hub, browser, and desktop.',
     inputSchema: {
       type: 'object',
-      required: ['domain'],
       properties: {
-        domain: { type: 'string', enum: ['browser', 'desktop'] },
+        domain: { type: 'string', enum: ['all', 'hub', 'browser', 'desktop'] },
+        mode: { type: 'string', enum: ['list', 'detail', 'optimize', 'runtime'] },
         traceId: { type: 'string' },
+        tool: { type: 'string' },
+        operationId: { type: 'string' },
+        anomalyTag: { type: 'string' },
         limit: { type: 'integer' },
         onlyFailed: { type: 'boolean' },
+        days: { type: 'integer' },
+        compareFrom: { type: 'string' },
+        compareTo: { type: 'string' },
       },
     },
   },
@@ -258,8 +274,33 @@ export function createAapHub({
   };
 
   const invokeDownstream = async (kind, toolName, args, ctx = {}) => {
+    const rpcStarted = performance.now();
+    const downstreamMeta = ctx.hubTrace
+      ? buildDownstreamTraceMeta(ctx.hubTrace.id, ctx.traceCtx, ctx.meta)
+      : ctx.meta;
+    const recordRpc = async (res, err) => {
+      if (!ctx.hubTrace) return;
+      const sc = res ? parseStructuredPayload(res) : null;
+      const outcome = err ? { ok: false, errorCode: err.code || 'RPC_ERROR' } : extractHubToolOutcome(res, sc);
+      await ctx.hubTrace.record('downstream_rpc', {
+        domain: kind,
+        tool: toolName,
+        durationMs: Math.round(performance.now() - rpcStarted),
+        ok: outcome.ok,
+        ...(outcome.childTraceId ? { childTraceId: outcome.childTraceId } : {}),
+        ...(outcome.errorCode ? { errorCode: outcome.errorCode } : {}),
+      }).catch(() => {});
+    };
+
     if (typeof callDownstream === 'function') {
-      return await callDownstream(kind, toolName, args, ctx);
+      try {
+        const res = await callDownstream(kind, toolName, args, { ...ctx, meta: downstreamMeta });
+        await recordRpc(res, null);
+        return res;
+      } catch (err) {
+        await recordRpc(null, err);
+        throw err;
+      }
     }
     if (!children.has(kind)) {
       const entry = downstreamEntries?.[kind]
@@ -286,12 +327,12 @@ export function createAapHub({
       }));
     }
     const handle = children.get(kind);
-    const upstreamToken = ctx.meta?.progressToken;
+    const upstreamToken = downstreamMeta?.progressToken;
     const downstreamToken = upstreamToken !== undefined ? `hub_${kind}_${++serverReqSeq}` : undefined;
     if (downstreamToken !== undefined) progressTokenMap.set(downstreamToken, upstreamToken);
     try {
-      return await handle.callTool(toolName, args, {
-        meta: downstreamToken !== undefined ? { ...ctx.meta, progressToken: downstreamToken } : ctx.meta,
+      const res = await handle.callTool(toolName, args, {
+        meta: downstreamToken !== undefined ? { ...downstreamMeta, progressToken: downstreamToken } : downstreamMeta,
         timeoutMs: ctx.timeoutMs,
         onRequestId: downstreamId => {
           if (ctx.upstreamId !== undefined) {
@@ -299,66 +340,36 @@ export function createAapHub({
           }
         },
       });
+      await recordRpc(res, null);
+      return res;
+    } catch (err) {
+      await recordRpc(null, err);
+      throw err;
     } finally {
       if (downstreamToken !== undefined) progressTokenMap.delete(downstreamToken);
       if (ctx.upstreamId !== undefined) inFlightByUpstreamId.delete(ctx.upstreamId);
     }
   };
 
-  /**
-   * 无状态重入式 Elicitation 协调：
-   * 下游在拦截高危写操作或 Dry-Run 预演时已释放全部桌面锁/关闭 Tab 并落盘票据；
-   * 若宿主声明支持 MCP elicitation，Hub 立即通过宿主原生确认框让人类拍板，绕开 LLM Prompt Injection 边界。
-   */
-  async function maybeConfirmViaElicitation(initialRes, retryWithApproval) {
-    if (!clientSupportsElicitation || typeof sendToClient !== 'function' || initialRes?.isError) {
-      return initialRes;
-    }
-    const sc = parseStructuredPayload(initialRes);
-    if (!sc || sc.status !== 'approval_required' || !sc.approvalId || !sc.operationId) {
-      return initialRes;
-    }
-    const lines = [
-      `AAP 安全护栏拦截了高危操作（operationId: ${sc.operationId}）：`,
-      sc.matchedRule?.description ? `规则：${sc.matchedRule.description} (${sc.riskLevel || 'high'})` : '',
-      Array.isArray(sc.interceptedRequests) && sc.interceptedRequests.length > 0
-        ? `拦截写请求：\n${sc.interceptedRequests.map(r => `- ${r.method} ${r.url}${r.preview ? ` | body: ${r.preview}` : ''}`).join('\n')}`
-        : (sc.message || '请确认是否放行本次操作。'),
-    ].filter(Boolean).join('\n');
-
-    const elicitRes = await requestClientElicitation({
-      message: lines,
-      requestedSchema: {
-        type: 'object',
-        properties: {
-          confirm: { type: 'boolean', title: '确认放行本次高危操作', default: false },
-        },
-        required: ['confirm'],
-      },
-    });
-    if (!elicitRes) return initialRes;
-    if (elicitRes.action === 'accept' && elicitRes.content?.confirm === true) {
-      const dec = kernel.decideApproval(sc.approvalId, 'approve_once', { actor: 'human_elicitation', env });
-      if (!dec.ok) return errJson(dec.code, dec.message || `Failed to confirm approval ${sc.approvalId}.`, dec);
-      return await retryWithApproval({ operationId: sc.operationId, approvalId: sc.approvalId, wasDryRun: Boolean(sc.dryRun) });
-    }
-    kernel.decideApproval(sc.approvalId, 'reject', { actor: 'human_elicitation', env });
-    return errJson('APPROVAL_REJECTED_BY_USER', 'User declined or cancelled the high-risk action in host confirmation dialog.', {
-      operationId: sc.operationId,
-      approvalId: sc.approvalId,
-    });
-  }
+  const maybeConfirmViaElicitation = (initialRes, retryWithApproval, hubTrace) => runHubElicitationFlow({
+    initialRes,
+    clientSupportsElicitation: clientSupportsElicitation && typeof sendToClient === 'function',
+    requestClientElicitation,
+    kernel,
+    env,
+    hubTrace,
+    retryWithApproval,
+    errJson,
+  });
 
   function resolveTraceFilePath(domain, traceId) {
     if (!VALID_TRACE_ID.test(String(traceId || ''))) {
       throw Object.assign(new Error(`Invalid traceId: "${traceId}"`), { code: 'INVALID_TRACE_ID' });
     }
-    return domain === 'desktop'
-      ? path.join(path.dirname(resolveComputerConfigPath(env)), 'traces', `${traceId}.jsonl`)
-      : path.join(path.dirname(resolveBrowserConfigPath(env)), 'browser-recovery', 'traces', `${traceId}.jsonl`);
+    return path.join(resolveDomainTracesDir(domain, env), `${traceId}.jsonl`);
   }
 
-  async function callTool(name, args = {}, ctx = {}) {
+  async function callToolInner(name, args = {}, ctx = {}) {
     if (name === 'aap_discover') {
       const { topic, domain } = args;
       if (topic && ADVANCED_TOPICS[topic]) return okJson({ topic, ...ADVANCED_TOPICS[topic] });
@@ -404,71 +415,15 @@ export function createAapHub({
     }
 
     if (name === 'aap_recipe') {
-      const { op, name: recipeName, domain, description, steps, assertions, paramsSchema, traceId, dryRun = false } = args;
-      if (op === 'show') {
-        if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="show".');
-        const rec = kernel.getRecipe(recipeName);
-        return rec ? okJson({ ok: true, recipe: rec }) : errJson('RECIPE_NOT_FOUND', `Recipe "${recipeName}" not found.`);
-      }
-      if (op === 'delete') {
-        if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="delete".');
-        const deleted = kernel.deleteRecipe(recipeName);
-        return okJson({ ok: true, name: recipeName, deleted });
-      }
-      if (op === 'save') {
-        if (!recipeName || !domain || !Array.isArray(steps) || steps.length === 0) {
-          return errJson('INVALID_ARGS', 'name, domain, and non-empty steps are required for op="save".');
-        }
-        try {
-          const saved = kernel.saveRecipe({
-            name: recipeName,
-            domain,
-            description: description || '',
-            steps,
-            ...(paramsSchema ? { paramsSchema } : {}),
-            ...(Array.isArray(assertions) ? { assertions } : {}),
-          });
-          return okJson({ ok: true, recipe: saved });
-        } catch (err) {
-          return errJson(err.code || 'RECIPE_SAVE_FAILED', err.message);
-        }
-      }
-      if (op === 'compile_from_trace') {
-        const targetDomain = domain || 'desktop';
-        if (!traceId || (!dryRun && !recipeName)) {
-          return errJson('INVALID_ARGS', 'traceId (and name unless dryRun=true) are required for op="compile_from_trace".');
-        }
-        let traceFile;
-        try {
-          traceFile = resolveTraceFilePath(targetDomain, traceId);
-        } catch (err) {
-          return errJson(err.code || 'INVALID_TRACE_ID', err.message);
-        }
-        const { entries: events } = await readJsonlTolerant(traceFile);
-        const artifact = compileRecipeArtifactFromTraceEvents(events, { domain: targetDomain });
-        if (artifact.steps.length === 0) {
-          return errJson('NO_REPLAYABLE_STEPS', `No deterministic replayable steps extracted from ${targetDomain} trace "${traceId}".`, {
-            warnings: artifact.warnings,
-          });
-        }
-        if (dryRun) {
-          return okJson({ ok: true, dryRun: true, traceId, ...artifact });
-        }
-        try {
-          const saved = kernel.saveRecipe({
-            name: recipeName,
-            domain: targetDomain,
-            description: description || `Compiled from ${targetDomain} trace ${traceId}`,
-            steps: artifact.steps,
-            paramsSchema: artifact.paramsSchema,
-            assertions: Array.isArray(assertions) && assertions.length > 0 ? assertions : artifact.assertions,
-          });
-          return okJson({ ok: true, traceId, recipe: saved, warnings: artifact.warnings });
-        } catch (err) {
-          return errJson(err.code || 'RECIPE_COMPILE_FAILED', err.message);
-        }
-      }
-      return errJson('INVALID_ARGS', `Unsupported aap_recipe op: "${op}".`);
+      return await handleHubRecipeTool({
+        args,
+        kernel,
+        resolveTraceFilePath,
+        readJsonlTolerant,
+        compileRecipeArtifactFromTraceEvents,
+        okJson,
+        errJson,
+      });
     }
 
     if (name === 'browser_extract') {
@@ -520,7 +475,7 @@ export function createAapHub({
       }, { ...ctx, timeoutMs });
 
       let res = await dispatch();
-      res = await maybeConfirmViaElicitation(res, auth => dispatch(auth));
+      res = await maybeConfirmViaElicitation(res, auth => dispatch(auth), ctx.hubTrace);
 
       if (loadedRecipe) {
         const sc = parseStructuredPayload(res);
@@ -535,6 +490,7 @@ export function createAapHub({
             steps: sc?.steps,
             completedSteps: sc?.steps?.length ?? resolvedSteps.length,
           });
+          await ctx.hubTrace?.record('recipe_assertion', { recipe, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
           if (!check.ok) {
             const updatedRec = kernel.recordRecipeOutcome(recipe, false);
             return errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${recipe}" failed post-execution assertions.`, {
@@ -577,7 +533,7 @@ export function createAapHub({
       }, ctx);
 
       let res = await dispatch();
-      res = await maybeConfirmViaElicitation(res, auth => dispatch(auth));
+      res = await maybeConfirmViaElicitation(res, auth => dispatch(auth), ctx.hubTrace);
 
       if (loadedRecipe) {
         const sc = parseStructuredPayload(res);
@@ -592,6 +548,7 @@ export function createAapHub({
             completedSteps: sc?.completedSteps ?? sc?.receipts?.length ?? resolvedSteps.length,
             targetApp,
           });
+          await ctx.hubTrace?.record('recipe_assertion', { recipe, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
           if (!check.ok) {
             const updatedRec = kernel.recordRecipeOutcome(recipe, false);
             return errJson('RECIPE_ASSERTION_FAILED', `Desktop recipe "${recipe}" failed post-execution assertions.`, {
@@ -638,7 +595,7 @@ export function createAapHub({
 
       const dispatch = extraAuth => invokeDownstream(domain, name, buildDownstreamArgs(extraAuth), { ...ctx, timeoutMs: requestedTimeout });
       const initialRes = await dispatch();
-      return await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth));
+      return await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
     }
 
     if (name === 'aap_guide') {
@@ -668,15 +625,62 @@ export function createAapHub({
     }
 
     if (name === 'aap_trace') {
-      const { domain, traceId, limit, onlyFailed } = args;
-      return await invokeDownstream(domain, domain === 'browser' ? 'browser_trace' : 'desktop_trace', {
-        ...(traceId ? { traceId } : {}),
-        ...(limit !== undefined ? { limit } : {}),
-        ...(onlyFailed !== undefined ? { onlyFailed } : {}),
-      }, ctx);
+      try {
+        const data = await executeHubTraceQuery(env, args);
+        return okJson(data);
+      } catch (err) {
+        return errJson(err.code || 'TRACE_QUERY_FAILED', err.message);
+      }
     }
 
     return errJson('UNKNOWN_TOOL', `Unknown tool: ${name}`);
+  }
+
+  async function callTool(name, args = {}, ctx = {}) {
+    if (name === 'aap_trace') return await callToolInner(name, args, ctx);
+    const traceCtx = extractTraceContextFromMeta(ctx.meta);
+    const hubTrace = await createUnifiedTrace({
+      domain: 'hub',
+      tool: name,
+      env,
+      meta: {
+        ...traceCtx,
+        args: sanitizeTraceArgs(args),
+        ...(typeof args.operationId === 'string' && args.operationId ? { operationId: args.operationId } : {}),
+        ...(typeof args.recipe === 'string' && args.recipe ? { recipeName: args.recipe } : {}),
+        ...(typeof args.targetApp === 'string' && args.targetApp ? { targetApp: args.targetApp } : {}),
+      },
+    }).catch(() => null);
+    try {
+      const res = await callToolInner(name, args, { ...ctx, hubTrace, traceCtx });
+      if (hubTrace) {
+        const sc = parseStructuredPayload(res);
+        const outcome = extractHubToolOutcome(res, sc);
+        await hubTrace.finish({
+          ok: outcome.ok,
+          status: outcome.status,
+          errorCode: outcome.errorCode,
+          errorSummary: outcome.errorSummary,
+          extraIndex: {
+            ...(outcome.operationId || args.operationId ? { operationId: outcome.operationId || args.operationId } : {}),
+            ...(typeof args.recipe === 'string' && args.recipe ? { recipeName: args.recipe } : {}),
+            ...(typeof args.targetApp === 'string' && args.targetApp ? { targetApp: args.targetApp } : {}),
+          },
+        });
+        if (res && typeof res === 'object' && res.structuredContent && typeof res.structuredContent === 'object') {
+          res.structuredContent = { ...res.structuredContent, hubTraceId: hubTrace.id };
+        }
+      }
+      return res;
+    } catch (err) {
+      await hubTrace?.finish({
+        ok: false,
+        status: 'failed',
+        errorCode: err.code || 'HUB_INTERNAL_ERROR',
+        errorSummary: String(err?.message || err),
+      });
+      throw err;
+    }
   }
 
   async function handleJsonRpc(msg) {

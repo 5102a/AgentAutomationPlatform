@@ -1,7 +1,7 @@
 import { access, readFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { resolveBrowserConfigPath, resolveComputerConfigPath, resolveUpdateHome } from '../aap-home.ts';
+import { resolveAapDataDir, resolveBrowserConfigPath, resolveComputerConfigPath, resolveUpdateHome } from '../aap-home.ts';
 import { flagBool, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
@@ -241,13 +241,17 @@ export async function runDoctorChecks(
   if (gcMod) {
     const browserRoot = dirname(resolveBrowserConfigPath(env));
     const computerRoot = dirname(resolveComputerConfigPath(env));
-    const gcTargets = gcMod.buildDefaultGcTargets({ browserRoot, computerRoot });
+    const hubTracesDir = join(resolveAapDataDir(env), 'traces', 'hub');
+    const runtimeTracesDir = join(resolveAapDataDir(env), 'traces', 'runtime');
+    const gcTargets = gcMod.buildDefaultGcTargets({ browserRoot, computerRoot, hubTracesDir, runtimeTracesDir });
     const gcRes = await gcMod.pruneExpiredArtifacts({ targets: gcTargets, dryRun: !runGc || dryRun });
     let rotatedCount = 0;
     if (runGc) {
       for (const idxFile of [
         join(browserRoot, 'browser-recovery', 'traces', 'index.jsonl'),
         join(computerRoot, 'traces', 'index.jsonl'),
+        join(hubTracesDir, 'index.jsonl'),
+        join(runtimeTracesDir, 'events.jsonl'),
         join(updateHome, 'history.jsonl'),
       ]) {
         const r = await gcMod.rotateJsonlIfOversized(idxFile, { maxBytes: 10 * 1024 * 1024, keepLines: 5000, dryRun });

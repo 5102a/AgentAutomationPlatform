@@ -69,14 +69,16 @@ aap recipe policy-mode [standard|strict] [--json]
 - 命名配方可直接由 `browser_batch` / `desktop_batch` 零 VLM 回放并自动校验后置断言；连续失败 3 次自动熔断标脏回退探索。
 - `policy-mode strict` 下，高危策略或 `dryRun` 拦截票据禁止由 MCP Agent 自批，须经宿主 MCP Elicitation 或人类终端运行 `aap recipe approve <approvalId>` 放行。
 
-## 5. `aap trace` — 跨端脱敏轨迹浏览与根因分析
+## 5. `aap trace` — 全系统脱敏轨迹浏览、单条诊断与优化分析
 
 ```text
-aap trace list [--source all|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--limit N] [--json]
-aap trace analyze [--source all|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--json]
+aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
+aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
+aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--compare <vA>..<vB>] [--json]
+aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 ```
 
-- 默认 `--source all` 聚合 Browser Use 与 Computer Use 的 `index.jsonl` 脱敏轨迹，输出按版本成功率、P95 耗时与失败根因聚类。
+- 默认 `--source all` 聚合 Hub、Browser Use 与 Computer Use 全部工具的脱敏轨迹；`show` 输出耗时瀑布、关联截图、父子调用树与自动根因诊断；`analyze` 输出阶段耗时归因、定位健康度、Recipe 沉淀候选与版本回归对比；`runtime` 查看 Supervisor / Helper / CLI 更新生命周期事件。
 
 ## 6. `aap version` — 离线全组件版本查询
 

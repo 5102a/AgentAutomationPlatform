@@ -538,7 +538,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.equal(analyzeJson.failed, 2);
     assert.ok(analyzeJson.failureClusters.some(c => /BROWSER_EXTRACT_FAILED.*outside the site/.test(c.sampleError)));
     assert.equal(analyzeJson.failureClusters.find(c => c.sampleError.startsWith('TASK_TIMEOUT_OR_CANCELLED'))?.category, 'timeout');
-    assert.deepEqual(analyzeJson.suggestedCommands, ['aap trace list --source browser --status failed --json']);
+    assert.deepEqual(analyzeJson.suggestedCommands, ['aap trace show tr_demo_002 --tree --json']);
   } finally {
     ghServer.close();
     nativeServer.close();

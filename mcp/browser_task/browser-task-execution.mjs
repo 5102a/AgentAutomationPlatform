@@ -102,9 +102,10 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     return unresolvedPrior || Boolean(guard?.dispatched());
   };
   try {
-    trace = await createBrowserTrace(root);
+    const traceMeta = stateOptions.traceMeta && typeof stateOptions.traceMeta === 'object' ? stateOptions.traceMeta : {};
+    trace = await createBrowserTrace(root, { tool: 'browser_task', ...traceMeta });
     status.traceId = trace.id;
-    await trace.record('task_started', { url: safeTraceUrl(startUrl), replayUrl: sanitizeReplayUrl(startUrl), session: args.session ?? 'auto', operationId: operation?.id, ...(args.dryRun ? { dryRun: true } : {}) });
+    await trace.record('task_started', { url: safeTraceUrl(startUrl), replayUrl: sanitizeReplayUrl(startUrl), session: args.session ?? 'auto', operationId: operation?.id, ...(args.dryRun ? { dryRun: true } : {}), ...traceMeta });
     if (operation?.statusUrl) {
       const parsedStatus = new URL(operation.statusUrl);
       if (parsedStatus.origin !== new URL(startUrl).origin || parsedStatus.username || parsedStatus.password || parsedStatus.hash) {
@@ -128,6 +129,13 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
         dbPath,
       });
       if (!gate.allowed) {
+        await trace.record('policy_gate', {
+          blocked: true,
+          decision: gate.approvalRequired ? 'require_approval' : 'deny',
+          code: gate.approvalRequired ? 'APPROVAL_REQUIRED' : gate.code,
+          operationId: gate.operationId,
+          approvalId: gate.approvalId,
+        }).catch(() => {});
         if (gate.approvalRequired) {
           const payload = {
             status: 'approval_required',
@@ -287,20 +295,37 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     await ledger?.close?.().catch(() => {});
     await trace?.record('request_finished').catch(() => {});
     if (trace && !trace.isIndexed?.()) {
-      const ok = Boolean(finalResult && !finalResult.isError);
-      const errObj = finalResult?.structuredContent?.error;
+      const sc = finalResult?.structuredContent;
+      const isApprovalBlocked = sc?.status === 'approval_required';
+      const ok = Boolean(finalResult && !finalResult.isError && !isApprovalBlocked);
+      const errObj = sc?.error;
       const isCallerCancel = signal.aborted && signal.reason?.name !== 'TimeoutError';
-      const errCode = !ok ? (errObj?.code || (signal.aborted ? (isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED') : 'BROWSER_TASK_FAILED')) : undefined;
-      const errSummary = !ok && errObj?.message
-        ? String(errObj.message).replace(/\s+/g, ' ').trim().slice(0, 180)
-        : undefined;
+      const errCode = isApprovalBlocked
+        ? 'APPROVAL_REQUIRED'
+        : (!ok ? (errObj?.code || (signal.aborted ? (isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED') : 'BROWSER_TASK_FAILED')) : undefined);
+      const errSummary = isApprovalBlocked
+        ? String(sc?.message || 'Action requires human approval.').slice(0, 180)
+        : (!ok && errObj?.message
+            ? String(errObj.message).replace(/\s+/g, ' ').trim().slice(0, 180)
+            : undefined);
+      const elapsedMs = Math.round(performance.now() - startedAtPerf);
+      const summary = trace.summarize?.(elapsedMs);
+      const traceMeta = stateOptions.traceMeta && typeof stateOptions.traceMeta === 'object' ? stateOptions.traceMeta : {};
       await appendBrowserTraceIndex(root, {
         traceId: trace.id,
+        ...traceMeta,
         tool: 'browser_task',
         ok,
-        elapsedMs: Math.round(performance.now() - startedAtPerf),
+        ...(isApprovalBlocked ? { status: 'blocked', stopReason: 'approval_required' } : {}),
+        elapsedMs,
         provider: args.provider ?? args.session ?? 'auto',
         url: safeTraceUrl(startUrl),
+        ...(operation?.id || sc?.operationId ? { operationId: operation?.id || sc?.operationId } : {}),
+        ...(summary ? {
+          breakdownMs: summary.breakdownMs,
+          tokens: summary.usage,
+          anomalyTags: summary.anomalyTags,
+        } : {}),
         ...(errCode ? { errorCode: errCode } : {}),
         ...(errSummary ? { errorSummary: errSummary } : {}),
       }).catch(() => {});

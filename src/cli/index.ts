@@ -44,7 +44,7 @@ export const CLI_HELP = `AAP CLI — Personal Agent 物理外骨骼极简命令�
   doctor                 全链路环境体检、状态内核自检、僵死锁自愈与滚动 GC：doctor [--fix] [--gc] [--dry-run] [--json]
   update                 统一版本检查、无感热切升级与回滚：status | check | apply | rollback
   recipe                 确定性执行配方与安全策略（state/aap.db）：list | show | save | compile-from-trace | remove | policies
-  trace                  跨端执行轨迹浏览与根因分析：list | analyze [--source all|browser|desktop] [--aap-version <ver>] [--days N]
+  trace                  全系统执行轨迹浏览、单条诊断、优化分析与运行态事件：list | show <id> | analyze | runtime
   version                查看本机全部组件版本与当前激活快照（--json）
 
 退出码：
@@ -96,14 +96,16 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap recipe remove <name> [--json]
   aap recipe policies [--domain browser|desktop] [--json]
 `,
-  trace: `aap trace — 跨端执行轨迹浏览、失败根因聚类与版本对比分析
+  trace: `aap trace — 全系统执行轨迹浏览、单条根因诊断、优化分析与运行态事件
 
 用法：
-  aap trace list [--source all|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--limit N] [--json]
-  aap trace analyze [--source all|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--json]
+  aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
+  aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
+  aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--compare <vA>..<vB>] [--json]
+  aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 
 说明：
-  - 默认聚合 Browser Use 与 Computer Use 的 index.jsonl 脱敏轨迹。
+  - 统一聚合 Hub / Browser Use / Computer Use 脱敏轨迹与运行态生命周期事件（Supervisor/Helper/CLI 更新）。
 `,
   version: `aap version — 离线查看本机 CLI / MCP / Chrome 扩展 / Skill / Native Host 版本
 

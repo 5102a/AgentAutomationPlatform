@@ -1,6 +1,7 @@
 import { CliUsageError, flagBool, flagEnum, flagString, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable, shortId } from '../format.ts';
+import { loadSharedModule, type TraceEngineModule } from '../shared-loader.ts';
 import {
   ALL_UPDATE_COMPONENTS,
   applyUpdate,
@@ -104,6 +105,14 @@ export async function runUpdateCommand(
       ...(toRelease ? { toRelease } : {}),
       env: ctx.env,
     });
+    await loadSharedModule<TraceEngineModule>('trace-engine.mjs', ctx.env)
+      .then(mod => mod.appendRuntimeEvent({
+        component: 'cli_update',
+        kind: 'version_rollback',
+        fromRelease: result.fromRelease,
+        release: result.toRelease,
+      }, { env: ctx.env }))
+      .catch(() => {});
     const lines = [
       `已回滚：${result.fromRelease} → ${result.toRelease}`,
       `快照目录：${result.snapshotDir}`,
@@ -158,6 +167,17 @@ export async function runUpdateCommand(
     skipBuild,
     env: ctx.env,
   });
+  if (!dryRun) {
+    await loadSharedModule<TraceEngineModule>('trace-engine.mjs', ctx.env)
+      .then(mod => mod.appendRuntimeEvent({
+        component: 'cli_update',
+        kind: 'version_activated',
+        release: result.release,
+        gitSha: result.gitSha,
+        source: result.source,
+      }, { env: ctx.env }))
+      .catch(() => {});
+  }
   const lines = [
     dryRun
       ? `[dry-run] 计划更新至 ${result.release}（${shortId(result.gitSha, 12)}，来源 ${result.source}）`

@@ -63,7 +63,7 @@ export function parseStructuredPayload(res) {
   return null;
 }
 
-export function createStdioMcpChild(entryPath, { hubVersion = '0.1.93', onExit, onNotification, env = process.env } = {}) {
+export function createStdioMcpChild(entryPath, { hubVersion = '0.1.94', onExit, onNotification, env = process.env } = {}) {
   const child = spawn(process.execPath, [entryPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -159,4 +159,139 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.93', onExit, 
       }
     },
   };
+}
+
+/**
+ * 无状态重入式 Elicitation 协调（抽离供 mcp/hub.mjs 复用）：
+ * 下游在拦截高危写操作或 Dry-Run 预演时已释放桌面锁/关闭 Tab 并落盘票据；
+ * 若宿主支持 MCP elicitation，立即弹出宿主原生确认框，绕开 LLM Prompt Injection 边界。
+ */
+export async function runHubElicitationFlow({
+  initialRes,
+  clientSupportsElicitation,
+  requestClientElicitation,
+  kernel,
+  env,
+  hubTrace,
+  retryWithApproval,
+  errJson,
+}) {
+  if (!clientSupportsElicitation || initialRes?.isError) return initialRes;
+  const sc = parseStructuredPayload(initialRes);
+  if (!sc || sc.status !== 'approval_required' || !sc.approvalId || !sc.operationId) {
+    return initialRes;
+  }
+  const lines = [
+    `AAP 安全护栏拦截了高危操作（operationId: ${sc.operationId}）：`,
+    sc.matchedRule?.description ? `规则：${sc.matchedRule.description} (${sc.riskLevel || 'high'})` : '',
+    Array.isArray(sc.interceptedRequests) && sc.interceptedRequests.length > 0
+      ? `拦截写请求：\n${sc.interceptedRequests.map(r => `- ${r.method} ${r.url}${r.preview ? ` | body: ${r.preview}` : ''}`).join('\n')}`
+      : (sc.message || '请确认是否放行本次操作。'),
+  ].filter(Boolean).join('\n');
+
+  const elicitStart = performance.now();
+  const elicitRes = await requestClientElicitation({
+    message: lines,
+    requestedSchema: {
+      type: 'object',
+      properties: {
+        confirm: { type: 'boolean', title: '确认放行本次高危操作', default: false },
+      },
+      required: ['confirm'],
+    },
+  });
+  await hubTrace?.record('elicitation_wait', {
+    operationId: sc.operationId,
+    approvalId: sc.approvalId,
+    action: elicitRes?.action || 'none',
+    confirmed: Boolean(elicitRes?.action === 'accept' && elicitRes?.content?.confirm === true),
+    durationMs: Math.round(performance.now() - elicitStart),
+  }).catch(() => {});
+  if (!elicitRes) return initialRes;
+  if (elicitRes.action === 'accept' && elicitRes.content?.confirm === true) {
+    const dec = kernel.decideApproval(sc.approvalId, 'approve_once', { actor: 'human_elicitation', env });
+    if (!dec.ok) return errJson(dec.code, dec.message || `Failed to confirm approval ${sc.approvalId}.`, dec);
+    return await retryWithApproval({ operationId: sc.operationId, approvalId: sc.approvalId, wasDryRun: Boolean(sc.dryRun) });
+  }
+  kernel.decideApproval(sc.approvalId, 'reject', { actor: 'human_elicitation', env });
+  return errJson('APPROVAL_REJECTED_BY_USER', 'User declined or cancelled the high-risk action in host confirmation dialog.', {
+    operationId: sc.operationId,
+    approvalId: sc.approvalId,
+  });
+}
+
+/**
+ * 抽离 aap_recipe 工具处理器（保持 mcp/hub.mjs 精简 <= 800 行）。
+ */
+export async function handleHubRecipeTool({
+  args,
+  kernel,
+  resolveTraceFilePath,
+  readJsonlTolerant,
+  compileRecipeArtifactFromTraceEvents,
+  okJson,
+  errJson,
+}) {
+  const { op, name: recipeName, domain, description, steps, assertions, paramsSchema, traceId, dryRun = false } = args || {};
+  if (op === 'show') {
+    if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="show".');
+    const rec = kernel.getRecipe(recipeName);
+    return rec ? okJson({ ok: true, recipe: rec }) : errJson('RECIPE_NOT_FOUND', `Recipe "${recipeName}" not found.`);
+  }
+  if (op === 'delete') {
+    if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="delete".');
+    return okJson({ ok: true, name: recipeName, deleted: kernel.deleteRecipe(recipeName) });
+  }
+  if (op === 'save') {
+    if (!recipeName || !domain || !Array.isArray(steps) || steps.length === 0) {
+      return errJson('INVALID_ARGS', 'name, domain, and non-empty steps are required for op="save".');
+    }
+    try {
+      const saved = kernel.saveRecipe({
+        name: recipeName,
+        domain,
+        description: description || '',
+        steps,
+        ...(paramsSchema ? { paramsSchema } : {}),
+        ...(Array.isArray(assertions) ? { assertions } : {}),
+      });
+      return okJson({ ok: true, recipe: saved });
+    } catch (err) {
+      return errJson(err.code || 'RECIPE_SAVE_FAILED', err.message);
+    }
+  }
+  if (op === 'compile_from_trace') {
+    const targetDomain = domain || 'desktop';
+    if (!traceId || (!dryRun && !recipeName)) {
+      return errJson('INVALID_ARGS', 'traceId (and name unless dryRun=true) are required for op="compile_from_trace".');
+    }
+    let traceFile;
+    try {
+      traceFile = resolveTraceFilePath(targetDomain, traceId);
+    } catch (err) {
+      return errJson(err.code || 'INVALID_TRACE_ID', err.message);
+    }
+    const { entries: events } = await readJsonlTolerant(traceFile);
+    const artifact = compileRecipeArtifactFromTraceEvents(events, { domain: targetDomain });
+    if (artifact.steps.length === 0) {
+      return errJson('NO_REPLAYABLE_STEPS', `No deterministic replayable steps extracted from ${targetDomain} trace "${traceId}".`, {
+        warnings: artifact.warnings,
+      });
+    }
+    if (dryRun) return okJson({ ok: true, dryRun: true, traceId, ...artifact });
+    try {
+      const saved = kernel.saveRecipe({
+        name: recipeName,
+        domain: targetDomain,
+        description: description || `Compiled from ${targetDomain} trace ${traceId}`,
+        steps: artifact.steps,
+        paramsSchema: artifact.paramsSchema,
+        assertions: Array.isArray(assertions) && assertions.length > 0 ? assertions : artifact.assertions,
+      });
+      return okJson({ ok: true, traceId, recipe: saved, warnings: artifact.warnings });
+    } catch (err) {
+      return errJson(err.code || 'RECIPE_COMPILE_FAILED', err.message);
+    }
+  }
+  return errJson('INVALID_ARGS', `Unsupported aap_recipe op: "${op}".`);
 }

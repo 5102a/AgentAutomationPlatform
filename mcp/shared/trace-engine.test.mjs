@@ -1,0 +1,199 @@
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import { createAapHub } from '../hub.mjs';
+import { openStateKernel } from './state-kernel.mjs';
+import {
+  analyzeUnifiedTraces,
+  appendRuntimeEvent,
+  createUnifiedTrace,
+  diagnoseSingleTrace,
+  executeHubTraceQuery,
+  listUnifiedTraces,
+  readRuntimeEvents,
+  readTraceDetail,
+  sanitizeTraceArgs,
+  summarizeTraceEvents,
+} from './trace-engine.mjs';
+
+test('sanitizeTraceArgs 严格脱敏敏感键、URL 查询串与明文输入', () => {
+  const safe = sanitizeTraceArgs({
+    startUrl: 'https://crm.example.com/orders?token=secret123#frag',
+    password: 'my-secret-password',
+    authorization: 'Bearer ghp_1234567890abcdef',
+    text: 'Sensitive customer input',
+    steps: [{ op: 'click', selector: '#ok' }, { op: 'fill', selector: '#name', value: 'Alice' }],
+    params: { email: 'a@b.com', amount: 99 },
+  });
+  assert.equal(safe.startUrl, 'https://crm.example.com/orders');
+  assert.equal(safe.password, '[REDACTED]');
+  assert.equal(safe.authorization, '[REDACTED]');
+  assert.equal(safe.text, '[len:24]');
+  assert.equal(safe.stepsCount, 2);
+  assert.deepEqual(safe.stepOps, ['click', 'fill']);
+  assert.deepEqual(safe.paramKeys, ['email', 'amount']);
+});
+
+test('summarizeTraceEvents 与 diagnoseSingleTrace 自动识别 Computer Use 瓶颈与异常标签', () => {
+  const events = [
+    { ts: '2026-12-05T00:00:00.000Z', event: 'trace_started', domain: 'desktop', tool: 'desktop_task' },
+    { ts: '2026-12-05T00:00:00.500Z', event: 'observe', tag: 'step-0', durationMs: 420, a11yMs: 120, captureMs: 280, a11yCount: 0, screenshotPath: '/tmp/step-0.jpg', fidelityTier: 'fast' },
+    { ts: '2026-12-05T00:00:04.500Z', event: 'model_turn', turn: 1, durationMs: 4000, inputTokens: 1200, outputTokens: 180, plannedTools: ['click'], thoughtSummary: 'Clicking submit button' },
+    { ts: '2026-12-05T00:00:04.700Z', event: 'action', step: 1, action: 'click', targeting: 'raw_coord', executionMode: 'physical', durationMs: 150 },
+    { ts: '2026-12-05T00:00:05.200Z', event: 'wait_for_settle', step: 1, durationMs: 500, note: 'sawChange=false' },
+    { ts: '2026-12-05T00:00:05.700Z', event: 'observe', tag: 'step-1', durationMs: 450, a11yMs: 110, captureMs: 300, a11yCount: 0, screenshotPath: '/tmp/step-1.jpg', fidelityTier: 'high' },
+    { ts: '2026-12-05T00:00:09.700Z', event: 'model_turn', turn: 2, durationMs: 4000, inputTokens: 1400, outputTokens: 210, plannedTools: ['click'] },
+    { ts: '2026-12-05T00:00:09.900Z', event: 'ax_fallback_physical', step: 2, elementId: 'e1', reason: 'A11Y_ACTION_UNSUPPORTED' },
+    { ts: '2026-12-05T00:00:10.050Z', event: 'action', step: 2, action: 'click', targeting: 'raw_coord', executionMode: 'physical', durationMs: 150 },
+    { ts: '2026-12-05T00:00:10.550Z', event: 'wait_for_settle', step: 2, durationMs: 500, note: 'sawChange=false' },
+    { ts: '2026-12-05T00:00:10.600Z', event: 'helper_rpc_error', method: 'perform_action', code: 'HELPER_TIMEOUT', durationMs: 1500 },
+    { ts: '2026-12-05T00:00:11.000Z', event: 'task_summary', totalMs: 11000 },
+  ];
+
+  const summary = summarizeTraceEvents(events, { domain: 'desktop' });
+  assert.equal(summary.breakdownMs.modelMs, 8000);
+  assert.equal(summary.breakdownMs.observeMs, 870);
+  assert.equal(summary.usage.inputTokens, 2600);
+  assert.equal(summary.counts.targeting.rawCoord, 2);
+  assert.equal(summary.counts.noChangeCount, 2);
+  assert.equal(summary.counts.emptyA11yCount, 2);
+  assert.equal(summary.counts.axFallbackCount, 1);
+  assert.equal(summary.counts.helperIssueCount, 1);
+  assert.deepEqual(summary.screenshots, ['/tmp/step-0.jpg', '/tmp/step-1.jpg']);
+  assert.ok(summary.anomalyTags.includes('MODEL_LATENCY_DOMINATED'));
+  assert.ok(summary.anomalyTags.includes('HIGH_RAW_COORD_RATIO'));
+  assert.ok(summary.anomalyTags.includes('A11Y_EMPTY_FALLBACK'));
+  assert.ok(summary.anomalyTags.includes('AX_FALLBACK_PHYSICAL'));
+  assert.ok(summary.anomalyTags.includes('INEFFECTIVE_ACTION_LOOP'));
+  assert.ok(summary.anomalyTags.includes('HELPER_UNSTABLE'));
+
+  const diag = diagnoseSingleTrace(events, summary);
+  assert.equal(diag.severity, 'error');
+  assert.equal(diag.primaryBottleneck?.phase, 'model');
+  assert.ok(diag.findings.some(f => f.code === 'HIGH_RAW_COORD_RATIO'));
+  assert.ok(diag.findings.some(f => f.code === 'INEFFECTIVE_ACTION_LOOP'));
+  assert.ok(diag.findings.some(f => f.code === 'HELPER_UNSTABLE'));
+});
+
+test('Hub 统一 Trace 覆盖所有工具、透传 parentTraceId 并支持 aap_trace(list/detail/optimize/runtime)', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'aap-unified-trace-'));
+  const env = { ...process.env, AAP_DATA_DIR: dataDir };
+  const kernel = openStateKernel({ env });
+  const receivedDownstreamMetas = [];
+
+  const hub = createAapHub({
+    kernel,
+    env,
+    probeGateway: async () => ({ available: true, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' }),
+    callDownstream: async (kind, toolName, _args, ctx) => {
+      receivedDownstreamMetas.push({ kind, toolName, meta: ctx.meta });
+      const childTrace = await createUnifiedTrace({
+        domain: kind === 'desktop' ? 'desktop' : 'browser',
+        tool: toolName,
+        env,
+        meta: {
+          parentTraceId: ctx.meta?.aapTrace?.parentTraceId,
+          rootTraceId: ctx.meta?.aapTrace?.rootTraceId,
+          targetApp: 'WeChat',
+        },
+      });
+      await childTrace.record('observe', { tag: 'step-0', durationMs: 300, a11yCount: 0, screenshotPath: '/tmp/wechat-0.jpg' });
+      await childTrace.record('observe', { tag: 'step-1', durationMs: 310, a11yCount: 0, screenshotPath: '/tmp/wechat-1.jpg' });
+      await childTrace.record('action', { step: 1, action: 'click', targeting: 'raw_coord', durationMs: 120 });
+      await childTrace.record('action', { step: 2, action: 'click', targeting: 'raw_coord', durationMs: 130 });
+      await childTrace.finish({ ok: true, extraIndex: { targetApp: 'WeChat' } });
+      return {
+        content: [{ type: 'text', text: JSON.stringify({ ok: true, traceId: childTrace.id }) }],
+        structuredContent: { ok: true, traceId: childTrace.id },
+      };
+    },
+  });
+
+  t.after(async () => {
+    await hub.close();
+    await rm(dataDir, { recursive: true, force: true });
+  });
+
+  // 1. Hub 纯控制面工具 aap_discover 自动写 Hub Trace
+  const discRes = await hub.callTool('aap_discover', {});
+  const discHubTraceId = discRes.structuredContent.hubTraceId;
+  assert.match(discHubTraceId, /^hub_/);
+
+  // 2. 下游调用自动透传 parentTraceId 并形成父子调用树（跑两次以触发 Recipe 候选与定位健康度）
+  const task1 = await hub.callTool('desktop_task', { goal: '发送日报', targetApp: 'WeChat' }, {
+    meta: { aapTrace: { sessionId: 'sess-demo-01' } },
+  });
+  const task2 = await hub.callTool('desktop_task', { goal: '发送日报', targetApp: 'WeChat' });
+
+  assert.equal(receivedDownstreamMetas.length, 2);
+  assert.equal(receivedDownstreamMetas[0].meta?.aapTrace?.parentTraceId, task1.structuredContent.hubTraceId);
+  assert.equal(receivedDownstreamMetas[0].meta?.aapTrace?.sessionId, 'sess-demo-01');
+
+  // 3. aap_trace(mode='list') 跨端列出 hub + desktop 轨迹
+  const listRes = (await hub.callTool('aap_trace', { domain: 'all', mode: 'list', limit: 20 })).structuredContent;
+  assert.ok(listRes.total >= 5, `Expected >=5 traces across hub+desktop, got ${listRes.total}`);
+  assert.ok(listRes.traces.some(r => r.domain === 'hub' && r.tool === 'aap_discover'));
+  assert.ok(listRes.traces.some(r => r.domain === 'desktop' && r.parentTraceId === task1.structuredContent.hubTraceId));
+
+  // 4. aap_trace(mode='detail') 返回父子调用树 + 自动诊断 + 截图路径
+  const detailRes = (await hub.callTool('aap_trace', {
+    domain: 'all',
+    mode: 'detail',
+    traceId: task1.structuredContent.hubTraceId,
+  })).structuredContent;
+  assert.equal(detailRes.domain, 'hub');
+  assert.equal(detailRes.children?.length, 1);
+  assert.equal(detailRes.children[0].traceId, task1.structuredContent.traceId);
+  assert.ok(detailRes.children[0].summary.anomalyTags.includes('HIGH_RAW_COORD_RATIO'));
+  assert.ok(detailRes.children[0].summary.screenshots.includes('/tmp/wechat-0.jpg'));
+
+  // 5. aap_trace(mode='optimize') 输出定位健康度与 Recipe 沉淀候选
+  const optRes = (await hub.callTool('aap_trace', { domain: 'desktop', mode: 'optimize' })).structuredContent;
+  assert.equal(optRes.totalTraces, 2);
+  assert.ok(optRes.targetingHealth.some(h => h.target === 'WeChat' && h.rawCoordPct === 100));
+  assert.ok(optRes.recipeCandidates.some(c => c.target === 'WeChat' && c.okRuns === 2));
+
+  // 6. Runtime 事件读写
+  await appendRuntimeEvent({ component: 'supervisor:aap', kind: 'worker_reloaded', reason: 'generation_changed' }, { env });
+  const rtRes = (await hub.callTool('aap_trace', { mode: 'runtime', limit: 10 })).structuredContent;
+  assert.equal(rtRes.events.length, 1);
+  assert.equal(rtRes.events[0].kind, 'worker_reloaded');
+  assert.ok(task2.structuredContent.hubTraceId);
+});
+
+test('analyzeUnifiedTraces 支持版本回归对比（compareFrom..compareTo）', async t => {
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'aap-trace-cmp-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const env = { ...process.env, AAP_DATA_DIR: dataDir };
+  const desktopDir = path.join(dataDir, 'mcp', 'computer_use', 'traces');
+  await mkdir(desktopDir, { recursive: true });
+  await writeFile(path.join(desktopDir, 'index.jsonl'), [
+    JSON.stringify({ traceId: 'cu_old_0001', tool: 'desktop_task', ok: true, elapsedMs: 6000, aapVersion: 'v0.1.92', tokens: { inputTokens: 2000, outputTokens: 200 }, ts: '2026-12-04T01:00:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_old_0002', tool: 'desktop_task', ok: false, errorCode: 'TIMEOUT', elapsedMs: 12000, aapVersion: 'v0.1.92', tokens: { inputTokens: 3000, outputTokens: 100 }, ts: '2026-12-04T01:01:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_new_0001', tool: 'desktop_task', ok: true, elapsedMs: 3000, aapVersion: 'v0.1.93', tokens: { inputTokens: 1000, outputTokens: 150 }, ts: '2026-12-05T01:00:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_new_0002', tool: 'desktop_task', ok: true, elapsedMs: 3200, aapVersion: 'v0.1.93', tokens: { inputTokens: 1100, outputTokens: 150 }, ts: '2026-12-05T01:01:00.000Z' }),
+  ].join('\n') + '\n', 'utf8');
+
+  const records = await listUnifiedTraces(env, { source: 'desktop' });
+  const report = analyzeUnifiedTraces(records, { source: 'desktop', compareFrom: 'v0.1.92', compareTo: 'v0.1.93' });
+  assert.equal(report.versionComparison?.delta?.successRateDeltaPct, 50);
+  assert.ok(report.versionComparison.delta.p95DurationDeltaMs < 0);
+  assert.ok(report.versionComparison.delta.avgTokensDelta < 0);
+
+  // 直接验证 executeHubTraceQuery 传 compareFrom/compareTo
+  const q = await executeHubTraceQuery(env, { domain: 'desktop', mode: 'optimize', compareFrom: '0.1.92', compareTo: '0.1.93' });
+  assert.equal(q.versionComparison.from, 'v0.1.92');
+  assert.equal(q.versionComparison.to, 'v0.1.93');
+
+  // readRuntimeEvents 空目录容错
+  const rt = await readRuntimeEvents(env);
+  assert.equal(rt.events.length, 0);
+
+  // readTraceDetail 找不到时抛出 TRACE_NOT_FOUND
+  await assert.rejects(
+    () => readTraceDetail(env, { domain: 'all', traceId: 'cu_missing_0001' }),
+    err => err?.code === 'TRACE_NOT_FOUND',
+  );
+});

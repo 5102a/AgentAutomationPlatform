@@ -22,6 +22,33 @@ import {
   pruneMessageImages,
 } from './vlm-client.mjs';
 import { encodeDesktopRecording, normalizeDesktopRecordVideo } from './video-recorder.mjs';
+import { sanitizeTraceText } from '../shared/trace-engine.mjs';
+
+function countImagesInMessages(messages) {
+  let count = 0;
+  for (const m of messages || []) {
+    if (!Array.isArray(m?.content)) continue;
+    for (const b of m.content) {
+      if (b?.type === 'image') count += 1;
+      else if (b?.type === 'tool_result' && Array.isArray(b.content)) {
+        for (const sub of b.content) {
+          if (sub?.type === 'image') count += 1;
+        }
+      }
+    }
+  }
+  return count;
+}
+
+function compactElementMeta(el) {
+  if (!el || typeof el !== 'object') return undefined;
+  return {
+    id: el.id,
+    ...(el.role ? { role: el.role } : {}),
+    ...(el.title ? { title: sanitizeTraceText(String(el.title), 60) } : {}),
+    ...(el.bounds ? { bounds: el.bounds } : {}),
+  };
+}
 
 function matchesResult(a11y, { text, title }) {
   // Windows clips at 120 code units; macOS uses a trailing ellipsis for clipped text.
@@ -417,11 +444,15 @@ export async function runDesktopAgentTask({
       await trace.record('observe', {
         tag,
         windowId: resolvedWinId,
+        focusedApp: winSnap.focusedApp,
+        ...(matchedWin?.title ? { windowTitle: sanitizeTraceText(matchedWin.title, 80) } : {}),
+        ...(matchedWin?.bounds ? { windowBounds: matchedWin.bounds } : {}),
         durationMs: Math.round(performance.now() - obsStart),
         listWindowsMs,
         a11yMs,
         captureMs: 0,
         a11yCount: a11y.elements.length,
+        a11yTruncated: Boolean(a11y?.truncated),
       });
       return { verified: true };
     }
@@ -474,6 +505,10 @@ export async function runDesktopAgentTask({
       tag,
       windowId: resolvedWinId,
       ownerWindowId: matchedWin?.ownerWindowId,
+      focusedApp: winSnap.focusedApp,
+      ...(matchedWin?.title ? { windowTitle: sanitizeTraceText(matchedWin.title, 80) } : {}),
+      windowBounds: matchedWin?.bounds ?? cap.logicalBounds,
+      ...(cap.path ? { screenshotPath: cap.path } : {}),
       durationMs,
       listWindowsMs,
       a11yMs,
@@ -484,6 +519,8 @@ export async function runDesktopAgentTask({
       drawGrid: spec.drawGrid,
       gridDivisions: spec.gridDivisions,
       a11yCount: a11y?.elements?.length ?? 0,
+      a11yTruncated: Boolean(a11y?.truncated),
+      ...(skipCachedEmptyA11y ? { a11ySkipReason: 'cached_empty_a11y' } : (!allowA11y ? { a11ySkipReason: 'grounding_mode_vision' } : {})),
       ocrCount: latestOcrElements.length,
       hasRegion: Boolean(region),
     });
@@ -564,7 +601,16 @@ export async function runDesktopAgentTask({
             hudText: `Click: ${el.title || actInput.elementId}`,
           });
           actionLog.push({ step: stepNum, tool: actType, mode: 'background_ax', targeting: 'a11y_id', durationMs, elementId: actInput.elementId });
-          await trace.record('action', { step: stepNum, action: 'ax_press', elementId: actInput.elementId, targeting: 'a11y_id', durationMs, background: true });
+          await trace.record('action', {
+            step: stepNum,
+            action: 'ax_press',
+            elementId: actInput.elementId,
+            elementMeta: compactElementMeta(el),
+            executionMode: 'background_ax',
+            targeting: 'a11y_id',
+            durationMs,
+            background: true,
+          });
           return res;
         } catch (axErr) {
           if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
@@ -573,6 +619,7 @@ export async function runDesktopAgentTask({
       }
       let logicalPt;
       let targeting = 'raw_coord';
+      let matchedElMeta;
       if (actInput.elementId) {
         const a11yEl = latestA11y?.elements?.find(item => item.id === actInput.elementId);
         const ocrEl = latestOcrElements?.find(item => item.id === actInput.elementId);
@@ -581,6 +628,7 @@ export async function runDesktopAgentTask({
         if (el.sensitive) throw new Error(`Refusing to interact with sensitive element "${actInput.elementId}".`);
         logicalPt = el.center;
         targeting = a11yEl ? 'a11y_id' : 'ocr_id';
+        matchedElMeta = compactElementMeta(el);
       } else if (typeof actInput.x === 'number' && typeof actInput.y === 'number') {
         logicalPt = normalizedToLogical(actInput.x, actInput.y, latestCapture.logicalBounds);
       } else {
@@ -638,8 +686,19 @@ export async function runDesktopAgentTask({
       lastPhysicalClick = { x: logicalPt.x, y: logicalPt.y, step: stepNum };
       const durationMs = Math.round(performance.now() - actStart);
       if (!background) expectedCursor = res.cursor ?? logicalPt;
-      actionLog.push({ step: stepNum, tool: actType, mode: background ? 'micro_borrow' : 'physical', targeting, durationMs, ...sanitizeActionForTrace(params), elementId: actInput.elementId });
-      await trace.record('action', { step: stepNum, targeting, durationMs, ...sanitizeActionForTrace(params), elementId: actInput.elementId });
+      const execMode = background ? 'micro_borrow' : 'physical';
+      actionLog.push({ step: stepNum, tool: actType, mode: execMode, targeting, durationMs, ...sanitizeActionForTrace(params), elementId: actInput.elementId });
+      await trace.record('action', {
+        step: stepNum,
+        executionMode: execMode,
+        targeting,
+        durationMs,
+        ...sanitizeActionForTrace(params),
+        normPt: normRec,
+        ...(latestCapture?.logicalBounds ? { windowBounds: latestCapture.logicalBounds } : {}),
+        ...(actInput.elementId ? { elementId: actInput.elementId } : {}),
+        ...(matchedElMeta ? { elementMeta: matchedElMeta } : {}),
+      });
       return res;
     }
 
@@ -656,8 +715,17 @@ export async function runDesktopAgentTask({
           const res = await helper.call('perform_action', axParams, { signal: deadline });
           const durationMs = Math.round(performance.now() - actStart);
           await captureRecordingFrame({ hudText: `Type: ${String(actInput.text ?? '').slice(0, 28)}` });
+          const axTargetEl = latestA11y?.elements?.find(item => item.id === actInput.elementId);
           actionLog.push({ step: stepNum, tool: 'type_text', mode: 'background_ax', targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams) });
-          await trace.record('action', { step: stepNum, targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams), background: true });
+          await trace.record('action', {
+            step: stepNum,
+            executionMode: 'background_ax',
+            targeting: 'a11y_id',
+            ...(axTargetEl ? { elementMeta: compactElementMeta(axTargetEl) } : {}),
+            durationMs,
+            ...sanitizeActionForTrace(axParams),
+            background: true,
+          });
           return res;
         } catch (axErr) {
           if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
@@ -692,8 +760,17 @@ export async function runDesktopAgentTask({
       });
       const durationMs = Math.round(performance.now() - actStart);
       await captureRecordingFrame({ hudText: `Type: ${String(actInput.text ?? '').slice(0, 28)}${actInput.submit ? ' ↵' : ''}` });
-      actionLog.push({ step: stepNum, tool: 'type_text', mode: background ? 'micro_borrow' : 'physical', targeting: 'none', durationMs, ...sanitizeActionForTrace(params), submit: Boolean(actInput.submit) });
-      await trace.record('action', { step: stepNum, targeting: 'none', durationMs, ...sanitizeActionForTrace(params), submit: Boolean(actInput.submit) });
+      const execMode = background ? 'micro_borrow' : 'physical';
+      actionLog.push({ step: stepNum, tool: 'type_text', mode: execMode, targeting: focusTargetEl ? 'a11y_id' : 'none', durationMs, ...sanitizeActionForTrace(params), submit: Boolean(actInput.submit) });
+      await trace.record('action', {
+        step: stepNum,
+        executionMode: execMode,
+        targeting: focusTargetEl ? 'a11y_id' : 'none',
+        ...(focusTargetEl ? { elementMeta: compactElementMeta(focusTargetEl) } : {}),
+        durationMs,
+        ...sanitizeActionForTrace(params),
+        submit: Boolean(actInput.submit),
+      });
       return res;
     }
 
@@ -976,6 +1053,12 @@ export async function runDesktopAgentTask({
     const reqMs = Math.round(performance.now() - reqStart);
     totalInputTokens += body.usage?.input_tokens ?? 0;
     totalOutputTokens += body.usage?.output_tokens ?? 0;
+    const assistantContent = Array.isArray(body.content) ? body.content : [];
+    const toolUses = assistantContent.filter(b => b.type === 'tool_use' && (!verificationOnly || b.name === 'finish'));
+    const thoughtSummary = sanitizeTraceText(
+      assistantContent.filter(b => b.type === 'text').map(b => b.text).join(' '),
+      200,
+    );
     await trace.record('model_turn', {
       turn: modelRequests,
       model: config.route,
@@ -983,12 +1066,13 @@ export async function runDesktopAgentTask({
       stopReason: body.stop_reason,
       inputTokens: body.usage?.input_tokens ?? 0,
       outputTokens: body.usage?.output_tokens ?? 0,
+      messageCount: prunedMessages.length,
+      imageCount: countImagesInMessages(prunedMessages),
+      plannedTools: toolUses.map(t => t.name),
+      ...(thoughtSummary ? { thoughtSummary } : {}),
     });
 
-    const assistantContent = Array.isArray(body.content) ? body.content : [];
     messages.push({ role: 'assistant', content: assistantContent });
-
-    const toolUses = assistantContent.filter(b => b.type === 'tool_use' && (!verificationOnly || b.name === 'finish'));
     if (toolUses.length === 0) {
       if (verificationOnly) break;
       const textAnswer = assistantContent
@@ -1279,12 +1363,27 @@ export async function runDesktopAgentTask({
           }
           const escalateNoChange = sawNoChange && lastActionErrorStreak >= 2;
           const canVerify = changedChecks && resultWindowId !== undefined;
+          const prevFocusedApp = latestWinSnap?.focusedApp;
+          const prevA11yCount = latestA11y?.elements?.length ?? 0;
           const postObs = await captureObservation(`step-${stepCount}`, targetApp || effectiveWindowId ? 'window' : 'full', true, {
             highDetail: escalateNoChange,
             verifyResult: canVerify ? (a11y, windowId, snap) => windowId === resultWindowId
               && checkWindowGuard(snap, {}).ok && checks.every(check => matchesResult(a11y, check)) : undefined,
             skipCaptureOnMatch: Boolean(localAnswer),
           });
+          if (postObs?.winSnap) {
+            const afterA11yCount = postObs.a11y?.elements?.length ?? 0;
+            await trace.record('action_effect', {
+              step: stepCount,
+              focusedAppBefore: prevFocusedApp,
+              focusedAppAfter: postObs.winSnap.focusedApp,
+              focusChanged: Boolean(prevFocusedApp && postObs.winSnap.focusedApp && prevFocusedApp !== postObs.winSnap.focusedApp),
+              a11yCountBefore: prevA11yCount,
+              a11yCountAfter: afterA11yCount,
+              a11yDelta: afterA11yCount - prevA11yCount,
+              sawChange: !sawNoChange,
+            }).catch(() => {});
+          }
           if (hasChecks) {
             await trace.record('batch_verification', { step: stepCount, checkCount: checks.length, verified: postObs.verified === true });
           }

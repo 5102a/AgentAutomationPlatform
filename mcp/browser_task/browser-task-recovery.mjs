@@ -4,6 +4,7 @@ import path from 'node:path';
 import { getCachedAapRuntimeVersion } from '../shared/aap-version.mjs';
 import { acquireCrossProcessLease, resolveAapLeasesDir } from '../shared/cross-process-lease.mjs';
 import { openStateKernel, resolveStateDbPath } from '../shared/state-kernel.mjs';
+import { diagnoseSingleTrace, summarizeTraceEvents } from '../shared/trace-engine.mjs';
 import { appendTraceEvent, appendTraceIndex, readTailJsonlEntries, readTraceEvents } from '../shared/trace-index.mjs';
 
 let configuredTraceMeta = { component: 'aap_browser_use' };
@@ -47,11 +48,21 @@ export async function createBrowserTrace(root, meta = {}) {
   const id = randomUUID();
   const file = path.join(root, 'traces', `${id}.jsonl`);
   let indexed = false;
-  const record = (event, fields = {}) => appendTraceEvent(file, { event, ...fields });
+  const recordedEvents = [];
+  const record = async (event, fields = {}) => {
+    const entry = await appendTraceEvent(file, { event, ...fields });
+    recordedEvents.push(entry);
+    return entry;
+  };
   await record('trace_started', { ...browserTraceVersionFields(meta), ...meta });
   return {
     id,
     record,
+    summarize(overrideTotalMs) {
+      const summary = summarizeTraceEvents(recordedEvents, { domain: 'browser' });
+      if (typeof overrideTotalMs === 'number') summary.totalMs = Math.round(overrideTotalMs);
+      return summary;
+    },
     markIndexed: () => { indexed = true; },
     isIndexed: () => indexed,
   };
@@ -66,6 +77,11 @@ export async function readBrowserTrace(root, id) {
     await stat(file);
   }
   return events;
+}
+
+export function summarizeBrowserTrace(events) {
+  const summary = summarizeTraceEvents(events, { domain: 'browser' });
+  return { summary, diagnosis: diagnoseSingleTrace(events, summary) };
 }
 
 export async function appendBrowserTraceIndex(root, entry) {

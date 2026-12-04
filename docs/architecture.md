@@ -17,7 +17,7 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
    - **强事务信任根**：[mcp/shared/state-kernel.mjs](../mcp/shared/state-kernel.mjs)（`~/.local/share/aap/state/aap.db`，Node 26 原生 `node:sqlite` WAL，硬顶 ≤ 5 张表：`operations`、`approvals`、`recipes`、`policy_rules`、`kv_meta`；损坏自动 `.corrupt.<ts>` 隔离重建）。
    - **跨进程物理互斥**：[mcp/shared/cross-process-lease.mjs](../mcp/shared/cross-process-lease.mjs)（OS 文件租约锁 + `bootBucket` + 死 PID 自动回收，覆盖 `desktop:physical`、`desktop:clipboard`、`browser-op`、`mcp:install`、`update:lifecycle`）。
    - **低频配置与发版指针**：[mcp/shared/atomic-fs.mjs](../mcp/shared/atomic-fs.mjs) + [src/cli/update-engine.ts](../src/cli/update-engine.ts)（`fsync+rename` + `.last-good` 备份 + `{schemaVersion, minReaderVersion}` 双向兼容，支持随时 `aap update` ↔ `aap update rollback`）。
-   - **高频轨迹与媒体产物**：[mcp/shared/trace-index.mjs](../mcp/shared/trace-index.mjs) + [mcp/shared/artifact-gc.mjs](../mcp/shared/artifact-gc.mjs)（按 ID 分片 Append-Only JSONL + TTL/条数/字节三锁滚动 GC）。
+   - **高频轨迹与媒体产物**：[mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs) + [mcp/shared/trace-index.mjs](../mcp/shared/trace-index.mjs) + [mcp/shared/artifact-gc.mjs](../mcp/shared/artifact-gc.mjs)（Hub / Browser / Desktop / Runtime 全工具统一因果链 `parentTraceId`、自动根因诊断与优化分析、按 ID 分片 Append-Only JSONL + TTL/条数/字节三锁滚动 GC）。
    - **外部物理会话（零镜像复用）**：配对 Chrome Profile（MV3 扩展 + Native Host）与按需自愈的 `DesktopHelper`（超时强杀重启、UIPI 拦截检测、人工抢鼠标硬熔断）。
 
 ## 二、模块与代码入口总表
@@ -27,7 +27,7 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
 | [mcp/hub.mjs](../mcp/hub.mjs) | 统一精简外骨骼 MCP 入口（`aap`） | 纯 `node:*` 零第三方依赖 |
 | [mcp/supervisor.mjs](../mcp/supervisor.mjs) | MCP 零断连热重载与自动回滚监督器 | 纯 `node:*` |
 | [mcp/catalog.mjs](../mcp/catalog.mjs)、[mcp/clients.mjs](../mcp/clients.mjs) | 本机 MCP 发现与 6 类宿主客户端配置注册 | 纯 `node:*` |
-| [mcp/shared/](../mcp/shared/) | `aap-paths`、`state-kernel`、`recipe-compiler`、`cross-process-lease`、`atomic-fs`、`artifact-gc`、`messages-client`、`gateway-auth`、`trace-index`、`video-encoder` | 纯 `node:*`（`check-harness` 强制） |
+| [mcp/shared/](../mcp/shared/) | `aap-paths`、`state-kernel`、`recipe-compiler`、`cross-process-lease`、`atomic-fs`、`artifact-gc`、`messages-client`、`gateway-auth`、`trace-engine`、`trace-index`、`video-encoder` | 纯 `node:*`（`check-harness` 强制） |
 | [mcp/browser_task/](../mcp/browser_task/) | Browser Use MCP、MV3 Chrome 扩展、Native Host 与 65 题 Benchmark | 独立子目录按需安装 |
 | [mcp/computer_use/](../mcp/computer_use/) | Computer Use MCP、Win C# Helper / macOS Helper 与 65 题 Benchmark | 独立子目录按需安装 |
 | [src/cli/](../src/cli/) | 极简本机 CLI、热更新引擎、体检自愈、配方与 Trace 分析 | 纯 `node:*` 且总行数 `<= 3,800` |

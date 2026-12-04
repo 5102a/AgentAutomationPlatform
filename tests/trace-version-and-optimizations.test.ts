@@ -97,4 +97,44 @@ test('aap trace analyze：聚合 Browser + Desktop index.jsonl 并支持 --aap-v
   const cliReport = JSON.parse(io.out) as { totalTraces: number; byVersion: Array<{ aapVersion: string }> };
   assert.equal(cliReport.totalTraces, 3);
   assert.equal(cliReport.byVersion[0]?.aapVersion, 'v0.1.91');
+
+  // 验证新增的 aap trace show / runtime / --compare 能力
+  await writeFile(
+    join(desktopTraces, 'cu_demo_trace01.jsonl'),
+    [
+      JSON.stringify({ ts: '2026-12-05T00:00:00.000Z', event: 'trace_started', domain: 'desktop', tool: 'desktop_task' }),
+      JSON.stringify({ ts: '2026-12-05T00:00:01.000Z', event: 'observe', tag: 'step-0', durationMs: 320, a11yCount: 0, screenshotPath: '/tmp/s0.jpg' }),
+      JSON.stringify({ ts: '2026-12-05T00:00:05.000Z', event: 'model_turn', turn: 1, durationMs: 4000, inputTokens: 900, outputTokens: 120, plannedTools: ['click'] }),
+      JSON.stringify({ ts: '2026-12-05T00:00:05.200Z', event: 'action', step: 1, action: 'click', targeting: 'raw_coord', durationMs: 120 }),
+      JSON.stringify({ ts: '2026-12-05T00:00:05.300Z', event: 'task_summary', totalMs: 5300 }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const showIo = captureIo();
+  const showCode = await runCli(
+    ['trace', 'show', 'cu_demo_trace01', '--events', '--json'],
+    { env, stdout: showIo.stdout, stderr: showIo.stderr },
+  );
+  assert.equal(showCode, 0, showIo.err);
+  const shown = JSON.parse(showIo.out) as { traceId: string; domain: string; summary: { anomalyTags: string[] }; diagnosis: { primaryBottleneck: { phase: string } } };
+  assert.equal(shown.traceId, 'cu_demo_trace01');
+  assert.equal(shown.domain, 'desktop');
+  assert.ok(shown.summary.anomalyTags.includes('MODEL_LATENCY_DOMINATED'));
+  assert.equal(shown.diagnosis.primaryBottleneck.phase, 'model');
+
+  const cmpIo = captureIo();
+  const cmpCode = await runCli(
+    ['trace', 'analyze', '--compare', 'v0.1.90..v0.1.91', '--json'],
+    { env, stdout: cmpIo.stdout, stderr: cmpIo.stderr },
+  );
+  assert.equal(cmpCode, 0, cmpIo.err);
+  const cmpReport = JSON.parse(cmpIo.out) as { versionComparison: { from: string; to: string; delta: { successRateDeltaPct: number } } };
+  assert.equal(cmpReport.versionComparison.from, 'v0.1.90');
+  assert.equal(cmpReport.versionComparison.to, 'v0.1.91');
+  assert.ok(cmpReport.versionComparison.delta.successRateDeltaPct > 0);
+
+  const rtIo = captureIo();
+  const rtCode = await runCli(['trace', 'runtime', '--json'], { env, stdout: rtIo.stdout, stderr: rtIo.stderr });
+  assert.equal(rtCode, 0, rtIo.err);
+  assert.deepEqual(JSON.parse(rtIo.out).events, []);
 });

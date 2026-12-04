@@ -9,6 +9,7 @@ import {
   listBrowserTraces,
   readBrowserTrace,
   safeTraceUrl,
+  summarizeBrowserTrace,
 } from './browser-task-recovery.mjs';
 import { failedBrowserTask, runBrowserTaskWithinDeadline, verifyDownloadArtifacts } from './browser-task-execution.mjs';
 import {
@@ -45,6 +46,7 @@ import {
 import { destroySharedMessageAgents } from '../shared/messages-client.mjs';
 import { computeActionFingerprint, openStateKernel } from '../shared/state-kernel.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
+import { extractTraceContextFromMeta, VALID_TRACE_ID } from '../shared/trace-engine.mjs';
 import { buildDryRunMockRoutes, extractDryRunIntercepts } from './web-dry-run.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
@@ -226,11 +228,11 @@ function summarizeDiagnosticsCounts(diag) {
 }
 
 server.registerTool('browser_trace', {
-  description: 'Read a local redacted browser trajectory by traceId, or omit traceId to list recent indexed traces across browser_task / browser_extract / browser_inspect / browser_batch for diagnostics and optimization.',
+  description: 'Read a local redacted browser trajectory (with breakdown summary and root-cause diagnosis) by traceId, or omit traceId to list recent indexed traces across browser tools.',
   inputSchema: {
-    traceId: z.string().uuid().optional().describe('Specific trace ID to inspect step-by-step events. Omit to list recent traces from index.jsonl.'),
+    traceId: z.string().regex(VALID_TRACE_ID).optional().describe('Specific trace ID to inspect step-by-step events. Omit to list recent traces from index.jsonl.'),
     limit: z.number().int().min(1).max(200).optional().describe('When listing recent traces, maximum items to return (default 30).'),
-    tool: z.enum(['browser_task', 'browser_extract', 'browser_inspect', 'browser_guide', 'browser_batch']).optional().describe('Optional tool filter when listing recent traces.'),
+    tool: z.enum(['browser_task', 'browser_extract', 'browser_inspect', 'browser_guide', 'browser_batch', 'browser_profiles']).optional().describe('Optional tool filter when listing recent traces.'),
     onlyFailed: z.boolean().optional().describe('When listing recent traces, return only failed executions.'),
   },
 }, async ({ traceId, limit, tool, onlyFailed }) => {
@@ -246,7 +248,9 @@ server.registerTool('browser_trace', {
   }
   try {
     const events = await readBrowserTrace(recoveryRoot, traceId);
-    const structuredContent = { traceId, totalEvents: events.length, events: events.slice(-100) };
+    const { summary, diagnosis } = summarizeBrowserTrace(events);
+    const capped = Math.max(1, Math.min(200, limit ?? 100));
+    const structuredContent = { traceId, totalEvents: events.length, summary, diagnosis, events: events.slice(-capped) };
     return { structuredContent, content: [{ type: 'text', text: JSON.stringify(structuredContent) }] };
   } catch {
     return failedBrowserTask(browserFailure('TRACE_UNAVAILABLE', 'journal', 'The browser trace could not be read.',
@@ -256,13 +260,14 @@ server.registerTool('browser_trace', {
 
 function checkedTask(args, extra, options) {
   const budget = estimateTaskBudget({ goal: args.goal, timeoutMs: args.timeoutMs });
+  const traceMeta = extractTraceContextFromMeta(extra?._meta);
   return runBrowserTaskWithinDeadline(
     recoveryRoot,
-    (trace, guard, signal) => runBrowserTask(args, { ...extra, signal }, { ...options, trace, guard }),
+    (trace, guard, signal) => runBrowserTask(args, { ...extra, signal }, { ...options, trace, guard, traceMeta }),
     options?.laneHeaders || options?.mockRoutes ? { ...args, laneHeaders: options.laneHeaders, laneUrlPrefixes: options.laneUrlPrefixes, selectedSession: options.selected } : args,
     AbortSignal.any([extra.signal, tasks.signal]),
     budget,
-    { env: process.env, enforcePolicy: true },
+    { env: process.env, enforcePolicy: true, traceMeta },
   );
 }
 
@@ -375,17 +380,19 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
         returnImages: args.returnImages ?? false,
         timeoutMs: totalBudget,
       };
+  const parentTraceCtx = extractTraceContextFromMeta(extra?._meta);
   const reads = await runReadReplicas({
     instances, strategy: selectedStrategy, signal,
-    run: async (childSignal, progress) => {
-      const trace = await createBrowserTrace(recoveryRoot);
+    run: async (childSignal, progress, replicaMeta) => {
+      const replicaTraceMeta = { ...parentTraceCtx, ...(replicaMeta?.replicaId ? { replicaId: replicaMeta.replicaId } : {}) };
+      const trace = await createBrowserTrace(recoveryRoot, { tool: 'browser_task', ...replicaTraceMeta });
       const replicaLaneOptions = laneOptions
         ? (readOnlyGoal
             ? { laneHeaders: laneOptions.laneHeaders, selected: null }
             : { laneHeaders: laneOptions.laneHeaders, mockRoutes: laneOptions.mockRoutes, laneUrlPrefixes: laneOptions.laneUrlPrefixes, selected: laneOptions.selected })
         : undefined;
       return runBrowserTask(readArgs, { ...extra, signal: childSignal, _meta: undefined }, {
-        readOnly: true, progress, trace, ...replicaLaneOptions,
+        readOnly: true, progress, trace, traceMeta: replicaTraceMeta, ...replicaLaneOptions,
       });
     },
   });
@@ -425,7 +432,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
@@ -625,6 +632,9 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       maxTurns,
       signal,
       onProgress: isToolActivity => touchProgress(Boolean(isToolActivity)),
+      onModelTurn: async turnInfo => {
+        await trace?.record('model_turn', turnInfo).catch(() => {});
+      },
       onToolUse: async call => {
         if (allowedTools.includes(call.name)) {
           actions++;
@@ -788,15 +798,19 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       tabCleanup: tabCleanup?.status,
     });
     if (trace) {
+      const sum = trace.summarize?.(output.elapsedMs);
       await appendBrowserTraceIndex(recoveryRoot, {
         traceId: trace.id,
+        ...traceMeta,
         tool: 'browser_task',
         ok: true,
         elapsedMs: output.elapsedMs,
         provider: existing?.name ?? 'isolated',
         url: safeTraceUrl(preflight?.url ?? startUrl),
+        ...(operation?.id ? { operationId: operation.id } : {}),
         modelRequests: output.modelRequests,
         browserActions: actions,
+        ...(sum ? { breakdownMs: sum.breakdownMs, tokens: sum.usage, anomalyTags: sum.anomalyTags } : {}),
         ...(diagnosticsCounts && { diagnosticsCounts }),
       }).catch(() => {});
       trace.markIndexed?.();
@@ -874,14 +888,18 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const errorSummary = message.replace(/\s+/g, ' ').trim().slice(0, 180);
     await trace?.record('task_failed', { stage, error: failure.code, detail: message.slice(0, 300), elapsedMs: failedElapsedMs, browserActions: actions, tabCleanup: tabCleanup?.status }).catch(() => {});
     if (trace) {
+      const sum = trace.summarize?.(failedElapsedMs);
       await appendBrowserTraceIndex(recoveryRoot, {
         traceId: trace.id,
+        ...traceMeta,
         tool: 'browser_task',
         ok: false,
         elapsedMs: failedElapsedMs,
         provider: selected?.name ?? 'isolated',
         url: safeTraceUrl(startUrl),
+        ...(operation?.id ? { operationId: operation.id } : {}),
         browserActions: actions,
+        ...(sum ? { breakdownMs: sum.breakdownMs, tokens: sum.usage, anomalyTags: sum.anomalyTags } : {}),
         errorCode: failure.code,
         ...(errorSummary && { errorSummary }),
         stage,
