@@ -89,6 +89,7 @@ function classifyFailureReason(error: string): string {
   const lower = error.toLowerCase();
   if (/sensitive_window_blocked|sensitive_blocked|blocked_sensitive|human_takeover/.test(lower)) return 'safety_guard_blocked';
   if (/max_steps_reached|max_steps_or_incomplete|agent_turns_exhausted/.test(lower)) return 'step_or_turn_limit';
+  if (/^task_cancelled\b|cancelled by caller/.test(lower)) return 'cancelled';
   if (/429|rate.?limit|quota|额度|限流/.test(lower)) return 'quota_or_rate_limit';
   if (/timeout|timed out|超时|etimedout/.test(lower)) return 'timeout';
   if (/budget/.test(lower)) return 'quota_or_rate_limit';

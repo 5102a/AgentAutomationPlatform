@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -18,6 +18,7 @@ import {
   compareSemver,
   fetchGitHubRelease,
   planUpdate,
+  pruneOldSnapshots,
   rollbackUpdate,
   switchPlatformAndInstallShim,
   syncCurrentMcpTree,
@@ -886,6 +887,28 @@ test('local 热更新：--only mcp,extension 无需 dist/ 且同版本重复热�
     assert.match(second.release, /^v0\.1\.99-local\.\d+$/);
     assert.notEqual(second.snapshotDir, first.snapshotDir);
     assert.equal(await readFile(join(second.extensionCurrentDir, 'worker.js'), 'utf8'), '// ext v2\n');
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('pruneOldSnapshots keeps newest snapshots plus protected releases and ignores staging dirs', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-prune-snaps-'));
+  try {
+    const snaps = join(workDir, 'snapshots');
+    await mkdir(snaps, { recursive: true });
+    const names = ['v0.1.1', 'v0.1.2', 'v0.1.3', 'v0.1.4', 'v0.1.5', '.staging-v0.1.6'];
+    const base = Date.now() - 10_000;
+    for (let i = 0; i < names.length; i += 1) {
+      const dir = join(snaps, names[i]!);
+      await mkdir(dir, { recursive: true });
+      const ts = new Date(base + i * 1000);
+      await utimes(dir, ts, ts);
+    }
+    const removed = await pruneOldSnapshots(workDir, { keep: 2, preserve: ['v0.1.1'] });
+    assert.deepEqual([...removed].sort(), ['v0.1.2', 'v0.1.3']);
+    const remaining = (await readdir(snaps)).sort();
+    assert.deepEqual(remaining, ['.staging-v0.1.6', 'v0.1.1', 'v0.1.4', 'v0.1.5']);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

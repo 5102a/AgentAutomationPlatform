@@ -34,7 +34,7 @@ test('非竞态错误不重试，直接抛出', () => {
 
 test('最终失败分支保留原始错误信息，而不是写死通用文案', () => {
   // 定位到 browserFailure(...) 的实参位置，而不是注释里提到的那个词
-  const idx = serverSource.indexOf("browserFailure(signal.aborted ? 'TASK_TIMEOUT_OR_CANCELLED'");
+  const idx = serverSource.indexOf("isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED'");
   assert.ok(idx > 0, '应当能定位到最终失败分支');
   const tail = serverSource.slice(idx, idx + 700);
   assert.match(tail, /message && message\.trim\(\)/, '应当把原始 message 透传给调用方');

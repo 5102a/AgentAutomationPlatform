@@ -127,3 +127,29 @@ test('a confirmed partial batch with fresh evidence allows a new verified step',
     async () => ({ content: [{ type: 'text', text: 'Filled' }] }));
   assert.equal(continued.isError, undefined);
 });
+
+test('batch failure records specific BATCH_* code and step counts in tool_result trace', async () => {
+  const events = [];
+  const signal = new AbortController().signal;
+  const guard = guardBrowserTools(
+    { record: async (event, data) => events.push({ event, data }) },
+    { set: async () => {} },
+    undefined,
+    signal,
+  );
+  const steps = [{ op: 'click', selector: '.item' }, { op: 'read', selector: '#status' }];
+  await guard.callTool('batch', { steps }, async () => ({
+    ...failureText(JSON.stringify({
+      error: 'BATCH_TARGET_AMBIGUOUS: More than one element matches the CSS selector.',
+      completedSteps: 1,
+      failedStep: 2,
+      effect: 'not_dispatched',
+    })),
+    structuredContent: { completedSteps: 1, failedStep: 2, effect: 'not_dispatched' },
+  }));
+  const toolResult = events.find(e => e.event === 'tool_result');
+  assert.ok(toolResult);
+  assert.equal(toolResult.data.error, 'BATCH_TARGET_AMBIGUOUS');
+  assert.equal(toolResult.data.completedSteps, 1);
+  assert.equal(toolResult.data.failedStep, 2);
+});

@@ -88,3 +88,19 @@ test('内层正常返回时不额外等待', () => withRoot(async root => {
   assert.equal(result.isError, false);
   assert.ok(Date.now() - started < 1500, '正常路径不应被宽限逻辑拖慢');
 }));
+
+test('调用方主动取消时返回 TASK_CANCELLED 而非笼统超时', () => withRoot(async root => {
+  const caller = new AbortController();
+  setTimeout(() => caller.abort(new DOMException('Caller cancelled', 'AbortError')), 20);
+  const result = await runBrowserTaskWithinDeadline(
+    root,
+    async () => {
+      await new Promise(() => {});
+    },
+    args,
+    caller.signal,
+    budget(5000),
+  );
+  assert.equal(result.isError, true);
+  assert.equal(result.structuredContent.error.code, 'TASK_CANCELLED');
+}));

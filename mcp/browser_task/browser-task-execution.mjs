@@ -36,20 +36,25 @@ export async function verifyDownloadArtifacts(directory, downloads, startedAt, s
 }
 
 export async function runBrowserTaskWithinDeadline(root, run, args, signal, budget) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(budget.budgetMs)]);
+  const budgetSignal = AbortSignal.timeout(budget.budgetMs);
+  const deadline = AbortSignal.any([signal, budgetSignal]);
   const status = {};
   let onAbort;
   const cancelled = new Promise(resolve => {
     onAbort = () => {
       const unknown = status.mayHaveEffect?.() ?? true;
       const canReconcile = Boolean(args.operation?.statusUrl);
+      const isCallerCancel = Boolean(signal?.aborted && !budgetSignal.aborted);
       const failure = unknown
         ? browserFailure('RECONCILIATION_REQUIRED', 'reconcile', 'The deadline ended with a possibly dispatched operation. Cleanup is continuing.',
           canReconcile ? 'agent' : 'human', canReconcile
             ? 'Use the same operation ID to reconcile after cleanup releases the operation lock.'
             : 'Inspect the original trace and verify the business record before repeating this operation.', 'unknown')
-        : browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task reached its deadline or was cancelled before any write was dispatched.',
-          'agent', 'Inspect the trace and retry after the page is reachable.');
+        : isCallerCancel
+          ? browserFailure('TASK_CANCELLED', 'browser', 'The browser task was cancelled by the caller before any write was dispatched.',
+            'agent', 'Retry only if the caller still requires this task.')
+          : browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task reached its deadline or was cancelled before any write was dispatched.',
+            'agent', 'Inspect the trace and retry after the page is reachable.');
       resolve(failedBrowserTask(failure, status.traceId, {
         ...(args.operation && { operationId: args.operation.id }),
         tabCleanup: { status: 'pending' }, budget,
@@ -247,8 +252,14 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
         return fail(browserFailure('BROWSER_TASK_FAILED', 'browser', detail,
           'agent', 'Inspect the trace for the failing step, then retry the same task if the action is still required.'));
       }
-      return fail(browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task stopped before dispatch.',
-        'agent', 'Inspect the trace and retry after the page is reachable.'));
+      const isCallerCancel = signal.aborted && signal.reason?.name !== 'TimeoutError';
+      return fail(browserFailure(
+        isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED',
+        'browser',
+        isCallerCancel ? 'The browser task was cancelled by the caller before dispatch.' : 'The browser task stopped before dispatch.',
+        'agent',
+        isCallerCancel ? 'Retry only if the caller still requires this task.' : 'Inspect the trace and retry after the page is reachable.',
+      ));
     }
     // 这里曾把所有异常统一报成"恢复日志打不开"，真实原因被整个吞掉：
     // 压测里任务 A19 就是这么失败的——真正的问题是页面操作超时，
@@ -277,7 +288,8 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     if (trace && !trace.isIndexed?.()) {
       const ok = Boolean(finalResult && !finalResult.isError);
       const errObj = finalResult?.structuredContent?.error;
-      const errCode = !ok ? (errObj?.code || (signal.aborted ? 'TASK_TIMEOUT_OR_CANCELLED' : 'BROWSER_TASK_FAILED')) : undefined;
+      const isCallerCancel = signal.aborted && signal.reason?.name !== 'TimeoutError';
+      const errCode = !ok ? (errObj?.code || (signal.aborted ? (isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED') : 'BROWSER_TASK_FAILED')) : undefined;
       const errSummary = !ok && errObj?.message
         ? String(errObj.message).replace(/\s+/g, ' ').trim().slice(0, 180)
         : undefined;

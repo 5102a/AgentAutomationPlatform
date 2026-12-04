@@ -5,6 +5,46 @@ import { setTimeout as sleep } from 'node:timers/promises';
 let sharedHttpAgent = null;
 let sharedHttpsAgent = null;
 const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const RETRYABLE_ERROR_CODES = new Set([
+  'ECONNRESET',
+  'ECONNREFUSED',
+  'ETIMEDOUT',
+  'EPIPE',
+  'EAI_AGAIN',
+  'ECONNABORTED',
+  'ERR_SOCKET_CLOSED',
+  'UND_ERR_CONNECT_TIMEOUT',
+  'UPSTREAM_HEADER_TIMEOUT',
+  'UPSTREAM_FIRST_EVENT_TIMEOUT',
+  'UPSTREAM_IDLE_TIMEOUT',
+]);
+
+function applyUsageFields(target, source) {
+  if (!source || typeof source !== 'object') return;
+  const input = typeof source.input_tokens === 'number'
+    ? source.input_tokens
+    : (typeof source.prompt_tokens === 'number' ? source.prompt_tokens : null);
+  if (input !== null && (input > 0 || target.input_tokens === 0)) {
+    target.input_tokens = input;
+  }
+  const output = typeof source.output_tokens === 'number'
+    ? source.output_tokens
+    : (typeof source.completion_tokens === 'number' ? source.completion_tokens : null);
+  if (output !== null && (output > 0 || target.output_tokens === 0)) {
+    target.output_tokens = output;
+  }
+  if (typeof source.cache_read_input_tokens === 'number' && source.cache_read_input_tokens > 0) {
+    target.cache_read_input_tokens = source.cache_read_input_tokens;
+  }
+  if (typeof source.cache_creation_input_tokens === 'number' && source.cache_creation_input_tokens > 0) {
+    target.cache_creation_input_tokens = source.cache_creation_input_tokens;
+  }
+  // 某些网关仅在缓存字段汇报输入 token，而 input_tokens 为 0；回填有效输入 token 下界
+  if (target.input_tokens === 0) {
+    const cached = (target.cache_read_input_tokens ?? 0) + (target.cache_creation_input_tokens ?? 0);
+    if (cached > 0) target.input_tokens = cached;
+  }
+}
 
 function getSharedAgent(isHttps) {
   if (isHttps) {
@@ -52,8 +92,7 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
     onEvent?.(evt);
     if (evt.type === 'message_start' && evt.message) {
       if (evt.message.model) model = evt.message.model;
-      if (typeof evt.message.usage?.input_tokens === 'number') usage.input_tokens = evt.message.usage.input_tokens;
-      if (typeof evt.message.usage?.output_tokens === 'number') usage.output_tokens = evt.message.usage.output_tokens;
+      applyUsageFields(usage, evt.message.usage ?? evt.usage);
     } else if (evt.type === 'content_block_start') {
       const idx = evt.index ?? blocks.length;
       const b = evt.content_block || {};
@@ -85,7 +124,7 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
       }
     } else if (evt.type === 'message_delta') {
       if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
-      if (typeof evt.usage?.output_tokens === 'number') usage.output_tokens = evt.usage.output_tokens;
+      applyUsageFields(usage, evt.usage ?? evt.delta?.usage);
     } else if (evt.type === 'error' && evt.error) {
       const err = new Error(`Model stream error: ${evt.error.message || evt.error.type || 'unknown'}`);
       err.code = evt.error.type || 'STREAM_ERROR';
@@ -151,7 +190,7 @@ export async function callAnthropicMessages({
   const reqFn = isHttps ? httpsRequest : httpRequest;
   const agent = getSharedAgent(isHttps);
 
-  const attemptOnce = () => new Promise((resolve, reject) => {
+  const attemptOnce = ({ freshConnection = false } = {}) => new Promise((resolve, reject) => {
     if (signal?.aborted) {
       reject(signal.reason ?? new Error('Request aborted.'));
       return;
@@ -181,7 +220,8 @@ export async function callAnthropicMessages({
 
     const req = reqFn(url, {
       method: 'POST',
-      agent,
+      // 重试时跳过 keepAlive 连接池，强制重新建立 TCP/TLS，避免再次撞上半开死连接
+      agent: freshConnection ? false : agent,
       signal,
       headers: {
         ...(authToken ? { authorization: `Bearer ${authToken}`, 'x-api-key': authToken } : {}),
@@ -225,7 +265,13 @@ export async function callAnthropicMessages({
         res.on('end', () => {
           const text = Buffer.concat(chunks).toString('utf8');
           try {
-            finishOk({ status, body: JSON.parse(text) });
+            const parsed = JSON.parse(text);
+            if (parsed && typeof parsed === 'object' && parsed.usage && typeof parsed.usage === 'object') {
+              const normalizedUsage = { input_tokens: 0, output_tokens: 0 };
+              applyUsageFields(normalizedUsage, parsed.usage);
+              parsed.usage = { ...parsed.usage, ...normalizedUsage };
+            }
+            finishOk({ status, body: parsed });
           } catch (err) {
             finishErr(Object.assign(new Error(`Invalid JSON from model gateway: ${err.message}`), { retryable: true }));
           }
@@ -312,12 +358,16 @@ export async function callAnthropicMessages({
   let lastErr;
   for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
     try {
-      return await attemptOnce();
+      return await attemptOnce({ freshConnection: attempt > 0 });
     } catch (err) {
       lastErr = err;
+      const errCode = typeof err?.code === 'string' ? err.code : '';
+      const causeCode = typeof err?.cause?.code === 'string' ? err.cause.code : '';
       const isRetryable = RETRYABLE_STATUSES.has(err?.status)
         || err?.retryable === true
-        || /ECONNRESET|ECONNREFUSED|ETIMEDOUT|socket hang up|Invalid JSON/i.test(String(err?.message || ''));
+        || RETRYABLE_ERROR_CODES.has(errCode)
+        || RETRYABLE_ERROR_CODES.has(causeCode)
+        || /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|disconnected before secure TLS connection|TLS connection|socket closed|other side closed|Invalid JSON/i.test(String(err?.message || ''));
       if (!isRetryable || attempt >= maxRetries || signal?.aborted) {
         throw err;
       }

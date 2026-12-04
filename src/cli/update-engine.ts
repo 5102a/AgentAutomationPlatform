@@ -1268,6 +1268,10 @@ export async function applyUpdate(options: {
       gitSha: targetManifest.gitSha,
       applied,
     });
+    await pruneOldSnapshots(updateHome, {
+      keep: 10,
+      preserve: [nextState.current.release, ...(nextState.previous ? [nextState.previous.release] : [])],
+    }).catch(() => {});
 
     return {
       ok: true,
@@ -1411,4 +1415,47 @@ export async function rollbackUpdate(options: {
     extensionReloads,
     manualActions,
   };
+}
+
+/**
+ * 滚动清理 snapshots/ 目录下过旧的历史快照，保留最近 keep 个及 preserve 列表中受保护的发布版本
+ * （当前激活版本与上一回滚版本），跳过 .staging- 临时目录。
+ */
+export async function pruneOldSnapshots(
+  updateHome: string,
+  options: { readonly keep?: number; readonly preserve?: readonly string[] } = {},
+): Promise<readonly string[]> {
+  const keep = Math.max(1, options.keep ?? 10);
+  const protectedNames = new Set((options.preserve ?? []).filter(Boolean));
+  const snapshotsDir = join(updateHome, 'snapshots');
+  let entries;
+  try {
+    entries = await readdir(snapshotsDir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+  const candidates: Array<{ readonly name: string; readonly mtimeMs: number }> = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.name.startsWith('.staging-')) continue;
+    const st = await stat(join(snapshotsDir, entry.name)).catch(() => null);
+    candidates.push({ name: entry.name, mtimeMs: st?.mtimeMs ?? 0 });
+  }
+  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+  const kept = new Set<string>(protectedNames);
+  for (const item of candidates) {
+    if (kept.size < keep + protectedNames.size && candidates.indexOf(item) < keep) {
+      kept.add(item.name);
+    }
+  }
+  const removed: string[] = [];
+  for (const item of candidates) {
+    if (kept.has(item.name)) continue;
+    try {
+      await rm(join(snapshotsDir, item.name), { recursive: true, force: true });
+      removed.push(item.name);
+    } catch {
+      // 单个快照被占用时跳过，不阻塞主流程
+    }
+  }
+  return removed;
 }

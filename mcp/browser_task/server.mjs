@@ -822,9 +822,13 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     }
     return { content, structuredContent: output };
   } catch (error) {
+    const isCallerCancel = Boolean(signal.aborted && !idleController.signal.aborted && signal.reason?.name !== 'TimeoutError');
+    const failedElapsedSec = Math.max(1, Math.round((performance.now() - started) / 1000));
     const abortMessage = idleController.signal.aborted
       ? String(idleController.signal.reason?.message || idleController.signal.reason)
-      : `Browser task cancelled or timed out (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`;
+      : isCallerCancel
+        ? `Browser task cancelled by caller after ${failedElapsedSec}s (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`
+        : `Browser task timed out (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`;
     const message = signal.aborted ? abortMessage : String(error.message || error);
     const tabCleanup = await browser?.finish(signal.aborted).catch(() => ({ status: 'unverified' }));
     const authRedirect = /AUTH_REDIRECT_REQUIRED:/i.test(message);
@@ -862,7 +866,11 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
           ? browserFailure('AGENT_TURNS_EXHAUSTED', stage,
             `The browser agent used all ${maxTurns} of its interaction turns before finishing this goal.`,
             'agent', 'Narrow this call to one section or one question, or raise timeoutMs so the turn budget grows, then retry. The page state is consistent; no action is left half-applied.')
-        : browserFailure(signal.aborted ? 'TASK_TIMEOUT_OR_CANCELLED' : 'BROWSER_EXECUTION_FAILED', stage,
+        : browserFailure(
+          signal.aborted
+            ? (isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED')
+            : 'BROWSER_EXECUTION_FAILED',
+          stage,
           // 这里此前写死一句通用描述，把 message 里真正的原因整个丢掉：
           // 压测里 SNAPSHOT_CHANGED 这类明确可读的错误，到调用方手上变成了
           // "Browser execution ended before the requested result could be verified"，

@@ -170,6 +170,7 @@ server.registerTool('desktop_windows', {
   },
 }, async ({ appFilter, promptPermissions = false }) => {
   const started = performance.now();
+  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     const [health, list] = await Promise.all([
@@ -249,6 +250,7 @@ server.registerTool('desktop_inspect', {
   returnImage = true,
 }) => {
   const started = performance.now();
+  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     const list = await helper.call('list_windows');
@@ -414,6 +416,7 @@ server.registerTool('desktop_act', {
   },
 }, async (input) => {
   const started = performance.now();
+  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     let winSnap = await helper.call('list_windows');
@@ -554,6 +557,7 @@ server.registerTool('desktop_task', {
   recordVideo,
   returnImages = true,
 }, extra) => {
+  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   await trace.record('task_started', {
     goal,
@@ -697,13 +701,18 @@ server.registerTool('desktop_task', {
   } catch (err) {
     const isAbort = err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || /aborted|timeout/i.test(String(err?.message || ''));
     const stopReason = isAbort ? 'timeout' : 'error';
-    await trace.record('task_failed', { code: err.code, stopReason, message: err.message }).catch(() => {});
+    const elapsedMs = Math.round(performance.now() - taskStartedAt);
+    await trace.record('task_failed', { code: err.code, stopReason, message: err.message, elapsedMs }).catch(() => {});
+    const partialSummary = await trace.summarize?.().catch(() => null);
+    const partialSteps = partialSummary?.counts?.actionCount ?? partialSummary?.counts?.modelRequests ?? 0;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_task',
       ok: false,
       completed: false,
       stopReason,
+      totalMs: partialSummary?.totalMs || elapsedMs,
+      steps: partialSteps,
       errorCode: err.code || (isAbort ? 'DESKTOP_TASK_TIMEOUT' : 'DESKTOP_TASK_FAILED'),
       errorSummary: String(err.message || err).replace(/\s+/g, ' ').trim().slice(0, 180),
       targetApp,
@@ -715,12 +724,16 @@ server.registerTool('desktop_task', {
   } finally {
     clearInterval(heartbeat);
     if (!trace.isIndexed?.()) {
+      const elapsedMs = Math.round(performance.now() - taskStartedAt);
+      const partialSummary = await trace.summarize?.().catch(() => null);
       await appendDesktopTraceIndex(config.traceRoot, {
         traceId: trace.id,
         tool: 'desktop_task',
         ok: false,
         completed: false,
         stopReason: 'aborted',
+        totalMs: partialSummary?.totalMs || elapsedMs,
+        steps: partialSummary?.counts?.actionCount ?? partialSummary?.counts?.modelRequests ?? 0,
         errorCode: 'DESKTOP_TASK_ABORTED',
         targetApp,
         goal: goal.slice(0, 120),
@@ -751,6 +764,7 @@ server.registerTool('desktop_guide', {
   },
 }, async ({ action, displayId, windowId, markers, banner }) => {
   const started = performance.now();
+  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     let res;

@@ -200,3 +200,35 @@ test('pruneExpiredArtifacts deletes only expired entries matching prefix/extensi
   const remaining = (await readdir(dir)).sort();
   assert.deepEqual(remaining, ['fresh.png', 'keep.json']);
 });
+
+test('callAnthropicMessages retries abrupt ECONNRESET and captures input_tokens from message_delta', async t => {
+  let attempts = 0;
+  const server = createServer(async (req, res) => {
+    attempts += 1;
+    if (attempts === 1) {
+      req.socket.destroy();
+      return;
+    }
+    await new Response(req).text();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'demo', usage: { input_tokens: 0 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'recovered' } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { input_tokens: 512, output_tokens: 19 } })}\n\n`);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); destroySharedMessageAgents(); });
+
+  const { body } = await callAnthropicMessages({
+    url: `http://127.0.0.1:${server.address().port}/v1/messages`,
+    model: 'demo',
+    messages: [{ role: 'user', content: 'hi' }],
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(attempts, 2);
+  assert.equal(body.content[0].text, 'recovered');
+  assert.equal(body.usage.input_tokens, 512);
+  assert.equal(body.usage.output_tokens, 19);
+});

@@ -198,9 +198,34 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
             : browserFailure('BROWSER_TOOL_FAILED', 'browser', 'The browser tool did not return a successful result.',
               'agent', 'Inspect the trace and use another observed route if the operation has no unconfirmed effect.')
         : (writes || (name === 'run' && lastError?.effect === 'not_dispatched') || (!operation && name === 'snapshot' && lastError?.stage === 'target')) ? undefined : lastError;
+      const batchErrorMatch = batch && response.isError
+        ? /\b(BATCH_[A-Z0-9_]+)\b/.exec(errText)
+        : null;
+      const batchCode = batchErrorMatch ? batchErrorMatch[1] : null;
+      let batchMeta = null;
+      if (batch && response.isError) {
+        if (response.structuredContent && typeof response.structuredContent === 'object') {
+          const sc = response.structuredContent;
+          batchMeta = {
+            ...(typeof sc.completedSteps === 'number' ? { completedSteps: sc.completedSteps } : {}),
+            ...(typeof sc.failedStep === 'number' ? { failedStep: sc.failedStep } : {}),
+          };
+        } else if (errText.trim().startsWith('{')) {
+          try {
+            const parsed = JSON.parse(errText);
+            if (parsed && typeof parsed === 'object') {
+              batchMeta = {
+                ...(typeof parsed.completedSteps === 'number' ? { completedSteps: parsed.completedSteps } : {}),
+                ...(typeof parsed.failedStep === 'number' ? { failedStep: parsed.failedStep } : {}),
+              };
+            }
+          } catch {}
+        }
+      }
       await trace.record('tool_result', {
         tool: name, durationMs: Math.round(performance.now() - started), ok: !response.isError,
-        ...(response.isError && lastError && { error: lastError.code }),
+        ...(response.isError && (batchCode || lastError) && { error: batchCode ?? lastError.code }),
+        ...(batchMeta && Object.keys(batchMeta).length > 0 ? batchMeta : {}),
         ...(response.isError && typeof response.content?.[0]?.text === 'string' && {
           detail: response.content[0].text.replace(/\s+/g, ' ').trim().slice(0, 220),
         }),
