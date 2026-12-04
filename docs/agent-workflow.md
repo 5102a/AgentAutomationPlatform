@@ -20,6 +20,10 @@
 
 共享 Chrome Profile、物理桌面、固定端口和本机热切目标的验收由主会话安排串行。
 
+在 Codex **设置 → Worktrees** 把本机工作树根目录放在与 pnpm 缓存相同的磁盘。新建需求聊天时选用 **AAP** 本地环境，创建后按根目录锁文件安装依赖。MCP 子目录仍按各自的锁文件安装，见 [MCP 目录](../mcp/README.md)。新建 AAP worktree 时选 **AAP** 本地环境，按锁文件安装依赖并优先复用本机 pnpm 缓存。每个 worktree 有自己的 `node_modules`。Windows 使用 `pythonw.exe` 和仓库的隐藏执行入口。
+
+仓库根目录的 `.worktreeinclude` 只复制本地托管 worktree 创建时需要的忽略文件。目前列出 `.env`，各 worktree 获得一份独立副本。需要从主目录更新配置时，按需重新复制指定文件。新增条目时使用精确路径。
+
 ## 关键验证入口
 
 | 改动范围 | 核心测试文件 / 命令 |

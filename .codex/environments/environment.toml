@@ -1,0 +1,37 @@
+version = 1
+name = "AAP"
+
+[setup]
+script = "pnpm install --frozen-lockfile --ignore-scripts --prefer-offline"
+
+[setup.win32]
+script = '''
+$ErrorActionPreference = "Stop"
+$pythonw = (Get-Command pythonw.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source)
+$node = $env:AAP_NODE_EXE
+if (!$node -and $env:CODEX_SOURCE_TREE_PATH) {
+    $node = Get-ChildItem -Path (Join-Path $env:CODEX_SOURCE_TREE_PATH ".local/node-v26*/node.exe") -ErrorAction SilentlyContinue | Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+}
+if (!$node) { $node = (Get-Command node.exe -CommandType Application | Select-Object -First 1 -ExpandProperty Source) }
+$pnpm = (Get-Command pnpm.cmd -CommandType Application | Select-Object -First 1 -ExpandProperty Source)
+$pnpmCli = Join-Path (Split-Path $pnpm) "node_modules/pnpm/bin/pnpm.cjs"
+if (!(Test-Path -LiteralPath $pnpmCli -PathType Leaf)) { throw "The npm-installed pnpm CLI is required for hidden worktree setup." }
+$system32 = Join-Path $env:SystemRoot "System32"
+if (!$env:ComSpec) { $env:ComSpec = Join-Path $system32 "cmd.exe" }
+if (!$env:PATHEXT) { $env:PATHEXT = ".COM;.EXE;.BAT;.CMD;.VBS;.VBE;.JS;.JSE;.WSF;.WSH;.MSC" }
+$env:Path = "$(Split-Path $node);$system32;$env:Path"
+$cwd = (Get-Location).Path
+$argv = "scripts/windows.pyw exec-argv 180 `"$cwd`" `"$node`" `"$pnpmCli`" install --frozen-lockfile --ignore-scripts --prefer-offline"
+$env:AAP_NODE_EXE = $node
+$env:AAP_PYTHONW = $pythonw
+$stdout = [IO.Path]::GetTempFileName()
+$stderr = [IO.Path]::GetTempFileName()
+try {
+    $runner = Start-Process -FilePath $pythonw -ArgumentList $argv -WorkingDirectory $cwd -WindowStyle Hidden -Wait -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
+    Get-Content -LiteralPath $stdout
+    Get-Content -LiteralPath $stderr | ForEach-Object { [Console]::Error.WriteLine($_) }
+    exit $runner.ExitCode
+} finally {
+    Remove-Item -LiteralPath $stdout, $stderr -ErrorAction SilentlyContinue
+}
+'''
