@@ -1,6 +1,6 @@
 import { dirname, join } from 'node:path';
 import { resolveBrowserConfigPath, resolveComputerConfigPath } from '../aap-home.ts';
-import { CliUsageError, flagEnum, flagString, type ParsedArgs } from '../args.ts';
+import { CliUsageError, flagBool, flagEnum, flagString, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import {
@@ -88,12 +88,55 @@ export async function runRecipeCommand(
         : join(dirname(resolveBrowserConfigPath(ctx.env)), 'browser-recovery', 'traces', `${traceId}.jsonl`);
       const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', ctx.env);
       const { entries: events } = await atomicFs.readJsonlTolerant(traceFile);
-      const steps = mod.compileRecipeFromTraceEvents(events, { domain });
-      if (steps.length === 0) {
+      const artifact = mod.compileRecipeArtifactFromTraceEvents(events, { domain });
+      if (artifact.steps.length === 0) {
         throw new CliUsageError(`Trace ${traceId} 中未提取到可回放的确定性步骤。`);
       }
-      const saved = kernel.saveRecipe({ name, domain, description, steps });
-      emitResult(ctx, { ok: true, recipe: saved, extractedSteps: steps.length }, `已从 Trace ${traceId} 编译并保存配方：${name}（${steps.length} 步）`);
+      const saved = kernel.saveRecipe({
+        name,
+        domain,
+        description,
+        steps: artifact.steps,
+        paramsSchema: artifact.paramsSchema,
+        assertions: artifact.assertions,
+      });
+      emitResult(
+        ctx,
+        {
+          ok: true,
+          recipe: saved,
+          extractedSteps: artifact.steps.length,
+          requiredParams: artifact.requiredParams,
+          assertionsCount: artifact.assertions.length,
+          warnings: artifact.warnings,
+        },
+        `已从 Trace ${traceId} 编译并保存配方：${name}（${artifact.steps.length} 步，${artifact.requiredParams.length} 个参数，${artifact.assertions.length} 条断言）`,
+      );
+      return EXIT_OK;
+    }
+
+    if (sub === 'approve') {
+      const approvalId = rest[0]?.trim();
+      if (!approvalId) throw new CliUsageError('用法：aap recipe approve <approvalId> [--reject]');
+      const reject = flagBool(args, 'reject', false);
+      const res = kernel.decideApproval(approvalId, reject ? 'reject' : 'approve_once', { actor: 'human_cli', env: ctx.env });
+      if (!res.ok) throw new CliUsageError(`审批处理失败（${res.code ?? 'ERROR'}）：${res.message ?? approvalId}`);
+      emitResult(ctx, res, `已由人类终端${reject ? '拒绝' : '批准'}审批票据：${approvalId}`);
+      return EXIT_OK;
+    }
+
+    if (sub === 'policy-mode') {
+      const next = rest[0]?.trim();
+      if (!next) {
+        const mode = kernel.getApprovalPolicyMode(ctx.env);
+        emitResult(ctx, { ok: true, mode }, `当前审批安全模式：${mode}（standard=允许对话接力，strict=强制人类 Elicitation/CLI 确认）`);
+        return EXIT_OK;
+      }
+      if (next !== 'standard' && next !== 'strict') {
+        throw new CliUsageError('用法：aap recipe policy-mode [standard|strict]');
+      }
+      const mode = kernel.setApprovalPolicyMode(next);
+      emitResult(ctx, { ok: true, mode }, `已切换审批安全模式为：${mode}`);
       return EXIT_OK;
     }
 
@@ -116,7 +159,7 @@ export async function runRecipeCommand(
       return EXIT_OK;
     }
 
-    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | remove | policies`);
+    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | remove | policies | approve | policy-mode`);
   } finally {
     kernel.close();
   }

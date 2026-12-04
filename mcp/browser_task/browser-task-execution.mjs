@@ -1,7 +1,7 @@
 import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { openStateKernel, resolveStateDbPath } from '../shared/state-kernel.mjs';
+import { evaluatePolicyGate, resolveStateDbPath, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
 import {
   appendBrowserTraceIndex, browserFailure, createBrowserTrace, openBrowserOperation, readOperationStatus, safeTraceUrl,
 } from './browser-task-recovery.mjs';
@@ -104,7 +104,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
   try {
     trace = await createBrowserTrace(root);
     status.traceId = trace.id;
-    await trace.record('task_started', { url: safeTraceUrl(startUrl), session: args.session ?? 'auto', operationId: operation?.id });
+    await trace.record('task_started', { url: safeTraceUrl(startUrl), replayUrl: sanitizeReplayUrl(startUrl), session: args.session ?? 'auto', operationId: operation?.id, ...(args.dryRun ? { dryRun: true } : {}) });
     if (operation?.statusUrl) {
       const parsedStatus = new URL(operation.statusUrl);
       if (parsedStatus.origin !== new URL(startUrl).origin || parsedStatus.username || parsedStatus.password || parsedStatus.hash) {
@@ -113,45 +113,43 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       }
     }
     const isUnlockedReadOnly = (args.mode === 'readonly' || args.guideMode === 'copilot') && !operation;
-    if (!isUnlockedReadOnly && stateOptions.enforcePolicy) {
+    if (!isUnlockedReadOnly && !args.dryRun && stateOptions.enforcePolicy) {
       const stateEnv = stateOptions.env ?? { AAP_DATA_DIR: root };
       const dbPath = stateOptions.dbPath ?? resolveStateDbPath(stateEnv);
-      const policyKernel = openStateKernel({ dbPath });
-      try {
-        const policy = policyKernel.evaluatePolicy('browser', args.goal);
-        if (policy.action === 'require_approval') {
-          const opId = operation?.id || `op_${Date.now()}`;
-          if (args.approvalId) {
-            const verified = policyKernel.verifyAndConsumeApproval({ operationId: opId, approvalId: args.approvalId });
-            if (!verified.ok) {
-              return fail(browserFailure(
-                verified.code,
-                'policy',
-                `Approval check failed for ${opId} (${verified.code}).`,
-                'human',
-                'Obtain a fresh approval via aap_resume and retry with the new approvalId.',
-              ));
-            }
-          } else {
-            const ticket = policyKernel.issueApproval({
-              operationId: opId,
-              kind: 'policy_guard',
-              actionSummary: `${policy.matchedRule?.description || '高危浏览器操作'}: ${args.goal}`,
-            });
-            const payload = {
-              status: 'approval_required',
-              traceId: trace.id,
-              operationId: opId,
-              approvalId: ticket.approvalId,
-              matchedRule: policy.matchedRule,
-              message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with approvalId.',
-            };
-            finalResult = { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
-            return finalResult;
-          }
+      const gate = evaluatePolicyGate({
+        domain: 'browser',
+        text: args.goal,
+        goal: args.goal,
+        target: startUrl,
+        operationId: operation?.id,
+        approvalId: args.approvalId,
+        actionSummary: `高危浏览器操作: ${args.goal}`,
+        env: stateEnv,
+        dbPath,
+      });
+      if (!gate.allowed) {
+        if (gate.approvalRequired) {
+          const payload = {
+            status: 'approval_required',
+            traceId: trace.id,
+            operationId: gate.operationId,
+            approvalId: gate.approvalId,
+            actionHash: gate.actionHash,
+            riskLevel: gate.riskLevel,
+            requiresHumanChannel: gate.requiresHumanChannel,
+            matchedRule: gate.matchedRule,
+            message: gate.message,
+          };
+          finalResult = { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
+          return finalResult;
         }
-      } finally {
-        policyKernel.close();
+        return fail(browserFailure(
+          gate.code,
+          'policy',
+          gate.message,
+          'human',
+          'Obtain a fresh approval via aap_resume or local CLI and retry with the new approvalId.',
+        ));
       }
     }
     signal.throwIfAborted();

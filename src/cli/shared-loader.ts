@@ -82,14 +82,32 @@ export interface TraceIndexModule {
   }): Promise<{ total: number; entries: T[] }>;
 }
 
+export interface GatewayAuthModule {
+  probeL2Gateway(opts?: { gatewayUrl?: string; timeoutMs?: number }): Promise<{
+    available: boolean;
+    host?: string;
+    port?: number;
+    gatewayUrl: string;
+    reason?: string;
+  }>;
+}
+
 export interface StateKernelModule {
   openStateKernel(opts?: { env?: NodeJS.ProcessEnv }): {
     inspectHealth(): { ok: boolean; dbPath: string; tableCount: number; maxTables: number; recoveredFromCorruption: boolean };
+    getApprovalPolicyMode(env?: NodeJS.ProcessEnv): 'standard' | 'strict';
+    setApprovalPolicyMode(mode: 'standard' | 'strict'): 'standard' | 'strict';
+    decideApproval(
+      approvalId: string,
+      decision: 'approve_once' | 'completed_by_human' | 'reject',
+      opts?: { actor?: string; env?: NodeJS.ProcessEnv },
+    ): { ok: boolean; code?: string; message?: string; approval?: Record<string, unknown> };
     listRecipes(opts?: { domain?: string }): Array<{
       name: string;
       domain: string;
       description: string;
       version: number;
+      requiredParams?: string[];
       successCount: number;
       failureStreak: number;
       disabled: boolean;
@@ -116,4 +134,13 @@ export interface StateKernelModule {
     close(): void;
   };
   compileRecipeFromTraceEvents(events: unknown[], opts?: { domain?: string }): unknown[];
+  compileRecipeArtifactFromTraceEvents(events: unknown[], opts?: { domain?: string }): {
+    domain: string;
+    startUrl?: string;
+    steps: unknown[];
+    assertions: unknown[];
+    requiredParams: string[];
+    paramsSchema: Record<string, unknown>;
+    warnings: string[];
+  };
 }

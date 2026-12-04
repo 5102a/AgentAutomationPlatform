@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { normalizeClipRect } from './screencast-recorder.mjs';
+import { sanitizeReplayUrl } from '../shared/recipe-compiler.mjs';
 import { transcodePngBufferToJpeg } from '../shared/video-encoder.mjs';
 import {
   ANNOTATE_CONTAINER_ID,
@@ -62,6 +63,38 @@ const MAX_INLINE_PNG_PREVIEW_BYTES = 220_000;
  * 截图能力整个失效，而错误信息只说"未定义"，很难联想到作用域。
  * 它必须和 captureRawImage 处在同一个闭包里。
  */
+/**
+ * 在页面内根据 XPath 提取唯一稳定 CSS 选择器与字段提示（供 Trace → Recipe 编译器生成确定性 browser_batch）。
+ */
+function extractStableCssSelectorByXPath(xp) {
+  try {
+    const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    if (!el || el.nodeType !== 1) return null;
+    const tag = String(el.tagName || '').toLowerCase();
+    const esc = value => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+      ? CSS.escape(value)
+      : String(value).replace(/["\\]/g, '\\$&'));
+    const isUnique = sel => {
+      try { return document.querySelectorAll(sel).length === 1; } catch { return false; }
+    };
+    const candidates = [];
+    const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
+    if (testId) candidates.push(`[data-testid="${esc(testId)}"]`, `[data-test="${esc(testId)}"]`);
+    if (el.id && !/^\d/.test(el.id) && el.id.length <= 80) candidates.push(`#${esc(el.id)}`);
+    const nameAttr = el.getAttribute('name');
+    if (nameAttr) candidates.push(`${tag}[name="${esc(nameAttr)}"]`);
+    const ariaLabel = el.getAttribute('aria-label');
+    if (ariaLabel && ariaLabel.length <= 60) candidates.push(`${tag}[aria-label="${esc(ariaLabel)}"]`);
+    const placeholder = el.getAttribute('placeholder');
+    if (placeholder && placeholder.length <= 60) candidates.push(`${tag}[placeholder="${esc(placeholder)}"]`);
+    const selector = candidates.find(isUnique) || null;
+    const fieldHint = nameAttr || testId || el.id || ariaLabel || placeholder || '';
+    return selector ? { selector, ...(fieldHint ? { fieldHint: fieldHint.slice(0, 60) } : {}) } : null;
+  } catch {
+    return null;
+  }
+}
+
 export function createStagehandPairedBrowser(config, signal) {
   const server = new McpServer({ name: 'paired-stagehand', version: '1.0.0' });
   const text = message => ({ content: [{ type: 'text', text: message }] });
@@ -285,8 +318,26 @@ export function createStagehandPairedBrowser(config, signal) {
       const batchSignal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
       if (steps.some(step => step.op !== 'read')) latest = undefined;
       try {
-        const result = await runBrowserBatch(page, steps, preUrl, batchSignal);
+        const result = await runBrowserBatch(page, steps, preUrl, batchSignal, {
+          onStep: async ({ stepIndex, step, ok, text: readText, error }) => {
+            await config.trace?.record('batch_step', {
+              step: stepIndex,
+              ok,
+              stepSpec: {
+                op: step.op,
+                selector: step.selector,
+                ...(step.waitForNavigation ? { waitForNavigation: true } : {}),
+                ...(step.op === 'read' && step.text !== undefined ? { text: step.text } : {}),
+              },
+              ...(step.op === 'fill' || step.op === 'select' ? { hasValue: true } : {}),
+              ...(typeof readText === 'string' ? { readText: readText.slice(0, 120) } : {}),
+              ...(error ? { error: String(error).slice(0, 200) } : {}),
+            }).catch(() => {});
+          },
+        });
         setPostUrl(result.url);
+        const cleanPost = sanitizeReplayUrl(result.url);
+        if (cleanPost) await config.trace?.record('page_navigated', { url: cleanPost }).catch(() => {});
         return text(JSON.stringify(result));
       } catch (error) {
         if (!error.batch) throw error;
@@ -784,6 +835,8 @@ export function createStagehandPairedBrowser(config, signal) {
       const navigationWaitMs = Math.round(performance.now() - tNavigation);
       if (wait !== undefined) await executeWaitCondition(page, wait);
       const snap = await takeSnapshot(page);
+      const cleanNavUrl = sanitizeReplayUrl(snap.url);
+      if (cleanNavUrl) await config.trace?.record('page_navigated', { url: cleanNavUrl }).catch(() => {});
       const sideEvents = await formatRecentSideEvents();
       toolTimings.push({ tool: 'run', mode: `${follow === undefined ? 'url' : 'follow'}${wait ? '+wait' : ''}`, totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms, snapshotChars: snap.formattedTree.length, navigationWaitMs });
       return text(`${budgetWarningPrefix()}${sideEvents}Navigated to ${snap.url}${wait ? ' (wait satisfied)' : ''}\n\n${snap.formattedTree}`);
@@ -900,6 +953,9 @@ export function createStagehandPairedBrowser(config, signal) {
         await new Promise(r => setTimeout(r, 40));
         await recording.captureKeyframe(page, 'pre');
       }
+      const replayableMeta = config.trace && ['click', 'fill', 'select'].includes(action.op)
+        ? await page.evaluate(extractStableCssSelectorByXPath, xpath).catch(() => null)
+        : null;
       const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
         randomUUID(), selector => page.deepLocator(selector));
       if (outcome === 'stale' || outcome === 'partial') {
@@ -932,7 +988,18 @@ export function createStagehandPairedBrowser(config, signal) {
       const tNavigation = performance.now();
       const navigated = await waitForPairedNavigation(page, startPageUrl, expectLink, config.origins, signal);
       navigationWaitMs += Math.round(performance.now() - tNavigation);
+      if (replayableMeta?.selector) {
+        await config.trace?.record('replayable_step', {
+          op: action.op,
+          selector: replayableMeta.selector,
+          ...(replayableMeta.fieldHint ? { fieldHint: replayableMeta.fieldHint } : {}),
+          ...(navigated ? { waitForNavigation: true } : {}),
+          ok: true,
+        }).catch(() => {});
+      }
       if (navigated) {
+        const postNavUrl = sanitizeReplayUrl(await currentUrl(page).catch(() => ''));
+        if (postNavUrl) await config.trace?.record('page_navigated', { url: postNavUrl }).catch(() => {});
         navigatedMidBatch = i < actions.length - 1;
         break;
       }
@@ -984,6 +1051,8 @@ export function createStagehandPairedBrowser(config, signal) {
       await recording.start(page).catch(() => {});
     }
     const snap = await takeSnapshot(page, false, initialUrl);
+    const cleanInitUrl = sanitizeReplayUrl(snap.url);
+    if (cleanInitUrl) await config.trace?.record('page_navigated', { url: cleanInitUrl }).catch(() => {});
     toolTimings.push({ tool: 'preflight_snapshot', totalMs: snap.ms, snapshotChars: snap.formattedTree.length });
     return { url: snap.url, formattedTree: snap.formattedTree };
   }

@@ -8,7 +8,7 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
 
 1. **L0 永不断连边界层**：
    - [mcp/supervisor.mjs](../mcp/supervisor.mjs)：按需 stdio 监督器，监控 `.generation` 与 `mcp/shared/`，热切升级零断连，新版握手失败或 60s 内连续崩溃 3 次自动拉黑并回滚上一稳定版。
-   - [mcp/hub.mjs](../mcp/hub.mjs)：统一精简外骨骼 MCP 入口（`aap`），纯 `node:*` 零第三方依赖，仅暴露 10 个核心工具（`<4KB` Schema，45ms 冷启动），按需直通 Browser/Desktop/配方/安全护栏。
+   - [mcp/hub.mjs](../mcp/hub.mjs)：统一精简外骨骼 MCP 入口（`aap`），纯 `node:*` 零第三方依赖，仅暴露 11 个核心工具（`<5KB` Schema，45ms 冷启动），支持纯 MCP 配方编译沉淀、progress/cancel 透明透传、动态超时与无状态 MCP Elicitation 人机确认。
    - [src/cli/index.ts](../src/cli/index.ts)：极简纯本机 CLI（6 个命令域：`mcp`、`doctor`、`update`、`recipe`、`trace`、`version`）。
 2. **平面一：无状态执行平面（Crash-Only · 原生多并发）**：
    - 隔离无头浏览器只读提取、确定性批处理（`browser_batch` / `desktop_batch`）、安全护栏纯函数、无还原窗桌面只读感知、VLM 推理与媒体转码。
@@ -27,7 +27,7 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
 | [mcp/hub.mjs](../mcp/hub.mjs) | 统一精简外骨骼 MCP 入口（`aap`） | 纯 `node:*` 零第三方依赖 |
 | [mcp/supervisor.mjs](../mcp/supervisor.mjs) | MCP 零断连热重载与自动回滚监督器 | 纯 `node:*` |
 | [mcp/catalog.mjs](../mcp/catalog.mjs)、[mcp/clients.mjs](../mcp/clients.mjs) | 本机 MCP 发现与 6 类宿主客户端配置注册 | 纯 `node:*` |
-| [mcp/shared/](../mcp/shared/) | `aap-paths`、`state-kernel`、`cross-process-lease`、`atomic-fs`、`artifact-gc`、`messages-client`、`trace-index`、`video-encoder` | 纯 `node:*`（`check-harness` 强制） |
+| [mcp/shared/](../mcp/shared/) | `aap-paths`、`state-kernel`、`recipe-compiler`、`cross-process-lease`、`atomic-fs`、`artifact-gc`、`messages-client`、`gateway-auth`、`trace-index`、`video-encoder` | 纯 `node:*`（`check-harness` 强制） |
 | [mcp/browser_task/](../mcp/browser_task/) | Browser Use MCP、MV3 Chrome 扩展、Native Host 与 65 题 Benchmark | 独立子目录按需安装 |
 | [mcp/computer_use/](../mcp/computer_use/) | Computer Use MCP、Win C# Helper / macOS Helper 与 65 题 Benchmark | 独立子目录按需安装 |
 | [src/cli/](../src/cli/) | 极简本机 CLI、热更新引擎、体检自愈、配方与 Trace 分析 | 纯 `node:*` 且总行数 `<= 3,800` |

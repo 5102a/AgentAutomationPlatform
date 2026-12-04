@@ -1,8 +1,21 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync, mkdirSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveAapStateDbPath } from './aap-paths.mjs';
+import {
+  compileRecipeArtifactFromTraceEvents,
+  evaluateRecipeAssertions,
+  extractRecipePlaceholders,
+  sanitizeReplayUrl,
+} from './recipe-compiler.mjs';
+
+export {
+  compileRecipeArtifactFromTraceEvents,
+  evaluateRecipeAssertions,
+  extractRecipePlaceholders,
+  sanitizeReplayUrl,
+};
 
 export const STATE_KERNEL_SCHEMA_VERSION = 1;
 export const STATE_KERNEL_MIN_READER_VERSION = 1;
@@ -182,38 +195,25 @@ export function renderRecipeSteps(steps, params = {}) {
 }
 
 /**
+ * 计算待执行动作的确定性绑定指纹，防止审批票据被复用或篡改执行其他目标。
+ */
+export function computeActionFingerprint({ domain = '', target = '', text = '', steps, goal = '' } = {}) {
+  const canonical = JSON.stringify({
+    domain: String(domain || ''),
+    target: String(target || ''),
+    ...(steps !== undefined ? { steps } : {}),
+    ...(goal ? { goal: String(goal) } : {}),
+    ...(text && !goal && steps === undefined ? { text: String(text) } : {}),
+  });
+  return `act_${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16)}`;
+}
+
+/**
  * 从脱敏 Trace 事件流中提炼可确定性回放的 Recipe 步骤（支持 browser / desktop）。
+ * 保留数组返回口径向后兼容；完整产物（含 paramsSchema / assertions / warnings）请使用 compileRecipeArtifactFromTraceEvents。
  */
 export function compileRecipeFromTraceEvents(events, { domain = 'desktop' } = {}) {
-  const steps = [];
-  if (domain === 'desktop') {
-    for (const ev of events) {
-      if (ev?.event !== 'action' && ev?.event !== 'batch_step' && ev?.event !== 'atomic_action') continue;
-      if (ev.ok === false) continue;
-      const action = ev.action;
-      if (!action || ['wait_for_visual'].includes(action)) continue;
-      const step = { action };
-      if (typeof ev.x === 'number' && typeof ev.y === 'number') { step.x = ev.x; step.y = ev.y; }
-      if (ev.elementId) step.elementId = ev.elementId;
-      if (Array.isArray(ev.keys)) step.keys = ev.keys;
-      if (ev.key) step.key = ev.key;
-      if (typeof ev.durationMs === 'number' && action === 'key_hold') step.durationMs = ev.durationMs;
-      if (ev.useScanCode === true) step.useScanCode = true;
-      if (ev.appName) step.appName = ev.appName;
-      if (action === 'type_text') step.text = '{{text}}';
-      if (action === 'ax_set_value') step.text = '{{value}}';
-      steps.push(step);
-    }
-  } else {
-    for (const ev of events) {
-      if (ev?.event === 'batch_step' && ev.ok !== false && ev.stepSpec) {
-        steps.push(ev.stepSpec);
-      } else if (ev?.event === 'page_navigated' && typeof ev.url === 'string') {
-        steps.push({ op: 'goto', url: ev.url });
-      }
-    }
-  }
-  return steps;
+  return compileRecipeArtifactFromTraceEvents(events, { domain }).steps;
 }
 
 export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
@@ -325,14 +325,64 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     UPDATE approvals SET status = 'consumed', decided_at = COALESCE(decided_at, ?) WHERE approval_id = ? AND status = 'approved'
   `);
 
-  function issueApproval({ operationId, kind = 'sensitive_action', actionSummary, snapshotHash = '', screenshotPath = '', ttlMs = 15 * 60_000 }) {
+  function getApprovalPolicyMode(overrideEnv = env) {
+    const envMode = String(overrideEnv?.AAP_APPROVAL_MODE || '').trim().toLowerCase();
+    if (envMode === 'strict' || envMode === 'standard') return envMode;
+    const row = db.prepare('SELECT value_json FROM kv_meta WHERE key = ?').get('approval_policy_mode');
+    if (row) {
+      try {
+        const parsed = JSON.parse(row.value_json);
+        if (parsed === 'strict' || parsed === 'standard') return parsed;
+      } catch {}
+    }
+    return 'standard';
+  }
+
+  function setApprovalPolicyMode(mode) {
+    if (mode !== 'standard' && mode !== 'strict') {
+      throw Object.assign(new Error(`Invalid approval policy mode: "${mode}". Use "standard" or "strict".`), { code: 'INVALID_POLICY_MODE' });
+    }
+    db.prepare(`
+      INSERT INTO kv_meta(key, value_json, updated_at) VALUES ('approval_policy_mode', ?, ?)
+      ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at
+    `).run(JSON.stringify(mode), Date.now());
+    return mode;
+  }
+
+  function issueApproval({
+    operationId,
+    kind = 'sensitive_action',
+    actionSummary,
+    snapshotHash = '',
+    actionHash = '',
+    screenshotPath = '',
+    riskLevel = '',
+    requireHumanChannel = false,
+    ttlMs = 15 * 60_000,
+  }) {
     const approvalId = `apr_${randomUUID().replace(/-/g, '').slice(0, 12)}`;
     const now = Date.now();
-    stmtInsertApr.run(approvalId, operationId, kind, String(actionSummary || '').slice(0, 300), snapshotHash, screenshotPath, now + Math.max(5_000, ttlMs), now);
+    const effectiveHash = snapshotHash || actionHash || '';
+    const effectiveKind = (requireHumanChannel || riskLevel === 'critical') && !String(kind).includes(':human')
+      ? `${kind}:human`
+      : String(kind);
+    stmtInsertApr.run(approvalId, operationId, effectiveKind, String(actionSummary || '').slice(0, 300), effectiveHash, screenshotPath, now + Math.max(5_000, ttlMs), now);
     return formatApproval(stmtGetApr.get(approvalId));
   }
 
-  function decideApproval(approvalId, decision, { nowMs = Date.now() } = {}) {
+  function getApproval(approvalId) {
+    const row = stmtGetApr.get(approvalId);
+    return row ? formatApproval(row) : null;
+  }
+
+  function listApprovals({ status, limit = 30 } = {}) {
+    const rows = status
+      ? db.prepare('SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, limit)
+      : db.prepare('SELECT * FROM approvals ORDER BY created_at DESC LIMIT ?').all(limit);
+    return rows.map(formatApproval);
+  }
+
+  function decideApproval(approvalId, decision, { nowMs = Date.now(), actor = 'agent', env: overrideEnv } = {}) {
     const row = stmtGetApr.get(approvalId);
     if (!row) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
     if (row.status !== 'pending') {
@@ -342,17 +392,29 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       db.prepare("UPDATE approvals SET status = 'expired' WHERE approval_id = ? AND status = 'pending'").run(approvalId);
       return { ok: false, code: 'APPROVAL_EXPIRED', approval: formatApproval(stmtGetApr.get(approvalId)) };
     }
-    const nextStatus = (decision === 'approve_once' || decision === 'completed_by_human') ? 'approved' : 'rejected';
+    const isApproving = decision === 'approve_once' || decision === 'completed_by_human';
+    const mode = getApprovalPolicyMode(overrideEnv ?? env ?? process.env);
+    const requiresHuman = String(row.kind || '').includes(':human') || mode === 'strict';
+    if (isApproving && requiresHuman && actor === 'agent') {
+      return {
+        ok: false,
+        code: 'HUMAN_CHANNEL_REQUIRED',
+        message: `Approval ${approvalId} requires human confirmation via host MCP elicitation or local CLI ("aap recipe approve ${approvalId}"). Self-approval by the agent is blocked to prevent prompt injection.`,
+        approval: formatApproval(row),
+      };
+    }
+    const nextStatus = isApproving ? 'approved' : 'rejected';
     stmtDecideApr.run(nextStatus, decision, nowMs, approvalId);
-    return { ok: true, approval: formatApproval(stmtGetApr.get(approvalId)) };
+    return { ok: true, actor, approval: formatApproval(stmtGetApr.get(approvalId)) };
   }
 
-  function verifyAndConsumeApproval({ operationId, approvalId, currentSnapshotHash = '', nowMs = Date.now() }) {
+  function verifyAndConsumeApproval({ operationId, approvalId, currentSnapshotHash = '', expectedActionHash = '', nowMs = Date.now() }) {
     const row = stmtGetApr.get(approvalId);
     if (!row || row.operation_id !== operationId) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
     if (nowMs > row.expires_at) return { ok: false, code: 'APPROVAL_EXPIRED' };
     if (row.status !== 'approved') return { ok: false, code: `APPROVAL_NOT_APPROVED:${row.status}`, approval: formatApproval(row) };
-    if (row.snapshot_hash && currentSnapshotHash && row.snapshot_hash !== currentSnapshotHash) {
+    const candidateHash = currentSnapshotHash || expectedActionHash || '';
+    if (row.snapshot_hash && candidateHash && row.snapshot_hash !== candidateHash) {
       return { ok: false, code: 'TARGET_SNAPSHOT_DRIFTED', approval: formatApproval(row) };
     }
     const res = stmtConsumeApr.run(nowMs, approvalId);
@@ -405,12 +467,13 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     if (!Array.isArray(steps) || steps.length === 0) {
       throw Object.assign(new Error('Recipe steps must be a non-empty array.'), { code: 'INVALID_RECIPE_STEPS' });
     }
+    const { paramsSchema: mergedSchema } = extractRecipePlaceholders(steps, paramsSchema);
     const now = Date.now();
     stmtSaveRecipe.run(
       cleanName,
       domain,
       String(description).slice(0, 300),
-      JSON.stringify(paramsSchema),
+      JSON.stringify(mergedSchema),
       JSON.stringify(steps),
       JSON.stringify(assertions),
       now,
@@ -450,12 +513,16 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   }
 
   function formatRecipe(row) {
+    const steps = JSON.parse(row.steps_json || '[]');
+    const storedSchema = JSON.parse(row.params_schema_json || '{}');
+    const { requiredParams, paramsSchema } = extractRecipePlaceholders(steps, storedSchema);
     return {
       name: row.name,
       domain: row.domain,
       description: row.description,
-      paramsSchema: JSON.parse(row.params_schema_json || '{}'),
-      steps: JSON.parse(row.steps_json || '[]'),
+      requiredParams,
+      paramsSchema,
+      steps,
       assertions: JSON.parse(row.assertions_json || '[]'),
       version: row.version,
       successCount: row.success_count,
@@ -529,7 +596,11 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     transitionOperation,
     upsertOperation,
     getOperation,
+    getApprovalPolicyMode,
+    setApprovalPolicyMode,
     issueApproval,
+    getApproval,
+    listApprovals,
     decideApproval,
     verifyAndConsumeApproval,
     saveRecipe,
@@ -543,4 +614,85 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     inspectHealth,
     close: () => { try { db.close(); } catch {} },
   };
+}
+
+/**
+ * 统一跨端高危策略门禁（Browser / Desktop 共享，单一裁决点）：
+ * - 命中 policy_rules 时签发绑定 actionHash 的重入审批票据；
+ * - 携带 approvalId 重入时校验 actionHash 防篡改并一次性核销；
+ * - 严格模式或 critical 规则自动标记 requiresHumanChannel，配合 Elicitation 或本地 CLI 防自批。
+ */
+export function evaluatePolicyGate({
+  domain,
+  text,
+  target = '',
+  goal = '',
+  steps,
+  operationId,
+  approvalId,
+  actionSummary,
+  kind = 'policy_guard',
+  env = process.env,
+  dbPath,
+  kernel: externalKernel,
+} = {}) {
+  const kernel = externalKernel ?? openStateKernel({ ...(dbPath ? { dbPath } : {}), env });
+  try {
+    const policyText = text ?? (steps !== undefined ? JSON.stringify(steps) : goal);
+    const policy = kernel.evaluatePolicy(domain, policyText);
+    if (policy.action !== 'require_approval' && policy.action !== 'require_human_approval') {
+      return { allowed: true };
+    }
+    const opId = operationId || `op_${Date.now()}`;
+    const actionHash = computeActionFingerprint({ domain, target, goal, steps, text: policyText });
+    const riskLevel = policy.matchedRule?.riskLevel || 'high';
+    const requireHumanChannel = policy.action === 'require_human_approval'
+      || riskLevel === 'critical'
+      || kernel.getApprovalPolicyMode(env) === 'strict';
+    if (approvalId) {
+      const verified = kernel.verifyAndConsumeApproval({
+        operationId: opId,
+        approvalId,
+        expectedActionHash: actionHash,
+      });
+      if (!verified.ok) {
+        return {
+          allowed: false,
+          code: verified.code,
+          operationId: opId,
+          approvalId,
+          actionHash,
+          message: verified.code === 'TARGET_SNAPSHOT_DRIFTED'
+            ? `Approval ${approvalId} does not match the current action payload (action fingerprint drifted). Request a fresh approval.`
+            : `Approval check failed for ${opId} (${verified.code}).`,
+        };
+      }
+      return { allowed: true, operationId: opId, approvalId, actionHash };
+    }
+    const summary = actionSummary
+      || `${policy.matchedRule?.description || `高危${domain}操作`}: ${String(goal || policyText || domain).slice(0, 180)}`;
+    const ticket = kernel.issueApproval({
+      operationId: opId,
+      kind,
+      actionSummary: summary,
+      actionHash,
+      riskLevel,
+      requireHumanChannel,
+    });
+    return {
+      allowed: false,
+      approvalRequired: true,
+      operationId: opId,
+      approvalId: ticket.approvalId,
+      actionHash,
+      riskLevel,
+      requiresHumanChannel: requireHumanChannel,
+      matchedRule: policy.matchedRule,
+      message: requireHumanChannel
+        ? `Action intercepted by high-risk safety policy. Confirm via host elicitation or run "aap recipe approve ${ticket.approvalId}", then retry with approvalId.`
+        : 'Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with approvalId.',
+    };
+  } finally {
+    if (!externalKernel) kernel.close();
+  }
 }

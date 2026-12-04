@@ -37,9 +37,15 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { registerDirectBrowserTools } from './direct-tools.mjs';
 import { resolveBrowserConfigPath } from '../shared/aap-paths.mjs';
-import { resolveSharedGatewayAuthToken } from '../shared/gateway-auth.mjs';
+import {
+  isGatewayUnavailableError,
+  L2_GATEWAY_FALLBACK_RECOVERY,
+  resolveSharedGatewayAuthToken,
+} from '../shared/gateway-auth.mjs';
 import { destroySharedMessageAgents } from '../shared/messages-client.mjs';
+import { computeActionFingerprint, openStateKernel } from '../shared/state-kernel.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
+import { buildDryRunMockRoutes, extractDryRunIntercepts } from './web-dry-run.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = resolveBrowserConfigPath(process.env);
@@ -200,7 +206,8 @@ server.registerTool('browser_task', {
       id: z.string().min(1).max(120).regex(/^[A-Za-z0-9_.:-]+$/u).describe('Stable business operation ID. Reuse this ID, goal and target on recovery. Do not put credentials in this field.'),
       statusUrl: startUrl.optional().describe('Optional same-origin authoritative GET JSON status for this ID. Return {operationId,state} with state applied, not_applied, or unknown.'),
     }).optional().describe('Protect a single consequential business operation across retries and MCP restarts.'),
-    approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID issued when a safety policy intercepts a high-risk operation.'),
+    approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID issued when a safety policy or dryRun intercepts a high-risk operation.'),
+    dryRun: z.boolean().optional().describe('Intercept outgoing POST/PUT/PATCH/DELETE network writes via CDP Fetch and return a redacted diff + approval ticket before allowing real remote mutations (paired Chrome only).'),
     parallel: z.strictObject({
       instances: z.number().int().min(1).max(3),
       strategy: z.enum(['auto', 'race', 'verify', 'merge']).default('merge').describe('merge (default) runs all replicas independently, early-exits on majority consensus, or synthesizes the best/merged result from all successful replicas and partial findings. auto hedges a stalled read, or requires a majority for mixed preparation. race returns the first completed replica. verify requires a strict majority.'),
@@ -418,7 +425,7 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
@@ -527,9 +534,12 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     if (!selected && (foreground || keepOpen)) throw new Error('Viewing or keeping a task tab requires an already paired Chrome Profile. Isolated sessions run headlessly.');
     if (selected && selected.transport !== 'stagehand-native') throw new Error('Background automation requires AAP Stagehand Runtime pairing for this Chrome Profile.');
     const effectiveForeground = foreground || guideMode === 'copilot';
+    const effectiveMockRoutes = dryRun && selected
+      ? buildDryRunMockRoutes({ existingMockRoutes: mockRoutes })
+      : mockRoutes;
     const existing = selected ? {
       name: selected.name, profileDirectoryName: selected.profileDirectoryName, origins: selected.origins, startUrl,
-      configFile, keepOpen, guard, allowBatch,
+      configFile, keepOpen, guard, trace, allowBatch,
       deadlineAt: startedAt + budget.budgetMs,
       budgetMs: budget.budgetMs,
       screenshotDir: resolvedScreenshotDir,
@@ -543,7 +553,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       ...(colorScheme && { colorScheme }),
       ...(laneHeaders && { laneHeaders }),
       ...(laneUrlPrefixes && { laneUrlPrefixes }),
-      ...(mockRoutes && { mockRoutes }),
+      ...(effectiveMockRoutes && { mockRoutes: effectiveMockRoutes }),
     } : null;
     await notify(existing ? 'Connecting to Chrome provider ' + existing.name : 'Starting a headless Chrome session');
     if (existing) {
@@ -685,6 +695,56 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const tabCleanup = await browser.finish();
     const tabCleanupMs = Math.round(performance.now() - tCleanup);
     const recording = browser.recording?.() ?? null;
+    const interceptedRequests = dryRun ? extractDryRunIntercepts(diagnostics) : [];
+    if (dryRun && interceptedRequests.length > 0) {
+      const opId = operation?.id || `op_${Date.now()}`;
+      const actionHash = computeActionFingerprint({ domain: 'browser', target: startUrl, goal });
+      const kernel = openStateKernel({ env: process.env });
+      let ticket;
+      let requiresHumanChannel = false;
+      try {
+        requiresHumanChannel = kernel.getApprovalPolicyMode(process.env) === 'strict';
+        ticket = kernel.issueApproval({
+          operationId: opId,
+          kind: 'dry_run_guard',
+          actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}`).join(', ')}`,
+          actionHash,
+          riskLevel: 'high',
+          requireHumanChannel: requiresHumanChannel,
+        });
+      } finally {
+        kernel.close();
+      }
+      const dryRunPayload = {
+        status: 'approval_required',
+        dryRun: true,
+        ...(trace && { traceId: trace.id }),
+        operationId: opId,
+        approvalId: ticket.approvalId,
+        actionHash,
+        requiresHumanChannel,
+        interceptedRequests,
+        answer,
+        sources: [...browserSources],
+        tabCleanup,
+        elapsedMs: Math.round(performance.now() - started),
+        message: 'Web Dry-Run intercepted outgoing write request(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operation.id and approvalId.',
+      };
+      await trace?.record('task_completed', { browserActions: actions, dryRun: true, interceptedCount: interceptedRequests.length, elapsedMs: dryRunPayload.elapsedMs, tabCleanup: tabCleanup?.status }).catch(() => {});
+      if (trace) {
+        await appendBrowserTraceIndex(recoveryRoot, {
+          traceId: trace.id,
+          tool: 'browser_task',
+          ok: true,
+          elapsedMs: dryRunPayload.elapsedMs,
+          provider: existing?.name ?? 'isolated',
+          url: safeTraceUrl(preflight?.url ?? startUrl),
+          browserActions: actions,
+        }).catch(() => {});
+        trace.markIndexed?.();
+      }
+      return { content: [{ type: 'text', text: JSON.stringify(dryRunPayload) }], structuredContent: dryRunPayload };
+    }
     const readOnlyCompleted = parsedOutput.completed === true
       || (parsedOutput.completed !== false && !blocked && hasNonEmptyAnswer);
     const output = {
@@ -781,6 +841,16 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         'human', 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.')
       : blocked ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
         'human', gateMessages[blocked])
+      : !signal.aborted && (stage === 'gateway' || isGatewayUnavailableError(error))
+        ? {
+            ...browserFailure(
+              'L2_GATEWAY_UNAVAILABLE',
+              'gateway',
+              message || 'Internal L2 model gateway is unavailable.',
+              L2_GATEWAY_FALLBACK_RECOVERY.mode,
+              L2_GATEWAY_FALLBACK_RECOVERY.action,
+            ),
+          }
       : auth ? browserFailure('AUTH_OR_PROFILE_REQUIRED', stage, 'The browser or model session requires login, valid credentials or pairing.',
         'human', 'Check the selected Profile, site login and provider credentials. Resume after restoring the required access.')
         : turnsExhausted && !signal.aborted

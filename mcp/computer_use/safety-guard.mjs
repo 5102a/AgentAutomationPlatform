@@ -1,47 +1,29 @@
-import { openStateKernel } from '../shared/state-kernel.mjs';
+import { evaluatePolicyGate, openStateKernel } from '../shared/state-kernel.mjs';
 
 export const HUMAN_INTERRUPT_THRESHOLD_PX = 40;
 
 /**
- * 基于单文件 SQLite 状态内核（state/aap.db）执行桌面高危写操作策略评估与重入式审批核销。
+ * 基于单文件 SQLite 状态内核（state/aap.db）执行桌面高危写操作策略评估与重入式审批核销（统一委托 state-kernel.evaluatePolicyGate）。
  */
-export function evaluateDesktopPolicyGate({ text, operationId, approvalId, env = process.env } = {}) {
-  const kernel = openStateKernel({ env });
-  try {
-    const policy = kernel.evaluatePolicy('desktop', text);
-    if (policy.action !== 'require_approval') {
-      return { allowed: true };
-    }
-    const opId = operationId || `op_${Date.now()}`;
-    if (approvalId) {
-      const verified = kernel.verifyAndConsumeApproval({ operationId: opId, approvalId });
-      if (!verified.ok) {
-        return {
-          allowed: false,
-          code: verified.code,
-          operationId: opId,
-          approvalId,
-          message: `Approval check failed for ${opId} (${verified.code}).`,
-        };
-      }
-      return { allowed: true, operationId: opId, approvalId };
-    }
-    const ticket = kernel.issueApproval({
-      operationId: opId,
-      kind: 'policy_guard',
-      actionSummary: `${policy.matchedRule?.description || '高危桌面操作'}: ${String(text || '').slice(0, 200)}`,
-    });
-    return {
-      allowed: false,
-      approvalRequired: true,
-      operationId: opId,
-      approvalId: ticket.approvalId,
-      matchedRule: policy.matchedRule,
-      message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with approvalId.',
-    };
-  } finally {
-    kernel.close();
-  }
+export function evaluateDesktopPolicyGate({
+  text,
+  target = 'desktop',
+  goal = '',
+  steps,
+  operationId,
+  approvalId,
+  env = process.env,
+} = {}) {
+  return evaluatePolicyGate({
+    domain: 'desktop',
+    text,
+    target,
+    goal,
+    steps,
+    operationId,
+    approvalId,
+    env,
+  });
 }
 
 /**

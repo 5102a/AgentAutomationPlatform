@@ -9,6 +9,7 @@ import {
   loadSharedModule,
   type ArtifactGcModule,
   type CrossProcessLeaseModule,
+  type GatewayAuthModule,
   type StateKernelModule,
 } from '../shared-loader.ts';
 import {
@@ -266,6 +267,21 @@ export async function runDoctorChecks(
           ? `已清理 ${gcRes.deleted} 项过期产物（释放 ${mb} MB）`
           : `发现 ${gcRes.deleted} 项可回收过期产物（约 ${mb} MB${dryRun ? '，dry-run' : ''}）`),
       ...(!runGc && gcRes.deleted > 0 ? { fixHint: '运行 aap doctor --gc 或 aap doctor --fix 执行滚动清理' } : {}),
+    });
+  }
+
+  // 11. L2 内部小模型网关可达性（非阻断：无网关时 L0/L1 仍可零依赖运行）
+  const gwMod = await loadSharedModule<GatewayAuthModule>('gateway-auth.mjs', env).catch(() => null);
+  if (gwMod) {
+    const gatewayUrl = env.AAP_GATEWAY_URL || 'http://127.0.0.1:18082/v1/messages';
+    const gw = await gwMod.probeL2Gateway({ gatewayUrl }).catch(() => ({ available: false, gatewayUrl, reason: 'probe_error' }));
+    checks.push({
+      id: 'l2-gateway',
+      status: gw.available ? 'ok' : 'warn',
+      summary: gw.available
+        ? `L2 本地模型网关在线（${gw.gatewayUrl}）`
+        : 'L2 本地模型网关未运行（L0/L1 零模型工具与确定性 Recipe 仍完全可用）',
+      detail: gw.gatewayUrl,
     });
   }
 

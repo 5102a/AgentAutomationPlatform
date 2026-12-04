@@ -23,8 +23,9 @@ import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } 
 import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
-import { openStateKernel } from '../shared/state-kernel.mjs';
+import { computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
+import { buildDryRunMockRoutes, extractDryRunIntercepts } from './web-dry-run.mjs';
 
 const directWaitForSchema = z.strictObject({
   text: z.string().trim().min(1).max(200).optional().describe('Wait until this visible text appears on the page.'),
@@ -417,63 +418,110 @@ export function registerDirectBrowserTools({
     description: [
       'Execute up to 20 explicit CSS-selector steps in one paired Chrome tab, without an internal model.',
       'Use for known same-origin flows: click, fill a text field, select by value, and read or confirm visible text.',
-      'Use waitForNavigation on clicks expected to navigate. Steps stop at the first failure; an unknown effect must be reconciled before retry.',
-      'For consequential business submissions use browser_task with an operation ID and authoritative status URL.',
+      'Use waitForNavigation on clicks expected to navigate. Pass dryRun: true to intercept non-GET write requests and preview diffs before execution.',
+      'Steps stop at the first failure; an unknown effect must be reconciled before retry.',
     ].join(' '),
     inputSchema: {
       startUrl,
       provider: z.string().optional().describe('Configured paired Chrome profile.'),
       steps: browserBatchSteps,
-      operationId: z.string().max(120).optional().describe('Optional stable operation ID for policy approval binding.'),
-      approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy intercepts a high-risk batch.'),
+      operationId: z.string().max(120).optional().describe('Optional stable operation ID for side-effect ledger and policy approval binding.'),
+      approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy or dryRun intercepts a high-risk batch.'),
+      dryRun: z.boolean().optional().describe('Intercept outgoing POST/PUT/PATCH/DELETE network writes via CDP Fetch and return a redacted diff + approval ticket instead of mutating remote state.'),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, provider, steps, operationId, approvalId, timeoutMs = 15_000 }, extra) => {
+  }, async ({ startUrl: targetUrl, provider, steps, operationId, approvalId, dryRun = false, timeoutMs = 15_000 }, extra) => {
     const tool = 'browser_batch';
     const hasMutatingSteps = steps.some(step => step.op !== 'read');
-    if (hasMutatingSteps) {
-      const kernel = openStateKernel({ env: process.env });
-      try {
-        const policy = kernel.evaluatePolicy('browser', JSON.stringify(steps));
-        if (policy.action === 'require_approval') {
-          const opId = operationId || `op_${Date.now()}`;
-          if (approvalId) {
-            const verified = kernel.verifyAndConsumeApproval({ operationId: opId, approvalId });
-            if (!verified.ok) {
-              const payload = { ok: false, error: { code: verified.code, message: `Approval check failed for ${opId}.` }, operationId: opId, approvalId };
-              return { isError: true, structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
-            }
-          } else {
-            const ticket = kernel.issueApproval({
-              operationId: opId,
-              kind: 'policy_guard',
-              actionSummary: `${policy.matchedRule?.description || '高危浏览器批量操作'}: browser_batch`,
-            });
-            const payload = {
-              status: 'approval_required',
-              operationId: opId,
-              approvalId: ticket.approvalId,
-              matchedRule: policy.matchedRule,
-              message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with approvalId.',
-            };
-            return { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
-          }
+    const actionHash = computeActionFingerprint({ domain: 'browser', target: targetUrl, steps });
+
+    if (hasMutatingSteps && !dryRun) {
+      const gate = evaluatePolicyGate({
+        domain: 'browser',
+        text: JSON.stringify(steps),
+        target: targetUrl,
+        steps,
+        operationId,
+        approvalId,
+        actionSummary: `高危浏览器批量操作: browser_batch (${sanitizeReplayUrl(targetUrl) || targetUrl})`,
+        env: process.env,
+      });
+      if (!gate.allowed) {
+        if (gate.approvalRequired) {
+          const payload = {
+            status: 'approval_required',
+            operationId: gate.operationId,
+            approvalId: gate.approvalId,
+            actionHash: gate.actionHash,
+            riskLevel: gate.riskLevel,
+            requiresHumanChannel: gate.requiresHumanChannel,
+            matchedRule: gate.matchedRule,
+            message: gate.message,
+          };
+          return { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
         }
-      } finally {
-        kernel.close();
+        const payload = { ok: false, error: { code: gate.code, message: gate.message }, operationId: gate.operationId, approvalId };
+        return { isError: true, structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
+      }
+
+      if (operationId) {
+        const opKernel = openStateKernel({ env: process.env });
+        try {
+          const reserved = opKernel.reserveOperation({ operationId, domain: 'browser', target: targetUrl, bindingHash: actionHash });
+          if (!reserved.ok) {
+            const payload = {
+              ok: false,
+              error: { code: reserved.code, message: `Operation ${operationId} blocked (${reserved.code}).` },
+              operation: reserved.operation,
+            };
+            return { isError: true, structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
+          }
+          opKernel.transitionOperation(operationId, { state: 'dispatching', effect: 'unknown' });
+        } finally {
+          opKernel.close();
+        }
       }
     }
-    return withDirectPairedSession({
+
+    const dryRunRoutes = dryRun ? buildDryRunMockRoutes() : undefined;
+    const response = await withDirectPairedSession({
       toolName: tool,
       errorCode: 'BROWSER_BATCH_FAILED',
       startUrl: targetUrl,
       provider,
+      ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
       timeoutMs,
       extraSignal: extra.signal,
-      traceStartFields: { ops: steps.map(step => step.op) },
+      traceStartFields: { ops: steps.map(step => step.op), replayUrl: sanitizeReplayUrl(targetUrl), ...(dryRun ? { dryRun: true } : {}) },
       execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession, signal }) => {
+        const cleanStart = sanitizeReplayUrl(targetUrl);
+        if (cleanStart) {
+          await trace?.record('page_navigated', { url: cleanStart }).catch(() => {});
+        }
         const tBatch = performance.now();
-        const result = await runBrowserBatch(session.page, steps, targetUrl, signal);
+        const result = await runBrowserBatch(session.page, steps, targetUrl, signal, {
+          onStep: async ({ stepIndex, step, ok, text: readText, error }) => {
+            const sanitizedSpec = {
+              op: step.op,
+              selector: step.selector,
+              ...(step.waitForNavigation ? { waitForNavigation: true } : {}),
+              ...(step.op === 'read' && step.text !== undefined ? { text: step.text } : {}),
+            };
+            await trace?.record('batch_step', {
+              step: stepIndex,
+              ok,
+              stepSpec: sanitizedSpec,
+              ...(step.op === 'fill' || step.op === 'select' ? { hasValue: true } : {}),
+              ...(typeof readText === 'string' ? { readText: readText.slice(0, 120) } : {}),
+              ...(error ? { error: String(error).slice(0, 200) } : {}),
+            }).catch(() => {});
+          },
+        });
+        const cleanEnd = sanitizeReplayUrl(result.url);
+        if (cleanEnd && cleanEnd !== cleanStart) {
+          await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
+        }
+        const diagnostics = dryRun ? await session.getDiagnostics?.().catch(() => null) : null;
         const batchMs = Math.round(performance.now() - tBatch);
         const tFinish = performance.now();
         const tabCleanup = await closeSession();
@@ -483,14 +531,77 @@ export function registerDirectBrowserTools({
         const entry = {
           tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
         };
+        const interceptedRequests = dryRun ? extractDryRunIntercepts(diagnostics) : [];
+        if (dryRun && interceptedRequests.length > 0) {
+          const opId = operationId || `op_${Date.now()}`;
+          const kernel = openStateKernel({ env: process.env });
+          let ticket;
+          let requiresHumanChannel = false;
+          try {
+            requiresHumanChannel = kernel.getApprovalPolicyMode(process.env) === 'strict';
+            ticket = kernel.issueApproval({
+              operationId: opId,
+              kind: 'dry_run_guard',
+              actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}`).join(', ')}`,
+              actionHash,
+              riskLevel: 'high',
+              requireHumanChannel: requiresHumanChannel,
+            });
+          } finally {
+            kernel.close();
+          }
+          await trace?.record('task_completed', { ...entry, dryRun: true, interceptedCount: interceptedRequests.length, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
+          if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, traceId: trace.id, ok: true }).catch(() => {});
+          const payload = {
+            status: 'approval_required',
+            dryRun: true,
+            ...(trace && { traceId: trace.id }),
+            operationId: opId,
+            approvalId: ticket.approvalId,
+            actionHash,
+            requiresHumanChannel,
+            interceptedRequests,
+            provider: selected.name,
+            ...result,
+            tabCleanup,
+            elapsedMs,
+            timings,
+            message: 'Web Dry-Run intercepted outgoing write request(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operationId and approvalId.',
+          };
+          return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+        }
         await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
         if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, traceId: trace.id, ok: true }).catch(() => {});
         const output = {
-          ...(trace && { traceId: trace.id }), provider: selected.name, ...result, tabCleanup, elapsedMs, timings,
+          ...(trace && { traceId: trace.id }),
+          ...(operationId && hasMutatingSteps && !dryRun ? { operationId, effect: 'applied' } : {}),
+          ...(dryRun ? { dryRun: true, interceptedRequests: [] } : {}),
+          provider: selected.name,
+          ...result,
+          tabCleanup,
+          elapsedMs,
+          timings,
         };
         return { content: [{ type: 'text', text: JSON.stringify(output) }], structuredContent: output };
       },
     });
+
+    if (hasMutatingSteps && !dryRun && operationId) {
+      const sc = response?.structuredContent;
+      const nextEffect = sc?.effect ?? (response?.isError ? 'unknown' : 'applied');
+      const nextState = nextEffect === 'applied' ? 'applied' : (nextEffect === 'not_dispatched' ? 'not_dispatched' : 'unknown');
+      const opKernel = openStateKernel({ env: process.env });
+      try {
+        opKernel.transitionOperation(operationId, {
+          state: nextState,
+          effect: nextEffect,
+          ...(typeof sc?.traceId === 'string' ? { traceId: sc.traceId } : {}),
+        });
+      } finally {
+        opKernel.close();
+      }
+    }
+    return response;
   });
 
   server.registerTool('browser_inspect', {

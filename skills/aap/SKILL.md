@@ -16,12 +16,12 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 | 阶梯 | 工具 / 入口 | 适用场景 | 耗时与成本 |
 | --- | --- | --- | --- |
 | **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据、前端真机多态验收（支持 `mockRoutes` 与编号标注截图）、看桌面控件树与 OCR（不抢焦点） | < 1s / 0 模型 |
-| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap recipe` 命名配方 | 重复性表单/导出/巡检/原子操作：首错即停、本地校验，**不调内部 VLM** | < 2s / 0 模型 |
+| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 重复性表单/导出/巡检/原子操作：首错即停、后置断言校验、可选 `dryRun` 写预演，**不调内部 VLM** | < 2s / 0 模型 |
 | **L2 灵巧手**<br>（受控探索） | `browser_task` / `desktop_task` | 陌生页面或复杂多步视觉交互；便宜子循环吸收 DOM/视觉噪声，只回传浓缩结果与物理证据 | 5–30s / 小模型 |
 | **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、脱敏轨迹排障 | 实时 |
 
 **两种接入形态（均经 `supervisor.mjs` 零断连热重载）**：
-- **极简单入口（推荐低上下文税）**：`aap mcp install aap --client <claude|codex|all>`（指向 `mcp/hub.mjs`，仅 10 个核心工具、Schema < 4KB，低频参数经 `aap_discover` 按需拉取）。
+- **极简单入口（推荐低上下文税）**：`aap mcp install aap --client <claude|codex|all>`（指向 `mcp/hub.mjs`，仅 11 个核心工具、Schema < 5KB，低频参数与配方参数表经 `aap_discover` 按需拉取，实时透传进度与取消信号）。
 - **独立双肢体入口**：`aap mcp install --all --client all`（分别注册 `aap_browser_use` 与 `aap_computer_use`）。
 
 ---
@@ -29,9 +29,9 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 ## 二、安全护栏与人机接力铁律（严禁绕过）
 
 1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。一旦返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。
-2. **高危与人工拦截原地交权**：遇到 `approval_required`、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图与问题在原对话呈现给用户；用户确认或扫码后携原 `operationId` / `approvalId` 续跑，不另开审批台。
+2. **高危与人工拦截原地交权**：遇到 `approval_required`（含 `dryRun: true` 网络写预演 Diff）、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图/请求 Diff 与问题在原对话呈现给用户；支持 MCP Elicitation 的宿主将自动拉起原生确认弹窗，严格模式下由人类运行 `aap recipe approve <approvalId>` 核准后携原 `operationId` / `approvalId` 续跑（强制校验动作指纹防篡改），不另开审批台。
 3. **跨进程物理互斥**：多宿主并发操作桌面时由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。
-4. **重复活固化为配方**：同一套高价值网页/桌面步骤跑通后，用 `aap recipe save` 或 `aap recipe compile-from-trace <traceId> --name <name>` 沉淀为确定性配方，下次走 `browser_batch` / `desktop_batch` 秒级零幻觉回放（连续失败 3 次自动熔断回退探索）。
+4. **重复活固化为配方**：同一套高价值网页/桌面步骤跑通后，用纯 MCP 工具 `aap_recipe(op='compile_from_trace'|'save')` 或 CLI `aap recipe compile-from-trace <traceId> --name <name>` 自动提取参数占位符与后置断言沉淀为确定性配方，下次走 `browser_batch` / `desktop_batch` 秒级零幻觉回放（断言或执行连续失败 3 次自动熔断回退探索）。若环境未启动本机 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接用宿主大脑驱动 L0+L1 并编译为配方即可零依赖闭环。
 
 ---
 
@@ -41,4 +41,4 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 - **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检状态内核 `state/aap.db`、回收僵死锁、按配额滚动清理旧截图/成品录屏/过期 Trace，并重载在线 Chrome 扩展）。
 - **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。
 - **跨端 Trace 分析**：`aap trace list --json` / `aap trace analyze --by-version --json`（默认聚合 Browser + Desktop 全部轨迹）。
-- **配方、策略与版本**：`aap recipe list|show|save|compile-from-trace|remove|policies --json`；`aap version --json`。
+- **配方、审批与版本**：`aap recipe list|show|save|compile-from-trace|remove|policies|approve|policy-mode --json`；`aap version --json`。

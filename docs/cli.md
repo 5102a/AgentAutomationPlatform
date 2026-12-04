@@ -19,7 +19,7 @@ aap mcp install --all --client <Agent|all> [--json]
 aap mcp serve <名称>
 ```
 
-- `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（10 核心工具 / `<4KB` Schema，按需显式安装）。
+- `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（11 核心工具 / `<5KB` Schema，含 `aap_recipe` 纯 MCP 配方闭环、progress/cancel 透传与无状态 Elicitation，按需显式安装）。
 - `--all` 安装标准双肢体 `aap_browser_use` 与 `aap_computer_use`。
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
 
@@ -36,7 +36,8 @@ aap doctor [--fix] [--gc] [--dry-run] [--json]
 4. Windows `aap-desktop-helper.exe` 可用性与 GitHub Releases 凭据链；
 5. 状态内核 `~/.local/share/aap/state/aap.db` 健康与表数红线（≤5 表）；
 6. 跨进程僵死锁扫描与自动回收（`--fix`）；
-7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）。
+7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）；
+8. L2 本机小模型网关可达性（非阻断；无网关时 L0/L1 确定性链路仍完整可用）。
 
 ## 3. `aap update` — 无感热切升级与一键回滚
 
@@ -61,9 +62,12 @@ aap recipe save <name> --domain browser|desktop --steps '<JSON数组>' [--descri
 aap recipe compile-from-trace <traceId> --name <name> [--domain desktop|browser] [--json]
 aap recipe remove <name> [--json]
 aap recipe policies [--domain browser|desktop] [--json]
+aap recipe approve <approvalId> [--reject] [--json]
+aap recipe policy-mode [standard|strict] [--json]
 ```
 
-- 命名配方可直接由 `browser_batch` / `desktop_batch` 零 VLM 回放；连续失败 3 次自动熔断标脏回退探索。
+- 命名配方可直接由 `browser_batch` / `desktop_batch` 零 VLM 回放并自动校验后置断言；连续失败 3 次自动熔断标脏回退探索。
+- `policy-mode strict` 下，高危策略或 `dryRun` 拦截票据禁止由 MCP Agent 自批，须经宿主 MCP Elicitation 或人类终端运行 `aap recipe approve <approvalId>` 放行。
 
 ## 5. `aap trace` — 跨端脱敏轨迹浏览与根因分析
 

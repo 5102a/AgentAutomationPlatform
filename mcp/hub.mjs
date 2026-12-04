@@ -2,59 +2,46 @@
 /**
  * AAP Exoskeleton 统一精简外挂 MCP 入口（mcp/hub.mjs，零第三方依赖）：
  * - 纯 node:* 标准库实现 MCP JSON-RPC 2.0 over stdio（冷启动 < 50ms，无需 node_modules）；
- * - 对 Personal Agent（Claude Code / Codex / 自研助手）仅暴露 10 个高频瘦身工具（tools/list < 6KB）；
- * - 低频重参数（mockRoutes / laneHeaders / recordVideo / 精细桌面动作）经 aap_discover 按需披露；
- * - 按需懒拉起底层 Browser Use / Computer Use 执行引擎（空闲 0 额外重子进程）；
- * - 集成极小单文件 SQLite 信任根（recipes 确定性回放 + policy_rules 高危拦截 + 无状态重入式 HITL aap_resume）。
+ * - 对 Personal Agent 仅暴露 11 个高频瘦身工具（tools/list < 6KB），守住 <= 12 工具与 < 8KB 红线；
+ * - 低频重参数（mockRoutes / laneHeaders / recordVideo / dryRun / 精细桌面动作）经 aap_discover 按需披露；
+ * - 策略门禁与副作用账本统一收口到下游执行器（单一守门人，杜绝双重拦截与双重记账）；
+ * - 透明透传 notifications/progress 与 notifications/cancelled，支持动态超时与无状态 MCP Elicitation 人机确认；
+ * - 集成单文件 SQLite 信任根（recipes 确定性回放与断言校验 + aap_recipe 纯 MCP 沉淀闭环 + aap_resume 重入接力）。
  */
-import { spawn } from 'node:child_process';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
+import { resolveBrowserConfigPath, resolveComputerConfigPath } from './shared/aap-paths.mjs';
 import { getCachedAapRuntimeVersion } from './shared/aap-version.mjs';
-import { openStateKernel, renderRecipeSteps } from './shared/state-kernel.mjs';
+import { readJsonlTolerant } from './shared/atomic-fs.mjs';
+import { probeL2Gateway } from './shared/gateway-auth.mjs';
+import {
+  ADVANCED_TOPICS,
+  createStdioMcpChild,
+  HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
+  parseStructuredPayload,
+} from './shared/hub-stdio.mjs';
+import {
+  compileRecipeArtifactFromTraceEvents,
+  evaluateRecipeAssertions,
+  openStateKernel,
+  renderRecipeSteps,
+} from './shared/state-kernel.mjs';
+
+export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.92';
-const PROTOCOL_VERSION = '2024-11-05';
-
-export const ADVANCED_TOPICS = {
-  'browser.mock': {
-    summary: '在 browser_extract / browser_task 的 advanced.mockRoutes 中拦截或改写接口返回',
-    example: {
-      mockRoutes: [
-        { urlPattern: '**/api/orders*', method: 'GET', status: 500, body: { error: 'simulated' }, autoCors: true },
-      ],
-    },
-  },
-  'browser.lane': {
-    summary: '在 browser_extract / browser_task 的 advanced 中注入灰度泳道请求头',
-    example: { lanePreset: 'canary', laneHeaders: { 'x-lane': 'dev-1' }, laneUrlPrefixes: ['https://app.example.com/api'] },
-  },
-  'browser.video': {
-    summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏',
-    example: { recordVideo: { mode: 'auto', format: 'mp4', fps: 6, speed: 'auto' } },
-  },
-  'desktop.advanced': {
-    summary: 'desktop_batch 支持 click/double_click/right_click/drag/scroll/type_text/hotkey/key_hold(useScanCode)/ax_press/ax_set_value/focus_app/clipboard_read/clipboard_write/wait',
-    example: {
-      steps: [
-        { action: 'focus_app', appName: 'Notepad' },
-        { action: 'hotkey', keys: ['ctrl', 'a'] },
-        { action: 'type_text', text: 'hello' },
-      ],
-    },
-  },
-};
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.93';
+const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 
 export const HUB_TOOLS = [
   {
     name: 'aap_discover',
-    description: 'List saved deterministic recipes, safety policies, live browser profiles/desktop windows, or inspect advanced parameter schemas on demand.',
+    description: 'List saved deterministic recipes (with paramsSchema), safety policies, live capabilities/profiles/windows, or inspect advanced parameter schemas on demand.',
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.mock', 'browser.lane', 'browser.video', 'desktop.advanced'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.mock', 'browser.lane', 'browser.video', 'browser.dry_run', 'desktop.advanced'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
       },
     },
@@ -89,7 +76,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_batch',
-    description: 'L1 zero-LLM deterministic browser steps or named recipe replay.',
+    description: 'L1 zero-LLM deterministic browser steps or named recipe replay with assertion verification, side-effect ledger, and optional dryRun write-shield.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -98,12 +85,16 @@ export const HUB_TOOLS = [
         params: { type: 'object' },
         steps: { type: 'array', items: { type: 'object' } },
         provider: { type: 'string' },
+        operationId: { type: 'string' },
+        approvalId: { type: 'string' },
+        dryRun: { type: 'boolean' },
+        timeoutMs: { type: 'integer' },
       },
     },
   },
   {
     name: 'desktop_batch',
-    description: 'L1 zero-LLM deterministic desktop actions or named recipe replay.',
+    description: 'L1 zero-LLM deterministic desktop actions or named recipe replay with assertion verification and side-effect ledger.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -112,12 +103,15 @@ export const HUB_TOOLS = [
         steps: { type: 'array', items: { type: 'object' } },
         targetApp: { type: 'string' },
         targetWindowId: { type: 'integer' },
+        operationId: { type: 'string' },
+        approvalId: { type: 'string' },
+        stopOnError: { type: 'boolean' },
       },
     },
   },
   {
     name: 'browser_task',
-    description: 'L2 bounded multi-step web task with side-effect ledger and policy guard.',
+    description: 'L2 bounded multi-step web task with side-effect ledger, policy guard, and optional dryRun write-shield.',
     inputSchema: {
       type: 'object',
       required: ['goal', 'startUrl'],
@@ -128,6 +122,7 @@ export const HUB_TOOLS = [
         mode: { type: 'string', enum: ['auto', 'readonly', 'interactive'] },
         operationId: { type: 'string' },
         approvalId: { type: 'string' },
+        dryRun: { type: 'boolean' },
         advanced: { type: 'object' },
       },
     },
@@ -149,6 +144,25 @@ export const HUB_TOOLS = [
     },
   },
   {
+    name: 'aap_recipe',
+    description: 'Manage deterministic L1 recipes in pure MCP (show, save, compile_from_trace, delete). Does not modify safety policies.',
+    inputSchema: {
+      type: 'object',
+      required: ['op'],
+      properties: {
+        op: { type: 'string', enum: ['show', 'save', 'compile_from_trace', 'delete'] },
+        name: { type: 'string' },
+        domain: { type: 'string', enum: ['browser', 'desktop'] },
+        description: { type: 'string' },
+        steps: { type: 'array', items: { type: 'object' } },
+        assertions: { type: 'array', items: { type: 'object' } },
+        paramsSchema: { type: 'object' },
+        traceId: { type: 'string' },
+        dryRun: { type: 'boolean' },
+      },
+    },
+  },
+  {
     name: 'aap_guide',
     description: 'L3 zero-injection visual callout overlay on browser or desktop to guide the human user.',
     inputSchema: {
@@ -162,7 +176,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_resume',
-    description: 'Record a human approval/rejection decision for a suspended high-risk operation, or query/reconcile an operation side-effect state.',
+    description: 'Record an approval/rejection decision for a suspended operation (blocked in strict/critical mode unless confirmed via elicitation or CLI), or query/reconcile operation state.',
     inputSchema: {
       type: 'object',
       required: ['op'],
@@ -200,106 +214,176 @@ function errJson(code, message, extra = {}) {
   return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
 }
 
-function createStdioMcpChild(entryPath, onExit) {
-  const child = spawn(process.execPath, [entryPath], {
-    stdio: ['pipe', 'pipe', 'pipe'],
-    windowsHide: true,
-    env: { ...process.env },
-  });
-  let seq = 0;
-  const pending = new Map();
-  const rl = createInterface({ input: child.stdout });
-  rl.on('line', line => {
-    const trimmed = line.trim();
-    if (!trimmed) return;
-    let msg;
-    try { msg = JSON.parse(trimmed); } catch { return; }
-    if (msg.id !== undefined && pending.has(msg.id)) {
-      const p = pending.get(msg.id);
-      pending.delete(msg.id);
-      clearTimeout(p.timer);
-      if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
-      else p.resolve(msg.result);
-    }
-  });
-  child.on('exit', (code, sig) => {
-    for (const p of pending.values()) {
-      clearTimeout(p.timer);
-      p.reject(new Error(`Downstream MCP exited (code=${code}, signal=${sig})`));
-    }
-    pending.clear();
-    onExit?.();
-  });
-
-  const request = (method, params, timeoutMs = 130_000) => new Promise((resolve, reject) => {
-    const id = ++seq;
-    const timer = setTimeout(() => {
-      pending.delete(id);
-      reject(new Error(`Downstream MCP timeout for ${method}`));
-    }, timeoutMs);
-    timer.unref?.();
-    pending.set(id, { resolve, reject, timer });
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
-  });
-
-  const ready = request('initialize', {
-    protocolVersion: PROTOCOL_VERSION,
-    capabilities: {},
-    clientInfo: { name: 'aap_exoskeleton_hub', version: HUB_VERSION },
-  }, 15_000).then(() => {
-    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
-  });
-
-  return {
-    async callTool(name, args) {
-      await ready;
-      return await request('tools/call', { name, arguments: args });
-    },
-    async close() {
-      rl.close();
-      try { child.stdin.end(); } catch {}
-      if (child.exitCode === null && !child.killed) {
-        await new Promise(resolveClose => {
-          const timer = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch {}
-            resolveClose();
-          }, 2_000);
-          timer.unref?.();
-          child.once('exit', () => { clearTimeout(timer); resolveClose(); });
-          try { child.kill('SIGTERM'); } catch { clearTimeout(timer); resolveClose(); }
-        });
-      }
-    },
-  };
-}
-
-export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}) {
+export function createAapHub({
+  kernel = openStateKernel(),
+  callDownstream,
+  downstreamEntries,
+  env = process.env,
+  sendToClient,
+  probeGateway = probeL2Gateway,
+} = {}) {
   const children = new Map();
+  const inFlightByUpstreamId = new Map();
+  const progressTokenMap = new Map();
+  const pendingClientRequests = new Map();
+  let clientSupportsElicitation = false;
+  let serverReqSeq = 0;
 
-  const invokeDownstream = callDownstream ?? (async (kind, toolName, args) => {
-    if (!children.has(kind)) {
-      const entry = kind === 'browser'
-        ? path.join(mcpRoot, 'browser_task', 'aap-browser.mjs')
-        : path.join(mcpRoot, 'computer_use', 'aap-computer.mjs');
-      children.set(kind, createStdioMcpChild(entry, () => { children.delete(kind); }));
+  const emitToClient = msg => {
+    if (typeof sendToClient === 'function') sendToClient(msg);
+  };
+
+  const requestClientElicitation = ({ message, requestedSchema, timeoutMs = 120_000 }) => {
+    if (!clientSupportsElicitation || typeof sendToClient !== 'function') {
+      return Promise.resolve(null);
     }
-    return await children.get(kind).callTool(toolName, args);
-  });
+    const id = `aap_elicit_${++serverReqSeq}`;
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        pendingClientRequests.delete(id);
+        resolve({ action: 'cancel', reason: 'timeout' });
+      }, timeoutMs);
+      timer.unref?.();
+      pendingClientRequests.set(id, {
+        resolve: result => { clearTimeout(timer); resolve(result); },
+        reject: () => { clearTimeout(timer); resolve({ action: 'cancel' }); },
+      });
+      emitToClient({
+        jsonrpc: '2.0',
+        id,
+        method: 'elicitation/create',
+        params: { message, requestedSchema },
+      });
+    });
+  };
 
-  async function callTool(name, args = {}) {
+  const invokeDownstream = async (kind, toolName, args, ctx = {}) => {
+    if (typeof callDownstream === 'function') {
+      return await callDownstream(kind, toolName, args, ctx);
+    }
+    if (!children.has(kind)) {
+      const entry = downstreamEntries?.[kind]
+        ?? (kind === 'browser'
+          ? path.join(mcpRoot, 'browser_task', 'aap-browser.mjs')
+          : path.join(mcpRoot, 'computer_use', 'aap-computer.mjs'));
+      children.set(kind, createStdioMcpChild(entry, {
+        hubVersion: HUB_VERSION,
+        env,
+        onExit: () => { children.delete(kind); },
+        onNotification: note => {
+          if (note.method === 'notifications/progress') {
+            const token = note.params?.progressToken;
+            const upstreamToken = progressTokenMap.get(token) ?? token;
+            emitToClient({
+              jsonrpc: '2.0',
+              method: 'notifications/progress',
+              params: { ...note.params, progressToken: upstreamToken },
+            });
+          } else {
+            emitToClient(note);
+          }
+        },
+      }));
+    }
+    const handle = children.get(kind);
+    const upstreamToken = ctx.meta?.progressToken;
+    const downstreamToken = upstreamToken !== undefined ? `hub_${kind}_${++serverReqSeq}` : undefined;
+    if (downstreamToken !== undefined) progressTokenMap.set(downstreamToken, upstreamToken);
+    try {
+      return await handle.callTool(toolName, args, {
+        meta: downstreamToken !== undefined ? { ...ctx.meta, progressToken: downstreamToken } : ctx.meta,
+        timeoutMs: ctx.timeoutMs,
+        onRequestId: downstreamId => {
+          if (ctx.upstreamId !== undefined) {
+            inFlightByUpstreamId.set(ctx.upstreamId, { kind, downstreamId });
+          }
+        },
+      });
+    } finally {
+      if (downstreamToken !== undefined) progressTokenMap.delete(downstreamToken);
+      if (ctx.upstreamId !== undefined) inFlightByUpstreamId.delete(ctx.upstreamId);
+    }
+  };
+
+  /**
+   * 无状态重入式 Elicitation 协调：
+   * 下游在拦截高危写操作或 Dry-Run 预演时已释放全部桌面锁/关闭 Tab 并落盘票据；
+   * 若宿主声明支持 MCP elicitation，Hub 立即通过宿主原生确认框让人类拍板，绕开 LLM Prompt Injection 边界。
+   */
+  async function maybeConfirmViaElicitation(initialRes, retryWithApproval) {
+    if (!clientSupportsElicitation || typeof sendToClient !== 'function' || initialRes?.isError) {
+      return initialRes;
+    }
+    const sc = parseStructuredPayload(initialRes);
+    if (!sc || sc.status !== 'approval_required' || !sc.approvalId || !sc.operationId) {
+      return initialRes;
+    }
+    const lines = [
+      `AAP 安全护栏拦截了高危操作（operationId: ${sc.operationId}）：`,
+      sc.matchedRule?.description ? `规则：${sc.matchedRule.description} (${sc.riskLevel || 'high'})` : '',
+      Array.isArray(sc.interceptedRequests) && sc.interceptedRequests.length > 0
+        ? `拦截写请求：\n${sc.interceptedRequests.map(r => `- ${r.method} ${r.url}${r.preview ? ` | body: ${r.preview}` : ''}`).join('\n')}`
+        : (sc.message || '请确认是否放行本次操作。'),
+    ].filter(Boolean).join('\n');
+
+    const elicitRes = await requestClientElicitation({
+      message: lines,
+      requestedSchema: {
+        type: 'object',
+        properties: {
+          confirm: { type: 'boolean', title: '确认放行本次高危操作', default: false },
+        },
+        required: ['confirm'],
+      },
+    });
+    if (!elicitRes) return initialRes;
+    if (elicitRes.action === 'accept' && elicitRes.content?.confirm === true) {
+      const dec = kernel.decideApproval(sc.approvalId, 'approve_once', { actor: 'human_elicitation', env });
+      if (!dec.ok) return errJson(dec.code, dec.message || `Failed to confirm approval ${sc.approvalId}.`, dec);
+      return await retryWithApproval({ operationId: sc.operationId, approvalId: sc.approvalId, wasDryRun: Boolean(sc.dryRun) });
+    }
+    kernel.decideApproval(sc.approvalId, 'reject', { actor: 'human_elicitation', env });
+    return errJson('APPROVAL_REJECTED_BY_USER', 'User declined or cancelled the high-risk action in host confirmation dialog.', {
+      operationId: sc.operationId,
+      approvalId: sc.approvalId,
+    });
+  }
+
+  function resolveTraceFilePath(domain, traceId) {
+    if (!VALID_TRACE_ID.test(String(traceId || ''))) {
+      throw Object.assign(new Error(`Invalid traceId: "${traceId}"`), { code: 'INVALID_TRACE_ID' });
+    }
+    return domain === 'desktop'
+      ? path.join(path.dirname(resolveComputerConfigPath(env)), 'traces', `${traceId}.jsonl`)
+      : path.join(path.dirname(resolveBrowserConfigPath(env)), 'browser-recovery', 'traces', `${traceId}.jsonl`);
+  }
+
+  async function callTool(name, args = {}, ctx = {}) {
     if (name === 'aap_discover') {
       const { topic, domain } = args;
       if (topic && ADVANCED_TOPICS[topic]) return okJson({ topic, ...ADVANCED_TOPICS[topic] });
-      if (topic === 'profiles') return await invokeDownstream('browser', 'browser_profiles', {});
-      if (topic === 'windows') return await invokeDownstream('desktop', 'desktop_windows', {});
-      if (topic === 'policies') return okJson({ policies: kernel.listPolicyRules({ domain }) });
+      if (topic === 'profiles') return await invokeDownstream('browser', 'browser_profiles', {}, ctx);
+      if (topic === 'windows') return await invokeDownstream('desktop', 'desktop_windows', {}, ctx);
+      if (topic === 'policies') {
+        return okJson({
+          approvalPolicyMode: kernel.getApprovalPolicyMode(env),
+          policies: kernel.listPolicyRules({ domain }),
+        });
+      }
       const recipes = kernel.listRecipes({ domain });
+      const gwProbe = await probeGateway({ gatewayUrl: env.AAP_GATEWAY_URL || 'http://127.0.0.1:18082/v1/messages' }).catch(() => ({ available: false }));
       return okJson({
         ok: true,
         hubVersion: HUB_VERSION,
+        capabilities: {
+          l2GatewayAvailable: Boolean(gwProbe?.available),
+          gatewayUrl: gwProbe?.gatewayUrl || 'http://127.0.0.1:18082/v1/messages',
+          approvalPolicyMode: kernel.getApprovalPolicyMode(env),
+          clientSupportsElicitation,
+        },
         tiers: {
           L0_read: ['browser_extract', 'desktop_inspect'],
-          L1_deterministic: ['browser_batch', 'desktop_batch'],
+          L1_deterministic: ['browser_batch', 'desktop_batch', 'aap_recipe'],
           L2_bounded_explore: ['browser_task', 'desktop_task'],
           L3_hitl_and_audit: ['aap_guide', 'aap_resume', 'aap_trace'],
         },
@@ -308,10 +392,83 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
           name: r.name,
           domain: r.domain,
           description: r.description,
+          version: r.version,
+          requiredParams: r.requiredParams,
+          paramsSchema: r.paramsSchema,
+          assertionsCount: r.assertions?.length ?? 0,
           disabled: r.disabled,
           successCount: r.successCount,
+          failureStreak: r.failureStreak,
         })),
       });
+    }
+
+    if (name === 'aap_recipe') {
+      const { op, name: recipeName, domain, description, steps, assertions, paramsSchema, traceId, dryRun = false } = args;
+      if (op === 'show') {
+        if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="show".');
+        const rec = kernel.getRecipe(recipeName);
+        return rec ? okJson({ ok: true, recipe: rec }) : errJson('RECIPE_NOT_FOUND', `Recipe "${recipeName}" not found.`);
+      }
+      if (op === 'delete') {
+        if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="delete".');
+        const deleted = kernel.deleteRecipe(recipeName);
+        return okJson({ ok: true, name: recipeName, deleted });
+      }
+      if (op === 'save') {
+        if (!recipeName || !domain || !Array.isArray(steps) || steps.length === 0) {
+          return errJson('INVALID_ARGS', 'name, domain, and non-empty steps are required for op="save".');
+        }
+        try {
+          const saved = kernel.saveRecipe({
+            name: recipeName,
+            domain,
+            description: description || '',
+            steps,
+            ...(paramsSchema ? { paramsSchema } : {}),
+            ...(Array.isArray(assertions) ? { assertions } : {}),
+          });
+          return okJson({ ok: true, recipe: saved });
+        } catch (err) {
+          return errJson(err.code || 'RECIPE_SAVE_FAILED', err.message);
+        }
+      }
+      if (op === 'compile_from_trace') {
+        const targetDomain = domain || 'desktop';
+        if (!traceId || (!dryRun && !recipeName)) {
+          return errJson('INVALID_ARGS', 'traceId (and name unless dryRun=true) are required for op="compile_from_trace".');
+        }
+        let traceFile;
+        try {
+          traceFile = resolveTraceFilePath(targetDomain, traceId);
+        } catch (err) {
+          return errJson(err.code || 'INVALID_TRACE_ID', err.message);
+        }
+        const { entries: events } = await readJsonlTolerant(traceFile);
+        const artifact = compileRecipeArtifactFromTraceEvents(events, { domain: targetDomain });
+        if (artifact.steps.length === 0) {
+          return errJson('NO_REPLAYABLE_STEPS', `No deterministic replayable steps extracted from ${targetDomain} trace "${traceId}".`, {
+            warnings: artifact.warnings,
+          });
+        }
+        if (dryRun) {
+          return okJson({ ok: true, dryRun: true, traceId, ...artifact });
+        }
+        try {
+          const saved = kernel.saveRecipe({
+            name: recipeName,
+            domain: targetDomain,
+            description: description || `Compiled from ${targetDomain} trace ${traceId}`,
+            steps: artifact.steps,
+            paramsSchema: artifact.paramsSchema,
+            assertions: Array.isArray(assertions) && assertions.length > 0 ? assertions : artifact.assertions,
+          });
+          return okJson({ ok: true, traceId, recipe: saved, warnings: artifact.warnings });
+        } catch (err) {
+          return errJson(err.code || 'RECIPE_COMPILE_FAILED', err.message);
+        }
+      }
+      return errJson('INVALID_ARGS', `Unsupported aap_recipe op: "${op}".`);
     }
 
     if (name === 'browser_extract') {
@@ -322,175 +479,181 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
         ...(provider ? { provider } : {}),
         ...(selectors ? { selectors } : {}),
         ...(advanced ?? {}),
-      });
+      }, { ...ctx, timeoutMs: advanced?.timeoutMs });
     }
 
     if (name === 'desktop_inspect') {
-      return await invokeDownstream('desktop', 'desktop_inspect', args);
+      return await invokeDownstream('desktop', 'desktop_inspect', args, ctx);
     }
 
     if (name === 'browser_batch') {
-      const { startUrl, recipe, params, steps, provider, operationId, approvalId } = args;
+      const { startUrl, recipe, params, steps, provider, operationId, approvalId, dryRun, timeoutMs } = args;
       let resolvedSteps = steps;
       let resolvedUrl = startUrl;
+      let loadedRecipe = null;
       if (recipe) {
         const rec = kernel.getRecipe(recipe);
         if (!rec || rec.domain !== 'browser') return errJson('RECIPE_NOT_FOUND', `Browser recipe "${recipe}" not found.`);
         if (rec.disabled) return errJson('RECIPE_DISABLED', `Recipe "${recipe}" is disabled after repeated failures; fall back to browser_task.`);
-        resolvedSteps = renderRecipeSteps(rec.steps, params ?? {});
-        if (!resolvedUrl && resolvedSteps[0]?.op === 'goto' && typeof resolvedSteps[0].url === 'string') {
-          resolvedUrl = resolvedSteps[0].url;
+        loadedRecipe = rec;
+        try {
+          resolvedSteps = renderRecipeSteps(rec.steps, params ?? {});
+        } catch (err) {
+          return errJson(err.code || 'RECIPE_PARAM_MISSING', err.message, { requiredParams: rec.requiredParams });
+        }
+        if (resolvedSteps[0]?.op === 'goto' && typeof resolvedSteps[0].url === 'string') {
+          if (!resolvedUrl) resolvedUrl = resolvedSteps[0].url;
+          resolvedSteps = resolvedSteps.slice(1);
         }
       }
       if (!resolvedSteps?.length) return errJson('INVALID_BATCH', 'Provide either steps or a valid recipe name.');
-      const policy = kernel.evaluatePolicy('browser', JSON.stringify(resolvedSteps));
-      if (policy.action === 'require_approval') {
-        const opId = operationId || `op_${Date.now()}`;
-        if (approvalId) {
-          const verified = kernel.verifyAndConsumeApproval({ operationId: opId, approvalId });
-          if (!verified.ok) return errJson(verified.code, `Approval check failed for ${opId}.`, { operationId: opId, approvalId });
-        } else {
-          const ticket = kernel.issueApproval({
-            operationId: opId,
-            kind: 'policy_guard',
-            actionSummary: `${policy.matchedRule?.description || '高危批量操作'}: browser_batch`,
-          });
-          return okJson({
-            status: 'approval_required',
-            operationId: opId,
-            approvalId: ticket.approvalId,
-            matchedRule: policy.matchedRule,
-            message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then call aap_resume.',
-          });
-        }
-      }
-      const res = await invokeDownstream('browser', 'browser_batch', {
-        ...(resolvedUrl ? { startUrl: resolvedUrl } : {}),
+      if (!resolvedUrl) return errJson('INVALID_BATCH', 'startUrl is required (or must be provided as first goto step in the recipe).');
+
+      const dispatch = extraAuth => invokeDownstream('browser', 'browser_batch', {
+        startUrl: resolvedUrl,
         steps: resolvedSteps,
         ...(provider ? { provider } : {}),
-      });
-      if (recipe) kernel.recordRecipeOutcome(recipe, !res?.isError);
+        ...(extraAuth?.operationId || operationId ? { operationId: extraAuth?.operationId || operationId } : {}),
+        ...(extraAuth?.approvalId || approvalId ? { approvalId: extraAuth?.approvalId || approvalId } : {}),
+        ...(extraAuth?.wasDryRun ? { dryRun: false } : (dryRun !== undefined ? { dryRun } : {})),
+        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+      }, { ...ctx, timeoutMs });
+
+      let res = await dispatch();
+      res = await maybeConfirmViaElicitation(res, auth => dispatch(auth));
+
+      if (loadedRecipe) {
+        const sc = parseStructuredPayload(res);
+        if (sc?.status === 'approval_required') return res;
+        if (res?.isError) {
+          kernel.recordRecipeOutcome(recipe, false);
+          return res;
+        }
+        if (loadedRecipe.assertions?.length > 0) {
+          const check = evaluateRecipeAssertions(loadedRecipe.assertions, {
+            url: sc?.url,
+            steps: sc?.steps,
+            completedSteps: sc?.steps?.length ?? resolvedSteps.length,
+          });
+          if (!check.ok) {
+            const updatedRec = kernel.recordRecipeOutcome(recipe, false);
+            return errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${recipe}" failed post-execution assertions.`, {
+              recipe,
+              failedAssertions: check.failed,
+              disabled: updatedRec?.disabled ?? false,
+              result: sc,
+            });
+          }
+        }
+        kernel.recordRecipeOutcome(recipe, true);
+      }
       return res;
     }
 
     if (name === 'desktop_batch') {
-      const { recipe, params, steps, targetApp, targetWindowId, operationId, approvalId } = args;
+      const { recipe, params, steps, targetApp, targetWindowId, operationId, approvalId, stopOnError } = args;
       let resolvedSteps = steps;
+      let loadedRecipe = null;
       if (recipe) {
         const rec = kernel.getRecipe(recipe);
         if (!rec || rec.domain !== 'desktop') return errJson('RECIPE_NOT_FOUND', `Desktop recipe "${recipe}" not found.`);
         if (rec.disabled) return errJson('RECIPE_DISABLED', `Recipe "${recipe}" is disabled after repeated failures; fall back to desktop_task.`);
-        resolvedSteps = renderRecipeSteps(rec.steps, params ?? {});
-      }
-      if (!resolvedSteps?.length) return errJson('INVALID_BATCH', 'Provide either steps or a valid recipe name.');
-      const policy = kernel.evaluatePolicy('desktop', JSON.stringify(resolvedSteps));
-      if (policy.action === 'require_approval') {
-        const opId = operationId || `op_${Date.now()}`;
-        if (approvalId) {
-          const verified = kernel.verifyAndConsumeApproval({ operationId: opId, approvalId });
-          if (!verified.ok) return errJson(verified.code, `Approval check failed for ${opId}.`, { operationId: opId, approvalId });
-        } else {
-          const ticket = kernel.issueApproval({
-            operationId: opId,
-            kind: 'policy_guard',
-            actionSummary: `${policy.matchedRule?.description || '高危批量操作'}: desktop_batch`,
-          });
-          return okJson({
-            status: 'approval_required',
-            operationId: opId,
-            approvalId: ticket.approvalId,
-            matchedRule: policy.matchedRule,
-            message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then call aap_resume.',
-          });
+        loadedRecipe = rec;
+        try {
+          resolvedSteps = renderRecipeSteps(rec.steps, params ?? {});
+        } catch (err) {
+          return errJson(err.code || 'RECIPE_PARAM_MISSING', err.message, { requiredParams: rec.requiredParams });
         }
       }
-      const res = await invokeDownstream('desktop', 'desktop_batch', {
+      if (!resolvedSteps?.length) return errJson('INVALID_BATCH', 'Provide either steps or a valid recipe name.');
+
+      const dispatch = extraAuth => invokeDownstream('desktop', 'desktop_batch', {
         steps: resolvedSteps,
         ...(targetApp ? { targetApp } : {}),
         ...(targetWindowId !== undefined ? { targetWindowId } : {}),
-      });
-      if (recipe) kernel.recordRecipeOutcome(recipe, !res?.isError);
+        ...(extraAuth?.operationId || operationId ? { operationId: extraAuth?.operationId || operationId } : {}),
+        ...(extraAuth?.approvalId || approvalId ? { approvalId: extraAuth?.approvalId || approvalId } : {}),
+        ...(stopOnError !== undefined ? { stopOnError } : {}),
+      }, ctx);
+
+      let res = await dispatch();
+      res = await maybeConfirmViaElicitation(res, auth => dispatch(auth));
+
+      if (loadedRecipe) {
+        const sc = parseStructuredPayload(res);
+        if (sc?.status === 'approval_required') return res;
+        if (res?.isError) {
+          kernel.recordRecipeOutcome(recipe, false);
+          return res;
+        }
+        if (loadedRecipe.assertions?.length > 0) {
+          const check = evaluateRecipeAssertions(loadedRecipe.assertions, {
+            receipts: sc?.receipts,
+            completedSteps: sc?.completedSteps ?? sc?.receipts?.length ?? resolvedSteps.length,
+            targetApp,
+          });
+          if (!check.ok) {
+            const updatedRec = kernel.recordRecipeOutcome(recipe, false);
+            return errJson('RECIPE_ASSERTION_FAILED', `Desktop recipe "${recipe}" failed post-execution assertions.`, {
+              recipe,
+              failedAssertions: check.failed,
+              disabled: updatedRec?.disabled ?? false,
+              result: sc,
+            });
+          }
+        }
+        kernel.recordRecipeOutcome(recipe, true);
+      }
       return res;
     }
 
     if (name === 'browser_task' || name === 'desktop_task') {
       const domain = name === 'browser_task' ? 'browser' : 'desktop';
-      const { goal, startUrl, provider, mode, targetApp, readOnly, operationId, approvalId, advanced } = args;
-      const isReadOnly = domain === 'browser' ? mode === 'readonly' : Boolean(readOnly);
-      let approvalVerifiedByHub = false;
-      if (!isReadOnly) {
-        const policy = kernel.evaluatePolicy(domain, goal);
-        if (policy.action === 'require_approval') {
-          const opId = operationId || `op_${Date.now()}`;
-          if (approvalId) {
-            const verified = kernel.verifyAndConsumeApproval({ operationId: opId, approvalId });
-            if (!verified.ok) return errJson(verified.code, `Approval check failed for ${opId}.`, { operationId: opId, approvalId });
-            approvalVerifiedByHub = true;
-          } else {
-            const ticket = kernel.issueApproval({
-              operationId: opId,
-              kind: 'policy_guard',
-              actionSummary: `${policy.matchedRule?.description || '高危操作'}: ${goal}`,
-            });
-            return okJson({
-              status: 'approval_required',
-              operationId: opId,
-              approvalId: ticket.approvalId,
-              matchedRule: policy.matchedRule,
-              message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then call aap_resume.',
-            });
-          }
-        }
-      }
-      if (operationId) {
-        const reserved = kernel.reserveOperation({ operationId, domain, target: startUrl || targetApp || domain });
-        if (!reserved.ok) return errJson(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, { operation: reserved.operation });
-        kernel.transitionOperation(operationId, { state: 'dispatching', effect: 'unknown' });
-      }
-      const downstreamArgs = domain === 'browser'
-        ? {
-            goal,
-            startUrl,
-            ...(provider ? { provider } : {}),
-            ...(mode ? { mode } : {}),
-            ...(operationId ? { operation: { id: operationId, ...(advanced?.statusUrl ? { statusUrl: advanced.statusUrl } : {}) } } : {}),
-            ...(approvalId && !approvalVerifiedByHub ? { approvalId } : {}),
-            ...(advanced ?? {}),
-          }
-        : {
-            goal,
-            ...(targetApp ? { targetApp } : {}),
-            ...(readOnly !== undefined ? { readOnly } : {}),
-            ...(operationId ? { operationId } : {}),
-            ...(approvalId && !approvalVerifiedByHub ? { approvalId } : {}),
-            ...(advanced ?? {}),
-          };
-      const res = await invokeDownstream(domain, name, downstreamArgs);
-      if (operationId) {
-        const sc = res?.structuredContent;
-        const explicitEffect = sc?.effect ?? sc?.error?.effect;
-        const incompleteDesktop = domain === 'desktop' && (sc?.completed === false || (sc?.blocked && sc.blocked !== 'none'));
-        const nextEffect = explicitEffect
-          ?? (res?.isError || incompleteDesktop ? 'unknown' : 'applied');
-        const nextState = nextEffect === 'applied' ? 'applied' : (nextEffect === 'not_dispatched' ? 'not_dispatched' : 'unknown');
-        kernel.transitionOperation(operationId, {
-          state: nextState,
-          effect: nextEffect,
-          ...(typeof sc?.traceId === 'string' ? { traceId: sc.traceId } : {}),
-        });
-      }
-      return res;
+      const { goal, startUrl, provider, mode, targetApp, readOnly, operationId, approvalId, dryRun, advanced } = args;
+      const requestedTimeout = advanced?.timeoutMs;
+      const buildDownstreamArgs = extraAuth => {
+        const effOpId = extraAuth?.operationId || operationId;
+        const effAprId = extraAuth?.approvalId || approvalId;
+        const effDryRun = extraAuth?.wasDryRun ? false : (dryRun ?? advanced?.dryRun);
+        return domain === 'browser'
+          ? {
+              ...(advanced ?? {}),
+              goal,
+              startUrl,
+              ...(provider ? { provider } : {}),
+              ...(mode ? { mode } : {}),
+              ...(effOpId ? { operation: { id: effOpId, ...(advanced?.statusUrl ? { statusUrl: advanced.statusUrl } : {}) } } : {}),
+              ...(effAprId ? { approvalId: effAprId } : {}),
+              ...(effDryRun !== undefined ? { dryRun: effDryRun } : {}),
+            }
+          : {
+              ...(advanced ?? {}),
+              goal,
+              ...(targetApp ? { targetApp } : {}),
+              ...(readOnly !== undefined ? { readOnly } : {}),
+              ...(effOpId ? { operationId: effOpId } : {}),
+              ...(effAprId ? { approvalId: effAprId } : {}),
+            };
+      };
+
+      const dispatch = extraAuth => invokeDownstream(domain, name, buildDownstreamArgs(extraAuth), { ...ctx, timeoutMs: requestedTimeout });
+      const initialRes = await dispatch();
+      return await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth));
     }
 
     if (name === 'aap_guide') {
       const { domain, args: guideArgs } = args;
-      return await invokeDownstream(domain, domain === 'browser' ? 'browser_guide' : 'desktop_guide', guideArgs ?? {});
+      return await invokeDownstream(domain, domain === 'browser' ? 'browser_guide' : 'desktop_guide', guideArgs ?? {}, ctx);
     }
 
     if (name === 'aap_resume') {
       const { op, operationId, approvalId, decision, confirmedEffect } = args;
       if (op === 'status') {
-        if (!operationId) return errJson('MISSING_OPERATION_ID', 'operationId is required for status.');
+        if (approvalId && !operationId) {
+          const apr = kernel.getApproval(approvalId);
+          return apr ? okJson({ ok: true, approval: apr }) : errJson('APPROVAL_NOT_FOUND', `Approval ${approvalId} not found.`);
+        }
+        if (!operationId) return errJson('MISSING_OPERATION_ID', 'operationId or approvalId is required for status.');
         const record = kernel.getOperation(operationId);
         return record ? okJson({ ok: true, operation: record }) : errJson('OPERATION_NOT_FOUND', `Operation ${operationId} not found.`);
       }
@@ -500,8 +663,8 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
         return okJson({ ok: true, operation: updated });
       }
       if (!approvalId || !decision) return errJson('INVALID_ARGS', 'approvalId and decision are required for decide.');
-      const res = kernel.decideApproval(approvalId, decision);
-      return res.ok ? okJson(res) : errJson(res.code, `Failed to decide approval ${approvalId}.`, res);
+      const res = kernel.decideApproval(approvalId, decision, { actor: 'agent', env });
+      return res.ok ? okJson(res) : errJson(res.code, res.message || `Failed to decide approval ${approvalId}.`, res);
     }
 
     if (name === 'aap_trace') {
@@ -510,7 +673,7 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
         ...(traceId ? { traceId } : {}),
         ...(limit !== undefined ? { limit } : {}),
         ...(onlyFailed !== undefined ? { onlyFailed } : {}),
-      });
+      }, ctx);
     }
 
     return errJson('UNKNOWN_TOOL', `Unknown tool: ${name}`);
@@ -518,9 +681,30 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
 
   async function handleJsonRpc(msg) {
     if (!msg || typeof msg !== 'object') return null;
+
+    // 1. 客户端对服务端发起请求（如 elicitation/create）的应答
+    if (msg.method === undefined && msg.id !== undefined && pendingClientRequests.has(msg.id)) {
+      const waiter = pendingClientRequests.get(msg.id);
+      pendingClientRequests.delete(msg.id);
+      if (msg.error) waiter.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+      else waiter.resolve(msg.result);
+      return null;
+    }
+
+    // 2. 客户端取消通知：向下游实时透传 notifications/cancelled
+    if (msg.method === 'notifications/cancelled') {
+      const targetId = msg.params?.requestId;
+      const inflight = targetId !== undefined ? inFlightByUpstreamId.get(targetId) : null;
+      if (inflight) {
+        children.get(inflight.kind)?.cancelRequest(inflight.downstreamId, msg.params?.reason || 'Cancelled by client');
+      }
+      return null;
+    }
+
     if (msg.method === 'notifications/initialized' || msg.id === undefined) return null;
     try {
       if (msg.method === 'initialize') {
+        clientSupportsElicitation = Boolean(msg.params?.capabilities?.elicitation);
         return {
           jsonrpc: '2.0',
           id: msg.id,
@@ -538,7 +722,10 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
         return { jsonrpc: '2.0', id: msg.id, result: { tools: HUB_TOOLS } };
       }
       if (msg.method === 'tools/call') {
-        const result = await callTool(msg.params?.name, msg.params?.arguments ?? {});
+        const result = await callTool(msg.params?.name, msg.params?.arguments ?? {}, {
+          upstreamId: msg.id,
+          meta: msg.params?._meta,
+        });
         return { jsonrpc: '2.0', id: msg.id, result };
       }
       return { jsonrpc: '2.0', id: msg.id, error: { code: -32601, message: `Method not found: ${msg.method}` } };
@@ -548,6 +735,10 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
   }
 
   async function close() {
+    for (const waiter of pendingClientRequests.values()) waiter.reject(new Error('Hub closed'));
+    pendingClientRequests.clear();
+    inFlightByUpstreamId.clear();
+    progressTokenMap.clear();
     for (const handle of children.values()) {
       await handle.close().catch(() => {});
     }
@@ -560,7 +751,10 @@ export function createAapHub({ kernel = openStateKernel(), callDownstream } = {}
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const hub = createAapHub();
+  const sendToClient = msg => {
+    process.stdout.write(`${JSON.stringify(msg)}\n`);
+  };
+  const hub = createAapHub({ sendToClient });
   const rl = createInterface({ input: process.stdin });
   rl.on('line', line => {
     const trimmed = line.trim();
@@ -568,7 +762,7 @@ if (isMain) {
     let msg;
     try { msg = JSON.parse(trimmed); } catch { return; }
     void hub.handleJsonRpc(msg).then(reply => {
-      if (reply) process.stdout.write(`${JSON.stringify(reply)}\n`);
+      if (reply) sendToClient(reply);
     });
   });
   const shutdown = () => { rl.close(); return hub.close(); };

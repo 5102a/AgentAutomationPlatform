@@ -11,6 +11,7 @@ import { loadComputerConfig, resolveGatewayAuthToken, resolveHelperCommand } fro
 import { destroySharedMessageAgents } from './vlm-client.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
 import { withCrossProcessLease } from '../shared/cross-process-lease.mjs';
+import { isGatewayUnavailableError, L2_GATEWAY_FALLBACK_RECOVERY } from '../shared/gateway-auth.mjs';
 import {
   checkWindowGuard,
   evaluateDesktopPolicyGate,
@@ -429,6 +430,7 @@ server.registerTool('desktop_act', {
     if (!isReadOnlyAct) {
       const policy = evaluateDesktopPolicyGate({
         text: `${input.action} ${input.text ?? ''} ${input.appName ?? ''}`,
+        target: input.targetApp || input.appName || 'desktop_act',
         operationId,
         approvalId,
       });
@@ -606,6 +608,8 @@ server.registerTool('desktop_batch', {
     if (hasMutating) {
       const policy = evaluateDesktopPolicyGate({
         text: JSON.stringify(steps),
+        target: targetApp || 'desktop_batch',
+        steps,
         operationId,
         approvalId,
       });
@@ -654,12 +658,31 @@ server.registerTool('desktop_batch', {
             params.endY = end.y;
           }
         }
+        const refWinForTrace = targetWindowId !== undefined
+          ? winSnap.windows.find(w => w.windowId === targetWindowId)
+          : winSnap.windows.find(w => w.focused);
+        const traceBounds = refWinForTrace?.bounds
+          ? {
+              x: refWinForTrace.bounds.x,
+              y: refWinForTrace.bounds.y,
+              width: refWinForTrace.bounds.width,
+              height: refWinForTrace.bounds.height,
+            }
+          : undefined;
         const stepStart = performance.now();
         try {
           const res = await helper.call('perform_action', params, { signal: extra?.signal });
           const stepMs = Math.round(performance.now() - stepStart);
           receipts.push({ step: i + 1, action: step.action, ok: true, durationMs: stepMs, ...(res?.text !== undefined ? { text: res.text } : {}) });
-          await trace.record('batch_step', { step: i + 1, ...sanitizeActionForTrace(params), ok: true, durationMs: stepMs });
+          await trace.record('batch_step', {
+            step: i + 1,
+            ...sanitizeActionForTrace(params),
+            ...(step.coordinateSpace === 'normalized' ? { coordinateSpace: 'normalized', x: step.x, y: step.y } : {}),
+            ...(traceBounds ? { windowBounds: traceBounds } : {}),
+            ...(targetApp && !params.appName ? { appName: targetApp } : {}),
+            ok: true,
+            durationMs: stepMs,
+          });
           if (['focus_app', 'open_app', 'move_window', 'resize_window'].includes(step.action)) {
             winSnap = await helper.call('list_windows', {}, { signal: extra?.signal }).catch(() => winSnap);
           }
@@ -771,7 +794,7 @@ server.registerTool('desktop_task', {
   const trace = await createDesktopTrace(config.traceRoot);
   const isReadOnlyTask = Boolean(readOnly || guideMode === 'copilot');
   if (!isReadOnlyTask) {
-    const policy = evaluateDesktopPolicyGate({ text: goal, operationId, approvalId });
+    const policy = evaluateDesktopPolicyGate({ text: goal, target: targetApp || 'desktop', goal, operationId, approvalId });
     if (!policy.allowed) {
       if (policy.approvalRequired) {
         trace.markIndexed?.();
@@ -956,6 +979,10 @@ server.registerTool('desktop_task', {
     await trace.record('task_failed', { code: err.code, stopReason, effect, message: err.message, elapsedMs }).catch(() => {});
     const partialSummary = await Promise.resolve().then(() => trace.summarize?.()).catch(() => null);
     const partialSteps = partialSummary?.counts?.actionCount ?? partialSummary?.counts?.modelRequests ?? 0;
+    const gatewayUnavailable = !isAbort && isGatewayUnavailableError(err);
+    const errCode = gatewayUnavailable
+      ? 'L2_GATEWAY_UNAVAILABLE'
+      : (err.code || (isAbort ? 'DESKTOP_TASK_TIMEOUT' : 'DESKTOP_TASK_FAILED'));
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_task',
@@ -964,13 +991,17 @@ server.registerTool('desktop_task', {
       stopReason,
       elapsedMs: partialSummary?.totalMs || elapsedMs,
       steps: partialSteps,
-      errorCode: err.code || (isAbort ? 'DESKTOP_TASK_TIMEOUT' : 'DESKTOP_TASK_FAILED'),
+      errorCode: errCode,
       errorSummary: String(err.message || err).replace(/\s+/g, ' ').trim().slice(0, 180),
       targetApp,
       goal: goal.slice(0, 120),
     }).catch(() => {});
     trace.markIndexed?.();
-    return errResult(err.code || 'DESKTOP_TASK_FAILED', err.message, { traceId: trace.id, effect });
+    return errResult(errCode, err.message, {
+      traceId: trace.id,
+      effect,
+      ...(gatewayUnavailable ? { recovery: L2_GATEWAY_FALLBACK_RECOVERY } : {}),
+    });
   } finally {
     clearInterval(heartbeat);
     if (!trace.isIndexed?.()) {

@@ -42,6 +42,9 @@ const FORBIDDEN_LEGACY_DIRS = [
 const MAX_PRODUCT_SKILL_BYTES = 12 * 1024;
 const MAX_STATE_KERNEL_TABLES = 5;
 const MAX_CLI_LINES = 3800;
+const MAX_HUB_LINES = 800;
+const MAX_HUB_TOOLS = 12;
+const MAX_HUB_SCHEMA_SOURCE_BYTES = 8 * 1024;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const FORBIDDEN_LEGACY_SKILL_TERMS = ['三权分立', '合流队列', '槽位池', 'PostgreSQL', 'Fastify'];
 
@@ -60,6 +63,7 @@ const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'desktop_task',
   'desktop_guide',
   'desktop_trace',
+  'aap_recipe',
   'aap mcp',
   'aap recipe',
   'aap doctor',
@@ -381,6 +385,25 @@ async function checkExoskeletonRedlines(root, report) {
       if (tableMatches.length > MAX_STATE_KERNEL_TABLES) {
         report(`mcp/shared/state-kernel.mjs 定义了 ${tableMatches.length} 张表，超过硬红线（<= ${MAX_STATE_KERNEL_TABLES}）`);
       }
+    }
+  }
+
+  // 5. 统一精简外骨骼 Hub 红线：单文件 <= 800 行、公开工具 <= 12、Schema 源码段 <= 8KB
+  const hubPath = join(root, 'mcp', 'hub.mjs');
+  if (await exists(hubPath)) {
+    const hubSrc = await readFile(hubPath, 'utf8');
+    const hubLines = hubSrc.split(/\r?\n/).length;
+    if (hubLines > MAX_HUB_LINES) {
+      report(`mcp/hub.mjs 行数 ${hubLines} 超过单文件红线（<= ${MAX_HUB_LINES}）`);
+    }
+    const toolsBlock = /export const HUB_TOOLS = \[([\s\S]*?)\n\];/.exec(hubSrc)?.[1] ?? '';
+    const toolNames = toolsBlock.match(/^\s{4}name:\s*['"][a-z0-9_]+['"]/gm) ?? [];
+    if (toolNames.length === 0 || toolNames.length > MAX_HUB_TOOLS) {
+      report(`mcp/hub.mjs 公开工具数 ${toolNames.length} 不合法或超过外挂红线（1..${MAX_HUB_TOOLS}）`);
+    }
+    const blockBytes = Buffer.byteLength(toolsBlock, 'utf8');
+    if (blockBytes > MAX_HUB_SCHEMA_SOURCE_BYTES) {
+      report(`mcp/hub.mjs 工具 Schema 定义段 ${blockBytes}B 超过上下文税红线（<= ${MAX_HUB_SCHEMA_SOURCE_BYTES}B）`);
     }
   }
 

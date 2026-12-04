@@ -1,16 +1,29 @@
 import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, readFile, rm, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createInterface } from 'node:readline';
 import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import { acquireCrossProcessLease, sweepStaleLeases } from './cross-process-lease.mjs';
 import { atomicWriteJson, mergePreservingEnvelope, readJsonlTolerant, readVersionedJson } from './atomic-fs.mjs';
 import { pruneExpiredArtifacts, rotateJsonlIfOversized } from './artifact-gc.mjs';
+import { isGatewayUnavailableError, probeL2Gateway } from './gateway-auth.mjs';
 import { callAnthropicMessages, destroySharedMessageAgents } from './messages-client.mjs';
-import { compileRecipeFromTraceEvents, openStateKernel, renderRecipeSteps } from './state-kernel.mjs';
+import {
+  compileRecipeArtifactFromTraceEvents,
+  compileRecipeFromTraceEvents,
+  evaluatePolicyGate,
+  evaluateRecipeAssertions,
+  extractRecipePlaceholders,
+  openStateKernel,
+  renderRecipeSteps,
+} from './state-kernel.mjs';
 import { createAapHub } from '../hub.mjs';
+import { buildDryRunMockRoutes, extractDryRunIntercepts, redactDryRunBody } from '../browser_task/web-dry-run.mjs';
 import { HelperClient } from '../computer_use/helper-client.mjs';
 
 test('cross-process lease enforces exclusion and auto-reclaims dead PID locks', async t => {
@@ -197,67 +210,189 @@ test('state-kernel enforces <=5 tables, side-effect ledger, re-entrant HITL, rec
   assert.equal(tripped.disabled, true);
 });
 
-test('aap hub exposes compact <=6KB tool surface, recipe replay, and policy HITL re-entry', async t => {
-  const kernel = openStateKernel({ dbPath: ':memory:' });
+test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe replay, verifies assertions, and enforces single-gate HITL + elicitation', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-hub-test-'));
+  const dbPath = path.join(dir, 'state', 'aap.db');
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  const kernel = openStateKernel({ dbPath, env });
   const calls = [];
-  const hub = createAapHub({
+  const emitted = [];
+  let hub;
+  hub = createAapHub({
     kernel,
+    env,
+    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:18082/v1/messages', reason: 'ECONNREFUSED' }),
+    sendToClient: msg => {
+      emitted.push(msg);
+      if (msg.method === 'elicitation/create' && msg.id) {
+        // 模拟宿主原生确认弹窗：用户同意放行
+        setImmediate(() => {
+          void hub.handleJsonRpc({ jsonrpc: '2.0', id: msg.id, result: { action: 'accept', content: { confirm: true } } });
+        });
+      }
+    },
     callDownstream: async (kind, toolName, args) => {
       calls.push({ kind, toolName, args });
-      return { content: [{ type: 'text', text: JSON.stringify({ ok: true, kind, toolName, args }) }] };
+      // 模拟真实下游统一走 evaluatePolicyGate + operations 账本，验证 Hub 绝不双重拦截或双重记账
+      if (toolName === 'browser_task') {
+        const gate = evaluatePolicyGate({
+          domain: 'browser',
+          text: args.goal,
+          goal: args.goal,
+          target: args.startUrl,
+          operationId: args.operation?.id,
+          approvalId: args.approvalId,
+          kernel,
+          env,
+        });
+        if (!gate.allowed) {
+          if (gate.approvalRequired) {
+            const payload = { status: 'approval_required', ...gate };
+            return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+          }
+          const payload = { ok: false, error: { code: gate.code, message: gate.message } };
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+        }
+        if (args.operation?.id) {
+          const resv = kernel.reserveOperation({ operationId: args.operation.id, domain: 'browser', target: args.startUrl });
+          assert.equal(resv.ok, true, `Expected downstream reserveOperation to succeed without Hub conflict, got ${resv.code}`);
+          kernel.transitionOperation(args.operation.id, { state: 'applied', effect: 'applied' });
+        }
+        return { content: [{ type: 'text', text: JSON.stringify({ ok: true, kind, toolName, args }) }], structuredContent: { ok: true } };
+      }
+      if (toolName === 'browser_batch' && args.dryRun === true) {
+        const ticket = kernel.issueApproval({
+          operationId: args.operationId || 'dryrun-op-1',
+          kind: 'dry_run_guard',
+          actionSummary: 'Web Dry-Run 拦截 POST /api/orders',
+          riskLevel: 'high',
+          requireHumanChannel: true,
+        });
+        const payload = {
+          status: 'approval_required',
+          dryRun: true,
+          operationId: args.operationId || 'dryrun-op-1',
+          approvalId: ticket.approvalId,
+          requiresHumanChannel: true,
+          interceptedRequests: [{ method: 'POST', url: 'https://shop.example.com/api/orders', bodyKeys: ['amount'] }],
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      const resPayload = {
+        ok: true,
+        url: args.startUrl || 'https://erp.example.com/report',
+        steps: (args.steps || []).map(s => ({ op: s.op, ...(s.op === 'read' ? { text: 'Exported OK' } : {}) })),
+      };
+      return { content: [{ type: 'text', text: JSON.stringify(resPayload) }], structuredContent: resPayload };
     },
   });
-  t.after(async () => { await hub.close(); });
+  t.after(async () => {
+    await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  });
 
-  // 1. 验证 MCP JSON-RPC initialize + tools/list 精简体积 < 6KB
+  // 1. 验证 initialize + tools/list：11 工具 <= 12，总 Schema < 6KB，且 batch 已声明 operationId/approvalId
   const initReply = await hub.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   assert.equal(initReply.result.serverInfo.name, 'aap_exoskeleton');
   const listedReply = await hub.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const tools = listedReply.result.tools;
-  assert.equal(tools.length, 10);
+  assert.equal(tools.length, 11);
   const schemaBytes = Buffer.byteLength(JSON.stringify(tools), 'utf8');
   assert.ok(schemaBytes < 6_000, `Expected compact Hub schema < 6KB, got ${schemaBytes}B`);
+  const browserBatchTool = tools.find(item => item.name === 'browser_batch');
+  const desktopBatchTool = tools.find(item => item.name === 'desktop_batch');
+  assert.ok(browserBatchTool.inputSchema.properties.operationId && browserBatchTool.inputSchema.properties.approvalId);
+  assert.ok(desktopBatchTool.inputSchema.properties.operationId && desktopBatchTool.inputSchema.properties.approvalId);
 
-  // 2. 验证按需披露高级参数文档
-  const mockDoc = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'aap_discover', arguments: { topic: 'browser.mock' } } })).result;
-  assert.match(mockDoc.content[0].text, /mockRoutes/);
+  // 2. 验证按需披露高级参数文档（含 browser.dry_run）
+  const dryRunDoc = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'aap_discover', arguments: { topic: 'browser.dry_run' } } })).result;
+  assert.match(dryRunDoc.content[0].text, /dryRun/);
 
-  // 3. 验证确定性配方参数化回放
-  kernel.saveRecipe({
-    name: 'export-report',
-    domain: 'browser',
-    steps: [
-      { op: 'goto', url: 'https://erp.example.com/report?week={{week}}' },
-      { op: 'click', selector: '#export-btn' },
-    ],
-  });
-  const batchRes = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'browser_batch', arguments: { recipe: 'export-report', params: { week: '2026-W49' } } } })).result;
-  assert.equal(batchRes.isError, undefined);
-  assert.equal(calls[0].toolName, 'browser_batch');
-  assert.equal(calls[0].args.startUrl, 'https://erp.example.com/report?week=2026-W49');
-
-  // 4. 验证高危付款操作自动拦截 -> aap_resume 批准 -> 携票原地重入放行
-  const blocked = (await hub.handleJsonRpc({
+  // 3. 验证纯 MCP aap_recipe save + aap_discover 暴露 paramsSchema + browser_batch 剥离首步 goto + 断言校验
+  const savedReply = (await hub.handleJsonRpc({
     jsonrpc: '2.0',
-    id: 5,
+    id: 4,
     method: 'tools/call',
-    params: { name: 'browser_task', arguments: { goal: '核对购物车并点击确认支付 ¥199', startUrl: 'https://shop.example.com/checkout', operationId: 'order-99' } },
+    params: {
+      name: 'aap_recipe',
+      arguments: {
+        op: 'save',
+        name: 'export-report',
+        domain: 'browser',
+        description: 'Export weekly report',
+        steps: [
+          { op: 'goto', url: 'https://erp.example.com/report?week={{week}}' },
+          { op: 'click', selector: '#export-btn' },
+          { op: 'read', selector: '#status' },
+        ],
+        assertions: [
+          { type: 'url_prefix', value: 'https://erp.example.com/report' },
+          { type: 'step_text_includes', stepIndex: 1, value: 'Exported' },
+        ],
+      },
+    },
   })).result;
-  const blockedData = JSON.parse(blocked.content[0].text);
-  assert.equal(blockedData.status, 'approval_required');
-  assert.equal(calls.length, 1);
+  assert.equal(savedReply.isError, undefined);
 
-  const approved = (await hub.handleJsonRpc({
+  const discovered = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'aap_discover', arguments: {} } })).result.structuredContent;
+  assert.equal(discovered.capabilities.l2GatewayAvailable, false);
+  const recMeta = discovered.recipes.find(r => r.name === 'export-report');
+  assert.deepEqual(recMeta.requiredParams, ['week']);
+  assert.equal(recMeta.assertionsCount, 2);
+
+  const batchRes = (await hub.handleJsonRpc({
     jsonrpc: '2.0',
     id: 6,
     method: 'tools/call',
-    params: { name: 'aap_resume', arguments: { op: 'decide', approvalId: blockedData.approvalId, decision: 'approve_once' } },
+    params: { name: 'browser_batch', arguments: { recipe: 'export-report', params: { week: '2026-W49' } } },
   })).result;
-  assert.equal(JSON.parse(approved.content[0].text).ok, true);
+  assert.equal(batchRes.isError, undefined);
+  assert.equal(calls[0].toolName, 'browser_batch');
+  assert.equal(calls[0].args.startUrl, 'https://erp.example.com/report?week=2026-W49');
+  // 关键回归断言：首步 goto 已被剥离，下游仅收到 click + read
+  assert.deepEqual(calls[0].args.steps.map(s => s.op), ['click', 'read']);
 
-  const resumed = (await hub.handleJsonRpc({
+  // 4. 验证高危操作：单一守门人拦截 -> 篡改目标被 actionHash 拒批 -> 原样携票一次放行（零二次拦截、零账本冲突）
+  const blocked = (await hub.handleJsonRpc({
     jsonrpc: '2.0',
     id: 7,
+    method: 'tools/call',
+    params: { name: 'browser_task', arguments: { goal: '核对购物车并点击确认支付 ¥199', startUrl: 'https://shop.example.com/checkout', operationId: 'order-99' } },
+  })).result;
+  const blockedData = blocked.structuredContent;
+  assert.equal(blockedData.status, 'approval_required');
+  assert.ok(blockedData.actionHash?.startsWith('act_'));
+
+  const approved = (await hub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 8,
+    method: 'tools/call',
+    params: { name: 'aap_resume', arguments: { op: 'decide', approvalId: blockedData.approvalId, decision: 'approve_once' } },
+  })).result;
+  assert.equal(approved.structuredContent.ok, true);
+
+  // 篡改 goal 试图拿旧票据跑不同金额 -> 必须被 TARGET_SNAPSHOT_DRIFTED 拦下
+  const tampered = (await hub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 9,
+    method: 'tools/call',
+    params: {
+      name: 'browser_task',
+      arguments: {
+        goal: '核对购物车并点击确认支付 ¥9999',
+        startUrl: 'https://shop.example.com/checkout',
+        operationId: 'order-99',
+        approvalId: blockedData.approvalId,
+      },
+    },
+  })).result;
+  assert.equal(tampered.isError, true);
+  assert.equal(tampered.structuredContent.error.code, 'TARGET_SNAPSHOT_DRIFTED');
+
+  // 原动作携票续跑 -> 一次性通过，且 operations 账本落为 applied
+  const resumed = (await hub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 10,
     method: 'tools/call',
     params: {
       name: 'browser_task',
@@ -270,8 +405,279 @@ test('aap hub exposes compact <=6KB tool surface, recipe replay, and policy HITL
     },
   })).result;
   assert.equal(resumed.isError, undefined);
-  assert.equal(calls.length, 2);
   assert.equal(kernel.getOperation('order-99').effect, 'applied');
+
+  // 5. 验证 strict 模式防 Prompt Injection 自批，但支持宿主 MCP Elicitation 自动确认并去掉 dryRun 重入放行
+  kernel.setApprovalPolicyMode('strict');
+  const strictTicket = kernel.issueApproval({ operationId: 'strict-op', kind: 'policy_guard', actionSummary: '永久删除数据' });
+  const selfApproveBlocked = (await hub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 11,
+    method: 'tools/call',
+    params: { name: 'aap_resume', arguments: { op: 'decide', approvalId: strictTicket.approvalId, decision: 'approve_once' } },
+  })).result;
+  assert.equal(selfApproveBlocked.isError, true);
+  assert.equal(selfApproveBlocked.structuredContent.error.code, 'HUMAN_CHANNEL_REQUIRED');
+  // 人类 CLI 通道可正常批准
+  assert.equal(kernel.decideApproval(strictTicket.approvalId, 'approve_once', { actor: 'human_cli' }).ok, true);
+
+  // 客户端声明支持 elicitation：dryRun 拦截后自动弹原生确认，确认后以 human_elicitation 核准并去掉 dryRun 放行
+  await hub.handleJsonRpc({ jsonrpc: '2.0', id: 12, method: 'initialize', params: { capabilities: { elicitation: {} } } });
+  const dryRunAutoConfirmed = (await hub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 13,
+    method: 'tools/call',
+    params: {
+      name: 'browser_batch',
+      arguments: {
+        startUrl: 'https://shop.example.com/orders',
+        dryRun: true,
+        operationId: 'dryrun-op-1',
+        steps: [{ op: 'click', selector: '#submit' }],
+      },
+    },
+  })).result;
+  assert.equal(dryRunAutoConfirmed.isError, undefined);
+  assert.ok(emitted.some(m => m.method === 'elicitation/create'));
+  assert.equal(calls.at(-1).args.dryRun, false);
+  assert.ok(calls.at(-1).args.approvalId);
+});
+
+test('Trace -> Recipe compiler handles real browser/desktop traces, unique placeholders, normalized coords, assertions and pure MCP compile_from_trace', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-compile-test-'));
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  let hubToClose = null;
+  t.after(async () => {
+    await hubToClose?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. Browser trace：同时包含 page_navigated(带敏感token需脱敏)、replayable_step、batch_step、多输入框去重命名
+  const browserTraceId = 'browser_trace_demo_001';
+  const browserTraceDir = path.join(dir, 'mcp', 'browser_task', 'browser-recovery', 'traces');
+  await mkdir(browserTraceDir, { recursive: true });
+  const browserEvents = [
+    { event: 'task_started', tool: 'browser_batch', replayUrl: 'https://crm.example.com/customers?tab=active&token=secret123' },
+    { event: 'page_navigated', url: 'https://crm.example.com/customers?tab=active&token=secret123' },
+    { event: 'replayable_step', op: 'fill', selector: 'input[name="email"]', fieldHint: 'email', ok: true },
+    { event: 'replayable_step', op: 'fill', selector: '#backup-email', fieldHint: 'email', ok: true },
+    { event: 'batch_step', ok: true, stepSpec: { op: 'select', selector: 'select[name="region"]' } },
+    { event: 'replayable_step', op: 'click', selector: '[data-testid="save-btn"]', waitForNavigation: true, ok: true },
+    { event: 'page_navigated', url: 'https://crm.example.com/customers/done' },
+    { event: 'batch_step', ok: true, stepSpec: { op: 'read', selector: '.toast-msg' }, readText: 'Saved!' },
+  ];
+  await writeFile(path.join(browserTraceDir, `${browserTraceId}.jsonl`), browserEvents.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
+  const bCompiled = compileRecipeArtifactFromTraceEvents(browserEvents, { domain: 'browser' });
+  assert.equal(bCompiled.startUrl, 'https://crm.example.com/customers?tab=active');
+  assert.deepEqual(bCompiled.requiredParams, ['email', 'email_2', 'region']);
+  assert.equal(bCompiled.steps[0].op, 'goto');
+  assert.equal(bCompiled.steps[1].value, '{{email}}');
+  assert.equal(bCompiled.steps[2].value, '{{email_2}}');
+  assert.equal(bCompiled.steps[3].value, '{{region}}');
+  assert.ok(bCompiled.assertions.some(a => a.type === 'url_prefix' && a.value === 'https://crm.example.com/customers/done'));
+  assert.ok(bCompiled.assertions.some(a => a.type === 'step_text_non_empty'));
+
+  // 2. Desktop trace：自动归一化 windowBounds 坐标 + 多 type_text 独立编号占位符 + target_app 断言
+  const desktopEvents = [
+    { event: 'batch_step', action: 'click', x: 300, y: 250, windowBounds: { x: 100, y: 50, width: 400, height: 400 }, appName: 'Notepad', ok: true },
+    { event: 'batch_step', action: 'type_text', appName: 'Notepad', ok: true },
+    { event: 'batch_step', action: 'type_text', appName: 'Notepad', ok: true },
+  ];
+  const dCompiled = compileRecipeArtifactFromTraceEvents(desktopEvents, { domain: 'desktop' });
+  assert.equal(dCompiled.steps[0].coordinateSpace, 'normalized');
+  assert.equal(dCompiled.steps[0].x, 500);
+  assert.equal(dCompiled.steps[0].y, 500);
+  assert.deepEqual(dCompiled.requiredParams, ['text_1', 'text_2']);
+  assert.ok(dCompiled.assertions.some(a => a.type === 'target_app' && a.appName === 'Notepad'));
+  assert.equal(evaluateRecipeAssertions(dCompiled.assertions, { receipts: [{ ok: true }, { ok: true }, { ok: true }], targetApp: 'Notepad' }).ok, true);
+  assert.equal(evaluateRecipeAssertions(dCompiled.assertions, { receipts: [{ ok: true }, { ok: false }], targetApp: 'Notepad' }).ok, false);
+
+  // 3. 验证纯 MCP aap_recipe compile_from_trace（dryRun 预览 -> 正式保存 -> 断言失败触发 3 次熔断）
+  const kernel = openStateKernel({ dbPath: path.join(dir, 'state', 'aap.db'), env });
+  const hub = createAapHub({
+    kernel,
+    env,
+    probeGateway: async () => ({ available: false }),
+    callDownstream: async () => ({
+      content: [{ type: 'text', text: JSON.stringify({ url: 'https://crm.example.com/wrong-page', steps: [{ op: 'read', text: '' }] }) }],
+      structuredContent: { url: 'https://crm.example.com/wrong-page', steps: [{ op: 'read', text: '' }] },
+    }),
+  });
+  hubToClose = hub;
+
+  const preview = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, dryRun: true })).structuredContent;
+  assert.equal(preview.ok, true);
+  assert.equal(preview.dryRun, true);
+  assert.deepEqual(preview.requiredParams, ['email', 'email_2', 'region']);
+
+  const saved = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, name: 'crm-save-customer' })).structuredContent;
+  assert.equal(saved.ok, true);
+  assert.equal(saved.recipe.name, 'crm-save-customer');
+
+  // 连续 3 次断言失败自动熔断
+  for (let i = 0; i < 3; i += 1) {
+    const failedRun = await hub.callTool('browser_batch', {
+      recipe: 'crm-save-customer',
+      params: { email: 'a@test.com', email_2: 'b@test.com', region: 'us' },
+    });
+    assert.equal(failedRun.isError, true);
+    assert.equal(failedRun.structuredContent.error.code, 'RECIPE_ASSERTION_FAILED');
+  }
+  const tripped = await hub.callTool('browser_batch', {
+    recipe: 'crm-save-customer',
+    params: { email: 'a@test.com', email_2: 'b@test.com', region: 'us' },
+  });
+  assert.equal(tripped.structuredContent.error.code, 'RECIPE_DISABLED');
+});
+
+test('web-dry-run builds write-shield mockRoutes, redacts sensitive body fields, and extracts intercepted diffs', () => {
+  const routes = buildDryRunMockRoutes();
+  assert.deepEqual(routes.map(r => r.method), ['POST', 'PUT', 'PATCH', 'DELETE']);
+  assert.ok(routes.every(r => r.status === 428 && r.stage === 'request'));
+
+  const redactedJson = redactDryRunBody(JSON.stringify({ orderId: 'o1', amount: 199, password: 'plain', cardNumber: '4111', token: 'abc' }));
+  assert.deepEqual(redactedJson.bodyKeys, ['orderId', 'amount', 'password', 'cardNumber', 'token']);
+  assert.doesNotMatch(redactedJson.preview, /plain|4111|abc/);
+  assert.match(redactedJson.preview, /\[REDACTED\]/);
+
+  const intercepts = extractDryRunIntercepts({
+    capturedRequests: [
+      { method: 'GET', url: 'https://shop.test/items', status: 200 },
+      { method: 'POST', url: 'https://shop.test/api/pay?token=secret', status: 428, postData: '{"amount":199,"cvv":"999"}' },
+    ],
+  });
+  assert.equal(intercepts.length, 1);
+  assert.equal(intercepts[0].method, 'POST');
+  assert.equal(intercepts[0].url, 'https://shop.test/api/pay');
+  assert.doesNotMatch(intercepts[0].preview, /999/);
+});
+
+test('L2 gateway probe and hub real stdio progress/cancel passthrough work end-to-end', async t => {
+  // 1. 验证 L2 网关探测与错误识别
+  const srv = createServer((_req, res) => { res.writeHead(200); res.end('ok'); });
+  srv.listen(0, '127.0.0.1');
+  await once(srv, 'listening');
+  const openPort = srv.address().port;
+  const openProbe = await probeL2Gateway({ gatewayUrl: `http://127.0.0.1:${openPort}/v1/messages` });
+  assert.equal(openProbe.available, true);
+  srv.close();
+  const closedProbe = await probeL2Gateway({ gatewayUrl: `http://127.0.0.1:${openPort}/v1/messages`, timeoutMs: 250 });
+  assert.equal(closedProbe.available, false);
+  assert.equal(isGatewayUnavailableError(new Error('connect ECONNREFUSED 127.0.0.1:18082')), true);
+  assert.equal(isGatewayUnavailableError(new Error('Gateway credential missing.')), true);
+
+  // 2. 真实 stdio 启动 mcp/hub.mjs，验证冷启初始化、11 工具列表与工具调用
+  const hubEntry = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'hub.mjs');
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-hub-stdio-'));
+  const child = spawn(process.execPath, [hubEntry], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: { ...process.env, AAP_DATA_DIR: dir, AAP_GATEWAY_URL: `http://127.0.0.1:${openPort}/v1/messages` },
+  });
+  t.after(async () => {
+    try { child.kill(); } catch {}
+    await rm(dir, { recursive: true, force: true }).catch(() => {});
+  });
+  const rl = createInterface({ input: child.stdout });
+  const rpc = msg => new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(new Error(`RPC timeout for ${msg.method}`)), 8_000);
+    const onLine = line => {
+      const parsed = JSON.parse(line);
+      if (parsed.id === msg.id) {
+        clearTimeout(timer);
+        rl.off('line', onLine);
+        resolve(parsed);
+      }
+    };
+    rl.on('line', onLine);
+    child.stdin.write(`${JSON.stringify(msg)}\n`);
+  });
+
+  const init = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } });
+  assert.equal(init.result.serverInfo.name, 'aap_exoskeleton');
+  const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
+  assert.equal(list.result.tools.length, 11);
+  const disc = await rpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'aap_discover', arguments: {} } });
+  assert.equal(disc.result.structuredContent.ok, true);
+  assert.equal(disc.result.structuredContent.capabilities.l2GatewayAvailable, false);
+  const extractPlaceholders = extractRecipePlaceholders([{ op: 'fill', selector: '#q', value: '{{query}}' }]);
+  assert.deepEqual(extractPlaceholders.requiredParams, ['query']);
+
+  // 3. 真实子进程验证 Hub 透传 notifications/progress（原 token 还原）与 notifications/cancelled 中断
+  const fakeDownstream = path.join(dir, 'fake-downstream-mcp.mjs');
+  await writeFile(fakeDownstream, `
+    import readline from 'node:readline';
+    const rl = readline.createInterface({ input: process.stdin });
+    const timers = new Map();
+    rl.on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'fake-downstream', version: '1.0' } } }) + '\\n');
+        return;
+      }
+      if (msg.method === 'notifications/cancelled') {
+        const reqId = msg.params?.requestId;
+        const entry = timers.get(reqId);
+        if (entry) {
+          clearTimeout(entry.timer);
+          timers.delete(reqId);
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: reqId, result: { isError: true, content: [{ type: 'text', text: JSON.stringify({ cancelled: true, reason: msg.params?.reason }) }] } }) + '\\n');
+        }
+        return;
+      }
+      if (msg.method === 'tools/call') {
+        const token = msg.params?._meta?.progressToken;
+        if (token !== undefined) {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: token, progress: 1, message: 'step-1' } }) + '\\n');
+        }
+        const timer = setTimeout(() => {
+          timers.delete(msg.id);
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] } }) + '\\n');
+        }, 5_000);
+        timers.set(msg.id, { timer });
+      }
+    });
+  `, 'utf8');
+
+  const pushed = [];
+  const passthroughHub = createAapHub({
+    kernel: openStateKernel({ dbPath: ':memory:' }),
+    downstreamEntries: { browser: fakeDownstream },
+    sendToClient: note => pushed.push(note),
+    probeGateway: async () => ({ available: false }),
+  });
+  t.after(() => passthroughHub.close());
+  await passthroughHub.handleJsonRpc({ jsonrpc: '2.0', id: 10, method: 'initialize', params: {} });
+
+  const inflightCall = passthroughHub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 42,
+    method: 'tools/call',
+    params: {
+      name: 'browser_extract',
+      arguments: { startUrl: 'https://example.com' },
+      _meta: { progressToken: 'client-tok-99' },
+    },
+  });
+  // 等待下游推送出进度通知
+  for (let i = 0; i < 40 && pushed.length === 0; i += 1) {
+    await new Promise(r => setTimeout(r, 30));
+  }
+  assert.equal(pushed.length >= 1, true, 'Expected Hub to forward downstream notifications/progress');
+  assert.equal(pushed[0].method, 'notifications/progress');
+  assert.equal(pushed[0].params.progressToken, 'client-tok-99');
+  assert.equal(pushed[0].params.message, 'step-1');
+
+  // 客户端发送 notifications/cancelled -> Hub 透传给下游立即中止长任务
+  await passthroughHub.handleJsonRpc({
+    jsonrpc: '2.0',
+    method: 'notifications/cancelled',
+    params: { requestId: 42, reason: 'User pressed Escape' },
+  });
+  const cancelledReply = await inflightCall;
+  assert.equal(cancelledReply.result.isError, true);
+  assert.match(cancelledReply.result.content[0].text, /User pressed Escape/);
 });
 
 test('HelperClient poisons hung child on timeout: retries readonly once, fails mutating with effect=unknown', async t => {

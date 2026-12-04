@@ -69,7 +69,7 @@ export async function withBatchDeadline(signal, command) {
   }
 }
 
-export async function runBrowserBatch(page, steps, startUrl, signal) {
+export async function runBrowserBatch(page, steps, startUrl, signal, { onStep } = {}) {
   const origin = new URL(startUrl).origin;
   const output = [];
   let mutated = false;
@@ -107,7 +107,9 @@ export async function runBrowserBatch(page, steps, startUrl, signal) {
             if (new URL(page.url()).origin !== origin) throw new Error(stepErrors.outside);
             dispatchUncertain = false;
           }
-          output.push({ op: step.op, ...(step.op === 'read' && { text: result.text }) });
+          const stepOut = { op: step.op, ...(step.op === 'read' && { text: result.text }) };
+          output.push(stepOut);
+          await onStep?.({ stepIndex: index + 1, step, ok: true, ...(step.op === 'read' ? { text: result.text } : {}) });
           index += 1;
           break;
         }
@@ -122,6 +124,9 @@ export async function runBrowserBatch(page, steps, startUrl, signal) {
     return { steps: output, url };
   } catch (error) {
     const detail = signal.aborted ? 'BATCH_TIMEOUT_OR_CANCELLED: Batch stopped before verification.' : error.message;
+    if (index < steps.length) {
+      await onStep?.({ stepIndex: index + 1, step: steps[index], ok: false, error: detail }).catch?.(() => {});
+    }
     throw Object.assign(new Error(detail), {
       dispatchUncertain,
       batch: {
