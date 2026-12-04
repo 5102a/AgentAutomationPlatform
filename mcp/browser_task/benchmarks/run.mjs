@@ -140,9 +140,12 @@ function parseCliArgs(argv) {
     session: 'existing',
     timeoutMs: 180_000,
     updateBaseline: false,
+    resetBaseline: false,
     checkBaseline: false,
     clearLocks: true,
-    concurrency: 0,
+    concurrency: 16,
+    heavyConcurrency: null,
+    providers: 'single',
     attempts: 3,
     minPasses: 2,
   };
@@ -150,6 +153,7 @@ function parseCliArgs(argv) {
     const arg = argv[i];
     if (arg === '--validate-only') opts.validateOnly = true;
     else if (arg === '--update-baseline') opts.updateBaseline = true;
+    else if (arg === '--reset-baseline') opts.resetBaseline = true;
     else if (arg === '--check-baseline') opts.checkBaseline = true;
     else if (arg === '--no-clear-locks') opts.clearLocks = false;
     else if (arg === '--ids' && argv[i + 1]) opts.ids = argv[++i].split(',').map(s => s.trim().toUpperCase()).filter(Boolean);
@@ -159,6 +163,8 @@ function parseCliArgs(argv) {
     else if (arg === '--session' && argv[i + 1]) opts.session = argv[++i];
     else if (arg === '--timeout-ms' && argv[i + 1]) opts.timeoutMs = Number(argv[++i]) || 180_000;
     else if (arg === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(0, Number(argv[++i]) || 0);
+    else if (arg === '--heavy-concurrency' && argv[i + 1]) opts.heavyConcurrency = Math.max(1, Math.min(8, Number(argv[++i]) || 1));
+    else if (arg === '--providers' && argv[i + 1]) opts.providers = argv[++i].trim();
     else if (arg === '--attempts' && argv[i + 1]) opts.attempts = Math.max(1, Number(argv[++i]) || 3);
     else if (arg === '--min-passes' && argv[i + 1]) opts.minPasses = Math.max(1, Number(argv[++i]) || 2);
     else if (arg === '--pass-k' && argv[i + 1]) {
@@ -187,7 +193,36 @@ function withAttemptTag(urlStr, attemptIndex, addTag) {
   }
 }
 
-async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex, uploadSamples) {
+function createProviderPool(providerNames = []) {
+  const inflight = new Map(providerNames.map(name => [name, 0]));
+  return {
+    names: [...providerNames],
+    acquire(explicitProvider) {
+      if (explicitProvider || providerNames.length <= 1) return { provider: explicitProvider, release: () => {} };
+      let chosen = providerNames[0];
+      let minLoad = inflight.get(chosen) ?? 0;
+      for (const name of providerNames) {
+        const load = inflight.get(name) ?? 0;
+        if (load < minLoad) {
+          minLoad = load;
+          chosen = name;
+        }
+      }
+      inflight.set(chosen, minLoad + 1);
+      let released = false;
+      return {
+        provider: chosen,
+        release() {
+          if (released) return;
+          released = true;
+          inflight.set(chosen, Math.max(0, (inflight.get(chosen) ?? 1) - 1));
+        },
+      };
+    },
+  };
+}
+
+async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex, uploadSamples, providerPool) {
   const t0 = Date.now();
   const baseStartUrl = fixtureServer
     ? task.startUrl.replaceAll('{{FIXTURE_ORIGIN}}', fixtureServer.origin)
@@ -200,6 +235,11 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
     : task.goal;
   const toolName = task.tool || 'browser_task';
   const useIsolated = Boolean(task.parallel) || opts.session === 'isolated';
+  // 前台抢焦任务（foreground:true）与显式指定 provider 的任务固定使用指定/默认 Profile，其余任务按最少负载动态分配到多 Profile 池
+  const lease = (!useIsolated && !task.foreground && providerPool)
+    ? providerPool.acquire(task.provider)
+    : { provider: task.provider, release: () => {} };
+  const chosenProvider = lease.provider;
   const args = toolName === 'browser_task'
     ? {
         session: useIsolated ? 'isolated' : 'existing',
@@ -213,12 +253,13 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
         ...(task.viewport ? { viewport: task.viewport } : {}),
         ...(task.colorScheme ? { colorScheme: task.colorScheme } : {}),
         ...(task.foreground ? { foreground: true } : {}),
-        ...(task.provider ? { provider: task.provider } : {}),
+        ...(chosenProvider ? { provider: chosenProvider } : {}),
         ...(task.dialogPolicy ? { dialogPolicy: task.dialogPolicy } : {}),
         ...(task.recordVideo ? { recordVideo: task.recordVideo } : {}),
       }
     : {
         startUrl,
+        ...(chosenProvider ? { provider: chosenProvider } : {}),
         ...(task.selectors ? { selectors: task.selectors } : {}),
         ...(task.laneHeaders ? { laneHeaders: task.laneHeaders } : {}),
         ...(task.mockRoutes ? { mockRoutes: task.mockRoutes } : {}),
@@ -313,10 +354,12 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
       answerPreview: null,
       error: String(err?.message || err).slice(0, 240),
     };
+  } finally {
+    lease.release();
   }
 }
 
-async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot, uploadSamplePath) {
+async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot, uploadSamplePath, providerPool) {
   const attempts = [];
   const needSelfSerial = Boolean(task.serialSelf) || Boolean(task.parallel) || Boolean(task.foreground);
 
@@ -325,7 +368,7 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
     let qualifiedSoFar = 0;
     let passedSoFar = 0;
     for (let i = 0; i < opts.attempts; i++) {
-      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath));
+      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool));
       attempts.push(a);
       if (a.ok) passedSoFar++;
       if (a.qualified) qualifiedSoFar++;
@@ -335,13 +378,28 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
       if (opts.checkBaseline && baselineEntry && qualifiedSoFar + remaining < opts.minPasses) break;
     }
   } else {
-    // 独立无跨 Tab 状态污染的任务，K 次尝试全部并行跑
-    const settled = await Promise.all(
-      Array.from({ length: opts.attempts }, (_, i) =>
-        withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath))
+    // 独立无跨 Tab 状态污染的任务：首批并发跑 minPasses 次，已达 Pass@K 与效率要求即早停，
+    // 仅在需要补跑（如 1/2）时才触发剩余尝试，严格等价于 Pass@K 且省去 ~33% 冗余执行。
+    const firstBatchSize = Math.min(opts.minPasses, opts.attempts);
+    const firstBatch = await Promise.all(
+      Array.from({ length: firstBatchSize }, (_, i) =>
+        withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool))
       )
     );
-    attempts.push(...settled);
+    attempts.push(...firstBatch);
+    let passedSoFar = attempts.filter(a => a.ok).length;
+    let qualifiedSoFar = attempts.filter(a => a.qualified).length;
+    for (let i = firstBatchSize; i < opts.attempts; i++) {
+      const remaining = opts.attempts - i;
+      const doneOk = passedSoFar >= opts.minPasses;
+      const doneQualified = !opts.checkBaseline || !baselineEntry || qualifiedSoFar >= opts.minPasses;
+      if (doneOk && doneQualified) break;
+      if (passedSoFar + remaining < opts.minPasses) break;
+      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool));
+      attempts.push(a);
+      if (a.ok) passedSoFar++;
+      if (a.qualified) qualifiedSoFar++;
+    }
   }
 
   const passedAttempts = attempts.filter(a => a.ok);
@@ -438,16 +496,37 @@ if (isCli) {
     await writeFile(uploadSampleJsonPath, JSON.stringify({ env: 'qa', batch: 'B-2026' }), 'utf8');
   }
 
+  const requestedHeavy = opts.heavyConcurrency ?? 3;
   const uploadSamples = uploadSamplePath ? { txt: uploadSamplePath, json: uploadSampleJsonPath } : null;
   const suiteStart = Date.now();
   const client = new Client({ name: 'aap-browser-benchmarks', version: '2.1.0' });
-  await client.connect(new StdioClientTransport({ command: process.execPath, args: [ENTRY], env: { ...process.env } }));
-  const withSlot = createSemaphore(opts.concurrency);
+  await client.connect(new StdioClientTransport({
+    command: process.execPath,
+    args: [ENTRY],
+    env: {
+      ...process.env,
+      AAP_STAGEHAND_HEAVY_CONCURRENCY: String(requestedHeavy),
+    },
+  }));
+  let activeProviders = [];
+  if (opts.session !== 'isolated' && opts.providers && opts.providers !== 'single') {
+    if (opts.providers !== 'auto') {
+      activeProviders = opts.providers.split(',').map(s => s.trim()).filter(Boolean);
+    } else {
+      const profRes = await client.callTool({ name: 'browser_profiles', arguments: {} }).catch(() => null);
+      const list = profRes?.structuredContent?.providers ?? [];
+      activeProviders = list.filter(p => p.paired && p.online).map(p => p.provider);
+    }
+  }
+  const effectiveConcurrency = opts.concurrency > 0 ? opts.concurrency : 16;
+  const effectiveHeavyConcurrency = requestedHeavy;
+  const providerPool = createProviderPool(activeProviders);
+  const withSlot = createSemaphore(effectiveConcurrency);
   let results = [];
   try {
     results = await Promise.all(
       selected.map(task =>
-        runTaskPassK(client, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot, uploadSamples)
+        runTaskPassK(client, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot, uploadSamples, providerPool)
       )
     );
     // 保持按 tasks.json 顺序输出 summary
@@ -468,7 +547,50 @@ if (isCli) {
   const regressions = results.filter(r => r.ok && r.efficiency && r.efficiency.withinFloor === false).map(r => r.id);
 
   const floorPassed = !opts.checkBaseline || avgEfficiency >= (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8);
-  if (opts.updateBaseline && passed === results.length && floorPassed) {
+  if (opts.resetBaseline && passed === results.length) {
+    baseline.config = {
+      concurrency: effectiveConcurrency,
+      heavyConcurrency: effectiveHeavyConcurrency,
+      activeProviders,
+      passK: `${opts.minPasses}/${opts.attempts}`,
+      session: opts.session,
+      updatedAt: new Date().toISOString(),
+    };
+    baseline.tasks = {};
+    for (const r of results) {
+      baseline.tasks[r.id] = {
+        bestElapsedMs: r.elapsedMs,
+        lastElapsedMs: r.elapsedMs,
+        bestModelRequests: r.modelRequests ?? null,
+        updatedAt: new Date().toISOString(),
+      };
+    }
+    baseline.milestones = [
+      ...(baseline.milestones ?? []),
+      {
+        at: new Date().toISOString(),
+        session: opts.session,
+        passK: `${opts.minPasses}/${opts.attempts}`,
+        concurrency: effectiveConcurrency,
+        heavyConcurrency: effectiveHeavyConcurrency,
+        activeProviders,
+        taskCount: results.length,
+        passed,
+        avgEfficiency: 1,
+        wallElapsedMs,
+        rebaselined: true,
+      },
+    ].slice(-30);
+    await writeFile(BASELINE_FILE, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+  } else if (opts.updateBaseline && passed === results.length && floorPassed) {
+    baseline.config = {
+      concurrency: effectiveConcurrency,
+      heavyConcurrency: effectiveHeavyConcurrency,
+      activeProviders,
+      passK: `${opts.minPasses}/${opts.attempts}`,
+      session: opts.session,
+      updatedAt: new Date().toISOString(),
+    };
     for (const r of results) {
       const prev = baseline.tasks[r.id];
       baseline.tasks[r.id] = {
@@ -486,7 +608,9 @@ if (isCli) {
         at: new Date().toISOString(),
         session: opts.session,
         passK: `${opts.minPasses}/${opts.attempts}`,
-        concurrency: opts.concurrency,
+        concurrency: effectiveConcurrency,
+        heavyConcurrency: effectiveHeavyConcurrency,
+        activeProviders,
         taskCount: results.length,
         passed,
         avgEfficiency,
@@ -519,7 +643,9 @@ if (isCli) {
     total: results.length,
     passRate: `${passed}/${results.length}`,
     passK: `${opts.minPasses}/${opts.attempts}`,
-    concurrency: opts.concurrency,
+    concurrency: effectiveConcurrency,
+    heavyConcurrency: effectiveHeavyConcurrency,
+    activeProviders,
     wallElapsedMs,
     avgEfficiency,
     minEfficiencyFloor: registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8,

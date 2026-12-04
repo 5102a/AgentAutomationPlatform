@@ -221,22 +221,27 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       unresolvedPrior = false;
     }
     signal.throwIfAborted();
-    const shouldAcquireOriginLease = !isUnlockedReadOnly
+    // browser_task 已有 openBrowserOperation 针对 operationId/业务目标的精确防双写账本锁；
+    // 默认不再套粗粒度 origin 锁，避免同一域名下不同页面/多 Tab 并发任务被强行串行化导致排队劣化。
+    const shouldAcquireOriginLease = stateOptions.acquireOriginLease === true
+      && !isUnlockedReadOnly
       && !args.dryRun
       && args.session !== 'isolated'
-      && !stateOptions.replicaId
-      && stateOptions.acquireOriginLease !== false;
+      && !stateOptions.replicaId;
     if (shouldAcquireOriginLease) {
-      let startOrigin = null;
-      try { startOrigin = new URL(startUrl).origin; } catch {}
-      if (startOrigin) {
+      let startTarget = null;
+      try {
+        const parsed = new URL(startUrl);
+        startTarget = `${parsed.origin}${parsed.pathname}`;
+      } catch {}
+      if (startTarget) {
         const providerKey = args.provider || 'default';
         const leaseEnv = stateOptions.env ?? { ...process.env, AAP_DATA_DIR: root };
         try {
           originLease = await acquireCrossProcessLease({
-            scope: 'browser-origin',
-            key: `${providerKey}:${startOrigin}`,
-            purpose: `browser_task:${startOrigin}`,
+            scope: 'browser-route',
+            key: `${providerKey}:${startTarget}`,
+            purpose: `browser_task:${startTarget}`,
             ttlMs: 90_000,
             waitTimeoutMs: 15_000,
             signal,
@@ -245,16 +250,16 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
           if (originLease.waitedMs > 50) {
             await trace.record('origin_lease_waited', {
               provider: providerKey,
-              origin: startOrigin,
+              target: startTarget,
               waitedMs: originLease.waitedMs,
             }).catch(() => {});
           }
         } catch (leaseErr) {
-          if (leaseErr?.code === 'LEASE_BUSY') {
+          if (leaseErr?.code === 'LEASE_TIMEOUT' || leaseErr?.code === 'LEASE_BUSY') {
             return fail(browserFailure(
               'BROWSER_ORIGIN_BUSY',
               'browser',
-              `Another agent is currently mutating ${startOrigin} on profile "${providerKey}".`,
+              `Another agent is currently mutating ${startTarget} on profile "${providerKey}".`,
               'agent',
               'Wait briefly and retry once the concurrent write finishes.',
             ));

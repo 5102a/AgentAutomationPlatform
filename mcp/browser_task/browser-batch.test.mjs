@@ -134,6 +134,8 @@ test('batch supports expanded declarative primitives, semantic targets, and read
     { op: 'fill', target: { role: 'textbox', label: 'Comment' }, value: 'hello' },
     { op: 'check', selector: '#agree', target: { role: 'checkbox', name: 'Agree' }, checked: true },
     { op: 'press', key: 'Enter', waitForNavigation: true },
+    { op: 'press', key: 'Control+k' },
+    { op: 'press', key: 'Meta+Shift+z', selector: '#editor' },
     { op: 'hover', target: { role: 'button', name: 'More' } },
     { op: 'scroll', deltaY: 400 },
     { op: 'extract', selector: '.row a', attr: 'href', limit: 10 },

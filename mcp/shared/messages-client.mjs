@@ -48,10 +48,10 @@ function applyUsageFields(target, source) {
 
 function getSharedAgent(isHttps) {
   if (isHttps) {
-    sharedHttpsAgent ??= new HttpsAgent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30_000 });
+    sharedHttpsAgent ??= new HttpsAgent({ keepAlive: true, maxSockets: Infinity, keepAliveMsecs: 30_000 });
     return sharedHttpsAgent;
   }
-  sharedHttpAgent ??= new HttpAgent({ keepAlive: true, maxSockets: 16, keepAliveMsecs: 30_000 });
+  sharedHttpAgent ??= new HttpAgent({ keepAlive: true, maxSockets: Infinity, keepAliveMsecs: 30_000 });
   return sharedHttpAgent;
 }
 

@@ -191,7 +191,7 @@ export function registerDirectBrowserTools({
       if (writeLeaseOrigin) {
         try {
           originLease = await acquireCrossProcessLease({
-            scope: 'browser-origin',
+            scope: 'browser-route',
             key: `${selected.name}:${writeLeaseOrigin}`,
             purpose: `${toolName}:${writeLeaseOrigin}`,
             ttlMs: Math.max(20_000, timeoutMs + 10_000),
@@ -203,12 +203,12 @@ export function registerDirectBrowserTools({
           if (leaseWaitedMs > 50) {
             await trace?.record('origin_lease_waited', {
               provider: selected.name,
-              origin: writeLeaseOrigin,
+              target: writeLeaseOrigin,
               waitedMs: leaseWaitedMs,
             }).catch(() => {});
           }
         } catch (leaseErr) {
-          if (leaseErr?.code === 'LEASE_BUSY') {
+          if (leaseErr?.code === 'LEASE_TIMEOUT' || leaseErr?.code === 'LEASE_BUSY') {
             const ownerPid = leaseErr.owner?.pid ? ` (owner pid=${leaseErr.owner.pid})` : '';
             throw Object.assign(
               new Error(`BROWSER_ORIGIN_BUSY: Another agent is currently mutating ${writeLeaseOrigin} on profile "${selected.name}"${ownerPid}. Retry shortly.`),
@@ -451,7 +451,27 @@ export function registerDirectBrowserTools({
               ...('value' in el && typeof el.value === 'string' && el.value ? { value: el.value.slice(0, 500) } : {}),
             }));
           }
-          return { title, url: location.href, text, truncated: rawText.length > limit, totalTextChars: rawText.length, matches };
+          const hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
+          const hasOtpField = Boolean(document.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="mfa" i],input[id*="otp" i],input[id*="mfa" i]'));
+          const gateText = `${title}\n${rawText.slice(0, 1500)}`;
+          const looksLikeGateText = /(?:sign\s*in|log\s*in|login|two[- ]factor|2fa|mfa|one[- ]time\s*(?:code|password)|session\s*expired|captcha|verify\s*you\s*are\s*human|会话(?:已)?过期|请(?:重新)?登录|双因素|二次验证|动态口令|验证码)/i.test(gateText);
+          const accessGate = (hasPasswordField && looksLikeGateText) || (hasOtpField && looksLikeGateText)
+            ? {
+                detected: true,
+                code: 'USER_ACCESS_REQUIRED',
+                reason: hasOtpField ? 'mfa_or_otp_gate' : 'login_gate',
+                recovery: 'Page presents a login or MFA access gate. Ask the human to sign in in the paired Chrome profile rather than entering credentials automatically.',
+              }
+            : undefined;
+          return {
+            title,
+            url: location.href,
+            text,
+            truncated: rawText.length > limit,
+            totalTextChars: rawText.length,
+            matches,
+            ...(accessGate ? { accessGate } : {}),
+          };
         }, { selectors, limit: maxTextChars });
         assertAllowedPage(extracted.url, selected.origins);
         const extractMs = Math.round(performance.now() - tEval);
@@ -606,7 +626,14 @@ export function registerDirectBrowserTools({
       }
     }
 
-    const startOrigin = (() => { try { return new URL(targetUrl).origin; } catch { return 'default'; } })();
+    const startRoute = (() => {
+      try {
+        const parsed = new URL(targetUrl);
+        return `${parsed.origin}${parsed.pathname}`;
+      } catch {
+        return 'default';
+      }
+    })();
     const dryRunRoutes = dryRun ? buildDryRunMockRoutes() : undefined;
     const response = await withDirectPairedSession({
       toolName: tool,
@@ -614,7 +641,7 @@ export function registerDirectBrowserTools({
       startUrl: targetUrl,
       provider,
       ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
-      ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startOrigin } : {}),
+      ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startRoute } : {}),
       timeoutMs,
       extraSignal: extra.signal,
       extraMeta: extra?._meta,

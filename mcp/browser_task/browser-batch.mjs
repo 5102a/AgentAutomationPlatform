@@ -370,9 +370,19 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const box = el.getBoundingClientRect();
     const opts = { bubbles: true, cancelable: true, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
+    // 按浏览器规范沿祖先链派发不冒泡的 pointerenter / mouseenter（覆盖父容器监听的 HoverCard/Tooltip）
+    const chain = [];
+    for (let cur = el; cur && cur.nodeType === 1 && cur !== document.documentElement; cur = cur.parentElement) {
+      chain.unshift(cur);
+    }
+    for (const ancestor of chain) {
+      ancestor.dispatchEvent(new PointerEvent('pointerenter', { ...opts, bubbles: false }));
+      ancestor.dispatchEvent(new MouseEvent('mouseenter', { ...opts, bubbles: false }));
+    }
     el.dispatchEvent(new PointerEvent('pointerover', opts));
     el.dispatchEvent(new MouseEvent('mouseover', opts));
-    el.dispatchEvent(new MouseEvent('mouseenter', { ...opts, bubbles: false }));
+    el.dispatchEvent(new PointerEvent('pointermove', opts));
+    el.dispatchEvent(new MouseEvent('mousemove', opts));
     return { status: 'ok', ...fallbackMeta };
   }
 
@@ -436,15 +446,45 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     return { status: 'blocked' };
   }
 
-  // --- press ---
+  // --- press（支持单键与组合修饰键，如 Control+k / Ctrl+z / Meta+Shift+p） ---
   if (step.op === 'press') {
     if (probe) return { status: 'ok', ...fallbackMeta };
     el.focus?.();
-    const key = step.key;
-    const opts = { key, bubbles: true, cancelable: true };
+    const parts = String(step.key || '').split('+').map(p => p.trim()).filter(Boolean);
+    let ctrlKey = false;
+    let metaKey = false;
+    let shiftKey = false;
+    let altKey = false;
+    let mainKey = step.key;
+    if (parts.length > 1) {
+      const nonModifiers = [];
+      for (const part of parts) {
+        const low = part.toLowerCase();
+        if (low === 'control' || low === 'ctrl') ctrlKey = true;
+        else if (low === 'meta' || low === 'cmd' || low === 'command') metaKey = true;
+        else if (low === 'shift') shiftKey = true;
+        else if (low === 'alt' || low === 'option') altKey = true;
+        else nonModifiers.push(part);
+      }
+      mainKey = nonModifiers.length > 0 ? nonModifiers[nonModifiers.length - 1] : parts[parts.length - 1];
+    }
+    const keyCode = /^[a-zA-Z]$/.test(mainKey)
+      ? `Key${mainKey.toUpperCase()}`
+      : (/^[0-9]$/.test(mainKey) ? `Digit${mainKey}` : mainKey);
+    const opts = {
+      key: mainKey,
+      code: keyCode,
+      ctrlKey,
+      metaKey,
+      shiftKey,
+      altKey,
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+    };
     const downNotCancelled = el.dispatchEvent(new KeyboardEvent('keydown', opts));
     el.dispatchEvent(new KeyboardEvent('keypress', opts));
-    if (key === 'Enter' && downNotCancelled) {
+    if (mainKey === 'Enter' && !ctrlKey && !metaKey && !altKey && downNotCancelled) {
       if (el instanceof HTMLButtonElement || (el instanceof HTMLInputElement && /^(submit|button)$/i.test(el.type))) {
         el.click();
       } else if (el.form && typeof el.form.requestSubmit === 'function') {

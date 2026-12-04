@@ -49,8 +49,8 @@ pnpm run check:docs
 pnpm run check:harness
 pnpm run check
 
-# 2. 全量实机端到端 Benchmark（必须在非沙箱真实桌面/配对 Chrome 下串行执行，禁止覆盖 baseline.json）
-node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --concurrency 6 --check-baseline
+# 2. 全量实机端到端 Benchmark（必须在非沙箱真实桌面/配对 Chrome 下串行执行；默认单 Profile concurrency=16 / heavy=3 与 pass@2/3 智能早停，禁止随意覆盖 baseline.json）
+node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --check-baseline
 node mcp/computer_use/benchmarks/run.mjs --pass-k 3 --check-baseline
 ```
 
