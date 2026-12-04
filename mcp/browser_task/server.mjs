@@ -735,7 +735,17 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const strictIncomplete = parsedOutput.completed === false
       || (isProtectedWrite && guard?.dispatched() && parsedOutput.completed !== true);
     if (!readOnly && (blocked || strictIncomplete || !hasNonEmptyAnswer)) {
-      throw new Error('The browser agent could not verify the requested outcome.');
+      const reasonParts = [];
+      if (blocked) reasonParts.push(`blocked=${blocked}`);
+      if (strictIncomplete) reasonParts.push('completed=false');
+      const rawAnswer = typeof parsedOutput.answer === 'string'
+        ? parsedOutput.answer.replace(/\s+/g, ' ').trim()
+        : parsedOutput.answer != null
+          ? JSON.stringify(parsedOutput.answer)
+          : '';
+      if (rawAnswer) reasonParts.push(rawAnswer.slice(0, 220));
+      const suffix = reasonParts.length > 0 ? ` (${reasonParts.join('; ')})` : '';
+      throw new Error(`The browser agent could not verify the requested outcome.${suffix}`);
     }
     const answer = parsedOutput.answer;
     const findings = parsedOutput.findings;

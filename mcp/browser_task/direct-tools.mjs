@@ -534,18 +534,22 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
+      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
         const resolvedScreenshotDir = screenshotDir?.trim()
           ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
           : path.join(path.dirname(configFile), 'screenshots');
 
-        const finalUrl = session.page.url();
-        assertAllowedPage(finalUrl, selected.origins);
-        const tSnap = performance.now();
-        const snap = await session.page.snapshot({ includeIframes: false });
-        if (session.page.url() !== finalUrl) throw new Error('The page navigated during inspection. Retry against the intended page.');
-        const snapshotMs = Math.round(performance.now() - tSnap);
+        const isSameOrigin = (left, right) => {
+          try {
+            return new URL(left).origin === new URL(right).origin;
+          } catch {
+            return false;
+          }
+        };
 
+        let finalUrl = '';
+        let snap = null;
+        let snapshotMs = 0;
         let placed = [];
         let overlayMs = 0;
         let captureMs = 0;
@@ -553,65 +557,128 @@ export function registerDirectBrowserTools({
         let cleanupMs = 0;
         let screenshotPath = null;
         let pngBytes = null;
+        let spaNavRetries = 0;
 
-        if (annotations.length > 0) {
-          const tOverlay = performance.now();
-          assertAllowedPage(session.page.url(), selected.origins);
-          placed = await session.page.evaluate(renderAnnotationsInPage, {
-            containerId: ANNOTATE_CONTAINER_ID,
-            items: annotations.map(item => ({
-              ...(item.selector ? { selector: item.selector } : {}),
-              ...(item.box ? { box: item.box } : {}),
-              label: item.label,
-              severity: item.severity ?? 'bug',
-            })),
-            styles: SEVERITY_STYLES,
-          });
-          overlayMs = Math.round(performance.now() - tOverlay);
-        }
+        for (let inspectAttempt = 0; inspectAttempt < 2; inspectAttempt += 1) {
+          finalUrl = session.page.url();
+          assertAllowedPage(finalUrl, selected.origins);
+          placed = [];
+          overlayMs = 0;
+          captureMs = 0;
+          writeMs = 0;
+          cleanupMs = 0;
+          screenshotPath = null;
+          pngBytes = null;
 
-        try {
-          if (captureScreenshot || placed.length > 0) {
-            if (session.page.url() !== finalUrl) throw new Error('The page navigated before screenshot capture.');
-            const tCap = performance.now();
-            const capParams = { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) };
-            if (clipSelector) {
-              const box = await session.page.evaluate(sel => {
-                const el = document.querySelector(sel);
-                if (!el) return null;
-                el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0
-                  ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
-                  : null;
-              }, clipSelector);
-              if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
-              capParams.clip = box;
-              capParams.captureBeyondViewport = true;
-            } else if (clip) {
-              capParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
+          const tSnap = performance.now();
+          snap = await session.page.snapshot({ includeIframes: false });
+          if (session.page.url() !== finalUrl) {
+            const nextUrl = session.page.url();
+            if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
+              assertAllowedPage(nextUrl, selected.origins);
+              spaNavRetries += 1;
+              await delay(250, undefined, { signal });
+              continue;
             }
-            const capRes = await capturePairedScreenshot(session.page, capParams);
-            pngBytes = Buffer.from(capRes.data, 'base64');
-            if (session.page.url() !== finalUrl) throw new Error('The page navigated during screenshot capture.');
-            captureMs = Math.round(performance.now() - tCap);
-            const tWrite = performance.now();
-            await mkdir(resolvedScreenshotDir, { recursive: true });
-            const stamp = new Date().toISOString().replace(/[:.]/g, '-');
-            const prefix = placed.length > 0 ? 'annotated' : 'capture';
-            screenshotPath = path.join(resolvedScreenshotDir, `${prefix}-${stamp}-${randomUUID().slice(0, 6)}.png`);
-            await writeFile(screenshotPath, pngBytes);
-            writeMs = Math.round(performance.now() - tWrite);
+            throw new Error('The page navigated during inspection. Retry against the intended page.');
           }
-        } finally {
-          if (placed.length > 0 && !keepOpen && session.page.url() === finalUrl) {
-            const tClean = performance.now();
-            await session.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
-            cleanupMs = Math.round(performance.now() - tClean);
-          }
-        }
+          snapshotMs = Math.round(performance.now() - tSnap);
 
-        if (session.page.url() !== finalUrl) throw new Error('The page navigated during inspection. Retry against the intended page.');
+          if (annotations.length > 0) {
+            const tOverlay = performance.now();
+            assertAllowedPage(session.page.url(), selected.origins);
+            placed = await session.page.evaluate(renderAnnotationsInPage, {
+              containerId: ANNOTATE_CONTAINER_ID,
+              items: annotations.map(item => ({
+                ...(item.selector ? { selector: item.selector } : {}),
+                ...(item.box ? { box: item.box } : {}),
+                label: item.label,
+                severity: item.severity ?? 'bug',
+              })),
+              styles: SEVERITY_STYLES,
+            });
+            overlayMs = Math.round(performance.now() - tOverlay);
+          }
+
+          let shouldRetrySpaNav = false;
+          try {
+            if (captureScreenshot || placed.length > 0) {
+              if (session.page.url() !== finalUrl) {
+                const nextUrl = session.page.url();
+                if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
+                  assertAllowedPage(nextUrl, selected.origins);
+                  shouldRetrySpaNav = true;
+                } else {
+                  throw new Error('The page navigated before screenshot capture.');
+                }
+              }
+              if (!shouldRetrySpaNav) {
+                const tCap = performance.now();
+                const capParams = { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) };
+                if (clipSelector) {
+                  const box = await session.page.evaluate(sel => {
+                    const el = document.querySelector(sel);
+                    if (!el) return null;
+                    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0
+                      ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
+                      : null;
+                  }, clipSelector);
+                  if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
+                  capParams.clip = box;
+                  capParams.captureBeyondViewport = true;
+                } else if (clip) {
+                  capParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
+                }
+                const capRes = await capturePairedScreenshot(session.page, capParams);
+                pngBytes = Buffer.from(capRes.data, 'base64');
+                if (session.page.url() !== finalUrl) {
+                  const nextUrl = session.page.url();
+                  if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
+                    assertAllowedPage(nextUrl, selected.origins);
+                    shouldRetrySpaNav = true;
+                  } else {
+                    throw new Error('The page navigated during screenshot capture.');
+                  }
+                }
+                if (!shouldRetrySpaNav) {
+                  captureMs = Math.round(performance.now() - tCap);
+                  const tWrite = performance.now();
+                  await mkdir(resolvedScreenshotDir, { recursive: true });
+                  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+                  const prefix = placed.length > 0 ? 'annotated' : 'capture';
+                  screenshotPath = path.join(resolvedScreenshotDir, `${prefix}-${stamp}-${randomUUID().slice(0, 6)}.png`);
+                  await writeFile(screenshotPath, pngBytes);
+                  writeMs = Math.round(performance.now() - tWrite);
+                }
+              }
+            }
+          } finally {
+            if (placed.length > 0 && (!keepOpen || shouldRetrySpaNav) && (shouldRetrySpaNav || session.page.url() === finalUrl)) {
+              const tClean = performance.now();
+              await session.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
+              cleanupMs = Math.round(performance.now() - tClean);
+            }
+          }
+
+          if (shouldRetrySpaNav) {
+            spaNavRetries += 1;
+            await delay(250, undefined, { signal });
+            continue;
+          }
+          if (session.page.url() !== finalUrl) {
+            const nextUrl = session.page.url();
+            if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
+              assertAllowedPage(nextUrl, selected.origins);
+              spaNavRetries += 1;
+              await delay(250, undefined, { signal });
+              continue;
+            }
+            throw new Error('The page navigated during inspection. Retry against the intended page.');
+          }
+          break;
+        }
         const diagnostics = compactDiagnostics(await session.getDiagnostics?.());
         const tFinish = performance.now();
         const tabCleanup = await closeSession(keepOpen);

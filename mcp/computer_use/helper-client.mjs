@@ -1,8 +1,46 @@
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import readline from 'node:readline';
+
+function runMacClipboard(action, text, { timeoutMs = 5_000, signal } = {}) {
+  if (action === 'clipboard_read') {
+    return new Promise((resolve, reject) => {
+      execFile('/usr/bin/pbpaste', [], {
+        encoding: 'utf8',
+        maxBuffer: 4 * 1024 * 1024,
+        timeout: Math.max(1000, Math.min(timeoutMs, 10_000)),
+        signal,
+        env: { ...process.env, LANG: process.env.LANG || 'en_US.UTF-8' },
+      }, (err, stdout) => {
+        if (err) return reject(err);
+        resolve({ action: 'clipboard_read', text: stdout ?? '' });
+      });
+    });
+  }
+  return new Promise((resolve, reject) => {
+    const child = spawn('/usr/bin/pbcopy', [], {
+      stdio: ['pipe', 'ignore', 'pipe'],
+      signal,
+      env: { ...process.env, LANG: process.env.LANG || 'en_US.UTF-8' },
+    });
+    let stderr = '';
+    const timer = setTimeout(() => {
+      try { child.kill('SIGKILL'); } catch {}
+      reject(new Error('pbcopy timed out.'));
+    }, Math.max(1000, Math.min(timeoutMs, 10_000)));
+    timer.unref?.();
+    child.stderr?.on('data', chunk => { stderr += chunk.toString('utf8'); });
+    child.on('error', err => { clearTimeout(timer); reject(err); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      if (code === 0) resolve({ action: 'clipboard_write', written: Buffer.byteLength(String(text ?? ''), 'utf8') });
+      else reject(new Error(`pbcopy exited with code ${code}${stderr ? `: ${stderr.trim()}` : ''}`));
+    });
+    child.stdin.end(String(text ?? ''), 'utf8');
+  });
+}
 
 function readBinaryStamp(command) {
   if (typeof command !== 'string' || !isAbsolute(command)) return null;
@@ -132,50 +170,62 @@ export class HelperClient {
     const id = randomUUID();
     const payload = JSON.stringify({ id, method, params }) + '\n';
 
-    return await new Promise((resolve, reject) => {
-      const cleanup = () => {
-        clearTimeout(timer);
-        signal?.removeEventListener('abort', onAbort);
-      };
-      const onAbort = () => {
-        if (!this.pending.has(id)) return;
-        this.pending.delete(id);
-        cleanup();
-        const err = new Error(`Desktop helper call '${method}' aborted.`);
-        err.code = 'ABORTED';
-        reject(err);
-      };
-      const timer = setTimeout(() => {
-        if (!this.pending.has(id)) return;
-        this.pending.delete(id);
-        cleanup();
-        const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
-        err.code = 'HELPER_TIMEOUT';
-        reject(err);
-      }, timeoutMs);
-      timer.unref?.();
-
-      signal?.addEventListener('abort', onAbort, { once: true });
-      this.pending.set(id, {
-        timer,
-        resolve: value => {
-          cleanup();
-          resolve(value);
-        },
-        reject: err => {
-          cleanup();
-          reject(err);
-        },
-      });
-
-      this.child.stdin.write(payload, err => {
-        if (err && this.pending.has(id)) {
+    try {
+      return await new Promise((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+        };
+        const onAbort = () => {
+          if (!this.pending.has(id)) return;
           this.pending.delete(id);
           cleanup();
+          const err = new Error(`Desktop helper call '${method}' aborted.`);
+          err.code = 'ABORTED';
           reject(err);
-        }
+        };
+        const timer = setTimeout(() => {
+          if (!this.pending.has(id)) return;
+          this.pending.delete(id);
+          cleanup();
+          const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
+          err.code = 'HELPER_TIMEOUT';
+          reject(err);
+        }, timeoutMs);
+        timer.unref?.();
+
+        signal?.addEventListener('abort', onAbort, { once: true });
+        this.pending.set(id, {
+          timer,
+          resolve: value => {
+            cleanup();
+            resolve(value);
+          },
+          reject: err => {
+            cleanup();
+            reject(err);
+          },
+        });
+
+        this.child.stdin.write(payload, err => {
+          if (err && this.pending.has(id)) {
+            this.pending.delete(id);
+            cleanup();
+            reject(err);
+          }
+        });
       });
-    });
+    } catch (err) {
+      if (
+        process.platform === 'darwin'
+        && method === 'perform_action'
+        && (params?.action === 'clipboard_read' || params?.action === 'clipboard_write')
+        && /Unsupported action:\s*clipboard_(?:read|write)/i.test(String(err?.message ?? ''))
+      ) {
+        return await runMacClipboard(params.action, params.text, { timeoutMs, signal });
+      }
+      throw err;
+    }
   }
 
   async close() {

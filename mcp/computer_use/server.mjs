@@ -169,6 +169,7 @@ server.registerTool('desktop_windows', {
     promptPermissions: z.boolean().optional().describe('If true and permissions are missing on macOS, trigger the native macOS permission registration prompt and open System Settings.'),
   },
 }, async ({ appFilter, promptPermissions = false }) => {
+  const started = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     const [health, list] = await Promise.all([
@@ -182,11 +183,13 @@ server.registerTool('desktop_windows', {
       ? list.windows.filter(w =>
           w.appName?.toLowerCase().includes(needle) || w.title?.toLowerCase().includes(needle))
       : list.windows;
-    await trace.record('desktop_windows', { appFilter, windowCount: windows.length, focusedApp: list.focusedApp });
+    const elapsedMs = Math.round(performance.now() - started);
+    await trace.record('desktop_windows', { appFilter, windowCount: windows.length, focusedApp: list.focusedApp, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_windows',
       ok: true,
+      elapsedMs,
       windowCount: windows.length,
       focusedApp: list.focusedApp,
     }).catch(() => {});
@@ -202,11 +205,13 @@ server.registerTool('desktop_windows', {
       windows,
     });
   } catch (err) {
-    await trace.record('desktop_windows_error', { code: err.code, message: err.message }).catch(() => {});
+    const elapsedMs = Math.round(performance.now() - started);
+    await trace.record('desktop_windows_error', { code: err.code, message: err.message, elapsedMs }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_windows',
       ok: false,
+      elapsedMs,
       error: err.message,
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_WINDOWS_FAILED', err.message, { traceId: trace.id });
@@ -243,6 +248,7 @@ server.registerTool('desktop_inspect', {
   annotations,
   returnImage = true,
 }) => {
+  const started = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     const list = await helper.call('list_windows');
@@ -307,6 +313,7 @@ server.registerTool('desktop_inspect', {
       ...(resolvedAnnotations ? { annotations: resolvedAnnotations } : {}),
     });
 
+    const elapsedMs = Math.round(performance.now() - started);
     await trace.record('inspect', {
       mode: effectiveMode,
       windowId: resolvedWindowId,
@@ -314,11 +321,13 @@ server.registerTool('desktop_inspect', {
       elementCount: accessibility?.elements?.length ?? 0,
       hasRegion: Boolean(region),
       annotationCount: resolvedAnnotations?.length ?? 0,
+      elapsedMs,
     });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_inspect',
       ok: true,
+      elapsedMs,
       mode: effectiveMode,
       targetApp,
       windowId: resolvedWindowId,
@@ -346,11 +355,13 @@ server.registerTool('desktop_inspect', {
 
     return okResult(payload, returnImage && cap.base64 ? [{ base64: cap.base64, mimeType: cap.mimeType }] : []);
   } catch (err) {
-    await trace.record('inspect_error', { code: err.code, message: err.message }).catch(() => {});
+    const elapsedMs = Math.round(performance.now() - started);
+    await trace.record('inspect_error', { code: err.code, message: err.message, elapsedMs }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_inspect',
       ok: false,
+      elapsedMs,
       targetApp,
       error: err.message,
     }).catch(() => {});
@@ -398,29 +409,49 @@ server.registerTool('desktop_act', {
     windowId: z.number().int().optional().describe('Target windowId for background ax_press / ax_set_value or window management.'),
     targetApp: z.string().max(120).optional().describe('Enforce that this app is focused before dispatching physical input.'),
     targetWindowId: z.number().int().optional().describe('Enforce that this windowId is focused before dispatching physical input.'),
+    refocusIfNeeded: z.boolean().optional().describe('When true and targetApp/targetWindowId lost focus to a non-sensitive window, attempt one focus_app recovery before dispatching input (default false).'),
     durationMs: z.number().int().min(50).max(10_000).optional(),
   },
 }, async (input) => {
+  const started = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
-    const winSnap = await helper.call('list_windows');
+    let winSnap = await helper.call('list_windows');
     const bypassFocusGuard = [
       'focus_app', 'open_app', 'show_desktop', 'wait', 'wait_for_settle', 'wait_for_visual',
       'ax_press', 'ax_set_value', 'clipboard_read', 'clipboard_write',
       'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
     ].includes(input.action);
     if (!bypassFocusGuard) {
-      const guard = checkWindowGuard(winSnap, {
+      let guard = checkWindowGuard(winSnap, {
         targetApp: input.targetApp,
         targetWindowId: input.targetWindowId,
       });
+      if (!guard.ok && guard.code === 'TARGET_WINDOW_CHANGED' && input.refocusIfNeeded === true) {
+        const targetWin = input.targetWindowId !== undefined
+          ? winSnap.windows.find(w => w.windowId === input.targetWindowId)
+          : input.targetApp
+            ? winSnap.windows.find(w => w.appName?.toLowerCase() === input.targetApp.trim().toLowerCase())
+              ?? winSnap.windows.find(w => w.appName?.toLowerCase().includes(input.targetApp.trim().toLowerCase()))
+            : null;
+        if (targetWin?.appName) {
+          await helper.call('perform_action', { action: 'focus_app', appName: targetWin.appName }).catch(() => {});
+          winSnap = await helper.call('list_windows');
+          guard = checkWindowGuard(winSnap, {
+            targetApp: input.targetApp,
+            targetWindowId: input.targetWindowId,
+          });
+        }
+      }
       if (!guard.ok) {
-        await trace.record('guard_blocked', { code: guard.code, message: guard.message });
+        const elapsedMs = Math.round(performance.now() - started);
+        await trace.record('guard_blocked', { code: guard.code, message: guard.message, elapsedMs });
         await appendDesktopTraceIndex(config.traceRoot, {
           traceId: trace.id,
           tool: 'desktop_act',
           action: input.action,
           ok: false,
+          elapsedMs,
           error: guard.code,
         }).catch(() => {});
         return errResult(guard.code, guard.message, { traceId: trace.id, recovery: guard.recovery });
@@ -431,6 +462,7 @@ server.registerTool('desktop_act', {
     delete params.coordinateSpace;
     delete params.targetApp;
     delete params.targetWindowId;
+    delete params.refocusIfNeeded;
 
     if (input.coordinateSpace === 'normalized') {
       const refWindow = input.targetWindowId !== undefined
@@ -457,12 +489,14 @@ server.registerTool('desktop_act', {
     const res = await (bypassFocusGuard
       ? helper.call('perform_action', params)
       : withDesktopExclusiveLease(`desktop_act:${input.action}`, { waitTimeoutMs: 15_000 }, () => helper.call('perform_action', params)));
-    await trace.record('atomic_action', { ...sanitizeActionForTrace(params), cursor: res.cursor });
+    const elapsedMs = Math.round(performance.now() - started);
+    await trace.record('atomic_action', { ...sanitizeActionForTrace(params), cursor: res.cursor, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_act',
       action: input.action,
       ok: true,
+      elapsedMs,
     }).catch(() => {});
     return okResult({
       traceId: trace.id,
@@ -470,12 +504,14 @@ server.registerTool('desktop_act', {
       result: res,
     });
   } catch (err) {
-    await trace.record('atomic_action_error', { code: err.code, message: err.message });
+    const elapsedMs = Math.round(performance.now() - started);
+    await trace.record('atomic_action_error', { code: err.code, message: err.message, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_act',
       action: input.action,
       ok: false,
+      elapsedMs,
       error: err.message,
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_ACT_FAILED', err.message, { traceId: trace.id });
@@ -714,6 +750,7 @@ server.registerTool('desktop_guide', {
     banner: z.string().max(300).optional().describe('Optional bottom banner text.'),
   },
 }, async ({ action, displayId, windowId, markers, banner }) => {
+  const started = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     let res;
@@ -730,21 +767,25 @@ server.registerTool('desktop_guide', {
     } else {
       res = await helper.call('guide_status', {});
     }
-    await trace.record('desktop_guide', { action, markerCount: markers?.length ?? 0, result: res });
+    const elapsedMs = Math.round(performance.now() - started);
+    await trace.record('desktop_guide', { action, markerCount: markers?.length ?? 0, result: res, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_guide',
       action,
       ok: true,
+      elapsedMs,
     }).catch(() => {});
     return okResult({ traceId: trace.id, ok: true, result: res });
   } catch (err) {
-    await trace.record('desktop_guide_error', { action, code: err.code, message: err.message }).catch(() => {});
+    const elapsedMs = Math.round(performance.now() - started);
+    await trace.record('desktop_guide_error', { action, code: err.code, message: err.message, elapsedMs }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_guide',
       action,
       ok: false,
+      elapsedMs,
       error: err.message,
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_GUIDE_FAILED', err.message, { traceId: trace.id });
