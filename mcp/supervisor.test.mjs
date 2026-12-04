@@ -339,3 +339,77 @@ rl.on('line', line => {
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('supervisor spins down idle worker and transparently wakes latest version on next request', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-sup-idle-'));
+  const v1Dir = join(workDir, 'v1');
+  const v2Dir = join(workDir, 'v2');
+  const currentLink = join(workDir, 'current');
+  const generationFile = join(workDir, '.generation');
+  await mkdir(v1Dir, { recursive: true });
+  await mkdir(v2Dir, { recursive: true });
+
+  await writeFile(join(v1Dir, 'worker.mjs'), makeMockWorkerScript('1.0.0', [{ name: 'ping', description: 'v1' }]));
+  await writeFile(join(v2Dir, 'worker.mjs'), makeMockWorkerScript('2.0.0', [{ name: 'ping', description: 'v2' }]));
+  await switchDirLink(v1Dir, currentLink);
+  await writeFile(generationFile, JSON.stringify({ release: 'v1', generation: 'idle-gen-1' }));
+
+  const child = spawn(process.execPath, [SUPERVISOR_PATH, 'idle_demo', join(currentLink, 'worker.mjs')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      AAP_MCP_GENERATION_FILE: generationFile,
+      AAP_MCP_IDLE_SHUTDOWN_MS: '250',
+    },
+  });
+
+  let stderrBuf = '';
+  child.stderr.on('data', chunk => { stderrBuf += chunk.toString('utf8'); });
+
+  try {
+    const rpc = createJsonRpcClient(child);
+    const initRes = await rpc.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0.0' },
+    });
+    assert.equal(initRes.serverInfo.version, '1.0.0');
+    rpc.notify('notifications/initialized');
+
+    const call1 = await rpc.request('tools/call', { name: 'ping', arguments: {} });
+    const p1 = JSON.parse(call1.content[0].text);
+    assert.equal(p1.version, '1.0.0');
+
+    const deadline = Date.now() + 4000;
+    let exited = false;
+    while (Date.now() < deadline) {
+      try {
+        process.kill(p1.pid, 0);
+      } catch {
+        exited = true;
+        break;
+      }
+      await new Promise(r => setTimeout(r, 80));
+    }
+    assert.equal(exited, true, `idle worker pid=${p1.pid} should have exited; stderr=${stderrBuf}`);
+
+    await switchDirLink(v2Dir, currentLink);
+    await writeFile(generationFile, JSON.stringify({ release: 'v2', generation: 'idle-gen-2' }));
+    await new Promise(r => setTimeout(r, 300));
+
+    const call2 = await rpc.request('tools/call', { name: 'ping', arguments: {} });
+    const p2 = JSON.parse(call2.content[0].text);
+    assert.equal(p2.version, '2.0.0');
+    assert.notEqual(p2.pid, p1.pid);
+  } finally {
+    try { child.stdin.end(); } catch {}
+    await new Promise(resolveExit => {
+      if (child.exitCode !== null) return resolveExit();
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolveExit(); }, 3000);
+      t.unref?.();
+      child.once('exit', () => { clearTimeout(t); resolveExit(); });
+    });
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

@@ -12,6 +12,7 @@ test('the host catalog discovers canonical MCP entries across win32/darwin/linux
   assert.ok(browser);
   assert.match(browser.version, /^\d+\.\d+\.\d+/);
   assert.equal(browser.supported, true);
+  assert.equal(browser.defaultInstall, false);
   assert.equal('legacyName' in browser, false);
   assert.equal(entries.some(entry => entry.name === 'browser_task'), false);
   assert.match(browser.entry, /browser_task[\\/]aap-browser\.mjs$/);
@@ -31,7 +32,7 @@ test('the host catalog discovers canonical MCP entries across win32/darwin/linux
   const hub = entries.find(entry => entry.name === 'aap');
   assert.ok(hub);
   assert.equal(hub.supported, true);
-  assert.equal(hub.defaultInstall, false);
+  assert.equal(hub.defaultInstall, true);
   assert.match(hub.entry, /mcp[\\/]hub\.mjs$/);
 });
 
@@ -81,4 +82,40 @@ test('updates managed canonical stdio argv in JSON, Codex TOML, and DSH without 
   assert.ok(updatedDsh.includes(JSON.stringify([next])));
   assert.match(updatedDsh, /id: mcp-aap-browser-use[\s\S]*serverName: aap_browser_use/);
   assert.equal(renderClient({ client: 'dsh', file: 'memory', format: 'dsh' }, updatedDsh, [definition]), updatedDsh);
+});
+
+test('installing unified aap hub prunes legacy managed split MCP entries across JSON, TOML, and DSH', () => {
+  const browserEntry = join(tmpdir(), 'snap-1', 'mcp', 'browser_task', 'aap-browser.mjs');
+  const computerEntry = join(tmpdir(), 'snap-1', 'mcp', 'computer_use', 'aap-computer.mjs');
+  const hubEntry = join(tmpdir(), 'snap-2', 'mcp', 'hub.mjs');
+  const hubDef = { name: 'aap', entry: hubEntry, spec: { command: 'pythonw.exe', args: [hubEntry] } };
+
+  const jsonBefore = JSON.stringify({
+    mcpServers: {
+      other: { command: 'other' },
+      aap_browser_use: { command: 'pythonw.exe', args: ['supervisor.mjs', 'aap_browser_use', browserEntry] },
+      aap_computer_use: { command: 'pythonw.exe', args: ['supervisor.mjs', 'aap_computer_use', computerEntry] },
+    },
+  });
+  const jsonAfter = JSON.parse(renderClient({ client: 'pi', file: 'memory', format: 'json' }, jsonBefore, [hubDef]));
+  assert.deepEqual(Object.keys(jsonAfter.mcpServers).sort(), ['aap', 'other']);
+
+  const tomlBefore = '[mcp_servers.other]\ncommand = "other"\n\n'
+    + `[mcp_servers.aap_browser_use]\ncommand = "pythonw.exe"\nargs = ${JSON.stringify(['supervisor.mjs', 'aap_browser_use', browserEntry])}\n\n`
+    + '[mcp_servers.aap_browser_use.env]\nFOO = "1"\n\n'
+    + `[mcp_servers.aap_computer_use]\ncommand = "pythonw.exe"\nargs = ${JSON.stringify(['supervisor.mjs', 'aap_computer_use', computerEntry])}\n`;
+  const tomlAfter = renderClient({ client: 'codex', file: 'memory', format: 'toml' }, tomlBefore, [hubDef]);
+  assert.match(tomlAfter, /\[mcp_servers\.other\]/);
+  assert.match(tomlAfter, /\[mcp_servers\.aap\]/);
+  assert.doesNotMatch(tomlAfter, /\[mcp_servers\.aap_browser_use/);
+  assert.doesNotMatch(tomlAfter, /\[mcp_servers\.aap_computer_use/);
+
+  // 非 AAP 托管的同名配置必须保留，绝不误删
+  const unmanagedJson = JSON.stringify({
+    mcpServers: {
+      aap_browser_use: { command: 'custom-bin', args: ['third-party.mjs'] },
+    },
+  });
+  const unmanagedAfter = JSON.parse(renderClient({ client: 'pi', file: 'memory', format: 'json' }, unmanagedJson, [hubDef]));
+  assert.deepEqual(Object.keys(unmanagedAfter.mcpServers).sort(), ['aap', 'aap_browser_use']);
 });

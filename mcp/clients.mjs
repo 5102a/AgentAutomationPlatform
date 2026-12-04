@@ -96,6 +96,61 @@ function updateBlock(block, spec) {
     .replace(/^( *args\s*(?:=|:)\s*).+$/m, (_, lead) => lead + JSON.stringify(spec.args));
 }
 
+function isManagedLegacyEntry(name, previous) {
+  if (!previous?.command || !Array.isArray(previous.args)) return false;
+  const oldEntry = previous.args.at(-1);
+  if (typeof oldEntry !== 'string') return false;
+  if (name === 'aap_browser_use') return isManagedBrowserEntry(oldEntry);
+  if (name === 'aap_computer_use') return isManagedComputerEntry(oldEntry);
+  return false;
+}
+
+function pruneLegacyManagedServers(target, output, servers) {
+  const installsHub = servers.some(server => server.name === 'aap' && isManagedHubEntry(server.entry));
+  if (!installsHub) return output;
+  const keptNames = new Set(servers.map(server => server.name));
+  const legacyNames = ['aap_browser_use', 'aap_computer_use'].filter(name => !keptNames.has(name));
+  if (!legacyNames.length) return output;
+
+  if (target.format === 'json') {
+    const data = JSON.parse(output.trim() || '{}');
+    if (!data || typeof data !== 'object' || Array.isArray(data) || !data.mcpServers || typeof data.mcpServers !== 'object') {
+      return output;
+    }
+    let changed = false;
+    for (const name of legacyNames) {
+      if (Object.hasOwn(data.mcpServers, name) && isManagedLegacyEntry(name, data.mcpServers[name])) {
+        delete data.mcpServers[name];
+        changed = true;
+      }
+    }
+    return changed ? JSON.stringify(data, null, 2) + '\n' : output;
+  }
+
+  if (target.format === 'toml') {
+    let next = output;
+    for (const name of legacyNames) {
+      const mainPattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
+      const match = mainPattern.exec(next);
+      if (!match || !isManagedLegacyEntry(name, readStdioBlock(match[0]))) continue;
+      next = next.replace(match[0], '');
+      const subPattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\.[^\\]]+\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'gm');
+      next = next.replace(subPattern, '');
+    }
+    return next.replace(/^\r?\n+/, '').replace(/\r?\n{3,}/g, '\n\n').trimEnd() + '\n';
+  }
+
+  let next = output;
+  for (const name of legacyNames) {
+    const id = 'mcp-' + name.replaceAll('_', '-');
+    const pattern = new RegExp(`(?:\\r?\\n)*^- insert:\\r?\\n    - id: ${escape(id)}\\r?\\n      name: '@deepseek-ai/dsh-mcp-client'\\r?\\n      config:\\r?\\n        serverName: ${escape(name)}\\r?\\n        transport: stdio\\r?\\n        command: [^\\r\\n]+\\r?\\n        args: [^\\r\\n]+\\r?\\n?`, 'm');
+    const match = pattern.exec(next);
+    if (!match || !isManagedLegacyEntry(name, readStdioBlock(match[0]))) continue;
+    next = next.replace(match[0], '');
+  }
+  return next.trimEnd() + '\n';
+}
+
 export function renderClient(target, before, servers) {
   let output = (before ?? '').replace(/^\uFEFF/, '');
   for (const { name, spec, entry } of servers) {
@@ -139,7 +194,7 @@ export function renderClient(target, before, servers) {
       }
     }
   }
-  return output;
+  return pruneLegacyManagedServers(target, output, servers);
 }
 
 const readConfig = target => readFile(target, 'utf8').catch(error => {

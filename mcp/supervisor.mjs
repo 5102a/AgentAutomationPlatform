@@ -38,6 +38,12 @@ const generationFile = process.env.AAP_MCP_GENERATION_FILE?.trim()
 
 const WORKER_INIT_TIMEOUT_MS = Number(process.env.AAP_MCP_RELOAD_TIMEOUT_MS || 15_000);
 const WORKER_STOP_TIMEOUT_MS = 3_000;
+const WORKER_IDLE_SHUTDOWN_MS = (() => {
+  const raw = process.env.AAP_MCP_IDLE_SHUTDOWN_MS;
+  if (raw === undefined || raw === '') return 300_000;
+  const parsed = Number(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+})();
 
 function resolveMcpRoot(targetEntry) {
   const dir = dirname(targetEntry);
@@ -134,6 +140,40 @@ let lastToolsHash = null;
 let reloadInProgress = null;
 let pendingReload = false;
 let internalSeq = 0;
+let idleTimer = null;
+
+function clearIdleTimer() {
+  if (idleTimer) {
+    clearTimeout(idleTimer);
+    idleTimer = null;
+  }
+}
+
+async function spinDownIdleWorker() {
+  clearIdleTimer();
+  if (shuttingDown || reloadInProgress || !worker || !savedInitializeParams) return;
+  if (clientInFlight.size > 0 || queuedClientMessages.length > 0) return;
+  const oldWorker = worker;
+  worker = null;
+  workerReady = false;
+  await stopWorker(oldWorker);
+  logInfo(`worker 空闲超过 ${WORKER_IDLE_SHUTDOWN_MS}ms，已自动休眠释放内存（下次调用自动无感唤醒）`);
+  void appendRuntimeEvent({
+    component: `supervisor:${serverName}`,
+    kind: 'worker_idle_spindown',
+    idleMs: WORKER_IDLE_SHUTDOWN_MS,
+  });
+}
+
+function scheduleIdleShutdown() {
+  clearIdleTimer();
+  if (WORKER_IDLE_SHUTDOWN_MS <= 0 || shuttingDown || !worker || !savedInitializeParams) return;
+  if (clientInFlight.size > 0 || queuedClientMessages.length > 0 || reloadInProgress) return;
+  idleTimer = setTimeout(() => {
+    void spinDownIdleWorker();
+  }, WORKER_IDLE_SHUTDOWN_MS);
+  idleTimer.unref?.();
+}
 
 /** @type {Map<string, { child: import('node:child_process').ChildProcess, resolve: (v: unknown) => void, reject: (e: Error) => void, timer: NodeJS.Timeout }>} */
 const internalPending = new Map();
@@ -252,6 +292,8 @@ function attachWorkerHandlers(child) {
         void triggerReload('drained').catch(err => {
           logInfo(`热重载失败（保留现状待下次重试）：${err.message}`);
         });
+      } else if (clientInFlight.size === 0 && queuedClientMessages.length === 0) {
+        scheduleIdleShutdown();
       }
       return;
     }
@@ -447,11 +489,15 @@ async function triggerReload(reason) {
   } finally {
     reloadInProgress = null;
     flushQueuedMessages();
+    if (clientInFlight.size === 0 && queuedClientMessages.length === 0) {
+      scheduleIdleShutdown();
+    }
   }
 }
 
 async function handleClientMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
+  clearIdleTimer();
 
   // 记录 initialize 握手参数
   if (msg.method === 'initialize') {
@@ -480,6 +526,7 @@ async function handleClientMessage(msg) {
     if (worker && worker.exitCode === null && !worker.killed) {
       sendToWorker(worker, msg);
     }
+    scheduleIdleShutdown();
     return;
   }
 
@@ -543,7 +590,7 @@ function startWatchers() {
         if (shuttingDown) return;
         clearTimeout(watchDebounce);
         watchDebounce = setTimeout(async () => {
-          if (shuttingDown || !savedInitializeParams) return;
+          if (shuttingDown || !savedInitializeParams || !worker) return;
           const target = await computeTargetFingerprint();
           if (target.fingerprint === workerFingerprint) return;
           if (clientInFlight.size > 0) {
@@ -593,6 +640,7 @@ process.stdin.on('data', parseClientLine);
 async function shutdown(code = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
+  clearIdleTimer();
   clearTimeout(watchDebounce);
   for (const w of watchers) {
     try { w.close(); } catch {}

@@ -43,7 +43,7 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.97';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.98';
 
 export const HUB_TOOLS = [
   {
@@ -774,5 +774,5 @@ if (isMain) {
   const shutdown = () => { rl.close(); return hub.close(); };
   process.once('SIGINT', () => { void shutdown().finally(() => process.exit(0)); });
   process.once('SIGTERM', () => { void shutdown().finally(() => process.exit(0)); });
-  process.stdin.once('end', () => { void shutdown(); });
+  process.stdin.once('end', () => { void shutdown().finally(() => process.exit(0)); });
 }

@@ -1186,7 +1186,9 @@ export async function applyUpdate(options: {
           list(): Promise<Array<{ name: string; supported: boolean; defaultInstall?: boolean }>>;
           install(servers: readonly unknown[], client: string | undefined, env: NodeJS.ProcessEnv): Promise<unknown>;
         };
-        const available = (await catalog.list()).filter(item => item.supported && item.defaultInstall !== false);
+        const allEntries = (await catalog.list()).filter(item => item.supported);
+        const exact = allEntries.filter(item => item.name === name);
+        const available = exact.length > 0 ? exact : allEntries;
         if (available.length > 0) {
           await catalog.install(available, undefined, env);
         }

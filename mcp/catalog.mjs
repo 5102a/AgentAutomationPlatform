@@ -60,7 +60,7 @@ export async function list() {
       realEntry: file,
       location,
       supported: !platforms || platforms.includes(process.platform),
-      defaultInstall: true,
+      defaultInstall: false,
     });
   }
   const hubEntry = join(root, 'hub.mjs');
@@ -70,12 +70,12 @@ export async function list() {
     registry.push({
       name: 'aap',
       version: resolvedVer,
-      description: 'AAP 统一精简外骨骼入口（10 核心工具 / <4KB Schema，按需直通 Browser/Desktop/配方/安全护栏）',
+      description: 'AAP 统一精简外骨骼入口（11 核心工具 / <6KB Schema，按需直通 Browser/Desktop/配方/安全护栏）',
       entry: hubEntry,
       realEntry: await realpath(hubEntry),
       location: root,
       supported: true,
-      defaultInstall: false,
+      defaultInstall: true,
     });
   }
   return registry.sort((a, b) => a.name.localeCompare(b.name));
@@ -181,7 +181,17 @@ export async function install(servers, client, env = process.env) {
       ...server,
       spec: (await config(server, env)).mcpServers[server.name],
     }))) : [];
-    for (const server of servers) await installDependencies(server, env);
+    const depTargets = [...servers];
+    if (servers.some(server => server.location === root)) {
+      const seen = new Set(depTargets.map(server => server.name));
+      for (const candidate of await list()) {
+        if (candidate.location !== root && candidate.supported && !seen.has(candidate.name)) {
+          depTargets.push(candidate);
+          seen.add(candidate.name);
+        }
+      }
+    }
+    for (const server of depTargets) await installDependencies(server, env);
     const registrations = client ? await installClients(targets, entries) : [];
     return { servers: servers.map(server => server.name), registrations };
   }).catch(error => {
