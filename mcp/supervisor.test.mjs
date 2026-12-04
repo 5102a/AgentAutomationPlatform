@@ -205,3 +205,57 @@ test('MCP Supervisor：不断开 stdio 连接自动热切新版代码、推送 t
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('MCP Supervisor 混沌测试：新版启动即崩溃时自动拉黑并回滚至上一稳定版本且 stdio 不断连', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-mcp-sup-rollback-'));
+  const v1Dir = join(workDir, 'snap-v1');
+  const brokenDir = join(workDir, 'snap-broken');
+  const currentRoot = join(workDir, 'current-mcp');
+  const currentServerDir = join(currentRoot, 'demo');
+  const generationFile = join(currentRoot, '.generation');
+
+  await mkdir(v1Dir, { recursive: true });
+  await mkdir(brokenDir, { recursive: true });
+  await mkdir(currentRoot, { recursive: true });
+
+  await writeFile(join(v1Dir, 'server.mjs'), makeMockWorkerScript('v1-good', [{ name: 'ping', description: 'good' }]));
+  await writeFile(join(brokenDir, 'server.mjs'), 'throw new Error("BROKEN_ON_STARTUP");\n');
+  await switchDirLink(v1Dir, currentServerDir);
+  await writeFile(generationFile, JSON.stringify({ release: 'v1', generation: 'gen-1' }));
+
+  const child = spawn(process.execPath, [SUPERVISOR_PATH, 'demo_mcp', join(currentServerDir, 'server.mjs')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: { ...process.env, AAP_MCP_GENERATION_FILE: generationFile },
+  });
+
+  try {
+    const rpc = createJsonRpcClient(child);
+    const initRes = await rpc.request('initialize', {
+      protocolVersion: '2024-11-05',
+      capabilities: {},
+      clientInfo: { name: 'test-client', version: '1.0.0' },
+    });
+    assert.equal(initRes.serverInfo.version, 'v1-good');
+    rpc.notify('notifications/initialized');
+
+    // 切换到坏版本并触发热重载
+    await switchDirLink(brokenDir, currentServerDir);
+    await writeFile(generationFile, JSON.stringify({ release: 'v2-bad', generation: 'gen-2-bad' }));
+    await new Promise(r => setTimeout(r, 400));
+
+    // Supervisor 必须自动拉黑坏指纹并回切到 v1-good，客户端后续调用完全成功
+    const callAfter = await rpc.request('tools/call', { name: 'ping', arguments: {} });
+    const payload = JSON.parse(callAfter.content[0].text);
+    assert.equal(payload.version, 'v1-good');
+  } finally {
+    try { child.stdin.end(); } catch {}
+    await new Promise(resolveExit => {
+      if (child.exitCode !== null) return resolveExit();
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolveExit(); }, 3000);
+      t.unref?.();
+      child.once('exit', () => { clearTimeout(t); resolveExit(); });
+    });
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

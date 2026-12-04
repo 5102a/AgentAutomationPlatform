@@ -190,8 +190,12 @@ async function readQueueFileUnlocked(repoRoot: string, options: MergeQueueOption
   const canonicalRoot = canonicalRepoRoot(repoRoot);
   const file = queueFilePath(canonicalRoot, options);
   try {
-    const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<MergeQueueFile>;
-    if (parsed && parsed.schemaVersion === 1 && Array.isArray(parsed.items)) {
+    const parsed = JSON.parse(await readFile(file, 'utf8')) as Partial<MergeQueueFile> & { readonly minReaderVersion?: number };
+    const minReader = typeof parsed?.minReaderVersion === 'number' ? parsed.minReaderVersion : 1;
+    if (minReader > 1) {
+      throw new Error(`SCHEMA_TOO_NEW: merge queue ${file} requires reader >= v${minReader}, current CLI supports <= v1.`);
+    }
+    if (parsed && typeof parsed.schemaVersion === 'number' && parsed.schemaVersion >= 1 && Array.isArray(parsed.items)) {
       return {
         schemaVersion: 1,
         repoRoot: parsed.repoRoot ?? canonicalRoot,
@@ -199,17 +203,30 @@ async function readQueueFileUnlocked(repoRoot: string, options: MergeQueueOption
         items: parsed.items as MergeQueueItem[],
       };
     }
+    throw new Error('Invalid merge queue structure');
   } catch (error) {
-    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') {
-      // 损坏队列文件不崩溃，回退空队列
+    const code = (error as NodeJS.ErrnoException)?.code;
+    if (code === 'ENOENT') {
+      return {
+        schemaVersion: 1,
+        repoRoot: canonicalRoot,
+        updatedAt: new Date().toISOString(),
+        items: [],
+      };
     }
+    if (error instanceof Error && error.message.startsWith('SCHEMA_TOO_NEW:')) {
+      throw error;
+    }
+    // 损坏队列文件先原子隔离为 .corrupt.<ts> 保留证据，绝不静默吞错直接覆写
+    const stamp = new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15) + 'Z';
+    await rename(file, `${file}.corrupt.${stamp}`).catch(() => {});
+    return {
+      schemaVersion: 1,
+      repoRoot: canonicalRoot,
+      updatedAt: new Date().toISOString(),
+      items: [],
+    };
   }
-  return {
-    schemaVersion: 1,
-    repoRoot: canonicalRoot,
-    updatedAt: new Date().toISOString(),
-    items: [],
-  };
 }
 
 async function writeQueueFileUnlocked(

@@ -578,10 +578,12 @@ const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'desktop_windows',
   'desktop_inspect',
   'desktop_act',
+  'desktop_batch',
   'desktop_task',
   'desktop_guide',
   'desktop_trace',
   'aap capabilities',
+  'aap recipe',
   'aap run',
   'aap deliver',
   'aap preset',
@@ -590,7 +592,11 @@ const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'aap update',
   'aap trace',
   'supervisor.mjs',
+  'hub.mjs',
 ];
+
+const MAX_PRODUCT_SKILL_BYTES = 12 * 1024;
+const MAX_STATE_KERNEL_TABLES = 6;
 
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
@@ -600,7 +606,7 @@ async function checkMcpAndProductSkillSync(root, report) {
   const bundlePath = join(root, 'scripts', 'aap-bundle.mjs');
   if (await exists(bundlePath)) {
     const bundleSource = await readFile(bundlePath, 'utf8');
-    for (const requiredShared of ['mcp/supervisor.mjs', 'mcp/shared', 'mcp/catalog.mjs', 'mcp/clients.mjs']) {
+    for (const requiredShared of ['mcp/supervisor.mjs', 'mcp/hub.mjs', 'mcp/shared', 'mcp/catalog.mjs', 'mcp/clients.mjs']) {
       if (!bundleSource.includes(requiredShared)) {
         report(`scripts/aap-bundle.mjs 的 MCP_SHARED_FILES 缺少必需共享项：${requiredShared}`);
       }
@@ -671,6 +677,10 @@ async function checkMcpAndProductSkillSync(root, report) {
           }
         }
         if (entry.name === 'aap') {
+          const byteLen = Buffer.byteLength(doc, 'utf8');
+          if (byteLen > MAX_PRODUCT_SKILL_BYTES) {
+            report(`skills/aap/SKILL.md 体积 ${byteLen}B 超过外挂简洁性红线（<= ${MAX_PRODUCT_SKILL_BYTES}B）`);
+          }
           for (const token of REQUIRED_PRODUCT_SKILL_TOKENS) {
             if (!doc.includes(token)) {
               report(`skills/aap/SKILL.md 缺少关键产品入口/工具说明：${token}（请同步更新产品 Skill 避免上下游漂移）`);
@@ -680,6 +690,30 @@ async function checkMcpAndProductSkillSync(root, report) {
         checked += 1;
       }
     }
+  }
+
+  // 外挂架构简洁性红线：mcp/shared 零第三方依赖 + state-kernel 表数 <= 6
+  const sharedDir = join(root, 'mcp', 'shared');
+  if (await exists(sharedDir)) {
+    const sharedEntries = await readdir(sharedDir, { withFileTypes: true }).catch(() => []);
+    for (const entry of sharedEntries) {
+      if (!entry.isFile() || !entry.name.endsWith('.mjs') || entry.name.endsWith('.test.mjs')) continue;
+      const s = await readFile(join(sharedDir, entry.name), 'utf8');
+      for (const spec of specifiers(s)) {
+        if (!spec.startsWith('node:') && !spec.startsWith('.')) {
+          report(`mcp/shared/${entry.name} 违规引入第三方依赖 "${spec}"（共享外挂底座只允许 node:* 与相对模块）`);
+        }
+      }
+    }
+    const kernelPath = join(sharedDir, 'state-kernel.mjs');
+    if (await exists(kernelPath)) {
+      const kernelSrc = await readFile(kernelPath, 'utf8');
+      const tableMatches = kernelSrc.match(/CREATE TABLE IF NOT EXISTS\s+[a-zA-Z0-9_]+/gi) ?? [];
+      if (tableMatches.length > MAX_STATE_KERNEL_TABLES) {
+        report(`mcp/shared/state-kernel.mjs 定义了 ${tableMatches.length} 张表，超过硬红线（<= ${MAX_STATE_KERNEL_TABLES}）`);
+      }
+    }
+    checked += 1;
   }
 
   return checked;

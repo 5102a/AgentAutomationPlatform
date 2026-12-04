@@ -33,6 +33,7 @@ const PLATFORM_SOURCES = [
 const MCP_SHARED_FILES = [
   'mcp/catalog.mjs',
   'mcp/clients.mjs',
+  'mcp/hub.mjs',
   'mcp/stdio.pyw',
   'mcp/supervisor.mjs',
   'mcp/shared',

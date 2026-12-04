@@ -6,6 +6,7 @@ import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { clients, clientFiles, installClients } from './clients.mjs';
+import { withCrossProcessLease } from './shared/cross-process-lease.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const validName = /^[a-z][a-z0-9_-]*$/;
@@ -154,12 +155,15 @@ export async function install(servers, client, env) {
   const state = join(home, '.local', 'share', 'aap', 'mcp');
   await mkdir(state, { recursive: true });
   const lockPath = join(state, 'install.lock');
-  const lock = await open(lockPath, 'wx').catch(error => {
-    if (error.code === 'EEXIST') throw new Error(`已有 MCP 安装进程，请稍后重试。锁文件：${lockPath}`);
-    throw error;
-  });
-  try {
-    await lock.writeFile(String(process.pid));
+  return await withCrossProcessLease({
+    lockPath,
+    scope: 'mcp',
+    key: 'install',
+    purpose: 'mcp install',
+    ttlMs: 120_000,
+    waitTimeoutMs: 5_000,
+    env,
+  }, async () => {
     const targets = client ? await clientFiles(home, client) : [];
     const entries = client ? await Promise.all(servers.map(async server => ({
       ...server, spec: (await config(server, env)).mcpServers[server.name],
@@ -170,10 +174,12 @@ export async function install(servers, client, env) {
     for (const server of servers) await installDependencies(server, env);
     const registrations = client ? await installClients(targets, entries) : [];
     return { servers: servers.map(server => server.name), registrations };
-  } finally {
-    await lock.close();
-    await unlink(lockPath);
-  }
+  }).catch(error => {
+    if (error?.code === 'RESOURCE_LEASE_BUSY') {
+      throw new Error(`已有 MCP 安装进程，请稍后重试。锁文件：${lockPath}`);
+    }
+    throw error;
+  });
 }
 
 export async function serve(server) {

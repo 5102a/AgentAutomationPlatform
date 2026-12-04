@@ -1,10 +1,11 @@
 import { access, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
-import { pathToFileURL } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { flagBool, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
+import { resolveAapDataDir } from '../aap-home.ts';
 import { readAvailableT3Instances } from '../t3-provider-catalog.ts';
 import { readMergedWorkflowCatalog, type MergedWorkflowCatalog } from '../workflow-store.ts';
 import {
@@ -151,8 +152,9 @@ export async function checkT3Providers(
 
 export async function runDoctorChecks(
   env: NodeJS.ProcessEnv = process.env,
-  { fix = false }: { readonly fix?: boolean } = {},
+  { fix = false, gc = false, dryRun = false }: { readonly fix?: boolean; readonly gc?: boolean; readonly dryRun?: boolean } = {},
 ): Promise<DoctorReport> {
+  const runGc = Boolean(gc || fix);
   const checks: DoctorCheckItem[] = [];
   const fixed: string[] = [];
   const updateHome = resolveUpdateHome(env);
@@ -313,6 +315,120 @@ export async function runDoctorChecks(
     ...(t3Providers.fixHint ? { fixHint: t3Providers.fixHint } : {}),
   });
 
+  // 9. 极小有状态内核（state/aap.db）完整性与表数上限巡检
+  const dataDir = resolveAapDataDir(env);
+  const here = dirname(fileURLToPath(import.meta.url));
+  const sharedRoots = [
+    resolve(here, '..', '..', '..', 'mcp', 'shared'),
+    join(currentMcpDir, 'shared'),
+  ];
+  const loadShared = async <T>(fileName: string): Promise<T | null> => {
+    for (const dir of sharedRoots) {
+      try {
+        return await import(pathToFileURL(join(dir, fileName)).href) as T;
+      } catch {}
+    }
+    return null;
+  };
+
+  const kernelMod = await loadShared<{ openStateKernel(opts?: { env?: NodeJS.ProcessEnv }): { inspectHealth(): { ok: boolean; dbPath: string; tableCount: number; maxTables: number; recoveredFromCorruption: boolean }; close(): void } }>('state-kernel.mjs');
+  if (kernelMod) {
+    try {
+      const k = kernelMod.openStateKernel({ env });
+      const h = k.inspectHealth();
+      k.close();
+      checks.push({
+        id: 'state-kernel',
+        status: h.ok ? 'ok' : 'warn',
+        summary: h.ok
+          ? `aap.db 健康（${h.tableCount}/${h.maxTables} 张表${h.recoveredFromCorruption ? '，已自动隔离损坏库重建' : ''}）`
+          : `aap.db 校验异常（${h.tableCount}/${h.maxTables} 张表）`,
+        detail: h.dbPath,
+      });
+    } catch (err) {
+      checks.push({
+        id: 'state-kernel',
+        status: 'warn',
+        summary: `状态内核检查失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  // 10. 跨进程僵死锁扫描与自愈
+  const leaseMod = await loadShared<{
+    resolveAapLeasesDir(e?: NodeJS.ProcessEnv): string;
+    sweepStaleLeases(dir: string, opts?: { fix?: boolean }): Promise<{ active: unknown[]; stale: Array<{ path: string; reason: string }>; cleaned: string[] }>;
+  }>('cross-process-lease.mjs');
+  if (leaseMod) {
+    const leaseDirs = [
+      leaseMod.resolveAapLeasesDir(env),
+      join(dataDir, 'mcp'),
+      updateHome,
+    ];
+    let totalStale = 0;
+    let totalCleaned = 0;
+    for (const dir of leaseDirs) {
+      const res = await leaseMod.sweepStaleLeases(dir, { fix: fix && !dryRun });
+      totalStale += res.stale.length;
+      totalCleaned += res.cleaned.length;
+    }
+    if (totalCleaned > 0) fixed.push(`已回收 ${totalCleaned} 个陈旧/僵死锁文件`);
+    checks.push({
+      id: 'locks-and-leases',
+      status: totalStale > totalCleaned ? 'warn' : 'ok',
+      summary: totalStale === 0
+        ? '无陈旧或僵死锁文件'
+        : (totalCleaned > 0 ? `检测到 ${totalStale} 个僵死锁，已清理 ${totalCleaned} 个` : `检测到 ${totalStale} 个僵死锁`),
+      ...(totalStale > totalCleaned ? { fixHint: '运行 aap doctor --fix 自动回收僵死锁' } : {}),
+    });
+  }
+
+  // 11. 磁盘配额与零运维滚动 GC（截图 / 成品录屏 / MCP Trace / index.jsonl 轮转）
+  const gcMod = await loadShared<{
+    pruneExpiredArtifacts(opts: Record<string, unknown>): Promise<{ deleted: number; freedBytes: number }>;
+    rotateJsonlIfOversized(filePath: string, opts?: Record<string, unknown>): Promise<{ rotated: boolean; droppedLines?: number }>;
+  }>('artifact-gc.mjs');
+  if (gcMod) {
+    const browserRoot = dirname(resolveBrowserConfigPath(env));
+    const computerRoot = join(dataDir, 'mcp', 'computer_use');
+    const gcTargets = [
+      { dir: join(browserRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
+      { dir: join(browserRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
+      { dir: join(browserRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
+      { dir: join(browserRoot, 'browser-recovery', 'traces'), extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+      { dir: join(computerRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
+      { dir: join(computerRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
+      { dir: join(computerRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
+      { dir: join(computerRoot, 'traces'), extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+    ];
+    const gcRes = await gcMod.pruneExpiredArtifacts({ targets: gcTargets, dryRun: !runGc || dryRun });
+    let rotatedCount = 0;
+    if (runGc) {
+      for (const idxFile of [
+        join(browserRoot, 'browser-recovery', 'traces', 'index.jsonl'),
+        join(computerRoot, 'traces', 'index.jsonl'),
+        join(updateHome, 'history.jsonl'),
+      ]) {
+        const r = await gcMod.rotateJsonlIfOversized(idxFile, { maxBytes: 10 * 1024 * 1024, keepLines: 5000, dryRun });
+        if (r.rotated) rotatedCount += 1;
+      }
+      if (!dryRun && (gcRes.deleted > 0 || rotatedCount > 0)) {
+        fixed.push(`滚动 GC 已清理 ${gcRes.deleted} 个过期/超配额产物（释放 ${(gcRes.freedBytes / (1024 * 1024)).toFixed(1)} MB），轮转 ${rotatedCount} 份索引`);
+      }
+    }
+    const mb = (gcRes.freedBytes / (1024 * 1024)).toFixed(1);
+    checks.push({
+      id: 'disk-quotas-gc',
+      status: !runGc && gcRes.deleted > 0 ? 'warn' : 'ok',
+      summary: gcRes.deleted === 0
+        ? '托管截图/录屏/Trace 均在配额内'
+        : (runGc && !dryRun
+          ? `已清理 ${gcRes.deleted} 项过期产物（释放 ${mb} MB）`
+          : `发现 ${gcRes.deleted} 项可回收过期产物（约 ${mb} MB${dryRun ? '，dry-run' : ''}）`),
+      ...(!runGc && gcRes.deleted > 0 ? { fixHint: '运行 aap doctor --gc 或 aap doctor --fix 执行滚动清理' } : {}),
+    });
+  }
+
   const ok = checks.every(item => item.status !== 'fail');
   return { ok, fixed, checks };
 }
@@ -322,7 +438,9 @@ export async function runDoctorCommand(
   args: ParsedArgs,
 ): Promise<number> {
   const fix = flagBool(args, 'fix', false);
-  const report = await runDoctorChecks(ctx.env, { fix });
+  const gc = flagBool(args, 'gc', false);
+  const dryRun = flagBool(args, 'dry-run', false);
+  const report = await runDoctorChecks(ctx.env, { fix, gc, dryRun });
   const table = renderTable(
     ['检查项', '状态', '摘要', '建议'],
     report.checks.map(c => [

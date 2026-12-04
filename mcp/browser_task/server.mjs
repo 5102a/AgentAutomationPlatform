@@ -43,7 +43,7 @@ import { fileURLToPath } from 'node:url';
 import { registerDirectBrowserTools } from './direct-tools.mjs';
 import { destroyGatewayAgents, openBrowserGateway } from './gateway-proxy.mjs';
 import { destroySharedMessageAgents } from '../shared/messages-client.mjs';
-import { pruneExpiredArtifacts } from '../shared/artifact-gc.mjs';
+import { pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = process.env.AAP_BROWSER_TASK_CONFIG || path.join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'local.json');
@@ -63,14 +63,24 @@ configureBrowserTraceMeta({
   componentVersion: mcpVersion,
   extensionVersion: pairedStagehandVersion,
 });
-// 后台异步清理超期 7 天的截图、录屏临时目录与残留临时 workspace
-void pruneExpiredArtifacts({
-  targets: [
-    { dir: path.join(path.dirname(configFile), 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'] },
-    { dir: path.join(path.dirname(configFile), 'recordings'), prefixes: ['.frames-'] },
-    { dir: tmpdir(), prefixes: ['local-browser-task-'], maxAgeMs: 24 * 60 * 60 * 1000 },
-  ],
-}).catch(() => {});
+// 后台与常驻空闲周期滚动清理截图、成品录屏、帧目录、MCP Trace 与残留工作目录
+const browserStateRoot = path.dirname(configFile);
+const browserTraceDir = path.join(browserStateRoot, 'browser-recovery', 'traces');
+const runBrowserGc = () => Promise.all([
+  pruneExpiredArtifacts({
+    targets: [
+      { dir: path.join(browserStateRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
+      { dir: path.join(browserStateRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
+      { dir: path.join(browserStateRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
+      { dir: browserTraceDir, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+      { dir: tmpdir(), prefixes: ['local-browser-task-'], maxAgeMs: 6 * 3600 * 1000 },
+    ],
+  }),
+  rotateJsonlIfOversized(path.join(browserTraceDir, 'index.jsonl'), { maxBytes: 10 * 1024 * 1024, keepLines: 5000 }),
+]).catch(() => {});
+void runBrowserGc();
+const browserGcTimer = setInterval(() => { void runBrowserGc(); }, 6 * 3600 * 1000);
+browserGcTimer.unref?.();
 const cachedProviderProbe = createCachedProviderProbe(
   candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
   { negativeTtlMs: 30_000 },

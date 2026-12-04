@@ -25,6 +25,7 @@ import { runUpdateCommand } from './commands/update.ts';
 import { runDoctorCommand } from './commands/doctor.ts';
 import { runEndToEndCommand } from './commands/run.ts';
 import { runPresetCommand } from './commands/presets.ts';
+import { runRecipeCommand } from './commands/recipe.ts';
 import { runCapabilitiesCommand } from './commands/capabilities.ts';
 import { runDeliverCommand } from './commands/deliver.ts';
 import { runMergeQueueCommand, runSlotCommand } from './commands/factory.ts';
@@ -362,14 +363,15 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap worker drain <workerId>
   aap worker reap [--stale-ms <N>]
 `,
-  rsi: `aap rsi — 自迭代与优化器治理
+  recipe: `aap recipe — 确定性执行配方与安全拦截策略管理（托管于 ~/.local/share/aap/state/aap.db）
 
 用法：
-  aap rsi status | improvements | roadmap | tracks
-  aap rsi proposals [--limit <1..500>]
-  aap rsi audit-proposal (--proposal <json> | --proposal-file <path|->)
-  aap rsi record-proposal (--proposal <json> | --proposal-file <path|->)
-  aap rsi approve-proposal <proposalId> --by <approver> [--ops-token <token>]
+  aap recipe list [--domain browser|desktop] [--json]
+  aap recipe show <name> [--json]
+  aap recipe save <name> --domain browser|desktop --steps '<JSON数组>' [--description <说明>] [--json]
+  aap recipe compile-from-trace <traceId> --name <name> [--domain desktop|browser] [--json]
+  aap recipe remove <name> [--json]
+  aap recipe policies [--domain browser|desktop] [--json]
 `,
   service: `aap service — 本机服务生命周期、7×24 守护与工程检查
 
@@ -405,18 +407,19 @@ const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
   workers: 'worker',
   traces: 'trace',
   presets: 'preset',
+  recipes: 'recipe',
   slots: 'slot',
   mq: 'merge-queue',
   obs: 'observability',
 };
 
 const CLI_DOMAINS = [
-  'run', 'deliver', 'slot', 'merge-queue', 'repo', 'preset', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workflow', 'trace',
+  'run', 'deliver', 'slot', 'merge-queue', 'repo', 'preset', 'recipe', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workflow', 'trace',
   'task', 'inbox', 'approval', 'context', 'worker',
   'service', 'release', 'backup', 'restore', 'mcp',
 ] as const;
 
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'trace', 'traces', 'slot', 'slots', 'merge-queue', 'mq']);
+const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'recipe', 'recipes', 'trace', 'traces', 'slot', 'slots', 'merge-queue', 'mq']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
@@ -576,6 +579,9 @@ export async function runCli(
       case 'preset':
       case 'presets':
         return await runPresetCommand(ctx, action, rest, parsed);
+      case 'recipe':
+      case 'recipes':
+        return await runRecipeCommand(ctx, action, rest, parsed);
       case 'capabilities':
         return await runCapabilitiesCommand(ctx);
       case 'memory':

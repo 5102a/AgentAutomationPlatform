@@ -64,8 +64,7 @@ function writeClientMessage(msg) {
   }
 }
 
-async function computeModuleDirStamp(entryFile) {
-  const dir = dirname(entryFile);
+async function computeDirStamp(dir) {
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
   let latestMtime = 0;
   let totalSize = 0;
@@ -82,6 +81,13 @@ async function computeModuleDirStamp(entryFile) {
     if (m > latestMtime) latestMtime = m;
   }
   return `${count}:${latestMtime}:${totalSize}`;
+}
+
+async function computeModuleDirStamp(entryFile) {
+  const dir = dirname(entryFile);
+  const selfStamp = await computeDirStamp(dir);
+  const sharedStamp = await computeDirStamp(join(dir, '..', 'shared'));
+  return `${selfStamp}#${sharedStamp}`;
 }
 
 async function computeTargetFingerprint() {
@@ -114,7 +120,12 @@ function hashTools(result) {
 let shuttingDown = false;
 let worker = null;
 let workerFingerprint = null;
+let workerTarget = null;
+let workerStartedAt = 0;
+let lastGoodTarget = null;
 let workerReady = false;
+const badFingerprints = new Set();
+const recentCrashTimes = [];
 let savedInitializeParams = null;
 let savedClientInitialized = false;
 let lastToolsHash = null;
@@ -256,10 +267,22 @@ function attachWorkerHandlers(child) {
       pending.reject(new Error(`Worker exited unexpectedly (code=${code}, signal=${signal})`));
     }
     if (worker === child) {
+      const crashedTarget = workerTarget;
+      const aliveMs = Date.now() - workerStartedAt;
       worker = null;
       workerReady = false;
       if (clientInFlight.size > 0) {
         failInFlightRequests(`MCP worker '${serverName}' exited (code=${code}, signal=${signal}); retry will auto-restart.`);
+      }
+      if (!shuttingDown && code !== 0 && aliveMs < 60_000) {
+        const now = Date.now();
+        recentCrashTimes.push(now);
+        while (recentCrashTimes.length > 0 && now - recentCrashTimes[0] > 60_000) recentCrashTimes.shift();
+        if (recentCrashTimes.length >= 3 && crashedTarget && lastGoodTarget && crashedTarget.fingerprint !== lastGoodTarget.fingerprint) {
+          badFingerprints.add(crashedTarget.fingerprint);
+          recentCrashTimes.length = 0;
+          logInfo(`新版 worker 60s 内连续崩溃 3 次，拉黑坏指纹并自动回切上一稳定版本（${lastGoodTarget.realEntry}）`);
+        }
       }
     }
   });
@@ -300,11 +323,32 @@ async function spawnFreshWorker(target, replayHandshake) {
 
 async function ensureWorkerStarted(replayHandshake) {
   if (worker && workerReady && worker.exitCode === null && !worker.killed) return;
-  const target = await computeTargetFingerprint();
-  const { child } = await spawnFreshWorker(target, replayHandshake);
-  worker = child;
-  workerFingerprint = target.fingerprint;
-  workerReady = true;
+  let target = await computeTargetFingerprint();
+  if (badFingerprints.has(target.fingerprint) && lastGoodTarget) {
+    target = lastGoodTarget;
+  }
+  try {
+    const { child } = await spawnFreshWorker(target, replayHandshake);
+    worker = child;
+    workerFingerprint = target.fingerprint;
+    workerTarget = target;
+    workerStartedAt = Date.now();
+    workerReady = true;
+    if (!badFingerprints.has(target.fingerprint)) lastGoodTarget = target;
+  } catch (err) {
+    if (lastGoodTarget && target.fingerprint !== lastGoodTarget.fingerprint) {
+      badFingerprints.add(target.fingerprint);
+      logInfo(`worker 启动失败，自动回滚上一稳定版本（${lastGoodTarget.realEntry}）：${err.message}`);
+      const { child } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
+      worker = child;
+      workerFingerprint = lastGoodTarget.fingerprint;
+      workerTarget = lastGoodTarget;
+      workerStartedAt = Date.now();
+      workerReady = true;
+      return;
+    }
+    throw err;
+  }
 }
 
 async function triggerReload(reason) {
@@ -317,9 +361,13 @@ async function triggerReload(reason) {
 
   reloadInProgress = (async () => {
     const target = await computeTargetFingerprint();
+    if (badFingerprints.has(target.fingerprint)) {
+      return;
+    }
     if (worker && workerReady && target.fingerprint === workerFingerprint) {
       return;
     }
+    const prevTarget = workerTarget ?? lastGoodTarget;
     const oldWorker = worker;
     worker = null;
     workerReady = false;
@@ -328,13 +376,31 @@ async function triggerReload(reason) {
       await stopWorker(oldWorker);
     }
 
-    const { child, toolsChanged } = await spawnFreshWorker(target, Boolean(savedInitializeParams));
-    worker = child;
-    workerFingerprint = target.fingerprint;
-    workerReady = true;
-    logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
-    if (toolsChanged) {
-      writeClientMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+    try {
+      const { child, toolsChanged } = await spawnFreshWorker(target, Boolean(savedInitializeParams));
+      worker = child;
+      workerFingerprint = target.fingerprint;
+      workerTarget = target;
+      workerStartedAt = Date.now();
+      workerReady = true;
+      lastGoodTarget = target;
+      logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
+      if (toolsChanged) {
+        writeClientMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+      }
+    } catch (reloadErr) {
+      badFingerprints.add(target.fingerprint);
+      logInfo(`新版 worker 热切握手失败，自动拉黑并回滚旧版（reason=${reason}）：${reloadErr.message}`);
+      if (prevTarget) {
+        const { child } = await spawnFreshWorker(prevTarget, Boolean(savedInitializeParams));
+        worker = child;
+        workerFingerprint = prevTarget.fingerprint;
+        workerTarget = prevTarget;
+        workerStartedAt = Date.now();
+        workerReady = true;
+        return;
+      }
+      throw reloadErr;
     }
   })();
 
@@ -358,6 +424,9 @@ async function handleClientMessage(msg) {
       const { child } = await spawnFreshWorker(target, false);
       worker = child;
       workerFingerprint = target.fingerprint;
+      workerTarget = target;
+      workerStartedAt = Date.now();
+      lastGoodTarget = target;
       workerReady = true;
     }
     if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {

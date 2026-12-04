@@ -78,7 +78,8 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
   const blocks = [];
   const inputJsonBuffers = new Map();
   const usage = { input_tokens: 0, output_tokens: 0 };
-  let stopReason = 'end_turn';
+  let stopReason = null;
+  let sawMessageStop = false;
   let model = null;
   let receivedEvents = 0;
 
@@ -125,6 +126,8 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
     } else if (evt.type === 'message_delta') {
       if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
       applyUsageFields(usage, evt.usage ?? evt.delta?.usage);
+    } else if (evt.type === 'message_stop') {
+      sawMessageStop = true;
     } else if (evt.type === 'error' && evt.error) {
       const err = new Error(`Model stream error: ${evt.error.message || evt.error.type || 'unknown'}`);
       err.code = evt.error.type || 'STREAM_ERROR';
@@ -133,20 +136,36 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
   }
 
   function finalize() {
-    // 兜底冲刷未触发 content_block_stop 的残余 JSON 缓冲
+    // 若仍有未闭合的 tool_use JSON 缓冲且流未收到正常终止标志，判定流截断，严禁执行残缺工具调用
+    let hasIncompleteToolUse = false;
     for (const [idx, buf] of inputJsonBuffers.entries()) {
       const jsonStr = buf.trim();
-      if (jsonStr && blocks[idx]?.type === 'tool_use') {
-        try { blocks[idx].input = JSON.parse(jsonStr); } catch {}
+      if (blocks[idx]?.type === 'tool_use') {
+        if (!jsonStr) {
+          if (!sawMessageStop && stopReason === null) hasIncompleteToolUse = true;
+          continue;
+        }
+        try {
+          blocks[idx].input = JSON.parse(jsonStr);
+        } catch {
+          hasIncompleteToolUse = true;
+        }
       }
     }
     inputJsonBuffers.clear();
+    if (hasIncompleteToolUse) {
+      const err = new Error('Model SSE stream truncated mid tool_use JSON.');
+      err.code = 'UPSTREAM_STREAM_TRUNCATED';
+      err.retryable = true;
+      throw err;
+    }
     return {
       model,
       content: blocks.filter(Boolean),
-      stop_reason: stopReason,
+      stop_reason: stopReason ?? 'end_turn',
       usage,
       receivedEvents,
+      complete: sawMessageStop || stopReason !== null,
     };
   }
 
@@ -363,11 +382,14 @@ export async function callAnthropicMessages({
       lastErr = err;
       const errCode = typeof err?.code === 'string' ? err.code : '';
       const causeCode = typeof err?.cause?.code === 'string' ? err.cause.code : '';
-      const isRetryable = RETRYABLE_STATUSES.has(err?.status)
+      const explicitlyNonRetryable = err?.retryable === false;
+      const isRetryable = !explicitlyNonRetryable && (
+        RETRYABLE_STATUSES.has(err?.status)
         || err?.retryable === true
         || RETRYABLE_ERROR_CODES.has(errCode)
         || RETRYABLE_ERROR_CODES.has(causeCode)
-        || /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|disconnected before secure TLS connection|TLS connection|socket closed|other side closed|Invalid JSON/i.test(String(err?.message || ''));
+        || /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|EAI_AGAIN|socket hang up|disconnected before secure TLS connection|TLS connection|socket closed|other side closed|Invalid JSON/i.test(String(err?.message || ''))
+      );
       if (!isRetryable || attempt >= maxRetries || signal?.aborted) {
         throw err;
       }

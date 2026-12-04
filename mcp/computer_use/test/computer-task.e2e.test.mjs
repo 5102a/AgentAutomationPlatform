@@ -685,7 +685,7 @@ test('aap_computer_use v1.2: vision-only mode, OCR, multi-display, drag_path, ke
         returnImages: false,
       },
     });
-    assert.equal(res.isError, undefined);
+    assert.equal(res.isError, undefined, res.content?.[0]?.text);
     assert.equal(res.structuredContent.completed, true);
 
     const st1 = JSON.parse(await readFile(stateFile, 'utf8'));

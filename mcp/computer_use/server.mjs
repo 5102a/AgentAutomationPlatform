@@ -9,7 +9,8 @@ import { boundsToNormalizedBox } from './tools-schema.mjs';
 import { HelperClient } from './helper-client.mjs';
 import { loadComputerConfig, resolveGatewayAuthToken, resolveHelperCommand } from './platform.mjs';
 import { destroySharedMessageAgents } from './vlm-client.mjs';
-import { pruneExpiredArtifacts } from '../shared/artifact-gc.mjs';
+import { pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
+import { withCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import {
   checkWindowGuard,
   normalizedToLogical,
@@ -34,47 +35,42 @@ configureDesktopTraceMeta({
   componentVersion: mcpVersion,
 });
 
-// 启动后异步清理超期 7 天的旧截图与录屏临时帧目录，避免长期堆积占盘
-void pruneExpiredArtifacts({
-  targets: [
-    { dir: config.screenshotRoot, extensions: ['.png', '.jpg', '.jpeg'] },
-    { dir: path.join(config.stateDir || path.dirname(config.screenshotRoot), 'recordings'), prefixes: ['.frames-'] },
-  ],
-}).catch(() => {});
+// 定期滚动清理过期截图、成品录屏、帧目录与超期 Trace 明细，防止长期运行爆盘
+const stateRoot = config.stateDir || path.dirname(config.screenshotRoot);
+const runDesktopGc = () => Promise.all([
+  pruneExpiredArtifacts({
+    targets: [
+      { dir: config.screenshotRoot, extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
+      { dir: path.join(stateRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
+      { dir: path.join(stateRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
+      { dir: config.traceRoot, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+    ],
+  }),
+  rotateJsonlIfOversized(path.join(config.traceRoot, 'index.jsonl'), { maxBytes: 10 * 1024 * 1024, keepLines: 5000 }),
+]).catch(() => {});
+void runDesktopGc();
+const desktopGcTimer = setInterval(() => { void runDesktopGc(); }, 6 * 3600 * 1000);
+desktopGcTimer.unref?.();
 
-// 桌面独占互斥锁：串行化会操作键鼠/焦点的桌面任务，避免多 Agent 并发抢夺前台窗口与状态浮窗
-let desktopMutexTail = Promise.resolve();
-async function withDesktopExclusiveLease(label, { signal, waitTimeoutMs = 30_000 } = {}, fn) {
-  const prev = desktopMutexTail;
-  let release;
-  desktopMutexTail = new Promise(resolve => { release = resolve; });
-  const waitSignal = AbortSignal.any([
-    ...(signal ? [signal] : []),
-    AbortSignal.timeout(waitTimeoutMs),
-  ]);
+// 跨进程桌面独占互斥锁（OS 级文件锁 + 死 PID/宿主机重启自动回收）：
+// 彻底防止 Claude / Codex / T3 等多宿主并发抢夺物理焦点、鼠标与系统剪贴板
+async function withDesktopExclusiveLease(label, { signal, waitTimeoutMs = 30_000, lockKey = 'physical' } = {}, fn) {
   try {
-    await new Promise((resolve, reject) => {
-      if (waitSignal.aborted) {
-        reject(Object.assign(new Error(`Another desktop automation task is already running (${label}).`), { code: 'DESKTOP_BUSY' }));
-        return;
-      }
-      const onAbort = () => {
-        reject(Object.assign(new Error(`Timed out waiting for desktop automation lease (${label}).`), { code: 'DESKTOP_BUSY' }));
-      };
-      waitSignal.addEventListener('abort', onAbort, { once: true });
-      prev.catch(() => {}).then(() => {
-        waitSignal.removeEventListener('abort', onAbort);
-        resolve();
-      });
-    });
+    return await withCrossProcessLease({
+      scope: 'desktop',
+      key: lockKey,
+      purpose: label,
+      ttlMs: 90_000,
+      waitTimeoutMs,
+      signal,
+    }, () => fn());
   } catch (err) {
-    release();
+    if (err?.code === 'RESOURCE_LEASE_BUSY') {
+      const busy = new Error(`Another desktop automation task holds ${lockKey} lease (${label}): ${err.message}`);
+      busy.code = 'DESKTOP_BUSY';
+      throw busy;
+    }
     throw err;
-  }
-  try {
-    return await fn();
-  } finally {
-    release();
   }
 }
 
@@ -489,9 +485,15 @@ server.registerTool('desktop_act', {
       }
     }
 
-    const res = await (bypassFocusGuard
+    const isReadOnlyAct = ['wait', 'wait_for_settle', 'wait_for_visual', 'clipboard_read'].includes(input.action);
+    const isClipboardWrite = input.action === 'clipboard_write';
+    const res = await (isReadOnlyAct
       ? helper.call('perform_action', params)
-      : withDesktopExclusiveLease(`desktop_act:${input.action}`, { waitTimeoutMs: 15_000 }, () => helper.call('perform_action', params)));
+      : withDesktopExclusiveLease(
+          `desktop_act:${input.action}`,
+          { waitTimeoutMs: 15_000, lockKey: isClipboardWrite ? 'clipboard' : 'physical' },
+          () => helper.call('perform_action', params),
+        ));
     const elapsedMs = Math.round(performance.now() - started);
     await trace.record('atomic_action', { ...sanitizeActionForTrace(params), cursor: res.cursor, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
@@ -518,6 +520,134 @@ server.registerTool('desktop_act', {
       error: err.message,
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_ACT_FAILED', err.message, { traceId: trace.id });
+  }
+});
+
+// 3.5 desktop_batch: L1 零 VLM 确定性多步桌面批处理（首错即停、跨进程桌面锁保护）
+const desktopBatchStepSchema = z.object({
+  action: z.enum([
+    'click', 'double_click', 'right_click', 'move', 'drag', 'scroll',
+    'type_text', 'hotkey', 'key_hold', 'ax_press', 'ax_set_value',
+    'focus_app', 'open_app', 'clipboard_read', 'clipboard_write',
+    'move_window', 'resize_window', 'wait', 'wait_for_settle',
+  ]),
+  x: z.number().optional(),
+  y: z.number().optional(),
+  endX: z.number().optional(),
+  endY: z.number().optional(),
+  coordinateSpace: z.enum(['logical', 'normalized']).optional(),
+  text: z.string().optional(),
+  keys: z.array(z.string()).optional(),
+  key: z.string().optional(),
+  elementId: z.string().optional(),
+  value: z.string().optional(),
+  appName: z.string().optional(),
+  windowId: z.number().int().optional(),
+  ms: z.number().int().min(10).max(15_000).optional(),
+  durationMs: z.number().int().min(50).max(5_000).optional(),
+  useScanCode: z.boolean().optional(),
+  deltaY: z.number().optional(),
+  submit: z.boolean().optional(),
+});
+
+server.registerTool('desktop_batch', {
+  title: 'Desktop Batch',
+  description: 'Execute an ordered list of deterministic desktop actions without invoking the VLM (L1 muscle memory). Stops on the first error and returns step receipts.',
+  inputSchema: {
+    steps: z.array(desktopBatchStepSchema).min(1).max(20).describe('Ordered deterministic desktop actions to execute.'),
+    targetApp: z.string().optional(),
+    targetWindowId: z.number().int().optional(),
+    stopOnError: z.boolean().optional().describe('Stop immediately on first failing step (default true).'),
+  },
+}, async ({ steps, targetApp, targetWindowId, stopOnError = true }, extra) => {
+  const started = performance.now();
+  const trace = await createDesktopTrace(config.traceRoot);
+  const receipts = [];
+  try {
+    const hasMutating = steps.some(s => !['wait', 'wait_for_settle', 'clipboard_read'].includes(s.action));
+    const execSteps = async () => {
+      let winSnap = await helper.call('list_windows', {}, { signal: extra?.signal });
+      if (hasMutating) {
+        const sensitiveCheck = checkWindowGuard(winSnap, {});
+        if (!sensitiveCheck.ok && sensitiveCheck.code === 'SENSITIVE_WINDOW_BLOCKED') {
+          throw Object.assign(new Error(sensitiveCheck.message), { code: sensitiveCheck.code });
+        }
+      }
+      for (let i = 0; i < steps.length; i += 1) {
+        extra?.signal?.throwIfAborted();
+        const step = steps[i];
+        const params = { ...step };
+        delete params.coordinateSpace;
+        if (step.coordinateSpace === 'normalized') {
+          const refWin = targetWindowId !== undefined
+            ? winSnap.windows.find(w => w.windowId === targetWindowId)
+            : winSnap.windows.find(w => w.focused);
+          const refBounds = refWin?.bounds ?? winSnap.displays.find(d => d.isMain)?.bounds ?? { x: 0, y: 0, width: 1440, height: 900 };
+          if (typeof step.x === 'number' && typeof step.y === 'number') {
+            const pt = normalizedToLogical(step.x, step.y, refBounds);
+            params.x = pt.x;
+            params.y = pt.y;
+          }
+          if (typeof step.endX === 'number' && typeof step.endY === 'number') {
+            const end = normalizedToLogical(step.endX, step.endY, refBounds);
+            params.endX = end.x;
+            params.endY = end.y;
+          }
+        }
+        const stepStart = performance.now();
+        try {
+          const res = await helper.call('perform_action', params, { signal: extra?.signal });
+          const stepMs = Math.round(performance.now() - stepStart);
+          receipts.push({ step: i + 1, action: step.action, ok: true, durationMs: stepMs, ...(res?.text !== undefined ? { text: res.text } : {}) });
+          await trace.record('batch_step', { step: i + 1, ...sanitizeActionForTrace(params), ok: true, durationMs: stepMs });
+          if (['focus_app', 'open_app', 'move_window', 'resize_window'].includes(step.action)) {
+            winSnap = await helper.call('list_windows', {}, { signal: extra?.signal }).catch(() => winSnap);
+          }
+        } catch (stepErr) {
+          const stepMs = Math.round(performance.now() - stepStart);
+          receipts.push({ step: i + 1, action: step.action, ok: false, durationMs: stepMs, code: stepErr.code || 'STEP_FAILED', error: stepErr.message });
+          await trace.record('batch_step', { step: i + 1, ...sanitizeActionForTrace(params), ok: false, code: stepErr.code, error: stepErr.message, durationMs: stepMs });
+          if (stopOnError) {
+            const err = new Error(`Desktop batch failed at step ${i + 1} (${step.action}): ${stepErr.message}`);
+            err.code = stepErr.code || 'DESKTOP_BATCH_FAILED';
+            err.failedStep = i + 1;
+            err.completedSteps = i;
+            throw err;
+          }
+        }
+      }
+    };
+    if (hasMutating) {
+      await withDesktopExclusiveLease(`desktop_batch:${targetApp || 'desktop'}`, { signal: extra?.signal, waitTimeoutMs: 20_000 }, execSteps);
+    } else {
+      await execSteps();
+    }
+    const elapsedMs = Math.round(performance.now() - started);
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_batch',
+      ok: true,
+      elapsedMs,
+      steps: receipts.length,
+    }).catch(() => {});
+    return okResult({ traceId: trace.id, ok: true, completedSteps: receipts.length, elapsedMs, receipts });
+  } catch (err) {
+    const elapsedMs = Math.round(performance.now() - started);
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      tool: 'desktop_batch',
+      ok: false,
+      elapsedMs,
+      steps: receipts.filter(r => r.ok).length,
+      errorCode: err.code || 'DESKTOP_BATCH_FAILED',
+      error: err.message,
+    }).catch(() => {});
+    return errResult(err.code || 'DESKTOP_BATCH_FAILED', err.message, {
+      traceId: trace.id,
+      completedSteps: err.completedSteps ?? receipts.filter(r => r.ok).length,
+      failedStep: err.failedStep,
+      receipts,
+    });
   }
 });
 
@@ -703,7 +833,7 @@ server.registerTool('desktop_task', {
     const stopReason = isAbort ? 'timeout' : 'error';
     const elapsedMs = Math.round(performance.now() - taskStartedAt);
     await trace.record('task_failed', { code: err.code, stopReason, message: err.message, elapsedMs }).catch(() => {});
-    const partialSummary = await trace.summarize?.().catch(() => null);
+    const partialSummary = await Promise.resolve().then(() => trace.summarize?.()).catch(() => null);
     const partialSteps = partialSummary?.counts?.actionCount ?? partialSummary?.counts?.modelRequests ?? 0;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
@@ -725,7 +855,7 @@ server.registerTool('desktop_task', {
     clearInterval(heartbeat);
     if (!trace.isIndexed?.()) {
       const elapsedMs = Math.round(performance.now() - taskStartedAt);
-      const partialSummary = await trace.summarize?.().catch(() => null);
+      const partialSummary = await Promise.resolve().then(() => trace.summarize?.()).catch(() => null);
       await appendDesktopTraceIndex(config.traceRoot, {
         traceId: trace.id,
         tool: 'desktop_task',
@@ -813,7 +943,7 @@ server.registerTool('desktop_trace', {
   inputSchema: {
     traceId: z.string().min(8).max(80).optional().describe('Specific traceId to read; omit to list recent traces.'),
     limit: z.number().int().min(1).max(500).optional(),
-    tool: z.enum(['desktop_task', 'desktop_inspect', 'desktop_act', 'desktop_windows', 'desktop_guide']).optional().describe('Optional tool filter when listing traces.'),
+    tool: z.enum(['desktop_task', 'desktop_inspect', 'desktop_act', 'desktop_batch', 'desktop_windows', 'desktop_guide']).optional().describe('Optional tool filter when listing traces.'),
     onlyFailed: z.boolean().optional().describe('When listing traces, only return failed or incomplete runs.'),
   },
 }, async ({ traceId, limit = 100, tool, onlyFailed = false }) => {
@@ -829,7 +959,26 @@ server.registerTool('desktop_trace', {
   }
 });
 
+let unexpectedErrorCount = 0;
+let unexpectedErrorWindowStart = Date.now();
+const handleUnexpectedProcessError = (kind, err) => {
+  const now = Date.now();
+  if (now - unexpectedErrorWindowStart > 60_000) {
+    unexpectedErrorWindowStart = now;
+    unexpectedErrorCount = 0;
+  }
+  unexpectedErrorCount += 1;
+  process.stderr.write(`[aap_computer_use] ${kind} (#${unexpectedErrorCount}): ${err?.stack || err}\n`);
+  if (unexpectedErrorCount >= 10) {
+    process.stderr.write('[aap_computer_use] Too many unexpected errors in 60s; exiting for supervisor restart.\n');
+    void shutdown().finally(() => process.exit(1));
+  }
+};
+process.on('unhandledRejection', reason => handleUnexpectedProcessError('unhandledRejection', reason));
+process.on('uncaughtException', err => handleUnexpectedProcessError('uncaughtException', err));
+
 const shutdown = async () => {
+  clearInterval(desktopGcTimer);
   destroySharedMessageAgents();
   await helper.close().catch(() => {});
 };

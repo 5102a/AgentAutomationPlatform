@@ -140,6 +140,8 @@ export class HelperClient {
     });
 
     const failAll = reason => {
+      // 已被 poisonAndRestart 摘除的旧子进程异步退出时，绝不误伤新启动子进程的 pending 请求
+      if (this.child !== child) return;
       for (const [id, entry] of this.pending.entries()) {
         this.pending.delete(id);
         clearTimeout(entry.timer);
@@ -160,7 +162,31 @@ export class HelperClient {
     });
   }
 
-  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal } = {}) {
+  poisonAndRestart(reason = 'HELPER_TIMEOUT') {
+    const child = this.child;
+    this.child = null;
+    this.rl?.close();
+    this.rl = null;
+    const err = new Error(`Desktop helper poisoned and restarted (${reason}).`);
+    err.code = reason;
+    for (const entry of this.pending.values()) {
+      clearTimeout(entry.timer);
+      entry.reject(err);
+    }
+    this.pending.clear();
+    if (child && child.exitCode === null && !child.killed) {
+      try { child.stdin.end(); } catch {}
+      try { child.kill('SIGTERM'); } catch {}
+      const forceKill = setTimeout(() => {
+        if (child.exitCode === null && !child.killed) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, 600);
+      forceKill.unref?.();
+    }
+  }
+
+  async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retried = false } = {}) {
     if (signal?.aborted) {
       const err = new Error('Desktop helper call aborted.');
       err.code = 'ABORTED';
@@ -169,6 +195,7 @@ export class HelperClient {
     this.ensureStarted();
     const id = randomUUID();
     const payload = JSON.stringify({ id, method, params }) + '\n';
+    const isReadOnlyMethod = ['health', 'ping', 'list_windows', 'capture', 'accessibility_tree', 'ocr'].includes(method);
 
     try {
       return await new Promise((resolve, reject) => {
@@ -189,7 +216,8 @@ export class HelperClient {
           this.pending.delete(id);
           cleanup();
           const err = new Error(`Desktop helper call '${method}' timed out after ${timeoutMs}ms.`);
-          err.code = 'HELPER_TIMEOUT';
+          err.code = isReadOnlyMethod ? 'HELPER_TIMEOUT' : 'HELPER_TIMEOUT_AFTER_DISPATCH';
+          err.effect = isReadOnlyMethod ? 'not_dispatched' : 'unknown';
           reject(err);
         }, timeoutMs);
         timer.unref?.();
@@ -216,6 +244,12 @@ export class HelperClient {
         });
       });
     } catch (err) {
+      if (err?.code === 'HELPER_TIMEOUT' || err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH') {
+        this.poisonAndRestart(err.code);
+        if (isReadOnlyMethod && !_retried && !signal?.aborted) {
+          return await this.call(method, params, { timeoutMs, signal, _retried: true });
+        }
+      }
       if (
         process.platform === 'darwin'
         && method === 'perform_action'

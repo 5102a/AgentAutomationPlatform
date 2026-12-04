@@ -560,8 +560,8 @@ export async function runTraceCommand(
   args: ParsedArgs,
 ): Promise<void> {
   const sub = action ?? 'list';
-  const source = flagEnum(args, 'source', TRACE_SOURCES) ?? 'workflow';
   const dirOverride = flagString(args, 'dir');
+  const source = flagEnum(args, 'source', TRACE_SOURCES) ?? (dirOverride ? 'workflow' : 'all');
   const archiveRoot = dirOverride ? resolve(dirOverride) : defaultTraceArchiveRoot(ctx.env);
   const workflowFilter = flagString(args, 'workflow');
   const statusFilter = flagString(args, 'status');

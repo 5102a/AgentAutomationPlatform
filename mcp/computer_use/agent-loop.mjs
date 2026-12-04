@@ -3,6 +3,7 @@ import { mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
   checkWindowGuard,
+  detectHumanTakeover,
   findOwnedForegroundWindow,
   normalizedToLogical,
   sanitizeActionForTrace,
@@ -1057,6 +1058,7 @@ export async function runDesktopAgentTask({
 
       // Guard before mutating actions:
       // - Always block sensitive windows (Keychain / password prompts).
+      // - Detect human mouse takeover (>=40px manual cursor movement) and yield immediately.
       // - Do NOT force-require the target window to be focused beforehand so we preserve original window order.
       let preActionWinSnap = null;
       if (isMutating) {
@@ -1077,6 +1079,25 @@ export async function runDesktopAgentTask({
               screenshots,
               traceId: trace.id,
             });
+          }
+          if (!background && expectedCursor && preActionWinSnap?.cursor && call.name !== 'clipboard') {
+            const takeover = detectHumanTakeover(expectedCursor, preActionWinSnap.cursor, 40);
+            if (takeover) {
+              const msg = `Human mouse movement detected (${takeover.distancePx}px away from expected cursor). Yielding control immediately.`;
+              await trace.record('human_takeover', { distancePx: takeover.distancePx, expectedCursor, actualCursor: preActionWinSnap.cursor });
+              return await finalizeResult({
+                completed: false,
+                blocked: 'human_takeover',
+                answer: msg,
+                error: takeover,
+                steps: stepCount,
+                actions: actionLog,
+                modelRequests,
+                usage: { inputTokens: totalInputTokens, outputTokens: totalOutputTokens },
+                screenshots,
+                traceId: trace.id,
+              });
+            }
           }
         }
       }

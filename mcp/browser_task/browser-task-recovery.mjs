@@ -72,7 +72,18 @@ export async function createBrowserTrace(root, meta = {}) {
 }
 
 export async function readBrowserTrace(root, id) {
-  return (await readFile(path.join(root, 'traces', id + '.jsonl'), 'utf8')).trim().split('\n').map(JSON.parse);
+  const raw = await readFile(path.join(root, 'traces', id + '.jsonl'), 'utf8');
+  const lines = raw.split(/\r?\n/).filter(line => line.trim().length > 0);
+  const events = [];
+  for (const line of lines) {
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object') events.push(parsed);
+    } catch {
+      // 忽略异常断电导致的残缺单行，避免整个 Trace 读取接口瘫痪
+    }
+  }
+  return events;
 }
 
 export async function appendBrowserTraceIndex(root, entry) {
@@ -99,8 +110,23 @@ const hash = value => createHash('sha256').update(JSON.stringify(value)).digest(
 
 async function lastOperationEntry(file) {
   try {
-    const data = (await readFile(file, 'utf8')).trim().split('\n');
-    return JSON.parse(data.at(-1));
+    const raw = (await readFile(file, 'utf8')).trim();
+    if (!raw) return undefined;
+    const lines = raw.split(/\r?\n/).filter(Boolean);
+    const tail = lines.at(-1);
+    try {
+      return JSON.parse(tail);
+    } catch {
+      // 尾行截断意味着崩溃可能发生在持久化 dispatching 期间，绝不能当未派发，保守进入对账态
+      let prevBinding;
+      for (let i = lines.length - 2; i >= 0; i -= 1) {
+        try {
+          const prev = JSON.parse(lines[i]);
+          if (prev?.binding) { prevBinding = prev.binding; break; }
+        } catch {}
+      }
+      return { state: 'dispatching', ...(prevBinding ? { binding: prevBinding } : {}), corruptTail: true };
+    }
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
     return undefined;

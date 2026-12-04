@@ -47,6 +47,10 @@ namespace AapDesktopHelper
                 }
                 if (IsIconic(targetHwnd))
                 {
+                    if (!GetBool(p, "restoreIfMinimized", false))
+                    {
+                        throw new HelperException("WINDOW_MINIMIZED", "Target window is minimized; pass restoreIfMinimized=true or restore_window explicitly.");
+                    }
                     ShowWindow(targetHwnd, SW_RESTORE);
                     Thread.Sleep(120);
                 }

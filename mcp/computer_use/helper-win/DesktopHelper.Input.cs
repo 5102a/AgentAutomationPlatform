@@ -684,6 +684,19 @@ namespace AapDesktopHelper
         // 6. SendInput Helpers (Multi-Monitor Virtual Desktop + Unicode + VK Map)
         // =========================================================================
 
+        private static void DispatchSendInput(INPUT[] inputs)
+        {
+            uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
+            if (sent == 0)
+            {
+                int err = Marshal.GetLastWin32Error();
+                if (err == 5)
+                {
+                    throw new HelperException("FOREGROUND_LOCKED_BY_ELEVATED_WINDOW", "Windows UIPI blocked SendInput (ERROR_ACCESS_DENIED) because foreground is held by an elevated window.");
+                }
+            }
+        }
+
         private static void MoveMouseAbsolute(double x, double y)
         {
             int vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
@@ -709,7 +722,7 @@ namespace AapDesktopHelper
                     }
                 }
             };
-            SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
+            DispatchSendInput(new[] { input });
         }
 
         private static void SendMouseButton(uint flag)
@@ -719,7 +732,7 @@ namespace AapDesktopHelper
                 type = INPUT_MOUSE,
                 U = new InputUnion { mi = new MOUSEINPUT { dwFlags = flag } }
             };
-            SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
+            DispatchSendInput(new[] { input });
         }
 
         private static void SendMouseClick(string button, int count)
@@ -744,7 +757,7 @@ namespace AapDesktopHelper
                 type = INPUT_MOUSE,
                 U = new InputUnion { mi = new MOUSEINPUT { mouseData = unchecked((uint)delta), dwFlags = flag } }
             };
-            SendInput(1, new[] { input }, Marshal.SizeOf(typeof(INPUT)));
+            DispatchSendInput(new[] { input });
         }
 
         // Poll the focused element until the injected text has been applied, so a following UIA

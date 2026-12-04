@@ -671,7 +671,7 @@ async function syncDirectoryAtomic(sourceDir: string, targetDir: string): Promis
   }
 }
 
-const MCP_SHARED_ROOT_FILES = ['catalog.mjs', 'clients.mjs', 'stdio.pyw', 'supervisor.mjs'] as const;
+const MCP_SHARED_ROOT_FILES = ['catalog.mjs', 'clients.mjs', 'hub.mjs', 'stdio.pyw', 'supervisor.mjs'] as const;
 
 export async function syncCurrentMcpTree(
   updateHome: string,
@@ -1036,6 +1036,37 @@ export async function applyUpdate(options: {
     };
   }
 
+  const updateLockPath = join(updateHome, '.update.lock');
+  await mkdir(updateHome, { recursive: true });
+  const lockToken = randomUUID();
+  let updateLockAcquired = false;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    try {
+      const fh = await open(updateLockPath, 'wx', 0o600);
+      try {
+        await fh.writeFile(JSON.stringify({ token: lockToken, pid: process.pid, acquiredAt: Date.now(), expiresAt: Date.now() + 10 * 60_000 }), 'utf8');
+      } finally {
+        await fh.close();
+      }
+      updateLockAcquired = true;
+      break;
+    } catch (lockErr) {
+      const code = lockErr && typeof lockErr === 'object' && 'code' in lockErr ? (lockErr as { code?: string }).code : '';
+      if (code !== 'EEXIST') throw lockErr;
+      const existing = await readJsonOptional<{ pid?: number; expiresAt?: number }>(updateLockPath);
+      const expired = !existing || (typeof existing.expiresAt === 'number' && Date.now() > existing.expiresAt);
+      let alive = false;
+      if (typeof existing?.pid === 'number' && existing.pid > 0) {
+        try { process.kill(existing.pid, 0); alive = true; } catch (e) { alive = (e as { code?: string })?.code === 'EPERM'; }
+      }
+      if ((expired || !alive) && attempt === 0) {
+        await rm(updateLockPath, { force: true }).catch(() => {});
+        continue;
+      }
+      throw new Error(`已有另一个 aap update 进程正在运行（pid=${existing?.pid ?? 'unknown'}，锁：${updateLockPath}），请稍后重试。`);
+    }
+  }
+
   const stagingSnapshot = join(updateHome, 'snapshots', `.staging-${targetManifest.release}-${process.pid}-${Date.now()}`);
   const archivesDir = join(stagingSnapshot, 'archives');
   await mkdir(archivesDir, { recursive: true });
@@ -1268,8 +1299,10 @@ export async function applyUpdate(options: {
       gitSha: targetManifest.gitSha,
       applied,
     });
+    // 解包激活完成后立即清理本次快照中冗余的原始 .tar.gz 压缩包，节省磁盘空间
+    await rm(join(snapshotDir, 'archives'), { recursive: true, force: true }).catch(() => {});
     await pruneOldSnapshots(updateHome, {
-      keep: 10,
+      keep: 5,
       preserve: [nextState.current.release, ...(nextState.previous ? [nextState.previous.release] : [])],
     }).catch(() => {});
 
@@ -1294,6 +1327,12 @@ export async function applyUpdate(options: {
     await rm(stagingSnapshot, { recursive: true, force: true }).catch(() => {});
     throw error;
   } finally {
+    if (updateLockAcquired) {
+      const cur = await readJsonOptional<{ token?: string }>(updateLockPath);
+      if (cur?.token === lockToken) {
+        await rm(updateLockPath, { force: true }).catch(() => {});
+      }
+    }
     if (bundleSourceDir && bundleSourceDir.includes('.staging-bundle')) {
       await rm(bundleSourceDir, { recursive: true, force: true }).catch(() => {});
     }
