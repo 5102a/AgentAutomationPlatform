@@ -12,6 +12,14 @@
 3. **以真实 Trace 驱动改进**：用 `aap trace analyze --by-version --json` 定位最高频失败簇，优先修复根因并补充对应单测或混沌测试，禁止针对 Benchmark 用例 ID 写特判。
 4. **上下游同步收口**：代码、测试、打包白名单（[scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs)）、产品 Skill（[skills/aap/SKILL.md](../skills/aap/SKILL.md)）与文档在同一变更中完成。
 
+## Codex 并行开发
+
+每个需求在同一项目下新建一个 Codex 聊天，发送首条需求前选 **Worktree** 和对应基线分支。主会话负责验收条件、任务分派和汇总。
+
+复用内置 `explorer` 查调用链、`worker` 实现，使用项目角色 `reviewer` 审查、`qa` 验收。每个主会话最多同时打开 3 个子智能体，同一角色可在多个需求中分别调用。同一 worktree 内给并行写入者划分互不重叠的文件，涉及同一文件时安排单人修改。
+
+共享 Chrome Profile、物理桌面、固定端口和本机热切目标的验收由主会话安排串行。
+
 ## 关键验证入口
 
 | 改动范围 | 核心测试文件 / 命令 |
