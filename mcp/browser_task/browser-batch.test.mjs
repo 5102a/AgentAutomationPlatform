@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { browserBatchSteps, runBrowserBatch } from './browser-batch.mjs';
+import { browserBatchSteps, isMutatingBrowserBatchSteps, runBrowserBatch } from './browser-batch.mjs';
 
 const start = 'https://example.test/form';
 const signal = () => AbortSignal.timeout(2_000);
@@ -125,4 +125,113 @@ test('a control becoming ready causes one dispatch after the read-only probe', a
   ], start, signal());
   assert.deepEqual(attempted, [false, true, false]);
   assert.deepEqual(result.steps, [{ op: 'select' }]);
+});
+
+test('batch supports expanded declarative primitives, semantic targets, and read-only detection', () => {
+  const validSteps = [
+    { op: 'goto', url: 'https://example.test/next' },
+    { op: 'wait', text: 'Loaded', timeoutMs: 2000 },
+    { op: 'fill', target: { role: 'textbox', label: 'Comment' }, value: 'hello' },
+    { op: 'check', selector: '#agree', target: { role: 'checkbox', name: 'Agree' }, checked: true },
+    { op: 'press', key: 'Enter', waitForNavigation: true },
+    { op: 'hover', target: { role: 'button', name: 'More' } },
+    { op: 'scroll', deltaY: 400 },
+    { op: 'extract', selector: '.row a', attr: 'href', limit: 10 },
+    { op: 'read', target: { role: 'status', text: 'Done' }, contains: 'Done' },
+  ];
+  assert.equal(browserBatchSteps.safeParse(validSteps).success, true);
+  assert.equal(isMutatingBrowserBatchSteps([{ op: 'goto', url: start }, { op: 'wait', ms: 100 }, { op: 'extract', selector: 'li' }, { op: 'read', selector: 'h1' }]), false);
+  assert.equal(isMutatingBrowserBatchSteps([{ op: 'read', selector: 'h1' }, { op: 'check', selector: '#a', checked: true }]), true);
+  // 缺少定位符的 click 仍被严格拒绝
+  assert.equal(browserBatchSteps.safeParse([{ op: 'click' }]).success, false);
+});
+
+test('batch supports cross-page goto, extract items, semantic drift reporting, and failureContext capture', async () => {
+  let currentUrl = 'https://a.example.test/start';
+  const traceSteps = [];
+  const page = {
+    url: () => currentUrl,
+    async goto(nextUrl) {
+      currentUrl = nextUrl;
+    },
+    async evaluate(fn, arg) {
+      if (arg && typeof arg === 'object' && 'maxElements' in arg) {
+        return {
+          url: currentUrl,
+          title: 'Mock Page',
+          totalVisibleCandidates: 2,
+          truncated: false,
+          elements: [{ selector: '[data-testid="submit-v2"]', unique: true, tag: 'button', role: 'button', name: 'Submit' }],
+        };
+      }
+      const step = arg.step;
+      if (step.op === 'click' && step.target?.name === 'Submit') {
+        return { status: 'ok', matchedBy: 'semantic', resolvedSelector: '[data-testid="submit-v2"]' };
+      }
+      if (step.op === 'extract') {
+        return { status: 'ok', items: [{ text: 'Order #1', href: 'https://b.example.test/o/1' }], totalMatches: 1 };
+      }
+      if (step.op === 'read' && step.selector === '#missing-forever') {
+        return { status: 'ambiguous' };
+      }
+      return { status: 'ok' };
+    },
+  };
+
+  // 允许白名单跨子域 goto + 语义退避命中 + extract
+  const okRes = await runBrowserBatch(page, [
+    { op: 'goto', url: 'https://b.example.test/orders' },
+    { op: 'click', selector: '.old-btn', target: { role: 'button', name: 'Submit' } },
+    { op: 'extract', selector: '.order-row a' },
+  ], 'https://a.example.test/start', signal(), {
+    allowCrossOrigin: true,
+    allowedOrigins: ['https://a.example.test', 'https://b.example.test'],
+    onStep: ev => traceSteps.push(ev),
+  });
+  assert.equal(okRes.url, 'https://b.example.test/orders');
+  assert.equal(okRes.steps[0].op, 'goto');
+  assert.equal(okRes.steps[1].matchedBy, 'semantic');
+  assert.equal(okRes.steps[1].resolvedSelector, '[data-testid="submit-v2"]');
+  assert.equal(okRes.steps[2].items.length, 1);
+  assert.equal(okRes.driftDetected.length, 1);
+  assert.equal(okRes.driftDetected[0].oldSelector, '.old-btn');
+  assert.equal(traceSteps[1].resolvedSelector, '[data-testid="submit-v2"]');
+
+  // 越界域名 goto 被立即拦截
+  await assert.rejects(
+    runBrowserBatch(page, [{ op: 'goto', url: 'https://evil.example.test/phish' }], 'https://a.example.test/start', signal(), {
+      allowCrossOrigin: true,
+      allowedOrigins: ['https://a.example.test'],
+    }),
+    err => /BATCH_ORIGIN_CHANGED/.test(err.message) && err.batch.effect === 'not_dispatched',
+  );
+
+  // 失败时自动回传 failureContext 供主 Agent 一轮自愈（含确定错误与定位超时漂移）
+  await assert.rejects(
+    runBrowserBatch(page, [{ op: 'read', selector: '#missing-forever' }], 'https://b.example.test/orders', signal()),
+    err => /BATCH_TARGET_AMBIGUOUS/.test(err.message)
+      && err.batch.failureContext?.url === 'https://b.example.test/orders'
+      && err.batch.failureContext?.interactiveElements?.[0]?.selector === '[data-testid="submit-v2"]',
+  );
+
+  const timeoutPage = {
+    url: () => 'https://b.example.test/orders',
+    async evaluate(_fn, arg) {
+      if (arg && typeof arg === 'object' && 'maxElements' in arg) {
+        return {
+          url: 'https://b.example.test/orders',
+          title: 'Drifted Page',
+          totalVisibleCandidates: 1,
+          truncated: false,
+          elements: [{ selector: '[data-testid="new-cta"]', unique: true, tag: 'button', role: 'button', name: 'New CTA' }],
+        };
+      }
+      return arg?.op ? 'missing' : { status: 'missing' };
+    },
+  };
+  await assert.rejects(
+    runBrowserBatch(timeoutPage, [{ op: 'click', selector: '.gone-btn' }], 'https://b.example.test/orders', AbortSignal.timeout(60)),
+    err => /BATCH_TIMEOUT_OR_CANCELLED/.test(err.message)
+      && err.batch.failureContext?.interactiveElements?.[0]?.selector === '[data-testid="new-cta"]',
+  );
 });

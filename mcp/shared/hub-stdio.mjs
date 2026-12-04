@@ -63,7 +63,7 @@ export function parseStructuredPayload(res) {
   return null;
 }
 
-export function createStdioMcpChild(entryPath, { hubVersion = '0.1.94', onExit, onNotification, env = process.env } = {}) {
+export function createStdioMcpChild(entryPath, { hubVersion = '0.1.95', onExit, onNotification, env = process.env } = {}) {
   const child = spawn(process.execPath, [entryPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -294,4 +294,88 @@ export async function handleHubRecipeTool({
     }
   }
   return errJson('INVALID_ARGS', `Unsupported aap_recipe op: "${op}".`);
+}
+
+/**
+ * 为失败的浏览器配方执行构造结构化局部自愈上下文（healContext），
+ * 方便主 Agent 直接基于当前页面交互地图单点修复漂移步骤并升级配方版本。
+ */
+export function buildBrowserRecipeHealContext({ recipe, resolvedSteps, structuredResult, failedAssertions = null }) {
+  const failedStepIndex = Number.isInteger(structuredResult?.failedStep) ? structuredResult.failedStep : null;
+  const completedPrefixCount = Number.isInteger(structuredResult?.completedSteps)
+    ? structuredResult.completedSteps
+    : (Array.isArray(structuredResult?.steps) ? structuredResult.steps.length : 0);
+  const failedStepSpec = failedStepIndex && Array.isArray(resolvedSteps)
+    ? resolvedSteps[failedStepIndex - 1] ?? null
+    : null;
+  const remainingStepsCount = failedStepIndex && Array.isArray(resolvedSteps)
+    ? Math.max(0, resolvedSteps.length - failedStepIndex)
+    : 0;
+  return {
+    recipe: recipe.name,
+    version: recipe.version,
+    completedPrefixCount,
+    ...(failedStepIndex ? { failedStepIndex, failedStepSpec, remainingStepsCount } : {}),
+    ...(Array.isArray(failedAssertions) && failedAssertions.length > 0 ? { failedAssertions } : {}),
+    ...(structuredResult?.failureContext ? { failureContext: structuredResult.failureContext } : {}),
+    suggestedHealAction: failedStepIndex
+      ? `Inspect healContext.failureContext.interactiveElements to repair step #${failedStepIndex} (${failedStepSpec?.op || 'step'}), then call aap_recipe(op="save", name="${recipe.name}", domain="browser", steps=[...]) to upgrade the recipe.`
+      : `Review failedAssertions and update assertions/steps via aap_recipe(op="save", name="${recipe.name}", domain="browser", ...).`,
+  };
+}
+
+/**
+ * 统一收口 Hub 中浏览器配方的执行结果、语义漂移记录、断言校验与局部自愈上下文。
+ */
+export async function finalizeBrowserRecipeOutcome({
+  res,
+  loadedRecipe,
+  resolvedSteps,
+  kernel,
+  hubTrace,
+  evaluateRecipeAssertions,
+  errJson,
+}) {
+  const sc = parseStructuredPayload(res);
+  if (sc?.status === 'approval_required') return res;
+  const recipe = loadedRecipe.name;
+  if (res?.isError) {
+    const updatedRec = kernel.recordRecipeOutcome(recipe, false);
+    const healContext = buildBrowserRecipeHealContext({ recipe: loadedRecipe, resolvedSteps, structuredResult: sc });
+    return errJson('RECIPE_STEP_FAILED', sc?.message || `Browser recipe "${recipe}" failed during replay.`, {
+      recipe,
+      disabled: updatedRec?.disabled ?? false,
+      healContext,
+      result: sc,
+    });
+  }
+  if (Array.isArray(sc?.driftDetected) && sc.driftDetected.length > 0) {
+    await hubTrace?.record('recipe_drift', { recipe, driftCount: sc.driftDetected.length, drift: sc.driftDetected }).catch(() => {});
+  }
+  if (loadedRecipe.assertions?.length > 0) {
+    const check = evaluateRecipeAssertions(loadedRecipe.assertions, {
+      url: sc?.url,
+      steps: sc?.steps,
+      completedSteps: sc?.steps?.length ?? resolvedSteps.length,
+    });
+    await hubTrace?.record('recipe_assertion', { recipe, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
+    if (!check.ok) {
+      const updatedRec = kernel.recordRecipeOutcome(recipe, false);
+      const healContext = buildBrowserRecipeHealContext({
+        recipe: loadedRecipe,
+        resolvedSteps,
+        structuredResult: sc,
+        failedAssertions: check.failed,
+      });
+      return errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${recipe}" failed post-execution assertions.`, {
+        recipe,
+        failedAssertions: check.failed,
+        disabled: updatedRec?.disabled ?? false,
+        healContext,
+        result: sc,
+      });
+    }
+  }
+  kernel.recordRecipeOutcome(recipe, true);
+  return res;
 }

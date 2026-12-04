@@ -8,7 +8,12 @@ import { z } from 'zod';
 import { runDesktopAgentTask } from './agent-loop.mjs';
 import { boundsToNormalizedBox } from './tools-schema.mjs';
 import { HelperClient } from './helper-client.mjs';
-import { loadComputerConfig, resolveGatewayAuthToken, resolveHelperCommand } from './platform.mjs';
+import {
+  getDesktopPlatformCapabilities,
+  loadComputerConfig,
+  resolveGatewayAuthToken,
+  resolveHelperCommand,
+} from './platform.mjs';
 import { destroySharedMessageAgents } from './vlm-client.mjs';
 import { resolveHubTracesDir, resolveRuntimeTracesDir } from '../shared/aap-paths.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
@@ -209,6 +214,7 @@ server.registerTool('desktop_windows', {
     return okResult({
       traceId: trace.id,
       platform: list.platform,
+      platformCapabilities: getDesktopPlatformCapabilities(list.platform || process.platform),
       permissions: health,
       focusedApp: list.focusedApp,
       focusedWindowId: list.focusedWindowId,
@@ -244,6 +250,7 @@ server.registerTool('desktop_inspect', {
     windowId: z.number().int().optional(),
     targetApp: z.string().max(120).optional().describe('Find the frontmost matching window for this app name.'),
     includeAccessibility: z.boolean().optional().describe('Include interactive accessibility tree elements. Defaults to true.'),
+    includeScreenshot: z.boolean().optional().describe('Capture display/window screenshot (default true). Set false with includeAccessibility=true for ultra-fast AX-only inspect without image capture.'),
     includeOcr: z.boolean().optional().describe('Run native OS OCR on the captured image and return clickable text anchors (t1..tN).'),
     maxDimension: z.number().int().min(320).max(3840).optional().describe('Resize longest edge to at most this many pixels (default 1280).'),
     format: z.enum(['png', 'jpeg']).optional().describe('Image format (default png).'),
@@ -257,6 +264,7 @@ server.registerTool('desktop_inspect', {
   windowId,
   targetApp,
   includeAccessibility = true,
+  includeScreenshot = true,
   includeOcr = false,
   maxDimension = 1280,
   format = 'png',
@@ -280,6 +288,7 @@ server.registerTool('desktop_inspect', {
         await trace.record('desktop_inspect_error', { code: 'WINDOW_NOT_FOUND', targetApp, elapsedMs }).catch(() => {});
         await appendDesktopTraceIndex(config.traceRoot, {
           traceId: trace.id,
+          ...traceCtx,
           tool: 'desktop_inspect',
           ok: false,
           elapsedMs,
@@ -327,25 +336,30 @@ server.registerTool('desktop_inspect', {
       });
     }
 
-    const outPath = path.join(config.screenshotRoot, `${trace.id}-inspect.${format}`);
-    const cap = await helper.call('capture', {
-      mode: effectiveMode,
-      ...(displayId !== undefined ? { displayId } : {}),
-      ...(effectiveMode === 'window' ? { windowId: resolvedWindowId } : {}),
-      maxDimension,
-      format,
-      outputPath: outPath,
-      includeBase64: returnImage,
-      includeOcr,
-      ...(region ? { region } : {}),
-      ...(resolvedAnnotations ? { annotations: resolvedAnnotations } : {}),
-    });
+    const needsCapture = includeScreenshot || includeOcr || Boolean(resolvedAnnotations?.length);
+    let cap = null;
+    if (needsCapture) {
+      const outPath = path.join(config.screenshotRoot, `${trace.id}-inspect.${format}`);
+      cap = await helper.call('capture', {
+        mode: effectiveMode,
+        ...(displayId !== undefined ? { displayId } : {}),
+        ...(effectiveMode === 'window' ? { windowId: resolvedWindowId } : {}),
+        maxDimension,
+        format,
+        outputPath: outPath,
+        includeBase64: returnImage,
+        includeOcr,
+        ...(region ? { region } : {}),
+        ...(resolvedAnnotations ? { annotations: resolvedAnnotations } : {}),
+      });
+    }
 
     const elapsedMs = Math.round(performance.now() - started);
     await trace.record('inspect', {
-      mode: effectiveMode,
+      mode: cap ? effectiveMode : 'ax_only',
       windowId: resolvedWindowId,
-      screenshotPath: cap.path,
+      ...(cap?.path ? { screenshotPath: cap.path } : {}),
+      includeScreenshot: needsCapture,
       elementCount: accessibility?.elements?.length ?? 0,
       hasRegion: Boolean(region),
       annotationCount: resolvedAnnotations?.length ?? 0,
@@ -353,35 +367,38 @@ server.registerTool('desktop_inspect', {
     });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
+      ...traceCtx,
       tool: 'desktop_inspect',
       ok: true,
       elapsedMs,
-      mode: effectiveMode,
+      mode: cap ? effectiveMode : 'ax_only',
       targetApp,
       windowId: resolvedWindowId,
-      screenshotPath: cap.path,
+      ...(cap?.path ? { screenshotPath: cap.path } : {}),
     }).catch(() => {});
 
     const payload = {
       traceId: trace.id,
-      mode: cap.mode,
+      mode: cap ? cap.mode : 'ax_only',
       focusedApp: list.focusedApp,
       windowId: resolvedWindowId,
-      screenshot: {
-        path: cap.path,
-        mimeType: cap.mimeType,
-        imageWidth: cap.imageWidth,
-        imageHeight: cap.imageHeight,
-        logicalBounds: cap.logicalBounds,
-        scaleX: cap.scaleX,
-        scaleY: cap.scaleY,
-        ...(resolvedAnnotations ? { annotationCount: resolvedAnnotations.length } : {}),
-      },
+      ...(cap ? {
+        screenshot: {
+          path: cap.path,
+          mimeType: cap.mimeType,
+          imageWidth: cap.imageWidth,
+          imageHeight: cap.imageHeight,
+          logicalBounds: cap.logicalBounds,
+          scaleX: cap.scaleX,
+          scaleY: cap.scaleY,
+          ...(resolvedAnnotations ? { annotationCount: resolvedAnnotations.length } : {}),
+        },
+      } : { screenshotSkipped: true }),
       ...(includeAccessibility ? { accessibility } : {}),
-      ...(Array.isArray(cap.ocrElements) ? { ocrElements: cap.ocrElements } : {}),
+      ...(Array.isArray(cap?.ocrElements) ? { ocrElements: cap.ocrElements } : {}),
     };
 
-    return okResult(payload, returnImage && cap.base64 ? [{ base64: cap.base64, mimeType: cap.mimeType }] : []);
+    return okResult(payload, returnImage && cap?.base64 ? [{ base64: cap.base64, mimeType: cap.mimeType }] : []);
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - started);
     await trace.record('inspect_error', { code: err.code, message: err.message, elapsedMs }).catch(() => {});
@@ -540,6 +557,7 @@ server.registerTool('desktop_act', {
         await trace.record('guard_blocked', { code: guard.code, message: guard.message, elapsedMs });
         await appendDesktopTraceIndex(config.traceRoot, {
           traceId: trace.id,
+          ...traceCtx,
           tool: 'desktop_act',
           action: input.action,
           ok: false,
@@ -583,18 +601,26 @@ server.registerTool('desktop_act', {
     }
 
     const isClipboardWrite = input.action === 'clipboard_write';
+    const isBackgroundAx = input.action === 'ax_press' || input.action === 'ax_set_value';
+    const axTargetKey = `ax:${input.targetApp || (input.targetWindowId !== undefined ? `win_${input.targetWindowId}` : 'default')}`;
     const res = await (isReadOnlyAct
       ? helper.call('perform_action', params)
       : withDesktopExclusiveLease(
           `desktop_act:${input.action}`,
-          { waitTimeoutMs: 15_000, lockKey: isClipboardWrite ? 'clipboard' : 'physical' },
+          { waitTimeoutMs: 15_000, lockKey: isClipboardWrite ? 'clipboard' : (isBackgroundAx ? axTargetKey : 'physical') },
           () => helper.call('perform_action', params),
         ));
     const elapsedMs = Math.round(performance.now() - started);
     if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'applied', effect: 'applied', traceId: trace.id });
-    await trace.record('atomic_action', { ...sanitizeActionForTrace(params), cursor: res.cursor, elapsedMs });
+    await trace.record('atomic_action', {
+      ...sanitizeActionForTrace(params),
+      executionMode: isBackgroundAx ? 'background_ax' : 'physical',
+      cursor: res.cursor,
+      elapsedMs,
+    });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
+      ...traceCtx,
       tool: 'desktop_act',
       action: input.action,
       ok: true,
@@ -672,6 +698,7 @@ server.registerTool('desktop_batch', {
   try {
     const hasMutating = steps.some(s => !['wait', 'wait_for_settle', 'clipboard_read'].includes(s.action));
     const onlyClipboard = hasMutating && steps.every(s => ['wait', 'wait_for_settle', 'clipboard_read', 'clipboard_write'].includes(s.action));
+    const onlyBackgroundAx = hasMutating && steps.every(s => ['wait', 'wait_for_settle', 'ax_press', 'ax_set_value'].includes(s.action));
     if (hasMutating) {
       const policy = evaluateDesktopPolicyGate({
         text: JSON.stringify(steps),
@@ -729,7 +756,7 @@ server.registerTool('desktop_batch', {
     }
     const execSteps = async () => {
       let winSnap = await helper.call('list_windows', {}, { signal: extra?.signal });
-      if (hasMutating && !onlyClipboard) {
+      if (hasMutating && !onlyClipboard && !onlyBackgroundAx) {
         const guardCheck = checkWindowGuard(winSnap, { targetApp, targetWindowId });
         if (!guardCheck.ok) {
           const err = new Error(guardCheck.message);
@@ -803,9 +830,12 @@ server.registerTool('desktop_batch', {
       }
     };
     if (hasMutating) {
+      const batchLockKey = onlyClipboard
+        ? 'clipboard'
+        : (onlyBackgroundAx ? `ax:${targetApp || (targetWindowId !== undefined ? `win_${targetWindowId}` : 'default')}` : 'physical');
       await withDesktopExclusiveLease(
         `desktop_batch:${targetApp || 'desktop'}`,
-        { signal: extra?.signal, waitTimeoutMs: 20_000, lockKey: onlyClipboard ? 'clipboard' : 'physical' },
+        { signal: extra?.signal, waitTimeoutMs: 20_000, lockKey: batchLockKey },
         execSteps,
       );
     } else {

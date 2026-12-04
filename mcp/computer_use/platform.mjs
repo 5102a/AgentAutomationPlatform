@@ -93,3 +93,57 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
     `Desktop helper binary not found. Build it with "${buildHint}" or set AAP_COMPUTER_HELPER_BIN. Searched: ${candidates.join(', ')}`,
   );
 }
+
+/**
+ * 显式声明 Desktop 三端演进梯度与能力支持矩阵（与 docs/roadmap.md 演进宪章对齐）：
+ * macOS 为第一梯队（原生 AX 能力最全、后台效率优先），Windows 次之（稳健可用、无黑框基线），Linux 保持基础契约与显式降级。
+ */
+export function getDesktopPlatformCapabilities(platform = process.platform) {
+  if (platform === 'darwin') {
+    return {
+      platform: 'darwin',
+      tier: 'primary',
+      executionPreference: ['ax_background', 'window_api', 'physical_input'],
+      capabilities: {
+        backgroundAx: true,
+        axOnlyInspect: true,
+        nonFocusWindowCapture: true,
+        nativeOcr: true,
+        overlayAnnotations: true,
+        clipboard: true,
+      },
+      notes: 'Primary desktop tier: prefer desktop_inspect(includeScreenshot=false) + ax_press/ax_set_value before physical input.',
+    };
+  }
+  if (platform === 'win32') {
+    return {
+      platform: 'win32',
+      tier: 'secondary',
+      executionPreference: ['uia_background', 'window_api', 'physical_input'],
+      capabilities: {
+        backgroundAx: true,
+        axOnlyInspect: true,
+        nonFocusWindowCapture: true,
+        nativeOcr: true,
+        overlayAnnotations: true,
+        clipboard: true,
+        uipiGuard: true,
+      },
+      notes: 'Secondary desktop tier: zero-console Win32 helper; elevated foreground windows trigger UIPI protection.',
+    };
+  }
+  return {
+    platform,
+    tier: 'best-effort',
+    executionPreference: ['ax_background', 'physical_input'],
+    capabilities: {
+      backgroundAx: true,
+      axOnlyInspect: true,
+      nonFocusWindowCapture: false,
+      nativeOcr: false,
+      overlayAnnotations: false,
+      clipboard: true,
+    },
+    notes: 'Best-effort desktop tier: explicit degradation depending on X11/Wayland AT-SPI availability.',
+  };
+}

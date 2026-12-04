@@ -367,12 +367,23 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     assert.equal(winRes.isError, undefined);
     assert.equal(winRes.structuredContent.focusedApp, 'Calculator');
     assert.equal(winRes.structuredContent.permissions.ready, true);
+    assert.ok(['primary', 'secondary', 'best-effort'].includes(winRes.structuredContent.platformCapabilities?.tier));
 
-    // 2. desktop_inspect
+    // 2. desktop_inspect (full + AX-only fast path)
     const inspectRes = await client.callTool({ name: 'desktop_inspect', arguments: { targetApp: 'Calculator' } });
     assert.equal(inspectRes.isError, undefined);
     assert.equal(inspectRes.structuredContent.accessibility.elements.length, 2);
     assert.equal(inspectRes.content.some(c => c.type === 'image'), true);
+
+    const axOnlyInspect = await client.callTool({
+      name: 'desktop_inspect',
+      arguments: { targetApp: 'Calculator', includeAccessibility: true, includeScreenshot: false },
+    });
+    assert.equal(axOnlyInspect.isError, undefined);
+    assert.equal(axOnlyInspect.structuredContent.mode, 'ax_only');
+    assert.equal(axOnlyInspect.structuredContent.screenshotSkipped, true);
+    assert.equal(axOnlyInspect.structuredContent.accessibility.elements.length, 2);
+    assert.equal(axOnlyInspect.content.some(c => c.type === 'image'), false);
 
     // 3. desktop_act (focus guard rejects wrong targetApp)
     const blockedAct = await client.callTool({
@@ -389,6 +400,20 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
       { windowId: 501, pid: 101, appName: 'Calculator', title: 'Calculator', bounds: { x: 100, y: -500, width: 320, height: 420 }, displayId: 2, focused: false, sensitive: false },
     ];
     await writeFile(stateFile, JSON.stringify(stateBeforeTask));
+
+    // 4a. desktop_batch 纯后台 AX 在非前台窗口下不触发焦点守卫，也不抢物理鼠标锁
+    const bgAxBatch = await client.callTool({
+      name: 'desktop_batch',
+      arguments: {
+        targetApp: 'Calculator',
+        steps: [
+          { action: 'ax_press', elementId: 'e1' },
+          { action: 'ax_set_value', elementId: 'e2', text: '77' },
+        ],
+      },
+    });
+    assert.equal(bgAxBatch.isError, undefined);
+    assert.equal(bgAxBatch.structuredContent.completedSteps, 2);
 
     const taskRes = await client.callTool({
       name: 'desktop_task',
@@ -575,6 +600,20 @@ test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annota
 
   try {
     await client.connect(transport);
+    // 4a. desktop_batch 纯后台 AX 在非前台窗口下不触发焦点守卫，也不抢物理鼠标锁
+    const bgAxBatch = await client.callTool({
+      name: 'desktop_batch',
+      arguments: {
+        targetApp: 'Calculator',
+        steps: [
+          { action: 'ax_press', elementId: 'e1' },
+          { action: 'ax_set_value', elementId: 'e2', text: '77' },
+        ],
+      },
+    });
+    assert.equal(bgAxBatch.isError, undefined);
+    assert.equal(bgAxBatch.structuredContent.completedSteps, 2);
+
     const taskRes = await client.callTool({
       name: 'desktop_task',
       arguments: {

@@ -9,8 +9,16 @@ import {
   clearAnnotationsInPage,
   renderAnnotationsInPage,
 } from './annotate.mjs';
-import { browserBatchSteps, browserBatchTimeout, runBrowserBatch, withBatchDeadline } from './browser-batch.mjs';
+import {
+  browserBatchSteps,
+  browserBatchTimeout,
+  isMutatingBrowserBatchSteps,
+  runBrowserBatch,
+  withBatchDeadline,
+} from './browser-batch.mjs';
+import { extractInteractiveMapInPage } from './browser-interactive-map.mjs';
 import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
+import { acquireCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
 import {
   GUIDE_CONTAINER_ID,
@@ -141,6 +149,7 @@ export function registerDirectBrowserTools({
     dialogPolicy,
     waitFor,
     timeoutMs = 25_000,
+    writeLeaseOrigin = null,
     traceStartFields = {},
     extraSignal,
     extraMeta,
@@ -152,6 +161,7 @@ export function registerDirectBrowserTools({
     const trace = await createBrowserTrace(recoveryRoot, { tool: toolName, ...traceCtx }).catch(() => null);
     let session;
     let selectedProviderName;
+    let originLease = null;
     try {
       await trace?.record('task_started', {
         tool: toolName,
@@ -177,6 +187,37 @@ export function registerDirectBrowserTools({
         await trace.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
       }
       selectedProviderName = selected.name;
+      let leaseWaitedMs = 0;
+      if (writeLeaseOrigin) {
+        try {
+          originLease = await acquireCrossProcessLease({
+            scope: 'browser-origin',
+            key: `${selected.name}:${writeLeaseOrigin}`,
+            purpose: `${toolName}:${writeLeaseOrigin}`,
+            ttlMs: Math.max(20_000, timeoutMs + 10_000),
+            waitTimeoutMs: Math.min(15_000, Math.max(3_000, Math.floor(timeoutMs * 0.6))),
+            signal,
+            env: process.env,
+          });
+          leaseWaitedMs = originLease.waitedMs;
+          if (leaseWaitedMs > 50) {
+            await trace?.record('origin_lease_waited', {
+              provider: selected.name,
+              origin: writeLeaseOrigin,
+              waitedMs: leaseWaitedMs,
+            }).catch(() => {});
+          }
+        } catch (leaseErr) {
+          if (leaseErr?.code === 'LEASE_BUSY') {
+            const ownerPid = leaseErr.owner?.pid ? ` (owner pid=${leaseErr.owner.pid})` : '';
+            throw Object.assign(
+              new Error(`BROWSER_ORIGIN_BUSY: Another agent is currently mutating ${writeLeaseOrigin} on profile "${selected.name}"${ownerPid}. Retry shortly.`),
+              { code: 'BROWSER_ORIGIN_BUSY', batch: { completedSteps: 0, effect: 'not_dispatched' } },
+            );
+          }
+          throw leaseErr;
+        }
+      }
       const tConn = performance.now();
       session = await connectStagehandNative({
         name: selected.name,
@@ -212,7 +253,9 @@ export function registerDirectBrowserTools({
         session,
         selected,
         trace,
+        traceCtx,
         started,
+        leaseWaitedMs,
         nativeConnectMs,
         gotoMs,
         waitMs,
@@ -240,7 +283,7 @@ export function registerDirectBrowserTools({
           elapsedMs,
           provider: selectedProviderName,
           url: safeTraceUrl(targetUrl),
-          errorCode,
+          errorCode: error?.code || errorCode,
           ...(errorSummary && { errorSummary }),
         }).catch(() => {});
       }
@@ -249,10 +292,13 @@ export function registerDirectBrowserTools({
         content: [{ type: 'text', text: detail }],
         structuredContent: {
           ...(trace && { traceId: trace.id }),
+          ...(error?.code ? { code: error.code } : {}),
           ...(tabCleanup && { tabCleanup }),
           ...(toolName === 'browser_batch' && { completedSteps: 0, effect: 'not_dispatched', ...error.batch, message: detail }),
         },
       };
+    } finally {
+      await originLease?.release().catch(() => {});
     }
   }
 
@@ -348,6 +394,8 @@ export function registerDirectBrowserTools({
       selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors whose matched elements text/href/value will be extracted.'),
       maxTextChars: z.number().int().min(200).max(50_000).optional().describe('Maximum characters of page body innerText to return. Defaults to 8000.'),
       includeSnapshot: z.boolean().optional().describe('Also include the Stagehand accessibility snapshot tree. Defaults to false.'),
+      includeInteractive: z.boolean().optional().describe('Return a compact list of visible interactive controls with stable CSS selectors, semantic targets, and current states for direct browser_batch execution (zero LLM, <30ms).'),
+      maxInteractive: z.number().int().min(10).max(200).optional().describe('Maximum interactive elements to return when includeInteractive is true (default 80).'),
       lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
       laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
       laneUrlPrefixes: z.array(z.string()).min(1).max(16).optional().describe('Absolute HTTP(S) URL prefixes for scoped lane headers.'),
@@ -358,7 +406,7 @@ export function registerDirectBrowserTools({
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
       waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before extraction (selector, visible text, CSS animation settled, or ms pause).'),
     },
-  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
     return await withDirectPairedSession({
       toolName: 'browser_extract',
       errorCode: 'BROWSER_EXTRACT_FAILED',
@@ -379,13 +427,14 @@ export function registerDirectBrowserTools({
       traceStartFields: {
         selectorCount: selectors.length,
         includeSnapshot,
+        includeInteractive,
         hasWaitFor: Boolean(waitFor),
         hasLaneHeaders: Boolean(lanePreset || laneHeaders),
         hasMockRoutes: Boolean(mockRoutes?.length),
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
+      execute: async ({ session, selected, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const tEval = performance.now();
         const extracted = await session.page.evaluate(({ selectors: selList, limit }) => {
@@ -407,6 +456,14 @@ export function registerDirectBrowserTools({
         assertAllowedPage(extracted.url, selected.origins);
         const extractMs = Math.round(performance.now() - tEval);
 
+        let interactiveMap;
+        let interactiveMs = 0;
+        if (includeInteractive) {
+          const tInt = performance.now();
+          interactiveMap = await session.page.evaluate(extractInteractiveMapInPage, { maxElements: maxInteractive });
+          interactiveMs = Math.round(performance.now() - tInt);
+        }
+
         let snapshot;
         let snapshotMs = 0;
         if (includeSnapshot) {
@@ -423,7 +480,15 @@ export function registerDirectBrowserTools({
         const tabCleanupMs = Math.round(performance.now() - tFinish);
 
         const elapsedMs = Math.round(performance.now() - started);
-        const timings = { nativeConnectMs, gotoMs, ...(waitMs > 0 ? { waitMs } : {}), extractMs, ...(includeSnapshot ? { snapshotMs } : {}), tabCleanupMs };
+        const timings = {
+          nativeConnectMs,
+          gotoMs,
+          ...(waitMs > 0 ? { waitMs } : {}),
+          extractMs,
+          ...(includeInteractive ? { interactiveMs } : {}),
+          ...(includeSnapshot ? { snapshotMs } : {}),
+          tabCleanupMs,
+        };
         const diagnosticsCounts = summarizeDiagnosticsCounts(diagnostics);
         await trace?.record('task_completed', {
           tool: 'browser_extract',
@@ -432,12 +497,14 @@ export function registerDirectBrowserTools({
           elapsedMs,
           timings,
           totalTextChars: extracted.totalTextChars,
+          ...(interactiveMap ? { interactiveCount: interactiveMap.elements?.length ?? 0 } : {}),
           ...(diagnosticsCounts && { diagnosticsCounts }),
           tabCleanup: tabCleanup?.status,
         }).catch(() => {});
         if (trace) {
           await appendBrowserTraceIndex(recoveryRoot, {
             traceId: trace.id,
+            ...traceCtx,
             tool: 'browser_extract',
             ok: true,
             elapsedMs,
@@ -450,6 +517,14 @@ export function registerDirectBrowserTools({
           ...(trace && { traceId: trace.id }),
           provider: selected.name,
           ...extracted,
+          ...(interactiveMap ? {
+            interactiveElements: interactiveMap.elements,
+            interactiveSummary: {
+              returned: interactiveMap.elements.length,
+              totalVisibleCandidates: interactiveMap.totalVisibleCandidates,
+              truncated: interactiveMap.truncated,
+            },
+          } : {}),
           ...(snapshot !== undefined && { snapshot }),
           ...(diagnostics && { diagnostics }),
           tabCleanup,
@@ -463,23 +538,24 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_batch', {
     description: [
-      'Execute up to 20 explicit CSS-selector steps in one paired Chrome tab, without an internal model.',
-      'Use for known same-origin flows: click, fill a text field, select by value, and read or confirm visible text.',
-      'Use waitForNavigation on clicks expected to navigate. Pass dryRun: true to intercept non-GET write requests and preview diffs before execution.',
+      'Execute up to 20 deterministic zero-LLM steps (click, fill including contenteditable, select, check, press, hover, scroll, read, extract, wait, goto) in one paired Chrome tab.',
+      'Supports dual locators (CSS selector + semantic target fallback), optional allowCrossOrigin within allowed profile origins, and automatic failureContext capture on step drift.',
+      'Pass dryRun: true to intercept non-GET write requests and preview diffs before execution.',
       'Steps stop at the first failure; an unknown effect must be reconciled before retry.',
     ].join(' '),
     inputSchema: {
       startUrl,
       provider: z.string().optional().describe('Configured paired Chrome profile.'),
       steps: browserBatchSteps,
+      allowCrossOrigin: z.boolean().optional().describe('Allow cross-origin navigation/redirects within the paired profile allowed origins list (default false).'),
       operationId: z.string().max(120).optional().describe('Optional stable operation ID for side-effect ledger and policy approval binding.'),
       approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy or dryRun intercepts a high-risk batch.'),
       dryRun: z.boolean().optional().describe('Intercept outgoing POST/PUT/PATCH/DELETE network writes via CDP Fetch and return a redacted diff + approval ticket instead of mutating remote state.'),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, provider, steps, operationId, approvalId, dryRun = false, timeoutMs = 15_000 }, extra) => {
+  }, async ({ startUrl: targetUrl, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, timeoutMs = 15_000 }, extra) => {
     const tool = 'browser_batch';
-    const hasMutatingSteps = steps.some(step => step.op !== 'read');
+    const hasMutatingSteps = isMutatingBrowserBatchSteps(steps);
     const actionHash = computeActionFingerprint({ domain: 'browser', target: targetUrl, steps });
 
     if (hasMutatingSteps && !dryRun) {
@@ -530,6 +606,7 @@ export function registerDirectBrowserTools({
       }
     }
 
+    const startOrigin = (() => { try { return new URL(targetUrl).origin; } catch { return 'default'; } })();
     const dryRunRoutes = dryRun ? buildDryRunMockRoutes() : undefined;
     const response = await withDirectPairedSession({
       toolName: tool,
@@ -537,23 +614,41 @@ export function registerDirectBrowserTools({
       startUrl: targetUrl,
       provider,
       ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
+      ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startOrigin } : {}),
       timeoutMs,
       extraSignal: extra.signal,
       extraMeta: extra?._meta,
-      traceStartFields: { ops: steps.map(step => step.op), replayUrl: sanitizeReplayUrl(targetUrl), ...(dryRun ? { dryRun: true } : {}) },
-      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, closeSession, signal }) => {
+      traceStartFields: {
+        ops: steps.map(step => step.op),
+        replayUrl: sanitizeReplayUrl(targetUrl),
+        ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
+        ...(dryRun ? { dryRun: true } : {}),
+      },
+      execute: async ({ session, selected, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
         const cleanStart = sanitizeReplayUrl(targetUrl);
         if (cleanStart) {
           await trace?.record('page_navigated', { url: cleanStart }).catch(() => {});
         }
+        const allowedOrigins = allowCrossOrigin
+          ? (Array.isArray(selected.origins) && selected.origins.length > 0 ? selected.origins : ['*'])
+          : null;
         const tBatch = performance.now();
         const result = await runBrowserBatch(session.page, steps, targetUrl, signal, {
-          onStep: async ({ stepIndex, step, ok, text: readText, error }) => {
+          allowCrossOrigin,
+          allowedOrigins,
+          onStep: async ({ stepIndex, step, ok, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
             const sanitizedSpec = {
               op: step.op,
-              selector: step.selector,
+              ...(step.selector ? { selector: step.selector } : {}),
+              ...(step.target ? { target: step.target } : {}),
+              ...(step.op === 'goto' && step.url ? { url: sanitizeReplayUrl(step.url) } : {}),
+              ...(step.op === 'check' ? { checked: step.checked } : {}),
+              ...(step.op === 'press' ? { key: step.key } : {}),
+              ...(step.op === 'extract' && step.attr ? { attr: step.attr } : {}),
+              ...(step.op === 'wait' && step.text ? { text: step.text } : {}),
               ...(step.waitForNavigation ? { waitForNavigation: true } : {}),
               ...(step.op === 'read' && step.text !== undefined ? { text: step.text } : {}),
+              ...(step.op === 'read' && step.contains !== undefined ? { contains: step.contains } : {}),
             };
             await trace?.record('batch_step', {
               step: stepIndex,
@@ -561,10 +656,15 @@ export function registerDirectBrowserTools({
               stepSpec: sanitizedSpec,
               ...(step.op === 'fill' || step.op === 'select' ? { hasValue: true } : {}),
               ...(typeof readText === 'string' ? { readText: readText.slice(0, 120) } : {}),
+              ...(typeof itemsCount === 'number' ? { itemsCount } : {}),
+              ...(stepUrl ? { url: sanitizeReplayUrl(stepUrl) } : {}),
+              ...(matchedBy ? { matchedBy } : {}),
+              ...(resolvedSelector ? { resolvedSelector } : {}),
               ...(error ? { error: String(error).slice(0, 200) } : {}),
             }).catch(() => {});
           },
         });
+        assertAllowedPage(result.url, selected.origins);
         const cleanEnd = sanitizeReplayUrl(result.url);
         if (cleanEnd && cleanEnd !== cleanStart) {
           await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
@@ -575,7 +675,13 @@ export function registerDirectBrowserTools({
         const tabCleanup = await closeSession();
         const tabCleanupMs = Math.round(performance.now() - tFinish);
         const elapsedMs = Math.round(performance.now() - started);
-        const timings = { nativeConnectMs, gotoMs, batchMs, tabCleanupMs };
+        const timings = {
+          ...(leaseWaitedMs > 0 ? { leaseWaitedMs } : {}),
+          nativeConnectMs,
+          gotoMs,
+          batchMs,
+          tabCleanupMs,
+        };
         const entry = {
           tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
         };
@@ -599,7 +705,7 @@ export function registerDirectBrowserTools({
             kernel.close();
           }
           await trace?.record('task_completed', { ...entry, dryRun: true, interceptedCount: interceptedRequests.length, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
-          if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, traceId: trace.id, ok: true }).catch(() => {});
+          if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
           const payload = {
             status: 'approval_required',
             dryRun: true,
@@ -619,7 +725,7 @@ export function registerDirectBrowserTools({
           return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
         }
         await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
-        if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, traceId: trace.id, ok: true }).catch(() => {});
+        if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
         const output = {
           ...(trace && { traceId: trace.id }),
           ...(operationId && hasMutatingSteps && !dryRun ? { operationId, effect: 'applied' } : {}),
@@ -729,7 +835,7 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, trace, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
+      execute: async ({ session, selected, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
         const resolvedScreenshotDir = screenshotDir?.trim()
           ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
           : path.join(path.dirname(configFile), 'screenshots');
@@ -905,6 +1011,7 @@ export function registerDirectBrowserTools({
         if (trace) {
           await appendBrowserTraceIndex(recoveryRoot, {
             traceId: trace.id,
+            ...traceCtx,
             tool: 'browser_inspect',
             ok: true,
             elapsedMs,
@@ -975,7 +1082,7 @@ export function registerDirectBrowserTools({
       timeoutMs: 25_000,
       extraSignal: extra.signal,
       extraMeta: extra?._meta,
-      execute: async ({ session, selected, trace, started, closeSession }) => {
+      execute: async ({ session, selected, trace, traceCtx, started, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const rendered = await session.page.evaluate(renderGuideInPage, {
           containerId: GUIDE_CONTAINER_ID,
@@ -995,6 +1102,7 @@ export function registerDirectBrowserTools({
         if (trace) {
           await appendBrowserTraceIndex(recoveryRoot, {
             traceId: trace.id,
+            ...traceCtx,
             tool: 'browser_guide',
             ok: true,
             elapsedMs,

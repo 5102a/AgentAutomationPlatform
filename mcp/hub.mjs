@@ -17,6 +17,7 @@ import { probeL2Gateway } from './shared/gateway-auth.mjs';
 import {
   ADVANCED_TOPICS,
   createStdioMcpChild,
+  finalizeBrowserRecipeOutcome,
   handleHubRecipeTool,
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
   parseStructuredPayload,
@@ -42,7 +43,7 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.94';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.95';
 
 export const HUB_TOOLS = [
   {
@@ -58,7 +59,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_extract',
-    description: 'L0 read-only web extract/inspect with optional screenshot or annotations (zero internal LLM). Pass advanced options from aap_discover.',
+    description: 'L0 read-only web extract/inspect with optional interactive control map (includeInteractive) or screenshot/annotations (zero internal LLM).',
     inputSchema: {
       type: 'object',
       required: ['startUrl'],
@@ -66,6 +67,7 @@ export const HUB_TOOLS = [
         startUrl: { type: 'string' },
         provider: { type: 'string' },
         selectors: { type: 'object' },
+        includeInteractive: { type: 'boolean' },
         screenshot: { type: 'boolean' },
         advanced: { type: 'object' },
       },
@@ -73,20 +75,21 @@ export const HUB_TOOLS = [
   },
   {
     name: 'desktop_inspect',
-    description: 'L0 read-only desktop screenshot, accessibility tree, and OCR without stealing focus.',
+    description: 'L0 read-only desktop accessibility tree, optional screenshot (set includeScreenshot=false for fast AX-only inspect), and OCR without stealing focus.',
     inputSchema: {
       type: 'object',
       properties: {
         targetApp: { type: 'string' },
         targetWindowId: { type: 'integer' },
         includeA11y: { type: 'boolean' },
+        includeScreenshot: { type: 'boolean' },
         includeOcr: { type: 'boolean' },
       },
     },
   },
   {
     name: 'browser_batch',
-    description: 'L1 zero-LLM deterministic browser steps or named recipe replay with assertion verification, side-effect ledger, and optional dryRun write-shield.',
+    description: 'L1 zero-LLM deterministic browser macro steps (dual CSS+semantic locators, goto/wait/press/check/extract) or named recipe replay with self-heal context and optional dryRun write-shield.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -95,6 +98,7 @@ export const HUB_TOOLS = [
         params: { type: 'object' },
         steps: { type: 'array', items: { type: 'object' } },
         provider: { type: 'string' },
+        allowCrossOrigin: { type: 'boolean' },
         operationId: { type: 'string' },
         approvalId: { type: 'string' },
         dryRun: { type: 'boolean' },
@@ -427,22 +431,27 @@ export function createAapHub({
     }
 
     if (name === 'browser_extract') {
-      const { startUrl, provider, selectors, screenshot, advanced } = args;
+      const { startUrl, provider, selectors, includeInteractive, screenshot, advanced } = args;
       const tool = screenshot || advanced?.annotations || advanced?.fullPage ? 'browser_inspect' : 'browser_extract';
       return await invokeDownstream('browser', tool, {
         startUrl,
         ...(provider ? { provider } : {}),
         ...(selectors ? { selectors } : {}),
+        ...(includeInteractive !== undefined && tool === 'browser_extract' ? { includeInteractive } : {}),
         ...(advanced ?? {}),
       }, { ...ctx, timeoutMs: advanced?.timeoutMs });
     }
 
     if (name === 'desktop_inspect') {
-      return await invokeDownstream('desktop', 'desktop_inspect', args, ctx);
+      const { includeA11y, ...rest } = args;
+      return await invokeDownstream('desktop', 'desktop_inspect', {
+        ...rest,
+        ...(includeA11y !== undefined ? { includeAccessibility: includeA11y } : {}),
+      }, ctx);
     }
 
     if (name === 'browser_batch') {
-      const { startUrl, recipe, params, steps, provider, operationId, approvalId, dryRun, timeoutMs } = args;
+      const { startUrl, recipe, params, steps, provider, allowCrossOrigin, operationId, approvalId, dryRun, timeoutMs } = args;
       let resolvedSteps = steps;
       let resolvedUrl = startUrl;
       let loadedRecipe = null;
@@ -468,6 +477,7 @@ export function createAapHub({
         startUrl: resolvedUrl,
         steps: resolvedSteps,
         ...(provider ? { provider } : {}),
+        ...(allowCrossOrigin !== undefined ? { allowCrossOrigin } : {}),
         ...(extraAuth?.operationId || operationId ? { operationId: extraAuth?.operationId || operationId } : {}),
         ...(extraAuth?.approvalId || approvalId ? { approvalId: extraAuth?.approvalId || approvalId } : {}),
         ...(extraAuth?.wasDryRun ? { dryRun: false } : (dryRun !== undefined ? { dryRun } : {})),
@@ -478,30 +488,15 @@ export function createAapHub({
       res = await maybeConfirmViaElicitation(res, auth => dispatch(auth), ctx.hubTrace);
 
       if (loadedRecipe) {
-        const sc = parseStructuredPayload(res);
-        if (sc?.status === 'approval_required') return res;
-        if (res?.isError) {
-          kernel.recordRecipeOutcome(recipe, false);
-          return res;
-        }
-        if (loadedRecipe.assertions?.length > 0) {
-          const check = evaluateRecipeAssertions(loadedRecipe.assertions, {
-            url: sc?.url,
-            steps: sc?.steps,
-            completedSteps: sc?.steps?.length ?? resolvedSteps.length,
-          });
-          await ctx.hubTrace?.record('recipe_assertion', { recipe, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
-          if (!check.ok) {
-            const updatedRec = kernel.recordRecipeOutcome(recipe, false);
-            return errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${recipe}" failed post-execution assertions.`, {
-              recipe,
-              failedAssertions: check.failed,
-              disabled: updatedRec?.disabled ?? false,
-              result: sc,
-            });
-          }
-        }
-        kernel.recordRecipeOutcome(recipe, true);
+        return await finalizeBrowserRecipeOutcome({
+          res,
+          loadedRecipe,
+          resolvedSteps,
+          kernel,
+          hubTrace: ctx.hubTrace,
+          evaluateRecipeAssertions,
+          errJson,
+        });
       }
       return res;
     }

@@ -234,12 +234,105 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
   const usedParamCounts = new Map();
   let lastReadStepIndex = -1;
   let lastReadText = '';
+  let lastExtractStepIndex = -1;
+  const BROWSER_REPLAYABLE_OPS = new Set([
+    'click', 'fill', 'select', 'read', 'check', 'press', 'hover', 'scroll', 'extract', 'wait',
+  ]);
+
+  const sanitizeSemanticTarget = raw => {
+    if (!raw || typeof raw !== 'object') return undefined;
+    const cleaned = {};
+    for (const key of ['role', 'name', 'text', 'label', 'placeholder']) {
+      if (typeof raw[key] === 'string' && raw[key].trim()) {
+        cleaned[key] = raw[key].trim().slice(0, 160);
+      }
+    }
+    if (raw.exact === true) cleaned.exact = true;
+    return Object.keys(cleaned).length > 0 ? cleaned : undefined;
+  };
 
   const recordUrl = raw => {
     const clean = sanitizeReplayUrl(raw);
     if (!clean) return;
     if (!startUrl) startUrl = clean;
     lastUrl = clean;
+  };
+
+  const appendBrowserStep = (spec, ev) => {
+    if (!spec || !spec.op) return;
+    if (spec.op === 'goto' && typeof spec.url === 'string') {
+      const clean = sanitizeReplayUrl(spec.url);
+      if (!clean) return;
+      if (!startUrl && steps.length === 0) {
+        startUrl = clean;
+        steps.push({ op: 'goto', url: clean });
+      } else if (clean !== lastUrl) {
+        steps.push({ op: 'goto', url: clean });
+      }
+      lastUrl = clean;
+      return;
+    }
+    if (!BROWSER_REPLAYABLE_OPS.has(spec.op)) return;
+    const preferredSelector = typeof ev.resolvedSelector === 'string' && ev.resolvedSelector.trim()
+      ? ev.resolvedSelector.trim()
+      : (typeof spec.selector === 'string' && spec.selector.trim() ? spec.selector.trim() : undefined);
+    const target = sanitizeSemanticTarget(spec.target || ev.target);
+    const locatorRequired = !['press', 'scroll', 'wait'].includes(spec.op);
+    if (locatorRequired && !preferredSelector && !target) return;
+    if (spec.op === 'extract' && !preferredSelector) return;
+
+    if (startUrl && steps.length === 0) {
+      steps.push({ op: 'goto', url: startUrl });
+    }
+    const step = { op: spec.op };
+    if (preferredSelector) step.selector = preferredSelector;
+    if (target) step.target = target;
+    if ((spec.op === 'click' || spec.op === 'press') && spec.waitForNavigation) {
+      step.waitForNavigation = true;
+    }
+    if (spec.op === 'fill' || spec.op === 'select') {
+      const existingTemplate = typeof spec.value === 'string' && PLACEHOLDER_RE.test(spec.value) ? spec.value : null;
+      if (existingTemplate) {
+        step.value = existingTemplate;
+      } else {
+        const hint = ev.fieldHint || spec.fieldHint || target?.name || target?.label || target?.placeholder;
+        const base = inferBrowserFieldParamName(preferredSelector || '', hint, spec.op === 'select' ? 'option' : 'input');
+        const paramName = allocateUniqueParam(base, usedParamCounts);
+        step.value = `{{${paramName}}}`;
+        paramDescriptions[paramName] = `${spec.op} value for ${hint || preferredSelector || 'field'}`;
+      }
+    }
+    if (spec.op === 'check' && typeof spec.checked === 'boolean') {
+      step.checked = spec.checked;
+    }
+    if (spec.op === 'press' && typeof spec.key === 'string' && spec.key.trim()) {
+      step.key = spec.key.trim();
+    }
+    if (spec.op === 'scroll') {
+      if (typeof spec.deltaX === 'number') step.deltaX = spec.deltaX;
+      if (typeof spec.deltaY === 'number') step.deltaY = spec.deltaY;
+      if (typeof spec.intoView === 'boolean') step.intoView = spec.intoView;
+    }
+    if (spec.op === 'wait') {
+      if (typeof spec.text === 'string' && spec.text.trim()) step.text = spec.text.trim();
+      if (spec.settled === true) step.settled = true;
+      if (typeof spec.ms === 'number') step.ms = spec.ms;
+    }
+    if (spec.op === 'extract') {
+      if (typeof spec.attr === 'string' && spec.attr.trim()) step.attr = spec.attr.trim();
+      if (typeof spec.limit === 'number') step.limit = spec.limit;
+      if (typeof spec.all === 'boolean') step.all = spec.all;
+      lastExtractStepIndex = steps.length;
+    }
+    if (spec.op === 'read') {
+      if (typeof spec.text === 'string' && spec.text.trim()) step.text = spec.text.trim();
+      if (typeof spec.contains === 'string' && spec.contains.trim()) step.contains = spec.contains.trim();
+      lastReadStepIndex = steps.length;
+      if (typeof ev.readText === 'string' && ev.readText.trim()) {
+        lastReadText = ev.readText.trim().slice(0, 120);
+      }
+    }
+    steps.push(step);
   };
 
   for (const ev of list) {
@@ -255,9 +348,8 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
             startUrl = clean;
             steps.push({ op: 'goto', url: clean });
           } else {
-            // 导航后的跨页记录供最终 URL 断言使用；若前一步是 click 则自动补 waitForNavigation
             const prev = steps[steps.length - 1];
-            if (prev && prev.op === 'click') prev.waitForNavigation = true;
+            if (prev && (prev.op === 'click' || prev.op === 'press')) prev.waitForNavigation = true;
           }
         }
         lastUrl = clean;
@@ -272,88 +364,25 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
 
     if (ev.event === 'batch_step' && ev.ok !== false) {
       const spec = ev.stepSpec && typeof ev.stepSpec === 'object' ? ev.stepSpec : null;
-      if (!spec || !spec.op) continue;
-      if (spec.op === 'goto' && typeof spec.url === 'string') {
-        const clean = sanitizeReplayUrl(spec.url);
-        if (clean && steps.length === 0) {
-          startUrl = clean;
-          lastUrl = clean;
-          steps.push({ op: 'goto', url: clean });
-        }
-        continue;
-      }
-      if (!['click', 'fill', 'select', 'read'].includes(spec.op) || typeof spec.selector !== 'string') continue;
-      const step = { op: spec.op, selector: spec.selector };
-      if (spec.op === 'click' && spec.waitForNavigation) step.waitForNavigation = true;
-      if (spec.op === 'fill' || spec.op === 'select') {
-        const existingTemplate = typeof spec.value === 'string' && PLACEHOLDER_RE.test(spec.value) ? spec.value : null;
-        if (existingTemplate) {
-          step.value = existingTemplate;
-        } else {
-          const base = inferBrowserFieldParamName(spec.selector, ev.fieldHint || spec.fieldHint, spec.op === 'select' ? 'option' : 'input');
-          const paramName = allocateUniqueParam(base, usedParamCounts);
-          step.value = `{{${paramName}}}`;
-          paramDescriptions[paramName] = `${spec.op} value for ${spec.selector}`;
-        }
-      }
-      if (spec.op === 'read') {
-        if (typeof spec.text === 'string' && spec.text.trim()) {
-          step.text = spec.text.trim();
-        }
-        lastReadStepIndex = steps.length;
-        if (typeof ev.readText === 'string' && ev.readText.trim()) {
-          lastReadText = ev.readText.trim().slice(0, 120);
-        }
-      }
-      steps.push(step);
+      appendBrowserStep(spec, ev);
       continue;
     }
 
     if (ev.event === 'replayable_step' && ev.ok !== false) {
-      if (ev.op === 'goto' && typeof ev.url === 'string') {
-        const clean = sanitizeReplayUrl(ev.url);
-        if (clean) {
-          if (steps.length === 0) {
-            startUrl = clean;
-            steps.push({ op: 'goto', url: clean });
-          }
-          lastUrl = clean;
-        }
-        continue;
-      }
-      if (!['click', 'fill', 'select', 'read'].includes(ev.op) || typeof ev.selector !== 'string' || !ev.selector.trim()) {
-        continue;
-      }
-      if (startUrl && steps.length === 0) {
-        steps.push({ op: 'goto', url: startUrl });
-      }
-      const step = { op: ev.op, selector: ev.selector.trim() };
-      if (ev.op === 'click' && ev.waitForNavigation) step.waitForNavigation = true;
-      if (ev.op === 'fill' || ev.op === 'select') {
-        const base = inferBrowserFieldParamName(ev.selector, ev.fieldHint, ev.op === 'select' ? 'option' : 'input');
-        const paramName = allocateUniqueParam(base, usedParamCounts);
-        step.value = `{{${paramName}}}`;
-        paramDescriptions[paramName] = `${ev.op} value for ${ev.fieldHint || ev.selector}`;
-      }
-      if (ev.op === 'read') {
-        lastReadStepIndex = steps.length;
-        if (typeof ev.readText === 'string' && ev.readText.trim()) {
-          lastReadText = ev.readText.trim().slice(0, 120);
-        }
-      }
-      steps.push(step);
+      appendBrowserStep(ev, ev);
     }
   }
 
   // 如果只有 startUrl（一个 goto）没有后续交互步骤，不能构成可执行 browser_batch
   const nonGotoSteps = steps.filter(s => s.op !== 'goto');
   if (nonGotoSteps.length === 0) {
-    warnings.push('No replayable click/fill/select/read steps with unique CSS selectors were found in this browser trace.');
+    warnings.push('No replayable click/fill/select/read/extract steps with locators were found in this browser trace.');
     return { domain: 'browser', ...(startUrl ? { startUrl } : {}), steps: [], assertions: [], requiredParams: [], paramsSchema: {}, warnings };
   }
   if (startUrl && steps[0]?.op !== 'goto') {
     steps.unshift({ op: 'goto', url: startUrl });
     if (lastReadStepIndex >= 0) lastReadStepIndex += 1;
+    if (lastExtractStepIndex >= 0) lastExtractStepIndex += 1;
   }
 
   // 补齐最小断言
@@ -363,13 +392,20 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
       assertions.push({ type: 'url_prefix', value: `${u.origin}${u.pathname}` });
     } catch {}
   }
-  assertions.push({ type: 'min_steps', count: nonGotoSteps.length });
+  const executedBatchStepCount = steps[0]?.op === 'goto' ? steps.length - 1 : steps.length;
+  assertions.push({ type: 'min_steps', count: executedBatchStepCount });
   if (lastReadStepIndex >= 0) {
     const batchIdx = steps[0]?.op === 'goto' ? lastReadStepIndex - 1 : lastReadStepIndex;
     if (batchIdx >= 0) {
       assertions.push(lastReadText
         ? { type: 'step_text_non_empty', stepIndex: batchIdx }
         : { type: 'step_text_non_empty', stepIndex: batchIdx });
+    }
+  }
+  if (lastExtractStepIndex >= 0) {
+    const batchIdx = steps[0]?.op === 'goto' ? lastExtractStepIndex - 1 : lastExtractStepIndex;
+    if (batchIdx >= 0) {
+      assertions.push({ type: 'step_items_non_empty', stepIndex: batchIdx });
     }
   }
 
@@ -439,6 +475,14 @@ export function evaluateRecipeAssertions(assertions, context = {}) {
         if (actual === expected) passedCount += 1;
         else failed.push({ assertion, actual, reason: `Expected step[${idx}] text to equal "${expected}"` });
       }
+      continue;
+    }
+    if (type === 'step_items_non_empty') {
+      const idx = Number.isInteger(assertion.stepIndex) ? assertion.stepIndex : 0;
+      const stepRes = Array.isArray(context.steps) ? context.steps[idx] : undefined;
+      const items = Array.isArray(stepRes?.items) ? stepRes.items : [];
+      if (items.length > 0) passedCount += 1;
+      else failed.push({ assertion, actual: items.length, reason: `Expected non-empty extracted items at step[${idx}]` });
       continue;
     }
     if (type === 'all_steps_ok') {

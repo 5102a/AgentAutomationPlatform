@@ -3,6 +3,7 @@ import { mkdtemp, readFile, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { getDesktopPlatformCapabilities } from '../platform.mjs';
 import { checkWindowGuard, findOwnedForegroundWindow } from '../safety-guard.mjs';
 import { appendDesktopTraceIndex, configureDesktopTraceMeta, createDesktopTrace } from '../trace.mjs';
 
@@ -102,4 +103,20 @@ test('createDesktopTrace and appendDesktopTraceIndex stamp AAP version metadata 
   assert.equal(indexLines[0].aapVersion, 'v0.1.76');
   assert.equal(indexLines[0].componentVersion, '1.3.6');
   assert.equal(indexLines[0].stopReason, 'sensitive_blocked');
+});
+
+test('getDesktopPlatformCapabilities declares macOS primary > Windows secondary > Linux best-effort tiers', () => {
+  const mac = getDesktopPlatformCapabilities('darwin');
+  assert.equal(mac.tier, 'primary');
+  assert.equal(mac.capabilities.backgroundAx, true);
+  assert.equal(mac.capabilities.axOnlyInspect, true);
+  assert.equal(mac.executionPreference[0], 'ax_background');
+
+  const win = getDesktopPlatformCapabilities('win32');
+  assert.equal(win.tier, 'secondary');
+  assert.equal(win.capabilities.uipiGuard, true);
+
+  const linux = getDesktopPlatformCapabilities('linux');
+  assert.equal(linux.tier, 'best-effort');
+  assert.equal(linux.capabilities.nonFocusWindowCapture, false);
 });

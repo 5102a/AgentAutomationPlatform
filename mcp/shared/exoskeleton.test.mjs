@@ -721,3 +721,130 @@ test('HelperClient poisons hung child on timeout: retries readonly once, fails m
     err => err?.code === 'HELPER_TIMEOUT_AFTER_DISPATCH' && err?.effect === 'unknown',
   );
 });
+
+test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion, Hub passthrough & healContext', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-p0p2-'));
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  const calls = [];
+  let failReplay = false;
+  const hub = createAapHub({
+    env,
+    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' }),
+    callDownstream: async (domain, toolName, args) => {
+      calls.push({ domain, toolName, args });
+      if (toolName === 'browser_extract') {
+        return {
+          structuredContent: { ok: true, interactiveElements: [{ selector: '#q', role: 'textbox' }] },
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, interactiveElements: [{ selector: '#q', role: 'textbox' }] }) }],
+        };
+      }
+      if (toolName === 'desktop_inspect') {
+        return {
+          structuredContent: { ok: true, mode: 'ax_only', screenshotSkipped: true },
+          content: [{ type: 'text', text: JSON.stringify({ ok: true, mode: 'ax_only', screenshotSkipped: true }) }],
+        };
+      }
+      if (toolName === 'browser_batch' && failReplay) {
+        const errPayload = {
+          completedSteps: 1,
+          failedStep: 2,
+          effect: 'not_dispatched',
+          message: 'BATCH_TARGET_AMBIGUOUS: More than one element matches.',
+          failureContext: {
+            url: 'https://app.example.test/list',
+            title: 'Orders',
+            interactiveElements: [{ selector: '[data-testid="export-v2"]', role: 'button', name: 'Export' }],
+          },
+        };
+        return { isError: true, structuredContent: errPayload, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
+      }
+      if (toolName === 'browser_batch') {
+        const okPayload = {
+          url: 'https://app.example.test/list',
+          steps: [
+            { op: 'fill' },
+            { op: 'click', matchedBy: 'semantic', resolvedSelector: '[data-testid="export-v2"]' },
+            { op: 'extract', items: [{ text: 'Row 1' }] },
+          ],
+          driftDetected: [{ stepIndex: 2, op: 'click', oldSelector: '.old-export', resolvedSelector: '[data-testid="export-v2"]' }],
+        };
+        return { structuredContent: okPayload, content: [{ type: 'text', text: JSON.stringify(okPayload) }] };
+      }
+      return { structuredContent: { ok: true }, content: [{ type: 'text', text: '{"ok":true}' }] };
+    },
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. 编译包含双定位符 + 跨页 goto + extract + 语义自愈 resolvedSelector 的轨迹
+  const compiled = compileRecipeArtifactFromTraceEvents([
+    { event: 'task_started', replayUrl: 'https://app.example.test/search' },
+    { event: 'batch_step', ok: true, stepSpec: { op: 'fill', selector: '#q', target: { role: 'textbox', name: 'Query' } } },
+    { event: 'batch_step', ok: true, stepSpec: { op: 'click', selector: '.old-export', target: { role: 'button', name: 'Export' } }, resolvedSelector: '[data-testid="export-v2"]' },
+    { event: 'batch_step', ok: true, stepSpec: { op: 'goto', url: 'https://app.example.test/list' } },
+    { event: 'batch_step', ok: true, stepSpec: { op: 'extract', selector: '.row' }, itemsCount: 3 },
+  ], { domain: 'browser' });
+  assert.equal(compiled.steps[0].op, 'goto');
+  assert.equal(compiled.steps[2].selector, '[data-testid="export-v2"]');
+  assert.deepEqual(compiled.steps[2].target, { role: 'button', name: 'Export' });
+  assert.equal(compiled.steps[3].op, 'goto');
+  assert.equal(compiled.steps[4].op, 'extract');
+  assert.ok(compiled.assertions.some(a => a.type === 'step_items_non_empty'));
+  assert.equal(evaluateRecipeAssertions([{ type: 'step_items_non_empty', stepIndex: 0 }], { steps: [{ op: 'extract', items: [{ text: 'A' }] }] }).ok, true);
+  assert.equal(evaluateRecipeAssertions([{ type: 'step_items_non_empty', stepIndex: 0 }], { steps: [{ op: 'extract', items: [] }] }).ok, false);
+
+  // 2. Hub 透传 includeInteractive 与 desktop_inspect(includeScreenshot=false, includeA11y=true)
+  await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 101, method: 'tools/call',
+    params: { name: 'browser_extract', arguments: { startUrl: 'https://app.example.test/search', includeInteractive: true } },
+  });
+  assert.equal(calls.at(-1).args.includeInteractive, true);
+
+  await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 102, method: 'tools/call',
+    params: { name: 'desktop_inspect', arguments: { targetApp: 'Notes', includeA11y: true, includeScreenshot: false } },
+  });
+  assert.equal(calls.at(-1).args.includeScreenshot, false);
+  assert.equal(calls.at(-1).args.includeAccessibility, true);
+
+  // 3. 保存配方 -> 成功回放（含 driftDetected） -> 模拟改版失败返回结构化 healContext
+  await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 103, method: 'tools/call',
+    params: {
+      name: 'aap_recipe',
+      arguments: {
+        op: 'save',
+        name: 'orders-macro',
+        domain: 'browser',
+        steps: [
+          { op: 'goto', url: 'https://app.example.test/search' },
+          { op: 'fill', selector: '#q', value: '{{q}}' },
+          { op: 'click', selector: '.old-export', target: { role: 'button', name: 'Export' } },
+          { op: 'extract', selector: '.row' },
+        ],
+        assertions: [{ type: 'step_items_non_empty', stepIndex: 2 }],
+      },
+    },
+  });
+
+  const okReplay = (await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 104, method: 'tools/call',
+    params: { name: 'browser_batch', arguments: { recipe: 'orders-macro', params: { q: 'abc' }, allowCrossOrigin: true } },
+  })).result;
+  assert.equal(okReplay.isError, undefined);
+  assert.equal(calls.at(-1).args.allowCrossOrigin, true);
+  assert.equal(okReplay.structuredContent.driftDetected.length, 1);
+
+  failReplay = true;
+  const failedReplay = (await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 105, method: 'tools/call',
+    params: { name: 'browser_batch', arguments: { recipe: 'orders-macro', params: { q: 'abc' } } },
+  })).result;
+  assert.equal(failedReplay.isError, true);
+  assert.equal(failedReplay.structuredContent.error.code, 'RECIPE_STEP_FAILED');
+  assert.equal(failedReplay.structuredContent.healContext.failedStepIndex, 2);
+  assert.equal(failedReplay.structuredContent.healContext.failureContext.interactiveElements[0].selector, '[data-testid="export-v2"]');
+  assert.match(failedReplay.structuredContent.healContext.suggestedHealAction, /orders-macro/);
+});

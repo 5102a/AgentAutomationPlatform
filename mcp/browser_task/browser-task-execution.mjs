@@ -1,6 +1,7 @@
 import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { acquireCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import { evaluatePolicyGate, resolveStateDbPath, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
 import {
   appendBrowserTraceIndex, browserFailure, createBrowserTrace, openBrowserOperation, readOperationStatus, safeTraceUrl,
@@ -93,6 +94,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
   let trace;
   let ledger;
   let guard;
+  let originLease;
   let finalResult;
   const startedAtPerf = performance.now();
   let unresolvedPrior = true;
@@ -219,6 +221,48 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       unresolvedPrior = false;
     }
     signal.throwIfAborted();
+    const shouldAcquireOriginLease = !isUnlockedReadOnly
+      && !args.dryRun
+      && args.session !== 'isolated'
+      && !stateOptions.replicaId
+      && stateOptions.acquireOriginLease !== false;
+    if (shouldAcquireOriginLease) {
+      let startOrigin = null;
+      try { startOrigin = new URL(startUrl).origin; } catch {}
+      if (startOrigin) {
+        const providerKey = args.provider || 'default';
+        const leaseEnv = stateOptions.env ?? { ...process.env, AAP_DATA_DIR: root };
+        try {
+          originLease = await acquireCrossProcessLease({
+            scope: 'browser-origin',
+            key: `${providerKey}:${startOrigin}`,
+            purpose: `browser_task:${startOrigin}`,
+            ttlMs: 90_000,
+            waitTimeoutMs: 15_000,
+            signal,
+            env: leaseEnv,
+          });
+          if (originLease.waitedMs > 50) {
+            await trace.record('origin_lease_waited', {
+              provider: providerKey,
+              origin: startOrigin,
+              waitedMs: originLease.waitedMs,
+            }).catch(() => {});
+          }
+        } catch (leaseErr) {
+          if (leaseErr?.code === 'LEASE_BUSY') {
+            return fail(browserFailure(
+              'BROWSER_ORIGIN_BUSY',
+              'browser',
+              `Another agent is currently mutating ${startOrigin} on profile "${providerKey}".`,
+              'agent',
+              'Wait briefly and retry once the concurrent write finishes.',
+            ));
+          }
+          throw leaseErr;
+        }
+      }
+    }
     guard = guardBrowserTools(trace, ledger, operation, signal, statusHeaders, { readOnlyMode: args.mode === 'readonly' || args.guideMode === 'copilot' });
     const result = await run(trace, guard);
     finalResult = result;
@@ -293,6 +337,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       await ledger.set?.('not_dispatched').catch(() => {});
     }
     await ledger?.close?.().catch(() => {});
+    await originLease?.release?.().catch(() => {});
     await trace?.record('request_finished').catch(() => {});
     if (trace && !trace.isIndexed?.()) {
       const sc = finalResult?.structuredContent;

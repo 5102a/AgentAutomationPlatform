@@ -15,8 +15,8 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 | 阶梯 | 工具 / 入口 | 适用场景 | 耗时与成本 |
 | --- | --- | --- | --- |
-| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据、前端真机多态验收（支持 `mockRoutes` 与编号标注截图）、看桌面控件树与 OCR（不抢焦点） | < 1s / 0 模型 |
-| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 重复性表单/导出/巡检/原子操作：首错即停、后置断言校验、可选 `dryRun` 写预演，**不调内部 VLM** | < 2s / 0 模型 |
+| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据（`includeInteractive: true` 一次返回稳定选择器控件地图）、前端真机多态验收、看桌面控件树与 OCR（`includeScreenshot: false` 纯 AX 极速感知，不抢焦点） | < 1s / 0 模型 |
+| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（`click/fill(含 contenteditable)/select/check/press/hover/scroll/read/extract/wait/goto` + CSS/语义双定位 + 跨页 + 失败断点现场 + 配方局部自愈 + `dryRun` 写预演） | < 2s / 0 模型 |
 | **L2 灵巧手**<br>（受控探索） | `browser_task` / `desktop_task` | 陌生页面或复杂多步视觉交互；便宜子循环吸收 DOM/视觉噪声，只回传浓缩结果与物理证据 | 5–30s / 小模型 |
 | **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`aap_trace` / `browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、全链路脱敏轨迹排障与优化分析 | 实时 |
 
