@@ -35,11 +35,7 @@ export function pruneMessageImages(messages, maxImages = MAX_RETAINED_IMAGES, { 
 
   const compactOldElementText = text => {
     if (!compactText || typeof text !== 'string' || text.length < 400) return text;
-    const observed = text.replace(/(^|\n)Observed desktop elements:\n[\s\S]*?\nEnd of desktop elements\.(?=\n|$)/u, '$1[earlier UI element list omitted]');
-    if (observed !== text) return observed;
-    return text
-      .replace(/OCR clickable text elements[\s\S]*$/u, '[earlier OCR element list omitted]')
-      .replace(/Initial UI elements:[\s\S]*$/u, '[earlier UI element list omitted]');
+    return text.replace(/(^|\n)Observed desktop elements:\n[\s\S]*?\nEnd of desktop elements\.(?=\n|$)/u, '$1[earlier UI element list omitted]');
   };
 
   return messages.map((msg, m) => {

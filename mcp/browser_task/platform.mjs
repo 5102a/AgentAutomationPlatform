@@ -22,10 +22,6 @@ export function buildBaseEnv(sourceEnv = process.env, platform = process.platfor
     NO_PROXY: 'localhost,127.0.0.1',
     DISABLE_TELEMETRY: '1',
     DISABLE_ERROR_REPORTING: '1',
-    CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC: '1',
-    CLAUDE_CODE_ENABLE_GATEWAY_MODEL_DISCOVERY: '0',
-    CLAUDE_CODE_DISABLE_TERMINAL_TITLE: '1',
-    ENABLE_TOOL_SEARCH: 'false',
   });
   if (platform === 'win32') {
     Object.assign(env, {
@@ -179,33 +175,8 @@ export function resolveDefaultChrome(
 }
 
 /**
- * 探测本机 `claude` 可执行文件绝对路径。
- */
-export function resolveDefaultClaude(
-  env = process.env,
-  platform = process.platform,
-  exists = existsSync,
-  home = homedir(),
-) {
-  const delimiter = platform === 'win32' ? ';' : ':';
-  const pathApi = platform === 'win32' ? path.win32 : path.posix;
-  const names = platform === 'win32' ? ['claude.exe'] : ['claude'];
-  const dirs = [
-    pathApi.join(home, '.local', 'bin'),
-    ...(env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean),
-  ];
-  for (const dir of dirs) {
-    for (const name of names) {
-      const candidate = pathApi.join(dir, name);
-      if (exists(candidate)) return candidate;
-    }
-  }
-  return null;
-}
-
-/**
  * 解析本机网关与模型配置（默认保持 AsterGate + DeepSeek V4.1 Flash 口径，
- * 同时允许 macOS / Linux 通过 `gatewayUrl` / `model` / `modelRoute` 覆盖）。
+ * 同时允许通过 `gatewayUrl` / `model` / `modelRoute` 覆盖）。
  */
 export function resolveGatewayConfig(config = {}) {
   const model = (config.model ?? '').trim() || DEFAULT_MODEL;
@@ -217,8 +188,7 @@ export function resolveGatewayConfig(config = {}) {
   if (parsed.username || parsed.password) {
     throw new Error('browser_task gatewayUrl must not embed credentials.');
   }
-  const route = (config.modelRoute ?? '').trim()
-    || (config.gatewayUrl ? model : 'anthropic-compat/' + model);
+  const route = (config.modelRoute ?? '').trim() || model;
   return { model, gatewayUrl, route };
 }
 

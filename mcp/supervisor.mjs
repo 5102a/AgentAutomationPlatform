@@ -15,10 +15,10 @@
 
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { watch } from 'node:fs';
+import { existsSync, watch } from 'node:fs';
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
-import { homedir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
+import { resolveAapUpdateHome } from './shared/aap-paths.mjs';
 
 const serverName = process.argv[2]?.trim();
 const rawEntryPath = process.argv[3]?.trim();
@@ -29,26 +29,26 @@ if (!serverName || !rawEntryPath) {
 }
 
 const entryPath = resolve(rawEntryPath);
-const updateHome = process.env.AAP_UPDATE_HOME?.trim()
-  ? resolve(process.env.AAP_UPDATE_HOME.trim())
-  : join(homedir(), '.local', 'share', 'aap', 'updates');
+const updateHome = resolveAapUpdateHome(process.env);
+const mcpRootDir = resolveMcpRoot(entryPath);
 const generationFile = process.env.AAP_MCP_GENERATION_FILE?.trim()
   ? resolve(process.env.AAP_MCP_GENERATION_FILE.trim())
-  : resolveGenerationFile(entryPath, updateHome);
+  : join(mcpRootDir, '.generation');
 
 const WORKER_INIT_TIMEOUT_MS = Number(process.env.AAP_MCP_RELOAD_TIMEOUT_MS || 15_000);
 const WORKER_STOP_TIMEOUT_MS = 3_000;
 
-function resolveGenerationFile(targetEntry, home) {
-  // 若入口位于 <mcpRoot>/<dir>/<entry>.mjs，则同级父目录 <mcpRoot>/.generation 为默认标记文件；
-  // 否则回退到 <updateHome>/current/mcp/.generation。
-  const mcpRootCandidate = resolve(dirname(targetEntry), '..');
-  const defaultUpdateMcp = join(home, 'current', 'mcp');
-  const norm = p => (process.platform === 'win32' ? p.toLowerCase() : p);
-  if (norm(mcpRootCandidate) === norm(defaultUpdateMcp)) {
-    return join(defaultUpdateMcp, '.generation');
+function resolveMcpRoot(targetEntry) {
+  const dir = dirname(targetEntry);
+  // 支持一级入口（如 <mcpRoot>/hub.mjs）与二级子目录入口（如 <mcpRoot>/<dir>/<entry>.mjs）
+  if (existsSync(join(dir, 'shared')) || existsSync(join(dir, 'catalog.mjs')) || existsSync(join(dir, 'supervisor.mjs'))) {
+    return dir;
   }
-  return join(mcpRootCandidate, '.generation');
+  const parent = resolve(dir, '..');
+  if (existsSync(join(parent, 'shared')) || existsSync(join(parent, 'catalog.mjs')) || existsSync(join(parent, 'supervisor.mjs'))) {
+    return parent;
+  }
+  return join(updateHome, 'current', 'mcp');
 }
 
 function logInfo(message) {
@@ -86,7 +86,8 @@ async function computeDirStamp(dir) {
 async function computeModuleDirStamp(entryFile) {
   const dir = dirname(entryFile);
   const selfStamp = await computeDirStamp(dir);
-  const sharedStamp = await computeDirStamp(join(dir, '..', 'shared'));
+  const sharedDir = join(resolveMcpRoot(entryFile), 'shared');
+  const sharedStamp = await computeDirStamp(sharedDir);
   return `${selfStamp}#${sharedStamp}`;
 }
 
@@ -133,7 +134,7 @@ let reloadInProgress = null;
 let pendingReload = false;
 let internalSeq = 0;
 
-/** @type {Map<string, { resolve: (v: unknown) => void, reject: (e: Error) => void, timer: NodeJS.Timeout }>} */
+/** @type {Map<string, { child: import('node:child_process').ChildProcess, resolve: (v: unknown) => void, reject: (e: Error) => void, timer: NodeJS.Timeout }>} */
 const internalPending = new Map();
 /** @type {Map<string | number, { id: string | number, method: string }>} */
 const clientInFlight = new Map();
@@ -168,7 +169,7 @@ function sendInternalRequest(targetWorker, method, params, timeoutMs = WORKER_IN
       rejectPromise(new Error(`Internal worker request '${method}' timed out after ${timeoutMs}ms`));
     }, timeoutMs);
     timer.unref?.();
-    internalPending.set(id, { resolve: resolvePromise, reject: rejectPromise, timer });
+    internalPending.set(id, { child: targetWorker, resolve: resolvePromise, reject: rejectPromise, timer });
     try {
       sendToWorker(targetWorker, { jsonrpc: '2.0', id, method, ...(params !== undefined ? { params } : {}) });
     } catch (err) {
@@ -262,6 +263,7 @@ function attachWorkerHandlers(child) {
 
   child.on('exit', (code, signal) => {
     for (const [id, pending] of internalPending.entries()) {
+      if (pending.child !== child) continue;
       internalPending.delete(id);
       clearTimeout(pending.timer);
       pending.reject(new Error(`Worker exited unexpectedly (code=${code}, signal=${signal})`));
@@ -498,7 +500,7 @@ function flushQueuedMessages() {
 let watchDebounce = null;
 const watchers = [];
 function startWatchers() {
-  const dirsToWatch = new Set([dirname(generationFile), dirname(entryPath)]);
+  const dirsToWatch = new Set([dirname(generationFile), dirname(entryPath), join(mcpRootDir, 'shared')]);
   for (const dir of dirsToWatch) {
     try {
       const w = watch(dir, { persistent: false }, () => {

@@ -1,0 +1,119 @@
+import { dirname, join, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveUpdateHome } from './aap-home.ts';
+
+/**
+ * 统一动态加载 `mcp/shared/*.mjs`（兼容源码态 `src/cli/` 与打包独立运行态 `updates/current/platform/dist/cli/`）。
+ */
+export async function loadSharedModule<T>(
+  fileName: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<T> {
+  const here = dirname(fileURLToPath(import.meta.url));
+  const candidates = [
+    resolve(here, '..', '..', 'mcp', 'shared', fileName),
+    join(resolveUpdateHome(env), 'current', 'mcp', 'shared', fileName),
+  ];
+  let lastError: unknown;
+  for (const file of candidates) {
+    try {
+      return await import(pathToFileURL(file).href) as T;
+    } catch (error) {
+      lastError = error;
+    }
+  }
+  const detail = lastError instanceof Error ? lastError.message : String(lastError ?? '');
+  throw new Error(`找不到 mcp/shared/${fileName}（请先运行 aap update 同步共享层）：${detail}`);
+}
+
+export interface AtomicFsModule {
+  atomicWriteText(targetPath: string, content: string, opts?: { backupLastGood?: boolean; mode?: number }): Promise<void>;
+  atomicWriteJson(targetPath: string, data: unknown, opts?: { backupLastGood?: boolean; pretty?: boolean }): Promise<void>;
+  readVersionedJson<T = Record<string, unknown>>(filePath: string, opts?: {
+    maxSupportedVersion?: number;
+    quarantineOnCorrupt?: boolean;
+    quarantineLogDir?: string;
+    fallbackLastGood?: boolean;
+  }): Promise<
+    | { ok: true; missing?: boolean; data: T | null; schemaVersion: number; minReaderVersion: number; forwardCompatMode?: boolean; recoveredFromLastGood?: boolean }
+    | { ok: false; code: string; error: string; schemaVersion?: number; minReaderVersion?: number }
+  >;
+  mergePreservingEnvelope<T extends Record<string, unknown>>(
+    existing: Record<string, unknown> | null | undefined,
+    updates: T,
+    opts?: { schemaVersion?: number; minReaderVersion?: number },
+  ): T & { schemaVersion: number; minReaderVersion: number };
+  readJsonlTolerant<T = Record<string, unknown>>(filePath: string): Promise<{ entries: T[]; corruptLines: number }>;
+}
+
+export interface CrossProcessLeaseModule {
+  resolveAapLeasesDir(env?: NodeJS.ProcessEnv): string;
+  acquireCrossProcessLease(opts: {
+    dir?: string;
+    scope?: string;
+    key?: string;
+    purpose?: string;
+    meta?: Record<string, unknown> | null;
+    ttlMs?: number;
+    waitTimeoutMs?: number;
+    pollIntervalMs?: number;
+    reclaimStale?: boolean;
+    signal?: AbortSignal;
+    env?: NodeJS.ProcessEnv;
+  }): Promise<{ lockPath: string; leaseId: string; renew(): Promise<boolean>; release(): Promise<void> }>;
+  sweepStaleLeases(dir: string, opts?: { fix?: boolean; excludeScopes?: readonly string[] }): Promise<{
+    active: unknown[];
+    stale: Array<{ path: string; reason: string }>;
+    cleaned: string[];
+  }>;
+}
+
+export interface ArtifactGcModule {
+  buildDefaultGcTargets(opts: { browserRoot: string; computerRoot: string; includeTmp?: boolean }): unknown[];
+  pruneExpiredArtifacts(opts: { targets: unknown[]; dryRun?: boolean }): Promise<{ deleted: number; freedBytes: number }>;
+  rotateJsonlIfOversized(filePath: string, opts?: { maxBytes?: number; keepLines?: number; dryRun?: boolean }): Promise<{ rotated: boolean; droppedLines?: number }>;
+}
+
+export interface TraceIndexModule {
+  readTailJsonlEntries<T = Record<string, unknown>>(filePath: string, opts?: {
+    limit?: number;
+    maxTailBytes?: number;
+    filter?: (item: T) => boolean;
+  }): Promise<{ total: number; entries: T[] }>;
+}
+
+export interface StateKernelModule {
+  openStateKernel(opts?: { env?: NodeJS.ProcessEnv }): {
+    inspectHealth(): { ok: boolean; dbPath: string; tableCount: number; maxTables: number; recoveredFromCorruption: boolean };
+    listRecipes(opts?: { domain?: string }): Array<{
+      name: string;
+      domain: string;
+      description: string;
+      version: number;
+      successCount: number;
+      failureStreak: number;
+      disabled: boolean;
+      steps: unknown[];
+    }>;
+    getRecipe(name: string): Record<string, unknown> | null;
+    saveRecipe(input: {
+      name: string;
+      domain: string;
+      description?: string;
+      steps: unknown[];
+      paramsSchema?: Record<string, unknown>;
+      assertions?: unknown[];
+    }): Record<string, unknown>;
+    deleteRecipe(name: string): boolean;
+    listPolicyRules(opts?: { domain?: string }): Array<{
+      ruleId: string;
+      domain: string;
+      matchPattern: string;
+      action: string;
+      riskLevel: string;
+      description: string;
+    }>;
+    close(): void;
+  };
+  compileRecipeFromTraceEvents(events: unknown[], opts?: { domain?: string }): unknown[];
+}

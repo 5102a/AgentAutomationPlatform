@@ -1,46 +1,8 @@
-import { execFile, spawn } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { statSync } from 'node:fs';
 import { isAbsolute } from 'node:path';
 import readline from 'node:readline';
-
-function runMacClipboard(action, text, { timeoutMs = 5_000, signal } = {}) {
-  if (action === 'clipboard_read') {
-    return new Promise((resolve, reject) => {
-      execFile('/usr/bin/pbpaste', [], {
-        encoding: 'utf8',
-        maxBuffer: 4 * 1024 * 1024,
-        timeout: Math.max(1000, Math.min(timeoutMs, 10_000)),
-        signal,
-        env: { ...process.env, LANG: process.env.LANG || 'en_US.UTF-8' },
-      }, (err, stdout) => {
-        if (err) return reject(err);
-        resolve({ action: 'clipboard_read', text: stdout ?? '' });
-      });
-    });
-  }
-  return new Promise((resolve, reject) => {
-    const child = spawn('/usr/bin/pbcopy', [], {
-      stdio: ['pipe', 'ignore', 'pipe'],
-      signal,
-      env: { ...process.env, LANG: process.env.LANG || 'en_US.UTF-8' },
-    });
-    let stderr = '';
-    const timer = setTimeout(() => {
-      try { child.kill('SIGKILL'); } catch {}
-      reject(new Error('pbcopy timed out.'));
-    }, Math.max(1000, Math.min(timeoutMs, 10_000)));
-    timer.unref?.();
-    child.stderr?.on('data', chunk => { stderr += chunk.toString('utf8'); });
-    child.on('error', err => { clearTimeout(timer); reject(err); });
-    child.on('close', code => {
-      clearTimeout(timer);
-      if (code === 0) resolve({ action: 'clipboard_write', written: Buffer.byteLength(String(text ?? ''), 'utf8') });
-      else reject(new Error(`pbcopy exited with code ${code}${stderr ? `: ${stderr.trim()}` : ''}`));
-    });
-    child.stdin.end(String(text ?? ''), 'utf8');
-  });
-}
 
 function readBinaryStamp(command) {
   if (typeof command !== 'string' || !isAbsolute(command)) return null;
@@ -195,7 +157,7 @@ export class HelperClient {
     this.ensureStarted();
     const id = randomUUID();
     const payload = JSON.stringify({ id, method, params }) + '\n';
-    const isReadOnlyMethod = ['health', 'ping', 'list_windows', 'capture', 'accessibility_tree', 'ocr'].includes(method);
+    const isReadOnlyMethod = ['health', 'ping', 'list_windows', 'capture', 'accessibility_tree', 'cursor_position', 'overlay_status', 'guide_status'].includes(method);
 
     try {
       return await new Promise((resolve, reject) => {
@@ -249,14 +211,6 @@ export class HelperClient {
         if (isReadOnlyMethod && !_retried && !signal?.aborted) {
           return await this.call(method, params, { timeoutMs, signal, _retried: true });
         }
-      }
-      if (
-        process.platform === 'darwin'
-        && method === 'perform_action'
-        && (params?.action === 'clipboard_read' || params?.action === 'clipboard_write')
-        && /Unsupported action:\s*clipboard_(?:read|write)/i.test(String(err?.message ?? ''))
-      ) {
-        return await runMacClipboard(params.action, params.text, { timeoutMs, signal });
       }
       throw err;
     }

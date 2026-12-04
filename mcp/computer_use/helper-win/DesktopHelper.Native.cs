@@ -118,8 +118,6 @@ namespace AapDesktopHelper
             public IntPtr dwExtraInfo;
         }
 
-        [DllImport("user32.dll")] private static extern IntPtr OpenInputDesktop(uint dwFlags, bool fInherit, uint dwDesiredAccess);
-        [DllImport("user32.dll")] private static extern bool CloseDesktop(IntPtr hDesktop);
         [DllImport("user32.dll")] private static extern bool SetProcessDpiAwarenessContext(IntPtr dpiContext);
         [DllImport("user32.dll")] private static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] private static extern bool GetCursorPos(out POINT lpPoint);

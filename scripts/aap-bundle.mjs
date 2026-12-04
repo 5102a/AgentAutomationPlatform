@@ -19,15 +19,9 @@ const NATIVE_HOST_PROTOCOL_VERSION = 1;
 
 const PLATFORM_SOURCES = [
   'dist',
-  'packages/core/dist',
-  'packages/core/package.json',
-  'packages/sdk/dist',
-  'packages/sdk/package.json',
-  'workflows',
-  'migrations',
+  'mcp/shared',
   'scripts/windows.pyw',
   'package.json',
-  'pnpm-lock.yaml',
 ];
 
 const MCP_SHARED_FILES = [
@@ -92,11 +86,9 @@ async function discoverMcpPackages(root) {
     const manifestPath = join(mcpRoot, entry.name, 'mcp.json');
     if (!await pathExists(manifestPath)) continue;
     const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-    const pkgPath = join(mcpRoot, entry.name, 'package.json');
-    const pkg = await pathExists(pkgPath) ? JSON.parse(await readFile(pkgPath, 'utf8')) : {};
     const name = manifest.name || entry.name;
-    const version = manifest.version || pkg.version || '0.0.0';
-    if (!SEMVER.test(version)) throw new Error(`MCP ${name} 版本号无效：${version}`);
+    const version = manifest.version;
+    if (typeof version !== 'string' || !SEMVER.test(version)) throw new Error(`MCP ${name} 版本号无效：${version}`);
     results.push({ name, dir: entry.name, version, entry: manifest.entry });
   }
   return results.sort((a, b) => a.name.localeCompare(b.name));
@@ -108,6 +100,7 @@ function shouldIncludeMcpPath(src) {
   if (/(?:^|\/)bin(?:\/|$)/.test(normalized)) return false;
   if (/(?:^|\/)target(?:\/|$)/.test(normalized)) return false;
   if (/(?:^|\/)test(?:\/|$)/.test(normalized)) return false;
+  if (/(?:^|\/)benchmarks(?:\/|$)/.test(normalized)) return false;
   if (/\.test\.[cm]?js$/.test(normalized)) return false;
   return true;
 }
@@ -139,7 +132,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
   const stageBase = await mkdtemp(join(tmpdir(), 'aap-bundle-'));
 
   try {
-    // 1. 打包 CLI + Server 平台包（若显式 --only 排除了 cli 且未构建 dist，则跳过平台包以支持纯 MCP/扩展秒级热切）
+    // 1. 打包独立 CLI 平台包（含零依赖 mcp/shared 共享底座；显式 --only 排除 cli 时跳过以支持秒级热切）
     let platformAsset = '';
     let platformMeta = { bytes: 0, sha256: '' };
     if (includeCli) {
@@ -152,18 +145,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
         }
         const to = join(platformStage, rel);
         await mkdir(dirname(to), { recursive: true });
-        await cp(from, to, { recursive: true, dereference: false });
-      }
-      // 将内部 workspace 包 @aap/core 与 @aap/sdk 固化到 platform/node_modules/@aap/，
-      // 使独立解压后的 dist/cli/index.js 完全脱离源码仓库、零外部依赖开箱运行。
-      for (const pkgName of ['core', 'sdk']) {
-        const destPkg = join(platformStage, 'node_modules', '@aap', pkgName);
-        await mkdir(destPkg, { recursive: true });
-        await cp(join(platformStage, 'packages', pkgName, 'dist'), join(destPkg, 'dist'), {
-          recursive: true,
-          dereference: false,
-        });
-        await cp(join(platformStage, 'packages', pkgName, 'package.json'), join(destPkg, 'package.json'));
+        await cp(from, to, { recursive: true, dereference: false, filter: shouldIncludeMcpPath });
       }
       platformAsset = `aap-platform-${cliVersion}.tar.gz`;
       platformMeta = await createTarGz(platformStage, join(resolvedOut, platformAsset));
@@ -180,7 +162,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
         if (!await pathExists(from)) continue;
         const to = join(mcpStage, shared);
         await mkdir(dirname(to), { recursive: true });
-        await cp(from, to, { recursive: true, dereference: false });
+        await cp(from, to, { recursive: true, dereference: false, filter: shouldIncludeMcpPath });
       }
       await cp(
         join(resolvedRoot, 'mcp', item.dir),
@@ -247,6 +229,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
 
     const manifest = {
       schemaVersion: 1,
+      minReaderVersion: 1,
       release,
       gitSha: sha,
       createdAt: new Date().toISOString(),
@@ -291,7 +274,7 @@ export async function verifyBundle(bundleDir) {
   const dir = resolve(bundleDir);
   const manifestPath = join(dir, 'release-manifest.json');
   const manifest = JSON.parse(await readFile(manifestPath, 'utf8'));
-  if (!manifest || manifest.schemaVersion !== 1 || !manifest.components) {
+  if (!manifest || manifest.schemaVersion !== 1 || (manifest.minReaderVersion ?? 1) > 1 || !manifest.components) {
     throw new Error('release-manifest.json 格式无效或 schemaVersion 不受支持。');
   }
   const assets = [];
@@ -308,7 +291,11 @@ export async function verifyBundle(bundleDir) {
   for (const [name, item] of Object.entries(manifest.components.extension ?? {})) {
     collectAsset(`extension:${name}`, item);
   }
-  for (const [name, item] of Object.entries(manifest.components.skill ?? {})) {
+  const skillEntries = Object.entries(manifest.components.skill ?? {});
+  if (skillEntries.length === 0) {
+    throw new Error('release-manifest.json 缺少必需组件 skill。');
+  }
+  for (const [name, item] of skillEntries) {
     collectAsset(`skill:${name}`, item);
   }
 

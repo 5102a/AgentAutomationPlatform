@@ -1,5 +1,5 @@
 {
-  "name": "local-computer-use-mcp",
+  "name": "aap-computer-use-mcp",
   "private": true,
   "type": "module",
   "dependencies": {

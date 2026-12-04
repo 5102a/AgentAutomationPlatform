@@ -18,8 +18,6 @@ pub trait DesktopBackend {
 
 #[cfg(target_os = "macos")]
 mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
 #[cfg(target_os = "linux")]
 mod linux;
 
@@ -28,12 +26,12 @@ pub fn create_backend() -> Box<dyn DesktopBackend> {
     {
         Box::new(macos::MacosBackend)
     }
-    #[cfg(target_os = "windows")]
-    {
-        Box::new(windows::WindowsBackend)
-    }
     #[cfg(target_os = "linux")]
     {
         Box::new(linux::LinuxBackend)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        panic!("Rust helper is only used on macOS/Linux; Windows uses helper-win/DesktopHelper.cs.")
     }
 }

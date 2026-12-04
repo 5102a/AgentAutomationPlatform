@@ -9,12 +9,15 @@ import { boundsToNormalizedBox } from './tools-schema.mjs';
 import { HelperClient } from './helper-client.mjs';
 import { loadComputerConfig, resolveGatewayAuthToken, resolveHelperCommand } from './platform.mjs';
 import { destroySharedMessageAgents } from './vlm-client.mjs';
-import { pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
+import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
 import { withCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import {
   checkWindowGuard,
+  evaluateDesktopPolicyGate,
   normalizedToLogical,
+  reserveDesktopOperation,
   sanitizeActionForTrace,
+  upsertDesktopOperation,
 } from './safety-guard.mjs';
 import {
   appendDesktopTraceIndex,
@@ -29,7 +32,8 @@ const helperSpec = resolveHelperCommand(config, process.env);
 const helper = new HelperClient(helperSpec);
 
 const serverDir = path.dirname(fileURLToPath(import.meta.url));
-const mcpVersion = JSON.parse(await readFile(path.join(serverDir, 'mcp.json'), 'utf8')).version || '1.3.0';
+const mcpVersion = JSON.parse(await readFile(path.join(serverDir, 'mcp.json'), 'utf8')).version;
+if (!mcpVersion) throw new Error('Missing version in mcp/computer_use/mcp.json.');
 configureDesktopTraceMeta({
   component: 'aap_computer_use',
   componentVersion: mcpVersion,
@@ -39,12 +43,7 @@ configureDesktopTraceMeta({
 const stateRoot = config.stateDir || path.dirname(config.screenshotRoot);
 const runDesktopGc = () => Promise.all([
   pruneExpiredArtifacts({
-    targets: [
-      { dir: config.screenshotRoot, extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
-      { dir: path.join(stateRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
-      { dir: path.join(stateRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
-      { dir: config.traceRoot, extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
-    ],
+    targets: buildDefaultGcTargets({ computerRoot: stateRoot }),
   }),
   rotateJsonlIfOversized(path.join(config.traceRoot, 'index.jsonl'), { maxBytes: 10 * 1024 * 1024, keepLines: 5000 }),
 ]).catch(() => {});
@@ -166,7 +165,6 @@ server.registerTool('desktop_windows', {
   },
 }, async ({ appFilter, promptPermissions = false }) => {
   const started = performance.now();
-  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     const [health, list] = await Promise.all([
@@ -209,7 +207,8 @@ server.registerTool('desktop_windows', {
       tool: 'desktop_windows',
       ok: false,
       elapsedMs,
-      error: err.message,
+      errorCode: err.code || 'DESKTOP_WINDOWS_FAILED',
+      errorSummary: String(err.message || err).slice(0, 180),
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_WINDOWS_FAILED', err.message, { traceId: trace.id });
   }
@@ -246,7 +245,6 @@ server.registerTool('desktop_inspect', {
   returnImage = true,
 }) => {
   const started = performance.now();
-  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     const list = await helper.call('list_windows');
@@ -256,6 +254,16 @@ server.registerTool('desktop_inspect', {
       const match = list.windows.find(w => w.appName?.toLowerCase() === lower)
         ?? list.windows.find(w => w.appName?.toLowerCase().includes(lower));
       if (!match) {
+        const elapsedMs = Math.round(performance.now() - started);
+        await trace.record('desktop_inspect_error', { code: 'WINDOW_NOT_FOUND', targetApp, elapsedMs }).catch(() => {});
+        await appendDesktopTraceIndex(config.traceRoot, {
+          traceId: trace.id,
+          tool: 'desktop_inspect',
+          ok: false,
+          elapsedMs,
+          errorCode: 'WINDOW_NOT_FOUND',
+          errorSummary: `No visible window found for app "${targetApp}".`,
+        }).catch(() => {});
         return errResult('WINDOW_NOT_FOUND', `No visible window found for app "${targetApp}".`, { traceId: trace.id });
       }
       resolvedWindowId = match.windowId;
@@ -409,12 +417,34 @@ server.registerTool('desktop_act', {
     targetWindowId: z.number().int().optional().describe('Enforce that this windowId is focused before dispatching physical input.'),
     refocusIfNeeded: z.boolean().optional().describe('When true and targetApp/targetWindowId lost focus to a non-sensitive window, attempt one focus_app recovery before dispatching input (default false).'),
     durationMs: z.number().int().min(50).max(10_000).optional(),
+    operationId: z.string().max(120).optional().describe('Optional stable operation ID recorded in state/aap.db operations ledger.'),
+    approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy intercepts a high-risk action.'),
   },
 }, async (input) => {
   const started = performance.now();
-  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
+  const { operationId, approvalId } = input;
   try {
+    const isReadOnlyAct = ['wait', 'wait_for_settle', 'wait_for_visual', 'clipboard_read'].includes(input.action);
+    if (!isReadOnlyAct) {
+      const policy = evaluateDesktopPolicyGate({
+        text: `${input.action} ${input.text ?? ''} ${input.appName ?? ''}`,
+        operationId,
+        approvalId,
+      });
+      if (!policy.allowed) {
+        if (policy.approvalRequired) {
+          return okResult({ status: 'approval_required', traceId: trace.id, ...policy });
+        }
+        return errResult(policy.code || 'APPROVAL_FAILED', policy.message, { traceId: trace.id, operationId: policy.operationId });
+      }
+      if (operationId) {
+        const reserved = reserveDesktopOperation({ operationId, target: input.targetApp || input.action, traceId: trace.id });
+        if (!reserved.ok) {
+          return errResult(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, { traceId: trace.id, operation: reserved.operation });
+        }
+      }
+    }
     let winSnap = await helper.call('list_windows');
     const bypassFocusGuard = [
       'focus_app', 'open_app', 'show_desktop', 'wait', 'wait_for_settle', 'wait_for_visual',
@@ -451,9 +481,11 @@ server.registerTool('desktop_act', {
           action: input.action,
           ok: false,
           elapsedMs,
-          error: guard.code,
+          errorCode: guard.code,
+          errorSummary: guard.message.slice(0, 180),
         }).catch(() => {});
-        return errResult(guard.code, guard.message, { traceId: trace.id, recovery: guard.recovery });
+        if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+        return errResult(guard.code, guard.message, { traceId: trace.id, recovery: guard.recovery, effect: 'not_dispatched' });
       }
     }
 
@@ -462,6 +494,8 @@ server.registerTool('desktop_act', {
     delete params.targetApp;
     delete params.targetWindowId;
     delete params.refocusIfNeeded;
+    delete params.operationId;
+    delete params.approvalId;
 
     if (input.coordinateSpace === 'normalized') {
       const refWindow = input.targetWindowId !== undefined
@@ -485,7 +519,6 @@ server.registerTool('desktop_act', {
       }
     }
 
-    const isReadOnlyAct = ['wait', 'wait_for_settle', 'wait_for_visual', 'clipboard_read'].includes(input.action);
     const isClipboardWrite = input.action === 'clipboard_write';
     const res = await (isReadOnlyAct
       ? helper.call('perform_action', params)
@@ -495,6 +528,7 @@ server.registerTool('desktop_act', {
           () => helper.call('perform_action', params),
         ));
     const elapsedMs = Math.round(performance.now() - started);
+    if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'applied', effect: 'applied', traceId: trace.id });
     await trace.record('atomic_action', { ...sanitizeActionForTrace(params), cursor: res.cursor, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
@@ -506,20 +540,24 @@ server.registerTool('desktop_act', {
     return okResult({
       traceId: trace.id,
       ok: true,
+      ...(operationId ? { operationId, effect: 'applied' } : {}),
       result: res,
     });
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - started);
-    await trace.record('atomic_action_error', { code: err.code, message: err.message, elapsedMs });
+    const effect = err.effect || (err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
+    if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: effect === 'not_dispatched' ? 'not_dispatched' : 'unknown', effect, traceId: trace.id });
+    await trace.record('atomic_action_error', { code: err.code, message: err.message, effect, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_act',
       action: input.action,
       ok: false,
       elapsedMs,
-      error: err.message,
+      errorCode: err.code || 'DESKTOP_ACT_FAILED',
+      errorSummary: String(err.message || err).slice(0, 180),
     }).catch(() => {});
-    return errResult(err.code || 'DESKTOP_ACT_FAILED', err.message, { traceId: trace.id });
+    return errResult(err.code || 'DESKTOP_ACT_FAILED', err.message, { traceId: trace.id, effect });
   }
 });
 
@@ -540,14 +578,11 @@ const desktopBatchStepSchema = z.object({
   keys: z.array(z.string()).optional(),
   key: z.string().optional(),
   elementId: z.string().optional(),
-  value: z.string().optional(),
   appName: z.string().optional(),
   windowId: z.number().int().optional(),
-  ms: z.number().int().min(10).max(15_000).optional(),
-  durationMs: z.number().int().min(50).max(5_000).optional(),
+  durationMs: z.number().int().min(50).max(15_000).optional(),
   useScanCode: z.boolean().optional(),
   deltaY: z.number().optional(),
-  submit: z.boolean().optional(),
 });
 
 server.registerTool('desktop_batch', {
@@ -557,20 +592,45 @@ server.registerTool('desktop_batch', {
     steps: z.array(desktopBatchStepSchema).min(1).max(20).describe('Ordered deterministic desktop actions to execute.'),
     targetApp: z.string().optional(),
     targetWindowId: z.number().int().optional(),
+    operationId: z.string().max(120).optional().describe('Optional stable operation ID recorded in state/aap.db operations ledger.'),
+    approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy intercepts a high-risk batch.'),
     stopOnError: z.boolean().optional().describe('Stop immediately on first failing step (default true).'),
   },
-}, async ({ steps, targetApp, targetWindowId, stopOnError = true }, extra) => {
+}, async ({ steps, targetApp, targetWindowId, operationId, approvalId, stopOnError = true }, extra) => {
   const started = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   const receipts = [];
   try {
     const hasMutating = steps.some(s => !['wait', 'wait_for_settle', 'clipboard_read'].includes(s.action));
+    const onlyClipboard = hasMutating && steps.every(s => ['wait', 'wait_for_settle', 'clipboard_read', 'clipboard_write'].includes(s.action));
+    if (hasMutating) {
+      const policy = evaluateDesktopPolicyGate({
+        text: JSON.stringify(steps),
+        operationId,
+        approvalId,
+      });
+      if (!policy.allowed) {
+        if (policy.approvalRequired) {
+          return okResult({ status: 'approval_required', traceId: trace.id, ...policy });
+        }
+        return errResult(policy.code || 'APPROVAL_FAILED', policy.message, { traceId: trace.id, operationId: policy.operationId });
+      }
+      if (operationId) {
+        const reserved = reserveDesktopOperation({ operationId, target: targetApp || 'desktop_batch', traceId: trace.id });
+        if (!reserved.ok) {
+          return errResult(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, { traceId: trace.id, operation: reserved.operation });
+        }
+      }
+    }
     const execSteps = async () => {
       let winSnap = await helper.call('list_windows', {}, { signal: extra?.signal });
-      if (hasMutating) {
-        const sensitiveCheck = checkWindowGuard(winSnap, {});
-        if (!sensitiveCheck.ok && sensitiveCheck.code === 'SENSITIVE_WINDOW_BLOCKED') {
-          throw Object.assign(new Error(sensitiveCheck.message), { code: sensitiveCheck.code });
+      if (hasMutating && !onlyClipboard) {
+        const guardCheck = checkWindowGuard(winSnap, { targetApp, targetWindowId });
+        if (!guardCheck.ok) {
+          const err = new Error(guardCheck.message);
+          err.code = guardCheck.code;
+          err.effect = 'not_dispatched';
+          throw err;
         }
       }
       for (let i = 0; i < steps.length; i += 1) {
@@ -610,6 +670,7 @@ server.registerTool('desktop_batch', {
           if (stopOnError) {
             const err = new Error(`Desktop batch failed at step ${i + 1} (${step.action}): ${stepErr.message}`);
             err.code = stepErr.code || 'DESKTOP_BATCH_FAILED';
+            err.effect = stepErr.effect || (i > 0 ? 'unknown' : 'not_dispatched');
             err.failedStep = i + 1;
             err.completedSteps = i;
             throw err;
@@ -618,11 +679,16 @@ server.registerTool('desktop_batch', {
       }
     };
     if (hasMutating) {
-      await withDesktopExclusiveLease(`desktop_batch:${targetApp || 'desktop'}`, { signal: extra?.signal, waitTimeoutMs: 20_000 }, execSteps);
+      await withDesktopExclusiveLease(
+        `desktop_batch:${targetApp || 'desktop'}`,
+        { signal: extra?.signal, waitTimeoutMs: 20_000, lockKey: onlyClipboard ? 'clipboard' : 'physical' },
+        execSteps,
+      );
     } else {
       await execSteps();
     }
     const elapsedMs = Math.round(performance.now() - started);
+    if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop_batch', state: 'applied', effect: 'applied', traceId: trace.id });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_batch',
@@ -630,9 +696,18 @@ server.registerTool('desktop_batch', {
       elapsedMs,
       steps: receipts.length,
     }).catch(() => {});
-    return okResult({ traceId: trace.id, ok: true, completedSteps: receipts.length, elapsedMs, receipts });
+    return okResult({
+      traceId: trace.id,
+      ok: true,
+      ...(operationId ? { operationId, effect: 'applied' } : {}),
+      completedSteps: receipts.length,
+      elapsedMs,
+      receipts,
+    });
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - started);
+    const effect = err.effect || (receipts.some(r => r.ok) ? 'unknown' : 'not_dispatched');
+    if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop_batch', state: effect === 'not_dispatched' ? 'not_dispatched' : 'unknown', effect, traceId: trace.id });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_batch',
@@ -640,10 +715,11 @@ server.registerTool('desktop_batch', {
       elapsedMs,
       steps: receipts.filter(r => r.ok).length,
       errorCode: err.code || 'DESKTOP_BATCH_FAILED',
-      error: err.message,
+      errorSummary: String(err.message || err).slice(0, 180),
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_BATCH_FAILED', err.message, {
       traceId: trace.id,
+      effect,
       completedSteps: err.completedSteps ?? receipts.filter(r => r.ok).length,
       failedStep: err.failedStep,
       receipts,
@@ -670,6 +746,8 @@ server.registerTool('desktop_task', {
     timeoutMs: z.number().int().min(10_000).max(300_000).optional().describe('Total task deadline in ms (default 90000).'),
     recordVideo: recordVideoSchema.optional().describe('Optional dynamic process video recording of the target window/region with synchronized virtual cursor & action HUD.'),
     returnImages: z.boolean().optional().describe('Return final screenshot as MCP image block (default true).'),
+    operationId: z.string().max(120).optional().describe('Optional stable operation ID recorded in state/aap.db operations ledger.'),
+    approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy intercepts a high-risk task.'),
   },
 }, async ({
   goal,
@@ -686,9 +764,30 @@ server.registerTool('desktop_task', {
   timeoutMs = 90_000,
   recordVideo,
   returnImages = true,
+  operationId,
+  approvalId,
 }, extra) => {
   const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
+  const isReadOnlyTask = Boolean(readOnly || guideMode === 'copilot');
+  if (!isReadOnlyTask) {
+    const policy = evaluateDesktopPolicyGate({ text: goal, operationId, approvalId });
+    if (!policy.allowed) {
+      if (policy.approvalRequired) {
+        trace.markIndexed?.();
+        return okResult({ status: 'approval_required', traceId: trace.id, ...policy });
+      }
+      trace.markIndexed?.();
+      return errResult(policy.code || 'APPROVAL_FAILED', policy.message, { traceId: trace.id, operationId: policy.operationId });
+    }
+    if (operationId) {
+      const reserved = reserveDesktopOperation({ operationId, target: targetApp || 'desktop', traceId: trace.id });
+      if (!reserved.ok) {
+        trace.markIndexed?.();
+        return errResult(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, { traceId: trace.id, operation: reserved.operation });
+      }
+    }
+  }
   await trace.record('task_started', {
     goal,
     targetApp,
@@ -790,6 +889,17 @@ server.registerTool('desktop_task', {
             ? `BLOCKED_${String(result.blocked).toUpperCase()}`
             : (stopReason === 'max_steps_reached' ? 'MAX_STEPS_REACHED' : 'DESKTOP_TASK_FAILED'))))
       : undefined;
+    const elapsedMs = result.timings?.totalMs ?? Math.round(performance.now() - taskStartedAt);
+    const taskEffect = ok ? 'applied' : (result.steps > 0 ? 'unknown' : 'not_dispatched');
+    if (operationId) {
+      upsertDesktopOperation({
+        operationId,
+        target: targetApp || 'desktop',
+        state: ok ? 'applied' : (taskEffect === 'not_dispatched' ? 'not_dispatched' : 'unknown'),
+        effect: taskEffect,
+        traceId: trace.id,
+      });
+    }
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       tool: 'desktop_task',
@@ -800,7 +910,7 @@ server.registerTool('desktop_task', {
       targetApp,
       goal: goal.slice(0, 120),
       steps: result.steps,
-      totalMs: result.timings?.totalMs,
+      elapsedMs,
       ...(errorCode && { errorCode }),
       ...(errorSummary && { errorSummary }),
       recordingPath: result.recording?.path,
@@ -816,23 +926,34 @@ server.registerTool('desktop_task', {
       }
     }
 
-    if (result.error) {
+    const enrichedResult = operationId ? { ...result, operationId, effect: taskEffect } : result;
+    if (enrichedResult.error) {
       return {
         isError: true,
-        structuredContent: result,
+        structuredContent: enrichedResult,
         content: [
-          { type: 'text', text: JSON.stringify(result) },
+          { type: 'text', text: JSON.stringify(enrichedResult) },
           ...images.map(img => ({ type: 'image', mimeType: img.mimeType, data: img.base64 })),
         ],
       };
     }
 
-    return okResult(result, images);
+    return okResult(enrichedResult, images);
   } catch (err) {
     const isAbort = err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || /aborted|timeout/i.test(String(err?.message || ''));
     const stopReason = isAbort ? 'timeout' : 'error';
     const elapsedMs = Math.round(performance.now() - taskStartedAt);
-    await trace.record('task_failed', { code: err.code, stopReason, message: err.message, elapsedMs }).catch(() => {});
+    const effect = err.effect || (err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
+    if (operationId) {
+      upsertDesktopOperation({
+        operationId,
+        target: targetApp || 'desktop',
+        state: effect === 'not_dispatched' ? 'not_dispatched' : 'unknown',
+        effect,
+        traceId: trace.id,
+      });
+    }
+    await trace.record('task_failed', { code: err.code, stopReason, effect, message: err.message, elapsedMs }).catch(() => {});
     const partialSummary = await Promise.resolve().then(() => trace.summarize?.()).catch(() => null);
     const partialSteps = partialSummary?.counts?.actionCount ?? partialSummary?.counts?.modelRequests ?? 0;
     await appendDesktopTraceIndex(config.traceRoot, {
@@ -841,16 +962,15 @@ server.registerTool('desktop_task', {
       ok: false,
       completed: false,
       stopReason,
-      totalMs: partialSummary?.totalMs || elapsedMs,
+      elapsedMs: partialSummary?.totalMs || elapsedMs,
       steps: partialSteps,
       errorCode: err.code || (isAbort ? 'DESKTOP_TASK_TIMEOUT' : 'DESKTOP_TASK_FAILED'),
       errorSummary: String(err.message || err).replace(/\s+/g, ' ').trim().slice(0, 180),
       targetApp,
       goal: goal.slice(0, 120),
-      error: err.message,
     }).catch(() => {});
     trace.markIndexed?.();
-    return errResult(err.code || 'DESKTOP_TASK_FAILED', err.message, { traceId: trace.id });
+    return errResult(err.code || 'DESKTOP_TASK_FAILED', err.message, { traceId: trace.id, effect });
   } finally {
     clearInterval(heartbeat);
     if (!trace.isIndexed?.()) {
@@ -862,7 +982,7 @@ server.registerTool('desktop_task', {
         ok: false,
         completed: false,
         stopReason: 'aborted',
-        totalMs: partialSummary?.totalMs || elapsedMs,
+        elapsedMs: partialSummary?.totalMs || elapsedMs,
         steps: partialSummary?.counts?.actionCount ?? partialSummary?.counts?.modelRequests ?? 0,
         errorCode: 'DESKTOP_TASK_ABORTED',
         targetApp,
@@ -894,12 +1014,24 @@ server.registerTool('desktop_guide', {
   },
 }, async ({ action, displayId, windowId, markers, banner }) => {
   const started = performance.now();
-  const taskStartedAt = performance.now();
   const trace = await createDesktopTrace(config.traceRoot);
   try {
     let res;
     if (action === 'show') {
-      if (!markers?.length) return errResult('INVALID_PARAMS', 'desktop_guide(show) requires non-empty markers.', { traceId: trace.id });
+      if (!markers?.length) {
+        const elapsedMs = Math.round(performance.now() - started);
+        await trace.record('desktop_guide_error', { action, code: 'INVALID_PARAMS', elapsedMs }).catch(() => {});
+        await appendDesktopTraceIndex(config.traceRoot, {
+          traceId: trace.id,
+          tool: 'desktop_guide',
+          action,
+          ok: false,
+          elapsedMs,
+          errorCode: 'INVALID_PARAMS',
+          errorSummary: 'desktop_guide(show) requires non-empty markers.',
+        }).catch(() => {});
+        return errResult('INVALID_PARAMS', 'desktop_guide(show) requires non-empty markers.', { traceId: trace.id });
+      }
       res = await helper.call('guide_show', {
         ...(displayId !== undefined ? { displayId } : {}),
         ...(windowId !== undefined ? { windowId } : {}),
@@ -930,7 +1062,8 @@ server.registerTool('desktop_guide', {
       action,
       ok: false,
       elapsedMs,
-      error: err.message,
+      errorCode: err.code || 'DESKTOP_GUIDE_FAILED',
+      errorSummary: String(err.message || err).slice(0, 180),
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_GUIDE_FAILED', err.message, { traceId: trace.id });
   }

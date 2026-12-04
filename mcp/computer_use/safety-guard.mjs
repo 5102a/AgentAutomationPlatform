@@ -1,4 +1,82 @@
+import { openStateKernel } from '../shared/state-kernel.mjs';
+
 export const HUMAN_INTERRUPT_THRESHOLD_PX = 40;
+
+/**
+ * 基于单文件 SQLite 状态内核（state/aap.db）执行桌面高危写操作策略评估与重入式审批核销。
+ */
+export function evaluateDesktopPolicyGate({ text, operationId, approvalId, env = process.env } = {}) {
+  const kernel = openStateKernel({ env });
+  try {
+    const policy = kernel.evaluatePolicy('desktop', text);
+    if (policy.action !== 'require_approval') {
+      return { allowed: true };
+    }
+    const opId = operationId || `op_${Date.now()}`;
+    if (approvalId) {
+      const verified = kernel.verifyAndConsumeApproval({ operationId: opId, approvalId });
+      if (!verified.ok) {
+        return {
+          allowed: false,
+          code: verified.code,
+          operationId: opId,
+          approvalId,
+          message: `Approval check failed for ${opId} (${verified.code}).`,
+        };
+      }
+      return { allowed: true, operationId: opId, approvalId };
+    }
+    const ticket = kernel.issueApproval({
+      operationId: opId,
+      kind: 'policy_guard',
+      actionSummary: `${policy.matchedRule?.description || '高危桌面操作'}: ${String(text || '').slice(0, 200)}`,
+    });
+    return {
+      allowed: false,
+      approvalRequired: true,
+      operationId: opId,
+      approvalId: ticket.approvalId,
+      matchedRule: policy.matchedRule,
+      message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with approvalId.',
+    };
+  } finally {
+    kernel.close();
+  }
+}
+
+/**
+ * 写入或更新桌面副作用操作账本（state/aap.db operations 表）。
+ */
+export function upsertDesktopOperation({ operationId, target = 'desktop', state, effect, traceId = '', env = process.env } = {}) {
+  if (!operationId) return null;
+  const kernel = openStateKernel({ env });
+  try {
+    return kernel.upsertOperation({
+      operationId,
+      domain: 'desktop',
+      target,
+      state,
+      effect,
+      traceId,
+    });
+  } finally {
+    kernel.close();
+  }
+}
+
+export function reserveDesktopOperation({ operationId, target = 'desktop', traceId = '', env = process.env } = {}) {
+  if (!operationId) return { ok: true };
+  const kernel = openStateKernel({ env });
+  try {
+    const res = kernel.reserveOperation({ operationId, domain: 'desktop', target, traceId });
+    if (res.ok) {
+      kernel.transitionOperation(operationId, { state: 'dispatching', effect: 'unknown', traceId });
+    }
+    return res;
+  } finally {
+    kernel.close();
+  }
+}
 
 /**
  * 将 0..1000 归一化坐标转换为屏幕逻辑坐标。
@@ -150,6 +228,10 @@ export function sanitizeActionForTrace(actionParams) {
   if (typeof copy.text === 'string') {
     copy.textLength = copy.text.length;
     delete copy.text;
+  }
+  if (typeof copy.value === 'string') {
+    copy.valueLength = copy.value.length;
+    delete copy.value;
   }
   return copy;
 }

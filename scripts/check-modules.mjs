@@ -13,7 +13,9 @@ import { readdir } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 
-const DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp', 'browser_task');
+const MCP_DIR = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..', 'mcp');
+const DIR = path.join(MCP_DIR, 'browser_task');
+const SHARED_DIR = path.join(MCP_DIR, 'shared');
 
 /**
  * 这些模块在导入时会连浏览器、读本机配置，或本身就是可执行入口，
@@ -27,46 +29,57 @@ const SKIP = new Set([
   'stagehand-win.mjs',            // 入口，导入即开始监听 stdio
   'stagehand-isolated-browser.mjs', // 入口
   'stagehand-isolated-lane.mjs',  // 入口
-  'stagehand-uninstall.mjs',      // 卸载脚本
   'browser-read-only.mjs',        // 需要运行时参数
-  'pair.mjs',                     // 需要命令行传入 provider 名
 ]);
 
 const entries = await readdir(DIR, { withFileTypes: true });
-const files = entries.filter(e => e.isFile() && e.name.endsWith('.mjs')
-  && !e.name.endsWith('.test.mjs') && !SKIP.has(e.name));
+const browserFiles = entries.filter(e => e.isFile() && e.name.endsWith('.mjs')
+  && !e.name.endsWith('.test.mjs') && !SKIP.has(e.name))
+  .map(e => ({ label: `browser_task/${e.name}`, file: path.join(DIR, e.name) }));
+const sharedEntries = await readdir(SHARED_DIR, { withFileTypes: true });
+const sharedFiles = sharedEntries.filter(e => e.isFile() && e.name.endsWith('.mjs') && !e.name.endsWith('.test.mjs'))
+  .map(e => ({ label: `shared/${e.name}`, file: path.join(SHARED_DIR, e.name) }));
+const files = [
+  ...sharedFiles,
+  { label: 'hub.mjs', file: path.join(MCP_DIR, 'hub.mjs') },
+  ...browserFiles,
+].sort((a, b) => a.label.localeCompare(b.label));
 
 console.log(`检查 ${files.length} 个模块能否正常加载…\n`);
 let failed = 0;
-for (const entry of files.sort((a, b) => a.name.localeCompare(b.name))) {
-  const file = path.join(DIR, entry.name);
+for (const entry of files) {
   try {
-    await import(pathToFileURL(file).href);
-    console.log(`  ok   ${entry.name}`);
+    await import(pathToFileURL(entry.file).href);
+    console.log(`  ok   ${entry.label}`);
   } catch (error) {
     failed += 1;
     const message = String(error?.message ?? error).slice(0, 140);
-    console.log(`  FAIL ${entry.name}: ${message}`);
+    console.log(`  FAIL ${entry.label}: ${message}`);
   }
 }
 
 // 关键导出必须真的存在且是函数
 const critical = [
-  ['stagehand-navigation-heal.mjs', ['isNavigationSettled', 'navigateWithHealing']],
-  ['stagehand-native-recovery.mjs', ['planTabRecovery', 'shouldReplayNavigation', 'runTabRecovery']],
-  ['browser-task-recovery.mjs', ['browserFailure', 'readOperationStatus']],
-  ['session-routing.mjs', ['selectSession', 'selectReachableSession']],
-  ['stagehand-native-state.mjs', ['chromeLocalStatePaths', 'posixNativeMessagingDirs', 'renderPosixNativeLauncher']],
-  ['mock-routes.mjs', ['normalizeMockRoutes', 'createMockRouteEvaluator', 'hasAdvancedMockRoutes', 'stripMockRoutesForExtension']],
-  ['stagehand-heavy-gate.mjs', ['createHeavyCommandGate', 'isHeavyExtensionOp', 'resolveHeavyConcurrency']],
-  ['stagehand-download-delivery.mjs', ['deliverDownloadedFile', 'allocateUniquePath', 'sanitizeDownloadFilename']],
-  ['browser-agent-loop.mjs', ['runInProcessBrowserAgent', 'compactBrowserMessages']],
+  [path.join(MCP_DIR, 'hub.mjs'), 'hub.mjs', ['createAapHub']],
+  [path.join(SHARED_DIR, 'aap-paths.mjs'), 'shared/aap-paths.mjs', ['resolveAapDataDir', 'resolveAapLeasesDir', 'resolveAapUpdateHome', 'resolveAapStateDbPath']],
+  [path.join(SHARED_DIR, 'state-kernel.mjs'), 'shared/state-kernel.mjs', ['openStateKernel', 'compileRecipeFromTraceEvents']],
+  [path.join(SHARED_DIR, 'cross-process-lease.mjs'), 'shared/cross-process-lease.mjs', ['acquireCrossProcessLease', 'sweepStaleLeases']],
+  [path.join(SHARED_DIR, 'atomic-fs.mjs'), 'shared/atomic-fs.mjs', ['atomicWriteText', 'readVersionedJson', 'readJsonlTolerant']],
+  [path.join(DIR, 'stagehand-navigation-heal.mjs'), 'stagehand-navigation-heal.mjs', ['isNavigationSettled', 'navigateWithHealing']],
+  [path.join(DIR, 'stagehand-native-recovery.mjs'), 'stagehand-native-recovery.mjs', ['planTabRecovery', 'shouldReplayNavigation', 'runTabRecovery']],
+  [path.join(DIR, 'browser-task-recovery.mjs'), 'browser-task-recovery.mjs', ['browserFailure', 'readOperationStatus']],
+  [path.join(DIR, 'session-routing.mjs'), 'session-routing.mjs', ['selectSession', 'selectReachableSession']],
+  [path.join(DIR, 'stagehand-native-state.mjs'), 'stagehand-native-state.mjs', ['chromeLocalStatePaths', 'posixNativeMessagingDirs', 'renderPosixNativeLauncher']],
+  [path.join(DIR, 'mock-routes.mjs'), 'mock-routes.mjs', ['normalizeMockRoutes', 'createMockRouteEvaluator', 'hasAdvancedMockRoutes', 'stripMockRoutesForExtension']],
+  [path.join(DIR, 'stagehand-heavy-gate.mjs'), 'stagehand-heavy-gate.mjs', ['createHeavyCommandGate', 'isHeavyExtensionOp', 'resolveHeavyConcurrency']],
+  [path.join(DIR, 'stagehand-download-delivery.mjs'), 'stagehand-download-delivery.mjs', ['deliverDownloadedFile', 'allocateUniquePath', 'sanitizeDownloadFilename']],
+  [path.join(DIR, 'browser-agent-loop.mjs'), 'browser-agent-loop.mjs', ['runInProcessBrowserAgent', 'compactBrowserMessages']],
 ];
 
 console.log('\n关键导出：');
-for (const [name, exports] of critical) {
+for (const [file, name, exports] of critical) {
   try {
-    const mod = await import(pathToFileURL(path.join(DIR, name)).href);
+    const mod = await import(pathToFileURL(file).href);
     for (const key of exports) {
       const present = typeof mod[key] === 'function';
       if (!present) { failed += 1; console.log(`  FAIL ${name} 缺少可调用导出 ${key}`); }

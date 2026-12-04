@@ -1,19 +1,21 @@
 import { access, readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, join } from 'node:path';
+import { pathToFileURL } from 'node:url';
+import { resolveBrowserConfigPath, resolveComputerConfigPath, resolveUpdateHome } from '../aap-home.ts';
 import { flagBool, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
-import { resolveAapDataDir } from '../aap-home.ts';
-import { readAvailableT3Instances } from '../t3-provider-catalog.ts';
-import { readMergedWorkflowCatalog, type MergedWorkflowCatalog } from '../workflow-store.ts';
+import {
+  loadSharedModule,
+  type ArtifactGcModule,
+  type CrossProcessLeaseModule,
+  type StateKernelModule,
+} from '../shared-loader.ts';
 import {
   collectLocalVersions,
   readJsonSafe,
-  resolveBrowserConfigPath,
+  resolveGitHubRepo,
   resolveGitHubTokenCandidates,
-  resolveUpdateHome,
   triggerExtensionReloads,
 } from '../update-engine.ts';
 
@@ -33,121 +35,6 @@ export interface DoctorReport {
 
 async function fileExists(target: string): Promise<boolean> {
   return access(target).then(() => true, () => false);
-}
-
-/** 本机 T3 Code 设置目录：优先显式 T3CODE_HOME / AAP_RSI_T3_HOME，否则 ~/.t3。 */
-function resolveT3Home(env: NodeJS.ProcessEnv = process.env): string {
-  const explicit = env.T3CODE_HOME?.trim() || env.AAP_RSI_T3_HOME?.trim();
-  return explicit ? resolve(explicit) : join(homedir(), '.t3');
-}
-
-export interface T3ProvidersCheckResult {
-  readonly status: 'ok' | 'warn';
-  readonly summary: string;
-  readonly detail: string;
-  readonly fixHint?: string;
-}
-
-interface T3Reference {
-  readonly workflow: string;
-  readonly instance: string;
-  readonly source: string;
-}
-
-function refLabel(ref: unknown): string {
-  if (!ref || typeof ref !== 'object') return '';
-  const entry = ref as { key?: unknown; revision?: unknown };
-  return typeof entry.key === 'string' ? `${entry.key}@${String(entry.revision ?? 1)}` : '';
-}
-
-function collectReferences(
-  workflow: MergedWorkflowCatalog['workflows'][number],
-  providersByKey: ReadonlyMap<string, Record<string, unknown>>,
-  t3Providers: MergedWorkflowCatalog['t3Providers'],
-): T3Reference[] {
-  const nodes = Array.isArray(workflow.raw.nodes) ? workflow.raw.nodes as Array<Record<string, unknown>> : [];
-  const result: T3Reference[] = [];
-  for (const node of nodes) {
-    const provider = providersByKey.get(refLabel(node.provider));
-    // 与 compileDeliveryCatalog 的绑定规则一致：节点显式 t3/backupT3 优先，否则回落到 Provider 的 defaultT3/backupT3。
-    const primary = refLabel(node.t3) || (provider ? refLabel(provider.defaultT3) : '');
-    const nodeBackups = Array.isArray(node.backupT3) ? node.backupT3 : null;
-    const providerBackups = provider && Array.isArray(provider.backupT3) ? provider.backupT3 : [];
-    const backups = (nodeBackups ?? providerBackups).map((ref: unknown) => refLabel(ref));
-    for (const id of new Set([primary, ...backups])) {
-      if (!id) continue;
-      const entry = t3Providers.find(item => refLabel(item) === id) as { instance?: unknown } | undefined;
-      if (typeof entry?.instance !== 'string' || entry.instance.trim() === '') continue;
-      result.push({ workflow: workflow.id, instance: entry.instance.trim(), source: id });
-    }
-  }
-  return result;
-}
-
-/**
- * t3-providers 一致性检查：比对已启用工作流引用的实例与 T3 运行时目录。
- * 只产出 ok/warn，绝不改变 doctor 的 report.ok 与退出码语义。
- */
-export async function checkT3Providers(
-  env: NodeJS.ProcessEnv = process.env,
-  catalog?: MergedWorkflowCatalog,
-): Promise<T3ProvidersCheckResult> {
-  const home = resolveT3Home(env);
-  const runtimePath = join(home, 'userdata', 'server-runtime.json');
-  let merged: MergedWorkflowCatalog;
-  try {
-    merged = catalog ?? await readMergedWorkflowCatalog({ env });
-  } catch (error) {
-    return {
-      status: 'warn',
-      summary: `工作流目录读取失败，无法核对 t3Providers：${error instanceof Error ? error.message : String(error)}`,
-      detail: runtimePath,
-    };
-  }
-  const enabledWorkflows = merged.workflows.filter(item => item.enabled);
-  // provider 定义按 key@revision 覆盖；工作流节点可能通过 provider 的 defaultT3/backupT3 间接引用。
-  const providersByKey = new Map<string, Record<string, unknown>>();
-  for (const provider of merged.providers) {
-    const id = refLabel(provider);
-    if (id) providersByKey.set(id, provider);
-  }
-  const referenced = enabledWorkflows.flatMap(workflow =>
-    collectReferences(workflow, providersByKey, merged.t3Providers));
-  const referencedInstances = [...new Set(referenced.map(item => item.instance))].sort();
-  if (referencedInstances.length === 0) {
-    return {
-      status: 'ok',
-      summary: '已启用工作流未引用 t3Providers',
-      detail: runtimePath,
-    };
-  }
-  let available: string[];
-  try {
-    available = await readAvailableT3Instances(home, runtimePath, env);
-  } catch (error) {
-    return {
-      status: 'warn',
-      summary: `无法验证 T3 实例（${error instanceof Error ? error.message : '查询失败'}）`,
-      detail: runtimePath,
-      fixHint: '确认本机 T3 服务正在运行，并核对 T3 数据目录和 CLI',
-    };
-  }
-  const missing = referencedInstances.filter(name => !available.includes(name));
-  if (missing.length === 0) {
-    return {
-      status: 'ok',
-      summary: `已启用工作流引用的 ${referencedInstances.length} 个 T3 实例均可用（${referencedInstances.join(', ')}）`,
-      detail: runtimePath,
-    };
-  }
-  const affected = [...new Set(referenced.filter(item => missing.includes(item.instance))
-    .map(item => `${item.workflow}:${item.instance}`))];
-  return {
-    status: 'warn',
-    summary: `T3 实例不可用（${missing.join(', ')}），本机可用（${available.join(', ') || '无'}），引用位置（${affected.join(', ')}）`,
-    detail: runtimePath,
-    fixHint: '在 T3 Code 检查对应实例的运行状态，或用 aap workflow add 覆盖对应 t3Providers.instance',
-  };
 }
 
 export async function runDoctorChecks(
@@ -184,21 +71,22 @@ export async function runDoctorChecks(
     ...(shimReady ? {} : { fixHint: '运行 aap update --client all 生成独立 CLI 垫片' }),
   });
 
-  // 3. MCP 固定 current 指针与 Supervisor 热重载入口
+  // 3. MCP 固定 current 指针与 Supervisor / Hub 热重载入口
   const currentMcpDir = join(updateHome, 'current', 'mcp');
   const supervisorFile = join(currentMcpDir, 'supervisor.mjs');
   const catalogFile = join(currentMcpDir, 'catalog.mjs');
+  const hubFile = join(currentMcpDir, 'hub.mjs');
   const genFile = join(currentMcpDir, '.generation');
-  const hasCurrentMcp = await fileExists(supervisorFile) && await fileExists(catalogFile);
+  const hasCurrentMcp = await fileExists(supervisorFile) && await fileExists(catalogFile) && await fileExists(hubFile);
   let discoveredCount = 0;
   let discoveredNames: string[] = [];
   if (hasCurrentMcp) {
     try {
       const catalog = await import(`${pathToFileURL(catalogFile).href}?doctor=${Date.now()}`) as {
-        list(): Promise<Array<{ name: string; version: string; supported: boolean }>>;
+        list(): Promise<Array<{ name: string; version: string; supported: boolean; defaultInstall?: boolean }>>;
         install(servers: readonly unknown[], client: string | undefined, envObj: NodeJS.ProcessEnv): Promise<unknown>;
       };
-      const servers = (await catalog.list()).filter(s => s.supported);
+      const servers = (await catalog.list()).filter(s => s.supported && s.defaultInstall !== false);
       discoveredCount = servers.length;
       discoveredNames = servers.map(s => `${s.name}@${s.version}`);
       if (fix && servers.length > 0) {
@@ -298,40 +186,16 @@ export async function runDoctorChecks(
   }
 
   // 7. GitHub Releases 凭据链可用性
-  const tokens = await resolveGitHubTokenCandidates(env, '5102a/AgentAutomationPlatform');
+  const ghRepo = await resolveGitHubRepo(local.repoRoot, undefined, env, updateHome);
+  const tokens = await resolveGitHubTokenCandidates(env, ghRepo);
   checks.push({
     id: 'github-auth',
     status: tokens.length > 0 ? 'ok' : 'warn',
     summary: tokens.length > 0 ? `已就绪（${tokens.length} 个候选凭据源，支持失败自动降级）` : '未检测到 GitHub Token（私有仓需登录 gh auth login）',
   });
 
-  // 8. 已启用工作流引用的实例与 T3 运行时目录的一致性
-  const t3Providers = await checkT3Providers(env);
-  checks.push({
-    id: 't3-providers',
-    status: t3Providers.status,
-    summary: t3Providers.summary,
-    detail: t3Providers.detail,
-    ...(t3Providers.fixHint ? { fixHint: t3Providers.fixHint } : {}),
-  });
-
-  // 9. 极小有状态内核（state/aap.db）完整性与表数上限巡检
-  const dataDir = resolveAapDataDir(env);
-  const here = dirname(fileURLToPath(import.meta.url));
-  const sharedRoots = [
-    resolve(here, '..', '..', '..', 'mcp', 'shared'),
-    join(currentMcpDir, 'shared'),
-  ];
-  const loadShared = async <T>(fileName: string): Promise<T | null> => {
-    for (const dir of sharedRoots) {
-      try {
-        return await import(pathToFileURL(join(dir, fileName)).href) as T;
-      } catch {}
-    }
-    return null;
-  };
-
-  const kernelMod = await loadShared<{ openStateKernel(opts?: { env?: NodeJS.ProcessEnv }): { inspectHealth(): { ok: boolean; dbPath: string; tableCount: number; maxTables: number; recoveredFromCorruption: boolean }; close(): void } }>('state-kernel.mjs');
+  // 8. 极小有状态内核（state/aap.db）完整性与表数上限巡检
+  const kernelMod = await loadSharedModule<StateKernelModule>('state-kernel.mjs', env).catch(() => null);
   if (kernelMod) {
     try {
       const k = kernelMod.openStateKernel({ env });
@@ -354,24 +218,12 @@ export async function runDoctorChecks(
     }
   }
 
-  // 10. 跨进程僵死锁扫描与自愈
-  const leaseMod = await loadShared<{
-    resolveAapLeasesDir(e?: NodeJS.ProcessEnv): string;
-    sweepStaleLeases(dir: string, opts?: { fix?: boolean }): Promise<{ active: unknown[]; stale: Array<{ path: string; reason: string }>; cleaned: string[] }>;
-  }>('cross-process-lease.mjs');
+  // 9. 跨进程僵死锁扫描与自愈
+  const leaseMod = await loadSharedModule<CrossProcessLeaseModule>('cross-process-lease.mjs', env).catch(() => null);
   if (leaseMod) {
-    const leaseDirs = [
-      leaseMod.resolveAapLeasesDir(env),
-      join(dataDir, 'mcp'),
-      updateHome,
-    ];
-    let totalStale = 0;
-    let totalCleaned = 0;
-    for (const dir of leaseDirs) {
-      const res = await leaseMod.sweepStaleLeases(dir, { fix: fix && !dryRun });
-      totalStale += res.stale.length;
-      totalCleaned += res.cleaned.length;
-    }
+    const res = await leaseMod.sweepStaleLeases(leaseMod.resolveAapLeasesDir(env), { fix: fix && !dryRun });
+    const totalStale = res.stale.length;
+    const totalCleaned = res.cleaned.length;
     if (totalCleaned > 0) fixed.push(`已回收 ${totalCleaned} 个陈旧/僵死锁文件`);
     checks.push({
       id: 'locks-and-leases',
@@ -383,24 +235,12 @@ export async function runDoctorChecks(
     });
   }
 
-  // 11. 磁盘配额与零运维滚动 GC（截图 / 成品录屏 / MCP Trace / index.jsonl 轮转）
-  const gcMod = await loadShared<{
-    pruneExpiredArtifacts(opts: Record<string, unknown>): Promise<{ deleted: number; freedBytes: number }>;
-    rotateJsonlIfOversized(filePath: string, opts?: Record<string, unknown>): Promise<{ rotated: boolean; droppedLines?: number }>;
-  }>('artifact-gc.mjs');
+  // 10. 磁盘配额与零运维滚动 GC（截图 / 成品录屏 / MCP Trace / index.jsonl 轮转）
+  const gcMod = await loadSharedModule<ArtifactGcModule>('artifact-gc.mjs', env).catch(() => null);
   if (gcMod) {
     const browserRoot = dirname(resolveBrowserConfigPath(env));
-    const computerRoot = join(dataDir, 'mcp', 'computer_use');
-    const gcTargets = [
-      { dir: join(browserRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
-      { dir: join(browserRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
-      { dir: join(browserRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
-      { dir: join(browserRoot, 'browser-recovery', 'traces'), extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
-      { dir: join(computerRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
-      { dir: join(computerRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
-      { dir: join(computerRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
-      { dir: join(computerRoot, 'traces'), extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
-    ];
+    const computerRoot = dirname(resolveComputerConfigPath(env));
+    const gcTargets = gcMod.buildDefaultGcTargets({ browserRoot, computerRoot });
     const gcRes = await gcMod.pruneExpiredArtifacts({ targets: gcTargets, dryRun: !runGc || dryRun });
     let rotatedCount = 0;
     if (runGc) {

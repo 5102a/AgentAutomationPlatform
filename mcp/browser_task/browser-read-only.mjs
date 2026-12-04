@@ -1,12 +1,10 @@
-import { createRequire } from 'node:module';
+import { chromium } from 'playwright-core';
 import { z } from 'zod';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { compactSnapshot } from './platform.mjs';
 import { takeLaneHeadersFromEnv } from './lane-headers.mjs';
 
-const require = createRequire(import.meta.url);
-const { chromium } = createRequire(require.resolve('@playwright/mcp/package.json'))('playwright-core');
 const server = new McpServer({ name: 'aap-read-only-browser', version: '1.0.0' });
 const urlSchema = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
   const url = new URL(value);

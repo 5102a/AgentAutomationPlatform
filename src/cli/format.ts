@@ -1,23 +1,18 @@
-import { ApiError } from '@aap/sdk';
 import { CliUsageError } from './args.ts';
 
 /**
- * CLI 统一输出格式器与退出码契约。
+ * CLI 统一输出格式器与退出码契约（零第三方依赖）。
  *
- * 退出码（面向脚本与外部 Agent 编排的稳定契约）：
+ * 退出码：
  * - 0：成功；
  * - 2：命令行参数或用法错误（`CliUsageError`）；
- * - 3：AAP API 4xx 错误（参数校验 400、权限 403、资源缺失 404、状态冲突 409）；
- * - 4：AAP API 5xx / 503（服务端未装配该能力或内部故障）；
- * - 5：网络错误或本机 AAP 服务不可达；
+ * - 5：外部网络请求错误（如 GitHub Releases 不可达）；
  * - 1：其它未归类错误。
  */
 
 export const EXIT_OK = 0;
 export const EXIT_ERROR = 1;
 export const EXIT_USAGE = 2;
-export const EXIT_API_CLIENT = 3;
-export const EXIT_API_SERVER = 4;
 export const EXIT_NETWORK = 5;
 
 export interface OutputStream {
@@ -86,15 +81,6 @@ export function formatError(ctx: FormatContext, error: unknown): number {
     }
     return EXIT_USAGE;
   }
-  if (error instanceof ApiError) {
-    const code = error.status >= 500 ? EXIT_API_SERVER : EXIT_API_CLIENT;
-    if (ctx.json) {
-      emitJson(ctx.stderr, { ok: false, kind: 'api_error', status: error.status, message: error.message });
-    } else {
-      ctx.stderr.write(`API 错误（HTTP ${error.status}）：${error.message}\n`);
-    }
-    return code;
-  }
   const message = error instanceof Error ? error.message : String(error);
   const causeCode = (error as { cause?: { code?: string }; code?: string })?.cause?.code
     ?? (error as { code?: string })?.code;
@@ -105,10 +91,10 @@ export function formatError(ctx: FormatContext, error: unknown): number {
       emitJson(ctx.stderr, {
         ok: false,
         kind: 'network_error',
-        message: `无法连接 AAP 服务：${message}`,
+        message: `网络请求失败：${message}`,
       });
     } else {
-      ctx.stderr.write(`连接失败：无法访问 AAP 服务（${message}）。请确认服务已启动（aap service start）或检查 --api 地址。\n`);
+      ctx.stderr.write(`网络错误：${message}\n`);
     }
     return EXIT_NETWORK;
   }

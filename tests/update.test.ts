@@ -47,7 +47,7 @@ test('compareSemver：正确比较主次修订号与预发布标签', () => {
   assert.equal(compareSemver('1.0.0-alpha.1', '1.0.0'), -1);
 });
 
-test('collectLocalVersions 与 aap version --local：离线读取全组件版本', async () => {
+test('collectLocalVersions 与 aap version：离线读取全组件版本', async () => {
   const updateHome = await mkdtemp(join(tmpdir(), 'aap-update-local-'));
   try {
     const local = await collectLocalVersions({ repoRoot: REPO_ROOT, updateHome });
@@ -59,7 +59,7 @@ test('collectLocalVersions 与 aap version --local：离线读取全组件版本
     assert.equal(local.nativeHost.protocolVersion, 1);
 
     const io = capture();
-    const code = await runCli(['version', '--local', '--json'], {
+    const code = await runCli(['version', '--json'], {
       env: { ...process.env, AAP_UPDATE_HOME: updateHome, AAP_REPO_ROOT: REPO_ROOT },
       stdout: io.stdout,
       stderr: io.stderr,
@@ -86,7 +86,6 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
     assert.ok(manifest.components.mcp.aap_browser_use);
     assert.ok(manifest.components.extension.stagehand);
     assert.ok(manifest.components.skill?.aap);
-    assert.ok(manifest.components.skill?.['product-delivery']);
 
     const verified = await verifyBundle(bundleDir);
     assert.equal(verified.ok, true);
@@ -104,203 +103,33 @@ test('packBundle + verifyBundle：打包、校验并拦截篡改资产', async (
   }
 });
 
-test('aap doctor 以 T3 实时目录检查实例，并在查询后撤销只读会话', async t => {
-  const workDir = await mkdtemp(join(tmpdir(), 'aap-doctor-t3-'));
+test('aap doctor 巡检外骨骼状态内核、僵死锁与磁盘配额（无已退役 t3-providers 检查）', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-doctor-exo-'));
   const updateHome = join(workDir, 'updates');
-  const t3Home = join(workDir, 't3');
-  const settingsFile = join(t3Home, 'userdata', 'settings.json');
-  const runtimeFile = join(t3Home, 'userdata', 'server-runtime.json');
-  const fixture = join(workDir, 't3 CLI %fixture%.mjs');
-  const authLog = join(workDir, 'auth.jsonl');
-  const origin = 'http://127.0.0.1:3773';
-  const workflowsDir = join(workDir, 'workflows');
+  const dataDir = join(workDir, 'data');
   const baseEnv: NodeJS.ProcessEnv = {
     ...process.env,
     AAP_UPDATE_HOME: updateHome,
+    AAP_DATA_DIR: dataDir,
     AAP_REPO_ROOT: REPO_ROOT,
     AAP_BROWSER_TASK_CONFIG: join(workDir, 'browser', 'local.json'),
-    T3CODE_HOME: t3Home,
-    AAP_RSI_T3_EXE: process.execPath,
-    AAP_RSI_T3_CLI: fixture,
-    // 隔离内置共享工作流目录，让核对范围只由本用例写出的样例决定，避免依赖宿主安装态。
-    AAP_SHARED_WORKFLOWS_DIR: join(workDir, 'shared-workflows'),
-    AAP_LOCAL_WORKFLOWS_DIR: workflowsDir,
     AAP_GITHUB_TOKEN: undefined,
     GITHUB_TOKEN: undefined,
     GH_TOKEN: undefined,
   };
-
-  const runDoctor = async (env: NodeJS.ProcessEnv) => {
+  try {
     const io = capture();
-    const code = await runCli(['doctor', '--json'], { env, stdout: io.stdout, stderr: io.stderr });
+    const code = await runCli(['doctor', '--gc', '--dry-run', '--json'], { env: baseEnv, stdout: io.stdout, stderr: io.stderr });
     assert.equal(code, 0, io.err);
     const json = JSON.parse(io.out) as {
       ok: boolean;
-      fixed: string[];
-      checks: Array<{ id: string; status: string; summary: string; detail?: string; fixHint?: string }>;
+      checks: Array<{ id: string; status: string; summary: string }>;
     };
     assert.equal(json.ok, true);
-    const item = json.checks.find(c => c.id === 't3-providers');
-    assert.ok(item, 'doctor 必须输出 t3-providers 检查项');
-    return { json, item };
-  };
-
-  const writeWorkflow = async (
-    t3Providers: Array<Record<string, unknown>>,
-    nodeBackupT3?: Array<Record<string, unknown>>,
-  ) => {
-    await mkdir(workflowsDir, { recursive: true });
-    await writeFile(join(workflowsDir, 't3-consistency.json'), `${JSON.stringify({
-      t3Providers,
-      providers: [{
-        key: 't3.consistency', revision: 1, stage: 'quick', protocol: 1,
-        rolePrompt: '按任务单完成最小修复并保留证据。',
-        requires: ['write_commit', 'single_agent'],
-        defaultT3: { key: 't3-consistency-default', revision: 1 },
-        backupT3: [{ key: 't3-consistency-provider-backup', revision: 1 }],
-      }],
-      workflows: [{
-        key: 'local.t3-consistency.v1', revision: 1,
-        title: 'T3 一致性检查样例', appliesWhen: '', excludedWhen: '',
-        delivery: '交候选提交。', deliveryStep: 'quick',
-        nodes: [{
-          key: 'quick', stage: 'quick', protocol: 1,
-          provider: { key: 't3.consistency', revision: 1 },
-          ...(nodeBackupT3 ? { backupT3: nodeBackupT3 } : {}),
-          needs: [],
-        }],
-      }],
-    }, null, 2)}\n`);
-  };
-
-  const readyInstance = (instanceId: string) => ({ instanceId, enabled: true, installed: true, status: 'ready' });
-  let providers: Array<ReturnType<typeof readyInstance> & { auth?: { status: string } }> = [];
-  let ticketStatus = 200;
-  let rpcCalls = 0;
-  t.mock.method(globalThis, 'fetch', async (url: URL, options: RequestInit) => {
-    assert.equal(String(url), origin + '/api/auth/websocket-ticket/rpc');
-    assert.equal(options.method, 'POST');
-    assert.equal(new Headers(options.headers).get('authorization'), 'Bearer test-token');
-    return Response.json({ ticket: 'test-ticket' }, { status: ticketStatus });
-  });
-  class TestSocket extends EventTarget {
-    constructor(url: URL) {
-      super();
-      assert.equal(url.href, 'ws://127.0.0.1:3773/ws?orchestrationProtocol=2&clientCapabilities=secretReferences&wsTicket=test-ticket');
-      queueMicrotask(() => this.dispatchEvent(new Event('open')));
-    }
-    send(data: string) {
-      const request = JSON.parse(data);
-      assert.equal(request.tag, 'server.getConfig');
-      rpcCalls++;
-      queueMicrotask(() => this.dispatchEvent(new MessageEvent('message', {
-        data: JSON.stringify({ _tag: 'Exit', requestId: request.id, exit: { _tag: 'Success', value: { providers } } }),
-      })));
-    }
-    close() {}
-  }
-  const originalWebSocket = globalThis.WebSocket;
-  globalThis.WebSocket = TestSocket as unknown as typeof WebSocket;
-  t.after(() => { globalThis.WebSocket = originalWebSocket; });
-
-  const t3Provider = (instance: string) => ({
-    key: 't3-consistency-default', revision: 1, instance, model: 'demo-model',
-    capabilities: ['write_commit', 'single_agent'], singleAgentPolicy: 'claude-workspace-deny',
-  });
-
-  // Provider 级备用 T3：默认情况下会参与核对（第 1~5 例统一提供本机实例，第 6 例验证可被节点覆盖）。
-  const providerBackupInstance = 'claude-provider-backup';
-  const providerBackupRef = { key: 't3-consistency-provider-backup', revision: 1 };
-  const providerBackupT3 = { ...t3Provider(providerBackupInstance), key: providerBackupRef.key };
-
-  try {
-    await writeWorkflow([t3Provider('codex'), providerBackupT3]);
-    const offline = await runDoctor(baseEnv);
-    assert.equal(offline.item.status, 'warn');
-    assert.match(offline.item.summary, /无法验证/);
-
-    await mkdir(join(t3Home, 'userdata'), { recursive: true });
-    await writeFile(settingsFile, '{"providerInstances":{}}');
-    await writeFile(runtimeFile, JSON.stringify({ origin }));
-    await writeFile(fixture, `
-      import { appendFileSync } from 'node:fs';
-      const args = process.argv.slice(2);
-      appendFileSync(${JSON.stringify(authLog)}, JSON.stringify(args) + '\\n');
-      if (args[2] === 'issue') console.log(JSON.stringify({ token: 'test-token', sessionId: 'test-session' }));
-    `);
-
-    providers = [readyInstance('claude-available'), readyInstance(providerBackupInstance)];
-    const missingInstance = await runDoctor(baseEnv);
-    assert.equal(missingInstance.item.status, 'warn');
-    assert.match(missingInstance.item.summary, /local\.t3-consistency\.v1:codex/);
-    assert.match(missingInstance.item.summary, /claude-available/);
-    assert.doesNotMatch(missingInstance.item.summary, /映射建议/);
-    assert.equal(missingInstance.item.detail, runtimeFile);
-    assert.equal(missingInstance.json.ok, true);
-
-    providers = [{ ...readyInstance('codex'), enabled: false }, readyInstance(providerBackupInstance)];
-    const disabledInstance = await runDoctor(baseEnv);
-    assert.equal(disabledInstance.item.status, 'warn');
-    assert.match(disabledInstance.item.summary, /:codex/);
-
-    providers = [{ ...readyInstance('codex'), status: 'warning', auth: { status: 'unauthenticated' } }, readyInstance(providerBackupInstance)];
-    const signedOutInstance = await runDoctor(baseEnv);
-    assert.equal(signedOutInstance.item.status, 'warn');
-    assert.match(signedOutInstance.item.summary, /:codex/);
-
-    providers = [readyInstance('codex'), readyInstance(providerBackupInstance)];
-    const ready = await runDoctor(baseEnv);
-    assert.equal(ready.item.status, 'ok');
-    assert.match(ready.item.summary, /codex/);
-    assert.match(ready.item.summary, new RegExp(providerBackupInstance));
-    assert.equal(ready.json.ok, true);
-
-    ticketStatus = 401;
-    const unauthenticated = await runDoctor(baseEnv);
-    assert.equal(unauthenticated.item.status, 'warn');
-    assert.match(unauthenticated.item.summary, /无法验证.*HTTP 401/);
-    ticketStatus = 200;
-
-    await writeFile(join(workflowsDir, 'selection.json'), `${JSON.stringify({ disabled: ['local.t3-consistency.v1'] })}\n`);
-    const skipped = await runDoctor(baseEnv);
-    assert.equal(skipped.item.status, 'ok');
-    assert.match(skipped.item.summary, /未引用/);
-    assert.ok(skipped.json.checks.some(c => c.id === 'mcp-current'));
-
-    // 6. 节点显式 backupT3 覆盖 Provider 的 backupT3：未被采用的 Provider 备份实例不参与判定。
-    //    本机未启用 claude-provider-backup，但节点已改用 t3-consistency-unused，因此仍应 OK。
-    await writeFile(join(workflowsDir, 'selection.json'), `${JSON.stringify({ disabled: [] })}\n`);
-    providers = [readyInstance('codex'), readyInstance('claude-unused-backup')];
-    await writeWorkflow(
-      [t3Provider('codex'), { ...t3Provider('claude-unused-backup'), key: 't3-consistency-unused', revision: 1 }],
-      [{ key: 't3-consistency-unused', revision: 1 }],
-    );
-    const overriddenBackup = await runDoctor(baseEnv);
-    assert.equal(overriddenBackup.item.status, 'ok');
-    assert.match(overriddenBackup.item.summary, /codex/);
-    assert.match(overriddenBackup.item.summary, /claude-unused-backup/);
-    assert.doesNotMatch(overriddenBackup.item.summary, new RegExp(providerBackupInstance));
-    const commands = (await readFile(authLog, 'utf8')).trim().split('\n').map(line => JSON.parse(line));
-    assert.equal(rpcCalls, 5);
-    assert.deepEqual(commands, Array.from({ length: 6 }, () => [
-      ['auth', 'session', 'issue', '--scope', 'orchestration:read', '--ttl', '1m', '--label', 'AAP doctor', '--json', '--base-dir', t3Home],
-      ['auth', 'session', 'revoke', 'test-session', '--base-dir', t3Home],
-    ]).flat());
-
-    if (process.platform === 'win32') {
-      const bin = join(t3Home, 'bin');
-      await mkdir(bin);
-      await writeFile(join(bin, 't3.cmd'), [
-        '@echo off',
-        "rem Written by T3 Code: runs the desktop app's bundled t3 CLI.",
-        `"${process.execPath.replaceAll('%', '%%')}" "${fixture.replaceAll('%', '%%')}" %*`,
-      ].join('\r\n'));
-      const detected = await runDoctor({ ...baseEnv, AAP_RSI_T3_EXE: undefined, AAP_RSI_T3_CLI: undefined });
-      assert.equal(detected.item.status, 'ok', detected.item.summary);
-      assert.equal(rpcCalls, 6);
-      const detectedCommands = (await readFile(authLog, 'utf8')).trim().split('\n').slice(-2).map(line => JSON.parse(line));
-      assert.deepEqual(detectedCommands, commands.slice(-2));
-    }
+    assert.ok(json.checks.some(c => c.id === 'state-kernel' && c.status === 'ok'));
+    assert.ok(json.checks.some(c => c.id === 'locks-and-leases' && c.status === 'ok'));
+    assert.ok(json.checks.some(c => c.id === 'disk-quotas-gc' && c.status === 'ok'));
+    assert.equal(json.checks.some(c => c.id === 't3-providers'), false);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }
@@ -415,6 +244,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
 
   const testEnv: NodeJS.ProcessEnv = {
     ...process.env,
+    AAP_DATA_DIR: workDir,
     AAP_UPDATE_HOME: updateHome,
     AAP_REPO_ROOT: REPO_ROOT,
     AAP_BROWSER_TASK_CONFIG: browserConfigFile,
@@ -452,8 +282,6 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.equal(reloadCount, 1);
     const installedSkill = await readFile(join(updateHome, 'skills', 'aap', 'current', 'SKILL.md'), 'utf8');
     assert.match(installedSkill, /name:\s*aap/);
-    const installedProductSkill = await readFile(join(updateHome, 'skills', 'product-delivery', 'current', 'SKILL.md'), 'utf8');
-    assert.match(installedProductSkill, /name:\s*product-delivery/);
 
     // 升级到 v1.0.2
     const appliedV2 = await applyUpdate({
@@ -469,8 +297,8 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
 
     // 验证完全脱离源码仓库的独立 CLI 垫片可直接在 /tmp 运行
     const detachedCmd = process.platform === 'win32'
-      ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', appliedV2.cliBinPath!, 'version', '--local', '--json'] }
-      : { file: appliedV2.cliBinPath!, args: ['version', '--local', '--json'] };
+      ? { file: process.env.ComSpec || 'cmd.exe', args: ['/d', '/c', appliedV2.cliBinPath!, 'version', '--json'] }
+      : { file: appliedV2.cliBinPath!, args: ['version', '--json'] };
     const detachedOut = await execFileAsync(detachedCmd.file, detachedCmd.args, {
       cwd: workDir,
       env: {
@@ -482,12 +310,18 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
           PATHEXT: process.env.PATHEXT,
           SystemRoot: process.env.SystemRoot,
         } : {}),
+        AAP_DATA_DIR: workDir,
         AAP_UPDATE_HOME: updateHome,
       },
       windowsHide: true,
     });
     const detachedJson = JSON.parse(detachedOut.stdout);
     assert.equal(detachedJson.activeUpdate.release, 'v1.0.2');
+
+    // 验证 state.json 已写入双版本信封并生成 .last-good
+    const stateRaw = JSON.parse(await readFile(join(updateHome, 'state.json'), 'utf8')) as { schemaVersion: number; minReaderVersion: number };
+    assert.equal(stateRaw.schemaVersion, 1);
+    assert.equal(stateRaw.minReaderVersion, 1);
 
     // 验证独立 CLI 垫片在存在 HTTP_PROXY 且 NO_PROXY 仅含 CIDR 127.0.0.0/8 时，仍能直连 127.0.0.1（不被 Node 26 undici 送进代理）
     const shimContent = await readFile(appliedV2.cliBinPath!, 'utf8');
@@ -651,7 +485,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     assert.equal(fallbackRes.token, 'good-oauth-token');
     assert.deepEqual(seenAuths, ['Bearer bad-pat-token', 'Bearer good-oauth-token']);
 
-    // 验证 aap trace list / analyze --source browser --json 可读取 Browser Use 的 time + errorSummary 字段
+    // 验证 aap trace list / analyze --source browser --json 可读取统一 ts + elapsedMs + errorSummary 契约
     const browserTracesDir = join(browserConfigDir, 'browser-recovery', 'traces');
     await mkdir(browserTracesDir, { recursive: true });
     await writeFile(join(browserTracesDir, 'index.jsonl'), [
@@ -661,7 +495,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
         tool: 'browser_task',
         ok: true,
         elapsedMs: 1200,
-        time: new Date().toISOString(),
+        ts: new Date().toISOString(),
       }),
       JSON.stringify({
         traceId: 'tr_demo_002',
@@ -670,13 +504,13 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
         elapsedMs: 850,
         errorCode: 'BROWSER_EXTRACT_FAILED',
         errorSummary: 'Browser went outside the site registered for this session',
-        time: new Date().toISOString(),
+        ts: new Date().toISOString(),
       }),
       JSON.stringify({
         traceId: 'tr_timeout', tool: 'browser_task', ok: false, elapsedMs: 150036,
         errorCode: 'TASK_TIMEOUT_OR_CANCELLED',
         errorSummary: 'Browser task cancelled or timed out (budget 150s, complexity=explicit)',
-        time: new Date().toISOString(),
+        ts: new Date().toISOString(),
       }),
     ].join('\n') + '\n');
     const traceIo = capture();
@@ -686,10 +520,10 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
       stderr: traceIo.stderr,
     });
     assert.equal(traceCode, 0, traceIo.err);
-    const traceJson = JSON.parse(traceIo.out) as { total: number; traces: Array<{ taskId: string; workflow: string; recordedAt: string }> };
+    const traceJson = JSON.parse(traceIo.out) as { total: number; traces: Array<{ traceId: string; domain: string; tool: string; recordedAt: string }> };
     assert.equal(traceJson.total, 3);
     assert.ok(traceJson.traces.every(t => t.recordedAt.length > 0));
-    assert.ok(traceJson.traces.some(t => t.taskId === 'tr_demo_001' && t.workflow === 'mcp:aap_browser_use:browser_task'));
+    assert.ok(traceJson.traces.some(t => t.traceId === 'tr_demo_001' && t.domain === 'browser' && t.tool === 'browser_task'));
 
     const analyzeIo = capture();
     const analyzeCode = await runCli(['trace', 'analyze', '--source', 'browser', '--days', '7', '--json'], {
@@ -698,9 +532,9 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
       stderr: analyzeIo.stderr,
     });
     assert.equal(analyzeCode, 0, analyzeIo.err);
-    const analyzeJson = JSON.parse(analyzeIo.out) as { totalTraces: number; delivered: number; failed: number; failureClusters: Array<{ category: string; sampleError: string }>; suggestedCommands: string[] };
+    const analyzeJson = JSON.parse(analyzeIo.out) as { totalTraces: number; succeeded: number; failed: number; failureClusters: Array<{ category: string; sampleError: string }>; suggestedCommands: string[] };
     assert.equal(analyzeJson.totalTraces, 3);
-    assert.equal(analyzeJson.delivered, 1);
+    assert.equal(analyzeJson.succeeded, 1);
     assert.equal(analyzeJson.failed, 2);
     assert.ok(analyzeJson.failureClusters.some(c => /BROWSER_EXTRACT_FAILED.*outside the site/.test(c.sampleError)));
     assert.equal(analyzeJson.failureClusters.find(c => c.sampleError.startsWith('TASK_TIMEOUT_OR_CANCELLED'))?.category, 'timeout');
@@ -858,6 +692,7 @@ test('local 热更新：--only mcp,extension 无需 dist/ 且同版本重复热�
 
     const env = {
       ...process.env,
+      AAP_DATA_DIR: workDir,
       AAP_UPDATE_HOME: updateHome,
       AAP_BROWSER_TASK_CONFIG: browserConfigFile,
       AAP_SKIP_GLOBAL_BIN: '1',

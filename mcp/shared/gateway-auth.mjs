@@ -12,7 +12,7 @@ const execFileAsync = promisify(execFile);
 export async function resolveSharedGatewayAuthToken({
   config = {},
   env = process.env,
-  envKeys = ['AAP_BROWSER_TASK_AUTH_TOKEN'],
+  envKeys = ['AAP_GATEWAY_AUTH_TOKEN'],
   signal,
   missingMessage = 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in local.json.',
   requireGatewayUrlForEmptyAuth = false,

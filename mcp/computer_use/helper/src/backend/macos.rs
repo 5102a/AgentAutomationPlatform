@@ -1545,6 +1545,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: None,
                 })
             }
@@ -1612,6 +1613,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: prev_cursor.map(|_| "cursor_restored".to_string()),
                 })
             }
@@ -1669,6 +1671,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: None,
                 })
             }
@@ -1704,6 +1707,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: None,
                 })
             }
@@ -1743,6 +1747,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: None,
                 })
             }
@@ -1765,7 +1770,28 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: Some(format!("pasted {} chars", text.chars().count())),
+                })
+            }
+            "clipboard_read" => {
+                let clip = read_clipboard().unwrap_or_default();
+                let chars = clip.chars().count();
+                Ok(ActionResult {
+                    action: action.to_string(),
+                    cursor: current_cursor_internal(),
+                    text: Some(clip),
+                    note: Some(format!("clipboard_chars:{chars}")),
+                })
+            }
+            "clipboard_write" => {
+                let text = params.text.unwrap_or_default();
+                write_clipboard(&text)?;
+                Ok(ActionResult {
+                    action: action.to_string(),
+                    cursor: current_cursor_internal(),
+                    text: None,
+                    note: Some(format!("clipboard_chars:{}", text.chars().count())),
                 })
             }
             "focus_app" | "open_app" => {
@@ -1812,6 +1838,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: Some(format!("activated {app_name}")),
                 })
             }
@@ -1942,7 +1969,7 @@ impl DesktopBackend for MacosBackend {
                 }
 
                 let node = found_node.ok_or_else(|| HelperError {
-                    code: "AX_ELEMENT_NOT_FOUND".to_string(),
+                    code: "A11Y_ELEMENT_NOT_FOUND".to_string(),
                     message: format!("Accessibility element {target_elem_id} was not found."),
                 })?;
 
@@ -1955,7 +1982,7 @@ impl DesktopBackend for MacosBackend {
                     drop(owned_holders);
                     if err != 0 {
                         return Err(HelperError {
-                            code: "AX_ACTION_UNSUPPORTED".to_string(),
+                            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
                             message: format!(
                                 "AXPress on {target_elem_id} returned AXError {err}; fallback to physical click."
                             ),
@@ -1965,6 +1992,7 @@ impl DesktopBackend for MacosBackend {
                     Ok(ActionResult {
                         action: action.to_string(),
                         cursor: current_cursor_internal(),
+                        text: None,
                         note: Some(format!("background AXPress on {target_elem_id}")),
                     })
                 } else {
@@ -1984,7 +2012,7 @@ impl DesktopBackend for MacosBackend {
                     drop(owned_holders);
                     if err != 0 {
                         return Err(HelperError {
-                            code: "AX_ACTION_UNSUPPORTED".to_string(),
+                            code: "A11Y_ACTION_UNSUPPORTED".to_string(),
                             message: format!(
                                 "AXSetValue on {target_elem_id} returned AXError {err}; fallback to physical input."
                             ),
@@ -1994,6 +2022,7 @@ impl DesktopBackend for MacosBackend {
                     Ok(ActionResult {
                         action: action.to_string(),
                         cursor: current_cursor_internal(),
+                        text: None,
                         note: Some(format!("background AXSetValue ({} chars) on {target_elem_id}", text.chars().count())),
                     })
                 }
@@ -2017,6 +2046,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: Some(format!("focused pid {pid} (native)")),
                 })
             }
@@ -2041,7 +2071,7 @@ impl DesktopBackend for MacosBackend {
                             stable_count = 0;
                         } else {
                             stable_count += 1;
-                            if (saw_change && stable_count >= 2) || (!saw_change && stable_count >= 2) {
+                            if stable_count >= 2 {
                                 break;
                             }
                         }
@@ -2052,6 +2082,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: Some(format!(
                         "settled={} waitedMs={} frames={} sawChange={}",
                         stable_count >= 2,
@@ -2067,6 +2098,7 @@ impl DesktopBackend for MacosBackend {
                 Ok(ActionResult {
                     action: action.to_string(),
                     cursor: current_cursor_internal(),
+                    text: None,
                     note: Some(format!("waited {ms}ms")),
                 })
             }

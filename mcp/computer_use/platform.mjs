@@ -1,8 +1,9 @@
 import { existsSync } from 'node:fs';
-import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveComputerConfigPath } from '../shared/aap-paths.mjs';
+import { readVersionedJson } from '../shared/atomic-fs.mjs';
 import { resolveSharedGatewayAuthToken } from '../shared/gateway-auth.mjs';
 
 export const DEFAULT_MODEL = 'deepseek-v4.1-flash';
@@ -10,47 +11,18 @@ export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18082/v1/messages';
 
 const MODULE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
-export function defaultConfigPaths(home = homedir()) {
-  return {
-    primary: path.join(home, '.local', 'share', 'aap', 'mcp', 'computer_use', 'local.json'),
-    browserFallback: path.join(home, '.local', 'share', 'aap', 'mcp', 'browser_task', 'local.json'),
-  };
-}
-
-async function readJsonOptional(filePath) {
-  try {
-    const raw = await readFile(filePath, 'utf8');
-    return JSON.parse(raw);
-  } catch (error) {
-    if (error?.code === 'ENOENT') return null;
-    throw error;
-  }
-}
-
 /**
  * 加载 computer_use 本地配置：
- * - 优先读取 AAP_COMPUTER_USE_CONFIG 或 ~/.local/share/aap/mcp/computer_use/local.json；
- * - 若不存在或缺少 gatewayUrl/credentialSettings，自动回退继承 browser_task/local.json 的网关与凭据；
+ * - 读取 AAP_COMPUTER_USE_CONFIG 或 <AAP_DATA_DIR>/mcp/computer_use/local.json（经 atomic-fs 版本化容错读）；
  * - 模型默认固定为 deepseek-v4.1-flash（可在 local.json 显式覆盖）。
  */
-export async function loadComputerConfig(env = process.env, home = homedir()) {
-  const paths = defaultConfigPaths(home);
-  const explicit = env.AAP_COMPUTER_USE_CONFIG?.trim();
-  const configFile = explicit || paths.primary;
-  const primary = await readJsonOptional(configFile);
-  const fallback = explicit ? null : await readJsonOptional(paths.browserFallback);
-  const merged = {
-    ...(fallback
-      ? {
-          gatewayUrl: fallback.gatewayUrl,
-          credentialSettings: fallback.credentialSettings,
-          gatewayAuthToken: fallback.gatewayAuthToken,
-          allowEmptyAuth: fallback.allowEmptyAuth,
-        }
-      : {}),
-    ...(primary ?? {}),
-  };
-
+export async function loadComputerConfig(env = process.env) {
+  const configFile = resolveComputerConfigPath(env);
+  const res = await readVersionedJson(configFile, { maxSupportedVersion: 1, fallbackLastGood: true });
+  if (!res.ok) {
+    throw new Error(`Invalid computer_use local.json (${res.code}): ${res.error}`);
+  }
+  const merged = res.data ?? {};
   const model = merged.model?.trim() || DEFAULT_MODEL;
   const route = merged.modelRoute?.trim() || model;
   const gatewayUrl = merged.gatewayUrl?.trim() || DEFAULT_GATEWAY_URL;
@@ -78,14 +50,14 @@ export async function resolveGatewayAuthToken(config, env = process.env, signal)
   return await resolveSharedGatewayAuthToken({
     config,
     env,
-    envKeys: ['AAP_COMPUTER_USE_AUTH_TOKEN', 'AAP_BROWSER_TASK_AUTH_TOKEN'],
+    envKeys: ['AAP_COMPUTER_USE_AUTH_TOKEN', 'AAP_GATEWAY_AUTH_TOKEN'],
     signal,
-    missingMessage: 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in local.json.',
+    missingMessage: 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in computer_use/local.json.',
   });
 }
 
 /**
- * 解析 Rust Desktop Helper 启动命令。
+ * 解析 Desktop Helper 启动命令（Windows 为 C# 助手，macOS 为 Rust 助手）。
  * 支持通过 AAP_COMPUTER_HELPER_BIN 注入自定义二进制或测试 Mock 脚本（.mjs/.js）。
  */
 export function resolveHelperCommand(config, env = process.env, platform = process.platform, exists = existsSync) {
@@ -99,13 +71,14 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
 
   const ext = platform === 'win32' ? '.exe' : '';
   const binName = `aap-desktop-helper${ext}`;
-  const candidates = [
-    path.join(MODULE_ROOT, 'bin', `${platform}-${process.arch}`, binName),
-    path.join(MODULE_ROOT, 'helper', 'target', 'release', binName),
-    path.join(MODULE_ROOT, 'helper', 'target', 'debug', binName),
-    ...(config?.stateDir ? [path.join(config.stateDir, 'bin', `${platform}-${process.arch}`, binName)] : []),
-    ...(platform === 'darwin' ? [path.join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName)] : []),
-  ];
+  const candidates = platform === 'win32'
+    ? [path.join(MODULE_ROOT, 'bin', `win32-${process.arch}`, binName)]
+    : [
+        path.join(MODULE_ROOT, 'bin', `${platform}-${process.arch}`, binName),
+        path.join(MODULE_ROOT, 'helper', 'target', 'release', binName),
+        path.join(MODULE_ROOT, 'helper', 'target', 'debug', binName),
+        ...(platform === 'darwin' ? [path.join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName)] : []),
+      ];
 
   for (const candidate of candidates) {
     if (exists(candidate)) {

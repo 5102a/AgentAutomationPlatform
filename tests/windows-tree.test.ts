@@ -82,9 +82,9 @@ setInterval(() => {}, 1000);
 test('tree-argv kills the whole grandchild tree on cancel', {
   skip: process.platform !== 'win32' ? 'tree-argv 只在 Windows Job Object 上生效' : false,
 }, async () => {
-  const pythonw = process.env.AAP_RSI_PYTHONW ?? '';
+  const pythonw = process.env.AAP_PYTHONW ?? '';
   assert.ok(isAbsolute(pythonw) && existsSync(pythonw),
-    '需要 AAP_RSI_PYTHONW 指向绝对 pythonw.exe');
+    '需要 AAP_PYTHONW 指向绝对 pythonw.exe');
   const folder = await mkdtemp(join(tmpdir(), 'aap-tree-'));
   const marker = join(folder, 'cancel');
   let pid: number | undefined;

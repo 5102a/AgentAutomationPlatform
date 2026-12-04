@@ -1177,11 +1177,11 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
     if (method === 'Target.attachedToTarget') {
       const { targetInfo, waitingForDebugger } = params;
       const type = targetInfo?.type;
-      const legacyLane = tab.laneHeaders && !tab.laneUrlPrefixes;
-      if (legacyLane && (!laneChildTypes.has(type) || typeof waitingForDebugger !== 'boolean')) break;
+      const unscopedLane = tab.laneHeaders && !tab.laneUrlPrefixes;
+      if (unscopedLane && (!laneChildTypes.has(type) || typeof waitingForDebugger !== 'boolean')) break;
       const child = { parent: sessionId };
       tab.children.set(params.sessionId, child);
-      if (legacyLane) {
+      if (unscopedLane) {
         const target = sessionTarget(tabId, params.sessionId);
         const resume = () => {
           if (tab.children.has(params.sessionId)) return chrome.debugger.sendCommand(target, 'Runtime.runIfWaitingForDebugger');

@@ -7,13 +7,28 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
 import {
+  resolveBrowserConfigPath,
+  resolveUpdateHome,
+} from './aap-home.ts';
+import {
   downloadAndVerifyAsset,
   fetchGitHubRelease,
   resolveGitHubTokenCandidates,
   type GitHubReleaseAsset,
 } from './github-release.ts';
+import {
+  loadSharedModule,
+  type AtomicFsModule,
+  type CrossProcessLeaseModule,
+} from './shared-loader.ts';
 
-export { fetchGitHubRelease, resolveGitHubTokenCandidates, type GitHubReleaseAsset };
+export {
+  fetchGitHubRelease,
+  resolveBrowserConfigPath,
+  resolveGitHubTokenCandidates,
+  resolveUpdateHome,
+  type GitHubReleaseAsset,
+};
 
 const exec = promisify(execFile);
 const DEFAULT_UPDATE_REPO = '5102a/AgentAutomationPlatform';
@@ -35,6 +50,7 @@ export interface ReleaseAssetEntry {
 
 export interface ReleaseManifest {
   readonly schemaVersion: 1;
+  readonly minReaderVersion?: number;
   readonly release: string;
   readonly gitSha: string;
   readonly createdAt: string;
@@ -43,7 +59,7 @@ export interface ReleaseManifest {
     readonly cli: ReleaseAssetEntry;
     readonly mcp: Readonly<Record<string, ReleaseAssetEntry>>;
     readonly extension: Readonly<Record<string, ReleaseAssetEntry>>;
-    readonly skill?: Readonly<Record<string, ReleaseAssetEntry>>;
+    readonly skill: Readonly<Record<string, ReleaseAssetEntry>>;
     readonly nativeHost: {
       readonly protocolVersion: number;
       readonly scriptSha256: string;
@@ -53,6 +69,7 @@ export interface ReleaseManifest {
 
 export interface UpdateState {
   readonly schemaVersion: 1;
+  readonly minReaderVersion: 1;
   readonly current: {
     readonly release: string;
     readonly gitSha: string;
@@ -65,7 +82,7 @@ export interface UpdateState {
       readonly cli: string;
       readonly mcp: Readonly<Record<string, string>>;
       readonly extension: Readonly<Record<string, string>>;
-      readonly skill?: Readonly<Record<string, string>>;
+      readonly skill: Readonly<Record<string, string>>;
       readonly nativeHostSha256: string;
     };
   };
@@ -165,18 +182,6 @@ export function resolveRepoRoot(env: NodeJS.ProcessEnv = process.env): string {
   return current;
 }
 
-export function resolveUpdateHome(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.AAP_UPDATE_HOME?.trim();
-  if (override) return resolve(override);
-  return join(homedir(), '.local', 'share', 'aap', 'updates');
-}
-
-export function resolveBrowserConfigPath(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.AAP_BROWSER_TASK_CONFIG?.trim();
-  if (override) return resolve(override);
-  return join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'local.json');
-}
-
 async function readJsonOptional<T>(filePath: string): Promise<T | null> {
   try {
     return JSON.parse(await readFile(filePath, 'utf8')) as T;
@@ -209,17 +214,37 @@ async function sha256NormalizedTextFile(filePath: string): Promise<string> {
   return createHash('sha256').update(text, 'utf8').digest('hex');
 }
 
-async function writeFileAtomic(filePath: string, content: string): Promise<void> {
-  await mkdir(dirname(filePath), { recursive: true });
-  const temp = `${filePath}.${process.pid}.${Date.now()}.tmp`;
-  await writeFile(temp, content, 'utf8');
-  const handle = await open(temp, 'r+');
-  try {
-    await handle.sync();
-  } finally {
-    await handle.close();
+async function readUpdateState(
+  updateHome: string,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<UpdateState | null> {
+  const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', env);
+  const res = await atomicFs.readVersionedJson<UpdateState>(join(updateHome, 'state.json'), {
+    maxSupportedVersion: 1,
+    fallbackLastGood: true,
+  });
+  if (!res.ok) {
+    if (res.code === 'SCHEMA_TOO_NEW') {
+      throw new Error(`state.json 版本过新（需要 reader >= v${res.minReaderVersion ?? '?'}）：${res.error}`);
+    }
+    return null;
   }
-  await rename(temp, filePath);
+  return res.data;
+}
+
+async function writeUpdateState(
+  updateHome: string,
+  nextState: UpdateState,
+  prevState: UpdateState | null,
+  env: NodeJS.ProcessEnv = process.env,
+): Promise<void> {
+  const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', env);
+  const merged = atomicFs.mergePreservingEnvelope(
+    prevState as Record<string, unknown> | null,
+    nextState as unknown as Record<string, unknown>,
+    { schemaVersion: 1, minReaderVersion: 1 },
+  );
+  await atomicFs.atomicWriteJson(join(updateHome, 'state.json'), merged, { backupLastGood: true });
 }
 
 async function appendHistory(updateHome: string, entry: Record<string, unknown>): Promise<void> {
@@ -261,7 +286,7 @@ export async function collectLocalVersions(options: {
   const repoRoot = resolve(options.repoRoot ?? resolveRepoRoot(env));
   const updateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
 
-  const state = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
+  const state = await readUpdateState(updateHome, env);
   const pkg = await readJsonOptional<{ version?: string }>(join(repoRoot, 'package.json'));
   const cliVersion = state?.current?.components.cli ?? pkg?.version ?? '0.0.0';
   let gitSha: string | null = state?.current?.gitSha ?? null;
@@ -282,11 +307,10 @@ export async function collectLocalVersions(options: {
     const manifest = await readJsonOptional<{ name?: string; version?: string; entry?: string }>(
       join(mcpDir, entry.name, 'mcp.json'),
     );
-    if (!manifest) continue;
-    const subPkg = await readJsonOptional<{ version?: string }>(join(mcpDir, entry.name, 'package.json'));
+    if (!manifest?.version) continue;
     const name = manifest.name ?? entry.name;
     mcp[name] = {
-      version: manifest.version ?? subPkg?.version ?? '0.0.0',
+      version: manifest.version,
       dir: entry.name,
       entry: manifest.entry ?? '',
     };
@@ -384,7 +408,7 @@ export async function resolveGitHubRepo(
     }
     return direct;
   }
-  const state = await readJsonOptional<UpdateState>(join(updateHome ?? resolveUpdateHome(env), 'state.json'));
+  const state = await readUpdateState(updateHome ?? resolveUpdateHome(env), env);
   if (state?.current?.repo) return state.current.repo;
   try {
     const { stdout } = await exec('git', ['remote', 'get-url', 'origin'], { cwd: repoRoot, windowsHide: true, timeout: 5000 });
@@ -445,7 +469,7 @@ export function planUpdate(
     }
   }
   if (selected.has('skill')) {
-    for (const [name, entry] of Object.entries(target.components.skill ?? {})) {
+    for (const [name, entry] of Object.entries(target.components.skill)) {
       const localSkill = local.skill[name];
       const currentVer = localSkill
         ? (localSkill.installedVersion ?? localSkill.repoVersion)
@@ -565,9 +589,10 @@ export async function switchPlatformAndInstallShim(
       ')',
       '',
     ].join('\r\n');
+    const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', env);
     const currentCmd = await readFile(cmdPath, 'utf8').catch(() => null);
     if (currentCmd !== cmdBody) {
-      await writeFileAtomic(cmdPath, cmdBody);
+      await atomicFs.atomicWriteText(cmdPath, cmdBody);
     }
     return { cliBinPath: cmdPath };
   }
@@ -583,9 +608,10 @@ export async function switchPlatformAndInstallShim(
     `exec ${shellQuote(nodeBin)} ${shellQuote(entryJs)} "$@"`,
     '',
   ].join('\n');
+  const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', env);
   const currentSh = await readFile(shPath, 'utf8').catch(() => null);
   if (currentSh !== shBody) {
-    await writeFileAtomic(shPath, shBody);
+    await atomicFs.atomicWriteText(shPath, shBody, { mode: 0o755 });
     await chmod(shPath, 0o755);
   }
 
@@ -600,9 +626,6 @@ export async function switchPlatformAndInstallShim(
       if (existing?.isSymbolicLink()) {
         const dest = await readlink(targetLink).catch(() => '');
         if (dest === shPath || dest.endsWith('/updates/bin/aap')) canReplace = true;
-      } else if (existing?.isFile()) {
-        const content = await readFile(targetLink, 'utf8').catch(() => '');
-        if (content.includes(CLI_SHIM_MARKER)) canReplace = true;
       }
       if (canReplace) {
         const tmp = `${targetLink}.tmp-${process.pid}-${Date.now()}`;
@@ -677,16 +700,18 @@ export async function syncCurrentMcpTree(
   updateHome: string,
   snapshotDir: string,
   meta: { readonly release: string; readonly gitSha: string },
+  env: NodeJS.ProcessEnv = process.env,
 ): Promise<{ readonly currentMcpDir: string; readonly syncedDirs: readonly string[]; readonly generationFile: string } | null> {
   const snapMcpBase = join(snapshotDir, 'mcp');
   const pkgEntries = await readdir(snapMcpBase, { withFileTypes: true }).catch(() => []);
   const pkgDirs = pkgEntries.filter(entry => entry.isDirectory()).map(entry => entry.name).sort();
   if (pkgDirs.length === 0) return null;
 
+  const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', env);
   const currentMcpDir = join(updateHome, 'current', 'mcp');
   await mkdir(currentMcpDir, { recursive: true });
 
-  // 1. 同步共享入口文件与 shared/ 目录（取快照内首个完整 MCP 包的共享层）
+  // 1. 原子同步共享入口文件与 shared/ 目录（取快照内首个完整 MCP 包的共享层）
   let sharedSynced = false;
   const syncedDirs: string[] = [];
   for (const pkgName of pkgDirs) {
@@ -697,7 +722,8 @@ export async function syncCurrentMcpTree(
       for (const fileName of MCP_SHARED_ROOT_FILES) {
         const srcFile = join(pkgMcpRoot, fileName);
         if (await pathExists(srcFile)) {
-          await cp(srcFile, join(currentMcpDir, fileName), { dereference: false });
+          const body = await readFile(srcFile, 'utf8');
+          await atomicFs.atomicWriteText(join(currentMcpDir, fileName), body);
         }
       }
       const srcSharedDir = join(pkgMcpRoot, 'shared');
@@ -722,14 +748,17 @@ export async function syncCurrentMcpTree(
 
   // 3. 原子写入版本代次标记，通知已运行的 MCP Supervisor 无感热重载
   const generationFile = join(currentMcpDir, '.generation');
-  await writeFileAtomic(
+  await atomicFs.atomicWriteJson(
     generationFile,
-    `${JSON.stringify({
+    {
+      schemaVersion: 1,
+      minReaderVersion: 1,
       release: meta.release,
       gitSha: meta.gitSha,
       generation: randomUUID(),
       updatedAt: new Date().toISOString(),
-    }, null, 2)}\n`,
+    },
+    { backupLastGood: false },
   );
 
   return { currentMcpDir, syncedDirs, generationFile };
@@ -889,6 +918,7 @@ export async function checkUpdate(options: {
     }
     targetManifest = {
       schemaVersion: 1,
+      minReaderVersion: 1,
       release: `v${local.cli.version}`,
       gitSha: local.cli.gitSha ?? '0'.repeat(40),
       createdAt: new Date().toISOString(),
@@ -904,7 +934,7 @@ export async function checkUpdate(options: {
             sha256: '',
           },
         },
-        ...(Object.keys(localSkillEntries).length > 0 ? { skill: localSkillEntries } : {}),
+        skill: localSkillEntries,
         nativeHost: {
           protocolVersion: local.nativeHost.protocolVersion,
           scriptSha256: local.nativeHost.scriptSha256 ?? '',
@@ -981,12 +1011,13 @@ export async function applyUpdate(options: {
     bundleSourceDir = dirname(manifestFile);
   } else {
     if (!options.dryRun && !options.skipBuild && selected.has('cli')) {
-      if (process.platform === 'win32') {
-        const comspec = env.ComSpec || process.env.ComSpec || 'cmd.exe';
-        await exec(comspec, ['/d', '/c', 'pnpm', 'build'], { cwd: repoRoot, env, windowsHide: true, timeout: 180000 });
-      } else {
-        await exec('pnpm', ['build'], { cwd: repoRoot, env, windowsHide: true, timeout: 180000 });
-      }
+      const tscBin = join(repoRoot, 'node_modules', 'typescript', 'bin', 'tsc');
+      await exec(process.execPath, [tscBin, '--build', 'tsconfig.build.json'], {
+        cwd: repoRoot,
+        env,
+        windowsHide: true,
+        timeout: 180000,
+      });
     }
     const bundleMod = await import(pathToFileURL(join(repoRoot, 'scripts', 'aap-bundle.mjs')).href) as {
       packBundle(opts: { root: string; outDir: string; releaseTag?: string; only?: readonly string[] }): Promise<{ manifest: ReleaseManifest }>;
@@ -1036,36 +1067,15 @@ export async function applyUpdate(options: {
     };
   }
 
-  const updateLockPath = join(updateHome, '.update.lock');
-  await mkdir(updateHome, { recursive: true });
-  const lockToken = randomUUID();
-  let updateLockAcquired = false;
-  for (let attempt = 0; attempt < 2; attempt += 1) {
-    try {
-      const fh = await open(updateLockPath, 'wx', 0o600);
-      try {
-        await fh.writeFile(JSON.stringify({ token: lockToken, pid: process.pid, acquiredAt: Date.now(), expiresAt: Date.now() + 10 * 60_000 }), 'utf8');
-      } finally {
-        await fh.close();
-      }
-      updateLockAcquired = true;
-      break;
-    } catch (lockErr) {
-      const code = lockErr && typeof lockErr === 'object' && 'code' in lockErr ? (lockErr as { code?: string }).code : '';
-      if (code !== 'EEXIST') throw lockErr;
-      const existing = await readJsonOptional<{ pid?: number; expiresAt?: number }>(updateLockPath);
-      const expired = !existing || (typeof existing.expiresAt === 'number' && Date.now() > existing.expiresAt);
-      let alive = false;
-      if (typeof existing?.pid === 'number' && existing.pid > 0) {
-        try { process.kill(existing.pid, 0); alive = true; } catch (e) { alive = (e as { code?: string })?.code === 'EPERM'; }
-      }
-      if ((expired || !alive) && attempt === 0) {
-        await rm(updateLockPath, { force: true }).catch(() => {});
-        continue;
-      }
-      throw new Error(`已有另一个 aap update 进程正在运行（pid=${existing?.pid ?? 'unknown'}，锁：${updateLockPath}），请稍后重试。`);
-    }
-  }
+  const leaseMod = await loadSharedModule<CrossProcessLeaseModule>('cross-process-lease.mjs', env);
+  const updateLease = await leaseMod.acquireCrossProcessLease({
+    scope: 'update',
+    key: 'lifecycle',
+    purpose: `apply:${targetManifest.release}`,
+    ttlMs: 10 * 60_000,
+    waitTimeoutMs: 0,
+    env,
+  });
 
   const stagingSnapshot = join(updateHome, 'snapshots', `.staging-${targetManifest.release}-${process.pid}-${Date.now()}`);
   const archivesDir = join(stagingSnapshot, 'archives');
@@ -1154,7 +1164,7 @@ export async function applyUpdate(options: {
     // 3.5 同步 AAP 产品使用指南 Skill 到固定目录并软链至各 Agent 全局 skills 目录
     const skillLinks: string[] = [];
     if (selected.has('skill')) {
-      for (const name of Object.keys(targetManifest.components.skill ?? {})) {
+      for (const name of Object.keys(targetManifest.components.skill)) {
         const snapSkillDir = join(snapshotDir, 'skills', name);
         if (!await pathExists(snapSkillDir)) continue;
         const currentSkillDir = join(updateHome, 'skills', name, 'current');
@@ -1173,10 +1183,10 @@ export async function applyUpdate(options: {
         const snapCatalog = join(snapshotDir, 'mcp', name, 'mcp', 'catalog.mjs');
         if (!await pathExists(snapCatalog)) continue;
         const catalog = await import(`${pathToFileURL(snapCatalog).href}?v=${Date.now()}-${name}`) as {
-          list(): Promise<Array<{ name: string; supported: boolean }>>;
+          list(): Promise<Array<{ name: string; supported: boolean; defaultInstall?: boolean }>>;
           install(servers: readonly unknown[], client: string | undefined, env: NodeJS.ProcessEnv): Promise<unknown>;
         };
-        const available = (await catalog.list()).filter(item => item.supported);
+        const available = (await catalog.list()).filter(item => item.supported && item.defaultInstall !== false);
         if (available.length > 0) {
           await catalog.install(available, undefined, env);
         }
@@ -1186,7 +1196,7 @@ export async function applyUpdate(options: {
       const syncedMcp = await syncCurrentMcpTree(updateHome, snapshotDir, {
         release: targetManifest.release,
         gitSha: targetManifest.gitSha,
-      });
+      }, env);
       if (syncedMcp) {
         mcpCurrentDir = syncedMcp.currentMcpDir;
       }
@@ -1199,44 +1209,34 @@ export async function applyUpdate(options: {
           : join(repoRoot, 'mcp', 'catalog.mjs');
         if (await pathExists(catalogFile)) {
           const catalog = await import(`${pathToFileURL(catalogFile).href}?reg=${Date.now()}`) as {
-            list(): Promise<Array<{ name: string; supported: boolean }>>;
+            list(): Promise<Array<{ name: string; supported: boolean; defaultInstall?: boolean }>>;
             install(servers: readonly unknown[], client: string | undefined, env: NodeJS.ProcessEnv): Promise<unknown>;
           };
-          const available = (await catalog.list()).filter(item => item.supported);
+          const available = (await catalog.list()).filter(item => item.supported && item.defaultInstall !== false);
           if (available.length === 0) {
             throw new Error(`未能从 ${catalogFile} 发现任何当前平台支持的 MCP，无法刷新客户端配置。`);
           }
           await catalog.install(available, options.client, env);
         }
       }
-      manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热切换至最新版；旧版直连会话可重连一次以启用热重载。');
+      manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热切换至最新版。');
     }
 
-    // 5. 按需更新 Native Messaging Host 注册（优先指向固定 updates/current/mcp 路径）
+    // 5. 按需更新 Native Messaging Host 注册（固定指向 updates/current/mcp 路径）
     let nativeHostUpdated = false;
     if (selected.has('native-host')) {
       const nativePlan = plan.find(item => item.component === 'native-host');
       const currentNativeSetup = join(updateHome, 'current', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
-      const snapshotSetup = join(snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
       const setupScript = await pathExists(currentNativeSetup)
         ? currentNativeSetup
-        : await pathExists(snapshotSetup)
-          ? snapshotSetup
-          : join(repoRoot, 'mcp/browser_task/setup-stagehand-native.mjs');
+        : join(repoRoot, 'mcp/browser_task/setup-stagehand-native.mjs');
       const browserConfig = resolveBrowserConfigPath(env);
       const nativeHostDir = join(dirname(browserConfig), 'stagehand-native-host');
       const launcherFile = join(nativeHostDir, 'launcher.txt');
       const launcherText = await readFile(launcherFile, 'utf8').catch(() => '');
       const expectedCurrentPrefix = join(updateHome, 'current', 'mcp', 'browser_task');
       const needsSwitchToCurrent = await pathExists(currentNativeSetup) && !launcherText.includes(expectedCurrentPrefix);
-      // POSIX 旧版 launcher.sh 缺少 [ -z "$NODE" ] 守卫，会导致 /usr/bin/node 覆盖首选新版 node；检测到时自动重写修复。
-      const launcherShText = process.platform !== 'win32'
-        ? await readFile(join(nativeHostDir, 'launcher.sh'), 'utf8').catch(() => '')
-        : '';
-      const needsPosixLauncherFix = process.platform !== 'win32'
-        && Boolean(launcherShText)
-        && !launcherShText.includes('[ -z "$NODE" ] && [ -x ');
-      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitchToCurrent || needsPosixLauncherFix) && await pathExists(setupScript) && await pathExists(browserConfig)) {
+      if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitchToCurrent) && await pathExists(setupScript) && await pathExists(browserConfig)) {
         await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env, windowsHide: true, timeout: 30000 });
         applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
         nativeHostUpdated = true;
@@ -1262,8 +1262,8 @@ export async function applyUpdate(options: {
       }
     }
 
-    // 6. 原子写入 state.json 与审计历史
-    const prevState = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
+    // 6. 原子写入双版本信封 state.json 与审计历史
+    const prevState = await readUpdateState(updateHome, env);
     const nextCurrent: UpdateState['current'] = {
       release: targetManifest.release,
       gitSha: targetManifest.gitSha,
@@ -1276,14 +1276,13 @@ export async function applyUpdate(options: {
         cli: targetManifest.components.cli.version,
         mcp: Object.fromEntries(Object.entries(targetManifest.components.mcp).map(([k, v]) => [k, v.version])),
         extension: Object.fromEntries(Object.entries(targetManifest.components.extension).map(([k, v]) => [k, v.version])),
-        ...(targetManifest.components.skill
-          ? { skill: Object.fromEntries(Object.entries(targetManifest.components.skill).map(([k, v]) => [k, v.version])) }
-          : {}),
+        skill: Object.fromEntries(Object.entries(targetManifest.components.skill).map(([k, v]) => [k, v.version])),
         nativeHostSha256: targetManifest.components.nativeHost.scriptSha256,
       },
     };
     const nextState: UpdateState = {
       schemaVersion: 1,
+      minReaderVersion: 1,
       current: nextCurrent,
       ...(prevState?.current && prevState.current.release !== nextCurrent.release
         ? { previous: prevState.current }
@@ -1291,7 +1290,7 @@ export async function applyUpdate(options: {
           ? { previous: prevState.previous }
           : {}),
     };
-    await writeFileAtomic(join(updateHome, 'state.json'), `${JSON.stringify(nextState, null, 2)}\n`);
+    await writeUpdateState(updateHome, nextState, prevState, env);
     await appendHistory(updateHome, {
       event: 'update.applied',
       source,
@@ -1327,12 +1326,7 @@ export async function applyUpdate(options: {
     await rm(stagingSnapshot, { recursive: true, force: true }).catch(() => {});
     throw error;
   } finally {
-    if (updateLockAcquired) {
-      const cur = await readJsonOptional<{ token?: string }>(updateLockPath);
-      if (cur?.token === lockToken) {
-        await rm(updateLockPath, { force: true }).catch(() => {});
-      }
-    }
+    await updateLease.release().catch(() => {});
     if (bundleSourceDir && bundleSourceDir.includes('.staging-bundle')) {
       await rm(bundleSourceDir, { recursive: true, force: true }).catch(() => {});
     }
@@ -1347,113 +1341,126 @@ export async function rollbackUpdate(options: {
 } = {}): Promise<UpdateRollbackResult> {
   const env = options.env ?? process.env;
   const updateHome = resolve(options.updateHome ?? resolveUpdateHome(env));
-  const state = await readJsonOptional<UpdateState>(join(updateHome, 'state.json'));
-  if (!state?.current) throw new Error('尚未记录任何已激活的更新快照，无法回滚。');
-
-  let target: UpdateState['current'] | undefined;
-  if (options.toRelease) {
-    const dir = join(updateHome, 'snapshots', options.toRelease);
-    const manifest = await readJsonOptional<ReleaseManifest>(join(dir, 'release-manifest.json'));
-    if (!manifest) throw new Error(`找不到可回滚的快照：${options.toRelease}`);
-    target = {
-      release: manifest.release,
-      gitSha: manifest.gitSha,
-      source: state.current.source,
-      updatedAt: new Date().toISOString(),
-      snapshotDir: dir,
-      components: {
-        cli: manifest.components.cli.version,
-        mcp: Object.fromEntries(Object.entries(manifest.components.mcp).map(([k, v]) => [k, v.version])),
-        extension: Object.fromEntries(Object.entries(manifest.components.extension).map(([k, v]) => [k, v.version])),
-        nativeHostSha256: manifest.components.nativeHost.scriptSha256,
-      },
-    };
-  } else {
-    target = state.previous;
-  }
-  if (!target) throw new Error('没有上一版本快照可供回滚。');
-  if (!await pathExists(join(target.snapshotDir, 'release-manifest.json'))) {
-    throw new Error(`回滚目标快照已缺失或损坏：${target.snapshotDir}`);
-  }
-
-  const extensionCurrentDir = join(updateHome, 'extensions', 'stagehand', 'current');
-  const extSnapshot = join(target.snapshotDir, 'extensions', 'stagehand');
-  let cliBinPath: string | undefined;
-  let extensionReloads: readonly ExtensionReloadAttempt[] = [];
-  const manualActions: string[] = [];
-
-  if (await pathExists(join(target.snapshotDir, 'platform', 'dist', 'cli', 'index.js'))) {
-    const shim = await switchPlatformAndInstallShim(updateHome, target.snapshotDir, env);
-    cliBinPath = shim.cliBinPath;
-  }
-
-  let extensionRolledBack = false;
-  if (await pathExists(extSnapshot)) {
-    await syncDirectoryAtomic(extSnapshot, extensionCurrentDir);
-    extensionRolledBack = true;
-  }
-  const skillSnapshotBase = join(target.snapshotDir, 'skills');
-  const skillEntries = await readdir(skillSnapshotBase, { withFileTypes: true }).catch(() => []);
-  for (const entry of skillEntries) {
-    if (!entry.isDirectory()) continue;
-    const currentSkillDir = join(updateHome, 'skills', entry.name, 'current');
-    await syncDirectoryAtomic(join(skillSnapshotBase, entry.name), currentSkillDir);
-    await linkGlobalSkillDirs(entry.name, currentSkillDir, env);
-  }
-  let mcpCurrentDir: string | undefined;
-  const syncedMcp = await syncCurrentMcpTree(updateHome, target.snapshotDir, {
-    release: target.release,
-    gitSha: target.gitSha,
+  const leaseMod = await loadSharedModule<CrossProcessLeaseModule>('cross-process-lease.mjs', env);
+  const rollbackLease = await leaseMod.acquireCrossProcessLease({
+    scope: 'update',
+    key: 'lifecycle',
+    purpose: `rollback:${options.toRelease ?? 'previous'}`,
+    ttlMs: 10 * 60_000,
+    waitTimeoutMs: 0,
+    env,
   });
-  if (syncedMcp) {
-    mcpCurrentDir = syncedMcp.currentMcpDir;
-  }
 
-  const currentNativeSetup = join(updateHome, 'current', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
-  const targetNativeSetup = await pathExists(currentNativeSetup)
-    ? currentNativeSetup
-    : join(target.snapshotDir, 'mcp', 'aap_browser_use', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
-  const browserConfig = resolveBrowserConfigPath(env);
-  let nativeHostSetupRan = false;
-  if (await pathExists(targetNativeSetup) && await pathExists(browserConfig)) {
-    nativeHostSetupRan = await exec(process.execPath, [targetNativeSetup, '--all'], { cwd: dirname(targetNativeSetup), env, windowsHide: true, timeout: 30000 })
-      .then(() => true, () => false);
-  }
-  if (extensionRolledBack || nativeHostSetupRan) {
-    extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, {
-      updateHome,
-      skipRegister: nativeHostSetupRan,
-      forceReloadExtension: extensionRolledBack,
-    });
-    if (extensionRolledBack && (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded))) {
-      manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
+  try {
+    const state = await readUpdateState(updateHome, env);
+    if (!state?.current) throw new Error('尚未记录任何已激活的更新快照，无法回滚。');
+
+    let target: UpdateState['current'] | undefined;
+    if (options.toRelease) {
+      const dir = join(updateHome, 'snapshots', options.toRelease);
+      const manifest = await readJsonOptional<ReleaseManifest>(join(dir, 'release-manifest.json'));
+      if (!manifest) throw new Error(`找不到可回滚的快照：${options.toRelease}`);
+      target = {
+        release: manifest.release,
+        gitSha: manifest.gitSha,
+        source: state.current.source,
+        updatedAt: new Date().toISOString(),
+        snapshotDir: dir,
+        components: {
+          cli: manifest.components.cli.version,
+          mcp: Object.fromEntries(Object.entries(manifest.components.mcp).map(([k, v]) => [k, v.version])),
+          extension: Object.fromEntries(Object.entries(manifest.components.extension).map(([k, v]) => [k, v.version])),
+          skill: Object.fromEntries(Object.entries(manifest.components.skill).map(([k, v]) => [k, v.version])),
+          nativeHostSha256: manifest.components.nativeHost.scriptSha256,
+        },
+      };
+    } else {
+      target = state.previous;
     }
+    if (!target) throw new Error('没有上一版本快照可供回滚。');
+    if (!await pathExists(join(target.snapshotDir, 'release-manifest.json'))) {
+      throw new Error(`回滚目标快照已缺失或损坏：${target.snapshotDir}`);
+    }
+
+    const extensionCurrentDir = join(updateHome, 'extensions', 'stagehand', 'current');
+    const extSnapshot = join(target.snapshotDir, 'extensions', 'stagehand');
+    let cliBinPath: string | undefined;
+    let extensionReloads: readonly ExtensionReloadAttempt[] = [];
+    const manualActions: string[] = [];
+
+    if (await pathExists(join(target.snapshotDir, 'platform', 'dist', 'cli', 'index.js'))) {
+      const shim = await switchPlatformAndInstallShim(updateHome, target.snapshotDir, env);
+      cliBinPath = shim.cliBinPath;
+    }
+
+    let extensionRolledBack = false;
+    if (await pathExists(extSnapshot)) {
+      await syncDirectoryAtomic(extSnapshot, extensionCurrentDir);
+      extensionRolledBack = true;
+    }
+    const skillSnapshotBase = join(target.snapshotDir, 'skills');
+    const skillEntries = await readdir(skillSnapshotBase, { withFileTypes: true }).catch(() => []);
+    for (const entry of skillEntries) {
+      if (!entry.isDirectory()) continue;
+      const currentSkillDir = join(updateHome, 'skills', entry.name, 'current');
+      await syncDirectoryAtomic(join(skillSnapshotBase, entry.name), currentSkillDir);
+      await linkGlobalSkillDirs(entry.name, currentSkillDir, env);
+    }
+    let mcpCurrentDir: string | undefined;
+    const syncedMcp = await syncCurrentMcpTree(updateHome, target.snapshotDir, {
+      release: target.release,
+      gitSha: target.gitSha,
+    }, env);
+    if (syncedMcp) {
+      mcpCurrentDir = syncedMcp.currentMcpDir;
+    }
+
+    const currentNativeSetup = join(updateHome, 'current', 'mcp', 'browser_task', 'setup-stagehand-native.mjs');
+    const browserConfig = resolveBrowserConfigPath(env);
+    let nativeHostSetupRan = false;
+    if (await pathExists(currentNativeSetup) && await pathExists(browserConfig)) {
+      nativeHostSetupRan = await exec(process.execPath, [currentNativeSetup, '--all'], { cwd: dirname(currentNativeSetup), env, windowsHide: true, timeout: 30000 })
+        .then(() => true, () => false);
+    }
+    if (extensionRolledBack || nativeHostSetupRan) {
+      extensionReloads = await triggerExtensionReloads(env, options.fetchImpl, {
+        updateHome,
+        skipRegister: nativeHostSetupRan,
+        forceReloadExtension: extensionRolledBack,
+      });
+      if (extensionRolledBack && (extensionReloads.length === 0 || extensionReloads.some(item => !item.reloaded))) {
+        manualActions.push(`Chrome 扩展已回滚至 ${target.release}（${extensionCurrentDir}），如未自动重载请在 chrome://extensions 刷新。`);
+      }
+    }
+    manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热回滚至目标版本。');
+
+    const nextState: UpdateState = {
+      schemaVersion: 1,
+      minReaderVersion: 1,
+      current: { ...target, ...(cliBinPath ? { cliBinPath } : {}), updatedAt: new Date().toISOString() },
+      previous: state.current,
+    };
+    await writeUpdateState(updateHome, nextState, state, env);
+    await appendHistory(updateHome, {
+      event: 'update.rolled_back',
+      fromRelease: state.current.release,
+      toRelease: target.release,
+    });
+
+    return {
+      ok: true,
+      fromRelease: state.current.release,
+      toRelease: target.release,
+      snapshotDir: target.snapshotDir,
+      extensionCurrentDir,
+      ...(mcpCurrentDir ? { mcpCurrentDir } : {}),
+      ...(cliBinPath ? { cliBinPath } : {}),
+      extensionReloads,
+      manualActions,
+    };
+  } finally {
+    await rollbackLease.release().catch(() => {});
   }
-  manualActions.push('已通过 AAP Supervisor 连接的 MCP 将在空闲时自动热回滚至目标版本；旧版直连会话请重连一次。');
-
-  const nextState: UpdateState = {
-    schemaVersion: 1,
-    current: { ...target, ...(cliBinPath ? { cliBinPath } : {}), updatedAt: new Date().toISOString() },
-    previous: state.current,
-  };
-  await writeFileAtomic(join(updateHome, 'state.json'), `${JSON.stringify(nextState, null, 2)}\n`);
-  await appendHistory(updateHome, {
-    event: 'update.rolled_back',
-    fromRelease: state.current.release,
-    toRelease: target.release,
-  });
-
-  return {
-    ok: true,
-    fromRelease: state.current.release,
-    toRelease: target.release,
-    snapshotDir: target.snapshotDir,
-    extensionCurrentDir,
-    ...(mcpCurrentDir ? { mcpCurrentDir } : {}),
-    ...(cliBinPath ? { cliBinPath } : {}),
-    extensionReloads,
-    manualActions,
-  };
 }
 
 /**

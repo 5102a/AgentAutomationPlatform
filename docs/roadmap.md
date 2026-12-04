@@ -1,54 +1,21 @@
-# 历史路线与当前差距
+# 当前路线与演进目标
 
-[知识库入口](README.md) · [原始方案全文](history/original-plan.md) · [现行架构](architecture.md) · [目标中态规划（M1–M3）](midstate-plan.md) · [M2 详细设计](m2-plan.md) · [M3 详细设计](m3-plan.md) · [M4（v13）详细设计](m4-plan.md) · [M5（v14）详细设计](m5-plan.md) · [M6（前端重设计）详细设计](m6-uig-plan.md) · [发布验收证据](history/releases.md)
+[知识库入口](README.md) · [现行架构](architecture.md) · [工程 Harness 与上下文地图](harness.md) · [操作手册](operations.md)
 
-## 最初的方向
+AAP 聚焦 **Personal Agent 物理外骨骼** 定位：空闲态零常驻后台服务、顶层零第三方运行时依赖，以极简信任根与高可靠双肢体（Browser Use + Computer Use）服务任意 MCP 宿主 Agent。
 
-一个入口表达任务目标，每单由一个主 Agent 对交付负责，组织按树分层，跨任务按依赖图调度。任务共享状态外置，领域保留受理权。生产按批准的 SOP 运行。RSI 从 Trace 提炼案例并分别对执行平台和 UIG 进行迭代。原方案选择 ACP 作为试点，同时考虑其他数据管线与平台自身优化。
+## 当前已落地的核心基线
 
-## 已完成的八阶段
-
-| 阶段 | 主要目标 | 实际阶段验收 |
+| 能力域 | 现行实现 | 验收口径 |
 | --- | --- | --- |
-| 1 | 持久化任务清单、依赖、基线、回执和重启续跑 | `9e1f3f0` |
-| 2 | 跨任务依赖、动态委派和租约恢复 | `0bcf46b5` |
-| 3 | T3、Herdr、本地执行适配与 DeepSeek 路由 | `28398f5` |
-| 4 | 预算、授权、撤权、幂等和对账 | `24bd1b5` |
-| 5 | 真实 Trace、隔离开发、可信评测和绑定回执 | `848c79d` |
-| 6 | ACP 与非 ACP 的 SDK 交付 | `b13ea23` |
-| 7 | 工作台、SDK、观测和隔离数据库恢复 | `ae1b5f3` |
-| 8 | 不可变发行、在途回滚和总验收 | `8256136` |
+| **统一外骨骼 Hub 与热重载监督** | [mcp/hub.mjs](../mcp/hub.mjs)（10 核心工具 / `<4KB` Schema）与 [mcp/supervisor.mjs](../mcp/supervisor.mjs)（零断连热切 + 崩溃自动拉黑回滚） | `mcp/shared/exoskeleton.test.mjs`、`mcp/supervisor.test.mjs` |
+| **四原语分治存储底座** | `state/aap.db` 单文件 SQLite WAL（≤5 表，Browser/Desktop 副作用写账本与 HITL 审批统一落库）、OS 跨进程文件租约锁、双版本信封原子写 JSON、分片 JSONL + 滚动 GC | `mcp/shared/shared.test.mjs`、`aap doctor --fix --gc` |
+| **Browser Use（真实登录态 + 隔离无头）** | [mcp/browser_task/](../mcp/browser_task/mcp.json)（MV3 Chrome 扩展、Native Host、65 题分层 Benchmark、泳道头与接口 Mock） | `pnpm run test:mcp-unit`、`pnpm run test:browser-mcp` |
+| **Computer Use（原生桌面控制）** | [mcp/computer_use/](../mcp/computer_use/mcp.json)（Windows C# / macOS Rust Helper、65 题原生 Benchmark、焦点锁与敏感窗口护栏） | `pnpm run test:computer-mcp` |
+| **极简本机 CLI 与统一热更新** | [src/cli/index.ts](../src/cli/index.ts)（`mcp` / `doctor` / `update` / `recipe` / `trace` / `version`）与 [scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs) | `pnpm test`、`pnpm run check:harness` |
 
-所有阶段状态及实际检查见[结构化回执](evidence/2026-11-21.json)。这些是已登记阶段的通过证据。原始 v2 的完整能力仍以对应实现和验证为准。
+## 下阶段演进重点
 
-## 当前形态与差距
-
-<!-- docs:archived-design -->
-
-> **状态：前半部分是历史路线记录，后半部分是本轮裁剪后的真实差距。** M1–M7 的双通道不可变上线、UIG 独立发版、多版本并行开发与集成合流、分级自动放行、领域插件与锦标赛都是**当时**的事实，对应代码已随 `975bc96` 移除。当前形态与替代入口见[知识库入口的现状说明](README.md)与[已移除子系统对照表](architecture.md#已移除子系统与保留的迁移)。
-
-| 能力 | 当前可用（本仓库代码） | 缺口与待办 |
-| --- | --- | --- |
-| 通用目标与新领域 | 任务内核、目标快照、工作流发现（6 个内置工作流）、ACP 短片与 JSONL 汇总两条已验证工作流、`local.llm-brief.v1` 受控 LLM 摘要 | 业务 Task-Agent 子轨（business-track.ts（已移除））尚未接入服务装配；更多领域能力登记与长期生产验证 |
-| 动态 Agent 组织 | 跨任务依赖、委派、幂等、Worker 租约、共享上下文两级围栏、人工审批门禁、`agent.lead-orchestrate.v1` 树状编排、动态组队路由与精准下游重跑 | 多单耦合并发与审批休眠恢复需要更多长期压测；组织形态仍是单机 |
-| 受控研发自举（M3） | `agent.code-worktree.v1` 隔离工作树编码、`agent.code-review.v1` 只读交叉评审、`mergeVerifiedCommits` 带回滚合流、`lead` 层自举核验与限次返工 | 真实自举试跑的记录分散在历史回执里；自举闭环用例（self-hosting.test.ts（已移除））依赖真实 git 与绝对程序路径，需要在干净环境稳定复现 |
-| RSI 策略与治理 | 四作用域策略与 TCB 清单、仓库外四层盲测、统计门禁与 Compute-Matching、反作弊审计、Meta-Loop、v17 治理账本与人工审批 | 本地默认关闭（`AAP_RSI_ENABLED` 未开）；`uig` / `business` 两轨没有自动盲测沙箱，只能人工评审 |
-| 外部副作用 | 账本四步状态机、审批前置、Git 裸仓与 HMAC Webhook 两个真实权威适配器（默认 `dry-run`） | 撤权、异常超时与终态对账需要在更多真实端点上长期实测 |
-| 观测与接入 | `aap` CLI（含 `status` 终端 DAG 与 `--watch`）、`@aap/sdk` 全量控制面、`/observability` 与 `/version` 只读投影 | 没有图形界面；CLI 短 ID 可按前缀查历史任务，状态看板仍限制展示条数 |
-| 发布与恢复 | 不可变发行 `pack` / `verify` / `activate` / `rollback`、备份与恢复、迁移摘要不可变 | 多机分布式 Worker、高可用 PostgreSQL 与零停机跨版本迁移仍属目标架构 |
-
-## 历史阶段记录（对照用）
-
-各阶段的落地设计、实际落地对照与验收门禁保留在归档文档里，正文路径按当时状态保存：
-
-- M2（v11）：[详细设计](m2-plan.md)
-- M3（v12）：[详细设计](m3-plan.md)
-- M4（v13）：[详细设计](m4-plan.md)
-- M5（v14）：[详细设计](m5-plan.md)
-- M6（前端重设计）：[详细设计](m6-uig-plan.md)
-- 每个阶段的实际上线探测、发行摘要与回滚预检：[发布验收证据](history/releases.md)
-- 结构化回执：[evidence/2026-11-21.json](evidence/2026-11-21.json)
-
-**共有的裁剪结论**：`975bc96` 一次性移除了 UIG、多版本并行开发与隔离预览、集成合流、分级自动放行、领域插件注册中心与并发档位/锦标赛；迁移 `013` / `015` / `016` 按只追加契约保留，表结构保留但无读写方；退役的 advisory lock `92614012` / `92614014` 不得重新分配。
-
-按可验证的目标推进。可复用同一任务内核、持久化契约及追踪，再为新能力补齐独立验收样本。
+1. **配方飞轮深化（L2 → L1 自动沉淀）**：扩充 `aap recipe compile-from-trace` 对跨页 Browser 与复杂 Desktop 轨迹的参数化提取与断言生成，降低高频重复任务对视觉模型的依赖。
+2. **三端真机对等验收**：在 Windows 全绿基线上，持续补齐 macOS（Rust Helper 窗口管理/标注）与 Linux（X11/Wayland AT-SPI 后端及无头浏览器扩展重载）的真机回归回执。
+3. **真实 Trace 驱动的持续可靠性收敛**：依托 `aap trace analyze --by-version --json` 持续按版本追踪失败根因簇与 P95 延迟，用混沌单测固化每一类真实故障修复。

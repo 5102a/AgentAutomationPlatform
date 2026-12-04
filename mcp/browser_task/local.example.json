@@ -1,6 +1,6 @@
 {
-  "credentialSettings": "C:/Users/<user>/.claude/opendesign-go/settings.json",
-  "claudeExecutable": "C:/path/to/claude.exe",
+  "gatewayUrl": "http://127.0.0.1:18082/v1/messages",
+  "credentialSettings": "C:/Users/<user>/.local/share/aap/mcp/browser_task/secrets/gateway.json",
   "pythonw": "C:/path/to/pythonw.exe",
   "chromeExecutable": "C:/Program Files/Google/Chrome/Application/chrome.exe",
   "browserProviders": [],

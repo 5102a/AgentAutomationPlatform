@@ -12,15 +12,12 @@ import { extensionIdFromManifestKey } from './stagehand-native-state.mjs';
 
 const TEST_MANIFEST_KEY = 'MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAmx7emTTWwfAVg7WIbdLUBMhaHsofJsbdYS1aZnT5AOKVb9ARKMy54P9ikAo3MDX9DRfnPW1+NoqX6/Gu/pQ8qe4X27P0PaDUjMY2fC/E1P2Mu6CadQbRShomNNTYj/YjVgPeH28s5Us0wHnBIjmlwJwaTyv4kQ9HYwwyq+FvSeqi403Q9bJVT+tQxAN6wtV9XTs+nJ2MYvP//bj50kwWRWK44RK4O/iRFVUAzxN+xxycuySw0HWA+Y/Bd/SttTUe/Y9Vye2Bkt7qLVtmYzor9azYjnMgslnlWdJoAARcH4JuUO2al+5VnARrFk+q6gtKa8B+MwJOymerl7rlV6OJEQIDAQAB';
 
-test('resolveUpdateExtensionDir honors AAP_UPDATE_HOME, AAP_DATA_DIR, and AAP_HOME', () => {
+test('resolveUpdateExtensionDir honors AAP_UPDATE_HOME and AAP_DATA_DIR', () => {
   const fromUpdateHome = resolveUpdateExtensionDir({ AAP_UPDATE_HOME: '/tmp/custom-updates' });
   assert.equal(fromUpdateHome, path.join(path.resolve('/tmp/custom-updates'), 'extensions', 'stagehand', 'current'));
 
   const fromDataDir = resolveUpdateExtensionDir({ AAP_DATA_DIR: '/tmp/custom-aap-data' });
   assert.equal(fromDataDir, path.join(path.resolve('/tmp/custom-aap-data'), 'updates', 'extensions', 'stagehand', 'current'));
-
-  const fromAapHome = resolveUpdateExtensionDir({ AAP_HOME: '/tmp/custom-aap-home' });
-  assert.equal(fromAapHome, path.join(path.resolve('/tmp/custom-aap-home'), 'updates', 'extensions', 'stagehand', 'current'));
 });
 
 test('invalidateStaleExtensionServiceWorker clears stale Service Worker cache on upgrade while preserving cookies and pairing storage', async t => {

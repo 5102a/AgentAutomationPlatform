@@ -10,6 +10,7 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { resolveAapUpdateHome, resolveBrowserConfigPath } from '../shared/aap-paths.mjs';
 import { resolveDefaultChrome, resolveSafeTmpDir } from './platform.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
 import { extensionIdFromManifestKey, nativeFiles, nativeHostName, posixNativeMessagingDirs, readState, writeState } from './stagehand-native-state.mjs';
@@ -24,9 +25,7 @@ function resolveRoot() {
 }
 
 function resolveConfigFile(env = process.env) {
-  return path.resolve(
-    env.AAP_BROWSER_TASK_CONFIG || path.join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'local.json'),
-  );
+  return resolveBrowserConfigPath(env);
 }
 
 function resolveProfilesRoot(configFile) {
@@ -119,15 +118,7 @@ function parseCliArgs(argv) {
 }
 
 export function resolveUpdateExtensionDir(env = process.env) {
-  const updateHome = env.AAP_UPDATE_HOME?.trim();
-  if (updateHome) {
-    return path.join(path.resolve(updateHome), 'extensions', 'stagehand', 'current');
-  }
-  const aapHome = env.AAP_DATA_DIR?.trim() || env.AAP_HOME?.trim();
-  if (aapHome) {
-    return path.join(path.resolve(aapHome), 'updates', 'extensions', 'stagehand', 'current');
-  }
-  return path.join(homedir(), '.local', 'share', 'aap', 'updates', 'extensions', 'stagehand', 'current');
+  return path.join(resolveAapUpdateHome(env), 'extensions', 'stagehand', 'current');
 }
 
 /**
@@ -566,7 +557,7 @@ async function importProfileCookies(configFile, provider, rawCookies, { replace 
         await session.page.sendCDP('Network.setCookies', { cookies: batch });
         imported += batch.length;
       } catch {
-        // 批量遇到个别异常 Cookie 或旧扩展未放行 Network.setCookies 时逐条降级 Network.setCookie
+        // 批量遇到个别异常 Cookie 时逐条降级 Network.setCookie 容错
         for (const cookie of batch) {
           const ok = await session.page.sendCDP('Network.setCookie', cookie).then(() => true, () => false);
           if (ok) imported += 1;

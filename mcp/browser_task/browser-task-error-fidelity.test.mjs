@@ -26,8 +26,8 @@ test('catch 块接收 error 参数，而不是直接丢掉', () => {
 });
 
 test('分类依据来自原始错误内容', () => {
-  assert.match(source, /looksLikeJournal/, '应当按错误内容判断是不是日志问题');
-  assert.match(source, /journal\|ledger\|recovery state/i, '日志类错误的判定模式必须存在');
+  assert.match(source, /looksLikeStateStore/, '应当按错误内容判断是不是状态存储/锁问题');
+  assert.match(source, /sqlite\|state\.\?kernel\|lease\|recovery state/i, '存储类错误的判定模式必须存在');
 });
 
 test('非日志错误保留原始信息并交回 agent 重试', () => {

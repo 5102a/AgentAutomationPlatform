@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdir, open, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import {
+  HUMAN_INTERRUPT_THRESHOLD_PX,
   checkWindowGuard,
   detectHumanTakeover,
   findOwnedForegroundWindow,
@@ -21,14 +22,6 @@ import {
   pruneMessageImages,
 } from './vlm-client.mjs';
 import { encodeDesktopRecording, normalizeDesktopRecordVideo } from './video-recorder.mjs';
-
-export {
-  INTERNAL_DESKTOP_TOOLS,
-  MAX_RETAINED_IMAGES,
-  buildDesktopSystemPrompt,
-  pruneMessageImages,
-  resolveAdaptiveCaptureSpec,
-};
 
 function matchesResult(a11y, { text, title }) {
   // Windows clips at 120 code units; macOS uses a trailing ellipsis for clipped text.
@@ -150,15 +143,9 @@ export async function runDesktopAgentTask({
   timeoutMs = 90_000,
   screenshotDir,
   recordVideo = null,
-  ablation = {},
   signal,
   onProgress,
 }) {
-  const optOcr = ablation.ocr !== false;
-  const optPruneOcrText = ablation.pruneOcrText !== false;
-  const optGrid = ablation.grid !== false;
-  const optBatch = ablation.batch !== false;
-
   const recConfig = normalizeDesktopRecordVideo(
     recordVideo,
     path.join(config.stateDir || path.dirname(config.screenshotRoot), 'recordings'),
@@ -201,9 +188,6 @@ export async function runDesktopAgentTask({
   }
   if (!recConfig) {
     activeTools = activeTools.filter(t => t.name !== 'recording');
-  }
-  if (!optBatch) {
-    activeTools = activeTools.filter(t => t.name !== 'act_batch');
   }
 
   let expectedCursor = null;
@@ -313,13 +297,12 @@ export async function runDesktopAgentTask({
     return encoded;
   };
 
-  const NARRATE_A11Y_ACTIONS = new Set(['ax_press', 'ax_toggle', 'ax_set_value', 'ax_select', 'ax_expand', 'ax_collapse', 'ax_focus']);
+  const NARRATE_A11Y_ACTIONS = new Set(['ax_press', 'ax_set_value']);
   const NARRATE_PHYSICAL_ACTIONS = new Set(['click', 'double_click', 'right_click', 'type_text', 'drag', 'drag_path', 'hotkey', 'key_hold']);
   let narrateStepSeq = 0;
   const NARRATE_VERBS = {
     click: '点击', double_click: '双击', right_click: '右键点击', type_text: '输入', drag: '拖动', drag_path: '绘制',
-    hotkey: '按键', key_hold: '按住', ax_press: '点击', ax_toggle: '勾选/切换', ax_set_value: '填写',
-    ax_select: '选择', ax_expand: '展开', ax_collapse: '收起', ax_focus: '聚焦',
+    hotkey: '按键', key_hold: '按住', ax_press: '点击', ax_set_value: '填写',
   };
   /**
    * Narrate 模式：在每个可操作步骤前，把目标元素放大高亮到桌面浮层，并让该帧进入录屏。
@@ -456,9 +439,9 @@ export async function runDesktopAgentTask({
     const targetDispId = overrideDisplayId ?? effectiveDisplayId ?? matchedWin?.displayId;
     const ext = spec.format === 'png' ? 'png' : 'jpg';
     const shotPath = path.join(screenshotDir || config.screenshotRoot, `${trace.id}-${tag}.${ext}`);
-    const needOcr = optOcr && groundingMode !== 'a11y' && !region
+    const needOcr = groundingMode !== 'a11y' && !region
       && (groundingMode === 'vision' || groundingMode === 'hybrid' || (a11y?.elements?.length ?? 0) < 5);
-    const drawGrid = optGrid && spec.drawGrid;
+    const drawGrid = spec.drawGrid;
     const gridDivisions = drawGrid ? spec.gridDivisions : 0;
     const capStart = performance.now();
     let cap;
@@ -584,7 +567,7 @@ export async function runDesktopAgentTask({
           await trace.record('action', { step: stepNum, action: 'ax_press', elementId: actInput.elementId, targeting: 'a11y_id', durationMs, background: true });
           return res;
         } catch (axErr) {
-          if (!['AX_ACTION_UNSUPPORTED', 'AX_ELEMENT_NOT_FOUND', 'A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
+          if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
           await trace.record('ax_fallback_physical', { step: stepNum, elementId: actInput.elementId, reason: axErr.message });
         }
       }
@@ -677,7 +660,7 @@ export async function runDesktopAgentTask({
           await trace.record('action', { step: stepNum, targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams), background: true });
           return res;
         } catch (axErr) {
-          if (!['AX_ACTION_UNSUPPORTED', 'AX_ELEMENT_NOT_FOUND', 'A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
+          if (!['A11Y_ACTION_UNSUPPORTED', 'A11Y_ELEMENT_NOT_FOUND'].includes(axErr?.code)) throw axErr;
           await trace.record('ax_fallback_physical', { step: stepNum, elementId: actInput.elementId, reason: axErr.message });
         }
       }
@@ -976,7 +959,7 @@ export async function runDesktopAgentTask({
   while (stepCount <= maxSteps) {
     deadline.throwIfAborted();
     const verificationOnly = stepCount === maxSteps;
-    const prunedMessages = pruneMessageImages(messages, MAX_RETAINED_IMAGES, { compactText: optPruneOcrText });
+    const prunedMessages = pruneMessageImages(messages, MAX_RETAINED_IMAGES, { compactText: true });
     modelRequests += 1;
     const reqStart = performance.now();
     const { body } = await callMessagesApi({
@@ -1081,7 +1064,7 @@ export async function runDesktopAgentTask({
             });
           }
           if (!background && expectedCursor && preActionWinSnap?.cursor && call.name !== 'clipboard') {
-            const takeover = detectHumanTakeover(expectedCursor, preActionWinSnap.cursor, 40);
+            const takeover = detectHumanTakeover(expectedCursor, preActionWinSnap.cursor, HUMAN_INTERRUPT_THRESHOLD_PX);
             if (takeover) {
               const msg = `Human mouse movement detected (${takeover.distancePx}px away from expected cursor). Yielding control immediately.`;
               await trace.record('human_takeover', { distancePx: takeover.distancePx, expectedCursor, actualCursor: preActionWinSnap.cursor });

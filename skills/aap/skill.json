@@ -1,5 +1,5 @@
 {
   "name": "aap",
-  "version": "1.9.7",
-  "description": "AAP（Agent Automation Platform）产品使用指南：三权分立并发交付工作流与持久化合流队列、动态运行槽位池、Browser Use 与 Computer Use MCP 精准路由、热重载与并发/防重放、AAP CLI 工作流管理与跨端 Trace/Doctor 诊断、以及跨机器一键热更新与回滚。"
+  "version": "1.9.8",
+  "description": "AAP（Personal Agent 物理外骨骼）产品使用指南：真实登录态 Browser Use、原生桌面 Computer Use、精简统一 Hub（mcp/hub.mjs）、确定性配方（aap recipe）、跨进程租约锁与安全人机接力、跨端 Trace/Doctor 诊断，以及跨机器一键热更新与回滚。"
 }

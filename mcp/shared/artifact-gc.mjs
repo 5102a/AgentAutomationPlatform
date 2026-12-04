@@ -1,6 +1,34 @@
 import { readdir, readFile, rm, stat } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { atomicWriteText } from './atomic-fs.mjs';
+
+/**
+ * 生成 Browser / Desktop 共用的默认滚动 GC 目标配置（单一权威来源，供 doctor 与两端 MCP 复用）。
+ */
+export function buildDefaultGcTargets({ browserRoot, computerRoot, includeTmp = false } = {}) {
+  const targets = [];
+  if (browserRoot) {
+    targets.push(
+      { dir: path.join(browserRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
+      { dir: path.join(browserRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
+      { dir: path.join(browserRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
+      { dir: path.join(browserRoot, 'browser-recovery', 'traces'), extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+    );
+  }
+  if (computerRoot) {
+    targets.push(
+      { dir: path.join(computerRoot, 'screenshots'), extensions: ['.png', '.jpg', '.jpeg'], maxAgeMs: 7 * 24 * 3600 * 1000, maxBytes: 300 * 1024 * 1024 },
+      { dir: path.join(computerRoot, 'recordings'), prefixes: ['.frames-'], maxAgeMs: 6 * 3600 * 1000 },
+      { dir: path.join(computerRoot, 'recordings'), extensions: ['.mp4', '.webm', '.html'], maxAgeMs: 14 * 24 * 3600 * 1000, maxBytes: 1024 * 1024 * 1024 },
+      { dir: path.join(computerRoot, 'traces'), extensions: ['.jsonl'], excludeNames: ['index.jsonl'], maxAgeMs: 14 * 24 * 3600 * 1000, maxFiles: 500, maxBytes: 200 * 1024 * 1024 },
+    );
+  }
+  if (includeTmp) {
+    targets.push({ dir: tmpdir(), prefixes: ['local-browser-task-'], maxAgeMs: 6 * 3600 * 1000 });
+  }
+  return targets;
+}
 
 async function estimateEntryBytes(fullPath, info) {
   if (!info.isDirectory()) return info.size || 0;

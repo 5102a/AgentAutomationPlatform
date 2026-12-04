@@ -1,1 +1,1 @@
-await import('./server.mjs?names=canonical');
+import './server.mjs';

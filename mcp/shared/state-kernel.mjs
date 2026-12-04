@@ -1,20 +1,15 @@
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, renameSync } from 'node:fs';
-import { homedir } from 'node:os';
+import { appendFileSync, mkdirSync, renameSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { resolveAapStateDbPath } from './aap-paths.mjs';
 
 export const STATE_KERNEL_SCHEMA_VERSION = 1;
 export const STATE_KERNEL_MIN_READER_VERSION = 1;
 export const MAX_KERNEL_TABLES = 5;
 export const RECIPE_CIRCUIT_BREAKER_THRESHOLD = 3;
 
-export function resolveStateDbPath(env = process.env) {
-  const override = env.AAP_STATE_DB?.trim();
-  if (override) return override === ':memory:' ? ':memory:' : path.resolve(override);
-  const dataDir = env.AAP_DATA_DIR?.trim() || env.AAP_HOME?.trim() || path.join(homedir(), '.local', 'share', 'aap');
-  return path.join(path.resolve(dataDir), 'state', 'aap.db');
-}
+export const resolveStateDbPath = resolveAapStateDbPath;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS operations (
@@ -96,7 +91,7 @@ const DEFAULT_POLICIES = [
   },
 ];
 
-function quarantineCorruptDb(dbPath) {
+function quarantineCorruptDb(dbPath, reason = 'corrupt_sqlite') {
   if (!dbPath || dbPath === ':memory:') return null;
   const stamp = new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15) + 'Z';
   const baseTarget = `${dbPath}.corrupt.${stamp}`;
@@ -105,6 +100,10 @@ function quarantineCorruptDb(dbPath) {
       renameSync(`${dbPath}${suffix}`, `${baseTarget}${suffix}`);
     } catch {}
   }
+  try {
+    const logPath = path.join(path.dirname(dbPath), '.quarantine.jsonl');
+    appendFileSync(logPath, `${JSON.stringify({ ts: new Date().toISOString(), original: dbPath, quarantined: baseTarget, reason })}\n`, 'utf8');
+  } catch {}
   return baseTarget;
 }
 
@@ -127,7 +126,7 @@ function openSqliteSafely(dbPath) {
   } catch (err) {
     try { db?.close(); } catch {}
     if (dbPath === ':memory:') throw err;
-    quarantineCorruptDb(dbPath);
+    quarantineCorruptDb(dbPath, String(err?.message || err));
     recoveredFromCorruption = true;
     db = new DatabaseSync(dbPath);
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
@@ -202,7 +201,7 @@ export function compileRecipeFromTraceEvents(events, { domain = 'desktop' } = {}
       if (ev.useScanCode === true) step.useScanCode = true;
       if (ev.appName) step.appName = ev.appName;
       if (action === 'type_text') step.text = '{{text}}';
-      if (action === 'ax_set_value') step.value = '{{value}}';
+      if (action === 'ax_set_value') step.text = '{{value}}';
       steps.push(step);
     }
   } else {
@@ -240,7 +239,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       if (existing.binding_hash && bindingHash && existing.binding_hash !== bindingHash) {
         return { ok: false, code: 'OPERATION_BINDING_MISMATCH', operation: formatOp(existing) };
       }
-      if (existing.state === 'dispatching' || existing.effect === 'unknown') {
+      if (existing.state === 'dispatching' || existing.state === 'cleanup_unverified' || existing.effect === 'unknown') {
         return { ok: false, code: 'RECONCILIATION_REQUIRED', operation: formatOp(existing) };
       }
       if (existing.state === 'applied' || existing.effect === 'applied') {
@@ -268,6 +267,26 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       traceId || existing.trace_id,
       JSON.stringify(lateReplies),
       existing.created_at,
+      now,
+    );
+    return formatOp(stmtGetOp.get(operationId));
+  }
+
+  function upsertOperation({ operationId, domain, target = '', bindingHash = '', state, effect, traceId = '', lateReply = null }) {
+    const existing = stmtGetOp.get(operationId);
+    const lateReplies = existing ? JSON.parse(existing.late_replies_json || '[]') : [];
+    if (lateReply) lateReplies.push({ ts: new Date().toISOString(), ...lateReply });
+    const now = Date.now();
+    stmtUpsertOp.run(
+      operationId,
+      existing?.domain || domain,
+      target || existing?.target || '',
+      bindingHash || existing?.binding_hash || '',
+      state ?? existing?.state ?? 'reserved',
+      effect ?? existing?.effect ?? 'not_dispatched',
+      traceId || existing?.trace_id || '',
+      JSON.stringify(lateReplies),
+      existing?.created_at ?? now,
       now,
     );
     return formatOp(stmtGetOp.get(operationId));
@@ -508,6 +527,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     recoveredFromCorruption,
     reserveOperation,
     transitionOperation,
+    upsertOperation,
     getOperation,
     issueApproval,
     decideApproval,

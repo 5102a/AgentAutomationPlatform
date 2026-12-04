@@ -1,59 +1,15 @@
-import { readFile } from 'node:fs/promises';
-import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { dirname, join } from 'node:path';
+import { resolveBrowserConfigPath, resolveComputerConfigPath } from '../aap-home.ts';
 import { CliUsageError, flagEnum, flagString, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
+import {
+  loadSharedModule,
+  type AtomicFsModule,
+  type StateKernelModule,
+} from '../shared-loader.ts';
 
-interface KernelModule {
-  openStateKernel(opts?: { env?: NodeJS.ProcessEnv }): {
-    listRecipes(opts?: { domain?: string }): Array<{
-      name: string;
-      domain: string;
-      description: string;
-      version: number;
-      successCount: number;
-      failureStreak: number;
-      disabled: boolean;
-      steps: unknown[];
-    }>;
-    getRecipe(name: string): Record<string, unknown> | null;
-    saveRecipe(input: {
-      name: string;
-      domain: string;
-      description?: string;
-      steps: unknown[];
-      paramsSchema?: Record<string, unknown>;
-      assertions?: unknown[];
-    }): Record<string, unknown>;
-    deleteRecipe(name: string): boolean;
-    listPolicyRules(opts?: { domain?: string }): Array<{
-      ruleId: string;
-      domain: string;
-      matchPattern: string;
-      action: string;
-      riskLevel: string;
-      description: string;
-    }>;
-    close(): void;
-  };
-  compileRecipeFromTraceEvents(events: unknown[], opts?: { domain?: string }): unknown[];
-}
-
-async function loadKernelModule(): Promise<KernelModule> {
-  const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(here, '..', '..', '..', 'mcp', 'shared', 'state-kernel.mjs'),
-    join(homedir(), '.local', 'share', 'aap', 'updates', 'current', 'mcp', 'shared', 'state-kernel.mjs'),
-  ];
-  for (const file of candidates) {
-    try {
-      return await import(pathToFileURL(file).href) as KernelModule;
-    } catch {}
-  }
-  throw new Error('找不到 mcp/shared/state-kernel.mjs，请先执行 aap update --source local 同步共享层。');
-}
+const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 
 export async function runRecipeCommand(
   ctx: CliContext,
@@ -62,7 +18,7 @@ export async function runRecipeCommand(
   args: ParsedArgs,
 ): Promise<number> {
   const sub = action ?? 'list';
-  const mod = await loadKernelModule();
+  const mod = await loadSharedModule<StateKernelModule>('state-kernel.mjs', ctx.env);
   const kernel = mod.openStateKernel({ env: ctx.env });
   try {
     if (sub === 'list') {
@@ -124,12 +80,14 @@ export async function runRecipeCommand(
       if (!traceId || !name) {
         throw new CliUsageError('用法：aap recipe compile-from-trace <traceId> --name <recipeName> [--domain desktop|browser]');
       }
-      const dataDir = ctx.env.AAP_DATA_DIR?.trim() || ctx.env.AAP_HOME?.trim() || join(homedir(), '.local', 'share', 'aap');
+      if (!VALID_TRACE_ID.test(traceId)) {
+        throw new CliUsageError(`非法的 traceId：${traceId}`);
+      }
       const traceFile = domain === 'desktop'
-        ? join(dataDir, 'mcp', 'computer_use', 'traces', `${traceId}.jsonl`)
-        : join(dataDir, 'mcp', 'browser_task', 'browser-recovery', 'traces', `${traceId}.jsonl`);
-      const raw = await readFile(traceFile, 'utf8');
-      const events = raw.split(/\r?\n/).filter(Boolean).map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+        ? join(dirname(resolveComputerConfigPath(ctx.env)), 'traces', `${traceId}.jsonl`)
+        : join(dirname(resolveBrowserConfigPath(ctx.env)), 'browser-recovery', 'traces', `${traceId}.jsonl`);
+      const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', ctx.env);
+      const { entries: events } = await atomicFs.readJsonlTolerant(traceFile);
       const steps = mod.compileRecipeFromTraceEvents(events, { domain });
       if (steps.length === 0) {
         throw new CliUsageError(`Trace ${traceId} 中未提取到可回放的确定性步骤。`);
@@ -139,7 +97,7 @@ export async function runRecipeCommand(
       return EXIT_OK;
     }
 
-    if (sub === 'remove' || sub === 'delete') {
+    if (sub === 'remove') {
       const name = rest[0]?.trim();
       if (!name) throw new CliUsageError('用法：aap recipe remove <name>');
       const deleted = kernel.deleteRecipe(name);

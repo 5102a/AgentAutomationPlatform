@@ -17,4 +17,4 @@ childProcess.spawn = (command, args, options) => {
 syncBuiltinESMExports();
 await (process.argv.includes('--aap-read-only')
   ? import('./browser-read-only.mjs')
-  : process.env.BROWSER_TASK_EXISTING ? import('./paired-browser.mjs') : import('./stagehand/facade/stdio-server.js'));
+  : import('./stagehand/facade/stdio-server.js'));

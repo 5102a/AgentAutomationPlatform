@@ -1,134 +1,19 @@
 import { StagehandClientCreateConfigSchema } from "@browserbasehq/stagehand";
-import { RUN_OPTIONS } from "./contract.js";
-export class StagehandFacadeConfigError extends Error {
-    name = "StagehandFacadeConfigError";
-}
-export const DEFAULT_BROWSERBASE_SESSION_TIMEOUT_SECONDS = 3600;
-export const MAX_BROWSERBASE_SESSION_TIMEOUT_SECONDS = 21_600;
+
 export function stagehandFacadeConfigFromEnv(env = process.env) {
-    const browserbaseApiKey = nonEmpty(env.BROWSERBASE_API_KEY);
-    const browserbaseProjectId = nonEmpty(env.BROWSERBASE_PROJECT_ID);
-    const requestedBrowser = nonEmpty(env.STAGEHAND_BROWSER);
-    if (requestedBrowser && requestedBrowser !== "local" && requestedBrowser !== "browserbase") {
-        throw new StagehandFacadeConfigError('STAGEHAND_BROWSER must be either "local" or "browserbase".');
-    }
-    const browserType = requestedBrowser ?? (browserbaseApiKey ? "browserbase" : "local");
-    if (browserType === "browserbase" && !browserbaseApiKey) {
-        throw new StagehandFacadeConfigError('BROWSERBASE_API_KEY is required when STAGEHAND_BROWSER="browserbase".');
-    }
-    const browserbaseOptions = browserType === "browserbase" ? {
-        timeout: browserbaseSessionTimeoutSeconds(env.STAGEHAND_BROWSERBASE_SESSION_TIMEOUT_SECONDS),
-        proxies: booleanEnv(env.STAGEHAND_BROWSERBASE_PROXIES, "STAGEHAND_BROWSERBASE_PROXIES"),
-        verified: booleanEnv(env.STAGEHAND_BROWSERBASE_VERIFIED, "STAGEHAND_BROWSERBASE_VERIFIED")
-    } : undefined;
-    const extensionId = nonEmpty(env.STAGEHAND_BROWSERBASE_EXTENSION_ID);
-    const explicitModelName = nonEmpty(env.STAGEHAND_MODEL_NAME);
-    const explicitModelApiKey = nonEmpty(env.STAGEHAND_MODEL_API_KEY);
-    if (explicitModelApiKey && !explicitModelName) {
-        throw new StagehandFacadeConfigError("STAGEHAND_MODEL_NAME is required when STAGEHAND_MODEL_API_KEY is set.");
-    }
-    const inferredGoogleKey = providerApiKey("google", env);
-    const modelName = explicitModelName ?? (inferredGoogleKey ? "google/gemini-3.8-flash" : undefined);
-    const modelProvider = modelName ? providerName(modelName) : undefined;
-    const modelApiKey = explicitModelApiKey ?? providerApiKey(modelProvider, env);
-    const parsed = StagehandClientCreateConfigSchema.safeParse({
-        logging: {
-            level: "off"
-        },
-        ...modelName ? {
-            model: {
-                modelName,
-                ...modelApiKey ? {
-                    apiKey: modelApiKey
-                } : {},
-                ...modelProvider === "anthropic" ? {
-                    headers: {
-                        "anthropic-dangerous-direct-browser-access": "true"
-                    }
-                } : {}
-            }
-        } : {}
-    });
-    if (!parsed.success) {
-        throw new StagehandFacadeConfigError(`Unsupported STAGEHAND_MODEL_NAME "${modelName}": ${parsed.error.issues[0]?.message ?? "invalid model configuration"}`);
-    }
-    const stagehand = parsed.data;
-    const quietWait = booleanEnv(env.STAGEHAND_FACADE_QUIET_WAIT, "STAGEHAND_FACADE_QUIET_WAIT") ?? RUN_OPTIONS.quietWait.default;
-    const artifactRoot = nonEmpty(env.STAGEHAND_FACADE_ARTIFACT_ROOT);
-    return {
-        browser: browserType === "browserbase" ? {
-            type: "browserbase",
-            launchOptions: {
-                apiKey: browserbaseApiKey,
-                ...browserbaseProjectId ? {
-                    projectId: browserbaseProjectId
-                } : {},
-                timeout: browserbaseOptions.timeout,
-                keepAlive: true,
-                ...browserbaseOptions.proxies !== undefined ? {
-                    proxies: browserbaseOptions.proxies
-                } : {},
-                ...browserbaseOptions.verified !== undefined ? {
-                    browserSettings: {
-                        verified: browserbaseOptions.verified
-                    }
-                } : {},
-                ...extensionId !== undefined ? {
-                    extensionId
-                } : {}
-            }
-        } : {
-            type: "local",
-            launchOptions: {
-                headless: process.env.BROWSER_TASK_VISIBLE !== "1",
-                keepAlive: process.env.BROWSER_TASK_KEEP_OPEN === "1",
-                executablePath: process.env.BENCH_CHROME,
-                userDataDir: process.env.BENCH_CHROME_DATA
-            }
-        },
-        stagehand,
-        quietWait,
-        ...artifactRoot !== undefined ? {
-            artifactRoot
-        } : {}
-    };
-}
-function browserbaseSessionTimeoutSeconds(raw) {
-    const value = nonEmpty(raw);
-    if (value === undefined) return DEFAULT_BROWSERBASE_SESSION_TIMEOUT_SECONDS;
-    const parsed = Number(value);
-    if (!/^\d+$/u.test(value) || !Number.isSafeInteger(parsed) || parsed < 60 || parsed > MAX_BROWSERBASE_SESSION_TIMEOUT_SECONDS) {
-        throw new StagehandFacadeConfigError(`STAGEHAND_BROWSERBASE_SESSION_TIMEOUT_SECONDS must be an integer between 60 and ${MAX_BROWSERBASE_SESSION_TIMEOUT_SECONDS} seconds (got "${value}").`);
-    }
-    return parsed;
-}
-function nonEmpty(value) {
-    const trimmed = value?.trim();
-    return trimmed ? trimmed : undefined;
-}
-function providerName(modelName) {
-    return modelName.split("/", 1)[0] ?? "";
-}
-function providerApiKey(provider, env) {
-    switch(provider){
-        case "google":
-            return nonEmpty(env.GOOGLE_GENERATIVE_AI_API_KEY) ?? nonEmpty(env.GEMINI_API_KEY) ?? nonEmpty(env.GOOGLE_API_KEY);
-        case "openai":
-            return nonEmpty(env.OPENAI_API_KEY);
-        case "anthropic":
-            return nonEmpty(env.ANTHROPIC_API_KEY);
-        case "groq":
-            return nonEmpty(env.GROQ_API_KEY);
-        case "cerebras":
-            return nonEmpty(env.CEREBRAS_API_KEY);
-        default:
-            return undefined;
-    }
-}
-function booleanEnv(value, name) {
-    const trimmed = value?.trim().toLowerCase();
-    if (!trimmed) return undefined;
-    if (trimmed === "1" || trimmed === "true" || trimmed === "yes" || trimmed === "on") return true;
-    if (trimmed === "0" || trimmed === "false" || trimmed === "no" || trimmed === "off") return false;
-    throw new StagehandFacadeConfigError(`${name} must be a boolean (got "${value}").`);
+  const parsed = StagehandClientCreateConfigSchema.parse({
+    logging: { level: "off" },
+  });
+  return {
+    browser: {
+      type: "local",
+      launchOptions: {
+        headless: true,
+        keepAlive: false,
+        executablePath: env.BENCH_CHROME,
+        userDataDir: env.BENCH_CHROME_DATA,
+      },
+    },
+    stagehand: parsed,
+  };
 }

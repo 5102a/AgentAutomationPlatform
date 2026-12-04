@@ -320,9 +320,8 @@ export function synthesizeReadReplicaResults(jobs) {
   };
 }
 
-export function readReplicaConflicts({ visible, foreground, keepOpen, guideMode, recordVideo, downloadDir }) {
+export function readReplicaConflicts({ foreground, keepOpen, guideMode, recordVideo, downloadDir }) {
   return [
-    visible && 'visible',
     foreground && 'foreground',
     keepOpen && 'keepOpen',
     guideMode && guideMode !== 'off' && 'guideMode',

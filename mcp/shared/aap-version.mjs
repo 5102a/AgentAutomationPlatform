@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { resolveAapUpdateHome } from './aap-paths.mjs';
 
 const cache = new Map();
 
@@ -24,12 +24,7 @@ function readJsonSyncSafe(filePath) {
 function defaultStateFile(env = process.env) {
   const custom = env.AAP_UPDATE_STATE_FILE?.trim();
   if (custom) return path.resolve(custom);
-  const updateHome = env.AAP_UPDATE_HOME?.trim();
-  if (updateHome) return path.join(path.resolve(updateHome), 'state.json');
-  const aapHome = env.AAP_DATA_DIR?.trim() || env.AAP_HOME?.trim();
-  if (aapHome) return path.join(path.resolve(aapHome), 'updates', 'state.json');
-  const home = env.HOME || env.USERPROFILE || homedir();
-  return path.join(home, '.local', 'share', 'aap', 'updates', 'state.json');
+  return path.join(resolveAapUpdateHome(env), 'state.json');
 }
 
 function readRepoPackageVersion() {
@@ -46,8 +41,8 @@ function readRepoPackageVersion() {
  * 解析当前 AAP 运行时版本元数据（进程内缓存，零运行时开销）。
  *
  * 读取优先级：
- * 1. 环境变量 `AAP_RELEASE` / `AAP_VERSION` + `AAP_RELEASE_SHA`
- * 2. 本机升级状态 `~/.local/share/aap/updates/state.json` 的 `current`
+ * 1. 环境变量 `AAP_RELEASE` + `AAP_RELEASE_SHA`
+ * 2. 本机升级状态 `<updateHome>/state.json` 的 `current`
  * 3. 仓库根目录 `package.json` 的 `version`
  */
 export function resolveAapRuntimeVersion({
@@ -57,14 +52,14 @@ export function resolveAapRuntimeVersion({
   env = process.env,
   stateFile,
 } = {}) {
-  const envRelease = normalizeRelease(env.AAP_RELEASE || env.AAP_VERSION);
+  const envRelease = normalizeRelease(env.AAP_RELEASE);
   const envSha = typeof env.AAP_RELEASE_SHA === 'string' && env.AAP_RELEASE_SHA.trim()
     ? env.AAP_RELEASE_SHA.trim().slice(0, 12)
     : null;
 
   const state = readJsonSyncSafe(stateFile || defaultStateFile(env));
   const current = state && typeof state === 'object' ? state.current : null;
-  const stateRelease = normalizeRelease(current?.release || current?.components?.cli);
+  const stateRelease = normalizeRelease(current?.release);
   const stateCliVersion = typeof current?.components?.cli === 'string' && current.components.cli.trim()
     ? current.components.cli.trim()
     : null;
@@ -97,16 +92,16 @@ export function resolveAapRuntimeVersion({
 }
 
 export function getCachedAapRuntimeVersion(options = {}) {
+  if (options.env) return resolveAapRuntimeVersion(options);
   const key = JSON.stringify([
     options.component ?? null,
     options.componentVersion ?? null,
     options.extensionVersion ?? null,
     options.stateFile ?? null,
-    options.env ? '__custom_env__' : null,
   ]);
-  if (!options.env && cache.has(key)) return cache.get(key);
+  if (cache.has(key)) return cache.get(key);
   const resolved = resolveAapRuntimeVersion(options);
-  if (!options.env) cache.set(key, resolved);
+  cache.set(key, resolved);
   return resolved;
 }
 

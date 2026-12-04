@@ -7,7 +7,7 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 
 ## 触发条件
 
-- 修改 `mcp/browser_task/`、`mcp/computer_use/`、`mcp/shared/`、`mcp/supervisor.mjs`、`mcp/catalog.mjs` 或 `mcp/clients.mjs`。
+- 修改 `mcp/hub.mjs`、`mcp/browser_task/`、`mcp/computer_use/`、`mcp/shared/`、`mcp/supervisor.mjs`、`mcp/catalog.mjs` 或 `mcp/clients.mjs`。
 - 调整 Chrome 扩展 `stagehand-extension/worker.js` 或 Windows 原生桌面助手 `helper-win/*.cs`。
 - 需要执行 Browser Use（65 条）与 Computer Use（65 条）真实端到端 Benchmark 回归。
 
@@ -15,7 +15,8 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 
 | 事项 | 权威入口 |
 | --- | --- |
-| 跨 MCP 共享层（视频编码/认证/尾窗 Trace） | [mcp/shared/](../../../mcp/shared/) |
+| 统一精简外骨骼 Hub（10 核心工具 / `<4KB` Schema） | [mcp/hub.mjs](../../../mcp/hub.mjs) |
+| 跨 MCP 共享底座（路径/状态内核/租约锁/原子写/GC/认证/VLM/尾窗 Trace/视频编码） | [mcp/shared/](../../../mcp/shared/) |
 | MCP 无感热重载常驻外壳 | [mcp/supervisor.mjs](../../../mcp/supervisor.mjs)、[mcp/supervisor.test.mjs](../../../mcp/supervisor.test.mjs) |
 | MCP 注册发现与客户端配置迁移 | [mcp/catalog.mjs](../../../mcp/catalog.mjs)、[mcp/clients.mjs](../../../mcp/clients.mjs) |
 | Browser Use 服务端与配对浏览器 | [mcp/browser_task/server.mjs](../../../mcp/browser_task/server.mjs)、[mcp/browser_task/stagehand-paired-browser.mjs](../../../mcp/browser_task/stagehand-paired-browser.mjs) |
@@ -30,7 +31,7 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 2. **Windows 隐藏链红线**：所有子进程设置 `windowsHide: true`，stdio MCP 入口通过 `mcp/stdio.pyw` 包装；禁止弹出控制台黑框或修改用户终端配置。
 3. **固定 `current` 路径意识**：涉及目录遍历（如 `catalog.mjs`）必须兼容 Windows junction（`isSymbolicLink()` + `stat().isDirectory()`）；涉及路径持久化（如 `setup-stagehand-native.mjs`）避免把 `updates/current/mcp/...` 解引用为带版本号的快照路径。
 4. **上下游同步**：新增或改名公开工具、参数或重要能力时，同步更新 `mcp/*/mcp.json` 版本号、`skills/aap/SKILL.md` 与对应单测，运行 `pnpm run check:harness` 校验无漂移。
-5. **本机一键热更新生效（非远端发版）**：改完 MCP / Chrome 扩展 / Native Host 并通过单测与门禁后，**直接用统一热更新命令将改动热切到本机生效**（可随时 `aap update rollback`、不推远端、不碰服务端与数据库），**禁止让用户手动打开 `chrome://extensions` 点刷新**（仅当 Chrome 未打开导致回执 `extensionReloads` 报离线跳过时，才提醒打开 Chrome）：
+5. **本机一键热更新生效（非远端发版）**：改完 MCP / Chrome 扩展 / Native Host 并通过单测与门禁后，**直接用统一热更新命令将改动热切到本机生效**（可随时 `aap update rollback`、不推远端），**禁止让用户手动打开 `chrome://extensions` 点刷新**（仅当 Chrome 未打开导致回执 `extensionReloads` 报离线跳过时，才提醒打开 Chrome）：
    - 仅改 MCP / 扩展 / Native Host（无需重编 CLI `dist/`，同版本重复热切自动派生不可变 `-local.<ts>` 快照）：
      `aap update --source local --only mcp,extension,native-host --json`
    - 同时改了 CLI / Skill 全量本机热切：
@@ -44,7 +45,9 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 pnpm run test:mcp-unit
 pnpm run test:computer-mcp
 pnpm run test:browser-mcp
-pnpm run check:docs && pnpm run check:harness && pnpm run check
+pnpm run check:docs
+pnpm run check:harness
+pnpm run check
 
 # 2. 全量实机端到端 Benchmark（必须在非沙箱真实桌面/配对 Chrome 下串行执行，禁止覆盖 baseline.json）
 node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --concurrency 6 --check-baseline

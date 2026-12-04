@@ -41,7 +41,7 @@
 
 配对浏览器保存截图时优先采用 Chrome 的快速无损 PNG 编码。慢截图可临时启动低分辨率 screencast 帮助后台标签出帧，结束后立即停止。已录屏的任务复用自己的出帧路径。大图的模型预览从已保存的 PNG 转码，转码失败时返回原图路径和预览不可用的提示。
 
-`browser_task` 默认通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，省去每次任务冷启动外部 CLI 子进程的开销（可通过 `AAP_BROWSER_AGENT_RUNTIME=claude` 切回 CLI 子进程模式）。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
+`browser_task` 通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，零外部 CLI 子进程冷启动开销。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
 
 标注操作复用已经捕获的 PNG 提供预览。超出内联大小上限时，回执提供保存路径和实际标注信息。
 
@@ -65,16 +65,8 @@
      - **现代前端生态与浮窗动效适配**：针对 React/Vue 受控状态与乐观回滚、SPA 路由与 AJAX 并发竞态、AntD/Radix/Shadcn Portal 非原生控件（Combobox/Popover/DatePicker）、HoverCard 交互浮窗、Drawer→Modal 多层嵌套栈、Tailwind Sticky/Fixed 与 `group-hover`/`peer`/`sr-only`、动效过渡稳定性、虚拟滚动长列表与 `contenteditable` 富文本完成全链路适配；底层新增 `scroll` 祖先/唯一子滚动容器自动穿透与同步 `scroll` 事件触发、`fill` 对 `contenteditable` 的原生兼容，以及 `click` 对 `sticky`/`fixed` 遮挡层的自动微调避让。
      - **泳道请求头与接口 Mock**：`browser_task` / `browser_extract` / `browser_inspect` 支持 `laneHeaders` / `lanePreset` 和 `mockRoutes`。配对 Chrome 的 `laneUrlPrefixes` 使用 DNR 会话规则按任务标签页和 URL 选择注头，任务结束时清理。Mock 使用 CDP `Fetch`（DNR 无法读请求体、执行代码或改写响应体），支持 URL + 方法 + 请求头（`requestHeaders`）+ 请求体（`requestBodyContains`/`requestBodyRegex`/`requestBodyJson`）组合匹配，以及 `stage: "request" | "response" | "both"` 与宿主 Node.js `vm` 沙箱编码 `handler`（绕过 Chrome MV3 / 页面 CSP 限制；默认开启 `autoCors` 自动放行跨域 `OPTIONS` 预检并按请求 `Origin` 补齐 `Access-Control-Allow-Origin` / `Access-Control-Allow-Credentials`，支持任意拦截、请求改写、静态/动态 Mock、`delayMs` 慢接口、`failReason` 断网模拟、真实响应体改写与 `capturedRequests` 载荷回传）。
      - **浏览器宿主事件、媒体与设备仿真**：支持原生弹窗自动/预设处理（`dialogPolicy` + `run({dialog})`）、无系统弹窗本地文件上传（`upload`）、受控目录文件下载观测（`downloadDir` + `diagnostics.downloads`）、`target="_blank"` 多标签页列表与切换（`run({tab})`）、前端运行时异常与 4xx/5xx 失败请求诊断（`diagnostics()`）、视口/移动端/暗黑主题仿真（`viewport` / `colorScheme`）、整页长截图与局部元素截图（`fullPage` / `clipSelector`）、显式等待原语（`run({wait})`）及可控前台执行模式（`foreground: true`，自动恢复原活跃标签页）。
-     - **跨端验收状态**：Core/MCP/扩展/Native Host 全链保持三端同构；Windows 已完成 26 条能力单测 + 44 条端到端 Case 实机验收；macOS 与 Linux 已通过 POSIX 路径/启动器/清单单测校验，待在对应实机运行同一回归命令签收。
+     - **跨端验收状态**：Core/MCP/扩展/Native Host 全链保持三端同构；Windows 已完成全量能力单测与 65 条端到端 Case 实机验收；macOS 与 Linux 已通过 POSIX 路径/启动器/清单单测校验，待在对应实机运行同一回归命令签收。
      - **Shadow DOM & Iframe 跨文档穿透**：`page.snapshot({ includeIframes: true })`、多层 `//` Shadow DOM 与 `iframe[n]/html...` XPath 穿透、`deepElementFromPoint`、`composedPath()` 事件反重定向、`ownerDocument`/`defaultView` 跨 Realm 兼容。
      - **后台无干扰按键兜底**：保持原 Chrome 窗口层级不变的后台 Tab 中，若 CDP `Input.dispatchKeyEvent` 未送达目标元素，自动以标准 DOM `KeyboardEvent` 兜底派发。
      - **高并发无干扰隔离**：`mode: "readonly"` 无锁并发、Chrome 扩展 `onCreated` 并发竞态防护与跨任务活跃 Tab 关闭保护、`stagehand-native-host` 100 并发 Tab 支持。
      - **只读 DOM/样式查询与轻量走查**：`query({ selector, includeShadow, includeStyles })` 支持盒模型/溢出/颜色对比度检测，配合 `annotate`（支持 ID / CSS selector / box）完成前端明显缺陷标注截图（允许 95%–99% 设计稿渲染容差）。
-
-五轮对抗回归的基线、实机结果和已知缺口见[验收回执](evidence/browser-adversarial-2026-12-01.json)。
-
-[20 轮真实模型任务回执](evidence/browser-task-convergence-2026-12-01.json)按最终交付判定结果，记录了重复场景及配对 Chrome 下载目录缺口。
-
-[20 轮红蓝对抗回执](evidence/browser-red-blue-2026-12-02.json)记录完整任务失败、蓝军改动及相同输入复测。
-
-[四层网页弹窗红蓝回执](evidence/browser-four-layer-modal-2026-12-02.json)记录了取消重开、逐层关闭、外层字段保留与唯一提交的实机结果。

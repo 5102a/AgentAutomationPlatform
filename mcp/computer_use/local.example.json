@@ -1,5 +1,5 @@
 {
-  "credentialSettings": "/Users/<user>/.local/share/aap/mcp/browser_task/secrets/amr-link.json",
+  "credentialSettings": "/Users/<user>/.local/share/aap/mcp/computer_use/secrets/gateway.json",
   "gatewayUrl": "http://127.0.0.1:18082/v1/messages",
   "model": "deepseek-v4.1-flash",
   "modelRoute": "deepseek-v4.1-flash"

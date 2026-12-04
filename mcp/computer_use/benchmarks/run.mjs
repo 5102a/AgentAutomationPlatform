@@ -44,7 +44,7 @@ function jaccard(a, b) {
 }
 
 export function validateBenchmarkRegistry(registry) {
-  assert.ok(Array.isArray(registry?.tasks) && registry.tasks.length >= 18, 'tasks.json must contain at least 18 tasks.');
+  assert.ok(Array.isArray(registry?.tasks) && registry.tasks.length >= 60, 'tasks.json must contain at least 60 tasks.');
   const seenIds = new Set();
   const byMajor = {};
   const byCategory = {};
@@ -500,7 +500,7 @@ async function main() {
     assert.ok(desktopServer, 'Computer Use MCP is missing from the catalog');
     const entry = process.env.AAP_COMPUTER_BENCH_ENTRY;
     const selectedServer = entry ? { ...desktopServer, entry: path.resolve(entry) } : desktopServer;
-    const { mcpServers } = await resolveMcpConfig(selectedServer, { ...process.env, AAP_MCP_DIRECT: '1' });
+    const { mcpServers } = await resolveMcpConfig(selectedServer, process.env);
     const transport = new StdioClientTransport({
       ...mcpServers[desktopServer.name],
       env: { ...process.env },

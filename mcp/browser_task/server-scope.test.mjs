@@ -3,16 +3,7 @@ import { readFile } from 'node:fs/promises';
 import { test } from 'node:test';
 
 /**
- * maxTurns 必须声明在使用它的两个函数共同的父作用域里。
- *
- * 这里锁的是一个真实崩溃：maxTurns 在 stopTask 内部用 const 声明，
- * 却在 collectEvents 内部读取（"轮次耗尽"的分支）。一旦真的耗尽轮次，
- * 就会抛 ReferenceError: maxTurns is not defined。
- *
- * 更糟的是它被掩盖了：上层 catch 把所有异常统一报成
- * RECOVERY_STATE_UNAVAILABLE（"恢复日志打不开，请人工检查"），
- * 于是压测里看到的是一条指向完全无关方向的错误。
- * 现在两处都修了——这里锁作用域，error-fidelity 那条锁错误保真。
+ * maxTurns 必须声明在 runBrowserTask 顶层作用域，保证 try/catch 两侧均可读取。
  */
 
 const source = await readFile(new URL('./server.mjs', import.meta.url), 'utf8');
@@ -31,13 +22,12 @@ function depthAt(lines, index) {
 
 const lines = source.split('\n');
 
-test('maxTurns 声明在 stopTask 与 collectEvents 的共同父作用域，而不是其中某个函数内部', () => {
+test('maxTurns 声明在 runBrowserTask 的 try/catch 共同父作用域，而不是其中某个块内部', () => {
   const decl = lines.findIndex(l => /^\s*let maxTurns = 0;/.test(l));
   assert.ok(decl >= 0, '应当存在 let maxTurns 的声明');
   assert.doesNotMatch(source, /\n\s{4,}const maxTurns = Math\.max\(/, '不应再有函数内部的 const maxTurns 遮蔽');
-  // 声明必须在 stopTask 之前：stopTask 里要给它赋值
   const stopTask = lines.findIndex(l => /^\s*const stopTask = \(\) =>/.test(l));
-  assert.ok(stopTask > 0 && decl < stopTask, 'maxTurns 必须声明在 stopTask 之外，否则 collectEvents 读不到');
+  assert.ok(stopTask > 0 && decl < stopTask, 'maxTurns 必须声明在 stopTask 之外');
 });
 
 test('赋值处与读取处都在声明之后', () => {

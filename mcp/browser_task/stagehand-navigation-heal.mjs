@@ -38,8 +38,8 @@ export const STANDARD_PROBE = `(() => {
 /**
  * 判断一个错误是不是"执行上下文还没准备好"。
  *
- * 真实诊断（scripts/nav-timing-probe.mjs）里最刺眼的一条：
- *   evaluate#1 FAILED: main world not ready for frame 46FD...
+ * 导航刚发生时 CDP 常返回：
+ *   evaluate FAILED: main world not ready for frame ...
  * 三次 evaluate 各花了整整 1000ms —— 它们不是"慢"，而是等满了超时才报错。
  *
  * 这是导航刚发生时 CDP 的典型状态：新文档的执行上下文还在建立。
@@ -160,10 +160,6 @@ export async function navigateWithHealing(page, url, {
    * 下限 500ms：再短就会撞进导航的空窗里，每条探针白付一次超时。
    */
   probeStartAfterMs = Math.max(500, Math.round(pollMs * 1.5)),
-  // 卡住多久后允许重发一条同地址导航。默认 0（关闭）——实测重发反而让慢的比例
-  // 从 6.75% 涨到 9.5%，因为慢在 CDP 通道本身，重发只是再排一次队。
-  resendAfterMs = 0,
-  maxResends = 2,
 } = {}) {
   const started = Date.now();
 
@@ -215,55 +211,9 @@ export async function navigateWithHealing(page, url, {
   // 立刻判定会把"还没被替换掉的旧文档"当成新页面。要求就绪状态
   // 连续保持一小段时间才认定。
   let done = false;
-  let gotoPromise = page.goto(url, { waitUntil, timeoutMs })
+  const gotoPromise = page.goto(url, { waitUntil, timeoutMs })
     .then(() => 'ok', error => ({ error }))
     .finally(() => { done = true; });
-
-  /**
-   * 长时间卡住时重发导航。
-   *
-   * 800 次压测里 6.75% 的导航会慢到 10–53 秒，且这些慢的**全部最终成功**。
-   * 排除过 Service Worker 冷启动（空闲 45s 后命令仍只要 8ms）、CPU 争用
-   * （32 核只用 3%）、特定路由、路由顺序、前后台标签——都不成立，
-   * 而短时间测试（64 次）一次都复现不出来。
-   *
-   * 既然慢的导航最终会成功，能做的就是别干等：卡住太久就重发一条同地址导航。
-   * 重发是安全的——导航到同一地址是幂等的，即使原命令随后也到达，
-   * 结果一致，不会产生两个页面或重复副作用。
-   *
-   * 只在"页面还没到目标地址"时才重发；探针已经确认到位的情况走自愈路径。
-   */
-  /**
-   * 长时间卡住时重发导航——**默认关闭**。
-   *
-   * 实测数据否定了这个思路：开着重发跑 42 次，慢（>5s）4 次 = 9.5%；
-   * 不开的 800 次压测，慢（>10s）54 次 = 6.75%。重发反而更差。
-   *
-   * 原因是慢在 CDP 的 Page.navigate 层，重发只是再排一次队、再等一次，
-   * 并不会让已经拥塞的通道变快；而多出来的那次导航本身也要花时间。
-   *
-   * 保留这段代码而不是删掉，是因为它对"命令丢了"这类故障仍然是对的——
-   * 只是当前观察到的慢不是这一类。需要时把 resendAfterMs 设成正数即可启用。
-   */
-  let resends = 0;
-  let lastResendAt = started;
-  const maybeResend = currentState => {
-    if (resends >= maxResends) return false;
-    // resendAfterMs <= 0 表示关闭重发，而不是"立刻无条件重发"
-    if (!(resendAfterMs > 0)) return false;
-    const elapsed = Date.now() - started;
-    if (elapsed < resendAfterMs) return false;
-    if (Date.now() - lastResendAt < resendAfterMs) return false;
-    // 地址已经到位就不要重发：那会让已经好的页面重新加载一次
-    if (currentState && isNavigationSettled({ ...currentState, expectedUrl: url })) return false;
-    resends += 1;
-    lastResendAt = Date.now();
-    done = false;
-    gotoPromise = page.goto(url, { waitUntil, timeoutMs })
-      .then(() => 'ok', error => ({ error }))
-      .finally(() => { done = true; });
-    return true;
-  };
 
   let settledSince = null;
   let firstProbe = true;
@@ -302,37 +252,20 @@ export async function navigateWithHealing(page, url, {
     firstProbe = false;
     if (done) break;
     /**
-     * 导航刚发出时不探针。
-     *
-     * 实测（scripts/nav-timing-probe.mjs）：任务标签页是 about:blank 时
-     * evaluate 会以 "main world not ready" 永久失败——不是等几十毫秒就好，
-     * 而是根本没有可求值的主世界，每条探针白等满 1 秒超时。
-     * 而 goto 之后同一条 evaluate 只要 11ms。
-     *
-     * 结论：only-after-navigation-start。goto 发出后的头一小段时间里，
-     * 页面处于"旧文档已卸载、新文档还没建立"的空窗，此时探针不但读不到东西，
-     * 还要付满额超时。干脆等过这段空窗再开始探测。
+     * 导航刚发出时不探针：goto 发出后的头一小段时间里，
+     * 页面处于"旧文档已卸载、新文档还没建立"的空窗，等过这段空窗再开始探测。
      */
     const elapsed = Date.now() - started;
-    /**
-     * 硬性总超时。
-     *
-     * 重发会重置 done，于是"goto 自己抛超时"这条退出路径被抵消了——
-     * 如果底层 goto 一直不返回（不是抛超时，而是真的挂住），循环永不结束。
-     * 加一条与重发无关的总时限，保证任何情况下都能收敛。
-     */
-    if (elapsed > timeoutMs + Math.max(0, resendAfterMs) * maxResends + 5000) {
+    if (elapsed > timeoutMs + 5000) {
       const finalState = await evaluateWhenReady(readState, { retries: 1, delayMs: 80, timeoutMs: 2000 }).catch(() => null);
       if (finalState && isNavigationSettled({ ...finalState, expectedUrl: url })) {
         void gotoPromise;
-        return { healedFromTimeout: true, resends, ms: Date.now() - started };
+        return { healedFromTimeout: true, ms: Date.now() - started };
       }
-      throw new Error(`NAVIGATION_TIMEOUT: ${url} did not settle within ${elapsed}ms (resends=${resends}).`);
+      throw new Error(`NAVIGATION_TIMEOUT: ${url} did not settle within ${elapsed}ms.`);
     }
     if (elapsed < probeStartAfterMs) continue;
     const state = await evaluateWhenReady(readState, { retries: 2, delayMs: 100 }).catch(() => null);
-    // 卡住太久且页面还没到目标地址：重发一条，别继续干等。
-    if (maybeResend(state)) continue;
     /**
      * 状态有任何推进就重置退避。
      *
@@ -356,7 +289,7 @@ export async function navigateWithHealing(page, url, {
       // 页面确实就绪了：不再等原始超时。goto 继续在后台跑完即可，
       // 它可能稍后抛超时，但那已经不影响我们，吞掉即可。
       void gotoPromise;
-      return { healedFromTimeout: true, resends, ms: Date.now() - started };
+      return { healedFromTimeout: true, ms: Date.now() - started };
     }
   }
 
@@ -367,8 +300,8 @@ export async function navigateWithHealing(page, url, {
     // 这里永远不算自愈：goto 自己返回了，探针只是恰好也看到了就绪状态。
     // 把"我探测到就绪"当成自愈会让绝大多数正常导航被统计成 heals，
     // 指标失去意义——自愈的定义是"goto 没按时返回，但页面其实好了"。
-    return { healedFromTimeout: false, resends, ms: Date.now() - started };
+    return { healedFromTimeout: false, ms: Date.now() - started };
   }
-  if (await healOrThrow(outcome.error)) return { healedFromTimeout: true, resends, ms: Date.now() - started };
+  if (await healOrThrow(outcome.error)) return { healedFromTimeout: true, ms: Date.now() - started };
   throw outcome.error;
 }

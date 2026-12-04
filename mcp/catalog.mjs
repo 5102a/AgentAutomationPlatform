@@ -1,11 +1,13 @@
-import { readFile, readdir, realpath, stat, open, unlink, mkdir, writeFile } from 'node:fs/promises';
+import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, extname, sep, delimiter } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { parseEnv, promisify } from 'node:util';
+import { promisify } from 'node:util';
 import { homedir } from 'node:os';
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { clients, clientFiles, installClients } from './clients.mjs';
+import { resolveAapRuntimeVersion } from './shared/aap-version.mjs';
+import { atomicWriteText } from './shared/atomic-fs.mjs';
 import { withCrossProcessLease } from './shared/cross-process-lease.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -14,11 +16,11 @@ const validVersion = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const run = promisify(execFile);
 export const supportedClients = [...clients, 'all'];
 
-const readOptional = path => readFile(path, 'utf8').catch(error => {
+const readOptional = target => readFile(target, 'utf8').catch(error => {
   if (error.code !== 'ENOENT') throw error;
   return null;
 });
-const isFile = async path => (await stat(path).catch(error => {
+const isFile = async target => (await stat(target).catch(error => {
   if (error.code !== 'ENOENT') throw error;
 }))?.isFile();
 
@@ -34,13 +36,7 @@ export async function list() {
     }
     const manifest = await readOptional(join(location, 'mcp.json'));
     if (manifest === null) continue;
-    const { name = directory.name, version: manifestVersion, description, entry, platforms } = JSON.parse(manifest);
-    let version = manifestVersion;
-    if (version === undefined) {
-      const pkgText = await readOptional(join(location, 'package.json'));
-      const pkgVersion = pkgText ? JSON.parse(pkgText).version : undefined;
-      version = typeof pkgVersion === 'string' && pkgVersion.trim() ? pkgVersion.trim() : '0.0.0';
-    }
+    const { name, version, description, entry, platforms } = JSON.parse(manifest);
     if (typeof name !== 'string' || !validName.test(name) || typeof version !== 'string' || !validVersion.test(version) ||
         typeof description !== 'string' || !description.trim() ||
         typeof entry !== 'string' || basename(entry) !== entry ||
@@ -54,27 +50,46 @@ export async function list() {
     if (!file.startsWith(directoryPath + sep) || !await isFile(file)) {
       throw new Error(`MCP 入口不在登记目录内：${directory.name}`);
     }
-    const legacyName = name !== directory.name ? directory.name : undefined;
-    for (const registeredName of [name, ...(legacyName ? [legacyName] : [])]) {
-      if (names.has(registeredName)) throw new Error(`MCP 名称重复：${registeredName}`);
-      names.add(registeredName);
-    }
-    registry.push({ name, version, legacyName, description, entry: stableEntry, realEntry: file, location,
-      supported: !platforms || platforms.includes(process.platform) });
+    if (names.has(name)) throw new Error(`MCP 名称重复：${name}`);
+    names.add(name);
+    registry.push({
+      name,
+      version,
+      description,
+      entry: stableEntry,
+      realEntry: file,
+      location,
+      supported: !platforms || platforms.includes(process.platform),
+      defaultInstall: true,
+    });
+  }
+  const hubEntry = join(root, 'hub.mjs');
+  if (await isFile(hubEntry) && !names.has('aap')) {
+    const runtime = resolveAapRuntimeVersion({ component: 'aap' });
+    const resolvedVer = runtime.cliVersion && validVersion.test(runtime.cliVersion) ? runtime.cliVersion : '0.1.91';
+    registry.push({
+      name: 'aap',
+      version: resolvedVer,
+      description: 'AAP 统一精简外骨骼入口（10 核心工具 / <4KB Schema，按需直通 Browser/Desktop/配方/安全护栏）',
+      entry: hubEntry,
+      realEntry: await realpath(hubEntry),
+      location: root,
+      supported: true,
+      defaultInstall: false,
+    });
   }
   return registry.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 async function pythonw(env) {
-  const dotenv = parseEnv((await readOptional(join(root, '..', '.env'))) ?? '');
-  const configured = env.AAP_RSI_PYTHONW?.trim() || dotenv.AAP_RSI_PYTHONW?.trim();
+  const configured = env.AAP_PYTHONW?.trim();
   const dirs = (env.PATH ?? env.Path ?? '').split(delimiter).filter(Boolean);
   for (const candidate of configured ? [configured] : dirs.map(dir => join(dir, 'pythonw.exe'))) {
     if (isAbsolute(candidate) && basename(candidate).toLowerCase() === 'pythonw.exe' && await isFile(candidate)) {
       return candidate;
     }
   }
-  throw new Error('未找到 pythonw.exe，请设置 AAP_RSI_PYTHONW 为绝对路径。');
+  throw new Error('未找到 pythonw.exe，请设置 AAP_PYTHONW 为绝对路径。');
 }
 
 async function stdio(args, env) {
@@ -89,10 +104,10 @@ function ensureSupported(server) {
 export async function config(server, env = process.env) {
   ensureSupported(server);
   const supervisor = join(root, 'supervisor.mjs');
-  const useDirect = env?.AAP_MCP_DIRECT === '1';
-  const entryArgs = !useDirect && await isFile(supervisor)
-    ? [supervisor, server.name, server.entry]
-    : [server.entry];
+  if (!await isFile(supervisor)) {
+    throw new Error(`缺少 MCP 热重载监督器：${supervisor}`);
+  }
+  const entryArgs = [supervisor, server.name, server.entry];
   return { mcpServers: { [server.name]: await stdio(entryArgs, env) } };
 }
 
@@ -121,6 +136,7 @@ async function npmCli(env) {
 }
 
 async function installDependencies(server, env) {
+  if (server.location === root) return;
   const pkg = await readOptional(join(server.location, 'package.json'));
   if (pkg && Object.keys(JSON.parse(pkg).dependencies ?? {}).length) {
     const lock = await readFile(join(server.location, 'package-lock.json'), 'utf8');
@@ -133,7 +149,7 @@ async function installDependencies(server, env) {
       } catch (error) {
         throw new Error(`MCP ${server.name} 的依赖安装失败：${error.stderr?.trim().slice(-900) || error.message}`);
       }
-      await writeFile(stamp, fingerprint);
+      await atomicWriteText(stamp, fingerprint, { backupLastGood: false });
     }
   }
   if (process.platform === 'win32') {
@@ -149,14 +165,10 @@ async function installDependencies(server, env) {
   }
 }
 
-export async function install(servers, client, env) {
+export async function install(servers, client, env = process.env) {
   servers.forEach(ensureSupported);
   const home = homedir();
-  const state = join(home, '.local', 'share', 'aap', 'mcp');
-  await mkdir(state, { recursive: true });
-  const lockPath = join(state, 'install.lock');
   return await withCrossProcessLease({
-    lockPath,
     scope: 'mcp',
     key: 'install',
     purpose: 'mcp install',
@@ -166,17 +178,15 @@ export async function install(servers, client, env) {
   }, async () => {
     const targets = client ? await clientFiles(home, client) : [];
     const entries = client ? await Promise.all(servers.map(async server => ({
-      ...server, spec: (await config(server, env)).mcpServers[server.name],
-      ...(server.legacyName === 'browser_task' && {
-        legacyEntries: [join(server.location, 'server.mjs'), join(home, '.local', 'share', 'browser-task-mcp', 'server.mjs')],
-      }),
+      ...server,
+      spec: (await config(server, env)).mcpServers[server.name],
     }))) : [];
     for (const server of servers) await installDependencies(server, env);
     const registrations = client ? await installClients(targets, entries) : [];
     return { servers: servers.map(server => server.name), registrations };
   }).catch(error => {
     if (error?.code === 'RESOURCE_LEASE_BUSY') {
-      throw new Error(`已有 MCP 安装进程，请稍后重试。锁文件：${lockPath}`);
+      throw new Error('已有 MCP 安装进程，请稍后重试。');
     }
     throw error;
   });

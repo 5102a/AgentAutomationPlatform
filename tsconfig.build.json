@@ -6,17 +6,9 @@
     "outDir": "dist",
     "sourceMap": true,
     "composite": true,
-    "tsBuildInfoFile": "dist/.server.tsbuildinfo"
+    "tsBuildInfoFile": "dist/.cli.tsbuildinfo"
   },
   "include": [
     "src"
-  ],
-  "references": [
-    {
-      "path": "packages/core"
-    },
-    {
-      "path": "packages/sdk"
-    }
   ]
 }

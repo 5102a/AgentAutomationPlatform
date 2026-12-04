@@ -139,14 +139,13 @@ function mcpContentToAnthropicToolResult(content) {
 
 /**
  * 进程内轻量 Browser Agent Loop：
- * 直接经 InMemoryTransport 调用 Stagehand MCP 工具，经共享流式客户端直连本地 gateway-proxy `/v1/messages`，
- * 消除每次 browser_task 冷启动 Claude CLI 子进程的开销，自动折叠历史 DOM 快照与截图，
- * 并在最终结构化输出遇到 max_tokens 截断时自动升档重试一次。
+ * 直接经 InMemoryTransport 调用 Stagehand MCP 工具，并经共享流式客户端直连模型网关，
+ * 自动折叠历史 DOM 快照与截图，并在最终结构化输出遇到 max_tokens 截断时自动升档重试一次。
  */
 export async function runInProcessBrowserAgent({
   mcpServer,
-  proxyUrl,
-  proxyToken,
+  gatewayUrl,
+  authToken,
   model,
   systemPrompt,
   initialPrompt,
@@ -163,7 +162,17 @@ export async function runInProcessBrowserAgent({
   await client.connect(clientTransport);
 
   const totalUsage = { input_tokens: 0, output_tokens: 0 };
+  const models = new Set();
+  const requestDurationsMs = [];
+  let modelRequests = 0;
   let upgradedMaxTokens = false;
+
+  const summarizeTimings = () => ({
+    requests: modelRequests,
+    totalMs: requestDurationsMs.reduce((sum, v) => sum + v, 0),
+    maxMs: requestDurationsMs.length ? Math.max(...requestDurationsMs) : 0,
+    durationsMs: [...requestDurationsMs],
+  });
 
   try {
     const listed = await client.listTools();
@@ -187,10 +196,12 @@ export async function runInProcessBrowserAgent({
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
       const compacted = compactBrowserMessages(messages);
-      const sendTurn = async (maxTokens) => {
+      const sendTurn = async maxTokens => {
+        modelRequests += 1;
+        const started = performance.now();
         const { body } = await callAnthropicMessages({
-          url: `${proxyUrl}/v1/messages`,
-          authToken: proxyToken,
+          url: gatewayUrl,
+          authToken,
           model,
           system: systemPrompt,
           messages: compacted,
@@ -200,6 +211,10 @@ export async function runInProcessBrowserAgent({
           signal,
           onProgress: () => onProgress?.(false),
         });
+        requestDurationsMs.push(Math.round(performance.now() - started));
+        if (typeof body.model === 'string' && body.model.trim()) {
+          models.add(body.model.trim());
+        }
         totalUsage.input_tokens += body.usage?.input_tokens || 0;
         totalUsage.output_tokens += body.usage?.output_tokens || 0;
         onProgress?.(true);
@@ -234,6 +249,9 @@ export async function runInProcessBrowserAgent({
           result: finalText,
           usage: totalUsage,
           turns: turn + 1,
+          models: [...models],
+          requests: modelRequests,
+          timings: summarizeTimings(),
         };
       }
 
@@ -272,6 +290,9 @@ export async function runInProcessBrowserAgent({
       result: '',
       usage: totalUsage,
       turns: maxTurns,
+      models: [...models],
+      requests: modelRequests,
+      timings: summarizeTimings(),
     };
   } finally {
     await client.close().catch(() => {});

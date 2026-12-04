@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
 import { once } from 'node:events';
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
+import { openStateKernel } from '../shared/state-kernel.mjs';
 import { failedBrowserTask, runBrowserTaskWithinDeadline, runCheckedBrowserTask } from './browser-task-execution.mjs';
 import { browserFailure, readBrowserTrace, readOperationStatus } from './browser-task-recovery.mjs';
 
@@ -60,9 +61,14 @@ test('protected writes reconcile with their original lane and actual profile, pr
   assert.equal((await run(legacy, lost)).structuredContent.error.code, 'RECONCILIATION_REQUIRED');
   const implicit = await run({ ...legacy, selectedSession, laneHeaders }, unexpected);
   assert.equal(implicit.structuredContent.error.reason, 'AUTHORITATIVE_STATUS_REQUIRED');
-  const operationFiles = await readdir(path.join(root, 'operations'));
-  for (const file of operationFiles) {
-    assert.doesNotMatch(await readFile(path.join(root, 'operations', file), 'utf8'), /example-routing-value/);
+  const kernel = openStateKernel({ env: { AAP_DATA_DIR: root } });
+  try {
+    const opRecord = kernel.getOperation('lane-write');
+    assert.ok(opRecord);
+    assert.equal(opRecord.state, 'applied');
+    assert.doesNotMatch(JSON.stringify(opRecord), /example-routing-value/);
+  } finally {
+    kernel.close();
   }
 });
 
@@ -129,11 +135,14 @@ test('lost receipt blocks writes until a read-only, matching final status is ava
   const call = run => runCheckedBrowserTask(root, run, args, new AbortController().signal);
   const first = await call(async (_trace, guard) => {
     await guard.callTool('run', input, async () => {
-      const folder = path.join(root, 'operations');
-      const file = (await readdir(folder)).find(name => name.endsWith('.jsonl'));
-      const journal = await readFile(path.join(folder, file), 'utf8');
-      assert.match(journal, /"state":"dispatching"/);
-      assert.doesNotMatch(journal, /test-private-value/);
+      const k = openStateKernel({ env: { AAP_DATA_DIR: root } });
+      try {
+        const rec = k.getOperation('order-123');
+        assert.equal(rec?.state, 'dispatching');
+        assert.doesNotMatch(JSON.stringify(rec), /test-private-value/);
+      } finally {
+        k.close();
+      }
       confirmations++;
       return { isError: true, content: [{ type: 'text', text: 'No response after dispatch' }] };
     });
@@ -253,7 +262,8 @@ test('deadline returns while cleanup still owns the write lock', async t => {
   } finally {
     close.resolve();
     for (let i = 0; i < 100; i++) {
-      if (!(await readdir(path.join(root, 'operations'))).some(file => file.endsWith('.lock'))) break;
+      const leaseFiles = await readdir(path.join(root, 'leases')).catch(() => []);
+      if (!leaseFiles.some(file => file.endsWith('.lease.json'))) break;
       await new Promise(resolve => setTimeout(resolve, 10));
     }
   }

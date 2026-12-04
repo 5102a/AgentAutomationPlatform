@@ -38,7 +38,7 @@ if (command === 'list') {
       profile: item.profileDirectoryName,
       enabled: item.enabled !== false,
       default: item.default === true,
-      transport: item.transport || 'playwright',
+      transport: item.transport || 'stagehand-native',
       paired: Boolean(binding),
       online,
       port: online ? endpoint.port : null,

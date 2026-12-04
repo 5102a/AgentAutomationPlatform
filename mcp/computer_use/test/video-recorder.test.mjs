@@ -3,13 +3,13 @@ import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { buildDesktopSystemPrompt } from '../agent-loop.mjs';
+import { buildDesktopSystemPrompt } from '../tools-schema.mjs';
 import { appendDesktopTraceIndex, listDesktopTraces } from '../trace.mjs';
+import { resolveUniformSpeed } from '../../shared/video-encoder.mjs';
 import {
   encodeDesktopRecording,
   normalizeDesktopRecordVideo,
   normalizeRegionRect,
-  resolveUniformSpeed,
 } from '../video-recorder.mjs';
 
 // Minimal valid 1x1 JPEG bytes for html fallback & ffmpeg smoke test

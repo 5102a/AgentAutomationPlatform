@@ -1,6 +1,37 @@
-import { open, stat } from 'node:fs/promises';
+import { appendFile, mkdir, open, stat } from 'node:fs/promises';
+import path from 'node:path';
+import { readJsonlTolerant } from './atomic-fs.mjs';
 
 const DEFAULT_MAX_TAIL_BYTES = 256 * 1024;
+
+/**
+ * 统一脱敏轨迹事件追加（免 fsync，统一写 ts 字段）。
+ */
+export async function appendTraceEvent(filePath, entry) {
+  await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  const record = { ts: new Date().toISOString(), ...entry };
+  await appendFile(filePath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return record;
+}
+
+/**
+ * 统一跨端索引追加（Browser / Desktop 共用同一契约：ts, traceId, domain, tool, ok, elapsedMs, aapVersion...）。
+ */
+export async function appendTraceIndex(indexPath, entry) {
+  await mkdir(path.dirname(indexPath), { recursive: true, mode: 0o700 });
+  const record = { ts: new Date().toISOString(), ...entry };
+  await appendFile(indexPath, `${JSON.stringify(record)}\n`, { encoding: 'utf8', mode: 0o600 });
+  return record;
+}
+
+/**
+ * 容错读取单条轨迹文件（跳过断电半写行，绝不因尾行截断瘫痪）。
+ */
+export async function readTraceEvents(filePath, { limit } = {}) {
+  const { entries, corruptLines } = await readJsonlTolerant(filePath);
+  const events = typeof limit === 'number' && limit > 0 ? entries.slice(-limit) : entries;
+  return { totalEvents: entries.length, events, corruptLines };
+}
 
 /**
  * 以 O(1) 尾部窗口读取 JSONL 索引文件，避免随着长期运行 index.jsonl 膨胀而全量读取解析。
@@ -50,7 +81,7 @@ export async function readTailJsonlEntries(filePath, {
       // 跳过损坏行
     }
   }
-  const capped = Math.max(1, Math.min(200, Number(limit) || 30));
+  const capped = Math.max(1, Math.min(500, Number(limit) || 30));
   return {
     total: matched.length,
     entries: matched.slice(0, capped),

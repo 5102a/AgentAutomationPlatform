@@ -7,10 +7,11 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, readdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
+import { atomicWriteText } from '../shared/atomic-fs.mjs';
 import { HelperClient } from './helper-client.mjs';
 
 const execFileAsync = promisify(execFile);
@@ -100,10 +101,11 @@ export async function buildWindowsHelper({
     ...(hasWinrtOcr ? ocrWinmds : []),
   ];
 
+  const cscPlatform = arch === 'x64' ? 'x64' : arch === 'ia32' ? 'x86' : 'anycpu';
   const args = [
     '/nologo',
     '/target:exe',
-    '/platform:x64',
+    `/platform:${cscPlatform}`,
     '/optimize+',
     ...(hasWinrtOcr ? ['/define:HAS_WINRT_OCR'] : []),
     ...refs.map(ref => `/reference:${ref}`),
@@ -126,7 +128,7 @@ export async function buildWindowsHelper({
     throw new Error(`Failed to compile Windows Desktop Helper: ${detail || err.message}`);
   }
 
-  await writeFile(stampPath, `${digest}\n`, 'utf8');
+  await atomicWriteText(stampPath, `${digest}\n`);
   return { exePath: outExe, rebuilt: true, sha256: digest, hasWinrtOcr };
 }
 

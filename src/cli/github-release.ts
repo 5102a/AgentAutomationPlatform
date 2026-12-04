@@ -146,7 +146,7 @@ export async function fetchGitHubRelease(options: {
       const directRes = await fetchImpl(directManifestUrl, { headers: { 'User-Agent': 'aap-cli-updater' }, redirect: 'follow' });
       if (directRes.ok) {
         const manifest = (await directRes.json()) as ReleaseManifest;
-        if (manifest?.schemaVersion !== 1 || !manifest.components) {
+        if (manifest?.schemaVersion !== 1 || (manifest.minReaderVersion ?? 1) > 1 || !manifest.components) {
           throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
         }
         const tagBase = `https://github.com/${options.repo}/releases/download/${encodeURIComponent(manifest.release)}`;
@@ -159,7 +159,7 @@ export async function fetchGitHubRelease(options: {
         registerAsset(manifest.components.cli.asset);
         for (const item of Object.values(manifest.components.mcp)) registerAsset(item.asset);
         for (const item of Object.values(manifest.components.extension)) registerAsset(item.asset);
-        for (const item of Object.values(manifest.components.skill ?? {})) registerAsset(item.asset);
+        for (const item of Object.values(manifest.components.skill)) registerAsset(item.asset);
         return { manifest, assets: directAssets };
       }
     }
@@ -188,7 +188,7 @@ export async function fetchGitHubRelease(options: {
     throw new Error(`下载 release-manifest.json 失败（HTTP ${manifestRes.status}）。`);
   }
   const manifest = (await manifestRes.json()) as ReleaseManifest;
-  if (manifest?.schemaVersion !== 1 || !manifest.components) {
+  if (manifest?.schemaVersion !== 1 || (manifest.minReaderVersion ?? 1) > 1 || !manifest.components) {
     throw new Error('远端 release-manifest.json 格式无效或 schemaVersion 不受支持。');
   }
   return { manifest, assets, ...(activeToken ? { token: activeToken } : {}) };

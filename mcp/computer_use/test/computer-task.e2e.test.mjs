@@ -7,7 +7,8 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { MAX_RETAINED_IMAGES, pruneMessageImages, resolveAdaptiveCaptureSpec } from '../agent-loop.mjs';
+import { resolveAdaptiveCaptureSpec } from '../tools-schema.mjs';
+import { MAX_RETAINED_IMAGES, pruneMessageImages } from '../vlm-client.mjs';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const ENTRY = path.join(ROOT, 'aap-computer.mjs');
@@ -211,20 +212,20 @@ rl.on('line', line => {
   return scriptPath;
 }
 
-test('pruneMessageImages keeps only the latest N screenshots and compacts old OCR lists', () => {
+test('pruneMessageImages keeps only the latest N screenshots and compacts old UI element lists', () => {
   const mkImg = id => ({ type: 'image', source: { type: 'base64', media_type: 'image/png', data: `img-${id}` } });
-  const bigOcr = 'Focused app: Demo\nOCR clickable text elements:\n' + Array.from({ length: 40 }, (_, i) => `t${i} [OCR] (100,100) "Item ${i}"`).join('\n');
+  const bigElements = 'Focused app: Demo\nObserved desktop elements:\n' + Array.from({ length: 40 }, (_, i) => `t${i} [OCR] (100,100) "Item ${i}"`).join('\n') + '\nEnd of desktop elements.';
   const msgs = [
-    { role: 'user', content: [{ type: 'text', text: bigOcr }, mkImg(0)] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: '1', content: [{ type: 'text', text: bigOcr }, mkImg(1)] }] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: '2', content: [{ type: 'text', text: bigOcr }, mkImg(2)] }] },
-    { role: 'user', content: [{ type: 'tool_result', tool_use_id: '3', content: [{ type: 'text', text: bigOcr }, mkImg(3)] }] },
+    { role: 'user', content: [{ type: 'text', text: bigElements }, mkImg(0)] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: '1', content: [{ type: 'text', text: bigElements }, mkImg(1)] }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: '2', content: [{ type: 'text', text: bigElements }, mkImg(2)] }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: '3', content: [{ type: 'text', text: bigElements }, mkImg(3)] }] },
   ];
   const pruned = pruneMessageImages(msgs, MAX_RETAINED_IMAGES);
   assert.equal(pruned[0].content[1].type, 'text');
-  assert.equal(pruned[0].content[0].text.includes('[earlier OCR element list omitted]'), true);
+  assert.equal(pruned[0].content[0].text.includes('[earlier UI element list omitted]'), true);
   assert.equal(pruned[1].content[0].content[1].type, 'text');
-  assert.equal(pruned[1].content[0].content[0].text.includes('[earlier OCR element list omitted]'), true);
+  assert.equal(pruned[1].content[0].content[0].text.includes('[earlier UI element list omitted]'), true);
   assert.equal(pruned[2].content[0].content[1].type, 'image');
   assert.equal(pruned[2].content[0].content[0].text.includes('Item 39'), true);
   assert.equal(pruned[3].content[0].content[1].type, 'image');
@@ -351,6 +352,7 @@ test('aap_computer_use end-to-end: windows, inspect, act, VLM task loop, focus g
     args: [ENTRY],
     env: {
       ...process.env,
+      AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
     },
@@ -564,6 +566,7 @@ test('aap_computer_use v1.1 VLM loop: clipboard, window_manage, wait_for, annota
     args: [ENTRY],
     env: {
       ...process.env,
+      AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
     },
@@ -666,6 +669,7 @@ test('aap_computer_use v1.2: vision-only mode, OCR, multi-display, drag_path, ke
     args: [ENTRY],
     env: {
       ...process.env,
+      AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
     },
@@ -785,6 +789,7 @@ test('aap_computer_use v1.3: desktop_guide, narrate mode, and copilot human-in-t
     args: [ENTRY],
     env: {
       ...process.env,
+      AAP_DATA_DIR: workDir,
       AAP_COMPUTER_USE_CONFIG: configFile,
       AAP_COMPUTER_HELPER_BIN: mockHelper,
     },

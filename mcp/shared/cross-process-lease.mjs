@@ -1,17 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdir, open, readdir, readFile, rename, rm, unlink } from 'node:fs/promises';
-import { hostname, homedir, uptime } from 'node:os';
+import { hostname, uptime } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { resolveAapLeasesDir } from './aap-paths.mjs';
+import { atomicWriteText } from './atomic-fs.mjs';
+
+export { resolveAapLeasesDir };
 
 const HOST_NAME = hostname();
 // 同一次操作系统启动期间 bootEpochMs 在数秒内稳定，断电重启后会跳变，可防止 PID 复用假活
 const BOOT_EPOCH_BUCKET = Math.floor((Date.now() - uptime() * 1000) / 60_000);
-
-export function resolveAapLeasesDir(env = process.env) {
-  const dataDir = env.AAP_DATA_DIR?.trim() || env.AAP_HOME?.trim() || path.join(homedir(), '.local', 'share', 'aap');
-  return path.join(path.resolve(dataDir), 'leases');
-}
 
 export function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -23,7 +22,7 @@ export function isProcessAlive(pid) {
   }
 }
 
-function sanitizeKey(scope, key) {
+export function formatLeaseFilename(scope, key) {
   const safeScope = String(scope || 'default').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32);
   const safeKey = String(key || 'global').replace(/[^a-zA-Z0-9._-]/g, '_');
   if (safeKey.length <= 48) return `${safeScope}__${safeKey}.lease.json`;
@@ -49,7 +48,7 @@ export function isLeaseStale(record, nowMs = Date.now()) {
   return { stale: false, reason: null };
 }
 
-async function readLeasePayload(lockPath) {
+export async function readLeasePayload(lockPath) {
   try {
     const raw = await readFile(lockPath, 'utf8');
     if (!raw.trim()) return null;
@@ -73,25 +72,24 @@ async function reclaimStaleLock(lockPath) {
 
 /**
  * 跨进程文件排他租约锁（零第三方依赖）：
- * - O_CREAT | O_EXCL 原子抢占 + { leaseId, pid, bootBucket, host, expiresAt, purpose }
+ * - O_CREAT | O_EXCL 原子抢占 + { leaseId, pid, bootBucket, host, expiresAt, purpose, meta }
  * - 自动回收已过期、原进程死亡或宿主机重启后遗留的陈旧锁（rename 防 TOCTOU）
- * - 支持自动心跳续约与 leaseId CAS 安全释放
+ * - 支持自动心跳续约（经 atomicWriteText + Windows 重试）与 leaseId CAS 安全释放
  */
 export async function acquireCrossProcessLease({
   dir,
-  lockPath: explicitLockPath,
   scope = 'resource',
   key = 'default',
   purpose = '',
+  meta = null,
   ttlMs = 60_000,
   waitTimeoutMs = 30_000,
   pollIntervalMs = 80,
+  reclaimStale = true,
   signal,
   env = process.env,
 } = {}) {
-  const lockPath = explicitLockPath
-    ? path.resolve(explicitLockPath)
-    : path.join(dir ? path.resolve(dir) : resolveAapLeasesDir(env), sanitizeKey(scope, key));
+  const lockPath = path.join(dir ? path.resolve(dir) : resolveAapLeasesDir(env), formatLeaseFilename(scope, key));
   await mkdir(path.dirname(lockPath), { recursive: true });
 
   const leaseId = randomUUID();
@@ -110,6 +108,7 @@ export async function acquireCrossProcessLease({
       scope,
       key,
       purpose,
+      ...(meta && typeof meta === 'object' ? { meta } : {}),
       pid: process.pid,
       host: HOST_NAME,
       bootBucket: BOOT_EPOCH_BUCKET,
@@ -137,18 +136,10 @@ export async function acquireCrossProcessLease({
         const cur = await readLeasePayload(lockPath);
         if (!cur || cur.leaseId !== leaseId) return false;
         const updated = { ...cur, expiresAt: Date.now() + Math.max(5_000, extraTtlMs) };
-        const tmp = `${lockPath}.renew.${process.pid}.${Date.now()}`;
         try {
-          const fh = await open(tmp, 'wx', 0o600);
-          try {
-            await fh.writeFile(JSON.stringify(updated), 'utf8');
-          } finally {
-            await fh.close();
-          }
-          await rename(tmp, lockPath);
+          await atomicWriteText(lockPath, JSON.stringify(updated), { backupLastGood: false });
           return true;
         } catch {
-          await rm(tmp, { force: true }).catch(() => {});
           return false;
         }
       }
@@ -171,18 +162,20 @@ export async function acquireCrossProcessLease({
       const existing = await readLeasePayload(lockPath);
       lastOwner = existing;
       const check = isLeaseStale(existing, Date.now());
-      if (check.stale) {
+      if (check.stale && reclaimStale) {
         const reclaimed = await reclaimStaleLock(lockPath);
         if (reclaimed) continue;
       }
 
-      if (Date.now() >= deadlineAt) {
+      if (Date.now() >= deadlineAt || (check.stale && !reclaimStale)) {
         const ownerDesc = lastOwner
           ? `pid=${lastOwner.pid}${lastOwner.purpose ? ` (${lastOwner.purpose})` : ''}`
           : 'unknown owner';
         const busy = new Error(`Resource lease busy for ${scope}:${key} (held by ${ownerDesc}) after ${waitTimeoutMs}ms.`);
-        busy.code = 'RESOURCE_LEASE_BUSY';
+        busy.code = check.stale ? 'RESOURCE_LEASE_INTERRUPTED' : 'RESOURCE_LEASE_BUSY';
         busy.owner = lastOwner;
+        busy.staleReason = check.stale ? check.reason : null;
+        busy.lockPath = lockPath;
         throw busy;
       }
 
@@ -204,24 +197,25 @@ export async function withCrossProcessLease(options, fn) {
 /**
  * 扫描并可选清理租约目录中的陈旧/僵死锁（供 doctor --fix 使用）。
  */
-export async function sweepStaleLeases(dir, { fix = false, nowMs = Date.now() } = {}) {
+export async function sweepStaleLeases(dir, { fix = false, nowMs = Date.now(), excludeScopes = [] } = {}) {
+  const excluded = new Set(excludeScopes);
   const entries = await readdir(dir, { withFileTypes: true }).catch(() => []);
   const active = [];
   const stale = [];
   const cleaned = [];
   for (const entry of entries) {
-    if (!entry.isFile()) continue;
-    if (!entry.name.endsWith('.lease.json') && !entry.name.endsWith('.lock')) continue;
+    if (!entry.isFile() || !entry.name.endsWith('.lease.json')) continue;
     const full = path.join(dir, entry.name);
     const payload = await readLeasePayload(full);
+    if (payload?.scope && excluded.has(payload.scope)) continue;
     const check = isLeaseStale(payload, nowMs);
     if (check.stale) {
-      stale.push({ path: full, reason: check.reason, pid: payload?.pid ?? null, purpose: payload?.purpose ?? '' });
+      stale.push({ path: full, reason: check.reason, pid: payload?.pid ?? null, purpose: payload?.purpose ?? '', scope: payload?.scope ?? '' });
       if (fix) {
         if (await reclaimStaleLock(full)) cleaned.push(full);
       }
     } else {
-      active.push({ path: full, pid: payload.pid, purpose: payload.purpose ?? '', expiresAt: payload.expiresAt });
+      active.push({ path: full, pid: payload.pid, purpose: payload.purpose ?? '', expiresAt: payload.expiresAt, scope: payload?.scope ?? '' });
     }
   }
   return { active, stale, cleaned };

@@ -8,7 +8,6 @@ import {
   estimateTaskBudget,
   parseBrowserTaskOutput,
   resolveDefaultChrome,
-  resolveDefaultClaude,
   resolveGatewayConfig,
   resolveSafeTmpDir,
   resolveSubprocessCommand,
@@ -67,7 +66,7 @@ test('resolveSubprocessCommand runs directly on darwin/linux and wraps with pyth
   );
 });
 
-test('resolveDefaultChrome and resolveDefaultClaude detect macOS, Linux, and Windows paths', () => {
+test('resolveDefaultChrome detects macOS, Linux, and Windows paths', () => {
   assert.equal(
     resolveDefaultChrome('darwin', p => p === '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'),
     '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -98,21 +97,13 @@ test('resolveDefaultChrome and resolveDefaultClaude detect macOS, Linux, and Win
     resolveDefaultChrome('win32', p => p === 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', {}),
     'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
   );
-  assert.equal(
-    resolveDefaultClaude({ PATH: '/usr/bin' }, 'darwin', p => p === '/Users/dev/.local/bin/claude', '/Users/dev'),
-    '/Users/dev/.local/bin/claude',
-  );
-  assert.equal(
-    resolveDefaultClaude({ Path: 'C:\\Windows\\System32' }, 'win32', p => p === 'C:\\Users\\dev\\.local\\bin\\claude.exe', 'C:\\Users\\dev'),
-    'C:\\Users\\dev\\.local\\bin\\claude.exe',
-  );
 });
 
 test('resolveGatewayConfig preserves AsterGate defaults and supports custom gateway overrides', () => {
   assert.deepEqual(resolveGatewayConfig({}), {
     model: DEFAULT_MODEL,
     gatewayUrl: DEFAULT_GATEWAY_URL,
-    route: 'anthropic-compat/' + DEFAULT_MODEL,
+    route: DEFAULT_MODEL,
   });
   assert.deepEqual(
     resolveGatewayConfig({ gatewayUrl: 'https://api.example.com/v1/messages', model: 'claude-sonnet-4-5' }),

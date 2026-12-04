@@ -203,7 +203,6 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
   const args = toolName === 'browser_task'
     ? {
         session: useIsolated ? 'isolated' : 'existing',
-        ...(!useIsolated ? { visible: true } : {}),
         startUrl,
         goal: goalText,
         timeoutMs: Math.min(opts.timeoutMs, 150_000),
@@ -415,8 +414,14 @@ if (isCli) {
   });
 
   if (opts.clearLocks) {
-    const opsDir = path.join(homedir(), '.local', 'share', 'aap', 'mcp', 'browser_task', 'browser-recovery', 'operations');
-    await rm(opsDir, { recursive: true, force: true }).catch(() => {});
+    const { readdir } = await import('node:fs/promises');
+    const { resolveAapLeasesDir } = await import('../../shared/aap-paths.mjs');
+    const leasesDir = resolveAapLeasesDir();
+    for (const f of await readdir(leasesDir).catch(() => [])) {
+      if (f.startsWith('browser-op__') && f.endsWith('.lease.json')) {
+        await rm(path.join(leasesDir, f), { force: true }).catch(() => {});
+      }
+    }
   }
 
   const needsFixtures = selected.some(t => String(t.startUrl || '').includes('{{FIXTURE_ORIGIN}}'));

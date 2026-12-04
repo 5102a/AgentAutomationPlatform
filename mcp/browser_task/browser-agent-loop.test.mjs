@@ -69,8 +69,8 @@ test('runInProcessBrowserAgent upgrades max_tokens to 4096 once when final JSON 
 
   const outcome = await runInProcessBrowserAgent({
     mcpServer,
-    proxyUrl: `http://127.0.0.1:${gateway.address().port}`,
-    proxyToken: 'tok',
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
     model: 'm',
     systemPrompt: 'sys',
     initialPrompt: 'read',
@@ -123,8 +123,8 @@ test('runInProcessBrowserAgent executes SSE tool loop over InMemoryTransport and
   const toolEvents = [];
   const outcome = await runInProcessBrowserAgent({
     mcpServer,
-    proxyUrl: `http://127.0.0.1:${gateway.address().port}`,
-    proxyToken: 'tok',
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
     model: 'test-model',
     systemPrompt: 'sys',
     initialPrompt: 'read page',

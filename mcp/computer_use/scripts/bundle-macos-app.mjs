@@ -5,7 +5,7 @@
  * 不再绑定 T3 Code / Terminal / IDE 等宿主客户端。
  */
 import { execFile } from 'node:child_process';
-import { chmod, copyFile, mkdir, writeFile } from 'node:fs/promises';
+import { chmod, copyFile, mkdir, readFile, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -21,6 +21,8 @@ const MACOS_DIR = path.join(CONTENTS_DIR, 'MacOS');
 const EXEC_PATH = path.join(MACOS_DIR, 'aap-desktop-helper');
 const BUNDLE_ID = 'com.aap.desktop-helper';
 const SIGN_IDENTITY = process.env.AAP_MACOS_SIGN_IDENTITY?.trim() || '-';
+const MCP_META = JSON.parse(await readFile(path.join(ROOT, 'mcp.json'), 'utf8'));
+const BUNDLE_VERSION = String(MCP_META.version);
 
 if (process.platform !== 'darwin') {
   console.error('bundle-macos-app.mjs 仅支持在 macOS 上运行。');
@@ -50,7 +52,7 @@ const infoPlist = `<?xml version="1.0" encoding="UTF-8"?>
   <key>CFBundlePackageType</key>
   <string>APPL</string>
   <key>CFBundleShortVersionString</key>
-  <string>1.0.0</string>
+  <string>${BUNDLE_VERSION}</string>
   <key>CFBundleVersion</key>
   <string>1</string>
   <key>LSUIElement</key>

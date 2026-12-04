@@ -23,6 +23,7 @@ import { assertAllowedPage, createCachedProviderProbe, selectReachableSession } 
 import { connectStagehandNative, probeNativeProvider } from './stagehand-native-client.mjs';
 import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal.mjs';
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
+import { openStateKernel } from '../shared/state-kernel.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
 
 const directWaitForSchema = z.strictObject({
@@ -277,7 +278,7 @@ export function registerDirectBrowserTools({
         displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
         profileDirectoryName: item.profileDirectoryName,
         default: item.default === true,
-        transport: item.transport || 'playwright',
+        transport: item.transport || 'stagehand-native',
         paired: Boolean(binding),
         online,
         origins: item.origins ?? [],
@@ -423,10 +424,45 @@ export function registerDirectBrowserTools({
       startUrl,
       provider: z.string().optional().describe('Configured paired Chrome profile.'),
       steps: browserBatchSteps,
+      operationId: z.string().max(120).optional().describe('Optional stable operation ID for policy approval binding.'),
+      approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy intercepts a high-risk batch.'),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, provider, steps, timeoutMs = 15_000 }, extra) => {
+  }, async ({ startUrl: targetUrl, provider, steps, operationId, approvalId, timeoutMs = 15_000 }, extra) => {
     const tool = 'browser_batch';
+    const hasMutatingSteps = steps.some(step => step.op !== 'read');
+    if (hasMutatingSteps) {
+      const kernel = openStateKernel({ env: process.env });
+      try {
+        const policy = kernel.evaluatePolicy('browser', JSON.stringify(steps));
+        if (policy.action === 'require_approval') {
+          const opId = operationId || `op_${Date.now()}`;
+          if (approvalId) {
+            const verified = kernel.verifyAndConsumeApproval({ operationId: opId, approvalId });
+            if (!verified.ok) {
+              const payload = { ok: false, error: { code: verified.code, message: `Approval check failed for ${opId}.` }, operationId: opId, approvalId };
+              return { isError: true, structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
+            }
+          } else {
+            const ticket = kernel.issueApproval({
+              operationId: opId,
+              kind: 'policy_guard',
+              actionSummary: `${policy.matchedRule?.description || '高危浏览器批量操作'}: browser_batch`,
+            });
+            const payload = {
+              status: 'approval_required',
+              operationId: opId,
+              approvalId: ticket.approvalId,
+              matchedRule: policy.matchedRule,
+              message: 'Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with approvalId.',
+            };
+            return { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
+          }
+        }
+      } finally {
+        kernel.close();
+      }
+    }
     return withDirectPairedSession({
       toolName: tool,
       errorCode: 'BROWSER_BATCH_FAILED',
@@ -467,7 +503,6 @@ export function registerDirectBrowserTools({
     inputSchema: {
       startUrl: startUrl.describe('HTTP or HTTPS page to inspect'),
       provider: z.string().max(100).optional().describe('Name of the registered Chrome profile provider (defaults to the default provider).'),
-      visible: z.boolean().optional().describe('Compatibility option. The capture preserves the current tab and window focus unless foreground: true is set.'),
       foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
       viewport: viewportSchema.optional().describe('Optional emulated viewport size & mobile flag (e.g. {width:390,height:844,mobile:true}).'),

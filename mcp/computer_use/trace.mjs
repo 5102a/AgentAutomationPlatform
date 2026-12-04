@@ -1,8 +1,8 @@
 import { randomUUID } from 'node:crypto';
-import { appendFile, mkdir, readFile } from 'node:fs/promises';
+import { stat } from 'node:fs/promises';
 import path from 'node:path';
 import { getCachedAapRuntimeVersion } from '../shared/aap-version.mjs';
-import { readTailJsonlEntries } from '../shared/trace-index.mjs';
+import { appendTraceEvent, appendTraceIndex, readTailJsonlEntries, readTraceEvents } from '../shared/trace-index.mjs';
 
 const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 
@@ -26,7 +26,7 @@ function desktopTraceVersionFields(overrides = {}) {
 
 /**
  * 从脱敏事件流实时聚合耗时拆解、步骤次数、定位命中方式与最慢步骤（Top 3），
- * 方便直接识别瓶颈与持续优化。
+ * 覆盖 desktop_task / desktop_batch / desktop_act 事件。
  */
 export function summarizeTraceEvents(events) {
   const actionsByType = {};
@@ -51,7 +51,7 @@ export function summarizeTraceEvents(events) {
   const timedEntries = [];
 
   for (const ev of events) {
-    const dur = typeof ev.durationMs === 'number' ? ev.durationMs : 0;
+    const dur = typeof ev.durationMs === 'number' ? ev.durationMs : (typeof ev.elapsedMs === 'number' ? ev.elapsedMs : 0);
     if (ev.event === 'model_turn') {
       modelRequests += 1;
       modelMs += dur;
@@ -67,7 +67,7 @@ export function summarizeTraceEvents(events) {
         fidelity[ev.fidelityTier] += 1;
       }
       timedEntries.push({ event: 'observe', tag: ev.tag, durationMs: dur, fidelityTier: ev.fidelityTier });
-    } else if (ev.event === 'action') {
+    } else if (ev.event === 'action' || ev.event === 'batch_step' || ev.event === 'atomic_action') {
       actionCount += 1;
       const actName = ev.action || 'unknown';
       actionsByType[actName] = (actionsByType[actName] ?? 0) + 1;
@@ -80,12 +80,13 @@ export function summarizeTraceEvents(events) {
       else if (ev.targeting === 'ocr_id') targeting.ocrId += 1;
       else if (ev.targeting === 'raw_coord') targeting.rawCoord += 1;
       else targeting.none += 1;
-      timedEntries.push({ event: 'action', step: ev.step, action: actName, durationMs: dur, targeting: ev.targeting });
+      if (ev.ok === false) errorCount += 1;
+      timedEntries.push({ event: ev.event, step: ev.step, action: actName, durationMs: dur, targeting: ev.targeting });
     } else if (ev.event === 'wait_for_settle') {
       settleMs += dur;
-      if (String(ev.note || '').includes('sawChange=false')) noChangeCount += 1;
+      if (ev.sawChange === false || String(ev.note || '').includes('sawChange=false')) noChangeCount += 1;
       timedEntries.push({ event: 'wait_for_settle', step: ev.step, durationMs: dur });
-    } else if (ev.event === 'action_error' || ev.event === 'guard_blocked' || ev.event === 'task_failed') {
+    } else if (ev.event === 'action_error' || ev.event === 'guard_blocked' || ev.event === 'task_failed' || ev.event === 'atomic_action_error') {
       errorCount += 1;
     }
   }
@@ -133,7 +134,6 @@ export function summarizeTraceEvents(events) {
 }
 
 export async function createDesktopTrace(traceRoot, meta = {}) {
-  await mkdir(traceRoot, { recursive: true });
   const id = `cu_${randomUUID().replace(/-/g, '').slice(0, 16)}`;
   const file = path.join(traceRoot, `${id}.jsonl`);
   const recordedEvents = [];
@@ -147,15 +147,13 @@ export async function createDesktopTrace(traceRoot, meta = {}) {
     markIndexed: () => { indexed = true; },
     isIndexed: () => indexed,
     async record(event, data = {}) {
-      const entry = {
-        ts: new Date().toISOString(),
+      const entry = await appendTraceEvent(file, {
         event,
         ...(!stampedFirstEvent ? versionFields : {}),
         ...data,
-      };
+      });
       stampedFirstEvent = true;
       recordedEvents.push(entry);
-      await appendFile(file, JSON.stringify(entry) + '\n', 'utf8');
     },
     summarize(overrideTotalMs) {
       const summary = summarizeTraceEvents(recordedEvents);
@@ -166,9 +164,8 @@ export async function createDesktopTrace(traceRoot, meta = {}) {
 }
 
 export async function appendDesktopTraceIndex(traceRoot, entry) {
-  await mkdir(traceRoot, { recursive: true });
   const indexPath = path.join(traceRoot, 'index.jsonl');
-  await appendFile(indexPath, JSON.stringify({ ts: new Date().toISOString(), ...desktopTraceVersionFields(entry), ...entry }) + '\n', 'utf8');
+  await appendTraceIndex(indexPath, { domain: 'desktop', ...desktopTraceVersionFields(entry), ...entry });
 }
 
 export async function listDesktopTraces(traceRoot, { limit = 20, tool, onlyFailed = false } = {}) {
@@ -177,7 +174,7 @@ export async function listDesktopTraces(traceRoot, { limit = 20, tool, onlyFaile
     limit,
     filter: item => {
       if (tool && item.tool !== tool) return false;
-      if (onlyFailed && item.ok !== false && item.completed !== false) return false;
+      if (onlyFailed && item.ok !== false) return false;
       return true;
     },
   });
@@ -193,13 +190,13 @@ export async function readDesktopTrace(traceRoot, traceId, limit = 100) {
     throw new Error('Invalid traceId format.');
   }
   const file = path.join(traceRoot, `${traceId}.jsonl`);
-  const raw = await readFile(file, 'utf8');
-  const allEvents = raw.split('\n').filter(Boolean).map(line => JSON.parse(line));
-  const events = allEvents.slice(-Math.max(1, Math.min(limit, 500)));
+  await stat(file);
+  const { totalEvents, events: allEvents } = await readTraceEvents(file);
+  const capped = Math.max(1, Math.min(limit, 500));
   return {
     traceId,
-    totalEvents: allEvents.length,
+    totalEvents,
     summary: summarizeTraceEvents(allEvents),
-    events,
+    events: allEvents.slice(-capped),
   };
 }

@@ -24,10 +24,7 @@ const allEnabled = (config?.browserProviders ?? []).filter(item => item.enabled 
 const singleMode = Boolean(requestedProvider && requestedProvider !== '*');
 const providers = singleMode
   ? allEnabled.filter(item => item.name === requestedProvider)
-  : (() => {
-      const nativeOnly = allEnabled.filter(item => item.transport === 'stagehand-native');
-      return nativeOnly.length > 0 ? nativeOnly : allEnabled;
-    })();
+  : allEnabled.filter(item => item.transport === 'stagehand-native');
 if (providers.length === 0) throw new Error('Stagehand native provider is not configured.');
 let provider = singleMode ? providers[0] : null;
 let files = provider ? nativeFiles(configFile, provider.name) : null;

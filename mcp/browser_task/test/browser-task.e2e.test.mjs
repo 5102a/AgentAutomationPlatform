@@ -1,7 +1,6 @@
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createRequire } from 'node:module';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -9,22 +8,10 @@ import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
-import { buildBaseEnv, resolveDefaultChrome, resolveDefaultClaude, resolveSubprocessCommand } from '../platform.mjs';
+import { buildBaseEnv, resolveDefaultChrome, resolveSubprocessCommand } from '../platform.mjs';
 import { startBrowserFixture } from './browser-fixture.mjs';
 
 const mcp = fileURLToPath(new URL('../', import.meta.url));
-const require = createRequire(import.meta.url);
-
-function resolveClaude() {
-  if (process.env.AAP_BROWSER_E2E_CLAUDE) return process.env.AAP_BROWSER_E2E_CLAUDE;
-  const musl = process.platform === 'linux' && !process.report.getReport().header.glibcVersionRuntime ? '-musl' : '';
-  try {
-    const manifest = require.resolve('@anthropic-ai/claude-agent-sdk-' + process.platform + '-' + process.arch + musl + '/package.json');
-    return path.join(path.dirname(manifest), process.platform === 'win32' ? 'claude.exe' : 'claude');
-  } catch {
-    return resolveDefaultClaude();
-  }
-}
 
 async function waitFor(check, description, timeout = 22_000) {
   const deadline = performance.now() + timeout;
@@ -38,12 +25,10 @@ async function waitFor(check, description, timeout = 22_000) {
 
 test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, async t => {
   const chrome = process.env.AAP_BROWSER_E2E_CHROME || resolveDefaultChrome();
-  const claude = resolveClaude();
-  const pythonw = process.env.AAP_RSI_PYTHONW;
+  const pythonw = process.env.AAP_PYTHONW;
   assert.ok(chrome && existsSync(chrome), 'Install Chrome/Chromium or set AAP_BROWSER_E2E_CHROME.');
-  assert.ok(claude && existsSync(claude), 'Install the browser MCP dependencies or set AAP_BROWSER_E2E_CLAUDE.');
   if (process.platform === 'win32') {
-    assert.ok(pythonw && path.isAbsolute(pythonw) && existsSync(pythonw), 'Use scripts/windows.pyw test:browser-mcp or set AAP_RSI_PYTHONW to pythonw.exe.');
+    assert.ok(pythonw && path.isAbsolute(pythonw) && existsSync(pythonw), 'Use scripts/windows.pyw test:browser-mcp or set AAP_PYTHONW to pythonw.exe.');
   }
 
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-browser-mcp-e2e-'));
@@ -57,7 +42,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     assert.deepEqual(fixture.errors, [], fixture.errors.join('\n'));
   });
   await writeFile(configFile, JSON.stringify({
-    chromeExecutable: chrome, claudeExecutable: claude, pythonw, browserProviders: [],
+    chromeExecutable: chrome, pythonw, browserProviders: [],
     gatewayUrl: fixture.origin + '/v1/messages', allowEmptyAuth: true,
     lanePresets: { test: { provider: 'unused-profile', headers: { 'X-AAP-Test-Lane': 'preset', 'X-AAP-Test-Keep': 'keep' } } },
   }));
@@ -65,8 +50,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     const entry = resolveSubprocessCommand(process.execPath, [path.join(mcp, 'aap-browser.mjs')], {
       pythonw, bridge: path.join(mcp, '..', 'stdio.pyw'),
     });
-    const env = { ...buildBaseEnv(), AAP_BROWSER_TASK_CONFIG: configFile, AAP_BROWSER_TASK_AUTH_TOKEN: '' };
-    delete env.BROWSER_TASK_EXISTING;
+    const env = { ...buildBaseEnv(), AAP_DATA_DIR: dir, AAP_BROWSER_TASK_CONFIG: configFile, AAP_GATEWAY_AUTH_TOKEN: '' };
     client = new Client({ name: 'aap-qa-e2e', version: '1.0.0' });
     await client.connect(new StdioClientTransport({
       ...entry, cwd: mcp, stderr: 'ignore',

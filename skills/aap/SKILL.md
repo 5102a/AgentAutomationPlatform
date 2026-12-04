@@ -1,13 +1,13 @@
 ---
 name: aap
-description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路由手册：提供真实登录态 Browser Use（browser_profiles/extract/inspect/batch/task/guide/trace）、原生桌面 Computer Use（desktop_windows/inspect/act/batch/task/guide/trace）、精简统一入口（mcp/hub.mjs）、确定性配方（aap recipe）、安全重入接力及免折腾运维（aap doctor/update/trace/capabilities）。
+description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路由手册：提供真实登录态 Browser Use（browser_profiles/extract/inspect/batch/task/guide/trace）、原生桌面 Computer Use（desktop_windows/inspect/act/batch/task/guide/trace）、精简统一入口（mcp/hub.mjs）、确定性配方（aap recipe）、安全重入接力与极简本机运维（aap mcp/doctor/update/trace/version）。
 ---
 
 # AAP 外骨骼使用指南（Personal Agent Exoskeleton）
 
-**核心分工**：主 Agent 是唯一大脑（负责对话、规划、代码、个人长期记忆与人类拍板）；AAP 是跨宿主的**物理外骨骼**（负责真实登录态网页、原生桌面软件、零模型确定性配方回放与高危写操作安全护栏）。
+**核心分工**：主 Agent 是唯一大脑（负责对话、规划、代码、个人长期记忆与人类拍板）；AAP 是跨宿主的**物理外骨骼**（负责真实登录态网页、原生桌面软件、零模型确定性配方回放与高危写操作安全护栏，空闲态零常驻服务、零数据库守护）。
 
-> **实时发现**：详细参数以 `aap capabilities --json` / `aap <cmd> --help` 或精简 Hub 的 `aap_discover` 为准。
+> **实时发现**：详细参数以 `aap <cmd> --help`、MCP 工具 Schema 或精简 Hub 的 `aap_discover` 为准。
 
 ---
 
@@ -20,7 +20,9 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 | **L2 灵巧手**<br>（受控探索） | `browser_task` / `desktop_task` | 陌生页面或复杂多步视觉交互；便宜子循环吸收 DOM/视觉噪声，只回传浓缩结果与物理证据 | 5–30s / 小模型 |
 | **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、脱敏轨迹排障 | 实时 |
 
-**精简统一入口（低上下文税）**：若宿主挂载了 `mcp/hub.mjs`（经 `supervisor.mjs` 永不断连热重载），常驻工具面自动压缩至 10 个核心工具，低频重参数通过 `aap_discover` 按需拉取。
+**两种接入形态（均经 `supervisor.mjs` 零断连热重载）**：
+- **极简单入口（推荐低上下文税）**：`aap mcp install aap --client <claude|codex|all>`（指向 `mcp/hub.mjs`，仅 10 个核心工具、Schema < 4KB，低频参数经 `aap_discover` 按需拉取）。
+- **独立双肢体入口**：`aap mcp install --all --client all`（分别注册 `aap_browser_use` 与 `aap_computer_use`）。
 
 ---
 
@@ -28,23 +30,15 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。一旦返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。
 2. **高危与人工拦截原地交权**：遇到 `approval_required`、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图与问题在原对话呈现给用户；用户确认或扫码后携原 `operationId` / `approvalId` 续跑，不另开审批台。
-3. **跨进程物理互斥**：多宿主并发操作桌面时由 OS 跨进程锁自动排队；不要强杀或绕过锁文件。
+3. **跨进程物理互斥**：多宿主并发操作桌面时由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。
 4. **重复活固化为配方**：同一套高价值网页/桌面步骤跑通后，用 `aap recipe save` 或 `aap recipe compile-from-trace <traceId> --name <name>` 沉淀为确定性配方，下次走 `browser_batch` / `desktop_batch` 秒级零幻觉回放（连续失败 3 次自动熔断回退探索）。
 
 ---
 
-## 三、极简日常运维 CLI（始终优先加 `--json`）
+## 三、极简本机运维 CLI（始终优先加 `--json`）
 
-- **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检状态内核、回收僵死锁、按配额滚动清理旧截图/成品录屏/过期 Trace，并重载在线 Chrome 扩展）。
-- **不断线热更新与回滚**：`aap update --client all --json`（本地调试用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。
+- **MCP 接入管理**：`aap mcp list --json` / `aap mcp install aap --client all` / `aap mcp install --all --client all`。
+- **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检状态内核 `state/aap.db`、回收僵死锁、按配额滚动清理旧截图/成品录屏/过期 Trace，并重载在线 Chrome 扩展）。
+- **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。
 - **跨端 Trace 分析**：`aap trace list --json` / `aap trace analyze --by-version --json`（默认聚合 Browser + Desktop 全部轨迹）。
-- **配方与策略管理**：`aap recipe list|show|save|compile-from-trace|remove|policies --json`。
-
----
-
-## 四、可选高级工作流命令（仅在显式启用重型研发工厂时使用）
-
-日常 Personal Agent 对话无需触发以下服务端编排命令；仅当需要多仓库并行代码工厂或历史任务平台时按需调用：
-- 单任务 / 多模块交付：`aap run "<目标>" --json`、`aap deliver`、`aap preset`
-- 本地经验库与离线巩固：`aap memory`、`aap dream`
-- 底层控制面与服务：`aap task`、`aap status`、`aap service`
+- **配方、策略与版本**：`aap recipe list|show|save|compile-from-trace|remove|policies --json`；`aap version --json`。

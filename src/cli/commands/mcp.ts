@@ -1,7 +1,7 @@
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { existsSync } from 'node:fs';
+import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import { resolveUpdateHome } from '../aap-home.ts';
 import { CliUsageError, flagBool, flagString, type ParsedArgs } from '../args.ts';
 import { emitJson, emitResult, EXIT_OK } from '../format.ts';
 import type { CliContext } from '../context.ts';
@@ -9,9 +9,9 @@ import type { CliContext } from '../context.ts';
 interface McpRegistration {
   readonly name: string;
   readonly version: string;
-  readonly legacyName?: string;
   readonly description: string;
   readonly supported: boolean;
+  readonly defaultInstall?: boolean;
 }
 
 interface Catalog {
@@ -26,28 +26,8 @@ interface Catalog {
 }
 
 function resolveSnapshotCatalog(env: NodeJS.ProcessEnv): string | null {
-  const updateHome = env.AAP_UPDATE_HOME?.trim()
-    ? resolve(env.AAP_UPDATE_HOME.trim())
-    : join(homedir(), '.local', 'share', 'aap', 'updates');
-  const currentCatalog = join(updateHome, 'current', 'mcp', 'catalog.mjs');
-  if (existsSync(currentCatalog)) return currentCatalog;
-  const statePath = join(updateHome, 'state.json');
-  if (!existsSync(statePath)) return null;
-  try {
-    const state = JSON.parse(readFileSync(statePath, 'utf8')) as { current?: { snapshotDir?: string } };
-    const snapshotDir = state?.current?.snapshotDir;
-    if (!snapshotDir) return null;
-    const mcpBase = join(snapshotDir, 'mcp');
-    if (!existsSync(mcpBase)) return null;
-    for (const entry of readdirSync(mcpBase, { withFileTypes: true })) {
-      if (!entry.isDirectory()) continue;
-      const candidate = join(mcpBase, entry.name, 'mcp', 'catalog.mjs');
-      if (existsSync(candidate)) return candidate;
-    }
-  } catch {
-    return null;
-  }
-  return null;
+  const currentCatalog = join(resolveUpdateHome(env), 'current', 'mcp', 'catalog.mjs');
+  return existsSync(currentCatalog) ? currentCatalog : null;
 }
 
 function catalogPath(env: NodeJS.ProcessEnv): string {
@@ -59,11 +39,7 @@ function catalogPath(env: NodeJS.ProcessEnv): string {
     return file;
   }
   const repo = resolve(dirname(fileURLToPath(import.meta.url)), '../../..');
-  const releases = dirname(repo);
-  const local = dirname(releases);
-  const host = basename(releases) === 'releases' && basename(local) === '.local'
-    && /^[a-f0-9]{40}$/.test(basename(repo)) ? dirname(local) : repo;
-  const repoCatalog = resolve(join(host, 'mcp'), 'catalog.mjs');
+  const repoCatalog = resolve(join(repo, 'mcp'), 'catalog.mjs');
   if (existsSync(repoCatalog)) return repoCatalog;
   const snapshotCatalog = resolveSnapshotCatalog(env);
   if (snapshotCatalog) return snapshotCatalog;
@@ -94,11 +70,13 @@ export async function runMcpCommand(
   if (command === 'install' ? all === (names.length > 0) : names.length !== 1) {
     throw new CliUsageError(command === 'install' ? '请指定要安装的 MCP 名称，或单独使用 --all。' : '请指定一个 MCP 名称。');
   }
-  const selected = all ? registry : [...new Set(names.map(name => {
-    const server = registry.find(item => item.name === name || item.legacyName === name);
-    if (!server) throw new CliUsageError(`未登记的 MCP：${name}`);
-    return server;
-  }))];
+  const selected = all
+    ? registry.filter(item => item.defaultInstall !== false)
+    : [...new Set(names.map(name => {
+      const server = registry.find(item => item.name === name);
+      if (!server) throw new CliUsageError(`未登记的 MCP：${name}`);
+      return server;
+    }))];
   if (command === 'config') {
     emitJson(ctx.stdout, await catalog.config(selected[0]!, ctx.env));
   } else if (command === 'serve') {

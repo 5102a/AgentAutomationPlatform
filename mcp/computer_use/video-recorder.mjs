@@ -4,17 +4,8 @@ import {
   MAX_RECORDING_MS,
   MIN_RECORDING_MS,
   encodeFrameSequence,
-  resolveFfmpeg,
   resolveUniformSpeed,
 } from '../shared/video-encoder.mjs';
-
-export {
-  DEFAULT_MAX_RECORDING_MS,
-  MAX_RECORDING_MS,
-  MIN_RECORDING_MS,
-  resolveFfmpeg,
-  resolveUniformSpeed,
-};
 
 export function normalizeRegionRect(region) {
   if (!region) return undefined;

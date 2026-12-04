@@ -2,250 +2,80 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createClient } from '@aap/sdk';
-import { CliUsageError, flagBool, flagString, parseArgv } from './args.ts';
-import type { AapClient, CliContext } from './context.ts';
+import { CliUsageError, flagBool, parseArgv } from './args.ts';
+import type { CliContext } from './context.ts';
 import {
+  emitResult,
   EXIT_OK,
   formatError,
   type OutputStream,
 } from './format.ts';
-import { createDefaultLauncherRunner, type LauncherRunner } from './launcher.ts';
-import {
-  runHealth,
-  runObservability,
-  runStatus,
-  runVersion,
-  runWorkflowCommand,
-} from './commands/system.ts';
-import { runTaskCommand } from './commands/tasks.ts';
-import { runTraceCommand } from './commands/trace.ts';
-import { runMcpCommand } from './commands/mcp.ts';
-import { runUpdateCommand } from './commands/update.ts';
 import { runDoctorCommand } from './commands/doctor.ts';
-import { runEndToEndCommand } from './commands/run.ts';
-import { runPresetCommand } from './commands/presets.ts';
+import { runMcpCommand } from './commands/mcp.ts';
 import { runRecipeCommand } from './commands/recipe.ts';
-import { runCapabilitiesCommand } from './commands/capabilities.ts';
-import { runDeliverCommand } from './commands/deliver.ts';
-import { runMergeQueueCommand, runSlotCommand } from './commands/factory.ts';
-import { runMemoryCommand } from './commands/memory.ts';
-import { runDreamCommand } from './commands/dream.ts';
-import { runRepoCommand } from './commands/repo.ts';
-import {
-  runApprovalCommand,
-  runContextCommand,
-  runInbox,
-} from './commands/decisions.ts';
-import { runWorkerCommand } from './commands/runtime.ts';
-import {
-  runBackupCommand,
-  runReleaseCommand,
-  runServiceCommand,
-} from './commands/ops.ts';
+import { runTraceCommand } from './commands/trace.ts';
+import { formatLocalVersions, runUpdateCommand } from './commands/update.ts';
+import { collectLocalVersions } from './update-engine.ts';
 
 /**
- * AAP CLI-First 统一入口。
+ * AAP 外骨骼 CLI 极简统一入口（纯本机、零常驻服务、零数据库依赖）。
  *
- * 分层边界（硬契约）：
- * - `@aap/sdk` 是唯一的程序接入核心；本 CLI 是面向终端、脚本与外部 Agent 的薄接入层，
- *   所有控制面与业务命令均只经 `@aap/sdk` 发起，不私拼 HTTP、不直连数据库；
- * - 本机服务生命周期由 `scripts/windows.pyw` 监督器管理，Windows 使用无控制台进程链。
+ * 只保留 6 个核心外挂运维与确定性资产命令域：
+ * - `mcp`     ：本机 MCP 目录、统一外骨骼 Hub / Browser / Computer 接入安装与运行
+ * - `doctor`  ：全链路体检、状态内核自检、僵死锁回收与磁盘配额滚动 GC
+ * - `update`  ：版本状态、检查、热切升级（含扩展自动重载）与一键回滚
+ * - `recipe`  ：确定性执行配方与安全拦截策略管理（`state/aap.db`）
+ * - `trace`   ：Browser Use / Computer Use 脱敏 Trace 浏览与根因聚类分析
+ * - `version` ：离线查看 CLI / MCP / Chrome 扩展 / Skill / Native Host 全组件版本
  */
 
-export const CLI_HELP = `AAP CLI — Agent Automation Platform 统一命令行接入层（基于 @aap/sdk）
+export const CLI_HELP = `AAP CLI — Personal Agent 物理外骨骼极简命令行入口
 
 用法：
   aap <命令域> [子命令] [参数] [全局选项]
-  aap <命令域> --help    查看该命令域的详细参数、选项与示例（如 aap task --help）
+  aap <命令域> --help    查看该命令域的详细参数、选项与示例
 
 全局选项：
-  --api <url>           AAP 服务地址（默认 AAP_API_URL 或 http://127.0.0.1:\${AAP_PORT:-8786}，禁止 localhost）
-  --ops-token <token>   高危运维凭据（默认读取 AAP_OPS_TOKEN）
-  --json                输出纯 JSON（机器与 Agent 自动化友好）
-  -h, --help            查看帮助信息（可与具体命令域组合：aap task --help）
+  --json                 输出纯 JSON（机器与 Agent 自动化友好）
+  -h, --help             查看帮助信息
 
-命令域（产品能力 — 安装 AAP CLI 后开箱即用）：
-  run "<目标>"          端到端泛任务交付统一入口（支持 --preset / --spec、自动推荐工作流、等待与自动验收；收口后默认自动提炼经验）
-  deliver               复杂任务（全栈契约并发/前端/后端/三权分立/多模块/阶梯蜂群）DAG 编排交付：init "<目标>" | (--plan <plan.json> | --preset <name>) [--integrate] [--merge-queue] [--no-learn] [--retries 0..3] [--report <file.md>] [--resume-from <prev-result.json>]
-  slot                  动态运行槽位池（多并发端口/测试库/浏览器 Profile 隔离）：list | reclaim
-  merge-queue           持久化并发合流队列（串行自动 Rebase + 回归验证 + 原子 CAS）：list | drain | retry <itemId> | remove <itemId>
-  repo                  多项目 Git 仓库注册表（跨项目动态路由）：list | register [path] [--name <alias>] | remove <name>
-  preset                可复用泛任务预设库：list | show <name> | save <name> | capture <name> | remove <name>
-  memory                跨会话经验记忆库（分层+预算+衰减，由 AAP 本机目录统一托管）：list | get | add | update | supersede | learn --from-task <id> | search | stats | prune | compact | remove
-  dream                 离线 AutoDream 巩固与克制草案管理（托管于 AAP 本机目录）：status | run | list | show <runId> | draft (list|show|edit|approve|reject|install|remove)
-  capabilities          一键能力发现（离线输出全部工作流、预设、MCP 与入口契约，Agent 首选）
-  workflow              工作流目录与推荐：list [--local|--all] | show <id> [--local] | recommend "<目标>" [--local] |
-                        enable <id> | disable <id> | add <file> | remove <id>
-  trace                 全量 Trace 归档与根因/优化分析：list [--source workflow|browser|desktop|all] [--limit N] | analyze [--days N]
-  doctor                本机全链路自检与自愈：doctor [--fix] [--json]（含 t3-providers 实例一致性）
-  task                  任务管理：list | get | submit | cancel | archive | unarchive | delete | tree |
-                        trace | routing | rerun-plan | rerun | replan | decide | preview | watch
-  status [taskId]       Workflow 实例总览与任务 DAG
-                        选项：--watch|-w  --interval <ms>  --task <id>  --limit <N>  --all
-  inbox                 查看「待我决定」收件箱（待审批 + 待验收）
-  approval              人工审批：list | decide <approvalId>
-  context               共享上下文（血缘+失效+CRUD）：list | get | write | supersede | remove
-  mcp                   本机 MCP 目录：list | config | install | serve
-  update                统一版本检查、一键升级与回滚：status | check | apply | rollback
-  version               发行版本信息（支持 --local / --all 查看全组件版本）
-  health                健康探针与迁移完整性
-
-命令域（本机服务与运行运维）：
-  service               本机服务启停与状态（Windows、Linux、macOS）：
-                        status | start | stop | restart [--no-wait] [--wait-ms N] |
-                        check-config | migrate
-  worker                多 Worker 池：list | drain <workerId> | reap
-  observability         任务分布、连接池水位与路线图遥测
-  backup / restore      隔离数据备份与恢复
-
-命令域（AAP 仓库工程专用 — 仅限 AAP 源码仓库内开发/发版使用）：
-  service               build | test | docs-check | harness-check
-  release               不可变发行管理：status | pack | verify | activate | rollback
-
-Agent 快速闭环（推荐始终加 --json）：
-  1. 发现可用工作流与输入 Schema：
-     aap workflow list --json
-     aap workflow show <workflowId> --json
-  2. 派单并等待进入待验收/终态（--idempotency-key 可省略，省略时自动生成 UUID）：
-     aap task submit --workflow <workflowId> --title "<标题>" --input '<JSON>' --wait --timeout-ms 300000 --json
-  3. 预览交付产物并验收收口：
-     aap task preview <taskId> --json
-     aap task decide <taskId> --decision accept --json
+核心命令域：
+  mcp                    本机 MCP 目录与客户端接入：list | config <名称> | install <名称...|--all> [--client <Agent|all>] | serve <名称>
+  doctor                 全链路环境体检、状态内核自检、僵死锁自愈与滚动 GC：doctor [--fix] [--gc] [--dry-run] [--json]
+  update                 统一版本检查、无感热切升级与回滚：status | check | apply | rollback
+  recipe                 确定性执行配方与安全策略（state/aap.db）：list | show | save | compile-from-trace | remove | policies
+  trace                  跨端执行轨迹浏览与根因分析：list | analyze [--source all|browser|desktop] [--aap-version <ver>] [--days N]
+  version                查看本机全部组件版本与当前激活快照（--json）
 
 退出码：
-  0 成功 | 2 参数错误 | 3 API 4xx | 4 API 5xx/503 | 5 网络不可达 | 1 未知错误
+  0 成功 | 2 参数错误 | 5 网络错误 | 1 执行失败
 `;
 
 export const DOMAIN_HELP: Readonly<Record<string, string>> = {
-  mcp: `AAP 本机 MCP 目录
+  mcp: `aap mcp — 本机 MCP 目录与宿主客户端接入
 
-  aap mcp list
+用法：
+  aap mcp list [--json]
   aap mcp config <名称>
-  aap mcp install <名称...> [--client <Agent|all>]
-  aap mcp install --all [--client <Agent|all>]
+  aap mcp install <名称...> [--client <Agent|all>] [--json]
+  aap mcp install --all [--client <Agent|all>] [--json]
   aap mcp serve <名称>
-`,
-  run: `aap run — Agent-First 端到端泛任务交付统一入口
-
-用法：
-  aap run ["<目标描述>"] [--preset <name> | --spec <file.json|->] [--workflow <id>] [--title <标题>]
-                         [--repo <path>] [--base-commit <sha>] [--paths <a,b>] [--acceptance <标准1;标准2>]
-                         [--input <json>] [--goal <json>] [--idempotency-key <uuid>]
-                         [--scale <1..5>] [--scale-strategy best|race] [--save-preset <name>] [--report <file.md>]
-                         [--no-learn] [--no-memory] [--no-wait] [--timeout-ms <ms>] [--auto-accept] [--dry-run] [--json]
 
 说明：
-  - 省略 --workflow 时自动按目标描述推荐最匹配工作流；在 Git 仓库内自动探测 repository 与 baseCommit。
-  - 支持 --preset <name>（复用 aap preset save 沉淀的配方）或 --spec <file.json> 零转义派单。
-  - 传 --scale <2..5> 开启高并发多候选缩放（Best-of-N 择优 --scale-strategy best 或投机竞速 race），自动注入差异化探索视角并归档落选候选；
-    race 策略胜出后还会尽力取消其余未收口候选，回执 cancelledLosers / cancelledLoserErrors 如实记录结果（失败不阻断交付）。
-  - 默认等待任务进入 review/终态，返回结构化 nextAction（下一步可执行命令）；传 --auto-accept 可自动验收收口。
-  - 任务收口后默认自动提炼一条结构化经验（成功记目标+工作流+交付摘要，失败记根因）并按 scope+pattern 去重写入本机记忆库；
-    --no-learn 显式关闭（--learn 保留向后兼容，语义仍是开启）；--no-wait 与 --dry-run 下任务尚未收口，自动跳过并如实标注。
-  - 传 --dry-run 仅预览推荐工作流与自动构造的请求体，不实际派单。
+  - 支持统一精简外骨骼入口 aap（mcp/hub.mjs，10 工具 / 3.6KB Schema）以及 aap_browser_use / aap_computer_use。
+  - 默认通过 supervisor.mjs 挂载，支持更新期间零断连热重载与坏版本自动回滚。
 `,
-  preset: `aap preset — 本机可复用泛任务预设管理（单任务配方 / DAG 交付计划）
+  doctor: `aap doctor — 本机全链路环境体检与零运维自愈
 
 用法：
-  aap preset list [--json]
-  aap preset show <name> [--json]
-  aap preset save <name> (--from <file.json> | --spec <json> | --spec-file <path|->) [--json]
-  aap preset save <name> --from-plan <plan.json|-> [--json]
-  aap preset capture <name> --from-task <taskId> [--auto-accept] [--json]
-  aap preset remove <name> [--json]
+  aap doctor [--fix] [--gc] [--dry-run] [--json]
 
 说明：
-  - save 默认沉淀单任务配方（goal / workflow / paths / acceptance 等），用 aap run --preset <name> 复用。
-  - --from-plan 读取交付计划并经 validateDeliverPlan 校验后固化为 DAG 计划预设（list 标为「DAG计划」），
-    用 aap deliver --preset <name> 复用；它与 --from / --spec / --spec-file 互斥（同时传退出 2），
-    文件不可读或计划不合法同样退出 2。
+  - 巡检 Node 版本、独立 CLI 垫片、updates/current/mcp 热重载指针、Chrome Native Host、在线扩展 /ready、
+    Desktop Helper、GitHub 凭据链、状态内核 state/aap.db（≤5 表）、跨进程僵死锁与磁盘配额。
+  - --fix 同步执行客户端修复、扩展热重载、僵死锁回收与磁盘配额 GC；--gc 仅执行产物滚动清理。
 `,
-  deliver: `aap deliver — 复杂任务（全栈契约并发 / 纯前端 / 纯后端 / 三权分立 / 多模块 / 阶梯蜂群）DAG 编排、契约接力、自动合流与端到端验收
-
-用法：
-  aap deliver init "<复杂需求目标>" [--template fullstack|frontend|backend|separation|modular|tiered] [--out <plan.json>] [--json]
-  aap deliver (--plan <plan.json|-> | --preset <name>) [--integrate] [--merge-queue] [--target-branch <branch>] [--no-auto-accept]
-              [--no-learn] [--dry-run] [--concurrency 1..16] [--timeout-ms N] [--retries 0..3]
-              [--report <file.md>] [--resume-from <prev-result.json>] [--json]
-
-说明：
-  - --plan <plan.json|-> 与 --preset <name> 二选一（同时传按用法错误退出 2）；--preset 读取 aap preset save --from-plan
-    固化的 deliverPlan 并再次经 validateDeliverPlan 校验后执行（预设不存在或不含 deliverPlan 同样退出 2）。
-  - 按 dependsOn 拓扑并发调度，上游节点交付后自动将 candidateSha、改动文件与契约摘要注入下游节点；
-  - 传 --integrate 在全部节点交付后按拓扑序自动安全 cherry-pick 合流至目标仓库并执行 finalVerify 验收命令；
-  - 传 --merge-queue（或在计划中设 mergeQueue: true）走持久化合流队列，并发交付时按 FIFO 串行基于最新 HEAD 自动 Rebase + 回归验证 + 原子 CAS 合入；
-  - 节点配置 needsRuntimeSlot: true 时自动申请独占动态运行槽位（端口/测试库/Chrome Profile），完工自动释放；
-  - 收口后默认自动提炼单节点与整单编排经验并回写记忆正负反馈；--no-learn 显式关闭（--learn 保留向后兼容）；
-  - 节点级自动重试：计划可用 defaultRetries（全节点默认）、节点用 retries 覆盖，--retries <0..3> 在命令行统一覆盖（优先于两者）；
-    节点终态为 failed/rejected/error 且仍有剩余次数时自动重新派单，本轮失败步骤 error 以「[上次尝试失败根因与规避提示]」拼入下次 goal，
-    每次重试使用新的幂等键；回执每个节点带 attempts（1 表示首次成功），报告在 attempts>1 时标注「（N次尝试）」。
-    --retries 非法取值（非整数或超出 0..3）按用法错误退出 2。
-  - --report <file.md> 导出结构化 Markdown 端到端交付报告（概要、拓扑、节点表格、集成合流与 finalVerify 命令/exitCode/输出摘要、沉淀经验条数），
-    JSON 回执额外返回 reportFile 绝对路径；--dry-run 下同样生成计划预览报告。
-  - --resume-from <prev-result.json> 断点续跑：读取上一轮 aap deliver --json 完整回执，ok=true 且终态为 delivered/review 的节点直接复用
-    （保留原 taskId/candidateSha/changedFiles/summary，节点标注 resumed=true），只重新派发失败节点及其下游；上游本轮被重跑时下游必须重跑。
-    JSON 回执额外返回 resumedNodes 节点 ID 列表；非法文件或格式按用法错误退出 2。
-`,
-  slot: `aap slot — 动态运行槽位池（离线可用，为并发前后端任务隔离端口/测试库/浏览器 Profile）
-
-用法：
-  aap slot list [--json]
-  aap slot reclaim [--json]
-`,
-  'merge-queue': `aap merge-queue — 持久化并发合流队列（离线可用，解决多并发需求 CAS 合入撞车）
-
-用法：
-  aap merge-queue list [--repo <path>] [--json]
-  aap merge-queue drain [--repo <path>] [--max-cas-retries N] [--json]
-  aap merge-queue retry <itemId> [--repo <path>] [--json]
-  aap merge-queue remove <itemId> [--repo <path>] [--json]
-`,
-  repo: `aap repo — 本机多项目 Git 仓库注册表（离线可用，服务端按仓库名动态隔离路由）
-
-用法：
-  aap repo list [--json]
-  aap repo register [path] [--name <alias>] [--json]
-  aap repo remove <name> [--json]
-`,
-  capabilities: `aap capabilities — Agent-First 一键能力发现（离线可用）
-
-用法：
-  aap capabilities [--json]
-`,
-  memory: `aap memory — 本机跨会话经验记忆库（离线可用，aap run 自动注入相关经验）
-
-用法：
-  aap memory list [--scope <scope>] [--tag <tag>] [--json]
-  aap memory add --pattern "<触发场景>" --guidance "<可执行经验>" [--scope global|<repo>] [--tags a,b] [--json]
-  aap memory learn --from-task <taskId> [--json]
-  aap memory search "<目标描述>" [--scope <scope>] [--limit N] [--json]
-  aap memory stats [--json]
-  aap memory prune [--max-entries N] [--dry-run] [--json]
-  aap memory compact [--scope <scope>] [--threshold <0.5..0.95>] [--dry-run] [--json]
-  aap memory remove <id> [--json]
-
-说明：
-  - learn 从 review / delivered / rejected / failed 任务自动提炼一条结构化经验：成功任务记目标、工作流与交付摘要，
-    失败任务记失败步骤根因与复发规避；不写入任务 UUID 与绝对路径。
-  - 落库按 scope（仓库名，缺省 global）+ pattern（目标@工作流）去重：命中既有条目即覆盖更新，回执 created=false。
-  - prune 淘汰噪声经验：failureHits >= 2 且 successHits === 0 的条目一律移除；给出 --max-entries N 时其余条目按
-    成功率与命中数排序裁剪到 N 条。--dry-run 只预览 removedIds / remaining 不落盘，回执字段 remaining 为淘汰后条数。
-  - compact 做语义归并：同一 scope 且同状态维度（[成功] / [失败] / 通用互不跨状态合并）内，按 pattern+tags 的
-    词元集合（中文二元组 + 英文词元）计算 Jaccard 相似度，>= --threshold（默认 0.65）归并到同簇代表条目并累加
-    命中与正负反馈计数、去重合并 tags；--dry-run 只预览 groups / removedCount / remaining 不落盘。
-`,
-  doctor: `aap doctor — 本机全链路环境体检（CLI / MCP 热重载 / 扩展 / Native Host / Desktop Helper / GitHub 认证 / T3 Provider 实例一致性）
-
-用法：
-  aap doctor [--fix] [--json]
-
-说明：
-  - t3-providers 查询本机 T3 实时实例目录，比对已启用工作流引用的 t3Providers.instance；
-    实例不可用或无法查询目录时输出 WARN。
-  - 该项只产出 OK/WARN，不改变 doctor 的退出码与整体 ok 判定；设置文件缺失时如实 WARN。
-`,
-  update: `aap update — 统一版本观测、一键更新与回滚（CLI / MCP / Chrome 扩展 / 产品 Skill / Native Host）
+  update: `aap update — 统一版本观测、无感热更新与一键回滚
 
 用法：
   aap update status [--json]
@@ -255,113 +85,6 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
                      [--manifest <path>] [--only <list>] [--client <Agent|all>]
                      [--dry-run] [--force] [--skip-build] [--json]
   aap update rollback [--to <release>] [--json]
-`,
-  task: `aap task — 任务全生命周期管理
-
-用法：
-  aap task list [--status queued|running|review|delivered|rejected|failed] [--workflow <wf>]
-                [--archived | --all]
-  aap task get <taskId>
-  aap task submit --workflow <wf> --title <标题> (--input <json> | --input-file <path|->)
-                  [--goal <json> | --goal-file <path|->] [--idempotency-key <uuid>]
-                  [--wait] [--timeout-ms <ms>]
-  aap task preview <taskId> [--version <N>] [--out <filePath>]
-  aap task decide <taskId> --decision accept|reject [--version <N>] [--sha256 <hex>]
-  aap task cancel <taskId> [--reason <text>]           # 取消 queued/running/review 任务（未完成步骤转 superseded）
-  aap task archive <taskId>                            # 归档 delivered / rejected / failed 任务
-  aap task unarchive <taskId>                          # 将已归档任务原样恢复到原状态
-  aap task delete <taskId>                             # 仅允许删除已归档的任务
-  aap task respond <taskId> --input <json>
-  aap task watch <taskId> [--after <seq>] [--no-reconnect] [--until-terminal]
-  aap task replan <taskId> [--version <N>] [--input <json> | --input-file <path|->]
-                  [--goal <json> | --goal-file <path|->]
-  aap task rerun-plan <taskId> [--from-version <N>]
-  aap task rerun <taskId> [--from-version <N>]
-  aap task tree <taskId>
-  aap task trace <taskId> [--max-depth <N>] [--max-nodes <N>]
-  aap task routing <taskId> --project <projectId>
-
-说明：
-  - --input 与 --input-file 二选一；--input-file - 表示从 stdin 读取 JSON 对象。
-  - --idempotency-key 可省略（自动生成小写 UUID）；重试同一请求时请复用相同 UUID（大写 UUID 会自动转小写）。
-  - --wait 会订阅事件流直到任务进入 review / delivered / rejected / failed；配合 --json 返回完整任务快照（任务 ID 在 .task.id）。
-  - decide 省略 --version 与 --sha256 时会自动读取任务当前版本与交付物摘要。
-  - cancel 只接受 queued / running / review；未完成步骤转 superseded、租约被清空、任务转 rejected；
-    已 rejected 的任务幂等返回（alreadyCancelled=true），delivered / failed 返回冲突。
-
-示例：
-  # 代码快速修复（单节点闭环）
-  aap task submit --workflow agent.code-quick-fix.v1 --title "修复边界校验" \\
-    --input '{"repository":"my-repo","baseCommit":"<40位SHA>","allowedPaths":["src/"],"originalRequest":"修复空值校验"}' \\
-    --goal '{"objective":"修复空值校验","acceptance":["单测通过"]}' \\
-    --wait --timeout-ms 300000 --json
-
-  # 标准代码交付（设计 -> 开发 -> 独立评审 -> 验收）
-  aap task submit --workflow agent.code-delivery.v1 --title "新增导出接口" \\
-    --input '{"repository":"my-repo","baseCommit":"<40位SHA>","allowedPaths":["src/"],"originalRequest":"新增导出接口并兼容旧调用方"}' \\
-    --goal '{"objective":"新增导出接口","acceptance":["接口与回归测试通过"]}' \\
-    --wait --timeout-ms 600000 --json
-
-  # 预览与验收
-  aap task preview <taskId> --json
-  aap task decide <taskId> --decision accept --json
-`,
-  workflow: `aap workflow — 工作流发现、本机启用选择与本地工作流管理
-
-用法：
-  aap workflow list [--local|--all] [--json]
-  aap workflow show <workflowId> [--local] [--json]
-  aap workflow enable <workflowId> [--json]
-  aap workflow disable <workflowId> [--json]
-  aap workflow add <file.json> [--name <target.json>] [--json]
-  aap workflow remove <workflowId> [--json]
-
-说明：
-  - 产品内置共享工作流随 aap 安装/更新自动同步；本机自定义与覆盖放在 ~/.local/share/aap/workflows/。
-  - 默认 list/show 查询运行中的 AAP 服务；加 --local 或 --all 查看本机已安装的内置+本地目录与启用状态。
-  - enable / disable / add / remove 修改本机目录，重启 AAP 服务后生效。
-  - 派单前先调用 aap workflow show <workflowId> --json 读取严格 inputSchema 与字段说明。
-`,
-  trace: `aap trace — 全量工作流 / Browser Use / Computer Use Trace 归档浏览、失败根因聚类与流程优化分析
-
-用法：
-  aap trace list [--source workflow|browser|desktop|all] [--aap-version <ver>] [--workflow <id>] [--status <st>] [--limit <N>] [--dir <path>] [--json]
-  aap trace analyze [--source workflow|browser|desktop|all] [--aap-version <ver>] [--by-version] [--days <N>] [--workflow <id>] [--dir <path>] [--json]
-
-说明：
-  - 默认 --source workflow 读取 ~/.local/share/aap/traces/dev/ 下的工作流归档；传 --source all|browser|desktop 可统一聚合 Browser Use 与 Computer Use 的 index.jsonl 轨迹。
-  - trace analyze 会聚合成功率、P95 耗时、失败根因聚类与 backupT3 降级热点，输出可执行优化建议，适合定期巡检。
-`,
-  status: `aap status — Workflow 实例总览与任务 DAG
-
-用法：
-  aap status [taskId] [--task <id>] [--watch|-w] [--interval <ms>] [--limit <N>] [--all] [--max-ticks <N>]
-
-说明：
-  - 总览按 Workflow 分组，每个运行实例显示一行阶段。传任务 ID 展开详细 DAG。
-  - --limit 范围 1..50（终端默认 50、--json 默认 5）；--interval 最小 200ms（默认 1500ms）。
-  - 配合 --watch --json 每轮输出一行 NDJSON 快照。
-`,
-  approval: `aap approval — 人工审批管理
-
-用法：
-  aap approval list [--status pending|all] [--task <taskId>]
-  aap approval decide <approvalId> --decision approved|rejected|cancelled [--by <actor>] [--note <text>]
-`,
-  context: `aap context — 共享上下文读写
-
-用法：
-  aap context list <taskId> --project <projectId> [--scope task|project] [--scope-id <id>] [--key <key>] [--latest-only]
-  aap context get <taskId> <contextId> --project <projectId>
-  aap context write --scope task|project --scope-id <id> --project <projectId> --key <key>
-                    (--payload <json> | --payload-file <path|->) [--author-task <id>] [--visibility scoped|project_shared]
-`,
-  worker: `aap worker — 多 Worker 池运维
-
-用法：
-  aap worker list [--stale-ms <N>]
-  aap worker drain <workerId>
-  aap worker reap [--stale-ms <N>]
 `,
   recipe: `aap recipe — 确定性执行配方与安全拦截策略管理（托管于 ~/.local/share/aap/state/aap.db）
 
@@ -373,112 +96,34 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap recipe remove <name> [--json]
   aap recipe policies [--domain browser|desktop] [--json]
 `,
-  service: `aap service — 本机服务生命周期、7×24 守护与工程检查
+  trace: `aap trace — 跨端执行轨迹浏览、失败根因聚类与版本对比分析
 
 用法：
-  aap service status | start | stop | restart [--no-wait] [--wait-ms <N>]
-  aap service install-daemon | uninstall-daemon | daemon-status [--platform win32|darwin|linux] [--dry-run] [--json]
-  aap service build | test | docs-check | harness-check | check-config | migrate
+  aap trace list [--source all|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--limit N] [--json]
+  aap trace analyze [--source all|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--json]
+
+说明：
+  - 默认聚合 Browser Use 与 Computer Use 的 index.jsonl 脱敏轨迹。
 `,
-  release: `aap release — 本机不可变发行管理
+  version: `aap version — 离线查看本机 CLI / MCP / Chrome 扩展 / Skill / Native Host 版本
 
 用法：
-  aap release status | pack | verify | activate | rollback
+  aap version [--json]
 `,
-  backup: `aap backup / restore — 隔离数据备份与恢复
-
-用法：
-  aap backup [args...]
-  aap restore [args...]
-`,
-  restore: `aap backup / restore — 隔离数据备份与恢复
-
-用法：
-  aap backup [args...]
-  aap restore [args...]
-`,
-};
-
-const DOMAIN_ALIASES: Readonly<Record<string, string>> = {
-  tasks: 'task',
-  workflows: 'workflow',
-  approvals: 'approval',
-  contexts: 'context',
-  workers: 'worker',
-  traces: 'trace',
-  presets: 'preset',
-  recipes: 'recipe',
-  slots: 'slot',
-  mq: 'merge-queue',
-  obs: 'observability',
 };
 
 const CLI_DOMAINS = [
-  'run', 'deliver', 'slot', 'merge-queue', 'repo', 'preset', 'recipe', 'memory', 'capabilities', 'status', 'health', 'version', 'update', 'doctor', 'observability', 'workflow', 'trace',
-  'task', 'inbox', 'approval', 'context', 'worker',
-  'service', 'release', 'backup', 'restore', 'mcp',
+  'mcp', 'doctor', 'update', 'recipe', 'trace', 'version',
 ] as const;
-
-const LOCAL_ONLY_DOMAINS = new Set(['service', 'release', 'backup', 'restore', 'mcp', 'update', 'doctor', 'capabilities', 'repo', 'recipe', 'recipes', 'trace', 'traces', 'slot', 'slots', 'merge-queue', 'mq']);
 
 export interface RunCliOptions {
   readonly env?: NodeJS.ProcessEnv;
   readonly stdout?: OutputStream;
   readonly stderr?: OutputStream;
-  readonly fetch?: typeof fetch;
-  readonly client?: AapClient;
-  readonly runLauncher?: LauncherRunner;
-  readonly stdin?: () => Promise<string>;
-  readonly signal?: AbortSignal;
-}
-
-export function resolveApiUrl(explicit: string | undefined, env: NodeJS.ProcessEnv): string {
-  const fromFlag = explicit?.trim();
-  const raw = fromFlag || (env.AAP_API_URL ?? '').trim() || `http://127.0.0.1:${(env.AAP_PORT ?? '').trim() || '8786'}`;
-  const normalized = raw.replace(/\/+$/, '');
-  let parsed: URL;
-  try {
-    parsed = new URL(normalized);
-  } catch {
-    throw new CliUsageError(`无效的 AAP API 地址：${normalized}。示例：http://127.0.0.1:8786`);
-  }
-  if (parsed.hostname.toLowerCase() === 'localhost') {
-    throw new CliUsageError(
-      `AAP 服务端安全边界强制 Host 为 127.0.0.1，请改用 http://127.0.0.1:${parsed.port || '8786'} 替代 localhost。`,
-    );
-  }
-  return normalized;
-}
-
-function stripGlobalFlags(argv: readonly string[]): string[] {
-  const out: string[] = [];
-  for (let i = 0; i < argv.length; i += 1) {
-    const token = argv[i]!;
-    if (token === '--json' || token === '-h' || token === '--help') continue;
-    if (token === '--api' || token === '--ops-token') {
-      const value = argv[i + 1];
-      if (value !== undefined && !value.startsWith('--')) i += 1;
-      continue;
-    }
-    if (token.startsWith('--api=') || token.startsWith('--ops-token=')
-      || token.startsWith('--json=') || token.startsWith('--help=')) continue;
-    out.push(token);
-  }
-  return out;
 }
 
 function wantsJsonOnError(argv: readonly string[]): boolean {
   return argv.some(token => token === '--json' || token === '--json=true');
-}
-
-function createPlaceholderClient(): AapClient {
-  return new Proxy({} as AapClient, {
-    get(_target, prop) {
-      return () => {
-        throw new Error(`本机运维命令不应调用 SDK 方法 ${String(prop)}`);
-      };
-    },
-  });
 }
 
 export async function runCli(
@@ -499,8 +144,7 @@ export async function runCli(
     const [domain, action, ...rest] = parsed.positionals;
 
     if (help || !domain || domain === 'help') {
-      const rawTopic = domain === 'help' ? action : domain;
-      const topic = rawTopic ? (DOMAIN_ALIASES[rawTopic] ?? rawTopic) : undefined;
+      const topic = domain === 'help' ? action : domain;
       const domainHelp = topic ? DOMAIN_HELP[topic] : undefined;
       if (domainHelp) {
         if (json) {
@@ -518,131 +162,32 @@ export async function runCli(
       return EXIT_OK;
     }
 
-    let apiUrl = '';
-    let client: AapClient;
-    const isLocalWorkflow = (domain === 'workflow' || domain === 'workflows')
-      && (flagBool(parsed, 'local', false) || flagBool(parsed, 'all', false)
-        || ['enable', 'disable', 'add', 'install', 'remove', 'rm', 'scaffold', 'validate'].includes(action ?? ''));
-    const isLocalPreset = (domain === 'preset' || domain === 'presets') && action !== 'capture';
-    const isLocalMemory = domain === 'memory' && action !== 'learn';
-    const isLocalDeliver = domain === 'deliver' && action === 'init';
-    const isLocalOnly = LOCAL_ONLY_DOMAINS.has(domain)
-      || isLocalWorkflow
-      || isLocalPreset
-      || isLocalMemory
-      || isLocalDeliver
-      || (domain === 'version' && flagBool(parsed, 'local', false));
-    if (isLocalOnly) {
-      client = options.client ?? createPlaceholderClient();
-    } else {
-      apiUrl = resolveApiUrl(flagString(parsed, 'api'), env);
-      const opsToken = flagString(parsed, 'ops-token') ?? env.AAP_OPS_TOKEN;
-      client = options.client ?? createClient({
-        baseUrl: apiUrl,
-        ...(options.fetch ? { fetch: options.fetch } : {}),
-        ...(opsToken && opsToken.trim() !== '' ? { opsToken: opsToken.trim() } : {}),
-      });
-    }
-
     const ctx: CliContext = {
       json,
       stdout,
       stderr,
-      apiUrl,
       env,
-      client,
-      runLauncher: options.runLauncher ?? createDefaultLauncherRunner(env),
-      ...(options.stdin ? { stdin: options.stdin } : {}),
-      ...(options.signal ? { signal: options.signal } : {}),
     };
 
     switch (domain) {
       case 'mcp':
         return await runMcpCommand(ctx, action, rest, parsed);
-      case 'update':
-        return await runUpdateCommand(ctx, action, rest, parsed);
       case 'doctor':
         return await runDoctorCommand(ctx, parsed);
-      case 'run':
-        await runEndToEndCommand(ctx, [action, ...rest].filter((v): v is string => Boolean(v)), parsed);
-        return EXIT_OK;
-      case 'deliver':
-        return await runDeliverCommand(ctx, action, rest, parsed);
-      case 'slot':
-      case 'slots':
-        return await runSlotCommand(ctx, action, rest);
-      case 'merge-queue':
-      case 'mq':
-        return await runMergeQueueCommand(ctx, action, rest, parsed);
-      case 'repo':
-        return await runRepoCommand(ctx, action, rest, parsed);
-      case 'preset':
-      case 'presets':
-        return await runPresetCommand(ctx, action, rest, parsed);
+      case 'update':
+        return await runUpdateCommand(ctx, action, rest, parsed);
       case 'recipe':
-      case 'recipes':
         return await runRecipeCommand(ctx, action, rest, parsed);
-      case 'capabilities':
-        return await runCapabilitiesCommand(ctx);
-      case 'memory':
-        return await runMemoryCommand(ctx, action, rest, parsed);
-      case 'dream':
-        return await runDreamCommand(ctx, action, rest, parsed);
-      case 'health':
-        await runHealth(ctx);
-        return EXIT_OK;
-      case 'version':
-        await runVersion(ctx, parsed);
-        return EXIT_OK;
-      case 'status':
-        await runStatus(ctx, action, parsed);
-        return EXIT_OK;
-      case 'observability':
-      case 'obs':
-        await runObservability(ctx);
-        return EXIT_OK;
-      case 'workflow':
-      case 'workflows':
-        await runWorkflowCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
       case 'trace':
-      case 'traces':
         await runTraceCommand(ctx, action, rest, parsed);
         return EXIT_OK;
-      case 'task':
-      case 'tasks':
-        await runTaskCommand(ctx, action, rest, parsed);
+      case 'version': {
+        const local = await collectLocalVersions({ env: ctx.env });
+        emitResult(ctx, local, formatLocalVersions(local));
         return EXIT_OK;
-      case 'inbox':
-        await runInbox(ctx);
-        return EXIT_OK;
-      case 'approval':
-      case 'approvals':
-        await runApprovalCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'context':
-      case 'contexts':
-        await runContextCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'worker':
-      case 'workers':
-        await runWorkerCommand(ctx, action, rest, parsed);
-        return EXIT_OK;
-      case 'service': {
-        const clean = stripGlobalFlags(argv);
-        return await runServiceCommand(ctx, clean[1], clean.slice(2));
-      }
-      case 'release': {
-        const clean = stripGlobalFlags(argv);
-        return await runReleaseCommand(ctx, clean[1], clean.slice(2));
-      }
-      case 'backup':
-      case 'restore': {
-        const clean = stripGlobalFlags(argv);
-        return await runBackupCommand(ctx, domain, clean.slice(1));
       }
       default:
-        throw new CliUsageError(`未知命令域：${domain}。运行 aap --help 查看全部命令。`);
+        throw new CliUsageError(`未知命令域：${domain}。支持：${CLI_DOMAINS.join(', ')}。运行 aap --help 查看用法。`);
     }
   } catch (error) {
     return formatError(fmt, error);

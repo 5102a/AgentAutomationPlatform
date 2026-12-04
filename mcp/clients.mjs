@@ -1,11 +1,11 @@
-import { readFile, readdir, stat, writeFile, rename, unlink } from 'node:fs/promises';
+import { readFile, readdir, stat } from 'node:fs/promises';
 import { basename, dirname, join, resolve } from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { atomicWriteText } from './shared/atomic-fs.mjs';
 
 export const clients = ['codex', 'claude', 'pi', 'omp', 'antigravity', 'dsh'];
 
-async function exists(path, type) {
-  const info = await stat(path).catch(error => {
+async function exists(target, type) {
+  const info = await stat(target).catch(error => {
     if (error.code !== 'ENOENT') throw error;
   });
   return type === 'file' ? info?.isFile() : info?.isDirectory();
@@ -16,7 +16,7 @@ async function profiles(home, directory, filename) {
   if (!await exists(base, 'dir')) return [];
   const entries = await readdir(base, { withFileTypes: true });
   const paths = entries.filter(e => e.isDirectory()).map(e => join(base, e.name, filename));
-  const present = await Promise.all(paths.map(path => exists(path, 'file')));
+  const present = await Promise.all(paths.map(file => exists(file, 'file')));
   return paths.filter((_, index) => present[index]).sort();
 }
 
@@ -57,31 +57,31 @@ export async function clientFiles(home, requested) {
 }
 
 const escape = value => value.replace(/[.*+?^${|\[\]\\}()]/g, '\\$&');
-const normalized = path => {
-  const absolute = resolve(path).replaceAll('\\', '/');
+const normalized = target => {
+  const absolute = resolve(target).replaceAll('\\', '/');
   return process.platform === 'win32' ? absolute.toLowerCase() : absolute;
 };
 
 function isManagedBrowserEntry(candidate) {
-  const norm = normalized(candidate);
-  return /(?:^|\/)(?:mcp\/browser_task|browser-task-mcp)\/(?:aap-browser|server)\.mjs$/.test(norm);
+  return /(?:^|\/)mcp\/browser_task\/aap-browser\.mjs$/.test(normalized(candidate));
 }
 
 function isManagedComputerEntry(candidate) {
-  const norm = normalized(candidate);
-  return /(?:^|\/)mcp\/computer_use\/(?:aap-computer|server)\.mjs$/.test(norm);
+  return /(?:^|\/)mcp\/computer_use\/aap-computer\.mjs$/.test(normalized(candidate));
 }
 
-function approvedReplacement(previous, entry, legacyEntries) {
-  if (!previous?.command) return false;
-  if (!Array.isArray(previous.args)) return false;
+function isManagedHubEntry(candidate) {
+  return /(?:^|\/)mcp\/hub\.mjs$/.test(normalized(candidate));
+}
+
+function approvedReplacement(previous, entry) {
+  if (!previous?.command || !Array.isArray(previous.args)) return false;
   const oldEntry = previous.args.at(-1);
   if (typeof oldEntry !== 'string') return false;
-  if ([entry, ...legacyEntries].some(candidate => candidate && normalized(oldEntry) === normalized(candidate))) {
-    return true;
-  }
+  if (normalized(oldEntry) === normalized(entry)) return true;
   if (isManagedBrowserEntry(entry) && isManagedBrowserEntry(oldEntry)) return true;
   if (isManagedComputerEntry(entry) && isManagedComputerEntry(oldEntry)) return true;
+  if (isManagedHubEntry(entry) && isManagedHubEntry(oldEntry)) return true;
   return false;
 }
 
@@ -98,16 +98,9 @@ function updateBlock(block, spec) {
 
 export function renderClient(target, before, servers) {
   let output = (before ?? '').replace(/^\uFEFF/, '');
-  for (const { name, spec, entry, legacyName, legacyEntries = [] } of servers) {
+  for (const { name, spec, entry } of servers) {
     const refuse = () => { throw new Error(`MCP ${name} 已有独立配置或重复注册，保留原配置：${target.file}`); };
-    const owns = previous => approvedReplacement(previous, entry, legacyEntries);
-    const selectBlock = pattern => {
-      const current = pattern(name).exec(output);
-      const previous = legacyName ? pattern(legacyName).exec(output) : null;
-      const legacy = previous && owns(readStdioBlock(previous[0]));
-      if (current && (!owns(readStdioBlock(current[0])) || legacy)) refuse();
-      return { match: current ?? (legacy ? previous : null), legacy };
-    };
+    const owns = previous => approvedReplacement(previous, entry);
     if (target.format === 'json') {
       const data = JSON.parse(output.trim() || '{}');
       if (!data || typeof data !== 'object' || Array.isArray(data)) throw new Error('客户端配置应为 JSON 对象。');
@@ -116,49 +109,40 @@ export function renderClient(target, before, servers) {
         throw new Error('mcpServers 应为 JSON 对象。');
       }
       const current = Object.hasOwn(data.mcpServers, name);
-      const previous = legacyName && Object.hasOwn(data.mcpServers, legacyName) && owns(data.mcpServers[legacyName]);
-      if (current && (!owns(data.mcpServers[name]) || previous)) refuse();
-      const settings = current ? data.mcpServers[name] : previous ? data.mcpServers[legacyName] : undefined;
+      if (current && !owns(data.mcpServers[name])) refuse();
+      const settings = current ? data.mcpServers[name] : undefined;
       const timeout = target.client === 'pi' ? { timeout: 130 }
         : target.client === 'antigravity' ? { timeoutSeconds: 130 } : {};
-      if (previous) delete data.mcpServers[legacyName];
       data.mcpServers[name] = { ...timeout, ...settings, ...spec };
       output = JSON.stringify(data, null, 2) + '\n';
     } else if (target.format === 'toml') {
-      const pattern = key => new RegExp(`^\\[mcp_servers\\.${escape(key)}\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
-      const { match, legacy } = selectBlock(pattern);
+      const pattern = new RegExp(`^\\[mcp_servers\\.${escape(name)}\\][ \\t]*\\r?\\n[\\s\\S]*?(?=^\\[|$(?![\\s\\S]))`, 'm');
+      const match = pattern.exec(output);
       if (match) {
+        if (!owns(readStdioBlock(match[0]))) refuse();
         output = output.replace(match[0], block => updateBlock(block, spec));
-        if (legacy) {
-          const headers = new RegExp(`^(\\[mcp_servers\\.)${escape(legacyName)}(?=[.\\]])`, 'gm');
-          output = output.replace(headers, (_, prefix) => prefix + name);
-        }
       } else {
         output = output.trimEnd() + (output.trim() ? '\n\n' : '')
           + `[mcp_servers.${name}]\ncommand = ${JSON.stringify(spec.command)}\nargs = ${JSON.stringify(spec.args)}\nstartup_timeout_sec = 20\ntool_timeout_sec = 130\n`;
       }
     } else {
-      const id = key => 'mcp-' + key.replaceAll('_', '-');
-      const pattern = key => new RegExp(`^    - id: ${escape(id(key))}\\r?\\n      name: '@deepseek-ai/dsh-mcp-client'\\r?\\n      config:\\r?\\n        serverName: ${escape(key)}\\r?\\n        transport: stdio\\r?\\n        command: [^\\r\\n]+\\r?\\n        args: [^\\r\\n]+`, 'm');
-      const { match, legacy } = selectBlock(pattern);
+      const id = 'mcp-' + name.replaceAll('_', '-');
+      const pattern = new RegExp(`^    - id: ${escape(id)}\\r?\\n      name: '@deepseek-ai/dsh-mcp-client'\\r?\\n      config:\\r?\\n        serverName: ${escape(name)}\\r?\\n        transport: stdio\\r?\\n        command: [^\\r\\n]+\\r?\\n        args: [^\\r\\n]+`, 'm');
+      const match = pattern.exec(output);
       if (match) {
-        if (legacy && new RegExp(`^\\s*- id: ${escape(id(name))}\\s*$`, 'm').test(output)) refuse();
-        output = output.replace(match[0], block => {
-          if (legacy) block = block.replace(`- id: ${id(legacyName)}`, `- id: ${id(name)}`)
-            .replace(`serverName: ${legacyName}`, `serverName: ${name}`);
-          return updateBlock(block, spec);
-        });
+        if (!owns(readStdioBlock(match[0]))) refuse();
+        output = output.replace(match[0], block => updateBlock(block, spec));
       } else {
-        if (new RegExp(`^\\s*- id: ${escape(id(name))}\\s*$`, 'm').test(output)) refuse();
+        if (new RegExp(`^\\s*- id: ${escape(id)}\\s*$`, 'm').test(output)) refuse();
         output = output.replace(/^\[\][ \t]*\r?\n?/m, '').trimEnd()
-          + `\n\n- insert:\n    - id: ${id(name)}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: ${name}\n        transport: stdio\n        command: ${JSON.stringify(spec.command)}\n        args: ${JSON.stringify(spec.args)}\n`;
+          + `\n\n- insert:\n    - id: ${id}\n      name: '@deepseek-ai/dsh-mcp-client'\n      config:\n        serverName: ${name}\n        transport: stdio\n        command: ${JSON.stringify(spec.command)}\n        args: ${JSON.stringify(spec.args)}\n`;
       }
     }
   }
   return output;
 }
 
-const readConfig = path => readFile(path, 'utf8').catch(error => {
+const readConfig = target => readFile(target, 'utf8').catch(error => {
   if (error.code !== 'ENOENT') throw error;
   return null;
 });
@@ -174,20 +158,9 @@ export async function installClients(targets, servers) {
       receipts.push({ client, file, status: 'unchanged' });
       continue;
     }
-    const id = randomUUID();
-    const temp = `${file}.aap-mcp-${id}.tmp`;
-    let backup;
-    try {
-      await writeFile(temp, after, { flag: 'wx', mode: 0o600 });
-      if (await readConfig(file) !== before) throw new Error(`客户端配置在安装期间发生变化，请重试：${file}`);
-      if (before !== null) {
-        backup = `${file}.before-aap-mcp-${id}.bak`;
-        await writeFile(backup, before, { flag: 'wx', mode: 0o600 });
-      }
-      await rename(temp, file);
-    } finally {
-      await unlink(temp).catch(error => { if (error.code !== 'ENOENT') throw error; });
-    }
+    if (await readConfig(file) !== before) throw new Error(`客户端配置在安装期间发生变化，请重试：${file}`);
+    const backup = before !== null ? `${file}.last-good` : undefined;
+    await atomicWriteText(file, after, { backupLastGood: before !== null });
     receipts.push({ client, file, status: 'installed', ...(backup && { backup }) });
   }
   return receipts;

@@ -13,7 +13,7 @@ import {
 } from '../update-engine.ts';
 
 /**
- * 统一版本观测与一键更新命令域（离线/本机 + GitHub Releases，不依赖运行中的 AAP API）：
+ * 统一版本观测与一键更新命令域（离线/本机 + GitHub Releases）：
  * - `aap update status [--json]`
  * - `aap update check [--source github|local|git] [--version <tag>] [--repo <owner/repo>] [--manifest <path>] [--only <list>] [--json]`
  * - `aap update [apply] [--source github|local|git] [--version <tag>] [--repo <owner/repo>] [--manifest <path>] [--only <list>] [--client <agent|all>] [--dry-run] [--force] [--skip-build] [--json]`
@@ -25,7 +25,7 @@ const UPDATE_SOURCES = ['github', 'local', 'git'] as const;
 function parseOnlyComponents(raw: string | undefined): readonly UpdateComponent[] | undefined {
   if (!raw) return undefined;
   const items = raw.split(',').map(item => item.trim()).filter(Boolean);
-  if (items.length === 0) throw new CliUsageError('--only 至少需要指定一个组件（cli,mcp,extension,native-host）。');
+  if (items.length === 0) throw new CliUsageError(`--only 至少需要指定一个组件（${ALL_UPDATE_COMPONENTS.join(',')}）。`);
   for (const item of items) {
     if (!(ALL_UPDATE_COMPONENTS as readonly string[]).includes(item)) {
       throw new CliUsageError(`未知更新组件：${item}。可选：${ALL_UPDATE_COMPONENTS.join(', ')}`);
