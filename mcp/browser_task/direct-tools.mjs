@@ -17,6 +17,7 @@ import {
   withBatchDeadline,
 } from './browser-batch.mjs';
 import { extractInteractiveMapInPage } from './browser-interactive-map.mjs';
+import { createEphemeralTabPool } from './ephemeral-tab-pool.mjs';
 import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import { acquireCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
@@ -129,15 +130,20 @@ export function registerDirectBrowserTools({
     candidate => probeNativeProvider({ ...candidate, configFile }).then(r => r.reachable),
     { negativeTtlMs: 30_000 },
   );
+  const tabPool = createEphemeralTabPool({ defaultTtlMs: 60_000, maxSessions: 24 });
+  tasks.signal?.addEventListener?.('abort', () => { void tabPool.closeAll(); }, { once: true });
 
   /**
-   * 统一的直连工具生命周期包装：创建 trace、选择并连接 stagehand-native 会话、
-   * 导航到 startUrl 并校验站点白名单、异常时安全关闭 tab 并记录失败索引。
+   * 统一的直连工具生命周期包装：创建 trace、选择并连接 stagehand-native 会话（或复用短生命周期 sessionId）、
+   * 导航到 startUrl 并校验站点白名单、异常时安全关闭或按需保留 tab 并记录失败索引。
    */
   async function withDirectPairedSession({
     toolName,
     errorCode,
     startUrl: targetUrl,
+    sessionId: incomingSessionId,
+    keepSession = false,
+    sessionTtlMs,
     provider,
     lanePreset,
     laneHeaders,
@@ -162,96 +168,168 @@ export function registerDirectBrowserTools({
     let session;
     let selectedProviderName;
     let originLease = null;
+    let activeSessionId = incomingSessionId || null;
+    let checkedOutFromPool = false;
     try {
       await trace?.record('task_started', {
         tool: toolName,
-        url: safeTraceUrl(targetUrl),
+        ...(targetUrl ? { url: safeTraceUrl(targetUrl) } : {}),
+        ...(activeSessionId ? { sessionId: activeSessionId, sessionReused: true } : {}),
+        ...(keepSession ? { keepSession: true } : {}),
         ...traceCtx,
         ...traceStartFields,
       });
-      const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
-      const lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
-      const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
-      // 与 browser_task 用同一套选路规则：显式点名 provider 时不回退，自动选择时
-      // 探活并回退到真正在线的那个。此前这里只按配置选，默认 Profile 关窗就让
-      // browser_extract / browser_inspect 全部报 "Stagehand is offline"。
-      const choice = await selectReachableSession(
-        targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
-        cachedProviderProbe,
-      );
-      const selected = choice.session;
-      if (!selected || selected.transport !== 'stagehand-native') {
-        throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
-      }
-      if (choice.fellBackFrom) {
-        await trace.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
-      }
-      selectedProviderName = selected.name;
+      let selected;
+      let nativeConnectMs = 0;
+      let gotoMs = 0;
       let leaseWaitedMs = 0;
-      if (writeLeaseOrigin) {
-        try {
-          originLease = await acquireCrossProcessLease({
-            scope: 'browser-route',
-            key: `${selected.name}:${writeLeaseOrigin}`,
-            purpose: `${toolName}:${writeLeaseOrigin}`,
-            ttlMs: Math.max(20_000, timeoutMs + 10_000),
-            waitTimeoutMs: Math.min(15_000, Math.max(3_000, Math.floor(timeoutMs * 0.6))),
-            signal,
-            env: process.env,
-          });
-          leaseWaitedMs = originLease.waitedMs;
-          if (leaseWaitedMs > 50) {
-            await trace?.record('origin_lease_waited', {
-              provider: selected.name,
-              target: writeLeaseOrigin,
-              waitedMs: leaseWaitedMs,
-            }).catch(() => {});
-          }
-        } catch (leaseErr) {
-          if (leaseErr?.code === 'LEASE_TIMEOUT' || leaseErr?.code === 'LEASE_BUSY') {
-            const ownerPid = leaseErr.owner?.pid ? ` (owner pid=${leaseErr.owner.pid})` : '';
-            throw Object.assign(
-              new Error(`BROWSER_ORIGIN_BUSY: Another agent is currently mutating ${writeLeaseOrigin} on profile "${selected.name}"${ownerPid}. Retry shortly.`),
-              { code: 'BROWSER_ORIGIN_BUSY', batch: { completedSteps: 0, effect: 'not_dispatched' } },
-            );
-          }
-          throw leaseErr;
-        }
-      }
-      const tConn = performance.now();
-      session = await connectStagehandNative({
-        name: selected.name,
-        profileDirectoryName: selected.profileDirectoryName,
-        configFile,
-        background: !foreground,
-        ...(foreground && { foreground: true }),
-        ...(dialogPolicy && { dialogPolicy }),
-        ...(viewport && { viewport }),
-        ...(colorScheme && { colorScheme }),
-        ...(lane.headers && { laneHeaders: lane.headers }),
-        ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
-        ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
-      }, { signal });
-      const nativeConnectMs = Math.round(performance.now() - tConn);
+      let effectiveUrl = targetUrl;
 
-      const tGoto = performance.now();
-      const navigate = () => navigateWithHealing(session.page, targetUrl, {
-        timeoutMs: 20_000,
-        readState: () => session.page.evaluate(STANDARD_PROBE),
-      });
-      await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
-      const gotoMs = Math.round(performance.now() - tGoto);
+      if (activeSessionId) {
+        const checked = tabPool.checkout(activeSessionId);
+        checkedOutFromPool = true;
+        session = checked.session;
+        selected = checked.selected;
+        selectedProviderName = selected.name;
+        const currentPageUrl = session.page.url();
+        effectiveUrl = targetUrl || currentPageUrl;
+        if (writeLeaseOrigin) {
+          const routeKey = writeLeaseOrigin === 'session'
+            ? (() => { try { const u = new URL(effectiveUrl); return `${u.origin}${u.pathname}`; } catch { return 'default'; } })()
+            : writeLeaseOrigin;
+          try {
+            originLease = await acquireCrossProcessLease({
+              scope: 'browser-route',
+              key: `${selected.name}:${routeKey}`,
+              purpose: `${toolName}:${routeKey}`,
+              ttlMs: Math.max(20_000, timeoutMs + 10_000),
+              waitTimeoutMs: Math.min(15_000, Math.max(3_000, Math.floor(timeoutMs * 0.6))),
+              signal,
+              env: process.env,
+            });
+            leaseWaitedMs = originLease.waitedMs;
+          } catch (leaseErr) {
+            if (leaseErr?.code === 'LEASE_TIMEOUT' || leaseErr?.code === 'LEASE_BUSY') {
+              const ownerPid = leaseErr.owner?.pid ? ` (owner pid=${leaseErr.owner.pid})` : '';
+              throw Object.assign(
+                new Error(`BROWSER_ORIGIN_BUSY: Another agent is currently mutating ${routeKey} on profile "${selected.name}"${ownerPid}. Retry shortly.`),
+                { code: 'BROWSER_ORIGIN_BUSY', batch: { completedSteps: 0, effect: 'not_dispatched' } },
+              );
+            }
+            throw leaseErr;
+          }
+        }
+        // 复用已有 Tab：仅当显式传入了与当前页面不同的 startUrl 时才重新导航，否则 0ms 跳过重命令！
+        if (targetUrl && targetUrl !== currentPageUrl) {
+          const tGoto = performance.now();
+          const navigate = () => navigateWithHealing(session.page, targetUrl, {
+            timeoutMs: 20_000,
+            readState: () => session.page.evaluate(STANDARD_PROBE),
+          });
+          await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
+          gotoMs = Math.round(performance.now() - tGoto);
+        }
+      } else {
+        if (!targetUrl) {
+          throw new Error(`${toolName} requires either startUrl or an active sessionId.`);
+        }
+        const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
+        const lane = resolveLaneHeaders(latestConfig.lanePresets, { lanePreset, laneHeaders, laneUrlPrefixes });
+        const normalizedMockRoutes = mockRoutes !== undefined ? normalizeMockRoutes(mockRoutes) : undefined;
+        const choice = await selectReachableSession(
+          targetUrl, 'existing', provider || lane.provider, latestConfig.browserProviders ?? [], [],
+          cachedProviderProbe,
+        );
+        selected = choice.session;
+        if (!selected || selected.transport !== 'stagehand-native') {
+          throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
+        }
+        if (choice.fellBackFrom) {
+          await trace.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
+        }
+        selectedProviderName = selected.name;
+        if (writeLeaseOrigin) {
+          try {
+            originLease = await acquireCrossProcessLease({
+              scope: 'browser-route',
+              key: `${selected.name}:${writeLeaseOrigin}`,
+              purpose: `${toolName}:${writeLeaseOrigin}`,
+              ttlMs: Math.max(20_000, timeoutMs + 10_000),
+              waitTimeoutMs: Math.min(15_000, Math.max(3_000, Math.floor(timeoutMs * 0.6))),
+              signal,
+              env: process.env,
+            });
+            leaseWaitedMs = originLease.waitedMs;
+            if (leaseWaitedMs > 50) {
+              await trace?.record('origin_lease_waited', {
+                provider: selected.name,
+                target: writeLeaseOrigin,
+                waitedMs: leaseWaitedMs,
+              }).catch(() => {});
+            }
+          } catch (leaseErr) {
+            if (leaseErr?.code === 'LEASE_TIMEOUT' || leaseErr?.code === 'LEASE_BUSY') {
+              const ownerPid = leaseErr.owner?.pid ? ` (owner pid=${leaseErr.owner.pid})` : '';
+              throw Object.assign(
+                new Error(`BROWSER_ORIGIN_BUSY: Another agent is currently mutating ${writeLeaseOrigin} on profile "${selected.name}"${ownerPid}. Retry shortly.`),
+                { code: 'BROWSER_ORIGIN_BUSY', batch: { completedSteps: 0, effect: 'not_dispatched' } },
+              );
+            }
+            throw leaseErr;
+          }
+        }
+        const tConn = performance.now();
+        session = await connectStagehandNative({
+          name: selected.name,
+          profileDirectoryName: selected.profileDirectoryName,
+          configFile,
+          background: !foreground,
+          ...(foreground && { foreground: true }),
+          ...(dialogPolicy && { dialogPolicy }),
+          ...(viewport && { viewport }),
+          ...(colorScheme && { colorScheme }),
+          ...(lane.headers && { laneHeaders: lane.headers }),
+          ...(lane.urlPrefixes && { laneUrlPrefixes: lane.urlPrefixes }),
+          ...(normalizedMockRoutes && { mockRoutes: normalizedMockRoutes }),
+        }, { signal });
+        nativeConnectMs = Math.round(performance.now() - tConn);
+
+        const tGoto = performance.now();
+        const navigate = () => navigateWithHealing(session.page, targetUrl, {
+          timeoutMs: 20_000,
+          readState: () => session.page.evaluate(STANDARD_PROBE),
+        });
+        await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
+        gotoMs = Math.round(performance.now() - tGoto);
+      }
+
       const waitMs = waitFor ? await runDirectWaitFor(session.page, waitFor, signal) : 0;
 
       const closeSession = async (keepOpen = false) => {
         const s = session;
         session = null;
-        return s ? await s.finish(keepOpen) : undefined;
+        if (!s) return undefined;
+        if (checkedOutFromPool && activeSessionId) {
+          checkedOutFromPool = false;
+          if (keepSession) {
+            return await tabPool.release(activeSessionId, { close: false, ttlMs: sessionTtlMs });
+          }
+          return await tabPool.release(activeSessionId, { close: true });
+        }
+        if (keepSession && !keepOpen) {
+          const reg = await tabPool.register({ session: s, selected, ttlMs: sessionTtlMs });
+          activeSessionId = reg.sessionId;
+          return { status: 'kept_alive', sessionId: reg.sessionId, idleTtlMs: reg.idleTtlMs, expiresAt: reg.expiresAt };
+        }
+        return await s.finish(keepOpen);
       };
 
       return await execute({
         session,
         selected,
+        effectiveUrl,
+        sessionReused: Boolean(incomingSessionId),
+        getSessionId: () => activeSessionId,
         trace,
         traceCtx,
         started,
@@ -263,7 +341,17 @@ export function registerDirectBrowserTools({
         signal,
       });
     } catch (error) {
-      const tabCleanup = session ? await session.finish(false).catch(() => ({ status: 'unverified' })) : undefined;
+      let tabCleanup;
+      let retainedSessionId = null;
+      if (checkedOutFromPool && activeSessionId) {
+        checkedOutFromPool = false;
+        const canKeepAlive = keepSession && !error?.dispatchUncertain;
+        tabCleanup = await tabPool.release(activeSessionId, { close: !canKeepAlive, ttlMs: sessionTtlMs }).catch(() => ({ status: 'unverified' }));
+        if (canKeepAlive && tabCleanup?.status === 'kept_alive') retainedSessionId = activeSessionId;
+        session = null;
+      } else if (session) {
+        tabCleanup = await session.finish(false).catch(() => ({ status: 'unverified' }));
+      }
       const elapsedMs = Math.round(performance.now() - started);
       const detail = String(error.message || error);
       const errorSummary = detail.replace(/\s+/g, ' ').trim().slice(0, 180);
@@ -282,7 +370,7 @@ export function registerDirectBrowserTools({
           ok: false,
           elapsedMs,
           provider: selectedProviderName,
-          url: safeTraceUrl(targetUrl),
+          url: safeTraceUrl(targetUrl || ''),
           errorCode: error?.code || errorCode,
           ...(errorSummary && { errorSummary }),
         }).catch(() => {});
@@ -293,6 +381,7 @@ export function registerDirectBrowserTools({
         structuredContent: {
           ...(trace && { traceId: trace.id }),
           ...(error?.code ? { code: error.code } : {}),
+          ...(retainedSessionId ? { sessionId: retainedSessionId } : {}),
           ...(tabCleanup && { tabCleanup }),
           ...(toolName === 'browser_batch' && { completedSteps: 0, effect: 'not_dispatched', ...error.batch, message: detail }),
         },
@@ -383,13 +472,16 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_extract', {
     description: [
-      'Fast read-only single-page content & selector extractor (~0.6s, no internal LLM).',
-      'USE FOR: reading page title, visible text, or specific CSS selector text/links/attributes from a known URL (including authenticated internal pages via paired Chrome profiles).',
-      'DO NOT USE FOR: clicking buttons, filling forms, or multi-step flows (use browser_task), or UI screenshots/annotations (use browser_inspect).',
-      'BOUNDARIES: strictly read-only; opens one tab in the AAP group and closes it immediately after extraction.',
+      'Fast read-only single-page content, interactive control map (includeInteractive=true), & selector extractor (~0.2-0.6s, zero internal LLM).',
+      'USE FOR: reading authenticated internal pages, extracting interactive controls with stable selectors before browser_batch (pass keepSession=true to get a reusable 60s sessionId and skip reopening/re-navigating the tab).',
+      'DO NOT USE FOR: drag-and-drop, Shadow DOM/Iframe internals, file upload, native dialogs, multi-tab sync, DevTools emulation, or video recording (route directly to browser_task without probing here first).',
+      'BOUNDARIES: strictly read-only; auto-closes the tab unless keepSession=true (60s idle auto-reclaim).',
     ].join(' '),
     inputSchema: {
-      startUrl: startUrl.describe('HTTP or HTTPS page to read'),
+      startUrl: startUrl.optional().describe('HTTP or HTTPS page to read (optional when reusing an existing sessionId).'),
+      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session returned by a previous keepSession=true call (zero reopen/navigation overhead).'),
+      keepSession: z.boolean().optional().describe('Keep the tab alive in memory for immediate browser_batch reuse (auto-reclaimed after 60s idle, default false).'),
+      sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
       provider: z.string().max(100).optional().describe('Registered Chrome profile provider name (defaults to default provider).'),
       selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors whose matched elements text/href/value will be extracted.'),
       maxTextChars: z.number().int().min(200).max(50_000).optional().describe('Maximum characters of page body innerText to return. Defaults to 8000.'),
@@ -406,11 +498,14 @@ export function registerDirectBrowserTools({
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
       waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before extraction (selector, visible text, CSS animation settled, or ms pause).'),
     },
-  }, async ({ startUrl: targetUrl, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
     return await withDirectPairedSession({
       toolName: 'browser_extract',
       errorCode: 'BROWSER_EXTRACT_FAILED',
       startUrl: targetUrl,
+      sessionId,
+      keepSession,
+      sessionTtlMs,
       provider,
       lanePreset,
       laneHeaders,
@@ -434,7 +529,7 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
+      execute: async ({ session, selected, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const tEval = performance.now();
         const extracted = await session.page.evaluate(({ selectors: selList, limit }) => {
@@ -533,8 +628,11 @@ export function registerDirectBrowserTools({
             ...(diagnosticsCounts && { diagnosticsCounts }),
           }).catch(() => {});
         }
+        const retainedId = keepSession ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
+          ...(retainedId ? { sessionId: retainedId, sessionTtlMs: tabCleanup?.idleTtlMs ?? 60_000 } : {}),
+          ...(sessionReused ? { sessionReused: true } : {}),
           provider: selected.name,
           ...extracted,
           ...(interactiveMap ? {
@@ -558,13 +656,15 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_batch', {
     description: [
-      'Execute up to 20 deterministic zero-LLM steps (click, fill including contenteditable, select, check, press, hover, scroll, read, extract, wait, goto) in one paired Chrome tab.',
-      'Supports dual locators (CSS selector + semantic target fallback), optional allowCrossOrigin within allowed profile origins, and automatic failureContext capture on step drift.',
-      'Pass dryRun: true to intercept non-GET write requests and preview diffs before execution.',
-      'Steps stop at the first failure; an unknown effect must be reconciled before retry.',
+      'Execute up to 20 deterministic zero-LLM steps (click, fill including contenteditable, select, check, press including Control+k/Ctrl+z combos, hover, scroll, read, extract, wait, goto) in one paired Chrome tab.',
+      'Pass sessionId from browser_extract(keepSession=true) to execute directly on the live tab with zero reopen/navigation overhead; set keepSession=true to keep the tab alive (60s idle auto-reclaim) for follow-up steps or in-place healing.',
+      'Supports dual locators (CSS selector + semantic target fallback), optional allowCrossOrigin within allowed profile origins, failureContext capture on step drift, and dryRun write-shield.',
     ].join(' '),
     inputSchema: {
-      startUrl,
+      startUrl: startUrl.optional().describe('Page URL (optional when reusing an active sessionId).'),
+      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session from browser_extract/browser_batch (zero reopen/navigation).'),
+      keepSession: z.boolean().optional().describe('Keep the tab alive after this batch finishes or fails (60s idle auto-reclaim, default false).'),
+      sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
       provider: z.string().optional().describe('Configured paired Chrome profile.'),
       steps: browserBatchSteps,
       allowCrossOrigin: z.boolean().optional().describe('Allow cross-origin navigation/redirects within the paired profile allowed origins list (default false).'),
@@ -573,20 +673,28 @@ export function registerDirectBrowserTools({
       dryRun: z.boolean().optional().describe('Intercept outgoing POST/PUT/PATCH/DELETE network writes via CDP Fetch and return a redacted diff + approval ticket instead of mutating remote state.'),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, timeoutMs = 15_000 }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, timeoutMs = 15_000 }, extra) => {
     const tool = 'browser_batch';
+    if (!targetUrl && !sessionId) {
+      return {
+        isError: true,
+        content: [{ type: 'text', text: 'browser_batch requires either startUrl or an active sessionId.' }],
+        structuredContent: { ok: false, code: 'INVALID_BATCH', message: 'browser_batch requires either startUrl or an active sessionId.' },
+      };
+    }
     const hasMutatingSteps = isMutatingBrowserBatchSteps(steps);
-    const actionHash = computeActionFingerprint({ domain: 'browser', target: targetUrl, steps });
+    const targetForHash = targetUrl || `session:${sessionId}`;
+    const actionHash = computeActionFingerprint({ domain: 'browser', target: targetForHash, steps });
 
     if (hasMutatingSteps && !dryRun) {
       const gate = evaluatePolicyGate({
         domain: 'browser',
         text: JSON.stringify(steps),
-        target: targetUrl,
+        target: targetForHash,
         steps,
         operationId,
         approvalId,
-        actionSummary: `高危浏览器批量操作: browser_batch (${sanitizeReplayUrl(targetUrl) || targetUrl})`,
+        actionSummary: `高危浏览器批量操作: browser_batch (${sanitizeReplayUrl(targetUrl) || targetForHash})`,
         env: process.env,
       });
       if (!gate.allowed) {
@@ -610,7 +718,7 @@ export function registerDirectBrowserTools({
       if (operationId) {
         const opKernel = openStateKernel({ env: process.env });
         try {
-          const reserved = opKernel.reserveOperation({ operationId, domain: 'browser', target: targetUrl, bindingHash: actionHash });
+          const reserved = opKernel.reserveOperation({ operationId, domain: 'browser', target: targetForHash, bindingHash: actionHash });
           if (!reserved.ok) {
             const payload = {
               ok: false,
@@ -626,19 +734,24 @@ export function registerDirectBrowserTools({
       }
     }
 
-    const startRoute = (() => {
-      try {
-        const parsed = new URL(targetUrl);
-        return `${parsed.origin}${parsed.pathname}`;
-      } catch {
-        return 'default';
-      }
-    })();
+    const startRoute = targetUrl
+      ? (() => {
+          try {
+            const parsed = new URL(targetUrl);
+            return `${parsed.origin}${parsed.pathname}`;
+          } catch {
+            return 'default';
+          }
+        })()
+      : 'session';
     const dryRunRoutes = dryRun ? buildDryRunMockRoutes() : undefined;
     const response = await withDirectPairedSession({
       toolName: tool,
       errorCode: 'BROWSER_BATCH_FAILED',
       startUrl: targetUrl,
+      sessionId,
+      keepSession,
+      sessionTtlMs,
       provider,
       ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
       ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startRoute } : {}),
@@ -647,12 +760,13 @@ export function registerDirectBrowserTools({
       extraMeta: extra?._meta,
       traceStartFields: {
         ops: steps.map(step => step.op),
-        replayUrl: sanitizeReplayUrl(targetUrl),
+        ...(targetUrl ? { replayUrl: sanitizeReplayUrl(targetUrl) } : {}),
         ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
       },
-      execute: async ({ session, selected, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
-        const cleanStart = sanitizeReplayUrl(targetUrl);
+      execute: async ({ session, selected, effectiveUrl, sessionReused, getSessionId, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
+        const runStartUrl = effectiveUrl || session.page.url();
+        const cleanStart = sanitizeReplayUrl(runStartUrl);
         if (cleanStart) {
           await trace?.record('page_navigated', { url: cleanStart }).catch(() => {});
         }
@@ -660,7 +774,7 @@ export function registerDirectBrowserTools({
           ? (Array.isArray(selected.origins) && selected.origins.length > 0 ? selected.origins : ['*'])
           : null;
         const tBatch = performance.now();
-        const result = await runBrowserBatch(session.page, steps, targetUrl, signal, {
+        const result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
           allowCrossOrigin,
           allowedOrigins,
           onStep: async ({ stepIndex, step, ok, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
@@ -753,8 +867,11 @@ export function registerDirectBrowserTools({
         }
         await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
         if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
+        const retainedId = keepSession ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
+          ...(retainedId ? { sessionId: retainedId, sessionTtlMs: tabCleanup?.idleTtlMs ?? 60_000 } : {}),
+          ...(sessionReused ? { sessionReused: true } : {}),
           ...(operationId && hasMutatingSteps && !dryRun ? { operationId, effect: 'applied' } : {}),
           ...(dryRun ? { dryRun: true, interceptedRequests: [] } : {}),
           provider: selected.name,

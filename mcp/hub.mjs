@@ -43,7 +43,7 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.96';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.97';
 
 export const HUB_TOOLS = [
   {
@@ -59,12 +59,13 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_extract',
-    description: 'L0 read-only web extract/inspect with optional interactive control map (includeInteractive) or screenshot/annotations (zero internal LLM).',
+    description: 'L0 read-only web extract/interactive map (includeInteractive) or screenshot (zero LLM). Set keepSession=true to return a 60s reusable sessionId for browser_batch; skip directly to browser_task for drag/Shadow/Iframe/upload/DevTools/recording.',
     inputSchema: {
       type: 'object',
-      required: ['startUrl'],
       properties: {
         startUrl: { type: 'string' },
+        sessionId: { type: 'string' },
+        keepSession: { type: 'boolean' },
         provider: { type: 'string' },
         selectors: { type: 'object' },
         includeInteractive: { type: 'boolean' },
@@ -89,11 +90,13 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_batch',
-    description: 'L1 zero-LLM deterministic browser macro steps (dual CSS+semantic locators, goto/wait/press/check/extract) or named recipe replay with self-heal context and optional dryRun write-shield.',
+    description: 'L1 zero-LLM deterministic browser macro (dual CSS+semantic locators, goto/wait/press/check/extract) or recipe replay with self-heal context. Pass sessionId from browser_extract(keepSession=true) to reuse the live tab (60s idle auto-reclaim).',
     inputSchema: {
       type: 'object',
       properties: {
         startUrl: { type: 'string' },
+        sessionId: { type: 'string' },
+        keepSession: { type: 'boolean' },
         recipe: { type: 'string' },
         params: { type: 'object' },
         steps: { type: 'array', items: { type: 'object' } },
@@ -125,7 +128,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_task',
-    description: 'L2 bounded multi-step web task with side-effect ledger, policy guard, and optional dryRun write-shield.',
+    description: 'L2 bounded multi-step web task with side-effect ledger, policy guard, and dryRun write-shield. Route directly here (without browser_extract) for drag, Shadow DOM/Iframe, file upload, native dialogs, multi-tab, DevTools, recording, or unfamiliar 5+ step exploration.',
     inputSchema: {
       type: 'object',
       required: ['goal', 'startUrl'],
@@ -431,10 +434,12 @@ export function createAapHub({
     }
 
     if (name === 'browser_extract') {
-      const { startUrl, provider, selectors, includeInteractive, screenshot, advanced } = args;
+      const { startUrl, sessionId, keepSession, provider, selectors, includeInteractive, screenshot, advanced } = args;
       const tool = screenshot || advanced?.annotations || advanced?.fullPage ? 'browser_inspect' : 'browser_extract';
       return await invokeDownstream('browser', tool, {
-        startUrl,
+        ...(startUrl ? { startUrl } : {}),
+        ...(sessionId && tool === 'browser_extract' ? { sessionId } : {}),
+        ...(keepSession !== undefined && tool === 'browser_extract' ? { keepSession } : {}),
         ...(provider ? { provider } : {}),
         ...(selectors ? { selectors } : {}),
         ...(includeInteractive !== undefined && tool === 'browser_extract' ? { includeInteractive } : {}),
@@ -451,7 +456,7 @@ export function createAapHub({
     }
 
     if (name === 'browser_batch') {
-      const { startUrl, recipe, params, steps, provider, allowCrossOrigin, operationId, approvalId, dryRun, timeoutMs } = args;
+      const { startUrl, sessionId, keepSession, recipe, params, steps, provider, allowCrossOrigin, operationId, approvalId, dryRun, timeoutMs } = args;
       let resolvedSteps = steps;
       let resolvedUrl = startUrl;
       let loadedRecipe = null;
@@ -471,10 +476,12 @@ export function createAapHub({
         }
       }
       if (!resolvedSteps?.length) return errJson('INVALID_BATCH', 'Provide either steps or a valid recipe name.');
-      if (!resolvedUrl) return errJson('INVALID_BATCH', 'startUrl is required (or must be provided as first goto step in the recipe).');
+      if (!resolvedUrl && !sessionId) return errJson('INVALID_BATCH', 'startUrl or sessionId is required (or must be provided as first goto step in the recipe).');
 
       const dispatch = extraAuth => invokeDownstream('browser', 'browser_batch', {
-        startUrl: resolvedUrl,
+        ...(resolvedUrl ? { startUrl: resolvedUrl } : {}),
+        ...(sessionId ? { sessionId } : {}),
+        ...(keepSession !== undefined ? { keepSession } : {}),
         steps: resolvedSteps,
         ...(provider ? { provider } : {}),
         ...(allowCrossOrigin !== undefined ? { allowCrossOrigin } : {}),
