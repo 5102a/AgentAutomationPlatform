@@ -805,7 +805,7 @@ const server = createServer(async (req, res) => {
         diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
       };
       tasks.set(id, task);
-      if (laneHeaders) res.once('close', () => {
+      res.once('close', () => {
         if (!res.writableFinished) void closeTask(task, false);
       });
       try {

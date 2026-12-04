@@ -232,3 +232,20 @@ test('goto 成功且落在正确页面时正常返回', async () => {
   });
   assert.equal(result.healedFromTimeout, false);
 });
+
+test('硬性总超时边界触发前若页面已就绪，最终探针应自愈而非误报 NAVIGATION_TIMEOUT', async () => {
+  const page = { goto: () => new Promise(() => {}) };
+  let calls = 0;
+  const result = await navigateWithHealing(page, 'http://x.test/slow', {
+    timeoutMs: 1,
+    pollMs: 20,
+    pollMaxMs: 20,
+    probeStartAfterMs: 6000,
+    readState: () => {
+      calls += 1;
+      return { currentUrl: 'http://x.test/slow', readyState: 'complete', bodyTextLength: 120, hasMainContent: true };
+    },
+  });
+  assert.equal(result.healedFromTimeout, true);
+  assert.equal(calls, 1);
+});

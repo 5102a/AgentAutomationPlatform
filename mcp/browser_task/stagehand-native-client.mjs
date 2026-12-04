@@ -26,7 +26,7 @@ async function createTaskWithRetry(origin, headers, payload, hasPayload, signal)
   for (let attempt = 0; attempt < 2; attempt++) {
     signal.throwIfAborted();
     try {
-      const timeout = AbortSignal.timeout(8000);
+      const timeout = AbortSignal.timeout(14_000);
       const response = await fetch(origin + '/tasks', {
         method: 'POST',
         headers: {
@@ -48,7 +48,7 @@ async function createTaskWithRetry(origin, headers, payload, hasPayload, signal)
       // 注意：本模块的 setTimeout 来自 node:timers/promises，是"等待 ms 毫秒"，
       // 不是回调风格。此前这里写成 setTimeout(resolve, 300)，delay 收到的是函数，
       // 于是每一次重试都会抛 ERR_INVALID_ARG_TYPE，把真实的首个错误盖掉。
-      await setTimeout(300);
+      if (attempt < 1) await setTimeout(300);
     }
   }
   throw lastError;
@@ -86,7 +86,7 @@ export async function probeNativeProvider(config, { signal = AbortSignal.timeout
   }
 }
 
-export async function connectStagehandNative(config, { signal = AbortSignal.timeout(25000) } = {}) {
+export async function connectStagehandNative(config, { signal = AbortSignal.timeout(30_000) } = {}) {
   const files = nativeFiles(config.configFile, config.name);
   const binding = await readNativeBinding(config);
   const headers = { authorization: 'Bearer ' + binding.token };

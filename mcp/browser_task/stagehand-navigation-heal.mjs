@@ -146,7 +146,7 @@ export function isNavigationSettled({ currentUrl, expectedUrl, readyState, bodyT
  * @returns { healedFromTimeout: boolean, ms: number }
  */
 export async function navigateWithHealing(page, url, {
-  timeoutMs = 20_000,
+  timeoutMs = 35_000,
   waitUntil = 'domcontentloaded',
   readState,
   pollMs = 1000,
@@ -322,6 +322,11 @@ export async function navigateWithHealing(page, url, {
      * 加一条与重发无关的总时限，保证任何情况下都能收敛。
      */
     if (elapsed > timeoutMs + Math.max(0, resendAfterMs) * maxResends + 5000) {
+      const finalState = await evaluateWhenReady(readState, { retries: 1, delayMs: 80, timeoutMs: 2000 }).catch(() => null);
+      if (finalState && isNavigationSettled({ ...finalState, expectedUrl: url })) {
+        void gotoPromise;
+        return { healedFromTimeout: true, resends, ms: Date.now() - started };
+      }
       throw new Error(`NAVIGATION_TIMEOUT: ${url} did not settle within ${elapsed}ms (resends=${resends}).`);
     }
     if (elapsed < probeStartAfterMs) continue;

@@ -181,7 +181,7 @@ export function createStagehandPairedBrowser(config, signal) {
     connectAttempts += 1;
     const pending = (async () => {
       const tConn = performance.now();
-      const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(25_000)]) };
+      const options = { signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) };
       const session = await connectStagehandNative(config, options);
       connectTimings.nativeConnectMs = Math.round(performance.now() - tConn);
       try {
@@ -190,7 +190,7 @@ export function createStagehandPairedBrowser(config, signal) {
         // 超时后先回读页面真实状态：真实压测里约 3% 的导航会卡在"页面早就好了、
         // 完成信号却没来"，直接判失败会让调用方白白重试一次完整连接。
         await navigateWithHealing(session.page, config.startUrl, {
-          timeoutMs: 20_000,
+          timeoutMs: 35_000,
           readState: () => session.page.evaluate(STANDARD_PROBE),
         });
         connectTimings.gotoMs = Math.round(performance.now() - tGoto);
@@ -775,7 +775,7 @@ export function createStagehandPairedBrowser(config, signal) {
       assertAllowedPage(url, config.origins);
       latest = undefined;
       await navigateWithHealing(page, url, {
-        timeoutMs: 20_000,
+        timeoutMs: 35_000,
         readState: () => page.evaluate(STANDARD_PROBE),
       });
       const tNavigation = performance.now();
