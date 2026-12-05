@@ -34,12 +34,13 @@ export function registerPairedGuideTool({
   handle,
   getLatest,
   takeSnapshot,
+  savePng,
   recording,
   toolTimings,
   text,
 }) {
   server.registerTool('guide', {
-    description: 'Render live click-through onboarding highlight boxes and step cards directly inside the current tab. Use action="step" in copilot mode to highlight the target for the human, wait until the human clicks/changes the page or clicks Next, then clear and return a fresh snapshot.',
+    description: 'Render live click-through onboarding highlight boxes and step cards directly inside the current tab. Use action="show" with optional capture:true to return placed coordinates and a lossless PNG screenshot; use action="step" in copilot mode to highlight the target for the human, wait until the human acts or clicks Next, then clear and return a fresh snapshot.',
     inputSchema: {
       action: z.enum(['show', 'clear', 'step']),
       markers: z.array(z.strictObject({
@@ -52,10 +53,11 @@ export function registerPairedGuideTool({
         style: z.enum(['action', 'focus', 'warning', 'ok']).optional(),
       })).min(1).max(12).optional(),
       banner: z.string().max(300).optional(),
+      capture: z.boolean().optional().describe('When action="show", optionally save a lossless PNG screenshot with the guide overlay rendered.'),
       waitMode: z.enum(['auto', 'manual', 'none']).optional().describe('auto (default in step): advance on user click/DOM/URL change or Next button; manual: Next button only; none: show without waiting.'),
       timeoutMs: z.number().int().min(1000).max(60000).optional(),
     },
-  }, handle(async (page, { action, markers = [], banner, waitMode, timeoutMs = 30000 }) => {
+  }, handle(async (page, { action, markers = [], banner, capture = false, waitMode, timeoutMs = 30000 }) => {
     const t0 = performance.now();
     if (action === 'clear') {
       await page.evaluate(clearGuideInPage, GUIDE_CONTAINER_ID).catch(() => {});
@@ -99,11 +101,27 @@ export function registerPairedGuideTool({
     });
     if (recording.isActive()) {
       await new Promise(r => setTimeout(r, 80));
-      await recording.captureKeyframe(page, 'guide');
+      await recording.captureKeyframe(page, 'guide', { action, count: rendered?.count ?? 0 });
     }
     if (action === 'show' || waitMode === 'none') {
+      let screenshotPath = null;
+      if (capture && typeof savePng === 'function') {
+        const saved = await savePng(page, 'guide', (rendered?.placed ?? []).map((p, idx) => ({
+          index: idx + 1,
+          severity: p.style === 'warning' ? 'warning' : p.style === 'ok' ? 'ok' : 'info',
+          label: p.title || p.step || `Step ${idx + 1}`,
+          rect: p.rect,
+        }))).catch(() => null);
+        screenshotPath = saved?.filePath ?? null;
+      }
       toolTimings.push({ tool: 'guide', action, count: rendered.count, totalMs: Math.round(performance.now() - t0) });
-      return text(JSON.stringify({ action, count: rendered.count }));
+      return text(JSON.stringify({
+        action,
+        count: rendered.count,
+        placed: rendered.placed ?? [],
+        ...(banner ? { banner } : {}),
+        ...(screenshotPath ? { screenshotPath } : {}),
+      }));
     }
     // Keep each in-page evaluate short so extension transport never times out a long human wait.
     const totalWaitMs = Math.max(500, Math.min(60_000, timeoutMs));

@@ -3,7 +3,7 @@ import { assertAllowedPage } from './session-routing.mjs';
 
 export function registerPairedDevtoolsTool({ server, handle, config, currentUrl, toolTimings, text }) {
   server.registerTool('devtools', {
-    description: 'DevTools / CDP debugging operations on the current authorized task tab: storage_get/storage_set/storage_clear (localStorage, sessionStorage, cookies), network_emulate (offline, latencyMs, downloadKbps, uploadKbps, cacheDisabled), performance_metrics (CDP Performance.getMetrics + navigation timing), and emulate_env (timezoneId, geolocation, cpuThrottleRate).',
+    description: 'DevTools / CDP debugging operations on the current authorized task tab: storage_get/storage_set/storage_clear (localStorage, sessionStorage, cookies), network_emulate (offline, latencyMs, downloadKbps, uploadKbps, cacheDisabled), performance_metrics (CDP Performance.getMetrics + navigation timing), and emulate_env (viewport/resetViewport, colorScheme light/dark, media, reducedMotion, timezoneId, geolocation, cpuThrottleRate).',
     inputSchema: {
       action: z.enum(['storage_get', 'storage_set', 'storage_clear', 'network_emulate', 'performance_metrics', 'emulate_env']),
       scope: z.enum(['localStorage', 'sessionStorage', 'cookies']).optional(),
@@ -18,6 +18,14 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
       cpuThrottleRate: z.number().min(1).max(20).optional(),
       media: z.enum(['screen', 'print']).optional(),
       reducedMotion: z.enum(['reduce', 'no-preference']).optional(),
+      colorScheme: z.enum(['light', 'dark', 'no-preference']).optional(),
+      viewport: z.strictObject({
+        width: z.number().int().min(320).max(3840),
+        height: z.number().int().min(320).max(2160),
+        deviceScaleFactor: z.number().min(1).max(4).optional(),
+        mobile: z.boolean().optional(),
+      }).optional(),
+      resetViewport: z.boolean().optional(),
       geolocation: z.strictObject({
         latitude: z.number().min(-90).max(90),
         longitude: z.number().min(-180).max(180),
@@ -114,15 +122,39 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
         await page.sendCDP('Emulation.setCPUThrottlingRate', { rate: input.cpuThrottleRate });
         applied.cpuThrottleRate = input.cpuThrottleRate;
       }
-      if (input.media || input.reducedMotion) {
+      if (input.resetViewport) {
+        await page.sendCDP('Emulation.clearDeviceMetricsOverride', {});
+        applied.viewport = 'reset';
+      } else if (input.viewport) {
+        await page.sendCDP('Emulation.setDeviceMetricsOverride', {
+          width: input.viewport.width,
+          height: input.viewport.height,
+          deviceScaleFactor: input.viewport.deviceScaleFactor ?? 1,
+          mobile: Boolean(input.viewport.mobile),
+        });
+        applied.viewport = {
+          width: input.viewport.width,
+          height: input.viewport.height,
+          deviceScaleFactor: input.viewport.deviceScaleFactor ?? 1,
+          mobile: Boolean(input.viewport.mobile),
+        };
+      }
+      if (input.media || input.reducedMotion || input.colorScheme) {
         const features = [];
         if (input.reducedMotion) features.push({ name: 'prefers-reduced-motion', value: input.reducedMotion });
+        if (input.colorScheme) {
+          features.push({
+            name: 'prefers-color-scheme',
+            value: input.colorScheme === 'no-preference' ? '' : input.colorScheme,
+          });
+        }
         await page.sendCDP('Emulation.setEmulatedMedia', {
           ...(input.media ? { media: input.media } : {}),
           ...(features.length ? { features } : {}),
         });
         if (input.media) applied.media = input.media;
         if (input.reducedMotion) applied.reducedMotion = input.reducedMotion;
+        if (input.colorScheme) applied.colorScheme = input.colorScheme;
       }
       if (input.geolocation) {
         await page.sendCDP('Emulation.setGeolocationOverride', {

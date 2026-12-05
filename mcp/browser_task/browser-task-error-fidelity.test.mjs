@@ -70,3 +70,38 @@ test('download delivery failure is retained when the preceding action needs reco
   assert.equal(result.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
   assert.deepEqual(result.structuredContent.deliveryError, detail);
 });
+
+test('mid-flow USER_ACCESS_REQUIRED after a clean click is preserved instead of overwritten as RECONCILIATION_REQUIRED', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-midflow-access-gate-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = AbortSignal.timeout(4000);
+  const gateFailure = browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.', 'human', 'Complete the requested second-factor verification on the site.');
+  const task = { goal: 'Publish release after confirmation', startUrl: 'https://example.test/release' };
+
+  const first = await runCheckedBrowserTask(root, async (trace, guard) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] }, async () => ({ content: [{ type: 'text', text: 'Clicked' }] }));
+    return failedBrowserTask(gateFailure, trace.id, { tabCleanup: { status: 'closed' } });
+  }, task, signal);
+  assert.equal(first.isError, true);
+  assert.equal(first.structuredContent.error.code, 'USER_ACCESS_REQUIRED');
+  assert.equal(first.structuredContent.error.recovery.mode, 'human');
+
+  // After the user clears the gate manually, retrying the same non-operation task must not be bricked by an implicit lock.
+  const retry = await runCheckedBrowserTask(root, async () => ({
+    structuredContent: { answer: 'Published' },
+    content: [{ type: 'text', text: 'Published' }],
+  }), task, signal);
+  assert.equal(retry.isError, undefined);
+  assert.equal(retry.structuredContent.answer, 'Published');
+
+  // With an explicit operation, USER_ACCESS_REQUIRED is still surfaced while keeping operationId attached.
+  const opTask = { ...task, operation: { id: 'rel-001' } };
+  const opResult = await runCheckedBrowserTask(root, async (trace, guard) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] }, async () => ({ content: [{ type: 'text', text: 'Clicked' }] }));
+    return failedBrowserTask(gateFailure, trace.id, { tabCleanup: { status: 'closed' } });
+  }, opTask, signal);
+  assert.equal(opResult.isError, true);
+  assert.equal(opResult.structuredContent.error.code, 'USER_ACCESS_REQUIRED');
+  assert.equal(opResult.structuredContent.operationId, 'rel-001');
+  assert.equal(opResult.structuredContent.priorDispatch, true);
+});

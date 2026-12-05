@@ -166,6 +166,31 @@ test('compactSnapshot prunes empty structural wrappers, preserves interactive ID
   const bounded = compactSnapshot(huge, { maxChars: 600 });
   assert.ok(bounded.length <= 600);
   assert.match(bounded, /\[snapshot truncated:/);
+
+  // React/Tailwind SPA noise reduction: collapses nested label-less [id] div wrappers,
+  // removes zero-width StaticText, deduplicates redundant text inside labeled buttons,
+  // while keeping [id] div directly wrapping clickable StaticText.
+  const spaTree = [
+    '[0-1] RootWebArea: App',
+    '  [0-2] div',
+    '    [0-3] div',
+    '      [0-4] div',
+    '        [0-5] StaticText: \u200b',
+    '        [0-6] button: Vintage Bites Rating 3.59 American',
+    '          [0-7] image: Vintage Bites',
+    '          [0-8] div',
+    '            [0-9] paragraph',
+    '              [0-10] StaticText: Vintage Bites',
+    '            [0-11] paragraph',
+    '              [0-12] StaticText: American',
+    '        [0-13] div',
+    '          [0-14] StaticText: Compose',
+  ].join('\n');
+  const spaCompact = compactSnapshot(spaTree);
+  assert.match(spaCompact, /\[0-6\] button: Vintage Bites Rating 3\.59 American/);
+  assert.doesNotMatch(spaCompact, /\[0-2\] div|\[0-3\] div|\[0-4\] div|\[0-5\] StaticText|\[0-7\] image|\[0-10\] StaticText|\[0-12\] StaticText/);
+  assert.match(spaCompact, /\[0-13\] div/);
+  assert.match(spaCompact, /\[0-14\] StaticText: Compose/);
 });
 
 test('parseBrowserTaskOutput parses plain, fenced, prose-wrapped, and double-encoded JSON outputs', () => {
@@ -192,6 +217,21 @@ test('parseBrowserTaskOutput parses plain, fenced, prose-wrapped, and double-enc
   );
   assert.equal(proseWithBraces.answer, '42');
   assert.deepEqual(proseWithBraces.sources, ['http://127.0.0.1/']);
+
+  // Access gate normalization: synonyms, nested answer.blocked, boolean blocked, and completed:false gate signals
+  assert.equal(parseBrowserTaskOutput(JSON.stringify({ completed: false, blocked: 'MFA', answer: 'Need OTP' })).blocked, 'mfa');
+  assert.equal(parseBrowserTaskOutput(JSON.stringify({ completed: false, blocked: 'SSO + MFA', answer: 'Need SSO' })).blocked, 'mfa');
+  assert.equal(parseBrowserTaskOutput(JSON.stringify({ completed: false, blocked: true, reason: 'Cloudflare CAPTCHA challenge', answer: 'Blocked' })).blocked, 'captcha');
+  assert.equal(parseBrowserTaskOutput(JSON.stringify({ completed: false, answer: { blocked: 'permission', message: '403 Forbidden' } })).blocked, 'permission');
+  assert.equal(parseBrowserTaskOutput(JSON.stringify({ completed: false, answer: { status: 'USER_ACCESS_REQUIRED', reason: '需要输入动态口令验证码' } })).blocked, 'mfa');
+  assert.equal(parseBrowserTaskOutput(JSON.stringify({ completed: true, answer: { status: 'USER_ACCESS_REQUIRED', reason: 'Mid-flow SSO + MFA required' } })).blocked, 'mfa');
+  // Unescaped inner ASCII quotes inside Chinese JSON string values are safely repaired
+  const unescapedJson = '```json\n{"completed":true,"answer":{"winner":"B","rationale":"最直观的"拼装感"对比"主指标"清晰"},"sources":["http://127.0.0.1/"]}\n```';
+  const repaired = parseBrowserTaskOutput(unescapedJson, isHttp);
+  assert.equal(repaired.completed, true);
+  assert.equal(repaired.answer?.winner, 'B');
+  // Normal completed task mentioning login/MFA text must NOT false-trigger blocked
+  assert.equal(parseBrowserTaskOutput(JSON.stringify({ completed: true, answer: 'Page mentions SSO login and MFA settings' })).blocked, undefined);
 });
 
 test('resolveSafeTmpDir and buildBaseEnv shorten overly long POSIX TMPDIR for Chromium sockets', () => {

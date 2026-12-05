@@ -7,26 +7,8 @@ import { createInterface } from 'node:readline';
 export const HUB_PROTOCOL_VERSION = '2024-11-05';
 
 export const ADVANCED_TOPICS = {
-  'browser.probe': {
-    summary: '在 browser_extract 中传 probe（只读 JS 表达式/函数）自由探查 DOM/Shadow DOM/同源 Iframe/表格；自动启用 CDP 403 只读网络熔断锁与凭证脱敏',
-    example: {
-      startUrl: 'https://app.example.com/orders',
-      probe: '({ table, queryAllDeep }) => ({ orders: table("table.orders"), badges: queryAllDeep("my-card >>> .badge").map(e => e.textContent.trim()) })',
-    },
-  },
-  'browser.batch_l1': {
-    summary: 'browser_batch 支持 16 种零 LLM 确定性步骤：click/fill/select/check/press/hover/scroll/read/extract/wait/goto + 下沉原语 drag/upload/dialog/tab/eval_action，全步骤原生支持 >>> Shadow DOM 与 frame 同源 Iframe',
-    example: {
-      startUrl: 'https://app.example.com/board',
-      steps: [
-        { op: 'drag', selector: '#card-1', targetSelector: '#col-done' },
-        { op: 'upload', selector: 'input[type="file"]', files: ['/abs/path/report.pdf'] },
-        { op: 'dialog', action: 'accept', promptText: 'OK' },
-      ],
-    },
-  },
   'browser.mock': {
-    summary: '在 browser_extract / browser_task 的 advanced.mockRoutes 中拦截或改写接口返回',
+    summary: '在 browser_task 的 advanced.mockRoutes 中拦截或改写接口返回',
     example: {
       mockRoutes: [
         { urlPattern: '**/api/orders*', method: 'GET', status: 500, body: { error: 'simulated' }, autoCors: true },
@@ -34,20 +16,24 @@ export const ADVANCED_TOPICS = {
     },
   },
   'browser.lane': {
-    summary: '在 browser_extract / browser_task 的 advanced 中注入灰度泳道请求头',
+    summary: '在 browser_task 的 advanced 中注入灰度泳道请求头',
     example: { lanePreset: 'canary', laneHeaders: { 'x-lane': 'dev-1' }, laneUrlPrefixes: ['https://app.example.com/api'] },
   },
   'browser.video': {
     summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏',
     example: { recordVideo: { mode: 'auto', format: 'mp4', fps: 6, speed: 'auto' } },
   },
+  'browser.visual': {
+    summary: '在 browser_task 的 advanced 中开启高保真视觉验收（visualFidelity: "high"）与设计稿参考图对照（referenceImages 本地绝对路径数组，最多 4 张）',
+    example: { visualFidelity: 'high', referenceImages: ['/abs/path/figma-mockup.png'] },
+  },
   'browser.dry_run': {
-    summary: '在 browser_batch / browser_task 中传 dryRun: true，自动放行只读 GraphQL Query 与 readOnlyUrlPatterns，仅拦截真实后端写变更并返回脱敏 Diff、sideEffectHash 与审批票据',
+    summary: '在 browser_task 中传 dryRun: true，自动放行只读 GraphQL Query 与 readOnlyUrlPatterns，仅拦截真实后端写变更并返回脱敏 Diff、sideEffectHash 与审批票据',
     example: {
       startUrl: 'https://app.example.com/orders',
+      goal: '提交当前订单（先预演确认）',
       dryRun: true,
       operationId: 'order-submit-01',
-      steps: [{ op: 'click', selector: '#submit-order' }],
     },
   },
   'desktop.advanced': {
@@ -81,7 +67,7 @@ export function parseStructuredPayload(res) {
   return null;
 }
 
-export function createStdioMcpChild(entryPath, { hubVersion = '0.1.99', onExit, onNotification, env = process.env } = {}) {
+export function createStdioMcpChild(entryPath, { hubVersion = '0.1.100', onExit, onNotification, env = process.env } = {}) {
   const child = spawn(process.execPath, [entryPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -281,8 +267,8 @@ export async function handleHubDiscoverTool({
       clientSupportsElicitation,
     },
     tiers: {
-      L0_read: ['browser_extract', 'desktop_inspect'],
-      L1_deterministic: ['browser_batch', 'desktop_batch', 'aap_recipe'],
+      L0_read: ['desktop_inspect'],
+      L1_deterministic: ['desktop_batch', 'aap_recipe'],
       L2_bounded_explore: ['browser_task', 'desktop_task'],
       L3_hitl_and_audit: ['aap_guide', 'aap_resume', 'aap_trace'],
     },
@@ -334,13 +320,17 @@ export async function handleHubRecipeTool({
     return okJson({ ok: true, ...report });
   }
   if (op === 'save') {
-    if (!recipeName || !domain || !Array.isArray(steps) || steps.length === 0) {
-      return errJson('INVALID_ARGS', 'name, domain, and non-empty steps are required for op="save".');
+    const targetDomain = domain || 'desktop';
+    if (targetDomain === 'browser') {
+      return errJson('BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB', 'Unified Hub routes browser tasks through L2 browser_task and no longer replays browser recipes. Use domain="desktop" on Hub or manage browser macros directly via standalone aap_browser_use.');
+    }
+    if (!recipeName || !Array.isArray(steps) || steps.length === 0) {
+      return errJson('INVALID_ARGS', 'name and non-empty steps are required for op="save".');
     }
     try {
       const saved = kernel.saveRecipe({
         name: recipeName,
-        domain,
+        domain: targetDomain,
         description: description || '',
         steps,
         mergeSimilar: Boolean(mergeSimilar),
@@ -354,6 +344,9 @@ export async function handleHubRecipeTool({
   }
   if (op === 'compile_from_trace') {
     const targetDomain = domain || 'desktop';
+    if (targetDomain === 'browser') {
+      return errJson('BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB', 'Unified Hub routes browser tasks through L2 browser_task and no longer compiles/replays browser recipes. Use domain="desktop" on Hub.');
+    }
     if (!traceId || (!dryRun && !recipeName)) {
       return errJson('INVALID_ARGS', 'traceId (and name unless dryRun=true) are required for op="compile_from_trace".');
     }
@@ -388,88 +381,4 @@ export async function handleHubRecipeTool({
     }
   }
   return errJson('INVALID_ARGS', `Unsupported aap_recipe op: "${op}".`);
-}
-
-/**
- * 为失败的浏览器配方执行构造结构化局部自愈上下文（healContext），
- * 方便主 Agent 直接基于当前页面交互地图单点修复漂移步骤并升级配方版本。
- */
-export function buildBrowserRecipeHealContext({ recipe, resolvedSteps, structuredResult, failedAssertions = null }) {
-  const failedStepIndex = Number.isInteger(structuredResult?.failedStep) ? structuredResult.failedStep : null;
-  const completedPrefixCount = Number.isInteger(structuredResult?.completedSteps)
-    ? structuredResult.completedSteps
-    : (Array.isArray(structuredResult?.steps) ? structuredResult.steps.length : 0);
-  const failedStepSpec = failedStepIndex && Array.isArray(resolvedSteps)
-    ? resolvedSteps[failedStepIndex - 1] ?? null
-    : null;
-  const remainingStepsCount = failedStepIndex && Array.isArray(resolvedSteps)
-    ? Math.max(0, resolvedSteps.length - failedStepIndex)
-    : 0;
-  return {
-    recipe: recipe.name,
-    version: recipe.version,
-    completedPrefixCount,
-    ...(failedStepIndex ? { failedStepIndex, failedStepSpec, remainingStepsCount } : {}),
-    ...(Array.isArray(failedAssertions) && failedAssertions.length > 0 ? { failedAssertions } : {}),
-    ...(structuredResult?.failureContext ? { failureContext: structuredResult.failureContext } : {}),
-    suggestedHealAction: failedStepIndex
-      ? `Inspect healContext.failureContext.interactiveElements to repair step #${failedStepIndex} (${failedStepSpec?.op || 'step'}), then call aap_recipe(op="save", name="${recipe.name}", domain="browser", steps=[...]) to upgrade the recipe.`
-      : `Review failedAssertions and update assertions/steps via aap_recipe(op="save", name="${recipe.name}", domain="browser", ...).`,
-  };
-}
-
-/**
- * 统一收口 Hub 中浏览器配方的执行结果、语义漂移记录、断言校验与局部自愈上下文。
- */
-export async function finalizeBrowserRecipeOutcome({
-  res,
-  loadedRecipe,
-  resolvedSteps,
-  kernel,
-  hubTrace,
-  evaluateRecipeAssertions,
-  errJson,
-}) {
-  const sc = parseStructuredPayload(res);
-  if (sc?.status === 'approval_required') return res;
-  const recipe = loadedRecipe.name;
-  if (res?.isError) {
-    const updatedRec = kernel.recordRecipeOutcome(recipe, false);
-    const healContext = buildBrowserRecipeHealContext({ recipe: loadedRecipe, resolvedSteps, structuredResult: sc });
-    return errJson('RECIPE_STEP_FAILED', sc?.message || `Browser recipe "${recipe}" failed during replay.`, {
-      recipe,
-      disabled: updatedRec?.disabled ?? false,
-      healContext,
-      result: sc,
-    });
-  }
-  if (Array.isArray(sc?.driftDetected) && sc.driftDetected.length > 0) {
-    await hubTrace?.record('recipe_drift', { recipe, driftCount: sc.driftDetected.length, drift: sc.driftDetected }).catch(() => {});
-  }
-  if (loadedRecipe.assertions?.length > 0) {
-    const check = evaluateRecipeAssertions(loadedRecipe.assertions, {
-      url: sc?.url,
-      steps: sc?.steps,
-      completedSteps: sc?.steps?.length ?? resolvedSteps.length,
-    });
-    await hubTrace?.record('recipe_assertion', { recipe, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
-    if (!check.ok) {
-      const updatedRec = kernel.recordRecipeOutcome(recipe, false);
-      const healContext = buildBrowserRecipeHealContext({
-        recipe: loadedRecipe,
-        resolvedSteps,
-        structuredResult: sc,
-        failedAssertions: check.failed,
-      });
-      return errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${recipe}" failed post-execution assertions.`, {
-        recipe,
-        failedAssertions: check.failed,
-        disabled: updatedRec?.disabled ?? false,
-        healContext,
-        result: sc,
-      });
-    }
-  }
-  kernel.recordRecipeOutcome(recipe, true);
-  return res;
 }

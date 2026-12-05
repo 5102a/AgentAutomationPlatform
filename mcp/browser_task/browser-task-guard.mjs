@@ -41,7 +41,7 @@ function infrastructureError(text) {
   return null;
 }
 
-const NON_MUTATING_OPS = new Set(['scroll', 'hover']);
+const NON_MUTATING_OPS = new Set(['scroll', 'hover', 'pointer_wheel']);
 const NON_MUTATING_PRESS_KEYS = new Set([
   'escape', 'esc',
   'pagedown', 'pageup',
@@ -92,11 +92,21 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
       };
     }
     const actions = download ? [{ op: 'download', id: traceRef(input.download) }]
-      : batch ? batch.data.map(({ op }) => ({ op })) : parsed?.data.map(({ op, id }) => ({ op, id: traceRef(id) }));
+      : batch ? batch.data.map(({ op }) => ({ op }))
+      : parsed?.data.map(a => ({
+          op: a.op,
+          ...(a.id ? { id: traceRef(a.id) } : {}),
+          ...(typeof a.x === 'number' && typeof a.y === 'number' ? { x: Math.round(a.x), y: Math.round(a.y) } : {}),
+          ...(typeof a.fromX === 'number' && typeof a.toX === 'number' ? { from: [Math.round(a.fromX), Math.round(a.fromY)], to: [Math.round(a.toX), Math.round(a.toY)] } : {}),
+        }));
     if (parsed && actions?.length > 1) {
       const activations = parsed.data
-        .filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'right_click' || op === 'drag')
-        .map(({ op, id }) => `${op}:${normalizeSnapshotId(id).split('-').at(-1)}`);
+        .filter(({ op }) => op === 'click' || op === 'dblclick' || op === 'right_click' || op === 'drag' || op === 'pointer_click' || op === 'pointer_drag')
+        .map(a => a.id
+          ? `${a.op}:${normalizeSnapshotId(a.id).split('-').at(-1)}`
+          : (a.op === 'pointer_click'
+              ? `pointer_click:${Math.round(a.x)},${Math.round(a.y)}`
+              : `pointer_drag:${Math.round(a.fromX)},${Math.round(a.fromY)}->${Math.round(a.toX)},${Math.round(a.toY)}`));
       if (operation || activations.length !== new Set(activations).size) {
         const error = browserFailure('WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'dispatch',
           'A protected operation accepts one action per dispatch. Repeated activations of the same target are also blocked.',
@@ -197,7 +207,15 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
               'agent', 'Read a fresh snapshot and retry with the updated element IDs.', !dispatched ? 'not_dispatched' : 'unknown')
             : browserFailure('BROWSER_TOOL_FAILED', 'browser', 'The browser tool did not return a successful result.',
               'agent', 'Inspect the trace and use another observed route if the operation has no unconfirmed effect.')
-        : (writes || (name === 'run' && lastError?.effect === 'not_dispatched') || (!operation && name === 'snapshot' && lastError?.stage === 'target')) ? undefined : lastError;
+        : (
+            writes
+            || (name === 'run' && lastError?.effect === 'not_dispatched')
+            || (!operation && lastError?.stage === 'target' && (
+              name === 'snapshot'
+              || name === 'run'
+              || (lastError?.effect === 'not_dispatched' && (name === 'query' || name === 'screenshot' || name === 'audit'))
+            ))
+          ) ? undefined : lastError;
       const batchErrorMatch = batch && response.isError
         ? /\b(BATCH_[A-Z0-9_]+)\b/.exec(errText)
         : null;

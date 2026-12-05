@@ -8,26 +8,40 @@ export const SEVERITY_STYLES = {
 };
 
 /**
- * 在浏览器页面上下文中执行的纯函数：根据 XPath 或显式矩形绘制 UI 验收 / Bug 标注层。
- * 返回实际成功标注的条目列表（含视口坐标与序号），便于调用方回执校验。
+ * 在浏览器页面上下文中执行的纯函数：根据 XPath / CSS 选择器 / 显式矩形绘制 UI 验收 / Bug 标注层。
+ * 支持：
+ * - fullPage: true（使用文档坐标叠加，配合整页长截图）
+ * - spotlight: true（暗化遮罩聚焦标注区域）
+ * - 自动标签防重叠排布（避免相邻缺陷胶囊互相遮挡）
+ * 返回实际成功标注的条目列表（含目标 rect、标签 labelRect、碰撞标记与序号），便于回执与几何 IoU 校验。
  */
 export function renderAnnotationsInPage(payload) {
-  const { containerId, items, styles } = payload;
+  const { containerId, items, styles, fullPage = false, spotlight = false } = payload;
   document.getElementById(containerId)?.remove();
   const root = document.createElement('div');
   root.id = containerId;
   root.setAttribute('aria-hidden', 'true');
+
+  const vw = window.innerWidth;
+  const vh = window.innerHeight;
+  const sx = fullPage ? (window.scrollX || 0) : 0;
+  const sy = fullPage ? (window.scrollY || 0) : 0;
+  const canvasW = fullPage ? Math.max(vw, document.documentElement?.scrollWidth || vw) : vw;
+  const canvasH = fullPage ? Math.max(vh, document.documentElement?.scrollHeight || vh) : vh;
+  const posMode = fullPage ? 'absolute' : 'fixed';
+
   Object.assign(root.style, {
     all: 'initial',
-    position: 'fixed',
-    inset: '0',
+    position: posMode,
+    left: '0',
+    top: '0',
+    width: `${canvasW}px`,
+    height: `${canvasH}px`,
     pointerEvents: 'none',
     zIndex: '2147483647',
     fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif',
   });
 
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
   const placed = [];
 
   const resolveDeepXPath = rawPath => {
@@ -71,6 +85,7 @@ export function renderAnnotationsInPage(payload) {
     try { return evalInDoc(document, rawPath); } catch { return null; }
   };
 
+  const resolvedTargets = [];
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     let rect = null;
@@ -80,7 +95,7 @@ export function renderAnnotationsInPage(payload) {
       if (el instanceof Element) {
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) {
-          rect = { x: r.left, y: r.top, width: r.width, height: r.height };
+          rect = { x: r.left + sx, y: r.top + sy, width: r.width, height: r.height };
         }
       }
     } else if (item.selector) {
@@ -91,20 +106,77 @@ export function renderAnnotationsInPage(payload) {
       if (el instanceof Element) {
         const r = el.getBoundingClientRect();
         if (r.width > 0 && r.height > 0) {
-          rect = { x: r.left, y: r.top, width: r.width, height: r.height };
+          rect = { x: r.left + sx, y: r.top + sy, width: r.width, height: r.height };
         }
       }
     } else if (item.box) {
-      rect = item.box;
+      rect = { x: item.box.x + sx, y: item.box.y + sy, width: item.box.width, height: item.box.height };
     }
-    if (!rect) continue;
+    if (rect) resolvedTargets.push({ item, rect });
+  }
 
+  if (spotlight && resolvedTargets.length > 0 && typeof document.createElementNS === 'function') {
+    const svgNS = 'http://www.w3.org/2000/svg';
+    const svg = document.createElementNS(svgNS, 'svg');
+    svg.setAttribute('width', String(canvasW));
+    svg.setAttribute('height', String(canvasH));
+    Object.assign(svg.style, { position: posMode, left: '0', top: '0', pointerEvents: 'none' });
+    const defs = document.createElementNS(svgNS, 'defs');
+    const mask = document.createElementNS(svgNS, 'mask');
+    const maskId = `${containerId}_spotlight_mask`;
+    mask.setAttribute('id', maskId);
+    const bgRect = document.createElementNS(svgNS, 'rect');
+    bgRect.setAttribute('x', '0');
+    bgRect.setAttribute('y', '0');
+    bgRect.setAttribute('width', String(canvasW));
+    bgRect.setAttribute('height', String(canvasH));
+    bgRect.setAttribute('fill', 'white');
+    mask.appendChild(bgRect);
+    for (const { rect } of resolvedTargets) {
+      const hole = document.createElementNS(svgNS, 'rect');
+      hole.setAttribute('x', String(Math.max(0, Math.round(rect.x - 4))));
+      hole.setAttribute('y', String(Math.max(0, Math.round(rect.y - 4))));
+      hole.setAttribute('width', String(Math.round(rect.width + 8)));
+      hole.setAttribute('height', String(Math.round(rect.height + 8)));
+      hole.setAttribute('rx', '6');
+      hole.setAttribute('fill', 'black');
+      mask.appendChild(hole);
+    }
+    defs.appendChild(mask);
+    svg.appendChild(defs);
+    const veil = document.createElementNS(svgNS, 'rect');
+    veil.setAttribute('x', '0');
+    veil.setAttribute('y', '0');
+    veil.setAttribute('width', String(canvasW));
+    veil.setAttribute('height', String(canvasH));
+    veil.setAttribute('fill', 'rgba(15, 23, 42, 0.36)');
+    veil.setAttribute('mask', `url(#${maskId})`);
+    svg.appendChild(veil);
+    root.appendChild(svg);
+  }
+
+  const intersectArea = (a, b) => {
+    const ix = Math.max(0, Math.min(a.x + a.width, b.x + b.width) - Math.max(a.x, b.x));
+    const iy = Math.max(0, Math.min(a.y + a.height, b.y + b.height) - Math.max(a.y, b.y));
+    return ix * iy;
+  };
+  const clampBox = (x, y, w, h) => ({
+    x: Math.max(4, Math.min(Math.max(4, canvasW - w - 4), Math.round(x))),
+    y: Math.max(4, Math.min(Math.max(4, canvasH - h - 4), Math.round(y))),
+    width: Math.round(w),
+    height: Math.round(h),
+  });
+  const placedLabelRects = [];
+  const allTargetRects = resolvedTargets.map(t => t.rect);
+
+  for (let i = 0; i < resolvedTargets.length; i++) {
+    const { item, rect } = resolvedTargets[i];
     const index = placed.length + 1;
     const palette = styles[item.severity] || styles.bug;
 
     const boxEl = document.createElement('div');
     Object.assign(boxEl.style, {
-      position: 'fixed',
+      position: posMode,
       left: `${Math.max(0, rect.x - 2)}px`,
       top: `${Math.max(0, rect.y - 2)}px`,
       width: `${Math.max(8, rect.width + 4)}px`,
@@ -116,14 +188,38 @@ export function renderAnnotationsInPage(payload) {
       boxShadow: '0 0 0 1px rgba(255,255,255,0.85)',
     });
 
+    const estLabelW = Math.min(280, Math.max(88, 38 + String(item.label || '').length * 10));
+    const estLabelH = 26;
+    const candidates = [
+      clampBox(rect.x, rect.y - estLabelH - 6, estLabelW, estLabelH),
+      clampBox(rect.x, rect.y + rect.height + 6, estLabelW, estLabelH),
+      clampBox(rect.x + rect.width - estLabelW, rect.y - estLabelH - 6, estLabelW, estLabelH),
+      clampBox(rect.x + rect.width - estLabelW, rect.y + rect.height + 6, estLabelW, estLabelH),
+      clampBox(rect.x + rect.width + 8, rect.y, estLabelW, estLabelH),
+      clampBox(rect.x - estLabelW - 8, rect.y, estLabelW, estLabelH),
+      clampBox(rect.x, rect.y - (estLabelH + 6) * 2, estLabelW, estLabelH),
+      clampBox(rect.x, rect.y + rect.height + estLabelH + 12, estLabelW, estLabelH),
+    ];
+    let bestLabel = candidates[0];
+    let bestPenalty = Infinity;
+    for (const cand of candidates) {
+      let penalty = 0;
+      for (const prev of placedLabelRects) penalty += intersectArea(cand, prev) * 10;
+      for (const tr of allTargetRects) penalty += intersectArea(cand, tr);
+      if (penalty < bestPenalty) {
+        bestPenalty = penalty;
+        bestLabel = cand;
+        if (penalty === 0) break;
+      }
+    }
+    const labelOverlapped = placedLabelRects.some(prev => intersectArea(bestLabel, prev) > 0);
+    placedLabelRects.push(bestLabel);
+
     const labelEl = document.createElement('div');
-    const placeBelow = rect.y < 34;
-    const nearRight = rect.x > vw - 220;
     Object.assign(labelEl.style, {
-      position: 'fixed',
-      left: nearRight ? 'auto' : `${Math.max(4, Math.min(rect.x, vw - 240))}px`,
-      right: nearRight ? `${Math.max(4, vw - (rect.x + rect.width))}px` : 'auto',
-      top: placeBelow ? `${Math.min(vh - 28, rect.y + rect.height + 6)}px` : `${Math.max(4, rect.y - 28)}px`,
+      position: posMode,
+      left: `${bestLabel.x}px`,
+      top: `${bestLabel.y}px`,
       display: 'inline-flex',
       alignItems: 'center',
       gap: '6px',
@@ -171,6 +267,8 @@ export function renderAnnotationsInPage(payload) {
         width: Math.round(rect.width),
         height: Math.round(rect.height),
       },
+      labelRect: bestLabel,
+      labelOverlapped,
     });
   }
 

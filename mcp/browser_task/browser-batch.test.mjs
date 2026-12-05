@@ -325,3 +325,18 @@ test('batch L1 lowered primitives: Shadow DOM >>>, iframe frame, drag, upload, d
   assert.ok(cdpCalls.some(c => c.method === 'DOM.setFileInputFiles' && c.params.objectId === 'obj-file-1'));
   assert.deepEqual(sessionCalls.map(c => c[0]), ['dialog', 'listTabs', 'openTab', 'switchTab']);
 });
+
+test('first-step missing locator fails fast with BATCH_TARGET_MISSING instead of stalling until batch deadline', async () => {
+  const started = performance.now();
+  const page = { url: () => start, evaluate: async () => ({ status: 'missing' }) };
+  await assert.rejects(
+    runBrowserBatch(page, [{ op: 'fill', selector: '#nonexistent-control', value: 'hello' }], start, AbortSignal.timeout(4_500)),
+    error => /BATCH_TARGET_MISSING/.test(error.message)
+      && error.batch.completedSteps === 0
+      && error.batch.failedStep === 1
+      && error.batch.effect === 'not_dispatched'
+      && error.dispatchUncertain === false,
+  );
+  const elapsed = performance.now() - started;
+  assert.ok(elapsed < 3_000, `expected fast fail (<3000ms), got ${Math.round(elapsed)}ms`);
+});

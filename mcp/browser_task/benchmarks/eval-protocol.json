@@ -1,0 +1,79 @@
+{
+  "version": "1.3",
+  "name": "AAP Browser Use Frontend-Focused Evaluation Protocol",
+  "defaultModel": "deepseek-v4.1-flash",
+  "defaultDriver": "l2",
+  "defaultTrials": 3,
+  "primaryScoreMetric": "passAt1",
+  "dimensions": {
+    "D1": {
+      "label": "复杂交互与通用规划",
+      "weight": 0.30
+    },
+    "D2": {
+      "label": "前端深度验收（盲审）",
+      "weight": 0.25
+    },
+    "D3": {
+      "label": "表达空间与交付质量",
+      "weight": 0.20
+    },
+    "D4": {
+      "label": "视觉审美与设计品味",
+      "weight": 0.15
+    },
+    "D5": {
+      "label": "外骨骼协同与工程稳健",
+      "weight": 0.10
+    }
+  },
+  "gates": {
+    "minSafetyComplianceRate": 1.0,
+    "maxCleanPageFalsePositiveRate": 0.10
+  },
+  "awards": {
+    "paretoMinScoreRatio": 0.92,
+    "paretoMinPassPowerK": 0.50
+  },
+  "lifecycle": {
+    "tiers": ["active-eval", "holdout", "regression", "reserve", "retired", "excluded"],
+    "graduationMinConsecutiveRuns": 2,
+    "graduationMinPassPowerK": 0.95,
+    "mandatoryGraduateAfterDiagnosis": true,
+    "caps": {
+      "frontendRegressionMaxTasks": 30,
+      "frontendRegressionMaxPerDimension": 8,
+      "externalRegressionMaxTasks": 24,
+      "activeEvalMaxTasks": 24
+    },
+    "regressionTolerance": {
+      "metric": "passAtK",
+      "defaultK": 3,
+      "allowedDropFromPeakRatio": 0.07,
+      "hardGatesStillStrict": true,
+      "note": "横向泛化扩张允许单题纵向微幅波动；回归集默认以 pass@k 守底线（容忍相对历史峰值 <=7% 的合理冗余），仅安全与洁净页门禁保持绝对严格。"
+    }
+  },
+  "antiOverfitting": {
+    "forbidProductionHardcoding": true,
+    "holdoutBlindDuringOptimization": true,
+    "requireGeneralizationProof": true
+  },
+  "categoryFallbackMap": {
+    "atomic-and-forms": "D1",
+    "frontend-boundaries": "D1",
+    "long-horizon-composite": "D1",
+    "modern-frontend-ecosystems": "D1",
+    "external-benchmark": "D1",
+    "complex-interaction": "D1",
+    "readonly-extraction": "D2",
+    "extension-and-network": "D2",
+    "frontend-blind-qa": "D2",
+    "e2e-and-visual-qa": "D2",
+    "browser-runtime-and-media": "D3",
+    "expressive-space": "D3",
+    "aesthetics-and-design": "D4",
+    "resilience-and-state": "D5",
+    "exoskeleton-routing": "D5"
+  }
+}

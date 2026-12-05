@@ -56,7 +56,7 @@ const recoveryRoot = path.join(path.dirname(configFile), 'browser-recovery');
 const { model, gatewayUrl: gateway, route } = resolveGatewayConfig(config);
 const chromeExecutable = config.chromeExecutable || resolveDefaultChrome();
 if (!chromeExecutable) throw new Error('Chrome executable not found. Configure chromeExecutable in local.json.');
-const tools = ['snapshot', 'query', 'diagnostics', 'devtools', 'recording', 'guide', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
+const tools = ['snapshot', 'query', 'audit', 'diagnostics', 'devtools', 'recording', 'guide', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const mcpVersion = JSON.parse(await readFile(path.join(root, 'mcp.json'), 'utf8')).version;
 if (!mcpVersion) throw new Error('Missing version in mcp/browser_task/mcp.json.');
@@ -92,15 +92,49 @@ const tasks = new AbortController();
 const baseEnv = buildBaseEnv(process.env);
 const bridge = path.join(root, '..', 'stdio.pyw');
 
-async function resolveAuthToken(signal) {
+async function resolveAuthToken(signal, latestConfig = config) {
   return await resolveSharedGatewayAuthToken({
-    config,
+    config: latestConfig,
     env: process.env,
     envKeys: ['AAP_GATEWAY_AUTH_TOKEN'],
     signal,
     requireGatewayUrlForEmptyAuth: true,
     missingMessage: 'Gateway credential missing. Configure credentialSettings or gatewayAuthToken in local.json.',
   });
+}
+
+const REFERENCE_IMAGE_MIME = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+const MAX_REFERENCE_IMAGE_BYTES = 4 * 1024 * 1024;
+
+async function loadReferenceImages(paths = []) {
+  if (!Array.isArray(paths) || paths.length === 0) return [];
+  const loaded = [];
+  for (const rawPath of paths) {
+    const filePath = String(rawPath || '').trim();
+    if (!path.isAbsolute(filePath)) {
+      throw new Error(`referenceImages entries must be absolute paths: ${filePath}`);
+    }
+    const ext = path.extname(filePath).toLowerCase();
+    const mimeType = REFERENCE_IMAGE_MIME[ext];
+    if (!mimeType) {
+      throw new Error(`Unsupported reference image format "${ext}" (allowed: .png, .jpg, .jpeg, .webp).`);
+    }
+    const buf = await readFile(filePath);
+    if (buf.length === 0 || buf.length > MAX_REFERENCE_IMAGE_BYTES) {
+      throw new Error(`Reference image "${path.basename(filePath)}" must be between 1B and 4MB (got ${buf.length}B).`);
+    }
+    loaded.push({
+      label: path.basename(filePath),
+      mimeType,
+      data: buf.toString('base64'),
+    });
+  }
+  return loaded;
 }
 
 const startUrl = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
@@ -203,6 +237,8 @@ server.registerTool('browser_task', {
       }),
     ]).optional().describe('Record an in-viewport video (excluding browser top chrome/address bar) with virtual cursor & click ripple animations.'),
     returnImages: z.boolean().optional().describe('Include saved PNG screenshots as MCP image content blocks. Defaults to true.'),
+    visualFidelity: z.enum(['standard', 'high']).optional().describe('Visual capture clarity for the internal browser agent: standard (default, fast low-token JPEG) or high (high-resolution PNG/high-quality JPEG inline previews and more retained images for UI/aesthetic/design QA).'),
+    referenceImages: z.array(z.string().trim().min(1).max(512)).min(1).max(4).optional().describe('Optional local absolute image paths (e.g., Figma mockup PNGs) injected into the agent initial prompt for visual diff or aesthetic comparison.'),
     timeoutMs: z.number().int().min(15_000).max(300_000).optional().describe('Optional total timeout budget in milliseconds. Includes every phase.'),
     operation: z.strictObject({
       id: z.string().min(1).max(120).regex(/^[A-Za-z0-9_.:-]+$/u).describe('Stable business operation ID. Reuse this ID, goal and target on recovery. Do not put credentials in this field.'),
@@ -378,6 +414,8 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
         colorScheme: args.colorScheme,
         screenshotDir: args.screenshotDir,
         returnImages: args.returnImages ?? false,
+        ...(args.visualFidelity ? { visualFidelity: args.visualFidelity } : {}),
+        ...(args.referenceImages ? { referenceImages: args.referenceImages } : {}),
         timeoutMs: totalBudget,
       };
   const parentTraceCtx = extractTraceContextFromMeta(extra?._meta);
@@ -432,10 +470,14 @@ function profileUnavailable(traceId) {
     'agent', 'Call browser_profiles; choose an authorized paired profile, or use an isolated session if login is unnecessary.'), traceId);
 }
 
-async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
+async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off', operation, recoveryHint, foreground = false, dialogPolicy, viewport, colorScheme, downloadDir, recordVideo, session = 'auto', provider, keepOpen = false, screenshotDir, returnImages = true, visualFidelity, referenceImages, dryRun = false, timeoutMs }, extra, { readOnly = false, preparation, progress, trace, guard, traceMeta = {}, laneHeaders, laneUrlPrefixes, mockRoutes, selected, failoverFrom } = {}) {
   const started = performance.now();
   const startedAt = Date.now();
   const latestConfig = (await readState(configFile).catch(() => null)) ?? config;
+  const effectiveVisualFidelity = (visualFidelity ?? process.env.AAP_BROWSER_VISUAL_FIDELITY ?? latestConfig.visualFidelity ?? 'standard').trim().toLowerCase() === 'high'
+    ? 'high'
+    : 'standard';
+  const maxRetainedImages = effectiveVisualFidelity === 'high' ? 5 : 2;
   if (failoverFrom) {
     await trace?.record('provider_failover', { from: failoverFrom, to: selected?.name ?? null }).catch(() => {});
   }
@@ -550,6 +592,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       deadlineAt: startedAt + budget.budgetMs,
       budgetMs: budget.budgetMs,
       screenshotDir: resolvedScreenshotDir,
+      visualFidelity: effectiveVisualFidelity,
       downloadDir: resolvedDownloadDir,
       exportDownloadLinks: Boolean(downloadDir?.trim()),
       guideMode,
@@ -582,9 +625,10 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         },
       });
     }
-    const [authResult, pageResult] = await Promise.allSettled([
-      resolveAuthToken(signal),
+    const [authResult, pageResult, refImagesResult] = await Promise.allSettled([
+      resolveAuthToken(signal, latestConfig),
       browser.bootstrap?.(),
+      loadReferenceImages(referenceImages),
     ]);
     if (authResult.status === 'rejected') {
       stage = 'gateway';
@@ -592,6 +636,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     }
     const authToken = authResult.value;
     signal.throwIfAborted();
+    if (refImagesResult.status === 'rejected') throw refImagesResult.reason;
+    const loadedRefImages = refImagesResult.value ?? [];
     if (pageResult.status === 'rejected') throw pageResult.reason;
     const preflight = pageResult.value;
     if (preflight) {
@@ -605,7 +651,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const initialPrompt = preflight
       ? taskInput + `\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT ${preflight.url}]\n${preflight.formattedTree}`
       : taskInput;
-    const turnsByBudget = Math.ceil(budget.budgetMs / 4000);
+    const turnsByBudget = Math.ceil(budget.budgetMs / 3000);
     maxTurns = Math.max(
       budget.complexity === 'simple' ? 14 : budget.complexity === 'standard' ? 24 : 36,
       Math.min(120, turnsByBudget),
@@ -626,6 +672,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       gatewayUrl: gateway,
       authToken,
       model: route,
+      maxRetainedImages,
+      initialImages: loadedRefImages,
       systemPrompt: resolvedSystemPrompt,
       initialPrompt,
       allowedTools,
@@ -662,13 +710,26 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       throw new Error(signal.aborted ? abortMessage
         : result?.subtype === 'error_max_turns' ? `Reached maximum number of turns (${maxTurns})`
         : !successfulTools ? 'No Stagehand tool completed successfully. Check that the selected browser profile is connected.'
-        : (!observedModels.has(model) && !observedModels.has(route)) ? 'Gateway did not confirm the configured model'
+        : (!observedModels.has(model) && !observedModels.has(route)) ? `Gateway did not confirm the configured model (expected=${model}/${route}, observed=${[...observedModels].join(',') || 'none'})`
         : 'Browser agent stopped before completing the task');
     }
     const parsedOutput = parseBrowserTaskOutput(result.result, src => startUrlSchema.safeParse(src).success
       && (!readOnly || browser.visited().has(src)));
     for (const src of parsedOutput.sources) browserSources.add(src);
     blocked = parsedOutput.blocked;
+    if (!blocked) {
+      const liveGate = browser.observedAccessGate?.();
+      if (liveGate && typeof liveGate.kind === 'string') {
+        const answerText = typeof parsedOutput.answer === 'string'
+          ? parsedOutput.answer
+          : (parsedOutput.answer != null ? JSON.stringify(parsedOutput.answer) : '');
+        const handoffMentioned = parsedOutput.completed === false
+          || /人工|接管|无法继续|中止|停止|验证身份|需要登录|需要.*(?:验证|密码|口令|MFA|OTP|SSO)|human|manual|cannot proceed|aborted|stopped|authentication required|verification required/i.test(answerText);
+        if (handoffMentioned) {
+          blocked = liveGate.kind;
+        }
+      }
+    }
     const hasNonEmptyAnswer = typeof parsedOutput.answer === 'string'
       ? parsedOutput.answer.trim().length > 0
       : parsedOutput.answer != null;
@@ -769,6 +830,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       ...(diagnostics && { diagnostics }),
       ...(readOnly && { completed: readOnlyCompleted }),
       answer, sources: [...browserSources], model, browserActions: actions,
+      ...(effectiveVisualFidelity === 'high' ? { visualFidelity: 'high' } : {}),
       ...(trace && { traceId: trace.id }),
       browserSession: existing ? { type: 'existing', provider: existing.name, transport: 'stagehand-native',
         engine: 'stagehand', stagehandVersion: pairedStagehandVersion,
@@ -845,7 +907,13 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     // 调用方看不到"原样重试没用"这个关键差异，于是在永久失效的标签页上反复重试。这里透传真实原因。
     const infrastructureError = !signal.aborted && (actionError?.code === 'TASK_TAB_DETACHED' || actionError?.code === 'EXTENSION_UNRESPONSIVE')
       ? actionError : null;
-    const failure = !signal.aborted && (actionError?.stage === 'target' || ['WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'DOWNLOAD_REDIRECT_BLOCKED', 'USER_ACCESS_REQUIRED'].includes(actionError?.code)) ? actionError
+    const failure = authRedirect
+      ? browserFailure('USER_ACCESS_REQUIRED', 'access', message.replace(/^.*AUTH_REDIRECT_REQUIRED:\s*/i, ''),
+        'human', 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.')
+      : blocked
+        ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
+          'human', gateMessages[blocked] || gateMessages.login)
+      : !signal.aborted && (actionError?.stage === 'target' || ['WRITE_BATCH_REQUIRES_SINGLE_ACTION', 'DOWNLOAD_REDIRECT_BLOCKED', 'USER_ACCESS_REQUIRED'].includes(actionError?.code)) ? actionError
       : infrastructureError
         ? infrastructureError
         : !signal.aborted && error?.code === 'LANE_RUNTIME_UNAVAILABLE'
@@ -854,10 +922,6 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       : !signal.aborted && error?.code === 'DOWNLOAD_ARTIFACT_UNVERIFIED'
         ? browserFailure(error.code, 'browser', message, 'human',
           'Check Chrome’s download history for this task and verify the actual file location before repeating the download.', 'unknown')
-      : authRedirect ? browserFailure('USER_ACCESS_REQUIRED', 'access', message.replace(/^.*AUTH_REDIRECT_REQUIRED:\s*/i, ''),
-        'human', 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.')
-      : blocked ? browserFailure('USER_ACCESS_REQUIRED', 'access', 'The browser agent observed an access gate.',
-        'human', gateMessages[blocked])
       : !signal.aborted && (stage === 'gateway' || isGatewayUnavailableError(error))
         ? {
             ...browserFailure(

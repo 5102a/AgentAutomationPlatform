@@ -19,7 +19,7 @@ pnpm aap doctor --fix --gc --json
 
 ### 选择适合你的 MCP 接入形态
 
-1. **统一精简 Hub（推荐，低上下文税：10 核心工具 / `<4KB` Schema）**：
+1. **统一精简 Hub（推荐，低上下文税：9 核心工具 / `<4.5KB` Schema，浏览器统一走 L2 `browser_task`）**：
    ```bash
    aap mcp install aap --client claude
    ```

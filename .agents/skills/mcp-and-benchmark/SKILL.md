@@ -15,7 +15,7 @@ description: 开发、优化、打包或实机回归 AAP Browser Use 与 Compute
 
 | 事项 | 权威入口 |
 | --- | --- |
-| 统一精简外骨骼 Hub（10 核心工具 / `<4KB` Schema） | [mcp/hub.mjs](../../../mcp/hub.mjs) |
+| 统一精简外骨骼 Hub（9 核心工具 / `<4.5KB` Schema） | [mcp/hub.mjs](../../../mcp/hub.mjs) |
 | 跨 MCP 共享底座（路径/状态内核/租约锁/原子写/GC/认证/VLM/尾窗 Trace/视频编码） | [mcp/shared/](../../../mcp/shared/) |
 | MCP 无感热重载常驻外壳 | [mcp/supervisor.mjs](../../../mcp/supervisor.mjs)、[mcp/supervisor.test.mjs](../../../mcp/supervisor.test.mjs) |
 | MCP 注册发现与客户端配置迁移 | [mcp/catalog.mjs](../../../mcp/catalog.mjs)、[mcp/clients.mjs](../../../mcp/clients.mjs) |

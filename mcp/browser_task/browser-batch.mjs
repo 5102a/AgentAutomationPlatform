@@ -5,6 +5,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { extractInteractiveMapInPage } from './browser-interactive-map.mjs';
 import { sanitizeProbeOutput } from './browser-readonly-probe.mjs';
+import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
 import { browserTargetIdentity } from './stagehand/facade/target-identity.js';
 
 const selector = z.string().trim().min(1).max(300);
@@ -174,6 +175,32 @@ const evalActionStep = z.strictObject({
   timeoutMs: z.number().int().min(100).max(10_000).optional(),
 });
 
+const pointerClickStep = z.strictObject({
+  op: z.literal('pointer_click'),
+  x: z.number().min(0).max(10_000),
+  y: z.number().min(0).max(10_000),
+  button: z.enum(['left', 'right', 'middle']).optional(),
+  clickCount: z.number().int().min(1).max(3).optional(),
+});
+
+const pointerDragStep = z.strictObject({
+  op: z.literal('pointer_drag'),
+  fromX: z.number().min(0).max(10_000),
+  fromY: z.number().min(0).max(10_000),
+  toX: z.number().min(0).max(10_000),
+  toY: z.number().min(0).max(10_000),
+  steps: z.number().int().min(2).max(40).optional(),
+  button: z.enum(['left', 'right']).optional(),
+});
+
+const pointerWheelStep = z.strictObject({
+  op: z.literal('pointer_wheel'),
+  x: z.number().min(0).max(10_000),
+  y: z.number().min(0).max(10_000),
+  deltaX: z.number().min(-10_000).max(10_000).optional(),
+  deltaY: z.number().min(-10_000).max(10_000).optional(),
+});
+
 export const browserBatchSteps = z.array(z.union([
   clickStep,
   fillStep,
@@ -191,11 +218,14 @@ export const browserBatchSteps = z.array(z.union([
   dialogStep,
   tabStep,
   evalActionStep,
+  pointerClickStep,
+  pointerDragStep,
+  pointerWheelStep,
 ])).min(1).max(20);
 
 export const browserBatchTimeout = timeoutMs.optional().describe('Total timeout in milliseconds, including navigation (default 15000).');
 
-const READ_ONLY_OPS = new Set(['read', 'extract', 'wait', 'scroll', 'hover', 'goto', 'dialog']);
+const READ_ONLY_OPS = new Set(['read', 'extract', 'wait', 'scroll', 'hover', 'goto', 'dialog', 'pointer_wheel']);
 
 /**
  * 判断一批 browser_batch 步骤是否包含可能产生页面或后端写副作用的步骤。
@@ -754,6 +784,23 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     if (action && !originAllowed(action)) return { status: 'outside' };
     if (probe) return { status: 'ok', ...fallbackMeta };
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const box = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+    const cx = box.left + box.width / 2;
+    const cy = box.top + box.height / 2;
+    const downOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 1, clientX: cx, clientY: cy };
+    const upOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 0, clientX: cx, clientY: cy };
+    if (typeof targetWin.PointerEvent === 'function') {
+      el.dispatchEvent(new targetWin.PointerEvent('pointerdown', { ...downOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    }
+    if (typeof targetWin.MouseEvent === 'function') {
+      el.dispatchEvent(new targetWin.MouseEvent('mousedown', downOpts));
+    }
+    if (typeof targetWin.PointerEvent === 'function') {
+      el.dispatchEvent(new targetWin.PointerEvent('pointerup', { ...upOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+    }
+    if (typeof targetWin.MouseEvent === 'function') {
+      el.dispatchEvent(new targetWin.MouseEvent('mouseup', upOpts));
+    }
     el.click();
     return { status: 'ok', ...fallbackMeta };
   }
@@ -1068,6 +1115,16 @@ export async function runBrowserBatch(
         continue;
       }
 
+      // --- pointer_click / pointer_drag / pointer_wheel: 坐标级 CDP 指针交互（Canvas/SVG/列宽/划词） ---
+      if (isCoordinatePointerOp(step.op)) {
+        if (step.op !== 'pointer_wheel') mutated = true;
+        const receipt = await withBatchDeadline(signal, () => dispatchPointerAction(page, step, { signal }));
+        output.push(receipt);
+        await onStep?.({ stepIndex: index + 1, step, ok: true });
+        index += 1;
+        continue;
+      }
+
       // --- wait(ms): 纯定时暂停（无需评估 DOM） ---
       if (step.op === 'wait' && step.ms && !step.selector && !step.target && !step.text && !step.settled) {
         await delay(step.ms, undefined, { signal });
@@ -1085,6 +1142,9 @@ export async function runBrowserBatch(
       const isReadOnlyStep = READ_ONLY_OPS.has(step.op);
       const hasDeepOrFrame = Boolean(step.frame || (typeof step.selector === 'string' && step.selector.includes('>>>')));
       const useLegacyClick = step.op === 'click' && Boolean(step.selector) && !step.target && !allowCrossOrigin && !hasDeepOrFrame;
+      // 尚未触发任何动作/导航的首步交互若持续找不到目标，快速止损返回明确错误，避免无谓死等满 5s 总超时
+      const fastMissingMs = (!isReadOnlyStep && index === 0 && !mutated) ? 1_200 : 0;
+      let firstMissingAt = 0;
 
       while (true) {
         stepSignal.throwIfAborted();
@@ -1155,6 +1215,12 @@ export async function runBrowserBatch(
           break;
         }
         if (result.status !== 'missing') throw new Error(stepErrors[result.status] ?? 'BATCH_STEP_FAILED: Browser step failed.');
+        if (fastMissingMs > 0) {
+          if (!firstMissingAt) firstMissingAt = performance.now();
+          else if (performance.now() - firstMissingAt >= fastMissingMs) {
+            throw new Error('BATCH_TARGET_MISSING: No visible element matches the target locator on the current page. Use run({ actions }) with snapshot [id]s instead.');
+          }
+        }
         probe = !isReadOnlyStep;
         await delay(20, undefined, { signal: stepSignal });
       }

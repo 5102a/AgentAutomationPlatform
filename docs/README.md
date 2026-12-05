@@ -11,7 +11,7 @@
 | 快速安装、MCP 接入与 CLI 日常运维 | [使用指南](usage-guide.md) | [CLI 命令行手册](cli.md)、[操作手册](operations.md) |
 | 理解外骨骼分层、无状态/有状态边界与存储原语 | [现行架构](architecture.md) | [架构决策记录](decisions.md)、[当前路线](roadmap.md) |
 | 按任务类型查模块红线与验证命令 | [工程 Harness 与上下文地图](harness.md) | [Agent 工作方法](agent-workflow.md)、[源代码入口](../AGENTS.md) |
-| 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
+| 浏览器与桌面 MCP 能力规格与评测 | [Browser Use 能力规格](browser-use-spec.md)、[Browser Use 评测协议](browser-eval-protocol.md) | [Computer Use 能力规格](computer-use-spec.md)、[MCP 目录](../mcp/README.md) |
 | 按作业类型加载仓库级 Skill | [MCP 开发与实机回归](../.agents/skills/mcp-and-benchmark/SKILL.md) | [发版与回滚](../.agents/skills/release-and-rollback/SKILL.md) |
 
 ## 各类事实的维护位置

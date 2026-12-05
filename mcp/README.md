@@ -30,11 +30,11 @@ MCP 服务标识为 `aap_browser_use`，源码在 [browser_task](browser_task/mc
 | `browser_extract` | 无 | `~0.2–0.6s` | 单页只读提取标题、正文文本与 CSS 选择器结果（支持登录态、`waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 严格只读，不做点击/填表交互、不截图 |
 | `browser_inspect` | 无 | `~0.3–0.7s` | UI 验收、编号 Bug 标注、无损 PNG / `fullPage` 长截图 / `clipSelector` 局部截图（支持 `waitFor` SPA 就绪等待、`laneHeaders`、组合条件与可编程 `mockRoutes`、`viewport`/`colorScheme` 与运行时诊断） | 单页视觉检查与标注，不做多步交互 |
 | `browser_batch` | 无 | `< 2s` | 按给定的 CSS 选择器顺序执行点击、填值、选择和读取（接入策略门禁与 `aap recipe`） | 配对 Chrome 单标签、同源执行，首错停止 |
-| `browser_task` | 有（默认 `deepseek-v4.1-flash`） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
+| `browser_task` | 有（默认 `deepseek-v4.1-flash`，关闭思考） | `~5–20s` | 多步自治操作（填表/筛选/跳转/文件上传下载/原生弹窗/多标签页/显式等待/DevTools 调试/页面内动态录屏 `recordVideo`/自动巡检并标注 Bug） | 简单读取用 `browser_extract`，确定性标注截图用 `browser_inspect` |
 | `browser_guide` | 无 | 实时 | 页面元素高亮引导（零注入请人类亲手完成敏感/登录步骤） | 仅引导标注，不代点 |
 | `browser_trace` | 无 | 本机文件读取 | 按 `traceId` 读取单次详细轨迹，或省略 `traceId` 从 `traces/index.jsonl` 列表回捞最近 `browser_task` / `browser_extract` / `browser_inspect` / `browser_batch` 轨迹（支持按工具/仅失败过滤） | 只读本机记录 |
 
-浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页；支持 `keepOpen` 的工具可主动保留任务页。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
+浏览器执行工具在已配对 Chrome Profile 下将任务标签页收敛到 **`AAP` 蓝色标签分组**，任务完成后自动关闭自己打开的标签页；支持 `keepOpen` 的工具可主动保留任务页。`browser_task` 支持按任务复杂度自动预判超时预算 + 活进度看门狗，并返回毫秒级耗时拆解 `timings`。模型默认通过本机 AsterGate（`http://127.0.0.1:18082/v1/messages`）调用 DeepSeek V4.1 Flash 并**默认关闭思考**，也可在 `local.json` 中通过可选字段 `gatewayUrl`、`model`、`modelRoute` 覆盖。
 
 `browser_batch` 接收 `startUrl`、可选 `provider`、最多 20 个 `steps` 和可选总超时。每步传 `op` 与唯一的 CSS `selector`。`fill` 适用于文本输入框和文本域，`select` 按原生单选下拉框的 `value` 选择，`read` 可用 `text` 等待可见文本精确匹配。预期改变 URL 的点击设置 `waitForNavigation: true`。调用返回逐步结果、耗时和清理回执。失败回执包含 `completedSteps`、失败步骤与 `effect`，效果未知时先核对页面状态再重试。有业务副作用的提交沿用 `browser_task` 的 `operation` 对账路径。普通配对 `browser_task` 在掌握唯一选择器后可以复用相同执行器，将完整动作和读取校验合并到一个模型回合。
 

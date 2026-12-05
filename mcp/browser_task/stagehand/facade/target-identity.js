@@ -1,5 +1,5 @@
 // Serialized into the page by both Stagehand runtimes.
-export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600 }) {
+export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false }) {
   const normalize = text => (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
   const evalStep = (root, seg) => {
     if (!root || !seg) return null;
@@ -66,16 +66,61 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     }
     return hit;
   };
-  const recordOf = element => element.parentElement?.closest('tr,[role="row"],li,[role="listitem"],article,[data-id],[data-key],[data-record-id],[data-record-key]');
+  const IDENTITY_ATTR_RE = /^(id|name|type|href|action|role|aria-label|aria-labelledby|title|for|data-(?:id|key|testid|.*[-_]id|.*[-_]key))$/i;
+  const RECORD_SEL = 'tr,[role="row"],li,[role="listitem"],article,[data-id],[data-key],[data-record-id],[data-record-key]';
+  const recordOf = element => {
+    let cur = element.parentElement;
+    while (cur) {
+      if (typeof cur.matches === 'function' && cur.matches(RECORD_SEL)) {
+        if ((cur.textContent || '').length <= 600) return cur;
+      }
+      cur = cur.parentElement;
+    }
+    return null;
+  };
   const describe = element => {
     if (!element || element.nodeType !== 1) return null;
     const attributes = node => Array.from(node.attributes)
-      .filter(({ name }) => /^(id|name|type|href|action|role|aria-label|aria-labelledby|title|for|data-(?:id|key|testid|.*[-_]id|.*[-_]key))$/i.test(name))
+      .filter(({ name }) => IDENTITY_ATTR_RE.test(name))
       .map(({ name, value }) => [name, value]).sort();
     const record = recordOf(element);
     const labels = Array.from(element.labels ?? [], label => normalize(label.textContent));
     return JSON.stringify([element.tagName, attributes(element), normalize(element.textContent), labels,
       record && [attributes(record), normalize(record.textContent)]]);
+  };
+  const describeControlState = element => {
+    if (!element || element.nodeType !== 1) return null;
+    const tag = element.tagName;
+    const role = (element.getAttribute('role') || '').toLowerCase();
+    const inputType = tag === 'INPUT' ? String(element.type || 'text').toLowerCase() : '';
+    const tags = [];
+    if (inputType === 'checkbox' || inputType === 'radio' || role === 'checkbox' || role === 'radio' || role === 'switch') {
+      const checked = (inputType === 'checkbox' || inputType === 'radio')
+        ? Boolean(element.checked)
+        : element.getAttribute('aria-checked') === 'true';
+      if (checked) {
+        tags.push('[checked]');
+      } else if (!element.closest?.('tr,[role="row"]')) {
+        // 表单独立开关/复选框展示 [unchecked]，跳过表格数据行复选框以免在长列表快照中引入几十条噪音标签
+        tags.push('[unchecked]');
+      }
+    } else {
+      if (element.getAttribute('aria-selected') === 'true') tags.push('[selected]');
+      if (element.getAttribute('aria-pressed') === 'true') tags.push('[pressed]');
+    }
+    if (tag === 'SELECT') {
+      const opt = element.selectedOptions?.[0] || element.options?.[element.selectedIndex];
+      const v = normalize(opt?.textContent || element.value || '').slice(0, 48);
+      if (v) tags.push(`[val=${JSON.stringify(v)}]`);
+    } else if ((tag === 'INPUT' && !['password', 'hidden', 'checkbox', 'radio', 'file', 'submit', 'button', 'reset', 'image'].includes(inputType)) || tag === 'TEXTAREA') {
+      const ac = (element.getAttribute('autocomplete') || '').toLowerCase();
+      const nm = `${element.name || ''} ${element.id || ''}`.toLowerCase();
+      if (!ac.includes('password') && !ac.includes('one-time-code') && !/(?:passw|otp|mfa|token|secret)/i.test(nm)) {
+        const v = normalize(element.value || '').slice(0, 48);
+        if (v) tags.push(`[val=${JSON.stringify(v)}]`);
+      }
+    }
+    return tags.length > 0 ? tags.join(' ') : null;
   };
   const changes = Symbol.for('aap.snapshot.observer');
   if (op === 'watch') {
@@ -88,11 +133,22 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         || /^(?:__browser_task_|__aap_)/.test(node.id || '')
       )
     );
+    const isCosmeticNode = node => {
+      if (!node || node.nodeType !== 1) return false;
+      if (isAapOverlay(node)) return true;
+      const cls = typeof node.className === 'string' ? node.className : '';
+      if (/ripple|tooltip|spinner|skeleton|shimmer/i.test(cls) && !(node.textContent || '').trim()) return true;
+      return false;
+    };
     const isOverlayMutation = record => {
       if (isAapOverlay(record.target)) return true;
+      if (record.type === 'attributes') {
+        // 仅关注影响业务目标身份的属性；忽略 style/class/tabindex/aria-expanded/aria-selected 等纯视觉或交互态变更
+        if (!IDENTITY_ATTR_RE.test(record.attributeName || '')) return true;
+      }
       if (record.type === 'childList') {
         const touched = [...record.addedNodes, ...record.removedNodes];
-        if (touched.length > 0 && touched.every(isAapOverlay)) return true;
+        if (touched.length > 0 && touched.every(isCosmeticNode)) return true;
       }
       return false;
     };
@@ -117,31 +173,49 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   }
   if (paths) {
     const watch = globalThis[changes];
-    if (watch?.marker !== marker) return {};
+    if (watch?.marker !== marker) return includeStates ? { __withStates: true, identities: {}, states: {} } : {};
     const entries = watch.stop();
-    if (!entries) return {};
+    if (!entries) return includeStates ? { __withStates: true, identities: {}, states: {} } : {};
     const descriptions = paths.map(path => {
       const element = find(path);
-      if (!element || element.nodeType !== 1) return [path, null, true];
-      const nodes = [element, recordOf(element), ...Array.from(element.labels ?? [])].filter(Boolean);
-      const changed = entries.some(entry => nodes.some(node => {
-        if (node.contains(entry.target)) return true;
+      if (!element || element.nodeType !== 1) return [path, null, true, null];
+      const rec = recordOf(element);
+      const selfNodes = [element, ...Array.from(element.labels ?? [])].filter(Boolean);
+      const changed = entries.some(entry => {
+        if (entry.type === 'attributes') {
+          const allNodes = rec ? [...selfNodes, rec] : selfNodes;
+          return allNodes.some(node => node.contains(entry.target));
+        }
         if (entry.type === 'childList' && entry.removedNodes?.length) {
           for (const removed of entry.removedNodes) {
-            if (removed === node || removed.contains?.(node)) return true;
+            if (selfNodes.some(node => removed === node || removed.contains?.(node))) return true;
+          }
+        }
+        if (selfNodes.some(node => node.contains(entry.target))) return true;
+        if (rec && (rec.textContent || '').length <= 360 && rec.contains(entry.target)) {
+          if (entry.type === 'characterData') return true;
+          if (entry.type === 'childList') {
+            const touched = [...(entry.addedNodes || []), ...(entry.removedNodes || [])];
+            if (touched.some(n => (n.textContent || '').trim().length > 0)) return true;
           }
         }
         return false;
-      }));
-      return [path, describe(element), changed];
+      });
+      return [path, describe(element), changed, includeStates ? describeControlState(element) : null];
     });
-    return Object.fromEntries(descriptions.map(([path, identity, changed]) => [path, !changed ? identity : null]));
+    const identities = Object.fromEntries(descriptions.map(([path, identity, changed]) => [path, !changed ? identity : null]));
+    if (!includeStates) return identities;
+    const states = {};
+    for (const [path, , , stateTag] of descriptions) {
+      if (stateTag) states[path] = stateTag;
+    }
+    return { __withStates: true, identities, states };
   }
 
   const guardKey = Symbol.for('aap.action.guard');
   if (op === 'finish') {
     const guard = globalThis[guardKey];
-    return guard?.marker === marker ? guard.finish() : undefined;
+    return guard?.marker === marker ? guard.finish(fallbackClickIfUndelivered) : undefined;
   }
   const resolveTarget = () => {
     if (selector === undefined) return find(xpath);
@@ -273,37 +347,114 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     if (!probe.ok) return 'blocked';
     if (!valid()) return 'stale';
     const { cx, cy } = probe;
-    if (op === 'right_click') {
-      const opts = { bubbles: true, cancelable: true, composed: true, view: ownerWin, button: 2, buttons: 2, clientX: cx, clientY: cy };
-      element.dispatchEvent(new ownerWin.MouseEvent('mousedown', opts));
-      element.dispatchEvent(new ownerWin.MouseEvent('mouseup', opts));
-      element.dispatchEvent(new ownerWin.MouseEvent('contextmenu', opts));
-      return 'ok';
-    }
-    const triggerClick = () => {
-      if (typeof element.click === 'function') {
-        element.click();
-      } else {
-        const opts = { bubbles: true, cancelable: true, composed: true, view: ownerWin, button: 0, buttons: 1, clientX: cx, clientY: cy };
+    const triggerSyntheticClick = () => {
+      const baseOpts = { bubbles: true, cancelable: true, composed: true, view: ownerWin, clientX: cx, clientY: cy };
+      if (op === 'right_click') {
+        const opts = { ...baseOpts, button: 2, buttons: 2 };
+        if (typeof ownerWin.PointerEvent === 'function') {
+          element.dispatchEvent(new ownerWin.PointerEvent('pointerdown', { ...opts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        }
         element.dispatchEvent(new ownerWin.MouseEvent('mousedown', opts));
-        element.dispatchEvent(new ownerWin.MouseEvent('mouseup', opts));
-        element.dispatchEvent(new ownerWin.MouseEvent('click', opts));
+        if (typeof ownerWin.PointerEvent === 'function') {
+          element.dispatchEvent(new ownerWin.PointerEvent('pointerup', { ...baseOpts, button: 2, buttons: 0, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        }
+        element.dispatchEvent(new ownerWin.MouseEvent('mouseup', { ...baseOpts, button: 2, buttons: 0 }));
+        element.dispatchEvent(new ownerWin.MouseEvent('contextmenu', { ...baseOpts, button: 2, buttons: 0 }));
+        return;
+      }
+      const fireSingle = detail => {
+        const downOpts = { ...baseOpts, button: 0, buttons: 1, detail };
+        const upOpts = { ...baseOpts, button: 0, buttons: 0, detail };
+        if (typeof ownerWin.PointerEvent === 'function') {
+          element.dispatchEvent(new ownerWin.PointerEvent('pointerdown', { ...downOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        }
+        if (typeof ownerWin.MouseEvent === 'function') {
+          element.dispatchEvent(new ownerWin.MouseEvent('mousedown', downOpts));
+        }
+        if (typeof ownerWin.PointerEvent === 'function') {
+          element.dispatchEvent(new ownerWin.PointerEvent('pointerup', { ...upOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+        }
+        if (typeof ownerWin.MouseEvent === 'function') {
+          element.dispatchEvent(new ownerWin.MouseEvent('mouseup', upOpts));
+        }
+        if (typeof element.click === 'function') {
+          element.click();
+        } else if (typeof ownerWin.MouseEvent === 'function') {
+          element.dispatchEvent(new ownerWin.MouseEvent('click', upOpts));
+        }
+      };
+      fireSingle(1);
+      if (op === 'dblclick') {
+        fireSingle(2);
+        if (typeof ownerWin.MouseEvent === 'function') {
+          element.dispatchEvent(new ownerWin.MouseEvent('dblclick', { ...baseOpts, button: 0, buttons: 0, detail: 2 }));
+        }
       }
     };
-    triggerClick();
-    if (op === 'dblclick') {
-      triggerClick();
-      element.dispatchEvent(new ownerWin.MouseEvent('dblclick', {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        view: ownerWin,
-        detail: 2,
-        clientX: cx,
-        clientY: cy,
-      }));
+    if (!nativePointer) {
+      triggerSyntheticClick();
+      return 'ok';
     }
-    return 'ok';
+    // 使用真实 CDP Input.dispatchMouseEvent 派发受信任点击，同时挂载捕获期身份守卫防止 TOCTOU 劫持；
+    // 兼容 MUI Select (onMouseDown)、Radix UI (onPointerDown)、react-date-range (onMouseDown+onMouseUp) 等现代组件。
+    let vx = cx;
+    let vy = cy;
+    try {
+      let win = ownerWin;
+      while (win && win !== window && win.frameElement) {
+        const fr = win.frameElement.getBoundingClientRect();
+        vx += fr.left;
+        vy += fr.top;
+        win = win.parent;
+      }
+    } catch {}
+    globalThis[guardKey]?.finish();
+    let invalidated = false;
+    let blocked = false;
+    let delivered = false;
+    const clickEvents = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick', 'contextmenu'];
+    const rootNode = element.getRootNode?.();
+    const isShadow = rootNode && rootNode.nodeType === 11;
+    const invalidate = () => { invalidated = true; };
+    const onPointerClick = event => {
+      const actualTarget = event.composedPath?.()[0] ?? event.target;
+      // 首个 pointerdown/mousedown 验证送达后，放行同一次点击的 mouseup/click/dblclick/contextmenu
+      // 以便 mousedown 立即展开弹层或高亮日期格的 SPA 组件完整走完事件链。
+      if (delivered) return;
+      if (invalidated || !valid() || !actualTarget || typeof actualTarget.nodeType !== 'number' || !matchesHit(actualTarget)) {
+        blocked = true;
+        invalidate();
+        event.preventDefault();
+        event.stopImmediatePropagation();
+        return;
+      }
+      delivered = true;
+    };
+    const observer = new MutationObserver(() => {
+      if (delivered) return;
+      if (!invalidated && !valid()) invalidate();
+    });
+    const finish = runFallback => {
+      observer.disconnect();
+      for (const ev of clickEvents) {
+        ownerWin.removeEventListener(ev, onPointerClick, true);
+        if (isShadow) rootNode.removeEventListener(ev, onPointerClick, true);
+      }
+      delete globalThis[guardKey];
+      if (!blocked && !invalidated && !delivered && runFallback && valid()) {
+        triggerSyntheticClick();
+        return 'ok';
+      }
+      return blocked || (!delivered && (invalidated || !valid())) ? (delivered ? 'partial' : 'stale') : 'ok';
+    };
+    for (const ev of clickEvents) {
+      ownerWin.addEventListener(ev, onPointerClick, true);
+      if (isShadow) rootNode.addEventListener(ev, onPointerClick, true);
+    }
+    observer.observe(ownerDoc, { subtree: true, childList: true, characterData: true, attributes: true });
+    if (isShadow) observer.observe(rootNode, { subtree: true, childList: true, characterData: true, attributes: true });
+    globalThis[guardKey] = { marker, finish, isDelivered: () => delivered, element };
+    return { status: 'dispatch_pointer', x: Math.round(vx), y: Math.round(vy) };
   }
 
   // Keep the business identity pinned until the native input actually reaches the document.
@@ -321,13 +472,28 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   };
   const ownerDoc = element.ownerDocument || document;
   const ownerWin = ownerDoc.defaultView || window;
+  const matchesEditableOrSelf = actualTarget => {
+    if (!actualTarget || typeof actualTarget.nodeType !== 'number') return false;
+    if (element.contains(actualTarget)) return true;
+    // 富文本编辑器（Quill/ProseMirror/Draft.js/Slate）中，快照 ID 可能指向 contenteditable 内部的 <p>/<br>，
+    // 键盘与输入事件会派发到外层 contenteditable 宿主节点；只要双方同属可编辑区且宿主包含目标即视为命中。
+    if (element.isContentEditable && actualTarget.nodeType === 1 && actualTarget.isContentEditable && actualTarget.contains(element)) {
+      return true;
+    }
+    return false;
+  };
   const onInput = event => {
     const actualTarget = event.composedPath?.()[0] ?? event.target;
     if (event.type === "focus" && (!actualTarget || actualTarget.nodeType !== 1)) return;
-    // Once a key press has already been delivered to the verified target, the app may
-    // legitimately commit/unmount the input on keydown before the trailing keyup fires.
-    if (delivered && op === 'press' && (event.type === 'keyup' || event.type === 'keypress')) return;
-    if (invalidated || !valid() || !actualTarget || typeof actualTarget.nodeType !== 'number' || !element.contains(actualTarget)) {
+    // Once a verified input has already been delivered to the pinned element, React/SPA
+    // controlled forms routinely mutate sibling helper text, counters, or labels inside the
+    // enclosing record container; allow trailing input/change/keyup events as long as the
+    // element itself stays connected at the same resolved target.
+    if (delivered && ['fill', 'type', 'select', 'press'].includes(op)) {
+      if (op === 'press' && (event.type === 'keyup' || event.type === 'keypress')) return;
+      if (element?.isConnected && (resolveTarget() === element || element.isContentEditable) && matchesEditableOrSelf(actualTarget)) return;
+    }
+    if (invalidated || !valid() || !matchesEditableOrSelf(actualTarget)) {
       blocked = true;
       invalidate();
       event.preventDefault();
@@ -336,7 +502,10 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     }
     delivered = true;
   };
-  const observer = new MutationObserver(() => { if (!invalidated && !valid()) invalidate(); });
+  const observer = new MutationObserver(() => {
+    if (delivered && ['fill', 'type', 'select', 'press'].includes(op) && element?.isConnected && (resolveTarget() === element || element.isContentEditable)) return;
+    if (!invalidated && !valid()) invalidate();
+  });
   const rootNode = element.getRootNode?.();
   const isShadow = rootNode && rootNode.nodeType === 11;
   const eventTargetWin = ownerWin;
@@ -405,13 +574,36 @@ function keyMeta(key) {
 }
 
 export async function guardedSnapshotAction(page, identity, target, action, marker, locator) {
+  const isPointerClick = action.op === 'click' || action.op === 'dblclick' || action.op === 'right_click';
+  const canUseNativePointer = isPointerClick && typeof page?.sendCDP === 'function';
   const result = await page.evaluate(identity, {
     ...target,
     op: action.op,
     marker,
+    ...(canUseNativePointer ? { nativePointer: true } : {}),
     ...(action.op === 'scroll' ? { deltaX: action.deltaX ?? 0, deltaY: action.deltaY ?? 600 } : {}),
   });
-  if (result !== 'ok' || action.op === 'click' || action.op === 'dblclick' || action.op === 'right_click' || action.op === 'scroll' || action.op === 'drag') return result;
+  if (result && typeof result === 'object' && result.status === 'dispatch_pointer') {
+    let failure;
+    try {
+      const button = action.op === 'right_click' ? 'right' : 'left';
+      const buttons = action.op === 'right_click' ? 2 : 1;
+      const clicks = action.op === 'dblclick' ? 2 : 1;
+      for (let c = 1; c <= clicks; c += 1) {
+        await page.sendCDP('Input.dispatchMouseEvent', { type: 'mousePressed', x: result.x, y: result.y, button, buttons, clickCount: c });
+        await new Promise(r => setTimeout(r, 15));
+        await page.sendCDP('Input.dispatchMouseEvent', { type: 'mouseReleased', x: result.x, y: result.y, button, buttons: 0, clickCount: c });
+        if (c < clicks) await new Promise(r => setTimeout(r, 25));
+      }
+    } catch (error) {
+      failure = error;
+    }
+    const outcome = await page.evaluate(identity, { op: 'finish', marker, fallbackClickIfUndelivered: !failure }).catch(() => undefined);
+    if (outcome === 'stale' || outcome === 'partial') return outcome;
+    if (failure) throw failure;
+    return 'ok';
+  }
+  if (result !== 'ok' || isPointerClick || action.op === 'scroll' || action.op === 'drag') return result;
   let failure;
   try {
     const isCrossBoundaryTarget = typeof target?.xpath === 'string' && (target.xpath.includes('//') || /\/iframe(?:\[\d+\])?\//i.test(target.xpath));
@@ -429,11 +621,15 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
             const guard = globalThis[Symbol.for('aap.action.guard')];
             const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
             if (!el) return;
-            el.focus?.({ preventScroll: true });
-            el.textContent = value;
-            el.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
-            el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
+            const host = (el.tagName === 'BR' || !el.hasAttribute('contenteditable'))
+              ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
+              : el;
+            host.focus?.({ preventScroll: true });
+            // 先派发 beforeinput 让守卫在 DOM 文本变动前确认 delivered=true，避免已聚焦编辑器改写 textContent 触发自失效
+            host.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
+            host.textContent = value;
+            host.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+            host.dispatchEvent(new Event('change', { bubbles: true }));
           }, { marker, value: action.value });
         } else {
           await pinned.fill(action.value);

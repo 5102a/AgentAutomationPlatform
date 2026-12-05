@@ -282,6 +282,32 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       await ledger.set('cleanup_unverified');
       return await unresolved({ reason: 'CLEANUP_NOT_CONFIRMED' }, { tabCleanup: { status: 'unverified' } });
     }
+    const isCleanAccessGate = Boolean(
+      result.isError
+      && result.structuredContent?.error?.code === 'USER_ACCESS_REQUIRED'
+      && !guard.uncertain()
+      && result.structuredContent?.tabCleanup?.status !== 'unverified',
+    );
+    if (isCleanAccessGate) {
+      // 流程中（例如点击提交/发布后）弹出 SSO/登录/MFA/CAPTCHA 门禁时，前置动作已完成且无不确定写，
+      // 必须原样向调用方暴露 USER_ACCESS_REQUIRED(mode=human)，不能覆盖成 RECONCILIATION_REQUIRED。
+      // 无显式 operation 时将隐式账本标记为 returned，允许人工通过门禁后继续重试；有显式 operation 时保留账本对账保护。
+      if (!operation && guard.dispatched()) await ledger.set('returned');
+      if (operation) {
+        const structuredContent = {
+          ...result.structuredContent,
+          operationId: operation.id,
+          ...(guard.dispatched() ? { priorDispatch: true } : {}),
+        };
+        finalResult = {
+          isError: true,
+          structuredContent,
+          content: [{ type: 'text', text: JSON.stringify(structuredContent) }],
+        };
+        return finalResult;
+      }
+      return result;
+    }
     if (guard.uncertain() || (result.isError && guard.dispatched())) {
       const { tabCleanup, budget, downloadArtifacts } = result.structuredContent ?? {};
       return await unresolved(undefined, { tabCleanup, budget, ...(deliveryError && { deliveryError }), ...(downloadArtifacts?.length > 0 && { downloadArtifacts }) });

@@ -19,7 +19,7 @@ aap mcp install --all --client <Agent|all> [--json]
 aap mcp serve <名称>
 ```
 
-- `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（11 核心工具 / `<5KB` Schema，含 `aap_recipe` 纯 MCP 配方闭环、progress/cancel 透传与无状态 Elicitation，按需显式安装）。
+- `aap` 对应统一精简外骨骼入口 [mcp/hub.mjs](../mcp/hub.mjs)（9 核心工具 / `<4.5KB` Schema，浏览器统一暴露 L2 `browser_task` 默认 `deepseek-v4.1-flash`，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`，含 progress/cancel 透传与无状态 Elicitation，按需显式安装）。
 - `--all` 安装标准双肢体 `aap_browser_use` 与 `aap_computer_use`。
 - 所有注册默认经 [mcp/supervisor.mjs](../mcp/supervisor.mjs) 挂载，支持零断连热重载与坏版本自动回滚。
 

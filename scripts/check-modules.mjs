@@ -74,6 +74,9 @@ const critical = [
   [path.join(DIR, 'stagehand-heavy-gate.mjs'), 'stagehand-heavy-gate.mjs', ['createHeavyCommandGate', 'isHeavyExtensionOp', 'resolveHeavyConcurrency']],
   [path.join(DIR, 'stagehand-download-delivery.mjs'), 'stagehand-download-delivery.mjs', ['deliverDownloadedFile', 'allocateUniquePath', 'sanitizeDownloadFilename']],
   [path.join(DIR, 'browser-agent-loop.mjs'), 'browser-agent-loop.mjs', ['runInProcessBrowserAgent', 'compactBrowserMessages']],
+  [path.join(DIR, 'frontend-audit.mjs'), 'frontend-audit.mjs', ['runFrontendAuditInPage', 'renderCoordinateGridInPage', 'wcagContrastRatio']],
+  [path.join(DIR, 'pointer-actions.mjs'), 'pointer-actions.mjs', ['dispatchPointerAction', 'isCoordinatePointerOp']],
+  [path.join(SHARED_DIR, 'messages-client.mjs'), 'shared/messages-client.mjs', ['callAnthropicMessages']],
 ];
 
 console.log('\n关键导出：');

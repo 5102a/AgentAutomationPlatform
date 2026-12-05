@@ -48,6 +48,15 @@ const MAX_HUB_SCHEMA_SOURCE_BYTES = 8 * 1024;
 const SEMVER_PATTERN = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 const FORBIDDEN_LEGACY_SKILL_TERMS = ['三权分立', '合流队列', '槽位池', 'PostgreSQL', 'Fastify'];
 
+// 反过拟合 / 反硬编码静态红线：生产运行时源码严禁出现任何评测靶场站点、题号或评测集专属特化标识
+const FORBIDDEN_EVAL_HARDCODE_PATTERNS = [
+  { label: 'REAL Bench 靶场域名/站点标识', regex: /\bevals-(?:gomail|dashdish|staynb|opendining|marrisuite|topwork|networkin|gocalendar|udriver|omnizon|zilloft)\b/i },
+  { label: 'REAL Bench v2 题目 ID', regex: /\bv2\.(?:gomail|dashdish|staynb|opendining|marrisuite|topwork|networkin|gocalendar|udriver|omnizon|zilloft)-\d+\b/i },
+  { label: 'WebClone 评测适配器专属字段', regex: /\b(?:WebCloneEvaluator|webclones\/v2)\b/ },
+  { label: '前端专精题库单题编号特化', regex: /['"`](?:F[EH]|FSP)(?:0[1-9]|[1-9]\d)['"`]/ },
+  { label: '评测集文件直连耦合', regex: /\b(?:frontend-work-tasks|frontend-work-fixtures|frontend-qa-hard-tasks|frontend-qa-hard-fixtures|frontend-qa-spa-tasks|frontend-qa-spa-fixtures|suite-registry|real-bench-adapter|webarena-verified-adapter)\b/ },
+];
+
 const REQUIRED_PRODUCT_SKILL_TOKENS = [
   'browser_profiles',
   'browser_extract',
@@ -506,6 +515,51 @@ async function checkMcpAndProductSkillSync(root, report) {
   return checked;
 }
 
+async function checkAntiEvalOverfittingRedlines(root, report) {
+  const prodDirs = [
+    join(root, 'mcp', 'shared'),
+    join(root, 'mcp', 'browser_task'),
+    join(root, 'mcp', 'computer_use'),
+  ];
+  const prodFiles = [];
+  const hubFile = join(root, 'mcp', 'hub.mjs');
+  if (await exists(hubFile)) prodFiles.push(hubFile);
+
+  const shouldSkipDir = name => SKIP_DIRECTORIES.has(name) || name === 'benchmarks' || name === 'test' || name === 'tests';
+  async function walkProd(dir) {
+    let entries;
+    try {
+      entries = await readdir(dir, { withFileTypes: true });
+    } catch {
+      return;
+    }
+    for (const entry of entries) {
+      if (shouldSkipDir(entry.name)) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        await walkProd(full);
+      } else if (entry.isFile() && /\.(?:m?js|cjs|ts)$/i.test(entry.name) && !/\.test\.(?:m?js|cjs|ts)$/i.test(entry.name)) {
+        prodFiles.push(full);
+      }
+    }
+  }
+  for (const dir of prodDirs) {
+    if (await exists(dir)) await walkProd(dir);
+  }
+
+  for (const file of prodFiles) {
+    const source = await readFile(file, 'utf8');
+    const rel = shownPath(root, file);
+    for (const rule of FORBIDDEN_EVAL_HARDCODE_PATTERNS) {
+      const match = rule.regex.exec(source);
+      if (match) {
+        report(`${rel} 触发反过拟合红线（${rule.label}）：检测到评测特化标识 "${match[0]}"，严禁在生产运行时中硬编码或耦合具体评测题/靶场`);
+      }
+    }
+  }
+  return prodFiles.length;
+}
+
 async function main() {
   const root = parseRoot(process.argv.slice(2));
   const violations = [];
@@ -515,6 +569,7 @@ async function main() {
   const skills = await checkSkills(root, report);
   const cliLines = await checkExoskeletonRedlines(root, report);
   const syncChecks = await checkMcpAndProductSkillSync(root, report);
+  const antiOverfitFiles = await checkAntiEvalOverfittingRedlines(root, report);
   if (violations.length) {
     console.error(`工程 Harness 检查失败：${violations.length} 项违规。`);
     for (const item of violations) console.error(`- ${item}`);
@@ -524,7 +579,7 @@ async function main() {
   console.log(
     `工程 Harness 检查通过：入口 ${required} 个、库内链接 ${links} 个、Skill ${skills} 个、`
     + `薄 CLI ${cliLines}/${MAX_CLI_LINES} 行、`
-    + `外骨骼红线通过（0 PG/Fastify、state-kernel <= ${MAX_STATE_KERNEL_TABLES} 表）、上下游同步检查 ${syncChecks} 项。`,
+    + `外骨骼红线通过（0 PG/Fastify、state-kernel <= ${MAX_STATE_KERNEL_TABLES} 表）、上下游同步检查 ${syncChecks} 项、反过拟合生产源码检查 ${antiOverfitFiles} 个文件。`,
   );
 }
 

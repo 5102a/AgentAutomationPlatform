@@ -17,6 +17,71 @@ test('large paired snapshots prefer the main landmark and keep multiline evidenc
   assert.equal(formatPairedSnapshot('[0-1] RootWebArea: Demo'), '[0-1] RootWebArea: Demo');
 });
 
+test('large paired snapshots preserve active portal overlays (dialog/listbox) rendered outside <main>', () => {
+  const tree = [
+    '[0-1] RootWebArea: App',
+    '  [0-2] navigation',
+    '    [0-3] link: NavHidden',
+    '    [0-4] StaticText: ' + 'x'.repeat(12500),
+    '  [0-5] main',
+    '    [0-6] heading: Workspace',
+    '  [0-7] dialog: Choose Date',
+    '    [0-8] button: July 17',
+    '  [0-9] listbox: Options',
+    '    [0-10] option: Express',
+    '  [0-11] footer',
+    '    [0-12] StaticText: Copyright',
+  ].join('\n');
+  const out = formatPairedSnapshot(tree);
+  assert.match(out, /\[0-6\] heading: Workspace/);
+  assert.match(out, /\[0-7\] dialog: Choose Date/);
+  assert.match(out, /\[0-8\] button: July 17/);
+  assert.match(out, /\[0-10\] option: Express/);
+  assert.doesNotMatch(out, /NavHidden|Copyright/);
+});
+
+test('large paired snapshots preserve interactive header banner/search controls outside <main>', () => {
+  const tree = [
+    '[0-1] RootWebArea: StayApp',
+    '  [0-2] banner',
+    '    [0-3] searchbox: Where to',
+    '    [0-4] button: Check in',
+    '    [0-5] button: Search',
+    '  [0-6] main',
+    '    [0-7] heading: Listings',
+    '    [0-8] StaticText: ' + 'y'.repeat(15000),
+    '  [0-9] footer',
+    '    [0-10] StaticText: FooterCopyright',
+  ].join('\n');
+  const out = formatPairedSnapshot(tree);
+  assert.match(out, /Header search \/ filter controls outside <main>/);
+  assert.match(out, /\[0-3\] searchbox: Where to/);
+  assert.match(out, /\[0-4\] button: Check in/);
+  assert.match(out, /\[0-7\] heading: Listings/);
+  assert.doesNotMatch(out, /FooterCopyright/);
+});
+
+test('large raw trees that shrink under budget after div compaction keep full page without dropping non-banner search headers', () => {
+  const bloatedDivs = Array.from({ length: 1000 }, (_, i) => `    [0-${100 + i}] div`).join('\n');
+  const tree = [
+    '[0-1] RootWebArea: RentalApp',
+    '  [0-2] div',
+    '    [0-3] textbox: Where',
+    '    [0-4] button: Check in',
+    '    [0-5] button: Search',
+    '  [0-6] main',
+    bloatedDivs,
+    '    [0-900] link: Cozy Loft $120/night',
+  ].join('\n');
+  assert.ok(tree.length > 12_000, 'raw tree exceeds mainBudget before compaction');
+  const out = formatPairedSnapshot(tree);
+  assert.match(out, /\[0-3\] textbox: Where/);
+  assert.match(out, /\[0-4\] button: Check in/);
+  assert.match(out, /\[0-5\] button: Search/);
+  assert.match(out, /\[0-900\] link: Cozy Loft/);
+  assert.doesNotMatch(out, /Main content view/);
+});
+
 test('only authorized route changes receive navigation settling', async () => {
   const start = 'https://example.test/start';
   const origins = ['https://example.test'];
@@ -134,9 +199,239 @@ test('a refused redirect leaves no downloaded file or temporary output', async (
   }
 });
 
+test('formatPairedSnapshot appends live control state tags inline without duplicating existing text', () => {
+  const tree = [
+    '[0-0] RootWebArea: Form',
+    '  [0-1] checkbox: All day',
+    '  [0-2] textbox: Check-out',
+    '  [0-3] button: 9',
+  ].join('\n');
+  const out = formatPairedSnapshot(tree, false, undefined, undefined, {
+    '0-1': '[checked]',
+    '0-2': '[val="Sep 9"]',
+    '0-3': '[selected]',
+  });
+  assert.match(out, /\[0-1\] checkbox: All day \[checked\]/);
+  assert.match(out, /\[0-2\] textbox: Check-out \[val="Sep 9"\]/);
+  assert.match(out, /\[0-3\] button: 9 \[selected\]/);
+});
+
+test('browserTargetIdentity ignores cosmetic attribute mutations during watch and returns control states', async () => {
+  const { browserTargetIdentity } = await import('./stagehand/facade/target-identity.js');
+  let recordedCallback = null;
+  let queued = [];
+  class FakeMutationObserver {
+    constructor(cb) { recordedCallback = cb; }
+    observe() {}
+    takeRecords() { const out = queued; queued = []; return out; }
+    disconnect() {}
+  }
+  const makeEl = ({ tag, attrs = {}, text = '', checked = false, value = '' }) => ({
+    nodeType: 1,
+    tagName: tag,
+    textContent: text,
+    checked,
+    value,
+    name: attrs.name || '',
+    id: attrs.id || '',
+    type: attrs.type || '',
+    isConnected: true,
+    parentElement: null,
+    labels: [],
+    attributes: Object.entries(attrs).map(([name, value]) => ({ name, value })),
+    getAttribute(n) { return attrs[n] ?? null; },
+    contains(other) { return other === this; },
+    closest() { return null; },
+  });
+  const chk = makeEl({ tag: 'INPUT', attrs: { id: 'allday', type: 'checkbox' }, checked: true });
+  const btn = makeEl({ tag: 'BUTTON', attrs: { id: 'day-9', 'aria-selected': 'true' }, text: '9' });
+  const pwd = makeEl({ tag: 'INPUT', attrs: { id: 'pwd', type: 'password' }, value: 'secret123' });
+  const byPath = { '/html/body/input[1]': chk, '/html/body/button[1]': btn, '/html/body/input[2]': pwd };
+  const sandbox = {
+    MutationObserver: FakeMutationObserver,
+    XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    document: {
+      nodeType: 9,
+      evaluate: expr => ({ singleNodeValue: byPath[expr] || null }),
+    },
+    globalThis: {},
+  };
+  const evalInSandbox = args => runInNewContext(`(${browserTargetIdentity.toString()})(args)`, { ...sandbox, args });
+  evalInSandbox({ op: 'watch', marker: 'm1' });
+  // Simulate cosmetic class/style/aria-expanded mutations during snapshot (must NOT null out identities!)
+  queued.push(
+    { type: 'attributes', attributeName: 'class', target: chk, addedNodes: [], removedNodes: [] },
+    { type: 'attributes', attributeName: 'style', target: btn, addedNodes: [], removedNodes: [] },
+    { type: 'attributes', attributeName: 'aria-expanded', target: btn, addedNodes: [], removedNodes: [] },
+  );
+  const res = evalInSandbox({ paths: Object.keys(byPath), marker: 'm1', includeStates: true });
+  assert.equal(res.__withStates, true);
+  assert.ok(res.identities['/html/body/input[1]'], 'cosmetic class mutation must not invalidate identity');
+  assert.ok(res.identities['/html/body/button[1]'], 'cosmetic style/aria-expanded mutation must not invalidate identity');
+  assert.equal(res.states['/html/body/input[1]'], '[checked]');
+  assert.equal(res.states['/html/body/button[1]'], '[selected]');
+  assert.equal(res.states['/html/body/input[2]'], undefined, 'password inputs must never leak value');
+
+  // Identity-bearing attribute mutation (e.g. id/href) MUST still invalidate
+  evalInSandbox({ op: 'watch', marker: 'm2' });
+  queued.push({ type: 'attributes', attributeName: 'id', target: btn, addedNodes: [], removedNodes: [] });
+  const res2 = evalInSandbox({ paths: ['/html/body/button[1]'], marker: 'm2', includeStates: true });
+  assert.equal(res2.identities['/html/body/button[1]'], null);
+  assert.ok(recordedCallback);
+});
+
 test('paired snapshots show grounded CSS id hints on actionable elements', () => {
   const tree = '[0-1] button: Save\n[0-2] StaticText: Example';
   const identity = JSON.stringify(['BUTTON', [['id', 'save-draft']]]);
   assert.equal(formatPairedSnapshot(tree, false, undefined, { '0-1': identity, '0-2': identity }),
     '[0-1] button: Save [CSS #save-draft]\n[0-2] StaticText: Example');
+});
+
+test('formatPairedSnapshot preserves tail portal dialogs and floating controls even without <main>', () => {
+  const rows = Array.from({ length: 180 }, (_, idx) => `  [0-${idx + 10}] row: Item row ${idx} ${'x'.repeat(85)}`).join('\n');
+  const dialogTree = `[0-1] RootWebArea\n${rows}\n  [0-900] dialog: New Message\n    [0-901] textbox: Recipients\n    [0-902] button: Send`;
+  const withDialog = formatPairedSnapshot(dialogTree, false);
+  assert.match(withDialog, /\[Active overlay \/ portal at end of page\]/);
+  assert.match(withDialog, /\[0-901\] textbox: Recipients/);
+  assert.match(withDialog, /\[0-902\] button: Send/);
+
+  const floatingTree = `[0-1] RootWebArea\n${rows}\n  [0-950] heading: Composer\n    [0-951] textbox: Subject\n    [0-952] button: Submit`;
+  const withFloating = formatPairedSnapshot(floatingTree, false);
+  assert.match(withFloating, /\[Tail \/ floating controls\]/);
+  assert.match(withFloating, /\[0-951\] textbox: Subject/);
+  assert.match(withFloating, /\[0-952\] button: Submit/);
+});
+
+test('guardedSnapshotAction dispatches trusted CDP mouse press/release with TOCTOU guard and synthetic fallback', async () => {
+  const { browserTargetIdentity, guardedSnapshotAction } = await import('./stagehand/facade/target-identity.js');
+  const dispatchedDomEvents = [];
+  const winListeners = new Map();
+  let clicked = 0;
+
+  class FakeEvent {
+    constructor(type, init = {}) {
+      this.type = type;
+      Object.assign(this, init);
+      this.defaultPrevented = false;
+      this.stopped = false;
+    }
+    preventDefault() { this.defaultPrevented = true; }
+    stopImmediatePropagation() { this.stopped = true; }
+  }
+  class FakeMutationObserver {
+    constructor(cb) { this.cb = cb; }
+    observe() {}
+    takeRecords() { return []; }
+    disconnect() {}
+  }
+
+  class FakeHTMLElement {
+    constructor({ tag, text, attrs = {} }) {
+      this.nodeType = 1;
+      this.tagName = tag;
+      this.textContent = text;
+      this.isConnected = true;
+      this.parentElement = null;
+      this.labels = [];
+      this.attributes = Object.entries(attrs).map(([name, value]) => ({ name, value }));
+      this._attrs = attrs;
+    }
+    getAttribute(n) { return this._attrs[n] ?? null; }
+    setAttribute(n, v) { this._attrs[n] = v; }
+    removeAttribute(n) { delete this._attrs[n]; }
+    matches() { return false; }
+    closest() { return null; }
+    contains(other) { return other === this; }
+    scrollIntoView() {}
+    getClientRects() { return [{ left: 100, top: 200, width: 80, height: 32 }]; }
+    getBoundingClientRect() { return { left: 100, top: 200, right: 180, bottom: 232, width: 80, height: 32 }; }
+    getRootNode() { return doc; }
+    dispatchEvent(ev) { dispatchedDomEvents.push(ev.type); return true; }
+    click() { clicked += 1; dispatchedDomEvents.push('el.click'); }
+  }
+
+  const targetEl = new FakeHTMLElement({ tag: 'BUTTON', text: 'Select Date', attrs: { id: 'date-btn' } });
+  const fakeWin = {
+    HTMLElement: FakeHTMLElement,
+    SVGElement: class FakeSVGElement {},
+    MouseEvent: FakeEvent,
+    PointerEvent: FakeEvent,
+    innerWidth: 1280,
+    innerHeight: 800,
+    getComputedStyle: () => ({ position: 'static', visibility: 'visible' }),
+    scrollBy: () => {},
+    addEventListener(type, fn) {
+      if (!winListeners.has(type)) winListeners.set(type, new Set());
+      winListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      winListeners.get(type)?.delete(fn);
+    },
+  };
+  const doc = {
+    nodeType: 9,
+    defaultView: fakeWin,
+    evaluate: expr => ({ singleNodeValue: expr === '/html/body/button[1]' ? targetEl : null }),
+    elementFromPoint: () => targetEl,
+  };
+  targetEl.ownerDocument = doc;
+
+  const sandbox = {
+    window: fakeWin,
+    document: doc,
+    MutationObserver: FakeMutationObserver,
+    XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    globalThis: {},
+  };
+
+  const cdpCalls = [];
+  const fakePage = {
+    async evaluate(fn, args) {
+      return runInNewContext(`(${fn.toString()})(args)`, { ...sandbox, args });
+    },
+    async sendCDP(method, params) {
+      cdpCalls.push({ method, params });
+      if (params.type === 'mousePressed') {
+        for (const fn of winListeners.get('pointerdown') || []) {
+          fn({ type: 'pointerdown', target: targetEl, composedPath: () => [targetEl], preventDefault() {}, stopImmediatePropagation() {} });
+        }
+      }
+    },
+  };
+
+  const expected = JSON.stringify(['BUTTON', [['id', 'date-btn']], 'Select Date', [], null]);
+  const outcome = await guardedSnapshotAction(
+    fakePage,
+    browserTargetIdentity,
+    { xpath: '/html/body/button[1]', expected },
+    { op: 'click' },
+    'marker-1',
+    () => { throw new Error('locator should not be called for native pointer click'); },
+  );
+  assert.equal(outcome, 'ok');
+  assert.deepEqual(cdpCalls.map(c => c.params.type), ['mousePressed', 'mouseReleased']);
+  assert.equal(cdpCalls[0].params.x, 140);
+  assert.equal(cdpCalls[0].params.y, 216);
+  assert.equal(clicked, 0, 'delivered CDP click must not double-fire synthetic fallback');
+
+  // If CDP does not deliver an event (e.g. background stub), synthetic pointer+mouse+click fallback executes safely
+  const silentPage = {
+    evaluate: fakePage.evaluate,
+    async sendCDP() {},
+  };
+  const outcomeFallback = await guardedSnapshotAction(
+    silentPage,
+    browserTargetIdentity,
+    { xpath: '/html/body/button[1]', expected },
+    { op: 'click' },
+    'marker-2',
+    () => { throw new Error('unused'); },
+  );
+  assert.equal(outcomeFallback, 'ok');
+  assert.deepEqual(dispatchedDomEvents, ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'el.click']);
+  assert.equal(clicked, 1);
 });

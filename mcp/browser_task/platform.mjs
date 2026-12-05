@@ -275,6 +275,12 @@ const EMPTY_CONTAINER_RE = /^(generic|none|presentation|group|region|section|div
  * - 完整保留所有带 `[id]` 的可交互/定位节点和所有有文本/属性的内容行；
  * - 超出 `maxChars` 时安全按行截断并附带截断标记，避免超大页面拖慢模型 prefill。
  */
+const ZERO_WIDTH_STATIC_RE = /^(?:\[\d+(?:-\d+)*\]\s*)?StaticText:\s*[\u200b-\u200f\ufeff]*$/;
+const LABELED_CONTROL_RE = /^(?:\[\d+(?:-\d+)*\]\s*)?(?:button|link|menuitem|tab|option|treeitem):\s*(.+)$/i;
+const INTERACTIVE_ROLE_RE = /^(?:\[\d+(?:-\d+)*\]\s*)?(?:button|link|textbox|searchbox|combobox|checkbox|radio|menuitem|tab|option|switch|slider|spinbutton|treeitem|dialog|alertdialog|listbox|menu|grid)\b/i;
+const PURE_WRAPPER_WITH_ID_RE = /^\[\d+(?:-\d+)*\]\s*(?:div|generic|none|presentation|paragraph|section|article|group|span|LabelText)\s*$/i;
+const STATIC_OR_IMG_RE = /^(?:\[\d+(?:-\d+)*\]\s*)?(?:StaticText|image):\s*(.*)$/i;
+
 export function compactSnapshot(formattedTree, { maxChars = 24_000 } = {}) {
   if (typeof formattedTree !== 'string' || !formattedTree) return '';
   const rawLines = formattedTree.split(/\r?\n/);
@@ -283,21 +289,80 @@ export function compactSnapshot(formattedTree, { maxChars = 24_000 } = {}) {
     if (!rawLine.trim()) continue;
     const indent = rawLine.length - rawLine.trimStart().length;
     const trimmed = rawLine.trim().replace(/[ \t]{2,}/g, ' ');
+    if (ZERO_WIDTH_STATIC_RE.test(trimmed)) continue;
     const hasId = /\[[^\]]+\]/.test(trimmed);
     const isEmptyContainer = !hasId && EMPTY_CONTAINER_RE.test(trimmed);
-    nodes.push({ indent, line: ' '.repeat(indent) + trimmed, isEmptyContainer, keep: !isEmptyContainer });
+    const isPureIdWrapper = hasId && PURE_WRAPPER_WITH_ID_RE.test(trimmed);
+    const isInteractive = INTERACTIVE_ROLE_RE.test(trimmed);
+    const ctrlMatch = LABELED_CONTROL_RE.exec(trimmed);
+    const controlLabel = ctrlMatch && ctrlMatch[1].trim().length >= 3 ? ctrlMatch[1].trim().toLowerCase() : null;
+    nodes.push({
+      indent,
+      trimmed,
+      isEmptyContainer,
+      isPureIdWrapper,
+      isInteractive,
+      controlLabel,
+      keep: !isEmptyContainer,
+    });
   }
-  // 自底向上：只要某个空容器下面有保留的子孙节点，就保留该容器以维持层级；否则剪枝
-  for (let i = nodes.length - 1; i >= 0; i--) {
-    if (!nodes[i].isEmptyContainer) continue;
-    for (let j = i + 1; j < nodes.length && nodes[j].indent > nodes[i].indent; j++) {
-      if (nodes[j].keep) {
-        nodes[i].keep = true;
-        break;
+
+  // 1. 剪除带文本标签的交互控件（如 button/link 卡片）内部已被父级完整包含的冗余 StaticText/image 副本
+  const ctrlStack = [];
+  for (let i = 0; i < nodes.length; i += 1) {
+    const n = nodes[i];
+    while (ctrlStack.length > 0 && ctrlStack[ctrlStack.length - 1].indent >= n.indent) ctrlStack.pop();
+    const activeCtrl = ctrlStack.length > 0 ? ctrlStack[ctrlStack.length - 1] : null;
+    if (activeCtrl && !n.isInteractive) {
+      const leaf = STATIC_OR_IMG_RE.exec(n.trimmed);
+      if (leaf) {
+        const leafText = leaf[1].trim().toLowerCase();
+        if (!leafText || activeCtrl.label.includes(leafText)) {
+          n.keep = false;
+        }
       }
     }
+    if (n.controlLabel) {
+      ctrlStack.push({ indent: n.indent, label: n.controlLabel });
+    }
   }
-  const compacted = nodes.filter(n => n.keep).map(n => n.line).join('\n');
+
+  // 2. 折叠纯布局嵌套 div/paragraph/generic 包装壳：若其直接子项不含裸 StaticText 且存在保留子孙，则直接透明折叠；
+  // 若其下方无任何保留子孙则剪枝；若直接包裹裸 StaticText（如 React 可点击 div>span）则保留该包装节点。
+  for (let i = nodes.length - 1; i >= 0; i -= 1) {
+    const n = nodes[i];
+    if (!n.isEmptyContainer && !n.isPureIdWrapper) continue;
+    let hasKeptDescendant = false;
+    let hasDirectStaticText = false;
+    let firstChildIndent = null;
+    for (let j = i + 1; j < nodes.length && nodes[j].indent > n.indent; j += 1) {
+      const child = nodes[j];
+      if (!child.keep) continue;
+      hasKeptDescendant = true;
+      if (firstChildIndent === null || child.indent < firstChildIndent) firstChildIndent = child.indent;
+      if (child.indent === firstChildIndent && /^(?:\[\d+(?:-\d+)*\]\s*)?StaticText:/i.test(child.trimmed)) {
+        hasDirectStaticText = true;
+      }
+    }
+    if (n.isEmptyContainer) {
+      n.keep = hasKeptDescendant;
+    } else if (n.isPureIdWrapper) {
+      // 无任何保留子孙 -> 剪枝；仅包裹其他容器或已有交互控件 -> 折叠；直接包裹裸 StaticText -> 保留
+      n.keep = hasKeptDescendant && hasDirectStaticText;
+    }
+  }
+
+  // 3. 重新按保留节点层级压缩缩进（保留父子拓扑，每层 2 空格，深度上限 6 层防深层 Tailwind 浪费前缀字符）
+  const kept = nodes.filter(n => n.keep);
+  const indentStack = [];
+  const outLines = [];
+  for (const n of kept) {
+    while (indentStack.length > 0 && indentStack[indentStack.length - 1] >= n.indent) indentStack.pop();
+    const depth = Math.min(6, indentStack.length);
+    outLines.push('  '.repeat(depth) + n.trimmed);
+    indentStack.push(n.indent);
+  }
+  const compacted = outLines.join('\n');
   if (compacted.length <= maxChars) return compacted;
   const suffix = `\n... [snapshot truncated: ${maxChars}/${compacted.length} chars]`;
   const cut = Math.max(0, maxChars - suffix.length);
@@ -329,14 +394,75 @@ function extractFirstJsonObject(text) {
   return null;
 }
 
+function normalizeBlockedGate(rawBlocked, fallbackText = '') {
+  const classify = text => {
+    const s = String(text || '').trim();
+    if (!s) return undefined;
+    const lower = s.toLowerCase();
+    if (['login', 'mfa', 'captcha', 'permission'].includes(lower)) return lower;
+    if (/\b(?:mfa|2fa|otp|totp|two[- _]?factor|second[- _]?factor|sms[- _]?code)\b|动态口令|二次验证|双因素|验证码/i.test(s)) return 'mfa';
+    if (/\b(?:captcha|recaptcha|hcaptcha|turnstile|cloudflare|human[- _]?check|verify[- _]?human)\b|人机验证|图形验证/i.test(s)) return 'captcha';
+    if (/\b(?:permission|forbidden|unauthorized|403|access[- _]?denied)\b|无权限|权限不足/i.test(s)) return 'permission';
+    if (/\b(?:login|sign[- _]?in|sso|auth|password|credential|passkey|user_access_required|human)\b|登录|密码|身份验证|人工接管|安全验证/i.test(s)) return 'login';
+    return undefined;
+  };
+  if (typeof rawBlocked === 'string' && rawBlocked.trim()) {
+    return classify(rawBlocked) ?? classify(fallbackText) ?? 'login';
+  }
+  if (rawBlocked === true) {
+    return classify(fallbackText) ?? 'login';
+  }
+  return undefined;
+}
+
 /**
  * 健壮解析浏览器子 Agent 返回的结构化 JSON：
  * - 支持纯 JSON、Markdown code fence、前后夹杂解释文字以及双层字符串化 JSON；
- * - 统一校验并提取 `answer`、`sources`、`findings`。
+ * - 统一校验并提取 `answer`、`sources`、`findings` 与 `blocked` 人工接管门禁信号。
  */
 export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
   const fallback = { answer: raw, sources: [], findings: undefined };
   if (typeof raw !== 'string' || !raw.trim()) return fallback;
+
+  const repairUnescapedInnerQuotes = jsonText => {
+    // 仅在严格 JSON.parse 失败时做一次轻量修补：中文回答常在字符串值内部混入未转义的英文双引号（如 "最直观的"拼装感""）。
+    let out = '';
+    let inString = false;
+    let escaped = false;
+    for (let i = 0; i < jsonText.length; i += 1) {
+      const ch = jsonText[i];
+      if (escaped) {
+        out += ch;
+        escaped = false;
+        continue;
+      }
+      if (ch === '\\') {
+        out += ch;
+        escaped = true;
+        continue;
+      }
+      if (ch === '"') {
+        if (!inString) {
+          inString = true;
+          out += ch;
+        } else {
+          // 查看双引号后的下一个非空白字符：若不是合法 JSON 结束分隔符（, } ] :），视为字符串内未转义引号
+          let j = i + 1;
+          while (j < jsonText.length && /\s/.test(jsonText[j])) j += 1;
+          const next = jsonText[j];
+          if (next === undefined || next === ',' || next === '}' || next === ']' || next === ':') {
+            inString = false;
+            out += ch;
+          } else {
+            out += '\\"';
+          }
+        }
+        continue;
+      }
+      out += ch;
+    }
+    return out;
+  };
 
   const tryParseObject = text => {
     if (typeof text !== 'string') return null;
@@ -348,22 +474,36 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
       const parsed = JSON.parse(jsonSlice);
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
     } catch {
-      return null;
+      try {
+        const repaired = JSON.parse(repairUnescapedInnerQuotes(jsonSlice));
+        return repaired && typeof repaired === 'object' && !Array.isArray(repaired) ? repaired : null;
+      } catch {
+        return null;
+      }
     }
   };
 
   let data = tryParseObject(raw);
-  if (!data) return fallback;
+  if (!data) {
+    // JSON 解析完全失败时，仅在文本明确出现顶层 blocked/USER_ACCESS_REQUIRED 协议信号时保留门禁语义
+    const rawBlockedMatch = /"blocked"\s*:\s*(?:"([^"]+)"|(true))/i.exec(raw);
+    const explicitBlocked = rawBlockedMatch
+      ? normalizeBlockedGate(rawBlockedMatch[2] ? true : rawBlockedMatch[1], raw)
+      : (/\bUSER_ACCESS_REQUIRED\b/i.test(raw) ? normalizeBlockedGate(true, raw) : undefined);
+    return explicitBlocked ? { ...fallback, completed: false, blocked: explicitBlocked } : fallback;
+  }
 
   // 若模型偶发把 JSON 再包进 answer 字符串，做一次安全解包
   if (typeof data.answer === 'string' && data.answer.trim().startsWith('{')) {
     const nested = tryParseObject(data.answer);
-    if (nested && ('answer' in nested || 'findings' in nested || 'sources' in nested)) {
+    if (nested && ('answer' in nested || 'findings' in nested || 'sources' in nested || 'blocked' in nested || 'completed' in nested)) {
       data = {
         ...data,
         ...nested,
         sources: [...(Array.isArray(data.sources) ? data.sources : []), ...(Array.isArray(nested.sources) ? nested.sources : [])],
         findings: Array.isArray(nested.findings) ? nested.findings : data.findings,
+        ...(data.blocked !== undefined ? { blocked: data.blocked } : {}),
+        ...(typeof data.completed === 'boolean' ? { completed: data.completed } : {}),
       };
     }
   }
@@ -390,12 +530,44 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
 
   const hasEnvelope = 'answer' in data || 'completed' in data || 'blocked' in data || 'sources' in data || 'findings' in data;
   const normalizedAnswer = hasEnvelope ? (data.answer ?? raw) : data;
+  const answerObj = normalizedAnswer && typeof normalizedAnswer === 'object' && !Array.isArray(normalizedAnswer) ? normalizedAnswer : null;
+  const contextText = [
+    data.reason,
+    data.blockedReason,
+    data.error?.code,
+    data.error?.message,
+    answerObj?.reason,
+    answerObj?.status,
+    answerObj?.error,
+    typeof normalizedAnswer === 'string' ? normalizedAnswer : (answerObj ? JSON.stringify(answerObj).slice(0, 400) : ''),
+  ].filter(Boolean).join(' ');
+
+  let resolvedBlocked = normalizeBlockedGate(data.blocked, contextText);
+  if (!resolvedBlocked && answerObj && answerObj.blocked !== undefined && answerObj.blocked !== false && answerObj.blocked !== null) {
+    resolvedBlocked = normalizeBlockedGate(answerObj.blocked, contextText);
+  }
+  const explicitProtocolGate = data.error?.code === 'USER_ACCESS_REQUIRED'
+    || data.code === 'USER_ACCESS_REQUIRED'
+    || data.status === 'USER_ACCESS_REQUIRED'
+    || answerObj?.code === 'USER_ACCESS_REQUIRED'
+    || answerObj?.status === 'USER_ACCESS_REQUIRED'
+    || answerObj?.recoveryMode === 'human'
+    || data.recoveryMode === 'human';
+  if (!resolvedBlocked && explicitProtocolGate) {
+    resolvedBlocked = normalizeBlockedGate(true, contextText);
+  }
+  if (!resolvedBlocked && data.completed === false) {
+    const incompleteGateSignal = /\b(?:mfa|2fa|otp|sso|captcha|user_access_required|human_intervention|sign[- _]?in|login)\b|动态口令|验证码|身份验证|人工接管|安全验证/i.test(contextText);
+    if (incompleteGateSignal) {
+      resolvedBlocked = normalizeBlockedGate(true, contextText);
+    }
+  }
 
   return {
     answer: normalizedAnswer,
     sources,
     findings,
     ...(typeof data.completed === 'boolean' && normalizedAnswer != null && { completed: data.completed }),
-    ...(['login', 'mfa', 'captcha', 'permission'].includes(data.blocked) && { blocked: data.blocked }),
+    ...(resolvedBlocked ? { blocked: resolvedBlocked } : {}),
   };
 }

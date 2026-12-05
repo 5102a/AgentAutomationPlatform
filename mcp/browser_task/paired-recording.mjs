@@ -8,15 +8,23 @@ export function createPairedRecordingController({ config, getActiveSession }) {
   let recordingState = null;
   let savedRecording = null;
 
-  async function captureKeyframe(page, tag = 'kf') {
+  async function captureKeyframe(page, tag = 'kf', meta = null) {
     if (!recordingState) return;
-    if (Date.now() - recordingState.startedAt >= recordingState.maxDurationMs) return;
+    const now = Date.now();
+    const offsetMs = Math.max(0, now - recordingState.startedAt);
+    if (offsetMs >= recordingState.maxDurationMs) return;
+    recordingState.markers.push({
+      tag,
+      offsetMs,
+      timestampMs: now,
+      ...(meta && typeof meta === 'object' ? meta : {}),
+    });
     const img = await page.sendCDP('Page.captureScreenshot', { format: 'jpeg', quality: 78 }).catch(() => null);
     if (!img?.data || !recordingState) return;
     const seq = ++recordingState.kfSeq;
     const file = path.join(recordingState.framesDir, `kf-${String(seq).padStart(4, '0')}-${tag}.jpg`);
     await writeFile(file, Buffer.from(img.data, 'base64')).catch(() => {});
-    recordingState.anchorFrames.push({ file, timestampMs: Date.now() });
+    recordingState.anchorFrames.push({ file, timestampMs: now });
   }
 
   async function start(page, overrides = {}) {
@@ -49,7 +57,7 @@ export function createPairedRecordingController({ config, getActiveSession }) {
       if (rect) clip = normalizeClipRect(rect);
     }
     const framesDir = await mkdtemp(path.join(tmpdir(), 'aap-screencast-'));
-    recordingState = { framesDir, anchorFrames: [], kfSeq: 0, startedAt: Date.now(), maxDurationMs, format, speed, showCursor, showActionHud, outDir, clip, viewport: vp };
+    recordingState = { framesDir, anchorFrames: [], markers: [], kfSeq: 0, startedAt: Date.now(), maxDurationMs, format, speed, showCursor, showActionHud, outDir, clip, viewport: vp };
     await activeSession.startRecording({
       framesDir,
       maxDurationMs,
@@ -80,6 +88,7 @@ export function createPairedRecordingController({ config, getActiveSession }) {
         truncatedByLimit: stopped?.truncatedByLimit,
         clip: state.clip,
         viewport: state.viewport,
+        markers: state.markers,
       });
     } catch {
       recordingState = null;

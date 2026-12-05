@@ -153,3 +153,25 @@ test('batch failure records specific BATCH_* code and step counts in tool_result
   assert.equal(toolResult.data.completedSteps, 1);
   assert.equal(toolResult.data.failedStep, 2);
 });
+
+test('non-protected task clears 0-dispatched target error after subsequent successful observation', async () => {
+  const signal = new AbortController().signal;
+  const guard = guardBrowserTools({ record: async () => {} }, { set: async () => {} }, undefined, signal);
+  await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] }, async () => failureText(
+    'TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot is missing or stale.'));
+  assert.equal(guard.lastError()?.stage, 'target');
+  assert.equal(guard.lastError()?.effect, 'not_dispatched');
+  await guard.callTool('query', { selector: '#status' }, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+  assert.equal(guard.lastError(), undefined);
+});
+
+test('non-protected task clears target error after prior write once subsequent run(url/wait) succeeds', async () => {
+  const signal = new AbortController().signal;
+  const guard = guardBrowserTools({ record: async () => {} }, { set: async () => {} }, undefined, signal);
+  await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }] }, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+  await guard.callTool('run', { follow: '0-9' }, async () => failureText(
+    'TARGET_IDENTITY_CHANGED (0 actions dispatched): That ID is not a current authorized page link.'));
+  assert.equal(guard.lastError()?.stage, 'target');
+  await guard.callTool('run', { url: 'https://example.test/details' }, async () => ({ content: [{ type: 'text', text: 'Navigated' }] }));
+  assert.equal(guard.lastError(), undefined);
+});

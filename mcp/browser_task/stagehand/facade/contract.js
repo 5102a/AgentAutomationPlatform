@@ -140,6 +140,29 @@ export const RefActionSchema = z.discriminatedUnion("op", [
     id: z.string().min(1),
     files: z.array(z.string().min(1)).min(1).max(10),
   }),
+  z.strictObject({
+    op: z.literal("pointer_click"),
+    x: z.number().min(0).max(10000),
+    y: z.number().min(0).max(10000),
+    button: z.enum(["left", "right", "middle"]).optional(),
+    clickCount: z.number().int().min(1).max(3).optional(),
+  }),
+  z.strictObject({
+    op: z.literal("pointer_drag"),
+    fromX: z.number().min(0).max(10000),
+    fromY: z.number().min(0).max(10000),
+    toX: z.number().min(0).max(10000),
+    toY: z.number().min(0).max(10000),
+    steps: z.number().int().min(2).max(40).optional(),
+    button: z.enum(["left", "right"]).optional(),
+  }),
+  z.strictObject({
+    op: z.literal("pointer_wheel"),
+    x: z.number().min(0).max(10000),
+    y: z.number().min(0).max(10000),
+    deltaX: z.number().min(-10000).max(10000).optional(),
+    deltaY: z.number().min(-10000).max(10000).optional(),
+  }),
 ]);
 
 export const ActionsRunInputSchema = z.strictObject({

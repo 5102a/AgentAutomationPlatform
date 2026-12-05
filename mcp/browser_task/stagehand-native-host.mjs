@@ -14,7 +14,7 @@ import {
 } from './mock-routes.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
 import { recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
-import { createHeavyCommandGate } from './stagehand-heavy-gate.mjs';
+import { createHeavyCommandGate, resolveHeavyConcurrency } from './stagehand-heavy-gate.mjs';
 import { deliverDownloadedFile } from './stagehand-download-delivery.mjs';
 
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
@@ -29,7 +29,11 @@ if (providers.length === 0) throw new Error('Stagehand native provider is not co
 let provider = singleMode ? providers[0] : null;
 let files = provider ? nativeFiles(configFile, provider.name) : null;
 const tasks = new Map(), requests = new Map();
-const heavyGate = createHeavyCommandGate();
+const initialHeavyConcurrency = resolveHeavyConcurrency(
+  provider?.heavyConcurrency ?? config?.heavyConcurrency ?? process.env.AAP_STAGEHAND_HEAVY_CONCURRENCY,
+  2,
+);
+const heavyGate = createHeavyCommandGate({ maxConcurrent: initialHeavyConcurrency });
 const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
 let paired, instance, closing = false, nextId = 0;
 let supportsLaneHeaders = false;
@@ -244,6 +248,9 @@ async function handleNative(message) {
           && saved.instance === instance && sameSecret(saved.token, message.token)) {
         provider = candidate;
         files = candidateFiles;
+        if (candidate?.heavyConcurrency !== undefined) {
+          heavyGate.setMaxConcurrent(candidate.heavyConcurrency);
+        }
         await listen(saved);
         return;
       }
@@ -771,6 +778,15 @@ const server = createServer(async (req, res) => {
       if (tasks.size > 0) return reply(res, 409, { error: 'Active browser tasks are running; retry reload later.' });
       const result = await extension('reload', 'extension-reload');
       return reply(res, 200, { ok: true, provider: provider.name, ...result });
+    }
+    if (req.method === 'POST' && req.url === '/heavy-concurrency') {
+      const body = await readJsonBody(req, 4096).catch(() => null);
+      const requested = Number.parseInt(String(body?.maxConcurrent ?? ''), 10);
+      if (!Number.isInteger(requested) || requested < 1 || requested > 8) {
+        return reply(res, 400, { error: 'maxConcurrent must be an integer between 1 and 8.' });
+      }
+      const applied = heavyGate.setMaxConcurrent(requested);
+      return reply(res, 200, { ok: true, provider: provider.name, maxConcurrent: applied, heavyGate: heavyGate.stats() });
     }
     if (req.method === 'POST' && req.url === '/tasks') {
       const binding = paired;

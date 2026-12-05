@@ -26,14 +26,15 @@ export function isHeavyExtensionOp(op, args = {}) {
   return false;
 }
 
-export function resolveHeavyConcurrency(envValue = process.env.AAP_STAGEHAND_HEAVY_CONCURRENCY) {
+export function resolveHeavyConcurrency(envValue = process.env.AAP_STAGEHAND_HEAVY_CONCURRENCY, fallback = 1) {
+  const defaultLimit = Number.isInteger(fallback) && fallback >= 1 && fallback <= 8 ? fallback : 1;
   const parsed = Number.parseInt(String(envValue ?? ''), 10);
   if (Number.isInteger(parsed) && parsed >= 1 && parsed <= 8) return parsed;
-  return 1;
+  return defaultLimit;
 }
 
 export function createHeavyCommandGate({ maxConcurrent = resolveHeavyConcurrency() } = {}) {
-  const limit = Math.max(1, Number.isInteger(maxConcurrent) ? maxConcurrent : 1);
+  let limit = Math.max(1, Math.min(8, Number.isInteger(maxConcurrent) ? maxConcurrent : 1));
   let active = 0;
   let totalQueued = 0;
   let totalHeavy = 0;
@@ -108,6 +109,14 @@ export function createHeavyCommandGate({ maxConcurrent = resolveHeavyConcurrency
     }
   }
 
+  function setMaxConcurrent(nextLimit) {
+    const parsed = Number.parseInt(String(nextLimit ?? ''), 10);
+    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 8) return limit;
+    limit = parsed;
+    drain();
+    return limit;
+  }
+
   function stats() {
     return {
       maxConcurrent: limit,
@@ -120,5 +129,5 @@ export function createHeavyCommandGate({ maxConcurrent = resolveHeavyConcurrency
     };
   }
 
-  return { run, stats };
+  return { run, stats, setMaxConcurrent };
 }

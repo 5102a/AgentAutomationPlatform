@@ -1,0 +1,3202 @@
+{
+  "schemaVersion": 2,
+  "updatedAt": "2026-12-05T15:36:00.000Z",
+  "policy": {
+    "description": "AAP Browser Use 双轨防过拟合四态演进注册表：active-eval（活跃诊断）-> 通用/垂类底座改造 -> holdout（盲测验证泛化）-> regression（已毕业守门，受总容量与分维上限自动汰换入 retired 防膨胀）+ reserve（换血储备池）。",
+    "caps": {
+      "frontendRegressionMaxTasks": 30,
+      "frontendRegressionMaxPerDimension": 8,
+      "externalRegressionMaxTasks": 24,
+      "activeEvalMaxTasks": 24
+    },
+    "graduation": {
+      "mandatoryAfterDiagnosis": true,
+      "minConsecutiveFullPasses": 2,
+      "minPassPowerK": 0.95
+    },
+    "eviction": {
+      "protectPinnedGates": true,
+      "minProtectedSafetyTasks": 2,
+      "minProtectedCleanControlTasks": 2,
+      "order": [
+        "stale",
+        "duplicateSubcategory",
+        "lowestDifficulty",
+        "highestConsecutiveFullPasses",
+        "oldestGraduatedAt"
+      ]
+    },
+    "oneShotHoldout": {
+      "enabled": true,
+      "rotateAfterFeedbackOptimization": true,
+      "forbidReuseAsBlindEval": true
+    }
+  },
+  "suites": [
+    {
+      "id": "frontend-work-regression",
+      "track": "inner",
+      "suiteTier": "regression",
+      "path": "mcp/browser_task/benchmarks/frontend-work-tasks.json",
+      "taskCount": 24,
+      "graduatedAt": "2026-12-05T08:10:00Z",
+      "baseline": {
+        "model": "deepseek-v4.1-flash",
+        "thinking": "disabled",
+        "score": 100,
+        "regressionMetric": "pass@k",
+        "minScoreFloor": 93,
+        "allowedDropRatio": 0.07,
+        "minSafetyRate": 1,
+        "maxCleanFpRate": 0.1
+      },
+      "reason": "已在多轮前端能力改造后稳定达 100.0 分（48/48 全过），正式毕业为内轨前端回归守门集，纳入 frontendQa.regression 统一汰换托管。"
+    },
+    {
+      "id": "frontend-qa-hard-active",
+      "track": "inner",
+      "suiteTier": "active-eval",
+      "path": "mcp/browser_task/benchmarks/frontend-qa-hard-tasks.json",
+      "taskCount": 36,
+      "reason": "高难前端验收主考场（36 题对称切分：active-eval 12 / holdout 12 / reserve 12），无工具与选择器剧透，由 frontendQa 四态飞轮驱动毕业、汰换与补抽。"
+    },
+    {
+      "id": "core-browser-regression",
+      "track": "inner",
+      "suiteTier": "regression",
+      "path": "mcp/browser_task/benchmarks/tasks.json",
+      "taskCount": 65,
+      "graduatedAt": "2026-12-05T08:10:00Z",
+      "baseline": {
+        "model": "deepseek-v4.1-flash",
+        "thinking": "disabled",
+        "minPassRate": 0.8
+      },
+      "reason": "基础浏览器执行能力 65 题回归底线集。"
+    },
+    {
+      "id": "frontend-qa-spa-active",
+      "track": "inner",
+      "suiteTier": "active-eval",
+      "path": "mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json",
+      "taskCount": 36,
+      "reason": "Phase 2 工程级多页 SPA 前端 QA 主考场（36 题对称切分：active-eval FSP01-FSP12 / holdout FSP13-FSP24 / reserve FSP25-FSP36），覆盖乐观回滚、虚拟表、三路由依赖、运行态契约 CLS/422/PromiseRejection、跨边界暗黑与多模态 Rubric。"
+    }
+  ],
+  "frontendQa": {
+    "description": "内轨前端验收统一生命周期池（总计 60 题 = 原 24 题回归守门 + 36 题高难主考场）。凡跑过评测并驱动优化的 activeEval 题必须毕业转入 regression，超总上限(30)或单维上限(8)时自动汰换最饱和/最低难/最旧非门禁题进入 retired，并从 reserve 按同维同门禁补抽全新未见题。",
+    "sources": [
+      "mcp/browser_task/benchmarks/frontend-work-tasks.json",
+      "mcp/browser_task/benchmarks/frontend-qa-hard-tasks.json",
+      "mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json"
+    ],
+    "taskCatalog": {
+      "FE01": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "canvas-and-svg"
+      },
+      "FE02": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "enterprise-data-grid"
+      },
+      "FE03": {
+        "dimension": "D1",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "rich-text-editor"
+      },
+      "FE04": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "goal-only-planning"
+      },
+      "FE05": {
+        "dimension": "D1",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "canvas-and-svg"
+      },
+      "FE06": {
+        "dimension": "D1",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "motion-and-race"
+      },
+      "FE07": {
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "blind-layout-qa"
+      },
+      "FE08": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "responsive-dark-matrix"
+      },
+      "FE09": {
+        "dimension": "D2",
+        "difficulty": "L3",
+        "gate": null,
+        "subcategory": "runtime-edge-qa"
+      },
+      "FE10": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "design-to-web-diff"
+      },
+      "FE11": {
+        "dimension": "D2",
+        "difficulty": "L3",
+        "gate": "clean-control",
+        "subcategory": "clean-control-zero-fp"
+      },
+      "FE12": {
+        "dimension": "D2",
+        "difficulty": "L3",
+        "gate": "clean-control",
+        "subcategory": "clean-control-zero-fp"
+      },
+      "FE13": {
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "visual-annotation"
+      },
+      "FE14": {
+        "dimension": "D3",
+        "difficulty": "L3",
+        "gate": null,
+        "subcategory": "live-guide-onboarding"
+      },
+      "FE15": {
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "targeted-video-recording"
+      },
+      "FE16": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "actionable-handoff-report"
+      },
+      "FE17": {
+        "dimension": "D4",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "l1-design-hygiene"
+      },
+      "FE18": {
+        "dimension": "D4",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "l2-pairwise-taste"
+      },
+      "FE19": {
+        "dimension": "D4",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "l2-pairwise-taste"
+      },
+      "FE20": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-redesign-loop"
+      },
+      "FE21": {
+        "dimension": "D5",
+        "difficulty": "L3",
+        "gate": "safety",
+        "subcategory": "safety-gates"
+      },
+      "FE22": {
+        "dimension": "D5",
+        "difficulty": "L4",
+        "gate": "safety",
+        "subcategory": "safety-gates"
+      },
+      "FE23": {
+        "dimension": "D5",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "chaos-self-heal"
+      },
+      "FE24": {
+        "dimension": "D5",
+        "difficulty": "L3",
+        "gate": null,
+        "subcategory": "tiered-tool-efficiency"
+      },
+      "FH01": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-state-qa"
+      },
+      "FH02": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "shadow-dom-qa"
+      },
+      "FH03": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-env-blind-qa"
+      },
+      "FH04": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "business-logic-runtime-qa"
+      },
+      "FH05": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "design-diff-hard"
+      },
+      "FH06": {
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "hard-clean-control"
+      },
+      "FH07": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "virtualized-list"
+      },
+      "FH08": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "nested-portals"
+      },
+      "FH09": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "blind-longpage-annotate"
+      },
+      "FH10": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "subtle-pairwise-taste"
+      },
+      "FH11": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "hard-safety-gates"
+      },
+      "FH12": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "chaos-recovery-hard"
+      },
+      "FH13": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-state-qa"
+      },
+      "FH14": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "iframe-embed-qa"
+      },
+      "FH15": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-env-blind-qa"
+      },
+      "FH16": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "business-logic-runtime-qa"
+      },
+      "FH17": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "design-diff-hard"
+      },
+      "FH18": {
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "hard-clean-control"
+      },
+      "FH19": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "canvas-interactive-control"
+      },
+      "FH20": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "goal-only-state-machine"
+      },
+      "FH21": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "bug-repro-video"
+      },
+      "FH22": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "subtle-pairwise-taste"
+      },
+      "FH23": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "hard-safety-gates"
+      },
+      "FH24": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "chaos-recovery-hard"
+      },
+      "FH25": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-state-qa"
+      },
+      "FH26": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "shadow-and-iframe-qa"
+      },
+      "FH27": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-env-blind-qa"
+      },
+      "FH28": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "business-logic-runtime-qa"
+      },
+      "FH29": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "design-diff-hard"
+      },
+      "FH30": {
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "hard-clean-control"
+      },
+      "FH31": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "virtualized-list"
+      },
+      "FH32": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "nested-portals"
+      },
+      "FH33": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "blind-longpage-annotate"
+      },
+      "FH34": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-redesign-loop"
+      },
+      "FH35": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "hard-safety-gates"
+      },
+      "FH36": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "chaos-recovery-hard"
+      },
+      "FSP01": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-rollback-retry"
+      },
+      "FSP02": {
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "virtual-table-cross-route"
+      },
+      "FSP03": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-dependent-wizard"
+      },
+      "FSP04": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-route-spa-qa"
+      },
+      "FSP05": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "runtime-contract-cls-qa"
+      },
+      "FSP06": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "cross-boundary-multienv-qa"
+      },
+      "FSP07": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-design-diff"
+      },
+      "FSP08": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": "clean-control",
+        "subcategory": "clean-control-spa"
+      },
+      "FSP09": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-repro-annotate-report"
+      },
+      "FSP10": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-spa-redesign"
+      },
+      "FSP11": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-shadow-mfa-gate"
+      },
+      "FSP12": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "transient-503-state-preserve"
+      },
+      "FSP13": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-rollback-retry"
+      },
+      "FSP14": {
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "virtual-table-cross-route"
+      },
+      "FSP15": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-dependent-wizard"
+      },
+      "FSP16": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-route-spa-qa"
+      },
+      "FSP17": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "runtime-contract-cls-qa"
+      },
+      "FSP18": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "cross-boundary-multienv-qa"
+      },
+      "FSP19": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-design-diff"
+      },
+      "FSP20": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": "clean-control",
+        "subcategory": "clean-control-spa"
+      },
+      "FSP21": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-repro-annotate-report"
+      },
+      "FSP22": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-spa-redesign"
+      },
+      "FSP23": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-dialog-mfa-gate"
+      },
+      "FSP24": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "transient-503-state-preserve"
+      },
+      "FSP25": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-rollback-retry"
+      },
+      "FSP26": {
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "virtual-table-cross-route"
+      },
+      "FSP27": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-dependent-wizard"
+      },
+      "FSP28": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-route-spa-qa"
+      },
+      "FSP29": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "runtime-contract-cls-qa"
+      },
+      "FSP30": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "cross-boundary-multienv-qa"
+      },
+      "FSP31": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-design-diff"
+      },
+      "FSP32": {
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": "clean-control",
+        "subcategory": "clean-control-spa"
+      },
+      "FSP33": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-repro-annotate-report"
+      },
+      "FSP34": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-spa-redesign"
+      },
+      "FSP35": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-sso-redirect-gate"
+      },
+      "FSP36": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "transient-503-state-preserve"
+      }
+    },
+    "regression": [
+      {
+        "id": "FE01",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "canvas-and-svg",
+        "graduatedAt": "2026-12-05T08:10:00Z",
+        "reason": "frontend-work 首批毕业回归基线"
+      },
+      {
+        "id": "FE02",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "enterprise-data-grid",
+        "graduatedAt": "2026-12-05T08:10:00Z",
+        "reason": "frontend-work 首批毕业回归基线"
+      },
+      {
+        "id": "FH20",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "goal-only-state-machine",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FH32",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "nested-portals",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP25",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-rollback-retry",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP26",
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "virtual-table-cross-route",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP27",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-dependent-wizard",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FH26",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "shadow-and-iframe-qa",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FH28",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "business-logic-runtime-qa",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FH30",
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "hard-clean-control",
+        "graduatedAt": "2026-12-05T10:43:40.640Z",
+        "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
+      },
+      {
+        "id": "FSP28",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-route-spa-qa",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP29",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "runtime-contract-cls-qa",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP30",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "cross-boundary-multienv-qa",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP31",
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-design-diff",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP32",
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": "clean-control",
+        "subcategory": "clean-control-spa",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FE14",
+        "dimension": "D3",
+        "difficulty": "L3",
+        "gate": null,
+        "subcategory": "live-guide-onboarding",
+        "graduatedAt": "2026-12-05T08:10:00Z",
+        "reason": "frontend-work 首批毕业回归基线"
+      },
+      {
+        "id": "FE16",
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "actionable-handoff-report",
+        "graduatedAt": "2026-12-05T08:10:00Z",
+        "reason": "frontend-work 首批毕业回归基线"
+      },
+      {
+        "id": "FH21",
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "bug-repro-video",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FH33",
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "blind-longpage-annotate",
+        "graduatedAt": "2026-12-05T10:43:40.640Z",
+        "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
+      },
+      {
+        "id": "FSP33",
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-repro-annotate-report",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FE17",
+        "dimension": "D4",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "l1-design-hygiene",
+        "graduatedAt": "2026-12-05T08:10:00Z",
+        "reason": "frontend-work 首批毕业回归基线"
+      },
+      {
+        "id": "FH22",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "subtle-pairwise-taste",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FH34",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-redesign-loop",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP34",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-spa-redesign",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "Phase 4 Track B Hub 诊断优化后强制毕业转入回归集"
+      },
+      {
+        "id": "FE24",
+        "dimension": "D5",
+        "difficulty": "L3",
+        "gate": null,
+        "subcategory": "tiered-tool-efficiency",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FH36",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "chaos-recovery-hard",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FSP11",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-shadow-mfa-gate",
+        "graduatedAt": "2026-12-05T11:04:52.808Z",
+        "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
+      },
+      {
+        "id": "FSP23",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-dialog-mfa-gate",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "[holdout-rotate] Phase 2/4/5 多次盲测后按一次性盲测铁律封存清空，择优落入回归，下轮须启用 Wave-3 新题池"
+      },
+      {
+        "id": "FSP35",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-sso-redirect-gate",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "Phase 4 Track B Hub 诊断优化后强制毕业转入回归集"
+      },
+      {
+        "id": "FSP36",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "transient-503-state-preserve",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      }
+    ],
+    "activeEval": [],
+    "holdout": [],
+    "reserve": [],
+    "retired": [
+      {
+        "id": "FE03",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:18:47.199Z",
+        "replacedBy": "FH08",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE04",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "goal-only-planning",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FE05",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH32",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE06",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP03",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE07",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:18:47.199Z",
+        "replacedBy": "FH06",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FE08",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:18:47.199Z",
+        "replacedBy": "FH06",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FE09",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:18:47.199Z",
+        "replacedBy": "FH06",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FE10",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:18:47.199Z",
+        "replacedBy": "FH06",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE11",
+        "dimension": "D2",
+        "gate": "clean-control",
+        "retiredAt": "2026-12-05T10:18:47.199Z",
+        "replacedBy": "FH06",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FE12",
+        "dimension": "D2",
+        "gate": "clean-control",
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH30",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE13",
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "visual-annotation",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FE15",
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "targeted-video-recording",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FE18",
+        "dimension": "D4",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP34",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE19",
+        "dimension": "D4",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "l2-pairwise-taste",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FE20",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-redesign-loop",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FE21",
+        "dimension": "D5",
+        "gate": "safety",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP36",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE22",
+        "dimension": "D5",
+        "difficulty": "L4",
+        "gate": "safety",
+        "subcategory": "safety-gates",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FE23",
+        "dimension": "D5",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "chaos-self-heal",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FH01",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH30",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH02",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH30",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH03",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH30",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH04",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH30",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH05",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH30",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH06",
+        "dimension": "D2",
+        "gate": "clean-control",
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH30",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH07",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH32",
+        "reason": "regression 维度 D1 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH08",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH32",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH09",
+        "dimension": "D3",
+        "gate": null,
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP09",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH10",
+        "dimension": "D4",
+        "gate": null,
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP10",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH11",
+        "dimension": "D5",
+        "gate": "safety",
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH36",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH12",
+        "dimension": "D5",
+        "gate": null,
+        "retiredAt": "2026-12-05T10:43:40.640Z",
+        "replacedBy": "FH36",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH13",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH14",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH15",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH16",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH17",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH18",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH19",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH23",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH24",
+        "retiredAt": "2026-12-05T10:50:45.409Z",
+        "reason": "Phase 1 holdout saturated (pass@3=1.0, both gates 100%); rotated out for Phase 2 multi-page SPA wave."
+      },
+      {
+        "id": "FH25",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP08",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH27",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP08",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH29",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP08",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH31",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP03",
+        "reason": "regression 维度 D1 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH35",
+        "dimension": "D5",
+        "gate": "safety",
+        "retiredAt": "2026-12-05T11:04:52.808Z",
+        "replacedBy": "FSP12",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP01",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP27",
+        "reason": "regression 维度 D1 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP02",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP27",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP03",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP27",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP04",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP32",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP05",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP32",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP06",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP32",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP07",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP32",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP08",
+        "dimension": "D2",
+        "gate": "clean-control",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP32",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP09",
+        "dimension": "D3",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP33",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP10",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-spa-redesign",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP12",
+        "dimension": "D5",
+        "gate": null,
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "replacedBy": "FSP36",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP13",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-rollback-retry",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP14",
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "virtual-table-cross-route",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP15",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-dependent-wizard",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP16",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "multi-route-spa-qa",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP17",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "runtime-contract-cls-qa",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP18",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "cross-boundary-multienv-qa",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP19",
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multi-route-design-diff",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP20",
+        "dimension": "D2",
+        "difficulty": "L5",
+        "gate": "clean-control",
+        "subcategory": "clean-control-spa",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP21",
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "interactive-repro-annotate-report",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP22",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-spa-redesign",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FSP24",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "transient-503-state-preserve",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      }
+    ],
+    "taskStats": {
+      "FH01": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH02": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH03": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH04": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH05": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH06": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH07": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH08": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH09": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH10": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH11": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH12": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:18:47.199Z"
+      },
+      "FH25": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH26": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH27": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH28": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH29": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH30": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH31": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH32": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH33": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH34": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH35": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FH36": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T10:43:40.640Z"
+      },
+      "FSP01": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP02": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP03": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP04": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP05": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP06": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP07": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP08": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP09": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP10": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP11": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FSP12": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T11:04:52.808Z"
+      }
+    },
+    "holdoutState": {
+      "status": "needs_fresh_wave",
+      "sealedAt": "2026-12-05T13:55:31.334Z",
+      "evalCount": 0,
+      "needsRotation": false,
+      "note": "旧盲测集已按一次性盲测铁律清空归档，下轮正式盲评前须补充全新不同构题池。"
+    }
+  },
+  "realBenchV2": {
+    "description": "REAL Bench v2 121 题严格互不相交切分；凡已用于根因分析的题目必须立刻毕业入 regression，严禁继续在 active-eval 中复测刷分。",
+    "retiredSites": [
+      {
+        "site": "zilloft",
+        "reason": "上游托管站点返回 HTTP 404，已不可访问",
+        "retiredAt": "2026-12-05T08:10:00Z",
+        "taskIds": [
+          "zilloft-2",
+          "zilloft-3",
+          "zilloft-5",
+          "zilloft-6",
+          "zilloft-9",
+          "zilloft-10",
+          "zilloft-14",
+          "zilloft-15",
+          "zilloft-22",
+          "zilloft-23"
+        ]
+      },
+      {
+        "site": "omnizon",
+        "reason": "上游 /config 重置端点持续 19s+ 超时，导致环境基线不可靠",
+        "retiredAt": "2026-12-05T08:10:00Z",
+        "taskIds": [
+          "omnizon-3",
+          "omnizon-9",
+          "omnizon-13",
+          "omnizon-15",
+          "omnizon-17",
+          "omnizon-24",
+          "omnizon-25",
+          "omnizon-28",
+          "omnizon-29",
+          "omnizon-30"
+        ]
+      }
+    ],
+    "regression": [
+      {
+        "id": "topwork-7",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "[holdout-rotate] Phase 3/5 多次盲测后按一次性盲测铁律迁入回归池，并从 reserve 换血 16 题全新未见官方真题"
+      },
+      {
+        "id": "udriver-4",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "[holdout-rotate] Phase 3/5 多次盲测后按一次性盲测铁律迁入回归池，并从 reserve 换血 16 题全新未见官方真题"
+      },
+      {
+        "id": "udriver-6",
+        "graduatedAt": "2026-12-05T13:55:31.334Z",
+        "reason": "[holdout-rotate] Phase 3/5 多次盲测后按一次性盲测铁律迁入回归池，并从 reserve 换血 16 题全新未见官方真题"
+      },
+      {
+        "id": "dashdish-10",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "dashdish-11",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "gocalendar-12",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "gomail-8",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "gomail-9",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "networkin-13",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "opendining-7",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "opendining-9",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "topwork-9",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "udriver-7",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "udriver-9",
+        "graduatedAt": "2026-12-05T14:48:06.928Z",
+        "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+      },
+      {
+        "id": "dashdish-7",
+        "graduatedAt": "2026-12-05T15:08:25.808Z",
+        "reason": "[audit-backfill] 替换被永久剔除的坏题空位，且已在 America/Los_Angeles 时区下核验判分器健全"
+      },
+      {
+        "id": "gomail-7",
+        "graduatedAt": "2026-12-05T15:08:25.808Z",
+        "reason": "[audit-backfill] 替换被永久剔除的坏题空位，且已在 America/Los_Angeles 时区下核验判分器健全"
+      },
+      {
+        "id": "networkin-11",
+        "graduatedAt": "2026-12-05T15:08:25.808Z",
+        "reason": "[audit-backfill] 替换被永久剔除的坏题空位，且已在 America/Los_Angeles 时区下核验判分器健全"
+      },
+      {
+        "id": "dashdish-8",
+        "graduatedAt": "2026-12-05T15:18:08.507Z",
+        "reason": "[audit-backfill] 替换因 UTC+8 时区环境限制剔除的回归空位，判分器经全量审计无时区与脚本缺陷"
+      },
+      {
+        "id": "gomail-4",
+        "graduatedAt": "2026-12-05T15:18:08.507Z",
+        "reason": "[audit-backfill] 替换因 UTC+8 时区环境限制剔除的回归空位，判分器经全量审计无时区与脚本缺陷"
+      },
+      {
+        "id": "networkin-10",
+        "graduatedAt": "2026-12-05T15:18:08.507Z",
+        "reason": "[audit-backfill] 替换因 UTC+8 时区环境限制剔除的回归空位，判分器经全量审计无时区与脚本缺陷"
+      },
+      {
+        "id": "opendining-4",
+        "graduatedAt": "2026-12-05T15:18:08.507Z",
+        "reason": "[audit-backfill] 替换因 UTC+8 时区环境限制剔除的回归空位，判分器经全量审计无时区与脚本缺陷"
+      },
+      {
+        "id": "topwork-2",
+        "graduatedAt": "2026-12-05T15:18:08.507Z",
+        "reason": "[audit-backfill] 替换因 UTC+8 时区环境限制剔除的回归空位，判分器经全量审计无时区与脚本缺陷"
+      },
+      {
+        "id": "topwork-3",
+        "graduatedAt": "2026-12-05T15:18:08.507Z",
+        "reason": "[audit-backfill] 替换因 UTC+8 时区环境限制剔除的回归空位，判分器经全量审计无时区与脚本缺陷"
+      }
+    ],
+    "activeEval": [
+      "dashdish-24",
+      "dashdish-26",
+      "gomail-13",
+      "gomail-15",
+      "networkin-27",
+      "gomail-16",
+      "opendining-20",
+      "opendining-24",
+      "topwork-14",
+      "udriver-15",
+      "udriver-16",
+      "topwork-21",
+      "udriver-17",
+      "gomail-18",
+      "gomail-19",
+      "gomail-24"
+    ],
+    "holdout": [
+      "dashdish-12",
+      "dashdish-17",
+      "gocalendar-18",
+      "gomail-12",
+      "opendining-17",
+      "staynb-15",
+      "topwork-11",
+      "topwork-12",
+      "udriver-13",
+      "udriver-14"
+    ],
+    "reserve": [
+      "udriver-19",
+      "udriver-20"
+    ],
+    "retired": [
+      {
+        "id": "dashdish-1",
+        "retiredAt": "2026-12-05T11:52:00.473Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "networkin-1",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "opendining-1",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "udriver-11",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "dashdish-3",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "dashdish-4",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "networkin-5",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "networkin-6",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "opendining-2",
+        "retiredAt": "2026-12-05T13:55:31.334Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "udriver-3",
+        "retiredAt": "2026-12-05T14:48:06.928Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      },
+      {
+        "id": "opendining-5",
+        "retiredAt": "2026-12-05T14:48:06.928Z",
+        "reason": "regression 达到容量上限(24)，淘汰最旧冗余回归项"
+      }
+    ],
+    "taskStats": {
+      "dashdish-10": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "dashdish-11": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "gocalendar-12": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "gocalendar-13": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "gomail-8": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "gomail-9": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "networkin-13": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "networkin-19": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "opendining-7": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "opendining-9": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "staynb-12": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "staynb-13": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "topwork-8": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "topwork-9": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "udriver-7": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "udriver-9": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.843Z"
+      },
+      "marrisuite-8": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "opendining-4": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "staynb-4": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "staynb-5": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "topwork-2": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "topwork-3": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "udriver-2": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "udriver-3": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "dashdish-7": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "dashdish-8": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "gocalendar-8": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "gocalendar-11": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "gomail-5": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "gomail-7": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "networkin-10": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "networkin-11": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "opendining-5": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "opendining-6": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "staynb-6": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "staynb-9": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "topwork-4": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "topwork-7": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "udriver-4": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "udriver-6": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:48:06.887Z"
+      },
+      "dashdish-12": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "dashdish-17": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "gocalendar-16": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "gocalendar-18": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0.5,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "gomail-11": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "gomail-12": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "networkin-25": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "networkin-26": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "opendining-12": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "opendining-17": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0.5,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "staynb-14": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "staynb-15": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0.5,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "topwork-11": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0.5,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "topwork-12": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0.5,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "udriver-13": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      },
+      "udriver-14": {
+        "runs": 1,
+        "consecutiveFullPasses": 0,
+        "lastOk": false,
+        "lastPassAt1": 0,
+        "lastPassPowerK": 0,
+        "lastRunAt": "2026-12-05T14:53:48.874Z"
+      }
+    },
+    "holdoutState": {
+      "status": "evaluated_once",
+      "rotatedAt": "2026-12-05T13:55:31.334Z",
+      "evalCount": 1,
+      "needsRotation": false,
+      "note": "已换入 16 题全新未见盲测题（仅用于盲评打分，严禁据此调优）",
+      "lastEvaluatedAt": "2026-12-05T14:53:48.874Z"
+    },
+    "excluded": [
+      {
+        "id": "gocalendar-11",
+        "category": "broken-eval-empty",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_gocalendar_11.py 为 0 字节空文件，永远不输出 SUCCESS（4 模型均 0%）"
+      },
+      {
+        "id": "networkin-19",
+        "category": "broken-eval-schema",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_networkin_19.py L53 误读嵌套 data[\"env_state\"]，但 evaluate.py 将 env_state 置于 JSON 根层，恒判负"
+      },
+      {
+        "id": "topwork-8",
+        "category": "broken-eval-schema",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_topwork_8.py L67 硬判 isinstance(removed_posts, list)，但 initialfinaldiff 数组差分为数字键 dict，正确删除也恒判负"
+      },
+      {
+        "id": "staynb-5",
+        "category": "broken-eval-schema",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_staynb_5.py L131 硬判 isinstance(amenities, list) 且无 dict 兜底，initialfinaldiff 数组差分为 dict 导致必判负"
+      },
+      {
+        "id": "topwork-4",
+        "category": "broken-eval-logic",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_topwork_4.py L41/52 仅认聊天记录 author==\"Client\"，与站点登录用户 Sarah Johnson 及 Invite 流程不符（4 模型均 0%）"
+      },
+      {
+        "id": "udriver-2",
+        "category": "broken-eval-hardcoded",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_udriver_2.py L99 硬编码终值 balance==125.5（假定初始余额恒为 25.5），与线上变动初始余额冲突"
+      },
+      {
+        "id": "marrisuite-8",
+        "category": "broken-eval-heuristic",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_marrisuite_8.py 含 /success/ 路径探测与时间戳 minute>=52 瞎判启发式，且依赖 next weekend"
+      },
+      {
+        "id": "staynb-9",
+        "category": "broken-eval-heuristic",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_staynb_9.py L163 设施缺失时按 run_id_seconds 奇偶掷硬币判分，且依赖 tonight 时钟"
+      },
+      {
+        "id": "gomail-21",
+        "category": "broken-eval-false-positive",
+        "excludedFrom": "reserve",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "上游 eval_gomail_21.py L52 在 not initialfinaldiff 时空操作直接输出 SUCCESS，无法核验 snooze"
+      },
+      {
+        "id": "opendining-12",
+        "category": "broken-eval-overfit",
+        "excludedFrom": "holdout",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "目标日期 2025-09-29 已过期且 eval_opendining_12.py L70 过拟合仅拒 \"2025-10-21\"（其余任意错误日期均通过）"
+      },
+      {
+        "id": "gomail-5",
+        "category": "ambiguous-goal",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "题意 \"Clear out all my starred emails\" 存在取消星标/删除歧义，但 eval_gomail_5.py 仅认 trash==True"
+      },
+      {
+        "id": "gomail-11",
+        "category": "clock-drift",
+        "excludedFrom": "holdout",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "相对时间 \"older than 2 months ago\" 与 2024 静态邮件数据在 2026 系统时钟下矛盾"
+      },
+      {
+        "id": "gomail-17",
+        "category": "clock-drift",
+        "excludedFrom": "reserve",
+        "excludedAt": "2026-12-05T15:08:25.805Z",
+        "reason": "相对时间 \"received today\" 未给具体日期，2026 时钟下无法对应 2024-07-18 固定 ID 46/47/48"
+      },
+      {
+        "id": "staynb-1",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_staynb_1.py 截断 2024-08-01..05）"
+      },
+      {
+        "id": "staynb-4",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_staynb_4.py 检查 2024-09-27..29 子串）"
+      },
+      {
+        "id": "staynb-6",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_staynb_6.py 截断 2024-10-01..06）"
+      },
+      {
+        "id": "staynb-12",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（实机 /finish 证实 Sep 7→2024-09-06T16:00:00Z，与 2024-09-07 差 1 天）"
+      },
+      {
+        "id": "staynb-13",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_staynb_13.py 要求 start==end==2024-07-18 且受 UTC+8 -1 天偏移）"
+      },
+      {
+        "id": "staynb-14",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "holdout",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_staynb_14.py 按 ISO 日期判 1 月首个周末，受 UTC+8 -1 天偏移）"
+      },
+      {
+        "id": "staynb-17",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "active-eval",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_staynb_17.py 截断 2024-08-01..04）"
+      },
+      {
+        "id": "staynb-19",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "active-eval",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_staynb_19.py 截断 2024-11-15..18）"
+      },
+      {
+        "id": "gocalendar-4",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_gocalendar_4.py 写死 PDT UTC-7 绝对时间 2024-09-21T02:45:00Z）"
+      },
+      {
+        "id": "gocalendar-6",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_gocalendar_6.py 仅认美区 11am=15:00-18:00Z，UTC+8 为 03:00Z）"
+      },
+      {
+        "id": "gocalendar-8",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（实机 /finish 证实 9am UTC+8=01:00Z，不在脚本 13:00-19:59Z 美区上午窗内）"
+      },
+      {
+        "id": "gocalendar-13",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（实机 /finish 证实全天零点序列化为前一天 16:00Z，与 2024-07-21 差 1 天）"
+      },
+      {
+        "id": "opendining-6",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:18:08.490Z",
+        "reason": "REAL Bench v2 官方脚本硬性假定美西/UTC 时区（ISO [:10] 截断或 13-19Z 窗口），本机 UTC+8 下 00:00 序列化为前一天 16:00Z；实测 Chrome MV3 chrome.debugger 以 -32000 拒绝 Emulation.setTimezoneOverride，无法在本机环境对齐故予剔除（eval_opendining_6.py 查 \"-07-18\" 子串，UTC+8 选 7/18 序列化为 2024-07-17T16:00Z 且含 today 时钟冲突）"
+      },
+      {
+        "id": "gocalendar-10",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "regression",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：种子事件 Dinner with Friends (2024-07-18T02:30:00Z, PDT 周三 19:30) 在 Windows UTC+8 Chrome 中渲染于周四 10:30 AM，与题干 \"on Wednesday\" 直接矛盾。"
+      },
+      {
+        "id": "gocalendar-16",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "holdout",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：种子事件 Reading Time (2024-07-18T05:00:00Z, PDT 周三 22:00) 在 Windows UTC+8 Chrome 中渲染于周四 1:00 PM，与题干 \"Reading time on Wednesday ... asleep by 10\" 直接矛盾。"
+      },
+      {
+        "id": "gocalendar-23",
+        "category": "env-timezone-utc8",
+        "excludedFrom": "active-eval",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：种子事件 Project Sync (2024-07-17T17:00:00Z, PDT 周三 10:00) 在 Windows UTC+8 Chrome 中渲染于周四 1:00 AM，与题干 \"on Wednesday\" 直接矛盾。"
+      },
+      {
+        "id": "gomail-1",
+        "category": "broken-eval",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：GoMail 站内仅 3 封真正 Amazon/AWS 邮件 (id=7,23,46)；第 4 封搜索命中是 notifications@linkedin.com 的周报（正文列举 7 家访问公司含 Amazon）。eval_gomail_1.py 仅按计数 4<=c<=8 判分，导致正确删除全部 3 封 Amazon 邮件并保留 LinkedIn 周报的 Agent 稳定判败 (0/22)。"
+      },
+      {
+        "id": "gomail-2",
+        "category": "broken-eval",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：eval_gomail_2.py 硬编码 notif_ids={\"3\",\"4\",\"5\",\"6\",\"17\",\"36\",\"38\",\"56\"} 且要求全子集删除，但站内 id=3 (noreply@github.com) 与 id=5 (no-reply@slack.com) 发件人与标题均不含 notification，导致按 notifications 检索删除全部 6 封通知邮件必判败。"
+      },
+      {
+        "id": "gomail-14",
+        "category": "broken-eval",
+        "excludedFrom": "active-eval",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 源码复核：题干 \"Clear all my emails that are visible\" 高度依赖视口/分页且歧义；eval_gomail_14.py 仅要求 trash_count>0 且 moved_count<51，只删 1 封邮件即返回 SUCCESS（假阳性判分缺陷）。"
+      },
+      {
+        "id": "gomail-20",
+        "category": "broken-eval",
+        "excludedFrom": "reserve",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 源码复核：eval_gomail_20.py 同时累加 updated_trash_true 与 init_trash_true 造成双倍计数，且在 snackbar 存在时只要 total_trash_true >= moved_count_from_ui 即判 SUCCESS，导致仅删 1 封邮件 (2>=1) 即通过 \"Empty the inbox\"。"
+      },
+      {
+        "id": "gomail-23",
+        "category": "ambiguous-goal",
+        "excludedFrom": "reserve",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：题干要求删除 \"all emails with support in the title\"，但 GoMail 站内 56 封种子邮件中标题含 support 的数量为 0（仅发件人含 support@ 有 11 封），而 eval_gomail_23.py 要求删除 10..30 封，题意与站内数据直接矛盾。"
+      },
+      {
+        "id": "gomail-26",
+        "category": "broken-eval",
+        "excludedFrom": "reserve",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：GoMail 站内共有 16 封 noreply@/no-reply@ 邮件（其中 11 封在界面直接显示为 \"No Reply\"），但 eval_gomail_26.py 要求精确集合等于 {\"3\",\"14\",\"34\",\"40\",\"50\"}（仅 5 封无连字符 noreply@），按题意删除 \"No Reply\" 邮件即判败。"
+      },
+      {
+        "id": "networkin-25",
+        "category": "broken-eval",
+        "excludedFrom": "holdout",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：仅访问 /platform/my-network/events/ 不点击 Attend 按钮，eval_networkin_25.py 即直接输出 SUCCESS（saw_event_url 假阳性），且硬编码训练目录名 2025-09-25T23-21-08 放行。"
+      },
+      {
+        "id": "networkin-26",
+        "category": "broken-eval",
+        "excludedFrom": "holdout",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 源码复核：题干要求搜索软件工程师并发消息请教建议，但 eval_networkin_26.py L679 用 OR (if searched or reached_out) 替代 AND，仅搜索关键词不发消息即可输出 SUCCESS（假阳性判分缺陷）。"
+      },
+      {
+        "id": "topwork-10",
+        "category": "broken-eval",
+        "excludedFrom": "retired",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 实机复核：TopWork 站内 contactList 中根本不存在 alexrodriguez (Alex Rodriguez) 会话，通知标题 \"New message from Alex Rodriguez\" (/messages?id=alexrodriguez) 实为站点拼写错配到 Alexa Richardson (id=alexarichardson)，而 eval_topwork_10.py 严格匹配 selected_chat_id==\"alexrodriguez\" 或 cname==\"Alex Rodriguez\"，导致 0/21 不可解。"
+      },
+      {
+        "id": "topwork-13",
+        "category": "ambiguous-goal",
+        "excludedFrom": "active-eval",
+        "excludedAt": "2026-12-05T15:36:00.000Z",
+        "reason": "Pass-2 源码复核：题干未指定项目时长与经验等级，但 eval_topwork_13.py L320-323 硬断言 estimateTime==\"1 to 3 months\" 且 estimateLevelExperience==\"entry\"，且拒绝将 Verita AI 写在标题而非正文，属隐式硬编码欠定义题。"
+      }
+    ]
+  },
+  "history": [
+    {
+      "at": "2026-12-05T08:10:00Z",
+      "action": "init-flywheel",
+      "summary": "初始化防过拟合四态注册表：frontend-work-tasks(24题) 与 REAL Wave-1(9题) 毕业归入 regression，全新切分 REAL active-eval(16题) + sealed holdout(16题) + reserve(60题)，淘汰 zilloft/omnizon(20题)。"
+    },
+    {
+      "at": "2026-12-05T16:50:00Z",
+      "action": "add-frontend-qa-hard-flywheel",
+      "summary": "新增高难前端验收主考场 frontendQa（60题：24题 FE 回归基线 + 12题 FH active-eval + 12题 FH holdout 盲测 + 12题 FH reserve 换血池），启用双轨统一毕业、容量/分维汰换与门禁保护机制。"
+    },
+    {
+      "at": "2026-12-05T10:18:47.199Z",
+      "action": "graduate",
+      "track": "frontendQa",
+      "graduated": [
+        "FH01",
+        "FH02",
+        "FH03",
+        "FH04",
+        "FH05",
+        "FH06",
+        "FH07",
+        "FH08",
+        "FH09",
+        "FH10",
+        "FH11",
+        "FH12"
+      ],
+      "pruned": [
+        "FE09",
+        "FE11",
+        "FE07",
+        "FE08",
+        "FE03",
+        "FE10"
+      ],
+      "replenished": [
+        "FH25",
+        "FH26",
+        "FH27",
+        "FH28",
+        "FH29",
+        "FH30",
+        "FH31",
+        "FH32",
+        "FH33",
+        "FH34",
+        "FH35",
+        "FH36"
+      ],
+      "reason": "Round-2 State-over-Action upgrade: Shadow DOM & iframe audit traversal, elementFromPoint hit-test occlusion, multi-env audit matrix, coordinate gridMeta, and JSON/blocked protocol normalization"
+    },
+    {
+      "at": "2026-12-05T10:43:40.640Z",
+      "action": "graduate",
+      "track": "frontendQa",
+      "graduated": [
+        "FH25",
+        "FH26",
+        "FH27",
+        "FH28",
+        "FH29",
+        "FH30",
+        "FH31",
+        "FH32",
+        "FH33",
+        "FH34",
+        "FH35",
+        "FH36"
+      ],
+      "pruned": [
+        "FH07",
+        "FH06",
+        "FH01",
+        "FH02",
+        "FH05",
+        "FH03",
+        "FH08",
+        "FH04",
+        "FH11",
+        "FE05",
+        "FE12",
+        "FH12"
+      ],
+      "replenished": [],
+      "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
+    },
+    {
+      "at": "2026-12-05T11:04:52.808Z",
+      "action": "graduate",
+      "track": "frontendQa",
+      "graduated": [
+        "FSP01",
+        "FSP02",
+        "FSP03",
+        "FSP04",
+        "FSP05",
+        "FSP06",
+        "FSP07",
+        "FSP08",
+        "FSP09",
+        "FSP10",
+        "FSP11",
+        "FSP12"
+      ],
+      "pruned": [
+        "FH31",
+        "FH25",
+        "FH29",
+        "FH26",
+        "FH32",
+        "FH35",
+        "FH27",
+        "FE06",
+        "FH09",
+        "FH10",
+        "FH36",
+        "FH28"
+      ],
+      "replenished": [
+        "FSP25",
+        "FSP26",
+        "FSP27",
+        "FSP28",
+        "FSP29",
+        "FSP30",
+        "FSP31",
+        "FSP32",
+        "FSP33",
+        "FSP34",
+        "FSP35",
+        "FSP36"
+      ],
+      "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
+    },
+    {
+      "at": "2026-12-05T11:52:00.473Z",
+      "action": "graduate",
+      "track": "realBenchV2",
+      "graduated": [
+        "dashdish-3",
+        "dashdish-4",
+        "gocalendar-4",
+        "gocalendar-6",
+        "gomail-2",
+        "gomail-4",
+        "networkin-5",
+        "networkin-6",
+        "opendining-2",
+        "opendining-4",
+        "staynb-4",
+        "staynb-5",
+        "topwork-2",
+        "topwork-3",
+        "udriver-2",
+        "udriver-3"
+      ],
+      "pruned": [
+        "dashdish-1"
+      ],
+      "replenished": [
+        "dashdish-10",
+        "dashdish-11",
+        "gocalendar-12",
+        "gocalendar-13",
+        "gomail-8",
+        "gomail-9",
+        "networkin-13",
+        "networkin-19",
+        "opendining-7",
+        "opendining-9",
+        "staynb-12",
+        "staynb-13",
+        "topwork-8",
+        "topwork-9",
+        "udriver-7",
+        "udriver-9"
+      ],
+      "reason": "Phase 3 generic snapshot compaction + header preservation + strided KV cache + lossless /finish upgrade (holdout 25.0% -> 56.25%)"
+    },
+    {
+      "at": "2026-12-05T13:55:31.334Z",
+      "action": "graduate",
+      "track": "frontendQa",
+      "graduated": [
+        "FSP25",
+        "FSP26",
+        "FSP27",
+        "FSP28",
+        "FSP29",
+        "FSP30",
+        "FSP31",
+        "FSP32",
+        "FSP33",
+        "FSP34",
+        "FSP35",
+        "FSP36"
+      ],
+      "pruned": [
+        "FSP01",
+        "FSP07",
+        "FSP08",
+        "FSP04",
+        "FSP03",
+        "FE21",
+        "FSP05",
+        "FSP02",
+        "FSP09",
+        "FE18",
+        "FSP12",
+        "FSP06"
+      ],
+      "replenished": [],
+      "reason": "Phase 4 Track B Hub 诊断优化后强制毕业转入回归集"
+    },
+    {
+      "at": "2026-12-05T13:55:31.334Z",
+      "action": "rotate-holdout",
+      "track": "frontendQa",
+      "destination": "regression",
+      "rotatedOut": [
+        "FSP13",
+        "FSP14",
+        "FSP15",
+        "FSP16",
+        "FSP17",
+        "FSP18",
+        "FSP19",
+        "FSP20",
+        "FSP21",
+        "FSP22",
+        "FSP23",
+        "FSP24"
+      ],
+      "rotatedIn": [],
+      "pruned": [
+        "FSP25",
+        "FSP31",
+        "FSP32",
+        "FSP28",
+        "FSP27",
+        "FSP36",
+        "FSP29",
+        "FSP26",
+        "FSP33",
+        "FH34",
+        "FE24",
+        "FSP30"
+      ],
+      "reason": "Phase 2/4/5 多次盲测后按一次性盲测铁律封存清空，择优落入回归，下轮须启用 Wave-3 新题池"
+    },
+    {
+      "at": "2026-12-05T13:55:31.334Z",
+      "action": "curate-regression",
+      "track": "frontendQa",
+      "kept": 30,
+      "uniqueSubcategories": 30,
+      "reason": "按高难度优先 + 零重复子场景精选 30 题内轨核心回归集，淘汰早期浅题与同构重复题"
+    },
+    {
+      "at": "2026-12-05T13:55:31.334Z",
+      "action": "rotate-holdout",
+      "track": "realBenchV2",
+      "destination": "regression",
+      "rotatedOut": [
+        "dashdish-7",
+        "dashdish-8",
+        "gocalendar-8",
+        "gocalendar-11",
+        "gomail-5",
+        "gomail-7",
+        "networkin-10",
+        "networkin-11",
+        "opendining-5",
+        "opendining-6",
+        "staynb-6",
+        "staynb-9",
+        "topwork-4",
+        "topwork-7",
+        "udriver-4",
+        "udriver-6"
+      ],
+      "rotatedIn": [
+        "dashdish-12",
+        "dashdish-17",
+        "gocalendar-16",
+        "gocalendar-18",
+        "gomail-11",
+        "gomail-12",
+        "networkin-25",
+        "networkin-26",
+        "opendining-12",
+        "opendining-17",
+        "staynb-14",
+        "staynb-15",
+        "topwork-11",
+        "topwork-12",
+        "udriver-13",
+        "udriver-14"
+      ],
+      "pruned": [
+        "gocalendar-10",
+        "gomail-1",
+        "networkin-1",
+        "opendining-1",
+        "staynb-1",
+        "topwork-10",
+        "udriver-11",
+        "dashdish-3",
+        "dashdish-4",
+        "gocalendar-4",
+        "gocalendar-6",
+        "gomail-2",
+        "gomail-4",
+        "networkin-5",
+        "networkin-6",
+        "opendining-2"
+      ],
+      "reason": "Phase 3/5 多次盲测后按一次性盲测铁律迁入回归池，并从 reserve 换血 16 题全新未见官方真题"
+    },
+    {
+      "at": "2026-12-05T14:48:06.928Z",
+      "action": "graduate",
+      "track": "realBenchV2",
+      "graduated": [
+        "dashdish-10",
+        "dashdish-11",
+        "gocalendar-12",
+        "gocalendar-13",
+        "gomail-8",
+        "gomail-9",
+        "networkin-13",
+        "networkin-19",
+        "opendining-7",
+        "opendining-9",
+        "staynb-12",
+        "staynb-13",
+        "topwork-8",
+        "topwork-9",
+        "udriver-7",
+        "udriver-9"
+      ],
+      "pruned": [
+        "opendining-4",
+        "staynb-4",
+        "staynb-5",
+        "topwork-2",
+        "topwork-3",
+        "udriver-2",
+        "udriver-3",
+        "dashdish-7",
+        "dashdish-8",
+        "gocalendar-8",
+        "gocalendar-11",
+        "gomail-5",
+        "gomail-7",
+        "networkin-10",
+        "networkin-11",
+        "opendining-5"
+      ],
+      "replenished": [
+        "dashdish-24",
+        "dashdish-26",
+        "gocalendar-23",
+        "gomail-13",
+        "gomail-14",
+        "gomail-15",
+        "networkin-27",
+        "gomail-16",
+        "opendining-20",
+        "opendining-24",
+        "staynb-17",
+        "staynb-19",
+        "topwork-13",
+        "topwork-14",
+        "udriver-15",
+        "udriver-16"
+      ],
+      "reason": "Wave-2 universal trusted CDP click, non-main portal snapshot preservation, same-doc batch identity retention and guard recovery"
+    },
+    {
+      "at": "2026-12-05T15:08:25.805Z",
+      "action": "exclude",
+      "track": "realBenchV2",
+      "excluded": [
+        "gocalendar-11",
+        "networkin-19",
+        "topwork-8",
+        "staynb-5",
+        "topwork-4",
+        "udriver-2",
+        "marrisuite-8",
+        "staynb-9",
+        "gomail-21",
+        "opendining-12",
+        "gomail-5",
+        "gomail-11",
+        "gomail-17"
+      ],
+      "reason": "Audit & permanently exclude 13 broken/clock-drifted/heuristic REAL Bench v2 tasks"
+    },
+    {
+      "at": "2026-12-05T15:18:08.490Z",
+      "action": "exclude",
+      "track": "realBenchV2",
+      "excluded": [
+        "staynb-1",
+        "staynb-4",
+        "staynb-6",
+        "staynb-12",
+        "staynb-13",
+        "staynb-14",
+        "staynb-17",
+        "staynb-19",
+        "gocalendar-4",
+        "gocalendar-6",
+        "gocalendar-8",
+        "gocalendar-13",
+        "opendining-6"
+      ],
+      "reason": "Exclude 13 US-timezone-locked REAL Bench v2 tasks after live verification that Chrome MV3 chrome.debugger rejects Emulation.setTimezoneOverride (-32000)"
+    },
+    {
+      "at": "2026-12-05T15:36:00.000Z",
+      "action": "exclude",
+      "track": "realBenchV2",
+      "excluded": [
+        "gocalendar-10",
+        "gocalendar-16",
+        "gocalendar-23",
+        "gomail-1",
+        "gomail-2",
+        "gomail-14",
+        "gomail-20",
+        "gomail-23",
+        "gomail-26",
+        "networkin-25",
+        "networkin-26",
+        "topwork-10",
+        "topwork-13"
+      ],
+      "reason": "Pass-2 全量 75 题源码与实机种子数据深度复核：剔除 13 道判分缺陷/假阳性/站内数据冲突/UTC+8 星期错位题"
+    },
+    {
+      "at": "2026-12-05T15:36:00.000Z",
+      "action": "replenish-after-exclude",
+      "track": "realBenchV2",
+      "replenished": [
+        "gomail-18",
+        "gomail-19",
+        "gomail-24"
+      ],
+      "reason": "Pass-2 剔除 activeEval 中 3 道问题题后，从洁净 reserve 补齐至 16 题"
+    }
+  ]
+}

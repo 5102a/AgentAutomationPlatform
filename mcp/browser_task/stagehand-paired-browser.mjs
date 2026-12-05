@@ -14,10 +14,19 @@ import {
   renderAnnotationsInPage,
 } from './annotate.mjs';
 import { browserBatchSteps, runBrowserBatch } from './browser-batch.mjs';
+import {
+  COORD_GRID_CONTAINER_ID,
+  capturePageStateTelemetryInPage,
+  clearCoordinateGridInPage,
+  formatStateDeltaBanner,
+  renderCoordinateGridInPage,
+  runMultiEnvFrontendAudit,
+} from './frontend-audit.mjs';
 import { GUIDE_CONTAINER_ID, clearGuideInPage } from './guide-overlay.mjs';
 import { registerPairedDevtoolsTool } from './paired-devtools.mjs';
 import { narratePairedAction, registerPairedGuideTool } from './paired-guide.mjs';
 import { createPairedRecordingController, registerPairedRecordingTool } from './paired-recording.mjs';
+import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
 import { fetchPairedDownload, formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedDownload, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
@@ -25,6 +34,16 @@ import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal
 import { showBrowserAction } from './stagehand/facade/action-visual.js';
 import { normalizeSnapshotId, RefActionSchema } from './stagehand/facade/contract.js';
 import { browserTargetIdentity, guardedSnapshotAction, targetXPath } from './stagehand/facade/target-identity.js';
+
+function isSameDocumentUrl(before, after) {
+  try {
+    const a = new URL(before);
+    const b = new URL(after);
+    return a.origin === b.origin && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
+  } catch {
+    return before === after;
+  }
+}
 
 export async function capturePairedScreenshot(page, params, assist = true) {
   const capture = () => page.sendCDP('Page.captureScreenshot', {
@@ -48,8 +67,9 @@ export async function capturePairedScreenshot(page, params, assist = true) {
   }
 }
 
-/** 单张内联截图的上限：超过这个量级会拖垮模型请求。 */
+/** 单张内联截图的上限：standard 档压低 token，high 档用于前端视觉验收与审美比对。 */
 const MAX_INLINE_PNG_PREVIEW_BYTES = 220_000;
+const HIGH_FIDELITY_INLINE_PREVIEW_BYTES = 1_100_000;
 
 /**
  * 把截图压到能安全内联给模型的尺寸。
@@ -107,11 +127,17 @@ export function createStagehandPairedBrowser(config, signal) {
   let connection;
   let activeSession;
   let latest;
+  let observedAccessGate = null;
+  let lastPageTelemetry = null;
+  let lastSnapshotUrl = null;
   let tail = Promise.resolve();
   let closing = false;
   let cleanup;
   let seenDialogCount = 0;
   let seenDownloadCount = 0;
+  let seenFailedRequestCount = 0;
+  let seenPageErrorCount = 0;
+  let seenConsoleErrorCount = 0;
   let narrateStepSeq = 0;
   const recording = createPairedRecordingController({ config, getActiveSession: () => activeSession });
 
@@ -153,14 +179,32 @@ export function createStagehandPairedBrowser(config, signal) {
    * 会让模型请求失败，表现为任务莫名其妙中断。这里逐级降质量，
    * 再超就退到视口截图；仍超则明确告知调用方改看视口。
    */
-  async function captureInlinePreview(page, captureOpts = {}) {
-    for (const quality of [45, 30, 20]) {
+  async function captureInlinePreview(page, captureOpts = {}, { fidelity = 'standard' } = {}) {
+    const isHigh = fidelity === 'high';
+    const maxBytes = isHigh ? HIGH_FIDELITY_INLINE_PREVIEW_BYTES : MAX_INLINE_PNG_PREVIEW_BYTES;
+    const qualities = isHigh ? [85, 72, 58, 45] : [45, 30, 20];
+    for (const quality of qualities) {
       const preview = await captureRawImage(page, { format: 'jpeg', quality, ...captureOpts });
-      if (preview.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return preview;
+      if (preview.length <= maxBytes) return preview;
     }
     if (captureOpts.fullPage && !captureOpts.clipSelector && !captureOpts.clip) {
-      const viewport = await captureRawImage(page, { format: 'jpeg', quality: 30 });
-      if (viewport.length <= MAX_INLINE_PNG_PREVIEW_BYTES) return viewport;
+      const viewport = await captureRawImage(page, { format: 'jpeg', quality: isHigh ? 68 : 30 });
+      if (viewport.length <= maxBytes) return viewport;
+    }
+    // HiDPI/4K 视口（如 dpr=2, 3840px 物理像素）降质量后仍可能超内联上限；按 scale=0.5 视口降采样兜底，避免 INLINE_SCREENSHOT_TOO_LARGE
+    if (!captureOpts.clipSelector && !captureOpts.clip) {
+      const vp = await page.evaluate(() => ({ w: window.innerWidth || 1280, h: window.innerHeight || 800, sx: window.scrollX || 0, sy: window.scrollY || 0 })).catch(() => null);
+      if (vp && vp.w > 0 && vp.h > 0) {
+        const res = await capturePairedScreenshot(page, {
+          format: 'jpeg',
+          quality: isHigh ? 60 : 35,
+          clip: { x: vp.sx, y: vp.sy, width: vp.w, height: vp.h, scale: 0.5 },
+        }, !recording.isActive()).catch(() => null);
+        if (res?.data) {
+          const scaled = Buffer.from(res.data, 'base64');
+          if (scaled.length <= maxBytes) return scaled;
+        }
+      }
     }
     return null;
   }
@@ -263,6 +307,25 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       seenDownloadCount = diag.downloads.length;
     }
+    if (Array.isArray(diag.failedRequests) && diag.failedRequests.length > seenFailedRequestCount) {
+      for (const req of diag.failedRequests.slice(seenFailedRequestCount).slice(0, 4)) {
+        const statusPart = req.status ? `HTTP ${req.status}` : (req.errorText || 'network error');
+        lines.push(`[NEW FAILED REQUEST: ${statusPart} ${req.url || ''}]`.trim());
+      }
+      seenFailedRequestCount = diag.failedRequests.length;
+    }
+    if (Array.isArray(diag.pageErrors) && diag.pageErrors.length > seenPageErrorCount) {
+      for (const pe of diag.pageErrors.slice(seenPageErrorCount).slice(0, 3)) {
+        lines.push(`[NEW PAGE ERROR: ${String(pe.text || pe).slice(0, 180)}]`);
+      }
+      seenPageErrorCount = diag.pageErrors.length;
+    }
+    if (Array.isArray(diag.consoleErrors) && diag.consoleErrors.length > seenConsoleErrorCount) {
+      for (const ce of diag.consoleErrors.slice(seenConsoleErrorCount).slice(0, 3)) {
+        lines.push(`[NEW CONSOLE ERROR: ${String(ce.text || ce).slice(0, 180)}]`);
+      }
+      seenConsoleErrorCount = diag.consoleErrors.length;
+    }
     // 之前超时的命令可能在宿主放弃等待之后才真正落到页面上。必须让 Agent 知道，
     // 否则它会以为没生效而重做一遍 —— 重复点击/重复提交正是最难挽回的事故。
     if (Array.isArray(diag.lateReplies) && diag.lateReplies.length > 0) {
@@ -316,7 +379,7 @@ export function createStagehandPairedBrowser(config, signal) {
     }, handle(async (page, { steps }, { preUrl, setPostUrl }) => {
       const started = performance.now();
       const batchSignal = AbortSignal.any([signal, AbortSignal.timeout(5_000)]);
-      if (steps.some(step => step.op !== 'read')) latest = undefined;
+      const hasWriteSteps = steps.some(step => step.op !== 'read');
       try {
         const result = await runBrowserBatch(page, steps, preUrl, batchSignal, {
           onStep: async ({ stepIndex, step, ok, text: readText, error }) => {
@@ -335,22 +398,30 @@ export function createStagehandPairedBrowser(config, signal) {
             }).catch(() => {});
           },
         });
+        // 仅当 batch 发生跨文档导航时才清空 latest；同文档写后保留 latest，
+        // 由后续 run({ actions }) 的实时 describe(element)===expected 身份核验精准拦截实际变动元素，避免无谓的 Snapshot is missing or stale 往返。
+        if (hasWriteSteps && !isSameDocumentUrl(preUrl, result.url)) latest = undefined;
         setPostUrl(result.url);
         const cleanPost = sanitizeReplayUrl(result.url);
         if (cleanPost) await config.trace?.record('page_navigated', { url: cleanPost }).catch(() => {});
         return text(JSON.stringify(result));
       } catch (error) {
         if (!error.batch) throw error;
+        // 仅当至少派发过写动作且跨文档变化时作废旧快照；同文档保留 latest，由下次 run 的目标身份守卫精准核验
+        if (hasWriteSteps && error.batch.effect !== 'not_dispatched' && !isSameDocumentUrl(preUrl, await currentUrl(page).catch(() => preUrl))) {
+          latest = undefined;
+        }
         const observed = error.batch.effect === 'unknown' && !error.dispatchUncertain && !signal.aborted
           ? await takeSnapshot(page).catch(() => null) : null;
         if (observed) setPostUrl(observed.url);
+        const uncertain = Boolean(error.dispatchUncertain || (error.batch.effect === 'unknown' && !observed));
         const result = text(JSON.stringify({
           error: error.message, ...error.batch,
-          ...(!error.dispatchUncertain && { next: 'Inspect the failed step on the current page before continuing. For select steps, query the options for their actual values. Do not repeat completed steps.' }),
+          ...(!error.dispatchUncertain && { next: 'Inspect the failed step on the current page before continuing. If the CSS selector was missing, ambiguous, or blocked, stop guessing selectors and use run({ actions }) with snapshot [id]s instead. For select steps, query the options for their actual values. Do not repeat completed steps.' }),
         }) + (observed ? '\n\n' + observed.formattedTree : ''));
         return {
           ...result,
-          structuredContent: { ...error.batch, dispatchUncertain: !observed },
+          structuredContent: { ...error.batch, dispatchUncertain: uncertain },
           isError: true,
         };
       } finally {
@@ -387,6 +458,44 @@ export function createStagehandPairedBrowser(config, signal) {
         }
       };
       collect(document);
+      const parseRgba = str => {
+        if (typeof str !== 'string') return null;
+        const m = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(str.trim());
+        if (!m) return null;
+        let a = 1;
+        if (m[4] !== undefined) a = m[4].endsWith('%') ? Number(m[4].slice(0, -1)) / 100 : Number(m[4]);
+        return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a: Math.max(0, Math.min(1, Number.isFinite(a) ? a : 1)) };
+      };
+      const composite = (fg, bg) => {
+        const a = fg.a + bg.a * (1 - fg.a);
+        if (a <= 0) return { r: 255, g: 255, b: 255, a: 1 };
+        return {
+          r: Math.round((fg.r * fg.a + bg.r * bg.a * (1 - fg.a)) / a),
+          g: Math.round((fg.g * fg.a + bg.g * bg.a * (1 - fg.a)) / a),
+          b: Math.round((fg.b * fg.a + bg.b * bg.a * (1 - fg.a)) / a),
+          a,
+        };
+      };
+      const contrast = (c1, c2) => {
+        const lin = ch => { const s = ch / 255; return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4); };
+        const l1 = 0.2126 * lin(c1.r) + 0.7152 * lin(c1.g) + 0.0722 * lin(c1.b);
+        const l2 = 0.2126 * lin(c2.r) + 0.7152 * lin(c2.g) + 0.0722 * lin(c2.b);
+        return Math.round(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)) * 100) / 100;
+      };
+      const effectiveBgOf = el => {
+        const chain = [];
+        let cur = el;
+        while (cur && cur.nodeType === 1) {
+          const bg = parseRgba(window.getComputedStyle(cur).backgroundColor);
+          if (bg && bg.a > 0) chain.push(bg);
+          if (bg && bg.a >= 0.999) break;
+          cur = cur.parentElement;
+        }
+        const prefersDark = window.matchMedia?.('(prefers-color-scheme: dark)')?.matches;
+        let base = prefersDark ? { r: 18, g: 18, b: 18, a: 1 } : { r: 255, g: 255, b: 255, a: 1 };
+        for (let i = chain.length - 1; i >= 0; i -= 1) base = composite(chain[i], base);
+        return base;
+      };
       return {
         href: location.href,
         matches: found.map(el => {
@@ -395,6 +504,10 @@ export function createStagehandPairedBrowser(config, signal) {
         const dataset = el instanceof HTMLElement && el.dataset && Object.keys(el.dataset).length > 0
           ? Object.fromEntries(Object.entries(el.dataset).slice(0, 8))
           : undefined;
+        const fgColor = parseRgba(style.color);
+        const effBg = fgColor ? effectiveBgOf(el) : null;
+        const effFg = fgColor && effBg ? (fgColor.a < 0.999 ? composite(fgColor, effBg) : fgColor) : null;
+        const contrastRatio = effFg && effBg ? contrast(effFg, effBg) : undefined;
         return {
           tag: el.tagName.toLowerCase(),
           text: (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 240),
@@ -411,6 +524,8 @@ export function createStagehandPairedBrowser(config, signal) {
           rect: { x: Math.round(r.x), y: Math.round(r.y), width: Math.round(r.width), height: Math.round(r.height) },
           color: style.color,
           backgroundColor: style.backgroundColor,
+          ...(effBg ? { effectiveBackgroundColor: `rgb(${effBg.r}, ${effBg.g}, ${effBg.b})` } : {}),
+          ...(contrastRatio !== undefined ? { contrastRatio } : {}),
           ...(withStyles ? {
             styles: {
               margin: `${style.marginTop} ${style.marginRight} ${style.marginBottom} ${style.marginLeft}`,
@@ -435,6 +550,63 @@ export function createStagehandPairedBrowser(config, signal) {
     toolTimings.push({ tool: 'query', totalMs: Math.round(performance.now() - t0), count: matches.length });
     return text(JSON.stringify({ url: href || page.url(), count: matches.length, matches }));
   }, 'query'));
+
+  const auditMatrixEntrySchema = z.strictObject({
+    label: z.string().trim().min(1).max(60).optional(),
+    viewport: z.strictObject({
+      width: z.number().int().min(320).max(3840),
+      height: z.number().int().min(320).max(2160),
+      deviceScaleFactor: z.number().min(1).max(4).optional(),
+      mobile: z.boolean().optional(),
+    }).optional(),
+    colorScheme: z.enum(['light', 'dark', 'no-preference']).optional(),
+  });
+
+  server.registerTool('audit', {
+    description: 'Strictly read-only full-page frontend QA & design-token audit across the top document, Open Shadow DOM, and same-origin iframes: scans document/iframe/element overflow, clipped text, geometric overlaps & hit-test interactive occlusions, broken/distorted images, alpha-composited WCAG contrast issues, accessibility issues, and spacing/font/color/alignment design-token consistency. Optionally pass matrix to scan multiple viewports and light/dark themes in one shot (auto-restores original env).',
+    inputSchema: {
+      scopeSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to limit the audit to a specific container.'),
+      includeDesignTokens: z.boolean().optional().describe('Include typography/color/radius/spacing histograms, off-grid spacing, and sibling alignment drifts (default true).'),
+      includeShadow: z.boolean().optional().describe('Traverse Open Shadow DOM trees during audit (default true).'),
+      includeIframes: z.boolean().optional().describe('Traverse same-origin iframes during audit (default true).'),
+      maxIssuesPerCategory: z.number().int().min(5).max(50).optional().describe('Maximum issues returned per category (default 20).'),
+      matrix: z.array(auditMatrixEntrySchema).max(6).optional().describe('Optional multi-environment matrix [{ label?, viewport?, colorScheme? }] to audit in one call and auto-restore.'),
+    },
+  }, handle(async (page, { scopeSelector, includeDesignTokens = true, includeShadow = true, includeIframes = true, maxIssuesPerCategory = 20, matrix } = {}, { setPostUrl }) => {
+    const t0 = performance.now();
+    const report = await runMultiEnvFrontendAudit(page, {
+      ...(scopeSelector ? { scopeSelector } : {}),
+      includeDesignTokens,
+      includeShadow,
+      includeIframes,
+      maxIssuesPerCategory,
+      ...(Array.isArray(matrix) && matrix.length > 0 ? { matrix } : {}),
+      restoreViewport: config.viewport ?? null,
+      restoreColorScheme: config.colorScheme ?? null,
+    });
+    if (report?.error) throw new Error(report.error);
+    if (report?.url) setPostUrl(report.url);
+    const diag = activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null;
+    if (diag) {
+      report.runtimeContract = {
+        failedRequestsCount: Array.isArray(diag.failedRequests) ? diag.failedRequests.length : 0,
+        failedRequests: Array.isArray(diag.failedRequests) ? diag.failedRequests.slice(-8) : [],
+        pageErrorsCount: Array.isArray(diag.pageErrors) ? diag.pageErrors.length : 0,
+        pageErrors: Array.isArray(diag.pageErrors) ? diag.pageErrors.slice(-5) : [],
+        consoleErrorsCount: Array.isArray(diag.consoleErrors) ? diag.consoleErrors.length : 0,
+        consoleErrors: Array.isArray(diag.consoleErrors) ? diag.consoleErrors.slice(-5) : [],
+        clsScore: report?.summary?.clsScore ?? 0,
+        clsShiftCount: report?.summary?.clsShiftCount ?? 0,
+      };
+    }
+    toolTimings.push({
+      tool: 'audit',
+      totalMs: Math.round(performance.now() - t0),
+      inspectedNodes: report?.inspectedNodes ?? 0,
+      ...(Array.isArray(matrix) && matrix.length > 0 ? { matrixCount: matrix.length } : {}),
+    });
+    return text(JSON.stringify(report));
+  }, 'audit'));
   server.registerTool('diagnostics', {
     description: 'Strictly read-only runtime diagnostics for the current browser task: consoleErrors, pageErrors, failedRequests (HTTP >= 400 or network failure), handled native dialogs, observed file downloads, captured mock requests, and WebSocket frames.',
     inputSchema: {},
@@ -450,7 +622,7 @@ export function createStagehandPairedBrowser(config, signal) {
   registerPairedDevtoolsTool({ server, handle, config, currentUrl, toolTimings, text });
 
   server.registerTool('screenshot', {
-    description: 'Capture the current authorized task tab. Supports fullPage: true for full scrollable page screenshots, clipSelector for element-only screenshots, or clip ({x,y,width,height}) for custom region screenshots. Set save: true to save a lossless PNG for the caller. If the inline preview is unavailable, use the returned saved path.',
+    description: 'Capture the current authorized task tab. Supports fullPage: true for full scrollable page screenshots, clipSelector for element-only screenshots, clip ({x,y,width,height}) for custom region screenshots, fidelity: "high" for crisp UI/aesthetic review previews, and grid: true to overlay a temporary pixel coordinate ruler for Canvas/SVG pointer coordinates. Set save: true to save a lossless PNG for the caller.',
     inputSchema: {
       save: z.boolean().optional().describe('Save a lossless PNG to disk and attach it to the task output.'),
       fullPage: z.boolean().optional().describe('Capture the full scrollable page beyond the viewport (default false).'),
@@ -461,41 +633,63 @@ export function createStagehandPairedBrowser(config, signal) {
         width: z.number().min(16),
         height: z.number().min(16),
       }).optional().describe('Optional custom viewport pixel region {x, y, width, height} to crop.'),
+      fidelity: z.enum(['standard', 'high']).optional().describe('Inline visual preview clarity: standard (fast compact JPEG) or high (crisp PNG / high-quality JPEG for UI & aesthetic QA). Defaults to task visualFidelity.'),
+      grid: z.boolean().optional().describe('Overlay a temporary pixel coordinate ruler grid before capturing (automatically cleared after capture) to assist pointer_click/pointer_drag on Canvas/SVG.'),
+      gridStep: z.number().int().min(40).max(400).optional().describe('Grid spacing in CSS pixels when grid=true (default 100).'),
     },
-  }, handle(async (page, { save = false, fullPage = false, clipSelector, clip } = {}, { setPostUrl }) => {
+  }, handle(async (page, { save = false, fullPage = false, clipSelector, clip, fidelity, grid = false, gridStep = 100 } = {}, { setPostUrl }) => {
     const t0 = performance.now();
+    const effectiveFidelity = fidelity || config.visualFidelity || 'standard';
+    const maxPreviewBytes = effectiveFidelity === 'high' ? HIGH_FIDELITY_INLINE_PREVIEW_BYTES : MAX_INLINE_PNG_PREVIEW_BYTES;
     const captureOpts = { fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}) };
-    if (save && config.screenshotDir) {
-      const { image, filePath, url: savedUrl, captureMs, writeMs } = await savePng(page, fullPage ? 'fullpage' : (clipSelector || clip) ? 'clip' : 'capture', [], captureOpts);
-      setPostUrl(savedUrl);
-      let previewBytes = image;
-      let previewMime = 'image/png';
-      let previewMs = 0;
-      if (image.length > MAX_INLINE_PNG_PREVIEW_BYTES) {
-        const tPreview = performance.now();
-        previewBytes = await transcodePngBufferToJpeg(image, { maxBytes: MAX_INLINE_PNG_PREVIEW_BYTES }).catch(() => null);
-        previewMime = 'image/jpeg';
-        previewMs = Math.round(performance.now() - tPreview);
+    let gridMeta = null;
+    if (grid) {
+      gridMeta = await page.evaluate(renderCoordinateGridInPage, { containerId: COORD_GRID_CONTAINER_ID, step: gridStep }).catch(() => null);
+    }
+    try {
+      if (save && config.screenshotDir) {
+        const { image, filePath, url: savedUrl, captureMs, writeMs } = await savePng(page, fullPage ? 'fullpage' : (clipSelector || clip) ? 'clip' : 'capture', [], captureOpts);
+        setPostUrl(savedUrl);
+        let previewBytes = image;
+        let previewMime = 'image/png';
+        let previewMs = 0;
+        if (image.length > maxPreviewBytes) {
+          const tPreview = performance.now();
+          previewBytes = await transcodePngBufferToJpeg(image, { maxBytes: maxPreviewBytes }).catch(() => null);
+          previewMime = 'image/jpeg';
+          previewMs = Math.round(performance.now() - tPreview);
+        }
+        toolTimings.push({
+          tool: 'screenshot', save: true, fullPage, fidelity: effectiveFidelity, ...(grid ? { grid: true } : {}), ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}),
+          totalMs: Math.round(performance.now() - t0), captureMs, writeMs, previewMs,
+        });
+        return {
+          content: [
+            { type: 'text', text: JSON.stringify({
+              saved: filePath, url: savedUrl, fullPage,
+              ...(effectiveFidelity === 'high' ? { fidelity: 'high' } : {}),
+              ...(grid ? { grid: true, gridStep, ...(gridMeta ? { gridMeta } : {}) } : {}),
+              ...(clipSelector && { clipSelector }), ...(clip && { clip }),
+              ...(!previewBytes && { previewUnavailable: true }),
+            }) },
+            ...(previewBytes ? [{ type: 'image', mimeType: previewMime, data: previewBytes.toString('base64') }] : []),
+          ],
+        };
       }
-      toolTimings.push({
-        tool: 'screenshot', save: true, fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}),
-        totalMs: Math.round(performance.now() - t0), captureMs, writeMs, previewMs,
-      });
+      const image = await captureInlinePreview(page, captureOpts, { fidelity: effectiveFidelity });
+      if (!image) throw new Error('INLINE_SCREENSHOT_TOO_LARGE: Clip to a smaller region or use save: true to get the PNG path.');
+      toolTimings.push({ tool: 'screenshot', save: false, fullPage, fidelity: effectiveFidelity, ...(grid ? { grid: true } : {}), ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}), totalMs: Math.round(performance.now() - t0) });
       return {
         content: [
-          { type: 'text', text: JSON.stringify({
-            saved: filePath, url: savedUrl, fullPage,
-            ...(clipSelector && { clipSelector }), ...(clip && { clip }),
-            ...(!previewBytes && { previewUnavailable: true }),
-          }) },
-          ...(previewBytes ? [{ type: 'image', mimeType: previewMime, data: previewBytes.toString('base64') }] : []),
+          ...(grid && gridMeta ? [{ type: 'text', text: JSON.stringify({ grid: true, gridStep, gridMeta }) }] : []),
+          { type: 'image', mimeType: 'image/jpeg', data: image.toString('base64') },
         ],
       };
+    } finally {
+      if (grid) {
+        await page.evaluate(clearCoordinateGridInPage, COORD_GRID_CONTAINER_ID).catch(() => {});
+      }
     }
-    const image = await captureInlinePreview(page, captureOpts);
-    if (!image) throw new Error('INLINE_SCREENSHOT_TOO_LARGE: Clip to a smaller region or use save: true to get the PNG path.');
-    toolTimings.push({ tool: 'screenshot', save: false, fullPage, ...(clipSelector ? { clipSelector } : {}), ...(clip ? { clip } : {}), totalMs: Math.round(performance.now() - t0) });
-    return { content: [{ type: 'image', mimeType: 'image/jpeg', data: image.toString('base64') }] };
   }, 'screenshot'));
 
   registerPairedRecordingTool({ server, handle, recording, toolTimings, text });
@@ -514,14 +708,16 @@ export function createStagehandPairedBrowser(config, signal) {
   });
 
   server.registerTool('annotate', {
-    description: 'Draw numbered bounding boxes and labels on the page for UI review / bug reporting, capture a lossless PNG screenshot, and clean up the overlay automatically.',
+    description: 'Draw numbered bounding boxes and auto-avoiding labels on the page for UI review / bug reporting, capture a lossless PNG screenshot (viewport or fullPage), and clean up the overlay automatically.',
     inputSchema: {
       items: z.array(annotationItemSchema).min(0).max(20).optional().describe('Elements or boxes to highlight and label'),
       capture: z.boolean().optional().describe('Capture and save a lossless PNG after drawing annotations. Defaults to true.'),
+      fullPage: z.boolean().optional().describe('Render annotations in document coordinates and capture a full-page annotated PNG (default false).'),
+      spotlight: z.boolean().optional().describe('Dim non-annotated page regions with a translucent spotlight veil to draw focus to annotated issues (default false).'),
       keepOverlay: z.boolean().optional().describe('Keep the visual overlay on the page after capture (useful with keepOpen: true). Defaults to false.'),
       clearOnly: z.boolean().optional().describe('Remove any existing annotations without drawing new ones.'),
     },
-  }, handle(async (page, { items = [], capture = true, keepOverlay = false, clearOnly = false } = {}) => {
+  }, handle(async (page, { items = [], capture = true, fullPage = false, spotlight = false, keepOverlay = false, clearOnly = false } = {}) => {
     if (clearOnly) {
       await page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID);
       return text('Cleared page annotations.');
@@ -546,6 +742,8 @@ export function createStagehandPairedBrowser(config, signal) {
       containerId: ANNOTATE_CONTAINER_ID,
       items: resolved,
       styles: SEVERITY_STYLES,
+      fullPage,
+      spotlight,
     });
     const overlayMs = Math.round(performance.now() - tOverlay);
     if (!placed.length) throw new Error('No annotation targets were visible in the viewport.');
@@ -558,12 +756,15 @@ export function createStagehandPairedBrowser(config, signal) {
         toolTimings.push({ tool: 'annotate', count: placed.length, totalMs: Math.round(performance.now() - t0), overlayMs });
         return text(JSON.stringify({ annotated: placed }));
       }
-      const saved = await savePng(page, 'annotated', placed);
+      const saved = await savePng(page, fullPage ? 'annotated-fullpage' : 'annotated', placed, fullPage ? { fullPage: true } : {});
       captureMs = saved.captureMs;
       writeMs = saved.writeMs;
-      const preview = saved.image.length <= MAX_INLINE_PNG_PREVIEW_BYTES;
+      const maxPreviewBytes = config.visualFidelity === 'high' ? HIGH_FIDELITY_INLINE_PREVIEW_BYTES : MAX_INLINE_PNG_PREVIEW_BYTES;
+      const preview = saved.image.length <= maxPreviewBytes;
       const receipt = text(JSON.stringify({
         annotated: placed, screenshotPath: saved.filePath, url: page.url(),
+        ...(fullPage ? { fullPage: true } : {}),
+        ...(spotlight ? { spotlight: true } : {}),
         ...(!preview && { previewUnavailable: true }),
       }));
       if (preview) receipt.content.push({ type: 'image', mimeType: 'image/png', data: saved.image.toString('base64') });
@@ -578,6 +779,7 @@ export function createStagehandPairedBrowser(config, signal) {
         toolTimings.push({
           tool: 'annotate',
           count: placed.length,
+          ...(fullPage ? { fullPage: true } : {}),
           totalMs: Math.round(performance.now() - t0),
           overlayMs,
           captureMs,
@@ -596,12 +798,13 @@ export function createStagehandPairedBrowser(config, signal) {
     // 这里等页面稳定后重试一次：这是一次读操作，重试没有任何副作用。
     for (let attempt = 0; ; attempt += 1) {
       try {
-        return await captureOnce(page, full, knownUrl, t0);
+        // 重试时必须丢弃已过期的 knownUrl，重新读取导航稳定后的当前 URL，否则必然再次触发 SNAPSHOT_CHANGED
+        return await captureOnce(page, full, attempt === 0 ? knownUrl : null, t0);
       } catch (error) {
         const raced = /SNAPSHOT_CHANGED/.test(String(error?.message ?? error));
         if (!raced || attempt >= 1) throw error;
         await page.waitForLoadState?.('domcontentloaded', { timeout: 5000 }).catch(() => {});
-        await new Promise(resolve => setTimeout(resolve, 250));
+        await new Promise(resolve => setTimeout(resolve, 350));
       }
     }
   }
@@ -614,25 +817,58 @@ export function createStagehandPairedBrowser(config, signal) {
     await page.evaluate(browserTargetIdentity, { op: 'watch', marker });
     const snapshot = await page.snapshot({ includeIframes: true });
     const paths = [...new Set(Object.values(snapshot.xpathMap).map(targetXPath))];
-    const identities = await page.evaluate(browserTargetIdentity, { paths, marker });
-    // 只比较路径，不比较完整 URL。
-    // ACP 的资产库会在挂载时把自己的地址改写成 /library?category=… 或
-    // /library?view=…，这是应用自己的规范化行为，页面并没有"导航到别处"。
-    // 此前比的是完整 URL，于是每次在 /library 上取快照都误判成 SNAPSHOT_CHANGED，
-    // 任务连一次操作都还没做就失败了。
-    const sameDocument = (before, after) => {
-      try {
-        const a = new URL(before), b = new URL(after);
-        return a.origin === b.origin && a.pathname.replace(/\/+$/, '') === b.pathname.replace(/\/+$/, '');
-      } catch { return before === after; }
-    };
-    if (!sameDocument(await currentUrl(page), url)) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
+    const rawIdResult = await page.evaluate(browserTargetIdentity, { paths, marker, includeStates: true });
+    const identities = rawIdResult && typeof rawIdResult === 'object' && rawIdResult.__withStates
+      ? (rawIdResult.identities || {})
+      : (rawIdResult || {});
+    const rawStatesByPath = rawIdResult && typeof rawIdResult === 'object' && rawIdResult.__withStates
+      ? rawIdResult.states
+      : null;
+    if (!isSameDocumentUrl(await currentUrl(page), url)) throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
     visited.add(url);
     latest = { url, ids: snapshot.xpathMap, links: snapshot.urlMap, identities };
+    const controlStatesById = rawStatesByPath
+      ? Object.fromEntries(
+          Object.entries(snapshot.xpathMap)
+            .map(([id, xpath]) => [id, rawStatesByPath[targetXPath(xpath)]])
+            .filter(([, tag]) => Boolean(tag)),
+        )
+      : undefined;
     const batchIdentities = config.allowBatch ? Object.fromEntries(Object.entries(snapshot.xpathMap)
       .filter(([, xpath]) => !xpath.includes('//') && !/\/iframe(?:\[|\/)/i.test(xpath))
       .map(([id, xpath]) => [id, identities?.[targetXPath(xpath)]])) : undefined;
-    return { url, formattedTree: formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap, batchIdentities), ms: Math.round(performance.now() - t0) };
+    const rawTelemetry = await page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
+    const rawGate = rawTelemetry?.accessGate ?? null;
+    observedAccessGate = (rawGate && typeof rawGate === 'object' && typeof rawGate.kind === 'string') ? rawGate : null;
+    const gatePrefix = observedAccessGate
+      ? `[ACCESS_GATE_DETECTED: kind=${observedAccessGate.kind}${observedAccessGate.inModal ? ' (modal)' : ''}${observedAccessGate.heading ? ` — "${observedAccessGate.heading}"` : ''}. Do NOT guess credentials or codes. If this gate blocks your goal, stop immediately and return {"completed": false, "blocked": "${observedAccessGate.kind}", "answer": "Human verification required", "sources": ${JSON.stringify([url])}}.]\n`
+      : '';
+    const prevFailedCount = seenFailedRequestCount;
+    const prevPageErrCount = seenPageErrorCount;
+    const prevConsoleErrCount = seenConsoleErrorCount;
+    let hasNewErrors = false;
+    if (activeSession?.getDiagnostics) {
+      const diagNow = await activeSession.getDiagnostics().catch(() => null);
+      if (diagNow) {
+        hasNewErrors = (Array.isArray(diagNow.failedRequests) && diagNow.failedRequests.length > prevFailedCount)
+          || (Array.isArray(diagNow.pageErrors) && diagNow.pageErrors.length > prevPageErrCount)
+          || (Array.isArray(diagNow.consoleErrors) && diagNow.consoleErrors.length > prevConsoleErrCount);
+      }
+    }
+    const stateDeltaPrefix = formatStateDeltaBanner({
+      prevState: lastPageTelemetry,
+      nextState: rawTelemetry,
+      prevUrl: lastSnapshotUrl,
+      nextUrl: url,
+      hasNewErrors,
+    });
+    lastPageTelemetry = rawTelemetry;
+    lastSnapshotUrl = url;
+    return {
+      url,
+      formattedTree: gatePrefix + stateDeltaPrefix + formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap, batchIdentities, controlStatesById),
+      ms: Math.round(performance.now() - t0),
+    };
   }
 
   function budgetWarningPrefix() {
@@ -713,7 +949,7 @@ export function createStagehandPairedBrowser(config, signal) {
   }
 
   server.registerTool('run', {
-    description: 'Provide one primary top-level operation per call (url, follow, download, history, wait, tab, dialog, or actions). You may optionally combine wait with url, follow, history, or actions in the same call to wait immediately after that operation. Save an observed same-origin download link by ID with download (small files, explicit task downloadDir), or navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload). Returns a fresh snapshot.',
+    description: 'Provide one primary top-level operation per call (url, follow, download, history, wait, tab, dialog, or actions). You may optionally combine wait with url, follow, history, or actions in the same call to wait immediately after that operation. Save an observed same-origin download link by ID with download (small files, explicit task downloadDir), or navigate to an authorized URL, open an observed link by ID with follow, move browser history (back/forward/reload), wait for a condition (text/textGone/selector/ms/settled), list/switch task tabs (tab), preset next native dialog handler (dialog), or execute 1..10 atomic actions by snapshot ID (click, dblclick, right_click, hover, fill, type, press, select, scroll, drag, upload), focused keys, or viewport coordinates (pointer_click, pointer_drag, pointer_wheel for Canvas/SVG/resize/text selection). Returns a fresh snapshot.',
     inputSchema: {
       url: z.url({ protocol: /^https?$/ }).optional(),
       follow: z.string().max(60).optional().describe('ID of an observed link to open in this task tab for read-only navigation.'),
@@ -842,36 +1078,36 @@ export function createStagehandPairedBrowser(config, signal) {
       return text(`${budgetWarningPrefix()}${sideEvents}Navigated to ${snap.url}${wait ? ' (wait satisfied)' : ''}\n\n${snap.formattedTree}`);
     }
     const startPageUrl = await currentUrl(page);
-    if (!latest || latest.url !== startPageUrl) {
+    const needsSnapshotIds = actions.some(a => a.op !== 'keys' && !isCoordinatePointerOp(a.op));
+    if (needsSnapshotIds && (!latest || !isSameDocumentUrl(latest.url, startPageUrl))) {
       throw await staleSnapshotError(page, 'TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot is missing or stale.');
     }
-    // "keys" 不针对任何元素，只往当前焦点派发按键，因此不需要快照 ID。
-    // 必须先于下面的 XPath 解析把它挑出来——否则会因为缺 id 直接报
-    // TARGET_IDENTITY_CHANGED，而它本来就跟目标身份无关。
-    // 纯键盘任务（连续 Tab 遍历焦点、方向键选择）因此可以从 N 轮压到 1 轮。
     let executed = 0;
     let navigationWaitMs = 0;
     let navigatedMidBatch = false;
-    for (const action of actions) {
-      if (action.op !== 'keys') continue;
-      const pause = action.delayMs ?? 80;
-      for (const key of action.keys) {
-        await page.keyPress(key);
-        // 给浏览器一轮事件循环处理焦点移动；太快会导致焦点还没切换
-        // 就把下一个按键派发到了旧元素上。
-        if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
-        executed += 1;
+    // "keys" 不针对任何元素，只往当前焦点派发按键，因此不需要快照 ID，先于 XPath 解析分流处理。
+    if (actions.every(a => a.op === 'keys')) {
+      for (const action of actions) {
+        if (action.op !== 'keys') continue;
+        const pause = action.delayMs ?? 80;
+        for (const key of action.keys) {
+          await page.keyPress(key);
+          if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
+          executed += 1;
+        }
       }
-    }
-    actions = actions.filter(action => action.op !== 'keys');
-    if (!actions.length) {
       if (wait !== undefined) await executeWaitCondition(page, wait);
       const snap = await takeSnapshot(page);
+      setPostUrl(snap.url);
       toolTimings.push({ tool: 'run', mode: wait ? 'keys+wait' : 'keys', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
       return text(`${budgetWarningPrefix()}Pressed ${executed} key(s) on the focused element${wait ? ' (wait satisfied)' : ''}.\n\n${snap.formattedTree}`);
     }
     const resolvedXPaths = [];
     for (const action of actions) {
+      if (action.op === 'keys' || isCoordinatePointerOp(action.op)) {
+        resolvedXPaths.push(null);
+        continue;
+      }
       const id = normalizeSnapshotId(action.id);
       const xpath = Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
       if (!xpath) {
@@ -890,7 +1126,7 @@ export function createStagehandPairedBrowser(config, signal) {
     }
     if (config.exportDownloadLinks) {
       for (const [index, action] of actions.entries()) {
-        if (action.op !== 'click') continue;
+        if (action.op !== 'click' || !resolvedXPaths[index]) continue;
         const eligible = await page.evaluate(xpath => {
           try {
             const anchor = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
@@ -905,6 +1141,36 @@ export function createStagehandPairedBrowser(config, signal) {
     latest = undefined;
     for (let i = 0; i < actions.length; i++) {
       const action = actions[i];
+      if (action.op === 'keys') {
+        const pause = action.delayMs ?? 80;
+        for (const key of action.keys) {
+          await page.keyPress(key);
+          if (pause > 0) await new Promise(resolve => setTimeout(resolve, pause));
+          executed += 1;
+        }
+        continue;
+      }
+      if (isCoordinatePointerOp(action.op)) {
+        if (recording.isActive()) {
+          await recording.captureKeyframe(page, 'pre', { op: action.op });
+        }
+        await dispatchPointerAction(page, action, { signal });
+        executed += 1;
+        if (recording.isActive()) {
+          await new Promise(r => setTimeout(r, 80));
+          await recording.captureKeyframe(page, 'post', { op: action.op });
+        }
+        const tNavigation = performance.now();
+        const navigated = await waitForPairedNavigation(page, startPageUrl, false, config.origins, signal);
+        navigationWaitMs += Math.round(performance.now() - tNavigation);
+        if (navigated) {
+          const postNavUrl = sanitizeReplayUrl(await currentUrl(page).catch(() => ''));
+          if (postNavUrl) await config.trace?.record('page_navigated', { url: postNavUrl }).catch(() => {});
+          navigatedMidBatch = i < actions.length - 1;
+          break;
+        }
+        continue;
+      }
       const { xpath, targetXpath, link, identity } = resolvedXPaths[i];
       if (action.op === 'upload') {
         for (const f of action.files) {
@@ -951,7 +1217,7 @@ export function createStagehandPairedBrowser(config, signal) {
       });
       if (recState) {
         await new Promise(r => setTimeout(r, 40));
-        await recording.captureKeyframe(page, 'pre');
+        await recording.captureKeyframe(page, 'pre', { op: action.op });
       }
       const replayableMeta = config.trace && ['click', 'fill', 'select'].includes(action.op)
         ? await page.evaluate(extractStableCssSelectorByXPath, xpath).catch(() => null)
@@ -960,16 +1226,15 @@ export function createStagehandPairedBrowser(config, signal) {
         randomUUID(), selector => page.deepLocator(selector));
       if (outcome === 'stale' || outcome === 'partial') {
         const dispatched = executed + Number(outcome === 'partial');
-        if (dispatched === 0) {
-          throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot ID "${action.id}" no longer matches its business target.`);
-        }
-        throw new Error(`TARGET_IDENTITY_CHANGED (${dispatched} actions dispatched): Snapshot ID "${action.id}" no longer matches its business target. Take a fresh snapshot.`);
+        throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (${dispatched} actions dispatched): Snapshot ID "${action.id}" no longer matches its business target.`);
       }
-      if (outcome !== 'ok') throw new Error(`TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is disabled, covered or unavailable. Take a fresh snapshot.`);
+      if (outcome !== 'ok') {
+        throw await staleSnapshotError(page, `TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is disabled, covered or unavailable.`);
+      }
       executed += 1;
       if (recording.isActive()) {
         await new Promise(r => setTimeout(r, 80));
-        await recording.captureKeyframe(page, 'post');
+        await recording.captureKeyframe(page, 'post', { op: action.op });
       }
       if (blankHref && activeSession?.openTab && activeSession?.listTabs) {
         await new Promise(r => setTimeout(r, 150));
@@ -1026,6 +1291,7 @@ export function createStagehandPairedBrowser(config, signal) {
     handle,
     getLatest: () => latest,
     takeSnapshot,
+    savePng,
     recording,
     toolTimings,
     text,
@@ -1062,6 +1328,7 @@ export function createStagehandPairedBrowser(config, signal) {
     bootstrap,
     finish,
     visited: () => visited,
+    observedAccessGate: () => observedAccessGate,
     diagnostics: async () => (activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null),
     screenshots: () => [...savedScreenshots],
     downloadArtifacts: () => [...savedDownloads],

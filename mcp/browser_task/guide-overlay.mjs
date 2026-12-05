@@ -133,7 +133,18 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
       }
       root.appendChild(card);
     }
-    placed.push({ step: m.step || String(idx), title: m.title || '', rect });
+    placed.push({
+      step: m.step || String(idx),
+      title: m.title || '',
+      instruction: m.instruction || '',
+      style: m.style || 'action',
+      rect: {
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      },
+    });
   }
 
   if (banner || interactiveNext) {

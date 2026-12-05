@@ -41,7 +41,7 @@
 
 配对浏览器保存截图时优先采用 Chrome 的快速无损 PNG 编码。慢截图可临时启动低分辨率 screencast 帮助后台标签出帧，结束后立即停止。已录屏的任务复用自己的出帧路径。大图的模型预览从已保存的 PNG 转码，转码失败时返回原图路径和预览不可用的提示。
 
-`browser_task` 通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，零外部 CLI 子进程冷启动开销。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
+`browser_task` 通过进程内轻量 Agent Loop（`InMemoryTransport` 直连 Stagehand 工具并自动折叠较早轮次的完整 DOM 快照与历史截图）驱动，默认内循环模型为 `deepseek-v4.1-flash` 且**默认关闭思考**（`thinking: { type: "disabled" }`），零外部 CLI 子进程冷启动开销。配对 Chrome 宿主层对多标签并发启用重命令错峰闸门（对 `open`、`Page.navigate`、`Page.captureScreenshot`、`Accessibility.getFullAXTree` 限流错峰，轻命令与模型推理全并行）。
 
 标注操作复用已经捕获的 PNG 提供预览。超出内联大小上限时，回执提供保存路径和实际标注信息。
 

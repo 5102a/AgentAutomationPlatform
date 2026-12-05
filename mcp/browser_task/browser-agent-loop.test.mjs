@@ -42,6 +42,28 @@ test('compactBrowserMessages folds initial snapshot and older tool snapshots whi
   assert.equal(compacted[4].content[0].content[1].type, 'image');
 });
 
+test('compactBrowserMessages with foldStride=3 preserves prompt prefix stability between compaction epochs', () => {
+  const bigSnap = (n) => `Executed 1/1 action(s).\nURL: https://example.test/p-${n}\n\n` + '[0-1] button Item\n'.repeat(60);
+  const makeMsgs = (count) => [
+    { role: 'user', content: 'start goal' },
+    ...Array.from({ length: count }, (_, i) => ({
+      role: 'user',
+      content: [{ type: 'tool_result', tool_use_id: `t${i}`, content: bigSnap(i) }],
+    })),
+  ];
+  // With maxSnapshots=3, foldStride=3:
+  // 4 or 5 snapshots -> excess 1 or 2 -> fold 0 (prefix unchanged!)
+  const c5 = compactBrowserMessages(makeMsgs(5), { maxSnapshots: 3, foldStride: 3 });
+  assert.equal(c5[1].content[0].content, bigSnap(0));
+  // 6, 7 snapshots -> excess 3, 4 -> both fold exactly 3 snapshots (turns 6 & 7 share identical folded prefix!)
+  const c6 = compactBrowserMessages(makeMsgs(6), { maxSnapshots: 3, foldStride: 3 });
+  const c7 = compactBrowserMessages(makeMsgs(7), { maxSnapshots: 3, foldStride: 3 });
+  assert.match(c6[1].content[0].content, /Earlier page snapshot folded/);
+  assert.match(c6[3].content[0].content, /Earlier page snapshot folded/);
+  assert.equal(c6[4].content[0].content, bigSnap(3));
+  assert.equal(c7[4].content[0].content, bigSnap(3));
+});
+
 test('runInProcessBrowserAgent upgrades max_tokens to 4096 once when final JSON hits max_tokens', async t => {
   const mcpServer = new McpServer({ name: 'test-stagehand-mt', version: '1.0.0' });
   mcpServer.registerTool('snapshot', { description: 'noop', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: '' }] }));
@@ -141,4 +163,127 @@ test('runInProcessBrowserAgent executes SSE tool loop over InMemoryTransport and
   assert.deepEqual(seenCalls, [{ tool: 'snapshot', full: true }]);
   assert.deepEqual(toolEvents, ['use:mcp__stagehand__snapshot', 'res:mcp__stagehand__snapshot:false']);
   assert.equal(JSON.parse(outcome.result).answer, 'Welcome');
+});
+
+test('compactBrowserMessages preserves initial referenceImages while folding initial snapshot and older tool screenshots', () => {
+  const bigInitial = JSON.stringify({ startUrl: 'https://example.test/0', goal: 'diff mockup' })
+    + '\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT https://example.test/0]\n'
+    + '[0-1] button Start\n'.repeat(60);
+  const messages = [
+    {
+      role: 'user',
+      content: [
+        { type: 'text', text: bigInitial },
+        { type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'REF_MOCKUP' } },
+      ],
+    },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: [{ type: 'text', text: 'URL: https://example.test/1\n' + 'x'.repeat(800) }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 's1' } }] }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: [{ type: 'text', text: 'URL: https://example.test/2\n' + 'y'.repeat(800) }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 's2' } }] }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't3', content: [{ type: 'text', text: 'URL: https://example.test/3\n' + 'z'.repeat(800) }, { type: 'image', source: { type: 'base64', media_type: 'image/jpeg', data: 's3' } }] }] },
+  ];
+
+  const compacted = compactBrowserMessages(messages, { maxImages: 2 });
+  assert.match(compacted[0].content[0].text, /Folded/);
+  // 首轮参考图永不被折叠
+  assert.equal(compacted[0].content[1].type, 'image');
+  assert.equal(compacted[0].content[1].source.data, 'REF_MOCKUP');
+  // 历史工具图仅保留最近 2 张
+  assert.equal(compacted[1].content[0].content[1].type, 'text');
+  assert.equal(compacted[2].content[0].content[1].type, 'image');
+  assert.equal(compacted[3].content[0].content[1].type, 'image');
+});
+
+test('runInProcessBrowserAgent runs end-to-end with initialImages and cache_read_input_tokens over Anthropic messages gateway', async t => {
+  const mcpServer = new McpServer({ name: 'test-stagehand-refimg', version: '1.0.0' });
+  mcpServer.registerTool('audit', { description: 'audit page', inputSchema: {} }, async () => ({
+    content: [{ type: 'text', text: JSON.stringify({ summary: { contrastIssueCount: 1 } }) }],
+  }));
+
+  let turn = 0;
+  let firstReqBody = null;
+  const gateway = createServer(async (req, res) => {
+    turn += 1;
+    const reqBody = JSON.parse(await new Response(req).text());
+    if (turn === 1) firstReqBody = reqBody;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (turn === 1) {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'deepseek-v4.1-flash', usage: { input_tokens: 200, cache_read_input_tokens: 120 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'c_1', name: 'mcp__stagehand__audit', input: {} } })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 40 } })}\n\n`);
+      res.end();
+      return;
+    }
+    const finalJson = JSON.stringify({ completed: true, answer: { defects: ['low-contrast'] }, sources: ['https://example.test/'] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'deepseek-v4.1-flash', usage: { input_tokens: 240, cache_read_input_tokens: 180 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: finalJson } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 30 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const outcome = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'sk-demo',
+    model: 'deepseek-v4.1-flash',
+    initialImages: [{ label: 'mockup.png', mimeType: 'image/png', data: 'QUJD' }],
+    systemPrompt: 'sys',
+    initialPrompt: 'compare against mockup',
+    allowedTools: ['mcp__stagehand__audit'],
+    maxTurns: 4,
+    signal: AbortSignal.timeout(5_000),
+  });
+
+  assert.equal(outcome.subtype, 'success');
+  assert.deepEqual(firstReqBody.thinking, { type: 'disabled' });
+  assert.ok(firstReqBody.messages.some(m => m.role === 'user' && Array.isArray(m.content) && m.content.some(p => p.type === 'image' && p.source?.data === 'QUJD')));
+  assert.equal(outcome.usage.input_tokens, 440);
+  assert.equal(outcome.usage.output_tokens, 70);
+  assert.equal(outcome.usage.cache_read_input_tokens, 300);
+});
+
+test('runInProcessBrowserAgent injects LOOP GUARD nudge after 3 consecutive repeated tool calls', async t => {
+  const mcpServer = new McpServer({ name: 'test-loop-guard', version: '1.0.0' });
+  mcpServer.registerTool('snapshot', { description: 'snap', inputSchema: {} }, async () => ({
+    content: [{ type: 'text', text: 'URL: https://example.test/\n[0-1] button Same' }],
+  }));
+  let turn = 0;
+  let sawLoopGuard = false;
+  const gateway = createServer(async (req, res) => {
+    turn += 1;
+    const body = JSON.parse(await new Response(req).text());
+    if (JSON.stringify(body.messages).includes('[LOOP GUARD:')) sawLoopGuard = true;
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (turn <= 3) {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 50 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: `tu_${turn}`, name: 'mcp__stagehand__snapshot', input: {} } })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 10 } })}\n\n`);
+      res.end();
+      return;
+    }
+    const done = JSON.stringify({ completed: true, answer: 'recovered', sources: ['https://example.test/'] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 50 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: done } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 20 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const outcome = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: 'sys',
+    initialPrompt: 'test loop',
+    allowedTools: ['mcp__stagehand__snapshot'],
+    maxTurns: 6,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(outcome.subtype, 'success');
+  assert.equal(sawLoopGuard, true);
 });

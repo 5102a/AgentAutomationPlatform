@@ -18,8 +18,19 @@ function enrichSnapshotLinks(tree, links) {
   }).join('\n');
 }
 
-export function formatPairedSnapshot(tree, full = false, links = undefined, identityMap = undefined) {
+export function formatPairedSnapshot(tree, full = false, links = undefined, identityMap = undefined, controlStates = undefined) {
   let enriched = enrichSnapshotLinks(tree, links);
+  if (controlStates && typeof controlStates === 'object') {
+    let stateAnnotated = 0;
+    enriched = enriched.split('\n').map(line => {
+      if (stateAnnotated >= 80) return line;
+      const id = /^\s*\[(\d+(?:-\d+)*)\]\s+\S+/.exec(line)?.[1];
+      const tag = id && controlStates[id];
+      if (!tag || line.includes(tag)) return line;
+      stateAnnotated += 1;
+      return `${line} ${tag}`;
+    }).join('\n');
+  }
   if (identityMap) {
     let annotated = 0;
     enriched = enriched.split('\n').map(line => {
@@ -34,17 +45,117 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
     }).join('\n');
   }
   const mainBudget = 12_000;
-  if (full || enriched.length <= mainBudget) return compactSnapshot(enriched);
-  const lines = enriched.split(/\r?\n/);
-  const landmarks = lines.flatMap((line, index) => /^\s*\[[^\]]+\] main(?:$|[:,])/.test(line) ? [index] : []);
-  if (landmarks.length !== 1) return compactSnapshot(enriched);
+  const nonMainBudget = full ? 24_000 : 16_000;
+  const PORTAL_OVERLAY_RE = /^\s*\[[^\]]+\] (?:dialog|alertdialog|menu|listbox|grid)(?:$|[:,])/;
+  const HEADER_SEARCH_RE = /^\s*\[[^\]]+\] (?:banner|search)(?:$|[:,])/;
+  const INTERACTIVE_INPUT_RE = /\b(?:textbox|searchbox|combobox|spinbutton|checkbox|radio|slider)\b/;
+  const INTERACTIVE_TAIL_RE = /\b(?:textbox|searchbox|combobox|checkbox|radio|button)\b/;
+
+  const extractSubtree = (allLines, idx) => {
+    const baseIndent = allLines[idx].length - allLines[idx].trimStart().length;
+    let endIdx = idx + 1;
+    while (endIdx < allLines.length && (!/^\s*\[\d+(?:-\d+)*\]/.test(allLines[endIdx]) || allLines[endIdx].length - allLines[endIdx].trimStart().length > baseIndent)) {
+      endIdx += 1;
+    }
+    const text = allLines.slice(idx, endIdx).map(line => line.startsWith(' '.repeat(baseIndent)) ? line.slice(baseIndent) : line).join('\n');
+    return { endIdx, text };
+  };
+
+  // 先执行结构降噪压缩（折叠深层空 div 包装与重复文本）再判定是否超预算，
+  // 避免 React/Tailwind 页面因原始空 div 超过 12KB 被误裁为仅保留 <main> 而丢失顶部非语义搜索/筛选栏。
+  const preCompacted = compactSnapshot(enriched, { maxChars: 120_000 });
+  if (preCompacted.length <= mainBudget) return compactSnapshot(preCompacted);
+  if (full && preCompacted.length <= nonMainBudget) return preCompacted;
+
+  const lines = preCompacted.split(/\r?\n/);
+  const landmarks = !full
+    ? lines.flatMap((line, index) => /^\s*\[[^\]]+\] main(?:$|[:,])/.test(line) ? [index] : [])
+    : [];
+
+  // 即使页面没有 <main> 语义标签（或 full: true 超 24KB），裁剪时也必须保留挂载在文档尾部的活动浮层/Portal
+  // （如 Compose 弹窗、MUI Select/Popover、日期弹层、结算抽屉），防止被线性截断导致“失明”。
+  if (landmarks.length !== 1) {
+    if (preCompacted.length <= nonMainBudget) return preCompacted;
+    const headBudget = Math.max(8_000, nonMainBudget - 5_200);
+    const tailOverlays = [];
+    let charPos = 0;
+    for (let i = 0; i < lines.length; i += 1) {
+      const lineLen = lines[i].length + 1;
+      if (charPos >= headBudget - 1_000 && PORTAL_OVERLAY_RE.test(lines[i])) {
+        const { endIdx, text } = extractSubtree(lines, i);
+        tailOverlays.push(text);
+        for (let k = i; k < endIdx; k += 1) charPos += lines[k].length + 1;
+        i = endIdx - 1;
+        continue;
+      }
+      charPos += lineLen;
+    }
+    if (tailOverlays.length > 0) {
+      const overlayBlock = compactSnapshot(tailOverlays.join('\n'), { maxChars: 5_500 });
+      const headLimit = Math.max(6_500, nonMainBudget - overlayBlock.length - 200);
+      const headBlock = compactSnapshot(preCompacted, { maxChars: headLimit });
+      return `${headBlock}\n\n[Active overlay / portal at end of page]\n${overlayBlock}`;
+    }
+    // 部分框架弹窗挂载于 <body> 末尾且未标 role="dialog"；若尾部包含交互表单控件则执行头尾保留裁剪
+    const tailSliceStart = Math.max(headBudget, preCompacted.length - 4_500);
+    const tailLineStart = preCompacted.indexOf('\n', tailSliceStart);
+    const tailText = tailLineStart !== -1 ? preCompacted.slice(tailLineStart + 1) : '';
+    if (tailText.length >= 120 && INTERACTIVE_TAIL_RE.test(tailText)) {
+      const headLimit = Math.max(6_500, nonMainBudget - tailText.length - 180);
+      const cut = Math.max(0, headLimit);
+      const lastNl = preCompacted.lastIndexOf('\n', cut);
+      const headPart = preCompacted.slice(0, lastNl > cut * 0.6 ? lastNl : cut);
+      const omitted = Math.max(0, preCompacted.length - headPart.length - tailText.length);
+      return `${headPart}\n... [middle truncated: ${omitted} chars omitted — use query or scroll to inspect] ...\n[Tail / floating controls]\n${tailText}`;
+    }
+    return compactSnapshot(preCompacted, { maxChars: nonMainBudget });
+  }
 
   const start = landmarks[0];
   const indent = lines[start].length - lines[start].trimStart().length;
   let end = start + 1;
-  while (end < lines.length && (!/^\s*\[\d+-\d+\]/.test(lines[end]) || lines[end].length - lines[end].trimStart().length > indent)) end++;
-  if (end === start + 1) return compactSnapshot(enriched);
+  while (end < lines.length && (!/^\s*\[\d+(?:-\d+)*\]/.test(lines[end]) || lines[end].length - lines[end].trimStart().length > indent)) end++;
+  if (end === start + 1) return compactSnapshot(preCompacted, { maxChars: nonMainBudget });
   const main = lines.slice(start, end).map(line => line.startsWith(' '.repeat(indent)) ? line.slice(indent) : line).join('\n');
+
+  // 现代 SPA（React/Vue/Radix/MUI/AntD）常将 Modal/DatePicker/Popover/Menu 通过 Portal 挂载在 <main> 之外，
+  // 并将全局搜索栏/日期选择器放在 <header>(banner)/search 区域；裁剪为 <main> 时自动保留活动浮层与含交互输入控件的顶部搜索区，
+  // 避免点击顶部搜索/日期弹层后快照“失明”。
+  const overlays = [];
+  const headerControls = [];
+  for (let i = 1; i < lines.length; i += 1) {
+    if (i >= start && i < end) continue;
+    const isPortal = PORTAL_OVERLAY_RE.test(lines[i]);
+    const isHeaderSearch = !isPortal && HEADER_SEARCH_RE.test(lines[i]);
+    if (!isPortal && !isHeaderSearch) continue;
+    const { endIdx, text: subtree } = extractSubtree(lines, i);
+    if (isPortal) {
+      overlays.push(subtree);
+    } else if (INTERACTIVE_INPUT_RE.test(subtree)) {
+      headerControls.push(subtree);
+    }
+    i = endIdx - 1;
+  }
+
+  if (overlays.length > 0 || headerControls.length > 0) {
+    const headerBlock = headerControls.length > 0
+      ? compactSnapshot(headerControls.join('\n'), { maxChars: 2_800 })
+      : '';
+    const overlayBlock = overlays.length > 0
+      ? compactSnapshot(overlays.join('\n'), { maxChars: 5_000 })
+      : '';
+    const used = headerBlock.length + overlayBlock.length + 220;
+    const mainLimit = Math.max(5_000, mainBudget - used);
+    const mainBlock = compactSnapshot(main, { maxChars: mainLimit });
+    const sections = [
+      lines[0],
+      '[Main content view + active header search/overlays. Use snapshot({full:true}) for full navigation/footer.]',
+      ...(headerBlock ? ['\n[Header search / filter controls outside <main>]\n' + headerBlock] : []),
+      mainBlock,
+      ...(overlayBlock ? ['\n[Active overlay / portal outside <main>]\n' + overlayBlock] : []),
+    ];
+    return sections.join('\n');
+  }
   return compactSnapshot(lines[0] + '\n[Main content view. Use snapshot({full:true}) for the rest of the page.]\n' + main, { maxChars: mainBudget });
 }
 

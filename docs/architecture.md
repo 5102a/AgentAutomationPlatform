@@ -8,7 +8,7 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
 
 1. **L0 永不断连边界层**：
    - [mcp/supervisor.mjs](../mcp/supervisor.mjs)：按需 stdio 监督器，监控 `.generation` 与 `mcp/shared/`，热切升级零断连，新版握手失败或 60s 内连续崩溃 3 次自动拉黑并回滚上一稳定版。
-   - [mcp/hub.mjs](../mcp/hub.mjs)：统一精简外骨骼 MCP 入口（`aap`），纯 `node:*` 零第三方依赖，仅暴露 11 个核心工具（`<5KB` Schema，45ms 冷启动），支持纯 MCP 配方编译沉淀、progress/cancel 透明透传、动态超时与无状态 MCP Elicitation 人机确认。
+   - [mcp/hub.mjs](../mcp/hub.mjs)：统一精简外骨骼 MCP 入口（`aap`），纯 `node:*` 零第三方依赖，仅暴露 9 个核心工具（`<4.5KB` Schema，45ms 冷启动；浏览器统一只暴露 L2 `browser_task` 默认 `deepseek-v4.1-flash`，保留桌面外骨骼与 `aap_recipe`/`aap_trace`/`aap_guide`/`aap_resume`），支持纯 MCP 配方编译沉淀、progress/cancel 透明透传、动态超时与无状态 MCP Elicitation 人机确认。
    - [src/cli/index.ts](../src/cli/index.ts)：极简纯本机 CLI（6 个命令域：`mcp`、`doctor`、`update`、`recipe`、`trace`、`version`）。
 2. **平面一：无状态执行平面（Crash-Only · 原生多并发）**：
    - 隔离无头浏览器只读提取、确定性批处理（`browser_batch` / `desktop_batch`）、安全护栏纯函数、无还原窗桌面只读感知、VLM 推理与媒体转码。

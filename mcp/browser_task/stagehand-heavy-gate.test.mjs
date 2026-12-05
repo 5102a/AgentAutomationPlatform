@@ -69,9 +69,38 @@ test('heavy command gate cleans up aborted waiters without leaking slots', async
   assert.equal(gate.stats().active, 0);
 });
 
-test('resolveHeavyConcurrency parses valid bounds and falls back to 1', () => {
+test('resolveHeavyConcurrency parses valid bounds and respects optional fallback', () => {
   assert.equal(resolveHeavyConcurrency(undefined), 1);
   assert.equal(resolveHeavyConcurrency('0'), 1);
   assert.equal(resolveHeavyConcurrency('99'), 1);
   assert.equal(resolveHeavyConcurrency('2'), 2);
+  assert.equal(resolveHeavyConcurrency(undefined, 2), 2);
+  assert.equal(resolveHeavyConcurrency('3', 2), 3);
+});
+
+test('heavy command gate supports live setMaxConcurrent scaling and drains queued ops', async () => {
+  const gate = createHeavyCommandGate({ maxConcurrent: 1 });
+  let releaseFirst;
+  let releaseSecond;
+  let secondStarted = false;
+
+  const first = gate.run('command', { method: 'Page.navigate' }, () => new Promise(resolve => { releaseFirst = resolve; }));
+  const second = gate.run('command', { method: 'Page.captureScreenshot' }, () => {
+    secondStarted = true;
+    return new Promise(resolve => { releaseSecond = resolve; });
+  });
+
+  await Promise.resolve();
+  assert.equal(secondStarted, false);
+  assert.equal(gate.stats().queued, 1);
+
+  assert.equal(gate.setMaxConcurrent(2), 2);
+  await Promise.resolve();
+  assert.equal(secondStarted, true);
+  assert.equal(gate.stats().active, 2);
+  assert.equal(gate.stats().queued, 0);
+
+  releaseFirst('ok1');
+  releaseSecond('ok2');
+  assert.deepEqual(await Promise.all([first, second]), ['ok1', 'ok2']);
 });

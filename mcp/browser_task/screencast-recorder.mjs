@@ -119,7 +119,7 @@ export function normalizeRecordVideo(input, defaultDir) {
   };
 }
 
-export async function encodeRecordingFrames({ frames, framesDir, outDir, format = 'auto', speed = 'auto', maxDurationMs, truncatedByLimit = false, clip, viewport }) {
+export async function encodeRecordingFrames({ frames, framesDir, outDir, format = 'auto', speed = 'auto', maxDurationMs, truncatedByLimit = false, clip, viewport, markers }) {
   let vfFilter = 'pad=ceil(iw/2)*2:ceil(ih/2)*2';
   if (clip && viewport?.width > 0 && viewport?.height > 0) {
     const rx = Math.max(0, Math.min(0.95, clip.x / viewport.width));
@@ -148,6 +148,35 @@ export async function encodeRecordingFrames({ frames, framesDir, outDir, format 
     timeoutMs: 60_000,
   });
   if (!encoded) return null;
+  const cleanMarkers = Array.isArray(markers) && markers.length > 0
+    ? markers.map(m => ({
+        tag: m.tag,
+        offsetMs: Math.max(0, Math.round(Number(m.offsetMs) || 0)),
+        ...(m.op ? { op: m.op } : {}),
+      }))
+    : undefined;
+  let timelineStats;
+  if (cleanMarkers && cleanMarkers.length > 0) {
+    const actionMarkers = cleanMarkers.filter(m => m.tag !== 'start' && m.tag !== 'end');
+    const lastMarkerMs = cleanMarkers.at(-1)?.offsetMs || 0;
+    const totalEndMs = lastMarkerMs > 0 ? lastMarkerMs : Math.max(encoded.durationMs || 0, 0);
+    if (actionMarkers.length > 0) {
+      const firstActionMs = actionMarkers[0].offsetMs;
+      const lastActionMs = actionMarkers.at(-1).offsetMs;
+      timelineStats = {
+        markers: cleanMarkers,
+        actionMarkerCount: actionMarkers.length,
+        leadInMs: firstActionMs,
+        activeSpanMs: Math.max(0, lastActionMs - firstActionMs),
+        leadOutMs: Math.max(0, totalEndMs - lastActionMs),
+      };
+    } else {
+      timelineStats = {
+        markers: cleanMarkers,
+        actionMarkerCount: 0,
+      };
+    }
+  }
   return {
     path: encoded.path,
     format: encoded.format,
@@ -158,5 +187,6 @@ export async function encodeRecordingFrames({ frames, framesDir, outDir, format 
     maxDurationMs,
     truncatedByLimit: Boolean(truncatedByLimit),
     ...(clip ? { clip } : {}),
+    ...(timelineStats ?? {}),
   };
 }

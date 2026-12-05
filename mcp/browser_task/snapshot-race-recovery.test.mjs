@@ -32,6 +32,11 @@ test('非竞态错误不重试，直接抛出', () => {
   assert.match(snapshotSource, /if \(!raced \|\| attempt >= 1\) throw error;/, '非 SNAPSHOT_CHANGED 错误必须立刻抛出');
 });
 
+test('SNAPSHOT_CHANGED 重试必须丢弃过期 knownUrl，且 run 使用同文档路径比对容忍 SPA query/hash 更新', () => {
+  assert.match(snapshotSource, /attempt === 0 \? knownUrl : null/, '重试时必须清空旧 knownUrl 以便重新读取导航后的最新 URL');
+  assert.match(snapshotSource, /!isSameDocumentUrl\(latest\.url, startPageUrl\)/, 'run 应使用同文档比对而非死板全串比对');
+});
+
 test('最终失败分支保留原始错误信息，而不是写死通用文案', () => {
   // 定位到 browserFailure(...) 的实参位置，而不是注释里提到的那个词
   const idx = serverSource.indexOf("isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED'");

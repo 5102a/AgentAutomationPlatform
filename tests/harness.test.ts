@@ -149,3 +149,27 @@ test('guardrail rejects a Skill whose frontmatter name mismatches its directory'
     await dispose(base);
   }
 });
+
+test('guardrail rejects benchmark site or task-ID hardcoding in production MCP runtime', async () => {
+  const { base, root: folder } = await copyRepository();
+  try {
+    const badSiteFile = join(folder, 'mcp', 'browser_task', 'overfit-site.mjs');
+    await writeFile(badSiteFile, "export const isTarget = url => url.includes('evals-gomail');\n", 'utf8');
+    const siteBlocked = await runHarness(folder);
+    assert.notEqual(siteBlocked.code, 0, siteBlocked.output);
+    assert.match(siteBlocked.output, /触发反过拟合红线/);
+    await rm(badSiteFile, { force: true });
+
+    const badTaskIdFile = join(folder, 'mcp', 'shared', 'overfit-task.mjs');
+    await writeFile(badTaskIdFile, "export const special = id => id === 'FE08' || id === 'FH04';\n", 'utf8');
+    const idBlocked = await runHarness(folder);
+    assert.notEqual(idBlocked.code, 0, idBlocked.output);
+    assert.match(idBlocked.output, /触发反过拟合红线/);
+    await rm(badTaskIdFile, { force: true });
+
+    const restored = await runHarness(folder);
+    assert.equal(restored.code, 0, restored.output);
+  } finally {
+    await dispose(base);
+  }
+});

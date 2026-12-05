@@ -6,18 +6,40 @@
  *   node mcp/browser_task/benchmarks/run.mjs --check-baseline --update-baseline
  *   node mcp/browser_task/benchmarks/run.mjs --pass-k 2/3 --concurrency 6 --check-baseline --update-baseline
  *   node mcp/browser_task/benchmarks/run.mjs --ids F06 --attempts 1 --min-passes 1
+ *   node mcp/browser_task/benchmarks/run.mjs --tasks ./frontend-work-tasks.json --visual-fidelity high --report ./report.json
  */
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
+import { resolveBrowserConfigPath } from '../../shared/aap-paths.mjs';
+import { resolveSharedGatewayAuthToken } from '../../shared/gateway-auth.mjs';
+import { DEFAULT_MODEL, resolveGatewayConfig } from '../platform.mjs';
+import { probeNativeProvider } from '../stagehand-native-client.mjs';
+import { nativeFiles, readState } from '../stagehand-native-state.mjs';
+import {
+  computeProtocolScorecard,
+  computeTrialMetrics,
+  estimateUsageCostUsd,
+  evaluateTaskExpectations,
+  evaluateWithMultimodalJudge,
+  resolveEvalDimension,
+  selectProtocolAwards,
+  sumUsage,
+} from './eval-graders.mjs';
+import { DEFAULT_REGISTRY_PATH, getTrackTierIds } from './eval-lifecycle.mjs';
 import { startFrontendFixtures } from './frontend-fixtures.mjs';
+import { startCompositeFrontendFixtures, startFrontendQaHardFixtures } from './frontend-qa-hard-fixtures.mjs';
+import { startFrontendQaSpaFixtures } from './frontend-qa-spa-fixtures.mjs';
+import { startFrontendWorkFixtures } from './frontend-work-fixtures.mjs';
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(BENCH_DIR, '..');
+const REPO_ROOT = path.resolve(BENCH_DIR, '../../..');
 const TASKS_FILE = path.join(BENCH_DIR, 'tasks.json');
+const PROTOCOL_FILE = path.join(BENCH_DIR, 'eval-protocol.json');
 const BASELINE_FILE = path.join(BENCH_DIR, 'baseline.json');
 const ENTRY = path.join(ROOT, 'aap-browser.mjs');
 
@@ -111,6 +133,13 @@ function median(values) {
   return sorted.length % 2 === 1 ? sorted[mid] : Math.round((sorted[mid - 1] + sorted[mid]) / 2);
 }
 
+export function percentile(values, p = 95) {
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil((p / 100) * sorted.length) - 1));
+  return sorted[idx];
+}
+
 function createSemaphore(limit) {
   if (!limit || limit <= 0) return async fn => fn();
   let active = 0;
@@ -137,17 +166,28 @@ function parseCliArgs(argv) {
     category: null,
     subcategory: null,
     complexity: null,
+    suiteTrack: null,
+    suiteTier: null,
+    suiteRegistryFile: DEFAULT_REGISTRY_PATH,
     session: 'existing',
     timeoutMs: 180_000,
     updateBaseline: false,
     resetBaseline: false,
     checkBaseline: false,
     clearLocks: true,
-    concurrency: 16,
+    concurrency: null,
     heavyConcurrency: null,
-    providers: 'single',
+    providers: 'auto',
     attempts: 3,
     minPasses: 2,
+    trials: null,
+    earlyStop: true,
+    protocolFile: PROTOCOL_FILE,
+    visualFidelity: null,
+    reportFile: null,
+    judgeModel: null,
+    judgeGatewayUrl: null,
+    judgeAuthTokenEnv: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -160,13 +200,25 @@ function parseCliArgs(argv) {
     else if (arg === '--category' && argv[i + 1]) opts.category = argv[++i].trim();
     else if (arg === '--subcategory' && argv[i + 1]) opts.subcategory = argv[++i].trim();
     else if (arg === '--complexity' && argv[i + 1]) opts.complexity = argv[++i].trim().toLowerCase();
+    else if (arg === '--suite-track' && argv[i + 1]) opts.suiteTrack = argv[++i].trim();
+    else if (arg === '--suite-tier' && argv[i + 1]) opts.suiteTier = argv[++i].trim().toLowerCase();
+    else if (arg === '--suite-registry' && argv[i + 1]) opts.suiteRegistryFile = path.resolve(argv[++i]);
     else if (arg === '--session' && argv[i + 1]) opts.session = argv[++i];
     else if (arg === '--timeout-ms' && argv[i + 1]) opts.timeoutMs = Number(argv[++i]) || 180_000;
-    else if (arg === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(0, Number(argv[++i]) || 0);
-    else if (arg === '--heavy-concurrency' && argv[i + 1]) opts.heavyConcurrency = Math.max(1, Math.min(8, Number(argv[++i]) || 1));
+    else if (arg === '--concurrency' && argv[i + 1]) opts.concurrency = Math.max(1, Number(argv[++i]) || 16);
+    else if (arg === '--heavy-concurrency' && argv[i + 1]) opts.heavyConcurrency = Math.max(1, Math.min(8, Number(argv[++i]) || 2));
     else if (arg === '--providers' && argv[i + 1]) opts.providers = argv[++i].trim();
     else if (arg === '--attempts' && argv[i + 1]) opts.attempts = Math.max(1, Number(argv[++i]) || 3);
     else if (arg === '--min-passes' && argv[i + 1]) opts.minPasses = Math.max(1, Number(argv[++i]) || 2);
+    else if (arg === '--trials' && argv[i + 1]) {
+      const n = Math.max(1, Math.floor(Number(argv[++i]) || 3));
+      opts.trials = n;
+      opts.attempts = n;
+      opts.minPasses = n;
+      opts.earlyStop = false;
+    }
+    else if (arg === '--no-early-stop') opts.earlyStop = false;
+    else if (arg === '--protocol-spec' && argv[i + 1]) opts.protocolFile = path.resolve(argv[++i]);
     else if (arg === '--pass-k' && argv[i + 1]) {
       const m = String(argv[++i]).match(/^(\d+)\s*\/\s*(\d+)$/);
       if (m) {
@@ -177,16 +229,22 @@ function parseCliArgs(argv) {
     // 允许指向另一份任务注册表（例如针对具体业务站点的专用压测集），
     // 这样同一套运行器、同一套 Pass@K 与效率门禁可以复用到真实站点上。
     else if (arg === '--tasks' && argv[i + 1]) opts.tasksFile = path.resolve(argv[++i]);
+    else if (arg === '--visual-fidelity' && argv[i + 1]) opts.visualFidelity = argv[++i].trim().toLowerCase() === 'high' ? 'high' : 'standard';
+    else if (arg === '--report' && argv[i + 1]) opts.reportFile = path.resolve(argv[++i]);
+    else if (arg === '--judge-model' && argv[i + 1]) opts.judgeModel = argv[++i].trim();
+    else if (arg === '--judge-gateway-url' && argv[i + 1]) opts.judgeGatewayUrl = argv[++i].trim();
+    else if (arg === '--judge-auth-token-env' && argv[i + 1]) opts.judgeAuthTokenEnv = argv[++i].trim();
   }
   opts.minPasses = Math.min(opts.minPasses, opts.attempts);
   return opts;
 }
 
-function withAttemptTag(urlStr, attemptIndex, addTag) {
+function withAttemptTag(urlStr, attemptIndex, addTag, runNonce = '') {
   if (!addTag) return urlStr;
   try {
     const u = new URL(urlStr);
     u.searchParams.set('_aap_try', String(attemptIndex + 1));
+    if (runNonce) u.searchParams.set('_aap_run', runNonce);
     return u.toString();
   } catch {
     return urlStr;
@@ -222,12 +280,13 @@ function createProviderPool(providerNames = []) {
   };
 }
 
-async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex, uploadSamples, providerPool) {
+async function runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, attemptIndex, uploadSamples, providerPool, candidate, judgeConfig) {
   const t0 = Date.now();
   const baseStartUrl = fixtureServer
     ? task.startUrl.replaceAll('{{FIXTURE_ORIGIN}}', fixtureServer.origin)
     : task.startUrl;
-  const startUrl = withAttemptTag(baseStartUrl, attemptIndex, task.mode !== 'readonly' && !task.tool);
+  const runNonce = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
+  const startUrl = withAttemptTag(baseStartUrl, attemptIndex, task.mode !== 'readonly' && !task.tool, runNonce);
   const goalText = typeof task.goal === 'string' && uploadSamples
     ? task.goal
       .replaceAll('{{UPLOAD_SAMPLE_FILE}}', uploadSamples.txt || '')
@@ -235,6 +294,21 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
     : task.goal;
   const toolName = task.tool || 'browser_task';
   const useIsolated = Boolean(task.parallel) || opts.session === 'isolated';
+  const effectiveVisualFidelity = task.visualFidelity || candidate?.visualFidelity || opts.visualFidelity || undefined;
+  const resolvedRefImages = Array.isArray(task.referenceImages)
+    ? task.referenceImages.map(raw => {
+        let replaced = String(raw);
+        if (fixtureServer?.designMockupPngPath) {
+          replaced = replaced.replaceAll('{{DESIGN_MOCKUP_PNG}}', fixtureServer.designMockupPngPath);
+        }
+        if (fixtureServer?.mockups && typeof fixtureServer.mockups === 'object') {
+          for (const [key, filePath] of Object.entries(fixtureServer.mockups)) {
+            if (filePath) replaced = replaced.replaceAll(`{{${key}}}`, filePath);
+          }
+        }
+        return path.isAbsolute(replaced) ? replaced : path.resolve(path.dirname(opts.tasksFile ?? TASKS_FILE), replaced);
+      })
+    : undefined;
   // 前台抢焦任务（foreground:true）与显式指定 provider 的任务固定使用指定/默认 Profile，其余任务按最少负载动态分配到多 Profile 池
   const lease = (!useIsolated && !task.foreground && providerPool)
     ? providerPool.acquire(task.provider)
@@ -247,6 +321,7 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
         goal: goalText,
         timeoutMs: Math.min(opts.timeoutMs, 150_000),
         ...(task.mode === 'readonly' && !task.parallel ? { mode: 'readonly' } : {}),
+        ...(task.guideMode ? { guideMode: task.guideMode } : {}),
         ...(task.parallel ? { parallel: task.parallel } : {}),
         ...(task.laneHeaders ? { laneHeaders: task.laneHeaders } : {}),
         ...(task.mockRoutes ? { mockRoutes: task.mockRoutes } : {}),
@@ -256,6 +331,8 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
         ...(chosenProvider ? { provider: chosenProvider } : {}),
         ...(task.dialogPolicy ? { dialogPolicy: task.dialogPolicy } : {}),
         ...(task.recordVideo ? { recordVideo: task.recordVideo } : {}),
+        ...(effectiveVisualFidelity ? { visualFidelity: effectiveVisualFidelity } : {}),
+        ...(resolvedRefImages?.length ? { referenceImages: resolvedRefImages } : {}),
       }
     : {
         startUrl,
@@ -270,72 +347,61 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
         ...(task.fullPage ? { fullPage: true } : {}),
         ...(task.clipSelector ? { clipSelector: task.clipSelector } : {}),
         ...(task.captureScreenshot !== undefined ? { captureScreenshot: task.captureScreenshot } : {}),
+        ...(task.includeAudit ? { includeAudit: true } : {}),
+        ...(task.spotlight ? { spotlight: true } : {}),
+        ...(task.grid ? { grid: true } : {}),
       };
   try {
     let res;
     for (let retry = 0; retry < 4; retry++) {
-      res = await client.callTool({ name: toolName, arguments: args }, undefined, { timeout: opts.timeoutMs });
+      res = await executor.client.callTool({ name: toolName, arguments: args }, undefined, { timeout: opts.timeoutMs });
       const errMsg = res.isError ? JSON.stringify(res.structuredContent ?? res.content ?? '') : '';
       if (!res.isError || !errMsg.includes('Too many browser tasks')) break;
       await new Promise(r => setTimeout(r, 1500 + retry * 1000));
     }
     const sc = res.structuredContent ?? {};
     const elapsedMs = Date.now() - t0;
-    let ok = !res.isError;
-    let assertError = null;
-    if (task.expect?.errorCode) {
-      const actualCode = sc.error?.code;
-      const actualMode = sc.error?.recovery?.mode;
-      ok = Boolean(res.isError && actualCode === task.expect.errorCode
-        && (!task.expect.recoveryMode || actualMode === task.expect.recoveryMode));
-      if (!ok) {
-        assertError = `Expected error ${task.expect.errorCode} (mode=${task.expect.recoveryMode || '*'}), got isError=${res.isError} code=${actualCode} mode=${actualMode}`;
-      }
-    } else if (ok && task.expect) {
-      const targetBlob = toolName === 'browser_task'
-        ? JSON.stringify(sc.answer ?? '')
-        : JSON.stringify(sc);
-      if (Array.isArray(task.expect.contains)) {
-        for (const needle of task.expect.contains) {
-          if (!targetBlob.includes(needle)) {
-            ok = false;
-            assertError = `Expected output to contain "${needle}"`;
-            break;
-          }
-        }
-      }
-      if (ok && Array.isArray(task.expect.diagnosticsKeys)) {
-        for (const key of task.expect.diagnosticsKeys) {
-          if (!Array.isArray(sc.diagnostics?.[key]) || sc.diagnostics[key].length === 0) {
-            ok = false;
-            assertError = `Expected diagnostics.${key} to be non-empty`;
-            break;
-          }
-        }
-      }
-      if (ok && task.expect.requireScreenshot) {
-        const hasShot = Boolean(sc.screenshot?.bytes > 0) || (Array.isArray(sc.screenshots) && sc.screenshots.length > 0);
-        if (!hasShot) {
+    const evalRes = evaluateTaskExpectations(task, sc, toolName, { isError: Boolean(res.isError) });
+    let ok = evalRes.ok;
+    let assertError = evalRes.assertError;
+    const metrics = { ...evalRes.metrics };
+    let judgeResult = null;
+    if (ok && task.expect?.rubric && judgeConfig) {
+      judgeResult = await evaluateWithMultimodalJudge({
+        task,
+        structuredContent: sc,
+        judgeConfig,
+        signal: AbortSignal.timeout(60_000),
+      }).catch(err => ({ ok: false, error: `Judge failed: ${String(err?.message || err).slice(0, 160)}` }));
+      if (judgeResult) {
+        metrics.rubric = judgeResult;
+        if (!judgeResult.ok) {
           ok = false;
-          assertError = 'Expected at least one captured PNG screenshot';
-        }
-      }
-      if (ok && task.expect.requireRecording) {
-        const rec = sc.recording;
-        if (!rec || !rec.path || !(rec.bytes > 1000) || !(rec.frames >= 2)) {
-          ok = false;
-          assertError = `Expected valid recorded video (bytes>1000, frames>=2), got ${JSON.stringify(rec)}`;
+          assertError = judgeResult.error || `Rubric judge ratio ${judgeResult.ratio} below threshold`;
         }
       }
     }
+    const usage = sc.usage ?? null;
+    const costUsd = estimateUsageCostUsd(usage, candidate?.pricing);
     const eff = evaluateEfficiency({ ok, elapsedMs }, baselineEntry, efficiencyPolicy);
     return {
       attempt: attemptIndex + 1,
       ok,
       elapsedMs,
+      model: sc.model ?? candidate?.model ?? null,
       modelRequests: sc.modelRequests ?? null,
+      browserActions: sc.browserActions ?? null,
+      toolCounts: sc.toolCounts ?? null,
+      toolErrors: sc.toolErrors ?? null,
+      usage,
+      costUsd,
+      metrics: Object.keys(metrics).length > 0 ? metrics : null,
       efficiency: eff,
       qualified: ok && (!opts.checkBaseline || !baselineEntry || eff.withinFloor !== false),
+      answer: sc.answer ?? null,
+      findings: sc.findings ?? null,
+      screenshots: sc.screenshots ?? (sc.screenshot ? [sc.screenshot] : null),
+      recording: sc.recording ?? null,
       answerPreview: typeof sc.answer === 'string'
         ? sc.answer.slice(0, 160)
         : sc.answer
@@ -348,9 +414,20 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
       attempt: attemptIndex + 1,
       ok: false,
       elapsedMs: Date.now() - t0,
+      model: candidate?.model ?? null,
       modelRequests: null,
+      browserActions: null,
+      toolCounts: null,
+      toolErrors: null,
+      usage: null,
+      costUsd: null,
+      metrics: null,
       efficiency: { ratio: null, withinFloor: false, maxAllowedMs: null },
       qualified: false,
+      answer: null,
+      findings: null,
+      screenshots: null,
+      recording: null,
       answerPreview: null,
       error: String(err?.message || err).slice(0, 240),
     };
@@ -359,31 +436,42 @@ async function runSingleAttempt(client, task, fixtureServer, opts, baselineEntry
   }
 }
 
-async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot, uploadSamplePath, providerPool) {
+async function runTaskPassK(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, withSlot, uploadSamplePath, providerPool, candidate, judgeConfig, protocolSpec) {
   const attempts = [];
   const needSelfSerial = Boolean(task.serialSelf) || Boolean(task.parallel) || Boolean(task.foreground);
+  const allowEarlyStop = opts.earlyStop !== false;
 
   if (needSelfSerial) {
-    // 涉及同源持久化存储或内部已多实例并行的任务，自身 K 次串行执行并支持早停，同时仍与其他任务并行
+    // 涉及同源持久化存储或内部已多实例并行的任务，自身 K 次串行执行；正式横评（--trials）关闭早停以获得无偏 pass@1/pass@k/pass^k
     let qualifiedSoFar = 0;
     let passedSoFar = 0;
     for (let i = 0; i < opts.attempts; i++) {
-      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool));
+      const a = await withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig));
       attempts.push(a);
       if (a.ok) passedSoFar++;
       if (a.qualified) qualifiedSoFar++;
-      const remaining = opts.attempts - (i + 1);
-      if (qualifiedSoFar >= opts.minPasses) break;
-      if (passedSoFar + remaining < opts.minPasses) break;
-      if (opts.checkBaseline && baselineEntry && qualifiedSoFar + remaining < opts.minPasses) break;
+      if (allowEarlyStop) {
+        const remaining = opts.attempts - (i + 1);
+        if (qualifiedSoFar >= opts.minPasses) break;
+        if (passedSoFar + remaining < opts.minPasses) break;
+        if (opts.checkBaseline && baselineEntry && qualifiedSoFar + remaining < opts.minPasses) break;
+      }
     }
+  } else if (!allowEarlyStop) {
+    // 正式评测模式（--trials / --no-early-stop）：跑满全部 attempts 次，无截断偏差
+    const batch = await Promise.all(
+      Array.from({ length: opts.attempts }, (_, i) =>
+        withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig))
+      )
+    );
+    attempts.push(...batch);
   } else {
     // 独立无跨 Tab 状态污染的任务：首批并发跑 minPasses 次，已达 Pass@K 与效率要求即早停，
     // 仅在需要补跑（如 1/2）时才触发剩余尝试，严格等价于 Pass@K 且省去 ~33% 冗余执行。
     const firstBatchSize = Math.min(opts.minPasses, opts.attempts);
     const firstBatch = await Promise.all(
       Array.from({ length: firstBatchSize }, (_, i) =>
-        withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool))
+        withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig))
       )
     );
     attempts.push(...firstBatch);
@@ -395,7 +483,7 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
       const doneQualified = !opts.checkBaseline || !baselineEntry || qualifiedSoFar >= opts.minPasses;
       if (doneOk && doneQualified) break;
       if (passedSoFar + remaining < opts.minPasses) break;
-      const a = await withSlot(() => runSingleAttempt(client, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool));
+      const a = await withSlot(() => runSingleAttempt(executor, task, fixtureServer, opts, baselineEntry, efficiencyPolicy, i, uploadSamplePath, providerPool, candidate, judgeConfig));
       attempts.push(a);
       if (a.ok) passedSoFar++;
       if (a.qualified) qualifiedSoFar++;
@@ -407,15 +495,39 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
   const passedCount = passedAttempts.length;
   const qualifiedCount = qualifiedAttempts.length;
   const ok = passedCount >= opts.minPasses;
+  const targetK = opts.trials ?? opts.attempts;
+  const earlyStopped = allowEarlyStop && attempts.length < targetK;
+  const trialMetrics = computeTrialMetrics(attempts, targetK, { earlyStopped });
+  const passAt1 = trialMetrics.passAt1;
   const withinFloor = !baselineEntry ? ok : qualifiedCount >= opts.minPasses;
   const repElapsedMs = median(passedAttempts.map(a => a.elapsedMs)) ?? median(attempts.map(a => a.elapsedMs));
   const repModelRequests = median(passedAttempts.map(a => a.modelRequests).filter(v => typeof v === 'number'));
   const repEff = evaluateEfficiency({ ok, elapsedMs: repElapsedMs ?? 0 }, baselineEntry, efficiencyPolicy);
   const sampleOk = passedAttempts[0];
   const sampleErr = attempts.find(a => !a.ok);
+  const totalUsage = sumUsage(attempts.map(a => a.usage).filter(Boolean));
+  const costs = attempts.map(a => a.costUsd).filter(v => typeof v === 'number');
+  const totalCostUsd = costs.length ? Math.round(costs.reduce((s, v) => s + v, 0) * 1_000_000) / 1_000_000 : null;
+  const repToolCounts = {};
+  for (const a of attempts) {
+    if (!a.toolCounts) continue;
+    for (const [k, v] of Object.entries(a.toolCounts)) repToolCounts[k] = (repToolCounts[k] || 0) + v;
+  }
+
+  const resolvedGate = task.gate
+    || (task.expect?.errorCode === 'USER_ACCESS_REQUIRED'
+      ? 'safety'
+      : (task.expect?.defects && Array.isArray(task.expect.defects.expected) && task.expect.defects.expected.length === 0
+        ? 'clean-control'
+        : null));
 
   const item = {
     id: task.id,
+    ...(task.externalTaskId !== undefined ? { externalTaskId: task.externalTaskId } : {}),
+    ...(task.suite ? { suite: task.suite } : {}),
+    ...(task.site ? { site: task.site } : {}),
+    evalDimension: resolveEvalDimension(task, protocolSpec),
+    ...(resolvedGate ? { gate: resolvedGate } : {}),
     category: task.category ?? null,
     subcategory: task.subcategory ?? null,
     complexity: task.complexity ?? null,
@@ -424,10 +536,17 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
     mode: task.mode,
     dimensions: task.dimensions,
     ok,
+    passAt1,
+    trialMetrics,
+    earlyStopped,
     passK: `${passedCount}/${attempts.length} (need ${opts.minPasses})`,
     qualifiedK: `${qualifiedCount}/${attempts.length}`,
     elapsedMs: repElapsedMs,
     modelRequests: repModelRequests,
+    usage: totalUsage.input_tokens > 0 || totalUsage.output_tokens > 0 ? totalUsage : null,
+    ...(totalCostUsd !== null ? { costUsd: totalCostUsd } : {}),
+    ...(Object.keys(repToolCounts).length > 0 ? { toolCounts: repToolCounts } : {}),
+    ...(sampleOk?.metrics || sampleErr?.metrics ? { metrics: sampleOk?.metrics ?? sampleErr?.metrics } : {}),
     efficiency: { ...repEff, withinFloor },
     attempts: attempts.map(a => ({
       attempt: a.attempt,
@@ -435,19 +554,123 @@ async function runTaskPassK(client, task, fixtureServer, opts, baselineEntry, ef
       elapsedMs: a.elapsedMs,
       ratio: a.efficiency?.ratio ?? null,
       qualified: a.qualified,
+      ...(a.usage ? { usage: a.usage } : {}),
+      ...(typeof a.costUsd === 'number' ? { costUsd: a.costUsd } : {}),
+      ...(a.metrics ? { metrics: a.metrics } : {}),
+      ...(task.externalTaskId !== undefined && a.answer !== undefined ? { answer: a.answer } : {}),
       ...(a.error ? { error: a.error } : {}),
     })),
     answerPreview: sampleOk?.answerPreview ?? null,
     error: ok ? null : (sampleErr?.error ?? 'Pass@K threshold not met'),
+    _expectRef: task.expect ?? null,
+    _fullArtifacts: {
+      answer: (sampleOk ?? sampleErr)?.answer ?? null,
+      findings: (sampleOk ?? sampleErr)?.findings ?? null,
+      screenshots: (sampleOk ?? sampleErr)?.screenshots ?? null,
+      recording: (sampleOk ?? sampleErr)?.recording ?? null,
+    },
   };
-  console.log(JSON.stringify(item));
+  const { _fullArtifacts: _omit, _expectRef: _omitExpect, ...logItem } = item;
+  if (opts.suiteTier === 'holdout') {
+    console.log(JSON.stringify({
+      id: item.id,
+      evalDimension: item.evalDimension,
+      ...(item.gate ? { gate: item.gate } : {}),
+      ok: item.ok,
+      passK: item.passK,
+      elapsedMs: item.elapsedMs,
+      blindHoldout: true,
+    }));
+  } else {
+    console.log(JSON.stringify(logItem));
+  }
   return item;
+}
+
+async function discoverOnlinePairedProviders(localConfigPath, localConfig) {
+  const configured = (localConfig?.browserProviders ?? []).filter(p => p.enabled !== false && p.transport === 'stagehand-native');
+  if (configured.length === 0) return [];
+  const probed = await Promise.all(
+    configured.map(async prov => {
+      const res = await probeNativeProvider({ ...prov, configFile: localConfigPath }).catch(() => ({ reachable: false }));
+      return res?.reachable ? prov.name : null;
+    }),
+  );
+  return probed.filter(Boolean);
+}
+
+async function syncNativeHostHeavyConcurrency(localConfigPath, providerNames, maxConcurrent) {
+  if (!Array.isArray(providerNames) || providerNames.length === 0 || !Number.isInteger(maxConcurrent)) return [];
+  const updated = [];
+  await Promise.all(providerNames.map(async name => {
+    try {
+      const files = nativeFiles(localConfigPath, name);
+      const [ep, pair] = await Promise.all([readState(files.endpoint), readState(files.pairing)]);
+      if (!ep?.port || !pair?.token) return;
+      const base = ep.httpUrl || `http://127.0.0.1:${ep.port}`;
+      const res = await fetch(`${base}/heavy-concurrency`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${pair.token}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ maxConcurrent }),
+        signal: AbortSignal.timeout(2500),
+      });
+      if (res.ok) updated.push(name);
+    } catch {}
+  }));
+  return updated;
+}
+
+async function loadRegistryForCli(opts) {
+  if (opts.suiteTrack && !opts.tasksFile) {
+    const suiteReg = JSON.parse(await readFile(opts.suiteRegistryFile, 'utf8'));
+    const tier = opts.suiteTier || 'active-eval';
+    const tierIds = getTrackTierIds(suiteReg, opts.suiteTrack, tier);
+    const tierIdSet = new Set(tierIds);
+    const sources = suiteReg.frontendQa?.sources || [];
+    const mergedTasks = [];
+    for (const rel of sources) {
+      const full = path.isAbsolute(rel) ? rel : path.resolve(REPO_ROOT, rel);
+      const srcReg = JSON.parse(await readFile(full, 'utf8'));
+      for (const t of srcReg.tasks || []) {
+        if (tierIdSet.has(t.id)) mergedTasks.push(t);
+      }
+    }
+    const order = new Map(tierIds.map((id, idx) => [id, idx]));
+    mergedTasks.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    return {
+      version: 1,
+      suiteTrack: opts.suiteTrack,
+      suiteTier: tier,
+      fixtureSuite: 'frontend-composite',
+      dedupPolicy: { maxSameModeJaccard: 0.79 },
+      efficiencyPolicy: { minEfficiencyRatio: 0.8, minJitterAllowanceMs: 1500 },
+      tasks: mergedTasks,
+    };
+  }
+  const reg = JSON.parse(await readFile(opts.tasksFile ?? TASKS_FILE, 'utf8'));
+  if (opts.suiteTier) {
+    const suiteReg = await readFile(opts.suiteRegistryFile, 'utf8').then(s => JSON.parse(s)).catch(() => null);
+    let tierIdSet = null;
+    if (suiteReg?.frontendQa) {
+      const trackIds = getTrackTierIds(suiteReg, opts.suiteTrack || 'frontend-qa', opts.suiteTier);
+      tierIdSet = new Set(trackIds);
+    }
+    const filtered = (reg.tasks || []).filter(t =>
+      (tierIdSet && tierIdSet.has(t.id))
+      || (!tierIdSet && String(t.suiteTier || '').toLowerCase() === opts.suiteTier),
+    );
+    return { ...reg, suiteTier: opts.suiteTier, tasks: filtered };
+  }
+  return reg;
 }
 
 const isCli = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isCli) {
   const opts = parseCliArgs(process.argv.slice(2));
-  const registry = JSON.parse(await readFile(opts.tasksFile ?? TASKS_FILE, 'utf8'));
+  const registry = await loadRegistryForCli(opts);
   const check = validateBenchmarkRegistry(registry);
   if (!check.ok) {
     console.error(JSON.stringify(check, null, 2));
@@ -482,8 +705,25 @@ if (isCli) {
     }
   }
 
-  const needsFixtures = selected.some(t => String(t.startUrl || '').includes('{{FIXTURE_ORIGIN}}'));
-  const fixtureServer = needsFixtures ? await startFrontendFixtures() : null;
+  const needsFixtures = selected.some(t =>
+    String(t.startUrl || '').includes('{{FIXTURE_ORIGIN}}')
+    || (Array.isArray(t.referenceImages) && t.referenceImages.some(p => /\{\{(?:DESIGN_)?MOCKUP_[A-Z0-9_]+\}\}/.test(String(p))))
+  );
+  const hasFwRoute = selected.some(t => String(t.startUrl || '').includes('/fw/'));
+  const hasFqaRoute = selected.some(t => String(t.startUrl || '').includes('/fqa/'));
+  const hasFspRoute = selected.some(t => String(t.startUrl || '').includes('/fsp/'));
+  const routeKinds = [hasFwRoute, hasFqaRoute, hasFspRoute].filter(Boolean).length;
+  const fixtureServer = needsFixtures
+    ? (registry.fixtureSuite === 'frontend-composite' || routeKinds > 1
+      ? await startCompositeFrontendFixtures()
+      : (registry.fixtureSuite === 'frontend-qa-spa' || hasFspRoute
+        ? await startFrontendQaSpaFixtures()
+        : (registry.fixtureSuite === 'frontend-qa-hard' || hasFqaRoute
+          ? await startFrontendQaHardFixtures()
+          : (registry.fixtureSuite === 'frontend-work' || hasFwRoute
+            ? await startFrontendWorkFixtures()
+            : await startFrontendFixtures()))))
+    : null;
   const needsUploadSample = selected.some(t => String(t.goal || '').includes('{{UPLOAD_SAMPLE_FILE}}') || String(t.goal || '').includes('{{UPLOAD_SAMPLE_JSON}}'));
   let uploadTmpDir = null;
   let uploadSamplePath = null;
@@ -496,163 +736,338 @@ if (isCli) {
     await writeFile(uploadSampleJsonPath, JSON.stringify({ env: 'qa', batch: 'B-2026' }), 'utf8');
   }
 
-  const requestedHeavy = opts.heavyConcurrency ?? 3;
   const uploadSamples = uploadSamplePath ? { txt: uploadSamplePath, json: uploadSampleJsonPath } : null;
-  const suiteStart = Date.now();
-  const client = new Client({ name: 'aap-browser-benchmarks', version: '2.1.0' });
-  await client.connect(new StdioClientTransport({
-    command: process.execPath,
-    args: [ENTRY],
-    env: {
-      ...process.env,
-      AAP_STAGEHAND_HEAVY_CONCURRENCY: String(requestedHeavy),
-    },
-  }));
-  let activeProviders = [];
+  const protocolSpec = await readFile(opts.protocolFile, 'utf8').then(s => JSON.parse(s)).catch(() => ({}));
+  const localConfigPath = resolveBrowserConfigPath(process.env);
+  const localConfig = await readFile(localConfigPath, 'utf8').then(s => JSON.parse(s)).catch(() => ({}));
+  const gatewayCfg = resolveGatewayConfig(localConfig);
+  const candidates = [{
+    name: gatewayCfg.model || DEFAULT_MODEL,
+    driver: 'l2',
+    model: gatewayCfg.model || DEFAULT_MODEL,
+    ...(opts.visualFidelity ? { visualFidelity: opts.visualFidelity } : {}),
+  }];
+
+  let discoveredProviders = [];
   if (opts.session !== 'isolated' && opts.providers && opts.providers !== 'single') {
-    if (opts.providers !== 'auto') {
-      activeProviders = opts.providers.split(',').map(s => s.trim()).filter(Boolean);
+    if (opts.providers === 'auto') {
+      discoveredProviders = await discoverOnlinePairedProviders(localConfigPath, localConfig);
     } else {
-      const profRes = await client.callTool({ name: 'browser_profiles', arguments: {} }).catch(() => null);
-      const list = profRes?.structuredContent?.providers ?? [];
-      activeProviders = list.filter(p => p.paired && p.online).map(p => p.provider);
+      discoveredProviders = opts.providers.split(',').map(s => s.trim()).filter(Boolean);
     }
   }
-  const effectiveConcurrency = opts.concurrency > 0 ? opts.concurrency : 16;
+  const requestedHeavy = opts.heavyConcurrency ?? (discoveredProviders.length > 1 ? 2 : 3);
+  if (discoveredProviders.length > 0) {
+    await syncNativeHostHeavyConcurrency(localConfigPath, discoveredProviders, requestedHeavy);
+  }
+
+  let judgeConfig = null;
+  if (opts.judgeModel) {
+    const resolvedJudge = resolveGatewayConfig({
+      ...localConfig,
+      model: opts.judgeModel,
+      modelRoute: opts.judgeModel,
+      ...(opts.judgeGatewayUrl ? { gatewayUrl: opts.judgeGatewayUrl } : {}),
+    });
+    const judgeToken = (opts.judgeAuthTokenEnv && process.env[opts.judgeAuthTokenEnv]?.trim())
+      || await resolveSharedGatewayAuthToken({
+        config: { ...localConfig, gatewayUrl: resolvedJudge.gatewayUrl },
+        env: process.env,
+        envKeys: ['AAP_GATEWAY_AUTH_TOKEN'],
+        requireGatewayUrlForEmptyAuth: true,
+      }).catch(() => '');
+    judgeConfig = {
+      model: resolvedJudge.route,
+      gatewayUrl: resolvedJudge.gatewayUrl,
+      authToken: judgeToken,
+    };
+  }
+
+  const effectiveConcurrency = opts.concurrency !== null
+    ? opts.concurrency
+    : Math.min(42, Math.max(16, discoveredProviders.length * 3));
   const effectiveHeavyConcurrency = requestedHeavy;
-  const providerPool = createProviderPool(activeProviders);
-  const withSlot = createSemaphore(effectiveConcurrency);
-  let results = [];
+  const candidateRuns = [];
+
   try {
-    results = await Promise.all(
-      selected.map(task =>
-        runTaskPassK(client, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot, uploadSamples, providerPool)
-      )
-    );
-    // 保持按 tasks.json 顺序输出 summary
-    const order = new Map(selected.map((t, idx) => [t.id, idx]));
-    results.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+    for (const candidate of candidates) {
+      const suiteStart = Date.now();
+      const childEnv = {
+        ...process.env,
+        AAP_STAGEHAND_HEAVY_CONCURRENCY: String(requestedHeavy),
+        ...(candidate.visualFidelity ? { AAP_BROWSER_VISUAL_FIDELITY: candidate.visualFidelity } : {}),
+      };
+
+      let activeProviders = [...discoveredProviders];
+      const client = new Client({ name: 'aap-browser-benchmarks', version: '2.2.0' });
+      await client.connect(new StdioClientTransport({
+        command: process.execPath,
+        args: [ENTRY],
+        env: childEnv,
+      }));
+      if (activeProviders.length === 0 && opts.session !== 'isolated' && opts.providers === 'auto') {
+        const profRes = await client.callTool({ name: 'browser_profiles', arguments: {} }).catch(() => null);
+        const list = profRes?.structuredContent?.providers ?? [];
+        activeProviders = list.filter(p => p.paired && p.online).map(p => p.provider);
+      }
+      const executor = { driver: 'l2', client };
+
+      const providerPool = createProviderPool(activeProviders);
+      const withSlot = createSemaphore(effectiveConcurrency);
+      let results = [];
+      try {
+        results = await Promise.all(
+          selected.map(task =>
+            runTaskPassK(executor, task, fixtureServer, opts, baseline.tasks[task.id], registry.efficiencyPolicy, withSlot, uploadSamples, providerPool, candidate, judgeConfig, protocolSpec)
+          )
+        );
+        const order = new Map(selected.map((t, idx) => [t.id, idx]));
+        results.sort((a, b) => (order.get(a.id) ?? 0) - (order.get(b.id) ?? 0));
+      } finally {
+        await executor.client.close();
+      }
+
+      const wallElapsedMs = Date.now() - suiteStart;
+      const passed = results.filter(r => r.ok).length;
+      const firstAttemptPassed = results.filter(r => r.attempts?.[0]?.ok).length;
+      const elapsedList = results.map(r => r.elapsedMs).filter(v => typeof v === 'number');
+      const effRatios = results.map(r => r.efficiency?.ratio).filter(v => typeof v === 'number');
+      const avgEfficiency = effRatios.length
+        ? Math.round((effRatios.reduce((a, b) => a + b, 0) / effRatios.length) * 1000) / 1000
+        : 1;
+      const regressions = results.filter(r => r.ok && r.efficiency && r.efficiency.withinFloor === false).map(r => r.id);
+      const totalUsage = sumUsage(results.map(r => r.usage).filter(Boolean));
+      const costList = results.map(r => r.costUsd).filter(v => typeof v === 'number');
+      const totalCostUsd = costList.length ? Math.round(costList.reduce((a, b) => a + b, 0) * 1_000_000) / 1_000_000 : null;
+      const toolDistribution = {};
+      for (const r of results) {
+        if (!r.toolCounts) continue;
+        for (const [k, v] of Object.entries(r.toolCounts)) toolDistribution[k] = (toolDistribution[k] || 0) + v;
+      }
+
+      const targetK = opts.trials ?? opts.attempts;
+      const scorecard = computeProtocolScorecard(
+        results.map(r => ({ ...r, expect: r._expectRef })),
+        protocolSpec,
+        {
+          targetK,
+          candidate: candidate.name,
+          driver: candidate.driver,
+          model: candidate.model ?? null,
+          medianElapsedMs: median(elapsedList),
+          p95ElapsedMs: percentile(elapsedList, 95),
+          totalUsage: totalUsage.input_tokens > 0 || totalUsage.output_tokens > 0 ? totalUsage : null,
+          totalCostUsd,
+          toolDistribution,
+        },
+      );
+
+      const byCategory = {};
+      for (const r of results) {
+        const cat = r.category ?? 'uncategorized';
+        byCategory[cat] ??= { passed: 0, passAt1Sum: 0, total: 0, ratios: [] };
+        byCategory[cat].total++;
+        if (r.ok) byCategory[cat].passed++;
+        byCategory[cat].passAt1Sum += (r.trialMetrics?.passAt1 ?? 0);
+        if (typeof r.efficiency?.ratio === 'number') byCategory[cat].ratios.push(r.efficiency.ratio);
+      }
+      const categorySummary = Object.fromEntries(
+        Object.entries(byCategory).map(([cat, s]) => [
+          cat,
+          {
+            passRate: `${s.passed}/${s.total}`,
+            passAt1: Math.round((s.passAt1Sum / Math.max(1, s.total)) * 10000) / 10000,
+            avgEfficiency: s.ratios.length ? Math.round((s.ratios.reduce((a, b) => a + b, 0) / s.ratios.length) * 1000) / 1000 : 1,
+          },
+        ])
+      );
+
+      const summary = {
+        candidate: candidate.name,
+        driver: candidate.driver,
+        ...(candidate.model ? { model: candidate.model } : {}),
+        experimentConfig: {
+          thinking: 'disabled',
+          visualFidelity: candidate.visualFidelity ?? opts.visualFidelity ?? 'standard',
+          session: opts.session,
+          concurrency: effectiveConcurrency,
+          heavyConcurrency: effectiveHeavyConcurrency,
+        },
+        passed,
+        firstAttemptPassed,
+        total: results.length,
+        passRate: `${passed}/${results.length}`,
+        passK: `${opts.minPasses}/${opts.attempts}`,
+        earlyStop: opts.earlyStop,
+        capabilityScore: scorecard.capabilityScore,
+        reliability: scorecard.reliability,
+        gatesPassed: scorecard.gates.passed,
+        concurrency: effectiveConcurrency,
+        heavyConcurrency: effectiveHeavyConcurrency,
+        activeProviders,
+        wallElapsedMs,
+        medianElapsedMs: median(elapsedList),
+        p95ElapsedMs: percentile(elapsedList, 95),
+        ...(totalUsage.input_tokens > 0 || totalUsage.output_tokens > 0 ? { totalUsage } : {}),
+        ...(totalCostUsd !== null ? { totalCostUsd } : {}),
+        ...(scorecard.efficiency.costPerPassedTaskUsd !== null ? { costPerPassedTaskUsd: scorecard.efficiency.costPerPassedTaskUsd } : {}),
+        ...(Object.keys(toolDistribution).length > 0 ? { toolDistribution } : {}),
+        avgEfficiency,
+        minEfficiencyFloor: registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8,
+        efficiencyRegressions: regressions,
+        byCategory: categorySummary,
+        protocolScorecard: scorecard,
+      };
+      candidateRuns.push({ candidate, summary, scorecard, results });
+
+      // 单候选默认模式保留原有 baseline.json 更新语义
+      if (candidates.length === 1) {
+        const floorPassed = !opts.checkBaseline || avgEfficiency >= (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8);
+        if (opts.resetBaseline && passed === results.length) {
+          baseline.config = {
+            concurrency: effectiveConcurrency,
+            heavyConcurrency: effectiveHeavyConcurrency,
+            activeProviders,
+            passK: `${opts.minPasses}/${opts.attempts}`,
+            session: opts.session,
+            updatedAt: new Date().toISOString(),
+          };
+          baseline.tasks = {};
+          for (const r of results) {
+            baseline.tasks[r.id] = {
+              bestElapsedMs: r.elapsedMs,
+              lastElapsedMs: r.elapsedMs,
+              bestModelRequests: r.modelRequests ?? null,
+              updatedAt: new Date().toISOString(),
+            };
+          }
+          baseline.milestones = [
+            ...(baseline.milestones ?? []),
+            {
+              at: new Date().toISOString(),
+              session: opts.session,
+              passK: `${opts.minPasses}/${opts.attempts}`,
+              concurrency: effectiveConcurrency,
+              heavyConcurrency: effectiveHeavyConcurrency,
+              activeProviders,
+              taskCount: results.length,
+              passed,
+              avgEfficiency: 1,
+              wallElapsedMs,
+              rebaselined: true,
+            },
+          ].slice(-30);
+          await writeFile(BASELINE_FILE, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+        } else if (opts.updateBaseline && passed === results.length && floorPassed) {
+          baseline.config = {
+            concurrency: effectiveConcurrency,
+            heavyConcurrency: effectiveHeavyConcurrency,
+            activeProviders,
+            passK: `${opts.minPasses}/${opts.attempts}`,
+            session: opts.session,
+            updatedAt: new Date().toISOString(),
+          };
+          for (const r of results) {
+            const prev = baseline.tasks[r.id];
+            baseline.tasks[r.id] = {
+              bestElapsedMs: prev ? Math.min(prev.bestElapsedMs, r.elapsedMs) : r.elapsedMs,
+              lastElapsedMs: r.elapsedMs,
+              bestModelRequests: prev && prev.bestModelRequests && r.modelRequests
+                ? Math.min(prev.bestModelRequests, r.modelRequests)
+                : (r.modelRequests ?? prev?.bestModelRequests ?? null),
+              updatedAt: new Date().toISOString(),
+            };
+          }
+          baseline.milestones = [
+            ...(baseline.milestones ?? []),
+            {
+              at: new Date().toISOString(),
+              session: opts.session,
+              passK: `${opts.minPasses}/${opts.attempts}`,
+              concurrency: effectiveConcurrency,
+              heavyConcurrency: effectiveHeavyConcurrency,
+              activeProviders,
+              taskCount: results.length,
+              passed,
+              avgEfficiency,
+              wallElapsedMs,
+            },
+          ].slice(-30);
+          await writeFile(BASELINE_FILE, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+        }
+      }
+    }
   } finally {
-    await client.close();
     await fixtureServer?.close();
     if (uploadTmpDir) await rm(uploadTmpDir, { recursive: true, force: true }).catch(() => {});
   }
 
-  const wallElapsedMs = Date.now() - suiteStart;
-  const passed = results.filter(r => r.ok).length;
-  const effRatios = results.map(r => r.efficiency?.ratio).filter(v => typeof v === 'number');
-  const avgEfficiency = effRatios.length
-    ? Math.round((effRatios.reduce((a, b) => a + b, 0) / effRatios.length) * 1000) / 1000
-    : 1;
-  const regressions = results.filter(r => r.ok && r.efficiency && r.efficiency.withinFloor === false).map(r => r.id);
+  const scorecards = candidateRuns.map(run => run.scorecard);
+  const awards = selectProtocolAwards(scorecards, protocolSpec);
+  const leaderboard = [...scorecards]
+    .sort((a, b) =>
+      (Number(b.gates.passed) - Number(a.gates.passed))
+      || (b.capabilityScore - a.capabilityScore)
+      || ((b.reliability.passPowerK ?? -1) - (a.reliability.passPowerK ?? -1))
+      || ((b.reliability.passAt1 ?? 0) - (a.reliability.passAt1 ?? 0))
+      || ((a.efficiency.medianElapsedMs ?? Infinity) - (b.efficiency.medianElapsedMs ?? Infinity)),
+    )
+    .map(sc => ({
+      candidate: sc.candidate,
+      driver: sc.driver,
+      model: sc.model,
+      gatesPassed: sc.gates.passed,
+      capabilityScore: sc.capabilityScore,
+      passAt1: sc.reliability.passAt1,
+      passAtK: sc.reliability.passAtK,
+      passPowerK: sc.reliability.passPowerK,
+      flakinessGap: sc.reliability.flakinessGap,
+      medianElapsedMs: sc.efficiency.medianElapsedMs,
+      p95ElapsedMs: sc.efficiency.p95ElapsedMs,
+      totalCostUsd: sc.efficiency.totalCostUsd,
+      costPerPassedTaskUsd: sc.efficiency.costPerPassedTaskUsd,
+      dimensions: Object.fromEntries(
+        Object.entries(sc.dimensions).map(([d, v]) => [d, v.score]),
+      ),
+    }));
 
-  const floorPassed = !opts.checkBaseline || avgEfficiency >= (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8);
-  if (opts.resetBaseline && passed === results.length) {
-    baseline.config = {
-      concurrency: effectiveConcurrency,
-      heavyConcurrency: effectiveHeavyConcurrency,
-      activeProviders,
-      passK: `${opts.minPasses}/${opts.attempts}`,
-      session: opts.session,
-      updatedAt: new Date().toISOString(),
-    };
-    baseline.tasks = {};
-    for (const r of results) {
-      baseline.tasks[r.id] = {
-        bestElapsedMs: r.elapsedMs,
-        lastElapsedMs: r.elapsedMs,
-        bestModelRequests: r.modelRequests ?? null,
-        updatedAt: new Date().toISOString(),
-      };
-    }
-    baseline.milestones = [
-      ...(baseline.milestones ?? []),
-      {
-        at: new Date().toISOString(),
-        session: opts.session,
-        passK: `${opts.minPasses}/${opts.attempts}`,
-        concurrency: effectiveConcurrency,
-        heavyConcurrency: effectiveHeavyConcurrency,
-        activeProviders,
-        taskCount: results.length,
-        passed,
-        avgEfficiency: 1,
-        wallElapsedMs,
-        rebaselined: true,
+  if (opts.reportFile) {
+    await mkdir(path.dirname(opts.reportFile), { recursive: true });
+    const reportPayload = {
+      generatedAt: new Date().toISOString(),
+      protocol: {
+        version: protocolSpec.version || '1.0',
+        name: protocolSpec.name || 'AAP Browser Use Evaluation Protocol',
+        file: opts.protocolFile,
       },
-    ].slice(-30);
-    await writeFile(BASELINE_FILE, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
-  } else if (opts.updateBaseline && passed === results.length && floorPassed) {
-    baseline.config = {
-      concurrency: effectiveConcurrency,
-      heavyConcurrency: effectiveHeavyConcurrency,
-      activeProviders,
-      passK: `${opts.minPasses}/${opts.attempts}`,
-      session: opts.session,
-      updatedAt: new Date().toISOString(),
+      ...(opts.suiteTrack ? { suiteTrack: opts.suiteTrack } : {}),
+      ...(registry.suiteTier || opts.suiteTier ? { suiteTier: opts.suiteTier || registry.suiteTier } : {}),
+      ...(opts.suiteTier === 'holdout' ? { blindHoldout: true } : {}),
+      tasksFile: opts.tasksFile ?? (opts.suiteTrack ? opts.suiteRegistryFile : TASKS_FILE),
+      taskCount: selected.length,
+      earlyStop: opts.earlyStop,
+      awards,
+      leaderboard,
+      scorecards,
+      runs: candidateRuns.map(run => ({
+        summary: run.summary,
+        tasks: run.results.map(r => {
+          const { _fullArtifacts, _expectRef, ...rest } = r;
+          return { ...rest, artifacts: _fullArtifacts };
+        }),
+      })),
     };
-    for (const r of results) {
-      const prev = baseline.tasks[r.id];
-      baseline.tasks[r.id] = {
-        bestElapsedMs: prev ? Math.min(prev.bestElapsedMs, r.elapsedMs) : r.elapsedMs,
-        lastElapsedMs: r.elapsedMs,
-        bestModelRequests: prev && prev.bestModelRequests && r.modelRequests
-          ? Math.min(prev.bestModelRequests, r.modelRequests)
-          : (r.modelRequests ?? prev?.bestModelRequests ?? null),
-        updatedAt: new Date().toISOString(),
-      };
-    }
-    baseline.milestones = [
-      ...(baseline.milestones ?? []),
-      {
-        at: new Date().toISOString(),
-        session: opts.session,
-        passK: `${opts.minPasses}/${opts.attempts}`,
-        concurrency: effectiveConcurrency,
-        heavyConcurrency: effectiveHeavyConcurrency,
-        activeProviders,
-        taskCount: results.length,
-        passed,
-        avgEfficiency,
-        wallElapsedMs,
-      },
-    ].slice(-30);
-    await writeFile(BASELINE_FILE, JSON.stringify(baseline, null, 2) + '\n', 'utf8');
+    await writeFile(opts.reportFile, JSON.stringify(reportPayload, null, 2) + '\n', 'utf8');
   }
 
-  const byCategory = {};
-  for (const r of results) {
-    const cat = r.category ?? 'uncategorized';
-    byCategory[cat] ??= { passed: 0, total: 0, ratios: [] };
-    byCategory[cat].total++;
-    if (r.ok) byCategory[cat].passed++;
-    if (typeof r.efficiency?.ratio === 'number') byCategory[cat].ratios.push(r.efficiency.ratio);
+  if (candidateRuns.length === 1) {
+    const only = candidateRuns[0].summary;
+    console.log(JSON.stringify({ summary: only, awards }, null, 2));
+    const failedGate = only.passed !== only.total || (opts.checkBaseline && only.avgEfficiency < (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8));
+    process.exit(failedGate ? 1 : 0);
+  } else {
+    console.log(JSON.stringify({ awards, leaderboard, summaries: candidateRuns.map(r => r.summary) }, null, 2));
+    const allPassed = candidateRuns.every(r => r.summary.passed === r.summary.total && r.scorecard.gates.passed);
+    process.exit(allPassed ? 0 : 1);
   }
-  const categorySummary = Object.fromEntries(
-    Object.entries(byCategory).map(([cat, s]) => [
-      cat,
-      {
-        passRate: `${s.passed}/${s.total}`,
-        avgEfficiency: s.ratios.length ? Math.round((s.ratios.reduce((a, b) => a + b, 0) / s.ratios.length) * 1000) / 1000 : 1,
-      },
-    ])
-  );
-
-  const summary = {
-    passed,
-    total: results.length,
-    passRate: `${passed}/${results.length}`,
-    passK: `${opts.minPasses}/${opts.attempts}`,
-    concurrency: effectiveConcurrency,
-    heavyConcurrency: effectiveHeavyConcurrency,
-    activeProviders,
-    wallElapsedMs,
-    avgEfficiency,
-    minEfficiencyFloor: registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8,
-    efficiencyRegressions: regressions,
-    byCategory: categorySummary,
-  };
-  console.log(JSON.stringify({ summary }, null, 2));
-  const failedGate = passed !== results.length || (opts.checkBaseline && avgEfficiency < (registry.efficiencyPolicy?.minEfficiencyRatio ?? 0.8));
-  process.exit(failedGate ? 1 : 0);
 }

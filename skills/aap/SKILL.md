@@ -15,14 +15,14 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 | 阶梯 | 工具 / 入口 | 适用场景 | 耗时与成本 |
 | --- | --- | --- | --- |
-| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据（`includeInteractive: true` 自动穿透 Shadow DOM `>>>` 与同源 Iframe，`keepSession: true` 返回 60s 复用 `sessionId`；复杂读取可直接传 `probe` 受控只读 JS，自动加 CDP 403 写熔断锁与凭证脱敏）、前端视觉验收、桌面纯 AX 感知（`includeScreenshot: false`） | < 1s / 0 模型 |
-| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（传 `sessionId` 同 Tab 直跑；支持 `click/fill/select/check/press/hover/scroll/read/extract/wait/goto` + 下沉原语 `drag/upload/dialog/tab/eval_action` + `>>>` Shadow DOM + `frame` 同源 Iframe + 双定位 + 智能 `dryRun` 写预演） | < 2s / 0 模型 |
-| **L2 灵巧手**<br>（受控探索） | `browser_task` / `desktop_task` | **按需走 L2**：陌生 5+ 步高噪音多页探索、DevTools 仿真、录屏或 `parallel` 并发核验（常规拖拽/Shadow/Iframe/上传/弹窗/多 Tab 优先由强模型直驱 L0+L1 完成） | 5–30s / 小模型 |
+| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据（`includeInteractive: true` 自动穿透 Shadow DOM `>>>` 与同源 Iframe，`keepSession: true` 返回 60s 复用 `sessionId`；复杂读取可直接传 `probe` 受控只读 JS，自动加 CDP 403 写熔断锁与凭证脱敏）、前端视觉验收与全页盲审体检（`includeAudit: true` / `fullPage` + `spotlight` 防重叠标注 / `grid: true` 像素坐标标尺）、桌面纯 AX 感知（`includeScreenshot: false`） | < 1s / 0 模型 |
+| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（传 `sessionId` 同 Tab 直跑；支持 `click/fill/select/check/press/hover/scroll/read/extract/wait/goto` + 下沉原语 `drag/upload/dialog/tab/eval_action/pointer_click/pointer_drag/pointer_wheel` + `>>>` Shadow DOM + `frame` 同源 Iframe + 双定位 + 智能 `dryRun` 写预演） | < 2s / 0 模型 |
+| **L2 灵巧手**<br>（浏览器统一主力 / 桌面受控探索） | `browser_task` / `desktop_task` | **统一网关 `mcp/hub.mjs` 下浏览器唯一执行入口（默认主力 `deepseek-v4.1-flash` 关闭思考）**：覆盖多页交互、前端盲审体检 `audit`、高保真视觉与设计稿对照（`visualFidelity: "high"` + `referenceImages`）、动态视口/暗黑仿真、录屏、泳道/Mock 与安全护栏 | 5–30s / 小模型 |
 | **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`aap_trace` / `browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、全链路脱敏轨迹排障与优化分析 | 实时 |
 
 **两种接入形态（均经 `supervisor.mjs` 零断连热重载）**：
-- **极简单入口（推荐低上下文税）**：`aap mcp install aap --client <claude|codex|all>`（指向 `mcp/hub.mjs`，仅 11 个核心工具、Schema < 5KB，低频参数与配方参数表经 `aap_discover` 按需拉取，实时透传进度与取消信号）。
-- **独立双肢体入口**：`aap mcp install --all --client all`（分别注册 `aap_browser_use` 与 `aap_computer_use`）。
+- **极简单入口（推荐低上下文税）**：`aap mcp install aap --client <claude|codex|all>`（指向 `mcp/hub.mjs`，仅 9 个核心工具、Schema < 4.5KB；浏览器统一走 L2 `browser_task` 默认 `deepseek-v4.1-flash`，保留桌面 `desktop_inspect/batch/task` 与 `aap_discover/recipe/guide/resume/trace`，低频参数经 `aap_discover` 按需拉取，实时透传进度与取消信号）。
+- **独立双肢体入口**：`aap mcp install --all --client all`（分别注册 `aap_browser_use` 与 `aap_computer_use`；仅独立 `aap_browser_use` 保留底层 `browser_profiles/extract/inspect/batch` 工具）。
 
 ---
 

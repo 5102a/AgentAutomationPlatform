@@ -17,6 +17,7 @@ export function compactBrowserMessages(messages, {
   maxSnapshots = MAX_RETAINED_SNAPSHOTS,
   maxImages = MAX_RETAINED_IMAGES,
   minSnapshotChars = FOLD_SNAPSHOT_MIN_CHARS,
+  foldStride = 1,
 } = {}) {
   const snapshotRefs = [];
   const imageRefs = [];
@@ -29,6 +30,19 @@ export function compactBrowserMessages(messages, {
       if (markerIdx !== -1 && (msg.content.length - markerIdx) >= minSnapshotChars) {
         snapshotRefs.push({ mIdx, bIdx: -1, kind: 'initial_prompt', markerIdx });
       }
+      continue;
+    }
+    if (mIdx === 0 && Array.isArray(msg.content)) {
+      for (let bIdx = 0; bIdx < msg.content.length; bIdx += 1) {
+        const block = msg.content[bIdx];
+        if (block?.type === 'text' && typeof block.text === 'string') {
+          const markerIdx = block.text.indexOf(INITIAL_SNAPSHOT_MARKER);
+          if (markerIdx !== -1 && (block.text.length - markerIdx) >= minSnapshotChars) {
+            snapshotRefs.push({ mIdx, bIdx, kind: 'initial_prompt_block', markerIdx });
+          }
+        }
+      }
+      // 首轮参考图（referenceImages）属于任务输入约束，不参与历史截图折叠
       continue;
     }
     if (!Array.isArray(msg.content)) continue;
@@ -53,7 +67,9 @@ export function compactBrowserMessages(messages, {
     }
   }
 
-  const foldSnapCount = Math.max(0, snapshotRefs.length - maxSnapshots);
+  const rawFoldSnap = Math.max(0, snapshotRefs.length - maxSnapshots);
+  const stride = Math.max(1, Math.floor(Number(foldStride) || 1));
+  const foldSnapCount = stride > 1 ? Math.floor(rawFoldSnap / stride) * stride : rawFoldSnap;
   const foldImgCount = Math.max(0, imageRefs.length - maxImages);
   if (foldSnapCount === 0 && foldImgCount === 0) return messages;
 
@@ -80,6 +96,26 @@ export function compactBrowserMessages(messages, {
           content: `${prefix}\n\n${headerLine} [Folded (${snapPart.length} chars) — newer snapshots are available below.]`,
         };
       }
+    }
+    if (mIdx === 0 && Array.isArray(msg.content)) {
+      let changed = false;
+      const nextContent = msg.content.map((block, bIdx) => {
+        if (block?.type === 'text' && typeof block.text === 'string' && snapSet.has(`0:${bIdx}:-1`)) {
+          const markerIdx = block.text.indexOf(INITIAL_SNAPSHOT_MARKER);
+          if (markerIdx !== -1) {
+            changed = true;
+            const prefix = block.text.slice(0, markerIdx);
+            const snapPart = block.text.slice(markerIdx);
+            const headerLine = snapPart.trimStart().split(/\r?\n/u, 1)[0] || '[INITIAL PAGE SNAPSHOT]';
+            return {
+              ...block,
+              text: `${prefix}\n\n${headerLine} [Folded (${snapPart.length} chars) — newer snapshots are available below.]`,
+            };
+          }
+        }
+        return block;
+      });
+      return changed ? { ...msg, content: nextContent } : msg;
     }
     if (!Array.isArray(msg.content)) return msg;
     let changed = false;
@@ -148,6 +184,8 @@ export async function runInProcessBrowserAgent({
   gatewayUrl,
   authToken,
   model,
+  maxRetainedImages = MAX_RETAINED_IMAGES,
+  initialImages = [],
   systemPrompt,
   initialPrompt,
   allowedTools,
@@ -193,12 +231,36 @@ export async function runInProcessBrowserAgent({
       });
     }
 
-    const messages = [{ role: 'user', content: initialPrompt }];
+    const validInitialImages = Array.isArray(initialImages) ? initialImages.filter(img => img?.data) : [];
+    const initialContent = validInitialImages.length > 0
+      ? [
+          { type: 'text', text: initialPrompt },
+          ...validInitialImages.flatMap((img, idx) => ([
+            ...(img.label ? [{ type: 'text', text: `[Reference image #${idx + 1}: ${img.label}]` }] : []),
+            {
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: img.mimeType || 'image/png',
+                data: img.data,
+              },
+            },
+          ])),
+        ]
+      : initialPrompt;
+    const messages = [{ role: 'user', content: initialContent }];
+    const recentCallSigs = [];
+    let consecutiveErrorTurns = 0;
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
-      const compacted = compactBrowserMessages(messages);
-      const sendTurn = async (maxTokens, upgraded = false) => {
+      // 按 stride=3 分批折叠历史快照，保持连续 3 轮 LLM KV 前缀缓存热命中，避免每轮改写前缀导致全量重算
+      const compacted = compactBrowserMessages(messages, {
+        maxSnapshots: 3,
+        maxImages: maxRetainedImages,
+        foldStride: 3,
+      });
+      const sendTurn = async (turnMaxTokens, upgraded = false) => {
         modelRequests += 1;
         const started = performance.now();
         const { body } = await callAnthropicMessages({
@@ -208,7 +270,8 @@ export async function runInProcessBrowserAgent({
           system: systemPrompt,
           messages: compacted,
           tools: anthropicTools,
-          maxTokens,
+          maxTokens: turnMaxTokens,
+          thinking: { type: 'disabled' },
           stream: true,
           signal,
           onProgress: () => onProgress?.(false),
@@ -220,8 +283,12 @@ export async function runInProcessBrowserAgent({
         }
         const inTok = body.usage?.input_tokens || 0;
         const outTok = body.usage?.output_tokens || 0;
+        const cacheReadTok = body.usage?.cache_read_input_tokens || 0;
+        const cacheCreateTok = body.usage?.cache_creation_input_tokens || 0;
         totalUsage.input_tokens += inTok;
         totalUsage.output_tokens += outTok;
+        if (cacheReadTok > 0) totalUsage.cache_read_input_tokens = (totalUsage.cache_read_input_tokens || 0) + cacheReadTok;
+        if (cacheCreateTok > 0) totalUsage.cache_creation_input_tokens = (totalUsage.cache_creation_input_tokens || 0) + cacheCreateTok;
         onProgress?.(true);
         const content = Array.isArray(body.content) ? body.content : [];
         const stopReason = body.stop_reason || 'end_turn';
@@ -237,6 +304,7 @@ export async function runInProcessBrowserAgent({
           stopReason,
           inputTokens: inTok,
           outputTokens: outTok,
+          ...(cacheReadTok > 0 ? { cacheReadInputTokens: cacheReadTok } : {}),
           messageCount: compacted.length,
           plannedTools,
           ...(thoughtSummary ? { thoughtSummary } : {}),
@@ -277,9 +345,12 @@ export async function runInProcessBrowserAgent({
       }
 
       const toolResults = [];
+      let turnAllErrors = toolUses.length > 0;
+      const turnSigs = [];
       for (const call of toolUses) {
         signal?.throwIfAborted();
         const localName = wireToLocal.get(call.name);
+        turnSigs.push(`${localName || call.name}:${JSON.stringify(call.input ?? {})}`);
         await onToolUse?.(call);
         if (!localName) {
           const errMsg = `Tool "${call.name}" is not allowed in this browser task.`;
@@ -294,6 +365,7 @@ export async function runInProcessBrowserAgent({
           callRes = { isError: true, content: [{ type: 'text', text: String(error?.message || error) }] };
         }
         const isError = Boolean(callRes?.isError);
+        if (!isError) turnAllErrors = false;
         await onToolResult?.(call, isError);
         onProgress?.(true);
         toolResults.push({
@@ -302,6 +374,20 @@ export async function runInProcessBrowserAgent({
           ...(isError ? { is_error: true } : {}),
           content: mcpContentToAnthropicToolResult(callRes?.content),
         });
+      }
+      consecutiveErrorTurns = turnAllErrors ? consecutiveErrorTurns + 1 : 0;
+      const sig = turnSigs.join('|');
+      recentCallSigs.push(sig);
+      if (recentCallSigs.length > 3) recentCallSigs.shift();
+      const repeatedStall = recentCallSigs.length === 3 && recentCallSigs.every(s => s === sig);
+      if ((repeatedStall || consecutiveErrorTurns >= 3) && toolResults.length > 0) {
+        const lastRes = toolResults[toolResults.length - 1];
+        const nudge = '\n\n[LOOP GUARD: The last 3 turns repeated identical calls or failed without progress. Change strategy immediately: use a search/filter control, try an alternate element ID, or return your verified result if the goal is already complete.]';
+        if (typeof lastRes.content === 'string') {
+          lastRes.content += nudge;
+        } else if (Array.isArray(lastRes.content)) {
+          lastRes.content.push({ type: 'text', text: nudge.trim() });
+        }
       }
       messages.push({ role: 'user', content: toolResults });
     }

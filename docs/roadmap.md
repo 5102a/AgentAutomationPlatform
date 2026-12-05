@@ -39,7 +39,7 @@ AAP 聚焦 **Personal Agent 物理外骨骼** 定位：空闲态零常驻后台�
 
 | 能力域 | 现行实现 | 验收口径 |
 | --- | --- | --- |
-| **统一外骨骼 Hub 与热重载监督** | [mcp/hub.mjs](../mcp/hub.mjs)（11 核心工具 / `<5KB` Schema / progress & cancel 透传 / Elicitation / `aap_recipe` / `aap_trace` 闭环）与 [mcp/supervisor.mjs](../mcp/supervisor.mjs)（零断连热切 + 崩溃自动拉黑回滚） | `mcp/shared/exoskeleton.test.mjs`、`mcp/supervisor.test.mjs` |
+| **统一外骨骼 Hub 与热重载监督** | [mcp/hub.mjs](../mcp/hub.mjs)（9 核心工具 / `<4.5KB` Schema / 浏览器统一走 L2 `browser_task` / progress & cancel 透传 / Elicitation / `aap_recipe` / `aap_trace` 闭环）与 [mcp/supervisor.mjs](../mcp/supervisor.mjs)（零断连热切 + 崩溃自动拉黑回滚） | `mcp/shared/exoskeleton.test.mjs`、`mcp/supervisor.test.mjs` |
 | **四原语分治存储与确定性 JIT 编译器** | `state/aap.db` 单文件 SQLite WAL（≤5 表，动作指纹绑定 + strict 防自批 + `recipe-compiler.mjs` 骨架哈希/质量评分/跨端 Trace 编译 + 同构合并 + 滑窗健康分 + TTL 归档与 `pruneRecipes` 防膨胀 GC）、OS 跨进程文件租约锁、双版本信封原子写 JSON、分片 JSONL + 滚动 GC | `mcp/shared/shared.test.mjs`、`mcp/shared/exoskeleton.test.mjs`、`aap doctor --fix --gc` |
 | **全链路透明可观测与诊断引擎** | [mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs)（Hub / Browser / Desktop / Runtime 全工具因果链 `parentTraceId`、自动根因诊断、阶段耗时拆分、Recipe JIT 晋升门槛候选、`--by-version` / `--compare` 版本回归对比） | `mcp/shared/trace-engine.test.mjs`、`tests/trace-version-and-optimizations.test.ts` |
 | **Browser Use（核心主力：真实登录态 + 隔离无头）** | [mcp/browser_task/](../mcp/browser_task/mcp.json)（MV3 Chrome 扩展、Native Host、L0 Shadow/Iframe 穿透与受控只读 `probe` + CDP 403 写熔断锁、L1 `drag/upload/dialog/tab/eval_action` 下沉原语、智能 Web Dry-Run 写预演护盾（放行 GraphQL Query / 拦真实写变更 + `sideEffectHash`）、65 题分层 Benchmark、泳道头与接口 Mock） | `pnpm run test:mcp-unit`、`pnpm run test:browser-mcp` |

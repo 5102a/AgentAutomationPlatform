@@ -246,6 +246,24 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
     },
     callDownstream: async (kind, toolName, args) => {
       calls.push({ kind, toolName, args });
+      if (toolName === 'browser_task' && args.dryRun === true) {
+        const ticket = kernel.issueApproval({
+          operationId: args.operation?.id || 'dryrun-op-1',
+          kind: 'dry_run_guard',
+          actionSummary: 'Web Dry-Run 拦截 POST /api/orders',
+          riskLevel: 'high',
+          requireHumanChannel: true,
+        });
+        const payload = {
+          status: 'approval_required',
+          dryRun: true,
+          operationId: args.operation?.id || 'dryrun-op-1',
+          approvalId: ticket.approvalId,
+          requiresHumanChannel: true,
+          interceptedRequests: [{ method: 'POST', url: 'https://shop.example.com/api/orders', bodyKeys: ['amount'] }],
+        };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
       // 模拟真实下游统一走 evaluatePolicyGate + operations 账本，验证 Hub 绝不双重拦截或双重记账
       if (toolName === 'browser_task') {
         const gate = evaluatePolicyGate({
@@ -273,28 +291,10 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
         }
         return { content: [{ type: 'text', text: JSON.stringify({ ok: true, kind, toolName, args }) }], structuredContent: { ok: true } };
       }
-      if (toolName === 'browser_batch' && args.dryRun === true) {
-        const ticket = kernel.issueApproval({
-          operationId: args.operationId || 'dryrun-op-1',
-          kind: 'dry_run_guard',
-          actionSummary: 'Web Dry-Run 拦截 POST /api/orders',
-          riskLevel: 'high',
-          requireHumanChannel: true,
-        });
-        const payload = {
-          status: 'approval_required',
-          dryRun: true,
-          operationId: args.operationId || 'dryrun-op-1',
-          approvalId: ticket.approvalId,
-          requiresHumanChannel: true,
-          interceptedRequests: [{ method: 'POST', url: 'https://shop.example.com/api/orders', bodyKeys: ['amount'] }],
-        };
-        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
-      }
       const resPayload = {
         ok: true,
-        url: args.startUrl || 'https://erp.example.com/report',
-        steps: (args.steps || []).map(s => ({ op: s.op, ...(s.op === 'read' ? { text: 'Exported OK' } : {}) })),
+        completedSteps: (args.steps || []).length,
+        receipts: (args.steps || []).map(s => ({ ok: true, action: s.action })),
       };
       return { content: [{ type: 'text', text: JSON.stringify(resPayload) }], structuredContent: resPayload };
     },
@@ -304,24 +304,33 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
     await rm(dir, { recursive: true, force: true });
   });
 
-  // 1. 验证 initialize + tools/list：11 工具 <= 12，总 Schema < 6KB，且 batch 已声明 operationId/approvalId
+  // 1. 验证 initialize + tools/list：9 工具（浏览器统一仅暴露 L2 browser_task，不含 browser_extract/browser_batch），总 Schema < 5KB
   const initReply = await hub.handleJsonRpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   assert.equal(initReply.result.serverInfo.name, 'aap_exoskeleton');
   const listedReply = await hub.handleJsonRpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
   const tools = listedReply.result.tools;
-  assert.equal(tools.length, 11);
+  assert.equal(tools.length, 9);
+  const toolNames = tools.map(item => item.name);
+  assert.equal(toolNames.includes('browser_extract'), false);
+  assert.equal(toolNames.includes('browser_batch'), false);
+  assert.equal(toolNames.includes('browser_task'), true);
   const schemaBytes = Buffer.byteLength(JSON.stringify(tools), 'utf8');
-  assert.ok(schemaBytes < 6_000, `Expected compact Hub schema < 6KB, got ${schemaBytes}B`);
-  const browserBatchTool = tools.find(item => item.name === 'browser_batch');
+  assert.ok(schemaBytes < 5_000, `Expected compact Hub schema < 5KB, got ${schemaBytes}B`);
   const desktopBatchTool = tools.find(item => item.name === 'desktop_batch');
-  assert.ok(browserBatchTool.inputSchema.properties.operationId && browserBatchTool.inputSchema.properties.approvalId);
   assert.ok(desktopBatchTool.inputSchema.properties.operationId && desktopBatchTool.inputSchema.properties.approvalId);
+
+  // 已移除的浏览器分层工具返回 UNKNOWN_TOOL
+  for (const removedTool of ['browser_extract', 'browser_batch']) {
+    const rejected = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 200, method: 'tools/call', params: { name: removedTool, arguments: {} } })).result;
+    assert.equal(rejected.isError, true);
+    assert.equal(rejected.structuredContent.error.code, 'UNKNOWN_TOOL');
+  }
 
   // 2. 验证按需披露高级参数文档（含 browser.dry_run）
   const dryRunDoc = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'aap_discover', arguments: { topic: 'browser.dry_run' } } })).result;
   assert.match(dryRunDoc.content[0].text, /dryRun/);
 
-  // 3. 验证纯 MCP aap_recipe save + aap_discover 暴露 paramsSchema + browser_batch 剥离首步 goto + 断言校验
+  // 3. 验证纯 MCP aap_recipe save + aap_discover 暴露 paramsSchema + desktop_batch 配方回放与断言校验
   const savedReply = (await hub.handleJsonRpc({
     jsonrpc: '2.0',
     id: 4,
@@ -330,17 +339,16 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
       name: 'aap_recipe',
       arguments: {
         op: 'save',
-        name: 'export-report',
-        domain: 'browser',
+        name: 'export-desktop-report',
+        domain: 'desktop',
         description: 'Export weekly report',
         steps: [
-          { op: 'goto', url: 'https://erp.example.com/report?week={{week}}' },
-          { op: 'click', selector: '#export-btn' },
-          { op: 'read', selector: '#status' },
+          { action: 'focus_app', appName: 'Notes' },
+          { action: 'type_text', text: '{{week}}' },
         ],
         assertions: [
-          { type: 'url_prefix', value: 'https://erp.example.com/report' },
-          { type: 'step_text_includes', stepIndex: 1, value: 'Exported' },
+          { type: 'min_steps', count: 2 },
+          { type: 'target_app', appName: 'Notes' },
         ],
       },
     },
@@ -349,7 +357,7 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
 
   const discovered = (await hub.handleJsonRpc({ jsonrpc: '2.0', id: 5, method: 'tools/call', params: { name: 'aap_discover', arguments: {} } })).result.structuredContent;
   assert.equal(discovered.capabilities.l2GatewayAvailable, false);
-  const recMeta = discovered.recipes.find(r => r.name === 'export-report');
+  const recMeta = discovered.recipes.find(r => r.name === 'export-desktop-report');
   assert.deepEqual(recMeta.requiredParams, ['week']);
   assert.equal(recMeta.assertionsCount, 2);
 
@@ -357,13 +365,11 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
     jsonrpc: '2.0',
     id: 6,
     method: 'tools/call',
-    params: { name: 'browser_batch', arguments: { recipe: 'export-report', params: { week: '2026-W49' } } },
+    params: { name: 'desktop_batch', arguments: { recipe: 'export-desktop-report', targetApp: 'Notes', params: { week: '2026-W49' } } },
   })).result;
   assert.equal(batchRes.isError, undefined);
-  assert.equal(calls[0].toolName, 'browser_batch');
-  assert.equal(calls[0].args.startUrl, 'https://erp.example.com/report?week=2026-W49');
-  // 关键回归断言：首步 goto 已被剥离，下游仅收到 click + read
-  assert.deepEqual(calls[0].args.steps.map(s => s.op), ['click', 'read']);
+  assert.equal(calls[0].toolName, 'desktop_batch');
+  assert.equal(calls[0].args.steps[1].text, '2026-W49');
 
   // 4. 验证高危操作：单一守门人拦截 -> 篡改目标被 actionHash 拒批 -> 原样携票一次放行（零二次拦截、零账本冲突）
   const blocked = (await hub.handleJsonRpc({
@@ -434,19 +440,19 @@ test('aap hub exposes compact <=6KB tool surface, strips goto on browser recipe 
   // 人类 CLI 通道可正常批准
   assert.equal(kernel.decideApproval(strictTicket.approvalId, 'approve_once', { actor: 'human_cli' }).ok, true);
 
-  // 客户端声明支持 elicitation：dryRun 拦截后自动弹原生确认，确认后以 human_elicitation 核准并去掉 dryRun 放行
+  // 客户端声明支持 elicitation：browser_task dryRun 拦截后自动弹原生确认，确认后以 human_elicitation 核准并去掉 dryRun 放行
   await hub.handleJsonRpc({ jsonrpc: '2.0', id: 12, method: 'initialize', params: { capabilities: { elicitation: {} } } });
   const dryRunAutoConfirmed = (await hub.handleJsonRpc({
     jsonrpc: '2.0',
     id: 13,
     method: 'tools/call',
     params: {
-      name: 'browser_batch',
+      name: 'browser_task',
       arguments: {
+        goal: '提交当前订单',
         startUrl: 'https://shop.example.com/orders',
         dryRun: true,
         operationId: 'dryrun-op-1',
-        steps: [{ op: 'click', selector: '#submit' }],
       },
     },
   })).result;
@@ -506,40 +512,59 @@ test('Trace -> Recipe compiler handles real browser/desktop traces, unique place
   assert.equal(evaluateRecipeAssertions(dCompiled.assertions, { receipts: [{ ok: true }, { ok: true }, { ok: true }], targetApp: 'Notepad' }).ok, true);
   assert.equal(evaluateRecipeAssertions(dCompiled.assertions, { receipts: [{ ok: true }, { ok: false }], targetApp: 'Notepad' }).ok, false);
 
-  // 3. 验证纯 MCP aap_recipe compile_from_trace（dryRun 预览 -> 正式保存 -> 断言失败触发 3 次熔断）
+  // 3. 验证纯 MCP aap_recipe compile_from_trace（dryRun 预览 -> 正式保存 -> desktop_batch 断言失败触发 3 次熔断）
+  const desktopTraceId = 'desktop_trace_demo_001';
+  const desktopTraceDir = path.join(dir, 'mcp', 'computer_use', 'traces');
+  await mkdir(desktopTraceDir, { recursive: true });
+  await writeFile(path.join(desktopTraceDir, `${desktopTraceId}.jsonl`), desktopEvents.map(e => JSON.stringify(e)).join('\n') + '\n', 'utf8');
+
   const kernel = openStateKernel({ dbPath: path.join(dir, 'state', 'aap.db'), env });
   const hub = createAapHub({
     kernel,
     env,
     probeGateway: async () => ({ available: false }),
     callDownstream: async () => ({
-      content: [{ type: 'text', text: JSON.stringify({ url: 'https://crm.example.com/wrong-page', steps: [{ op: 'read', text: '' }] }) }],
-      structuredContent: { url: 'https://crm.example.com/wrong-page', steps: [{ op: 'read', text: '' }] },
+      content: [{ type: 'text', text: JSON.stringify({ receipts: [{ ok: true }, { ok: false }], completedSteps: 2 }) }],
+      structuredContent: { receipts: [{ ok: true }, { ok: false }], completedSteps: 2 },
     }),
   });
   hubToClose = hub;
 
-  const preview = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, dryRun: true })).structuredContent;
+  const blockedBrowserRecipe = await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, dryRun: true });
+  assert.equal(blockedBrowserRecipe.isError, true);
+  assert.equal(blockedBrowserRecipe.structuredContent.error.code, 'BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB');
+
+  const blockedBrowserSave = await hub.callTool('aap_recipe', { op: 'save', domain: 'browser', name: 'web-flow', steps: [{ op: 'click', selector: '#go' }] });
+  assert.equal(blockedBrowserSave.isError, true);
+  assert.equal(blockedBrowserSave.structuredContent.error.code, 'BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB');
+
+  const visualTopic = (await hub.callTool('aap_discover', { topic: 'browser.visual' })).structuredContent;
+  assert.equal(visualTopic.topic, 'browser.visual');
+  assert.equal(visualTopic.example.visualFidelity, 'high');
+
+  const preview = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'desktop', traceId: desktopTraceId, dryRun: true })).structuredContent;
   assert.equal(preview.ok, true);
   assert.equal(preview.dryRun, true);
-  assert.deepEqual(preview.requiredParams, ['email', 'email_2', 'region']);
+  assert.deepEqual(preview.requiredParams, ['text_1', 'text_2']);
 
-  const saved = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, name: 'crm-save-customer' })).structuredContent;
+  const saved = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'desktop', traceId: desktopTraceId, name: 'notepad-save' })).structuredContent;
   assert.equal(saved.ok, true);
-  assert.equal(saved.recipe.name, 'crm-save-customer');
+  assert.equal(saved.recipe.name, 'notepad-save');
 
   // 连续 3 次断言失败自动熔断
   for (let i = 0; i < 3; i += 1) {
-    const failedRun = await hub.callTool('browser_batch', {
-      recipe: 'crm-save-customer',
-      params: { email: 'a@test.com', email_2: 'b@test.com', region: 'us' },
+    const failedRun = await hub.callTool('desktop_batch', {
+      recipe: 'notepad-save',
+      targetApp: 'WrongApp',
+      params: { text_1: 'a', text_2: 'b' },
     });
     assert.equal(failedRun.isError, true);
     assert.equal(failedRun.structuredContent.error.code, 'RECIPE_ASSERTION_FAILED');
   }
-  const tripped = await hub.callTool('browser_batch', {
-    recipe: 'crm-save-customer',
-    params: { email: 'a@test.com', email_2: 'b@test.com', region: 'us' },
+  const tripped = await hub.callTool('desktop_batch', {
+    recipe: 'notepad-save',
+    targetApp: 'Notepad',
+    params: { text_1: 'a', text_2: 'b' },
   });
   assert.equal(tripped.structuredContent.error.code, 'RECIPE_DISABLED');
 });
@@ -610,7 +635,7 @@ test('L2 gateway probe and hub real stdio progress/cancel passthrough work end-t
   const init = await rpc({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 'test', version: '1.0' } } });
   assert.equal(init.result.serverInfo.name, 'aap_exoskeleton');
   const list = await rpc({ jsonrpc: '2.0', id: 2, method: 'tools/list', params: {} });
-  assert.equal(list.result.tools.length, 11);
+  assert.equal(list.result.tools.length, 9);
   const disc = await rpc({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'aap_discover', arguments: {} } });
   assert.equal(disc.result.structuredContent.ok, true);
   assert.equal(disc.result.structuredContent.capabilities.l2GatewayAvailable, false);
@@ -668,8 +693,8 @@ test('L2 gateway probe and hub real stdio progress/cancel passthrough work end-t
     id: 42,
     method: 'tools/call',
     params: {
-      name: 'browser_extract',
-      arguments: { startUrl: 'https://example.com' },
+      name: 'browser_task',
+      arguments: { goal: 'inspect page', startUrl: 'https://example.com' },
       _meta: { progressToken: 'client-tok-99' },
     },
   });
@@ -735,55 +760,22 @@ test('HelperClient poisons hung child on timeout: retries readonly once, fails m
   );
 });
 
-test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion, Hub passthrough & healContext', async t => {
+test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion & Hub L2/Desktop passthrough', async t => {
   const dir = await mkdtemp(path.join(tmpdir(), 'aap-p0p2-'));
   const env = { ...process.env, AAP_DATA_DIR: dir };
   const calls = [];
-  let failReplay = false;
   const hub = createAapHub({
     env,
     probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' }),
     callDownstream: async (domain, toolName, args) => {
       calls.push({ domain, toolName, args });
-      if (toolName === 'browser_extract') {
-        return {
-          structuredContent: { ok: true, interactiveElements: [{ selector: '#q', role: 'textbox' }] },
-          content: [{ type: 'text', text: JSON.stringify({ ok: true, interactiveElements: [{ selector: '#q', role: 'textbox' }] }) }],
-        };
-      }
       if (toolName === 'desktop_inspect') {
         return {
           structuredContent: { ok: true, mode: 'ax_only', screenshotSkipped: true },
           content: [{ type: 'text', text: JSON.stringify({ ok: true, mode: 'ax_only', screenshotSkipped: true }) }],
         };
       }
-      if (toolName === 'browser_batch' && failReplay) {
-        const errPayload = {
-          completedSteps: 1,
-          failedStep: 2,
-          effect: 'not_dispatched',
-          message: 'BATCH_TARGET_AMBIGUOUS: More than one element matches.',
-          failureContext: {
-            url: 'https://app.example.test/list',
-            title: 'Orders',
-            interactiveElements: [{ selector: '[data-testid="export-v2"]', role: 'button', name: 'Export' }],
-          },
-        };
-        return { isError: true, structuredContent: errPayload, content: [{ type: 'text', text: JSON.stringify(errPayload) }] };
-      }
-      if (toolName === 'browser_batch') {
-        const okPayload = {
-          url: 'https://app.example.test/list',
-          steps: [
-            { op: 'fill' },
-            { op: 'click', matchedBy: 'semantic', resolvedSelector: '[data-testid="export-v2"]' },
-            { op: 'extract', items: [{ text: 'Row 1' }] },
-          ],
-          driftDetected: [{ stepIndex: 2, op: 'click', oldSelector: '.old-export', resolvedSelector: '[data-testid="export-v2"]' }],
-        };
-        return { structuredContent: okPayload, content: [{ type: 'text', text: JSON.stringify(okPayload) }] };
-      }
-      return { structuredContent: { ok: true }, content: [{ type: 'text', text: '{"ok":true}' }] };
+      return { structuredContent: { ok: true, args }, content: [{ type: 'text', text: JSON.stringify({ ok: true, args }) }] };
     },
   });
   t.after(async () => {
@@ -808,12 +800,13 @@ test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion, Hu
   assert.equal(evaluateRecipeAssertions([{ type: 'step_items_non_empty', stepIndex: 0 }], { steps: [{ op: 'extract', items: [{ text: 'A' }] }] }).ok, true);
   assert.equal(evaluateRecipeAssertions([{ type: 'step_items_non_empty', stepIndex: 0 }], { steps: [{ op: 'extract', items: [] }] }).ok, false);
 
-  // 2. Hub 透传 includeInteractive 与 desktop_inspect(includeScreenshot=false, includeA11y=true)
+  // 2. Hub 透传 browser_task(advanced) 与 desktop_inspect(includeScreenshot=false, includeA11y=true)
   await hub.handleJsonRpc({
     jsonrpc: '2.0', id: 101, method: 'tools/call',
-    params: { name: 'browser_extract', arguments: { startUrl: 'https://app.example.test/search', includeInteractive: true } },
+    params: { name: 'browser_task', arguments: { goal: 'Search orders', startUrl: 'https://app.example.test/search', mode: 'readonly', advanced: { visualFidelity: 'high' } } },
   });
-  assert.equal(calls.at(-1).args.includeInteractive, true);
+  assert.equal(calls.at(-1).toolName, 'browser_task');
+  assert.equal(calls.at(-1).args.visualFidelity, 'high');
 
   await hub.handleJsonRpc({
     jsonrpc: '2.0', id: 102, method: 'tools/call',
@@ -821,45 +814,6 @@ test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion, Hu
   });
   assert.equal(calls.at(-1).args.includeScreenshot, false);
   assert.equal(calls.at(-1).args.includeAccessibility, true);
-
-  // 3. 保存配方 -> 成功回放（含 driftDetected） -> 模拟改版失败返回结构化 healContext
-  await hub.handleJsonRpc({
-    jsonrpc: '2.0', id: 103, method: 'tools/call',
-    params: {
-      name: 'aap_recipe',
-      arguments: {
-        op: 'save',
-        name: 'orders-macro',
-        domain: 'browser',
-        steps: [
-          { op: 'goto', url: 'https://app.example.test/search' },
-          { op: 'fill', selector: '#q', value: '{{q}}' },
-          { op: 'click', selector: '.old-export', target: { role: 'button', name: 'Export' } },
-          { op: 'extract', selector: '.row' },
-        ],
-        assertions: [{ type: 'step_items_non_empty', stepIndex: 2 }],
-      },
-    },
-  });
-
-  const okReplay = (await hub.handleJsonRpc({
-    jsonrpc: '2.0', id: 104, method: 'tools/call',
-    params: { name: 'browser_batch', arguments: { recipe: 'orders-macro', params: { q: 'abc' }, allowCrossOrigin: true } },
-  })).result;
-  assert.equal(okReplay.isError, undefined);
-  assert.equal(calls.at(-1).args.allowCrossOrigin, true);
-  assert.equal(okReplay.structuredContent.driftDetected.length, 1);
-
-  failReplay = true;
-  const failedReplay = (await hub.handleJsonRpc({
-    jsonrpc: '2.0', id: 105, method: 'tools/call',
-    params: { name: 'browser_batch', arguments: { recipe: 'orders-macro', params: { q: 'abc' } } },
-  })).result;
-  assert.equal(failedReplay.isError, true);
-  assert.equal(failedReplay.structuredContent.error.code, 'RECIPE_STEP_FAILED');
-  assert.equal(failedReplay.structuredContent.healContext.failedStepIndex, 2);
-  assert.equal(failedReplay.structuredContent.healContext.failureContext.interactiveElements[0].selector, '[data-testid="export-v2"]');
-  assert.match(failedReplay.structuredContent.healContext.suggestedHealAction, /orders-macro/);
 });
 
 test('Direction 2: smart side-effect shield (GraphQL query pass vs mutation block + WS + read-only probe guard)', () => {
@@ -1105,13 +1059,12 @@ test('Direction 3: Recipe JIT lifecycle (skeleton merge, quality score, sliding 
   assert.ok(!allActive.recipes.some(r => r.name === 'old-stale-recipe'));
   assert.equal(allActive.recipes.length, 2);
 
-  // Hub 透传 browser_extract(probe, frame) 与 aap_recipe(op='prune')
-  const probeCall = (await hub.handleJsonRpc({
+  // Hub 透传 browser_task(advanced.lanePreset) 与 aap_recipe(op='prune')
+  const taskCall = (await hub.handleJsonRpc({
     jsonrpc: '2.0', id: 203, method: 'tools/call',
-    params: { name: 'browser_extract', arguments: { startUrl: 'https://erp.test', probe: '({ table }) => table()', frame: '#f1' } },
+    params: { name: 'browser_task', arguments: { goal: '读取订单表', startUrl: 'https://erp.test', advanced: { lanePreset: 'canary' } } },
   })).result.structuredContent;
-  assert.equal(probeCall.args.probe, '({ table }) => table()');
-  assert.equal(probeCall.args.frame, '#f1');
+  assert.equal(taskCall.args.lanePreset, 'canary');
 
   const pruneCall = (await hub.handleJsonRpc({
     jsonrpc: '2.0', id: 204, method: 'tools/call',

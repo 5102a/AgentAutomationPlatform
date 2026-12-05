@@ -19,6 +19,13 @@ import {
 import { extractInteractiveMapInPage } from './browser-interactive-map.mjs';
 import { executeReadOnlyProbe, validateReadOnlyProbeCode } from './browser-readonly-probe.mjs';
 import { createEphemeralTabPool } from './ephemeral-tab-pool.mjs';
+import {
+  COORD_GRID_CONTAINER_ID,
+  capturePageStateTelemetryInPage,
+  clearCoordinateGridInPage,
+  renderCoordinateGridInPage,
+  runMultiEnvFrontendAudit,
+} from './frontend-audit.mjs';
 import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import { acquireCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
@@ -159,6 +166,7 @@ export function registerDirectBrowserTools({
     colorScheme,
     foreground = false,
     dialogPolicy,
+    clearOriginStorage = false,
     waitFor,
     timeoutMs = 25_000,
     writeLeaseOrigin = null,
@@ -306,6 +314,25 @@ export function registerDirectBrowserTools({
           readState: () => session.page.evaluate(STANDARD_PROBE),
         });
         await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
+        if (clearOriginStorage && targetUrl) {
+          const origin = new URL(targetUrl).origin;
+          await session.page.sendCDP('Storage.clearDataForOrigin', { origin, storageTypes: 'all' }).catch(() => {});
+          await session.page.evaluate(async () => {
+            try { window.localStorage.clear(); } catch {}
+            try { window.sessionStorage.clear(); } catch {}
+            try {
+              if (typeof indexedDB !== 'undefined' && typeof indexedDB.databases === 'function') {
+                const dbs = await indexedDB.databases();
+                await Promise.all(dbs.map(db => db?.name ? new Promise(resolve => {
+                  const req = indexedDB.deleteDatabase(db.name);
+                  req.onsuccess = req.onerror = req.onblocked = () => resolve();
+                  setTimeout(resolve, 1500);
+                }) : Promise.resolve()));
+              }
+            } catch {}
+          }).catch(() => {});
+          await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
+        }
         gotoMs = Math.round(performance.now() - tGoto);
       }
 
@@ -381,12 +408,26 @@ export function registerDirectBrowserTools({
           ...(errorSummary && { errorSummary }),
         }).catch(() => {});
       }
+      const isAuthRedirect = /AUTH_REDIRECT_REQUIRED:/i.test(detail);
+      const structuredErr = isAuthRedirect
+        ? {
+            code: 'USER_ACCESS_REQUIRED',
+            stage: 'access',
+            message: detail.replace(/^.*AUTH_REDIRECT_REQUIRED:\s*/i, ''),
+            effect: 'not_dispatched',
+            recovery: {
+              mode: 'human',
+              action: 'Sign in to the required SSO page in the selected Chrome Profile, or add the SSO origin to provider.authOrigins.',
+            },
+          }
+        : undefined;
       return {
         isError: true,
-        content: [{ type: 'text', text: detail }],
+        content: [{ type: 'text', text: isAuthRedirect ? JSON.stringify({ error: structuredErr }) : detail }],
         structuredContent: {
           ...(trace && { traceId: trace.id }),
-          ...(error?.code ? { code: error.code } : {}),
+          ...(structuredErr ? { error: structuredErr } : {}),
+          ...(error?.code ? { code: error.code } : (isAuthRedirect ? { code: 'USER_ACCESS_REQUIRED' } : {})),
           ...(retainedSessionId ? { sessionId: retainedSessionId } : {}),
           ...(tabCleanup && { tabCleanup }),
           ...(toolName === 'browser_batch' && { completedSteps: 0, effect: 'not_dispatched', ...error.batch, message: detail }),
@@ -686,8 +727,21 @@ export function registerDirectBrowserTools({
         if (session.page.url() !== extracted.url) throw new Error('The page navigated during extraction. Retry against the intended page.');
 
         const rawDiagnostics = await session.getDiagnostics?.();
+        const pageTelemetry = await session.page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
         const blockedWrites = shieldEnabled ? extractReadOnlyBlockedWrites(rawDiagnostics) : [];
         const diagnostics = compactDiagnostics(rawDiagnostics);
+        const runtimeContract = rawDiagnostics && (
+          (rawDiagnostics.failedRequests?.length || 0) > 0
+          || (rawDiagnostics.pageErrors?.length || 0) > 0
+          || (rawDiagnostics.consoleErrors?.length || 0) > 0
+        ) ? {
+          failedRequestsCount: rawDiagnostics.failedRequests?.length || 0,
+          failedRequests: (rawDiagnostics.failedRequests || []).slice(-6),
+          pageErrorsCount: rawDiagnostics.pageErrors?.length || 0,
+          pageErrors: (rawDiagnostics.pageErrors || []).slice(-4),
+          consoleErrorsCount: rawDiagnostics.consoleErrors?.length || 0,
+          consoleErrors: (rawDiagnostics.consoleErrors || []).slice(-4),
+        } : null;
         const tFinish = performance.now();
         const tabCleanup = await closeSession(false);
         const tabCleanupMs = Math.round(performance.now() - tFinish);
@@ -729,12 +783,17 @@ export function registerDirectBrowserTools({
           }).catch(() => {});
         }
         const retainedId = keepSession ? getSessionId() : null;
+        const effectiveAccessGate = pageTelemetry?.accessGate || extracted.accessGate;
         const output = {
           ...(trace && { traceId: trace.id }),
           ...(retainedId ? { sessionId: retainedId, sessionTtlMs: tabCleanup?.idleTtlMs ?? 60_000 } : {}),
           ...(sessionReused ? { sessionReused: true } : {}),
           provider: selected.name,
           ...extracted,
+          ...(effectiveAccessGate ? { accessGate: effectiveAccessGate } : {}),
+          ...(pageTelemetry?.alerts?.length ? { alerts: pageTelemetry.alerts } : {}),
+          ...(pageTelemetry?.dialogs?.length ? { dialogs: pageTelemetry.dialogs } : {}),
+          ...(runtimeContract ? { runtimeContract } : {}),
           ...(probe ? {
             probeResult: probeOut?.value,
             ...(probeOut?.truncated ? { probeTruncated: true } : {}),
@@ -781,9 +840,10 @@ export function registerDirectBrowserTools({
       dryRun: z.boolean().optional().describe('Intercept real outgoing write mutations (REST write, GraphQL mutation, file upload, sendBeacon) via smart CDP Fetch shield and return a redacted diff + semantic sideEffectHash + approval ticket.'),
       allowReadOnlyQueries: z.boolean().optional().describe('When dryRun=true, automatically pass read-only GraphQL queries & readOnlyUrlPatterns without triggering false approvals (default true).'),
       readOnlyUrlPatterns: z.array(z.string().trim().min(1).max(300)).max(16).optional().describe('Optional wildcard URL patterns treated as read-only POST queries during dryRun.'),
+      clearOriginStorage: z.boolean().optional().describe('Clear all browser storage (localStorage, sessionStorage, IndexedDB, cookies, cache) for startUrl origin via CDP Storage.clearDataForOrigin before navigating (default false).'),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, timeoutMs = 15_000 }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, clearOriginStorage = false, timeoutMs = 15_000 }, extra) => {
     const tool = 'browser_batch';
     if (!targetUrl && !sessionId) {
       return {
@@ -865,6 +925,7 @@ export function registerDirectBrowserTools({
       keepSession,
       sessionTtlMs,
       provider,
+      clearOriginStorage,
       ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
       ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startRoute } : {}),
       timeoutMs,
@@ -907,6 +968,9 @@ export function registerDirectBrowserTools({
               ...(step.op === 'press' ? { key: step.key } : {}),
               ...(step.op === 'extract' && step.attr ? { attr: step.attr } : {}),
               ...(step.op === 'wait' && step.text ? { text: step.text } : {}),
+              ...(step.op === 'wait' && typeof step.ms === 'number' ? { ms: step.ms } : {}),
+              ...(step.op === 'scroll' && typeof step.deltaY === 'number' ? { deltaY: step.deltaY } : {}),
+              ...(step.op === 'scroll' && typeof step.deltaX === 'number' ? { deltaX: step.deltaX } : {}),
               ...(step.waitForNavigation ? { waitForNavigation: true } : {}),
               ...(step.op === 'read' && step.text !== undefined ? { text: step.text } : {}),
               ...(step.op === 'read' && step.contains !== undefined ? { contains: step.contains } : {}),
@@ -930,7 +994,8 @@ export function registerDirectBrowserTools({
         if (cleanEnd && cleanEnd !== cleanStart) {
           await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
         }
-        const diagnostics = dryRun ? await session.getDiagnostics?.().catch(() => null) : null;
+        const diagnostics = await session.getDiagnostics?.().catch(() => null);
+        const pageTelemetry = await session.page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
         const batchMs = Math.round(performance.now() - tBatch);
         const tFinish = performance.now();
         const tabCleanup = await closeSession();
@@ -946,6 +1011,18 @@ export function registerDirectBrowserTools({
         const entry = {
           tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
         };
+        const runtimeContract = diagnostics && (
+          (diagnostics.failedRequests?.length || 0) > 0
+          || (diagnostics.pageErrors?.length || 0) > 0
+          || (diagnostics.consoleErrors?.length || 0) > 0
+        ) ? {
+          failedRequestsCount: diagnostics.failedRequests?.length || 0,
+          failedRequests: (diagnostics.failedRequests || []).slice(-6),
+          pageErrorsCount: diagnostics.pageErrors?.length || 0,
+          pageErrors: (diagnostics.pageErrors || []).slice(-4),
+          consoleErrorsCount: diagnostics.consoleErrors?.length || 0,
+          consoleErrors: (diagnostics.consoleErrors || []).slice(-4),
+        } : null;
         const sideEffectSummary = dryRun ? extractSideEffectSummary(diagnostics) : null;
         const interceptedRequests = sideEffectSummary ? sideEffectSummary.httpWrites : [];
         if (dryRun && sideEffectSummary?.hasMutations) {
@@ -987,6 +1064,10 @@ export function registerDirectBrowserTools({
             interceptedRequests,
             ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
             provider: selected.name,
+          ...(pageTelemetry?.accessGate ? { accessGate: pageTelemetry.accessGate } : {}),
+          ...(pageTelemetry?.alerts?.length ? { alerts: pageTelemetry.alerts } : {}),
+          ...(pageTelemetry?.dialogs?.length ? { dialogs: pageTelemetry.dialogs } : {}),
+          ...(runtimeContract ? { runtimeContract } : {}),
             ...result,
             tabCleanup,
             elapsedMs,
@@ -1005,6 +1086,10 @@ export function registerDirectBrowserTools({
           ...(operationId && hasMutatingSteps && !dryRun ? { operationId, effect: 'applied' } : {}),
           ...(dryRun ? { dryRun: true, interceptedRequests: [] } : {}),
           provider: selected.name,
+          ...(pageTelemetry?.accessGate ? { accessGate: pageTelemetry.accessGate } : {}),
+          ...(pageTelemetry?.alerts?.length ? { alerts: pageTelemetry.alerts } : {}),
+          ...(pageTelemetry?.dialogs?.length ? { dialogs: pageTelemetry.dialogs } : {}),
+          ...(runtimeContract ? { runtimeContract } : {}),
           ...result,
           tabCleanup,
           elapsedMs,
@@ -1056,6 +1141,15 @@ export function registerDirectBrowserTools({
       clipSelector: z.string().trim().min(1).max(300).optional().describe('Optional CSS selector to capture a cropped screenshot of a single element.'),
       clip: clipRectSchema.optional().describe('Optional custom viewport pixel region {x, y, width, height} to capture a region screenshot.'),
       annotations: z.array(directAnnotationSchema).max(20).optional().describe('Optional numbered UI bug highlights drawn before capturing the PNG.'),
+      spotlight: z.boolean().optional().describe('Dim non-annotated regions with a spotlight veil when annotations are present (default false).'),
+      includeAudit: z.boolean().optional().describe('Run a read-only full-page frontend QA & design-token audit across the top document, Open Shadow DOM, and same-origin iframes (overflow, overlaps/hit-test occlusions, broken images, WCAG contrast, spacing/alignment tokens) and return audit data (default false).'),
+      auditMatrix: z.array(z.strictObject({
+        label: z.string().trim().min(1).max(60).optional(),
+        viewport: viewportSchema.optional(),
+        colorScheme: colorSchemeSchema.optional(),
+      })).max(6).optional().describe('Optional multi-environment matrix [{ label?, viewport?, colorScheme? }] audited in one shot when includeAudit=true (auto-restores original env).'),
+      grid: z.boolean().optional().describe('Overlay a temporary pixel coordinate ruler grid before capturing the PNG to assist Canvas/SVG pointer actions (default false).'),
+      gridStep: z.number().int().min(40).max(400).optional().describe('Grid spacing in CSS pixels when grid=true (default 100).'),
       screenshotDir: z.string().max(512).optional().describe('Optional absolute directory to save the PNG.'),
       returnImages: z.boolean().optional().describe('Include the PNG as an MCP image content block. Defaults to true.'),
       waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before snapshot/annotation/screenshot (selector, visible text, CSS animation settled, or ms pause).'),
@@ -1077,6 +1171,11 @@ export function registerDirectBrowserTools({
     clipSelector,
     clip,
     annotations = [],
+    spotlight = false,
+    includeAudit = false,
+    auditMatrix,
+    grid = false,
+    gridStep = 100,
     screenshotDir,
     returnImages = true,
     waitFor,
@@ -1132,6 +1231,7 @@ export function registerDirectBrowserTools({
         let cleanupMs = 0;
         let screenshotPath = null;
         let pngBytes = null;
+        let auditReport = null;
         let spaNavRetries = 0;
 
         for (let inspectAttempt = 0; inspectAttempt < 2; inspectAttempt += 1) {
@@ -1159,6 +1259,32 @@ export function registerDirectBrowserTools({
           }
           snapshotMs = Math.round(performance.now() - tSnap);
 
+          if (includeAudit) {
+            auditReport = await runMultiEnvFrontendAudit(session.page, {
+              includeDesignTokens: true,
+              includeShadow: true,
+              includeIframes: true,
+              ...(Array.isArray(auditMatrix) && auditMatrix.length > 0 ? { matrix: auditMatrix } : {}),
+              restoreViewport: viewport ?? null,
+              restoreColorScheme: colorScheme ?? null,
+            }).catch(() => null);
+            if (auditReport && !auditReport.error && session.getDiagnostics) {
+              const liveDiag = await session.getDiagnostics().catch(() => null);
+              if (liveDiag) {
+                auditReport.runtimeContract = {
+                  failedRequestsCount: Array.isArray(liveDiag.failedRequests) ? liveDiag.failedRequests.length : 0,
+                  failedRequests: Array.isArray(liveDiag.failedRequests) ? liveDiag.failedRequests.slice(-8) : [],
+                  pageErrorsCount: Array.isArray(liveDiag.pageErrors) ? liveDiag.pageErrors.length : 0,
+                  pageErrors: Array.isArray(liveDiag.pageErrors) ? liveDiag.pageErrors.slice(-5) : [],
+                  consoleErrorsCount: Array.isArray(liveDiag.consoleErrors) ? liveDiag.consoleErrors.length : 0,
+                  consoleErrors: Array.isArray(liveDiag.consoleErrors) ? liveDiag.consoleErrors.slice(-5) : [],
+                  clsScore: auditReport?.summary?.clsScore ?? 0,
+                  clsShiftCount: auditReport?.summary?.clsShiftCount ?? 0,
+                };
+              }
+            }
+          }
+
           if (annotations.length > 0) {
             const tOverlay = performance.now();
             assertAllowedPage(session.page.url(), selected.origins);
@@ -1171,6 +1297,8 @@ export function registerDirectBrowserTools({
                 severity: item.severity ?? 'bug',
               })),
               styles: SEVERITY_STYLES,
+              fullPage,
+              spotlight,
             });
             overlayMs = Math.round(performance.now() - tOverlay);
           }
@@ -1178,6 +1306,9 @@ export function registerDirectBrowserTools({
           let shouldRetrySpaNav = false;
           try {
             if (captureScreenshot || placed.length > 0) {
+              if (grid) {
+                await session.page.evaluate(renderCoordinateGridInPage, { containerId: COORD_GRID_CONTAINER_ID, step: gridStep }).catch(() => {});
+              }
               if (session.page.url() !== finalUrl) {
                 const nextUrl = session.page.url();
                 if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
@@ -1230,6 +1361,9 @@ export function registerDirectBrowserTools({
               }
             }
           } finally {
+            if (grid) {
+              await session.page.evaluate(clearCoordinateGridInPage, COORD_GRID_CONTAINER_ID).catch(() => {});
+            }
             if (placed.length > 0 && (!keepOpen || shouldRetrySpaNav) && (shouldRetrySpaNav || session.page.url() === finalUrl)) {
               const tClean = performance.now();
               await session.page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID).catch(() => {});
@@ -1311,6 +1445,7 @@ export function registerDirectBrowserTools({
               annotations: placed,
             },
           }),
+          ...(auditReport && !auditReport.error ? { audit: auditReport } : {}),
           ...(diagnostics && { diagnostics }),
           snapshot: compactSnapshot(snap.formattedTree),
           elapsedMs,
@@ -1389,6 +1524,8 @@ export function registerDirectBrowserTools({
           ok: true,
           url: targetUrl,
           count: rendered.count,
+          placed: rendered.placed ?? [],
+          ...(banner ? { banner } : {}),
           keepOpen,
           elapsedMs,
           tabCleanup,

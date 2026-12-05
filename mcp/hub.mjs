@@ -2,7 +2,7 @@
 /**
  * AAP Exoskeleton 统一精简外挂 MCP 入口（mcp/hub.mjs，零第三方依赖）：
  * - 纯 node:* 标准库实现 MCP JSON-RPC 2.0 over stdio（冷启动 < 50ms，无需 node_modules）；
- * - 对 Personal Agent 仅暴露 11 个高频瘦身工具（tools/list < 6KB），守住 <= 12 工具与 < 8KB 红线；
+ * - 对 Personal Agent 仅暴露 9 个高频瘦身工具（tools/list < 5KB），浏览器统一走 L2 browser_task（默认 deepseek-v4.1-flash），保留桌面与 recipe/trace 工具；
  * - 低频重参数（mockRoutes / laneHeaders / recordVideo / dryRun / 精细桌面动作）经 aap_discover 按需披露；
  * - 策略门禁与副作用账本统一收口到下游执行器（单一守门人，杜绝双重拦截与双重记账）；
  * - 透明透传 notifications/progress 与 notifications/cancelled，支持动态超时与无状态 MCP Elicitation 人机确认；
@@ -17,7 +17,6 @@ import { probeL2Gateway } from './shared/gateway-auth.mjs';
 import {
   ADVANCED_TOPICS,
   createStdioMcpChild,
-  finalizeBrowserRecipeOutcome,
   handleHubDiscoverTool,
   handleHubRecipeTool,
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
@@ -44,7 +43,7 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.99';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.100';
 
 export const HUB_TOOLS = [
   {
@@ -53,31 +52,12 @@ export const HUB_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.probe', 'browser.batch_l1', 'browser.mock', 'browser.lane', 'browser.video', 'browser.dry_run', 'desktop.advanced'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'desktop.advanced'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
         origin: { type: 'string' },
         query: { type: 'string' },
         includeArchived: { type: 'boolean' },
         limit: { type: 'integer' },
-      },
-    },
-  },
-  {
-    name: 'browser_extract',
-    description: 'L0 read-only web extract, Shadow DOM/Iframe interactive map (includeInteractive), screenshot, or programmable JS probe (CDP 403 write-shield + redaction). Set keepSession=true for a 60s reusable sessionId.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        startUrl: { type: 'string' },
-        sessionId: { type: 'string' },
-        keepSession: { type: 'boolean' },
-        provider: { type: 'string' },
-        selectors: { type: 'object' },
-        frame: { type: 'string' },
-        probe: { type: 'string' },
-        includeInteractive: { type: 'boolean' },
-        screenshot: { type: 'boolean' },
-        advanced: { type: 'object' },
       },
     },
   },
@@ -92,27 +72,6 @@ export const HUB_TOOLS = [
         includeA11y: { type: 'boolean' },
         includeScreenshot: { type: 'boolean' },
         includeOcr: { type: 'boolean' },
-      },
-    },
-  },
-  {
-    name: 'browser_batch',
-    description: 'L1 zero-LLM browser macro (Shadow DOM >>>, same-origin frame, drag/upload/dialog/tab/eval_action, dual locators, 60s sessionId reuse) or recipe replay with smart CDP dryRun write-shield.',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        startUrl: { type: 'string' },
-        sessionId: { type: 'string' },
-        keepSession: { type: 'boolean' },
-        recipe: { type: 'string' },
-        params: { type: 'object' },
-        steps: { type: 'array', items: { type: 'object' } },
-        provider: { type: 'string' },
-        allowCrossOrigin: { type: 'boolean' },
-        operationId: { type: 'string' },
-        approvalId: { type: 'string' },
-        dryRun: { type: 'boolean' },
-        timeoutMs: { type: 'integer' },
       },
     },
   },
@@ -135,7 +94,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_task',
-    description: 'L2 bounded multi-step web exploration with side-effect ledger, policy guard, and smart dryRun shield. Use for unfamiliar 5+ step discovery, DevTools emulation, parallel verification, or video recording.',
+    description: 'L2 autonomous browser agent (sole browser execution entry on Hub, default deepseek-v4.1-flash: State Delta, DOM/Shadow/Iframe audit, live CSS patch, bug annotations, DevTools emulation, video, auth/safety gates).',
     inputSchema: {
       type: 'object',
       required: ['goal', 'startUrl'],
@@ -169,14 +128,14 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_recipe',
-    description: 'Manage JIT deterministic L1 recipes (show, save, compile_from_trace with mergeSimilar, prune stale/disabled, delete).',
+    description: 'Manage JIT deterministic L1 desktop recipes (show, save, compile_from_trace with mergeSimilar, prune stale/disabled, delete). Browser tasks on Hub run directly via L2 browser_task.',
     inputSchema: {
       type: 'object',
       required: ['op'],
       properties: {
         op: { type: 'string', enum: ['show', 'save', 'compile_from_trace', 'prune', 'delete'] },
         name: { type: 'string' },
-        domain: { type: 'string', enum: ['browser', 'desktop'] },
+        domain: { type: 'string', enum: ['desktop'] },
         description: { type: 'string' },
         steps: { type: 'array', items: { type: 'object' } },
         assertions: { type: 'array', items: { type: 'object' } },
@@ -411,81 +370,12 @@ export function createAapHub({
       });
     }
 
-    if (name === 'browser_extract') {
-      const { startUrl, sessionId, keepSession, provider, selectors, frame, probe, includeInteractive, screenshot, advanced } = args;
-      const tool = screenshot || advanced?.annotations || advanced?.fullPage ? 'browser_inspect' : 'browser_extract';
-      return await invokeDownstream('browser', tool, {
-        ...(startUrl ? { startUrl } : {}),
-        ...(sessionId && tool === 'browser_extract' ? { sessionId } : {}),
-        ...(keepSession !== undefined && tool === 'browser_extract' ? { keepSession } : {}),
-        ...(provider ? { provider } : {}),
-        ...(selectors ? { selectors } : {}),
-        ...(frame && tool === 'browser_extract' ? { frame } : {}),
-        ...(probe && tool === 'browser_extract' ? { probe } : {}),
-        ...(includeInteractive !== undefined && tool === 'browser_extract' ? { includeInteractive } : {}),
-        ...(advanced ?? {}),
-      }, { ...ctx, timeoutMs: advanced?.timeoutMs });
-    }
-
     if (name === 'desktop_inspect') {
       const { includeA11y, ...rest } = args;
       return await invokeDownstream('desktop', 'desktop_inspect', {
         ...rest,
         ...(includeA11y !== undefined ? { includeAccessibility: includeA11y } : {}),
       }, ctx);
-    }
-
-    if (name === 'browser_batch') {
-      const { startUrl, sessionId, keepSession, recipe, params, steps, provider, allowCrossOrigin, operationId, approvalId, dryRun, timeoutMs } = args;
-      let resolvedSteps = steps;
-      let resolvedUrl = startUrl;
-      let loadedRecipe = null;
-      if (recipe) {
-        const rec = kernel.getRecipe(recipe);
-        if (!rec || rec.domain !== 'browser') return errJson('RECIPE_NOT_FOUND', `Browser recipe "${recipe}" not found.`);
-        if (rec.disabled) return errJson('RECIPE_DISABLED', `Recipe "${recipe}" is disabled after repeated failures; fall back to browser_task.`);
-        loadedRecipe = rec;
-        try {
-          resolvedSteps = renderRecipeSteps(rec.steps, params ?? {});
-        } catch (err) {
-          return errJson(err.code || 'RECIPE_PARAM_MISSING', err.message, { requiredParams: rec.requiredParams });
-        }
-        if (resolvedSteps[0]?.op === 'goto' && typeof resolvedSteps[0].url === 'string') {
-          if (!resolvedUrl) resolvedUrl = resolvedSteps[0].url;
-          resolvedSteps = resolvedSteps.slice(1);
-        }
-      }
-      if (!resolvedSteps?.length) return errJson('INVALID_BATCH', 'Provide either steps or a valid recipe name.');
-      if (!resolvedUrl && !sessionId) return errJson('INVALID_BATCH', 'startUrl or sessionId is required (or must be provided as first goto step in the recipe).');
-
-      const dispatch = extraAuth => invokeDownstream('browser', 'browser_batch', {
-        ...(resolvedUrl ? { startUrl: resolvedUrl } : {}),
-        ...(sessionId ? { sessionId } : {}),
-        ...(keepSession !== undefined ? { keepSession } : {}),
-        steps: resolvedSteps,
-        ...(provider ? { provider } : {}),
-        ...(allowCrossOrigin !== undefined ? { allowCrossOrigin } : {}),
-        ...(extraAuth?.operationId || operationId ? { operationId: extraAuth?.operationId || operationId } : {}),
-        ...(extraAuth?.approvalId || approvalId ? { approvalId: extraAuth?.approvalId || approvalId } : {}),
-        ...(extraAuth?.wasDryRun ? { dryRun: false } : (dryRun !== undefined ? { dryRun } : {})),
-        ...(timeoutMs !== undefined ? { timeoutMs } : {}),
-      }, { ...ctx, timeoutMs });
-
-      let res = await dispatch();
-      res = await maybeConfirmViaElicitation(res, auth => dispatch(auth), ctx.hubTrace);
-
-      if (loadedRecipe) {
-        return await finalizeBrowserRecipeOutcome({
-          res,
-          loadedRecipe,
-          resolvedSteps,
-          kernel,
-          hubTrace: ctx.hubTrace,
-          evaluateRecipeAssertions,
-          errJson,
-        });
-      }
-      return res;
     }
 
     if (name === 'desktop_batch') {
