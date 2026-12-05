@@ -435,3 +435,88 @@ test('guardedSnapshotAction dispatches trusted CDP mouse press/release with TOCT
   assert.deepEqual(dispatchedDomEvents, ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'el.click']);
   assert.equal(clicked, 1);
 });
+
+test('chunkTargetPaths & evaluateTargetIdentitiesChunked split oversized paths and survive Prototype.js Array.from override', async () => {
+  const { browserTargetIdentity, chunkTargetPaths, evaluateTargetIdentitiesChunked } = await import('./stagehand/facade/target-identity.js');
+  const paths = Array.from({ length: 300 }, (_, i) => `/html[1]/body[1]/div[2]/main[1]/table[1]/tbody[1]/tr[${i + 1}]/td[1]/select[1]`);
+  const chunks = chunkTargetPaths(paths, 5000);
+  assert.ok(chunks.length >= 4, `expected >= 4 chunks, got ${chunks.length}`);
+  assert.deepEqual(chunks.flat(), paths);
+
+  // 模拟 Prototype.js 将 Array.from 覆盖为忽略第 2 个 mapFn 参数的 $A，并且 label 携带循环引用对象（类似 KnockoutJS）
+  const circularLabel = { textContent: 'Theme Name' };
+  circularLabel.self = circularLabel;
+  const makeEl = (idx) => ({
+    nodeType: 1,
+    tagName: 'SELECT',
+    textContent: `Opt ${idx}`,
+    value: `v${idx}`,
+    selectedOptions: [{ textContent: `Opt ${idx}` }],
+    name: `field_${idx}`,
+    id: `id_${idx}`,
+    isConnected: true,
+    parentElement: null,
+    labels: [circularLabel],
+    attributes: [{ name: 'id', value: `id_${idx}` }, { name: 'name', value: `field_${idx}` }],
+    getAttribute() { return null; },
+    contains(other) { return other === this; },
+    closest() { return null; },
+  });
+  const byPath = Object.fromEntries(paths.map((p, i) => [p, makeEl(i)]));
+  const vm = await import('node:vm');
+  class FakeObserver {
+    observe() {}
+    takeRecords() { return []; }
+    disconnect() {}
+  }
+  const sandbox = {
+    MutationObserver: FakeObserver,
+    XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    document: { nodeType: 9, evaluate: expr => ({ singleNodeValue: byPath[expr] || null }) },
+    globalThis: {},
+  };
+  const ctx = vm.createContext(sandbox);
+  // 在沙箱内复现 Prototype.js 破坏 2 参 Array.from 的场景
+  vm.runInContext('Array.from = function(iterable) { var out = []; for (var i = 0; i < iterable.length; i++) out.push(iterable[i]); return out; };', ctx);
+  const phases = [];
+  const fakePage = {
+    async evaluate(fn, arg) {
+      if (arg?.chunkPhase) phases.push(arg.chunkPhase);
+      return vm.runInContext(`(${fn.toString()})(${JSON.stringify(arg)})`, ctx);
+    },
+  };
+  await fakePage.evaluate(browserTargetIdentity, { op: 'watch', marker: 'm-chunk' });
+  const result = await evaluateTargetIdentitiesChunked(fakePage, {
+    paths,
+    marker: 'm-chunk',
+    includeStates: true,
+    maxJsonBytes: 5000,
+  });
+  assert.equal(phases[0], 'first');
+  assert.equal(phases[phases.length - 1], 'last');
+  assert.equal(Object.keys(result.identities).length, paths.length);
+  assert.ok(result.identities[paths[0]].includes('Theme Name'));
+  assert.equal(result.states[paths[0]], '[val="Opt 0"]');
+  assert.equal(sandbox.globalThis[Symbol.for('aap.snapshot.observer')], undefined, 'chunk cache must be cleaned up after last chunk');
+});
+
+test('collectSnapshotVisibleIds extracts exact bracketed snapshot IDs for visible-set pruning', async () => {
+  const { collectSnapshotVisibleIds } = await import('./stagehand-paired-snapshot.mjs');
+  const ids = collectSnapshotVisibleIds('[0-0] RootWebArea\n  [0-12] button Save [val="ok"]\n  [1-4-9] textbox Phone');
+  assert.deepEqual([...ids].sort(), ['0-0', '0-12', '1-4-9']);
+  assert.equal(collectSnapshotVisibleIds('').size, 0);
+});
+
+test('dispatchPointerAction rejects out-of-viewport pointer_click instead of silently clicking empty space', async () => {
+  const { dispatchPointerAction } = await import('./pointer-actions.mjs');
+  const fakePage = {
+    async sendCDP() { throw new Error('must not dispatch out-of-viewport'); },
+    async evaluate() { return { w: 1280, h: 800 }; },
+  };
+  await assert.rejects(
+    dispatchPointerAction(fakePage, { op: 'pointer_click', x: 640, y: 1616 }),
+    /POINTER_OUT_OF_VIEWPORT/,
+  );
+});

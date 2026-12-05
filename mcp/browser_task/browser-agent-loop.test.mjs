@@ -392,3 +392,39 @@ test('applyPromptCacheBreakpoints marks system, last tool, and penultimate user 
   assert.equal(JSON.parse(out.result).answer, 'fallback-ok');
   assert.equal(attempts, 2);
 });
+
+test('runInProcessBrowserAgent nudges once for compact JSON when assistant ends with scratchpad prose only', async t => {
+  const mcpServer = new McpServer({ name: 'test-json-finalize', version: '1.0.0' });
+  mcpServer.registerTool('snapshot', { description: 'snap', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+  let reqs = 0;
+  const gateway = createServer(async (req, res) => {
+    reqs += 1;
+    await new Response(req).text();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const text = reqs === 1
+      ? 'Page 1 + Page 2 counts verified: alice=2, bob=2.'
+      : JSON.stringify({ completed: true, answer: ['alice', 'bob'], sources: ['https://example.test/'] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 15 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 20 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: 'sys',
+    initialPrompt: 'count',
+    allowedTools: [],
+    maxTurns: 4,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(reqs, 2);
+  assert.equal(out.subtype, 'success');
+  assert.deepEqual(JSON.parse(out.result).answer, ['alice', 'bob']);
+});

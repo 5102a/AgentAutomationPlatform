@@ -10,7 +10,7 @@ import {
   UNMANAGED_ACTIVE_PAGE_ERROR_MARKER,
 } from "./contract.js";
 import { actionRunner } from "./batch-sources.js";
-import { browserTargetIdentity, targetXPath } from "./target-identity.js";
+import { browserTargetIdentity, evaluateTargetIdentitiesChunked, targetXPath } from "./target-identity.js";
 
 export class StagehandFacadeCleanupError extends Error {
   name = "StagehandFacadeCleanupError";
@@ -120,7 +120,7 @@ export class StagehandFacadeTools {
         timeout: 0,
       });
       const paths = [...new Set(Object.values(snapshot.xpathMap).map(targetXPath))];
-      const identities = await page.evaluate(browserTargetIdentity, { paths, marker });
+      const identities = await evaluateTargetIdentitiesChunked(page, { paths, marker, includeStates: false });
       if (url !== await page.url()) {
         throw new StagehandFacadeInputError("SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.");
       }

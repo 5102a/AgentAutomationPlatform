@@ -1,5 +1,5 @@
 // Serialized into the page by both Stagehand runtimes.
-export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false }) {
+export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op, marker, selector, origin, deltaX = 0, deltaY = 600, includeStates = false, nativePointer = false, fallbackClickIfUndelivered = false, chunkPhase = 'single' }) {
   const normalize = text => (text ?? '').replace(/\s+/g, ' ').trim().slice(0, 360);
   const evalStep = (root, seg) => {
     if (!root || !seg) return null;
@@ -80,13 +80,37 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   };
   const describe = element => {
     if (!element || element.nodeType !== 1) return null;
-    const attributes = node => Array.from(node.attributes)
-      .filter(({ name }) => IDENTITY_ATTR_RE.test(name))
-      .map(({ name, value }) => [name, value]).sort();
+    const attributes = node => {
+      const out = [];
+      const rawAttrs = node.attributes;
+      if (rawAttrs) {
+        for (let i = 0; i < rawAttrs.length; i += 1) {
+          const a = rawAttrs[i];
+          if (a && IDENTITY_ATTR_RE.test(a.name)) {
+            out.push([String(a.name), String(a.value ?? '')]);
+          }
+        }
+      }
+      out.sort();
+      return out;
+    };
     const record = recordOf(element);
-    const labels = Array.from(element.labels ?? [], label => normalize(label.textContent));
-    return JSON.stringify([element.tagName, attributes(element), normalize(element.textContent), labels,
-      record && [attributes(record), normalize(record.textContent)]]);
+    // 禁止使用 2 参 Array.from(nodeList, mapFn)：Prototype.js 会把 Array.from 覆盖为单参 $A 并丢弃 mapFn，
+    // 导致 HTMLLabelElement 原样落入数组并在带循环引用 ViewModel（如 KnockoutJS）的页面上炸掉 JSON.stringify。
+    const labels = [];
+    const rawLabels = element.labels;
+    if (rawLabels && typeof rawLabels.length === 'number') {
+      for (let i = 0; i < rawLabels.length; i += 1) {
+        const lbl = rawLabels[i];
+        if (lbl) labels.push(normalize(lbl.textContent));
+      }
+    }
+    try {
+      return JSON.stringify([String(element.tagName || ''), attributes(element), normalize(element.textContent), labels,
+        record && [attributes(record), normalize(record.textContent)]]);
+    } catch {
+      return null;
+    }
   };
   const describeControlState = element => {
     if (!element || element.nodeType !== 1) return null;
@@ -251,41 +275,70 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   if (paths) {
     const watch = globalThis[changes];
     if (watch?.marker !== marker) return includeStates ? { __withStates: true, identities: {}, states: {} } : {};
-    const entries = watch.stop();
+    let entries;
+    if (chunkPhase === 'middle' || chunkPhase === 'last') {
+      entries = watch.stopped ? watch.entries : null;
+      if (chunkPhase === 'last') {
+        clearTimeout(watch.cacheTimer);
+        delete globalThis[changes];
+      }
+    } else {
+      entries = watch.stop();
+      if (chunkPhase === 'first' && entries) {
+        const cacheTimer = setTimeout(() => {
+          if (globalThis[changes]?.marker === marker) delete globalThis[changes];
+        }, 15_000);
+        globalThis[changes] = { marker, entries, stopped: true, cacheTimer };
+      }
+    }
     if (!entries) return includeStates ? { __withStates: true, identities: {}, states: {} } : {};
-    const descriptions = paths.map(path => {
+    const identities = {};
+    const states = {};
+    for (let idx = 0; idx < paths.length; idx += 1) {
+      const path = paths[idx];
       const element = find(path);
-      if (!element || element.nodeType !== 1) return [path, null, true, null];
+      if (!element || element.nodeType !== 1) {
+        identities[path] = null;
+        continue;
+      }
       const rec = recordOf(element);
-      const selfNodes = [element, ...Array.from(element.labels ?? [])].filter(Boolean);
-      const changed = entries.some(entry => {
+      const selfNodes = [element];
+      const rawLabels = element.labels;
+      if (rawLabels && typeof rawLabels.length === 'number') {
+        for (let li = 0; li < rawLabels.length; li += 1) {
+          if (rawLabels[li]) selfNodes.push(rawLabels[li]);
+        }
+      }
+      let changed = false;
+      for (let ei = 0; ei < entries.length; ei += 1) {
+        const entry = entries[ei];
         if (entry.type === 'attributes') {
           const allNodes = rec ? [...selfNodes, rec] : selfNodes;
-          return allNodes.some(node => node.contains(entry.target));
-        }
-        if (entry.type === 'childList' && entry.removedNodes?.length) {
-          for (const removed of entry.removedNodes) {
-            if (selfNodes.some(node => removed === node || removed.contains?.(node))) return true;
+          if (allNodes.some(node => node.contains(entry.target))) { changed = true; break; }
+        } else if (entry.type === 'childList' && entry.removedNodes?.length) {
+          let hitRemoved = false;
+          for (let ri = 0; ri < entry.removedNodes.length; ri += 1) {
+            const removed = entry.removedNodes[ri];
+            if (selfNodes.some(node => removed === node || removed.contains?.(node))) { hitRemoved = true; break; }
           }
+          if (hitRemoved) { changed = true; break; }
         }
-        if (selfNodes.some(node => node.contains(entry.target))) return true;
+        if (selfNodes.some(node => node.contains(entry.target))) { changed = true; break; }
         if (rec && (rec.textContent || '').length <= 360 && rec.contains(entry.target)) {
-          if (entry.type === 'characterData') return true;
+          if (entry.type === 'characterData') { changed = true; break; }
           if (entry.type === 'childList') {
             const touched = [...(entry.addedNodes || []), ...(entry.removedNodes || [])];
-            if (touched.some(n => (n.textContent || '').trim().length > 0)) return true;
+            if (touched.some(n => (n.textContent || '').trim().length > 0)) { changed = true; break; }
           }
         }
-        return false;
-      });
-      return [path, describe(element), changed, includeStates ? describeControlState(element) : null];
-    });
-    const identities = Object.fromEntries(descriptions.map(([path, identity, changed]) => [path, !changed ? identity : null]));
-    if (!includeStates) return identities;
-    const states = {};
-    for (const [path, , , stateTag] of descriptions) {
-      if (stateTag) states[path] = stateTag;
+      }
+      identities[path] = !changed ? describe(element) : null;
+      if (includeStates) {
+        const stateTag = describeControlState(element);
+        if (stateTag) states[path] = stateTag;
+      }
     }
+    if (!includeStates) return identities;
     return { __withStates: true, identities, states };
   }
 
@@ -710,6 +763,23 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
           }, { marker, value: action.value });
         } else {
           await pinned.fill(action.value);
+          // Input.insertText 只触发 input 不触发 change（且后台失焦标签页可能丢字），导致 KnockoutJS /
+          // Angular / jQuery Validation 等依赖 change 同步的模型仍为空值；这里校验值并用原生 setter + change 同步。
+          await page.evaluate(({ marker, value }) => {
+            const guard = globalThis[Symbol.for('aap.action.guard')];
+            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            if (!el || el.nodeType !== 1) return;
+            const tag = el.tagName;
+            if (tag !== 'INPUT' && tag !== 'TEXTAREA') return;
+            if (el.value !== value) {
+              const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (desc && typeof desc.set === 'function') desc.set.call(el, value);
+              else el.value = value;
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+            }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }, { marker, value: action.value }).catch(() => {});
         }
         break;
       }
@@ -727,8 +797,8 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
           return { isCE: false, text: typeof el.value === 'string' ? el.value : '' };
         }, marker).catch(() => null);
         await pinned.type(action.text, { delay: action.delay });
-        // 后台失焦标签页中，Chrome 对 contenteditable 派发 CDP 键盘事件可能静默丢字；
-        // 若检测到文本未发生预期追加，则安全地以标准 DOM TextNode + InputEvent 追加文本（不破坏已有富文本子块）。
+        // 后台失焦标签页中，Chrome 对 contenteditable / input 派发 CDP 键盘事件可能静默丢字；
+        // 若检测到文本未发生预期追加，则安全地通过原生 setter / TextNode 补齐并派发 input+change 事件。
         if (beforeText?.isCE && typeof action.text === 'string' && action.text.length > 0) {
           await page.evaluate(({ marker, text, prev }) => {
             const guard = globalThis[Symbol.for('aap.action.guard')];
@@ -744,6 +814,22 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
             host.appendChild(document.createTextNode(text));
             host.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
           }, { marker, text: action.text, prev: beforeText.text });
+        } else if (beforeText && !beforeText.isCE && typeof action.text === 'string' && action.text.length > 0) {
+          await page.evaluate(({ marker, text, prev }) => {
+            const guard = globalThis[Symbol.for('aap.action.guard')];
+            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;
+            const cur = typeof el.value === 'string' ? el.value : '';
+            if (cur === prev) {
+              const nextVal = prev + text;
+              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              if (desc && typeof desc.set === 'function') desc.set.call(el, nextVal);
+              else el.value = nextVal;
+              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+            }
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+          }, { marker, text: action.text, prev: beforeText.text }).catch(() => {});
         }
         break;
       }
@@ -800,4 +886,56 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
   if (outcome === 'stale' || outcome === 'partial') return outcome;
   if (failure) throw failure;
   return 'ok';
+}
+
+/**
+ * 将大页面的目标 XPath 列表按 JSON 字节上限分片，防止单次 CDP Runtime.evaluate 参数超过
+ * Chrome Native Messaging 1 MiB 宿主→扩展硬限制（此前大表格页面 1.4 MiB 直接触发 WS 1009 断链）。
+ */
+export function chunkTargetPaths(paths, maxJsonBytes = 160_000) {
+  if (!Array.isArray(paths) || paths.length === 0) return [];
+  const limit = Math.max(4096, Number(maxJsonBytes) || 160_000);
+  const chunks = [];
+  let current = [];
+  let currentBytes = 2;
+  for (const p of paths) {
+    const itemBytes = Buffer.byteLength(JSON.stringify(p), 'utf8') + 1;
+    if (current.length > 0 && currentBytes + itemBytes > limit) {
+      chunks.push(current);
+      current = [p];
+      currentBytes = 2 + itemBytes;
+    } else {
+      current.push(p);
+      currentBytes += itemBytes;
+    }
+  }
+  if (current.length > 0) chunks.push(current);
+  return chunks;
+}
+
+/**
+ * 分片采集目标业务身份与控件状态：常规页面 1 片零开销，大型表格/后台页自动分片，彻底消除 1009 超载。
+ */
+export async function evaluateTargetIdentitiesChunked(page, { paths, marker, includeStates = false, maxJsonBytes = 160_000 }) {
+  const chunks = chunkTargetPaths(paths, maxJsonBytes);
+  if (chunks.length <= 1) {
+    const raw = await page.evaluate(browserTargetIdentity, { paths: chunks[0] || [], marker, includeStates, chunkPhase: 'single' });
+    if (!includeStates) return raw || {};
+    return raw && typeof raw === 'object' && raw.__withStates
+      ? { identities: raw.identities || {}, states: raw.states || null }
+      : { identities: raw || {}, states: null };
+  }
+  const identities = {};
+  const states = includeStates ? {} : null;
+  for (let i = 0; i < chunks.length; i += 1) {
+    const chunkPhase = i === 0 ? 'first' : (i === chunks.length - 1 ? 'last' : 'middle');
+    const raw = await page.evaluate(browserTargetIdentity, { paths: chunks[i], marker, includeStates, chunkPhase });
+    if (raw && typeof raw === 'object' && raw.__withStates) {
+      Object.assign(identities, raw.identities || {});
+      if (states && raw.states) Object.assign(states, raw.states);
+    } else if (raw && typeof raw === 'object') {
+      Object.assign(identities, raw);
+    }
+  }
+  return includeStates ? { identities, states } : identities;
 }

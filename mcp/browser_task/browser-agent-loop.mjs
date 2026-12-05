@@ -366,6 +366,7 @@ export async function runInProcessBrowserAgent({
   const requestDurationsMs = [];
   let modelRequests = 0;
   let upgradedMaxTokens = false;
+  let jsonFinalizedOnce = false;
 
   const summarizeTimings = () => ({
     requests: modelRequests,
@@ -516,6 +517,16 @@ export async function runInProcessBrowserAgent({
           .map(block => block.text)
           .join('\n')
           .trim();
+        // 模型未调用工具但输出了纯推理/验算草稿（漏掉 {"completed":...} 终态 JSON 包装）时，
+        // 保留草稿上下文并轻推一轮仅输出终态 JSON，避免白白丢失已算出的正确结果。
+        if (finalText && !/"completed"\s*:/.test(finalText) && !jsonFinalizedOnce && turn + 1 < maxTurns) {
+          jsonFinalizedOnce = true;
+          messages.push({
+            role: 'user',
+            content: 'Emit ONLY the final compact JSON object {"completed": boolean, "answer": ..., "sources": [...]} matching the task requirements, with no extra prose.',
+          });
+          continue;
+        }
         return {
           subtype: 'success',
           result: finalText,

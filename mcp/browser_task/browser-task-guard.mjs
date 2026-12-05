@@ -64,6 +64,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
   let pending = false;
   let dispatched = false;
   let lastError;
+  let lastTargetZeroActions = false;
   let verifiedApplied = false;
   let writeFinished;
   const callTool = async (name, input, handler, taskSignal = signal) => {
@@ -181,6 +182,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
           unresolved = true;
         }
       }
+      lastTargetZeroActions = Boolean(response.isError && target && Number(target[2]) === 0);
       lastError = response.isError
         ? downloadRedirect
           ? browserFailure('DOWNLOAD_REDIRECT_BLOCKED', 'browser', errText.slice('DOWNLOAD_REDIRECT_BLOCKED:'.length).trim(),
@@ -216,6 +218,7 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
               || (lastError?.effect === 'not_dispatched' && (name === 'query' || name === 'screenshot' || name === 'audit'))
             ))
           ) ? undefined : lastError;
+      if (!lastError) lastTargetZeroActions = false;
       const batchErrorMatch = batch && response.isError
         ? /\b(BATCH_[A-Z0-9_]+)\b/.exec(errText)
         : null;
@@ -262,5 +265,6 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
     }
   };
   return { callTool, dispatched: () => dispatched || pending || unresolved, uncertain: () => pending || unresolved,
-    settled: () => writeFinished?.promise, lastError: () => lastError };
+    settled: () => writeFinished?.promise, lastError: () => lastError,
+    lastTargetRejectedZeroActions: () => lastTargetZeroActions };
 }

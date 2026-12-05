@@ -21,6 +21,28 @@ function parseOriginEntry(entry) {
   }
 }
 
+export function extractGoalOrigins(goal, maxOrigins = 6) {
+  if (typeof goal !== 'string' || !goal) return [];
+  const out = [];
+  const seen = new Set();
+  const re = /\bhttps?:\/\/[^\s"'<>)\],;]+/gi;
+  let m;
+  while ((m = re.exec(goal)) !== null) {
+    const raw = m[0].replace(/[.,;:!?]+$/, '');
+    try {
+      const parsed = new URL(raw);
+      if ((parsed.protocol === 'http:' || parsed.protocol === 'https:') && !seen.has(parsed.origin)) {
+        seen.add(parsed.origin);
+        out.push(parsed.origin);
+        if (out.length >= maxOrigins) break;
+      }
+    } catch {
+      // ignore malformed URL fragments
+    }
+  }
+  return out;
+}
+
 export function isAllowedPageUrl(url, origins) {
   let target;
   try {

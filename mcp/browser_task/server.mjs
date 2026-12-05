@@ -25,7 +25,7 @@ import { createIsolatedStagehandBrowser } from './stagehand-isolated-browser.mjs
 import { readState } from './stagehand-native-state.mjs';
 import { probeNativeProvider } from './stagehand-native-client.mjs';
 import { pairedStagehandVersion } from './stagehand-profile.mjs';
-import { createCachedProviderProbe, selectReachableSession, selectSession } from './session-routing.mjs';
+import { createCachedProviderProbe, extractGoalOrigins, selectReachableSession, selectSession } from './session-routing.mjs';
 import { laneHeadersEnv, resolveLaneHeaders } from './lane-headers.mjs';
 import { normalizeMockRoutes } from './mock-routes.mjs';
 import { normalizeRecordVideo } from './screencast-recorder.mjs';
@@ -368,7 +368,7 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
       // lane / mock 分支同样要走探活回退：带 mockRoutes 的任务此前只要默认 Profile 关窗
       // 就直接报 AUTH_OR_PROFILE_REQUIRED，而另一个 Profile 明明可用。
       const choice = await selectReachableSession(
-        args.startUrl, lane.urlPrefixes ? 'existing' : args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [], [],
+        args.startUrl, lane.urlPrefixes ? 'existing' : args.session ?? 'auto', args.provider || lane.provider, latestConfig.browserProviders ?? [], extractGoalOrigins(args.goal),
         cachedProviderProbe,
       );
       selected = choice.session;
@@ -496,7 +496,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       // 自动选择时做一次探活：默认 Profile 的窗口关着时，回退到另一个确实在线的 Profile，
       // 而不是让整条任务以 AUTH_OR_PROFILE_REQUIRED 失败。显式点名 provider 时不回退。
       const choice = await selectReachableSession(
-        startUrl, session, provider, latestConfig.browserProviders ?? [], [],
+        startUrl, session, provider, latestConfig.browserProviders ?? [], extractGoalOrigins(goal),
         cachedProviderProbe,
       );
       selected = choice.session;
@@ -714,6 +714,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     }).then(res => { result = res; });
     await Promise.race([runLoop, cancelled]);
     const lastError = guard?.lastError();
+    let targetRejectedSafeCompleted = false;
     if (!guard?.uncertain() && lastError?.stage === 'target' && typeof result?.result === 'string' && result.result.trim()) {
       // 若页面弹出的登录/MFA/SSO 模态框遮挡了原按钮触发 TARGET_UNAVAILABLE，且 Agent 识别后按安全协议交还人工，
       // 必须优先保留 USER_ACCESS_REQUIRED(mode=human)，不得被前置 target 错误覆盖。
@@ -723,9 +724,13 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         blocked = preParsed.blocked;
       } else if (liveGate?.kind && preParsed.completed === false) {
         blocked = liveGate.kind;
+      } else if (!operation && guard?.lastTargetRejectedZeroActions?.() && result?.subtype === 'success' && preParsed.completed === true) {
+        // 无保护写操作且该次 target 校验 0 动作派发被安全拒止，Agent 已掌握充分验证数据并显式返回 completed=true 时，
+        // 不得用未产生任何页面动作的过时引用错误覆盖已完成的最终回答。
+        targetRejectedSafeCompleted = true;
       }
     }
-    if (guard?.uncertain() || lastError?.stage === 'target' || lastError?.code === 'WRITE_BATCH_REQUIRES_SINGLE_ACTION') {
+    if (guard?.uncertain() || (lastError?.stage === 'target' && !targetRejectedSafeCompleted) || lastError?.code === 'WRITE_BATCH_REQUIRES_SINGLE_ACTION') {
       throw new Error('A browser action could not be verified.');
     }
     const observedModels = new Set(result?.models ?? []);

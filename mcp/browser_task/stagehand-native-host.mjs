@@ -52,7 +52,7 @@ const initialHeavyConcurrency = resolveHeavyConcurrency(
   2,
 );
 const heavyGate = createHeavyCommandGate({ maxConcurrent: initialHeavyConcurrency });
-const sockets = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+const sockets = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
 let paired, instance, closing = false, nextId = 0;
 let supportsLaneHeaders = false;
 let supportsLaneUrlPrefixes = false;
@@ -1110,7 +1110,7 @@ process.stdin.on('data', chunk => {
   pending = Buffer.concat([pending, chunk]);
   while (pending.length >= 4) {
     const size = pending.readUInt32LE(0);
-    if (size < 2 || size > 16 * 1024 * 1024) { process.exitCode = 1; process.stdin.destroy(); void stop(); return; }
+    if (size < 2 || size > 64 * 1024 * 1024) { process.exitCode = 1; process.stdin.destroy(); void stop(); return; }
     if (pending.length < 4 + size) return;
     const body = pending.subarray(4, 4 + size);
     pending = pending.subarray(4 + size);

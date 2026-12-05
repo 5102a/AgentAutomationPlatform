@@ -107,6 +107,22 @@ function unwrapDataset(raw) {
 /**
  * 将 WebArena-Verified 数据集转换为标准 AAP 任务注册表。
  */
+const VALID_WEBARENA_STATUSES = new Set([
+  'SUCCESS',
+  'ACTION_NOT_ALLOWED_ERROR',
+  'PERMISSION_DENIED_ERROR',
+  'NOT_FOUND_ERROR',
+  'DATA_VALIDATION_ERROR',
+  'UNKNOWN_ERROR',
+]);
+
+function normalizeWebArenaStatus(rawStatus, ok) {
+  const upper = String(rawStatus || '').trim().toUpperCase();
+  if (VALID_WEBARENA_STATUSES.has(upper)) return upper;
+  if (upper === 'FAILURE' || upper === 'FAILED' || upper === 'ERROR') return 'UNKNOWN_ERROR';
+  return ok ? 'SUCCESS' : 'UNKNOWN_ERROR';
+}
+
 export function convertWebArenaTasksToAapRegistry(
   rawDataset,
   {
@@ -144,7 +160,7 @@ export function convertWebArenaTasksToAapRegistry(
     const goal = [
       intent,
       extraHint.trim(),
-      `When finished, return a strict JSON object as answer matching WebArena-Verified schema: {"task_type":"${taskType}","status":"SUCCESS"|"FAILURE","retrieved_data":[]}. Put exact extracted values (strings/numbers/objects) in retrieved_data if retrieving information, otherwise [].`,
+      `When finished, return a strict JSON object as answer matching WebArena-Verified FinalAgentResponse schema: {"task_type":"${taskType}","status":"SUCCESS"|"NOT_FOUND_ERROR"|"ACTION_NOT_ALLOWED_ERROR"|"PERMISSION_DENIED_ERROR"|"DATA_VALIDATION_ERROR"|"UNKNOWN_ERROR","retrieved_data":${taskType === 'RETRIEVE' ? '[...]' : 'null'},"error_details":null}. Status semantics: NOT_FOUND_ERROR = requested entity/order/review genuinely does not exist OR a RETRIEVE query finds zero matching items (do not return SUCCESS with []); ACTION_NOT_ALLOWED_ERROR = target exists, but the site's UI/business rules disallow, disable, or reject the requested mutation/state change (e.g. form/action blocked, cannot modify/cancel/notify/add history in its current state); PERMISSION_DENIED_ERROR = access denied/forbidden; DATA_VALIDATION_ERROR = input rejected by field validation; UNKNOWN_ERROR = unexpected technical/network failure only. When you have verified an error status (e.g. NOT_FOUND_ERROR or ACTION_NOT_ALLOWED_ERROR), still set outer completed=true so the verified FinalAgentResponse JSON is returned intact. Put exact typed values in retrieved_data for RETRIEVE tasks (pure counts/prices as numbers, while preserving displayed measurement units like "16 inches" when dimensions/units are shown; unless the task explicitly asks for objects with specific keys, return flat scalar strings/numbers rather than unrequested wrapper objects), or null for MUTATE/NAVIGATE.`,
     ].filter(Boolean).join('\n');
 
     tasks.push({
@@ -214,24 +230,31 @@ export function extractWebArenaAgentResponse(rawAnswer, { fallbackTaskType = 'RE
 
   if (obj && typeof obj === 'object' && ('task_type' in obj || 'status' in obj || 'retrieved_data' in obj)) {
     const taskType = String(obj.task_type || fallbackTaskType).trim().toUpperCase();
-    const status = String(obj.status || (ok ? 'SUCCESS' : 'FAILURE')).trim().toUpperCase();
-    const retrieved = obj.retrieved_data === undefined
-      ? []
-      : (Array.isArray(obj.retrieved_data) ? obj.retrieved_data : [obj.retrieved_data]);
+    const status = normalizeWebArenaStatus(obj.status, ok);
+    let retrieved;
+    if (obj.retrieved_data === null) {
+      retrieved = null;
+    } else if (obj.retrieved_data === undefined) {
+      retrieved = taskType === 'RETRIEVE' ? [] : null;
+    } else {
+      retrieved = Array.isArray(obj.retrieved_data) ? obj.retrieved_data : [obj.retrieved_data];
+    }
     return {
       task_type: taskType,
-      status: status === 'SUCCESS' || status === 'FAILURE' ? status : (ok ? 'SUCCESS' : 'FAILURE'),
+      status,
       retrieved_data: retrieved,
       ...(obj.error_details ? { error_details: String(obj.error_details) } : {}),
     };
   }
 
-  const retrieved = rawAnswer === null || rawAnswer === undefined || rawAnswer === ''
-    ? []
-    : (Array.isArray(rawAnswer) ? rawAnswer : [rawAnswer]);
+  const retrieved = fallbackTaskType === 'RETRIEVE'
+    ? (rawAnswer === null || rawAnswer === undefined || rawAnswer === ''
+        ? []
+        : (Array.isArray(rawAnswer) ? rawAnswer : [rawAnswer]))
+    : null;
   return {
     task_type: fallbackTaskType,
-    status: ok ? 'SUCCESS' : 'FAILURE',
+    status: normalizeWebArenaStatus(null, ok),
     retrieved_data: retrieved,
     ...(error ? { error_details: String(error) } : {}),
   };

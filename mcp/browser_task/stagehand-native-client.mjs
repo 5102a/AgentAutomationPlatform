@@ -221,6 +221,7 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
     return data;
   };
   let abort;
+  let transportClosedReason = null;
   try {
     stage = await createStagehandRuntime(origin.replace('http:', 'ws:') + '/cdp/' + task.id + '/' + task.key);
     signal.throwIfAborted();
@@ -228,6 +229,10 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
       abort = () => reject(signal.reason);
       signal.addEventListener('abort', abort, { once: true });
     })]);
+    const cdpConn = stage.context?.conn ?? stage.conn;
+    cdpConn?.onTransportClosed?.(why => {
+      if (!transportClosedReason) transportClosedReason = String(why || 'closed');
+    });
     const pages = stage.context.pages();
     if (pages.length !== 1 || pages[0].url() !== 'about:blank') throw new Error('Stagehand did not receive a fresh task tab.');
     activePage = pages[0];
@@ -244,7 +249,18 @@ export async function connectStagehandNative(config, { signal = AbortSignal.time
         features: [{ name: 'prefers-color-scheme', value: config.colorScheme }],
       });
     }
-    return { page: activePage, finish, getDiagnostics, listTabs, switchTab, openTab, setNextDialog, startRecording, stopRecording };
+    return {
+      page: activePage,
+      finish,
+      getDiagnostics,
+      listTabs,
+      switchTab,
+      openTab,
+      setNextDialog,
+      startRecording,
+      stopRecording,
+      isTransportClosed: () => transportClosedReason,
+    };
   } catch (error) {
     await finish();
     throw new Error(String(error.message || error).replaceAll(task.key, '[redacted]').replaceAll(binding.token, '[redacted]'));

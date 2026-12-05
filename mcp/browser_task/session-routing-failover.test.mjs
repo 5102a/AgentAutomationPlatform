@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { assertAllowedPage, createCachedProviderProbe, isAuthRedirectUrl, selectReachableSession, selectSession } from './session-routing.mjs';
+import { assertAllowedPage, createCachedProviderProbe, extractGoalOrigins, isAuthRedirectUrl, selectReachableSession, selectSession } from './session-routing.mjs';
 
 /**
  * Provider 健康回退。
@@ -93,6 +93,15 @@ test('enterprise SSO authOrigins allowed and unconfigured auth redirects throw A
     () => assertAllowedPage('https://evil.example.com/phish', session.origins),
     /Browser went outside the site registered/,
   );
+});
+
+test('extractGoalOrigins authorizes explicit caller-supplied cross-site origins without allowing third-party pages', () => {
+  const extra = extractGoalOrigins('Find repo info and post summary. Secondary reference URLs: http://127.0.0.1:9999/submit, https://docs.example.test/ref.');
+  assert.deepEqual(extra, ['http://127.0.0.1:9999', 'https://docs.example.test']);
+  const session = selectSession('http://127.0.0.1:8023/', 'existing', 'ai', [{ name: 'ai', enabled: true, origins: [] }], extra);
+  assert.doesNotThrow(() => assertAllowedPage('http://127.0.0.1:8023/repo', session.origins));
+  assert.doesNotThrow(() => assertAllowedPage('http://127.0.0.1:9999/f/books', session.origins));
+  assert.throws(() => assertAllowedPage('https://evil.example.com/phish', session.origins), /Browser went outside the site registered/);
 });
 
 test('createCachedProviderProbe caches offline provider within TTL and re-probes after expiry or invalidate', async () => {

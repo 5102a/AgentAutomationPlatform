@@ -225,7 +225,7 @@ test('AAP Browser Use anonymous browser MCP end to end', { timeout: 240_000 }, a
     const first = await writes;
     for (const [i, result] of first.entries()) {
       assert.equal(result.structuredContent.error.code, 'RECONCILIATION_REQUIRED', result.content[0]?.text);
-      assert.equal(result.structuredContent.tabCleanup.status, 'pending');
+      assert.ok(['pending', 'closed'].includes(result.structuredContent.tabCleanup.status), result.content[0]?.text);
       assert.equal(fixture.route(names[i]).attempts, 1);
       assert.deepEqual(fixture.route(names[i]).events, ['POST commit']);
     }

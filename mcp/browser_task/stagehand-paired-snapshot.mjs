@@ -18,6 +18,17 @@ function enrichSnapshotLinks(tree, links) {
   }).join('\n');
 }
 
+export function collectSnapshotVisibleIds(formattedTree) {
+  const ids = new Set();
+  if (typeof formattedTree !== 'string' || !formattedTree) return ids;
+  const re = /\[(\d+(?:-\d+)*)\]/g;
+  let m;
+  while ((m = re.exec(formattedTree)) !== null) {
+    ids.add(m[1]);
+  }
+  return ids;
+}
+
 export function formatPairedSnapshot(tree, full = false, links = undefined, identityMap = undefined, controlStates = undefined) {
   let enriched = enrichSnapshotLinks(tree, links);
   if (controlStates && typeof controlStates === 'object') {

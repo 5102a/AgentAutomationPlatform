@@ -15,6 +15,7 @@ import {
   importWebArenaEvalToProtocolReport,
   rewriteWebArenaUrl,
 } from './benchmarks/adapters/webarena-verified-adapter.mjs';
+import { startWebArenaHarProxy } from './benchmarks/adapters/webarena-har-proxy.mjs';
 import { startCompositeFrontendFixtures, startFrontendQaHardFixtures } from './benchmarks/frontend-qa-hard-fixtures.mjs';
 import { startFrontendQaWave2Fixtures } from './benchmarks/frontend-qa-wave2-fixtures.mjs';
 import { startFrontendQaWave3Fixtures } from './benchmarks/frontend-qa-wave3-fixtures.mjs';
@@ -179,9 +180,13 @@ test('WebArena-Verified adapter converts tasks, exports multi-trial logs, and im
   assert.equal(registry.tasks[1].expectedTaskType, 'NAVIGATE');
   assert.equal(registry.tasks[1].startUrl, 'http://wa.local:8023/aap/repo');
 
-  // 解析带前缀文本的 JSON
+  // 解析带前缀文本的 JSON 及官方 6 态 Status 枚举（NOT_FOUND_ERROR / ACTION_NOT_ALLOWED_ERROR）
   const parsed = extractWebArenaAgentResponse('Result:\n{"task_type":"RETRIEVE","status":"SUCCESS","retrieved_data":["$129.00"]}');
   assert.deepEqual(parsed, { task_type: 'RETRIEVE', status: 'SUCCESS', retrieved_data: ['$129.00'] });
+  const parsedNotFound = extractWebArenaAgentResponse({ task_type: 'RETRIEVE', status: 'NOT_FOUND_ERROR', retrieved_data: null, error_details: 'No processing order' });
+  assert.deepEqual(parsedNotFound, { task_type: 'RETRIEVE', status: 'NOT_FOUND_ERROR', retrieved_data: null, error_details: 'No processing order' });
+  const parsedNotAllowed = extractWebArenaAgentResponse({ task_type: 'MUTATE', status: 'ACTION_NOT_ALLOWED_ERROR', retrieved_data: null });
+  assert.deepEqual(parsedNotAllowed, { task_type: 'MUTATE', status: 'ACTION_NOT_ALLOWED_ERROR', retrieved_data: null });
 
   const mockAapReport = {
     runs: [
@@ -726,4 +731,43 @@ test('trace-to-eval redacts PII/secrets/domains, classifies archetypes, and gene
   const regCheck = validateBenchmarkRegistry({ version: 1, tasks: [scaffold.task] });
   assert.equal(regCheck.ok, true, `generated task invalid: ${regCheck.errors.join('; ')}`);
   assert.match(scaffold.fixtureHtml, /type="password"/);
+});
+
+test('startWebArenaHarProxy transparently records HAR 1.2 entries with postData, JSON response content, cookies, and redirects', async t => {
+  const { createServer } = await import('node:http');
+  const { once } = await import('node:events');
+  const upstream = createServer(async (req, res) => {
+    for await (const _ of req) {}
+    if (req.url === '/api/act') {
+      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'sid=ok%201; Path=/' });
+      res.end(JSON.stringify({ ok: true, count: 3 }));
+      return;
+    }
+    res.writeHead(302, { location: '/next', 'content-type': 'text/html' });
+    res.end('');
+  });
+  upstream.listen(0, '127.0.0.1');
+  await once(upstream, 'listening');
+  t.after(() => upstream.close());
+
+  const proxy = await startWebArenaHarProxy({ targetOrigin: `http://127.0.0.1:${upstream.address().port}` });
+  t.after(() => proxy.close());
+
+  await fetch(`${proxy.origin}/api/act`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ title: 'hello' }),
+  });
+  await fetch(`${proxy.origin}/go`, { method: 'POST', redirect: 'manual' });
+  const har = proxy.exportHar();
+  assert.equal(har.log.version, '1.2');
+  assert.equal(har.log.entries.length, 2);
+  assert.equal(har.log.entries[0].request.postData.text, JSON.stringify({ title: 'hello' }));
+  assert.equal(JSON.parse(har.log.entries[0].response.content.text).count, 3);
+  assert.equal(har.log.entries[0].response.cookies[0].name, 'sid');
+  assert.equal(har.log.entries[1].response.status, 302);
+  assert.match(har.log.entries[1].response.redirectURL, /\/next$/);
+
+  proxy.reset();
+  assert.equal(proxy.exportHar().log.entries.length, 0);
 });

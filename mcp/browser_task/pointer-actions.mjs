@@ -23,6 +23,12 @@ export async function dispatchPointerAction(page, action, { signal } = {}) {
   if (action.op === 'pointer_click') {
     const x = Math.round(Number(action.x));
     const y = Math.round(Number(action.y));
+    if (typeof page.evaluate === 'function') {
+      const vp = await page.evaluate(() => ({ w: window.innerWidth || 0, h: window.innerHeight || 0 })).catch(() => null);
+      if (vp && vp.w > 0 && vp.h > 0 && (x < 0 || y < 0 || x > vp.w || y > vp.h)) {
+        throw new Error(`POINTER_OUT_OF_VIEWPORT: pointer_click (${x}, ${y}) is outside current viewport (${vp.w}x${vp.h}). Scroll the target into view first or use click({ id }) / batch({ selector }).`);
+      }
+    }
     const button = action.button || 'left';
     const buttons = BUTTON_MASK[button] ?? 1;
     const clickCount = Math.max(1, Math.min(3, Number(action.clickCount) || 1));

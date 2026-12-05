@@ -172,6 +172,17 @@ test('non-protected task clears target error after prior write once subsequent r
   await guard.callTool('run', { follow: '0-9' }, async () => failureText(
     'TARGET_IDENTITY_CHANGED (0 actions dispatched): That ID is not a current authorized page link.'));
   assert.equal(guard.lastError()?.stage, 'target');
+  assert.equal(guard.lastTargetRejectedZeroActions(), true);
   await guard.callTool('run', { url: 'https://example.test/details' }, async () => ({ content: [{ type: 'text', text: 'Navigated' }] }));
   assert.equal(guard.lastError(), undefined);
+  assert.equal(guard.lastTargetRejectedZeroActions(), false);
+});
+
+test('lastTargetRejectedZeroActions is false when >=1 action was dispatched before target mismatch', async () => {
+  const signal = new AbortController().signal;
+  const guard = guardBrowserTools({ record: async () => {} }, { set: async () => {} }, undefined, signal);
+  await guard.callTool('run', { actions: [{ op: 'click', id: '0-1' }, { op: 'click', id: '0-2' }] }, async () => failureText(
+    'TARGET_IDENTITY_CHANGED (1 actions dispatched): Snapshot ID "0-2" no longer matches its business target.'));
+  assert.equal(guard.lastError()?.stage, 'target');
+  assert.equal(guard.lastTargetRejectedZeroActions(), false);
 });
