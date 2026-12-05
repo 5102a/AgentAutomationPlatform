@@ -17,6 +17,7 @@ import {
   withBatchDeadline,
 } from './browser-batch.mjs';
 import { extractInteractiveMapInPage } from './browser-interactive-map.mjs';
+import { executeReadOnlyProbe, validateReadOnlyProbeCode } from './browser-readonly-probe.mjs';
 import { createEphemeralTabPool } from './ephemeral-tab-pool.mjs';
 import { appendBrowserTraceIndex, createBrowserTrace, safeTraceUrl } from './browser-task-recovery.mjs';
 import { acquireCrossProcessLease } from '../shared/cross-process-lease.mjs';
@@ -35,7 +36,12 @@ import { navigateWithHealing, STANDARD_PROBE } from './stagehand-navigation-heal
 import { capturePairedScreenshot } from './stagehand-paired-browser.mjs';
 import { computeActionFingerprint, evaluatePolicyGate, openStateKernel, sanitizeReplayUrl } from '../shared/state-kernel.mjs';
 import { nativeFiles, readChromeProfileNames, readState } from './stagehand-native-state.mjs';
-import { buildDryRunMockRoutes, extractDryRunIntercepts } from './web-dry-run.mjs';
+import {
+  buildDryRunMockRoutes,
+  buildReadOnlyNetworkShieldRoutes,
+  extractReadOnlyBlockedWrites,
+  extractSideEffectSummary,
+} from './web-dry-run.mjs';
 
 const directWaitForSchema = z.strictObject({
   text: z.string().trim().min(1).max(200).optional().describe('Wait until this visible text appears on the page.'),
@@ -472,10 +478,10 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_extract', {
     description: [
-      'Fast read-only single-page content, interactive control map (includeInteractive=true), & selector extractor (~0.2-0.6s, zero internal LLM).',
-      'USE FOR: reading authenticated internal pages, extracting interactive controls with stable selectors before browser_batch (pass keepSession=true to get a reusable 60s sessionId and skip reopening/re-navigating the tab).',
-      'DO NOT USE FOR: drag-and-drop, Shadow DOM/Iframe internals, file upload, native dialogs, multi-tab sync, DevTools emulation, or video recording (route directly to browser_task without probing here first).',
-      'BOUNDARIES: strictly read-only; auto-closes the tab unless keepSession=true (60s idle auto-reclaim).',
+      'Fast read-only single-page content, Shadow DOM/Iframe interactive map (includeInteractive=true), selector extractor, & programmable read-only probe (~0.2-0.6s, zero internal LLM).',
+      'USE FOR: reading authenticated internal pages (including Shadow DOM >>> selectors and same-origin iframes), running safe read-only JS probes with CDP network write-shield (probe), and extracting interactive controls before browser_batch (pass keepSession=true for a 60s reusable sessionId).',
+      'DO NOT USE FOR: multi-step unfamiliar exploration (use browser_task) or DevTools video recording.',
+      'BOUNDARIES: strictly read-only (probe enforces CDP 403 write-shield + credential redaction); auto-closes the tab unless keepSession=true (60s idle auto-reclaim).',
     ].join(' '),
     inputSchema: {
       startUrl: startUrl.optional().describe('HTTP or HTTPS page to read (optional when reusing an existing sessionId).'),
@@ -483,10 +489,16 @@ export function registerDirectBrowserTools({
       keepSession: z.boolean().optional().describe('Keep the tab alive in memory for immediate browser_batch reuse (auto-reclaimed after 60s idle, default false).'),
       sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
       provider: z.string().max(100).optional().describe('Registered Chrome profile provider name (defaults to default provider).'),
-      selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors whose matched elements text/href/value will be extracted.'),
+      selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors (supports >>> Shadow DOM pierce) whose matched elements text/href/value will be extracted.'),
+      frame: z.string().trim().min(1).max(300).optional().describe('Optional same-origin iframe CSS selector to scope extraction/probe.'),
+      pierceShadow: z.boolean().optional().describe('Traverse open Shadow DOM roots for selectors and interactive map (default true).'),
+      includeIframes: z.boolean().optional().describe('Traverse same-origin iframes in interactive map / snapshot (default true).'),
+      probe: z.string().trim().min(1).max(4096).optional().describe('Optional read-only JavaScript probe expression/function receiving helpers ({ queryDeep, queryAllDeep, table, text, frames, doc }). Automatically shielded by CDP 403 write-block and credential redaction.'),
+      probeTimeoutMs: z.number().int().min(200).max(10_000).optional().describe('Timeout in ms for read-only probe execution (default 3000).'),
+      readOnlyNetworkShield: z.boolean().optional().describe('Explicitly enforce CDP 403 read-only write-shield on all POST/PUT/PATCH/DELETE mutations (auto-enabled whenever probe is supplied).'),
       maxTextChars: z.number().int().min(200).max(50_000).optional().describe('Maximum characters of page body innerText to return. Defaults to 8000.'),
       includeSnapshot: z.boolean().optional().describe('Also include the Stagehand accessibility snapshot tree. Defaults to false.'),
-      includeInteractive: z.boolean().optional().describe('Return a compact list of visible interactive controls with stable CSS selectors, semantic targets, and current states for direct browser_batch execution (zero LLM, <30ms).'),
+      includeInteractive: z.boolean().optional().describe('Return a compact list of visible interactive controls (piercing Shadow DOM & same-origin iframes) with stable selectors and semantic targets for direct browser_batch execution.'),
       maxInteractive: z.number().int().min(10).max(200).optional().describe('Maximum interactive elements to return when includeInteractive is true (default 80).'),
       lanePreset: z.string().trim().min(1).max(120).optional().describe('Optional lane preset name in local.json.'),
       laneHeaders: z.record(z.string().max(128), z.string().max(1024)).optional().describe('Optional task-scoped HTTP routing headers.'),
@@ -498,7 +510,19 @@ export function registerDirectBrowserTools({
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
       waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before extraction (selector, visible text, CSS animation settled, or ms pause).'),
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, selectors = [], maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, selectors = [], frame, pierceShadow = true, includeIframes = true, probe, probeTimeoutMs, readOnlyNetworkShield, maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+    if (probe !== undefined) {
+      try {
+        validateReadOnlyProbeCode(probe);
+      } catch (err) {
+        const payload = { ok: false, code: err.code || 'READ_ONLY_PROBE_REJECTED', message: err.message };
+        return { isError: true, content: [{ type: 'text', text: err.message }], structuredContent: payload };
+      }
+    }
+    const shieldEnabled = Boolean(readOnlyNetworkShield || probe);
+    const effectiveMockRoutes = shieldEnabled && !sessionId
+      ? buildReadOnlyNetworkShieldRoutes({ existingMockRoutes: mockRoutes })
+      : mockRoutes;
     return await withDirectPairedSession({
       toolName: 'browser_extract',
       errorCode: 'BROWSER_EXTRACT_FAILED',
@@ -510,7 +534,7 @@ export function registerDirectBrowserTools({
       lanePreset,
       laneHeaders,
       laneUrlPrefixes,
-      mockRoutes,
+      mockRoutes: effectiveMockRoutes,
       viewport,
       colorScheme,
       foreground,
@@ -523,6 +547,9 @@ export function registerDirectBrowserTools({
         selectorCount: selectors.length,
         includeSnapshot,
         includeInteractive,
+        hasProbe: Boolean(probe),
+        ...(frame ? { frame } : {}),
+        ...(shieldEnabled ? { readOnlyNetworkShield: true } : {}),
         hasWaitFor: Boolean(waitFor),
         hasLaneHeaders: Boolean(lanePreset || laneHeaders),
         hasMockRoutes: Boolean(mockRoutes?.length),
@@ -532,22 +559,76 @@ export function registerDirectBrowserTools({
       execute: async ({ session, selected, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const tEval = performance.now();
-        const extracted = await session.page.evaluate(({ selectors: selList, limit }) => {
-          const title = document.title || '';
-          const rawText = (document.body?.innerText || '').trim();
+        const extracted = await session.page.evaluate(({ selectors: selList, limit, frameSel, pierce }) => {
+          const splitDeep = s => String(s || '').split(/\s*>>>\s*/).map(x => x.trim()).filter(Boolean);
+          const queryAllDeep = (root, sel) => {
+            const parts = splitDeep(sel);
+            if (!parts.length || !root) return [];
+            if (parts.length > 1) {
+              let roots = [root];
+              const out = [];
+              for (let i = 0; i < parts.length; i++) {
+                const next = [];
+                for (const r of roots) {
+                  let matches = [];
+                  try { matches = Array.from(r.querySelectorAll(parts[i])); } catch {}
+                  for (const el of matches) {
+                    if (i === parts.length - 1) out.push(el);
+                    else if (el.shadowRoot) next.push(el.shadowRoot);
+                  }
+                }
+                roots = next;
+                if (!roots.length) break;
+              }
+              return out;
+            }
+            let direct = [];
+            try { direct = Array.from(root.querySelectorAll(parts[0])); } catch {}
+            if (!pierce || direct.length > 0) return direct;
+            const out = [];
+            const seen = new Set();
+            const walk = node => {
+              let all = [];
+              try { all = Array.from(node.querySelectorAll('*')); } catch {}
+              for (const el of all) {
+                if (!el.shadowRoot) continue;
+                try {
+                  for (const m of el.shadowRoot.querySelectorAll(parts[0])) {
+                    if (!seen.has(m)) { seen.add(m); out.push(m); }
+                  }
+                } catch {}
+                walk(el.shadowRoot);
+              }
+            };
+            walk(root);
+            return out;
+          };
+          let doc = document;
+          if (frameSel) {
+            const frameEl = queryAllDeep(document, frameSel)[0];
+            if (!frameEl || String(frameEl.tagName || '').toLowerCase() !== 'iframe') {
+              throw new Error(`EXTRACT_FRAME_NOT_FOUND: No iframe matched "${frameSel}".`);
+            }
+            let frameDoc = null;
+            try { frameDoc = frameEl.contentDocument; } catch {}
+            if (!frameDoc) throw new Error(`EXTRACT_CROSS_ORIGIN_FRAME: Cannot access cross-origin iframe "${frameSel}".`);
+            doc = frameDoc;
+          }
+          const title = doc.title || document.title || '';
+          const rawText = (doc.body?.innerText || '').trim();
           const text = rawText.length > limit ? rawText.slice(0, limit) : rawText;
           const matches = {};
           for (const sel of selList) {
-            const nodes = Array.from(document.querySelectorAll(sel)).slice(0, 20);
+            const nodes = queryAllDeep(doc, sel).slice(0, 20);
             matches[sel] = nodes.map(el => ({
               tag: el.tagName.toLowerCase(),
               text: (el.textContent || '').trim().slice(0, 500),
-              ...(el instanceof HTMLAnchorElement && el.href ? { href: el.href } : {}),
-              ...('value' in el && typeof el.value === 'string' && el.value ? { value: el.value.slice(0, 500) } : {}),
+              ...(el.tagName === 'A' && el.href ? { href: el.href } : {}),
+              ...('value' in el && typeof el.value === 'string' && el.value && el.type !== 'password' ? { value: el.value.slice(0, 500) } : {}),
             }));
           }
-          const hasPasswordField = Boolean(document.querySelector('input[type="password"]'));
-          const hasOtpField = Boolean(document.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="mfa" i],input[id*="otp" i],input[id*="mfa" i]'));
+          const hasPasswordField = Boolean(doc.querySelector('input[type="password"]'));
+          const hasOtpField = Boolean(doc.querySelector('input[autocomplete="one-time-code"],input[name*="otp" i],input[name*="mfa" i],input[id*="otp" i],input[id*="mfa" i]'));
           const gateText = `${title}\n${rawText.slice(0, 1500)}`;
           const looksLikeGateText = /(?:sign\s*in|log\s*in|login|two[- ]factor|2fa|mfa|one[- ]time\s*(?:code|password)|session\s*expired|captcha|verify\s*you\s*are\s*human|会话(?:已)?过期|请(?:重新)?登录|双因素|二次验证|动态口令|验证码)/i.test(gateText);
           const accessGate = (hasPasswordField && looksLikeGateText) || (hasOtpField && looksLikeGateText)
@@ -567,15 +648,30 @@ export function registerDirectBrowserTools({
             matches,
             ...(accessGate ? { accessGate } : {}),
           };
-        }, { selectors, limit: maxTextChars });
+        }, { selectors, limit: maxTextChars, frameSel: frame || '', pierce: pierceShadow });
         assertAllowedPage(extracted.url, selected.origins);
         const extractMs = Math.round(performance.now() - tEval);
+
+        let probeOut;
+        let probeMs = 0;
+        if (probe) {
+          const tProbe = performance.now();
+          probeOut = await executeReadOnlyProbe(session.page, probe, {
+            frame: frame || '',
+            timeoutMs: probeTimeoutMs,
+          });
+          probeMs = Math.round(performance.now() - tProbe);
+        }
 
         let interactiveMap;
         let interactiveMs = 0;
         if (includeInteractive) {
           const tInt = performance.now();
-          interactiveMap = await session.page.evaluate(extractInteractiveMapInPage, { maxElements: maxInteractive });
+          interactiveMap = await session.page.evaluate(extractInteractiveMapInPage, {
+            maxElements: maxInteractive,
+            pierceShadow,
+            includeIframes,
+          });
           interactiveMs = Math.round(performance.now() - tInt);
         }
 
@@ -584,12 +680,14 @@ export function registerDirectBrowserTools({
         if (includeSnapshot) {
           const tSnap = performance.now();
           assertAllowedPage(session.page.url(), selected.origins);
-          snapshot = compactSnapshot((await session.page.snapshot({ includeIframes: false })).formattedTree);
+          snapshot = compactSnapshot((await session.page.snapshot({ includeIframes: Boolean(includeIframes) })).formattedTree);
           snapshotMs = Math.round(performance.now() - tSnap);
         }
         if (session.page.url() !== extracted.url) throw new Error('The page navigated during extraction. Retry against the intended page.');
 
-        const diagnostics = compactDiagnostics(await session.getDiagnostics?.());
+        const rawDiagnostics = await session.getDiagnostics?.();
+        const blockedWrites = shieldEnabled ? extractReadOnlyBlockedWrites(rawDiagnostics) : [];
+        const diagnostics = compactDiagnostics(rawDiagnostics);
         const tFinish = performance.now();
         const tabCleanup = await closeSession(false);
         const tabCleanupMs = Math.round(performance.now() - tFinish);
@@ -600,6 +698,7 @@ export function registerDirectBrowserTools({
           gotoMs,
           ...(waitMs > 0 ? { waitMs } : {}),
           extractMs,
+          ...(probe ? { probeMs } : {}),
           ...(includeInteractive ? { interactiveMs } : {}),
           ...(includeSnapshot ? { snapshotMs } : {}),
           tabCleanupMs,
@@ -612,6 +711,7 @@ export function registerDirectBrowserTools({
           elapsedMs,
           timings,
           totalTextChars: extracted.totalTextChars,
+          ...(probe ? { probeBytes: probeOut?.bytes ?? 0, blockedWritesCount: blockedWrites.length } : {}),
           ...(interactiveMap ? { interactiveCount: interactiveMap.elements?.length ?? 0 } : {}),
           ...(diagnosticsCounts && { diagnosticsCounts }),
           tabCleanup: tabCleanup?.status,
@@ -635,12 +735,21 @@ export function registerDirectBrowserTools({
           ...(sessionReused ? { sessionReused: true } : {}),
           provider: selected.name,
           ...extracted,
+          ...(probe ? {
+            probeResult: probeOut?.value,
+            ...(probeOut?.truncated ? { probeTruncated: true } : {}),
+            ...(shieldEnabled ? { readOnlyNetworkShield: true } : {}),
+          } : {}),
+          ...(blockedWrites.length > 0 ? { blockedWrites } : {}),
           ...(interactiveMap ? {
             interactiveElements: interactiveMap.elements,
+            ...(interactiveMap.frames?.length ? { frames: interactiveMap.frames } : {}),
             interactiveSummary: {
               returned: interactiveMap.elements.length,
               totalVisibleCandidates: interactiveMap.totalVisibleCandidates,
               truncated: interactiveMap.truncated,
+              ...(interactiveMap.shadowElementsCount ? { shadowElementsCount: interactiveMap.shadowElementsCount } : {}),
+              ...(interactiveMap.iframeElementsCount ? { iframeElementsCount: interactiveMap.iframeElementsCount } : {}),
             },
           } : {}),
           ...(snapshot !== undefined && { snapshot }),
@@ -656,9 +765,8 @@ export function registerDirectBrowserTools({
 
   server.registerTool('browser_batch', {
     description: [
-      'Execute up to 20 deterministic zero-LLM steps (click, fill including contenteditable, select, check, press including Control+k/Ctrl+z combos, hover, scroll, read, extract, wait, goto) in one paired Chrome tab.',
-      'Pass sessionId from browser_extract(keepSession=true) to execute directly on the live tab with zero reopen/navigation overhead; set keepSession=true to keep the tab alive (60s idle auto-reclaim) for follow-up steps or in-place healing.',
-      'Supports dual locators (CSS selector + semantic target fallback), optional allowCrossOrigin within allowed profile origins, failureContext capture on step drift, and dryRun write-shield.',
+      'Execute up to 20 deterministic zero-LLM steps (click, fill including contenteditable, select, check, press combos, hover, scroll, read, extract, wait, goto, drag, upload, dialog, tab, eval_action) in one paired Chrome tab.',
+      'Supports >>> Shadow DOM pierce selectors, same-origin iframe targeting via step.frame, dual CSS+semantic locators, 60s sessionId reuse, failureContext self-heal, and smart CDP dryRun side-effect shield (allows read-only GraphQL queries while intercepting real mutations).',
     ].join(' '),
     inputSchema: {
       startUrl: startUrl.optional().describe('Page URL (optional when reusing an active sessionId).'),
@@ -670,10 +778,12 @@ export function registerDirectBrowserTools({
       allowCrossOrigin: z.boolean().optional().describe('Allow cross-origin navigation/redirects within the paired profile allowed origins list (default false).'),
       operationId: z.string().max(120).optional().describe('Optional stable operation ID for side-effect ledger and policy approval binding.'),
       approvalId: z.string().max(120).optional().describe('Optional HITL approval ticket ID when a safety policy or dryRun intercepts a high-risk batch.'),
-      dryRun: z.boolean().optional().describe('Intercept outgoing POST/PUT/PATCH/DELETE network writes via CDP Fetch and return a redacted diff + approval ticket instead of mutating remote state.'),
+      dryRun: z.boolean().optional().describe('Intercept real outgoing write mutations (REST write, GraphQL mutation, file upload, sendBeacon) via smart CDP Fetch shield and return a redacted diff + semantic sideEffectHash + approval ticket.'),
+      allowReadOnlyQueries: z.boolean().optional().describe('When dryRun=true, automatically pass read-only GraphQL queries & readOnlyUrlPatterns without triggering false approvals (default true).'),
+      readOnlyUrlPatterns: z.array(z.string().trim().min(1).max(300)).max(16).optional().describe('Optional wildcard URL patterns treated as read-only POST queries during dryRun.'),
       timeoutMs: browserBatchTimeout,
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, timeoutMs = 15_000 }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, steps, allowCrossOrigin = false, operationId, approvalId, dryRun = false, allowReadOnlyQueries = true, readOnlyUrlPatterns, timeoutMs = 15_000 }, extra) => {
     const tool = 'browser_batch';
     if (!targetUrl && !sessionId) {
       return {
@@ -744,7 +854,9 @@ export function registerDirectBrowserTools({
           }
         })()
       : 'session';
-    const dryRunRoutes = dryRun ? buildDryRunMockRoutes() : undefined;
+    const dryRunRoutes = dryRun
+      ? buildDryRunMockRoutes({ allowReadOnlyQueries, readOnlyUrlPatterns })
+      : undefined;
     const response = await withDirectPairedSession({
       toolName: tool,
       errorCode: 'BROWSER_BATCH_FAILED',
@@ -777,11 +889,19 @@ export function registerDirectBrowserTools({
         const result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
           allowCrossOrigin,
           allowedOrigins,
+          session,
           onStep: async ({ stepIndex, step, ok, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
             const sanitizedSpec = {
               op: step.op,
+              ...(step.frame ? { frame: step.frame } : {}),
               ...(step.selector ? { selector: step.selector } : {}),
               ...(step.target ? { target: step.target } : {}),
+              ...(step.op === 'drag' && step.targetSelector ? { targetSelector: step.targetSelector } : {}),
+              ...(step.op === 'drag' && step.targetTarget ? { targetTarget: step.targetTarget } : {}),
+              ...(step.op === 'upload' ? { fileCount: step.files?.length ?? 0 } : {}),
+              ...(step.op === 'dialog' ? { action: step.action } : {}),
+              ...(step.op === 'tab' ? { action: step.action, ...(step.tabId ? { tabId: step.tabId } : {}), ...(step.url ? { url: sanitizeReplayUrl(step.url) } : {}) } : {}),
+              ...(step.op === 'eval_action' ? { code: step.code } : {}),
               ...(step.op === 'goto' && step.url ? { url: sanitizeReplayUrl(step.url) } : {}),
               ...(step.op === 'check' ? { checked: step.checked } : {}),
               ...(step.op === 'press' ? { key: step.key } : {}),
@@ -826,18 +946,26 @@ export function registerDirectBrowserTools({
         const entry = {
           tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
         };
-        const interceptedRequests = dryRun ? extractDryRunIntercepts(diagnostics) : [];
-        if (dryRun && interceptedRequests.length > 0) {
+        const sideEffectSummary = dryRun ? extractSideEffectSummary(diagnostics) : null;
+        const interceptedRequests = sideEffectSummary ? sideEffectSummary.httpWrites : [];
+        if (dryRun && sideEffectSummary?.hasMutations) {
           const opId = operationId || `op_${Date.now()}`;
           const kernel = openStateKernel({ env: process.env });
           let ticket;
           let requiresHumanChannel = false;
           try {
             requiresHumanChannel = kernel.getApprovalPolicyMode(process.env) === 'strict';
+            const summaryParts = [];
+            if (interceptedRequests.length > 0) {
+              summaryParts.push(`${interceptedRequests.length} 个 HTTP 写请求 (${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}${r.operationName ? `#${r.operationName}` : ''}`).join(', ')})`);
+            }
+            if (sideEffectSummary.wsMutations.length > 0) {
+              summaryParts.push(`${sideEffectSummary.wsMutations.length} 个 WebSocket 出站写帧`);
+            }
             ticket = kernel.issueApproval({
               operationId: opId,
               kind: 'dry_run_guard',
-              actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}`).join(', ')}`,
+              actionSummary: `Web Dry-Run 拦截 ${summaryParts.join(' + ')}`,
               actionHash,
               riskLevel: 'high',
               requireHumanChannel: requiresHumanChannel,
@@ -845,7 +973,7 @@ export function registerDirectBrowserTools({
           } finally {
             kernel.close();
           }
-          await trace?.record('task_completed', { ...entry, dryRun: true, interceptedCount: interceptedRequests.length, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
+          await trace?.record('task_completed', { ...entry, dryRun: true, interceptedCount: interceptedRequests.length, wsMutationsCount: sideEffectSummary.wsMutations.length, sideEffectHash: sideEffectSummary.sideEffectHash, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
           if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
           const payload = {
             status: 'approval_required',
@@ -854,14 +982,16 @@ export function registerDirectBrowserTools({
             operationId: opId,
             approvalId: ticket.approvalId,
             actionHash,
+            sideEffectHash: sideEffectSummary.sideEffectHash,
             requiresHumanChannel,
             interceptedRequests,
+            ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
             provider: selected.name,
             ...result,
             tabCleanup,
             elapsedMs,
             timings,
-            message: 'Web Dry-Run intercepted outgoing write request(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operationId and approvalId.',
+            message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operationId and approvalId.',
           };
           return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
         }

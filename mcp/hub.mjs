@@ -18,6 +18,7 @@ import {
   ADVANCED_TOPICS,
   createStdioMcpChild,
   finalizeBrowserRecipeOutcome,
+  handleHubDiscoverTool,
   handleHubRecipeTool,
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
   parseStructuredPayload,
@@ -43,23 +44,27 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.98';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.99';
 
 export const HUB_TOOLS = [
   {
     name: 'aap_discover',
-    description: 'List saved deterministic recipes (with paramsSchema), safety policies, live capabilities/profiles/windows, or inspect advanced parameter schemas on demand.',
+    description: 'Discover active high-health recipes (filter by origin/query for zero context bloat), safety policies, live profiles/windows, or advanced parameter guides.',
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.mock', 'browser.lane', 'browser.video', 'browser.dry_run', 'desktop.advanced'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.probe', 'browser.batch_l1', 'browser.mock', 'browser.lane', 'browser.video', 'browser.dry_run', 'desktop.advanced'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
+        origin: { type: 'string' },
+        query: { type: 'string' },
+        includeArchived: { type: 'boolean' },
+        limit: { type: 'integer' },
       },
     },
   },
   {
     name: 'browser_extract',
-    description: 'L0 read-only web extract/interactive map (includeInteractive) or screenshot (zero LLM). Set keepSession=true to return a 60s reusable sessionId for browser_batch; skip directly to browser_task for drag/Shadow/Iframe/upload/DevTools/recording.',
+    description: 'L0 read-only web extract, Shadow DOM/Iframe interactive map (includeInteractive), screenshot, or programmable JS probe (CDP 403 write-shield + redaction). Set keepSession=true for a 60s reusable sessionId.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -68,6 +73,8 @@ export const HUB_TOOLS = [
         keepSession: { type: 'boolean' },
         provider: { type: 'string' },
         selectors: { type: 'object' },
+        frame: { type: 'string' },
+        probe: { type: 'string' },
         includeInteractive: { type: 'boolean' },
         screenshot: { type: 'boolean' },
         advanced: { type: 'object' },
@@ -90,7 +97,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_batch',
-    description: 'L1 zero-LLM deterministic browser macro (dual CSS+semantic locators, goto/wait/press/check/extract) or recipe replay with self-heal context. Pass sessionId from browser_extract(keepSession=true) to reuse the live tab (60s idle auto-reclaim).',
+    description: 'L1 zero-LLM browser macro (Shadow DOM >>>, same-origin frame, drag/upload/dialog/tab/eval_action, dual locators, 60s sessionId reuse) or recipe replay with smart CDP dryRun write-shield.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -128,7 +135,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_task',
-    description: 'L2 bounded multi-step web task with side-effect ledger, policy guard, and dryRun write-shield. Route directly here (without browser_extract) for drag, Shadow DOM/Iframe, file upload, native dialogs, multi-tab, DevTools, recording, or unfamiliar 5+ step exploration.',
+    description: 'L2 bounded multi-step web exploration with side-effect ledger, policy guard, and smart dryRun shield. Use for unfamiliar 5+ step discovery, DevTools emulation, parallel verification, or video recording.',
     inputSchema: {
       type: 'object',
       required: ['goal', 'startUrl'],
@@ -162,12 +169,12 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_recipe',
-    description: 'Manage deterministic L1 recipes in pure MCP (show, save, compile_from_trace, delete). Does not modify safety policies.',
+    description: 'Manage JIT deterministic L1 recipes (show, save, compile_from_trace with mergeSimilar, prune stale/disabled, delete).',
     inputSchema: {
       type: 'object',
       required: ['op'],
       properties: {
-        op: { type: 'string', enum: ['show', 'save', 'compile_from_trace', 'delete'] },
+        op: { type: 'string', enum: ['show', 'save', 'compile_from_trace', 'prune', 'delete'] },
         name: { type: 'string' },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
         description: { type: 'string' },
@@ -175,6 +182,7 @@ export const HUB_TOOLS = [
         assertions: { type: 'array', items: { type: 'object' } },
         paramsSchema: { type: 'object' },
         traceId: { type: 'string' },
+        mergeSimilar: { type: 'boolean' },
         dryRun: { type: 'boolean' },
       },
     },
@@ -378,46 +386,16 @@ export function createAapHub({
 
   async function callToolInner(name, args = {}, ctx = {}) {
     if (name === 'aap_discover') {
-      const { topic, domain } = args;
-      if (topic && ADVANCED_TOPICS[topic]) return okJson({ topic, ...ADVANCED_TOPICS[topic] });
-      if (topic === 'profiles') return await invokeDownstream('browser', 'browser_profiles', {}, ctx);
-      if (topic === 'windows') return await invokeDownstream('desktop', 'desktop_windows', {}, ctx);
-      if (topic === 'policies') {
-        return okJson({
-          approvalPolicyMode: kernel.getApprovalPolicyMode(env),
-          policies: kernel.listPolicyRules({ domain }),
-        });
-      }
-      const recipes = kernel.listRecipes({ domain });
-      const gwProbe = await probeGateway({ gatewayUrl: env.AAP_GATEWAY_URL || 'http://127.0.0.1:18082/v1/messages' }).catch(() => ({ available: false }));
-      return okJson({
-        ok: true,
+      return await handleHubDiscoverTool({
+        args,
+        ctx,
+        kernel,
+        env,
         hubVersion: HUB_VERSION,
-        capabilities: {
-          l2GatewayAvailable: Boolean(gwProbe?.available),
-          gatewayUrl: gwProbe?.gatewayUrl || 'http://127.0.0.1:18082/v1/messages',
-          approvalPolicyMode: kernel.getApprovalPolicyMode(env),
-          clientSupportsElicitation,
-        },
-        tiers: {
-          L0_read: ['browser_extract', 'desktop_inspect'],
-          L1_deterministic: ['browser_batch', 'desktop_batch', 'aap_recipe'],
-          L2_bounded_explore: ['browser_task', 'desktop_task'],
-          L3_hitl_and_audit: ['aap_guide', 'aap_resume', 'aap_trace'],
-        },
-        advancedTopics: Object.keys(ADVANCED_TOPICS),
-        recipes: recipes.map(r => ({
-          name: r.name,
-          domain: r.domain,
-          description: r.description,
-          version: r.version,
-          requiredParams: r.requiredParams,
-          paramsSchema: r.paramsSchema,
-          assertionsCount: r.assertions?.length ?? 0,
-          disabled: r.disabled,
-          successCount: r.successCount,
-          failureStreak: r.failureStreak,
-        })),
+        clientSupportsElicitation,
+        probeGateway,
+        invokeDownstream,
+        okJson,
       });
     }
 
@@ -434,7 +412,7 @@ export function createAapHub({
     }
 
     if (name === 'browser_extract') {
-      const { startUrl, sessionId, keepSession, provider, selectors, includeInteractive, screenshot, advanced } = args;
+      const { startUrl, sessionId, keepSession, provider, selectors, frame, probe, includeInteractive, screenshot, advanced } = args;
       const tool = screenshot || advanced?.annotations || advanced?.fullPage ? 'browser_inspect' : 'browser_extract';
       return await invokeDownstream('browser', tool, {
         ...(startUrl ? { startUrl } : {}),
@@ -442,6 +420,8 @@ export function createAapHub({
         ...(keepSession !== undefined && tool === 'browser_extract' ? { keepSession } : {}),
         ...(provider ? { provider } : {}),
         ...(selectors ? { selectors } : {}),
+        ...(frame && tool === 'browser_extract' ? { frame } : {}),
+        ...(probe && tool === 'browser_extract' ? { probe } : {}),
         ...(includeInteractive !== undefined && tool === 'browser_extract' ? { includeInteractive } : {}),
         ...(advanced ?? {}),
       }, { ...ctx, timeoutMs: advanced?.timeoutMs });

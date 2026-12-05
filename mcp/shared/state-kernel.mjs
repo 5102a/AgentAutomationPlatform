@@ -4,16 +4,24 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { resolveAapStateDbPath } from './aap-paths.mjs';
 import {
+  assessRecipeQuality,
   compileRecipeArtifactFromTraceEvents,
+  computeRecipeSkeleton,
   evaluateRecipeAssertions,
   extractRecipePlaceholders,
+  inferRecipeOrigin,
+  normalizeRouteTemplate,
   sanitizeReplayUrl,
 } from './recipe-compiler.mjs';
 
 export {
+  assessRecipeQuality,
   compileRecipeArtifactFromTraceEvents,
+  computeRecipeSkeleton,
   evaluateRecipeAssertions,
   extractRecipePlaceholders,
+  inferRecipeOrigin,
+  normalizeRouteTemplate,
   sanitizeReplayUrl,
 };
 
@@ -21,6 +29,12 @@ export const STATE_KERNEL_SCHEMA_VERSION = 1;
 export const STATE_KERNEL_MIN_READER_VERSION = 1;
 export const MAX_KERNEL_TABLES = 5;
 export const RECIPE_CIRCUIT_BREAKER_THRESHOLD = 3;
+export const RECIPE_RECENT_WINDOW_SIZE = 10;
+export const RECIPE_DEFAULT_ARCHIVE_DAYS = 30;
+export const RECIPE_DEFAULT_DELETE_DISABLED_DAYS = 14;
+export const RECIPE_DEFAULT_DELETE_ARCHIVED_DAYS = 90;
+export const RECIPE_DEFAULT_MAX_ACTIVE_PER_ORIGIN = 10;
+export const RECIPE_DEFAULT_MAX_TOTAL_ACTIVE = 50;
 
 export const resolveStateDbPath = resolveAapStateDbPath;
 
@@ -63,6 +77,11 @@ CREATE TABLE IF NOT EXISTS recipes (
   success_count INTEGER NOT NULL DEFAULT 0,
   failure_streak INTEGER NOT NULL DEFAULT 0,
   disabled INTEGER NOT NULL DEFAULT 0,
+  origin TEXT NOT NULL DEFAULT '',
+  skeleton_hash TEXT NOT NULL DEFAULT '',
+  recent_outcomes_json TEXT NOT NULL DEFAULT '[]',
+  last_used_at INTEGER NOT NULL DEFAULT 0,
+  archived INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   updated_at INTEGER NOT NULL
 );
@@ -145,6 +164,20 @@ function openSqliteSafely(dbPath) {
     db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
   }
   db.exec(SCHEMA_SQL);
+  // 幂等无损扩展 recipes JIT 生命周期列（不增加表数，老版本 aap.db 自动升级且保持向下兼容）
+  const recipeCols = new Set(db.prepare('PRAGMA table_info(recipes)').all().map(c => c.name));
+  const extraRecipeCols = [
+    ['origin', "TEXT NOT NULL DEFAULT ''"],
+    ['skeleton_hash', "TEXT NOT NULL DEFAULT ''"],
+    ['recent_outcomes_json', "TEXT NOT NULL DEFAULT '[]'"],
+    ['last_used_at', 'INTEGER NOT NULL DEFAULT 0'],
+    ['archived', 'INTEGER NOT NULL DEFAULT 0'],
+  ];
+  for (const [col, def] of extraRecipeCols) {
+    if (!recipeCols.has(col)) {
+      db.exec(`ALTER TABLE recipes ADD COLUMN ${col} ${def}`);
+    }
+  }
   const now = Date.now();
   const getMeta = db.prepare('SELECT value_json FROM kv_meta WHERE key = ?');
   const existingMin = getMeta.get('minReaderVersion');
@@ -438,12 +471,18 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     };
   }
 
-  // 3. Recipes (Deterministic Execution Compiler Store)
+  // 3. Recipes (Deterministic JIT Execution Compiler Cache)
   const stmtGetRecipe = db.prepare('SELECT * FROM recipes WHERE name = ?');
   const stmtListRecipes = db.prepare('SELECT * FROM recipes ORDER BY updated_at DESC');
+  const stmtFindBySkeleton = db.prepare('SELECT * FROM recipes WHERE domain = ? AND skeleton_hash = ? ORDER BY archived ASC, updated_at DESC');
   const stmtSaveRecipe = db.prepare(`
-    INSERT INTO recipes(name, domain, description, params_schema_json, steps_json, assertions_json, version, success_count, failure_streak, disabled, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 0, ?, ?)
+    INSERT INTO recipes(
+      name, domain, description, params_schema_json, steps_json, assertions_json,
+      version, success_count, failure_streak, disabled,
+      origin, skeleton_hash, recent_outcomes_json, last_used_at, archived,
+      created_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, 1, 0, 0, 0, ?, ?, '[]', ?, 0, ?, ?)
     ON CONFLICT(name) DO UPDATE SET
       domain = excluded.domain,
       description = excluded.description,
@@ -453,10 +492,37 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       version = recipes.version + 1,
       failure_streak = 0,
       disabled = 0,
+      origin = excluded.origin,
+      skeleton_hash = excluded.skeleton_hash,
+      last_used_at = excluded.last_used_at,
+      archived = 0,
       updated_at = excluded.updated_at
   `);
 
-  function saveRecipe({ name, domain, description = '', paramsSchema = {}, steps, assertions = [] }) {
+  function mergeAssertionLists(existing, incoming) {
+    const merged = [];
+    const seen = new Set();
+    for (const item of [...(Array.isArray(existing) ? existing : []), ...(Array.isArray(incoming) ? incoming : [])]) {
+      const key = JSON.stringify(item);
+      if (!seen.has(key)) {
+        seen.add(key);
+        merged.push(item);
+      }
+    }
+    return merged;
+  }
+
+  function saveRecipe({
+    name,
+    domain,
+    description = '',
+    paramsSchema = {},
+    steps,
+    assertions = [],
+    origin: explicitOrigin = '',
+    mergeSimilar = false,
+    nowMs = Date.now(),
+  }) {
     const cleanName = String(name || '').trim();
     if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{1,63}$/.test(cleanName)) {
       throw Object.assign(new Error(`Invalid recipe name: "${name}"`), { code: 'INVALID_RECIPE_NAME' });
@@ -467,30 +533,107 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     if (!Array.isArray(steps) || steps.length === 0) {
       throw Object.assign(new Error('Recipe steps must be a non-empty array.'), { code: 'INVALID_RECIPE_STEPS' });
     }
-    const { paramsSchema: mergedSchema } = extractRecipePlaceholders(steps, paramsSchema);
-    const now = Date.now();
+    const { origin, skeletonHash } = computeRecipeSkeleton(domain, steps, { origin: explicitOrigin });
+    const similarRows = skeletonHash
+      ? stmtFindBySkeleton.all(domain, skeletonHash).filter(r => r.name !== cleanName)
+      : [];
+
+    let targetName = cleanName;
+    let effectiveDescription = String(description).slice(0, 300);
+    let effectiveParamsSchema = paramsSchema;
+    let effectiveAssertions = Array.isArray(assertions) ? assertions : [];
+    let mergedInto = null;
+
+    if (mergeSimilar && !stmtGetRecipe.get(cleanName) && similarRows.length > 0) {
+      const primary = similarRows[0];
+      targetName = primary.name;
+      mergedInto = primary.name;
+      if (!effectiveDescription) effectiveDescription = primary.description || '';
+      const prevSchema = JSON.parse(primary.params_schema_json || '{}');
+      effectiveParamsSchema = {
+        ...prevSchema,
+        ...(paramsSchema || {}),
+        properties: {
+          ...(prevSchema?.properties || {}),
+          ...(paramsSchema?.properties || {}),
+        },
+      };
+      effectiveAssertions = mergeAssertionLists(JSON.parse(primary.assertions_json || '[]'), effectiveAssertions);
+    }
+
+    const { paramsSchema: mergedSchema } = extractRecipePlaceholders(steps, effectiveParamsSchema);
     stmtSaveRecipe.run(
-      cleanName,
+      targetName,
       domain,
-      String(description).slice(0, 300),
+      effectiveDescription,
       JSON.stringify(mergedSchema),
       JSON.stringify(steps),
-      JSON.stringify(assertions),
-      now,
-      now,
+      JSON.stringify(effectiveAssertions),
+      origin,
+      skeletonHash,
+      nowMs,
+      nowMs,
+      nowMs,
     );
-    return formatRecipe(stmtGetRecipe.get(cleanName));
+    const saved = formatRecipe(stmtGetRecipe.get(targetName), { nowMs });
+    return {
+      ...saved,
+      ...(mergedInto ? { mergedInto } : {}),
+      ...(!mergedInto && similarRows.length > 0 ? { similarRecipes: similarRows.slice(0, 5).map(r => r.name) } : {}),
+    };
   }
 
-  function getRecipe(name) {
+  function getRecipe(name, { nowMs = Date.now() } = {}) {
     const row = stmtGetRecipe.get(name);
-    return row ? formatRecipe(row) : null;
+    return row ? formatRecipe(row, { nowMs }) : null;
   }
 
-  function listRecipes({ domain, includeDisabled = true } = {}) {
-    return stmtListRecipes.all()
-      .map(formatRecipe)
-      .filter(r => (!domain || r.domain === domain) && (includeDisabled || !r.disabled));
+  function normalizeOriginFilter(raw) {
+    const text = String(raw || '').trim();
+    if (!text) return '';
+    if (/^https?:\/\//i.test(text)) {
+      try { return new URL(text).origin.toLowerCase(); } catch {}
+    }
+    return text.toLowerCase();
+  }
+
+  function listRecipes({
+    domain,
+    origin,
+    query,
+    includeDisabled = true,
+    includeArchived = false,
+    limit,
+    nowMs = Date.now(),
+  } = {}) {
+    const originNeedle = normalizeOriginFilter(origin);
+    const queryNeedle = String(query || '').trim().toLowerCase();
+    let list = stmtListRecipes.all()
+      .map(row => formatRecipe(row, { nowMs }))
+      .filter(r => {
+        if (domain && r.domain !== domain) return false;
+        if (!includeDisabled && r.disabled) return false;
+        if (!includeArchived && r.archived) return false;
+        if (originNeedle) {
+          const recOrigin = String(r.origin || '').toLowerCase();
+          if (!recOrigin || (recOrigin !== originNeedle && !recOrigin.includes(originNeedle))) return false;
+        }
+        if (queryNeedle) {
+          const hay = `${r.name} ${r.description} ${r.origin}`.toLowerCase();
+          if (!hay.includes(queryNeedle)) return false;
+        }
+        return true;
+      });
+    list.sort((a, b) => (
+      Number(a.archived) - Number(b.archived)
+      || Number(a.disabled) - Number(b.disabled)
+      || (b.healthScore - a.healthScore)
+      || ((b.lastUsedAt || b.updatedAt) - (a.lastUsedAt || a.updatedAt))
+    ));
+    if (typeof limit === 'number' && Number.isFinite(limit) && limit > 0) {
+      list = list.slice(0, Math.floor(limit));
+    }
+    return list;
   }
 
   function deleteRecipe(name) {
@@ -498,36 +641,185 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     return res.changes > 0;
   }
 
-  function recordRecipeOutcome(name, ok) {
+  function recordRecipeOutcome(name, ok, { nowMs = Date.now() } = {}) {
     const row = stmtGetRecipe.get(name);
     if (!row) return null;
-    const now = Date.now();
+    let recent = [];
+    try {
+      const parsed = JSON.parse(row.recent_outcomes_json || '[]');
+      if (Array.isArray(parsed)) recent = parsed.filter(v => v === 0 || v === 1);
+    } catch {}
+    recent.push(ok ? 1 : 0);
+    if (recent.length > RECIPE_RECENT_WINDOW_SIZE) {
+      recent = recent.slice(-RECIPE_RECENT_WINDOW_SIZE);
+    }
+    const recentJson = JSON.stringify(recent);
     if (ok) {
-      db.prepare('UPDATE recipes SET success_count = success_count + 1, failure_streak = 0, disabled = 0, updated_at = ? WHERE name = ?').run(now, name);
+      db.prepare(
+        'UPDATE recipes SET success_count = success_count + 1, failure_streak = 0, disabled = 0, archived = 0, recent_outcomes_json = ?, last_used_at = ?, updated_at = ? WHERE name = ?',
+      ).run(recentJson, nowMs, nowMs, name);
     } else {
       const nextStreak = row.failure_streak + 1;
       const nextDisabled = nextStreak >= RECIPE_CIRCUIT_BREAKER_THRESHOLD ? 1 : row.disabled;
-      db.prepare('UPDATE recipes SET failure_streak = ?, disabled = ?, updated_at = ? WHERE name = ?').run(nextStreak, nextDisabled, now, name);
+      db.prepare(
+        'UPDATE recipes SET failure_streak = ?, disabled = ?, recent_outcomes_json = ?, last_used_at = ?, updated_at = ? WHERE name = ?',
+      ).run(nextStreak, nextDisabled, recentJson, nowMs, nowMs, name);
     }
-    return formatRecipe(stmtGetRecipe.get(name));
+    return formatRecipe(stmtGetRecipe.get(name), { nowMs });
   }
 
-  function formatRecipe(row) {
+  /**
+   * Recipe JIT 生命周期新陈代谢与防膨胀 GC：
+   * - 熔断超过 deleteDisabledAfterDays 未修复 → 自动清理；
+   * - 归档超过 deleteArchivedAfterDays 未复活 → 自动清理；
+   * - 超过 archiveAfterDays 未命中 → 降入 archived 冷层（零主 Agent 上下文税）；
+   * - 超过单域/全局活跃容量硬顶 → 按健康分与新鲜度淘汰尾部入冷层。
+   */
+  function pruneRecipes({
+    archiveAfterDays = RECIPE_DEFAULT_ARCHIVE_DAYS,
+    deleteDisabledAfterDays = RECIPE_DEFAULT_DELETE_DISABLED_DAYS,
+    deleteArchivedAfterDays = RECIPE_DEFAULT_DELETE_ARCHIVED_DAYS,
+    maxActivePerOrigin = RECIPE_DEFAULT_MAX_ACTIVE_PER_ORIGIN,
+    maxTotalActive = RECIPE_DEFAULT_MAX_TOTAL_ACTIVE,
+    nowMs = Date.now(),
+    dryRun = false,
+  } = {}) {
+    const rows = stmtListRecipes.all();
+    const archiveCutoff = nowMs - Math.max(1, archiveAfterDays) * 86_400_000;
+    const disabledCutoff = nowMs - Math.max(1, deleteDisabledAfterDays) * 86_400_000;
+    const archivedCutoff = nowMs - Math.max(1, deleteArchivedAfterDays) * 86_400_000;
+
+    const toDelete = [];
+    const toArchive = new Set();
+    const remainingActive = [];
+
+    for (const row of rows) {
+      const rec = formatRecipe(row, { nowMs, archiveAfterDays });
+      const touchedAt = rec.lastUsedAt || rec.updatedAt || rec.createdAt || 0;
+      if (rec.disabled && touchedAt > 0 && touchedAt < disabledCutoff) {
+        toDelete.push({ name: rec.name, reason: 'disabled_expired' });
+        continue;
+      }
+      if (rec.archived && touchedAt > 0 && touchedAt < archivedCutoff) {
+        toDelete.push({ name: rec.name, reason: 'archived_expired' });
+        continue;
+      }
+      if (!rec.archived && !rec.disabled && touchedAt > 0 && touchedAt < archiveCutoff) {
+        toArchive.add(rec.name);
+        continue;
+      }
+      if (!rec.archived && !rec.disabled) {
+        remainingActive.push(rec);
+      }
+    }
+
+    // 单域活跃硬顶淘汰
+    const byOrigin = new Map();
+    for (const rec of remainingActive) {
+      const key = `${rec.domain}::${rec.origin || '_global'}`;
+      const bucket = byOrigin.get(key) ?? [];
+      bucket.push(rec);
+      byOrigin.set(key, bucket);
+    }
+    const afterOriginCap = [];
+    for (const bucket of byOrigin.values()) {
+      bucket.sort((a, b) => (b.healthScore - a.healthScore) || ((b.lastUsedAt || b.updatedAt) - (a.lastUsedAt || a.updatedAt)));
+      bucket.forEach((rec, idx) => {
+        if (idx >= maxActivePerOrigin) toArchive.add(rec.name);
+        else afterOriginCap.push(rec);
+      });
+    }
+
+    // 全局活跃硬顶淘汰
+    afterOriginCap.sort((a, b) => (b.healthScore - a.healthScore) || ((b.lastUsedAt || b.updatedAt) - (a.lastUsedAt || a.updatedAt)));
+    if (afterOriginCap.length > maxTotalActive) {
+      for (const rec of afterOriginCap.slice(maxTotalActive)) {
+        toArchive.add(rec.name);
+      }
+    }
+
+    if (!dryRun) {
+      const stmtDel = db.prepare('DELETE FROM recipes WHERE name = ?');
+      const stmtArch = db.prepare('UPDATE recipes SET archived = 1, updated_at = ? WHERE name = ?');
+      for (const item of toDelete) stmtDel.run(item.name);
+      for (const name of toArchive) stmtArch.run(nowMs, name);
+    }
+
+    const finalRows = dryRun ? rows : stmtListRecipes.all();
+    const deletedNames = new Set(toDelete.map(d => d.name));
+    let activeCount = 0;
+    let archivedCount = 0;
+    let disabledCount = 0;
+    for (const row of finalRows) {
+      if (dryRun && deletedNames.has(row.name)) continue;
+      const isArch = Boolean(row.archived) || (dryRun && toArchive.has(row.name));
+      const isDis = Boolean(row.disabled);
+      if (isDis) disabledCount += 1;
+      else if (isArch) archivedCount += 1;
+      else activeCount += 1;
+    }
+
+    return {
+      dryRun: Boolean(dryRun),
+      archived: [...toArchive],
+      deleted: toDelete,
+      activeCount,
+      archivedCount,
+      disabledCount,
+      totalCount: activeCount + archivedCount + disabledCount,
+    };
+  }
+
+  function formatRecipe(row, { nowMs = Date.now(), archiveAfterDays = RECIPE_DEFAULT_ARCHIVE_DAYS } = {}) {
     const steps = JSON.parse(row.steps_json || '[]');
+    const assertions = JSON.parse(row.assertions_json || '[]');
     const storedSchema = JSON.parse(row.params_schema_json || '{}');
     const { requiredParams, paramsSchema } = extractRecipePlaceholders(steps, storedSchema);
+    const derived = (!row.origin || !row.skeleton_hash)
+      ? computeRecipeSkeleton(row.domain, steps, { origin: row.origin || '' })
+      : null;
+    const origin = row.origin || derived?.origin || '';
+    const skeletonHash = row.skeleton_hash || derived?.skeletonHash || '';
+    let recentOutcomes = [];
+    try {
+      const parsed = JSON.parse(row.recent_outcomes_json || '[]');
+      if (Array.isArray(parsed)) recentOutcomes = parsed.filter(v => v === 0 || v === 1);
+    } catch {}
+    const recentSuccessRate = recentOutcomes.length > 0
+      ? Math.round((recentOutcomes.reduce((s, v) => s + v, 0) / recentOutcomes.length) * 1000) / 10
+      : (row.disabled ? 0 : (row.failure_streak > 0 ? Math.max(0, 100 - row.failure_streak * 30) : 100));
+    const lastUsedAt = Number(row.last_used_at || 0) || Number(row.updated_at || 0) || Number(row.created_at || 0);
+    const ageDays = lastUsedAt > 0 ? Math.max(0, (nowMs - lastUsedAt) / 86_400_000) : 0;
+    const stale = ageDays >= archiveAfterDays;
+    const quality = assessRecipeQuality({ domain: row.domain, steps, assertions });
+    // 综合健康分（0-100）：滑窗成功率占主导，叠加熔断惩罚、质量底分与新鲜度衰减
+    const freshnessPenalty = Math.min(20, Math.floor(ageDays / 7) * 4);
+    const baseHealth = row.disabled
+      ? 0
+      : Math.round(recentSuccessRate * 0.7 + quality.score * 0.3 - freshnessPenalty - (row.archived ? 15 : 0));
+    const healthScore = Math.max(0, Math.min(100, baseHealth));
+
     return {
       name: row.name,
       domain: row.domain,
+      origin,
+      skeletonHash,
       description: row.description,
       requiredParams,
       paramsSchema,
       steps,
-      assertions: JSON.parse(row.assertions_json || '[]'),
+      assertions,
       version: row.version,
       successCount: row.success_count,
       failureStreak: row.failure_streak,
+      recentOutcomes,
+      recentSuccessRate,
+      qualityScore: quality.score,
+      healthScore,
       disabled: Boolean(row.disabled),
+      archived: Boolean(row.archived),
+      stale,
+      lastUsedAt,
       createdAt: row.created_at,
       updatedAt: row.updated_at,
     };
@@ -608,6 +900,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     listRecipes,
     deleteRecipe,
     recordRecipeOutcome,
+    pruneRecipes,
     listPolicyRules,
     upsertPolicyRule,
     evaluatePolicy,

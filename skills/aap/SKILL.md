@@ -15,9 +15,9 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 | 阶梯 | 工具 / 入口 | 适用场景 | 耗时与成本 |
 | --- | --- | --- | --- |
-| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据（`includeInteractive: true` 拿稳定选择器地图，`keepSession: true` 返回 60s 复用 `sessionId` 免重开 Tab）、前端视觉标注验收、桌面纯 AX 感知（`includeScreenshot: false`） | < 1s / 0 模型 |
-| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（传 `sessionId` 同 Tab 零重开直跑；支持 `click/fill(含 contenteditable)/select/check/press(含组合键)/hover/scroll/read/extract/wait/goto` + 双定位 + 局部自愈 + `dryRun`） | < 2s / 0 模型 |
-| **L2 灵巧手**<br>（受控探索） | `browser_task` / `desktop_task` | **一步直达（不先调 `browser_extract` 探路）**：HTML5 拖拽、Shadow DOM/Iframe、文件上传、原生弹窗、多 Tab、DevTools 仿真、录屏、`parallel` 并发核验，或陌生 5+ 步高噪音页面探索 | 5–30s / 小模型 |
+| **L0 眼睛**<br>（只读直看） | `browser_profiles` / `browser_extract` / `browser_inspect`<br>`desktop_windows` / `desktop_inspect` | 查已登录内网/SaaS 数据（`includeInteractive: true` 自动穿透 Shadow DOM `>>>` 与同源 Iframe，`keepSession: true` 返回 60s 复用 `sessionId`；复杂读取可直接传 `probe` 受控只读 JS，自动加 CDP 403 写熔断锁与凭证脱敏）、前端视觉验收、桌面纯 AX 感知（`includeScreenshot: false`） | < 1s / 0 模型 |
+| **L1 肌肉记忆**<br>（确定性执行） | `browser_batch` / `desktop_batch` / `desktop_act`<br>配合 `aap_recipe` / `aap recipe` 命名配方 | 强模型直驱零 LLM 宏执行（传 `sessionId` 同 Tab 直跑；支持 `click/fill/select/check/press/hover/scroll/read/extract/wait/goto` + 下沉原语 `drag/upload/dialog/tab/eval_action` + `>>>` Shadow DOM + `frame` 同源 Iframe + 双定位 + 智能 `dryRun` 写预演） | < 2s / 0 模型 |
+| **L2 灵巧手**<br>（受控探索） | `browser_task` / `desktop_task` | **按需走 L2**：陌生 5+ 步高噪音多页探索、DevTools 仿真、录屏或 `parallel` 并发核验（常规拖拽/Shadow/Iframe/上传/弹窗/多 Tab 优先由强模型直驱 L0+L1 完成） | 5–30s / 小模型 |
 | **L3 协同与黑匣子** | `browser_guide` / `desktop_guide`<br>`aap_trace` / `browser_trace` / `desktop_trace` / `aap_resume` | 屏幕高亮引导（零注入请人类亲手点）、人机审批原地续跑、全链路脱敏轨迹排障与优化分析 | 实时 |
 
 **两种接入形态（均经 `supervisor.mjs` 零断连热重载）**：
@@ -31,7 +31,7 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。一旦返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。
 2. **高危与人工拦截原地交权**：遇到 `approval_required`（含 `dryRun: true` 网络写预演 Diff）、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图/请求 Diff 与问题在原对话呈现给用户；支持 MCP Elicitation 的宿主将自动拉起原生确认弹窗，严格模式下由人类运行 `aap recipe approve <approvalId>` 核准后携原 `operationId` / `approvalId` 续跑（强制校验动作指纹防篡改），不另开审批台。
 3. **跨进程物理互斥**：多宿主并发操作桌面时由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。
-4. **重复活固化与 Trace 驱动优化**：同一套高价值网页/桌面步骤跑通后，用纯 MCP 工具 `aap_recipe(op='compile_from_trace'|'save')` 或 CLI `aap recipe compile-from-trace <traceId> --name <name>` 自动提取参数占位符与后置断言沉淀为确定性配方，下次走 `browser_batch` / `desktop_batch` 秒级零幻觉回放（断言或执行连续失败 3 次自动熔断回退探索）。执行遇阻、点偏或偏慢时，调用 `aap_trace(mode='detail', traceId)` 查看时间瀑布、关联截图与自动诊断 `diagnosis`，或调 `aap_trace(mode='optimize')` 获取定位健康度、Recipe 沉淀候选与版本回归对比。若环境未启动本机 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接用宿主大脑驱动 L0+L1 并编译为配方即可零依赖闭环。
+4. **JIT 热路径固化与防膨胀治理**：`aap_discover(topic='recipes', origin=<url>)` 按当前站点按需披露高健康分活跃配方（零上下文膨胀）。同一站点高频热路径（建议满足 `aap_trace(mode='optimize')` `readyForPromotion` 频次门槛）跑通后，用 `aap_recipe(op='compile_from_trace'|'save', mergeSimilar=true)` 或 `aap recipe compile-from-trace <traceId> --name <name> --merge` 自动提取参数占位符、后置断言并同构合并升版；滑窗连续失败 3 次自动熔断交还强模型原地自愈，沉睡/僵尸配方由 `aap_recipe(op='prune')` 或 `aap doctor --gc` 自动归档与清理。遇阻排障调用 `aap_trace(mode='detail', traceId)` 查看时间瀑布与根因 `diagnosis`；若未启动 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接由宿主大脑驱动 L0+L1 闭环。
 
 ---
 
@@ -41,4 +41,4 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 - **全链路体检与零运维清理**：`aap doctor --fix --gc --json`（巡检状态内核 `state/aap.db`、回收僵死锁、按配额滚动清理旧截图/成品录屏/过期 Trace，并重载在线 Chrome 扩展）。
 - **不断线热更新与回滚**：`aap update --client all --json`（本地开发热切用 `--source local --only mcp,extension,native-host`），新版本异常时 `supervisor.mjs` 自动回切上一稳定版，也可手工 `aap update rollback`。
 - **全链路 Trace 诊断与优化**：`aap trace list --json` / `aap trace show <traceId> --tree --events --json` / `aap trace analyze --by-version --compare <vA>..<vB> --json` / `aap trace runtime --json`（统一聚合 Hub + Browser + Desktop 全部轨迹与运行态生命周期事件）。
-- **配方、审批与版本**：`aap recipe list|show|save|compile-from-trace|remove|policies|approve|policy-mode --json`；`aap version --json`。
+- **配方、审批与版本**：`aap recipe list|show|save|compile-from-trace|prune|remove|policies|approve|policy-mode --json`；`aap version --json`。

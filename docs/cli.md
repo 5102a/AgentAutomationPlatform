@@ -34,7 +34,7 @@ aap doctor [--fix] [--gc] [--dry-run] [--json]
 2. `updates/current/mcp` 固定热重载指针与 `.generation`；
 3. Chrome Native Host 固定路径与在线扩展 `/ready` 探活；
 4. Windows `aap-desktop-helper.exe` 可用性与 GitHub Releases 凭据链；
-5. 状态内核 `~/.local/share/aap/state/aap.db` 健康与表数红线（≤5 表）；
+5. 状态内核 `~/.local/share/aap/state/aap.db` 健康、表数红线（≤5 表）与 Recipe JIT 生命周期新陈代谢（`--gc` / `--fix` 自动归档沉睡配方并清理超期僵尸配方）；
 6. 跨进程僵死锁扫描与自动回收（`--fix`）；
 7. 托管截图、成品录屏、MCP Trace 与 `index.jsonl` 配额滚动清理（`--gc` 或 `--fix`，支持 `--dry-run`）；
 8. L2 本机小模型网关可达性（非阻断；无网关时 L0/L1 确定性链路仍完整可用）。
@@ -56,17 +56,18 @@ aap update rollback [--to <release>] [--json]
 托管于单文件 SQLite 状态内核 `~/.local/share/aap/state/aap.db`：
 
 ```text
-aap recipe list [--domain browser|desktop] [--json]
+aap recipe list [--domain browser|desktop] [--origin <url|app>] [--all] [--json]
 aap recipe show <name> [--json]
 aap recipe save <name> --domain browser|desktop --steps '<JSON数组>' [--description <说明>] [--json]
-aap recipe compile-from-trace <traceId> --name <name> [--domain desktop|browser] [--json]
+aap recipe compile-from-trace <traceId> --name <name> [--domain desktop|browser] [--merge] [--json]
+aap recipe prune [--dry-run] [--json]
 aap recipe remove <name> [--json]
 aap recipe policies [--domain browser|desktop] [--json]
 aap recipe approve <approvalId> [--reject] [--json]
 aap recipe policy-mode [standard|strict] [--json]
 ```
 
-- 命名配方可直接由 `browser_batch` / `desktop_batch` 零 VLM 回放并自动校验后置断言；连续失败 3 次自动熔断标脏回退探索。
+- 命名配方作为 JIT 热缓存管理：支持按 `--origin` 过滤活跃高健康分（近 10 次滑窗）配方、`--merge` 同构骨架自动合并升版、连续失败 3 次自动熔断、`aap recipe prune`（及 `aap doctor --gc`）自动归档沉睡配方与清理超期僵尸配方。
 - `policy-mode strict` 下，高危策略或 `dryRun` 拦截票据禁止由 MCP Agent 自批，须经宿主 MCP Elicitation 或人类终端运行 `aap recipe approve <approvalId>` 放行。
 
 ## 5. `aap trace` — 全系统脱敏轨迹浏览、单条诊断与优化分析

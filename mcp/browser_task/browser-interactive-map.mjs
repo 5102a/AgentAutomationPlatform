@@ -1,9 +1,15 @@
 /**
  * 浏览器交互控件地图与稳定选择器生成器（纯页面可序列化 DOM 函数，零外部依赖）。
+ * 支持穿透开放 Shadow DOM（输出 `>>>` 穿透选择器）与同源 Iframe（输出 `frame` 选择器），
  * 供 browser_extract(includeInteractive) 与 browser_batch 失败断点 failureContext 共用。
  */
 
-export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly = false } = {}) {
+export function extractInteractiveMapInPage({
+  maxElements = 80,
+  includeReadOnly = false,
+  pierceShadow = true,
+  includeIframes = true,
+} = {}) {
   const limit = Math.max(1, Math.min(200, Number(maxElements) || 80));
   const normalize = value => String(value ?? '').replace(/\s+/g, ' ').trim();
   const clip = (value, max = 120) => normalize(value).slice(0, max);
@@ -16,9 +22,9 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
     ),
   );
 
-  const isVisible = el => {
+  const isVisible = (el, viewWin) => {
     if (!el || !el.isConnected || isAapOverlay(el)) return false;
-    const style = getComputedStyle(el);
+    const style = (viewWin || window).getComputedStyle(el);
     if (style.display === 'none' || style.visibility !== 'visible' || Number(style.opacity) === 0) return false;
     const rects = el.getClientRects();
     if (!rects.length) return false;
@@ -31,10 +37,10 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
     if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') return CSS.escape(val);
     return String(val).replace(/[^a-zA-Z0-9_-]/g, ch => `\\${ch}`);
   };
-  const isUnique = sel => {
-    if (!sel) return false;
+  const isUniqueIn = (root, sel) => {
+    if (!sel || !root) return false;
     try {
-      return document.querySelectorAll(sel).length === 1;
+      return root.querySelectorAll(sel).length === 1;
     } catch {
       return false;
     }
@@ -42,18 +48,18 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
   const looksDynamicId = id => /^(?:ember|react|mui|ant|rc|el|radix|headlessui|select2|__next)[:_-]?\d{2,}/i.test(id)
     || /[0-9a-f]{8,}/i.test(id);
 
-  const computeStableSelector = el => {
+  const computeLocalSelector = (el, queryRoot) => {
     const tag = el.tagName.toLowerCase();
     for (const attr of ['data-testid', 'data-test', 'data-qa', 'data-cy']) {
       const val = el.getAttribute(attr);
       if (val && val.length <= 120) {
         const sel = `[${attr}="${escapeAttr(val)}"]`;
-        if (isUnique(sel)) return { selector: sel, unique: true };
+        if (isUniqueIn(queryRoot, sel)) return { selector: sel, unique: true };
       }
     }
     if (el.id && el.id.length <= 80 && !looksDynamicId(el.id)) {
       const sel = `#${cssEscape(el.id)}`;
-      if (isUnique(sel)) return { selector: sel, unique: true };
+      if (isUniqueIn(queryRoot, sel)) return { selector: sel, unique: true };
     }
     const nameAttr = el.getAttribute('name');
     if (nameAttr && nameAttr.length <= 80) {
@@ -61,28 +67,28 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
       const sel = typeAttr
         ? `${tag}[name="${escapeAttr(nameAttr)}"][type="${escapeAttr(typeAttr)}"]`
         : `${tag}[name="${escapeAttr(nameAttr)}"]`;
-      if (isUnique(sel)) return { selector: sel, unique: true };
+      if (isUniqueIn(queryRoot, sel)) return { selector: sel, unique: true };
     }
     const ariaLabel = el.getAttribute('aria-label');
     if (ariaLabel && ariaLabel.length <= 100) {
       const sel = `${tag}[aria-label="${escapeAttr(ariaLabel)}"]`;
-      if (isUnique(sel)) return { selector: sel, unique: true };
+      if (isUniqueIn(queryRoot, sel)) return { selector: sel, unique: true };
     }
     const placeholder = el.getAttribute('placeholder');
     if (placeholder && placeholder.length <= 100) {
       const sel = `${tag}[placeholder="${escapeAttr(placeholder)}"]`;
-      if (isUnique(sel)) return { selector: sel, unique: true };
+      if (isUniqueIn(queryRoot, sel)) return { selector: sel, unique: true };
     }
     if (tag === 'a') {
       const href = el.getAttribute('href');
       if (href && href.length <= 120 && !href.startsWith('javascript:')) {
         const sel = `a[href="${escapeAttr(href)}"]`;
-        if (isUnique(sel)) return { selector: sel, unique: true };
+        if (isUniqueIn(queryRoot, sel)) return { selector: sel, unique: true };
       }
     }
     if (el.id && el.id.length <= 80) {
       const sel = `#${cssEscape(el.id)}`;
-      if (isUnique(sel)) return { selector: sel, unique: true };
+      if (isUniqueIn(queryRoot, sel)) return { selector: sel, unique: true };
     }
     // 最短唯一祖先路径退避（最多 4 层）
     const parts = [];
@@ -92,7 +98,7 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
       if (cur.id && cur.id.length <= 80 && !looksDynamicId(cur.id)) {
         parts.unshift(`#${cssEscape(cur.id)}`);
         const candidate = parts.join(' > ');
-        if (isUnique(candidate)) return { selector: candidate, unique: true };
+        if (isUniqueIn(queryRoot, candidate)) return { selector: candidate, unique: true };
         break;
       }
       const parent = cur.parentElement;
@@ -106,7 +112,7 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
         : curTag;
       parts.unshift(seg);
       const candidate = parts.join(' > ');
-      if (isUnique(candidate)) return { selector: candidate, unique: true };
+      if (isUniqueIn(queryRoot, candidate)) return { selector: candidate, unique: true };
       cur = parent;
     }
     return { selector: parts.join(' > ') || tag, unique: false };
@@ -132,10 +138,10 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
     return tag;
   };
 
-  const readLabelText = el => {
+  const readLabelText = (el, ownerDoc) => {
     const labelledBy = el.getAttribute('aria-labelledby');
-    if (labelledBy) {
-      const parts = labelledBy.split(/\s+/).map(id => normalize(document.getElementById(id)?.textContent)).filter(Boolean);
+    if (labelledBy && ownerDoc) {
+      const parts = labelledBy.split(/\s+/).map(id => normalize(ownerDoc.getElementById(id)?.textContent)).filter(Boolean);
       if (parts.length) return clip(parts.join(' '), 100);
     }
     if (el.labels?.length) {
@@ -158,6 +164,7 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
     'select',
     '[contenteditable="true"]',
     '[contenteditable=""]',
+    '[draggable="true"]',
     '[role="button"]',
     '[role="link"]',
     '[role="textbox"]',
@@ -170,75 +177,148 @@ export function extractInteractiveMapInPage({ maxElements = 80, includeReadOnly 
     '[role="menuitem"]',
   ].join(',');
 
-  const nodes = Array.from(document.querySelectorAll(query));
   const seen = new Set();
   const elements = [];
+  const frames = [];
+  let shadowElementsCount = 0;
+  let iframeElementsCount = 0;
 
-  for (const el of nodes) {
-    if (seen.has(el) || !isVisible(el)) continue;
-    seen.add(el);
-    const disabled = Boolean(el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]'));
-    const readOnly = Boolean(el.matches('[readonly]'));
-    if (!includeReadOnly && disabled && readOnly) continue;
+  const scanRoot = ({ root, ownerDoc, viewWin, shadowPrefix = [], frameSelector = '', depth = 0 }) => {
+    if (!root || depth > 4) return;
+    let nodes = [];
+    try { nodes = Array.from(root.querySelectorAll(query)); } catch {}
+    for (const el of nodes) {
+      if (seen.has(el) || !isVisible(el, viewWin)) continue;
+      seen.add(el);
+      const disabled = Boolean(el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]'));
+      const readOnly = Boolean(el.matches('[readonly]'));
+      if (!includeReadOnly && disabled && readOnly) continue;
 
-    const tag = el.tagName.toLowerCase();
-    const role = inferRole(el);
-    const ariaLabel = clip(el.getAttribute('aria-label'), 100);
-    const label = readLabelText(el);
-    const placeholder = clip(el.getAttribute('placeholder'), 100);
-    const titleAttr = clip(el.getAttribute('title'), 80);
-    const rawText = tag === 'select'
-      ? clip(el.selectedOptions?.[0]?.textContent || '', 80)
-      : clip(el.innerText || el.textContent || el.value || '', 100);
-    const name = ariaLabel || label || (tag === 'input' || tag === 'textarea' ? placeholder : rawText) || titleAttr || '';
+      if (elements.length >= limit) continue;
 
-    const { selector, unique } = computeStableSelector(el);
-    const target = {
-      role,
-      ...(name ? { name } : {}),
-      ...(label && label !== name ? { label } : {}),
-      ...(placeholder && placeholder !== name ? { placeholder } : {}),
-      ...(rawText && rawText !== name && tag !== 'input' && tag !== 'textarea' ? { text: rawText } : {}),
-    };
+      const tag = el.tagName.toLowerCase();
+      const role = inferRole(el);
+      const ariaLabel = clip(el.getAttribute('aria-label'), 100);
+      const label = readLabelText(el, ownerDoc);
+      const placeholder = clip(el.getAttribute('placeholder'), 100);
+      const titleAttr = clip(el.getAttribute('title'), 80);
+      const rawText = tag === 'select'
+        ? clip(el.selectedOptions?.[0]?.textContent || '', 80)
+        : clip(el.innerText || el.textContent || el.value || '', 100);
+      const name = ariaLabel || label || (tag === 'input' || tag === 'textarea' ? placeholder : rawText) || titleAttr || '';
 
-    const item = {
-      selector,
-      unique,
-      tag,
-      role,
-      ...(name ? { name } : {}),
-      target,
-      ...(tag === 'input' ? { inputType: (el.getAttribute('type') || 'text').toLowerCase() } : {}),
-      ...(el.isContentEditable ? { contentEditable: true } : {}),
-      ...(disabled ? { disabled: true } : {}),
-      ...(readOnly ? { readOnly: true } : {}),
-    };
+      const localSel = computeLocalSelector(el, root);
+      const fullSelector = shadowPrefix.length > 0
+        ? `${shadowPrefix.join(' >>> ')} >>> ${localSel.selector}`
+        : localSel.selector;
 
-    if (tag === 'input' && /^(checkbox|radio)$/i.test(el.type)) {
-      item.checked = Boolean(el.checked);
-    } else if (role === 'checkbox' || role === 'switch' || role === 'radio') {
-      const ariaChecked = el.getAttribute('aria-checked');
-      if (ariaChecked === 'true' || ariaChecked === 'false') item.checked = ariaChecked === 'true';
-    } else if (tag === 'input' && el.type !== 'password' && el.value) {
-      item.value = clip(el.value, 80);
-    } else if (tag === 'textarea' && el.value) {
-      item.value = clip(el.value, 80);
-    } else if (tag === 'select') {
-      item.value = clip(el.value, 80);
-      item.optionsCount = el.options?.length ?? 0;
-    } else if (tag === 'a' && el.getAttribute('href')) {
-      item.href = clip(el.getAttribute('href'), 120);
+      const target = {
+        role,
+        ...(name ? { name } : {}),
+        ...(label && label !== name ? { label } : {}),
+        ...(placeholder && placeholder !== name ? { placeholder } : {}),
+        ...(rawText && rawText !== name && tag !== 'input' && tag !== 'textarea' ? { text: rawText } : {}),
+      };
+
+      const item = {
+        selector: fullSelector,
+        unique: localSel.unique,
+        tag,
+        role,
+        ...(name ? { name } : {}),
+        target,
+        ...(shadowPrefix.length > 0 ? { inShadow: true } : {}),
+        ...(frameSelector ? { frame: frameSelector } : {}),
+        ...(tag === 'input' ? { inputType: (el.getAttribute('type') || 'text').toLowerCase() } : {}),
+        ...(el.isContentEditable ? { contentEditable: true } : {}),
+        ...(el.getAttribute('draggable') === 'true' ? { draggable: true } : {}),
+        ...(disabled ? { disabled: true } : {}),
+        ...(readOnly ? { readOnly: true } : {}),
+      };
+
+      if (tag === 'input' && /^(checkbox|radio)$/i.test(el.type)) {
+        item.checked = Boolean(el.checked);
+      } else if (role === 'checkbox' || role === 'switch' || role === 'radio') {
+        const ariaChecked = el.getAttribute('aria-checked');
+        if (ariaChecked === 'true' || ariaChecked === 'false') item.checked = ariaChecked === 'true';
+      } else if (tag === 'input' && el.type !== 'password' && el.value) {
+        item.value = clip(el.value, 80);
+      } else if (tag === 'textarea' && el.value) {
+        item.value = clip(el.value, 80);
+      } else if (tag === 'select') {
+        item.value = clip(el.value, 80);
+        item.optionsCount = el.options?.length ?? 0;
+      } else if (tag === 'a' && el.getAttribute('href')) {
+        item.href = clip(el.getAttribute('href'), 120);
+      }
+
+      if (shadowPrefix.length > 0) shadowElementsCount += 1;
+      if (frameSelector) iframeElementsCount += 1;
+      elements.push(item);
     }
 
-    elements.push(item);
-    if (elements.length >= limit) break;
-  }
+    // 穿透开放 Shadow DOM
+    if (pierceShadow) {
+      let all = [];
+      try { all = Array.from(root.querySelectorAll('*')); } catch {}
+      for (const host of all) {
+        if (!host.shadowRoot || isAapOverlay(host)) continue;
+        const hostSel = computeLocalSelector(host, root).selector;
+        scanRoot({
+          root: host.shadowRoot,
+          ownerDoc,
+          viewWin,
+          shadowPrefix: [...shadowPrefix, hostSel],
+          frameSelector,
+          depth: depth + 1,
+        });
+      }
+    }
+
+    // 穿透同源 Iframe（仅在主文档顶层及直接子层，避免嵌套过深）
+    if (includeIframes && !frameSelector) {
+      let iframes = [];
+      try { iframes = Array.from(root.querySelectorAll('iframe')); } catch {}
+      for (const frameEl of iframes) {
+        if (!isVisible(frameEl, viewWin)) continue;
+        const localFrame = computeLocalSelector(frameEl, root).selector;
+        const fullFrameSel = shadowPrefix.length > 0 ? `${shadowPrefix.join(' >>> ')} >>> ${localFrame}` : localFrame;
+        let frameDoc = null;
+        let frameWin = null;
+        try {
+          frameDoc = frameEl.contentDocument;
+          frameWin = frameEl.contentWindow;
+        } catch {}
+        frames.push({
+          selector: fullFrameSel,
+          src: clip(frameEl.getAttribute('src') || '', 160),
+          sameOrigin: Boolean(frameDoc),
+          ...(frameDoc?.title ? { title: clip(frameDoc.title, 80) } : {}),
+        });
+        if (frameDoc && frameWin) {
+          scanRoot({
+            root: frameDoc,
+            ownerDoc: frameDoc,
+            viewWin: frameWin,
+            shadowPrefix: [],
+            frameSelector: fullFrameSel,
+            depth: depth + 1,
+          });
+        }
+      }
+    }
+  };
+
+  scanRoot({ root: document, ownerDoc: document, viewWin: window });
 
   return {
     url: location.href,
     title: clip(document.title || '', 160),
     totalVisibleCandidates: seen.size,
     truncated: seen.size > elements.length,
+    ...(shadowElementsCount > 0 ? { shadowElementsCount } : {}),
+    ...(iframeElementsCount > 0 ? { iframeElementsCount } : {}),
+    ...(frames.length > 0 ? { frames } : {}),
     elements,
   };
 }

@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { test } from 'node:test';
-import { browserBatchSteps, isMutatingBrowserBatchSteps, runBrowserBatch } from './browser-batch.mjs';
+import { browserBatchSteps, isMutatingBrowserBatchSteps, runBrowserBatch, validateEvalActionCode } from './browser-batch.mjs';
 
 const start = 'https://example.test/form';
 const signal = () => AbortSignal.timeout(2_000);
@@ -236,4 +239,89 @@ test('batch supports cross-page goto, extract items, semantic drift reporting, a
     err => /BATCH_TIMEOUT_OR_CANCELLED/.test(err.message)
       && err.batch.failureContext?.interactiveElements?.[0]?.selector === '[data-testid="new-cta"]',
   );
+});
+
+test('batch L1 lowered primitives: Shadow DOM >>>, iframe frame, drag, upload, dialog, tab, and guarded eval_action', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-batch-upload-'));
+  const sampleFile = path.join(dir, 'report.txt');
+  await writeFile(sampleFile, 'hello', 'utf8');
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const validLowered = [
+    { op: 'click', selector: 'my-card >>> button.save', frame: '#editor-frame' },
+    { op: 'drag', selector: '#card-1', targetSelector: '#col-done', frame: '#board-frame' },
+    { op: 'upload', selector: 'input[type="file"]', files: [sampleFile] },
+    { op: 'dialog', action: 'accept', promptText: 'confirmed' },
+    { op: 'tab', action: 'list' },
+    { op: 'tab', action: 'open', url: 'https://example.test/detail' },
+    { op: 'tab', action: 'switch', tabId: 42 },
+    { op: 'eval_action', code: '({ doc }) => ({ count: 2, token: "secret-abc" })', frame: '#editor-frame' },
+  ];
+  assert.equal(browserBatchSteps.safeParse(validLowered).success, true);
+
+  // 只读 vs 写副作用判定：dialog 与 tab:list 为只读，drag / upload / eval_action / tab:open 为 mutating
+  assert.equal(isMutatingBrowserBatchSteps([{ op: 'dialog', action: 'accept' }, { op: 'tab', action: 'list' }]), false);
+  assert.equal(isMutatingBrowserBatchSteps([{ op: 'drag', selector: '#a', targetSelector: '#b' }]), true);
+  assert.equal(isMutatingBrowserBatchSteps([{ op: 'upload', selector: '#f', files: [sampleFile] }]), true);
+  assert.equal(isMutatingBrowserBatchSteps([{ op: 'eval_action', code: '() => 1' }]), true);
+  assert.equal(isMutatingBrowserBatchSteps([{ op: 'tab', action: 'open', url: start }]), true);
+
+  // eval_action 静态阻断凭证访问与非法弹窗/跨源跳转
+  assert.throws(() => validateEvalActionCode('return document.cookie'), /BATCH_EVAL_BLOCKED/);
+  assert.throws(() => validateEvalActionCode('return localStorage.getItem("tok")'), /BATCH_EVAL_BLOCKED/);
+  assert.throws(() => validateEvalActionCode('window.open("https://evil.test")'), /BATCH_EVAL_BLOCKED/);
+
+  // 端到端 mock 驱动 upload / dialog / tab / drag / Shadow+Iframe click / eval_action
+  const cdpCalls = [];
+  const sessionCalls = [];
+  const evalSteps = [];
+  let currentUrl = 'https://example.test/board';
+  const page = {
+    url: () => currentUrl,
+    async sendCDP(method, params) {
+      cdpCalls.push({ method, params });
+      if (method === 'Runtime.evaluate' && params.returnByValue === false) {
+        return { result: { objectId: 'obj-file-1' } };
+      }
+      if (method === 'Runtime.evaluate' && params.returnByValue === true) {
+        return { result: { value: { updated: true, token: 'leaked-secret', count: 3 } } };
+      }
+      return {};
+    },
+    async evaluate(_fn, arg) {
+      evalSteps.push(arg.step);
+      return { status: 'ok' };
+    },
+  };
+  const session = {
+    async setNextDialog(opts) { sessionCalls.push(['dialog', opts]); return { nextDialog: opts }; },
+    async listTabs() { sessionCalls.push(['listTabs']); return { tabs: [{ tabId: 1, active: true }] }; },
+    async openTab(u) { sessionCalls.push(['openTab', u]); return { tabId: 2, url: u }; },
+    async switchTab(id) { sessionCalls.push(['switchTab', id]); currentUrl = 'https://example.test/detail'; return { tabId: id, url: currentUrl }; },
+  };
+
+  const res = await runBrowserBatch(page, [
+    { op: 'dialog', action: 'accept', promptText: 'OK' },
+    { op: 'click', selector: 'my-card >>> button.ok', frame: '#sub' },
+    { op: 'drag', selector: '#a', targetSelector: '#b' },
+    { op: 'upload', selector: '#file-in', files: [sampleFile] },
+    { op: 'eval_action', code: '() => ({ updated: true, token: "x" })' },
+    { op: 'tab', action: 'list' },
+    { op: 'tab', action: 'open', url: 'https://example.test/detail' },
+    { op: 'tab', action: 'switch', tabId: 2 },
+  ], 'https://example.test/board', signal(), { session });
+
+  assert.equal(res.steps.length, 8);
+  assert.equal(res.steps[0].op, 'dialog');
+  assert.equal(res.steps[3].op, 'upload');
+  assert.equal(res.steps[3].fileCount, 1);
+  // eval_action 返回值中的 token 字段必须已被脱敏
+  assert.equal(res.steps[4].result.token, '[REDACTED]');
+  assert.equal(res.steps[4].result.count, 3);
+  assert.equal(res.steps[7].tabId, 2);
+  assert.equal(evalSteps[0].frame, '#sub');
+  assert.equal(evalSteps[0].selector, 'my-card >>> button.ok');
+  assert.equal(evalSteps[1].op, 'drag');
+  assert.ok(cdpCalls.some(c => c.method === 'DOM.setFileInputFiles' && c.params.objectId === 'obj-file-1'));
+  assert.deepEqual(sessionCalls.map(c => c[0]), ['dialog', 'listTabs', 'openTab', 'switchTab']);
 });

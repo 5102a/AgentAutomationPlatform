@@ -141,15 +141,26 @@ export interface StateKernelModule {
       decision: 'approve_once' | 'completed_by_human' | 'reject',
       opts?: { actor?: string; env?: NodeJS.ProcessEnv },
     ): { ok: boolean; code?: string; message?: string; approval?: Record<string, unknown> };
-    listRecipes(opts?: { domain?: string }): Array<{
+    listRecipes(opts?: {
+      domain?: string;
+      origin?: string;
+      query?: string;
+      includeDisabled?: boolean;
+      includeArchived?: boolean;
+      limit?: number;
+    }): Array<{
       name: string;
       domain: string;
+      origin?: string;
       description: string;
       version: number;
       requiredParams?: string[];
       successCount: number;
       failureStreak: number;
+      healthScore?: number;
+      recentSuccessRate?: number;
       disabled: boolean;
+      archived?: boolean;
       steps: unknown[];
     }>;
     getRecipe(name: string): Record<string, unknown> | null;
@@ -160,8 +171,26 @@ export interface StateKernelModule {
       steps: unknown[];
       paramsSchema?: Record<string, unknown>;
       assertions?: unknown[];
+      origin?: string;
+      mergeSimilar?: boolean;
     }): Record<string, unknown>;
     deleteRecipe(name: string): boolean;
+    pruneRecipes(opts?: {
+      archiveAfterDays?: number;
+      deleteDisabledAfterDays?: number;
+      deleteArchivedAfterDays?: number;
+      maxActivePerOrigin?: number;
+      maxTotalActive?: number;
+      dryRun?: boolean;
+    }): {
+      dryRun: boolean;
+      archived: string[];
+      deleted: Array<{ name: string; reason: string }>;
+      activeCount: number;
+      archivedCount: number;
+      disabledCount: number;
+      totalCount: number;
+    };
     listPolicyRules(opts?: { domain?: string }): Array<{
       ruleId: string;
       domain: string;

@@ -23,19 +23,21 @@ export async function runRecipeCommand(
   try {
     if (sub === 'list') {
       const domain = flagEnum(args, 'domain', ['browser', 'desktop'] as const);
-      const recipes = kernel.listRecipes(domain ? { domain } : {});
+      const origin = flagString(args, 'origin');
+      const includeArchived = flagBool(args, 'all', false);
+      const recipes = kernel.listRecipes({ ...(domain ? { domain } : {}), ...(origin ? { origin } : {}), includeArchived });
       const table = recipes.length === 0
         ? '当前尚未保存任何确定性配方（Recipe）。可用 `aap recipe save` 或 `aap recipe compile-from-trace` 创建。'
         : renderTable(
-            ['名称', '域', '版本', '成功', '连续失败', '状态', '说明'],
+            ['名称', '域', '版本', '健康分', '成功', '状态', '说明'],
             recipes.map(r => [
               r.name,
               r.domain,
               `v${r.version}`,
+              `${r.healthScore ?? 100}`,
               String(r.successCount),
-              String(r.failureStreak),
-              r.disabled ? '熔断' : '可用',
-              r.description || '-',
+              r.disabled ? '熔断' : (r.archived ? '归档' : '活跃'),
+              r.description || r.origin || '-',
             ]),
           );
       emitResult(ctx, { ok: true, count: recipes.length, recipes }, table);
@@ -92,6 +94,7 @@ export async function runRecipeCommand(
       if (artifact.steps.length === 0) {
         throw new CliUsageError(`Trace ${traceId} 中未提取到可回放的确定性步骤。`);
       }
+      const mergeSimilar = flagBool(args, 'merge', false);
       const saved = kernel.saveRecipe({
         name,
         domain,
@@ -99,6 +102,7 @@ export async function runRecipeCommand(
         steps: artifact.steps,
         paramsSchema: artifact.paramsSchema,
         assertions: artifact.assertions,
+        mergeSimilar,
       });
       emitResult(
         ctx,
@@ -110,7 +114,18 @@ export async function runRecipeCommand(
           assertionsCount: artifact.assertions.length,
           warnings: artifact.warnings,
         },
-        `已从 Trace ${traceId} 编译并保存配方：${name}（${artifact.steps.length} 步，${artifact.requiredParams.length} 个参数，${artifact.assertions.length} 条断言）`,
+        `已从 Trace ${traceId} 编译并保存配方：${String(saved.name || name)}（${artifact.steps.length} 步，${artifact.requiredParams.length} 个参数，${artifact.assertions.length} 条断言）`,
+      );
+      return EXIT_OK;
+    }
+
+    if (sub === 'prune') {
+      const dryRun = flagBool(args, 'dry-run', false);
+      const report = kernel.pruneRecipes({ dryRun });
+      emitResult(
+        ctx,
+        { ok: true, ...report },
+        `${dryRun ? '[dry-run] ' : ''}Recipe JIT 维护完成：归档 ${report.archived.length} 条、清理 ${report.deleted.length} 条（当前活跃 ${report.activeCount} / 归档 ${report.archivedCount} / 熔断 ${report.disabledCount}）`,
       );
       return EXIT_OK;
     }
@@ -159,7 +174,7 @@ export async function runRecipeCommand(
       return EXIT_OK;
     }
 
-    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | remove | policies | approve | policy-mode`);
+    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | prune | remove | policies | approve | policy-mode`);
   } finally {
     kernel.close();
   }

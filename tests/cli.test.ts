@@ -131,4 +131,24 @@ test('runCli：aap recipe 增查删与策略查询走单文件 SQLite 状态内�
   const rmCode = await runCli(['recipe', 'remove', 'smoke-flow', '--json'], { env, stdout: rmIo.stdout, stderr: rmIo.stderr });
   assert.equal(rmCode, EXIT_OK, rmIo.err);
   assert.equal(JSON.parse(rmIo.out).deleted, true);
+
+  // 验证 JIT 过滤与 prune --dry-run
+  const bSave = createCapture();
+  assert.equal(await runCli(
+    ['recipe', 'save', 'erp-flow', '--domain', 'browser', '--steps', '[{"op":"goto","url":"https://erp.test/orders"},{"op":"read","selector":"h1"}]', '--json'],
+    { env, stdout: bSave.stdout, stderr: bSave.stderr },
+  ), EXIT_OK, bSave.err);
+
+  const listIo = createCapture();
+  assert.equal(await runCli(['recipe', 'list', '--origin', 'https://erp.test/orders/1', '--json'], { env, stdout: listIo.stdout, stderr: listIo.stderr }), EXIT_OK, listIo.err);
+  const listed = JSON.parse(listIo.out) as { recipes: Array<{ name: string; healthScore: number }> };
+  assert.deepEqual(listed.recipes.map(r => r.name), ['erp-flow']);
+  assert.equal(typeof listed.recipes[0].healthScore, 'number');
+
+  const pruneIo = createCapture();
+  assert.equal(await runCli(['recipe', 'prune', '--dry-run', '--json'], { env, stdout: pruneIo.stdout, stderr: pruneIo.stderr }), EXIT_OK, pruneIo.err);
+  const pruned = JSON.parse(pruneIo.out) as { ok: boolean; dryRun: boolean; activeCount: number };
+  assert.equal(pruned.ok, true);
+  assert.equal(pruned.dryRun, true);
+  assert.equal(pruned.activeCount, 1);
 });

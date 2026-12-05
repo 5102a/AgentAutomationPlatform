@@ -7,6 +7,24 @@ import { createInterface } from 'node:readline';
 export const HUB_PROTOCOL_VERSION = '2024-11-05';
 
 export const ADVANCED_TOPICS = {
+  'browser.probe': {
+    summary: '在 browser_extract 中传 probe（只读 JS 表达式/函数）自由探查 DOM/Shadow DOM/同源 Iframe/表格；自动启用 CDP 403 只读网络熔断锁与凭证脱敏',
+    example: {
+      startUrl: 'https://app.example.com/orders',
+      probe: '({ table, queryAllDeep }) => ({ orders: table("table.orders"), badges: queryAllDeep("my-card >>> .badge").map(e => e.textContent.trim()) })',
+    },
+  },
+  'browser.batch_l1': {
+    summary: 'browser_batch 支持 16 种零 LLM 确定性步骤：click/fill/select/check/press/hover/scroll/read/extract/wait/goto + 下沉原语 drag/upload/dialog/tab/eval_action，全步骤原生支持 >>> Shadow DOM 与 frame 同源 Iframe',
+    example: {
+      startUrl: 'https://app.example.com/board',
+      steps: [
+        { op: 'drag', selector: '#card-1', targetSelector: '#col-done' },
+        { op: 'upload', selector: 'input[type="file"]', files: ['/abs/path/report.pdf'] },
+        { op: 'dialog', action: 'accept', promptText: 'OK' },
+      ],
+    },
+  },
   'browser.mock': {
     summary: '在 browser_extract / browser_task 的 advanced.mockRoutes 中拦截或改写接口返回',
     example: {
@@ -24,7 +42,7 @@ export const ADVANCED_TOPICS = {
     example: { recordVideo: { mode: 'auto', format: 'mp4', fps: 6, speed: 'auto' } },
   },
   'browser.dry_run': {
-    summary: '在 browser_batch / browser_task 中传 dryRun: true，拦截非 GET 网络写请求并返回脱敏 Diff 与审批票据，确认后去掉 dryRun 携 approvalId 放行',
+    summary: '在 browser_batch / browser_task 中传 dryRun: true，自动放行只读 GraphQL Query 与 readOnlyUrlPatterns，仅拦截真实后端写变更并返回脱敏 Diff、sideEffectHash 与审批票据',
     example: {
       startUrl: 'https://app.example.com/orders',
       dryRun: true,
@@ -63,7 +81,7 @@ export function parseStructuredPayload(res) {
   return null;
 }
 
-export function createStdioMcpChild(entryPath, { hubVersion = '0.1.98', onExit, onNotification, env = process.env } = {}) {
+export function createStdioMcpChild(entryPath, { hubVersion = '0.1.99', onExit, onNotification, env = process.env } = {}) {
   const child = spawn(process.execPath, [entryPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -221,6 +239,75 @@ export async function runHubElicitationFlow({
 }
 
 /**
+ * 抽离 aap_discover 工具处理器（按域/健康度按需披露活跃 Recipe，防主 Agent 上下文膨胀）。
+ */
+export async function handleHubDiscoverTool({
+  args,
+  ctx,
+  kernel,
+  env,
+  hubVersion,
+  clientSupportsElicitation,
+  probeGateway,
+  invokeDownstream,
+  okJson,
+}) {
+  const { topic, domain, origin, query, includeArchived = false, limit = 10 } = args || {};
+  if (topic && ADVANCED_TOPICS[topic]) return okJson({ topic, ...ADVANCED_TOPICS[topic] });
+  if (topic === 'profiles') return await invokeDownstream('browser', 'browser_profiles', {}, ctx);
+  if (topic === 'windows') return await invokeDownstream('desktop', 'desktop_windows', {}, ctx);
+  if (topic === 'policies') {
+    return okJson({
+      approvalPolicyMode: kernel.getApprovalPolicyMode(env),
+      policies: kernel.listPolicyRules({ domain }),
+    });
+  }
+  const allMatching = kernel.listRecipes({
+    domain,
+    origin,
+    query,
+    includeArchived: Boolean(includeArchived),
+  });
+  const cappedLimit = Math.max(1, Math.min(50, Number(limit) || 10));
+  const recipes = allMatching.slice(0, cappedLimit);
+  const gwProbe = await probeGateway({ gatewayUrl: env.AAP_GATEWAY_URL || 'http://127.0.0.1:18082/v1/messages' }).catch(() => ({ available: false }));
+  return okJson({
+    ok: true,
+    hubVersion,
+    capabilities: {
+      l2GatewayAvailable: Boolean(gwProbe?.available),
+      gatewayUrl: gwProbe?.gatewayUrl || 'http://127.0.0.1:18082/v1/messages',
+      approvalPolicyMode: kernel.getApprovalPolicyMode(env),
+      clientSupportsElicitation,
+    },
+    tiers: {
+      L0_read: ['browser_extract', 'desktop_inspect'],
+      L1_deterministic: ['browser_batch', 'desktop_batch', 'aap_recipe'],
+      L2_bounded_explore: ['browser_task', 'desktop_task'],
+      L3_hitl_and_audit: ['aap_guide', 'aap_resume', 'aap_trace'],
+    },
+    advancedTopics: Object.keys(ADVANCED_TOPICS),
+    totalMatchingRecipes: allMatching.length,
+    recipes: recipes.map(r => ({
+      name: r.name,
+      domain: r.domain,
+      ...(r.origin ? { origin: r.origin } : {}),
+      description: r.description,
+      version: r.version,
+      requiredParams: r.requiredParams,
+      paramsSchema: r.paramsSchema,
+      assertionsCount: r.assertions?.length ?? 0,
+      healthScore: r.healthScore,
+      recentSuccessRate: r.recentSuccessRate,
+      disabled: r.disabled,
+      archived: r.archived,
+      successCount: r.successCount,
+      failureStreak: r.failureStreak,
+    })),
+  });
+}
+
+/**
  * 抽离 aap_recipe 工具处理器（保持 mcp/hub.mjs 精简 <= 800 行）。
  */
 export async function handleHubRecipeTool({
@@ -232,7 +319,7 @@ export async function handleHubRecipeTool({
   okJson,
   errJson,
 }) {
-  const { op, name: recipeName, domain, description, steps, assertions, paramsSchema, traceId, dryRun = false } = args || {};
+  const { op, name: recipeName, domain, description, steps, assertions, paramsSchema, traceId, dryRun = false, mergeSimilar = false } = args || {};
   if (op === 'show') {
     if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="show".');
     const rec = kernel.getRecipe(recipeName);
@@ -241,6 +328,10 @@ export async function handleHubRecipeTool({
   if (op === 'delete') {
     if (!recipeName) return errJson('INVALID_ARGS', 'name is required for op="delete".');
     return okJson({ ok: true, name: recipeName, deleted: kernel.deleteRecipe(recipeName) });
+  }
+  if (op === 'prune') {
+    const report = kernel.pruneRecipes({ dryRun: Boolean(dryRun) });
+    return okJson({ ok: true, ...report });
   }
   if (op === 'save') {
     if (!recipeName || !domain || !Array.isArray(steps) || steps.length === 0) {
@@ -252,6 +343,7 @@ export async function handleHubRecipeTool({
         domain,
         description: description || '',
         steps,
+        mergeSimilar: Boolean(mergeSimilar),
         ...(paramsSchema ? { paramsSchema } : {}),
         ...(Array.isArray(assertions) ? { assertions } : {}),
       });
@@ -287,8 +379,10 @@ export async function handleHubRecipeTool({
         steps: artifact.steps,
         paramsSchema: artifact.paramsSchema,
         assertions: Array.isArray(assertions) && assertions.length > 0 ? assertions : artifact.assertions,
+        origin: artifact.origin || '',
+        mergeSimilar: Boolean(mergeSimilar),
       });
-      return okJson({ ok: true, traceId, recipe: saved, warnings: artifact.warnings });
+      return okJson({ ok: true, traceId, recipe: saved, quality: artifact.quality, warnings: artifact.warnings });
     } catch (err) {
       return errJson(err.code || 'RECIPE_COMPILE_FAILED', err.message);
     }

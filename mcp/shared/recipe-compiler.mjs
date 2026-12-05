@@ -3,8 +3,159 @@
  * 纯 node:* 零外部依赖，供 mcp/shared/state-kernel.mjs、mcp/hub.mjs 与 src/cli/commands/recipe.ts 共用。
  */
 
+import { createHash } from 'node:crypto';
+
 const PLACEHOLDER_RE = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
 const SENSITIVE_QUERY_KEY_RE = /^(?:token|access_token|refresh_token|id_token|api_?key|key|secret|password|passwd|pwd|auth|authorization|code|sig|signature|session|sid|cookie|jwt|ticket|credential)$/i;
+const DYNAMIC_CLASS_OR_ID_RE = /(?:^|[\s>+~.#])(?:css-[a-z0-9]{4,}|sc-[a-zA-Z0-9]{5,}|(?:ember|react|mui|ant|rc|el|radix|headlessui)[:_-]?\d{2,}|[a-f0-9]{8,})/i;
+const UUID_SEGMENT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const NUMERIC_OR_HEX_ID_RE = /^(?:\d{2,}|[0-9a-f]{12,})$/i;
+
+/**
+ * 将 URL 路径中的动态 ID（纯数字 / UUID / 长十六进制串）泛化为 :id 模板，
+ * 供同构 Recipe 骨架归并，避免同一页面族按不同单号重复产出变体。
+ */
+export function normalizeRouteTemplate(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    const segments = parsed.pathname.split('/').map(seg => {
+      if (!seg) return '';
+      if (PLACEHOLDER_RE.test(seg)) { PLACEHOLDER_RE.lastIndex = 0; return ':param'; }
+      if (UUID_SEGMENT_RE.test(seg) || NUMERIC_OR_HEX_ID_RE.test(seg)) return ':id';
+      return seg;
+    });
+    const normalizedPath = segments.join('/').replace(/\/+$/, '') || '/';
+    return `${parsed.origin}${normalizedPath}`;
+  } catch {
+    return '';
+  }
+}
+
+/**
+ * 推导 Recipe 的归属域/站点 origin（Browser 取首个 URL 的 origin，Desktop 取主目标应用名）。
+ */
+export function inferRecipeOrigin(domain, steps, explicitOrigin = '') {
+  const cleanExplicit = String(explicitOrigin || '').trim();
+  if (cleanExplicit) {
+    if (domain === 'browser' && /^https?:\/\//i.test(cleanExplicit)) {
+      try { return new URL(cleanExplicit).origin; } catch {}
+    }
+    return cleanExplicit.slice(0, 160);
+  }
+  const list = Array.isArray(steps) ? steps : [];
+  if (domain === 'browser') {
+    for (const s of list) {
+      if (s && typeof s.url === 'string') {
+        try {
+          const u = new URL(s.url.replace(PLACEHOLDER_RE, 'placeholder'));
+          if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin;
+        } catch {}
+      }
+    }
+    return '';
+  }
+  const apps = new Set();
+  for (const s of list) {
+    if (s && typeof s.appName === 'string' && s.appName.trim()) apps.add(s.appName.trim());
+  }
+  return apps.size > 0 ? [...apps][0].slice(0, 120) : '';
+}
+
+/**
+ * 计算去参数化的同构骨架指纹（domain + origin + 泛化路由 + 步骤核心动作骨架），
+ * 用于防变体爆炸的相似配方合并与去重提示。
+ */
+export function computeRecipeSkeleton(domain, steps, { origin: explicitOrigin } = {}) {
+  const list = Array.isArray(steps) ? steps : [];
+  const origin = inferRecipeOrigin(domain, list, explicitOrigin);
+  const skeletonSteps = list.map(step => {
+    if (!step || typeof step !== 'object') return null;
+    if (domain === 'browser') {
+      const op = String(step.op || '');
+      if (op === 'goto') {
+        return { op, route: normalizeRouteTemplate(String(step.url || '').replace(PLACEHOLDER_RE, '0')) || ':url' };
+      }
+      return {
+        op,
+        ...(step.frame ? { frame: String(step.frame) } : {}),
+        ...(step.selector ? { selector: String(step.selector) } : {}),
+        ...(step.target?.role ? { role: String(step.target.role) } : {}),
+        ...(step.target?.name ? { name: String(step.target.name) } : {}),
+        ...(step.targetSelector ? { targetSelector: String(step.targetSelector) } : {}),
+        ...(step.action ? { action: String(step.action) } : {}),
+        ...(step.key ? { key: String(step.key) } : {}),
+      };
+    }
+    return {
+      action: String(step.action || ''),
+      ...(step.appName ? { appName: String(step.appName) } : {}),
+      ...(step.elementId ? { elementId: String(step.elementId) } : {}),
+      ...(Array.isArray(step.keys) ? { keys: step.keys } : {}),
+      ...(step.key ? { key: String(step.key) } : {}),
+    };
+  }).filter(Boolean);
+
+  const canonical = JSON.stringify({ domain, origin, steps: skeletonSteps });
+  const skeletonHash = `sk_${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16)}`;
+  return { origin, skeletonHash };
+}
+
+/**
+ * 评估 Recipe 编译与入库质量（0-100 分），兼顾稳定性、粒度合理性与断言完备性。
+ */
+export function assessRecipeQuality({ domain = 'browser', steps = [], assertions = [], warnings = [] } = {}) {
+  const list = Array.isArray(steps) ? steps : [];
+  const asserts = Array.isArray(assertions) ? assertions : [];
+  const issues = [...(Array.isArray(warnings) ? warnings : [])];
+  let score = 100;
+
+  if (list.length === 0) {
+    return { score: 0, promotionEligible: false, issues: ['Recipe contains no executable steps.'] };
+  }
+  const effectiveSteps = domain === 'browser' ? list.filter(s => s?.op !== 'goto') : list;
+  if (effectiveSteps.length === 0) {
+    return { score: 15, promotionEligible: false, issues: ['Recipe only navigates without interactive or extraction steps.'] };
+  }
+  if (effectiveSteps.length > 15) {
+    score -= 15;
+    issues.push(`Recipe has ${effectiveSteps.length} steps (>15); prefer splitting into single-site atomic sub-workflows for better reusability.`);
+  }
+  if (asserts.length === 0) {
+    score -= 20;
+    issues.push('Missing post-execution assertions; add url_prefix/step_text_non_empty/all_steps_ok to prevent silent drift.');
+  }
+
+  let fragileSteps = 0;
+  const seenOrigins = new Set();
+  for (const s of list) {
+    if (!s || typeof s !== 'object') continue;
+    if (domain === 'browser') {
+      if (s.op === 'goto' && typeof s.url === 'string') {
+        try { seenOrigins.add(new URL(s.url.replace(PLACEHOLDER_RE, 'placeholder')).origin); } catch {}
+      }
+      if (typeof s.selector === 'string' && DYNAMIC_CLASS_OR_ID_RE.test(s.selector) && !s.target) {
+        fragileSteps += 1;
+      }
+    } else {
+      if (!s.elementId && typeof s.x === 'number' && typeof s.y === 'number' && s.coordinateSpace !== 'normalized') {
+        fragileSteps += 1;
+      }
+    }
+  }
+  if (fragileSteps > 0) {
+    score -= Math.min(35, fragileSteps * 15);
+    issues.push(`${fragileSteps} step(s) rely on fragile dynamic selectors or unnormalized coordinates without semantic fallback.`);
+  }
+  if (domain === 'browser' && seenOrigins.size > 2) {
+    score -= 15;
+    issues.push(`Recipe spans ${seenOrigins.size} origins; consider keeping recipes scoped to one site/app for composability.`);
+  }
+  score = Math.max(0, Math.min(100, score));
+  const promotionEligible = score >= 60 && effectiveSteps.length >= 1 && effectiveSteps.length <= 20;
+  return { score, promotionEligible, issues };
+}
 
 /**
  * 将 URL 脱敏为可回放的安全地址：保留 origin + pathname，仅移除明显敏感的 query 参数。
@@ -225,7 +376,9 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
         Object.entries(paramDescriptions).map(([k, desc]) => [k, { type: 'string', description: desc }]),
       ),
     });
-    return { domain: 'desktop', steps, assertions, requiredParams, paramsSchema, warnings };
+    const { origin, skeletonHash } = computeRecipeSkeleton('desktop', steps);
+    const quality = assessRecipeQuality({ domain: 'desktop', steps, assertions, warnings });
+    return { domain: 'desktop', ...(origin ? { origin } : {}), skeletonHash, quality, steps, assertions, requiredParams, paramsSchema, warnings };
   }
 
   // Browser domain
@@ -236,7 +389,7 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
   let lastReadText = '';
   let lastExtractStepIndex = -1;
   const BROWSER_REPLAYABLE_OPS = new Set([
-    'click', 'fill', 'select', 'read', 'check', 'press', 'hover', 'scroll', 'extract', 'wait',
+    'click', 'fill', 'select', 'read', 'check', 'press', 'hover', 'scroll', 'extract', 'wait', 'drag', 'upload', 'dialog', 'tab', 'eval_action',
   ]);
 
   const sanitizeSemanticTarget = raw => {
@@ -277,7 +430,7 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
       ? ev.resolvedSelector.trim()
       : (typeof spec.selector === 'string' && spec.selector.trim() ? spec.selector.trim() : undefined);
     const target = sanitizeSemanticTarget(spec.target || ev.target);
-    const locatorRequired = !['press', 'scroll', 'wait'].includes(spec.op);
+    const locatorRequired = !['press', 'scroll', 'wait', 'dialog', 'tab', 'eval_action'].includes(spec.op);
     if (locatorRequired && !preferredSelector && !target) return;
     if (spec.op === 'extract' && !preferredSelector) return;
 
@@ -285,8 +438,40 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
       steps.push({ op: 'goto', url: startUrl });
     }
     const step = { op: spec.op };
+    if (typeof spec.frame === 'string' && spec.frame.trim()) step.frame = spec.frame.trim();
     if (preferredSelector) step.selector = preferredSelector;
     if (target) step.target = target;
+    if (spec.op === 'drag') {
+      if (typeof spec.targetSelector === 'string' && spec.targetSelector.trim()) step.targetSelector = spec.targetSelector.trim();
+      const targetTarget = sanitizeSemanticTarget(spec.targetTarget);
+      if (targetTarget) step.targetTarget = targetTarget;
+      if (!step.targetSelector && !step.targetTarget) return;
+    }
+    if (spec.op === 'upload') {
+      const paramName = allocateUniqueParam('upload_file', usedParamCounts);
+      step.files = [`{{${paramName}}}`];
+      paramDescriptions[paramName] = `Absolute file path to upload via ${preferredSelector || 'file input'}`;
+    }
+    if (spec.op === 'dialog') {
+      step.action = spec.action === 'dismiss' ? 'dismiss' : 'accept';
+      if (typeof spec.promptText === 'string' && spec.promptText.length > 0) {
+        const paramName = allocateUniqueParam('dialog_text', usedParamCounts);
+        step.promptText = `{{${paramName}}}`;
+        paramDescriptions[paramName] = 'Prompt text for native dialog';
+      }
+    }
+    if (spec.op === 'tab') {
+      step.action = spec.action || 'list';
+      if (typeof spec.url === 'string') {
+        const cleanTabUrl = sanitizeReplayUrl(spec.url);
+        if (cleanTabUrl) step.url = cleanTabUrl;
+      }
+      if (Number.isInteger(spec.tabId)) step.tabId = spec.tabId;
+    }
+    if (spec.op === 'eval_action') {
+      if (typeof spec.code !== 'string' || !spec.code.trim()) return;
+      step.code = spec.code;
+    }
     if ((spec.op === 'click' || spec.op === 'press') && spec.waitForNavigation) {
       step.waitForNavigation = true;
     }
@@ -414,9 +599,14 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
       Object.entries(paramDescriptions).map(([k, desc]) => [k, { type: 'string', description: desc }]),
     ),
   });
+  const { origin, skeletonHash } = computeRecipeSkeleton('browser', steps, { origin: startUrl });
+  const quality = assessRecipeQuality({ domain: 'browser', steps, assertions, warnings });
   return {
     domain: 'browser',
     ...(startUrl ? { startUrl } : {}),
+    ...(origin ? { origin } : {}),
+    skeletonHash,
+    quality,
     steps,
     assertions,
     requiredParams,

@@ -1014,34 +1014,52 @@ export function analyzeUnifiedTraces(records, {
     .sort((a, b) => b.rawCoordPct - a.rawCoordPct || b.runs - a.runs)
     .slice(0, 10);
 
-  // 6. 自动挖掘可编译为确定性 Recipe 的高频 L2 候选
+  // 6. 自动挖掘可编译为确定性 Recipe 的高频热路径候选（涵盖 L2 探索与高频无名临时批处理，带 JIT 晋升门槛）
   const candidateMap = new Map();
   for (const r of records) {
-    if (r.status !== 'ok' || (r.tool !== 'browser_task' && r.tool !== 'desktop_task') || !r.target) continue;
-    const key = `${r.domain}::${r.target}`;
+    if (r.status !== 'ok' || !r.target) continue;
+    const isL2Task = r.tool === 'browser_task' || r.tool === 'desktop_task';
+    const isAdHocBatch = (r.tool === 'browser_batch' || r.tool === 'desktop_batch') && !r.recipeName;
+    if (!isL2Task && !isAdHocBatch) continue;
+    const key = `${r.domain}::${r.tool}::${r.target}`;
     const cur = candidateMap.get(key) ?? {
       domain: r.domain,
       target: r.target,
       tool: r.tool,
       okRuns: 0,
       totalDurationMs: 0,
+      totalSteps: 0,
       sampleTraceId: r.traceId,
     };
     cur.okRuns += 1;
     cur.totalDurationMs += r.durationMs;
+    cur.totalSteps += typeof r.steps === 'number' ? r.steps : 0;
     candidateMap.set(key, cur);
   }
   const recipeCandidates = [...candidateMap.values()]
     .filter(c => c.okRuns >= 2)
-    .map(c => ({
-      domain: c.domain,
-      target: c.target,
-      okRuns: c.okRuns,
-      avgDurationMs: Math.round(c.totalDurationMs / c.okRuns),
-      sampleTraceId: c.sampleTraceId,
-      suggestedCommand: `aap recipe compile-from-trace ${c.sampleTraceId} --domain ${c.domain} --dry-run --json`,
-    }))
-    .sort((a, b) => b.okRuns - a.okRuns || b.avgDurationMs - a.avgDurationMs)
+    .map(c => {
+      const avgDurationMs = Math.round(c.totalDurationMs / c.okRuns);
+      const avgSteps = c.totalSteps > 0 ? Math.round((c.totalSteps / c.okRuns) * 10) / 10 : 0;
+      const isL2 = c.tool === 'browser_task' || c.tool === 'desktop_task';
+      // JIT 热路径晋升门槛：近窗至少成功 3 次且有明显省时/多步收益（防一次性脚本膨胀入库）
+      const readyForPromotion = c.okRuns >= 3 && (isL2 || avgDurationMs >= 2000 || avgSteps >= 3);
+      return {
+        domain: c.domain,
+        tool: c.tool,
+        target: c.target,
+        okRuns: c.okRuns,
+        avgDurationMs,
+        ...(avgSteps > 0 ? { avgSteps } : {}),
+        readyForPromotion,
+        promotionHint: readyForPromotion
+          ? 'Meets JIT hot-path threshold (>=3 successful runs); promote and merge into a deterministic recipe.'
+          : 'Observed repeat pattern (2 runs); wait for >=3 runs before auto-promoting to avoid recipe bloat.',
+        sampleTraceId: c.sampleTraceId,
+        suggestedCommand: `aap recipe compile-from-trace ${c.sampleTraceId} --domain ${c.domain} --dry-run --json`,
+      };
+    })
+    .sort((a, b) => Number(b.readyForPromotion) - Number(a.readyForPromotion) || b.okRuns - a.okRuns || b.avgDurationMs - a.avgDurationMs)
     .slice(0, 5);
 
   // 7. 版本回归对比

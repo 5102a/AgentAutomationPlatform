@@ -195,20 +195,29 @@ export async function runDoctorChecks(
     summary: tokens.length > 0 ? `已就绪（${tokens.length} 个候选凭据源，支持失败自动降级）` : '未检测到 GitHub Token（私有仓需登录 gh auth login）',
   });
 
-  // 8. 极小有状态内核（state/aap.db）完整性与表数上限巡检
+  // 8. 极小有状态内核（state/aap.db）完整性、表数上限与 Recipe JIT 生命周期新陈代谢巡检
   const kernelMod = await loadSharedModule<StateKernelModule>('state-kernel.mjs', env).catch(() => null);
   if (kernelMod) {
     try {
       const k = kernelMod.openStateKernel({ env });
       const h = k.inspectHealth();
+      const prune = k.pruneRecipes({ dryRun: !runGc || dryRun });
       k.close();
+      const pendingJit = prune.archived.length + prune.deleted.length;
+      if (runGc && !dryRun && pendingJit > 0) {
+        fixed.push(`Recipe JIT 维护：归档 ${prune.archived.length} 条沉睡配方，清理 ${prune.deleted.length} 条过期僵尸配方`);
+      }
+      const jitSummary = prune.totalCount === 0
+        ? ''
+        : `；配方池 活跃 ${prune.activeCount}/归档 ${prune.archivedCount}/熔断 ${prune.disabledCount}${pendingJit > 0 ? (runGc && !dryRun ? `（本次归档 ${prune.archived.length}、清理 ${prune.deleted.length}）` : `（待归档 ${prune.archived.length}、待清理 ${prune.deleted.length}）`) : ''}`;
       checks.push({
         id: 'state-kernel',
         status: h.ok ? 'ok' : 'warn',
         summary: h.ok
-          ? `aap.db 健康（${h.tableCount}/${h.maxTables} 张表${h.recoveredFromCorruption ? '，已自动隔离损坏库重建' : ''}）`
+          ? `aap.db 健康（${h.tableCount}/${h.maxTables} 张表${h.recoveredFromCorruption ? '，已自动隔离损坏库重建' : ''}${jitSummary}）`
           : `aap.db 校验异常（${h.tableCount}/${h.maxTables} 张表）`,
         detail: h.dbPath,
+        ...(!runGc && pendingJit > 0 ? { fixHint: '运行 aap doctor --gc 或 aap recipe prune 执行 Recipe JIT 新陈代谢' } : {}),
       });
     } catch (err) {
       checks.push({

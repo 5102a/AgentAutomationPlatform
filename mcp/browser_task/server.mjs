@@ -47,7 +47,7 @@ import { destroySharedMessageAgents } from '../shared/messages-client.mjs';
 import { computeActionFingerprint, openStateKernel } from '../shared/state-kernel.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
 import { extractTraceContextFromMeta, VALID_TRACE_ID } from '../shared/trace-engine.mjs';
-import { buildDryRunMockRoutes, extractDryRunIntercepts } from './web-dry-run.mjs';
+import { buildDryRunMockRoutes, extractSideEffectSummary } from './web-dry-run.mjs';
 
 const root = path.dirname(fileURLToPath(import.meta.url));
 const configFile = resolveBrowserConfigPath(process.env);
@@ -705,8 +705,9 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const tabCleanup = await browser.finish();
     const tabCleanupMs = Math.round(performance.now() - tCleanup);
     const recording = browser.recording?.() ?? null;
-    const interceptedRequests = dryRun ? extractDryRunIntercepts(diagnostics) : [];
-    if (dryRun && interceptedRequests.length > 0) {
+    const sideEffectSummary = dryRun ? extractSideEffectSummary(diagnostics) : null;
+    const interceptedRequests = sideEffectSummary ? sideEffectSummary.httpWrites : [];
+    if (dryRun && sideEffectSummary?.hasMutations) {
       const opId = operation?.id || `op_${Date.now()}`;
       const actionHash = computeActionFingerprint({ domain: 'browser', target: startUrl, goal });
       const kernel = openStateKernel({ env: process.env });
@@ -717,7 +718,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         ticket = kernel.issueApproval({
           operationId: opId,
           kind: 'dry_run_guard',
-          actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}`).join(', ')}`,
+          actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求${sideEffectSummary.wsMutations.length ? ` + ${sideEffectSummary.wsMutations.length} 个 WS 写帧` : ''}: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}${r.operationName ? `#${r.operationName}` : ''}`).join(', ')}`,
           actionHash,
           riskLevel: 'high',
           requireHumanChannel: requiresHumanChannel,
@@ -732,13 +733,15 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         operationId: opId,
         approvalId: ticket.approvalId,
         actionHash,
+        sideEffectHash: sideEffectSummary.sideEffectHash,
         requiresHumanChannel,
         interceptedRequests,
+        ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
         answer,
         sources: [...browserSources],
         tabCleanup,
         elapsedMs: Math.round(performance.now() - started),
-        message: 'Web Dry-Run intercepted outgoing write request(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operation.id and approvalId.',
+        message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operation.id and approvalId.',
       };
       await trace?.record('task_completed', { browserActions: actions, dryRun: true, interceptedCount: interceptedRequests.length, elapsedMs: dryRunPayload.elapsedMs, tabCleanup: tabCleanup?.status }).catch(() => {});
       if (trace) {

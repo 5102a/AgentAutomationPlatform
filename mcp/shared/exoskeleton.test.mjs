@@ -23,7 +23,20 @@ import {
   renderRecipeSteps,
 } from './state-kernel.mjs';
 import { createAapHub } from '../hub.mjs';
-import { buildDryRunMockRoutes, extractDryRunIntercepts, redactDryRunBody } from '../browser_task/web-dry-run.mjs';
+import {
+  buildDryRunMockRoutes,
+  buildReadOnlyNetworkShieldRoutes,
+  classifyNetworkSideEffect,
+  computeSideEffectFingerprint,
+  extractDryRunIntercepts,
+  extractReadOnlyBlockedWrites,
+  extractSideEffectSummary,
+  redactDryRunBody,
+} from '../browser_task/web-dry-run.mjs';
+import { createMockRouteEvaluator } from '../browser_task/mock-routes.mjs';
+import { sanitizeProbeOutput, validateReadOnlyProbeCode } from '../browser_task/browser-readonly-probe.mjs';
+import { analyzeUnifiedTraces } from './trace-engine.mjs';
+import { assessRecipeQuality, computeRecipeSkeleton, normalizeRouteTemplate } from './recipe-compiler.mjs';
 import { HelperClient } from '../computer_use/helper-client.mjs';
 
 test('cross-process lease enforces exclusion and auto-reclaims dead PID locks', async t => {
@@ -847,4 +860,276 @@ test('P0-P2: dual-locator recipe compilation, step_items_non_empty assertion, Hu
   assert.equal(failedReplay.structuredContent.healContext.failedStepIndex, 2);
   assert.equal(failedReplay.structuredContent.healContext.failureContext.interactiveElements[0].selector, '[data-testid="export-v2"]');
   assert.match(failedReplay.structuredContent.healContext.suggestedHealAction, /orders-macro/);
+});
+
+test('Direction 2: smart side-effect shield (GraphQL query pass vs mutation block + WS + read-only probe guard)', () => {
+  // 1. 协议层分类：GraphQL query 放行，mutation / REST write / multipart upload / sendBeacon 拦截
+  assert.equal(classifyNetworkSideEffect({
+    method: 'POST',
+    url: 'https://api.test/graphql',
+    postData: JSON.stringify({ operationName: 'GetOrders', query: 'query GetOrders { orders { id } }' }),
+  }).mutating, false);
+  const gqlMut = classifyNetworkSideEffect({
+    method: 'POST',
+    url: 'https://api.test/graphql',
+    postData: JSON.stringify({ operationName: 'CreateOrder', query: 'mutation CreateOrder { createOrder { id } }' }),
+  });
+  assert.equal(gqlMut.mutating, true);
+  assert.equal(gqlMut.classification, 'graphql_mutation');
+  assert.equal(gqlMut.operationName, 'CreateOrder');
+  assert.equal(classifyNetworkSideEffect({
+    method: 'POST',
+    url: 'https://api.test/upload',
+    headers: { 'content-type': 'multipart/form-data; boundary=---x' },
+  }).classification, 'file_upload');
+  assert.equal(classifyNetworkSideEffect({
+    method: 'POST',
+    url: 'https://api.test/beacon',
+    resourceType: 'Ping',
+  }).classification, 'beacon_write');
+
+  // 2. 通过真实 Node VM 沙箱（createMockRouteEvaluator）验证 buildDryRunMockRoutes 智能分流
+  const routes = buildDryRunMockRoutes({ readOnlyUrlPatterns: ['*/api/search*'] });
+  const evaluator = createMockRouteEvaluator(routes);
+  const queryDecision = evaluator.evaluate({
+    phase: 'request',
+    request: {
+      url: 'https://api.test/graphql',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      postData: JSON.stringify({ operationName: 'ListItems', query: 'query ListItems { items { id } }' }),
+    },
+  });
+  assert.equal(queryDecision.action, 'continue');
+
+  const searchDecision = evaluator.evaluate({
+    phase: 'request',
+    request: { url: 'https://api.test/api/search?q=abc', method: 'POST', headers: {}, postData: '{"q":"abc"}' },
+  });
+  assert.equal(searchDecision.action, 'continue');
+
+  const mutationDecision = evaluator.evaluate({
+    phase: 'request',
+    request: {
+      url: 'https://api.test/graphql',
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      postData: JSON.stringify({ operationName: 'PayOrder', query: 'mutation PayOrder { pay { ok } }' }),
+    },
+  });
+  assert.equal(mutationDecision.action, 'fulfill');
+  assert.equal(mutationDecision.status, 428);
+
+  // 3. 只读探索态 CDP 403 网络熔断锁
+  const shieldRoutes = buildReadOnlyNetworkShieldRoutes();
+  const shieldEval = createMockRouteEvaluator(shieldRoutes);
+  const blockedPost = shieldEval.evaluate({
+    phase: 'request',
+    request: { url: 'https://api.test/orders', method: 'POST', headers: {}, postData: '{"create":true}' },
+  });
+  assert.equal(blockedPost.action, 'fulfill');
+  assert.equal(blockedPost.status, 403);
+
+  const blockedWrites = extractReadOnlyBlockedWrites({
+    capturedRequests: [{ method: 'POST', url: 'https://api.test/orders', status: 403, postData: '{"amount":10}' }],
+  });
+  assert.equal(blockedWrites.length, 1);
+
+  // 4. 完整副作用摘要（HTTP 写 + WebSocket 出站写帧 + 协议语义指纹 sideEffectHash）
+  const summary = extractSideEffectSummary({
+    capturedRequests: [
+      { method: 'POST', url: 'https://api.test/graphql', status: 428, postData: JSON.stringify({ operationName: 'PayOrder', query: 'mutation PayOrder { pay { ok } }', variables: { amount: 99, token: 'secret' } }) },
+    ],
+    webSocketFrames: [
+      { direction: 'sent', url: 'wss://api.test/ws', payload: '{"type":"submit","orderId":"1","password":"raw"}' },
+      { direction: 'sent', url: 'wss://api.test/ws', payload: 'ping' },
+    ],
+  });
+  assert.equal(summary.hasMutations, true);
+  assert.equal(summary.httpWrites.length, 1);
+  assert.equal(summary.httpWrites[0].classification, 'graphql_mutation');
+  assert.equal(summary.wsMutations.length, 1);
+  assert.doesNotMatch(summary.wsMutations[0].preview, /raw/);
+  assert.match(summary.sideEffectHash, /^fx_[a-f0-9]{16}$/);
+  assert.equal(summary.sideEffectHash, computeSideEffectFingerprint(summary.httpWrites, summary.wsMutations));
+
+  // 5. 只读探查静态预检与返回脱敏（阻断 cookie/fetch/storage/submit + 抹除敏感键与 JWT）
+  assert.throws(() => validateReadOnlyProbeCode('return document.cookie'), /READ_ONLY_PROBE_REJECTED/);
+  assert.throws(() => validateReadOnlyProbeCode('fetch("/api/delete", { method: "POST" })'), /READ_ONLY_PROBE_REJECTED/);
+  assert.throws(() => validateReadOnlyProbeCode('localStorage.getItem("k")'), /READ_ONLY_PROBE_REJECTED/);
+  assert.throws(() => validateReadOnlyProbeCode('document.querySelector("form").submit()'), /READ_ONLY_PROBE_REJECTED/);
+
+  const sanitized = sanitizeProbeOutput({
+    rows: [{ id: 1, title: 'OK' }],
+    authToken: 'secret-val',
+    note: 'bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh12345678',
+  });
+  assert.equal(sanitized.value.authToken, '[REDACTED]');
+  assert.doesNotMatch(sanitized.value.note, /eyJhbGci/);
+  assert.match(sanitized.value.note, /\[REDACTED_JWT\]/);
+});
+
+test('Direction 3: Recipe JIT lifecycle (skeleton merge, quality score, sliding health, TTL prune, origin-scoped discover)', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-recipe-jit-'));
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  const kernel = openStateKernel({ env });
+  const hub = createAapHub({
+    kernel,
+    env,
+    probeGateway: async () => ({ available: false, gatewayUrl: 'http://127.0.0.1:18082/v1/messages' }),
+    callDownstream: async (_d, _t, args) => ({ structuredContent: { ok: true, args }, content: [{ type: 'text', text: JSON.stringify({ ok: true, args }) }] }),
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. URL 路由模板泛化 & 骨架哈希：不同订单号产生相同 skeletonHash
+  assert.equal(normalizeRouteTemplate('https://erp.test/orders/123456/detail'), 'https://erp.test/orders/:id/detail');
+  const sk1 = computeRecipeSkeleton('browser', [
+    { op: 'goto', url: 'https://erp.test/orders/1001' },
+    { op: 'click', selector: '[data-testid="approve"]' },
+  ]);
+  const sk2 = computeRecipeSkeleton('browser', [
+    { op: 'goto', url: 'https://erp.test/orders/9999' },
+    { op: 'click', selector: '[data-testid="approve"]' },
+  ]);
+  assert.equal(sk1.origin, 'https://erp.test');
+  assert.equal(sk1.skeletonHash, sk2.skeletonHash);
+
+  // 质量评估：带稳定选择器 + 断言得高分；缺断言 + 动态类扣分
+  const goodQ = assessRecipeQuality({
+    domain: 'browser',
+    steps: [{ op: 'goto', url: 'https://erp.test/orders' }, { op: 'click', selector: '[data-testid="ok"]' }],
+    assertions: [{ type: 'min_steps', count: 1 }],
+  });
+  const weakQ = assessRecipeQuality({
+    domain: 'browser',
+    steps: [{ op: 'click', selector: '.css-1a2b3c4d' }],
+    assertions: [],
+  });
+  assert.ok(goodQ.score >= 90 && goodQ.promotionEligible);
+  assert.ok(weakQ.score < goodQ.score);
+
+  // 2. 同构合并防变体爆炸（mergeSimilar=true 自动原地升级 v1 -> v2）
+  const now = Date.now();
+  const r1 = kernel.saveRecipe({
+    name: 'erp-approve',
+    domain: 'browser',
+    description: 'Approve ERP order',
+    steps: [
+      { op: 'goto', url: 'https://erp.test/orders/1001' },
+      { op: 'click', selector: '[data-testid="approve"]' },
+    ],
+    assertions: [{ type: 'min_steps', count: 1 }],
+    nowMs: now,
+  });
+  assert.equal(r1.version, 1);
+  assert.equal(r1.origin, 'https://erp.test');
+
+  const merged = kernel.saveRecipe({
+    name: 'erp-approve-copy-2',
+    domain: 'browser',
+    steps: [
+      { op: 'goto', url: 'https://erp.test/orders/2002' },
+      { op: 'click', selector: '[data-testid="approve"]' },
+    ],
+    assertions: [{ type: 'url_prefix', value: 'https://erp.test/orders' }],
+    mergeSimilar: true,
+    nowMs: now + 1000,
+  });
+  assert.equal(merged.mergedInto, 'erp-approve');
+  assert.equal(merged.name, 'erp-approve');
+  assert.equal(merged.version, 2);
+  assert.equal(merged.assertions.length, 2);
+  assert.equal(kernel.getRecipe('erp-approve-copy-2'), null);
+
+  // 3. 滑窗健康度（最近 10 次）与 TTL 归档 / 僵尸清理
+  kernel.recordRecipeOutcome('erp-approve', true, { nowMs: now + 2000 });
+  kernel.recordRecipeOutcome('erp-approve', true, { nowMs: now + 3000 });
+  const afterOk = kernel.recordRecipeOutcome('erp-approve', false, { nowMs: now + 4000 });
+  assert.deepEqual(afterOk.recentOutcomes, [1, 1, 0]);
+  assert.equal(afterOk.recentSuccessRate, 66.7);
+
+  // 添加沉睡 45 天的老配方 + 熔断 20 天的僵尸配方 + 另一站点的活跃配方
+  const days = 86_400_000;
+  kernel.saveRecipe({
+    name: 'old-stale-recipe',
+    domain: 'browser',
+    steps: [{ op: 'goto', url: 'https://old.test/a' }, { op: 'read', selector: 'h1' }],
+    assertions: [{ type: 'min_steps', count: 1 }],
+    nowMs: now - 45 * days,
+  });
+  kernel.saveRecipe({
+    name: 'dead-disabled-recipe',
+    domain: 'browser',
+    steps: [{ op: 'goto', url: 'https://dead.test/a' }, { op: 'click', selector: '#x' }],
+    nowMs: now - 25 * days,
+  });
+  kernel.recordRecipeOutcome('dead-disabled-recipe', false, { nowMs: now - 20 * days });
+  kernel.recordRecipeOutcome('dead-disabled-recipe', false, { nowMs: now - 20 * days });
+  kernel.recordRecipeOutcome('dead-disabled-recipe', false, { nowMs: now - 20 * days });
+
+  kernel.saveRecipe({
+    name: 'crm-search',
+    domain: 'browser',
+    steps: [{ op: 'goto', url: 'https://crm.test/search' }, { op: 'fill', selector: '#q', value: '{{q}}' }],
+    assertions: [{ type: 'min_steps', count: 1 }],
+    nowMs: now,
+  });
+
+  // dryRun 预览不改库，正式 prune 归档沉睡配方并清理超期熔断僵尸
+  const dryPrune = kernel.pruneRecipes({ nowMs: now + 5000, dryRun: true });
+  assert.deepEqual(dryPrune.archived, ['old-stale-recipe']);
+  assert.equal(dryPrune.deleted.length, 1);
+  assert.equal(dryPrune.deleted[0].name, 'dead-disabled-recipe');
+  assert.ok(kernel.getRecipe('dead-disabled-recipe'));
+
+  const realPrune = kernel.pruneRecipes({ nowMs: now + 5000, dryRun: false });
+  assert.deepEqual(realPrune.archived, ['old-stale-recipe']);
+  assert.equal(kernel.getRecipe('dead-disabled-recipe'), null);
+  assert.equal(kernel.getRecipe('old-stale-recipe').archived, true);
+
+  // 4. Hub aap_discover 按 origin 按需披露（默认隐藏归档，按站点隔离上下文）
+  const erpDisc = (await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 201, method: 'tools/call',
+    params: { name: 'aap_discover', arguments: { topic: 'recipes', origin: 'https://erp.test/orders/999' } },
+  })).result.structuredContent;
+  assert.deepEqual(erpDisc.recipes.map(r => r.name), ['erp-approve']);
+  assert.equal(typeof erpDisc.recipes[0].healthScore, 'number');
+
+  const allActive = (await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 202, method: 'tools/call',
+    params: { name: 'aap_discover', arguments: { topic: 'recipes' } },
+  })).result.structuredContent;
+  assert.ok(!allActive.recipes.some(r => r.name === 'old-stale-recipe'));
+  assert.equal(allActive.recipes.length, 2);
+
+  // Hub 透传 browser_extract(probe, frame) 与 aap_recipe(op='prune')
+  const probeCall = (await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 203, method: 'tools/call',
+    params: { name: 'browser_extract', arguments: { startUrl: 'https://erp.test', probe: '({ table }) => table()', frame: '#f1' } },
+  })).result.structuredContent;
+  assert.equal(probeCall.args.probe, '({ table }) => table()');
+  assert.equal(probeCall.args.frame, '#f1');
+
+  const pruneCall = (await hub.handleJsonRpc({
+    jsonrpc: '2.0', id: 204, method: 'tools/call',
+    params: { name: 'aap_recipe', arguments: { op: 'prune', dryRun: true } },
+  })).result.structuredContent;
+  assert.equal(pruneCall.ok, true);
+  assert.equal(pruneCall.dryRun, true);
+
+  // 5. Trace JIT 热路径晋升门槛：3 次 L2 / 3 次无名 browser_batch 触发 readyForPromotion
+  const insights = analyzeUnifiedTraces([
+    { traceId: 't1', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', durationMs: 3200, steps: 4, recordedAt: new Date().toISOString() },
+    { traceId: 't2', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', durationMs: 2800, steps: 4, recordedAt: new Date().toISOString() },
+    { traceId: 't3', domain: 'browser', tool: 'browser_batch', status: 'ok', target: 'https://erp.test', durationMs: 3100, steps: 4, recordedAt: new Date().toISOString() },
+    { traceId: 't4', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://crm.test', durationMs: 9000, steps: 6, recordedAt: new Date().toISOString() },
+    { traceId: 't5', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://crm.test', durationMs: 8000, steps: 6, recordedAt: new Date().toISOString() },
+  ]);
+  const erpCand = insights.recipeCandidates.find(c => c.target === 'https://erp.test');
+  const crmCand = insights.recipeCandidates.find(c => c.target === 'https://crm.test');
+  assert.equal(erpCand.readyForPromotion, true);
+  assert.equal(crmCand.readyForPromotion, false);
 });
