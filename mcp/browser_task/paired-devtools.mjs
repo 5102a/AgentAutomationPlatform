@@ -3,12 +3,14 @@ import { assertAllowedPage } from './session-routing.mjs';
 
 export function registerPairedDevtoolsTool({ server, handle, config, currentUrl, toolTimings, text }) {
   server.registerTool('devtools', {
-    description: 'DevTools / CDP debugging operations on the current authorized task tab: storage_get/storage_set/storage_clear (localStorage, sessionStorage, cookies), network_emulate (offline, latencyMs, downloadKbps, uploadKbps, cacheDisabled), performance_metrics (CDP Performance.getMetrics + navigation timing), and emulate_env (viewport/resetViewport, colorScheme light/dark, media, reducedMotion, timezoneId, geolocation, cpuThrottleRate).',
+    description: 'DevTools / CDP debugging operations on the current authorized task tab: storage_get/storage_set/storage_clear (localStorage, sessionStorage, cookies), network_emulate (offline, latencyMs, downloadKbps, uploadKbps, cacheDisabled), performance_metrics (CDP Performance.getMetrics + navigation timing), emulate_env (viewport/resetViewport, colorScheme light/dark, media, reducedMotion, timezoneId, geolocation, cpuThrottleRate), and inject_css/clear_css (safe live CSS stylesheet patch preview for UI/aesthetic redesign verification without executing arbitrary JS).',
     inputSchema: {
-      action: z.enum(['storage_get', 'storage_set', 'storage_clear', 'network_emulate', 'performance_metrics', 'emulate_env']),
+      action: z.enum(['storage_get', 'storage_set', 'storage_clear', 'network_emulate', 'performance_metrics', 'emulate_env', 'inject_css', 'clear_css']),
       scope: z.enum(['localStorage', 'sessionStorage', 'cookies']).optional(),
       key: z.string().max(256).optional(),
       value: z.string().max(4096).optional(),
+      css: z.string().min(1).max(24_000).optional().describe('Pure CSS rules to inject when action is "inject_css".'),
+      styleId: z.string().regex(/^[a-zA-Z0-9_-]{1,48}$/).optional().describe('Optional identifier for an injected live CSS patch (default "default").'),
       offline: z.boolean().optional(),
       latencyMs: z.number().min(0).max(10_000).optional(),
       downloadKbps: z.number().min(-1).max(1_000_000).optional(),
@@ -165,6 +167,37 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
         applied.geolocation = input.geolocation;
       }
       result = { applied };
+    } else if (input.action === 'inject_css') {
+      const rawCss = typeof input.css === 'string' ? input.css.trim() : '';
+      if (!rawCss) throw new Error('css is required for inject_css.');
+      if (/<\/?style\b|<script\b|javascript\s*:/i.test(rawCss)) {
+        throw new Error('CSS payload contains disallowed HTML/script tokens.');
+      }
+      const patchId = input.styleId || 'default';
+      result = await page.evaluate(({ cssText, id }) => {
+        const domId = `__aap_live_css_${id}`;
+        let el = document.getElementById(domId);
+        if (!el || el.tagName !== 'STYLE') {
+          el?.remove();
+          el = document.createElement('style');
+          el.id = domId;
+          el.setAttribute('data-aap-live-css', id);
+          (document.head || document.documentElement).appendChild(el);
+        }
+        el.textContent = cssText;
+        let ruleCount = 0;
+        try { ruleCount = el.sheet?.cssRules?.length ?? 0; } catch {}
+        return { applied: true, styleId: id, ruleCount, bytes: cssText.length };
+      }, { cssText: rawCss, id: patchId });
+    } else if (input.action === 'clear_css') {
+      const patchId = input.styleId || null;
+      result = await page.evaluate(id => {
+        const nodes = id
+          ? [document.getElementById(`__aap_live_css_${id}`)].filter(Boolean)
+          : Array.from(document.querySelectorAll('style[data-aap-live-css]'));
+        for (const node of nodes) node.remove();
+        return { cleared: nodes.length, ...(id ? { styleId: id } : {}) };
+      }, patchId);
     }
     toolTimings.push({ tool: 'devtools', action: input.action, totalMs: Math.round(performance.now() - t0) });
     return text(JSON.stringify(result));

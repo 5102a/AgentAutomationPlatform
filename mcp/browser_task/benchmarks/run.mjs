@@ -34,6 +34,7 @@ import { startFrontendFixtures } from './frontend-fixtures.mjs';
 import { startCompositeFrontendFixtures, startFrontendQaHardFixtures } from './frontend-qa-hard-fixtures.mjs';
 import { startFrontendQaSpaFixtures } from './frontend-qa-spa-fixtures.mjs';
 import { startFrontendQaWave2Fixtures } from './frontend-qa-wave2-fixtures.mjs';
+import { startFrontendQaWave3Fixtures } from './frontend-qa-wave3-fixtures.mjs';
 import { startFrontendWorkFixtures } from './frontend-work-fixtures.mjs';
 
 const BENCH_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -714,19 +715,22 @@ if (isCli) {
   const hasFqaRoute = selected.some(t => String(t.startUrl || '').includes('/fqa/'));
   const hasFspRoute = selected.some(t => String(t.startUrl || '').includes('/fsp/'));
   const hasFw2Route = selected.some(t => String(t.startUrl || '').includes('/fw2/'));
-  const routeKinds = [hasFwRoute, hasFqaRoute, hasFspRoute, hasFw2Route].filter(Boolean).length;
+  const hasFw3Route = selected.some(t => String(t.startUrl || '').includes('/fw3/'));
+  const routeKinds = [hasFwRoute, hasFqaRoute, hasFspRoute, hasFw2Route, hasFw3Route].filter(Boolean).length;
   const fixtureServer = needsFixtures
     ? (registry.fixtureSuite === 'frontend-composite' || routeKinds > 1
       ? await startCompositeFrontendFixtures()
-      : (registry.fixtureSuite === 'frontend-qa-wave2' || hasFw2Route
-        ? await startFrontendQaWave2Fixtures()
-        : (registry.fixtureSuite === 'frontend-qa-spa' || hasFspRoute
-          ? await startFrontendQaSpaFixtures()
-          : (registry.fixtureSuite === 'frontend-qa-hard' || hasFqaRoute
-            ? await startFrontendQaHardFixtures()
-            : (registry.fixtureSuite === 'frontend-work' || hasFwRoute
-              ? await startFrontendWorkFixtures()
-              : await startFrontendFixtures())))))
+      : (registry.fixtureSuite === 'frontend-qa-wave3' || hasFw3Route
+        ? await startFrontendQaWave3Fixtures()
+        : (registry.fixtureSuite === 'frontend-qa-wave2' || hasFw2Route
+          ? await startFrontendQaWave2Fixtures()
+          : (registry.fixtureSuite === 'frontend-qa-spa' || hasFspRoute
+            ? await startFrontendQaSpaFixtures()
+            : (registry.fixtureSuite === 'frontend-qa-hard' || hasFqaRoute
+              ? await startFrontendQaHardFixtures()
+              : (registry.fixtureSuite === 'frontend-work' || hasFwRoute
+                ? await startFrontendWorkFixtures()
+                : await startFrontendFixtures()))))))
     : null;
   const needsUploadSample = selected.some(t => String(t.goal || '').includes('{{UPLOAD_SAMPLE_FILE}}') || String(t.goal || '').includes('{{UPLOAD_SAMPLE_JSON}}'));
   let uploadTmpDir = null;

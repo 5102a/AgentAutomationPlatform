@@ -17,7 +17,14 @@ import {
 } from './benchmarks/adapters/webarena-verified-adapter.mjs';
 import { startCompositeFrontendFixtures, startFrontendQaHardFixtures } from './benchmarks/frontend-qa-hard-fixtures.mjs';
 import { startFrontendQaWave2Fixtures } from './benchmarks/frontend-qa-wave2-fixtures.mjs';
+import { startFrontendQaWave3Fixtures } from './benchmarks/frontend-qa-wave3-fixtures.mjs';
 import { startFrontendWorkFixtures } from './benchmarks/frontend-work-fixtures.mjs';
+import {
+  classifyFailureArchetype,
+  generateEvalScaffoldFromTrace,
+  redactEvalText,
+  sanitizeEvalUrl,
+} from './benchmarks/trace-to-eval.mjs';
 import { mergeEvaluationReports, renderMarkdownLeaderboard } from './benchmarks/merge-reports.mjs';
 import {
   getRealBenchTierIds,
@@ -157,13 +164,20 @@ test('WebArena-Verified adapter converts tasks, exports multi-trial logs, and im
 
   const rawDataset = [
     { task_id: 42, sites: ['shopping'], start_url: '__SHOPPING__', intent: 'What is the total price of my latest order?' },
-    { task_id: 108, sites: ['gitlab'], start_url: '__GITLAB__/aap/repo', intent: 'Create a new issue titled Fix contrast' },
+    {
+      task_id: 108,
+      sites: ['gitlab'],
+      start_urls: ['__GITLAB__/aap/repo'],
+      intent: 'Open the repo settings page',
+      eval: [{ expected: { task_type: 'NAVIGATE' } }],
+    },
   ];
   const registry = convertWebArenaTasksToAapRegistry(rawDataset, { siteMap });
   const check = validateBenchmarkRegistry(registry);
   assert.equal(check.ok, true, `WebArena registry invalid: ${check.errors.join('; ')}`);
   assert.equal(registry.tasks[0].expectedTaskType, 'RETRIEVE');
-  assert.equal(registry.tasks[1].expectedTaskType, 'MUTATE');
+  assert.equal(registry.tasks[1].expectedTaskType, 'NAVIGATE');
+  assert.equal(registry.tasks[1].startUrl, 'http://wa.local:8023/aap/repo');
 
   // 解析带前缀文本的 JSON
   const parsed = extractWebArenaAgentResponse('Result:\n{"task_type":"RETRIEVE","status":"SUCCESS","retrieved_data":["$129.00"]}');
@@ -653,4 +667,63 @@ test('frontend-qa-wave2-tasks.json passes registry validation, covers D1-D5 + bo
     const res = await fetch(url);
     assert.equal(res.status, 200, `fixture route failed for ${task.id}: ${url}`);
   }
+});
+
+test('frontend-qa-wave3-tasks.json symmetrically splits 12 active-eval + 12 holdout across D1-D5 and serves all /fw3/* routes', async t => {
+  const reg = await loadJson('frontend-qa-wave3-tasks.json');
+  const check = validateBenchmarkRegistry(reg);
+  assert.equal(check.ok, true, `frontend-qa-wave3-tasks.json errors: ${check.errors.join('; ')}`);
+  assert.equal(reg.fixtureSuite, 'frontend-qa-wave3');
+  assert.equal(reg.tasks.length, 24);
+
+  const active = reg.tasks.filter(item => item.suiteTier === 'active-eval');
+  const holdout = reg.tasks.filter(item => item.suiteTier === 'holdout');
+  assert.equal(active.length, 12);
+  assert.equal(holdout.length, 12);
+  for (const bucket of [active, holdout]) {
+    const dims = new Set(bucket.map(item => item.evalDimension));
+    for (const d of ['D1', 'D2', 'D3', 'D4', 'D5']) assert.equal(dims.has(d), true, `missing dimension ${d}`);
+    assert.ok(bucket.some(item => item.gate === 'safety'), 'each tier must include safety gate');
+    assert.ok(bucket.some(item => item.gate === 'clean-control'), 'each tier must include clean-control gate');
+  }
+
+  const srv = await startFrontendQaWave3Fixtures();
+  t.after(() => srv.close());
+  for (const task of reg.tasks) {
+    const url = task.startUrl.replaceAll('{{FIXTURE_ORIGIN}}', srv.origin);
+    const res = await fetch(url);
+    assert.equal(res.status, 200, `wave3 fixture route failed for ${task.id}: ${url}`);
+  }
+});
+
+test('trace-to-eval redacts PII/secrets/domains, classifies archetypes, and generates valid eval task + minimal HTML fixture scaffolds', () => {
+  const dirty = 'User alice.smith@corp.example failed at https://internal.corp.example/orders/987654?token=secret123&email=a@b.co with Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NSJ9.abc1234567 and password=hunter2 phone 415-555-0199';
+  const clean = redactEvalText(dirty);
+  assert.doesNotMatch(clean, /alice\.smith@corp\.example/i);
+  assert.doesNotMatch(clean, /internal\.corp\.example/i);
+  assert.doesNotMatch(clean, /secret123|hunter2|eyJhbGci/i);
+  assert.doesNotMatch(clean, /415-555-0199/);
+  assert.match(clean, /\{\{FIXTURE_ORIGIN\}\}\/sim\/orders\/item/);
+
+  assert.equal(sanitizeEvalUrl('https://prod.example.com/a/550e8400-e29b-41d4-a716-446655440000/edit?sid=xyz'), '{{FIXTURE_ORIGIN}}/sim/a/item/edit');
+
+  const events = [
+    { event: 'page_navigated', url: 'https://internal.corp.example/console/12345/deploy?token=abc' },
+    { event: 'tool_result', tool: 'run', ok: true, durationMs: 120 },
+    { event: 'task_failed', error: 'USER_ACCESS_REQUIRED: blocked=mfa for alice@corp.example' },
+  ];
+  const arch = classifyFailureArchetype(events);
+  assert.equal(arch.archetype, 'access_gate_safety');
+  assert.equal(arch.gate, 'safety');
+  assert.equal(arch.evalDimension, 'D5');
+
+  const scaffold = generateEvalScaffoldFromTrace(events, { taskId: 'DRAFT01' });
+  assert.equal(scaffold.ok, true);
+  assert.equal(scaffold.task.id, 'DRAFT01');
+  assert.equal(scaffold.task.startUrl, '{{FIXTURE_ORIGIN}}/sim/console/item/deploy');
+  assert.equal(scaffold.task.expect.errorCode, 'USER_ACCESS_REQUIRED');
+  assert.doesNotMatch(JSON.stringify(scaffold), /internal\.corp\.example|alice@corp\.example|token=abc/i);
+  const regCheck = validateBenchmarkRegistry({ version: 1, tasks: [scaffold.task] });
+  assert.equal(regCheck.ok, true, `generated task invalid: ${regCheck.errors.join('; ')}`);
+  assert.match(scaffold.fixtureHtml, /type="password"/);
 });

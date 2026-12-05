@@ -159,3 +159,86 @@ test('proven zero-remote-writes via CDP bypasses false RECONCILIATION_REQUIRED o
   assert.equal(opWrite.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
   assert.equal(opWrite.structuredContent.error.cause?.code, 'AGENT_TURNS_EXHAUSTED');
 });
+
+test('multi-agent shared-login concurrency: same-route writes serialize strictly while cross-route writes execute in parallel and recover cleanly after crash', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-multi-agent-route-lease-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const env = { ...process.env, AAP_DATA_DIR: root };
+  const signal = AbortSignal.timeout(10_000);
+
+  // 1) 同 Profile 同路由（/orders/edit）开启 serializeRouteWrites 必须严格串行（maxOverlap === 1）
+  let sameRouteActive = 0;
+  let sameRouteMaxOverlap = 0;
+  const sameRouteOrder = [];
+  const makeSameRouteTask = (label, holdMs) => runCheckedBrowserTask(root, async () => {
+    sameRouteActive += 1;
+    sameRouteMaxOverlap = Math.max(sameRouteMaxOverlap, sameRouteActive);
+    sameRouteOrder.push(`enter:${label}`);
+    await new Promise(r => setTimeout(r, holdMs));
+    sameRouteOrder.push(`leave:${label}`);
+    sameRouteActive -= 1;
+    return { structuredContent: { answer: label }, content: [{ type: 'text', text: label }] };
+  }, {
+    goal: `Edit order ${label}`,
+    startUrl: 'https://shared.example/orders/edit',
+    provider: 'shared-profile',
+    serializeRouteWrites: true,
+  }, signal, {}, { env });
+
+  const [r1, r2] = await Promise.all([makeSameRouteTask('A', 180), makeSameRouteTask('B', 120)]);
+  assert.equal(r1.isError, undefined);
+  assert.equal(r2.isError, undefined);
+  assert.equal(sameRouteMaxOverlap, 1, `same-route concurrent writes overlapped: ${JSON.stringify(sameRouteOrder)}`);
+  assert.equal(sameRouteOrder[1].startsWith('leave:'), true, 'first writer must finish before second enters');
+
+  // 2) 同 Profile 不同路由（/orders/edit vs /inventory/edit）必须真正并行不互相阻塞（maxOverlap === 2）
+  let crossRouteActive = 0;
+  let crossRouteMaxOverlap = 0;
+  let releaseBoth;
+  const bothEntered = new Promise(resolve => { releaseBoth = resolve; });
+  const makeCrossRouteTask = (routePath, label) => runCheckedBrowserTask(root, async () => {
+    crossRouteActive += 1;
+    crossRouteMaxOverlap = Math.max(crossRouteMaxOverlap, crossRouteActive);
+    if (crossRouteActive >= 2) releaseBoth();
+    await Promise.race([bothEntered, new Promise(r => setTimeout(r, 800))]);
+    crossRouteActive -= 1;
+    return { structuredContent: { answer: label }, content: [{ type: 'text', text: label }] };
+  }, {
+    goal: `Mutate ${routePath}`,
+    startUrl: `https://shared.example${routePath}`,
+    provider: 'shared-profile',
+    serializeRouteWrites: true,
+  }, signal, {}, { env });
+
+  const [c1, c2] = await Promise.all([
+    makeCrossRouteTask('/orders/edit', 'orders'),
+    makeCrossRouteTask('/inventory/edit', 'inventory'),
+  ]);
+  assert.equal(c1.isError, undefined);
+  assert.equal(c2.isError, undefined);
+  assert.equal(crossRouteMaxOverlap, 2, 'cross-route writes on the same origin must run in parallel');
+
+  // 3) 首个写任务中途异常抛出后必须立即释放路由锁，后续写任务无死锁接管
+  const crashTask = runCheckedBrowserTask(root, async () => {
+    await new Promise(r => setTimeout(r, 90));
+    throw new Error('simulated transient crash');
+  }, {
+    goal: 'Crashing writer',
+    startUrl: 'https://shared.example/billing/submit',
+    provider: 'shared-profile',
+    serializeRouteWrites: true,
+  }, signal, {}, { env });
+  const followTask = runCheckedBrowserTask(root, async () => ({
+    structuredContent: { answer: 'recovered-after-crash' },
+    content: [{ type: 'text', text: 'recovered-after-crash' }],
+  }), {
+    goal: 'Followup writer',
+    startUrl: 'https://shared.example/billing/submit',
+    provider: 'shared-profile',
+    serializeRouteWrites: true,
+  }, signal, {}, { env });
+  const [cr, fl] = await Promise.all([crashTask, followTask]);
+  assert.equal(cr.isError, true);
+  assert.equal(fl.isError, undefined);
+  assert.equal(fl.structuredContent.answer, 'recovered-after-crash');
+});

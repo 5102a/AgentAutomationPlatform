@@ -275,7 +275,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
             }).catch(() => {});
           }
         } catch (leaseErr) {
-          if (leaseErr?.code === 'LEASE_TIMEOUT' || leaseErr?.code === 'LEASE_BUSY') {
+          if (['LEASE_TIMEOUT', 'LEASE_BUSY', 'RESOURCE_LEASE_BUSY', 'RESOURCE_LEASE_INTERRUPTED'].includes(leaseErr?.code)) {
             return fail(browserFailure(
               'BROWSER_ORIGIN_BUSY',
               'browser',

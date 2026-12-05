@@ -513,6 +513,8 @@ function recordDiagnosticEvent(task, method, params) {
     const req = params.request || {};
     const resType = String(params.type || '');
     const now = Date.now();
+    const reqMethod = String(req.method || 'GET').toUpperCase();
+    const cleanUrl = stripUrlQueryForDiagnostics(req.url);
     if (params.requestId && (resType === 'XHR' || resType === 'Fetch')) {
       task.inFlightNetworkRequests ??= new Map();
       pruneInFlightNetworkRequests(task.inFlightNetworkRequests, now);
@@ -520,6 +522,27 @@ function recordDiagnosticEvent(task, method, params) {
         task.inFlightNetworkRequests.set(params.requestId, now);
       }
       task.lastNetworkActivityAt = now;
+      if (cleanUrl && /^https?:/i.test(cleanUrl)) {
+        task.networkStats ??= { totalTrackedRequests: 0, endpointCounts: new Map(), requestTimings: new Map() };
+        task.networkStats.totalTrackedRequests += 1;
+        const epKey = `${reqMethod} ${cleanUrl}`;
+        const existingEp = task.networkStats.endpointCounts.get(epKey);
+        if (existingEp) {
+          existingEp.count += 1;
+          existingEp.lastAt = now;
+        } else if (task.networkStats.endpointCounts.size < 200) {
+          task.networkStats.endpointCounts.set(epKey, {
+            method: reqMethod,
+            url: cleanUrl,
+            count: 1,
+            firstAt: now,
+            lastAt: now,
+          });
+        }
+        if (task.networkStats.requestTimings.size < 200) {
+          task.networkStats.requestTimings.set(params.requestId, { method: reqMethod, url: cleanUrl, startedAt: now });
+        }
+      }
     }
     const classified = classifyNetworkSideEffect({
       method: req.method,
@@ -533,15 +556,30 @@ function recordDiagnosticEvent(task, method, params) {
       diag.mutatingRequests ??= [];
       pushBounded(diag.mutatingRequests, {
         method: String(req.method || 'POST').toUpperCase(),
-        url: stripUrlQueryForDiagnostics(req.url),
+        url: cleanUrl,
         classification: classified.classification,
         ...(classified.operationName ? { operationName: classified.operationName } : {}),
         timestamp: now,
       });
     }
   } else if (method === 'Network.loadingFinished') {
+    const now = Date.now();
     if (params.requestId && task.inFlightNetworkRequests?.delete(params.requestId)) {
-      task.lastNetworkActivityAt = Date.now();
+      task.lastNetworkActivityAt = now;
+    }
+    const timing = params.requestId ? task.networkStats?.requestTimings?.get(params.requestId) : null;
+    if (timing) {
+      task.networkStats.requestTimings.delete(params.requestId);
+      const durationMs = Math.max(0, now - timing.startedAt);
+      if (durationMs >= 1000) {
+        diag.slowRequests ??= [];
+        pushBounded(diag.slowRequests, {
+          method: timing.method,
+          url: timing.url,
+          durationMs,
+          timestamp: now,
+        }, 20);
+      }
     }
   } else if (method === 'Network.responseReceived') {
     const status = params.response?.status;
@@ -555,9 +593,11 @@ function recordDiagnosticEvent(task, method, params) {
       });
     }
   } else if (method === 'Network.loadingFailed') {
+    const now = Date.now();
     if (params.requestId && task.inFlightNetworkRequests?.delete(params.requestId)) {
-      task.lastNetworkActivityAt = Date.now();
+      task.lastNetworkActivityAt = now;
     }
+    if (params.requestId) task.networkStats?.requestTimings?.delete(params.requestId);
     if (!params.canceled) {
       pushBounded(diag.failedRequests, {
         requestId: params.requestId,
@@ -872,7 +912,8 @@ const server = createServer(async (req, res) => {
         ...(mockEvaluator ? { mockEvaluator } : {}),
         inFlightNetworkRequests: new Map(),
         lastNetworkActivityAt: 0,
-        diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], mutatingRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
+        networkStats: { totalTrackedRequests: 0, endpointCounts: new Map(), requestTimings: new Map() },
+        diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], mutatingRequests: [], slowRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
       };
       tasks.set(id, task);
       res.once('close', () => {
@@ -906,6 +947,16 @@ const server = createServer(async (req, res) => {
       // 迟到应答随诊断一起上报：调用方在"超时后想重试一次"之前，先看看上一次其实有没有生效。
       const late = drainLateReplies(task.id);
       pruneInFlightNetworkRequests(task.inFlightNetworkRequests);
+      const repeatedEndpoints = [...(task.networkStats?.endpointCounts?.values() ?? [])]
+        .filter(item => item.count >= 5)
+        .sort((a, b) => b.count - a.count)
+        .slice(0, 10)
+        .map(item => ({
+          method: item.method,
+          url: item.url,
+          count: item.count,
+          spanMs: Math.max(0, item.lastAt - item.firstAt),
+        }));
       return reply(res, 200, {
         ...task.diagnostics,
         networkObservation: {
@@ -913,6 +964,11 @@ const server = createServer(async (req, res) => {
           inFlightFetchCount: task.inFlightNetworkRequests?.size ?? 0,
           mutatingRequestCount: Array.isArray(task.diagnostics.mutatingRequests) ? task.diagnostics.mutatingRequests.length : 0,
           lastNetworkActivityAt: task.lastNetworkActivityAt ?? 0,
+        },
+        performance: {
+          totalTrackedRequests: task.networkStats?.totalTrackedRequests ?? 0,
+          repeatedEndpoints,
+          slowRequests: Array.isArray(task.diagnostics.slowRequests) ? task.diagnostics.slowRequests.slice(-10) : [],
         },
         ...(late.length > 0 && { lateReplies: late }),
       });

@@ -569,3 +569,210 @@ test('formatStateDeltaBanner emits only newly changed alerts, dialogs, URLs, CLS
   assert.match(validationBanner, /STATE DELTA — FORM VALIDATION: "email: Please enter a valid email address"/);
   assert.match(validationBanner, /rows=16\/240/);
 });
+
+test('M2 deep-water capabilities: devtools inject_css/clear_css, audit N+1 performance telemetry, new-tab State Delta, transient busy auto-settle, and SVG/contenteditable state tags', async t => {
+  const { createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
+  const origin = 'http://127.0.0.1:19888';
+  const injectedStyles = new Map();
+  let busyChecks = 0;
+  let tabListCalls = 0;
+  const page = {
+    url: () => origin + '/workspace',
+    goto: async () => {},
+    waitForLoadState: async () => {},
+    deepLocator: () => ({ click: async () => {}, hover: async () => {}, fill: async () => {} }),
+    evaluate: async (fn, arg) => {
+      const src = String(fn);
+      if (src.includes('__aap_live_css_') && arg?.cssText) {
+        injectedStyles.set(arg.id, arg.cssText);
+        return { applied: true, styleId: arg.id, ruleCount: 2, bytes: arg.cssText.length };
+      }
+      if (src.includes('style[data-aap-live-css]')) {
+        const cleared = arg ? (injectedStyles.delete(arg) ? 1 : 0) : injectedStyles.size;
+        if (!arg) injectedStyles.clear();
+        return { cleared, ...(arg ? { styleId: arg } : {}) };
+      }
+      if (fn.name === 'runFrontendAuditInPage') {
+        return { url: origin + '/workspace', summary: { clsScore: 0, clsShiftCount: 0 }, issues: {} };
+      }
+      if (fn.name === 'capturePageStateTelemetryInPage') {
+        busyChecks += 1;
+        // 首次快照返回 hasBusyIndicator=true（模拟乐观提交中），后续自动收敛刷新为 false
+        return {
+          accessGate: null,
+          alerts: busyChecks >= 2 ? ['已回滚 409'] : ['乐观提交中...'],
+          dialogs: [],
+          formErrors: [],
+          scrollables: [],
+          layoutShift: { cls: 0, shiftCount: 0 },
+          hasBusyIndicator: busyChecks === 1,
+        };
+      }
+      if (src.includes('[aria-busy="true"], [role="progressbar"]')) {
+        return false; // 已完成收敛
+      }
+      if (src.includes('a[target="_blank"][href]')) {
+        return origin + '/child-voucher';
+      }
+      if (fn.name === 'browserTargetIdentity') {
+        if (arg?.op === 'watch') return;
+        if (arg?.paths) {
+          return {
+            __withStates: true,
+            identities: { '/html[1]/body[1]/a[1]': 'id-link' },
+            states: { '/html[1]/body[1]/a[1]': '[active]' },
+          };
+        }
+        if (arg?.op === 'click') return 'ok';
+        return 'ok';
+      }
+      if (src.includes('location.href')) return origin + '/workspace';
+      return origin + '/workspace';
+    },
+    snapshot: async () => ({
+      xpathMap: { '0-1': '/html[1]/body[1]/a[1]' },
+      urlMap: { '0-1': origin + '/child-voucher' },
+      formattedTree: '[0-1] link Open Voucher',
+    }),
+    sendCDP: async () => ({}),
+  };
+
+  const task = createStagehandPairedBrowser({
+    origins: [origin],
+    startUrl: origin + '/workspace',
+    testSession: {
+      page,
+      finish: async () => ({ status: 'closed' }),
+      listTabs: async () => {
+        tabListCalls += 1;
+        return tabListCalls === 1
+          ? { activeTabId: 101, tabs: [{ tabId: 101, active: true, url: origin + '/workspace' }] }
+          : { activeTabId: 101, tabs: [{ tabId: 101, active: true, url: origin + '/workspace' }, { tabId: 202, active: false, url: origin + '/child-voucher' }] };
+      },
+      openTab: async url => ({ tabId: 202, url }),
+      getDiagnostics: async () => ({
+        consoleErrors: [],
+        pageErrors: [],
+        failedRequests: [],
+        networkObservation: { observed: true, inFlightFetchCount: 0, mutatingRequestCount: 0 },
+        performance: {
+          totalTrackedRequests: 9,
+          repeatedEndpoints: [{ method: 'GET', url: `${origin}/api/item`, count: 8, spanMs: 120 }],
+          slowRequests: [{ method: 'GET', url: `${origin}/api/slow`, durationMs: 1450 }],
+        },
+      }),
+    },
+  }, AbortSignal.timeout(5_000));
+
+  const client = new Client({ name: 'm2-test', version: '1.0.0' });
+  const [cPort, sPort] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await task.finish(true); await client.close(); await task.server.close(); });
+  await task.server.connect(sPort);
+  await client.connect(cPort);
+
+  // 1. devtools inject_css blocks HTML/script injection and applies clean CSS + clear_css
+  const badCss = await client.callTool({ name: 'devtools', arguments: { action: 'inject_css', css: 'body{}</style><script>alert(1)</script>' } });
+  assert.equal(badCss.isError, true);
+  assert.match(badCss.content[0].text, /disallowed HTML\/script/);
+
+  const goodCss = await client.callTool({ name: 'devtools', arguments: { action: 'inject_css', styleId: 'polish', css: '.card{padding:16px;color:#0f172a}' } });
+  assert.equal(goodCss.isError, undefined);
+  assert.equal(JSON.parse(goodCss.content[0].text).applied, true);
+  assert.equal(injectedStyles.get('polish'), '.card{padding:16px;color:#0f172a}');
+
+  const clearedCss = await client.callTool({ name: 'devtools', arguments: { action: 'clear_css', styleId: 'polish' } });
+  assert.equal(JSON.parse(clearedCss.content[0].text).cleared, 1);
+
+  // 2. audit() surfaces passive CDP repeatedEndpoints (N+1) and slowRequests inside runtimeContract
+  const auditRes = await client.callTool({ name: 'audit', arguments: {} });
+  assert.equal(auditRes.isError, undefined);
+  const auditJson = JSON.parse(auditRes.content[0].text);
+  assert.equal(auditJson.runtimeContract.repeatedEndpointsCount, 1);
+  assert.equal(auditJson.runtimeContract.repeatedEndpoints[0].count, 8);
+  assert.equal(auditJson.runtimeContract.slowRequestsCount, 1);
+
+  // 3. run({ download }) without downloadDir guides caller to click directly
+  const dlErr = await client.callTool({ name: 'run', arguments: { download: '0-1' } });
+  assert.equal(dlErr.isError, true);
+  assert.match(dlErr.content[0].text, /no downloadDir configured/);
+
+  // 4. clicking target=_blank emits NEW TAB OPENED State Delta AND auto-settles transient busy indicator
+  await client.callTool({ name: 'snapshot', arguments: {} });
+  busyChecks = 0;
+  const clickRes = await client.callTool({ name: 'run', arguments: { actions: [{ op: 'click', id: '0-1' }] } });
+  assert.equal(clickRes.isError, undefined);
+  const clickText = clickRes.content[0].text;
+  assert.match(clickText, /STATE DELTA — NEW TAB OPENED: tabId=202/);
+  assert.match(clickText, /switch back to tabId=101/);
+  assert.equal(busyChecks, 2, 'should automatically re-snapshot once after transient busy clears');
+
+  // 5. browserTargetIdentity source includes SVG icon state & contenteditable value detection
+  const { browserTargetIdentity } = await import('./stagehand/facade/target-identity.js');
+  const src = String(browserTargetIdentity);
+  assert.match(src, /\[icon=filled\]/);
+  assert.match(src, /\[icon=outline\]/);
+  assert.match(src, /\[unpressed\]/);
+  assert.match(src, /isContentEditable/);
+});
+
+test('M4 Browser x Desktop light boundary handoff blocks blind click on native file input and external OS protocol links with actionable hints', async t => {
+  const { createStagehandPairedBrowser } = await import('./stagehand-paired-browser.mjs');
+  const origin = 'http://127.0.0.1:19889';
+  let probeMode = 'file';
+  const page = {
+    url: () => origin + '/handoff',
+    goto: async () => {},
+    waitForLoadState: async () => {},
+    deepLocator: () => ({ click: async () => {} }),
+    evaluate: async (fn, arg) => {
+      const src = String(fn);
+      if (src.includes('externalProtocol')) {
+        return probeMode === 'file'
+          ? { blankHref: null, isFileInput: true, externalProtocol: null }
+          : { blankHref: null, isFileInput: false, externalProtocol: { protocol: 'vscode:', href: 'vscode://file/workspace/app.ts' } };
+      }
+      if (fn.name === 'capturePageStateTelemetryInPage') {
+        return { accessGate: null, alerts: [], dialogs: [], formErrors: [], scrollables: [], layoutShift: { cls: 0, shiftCount: 0 }, hasBusyIndicator: false };
+      }
+      if (fn.name === 'browserTargetIdentity') {
+        if (arg?.op === 'watch') return;
+        if (arg?.paths) return { __withStates: true, identities: { '/html[1]/body[1]/input[1]': 'id-f', '/html[1]/body[1]/a[1]': 'id-a' }, states: {} };
+        return 'ok';
+      }
+      return origin + '/handoff';
+    },
+    snapshot: async () => ({
+      xpathMap: { '0-1': '/html[1]/body[1]/input[1]', '0-2': '/html[1]/body[1]/a[1]' },
+      urlMap: {},
+      formattedTree: '[0-1] button Choose File\n[0-2] link Open in VS Code',
+    }),
+    sendCDP: async () => ({}),
+  };
+
+  const task = createStagehandPairedBrowser({
+    origins: [origin],
+    startUrl: origin + '/handoff',
+    testSession: { page, finish: async () => ({ status: 'closed' }) },
+  }, AbortSignal.timeout(5_000));
+  const client = new Client({ name: 'm4-boundary-test', version: '1.0.0' });
+  const [cPort, sPort] = InMemoryTransport.createLinkedPair();
+  t.after(async () => { await task.finish(true); await client.close(); await task.server.close(); });
+  await task.server.connect(sPort);
+  await client.connect(cPort);
+
+  await client.callTool({ name: 'snapshot', arguments: {} });
+  probeMode = 'file';
+  const fileErr = await client.callTool({ name: 'run', arguments: { actions: [{ op: 'click', id: '0-1' }] } });
+  assert.equal(fileErr.isError, true);
+  assert.match(fileErr.content[0].text, /OS_BOUNDARY_HANDOFF/);
+  assert.match(fileErr.content[0].text, /op:"upload"/);
+  assert.match(fileErr.content[0].text, /desktop_inspect\/desktop_act/);
+
+  await client.callTool({ name: 'snapshot', arguments: {} });
+  probeMode = 'protocol';
+  const protoErr = await client.callTool({ name: 'run', arguments: { actions: [{ op: 'click', id: '0-2' }] } });
+  assert.equal(protoErr.isError, true);
+  assert.match(protoErr.content[0].text, /EXTERNAL_PROTOCOL_HANDOFF/);
+  assert.match(protoErr.content[0].text, /vscode:/);
+  assert.match(protoErr.content[0].text, /desktop_inspect\/desktop_act/);
+});

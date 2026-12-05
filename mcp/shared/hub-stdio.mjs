@@ -75,7 +75,7 @@ export function parseStructuredPayload(res) {
   return null;
 }
 
-export function createStdioMcpChild(entryPath, { hubVersion = '0.1.101', onExit, onNotification, env = process.env } = {}) {
+export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit, onNotification, env = process.env } = {}) {
   const child = spawn(process.execPath, [entryPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,

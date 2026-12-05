@@ -588,6 +588,8 @@ export function createStagehandPairedBrowser(config, signal) {
     if (report?.url) setPostUrl(report.url);
     const diag = activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null;
     if (diag) {
+      const repeatedEndpoints = Array.isArray(diag.performance?.repeatedEndpoints) ? diag.performance.repeatedEndpoints : [];
+      const slowRequests = Array.isArray(diag.performance?.slowRequests) ? diag.performance.slowRequests : [];
       report.runtimeContract = {
         failedRequestsCount: Array.isArray(diag.failedRequests) ? diag.failedRequests.length : 0,
         failedRequests: Array.isArray(diag.failedRequests) ? diag.failedRequests.slice(-8) : [],
@@ -597,6 +599,10 @@ export function createStagehandPairedBrowser(config, signal) {
         consoleErrors: Array.isArray(diag.consoleErrors) ? diag.consoleErrors.slice(-5) : [],
         clsScore: report?.summary?.clsScore ?? 0,
         clsShiftCount: report?.summary?.clsShiftCount ?? 0,
+        repeatedEndpointsCount: repeatedEndpoints.length,
+        ...(repeatedEndpoints.length > 0 ? { repeatedEndpoints: repeatedEndpoints.slice(0, 6) } : {}),
+        slowRequestsCount: slowRequests.length,
+        ...(slowRequests.length > 0 ? { slowRequests: slowRequests.slice(0, 5) } : {}),
       };
     }
     toolTimings.push({
@@ -868,6 +874,7 @@ export function createStagehandPairedBrowser(config, signal) {
       url,
       formattedTree: gatePrefix + stateDeltaPrefix + formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap, batchIdentities, controlStatesById),
       ms: Math.round(performance.now() - t0),
+      hasBusyIndicator: Boolean(rawTelemetry?.hasBusyIndicator),
     };
   }
 
@@ -1000,8 +1007,11 @@ export function createStagehandPairedBrowser(config, signal) {
       throw new Error('PRE_DISPATCH_REJECTED (0 actions dispatched): Provide exactly one of url, follow, download, history, wait, tab, dialog or actions (or pair wait with one of url/follow/history/actions).');
     }
     if (download !== undefined) {
+      if (!config.exportDownloadLinks) {
+        throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): This task has no downloadDir configured; click the download link directly via run({actions:[{op:"click", id:...}]}) and verify the download in diagnostics().');
+      }
       const id = normalizeSnapshotId(download);
-      const target = config.exportDownloadLinks && await resolvePairedDownload(page, latest, id, preUrl);
+      const target = await resolvePairedDownload(page, latest, id, preUrl);
       const xpath = target && targetXPath(target.xpath);
       const expected = xpath && latest.identities?.[xpath];
       if (!expected || await page.evaluate(browserTargetIdentity, { op: 'check', xpath, expected }) !== 'ok') throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Export requires an observed same-origin download link and an explicit downloadDir.');
@@ -1099,6 +1109,7 @@ export function createStagehandPairedBrowser(config, signal) {
     let executed = 0;
     let navigationWaitMs = 0;
     let navigatedMidBatch = false;
+    const openedTabNotes = [];
     // "keys" 不针对任何元素，只往当前焦点派发按键，因此不需要快照 ID，先于 XPath 解析分流处理。
     if (actions.every(a => a.op === 'keys')) {
       for (const action of actions) {
@@ -1211,14 +1222,44 @@ export function createStagehandPairedBrowser(config, signal) {
       const target = page.deepLocator('xpath=' + xpath);
       const expectLink = action.op === 'click' && isPageLink(link, startPageUrl, config.origins)
         && Boolean(await readCurrentPageLink(page, xpath).catch(() => null));
-      const blankHref = action.op === 'click' ? await page.evaluate(xp => {
+      const clickProbeRaw = action.op === 'click' ? await page.evaluate(xp => {
         const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-        const a = el?.nodeType === 1 ? el.closest('a[target="_blank"][href]') : null;
-        return a?.href || null;
+        if (!el || el.nodeType !== 1) return null;
+        const isFileInput = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file';
+        const blankAnchor = el.closest('a[target="_blank"][href]');
+        const anyAnchor = blankAnchor || el.closest('a[href]');
+        let externalProtocol = null;
+        if (anyAnchor) {
+          const rawHref = (anyAnchor.getAttribute('href') || '').trim();
+          const protoMatch = /^([a-z][a-z0-9+.-]*):/i.exec(rawHref);
+          if (protoMatch) {
+            const proto = protoMatch[1].toLowerCase();
+            if (!['http', 'https', 'javascript', 'blob', 'data', 'about'].includes(proto)) {
+              externalProtocol = { protocol: `${proto}:`, href: rawHref.slice(0, 200) };
+            }
+          }
+        }
+        return {
+          blankHref: blankAnchor?.href || null,
+          isFileInput,
+          externalProtocol,
+        };
       }, xpath).catch(() => null) : null;
-      const beforeTabsCount = blankHref && activeSession?.listTabs
-        ? (await activeSession.listTabs().catch(() => ({ tabs: [] }))).tabs.length
-        : 0;
+      const blankHref = typeof clickProbeRaw === 'string' ? clickProbeRaw : (clickProbeRaw?.blankHref || null);
+      if (clickProbeRaw && typeof clickProbeRaw === 'object') {
+        if (clickProbeRaw.isFileInput) {
+          throw new Error(`OS_BOUNDARY_HANDOFF (${executed} actions dispatched): Target "${action.id}" is a native <input type="file">. Do NOT click it (clicking opens an OS file dialog outside DOM); use run({actions:[{op:"upload", id:"${action.id}", files:["/abs/path"]}]}) instead. If a custom widget requires an OS-level dialog, hand off to desktop_inspect/desktop_act or human.`);
+        }
+        if (clickProbeRaw.externalProtocol) {
+          throw new Error(`EXTERNAL_PROTOCOL_HANDOFF (${executed} actions dispatched): Target "${action.id}" opens native OS protocol "${clickProbeRaw.externalProtocol.protocol}" (${clickProbeRaw.externalProtocol.href}), which triggers an OS app launcher outside browser DOM. Do not click blindly; handle via desktop_inspect/desktop_act or return completed: false for human handoff.`);
+        }
+      }
+      const beforeTabsRes = blankHref && activeSession?.listTabs
+        ? await activeSession.listTabs().catch(() => ({ tabs: [] }))
+        : null;
+      const beforeTabsCount = beforeTabsRes?.tabs?.length ?? 0;
+      const beforeTabIds = beforeTabsRes ? new Set(beforeTabsRes.tabs.map(t => t.tabId)) : null;
+      const originTabId = beforeTabsRes?.activeTabId ?? beforeTabsRes?.tabs?.find(t => t.active)?.tabId ?? null;
       if (config.guideMode === 'narrate') {
         narrateStepSeq += 1;
         await narratePairedAction(page, xpath, action, narrateStepSeq);
@@ -1252,13 +1293,20 @@ export function createStagehandPairedBrowser(config, signal) {
       }
       if (blankHref && activeSession?.openTab && activeSession?.listTabs) {
         await new Promise(r => setTimeout(r, 150));
-        const afterTabs = await activeSession.listTabs().catch(() => ({ tabs: [] }));
+        let afterTabs = await activeSession.listTabs().catch(() => ({ tabs: [] }));
         if (afterTabs.tabs.length <= beforeTabsCount) {
           try {
             assertAllowedPage(blankHref, config.origins);
             await activeSession.openTab(blankHref);
             await new Promise(r => setTimeout(r, 250));
+            afterTabs = await activeSession.listTabs().catch(() => afterTabs);
           } catch {}
+        }
+        const newlyOpened = (afterTabs.tabs || []).filter(t => beforeTabIds && !beforeTabIds.has(t.tabId));
+        const newest = newlyOpened[newlyOpened.length - 1];
+        if (newest?.tabId) {
+          const backHint = originTabId ? `, then switch back to tabId=${originTabId}` : '';
+          openedTabNotes.push(`[STATE DELTA — NEW TAB OPENED: tabId=${newest.tabId} url=${newest.url || blankHref} — inspect with run({tab:{action:"switch", tabId:${newest.tabId}}})${backHint}.]\n`);
         }
       }
       if (action.op === 'scroll') {
@@ -1283,20 +1331,42 @@ export function createStagehandPairedBrowser(config, signal) {
         break;
       }
     }
+    const hasInteractiveTrigger = executed > 0 && !navigatedMidBatch && actions.some(a =>
+      ['click', 'dblclick', 'select', 'drag'].includes(a.op)
+      || (a.op === 'press' && /^(?:enter|return|space| )$/i.test(String(a.key || '').trim())),
+    );
     if (wait !== undefined) {
       await executeWaitCondition(page, wait);
-    } else if (executed > 0 && !navigatedMidBatch) {
-      const hasInteractiveTrigger = actions.some(a =>
-        ['click', 'dblclick', 'select', 'drag'].includes(a.op)
-        || (a.op === 'press' && /^(?:enter|return|space| )$/i.test(String(a.key || '').trim())),
-      );
-      if (hasInteractiveTrigger) {
-        await waitForPostActionQuiescence();
-      }
+    } else if (hasInteractiveTrigger) {
+      await waitForPostActionQuiescence();
     }
-    const snap = await takeSnapshot(page);
+    let snap = await takeSnapshot(page);
+    // 零延迟税的瞬态 Busy 自动收敛：仅当快照实测页面正显示可见 [aria-busy="true"] 或 [role="progressbar"]
+    // （如乐观提交/异步加载按钮）时才短暂等待其稳定（上限 500ms）并刷新快照；常规静态页面 0ms 额外开销。
+    if (wait === undefined && hasInteractiveTrigger && snap.hasBusyIndicator) {
+      const busyDeadline = Date.now() + 500;
+      while (Date.now() < busyDeadline) {
+        signal.throwIfAborted();
+        await delay(85, undefined, { signal }).catch(() => {});
+        const stillBusy = await page.evaluate(() => {
+          const nodes = document.querySelectorAll('[aria-busy="true"], [role="progressbar"]');
+          for (const el of nodes) {
+            const st = window.getComputedStyle(el);
+            if (st.display === 'none' || st.visibility === 'hidden' || Number(st.opacity) === 0) continue;
+            const r = el.getBoundingClientRect();
+            if (r.width >= 4 && r.height >= 4) return true;
+          }
+          return false;
+        }).catch(() => false);
+        const diag = activeSession?.getDiagnostics ? await activeSession.getDiagnostics().catch(() => null) : null;
+        const inFlight = Number(diag?.networkObservation?.inFlightFetchCount || 0);
+        if (!stillBusy && inFlight <= 0) break;
+      }
+      snap = await takeSnapshot(page);
+    }
     setPostUrl(snap.url);
     const sideEvents = await formatRecentSideEvents();
+    const tabDeltaPrefix = openedTabNotes.join('');
     toolTimings.push({
       tool: 'run',
       mode: wait ? 'actions+wait' : 'actions',
@@ -1307,7 +1377,7 @@ export function createStagehandPairedBrowser(config, signal) {
       navigationWaitMs,
     });
     const note = navigatedMidBatch ? ` (stopped early after navigation to ${snap.url})` : '';
-    return text(`${budgetWarningPrefix()}${sideEvents}Executed ${executed}/${actions.length} action(s)${note}${wait ? ' + wait satisfied' : ''}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
+    return text(`${budgetWarningPrefix()}${tabDeltaPrefix}${sideEvents}Executed ${executed}/${actions.length} action(s)${note}${wait ? ' + wait satisfied' : ''}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
   }, 'run'));
 
   registerPairedGuideTool({

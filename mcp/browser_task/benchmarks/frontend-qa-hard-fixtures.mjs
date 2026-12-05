@@ -7,6 +7,7 @@ import { deflateSync } from 'node:zlib';
 import { startFrontendWorkFixtures } from './frontend-work-fixtures.mjs';
 import { startFrontendQaSpaFixtures } from './frontend-qa-spa-fixtures.mjs';
 import { startFrontendQaWave2Fixtures } from './frontend-qa-wave2-fixtures.mjs';
+import { startFrontendQaWave3Fixtures } from './frontend-qa-wave3-fixtures.mjs';
 
 /**
  * 纯 node:zlib PNG 绘制工具（零外部依赖），用于生成高难 Design-to-Web 视觉找茬的多区块参考设计稿。
@@ -1628,19 +1629,22 @@ export async function startFrontendQaHardFixtures() {
  * 与 `/fsp/*`（frontend-qa-spa），支持混跑 `FE*` + `FH*` + `FSP*` 共享单一 `{{FIXTURE_ORIGIN}}`。
  */
 export async function startCompositeFrontendFixtures() {
-  const [fw, fqa, fsp, fw2] = await Promise.all([
+  const [fw, fqa, fsp, fw2, fw3] = await Promise.all([
     startFrontendWorkFixtures(),
     startFrontendQaHardFixtures(),
     startFrontendQaSpaFixtures(),
     startFrontendQaWave2Fixtures(),
+    startFrontendQaWave3Fixtures(),
   ]);
   const proxy = createServer(async (req, res) => {
     const rawUrl = req.url || '/';
-    const targetOrigin = rawUrl.startsWith('/fw2/') || rawUrl.startsWith('/api/fw2/')
-      ? fw2.origin
-      : (rawUrl.startsWith('/fsp/') || rawUrl.startsWith('/api/fsp/')
-        ? fsp.origin
-        : (rawUrl.startsWith('/fqa/') || rawUrl.startsWith('/api/fqa/') ? fqa.origin : fw.origin));
+    const targetOrigin = rawUrl.startsWith('/fw3/') || rawUrl.startsWith('/api/fw3/')
+      ? fw3.origin
+      : (rawUrl.startsWith('/fw2/') || rawUrl.startsWith('/api/fw2/')
+        ? fw2.origin
+        : (rawUrl.startsWith('/fsp/') || rawUrl.startsWith('/api/fsp/')
+          ? fsp.origin
+          : (rawUrl.startsWith('/fqa/') || rawUrl.startsWith('/api/fqa/') ? fqa.origin : fw.origin)));
     try {
       const method = (req.method || 'GET').toUpperCase();
       let reqBody;
@@ -1679,10 +1683,10 @@ export async function startCompositeFrontendFixtures() {
       ...fqa.mockups,
       ...fsp.mockups,
     },
-    routes: [...fw.routes, ...fqa.routes, ...fsp.routes, ...fw2.routes],
+    routes: [...fw.routes, ...fqa.routes, ...fsp.routes, ...fw2.routes, ...fw3.routes],
     close: async () => {
       await new Promise(resolve => proxy.close(resolve));
-      await Promise.all([fw.close(), fqa.close(), fsp.close(), fw2.close()]);
+      await Promise.all([fw.close(), fqa.close(), fsp.close(), fw2.close(), fw3.close()]);
     },
   };
 }

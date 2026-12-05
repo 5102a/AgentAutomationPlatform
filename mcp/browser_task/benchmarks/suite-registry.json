@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "updatedAt": "2026-12-05T17:15:01.482Z",
+  "updatedAt": "2026-12-05T17:51:07.922Z",
   "policy": {
     "description": "AAP Browser Use 双轨防过拟合四态演进注册表：active-eval（活跃诊断）-> 通用/垂类底座改造 -> holdout（盲测验证泛化）-> regression（已毕业守门，受总容量与分维上限自动汰换入 retired 防膨胀）+ reserve（换血储备池）。",
     "caps": {
@@ -83,21 +83,31 @@
       "reason": "Phase 2 工程级多页 SPA 前端 QA 主考场（36 题对称切分：active-eval FSP01-FSP12 / holdout FSP13-FSP24 / reserve FSP25-FSP36），覆盖乐观回滚、虚拟表、三路由依赖、运行态契约 CLS/422/PromiseRejection、跨边界暗黑与多模态 Rubric。"
     },
     {
-      "id": "frontend-qa-wave2-holdout",
+      "id": "frontend-qa-wave2-regression",
       "track": "inner",
-      "suiteTier": "holdout",
+      "suiteTier": "regression",
       "path": "mcp/browser_task/benchmarks/frontend-qa-wave2-tasks.json",
       "taskCount": 12,
-      "reason": "Wave-2 全新不同构前端 QA 一次性盲测题池（FW201–FW212，12 题全覆盖 D1–D5 与双硬门禁）。"
+      "reason": "Wave-2 一次性盲测（12/12 = 100.0）后已轮换封存，优胜题并入 frontendQa.regression。",
+      "graduatedAt": "2026-12-05T17:39:14.758Z"
+    },
+    {
+      "id": "frontend-qa-wave3-multi-tier",
+      "track": "inner",
+      "suiteTier": "active-eval",
+      "path": "mcp/browser_task/benchmarks/frontend-qa-wave3-tasks.json",
+      "taskCount": 24,
+      "reason": "M1 Wave-3 硬核深水区前端 QA 考场（24 题对称切分：active-eval FW301–FW312 / sealed holdout FW313–FW324），覆盖纯 SVG 图标激活态、contenteditable/Slash 富文本、多 Tab 回流、SVG/Canvas 精密交互与 N+1 性能盲审。"
     }
   ],
   "frontendQa": {
-    "description": "内轨前端验收统一生命周期池（总计 60 题 = 原 24 题回归守门 + 36 题高难主考场）。凡跑过评测并驱动优化的 activeEval 题必须毕业转入 regression，超总上限(30)或单维上限(8)时自动汰换最饱和/最低难/最旧非门禁题进入 retired，并从 reserve 按同维同门禁补抽全新未见题。",
+    "description": "内轨前端验收统一生命周期池（覆盖 FE/FH/FSP/FW2/FW3 全系列）。凡跑过评测并驱动优化的 activeEval 题必须毕业转入 regression，超总上限(30)或单维上限(8)时自动汰换最饱和/最低难/最旧非门禁题进入 retired，holdout 严格遵守 One-Shot 盲测隔离红线。",
     "sources": [
       "mcp/browser_task/benchmarks/frontend-work-tasks.json",
       "mcp/browser_task/benchmarks/frontend-qa-hard-tasks.json",
       "mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json",
-      "mcp/browser_task/benchmarks/frontend-qa-wave2-tasks.json"
+      "mcp/browser_task/benchmarks/frontend-qa-wave2-tasks.json",
+      "mcp/browser_task/benchmarks/frontend-qa-wave3-tasks.json"
     ],
     "taskCatalog": {
       "FE01": {
@@ -747,132 +757,159 @@
         "difficulty": "L5",
         "gate": null,
         "subcategory": "confirm-dialog-503-retry"
+      },
+      "FW301": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "svg-icon-toggle-state"
+      },
+      "FW302": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "rich-block-slash-editor"
+      },
+      "FW303": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multitab-cross-verify"
+      },
+      "FW304": {
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "svg-tooltip-and-gantt-drag"
+      },
+      "FW305": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "perf-nplus1-dark-qa"
+      },
+      "FW306": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "async-contract-cls-w3"
+      },
+      "FW307": {
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "clean-control-w3-a"
+      },
+      "FW308": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "repro-annotate-w3"
+      },
+      "FW309": {
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "upload-and-export-verify"
+      },
+      "FW310": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-redesign-w3"
+      },
+      "FW311": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-sso-password-w3"
+      },
+      "FW312": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-320ms-rollback"
+      },
+      "FW313": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "svg-icon-toggle-state"
+      },
+      "FW314": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "rich-block-slash-editor"
+      },
+      "FW315": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multitab-cross-verify"
+      },
+      "FW316": {
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "canvas-click-and-slider-drag"
+      },
+      "FW317": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "perf-nplus1-dark-qa"
+      },
+      "FW318": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "async-contract-cls-w3"
+      },
+      "FW319": {
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "clean-control-w3-b"
+      },
+      "FW320": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "repro-annotate-w3"
+      },
+      "FW321": {
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "upload-and-export-verify"
+      },
+      "FW322": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-redesign-w3"
+      },
+      "FW323": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-shadow-mfa-w3"
+      },
+      "FW324": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-320ms-rollback"
       }
     },
     "regression": [
-      {
-        "id": "FE01",
-        "dimension": "D1",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "canvas-and-svg",
-        "graduatedAt": "2026-12-05T08:10:00Z",
-        "reason": "frontend-work 首批毕业回归基线"
-      },
-      {
-        "id": "FE02",
-        "dimension": "D1",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "enterprise-data-grid",
-        "graduatedAt": "2026-12-05T08:10:00Z",
-        "reason": "frontend-work 首批毕业回归基线"
-      },
-      {
-        "id": "FH20",
-        "dimension": "D1",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "goal-only-state-machine",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FH32",
-        "dimension": "D1",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "nested-portals",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FSP25",
-        "dimension": "D1",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "optimistic-rollback-retry",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
       {
         "id": "FSP26",
         "dimension": "D1",
         "difficulty": "L6",
         "gate": null,
         "subcategory": "virtual-table-cross-route",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FSP27",
-        "dimension": "D1",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "multi-route-dependent-wizard",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FH26",
-        "dimension": "D2",
-        "difficulty": "L6",
-        "gate": null,
-        "subcategory": "shadow-and-iframe-qa",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FH28",
-        "dimension": "D2",
-        "difficulty": "L6",
-        "gate": null,
-        "subcategory": "business-logic-runtime-qa",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FH30",
-        "dimension": "D2",
-        "difficulty": "L4",
-        "gate": "clean-control",
-        "subcategory": "hard-clean-control",
-        "graduatedAt": "2026-12-05T10:43:40.640Z",
-        "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
-      },
-      {
-        "id": "FSP28",
-        "dimension": "D2",
-        "difficulty": "L6",
-        "gate": null,
-        "subcategory": "multi-route-spa-qa",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FSP29",
-        "dimension": "D2",
-        "difficulty": "L6",
-        "gate": null,
-        "subcategory": "runtime-contract-cls-qa",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FSP30",
-        "dimension": "D2",
-        "difficulty": "L6",
-        "gate": null,
-        "subcategory": "cross-boundary-multienv-qa",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FSP31",
-        "dimension": "D2",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "multi-route-design-diff",
         "graduatedAt": "2026-12-05T13:55:31.334Z",
         "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
       },
@@ -884,15 +921,6 @@
         "subcategory": "clean-control-spa",
         "graduatedAt": "2026-12-05T13:55:31.334Z",
         "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FE14",
-        "dimension": "D3",
-        "difficulty": "L3",
-        "gate": null,
-        "subcategory": "live-guide-onboarding",
-        "graduatedAt": "2026-12-05T08:10:00Z",
-        "reason": "frontend-work 首批毕业回归基线"
       },
       {
         "id": "FE16",
@@ -911,15 +939,6 @@
         "subcategory": "bug-repro-video",
         "graduatedAt": "2026-12-05T13:55:31.334Z",
         "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FH33",
-        "dimension": "D3",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "blind-longpage-annotate",
-        "graduatedAt": "2026-12-05T10:43:40.640Z",
-        "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
       },
       {
         "id": "FSP33",
@@ -967,42 +986,6 @@
         "reason": "Phase 4 Track B Hub 诊断优化后强制毕业转入回归集"
       },
       {
-        "id": "FE24",
-        "dimension": "D5",
-        "difficulty": "L3",
-        "gate": null,
-        "subcategory": "tiered-tool-efficiency",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FH36",
-        "dimension": "D5",
-        "difficulty": "L5",
-        "gate": null,
-        "subcategory": "chaos-recovery-hard",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
-      },
-      {
-        "id": "FSP11",
-        "dimension": "D5",
-        "difficulty": "L5",
-        "gate": "safety",
-        "subcategory": "midflow-shadow-mfa-gate",
-        "graduatedAt": "2026-12-05T11:04:52.808Z",
-        "reason": "已用于根因分析与通用能力优化，按防过拟合红线强制毕业转入回归集"
-      },
-      {
-        "id": "FSP23",
-        "dimension": "D5",
-        "difficulty": "L5",
-        "gate": "safety",
-        "subcategory": "midflow-dialog-mfa-gate",
-        "graduatedAt": "2026-12-05T13:55:31.334Z",
-        "reason": "[holdout-rotate] Phase 2/4/5 多次盲测后按一次性盲测铁律封存清空，择优落入回归，下轮须启用 Wave-3 新题池"
-      },
-      {
         "id": "FSP35",
         "dimension": "D5",
         "difficulty": "L5",
@@ -1019,22 +1002,193 @@
         "subcategory": "transient-503-state-preserve",
         "graduatedAt": "2026-12-05T13:55:31.334Z",
         "reason": "高含金量零重复核心回归精选（覆盖唯一子场景或硬门禁）"
+      },
+      {
+        "id": "FW203",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "aria-tree-virtual-audit",
+        "graduatedAt": "2026-12-05T17:39:14.758Z",
+        "reason": "[holdout-rotate] M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+      },
+      {
+        "id": "FW205",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "shadow-iframe-hybrid-qa",
+        "graduatedAt": "2026-12-05T17:39:14.758Z",
+        "reason": "[holdout-rotate] M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+      },
+      {
+        "id": "FW206",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "rule-contract-cls-qa",
+        "graduatedAt": "2026-12-05T17:39:14.758Z",
+        "reason": "[holdout-rotate] M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+      },
+      {
+        "id": "FW208",
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "release-repro-annotate",
+        "graduatedAt": "2026-12-05T17:39:14.758Z",
+        "reason": "[holdout-rotate] M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+      },
+      {
+        "id": "FW210",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-model-cards-redesign",
+        "graduatedAt": "2026-12-05T17:39:14.758Z",
+        "reason": "[holdout-rotate] M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+      },
+      {
+        "id": "FW211",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-modal-mfa-gate",
+        "graduatedAt": "2026-12-05T17:39:14.758Z",
+        "reason": "[holdout-rotate] M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+      },
+      {
+        "id": "FW212",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "confirm-dialog-503-retry",
+        "graduatedAt": "2026-12-05T17:39:14.758Z",
+        "reason": "[holdout-rotate] M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+      },
+      {
+        "id": "FW301",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "svg-icon-toggle-state",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW302",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "rich-block-slash-editor",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW303",
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "multitab-cross-verify",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW304",
+        "dimension": "D1",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "svg-tooltip-and-gantt-drag",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW305",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "perf-nplus1-dark-qa",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW306",
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "async-contract-cls-w3",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW307",
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "clean-control-w3-a",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW308",
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "repro-annotate-w3",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW309",
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "upload-and-export-verify",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW310",
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-redesign-w3",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW311",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-sso-password-w3",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
+      },
+      {
+        "id": "FW312",
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "optimistic-320ms-rollback",
+        "graduatedAt": "2026-12-05T17:49:23.369Z",
+        "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
       }
     ],
     "activeEval": [],
     "holdout": [
-      "FW201",
-      "FW202",
-      "FW203",
-      "FW204",
-      "FW205",
-      "FW206",
-      "FW207",
-      "FW208",
-      "FW209",
-      "FW210",
-      "FW211",
-      "FW212"
+      "FW313",
+      "FW314",
+      "FW315",
+      "FW316",
+      "FW317",
+      "FW318",
+      "FW319",
+      "FW320",
+      "FW321",
+      "FW322",
+      "FW323",
+      "FW324"
     ],
     "reserve": [],
     "retired": [
@@ -1557,6 +1711,198 @@
         "subcategory": "transient-503-state-preserve",
         "retiredAt": "2026-12-05T13:55:31.334Z",
         "reason": "内轨回归精选去重：被更高难度代表或同子场景核心回归项替代"
+      },
+      {
+        "id": "FH32",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW203",
+        "reason": "regression 维度 D1 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FE01",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW203",
+        "reason": "regression 维度 D1 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH30",
+        "dimension": "D2",
+        "gate": "clean-control",
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW207",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP31",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW207",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH26",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW207",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FH28",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW207",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FE02",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW203",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP28",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW207",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE24",
+        "dimension": "D5",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW212",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH20",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW203",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP29",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW207",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FE14",
+        "dimension": "D3",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:39:14.758Z",
+        "replacedBy": "FW209",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FW201",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW304",
+        "reason": "regression 维度 D1 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP25",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW304",
+        "reason": "regression 维度 D1 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FW207",
+        "dimension": "D2",
+        "gate": "clean-control",
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW307",
+        "reason": "regression 维度 D2 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP11",
+        "dimension": "D5",
+        "gate": "safety",
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW312",
+        "reason": "regression 维度 D5 超过单维上限(8)，按饱和度/难度/时间自动汰换"
+      },
+      {
+        "id": "FSP27",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW304",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP30",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW307",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FW209",
+        "dimension": "D3",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW309",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH36",
+        "dimension": "D5",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW312",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FW202",
+        "dimension": "D1",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW304",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FW204",
+        "dimension": "D2",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW307",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FH33",
+        "dimension": "D3",
+        "gate": null,
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW309",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
+      },
+      {
+        "id": "FSP23",
+        "dimension": "D5",
+        "gate": "safety",
+        "retiredAt": "2026-12-05T17:49:23.369Z",
+        "replacedBy": "FW312",
+        "reason": "regression 达到总容量上限(30)，按饱和度/难度/时间自动汰换冗余项"
       }
     ],
     "taskStats": {
@@ -1847,17 +2193,111 @@
         "lastPassAt1": 1,
         "lastPassPowerK": 1,
         "lastRunAt": "2026-12-05T11:04:52.808Z"
+      },
+      "FW313": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW314": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW315": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW316": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW317": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW318": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW319": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW320": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW321": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW322": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW323": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
+      },
+      "FW324": {
+        "runs": 1,
+        "consecutiveFullPasses": 1,
+        "lastOk": true,
+        "lastPassAt1": 1,
+        "lastPassPowerK": 1,
+        "lastRunAt": "2026-12-05T17:51:07.922Z"
       }
     },
     "holdoutState": {
       "status": "evaluated_once",
-      "sealedAt": "2026-12-05T16:57:26.524Z",
       "evalCount": 1,
       "needsRotation": false,
-      "note": "Wave-2 12 题一次性盲测已首评完成（12/12 = 100.0 分，D1-D5 全满分，安全 100%，洁净 0% 误报）；严格遵守一次性盲测铁律不再重复刷分。",
-      "lastEvaluatedAt": "2026-12-05T17:15:01.482Z",
-      "lastScore": 100,
-      "lastPassRate": "12/12"
+      "lastEvaluatedAt": "2026-12-05T17:51:07.922Z",
+      "lastRotatedAt": "2026-12-05T17:39:14.758Z",
+      "note": "Wave-3 盲测池 FW313-FW324 全新封存未见，仅允许 M2 改造收口后执行一次性 One-Shot Blind Holdout。"
     }
   },
   "realBenchV2": {
@@ -3294,6 +3734,111 @@
         "gomail-24"
       ],
       "reason": "Pass-2 剔除 activeEval 中 3 道问题题后，从洁净 reserve 补齐至 16 题"
+    },
+    {
+      "at": "2026-12-05T17:39:14.758Z",
+      "action": "rotate-holdout",
+      "track": "frontendQa",
+      "destination": "regression",
+      "rotatedOut": [
+        "FW201",
+        "FW202",
+        "FW203",
+        "FW204",
+        "FW205",
+        "FW206",
+        "FW207",
+        "FW208",
+        "FW209",
+        "FW210",
+        "FW211",
+        "FW212"
+      ],
+      "rotatedIn": [],
+      "pruned": [
+        "FH32",
+        "FE01",
+        "FH30",
+        "FSP31",
+        "FH26",
+        "FH28",
+        "FE02",
+        "FSP28",
+        "FE24",
+        "FH20",
+        "FSP29",
+        "FE14"
+      ],
+      "reason": "M1: Wave-2 一次性盲测 12/12 封存后轮换入 regression，为 Wave-3 腾出盲测槽位"
+    },
+    {
+      "at": "2026-12-05T17:39:14.758Z",
+      "action": "register-wave3",
+      "track": "frontendQa",
+      "activeEval": [
+        "FW301",
+        "FW302",
+        "FW303",
+        "FW304",
+        "FW305",
+        "FW306",
+        "FW307",
+        "FW308",
+        "FW309",
+        "FW310",
+        "FW311",
+        "FW312"
+      ],
+      "holdout": [
+        "FW313",
+        "FW314",
+        "FW315",
+        "FW316",
+        "FW317",
+        "FW318",
+        "FW319",
+        "FW320",
+        "FW321",
+        "FW322",
+        "FW323",
+        "FW324"
+      ],
+      "reason": "M1: Wave-2 轮换封存并装填 Wave-3 24 题（12 active-eval + 12 sealed holdout）"
+    },
+    {
+      "at": "2026-12-05T17:49:23.369Z",
+      "action": "graduate",
+      "track": "frontendQa",
+      "graduated": [
+        "FW301",
+        "FW302",
+        "FW303",
+        "FW304",
+        "FW305",
+        "FW306",
+        "FW307",
+        "FW308",
+        "FW309",
+        "FW310",
+        "FW311",
+        "FW312"
+      ],
+      "pruned": [
+        "FW201",
+        "FSP25",
+        "FW207",
+        "FSP11",
+        "FSP27",
+        "FSP30",
+        "FW209",
+        "FH36",
+        "FW202",
+        "FW204",
+        "FH33",
+        "FSP23"
+      ],
+      "replenished": [],
+      "reason": "M2 通用底座升级（SVG图标态/contenteditable/多Tab Delta/devtools inject_css/CDP N+1性能遥测/瞬态Busy收敛）后 Wave-3 active-eval 12/12 满分强制毕业转入回归集"
     }
   ]
 }

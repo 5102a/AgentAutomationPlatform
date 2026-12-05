@@ -365,6 +365,16 @@ export function capturePageStateTelemetryInPage() {
     if (formErrors.length >= 3) break;
   }
 
+  let hasBusyIndicator = false;
+  for (const el of allEls) {
+    const busy = el.getAttribute?.('aria-busy') === 'true'
+      || (el.getAttribute?.('role') || '').toLowerCase() === 'progressbar';
+    if (busy && isVis(el)) {
+      hasBusyIndicator = true;
+      break;
+    }
+  }
+
   return {
     accessGate,
     alerts,
@@ -372,6 +382,7 @@ export function capturePageStateTelemetryInPage() {
     formErrors,
     scrollables: scrollables.slice(0, 3),
     layoutShift,
+    hasBusyIndicator,
   };
 }
 

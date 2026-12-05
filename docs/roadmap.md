@@ -46,13 +46,13 @@ AAP 聚焦 **Personal Agent 物理外骨骼** 定位：空闲态零常驻后台�
 | **Computer Use（轻量补充：原生桌面控制）** | [mcp/computer_use/](../mcp/computer_use/mcp.json)（macOS Rust Helper / Windows C# Helper、65 题原生 Benchmark、焦点锁与敏感窗口护栏） | `pnpm run test:computer-mcp` |
 | **极简本机 CLI 与统一热更新** | [src/cli/index.ts](../src/cli/index.ts)（`mcp` / `doctor` / `update` / `recipe` / `trace` / `version`）与 [scripts/aap-bundle.mjs](../scripts/aap-bundle.mjs) | `pnpm test`、`pnpm run check:harness` |
 
-## 三、下阶段演进方向（M1–M4 里程碑 · 依宪章收敛）
+## 三、M1–M4 阶段演进验收状态（已收口至 `v0.1.102`）
 
-下阶段高 ROI 事项严格按上述宪章、Bitter Lesson 试金石与 [Browser Use 评测协议 v1.3](browser-eval-protocol.md) 防过拟合飞轮推进，分四个里程碑收口：
+本轮演进严格按上述宪章、Bitter Lesson 试金石与 [Browser Use 评测协议 v1.3](browser-eval-protocol.md) 防过拟合飞轮，全部四个里程碑已落地并通过实机验真：
 
-| 里程碑 | 核心目标 | 关键交付与验收口径 |
+| 里程碑 | 状态 | 核心落地与实机验收回执 |
 | --- | --- | --- |
-| **M1：封板与硬核建池** | 稳落 `v0.1.101` 基线并打破浅题饱和区 | 发版 `v0.1.101`（CDP 零远端写边界 + Loop Guard + 静态前缀 KV Cache + 透明 Browser Recipe Fast-Path + 表单校验/虚拟表感知）；归档 Wave-2 盲测并新建 **Wave-3（12 `active-eval` + 12 `holdout`）** 深水区题池，聚类 REAL Bench 残余短板。 |
-| **M2：深水区感知与交互** | State over Action 底层升级（不增工具数） | 图标/SVG 激活态语义化、富文本/块级编辑器原生通道、多 Tab 新开 State Delta 与乐观回滚收敛、Canvas 局部标尺与 N+1 慢请求性能审计原语；Wave-3 `active-eval` 毕业 + 一次性 `holdout` 盲测验真。 |
-| **M3：外轨真应用与 JIT 飞轮** | 验证外部跨站泛化并打通零 LLM 热路径 | 跑通 REAL Bench 残余与 WebArena-Verified Hard 258 适配闭环；实机验证 `aap_trace -> aap_recipe(browser) -> browser_task(recipe fast-path) -> 漂移自愈回退 L2` 端到端飞轮（热路径 `< 3s` / `0 Token`）。 |
-| **M4：Trace 反哺与并发稳态** | 生产故障自动沉淀为回归防线 | 落地 **Trace-to-Eval** 脱敏模板反哺工具、多 Agent 同 Profile 同路由/跨路由写并发混沌回归，以及 Browser × Computer Use 轻边界协同提示（macOS 优先 > Windows 稳健 > Linux 基础兼容，不做重型桌面扩张）。 |
+| **M1：封板与硬核建池** | 已完成 | 发布 `v0.1.101` 基线；Wave-2 盲测（12/12）轮换归档入回归池；新建 **Wave-3（12 `active-eval` `FW301–FW312` + 12 封存 `holdout` `FW313–FW324`）** 深水区题池，并收紧 [check-harness.mjs](../scripts/check-harness.mjs) 反过拟合红线。 |
+| **M2：深水区感知与交互** | 已完成 | 落地无文字纯 SVG 图标激活态、`contenteditable` 值回显与后台失焦 `type` 兜底、多 Tab 新开 State Delta、安全纯样式层 `devtools({ action: 'inject_css' | 'clear_css' })`、CDP 被动 N+1 重复端点与慢请求性能遥测，以及零静态页延迟税的瞬态 Busy 自动收敛；Wave-3 `active-eval` 由 `11/12 (85.0)` 升至 `12/12 (100.0)` 后强制毕业，**Wave-3 一次性未见盲测（`FW313–FW324`）达成 `12/12 = 100.0`**，Core 65 守门回归 `65/65` 且 `P50` 降至 `10.9s`（`-22.4%` vs `v0.1.100`）。 |
+| **M3：外轨真应用与 JIT 飞轮** | 已完成 | **REAL Bench v2** `active-eval` 16 题升至 **`15/16`（93.8 分，P50 62.1s）**、此前连续失败的 `v2.topwork-14` 随通用 SVG 图标态升级一举通过，叠加 `reserve` 2 题共 `17/18 (94.4%)`；修复上游 `ServiceNow/webarena-verified` Hard 258 `start_urls` 适配并完成 258/258 导出校验（活容器执行需 Docker 宿主）；实机跑通 Hub **Browser JIT 飞轮**：冷启动 L2 `6.49s` → `aap_recipe` 编译（质量分 100）→ 零 LLM `recipe_fast_path` **`187ms`（34.7× 提速 / 0 Token）** → DOM 漂移后零误写自动回退 L2 自愈。 |
+| **M4：Trace 反哺与并发稳态** | 已完成 | 落地脱敏离线工具 [trace-to-eval.mjs](../mcp/browser_task/benchmarks/trace-to-eval.mjs)；补齐多 Agent 同 Profile 同路由串行 / 跨路由并行写隔离压测并根治 [cross-process-lease.mjs](../mcp/shared/cross-process-lease.mjs) 并发空锁 TOCTOU 竞态与错误码对齐；增加 `OS_BOUNDARY_HANDOFF` / `EXTERNAL_PROTOCOL_HANDOFF` 轻边界协同提示（保持 Hub 9 工具 / `<4.5KB` Schema 与轻量 Computer Use）。 |

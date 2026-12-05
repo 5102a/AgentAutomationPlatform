@@ -106,7 +106,54 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       }
     } else {
       if (element.getAttribute('aria-selected') === 'true') tags.push('[selected]');
-      if (element.getAttribute('aria-pressed') === 'true') tags.push('[pressed]');
+      const ariaPressed = element.getAttribute('aria-pressed');
+      if (ariaPressed === 'true') tags.push('[pressed]');
+      else if (ariaPressed === 'false') tags.push('[unpressed]');
+    }
+    // 无文字/极短文字纯 SVG 图标按钮的视觉激活态感知（覆盖收藏/点赞/星标/置顶/告警静默等现代 SPA 常见图标开关）
+    if (
+      tags.length === 0
+      && (tag === 'BUTTON' || tag === 'A' || role === 'button')
+      && normalize(element.textContent || '').length <= 2
+      && typeof element.querySelector === 'function'
+    ) {
+      const svg = element.querySelector('svg');
+      if (svg) {
+        const rawDataState = [
+          element.getAttribute('data-state'),
+          element.getAttribute('data-active'),
+          element.getAttribute('data-selected'),
+          element.getAttribute('data-pressed'),
+          element.getAttribute('data-checked'),
+        ].find(v => typeof v === 'string' && v.trim().length > 0);
+        const lowState = rawDataState ? rawDataState.trim().toLowerCase() : '';
+        if (/^(?:on|active|true|checked|selected|pressed|filled|starred|saved|liked|favorited|pinned)$/.test(lowState)) {
+          tags.push('[active]');
+        } else if (/^(?:off|inactive|false|unchecked|unselected|unpressed|outline|empty)$/.test(lowState)) {
+          tags.push('[inactive]');
+        } else {
+          const cls = typeof element.className === 'string' ? element.className : '';
+          if (/(?:^|[\s_-])(?:active|is-active|selected|is-selected|favorited|starred|bookmarked|liked|saved|pinned)(?:$|[\s_-])/i.test(cls)) {
+            tags.push('[active]');
+          } else {
+            const shape = svg.querySelector('path,polygon,circle,rect,ellipse') || svg;
+            const attrFill = (shape.getAttribute?.('fill') || svg.getAttribute?.('fill') || '').trim().toLowerCase();
+            if (attrFill === 'none' || attrFill === 'transparent') {
+              tags.push('[icon=outline]');
+            } else if (attrFill && attrFill !== 'inherit') {
+              tags.push('[icon=filled]');
+            } else {
+              try {
+                const ownerWin = (element.ownerDocument || document).defaultView || window;
+                const compFill = (ownerWin.getComputedStyle(shape).fill || '').trim().toLowerCase();
+                if (compFill === 'none' || compFill === 'transparent' || compFill === 'rgba(0, 0, 0, 0)') {
+                  tags.push('[icon=outline]');
+                }
+              } catch {}
+            }
+          }
+        }
+      }
     }
     if (tag === 'SELECT') {
       const opt = element.selectedOptions?.[0] || element.options?.[element.selectedIndex];
@@ -119,6 +166,9 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         const v = normalize(element.value || '').slice(0, 48);
         if (v) tags.push(`[val=${JSON.stringify(v)}]`);
       }
+    } else if (element.isContentEditable && (element.hasAttribute('contenteditable') || role === 'textbox')) {
+      const v = normalize(element.innerText || element.textContent || '').slice(0, 48);
+      if (v) tags.push(`[val=${JSON.stringify(v)}]`);
     }
     const expanded = element.getAttribute('aria-expanded');
     if (expanded === 'true') tags.push('[expanded]');
@@ -663,7 +713,40 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
         }
         break;
       }
-      case 'type': await pinned.type(action.text, { delay: action.delay }); break;
+      case 'type': {
+        const beforeText = await page.evaluate(marker => {
+          const guard = globalThis[Symbol.for('aap.action.guard')];
+          const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+          if (!el) return null;
+          if (el.isContentEditable) {
+            const host = (el.tagName === 'BR' || !el.hasAttribute('contenteditable'))
+              ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
+              : el;
+            return { isCE: true, text: host.innerText || host.textContent || '' };
+          }
+          return { isCE: false, text: typeof el.value === 'string' ? el.value : '' };
+        }, marker).catch(() => null);
+        await pinned.type(action.text, { delay: action.delay });
+        // 后台失焦标签页中，Chrome 对 contenteditable 派发 CDP 键盘事件可能静默丢字；
+        // 若检测到文本未发生预期追加，则安全地以标准 DOM TextNode + InputEvent 追加文本（不破坏已有富文本子块）。
+        if (beforeText?.isCE && typeof action.text === 'string' && action.text.length > 0) {
+          await page.evaluate(({ marker, text, prev }) => {
+            const guard = globalThis[Symbol.for('aap.action.guard')];
+            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            if (!el) return;
+            const host = (el.tagName === 'BR' || !el.hasAttribute('contenteditable'))
+              ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
+              : el;
+            const cur = host.innerText || host.textContent || '';
+            if (cur !== prev && cur.includes(text.trim().slice(0, 12))) return;
+            host.focus?.({ preventScroll: true });
+            host.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: text, inputType: 'insertText' }));
+            host.appendChild(document.createTextNode(text));
+            host.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+          }, { marker, text: action.text, prev: beforeText.text });
+        }
+        break;
+      }
       case 'select': await pinned.selectOption(action.values); break;
       case 'press': {
         const focused = await page.evaluate(marker => {

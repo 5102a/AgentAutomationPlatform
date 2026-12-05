@@ -58,8 +58,10 @@ export function buildWebArenaSiteMap(explicitMap = {}, env = process.env) {
 }
 
 export function rewriteWebArenaUrl(rawUrl, siteMap = {}) {
-  const parts = String(rawUrl || '')
-    .split('|AND|')
+  const rawList = Array.isArray(rawUrl)
+    ? rawUrl.flatMap(item => String(item || '').split('|AND|'))
+    : String(rawUrl || '').split('|AND|');
+  const parts = rawList
     .map(s => s.trim())
     .filter(Boolean);
   const rewritten = parts.map(part => {
@@ -76,7 +78,10 @@ export function rewriteWebArenaUrl(rawUrl, siteMap = {}) {
 }
 
 export function inferWebArenaTaskType(task = {}) {
-  const explicit = String(task.task_type ?? task.expected_task_type ?? '').trim().toUpperCase();
+  const fromEvalArray = Array.isArray(task.eval)
+    ? task.eval.find(e => typeof e?.expected?.task_type === 'string')?.expected?.task_type
+    : task.eval?.expected?.task_type;
+  const explicit = String(task.task_type ?? task.expected_task_type ?? fromEvalArray ?? '').trim().toUpperCase();
   if (explicit === 'RETRIEVE' || explicit === 'MUTATE' || explicit === 'NAVIGATE') return explicit;
   const evalSpec = task.eval ?? task.evaluators ?? {};
   const blob = JSON.stringify(evalSpec).toLowerCase();
@@ -132,7 +137,7 @@ export function convertWebArenaTasksToAapRegistry(
     if (siteFilter && !rawSites.some(s => siteFilter.has(s))) continue;
 
     const primarySite = rawSites[0] || 'web';
-    const { startUrl, extraUrls } = rewriteWebArenaUrl(raw?.start_url ?? raw?.startUrl ?? '', resolvedMap);
+    const { startUrl, extraUrls } = rewriteWebArenaUrl(raw?.start_urls ?? raw?.start_url ?? raw?.startUrl ?? '', resolvedMap);
     const taskType = inferWebArenaTaskType(raw);
     const intent = String(raw?.intent ?? raw?.goal ?? '').trim();
     const extraHint = extraUrls.length > 0 ? ` Secondary reference URLs: ${extraUrls.join(', ')}.` : '';

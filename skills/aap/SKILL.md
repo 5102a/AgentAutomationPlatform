@@ -30,7 +30,7 @@ description: AAP（Personal Agent 物理外骨骼与确定性执行外挂）路�
 
 1. **写操作防双写**：带业务副作用的提交/付款/发布务必传入稳定 `operationId`（`operation.id`）。一旦返回 `RECONCILIATION_REQUIRED` 或 `effect: "unknown"`，**绝不允许自动重试**——先只读核验权威终态，无法确认则带截图问人类。
 2. **高危与人工拦截原地交权**：遇到 `approval_required`（含 `dryRun: true` 网络写预演 Diff）、`USER_ACCESS_REQUIRED`（登录/MFA/验证码）、`SENSITIVE_WINDOW_BLOCKED`、`FOREGROUND_LOCKED_BY_ELEVATED_WINDOW` 或 `HUMAN_TAKEOVER_DETECTED`（人工抢鼠标）时，立即停机把截图/请求 Diff 与问题在原对话呈现给用户；支持 MCP Elicitation 的宿主将自动拉起原生确认弹窗，严格模式下由人类运行 `aap recipe approve <approvalId>` 核准后携原 `operationId` / `approvalId` 续跑（强制校验动作指纹防篡改），不另开审批台。
-3. **跨进程物理互斥**：多宿主并发操作桌面时由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。
+3. **跨进程物理互斥与轻边界协同**：多宿主并发操作桌面及共享登录态同路由写入（`serializeRouteWrites`）由 OS 跨进程文件租约锁自动排队；不要强杀或绕过锁文件。浏览器流程遇 `OS_BOUNDARY_HANDOFF`（原生文件选择弹窗）优先用 `upload`，若为非 DOM 系统弹窗或 `EXTERNAL_PROTOCOL_HANDOFF`（`vscode://`、`zoommtg://` 等原生协议）则按需切至 `desktop_inspect`/`desktop_act` 或交还人工。
 4. **JIT 热路径固化与防膨胀治理**：`aap_discover(topic='recipes', origin=<url>)` 按当前站点按需披露高健康分活跃配方（零上下文膨胀）。同一站点高频热路径（建议满足 `aap_trace(mode='optimize')` `readyForPromotion` 频次门槛）跑通后，用 `aap_recipe(op='compile_from_trace'|'save', mergeSimilar=true)` 或 `aap recipe compile-from-trace <traceId> --name <name> --merge` 自动提取参数占位符、后置断言并同构合并升版；滑窗连续失败 3 次自动熔断交还强模型原地自愈，沉睡/僵尸配方由 `aap_recipe(op='prune')` 或 `aap doctor --gc` 自动归档与清理。遇阻排障调用 `aap_trace(mode='detail', traceId)` 查看时间瀑布与根因 `diagnosis`；若未启动 L2 网关（`L2_GATEWAY_UNAVAILABLE`），直接由宿主大脑驱动 L0+L1 闭环。
 
 ---

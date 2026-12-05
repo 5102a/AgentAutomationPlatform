@@ -15,7 +15,7 @@ AAP 是任意 Personal Agent（Claude Code、Codex、T3 Code、Pi、OMP、Antigr
    - 崩溃或超时直接强杀进程树（[scripts/windows.pyw](../scripts/windows.pyw) Win32 Job Object `tree-argv`），不落库、不上写锁。
 3. **平面二：极小有状态舱壁层（物理分治四原语）**：
    - **强事务信任根**：[mcp/shared/state-kernel.mjs](../mcp/shared/state-kernel.mjs)（`~/.local/share/aap/state/aap.db`，Node 26 原生 `node:sqlite` WAL，硬顶 ≤ 5 张表：`operations`、`approvals`、`recipes`、`policy_rules`、`kv_meta`；损坏自动 `.corrupt.<ts>` 隔离重建）。
-   - **跨进程物理互斥**：[mcp/shared/cross-process-lease.mjs](../mcp/shared/cross-process-lease.mjs)（OS 文件租约锁 + `bootBucket` + 死 PID 自动回收，覆盖 `desktop:physical`、`desktop:clipboard`、`browser-op`、`mcp:install`、`update:lifecycle`）。
+   - **跨进程物理互斥**：[mcp/shared/cross-process-lease.mjs](../mcp/shared/cross-process-lease.mjs)（OS 文件租约锁 + `bootBucket` + 写入宽限防 TOCTOU + 死 PID 自动回收，覆盖 `desktop:physical`、`desktop:clipboard`、`browser-op`、`browser-route`、`mcp:install`、`update:lifecycle`）。
    - **低频配置与发版指针**：[mcp/shared/atomic-fs.mjs](../mcp/shared/atomic-fs.mjs) + [src/cli/update-engine.ts](../src/cli/update-engine.ts)（`fsync+rename` + `.last-good` 备份 + `{schemaVersion, minReaderVersion}` 双向兼容，支持随时 `aap update` ↔ `aap update rollback`）。
    - **高频轨迹与媒体产物**：[mcp/shared/trace-engine.mjs](../mcp/shared/trace-engine.mjs) + [mcp/shared/trace-index.mjs](../mcp/shared/trace-index.mjs) + [mcp/shared/artifact-gc.mjs](../mcp/shared/artifact-gc.mjs)（Hub / Browser / Desktop / Runtime 全工具统一因果链 `parentTraceId`、自动根因诊断与优化分析、按 ID 分片 Append-Only JSONL + TTL/条数/字节三锁滚动 GC）。
    - **外部物理会话（零镜像复用）**：配对 Chrome Profile（MV3 扩展 + Native Host）与按需自愈的 `DesktopHelper`（超时强杀重启、UIPI 拦截检测、人工抢鼠标硬熔断）。

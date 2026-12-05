@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, rename, rm, unlink } from 'node:fs/promises';
+import { mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
 import { hostname, uptime } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -161,7 +161,15 @@ export async function acquireCrossProcessLease({
 
       const existing = await readLeasePayload(lockPath);
       lastOwner = existing;
-      const check = isLeaseStale(existing, Date.now());
+      let check = isLeaseStale(existing, Date.now());
+      // 并发写宽限保护：另一个进程刚通过 open('wx') 创建锁文件但尚未 flush JSON 时，
+      // 读取会短暂看到空文件或半写 JSON。在 1.5s 写入宽限期内严禁误判为 corrupt 并强拆活锁！
+      if (!existing && check.reason === 'corrupt') {
+        const st = await stat(lockPath).catch(() => null);
+        if (st && (Date.now() - st.mtimeMs) < 1500) {
+          check = { stale: false, reason: 'initializing' };
+        }
+      }
       if (check.stale && reclaimStale) {
         const reclaimed = await reclaimStaleLock(lockPath);
         if (reclaimed) continue;
