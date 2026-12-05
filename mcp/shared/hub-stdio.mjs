@@ -36,6 +36,14 @@ export const ADVANCED_TOPICS = {
       operationId: 'order-submit-01',
     },
   },
+  'browser.recipe': {
+    summary: '在 browser_task 的 advanced 中启用零 LLM 确定性配方快路径（recipe / recipeParams / useRecipe），命中时跳过内部 LLM 直跑 browser_batch；遇 DOM 漂移或断言失败时自动降权并原地无缝回退 L2 自愈（不确定的写失败禁止自动回退以防双写）',
+    example: {
+      startUrl: 'https://app.example.com/orders',
+      goal: '按单号查询订单状态',
+      advanced: { recipe: 'query-order-status', recipeParams: { orderId: 'ORD-1001' }, fallbackToL2: true },
+    },
+  },
   'desktop.advanced': {
     summary: 'desktop_batch 支持 click/double_click/right_click/drag/scroll/type_text/hotkey/key_hold(useScanCode)/ax_press/ax_set_value/focus_app/clipboard_read/clipboard_write/wait',
     example: {
@@ -67,7 +75,7 @@ export function parseStructuredPayload(res) {
   return null;
 }
 
-export function createStdioMcpChild(entryPath, { hubVersion = '0.1.100', onExit, onNotification, env = process.env } = {}) {
+export function createStdioMcpChild(entryPath, { hubVersion = '0.1.101', onExit, onNotification, env = process.env } = {}) {
   const child = spawn(process.execPath, [entryPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
@@ -321,9 +329,6 @@ export async function handleHubRecipeTool({
   }
   if (op === 'save') {
     const targetDomain = domain || 'desktop';
-    if (targetDomain === 'browser') {
-      return errJson('BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB', 'Unified Hub routes browser tasks through L2 browser_task and no longer replays browser recipes. Use domain="desktop" on Hub or manage browser macros directly via standalone aap_browser_use.');
-    }
     if (!recipeName || !Array.isArray(steps) || steps.length === 0) {
       return errJson('INVALID_ARGS', 'name and non-empty steps are required for op="save".');
     }
@@ -344,9 +349,6 @@ export async function handleHubRecipeTool({
   }
   if (op === 'compile_from_trace') {
     const targetDomain = domain || 'desktop';
-    if (targetDomain === 'browser') {
-      return errJson('BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB', 'Unified Hub routes browser tasks through L2 browser_task and no longer compiles/replays browser recipes. Use domain="desktop" on Hub.');
-    }
     if (!traceId || (!dryRun && !recipeName)) {
       return errJson('INVALID_ARGS', 'traceId (and name unless dryRun=true) are required for op="compile_from_trace".');
     }
@@ -381,4 +383,197 @@ export async function handleHubRecipeTool({
     }
   }
   return errJson('INVALID_ARGS', `Unsupported aap_recipe op: "${op}".`);
+}
+
+function isSameUrlOriginAndPath(urlA, urlB) {
+  try {
+    const a = new URL(String(urlA));
+    const b = new URL(String(urlB));
+    const norm = p => (p.replace(/\/+$/, '') || '/');
+    return a.origin === b.origin && norm(a.pathname) === norm(b.pathname);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * 透明 Browser Recipe Fast-Path（内嵌于 Hub browser_task，不增加顶层工具数）：
+ * - 显式传 advanced.recipe 或 advanced.useRecipe=true 时，优先走零 LLM browser_batch 确定性回放 + 断言校验；
+ * - 命中成功直接返回（~1-3s / 0 Token）；
+ * - 若遇 DOM 漂移、定位缺失或断言失败（且无不确定写副作用），自动降低配方健康分并无缝回退 L2 browser_task 自愈。
+ */
+export async function tryBrowserRecipeFastPath({
+  args,
+  kernel,
+  invokeDownstream,
+  maybeConfirmViaElicitation,
+  renderRecipeSteps,
+  evaluateRecipeAssertions,
+  ctx,
+  okJson,
+  errJson,
+}) {
+  const adv = args?.advanced && typeof args.advanced === 'object' ? args.advanced : null;
+  const explicitName = typeof adv?.recipe === 'string' && adv.recipe.trim() ? adv.recipe.trim() : '';
+  const autoUse = adv?.useRecipe === true;
+  if (!explicitName && !autoUse) return null;
+
+  const fallbackToL2 = adv?.fallbackToL2 !== false;
+  const recipeParams = adv?.recipeParams && typeof adv.recipeParams === 'object' ? adv.recipeParams : {};
+  let rec = null;
+
+  if (explicitName) {
+    const found = kernel.getRecipe(explicitName);
+    if (!found || found.domain !== 'browser') {
+      if (!fallbackToL2) return { response: errJson('RECIPE_NOT_FOUND', `Browser recipe "${explicitName}" not found.`) };
+      return { fallback: { recipe: explicitName, reason: 'RECIPE_NOT_FOUND' } };
+    }
+    if (found.disabled || found.archived) {
+      if (!fallbackToL2) return { response: errJson('RECIPE_DISABLED', `Browser recipe "${explicitName}" is disabled/archived; fall back to L2 browser_task.`) };
+      return { fallback: { recipe: explicitName, reason: found.disabled ? 'RECIPE_DISABLED' : 'RECIPE_ARCHIVED', disabled: Boolean(found.disabled) } };
+    }
+    rec = found;
+  } else {
+    let origin = '';
+    try { origin = new URL(String(args.startUrl || '')).origin; } catch {}
+    if (!origin) return null;
+    const candidates = kernel.listRecipes({ domain: 'browser', origin, includeArchived: false })
+      .filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60)
+      .filter(r => (r.requiredParams || []).every(p => Object.prototype.hasOwnProperty.call(recipeParams, p)));
+    if (candidates.length === 1) {
+      rec = candidates[0];
+    } else if (candidates.length > 1) {
+      const goalLower = String(args.goal || '').toLowerCase();
+      const matched = candidates.filter(r =>
+        (r.name && goalLower.includes(r.name.toLowerCase()))
+        || (r.description && r.description.length >= 4 && goalLower.includes(r.description.toLowerCase())),
+      );
+      if (matched.length === 1) rec = matched[0];
+    }
+    if (!rec) return null;
+  }
+
+  let renderedSteps;
+  try {
+    renderedSteps = renderRecipeSteps(rec.steps, recipeParams);
+  } catch (err) {
+    if (!fallbackToL2) {
+      return { response: errJson(err.code || 'RECIPE_PARAM_MISSING', err.message, { recipe: rec.name, requiredParams: rec.requiredParams }) };
+    }
+    return { fallback: { recipe: rec.name, reason: err.code || 'RECIPE_PARAM_MISSING' } };
+  }
+
+  // 若首步 goto 与 startUrl 同源同路径，剔除冗余导航节省整次加载往返
+  if (renderedSteps.length > 1 && renderedSteps[0]?.op === 'goto' && isSameUrlOriginAndPath(renderedSteps[0].url, args.startUrl)) {
+    renderedSteps = renderedSteps.slice(1);
+  }
+
+  const buildBatchArgs = extraAuth => ({
+    startUrl: args.startUrl,
+    steps: renderedSteps,
+    ...(args.provider ? { provider: args.provider } : {}),
+    ...(adv?.lanePreset ? { lanePreset: adv.lanePreset } : {}),
+    ...(adv?.laneHeaders ? { laneHeaders: adv.laneHeaders } : {}),
+    ...(adv?.laneUrlPrefixes ? { laneUrlPrefixes: adv.laneUrlPrefixes } : {}),
+    ...(adv?.mockRoutes ? { mockRoutes: adv.mockRoutes } : {}),
+    ...(extraAuth?.operationId || args.operationId ? { operationId: extraAuth?.operationId || args.operationId } : {}),
+    ...(extraAuth?.approvalId || args.approvalId ? { approvalId: extraAuth?.approvalId || args.approvalId } : {}),
+    ...(extraAuth?.wasDryRun ? { dryRun: false } : (args.dryRun ?? adv?.dryRun) !== undefined ? { dryRun: args.dryRun ?? adv?.dryRun } : {}),
+    ...(adv?.timeoutMs ? { timeoutMs: Math.min(20_000, Number(adv.timeoutMs) || 20_000) } : {}),
+  });
+
+  const dispatchBatch = extraAuth => invokeDownstream('browser', 'browser_batch', buildBatchArgs(extraAuth), { ...ctx, timeoutMs: adv?.timeoutMs });
+  let res = await dispatchBatch();
+  res = await maybeConfirmViaElicitation(res, auth => dispatchBatch(auth), ctx.hubTrace);
+  const sc = parseStructuredPayload(res);
+
+  if (sc?.status === 'approval_required') {
+    return { response: res };
+  }
+
+  const isUncertainWrite = Boolean(
+    sc?.dispatchUncertain === true
+    || sc?.effect === 'unknown'
+    || sc?.error?.effect === 'unknown'
+    || sc?.error?.code === 'RECONCILIATION_REQUIRED',
+  );
+
+  if (res?.isError) {
+    const updated = kernel.recordRecipeOutcome(rec.name, false);
+    const reason = sc?.error?.code || 'RECIPE_BATCH_FAILED';
+    await ctx.hubTrace?.record('recipe_fast_path_fallback', {
+      recipe: rec.name,
+      reason,
+      uncertainWrite: isUncertainWrite,
+      fallbackAllowed: fallbackToL2 && !isUncertainWrite,
+      disabled: Boolean(updated?.disabled),
+    }).catch(() => {});
+    if (isUncertainWrite || !fallbackToL2) {
+      return { response: res };
+    }
+    return {
+      fallback: {
+        recipe: rec.name,
+        reason,
+        failedStep: sc?.failedStep,
+        disabled: Boolean(updated?.disabled),
+      },
+    };
+  }
+
+  if (Array.isArray(rec.assertions) && rec.assertions.length > 0) {
+    const check = evaluateRecipeAssertions(rec.assertions, {
+      url: sc?.finalUrl || sc?.url || args.startUrl,
+      steps: sc?.steps || sc?.receipts || [],
+      receipts: sc?.receipts || sc?.steps || [],
+      completedSteps: sc?.completedSteps ?? (sc?.steps?.length ?? sc?.receipts?.length ?? renderedSteps.length),
+    });
+    await ctx.hubTrace?.record('recipe_assertion', { recipe: rec.name, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
+    if (!check.ok) {
+      const updated = kernel.recordRecipeOutcome(rec.name, false);
+      await ctx.hubTrace?.record('recipe_fast_path_fallback', {
+        recipe: rec.name,
+        reason: 'RECIPE_ASSERTION_FAILED',
+        uncertainWrite: isUncertainWrite,
+        fallbackAllowed: fallbackToL2 && !isUncertainWrite,
+        disabled: Boolean(updated?.disabled),
+      }).catch(() => {});
+      if (isUncertainWrite || !fallbackToL2) {
+        return {
+          response: errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${rec.name}" failed post-execution assertions.`, {
+            recipe: rec.name,
+            failedAssertions: check.failed,
+            disabled: Boolean(updated?.disabled),
+            result: sc,
+          }),
+        };
+      }
+      return {
+        fallback: {
+          recipe: rec.name,
+          reason: 'RECIPE_ASSERTION_FAILED',
+          failedAssertions: check.failed,
+          disabled: Boolean(updated?.disabled),
+        },
+      };
+    }
+  }
+
+  const updated = kernel.recordRecipeOutcome(rec.name, true);
+  await ctx.hubTrace?.record('recipe_fast_path_hit', {
+    recipe: rec.name,
+    steps: renderedSteps.length,
+    healthScore: updated?.healthScore,
+  }).catch(() => {});
+
+  const payload = {
+    ...(sc && typeof sc === 'object' ? sc : {}),
+    ok: true,
+    completed: true,
+    executionPath: 'recipe_fast_path',
+    recipe: rec.name,
+    healthScore: updated?.healthScore,
+    sources: Array.isArray(sc?.sources) && sc.sources.length > 0 ? sc.sources : [sc?.finalUrl || args.startUrl],
+  };
+  return { response: okJson(payload) };
 }

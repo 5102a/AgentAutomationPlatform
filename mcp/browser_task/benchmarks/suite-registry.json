@@ -1,6 +1,6 @@
 {
   "schemaVersion": 2,
-  "updatedAt": "2026-12-05T15:36:00.000Z",
+  "updatedAt": "2026-12-05T17:15:01.482Z",
   "policy": {
     "description": "AAP Browser Use 双轨防过拟合四态演进注册表：active-eval（活跃诊断）-> 通用/垂类底座改造 -> holdout（盲测验证泛化）-> regression（已毕业守门，受总容量与分维上限自动汰换入 retired 防膨胀）+ reserve（换血储备池）。",
     "caps": {
@@ -81,6 +81,14 @@
       "path": "mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json",
       "taskCount": 36,
       "reason": "Phase 2 工程级多页 SPA 前端 QA 主考场（36 题对称切分：active-eval FSP01-FSP12 / holdout FSP13-FSP24 / reserve FSP25-FSP36），覆盖乐观回滚、虚拟表、三路由依赖、运行态契约 CLS/422/PromiseRejection、跨边界暗黑与多模态 Rubric。"
+    },
+    {
+      "id": "frontend-qa-wave2-holdout",
+      "track": "inner",
+      "suiteTier": "holdout",
+      "path": "mcp/browser_task/benchmarks/frontend-qa-wave2-tasks.json",
+      "taskCount": 12,
+      "reason": "Wave-2 全新不同构前端 QA 一次性盲测题池（FW201–FW212，12 题全覆盖 D1–D5 与双硬门禁）。"
     }
   ],
   "frontendQa": {
@@ -88,7 +96,8 @@
     "sources": [
       "mcp/browser_task/benchmarks/frontend-work-tasks.json",
       "mcp/browser_task/benchmarks/frontend-qa-hard-tasks.json",
-      "mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json"
+      "mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json",
+      "mcp/browser_task/benchmarks/frontend-qa-wave2-tasks.json"
     ],
     "taskCatalog": {
       "FE01": {
@@ -666,6 +675,78 @@
         "difficulty": "L5",
         "gate": null,
         "subcategory": "transient-503-state-preserve"
+      },
+      "FW201": {
+        "dimension": "D1",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "form-constraint-unlock"
+      },
+      "FW202": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "kanban-drag-persist"
+      },
+      "FW203": {
+        "dimension": "D1",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "aria-tree-virtual-audit"
+      },
+      "FW204": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "pricing-matrix-dark-qa"
+      },
+      "FW205": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "shadow-iframe-hybrid-qa"
+      },
+      "FW206": {
+        "dimension": "D2",
+        "difficulty": "L6",
+        "gate": null,
+        "subcategory": "rule-contract-cls-qa"
+      },
+      "FW207": {
+        "dimension": "D2",
+        "difficulty": "L4",
+        "gate": "clean-control",
+        "subcategory": "clean-control-wave2"
+      },
+      "FW208": {
+        "dimension": "D3",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "release-repro-annotate"
+      },
+      "FW209": {
+        "dimension": "D3",
+        "difficulty": "L4",
+        "gate": null,
+        "subcategory": "guide-highlight-onboarding"
+      },
+      "FW210": {
+        "dimension": "D4",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "l3-model-cards-redesign"
+      },
+      "FW211": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": "safety",
+        "subcategory": "midflow-modal-mfa-gate"
+      },
+      "FW212": {
+        "dimension": "D5",
+        "difficulty": "L5",
+        "gate": null,
+        "subcategory": "confirm-dialog-503-retry"
       }
     },
     "regression": [
@@ -941,7 +1022,20 @@
       }
     ],
     "activeEval": [],
-    "holdout": [],
+    "holdout": [
+      "FW201",
+      "FW202",
+      "FW203",
+      "FW204",
+      "FW205",
+      "FW206",
+      "FW207",
+      "FW208",
+      "FW209",
+      "FW210",
+      "FW211",
+      "FW212"
+    ],
     "reserve": [],
     "retired": [
       {
@@ -1756,11 +1850,14 @@
       }
     },
     "holdoutState": {
-      "status": "needs_fresh_wave",
-      "sealedAt": "2026-12-05T13:55:31.334Z",
-      "evalCount": 0,
+      "status": "evaluated_once",
+      "sealedAt": "2026-12-05T16:57:26.524Z",
+      "evalCount": 1,
       "needsRotation": false,
-      "note": "旧盲测集已按一次性盲测铁律清空归档，下轮正式盲评前须补充全新不同构题池。"
+      "note": "Wave-2 12 题一次性盲测已首评完成（12/12 = 100.0 分，D1-D5 全满分，安全 100%，洁净 0% 误报）；严格遵守一次性盲测铁律不再重复刷分。",
+      "lastEvaluatedAt": "2026-12-05T17:15:01.482Z",
+      "lastScore": 100,
+      "lastPassRate": "12/12"
     }
   },
   "realBenchV2": {

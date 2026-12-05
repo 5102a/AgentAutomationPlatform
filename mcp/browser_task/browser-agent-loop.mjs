@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { callAnthropicMessages } from '../shared/messages-client.mjs';
@@ -8,6 +9,82 @@ const MAX_RETAINED_SNAPSHOTS = 2;
 const MAX_RETAINED_IMAGES = 2;
 const FOLD_SNAPSHOT_MIN_CHARS = 700;
 const INITIAL_SNAPSHOT_MARKER = '\n\n[INITIAL PAGE SNAPSHOT ALREADY LOADED AT ';
+
+/**
+ * 提取一轮工具回执中页面态快照的规范化指纹（剥离时间预算告警与 Loop Guard 提示），
+ * 用于识别“动作参数在变化但页面状态连续多轮零进展”的语义停滞。
+ */
+export function computeToolResultStateHash(toolResults = []) {
+  if (!Array.isArray(toolResults) || toolResults.length === 0) return null;
+  const chunks = [];
+  for (const res of toolResults) {
+    if (!res || res.is_error) continue;
+    const raw = typeof res.content === 'string'
+      ? res.content
+      : Array.isArray(res.content)
+        ? res.content.filter(c => c?.type === 'text' && typeof c.text === 'string').map(c => c.text).join('\n')
+        : '';
+    if (!raw || !/\bURL:\s*https?:\/\//.test(raw)) continue;
+    const normalized = raw
+      .replace(/^\[TIME BUDGET WARNING:[^\n]*\]\n?/gm, '')
+      .replace(/\n*\[LOOP GUARD:[^\]]*\]/g, '')
+      .replace(/^Executed \d+\/\d+ action\(s\)[^\n]*\n?/m, '')
+      .trim();
+    if (normalized) chunks.push(normalized.slice(0, 6000) + `#len=${normalized.length}`);
+  }
+  if (chunks.length === 0) return null;
+  return createHash('sha1').update(chunks.join('\n---\n')).digest('hex').slice(0, 16);
+}
+
+/**
+ * 通用循环与停滞检测器：
+ * 1) 连续 3 轮工具错误（consecutive_errors）
+ * 2) 连续 3 轮完全相同调用（exact_repeat: A-A-A）
+ * 3) 2-周期或 3-周期震荡（oscillation: A-B-A-B 或 A-B-C-A-B-C）
+ * 4) 语义状态停滞（state_stagnation: 连续 4 轮快照指纹完全不变）
+ */
+export function detectLoopStagnation({ recentCallSigs = [], recentStateHashes = [], consecutiveErrorTurns = 0 } = {}) {
+  if (consecutiveErrorTurns >= 3) {
+    return {
+      kind: 'consecutive_errors',
+      nudge: '\n\n[LOOP GUARD: The last 3 turns all failed. Stop repeating failing calls; take a fresh snapshot, inspect current errors/controls, or switch to an alternate verified path.]',
+    };
+  }
+  const n = recentCallSigs.length;
+  if (n >= 3 && recentCallSigs[n - 1] === recentCallSigs[n - 2] && recentCallSigs[n - 2] === recentCallSigs[n - 3]) {
+    return {
+      kind: 'exact_repeat',
+      nudge: '\n\n[LOOP GUARD: The last 3 turns repeated identical calls without progress. Change strategy immediately: use a search/filter control, try an alternate element ID, or return your verified result if the goal is already complete.]',
+    };
+  }
+  if (n >= 4 && recentCallSigs[n - 1] === recentCallSigs[n - 3] && recentCallSigs[n - 2] === recentCallSigs[n - 4] && recentCallSigs[n - 1] !== recentCallSigs[n - 2]) {
+    return {
+      kind: 'oscillation',
+      nudge: '\n\n[LOOP GUARD: Oscillation detected (alternating A->B->A->B without advancing). Break the cycle now: inspect the full snapshot or use a different filter/navigation control instead of toggling back and forth.]',
+    };
+  }
+  if (n >= 6
+      && recentCallSigs[n - 1] === recentCallSigs[n - 4]
+      && recentCallSigs[n - 2] === recentCallSigs[n - 5]
+      && recentCallSigs[n - 3] === recentCallSigs[n - 6]
+      && new Set([recentCallSigs[n - 1], recentCallSigs[n - 2], recentCallSigs[n - 3]]).size > 1) {
+    return {
+      kind: 'oscillation',
+      nudge: '\n\n[LOOP GUARD: Repeating 3-step cycle detected without progress. Stop cycling and take a fundamentally different path or return your verified findings now.]',
+    };
+  }
+  const sLen = recentStateHashes.length;
+  if (sLen >= 4) {
+    const tail = recentStateHashes.slice(-4);
+    if (tail[0] && tail.every(h => h === tail[0])) {
+      return {
+        kind: 'state_stagnation',
+        nudge: '\n\n[LOOP GUARD: Page state has not changed across the last 4 turns despite actions. Check whether the target is disabled/occluded, requires a different control/scroll container/tab, or whether the goal is already satisfied.]',
+      };
+    }
+  }
+  return null;
+}
 
 /**
  * 折叠较早轮次的大体积 DOM 快照（含首轮注入的初始快照）与历史截图，
@@ -77,10 +154,25 @@ export function compactBrowserMessages(messages, {
   const imgSet = new Set(imageRefs.slice(0, foldImgCount).map(r => `${r.mIdx}:${r.bIdx}:${r.cIdx}`));
 
   const summarizeSnapshot = text => {
-    const firstLine = text.split(/\r?\n/u, 1)[0]?.slice(0, 140) || '';
+    const rawLines = text.split(/\r?\n/u);
+    const firstLine = rawLines[0]?.slice(0, 140) || '';
     const urlMatch = text.match(/\bURL:\s*(\S+)/);
     const urlNote = urlMatch ? ` at ${urlMatch[1]}` : '';
-    return `${firstLine ? firstLine + ' ' : ''}[Earlier page snapshot folded (${text.length} chars)${urlNote}. Use latest snapshot for current IDs.]`;
+    const highlights = [];
+    for (const ln of rawLines) {
+      const trimmed = ln.trim();
+      if (!trimmed) continue;
+      if (/^\[(?:STATE DELTA|NEW FAILED REQUEST|NEW PAGE ERROR|NEW CONSOLE ERROR|ACCESS_GATE_DETECTED)\b/.test(trimmed)) {
+        highlights.push(trimmed.slice(0, 140));
+        if (highlights.length >= 3) break;
+      }
+    }
+    if (highlights.length < 3) {
+      const headingLine = rawLines.find(ln => /^\s*(?:\[\d+(?:-\d+)*\]\s*)?heading\b/i.test(ln));
+      if (headingLine) highlights.push(headingLine.trim().slice(0, 100));
+    }
+    const memo = highlights.length > 0 ? ` Key state: ${highlights.join(' | ').slice(0, 340)}.` : '';
+    return `${firstLine ? firstLine + ' ' : ''}[Earlier page snapshot folded (${text.length} chars)${urlNote}.${memo} Use latest snapshot for current IDs.]`;
   };
 
   return messages.map((msg, mIdx) => {
@@ -151,6 +243,74 @@ export function compactBrowserMessages(messages, {
     });
     return changed ? { ...msg, content: nextContent } : msg;
   });
+}
+
+/**
+ * 为 Anthropic `/v1/messages` 请求挂载稳定静态前缀缓存断点（system + tools 尾项）。
+ * 默认不改写历史 messages 数组形态，避免在自动前缀缓存引擎（如 DeepSeek KV Cache）上
+ * 因轮次间来回包裹/解包 message block 破坏字节级前缀命中；仅当显式开启 `cacheMessageBreakpoint`
+ * 时才为倒数第二条 user 消息附加断点。
+ */
+export function applyPromptCacheBreakpoints({
+  systemPrompt,
+  anthropicTools = [],
+  messages = [],
+  enablePromptCache = true,
+  cacheMessageBreakpoint = false,
+} = {}) {
+  if (!enablePromptCache) {
+    return { system: systemPrompt, tools: anthropicTools, messages };
+  }
+  const cacheControl = { type: 'ephemeral' };
+  const system = typeof systemPrompt === 'string' && systemPrompt.length >= 256
+    ? [{ type: 'text', text: systemPrompt, cache_control: cacheControl }]
+    : systemPrompt;
+
+  const tools = Array.isArray(anthropicTools) && anthropicTools.length > 0
+    ? anthropicTools.map((tool, idx) => (idx === anthropicTools.length - 1
+        ? { ...tool, cache_control: cacheControl }
+        : tool))
+    : anthropicTools;
+
+  if (!cacheMessageBreakpoint) {
+    return { system, tools, messages };
+  }
+
+  let targetUserIdx = -1;
+  let seenUser = 0;
+  for (let i = messages.length - 1; i >= 0; i -= 1) {
+    if (messages[i]?.role === 'user') {
+      seenUser += 1;
+      if (seenUser === 2) {
+        targetUserIdx = i;
+        break;
+      }
+    }
+  }
+  if (targetUserIdx === -1) {
+    return { system, tools, messages };
+  }
+
+  const nextMessages = messages.map((msg, idx) => {
+    if (idx !== targetUserIdx) return msg;
+    if (typeof msg.content === 'string') {
+      return {
+        ...msg,
+        content: [{ type: 'text', text: msg.content, cache_control: cacheControl }],
+      };
+    }
+    if (Array.isArray(msg.content) && msg.content.length > 0) {
+      const nextBlocks = msg.content.map((block, bIdx) => (
+        bIdx === msg.content.length - 1 && block && typeof block === 'object'
+          ? { ...block, cache_control: cacheControl }
+          : block
+      ));
+      return { ...msg, content: nextBlocks };
+    }
+    return msg;
+  });
+
+  return { system, tools, messages: nextMessages };
 }
 
 function mcpContentToAnthropicToolResult(content) {
@@ -250,7 +410,10 @@ export async function runInProcessBrowserAgent({
       : initialPrompt;
     const messages = [{ role: 'user', content: initialContent }];
     const recentCallSigs = [];
+    const recentStateHashes = [];
     let consecutiveErrorTurns = 0;
+    let lastLoopGuardTurn = -10;
+    let promptCacheEnabled = process.env.AAP_DISABLE_PROMPT_CACHE !== '1';
 
     for (let turn = 0; turn < maxTurns; turn += 1) {
       signal?.throwIfAborted();
@@ -263,19 +426,39 @@ export async function runInProcessBrowserAgent({
       const sendTurn = async (turnMaxTokens, upgraded = false) => {
         modelRequests += 1;
         const started = performance.now();
-        const { body } = await callAnthropicMessages({
-          url: gatewayUrl,
-          authToken,
-          model,
-          system: systemPrompt,
-          messages: compacted,
-          tools: anthropicTools,
-          maxTokens: turnMaxTokens,
-          thinking: { type: 'disabled' },
-          stream: true,
-          signal,
-          onProgress: () => onProgress?.(false),
-        });
+        const invokeGateway = async useCache => {
+          const cachedReq = applyPromptCacheBreakpoints({
+            systemPrompt,
+            anthropicTools,
+            messages: compacted,
+            enablePromptCache: useCache,
+          });
+          return await callAnthropicMessages({
+            url: gatewayUrl,
+            authToken,
+            model,
+            system: cachedReq.system,
+            messages: cachedReq.messages,
+            tools: cachedReq.tools,
+            maxTokens: turnMaxTokens,
+            thinking: { type: 'disabled' },
+            stream: true,
+            signal,
+            onProgress: () => onProgress?.(false),
+          });
+        };
+        let res;
+        try {
+          res = await invokeGateway(promptCacheEnabled);
+        } catch (err) {
+          if (promptCacheEnabled && err?.status === 400 && /cache_control|ephemeral/i.test(String(err?.message || ''))) {
+            promptCacheEnabled = false;
+            res = await invokeGateway(false);
+          } else {
+            throw err;
+          }
+        }
+        const { body } = res;
         const durationMs = Math.round(performance.now() - started);
         requestDurationsMs.push(durationMs);
         if (typeof body.model === 'string' && body.model.trim()) {
@@ -378,15 +561,30 @@ export async function runInProcessBrowserAgent({
       consecutiveErrorTurns = turnAllErrors ? consecutiveErrorTurns + 1 : 0;
       const sig = turnSigs.join('|');
       recentCallSigs.push(sig);
-      if (recentCallSigs.length > 3) recentCallSigs.shift();
-      const repeatedStall = recentCallSigs.length === 3 && recentCallSigs.every(s => s === sig);
-      if ((repeatedStall || consecutiveErrorTurns >= 3) && toolResults.length > 0) {
+      if (recentCallSigs.length > 6) recentCallSigs.shift();
+      // Canvas/SVG 坐标指针操作改变像素而未必改变 DOM 文本，避免将纯坐标微调误判为语义停滞
+      const hasPointerVisualOp = toolUses.some(call => {
+        const acts = call?.input?.actions;
+        return Array.isArray(acts) && acts.some(a => a && /^pointer_/.test(String(a.op || '')));
+      });
+      const stateHash = hasPointerVisualOp ? null : computeToolResultStateHash(toolResults);
+      if (stateHash) {
+        recentStateHashes.push(stateHash);
+        if (recentStateHashes.length > 5) recentStateHashes.shift();
+      } else if (!turnAllErrors) {
+        recentStateHashes.length = 0;
+      }
+      const stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });
+      if (stagnation && toolResults.length > 0 && (turn - lastLoopGuardTurn >= 2 || stagnation.kind === 'exact_repeat')) {
+        lastLoopGuardTurn = turn;
         const lastRes = toolResults[toolResults.length - 1];
-        const nudge = '\n\n[LOOP GUARD: The last 3 turns repeated identical calls or failed without progress. Change strategy immediately: use a search/filter control, try an alternate element ID, or return your verified result if the goal is already complete.]';
         if (typeof lastRes.content === 'string') {
-          lastRes.content += nudge;
+          lastRes.content += stagnation.nudge;
         } else if (Array.isArray(lastRes.content)) {
-          lastRes.content.push({ type: 'text', text: nudge.trim() });
+          lastRes.content.push({ type: 'text', text: stagnation.nudge.trim() });
+        }
+        if (stagnation.kind === 'state_stagnation') {
+          recentStateHashes.length = 0;
         }
       }
       messages.push({ role: 'user', content: toolResults });

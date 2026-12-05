@@ -105,3 +105,57 @@ test('mid-flow USER_ACCESS_REQUIRED after a clean click is preserved instead of 
   assert.equal(opResult.structuredContent.operationId, 'rel-001');
   assert.equal(opResult.structuredContent.priorDispatch, true);
 });
+
+test('proven zero-remote-writes via CDP bypasses false RECONCILIATION_REQUIRED on non-operation UI tasks and preserves root cause when writes exist', async t => {
+  const root = await mkdtemp(path.join(tmpdir(), 'aap-zero-write-proof-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const signal = AbortSignal.timeout(4000);
+  const turnsFailure = browserFailure('AGENT_TURNS_EXHAUSTED', 'agent', 'Used all turns before verifying UI audit.', 'agent', 'Narrow scope and retry.');
+  const task = { goal: 'Audit SPA dashboard layout', startUrl: 'https://example.test/dashboard' };
+
+  // 1) 零远端写证明：纯 UI 点击后耗尽轮次，不应覆写成 RECONCILIATION_REQUIRED，且允许原地重试
+  const zeroWrite = await runCheckedBrowserTask(root, async (trace, guard) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-2' }] }, async () => ({ content: [{ type: 'text', text: 'Clicked tab' }] }));
+    return failedBrowserTask(turnsFailure, trace.id, {
+      tabCleanup: { status: 'closed' },
+      networkWriteProof: { observed: true, mutatingRequestCount: 0, wsMutationCount: 0, downloadCount: 0 },
+    });
+  }, task, signal);
+  assert.equal(zeroWrite.isError, true);
+  assert.equal(zeroWrite.structuredContent.error.code, 'AGENT_TURNS_EXHAUSTED');
+  assert.equal(zeroWrite.structuredContent.error.recovery.mode, 'agent');
+
+  const retryAfterZeroWrite = await runCheckedBrowserTask(root, async () => ({
+    structuredContent: { answer: 'Audit ok' },
+    content: [{ type: 'text', text: 'Audit ok' }],
+  }), task, signal);
+  assert.equal(retryAfterZeroWrite.isError, undefined);
+  assert.equal(retryAfterZeroWrite.structuredContent.answer, 'Audit ok');
+
+  // 2) 真实远端写请求（POST 等）：必须升级为 RECONCILIATION_REQUIRED，但绝不吞掉底层 cause
+  const realWriteTask = { goal: 'Submit invoice mutation', startUrl: 'https://example.test/invoices' };
+  const realWrite = await runCheckedBrowserTask(root, async (trace, guard) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-9' }] }, async () => ({ content: [{ type: 'text', text: 'Clicked submit' }] }));
+    return failedBrowserTask(turnsFailure, trace.id, {
+      tabCleanup: { status: 'closed' },
+      networkWriteProof: { observed: true, mutatingRequestCount: 1, wsMutationCount: 0, downloadCount: 0 },
+    });
+  }, realWriteTask, signal);
+  assert.equal(realWrite.isError, true);
+  assert.equal(realWrite.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(realWrite.structuredContent.error.cause?.code, 'AGENT_TURNS_EXHAUSTED');
+  assert.equal(realWrite.structuredContent.originalError?.code, 'AGENT_TURNS_EXHAUSTED');
+
+  // 3) 显式 operation 任务即使零网络写，依然受严格账本对账保护并附带 cause
+  const opTask = { goal: 'Protected op', startUrl: 'https://example.test/op', operation: { id: 'op-strict-1' } };
+  const opWrite = await runCheckedBrowserTask(root, async (trace, guard) => {
+    await guard.callTool('run', { actions: [{ op: 'click', id: '0-3' }] }, async () => ({ content: [{ type: 'text', text: 'Clicked' }] }));
+    return failedBrowserTask(turnsFailure, trace.id, {
+      tabCleanup: { status: 'closed' },
+      networkWriteProof: { observed: true, mutatingRequestCount: 0, wsMutationCount: 0, downloadCount: 0 },
+    });
+  }, opTask, signal);
+  assert.equal(opWrite.isError, true);
+  assert.equal(opWrite.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(opWrite.structuredContent.error.cause?.code, 'AGENT_TURNS_EXHAUSTED');
+});

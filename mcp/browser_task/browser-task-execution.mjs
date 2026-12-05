@@ -42,40 +42,47 @@ export async function runBrowserTaskWithinDeadline(root, run, args, signal, budg
   const deadline = AbortSignal.any([signal, budgetSignal]);
   const status = {};
   let onAbort;
+  let runPromise;
   const cancelled = new Promise(resolve => {
     onAbort = () => {
-      const unknown = status.mayHaveEffect?.() ?? true;
-      const canReconcile = Boolean(args.operation?.statusUrl);
-      const isCallerCancel = Boolean(signal?.aborted && !budgetSignal.aborted);
-      const failure = unknown
-        ? browserFailure('RECONCILIATION_REQUIRED', 'reconcile', 'The deadline ended with a possibly dispatched operation. Cleanup is continuing.',
-          canReconcile ? 'agent' : 'human', canReconcile
-            ? 'Use the same operation ID to reconcile after cleanup releases the operation lease.'
-            : 'Inspect the original trace and verify the business record before repeating this operation.', 'unknown')
-        : isCallerCancel
-          ? browserFailure('TASK_CANCELLED', 'browser', 'The browser task was cancelled by the caller before any write was dispatched.',
-            'agent', 'Retry only if the caller still requires this task.')
-          : browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task reached its deadline or was cancelled before any write was dispatched.',
-            'agent', 'Inspect the trace and retry after the page is reachable.');
-      resolve(failedBrowserTask(failure, status.traceId, {
-        ...(args.operation && { operationId: args.operation.id }),
-        tabCleanup: { status: 'pending' }, budget,
-      }));
+      const finishCancelled = () => {
+        const unknown = status.mayHaveEffect?.() ?? true;
+        const canReconcile = Boolean(args.operation?.statusUrl);
+        const isCallerCancel = Boolean(signal?.aborted && !budgetSignal.aborted);
+        const failure = unknown
+          ? browserFailure('RECONCILIATION_REQUIRED', 'reconcile', 'The deadline ended with a possibly dispatched operation. Cleanup is continuing.',
+            canReconcile ? 'agent' : 'human', canReconcile
+              ? 'Use the same operation ID to reconcile after cleanup releases the operation lease.'
+              : 'Inspect the original trace and verify the business record before repeating this operation.', 'unknown')
+          : isCallerCancel
+            ? browserFailure('TASK_CANCELLED', 'browser', 'The browser task was cancelled by the caller before any write was dispatched.',
+              'agent', 'Retry only if the caller still requires this task.')
+            : browserFailure('TASK_TIMEOUT_OR_CANCELLED', 'browser', 'The browser task reached its deadline or was cancelled before any write was dispatched.',
+              'agent', 'Inspect the trace and retry after the page is reachable.');
+        resolve(failedBrowserTask(failure, status.traceId, {
+          ...(args.operation && { operationId: args.operation.id }),
+          tabCleanup: { status: 'pending' }, budget,
+        }));
+      };
+      // 给内层 catch 留短宽限，让已分类的根因错误与 CDP 零写证明优先返回，避免死线瞬间竞态吞错
+      if (runPromise) {
+        Promise.race([
+          runPromise.catch(() => null),
+          new Promise(r => setTimeout(() => r(null), 800)),
+        ]).then(settled => {
+          if (settled && settled.isError) resolve(settled);
+          else finishCancelled();
+        });
+      } else {
+        finishCancelled();
+      }
     };
     if (deadline.aborted) onAbort();
     else deadline.addEventListener('abort', onAbort, { once: true });
   });
 
-  const runPromise = runCheckedBrowserTask(root, (trace, guard) => run(trace, guard, deadline), args, deadline, status, stateOptions);
+  runPromise = runCheckedBrowserTask(root, (trace, guard) => run(trace, guard, deadline), args, deadline, status, stateOptions);
   try {
-    if (deadline.aborted) {
-      const settled = await Promise.race([
-        runPromise.catch(() => null),
-        new Promise(resolve => setTimeout(() => resolve(null), 1500)),
-      ]);
-      if (settled && settled.isError) return settled;
-      return await cancelled;
-    }
     return await Promise.race([runPromise, cancelled]);
   } finally {
     deadline.removeEventListener('abort', onAbort);
@@ -178,15 +185,22 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     const unresolved = async (opStatus = operation?.statusUrl ? undefined : { reason: 'AUTHORITATIVE_STATUS_REQUIRED' }, fields) => {
       const human = !operation?.statusUrl || ['STATUS_HTTP_400', 'STATUS_HTTP_401', 'STATUS_HTTP_403',
         'STATUS_HTTP_404', 'STATUS_FORMAT_INVALID', 'STATUS_ID_OR_STATE_MISMATCH', 'CLEANUP_NOT_CONFIRMED'].includes(opStatus?.reason);
+      const cause = fields?.cause;
       const error = browserFailure('RECONCILIATION_REQUIRED', 'reconcile',
         'A write may have reached the site. The outcome is unconfirmed and another write is blocked.',
         human ? 'human' : 'agent',
         human ? 'Verify this operation in the business system. Keep the original operation and trace IDs for manual reconciliation.'
           : 'Call browser_task with the same goal, target and operation ID. It will query authoritative status first. Escalate if it stays unknown.',
         'unknown');
-      const detail = { ...error, ...(opStatus?.reason && { reason: opStatus.reason }), previousTraceId: ledger.last()?.traceId };
-      await trace.record('recovery_required', { code: detail.code, mode: detail.recovery.mode, reason: detail.reason }).catch(() => {});
-      finalResult = failedBrowserTask(detail, trace.id, { ...fields, operationId: operation?.id });
+      const detail = {
+        ...error,
+        ...(opStatus?.reason && { reason: opStatus.reason }),
+        ...(cause && { cause }),
+        previousTraceId: ledger.last()?.traceId,
+      };
+      await trace.record('recovery_required', { code: detail.code, mode: detail.recovery.mode, reason: detail.reason, ...(cause?.code ? { causeCode: cause.code } : {}) }).catch(() => {});
+      const { cause: _ignoredCause, ...restFields } = fields ?? {};
+      finalResult = failedBrowserTask(detail, trace.id, { ...restFields, operationId: operation?.id });
       return finalResult;
     };
     const reconciled = output => {
@@ -222,8 +236,14 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
     }
     signal.throwIfAborted();
     // browser_task 已有 openBrowserOperation 针对 operationId/业务目标的精确防双写账本锁；
-    // 默认不再套粗粒度 origin 锁，避免同一域名下不同页面/多 Tab 并发任务被强行串行化导致排队劣化。
-    const shouldAcquireOriginLease = stateOptions.acquireOriginLease === true
+    // 默认不套粗粒度整源锁，但支持通过 acquireOriginLease / args.serializeRouteWrites / AAP_SERIALIZE_ROUTE_WRITES=1
+    // 启用同 Profile 同路由（origin+pathname）级细粒度写串行隔离，避免共享登录态下多 Agent 写冲突。
+    const leaseEnvCheck = stateOptions.env ?? process.env;
+    const shouldAcquireOriginLease = (
+      stateOptions.acquireOriginLease === true
+      || args.serializeRouteWrites === true
+      || leaseEnvCheck?.AAP_SERIALIZE_ROUTE_WRITES === '1'
+    )
       && !isUnlockedReadOnly
       && !args.dryRun
       && args.session !== 'isolated'
@@ -308,9 +328,47 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       }
       return result;
     }
+    const originalError = result.structuredContent?.error;
+    const networkProof = result.structuredContent?.networkWriteProof;
+    // 协议层精确副作用边界：无显式 operation 且被动 CDP 网络监控证明期间零写请求、零 WS 写帧、零下载时，
+    // 说明前端点击/切换未产生远端副作用，直接透传原始根因并释放隐式账本，避免假性 RECONCILIATION_REQUIRED 吞错。
+    const hasProvenZeroRemoteWrites = Boolean(
+      result.isError
+      && guard.dispatched()
+      && !operation
+      && !guard.uncertain()
+      && !deliveryError
+      && result.structuredContent?.tabCleanup?.status !== 'unverified'
+      && networkProof?.observed === true
+      && networkProof.mutatingRequestCount === 0
+      && networkProof.wsMutationCount === 0
+      && networkProof.downloadCount === 0,
+    );
+    if (hasProvenZeroRemoteWrites) {
+      await ledger.set('returned');
+      await trace.record('reconciliation_bypassed_zero_remote_writes', {
+        originalCode: originalError?.code,
+        networkWriteProof: networkProof,
+      }).catch(() => {});
+      return result;
+    }
     if (guard.uncertain() || (result.isError && guard.dispatched())) {
       const { tabCleanup, budget, downloadArtifacts } = result.structuredContent ?? {};
-      return await unresolved(undefined, { tabCleanup, budget, ...(deliveryError && { deliveryError }), ...(downloadArtifacts?.length > 0 && { downloadArtifacts }) });
+      const cause = originalError && typeof originalError === 'object'
+        ? {
+            code: originalError.code,
+            stage: originalError.stage,
+            message: String(originalError.message || '').slice(0, 260),
+          }
+        : undefined;
+      return await unresolved(undefined, {
+        tabCleanup,
+        budget,
+        ...(cause && { cause }),
+        ...(originalError && { originalError }),
+        ...(deliveryError && { deliveryError }),
+        ...(downloadArtifacts?.length > 0 && { downloadArtifacts }),
+      });
     }
     if (result.isError) return result;
     if (operation && guard.dispatched()) {

@@ -319,20 +319,57 @@ export function capturePageStateTelemetryInPage() {
     if (!/(auto|scroll|overlay)/.test(st.overflowY || '')) continue;
     const top = Math.round(el.scrollTop || 0);
     const maxScroll = Math.max(1, sh - ch);
+    const gridEl = el.matches?.('[role="grid"],[role="table"],table,[aria-rowcount],[data-total-rows]')
+      ? el
+      : el.querySelector?.('[role="grid"],[role="table"],table,[aria-rowcount],[data-total-rows]');
+    const rawTotalRows = Number(gridEl?.getAttribute?.('aria-rowcount') || gridEl?.getAttribute?.('data-total-rows') || 0);
+    const visibleRows = gridEl ? gridEl.querySelectorAll?.('[role="row"], tbody tr').length || 0 : 0;
     scrollables.push({
       selector: shortSel(el),
       scrollTop: top,
       scrollHeight: Math.round(sh),
       clientHeight: Math.round(ch),
       scrollPct: Math.min(100, Math.round((top / maxScroll) * 100)),
+      ...(Number.isFinite(rawTotalRows) && rawTotalRows > visibleRows && visibleRows > 0
+        ? { visibleRows, totalRows: rawTotalRows }
+        : {}),
     });
   }
   scrollables.sort((a, b) => (b.scrollHeight - b.clientHeight) - (a.scrollHeight - a.clientHeight));
+
+  const formErrors = [];
+  const seenFormErrors = new Set();
+  for (const el of allEls) {
+    if (!['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName) || !isVis(el)) continue;
+    const ariaInvalid = el.getAttribute?.('aria-invalid') === 'true';
+    const nativeInvalid = Boolean(
+      el.validity
+      && el.validity.valid === false
+      && el.validationMessage
+      && (String(el.value || '').length > 0 || (() => { try { return el.matches(':user-invalid'); } catch { return false; } })()),
+    );
+    if (!ariaInvalid && !nativeInvalid) continue;
+    const fieldName = (el.getAttribute?.('aria-label') || el.name || el.id || el.placeholder || el.tagName.toLowerCase()).trim().slice(0, 40);
+    let reason = '';
+    const errId = el.getAttribute?.('aria-errormessage');
+    if (errId) {
+      const rootNode = el.getRootNode?.() || document;
+      const errNode = rootNode.getElementById?.(errId.split(/\s+/)[0]);
+      if (errNode) reason = normText(errNode, 90);
+    }
+    if (!reason && el.validationMessage) reason = String(el.validationMessage).replace(/\s+/g, ' ').trim().slice(0, 90);
+    const summary = reason ? `${fieldName}: ${reason}` : `${fieldName}: invalid`;
+    if (seenFormErrors.has(summary)) continue;
+    seenFormErrors.add(summary);
+    formErrors.push(summary);
+    if (formErrors.length >= 3) break;
+  }
 
   return {
     accessGate,
     alerts,
     dialogs,
+    formErrors,
     scrollables: scrollables.slice(0, 3),
     layoutShift,
   };
@@ -363,15 +400,20 @@ export function formatStateDeltaBanner({ prevState = null, nextState = null, pre
     for (const dlg of closedDialogs.slice(0, 2)) {
       lines.push(`[STATE DELTA — DIALOG CLOSED: "${dlg}"${hasNewErrors ? ' (with new runtime/network errors — inspect above)' : ' (clean, 0 new errors)'}]`);
     }
+    const prevFormErrors = new Set(Array.isArray(prevState?.formErrors) ? prevState.formErrors : []);
+    const newFormErrors = (nextState.formErrors || []).filter(e => e && !prevFormErrors.has(e));
+    for (const fe of newFormErrors.slice(0, 2)) {
+      lines.push(`[STATE DELTA — FORM VALIDATION: "${fe}"]`);
+    }
     const prevCls = Number(prevState?.layoutShift?.cls || 0);
     const nextCls = Number(nextState.layoutShift?.cls || 0);
     if (nextCls >= 0.08 && (nextCls - prevCls >= 0.04 || !prevState)) {
       lines.push(`[STATE DELTA — LAYOUT SHIFT DETECTED: CLS=${nextCls} (${nextState.layoutShift?.shiftCount || 1} unprompted shift(s))]`);
     }
-    const bigScrolls = (nextState.scrollables || []).filter(s => s.scrollHeight >= s.clientHeight * 2);
+    const bigScrolls = (nextState.scrollables || []).filter(s => s.scrollHeight >= s.clientHeight * 2 || (s.totalRows && s.totalRows > (s.visibleRows || 0)));
     if (bigScrolls.length > 0) {
       const desc = bigScrolls.slice(0, 2)
-        .map(s => `${s.selector} scrollTop=${s.scrollTop}/${s.scrollHeight}px (${s.scrollPct}%, view=${s.clientHeight}px)`)
+        .map(s => `${s.selector} scrollTop=${s.scrollTop}/${s.scrollHeight}px (${s.scrollPct}%, view=${s.clientHeight}px${s.totalRows ? `, rows=${s.visibleRows}/${s.totalRows}` : ''})`)
         .join('; ');
       lines.push(`[SCROLLABLE CONTAINER: ${desc} — prefer filter/search controls if present, or scroll with deltaY=1200..2400 instead of tiny steps.]`);
     }

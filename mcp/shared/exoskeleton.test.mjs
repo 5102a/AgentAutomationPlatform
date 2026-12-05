@@ -530,13 +530,18 @@ test('Trace -> Recipe compiler handles real browser/desktop traces, unique place
   });
   hubToClose = hub;
 
-  const blockedBrowserRecipe = await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, dryRun: true });
-  assert.equal(blockedBrowserRecipe.isError, true);
-  assert.equal(blockedBrowserRecipe.structuredContent.error.code, 'BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB');
+  const browserPreview = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, dryRun: true })).structuredContent;
+  assert.equal(browserPreview.ok, true);
+  assert.equal(browserPreview.dryRun, true);
+  assert.ok(Array.isArray(browserPreview.steps) && browserPreview.steps.length >= 2);
 
-  const blockedBrowserSave = await hub.callTool('aap_recipe', { op: 'save', domain: 'browser', name: 'web-flow', steps: [{ op: 'click', selector: '#go' }] });
-  assert.equal(blockedBrowserSave.isError, true);
-  assert.equal(blockedBrowserSave.structuredContent.error.code, 'BROWSER_RECIPE_NOT_SUPPORTED_ON_HUB');
+  const savedBrowserRecipe = (await hub.callTool('aap_recipe', { op: 'compile_from_trace', domain: 'browser', traceId: browserTraceId, name: 'web-flow' })).structuredContent;
+  assert.equal(savedBrowserRecipe.ok, true);
+  assert.equal(savedBrowserRecipe.recipe.domain, 'browser');
+
+  const recipeTopic = (await hub.callTool('aap_discover', { topic: 'browser.recipe' })).structuredContent;
+  assert.equal(recipeTopic.topic, 'browser.recipe');
+  assert.ok(recipeTopic.example.advanced.recipe);
 
   const visualTopic = (await hub.callTool('aap_discover', { topic: 'browser.visual' })).structuredContent;
   assert.equal(visualTopic.topic, 'browser.visual');
@@ -567,6 +572,120 @@ test('Trace -> Recipe compiler handles real browser/desktop traces, unique place
     params: { text_1: 'a', text_2: 'b' },
   });
   assert.equal(tripped.structuredContent.error.code, 'RECIPE_DISABLED');
+});
+
+test('browser_task transparent Recipe Fast-Path hits zero-LLM batch, falls back to L2 on drift, and blocks fallback on uncertain write', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-hub-recipe-fastpath-'));
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  const kernel = openStateKernel({ dbPath: path.join(dir, 'state', 'aap.db'), env });
+  const calls = [];
+  let batchMode = 'ok';
+  const hub = createAapHub({
+    kernel,
+    env,
+    probeGateway: async () => ({ available: true }),
+    callDownstream: async (kind, toolName, args) => {
+      calls.push({ kind, toolName, args });
+      if (toolName === 'browser_batch') {
+        if (batchMode === 'ok') {
+          const payload = {
+            ok: true,
+            finalUrl: 'https://portal.example.test/orders',
+            completedSteps: args.steps.length,
+            steps: args.steps.map(s => ({ op: s.op, ok: true, text: s.op === 'read' ? 'PAID' : undefined })),
+          };
+          return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+        }
+        if (batchMode === 'drift') {
+          const payload = {
+            ok: false,
+            effect: 'not_dispatched',
+            failedStep: 0,
+            error: { code: 'BATCH_TARGET_MISSING', message: 'Selector #search missing' },
+          };
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+        }
+        if (batchMode === 'uncertain') {
+          const payload = {
+            ok: false,
+            dispatchUncertain: true,
+            effect: 'unknown',
+            error: { code: 'RECONCILIATION_REQUIRED', message: 'Write may have reached site', effect: 'unknown' },
+          };
+          return { isError: true, content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+        }
+      }
+      if (toolName === 'browser_task') {
+        const payload = { ok: true, completed: true, answer: 'L2 self-healed order status: PAID', sources: [args.startUrl] };
+        return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+      }
+      return { content: [{ type: 'text', text: '{}' }], structuredContent: {} };
+    },
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1) 保存浏览器确定性配方（首步带与 startUrl 相同的 goto，验证快路径自动去重）
+  const saved = await hub.callTool('aap_recipe', {
+    op: 'save',
+    name: 'order-status-lookup',
+    domain: 'browser',
+    description: 'Query order status',
+    steps: [
+      { op: 'goto', url: 'https://portal.example.test/orders' },
+      { op: 'fill', selector: '#search', value: '{{orderId}}' },
+      { op: 'read', selector: '#status' },
+    ],
+    assertions: [{ type: 'url_prefix', value: 'https://portal.example.test/orders' }],
+  });
+  assert.equal(saved.isError, undefined);
+
+  // 2) 快路径命中：零 LLM 直跑 browser_batch，首步重复 goto 被剔除，配方成功数 +1
+  const hit = await hub.callTool('browser_task', {
+    goal: 'Query order status',
+    startUrl: 'https://portal.example.test/orders',
+    advanced: { recipe: 'order-status-lookup', recipeParams: { orderId: 'ORD-42' } },
+  });
+  assert.equal(hit.isError, undefined);
+  assert.equal(hit.structuredContent.executionPath, 'recipe_fast_path');
+  assert.equal(hit.structuredContent.recipe, 'order-status-lookup');
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].toolName, 'browser_batch');
+  assert.equal(calls[0].args.steps.length, 2, 'redundant leading goto should be stripped');
+  assert.equal(calls[0].args.steps[0].value, 'ORD-42');
+  assert.equal(kernel.getRecipe('order-status-lookup').successCount, 1);
+
+  // 3) DOM 漂移（无副作用失败）：自动降低配方健康分并在同一次调用内无缝回退 L2 自愈
+  batchMode = 'drift';
+  calls.length = 0;
+  const healed = await hub.callTool('browser_task', {
+    goal: 'Query order status',
+    startUrl: 'https://portal.example.test/orders',
+    advanced: { useRecipe: true, recipeParams: { orderId: 'ORD-43' } },
+  });
+  assert.equal(healed.isError, undefined);
+  assert.equal(healed.structuredContent.executionPath, 'l2_after_recipe_fallback');
+  assert.equal(healed.structuredContent.recipeFallback.recipe, 'order-status-lookup');
+  assert.equal(healed.structuredContent.recipeFallback.reason, 'BATCH_TARGET_MISSING');
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].toolName, 'browser_batch');
+  assert.equal(calls[1].toolName, 'browser_task');
+  assert.match(calls[1].args.recoveryHint, /order-status-lookup/);
+  assert.equal(kernel.getRecipe('order-status-lookup').failureStreak, 1);
+
+  // 4) 不确定写失败：严禁自动回退 L2，防止双写事故
+  batchMode = 'uncertain';
+  calls.length = 0;
+  const blocked = await hub.callTool('browser_task', {
+    goal: 'Query order status',
+    startUrl: 'https://portal.example.test/orders',
+    advanced: { recipe: 'order-status-lookup', recipeParams: { orderId: 'ORD-44' } },
+  });
+  assert.equal(blocked.isError, true);
+  assert.equal(blocked.structuredContent.error.code, 'RECONCILIATION_REQUIRED');
+  assert.equal(calls.length, 1, 'must NOT fall back to L2 after an uncertain write');
 });
 
 test('web-dry-run builds write-shield mockRoutes, redacts sensitive body fields, and extracts intercepted diffs', () => {

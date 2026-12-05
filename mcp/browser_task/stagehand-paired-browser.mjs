@@ -882,6 +882,20 @@ export function createStagehandPairedBrowser(config, signal) {
     return '';
   }
 
+  async function waitForPostActionQuiescence() {
+    // 仅当被动 CDP 明确观测到有在途 XHR/Fetch 时才短暂等待收敛（上限 350ms）；
+    // 静态页面/无在途请求时零额外 DOM 阻塞，避免每步拖慢整体响应速度。
+    if (!activeSession?.getDiagnostics) return;
+    const netDeadline = Date.now() + 350;
+    while (Date.now() < netDeadline) {
+      signal.throwIfAborted();
+      const diag = await activeSession.getDiagnostics().catch(() => null);
+      const inFlight = Number(diag?.networkObservation?.inFlightFetchCount || 0);
+      if (inFlight <= 0) break;
+      await delay(65, undefined, { signal }).catch(() => {});
+    }
+  }
+
   async function executeWaitCondition(page, wait) {
     const waitBudget = wait.timeoutMs ?? 10_000;
     const deadline = Date.now() + waitBudget;
@@ -1269,7 +1283,17 @@ export function createStagehandPairedBrowser(config, signal) {
         break;
       }
     }
-    if (wait !== undefined) await executeWaitCondition(page, wait);
+    if (wait !== undefined) {
+      await executeWaitCondition(page, wait);
+    } else if (executed > 0 && !navigatedMidBatch) {
+      const hasInteractiveTrigger = actions.some(a =>
+        ['click', 'dblclick', 'select', 'drag'].includes(a.op)
+        || (a.op === 'press' && /^(?:enter|return|space| )$/i.test(String(a.key || '').trim())),
+      );
+      if (hasInteractiveTrigger) {
+        await waitForPostActionQuiescence();
+      }
+    }
     const snap = await takeSnapshot(page);
     setPostUrl(snap.url);
     const sideEvents = await formatRecentSideEvents();

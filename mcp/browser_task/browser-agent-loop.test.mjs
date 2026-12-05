@@ -4,7 +4,13 @@ import { once } from 'node:events';
 import test from 'node:test';
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
-import { compactBrowserMessages, runInProcessBrowserAgent } from './browser-agent-loop.mjs';
+import {
+  applyPromptCacheBreakpoints,
+  compactBrowserMessages,
+  computeToolResultStateHash,
+  detectLoopStagnation,
+  runInProcessBrowserAgent,
+} from './browser-agent-loop.mjs';
 
 test('compactBrowserMessages folds initial snapshot and older tool snapshots while preserving the latest two', () => {
   const bigInitial = JSON.stringify({ startUrl: 'https://example.test/0', goal: 'read' })
@@ -286,4 +292,103 @@ test('runInProcessBrowserAgent injects LOOP GUARD nudge after 3 consecutive repe
   });
   assert.equal(outcome.subtype, 'success');
   assert.equal(sawLoopGuard, true);
+});
+
+test('detectLoopStagnation catches A<->B oscillation, 3-step cycles, and semantic state stagnation while allowing progress', () => {
+  assert.equal(detectLoopStagnation({ recentCallSigs: ['a', 'b', 'c'], recentStateHashes: ['h1', 'h2', 'h3'], consecutiveErrorTurns: 0 }), null);
+
+  const exact = detectLoopStagnation({ recentCallSigs: ['x', 'a', 'a', 'a'] });
+  assert.equal(exact?.kind, 'exact_repeat');
+
+  const osc2 = detectLoopStagnation({ recentCallSigs: ['open', 'close', 'open', 'close'] });
+  assert.equal(osc2?.kind, 'oscillation');
+
+  const osc3 = detectLoopStagnation({ recentCallSigs: ['s1', 's2', 's3', 's1', 's2', 's3'] });
+  assert.equal(osc3?.kind, 'oscillation');
+
+  const stagnant = detectLoopStagnation({
+    recentCallSigs: ['click:1', 'click:2', 'scroll:3', 'click:4'],
+    recentStateHashes: ['same', 'same', 'same', 'same'],
+  });
+  assert.equal(stagnant?.kind, 'state_stagnation');
+
+  const h1 = computeToolResultStateHash([{ content: '[TIME BUDGET WARNING: ~15s remaining]\nExecuted 1/1 action(s).\nURL: https://example.test/a\n\n[0-1] button Save' }]);
+  const h2 = computeToolResultStateHash([{ content: 'Executed 2/2 action(s).\nURL: https://example.test/a\n\n[0-1] button Save' }]);
+  const h3 = computeToolResultStateHash([{ content: 'Executed 1/1 action(s).\nURL: https://example.test/b\n\n[0-1] button Done' }]);
+  assert.ok(h1 && h1 === h2, 'same page state with different timing banners should hash identically');
+  assert.notEqual(h1, h3, 'changed URL/DOM should produce a different state hash');
+});
+
+test('compactBrowserMessages preserves high-signal state banners and headings when folding older snapshots', () => {
+  const errSnap = 'Executed 1/1 action(s).\n[NEW FAILED REQUEST: HTTP 422 https://example.test/api/save]\n[STATE DELTA — ALERT/STATUS: "Quota conflict"]\nURL: https://example.test/step-1\n\n[0-1] heading Storage Quota\n' + '[0-2] button Row\n'.repeat(55);
+  const laterSnap = n => `Executed 1/1 action(s).\nURL: https://example.test/step-${n}\n\n` + '[0-1] button Next\n'.repeat(55);
+  const messages = [
+    { role: 'user', content: 'multi-route audit' },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: errSnap }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't2', content: laterSnap(2) }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't3', content: laterSnap(3) }] },
+  ];
+  const compacted = compactBrowserMessages(messages, { maxSnapshots: 2, foldStride: 1 });
+  const foldedText = compacted[1].content[0].content;
+  assert.match(foldedText, /Earlier page snapshot folded/);
+  assert.match(foldedText, /NEW FAILED REQUEST: HTTP 422/);
+  assert.match(foldedText, /STATE DELTA — ALERT\/STATUS/);
+  assert.match(foldedText, /heading Storage Quota/);
+});
+
+test('applyPromptCacheBreakpoints marks system, last tool, and penultimate user block; runInProcessBrowserAgent falls back cleanly on HTTP 400 cache_control rejection', async t => {
+  const longSys = 'S'.repeat(300);
+  const tools = [{ name: 't1', description: 'a', input_schema: {} }, { name: 't2', description: 'b', input_schema: {} }];
+  const msgs = [
+    { role: 'user', content: 'initial goal' },
+    { role: 'assistant', content: [{ type: 'text', text: 'working' }] },
+    { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'ok' }] },
+  ];
+  const cached = applyPromptCacheBreakpoints({ systemPrompt: longSys, anthropicTools: tools, messages: msgs, enablePromptCache: true });
+  assert.deepEqual(cached.system[0].cache_control, { type: 'ephemeral' });
+  assert.equal(cached.tools[0].cache_control, undefined);
+  assert.deepEqual(cached.tools[1].cache_control, { type: 'ephemeral' });
+  assert.equal(cached.messages, msgs, 'default mode keeps messages untouched for automatic prefix KV cache stability');
+
+  const cachedWithMsg = applyPromptCacheBreakpoints({ systemPrompt: longSys, anthropicTools: tools, messages: msgs, enablePromptCache: true, cacheMessageBreakpoint: true });
+  assert.deepEqual(cachedWithMsg.messages[0].content[0].cache_control, { type: 'ephemeral' });
+  assert.equal(msgs[0].content, 'initial goal', 'must not mutate input messages');
+
+  // Gateway rejecting cache_control with HTTP 400 triggers automatic single fallback without cache_control
+  const mcpServer = new McpServer({ name: 'test-cache-fallback', version: '1.0.0' });
+  mcpServer.registerTool('snapshot', { description: 'snap', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: 'ok' }] }));
+  let attempts = 0;
+  const gateway = createServer(async (req, res) => {
+    attempts += 1;
+    const raw = await new Response(req).text();
+    if (raw.includes('cache_control')) {
+      res.writeHead(400, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ error: { type: 'invalid_request_error', message: 'Unsupported field: cache_control' } }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    const done = JSON.stringify({ completed: true, answer: 'fallback-ok', sources: ['https://example.test/'] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 20 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: done } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 10 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: longSys,
+    initialPrompt: 'read',
+    allowedTools: ['mcp__stagehand__snapshot'],
+    maxTurns: 2,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(out.subtype, 'success');
+  assert.equal(JSON.parse(out.result).answer, 'fallback-ok');
+  assert.equal(attempts, 2);
 });

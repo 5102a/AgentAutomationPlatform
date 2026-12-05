@@ -53,8 +53,8 @@ const FORBIDDEN_EVAL_HARDCODE_PATTERNS = [
   { label: 'REAL Bench 靶场域名/站点标识', regex: /\bevals-(?:gomail|dashdish|staynb|opendining|marrisuite|topwork|networkin|gocalendar|udriver|omnizon|zilloft)\b/i },
   { label: 'REAL Bench v2 题目 ID', regex: /\bv2\.(?:gomail|dashdish|staynb|opendining|marrisuite|topwork|networkin|gocalendar|udriver|omnizon|zilloft)-\d+\b/i },
   { label: 'WebClone 评测适配器专属字段', regex: /\b(?:WebCloneEvaluator|webclones\/v2)\b/ },
-  { label: '前端专精题库单题编号特化', regex: /['"`](?:F[EH]|FSP)(?:0[1-9]|[1-9]\d)['"`]/ },
-  { label: '评测集文件直连耦合', regex: /\b(?:frontend-work-tasks|frontend-work-fixtures|frontend-qa-hard-tasks|frontend-qa-hard-fixtures|frontend-qa-spa-tasks|frontend-qa-spa-fixtures|suite-registry|real-bench-adapter|webarena-verified-adapter)\b/ },
+  { label: '前端专精题库单题编号特化', regex: /['"`](?:(?:F[EH]|FSP)(?:0[1-9]|[1-9]\d)|FW2\d{2})['"`]/ },
+  { label: '评测集文件直连耦合', regex: /\b(?:frontend-work-tasks|frontend-work-fixtures|frontend-qa-hard-tasks|frontend-qa-hard-fixtures|frontend-qa-spa-tasks|frontend-qa-spa-fixtures|frontend-qa-wave2-tasks|frontend-qa-wave2-fixtures|suite-registry|real-bench-adapter|webarena-verified-adapter)\b/ },
 ];
 
 const REQUIRED_PRODUCT_SKILL_TOKENS = [

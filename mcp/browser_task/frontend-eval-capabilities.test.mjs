@@ -552,4 +552,20 @@ test('formatStateDeltaBanner emits only newly changed alerts, dialogs, URLs, CLS
     hasNewErrors: false,
   });
   assert.match(closedBanner, /DIALOG CLOSED: "Detail Drawer" \(clean, 0 new errors\)/);
+
+  // 新增表单校验态与虚拟滚动表行数视口遥测
+  const validationBanner = formatStateDeltaBanner({
+    prevState: { alerts: [], dialogs: [], formErrors: [], scrollables: [], layoutShift: { cls: 0, shiftCount: 0 } },
+    nextState: {
+      alerts: [],
+      dialogs: [],
+      formErrors: ['email: Please enter a valid email address'],
+      scrollables: [{ selector: '#vgrid', scrollTop: 1200, scrollHeight: 9600, clientHeight: 400, scrollPct: 13, visibleRows: 16, totalRows: 240 }],
+      layoutShift: { cls: 0, shiftCount: 0 },
+    },
+    prevUrl: 'http://127.0.0.1/form',
+    nextUrl: 'http://127.0.0.1/form',
+  });
+  assert.match(validationBanner, /STATE DELTA — FORM VALIDATION: "email: Please enter a valid email address"/);
+  assert.match(validationBanner, /rows=16\/240/);
 });

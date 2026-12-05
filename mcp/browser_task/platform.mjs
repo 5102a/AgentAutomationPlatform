@@ -201,6 +201,8 @@ export function resolveGatewayConfig(config = {}) {
 export function estimateTaskBudget({
   goal = '',
   timeoutMs,
+  visualFidelity = 'standard',
+  referenceImagesCount = 0,
 } = {}) {
   if (typeof timeoutMs === 'number' && Number.isFinite(timeoutMs)) {
     const clamped = Math.max(15_000, Math.min(300_000, Math.round(timeoutMs)));
@@ -218,7 +220,7 @@ export function estimateTaskBudget({
   const reasons = [];
 
   const interactiveRe = /\b(click|fill|type|select|submit|login|search|filter|upload|drag|scroll|navigate|open|edit|delete|toggle|create|add|paginate)\b|填写|输入|点击|选择|提交|搜索|筛选|切换|翻页|分页|下拉|上传|进入|新增|添加|勾选|修改|编辑|删除|双击|滚动|拖拽|右键/gi;
-  const qaAnnotateRe = /\b(annotate|screenshot|visual|qa|audit|layout|highlight|bug|inspect|compare)\b|标注|截图|验收|对比|巡检|排版|溢出|截断|高亮/gi;
+  const qaAnnotateRe = /\b(annotate|screenshot|visual|qa|audit|layout|highlight|bug|inspect|compare|refactor|redesign|css|responsive|breakpoint|dark\s*mode|aesthetic|wcag)\b|标注|截图|验收|对比|巡检|排版|溢出|截断|高亮|重构|美化|审美|样式|多断点|暗黑/gi;
   const multiStepRe = /\b(then|after|all|every|each|multiple|pages|list|table|batch|step|next page)\b|然后|接着|依次|分别|多个|批量|所有|逐个|每一|多页|下一页|第\s*\d+\s*页|\d+\)/gi;
 
   const interactiveHits = (text.match(interactiveRe) ?? []).length;
@@ -240,6 +242,14 @@ export function estimateTaskBudget({
   if (text.length > 260) {
     score += 1;
     reasons.push('long-goal');
+  }
+  if (String(visualFidelity || '').toLowerCase() === 'high') {
+    score += 1;
+    reasons.push('visual-high');
+  }
+  if (Number(referenceImagesCount) > 0) {
+    score += 1;
+    reasons.push(`ref-images(${Number(referenceImagesCount)})`);
   }
 
   let complexity;

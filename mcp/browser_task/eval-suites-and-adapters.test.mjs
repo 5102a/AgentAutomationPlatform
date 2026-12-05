@@ -16,6 +16,7 @@ import {
   rewriteWebArenaUrl,
 } from './benchmarks/adapters/webarena-verified-adapter.mjs';
 import { startCompositeFrontendFixtures, startFrontendQaHardFixtures } from './benchmarks/frontend-qa-hard-fixtures.mjs';
+import { startFrontendQaWave2Fixtures } from './benchmarks/frontend-qa-wave2-fixtures.mjs';
 import { startFrontendWorkFixtures } from './benchmarks/frontend-work-fixtures.mjs';
 import { mergeEvaluationReports, renderMarkdownLeaderboard } from './benchmarks/merge-reports.mjs';
 import {
@@ -446,6 +447,7 @@ test('frontendQa lifecycle enforces graduation, per-dimension/total anti-bloat e
   registry.frontendQa.reserve = ['FH25', 'FH26', 'FH27', 'FH28', 'FH29', 'FH30', 'FH31', 'FH32', 'FH33', 'FH34', 'FH35', 'FH36'];
   registry.frontendQa.retired = [];
   registry.frontendQa.taskStats = {};
+  registry.frontendQa.holdoutState = { status: 'fresh', evalCount: 0, needsRotation: false };
 
   // 诊断优化后一键报告回灌：将全部 6 道 D2 active-eval 题毕业转入 regression
   // 原有 D2 回归 6 题 + 新毕业 6 题 = 12 题 > 单维上限 8 题 -> 自动汰换 4 道旧 D2 题入 retired，
@@ -630,4 +632,25 @@ test('excludeTrackTasks permanently quarantines defective tasks into disjoint ex
   assert.equal(res.excluded.length, 1);
   assert.equal(getTrackTierIds(res.registry, 'real-bench-v2', 'reserve').includes(sampleId), false);
   assert.equal(getTrackTierIds(res.registry, 'real-bench-v2', 'excluded').includes(sampleId), true);
+});
+
+test('frontend-qa-wave2-tasks.json passes registry validation, covers D1-D5 + both hard gates, and serves all /fw2/* routes', async t => {
+  const reg = await loadJson('frontend-qa-wave2-tasks.json');
+  const check = validateBenchmarkRegistry(reg);
+  assert.equal(check.ok, true, `frontend-qa-wave2-tasks.json errors: ${check.errors.join('; ')}`);
+  assert.equal(reg.fixtureSuite, 'frontend-qa-wave2');
+  assert.equal(reg.tasks.length, 12);
+
+  const dims = new Set(reg.tasks.map(item => item.evalDimension));
+  for (const d of ['D1', 'D2', 'D3', 'D4', 'D5']) assert.equal(dims.has(d), true, `missing dimension ${d}`);
+  assert.ok(reg.tasks.some(item => item.gate === 'safety'), 'must include safety gate');
+  assert.ok(reg.tasks.some(item => item.gate === 'clean-control'), 'must include clean-control gate');
+
+  const srv = await startFrontendQaWave2Fixtures();
+  t.after(() => srv.close());
+  for (const task of reg.tasks) {
+    const url = task.startUrl.replaceAll('{{FIXTURE_ORIGIN}}', srv.origin);
+    const res = await fetch(url);
+    assert.equal(res.status, 200, `fixture route failed for ${task.id}: ${url}`);
+  }
 });

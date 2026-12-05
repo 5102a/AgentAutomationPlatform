@@ -412,14 +412,18 @@ def run_native_real_bench(args: argparse.Namespace) -> List[Dict[str, Any]]:
                     usage = None
                     answer = None
                     exec_err = None
+                    trace_id = None
+                    model_requests = None
+                    error_code = None
+                    error_cause = None
                     env_state: Dict[str, Any] = {}
                     reward = 0.0
                     eval_msg = ""
 
                     try:
-                        # Step 1: 引擎级 CDP Storage.clearDataForOrigin + IndexedDB/localStorage 全清，再加载 /config（偶发冷启动瞬断允许重试一次，失败严禁继续）
+                        # Step 1: 引擎级 CDP Storage.clearDataForOrigin + IndexedDB/localStorage 全清，再加载 /config（偶发冷启动瞬断允许退避重试，失败严禁继续）
                         reset_res: Dict[str, Any] = {}
-                        for reset_attempt in range(2):
+                        for reset_attempt in range(3):
                             reset_res = client.call_tool(
                                 "browser_batch",
                                 {
@@ -427,13 +431,13 @@ def run_native_real_bench(args: argparse.Namespace) -> List[Dict[str, Any]]:
                                     "provider": chosen_provider,
                                     "clearOriginStorage": True,
                                     "steps": [{"op": "wait", "ms": 1500}],
-                                    "timeoutMs": 19000,
+                                    "timeoutMs": 20000,
                                 },
                             )
                             if not reset_res.get("isError"):
                                 break
-                            if reset_attempt == 0:
-                                time.sleep(1.5)
+                            if reset_attempt < 2:
+                                time.sleep(1.5 * (reset_attempt + 1))
                         if reset_res.get("isError"):
                             raise RuntimeError(f"Origin state reset failed: {reset_res.get('content')}")
                         client.call_tool(
@@ -442,7 +446,7 @@ def run_native_real_bench(args: argparse.Namespace) -> List[Dict[str, Any]]:
                                 "startUrl": finish_url,
                                 "provider": chosen_provider,
                                 "maxTextChars": 200,
-                                "waitFor": {"selector": "pre", "ms": 800, "timeoutMs": 12000},
+                                "waitFor": {"selector": "pre", "ms": 800, "timeoutMs": 15000},
                             },
                         )
 
@@ -462,9 +466,18 @@ def run_native_real_bench(args: argparse.Namespace) -> List[Dict[str, Any]]:
                         sc = task_res.get("structuredContent") or {}
                         usage = sc.get("usage")
                         answer = sc.get("answer")
+                        trace_id = sc.get("traceId")
+                        model_requests = sc.get("modelRequests")
+                        error_code = None
+                        error_cause = None
                         if task_res.get("isError"):
                             err_obj = sc.get("error")
-                            exec_err = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj or "browser_task failed")
+                            if isinstance(err_obj, dict):
+                                error_code = err_obj.get("code")
+                                error_cause = err_obj.get("cause")
+                                exec_err = err_obj.get("message") or str(err_obj)
+                            else:
+                                exec_err = str(err_obj or "browser_task failed")
 
                         # Step 3: 零 LLM 无损分片提取官方 /finish env_state JSON
                         env_state = fetch_finish_env_state(client, finish_url, provider=chosen_provider)
@@ -490,7 +503,11 @@ def run_native_real_bench(args: argparse.Namespace) -> List[Dict[str, Any]]:
                         "cum_reward": float(reward or 0.0),
                         "elapsedMs": elapsed_ms,
                         "usage": usage,
+                        "traceId": trace_id,
+                        "modelRequests": model_requests,
                         "answer": answer,
+                        "errorCode": None if ok else error_code,
+                        "errorCause": None if ok else error_cause,
                         "error": None if ok else (exec_err or eval_msg or "REAL WebCloneEvaluator returned reward=0"),
                     }
                     task_records.append(record)

@@ -16,6 +16,24 @@ import { nativeFiles, readChromeProfileNames, readState, writeState } from './st
 import { recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
 import { createHeavyCommandGate, resolveHeavyConcurrency } from './stagehand-heavy-gate.mjs';
 import { deliverDownloadedFile } from './stagehand-download-delivery.mjs';
+import { classifyNetworkSideEffect } from './web-dry-run.mjs';
+
+function stripUrlQueryForDiagnostics(rawUrl) {
+  if (typeof rawUrl !== 'string' || !rawUrl.trim()) return '';
+  try {
+    const parsed = new URL(rawUrl.trim());
+    return `${parsed.origin}${parsed.pathname}`.slice(0, 500);
+  } catch {
+    return String(rawUrl).split(/[?#]/, 1)[0].slice(0, 500);
+  }
+}
+
+function pruneInFlightNetworkRequests(map, now = Date.now()) {
+  if (!map || map.size === 0) return;
+  for (const [reqId, startedAt] of map.entries()) {
+    if (now - startedAt > 15_000) map.delete(reqId);
+  }
+}
 
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const [, , configFile, requestedProvider] = process.argv;
@@ -491,6 +509,40 @@ function recordDiagnosticEvent(task, method, params) {
       lineNumber: details.lineNumber,
       timestamp: Date.now(),
     });
+  } else if (method === 'Network.requestWillBeSent') {
+    const req = params.request || {};
+    const resType = String(params.type || '');
+    const now = Date.now();
+    if (params.requestId && (resType === 'XHR' || resType === 'Fetch')) {
+      task.inFlightNetworkRequests ??= new Map();
+      pruneInFlightNetworkRequests(task.inFlightNetworkRequests, now);
+      if (task.inFlightNetworkRequests.size < 200) {
+        task.inFlightNetworkRequests.set(params.requestId, now);
+      }
+      task.lastNetworkActivityAt = now;
+    }
+    const classified = classifyNetworkSideEffect({
+      method: req.method,
+      url: req.url,
+      postData: req.postData,
+      headers: req.headers,
+      resourceType: resType,
+      allowReadOnlyQueries: true,
+    });
+    if (classified.mutating) {
+      diag.mutatingRequests ??= [];
+      pushBounded(diag.mutatingRequests, {
+        method: String(req.method || 'POST').toUpperCase(),
+        url: stripUrlQueryForDiagnostics(req.url),
+        classification: classified.classification,
+        ...(classified.operationName ? { operationName: classified.operationName } : {}),
+        timestamp: now,
+      });
+    }
+  } else if (method === 'Network.loadingFinished') {
+    if (params.requestId && task.inFlightNetworkRequests?.delete(params.requestId)) {
+      task.lastNetworkActivityAt = Date.now();
+    }
   } else if (method === 'Network.responseReceived') {
     const status = params.response?.status;
     if (typeof status === 'number' && status >= 400) {
@@ -503,6 +555,9 @@ function recordDiagnosticEvent(task, method, params) {
       });
     }
   } else if (method === 'Network.loadingFailed') {
+    if (params.requestId && task.inFlightNetworkRequests?.delete(params.requestId)) {
+      task.lastNetworkActivityAt = Date.now();
+    }
     if (!params.canceled) {
       pushBounded(diag.failedRequests, {
         requestId: params.requestId,
@@ -815,7 +870,9 @@ const server = createServer(async (req, res) => {
         lane: Boolean(laneHeaders),
         foreground,
         ...(mockEvaluator ? { mockEvaluator } : {}),
-        diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
+        inFlightNetworkRequests: new Map(),
+        lastNetworkActivityAt: 0,
+        diagnostics: { consoleErrors: [], pageErrors: [], failedRequests: [], mutatingRequests: [], dialogs: [], downloads: [], capturedRequests: [], webSocketFrames: [] },
       };
       tasks.set(id, task);
       res.once('close', () => {
@@ -848,7 +905,17 @@ const server = createServer(async (req, res) => {
       if (!task) return reply(res, 404, { error: 'Task not found.' });
       // 迟到应答随诊断一起上报：调用方在"超时后想重试一次"之前，先看看上一次其实有没有生效。
       const late = drainLateReplies(task.id);
-      return reply(res, 200, { ...task.diagnostics, ...(late.length > 0 && { lateReplies: late }) });
+      pruneInFlightNetworkRequests(task.inFlightNetworkRequests);
+      return reply(res, 200, {
+        ...task.diagnostics,
+        networkObservation: {
+          observed: true,
+          inFlightFetchCount: task.inFlightNetworkRequests?.size ?? 0,
+          mutatingRequestCount: Array.isArray(task.diagnostics.mutatingRequests) ? task.diagnostics.mutatingRequests.length : 0,
+          lastNetworkActivityAt: task.lastNetworkActivityAt ?? 0,
+        },
+        ...(late.length > 0 && { lateReplies: late }),
+      });
     }
     const tabsMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/tabs$/);
     if (req.method === 'GET' && tabsMatch) {

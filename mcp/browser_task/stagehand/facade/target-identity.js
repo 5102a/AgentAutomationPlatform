@@ -120,6 +120,33 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         if (v) tags.push(`[val=${JSON.stringify(v)}]`);
       }
     }
+    const expanded = element.getAttribute('aria-expanded');
+    if (expanded === 'true') tags.push('[expanded]');
+    else if (expanded === 'false') tags.push('[collapsed]');
+    if (element.disabled === true || element.getAttribute('aria-disabled') === 'true') {
+      tags.push('[disabled]');
+    }
+    const ariaInvalid = element.getAttribute('aria-invalid') === 'true';
+    const hasNativeInvalid = Boolean(
+      element.validity
+      && element.validity.valid === false
+      && element.validationMessage
+      && (
+        String(element.value || '').length > 0
+        || (() => { try { return element.matches(':user-invalid'); } catch { return false; } })()
+      ),
+    );
+    if (ariaInvalid || hasNativeInvalid) {
+      let errMsg = '';
+      const errId = element.getAttribute('aria-errormessage') || element.getAttribute('aria-describedby');
+      if (errId) {
+        const rootNode = element.getRootNode?.() || document;
+        const errEl = rootNode.getElementById?.(errId.split(/\s+/)[0]);
+        if (errEl) errMsg = normalize(errEl.innerText || errEl.textContent || '').slice(0, 60);
+      }
+      if (!errMsg && element.validationMessage) errMsg = normalize(element.validationMessage).slice(0, 60);
+      tags.push(errMsg ? `[invalid=${JSON.stringify(errMsg)}]` : '[invalid]');
+    }
     return tags.length > 0 ? tags.join(' ') : null;
   };
   const changes = Symbol.for('aap.snapshot.observer');

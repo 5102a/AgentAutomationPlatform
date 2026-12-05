@@ -295,7 +295,12 @@ server.registerTool('browser_trace', {
 });
 
 function checkedTask(args, extra, options) {
-  const budget = estimateTaskBudget({ goal: args.goal, timeoutMs: args.timeoutMs });
+  const budget = estimateTaskBudget({
+    goal: args.goal,
+    timeoutMs: args.timeoutMs,
+    visualFidelity: args.visualFidelity,
+    referenceImagesCount: Array.isArray(args.referenceImages) ? args.referenceImages.length : 0,
+  });
   const traceMeta = extractTraceContextFromMeta(extra?._meta);
   return runBrowserTaskWithinDeadline(
     recoveryRoot,
@@ -394,7 +399,12 @@ async function runBrowserTaskRequest({ parallel, lanePreset, laneHeaders, laneUr
   if (strategy === 'verify' && instances < 2) return fail('Verification requires at least two read replicas.');
 
   const started = performance.now();
-  const executionBudget = estimateTaskBudget({ goal: args.goal, timeoutMs: args.timeoutMs }).budgetMs;
+  const executionBudget = estimateTaskBudget({
+    goal: args.goal,
+    timeoutMs: args.timeoutMs,
+    visualFidelity: args.visualFidelity,
+    referenceImagesCount: Array.isArray(args.referenceImages) ? args.referenceImages.length : 0,
+  }).budgetMs;
   const totalBudget = readOnlyGoal && args.timeoutMs === undefined
     ? Math.min(300_000, executionBudget + estimateTaskBudget({ goal: readOnlyGoal }).budgetMs)
     : executionBudget;
@@ -513,7 +523,12 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
 
   const allowBatch = Boolean(selected && !operation && !readOnly && mode !== 'readonly' && guideMode === 'off');
   const allowedTools = allowBatch ? [...tools, 'mcp__stagehand__batch'] : readOnly ? readTools : tools;
-  const budget = estimateTaskBudget({ goal, timeoutMs });
+  const budget = estimateTaskBudget({
+    goal,
+    timeoutMs,
+    visualFidelity: effectiveVisualFidelity,
+    referenceImagesCount: Array.isArray(referenceImages) ? referenceImages.length : 0,
+  });
   const controller = new AbortController();
   const idleController = new AbortController();
   const signal = AbortSignal.any([
@@ -699,6 +714,17 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     }).then(res => { result = res; });
     await Promise.race([runLoop, cancelled]);
     const lastError = guard?.lastError();
+    if (!guard?.uncertain() && lastError?.stage === 'target' && typeof result?.result === 'string' && result.result.trim()) {
+      // 若页面弹出的登录/MFA/SSO 模态框遮挡了原按钮触发 TARGET_UNAVAILABLE，且 Agent 识别后按安全协议交还人工，
+      // 必须优先保留 USER_ACCESS_REQUIRED(mode=human)，不得被前置 target 错误覆盖。
+      const preParsed = parseBrowserTaskOutput(result.result);
+      const liveGate = browser.observedAccessGate?.();
+      if (preParsed.blocked) {
+        blocked = preParsed.blocked;
+      } else if (liveGate?.kind && preParsed.completed === false) {
+        blocked = liveGate.kind;
+      }
+    }
     if (guard?.uncertain() || lastError?.stage === 'target' || lastError?.code === 'WRITE_BATCH_REQUIRES_SINGLE_ACTION') {
       throw new Error('A browser action could not be verified.');
     }
@@ -890,6 +916,26 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         ? `Browser task cancelled by caller after ${failedElapsedSec}s (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`
         : `Browser task timed out (budget ${Math.round(budget.budgetMs / 1000)}s, complexity=${budget.complexity})`;
     const message = signal.aborted ? abortMessage : String(error.message || error);
+    // 在关闭任务 Tab 前以极短超时采集被动 CDP 写请求证明，供外层区分“纯前端交互失败”与“可能已触达后端写操作”
+    let networkWriteProof;
+    if (browser?.diagnostics) {
+      const diagSnap = await Promise.race([
+        browser.diagnostics().catch(() => null),
+        new Promise(resolve => setTimeout(() => resolve(null), 400)),
+      ]);
+      if (diagSnap?.networkObservation?.observed === true) {
+        const wsMutationCount = Array.isArray(diagSnap.webSocketFrames)
+          ? diagSnap.webSocketFrames.filter(f => f?.direction === 'sent').length
+          : 0;
+        const downloadCount = Array.isArray(diagSnap.downloads) ? diagSnap.downloads.length : 0;
+        networkWriteProof = {
+          observed: true,
+          mutatingRequestCount: Number(diagSnap.networkObservation.mutatingRequestCount) || 0,
+          wsMutationCount,
+          downloadCount,
+        };
+      }
+    }
     const tabCleanup = await browser?.finish(signal.aborted).catch(() => ({ status: 'unverified' }));
     const authRedirect = /AUTH_REDIRECT_REQUIRED:/i.test(message);
     const auth = !authRedirect && /pairing|not paired|profile.*mismatch|native messaging|unauthorized|extension is not|stagehand is offline|credential missing|invalid api key/i.test(message);
@@ -940,7 +986,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
             'agent', 'Narrow this call to one section or one question, or raise timeoutMs so the turn budget grows, then retry. The page state is consistent; no action is left half-applied.')
         : browserFailure(
           signal.aborted
-            ? (isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED')
+            ? (idleController.signal.aborted ? 'BROWSER_STALLED' : isCallerCancel ? 'TASK_CANCELLED' : 'TASK_TIMEOUT_OR_CANCELLED')
             : 'BROWSER_EXECUTION_FAILED',
           stage,
           // 这里此前写死一句通用描述，把 message 里真正的原因整个丢掉：
@@ -974,7 +1020,12 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       trace.markIndexed?.();
     }
     const artifacts = browser?.downloadArtifacts?.() ?? [];
-    return failedBrowserTask(failure, trace?.id, { tabCleanup, budget, ...(artifacts.length > 0 && { downloadArtifacts: artifacts }) });
+    return failedBrowserTask(failure, trace?.id, {
+      tabCleanup,
+      budget,
+      ...(artifacts.length > 0 && { downloadArtifacts: artifacts }),
+      ...(networkWriteProof && { networkWriteProof }),
+    });
   } finally {
     signal.removeEventListener('abort', stopTask);
     clearInterval(heartbeat);

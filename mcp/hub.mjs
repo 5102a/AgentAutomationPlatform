@@ -22,6 +22,7 @@ import {
   HUB_PROTOCOL_VERSION as PROTOCOL_VERSION,
   parseStructuredPayload,
   runHubElicitationFlow,
+  tryBrowserRecipeFastPath,
 } from './shared/hub-stdio.mjs';
 import {
   compileRecipeArtifactFromTraceEvents,
@@ -43,7 +44,7 @@ import {
 export { ADVANCED_TOPICS };
 
 const mcpRoot = path.dirname(fileURLToPath(import.meta.url));
-export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.100';
+export const HUB_VERSION = getCachedAapRuntimeVersion({ component: 'aap' }).cliVersion || '0.1.101';
 
 export const HUB_TOOLS = [
   {
@@ -52,7 +53,7 @@ export const HUB_TOOLS = [
     inputSchema: {
       type: 'object',
       properties: {
-        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'desktop.advanced'] },
+        topic: { type: 'string', enum: ['recipes', 'policies', 'profiles', 'windows', 'browser.mock', 'browser.lane', 'browser.video', 'browser.visual', 'browser.dry_run', 'browser.recipe', 'desktop.advanced'] },
         domain: { type: 'string', enum: ['browser', 'desktop'] },
         origin: { type: 'string' },
         query: { type: 'string' },
@@ -94,7 +95,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_task',
-    description: 'L2 autonomous browser agent (sole browser execution entry on Hub, default deepseek-v4.1-flash: State Delta, DOM/Shadow/Iframe audit, live CSS patch, bug annotations, DevTools emulation, video, auth/safety gates).',
+    description: 'L2 autonomous browser agent (default deepseek-v4.1-flash: State Delta, audit, CSS patch, annotations, video, auth/safety gates, optional zero-LLM recipe fast-path).',
     inputSchema: {
       type: 'object',
       required: ['goal', 'startUrl'],
@@ -128,14 +129,14 @@ export const HUB_TOOLS = [
   },
   {
     name: 'aap_recipe',
-    description: 'Manage JIT deterministic L1 desktop recipes (show, save, compile_from_trace with mergeSimilar, prune stale/disabled, delete). Browser tasks on Hub run directly via L2 browser_task.',
+    description: 'Manage JIT deterministic L1 browser/desktop recipes (show, save, compile_from_trace, prune, delete).',
     inputSchema: {
       type: 'object',
       required: ['op'],
       properties: {
         op: { type: 'string', enum: ['show', 'save', 'compile_from_trace', 'prune', 'delete'] },
         name: { type: 'string' },
-        domain: { type: 'string', enum: ['desktop'] },
+        domain: { type: 'string', enum: ['browser', 'desktop'] },
         description: { type: 'string' },
         steps: { type: 'array', items: { type: 'object' } },
         assertions: { type: 'array', items: { type: 'object' } },
@@ -439,24 +440,47 @@ export function createAapHub({
     if (name === 'browser_task' || name === 'desktop_task') {
       const domain = name === 'browser_task' ? 'browser' : 'desktop';
       const { goal, startUrl, provider, mode, targetApp, readOnly, operationId, approvalId, dryRun, advanced } = args;
+      let recipeFallback = null;
+      if (domain === 'browser' && advanced && (advanced.recipe || advanced.useRecipe)) {
+        const fastPath = await tryBrowserRecipeFastPath({
+          args,
+          kernel,
+          invokeDownstream,
+          maybeConfirmViaElicitation,
+          renderRecipeSteps,
+          evaluateRecipeAssertions,
+          ctx,
+          okJson,
+          errJson,
+        });
+        if (fastPath?.response) return fastPath.response;
+        if (fastPath?.fallback) recipeFallback = fastPath.fallback;
+      }
       const requestedTimeout = advanced?.timeoutMs;
+      const cleanAdvanced = advanced
+        ? Object.fromEntries(Object.entries(advanced).filter(([k]) => !['recipe', 'recipeParams', 'useRecipe', 'fallbackToL2'].includes(k)))
+        : undefined;
       const buildDownstreamArgs = extraAuth => {
         const effOpId = extraAuth?.operationId || operationId;
         const effAprId = extraAuth?.approvalId || approvalId;
-        const effDryRun = extraAuth?.wasDryRun ? false : (dryRun ?? advanced?.dryRun);
+        const effDryRun = extraAuth?.wasDryRun ? false : (dryRun ?? cleanAdvanced?.dryRun);
+        const fallbackHint = recipeFallback
+          ? `Deterministic recipe "${recipeFallback.recipe}" drifted (${recipeFallback.reason}); verify current page state and complete the goal directly.`
+          : undefined;
         return domain === 'browser'
           ? {
-              ...(advanced ?? {}),
+              ...(cleanAdvanced ?? {}),
               goal,
               startUrl,
               ...(provider ? { provider } : {}),
               ...(mode ? { mode } : {}),
-              ...(effOpId ? { operation: { id: effOpId, ...(advanced?.statusUrl ? { statusUrl: advanced.statusUrl } : {}) } } : {}),
+              ...(fallbackHint && !cleanAdvanced?.recoveryHint ? { recoveryHint: fallbackHint } : {}),
+              ...(effOpId ? { operation: { id: effOpId, ...(cleanAdvanced?.statusUrl ? { statusUrl: cleanAdvanced.statusUrl } : {}) } } : {}),
               ...(effAprId ? { approvalId: effAprId } : {}),
               ...(effDryRun !== undefined ? { dryRun: effDryRun } : {}),
             }
           : {
-              ...(advanced ?? {}),
+              ...(cleanAdvanced ?? {}),
               goal,
               ...(targetApp ? { targetApp } : {}),
               ...(readOnly !== undefined ? { readOnly } : {}),
@@ -467,7 +491,19 @@ export function createAapHub({
 
       const dispatch = extraAuth => invokeDownstream(domain, name, buildDownstreamArgs(extraAuth), { ...ctx, timeoutMs: requestedTimeout });
       const initialRes = await dispatch();
-      return await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
+      const resolved = await maybeConfirmViaElicitation(initialRes, auth => dispatch(auth), ctx.hubTrace);
+      if (recipeFallback && resolved && !resolved.isError) {
+        const sc = parseStructuredPayload(resolved);
+        if (sc && typeof sc === 'object') {
+          const annotated = { ...sc, executionPath: 'l2_after_recipe_fallback', recipeFallback };
+          return {
+            ...resolved,
+            structuredContent: annotated,
+            content: [{ type: 'text', text: JSON.stringify(annotated) }, ...(resolved.content?.slice(1) ?? [])],
+          };
+        }
+      }
+      return resolved;
     }
 
     if (name === 'aap_guide') {
