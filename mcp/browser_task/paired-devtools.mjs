@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import { markSyntheticClsWindow } from './frontend-audit.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 
 export function registerPairedDevtoolsTool({ server, handle, config, currentUrl, toolTimings, text }) {
@@ -125,9 +126,11 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
         applied.cpuThrottleRate = input.cpuThrottleRate;
       }
       if (input.resetViewport) {
+        await markSyntheticClsWindow(page, 900);
         await page.sendCDP('Emulation.clearDeviceMetricsOverride', {});
         applied.viewport = 'reset';
       } else if (input.viewport) {
+        await markSyntheticClsWindow(page, 900);
         await page.sendCDP('Emulation.setDeviceMetricsOverride', {
           width: input.viewport.width,
           height: input.viewport.height,
@@ -174,6 +177,7 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
         throw new Error('CSS payload contains disallowed HTML/script tokens.');
       }
       const patchId = input.styleId || 'default';
+      await markSyntheticClsWindow(page, 900);
       result = await page.evaluate(({ cssText, id }) => {
         const domId = `__aap_live_css_${id}`;
         let el = document.getElementById(domId);
@@ -191,6 +195,7 @@ export function registerPairedDevtoolsTool({ server, handle, config, currentUrl,
       }, { cssText: rawCss, id: patchId });
     } else if (input.action === 'clear_css') {
       const patchId = input.styleId || null;
+      await markSyntheticClsWindow(page, 900);
       result = await page.evaluate(id => {
         const nodes = id
           ? [document.getElementById(`__aap_live_css_${id}`)].filter(Boolean)

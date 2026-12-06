@@ -7,8 +7,12 @@ import { takeLaneHeadersFromEnv } from './lane-headers.mjs';
 
 const server = new McpServer({ name: 'aap-read-only-browser', version: '1.0.0' });
 const urlSchema = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
-  const url = new URL(value);
-  return !url.username && !url.password;
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  } catch {
+    return false;
+  }
 });
 const startUrl = urlSchema.parse(process.env.AAP_BROWSER_READ_START_URL);
 const laneHeaders = takeLaneHeadersFromEnv();

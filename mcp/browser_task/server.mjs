@@ -137,8 +137,12 @@ async function loadReferenceImages(paths = []) {
 }
 
 const startUrl = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
-  const url = new URL(value);
-  return !url.username && !url.password;
+  try {
+    const url = new URL(value);
+    return !url.username && !url.password;
+  } catch {
+    return false;
+  }
 });
 
 const mockRouteSchema = z.strictObject({
@@ -811,6 +815,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       initialPrompt,
       allowedTools,
       maxTurns,
+      deadlineAt: startedAt + budget.budgetMs,
+      budgetMs: budget.budgetMs,
       signal,
       onProgress: isToolActivity => touchProgress(Boolean(isToolActivity)),
       onModelTurn: async turnInfo => {

@@ -307,3 +307,35 @@ test('messages-client aborts non-2xx response that closes prematurely or stalls'
     err => err?.status === 500 || err?.code === 'ECONNRESET',
   );
 });
+
+test('messages-client retries mid-stream SSE idle stalls after message_start', async t => {
+  let attempts = 0;
+  const server = createServer(async (req, res) => {
+    attempts += 1;
+    await new Response(req).text();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'demo', usage: { input_tokens: 10 } } })}\n\n`);
+    if (attempts === 1) {
+      // Stall mid-stream after message_start; must be retried on a fresh connection
+      return;
+    }
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: 'retried-after-stall' } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 5 } })}\n\n`);
+    res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); destroySharedMessageAgents(); });
+
+  const { body } = await callAnthropicMessages({
+    url: `http://127.0.0.1:${server.address().port}/v1/messages`,
+    model: 'demo',
+    messages: [{ role: 'user', content: 'hi' }],
+    idleTimeoutMs: 180,
+    maxRetries: 1,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(attempts, 2);
+  assert.equal(body.content[0].text, 'retried-after-stall');
+});

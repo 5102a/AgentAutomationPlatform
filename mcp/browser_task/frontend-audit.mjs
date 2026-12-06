@@ -186,13 +186,25 @@ export function capturePageStateTelemetryInPage() {
 
   let layoutShift = { cls: 0, shiftCount: 0, recentShifts: [] };
   try {
+    const isSyntheticClsTime = ts => {
+      const wins = window.__aapIgnoreClsWindows;
+      if (!Array.isArray(wins) || wins.length === 0) return false;
+      const t = Number(ts || 0);
+      for (let i = 0; i < wins.length; i += 1) {
+        const w = wins[i];
+        if (w && t >= w[0] && t <= w[1]) return true;
+      }
+      return false;
+    };
     // 按 Web Vitals 标准 Session Window（相邻间隔 <= 1000ms、单窗口总跨度 <= 5000ms）计算 CLS，
-    // 并结合 performance.getEntriesByType('layout-shift') 保证首调即准，pagehide 时清理 PerformanceObserver 防泄漏。
+    // 过滤 AAP 自身视口矩阵/样式注入等合成环境切换窗口触发的非真实位移，pagehide 时清理 PerformanceObserver 防泄漏。
     const computeSessionWindowCls = entries => {
       const valid = [];
       for (const e of entries || []) {
         if (!e || e.hadRecentInput || typeof e.value !== 'number' || !(e.value > 0)) continue;
-        valid.push({ startTime: Number(e.startTime || 0), value: e.value });
+        const startTime = Number(e.startTime || 0);
+        if (isSyntheticClsTime(startTime)) continue;
+        valid.push({ startTime, value: e.value });
       }
       valid.sort((a, b) => a.startTime - b.startTime);
       let maxWindow = 0;
@@ -1121,14 +1133,26 @@ export function runFrontendAuditInPage(options = {}) {
   let clsScore = 0;
   let clsShiftCount = 0;
   try {
+    const isSyntheticShift = ts => {
+      const wins = window.__aapIgnoreClsWindows;
+      if (!Array.isArray(wins) || wins.length === 0) return false;
+      const t = Number(ts || 0);
+      for (let i = 0; i < wins.length; i += 1) {
+        const w = wins[i];
+        if (w && t >= w[0] && t <= w[1]) return true;
+      }
+      return false;
+    };
     const shiftEntries = [];
     const seenShiftKeys = new Set();
     const addShift = e => {
       if (!e || e.hadRecentInput || typeof e.value !== 'number' || !(e.value > 0)) return;
-      const key = `${Math.round(Number(e.startTime || 0) * 100)}:${Math.round(e.value * 1000000)}`;
+      const startTime = Number(e.startTime || 0);
+      if (isSyntheticShift(startTime)) return;
+      const key = `${Math.round(startTime * 100)}:${Math.round(e.value * 1000000)}`;
       if (seenShiftKeys.has(key)) return;
       seenShiftKeys.add(key);
-      shiftEntries.push({ startTime: Number(e.startTime || 0), value: e.value });
+      shiftEntries.push({ startTime, value: e.value });
     };
     if (Array.isArray(window.__aapClsState?.entries)) {
       for (const e of window.__aapClsState.entries) addShift(e);
@@ -1206,6 +1230,16 @@ export function runFrontendAuditInPage(options = {}) {
  * 在单次只读调用内经 CDP 依次巡检多个 (viewport, colorScheme) 环境并自动还原原环境，
  * 供 L0 browser_inspect 与 L2 audit({ matrix: [...] }) 共享复用，避免多轮串行 LLM 往返。
  */
+export async function markSyntheticClsWindow(page, durationMs = 750) {
+  if (typeof page?.evaluate !== 'function') return;
+  await page.evaluate(ms => {
+    const now = typeof performance?.now === 'function' ? performance.now() : 0;
+    const wins = Array.isArray(window.__aapIgnoreClsWindows) ? window.__aapIgnoreClsWindows : (window.__aapIgnoreClsWindows = []);
+    wins.push([Math.max(0, now - 30), now + ms]);
+    if (wins.length > 64) wins.shift();
+  }, durationMs).catch(() => {});
+}
+
 export async function runMultiEnvFrontendAudit(page, {
   scopeSelector,
   includeDesignTokens = true,
@@ -1246,6 +1280,7 @@ export async function runMultiEnvFrontendAudit(page, {
 
       if (env.viewport) {
         touchedViewport = true;
+        await markSyntheticClsWindow(page, 900);
         await page.sendCDP('Emulation.setDeviceMetricsOverride', {
           width: env.viewport.width,
           height: env.viewport.height,
@@ -1253,6 +1288,7 @@ export async function runMultiEnvFrontendAudit(page, {
           mobile: Boolean(env.viewport.mobile),
         });
       } else if (touchedViewport) {
+        await markSyntheticClsWindow(page, 900);
         if (restoreViewport) {
           await page.sendCDP('Emulation.setDeviceMetricsOverride', {
             width: restoreViewport.width,
@@ -1306,6 +1342,7 @@ export async function runMultiEnvFrontendAudit(page, {
     }
   } finally {
     if (touchedViewport) {
+      await markSyntheticClsWindow(page, 900);
       if (restoreViewport) {
         await page.sendCDP('Emulation.setDeviceMetricsOverride', {
           width: restoreViewport.width,

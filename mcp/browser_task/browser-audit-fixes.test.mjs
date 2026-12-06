@@ -1539,4 +1539,22 @@ test('Wave 2 corner-case audit: dryRun ledger isolation, probe WeakMap & getComp
   const checked = pool.checkout(reg.sessionId);
   assert.equal(checked.shieldMode, 'readonly');
   await pool.release(reg.sessionId, { close: true });
+
+  // 6. Zod v4 startUrl/urlSchema refine() guards new URL() against relative/non-URL sources
+  const serverSrc = await readFile(new URL('./server.mjs', import.meta.url), 'utf8');
+  const roSrc = await readFile(new URL('./browser-read-only.mjs', import.meta.url), 'utf8');
+  assert.match(serverSrc, /z\.url\(\{ protocol: \/\^https\?\$\/ \}\)\.max\(2048\)\.refine\(value => \{\s*try \{\s*const url = new URL\(value\);/);
+  assert.match(roSrc, /z\.url\(\{ protocol: \/\^https\?\$\/ \}\)\.max\(2048\)\.refine\(value => \{\s*try \{\s*const url = new URL\(value\);/);
+  const { z } = await import('zod');
+  const guardedUrl = z.url({ protocol: /^https?$/ }).max(2048).refine(value => {
+    try {
+      const u = new URL(value);
+      return !u.username && !u.password;
+    } catch {
+      return false;
+    }
+  });
+  assert.equal(guardedUrl.safeParse('/api/relative-path').success, false);
+  assert.equal(guardedUrl.safeParse('not-a-url').success, false);
+  assert.equal(guardedUrl.safeParse('https://example.test/ok').success, true);
 });

@@ -102,7 +102,8 @@ test('runCli：aap mcp list --json 发现统一 Hub(aap) 及 Browser/Computer MC
   const data = JSON.parse(io.out) as { servers: Array<{ name: string; supported: boolean }> };
   assert.ok(data.servers.some(s => s.name === 'aap' && s.supported));
   assert.ok(data.servers.some(s => s.name === 'aap_browser_use' && s.supported));
-  assert.ok(data.servers.some(s => s.name === 'aap_computer_use' && s.supported));
+  const expectedDesktopSupported = process.platform === 'darwin' || process.platform === 'win32';
+  assert.ok(data.servers.some(s => s.name === 'aap_computer_use' && s.supported === expectedDesktopSupported));
 });
 
 test('runCli：aap recipe 增查删与策略查询走单文件 SQLite 状态内核', async t => {

@@ -70,7 +70,7 @@ test('compactBrowserMessages with foldStride=3 preserves prompt prefix stability
   assert.equal(c7[4].content[0].content, bigSnap(3));
 });
 
-test('runInProcessBrowserAgent upgrades max_tokens to 4096 once when final JSON hits max_tokens', async t => {
+test('runInProcessBrowserAgent upgrades max_tokens to 8192 once when final JSON hits max_tokens', async t => {
   const mcpServer = new McpServer({ name: 'test-stagehand-mt', version: '1.0.0' });
   mcpServer.registerTool('snapshot', { description: 'noop', inputSchema: {} }, async () => ({ content: [{ type: 'text', text: '' }] }));
   const seenMaxTokens = [];
@@ -81,7 +81,7 @@ test('runInProcessBrowserAgent upgrades max_tokens to 4096 once when final JSON 
     if (seenMaxTokens.length === 1) {
       res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
       res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '{"completed":true,"answer":"trun' } })}\n\n`);
-      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 1536 } })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'max_tokens' }, usage: { output_tokens: 4096 } })}\n\n`);
       res.end();
       return;
     }
@@ -106,7 +106,7 @@ test('runInProcessBrowserAgent upgrades max_tokens to 4096 once when final JSON 
     maxTurns: 3,
     signal: AbortSignal.timeout(5_000),
   });
-  assert.deepEqual(seenMaxTokens, [1536, 4096]);
+  assert.deepEqual(seenMaxTokens, [4096, 8192]);
   assert.equal(outcome.subtype, 'success');
   assert.equal(JSON.parse(outcome.result).answer, 'complete-large-json');
 });
@@ -427,4 +427,111 @@ test('runInProcessBrowserAgent nudges once for compact JSON when assistant ends 
   assert.equal(reqs, 2);
   assert.equal(out.subtype, 'success');
   assert.deepEqual(JSON.parse(out.result).answer, ['alice', 'bob']);
+});
+
+test('runInProcessBrowserAgent upgrades max_tokens to 8192 when gateway truncates SSE without message_stop and normalizes tool prefix drift', async t => {
+  const mcpServer = new McpServer({ name: 'test-stagehand-trunc', version: '1.0.0' });
+  const called = [];
+  mcpServer.registerTool('snapshot', { description: 'snap', inputSchema: {} }, async () => {
+    called.push('snapshot');
+    return { content: [{ type: 'text', text: 'URL: https://example.test/\n[0-1] heading OK' }] };
+  });
+
+  const seenMaxTokens = [];
+  const gateway = createServer(async (req, res) => {
+    const body = JSON.parse(await new Response(req).text());
+    seenMaxTokens.push(body.max_tokens);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    // First 3 attempts at 4096 simulate a gateway closing right after content_block_stop without stop_reason
+    if (body.max_tokens === 4096) {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '{"partial":' } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.end();
+      return;
+    }
+    if (called.length === 0) {
+      // Simulate minor single-underscore drift (mcp__stagehand_snapshot instead of mcp__stagehand__snapshot)
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'mcp__stagehand_snapshot', input: {} } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 12 } })}\n\n`);
+      res.end();
+      return;
+    }
+    const done = JSON.stringify({ completed: true, answer: 'upgraded-and-normalized', sources: ['https://example.test/'] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: done } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 20 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: 'sys',
+    initialPrompt: 'read',
+    allowedTools: ['mcp__stagehand__snapshot'],
+    maxTurns: 4,
+    signal: AbortSignal.timeout(10_000),
+  });
+  assert.ok(seenMaxTokens.includes(4096));
+  assert.ok(seenMaxTokens.includes(8192));
+  assert.deepEqual(called, ['snapshot']);
+  assert.equal(out.subtype, 'success');
+  assert.equal(JSON.parse(out.result).answer, 'upgraded-and-normalized');
+});
+
+test('runInProcessBrowserAgent injects universal TIME BUDGET WARNING on non-snapshot tools when deadline is near', async t => {
+  const mcpServer = new McpServer({ name: 'test-budget-warn', version: '1.0.0' });
+  mcpServer.registerTool('devtools', { description: 'dt', inputSchema: {} }, async () => ({
+    content: [{ type: 'text', text: '{"applied":{"viewport":"reset"}}' }],
+  }));
+
+  const seenUserMessages = [];
+  let reqs = 0;
+  const gateway = createServer(async (req, res) => {
+    reqs += 1;
+    const body = JSON.parse(await new Response(req).text());
+    seenUserMessages.push(body.messages);
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    if (reqs === 1) {
+      res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_dt', name: 'mcp__stagehand__devtools', input: {} } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'tool_use' }, usage: { output_tokens: 10 } })}\n\n`);
+      res.end();
+      return;
+    }
+    const done = JSON.stringify({ completed: true, answer: 'wrapped-up', sources: ['https://example.test/'] });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'm', usage: { input_tokens: 10 } } })}\n\n`);
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: done } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 15 } })}\n\n`);
+    res.end();
+  });
+  gateway.listen(0, '127.0.0.1');
+  await once(gateway, 'listening');
+  t.after(() => gateway.close());
+
+  const out = await runInProcessBrowserAgent({
+    mcpServer,
+    gatewayUrl: `http://127.0.0.1:${gateway.address().port}/v1/messages`,
+    authToken: 'tok',
+    model: 'm',
+    systemPrompt: 'sys',
+    initialPrompt: 'audit',
+    allowedTools: ['mcp__stagehand__devtools'],
+    maxTurns: 3,
+    deadlineAt: Date.now() + 12_000,
+    budgetMs: 120_000,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(out.subtype, 'success');
+  const secondTurnToolResult = seenUserMessages[1].at(-1)?.content?.[0]?.content;
+  assert.match(String(secondTurnToolResult), /\[TIME BUDGET WARNING: ~\d+s remaining/);
 });

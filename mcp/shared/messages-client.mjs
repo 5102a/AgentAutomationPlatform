@@ -203,11 +203,11 @@ export async function callAnthropicMessages({
   system,
   messages,
   tools,
-  maxTokens = 1536,
+  maxTokens = 4096,
   stream = true,
   thinking = { type: 'disabled' },
   signal,
-  headerTimeoutMs = 20_000,
+  headerTimeoutMs = 35_000,
   firstEventTimeoutMs = 35_000,
   idleTimeoutMs = 30_000,
   maxRetries = 2,
@@ -379,9 +379,11 @@ export async function callAnthropicMessages({
       const resetIdle = () => {
         clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
+          // /v1/messages 是纯无副作用的模型推理请求，即便已收到 message_start 后流中途停滞，
+          // 也可以安全在全新连接上重试（不会重复派发任何浏览器/桌面工具动作）。
           req.destroy(Object.assign(new Error(`Model SSE stream stalled for ${idleTimeoutMs}ms`), {
             code: 'UPSTREAM_IDLE_TIMEOUT',
-            retryable: acc.getReceivedEvents() === 0,
+            retryable: true,
           }));
         }, idleTimeoutMs);
         idleTimer.unref?.();

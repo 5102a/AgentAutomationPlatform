@@ -400,6 +400,8 @@ export async function runInProcessBrowserAgent({
   initialPrompt,
   allowedTools,
   maxTurns,
+  deadlineAt,
+  budgetMs,
   signal,
   onProgress,
   onToolUse,
@@ -547,14 +549,26 @@ export async function runInProcessBrowserAgent({
         return { content, stopReason };
       };
 
-      let turnReply = await sendTurn(upgradedMaxTokens ? 4096 : 1536, false);
+      let turnReply;
+      try {
+        turnReply = await sendTurn(upgradedMaxTokens ? 8192 : 4096, false);
+      } catch (err) {
+        // 部分 Anthropic 兼容网关在触及 max_tokens 时仅发 content_block_stop 即关闭流而不发 stop_reason，
+        // 表现为 UPSTREAM_STREAM_TRUNCATED（含残缺文本或未闭合 tool_use JSON）；自动升档至 8192 重试一次。
+        if (!upgradedMaxTokens && err?.code === 'UPSTREAM_STREAM_TRUNCATED' && !signal?.aborted) {
+          upgradedMaxTokens = true;
+          turnReply = await sendTurn(8192, true);
+        } else {
+          throw err;
+        }
+      }
       let contentBlocks = turnReply.content;
       let toolUses = contentBlocks.filter(block => block.type === 'tool_use');
 
-      // 最终 JSON 输出因 1536 token 上限被截断时，自动提升至 4096 重试当前轮次一次
+      // 最终 JSON 或大体积工具调用因 4096 token 上限被截断时，自动提升至 8192 重试当前轮次一次
       if (toolUses.length === 0 && turnReply.stopReason === 'max_tokens' && !upgradedMaxTokens) {
         upgradedMaxTokens = true;
-        turnReply = await sendTurn(4096, true);
+        turnReply = await sendTurn(8192, true);
         contentBlocks = turnReply.content;
         toolUses = contentBlocks.filter(block => block.type === 'tool_use');
       }
@@ -588,17 +602,33 @@ export async function runInProcessBrowserAgent({
         };
       }
 
+      const resolveAllowedToolName = rawName => {
+        if (typeof rawName !== 'string' || !rawName) return undefined;
+        const exact = wireToLocal.get(rawName);
+        if (exact) return exact;
+        // 容忍模型对 mcp__stagehand__<tool> 分隔下划线数量或裸工具名的轻微漂移，严格限定在 allowedSet 白名单内
+        const normalized = rawName.trim();
+        if (wireToLocal.has(TOOL_PREFIX + normalized)) return wireToLocal.get(TOOL_PREFIX + normalized);
+        const prefixMatch = /^mcp_+stagehand_+([a-z0-9_-]+)$/i.exec(normalized);
+        if (prefixMatch && wireToLocal.has(TOOL_PREFIX + prefixMatch[1])) {
+          return wireToLocal.get(TOOL_PREFIX + prefixMatch[1]);
+        }
+        return undefined;
+      };
+
       const toolResults = [];
       let turnAllErrors = toolUses.length > 0;
       const turnSigs = [];
       for (const call of toolUses) {
         signal?.throwIfAborted();
-        const localName = wireToLocal.get(call.name);
+        const localName = resolveAllowedToolName(call.name);
+        const canonicalCall = localName ? { ...call, name: TOOL_PREFIX + localName } : call;
         turnSigs.push(`${localName || call.name}:${JSON.stringify(call.input ?? {})}`);
-        await onToolUse?.(call);
+        await onToolUse?.(canonicalCall);
         if (!localName) {
-          const errMsg = `Tool "${call.name}" is not allowed in this browser task.`;
-          await onToolResult?.(call, true);
+          const validNames = [...wireToLocal.keys()].join(', ');
+          const errMsg = `Tool "${call.name}" is not allowed in this browser task. Allowed tools: ${validNames || 'none'}.`;
+          await onToolResult?.(canonicalCall, true);
           toolResults.push({ type: 'tool_result', tool_use_id: call.id, is_error: true, content: errMsg });
           continue;
         }
@@ -610,7 +640,7 @@ export async function runInProcessBrowserAgent({
         }
         const isError = Boolean(callRes?.isError);
         if (!isError) turnAllErrors = false;
-        await onToolResult?.(call, isError);
+        await onToolResult?.(canonicalCall, isError);
         onProgress?.(true);
         toolResults.push({
           type: 'tool_result',
@@ -646,6 +676,28 @@ export async function runInProcessBrowserAgent({
         }
         if (stagnation.kind === 'state_stagnation') {
           recentStateHashes.length = 0;
+        }
+      }
+      // 统一在循环尾为所有工具（含 audit/devtools/screenshot/annotate/diagnostics）注入低余量时间告警，
+      // 防止长时间只做视觉/DevTools 巡检时收不到倒计时提示而硬撞死线。
+      if (Number.isFinite(deadlineAt) && Number.isFinite(budgetMs) && toolResults.length > 0) {
+        const remainingMs = deadlineAt - Date.now();
+        const warnThresholdMs = Math.max(25_000, Math.round(budgetMs * 0.22));
+        if (remainingMs > 0 && remainingMs <= warnThresholdMs) {
+          const alreadyWarned = toolResults.some(r => (
+            (typeof r.content === 'string' && r.content.includes('[TIME BUDGET WARNING:'))
+            || (Array.isArray(r.content) && r.content.some(c => c?.type === 'text' && String(c.text || '').includes('[TIME BUDGET WARNING:')))
+          ));
+          if (!alreadyWarned) {
+            const secs = Math.max(1, Math.round(remainingMs / 1000));
+            const warnText = `\n\n[TIME BUDGET WARNING: ~${secs}s remaining — stop new exploration and emit your final verified JSON answer now.]`;
+            const lastRes = toolResults[toolResults.length - 1];
+            if (typeof lastRes.content === 'string') {
+              lastRes.content += warnText;
+            } else if (Array.isArray(lastRes.content)) {
+              lastRes.content.push({ type: 'text', text: warnText.trim() });
+            }
+          }
         }
       }
       messages.push({ role: 'user', content: toolResults });

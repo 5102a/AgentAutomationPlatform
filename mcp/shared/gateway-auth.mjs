@@ -11,22 +11,13 @@ export const L2_GATEWAY_FALLBACK_RECOVERY = {
   action: 'Internal L2 model gateway is unavailable. Fall back to host-driven L0+L1 (browser_extract/desktop_inspect + browser_batch/desktop_batch), then compile to a deterministic recipe via aap_recipe.',
 };
 
-/**
- * 极轻量探测 L2 本地模型网关端口可达性（纯 TCP 握手，零副作用、不发模型请求）。
- */
-export async function probeL2Gateway({
-  gatewayUrl = 'http://127.0.0.1:18082/v1/messages',
-  timeoutMs = 450,
-} = {}) {
-  let parsed;
-  try {
-    parsed = new URL(gatewayUrl);
-  } catch {
-    return { available: false, gatewayUrl, reason: 'invalid_url' };
-  }
-  const host = parsed.hostname;
-  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
-  return await new Promise(resolve => {
+function isLoopbackHostname(hostname) {
+  const h = String(hostname || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
+  return h === 'localhost' || h === '::1' || h === '127.0.0.1' || h.startsWith('127.');
+}
+
+function tcpProbe(host, port, timeoutMs) {
+  return new Promise(resolve => {
     let settled = false;
     const finish = result => {
       if (settled) return;
@@ -36,20 +27,65 @@ export async function probeL2Gateway({
     const sock = net.createConnection({ host, port });
     const timer = setTimeout(() => {
       sock.destroy();
-      finish({ available: false, host, port, gatewayUrl, reason: 'timeout' });
+      finish({ available: false, host, port, reason: 'timeout' });
     }, Math.max(100, timeoutMs));
     timer.unref?.();
     sock.once('connect', () => {
       clearTimeout(timer);
       sock.destroy();
-      finish({ available: true, host, port, gatewayUrl });
+      finish({ available: true, host, port });
     });
     sock.once('error', err => {
       clearTimeout(timer);
       sock.destroy();
-      finish({ available: false, host, port, gatewayUrl, reason: err?.code || 'connect_error' });
+      finish({ available: false, host, port, reason: err?.code || 'connect_error' });
     });
   });
+}
+
+/**
+ * 极轻量探测 L2 模型网关端口可达性（纯 TCP 握手，零副作用、不发模型请求）。
+ * 本机回环保持 450ms 快速探针；远端 HTTPS/HTTP 网关放宽至 2500ms，避免跨网段误报离线。
+ */
+export async function probeL2Gateway({
+  gatewayUrl = 'http://127.0.0.1:18082/v1/messages',
+  timeoutMs,
+  env = process.env,
+} = {}) {
+  let parsed;
+  try {
+    parsed = new URL(gatewayUrl);
+  } catch {
+    return { available: false, gatewayUrl, reason: 'invalid_url' };
+  }
+  const host = parsed.hostname;
+  const port = Number(parsed.port || (parsed.protocol === 'https:' ? 443 : 80));
+  const loopback = isLoopbackHostname(host);
+  const effectiveTimeoutMs = Number.isFinite(timeoutMs) && timeoutMs > 0
+    ? timeoutMs
+    : (loopback ? 450 : 2500);
+
+  const direct = await tcpProbe(host, port, effectiveTimeoutMs);
+  if (direct.available) {
+    return { ...direct, gatewayUrl };
+  }
+  // 远端网关若直连超时/被拒且环境配置了 HTTP(S) 代理，探测代理端点连通性以减少内网环境误报
+  if (!loopback) {
+    const proxyRaw = (parsed.protocol === 'https:'
+      ? (env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy)
+      : (env.HTTP_PROXY || env.http_proxy))?.trim();
+    if (proxyRaw) {
+      try {
+        const proxyUrl = new URL(proxyRaw);
+        const proxyPort = Number(proxyUrl.port || (proxyUrl.protocol === 'https:' ? 443 : 80));
+        const viaProxy = await tcpProbe(proxyUrl.hostname, proxyPort, effectiveTimeoutMs);
+        if (viaProxy.available) {
+          return { available: true, host, port, gatewayUrl, viaProxy: proxyUrl.origin };
+        }
+      } catch {}
+    }
+  }
+  return { ...direct, gatewayUrl };
 }
 
 /**

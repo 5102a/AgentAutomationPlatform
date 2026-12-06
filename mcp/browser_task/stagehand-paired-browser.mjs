@@ -1559,7 +1559,18 @@ export function createStagehandPairedBrowser(config, signal) {
     if (config.recordVideo?.enabled && config.recordVideo.mode !== 'manual') {
       await recording.start(page).catch(() => {});
     }
-    const snap = await takeSnapshot(page, false, initialUrl);
+    let snap;
+    try {
+      snap = await takeSnapshot(page, false, initialUrl);
+    } catch (err) {
+      // 初始只读预检快照尚未派发任何页面动作；扩展刚重载或并发冷启动时偶发瞬时超时，短退避重试一次
+      if (!signal.aborted && /The Stagehand extension did not respond/i.test(String(err?.message || err))) {
+        await delay(350, undefined, { signal });
+        snap = await takeSnapshot(page, false, initialUrl);
+      } else {
+        throw err;
+      }
+    }
     const cleanInitUrl = sanitizeReplayUrl(snap.url);
     if (cleanInitUrl) await config.trace?.record('page_navigated', { url: cleanInitUrl }).catch(() => {});
     toolTimings.push({ tool: 'preflight_snapshot', totalMs: snap.ms, snapshotChars: snap.formattedTree.length });
