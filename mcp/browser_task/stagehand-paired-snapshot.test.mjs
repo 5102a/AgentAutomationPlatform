@@ -520,3 +520,105 @@ test('dispatchPointerAction rejects out-of-viewport pointer_click instead of sil
     /POINTER_OUT_OF_VIEWPORT/,
   );
 });
+
+test('guardedSnapshotAction select handles in-page option selection and navigation-destroyed execution context cleanly', async () => {
+  const { guardedSnapshotAction } = await import('./stagehand/facade/target-identity.js');
+  const events = [];
+  const selectEl = {
+    tagName: 'SELECT',
+    multiple: false,
+    selectedIndex: 0,
+    options: [
+      { value: '10', textContent: '10 per page', selected: true },
+      { value: '20', textContent: '20 per page', selected: false },
+    ],
+    dispatchEvent(ev) { events.push(ev.type); },
+  };
+  let evalCall = 0;
+  const pageInPage = {
+    url: () => 'http://127.0.0.1:7780/list',
+    async evaluate(fn, arg) {
+      evalCall += 1;
+      if (evalCall === 1) return 'ok';
+      if (evalCall === 2) {
+        const prev = globalThis[Symbol.for('aap.action.guard')];
+        globalThis[Symbol.for('aap.action.guard')] = { marker: arg.marker, element: selectEl };
+        try { return fn(arg); } finally { globalThis[Symbol.for('aap.action.guard')] = prev; }
+      }
+      return 'ok';
+    },
+  };
+  const okRes = await guardedSnapshotAction(pageInPage, () => 'ok', { xpath: '/select[1]', expected: 'x' }, { op: 'select', values: ['20 per page'] }, 'm-sel-1', () => ({ selectOption: async () => { throw new Error('should not hit locator fallback'); } }));
+  assert.equal(okRes, 'ok');
+  assert.equal(selectEl.selectedIndex, 1);
+  assert.equal(selectEl.options[1].selected, true);
+  assert.deepEqual(events, ['input', 'change']);
+
+  // 触发 onchange 即时跳转导致 CDP -32000 Cannot find context with specified id 时视为导航成功而非报错
+  let navCall = 0;
+  const pageNav = {
+    url: () => (navCall >= 2 ? 'http://127.0.0.1:7780/list?limit=20' : 'http://127.0.0.1:7780/list'),
+    async evaluate() {
+      navCall += 1;
+      if (navCall === 1) return 'ok';
+      if (navCall === 2) throw new Error('-32000 {"code":-32000,"message":"Cannot find context with specified id"}');
+      return undefined;
+    },
+  };
+  const navRes = await guardedSnapshotAction(pageNav, () => 'ok', { xpath: '/select[1]', expected: 'x' }, { op: 'select', values: ['20'] }, 'm-sel-2', () => ({ selectOption: async () => {} }));
+  assert.equal(navRes, 'ok');
+});
+
+test('browserTargetIdentity anchors keyed records on data-* key attributes while preserving record-swap protection', async () => {
+  const vm = await import('node:vm');
+  const { browserTargetIdentity } = await import('./stagehand/facade/target-identity.js');
+  const makeRow = (recordId, rowText) => {
+    const attrs = recordId ? [{ name: 'data-record-id', value: recordId }] : [];
+    const row = {
+      nodeType: 1,
+      tagName: 'TR',
+      textContent: rowText,
+      attributes: attrs,
+      parentElement: null,
+      matches: sel => sel.includes('tr'),
+      cloneNode() { return { textContent: this.textContent, querySelectorAll: () => [] }; },
+    };
+    const input = {
+      nodeType: 1,
+      tagName: 'INPUT',
+      textContent: '',
+      attributes: [{ name: 'id', value: 'qty' }],
+      parentElement: row,
+      labels: [],
+      isConnected: true,
+    };
+    return { row, input };
+  };
+
+  class FakeMO { observe() {} takeRecords() { return []; } disconnect() {} }
+  const { row, input } = makeRow('order-101', 'Order 101 Pending');
+  const sandbox = {
+    MutationObserver: FakeMO,
+    XPathResult: { FIRST_ORDERED_NODE_TYPE: 9 },
+    setTimeout: () => 1,
+    clearTimeout: () => {},
+    document: { nodeType: 9, evaluate: () => ({ singleNodeValue: input }) },
+    globalThis: {},
+  };
+  const ctx = vm.createContext(sandbox);
+  const runId = arg => vm.runInContext(`(${browserTargetIdentity.toString()})(${JSON.stringify(arg)})`, ctx);
+
+  runId({ op: 'watch', marker: 'w1' });
+  const snap1 = runId({ paths: ['/html/body/tr[1]/input[1]'], marker: 'w1' });
+  // 同记录行内文本微调（如角标/校验提示变化）不应误判为业务目标变更
+  row.textContent = 'Order 101 Updated badge +1';
+  runId({ op: 'watch', marker: 'w2' });
+  const snap2 = runId({ paths: ['/html/body/tr[1]/input[1]'], marker: 'w2' });
+  assert.equal(snap1['/html/body/tr[1]/input[1]'], snap2['/html/body/tr[1]/input[1]']);
+
+  // 但业务主键 data-record-id 切换时必须立刻拦截
+  row.attributes[0].value = 'order-202';
+  runId({ op: 'watch', marker: 'w3' });
+  const snap3 = runId({ paths: ['/html/body/tr[1]/input[1]'], marker: 'w3' });
+  assert.notEqual(snap1['/html/body/tr[1]/input[1]'], snap3['/html/body/tr[1]/input[1]']);
+});

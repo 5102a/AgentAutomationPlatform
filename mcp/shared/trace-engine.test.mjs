@@ -197,3 +197,29 @@ test('analyzeUnifiedTraces 支持版本回归对比（compareFrom..compareTo）'
     err => err?.code === 'TRACE_NOT_FOUND',
   );
 });
+
+test('summarizeTraceEvents attributes browser observation tools to observeMs/captureMs and analyzeUnifiedTraces filters ephemeral loopback recipe candidates', () => {
+  const summary = summarizeTraceEvents([
+    { ts: '2026-12-06T00:00:00.000Z', event: 'trace_started', domain: 'browser', tool: 'browser_task' },
+    { ts: '2026-12-06T00:00:01.000Z', event: 'tool_result', tool: 'snapshot', durationMs: 600, ok: true },
+    { ts: '2026-12-06T00:00:02.000Z', event: 'tool_result', tool: 'screenshot', durationMs: 900, ok: true },
+    { ts: '2026-12-06T00:00:03.000Z', event: 'tool_result', tool: 'query', durationMs: 250, ok: true },
+    { ts: '2026-12-06T00:00:04.000Z', event: 'tool_result', tool: 'run', durationMs: 1200, ok: true },
+  ], { domain: 'browser' });
+  assert.equal(summary.breakdownMs.observeMs, 1750);
+  assert.equal(summary.breakdownMs.captureMs, 900);
+  assert.equal(summary.breakdownMs.actionMs, 1200);
+  assert.equal(summary.counts.observeCount, 3);
+  assert.equal(summary.counts.actionCount, 1);
+
+  const report = analyzeUnifiedTraces([
+    { traceId: 'b1', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'http://127.0.0.1:5352', durationMs: 4000, recordedAt: '2026-12-06T00:00:00.000Z' },
+    { traceId: 'b2', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'http://127.0.0.1:5352', durationMs: 4100, recordedAt: '2026-12-06T00:01:00.000Z' },
+    { traceId: 'b3', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'http://127.0.0.1:5352', durationMs: 4200, recordedAt: '2026-12-06T00:02:00.000Z' },
+    { traceId: 'r1', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8000, recordedAt: '2026-12-06T00:03:00.000Z' },
+    { traceId: 'r2', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8500, recordedAt: '2026-12-06T00:04:00.000Z' },
+    { traceId: 'r3', domain: 'browser', tool: 'browser_task', status: 'ok', target: 'https://ops.example.com', durationMs: 8200, recordedAt: '2026-12-06T00:05:00.000Z' },
+  ]);
+  assert.equal(report.recipeCandidates.some(c => c.target.includes('127.0.0.1')), false);
+  assert.equal(report.recipeCandidates.some(c => c.target === 'https://ops.example.com' && c.readyForPromotion), true);
+});

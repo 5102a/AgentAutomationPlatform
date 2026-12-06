@@ -67,6 +67,8 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     return hit;
   };
   const IDENTITY_ATTR_RE = /^(id|name|type|href|action|role|aria-label|aria-labelledby|title|for|data-(?:id|key|testid|.*[-_]id|.*[-_]key))$/i;
+  const RECORD_KEY_ATTR_RE = /^data-(?:id|key|testid|.*[-_]id|.*[-_]key)$/i;
+  const VOLATILE_RECORD_NODE_SEL = '[role="alert"],[role="status"],[aria-live],.mage-error,.field-error,.validation-advice,.invalid-feedback';
   const RECORD_SEL = 'tr,[role="row"],li,[role="listitem"],article,[data-id],[data-key],[data-record-id],[data-record-key]';
   const recordOf = element => {
     let cur = element.parentElement;
@@ -77,6 +79,18 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       cur = cur.parentElement;
     }
     return null;
+  };
+  const recordStableText = rec => {
+    try {
+      const clone = rec.cloneNode(true);
+      const volatile = clone.querySelectorAll?.(VOLATILE_RECORD_NODE_SEL);
+      if (volatile) {
+        for (let i = 0; i < volatile.length; i += 1) volatile[i]?.remove?.();
+      }
+      return normalize(clone.textContent);
+    } catch {
+      return normalize(rec.textContent);
+    }
   };
   const describe = element => {
     if (!element || element.nodeType !== 1) return null;
@@ -95,6 +109,14 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       return out;
     };
     const record = recordOf(element);
+    let recordIdentity = null;
+    if (record) {
+      const recAttrs = attributes(record);
+      // 若外层记录行已具备显式业务主键属性（data-id / data-record-id / data-key 等），
+      // 仅以稳定属性集合锚定业务身份，避免同批前序填表/勾选或动态角标变更行内文本误杀后续动作。
+      const hasExplicitRecordKey = recAttrs.some(([name, value]) => Boolean(value) && RECORD_KEY_ATTR_RE.test(name));
+      recordIdentity = hasExplicitRecordKey ? [recAttrs] : [recAttrs, recordStableText(record)];
+    }
     // 禁止使用 2 参 Array.from(nodeList, mapFn)：Prototype.js 会把 Array.from 覆盖为单参 $A 并丢弃 mapFn，
     // 导致 HTMLLabelElement 原样落入数组并在带循环引用 ViewModel（如 KnockoutJS）的页面上炸掉 JSON.stringify。
     const labels = [];
@@ -106,8 +128,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       }
     }
     try {
-      return JSON.stringify([String(element.tagName || ''), attributes(element), normalize(element.textContent), labels,
-        record && [attributes(record), normalize(record.textContent)]]);
+      return JSON.stringify([String(element.tagName || ''), attributes(element), normalize(element.textContent), labels, recordIdentity]);
     } catch {
       return null;
     }
@@ -833,7 +854,63 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
         }
         break;
       }
-      case 'select': await pinned.selectOption(action.values); break;
+      case 'select': {
+        // 原生 <select> 的 onchange 常会立即触发页面跳转/刷新（如排序、每页条数、筛选下拉），
+        // 导致依赖 objectId 的 pinned.selectOption 回读结果时抛 CDP -32000 "Cannot find context with specified id"；
+        // 优先页内直接置值并派发 input+change，遇导航销毁旧上下文时视为已派发导航成功。
+        const beforeSelectUrl = typeof page.url === 'function' ? await Promise.resolve(page.url()).catch(() => '') : '';
+        let inPageStatus = 'fallback';
+        try {
+          inPageStatus = await page.evaluate(({ marker, values }) => {
+            const guard = globalThis[Symbol.for('aap.action.guard')];
+            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            if (!el || el.tagName !== 'SELECT') return 'fallback';
+            const wanted = Array.isArray(values) ? values.map(v => String(v)) : [String(values ?? '')];
+            const wantedLower = wanted.map(v => v.trim().toLowerCase());
+            const matchedIndices = [];
+            const opts = el.options;
+            for (let i = 0; i < opts.length; i += 1) {
+              const opt = opts[i];
+              const optVal = String(opt.value ?? '');
+              const optText = String(opt.textContent ?? opt.label ?? '').replace(/\s+/g, ' ').trim();
+              if (wanted.includes(optVal) || wanted.includes(optText) || wantedLower.includes(optVal.trim().toLowerCase()) || wantedLower.includes(optText.toLowerCase())) {
+                matchedIndices.push(i);
+                if (!el.multiple) break;
+              }
+            }
+            if (matchedIndices.length === 0) return 'no_match';
+            for (let i = 0; i < opts.length; i += 1) {
+              opts[i].selected = matchedIndices.includes(i);
+            }
+            if (!el.multiple) el.selectedIndex = matchedIndices[0];
+            el.dispatchEvent(new Event('input', { bubbles: true }));
+            el.dispatchEvent(new Event('change', { bubbles: true }));
+            return 'ok';
+          }, { marker, values: action.values });
+        } catch (selectErr) {
+          if (/Cannot find context with specified id|Execution context was destroyed/i.test(String(selectErr?.message || selectErr))) {
+            inPageStatus = 'navigated';
+          } else {
+            throw selectErr;
+          }
+        }
+        if (inPageStatus === 'fallback') {
+          try {
+            await pinned.selectOption(action.values);
+          } catch (selectErr) {
+            const afterSelectUrl = typeof page.url === 'function' ? await Promise.resolve(page.url()).catch(() => '') : '';
+            if (/Cannot find context with specified id|Execution context was destroyed/i.test(String(selectErr?.message || selectErr))
+                && (!beforeSelectUrl || afterSelectUrl !== beforeSelectUrl)) {
+              inPageStatus = 'navigated';
+            } else {
+              throw selectErr;
+            }
+          }
+        } else if (inPageStatus === 'no_match') {
+          throw new Error(`No <option> matched values ${JSON.stringify(action.values)} in target select.`);
+        }
+        break;
+      }
       case 'press': {
         const focused = await page.evaluate(marker => {
           const guard = globalThis[Symbol.for('aap.action.guard')];

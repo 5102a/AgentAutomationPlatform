@@ -137,4 +137,31 @@ test('aap trace analyze：聚合 Browser + Desktop index.jsonl 并支持 --aap-v
   const rtCode = await runCli(['trace', 'runtime', '--json'], { env, stdout: rtIo.stdout, stderr: rtIo.stderr });
   assert.equal(rtCode, 0, rtIo.err);
   assert.deepEqual(JSON.parse(rtIo.out).events, []);
+
+  // 验证 --since 48h 窗口过滤与非法选项严格报错（禁止静默退化扫全库）
+  const recentTs = new Date(Date.now() - 2 * 3_600_000).toISOString();
+  await writeFile(
+    join(desktopTraces, 'index.jsonl'),
+    [
+      JSON.stringify({ traceId: 'dt-old', tool: 'desktop_task', ok: true, elapsedMs: 2500, aapVersion: 'v0.1.91', ts: '2020-01-01T00:00:00.000Z' }),
+      JSON.stringify({ traceId: 'dt-recent', tool: 'desktop_task', ok: true, elapsedMs: 1200, aapVersion: 'v0.1.102', ts: recentTs }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const sinceIo = captureIo();
+  const sinceCode = await runCli(
+    ['trace', 'analyze', '--source', 'desktop', '--since', '48h', '--json'],
+    { env, stdout: sinceIo.stdout, stderr: sinceIo.stderr },
+  );
+  assert.equal(sinceCode, 0, sinceIo.err);
+  const sinceReport = JSON.parse(sinceIo.out) as { windowDays: number; totalTraces: number };
+  assert.equal(sinceReport.windowDays, 2);
+  assert.equal(sinceReport.totalTraces, 1);
+
+  const badFlagIo = captureIo();
+  const badFlagCode = await runCli(
+    ['trace', 'analyze', '--bogus-opt', '123', '--json'],
+    { env, stdout: badFlagIo.stdout, stderr: badFlagIo.stderr },
+  );
+  assert.equal(badFlagCode, 2);
 });

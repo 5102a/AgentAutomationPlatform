@@ -800,6 +800,7 @@ test('L2 gateway probe and hub real stdio progress/cancel passthrough work end-t
   const pushed = [];
   const passthroughHub = createAapHub({
     kernel: openStateKernel({ dbPath: ':memory:' }),
+    env: { ...process.env, AAP_DATA_DIR: dir },
     downstreamEntries: { browser: fakeDownstream },
     sendToClient: note => pushed.push(note),
     probeGateway: async () => ({ available: false }),
@@ -1204,4 +1205,33 @@ test('Direction 3: Recipe JIT lifecycle (skeleton merge, quality score, sliding 
   const crmCand = insights.recipeCandidates.find(c => c.target === 'https://crm.test');
   assert.equal(erpCand.readyForPromotion, true);
   assert.equal(crmCand.readyForPromotion, false);
+});
+
+test('P0-P2 trace audit fixes: read-only probe supports IIFE & Hub downstream timeout aligns with L2 budget', async () => {
+  const vm = await import('node:vm');
+  const { buildReadOnlyProbeExpression } = await import('../browser_task/browser-readonly-probe.mjs');
+  const { computeDownstreamTimeoutMs } = await import('./hub-stdio.mjs');
+
+  assert.equal(computeDownstreamTimeoutMs(undefined, { defaultMs: 210_000 }), 210_000);
+  assert.equal(computeDownstreamTimeoutMs(180_000, { defaultMs: 210_000 }), 210_000);
+  assert.equal(computeDownstreamTimeoutMs(240_000, { defaultMs: 210_000 }), 260_000);
+
+  const makeDoc = () => ({
+    title: 'Probe Page',
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    getElementById: () => null,
+  });
+  const evalProbe = async code => {
+    const expr = buildReadOnlyProbeExpression(code);
+    const ctx = vm.createContext({ document: makeDoc(), globalThis: {} });
+    ctx.globalThis.document = ctx.document;
+    return await vm.runInContext(expr, ctx);
+  };
+  const iifeArrow = await evalProbe('(() => { const x = 21 * 2; return { ok: true, x }; })()');
+  assert.deepEqual({ ...iifeArrow }, { ok: true, x: 42 });
+  const iifeFn = await evalProbe('(function() { return document.title; })()');
+  assert.equal(iifeFn, 'Probe Page');
+  const normalFn = await evalProbe('() => ({ title: document.title })');
+  assert.deepEqual({ ...normalFn }, { title: 'Probe Page' });
 });

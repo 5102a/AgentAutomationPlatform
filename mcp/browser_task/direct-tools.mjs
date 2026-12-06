@@ -530,7 +530,12 @@ export function registerDirectBrowserTools({
       keepSession: z.boolean().optional().describe('Keep the tab alive in memory for immediate browser_batch reuse (auto-reclaimed after 60s idle, default false).'),
       sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
       provider: z.string().max(100).optional().describe('Registered Chrome profile provider name (defaults to default provider).'),
-      selectors: z.array(z.string().trim().min(1).max(300)).max(20).optional().describe('Optional CSS selectors (supports >>> Shadow DOM pierce) whose matched elements text/href/value will be extracted.'),
+      selectors: z.union([
+        z.array(z.string().trim().min(1).max(300)).max(20),
+        z.record(z.string().min(1).max(64), z.string().trim().min(1).max(300)).refine(obj => Object.keys(obj).length <= 20, {
+          message: 'selectors map accepts at most 20 entries.',
+        }),
+      ]).optional().describe('Optional CSS selectors (array of selectors or {label: selector} map; supports >>> Shadow DOM pierce) whose matched elements text/href/value will be extracted.'),
       frame: z.string().trim().min(1).max(300).optional().describe('Optional same-origin iframe CSS selector to scope extraction/probe.'),
       pierceShadow: z.boolean().optional().describe('Traverse open Shadow DOM roots for selectors and interactive map (default true).'),
       includeIframes: z.boolean().optional().describe('Traverse same-origin iframes in interactive map / snapshot (default true).'),
@@ -551,7 +556,10 @@ export function registerDirectBrowserTools({
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
       waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before extraction (selector, visible text, CSS animation settled, or ms pause).'),
     },
-  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, selectors = [], frame, pierceShadow = true, includeIframes = true, probe, probeTimeoutMs, readOnlyNetworkShield, maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+  }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, selectors: rawSelectors = [], frame, pierceShadow = true, includeIframes = true, probe, probeTimeoutMs, readOnlyNetworkShield, maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
+    const selectors = Array.isArray(rawSelectors)
+      ? rawSelectors
+      : (rawSelectors && typeof rawSelectors === 'object' ? Object.values(rawSelectors) : []);
     if (probe !== undefined) {
       try {
         validateReadOnlyProbeCode(probe);
@@ -1125,7 +1133,10 @@ export function registerDirectBrowserTools({
       'BOUNDARIES: read-only on page state (temporary overlay is auto-removed after PNG capture); opens one tab in the AAP group and auto-closes it unless keepOpen: true.',
     ].join(' '),
     inputSchema: {
-      startUrl: startUrl.describe('HTTP or HTTPS page to inspect'),
+      startUrl: startUrl.optional().describe('HTTP or HTTPS page to inspect (optional when reusing an active sessionId).'),
+      sessionId: z.string().trim().min(4).max(64).optional().describe('Reuse an active ephemeral tab session returned by a previous keepSession=true call (zero reopen/navigation overhead).'),
+      keepSession: z.boolean().optional().describe('Keep the tab alive in memory for subsequent browser_extract/browser_batch/browser_inspect reuse (60s idle auto-reclaim, default false).'),
+      sessionTtlMs: z.number().int().min(5_000).max(300_000).optional().describe('Custom idle auto-reclaim TTL in ms when keepSession=true (default 60000).'),
       provider: z.string().max(100).optional().describe('Name of the registered Chrome profile provider (defaults to the default provider).'),
       foreground: z.boolean().optional().describe('Explicitly activate the task tab in the foreground (default false).'),
       dialogPolicy: z.enum(['accept', 'dismiss']).optional().describe('Default action for native dialogs (default "accept").'),
@@ -1156,6 +1167,9 @@ export function registerDirectBrowserTools({
     },
   }, async ({
     startUrl: targetUrl,
+    sessionId,
+    keepSession = false,
+    sessionTtlMs,
     provider,
     foreground = false,
     dialogPolicy,
@@ -1184,6 +1198,9 @@ export function registerDirectBrowserTools({
       toolName: 'browser_inspect',
       errorCode: 'BROWSER_INSPECT_FAILED',
       startUrl: targetUrl,
+      sessionId,
+      keepSession,
+      sessionTtlMs,
       provider,
       lanePreset,
       laneHeaders,
@@ -1208,7 +1225,7 @@ export function registerDirectBrowserTools({
         ...(viewport && { viewport }),
         ...(colorScheme && { colorScheme }),
       },
-      execute: async ({ session, selected, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
+      execute: async ({ session, selected, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession, signal }) => {
         const resolvedScreenshotDir = screenshotDir?.trim()
           ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
           : path.join(path.dirname(configFile), 'screenshots');
@@ -1430,8 +1447,11 @@ export function registerDirectBrowserTools({
           }).catch(() => {});
         }
 
+        const retainedId = keepSession ? getSessionId() : null;
         const output = {
           ...(trace && { traceId: trace.id }),
+          ...(retainedId ? { sessionId: retainedId, sessionTtlMs: tabCleanup?.idleTtlMs ?? 60_000 } : {}),
+          ...(sessionReused ? { sessionReused: true } : {}),
           url: finalUrl,
           provider: selected.name,
           tabCleanup,

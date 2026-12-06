@@ -884,9 +884,31 @@ export function createStagehandPairedBrowser(config, signal) {
     });
     lastPageTelemetry = rawTelemetry;
     lastSnapshotUrl = url;
+    const formattedBody = formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap, batchIdentities, controlStatesById);
+    // 若二次格式化（注入状态/CSS 标签后）与初次预览存在边界差异，补采漏网可见 ID 的身份，确保凡出现在快照里的 [id] 100% 可点。
+    if (candidateEntries.length < Object.keys(snapshot.xpathMap).length) {
+      const finalVisibleIds = collectSnapshotVisibleIds(formattedBody);
+      const missingPaths = [];
+      for (const id of finalVisibleIds) {
+        const rawXp = snapshot.xpathMap[id];
+        if (!rawXp) continue;
+        const normXp = targetXPath(rawXp);
+        if (!identities[normXp]) missingPaths.push(normXp);
+      }
+      if (missingPaths.length > 0) {
+        const extraMarker = randomUUID();
+        await page.evaluate(browserTargetIdentity, { op: 'watch', marker: extraMarker }).catch(() => {});
+        const extra = await evaluateTargetIdentitiesChunked(page, {
+          paths: [...new Set(missingPaths)],
+          marker: extraMarker,
+          includeStates: false,
+        }).catch(() => ({}));
+        if (extra && typeof extra === 'object') Object.assign(identities, extra);
+      }
+    }
     return {
       url,
-      formattedTree: gatePrefix + stateDeltaPrefix + formatPairedSnapshot(snapshot.formattedTree, full, snapshot.urlMap, batchIdentities, controlStatesById),
+      formattedTree: gatePrefix + stateDeltaPrefix + formattedBody,
       ms: Math.round(performance.now() - t0),
       hasBusyIndicator: Boolean(rawTelemetry?.hasBusyIndicator),
     };
@@ -1161,7 +1183,12 @@ export function createStagehandPairedBrowser(config, signal) {
         }
         targetXpath = targetXPath(dest);
       }
-      resolvedXPaths.push({ xpath: targetXPath(xpath), targetXpath, link: latest.links?.[id], identity: latest.identities[targetXPath(xpath)] });
+      const normXp = targetXPath(xpath);
+      const resolvedIdentity = latest.identities[normXp];
+      if (!resolvedIdentity) {
+        throw await staleSnapshotError(page, `TARGET_IDENTITY_CHANGED (0 actions dispatched): Snapshot ID "${action.id}" was outside the visible snapshot window or lacks verified identity; retry with an ID from the attached snapshot or call snapshot({full:true}).`);
+      }
+      resolvedXPaths.push({ xpath: normXp, targetXpath, link: latest.links?.[id], identity: resolvedIdentity });
     }
     if (config.exportDownloadLinks) {
       for (const [index, action] of actions.entries()) {

@@ -391,10 +391,18 @@ export function summarizeTraceEvents(events, { domain } = {}) {
       if (ev.ok === false) errorCount += 1;
       timedEntries.push({ event: evName, step: ev.step, action: actName, durationMs: dur, targeting: ev.targeting });
     } else if (evName === 'tool_result') {
-      actionCount += 1;
       const actName = ev.tool || 'browser_tool';
       actionsByType[actName] = (actionsByType[actName] ?? 0) + 1;
-      actionMs += dur;
+      const isObserveTool = actName === 'snapshot' || actName === 'query' || actName === 'audit'
+        || actName === 'diagnostics' || actName === 'screenshot' || actName === 'annotate';
+      if (isObserveTool) {
+        observeCount += 1;
+        observeMs += dur;
+        if (actName === 'screenshot' || actName === 'annotate') captureMs += dur;
+      } else {
+        actionCount += 1;
+        actionMs += dur;
+      }
       if (ev.ok === false) errorCount += 1;
       timedEntries.push({ event: 'tool_result', tool: actName, durationMs: dur, ok: ev.ok });
     } else if (evName === 'wait_for_settle') {
@@ -871,6 +879,7 @@ export function analyzeUnifiedTraces(records, {
   windowDays = null,
   compareFrom,
   compareTo,
+  includeLocalhost = false,
 } = {}) {
   const succeeded = records.filter(r => r.status === 'ok').length;
   const failed = records.filter(r => r.status === 'failed').length;
@@ -1015,9 +1024,13 @@ export function analyzeUnifiedTraces(records, {
     .slice(0, 10);
 
   // 6. 自动挖掘可编译为确定性 Recipe 的高频热路径候选（涵盖 L2 探索与高频无名临时批处理，带 JIT 晋升门槛）
+  // 默认过滤本地回环临时端口（127.0.0.1 / localhost / [::1]），防止评测固件随机端口挤占真实业务配方推荐。
+  const EPHEMERAL_LOOPBACK_RE = /^https?:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:\/|$)/i;
+  const includeLocalhostCandidates = Boolean(includeLocalhost);
   const candidateMap = new Map();
   for (const r of records) {
     if (r.status !== 'ok' || !r.target) continue;
+    if (!includeLocalhostCandidates && r.domain === 'browser' && EPHEMERAL_LOOPBACK_RE.test(String(r.target))) continue;
     const isL2Task = r.tool === 'browser_task' || r.tool === 'desktop_task';
     const isAdHocBatch = (r.tool === 'browser_batch' || r.tool === 'desktop_batch') && !r.recipeName;
     if (!isL2Task && !isAdHocBatch) continue;

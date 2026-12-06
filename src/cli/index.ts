@@ -101,7 +101,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 用法：
   aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
   aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
-  aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--compare <vA>..<vB>] [--json]
+  aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--compare <vA>..<vB>] [--json]
   aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 
 说明：

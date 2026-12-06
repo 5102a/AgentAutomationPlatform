@@ -365,6 +365,9 @@ server.registerTool('desktop_inspect', {
       annotationCount: resolvedAnnotations?.length ?? 0,
       elapsedMs,
     });
+    const resolvedAppName = (resolvedWindowId !== undefined
+      ? list.windows.find(w => w.windowId === resolvedWindowId)?.appName
+      : undefined) || targetApp || list.focusedApp;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
@@ -372,7 +375,8 @@ server.registerTool('desktop_inspect', {
       ok: true,
       elapsedMs,
       mode: cap ? effectiveMode : 'ax_only',
-      targetApp,
+      ...(targetApp ? { targetApp } : {}),
+      ...(resolvedAppName ? { focusedApp: resolvedAppName } : {}),
       windowId: resolvedWindowId,
       ...(cap?.path ? { screenshotPath: cap.path } : {}),
     }).catch(() => {});
@@ -844,6 +848,7 @@ server.registerTool('desktop_batch', {
     const elapsedMs = Math.round(performance.now() - started);
     if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop_batch', state: 'applied', effect: 'applied', traceId: trace.id });
     const batchSummary = trace.summarize?.(elapsedMs);
+    const batchAppName = targetApp || receipts.find(r => typeof r.appName === 'string' && r.appName)?.appName;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
@@ -853,6 +858,7 @@ server.registerTool('desktop_batch', {
       steps: receipts.length,
       ...(operationId ? { operationId } : {}),
       ...(targetApp ? { targetApp } : {}),
+      ...(batchAppName ? { focusedApp: batchAppName } : {}),
       ...(batchSummary ? { breakdownMs: batchSummary.breakdownMs, targeting: batchSummary.counts?.targeting, anomalyTags: batchSummary.anomalyTags } : {}),
     }).catch(() => {});
     return okResult({
@@ -876,6 +882,7 @@ server.registerTool('desktop_batch', {
       steps: receipts.filter(r => r.ok).length,
       ...(operationId ? { operationId } : {}),
       ...(targetApp ? { targetApp } : {}),
+      ...(targetApp ? { focusedApp: targetApp } : {}),
       errorCode: err.code || 'DESKTOP_BATCH_FAILED',
       errorSummary: String(err.message || err).slice(0, 180),
     }).catch(() => {});

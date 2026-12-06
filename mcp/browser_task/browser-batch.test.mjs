@@ -340,3 +340,56 @@ test('first-step missing locator fails fast with BATCH_TARGET_MISSING instead of
   const elapsed = performance.now() - started;
   assert.ok(elapsed < 3_000, `expected fast fail (<3000ms), got ${Math.round(elapsed)}ms`);
 });
+
+test('first-step read-only extract without wait fails fast and ambiguous errors include candidate preview', async () => {
+  const started = performance.now();
+  const missingPage = { url: () => start, evaluate: async () => ({ status: 'missing' }) };
+  await assert.rejects(
+    runBrowserBatch(missingPage, [{ op: 'extract', selector: '.no-such-row' }], start, AbortSignal.timeout(4_500)),
+    error => /BATCH_TARGET_MISSING/.test(error.message) && error.batch.effect === 'not_dispatched',
+  );
+  assert.ok(performance.now() - started < 3_000, 'read-only extract must fail fast rather than waiting full 5s');
+
+  const ambigPage = {
+    url: () => start,
+    evaluate: async () => ({
+      status: 'ambiguous',
+      matchCount: 3,
+      candidates: ['[1] input#q1 "Search orders"', '[2] input#q2 "Search products"'],
+    }),
+  };
+  await assert.rejects(
+    runBrowserBatch(ambigPage, [{ op: 'fill', selector: 'input', value: 'hello' }], start, signal()),
+    error => /BATCH_TARGET_AMBIGUOUS: 3 elements/.test(error.message) && /Search orders/.test(error.message),
+  );
+});
+
+test('direct-tools registers browser_inspect with optional startUrl+sessionId and browser_extract accepts selectors object map', async () => {
+  const { z } = await import('zod');
+  const { registerDirectBrowserTools } = await import('./direct-tools.mjs');
+  const tools = new Map();
+  const fakeServer = { registerTool: (name, meta, handler) => tools.set(name, { meta, handler }) };
+  registerDirectBrowserTools({
+    server: fakeServer,
+    config: { browserProviders: [] },
+    configFile: '/tmp/fake-local.json',
+    recoveryRoot: '/tmp/fake-recovery',
+    tasks: { signal: new AbortController().signal },
+    schemas: {
+      startUrl: z.url({ protocol: /^https?$/ }),
+      mockRouteSchema: z.object({}),
+      viewportSchema: z.object({}),
+      clipRectSchema: z.object({}),
+      colorSchemeSchema: z.enum(['light', 'dark']),
+    },
+    compactDiagnostics: d => d,
+    summarizeDiagnosticsCounts: () => null,
+  });
+  const inspectSchema = z.object(tools.get('browser_inspect').meta.inputSchema);
+  assert.equal(inspectSchema.safeParse({ sessionId: 'tab_abc12345', includeAudit: true }).success, true);
+  assert.equal(inspectSchema.safeParse({ startUrl: 'https://example.test/', keepSession: true }).success, true);
+
+  const extractSchema = z.object(tools.get('browser_extract').meta.inputSchema);
+  assert.equal(extractSchema.safeParse({ startUrl: 'https://example.test/', selectors: { title: 'h1', price: '.price' } }).success, true);
+  assert.equal(extractSchema.safeParse({ startUrl: 'https://example.test/', selectors: ['h1', '.price'] }).success, true);
+});

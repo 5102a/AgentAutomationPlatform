@@ -246,9 +246,31 @@ export async function runTraceCommand(
   }
 
   if (sub === 'analyze') {
+    const allowedAnalyzeFlags = new Set([
+      'source', 'tool', 'status', 'aap-version', 'operation', 'recipe', 'anomaly',
+      'by-version', 'days', 'since', 'compare', 'json', 'help', 'h',
+    ]);
+    const unknownFlags = Object.keys(args.flags).filter(k => !allowedAnalyzeFlags.has(k));
+    if (unknownFlags.length > 0) {
+      throw new CliUsageError(`aap trace analyze 不支持的选项：${unknownFlags.map(f => `--${f}`).join(', ')}。支持：--days N、--since <Nh|Nd>、--source、--tool、--aap-version、--by-version、--compare、--json`);
+    }
     const days = flagNonNegativeInt(args, 'days', { max: 365 });
-    if (days !== undefined && days > 0) {
-      const cutoff = Date.now() - days * 86_400_000;
+    const sinceRaw = flagString(args, 'since');
+    let windowMs: number | undefined;
+    let windowDays: number | null = days ?? null;
+    if (sinceRaw) {
+      const m = /^(\d+(?:\.\d+)?)\s*(h|d)$/i.exec(sinceRaw.trim());
+      if (!m) throw new CliUsageError('--since 格式应为 <N>h 或 <N>d，例如 --since 48h 或 --since 7d');
+      const num = Number(m[1]);
+      if (!Number.isFinite(num) || num <= 0 || num > 365 * 24) throw new CliUsageError('--since 数值超出合法范围');
+      const unit = m[2]!.toLowerCase();
+      windowMs = unit === 'h' ? num * 3_600_000 : num * 86_400_000;
+      windowDays = Math.round((windowMs / 86_400_000) * 100) / 100;
+    } else if (days !== undefined && days > 0) {
+      windowMs = days * 86_400_000;
+    }
+    if (windowMs !== undefined && windowMs > 0) {
+      const cutoff = Date.now() - windowMs;
       records = records.filter(r => {
         const ts = Date.parse(r.recordedAt);
         return Number.isFinite(ts) && ts >= cutoff;
@@ -262,7 +284,7 @@ export async function runTraceCommand(
       if (parts.length !== 2) throw new CliUsageError('--compare 格式应为 <vA>..<vB>，例如 --compare v0.1.92..v0.1.93');
       [compareFrom, compareTo] = parts;
     }
-    const report = analyzeMcpTraces(records, source, days ?? null, { compareFrom, compareTo });
+    const report = analyzeMcpTraces(records, source, windowDays, { compareFrom, compareTo });
     const lines = [
       `Trace 分析与优化报告（来源：${report.source}${report.windowDays ? `，近 ${report.windowDays} 天` : ''}${aapVersionFilter ? `，版本 ${engine.normalizeAapVersion(aapVersionFilter)}` : ''}）`,
       `总计：${report.totalTraces} | 成功 ${report.succeeded} · 失败 ${report.failed} · 安全拦截 ${report.blocked} | 成功率 ${report.successRate}%`,

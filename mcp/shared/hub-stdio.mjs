@@ -56,12 +56,12 @@ export const ADVANCED_TOPICS = {
   },
 };
 
-export function computeDownstreamTimeoutMs(requestedMs) {
+export function computeDownstreamTimeoutMs(requestedMs, { defaultMs = 130_000 } = {}) {
   const numeric = Number(requestedMs);
   if (Number.isFinite(numeric) && numeric > 0) {
-    return Math.min(330_000, Math.max(130_000, Math.round(numeric) + 20_000));
+    return Math.min(330_000, Math.max(defaultMs, Math.round(numeric) + 20_000));
   }
-  return 130_000;
+  return defaultMs;
 }
 
 export function parseStructuredPayload(res) {
@@ -83,6 +83,7 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
   });
   let seq = 0;
   const pending = new Map();
+  const pendingByProgressToken = new Map();
   const rl = createInterface({ input: child.stdout });
   rl.on('line', line => {
     const trimmed = line.trim();
@@ -90,12 +91,19 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
     let msg;
     try { msg = JSON.parse(trimmed); } catch { return; }
     if (msg.id === undefined && typeof msg.method === 'string') {
+      if (msg.method === 'notifications/progress') {
+        const tok = msg.params?.progressToken;
+        const reqId = tok !== undefined ? pendingByProgressToken.get(tok) : undefined;
+        const entry = reqId !== undefined ? pending.get(reqId) : undefined;
+        entry?.bumpOnProgress?.();
+      }
       onNotification?.(msg);
       return;
     }
     if (msg.id !== undefined && pending.has(msg.id)) {
       const p = pending.get(msg.id);
       pending.delete(msg.id);
+      if (p.progressToken !== undefined) pendingByProgressToken.delete(p.progressToken);
       clearTimeout(p.timer);
       if (msg.error) p.reject(new Error(msg.error.message || JSON.stringify(msg.error)));
       else p.resolve(msg.result);
@@ -107,6 +115,7 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
       p.reject(new Error(`Downstream MCP exited (code=${code}, signal=${sig})`));
     }
     pending.clear();
+    pendingByProgressToken.clear();
     onExit?.();
   });
 
@@ -118,17 +127,33 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
 
   const request = (method, params, { timeoutMs = 130_000, onRequestId } = {}) => new Promise((resolve, reject) => {
     const id = ++seq;
-    const timer = setTimeout(() => {
+    const startedAt = Date.now();
+    const hardCapMs = Math.max(timeoutMs, 330_000);
+    const progressToken = params?._meta?.progressToken;
+    const onTimeout = () => {
       pending.delete(id);
+      if (progressToken !== undefined) pendingByProgressToken.delete(progressToken);
       sendRaw({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: id, reason: 'Hub timeout' } });
       reject(new Error(`Downstream MCP timeout for ${method}`));
-    }, timeoutMs);
-    timer.unref?.();
-    pending.set(id, { resolve, reject, timer });
+    };
+    const entry = { resolve, reject, timer: null, progressToken, bumpOnProgress: null };
+    const arm = ms => {
+      if (entry.timer) clearTimeout(entry.timer);
+      entry.timer = setTimeout(onTimeout, Math.max(1000, ms));
+      entry.timer.unref?.();
+    };
+    entry.bumpOnProgress = () => {
+      const remainingCap = hardCapMs - (Date.now() - startedAt);
+      if (remainingCap > 5_000) arm(Math.min(remainingCap, Math.max(60_000, timeoutMs)));
+    };
+    arm(timeoutMs);
+    pending.set(id, entry);
+    if (progressToken !== undefined) pendingByProgressToken.set(progressToken, id);
     onRequestId?.(id);
     if (!sendRaw({ jsonrpc: '2.0', id, method, params })) {
       pending.delete(id);
-      clearTimeout(timer);
+      if (progressToken !== undefined) pendingByProgressToken.delete(progressToken);
+      clearTimeout(entry.timer);
       reject(new Error(`Downstream MCP stdin closed for ${method}`));
     }
   });
@@ -149,7 +174,8 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
         arguments: args,
         ...(meta && Object.keys(meta).length > 0 ? { _meta: meta } : {}),
       };
-      return await request('tools/call', params, { timeoutMs: computeDownstreamTimeoutMs(timeoutMs), onRequestId });
+      const defaultMs = (name === 'browser_task' || name === 'desktop_task') ? 210_000 : 130_000;
+      return await request('tools/call', params, { timeoutMs: computeDownstreamTimeoutMs(timeoutMs, { defaultMs }), onRequestId });
     },
     cancelRequest(requestId, reason = 'Cancelled by client') {
       if (requestId === undefined || requestId === null) return;

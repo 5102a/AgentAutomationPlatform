@@ -90,9 +90,15 @@ export function sanitizeProbeOutput(value, { maxBytes = MAX_PROBE_RESULT_BYTES }
  */
 export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}) {
   const cleanSource = validateReadOnlyProbeCode(source);
-  const wrappedUser = /^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>|^(?:async\s+)?function\b/.test(cleanSource)
+  const isIife = /\)\s*\(\s*[^)]*\)\s*;?$/.test(cleanSource)
+    && /^\s*\(\s*(?:async\s+)?(?:function\b|(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>)/.test(cleanSource);
+  const isFunctionDef = !isIife
+    && /^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>|^(?:async\s+)?function\b/.test(cleanSource);
+  const wrappedUser = isFunctionDef
     ? `(${cleanSource})`
-    : `((helpers) => {\n${/\breturn\b/.test(cleanSource) ? cleanSource : `return (${cleanSource});`}\n})`;
+    : isIife
+      ? `((helpers) => (${cleanSource.replace(/;\s*$/, '')}))`
+      : `((helpers) => {\n${/\breturn\b/.test(cleanSource) ? cleanSource : `return (${cleanSource});`}\n})`;
 
   return `(async () => {
     const _blocked = name => () => { throw new Error('READ_ONLY_PROBE_BLOCKED: ' + name + ' is disabled in read-only probe.'); };
@@ -218,10 +224,10 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
       }),
     });
 
-    const __run = (function(document, fetch, XMLHttpRequest, WebSocket, EventSource, localStorage, sessionStorage, indexedDB, open) {
+    const __run = (async function(document, fetch, XMLHttpRequest, WebSocket, EventSource, localStorage, sessionStorage, indexedDB, open) {
       'use strict';
-      const userFn = ${wrappedUser};
-      return userFn(helpers);
+      const userVal = ${wrappedUser};
+      return typeof userVal === 'function' ? await userVal(helpers) : await userVal;
     });
     return await __run(
       safeDocument,

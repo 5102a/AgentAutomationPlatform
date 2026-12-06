@@ -549,6 +549,15 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     return exact ? a === b : a.includes(b);
   };
 
+  const summarizeCandidates = nodes => nodes.slice(0, 4).map((el, i) => {
+    const tag = String(el?.tagName || '').toLowerCase();
+    const id = el?.id ? `#${String(el.id).slice(0, 40)}` : '';
+    const nameAttr = el?.getAttribute?.('name');
+    const name = nameAttr ? `[name="${String(nameAttr).slice(0, 32)}"]` : '';
+    const text = normalize(el?.innerText ?? el?.textContent ?? el?.getAttribute?.('aria-label') ?? '').slice(0, 40);
+    return `[${i + 1}] ${tag}${id}${name}${text ? ` "${text}"` : ''}`;
+  });
+
   const resolveBySemantic = target => {
     const query = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[contenteditable=""],[draggable="true"],[role],label,h1,h2,h3,h4,p,span,div,li,td,th,output';
     const qRes = queryAllDeep(targetDoc, query, { pierceAlways: true });
@@ -576,7 +585,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     }
     const filtered = matched.filter(el => !matched.some(other => other !== el && el.contains(other)));
     if (!filtered.length) return { status: 'missing' };
-    if (filtered.length > 1) return { status: 'ambiguous' };
+    if (filtered.length > 1) return { status: 'ambiguous', matchCount: filtered.length, candidates: summarizeCandidates(filtered) };
     return {
       status: 'ok',
       el: filtered[0],
@@ -594,7 +603,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
         const el = matches[0];
         if (isVisible(el)) return { status: 'ok', el, matchedBy: 'selector' };
       } else if (matches.length > 1) {
-        if (!tgt) return { status: 'ambiguous' };
+        if (!tgt) return { status: 'ambiguous', matchCount: matches.length, candidates: summarizeCandidates(matches) };
       }
     }
     if (tgt) {
@@ -1142,8 +1151,10 @@ export async function runBrowserBatch(
       const isReadOnlyStep = READ_ONLY_OPS.has(step.op);
       const hasDeepOrFrame = Boolean(step.frame || (typeof step.selector === 'string' && step.selector.includes('>>>')));
       const useLegacyClick = step.op === 'click' && Boolean(step.selector) && !step.target && !allowCrossOrigin && !hasDeepOrFrame;
-      // 尚未触发任何动作/导航的首步交互若持续找不到目标，快速止损返回明确错误，避免无谓死等满 5s 总超时
-      const fastMissingMs = (!isReadOnlyStep && index === 0 && !mutated) ? 1_200 : 0;
+      // 尚未触发任何动作/导航的首步（含无等待条件的首步 read/extract/check）若持续找不到目标，快速止损返回明确错误，
+      // 避免无谓死等满 5s 才报误导性的 BATCH_TIMEOUT_OR_CANCELLED（带 text/contains 异步等待断言的 read 与 wait 保持原等待语义）。
+      const expectsAsyncRead = step.op === 'read' && Boolean(step.text || step.contains);
+      const fastMissingMs = (index === 0 && !mutated && step.op !== 'wait' && !expectsAsyncRead) ? 1_200 : 0;
       let firstMissingAt = 0;
 
       while (true) {
@@ -1214,7 +1225,39 @@ export async function runBrowserBatch(
           index += 1;
           break;
         }
-        if (result.status !== 'missing') throw new Error(stepErrors[result.status] ?? 'BATCH_STEP_FAILED: Browser step failed.');
+        if (result.status !== 'missing') {
+          if (result.status === 'ambiguous') {
+            let matchCount = result.matchCount;
+            let candidates = Array.isArray(result.candidates) ? result.candidates : null;
+            if (!candidates && step.selector && typeof page.evaluate === 'function') {
+              const probeRes = await page.evaluate(sel => {
+                try {
+                  const nodes = Array.from(document.querySelectorAll(sel));
+                  const norm = t => String(t ?? '').replace(/\s+/g, ' ').trim();
+                  return {
+                    matchCount: nodes.length,
+                    candidates: nodes.slice(0, 4).map((el, i) => {
+                      const tag = String(el?.tagName || '').toLowerCase();
+                      const id = el?.id ? `#${String(el.id).slice(0, 40)}` : '';
+                      const nameAttr = el?.getAttribute?.('name');
+                      const name = nameAttr ? `[name="${String(nameAttr).slice(0, 32)}"]` : '';
+                      const text = norm(el?.innerText ?? el?.textContent ?? el?.getAttribute?.('aria-label') ?? '').slice(0, 40);
+                      return `[${i + 1}] ${tag}${id}${name}${text ? ` "${text}"` : ''}`;
+                    }),
+                  };
+                } catch { return null; }
+              }, step.selector).catch(() => null);
+              if (probeRes?.candidates?.length) {
+                matchCount = probeRes.matchCount;
+                candidates = probeRes.candidates;
+              }
+            }
+            if (candidates && candidates.length > 0) {
+              throw new Error(`BATCH_TARGET_AMBIGUOUS: ${matchCount ?? candidates.length} elements match the target locator. Candidates: ${candidates.join('; ')}. Narrow the selector or add target.`);
+            }
+          }
+          throw new Error(stepErrors[result.status] ?? 'BATCH_STEP_FAILED: Browser step failed.');
+        }
         if (fastMissingMs > 0) {
           if (!firstMissingAt) firstMissingAt = performance.now();
           else if (performance.now() - firstMissingAt >= fastMissingMs) {
