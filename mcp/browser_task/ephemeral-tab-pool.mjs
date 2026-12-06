@@ -18,6 +18,15 @@ export function createEphemeralTabPool({
 } = {}) {
   const entries = new Map();
   let closed = false;
+  let registerLock = Promise.resolve();
+
+  const isSessionTransportDead = session => {
+    try {
+      return Boolean(session?.isTransportClosed?.());
+    } catch {
+      return true;
+    }
+  };
 
   const clampTtl = raw => {
     const n = Number(raw);
@@ -83,27 +92,42 @@ export function createEphemeralTabPool({
     },
 
     async register({ session, selected, ttlMs }) {
-      if (closed) {
-        await session?.finish?.(false).catch(() => {});
-        throw Object.assign(new Error('Tab session pool is closed.'), { code: 'TAB_POOL_CLOSED' });
-      }
-      await evictOldestIdleIfFull();
-      const sessionId = `tab_${randomUUID().slice(0, 12)}`;
-      const effTtl = clampTtl(ttlMs);
-      const entry = {
-        sessionId,
-        session,
-        selected,
-        busy: false,
-        createdAt: Date.now(),
-        lastUsedAt: Date.now(),
-        idleTtlMs: effTtl,
-        expiresAt: Date.now() + effTtl,
-        timer: null,
-      };
-      entries.set(sessionId, entry);
-      armIdleTimer(sessionId, entry, effTtl);
-      return { sessionId, idleTtlMs: effTtl, expiresAt: entry.expiresAt };
+      const task = registerLock.then(async () => {
+        if (closed) {
+          await session?.finish?.(false).catch(() => {});
+          throw Object.assign(new Error('Tab session pool is closed.'), { code: 'TAB_POOL_CLOSED' });
+        }
+        await evictOldestIdleIfFull();
+        if (closed) {
+          await session?.finish?.(false).catch(() => {});
+          throw Object.assign(new Error('Tab session pool is closed.'), { code: 'TAB_POOL_CLOSED' });
+        }
+        if (entries.size >= maxSessions) {
+          await session?.finish?.(false).catch(() => {});
+          throw Object.assign(
+            new Error(`TAB_POOL_FULL: All ${maxSessions} ephemeral tab session slots are currently busy. Close or release an active session before opening another.`),
+            { code: 'TAB_POOL_FULL' },
+          );
+        }
+        const sessionId = `tab_${randomUUID().slice(0, 12)}`;
+        const effTtl = clampTtl(ttlMs);
+        const entry = {
+          sessionId,
+          session,
+          selected,
+          busy: false,
+          createdAt: Date.now(),
+          lastUsedAt: Date.now(),
+          idleTtlMs: effTtl,
+          expiresAt: Date.now() + effTtl,
+          timer: null,
+        };
+        entries.set(sessionId, entry);
+        armIdleTimer(sessionId, entry, effTtl);
+        return { sessionId, idleTtlMs: effTtl, expiresAt: entry.expiresAt };
+      });
+      registerLock = task.catch(() => {});
+      return await task;
     },
 
     checkout(sessionId) {
@@ -111,6 +135,15 @@ export function createEphemeralTabPool({
       if (!entry) {
         throw Object.assign(
           new Error(`TAB_SESSION_EXPIRED: Session "${sessionId}" does not exist or was auto-reclaimed after idle timeout. Call browser_extract(startUrl, keepSession=true) to open a fresh tab.`),
+          { code: 'TAB_SESSION_EXPIRED' },
+        );
+      }
+      if (isSessionTransportDead(entry.session)) {
+        clearTimer(entry);
+        entries.delete(sessionId);
+        void entry.session?.finish?.(false).catch(() => {});
+        throw Object.assign(
+          new Error(`TAB_SESSION_EXPIRED: Session "${sessionId}" transport is closed and was evicted. Open a fresh tab session.`),
           { code: 'TAB_SESSION_EXPIRED' },
         );
       }
@@ -129,8 +162,8 @@ export function createEphemeralTabPool({
     async release(sessionId, { close = false, ttlMs } = {}) {
       const entry = entries.get(sessionId);
       if (!entry) return { status: 'already_closed' };
-      if (close || closed) {
-        return await evictEntry(sessionId, 'explicit_close');
+      if (close || closed || isSessionTransportDead(entry.session)) {
+        return await evictEntry(sessionId, isSessionTransportDead(entry.session) ? 'transport_closed' : 'explicit_close');
       }
       entry.busy = false;
       entry.lastUsedAt = Date.now();

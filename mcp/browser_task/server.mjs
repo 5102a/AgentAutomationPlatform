@@ -55,7 +55,6 @@ const config = JSON.parse(await readFile(configFile, 'utf8'));
 const recoveryRoot = path.join(path.dirname(configFile), 'browser-recovery');
 const { model, gatewayUrl: gateway, route } = resolveGatewayConfig(config);
 const chromeExecutable = config.chromeExecutable || resolveDefaultChrome();
-if (!chromeExecutable) throw new Error('Chrome executable not found. Configure chromeExecutable in local.json.');
 const tools = ['snapshot', 'query', 'audit', 'diagnostics', 'devtools', 'recording', 'guide', 'run', 'screenshot', 'annotate'].map(name => 'mcp__stagehand__' + name);
 const readTools = tools.filter(name => !name.endsWith('__annotate'));
 const mcpVersion = JSON.parse(await readFile(path.join(root, 'mcp.json'), 'utf8')).version;
@@ -521,6 +520,67 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     return profileUnavailable(trace?.id);
   }
 
+  if (!selected) {
+    const pairedOnlyFeatures = [];
+    if (dryRun) pairedOnlyFeatures.push('dryRun');
+    if (Array.isArray(mockRoutes) && mockRoutes.length > 0) pairedOnlyFeatures.push('mockRoutes');
+    if (recordVideo) pairedOnlyFeatures.push('recordVideo');
+    if (guideMode && guideMode !== 'off') pairedOnlyFeatures.push(`guideMode=${guideMode}`);
+    if (pairedOnlyFeatures.length > 0) {
+      const scopeMsg = `INVALID_EXECUTION_SCOPE: ${pairedOnlyFeatures.join(', ')} require a paired Chrome profile (not supported in isolated headless fallback).`;
+      if (trace) {
+        await appendBrowserTraceIndex(recoveryRoot, {
+          traceId: trace.id,
+          ...traceMeta,
+          tool: 'browser_task',
+          ok: false,
+          elapsedMs: Math.round(performance.now() - started),
+          provider: 'isolated',
+          url: safeTraceUrl(startUrl),
+          ...(operation?.id ? { operationId: operation.id } : {}),
+          errorCode: 'INVALID_EXECUTION_SCOPE',
+          errorSummary: scopeMsg.slice(0, 180),
+        }).catch(() => {});
+        trace.markIndexed?.();
+      }
+      return failedBrowserTask(
+        browserFailure('INVALID_EXECUTION_SCOPE', 'input', scopeMsg, 'agent', 'Connect a paired Chrome profile or remove paired-only options before retrying.'),
+        trace?.id,
+      );
+    }
+  }
+
+  // 前置参数校验在创建定时器和临时工作目录之前执行，防止非法参数触发资源泄漏
+  const resolvedScreenshotDir = screenshotDir?.trim()
+    ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : null)
+    : path.join(path.dirname(configFile), 'screenshots');
+  if (!resolvedScreenshotDir) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'screenshotDir must be an absolute path.', 'agent', 'Provide an absolute path for screenshotDir.'), trace?.id);
+  }
+  const explicitDownloadDir = downloadDir?.trim() || '';
+  if (explicitDownloadDir && !path.isAbsolute(explicitDownloadDir)) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'downloadDir must be an absolute path.', 'agent', 'Provide an absolute path for downloadDir.'), trace?.id);
+  }
+  if (laneUrlPrefixes && !selected) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Scoped lane headers require paired Chrome.', 'agent', 'Use a paired Chrome profile for laneUrlPrefixes.'), trace?.id);
+  }
+  if (!selected && (foreground || keepOpen)) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Viewing or keeping a task tab requires an already paired Chrome Profile. Isolated sessions run headlessly.', 'agent', 'Use a paired Chrome profile or disable foreground/keepOpen.'), trace?.id);
+  }
+  if (selected && selected.transport !== 'stagehand-native') {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', 'Background automation requires AAP Stagehand Runtime pairing for this Chrome Profile.', 'human', 'Pair this Chrome Profile via the AAP Stagehand extension.'), trace?.id);
+  }
+  const isolatedChromeExecutable = !selected ? (latestConfig.chromeExecutable || chromeExecutable || resolveDefaultChrome()) : null;
+  if (!selected && !isolatedChromeExecutable) {
+    return failedBrowserTask(browserFailure('PROFILE_UNAVAILABLE', 'profile', 'Chrome executable not found. Configure chromeExecutable in local.json.', 'human', 'Install Chrome/Chromium or set chromeExecutable in local.json.'), trace?.id);
+  }
+  let resolvedRecordVideo;
+  try {
+    resolvedRecordVideo = normalizeRecordVideo(recordVideo, path.join(path.dirname(configFile), 'recordings'));
+  } catch (err) {
+    return failedBrowserTask(browserFailure('INVALID_EXECUTION_SCOPE', 'input', String(err?.message || err), 'agent', 'Check recordVideo parameters.'), trace?.id);
+  }
+
   const allowBatch = Boolean(selected && !operation && !readOnly && mode !== 'readonly' && guideMode === 'off');
   const allowedTools = allowBatch ? [...tools, 'mcp__stagehand__batch'] : readOnly ? readTools : tools;
   const budget = estimateTaskBudget({
@@ -538,7 +598,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     tasks.signal,
     AbortSignal.timeout(budget.budgetMs),
   ]);
-  signal.addEventListener('abort', () => controller.abort(signal.reason), { once: true });
+  const onSignalAbort = () => controller.abort(signal.reason);
+  signal.addEventListener('abort', onSignalAbort, { once: true });
   let lastProgressAt = performance.now();
   let hadFirstToolOrResponse = false;
   const touchProgress = (isToolActivity = false) => {
@@ -554,10 +615,6 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     }
   }, 2000);
   idleWatchdog.unref();
-  const workspace = !selected ? await mkdtemp(path.join(tmpdir(), 'local-browser-task-')) : null;
-  const resolvedScreenshotDir = screenshotDir?.trim()
-    ? (path.isAbsolute(screenshotDir.trim()) ? screenshotDir.trim() : (() => { throw new Error('screenshotDir must be an absolute path.'); })())
-    : path.join(path.dirname(configFile), 'screenshots');
   const progressToken = extra._meta?.progressToken;
   let notifications = 0;
   const notify = async message => {
@@ -572,7 +629,9 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       : 'Browser task is running');
   }, 7000);
   heartbeat.unref();
+  let workspace = null;
   let browser;
+  let preflight;
   let rejectCancelled;
   let stage = 'browser';
   let blocked;
@@ -586,17 +645,76 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     void browser?.finish(true).catch(() => {});
   };
   signal.addEventListener('abort', stopTask, { once: true });
+
+  const tryIssueDryRunApproval = async ({ rawDiagnostics, answerValue, tabCleanup, errorNote = null }) => {
+    if (!dryRun) return null;
+    const sideEffectSummary = extractSideEffectSummary(rawDiagnostics);
+    if (!sideEffectSummary?.hasMutations) return null;
+    const interceptedRequests = sideEffectSummary.httpWrites;
+    const opId = operation?.id || `op_${Date.now()}`;
+    const actionHash = computeActionFingerprint({ domain: 'browser', target: startUrl, goal });
+    const kernel = openStateKernel({ env: process.env });
+    let ticket;
+    let requiresHumanChannel = false;
+    try {
+      requiresHumanChannel = kernel.getApprovalPolicyMode(process.env) === 'strict';
+      ticket = kernel.issueApproval({
+        operationId: opId,
+        kind: 'dry_run_guard',
+        actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求${sideEffectSummary.wsMutations.length ? ` + ${sideEffectSummary.wsMutations.length} 个 WS 写帧` : ''}: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}${r.operationName ? `#${r.operationName}` : ''}`).join(', ')}`,
+        actionHash,
+        riskLevel: 'high',
+        requireHumanChannel: requiresHumanChannel,
+      });
+    } finally {
+      kernel.close();
+    }
+    const dryRunPayload = {
+      status: 'approval_required',
+      dryRun: true,
+      ...(trace && { traceId: trace.id }),
+      operationId: opId,
+      approvalId: ticket.approvalId,
+      actionHash,
+      sideEffectHash: sideEffectSummary.sideEffectHash,
+      requiresHumanChannel,
+      interceptedRequests,
+      ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
+      ...(answerValue !== undefined ? { answer: answerValue } : {}),
+      ...(errorNote ? { postInterceptNote: errorNote } : {}),
+      sources: [...browserSources],
+      tabCleanup,
+      elapsedMs: Math.round(performance.now() - started),
+      message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operation.id and approvalId.',
+    };
+    await trace?.record('task_completed', { browserActions: actions, dryRun: true, interceptedCount: interceptedRequests.length, elapsedMs: dryRunPayload.elapsedMs, tabCleanup: tabCleanup?.status }).catch(() => {});
+    if (trace) {
+      await appendBrowserTraceIndex(recoveryRoot, {
+        traceId: trace.id,
+        ...traceMeta,
+        tool: 'browser_task',
+        ok: true,
+        elapsedMs: dryRunPayload.elapsedMs,
+        provider: selected?.name ?? 'isolated',
+        url: safeTraceUrl(preflight?.url ?? startUrl),
+        ...(operation?.id ? { operationId: operation.id } : {}),
+        browserActions: actions,
+      }).catch(() => {});
+      trace.markIndexed?.();
+    }
+    return { content: [{ type: 'text', text: JSON.stringify(dryRunPayload) }], structuredContent: dryRunPayload };
+  };
+
   try {
     signal.throwIfAborted();
-    const resolvedDownloadDir = downloadDir?.trim()
-      ? (path.isAbsolute(downloadDir.trim()) ? downloadDir.trim() : (() => { throw new Error('downloadDir must be an absolute path.'); })())
+    if (!selected) {
+      workspace = await mkdtemp(path.join(tmpdir(), 'local-browser-task-'));
+    }
+    const resolvedDownloadDir = explicitDownloadDir
+      ? explicitDownloadDir
       : (workspace ? path.join(workspace, 'downloads') : undefined);
     if (resolvedDownloadDir) await mkdir(resolvedDownloadDir, { recursive: true });
-    const resolvedRecordVideo = normalizeRecordVideo(recordVideo, path.join(path.dirname(configFile), 'recordings'));
     const effectiveViewport = viewport || resolvedRecordVideo?.targetViewport;
-    if (laneUrlPrefixes && !selected) throw new Error('Scoped lane headers require paired Chrome.');
-    if (!selected && (foreground || keepOpen)) throw new Error('Viewing or keeping a task tab requires an already paired Chrome Profile. Isolated sessions run headlessly.');
-    if (selected && selected.transport !== 'stagehand-native') throw new Error('Background automation requires AAP Stagehand Runtime pairing for this Chrome Profile.');
     const effectiveForeground = foreground || guideMode === 'copilot';
     const effectiveMockRoutes = dryRun && selected
       ? buildDryRunMockRoutes({ existingMockRoutes: mockRoutes })
@@ -609,7 +727,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       screenshotDir: resolvedScreenshotDir,
       visualFidelity: effectiveVisualFidelity,
       downloadDir: resolvedDownloadDir,
-      exportDownloadLinks: Boolean(downloadDir?.trim()),
+      exportDownloadLinks: Boolean(explicitDownloadDir),
       guideMode,
       ...(resolvedRecordVideo && { recordVideo: resolvedRecordVideo }),
       ...(effectiveForeground && { foreground: true }),
@@ -632,7 +750,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         cwd: workspace, startUrl, signal, readOnly, progress, guard, trace,
         env: {
           ...baseEnv,
-          BENCH_CHROME: chromeExecutable,
+          BENCH_CHROME: isolatedChromeExecutable,
           ...(config.pythonw ? { BROWSER_TASK_PYTHONW: config.pythonw, BROWSER_TASK_BRIDGE: bridge } : {}),
           BENCH_CHROME_DATA: path.join(workspace, 'chrome'),
           ...(readOnly && { AAP_BROWSER_READ_START_URL: startUrl }),
@@ -654,7 +772,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     if (refImagesResult.status === 'rejected') throw refImagesResult.reason;
     const loadedRefImages = refImagesResult.value ?? [];
     if (pageResult.status === 'rejected') throw pageResult.reason;
-    const preflight = pageResult.value;
+    preflight = pageResult.value;
     if (preflight) {
       successfulTools += 1;
       browserSources.add(preflight.url);
@@ -712,6 +830,8 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
         }
       },
     }).then(res => { result = res; });
+    // 给 runLoop 挂收尾 catch，避免 cancelled 先 reject 后 runLoop 晚到的异常变成 unhandledRejection
+    runLoop.catch(() => {});
     await Promise.race([runLoop, cancelled]);
     const lastError = guard?.lastError();
     let targetRejectedSafeCompleted = false;
@@ -755,11 +875,24 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
           ? parsedOutput.answer
           : (parsedOutput.answer != null ? JSON.stringify(parsedOutput.answer) : '');
         const handoffMentioned = parsedOutput.completed === false
-          || /人工|接管|无法继续|中止|停止|验证身份|需要登录|需要.*(?:验证|密码|口令|MFA|OTP|SSO)|human|manual|cannot proceed|aborted|stopped|authentication required|verification required/i.test(answerText);
+          || (parsedOutput.completed !== true
+            && /人工|接管|无法继续|中止|停止|验证身份|需要登录|需要.*(?:验证|密码|口令|MFA|OTP|SSO)|human|manual|cannot proceed|aborted|stopped|authentication required|verification required/i.test(answerText));
         if (handoffMentioned) {
           blocked = liveGate.kind;
         }
       }
+    }
+    // dryRun=true 时若写请求已被 428 拦下，页面必然未完成写入导致 Agent 返回 completed=false；
+    // 必须在 strictIncomplete 抛错之前优先检查副作用并签发 approval_required 票据！
+    const rawDiagnosticsNow = dryRun ? await browser.diagnostics?.().catch(() => null) : null;
+    if (dryRun && rawDiagnosticsNow && extractSideEffectSummary(rawDiagnosticsNow).hasMutations) {
+      const tabCleanupEarly = await browser.finish();
+      const earlyApproval = await tryIssueDryRunApproval({
+        rawDiagnostics: rawDiagnosticsNow,
+        answerValue: parsedOutput.answer,
+        tabCleanup: tabCleanupEarly,
+      });
+      if (earlyApproval) return earlyApproval;
     }
     const hasNonEmptyAnswer = typeof parsedOutput.answer === 'string'
       ? parsedOutput.answer.trim().length > 0
@@ -784,8 +917,9 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const findings = parsedOutput.findings;
     const screenshots = browser.screenshots?.() ?? [];
     const downloadArtifacts = browser.downloadArtifacts?.() ?? [];
-    const diagnostics = compactDiagnostics(await browser.diagnostics?.());
-    if (existing && downloadDir?.trim() && diagnostics?.downloads?.length
+    const liveDiagnostics = rawDiagnosticsNow ?? await browser.diagnostics?.();
+    const diagnostics = compactDiagnostics(liveDiagnostics);
+    if (existing && explicitDownloadDir && diagnostics?.downloads?.length
         && !await verifyDownloadArtifacts(resolvedDownloadDir, diagnostics.downloads, startedAt, signal)) {
       throw Object.assign(new Error('An observed browser download could not be verified in the requested directory.'), {
         code: 'DOWNLOAD_ARTIFACT_UNVERIFIED',
@@ -797,59 +931,12 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const tabCleanup = await browser.finish();
     const tabCleanupMs = Math.round(performance.now() - tCleanup);
     const recording = browser.recording?.() ?? null;
-    const sideEffectSummary = dryRun ? extractSideEffectSummary(diagnostics) : null;
-    const interceptedRequests = sideEffectSummary ? sideEffectSummary.httpWrites : [];
-    if (dryRun && sideEffectSummary?.hasMutations) {
-      const opId = operation?.id || `op_${Date.now()}`;
-      const actionHash = computeActionFingerprint({ domain: 'browser', target: startUrl, goal });
-      const kernel = openStateKernel({ env: process.env });
-      let ticket;
-      let requiresHumanChannel = false;
-      try {
-        requiresHumanChannel = kernel.getApprovalPolicyMode(process.env) === 'strict';
-        ticket = kernel.issueApproval({
-          operationId: opId,
-          kind: 'dry_run_guard',
-          actionSummary: `Web Dry-Run 拦截 ${interceptedRequests.length} 个写请求${sideEffectSummary.wsMutations.length ? ` + ${sideEffectSummary.wsMutations.length} 个 WS 写帧` : ''}: ${interceptedRequests.map(r => `${r.method} ${r.pathname || r.url}${r.operationName ? `#${r.operationName}` : ''}`).join(', ')}`,
-          actionHash,
-          riskLevel: 'high',
-          requireHumanChannel: requiresHumanChannel,
-        });
-      } finally {
-        kernel.close();
-      }
-      const dryRunPayload = {
-        status: 'approval_required',
-        dryRun: true,
-        ...(trace && { traceId: trace.id }),
-        operationId: opId,
-        approvalId: ticket.approvalId,
-        actionHash,
-        sideEffectHash: sideEffectSummary.sideEffectHash,
-        requiresHumanChannel,
-        interceptedRequests,
-        ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
-        answer,
-        sources: [...browserSources],
-        tabCleanup,
-        elapsedMs: Math.round(performance.now() - started),
-        message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operation.id and approvalId.',
-      };
-      await trace?.record('task_completed', { browserActions: actions, dryRun: true, interceptedCount: interceptedRequests.length, elapsedMs: dryRunPayload.elapsedMs, tabCleanup: tabCleanup?.status }).catch(() => {});
-      if (trace) {
-        await appendBrowserTraceIndex(recoveryRoot, {
-          traceId: trace.id,
-          tool: 'browser_task',
-          ok: true,
-          elapsedMs: dryRunPayload.elapsedMs,
-          provider: existing?.name ?? 'isolated',
-          url: safeTraceUrl(preflight?.url ?? startUrl),
-          browserActions: actions,
-        }).catch(() => {});
-        trace.markIndexed?.();
-      }
-      return { content: [{ type: 'text', text: JSON.stringify(dryRunPayload) }], structuredContent: dryRunPayload };
-    }
+    const dryRunApproval = await tryIssueDryRunApproval({
+      rawDiagnostics: liveDiagnostics,
+      answerValue: answer,
+      tabCleanup,
+    });
+    if (dryRunApproval) return dryRunApproval;
     const readOnlyCompleted = parsedOutput.completed === true
       || (parsedOutput.completed !== false && !blocked && hasNonEmptyAnswer);
     const output = {
@@ -923,11 +1010,16 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
     const message = signal.aborted ? abortMessage : String(error.message || error);
     // 在关闭任务 Tab 前以极短超时采集被动 CDP 写请求证明，供外层区分“纯前端交互失败”与“可能已触达后端写操作”
     let networkWriteProof;
+    let diagSnap = null;
     if (browser?.diagnostics) {
-      const diagSnap = await Promise.race([
+      let diagTimer;
+      diagSnap = await Promise.race([
         browser.diagnostics().catch(() => null),
-        new Promise(resolve => setTimeout(() => resolve(null), 400)),
-      ]);
+        new Promise(resolve => {
+          diagTimer = setTimeout(() => resolve(null), 400);
+          diagTimer.unref?.();
+        }),
+      ]).finally(() => clearTimeout(diagTimer));
       if (diagSnap?.networkObservation?.observed === true) {
         const wsMutationCount = Array.isArray(diagSnap.webSocketFrames)
           ? diagSnap.webSocketFrames.filter(f => f?.direction === 'sent').length
@@ -942,6 +1034,15 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       }
     }
     const tabCleanup = await browser?.finish(signal.aborted).catch(() => ({ status: 'unverified' }));
+    if (dryRun && !isCallerCancel && diagSnap) {
+      const catchApproval = await tryIssueDryRunApproval({
+        rawDiagnostics: diagSnap,
+        answerValue: undefined,
+        tabCleanup,
+        errorNote: message.slice(0, 240),
+      });
+      if (catchApproval) return catchApproval;
+    }
     const authRedirect = /AUTH_REDIRECT_REQUIRED:/i.test(message);
     const auth = !authRedirect && /pairing|not paired|profile.*mismatch|native messaging|unauthorized|extension is not|stagehand is offline|credential missing|invalid api key/i.test(message);
     // 轮次耗尽和时间耗尽都会让任务停在"差一点就完成"，但补救方式完全不同：
@@ -1032,6 +1133,7 @@ async function runBrowserTask({ goal, startUrl, mode = 'auto', guideMode = 'off'
       ...(networkWriteProof && { networkWriteProof }),
     });
   } finally {
+    signal.removeEventListener('abort', onSignalAbort);
     signal.removeEventListener('abort', stopTask);
     clearInterval(heartbeat);
     clearInterval(idleWatchdog);
@@ -1110,8 +1212,11 @@ process.on('unhandledRejection', reason => {
   }
 });
 process.on('uncaughtException', error => {
-  const message = String(error?.message ?? error ?? '').slice(0, 300);
-  console.error(`[aap-browser] uncaught exception: ${message}`);
+  console.error('[aap-browser] fatal uncaught exception:', error?.stack || String(error));
+  tasks.abort(error);
+  destroySharedMessageAgents();
+  process.exitCode = 1;
+  setTimeout(() => process.exit(1), 50).unref?.();
 });
 
 await server.connect(transport);

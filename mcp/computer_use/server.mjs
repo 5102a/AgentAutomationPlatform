@@ -15,14 +15,18 @@ import {
   resolveHelperCommand,
 } from './platform.mjs';
 import { destroySharedMessageAgents } from './vlm-client.mjs';
-import { resolveHubTracesDir, resolveRuntimeTracesDir } from '../shared/aap-paths.mjs';
 import { buildDefaultGcTargets, pruneExpiredArtifacts, rotateJsonlIfOversized } from '../shared/artifact-gc.mjs';
 import { withCrossProcessLease } from '../shared/cross-process-lease.mjs';
 import { isGatewayUnavailableError, L2_GATEWAY_FALLBACK_RECOVERY } from '../shared/gateway-auth.mjs';
 import { extractTraceContextFromMeta } from '../shared/trace-engine.mjs';
 import {
+  checkFocusScope,
+  checkSensitiveWindow,
   checkWindowGuard,
+  computeDesktopActionFingerprint,
   evaluateDesktopPolicyGate,
+  markDesktopOperationDispatching,
+  matchesAppName,
   normalizedToLogical,
   reserveDesktopOperation,
   sanitizeActionForTrace,
@@ -54,18 +58,13 @@ configureDesktopTraceMeta({
   componentVersion: mcpVersion,
 });
 
-// 定期滚动清理过期截图、成品录屏、帧目录与超期 Trace 明细，防止长期运行爆盘
+// 定期滚动清理过期截图、成品录屏、帧目录与超期 Trace 明细（仅管理本组件目录，不越权轮转 hub/index.jsonl）
 const stateRoot = config.stateDir || path.dirname(config.screenshotRoot);
 const runDesktopGc = () => Promise.all([
   pruneExpiredArtifacts({
-    targets: buildDefaultGcTargets({
-      computerRoot: stateRoot,
-      hubTracesDir: resolveHubTracesDir(process.env),
-      runtimeTracesDir: resolveRuntimeTracesDir(process.env),
-    }),
+    targets: buildDefaultGcTargets({ computerRoot: stateRoot }),
   }),
   rotateJsonlIfOversized(path.join(config.traceRoot, 'index.jsonl'), { maxBytes: 10 * 1024 * 1024, keepLines: 5000 }),
-  rotateJsonlIfOversized(path.join(resolveHubTracesDir(process.env), 'index.jsonl'), { maxBytes: 10 * 1024 * 1024, keepLines: 5000 }),
 ]).catch(() => {});
 void runDesktopGc();
 const desktopGcTimer = setInterval(() => { void runDesktopGc(); }, 6 * 3600 * 1000);
@@ -175,6 +174,179 @@ function errResult(code, message, extra = {}) {
   };
 }
 
+const DEFAULT_FALLBACK_BOUNDS = { x: 0, y: 0, width: 1280, height: 720 };
+const BYPASS_FOCUS_GUARD_ACTIONS = new Set([
+  'focus_app', 'open_app', 'show_desktop', 'wait', 'wait_for_settle', 'wait_for_visual',
+  'ax_press', 'ax_set_value', 'clipboard_read', 'clipboard_write',
+  'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
+]);
+const WINDOW_MANAGE_ACTIONS = new Set([
+  'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
+]);
+const VISUAL_WAIT_ACTIONS = new Set(['wait_for_settle', 'wait_for_visual']);
+const CLIPBOARD_ACTIONS = new Set(['clipboard_read', 'clipboard_write']);
+const BACKGROUND_AX_ACTIONS = new Set(['ax_press', 'ax_set_value']);
+
+function checkPlatformCapability(platform, capKey, featureDesc) {
+  const info = getDesktopPlatformCapabilities(platform || process.platform);
+  if (!info.capabilities?.[capKey]) {
+    return {
+      ok: false,
+      code: 'CAPABILITY_UNSUPPORTED',
+      message: `${featureDesc} is not supported on platform "${info.platform}" (capability "${capKey}" is unavailable).`,
+    };
+  }
+  return { ok: true, info };
+}
+
+function resolveActionRequiredCapability(action) {
+  if (WINDOW_MANAGE_ACTIONS.has(action)) return { capKey: 'windowManage', label: `Action "${action}"` };
+  if (VISUAL_WAIT_ACTIONS.has(action)) return { capKey: 'visualWait', label: `Action "${action}"` };
+  if (CLIPBOARD_ACTIONS.has(action)) return { capKey: 'clipboard', label: `Action "${action}"` };
+  if (BACKGROUND_AX_ACTIONS.has(action)) return { capKey: 'backgroundAx', label: `Action "${action}"` };
+  return null;
+}
+
+function findMatchingWindow(windows, { windowId, targetApp } = {}) {
+  const list = Array.isArray(windows) ? windows : [];
+  if (windowId !== undefined && windowId !== null) {
+    const byId = list.find(w => w.windowId === windowId);
+    if (byId) return byId;
+  }
+  if (targetApp) {
+    const exact = list.find(w => String(w.appName || '').trim().toLowerCase() === String(targetApp).trim().toLowerCase());
+    if (exact) return exact;
+    const matched = list.find(w => matchesAppName(w.appName, targetApp));
+    if (matched) return matched;
+  }
+  return null;
+}
+
+/**
+ * 统一归一化坐标参考边界解析：
+ * windowId ?? targetWindowId → targetApp → displayId → focused → mainDisplay → DEFAULT_FALLBACK_BOUNDS。
+ */
+function resolveNormalizedBounds(winSnap, { windowId, targetWindowId, targetApp, displayId } = {}) {
+  const windows = winSnap?.windows ?? [];
+  const displays = winSnap?.displays ?? [];
+  const preferredWinId = windowId ?? targetWindowId;
+  const byId = preferredWinId !== undefined && preferredWinId !== null
+    ? windows.find(w => w.windowId === preferredWinId)
+    : null;
+  const byApp = !byId && targetApp
+    ? findMatchingWindow(windows, { targetApp })
+    : null;
+  const byDisplay = !byId && !byApp && displayId !== undefined && displayId !== null
+    ? displays.find(d => d.id === displayId)
+    : null;
+  const focusedWin = !byId && !byApp && !byDisplay
+    ? (windows.find(w => w.focused)
+      ?? (winSnap?.focusedWindowId !== undefined ? windows.find(w => w.windowId === winSnap.focusedWindowId) : null))
+    : null;
+  const mainDisp = displays.find(d => d.isMain) ?? displays[0];
+  return byId?.bounds ?? byApp?.bounds ?? byDisplay?.bounds ?? focusedWin?.bounds ?? mainDisp?.bounds ?? DEFAULT_FALLBACK_BOUNDS;
+}
+
+/**
+ * 统一策略门禁 + 操作账本预留（不提前置 dispatching，待拿锁并通过护栏后再推进 dispatching）。
+ */
+async function runDesktopPolicyAndLedgerGate({
+  tool,
+  trace,
+  traceCtx,
+  startedAt,
+  text,
+  target,
+  goal,
+  steps,
+  action,
+  targetApp,
+  operationId,
+  approvalId,
+  markTraceIndexed = false,
+}) {
+  const policy = evaluateDesktopPolicyGate({
+    text,
+    target,
+    goal,
+    steps,
+    operationId,
+    approvalId,
+  });
+  if (!policy.allowed) {
+    const elapsedMs = Math.round(performance.now() - startedAt);
+    const errCode = policy.approvalRequired ? 'APPROVAL_REQUIRED' : (policy.code || 'APPROVAL_FAILED');
+    await trace.record('policy_gate', {
+      blocked: true,
+      decision: policy.approvalRequired ? 'require_approval' : 'deny',
+      code: errCode,
+      operationId: policy.operationId,
+      approvalId: policy.approvalId,
+      elapsedMs,
+    }).catch(() => {});
+    await appendDesktopTraceIndex(config.traceRoot, {
+      traceId: trace.id,
+      ...traceCtx,
+      tool,
+      ...(action ? { action } : {}),
+      ok: false,
+      status: policy.approvalRequired ? 'blocked' : 'failed',
+      ...(tool === 'desktop_task' ? { stopReason: policy.approvalRequired ? 'approval_required' : 'policy_denied' } : {}),
+      ...(goal ? { goal: goal.slice(0, 120) } : {}),
+      elapsedMs,
+      ...(policy.operationId ? { operationId: policy.operationId } : {}),
+      ...(targetApp ? { targetApp } : {}),
+      errorCode: errCode,
+      errorSummary: String(policy.message || `Policy gate blocked ${tool}`).slice(0, 180),
+    }).catch(() => {});
+    if (markTraceIndexed) trace.markIndexed?.();
+    return {
+      ok: false,
+      response: policy.approvalRequired
+        ? okResult({ status: 'approval_required', traceId: trace.id, ...policy })
+        : errResult(policy.code || 'APPROVAL_FAILED', policy.message, { traceId: trace.id, operationId: policy.operationId }),
+    };
+  }
+
+  let bindingHash = '';
+  if (operationId) {
+    bindingHash = computeDesktopActionFingerprint({ target, text, steps, goal });
+    const reserved = reserveDesktopOperation({
+      operationId,
+      target,
+      bindingHash,
+      traceId: trace.id,
+      markDispatching: false,
+    });
+    if (!reserved.ok) {
+      const elapsedMs = Math.round(performance.now() - startedAt);
+      await trace.record('operation_blocked', { operationId, code: reserved.code, elapsedMs }).catch(() => {});
+      await appendDesktopTraceIndex(config.traceRoot, {
+        traceId: trace.id,
+        ...traceCtx,
+        tool,
+        ...(action ? { action } : {}),
+        ok: false,
+        ...(goal ? { goal: goal.slice(0, 120) } : {}),
+        elapsedMs,
+        operationId,
+        ...(targetApp ? { targetApp } : {}),
+        errorCode: reserved.code,
+        errorSummary: `Operation ${operationId} blocked (${reserved.code}).`,
+      }).catch(() => {});
+      if (markTraceIndexed) trace.markIndexed?.();
+      return {
+        ok: false,
+        response: errResult(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, {
+          traceId: trace.id,
+          operation: reserved.operation,
+        }),
+      };
+    }
+  }
+  return { ok: true, bindingHash };
+}
+
 // 1. desktop_windows: 纯只读列出显示器、窗口、前景应用与系统权限状态（可选一键唤起系统授权页）
 server.registerTool('desktop_windows', {
   title: 'Desktop Windows & Permissions',
@@ -278,11 +450,46 @@ server.registerTool('desktop_inspect', {
   return await activeTraceStorage.run(trace, async () => {
   try {
     const list = await helper.call('list_windows');
+    const platform = list.platform || process.platform;
+    if (Array.isArray(annotations) && annotations.length > 0) {
+      const capCheck = checkPlatformCapability(platform, 'imageAnnotations', 'desktop_inspect(annotations)');
+      if (!capCheck.ok) {
+        const elapsedMs = Math.round(performance.now() - started);
+        await trace.record('inspect_error', { code: capCheck.code, message: capCheck.message, elapsedMs }).catch(() => {});
+        await appendDesktopTraceIndex(config.traceRoot, {
+          traceId: trace.id,
+          ...traceCtx,
+          tool: 'desktop_inspect',
+          ok: false,
+          elapsedMs,
+          ...(targetApp ? { targetApp } : {}),
+          errorCode: capCheck.code,
+          errorSummary: capCheck.message.slice(0, 180),
+        }).catch(() => {});
+        return errResult(capCheck.code, capCheck.message, { traceId: trace.id });
+      }
+    }
+    if (includeOcr) {
+      const capCheck = checkPlatformCapability(platform, 'nativeOcr', 'desktop_inspect(includeOcr)');
+      if (!capCheck.ok) {
+        const elapsedMs = Math.round(performance.now() - started);
+        await trace.record('inspect_error', { code: capCheck.code, message: capCheck.message, elapsedMs }).catch(() => {});
+        await appendDesktopTraceIndex(config.traceRoot, {
+          traceId: trace.id,
+          ...traceCtx,
+          tool: 'desktop_inspect',
+          ok: false,
+          elapsedMs,
+          ...(targetApp ? { targetApp } : {}),
+          errorCode: capCheck.code,
+          errorSummary: capCheck.message.slice(0, 180),
+        }).catch(() => {});
+        return errResult(capCheck.code, capCheck.message, { traceId: trace.id });
+      }
+    }
     let resolvedWindowId = windowId;
     if (resolvedWindowId === undefined && targetApp) {
-      const lower = targetApp.trim().toLowerCase();
-      const match = list.windows.find(w => w.appName?.toLowerCase() === lower)
-        ?? list.windows.find(w => w.appName?.toLowerCase().includes(lower));
+      const match = findMatchingWindow(list.windows, { targetApp });
       if (!match) {
         const elapsedMs = Math.round(performance.now() - started);
         await trace.record('desktop_inspect_error', { code: 'WINDOW_NOT_FOUND', targetApp, elapsedMs }).catch(() => {});
@@ -317,13 +524,8 @@ server.registerTool('desktop_inspect', {
 
     let resolvedAnnotations;
     if (Array.isArray(annotations) && annotations.length > 0) {
-      const refWin = resolvedWindowId !== undefined
-        ? list.windows.find(w => w.windowId === resolvedWindowId)
-        : list.windows.find(w => w.focused);
       const refBounds = accessibility?.windowBounds
-        ?? refWin?.bounds
-        ?? list.displays.find(d => d.isMain)?.bounds
-        ?? { x: 0, y: 0, width: 1280, height: 720 };
+        ?? resolveNormalizedBounds(list, { windowId: resolvedWindowId, targetApp, displayId });
       resolvedAnnotations = annotations.map(item => {
         if (item.box) {
           return { box: item.box, label: item.label, severity: item.severity || 'bug' };
@@ -471,84 +673,88 @@ server.registerTool('desktop_act', {
   const traceCtx = extractTraceContextFromMeta(extra?._meta);
   const trace = await createDesktopTrace(config.traceRoot, { tool: 'desktop_act', ...traceCtx, ...(input.targetApp ? { targetApp: input.targetApp } : {}) });
   const { operationId, approvalId } = input;
+  let dispatched = false;
   return await activeTraceStorage.run(trace, async () => {
   try {
     const isReadOnlyAct = ['wait', 'wait_for_settle', 'wait_for_visual', 'clipboard_read'].includes(input.action);
     if (!isReadOnlyAct) {
-      const policy = evaluateDesktopPolicyGate({
+      const gate = await runDesktopPolicyAndLedgerGate({
+        tool: 'desktop_act',
+        trace,
+        traceCtx,
+        startedAt: started,
         text: `${input.action} ${input.text ?? ''} ${input.appName ?? ''}`,
-        target: input.targetApp || input.appName || 'desktop_act',
+        target: input.targetApp || input.appName || input.action,
+        action: input.action,
+        targetApp: input.targetApp,
         operationId,
         approvalId,
       });
-      if (!policy.allowed) {
+      if (!gate.ok) return gate.response;
+    }
+
+    let winSnap = await helper.call('list_windows');
+    const reqCap = resolveActionRequiredCapability(input.action);
+    if (reqCap) {
+      const capCheck = checkPlatformCapability(winSnap.platform || process.platform, reqCap.capKey, reqCap.label);
+      if (!capCheck.ok) {
         const elapsedMs = Math.round(performance.now() - started);
-        await trace.record('policy_gate', {
-          blocked: true,
-          decision: policy.approvalRequired ? 'require_approval' : 'deny',
-          code: policy.approvalRequired ? 'APPROVAL_REQUIRED' : (policy.code || 'APPROVAL_FAILED'),
-          operationId: policy.operationId,
-          approvalId: policy.approvalId,
-          elapsedMs,
-        }).catch(() => {});
+        await trace.record('atomic_action_error', { code: capCheck.code, message: capCheck.message, effect: 'not_dispatched', elapsedMs }).catch(() => {});
         await appendDesktopTraceIndex(config.traceRoot, {
           traceId: trace.id,
           ...traceCtx,
           tool: 'desktop_act',
           action: input.action,
           ok: false,
-          status: policy.approvalRequired ? 'blocked' : 'failed',
           elapsedMs,
-          ...(policy.operationId ? { operationId: policy.operationId } : {}),
+          ...(operationId ? { operationId } : {}),
           ...(input.targetApp ? { targetApp: input.targetApp } : {}),
-          errorCode: policy.approvalRequired ? 'APPROVAL_REQUIRED' : (policy.code || 'APPROVAL_FAILED'),
-          errorSummary: String(policy.message || 'Policy gate blocked desktop_act').slice(0, 180),
+          errorCode: capCheck.code,
+          errorSummary: capCheck.message.slice(0, 180),
         }).catch(() => {});
-        if (policy.approvalRequired) {
-          return okResult({ status: 'approval_required', traceId: trace.id, ...policy });
-        }
-        return errResult(policy.code || 'APPROVAL_FAILED', policy.message, { traceId: trace.id, operationId: policy.operationId });
-      }
-      if (operationId) {
-        const reserved = reserveDesktopOperation({ operationId, target: input.targetApp || input.action, traceId: trace.id });
-        if (!reserved.ok) {
-          const elapsedMs = Math.round(performance.now() - started);
-          await trace.record('operation_blocked', { operationId, code: reserved.code, elapsedMs }).catch(() => {});
-          await appendDesktopTraceIndex(config.traceRoot, {
-            traceId: trace.id,
-            ...traceCtx,
-            tool: 'desktop_act',
-            action: input.action,
-            ok: false,
-            elapsedMs,
-            operationId,
-            errorCode: reserved.code,
-            errorSummary: `Operation ${operationId} blocked (${reserved.code}).`,
-          }).catch(() => {});
-          return errResult(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, { traceId: trace.id, operation: reserved.operation });
-        }
+        if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+        return errResult(capCheck.code, capCheck.message, { traceId: trace.id, effect: 'not_dispatched' });
       }
     }
-    let winSnap = await helper.call('list_windows');
-    const bypassFocusGuard = [
-      'focus_app', 'open_app', 'show_desktop', 'wait', 'wait_for_settle', 'wait_for_visual',
-      'ax_press', 'ax_set_value', 'clipboard_read', 'clipboard_write',
-      'move_window', 'resize_window', 'minimize_window', 'maximize_window', 'restore_window', 'close_window',
-    ].includes(input.action);
+
+    // 敏感窗口护栏永不 bypass：所有 ax_* / clipboard_* / 窗管 / 物理动作均须先过敏感窗口检查
+    const sensitiveCheck = checkSensitiveWindow(winSnap, { targetWindowId: input.windowId ?? input.targetWindowId });
+    if (!sensitiveCheck.ok) {
+      const elapsedMs = Math.round(performance.now() - started);
+      await trace.record('guard_blocked', { code: sensitiveCheck.code, message: sensitiveCheck.message, elapsedMs }).catch(() => {});
+      await appendDesktopTraceIndex(config.traceRoot, {
+        traceId: trace.id,
+        ...traceCtx,
+        tool: 'desktop_act',
+        action: input.action,
+        ok: false,
+        elapsedMs,
+        ...(operationId ? { operationId } : {}),
+        ...(input.targetApp ? { targetApp: input.targetApp } : {}),
+        errorCode: sensitiveCheck.code,
+        errorSummary: sensitiveCheck.message.slice(0, 180),
+      }).catch(() => {});
+      if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+      return errResult(sensitiveCheck.code, sensitiveCheck.message, { traceId: trace.id, recovery: sensitiveCheck.recovery, effect: 'not_dispatched' });
+    }
+
+    const bypassFocusGuard = BYPASS_FOCUS_GUARD_ACTIONS.has(input.action);
     if (!bypassFocusGuard) {
-      let guard = checkWindowGuard(winSnap, {
+      let guard = checkFocusScope(winSnap, {
         targetApp: input.targetApp,
         targetWindowId: input.targetWindowId,
       });
       if (!guard.ok && guard.code === 'TARGET_WINDOW_CHANGED' && input.refocusIfNeeded === true) {
-        const targetWin = input.targetWindowId !== undefined
-          ? winSnap.windows.find(w => w.windowId === input.targetWindowId)
-          : input.targetApp
-            ? winSnap.windows.find(w => w.appName?.toLowerCase() === input.targetApp.trim().toLowerCase())
-              ?? winSnap.windows.find(w => w.appName?.toLowerCase().includes(input.targetApp.trim().toLowerCase()))
-            : null;
-        if (targetWin?.appName) {
-          await helper.call('perform_action', { action: 'focus_app', appName: targetWin.appName }).catch(() => {});
+        const targetWin = findMatchingWindow(winSnap.windows, {
+          windowId: input.targetWindowId,
+          targetApp: input.targetApp,
+        });
+        if (targetWin && (targetWin.windowId !== undefined || targetWin.appName)) {
+          await helper.call('perform_action', {
+            action: 'focus_app',
+            ...(targetWin.windowId !== undefined ? { windowId: targetWin.windowId } : {}),
+            ...(targetWin.appName ? { appName: targetWin.appName } : {}),
+          }).catch(() => {});
           winSnap = await helper.call('list_windows');
           guard = checkWindowGuard(winSnap, {
             targetApp: input.targetApp,
@@ -558,7 +764,7 @@ server.registerTool('desktop_act', {
       }
       if (!guard.ok) {
         const elapsedMs = Math.round(performance.now() - started);
-        await trace.record('guard_blocked', { code: guard.code, message: guard.message, elapsedMs });
+        await trace.record('guard_blocked', { code: guard.code, message: guard.message, elapsedMs }).catch(() => {});
         await appendDesktopTraceIndex(config.traceRoot, {
           traceId: trace.id,
           ...traceCtx,
@@ -566,6 +772,8 @@ server.registerTool('desktop_act', {
           action: input.action,
           ok: false,
           elapsedMs,
+          ...(operationId ? { operationId } : {}),
+          ...(input.targetApp ? { targetApp: input.targetApp } : {}),
           errorCode: guard.code,
           errorSummary: guard.message.slice(0, 180),
         }).catch(() => {});
@@ -583,12 +791,12 @@ server.registerTool('desktop_act', {
     delete params.approvalId;
 
     if (input.coordinateSpace === 'normalized') {
-      const refWindow = input.targetWindowId !== undefined
-        ? winSnap.windows.find(w => w.windowId === input.targetWindowId)
-        : winSnap.windows.find(w => w.focused);
-      const refBounds = refWindow?.bounds
-        ?? winSnap.displays.find(d => d.isMain)?.bounds
-        ?? { x: 0, y: 0, width: 1440, height: 900 };
+      const refBounds = resolveNormalizedBounds(winSnap, {
+        windowId: input.windowId,
+        targetWindowId: input.targetWindowId,
+        targetApp: input.targetApp,
+        displayId: input.displayId,
+      });
       if (typeof input.x === 'number' && typeof input.y === 'number') {
         const pt = normalizedToLogical(input.x, input.y, refBounds);
         params.x = pt.x;
@@ -605,14 +813,25 @@ server.registerTool('desktop_act', {
     }
 
     const isClipboardWrite = input.action === 'clipboard_write';
-    const isBackgroundAx = input.action === 'ax_press' || input.action === 'ax_set_value';
-    const axTargetKey = `ax:${input.targetApp || (input.targetWindowId !== undefined ? `win_${input.targetWindowId}` : 'default')}`;
+    const isBackgroundAx = BACKGROUND_AX_ACTIONS.has(input.action);
+    const axWinId = input.windowId ?? input.targetWindowId;
+    const axTargetKey = `ax:${input.targetApp || (axWinId !== undefined ? `win_${axWinId}` : 'default')}`;
+    const rpcOpts = VISUAL_WAIT_ACTIONS.has(input.action)
+      ? { timeoutMs: Math.max(20_000, (input.durationMs ?? 8_000) + 8_000) }
+      : {};
+    const dispatchAct = () => {
+      if (!isReadOnlyAct && operationId) {
+        markDesktopOperationDispatching({ operationId, traceId: trace.id });
+      }
+      dispatched = true;
+      return helper.call('perform_action', params, rpcOpts);
+    };
     const res = await (isReadOnlyAct
-      ? helper.call('perform_action', params)
+      ? dispatchAct()
       : withDesktopExclusiveLease(
           `desktop_act:${input.action}`,
           { waitTimeoutMs: 15_000, lockKey: isClipboardWrite ? 'clipboard' : (isBackgroundAx ? axTargetKey : 'physical') },
-          () => helper.call('perform_action', params),
+          dispatchAct,
         ));
     const elapsedMs = Math.round(performance.now() - started);
     if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'applied', effect: 'applied', traceId: trace.id });
@@ -629,6 +848,8 @@ server.registerTool('desktop_act', {
       action: input.action,
       ok: true,
       elapsedMs,
+      ...(input.targetApp ? { targetApp: input.targetApp } : {}),
+      ...(winSnap.focusedApp ? { focusedApp: winSnap.focusedApp } : {}),
     }).catch(() => {});
     return okResult({
       traceId: trace.id,
@@ -638,9 +859,9 @@ server.registerTool('desktop_act', {
     });
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - started);
-    const effect = err.effect || (err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
+    const effect = err.effect || (!dispatched || err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
     if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: effect === 'not_dispatched' ? 'not_dispatched' : 'unknown', effect, traceId: trace.id });
-    await trace.record('atomic_action_error', { code: err.code, message: err.message, effect, elapsedMs });
+    await trace.record('atomic_action_error', { code: err.code, message: err.message, effect, elapsedMs }).catch(() => {});
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
@@ -698,87 +919,97 @@ server.registerTool('desktop_batch', {
   const traceCtx = extractTraceContextFromMeta(extra?._meta);
   const trace = await createDesktopTrace(config.traceRoot, { tool: 'desktop_batch', ...traceCtx, ...(targetApp ? { targetApp } : {}), ...(operationId ? { operationId } : {}) });
   const receipts = [];
+  let lastFocusedApp;
+  let dispatched = false;
   return await activeTraceStorage.run(trace, async () => {
   try {
     const hasMutating = steps.some(s => !['wait', 'wait_for_settle', 'clipboard_read'].includes(s.action));
     const onlyClipboard = hasMutating && steps.every(s => ['wait', 'wait_for_settle', 'clipboard_read', 'clipboard_write'].includes(s.action));
     const onlyBackgroundAx = hasMutating && steps.every(s => ['wait', 'wait_for_settle', 'ax_press', 'ax_set_value'].includes(s.action));
     if (hasMutating) {
-      const policy = evaluateDesktopPolicyGate({
+      const gate = await runDesktopPolicyAndLedgerGate({
+        tool: 'desktop_batch',
+        trace,
+        traceCtx,
+        startedAt: started,
         text: JSON.stringify(steps),
         target: targetApp || 'desktop_batch',
         steps,
+        targetApp,
         operationId,
         approvalId,
       });
-      if (!policy.allowed) {
-        const elapsedMs = Math.round(performance.now() - started);
-        await trace.record('policy_gate', {
-          blocked: true,
-          decision: policy.approvalRequired ? 'require_approval' : 'deny',
-          code: policy.approvalRequired ? 'APPROVAL_REQUIRED' : (policy.code || 'APPROVAL_FAILED'),
-          operationId: policy.operationId,
-          approvalId: policy.approvalId,
-          elapsedMs,
-        }).catch(() => {});
-        await appendDesktopTraceIndex(config.traceRoot, {
-          traceId: trace.id,
-          ...traceCtx,
-          tool: 'desktop_batch',
-          ok: false,
-          status: policy.approvalRequired ? 'blocked' : 'failed',
-          elapsedMs,
-          ...(policy.operationId ? { operationId: policy.operationId } : {}),
-          ...(targetApp ? { targetApp } : {}),
-          errorCode: policy.approvalRequired ? 'APPROVAL_REQUIRED' : (policy.code || 'APPROVAL_FAILED'),
-          errorSummary: String(policy.message || 'Policy gate blocked desktop_batch').slice(0, 180),
-        }).catch(() => {});
-        if (policy.approvalRequired) {
-          return okResult({ status: 'approval_required', traceId: trace.id, ...policy });
-        }
-        return errResult(policy.code || 'APPROVAL_FAILED', policy.message, { traceId: trace.id, operationId: policy.operationId });
-      }
-      if (operationId) {
-        const reserved = reserveDesktopOperation({ operationId, target: targetApp || 'desktop_batch', traceId: trace.id });
-        if (!reserved.ok) {
-          const elapsedMs = Math.round(performance.now() - started);
-          await trace.record('operation_blocked', { operationId, code: reserved.code, elapsedMs }).catch(() => {});
-          await appendDesktopTraceIndex(config.traceRoot, {
-            traceId: trace.id,
-            ...traceCtx,
-            tool: 'desktop_batch',
-            ok: false,
-            elapsedMs,
-            operationId,
-            ...(targetApp ? { targetApp } : {}),
-            errorCode: reserved.code,
-            errorSummary: `Operation ${operationId} blocked (${reserved.code}).`,
-          }).catch(() => {});
-          return errResult(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, { traceId: trace.id, operation: reserved.operation });
-        }
-      }
+      if (!gate.ok) return gate.response;
     }
     const execSteps = async () => {
       let winSnap = await helper.call('list_windows', {}, { signal: extra?.signal });
-      if (hasMutating && !onlyClipboard && !onlyBackgroundAx) {
-        const guardCheck = checkWindowGuard(winSnap, { targetApp, targetWindowId });
-        if (!guardCheck.ok) {
-          const err = new Error(guardCheck.message);
-          err.code = guardCheck.code;
-          err.effect = 'not_dispatched';
-          throw err;
+      lastFocusedApp = winSnap?.focusedApp || lastFocusedApp;
+      const platform = winSnap?.platform || process.platform;
+      // 启动前先核对全批次平台能力，避免执行一半才撞到不支持动作
+      for (const step of steps) {
+        const reqCap = resolveActionRequiredCapability(step.action);
+        if (reqCap) {
+          const capCheck = checkPlatformCapability(platform, reqCap.capKey, reqCap.label);
+          if (!capCheck.ok) {
+            const err = new Error(capCheck.message);
+            err.code = capCheck.code;
+            err.effect = 'not_dispatched';
+            throw err;
+          }
         }
       }
+      // 无论是否 onlyClipboard / onlyBackgroundAx，先做初始敏感窗口检查
+      const initSens = checkSensitiveWindow(winSnap, { targetWindowId });
+      if (!initSens.ok) {
+        const err = new Error(initSens.message);
+        err.code = initSens.code;
+        err.effect = 'not_dispatched';
+        throw err;
+      }
+
       for (let i = 0; i < steps.length; i += 1) {
         extra?.signal?.throwIfAborted();
         const step = steps[i];
+        if (i > 0) {
+          winSnap = await helper.call('list_windows', {}, { signal: extra?.signal });
+          lastFocusedApp = winSnap?.focusedApp || lastFocusedApp;
+        }
+        // 每步执行前重检敏感窗口（永不 bypass，即便 stopOnError=false 也立即熔断）
+        const stepSens = checkSensitiveWindow(winSnap, { targetWindowId: step.windowId ?? targetWindowId });
+        if (!stepSens.ok) {
+          await trace.record('guard_blocked', { step: i + 1, code: stepSens.code, message: stepSens.message }).catch(() => {});
+          const err = new Error(stepSens.message);
+          err.code = stepSens.code;
+          err.effect = dispatched ? 'unknown' : 'not_dispatched';
+          err.failedStep = i + 1;
+          err.completedSteps = receipts.filter(r => r.ok).length;
+          throw err;
+        }
+        if (!BYPASS_FOCUS_GUARD_ACTIONS.has(step.action)) {
+          const scopeCheck = checkFocusScope(winSnap, { targetApp, targetWindowId });
+          if (!scopeCheck.ok) {
+            await trace.record('guard_blocked', { step: i + 1, code: scopeCheck.code, message: scopeCheck.message }).catch(() => {});
+            if (stopOnError) {
+              const err = new Error(scopeCheck.message);
+              err.code = scopeCheck.code;
+              err.effect = dispatched ? 'unknown' : 'not_dispatched';
+              err.failedStep = i + 1;
+              err.completedSteps = receipts.filter(r => r.ok).length;
+              throw err;
+            }
+            receipts.push({ step: i + 1, action: step.action, ok: false, durationMs: 0, code: scopeCheck.code, error: scopeCheck.message });
+            continue;
+          }
+        }
+
         const params = { ...step };
         delete params.coordinateSpace;
+        const refBounds = resolveNormalizedBounds(winSnap, {
+          windowId: step.windowId,
+          targetWindowId,
+          targetApp,
+        });
         if (step.coordinateSpace === 'normalized') {
-          const refWin = targetWindowId !== undefined
-            ? winSnap.windows.find(w => w.windowId === targetWindowId)
-            : winSnap.windows.find(w => w.focused);
-          const refBounds = refWin?.bounds ?? winSnap.displays.find(d => d.isMain)?.bounds ?? { x: 0, y: 0, width: 1440, height: 900 };
           if (typeof step.x === 'number' && typeof step.y === 'number') {
             const pt = normalizedToLogical(step.x, step.y, refBounds);
             params.x = pt.x;
@@ -790,20 +1021,20 @@ server.registerTool('desktop_batch', {
             params.endY = end.y;
           }
         }
-        const refWinForTrace = targetWindowId !== undefined
-          ? winSnap.windows.find(w => w.windowId === targetWindowId)
-          : winSnap.windows.find(w => w.focused);
-        const traceBounds = refWinForTrace?.bounds
-          ? {
-              x: refWinForTrace.bounds.x,
-              y: refWinForTrace.bounds.y,
-              width: refWinForTrace.bounds.width,
-              height: refWinForTrace.bounds.height,
-            }
+        const traceBounds = refBounds
+          ? { x: refBounds.x, y: refBounds.y, width: refBounds.width, height: refBounds.height }
           : undefined;
         const stepStart = performance.now();
         try {
-          const res = await helper.call('perform_action', params, { signal: extra?.signal });
+          if (!dispatched && hasMutating && !['wait', 'wait_for_settle', 'clipboard_read'].includes(step.action)) {
+            if (operationId) markDesktopOperationDispatching({ operationId, traceId: trace.id });
+            dispatched = true;
+          }
+          const stepRpcOpts = {
+            signal: extra?.signal,
+            ...(step.action === 'wait_for_settle' ? { timeoutMs: Math.max(20_000, (step.durationMs ?? 8_000) + 8_000) } : {}),
+          };
+          const res = await helper.call('perform_action', params, stepRpcOpts);
           const stepMs = Math.round(performance.now() - stepStart);
           receipts.push({ step: i + 1, action: step.action, ok: true, durationMs: stepMs, ...(res?.text !== undefined ? { text: res.text } : {}) });
           await trace.record('batch_step', {
@@ -815,28 +1046,26 @@ server.registerTool('desktop_batch', {
             ok: true,
             durationMs: stepMs,
           });
-          if (['focus_app', 'open_app', 'move_window', 'resize_window'].includes(step.action)) {
-            winSnap = await helper.call('list_windows', {}, { signal: extra?.signal }).catch(() => winSnap);
-          }
         } catch (stepErr) {
           const stepMs = Math.round(performance.now() - stepStart);
           receipts.push({ step: i + 1, action: step.action, ok: false, durationMs: stepMs, code: stepErr.code || 'STEP_FAILED', error: stepErr.message });
-          await trace.record('batch_step', { step: i + 1, ...sanitizeActionForTrace(params), ok: false, code: stepErr.code, error: stepErr.message, durationMs: stepMs });
+          await trace.record('batch_step', { step: i + 1, ...sanitizeActionForTrace(params), ok: false, code: stepErr.code, error: stepErr.message, durationMs: stepMs }).catch(() => {});
           if (stopOnError) {
             const err = new Error(`Desktop batch failed at step ${i + 1} (${step.action}): ${stepErr.message}`);
             err.code = stepErr.code || 'DESKTOP_BATCH_FAILED';
-            err.effect = stepErr.effect || (i > 0 ? 'unknown' : 'not_dispatched');
+            err.effect = stepErr.effect || (receipts.some(r => r.ok) ? 'unknown' : (dispatched ? 'unknown' : 'not_dispatched'));
             err.failedStep = i + 1;
-            err.completedSteps = i;
+            err.completedSteps = receipts.filter(r => r.ok).length;
             throw err;
           }
         }
       }
     };
     if (hasMutating) {
+      const axWinId = steps.find(s => s.windowId !== undefined)?.windowId ?? targetWindowId;
       const batchLockKey = onlyClipboard
         ? 'clipboard'
-        : (onlyBackgroundAx ? `ax:${targetApp || (targetWindowId !== undefined ? `win_${targetWindowId}` : 'default')}` : 'physical');
+        : (onlyBackgroundAx ? `ax:${targetApp || (axWinId !== undefined ? `win_${axWinId}` : 'default')}` : 'physical');
       await withDesktopExclusiveLease(
         `desktop_batch:${targetApp || 'desktop'}`,
         { signal: extra?.signal, waitTimeoutMs: 20_000, lockKey: batchLockKey },
@@ -846,50 +1075,94 @@ server.registerTool('desktop_batch', {
       await execSteps();
     }
     const elapsedMs = Math.round(performance.now() - started);
-    if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop_batch', state: 'applied', effect: 'applied', traceId: trace.id });
+    const okCount = receipts.filter(r => r.ok).length;
+    const allOk = receipts.length > 0 && receipts.every(r => r.ok);
+    const firstFailed = receipts.find(r => !r.ok);
+    const batchEffect = allOk ? 'applied' : (okCount > 0 || dispatched ? 'unknown' : 'not_dispatched');
+    if (operationId) {
+      upsertDesktopOperation({
+        operationId,
+        target: targetApp || 'desktop_batch',
+        state: allOk ? 'applied' : (batchEffect === 'not_dispatched' ? 'not_dispatched' : 'unknown'),
+        effect: batchEffect,
+        traceId: trace.id,
+      });
+    }
     const batchSummary = trace.summarize?.(elapsedMs);
-    const batchAppName = targetApp || receipts.find(r => typeof r.appName === 'string' && r.appName)?.appName;
+    const stepAppName = steps.find(s => typeof s.appName === 'string' && s.appName.trim())?.appName?.trim();
+    const focusedAppName = lastFocusedApp || stepAppName || targetApp;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
       tool: 'desktop_batch',
-      ok: true,
+      ok: allOk,
       elapsedMs,
-      steps: receipts.length,
+      steps: okCount,
       ...(operationId ? { operationId } : {}),
       ...(targetApp ? { targetApp } : {}),
-      ...(batchAppName ? { focusedApp: batchAppName } : {}),
+      ...(focusedAppName ? { focusedApp: focusedAppName } : {}),
+      ...(firstFailed ? {
+        errorCode: firstFailed.code || 'DESKTOP_BATCH_FAILED',
+        errorSummary: String(firstFailed.error || `Step ${firstFailed.step} failed`).slice(0, 180),
+      } : {}),
       ...(batchSummary ? { breakdownMs: batchSummary.breakdownMs, targeting: batchSummary.counts?.targeting, anomalyTags: batchSummary.anomalyTags } : {}),
     }).catch(() => {});
+    if (!allOk) {
+      return errResult(
+        firstFailed?.code || 'DESKTOP_BATCH_FAILED',
+        firstFailed?.error || 'One or more desktop batch steps failed.',
+        {
+          traceId: trace.id,
+          ok: false,
+          ...(operationId ? { operationId } : {}),
+          effect: batchEffect,
+          completedSteps: okCount,
+          failedStep: firstFailed?.step,
+          elapsedMs,
+          receipts,
+        },
+      );
+    }
     return okResult({
       traceId: trace.id,
       ok: true,
       ...(operationId ? { operationId, effect: 'applied' } : {}),
-      completedSteps: receipts.length,
+      completedSteps: okCount,
       elapsedMs,
       receipts,
     });
   } catch (err) {
     const elapsedMs = Math.round(performance.now() - started);
-    const effect = err.effect || (receipts.some(r => r.ok) ? 'unknown' : 'not_dispatched');
+    const okCount = receipts.filter(r => r.ok).length;
+    const effect = err.effect || (okCount > 0 || dispatched ? 'unknown' : 'not_dispatched');
     if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop_batch', state: effect === 'not_dispatched' ? 'not_dispatched' : 'unknown', effect, traceId: trace.id });
+    await trace.record('batch_failed', {
+      code: err.code || 'DESKTOP_BATCH_FAILED',
+      message: err.message,
+      effect,
+      completedSteps: err.completedSteps ?? okCount,
+      failedStep: err.failedStep,
+      elapsedMs,
+    }).catch(() => {});
+    const stepAppName = steps.find(s => typeof s.appName === 'string' && s.appName.trim())?.appName?.trim();
+    const focusedAppName = lastFocusedApp || stepAppName || targetApp;
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
       ...traceCtx,
       tool: 'desktop_batch',
       ok: false,
       elapsedMs,
-      steps: receipts.filter(r => r.ok).length,
+      steps: okCount,
       ...(operationId ? { operationId } : {}),
       ...(targetApp ? { targetApp } : {}),
-      ...(targetApp ? { focusedApp: targetApp } : {}),
+      ...(focusedAppName ? { focusedApp: focusedAppName } : {}),
       errorCode: err.code || 'DESKTOP_BATCH_FAILED',
       errorSummary: String(err.message || err).slice(0, 180),
     }).catch(() => {});
     return errResult(err.code || 'DESKTOP_BATCH_FAILED', err.message, {
       traceId: trace.id,
       effect,
-      completedSteps: err.completedSteps ?? receipts.filter(r => r.ok).length,
+      completedSteps: err.completedSteps ?? okCount,
       failedStep: err.failedStep,
       receipts,
     });
@@ -943,57 +1216,44 @@ server.registerTool('desktop_task', {
   return await activeTraceStorage.run(trace, async () => {
   const isReadOnlyTask = Boolean(readOnly || guideMode === 'copilot');
   if (!isReadOnlyTask) {
-    const policy = evaluateDesktopPolicyGate({ text: goal, target: targetApp || 'desktop', goal, operationId, approvalId });
-    if (!policy.allowed) {
+    const gate = await runDesktopPolicyAndLedgerGate({
+      tool: 'desktop_task',
+      trace,
+      traceCtx,
+      startedAt: taskStartedAt,
+      text: goal,
+      target: targetApp || 'desktop',
+      goal,
+      targetApp,
+      operationId,
+      approvalId,
+      markTraceIndexed: true,
+    });
+    if (!gate.ok) return gate.response;
+  }
+  if (guideMode !== 'off') {
+    const health = await helper.call('health').catch(() => null);
+    const capCheck = checkPlatformCapability(health?.platform || process.platform, 'liveGuideOverlay', `desktop_task(guideMode="${guideMode}")`);
+    if (!capCheck.ok) {
       const elapsedMs = Math.round(performance.now() - taskStartedAt);
-      await trace.record('policy_gate', {
-        blocked: true,
-        decision: policy.approvalRequired ? 'require_approval' : 'deny',
-        code: policy.approvalRequired ? 'APPROVAL_REQUIRED' : (policy.code || 'APPROVAL_FAILED'),
-        operationId: policy.operationId,
-        approvalId: policy.approvalId,
-        elapsedMs,
-      }).catch(() => {});
+      if (operationId) upsertDesktopOperation({ operationId, target: targetApp || 'desktop', state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+      await trace.record('task_failed', { code: capCheck.code, stopReason: 'error', effect: 'not_dispatched', message: capCheck.message, elapsedMs }).catch(() => {});
       await appendDesktopTraceIndex(config.traceRoot, {
         traceId: trace.id,
         ...traceCtx,
         tool: 'desktop_task',
         ok: false,
-        status: policy.approvalRequired ? 'blocked' : 'failed',
-        stopReason: policy.approvalRequired ? 'approval_required' : 'policy_denied',
-        targetApp,
-        goal: goal.slice(0, 120),
+        completed: false,
+        stopReason: 'error',
         elapsedMs,
-        ...(policy.operationId ? { operationId: policy.operationId } : {}),
-        errorCode: policy.approvalRequired ? 'APPROVAL_REQUIRED' : (policy.code || 'APPROVAL_FAILED'),
-        errorSummary: String(policy.message || 'Policy gate blocked desktop_task').slice(0, 180),
+        ...(operationId ? { operationId } : {}),
+        ...(targetApp ? { targetApp } : {}),
+        goal: goal.slice(0, 120),
+        errorCode: capCheck.code,
+        errorSummary: capCheck.message.slice(0, 180),
       }).catch(() => {});
       trace.markIndexed?.();
-      if (policy.approvalRequired) {
-        return okResult({ status: 'approval_required', traceId: trace.id, ...policy });
-      }
-      return errResult(policy.code || 'APPROVAL_FAILED', policy.message, { traceId: trace.id, operationId: policy.operationId });
-    }
-    if (operationId) {
-      const reserved = reserveDesktopOperation({ operationId, target: targetApp || 'desktop', traceId: trace.id });
-      if (!reserved.ok) {
-        const elapsedMs = Math.round(performance.now() - taskStartedAt);
-        await trace.record('operation_blocked', { operationId, code: reserved.code, elapsedMs }).catch(() => {});
-        await appendDesktopTraceIndex(config.traceRoot, {
-          traceId: trace.id,
-          ...traceCtx,
-          tool: 'desktop_task',
-          ok: false,
-          targetApp,
-          goal: goal.slice(0, 120),
-          elapsedMs,
-          operationId,
-          errorCode: reserved.code,
-          errorSummary: `Operation ${operationId} blocked (${reserved.code}).`,
-        }).catch(() => {});
-        trace.markIndexed?.();
-        return errResult(reserved.code, `Operation ${operationId} blocked (${reserved.code}).`, { traceId: trace.id, operation: reserved.operation });
-      }
+      return errResult(capCheck.code, capCheck.message, { traceId: trace.id, effect: 'not_dispatched' });
     }
   }
   await trace.record('task_started', {
@@ -1030,6 +1290,7 @@ server.registerTool('desktop_task', {
   }, 7000);
   heartbeat.unref?.();
 
+  let taskDispatched = false;
   try {
     const authToken = await resolveGatewayAuthToken(config, process.env, extra?.signal);
     const runTaskBody = () => runDesktopAgentTask({
@@ -1051,6 +1312,13 @@ server.registerTool('desktop_task', {
       timeoutMs,
       recordVideo,
       signal: extra?.signal,
+      onBeforeFirstMutation: () => {
+        if (taskDispatched) return;
+        taskDispatched = true;
+        if (!isReadOnlyTask && operationId) {
+          markDesktopOperationDispatching({ operationId, traceId: trace.id });
+        }
+      },
       onProgress: ev => {
         lastProgressAt = performance.now();
         if (ev?.kind === 'tool_start' && ev.tool) {
@@ -1058,12 +1326,11 @@ server.registerTool('desktop_task', {
         }
       },
     });
-    const result = readOnly && guideMode === 'off'
-      ? await runTaskBody()
-      : await withDesktopExclusiveLease(`desktop_task:${targetApp || 'desktop'}`, {
-          signal: extra?.signal,
-          waitTimeoutMs: Math.min(timeoutMs, 30_000),
-        }, runTaskBody);
+    // readOnly 允许物理 scroll，因此统一持跨进程桌面独占锁防止与并发任务冲突
+    const result = await withDesktopExclusiveLease(`desktop_task:${targetApp || 'desktop'}`, {
+      signal: extra?.signal,
+      waitTimeoutMs: Math.min(timeoutMs, 30_000),
+    }, runTaskBody);
 
     const ok = !result.error && result.completed !== false;
     const stopReason = ok
@@ -1098,7 +1365,7 @@ server.registerTool('desktop_task', {
             : (stopReason === 'max_steps_reached' ? 'MAX_STEPS_REACHED' : 'DESKTOP_TASK_FAILED'))))
       : undefined;
     const elapsedMs = result.timings?.totalMs ?? Math.round(performance.now() - taskStartedAt);
-    const taskEffect = ok ? 'applied' : (result.steps > 0 ? 'unknown' : 'not_dispatched');
+    const taskEffect = ok ? 'applied' : (taskDispatched || result.steps > 0 ? 'unknown' : 'not_dispatched');
     if (operationId) {
       upsertDesktopOperation({
         operationId,
@@ -1161,7 +1428,7 @@ server.registerTool('desktop_task', {
     const isAbort = err?.name === 'AbortError' || err?.code === 'ABORT_ERR' || /aborted|timeout/i.test(String(err?.message || ''));
     const stopReason = isAbort ? 'timeout' : 'error';
     const elapsedMs = Math.round(performance.now() - taskStartedAt);
-    const effect = err.effect || (err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
+    const effect = err.effect || (!taskDispatched || err.code === 'DESKTOP_BUSY' ? 'not_dispatched' : 'unknown');
     if (operationId) {
       upsertDesktopOperation({
         operationId,
@@ -1255,6 +1522,23 @@ server.registerTool('desktop_guide', {
   const trace = await createDesktopTrace(config.traceRoot, { tool: 'desktop_guide', ...traceCtx });
   return await activeTraceStorage.run(trace, async () => {
   try {
+    const health = await helper.call('health').catch(() => null);
+    const capCheck = checkPlatformCapability(health?.platform || process.platform, 'liveGuideOverlay', `desktop_guide(${action})`);
+    if (!capCheck.ok) {
+      const elapsedMs = Math.round(performance.now() - started);
+      await trace.record('desktop_guide_error', { action, code: capCheck.code, message: capCheck.message, elapsedMs }).catch(() => {});
+      await appendDesktopTraceIndex(config.traceRoot, {
+        traceId: trace.id,
+        ...traceCtx,
+        tool: 'desktop_guide',
+        action,
+        ok: false,
+        elapsedMs,
+        errorCode: capCheck.code,
+        errorSummary: capCheck.message.slice(0, 180),
+      }).catch(() => {});
+      return errResult(capCheck.code, capCheck.message, { traceId: trace.id });
+    }
     let res;
     if (action === 'show') {
       if (!markers?.length) {
@@ -1262,6 +1546,7 @@ server.registerTool('desktop_guide', {
         await trace.record('desktop_guide_error', { action, code: 'INVALID_PARAMS', elapsedMs }).catch(() => {});
         await appendDesktopTraceIndex(config.traceRoot, {
           traceId: trace.id,
+          ...traceCtx,
           tool: 'desktop_guide',
           action,
           ok: false,
@@ -1286,6 +1571,7 @@ server.registerTool('desktop_guide', {
     await trace.record('desktop_guide', { action, markerCount: markers?.length ?? 0, result: res, elapsedMs });
     await appendDesktopTraceIndex(config.traceRoot, {
       traceId: trace.id,
+      ...traceCtx,
       tool: 'desktop_guide',
       action,
       ok: true,

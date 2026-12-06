@@ -232,3 +232,78 @@ test('callAnthropicMessages retries abrupt ECONNRESET and captures input_tokens 
   assert.equal(body.usage.input_tokens, 512);
   assert.equal(body.usage.output_tokens, 19);
 });
+
+test('messages-client rejects malformed tool_use JSON on content_block_stop and incomplete SSE without stop_reason', async t => {
+  // 1. content_block_stop with invalid JSON throws retryable UPSTREAM_STREAM_TRUNCATED and retries
+  let attempts = 0;
+  const server = createServer(async (req, res) => {
+    attempts += 1;
+    await new Response(req).text();
+    res.writeHead(200, { 'content-type': 'text/event-stream' });
+    res.write(`event: message_start\ndata: ${JSON.stringify({ type: 'message_start', message: { model: 'demo', usage: { input_tokens: 10 } } })}\n\n`);
+    if (attempts === 1) {
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'tu_1', name: 'click', input: {} } })}\n\n`);
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"x":' } })}\n\n`);
+      res.write(`event: content_block_stop\ndata: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}\n\n`);
+      res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+      res.end();
+      return;
+    }
+    if (attempts === 2) {
+      // Incomplete text SSE without message_stop or stop_reason -> must throw UPSTREAM_STREAM_TRUNCATED instead of faking end_turn
+      res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+      res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'partial' } })}\n\n`);
+      res.end();
+      return;
+    }
+    res.write(`event: content_block_start\ndata: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}\n\n`);
+    res.write(`event: content_block_delta\ndata: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'complete' } })}\n\n`);
+    res.write(`event: message_delta\ndata: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 3 } })}\n\n`);
+    res.write(`event: message_stop\ndata: ${JSON.stringify({ type: 'message_stop' })}\n\n`);
+    res.end();
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); destroySharedMessageAgents(); });
+
+  const { body } = await callAnthropicMessages({
+    url: `HTTP://127.0.0.1:${server.address().port}/v1/messages`,
+    model: 'demo',
+    messages: [{ role: 'user', content: 'hi' }],
+    maxRetries: 2,
+    signal: AbortSignal.timeout(5_000),
+  });
+  assert.equal(attempts, 3);
+  assert.equal(body.content[0].text, 'complete');
+  assert.equal(body.complete, true);
+
+  // Unsupported URL protocol rejects cleanly
+  await assert.rejects(
+    () => callAnthropicMessages({ url: 'ftp://127.0.0.1/v1/messages', model: 'demo', messages: [] }),
+    /Unsupported messages gateway URL protocol/,
+  );
+});
+
+test('messages-client aborts non-2xx response that closes prematurely or stalls', async t => {
+  const server = createServer((req, res) => {
+    req.resume();
+    res.writeHead(500, { 'content-type': 'text/plain', 'content-length': '1000' });
+    res.write('partial error');
+    setTimeout(() => req.socket.destroy(), 40);
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => { server.close(); destroySharedMessageAgents(); });
+
+  await assert.rejects(
+    () => callAnthropicMessages({
+      url: `http://127.0.0.1:${server.address().port}/v1/messages`,
+      model: 'demo',
+      messages: [{ role: 'user', content: 'hi' }],
+      maxRetries: 0,
+      idleTimeoutMs: 1_000,
+      signal: AbortSignal.timeout(3_000),
+    }),
+    err => err?.status === 500 || err?.code === 'ECONNRESET',
+  );
+});

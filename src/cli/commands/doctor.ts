@@ -1,8 +1,9 @@
 import { access, readFile } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { resolveAapDataDir, resolveBrowserConfigPath, resolveComputerConfigPath, resolveUpdateHome } from '../aap-home.ts';
-import { flagBool, type ParsedArgs } from '../args.ts';
+import { assertAllowedFlags, flagBool, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import {
@@ -117,7 +118,11 @@ export async function runDoctorChecks(
   const launcherFile = join(dirname(browserConfigPath), 'stagehand-native-host', 'launcher.txt');
   const launcherText = await readFile(launcherFile, 'utf8').catch(() => '');
   const expectedCurrentPrefix = join(updateHome, 'current', 'mcp', 'browser_task');
-  const nativePinned = Boolean(launcherText && launcherText.includes(expectedCurrentPrefix));
+  const nativePinned = Boolean(
+    launcherText && (process.platform === 'win32'
+      ? launcherText.toLowerCase().includes(expectedCurrentPrefix.toLowerCase())
+      : launcherText.includes(expectedCurrentPrefix)),
+  );
   checks.push({
     id: 'native-host',
     status: !launcherText ? 'warn' : nativePinned ? 'ok' : 'warn',
@@ -133,6 +138,7 @@ export async function runDoctorChecks(
   // 5. Chrome 扩展版本与在线 /ready 探测
   const extVer = local.extension.stagehand.installedVersion;
   const browserConfig = await readJsonSafe<{
+    gatewayUrl?: string;
     browserProviders?: Array<{ name: string; enabled?: boolean; transport?: string }>;
   }>(browserConfigPath);
   const nativeProviders = (browserConfig?.browserProviders ?? []).filter(
@@ -169,20 +175,38 @@ export async function runDoctorChecks(
     detail: local.extension.stagehand.currentDir,
   });
 
-  // 6. Windows Desktop Helper 可用性
-  if (process.platform === 'win32') {
-    const helperRel = join('bin', `win32-${process.arch}`, 'aap-desktop-helper.exe');
-    const helperCurrent = join(currentMcpDir, 'computer_use', helperRel);
-    const helperRepo = join(local.repoRoot, 'mcp', 'computer_use', helperRel);
-    const currentReady = await fileExists(helperCurrent);
-    const repoReady = await fileExists(helperRepo);
-    const helperReady = currentReady || repoReady;
+  // 6. 原生 Desktop Helper 可用性（Windows / macOS）
+  if (process.platform === 'win32' || process.platform === 'darwin') {
+    const binName = process.platform === 'win32' ? 'aap-desktop-helper.exe' : 'aap-desktop-helper';
+    const helperRel = join('bin', `${process.platform}-${process.arch}`, binName);
+    const candidates = [
+      join(currentMcpDir, 'computer_use', helperRel),
+      join(local.repoRoot, 'mcp', 'computer_use', helperRel),
+      ...(process.platform === 'darwin'
+        ? [
+            join(local.repoRoot, 'mcp', 'computer_use', 'helper', 'target', 'release', binName),
+            join(local.repoRoot, 'mcp', 'computer_use', 'helper', 'target', 'debug', binName),
+            join(homedir(), 'Applications', 'AAP Desktop Helper.app', 'Contents', 'MacOS', binName),
+          ]
+        : []),
+    ];
+    let foundHelper: string | null = null;
+    for (const c of candidates) {
+      if (await fileExists(c)) {
+        foundHelper = c;
+        break;
+      }
+    }
     checks.push({
       id: 'desktop-helper',
-      status: helperReady ? 'ok' : 'warn',
-      summary: helperReady ? 'aap-desktop-helper.exe 已就绪' : '未找到已编译的 aap-desktop-helper.exe',
-      detail: currentReady ? helperCurrent : helperRepo,
-      ...(helperReady ? {} : { fixHint: '运行 aap mcp install aap_computer_use 构建原生助手' }),
+      status: foundHelper ? 'ok' : 'warn',
+      summary: foundHelper ? `${binName} 已就绪` : `未找到已编译的 ${binName}`,
+      detail: foundHelper ?? candidates[0],
+      ...(foundHelper ? {} : {
+        fixHint: process.platform === 'win32'
+          ? '运行 aap mcp install aap_computer_use 构建原生助手'
+          : '运行 cd mcp/computer_use/helper && cargo build --release 构建 macOS 原生助手',
+      }),
     });
   }
 
@@ -283,10 +307,13 @@ export async function runDoctorChecks(
     });
   }
 
-  // 11. L2 内部小模型网关可达性（非阻断：无网关时 L0/L1 仍可零依赖运行）
+  // 11. L2 内部小模型网关可达性（非阻断：优先读取 local.json 真实 gatewayUrl，再回退 AAP_GATEWAY_URL/默认）
   const gwMod = await loadSharedModule<GatewayAuthModule>('gateway-auth.mjs', env).catch(() => null);
   if (gwMod) {
-    const gatewayUrl = env.AAP_GATEWAY_URL || 'http://127.0.0.1:18082/v1/messages';
+    const computerCfg = await readJsonSafe<{ gatewayUrl?: string }>(resolveComputerConfigPath(env));
+    const configuredGw = [browserConfig?.gatewayUrl, computerCfg?.gatewayUrl, env.AAP_GATEWAY_URL]
+      .find(v => typeof v === 'string' && v.trim().length > 0)?.trim();
+    const gatewayUrl = configuredGw || 'http://127.0.0.1:18082/v1/messages';
     const gw = await gwMod.probeL2Gateway({ gatewayUrl }).catch(() => ({ available: false, gatewayUrl, reason: 'probe_error' }));
     checks.push({
       id: 'l2-gateway',
@@ -306,6 +333,7 @@ export async function runDoctorCommand(
   ctx: CliContext,
   args: ParsedArgs,
 ): Promise<number> {
+  assertAllowedFlags(args, ['fix', 'gc', 'dry-run'], 'aap doctor');
   const fix = flagBool(args, 'fix', false);
   const gc = flagBool(args, 'gc', false);
   const dryRun = flagBool(args, 'dry-run', false);

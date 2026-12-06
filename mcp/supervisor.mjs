@@ -18,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, watch } from 'node:fs';
 import { readFile, readdir, realpath, stat } from 'node:fs/promises';
 import { dirname, join, resolve } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
 import { resolveAapUpdateHome } from './shared/aap-paths.mjs';
 import { appendRuntimeEvent } from './shared/trace-engine.mjs';
 
@@ -37,7 +38,12 @@ const generationFile = process.env.AAP_MCP_GENERATION_FILE?.trim()
   : join(mcpRootDir, '.generation');
 
 const WORKER_INIT_TIMEOUT_MS = Number(process.env.AAP_MCP_RELOAD_TIMEOUT_MS || 15_000);
-const WORKER_STOP_TIMEOUT_MS = 3_000;
+const WORKER_GRACEFUL_STOP_MS = 1_500;
+const WORKER_HARD_STOP_MS = 1_500;
+const BAD_FINGERPRINT_TTL_MS = (() => {
+  const raw = Number(process.env.AAP_MCP_BAD_FINGERPRINT_TTL_MS || 60_000);
+  return Number.isFinite(raw) && raw > 0 ? raw : 60_000;
+})();
 const WORKER_IDLE_SHUTDOWN_MS = (() => {
   const raw = process.env.AAP_MCP_IDLE_SHUTDOWN_MS;
   if (raw === undefined || raw === '') return 300_000;
@@ -132,7 +138,8 @@ let workerTarget = null;
 let workerStartedAt = 0;
 let lastGoodTarget = null;
 let workerReady = false;
-const badFingerprints = new Set();
+/** @type {Map<string, number>} fingerprint -> expiresAtMs */
+const badFingerprints = new Map();
 const recentCrashTimes = [];
 let savedInitializeParams = null;
 let savedClientInitialized = false;
@@ -141,6 +148,40 @@ let reloadInProgress = null;
 let pendingReload = false;
 let internalSeq = 0;
 let idleTimer = null;
+let lifecycleLock = Promise.resolve();
+
+function withLifecycleLock(fn) {
+  const next = lifecycleLock.then(fn, fn);
+  lifecycleLock = next.catch(() => {});
+  return next;
+}
+
+function isJsonRpcRequest(msg) {
+  return Boolean(
+    msg
+    && typeof msg === 'object'
+    && typeof msg.method === 'string'
+    && Object.hasOwn(msg, 'id')
+    && msg.id !== null
+    && msg.id !== undefined,
+  );
+}
+
+function markFingerprintBad(fingerprint, nowMs = Date.now()) {
+  if (!fingerprint) return;
+  badFingerprints.set(fingerprint, nowMs + BAD_FINGERPRINT_TTL_MS);
+}
+
+function isFingerprintBad(fingerprint, nowMs = Date.now()) {
+  if (!fingerprint) return false;
+  const expiresAt = badFingerprints.get(fingerprint);
+  if (expiresAt === undefined) return false;
+  if (nowMs >= expiresAt) {
+    badFingerprints.delete(fingerprint);
+    return false;
+  }
+  return true;
+}
 
 function clearIdleTimer() {
   if (idleTimer) {
@@ -150,18 +191,20 @@ function clearIdleTimer() {
 }
 
 async function spinDownIdleWorker() {
-  clearIdleTimer();
-  if (shuttingDown || reloadInProgress || !worker || !savedInitializeParams) return;
-  if (clientInFlight.size > 0 || queuedClientMessages.length > 0) return;
-  const oldWorker = worker;
-  worker = null;
-  workerReady = false;
-  await stopWorker(oldWorker);
-  logInfo(`worker 空闲超过 ${WORKER_IDLE_SHUTDOWN_MS}ms，已自动休眠释放内存（下次调用自动无感唤醒）`);
-  void appendRuntimeEvent({
-    component: `supervisor:${serverName}`,
-    kind: 'worker_idle_spindown',
-    idleMs: WORKER_IDLE_SHUTDOWN_MS,
+  return withLifecycleLock(async () => {
+    clearIdleTimer();
+    if (shuttingDown || reloadInProgress || !worker || !savedInitializeParams) return;
+    if (clientInFlight.size > 0 || queuedClientMessages.length > 0) return;
+    const oldWorker = worker;
+    worker = null;
+    workerReady = false;
+    await stopWorker(oldWorker);
+    logInfo(`worker 空闲超过 ${WORKER_IDLE_SHUTDOWN_MS}ms，已自动休眠释放内存（下次调用自动无感唤醒）`);
+    void appendRuntimeEvent({
+      component: `supervisor:${serverName}`,
+      kind: 'worker_idle_spindown',
+      idleMs: WORKER_IDLE_SHUTDOWN_MS,
+    });
   });
 }
 
@@ -183,9 +226,10 @@ const clientInFlight = new Map();
 const queuedClientMessages = [];
 
 function createLineParser(onLine) {
+  const decoder = new StringDecoder('utf8');
   let buffer = '';
   return chunk => {
-    buffer += chunk.toString('utf8');
+    buffer += typeof chunk === 'string' ? chunk : decoder.write(chunk);
     let idx;
     while ((idx = buffer.indexOf('\n')) !== -1) {
       const line = buffer.slice(0, idx).replace(/\r$/, '');
@@ -196,7 +240,7 @@ function createLineParser(onLine) {
 }
 
 function sendToWorker(targetWorker, msg) {
-  if (!targetWorker || targetWorker.killed || targetWorker.exitCode !== null) {
+  if (!targetWorker || targetWorker.exitCode !== null || targetWorker.stdin?.destroyed || targetWorker.stdin?.writableEnded) {
     throw new Error('MCP worker is not running');
   }
   targetWorker.stdin.write(`${JSON.stringify(msg)}\n`);
@@ -221,24 +265,49 @@ function sendInternalRequest(targetWorker, method, params, timeoutMs = WORKER_IN
   });
 }
 
+function forceKillWorkerTree(targetWorker) {
+  if (!targetWorker || targetWorker.exitCode !== null) return;
+  if (process.platform === 'win32' && Number.isInteger(targetWorker.pid) && targetWorker.pid > 0) {
+    try {
+      const taskkillPath = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      const killer = spawn(taskkillPath, ['/PID', String(targetWorker.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try { targetWorker.kill('SIGKILL'); } catch {}
+      });
+      killer.unref?.();
+      return;
+    } catch {}
+  }
+  try { targetWorker.kill('SIGKILL'); } catch {}
+}
+
 async function stopWorker(targetWorker) {
-  if (!targetWorker || targetWorker.exitCode !== null || targetWorker.killed) return;
+  if (!targetWorker || targetWorker.exitCode !== null) return;
   await new Promise(resolveStop => {
     let settled = false;
+    let hardTimer = null;
     const finish = () => {
       if (settled) return;
       settled = true;
-      clearTimeout(killTimer);
+      clearTimeout(graceTimer);
+      clearTimeout(hardTimer);
       resolveStop();
     };
-    const killTimer = setTimeout(() => {
-      try { targetWorker.kill('SIGKILL'); } catch {}
-      finish();
-    }, WORKER_STOP_TIMEOUT_MS);
-    killTimer.unref?.();
+    const graceTimer = setTimeout(() => {
+      forceKillWorkerTree(targetWorker);
+      hardTimer = setTimeout(finish, WORKER_HARD_STOP_MS);
+      hardTimer.unref?.();
+    }, WORKER_GRACEFUL_STOP_MS);
+    graceTimer.unref?.();
     targetWorker.once('exit', finish);
-    try { targetWorker.stdin.end(); } catch {}
-    try { targetWorker.kill('SIGTERM'); } catch {}
+    // 先仅关闭 stdin 让 worker 优雅收尾（Windows 下绝不同 tick 调 SIGTERM/TerminateProcess 强杀泄漏子进程树）
+    try { targetWorker.stdin?.end(); } catch {}
+    if (process.platform !== 'win32') {
+      try { targetWorker.kill('SIGTERM'); } catch {}
+    }
   });
 }
 
@@ -277,11 +346,14 @@ function attachWorkerHandlers(child) {
       return;
     }
 
-    // 2. 客户端请求响应
-    if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+    // 2. 客户端请求响应（仅非 Request 的 JSON-RPC Response 才匹配 clientInFlight，防止服务端发起请求如 elicitation/create 撞车）
+    if (typeof msg.method !== 'string' && Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
       const req = clientInFlight.get(msg.id);
       if (req) {
         clientInFlight.delete(msg.id);
+        if (req.method === 'initialize' && !msg.error && worker === child && workerTarget && !isFingerprintBad(workerTarget.fingerprint)) {
+          lastGoodTarget = workerTarget;
+        }
         if (req.method === 'tools/list' && msg.result) {
           lastToolsHash = hashTools(msg.result);
         }
@@ -298,11 +370,23 @@ function attachWorkerHandlers(child) {
       return;
     }
 
-    // 3. Worker 主动通知，直接透传给客户端
+    // 3. Worker 主动通知或服务端发起请求（如 elicitation/create），直接透传给客户端
     writeClientMessage(msg);
   });
 
   child.stdout.on('data', parseLine);
+  child.stdin?.on('error', err => {
+    logInfo(`worker stdin error: ${err instanceof Error ? err.message : String(err)}`);
+  });
+  child.on('error', err => {
+    logInfo(`worker error: ${err instanceof Error ? err.message : String(err)}`);
+    for (const [id, pending] of internalPending.entries()) {
+      if (pending.child !== child) continue;
+      internalPending.delete(id);
+      clearTimeout(pending.timer);
+      pending.reject(err instanceof Error ? err : new Error(String(err)));
+    }
+  });
 
   child.on('exit', (code, signal) => {
     for (const [id, pending] of internalPending.entries()) {
@@ -316,7 +400,8 @@ function attachWorkerHandlers(child) {
       const aliveMs = Date.now() - workerStartedAt;
       worker = null;
       workerReady = false;
-      if (clientInFlight.size > 0) {
+      const failedCount = clientInFlight.size;
+      if (failedCount > 0) {
         failInFlightRequests(`MCP worker '${serverName}' exited (code=${code}, signal=${signal}); retry will auto-restart.`);
       }
       if (!shuttingDown && code !== 0) {
@@ -326,7 +411,7 @@ function attachWorkerHandlers(child) {
           code,
           signal,
           aliveMs,
-          inFlightFailed: clientInFlight.size,
+          inFlightFailed: failedCount,
         });
       }
       if (!shuttingDown && code !== 0 && aliveMs < 60_000) {
@@ -334,7 +419,7 @@ function attachWorkerHandlers(child) {
         recentCrashTimes.push(now);
         while (recentCrashTimes.length > 0 && now - recentCrashTimes[0] > 60_000) recentCrashTimes.shift();
         if (recentCrashTimes.length >= 3 && crashedTarget && lastGoodTarget && crashedTarget.fingerprint !== lastGoodTarget.fingerprint) {
-          badFingerprints.add(crashedTarget.fingerprint);
+          markFingerprintBad(crashedTarget.fingerprint, now);
           recentCrashTimes.length = 0;
           logInfo(`新版 worker 60s 内连续崩溃 3 次，拉黑坏指纹并自动回切上一稳定版本（${lastGoodTarget.realEntry}）`);
           void appendRuntimeEvent({
@@ -383,39 +468,43 @@ async function spawnFreshWorker(target, replayHandshake) {
 }
 
 async function ensureWorkerStarted(replayHandshake) {
-  if (worker && workerReady && worker.exitCode === null && !worker.killed) return;
-  let target = await computeTargetFingerprint();
-  if (badFingerprints.has(target.fingerprint) && lastGoodTarget) {
-    target = lastGoodTarget;
-  }
-  try {
-    const { child } = await spawnFreshWorker(target, replayHandshake);
-    worker = child;
-    workerFingerprint = target.fingerprint;
-    workerTarget = target;
-    workerStartedAt = Date.now();
-    workerReady = true;
-    if (!badFingerprints.has(target.fingerprint)) lastGoodTarget = target;
-  } catch (err) {
-    if (lastGoodTarget && target.fingerprint !== lastGoodTarget.fingerprint) {
-      badFingerprints.add(target.fingerprint);
-      logInfo(`worker 启动失败，自动回滚上一稳定版本（${lastGoodTarget.realEntry}）：${err.message}`);
-      void appendRuntimeEvent({
-        component: `supervisor:${serverName}`,
-        kind: 'worker_start_rollback',
-        error: String(err?.message || err).slice(0, 200),
-        restoredEntry: lastGoodTarget.realEntry,
-      });
-      const { child } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
+  return withLifecycleLock(async () => {
+    if (worker && workerReady && worker.exitCode === null) return;
+    let target = await computeTargetFingerprint();
+    if (isFingerprintBad(target.fingerprint) && lastGoodTarget) {
+      target = lastGoodTarget;
+    }
+    try {
+      const { child } = await spawnFreshWorker(target, replayHandshake);
       worker = child;
-      workerFingerprint = lastGoodTarget.fingerprint;
-      workerTarget = lastGoodTarget;
+      workerFingerprint = target.fingerprint;
+      workerTarget = target;
       workerStartedAt = Date.now();
       workerReady = true;
-      return;
+      if (replayHandshake && savedInitializeParams && !isFingerprintBad(target.fingerprint)) {
+        lastGoodTarget = target;
+      }
+    } catch (err) {
+      if (lastGoodTarget && target.fingerprint !== lastGoodTarget.fingerprint) {
+        markFingerprintBad(target.fingerprint);
+        logInfo(`worker 启动失败，自动回滚上一稳定版本（${lastGoodTarget.realEntry}）：${err.message}`);
+        void appendRuntimeEvent({
+          component: `supervisor:${serverName}`,
+          kind: 'worker_start_rollback',
+          error: String(err?.message || err).slice(0, 200),
+          restoredEntry: lastGoodTarget.realEntry,
+        });
+        const { child } = await spawnFreshWorker(lastGoodTarget, replayHandshake);
+        worker = child;
+        workerFingerprint = lastGoodTarget.fingerprint;
+        workerTarget = lastGoodTarget;
+        workerStartedAt = Date.now();
+        workerReady = true;
+        return;
+      }
+      throw err;
     }
-    throw err;
-  }
+  });
 }
 
 async function triggerReload(reason) {
@@ -426,9 +515,9 @@ async function triggerReload(reason) {
     return;
   }
 
-  reloadInProgress = (async () => {
+  reloadInProgress = withLifecycleLock(async () => {
     const target = await computeTargetFingerprint();
-    if (badFingerprints.has(target.fingerprint)) {
+    if (isFingerprintBad(target.fingerprint)) {
       return;
     }
     if (worker && workerReady && target.fingerprint === workerFingerprint) {
@@ -444,13 +533,14 @@ async function triggerReload(reason) {
     }
 
     try {
-      const { child, toolsChanged } = await spawnFreshWorker(target, Boolean(savedInitializeParams));
+      const verifiedInit = Boolean(savedInitializeParams);
+      const { child, toolsChanged } = await spawnFreshWorker(target, verifiedInit);
       worker = child;
       workerFingerprint = target.fingerprint;
       workerTarget = target;
       workerStartedAt = Date.now();
       workerReady = true;
-      lastGoodTarget = target;
+      if (verifiedInit) lastGoodTarget = target;
       logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
       void appendRuntimeEvent({
         component: `supervisor:${serverName}`,
@@ -463,7 +553,7 @@ async function triggerReload(reason) {
         writeClientMessage({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
       }
     } catch (reloadErr) {
-      badFingerprints.add(target.fingerprint);
+      markFingerprintBad(target.fingerprint);
       logInfo(`新版 worker 热切握手失败，自动拉黑并回滚旧版（reason=${reason}）：${reloadErr.message}`);
       void appendRuntimeEvent({
         component: `supervisor:${serverName}`,
@@ -482,7 +572,7 @@ async function triggerReload(reason) {
       }
       throw reloadErr;
     }
-  })();
+  });
 
   try {
     await reloadInProgress;
@@ -499,21 +589,22 @@ async function handleClientMessage(msg) {
   if (!msg || typeof msg !== 'object') return;
   clearIdleTimer();
 
-  // 记录 initialize 握手参数
+  // 记录 initialize 握手参数（lastGoodTarget 仅在收到 worker 成功 initialize 响应后更新）
   if (msg.method === 'initialize') {
     savedInitializeParams = msg.params ?? {};
     if (reloadInProgress) await reloadInProgress.catch(() => {});
-    if (!worker || worker.exitCode !== null || worker.killed) {
-      const target = await computeTargetFingerprint();
-      const { child } = await spawnFreshWorker(target, false);
-      worker = child;
-      workerFingerprint = target.fingerprint;
-      workerTarget = target;
-      workerStartedAt = Date.now();
-      lastGoodTarget = target;
-      workerReady = true;
-    }
-    if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+    await withLifecycleLock(async () => {
+      if (!worker || worker.exitCode !== null) {
+        const target = await computeTargetFingerprint();
+        const { child } = await spawnFreshWorker(target, false);
+        worker = child;
+        workerFingerprint = target.fingerprint;
+        workerTarget = target;
+        workerStartedAt = Date.now();
+        workerReady = true;
+      }
+    });
+    if (isJsonRpcRequest(msg)) {
       clientInFlight.set(msg.id, { id: msg.id, method: 'initialize' });
     }
     sendToWorker(worker, msg);
@@ -523,14 +614,26 @@ async function handleClientMessage(msg) {
   if (msg.method === 'notifications/initialized') {
     savedClientInitialized = true;
     if (reloadInProgress) await reloadInProgress.catch(() => {});
-    if (worker && worker.exitCode === null && !worker.killed) {
+    if (worker && worker.exitCode === null) {
       sendToWorker(worker, msg);
     }
     scheduleIdleShutdown();
     return;
   }
 
-  // 若正在热重载，暂存消息待重载结束立即转发
+  // 客户端对服务端请求（如 elicitation/create）的 JSON-RPC Response：绝不计入 clientInFlight，直接转发给当前活 worker
+  if (typeof msg.method !== 'string' && Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+    if (worker && worker.exitCode === null) {
+      try {
+        sendToWorker(worker, msg);
+      } catch (err) {
+        logInfo(`转发客户端应答失败：${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return;
+  }
+
+  // 若正在热重载，暂存消息待重载结束串行重放
   if (reloadInProgress) {
     queuedClientMessages.push(msg);
     return;
@@ -539,7 +642,7 @@ async function handleClientMessage(msg) {
   // 空闲时在转发新请求前做一次轻量版本检测，实现“零延迟自动热切”
   if (clientInFlight.size === 0) {
     const target = await computeTargetFingerprint();
-    if (!worker || !workerReady || worker.exitCode !== null || worker.killed) {
+    if (!worker || !workerReady || worker.exitCode !== null) {
       await ensureWorkerStarted(Boolean(savedInitializeParams));
     } else if (target.fingerprint !== workerFingerprint) {
       await triggerReload('pre-request').catch(err => {
@@ -554,13 +657,13 @@ async function handleClientMessage(msg) {
     }
   }
 
-  if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
-    clientInFlight.set(msg.id, { id: msg.id, method: String(msg.method ?? '') });
+  if (isJsonRpcRequest(msg)) {
+    clientInFlight.set(msg.id, { id: msg.id, method: String(msg.method) });
   }
   try {
     sendToWorker(worker, msg);
   } catch (err) {
-    if (Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
+    if (isJsonRpcRequest(msg)) {
       clientInFlight.delete(msg.id);
       writeClientMessage({
         jsonrpc: '2.0',
@@ -571,11 +674,28 @@ async function handleClientMessage(msg) {
   }
 }
 
+let inboundChain = Promise.resolve();
+
+function enqueueInboundMessage(msg) {
+  inboundChain = inboundChain.then(() => handleClientMessage(msg)).catch(err => {
+    logInfo(`处理客户端消息失败：${err instanceof Error ? err.message : String(err)}`);
+    if (isJsonRpcRequest(msg)) {
+      clientInFlight.delete(msg.id);
+      writeClientMessage({
+        jsonrpc: '2.0',
+        id: msg.id,
+        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
+      });
+    }
+  });
+  return inboundChain;
+}
+
 function flushQueuedMessages() {
-  if (reloadInProgress || shuttingDown) return;
-  while (queuedClientMessages.length > 0 && !reloadInProgress) {
-    const next = queuedClientMessages.shift();
-    if (next) void handleClientMessage(next);
+  if (reloadInProgress || shuttingDown || queuedClientMessages.length === 0) return;
+  const batch = queuedClientMessages.splice(0, queuedClientMessages.length);
+  for (const next of batch) {
+    enqueueInboundMessage(next);
   }
 }
 
@@ -613,8 +733,6 @@ function startWatchers() {
 
 startWatchers();
 
-let inboundChain = Promise.resolve();
-
 const parseClientLine = createLineParser(line => {
   let msg;
   try {
@@ -622,17 +740,7 @@ const parseClientLine = createLineParser(line => {
   } catch {
     return;
   }
-  inboundChain = inboundChain.then(() => handleClientMessage(msg)).catch(err => {
-    logInfo(`处理客户端消息失败：${err instanceof Error ? err.message : String(err)}`);
-    if (msg && Object.hasOwn(msg, 'id') && msg.id !== null && msg.id !== undefined) {
-      clientInFlight.delete(msg.id);
-      writeClientMessage({
-        jsonrpc: '2.0',
-        id: msg.id,
-        error: { code: -32000, message: err instanceof Error ? err.message : String(err) },
-      });
-    }
-  });
+  enqueueInboundMessage(msg);
 });
 
 process.stdin.on('data', parseClientLine);

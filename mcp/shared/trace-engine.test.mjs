@@ -223,3 +223,76 @@ test('summarizeTraceEvents attributes browser observation tools to observeMs/cap
   assert.equal(report.recipeCandidates.some(c => c.target.includes('127.0.0.1')), false);
   assert.equal(report.recipeCandidates.some(c => c.target === 'https://ops.example.com' && c.readyForPromotion), true);
 });
+
+test('trace-engine P1 fixes: full redaction, focusedApp target fallback, includeLocalhost, bounded index scan, updated wording', async t => {
+  // 1. Redaction: recipeParams -> recipeParamKeys, card/pin (without redacting ping), JWT, AWS AKIA, Basic auth
+  const safe = sanitizeTraceArgs({
+    recipeParams: { account: 'alice', secretVal: '123' },
+    cardNumber: '4111-1111',
+    userPin: '9988',
+    pin: '1234',
+    ping: 'pong',
+    note: 'Basic dXNlcjpwYXNz eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefgh12345678 AKIAIOSFODNN7EXAMPLE',
+  });
+  assert.deepEqual(safe.recipeParamKeys, ['account', 'secretVal']);
+  assert.equal(safe.recipeParams, undefined);
+  assert.equal(safe.cardNumber, '[REDACTED]');
+  assert.equal(safe.userPin, '[REDACTED]');
+  assert.equal(safe.pin, '[REDACTED]');
+  assert.equal(safe.ping, 'pong');
+  assert.doesNotMatch(safe.note, /dXNlcjpwYXNz|eyJhbGci|AKIAIOSFODNN7EXAMPLE/);
+  assert.match(safe.note, /Basic \[REDACTED\]/);
+  assert.match(safe.note, /\[REDACTED_JWT\]/);
+  assert.match(safe.note, /\[REDACTED\]/);
+
+  // 2. diagnoseSingleTrace uses desktop_batch instead of outdated act_batch
+  const obsDiag = diagnoseSingleTrace([
+    { ts: '2026-12-06T00:00:00.000Z', event: 'observe', durationMs: 3500, a11yMs: 1000, captureMs: 2500 },
+  ]);
+  const obsFinding = obsDiag.findings.find(f => f.code === 'OBSERVE_LATENCY_HIGH');
+  assert.ok(obsFinding);
+  assert.match(obsFinding.suggestion, /desktop_batch/);
+  assert.doesNotMatch(obsFinding.suggestion, /act_batch/);
+
+  // 3. focusedApp fallback + includeLocalhost in executeHubTraceQuery + non-L2 batch recommendation wording + bounded index scan
+  const dataDir = await mkdtemp(path.join(tmpdir(), 'aap-trace-p1-'));
+  t.after(() => rm(dataDir, { recursive: true, force: true }));
+  const env = { ...process.env, AAP_DATA_DIR: dataDir };
+  const browserDir = path.join(dataDir, 'mcp', 'browser_task', 'browser-recovery', 'traces');
+  const desktopDir = path.join(dataDir, 'mcp', 'computer_use', 'traces');
+  await mkdir(browserDir, { recursive: true });
+  await mkdir(desktopDir, { recursive: true });
+
+  await writeFile(path.join(desktopDir, 'index.jsonl'), [
+    JSON.stringify({ traceId: 'cu_focus_1', tool: 'desktop_batch', ok: true, elapsedMs: 2500, steps: 4, focusedApp: 'Excel', ts: '2026-12-06T01:00:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_focus_2', tool: 'desktop_batch', ok: true, elapsedMs: 2600, steps: 4, focusedApp: 'Excel', ts: '2026-12-06T01:01:00.000Z' }),
+    JSON.stringify({ traceId: 'cu_focus_3', tool: 'desktop_batch', ok: true, elapsedMs: 2400, steps: 4, focusedApp: 'Excel', ts: '2026-12-06T01:02:00.000Z' }),
+  ].join('\n') + '\n', 'utf8');
+
+  const deskOpt = await executeHubTraceQuery(env, { domain: 'desktop', mode: 'optimize' });
+  assert.equal(deskOpt.recipeCandidates[0]?.target, 'Excel');
+  assert.equal(deskOpt.recipeCandidates[0]?.suggestedCommand, 'aap recipe compile-from-trace cu_focus_3 --domain desktop --dry-run --json');
+  assert.ok(deskOpt.recommendations.some(r => r.includes('desktop_batch') && !r.includes('L2 任务')));
+
+  // Localhost candidates excluded by default, included when includeLocalhost=true
+  await writeFile(path.join(browserDir, 'index.jsonl'), Array.from({ length: 12 }, (_, i) => JSON.stringify({
+    traceId: `bu_local_${String(i).padStart(2, '0')}`,
+    tool: 'browser_task',
+    ok: true,
+    elapsedMs: 3000,
+    origin: 'http://127.0.0.1:4173',
+    ts: `2026-12-06T02:${String(i).padStart(2, '0')}:00.000Z`,
+    pad: 'z'.repeat(200),
+  })).join('\n') + '\n', 'utf8');
+
+  const optDefault = await executeHubTraceQuery(env, { domain: 'browser', mode: 'optimize' });
+  assert.equal(optDefault.recipeCandidates.length, 0);
+  const optWithLocal = await executeHubTraceQuery(env, { domain: 'browser', mode: 'optimize', includeLocalhost: true });
+  assert.equal(optWithLocal.recipeCandidates.length, 1);
+  assert.equal(optWithLocal.recipeCandidates[0].target, 'http://127.0.0.1:4173');
+
+  // Bounded filtered index scan respects maxEntries cap
+  const capped = await listUnifiedTraces(env, { source: 'browser', tool: 'browser_task', maxEntries: 3 });
+  assert.equal(capped.length, 3);
+  assert.equal(capped[0].traceId, 'bu_local_11');
+});

@@ -2,7 +2,7 @@
 import { realpathSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { CliUsageError, flagBool, parseArgv } from './args.ts';
+import { assertAllowedFlags, CliUsageError, flagBool, parseArgv } from './args.ts';
 import type { CliContext } from './context.ts';
 import {
   emitResult,
@@ -43,7 +43,7 @@ export const CLI_HELP = `AAP CLI — Personal Agent 物理外骨骼极简命令�
   mcp                    本机 MCP 目录与客户端接入：list | config <名称> | install <名称...|--all> [--client <Agent|all>] | serve <名称>
   doctor                 全链路环境体检、状态内核自检、僵死锁自愈与滚动 GC：doctor [--fix] [--gc] [--dry-run] [--json]
   update                 统一版本检查、无感热切升级与回滚：status | check | apply | rollback
-  recipe                 确定性执行配方与安全策略（state/aap.db）：list | show | save | compile-from-trace | remove | policies
+  recipe                 确定性执行配方与安全策略（state/aap.db）：list | show | save | compile-from-trace | prune | approve | policy-mode | remove | policies
   trace                  全系统执行轨迹浏览、单条诊断、优化分析与运行态事件：list | show <id> | analyze | runtime
   version                查看本机全部组件版本与当前激活快照（--json）
 
@@ -62,7 +62,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   aap mcp serve <名称>
 
 说明：
-  - 支持统一精简外骨骼入口 aap（mcp/hub.mjs，10 工具 / 3.6KB Schema）以及 aap_browser_use / aap_computer_use。
+  - 支持统一精简外骨骼入口 aap（mcp/hub.mjs，9 核心工具 / <4.5KB Schema）以及 aap_browser_use / aap_computer_use。
   - 默认通过 supervisor.mjs 挂载，支持更新期间零断连热重载与坏版本自动回滚。
 `,
   doctor: `aap doctor — 本机全链路环境体检与零运维自愈
@@ -89,10 +89,13 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
   recipe: `aap recipe — 确定性执行配方与安全拦截策略管理（托管于 ~/.local/share/aap/state/aap.db）
 
 用法：
-  aap recipe list [--domain browser|desktop] [--json]
+  aap recipe list [--domain browser|desktop] [--origin <url|app>] [--all] [--json]
   aap recipe show <name> [--json]
   aap recipe save <name> --domain browser|desktop --steps '<JSON数组>' [--description <说明>] [--json]
-  aap recipe compile-from-trace <traceId> --name <name> [--domain desktop|browser] [--json]
+  aap recipe compile-from-trace <traceId> [--name <name>] [--domain desktop|browser] [--description <说明>] [--merge] [--dry-run] [--json]
+  aap recipe prune [--dry-run] [--json]
+  aap recipe approve <approvalId> [--reject] [--json]
+  aap recipe policy-mode [standard|strict] [--json]
   aap recipe remove <name> [--json]
   aap recipe policies [--domain browser|desktop] [--json]
 `,
@@ -101,7 +104,7 @@ export const DOMAIN_HELP: Readonly<Record<string, string>> = {
 用法：
   aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
   aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
-  aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--compare <vA>..<vB>] [--json]
+  aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--compare <vA>..<vB>] [--include-localhost] [--json]
   aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 
 说明：
@@ -184,6 +187,7 @@ export async function runCli(
         await runTraceCommand(ctx, action, rest, parsed);
         return EXIT_OK;
       case 'version': {
+        assertAllowedFlags(parsed, [], 'aap version');
         const local = await collectLocalVersions({ env: ctx.env });
         emitResult(ctx, local, formatLocalVersions(local));
         return EXIT_OK;

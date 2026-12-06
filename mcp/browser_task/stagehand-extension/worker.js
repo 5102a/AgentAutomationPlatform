@@ -553,9 +553,12 @@ function scheduleReconnect() {
 async function attachTaskTab(tab, tabId) {
   await chrome.debugger.attach({ tabId }, '1.3');
   tab.attachedTabs.add(tabId);
+  tab.networkEnabledTabs ??= new Set();
   await chrome.debugger.sendCommand({ tabId }, 'Page.enable').catch(() => {});
   await chrome.debugger.sendCommand({ tabId }, 'Runtime.enable').catch(() => {});
-  await chrome.debugger.sendCommand({ tabId }, 'Network.enable').catch(() => {});
+  const networkEnabled = await chrome.debugger.sendCommand({ tabId }, 'Network.enable').then(() => true, () => false);
+  if (networkEnabled) tab.networkEnabledTabs.add(tabId);
+  else tab.networkEnabledTabs.delete(tabId);
   // 后台标签页的合成器会被 Chrome 降频甚至完全停摆，此时 Page.captureScreenshot 没有新帧可取，
   // 会一直挂到调用方超时（真实 trace 里 screenshot 失败的 p90 是 20s、中位 12s）。
   // 这里只做"不抢用户焦点"的两件事：让页面认为自己是 focused（定时器/动画照常跑），
@@ -686,7 +689,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         const { targetInfo } = await chrome.debugger.sendCommand({ tabId }, 'Target.getTargetInfo');
         requireActive();
         tab.ready = true;
-        result = { targetInfo };
+        result = { targetInfo, networkObserved: Boolean(tab.networkEnabledTabs?.has(tabId)) };
       } catch (error) {
         await closeTab(task).catch(() => {});
         throw error;
@@ -736,7 +739,12 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
       if (tab.foreground) {
         await chrome.tabs.update?.(targetTabId, { active: true }).catch?.(() => {});
       }
-      result = { tabId: targetTabId, url: info.url || info.pendingUrl || '', title: info.title || '' };
+      result = {
+        tabId: targetTabId,
+        url: info.url || info.pendingUrl || '',
+        title: info.title || '',
+        networkObserved: Boolean(tab.networkEnabledTabs?.has(targetTabId)),
+      };
     } else if (op === 'start_recording') {
       const tab = tabs.get(task);
       if (!tab || tab.closing || tab.id === undefined) throw new Error('Task tab session is unavailable');
@@ -791,7 +799,12 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           throw error;
         }
       }
-      result = { tabId: created.id, url: opened?.url || opened?.pendingUrl || requestedUrl || '', title: opened?.title || '' };
+      result = {
+        tabId: created.id,
+        url: opened?.url || opened?.pendingUrl || requestedUrl || '',
+        title: opened?.title || '',
+        networkObserved: Boolean(tab.networkEnabledTabs?.has(created.id)),
+      };
     } else if (op === 'set_dialog_handler') {
       const tab = tabs.get(task);
       if (!tab || tab.closing) throw new Error('Task tab session is unavailable');
@@ -963,6 +976,7 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
             ...(reqPostData ? { postData: reqPostData.slice(0, 4096) } : {}),
             matchedPattern: captureMeta.matchedPattern,
             status: decision.failReason ? 0 : (decision.status ?? 200),
+            ...(decision.headers && typeof decision.headers === 'object' ? { responseHeaders: decision.headers } : {}),
             ...(decision.failReason ? { failReason: decision.failReason } : {}),
             ...(decision.delayMs ? { delayMs: decision.delayMs } : {}),
           },
@@ -1234,16 +1248,28 @@ function disconnected(tabId, reason = 'unknown') {
 }
 chrome.tabs.onCreated.addListener(tab => {
   if (tab.openerTabId === undefined) return;
-  for (const task of tabs.values()) {
+  for (const [taskId, task] of tabs) {
     if (task.id === undefined) continue;
     if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) {
       task.popups.add(tab.id);
       if (tab.id !== undefined && tab.windowId !== undefined) void groupTaskTab(tab.id, tab.windowId);
+      send({
+        type: 'event',
+        task: taskId,
+        method: 'AAP.childTabOpened',
+        params: { tabId: tab.id, monitored: Boolean(task.networkEnabledTabs?.has(tab.id)) },
+      });
     }
   }
 });
 chrome.tabs.onRemoved.addListener(tabId => {
-  for (const task of tabs.values()) task.popups.delete(tabId);
+  for (const [taskId, task] of tabs) {
+    const hadPopup = task.popups.delete(tabId);
+    task.networkEnabledTabs?.delete(tabId);
+    if (hadPopup) {
+      send({ type: 'event', task: taskId, method: 'AAP.childTabClosed', params: { tabId } });
+    }
+  }
   disconnected(tabId, 'tab_removed');
 });
 chrome.debugger.onDetach.addListener(({ tabId }, reason) => disconnected(tabId, 'debugger_detach:' + (reason || 'unknown')));

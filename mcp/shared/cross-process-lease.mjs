@@ -1,16 +1,25 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
-import { hostname, uptime } from 'node:os';
+import { readFileSync } from 'node:fs';
+import { link, mkdir, open, readdir, readFile, rename, rm, stat, unlink } from 'node:fs/promises';
+import { hostname } from 'node:os';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { resolveAapLeasesDir } from './aap-paths.mjs';
-import { atomicWriteText } from './atomic-fs.mjs';
 
 export { resolveAapLeasesDir };
 
 const HOST_NAME = hostname();
-// 同一次操作系统启动期间 bootEpochMs 在数秒内稳定，断电重启后会跳变，可防止 PID 复用假活
-const BOOT_EPOCH_BUCKET = Math.floor((Date.now() - uptime() * 1000) / 60_000);
+const SAFE_LEASE_TOKEN_RE = /^[a-zA-Z0-9._-]+$/;
+const INIT_GRACE_MS = 1500;
+const HOST_BOOT_ID = (() => {
+  if (process.platform !== 'linux') return null;
+  try {
+    const id = readFileSync('/proc/sys/kernel/random/boot_id', 'utf8').trim();
+    return id || null;
+  } catch {
+    return null;
+  }
+})();
 
 export function isProcessAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
@@ -23,10 +32,14 @@ export function isProcessAlive(pid) {
 }
 
 export function formatLeaseFilename(scope, key) {
-  const safeScope = String(scope || 'default').replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32);
-  const safeKey = String(key || 'global').replace(/[^a-zA-Z0-9._-]/g, '_');
-  if (safeKey.length <= 48) return `${safeScope}__${safeKey}.lease.json`;
-  const digest = createHash('sha256').update(`${scope}:${key}`).digest('hex').slice(0, 16);
+  const rawScope = String(scope || 'default');
+  const rawKey = String(key || 'global');
+  const safeScope = rawScope.replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 32);
+  const safeKey = rawKey.replace(/[^a-zA-Z0-9._-]/g, '_');
+  const scopeNeedsHash = !SAFE_LEASE_TOKEN_RE.test(rawScope) || rawScope.length > 32;
+  const keyNeedsHash = !SAFE_LEASE_TOKEN_RE.test(rawKey) || safeKey.length > 48;
+  if (!scopeNeedsHash && !keyNeedsHash) return `${safeScope}__${safeKey}.lease.json`;
+  const digest = createHash('sha256').update(`${rawScope}\0${rawKey}`).digest('hex').slice(0, 16);
   return `${safeScope}__${safeKey.slice(0, 24)}_${digest}.lease.json`;
 }
 
@@ -38,7 +51,7 @@ export function isLeaseStale(record, nowMs = Date.now()) {
   }
   const sameHost = !record.host || record.host === HOST_NAME;
   if (sameHost) {
-    if (Number.isFinite(record.bootBucket) && Math.abs(record.bootBucket - BOOT_EPOCH_BUCKET) > 2) {
+    if (HOST_BOOT_ID && typeof record.bootId === 'string' && record.bootId && record.bootId !== HOST_BOOT_ID) {
       return { stale: true, reason: 'host_rebooted' };
     }
     if (!isProcessAlive(Number(record.pid))) {
@@ -46,6 +59,21 @@ export function isLeaseStale(record, nowMs = Date.now()) {
     }
   }
   return { stale: false, reason: null };
+}
+
+/**
+ * 并发写宽限保护：另一个进程刚通过 open('wx') 创建锁文件但尚未 flush JSON 时，
+ * 读取会短暂看到空文件或半写 JSON。在 1.5s 写入宽限期内严禁误判为 corrupt 并强拆活锁！
+ */
+async function evaluateLockFileStaleness(lockPath, record, nowMs = Date.now(), graceMs = INIT_GRACE_MS) {
+  let check = isLeaseStale(record, nowMs);
+  if (!record && check.reason === 'corrupt') {
+    const st = await stat(lockPath).catch(() => null);
+    if (st && (nowMs - st.mtimeMs) < graceMs) {
+      check = { stale: false, reason: 'initializing' };
+    }
+  }
+  return check;
 }
 
 export async function readLeasePayload(lockPath) {
@@ -59,11 +87,42 @@ export async function readLeasePayload(lockPath) {
   }
 }
 
-async function reclaimStaleLock(lockPath) {
+async function restoreReclaimedLock(stalePath, lockPath) {
+  try {
+    await link(stalePath, lockPath);
+    await unlink(stalePath).catch(() => {});
+    return true;
+  } catch (err) {
+    if (err?.code === 'EEXIST') {
+      // 另一个竞争者已经新建了锁文件，不可覆写覆盖，直接清理残留临时文件
+      await rm(stalePath, { force: true }).catch(() => {});
+      return false;
+    }
+    try {
+      await rename(stalePath, lockPath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+export async function reclaimStaleLock(lockPath, expectedLeaseId = null) {
   const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`;
   try {
     await rename(lockPath, stalePath);
   } catch {
+    return false;
+  }
+  const moved = await readLeasePayload(stalePath);
+  const movedCheck = moved ? isLeaseStale(moved, Date.now()) : { stale: true, reason: 'corrupt' };
+  const stoleDifferentLiveLock = Boolean(
+    moved
+    && !movedCheck.stale
+    && (expectedLeaseId === null || moved.leaseId !== expectedLeaseId),
+  );
+  if (stoleDifferentLiveLock) {
+    await restoreReclaimedLock(stalePath, lockPath);
     return false;
   }
   await rm(stalePath, { force: true }).catch(() => {});
@@ -72,9 +131,9 @@ async function reclaimStaleLock(lockPath) {
 
 /**
  * 跨进程文件排他租约锁（零第三方依赖）：
- * - O_CREAT | O_EXCL 原子抢占 + { leaseId, pid, bootBucket, host, expiresAt, purpose, meta }
- * - 自动回收已过期、原进程死亡或宿主机重启后遗留的陈旧锁（rename 防 TOCTOU）
- * - 支持自动心跳续约（经 atomicWriteText + Windows 重试）与 leaseId CAS 安全释放
+ * - O_CREAT | O_EXCL 原子抢占 + { leaseId, pid, host, bootId?, expiresAt, purpose, meta }
+ * - 自动回收已过期或原进程死亡后遗留的陈旧锁（rename + expectedLeaseId 校验防 TOCTOU）
+ * - 原地句柄续约（不 rename 覆盖新持有者活锁）与 leaseId CAS 安全释放
  */
 export async function acquireCrossProcessLease({
   dir,
@@ -102,6 +161,7 @@ export async function acquireCrossProcessLease({
       throw signal.reason ?? Object.assign(new Error(`Lease acquisition aborted (${scope}:${key})`), { code: 'ABORT_ERR' });
     }
     const now = Date.now();
+    const initialExpiresAt = now + Math.max(5_000, ttlMs);
     const payload = {
       schemaVersion: 1,
       leaseId,
@@ -111,19 +171,22 @@ export async function acquireCrossProcessLease({
       ...(meta && typeof meta === 'object' ? { meta } : {}),
       pid: process.pid,
       host: HOST_NAME,
-      bootBucket: BOOT_EPOCH_BUCKET,
+      ...(HOST_BOOT_ID ? { bootId: HOST_BOOT_ID } : {}),
       acquiredAt: now,
-      expiresAt: now + Math.max(5_000, ttlMs),
+      expiresAt: initialExpiresAt,
     };
     let handle = null;
+    let createdByUs = false;
     try {
       handle = await open(lockPath, 'wx', 0o600);
+      createdByUs = true;
       await handle.writeFile(JSON.stringify(payload), 'utf8');
       await handle.sync().catch(() => {});
       await handle.close();
       handle = null;
 
       let released = false;
+      let currentExpiresAt = initialExpiresAt;
       const renewIntervalMs = Math.max(2_000, Math.floor(Math.max(5_000, ttlMs) / 3));
       const renewTimer = setInterval(() => {
         if (released) return;
@@ -132,15 +195,31 @@ export async function acquireCrossProcessLease({
       renewTimer.unref?.();
 
       async function renew(extraTtlMs = ttlMs) {
-        if (released) return false;
-        const cur = await readLeasePayload(lockPath);
-        if (!cur || cur.leaseId !== leaseId) return false;
-        const updated = { ...cur, expiresAt: Date.now() + Math.max(5_000, extraTtlMs) };
+        if (released || Date.now() >= currentExpiresAt) return false;
+        let fh = null;
         try {
-          await atomicWriteText(lockPath, JSON.stringify(updated), { backupLastGood: false });
+          fh = await open(lockPath, 'r+');
+          const raw = await fh.readFile('utf8');
+          if (!raw.trim()) return false;
+          const cur = JSON.parse(raw);
+          if (!cur || cur.leaseId !== leaseId) return false;
+          const nowRenew = Date.now();
+          if (Number.isFinite(Number(cur.expiresAt)) && nowRenew >= Number(cur.expiresAt)) return false;
+          const nextExpiresAt = nowRenew + Math.max(5_000, extraTtlMs);
+          const updatedBuf = Buffer.from(JSON.stringify({ ...cur, expiresAt: nextExpiresAt }), 'utf8');
+          await fh.write(updatedBuf, 0, updatedBuf.length, 0);
+          await fh.truncate(updatedBuf.length);
+          await fh.sync().catch(() => {});
+          await fh.close();
+          fh = null;
+          const verified = await readLeasePayload(lockPath);
+          if (!verified || verified.leaseId !== leaseId) return false;
+          currentExpiresAt = nextExpiresAt;
           return true;
         } catch {
           return false;
+        } finally {
+          if (fh) await fh.close().catch(() => {});
         }
       }
 
@@ -150,28 +229,27 @@ export async function acquireCrossProcessLease({
         clearInterval(renewTimer);
         const cur = await readLeasePayload(lockPath);
         if (cur && cur.leaseId === leaseId) {
-          await unlink(lockPath).catch(() => {});
+          try {
+            await unlink(lockPath);
+          } catch (unlinkErr) {
+            if (unlinkErr?.code !== 'ENOENT') {
+              // 忽略已并发移除或无权删除的非致命释放异常
+            }
+          }
         }
       }
 
       return { leaseId, lockPath, waitedMs: Date.now() - startedAt, renew, release };
     } catch (err) {
       if (handle) await handle.close().catch(() => {});
+      if (createdByUs) await unlink(lockPath).catch(() => {});
       if (err?.code !== 'EEXIST') throw err;
 
       const existing = await readLeasePayload(lockPath);
       lastOwner = existing;
-      let check = isLeaseStale(existing, Date.now());
-      // 并发写宽限保护：另一个进程刚通过 open('wx') 创建锁文件但尚未 flush JSON 时，
-      // 读取会短暂看到空文件或半写 JSON。在 1.5s 写入宽限期内严禁误判为 corrupt 并强拆活锁！
-      if (!existing && check.reason === 'corrupt') {
-        const st = await stat(lockPath).catch(() => null);
-        if (st && (Date.now() - st.mtimeMs) < 1500) {
-          check = { stale: false, reason: 'initializing' };
-        }
-      }
+      const check = await evaluateLockFileStaleness(lockPath, existing, Date.now());
       if (check.stale && reclaimStale) {
-        const reclaimed = await reclaimStaleLock(lockPath);
+        const reclaimed = await reclaimStaleLock(lockPath, existing?.leaseId ?? null);
         if (reclaimed) continue;
       }
 
@@ -216,14 +294,14 @@ export async function sweepStaleLeases(dir, { fix = false, nowMs = Date.now(), e
     const full = path.join(dir, entry.name);
     const payload = await readLeasePayload(full);
     if (payload?.scope && excluded.has(payload.scope)) continue;
-    const check = isLeaseStale(payload, nowMs);
+    const check = await evaluateLockFileStaleness(full, payload, nowMs);
     if (check.stale) {
       stale.push({ path: full, reason: check.reason, pid: payload?.pid ?? null, purpose: payload?.purpose ?? '', scope: payload?.scope ?? '' });
       if (fix) {
-        if (await reclaimStaleLock(full)) cleaned.push(full);
+        if (await reclaimStaleLock(full, payload?.leaseId ?? null)) cleaned.push(full);
       }
     } else {
-      active.push({ path: full, pid: payload.pid, purpose: payload.purpose ?? '', expiresAt: payload.expiresAt, scope: payload?.scope ?? '' });
+      active.push({ path: full, pid: payload?.pid ?? null, purpose: payload?.purpose ?? '', expiresAt: payload?.expiresAt ?? null, scope: payload?.scope ?? '' });
     }
   }
   return { active, stale, cleaned };

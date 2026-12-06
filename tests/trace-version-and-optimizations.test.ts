@@ -78,7 +78,7 @@ test('aap trace analyze：聚合 Browser + Desktop index.jsonl 并支持 --aap-v
   assert.equal(records.length, 4);
   assert.equal(records.find(r => r.traceId === 'br-2')?.status, 'blocked');
 
-  const report = analyzeMcpTraces(records, 'all', null);
+  const report = await analyzeMcpTraces(records, 'all', null);
   assert.equal(report.totalTraces, 4);
   assert.equal(report.succeeded, 2);
   assert.equal(report.blocked, 1);
@@ -164,4 +164,31 @@ test('aap trace analyze：聚合 Browser + Desktop index.jsonl 并支持 --aap-v
     { env, stdout: badFlagIo.stdout, stderr: badFlagIo.stderr },
   );
   assert.equal(badFlagCode, 2);
+
+  // 验证 --since 8760d 超限拦截、--days 与 --since 互斥拦截、其他子命令非法选项拦截
+  const hugeSinceIo = captureIo();
+  assert.equal(await runCli(['trace', 'analyze', '--since', '8760d', '--json'], { env, stdout: hugeSinceIo.stdout, stderr: hugeSinceIo.stderr }), 2);
+
+  const conflictIo = captureIo();
+  assert.equal(await runCli(['trace', 'analyze', '--days', '7', '--since', '48h', '--json'], { env, stdout: conflictIo.stdout, stderr: conflictIo.stderr }), 2);
+
+  const badListFlag = captureIo();
+  assert.equal(await runCli(['trace', 'list', '--bogus', '--json'], { env, stdout: badListFlag.stdout, stderr: badListFlag.stderr }), 2);
+
+  // 验证 --include-localhost 透传：默认排除 localhost 配方候选，加 --include-localhost 后纳入
+  await writeFile(
+    join(browserTraces, 'index.jsonl'),
+    [
+      JSON.stringify({ traceId: 'br_loc_1', tool: 'browser_task', ok: true, elapsedMs: 1200, origin: 'http://127.0.0.1:4173', ts: recentTs }),
+      JSON.stringify({ traceId: 'br_loc_2', tool: 'browser_task', ok: true, elapsedMs: 1400, origin: 'http://127.0.0.1:4173', ts: recentTs }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const noLocIo = captureIo();
+  assert.equal(await runCli(['trace', 'analyze', '--source', 'browser', '--json'], { env, stdout: noLocIo.stdout, stderr: noLocIo.stderr }), 0, noLocIo.err);
+  assert.equal((JSON.parse(noLocIo.out) as { recipeCandidates: unknown[] }).recipeCandidates.length, 0);
+
+  const withLocIo = captureIo();
+  assert.equal(await runCli(['trace', 'analyze', '--source', 'browser', '--include-localhost', '--json'], { env, stdout: withLocIo.stdout, stderr: withLocIo.stderr }), 0, withLocIo.err);
+  assert.equal((JSON.parse(withLocIo.out) as { recipeCandidates: unknown[] }).recipeCandidates.length, 1);
 });

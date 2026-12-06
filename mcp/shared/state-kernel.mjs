@@ -123,10 +123,28 @@ const DEFAULT_POLICIES = [
   },
 ];
 
+const CORRUPT_SQLITE_ERR_RE = /SQLITE_CORRUPT|SQLITE_NOTADB|quick_check failed|file is not a database|malformed/i;
+const BUSY_SQLITE_ERR_RE = /SQLITE_BUSY|SQLITE_LOCKED|database is locked|database is busy/i;
+const MAX_POLICY_PATTERN_LEN = 500;
+const SLEEP_WAIT_ARRAY = new Int32Array(new SharedArrayBuffer(4));
+
+function sleepSyncMs(ms) {
+  try {
+    Atomics.wait(SLEEP_WAIT_ARRAY, 0, 0, Math.max(1, ms));
+  } catch {
+    const end = Date.now() + ms;
+    while (Date.now() < end) { /* fallback spin */ }
+  }
+}
+
+function formatSqliteErrText(err) {
+  return [err?.code, err?.errstr, err?.message, String(err || '')].filter(Boolean).join(' ');
+}
+
 function quarantineCorruptDb(dbPath, reason = 'corrupt_sqlite') {
   if (!dbPath || dbPath === ':memory:') return null;
   const stamp = new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15) + 'Z';
-  const baseTarget = `${dbPath}.corrupt.${stamp}`;
+  const baseTarget = `${dbPath}.corrupt.${stamp}.${randomUUID().slice(0, 6)}`;
   for (const suffix of ['', '-wal', '-shm']) {
     try {
       renameSync(`${dbPath}${suffix}`, `${baseTarget}${suffix}`);
@@ -145,23 +163,57 @@ function openSqliteSafely(dbPath) {
   }
   let recoveredFromCorruption = false;
   let db;
-  try {
-    db = new DatabaseSync(dbPath);
-    if (dbPath !== ':memory:') {
-      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
+  const maxBusyAttempts = 4;
+  for (let attempt = 0; attempt < maxBusyAttempts; attempt += 1) {
+    try {
+      db = new DatabaseSync(dbPath);
+      if (dbPath !== ':memory:') {
+        db.exec('PRAGMA busy_timeout = 5000;');
+        db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+      }
+      const check = db.prepare('PRAGMA quick_check(1)').get();
+      const okVal = check ? Object.values(check)[0] : 'ok';
+      if (String(okVal).toLowerCase() !== 'ok') {
+        throw new Error(`SQLite quick_check failed: ${okVal}`);
+      }
+      break;
+    } catch (err) {
+      try { db?.close(); } catch {}
+      db = null;
+      if (dbPath === ':memory:') throw err;
+      const errText = formatSqliteErrText(err);
+      if (BUSY_SQLITE_ERR_RE.test(errText)) {
+        if (attempt + 1 < maxBusyAttempts) {
+          sleepSyncMs(50 * (2 ** attempt));
+          continue;
+        }
+        throw err;
+      }
+      if (!CORRUPT_SQLITE_ERR_RE.test(errText)) {
+        throw err;
+      }
+      quarantineCorruptDb(dbPath, String(err?.message || err));
+      recoveredFromCorruption = true;
+      db = new DatabaseSync(dbPath);
+      db.exec('PRAGMA busy_timeout = 5000;');
+      db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL;');
+      break;
     }
-    const check = db.prepare('PRAGMA quick_check(1)').get();
-    const okVal = check ? Object.values(check)[0] : 'ok';
-    if (String(okVal).toLowerCase() !== 'ok') {
-      throw new Error(`SQLite quick_check failed: ${okVal}`);
+  }
+  // 先只读检查已存在 kv_meta.minReaderVersion，避免旧版本核对前先执行建表或 ALTER TABLE 改动新版本库
+  const hasKvMeta = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kv_meta'").get();
+  if (hasKvMeta) {
+    const existingMin = db.prepare('SELECT value_json FROM kv_meta WHERE key = ?').get('minReaderVersion');
+    if (existingMin) {
+      let minVer = NaN;
+      try { minVer = Number(JSON.parse(existingMin.value_json)); } catch {}
+      if (Number.isFinite(minVer) && minVer > STATE_KERNEL_SCHEMA_VERSION) {
+        db.close();
+        const err = new Error(`State DB requires reader >= v${minVer}, current kernel supports <= v${STATE_KERNEL_SCHEMA_VERSION}.`);
+        err.code = 'SCHEMA_TOO_NEW';
+        throw err;
+      }
     }
-  } catch (err) {
-    try { db?.close(); } catch {}
-    if (dbPath === ':memory:') throw err;
-    quarantineCorruptDb(dbPath, String(err?.message || err));
-    recoveredFromCorruption = true;
-    db = new DatabaseSync(dbPath);
-    db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA busy_timeout = 5000;');
   }
   db.exec(SCHEMA_SQL);
   // 幂等无损扩展 recipes JIT 生命周期列（不增加表数，老版本 aap.db 自动升级且保持向下兼容）
@@ -179,17 +231,6 @@ function openSqliteSafely(dbPath) {
     }
   }
   const now = Date.now();
-  const getMeta = db.prepare('SELECT value_json FROM kv_meta WHERE key = ?');
-  const existingMin = getMeta.get('minReaderVersion');
-  if (existingMin) {
-    const minVer = Number(JSON.parse(existingMin.value_json));
-    if (Number.isFinite(minVer) && minVer > STATE_KERNEL_SCHEMA_VERSION) {
-      db.close();
-      const err = new Error(`State DB requires reader >= v${minVer}, current kernel supports <= v${STATE_KERNEL_SCHEMA_VERSION}.`);
-      err.code = 'SCHEMA_TOO_NEW';
-      throw err;
-    }
-  }
   const upsertMeta = db.prepare(
     'INSERT INTO kv_meta(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING',
   );
@@ -208,11 +249,12 @@ function openSqliteSafely(dbPath) {
  * 替换配方步骤中的 {{param}} 模板占位符（深拷贝，绝不修改原配方）。
  */
 export function renderRecipeSteps(steps, params = {}) {
+  const safeParams = params && typeof params === 'object' ? params : {};
   const replaceStr = value => value.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_m, key) => {
-    if (!(key in params) || params[key] === undefined || params[key] === null) {
+    if (!Object.hasOwn(safeParams, key) || safeParams[key] === undefined || safeParams[key] === null) {
       throw Object.assign(new Error(`Missing required recipe parameter: "${key}"`), { code: 'RECIPE_PARAM_MISSING', param: key });
     }
-    return String(params[key]);
+    return String(safeParams[key]);
   });
   const walk = node => {
     if (typeof node === 'string') return replaceStr(node);
@@ -253,6 +295,18 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   const resolvedPath = env ? resolveStateDbPath(env) : dbPath;
   const { db, recoveredFromCorruption } = openSqliteSafely(resolvedPath);
 
+  function runInTransaction(fn) {
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = fn();
+      db.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try { db.exec('ROLLBACK'); } catch {}
+      throw err;
+    }
+  }
+
   // 1. Operations (Side-Effect Ledger)
   const stmtGetOp = db.prepare('SELECT * FROM operations WHERE operation_id = ?');
   const stmtUpsertOp = db.prepare(`
@@ -267,62 +321,68 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   `);
 
   function reserveOperation({ operationId, domain, target = '', bindingHash = '', traceId = '' }) {
-    const existing = stmtGetOp.get(operationId);
-    if (existing) {
-      if (existing.binding_hash && bindingHash && existing.binding_hash !== bindingHash) {
-        return { ok: false, code: 'OPERATION_BINDING_MISMATCH', operation: formatOp(existing) };
+    return runInTransaction(() => {
+      const existing = stmtGetOp.get(operationId);
+      if (existing) {
+        if (existing.binding_hash && bindingHash && existing.binding_hash !== bindingHash) {
+          return { ok: false, code: 'OPERATION_BINDING_MISMATCH', operation: formatOp(existing) };
+        }
+        if (existing.state === 'dispatching' || existing.state === 'cleanup_unverified' || existing.effect === 'unknown') {
+          return { ok: false, code: 'RECONCILIATION_REQUIRED', operation: formatOp(existing) };
+        }
+        if (existing.state === 'applied' || existing.effect === 'applied') {
+          return { ok: false, code: 'OPERATION_ALREADY_APPLIED', operation: formatOp(existing) };
+        }
       }
-      if (existing.state === 'dispatching' || existing.state === 'cleanup_unverified' || existing.effect === 'unknown') {
-        return { ok: false, code: 'RECONCILIATION_REQUIRED', operation: formatOp(existing) };
-      }
-      if (existing.state === 'applied' || existing.effect === 'applied') {
-        return { ok: false, code: 'OPERATION_ALREADY_APPLIED', operation: formatOp(existing) };
-      }
-    }
-    const now = Date.now();
-    stmtUpsertOp.run(operationId, domain, target, bindingHash, 'reserved', 'not_dispatched', traceId, '[]', existing?.created_at ?? now, now);
-    return { ok: true, operation: formatOp(stmtGetOp.get(operationId)) };
+      const now = Date.now();
+      stmtUpsertOp.run(operationId, domain, target, bindingHash, 'reserved', 'not_dispatched', traceId, '[]', existing?.created_at ?? now, now);
+      return { ok: true, operation: formatOp(stmtGetOp.get(operationId)) };
+    });
   }
 
   function transitionOperation(operationId, { state, effect, traceId = '', lateReply = null }) {
-    const existing = stmtGetOp.get(operationId);
-    if (!existing) throw Object.assign(new Error(`Unknown operation: ${operationId}`), { code: 'OPERATION_NOT_FOUND' });
-    const lateReplies = JSON.parse(existing.late_replies_json || '[]');
-    if (lateReply) lateReplies.push({ ts: new Date().toISOString(), ...lateReply });
-    const now = Date.now();
-    stmtUpsertOp.run(
-      operationId,
-      existing.domain,
-      existing.target,
-      existing.binding_hash,
-      state ?? existing.state,
-      effect ?? existing.effect,
-      traceId || existing.trace_id,
-      JSON.stringify(lateReplies),
-      existing.created_at,
-      now,
-    );
-    return formatOp(stmtGetOp.get(operationId));
+    return runInTransaction(() => {
+      const existing = stmtGetOp.get(operationId);
+      if (!existing) throw Object.assign(new Error(`Unknown operation: ${operationId}`), { code: 'OPERATION_NOT_FOUND' });
+      const lateReplies = JSON.parse(existing.late_replies_json || '[]');
+      if (lateReply) lateReplies.push({ ts: new Date().toISOString(), ...lateReply });
+      const now = Date.now();
+      stmtUpsertOp.run(
+        operationId,
+        existing.domain,
+        existing.target,
+        existing.binding_hash,
+        state ?? existing.state,
+        effect ?? existing.effect,
+        traceId || existing.trace_id,
+        JSON.stringify(lateReplies),
+        existing.created_at,
+        now,
+      );
+      return formatOp(stmtGetOp.get(operationId));
+    });
   }
 
   function upsertOperation({ operationId, domain, target = '', bindingHash = '', state, effect, traceId = '', lateReply = null }) {
-    const existing = stmtGetOp.get(operationId);
-    const lateReplies = existing ? JSON.parse(existing.late_replies_json || '[]') : [];
-    if (lateReply) lateReplies.push({ ts: new Date().toISOString(), ...lateReply });
-    const now = Date.now();
-    stmtUpsertOp.run(
-      operationId,
-      existing?.domain || domain,
-      target || existing?.target || '',
-      bindingHash || existing?.binding_hash || '',
-      state ?? existing?.state ?? 'reserved',
-      effect ?? existing?.effect ?? 'not_dispatched',
-      traceId || existing?.trace_id || '',
-      JSON.stringify(lateReplies),
-      existing?.created_at ?? now,
-      now,
-    );
-    return formatOp(stmtGetOp.get(operationId));
+    return runInTransaction(() => {
+      const existing = stmtGetOp.get(operationId);
+      const lateReplies = existing ? JSON.parse(existing.late_replies_json || '[]') : [];
+      if (lateReply) lateReplies.push({ ts: new Date().toISOString(), ...lateReply });
+      const now = Date.now();
+      stmtUpsertOp.run(
+        operationId,
+        existing?.domain || domain,
+        target || existing?.target || '',
+        bindingHash || existing?.binding_hash || '',
+        state ?? existing?.state ?? 'reserved',
+        effect ?? existing?.effect ?? 'not_dispatched',
+        traceId || existing?.trace_id || '',
+        JSON.stringify(lateReplies),
+        existing?.created_at ?? now,
+        now,
+      );
+      return formatOp(stmtGetOp.get(operationId));
+    });
   }
 
   function getOperation(operationId) {
@@ -416,43 +476,50 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   }
 
   function decideApproval(approvalId, decision, { nowMs = Date.now(), actor = 'agent', env: overrideEnv } = {}) {
-    const row = stmtGetApr.get(approvalId);
-    if (!row) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
-    if (row.status !== 'pending') {
-      return { ok: false, code: 'APPROVAL_ALREADY_DECIDED', approval: formatApproval(row) };
-    }
-    if (nowMs > row.expires_at) {
-      db.prepare("UPDATE approvals SET status = 'expired' WHERE approval_id = ? AND status = 'pending'").run(approvalId);
-      return { ok: false, code: 'APPROVAL_EXPIRED', approval: formatApproval(stmtGetApr.get(approvalId)) };
-    }
-    const isApproving = decision === 'approve_once' || decision === 'completed_by_human';
-    const mode = getApprovalPolicyMode(overrideEnv ?? env ?? process.env);
-    const requiresHuman = String(row.kind || '').includes(':human') || mode === 'strict';
-    if (isApproving && requiresHuman && actor === 'agent') {
-      return {
-        ok: false,
-        code: 'HUMAN_CHANNEL_REQUIRED',
-        message: `Approval ${approvalId} requires human confirmation via host MCP elicitation or local CLI ("aap recipe approve ${approvalId}"). Self-approval by the agent is blocked to prevent prompt injection.`,
-        approval: formatApproval(row),
-      };
-    }
-    const nextStatus = isApproving ? 'approved' : 'rejected';
-    stmtDecideApr.run(nextStatus, decision, nowMs, approvalId);
-    return { ok: true, actor, approval: formatApproval(stmtGetApr.get(approvalId)) };
+    return runInTransaction(() => {
+      const row = stmtGetApr.get(approvalId);
+      if (!row) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
+      if (row.status !== 'pending') {
+        return { ok: false, code: 'APPROVAL_ALREADY_DECIDED', approval: formatApproval(row) };
+      }
+      if (nowMs > row.expires_at) {
+        db.prepare("UPDATE approvals SET status = 'expired' WHERE approval_id = ? AND status = 'pending'").run(approvalId);
+        return { ok: false, code: 'APPROVAL_EXPIRED', approval: formatApproval(stmtGetApr.get(approvalId)) };
+      }
+      const isApproving = decision === 'approve_once' || decision === 'completed_by_human';
+      const mode = getApprovalPolicyMode(overrideEnv ?? env ?? process.env);
+      const requiresHuman = String(row.kind || '').includes(':human') || mode === 'strict';
+      if (isApproving && requiresHuman && actor === 'agent') {
+        return {
+          ok: false,
+          code: 'HUMAN_CHANNEL_REQUIRED',
+          message: `Approval ${approvalId} requires human confirmation via host MCP elicitation or local CLI ("aap recipe approve ${approvalId}"). Self-approval by the agent is blocked to prevent prompt injection.`,
+          approval: formatApproval(row),
+        };
+      }
+      const nextStatus = isApproving ? 'approved' : 'rejected';
+      const res = stmtDecideApr.run(nextStatus, decision, nowMs, approvalId);
+      if (res.changes !== 1) {
+        return { ok: false, code: 'APPROVAL_ALREADY_DECIDED', approval: formatApproval(stmtGetApr.get(approvalId)) };
+      }
+      return { ok: true, actor, approval: formatApproval(stmtGetApr.get(approvalId)) };
+    });
   }
 
   function verifyAndConsumeApproval({ operationId, approvalId, currentSnapshotHash = '', expectedActionHash = '', nowMs = Date.now() }) {
-    const row = stmtGetApr.get(approvalId);
-    if (!row || row.operation_id !== operationId) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
-    if (nowMs > row.expires_at) return { ok: false, code: 'APPROVAL_EXPIRED' };
-    if (row.status !== 'approved') return { ok: false, code: `APPROVAL_NOT_APPROVED:${row.status}`, approval: formatApproval(row) };
-    const candidateHash = currentSnapshotHash || expectedActionHash || '';
-    if (row.snapshot_hash && candidateHash && row.snapshot_hash !== candidateHash) {
-      return { ok: false, code: 'TARGET_SNAPSHOT_DRIFTED', approval: formatApproval(row) };
-    }
-    const res = stmtConsumeApr.run(nowMs, approvalId);
-    if (res.changes !== 1) return { ok: false, code: 'APPROVAL_ALREADY_CONSUMED' };
-    return { ok: true, approval: formatApproval(stmtGetApr.get(approvalId)) };
+    return runInTransaction(() => {
+      const row = stmtGetApr.get(approvalId);
+      if (!row || row.operation_id !== operationId) return { ok: false, code: 'APPROVAL_NOT_FOUND' };
+      if (nowMs > row.expires_at) return { ok: false, code: 'APPROVAL_EXPIRED' };
+      if (row.status !== 'approved') return { ok: false, code: `APPROVAL_NOT_APPROVED:${row.status}`, approval: formatApproval(row) };
+      const candidateHash = currentSnapshotHash || expectedActionHash || '';
+      if (row.snapshot_hash && (!candidateHash || row.snapshot_hash !== candidateHash)) {
+        return { ok: false, code: 'TARGET_SNAPSHOT_DRIFTED', approval: formatApproval(row) };
+      }
+      const res = stmtConsumeApr.run(nowMs, approvalId);
+      if (res.changes !== 1) return { ok: false, code: 'APPROVAL_ALREADY_CONSUMED' };
+      return { ok: true, approval: formatApproval(stmtGetApr.get(approvalId)) };
+    });
   }
 
   function formatApproval(row) {
@@ -534,53 +601,55 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       throw Object.assign(new Error('Recipe steps must be a non-empty array.'), { code: 'INVALID_RECIPE_STEPS' });
     }
     const { origin, skeletonHash } = computeRecipeSkeleton(domain, steps, { origin: explicitOrigin });
-    const similarRows = skeletonHash
-      ? stmtFindBySkeleton.all(domain, skeletonHash).filter(r => r.name !== cleanName)
-      : [];
+    return runInTransaction(() => {
+      const similarRows = skeletonHash
+        ? stmtFindBySkeleton.all(domain, skeletonHash).filter(r => r.name !== cleanName)
+        : [];
 
-    let targetName = cleanName;
-    let effectiveDescription = String(description).slice(0, 300);
-    let effectiveParamsSchema = paramsSchema;
-    let effectiveAssertions = Array.isArray(assertions) ? assertions : [];
-    let mergedInto = null;
+      let targetName = cleanName;
+      let effectiveDescription = String(description).slice(0, 300);
+      let effectiveParamsSchema = paramsSchema;
+      let effectiveAssertions = Array.isArray(assertions) ? assertions : [];
+      let mergedInto = null;
 
-    if (mergeSimilar && !stmtGetRecipe.get(cleanName) && similarRows.length > 0) {
-      const primary = similarRows[0];
-      targetName = primary.name;
-      mergedInto = primary.name;
-      if (!effectiveDescription) effectiveDescription = primary.description || '';
-      const prevSchema = JSON.parse(primary.params_schema_json || '{}');
-      effectiveParamsSchema = {
-        ...prevSchema,
-        ...(paramsSchema || {}),
-        properties: {
-          ...(prevSchema?.properties || {}),
-          ...(paramsSchema?.properties || {}),
-        },
+      if (mergeSimilar && !stmtGetRecipe.get(cleanName) && similarRows.length > 0) {
+        const primary = similarRows[0];
+        targetName = primary.name;
+        mergedInto = primary.name;
+        if (!effectiveDescription) effectiveDescription = primary.description || '';
+        const prevSchema = JSON.parse(primary.params_schema_json || '{}');
+        effectiveParamsSchema = {
+          ...prevSchema,
+          ...(paramsSchema || {}),
+          properties: {
+            ...(prevSchema?.properties || {}),
+            ...(paramsSchema?.properties || {}),
+          },
+        };
+        effectiveAssertions = mergeAssertionLists(JSON.parse(primary.assertions_json || '[]'), effectiveAssertions);
+      }
+
+      const { paramsSchema: mergedSchema } = extractRecipePlaceholders(steps, effectiveParamsSchema);
+      stmtSaveRecipe.run(
+        targetName,
+        domain,
+        effectiveDescription,
+        JSON.stringify(mergedSchema),
+        JSON.stringify(steps),
+        JSON.stringify(effectiveAssertions),
+        origin,
+        skeletonHash,
+        nowMs,
+        nowMs,
+        nowMs,
+      );
+      const saved = formatRecipe(stmtGetRecipe.get(targetName), { nowMs });
+      return {
+        ...saved,
+        ...(mergedInto ? { mergedInto } : {}),
+        ...(!mergedInto && similarRows.length > 0 ? { similarRecipes: similarRows.slice(0, 5).map(r => r.name) } : {}),
       };
-      effectiveAssertions = mergeAssertionLists(JSON.parse(primary.assertions_json || '[]'), effectiveAssertions);
-    }
-
-    const { paramsSchema: mergedSchema } = extractRecipePlaceholders(steps, effectiveParamsSchema);
-    stmtSaveRecipe.run(
-      targetName,
-      domain,
-      effectiveDescription,
-      JSON.stringify(mergedSchema),
-      JSON.stringify(steps),
-      JSON.stringify(effectiveAssertions),
-      origin,
-      skeletonHash,
-      nowMs,
-      nowMs,
-      nowMs,
-    );
-    const saved = formatRecipe(stmtGetRecipe.get(targetName), { nowMs });
-    return {
-      ...saved,
-      ...(mergedInto ? { mergedInto } : {}),
-      ...(!mergedInto && similarRows.length > 0 ? { similarRecipes: similarRows.slice(0, 5).map(r => r.name) } : {}),
-    };
+    });
   }
 
   function getRecipe(name, { nowMs = Date.now() } = {}) {
@@ -642,30 +711,32 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   }
 
   function recordRecipeOutcome(name, ok, { nowMs = Date.now() } = {}) {
-    const row = stmtGetRecipe.get(name);
-    if (!row) return null;
-    let recent = [];
-    try {
-      const parsed = JSON.parse(row.recent_outcomes_json || '[]');
-      if (Array.isArray(parsed)) recent = parsed.filter(v => v === 0 || v === 1);
-    } catch {}
-    recent.push(ok ? 1 : 0);
-    if (recent.length > RECIPE_RECENT_WINDOW_SIZE) {
-      recent = recent.slice(-RECIPE_RECENT_WINDOW_SIZE);
-    }
-    const recentJson = JSON.stringify(recent);
-    if (ok) {
-      db.prepare(
-        'UPDATE recipes SET success_count = success_count + 1, failure_streak = 0, disabled = 0, archived = 0, recent_outcomes_json = ?, last_used_at = ?, updated_at = ? WHERE name = ?',
-      ).run(recentJson, nowMs, nowMs, name);
-    } else {
-      const nextStreak = row.failure_streak + 1;
-      const nextDisabled = nextStreak >= RECIPE_CIRCUIT_BREAKER_THRESHOLD ? 1 : row.disabled;
-      db.prepare(
-        'UPDATE recipes SET failure_streak = ?, disabled = ?, recent_outcomes_json = ?, last_used_at = ?, updated_at = ? WHERE name = ?',
-      ).run(nextStreak, nextDisabled, recentJson, nowMs, nowMs, name);
-    }
-    return formatRecipe(stmtGetRecipe.get(name), { nowMs });
+    return runInTransaction(() => {
+      const row = stmtGetRecipe.get(name);
+      if (!row) return null;
+      let recent = [];
+      try {
+        const parsed = JSON.parse(row.recent_outcomes_json || '[]');
+        if (Array.isArray(parsed)) recent = parsed.filter(v => v === 0 || v === 1);
+      } catch {}
+      recent.push(ok ? 1 : 0);
+      if (recent.length > RECIPE_RECENT_WINDOW_SIZE) {
+        recent = recent.slice(-RECIPE_RECENT_WINDOW_SIZE);
+      }
+      const recentJson = JSON.stringify(recent);
+      if (ok) {
+        db.prepare(
+          'UPDATE recipes SET success_count = success_count + 1, failure_streak = 0, disabled = 0, archived = 0, recent_outcomes_json = ?, last_used_at = ?, updated_at = ? WHERE name = ?',
+        ).run(recentJson, nowMs, nowMs, name);
+      } else {
+        const nextStreak = row.failure_streak + 1;
+        const nextDisabled = nextStreak >= RECIPE_CIRCUIT_BREAKER_THRESHOLD ? 1 : row.disabled;
+        db.prepare(
+          'UPDATE recipes SET failure_streak = ?, disabled = ?, recent_outcomes_json = ?, last_used_at = ?, updated_at = ? WHERE name = ?',
+        ).run(nextStreak, nextDisabled, recentJson, nowMs, nowMs, name);
+      }
+      return formatRecipe(stmtGetRecipe.get(name), { nowMs });
+    });
   }
 
   /**
@@ -684,90 +755,93 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     nowMs = Date.now(),
     dryRun = false,
   } = {}) {
-    const rows = stmtListRecipes.all();
-    const archiveCutoff = nowMs - Math.max(1, archiveAfterDays) * 86_400_000;
-    const disabledCutoff = nowMs - Math.max(1, deleteDisabledAfterDays) * 86_400_000;
-    const archivedCutoff = nowMs - Math.max(1, deleteArchivedAfterDays) * 86_400_000;
+    const execute = () => {
+      const rows = stmtListRecipes.all();
+      const archiveCutoff = nowMs - Math.max(1, archiveAfterDays) * 86_400_000;
+      const disabledCutoff = nowMs - Math.max(1, deleteDisabledAfterDays) * 86_400_000;
+      const archivedCutoff = nowMs - Math.max(1, deleteArchivedAfterDays) * 86_400_000;
 
-    const toDelete = [];
-    const toArchive = new Set();
-    const remainingActive = [];
+      const toDelete = [];
+      const toArchive = new Set();
+      const remainingActive = [];
 
-    for (const row of rows) {
-      const rec = formatRecipe(row, { nowMs, archiveAfterDays });
-      const touchedAt = rec.lastUsedAt || rec.updatedAt || rec.createdAt || 0;
-      if (rec.disabled && touchedAt > 0 && touchedAt < disabledCutoff) {
-        toDelete.push({ name: rec.name, reason: 'disabled_expired' });
-        continue;
+      for (const row of rows) {
+        const rec = formatRecipe(row, { nowMs, archiveAfterDays });
+        const touchedAt = rec.lastUsedAt || rec.updatedAt || rec.createdAt || 0;
+        if (rec.disabled && touchedAt > 0 && touchedAt < disabledCutoff) {
+          toDelete.push({ name: rec.name, reason: 'disabled_expired' });
+          continue;
+        }
+        if (rec.archived && touchedAt > 0 && touchedAt < archivedCutoff) {
+          toDelete.push({ name: rec.name, reason: 'archived_expired' });
+          continue;
+        }
+        if (!rec.archived && !rec.disabled && touchedAt > 0 && touchedAt < archiveCutoff) {
+          toArchive.add(rec.name);
+          continue;
+        }
+        if (!rec.archived && !rec.disabled) {
+          remainingActive.push(rec);
+        }
       }
-      if (rec.archived && touchedAt > 0 && touchedAt < archivedCutoff) {
-        toDelete.push({ name: rec.name, reason: 'archived_expired' });
-        continue;
+
+      // 单域活跃硬顶淘汰
+      const byOrigin = new Map();
+      for (const rec of remainingActive) {
+        const key = `${rec.domain}::${rec.origin || '_global'}`;
+        const bucket = byOrigin.get(key) ?? [];
+        bucket.push(rec);
+        byOrigin.set(key, bucket);
       }
-      if (!rec.archived && !rec.disabled && touchedAt > 0 && touchedAt < archiveCutoff) {
-        toArchive.add(rec.name);
-        continue;
+      const afterOriginCap = [];
+      for (const bucket of byOrigin.values()) {
+        bucket.sort((a, b) => (b.healthScore - a.healthScore) || ((b.lastUsedAt || b.updatedAt) - (a.lastUsedAt || a.updatedAt)));
+        bucket.forEach((rec, idx) => {
+          if (idx >= maxActivePerOrigin) toArchive.add(rec.name);
+          else afterOriginCap.push(rec);
+        });
       }
-      if (!rec.archived && !rec.disabled) {
-        remainingActive.push(rec);
+
+      // 全局活跃硬顶淘汰
+      afterOriginCap.sort((a, b) => (b.healthScore - a.healthScore) || ((b.lastUsedAt || b.updatedAt) - (a.lastUsedAt || a.updatedAt)));
+      if (afterOriginCap.length > maxTotalActive) {
+        for (const rec of afterOriginCap.slice(maxTotalActive)) {
+          toArchive.add(rec.name);
+        }
       }
-    }
 
-    // 单域活跃硬顶淘汰
-    const byOrigin = new Map();
-    for (const rec of remainingActive) {
-      const key = `${rec.domain}::${rec.origin || '_global'}`;
-      const bucket = byOrigin.get(key) ?? [];
-      bucket.push(rec);
-      byOrigin.set(key, bucket);
-    }
-    const afterOriginCap = [];
-    for (const bucket of byOrigin.values()) {
-      bucket.sort((a, b) => (b.healthScore - a.healthScore) || ((b.lastUsedAt || b.updatedAt) - (a.lastUsedAt || a.updatedAt)));
-      bucket.forEach((rec, idx) => {
-        if (idx >= maxActivePerOrigin) toArchive.add(rec.name);
-        else afterOriginCap.push(rec);
-      });
-    }
-
-    // 全局活跃硬顶淘汰
-    afterOriginCap.sort((a, b) => (b.healthScore - a.healthScore) || ((b.lastUsedAt || b.updatedAt) - (a.lastUsedAt || a.updatedAt)));
-    if (afterOriginCap.length > maxTotalActive) {
-      for (const rec of afterOriginCap.slice(maxTotalActive)) {
-        toArchive.add(rec.name);
+      if (!dryRun) {
+        const stmtDel = db.prepare('DELETE FROM recipes WHERE name = ?');
+        const stmtArch = db.prepare('UPDATE recipes SET archived = 1, updated_at = ? WHERE name = ?');
+        for (const item of toDelete) stmtDel.run(item.name);
+        for (const name of toArchive) stmtArch.run(nowMs, name);
       }
-    }
 
-    if (!dryRun) {
-      const stmtDel = db.prepare('DELETE FROM recipes WHERE name = ?');
-      const stmtArch = db.prepare('UPDATE recipes SET archived = 1, updated_at = ? WHERE name = ?');
-      for (const item of toDelete) stmtDel.run(item.name);
-      for (const name of toArchive) stmtArch.run(nowMs, name);
-    }
+      const finalRows = dryRun ? rows : stmtListRecipes.all();
+      const deletedNames = new Set(toDelete.map(d => d.name));
+      let activeCount = 0;
+      let archivedCount = 0;
+      let disabledCount = 0;
+      for (const row of finalRows) {
+        if (dryRun && deletedNames.has(row.name)) continue;
+        const isArch = Boolean(row.archived) || (dryRun && toArchive.has(row.name));
+        const isDis = Boolean(row.disabled);
+        if (isDis) disabledCount += 1;
+        else if (isArch) archivedCount += 1;
+        else activeCount += 1;
+      }
 
-    const finalRows = dryRun ? rows : stmtListRecipes.all();
-    const deletedNames = new Set(toDelete.map(d => d.name));
-    let activeCount = 0;
-    let archivedCount = 0;
-    let disabledCount = 0;
-    for (const row of finalRows) {
-      if (dryRun && deletedNames.has(row.name)) continue;
-      const isArch = Boolean(row.archived) || (dryRun && toArchive.has(row.name));
-      const isDis = Boolean(row.disabled);
-      if (isDis) disabledCount += 1;
-      else if (isArch) archivedCount += 1;
-      else activeCount += 1;
-    }
-
-    return {
-      dryRun: Boolean(dryRun),
-      archived: [...toArchive],
-      deleted: toDelete,
-      activeCount,
-      archivedCount,
-      disabledCount,
-      totalCount: activeCount + archivedCount + disabledCount,
+      return {
+        dryRun: Boolean(dryRun),
+        archived: [...toArchive],
+        deleted: toDelete,
+        activeCount,
+        archivedCount,
+        disabledCount,
+        totalCount: activeCount + archivedCount + disabledCount,
+      };
     };
+    return dryRun ? execute() : runInTransaction(execute);
   }
 
   function formatRecipe(row, { nowMs = Date.now(), archiveAfterDays = RECIPE_DEFAULT_ARCHIVE_DAYS } = {}) {
@@ -840,6 +914,20 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
   }
 
   function upsertPolicyRule({ ruleId, domain = 'all', matchPattern, action = 'require_approval', riskLevel = 'high', description = '', enabled = true }) {
+    if (typeof matchPattern !== 'string' || !matchPattern.trim() || matchPattern.length > MAX_POLICY_PATTERN_LEN) {
+      throw Object.assign(
+        new Error(`Invalid policy matchPattern: must be a non-empty string of length <= ${MAX_POLICY_PATTERN_LEN}.`),
+        { code: 'INVALID_POLICY_PATTERN' },
+      );
+    }
+    try {
+      new RegExp(matchPattern, 'i');
+    } catch (err) {
+      throw Object.assign(
+        new Error(`Invalid policy matchPattern regex: ${err?.message || err}`),
+        { code: 'INVALID_POLICY_PATTERN' },
+      );
+    }
     db.prepare(`
       INSERT INTO policy_rules(rule_id, domain, match_pattern, action, risk_level, description, enabled, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
@@ -933,10 +1021,29 @@ export function evaluatePolicyGate({
   try {
     const policyText = text ?? (steps !== undefined ? JSON.stringify(steps) : goal);
     const policy = kernel.evaluatePolicy(domain, policyText);
-    if (policy.action !== 'require_approval' && policy.action !== 'require_human_approval') {
+    if (policy.action === 'deny') {
+      const riskLevel = policy.matchedRule?.riskLevel || 'critical';
+      return {
+        allowed: false,
+        code: 'POLICY_DENIED',
+        riskLevel,
+        matchedRule: policy.matchedRule,
+        message: `Action denied by safety policy (${policy.matchedRule?.ruleId || 'policy'}): ${policy.matchedRule?.description || 'forbidden operation'}.`,
+      };
+    }
+    if (policy.action === 'allow' || !policy.matchedRule) {
       return { allowed: true };
     }
-    const opId = operationId || `op_${Date.now()}`;
+    if (policy.action !== 'require_approval' && policy.action !== 'require_human_approval') {
+      return {
+        allowed: false,
+        code: 'POLICY_DENIED',
+        riskLevel: policy.matchedRule?.riskLevel || 'high',
+        matchedRule: policy.matchedRule,
+        message: `Action blocked by unsupported safety policy action "${policy.action}".`,
+      };
+    }
+    const opId = operationId || `op_${randomUUID().slice(0, 12)}`;
     const actionHash = computeActionFingerprint({ domain, target, goal, steps, text: policyText });
     const riskLevel = policy.matchedRule?.riskLevel || 'high';
     const requireHumanChannel = policy.action === 'require_human_approval'
@@ -982,8 +1089,8 @@ export function evaluatePolicyGate({
       requiresHumanChannel: requireHumanChannel,
       matchedRule: policy.matchedRule,
       message: requireHumanChannel
-        ? `Action intercepted by high-risk safety policy. Confirm via host elicitation or run "aap recipe approve ${ticket.approvalId}", then retry with approvalId.`
-        : 'Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with approvalId.',
+        ? `Action intercepted by high-risk safety policy. Confirm via host elicitation or run "aap recipe approve ${ticket.approvalId}", then retry with both operationId ("${opId}") and approvalId ("${ticket.approvalId}").`
+        : `Action intercepted by safety policy. Ask the user to confirm in chat, then approve via aap_resume and retry with both operationId ("${opId}") and approvalId ("${ticket.approvalId}").`,
     };
   } finally {
     if (!externalKernel) kernel.close();

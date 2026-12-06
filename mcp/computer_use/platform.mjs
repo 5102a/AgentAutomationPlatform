@@ -11,6 +11,10 @@ export const DEFAULT_GATEWAY_URL = 'http://127.0.0.1:18082/v1/messages';
 
 const MODULE_ROOT = path.dirname(fileURLToPath(import.meta.url));
 
+function asTrimmedString(value) {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
 /**
  * 加载 computer_use 本地配置：
  * - 读取 AAP_COMPUTER_USE_CONFIG 或 <AAP_DATA_DIR>/mcp/computer_use/local.json（经 atomic-fs 版本化容错读）；
@@ -23,9 +27,9 @@ export async function loadComputerConfig(env = process.env) {
     throw new Error(`Invalid computer_use local.json (${res.code}): ${res.error}`);
   }
   const merged = res.data ?? {};
-  const model = merged.model?.trim() || DEFAULT_MODEL;
-  const route = merged.modelRoute?.trim() || model;
-  const gatewayUrl = merged.gatewayUrl?.trim() || DEFAULT_GATEWAY_URL;
+  const model = asTrimmedString(merged.model) || DEFAULT_MODEL;
+  const route = asTrimmedString(merged.modelRoute) || model;
+  const gatewayUrl = asTrimmedString(merged.gatewayUrl) || DEFAULT_GATEWAY_URL;
   const stateDir = path.dirname(configFile);
 
   return {
@@ -37,9 +41,9 @@ export async function loadComputerConfig(env = process.env) {
     route,
     gatewayUrl,
     credentialSettings: merged.credentialSettings,
-    gatewayAuthToken: merged.gatewayAuthToken,
+    gatewayAuthToken: asTrimmedString(merged.gatewayAuthToken) ?? undefined,
     allowEmptyAuth: merged.allowEmptyAuth === true,
-    helperBinary: merged.helperBinary?.trim() || null,
+    helperBinary: asTrimmedString(merged.helperBinary),
   };
 }
 
@@ -61,8 +65,11 @@ export async function resolveGatewayAuthToken(config, env = process.env, signal)
  * 支持通过 AAP_COMPUTER_HELPER_BIN 注入自定义二进制或测试 Mock 脚本（.mjs/.js）。
  */
 export function resolveHelperCommand(config, env = process.env, platform = process.platform, exists = existsSync) {
-  const override = env.AAP_COMPUTER_HELPER_BIN?.trim() || config.helperBinary;
+  const override = asTrimmedString(env.AAP_COMPUTER_HELPER_BIN) || asTrimmedString(config?.helperBinary);
   if (override) {
+    if (!exists(override)) {
+      throw new Error(`Configured desktop helper binary does not exist: ${override}`);
+    }
     if (override.endsWith('.mjs') || override.endsWith('.js') || override.endsWith('.cjs')) {
       return { command: process.execPath, args: [override], path: override };
     }
@@ -95,24 +102,32 @@ export function resolveHelperCommand(config, env = process.env, platform = proce
 }
 
 /**
- * 显式声明 Desktop 三端演进梯度与能力支持矩阵（与 docs/roadmap.md 演进宪章对齐）：
- * macOS 为第一梯队（原生 AX 能力最全、后台效率优先），Windows 次之（稳健可用、无黑框基线），Linux 保持基础契约与显式降级。
+ * 显式声明 Desktop 三端演进梯度与能力支持矩阵（与各平台真实 Helper 后端严格对齐）：
+ * macOS 保留已实现的原生 AX/OCR/剪贴板/无焦点截屏，未实现的浮层/标注/窗管/视觉等待诚实标 false；
+ * Windows 支持完整 Win32 UIA/浮层/引导/标注/窗管/视觉等待与 UIPI 护栏；
+ * Linux 原生后端尚未实现，全部能力位诚实标 false。
  */
 export function getDesktopPlatformCapabilities(platform = process.platform) {
   if (platform === 'darwin') {
     return {
       platform: 'darwin',
       tier: 'primary',
-      executionPreference: ['ax_background', 'window_api', 'physical_input'],
+      executionPreference: ['ax_background', 'physical_input'],
       capabilities: {
+        accessibility: true,
         backgroundAx: true,
         axOnlyInspect: true,
         nonFocusWindowCapture: true,
         nativeOcr: true,
-        overlayAnnotations: true,
+        ocr: true,
         clipboard: true,
+        overlayAnnotations: false,
+        liveGuideOverlay: false,
+        imageAnnotations: false,
+        windowManage: false,
+        visualWait: false,
       },
-      notes: 'Primary desktop tier: prefer desktop_inspect(includeScreenshot=false) + ax_press/ax_set_value before physical input.',
+      notes: 'Primary desktop tier: prefer desktop_inspect(includeScreenshot=false) + ax_press/ax_set_value before physical input. Live overlays, image annotations, window management, and visual wait are not implemented in the macOS helper.',
     };
   }
   if (platform === 'win32') {
@@ -121,12 +136,18 @@ export function getDesktopPlatformCapabilities(platform = process.platform) {
       tier: 'secondary',
       executionPreference: ['uia_background', 'window_api', 'physical_input'],
       capabilities: {
+        accessibility: true,
         backgroundAx: true,
         axOnlyInspect: true,
         nonFocusWindowCapture: true,
         nativeOcr: true,
-        overlayAnnotations: true,
+        ocr: true,
         clipboard: true,
+        overlayAnnotations: true,
+        liveGuideOverlay: true,
+        imageAnnotations: true,
+        windowManage: true,
+        visualWait: true,
         uipiGuard: true,
       },
       notes: 'Secondary desktop tier: zero-console Win32 helper; elevated foreground windows trigger UIPI protection.',
@@ -135,15 +156,21 @@ export function getDesktopPlatformCapabilities(platform = process.platform) {
   return {
     platform,
     tier: 'best-effort',
-    executionPreference: ['ax_background', 'physical_input'],
+    executionPreference: [],
     capabilities: {
-      backgroundAx: true,
-      axOnlyInspect: true,
+      accessibility: false,
+      backgroundAx: false,
+      axOnlyInspect: false,
       nonFocusWindowCapture: false,
       nativeOcr: false,
+      ocr: false,
+      clipboard: false,
       overlayAnnotations: false,
-      clipboard: true,
+      liveGuideOverlay: false,
+      imageAnnotations: false,
+      windowManage: false,
+      visualWait: false,
     },
-    notes: 'Best-effort desktop tier: explicit degradation depending on X11/Wayland AT-SPI availability.',
+    notes: 'Best-effort desktop tier: Linux native helper backend is not implemented in this build.',
   };
 }

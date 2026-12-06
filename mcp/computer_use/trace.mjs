@@ -42,7 +42,14 @@ export async function createDesktopTrace(traceRoot, meta = {}) {
   const recordedEvents = [];
   const versionFields = { ...desktopTraceVersionFields(meta), ...meta };
   let indexed = false;
-  let stampedFirstEvent = false;
+  let stampedFirstEvent = true;
+
+  const startEntry = await appendTraceEvent(file, {
+    event: 'trace_started',
+    domain: 'desktop',
+    ...versionFields,
+  });
+  recordedEvents.push(startEntry);
 
   return {
     id,
@@ -50,12 +57,13 @@ export async function createDesktopTrace(traceRoot, meta = {}) {
     markIndexed: () => { indexed = true; },
     isIndexed: () => indexed,
     async record(event, data = {}) {
+      const shouldStamp = !stampedFirstEvent;
+      stampedFirstEvent = true;
       const entry = await appendTraceEvent(file, {
         event,
-        ...(!stampedFirstEvent ? versionFields : {}),
+        ...(shouldStamp ? versionFields : {}),
         ...data,
       });
-      stampedFirstEvent = true;
       recordedEvents.push(entry);
     },
     summarize(overrideTotalMs) {

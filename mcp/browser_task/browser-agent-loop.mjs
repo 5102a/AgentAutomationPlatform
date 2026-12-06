@@ -313,6 +313,56 @@ export function applyPromptCacheBreakpoints({
   return { system, tools, messages: nextMessages };
 }
 
+function hasTerminalCompletedJson(text) {
+  if (typeof text !== 'string' || !text.trim()) return false;
+  const checkCandidate = raw => {
+    try {
+      const parsed = JSON.parse(raw);
+      return Boolean(parsed && typeof parsed === 'object' && !Array.isArray(parsed) && typeof parsed.completed === 'boolean');
+    } catch {
+      return false;
+    }
+  };
+  const trimmed = text.trim();
+  if (trimmed.startsWith('{') && trimmed.endsWith('}') && checkCandidate(trimmed)) return true;
+  for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+    const body = match[1]?.trim();
+    if (body && body.startsWith('{') && checkCandidate(body)) return true;
+  }
+  // 扫描平衡的 {...} 对象块，避免正文提及 `"completed":` 字面量被误判为终态 JSON
+  let depth = 0;
+  let inString = false;
+  let escaped = false;
+  let start = -1;
+  for (let i = 0; i < text.length; i += 1) {
+    const ch = text[i];
+    if (inString) {
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === '"') inString = false;
+      continue;
+    }
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          const candidate = text.slice(start, i + 1);
+          if (candidate.includes('"completed"') && checkCandidate(candidate)) return true;
+          start = -1;
+        }
+      }
+    }
+  }
+  return false;
+}
+
 function mcpContentToAnthropicToolResult(content) {
   if (!Array.isArray(content) || content.length === 0) return '';
   if (content.length === 1 && content[0]?.type === 'text') return content[0].text;
@@ -519,7 +569,7 @@ export async function runInProcessBrowserAgent({
           .trim();
         // 模型未调用工具但输出了纯推理/验算草稿（漏掉 {"completed":...} 终态 JSON 包装）时，
         // 保留草稿上下文并轻推一轮仅输出终态 JSON，避免白白丢失已算出的正确结果。
-        if (finalText && !/"completed"\s*:/.test(finalText) && !jsonFinalizedOnce && turn + 1 < maxTurns) {
+        if (finalText && !hasTerminalCompletedJson(finalText) && !jsonFinalizedOnce && turn + 1 < maxTurns) {
           jsonFinalizedOnce = true;
           messages.push({
             role: 'user',
@@ -582,7 +632,7 @@ export async function runInProcessBrowserAgent({
       if (stateHash) {
         recentStateHashes.push(stateHash);
         if (recentStateHashes.length > 5) recentStateHashes.shift();
-      } else if (!turnAllErrors) {
+      } else if (hasPointerVisualOp && !turnAllErrors) {
         recentStateHashes.length = 0;
       }
       const stagnation = detectLoopStagnation({ recentCallSigs, recentStateHashes, consecutiveErrorTurns });

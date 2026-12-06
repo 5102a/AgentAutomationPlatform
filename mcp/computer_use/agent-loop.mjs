@@ -1,11 +1,14 @@
 import { randomUUID } from 'node:crypto';
-import { mkdir, open, readFile } from 'node:fs/promises';
+import { mkdir, open, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
+import { getDesktopPlatformCapabilities } from './platform.mjs';
 import {
   HUMAN_INTERRUPT_THRESHOLD_PX,
+  checkSensitiveWindow,
   checkWindowGuard,
   detectHumanTakeover,
   findOwnedForegroundWindow,
+  matchesAppName,
   normalizedToLogical,
   sanitizeActionForTrace,
 } from './safety-guard.mjs';
@@ -115,9 +118,9 @@ const WINDOWS_APP_ALIASES = new Map([
   ['画图', ['mspaint', 'Paint']],
   ['文件资源管理器', ['explorer', 'Explorer']],
   ['资源管理器', ['explorer', 'Explorer']],
-  ['终端', ['WindowsTerminal', 'wt', 'powershell', 'cmd']],
-  ['Windows 终端', ['WindowsTerminal', 'wt']],
-  ['命令提示符', ['cmd']],
+  ['终端', ['WindowsTerminal', 'PowerShell']],
+  ['Windows 终端', ['WindowsTerminal']],
+  ['命令提示符', ['Command Prompt']],
   ['任务管理器', ['Taskmgr']],
   ['设置', ['SystemSettings', 'Settings']],
   ['系统设置', ['SystemSettings', 'Settings']],
@@ -133,15 +136,19 @@ const WINDOWS_APP_ALIASES = new Map([
   ['钉钉', ['DingTalk']],
 ]);
 
+const MACOS_APP_ALIASES_CI = new Map([...MACOS_APP_ALIASES.entries()].map(([k, v]) => [k.toLowerCase(), v]));
+const WINDOWS_APP_ALIASES_CI = new Map([...WINDOWS_APP_ALIASES.entries()].map(([k, v]) => [k.toLowerCase(), v]));
+
 export function resolveDesktopAppCandidates(appName, platform = process.platform) {
   const trimmed = String(appName ?? '').trim();
   if (!trimmed) return [];
   const list = [trimmed];
+  const key = trimmed.toLowerCase();
   if (platform === 'darwin') {
-    const mapped = MACOS_APP_ALIASES.get(trimmed);
+    const mapped = MACOS_APP_ALIASES_CI.get(key);
     if (mapped && !list.includes(mapped)) list.push(mapped);
   } else if (platform === 'win32') {
-    const mapped = WINDOWS_APP_ALIASES.get(trimmed);
+    const mapped = WINDOWS_APP_ALIASES_CI.get(key);
     if (mapped) {
       for (const alias of mapped) {
         if (!list.includes(alias)) list.push(alias);
@@ -172,6 +179,7 @@ export async function runDesktopAgentTask({
   recordVideo = null,
   signal,
   onProgress,
+  onBeforeFirstMutation,
 }) {
   const recConfig = normalizeDesktopRecordVideo(
     recordVideo,
@@ -219,9 +227,13 @@ export async function runDesktopAgentTask({
 
   let expectedCursor = null;
   let latestCapture = null;
+  let latestFullCaptureBounds = null;
+  let latestViewBounds = null;
   let latestA11y = null;
   let latestOcrElements = [];
   let latestWinSnap = null;
+  let platformCaps = getDesktopPlatformCapabilities(process.platform).capabilities;
+  let overlayShownByTask = false;
   let stepCount = 0;
   let modelRequests = 0;
   let totalInputTokens = 0;
@@ -336,7 +348,7 @@ export async function runDesktopAgentTask({
    * 覆盖单步动作与 act_batch 批量动作，避免模型批量执行时漏掉引导。
    */
   const narrateAction = async (toolName, toolInput, step) => {
-    if (guideMode !== 'narrate') return;
+    if (guideMode !== 'narrate' || !platformCaps?.liveGuideOverlay) return;
     if (!NARRATE_A11Y_ACTIONS.has(toolName) && !NARRATE_PHYSICAL_ACTIONS.has(toolName)) return;
     let narrateBox = null;
     let el = null;
@@ -344,7 +356,7 @@ export async function runDesktopAgentTask({
       el = latestA11y?.elements?.find(e => e.id === toolInput.elementId)
         || latestOcrElements?.find(e => e.id === toolInput.elementId)
         || null;
-      const refB = latestCapture?.logicalBounds || latestA11y?.windowBounds || { x: 0, y: 0, width: 1280, height: 720 };
+      const refB = latestFullCaptureBounds || latestA11y?.windowBounds || latestCapture?.logicalBounds || { x: 0, y: 0, width: 1280, height: 720 };
       if (el?.bounds) {
         narrateBox = boundsToNormalizedBox(el.bounds, refB, { minSize: 24 });
       }
@@ -382,8 +394,8 @@ export async function runDesktopAgentTask({
       const lower = candidate.toLowerCase();
       const exact = winSnap.windows?.find(w => w.appName?.toLowerCase() === lower);
       if (exact) return exact;
-      const partial = winSnap.windows?.find(w => w.appName?.toLowerCase().includes(lower));
-      if (partial) return partial;
+      const matched = winSnap.windows?.find(w => matchesAppName(w.appName, candidate));
+      if (matched) return matched;
     }
     return null;
   };
@@ -409,9 +421,12 @@ export async function runDesktopAgentTask({
         matchedWin = owned;
       }
     }
-    // Auto-rebind if previously bound windowId closed/recreated so observation never fails with stale WINDOW_NOT_FOUND
+    // Auto-rebind if previously bound windowId closed/recreated; in free mode clear stale windowId if gone
     if (matchedWin && matchedWin.windowId !== effectiveWindowId) {
       effectiveWindowId = matchedWin.windowId;
+    } else if (!matchedWin && !targetApp && targetWindowId === undefined) {
+      effectiveWindowId = undefined;
+      ownedWindowAnchorId = undefined;
     }
     const resolvedWinId = matchedWin?.windowId;
 
@@ -499,6 +514,10 @@ export async function runDesktopAgentTask({
     const captureMs = Math.round(performance.now() - capStart);
     const durationMs = Math.round(performance.now() - obsStart);
     latestCapture = cap;
+    latestViewBounds = cap.logicalBounds;
+    if (!region) {
+      latestFullCaptureBounds = cap.logicalBounds;
+    }
     latestOcrElements = Array.isArray(cap.ocrElements) ? cap.ocrElements : [];
     if (cap.path) screenshots.push({ tag, path: cap.path, mimeType: cap.mimeType, fidelityTier: spec.tier });
     await trace.record('observe', {
@@ -630,7 +649,7 @@ export async function runDesktopAgentTask({
         targeting = a11yEl ? 'a11y_id' : 'ocr_id';
         matchedElMeta = compactElementMeta(el);
       } else if (typeof actInput.x === 'number' && typeof actInput.y === 'number') {
-        logicalPt = normalizedToLogical(actInput.x, actInput.y, latestCapture.logicalBounds);
+        logicalPt = normalizedToLogical(actInput.x, actInput.y, latestViewBounds || latestCapture.logicalBounds);
       } else {
         throw new Error(`${actType} requires either elementId or numeric (x, y).`);
       }
@@ -649,9 +668,10 @@ export async function runDesktopAgentTask({
       const actName = actType === 'click'
         ? (actInput.clickType || (actInput.button === 'right' ? 'right_click' : 'click'))
         : actType;
-      // On macOS, clicking an unfocused Electron/Web window often consumes the 1st click solely for activation.
-      // When clicking a known unfocused window in default mode, send a brief follow-up click so the control activates on the first try.
-      const targetWasUnfocused = !background
+      // On macOS only, clicking an unfocused Electron/Web window often consumes the 1st click solely for activation.
+      // Never apply on Windows/Linux where it turns a single click into an unintended double click.
+      const targetWasUnfocused = (latestWinSnap?.platform || process.platform) === 'darwin'
+        && !background
         && actName === 'click'
         && effectiveWindowId !== undefined
         && latestWinSnap?.focusedWindowId !== undefined
@@ -669,10 +689,11 @@ export async function runDesktopAgentTask({
         await new Promise(r => setTimeout(r, 55));
         res = await helper.call('perform_action', { ...params, restoreCursor: true }, { signal: deadline });
       }
-      const normRec = latestCapture?.logicalBounds
+      const fullRecBounds = latestFullCaptureBounds || latestCapture?.logicalBounds;
+      const normRec = fullRecBounds
         ? {
-            x: Math.round(((logicalPt.x - latestCapture.logicalBounds.x) / Math.max(1, latestCapture.logicalBounds.width)) * 1000),
-            y: Math.round(((logicalPt.y - latestCapture.logicalBounds.y) / Math.max(1, latestCapture.logicalBounds.height)) * 1000),
+            x: Math.round(((logicalPt.x - fullRecBounds.x) / Math.max(1, fullRecBounds.width)) * 1000),
+            y: Math.round(((logicalPt.y - fullRecBounds.y) / Math.max(1, fullRecBounds.height)) * 1000),
           }
         : { x: 500, y: 500 };
       const hudLabel = actName === 'right_click' ? 'Right Click' : actName === 'double_click' ? 'Double Click' : 'Left Click';
@@ -695,7 +716,7 @@ export async function runDesktopAgentTask({
         durationMs,
         ...sanitizeActionForTrace(params),
         normPt: normRec,
-        ...(latestCapture?.logicalBounds ? { windowBounds: latestCapture.logicalBounds } : {}),
+        ...(fullRecBounds ? { windowBounds: fullRecBounds } : {}),
         ...(actInput.elementId ? { elementId: actInput.elementId } : {}),
         ...(matchedElMeta ? { elementMeta: matchedElMeta } : {}),
       });
@@ -703,7 +724,20 @@ export async function runDesktopAgentTask({
     }
 
     if (actType === 'type_text') {
-      if (canAxType) {
+      const axTargetEl = isA11yId
+        ? (latestA11y?.elements?.find(item => item.id === actInput.elementId) ?? null)
+        : null;
+      const ocrTargetEl = actInput.elementId && !axTargetEl
+        ? (latestOcrElements?.find(item => item.id === actInput.elementId) ?? null)
+        : null;
+      const focusTargetEl = axTargetEl || ocrTargetEl;
+      if (actInput.elementId && !focusTargetEl) {
+        throw new Error(`Element "${actInput.elementId}" not found in latest accessibility/OCR snapshot.`);
+      }
+      if (focusTargetEl?.sensitive) {
+        throw new Error(`Refusing to interact with sensitive element "${actInput.elementId}".`);
+      }
+      if (canAxType && axTargetEl && !axTargetEl.sensitive) {
         try {
           const axParams = {
             action: 'ax_set_value',
@@ -715,13 +749,12 @@ export async function runDesktopAgentTask({
           const res = await helper.call('perform_action', axParams, { signal: deadline });
           const durationMs = Math.round(performance.now() - actStart);
           await captureRecordingFrame({ hudText: `Type: ${String(actInput.text ?? '').slice(0, 28)}` });
-          const axTargetEl = latestA11y?.elements?.find(item => item.id === actInput.elementId);
           actionLog.push({ step: stepNum, tool: 'type_text', mode: 'background_ax', targeting: 'a11y_id', durationMs, ...sanitizeActionForTrace(axParams) });
           await trace.record('action', {
             step: stepNum,
             executionMode: 'background_ax',
             targeting: 'a11y_id',
-            ...(axTargetEl ? { elementMeta: compactElementMeta(axTargetEl) } : {}),
+            elementMeta: compactElementMeta(axTargetEl),
             durationMs,
             ...sanitizeActionForTrace(axParams),
             background: true,
@@ -732,13 +765,8 @@ export async function runDesktopAgentTask({
           await trace.record('ax_fallback_physical', { step: stepNum, elementId: actInput.elementId, reason: axErr.message });
         }
       }
-      const focusTargetEl = actInput.elementId
-        ? (latestA11y?.elements?.find(item => item.id === actInput.elementId)
-          || latestOcrElements?.find(item => item.id === actInput.elementId)
-          || null)
-        : null;
-      if (focusTargetEl?.sensitive) {
-        throw new Error(`Refusing to interact with sensitive element "${actInput.elementId}".`);
+      if (actInput.elementId && !focusTargetEl?.center) {
+        throw new Error(`Element "${actInput.elementId}" has no clickable bounds for physical text entry.`);
       }
       const params = { action: 'type_text', text: String(actInput.text ?? '') };
       const res = await runWithMicroBorrow(async () => {
@@ -785,8 +813,9 @@ export async function runDesktopAgentTask({
     }
 
     if (actType === 'scroll') {
-      const pt = (typeof actInput.x === 'number' && typeof actInput.y === 'number' && latestCapture)
-        ? normalizedToLogical(actInput.x, actInput.y, latestCapture.logicalBounds)
+      const viewBounds = latestViewBounds || latestCapture?.logicalBounds;
+      const pt = (typeof actInput.x === 'number' && typeof actInput.y === 'number' && viewBounds)
+        ? normalizedToLogical(actInput.x, actInput.y, viewBounds)
         : {};
       const params = {
         action: 'scroll',
@@ -803,8 +832,9 @@ export async function runDesktopAgentTask({
     }
 
     if (actType === 'drag') {
-      const start = normalizedToLogical(actInput.x, actInput.y, latestCapture.logicalBounds);
-      const end = normalizedToLogical(actInput.endX, actInput.endY, latestCapture.logicalBounds);
+      const viewBounds = latestViewBounds || latestCapture.logicalBounds;
+      const start = normalizedToLogical(actInput.x, actInput.y, viewBounds);
+      const end = normalizedToLogical(actInput.endX, actInput.endY, viewBounds);
       const params = { action: 'drag', x: start.x, y: start.y, endX: end.x, endY: end.y };
       const res = await runWithMicroBorrow(() => helper.call('perform_action', params, { signal: deadline }));
       const durationMs = Math.round(performance.now() - actStart);
@@ -817,7 +847,8 @@ export async function runDesktopAgentTask({
     if (actType === 'drag_path') {
       const rawPts = Array.isArray(actInput.points) ? actInput.points : [];
       if (rawPts.length < 2) throw new Error('drag_path requires at least 2 points.');
-      const pts = rawPts.map(pt => normalizedToLogical(pt.x, pt.y, latestCapture.logicalBounds));
+      const viewBounds = latestViewBounds || latestCapture.logicalBounds;
+      const pts = rawPts.map(pt => normalizedToLogical(pt.x, pt.y, viewBounds));
       const params = {
         action: 'drag_path',
         points: pts,
@@ -826,8 +857,15 @@ export async function runDesktopAgentTask({
       };
       const res = await runWithMicroBorrow(() => helper.call('perform_action', params, { signal: deadline }));
       const durationMs = Math.round(performance.now() - actStart);
-      const lastPt = rawPts[rawPts.length - 1];
-      await captureRecordingFrame({ normX: lastPt.x, normY: lastPt.y, button: 'drag', ring: true, hudText: `Draw Path (${pts.length} pts)` });
+      const fullBounds = latestFullCaptureBounds || viewBounds;
+      const lastLogical = pts[pts.length - 1];
+      const lastNorm = fullBounds
+        ? {
+            x: Math.round(((lastLogical.x - fullBounds.x) / Math.max(1, fullBounds.width)) * 1000),
+            y: Math.round(((lastLogical.y - fullBounds.y) / Math.max(1, fullBounds.height)) * 1000),
+          }
+        : rawPts[rawPts.length - 1];
+      await captureRecordingFrame({ normX: lastNorm.x, normY: lastNorm.y, button: 'drag', ring: true, hudText: `Draw Path (${pts.length} pts)` });
       if (!background) expectedCursor = res.cursor ?? pts[pts.length - 1];
       actionLog.push({ step: stepNum, tool: 'drag_path', targeting: 'raw_coord', durationMs, pointCount: pts.length });
       await trace.record('action', { step: stepNum, action: 'drag_path', targeting: 'raw_coord', durationMs, pointCount: pts.length });
@@ -853,6 +891,7 @@ export async function runDesktopAgentTask({
       const params = { action: 'mouse_move_relative', dx: Math.round(actInput.dx ?? 0), dy: Math.round(actInput.dy ?? 0) };
       const res = await runWithMicroBorrow(() => helper.call('perform_action', params, { signal: deadline }));
       const durationMs = Math.round(performance.now() - actStart);
+      if (!background && res?.cursor) expectedCursor = res.cursor;
       actionLog.push({ step: stepNum, tool: 'mouse_move_relative', targeting: 'none', durationMs, ...params });
       await trace.record('action', { step: stepNum, targeting: 'none', durationMs, ...params });
       return res;
@@ -902,7 +941,8 @@ export async function runDesktopAgentTask({
   };
 
   const finishTask = async ({ completed, blocked = 'none', answer, verifiedBy }) => {
-    deadline.throwIfAborted();
+    // 已通过本地确定性断言验证的结果，不再被临界超时推翻
+    if (!verifiedBy) deadline.throwIfAborted();
     await trace.record('task_finished', { completed, blocked, ...(verifiedBy ? { verifiedBy } : {}) });
     return await finalizeResult({
       completed,
@@ -918,34 +958,31 @@ export async function runDesktopAgentTask({
   };
 
   const runLoop = async () => {
-  if (showIndicator) {
-    await helper.call('overlay_show', {
-      title: 'AAP Computer Use 运行中',
-      detail: `${goal.slice(0, 42)} · Ctrl+Alt+F12 退出`,
-    }, { signal: deadline }).catch(() => {});
-  }
-
   // Preserve existing window order by default: if targetApp already has a visible window,
   // bind its windowId & localized alias without stealing or changing window focus.
   // Only launch targetApp if no visible window exists yet.
   let initialWinSnap = null;
   if (targetApp && !readOnly) {
     const beforeFocus = await helper.call('list_windows', {}, { signal: deadline });
+    for (const alias of resolveDesktopAppCandidates(targetApp, beforeFocus.platform || process.platform)) {
+      if (!allowedApps.some(item => item.toLowerCase() === alias.toLowerCase())) allowedApps.push(alias);
+    }
     const existingMatch = resolveMatchingWindow(beforeFocus);
     if (existingMatch) {
       initialWinSnap = beforeFocus;
       if (effectiveWindowId === undefined) effectiveWindowId = existingMatch.windowId;
-      if (existingMatch.appName && !allowedApps.includes(existingMatch.appName)) {
+      if (existingMatch.appName && !allowedApps.some(item => item.toLowerCase() === existingMatch.appName.toLowerCase())) {
         allowedApps.push(existingMatch.appName);
       }
     } else {
-      const candidates = resolveDesktopAppCandidates(targetApp);
+      const candidates = resolveDesktopAppCandidates(targetApp, beforeFocus.platform || process.platform);
       let focused = false;
       let lastFocusErr = null;
+      onBeforeFirstMutation?.();
       for (const candidate of candidates) {
         try {
           await helper.call('perform_action', { action: 'focus_app', appName: candidate }, { signal: deadline });
-          if (!allowedApps.includes(candidate)) allowedApps.push(candidate);
+          if (!allowedApps.some(item => item.toLowerCase() === candidate.toLowerCase())) allowedApps.push(candidate);
           focused = true;
           break;
         } catch (err) {
@@ -956,7 +993,7 @@ export async function runDesktopAgentTask({
       const afterFocus = await helper.call('list_windows', {}, { signal: deadline });
       initialWinSnap = afterFocus;
       if (afterFocus.focusedApp && afterFocus.focusedApp !== beforeFocus.focusedApp) {
-        if (!allowedApps.includes(afterFocus.focusedApp)) allowedApps.push(afterFocus.focusedApp);
+        if (!allowedApps.some(item => item.toLowerCase() === afterFocus.focusedApp.toLowerCase())) allowedApps.push(afterFocus.focusedApp);
         if (effectiveWindowId === undefined && afterFocus.focusedWindowId) {
           effectiveWindowId = afterFocus.focusedWindowId;
         }
@@ -968,6 +1005,41 @@ export async function runDesktopAgentTask({
   const initialObs = await captureObservation('step-0', targetApp || effectiveWindowId ? 'window' : 'full', true, {
     prefetchedWinSnap: initialWinSnap,
   });
+  const runtimePlatform = initialObs.winSnap?.platform || process.platform;
+  platformCaps = getDesktopPlatformCapabilities(runtimePlatform).capabilities;
+  activeTools = activeTools
+    .filter(t => {
+      if (t.name === 'window_manage' && !platformCaps.windowManage) return false;
+      if (t.name === 'annotate' && !platformCaps.imageAnnotations) return false;
+      if (t.name === 'guide_step' && !platformCaps.liveGuideOverlay) return false;
+      if (t.name === 'clipboard' && !platformCaps.clipboard) return false;
+      return true;
+    })
+    .map(t => {
+      if (t.name === 'wait_for' && !platformCaps.visualWait) {
+        return {
+          ...t,
+          input_schema: {
+            ...t.input_schema,
+            properties: {
+              ...t.input_schema.properties,
+              condition: {
+                ...t.input_schema.properties.condition,
+                enum: ['text_appear', 'text_disappear', 'window_appear', 'window_disappear'],
+              },
+            },
+          },
+        };
+      }
+      return t;
+    });
+  if (showIndicator && platformCaps.overlayAnnotations) {
+    const ovRes = await helper.call('overlay_show', {
+      title: 'AAP Computer Use 运行中',
+      detail: `${goal.slice(0, 42)} · Ctrl+Alt+F12 退出`,
+    }, { signal: deadline }).catch(() => null);
+    if (ovRes?.shown) overlayShownByTask = true;
+  }
   if (recConfig?.mode === 'auto') {
     await startRecordingSession();
     await captureRecordingFrame({ hudText: 'Start' });
@@ -975,7 +1047,10 @@ export async function runDesktopAgentTask({
   // 仅在 Helper 真正执行过鼠标定位动作后再记录 expectedCursor，避免用户在首轮模型思考期间挪动鼠标误触发熔断
   expectedCursor = null;
 
-  const initialGuard = checkWindowGuard(initialObs.winSnap, { targetApp: allowedApps.length ? allowedApps : undefined, targetWindowId });
+  const initialGuard = checkWindowGuard(initialObs.winSnap, {
+    targetApp: allowedApps.length ? allowedApps : undefined,
+    targetWindowId: effectiveWindowId,
+  });
   if (!initialGuard.ok && initialGuard.code === 'SENSITIVE_WINDOW_BLOCKED') {
     await trace.record('blocked', { code: initialGuard.code });
     return await finalizeResult({
@@ -1080,10 +1155,11 @@ export async function runDesktopAgentTask({
         .map(b => b.text)
         .join('\n')
         .trim();
+      await trace.record('task_finished', { completed: false, blocked: 'none', reason: 'no_finish_tool_call' });
       return await finalizeResult({
-        completed: true,
+        completed: false,
         blocked: 'none',
-        answer: textAnswer || 'Task completed.',
+        answer: textAnswer || 'Model stopped without calling finish to confirm completion.',
         steps: stepCount,
         actions: actionLog,
         modelRequests,
@@ -1114,7 +1190,7 @@ export async function runDesktopAgentTask({
         continue;
       }
       stepCount += 1;
-      if (showIndicator) {
+      if (showIndicator && overlayShownByTask) {
         void helper.call('overlay_update', {
           detail: `Step ${stepCount}/${maxSteps}: ${call.name} · Ctrl+Alt+F12 退出`,
         }).catch(() => {});
@@ -1124,14 +1200,14 @@ export async function runDesktopAgentTask({
       const isMutating = !isReadOnlyTool;
 
       // Guard before mutating actions:
-      // - Always block sensitive windows (Keychain / password prompts).
+      // - Always block sensitive windows (Keychain / password prompts) on BOTH focused and target window.
       // - Detect human mouse takeover (>=40px manual cursor movement) and yield immediately.
       // - Do NOT force-require the target window to be focused beforehand so we preserve original window order.
       let preActionWinSnap = null;
       if (isMutating) {
         if (call.name !== 'focus_app') {
           preActionWinSnap = await helper.call('list_windows', {}, { signal: deadline });
-          const guard = checkWindowGuard(preActionWinSnap, {});
+          const guard = checkWindowGuard(preActionWinSnap, { targetWindowId: effectiveWindowId });
           if (!guard.ok && guard.code === 'SENSITIVE_WINDOW_BLOCKED') {
             await trace.record('guard_blocked', { code: guard.code, message: guard.message });
             return await finalizeResult({
@@ -1167,6 +1243,7 @@ export async function runDesktopAgentTask({
             }
           }
         }
+        onBeforeFirstMutation?.();
       }
 
       try {
@@ -1351,7 +1428,7 @@ export async function runDesktopAgentTask({
               action: 'wait_for_settle',
               ...(effectiveWindowId !== undefined ? { windowId: effectiveWindowId } : {}),
               durationMs: settleMs,
-            }, { signal: deadline }).catch(() => null);
+            }, { signal: deadline, timeoutMs: Math.max(20_000, settleMs + 8_000) }).catch(() => null);
             const settleDurationMs = Math.round(performance.now() - settleStart);
             if (settleRes?.note) {
               settleNote = ` (${settleRes.note})`;
@@ -1368,9 +1445,12 @@ export async function runDesktopAgentTask({
           const postObs = await captureObservation(`step-${stepCount}`, targetApp || effectiveWindowId ? 'window' : 'full', true, {
             highDetail: escalateNoChange,
             verifyResult: canVerify ? (a11y, windowId, snap) => windowId === resultWindowId
-              && checkWindowGuard(snap, {}).ok && checks.every(check => matchesResult(a11y, check)) : undefined,
+              && checkSensitiveWindow(snap, { targetWindowId: resultWindowId }).ok && checks.every(check => matchesResult(a11y, check)) : undefined,
             skipCaptureOnMatch: Boolean(localAnswer),
           });
+          if (!background && expectedCursor && postObs?.winSnap?.cursor) {
+            expectedCursor = postObs.winSnap.cursor;
+          }
           if (postObs?.winSnap) {
             const afterA11yCount = postObs.a11y?.elements?.length ?? 0;
             await trace.record('action_effect', {
@@ -1491,13 +1571,16 @@ export async function runDesktopAgentTask({
           let matched = false;
           let visualNote = '';
           if (input.condition === 'visual_change' || input.condition === 'visual_settle') {
+            if (!platformCaps.visualWait) {
+              throw Object.assign(new Error(`wait_for("${input.condition}") is not supported on this platform.`), { code: 'CAPABILITY_UNSUPPORTED' });
+            }
             const vRes = await helper.call('perform_action', {
               action: 'wait_for_visual',
               mode: input.condition === 'visual_change' ? 'change' : 'settle',
               ...(effectiveWindowId !== undefined ? { windowId: effectiveWindowId } : effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
               ...(input.region ? { region: input.region } : {}),
               timeoutMs: maxWait,
-            }, { signal: deadline });
+            }, { signal: deadline, timeoutMs: Math.max(20_000, maxWait + 8_000) });
             visualNote = vRes?.note || '';
             matched = visualNote.includes('visual_changed=') || visualNote.includes('settled=');
           } else {
@@ -1554,10 +1637,13 @@ export async function runDesktopAgentTask({
         }
 
         if (call.name === 'annotate') {
+          if (!platformCaps.imageAnnotations) {
+            throw Object.assign(new Error('annotate is not supported on this platform.'), { code: 'CAPABILITY_UNSUPPORTED' });
+          }
           lastToolWasPlainObserve = false;
           const items = Array.isArray(input.annotations) ? input.annotations : [];
           if (items.length === 0) throw new Error('annotate requires at least one annotation.');
-          const winBounds = latestCapture?.logicalBounds || latestA11y?.windowBounds || { x: 0, y: 0, width: 1280, height: 720 };
+          const winBounds = latestFullCaptureBounds || latestA11y?.windowBounds || latestCapture?.logicalBounds || { x: 0, y: 0, width: 1280, height: 720 };
           const resolved = items.map(item => {
             if (item.box) {
               return { box: item.box, label: item.label, severity: item.severity || 'bug' };
@@ -1586,8 +1672,9 @@ export async function runDesktopAgentTask({
           const withinImage = ({ box: { x, y, width, height } }) =>
             [x, y, width, height].every(Number.isFinite) && x >= 0 && y >= 0 && width > 0 && height > 0
             && x + width <= 1000 && y + height <= 1000;
-          const sameBounds = cap.logicalBounds && latestCapture?.logicalBounds
-            && ['x', 'y', 'width', 'height'].every(key => cap.logicalBounds[key] === latestCapture.logicalBounds[key]);
+          const refFullBounds = latestFullCaptureBounds || latestCapture?.logicalBounds;
+          const sameBounds = cap.logicalBounds && refFullBounds
+            && ['x', 'y', 'width', 'height'].every(key => cap.logicalBounds[key] === refFullBounds[key]);
           const verified = cap.annotationCount === resolved.length && sameBounds && !input.region && resolved.every(withinImage);
           const entry = { path: cap.path, count: resolved.length, labels: resolved.map(r => r.label) };
           annotatedShots.push(entry);
@@ -1612,10 +1699,13 @@ export async function runDesktopAgentTask({
         }
 
         if (call.name === 'guide_step') {
+          if (!platformCaps.liveGuideOverlay) {
+            throw Object.assign(new Error('guide_step is not supported on this platform.'), { code: 'CAPABILITY_UNSUPPORTED' });
+          }
           lastToolWasPlainObserve = false;
           const items = Array.isArray(input.markers) ? input.markers : [];
           if (items.length === 0) throw new Error('guide_step requires at least one marker.');
-          const refBounds = latestCapture?.logicalBounds || latestA11y?.windowBounds || { x: 0, y: 0, width: 1280, height: 720 };
+          const refBounds = latestFullCaptureBounds || latestA11y?.windowBounds || latestCapture?.logicalBounds || { x: 0, y: 0, width: 1280, height: 720 };
           const resolvedMarkers = items.map((m, i) => {
             let box = m.box;
             if (!box && m.elementId) {
@@ -1659,6 +1749,7 @@ export async function runDesktopAgentTask({
               userNextWaiters.add(nextFn);
               deadline.addEventListener('abort', onWaitAbort, { once: true });
             });
+            let visualAbort = null;
             try {
               if (waitMode === 'manual') {
                 const timerP = new Promise(resolve => {
@@ -1668,14 +1759,19 @@ export async function runDesktopAgentTask({
                 const res = await Promise.race([nextPromise, timerP]);
                 advanceReason = res.reason;
               } else {
+                visualAbort = new AbortController();
+                const visualSignal = AbortSignal.any([deadline, visualAbort.signal]);
                 const visualP = helper.call('perform_action', {
                   action: 'wait_for_visual',
                   mode: 'change',
                   ...(effectiveWindowId !== undefined ? { windowId: effectiveWindowId } : effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
                   timeoutMs: maxWait,
-                }, { signal: deadline }).then(r => ({ reason: r?.note || 'visual_change' })).catch(() => ({ reason: 'visual_error' }));
+                }, { signal: visualSignal, timeoutMs: Math.max(20_000, maxWait + 8_000) })
+                  .then(r => ({ reason: r?.note || 'visual_change', visualDone: true }))
+                  .catch(() => ({ reason: 'visual_error', visualDone: true }));
                 const res = await Promise.race([nextPromise, visualP]);
                 advanceReason = res.reason;
+                if (!res.visualDone) visualAbort.abort();
               }
             } finally {
               if (manualTimer) clearTimeout(manualTimer);
@@ -1743,6 +1839,9 @@ export async function runDesktopAgentTask({
         }
 
         if (call.name === 'window_manage') {
+          if (!platformCaps.windowManage) {
+            throw Object.assign(new Error('window_manage is not supported on this platform.'), { code: 'CAPABILITY_UNSUPPORTED' });
+          }
           lastToolWasPlainObserve = false;
           const actStart = performance.now();
           const mapAction = {
@@ -1794,11 +1893,48 @@ export async function runDesktopAgentTask({
         await narrateAction(call.name, input, stepCount);
         if (call.name === 'focus_app') {
           const focusStart = performance.now();
-          const params = { action: 'focus_app', appName: input.appName };
-          await helper.call('perform_action', params, { signal: deadline });
+          const curPlatform = latestWinSnap?.platform || process.platform;
+          const candidates = resolveDesktopAppCandidates(input.appName, curPlatform);
+          if (targetApp || targetWindowId !== undefined) {
+            const pinnedWin = targetWindowId !== undefined
+              ? latestWinSnap?.windows?.find(w => w.windowId === targetWindowId)
+              : null;
+            const scopeApps = [
+              ...allowedApps,
+              ...(pinnedWin?.appName ? resolveDesktopAppCandidates(pinnedWin.appName, curPlatform) : []),
+            ];
+            const inScope = scopeApps.length > 0 && candidates.some(cand =>
+              scopeApps.some(allowed => matchesAppName(cand, allowed) || matchesAppName(allowed, cand)),
+            );
+            if (!inScope) {
+              throw Object.assign(
+                new Error(`Refusing to focus "${input.appName}" outside restricted target scope (${targetApp || `windowId=${targetWindowId}`}).`),
+                { code: 'SCOPE_VIOLATION' },
+              );
+            }
+          }
+          let focusedCandidate = input.appName;
+          let lastFocusErr = null;
+          let focusedOk = false;
+          for (const cand of candidates.length ? candidates : [input.appName]) {
+            try {
+              await helper.call('perform_action', { action: 'focus_app', appName: cand }, { signal: deadline });
+              focusedCandidate = cand;
+              focusedOk = true;
+              break;
+            } catch (focusErr) {
+              if (isElevatedFocusLockError(focusErr)) throw focusErr;
+              lastFocusErr = focusErr;
+            }
+          }
+          if (!focusedOk && lastFocusErr) throw lastFocusErr;
+          if (targetWindowId === undefined) {
+            effectiveWindowId = undefined;
+            ownedWindowAnchorId = undefined;
+          }
           const durationMs = Math.round(performance.now() - focusStart);
-          actionLog.push({ step: stepCount, tool: 'focus_app', targeting: 'none', durationMs, appName: input.appName });
-          await trace.record('action', { step: stepCount, targeting: 'none', durationMs, ...params });
+          actionLog.push({ step: stepCount, tool: 'focus_app', targeting: 'none', durationMs, appName: focusedCandidate });
+          await trace.record('action', { step: stepCount, action: 'focus_app', targeting: 'none', durationMs, appName: focusedCandidate });
         } else {
           await executeSingleAction(call.name, input, stepCount, null, preActionWinSnap);
         }
@@ -1945,10 +2081,13 @@ export async function runDesktopAgentTask({
     throw err;
   } finally {
     unsubscribeEvents();
-    if (guideMode !== 'off') {
+    if (recState?.framesDir) {
+      await rm(recState.framesDir, { recursive: true, force: true }).catch(() => {});
+    }
+    if (guideMode !== 'off' && platformCaps?.liveGuideOverlay) {
       await helper.call('guide_clear').catch(() => {});
     }
-    if (showIndicator) {
+    if (overlayShownByTask) {
       await helper.call('overlay_hide').catch(() => {});
     }
   }

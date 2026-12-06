@@ -112,18 +112,24 @@ test('guardrail rejects oversized product SKILL.md, third-party imports in mcp/s
     assert.match(skillBlocked.output, /超过外挂简洁性红线/);
     await writeFile(skillPath, originalSkill, 'utf8');
 
-    const badShared = join(folder, 'mcp', 'shared', 'bad.mjs');
-    await writeFile(badShared, "import fastify from 'fastify';\nexport default fastify;\n", 'utf8');
+    const badSharedSub = join(folder, 'mcp', 'shared', 'nested', 'bad.mjs');
+    await mkdir(join(folder, 'mcp', 'shared', 'nested'), { recursive: true });
+    await writeFile(badSharedSub, "import fastify from 'fastify';\nexport default fastify;\n", 'utf8');
     const sharedBlocked = await runHarness(folder);
     assert.notEqual(sharedBlocked.code, 0);
     assert.match(sharedBlocked.output, /违规引入第三方依赖/);
-    await rm(badShared, { force: true });
+    await rm(join(folder, 'mcp', 'shared', 'nested'), { recursive: true, force: true });
 
     const kernelPath = join(folder, 'mcp', 'shared', 'state-kernel.mjs');
     const origKernel = await readFile(kernelPath, 'utf8');
+    // 注释里的 CREATE TABLE 不应误报
+    await writeFile(kernelPath, `${origKernel}\n// CREATE TABLE IF NOT EXISTS comment_only (id TEXT);\n`, 'utf8');
+    const commentPass = await runHarness(folder);
+    assert.equal(commentPass.code, 0, commentPass.output);
+    // 真实 CREATE [TEMP] TABLE 超出 5 表红线必须拦截
     await writeFile(
       kernelPath,
-      `${origKernel}\n// CREATE TABLE IF NOT EXISTS extra_1 (id TEXT);\n// CREATE TABLE IF NOT EXISTS extra_2 (id TEXT);\n`,
+      `${origKernel}\nconst EXTRA_DDL = \`CREATE TABLE extra_1 (id TEXT); CREATE TEMP TABLE extra_2 (id TEXT);\`;\n`,
       'utf8',
     );
     const tableBlocked = await runHarness(folder);
@@ -166,6 +172,21 @@ test('guardrail rejects benchmark site or task-ID hardcoding in production MCP r
     assert.notEqual(idBlocked.code, 0, idBlocked.output);
     assert.match(idBlocked.output, /触发反过拟合红线/);
     await rm(badTaskIdFile, { force: true });
+
+    // 覆盖 .cs 与 src/cli/.ts 以及 Computer Use 靶场与泛化 frontend-qa-waveN 红线
+    const badCs = join(folder, 'mcp', 'computer_use', 'helper-win', 'Overfit.cs');
+    await writeFile(badCs, 'class X { string s = "AapBenchmarkFixture"; }\n', 'utf8');
+    const csBlocked = await runHarness(folder);
+    assert.notEqual(csBlocked.code, 0, csBlocked.output);
+    assert.match(csBlocked.output, /触发反过拟合红线/);
+    await rm(badCs, { force: true });
+
+    const badCli = join(folder, 'src', 'cli', 'overfit-wave.ts');
+    await writeFile(badCli, 'export const tag = "frontend-qa-wave9-tasks";\n', 'utf8');
+    const cliBlocked = await runHarness(folder);
+    assert.notEqual(cliBlocked.code, 0, cliBlocked.output);
+    assert.match(cliBlocked.output, /触发反过拟合红线/);
+    await rm(badCli, { force: true });
 
     const restored = await runHarness(folder);
     assert.equal(restored.code, 0, restored.output);

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { appendFile, copyFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
+import { appendFile, mkdir, open, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 
@@ -20,18 +20,8 @@ async function renameWithWinRetry(src, dest, maxAttempts = 5) {
   }
 }
 
-/**
- * 统一原子写盘原语：
- * tmp(wx, 0o600) → write → fsync → rename（含 Windows 重试）；
- * 若 backupLastGood=true，在覆写已存在文件前保留 <file>.last-good，用于损坏自愈。
- */
-export async function atomicWriteText(targetPath, content, { backupLastGood = false, mode = 0o600 } = {}) {
-  const abs = path.resolve(targetPath);
+async function writeAtomicRaw(abs, content, mode = 0o600) {
   const dir = path.dirname(abs);
-  await mkdir(dir, { recursive: true });
-  if (backupLastGood) {
-    await copyFile(abs, `${abs}.last-good`).catch(() => {});
-  }
   const tmp = path.join(dir, `.${path.basename(abs)}.tmp.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`);
   const fh = await open(tmp, 'wx', mode);
   try {
@@ -48,9 +38,39 @@ export async function atomicWriteText(targetPath, content, { backupLastGood = fa
   }
 }
 
-export async function atomicWriteJson(targetPath, data, { backupLastGood = true, pretty = true } = {}) {
+/**
+ * 统一原子写盘原语：
+ * tmp(wx, 0o600) → write → fsync → rename（含 Windows 重试）；
+ * 若 backupLastGood=true，在覆写已存在文件前原子更新 <file>.last-good（通过可选 validateBackup 避免损坏源覆盖完好备份）。
+ */
+export async function atomicWriteText(targetPath, content, { backupLastGood = false, mode = 0o600, validateBackup } = {}) {
+  const abs = path.resolve(targetPath);
+  const dir = path.dirname(abs);
+  await mkdir(dir, { recursive: true });
+  if (backupLastGood) {
+    const existingRaw = await readFile(abs, 'utf8').catch(() => null);
+    if (existingRaw !== null) {
+      let valid = true;
+      if (typeof validateBackup === 'function') {
+        try { valid = Boolean(validateBackup(existingRaw)); } catch { valid = false; }
+      }
+      if (valid) {
+        await writeAtomicRaw(`${abs}.last-good`, existingRaw, mode).catch(() => {});
+      }
+    }
+  }
+  await writeAtomicRaw(abs, content, mode);
+}
+
+export async function atomicWriteJson(targetPath, data, { backupLastGood = true, pretty = true, validateBackup } = {}) {
   const text = pretty ? `${JSON.stringify(data, null, 2)}\n` : `${JSON.stringify(data)}\n`;
-  await atomicWriteText(targetPath, text, { backupLastGood });
+  const jsonValidator = typeof validateBackup === 'function'
+    ? validateBackup
+    : raw => {
+        const parsed = JSON.parse(raw);
+        return Boolean(parsed && typeof parsed === 'object');
+      };
+  await atomicWriteText(targetPath, text, { backupLastGood, validateBackup: jsonValidator });
 }
 
 /**
@@ -135,7 +155,13 @@ export async function readVersionedJson(filePath, {
         try {
           const recovered = parseAndCheck(backupRaw);
           if (recovered.ok) {
+            if (quarantineOnCorrupt) {
+              await atomicWriteText(abs, backupRaw, { backupLastGood: false }).catch(() => {});
+            }
             return { ...recovered, recoveredFromLastGood: true, quarantinedPath };
+          }
+          if (recovered.code === 'SCHEMA_TOO_NEW') {
+            return { ...recovered, quarantinedPath };
           }
         } catch {}
       }
@@ -149,18 +175,39 @@ export async function readVersionedJson(filePath, {
   }
 }
 
+function isPlainObject(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function deepMergePreserving(baseObj, patchObj) {
+  const out = { ...baseObj };
+  if (!isPlainObject(patchObj)) return out;
+  for (const [key, val] of Object.entries(patchObj)) {
+    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    if (isPlainObject(val) && isPlainObject(out[key])) {
+      out[key] = deepMergePreserving(out[key], val);
+    } else {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
 /**
- * 保留未知字段与高版本号的合并写回辅助：
+ * 保留未知字段（含嵌套普通对象未知键）与高版本号的合并写回辅助：
  * 在 N+1 回滚到 N 时，绝不把高版本 schemaVersion 降级，也不抹杀未知字段。
  */
-export function mergePreservingEnvelope(existingRaw, patch, { currentSchemaVersion = 1, minReaderVersion = 1 } = {}) {
-  const base = existingRaw && typeof existingRaw === 'object' && !Array.isArray(existingRaw) ? existingRaw : {};
-  const existingSchema = typeof base.schemaVersion === 'number' ? base.schemaVersion : currentSchemaVersion;
+export function mergePreservingEnvelope(existingRaw, patch, { currentSchemaVersion, schemaVersion, minReaderVersion = 1 } = {}) {
+  const targetSchema = currentSchemaVersion ?? schemaVersion ?? 1;
+  const base = isPlainObject(existingRaw) ? existingRaw : {};
+  const existingSchema = typeof base.schemaVersion === 'number' ? base.schemaVersion : targetSchema;
   const existingMin = typeof base.minReaderVersion === 'number' ? base.minReaderVersion : minReaderVersion;
+  const merged = deepMergePreserving(base, isPlainObject(patch) ? patch : {});
   return {
-    ...base,
-    ...patch,
-    schemaVersion: Math.max(existingSchema, currentSchemaVersion),
+    ...merged,
+    schemaVersion: Math.max(existingSchema, targetSchema),
     minReaderVersion: Math.max(existingMin, minReaderVersion),
   };
 }

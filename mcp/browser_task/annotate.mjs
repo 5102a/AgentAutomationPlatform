@@ -72,8 +72,10 @@ export function renderAnnotationsInPage(payload) {
         const fr = evalInDoc(doc, im[1]);
         try { return fr?.contentDocument ? evalInDoc(fr.contentDocument, im[2]) : null; } catch { return null; }
       }
-      if (!xp.includes('//')) return evalStep(doc, xp);
-      const segs = xp.split('//');
+      // 仅对非首位的 `//` 视作 Stagehand Open Shadow DOM 边界，兼容标准 `//button[...]` 后代 XPath
+      const shadowHopIdx = xp.indexOf('//', 1);
+      if (shadowHopIdx === -1) return evalStep(doc, xp);
+      const segs = [xp.slice(0, shadowHopIdx), ...xp.slice(shadowHopIdx + 2).split('//')];
       let cur = evalStep(doc, segs[0]);
       for (let k = 1; k < segs.length && cur; k++) {
         const host = cur.nodeType === 3 ? cur.parentElement : cur;
@@ -85,30 +87,80 @@ export function renderAnnotationsInPage(payload) {
     try { return evalInDoc(document, rawPath); } catch { return null; }
   };
 
+  const queryDeepFirst = (rootNode, sel) => {
+    const parts = String(sel || '').split(/\s*>>>\s*/).map(s => s.trim()).filter(Boolean);
+    if (!parts.length || !rootNode) return null;
+    if (parts.length > 1) {
+      let roots = [rootNode];
+      for (let idx = 0; idx < parts.length; idx += 1) {
+        const next = [];
+        for (const r of roots) {
+          let matches = [];
+          try { matches = Array.from(r.querySelectorAll(parts[idx])); } catch {}
+          for (const el of matches) {
+            if (idx === parts.length - 1) return el;
+            if (el.shadowRoot) next.push(el.shadowRoot);
+            else if (String(el.tagName || '').toLowerCase() === 'iframe') {
+              try { if (el.contentDocument) next.push(el.contentDocument); } catch {}
+            }
+          }
+        }
+        roots = next;
+        if (!roots.length) break;
+      }
+      return null;
+    }
+    try {
+      const direct = rootNode.querySelector(parts[0]);
+      if (direct) return direct;
+    } catch { return null; }
+    const queue = [rootNode];
+    while (queue.length > 0) {
+      const cur = queue.shift();
+      let all = [];
+      try { all = Array.from(cur.querySelectorAll('*')); } catch {}
+      for (const el of all) {
+        if (el.shadowRoot) {
+          try {
+            const hit = el.shadowRoot.querySelector(parts[0]);
+            if (hit) return hit;
+          } catch {}
+          queue.push(el.shadowRoot);
+        }
+      }
+    }
+    return null;
+  };
+
+  const getElementTopRect = el => {
+    if (!el || el.nodeType !== 1 || typeof el.getBoundingClientRect !== 'function') return null;
+    const r = el.getBoundingClientRect();
+    if (!r || r.width <= 0 || r.height <= 0) return null;
+    let offsetX = 0;
+    let offsetY = 0;
+    try {
+      let curWin = (el.ownerDocument || document).defaultView;
+      while (curWin && curWin !== window && curWin.frameElement) {
+        const fr = curWin.frameElement.getBoundingClientRect();
+        offsetX += fr.left;
+        offsetY += fr.top;
+        curWin = curWin.parent;
+      }
+    } catch {}
+    return { x: r.left + offsetX + sx, y: r.top + offsetY + sy, width: r.width, height: r.height };
+  };
+
   const resolvedTargets = [];
   for (let i = 0; i < items.length; i++) {
     const item = items[i];
     let rect = null;
     if (item.xpath) {
       const node = resolveDeepXPath(item.xpath);
-      const el = node instanceof Element ? node : node?.parentElement;
-      if (el instanceof Element) {
-        const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-          rect = { x: r.left + sx, y: r.top + sy, width: r.width, height: r.height };
-        }
-      }
+      const el = node?.nodeType === 1 ? node : (node?.parentElement?.nodeType === 1 ? node.parentElement : null);
+      if (el) rect = getElementTopRect(el);
     } else if (item.selector) {
-      let el = null;
-      try {
-        el = document.querySelector(item.selector);
-      } catch {}
-      if (el instanceof Element) {
-        const r = el.getBoundingClientRect();
-        if (r.width > 0 && r.height > 0) {
-          rect = { x: r.left + sx, y: r.top + sy, width: r.width, height: r.height };
-        }
-      }
+      const el = queryDeepFirst(document, item.selector);
+      if (el?.nodeType === 1) rect = getElementTopRect(el);
     } else if (item.box) {
       rect = { x: item.box.x + sx, y: item.box.y + sy, width: item.box.width, height: item.box.height };
     }

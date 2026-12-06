@@ -59,7 +59,7 @@ aap update rollback [--to <release>] [--json]
 aap recipe list [--domain browser|desktop] [--origin <url|app>] [--all] [--json]
 aap recipe show <name> [--json]
 aap recipe save <name> --domain browser|desktop --steps '<JSON数组>' [--description <说明>] [--json]
-aap recipe compile-from-trace <traceId> --name <name> [--domain desktop|browser] [--merge] [--json]
+aap recipe compile-from-trace <traceId> [--name <name>] [--domain desktop|browser] [--merge] [--dry-run] [--json]
 aap recipe prune [--dry-run] [--json]
 aap recipe remove <name> [--json]
 aap recipe policies [--domain browser|desktop] [--json]
@@ -75,7 +75,7 @@ aap recipe policy-mode [standard|strict] [--json]
 ```text
 aap trace list [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--status ok|failed|blocked] [--operation <id>] [--recipe <name>] [--anomaly <tag>] [--limit N] [--json]
 aap trace show <traceId> [--source all|hub|browser|desktop] [--tree] [--events] [--limit N] [--json]
-aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--compare <vA>..<vB>] [--json]
+aap trace analyze [--source all|hub|browser|desktop] [--aap-version <ver>] [--tool <name>] [--by-version] [--days N] [--since <Nh|Nd>] [--include-localhost] [--compare <vA>..<vB>] [--json]
 aap trace runtime [--component <name>] [--kind <name>] [--limit N] [--json]
 ```
 

@@ -4,13 +4,27 @@ import path from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { z } from 'zod';
 import { extractInteractiveMapInPage } from './browser-interactive-map.mjs';
-import { sanitizeProbeOutput } from './browser-readonly-probe.mjs';
+import {
+  QUERY_ALL_DEEP_HELPER_SOURCE,
+  compileSafeUserScript,
+  evaluateExpressionWithTimeout,
+  sanitizeProbeOutput,
+} from './browser-readonly-probe.mjs';
 import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
+import { isAllowedPageUrl } from './session-routing.mjs';
 import { browserTargetIdentity } from './stagehand/facade/target-identity.js';
 
 const selector = z.string().trim().min(1).max(300);
 const frameSelector = z.string().trim().min(1).max(300).optional();
 const timeoutMs = z.number().int().min(100).max(20_000);
+const httpUrlSchema = z.string().trim().min(1).max(2048).refine(raw => {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}, { message: 'Requires a valid http(s) URL.' });
 
 export const semanticTargetSchema = z.strictObject({
   role: z.string().trim().min(1).max(60).optional(),
@@ -70,7 +84,9 @@ const checkStep = z.strictObject({
 
 const pressStep = z.strictObject({
   op: z.literal('press'),
-  key: z.string().trim().min(1).max(40),
+  key: z.string().min(1).max(40).refine(k => k === ' ' || k.trim().length > 0, {
+    message: 'press step requires a non-empty key.',
+  }),
   selector: selector.optional(),
   target: semanticTargetSchema.optional(),
   frame: frameSelector,
@@ -119,14 +135,7 @@ const waitStep = z.strictObject({
 
 const gotoStep = z.strictObject({
   op: z.literal('goto'),
-  url: z.string().trim().min(1).max(2048).refine(raw => {
-    try {
-      const u = new URL(raw);
-      return u.protocol === 'http:' || u.protocol === 'https:';
-    } catch {
-      return false;
-    }
-  }, { message: 'goto step requires a valid http(s) URL.' }),
+  url: httpUrlSchema,
   waitUntil: z.enum(['load', 'domcontentloaded']).optional(),
 });
 
@@ -160,12 +169,12 @@ const tabStep = z.strictObject({
   op: z.literal('tab'),
   action: z.enum(['list', 'open', 'switch']),
   tabId: z.number().int().positive().optional(),
-  url: z.string().trim().min(1).max(2048).optional(),
+  url: httpUrlSchema.optional(),
 }).refine(
   s => (s.action === 'list')
     || (s.action === 'open' && Boolean(s.url))
     || (s.action === 'switch' && Number.isInteger(s.tabId)),
-  { message: 'tab step requires url for action="open" or tabId for action="switch".' },
+  { message: 'tab step requires http(s) url for action="open" or tabId for action="switch".' },
 );
 
 const evalActionStep = z.strictObject({
@@ -240,22 +249,25 @@ export function isMutatingBrowserBatchSteps(steps) {
 }
 
 function isOriginAllowed(urlStr, origin, allowCrossOrigin, allowedOrigins) {
-  let targetOrigin;
+  let parsed;
   try {
-    targetOrigin = new URL(urlStr).origin;
+    parsed = new URL(urlStr);
   } catch {
     return false;
   }
-  if (!allowCrossOrigin) return targetOrigin === origin;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+  if (!allowCrossOrigin) return parsed.origin === origin;
   if (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0) return true;
-  return allowedOrigins.includes('*') || allowedOrigins.includes(targetOrigin);
+  return isAllowedPageUrl(parsed.href, allowedOrigins);
 }
 
 const FORBIDDEN_EVAL_ACTION_PATTERNS = [
   { re: /\bdocument\s*\.\s*cookie\b/i, reason: 'document.cookie access is forbidden in eval_action.' },
   { re: /\b(?:localStorage|sessionStorage|indexedDB)\b/i, reason: 'Direct storage token access is forbidden in eval_action.' },
   { re: /\bwindow\s*\.\s*open\b/, reason: 'window.open is forbidden in eval_action (use tab step instead).' },
-  { re: /\blocation\s*\.\s*(?:assign|replace)\b/, reason: 'Cross-origin redirects via location.assign/replace are forbidden in eval_action (use goto step).' },
+  { re: /\blocation\s*\.\s*(?:assign|replace|reload)\b/, reason: 'Navigation via location.assign/replace/reload is forbidden in eval_action (use goto step).' },
+  { re: /\b(?:window|top|parent|self|document|globalThis)?\s*\.?\s*location\s*(?:\.\s*href)?\s*=(?!=)/, reason: 'Direct location assignment is forbidden in eval_action (use goto step).' },
+  { re: /\b(?:eval|Function)\s*\(/, reason: 'Nested dynamic code evaluation is forbidden in eval_action.' },
 ];
 
 export function validateEvalActionCode(code) {
@@ -272,42 +284,9 @@ export function validateEvalActionCode(code) {
 
 function buildEvalActionExpression(code, { frame = '' } = {}) {
   const cleanSource = validateEvalActionCode(code);
-  const wrappedUser = /^(?:async\s+)?(?:\([^)]*\)|[A-Za-z_$][A-Za-z0-9_$]*)\s*=>|^(?:async\s+)?function\b/.test(cleanSource)
-    ? `(${cleanSource})`
-    : `((helpers) => {\n${cleanSource}\n})`;
+  const compiled = compileSafeUserScript(cleanSource, { errorCode: 'BATCH_EVAL_INVALID', autoReturnLastExpr: false });
   return `(async () => {
-    const _splitDeep = sel => String(sel || '').split(/\\s*>>>\\s*/).map(s => s.trim()).filter(Boolean);
-    const _queryAllInRoot = (root, sel, limit = 100) => {
-      const parts = _splitDeep(sel);
-      if (!parts.length) return [];
-      const out = [];
-      const seen = new Set();
-      const push = el => { if (el && !seen.has(el) && out.length < limit) { seen.add(el); out.push(el); } };
-      if (parts.length > 1) {
-        let roots = [root];
-        for (let i = 0; i < parts.length; i++) {
-          const next = [];
-          for (const r of roots) {
-            let matches = [];
-            try { matches = Array.from(r.querySelectorAll(parts[i])); } catch {}
-            for (const el of matches) {
-              if (i === parts.length - 1) push(el);
-              else if (el.shadowRoot) next.push(el.shadowRoot);
-            }
-          }
-          roots = next;
-          if (!roots.length) break;
-        }
-        return out;
-      }
-      const walk = node => {
-        if (!node || out.length >= limit) return;
-        try { for (const el of node.querySelectorAll(parts[0])) { push(el); if (out.length >= limit) return; } } catch {}
-        try { for (const el of node.querySelectorAll('*')) { if (el.shadowRoot) walk(el.shadowRoot); if (out.length >= limit) return; } } catch {}
-      };
-      walk(root);
-      return out;
-    };
+    ${QUERY_ALL_DEEP_HELPER_SOURCE}
     let targetDoc = globalThis.document;
     const requestedFrame = ${JSON.stringify(String(frame || ''))};
     if (requestedFrame) {
@@ -323,9 +302,18 @@ function buildEvalActionExpression(code, { frame = '' } = {}) {
     const safeDoc = new Proxy(targetDoc, {
       get(target, prop) {
         if (prop === 'cookie') return '';
+        if (prop === 'defaultView') return undefined;
         const val = Reflect.get(target, prop, target);
         return typeof val === 'function' ? val.bind(target) : val;
       },
+    });
+    const _rawLoc = targetDoc.location || globalThis.location || {};
+    const safeLocation = Object.freeze({
+      href: String(_rawLoc.href || ''),
+      origin: String(_rawLoc.origin || ''),
+      pathname: String(_rawLoc.pathname || ''),
+      search: String(_rawLoc.search || ''),
+      hash: String(_rawLoc.hash || ''),
     });
     const helpers = Object.freeze({
       doc: safeDoc,
@@ -333,62 +321,49 @@ function buildEvalActionExpression(code, { frame = '' } = {}) {
       queryAllDeep: (sel, limit = 100) => _queryAllInRoot(targetDoc, sel, Math.max(1, Math.min(200, Number(limit) || 100))),
       text: el => String(el?.innerText ?? el?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
     });
-    const __run = (function(document, localStorage, sessionStorage, indexedDB, open) {
+    const __run = (async function(
+      document, window, globalThis, self, top, parent, frames, location, Function,
+      localStorage, sessionStorage, indexedDB, open,
+    ) {
       'use strict';
-      const userFn = ${wrappedUser};
-      return userFn(helpers);
+      const __userRunner = ${compiled.wrapped};
+      const __userVal = await __userRunner(helpers);
+      return typeof __userVal === 'function' ? await __userVal(helpers) : __userVal;
     });
-    return await __run(safeDoc, undefined, undefined, undefined, () => { throw new Error('BATCH_EVAL_BLOCKED: window.open is forbidden.'); });
+    return await __run(
+      safeDoc,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      safeLocation,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      () => { throw new Error('BATCH_EVAL_BLOCKED: window.open is forbidden.'); },
+    );
   })()`;
 }
 
 function buildUploadLocatorExpression({ selector: sel, target, frame }) {
   return `(() => {
-    const _splitDeep = s => String(s || '').split(/\\s*>>>\\s*/).map(x => x.trim()).filter(Boolean);
-    const _queryAll = (root, s) => {
-      const parts = _splitDeep(s);
-      if (!parts.length) return [];
-      const out = [];
-      const seen = new Set();
-      const push = el => { if (el && !seen.has(el)) { seen.add(el); out.push(el); } };
-      if (parts.length > 1) {
-        let roots = [root];
-        for (let i = 0; i < parts.length; i++) {
-          const next = [];
-          for (const r of roots) {
-            let matches = [];
-            try { matches = Array.from(r.querySelectorAll(parts[i])); } catch {}
-            for (const el of matches) {
-              if (i === parts.length - 1) push(el);
-              else if (el.shadowRoot) next.push(el.shadowRoot);
-            }
-          }
-          roots = next;
-          if (!roots.length) break;
-        }
-        return out;
-      }
-      const walk = node => {
-        if (!node) return;
-        try { for (const el of node.querySelectorAll(parts[0])) push(el); } catch {}
-        try { for (const el of node.querySelectorAll('*')) { if (el.shadowRoot) walk(el.shadowRoot); } } catch {}
-      };
-      walk(root);
-      return out;
-    };
+    ${QUERY_ALL_DEEP_HELPER_SOURCE}
     let doc = document;
     const fSel = ${JSON.stringify(String(frame || ''))};
     if (fSel) {
-      const f = _queryAll(document, fSel)[0];
+      const f = _queryAllInRoot(document, fSel, 1)[0];
       if (!f || !f.contentDocument) return null;
       doc = f.contentDocument;
     }
     const selStr = ${JSON.stringify(String(sel || ''))};
-    let el = selStr ? _queryAll(doc, selStr)[0] : null;
+    let el = selStr ? _queryAllInRoot(doc, selStr, 1)[0] : null;
     if (!el && ${JSON.stringify(Boolean(target))}) {
       const t = ${JSON.stringify(target || null)};
       const norm = v => String(v || '').replace(/\\s+/g, ' ').trim().toLowerCase();
-      const inputs = _queryAll(doc, 'input[type="file"]');
+      const inputs = _queryAllInRoot(doc, 'input[type="file"]', 50);
       el = inputs.find(inp => {
         const lbl = Array.from(inp.labels || []).map(l => l.textContent).join(' ');
         const hay = norm((inp.getAttribute('aria-label') || '') + ' ' + lbl + ' ' + (inp.getAttribute('name') || ''));
@@ -398,7 +373,7 @@ function buildUploadLocatorExpression({ selector: sel, target, frame }) {
     }
     if (!el) return null;
     if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file') return el;
-    const nested = _queryAll(el, 'input[type="file"]')[0];
+    const nested = _queryAllInRoot(el, 'input[type="file"]', 1)[0];
     return nested || null;
   })()`;
 }
@@ -409,12 +384,29 @@ function buildUploadLocatorExpression({ selector: sel, target, frame }) {
  */
 function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOrigins = null }) {
   const originAllowed = rawUrl => {
-    let targetOrigin;
-    try { targetOrigin = new URL(rawUrl, location.href).origin; }
+    let parsed;
+    try { parsed = new URL(rawUrl, location.href); }
     catch { return false; }
-    if (!allowCrossOrigin) return targetOrigin === origin;
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false;
+    if (!allowCrossOrigin) return parsed.origin === origin;
     if (!Array.isArray(allowedOrigins) || allowedOrigins.length === 0) return true;
-    return allowedOrigins.includes('*') || allowedOrigins.includes(targetOrigin);
+    if (allowedOrigins.includes('*') || allowedOrigins.includes(parsed.origin)) return true;
+    const host = parsed.hostname.toLowerCase();
+    for (const entry of allowedOrigins) {
+      const raw = String(entry ?? '').trim();
+      const wc = /^(?:(https?):\/\/)?\*\.([a-z0-9.-]+)(?::(\d+))?$/i.exec(raw);
+      if (wc) {
+        if (wc[1] && parsed.protocol !== `${wc[1].toLowerCase()}:`) continue;
+        if (wc[3] && parsed.port !== wc[3]) continue;
+        const rootHost = wc[2].toLowerCase();
+        if (host === rootHost || host.endsWith(`.${rootHost}`)) return true;
+      } else {
+        try {
+          if (new URL(raw.includes('://') ? raw : `https://${raw}`).origin === parsed.origin) return true;
+        } catch {}
+      }
+    }
+    return false;
   };
 
   if (!originAllowed(location.href)) return { status: 'outside' };
@@ -558,9 +550,11 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     return `[${i + 1}] ${tag}${id}${name}${text ? ` "${text}"` : ''}`;
   });
 
+  const INTERACTIVE_SEMANTIC_SEL = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[contenteditable=""],[draggable="true"],[role="button"],[role="link"],[role="textbox"],[role="searchbox"],[role="combobox"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="option"],[role="slider"],[role="spinbutton"]';
+  const ALL_SEMANTIC_SEL = `${INTERACTIVE_SEMANTIC_SEL},[role],label,h1,h2,h3,h4,p,span,div,li,td,th,output`;
+
   const resolveBySemantic = target => {
-    const query = 'a[href],button,input:not([type="hidden"]),textarea,select,[contenteditable="true"],[contenteditable=""],[draggable="true"],[role],label,h1,h2,h3,h4,p,span,div,li,td,th,output';
-    const qRes = queryAllDeep(targetDoc, query, { pierceAlways: true });
+    const qRes = queryAllDeep(targetDoc, ALL_SEMANTIC_SEL, { pierceAlways: true });
     const candidates = qRes.nodes;
     const exact = Boolean(target.exact);
     const wantedRole = target.role ? target.role.toLowerCase() : null;
@@ -581,9 +575,18 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
       if (target.label && !textMatches(label || ariaLabel, target.label, exact)) continue;
       if (target.placeholder && !textMatches(placeholder, target.placeholder, exact)) continue;
       matched.push(el);
-      if (matched.length > 8) break;
+      if (matched.length >= 500) break;
     }
-    const filtered = matched.filter(el => !matched.some(other => other !== el && el.contains(other)));
+    // 先剔除包含子匹配节点的祖先容器（避免深层嵌套 div 挤占名额或误报歧义）
+    let filtered = matched.filter(el => !matched.some(other => other !== el && el.contains(other)));
+    if (filtered.length > 1 && step.op !== 'read' && step.op !== 'wait') {
+      const interactive = filtered.filter(el => {
+        try { return typeof el.matches === 'function' && el.matches(INTERACTIVE_SEMANTIC_SEL); } catch { return false; }
+      });
+      if (interactive.length > 0 && interactive.length < filtered.length) {
+        filtered = interactive;
+      }
+    }
     if (!filtered.length) return { status: 'missing' };
     if (filtered.length > 1) return { status: 'ambiguous', matchCount: filtered.length, candidates: summarizeCandidates(filtered) };
     return {
@@ -603,7 +606,13 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
         const el = matches[0];
         if (isVisible(el)) return { status: 'ok', el, matchedBy: 'selector' };
       } else if (matches.length > 1) {
-        if (!tgt) return { status: 'ambiguous', matchCount: matches.length, candidates: summarizeCandidates(matches) };
+        const visibleMatches = matches.filter(isVisible);
+        if (visibleMatches.length === 1) {
+          return { status: 'ok', el: visibleMatches[0], matchedBy: 'selector' };
+        }
+        if (visibleMatches.length > 1 && !tgt) {
+          return { status: 'ambiguous', matchCount: visibleMatches.length, candidates: summarizeCandidates(visibleMatches) };
+        }
       }
     }
     if (tgt) {
@@ -623,7 +632,11 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     const maxItems = step.all === false ? 1 : (step.limit ?? 30);
     const items = visible.slice(0, maxItems).map(el => {
       const text = normalize(el.innerText ?? el.textContent ?? '').slice(0, 1000);
+      const isPassword = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'password';
       if (step.attr) {
+        if (isPassword && step.attr.toLowerCase() === 'value') {
+          return { text, attr: '[REDACTED]' };
+        }
         const rawAttr = step.attr === 'value' && 'value' in el
           ? String(el.value ?? '')
           : (el.getAttribute(step.attr) ?? '');
@@ -631,7 +644,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
       }
       const entry = { text };
       if (el instanceof targetWin.HTMLAnchorElement && el.href) entry.href = el.href;
-      if ('value' in el && typeof el.value === 'string' && el.value && el.type !== 'password') {
+      if ('value' in el && typeof el.value === 'string' && el.value && !isPassword) {
         entry.value = el.value.slice(0, 500);
       }
       return entry;
@@ -639,14 +652,35 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     return { status: 'ok', items, totalMatches: visible.length };
   }
 
-  // --- wait: 条件等待（文本 / 元素 / 动画稳定） ---
+  const collectDeepText = root => {
+    const parts = [];
+    const seen = new Set();
+    const walk = node => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      const bodyOrRoot = node === targetDoc ? (targetDoc.body || targetDoc.documentElement) : node;
+      if (bodyOrRoot) {
+        const txt = bodyOrRoot.innerText ?? bodyOrRoot.textContent ?? '';
+        if (txt) parts.push(txt);
+      }
+      let all = [];
+      try { all = Array.from(node.querySelectorAll('*')); } catch {}
+      for (const el of all) {
+        if (el.shadowRoot) walk(el.shadowRoot);
+      }
+    };
+    walk(root);
+    return parts.join('\n');
+  };
+
+  // --- wait: 条件等待（文本 / 元素 / 动画稳定，文本穿透 Open Shadow DOM） ---
   if (step.op === 'wait') {
     if (step.selector || step.target) {
       const resolved = resolveSingleTarget();
-      if (resolved.status !== 'ok') return { status: resolved.status };
+      if (resolved.status !== 'ok') return resolved;
     }
     if (step.text) {
-      const bodyText = targetDoc.body?.innerText || '';
+      const bodyText = collectDeepText(targetDoc);
       if (!bodyText.includes(step.text)) return { status: 'missing' };
     }
     if (step.settled && typeof targetDoc.getAnimations === 'function') {
@@ -671,9 +705,9 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
   // --- drag: HTML5 Drag&Drop + Pointer/Mouse 双通道拖拽 ---
   if (step.op === 'drag') {
     const src = resolveLocatorPair(step.selector, step.target);
-    if (src.status !== 'ok') return { status: src.status };
+    if (src.status !== 'ok') return src;
     const dst = resolveLocatorPair(step.targetSelector, step.targetTarget);
-    if (dst.status !== 'ok') return { status: dst.status };
+    if (dst.status !== 'ok') return dst;
     const srcEl = src.el;
     const dstEl = dst.el;
     if (srcEl.matches(':disabled,[readonly]') || srcEl.closest('[inert],[aria-disabled="true"]')) {
@@ -681,15 +715,9 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     }
     if (probe) return { status: 'ok' };
     srcEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    dstEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const sBox = srcEl.getBoundingClientRect();
-    const dBox = dstEl.getBoundingClientRect();
     const sx = sBox.left + sBox.width / 2;
     const sy = sBox.top + sBox.height / 2;
-    const tx = dBox.left + dBox.width / 2;
-    const ty = dBox.top + dBox.height / 2;
-    const mx = (sx + tx) / 2;
-    const my = (sy + ty) / 2;
     const PointerEv = targetWin.PointerEvent || PointerEvent;
     const MouseEv = targetWin.MouseEvent || MouseEvent;
     const DragEv = targetWin.DragEvent || DragEvent;
@@ -697,11 +725,22 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     let dt = null;
     try { dt = new DataTransferCtor(); } catch {}
 
+    // 先在源元素可见时派发按下与 dragstart，再仅当目标在视口外时滚动目标，避免二次 scrollIntoView 把源元素滚出视口
     srcEl.dispatchEvent(new PointerEv('pointerdown', { bubbles: true, cancelable: true, clientX: sx, clientY: sy, buttons: 1 }));
     srcEl.dispatchEvent(new MouseEv('mousedown', { bubbles: true, cancelable: true, clientX: sx, clientY: sy, buttons: 1 }));
     try {
       srcEl.dispatchEvent(new DragEv('dragstart', { bubbles: true, cancelable: true, clientX: sx, clientY: sy, dataTransfer: dt }));
     } catch {}
+    let dBox = dstEl.getBoundingClientRect();
+    const inViewport = dBox.bottom > 0 && dBox.top < (targetWin.innerHeight || 800) && dBox.right > 0 && dBox.left < (targetWin.innerWidth || 1280);
+    if (!inViewport) {
+      dstEl.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      dBox = dstEl.getBoundingClientRect();
+    }
+    const tx = dBox.left + dBox.width / 2;
+    const ty = dBox.top + dBox.height / 2;
+    const mx = (sx + tx) / 2;
+    const my = (sy + ty) / 2;
     targetDoc.dispatchEvent(new PointerEv('pointermove', { bubbles: true, cancelable: true, clientX: mx, clientY: my, buttons: 1 }));
     targetDoc.dispatchEvent(new MouseEv('mousemove', { bubbles: true, cancelable: true, clientX: mx, clientY: my, buttons: 1 }));
     dstEl.dispatchEvent(new PointerEv('pointermove', { bubbles: true, cancelable: true, clientX: tx, clientY: ty, buttons: 1 }));
@@ -724,7 +763,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     resolved = { status: 'ok', el: active, matchedBy: 'active' };
   } else {
     resolved = resolveSingleTarget();
-    if (resolved.status !== 'ok') return { status: resolved.status };
+    if (resolved.status !== 'ok') return resolved;
   }
   const el = resolved.el;
   const fallbackMeta = resolved.matchedBy === 'semantic'
@@ -774,8 +813,9 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     return { status: 'ok', ...fallbackMeta };
   }
 
-  // 后续均为写操作，统一校验禁用态
-  if (el.matches(':disabled,[readonly]') || el.closest('[inert],[aria-disabled="true"]')) {
+  // 后续均为写操作，统一校验禁用态；[readonly] 仅拦截 fill/select，允许 click/press 激活日期选择器等只读触发框
+  const blocksReadonly = step.op === 'fill' || step.op === 'select';
+  if (el.matches(blocksReadonly ? ':disabled,[readonly]' : ':disabled') || el.closest('[inert],[aria-disabled="true"]')) {
     return { status: 'blocked' };
   }
 
@@ -810,18 +850,26 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     if (typeof targetWin.MouseEvent === 'function') {
       el.dispatchEvent(new targetWin.MouseEvent('mouseup', upOpts));
     }
-    el.click();
+    if (typeof el.click === 'function') {
+      el.click();
+    } else if (typeof targetWin.MouseEvent === 'function') {
+      el.dispatchEvent(new targetWin.MouseEvent('click', upOpts));
+    }
     return { status: 'ok', ...fallbackMeta };
   }
 
   // --- check ---
   if (step.op === 'check') {
     const desired = Boolean(step.checked);
+    const triggerCheckClick = node => {
+      if (typeof node.click === 'function') node.click();
+      else if (typeof targetWin.MouseEvent === 'function') node.dispatchEvent(new targetWin.MouseEvent('click', { bubbles: true, cancelable: true, composed: true, view: targetWin }));
+    };
     if (el instanceof targetWin.HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
       if (probe) return { status: 'ok', ...fallbackMeta };
       if (el.checked !== desired) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        el.click();
+        triggerCheckClick(el);
       }
       return { status: 'ok', checked: Boolean(el.checked), ...fallbackMeta };
     }
@@ -831,7 +879,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
       const cur = el.getAttribute('aria-checked') === 'true';
       if (cur !== desired) {
         el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        el.click();
+        triggerCheckClick(el);
       }
       const next = el.getAttribute('aria-checked') === 'true';
       return { status: 'ok', checked: next, ...fallbackMeta };
@@ -839,31 +887,49 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     return { status: 'blocked' };
   }
 
-  // --- press（支持单键与组合修饰键，如 Control+k / Ctrl+z / Meta+Shift+p） ---
+  // --- press（支持空格 ' '、单键与组合修饰键，如 Control++ / Control+k / Meta+Shift+p） ---
   if (step.op === 'press') {
     if (probe) return { status: 'ok', ...fallbackMeta };
     el.focus?.();
-    const parts = String(step.key || '').split('+').map(p => p.trim()).filter(Boolean);
+    const rawKey = String(step.key || '');
     let ctrlKey = false;
     let metaKey = false;
     let shiftKey = false;
     let altKey = false;
-    let mainKey = step.key;
-    if (parts.length > 1) {
-      const nonModifiers = [];
-      for (const part of parts) {
-        const low = part.toLowerCase();
-        if (low === 'control' || low === 'ctrl') ctrlKey = true;
-        else if (low === 'meta' || low === 'cmd' || low === 'command') metaKey = true;
-        else if (low === 'shift') shiftKey = true;
-        else if (low === 'alt' || low === 'option') altKey = true;
-        else nonModifiers.push(part);
+    let mainKey = rawKey;
+    if (rawKey.length > 1 && rawKey.includes('+')) {
+      const tokens = [];
+      let buf = '';
+      for (let ti = 0; ti < rawKey.length; ti += 1) {
+        const ch = rawKey[ti];
+        if (ch === '+' && buf.length > 0) {
+          tokens.push(buf);
+          buf = '';
+        } else {
+          buf += ch;
+        }
       }
-      mainKey = nonModifiers.length > 0 ? nonModifiers[nonModifiers.length - 1] : parts[parts.length - 1];
+      if (buf.length > 0) tokens.push(buf);
+      if (tokens.length > 1) {
+        const nonModifiers = [];
+        for (const rawPart of tokens) {
+          const part = rawPart === ' ' ? ' ' : rawPart.trim();
+          const low = part.toLowerCase();
+          if (low === 'control' || low === 'ctrl') ctrlKey = true;
+          else if (low === 'meta' || low === 'cmd' || low === 'command') metaKey = true;
+          else if (low === 'shift') shiftKey = true;
+          else if (low === 'alt' || low === 'option') altKey = true;
+          else if (part) nonModifiers.push(part);
+        }
+        mainKey = nonModifiers.length > 0 ? nonModifiers[nonModifiers.length - 1] : tokens[tokens.length - 1];
+      }
     }
-    const keyCode = /^[a-zA-Z]$/.test(mainKey)
-      ? `Key${mainKey.toUpperCase()}`
-      : (/^[0-9]$/.test(mainKey) ? `Digit${mainKey}` : mainKey);
+    if (mainKey === 'Space') mainKey = ' ';
+    const keyCode = mainKey === ' '
+      ? 'Space'
+      : (/^[a-zA-Z]$/.test(mainKey)
+        ? `Key${mainKey.toUpperCase()}`
+        : (/^[0-9]$/.test(mainKey) ? `Digit${mainKey}` : mainKey));
     const opts = {
       key: mainKey,
       code: keyCode,
@@ -980,6 +1046,7 @@ export async function runBrowserBatch(
   const origin = new URL(startUrl).origin;
   const output = [];
   const driftDetected = [];
+  const knownTabUrls = new Map();
   let mutated = false;
   let dispatchUncertain = false;
   let index = 0;
@@ -1029,6 +1096,11 @@ export async function runBrowserBatch(
         if (step.action === 'list') {
           if (!session?.listTabs) throw new Error('BATCH_TAB_UNSUPPORTED: Tab control requires a paired Stagehand session.');
           const res = await withBatchDeadline(signal, () => session.listTabs());
+          for (const item of res?.tabs ?? []) {
+            if (item && Number.isInteger(item.tabId) && typeof item.url === 'string' && item.url) {
+              knownTabUrls.set(item.tabId, item.url);
+            }
+          }
           output.push({ op: 'tab', action: 'list', tabs: res?.tabs ?? [] });
           await onStep?.({ stepIndex: index + 1, step, ok: true });
           index += 1;
@@ -1040,6 +1112,9 @@ export async function runBrowserBatch(
             throw new Error(stepErrors.outside);
           }
           const created = await withBatchDeadline(signal, () => session.openTab(step.url));
+          if (Number.isInteger(created?.tabId)) {
+            knownTabUrls.set(created.tabId, created?.url || step.url);
+          }
           mutated = true;
           output.push({ op: 'tab', action: 'open', tabId: created?.tabId, url: created?.url || step.url });
           await onStep?.({ stepIndex: index + 1, step, ok: true, url: created?.url || step.url });
@@ -1047,9 +1122,22 @@ export async function runBrowserBatch(
           continue;
         }
         if (!session?.switchTab) throw new Error('BATCH_TAB_UNSUPPORTED: Tab control requires a paired Stagehand session.');
+        // 切换前先核查目标 Tab URL 是否允许，避免切换到越界源或特权协议页面
+        let preCheckedUrl = knownTabUrls.get(step.tabId);
+        if (preCheckedUrl === undefined && typeof session.listTabs === 'function') {
+          const listed = await withBatchDeadline(signal, () => session.listTabs()).catch(() => null);
+          const matchedTab = listed?.tabs?.find?.(t => t?.tabId === step.tabId);
+          if (matchedTab && typeof matchedTab.url === 'string' && matchedTab.url) {
+            preCheckedUrl = matchedTab.url;
+            knownTabUrls.set(step.tabId, preCheckedUrl);
+          }
+        }
+        if (preCheckedUrl && preCheckedUrl !== 'about:blank' && !isOriginAllowed(preCheckedUrl, origin, allowCrossOrigin, allowedOrigins)) {
+          throw new Error(stepErrors.outside);
+        }
         const switched = await withBatchDeadline(signal, () => session.switchTab(step.tabId));
         const switchedUrl = switched?.url || page.url();
-        if (switchedUrl && /^https?:\/\//i.test(switchedUrl) && !isOriginAllowed(switchedUrl, origin, allowCrossOrigin, allowedOrigins)) {
+        if (switchedUrl && switchedUrl !== 'about:blank' && !isOriginAllowed(switchedUrl, origin, allowCrossOrigin, allowedOrigins)) {
           throw new Error(stepErrors.outside);
         }
         mutated = true;
@@ -1077,11 +1165,15 @@ export async function runBrowserBatch(
           throw new Error('BATCH_UPLOAD_TARGET_MISSING: Could not find a matching <input type="file"> element.');
         }
         mutated = true;
-        await withBatchDeadline(signal, () => page.sendCDP('DOM.setFileInputFiles', { files: step.files, objectId }));
-        await page.sendCDP('Runtime.callFunctionOn', {
-          objectId,
-          functionDeclaration: 'function() { this.dispatchEvent(new Event("input", { bubbles: true, composed: true })); this.dispatchEvent(new Event("change", { bubbles: true })); }',
-        }).catch(() => {});
+        try {
+          await withBatchDeadline(signal, () => page.sendCDP('DOM.setFileInputFiles', { files: step.files, objectId }));
+          await page.sendCDP('Runtime.callFunctionOn', {
+            objectId,
+            functionDeclaration: 'function() { this.dispatchEvent(new Event("input", { bubbles: true, composed: true })); this.dispatchEvent(new Event("change", { bubbles: true })); }',
+          }).catch(() => {});
+        } finally {
+          await page.sendCDP('Runtime.releaseObject', { objectId }).catch(() => {});
+        }
         output.push({ op: 'upload', fileCount: step.files.length });
         await onStep?.({ stepIndex: index + 1, step, ok: true });
         index += 1;
@@ -1107,11 +1199,11 @@ export async function runBrowserBatch(
           }
           rawVal = res?.result?.value;
         } else {
-          rawVal = await withBatchDeadline(signal, () => page.evaluate(expr => (0, eval)(expr), expression));
+          rawVal = await withBatchDeadline(signal, () => evaluateExpressionWithTimeout(page, expression, evalTimeout, 'BATCH_EVAL_TIMEOUT'));
         }
         const sanitized = sanitizeProbeOutput(rawVal, { maxBytes: 16_384 });
         const landedUrl = page.url();
-        if (landedUrl && /^https?:\/\//i.test(landedUrl) && !isOriginAllowed(landedUrl, origin, allowCrossOrigin, allowedOrigins)) {
+        if (landedUrl && landedUrl !== 'about:blank' && !isOriginAllowed(landedUrl, origin, allowCrossOrigin, allowedOrigins)) {
           throw new Error(stepErrors.outside);
         }
         output.push({
@@ -1171,7 +1263,11 @@ export async function runBrowserBatch(
                 ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
                 ...(Array.isArray(allowedOrigins) ? { allowedOrigins } : {}),
               }));
-        } catch {
+        } catch (evalErr) {
+          if (stepSignal.aborted || signal.aborted || evalErr?.name === 'TimeoutError' || evalErr?.name === 'AbortError') {
+            if (canDispatch && !probe) mutated = dispatchUncertain = true;
+            throw evalErr;
+          }
           if (canDispatch) mutated = dispatchUncertain = true;
           throw new Error('BATCH_PAGE_CONTEXT: Browser command ended without a confirmed result.');
         }
@@ -1261,7 +1357,7 @@ export async function runBrowserBatch(
         if (fastMissingMs > 0) {
           if (!firstMissingAt) firstMissingAt = performance.now();
           else if (performance.now() - firstMissingAt >= fastMissingMs) {
-            throw new Error('BATCH_TARGET_MISSING: No visible element matches the target locator on the current page. Use run({ actions }) with snapshot [id]s instead.');
+            throw new Error('BATCH_TARGET_MISSING: No visible element matches the target locator on the current page. Re-inspect the page or update the selector/target before retrying.');
           }
         }
         probe = !isReadOnlyStep;

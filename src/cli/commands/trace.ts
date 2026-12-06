@@ -1,4 +1,5 @@
 import {
+  assertAllowedFlags,
   CliUsageError,
   flagBool,
   flagEnum,
@@ -73,12 +74,8 @@ export interface TraceAnalysisReport {
   readonly suggestedCommands: readonly string[];
 }
 
-let cachedEngine: TraceEngineModule | null = null;
-
 async function getEngine(env: NodeJS.ProcessEnv = process.env): Promise<TraceEngineModule> {
-  const mod = await loadSharedModule<TraceEngineModule>('trace-engine.mjs', env);
-  cachedEngine = mod;
-  return mod;
+  return await loadSharedModule<TraceEngineModule>('trace-engine.mjs', env);
 }
 
 export async function readMcpArchivedTraces(
@@ -93,20 +90,19 @@ export async function readMcpArchivedTraces(
   }) as unknown as McpTraceRecord[];
 }
 
-export function analyzeMcpTraces(
+export async function analyzeMcpTraces(
   records: readonly McpTraceRecord[],
   source: TraceSource = 'all',
   windowDays: number | null = null,
-  options: { readonly compareFrom?: string; readonly compareTo?: string } = {},
-): TraceAnalysisReport {
-  if (!cachedEngine) {
-    throw new Error('Trace engine not initialized; call readMcpArchivedTraces first.');
-  }
-  return cachedEngine.analyzeUnifiedTraces(records as unknown as readonly Record<string, unknown>[], {
+  options: { readonly compareFrom?: string; readonly compareTo?: string; readonly includeLocalhost?: boolean; readonly env?: NodeJS.ProcessEnv } = {},
+): Promise<TraceAnalysisReport> {
+  const engine = await getEngine(options.env ?? process.env);
+  return engine.analyzeUnifiedTraces(records as unknown as readonly Record<string, unknown>[], {
     source,
     windowDays,
     ...(options.compareFrom ? { compareFrom: options.compareFrom } : {}),
     ...(options.compareTo ? { compareTo: options.compareTo } : {}),
+    ...(options.includeLocalhost ? { includeLocalhost: true } : {}),
   }) as unknown as TraceAnalysisReport;
 }
 
@@ -159,6 +155,13 @@ function formatTraceShowText(detail: Record<string, unknown>, showEvents: boolea
   return lines.join('\n');
 }
 
+const TRACE_ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  runtime: ['component', 'kind', 'limit'],
+  show: ['source', 'id', 'tree', 'events', 'limit'],
+  list: ['source', 'tool', 'status', 'aap-version', 'operation', 'recipe', 'anomaly', 'limit'],
+  analyze: ['source', 'tool', 'status', 'aap-version', 'operation', 'recipe', 'anomaly', 'by-version', 'days', 'since', 'compare', 'include-localhost'],
+};
+
 export async function runTraceCommand(
   ctx: CliContext,
   action: string | undefined,
@@ -166,6 +169,11 @@ export async function runTraceCommand(
   args: ParsedArgs,
 ): Promise<void> {
   const sub = action ?? 'list';
+  const allowed = TRACE_ALLOWED_FLAGS[sub];
+  if (!allowed) {
+    throw new CliUsageError(`未知 trace 子命令：${sub}。支持：list、show、analyze、runtime`);
+  }
+  assertAllowedFlags(args, allowed, `aap trace ${sub}`);
   const engine = await getEngine(ctx.env);
 
   if (sub === 'runtime') {
@@ -207,8 +215,41 @@ export async function runTraceCommand(
   const recipeFilter = flagString(args, 'recipe');
   const anomalyFilter = flagString(args, 'anomaly');
   const byVersionFlag = flagBool(args, 'by-version', false);
-
   const limitArg = sub === 'list' ? (flagNonNegativeInt(args, 'limit', { max: 500 }) ?? 20) : undefined;
+
+  let windowMs: number | undefined;
+  let windowDays: number | null = null;
+  let compareFrom: string | undefined;
+  let compareTo: string | undefined;
+  const includeLocalhost = sub === 'analyze' ? flagBool(args, 'include-localhost', false) : false;
+  if (sub === 'analyze') {
+    const days = flagNonNegativeInt(args, 'days', { max: 365 });
+    const sinceRaw = flagString(args, 'since');
+    if (days !== undefined && sinceRaw !== undefined) {
+      throw new CliUsageError('--days 与 --since 不能同时使用。');
+    }
+    windowDays = days ?? null;
+    if (sinceRaw) {
+      const m = /^(\d+(?:\.\d+)?)\s*(h|d)$/i.exec(sinceRaw.trim());
+      if (!m) throw new CliUsageError('--since 格式应为 <N>h 或 <N>d，例如 --since 48h 或 --since 7d');
+      const num = Number(m[1]);
+      const unit = m[2]!.toLowerCase();
+      windowMs = unit === 'h' ? num * 3_600_000 : num * 86_400_000;
+      if (!Number.isFinite(windowMs) || windowMs <= 0 || windowMs > 365 * 86_400_000) {
+        throw new CliUsageError('--since 数值超出合法范围（最大 365d / 8760h）');
+      }
+      windowDays = Math.round((windowMs / 86_400_000) * 100) / 100;
+    } else if (days !== undefined && days > 0) {
+      windowMs = days * 86_400_000;
+    }
+    const compareRaw = flagString(args, 'compare');
+    if (compareRaw) {
+      const parts = compareRaw.split('..').map(s => s.trim()).filter(Boolean);
+      if (parts.length !== 2) throw new CliUsageError('--compare 格式应为 <vA>..<vB>，例如 --compare v0.1.92..v0.1.93');
+      [compareFrom, compareTo] = parts;
+    }
+  }
+
   const hasFilters = Boolean(toolFilter || statusFilter || aapVersionFilter || operationFilter || recipeFilter || anomalyFilter);
   let records = await engine.listUnifiedTraces(ctx.env, {
     source,
@@ -245,101 +286,71 @@ export async function runTraceCommand(
     return;
   }
 
-  if (sub === 'analyze') {
-    const allowedAnalyzeFlags = new Set([
-      'source', 'tool', 'status', 'aap-version', 'operation', 'recipe', 'anomaly',
-      'by-version', 'days', 'since', 'compare', 'json', 'help', 'h',
-    ]);
-    const unknownFlags = Object.keys(args.flags).filter(k => !allowedAnalyzeFlags.has(k));
-    if (unknownFlags.length > 0) {
-      throw new CliUsageError(`aap trace analyze 不支持的选项：${unknownFlags.map(f => `--${f}`).join(', ')}。支持：--days N、--since <Nh|Nd>、--source、--tool、--aap-version、--by-version、--compare、--json`);
-    }
-    const days = flagNonNegativeInt(args, 'days', { max: 365 });
-    const sinceRaw = flagString(args, 'since');
-    let windowMs: number | undefined;
-    let windowDays: number | null = days ?? null;
-    if (sinceRaw) {
-      const m = /^(\d+(?:\.\d+)?)\s*(h|d)$/i.exec(sinceRaw.trim());
-      if (!m) throw new CliUsageError('--since 格式应为 <N>h 或 <N>d，例如 --since 48h 或 --since 7d');
-      const num = Number(m[1]);
-      if (!Number.isFinite(num) || num <= 0 || num > 365 * 24) throw new CliUsageError('--since 数值超出合法范围');
-      const unit = m[2]!.toLowerCase();
-      windowMs = unit === 'h' ? num * 3_600_000 : num * 86_400_000;
-      windowDays = Math.round((windowMs / 86_400_000) * 100) / 100;
-    } else if (days !== undefined && days > 0) {
-      windowMs = days * 86_400_000;
-    }
-    if (windowMs !== undefined && windowMs > 0) {
-      const cutoff = Date.now() - windowMs;
-      records = records.filter(r => {
-        const ts = Date.parse(r.recordedAt);
-        return Number.isFinite(ts) && ts >= cutoff;
-      });
-    }
-    const compareRaw = flagString(args, 'compare');
-    let compareFrom: string | undefined;
-    let compareTo: string | undefined;
-    if (compareRaw) {
-      const parts = compareRaw.split('..').map(s => s.trim()).filter(Boolean);
-      if (parts.length !== 2) throw new CliUsageError('--compare 格式应为 <vA>..<vB>，例如 --compare v0.1.92..v0.1.93');
-      [compareFrom, compareTo] = parts;
-    }
-    const report = analyzeMcpTraces(records, source, windowDays, { compareFrom, compareTo });
-    const lines = [
-      `Trace 分析与优化报告（来源：${report.source}${report.windowDays ? `，近 ${report.windowDays} 天` : ''}${aapVersionFilter ? `，版本 ${engine.normalizeAapVersion(aapVersionFilter)}` : ''}）`,
-      `总计：${report.totalTraces} | 成功 ${report.succeeded} · 失败 ${report.failed} · 安全拦截 ${report.blocked} | 成功率 ${report.successRate}%`,
-    ];
-    if (report.byVersion.length > 0 && (byVersionFlag || report.byVersion.some(v => v.aapVersion !== 'unknown'))) {
-      lines.push('\n按 AAP 版本汇总：');
-      lines.push(renderTable(
-        ['AAP 版本', '总数', '成功', '失败', '拦截', '成功率', '均耗(s)', 'P95(s)', '均Token'],
-        report.byVersion.map(v => [
-          String(v.aapVersion), String(v.total), String(v.succeeded), String(v.failed), String(v.blocked),
-          `${String(v.successRate)}%`, ((Number(v.avgDurationMs) || 0) / 1000).toFixed(1),
-          ((Number(v.p95DurationMs) || 0) / 1000).toFixed(1), String(v.avgTokens ?? 0),
-        ]),
-      ));
-    }
-    if (report.byTool.length > 0) {
-      lines.push('\n按工具汇总（含耗时归因）：');
-      lines.push(renderTable(
-        ['工具', '域', '总数', '成功率', '均耗(s)', 'P95(s)', '耗时分布(M/O/A)'],
-        report.byTool.map(t => {
-          const bd = t.breakdownSharePct as Record<string, number> | undefined;
-          const share = bd ? `${bd.model ?? 0}%/${bd.observe ?? 0}%/${bd.action ?? 0}%` : '-';
-          return [
-            String(t.tool), String(t.domain), String(t.total), `${String(t.successRate)}%`,
-            ((Number(t.avgDurationMs) || 0) / 1000).toFixed(1), ((Number(t.p95DurationMs) || 0) / 1000).toFixed(1), share,
-          ];
-        }),
-      ));
-    }
-    if (report.targetingHealth && report.targetingHealth.length > 0) {
-      lines.push('\n定位健康度（按目标应用/站点）：');
-      lines.push(renderTable(
-        ['目标', '域', '次数', 'A11y占比', '裸坐标占比'],
-        report.targetingHealth.map(h => [
-          String(h.target), String(h.domain), String(h.runs), `${String(h.a11yPct)}%`, `${String(h.rawCoordPct)}%`,
-        ]),
-      ));
-    }
-    if (report.failureClusters.length > 0) {
-      lines.push('\n失败根因聚类：');
-      for (const c of report.failureClusters) {
-        lines.push(`- [${c.category}] ${c.tool} × ${c.count}（样本：${c.sampleTraceIds.map(id => shortId(id, 10)).join(', ')}）— ${c.sampleError}`);
-      }
-    }
-    if (report.recipeCandidates && report.recipeCandidates.length > 0) {
-      lines.push('\n可沉淀为 L1 确定性配方的高频候选：');
-      for (const cand of report.recipeCandidates) {
-        lines.push(`- ${String(cand.target)} (${String(cand.domain)}, 成功 ${String(cand.okRuns)} 次) → ${String(cand.suggestedCommand)}`);
-      }
-    }
-    lines.push('\n优化建议：');
-    for (const rec of report.recommendations) lines.push(`- ${rec}`);
-    emitResult(ctx, report, lines.join('\n'));
-    return;
+  if (windowMs !== undefined && windowMs > 0) {
+    const cutoff = Date.now() - windowMs;
+    records = records.filter(r => {
+      const ts = Date.parse(r.recordedAt);
+      return Number.isFinite(ts) && ts >= cutoff;
+    });
   }
-
-  throw new CliUsageError(`未知 trace 子命令：${sub}。支持：list、show、analyze、runtime`);
+  const report = engine.analyzeUnifiedTraces(records as unknown as readonly Record<string, unknown>[], {
+    source,
+    windowDays,
+    ...(compareFrom ? { compareFrom } : {}),
+    ...(compareTo ? { compareTo } : {}),
+    ...(includeLocalhost ? { includeLocalhost: true } : {}),
+  }) as unknown as TraceAnalysisReport;
+  const lines = [
+    `Trace 分析与优化报告（来源：${report.source}${report.windowDays ? `，近 ${report.windowDays} 天` : ''}${aapVersionFilter ? `，版本 ${engine.normalizeAapVersion(aapVersionFilter)}` : ''}）`,
+    `总计：${report.totalTraces} | 成功 ${report.succeeded} · 失败 ${report.failed} · 安全拦截 ${report.blocked} | 成功率 ${report.successRate}%`,
+  ];
+  if (report.byVersion.length > 0 && (byVersionFlag || report.byVersion.some(v => v.aapVersion !== 'unknown'))) {
+    lines.push('\n按 AAP 版本汇总：');
+    lines.push(renderTable(
+      ['AAP 版本', '总数', '成功', '失败', '拦截', '成功率', '均耗(s)', 'P95(s)', '均Token'],
+      report.byVersion.map(v => [
+        String(v.aapVersion), String(v.total), String(v.succeeded), String(v.failed), String(v.blocked),
+        `${String(v.successRate)}%`, ((Number(v.avgDurationMs) || 0) / 1000).toFixed(1),
+        ((Number(v.p95DurationMs) || 0) / 1000).toFixed(1), String(v.avgTokens ?? 0),
+      ]),
+    ));
+  }
+  if (report.byTool.length > 0) {
+    lines.push('\n按工具汇总（含耗时归因）：');
+    lines.push(renderTable(
+      ['工具', '域', '总数', '成功率', '均耗(s)', 'P95(s)', '耗时分布(M/O/A)'],
+      report.byTool.map(t => {
+        const bd = t.breakdownSharePct as Record<string, number> | undefined;
+        const share = bd ? `${bd.model ?? 0}%/${bd.observe ?? 0}%/${bd.action ?? 0}%` : '-';
+        return [
+          String(t.tool), String(t.domain), String(t.total), `${String(t.successRate)}%`,
+          ((Number(t.avgDurationMs) || 0) / 1000).toFixed(1), ((Number(t.p95DurationMs) || 0) / 1000).toFixed(1), share,
+        ];
+      }),
+    ));
+  }
+  if (report.targetingHealth && report.targetingHealth.length > 0) {
+    lines.push('\n定位健康度（按目标应用/站点）：');
+    lines.push(renderTable(
+      ['目标', '域', '次数', 'A11y占比', '裸坐标占比'],
+      report.targetingHealth.map(h => [
+        String(h.target), String(h.domain), String(h.runs), `${String(h.a11yPct)}%`, `${String(h.rawCoordPct)}%`,
+      ]),
+    ));
+  }
+  if (report.failureClusters.length > 0) {
+    lines.push('\n失败根因聚类：');
+    for (const c of report.failureClusters) {
+      lines.push(`- [${c.category}] ${c.tool} × ${c.count}（样本：${c.sampleTraceIds.map(id => shortId(id, 10)).join(', ')}）— ${c.sampleError}`);
+    }
+  }
+  if (report.recipeCandidates && report.recipeCandidates.length > 0) {
+    lines.push('\n可沉淀为 L1 确定性配方的高频候选：');
+    for (const cand of report.recipeCandidates) {
+      lines.push(`- ${String(cand.target)} (${String(cand.domain)}, 成功 ${String(cand.okRuns)} 次) → ${String(cand.suggestedCommand)}`);
+    }
+  }
+  lines.push('\n优化建议：');
+  for (const rec of report.recommendations) lines.push(`- ${rec}`);
+  emitResult(ctx, report, lines.join('\n'));
 }

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import {
+  assertAllowedFlags,
   CliUsageError,
   flagBool,
   flagEnum,
@@ -151,4 +152,64 @@ test('runCli：aap recipe 增查删与策略查询走单文件 SQLite 状态内�
   assert.equal(pruned.ok, true);
   assert.equal(pruned.dryRun, true);
   assert.equal(pruned.activeCount, 1);
+
+  // 验证 compile-from-trace --dry-run 允许省略 --name 且不写 aap.db；缺失文件显式报 ENOENT
+  const traceDir = join(dataDir, 'mcp', 'computer_use', 'traces');
+  await mkdir(traceDir, { recursive: true });
+  await writeFile(
+    join(traceDir, 'cu_dryrun_001.jsonl'),
+    [
+      JSON.stringify({ ts: new Date().toISOString(), event: 'trace_started', domain: 'desktop', tool: 'desktop_batch' }),
+      JSON.stringify({ ts: new Date().toISOString(), event: 'batch_step', step: 1, action: 'ax_press', elementId: 'e1', appName: 'Calculator', ok: true }),
+    ].join('\n') + '\n',
+    'utf8',
+  );
+  const dryIo = createCapture();
+  assert.equal(
+    await runCli(['recipe', 'compile-from-trace', 'cu_dryrun_001', '--domain', 'desktop', '--dry-run', '--json'], { env, stdout: dryIo.stdout, stderr: dryIo.stderr }),
+    EXIT_OK,
+    dryIo.err,
+  );
+  const dryRes = JSON.parse(dryIo.out) as { ok: boolean; dryRun: boolean; extractedSteps: number };
+  assert.equal(dryRes.ok, true);
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(dryRes.extractedSteps, 1);
+
+  // 未写入 aap.db，列表仍只有 erp-flow
+  const afterDryList = createCapture();
+  assert.equal(await runCli(['recipe', 'list', '--json'], { env, stdout: afterDryList.stdout, stderr: afterDryList.stderr }), EXIT_OK, afterDryList.err);
+  assert.deepEqual((JSON.parse(afterDryList.out) as { recipes: Array<{ name: string }> }).recipes.map(r => r.name), ['erp-flow']);
+
+  // 缺失 Trace 文件显式报 ENOENT
+  const enoentIo = createCapture();
+  assert.equal(
+    await runCli(['recipe', 'compile-from-trace', 'cu_missing_999', '--domain', 'desktop', '--dry-run', '--json'], { env, stdout: enoentIo.stdout, stderr: enoentIo.stderr }),
+    EXIT_USAGE,
+  );
+  assert.match(enoentIo.err, /ENOENT/);
+
+  // 未知选项拦截
+  const badRecipeFlag = createCapture();
+  assert.equal(await runCli(['recipe', 'list', '--bogus', '--json'], { env, stdout: badRecipeFlag.stdout, stderr: badRecipeFlag.stderr }), EXIT_USAGE);
+});
+
+test('BOOLEAN_FLAGS 完整覆盖 --tree/--events/--merge/--reject/--include-localhost 且不吞掉后续位置参数', () => {
+  const showParsed = parseArgv(['trace', 'show', '--events', '--tree', 'cu_12345678']);
+  assert.deepEqual(showParsed.positionals, ['trace', 'show', 'cu_12345678']);
+  assert.equal(showParsed.flags.events, true);
+  assert.equal(showParsed.flags.tree, true);
+
+  const approveParsed = parseArgv(['recipe', 'approve', '--reject', 'apr_12345678']);
+  assert.deepEqual(approveParsed.positionals, ['recipe', 'approve', 'apr_12345678']);
+  assert.equal(approveParsed.flags.reject, true);
+
+  const mergeParsed = parseArgv(['recipe', 'compile-from-trace', '--merge', 'cu_12345678', '--name', 'r1']);
+  assert.deepEqual(mergeParsed.positionals, ['recipe', 'compile-from-trace', 'cu_12345678']);
+  assert.equal(mergeParsed.flags.merge, true);
+
+  const locParsed = parseArgv(['trace', 'analyze', '--include-localhost', 'extra']);
+  assert.deepEqual(locParsed.positionals, ['trace', 'analyze', 'extra']);
+  assert.equal(locParsed.flags['include-localhost'], true);
+
+  assert.throws(() => assertAllowedFlags(parseArgv(['--unknown']), ['limit'], 'test'), CliUsageError);
 });

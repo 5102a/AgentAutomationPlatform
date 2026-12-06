@@ -1213,7 +1213,8 @@ test('P0-P2 trace audit fixes: read-only probe supports IIFE & Hub downstream ti
   const { computeDownstreamTimeoutMs } = await import('./hub-stdio.mjs');
 
   assert.equal(computeDownstreamTimeoutMs(undefined, { defaultMs: 210_000 }), 210_000);
-  assert.equal(computeDownstreamTimeoutMs(180_000, { defaultMs: 210_000 }), 210_000);
+  assert.equal(computeDownstreamTimeoutMs(5_000, { defaultMs: 210_000 }), 15_000);
+  assert.equal(computeDownstreamTimeoutMs(180_000, { defaultMs: 210_000 }), 200_000);
   assert.equal(computeDownstreamTimeoutMs(240_000, { defaultMs: 210_000 }), 260_000);
 
   const makeDoc = () => ({
@@ -1234,4 +1235,547 @@ test('P0-P2 trace audit fixes: read-only probe supports IIFE & Hub downstream ti
   assert.equal(iifeFn, 'Probe Page');
   const normalFn = await evalProbe('() => ({ title: document.title })');
   assert.deepEqual({ ...normalFn }, { title: 'Probe Page' });
+});
+
+test('state-kernel P0/P1: pre-DDL SCHEMA_TOO_NEW, safe corruption vs busy handling, deny gate, non-empty snapshot_hash enforcement, regex validation & hasOwn rendering', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-kernel-p0-'));
+  let kernelToClose = null;
+  t.after(async () => {
+    kernelToClose?.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. SCHEMA_TOO_NEW must fail BEFORE altering/creating tables
+  const futureDbPath = path.join(dir, 'future.db');
+  const rawDb = new DatabaseSync(futureDbPath);
+  rawDb.exec('CREATE TABLE kv_meta (key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL);');
+  rawDb.exec('CREATE TABLE recipes (name TEXT PRIMARY KEY, domain TEXT NOT NULL, steps_json TEXT NOT NULL);');
+  rawDb.prepare("INSERT INTO kv_meta(key, value_json, updated_at) VALUES ('minReaderVersion', '99', 1)").run();
+  rawDb.close();
+
+  assert.throws(() => openStateKernel({ dbPath: futureDbPath }), err => err?.code === 'SCHEMA_TOO_NEW');
+  // Verify old kernel did NOT mutate recipes table or create extra tables
+  const inspectDb = new DatabaseSync(futureDbPath);
+  const tablesAfter = inspectDb.prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all().map(r => r.name);
+  const recipeColsAfter = inspectDb.prepare('PRAGMA table_info(recipes)').all().map(c => c.name);
+  inspectDb.close();
+  assert.deepEqual(tablesAfter, ['kv_meta', 'recipes']);
+  assert.deepEqual(recipeColsAfter, ['name', 'domain', 'steps_json']);
+
+  // 2. Truly corrupt file gets quarantined with random suffix and rebuilt cleanly
+  const corruptDbPath = path.join(dir, 'corrupt.db');
+  await writeFile(corruptDbPath, 'not a valid sqlite file at all', 'utf8');
+  const recoveredKernel = openStateKernel({ dbPath: corruptDbPath });
+  assert.equal(recoveredKernel.recoveredFromCorruption, true);
+  recoveredKernel.close();
+  const corruptFiles = (await readdir(dir)).filter(f => f.startsWith('corrupt.db.corrupt.'));
+  assert.equal(corruptFiles.length, 1);
+  assert.match(corruptFiles[0], /\.corrupt\.\d{8}T\d{6}Z\.[0-9a-f]{6}$/);
+
+  // 2b. Healthy DB briefly locked by another process waits via busy_timeout (set BEFORE WAL) and is NEVER quarantined
+  const busyDbPath = path.join(dir, 'busy.db');
+  const seedKernel = openStateKernel({ dbPath: busyDbPath });
+  seedKernel.saveRecipe({ name: 'keep-me', domain: 'desktop', steps: [{ action: 'wait', durationMs: 10 }] });
+  seedKernel.close();
+  const lockHolder = spawn(process.execPath, ['-e', `
+    import { DatabaseSync } from 'node:sqlite';
+    const db = new DatabaseSync(${JSON.stringify(busyDbPath)});
+    db.exec('BEGIN EXCLUSIVE');
+    process.stdout.write('LOCKED\\n');
+    setTimeout(() => { db.exec('COMMIT'); db.close(); }, 350);
+  `], { stdio: ['ignore', 'pipe', 'pipe'], windowsHide: true });
+  await new Promise(resolve => {
+    lockHolder.stdout.once('data', () => resolve());
+  });
+  const reopenedAfterBusy = openStateKernel({ dbPath: busyDbPath });
+  assert.equal(reopenedAfterBusy.recoveredFromCorruption, false);
+  assert.equal(reopenedAfterBusy.getRecipe('keep-me')?.name, 'keep-me');
+  reopenedAfterBusy.close();
+  await once(lockHolder, 'exit');
+  assert.equal((await readdir(dir)).filter(f => f.startsWith('busy.db.corrupt.')).length, 0);
+
+  // 3. Policy deny, UUID opId, regex validation, empty candidateHash blocked, hasOwn rendering
+  const dbPath = path.join(dir, 'main.db');
+  const kernel = openStateKernel({ dbPath });
+  kernelToClose = kernel;
+
+  assert.throws(
+    () => kernel.upsertPolicyRule({ ruleId: 'bad-re', matchPattern: '[unclosed', action: 'deny' }),
+    err => err?.code === 'INVALID_POLICY_PATTERN',
+  );
+  assert.throws(
+    () => kernel.upsertPolicyRule({ ruleId: 'long-re', matchPattern: 'a'.repeat(501), action: 'deny' }),
+    err => err?.code === 'INVALID_POLICY_PATTERN',
+  );
+
+  kernel.upsertPolicyRule({ ruleId: 'custom:deny-wire', domain: 'browser', matchPattern: 'wire\\s+transfer', action: 'deny', riskLevel: 'critical', description: '禁止大额电汇' });
+  const denied = evaluatePolicyGate({ domain: 'browser', text: 'execute wire transfer now', kernel });
+  assert.equal(denied.allowed, false);
+  assert.equal(denied.code, 'POLICY_DENIED');
+  assert.equal(denied.riskLevel, 'critical');
+  assert.equal(denied.matchedRule?.ruleId, 'custom:deny-wire');
+
+  const g1 = evaluatePolicyGate({ domain: 'browser', text: '确认支付 100', kernel });
+  const g2 = evaluatePolicyGate({ domain: 'browser', text: '确认支付 100', kernel });
+  assert.equal(g1.approvalRequired, true);
+  assert.notEqual(g1.operationId, g2.operationId);
+  assert.match(g1.operationId, /^op_[0-9a-f-]{12}$/);
+  assert.match(g1.message, new RegExp(g1.operationId));
+  assert.match(g1.message, new RegExp(g1.approvalId));
+
+  // verifyAndConsumeApproval: non-empty snapshot_hash cannot be bypassed with empty candidateHash
+  const ticket = kernel.issueApproval({ operationId: 'op-hash-1', actionSummary: 'Pay', snapshotHash: 'snap-expected' });
+  assert.equal(kernel.decideApproval(ticket.approvalId, 'approve_once').ok, true);
+  assert.equal(kernel.decideApproval(ticket.approvalId, 'reject').code, 'APPROVAL_ALREADY_DECIDED');
+  const emptyBypass = kernel.verifyAndConsumeApproval({ operationId: 'op-hash-1', approvalId: ticket.approvalId });
+  assert.equal(emptyBypass.ok, false);
+  assert.equal(emptyBypass.code, 'TARGET_SNAPSHOT_DRIFTED');
+  assert.equal(kernel.verifyAndConsumeApproval({ operationId: 'op-hash-1', approvalId: ticket.approvalId, currentSnapshotHash: 'snap-expected' }).ok, true);
+
+  // renderRecipeSteps uses Object.hasOwn to block prototype chain keys
+  assert.throws(
+    () => renderRecipeSteps([{ op: 'fill', selector: '#x', value: '{{toString}}' }], {}),
+    err => err?.code === 'RECIPE_PARAM_MISSING' && err?.param === 'toString',
+  );
+  assert.throws(
+    () => renderRecipeSteps([{ op: 'fill', selector: '#x', value: '{{constructor}}' }], {}),
+    err => err?.code === 'RECIPE_PARAM_MISSING' && err?.param === 'constructor',
+  );
+});
+
+test('artifact-gc, atomic-fs, and cross-process-lease P0/P1 safety fixes', async t => {
+  const { buildDefaultGcTargets } = await import('./artifact-gc.mjs');
+  const { formatLeaseFilename, isLeaseStale, reclaimStaleLock } = await import('./cross-process-lease.mjs');
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-shared-safety-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. artifact-gc: refuse to clear non-empty file with 0 parsed lines, buildDefaultGcTargets({ env })
+  const blanksFile = path.join(dir, 'blanks.jsonl');
+  await writeFile(blanksFile, ' '.repeat(1024), 'utf8');
+  const noTrunc = await rotateJsonlIfOversized(blanksFile, { maxBytes: 100, keepLines: 5 });
+  assert.equal(noTrunc.rotated, false);
+  assert.equal(noTrunc.beforeBytes, 1024);
+  assert.equal((await readFile(blanksFile, 'utf8')).length, 1024);
+
+  const envTargets = buildDefaultGcTargets({ env: { AAP_DATA_DIR: dir } });
+  assert.ok(envTargets.some(x => x.dir.includes('traces')));
+
+  // 2. atomic-fs: corrupt main file does not poison good .last-good; quarantine recovery writes back main file; SCHEMA_TOO_NEW on .last-good propagates
+  const cfgPath = path.join(dir, 'state.json');
+  await atomicWriteJson(cfgPath, { schemaVersion: 1, minReaderVersion: 1, ok: 'v1' });
+  await atomicWriteJson(cfgPath, { schemaVersion: 1, minReaderVersion: 1, ok: 'v2' }, { backupLastGood: true });
+  // Corrupt main file and attempt an atomicWriteJson: .last-good must remain valid JSON ('v1'), NOT corrupted text
+  await writeFile(cfgPath, '{corrupted main', 'utf8');
+  await atomicWriteJson(cfgPath, { schemaVersion: 1, minReaderVersion: 1, ok: 'v3' }, { backupLastGood: true });
+  const backupAfterCorruptWrite = JSON.parse(await readFile(`${cfgPath}.last-good`, 'utf8'));
+  assert.equal(backupAfterCorruptWrite.ok, 'v1');
+
+  // Corrupt main file again and recover with quarantineOnCorrupt -> second read MUST succeed (not missing: true)
+  await writeFile(cfgPath, '{broken again', 'utf8');
+  const firstRecover = await readVersionedJson(cfgPath, { maxSupportedVersion: 1, quarantineOnCorrupt: true });
+  assert.equal(firstRecover.ok, true);
+  assert.equal(firstRecover.recoveredFromLastGood, true);
+  const secondRead = await readVersionedJson(cfgPath, { maxSupportedVersion: 1 });
+  assert.equal(secondRead.ok, true);
+  assert.equal(secondRead.missing, undefined);
+  assert.equal(secondRead.data.ok, 'v1');
+
+  // SCHEMA_TOO_NEW on .last-good must NOT be swallowed as CORRUPT_JSON
+  const futureCfg = path.join(dir, 'future-cfg.json');
+  await writeFile(`${futureCfg}.last-good`, JSON.stringify({ schemaVersion: 5, minReaderVersion: 5, x: 1 }), 'utf8');
+  await writeFile(futureCfg, '{corrupt', 'utf8');
+  const tooNewFromBackup = await readVersionedJson(futureCfg, { maxSupportedVersion: 2, fallbackLastGood: true });
+  assert.equal(tooNewFromBackup.ok, false);
+  assert.equal(tooNewFromBackup.code, 'SCHEMA_TOO_NEW');
+
+  // mergePreservingEnvelope deep merges nested plain objects & accepts schemaVersion alias
+  const deepMerged = mergePreservingEnvelope(
+    { schemaVersion: 3, minReaderVersion: 1, nested: { known: 'old', futureNested: { keep: 42 } } },
+    { nested: { known: 'new' } },
+    { schemaVersion: 2 },
+  );
+  assert.equal(deepMerged.schemaVersion, 3);
+  assert.deepEqual(deepMerged.nested, { known: 'new', futureNested: { keep: 42 } });
+
+  // 3. cross-process-lease: filename collision prevention, TOCTOU reclaim restore, in-place renew safety, 1.5s sweep grace, no bootBucket false stale
+  assert.equal(formatLeaseFilename('desktop', 'physical'), 'desktop__physical.lease.json');
+  assert.notEqual(formatLeaseFilename('s', 'a:b'), formatLeaseFilename('s', 'a_b'));
+
+  // Legacy bootBucket mismatch must NOT falsely mark a live current-PID lease stale
+  assert.equal(
+    isLeaseStale({ leaseId: 'live-1', pid: process.pid, expiresAt: Date.now() + 60_000, bootBucket: 1 }).stale,
+    false,
+  );
+
+  // reclaimStaleLock with wrong expectedLeaseId restores a live lock instead of deleting it
+  const leaseDir = path.join(dir, 'leases');
+  const liveLease = await acquireCrossProcessLease({ dir: leaseDir, scope: 'test', key: 'reclaim', ttlMs: 30_000 });
+  const stolen = await reclaimStaleLock(liveLease.lockPath, 'some-old-lease-id');
+  assert.equal(stolen, false);
+  const restoredPayload = JSON.parse(await readFile(liveLease.lockPath, 'utf8'));
+  assert.equal(restoredPayload.leaseId, liveLease.leaseId);
+
+  // renew() succeeds while owned, and refuses without overwriting if replaced by another holder
+  assert.equal(await liveLease.renew(30_000), true);
+  await writeFile(liveLease.lockPath, JSON.stringify({
+    leaseId: 'other-holder',
+    pid: process.pid,
+    expiresAt: Date.now() + 60_000,
+  }), 'utf8');
+  assert.equal(await liveLease.renew(30_000), false);
+  assert.equal(JSON.parse(await readFile(liveLease.lockPath, 'utf8')).leaseId, 'other-holder');
+  await liveLease.release();
+  // release() did not unlink other-holder's lock
+  assert.equal(JSON.parse(await readFile(liveLease.lockPath, 'utf8')).leaseId, 'other-holder');
+
+  // sweepStaleLeases respects 1.5s initializing grace period on a freshly created empty .lease.json
+  const initDir = path.join(dir, 'init-leases');
+  await mkdir(initDir, { recursive: true });
+  await writeFile(path.join(initDir, 'fresh__init.lease.json'), '', 'utf8');
+  const sweptInit = await sweepStaleLeases(initDir, { fix: true });
+  assert.equal(sweptInit.stale.length, 0);
+  assert.equal(sweptInit.active.length, 1);
+});
+
+test('recipe-compiler P1 fixes: no /g lastIndex bug, #feedback not fragile, url_prefix safe truncation, aligned stepIndex, drag both-coords, pointer ops, sensitive query keys', () => {
+  // 1. Repeated placeholder checks unaffected by /g lastIndex
+  assert.equal(normalizeRouteTemplate('https://a.test/{{id}}/edit'), 'https://a.test/:param/edit');
+  assert.equal(normalizeRouteTemplate('https://a.test/{{id}}/view'), 'https://a.test/:param/view');
+
+  // 2. #feedback is NOT flagged as dynamic; .css-1a2b3c4d / #a1b2c3d4 / UUID ARE flagged
+  const feedbackQ = assessRecipeQuality({
+    domain: 'browser',
+    steps: [{ op: 'goto', url: 'https://a.test/home' }, { op: 'click', selector: '#feedback' }],
+    assertions: [{ type: 'min_steps', count: 2 }],
+  });
+  assert.equal(feedbackQ.score, 100);
+  const hashQ = assessRecipeQuality({
+    domain: 'browser',
+    steps: [{ op: 'goto', url: 'https://a.test/home' }, { op: 'click', selector: '#a1b2c3d4' }],
+    assertions: [{ type: 'min_steps', count: 2 }],
+  });
+  assert.ok(hashQ.score < 100);
+
+  // 3. Browser compile: sensitive query keys stripped, url_prefix stops before :id, stepIndex/min_steps aligned to steps, pointer ops supported
+  const bArt = compileRecipeArtifactFromTraceEvents([
+    { event: 'task_started', replayUrl: 'https://erp.test/orders/123456?auth_token=a&session_id=b&client_secret=c&csrf_token=d&view=full' },
+    { event: 'replayable_step', op: 'fill', selector: '#q1', value: '{{q1}}', ok: true },
+    { event: 'replayable_step', op: 'fill', selector: '#q2', value: '{{q2}}', ok: true },
+    { event: 'replayable_step', op: 'pointer_click', x: 120, y: 240, button: 'left', ok: true },
+    { event: 'replayable_step', op: 'pointer_drag', fromX: 10, fromY: 20, toX: 200, toY: 220, steps: 5, ok: true },
+    { event: 'replayable_step', op: 'pointer_wheel', x: 100, y: 100, deltaY: 300, ok: true },
+    { event: 'page_navigated', url: 'https://erp.test/orders/123456/detail' },
+    { event: 'batch_step', ok: true, stepSpec: { op: 'read', selector: '#summary' } },
+  ], { domain: 'browser' });
+  assert.equal(bArt.startUrl, 'https://erp.test/orders/123456?view=full');
+  assert.equal(bArt.steps[1].value, '{{q1}}');
+  assert.equal(bArt.steps[2].value, '{{q2}}');
+  assert.ok(bArt.steps.some(s => s.op === 'pointer_click' && s.x === 120 && s.y === 240));
+  assert.ok(bArt.steps.some(s => s.op === 'pointer_drag' && s.toX === 200));
+  assert.ok(bArt.steps.some(s => s.op === 'pointer_wheel' && s.deltaY === 300));
+  assert.ok(bArt.assertions.some(a => a.type === 'url_prefix' && a.value === 'https://erp.test/orders'));
+  assert.ok(bArt.assertions.some(a => a.type === 'min_steps' && a.count === bArt.steps.length));
+  const readIdx = bArt.steps.findIndex(s => s.op === 'read');
+  assert.ok(bArt.assertions.some(a => a.type === 'step_text_non_empty' && a.stepIndex === readIdx));
+
+  // 4. Desktop drag: must normalize BOTH start and end coords to mark coordinateSpace='normalized'
+  const dPartial = compileRecipeArtifactFromTraceEvents([
+    { event: 'batch_step', action: 'drag', x: 200, y: 200, endX: 9999, endY: 9999, windowBounds: { x: 100, y: 100, width: 400, height: 400 }, ok: true },
+  ], { domain: 'desktop' });
+  assert.equal(dPartial.steps[0].coordinateSpace, undefined);
+  assert.equal(dPartial.steps[0].x, 200);
+  assert.equal(dPartial.steps[0].endX, 9999);
+
+  const dBoth = compileRecipeArtifactFromTraceEvents([
+    { event: 'batch_step', action: 'drag', x: 200, y: 200, endX: 300, endY: 300, windowBounds: { x: 100, y: 100, width: 400, height: 400 }, ok: true },
+  ], { domain: 'desktop' });
+  assert.equal(dBoth.steps[0].coordinateSpace, 'normalized');
+  assert.equal(dBoth.steps[0].x, 250);
+  assert.equal(dBoth.steps[0].endX, 500);
+});
+
+test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_inspect windowId mapping, reconcile_confirm hardening, local.json gatewayUrl & child stdio hardening', async t => {
+  const { createStdioMcpChild } = await import('./hub-stdio.mjs');
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-hub-p0p1-'));
+  const env = { ...process.env, AAP_DATA_DIR: dir };
+  const kernel = openStateKernel({ dbPath: path.join(dir, 'state', 'aap.db'), env });
+  const calls = [];
+  let batchResponse = null;
+  let probeCalls = 0;
+  let lastProbedUrl = '';
+  let elicitDecision = 'reject';
+  let hub;
+  hub = createAapHub({
+    kernel,
+    env,
+    probeGateway: async ({ gatewayUrl }) => {
+      probeCalls += 1;
+      lastProbedUrl = gatewayUrl;
+      return { available: false, gatewayUrl };
+    },
+    sendToClient: msg => {
+      if (msg.method === 'elicitation/create' && msg.id) {
+        setImmediate(() => {
+          void hub.handleJsonRpc({
+            jsonrpc: '2.0',
+            id: msg.id,
+            result: elicitDecision === 'accept' ? { action: 'accept', content: { confirm: true } } : { action: 'decline' },
+          });
+        });
+      }
+    },
+    callDownstream: async (kind, toolName, args) => {
+      calls.push({ kind, toolName, args });
+      if (toolName === 'browser_batch' && batchResponse) return batchResponse(args);
+      if (toolName === 'desktop_batch' && args.operationId === 'desk-elicit-op' && !args.approvalId) {
+        const ticket = kernel.issueApproval({ operationId: 'desk-elicit-op', actionSummary: 'Delete desktop file', requireHumanChannel: true });
+        const sc = { status: 'approval_required', operationId: 'desk-elicit-op', approvalId: ticket.approvalId };
+        return { content: [{ type: 'text', text: JSON.stringify(sc) }], structuredContent: sc };
+      }
+      if (toolName === 'browser_task' && args.operation?.id === 'status-url-op' && !args.approvalId) {
+        const ticket = kernel.issueApproval({ operationId: 'status-url-op', actionSummary: 'Submit', requireHumanChannel: true });
+        const sc = { status: 'approval_required', operationId: 'status-url-op', approvalId: ticket.approvalId };
+        return { content: [{ type: 'text', text: JSON.stringify(sc) }], structuredContent: sc };
+      }
+      const sc = { ok: true, toolName, args };
+      return { content: [{ type: 'text', text: JSON.stringify(sc) }], structuredContent: sc };
+    },
+  });
+  t.after(async () => {
+    await hub.close();
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. HUB_TOOLS check: no deepseek-v4.1-flash hardcode, aap_trace has includeLocalhost, total JSON < 5000B
+  const browserTool = hub.tools.find(x => x.name === 'browser_task');
+  assert.doesNotMatch(browserTool.description, /deepseek-v4\.1-flash/i);
+  const traceTool = hub.tools.find(x => x.name === 'aap_trace');
+  assert.ok(traceTool.inputSchema.properties.includeLocalhost);
+  assert.ok(Buffer.byteLength(JSON.stringify(hub.tools), 'utf8') < 5_000);
+
+  // 2. desktop_inspect maps targetWindowId -> windowId
+  await hub.callTool('desktop_inspect', { targetWindowId: 4242, includeA11y: true });
+  assert.equal(calls.at(-1).args.windowId, 4242);
+  assert.equal(calls.at(-1).args.targetWindowId, undefined);
+  assert.equal(calls.at(-1).args.includeAccessibility, true);
+
+  // 3. handleHubDiscoverTool reads gatewayUrl from browser_task/local.json and skips TCP probe on topic='recipes'
+  const browserCfgDir = path.join(dir, 'mcp', 'browser_task');
+  await mkdir(browserCfgDir, { recursive: true });
+  await writeFile(path.join(browserCfgDir, 'local.json'), JSON.stringify({ gatewayUrl: 'http://127.0.0.1:29999/v1/messages' }), 'utf8');
+  probeCalls = 0;
+  await hub.callTool('aap_discover', { topic: 'recipes' });
+  assert.equal(probeCalls, 0, 'topic=recipes must not run TCP gateway probe');
+  const discAll = (await hub.callTool('aap_discover', {})).structuredContent;
+  assert.equal(probeCalls, 1);
+  assert.equal(lastProbedUrl, 'http://127.0.0.1:29999/v1/messages');
+  assert.equal(discAll.capabilities.gatewayUrl, 'http://127.0.0.1:29999/v1/messages');
+
+  // 4. Browser recipe fast-path guards
+  kernel.saveRecipe({
+    name: 'search-orders',
+    domain: 'browser',
+    description: 'Search customer orders',
+    steps: [
+      { op: 'goto', url: 'https://portal.test/orders?tab=active' },
+      { op: 'fill', selector: '#q', value: '{{q}}' },
+      { op: 'read', selector: '#res' },
+    ],
+    assertions: [
+      { type: 'min_steps', count: 3 },
+      { type: 'step_text_non_empty', stepIndex: 2 },
+    ],
+  });
+
+  // 4a. Non-fallback non-penalty error (POLICY_DENIED) must NOT deduct health or fall back to L2
+  calls.length = 0;
+  batchResponse = () => ({
+    isError: true,
+    content: [{ type: 'text', text: JSON.stringify({ ok: false, error: { code: 'POLICY_DENIED', message: 'Denied' } }) }],
+    structuredContent: { ok: false, error: { code: 'POLICY_DENIED', message: 'Denied' } },
+  });
+  const policyBlocked = await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=active',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+  });
+  assert.equal(policyBlocked.isError, true);
+  assert.equal(policyBlocked.structuredContent.error.code, 'POLICY_DENIED');
+  assert.equal(calls.length, 1);
+  assert.equal(kernel.getRecipe('search-orders').failureStreak, 0);
+
+  // 4b. useRecipe: true must NOT blindly match unrelated goal or different route even when candidates.length === 1
+  calls.length = 0;
+  batchResponse = null;
+  await hub.callTool('browser_task', {
+    goal: 'Delete user profile',
+    startUrl: 'https://portal.test/orders?tab=active',
+    advanced: { useRecipe: true, recipeParams: { q: '123' } },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].toolName, 'browser_task');
+
+  // 4c. mode='readonly' skips fast path when recipe has mutating steps
+  calls.length = 0;
+  await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=active',
+    mode: 'readonly',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].toolName, 'browser_task');
+
+  // 4d. Unsupported advanced params (mockRoutes / recordVideo) skip fast path
+  calls.length = 0;
+  await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=active',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' }, mockRoutes: [{ urlPattern: '**/api/*' }] },
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].toolName, 'browser_task');
+
+  // 4e. Different query string does NOT strip leading goto; assertions aligned to 3 steps pass; same query DOES strip & remaps assertions -1
+  calls.length = 0;
+  batchResponse = batchArgs => {
+    const payload = {
+      ok: true,
+      finalUrl: 'https://portal.test/orders?tab=active',
+      completedSteps: batchArgs.steps.length,
+      steps: batchArgs.steps.map(s => ({ op: s.op, ok: true, text: s.op === 'read' ? 'FOUND' : undefined })),
+    };
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+  };
+  const diffQueryRes = await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=archived',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+  });
+  assert.equal(diffQueryRes.isError, undefined);
+  assert.equal(calls[0].args.steps.length, 3, 'different query string must keep leading goto');
+  assert.equal(calls[0].args.steps[0].op, 'goto');
+
+  calls.length = 0;
+  const sameQueryRes = await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=active',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+  });
+  assert.equal(sameQueryRes.isError, undefined);
+  assert.equal(calls[0].args.steps.length, 2, 'identical origin+path+search strips leading goto and remaps assertions -1');
+
+  // 4f. Post-execution assertion failure on mutating recipe must NOT fall back to L2
+  calls.length = 0;
+  batchResponse = batchArgs => {
+    const payload = {
+      ok: true,
+      finalUrl: 'https://portal.test/orders?tab=active',
+      completedSteps: batchArgs.steps.length,
+      steps: batchArgs.steps.map(s => ({ op: s.op, ok: true, text: '' })),
+    };
+    return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+  };
+  const mutAssertFail = await hub.callTool('browser_task', {
+    goal: 'Search customer orders',
+    startUrl: 'https://portal.test/orders?tab=active',
+    advanced: { recipe: 'search-orders', recipeParams: { q: '123' } },
+  });
+  assert.equal(mutAssertFail.isError, true);
+  assert.equal(mutAssertFail.structuredContent.error.code, 'RECIPE_ASSERTION_FAILED');
+  assert.equal(calls.length, 1, 'must NOT fall back to L2 after mutating batch failed post-assertion');
+
+  // 5. desktop_batch human elicitation rejection must NOT deduct recipe health score
+  await hub.handleJsonRpc({ jsonrpc: '2.0', id: 901, method: 'initialize', params: { capabilities: { elicitation: {} } } });
+  kernel.saveRecipe({ name: 'desk-del', domain: 'desktop', steps: [{ action: 'click', x: 10, y: 10 }] });
+  elicitDecision = 'reject';
+  const deskDeclined = await hub.callTool('desktop_batch', { recipe: 'desk-del', operationId: 'desk-elicit-op' });
+  assert.equal(deskDeclined.isError, true);
+  assert.equal(deskDeclined.structuredContent.error.code, 'APPROVAL_REJECTED_BY_USER');
+  assert.equal(kernel.getRecipe('desk-del').failureStreak, 0);
+
+  // 6. browser_task elicitation retry preserves advanced.operation.statusUrl
+  elicitDecision = 'accept';
+  calls.length = 0;
+  const retryStatus = await hub.callTool('browser_task', {
+    goal: 'Submit form',
+    startUrl: 'https://portal.test/submit',
+    operationId: 'status-url-op',
+    advanced: { operation: { statusUrl: 'https://portal.test/api/status/1' } },
+  });
+  assert.equal(retryStatus.isError, undefined);
+  assert.equal(calls.at(-1).args.operation?.statusUrl, 'https://portal.test/api/status/1');
+  assert.ok(calls.at(-1).args.approvalId);
+
+  // 7. aap_resume(reconcile_confirm) enum check, OPERATION_NOT_FOUND, and strict mode block
+  const badEnum = await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: 'op-x', confirmedEffect: 'bogus' });
+  assert.equal(badEnum.structuredContent.error.code, 'INVALID_ARGS');
+  const notFound = await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: 'op-missing', confirmedEffect: 'applied' });
+  assert.equal(notFound.structuredContent.error.code, 'OPERATION_NOT_FOUND');
+  kernel.reserveOperation({ operationId: 'op-strict-rec', domain: 'browser', target: 'https://a.test' });
+  kernel.setApprovalPolicyMode('strict');
+  const strictBlock = await hub.callTool('aap_resume', { op: 'reconcile_confirm', operationId: 'op-strict-rec', confirmedEffect: 'applied' });
+  assert.equal(strictBlock.structuredContent.error.code, 'HUMAN_CHANNEL_REQUIRED');
+
+  // 8. createStdioMcpChild: heavy stderr drain (8KB ring), init timeout kills & evicts, graceful stdin.end close, internal progressToken does not leak upstream
+  const noisyChild = path.join(dir, 'noisy-child.mjs');
+  const cleanupMarker = path.join(dir, 'cleanup-marker.txt');
+  await writeFile(noisyChild, `
+    import fs from 'node:fs';
+    import readline from 'node:readline';
+    // Emit >24KB to stderr to verify continuous draining with no pipe deadlock
+    for (let i = 0; i < 40; i++) process.stderr.write('E'.repeat(1024) + '\\n');
+    const rl = readline.createInterface({ input: process.stdin });
+    rl.on('line', line => {
+      const msg = JSON.parse(line);
+      if (msg.method === 'initialize') {
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'noisy', version: '1.0' } } }) + '\\n');
+      } else if (msg.method === 'tools/call') {
+        const tok = msg.params?._meta?.progressToken;
+        if (tok !== undefined) {
+          process.stdout.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/progress', params: { progressToken: tok, progress: 1 } }) + '\\n');
+        }
+        process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, sawToken: Boolean(tok) }) }] } }) + '\\n');
+      }
+    });
+    process.stdin.once('end', () => {
+      fs.writeFileSync(${JSON.stringify(cleanupMarker)}, 'graceful-ok', 'utf8');
+      process.exit(0);
+    });
+  `, 'utf8');
+
+  const childHandle = createStdioMcpChild(noisyChild);
+  const resCall = await childHandle.callTool('ping', {});
+  assert.equal(JSON.parse(resCall.content[0].text).ok, true);
+  assert.ok(childHandle.getStderrTail().length > 0 && childHandle.getStderrTail().length <= 8 * 1024);
+  await childHandle.close();
+  assert.equal(await readFile(cleanupMarker, 'utf8'), 'graceful-ok');
+
+  // Internal downstreamToken on browser_task without upstream progressToken does NOT leak progress notification to client
+  const emittedNotes = [];
+  const internalTokHub = createAapHub({
+    kernel: openStateKernel({ dbPath: ':memory:' }),
+    env,
+    downstreamEntries: { browser: noisyChild },
+    sendToClient: note => emittedNotes.push(note),
+    probeGateway: async () => ({ available: false }),
+  });
+  t.after(() => internalTokHub.close());
+  const longRes = await internalTokHub.handleJsonRpc({
+    jsonrpc: '2.0',
+    id: 500,
+    method: 'tools/call',
+    params: { name: 'browser_task', arguments: { goal: 'test', startUrl: 'https://example.com' } },
+  });
+  assert.equal(JSON.parse(longRes.result.content[0].text).sawToken, true);
+  assert.equal(emittedNotes.filter(n => n.method === 'notifications/progress').length, 0);
+
+  // Initialize timeout kills hung child and triggers onExit
+  const hungChild = path.join(dir, 'hung-child.mjs');
+  await writeFile(hungChild, 'setInterval(() => {}, 1000);\n', 'utf8');
+  let exitCalled = false;
+  const hungHandle = createStdioMcpChild(hungChild, { initTimeoutMs: 200, onExit: () => { exitCalled = true; } });
+  await assert.rejects(() => hungHandle.callTool('ping', {}), /Downstream MCP timeout for initialize/);
+  assert.equal(exitCalled, true);
 });

@@ -29,11 +29,11 @@ export function collectSnapshotVisibleIds(formattedTree) {
   return ids;
 }
 
-export function formatPairedSnapshot(tree, full = false, links = undefined, identityMap = undefined, controlStates = undefined) {
-  let enriched = enrichSnapshotLinks(tree, links);
+function applySnapshotAnnotations(text, identityMap, controlStates) {
+  let out = text;
   if (controlStates && typeof controlStates === 'object') {
     let stateAnnotated = 0;
-    enriched = enriched.split('\n').map(line => {
+    out = out.split('\n').map(line => {
       if (stateAnnotated >= 80) return line;
       const id = /^\s*\[(\d+(?:-\d+)*)\]\s+\S+/.exec(line)?.[1];
       const tag = id && controlStates[id];
@@ -44,17 +44,30 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
   }
   if (identityMap) {
     let annotated = 0;
-    enriched = enriched.split('\n').map(line => {
+    out = out.split('\n').map(line => {
       const id = /^\s*\[(\d+(?:-\d+)*)\] (?:button|link|textbox|combobox|checkbox|radio|spinbutton|tab)\b/.exec(line)?.[1];
       const identity = id && identityMap[id];
       if (!identity || annotated >= 24) return line;
-      const [, attributes] = JSON.parse(identity);
-      const attr = attributes.find(([name, value]) => name === 'id' && /^[A-Za-z_][\w-]{0,79}$/.test(value));
+      let attributes;
+      try {
+        const parsed = JSON.parse(identity);
+        attributes = Array.isArray(parsed) && Array.isArray(parsed[1]) ? parsed[1] : null;
+      } catch {
+        attributes = null;
+      }
+      if (!attributes) return line;
+      const attr = attributes.find(item => Array.isArray(item) && item[0] === 'id' && /^[A-Za-z_][\w-]{0,79}$/.test(item[1]));
       if (!attr) return line;
       annotated += 1;
       return line + ' [CSS #' + attr[1] + ']';
     }).join('\n');
   }
+  return out;
+}
+
+export function formatPairedSnapshot(tree, full = false, links = undefined, identityMap = undefined, controlStates = undefined) {
+  const enriched = enrichSnapshotLinks(tree, links);
+  const finalize = body => applySnapshotAnnotations(body, identityMap, controlStates);
   const mainBudget = 12_000;
   const nonMainBudget = full ? 24_000 : 16_000;
   const PORTAL_OVERLAY_RE = /^\s*\[[^\]]+\] (?:dialog|alertdialog|menu|listbox|grid)(?:$|[:,])/;
@@ -72,11 +85,11 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
     return { endIdx, text };
   };
 
-  // 先执行结构降噪压缩（折叠深层空 div 包装与重复文本）再判定是否超预算，
-  // 避免 React/Tailwind 页面因原始空 div 超过 12KB 被误裁为仅保留 <main> 而丢失顶部非语义搜索/筛选栏。
+  // 先执行结构降噪压缩与 <main>/浮层裁剪，再在最终保留节点上施加 controlStates(80) 与 [CSS #id](24) 上限，
+  // 避免被裁掉的导航栏/侧栏提前消耗完状态标签与 CSS id 提示名额。
   const preCompacted = compactSnapshot(enriched, { maxChars: 120_000 });
-  if (preCompacted.length <= mainBudget) return compactSnapshot(preCompacted);
-  if (full && preCompacted.length <= nonMainBudget) return preCompacted;
+  if (preCompacted.length <= mainBudget) return finalize(compactSnapshot(preCompacted));
+  if (full && preCompacted.length <= nonMainBudget) return finalize(preCompacted);
 
   const lines = preCompacted.split(/\r?\n/);
   const landmarks = !full
@@ -86,7 +99,7 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
   // 即使页面没有 <main> 语义标签（或 full: true 超 24KB），裁剪时也必须保留挂载在文档尾部的活动浮层/Portal
   // （如 Compose 弹窗、MUI Select/Popover、日期弹层、结算抽屉），防止被线性截断导致“失明”。
   if (landmarks.length !== 1) {
-    if (preCompacted.length <= nonMainBudget) return preCompacted;
+    if (preCompacted.length <= nonMainBudget) return finalize(preCompacted);
     const headBudget = Math.max(8_000, nonMainBudget - 5_200);
     const tailOverlays = [];
     let charPos = 0;
@@ -105,7 +118,7 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
       const overlayBlock = compactSnapshot(tailOverlays.join('\n'), { maxChars: 5_500 });
       const headLimit = Math.max(6_500, nonMainBudget - overlayBlock.length - 200);
       const headBlock = compactSnapshot(preCompacted, { maxChars: headLimit });
-      return `${headBlock}\n\n[Active overlay / portal at end of page]\n${overlayBlock}`;
+      return finalize(`${headBlock}\n\n[Active overlay / portal at end of page]\n${overlayBlock}`);
     }
     // 部分框架弹窗挂载于 <body> 末尾且未标 role="dialog"；若尾部包含交互表单控件则执行头尾保留裁剪
     const tailSliceStart = Math.max(headBudget, preCompacted.length - 4_500);
@@ -117,16 +130,16 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
       const lastNl = preCompacted.lastIndexOf('\n', cut);
       const headPart = preCompacted.slice(0, lastNl > cut * 0.6 ? lastNl : cut);
       const omitted = Math.max(0, preCompacted.length - headPart.length - tailText.length);
-      return `${headPart}\n... [middle truncated: ${omitted} chars omitted — use query or scroll to inspect] ...\n[Tail / floating controls]\n${tailText}`;
+      return finalize(`${headPart}\n... [middle truncated: ${omitted} chars omitted — use query or scroll to inspect] ...\n[Tail / floating controls]\n${tailText}`);
     }
-    return compactSnapshot(preCompacted, { maxChars: nonMainBudget });
+    return finalize(compactSnapshot(preCompacted, { maxChars: nonMainBudget }));
   }
 
   const start = landmarks[0];
   const indent = lines[start].length - lines[start].trimStart().length;
   let end = start + 1;
   while (end < lines.length && (!/^\s*\[\d+(?:-\d+)*\]/.test(lines[end]) || lines[end].length - lines[end].trimStart().length > indent)) end++;
-  if (end === start + 1) return compactSnapshot(preCompacted, { maxChars: nonMainBudget });
+  if (end === start + 1) return finalize(compactSnapshot(preCompacted, { maxChars: nonMainBudget }));
   const main = lines.slice(start, end).map(line => line.startsWith(' '.repeat(indent)) ? line.slice(indent) : line).join('\n');
 
   // 现代 SPA（React/Vue/Radix/MUI/AntD）常将 Modal/DatePicker/Popover/Menu 通过 Portal 挂载在 <main> 之外，
@@ -165,9 +178,9 @@ export function formatPairedSnapshot(tree, full = false, links = undefined, iden
       mainBlock,
       ...(overlayBlock ? ['\n[Active overlay / portal outside <main>]\n' + overlayBlock] : []),
     ];
-    return sections.join('\n');
+    return finalize(sections.join('\n'));
   }
-  return compactSnapshot(lines[0] + '\n[Main content view. Use snapshot({full:true}) for the rest of the page.]\n' + main, { maxChars: mainBudget });
+  return finalize(compactSnapshot(lines[0] + '\n[Main content view. Use snapshot({full:true}) for the rest of the page.]\n' + main, { maxChars: mainBudget }));
 }
 
 export function isPageLink(href, currentUrl, origins) {

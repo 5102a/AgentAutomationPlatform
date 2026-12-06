@@ -93,10 +93,21 @@ test('Windows 原生桌面基准套件：tasks.json 去重校验与 WinForms Fix
   assert.ok(built.exePath.endsWith('AapBenchmarkFixture.exe'));
 });
 
-test('resolveDesktopAppCandidates 支持 Windows 与 macOS 中文应用名别名映射', () => {
+test('resolveDesktopAppCandidates 支持 Windows 与 macOS 应用名大小写不敏感别名映射且不含危险短别名', () => {
   assert.deepEqual(resolveDesktopAppCandidates('记事本', 'win32'), ['记事本', 'notepad', 'Notepad']);
   assert.deepEqual(resolveDesktopAppCandidates('微信', 'win32'), ['微信', 'WeChat', 'Weixin']);
   assert.deepEqual(resolveDesktopAppCandidates('飞书', 'win32'), ['飞书', 'Feishu', 'Lark']);
+  assert.deepEqual(resolveDesktopAppCandidates('edge', 'win32'), ['edge', 'msedge', 'Microsoft Edge']);
+  assert.equal(resolveDesktopAppCandidates('终端', 'win32').includes('wt'), false);
+  assert.equal(resolveDesktopAppCandidates('终端', 'win32').includes('cmd'), false);
+  assert.equal(resolveDesktopAppCandidates('命令提示符', 'win32').includes('cmd'), false);
   assert.deepEqual(resolveDesktopAppCandidates('计算器', 'darwin'), ['计算器', 'Calculator']);
   assert.deepEqual(resolveDesktopAppCandidates('Notepad', 'win32'), ['Notepad']);
+});
+
+test('Windows DesktopHelper.Input.cs 滚轮方向与倍率规范换算（正 deltaY 向下为负 Win32 wheel delta）', async () => {
+  const src = await readFile(path.join(MODULE_ROOT, 'helper-win', 'DesktopHelper.Input.cs'), 'utf8');
+  assert.match(src, /NormalizeWheelDelta\(dy,\s*true\)/);
+  assert.match(src, /NormalizeWheelDelta\(dx,\s*false\)/);
+  assert.doesNotMatch(src, /SendMouseWheel\(MOUSEEVENTF_WHEEL,\s*dy\s*\*\s*120\)/);
 });

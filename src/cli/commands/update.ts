@@ -1,4 +1,4 @@
-import { CliUsageError, flagBool, flagEnum, flagString, type ParsedArgs } from '../args.ts';
+import { assertAllowedFlags, CliUsageError, flagBool, flagEnum, flagString, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable, shortId } from '../format.ts';
 import { loadSharedModule, type TraceEngineModule } from '../shared-loader.ts';
@@ -79,6 +79,13 @@ function formatPlanTable(plan: readonly ComponentPlanItem[]): string {
   );
 }
 
+const UPDATE_ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  status: [],
+  rollback: ['to'],
+  check: ['source', 'version', 'repo', 'manifest', 'only', 'force'],
+  apply: ['source', 'version', 'repo', 'manifest', 'only', 'force', 'client', 'dry-run', 'skip-build'],
+};
+
 export async function runUpdateCommand(
   ctx: CliContext,
   action: string | undefined,
@@ -86,9 +93,11 @@ export async function runUpdateCommand(
   args: ParsedArgs,
 ): Promise<number> {
   const sub = action ?? 'apply';
-  if (!['status', 'check', 'apply', 'rollback'].includes(sub)) {
+  const allowed = UPDATE_ALLOWED_FLAGS[sub];
+  if (!allowed) {
     throw new CliUsageError(`未知 update 子命令：${sub}。支持：status、check、apply、rollback`);
   }
+  assertAllowedFlags(args, allowed, `aap update ${sub}`);
   if (rest.length > 0) {
     throw new CliUsageError(`update ${sub} 不接受多余位置参数：${rest.join(' ')}`);
   }

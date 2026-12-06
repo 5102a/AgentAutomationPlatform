@@ -68,8 +68,18 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   };
   const IDENTITY_ATTR_RE = /^(id|name|type|href|action|role|aria-label|aria-labelledby|title|for|data-(?:id|key|testid|.*[-_]id|.*[-_]key))$/i;
   const RECORD_KEY_ATTR_RE = /^data-(?:id|key|testid|.*[-_]id|.*[-_]key)$/i;
-  const VOLATILE_RECORD_NODE_SEL = '[role="alert"],[role="status"],[aria-live],.mage-error,.field-error,.validation-advice,.invalid-feedback';
+  const VOLATILE_RECORD_NODE_SEL = '[role="alert"],[role="status"],[aria-live]';
+  const FORM_CONTROL_SEL = 'input,select,textarea,[contenteditable],[role="textbox"],[role="combobox"],[role="spinbutton"],[role="checkbox"],[role="radio"],[role="switch"]';
   const RECORD_SEL = 'tr,[role="row"],li,[role="listitem"],article,[data-id],[data-key],[data-record-id],[data-record-key]';
+  const hasExplicitRecordKey = node => {
+    const rawAttrs = node?.attributes;
+    if (!rawAttrs) return false;
+    for (let i = 0; i < rawAttrs.length; i += 1) {
+      const a = rawAttrs[i];
+      if (a && Boolean(a.value) && RECORD_KEY_ATTR_RE.test(a.name)) return true;
+    }
+    return false;
+  };
   const recordOf = element => {
     let cur = element.parentElement;
     while (cur) {
@@ -86,6 +96,41 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       const volatile = clone.querySelectorAll?.(VOLATILE_RECORD_NODE_SEL);
       if (volatile) {
         for (let i = 0; i < volatile.length; i += 1) volatile[i]?.remove?.();
+      }
+      // 动态剔除被行内表单控件通过 aria-errormessage / aria-describedby 引用的错误提示节点
+      const labelIds = new Set();
+      const labelled = clone.querySelectorAll?.('[aria-labelledby]');
+      if (labelled) {
+        for (let i = 0; i < labelled.length; i += 1) {
+          const attr = labelled[i].getAttribute?.('aria-labelledby') || '';
+          for (const id of attr.split(/\s+/).filter(Boolean)) labelIds.add(id);
+        }
+      }
+      const describedControls = clone.querySelectorAll?.('[aria-errormessage],[aria-describedby]');
+      if (describedControls && describedControls.length > 0) {
+        const refIds = new Set();
+        for (let i = 0; i < describedControls.length; i += 1) {
+          const ctrl = describedControls[i];
+          const errAttr = ctrl.getAttribute?.('aria-errormessage') || '';
+          for (const id of errAttr.split(/\s+/).filter(Boolean)) refIds.add(id);
+          const descAttr = ctrl.getAttribute?.('aria-describedby') || '';
+          if (descAttr && (typeof ctrl.matches !== 'function' || ctrl.matches(FORM_CONTROL_SEL))) {
+            for (const id of descAttr.split(/\s+/).filter(Boolean)) {
+              if (!labelIds.has(id)) refIds.add(id);
+            }
+          }
+        }
+        if (refIds.size > 0) {
+          const idNodes = clone.querySelectorAll?.('[id]');
+          if (idNodes) {
+            for (let i = 0; i < idNodes.length; i += 1) {
+              const node = idNodes[i];
+              if (node && refIds.has(node.id) && !node.querySelector?.(FORM_CONTROL_SEL)) {
+                node.remove?.();
+              }
+            }
+          }
+        }
       }
       return normalize(clone.textContent);
     } catch {
@@ -114,8 +159,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       const recAttrs = attributes(record);
       // 若外层记录行已具备显式业务主键属性（data-id / data-record-id / data-key 等），
       // 仅以稳定属性集合锚定业务身份，避免同批前序填表/勾选或动态角标变更行内文本误杀后续动作。
-      const hasExplicitRecordKey = recAttrs.some(([name, value]) => Boolean(value) && RECORD_KEY_ATTR_RE.test(name));
-      recordIdentity = hasExplicitRecordKey ? [recAttrs] : [recAttrs, recordStableText(record)];
+      recordIdentity = hasExplicitRecordKey(record) ? [recAttrs] : [recAttrs, recordStableText(record)];
     }
     // 禁止使用 2 参 Array.from(nodeList, mapFn)：Prototype.js 会把 Array.from 覆盖为单参 $A 并丢弃 mapFn，
     // 导致 HTMLLabelElement 原样落入数组并在带循环引用 ViewModel（如 KnockoutJS）的页面上炸掉 JSON.stringify。
@@ -185,7 +229,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
             const attrFill = (shape.getAttribute?.('fill') || svg.getAttribute?.('fill') || '').trim().toLowerCase();
             if (attrFill === 'none' || attrFill === 'transparent') {
               tags.push('[icon=outline]');
-            } else if (attrFill && attrFill !== 'inherit') {
+            } else if (attrFill && attrFill !== 'inherit' && attrFill !== 'currentcolor') {
               tags.push('[icon=filled]');
             } else {
               try {
@@ -323,6 +367,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         continue;
       }
       const rec = recordOf(element);
+      const recHasKey = hasExplicitRecordKey(rec);
       const selfNodes = [element];
       const rawLabels = element.labels;
       if (rawLabels && typeof rawLabels.length === 'number') {
@@ -345,7 +390,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
           if (hitRemoved) { changed = true; break; }
         }
         if (selfNodes.some(node => node.contains(entry.target))) { changed = true; break; }
-        if (rec && (rec.textContent || '').length <= 360 && rec.contains(entry.target)) {
+        if (rec && !recHasKey && (rec.textContent || '').length <= 360 && rec.contains(entry.target)) {
           if (entry.type === 'characterData') { changed = true; break; }
           if (entry.type === 'childList') {
             const touched = [...(entry.addedNodes || []), ...(entry.removedNodes || [])];
@@ -370,8 +415,19 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   }
   const resolveTarget = () => {
     if (selector === undefined) return find(xpath);
-    const matches = document.querySelectorAll(selector);
-    if (matches.length > 1) throw new Error('ambiguous');
+    const matches = Array.from(document.querySelectorAll(selector));
+    if (matches.length > 1) {
+      const visibleMatches = matches.filter(el => {
+        if (!el || !el.isConnected) return false;
+        const win = el.ownerDocument?.defaultView || window;
+        const cs = win.getComputedStyle?.(el);
+        if (cs && (cs.display === 'none' || cs.visibility !== 'visible' || Number(cs.opacity) === 0)) return false;
+        return typeof el.getClientRects === 'function' ? el.getClientRects().length > 0 : true;
+      });
+      if (visibleMatches.length === 1) return visibleMatches[0];
+      if (visibleMatches.length > 1) throw new Error('ambiguous');
+      return undefined;
+    }
     return matches[0];
   };
   if (selector !== undefined && location.origin !== origin) return 'outside';
@@ -388,10 +444,11 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   if (!valid()) return 'stale';
   if (op === 'check') return 'ok';
   if (op === 'scroll') {
-    if (element instanceof Element) {
-      const ownerWin = (element.ownerDocument || document).defaultView || window;
+    if (element && element.nodeType === 1) {
+      const ownerDoc = element.ownerDocument || document;
+      const ownerWin = ownerDoc.defaultView || window;
       const isScrollable = el => {
-        if (!el || el === document.body || el === document.documentElement) return false;
+        if (!el || el === ownerDoc.body || el === ownerDoc.documentElement) return false;
         const cs = ownerWin.getComputedStyle(el);
         const canY = /(auto|scroll|overlay)/.test(cs.overflowY) && el.scrollHeight > el.clientHeight + 1;
         const canX = /(auto|scroll|overlay)/.test(cs.overflowX) && el.scrollWidth > el.clientWidth + 1;
@@ -415,7 +472,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         }
       } else {
         element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
+        ownerWin.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
       }
     } else {
       window.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
@@ -424,12 +481,19 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   }
   if (op === 'drag') {
     const dest = targetXpath ? find(targetXpath) : null;
-    if (!(element instanceof Element) || !(dest instanceof Element)) return 'blocked';
+    if (!element || element.nodeType !== 1 || !dest || dest.nodeType !== 1) return 'blocked';
+    const ownerDoc = element.ownerDocument || document;
+    const ownerWin = ownerDoc.defaultView || window;
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     dest.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     if (!valid()) return 'stale';
-    const dt = new DataTransfer();
-    const fire = (node, type) => node.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    const DtCtor = ownerWin.DataTransfer || DataTransfer;
+    const dt = new DtCtor();
+    const fire = (node, type) => {
+      const nodeWin = (node.ownerDocument || ownerDoc).defaultView || ownerWin;
+      const DragCtor = nodeWin.DragEvent || ownerWin.DragEvent || DragEvent;
+      return node.dispatchEvent(new DragCtor(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    };
     fire(element, 'dragstart');
     fire(dest, 'dragenter');
     fire(dest, 'dragover');
@@ -770,17 +834,48 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
         if (isCE) {
           await page.evaluate(({ marker, value }) => {
             const guard = globalThis[Symbol.for('aap.action.guard')];
-            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
             if (!el) return;
-            const host = (el.tagName === 'BR' || !el.hasAttribute('contenteditable'))
+            const host = (el.tagName === 'BR' || !el.hasAttribute?.('contenteditable'))
               ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
               : el;
+            const ownerDoc = host.ownerDocument || (typeof document !== 'undefined' ? document : null);
+            const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+            const EventCtor = ownerWin?.Event || Event;
+            const InputEventCtor = ownerWin?.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : EventCtor);
             host.focus?.({ preventScroll: true });
-            // 先派发 beforeinput 让守卫在 DOM 文本变动前确认 delivered=true，避免已聚焦编辑器改写 textContent 触发自失效
-            host.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
-            host.textContent = value;
-            host.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
-            host.dispatchEvent(new Event('change', { bubbles: true }));
+            // 优先选中全文并尝试 execCommand('insertText')，保护 ProseMirror/Slate/Quill 内部状态树
+            let inserted = false;
+            try {
+              const sel = ownerWin?.getSelection?.();
+              if (sel && ownerDoc && typeof ownerDoc.createRange === 'function' && typeof ownerDoc.execCommand === 'function') {
+                const range = ownerDoc.createRange();
+                range.selectNodeContents(host);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                inserted = Boolean(ownerDoc.execCommand('insertText', false, value));
+                if (inserted && value === '') {
+                  const curText = (host.innerText || host.textContent || '').replace(/\u200B|\n/g, '').trim();
+                  if (curText.length > 0) ownerDoc.execCommand('delete', false);
+                }
+              }
+            } catch {
+              inserted = false;
+            }
+            if (inserted && value.length > 0) {
+              const cur = (host.innerText || host.textContent || '').replace(/\s+/g, ' ').trim();
+              const expectedNorm = value.replace(/\s+/g, ' ').trim();
+              if (expectedNorm && !cur.includes(expectedNorm)) {
+                inserted = false;
+              }
+            }
+            if (!inserted) {
+              // 不支持 execCommand 或未生效时，退回 textContent + beforeinput/input/change
+              host.dispatchEvent(new InputEventCtor('beforeinput', { bubbles: true, cancelable: true, data: value, inputType: 'insertText' }));
+              host.textContent = value;
+              host.dispatchEvent(new InputEventCtor('input', { bubbles: true, data: value, inputType: 'insertText' }));
+              host.dispatchEvent(new EventCtor('change', { bubbles: true }));
+            }
           }, { marker, value: action.value });
         } else {
           await pinned.fill(action.value);
@@ -788,18 +883,24 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
           // Angular / jQuery Validation 等依赖 change 同步的模型仍为空值；这里校验值并用原生 setter + change 同步。
           await page.evaluate(({ marker, value }) => {
             const guard = globalThis[Symbol.for('aap.action.guard')];
-            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
             if (!el || el.nodeType !== 1) return;
             const tag = el.tagName;
             if (tag !== 'INPUT' && tag !== 'TEXTAREA') return;
+            const ownerDoc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+            const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+            const EventCtor = ownerWin?.Event || Event;
+            const InputEventCtor = ownerWin?.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : EventCtor);
             if (el.value !== value) {
-              const proto = tag === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              const proto = tag === 'TEXTAREA'
+                ? ownerWin?.HTMLTextAreaElement?.prototype
+                : ownerWin?.HTMLInputElement?.prototype;
+              const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
               if (desc && typeof desc.set === 'function') desc.set.call(el, value);
               else el.value = value;
-              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: value, inputType: 'insertText' }));
+              el.dispatchEvent(new InputEventCtor('input', { bubbles: true, data: value, inputType: 'insertText' }));
             }
-            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new EventCtor('change', { bubbles: true }));
           }, { marker, value: action.value }).catch(() => {});
         }
         break;
@@ -807,10 +908,10 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
       case 'type': {
         const beforeText = await page.evaluate(marker => {
           const guard = globalThis[Symbol.for('aap.action.guard')];
-          const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+          const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
           if (!el) return null;
           if (el.isContentEditable) {
-            const host = (el.tagName === 'BR' || !el.hasAttribute('contenteditable'))
+            const host = (el.tagName === 'BR' || !el.hasAttribute?.('contenteditable'))
               ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
               : el;
             return { isCE: true, text: host.innerText || host.textContent || '' };
@@ -823,33 +924,43 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
         if (beforeText?.isCE && typeof action.text === 'string' && action.text.length > 0) {
           await page.evaluate(({ marker, text, prev }) => {
             const guard = globalThis[Symbol.for('aap.action.guard')];
-            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
             if (!el) return;
-            const host = (el.tagName === 'BR' || !el.hasAttribute('contenteditable'))
+            const host = (el.tagName === 'BR' || !el.hasAttribute?.('contenteditable'))
               ? (el.closest?.('[contenteditable="true"],[contenteditable=""],[role="textbox"]') || el)
               : el;
             const cur = host.innerText || host.textContent || '';
             if (cur !== prev && cur.includes(text.trim().slice(0, 12))) return;
+            const ownerDoc = host.ownerDocument || (typeof document !== 'undefined' ? document : null);
+            const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+            const EventCtor = ownerWin?.Event || Event;
+            const InputEventCtor = ownerWin?.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : EventCtor);
             host.focus?.({ preventScroll: true });
-            host.dispatchEvent(new InputEvent('beforeinput', { bubbles: true, cancelable: true, data: text, inputType: 'insertText' }));
-            host.appendChild(document.createTextNode(text));
-            host.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+            host.dispatchEvent(new InputEventCtor('beforeinput', { bubbles: true, cancelable: true, data: text, inputType: 'insertText' }));
+            host.appendChild(ownerDoc.createTextNode(text));
+            host.dispatchEvent(new InputEventCtor('input', { bubbles: true, data: text, inputType: 'insertText' }));
           }, { marker, text: action.text, prev: beforeText.text });
         } else if (beforeText && !beforeText.isCE && typeof action.text === 'string' && action.text.length > 0) {
           await page.evaluate(({ marker, text, prev }) => {
             const guard = globalThis[Symbol.for('aap.action.guard')];
-            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
             if (!el || (el.tagName !== 'INPUT' && el.tagName !== 'TEXTAREA')) return;
+            const ownerDoc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+            const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+            const EventCtor = ownerWin?.Event || Event;
+            const InputEventCtor = ownerWin?.InputEvent || (typeof InputEvent !== 'undefined' ? InputEvent : EventCtor);
             const cur = typeof el.value === 'string' ? el.value : '';
             if (cur === prev) {
               const nextVal = prev + text;
-              const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-              const desc = Object.getOwnPropertyDescriptor(proto, 'value');
+              const proto = el.tagName === 'TEXTAREA'
+                ? ownerWin?.HTMLTextAreaElement?.prototype
+                : ownerWin?.HTMLInputElement?.prototype;
+              const desc = proto ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
               if (desc && typeof desc.set === 'function') desc.set.call(el, nextVal);
               else el.value = nextVal;
-              el.dispatchEvent(new InputEvent('input', { bubbles: true, data: text, inputType: 'insertText' }));
+              el.dispatchEvent(new InputEventCtor('input', { bubbles: true, data: text, inputType: 'insertText' }));
             }
-            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new EventCtor('change', { bubbles: true }));
           }, { marker, text: action.text, prev: beforeText.text }).catch(() => {});
         }
         break;
@@ -857,20 +968,37 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
       case 'select': {
         // 原生 <select> 的 onchange 常会立即触发页面跳转/刷新（如排序、每页条数、筛选下拉），
         // 导致依赖 objectId 的 pinned.selectOption 回读结果时抛 CDP -32000 "Cannot find context with specified id"；
-        // 优先页内直接置值并派发 input+change，遇导航销毁旧上下文时视为已派发导航成功。
+        // 优先页内直接置值并派发 input+change，遇导航销毁旧上下文时核对 URL 变化或页面存活后再判定已导航。
         const beforeSelectUrl = typeof page.url === 'function' ? await Promise.resolve(page.url()).catch(() => '') : '';
+        const verifyContextDestroyedNavigation = async selectErr => {
+          if (!/Cannot find context with specified id|Execution context was destroyed/i.test(String(selectErr?.message || selectErr))) {
+            return false;
+          }
+          const afterSelectUrl = typeof page.url === 'function' ? await Promise.resolve(page.url()).catch(() => null) : null;
+          if (afterSelectUrl && beforeSelectUrl && afterSelectUrl !== beforeSelectUrl) {
+            return true;
+          }
+          const alive = typeof page.evaluate === 'function'
+            ? await page.evaluate(() => Boolean(typeof document !== 'undefined' && document?.readyState)).catch(() => false)
+            : false;
+          return Boolean(alive && (afterSelectUrl !== null || typeof page.url !== 'function'));
+        };
         let inPageStatus = 'fallback';
         try {
           inPageStatus = await page.evaluate(({ marker, values }) => {
             const guard = globalThis[Symbol.for('aap.action.guard')];
-            const el = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+            const el = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
             if (!el || el.tagName !== 'SELECT') return 'fallback';
+            const ownerDoc = el.ownerDocument || (typeof document !== 'undefined' ? document : null);
+            const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+            const EventCtor = ownerWin?.Event || Event;
             const wanted = Array.isArray(values) ? values.map(v => String(v)) : [String(values ?? '')];
             const wantedLower = wanted.map(v => v.trim().toLowerCase());
             const matchedIndices = [];
             const opts = el.options;
             for (let i = 0; i < opts.length; i += 1) {
               const opt = opts[i];
+              if (!opt || opt.disabled || opt.parentElement?.disabled) continue;
               const optVal = String(opt.value ?? '');
               const optText = String(opt.textContent ?? opt.label ?? '').replace(/\s+/g, ' ').trim();
               if (wanted.includes(optVal) || wanted.includes(optText) || wantedLower.includes(optVal.trim().toLowerCase()) || wantedLower.includes(optText.toLowerCase())) {
@@ -883,12 +1011,12 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
               opts[i].selected = matchedIndices.includes(i);
             }
             if (!el.multiple) el.selectedIndex = matchedIndices[0];
-            el.dispatchEvent(new Event('input', { bubbles: true }));
-            el.dispatchEvent(new Event('change', { bubbles: true }));
+            el.dispatchEvent(new EventCtor('input', { bubbles: true }));
+            el.dispatchEvent(new EventCtor('change', { bubbles: true }));
             return 'ok';
           }, { marker, values: action.values });
         } catch (selectErr) {
-          if (/Cannot find context with specified id|Execution context was destroyed/i.test(String(selectErr?.message || selectErr))) {
+          if (await verifyContextDestroyedNavigation(selectErr)) {
             inPageStatus = 'navigated';
           } else {
             throw selectErr;
@@ -898,9 +1026,7 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
           try {
             await pinned.selectOption(action.values);
           } catch (selectErr) {
-            const afterSelectUrl = typeof page.url === 'function' ? await Promise.resolve(page.url()).catch(() => '') : '';
-            if (/Cannot find context with specified id|Execution context was destroyed/i.test(String(selectErr?.message || selectErr))
-                && (!beforeSelectUrl || afterSelectUrl !== beforeSelectUrl)) {
+            if (await verifyContextDestroyedNavigation(selectErr)) {
               inPageStatus = 'navigated';
             } else {
               throw selectErr;
@@ -914,10 +1040,11 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
       case 'press': {
         const focused = await page.evaluate(marker => {
           const guard = globalThis[Symbol.for('aap.action.guard')];
-          const element = (guard?.marker === marker && guard.element) || document.querySelector('[data-aap-action-target="' + marker + '"]');
+          const element = (guard?.marker === marker && guard.element) || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
           element?.focus?.({ preventScroll: true });
+          const ownerDoc = element?.ownerDocument || (typeof document !== 'undefined' ? document : null);
           const root = element?.getRootNode?.();
-          const active = (root && 'activeElement' in root && root.activeElement) || document.activeElement;
+          const active = (root && 'activeElement' in root && root.activeElement) || ownerDoc?.activeElement;
           return Boolean(element && (element === active || element.contains(active)));
         }, marker);
         if (!focused) throw new Error('The target could not receive focus.');
@@ -928,8 +1055,12 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
         await page.evaluate(({ marker, meta }) => {
           const guard = globalThis[Symbol.for('aap.action.guard')];
           if (guard?.marker !== marker || guard.isDelivered?.()) return;
-          const element = guard.element || document.querySelector('[data-aap-action-target="' + marker + '"]');
+          const element = guard.element || (typeof document !== 'undefined' ? document.querySelector('[data-aap-action-target="' + marker + '"]') : null);
           if (!element) return;
+          const ownerDoc = element.ownerDocument || (typeof document !== 'undefined' ? document : null);
+          const ownerWin = ownerDoc?.defaultView || (typeof window !== 'undefined' ? window : globalThis);
+          const EventCtor = ownerWin?.Event || Event;
+          const KeyboardEventCtor = ownerWin?.KeyboardEvent || (typeof KeyboardEvent !== 'undefined' ? KeyboardEvent : EventCtor);
           element.focus?.({ preventScroll: true });
           const init = {
             key: meta.key,
@@ -944,12 +1075,14 @@ export async function guardedSnapshotAction(page, identity, target, action, mark
             cancelable: true,
             composed: true,
           };
-          const notCanceled = element.dispatchEvent(new KeyboardEvent('keydown', init));
+          const notCanceled = element.dispatchEvent(new KeyboardEventCtor('keydown', init));
           if (meta.key === 'Enter' || meta.key.length === 1) {
-            element.dispatchEvent(new KeyboardEvent('keypress', init));
+            element.dispatchEvent(new KeyboardEventCtor('keypress', init));
           }
-          element.dispatchEvent(new KeyboardEvent('keyup', init));
-          if (meta.key === 'Enter' && notCanceled && element instanceof HTMLInputElement && element.form) {
+          element.dispatchEvent(new KeyboardEventCtor('keyup', init));
+          const InputCtor = ownerWin?.HTMLInputElement;
+          const isInput = InputCtor ? (element instanceof InputCtor) : element.tagName === 'INPUT';
+          if (meta.key === 'Enter' && notCanceled && isInput && element.form) {
             try { element.form.requestSubmit(); } catch {}
           }
         }, { marker, meta });

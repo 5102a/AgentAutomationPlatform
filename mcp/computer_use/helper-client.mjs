@@ -23,9 +23,10 @@ function readBinaryStamp(command) {
  * - 全程设置 windowsHide: true，遵守 AAP 跨平台隐藏链约束。
  */
 export class HelperClient {
-  constructor(launchSpec, { requestTimeoutMs = 20_000 } = {}) {
+  constructor(launchSpec, { requestTimeoutMs = 20_000, forceKillDelayMs = 600 } = {}) {
     this.launchSpec = launchSpec;
     this.requestTimeoutMs = requestTimeoutMs;
+    this.forceKillDelayMs = forceKillDelayMs;
     this.child = null;
     this.rl = null;
     this.binaryStamp = null;
@@ -33,6 +34,7 @@ export class HelperClient {
     this.eventListeners = new Set();
     this.diagnosticListeners = new Set();
     this.closed = false;
+    this._startPromise = null;
   }
 
   onEvent(listener) {
@@ -54,28 +56,42 @@ export class HelperClient {
     }
   }
 
-  ensureStarted() {
-    if (this.closed) throw new Error('HelperClient has been closed.');
-    if (this.child && !this.child.killed && this.child.exitCode === null) {
-      // 空闲时检查 Helper 二进制是否已重编/更新，若是则无缝重启到新版
-      if (this.pending.size === 0 && this.binaryStamp) {
-        const latestStamp = readBinaryStamp(this.launchSpec.command);
-        if (latestStamp && latestStamp !== this.binaryStamp) {
-          this.emitDiagnostic({ kind: 'helper_binary_reloaded', command: this.launchSpec.command }, { persistRuntime: true });
-          const stale = this.child;
-          this.child = null;
-          this.rl?.close();
-          this.rl = null;
-          try { stale.stdin.end(); } catch {}
-          try { stale.kill('SIGTERM'); } catch {}
-        } else {
-          return;
-        }
-      } else {
-        return;
-      }
-    }
+  _isChildAlive(child) {
+    return Boolean(child && child.exitCode === null && child.signalCode === null);
+  }
 
+  _terminateChild(child, forceDelayMs = this.forceKillDelayMs) {
+    if (!this._isChildAlive(child)) return Promise.resolve();
+    return new Promise(resolve => {
+      let done = false;
+      let forceTimer = null;
+      let safetyTimer = null;
+      const finish = () => {
+        if (done) return;
+        done = true;
+        if (forceTimer) clearTimeout(forceTimer);
+        if (safetyTimer) clearTimeout(safetyTimer);
+        child.off?.('exit', finish);
+        child.off?.('close', finish);
+        resolve();
+      };
+      child.once?.('exit', finish);
+      child.once?.('close', finish);
+      try { child.stdin?.end(); } catch {}
+      try { child.kill('SIGTERM'); } catch {}
+      forceTimer = setTimeout(() => {
+        // Node.js 中调用 kill('SIGTERM') 后 child.killed 会立即变为 true；必须检查 exitCode 与 signalCode 确认仍存活
+        if (child.exitCode === null && child.signalCode === null) {
+          try { child.kill('SIGKILL'); } catch {}
+        }
+      }, forceDelayMs);
+      forceTimer.unref?.();
+      safetyTimer = setTimeout(finish, forceDelayMs + 1000);
+      safetyTimer.unref?.();
+    });
+  }
+
+  _spawnChild() {
     this.binaryStamp = readBinaryStamp(this.launchSpec.command);
     const child = spawn(this.launchSpec.command, this.launchSpec.args, {
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -121,8 +137,9 @@ export class HelperClient {
     const failAll = reason => {
       // 已被 poisonAndRestart 摘除的旧子进程异步退出时，绝不误伤新启动子进程的 pending 请求
       if (this.child !== child) return;
-      for (const [id, entry] of this.pending.entries()) {
-        this.pending.delete(id);
+      const entries = [...this.pending.values()];
+      this.pending.clear();
+      for (const entry of entries) {
         clearTimeout(entry.timer);
         const err = new Error(`${reason}${stderrTail ? ` (${stderrTail.trim()})` : ''}`);
         err.code = 'HELPER_EXITED';
@@ -134,6 +151,10 @@ export class HelperClient {
       }
     };
 
+    child.stdin?.on('error', err => {
+      this.emitDiagnostic({ kind: 'helper_stdin_error', message: String(err?.message || err).slice(0, 200) }, { persistRuntime: true });
+      failAll(`Helper stdin error: ${err.message}`);
+    });
     child.on('error', err => {
       this.emitDiagnostic({ kind: 'helper_process_error', message: String(err?.message || err).slice(0, 200) }, { persistRuntime: true });
       failAll(`Helper process error: ${err.message}`);
@@ -153,6 +174,38 @@ export class HelperClient {
     });
   }
 
+  async ensureStarted() {
+    if (this.closed) throw new Error('HelperClient has been closed.');
+    if (this._startPromise) {
+      await this._startPromise;
+      if (this._isChildAlive(this.child)) return;
+    }
+    if (this._isChildAlive(this.child)) {
+      // 空闲时检查 Helper 二进制是否已重编/更新，若是则先等待旧进程退出/强杀再拉起新版，避免双实例抢占全局热键
+      if (this.pending.size === 0 && this.binaryStamp) {
+        const latestStamp = readBinaryStamp(this.launchSpec.command);
+        if (latestStamp && latestStamp !== this.binaryStamp) {
+          this.emitDiagnostic({ kind: 'helper_binary_reloaded', command: this.launchSpec.command }, { persistRuntime: true });
+          const stale = this.child;
+          this.child = null;
+          this.rl?.close();
+          this.rl = null;
+          this._startPromise = this._terminateChild(stale).then(() => {
+            this._startPromise = null;
+            if (!this.closed) this._spawnChild();
+          }, err => {
+            this._startPromise = null;
+            throw err;
+          });
+          await this._startPromise;
+          return;
+        }
+      }
+      return;
+    }
+    this._spawnChild();
+  }
+
   poisonAndRestart(reason = 'HELPER_TIMEOUT') {
     this.emitDiagnostic({ kind: 'helper_restarted', reason, pendingCount: this.pending.size }, { persistRuntime: true });
     const child = this.child;
@@ -161,21 +214,13 @@ export class HelperClient {
     this.rl = null;
     const err = new Error(`Desktop helper poisoned and restarted (${reason}).`);
     err.code = reason;
-    for (const entry of this.pending.values()) {
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
       clearTimeout(entry.timer);
       entry.reject(err);
     }
-    this.pending.clear();
-    if (child && child.exitCode === null && !child.killed) {
-      try { child.stdin.end(); } catch {}
-      try { child.kill('SIGTERM'); } catch {}
-      const forceKill = setTimeout(() => {
-        if (child.exitCode === null && !child.killed) {
-          try { child.kill('SIGKILL'); } catch {}
-        }
-      }, 600);
-      forceKill.unref?.();
-    }
+    void this._terminateChild(child);
   }
 
   async call(method, params = {}, { timeoutMs = this.requestTimeoutMs, signal, _retried = false } = {}) {
@@ -184,10 +229,13 @@ export class HelperClient {
       err.code = 'ABORTED';
       throw err;
     }
-    this.ensureStarted();
+    await this.ensureStarted();
     const id = randomUUID();
     const payload = JSON.stringify({ id, method, params }) + '\n';
     const isReadOnlyMethod = ['health', 'ping', 'list_windows', 'capture', 'accessibility_tree', 'cursor_position', 'overlay_status', 'guide_status'].includes(method);
+    const isBlockingRpc = method === 'wait_for_visual'
+      || method === 'wait_for_settle'
+      || (method === 'perform_action' && ['wait_for_visual', 'wait_for_settle', 'wait', 'key_hold', 'drag', 'drag_path'].includes(params?.action));
 
     const started = performance.now();
     try {
@@ -202,6 +250,9 @@ export class HelperClient {
           cleanup();
           const err = new Error(`Desktop helper call '${method}' aborted.`);
           err.code = 'ABORTED';
+          if (isBlockingRpc) {
+            this.poisonAndRestart('ABORTED');
+          }
           reject(err);
         };
         const timer = setTimeout(() => {
@@ -264,15 +315,18 @@ export class HelperClient {
 
   async close() {
     this.closed = true;
+    const closeErr = new Error('Desktop helper client closed.');
+    closeErr.code = 'HELPER_CLOSED';
+    const entries = [...this.pending.values()];
+    this.pending.clear();
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.reject(closeErr);
+    }
     const child = this.child;
     this.child = null;
     this.rl?.close();
     this.rl = null;
-    if (child && child.exitCode === null && !child.killed) {
-      try {
-        child.stdin.end();
-      } catch {}
-      child.kill('SIGTERM');
-    }
+    await this._terminateChild(child);
   }
 }

@@ -2,12 +2,13 @@
 /**
  * AAP Exoskeleton 统一精简外挂 MCP 入口（mcp/hub.mjs，零第三方依赖）：
  * - 纯 node:* 标准库实现 MCP JSON-RPC 2.0 over stdio（冷启动 < 50ms，无需 node_modules）；
- * - 对 Personal Agent 仅暴露 9 个高频瘦身工具（tools/list < 5KB），浏览器统一走 L2 browser_task（默认 deepseek-v4.1-flash），保留桌面与 recipe/trace 工具；
+ * - 对 Personal Agent 仅暴露 9 个高频瘦身工具（tools/list < 5KB），浏览器统一走 L2 browser_task，保留桌面与 recipe/trace 工具；
  * - 低频重参数（mockRoutes / laneHeaders / recordVideo / dryRun / 精细桌面动作）经 aap_discover 按需披露；
  * - 策略门禁与副作用账本统一收口到下游执行器（单一守门人，杜绝双重拦截与双重记账）；
  * - 透明透传 notifications/progress 与 notifications/cancelled，支持动态超时与无状态 MCP Elicitation 人机确认；
  * - 集成单文件 SQLite 信任根（recipes 确定性回放与断言校验 + aap_recipe 纯 MCP 沉淀闭环 + aap_resume 重入接力）。
  */
+import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
@@ -95,7 +96,7 @@ export const HUB_TOOLS = [
   },
   {
     name: 'browser_task',
-    description: 'L2 autonomous browser agent (default deepseek-v4.1-flash: State Delta, audit, CSS patch, annotations, video, auth/safety gates, optional zero-LLM recipe fast-path).',
+    description: 'L2 autonomous browser agent (State Delta, audit, CSS patch, annotations, video, auth/safety gates, optional zero-LLM recipe fast-path).',
     inputSchema: {
       type: 'object',
       required: ['goal', 'startUrl'],
@@ -191,10 +192,21 @@ export const HUB_TOOLS = [
         days: { type: 'integer' },
         compareFrom: { type: 'string' },
         compareTo: { type: 'string' },
+        includeLocalhost: { type: 'boolean' },
       },
     },
   },
 ];
+
+const DESKTOP_RECIPE_NO_PENALTY_CODES = new Set([
+  'APPROVAL_REJECTED_BY_USER',
+  'HUMAN_CHANNEL_REQUIRED',
+  'USER_ACCESS_REQUIRED',
+  'OPERATION_ALREADY_APPLIED',
+  'OPERATION_BINDING_MISMATCH',
+  'TASK_CANCELLED',
+  'POLICY_DENIED',
+]);
 
 function okJson(data) {
   return { content: [{ type: 'text', text: JSON.stringify(data) }], structuredContent: data };
@@ -289,12 +301,18 @@ export function createAapHub({
         onNotification: note => {
           if (note.method === 'notifications/progress') {
             const token = note.params?.progressToken;
-            const upstreamToken = progressTokenMap.get(token) ?? token;
-            emitToClient({
-              jsonrpc: '2.0',
-              method: 'notifications/progress',
-              params: { ...note.params, progressToken: upstreamToken },
-            });
+            if (progressTokenMap.has(token)) {
+              const mappedUpstream = progressTokenMap.get(token);
+              if (mappedUpstream !== undefined) {
+                emitToClient({
+                  jsonrpc: '2.0',
+                  method: 'notifications/progress',
+                  params: { ...note.params, progressToken: mappedUpstream },
+                });
+              }
+              return;
+            }
+            emitToClient(note);
           } else {
             emitToClient(note);
           }
@@ -303,7 +321,8 @@ export function createAapHub({
     }
     const handle = children.get(kind);
     const upstreamToken = downstreamMeta?.progressToken;
-    const downstreamToken = upstreamToken !== undefined ? `hub_${kind}_${++serverReqSeq}` : undefined;
+    const isLongTask = toolName === 'browser_task' || toolName === 'desktop_task';
+    const downstreamToken = (upstreamToken !== undefined || isLongTask) ? `hub_${kind}_${++serverReqSeq}` : undefined;
     if (downstreamToken !== undefined) progressTokenMap.set(downstreamToken, upstreamToken);
     try {
       const res = await handle.callTool(toolName, args, {
@@ -372,9 +391,11 @@ export function createAapHub({
     }
 
     if (name === 'desktop_inspect') {
-      const { includeA11y, ...rest } = args;
+      const { includeA11y, targetWindowId, windowId, ...rest } = args;
+      const resolvedWindowId = windowId !== undefined ? windowId : targetWindowId;
       return await invokeDownstream('desktop', 'desktop_inspect', {
         ...rest,
+        ...(resolvedWindowId !== undefined ? { windowId: resolvedWindowId } : {}),
         ...(includeA11y !== undefined ? { includeAccessibility: includeA11y } : {}),
       }, ctx);
     }
@@ -412,7 +433,10 @@ export function createAapHub({
         const sc = parseStructuredPayload(res);
         if (sc?.status === 'approval_required') return res;
         if (res?.isError) {
-          kernel.recordRecipeOutcome(recipe, false);
+          const errCode = sc?.error?.code || sc?.code;
+          if (!DESKTOP_RECIPE_NO_PENALTY_CODES.has(errCode)) {
+            kernel.recordRecipeOutcome(recipe, false);
+          }
           return res;
         }
         if (loadedRecipe.assertions?.length > 0) {
@@ -467,6 +491,7 @@ export function createAapHub({
         const fallbackHint = recipeFallback
           ? `Deterministic recipe "${recipeFallback.recipe}" drifted (${recipeFallback.reason}); verify current page state and complete the goal directly.`
           : undefined;
+        const resolvedStatusUrl = cleanAdvanced?.operation?.statusUrl || cleanAdvanced?.statusUrl;
         return domain === 'browser'
           ? {
               ...(cleanAdvanced ?? {}),
@@ -475,7 +500,15 @@ export function createAapHub({
               ...(provider ? { provider } : {}),
               ...(mode ? { mode } : {}),
               ...(fallbackHint && !cleanAdvanced?.recoveryHint ? { recoveryHint: fallbackHint } : {}),
-              ...(effOpId ? { operation: { id: effOpId, ...(cleanAdvanced?.statusUrl ? { statusUrl: cleanAdvanced.statusUrl } : {}) } } : {}),
+              ...(effOpId
+                ? {
+                    operation: {
+                      ...(cleanAdvanced?.operation && typeof cleanAdvanced.operation === 'object' ? cleanAdvanced.operation : {}),
+                      id: effOpId,
+                      ...(resolvedStatusUrl ? { statusUrl: resolvedStatusUrl } : {}),
+                    },
+                  }
+                : {}),
               ...(effAprId ? { approvalId: effAprId } : {}),
               ...(effDryRun !== undefined ? { dryRun: effDryRun } : {}),
             }
@@ -524,8 +557,25 @@ export function createAapHub({
       }
       if (op === 'reconcile_confirm') {
         if (!operationId || !confirmedEffect) return errJson('INVALID_ARGS', 'operationId and confirmedEffect are required.');
-        const updated = kernel.transitionOperation(operationId, { state: confirmedEffect, effect: confirmedEffect });
-        return okJson({ ok: true, operation: updated });
+        if (confirmedEffect !== 'applied' && confirmedEffect !== 'not_dispatched') {
+          return errJson('INVALID_ARGS', `Invalid confirmedEffect "${confirmedEffect}". Must be "applied" or "not_dispatched".`);
+        }
+        if (kernel.getApprovalPolicyMode(env) === 'strict') {
+          return errJson(
+            'HUMAN_CHANNEL_REQUIRED',
+            `Reconciling operation "${operationId}" in strict approval policy mode requires human confirmation rather than agent self-confirmation.`,
+            { operationId, confirmedEffect },
+          );
+        }
+        try {
+          const updated = kernel.transitionOperation(operationId, { state: confirmedEffect, effect: confirmedEffect });
+          return okJson({ ok: true, operation: updated });
+        } catch (err) {
+          if (err?.code === 'OPERATION_NOT_FOUND') {
+            return errJson('OPERATION_NOT_FOUND', `Operation ${operationId} not found.`, { operationId });
+          }
+          throw err;
+        }
       }
       if (!approvalId || !decision) return errJson('INVALID_ARGS', 'approvalId and decision are required for decide.');
       const res = kernel.decideApproval(approvalId, decision, { actor: 'agent', env });
@@ -661,7 +711,14 @@ export function createAapHub({
   return { tools: HUB_TOOLS, callTool, handleJsonRpc, close };
 }
 
-const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+const resolveCanonicalPath = targetPath => {
+  try { return realpathSync(targetPath); } catch { return path.resolve(targetPath); }
+};
+const isMain = Boolean(process.argv[1]) && (() => {
+  const entryA = resolveCanonicalPath(process.argv[1]);
+  const entryB = resolveCanonicalPath(fileURLToPath(import.meta.url));
+  return process.platform === 'win32' ? entryA.toLowerCase() === entryB.toLowerCase() : entryA === entryB;
+})();
 if (isMain) {
   const sendToClient = msg => {
     process.stdout.write(`${JSON.stringify(msg)}\n`);

@@ -13,31 +13,157 @@ function matchSimpleWildcard(pattern, value) {
   return new RegExp(`^${escaped}$`, 'i').test(String(value ?? ''));
 }
 
+/**
+ * 纯函数 GraphQL 载荷分析器（单一事实源，同时用于宿主侧 classifyNetworkSideEffect 与 Native Host VM 沙箱）。
+ * 正确跳过 # 行注释、双引号字符串与 """ 块字符串，并在大括号深度 0 解析顶层 operation，
+ * 避免字符串/注释或字段名中出现 mutation/subscription 造成误判。
+ */
+function inspectGraphqlPayload(parsed) {
+  if (!parsed || typeof parsed !== 'object') return null;
+  const items = Array.isArray(parsed) ? parsed : [parsed];
+  const analyzeDoc = (src, requestedOpName) => {
+    let cleaned = '';
+    const len = src.length;
+    let i = 0;
+    while (i < len) {
+      const ch = src[i];
+      if (ch === '#') {
+        while (i < len && src[i] !== '\n' && src[i] !== '\r') i += 1;
+        cleaned += ' ';
+        continue;
+      }
+      if (ch === '"') {
+        if (src.slice(i, i + 3) === '"""') {
+          i += 3;
+          while (i < len) {
+            if (src[i] === '\\' && src.slice(i, i + 4) === '\\"""') { i += 4; continue; }
+            if (src.slice(i, i + 3) === '"""') { i += 3; break; }
+            i += 1;
+          }
+          cleaned += ' ';
+          continue;
+        }
+        i += 1;
+        while (i < len) {
+          if (src[i] === '\\') { i += 2; continue; }
+          if (src[i] === '"' || src[i] === '\n' || src[i] === '\r') { i += 1; break; }
+          i += 1;
+        }
+        cleaned += ' ';
+        continue;
+      }
+      cleaned += ch;
+      i += 1;
+    }
+
+    const operations = [];
+    let depth = 0;
+    let pos = 0;
+    const clen = cleaned.length;
+    const isIdentStart = c => /[A-Za-z_]/.test(c);
+    const isIdentPart = c => /[A-Za-z0-9_]/.test(c);
+    const skipWsAndParens = () => {
+      while (pos < clen) {
+        const c = cleaned[pos];
+        if (/[\s,]/.test(c)) { pos += 1; continue; }
+        if (c === '(') {
+          let p = 1;
+          pos += 1;
+          while (pos < clen && p > 0) {
+            if (cleaned[pos] === '(') p += 1;
+            else if (cleaned[pos] === ')') p -= 1;
+            pos += 1;
+          }
+          continue;
+        }
+        break;
+      }
+    };
+    while (pos < clen) {
+      const c = cleaned[pos];
+      if (c === '{') {
+        if (depth === 0) operations.push({ type: 'query', name: '' });
+        depth += 1;
+        pos += 1;
+        continue;
+      }
+      if (c === '}') {
+        depth = Math.max(0, depth - 1);
+        pos += 1;
+        continue;
+      }
+      if (depth === 0 && isIdentStart(c)) {
+        const start = pos;
+        while (pos < clen && isIdentPart(cleaned[pos])) pos += 1;
+        const word = cleaned.slice(start, pos);
+        if (word === 'query' || word === 'mutation' || word === 'subscription') {
+          let opName = '';
+          let scan = pos;
+          while (scan < clen && /[\s,]/.test(cleaned[scan])) scan += 1;
+          if (scan < clen && isIdentStart(cleaned[scan])) {
+            const nStart = scan;
+            while (scan < clen && isIdentPart(cleaned[scan])) scan += 1;
+            opName = cleaned.slice(nStart, scan);
+            pos = scan;
+          }
+          skipWsAndParens();
+          // 跳过指令 @dir(...)
+          while (pos < clen && cleaned[pos] === '@') {
+            pos += 1;
+            while (pos < clen && isIdentPart(cleaned[pos])) pos += 1;
+            skipWsAndParens();
+          }
+          if (pos < clen && cleaned[pos] === '{') {
+            operations.push({ type: word, name: opName });
+            depth += 1;
+            pos += 1;
+          }
+          continue;
+        }
+        if (word === 'fragment') {
+          // 跳过 fragment Name on TypeName，直至遇到 '{' 进入 fragment body
+          while (pos < clen && cleaned[pos] !== '{') pos += 1;
+          continue;
+        }
+        continue;
+      }
+      pos += 1;
+    }
+
+    if (operations.length === 0) return null;
+    if (requestedOpName) {
+      const target = operations.find(op => op.name === requestedOpName);
+      if (target) return target.type === 'query' ? 'query' : 'mutation';
+    }
+    if (operations.some(op => op.type === 'mutation' || op.type === 'subscription')) return 'mutation';
+    return 'query';
+  };
+
+  let sawQuery = false;
+  let sawMutation = false;
+  let operationName = '';
+  for (const item of items) {
+    if (!item || typeof item !== 'object' || typeof item.query !== 'string') continue;
+    const itemOpName = typeof item.operationName === 'string' && item.operationName.trim()
+      ? item.operationName.trim().slice(0, 80)
+      : '';
+    if (!operationName && itemOpName) operationName = itemOpName;
+    const kind = analyzeDoc(item.query, itemOpName);
+    if (kind === 'mutation') sawMutation = true;
+    else if (kind === 'query') sawQuery = true;
+  }
+  if (sawMutation) return { kind: 'mutation', ...(operationName ? { operationName } : {}) };
+  if (sawQuery) return { kind: 'query', ...(operationName ? { operationName } : {}) };
+  return null;
+}
+
 function parseGraphqlIntent(rawPostData) {
   if (typeof rawPostData !== 'string') return null;
   const trimmed = rawPostData.trim();
   if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) return null;
   let parsed;
   try { parsed = JSON.parse(trimmed); } catch { return null; }
-  const items = Array.isArray(parsed) ? parsed : [parsed];
-  let sawQuery = false;
-  let sawMutation = false;
-  let operationName = '';
-  for (const item of items) {
-    if (!item || typeof item !== 'object' || typeof item.query !== 'string') continue;
-    if (!operationName && typeof item.operationName === 'string' && item.operationName.trim()) {
-      operationName = item.operationName.trim().slice(0, 80);
-    }
-    const stripped = item.query.replace(/^\s*(?:#[^\r\n]*[\r\n]+|\s+)*/g, '');
-    if (/^(?:mutation|subscription)\b/i.test(stripped) || /\bmutation\b\s*[A-Za-z0-9_({]/i.test(stripped)) {
-      sawMutation = true;
-    } else if (/^(?:query\b|\{)/i.test(stripped)) {
-      sawQuery = true;
-    }
-  }
-  if (sawMutation) return { kind: 'mutation', ...(operationName ? { operationName } : {}) };
-  if (sawQuery) return { kind: 'query', ...(operationName ? { operationName } : {}) };
-  return null;
+  return inspectGraphqlPayload(parsed);
 }
 
 /**
@@ -80,7 +206,7 @@ export function classifyNetworkSideEffect({
       return { mutating: false, classification: 'graphql_query', ...(gql.operationName ? { operationName: gql.operationName } : {}) };
     }
   }
-  if (allowReadOnlyQueries && Array.isArray(readOnlyUrlPatterns) && readOnlyUrlPatterns.length > 0) {
+  if (Array.isArray(readOnlyUrlPatterns) && readOnlyUrlPatterns.length > 0) {
     if (readOnlyUrlPatterns.some(pat => matchSimpleWildcard(pat, url))) {
       return { mutating: false, classification: 'readonly_allowlisted' };
     }
@@ -92,13 +218,13 @@ function buildSmartPostGuardHandler({ status, headerKey, message, allowReadOnlyQ
   const patternsJson = JSON.stringify(
     Array.isArray(readOnlyUrlPatterns) ? readOnlyUrlPatterns.filter(p => typeof p === 'string' && p.trim()).slice(0, 16) : [],
   );
-  // 运行于 Native Host 隔离 node:vm 沙箱（零浏览器 CSP 影响），精准区分 GraphQL query 与真实写请求。
+  // 运行于 Native Host 隔离 node:vm 沙箱（零浏览器 CSP 影响），复用 inspectGraphqlPayload 单一事实源避免漂移。
   return `({ request }) => {
     const allowReadOnly = ${Boolean(allowReadOnlyQueries)};
     const readOnlyPatterns = ${patternsJson};
+    const inspectGraphqlPayload = ${inspectGraphqlPayload.toString()};
     const ct = String(request.headers?.['content-type'] || '').toLowerCase();
     const resType = String(request.resourceType || '').toLowerCase();
-    const rawBody = typeof request.postData === 'string' ? request.postData : '';
     let classification = 'http_write';
     let operationName = '';
     if (ct.includes('multipart/form-data')) {
@@ -106,20 +232,14 @@ function buildSmartPostGuardHandler({ status, headerKey, message, allowReadOnlyQ
     } else if (resType === 'ping') {
       classification = 'beacon_write';
     } else if (request.json && typeof request.json === 'object') {
-      const items = Array.isArray(request.json) ? request.json : [request.json];
-      let sawQuery = false;
-      let sawMutation = false;
-      for (const item of items) {
-        if (!item || typeof item !== 'object' || typeof item.query !== 'string') continue;
-        if (!operationName && typeof item.operationName === 'string') operationName = item.operationName.slice(0, 80);
-        const stripped = item.query.replace(/^\\s*(?:#[^\\r\\n]*[\\r\\n]+|\\s+)*/g, '');
-        if (/^(?:mutation|subscription)\\b/i.test(stripped) || /\\bmutation\\b\\s*[A-Za-z0-9_({]/i.test(stripped)) sawMutation = true;
-        else if (/^(?:query\\b|\\{)/i.test(stripped)) sawQuery = true;
+      const gql = inspectGraphqlPayload(request.json);
+      if (gql) {
+        if (gql.operationName) operationName = gql.operationName;
+        if (gql.kind === 'mutation') classification = 'graphql_mutation';
+        else if (gql.kind === 'query' && allowReadOnly) return { action: 'continue' };
       }
-      if (sawMutation) classification = 'graphql_mutation';
-      else if (sawQuery && allowReadOnly) return { action: 'continue' };
     }
-    if (allowReadOnly && classification === 'http_write' && readOnlyPatterns.length > 0) {
+    if (classification === 'http_write' && readOnlyPatterns.length > 0) {
       const urlStr = String(request.url || '');
       for (const pat of readOnlyPatterns) {
         const re = new RegExp('^' + pat.replace(/[.+?^\${}()|[\\]\\\\]/g, '\\\\$&').replace(/\\*/g, '.*') + '$', 'i');
@@ -146,10 +266,13 @@ function buildSmartPostGuardHandler({ status, headerKey, message, allowReadOnlyQ
   }`;
 }
 
+const MAX_COMBINED_MOCK_ROUTES = 20;
+
 /**
  * 构造 Web Dry-Run 智能副作用写请求拦截路由（复用现有 CDP Fetch mockRoutes 通道，零扩展修改）。
+ * - 安全防护路由置于数组最前（最高优先级），严禁被用户 mockRoutes 挤出或覆盖；
  * - PUT/PATCH/DELETE：零 IPC 声明式 428 拦截；
- * - POST：当 allowReadOnlyQueries=true 时通过 Native Host VM 沙箱自动放行只读 GraphQL Query 与白名单查询，
+ * - POST：当 allowReadOnlyQueries=true 或配置了 readOnlyUrlPatterns 时通过 Native Host VM 沙箱自动放行只读 GraphQL Query 与白名单查询，
  *   精准拦下 REST 写入、GraphQL Mutation、文件上传与 sendBeacon。
  */
 export function buildDryRunMockRoutes({
@@ -189,12 +312,13 @@ export function buildDryRunMockRoutes({
     }
     return base;
   });
-  return [...userRoutes, ...dryRunRoutes].slice(0, 20);
+  const maxUserRoutes = Math.max(0, MAX_COMBINED_MOCK_ROUTES - dryRunRoutes.length);
+  return [...dryRunRoutes, ...userRoutes.slice(0, maxUserRoutes)];
 }
 
 /**
  * 构造只读探索态的物理网络写熔断锁路由（用于 browser_extract 自由只读探查期间）。
- * 在 CDP Fetch 协议层硬阻断任何意外出站写请求（返回 403），确保只读探查绝不修改业务后端。
+ * 在 CDP Fetch 协议层硬阻断任何意外出站写请求（返回 403），且置于最高优先级防止被用户路由绕过或截断。
  */
 export function buildReadOnlyNetworkShieldRoutes({
   urlPattern = '*',
@@ -203,6 +327,7 @@ export function buildReadOnlyNetworkShieldRoutes({
   readOnlyUrlPatterns = [],
 } = {}) {
   const userRoutes = Array.isArray(existingMockRoutes) ? existingMockRoutes : [];
+  const hasExplicitPatterns = Array.isArray(readOnlyUrlPatterns) && readOnlyUrlPatterns.length > 0;
   const shieldRoutes = DRY_RUN_METHODS.map(method => {
     const base = {
       urlPattern,
@@ -220,7 +345,7 @@ export function buildReadOnlyNetworkShieldRoutes({
       },
       autoCors: true,
     };
-    if (method === 'POST' && allowReadOnlyQueries) {
+    if (method === 'POST' && (allowReadOnlyQueries || hasExplicitPatterns)) {
       base.handler = buildSmartPostGuardHandler({
         status: READ_ONLY_SHIELD_STATUS,
         headerKey: 'x-aap-readonly-shield',
@@ -231,7 +356,8 @@ export function buildReadOnlyNetworkShieldRoutes({
     }
     return base;
   });
-  return [...userRoutes, ...shieldRoutes].slice(0, 20);
+  const maxUserRoutes = Math.max(0, MAX_COMBINED_MOCK_ROUTES - shieldRoutes.length);
+  return [...shieldRoutes, ...userRoutes.slice(0, maxUserRoutes)];
 }
 
 function redactObject(value, depth = 0) {
@@ -266,7 +392,11 @@ export function redactDryRunBody(rawPostData) {
       return { bodyKeys, preview: JSON.stringify(redacted).slice(0, 400) };
     } catch {}
   }
-  if (trimmed.includes('=') && !trimmed.includes('\n')) {
+  const isFormUrlEncoded = !trimmed.startsWith('<')
+    && !trimmed.includes('\n')
+    && !trimmed.includes('\r')
+    && /^[A-Za-z0-9_.~%\-[\]+]+=[A-Za-z0-9_.~%\-+/:@,!$'()*;]*(?:&[A-Za-z0-9_.~%\-[\]+]+=[A-Za-z0-9_.~%\-+/:@,!$'()*;]*)*$/.test(trimmed);
+  if (isFormUrlEncoded) {
     try {
       const params = new URLSearchParams(trimmed);
       const keys = [];
@@ -289,13 +419,40 @@ export function redactDryRunBody(rawPostData) {
   };
 }
 
-function extractRequestsByStatus(diagnostics, targetStatus) {
+function toLowerHeaders(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object') return out;
+  for (const [k, v] of Object.entries(raw)) {
+    out[String(k).toLowerCase()] = String(v ?? '');
+  }
+  return out;
+}
+
+function isTruthyHeaderFlag(val) {
+  return typeof val === 'string' && val.trim() !== '' && val.trim() !== '0' && val.trim().toLowerCase() !== 'false';
+}
+
+function extractRequestsByStatus(diagnostics, targetStatus, targetHeader) {
   const captured = Array.isArray(diagnostics?.capturedRequests) ? diagnostics.capturedRequests : [];
+  const otherHeader = targetHeader === 'x-aap-dry-run' ? 'x-aap-readonly-shield' : 'x-aap-dry-run';
   const out = [];
   for (const item of captured) {
+    if (!item || typeof item !== 'object') continue;
+    if (item.phase === 'response') continue;
+    if (item.action === 'handlerError' || item.action === 'modifyRequest' || item.action === 'modifyResponseHeaders' || item.action === 'corsPreflight') {
+      continue;
+    }
     const method = String(item?.method || '').toUpperCase();
     if (!DRY_RUN_METHODS.includes(method)) continue;
-    if (Number(item?.status) !== targetStatus) continue;
+    const rawRespHeaders = item.responseHeaders ?? item.response?.headers ?? null;
+    if (rawRespHeaders && typeof rawRespHeaders === 'object') {
+      const respHeaders = toLowerHeaders(rawRespHeaders);
+      if (!isTruthyHeaderFlag(respHeaders[targetHeader])) continue;
+    } else {
+      const reqHeaders = toLowerHeaders(item.headers);
+      if (isTruthyHeaderFlag(reqHeaders[otherHeader])) continue;
+      if (!isTruthyHeaderFlag(reqHeaders[targetHeader]) && Number(item?.status) !== targetStatus) continue;
+    }
     const cleanUrl = sanitizeReplayUrl(item?.url || '') || String(item?.url || '').slice(0, 300);
     let origin = '';
     let pathname = '';
@@ -330,14 +487,14 @@ function extractRequestsByStatus(diagnostics, targetStatus) {
  * 从 Native Host diagnostics.capturedRequests 提取被 Dry-Run 拦截的非 GET 写请求 Diff。
  */
 export function extractDryRunIntercepts(diagnostics) {
-  return extractRequestsByStatus(diagnostics, DRY_RUN_INTERCEPT_STATUS);
+  return extractRequestsByStatus(diagnostics, DRY_RUN_INTERCEPT_STATUS, 'x-aap-dry-run');
 }
 
 /**
  * 提取只读网络写熔断锁（403）拦截到的意外出站写请求。
  */
 export function extractReadOnlyBlockedWrites(diagnostics) {
-  return extractRequestsByStatus(diagnostics, READ_ONLY_SHIELD_STATUS);
+  return extractRequestsByStatus(diagnostics, READ_ONLY_SHIELD_STATUS, 'x-aap-readonly-shield');
 }
 
 /**
@@ -361,6 +518,26 @@ export function computeSideEffectFingerprint(interceptedRequests = [], wsMutatio
   return `fx_${createHash('sha256').update(canonical, 'utf8').digest('hex').slice(0, 16)}`;
 }
 
+function isWebSocketHeartbeatPayload(rawPayload) {
+  const trimmed = String(rawPayload ?? '').trim();
+  if (!trimmed) return true;
+  if (/^(?:ping|pong|heartbeat|keepalive|2probe|3probe|\d+)$/i.test(trimmed)) return true;
+  if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+    try {
+      const obj = JSON.parse(trimmed);
+      if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+        const keys = Object.keys(obj);
+        const signalVal = String(obj.type ?? obj.op ?? obj.action ?? obj.event ?? '').trim().toLowerCase();
+        if (/^(?:ping|pong|heartbeat|keepalive|ka)$/.test(signalVal)) {
+          const nonMetaKeys = keys.filter(k => !/^(?:type|op|action|event|id|ts|timestamp|time|seq)$/i.test(k));
+          if (nonMetaKeys.length === 0) return true;
+        }
+      }
+    } catch {}
+  }
+  return false;
+}
+
 /**
  * 提取完整副作用全景摘要（HTTP 写拦截 + WebSocket 出站写帧 + 协议级语义指纹）。
  */
@@ -370,8 +547,10 @@ export function extractSideEffectSummary(diagnostics) {
   const wsMutations = [];
   for (const frame of rawWs) {
     if (!frame || frame.direction !== 'sent') continue;
-    const payload = typeof frame.payload === 'string' ? frame.payload : '';
-    if (!payload.trim() || /^(?:ping|pong|heartbeat|\d+)$/i.test(payload.trim())) continue;
+    const payload = typeof frame.payload === 'string'
+      ? frame.payload
+      : (typeof frame.payloadData === 'string' ? frame.payloadData : '');
+    if (isWebSocketHeartbeatPayload(payload)) continue;
     const { bodyKeys, preview } = redactDryRunBody(payload);
     wsMutations.push({
       url: sanitizeReplayUrl(frame.url || '') || String(frame.url || '').slice(0, 200),

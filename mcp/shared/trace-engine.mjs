@@ -7,7 +7,7 @@
  * 供 mcp/hub.mjs、mcp/browser_task、mcp/computer_use、mcp/supervisor.mjs 与 src/cli 共同复用。
  */
 import { randomUUID } from 'node:crypto';
-import { stat } from 'node:fs/promises';
+import { open, stat } from 'node:fs/promises';
 import path from 'node:path';
 import {
   resolveBrowserTracesDir,
@@ -16,14 +16,15 @@ import {
   resolveRuntimeEventsPath,
 } from './aap-paths.mjs';
 import { getCachedAapRuntimeVersion } from './aap-version.mjs';
-import { readJsonlTolerant } from './atomic-fs.mjs';
 import { rotateJsonlIfOversized } from './artifact-gc.mjs';
 import { appendTraceEvent, appendTraceIndex, readTailJsonlEntries, readTraceEvents } from './trace-index.mjs';
 
 export const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
 
-const SECRET_KEY_RE = /(?:pass(?:word)?|secret|token|cookie|auth(?:orization)?|api[_-]?key|cvv|card|credential|private[_-]?key)/i;
+const SECRET_KEY_RE = /(?:pass(?:word)?|secret|token|cookie|auth(?:orization)?|api[_-]?key|cvv|card|credential|private[_-]?key|(?:^|[_-])pin(?:$|[_-])|Pin(?:$|[^a-z])|^pin$|pin[_-]?code)/i;
 const TEXT_VALUE_KEY_RE = /^(?:text|value|content|input|body)$/i;
+const DEFAULT_INDEX_SCAN_MAX_BYTES = 4 * 1024 * 1024;
+const DEFAULT_INDEX_SCAN_MAX_ENTRIES = 5000;
 
 const TOOL_TIERS = {
   aap_discover: 'L0',
@@ -73,6 +74,9 @@ export function sanitizeTraceText(value, maxLen = 160) {
   if (typeof value !== 'string') return '';
   return value
     .replace(/Bearer\s+[A-Za-z0-9._~+/-]+=*/gi, 'Bearer [REDACTED]')
+    .replace(/Basic\s+[A-Za-z0-9+/=]{6,}/gi, 'Basic [REDACTED]')
+    .replace(/\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, '[REDACTED_JWT]')
+    .replace(/\bAKIA[0-9A-Z]{16}\b/g, '[REDACTED]')
     .replace(/(?:sk|ghp|gho|xoxb|xoxp|AIza)[A-Za-z0-9_-]{10,}/g, '[REDACTED]')
     .replace(/\s+/g, ' ')
     .trim()
@@ -106,8 +110,10 @@ export function sanitizeTraceArgs(value, depth = 0) {
       } else if (key === 'steps' && Array.isArray(val)) {
         out.stepsCount = val.length;
         out.stepOps = val.slice(0, 12).map(s => (s && typeof s === 'object' ? (s.op || s.action || 'unknown') : 'unknown'));
-      } else if (key === 'params' && val && typeof val === 'object') {
+      } else if (key === 'params' && val && typeof val === 'object' && !Array.isArray(val)) {
         out.paramKeys = Object.keys(val).slice(0, 16);
+      } else if (key === 'recipeParams' && val && typeof val === 'object' && !Array.isArray(val)) {
+        out.recipeParamKeys = Object.keys(val).slice(0, 16);
       } else {
         out[key] = sanitizeTraceArgs(val, depth + 1);
       }
@@ -612,7 +618,7 @@ export function diagnoseSingleTrace(events, summary) {
       severity: 'info',
       title: `画面观测/抓取耗时偏高（observeMs=${bd.observeMs}ms）`,
       evidence: `a11yMs=${bd.a11yMs}ms, captureMs=${bd.captureMs}ms, observeCount=${sum.counts.observeCount}`,
-      suggestion: '优先指定 targetApp/targetWindowId 走窗口局部抓取，或用 act_batch 合并连续动作减少观测次数。',
+      suggestion: '优先指定 targetApp/targetWindowId 走窗口局部抓取，或用 desktop_batch 合并连续动作减少观测次数。',
     });
   }
   if (tags.has('FOCUS_OR_WINDOW_DRIFT')) {
@@ -784,9 +790,11 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
 
   const targetKey = typeof item.targetApp === 'string' && item.targetApp.trim()
     ? item.targetApp.trim()
-    : (typeof item.url?.origin === 'string' && item.url.origin.trim()
-        ? item.url.origin.trim()
-        : (typeof item.origin === 'string' ? item.origin.trim() : undefined));
+    : (typeof item.focusedApp === 'string' && item.focusedApp.trim()
+        ? item.focusedApp.trim()
+        : (typeof item.url?.origin === 'string' && item.url.origin.trim()
+            ? item.url.origin.trim()
+            : (typeof item.origin === 'string' && item.origin.trim() ? item.origin.trim() : undefined)));
 
   const tokensObj = item.tokens || item.usage;
   const inputTokens = Number(tokensObj?.inputTokens ?? tokensObj?.input_tokens ?? 0) || 0;
@@ -824,6 +832,53 @@ export function normalizeIndexEntry(item, indexPath, fallbackDomain) {
 }
 
 /**
+ * 有界尾部索引读取：为过滤与统计查询施加字节/条数上限，避免超长 index.jsonl 触发全量读盘 OOM。
+ */
+async function readBoundedIndexTail(filePath, {
+  maxBytes = DEFAULT_INDEX_SCAN_MAX_BYTES,
+  maxEntries = DEFAULT_INDEX_SCAN_MAX_ENTRIES,
+} = {}) {
+  let fileSize;
+  try {
+    const info = await stat(filePath);
+    fileSize = info.size;
+  } catch (err) {
+    if (err?.code === 'ENOENT') return [];
+    throw err;
+  }
+  if (fileSize === 0) return [];
+  const capBytes = Math.max(4096, Number(maxBytes) || DEFAULT_INDEX_SCAN_MAX_BYTES);
+  const capEntries = Math.max(1, Number(maxEntries) || DEFAULT_INDEX_SCAN_MAX_ENTRIES);
+  const bytesToRead = Math.min(fileSize, capBytes);
+  const startOffset = fileSize - bytesToRead;
+  const buf = Buffer.allocUnsafe(bytesToRead);
+  const fh = await open(filePath, 'r');
+  try {
+    await fh.read(buf, 0, bytesToRead, startOffset);
+  } finally {
+    await fh.close();
+  }
+  let raw = buf.toString('utf8');
+  if (startOffset > 0) {
+    const firstNl = raw.indexOf('\n');
+    raw = firstNl >= 0 ? raw.slice(firstNl + 1) : '';
+  }
+  const lines = raw.split(/\r?\n/);
+  const entries = [];
+  for (let i = lines.length - 1; i >= 0 && entries.length < capEntries; i -= 1) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === 'object') entries.push(parsed);
+    } catch {
+      // 跳过损坏或半写行
+    }
+  }
+  return entries;
+}
+
+/**
  * 统一列出三端（hub / browser / desktop）已索引轨迹，支持多维过滤。
  */
 export async function listUnifiedTraces(env = process.env, {
@@ -836,6 +891,8 @@ export async function listUnifiedTraces(env = process.env, {
   anomalyTag,
   onlyFailed = false,
   tailLimit,
+  maxTailBytes = DEFAULT_INDEX_SCAN_MAX_BYTES,
+  maxEntries = DEFAULT_INDEX_SCAN_MAX_ENTRIES,
 } = {}) {
   const targets = [];
   if (source === 'hub' || source === 'all') {
@@ -851,8 +908,8 @@ export async function listUnifiedTraces(env = process.env, {
   let results = [];
   for (const target of targets) {
     const entries = typeof tailLimit === 'number' && tailLimit > 0
-      ? (await readTailJsonlEntries(target.indexPath, { limit: tailLimit })).entries
-      : (await readJsonlTolerant(target.indexPath)).entries;
+      ? (await readTailJsonlEntries(target.indexPath, { limit: tailLimit, maxTailBytes })).entries
+      : await readBoundedIndexTail(target.indexPath, { maxBytes: maxTailBytes, maxEntries });
     for (const item of entries) {
       const normalized = normalizeIndexEntry(item, target.indexPath, target.domain);
       if (normalized) results.push(normalized);
@@ -1120,7 +1177,9 @@ export function analyzeUnifiedTraces(records, {
     recommendations.push(`目标 ${h.target}（${h.domain}）裸坐标点击占比高达 ${h.rawCoordPct}%（${h.runs} 次），建议优化该应用的 A11y/OCR 定位或改用快捷键。`);
   }
   for (const cand of recipeCandidates.slice(0, 2)) {
-    recommendations.push(`L2 任务在 ${cand.target} 已成功执行 ${cand.okRuns} 次（均耗 ${(cand.avgDurationMs / 1000).toFixed(1)}s），建议编译为零 LLM 配方：${cand.suggestedCommand}`);
+    const isL2Cand = cand.tool === 'browser_task' || cand.tool === 'desktop_task';
+    const candLabel = isL2Cand ? `L2 任务（${cand.tool}）` : `高频批处理（${cand.tool}）`;
+    recommendations.push(`${candLabel}在 ${cand.target} 已成功执行 ${cand.okRuns} 次（均耗 ${(cand.avgDurationMs / 1000).toFixed(1)}s），建议编译为零 LLM 配方：${cand.suggestedCommand}`);
   }
   for (const t of byTool) {
     if (t.p95DurationMs >= 120_000) {
@@ -1207,6 +1266,7 @@ export async function executeHubTraceQuery(env = process.env, args = {}) {
     days,
     compareFrom,
     compareTo,
+    includeLocalhost = false,
   } = args || {};
   const resolvedMode = mode || (traceId ? 'detail' : 'list');
 
@@ -1243,6 +1303,7 @@ export async function executeHubTraceQuery(env = process.env, args = {}) {
       windowDays: typeof days === 'number' && days > 0 ? days : null,
       compareFrom,
       compareTo,
+      includeLocalhost: Boolean(includeLocalhost),
     });
   }
 

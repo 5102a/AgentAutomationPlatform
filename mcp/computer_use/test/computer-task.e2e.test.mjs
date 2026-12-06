@@ -41,7 +41,7 @@ rl.on('line', line => {
   const state = readState();
   let result;
   if (req.method === 'health') {
-    result = { platform: 'darwin', accessibilityTrusted: true, screenRecordingGranted: true, ready: true, hints: [] };
+    result = { platform: state.platform || 'win32', accessibilityTrusted: true, screenRecordingGranted: true, ready: true, hints: [] };
   } else if (req.method === 'overlay_show') {
     state.overlayShown = (state.overlayShown || 0) + 1;
     state.overlayVisible = true;
@@ -81,7 +81,7 @@ rl.on('line', line => {
     result = { visible: Boolean(state.guideVisible), markerCount: (state.lastGuideMarkers || []).length };
   } else if (req.method === 'list_windows') {
     result = {
-      platform: 'darwin',
+      platform: state.platform || 'win32',
       displays: state.displays || [
         { id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1440, height: 900 }, pixelWidth: 2880, pixelHeight: 1800, scaleFactor: 2 },
         { id: 2, isMain: false, bounds: { x: 1440, y: 0, width: 1920, height: 1080 }, pixelWidth: 1920, pixelHeight: 1080, scaleFactor: 1 },
@@ -197,6 +197,9 @@ rl.on('line', line => {
       writeState(state);
       result = { action: req.params.action, cursor: state.cursor, note: 'visual_changed=180ms diff=4.2' };
       process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\\n');
+      return;
+    } else if (req.params.action === 'key_press' && state.failKeyPress) {
+      process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { code: 'KEY_FAILED', message: 'Simulated key failure' } }) + '\\n');
       return;
     }
     writeState(state);
@@ -891,6 +894,190 @@ test('aap_computer_use v1.3: desktop_guide, narrate mode, and copilot human-in-t
     assert.equal(uipiRes.structuredContent.error?.code, 'FOREGROUND_LOCKED_BY_ELEVATED_WINDOW');
     assert.match(uipiRes.structuredContent.answer, /UIPI/);
     assert.match(uipiRes.structuredContent.answer, /copilot/);
+  } finally {
+    await client.close().catch(() => {});
+    await new Promise(resolve => fakeGateway.close(resolve));
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('aap_computer_use P0 security, macOS honest capabilities, stopOnError=false, sandbox focus_app, and plain-text incomplete', async () => {
+  const workDir = await mkdtemp(path.join(tmpdir(), 'aap-cu-p0-'));
+  const stateFile = path.join(workDir, 'state.json');
+  await writeFile(stateFile, JSON.stringify({
+    platform: 'win32',
+    cursor: { x: 145, y: 225 },
+    displayValue: '0',
+    actions: [],
+    windows: [
+      { windowId: 999, pid: 999, appName: 'SecurityAgent', title: 'Enter Password', bounds: { x: 200, y: 200, width: 400, height: 240 }, focused: true, sensitive: true },
+    ],
+  }));
+  const mockHelper = await writeMockHelper(workDir, stateFile);
+
+  let mode = 'sandbox_escape';
+  let darwinToolsReceived = [];
+  let escapeToolResult = null;
+  const fakeGateway = createServer(async (req, res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+    let content;
+    if (mode === 'sandbox_escape') {
+      if (body.messages.length === 1) {
+        content = [{ type: 'tool_use', id: 'esc1', name: 'focus_app', input: { appName: 'Terminal' } }];
+      } else {
+        escapeToolResult = body.messages.at(-1).content.find(b => b.tool_use_id === 'esc1');
+        content = [{ type: 'tool_use', id: 'esc2', name: 'finish', input: { completed: false, answer: 'Blocked from focusing Terminal.', blocked: 'none' } }];
+      }
+    } else if (mode === 'plain_text_no_finish') {
+      content = [{ type: 'text', text: 'I think it might be done without calling finish.' }];
+    } else if (mode === 'darwin_caps') {
+      darwinToolsReceived = (body.tools || []).map(t => t.name);
+      content = [{ type: 'tool_use', id: 'd1', name: 'finish', input: { completed: true, answer: 'Inspected on macOS.', blocked: 'none' } }];
+    } else if (mode === 'win_single_click') {
+      if (body.messages.length === 1) {
+        content = [{ type: 'tool_use', id: 'c1', name: 'click', input: { x: 500, y: 500 } }];
+      } else {
+        content = [{ type: 'tool_use', id: 'c2', name: 'finish', input: { completed: true, answer: 'Single click done.', blocked: 'none' } }];
+      }
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ id: 'msg_p0', type: 'message', role: 'assistant', stop_reason: 'tool_use', usage: { input_tokens: 50, output_tokens: 20 }, content }));
+  });
+
+  await new Promise(resolve => fakeGateway.listen(0, '127.0.0.1', resolve));
+  const { port } = fakeGateway.address();
+  const configFile = path.join(workDir, 'local.json');
+  await writeFile(configFile, JSON.stringify({ gatewayUrl: `http://127.0.0.1:${port}/v1/messages`, gatewayAuthToken: 'test-token' }));
+
+  const transport = new StdioClientTransport({
+    command: process.execPath,
+    args: [ENTRY],
+    env: { ...process.env, AAP_DATA_DIR: workDir, AAP_COMPUTER_USE_CONFIG: configFile, AAP_COMPUTER_HELPER_BIN: mockHelper },
+  });
+  const client = new Client({ name: 'computer-use-p0-client', version: '1.0.0' });
+
+  try {
+    await client.connect(transport);
+
+    // 1. Sensitive window NEVER bypassed by ax_press / clipboard / resize_window / desktop_batch
+    for (const args of [
+      { action: 'ax_press', elementId: 'e1' },
+      { action: 'clipboard_read' },
+      { action: 'clipboard_write', text: 'nope' },
+      { action: 'resize_window', windowId: 999, width: 500, height: 400 },
+    ]) {
+      const r = await client.callTool({ name: 'desktop_act', arguments: args });
+      assert.equal(r.isError, true, `Expected sensitive block for ${args.action}`);
+      assert.equal(r.structuredContent.error.code, 'SENSITIVE_WINDOW_BLOCKED');
+    }
+    for (const steps of [
+      [{ action: 'ax_press', elementId: 'e1' }],
+      [{ action: 'clipboard_write', text: 'nope' }],
+    ]) {
+      const b = await client.callTool({ name: 'desktop_batch', arguments: { steps } });
+      assert.equal(b.isError, true);
+      assert.equal(b.structuredContent.error.code, 'SENSITIVE_WINDOW_BLOCKED');
+    }
+
+    // 2. Non-sensitive state: desktop_batch stopOnError=false reports ok=false & accurate completedSteps
+    await writeFile(stateFile, JSON.stringify({
+      platform: 'win32',
+      cursor: { x: 145, y: 225 },
+      displayValue: '0',
+      actions: [],
+      failKeyPress: true,
+      windows: [
+        { windowId: 500, pid: 100, appName: 'Explorer', title: 'Desktop', bounds: { x: 0, y: 0, width: 1440, height: 900 }, focused: true, sensitive: false },
+        { windowId: 501, pid: 101, appName: 'Calculator', title: 'Calculator', bounds: { x: 100, y: 100, width: 320, height: 420 }, focused: false, sensitive: false },
+      ],
+    }));
+    const batchPartial = await client.callTool({
+      name: 'desktop_batch',
+      arguments: {
+        targetApp: 'Calculator',
+        stopOnError: false,
+        steps: [
+          { action: 'ax_press', elementId: 'e1' },
+          { action: 'hotkey', keys: ['ctrl', 'c'] },
+        ],
+      },
+    });
+    // Step 2 (hotkey) is blocked by focus guard because Explorer is focused, NOT Calculator
+    assert.equal(batchPartial.isError, true);
+    assert.equal(batchPartial.structuredContent.ok, false);
+    assert.equal(batchPartial.structuredContent.completedSteps, 1);
+    assert.equal(batchPartial.structuredContent.failedStep, 2);
+
+    // 3. Windows unfocused click sends ONLY 1 click (not double-clicked like macOS activation)
+    mode = 'win_single_click';
+    const clickTask = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Click once on Calculator', targetWindowId: 501, returnImages: false },
+    });
+    assert.equal(clickTask.structuredContent.completed, true);
+    const stAfterClick = JSON.parse(await readFile(stateFile, 'utf8'));
+    assert.equal(stAfterClick.actions.filter(a => a.action === 'click').length, 1);
+
+    // 4. Sandbox escape prevention for focus_app when targetApp is pinned
+    mode = 'sandbox_escape';
+    const escTask = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Stay inside Calculator', targetApp: 'Calculator', returnImages: false },
+    });
+    assert.equal(escTask.structuredContent.completed, false);
+    assert.equal(escapeToolResult?.is_error, true);
+    assert.match(escapeToolResult?.content?.[0]?.text || '', /Refusing to focus "Terminal" outside restricted target scope/);
+
+    // 5. Plain text without finish tool call marks completed=false
+    mode = 'plain_text_no_finish';
+    const noFinishTask = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Verify plain text stop', targetApp: 'Calculator', returnImages: false },
+    });
+    assert.equal(noFinishTask.structuredContent.completed, false);
+
+    // 6. macOS honest capability gating (CAPABILITY_UNSUPPORTED + pruned activeTools)
+    await writeFile(stateFile, JSON.stringify({
+      platform: 'darwin',
+      cursor: { x: 145, y: 225 },
+      displayValue: '0',
+      actions: [],
+      windows: [
+        { windowId: 501, pid: 101, appName: 'Calculator', title: 'Calculator', bounds: { x: 100, y: 100, width: 320, height: 420 }, focused: true, sensitive: false },
+      ],
+    }));
+    const macGuide = await client.callTool({ name: 'desktop_guide', arguments: { action: 'status' } });
+    assert.equal(macGuide.isError, true);
+    assert.equal(macGuide.structuredContent.error.code, 'CAPABILITY_UNSUPPORTED');
+
+    const macAnn = await client.callTool({
+      name: 'desktop_inspect',
+      arguments: { windowId: 501, annotations: [{ box: { x: 10, y: 10, width: 100, height: 100 }, label: 'Bug' }], returnImage: false },
+    });
+    assert.equal(macAnn.isError, true);
+    assert.equal(macAnn.structuredContent.error.code, 'CAPABILITY_UNSUPPORTED');
+
+    const macResize = await client.callTool({
+      name: 'desktop_act',
+      arguments: { action: 'resize_window', windowId: 501, width: 500, height: 400 },
+    });
+    assert.equal(macResize.isError, true);
+    assert.equal(macResize.structuredContent.error.code, 'CAPABILITY_UNSUPPORTED');
+
+    mode = 'darwin_caps';
+    const macTask = await client.callTool({
+      name: 'desktop_task',
+      arguments: { goal: 'Check available tools on macOS', targetApp: 'Calculator', returnImages: false },
+    });
+    assert.equal(macTask.structuredContent.completed, true);
+    assert.equal(darwinToolsReceived.includes('window_manage'), false);
+    assert.equal(darwinToolsReceived.includes('annotate'), false);
+    assert.equal(darwinToolsReceived.includes('guide_step'), false);
+    assert.equal(darwinToolsReceived.includes('clipboard'), true);
+    const macStateAfter = JSON.parse(await readFile(stateFile, 'utf8'));
+    assert.equal(macStateAfter.overlayShown, undefined);
   } finally {
     await client.close().catch(() => {});
     await new Promise(resolve => fakeGateway.close(resolve));

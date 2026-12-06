@@ -2,7 +2,7 @@ import { existsSync } from 'node:fs';
 import { dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveUpdateHome } from '../aap-home.ts';
-import { CliUsageError, flagBool, flagString, type ParsedArgs } from '../args.ts';
+import { assertAllowedFlags, CliUsageError, flagBool, flagString, type ParsedArgs } from '../args.ts';
 import { emitJson, emitResult, EXIT_OK } from '../format.ts';
 import type { CliContext } from '../context.ts';
 
@@ -54,13 +54,11 @@ export async function runMcpCommand(
 ): Promise<number> {
   const command = action ?? 'list';
   if (!['list', 'config', 'install', 'serve'].includes(command)) throw new CliUsageError(`未知 MCP 子命令：${command}`);
+  assertAllowedFlags(args, command === 'install' ? ['all', 'client'] : [], `aap mcp ${command}`);
   const catalog = await import(pathToFileURL(catalogPath(ctx.env)).href) as Catalog;
   const registry = await catalog.list();
   const all = flagBool(args, 'all', false);
   const client = flagString(args, 'client');
-  if (command !== 'install' && (all || client !== undefined)) {
-    throw new CliUsageError('--all 和 --client 仅用于 aap mcp install。');
-  }
   if (command === 'list') {
     if (names.length) throw new CliUsageError('aap mcp list 不接受 MCP 名称。');
     emitResult(ctx, { servers: registry.map(({ name, version, description, supported }) => ({ name, version, description, supported })) },

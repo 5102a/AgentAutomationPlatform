@@ -2,9 +2,49 @@
  * AAP Hub 下游 stdio MCP 子进程通道、进度/取消透传与按需高级参数手册（纯 node:* 零外部依赖）。
  */
 import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
+import path from 'node:path';
 import { createInterface } from 'node:readline';
+import { resolveBrowserConfigPath, resolveComputerConfigPath } from './aap-paths.mjs';
+import { normalizeRouteTemplate } from './recipe-compiler.mjs';
 
 export const HUB_PROTOCOL_VERSION = '2024-11-05';
+const MAX_CHILD_STDERR_BYTES = 8 * 1024;
+const CHILD_GRACEFUL_CLOSE_MS = 1_200;
+const CHILD_HARD_CLOSE_WAIT_MS = 800;
+
+const BROWSER_READ_ONLY_OPS = new Set(['read', 'extract', 'wait', 'scroll', 'hover', 'goto', 'dialog', 'pointer_wheel']);
+const UNSUPPORTED_BATCH_ADVANCED_KEYS = [
+  'mockRoutes',
+  'lanePreset',
+  'laneHeaders',
+  'laneUrlPrefixes',
+  'recordVideo',
+  'viewport',
+  'colorScheme',
+  'downloadDir',
+  'visualFidelity',
+  'referenceImages',
+  'guideMode',
+];
+const FALLBACK_ELIGIBLE_DRIFT_CODES = new Set([
+  'BATCH_TARGET_MISSING',
+  'BATCH_TARGET_AMBIGUOUS',
+  'BATCH_TARGET_BLOCKED',
+  'RECIPE_ASSERTION_FAILED',
+  'RECIPE_NOT_FOUND',
+  'RECIPE_DISABLED',
+]);
+const NON_FALLBACK_NON_PENALTY_CODES = new Set([
+  'APPROVAL_REJECTED_BY_USER',
+  'HUMAN_CHANNEL_REQUIRED',
+  'USER_ACCESS_REQUIRED',
+  'OPERATION_ALREADY_APPLIED',
+  'OPERATION_BINDING_MISMATCH',
+  'TASK_CANCELLED',
+  'BATCH_TIMEOUT_OR_CANCELLED',
+  'POLICY_DENIED',
+]);
 
 export const ADVANCED_TOPICS = {
   'browser.mock': {
@@ -59,7 +99,8 @@ export const ADVANCED_TOPICS = {
 export function computeDownstreamTimeoutMs(requestedMs, { defaultMs = 130_000 } = {}) {
   const numeric = Number(requestedMs);
   if (Number.isFinite(numeric) && numeric > 0) {
-    return Math.min(330_000, Math.max(defaultMs, Math.round(numeric) + 20_000));
+    const slackMs = Math.min(20_000, Math.round(numeric * 0.25));
+    return Math.min(330_000, Math.max(15_000, Math.round(numeric) + slackMs));
   }
   return defaultMs;
 }
@@ -75,16 +116,69 @@ export function parseStructuredPayload(res) {
   return null;
 }
 
-export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit, onNotification, env = process.env } = {}) {
+function forceKillChildTree(child) {
+  if (!child || child.exitCode !== null) return;
+  if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+    try {
+      const taskkillPath = path.join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'taskkill.exe');
+      const killer = spawn(taskkillPath, ['/PID', String(child.pid), '/T', '/F'], {
+        stdio: 'ignore',
+        windowsHide: true,
+      });
+      killer.on('error', () => {
+        try { child.kill('SIGKILL'); } catch {}
+      });
+      killer.unref?.();
+      return;
+    } catch {}
+  }
+  try { child.kill('SIGKILL'); } catch {}
+}
+
+export function createStdioMcpChild(entryPath, {
+  hubVersion = '0.1.102',
+  onExit,
+  onNotification,
+  env = process.env,
+  initTimeoutMs = 15_000,
+} = {}) {
   const child = spawn(process.execPath, [entryPath], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
     env: { ...env },
   });
   let seq = 0;
+  let exitFired = false;
+  let stderrTail = '';
   const pending = new Map();
   const pendingByProgressToken = new Map();
   const rl = createInterface({ input: child.stdout });
+
+  const fireExit = () => {
+    if (exitFired) return;
+    exitFired = true;
+    onExit?.();
+  };
+
+  const rejectAllPending = err => {
+    for (const p of pending.values()) {
+      clearTimeout(p.timer);
+      p.reject(err);
+    }
+    pending.clear();
+    pendingByProgressToken.clear();
+  };
+
+  // 持续消费 stderr（保留最近 8KB 环形缓冲），严禁 pipe 不读导致子进程阻塞死锁
+  child.stderr?.setEncoding('utf8');
+  child.stderr?.on('data', chunk => {
+    stderrTail += chunk;
+    if (stderrTail.length > MAX_CHILD_STDERR_BYTES) {
+      stderrTail = stderrTail.slice(-MAX_CHILD_STDERR_BYTES);
+    }
+  });
+  child.stdin?.on('error', () => {});
+
   rl.on('line', line => {
     const trimmed = line.trim();
     if (!trimmed) return;
@@ -109,20 +203,25 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
       else p.resolve(msg.result);
     }
   });
+
+  child.on('error', err => {
+    rejectAllPending(err instanceof Error ? err : new Error(String(err)));
+    fireExit();
+  });
+
   child.on('exit', (code, sig) => {
-    for (const p of pending.values()) {
-      clearTimeout(p.timer);
-      p.reject(new Error(`Downstream MCP exited (code=${code}, signal=${sig})`));
-    }
-    pending.clear();
-    pendingByProgressToken.clear();
-    onExit?.();
+    rejectAllPending(new Error(`Downstream MCP exited (code=${code}, signal=${sig})`));
+    fireExit();
   });
 
   const sendRaw = payload => {
-    if (child.stdin.destroyed || child.exitCode !== null) return false;
-    child.stdin.write(`${JSON.stringify(payload)}\n`);
-    return true;
+    if (!child.stdin || child.stdin.destroyed || child.stdin.writableEnded || child.exitCode !== null) return false;
+    try {
+      child.stdin.write(`${JSON.stringify(payload)}\n`);
+      return true;
+    } catch {
+      return false;
+    }
   };
 
   const request = (method, params, { timeoutMs = 130_000, onRequestId } = {}) => new Promise((resolve, reject) => {
@@ -139,7 +238,7 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
     const entry = { resolve, reject, timer: null, progressToken, bumpOnProgress: null };
     const arm = ms => {
       if (entry.timer) clearTimeout(entry.timer);
-      entry.timer = setTimeout(onTimeout, Math.max(1000, ms));
+      entry.timer = setTimeout(onTimeout, Math.max(100, ms));
       entry.timer.unref?.();
     };
     entry.bumpOnProgress = () => {
@@ -162,11 +261,19 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
     protocolVersion: HUB_PROTOCOL_VERSION,
     capabilities: {},
     clientInfo: { name: 'aap_exoskeleton_hub', version: hubVersion },
-  }, { timeoutMs: 15_000 }).then(() => {
+  }, { timeoutMs: initTimeoutMs }).then(() => {
     sendRaw({ jsonrpc: '2.0', method: 'notifications/initialized' });
+  }).catch(err => {
+    try { rl.close(); } catch {}
+    try { child.stdin?.end(); } catch {}
+    forceKillChildTree(child);
+    fireExit();
+    throw err;
   });
+  ready.catch(() => {});
 
   return {
+    getStderrTail: () => stderrTail,
     async callTool(name, args, { meta, timeoutMs, onRequestId } = {}) {
       await ready;
       const params = {
@@ -183,18 +290,28 @@ export function createStdioMcpChild(entryPath, { hubVersion = '0.1.102', onExit,
     },
     async close() {
       rl.close();
-      try { child.stdin.end(); } catch {}
-      if (child.exitCode === null && !child.killed) {
+      try { child.stdin?.end(); } catch {}
+      if (child.exitCode === null) {
         await new Promise(resolveClose => {
-          const timer = setTimeout(() => {
-            try { child.kill('SIGKILL'); } catch {}
+          let settled = false;
+          let hardTimer = null;
+          const finish = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(graceTimer);
+            clearTimeout(hardTimer);
             resolveClose();
-          }, 2_000);
-          timer.unref?.();
-          child.once('exit', () => { clearTimeout(timer); resolveClose(); });
-          try { child.kill('SIGTERM'); } catch { clearTimeout(timer); resolveClose(); }
+          };
+          child.once('exit', finish);
+          const graceTimer = setTimeout(() => {
+            forceKillChildTree(child);
+            hardTimer = setTimeout(finish, CHILD_HARD_CLOSE_WAIT_MS);
+            hardTimer.unref?.();
+          }, CHILD_GRACEFUL_CLOSE_MS);
+          graceTimer.unref?.();
         });
       }
+      fireExit();
     },
   };
 }
@@ -258,6 +375,19 @@ export async function runHubElicitationFlow({
   });
 }
 
+async function resolveConfiguredGatewayUrl(env) {
+  for (const cfgPath of [resolveBrowserConfigPath(env), resolveComputerConfigPath(env)]) {
+    try {
+      const raw = await readFile(cfgPath, 'utf8');
+      const parsed = JSON.parse(raw);
+      if (typeof parsed?.gatewayUrl === 'string' && parsed.gatewayUrl.trim()) {
+        return parsed.gatewayUrl.trim();
+      }
+    } catch {}
+  }
+  return (env?.AAP_GATEWAY_URL || '').trim() || 'http://127.0.0.1:18082/v1/messages';
+}
+
 /**
  * 抽离 aap_discover 工具处理器（按域/健康度按需披露活跃 Recipe，防主 Agent 上下文膨胀）。
  */
@@ -290,13 +420,39 @@ export async function handleHubDiscoverTool({
   });
   const cappedLimit = Math.max(1, Math.min(50, Number(limit) || 10));
   const recipes = allMatching.slice(0, cappedLimit);
-  const gwProbe = await probeGateway({ gatewayUrl: env.AAP_GATEWAY_URL || 'http://127.0.0.1:18082/v1/messages' }).catch(() => ({ available: false }));
+  const formattedRecipes = recipes.map(r => ({
+    name: r.name,
+    domain: r.domain,
+    ...(r.origin ? { origin: r.origin } : {}),
+    description: r.description,
+    version: r.version,
+    requiredParams: r.requiredParams,
+    paramsSchema: r.paramsSchema,
+    assertionsCount: r.assertions?.length ?? 0,
+    healthScore: r.healthScore,
+    recentSuccessRate: r.recentSuccessRate,
+    disabled: r.disabled,
+    archived: r.archived,
+    successCount: r.successCount,
+    failureStreak: r.failureStreak,
+  }));
+  if (topic === 'recipes') {
+    return okJson({
+      ok: true,
+      topic: 'recipes',
+      hubVersion,
+      totalMatchingRecipes: allMatching.length,
+      recipes: formattedRecipes,
+    });
+  }
+  const configuredGatewayUrl = await resolveConfiguredGatewayUrl(env);
+  const gwProbe = await probeGateway({ gatewayUrl: configuredGatewayUrl }).catch(() => ({ available: false }));
   return okJson({
     ok: true,
     hubVersion,
     capabilities: {
       l2GatewayAvailable: Boolean(gwProbe?.available),
-      gatewayUrl: gwProbe?.gatewayUrl || 'http://127.0.0.1:18082/v1/messages',
+      gatewayUrl: gwProbe?.gatewayUrl || configuredGatewayUrl,
       approvalPolicyMode: kernel.getApprovalPolicyMode(env),
       clientSupportsElicitation,
     },
@@ -308,22 +464,7 @@ export async function handleHubDiscoverTool({
     },
     advancedTopics: Object.keys(ADVANCED_TOPICS),
     totalMatchingRecipes: allMatching.length,
-    recipes: recipes.map(r => ({
-      name: r.name,
-      domain: r.domain,
-      ...(r.origin ? { origin: r.origin } : {}),
-      description: r.description,
-      version: r.version,
-      requiredParams: r.requiredParams,
-      paramsSchema: r.paramsSchema,
-      assertionsCount: r.assertions?.length ?? 0,
-      healthScore: r.healthScore,
-      recentSuccessRate: r.recentSuccessRate,
-      disabled: r.disabled,
-      archived: r.archived,
-      successCount: r.successCount,
-      failureStreak: r.failureStreak,
-    })),
+    recipes: formattedRecipes,
   });
 }
 
@@ -416,17 +557,57 @@ function isSameUrlOriginAndPath(urlA, urlB) {
     const a = new URL(String(urlA));
     const b = new URL(String(urlB));
     const norm = p => (p.replace(/\/+$/, '') || '/');
-    return a.origin === b.origin && norm(a.pathname) === norm(b.pathname);
+    return a.origin === b.origin && norm(a.pathname) === norm(b.pathname) && a.search === b.search;
   } catch {
     return false;
   }
+}
+
+function isBrowserStepsReadOnly(steps) {
+  if (!Array.isArray(steps)) return true;
+  return steps.every(step => {
+    if (!step || typeof step !== 'object') return false;
+    if (step.op === 'tab') return step.action === 'list';
+    return BROWSER_READ_ONLY_OPS.has(step.op);
+  });
+}
+
+function hasUnsupportedBatchAdvancedParams(adv) {
+  if (!adv || typeof adv !== 'object') return false;
+  return UNSUPPORTED_BATCH_ADVANCED_KEYS.some(key => {
+    const val = adv[key];
+    if (val === undefined || val === null) return false;
+    if (Array.isArray(val)) return val.length > 0;
+    if (typeof val === 'string') return val.trim().length > 0;
+    return true;
+  });
+}
+
+function remapAssertionsForStrippedLeadingGoto(assertions) {
+  if (!Array.isArray(assertions)) return [];
+  return assertions
+    .map(a => {
+      if (!a || typeof a !== 'object') return a;
+      if (a.type === 'min_steps' && Number.isFinite(Number(a.count))) {
+        return { ...a, count: Math.max(1, Number(a.count) - 1) };
+      }
+      if (
+        (a.type === 'step_text_non_empty' || a.type === 'step_text_includes' || a.type === 'step_text_equals' || a.type === 'step_items_non_empty')
+        && Number.isInteger(a.stepIndex)
+      ) {
+        return { ...a, stepIndex: a.stepIndex - 1 };
+      }
+      return a;
+    })
+    .filter(a => !(a && typeof a === 'object' && Number.isInteger(a.stepIndex) && a.stepIndex < 0));
 }
 
 /**
  * 透明 Browser Recipe Fast-Path（内嵌于 Hub browser_task，不增加顶层工具数）：
  * - 显式传 advanced.recipe 或 advanced.useRecipe=true 时，优先走零 LLM browser_batch 确定性回放 + 断言校验；
  * - 命中成功直接返回（~1-3s / 0 Token）；
- * - 若遇 DOM 漂移、定位缺失或断言失败（且无不确定写副作用），自动降低配方健康分并无缝回退 L2 browser_task 自愈。
+ * - 严格白名单回退：仅当定位/断言漂移且 effect === 'not_dispatched' 时回退 L2；
+ *   策略拦截、用户拒绝、取消、幂等已生效或不确定写副作用严禁回退且策略/取消类不扣配方健康分。
  */
 export async function tryBrowserRecipeFastPath({
   args,
@@ -443,6 +624,9 @@ export async function tryBrowserRecipeFastPath({
   const explicitName = typeof adv?.recipe === 'string' && adv.recipe.trim() ? adv.recipe.trim() : '';
   const autoUse = adv?.useRecipe === true;
   if (!explicitName && !autoUse) return null;
+
+  // 若携带 browser_batch 不支持的 L2 高级参数（mock/lane/video/visual/guide 等），跳过快路径直走 L2
+  if (hasUnsupportedBatchAdvancedParams(adv)) return null;
 
   const fallbackToL2 = adv?.fallbackToL2 !== false;
   const recipeParams = adv?.recipeParams && typeof adv.recipeParams === 'object' ? adv.recipeParams : {};
@@ -465,18 +649,34 @@ export async function tryBrowserRecipeFastPath({
     if (!origin) return null;
     const candidates = kernel.listRecipes({ domain: 'browser', origin, includeArchived: false })
       .filter(r => !r.disabled && !r.archived && (r.healthScore ?? 100) >= 60)
-      .filter(r => (r.requiredParams || []).every(p => Object.prototype.hasOwnProperty.call(recipeParams, p)));
-    if (candidates.length === 1) {
-      rec = candidates[0];
-    } else if (candidates.length > 1) {
-      const goalLower = String(args.goal || '').toLowerCase();
-      const matched = candidates.filter(r =>
-        (r.name && goalLower.includes(r.name.toLowerCase()))
-        || (r.description && r.description.length >= 4 && goalLower.includes(r.description.toLowerCase())),
+      .filter(r => (r.requiredParams || []).every(p => Object.hasOwn(recipeParams, p)));
+    if (candidates.length === 0) return null;
+
+    // 严禁按 candidates.length === 1 不看 goal/路由盲命中，必须显式匹配 goal 与路由模板
+    const goalLower = String(args.goal || '').trim().toLowerCase();
+    const startRoute = normalizeRouteTemplate(args.startUrl);
+    const matched = candidates.filter(r => {
+      const nameLower = String(r.name || '').trim().toLowerCase();
+      const descLower = String(r.description || '').trim().toLowerCase();
+      const goalMatched = Boolean(goalLower) && (
+        (nameLower && (goalLower.includes(nameLower) || nameLower.includes(goalLower)))
+        || (descLower && descLower.length >= 4 && (goalLower.includes(descLower) || descLower.includes(goalLower)))
       );
-      if (matched.length === 1) rec = matched[0];
-    }
+      if (!goalMatched) return false;
+      const firstGoto = Array.isArray(r.steps) ? r.steps.find(s => s?.op === 'goto' && typeof s.url === 'string') : null;
+      if (firstGoto && startRoute) {
+        const recRoute = normalizeRouteTemplate(firstGoto.url.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, '0'));
+        if (recRoute && recRoute !== startRoute) return false;
+      }
+      return true;
+    });
+    if (matched.length === 1) rec = matched[0];
     if (!rec) return null;
+  }
+
+  // 只读模式遇到含写操作的配方时，直接跳过快路径由 L2 readonly 护栏接管
+  if (args?.mode === 'readonly' && !isBrowserStepsReadOnly(rec.steps)) {
+    return null;
   }
 
   let renderedSteps;
@@ -489,19 +689,17 @@ export async function tryBrowserRecipeFastPath({
     return { fallback: { recipe: rec.name, reason: err.code || 'RECIPE_PARAM_MISSING' } };
   }
 
-  // 若首步 goto 与 startUrl 同源同路径，剔除冗余导航节省整次加载往返
+  // 若首步 goto 与 startUrl 同源同路径且同查询串，剔除冗余导航并在断言评估时重映射索引 -1
+  let strippedLeadingGoto = false;
   if (renderedSteps.length > 1 && renderedSteps[0]?.op === 'goto' && isSameUrlOriginAndPath(renderedSteps[0].url, args.startUrl)) {
     renderedSteps = renderedSteps.slice(1);
+    strippedLeadingGoto = true;
   }
 
   const buildBatchArgs = extraAuth => ({
     startUrl: args.startUrl,
     steps: renderedSteps,
     ...(args.provider ? { provider: args.provider } : {}),
-    ...(adv?.lanePreset ? { lanePreset: adv.lanePreset } : {}),
-    ...(adv?.laneHeaders ? { laneHeaders: adv.laneHeaders } : {}),
-    ...(adv?.laneUrlPrefixes ? { laneUrlPrefixes: adv.laneUrlPrefixes } : {}),
-    ...(adv?.mockRoutes ? { mockRoutes: adv.mockRoutes } : {}),
     ...(extraAuth?.operationId || args.operationId ? { operationId: extraAuth?.operationId || args.operationId } : {}),
     ...(extraAuth?.approvalId || args.approvalId ? { approvalId: extraAuth?.approvalId || args.approvalId } : {}),
     ...(extraAuth?.wasDryRun ? { dryRun: false } : (args.dryRun ?? adv?.dryRun) !== undefined ? { dryRun: args.dryRun ?? adv?.dryRun } : {}),
@@ -525,22 +723,31 @@ export async function tryBrowserRecipeFastPath({
   );
 
   if (res?.isError) {
+    const errCode = sc?.error?.code || sc?.code || 'RECIPE_BATCH_FAILED';
+    if (NON_FALLBACK_NON_PENALTY_CODES.has(errCode)) {
+      return { response: res };
+    }
+    const effect = sc?.effect ?? sc?.error?.effect ?? (isUncertainWrite ? 'unknown' : undefined);
+    const canFallback = fallbackToL2
+      && !isUncertainWrite
+      && FALLBACK_ELIGIBLE_DRIFT_CODES.has(errCode)
+      && effect === 'not_dispatched';
     const updated = kernel.recordRecipeOutcome(rec.name, false);
-    const reason = sc?.error?.code || 'RECIPE_BATCH_FAILED';
     await ctx.hubTrace?.record('recipe_fast_path_fallback', {
       recipe: rec.name,
-      reason,
+      reason: errCode,
+      effect: effect ?? 'unknown',
       uncertainWrite: isUncertainWrite,
-      fallbackAllowed: fallbackToL2 && !isUncertainWrite,
+      fallbackAllowed: canFallback,
       disabled: Boolean(updated?.disabled),
     }).catch(() => {});
-    if (isUncertainWrite || !fallbackToL2) {
+    if (!canFallback) {
       return { response: res };
     }
     return {
       fallback: {
         recipe: rec.name,
-        reason,
+        reason: errCode,
         failedStep: sc?.failedStep,
         disabled: Boolean(updated?.disabled),
       },
@@ -548,7 +755,10 @@ export async function tryBrowserRecipeFastPath({
   }
 
   if (Array.isArray(rec.assertions) && rec.assertions.length > 0) {
-    const check = evaluateRecipeAssertions(rec.assertions, {
+    const effectiveAssertions = strippedLeadingGoto
+      ? remapAssertionsForStrippedLeadingGoto(rec.assertions)
+      : rec.assertions;
+    const check = evaluateRecipeAssertions(effectiveAssertions, {
       url: sc?.finalUrl || sc?.url || args.startUrl,
       steps: sc?.steps || sc?.receipts || [],
       receipts: sc?.receipts || sc?.steps || [],
@@ -557,14 +767,17 @@ export async function tryBrowserRecipeFastPath({
     await ctx.hubTrace?.record('recipe_assertion', { recipe: rec.name, ok: check.ok, failedCount: check.failed?.length ?? 0 }).catch(() => {});
     if (!check.ok) {
       const updated = kernel.recordRecipeOutcome(rec.name, false);
+      const assertionEffect = sc?.effect ?? (isBrowserStepsReadOnly(renderedSteps) ? 'not_dispatched' : 'applied');
+      const canFallback = fallbackToL2 && !isUncertainWrite && assertionEffect === 'not_dispatched';
       await ctx.hubTrace?.record('recipe_fast_path_fallback', {
         recipe: rec.name,
         reason: 'RECIPE_ASSERTION_FAILED',
+        effect: assertionEffect,
         uncertainWrite: isUncertainWrite,
-        fallbackAllowed: fallbackToL2 && !isUncertainWrite,
+        fallbackAllowed: canFallback,
         disabled: Boolean(updated?.disabled),
       }).catch(() => {});
-      if (isUncertainWrite || !fallbackToL2) {
+      if (!canFallback) {
         return {
           response: errJson('RECIPE_ASSERTION_FAILED', `Browser recipe "${rec.name}" failed post-execution assertions.`, {
             recipe: rec.name,

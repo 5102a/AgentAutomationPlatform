@@ -60,31 +60,114 @@ const directWaitForSchema = z.strictObject({
   message: 'waitFor requires at least one of text, selector, settled, or ms.',
 });
 
-async function runDirectWaitFor(page, waitFor, signal) {
+const TRANSPORT_DISCONNECTED_RE = /Target closed|Session closed|TASK_TAB_DETACHED|not connected|WebSocket|has been closed|ECONNREFUSED|Extension disconnected/i;
+
+async function runDirectWaitFor(page, waitFor, signal, session = null) {
   if (!waitFor) return 0;
   const started = performance.now();
   const budgetMs = waitFor.timeoutMs ?? 10_000;
   const deadline = Date.now() + budgetMs;
 
+  const ensureTransportAlive = () => {
+    const why = session?.isTransportClosed?.();
+    if (why) {
+      throw Object.assign(new Error(`TASK_TAB_DETACHED: CDP transport closed while waiting (${why}).`), { code: 'TASK_TAB_DETACHED' });
+    }
+  };
+
   if (waitFor.selector || waitFor.text) {
     let matched = false;
     while (Date.now() <= deadline) {
       signal?.throwIfAborted();
-      const status = await page.evaluate(({ sel, needle }) => {
-        if (sel) {
-          let el;
-          try { el = document.querySelector(sel); }
-          catch { return 'invalid_selector'; }
-          if (!el || getComputedStyle(el).visibility !== 'visible') return false;
-          const r = el.getBoundingClientRect();
-          if (r.width === 0 || r.height === 0) return false;
+      ensureTransportAlive();
+      let status;
+      try {
+        status = await page.evaluate(({ sel, needle }) => {
+          const splitDeep = s => String(s || '').split(/\s*>>>\s*/).map(x => x.trim()).filter(Boolean);
+          const queryDeep = (root, rawSel) => {
+            const parts = splitDeep(rawSel);
+            if (!parts.length || !root) return { ok: false, nodes: [] };
+            if (parts.length > 1) {
+              let roots = [root];
+              const out = [];
+              for (let i = 0; i < parts.length; i += 1) {
+                const next = [];
+                for (const r of roots) {
+                  let ms;
+                  try { ms = Array.from(r.querySelectorAll(parts[i])); } catch { return { ok: false, nodes: [] }; }
+                  for (const el of ms) {
+                    if (i === parts.length - 1) out.push(el);
+                    else if (el.shadowRoot) next.push(el.shadowRoot);
+                  }
+                }
+                roots = next;
+                if (!roots.length) break;
+              }
+              return { ok: true, nodes: out };
+            }
+            let direct;
+            try { direct = Array.from(root.querySelectorAll(parts[0])); } catch { return { ok: false, nodes: [] }; }
+            if (direct.length > 0) return { ok: true, nodes: direct };
+            const out = [];
+            const seen = new Set();
+            const walk = node => {
+              let all = [];
+              try { all = Array.from(node.querySelectorAll('*')); } catch {}
+              for (const el of all) {
+                if (!el.shadowRoot) continue;
+                try {
+                  for (const m of el.shadowRoot.querySelectorAll(parts[0])) {
+                    if (!seen.has(m)) { seen.add(m); out.push(m); }
+                  }
+                } catch {}
+                walk(el.shadowRoot);
+              }
+            };
+            walk(root);
+            return { ok: true, nodes: out };
+          };
+          const collectDeepText = root => {
+            const parts = [];
+            const seen = new Set();
+            const walk = node => {
+              if (!node || seen.has(node)) return;
+              seen.add(node);
+              const target = node === document ? (document.body || document.documentElement) : node;
+              if (target) {
+                const t = target.innerText ?? target.textContent ?? '';
+                if (t) parts.push(t);
+              }
+              let all = [];
+              try { all = Array.from(node.querySelectorAll('*')); } catch {}
+              for (const el of all) {
+                if (el.shadowRoot) walk(el.shadowRoot);
+              }
+            };
+            walk(root);
+            return parts.join('\n');
+          };
+          if (sel) {
+            const qRes = queryDeep(document, sel);
+            if (!qRes.ok) return 'invalid_selector';
+            const visibleEl = qRes.nodes.find(el => {
+              if (!el || getComputedStyle(el).visibility !== 'visible' || getComputedStyle(el).display === 'none') return false;
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0;
+            });
+            if (!visibleEl) return false;
+          }
+          if (needle) {
+            const text = collectDeepText(document);
+            if (!text.includes(needle)) return false;
+          }
+          return true;
+        }, { sel: waitFor.selector || '', needle: waitFor.text || '' });
+      } catch (err) {
+        if (TRANSPORT_DISCONNECTED_RE.test(String(err?.message || err))) {
+          throw err;
         }
-        if (needle) {
-          const text = document.body?.innerText || '';
-          if (!text.includes(needle)) return false;
-        }
-        return true;
-      }, { sel: waitFor.selector || '', needle: waitFor.text || '' }).catch(() => false);
+        status = false;
+      }
       if (status === 'invalid_selector') throw new Error('INVALID_WAIT_SELECTOR: Provide a valid CSS selector for waitFor.selector.');
       if (status === true) { matched = true; break; }
       await delay(150, undefined, { signal });
@@ -98,14 +181,23 @@ async function runDirectWaitFor(page, waitFor, signal) {
     const settleDeadline = Math.min(deadline, Date.now() + 2_000);
     while (Date.now() <= settleDeadline) {
       signal?.throwIfAborted();
-      const busy = await page.evaluate(() => {
-        if (typeof document.getAnimations !== 'function') return false;
-        return document.getAnimations().some(anim => {
-          if (anim.playState !== 'running') return false;
-          const timing = anim.effect?.getComputedTiming?.();
-          return timing && Number.isFinite(timing.endTime) && timing.endTime > 0 && timing.endTime < 5000;
+      ensureTransportAlive();
+      let busy = false;
+      try {
+        busy = await page.evaluate(() => {
+          if (typeof document.getAnimations !== 'function') return false;
+          return document.getAnimations().some(anim => {
+            if (anim.playState !== 'running') return false;
+            const timing = anim.effect?.getComputedTiming?.();
+            return timing && Number.isFinite(timing.endTime) && timing.endTime > 0 && timing.endTime < 5000;
+          });
         });
-      }).catch(() => false);
+      } catch (err) {
+        if (TRANSPORT_DISCONNECTED_RE.test(String(err?.message || err))) {
+          throw err;
+        }
+        busy = false;
+      }
       if (!busy) break;
       await delay(80, undefined, { signal });
     }
@@ -184,6 +276,7 @@ export function registerDirectBrowserTools({
     let originLease = null;
     let activeSessionId = incomingSessionId || null;
     let checkedOutFromPool = false;
+    let batchDispatched = false;
     try {
       await trace?.record('task_started', {
         tool: toolName,
@@ -200,6 +293,15 @@ export function registerDirectBrowserTools({
       let effectiveUrl = targetUrl;
 
       if (activeSessionId) {
+        const incompatibleReuseOpts = [];
+        if (Array.isArray(mockRoutes) && mockRoutes.length > 0) incompatibleReuseOpts.push('mockRoutes');
+        if (clearOriginStorage) incompatibleReuseOpts.push('clearOriginStorage');
+        if (incompatibleReuseOpts.length > 0) {
+          throw Object.assign(
+            new Error(`SESSION_REUSE_OPTION_CONFLICT: Cannot apply ${incompatibleReuseOpts.join(', ')} when reusing an existing sessionId. Omit sessionId and pass startUrl to open a fresh shielded session.`),
+            { code: 'SESSION_REUSE_OPTION_CONFLICT' },
+          );
+        }
         const checked = tabPool.checkout(activeSessionId);
         checkedOutFromPool = true;
         session = checked.session;
@@ -207,6 +309,11 @@ export function registerDirectBrowserTools({
         selectedProviderName = selected.name;
         const currentPageUrl = session.page.url();
         effectiveUrl = targetUrl || currentPageUrl;
+        if (targetUrl) {
+          assertAllowedPage(targetUrl, selected.origins);
+        } else if (currentPageUrl) {
+          assertAllowedPage(currentPageUrl, selected.origins);
+        }
         if (writeLeaseOrigin) {
           const routeKey = writeLeaseOrigin === 'session'
             ? (() => { try { const u = new URL(effectiveUrl); return `${u.origin}${u.pathname}`; } catch { return 'default'; } })()
@@ -241,6 +348,7 @@ export function registerDirectBrowserTools({
             readState: () => session.page.evaluate(STANDARD_PROBE),
           });
           await (toolName === 'browser_batch' ? withBatchDeadline(signal, navigate) : navigate());
+          assertAllowedPage(session.page.url(), selected.origins);
           gotoMs = Math.round(performance.now() - tGoto);
         }
       } else {
@@ -258,8 +366,9 @@ export function registerDirectBrowserTools({
         if (!selected || selected.transport !== 'stagehand-native') {
           throw new Error(`${toolName} requires a paired stagehand-native Chrome profile.`);
         }
+        assertAllowedPage(targetUrl, selected.origins);
         if (choice.fellBackFrom) {
-          await trace.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
+          await trace?.record('provider_failover', { from: choice.fellBackFrom, to: selected.name }).catch(() => {});
         }
         selectedProviderName = selected.name;
         if (writeLeaseOrigin) {
@@ -336,7 +445,7 @@ export function registerDirectBrowserTools({
         gotoMs = Math.round(performance.now() - tGoto);
       }
 
-      const waitMs = waitFor ? await runDirectWaitFor(session.page, waitFor, signal) : 0;
+      const waitMs = waitFor ? await runDirectWaitFor(session.page, waitFor, signal, session) : 0;
 
       const closeSession = async (keepOpen = false) => {
         const s = session;
@@ -363,6 +472,7 @@ export function registerDirectBrowserTools({
         effectiveUrl,
         sessionReused: Boolean(incomingSessionId),
         getSessionId: () => activeSessionId,
+        markBatchDispatched: () => { batchDispatched = true; },
         trace,
         traceCtx,
         started,
@@ -421,6 +531,18 @@ export function registerDirectBrowserTools({
             },
           }
         : undefined;
+      const resolvedBatchErrorMeta = toolName === 'browser_batch'
+        ? (() => {
+            const baseEffect = error.batch?.effect ?? (batchDispatched ? 'unknown' : 'not_dispatched');
+            const safeEffect = batchDispatched && baseEffect === 'not_dispatched' ? 'unknown' : baseEffect;
+            return {
+              completedSteps: 0,
+              ...error.batch,
+              effect: safeEffect,
+              message: detail,
+            };
+          })()
+        : null;
       return {
         isError: true,
         content: [{ type: 'text', text: isAuthRedirect ? JSON.stringify({ error: structuredErr }) : detail }],
@@ -430,7 +552,7 @@ export function registerDirectBrowserTools({
           ...(error?.code ? { code: error.code } : (isAuthRedirect ? { code: 'USER_ACCESS_REQUIRED' } : {})),
           ...(retainedSessionId ? { sessionId: retainedSessionId } : {}),
           ...(tabCleanup && { tabCleanup }),
-          ...(toolName === 'browser_batch' && { completedSteps: 0, effect: 'not_dispatched', ...error.batch, message: detail }),
+          ...(resolvedBatchErrorMeta || {}),
         },
       };
     } finally {
@@ -456,14 +578,9 @@ export function registerDirectBrowserTools({
       const list = await Promise.all(providers.map(async item => {
         const files = nativeFiles(configFile, item.name);
         const binding = await readState(files.pairing);
-        const endpoint = await readState(files.endpoint);
-        let online = false;
-        if (binding && endpoint?.port) {
-          online = await fetch(`http://127.0.0.1:${endpoint.port}/ready`, {
-            headers: { authorization: 'Bearer ' + binding.token },
-            signal: AbortSignal.timeout(1500),
-          }).then(r => r.ok).catch(() => false);
-        }
+        const probed = binding
+          ? await probeNativeProvider({ ...item, configFile }).catch(() => ({ reachable: false }))
+          : { reachable: false };
         return {
           provider: item.name,
           displayName: item.displayName || profileNames[item.profileDirectoryName] || item.profileDirectoryName,
@@ -471,7 +588,7 @@ export function registerDirectBrowserTools({
           default: item.default === true,
           transport: item.transport || 'stagehand-native',
           paired: Boolean(binding),
-          online,
+          online: Boolean(probed.reachable),
           origins: item.origins ?? [],
         };
       }));
@@ -557,9 +674,11 @@ export function registerDirectBrowserTools({
       waitFor: directWaitForSchema.optional().describe('Optional SPA readiness wait before extraction (selector, visible text, CSS animation settled, or ms pause).'),
     },
   }, async ({ startUrl: targetUrl, sessionId, keepSession = false, sessionTtlMs, provider, selectors: rawSelectors = [], frame, pierceShadow = true, includeIframes = true, probe, probeTimeoutMs, readOnlyNetworkShield, maxTextChars = 8000, includeSnapshot = false, includeInteractive = false, maxInteractive = 80, lanePreset, laneHeaders, laneUrlPrefixes, mockRoutes, viewport, colorScheme, foreground = false, dialogPolicy, waitFor }, extra) => {
-    const selectors = Array.isArray(rawSelectors)
-      ? rawSelectors
-      : (rawSelectors && typeof rawSelectors === 'object' ? Object.values(rawSelectors) : []);
+    const selectorEntries = Array.isArray(rawSelectors)
+      ? rawSelectors.map(sel => ({ key: sel, sel }))
+      : (rawSelectors && typeof rawSelectors === 'object'
+        ? Object.entries(rawSelectors).map(([key, sel]) => ({ key, sel }))
+        : []);
     if (probe !== undefined) {
       try {
         validateReadOnlyProbeCode(probe);
@@ -569,7 +688,22 @@ export function registerDirectBrowserTools({
       }
     }
     const shieldEnabled = Boolean(readOnlyNetworkShield || probe);
-    const effectiveMockRoutes = shieldEnabled && !sessionId
+    // Fail-Closed：复用既有 sessionId 时无法热插拔 CDP Fetch 只读写熔断盾或 mockRoutes，直接报错拒绝，绝不静默降级或谎报盾已开启
+    if (sessionId) {
+      const conflicts = [];
+      if (readOnlyNetworkShield) conflicts.push('readOnlyNetworkShield');
+      if (probe) conflicts.push('probe (requires CDP readOnlyNetworkShield)');
+      if (Array.isArray(mockRoutes) && mockRoutes.length > 0) conflicts.push('mockRoutes');
+      if (conflicts.length > 0) {
+        const msg = `SESSION_REUSE_OPTION_CONFLICT: Cannot use ${conflicts.join(', ')} with an existing sessionId because CDP network shields cannot be hot-plugged onto a reused tab. Omit sessionId and pass startUrl to open a fresh shielded session.`;
+        return {
+          isError: true,
+          content: [{ type: 'text', text: msg }],
+          structuredContent: { ok: false, code: 'SESSION_REUSE_OPTION_CONFLICT', message: msg },
+        };
+      }
+    }
+    const effectiveMockRoutes = shieldEnabled
       ? buildReadOnlyNetworkShieldRoutes({ existingMockRoutes: mockRoutes })
       : mockRoutes;
     return await withDirectPairedSession({
@@ -593,7 +727,7 @@ export function registerDirectBrowserTools({
       extraSignal: extra.signal,
       extraMeta: extra?._meta,
       traceStartFields: {
-        selectorCount: selectors.length,
+        selectorCount: selectorEntries.length,
         includeSnapshot,
         includeInteractive,
         hasProbe: Boolean(probe),
@@ -608,7 +742,7 @@ export function registerDirectBrowserTools({
       execute: async ({ session, selected, sessionReused, getSessionId, trace, traceCtx, started, nativeConnectMs, gotoMs, waitMs, closeSession }) => {
         assertAllowedPage(session.page.url(), selected.origins);
         const tEval = performance.now();
-        const extracted = await session.page.evaluate(({ selectors: selList, limit, frameSel, pierce }) => {
+        const extracted = await session.page.evaluate(({ entries: selList, limit, frameSel, pierce }) => {
           const splitDeep = s => String(s || '').split(/\s*>>>\s*/).map(x => x.trim()).filter(Boolean);
           const queryAllDeep = (root, sel) => {
             const parts = splitDeep(sel);
@@ -667,9 +801,9 @@ export function registerDirectBrowserTools({
           const rawText = (doc.body?.innerText || '').trim();
           const text = rawText.length > limit ? rawText.slice(0, limit) : rawText;
           const matches = {};
-          for (const sel of selList) {
+          for (const { key, sel } of selList) {
             const nodes = queryAllDeep(doc, sel).slice(0, 20);
-            matches[sel] = nodes.map(el => ({
+            matches[key] = nodes.map(el => ({
               tag: el.tagName.toLowerCase(),
               text: (el.textContent || '').trim().slice(0, 500),
               ...(el.tagName === 'A' && el.href ? { href: el.href } : {}),
@@ -697,7 +831,7 @@ export function registerDirectBrowserTools({
             matches,
             ...(accessGate ? { accessGate } : {}),
           };
-        }, { selectors, limit: maxTextChars, frameSel: frame || '', pierce: pierceShadow });
+        }, { entries: selectorEntries, limit: maxTextChars, frameSel: frame || '', pierce: pierceShadow });
         assertAllowedPage(extracted.url, selected.origins);
         const extractMs = Math.round(performance.now() - tEval);
 
@@ -805,7 +939,7 @@ export function registerDirectBrowserTools({
           ...(probe ? {
             probeResult: probeOut?.value,
             ...(probeOut?.truncated ? { probeTruncated: true } : {}),
-            ...(shieldEnabled ? { readOnlyNetworkShield: true } : {}),
+            ...(shieldEnabled && !sessionReused ? { readOnlyNetworkShield: true } : {}),
           } : {}),
           ...(blockedWrites.length > 0 ? { blockedWrites } : {}),
           ...(interactiveMap ? {
@@ -858,6 +992,17 @@ export function registerDirectBrowserTools({
         isError: true,
         content: [{ type: 'text', text: 'browser_batch requires either startUrl or an active sessionId.' }],
         structuredContent: { ok: false, code: 'INVALID_BATCH', message: 'browser_batch requires either startUrl or an active sessionId.' },
+      };
+    }
+    if (sessionId && (dryRun || clearOriginStorage)) {
+      const conflicts = [];
+      if (dryRun) conflicts.push('dryRun');
+      if (clearOriginStorage) conflicts.push('clearOriginStorage');
+      const msg = `SESSION_REUSE_OPTION_CONFLICT: Cannot use ${conflicts.join(', ')} with an existing sessionId. Omit sessionId and pass startUrl to open a fresh isolated/shielded tab.`;
+      return {
+        isError: true,
+        content: [{ type: 'text', text: msg }],
+        structuredContent: { ok: false, code: 'SESSION_REUSE_OPTION_CONFLICT', message: msg },
       };
     }
     const hasMutatingSteps = isMutatingBrowserBatchSteps(steps);
@@ -945,8 +1090,9 @@ export function registerDirectBrowserTools({
         ...(allowCrossOrigin ? { allowCrossOrigin: true } : {}),
         ...(dryRun ? { dryRun: true } : {}),
       },
-      execute: async ({ session, selected, effectiveUrl, sessionReused, getSessionId, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
+      execute: async ({ session, selected, effectiveUrl, sessionReused, getSessionId, markBatchDispatched, trace, traceCtx, started, leaseWaitedMs, nativeConnectMs, gotoMs, closeSession, signal }) => {
         const runStartUrl = effectiveUrl || session.page.url();
+        assertAllowedPage(runStartUrl, selected.origins);
         const cleanStart = sanitizeReplayUrl(runStartUrl);
         if (cleanStart) {
           await trace?.record('page_navigated', { url: cleanStart }).catch(() => {});
@@ -954,86 +1100,23 @@ export function registerDirectBrowserTools({
         const allowedOrigins = allowCrossOrigin
           ? (Array.isArray(selected.origins) && selected.origins.length > 0 ? selected.origins : ['*'])
           : null;
-        const tBatch = performance.now();
-        const result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
-          allowCrossOrigin,
-          allowedOrigins,
-          session,
-          onStep: async ({ stepIndex, step, ok, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
-            const sanitizedSpec = {
-              op: step.op,
-              ...(step.frame ? { frame: step.frame } : {}),
-              ...(step.selector ? { selector: step.selector } : {}),
-              ...(step.target ? { target: step.target } : {}),
-              ...(step.op === 'drag' && step.targetSelector ? { targetSelector: step.targetSelector } : {}),
-              ...(step.op === 'drag' && step.targetTarget ? { targetTarget: step.targetTarget } : {}),
-              ...(step.op === 'upload' ? { fileCount: step.files?.length ?? 0 } : {}),
-              ...(step.op === 'dialog' ? { action: step.action } : {}),
-              ...(step.op === 'tab' ? { action: step.action, ...(step.tabId ? { tabId: step.tabId } : {}), ...(step.url ? { url: sanitizeReplayUrl(step.url) } : {}) } : {}),
-              ...(step.op === 'eval_action' ? { code: step.code } : {}),
-              ...(step.op === 'goto' && step.url ? { url: sanitizeReplayUrl(step.url) } : {}),
-              ...(step.op === 'check' ? { checked: step.checked } : {}),
-              ...(step.op === 'press' ? { key: step.key } : {}),
-              ...(step.op === 'extract' && step.attr ? { attr: step.attr } : {}),
-              ...(step.op === 'wait' && step.text ? { text: step.text } : {}),
-              ...(step.op === 'wait' && typeof step.ms === 'number' ? { ms: step.ms } : {}),
-              ...(step.op === 'scroll' && typeof step.deltaY === 'number' ? { deltaY: step.deltaY } : {}),
-              ...(step.op === 'scroll' && typeof step.deltaX === 'number' ? { deltaX: step.deltaX } : {}),
-              ...(step.waitForNavigation ? { waitForNavigation: true } : {}),
-              ...(step.op === 'read' && step.text !== undefined ? { text: step.text } : {}),
-              ...(step.op === 'read' && step.contains !== undefined ? { contains: step.contains } : {}),
-            };
-            await trace?.record('batch_step', {
-              step: stepIndex,
-              ok,
-              stepSpec: sanitizedSpec,
-              ...(step.op === 'fill' || step.op === 'select' ? { hasValue: true } : {}),
-              ...(typeof readText === 'string' ? { readText: readText.slice(0, 120) } : {}),
-              ...(typeof itemsCount === 'number' ? { itemsCount } : {}),
-              ...(stepUrl ? { url: sanitizeReplayUrl(stepUrl) } : {}),
-              ...(matchedBy ? { matchedBy } : {}),
-              ...(resolvedSelector ? { resolvedSelector } : {}),
-              ...(error ? { error: String(error).slice(0, 200) } : {}),
-            }).catch(() => {});
-          },
-        });
-        assertAllowedPage(result.url, selected.origins);
-        const cleanEnd = sanitizeReplayUrl(result.url);
-        if (cleanEnd && cleanEnd !== cleanStart) {
-          await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
-        }
-        const diagnostics = await session.getDiagnostics?.().catch(() => null);
-        const pageTelemetry = await session.page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
-        const batchMs = Math.round(performance.now() - tBatch);
-        const tFinish = performance.now();
-        const tabCleanup = await closeSession();
-        const tabCleanupMs = Math.round(performance.now() - tFinish);
-        const elapsedMs = Math.round(performance.now() - started);
-        const timings = {
-          ...(leaseWaitedMs > 0 ? { leaseWaitedMs } : {}),
-          nativeConnectMs,
-          gotoMs,
-          batchMs,
-          tabCleanupMs,
-        };
-        const entry = {
-          tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
-        };
-        const runtimeContract = diagnostics && (
-          (diagnostics.failedRequests?.length || 0) > 0
-          || (diagnostics.pageErrors?.length || 0) > 0
-          || (diagnostics.consoleErrors?.length || 0) > 0
-        ) ? {
-          failedRequestsCount: diagnostics.failedRequests?.length || 0,
-          failedRequests: (diagnostics.failedRequests || []).slice(-6),
-          pageErrorsCount: diagnostics.pageErrors?.length || 0,
-          pageErrors: (diagnostics.pageErrors || []).slice(-4),
-          consoleErrorsCount: diagnostics.consoleErrors?.length || 0,
-          consoleErrors: (diagnostics.consoleErrors || []).slice(-4),
-        } : null;
-        const sideEffectSummary = dryRun ? extractSideEffectSummary(diagnostics) : null;
-        const interceptedRequests = sideEffectSummary ? sideEffectSummary.httpWrites : [];
-        if (dryRun && sideEffectSummary?.hasMutations) {
+        const issueBatchDryRunApproval = async ({ sideEffectSummary, resultPayload, diagnostics, pageTelemetry, runtimeContract, batchMs, batchError = null }) => {
+          const interceptedRequests = sideEffectSummary.httpWrites;
+          const tFinish = performance.now();
+          const tabCleanup = await closeSession();
+          const tabCleanupMs = Math.round(performance.now() - tFinish);
+          const elapsedMs = Math.round(performance.now() - started);
+          const timings = {
+            ...(leaseWaitedMs > 0 ? { leaseWaitedMs } : {}),
+            nativeConnectMs,
+            gotoMs,
+            batchMs,
+            tabCleanupMs,
+          };
+          const urlForEntry = resultPayload?.url || session.page.url() || runStartUrl;
+          const entry = {
+            tool, provider: selected.name, url: safeTraceUrl(urlForEntry), elapsedMs,
+          };
           const opId = operationId || `op_${Date.now()}`;
           const kernel = openStateKernel({ env: process.env });
           let ticket;
@@ -1072,18 +1155,137 @@ export function registerDirectBrowserTools({
             interceptedRequests,
             ...(sideEffectSummary.wsMutations.length > 0 ? { wsMutations: sideEffectSummary.wsMutations } : {}),
             provider: selected.name,
-          ...(pageTelemetry?.accessGate ? { accessGate: pageTelemetry.accessGate } : {}),
-          ...(pageTelemetry?.alerts?.length ? { alerts: pageTelemetry.alerts } : {}),
-          ...(pageTelemetry?.dialogs?.length ? { dialogs: pageTelemetry.dialogs } : {}),
-          ...(runtimeContract ? { runtimeContract } : {}),
-            ...result,
+            ...(pageTelemetry?.accessGate ? { accessGate: pageTelemetry.accessGate } : {}),
+            ...(pageTelemetry?.alerts?.length ? { alerts: pageTelemetry.alerts } : {}),
+            ...(pageTelemetry?.dialogs?.length ? { dialogs: pageTelemetry.dialogs } : {}),
+            ...(runtimeContract ? { runtimeContract } : {}),
+            ...(resultPayload || { url: urlForEntry }),
+            ...(batchError ? { postInterceptBatchError: batchError } : {}),
             tabCleanup,
             elapsedMs,
             timings,
             message: 'Web Dry-Run intercepted real backend mutation(s) before they reached the server. Review interceptedRequests with the user, confirm, then retry without dryRun passing operationId and approvalId.',
           };
           return { content: [{ type: 'text', text: JSON.stringify(payload) }], structuredContent: payload };
+        };
+
+        const tBatch = performance.now();
+        let result;
+        try {
+          result = await runBrowserBatch(session.page, steps, runStartUrl, signal, {
+            allowCrossOrigin,
+            allowedOrigins,
+            session,
+            onStep: async ({ stepIndex, step, ok, text: readText, itemsCount, url: stepUrl, matchedBy, resolvedSelector, error }) => {
+              if (ok && isMutatingBrowserBatchSteps([step])) {
+                markBatchDispatched();
+              }
+              const sanitizedSpec = {
+                op: step.op,
+                ...(step.frame ? { frame: step.frame } : {}),
+                ...(step.selector ? { selector: step.selector } : {}),
+                ...(step.target ? { target: step.target } : {}),
+                ...(step.op === 'drag' && step.targetSelector ? { targetSelector: step.targetSelector } : {}),
+                ...(step.op === 'drag' && step.targetTarget ? { targetTarget: step.targetTarget } : {}),
+                ...(step.op === 'upload' ? { fileCount: step.files?.length ?? 0 } : {}),
+                ...(step.op === 'dialog' ? { action: step.action } : {}),
+                ...(step.op === 'tab' ? { action: step.action, ...(step.tabId ? { tabId: step.tabId } : {}), ...(step.url ? { url: sanitizeReplayUrl(step.url) } : {}) } : {}),
+                ...(step.op === 'eval_action' ? { code: step.code } : {}),
+                ...(step.op === 'goto' && step.url ? { url: sanitizeReplayUrl(step.url) } : {}),
+                ...(step.op === 'check' ? { checked: step.checked } : {}),
+                ...(step.op === 'press' ? { key: step.key } : {}),
+                ...(step.op === 'extract' && step.attr ? { attr: step.attr } : {}),
+                ...(step.op === 'wait' && step.text ? { text: step.text } : {}),
+                ...(step.op === 'wait' && typeof step.ms === 'number' ? { ms: step.ms } : {}),
+                ...(step.op === 'scroll' && typeof step.deltaY === 'number' ? { deltaY: step.deltaY } : {}),
+                ...(step.op === 'scroll' && typeof step.deltaX === 'number' ? { deltaX: step.deltaX } : {}),
+                ...(step.waitForNavigation ? { waitForNavigation: true } : {}),
+                ...(step.op === 'read' && step.text !== undefined ? { text: step.text } : {}),
+                ...(step.op === 'read' && step.contains !== undefined ? { contains: step.contains } : {}),
+              };
+              await trace?.record('batch_step', {
+                step: stepIndex,
+                ok,
+                stepSpec: sanitizedSpec,
+                ...(step.op === 'fill' || step.op === 'select' ? { hasValue: true } : {}),
+                ...(typeof readText === 'string' ? { readText: readText.slice(0, 120) } : {}),
+                ...(typeof itemsCount === 'number' ? { itemsCount } : {}),
+                ...(stepUrl ? { url: sanitizeReplayUrl(stepUrl) } : {}),
+                ...(matchedBy ? { matchedBy } : {}),
+                ...(resolvedSelector ? { resolvedSelector } : {}),
+                ...(error ? { error: String(error).slice(0, 200) } : {}),
+              }).catch(() => {});
+            },
+          });
+        } catch (batchErr) {
+          if (batchErr?.batch?.effect && batchErr.batch.effect !== 'not_dispatched') {
+            markBatchDispatched();
+          }
+          // dryRun 拦截写请求返回 428 后，后续 wait/read 断言常会因此抛错；优先核查副作用并签发 approval_required 票据
+          if (dryRun) {
+            const diagAfterErr = await session.getDiagnostics?.().catch(() => null);
+            const summaryAfterErr = extractSideEffectSummary(diagAfterErr);
+            if (summaryAfterErr?.hasMutations) {
+              const batchMs = Math.round(performance.now() - tBatch);
+              return await issueBatchDryRunApproval({
+                sideEffectSummary: summaryAfterErr,
+                resultPayload: batchErr.batch ? { batch: batchErr.batch, url: session.page.url() || runStartUrl } : null,
+                diagnostics: diagAfterErr,
+                pageTelemetry: null,
+                runtimeContract: null,
+                batchMs,
+                batchError: String(batchErr.message || batchErr).slice(0, 300),
+              });
+            }
+          }
+          throw batchErr;
         }
+        if (hasMutatingSteps) markBatchDispatched();
+        assertAllowedPage(result.url, selected.origins);
+        const cleanEnd = sanitizeReplayUrl(result.url);
+        if (cleanEnd && cleanEnd !== cleanStart) {
+          await trace?.record('page_navigated', { url: cleanEnd }).catch(() => {});
+        }
+        const diagnostics = await session.getDiagnostics?.().catch(() => null);
+        const pageTelemetry = await session.page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
+        const batchMs = Math.round(performance.now() - tBatch);
+        const runtimeContract = diagnostics && (
+          (diagnostics.failedRequests?.length || 0) > 0
+          || (diagnostics.pageErrors?.length || 0) > 0
+          || (diagnostics.consoleErrors?.length || 0) > 0
+        ) ? {
+          failedRequestsCount: diagnostics.failedRequests?.length || 0,
+          failedRequests: (diagnostics.failedRequests || []).slice(-6),
+          pageErrorsCount: diagnostics.pageErrors?.length || 0,
+          pageErrors: (diagnostics.pageErrors || []).slice(-4),
+          consoleErrorsCount: diagnostics.consoleErrors?.length || 0,
+          consoleErrors: (diagnostics.consoleErrors || []).slice(-4),
+        } : null;
+        const sideEffectSummary = dryRun ? extractSideEffectSummary(diagnostics) : null;
+        if (dryRun && sideEffectSummary?.hasMutations) {
+          return await issueBatchDryRunApproval({
+            sideEffectSummary,
+            resultPayload: result,
+            diagnostics,
+            pageTelemetry,
+            runtimeContract,
+            batchMs,
+          });
+        }
+        const tFinish = performance.now();
+        const tabCleanup = await closeSession();
+        const tabCleanupMs = Math.round(performance.now() - tFinish);
+        const elapsedMs = Math.round(performance.now() - started);
+        const timings = {
+          ...(leaseWaitedMs > 0 ? { leaseWaitedMs } : {}),
+          nativeConnectMs,
+          gotoMs,
+          batchMs,
+          tabCleanupMs,
+        };
+        const entry = {
+          tool, provider: selected.name, url: safeTraceUrl(result.url), elapsedMs,
+        };
         await trace?.record('task_completed', { ...entry, timings, tabCleanup: tabCleanup?.status }).catch(() => {});
         if (trace) await appendBrowserTraceIndex(recoveryRoot, { ...entry, ...traceCtx, traceId: trace.id, ok: true }).catch(() => {});
         const retainedId = keepSession ? getSessionId() : null;
@@ -1249,7 +1451,7 @@ export function registerDirectBrowserTools({
         let screenshotPath = null;
         let pngBytes = null;
         let auditReport = null;
-        let spaNavRetries = 0;
+        let auditError = null;
 
         for (let inspectAttempt = 0; inspectAttempt < 2; inspectAttempt += 1) {
           finalUrl = session.page.url();
@@ -1261,6 +1463,7 @@ export function registerDirectBrowserTools({
           cleanupMs = 0;
           screenshotPath = null;
           pngBytes = null;
+          auditError = null;
 
           const tSnap = performance.now();
           snap = await session.page.snapshot({ includeIframes: false });
@@ -1268,7 +1471,6 @@ export function registerDirectBrowserTools({
             const nextUrl = session.page.url();
             if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
               assertAllowedPage(nextUrl, selected.origins);
-              spaNavRetries += 1;
               await delay(250, undefined, { signal });
               continue;
             }
@@ -1277,29 +1479,51 @@ export function registerDirectBrowserTools({
           snapshotMs = Math.round(performance.now() - tSnap);
 
           if (includeAudit) {
-            auditReport = await runMultiEnvFrontendAudit(session.page, {
-              includeDesignTokens: true,
-              includeShadow: true,
-              includeIframes: true,
-              ...(Array.isArray(auditMatrix) && auditMatrix.length > 0 ? { matrix: auditMatrix } : {}),
-              restoreViewport: viewport ?? null,
-              restoreColorScheme: colorScheme ?? null,
-            }).catch(() => null);
-            if (auditReport && !auditReport.error && session.getDiagnostics) {
-              const liveDiag = await session.getDiagnostics().catch(() => null);
-              if (liveDiag) {
-                auditReport.runtimeContract = {
-                  failedRequestsCount: Array.isArray(liveDiag.failedRequests) ? liveDiag.failedRequests.length : 0,
-                  failedRequests: Array.isArray(liveDiag.failedRequests) ? liveDiag.failedRequests.slice(-8) : [],
-                  pageErrorsCount: Array.isArray(liveDiag.pageErrors) ? liveDiag.pageErrors.length : 0,
-                  pageErrors: Array.isArray(liveDiag.pageErrors) ? liveDiag.pageErrors.slice(-5) : [],
-                  consoleErrorsCount: Array.isArray(liveDiag.consoleErrors) ? liveDiag.consoleErrors.length : 0,
-                  consoleErrors: Array.isArray(liveDiag.consoleErrors) ? liveDiag.consoleErrors.slice(-5) : [],
-                  clsScore: auditReport?.summary?.clsScore ?? 0,
-                  clsShiftCount: auditReport?.summary?.clsShiftCount ?? 0,
-                };
+            try {
+              auditReport = await runMultiEnvFrontendAudit(session.page, {
+                includeDesignTokens: true,
+                includeShadow: true,
+                includeIframes: true,
+                ...(Array.isArray(auditMatrix) && auditMatrix.length > 0 ? { matrix: auditMatrix } : {}),
+                restoreViewport: viewport ?? null,
+                restoreColorScheme: colorScheme ?? null,
+              });
+              if (auditReport?.error) {
+                auditError = String(auditReport.error);
+              } else if (auditReport && session.getDiagnostics) {
+                const liveDiag = await session.getDiagnostics().catch(() => null);
+                if (liveDiag) {
+                  auditReport.runtimeContract = {
+                    failedRequestsCount: Array.isArray(liveDiag.failedRequests) ? liveDiag.failedRequests.length : 0,
+                    failedRequests: Array.isArray(liveDiag.failedRequests) ? liveDiag.failedRequests.slice(-8) : [],
+                    pageErrorsCount: Array.isArray(liveDiag.pageErrors) ? liveDiag.pageErrors.length : 0,
+                    pageErrors: Array.isArray(liveDiag.pageErrors) ? liveDiag.pageErrors.slice(-5) : [],
+                    consoleErrorsCount: Array.isArray(liveDiag.consoleErrors) ? liveDiag.consoleErrors.length : 0,
+                    consoleErrors: Array.isArray(liveDiag.consoleErrors) ? liveDiag.consoleErrors.slice(-5) : [],
+                    clsScore: auditReport?.summary?.clsScore ?? 0,
+                    clsShiftCount: auditReport?.summary?.clsShiftCount ?? 0,
+                  };
+                }
               }
+            } catch (err) {
+              auditReport = null;
+              auditError = String(err?.message || err).slice(0, 300);
             }
+          }
+
+          // 若指定了 clipSelector，先滚动到目标区域并计算裁剪框，再绘制标注，避免滚动导致标注坐标错位
+          let precomputedClipBox = null;
+          if (clipSelector && (captureScreenshot || annotations.length > 0)) {
+            precomputedClipBox = await session.page.evaluate(sel => {
+              const el = document.querySelector(sel);
+              if (!el) return null;
+              el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+              const r = el.getBoundingClientRect();
+              return r.width > 0 && r.height > 0
+                ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
+                : null;
+            }, clipSelector);
+            if (!precomputedClipBox) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
           }
 
           if (annotations.length > 0) {
@@ -1314,7 +1538,7 @@ export function registerDirectBrowserTools({
                 severity: item.severity ?? 'bug',
               })),
               styles: SEVERITY_STYLES,
-              fullPage,
+              fullPage: Boolean(fullPage || precomputedClipBox),
               spotlight,
             });
             overlayMs = Math.round(performance.now() - tOverlay);
@@ -1338,18 +1562,8 @@ export function registerDirectBrowserTools({
               if (!shouldRetrySpaNav) {
                 const tCap = performance.now();
                 const capParams = { format: 'png', ...(fullPage ? { captureBeyondViewport: true } : {}) };
-                if (clipSelector) {
-                  const box = await session.page.evaluate(sel => {
-                    const el = document.querySelector(sel);
-                    if (!el) return null;
-                    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-                    const r = el.getBoundingClientRect();
-                    return r.width > 0 && r.height > 0
-                      ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
-                      : null;
-                  }, clipSelector);
-                  if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
-                  capParams.clip = box;
+                if (precomputedClipBox) {
+                  capParams.clip = precomputedClipBox;
                   capParams.captureBeyondViewport = true;
                 } else if (clip) {
                   capParams.clip = { x: clip.x, y: clip.y, width: clip.width, height: clip.height, scale: 1 };
@@ -1389,7 +1603,6 @@ export function registerDirectBrowserTools({
           }
 
           if (shouldRetrySpaNav) {
-            spaNavRetries += 1;
             await delay(250, undefined, { signal });
             continue;
           }
@@ -1397,7 +1610,6 @@ export function registerDirectBrowserTools({
             const nextUrl = session.page.url();
             if (inspectAttempt === 0 && isSameOrigin(finalUrl, nextUrl)) {
               assertAllowedPage(nextUrl, selected.origins);
-              spaNavRetries += 1;
               await delay(250, undefined, { signal });
               continue;
             }
@@ -1414,6 +1626,7 @@ export function registerDirectBrowserTools({
         const timings = {
           nativeConnectMs,
           gotoMs,
+          ...(waitMs > 0 ? { waitMs } : {}),
           snapshotMs,
           overlayMs,
           captureMs,
@@ -1466,6 +1679,7 @@ export function registerDirectBrowserTools({
             },
           }),
           ...(auditReport && !auditReport.error ? { audit: auditReport } : {}),
+          ...(auditError ? { auditError } : {}),
           ...(diagnostics && { diagnostics }),
           snapshot: compactSnapshot(snap.formattedTree),
           elapsedMs,
@@ -1512,7 +1726,8 @@ export function registerDirectBrowserTools({
       extraSignal: extra.signal,
       extraMeta: extra?._meta,
       execute: async ({ session, selected, trace, traceCtx, started, closeSession }) => {
-        assertAllowedPage(session.page.url(), selected.origins);
+        const finalGuideUrl = session.page.url() || targetUrl;
+        assertAllowedPage(finalGuideUrl, selected.origins);
         const rendered = await session.page.evaluate(renderGuideInPage, {
           containerId: GUIDE_CONTAINER_ID,
           themes: GUIDE_STYLE_THEME,
@@ -1527,7 +1742,7 @@ export function registerDirectBrowserTools({
         }
         const tabCleanup = await closeSession(keepOpen);
         const elapsedMs = Math.round(performance.now() - started);
-        await trace?.record('task_completed', { tool: 'browser_guide', provider: selected.name, count: rendered.count, keepOpen, elapsedMs });
+        await trace?.record('task_completed', { tool: 'browser_guide', provider: selected.name, count: rendered.count, keepOpen, elapsedMs }).catch(() => {});
         if (trace) {
           await appendBrowserTraceIndex(recoveryRoot, {
             traceId: trace.id,
@@ -1536,13 +1751,13 @@ export function registerDirectBrowserTools({
             ok: true,
             elapsedMs,
             provider: selected.name,
-            url: safeTraceUrl(targetUrl),
+            url: safeTraceUrl(finalGuideUrl),
           }).catch(() => {});
         }
         const payload = {
           ...(trace && { traceId: trace.id }),
           ok: true,
-          url: targetUrl,
+          url: finalGuideUrl,
           count: rendered.count,
           placed: rendered.placed ?? [],
           ...(banner ? { banner } : {}),

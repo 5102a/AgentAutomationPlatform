@@ -45,8 +45,18 @@ export function extractInteractiveMapInPage({
       return false;
     }
   };
-  const looksDynamicId = id => /^(?:ember|react|mui|ant|rc|el|radix|headlessui|select2|__next)[:_-]?\d{2,}/i.test(id)
-    || /[0-9a-f]{8,}/i.test(id);
+  const looksDynamicId = id => {
+    const s = String(id || '');
+    // 标准 UUID
+    if (/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/i.test(s)) return true;
+    // 框架无关的冒号包裹自增 ID（如 :r0:）
+    if (/^:[a-z0-9_-]+:$/i.test(s)) return true;
+    // 同时包含数字和十六进制字母的 8+ 位随机哈希（绝不误杀纯英文语义词如 #feedback / #facade）
+    if (/(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{8,}/i.test(s)) return true;
+    // 任意前缀后接 5+ 位长随机数字后缀
+    if (/(?:^|[:_-])\d{5,}$/.test(s)) return true;
+    return false;
+  };
 
   const computeLocalSelector = (el, queryRoot) => {
     const tag = el.tagName.toLowerCase();
@@ -140,8 +150,12 @@ export function extractInteractiveMapInPage({
 
   const readLabelText = (el, ownerDoc) => {
     const labelledBy = el.getAttribute('aria-labelledby');
-    if (labelledBy && ownerDoc) {
-      const parts = labelledBy.split(/\s+/).map(id => normalize(ownerDoc.getElementById(id)?.textContent)).filter(Boolean);
+    if (labelledBy) {
+      const rootNode = el.getRootNode?.() || ownerDoc;
+      const parts = labelledBy.split(/\s+/).map(id => {
+        const node = rootNode?.getElementById?.(id) || ownerDoc?.getElementById?.(id);
+        return normalize(node?.textContent);
+      }).filter(Boolean);
       if (parts.length) return clip(parts.join(' '), 100);
     }
     if (el.labels?.length) {
@@ -159,6 +173,7 @@ export function extractInteractiveMapInPage({
   const query = [
     'a[href]',
     'button',
+    'summary',
     'input:not([type="hidden"])',
     'textarea',
     'select',
@@ -175,6 +190,12 @@ export function extractInteractiveMapInPage({
     '[role="switch"]',
     '[role="tab"]',
     '[role="menuitem"]',
+    '[role="menuitemcheckbox"]',
+    '[role="menuitemradio"]',
+    '[role="option"]',
+    '[role="slider"]',
+    '[role="spinbutton"]',
+    '[role="treeitem"]',
   ].join(',');
 
   const seen = new Set();
@@ -182,9 +203,10 @@ export function extractInteractiveMapInPage({
   const frames = [];
   let shadowElementsCount = 0;
   let iframeElementsCount = 0;
+  let hasMoreBeyondLimit = false;
 
-  const scanRoot = ({ root, ownerDoc, viewWin, shadowPrefix = [], frameSelector = '', depth = 0 }) => {
-    if (!root || depth > 4) return;
+  const scanRoot = ({ root, ownerDoc, viewWin, shadowPrefix = [], frameSelector = '', chainUnique = true, depth = 0 }) => {
+    if (!root || depth > 4 || hasMoreBeyondLimit) return;
     let nodes = [];
     try { nodes = Array.from(root.querySelectorAll(query)); } catch {}
     for (const el of nodes) {
@@ -192,19 +214,23 @@ export function extractInteractiveMapInPage({
       seen.add(el);
       const disabled = Boolean(el.matches(':disabled') || el.closest('[inert],[aria-disabled="true"]'));
       const readOnly = Boolean(el.matches('[readonly]'));
-      if (!includeReadOnly && disabled && readOnly) continue;
+      if (!includeReadOnly && readOnly) continue;
 
-      if (elements.length >= limit) continue;
+      if (elements.length >= limit) {
+        hasMoreBeyondLimit = true;
+        break;
+      }
 
       const tag = el.tagName.toLowerCase();
       const role = inferRole(el);
+      const isPassword = tag === 'input' && String(el.type || '').toLowerCase() === 'password';
       const ariaLabel = clip(el.getAttribute('aria-label'), 100);
       const label = readLabelText(el, ownerDoc);
       const placeholder = clip(el.getAttribute('placeholder'), 100);
       const titleAttr = clip(el.getAttribute('title'), 80);
       const rawText = tag === 'select'
         ? clip(el.selectedOptions?.[0]?.textContent || '', 80)
-        : clip(el.innerText || el.textContent || el.value || '', 100);
+        : (isPassword ? '' : clip(el.innerText || el.textContent || el.value || '', 100));
       const name = ariaLabel || label || (tag === 'input' || tag === 'textarea' ? placeholder : rawText) || titleAttr || '';
 
       const localSel = computeLocalSelector(el, root);
@@ -222,7 +248,7 @@ export function extractInteractiveMapInPage({
 
       const item = {
         selector: fullSelector,
-        unique: localSel.unique,
+        unique: Boolean(chainUnique && localSel.unique),
         tag,
         role,
         ...(name ? { name } : {}),
@@ -241,7 +267,7 @@ export function extractInteractiveMapInPage({
       } else if (role === 'checkbox' || role === 'switch' || role === 'radio') {
         const ariaChecked = el.getAttribute('aria-checked');
         if (ariaChecked === 'true' || ariaChecked === 'false') item.checked = ariaChecked === 'true';
-      } else if (tag === 'input' && el.type !== 'password' && el.value) {
+      } else if (tag === 'input' && !isPassword && el.value) {
         item.value = clip(el.value, 80);
       } else if (tag === 'textarea' && el.value) {
         item.value = clip(el.value, 80);
@@ -257,32 +283,39 @@ export function extractInteractiveMapInPage({
       elements.push(item);
     }
 
+    if (hasMoreBeyondLimit) return;
+
     // 穿透开放 Shadow DOM
     if (pierceShadow) {
       let all = [];
       try { all = Array.from(root.querySelectorAll('*')); } catch {}
       for (const host of all) {
+        if (hasMoreBeyondLimit) break;
         if (!host.shadowRoot || isAapOverlay(host)) continue;
-        const hostSel = computeLocalSelector(host, root).selector;
+        const hostSelRes = computeLocalSelector(host, root);
         scanRoot({
           root: host.shadowRoot,
           ownerDoc,
           viewWin,
-          shadowPrefix: [...shadowPrefix, hostSel],
+          shadowPrefix: [...shadowPrefix, hostSelRes.selector],
           frameSelector,
+          chainUnique: Boolean(chainUnique && hostSelRes.unique),
           depth: depth + 1,
         });
       }
     }
+
+    if (hasMoreBeyondLimit) return;
 
     // 穿透同源 Iframe（仅在主文档顶层及直接子层，避免嵌套过深）
     if (includeIframes && !frameSelector) {
       let iframes = [];
       try { iframes = Array.from(root.querySelectorAll('iframe')); } catch {}
       for (const frameEl of iframes) {
+        if (hasMoreBeyondLimit) break;
         if (!isVisible(frameEl, viewWin)) continue;
-        const localFrame = computeLocalSelector(frameEl, root).selector;
-        const fullFrameSel = shadowPrefix.length > 0 ? `${shadowPrefix.join(' >>> ')} >>> ${localFrame}` : localFrame;
+        const localFrameRes = computeLocalSelector(frameEl, root);
+        const fullFrameSel = shadowPrefix.length > 0 ? `${shadowPrefix.join(' >>> ')} >>> ${localFrameRes.selector}` : localFrameRes.selector;
         let frameDoc = null;
         let frameWin = null;
         try {
@@ -302,6 +335,7 @@ export function extractInteractiveMapInPage({
             viewWin: frameWin,
             shadowPrefix: [],
             frameSelector: fullFrameSel,
+            chainUnique: Boolean(chainUnique && localFrameRes.unique),
             depth: depth + 1,
           });
         }
@@ -309,13 +343,13 @@ export function extractInteractiveMapInPage({
     }
   };
 
-  scanRoot({ root: document, ownerDoc: document, viewWin: window });
+  scanRoot({ root: document, ownerDoc: document, viewWin: window, chainUnique: true });
 
   return {
     url: location.href,
     title: clip(document.title || '', 160),
     totalVisibleCandidates: seen.size,
-    truncated: seen.size > elements.length,
+    truncated: hasMoreBeyondLimit || seen.size > elements.length,
     ...(shadowElementsCount > 0 ? { shadowElementsCount } : {}),
     ...(iframeElementsCount > 0 ? { iframeElementsCount } : {}),
     ...(frames.length > 0 ? { frames } : {}),

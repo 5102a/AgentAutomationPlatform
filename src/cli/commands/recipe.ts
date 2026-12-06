@@ -1,6 +1,7 @@
+import { access } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { resolveBrowserConfigPath, resolveComputerConfigPath } from '../aap-home.ts';
-import { CliUsageError, flagBool, flagEnum, flagString, type ParsedArgs } from '../args.ts';
+import { assertAllowedFlags, CliUsageError, flagBool, flagEnum, flagString, type ParsedArgs } from '../args.ts';
 import type { CliContext } from '../context.ts';
 import { emitResult, EXIT_OK, renderTable } from '../format.ts';
 import {
@@ -10,6 +11,17 @@ import {
 } from '../shared-loader.ts';
 
 const VALID_TRACE_ID = /^[a-zA-Z0-9_-]{8,80}$/;
+const RECIPE_ALLOWED_FLAGS: Readonly<Record<string, readonly string[]>> = {
+  list: ['domain', 'origin', 'all'],
+  show: [],
+  save: ['domain', 'steps', 'description'],
+  'compile-from-trace': ['name', 'domain', 'description', 'merge', 'dry-run'],
+  prune: ['dry-run'],
+  approve: ['reject'],
+  'policy-mode': [],
+  remove: [],
+  policies: ['domain'],
+};
 
 export async function runRecipeCommand(
   ctx: CliContext,
@@ -18,7 +30,75 @@ export async function runRecipeCommand(
   args: ParsedArgs,
 ): Promise<number> {
   const sub = action ?? 'list';
+  const allowed = RECIPE_ALLOWED_FLAGS[sub];
+  if (!allowed) {
+    throw new CliUsageError(`未知 recipe 子命令：${sub}。可用：list | show | save | compile-from-trace | prune | remove | policies | approve | policy-mode`);
+  }
+  assertAllowedFlags(args, allowed, `aap recipe ${sub}`);
   const mod = await loadSharedModule<StateKernelModule>('state-kernel.mjs', ctx.env);
+
+  if (sub === 'compile-from-trace') {
+    const traceId = rest[0]?.trim();
+    const dryRun = flagBool(args, 'dry-run', false);
+    const name = flagString(args, 'name')?.trim();
+    const domain = flagEnum(args, 'domain', ['browser', 'desktop'] as const) ?? 'desktop';
+    const description = flagString(args, 'description') ?? `Compiled from trace ${traceId}`;
+    if (!traceId || (!dryRun && !name)) {
+      throw new CliUsageError('用法：aap recipe compile-from-trace <traceId> --name <recipeName> [--domain desktop|browser] [--merge] [--dry-run]');
+    }
+    if (!VALID_TRACE_ID.test(traceId)) {
+      throw new CliUsageError(`非法的 traceId：${traceId}`);
+    }
+    const traceFile = domain === 'desktop'
+      ? join(dirname(resolveComputerConfigPath(ctx.env)), 'traces', `${traceId}.jsonl`)
+      : join(dirname(resolveBrowserConfigPath(ctx.env)), 'browser-recovery', 'traces', `${traceId}.jsonl`);
+    try {
+      await access(traceFile);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') {
+        throw new CliUsageError(`Trace 文件不存在（ENOENT）：${traceFile}`);
+      }
+      throw err;
+    }
+    const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', ctx.env);
+    const { entries: events } = await atomicFs.readJsonlTolerant(traceFile);
+    const artifact = mod.compileRecipeArtifactFromTraceEvents(events, { domain });
+    if (artifact.steps.length === 0) {
+      throw new CliUsageError(`Trace ${traceId} 中未提取到可回放的确定性步骤。`);
+    }
+    if (dryRun) {
+      emitResult(
+        ctx,
+        {
+          ok: true, dryRun: true, traceId, domain, ...(name ? { name } : {}), description,
+          steps: artifact.steps, extractedSteps: artifact.steps.length, requiredParams: artifact.requiredParams,
+          paramsSchema: artifact.paramsSchema, assertions: artifact.assertions, assertionsCount: artifact.assertions.length, warnings: artifact.warnings,
+        },
+        `[dry-run] 已从 Trace ${traceId} 预演编译配方（未写入 aap.db）：${artifact.steps.length} 步，${artifact.requiredParams.length} 个参数，${artifact.assertions.length} 条断言`,
+      );
+      return EXIT_OK;
+    }
+    const mergeSimilar = flagBool(args, 'merge', false);
+    const kernel = mod.openStateKernel({ env: ctx.env });
+    try {
+      const saved = kernel.saveRecipe({
+        name: name!, domain, description, steps: artifact.steps,
+        paramsSchema: artifact.paramsSchema, assertions: artifact.assertions, mergeSimilar,
+      });
+      emitResult(
+        ctx,
+        {
+          ok: true, recipe: saved, extractedSteps: artifact.steps.length,
+          requiredParams: artifact.requiredParams, assertionsCount: artifact.assertions.length, warnings: artifact.warnings,
+        },
+        `已从 Trace ${traceId} 编译并保存配方：${String(saved.name || name)}（${artifact.steps.length} 步，${artifact.requiredParams.length} 个参数，${artifact.assertions.length} 条断言）`,
+      );
+      return EXIT_OK;
+    } finally {
+      kernel.close();
+    }
+  }
+
   const kernel = mod.openStateKernel({ env: ctx.env });
   try {
     if (sub === 'list') {
@@ -71,51 +151,6 @@ export async function runRecipeCommand(
       }
       const saved = kernel.saveRecipe({ name, domain, description, steps });
       emitResult(ctx, { ok: true, recipe: saved }, `已保存确定性配方：${name} (${domain}, ${steps.length} 步)`);
-      return EXIT_OK;
-    }
-
-    if (sub === 'compile-from-trace') {
-      const traceId = rest[0]?.trim();
-      const name = flagString(args, 'name')?.trim();
-      const domain = flagEnum(args, 'domain', ['browser', 'desktop'] as const) ?? 'desktop';
-      const description = flagString(args, 'description') ?? `Compiled from trace ${traceId}`;
-      if (!traceId || !name) {
-        throw new CliUsageError('用法：aap recipe compile-from-trace <traceId> --name <recipeName> [--domain desktop|browser]');
-      }
-      if (!VALID_TRACE_ID.test(traceId)) {
-        throw new CliUsageError(`非法的 traceId：${traceId}`);
-      }
-      const traceFile = domain === 'desktop'
-        ? join(dirname(resolveComputerConfigPath(ctx.env)), 'traces', `${traceId}.jsonl`)
-        : join(dirname(resolveBrowserConfigPath(ctx.env)), 'browser-recovery', 'traces', `${traceId}.jsonl`);
-      const atomicFs = await loadSharedModule<AtomicFsModule>('atomic-fs.mjs', ctx.env);
-      const { entries: events } = await atomicFs.readJsonlTolerant(traceFile);
-      const artifact = mod.compileRecipeArtifactFromTraceEvents(events, { domain });
-      if (artifact.steps.length === 0) {
-        throw new CliUsageError(`Trace ${traceId} 中未提取到可回放的确定性步骤。`);
-      }
-      const mergeSimilar = flagBool(args, 'merge', false);
-      const saved = kernel.saveRecipe({
-        name,
-        domain,
-        description,
-        steps: artifact.steps,
-        paramsSchema: artifact.paramsSchema,
-        assertions: artifact.assertions,
-        mergeSimilar,
-      });
-      emitResult(
-        ctx,
-        {
-          ok: true,
-          recipe: saved,
-          extractedSteps: artifact.steps.length,
-          requiredParams: artifact.requiredParams,
-          assertionsCount: artifact.assertions.length,
-          warnings: artifact.warnings,
-        },
-        `已从 Trace ${traceId} 编译并保存配方：${String(saved.name || name)}（${artifact.steps.length} 步，${artifact.requiredParams.length} 个参数，${artifact.assertions.length} 条断言）`,
-      );
       return EXIT_OK;
     }
 

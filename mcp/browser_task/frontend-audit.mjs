@@ -186,106 +186,195 @@ export function capturePageStateTelemetryInPage() {
 
   let layoutShift = { cls: 0, shiftCount: 0, recentShifts: [] };
   try {
-    if (!window.__aapClsState && typeof PerformanceObserver === 'function') {
-      const state = { cls: 0, shiftCount: 0, recentShifts: [] };
-      window.__aapClsState = state;
-      const obs = new PerformanceObserver(list => {
-        for (const entry of list.getEntries()) {
-          if (entry && !entry.hadRecentInput && typeof entry.value === 'number' && entry.value > 0) {
-            state.cls = Math.round((state.cls + entry.value) * 10000) / 10000;
-            state.shiftCount += 1;
-            if (state.recentShifts.length < 5) {
-              state.recentShifts.push({
-                value: Math.round(entry.value * 10000) / 10000,
-                startTime: Math.round(entry.startTime || 0),
-              });
-            }
-          }
-        }
-      });
-      obs.observe({ type: 'layout-shift', buffered: true });
-    }
-    if (window.__aapClsState) {
-      layoutShift = {
-        cls: window.__aapClsState.cls,
-        shiftCount: window.__aapClsState.shiftCount,
-        recentShifts: window.__aapClsState.recentShifts.slice(-3),
-      };
-    } else if (typeof performance?.getEntriesByType === 'function') {
-      const entries = performance.getEntriesByType('layout-shift') || [];
-      let cls = 0;
-      let shiftCount = 0;
-      for (const e of entries) {
-        if (!e.hadRecentInput && typeof e.value === 'number' && e.value > 0) {
-          cls += e.value;
-          shiftCount += 1;
-        }
+    // 按 Web Vitals 标准 Session Window（相邻间隔 <= 1000ms、单窗口总跨度 <= 5000ms）计算 CLS，
+    // 并结合 performance.getEntriesByType('layout-shift') 保证首调即准，pagehide 时清理 PerformanceObserver 防泄漏。
+    const computeSessionWindowCls = entries => {
+      const valid = [];
+      for (const e of entries || []) {
+        if (!e || e.hadRecentInput || typeof e.value !== 'number' || !(e.value > 0)) continue;
+        valid.push({ startTime: Number(e.startTime || 0), value: e.value });
       }
-      layoutShift = { cls: Math.round(cls * 10000) / 10000, shiftCount, recentShifts: [] };
+      valid.sort((a, b) => a.startTime - b.startTime);
+      let maxWindow = 0;
+      let curWindow = 0;
+      let winStart = 0;
+      let prevTime = 0;
+      for (const e of valid) {
+        if (curWindow === 0 || (e.startTime - prevTime <= 1000 && e.startTime - winStart <= 5000)) {
+          if (curWindow === 0) winStart = e.startTime;
+          curWindow += e.value;
+        } else {
+          curWindow = e.value;
+          winStart = e.startTime;
+        }
+        prevTime = e.startTime;
+        if (curWindow > maxWindow) maxWindow = curWindow;
+      }
+      return {
+        cls: Math.round(maxWindow * 10000) / 10000,
+        shiftCount: valid.length,
+        recentShifts: valid.slice(-3).map(e => ({
+          value: Math.round(e.value * 10000) / 10000,
+          startTime: Math.round(e.startTime),
+        })),
+      };
+    };
+    const pushDedupEntry = (state, entry) => {
+      if (!entry || entry.hadRecentInput || typeof entry.value !== 'number' || !(entry.value > 0)) return;
+      const key = `${Math.round(Number(entry.startTime || 0) * 100)}:${Math.round(entry.value * 1000000)}`;
+      if (state.seenKeys.has(key)) return;
+      state.seenKeys.add(key);
+      state.entries.push({ startTime: Number(entry.startTime || 0), value: entry.value, hadRecentInput: false });
+      if (state.entries.length > 500) state.entries.shift();
+    };
+    if (!window.__aapClsState) {
+      const state = { entries: [], seenKeys: new Set(), observer: null };
+      if (typeof performance?.getEntriesByType === 'function') {
+        for (const e of performance.getEntriesByType('layout-shift') || []) pushDedupEntry(state, e);
+      }
+      if (typeof PerformanceObserver === 'function') {
+        const obs = new PerformanceObserver(list => {
+          for (const entry of list.getEntries()) pushDedupEntry(state, entry);
+        });
+        obs.observe({ type: 'layout-shift', buffered: true });
+        state.observer = obs;
+        const cleanupObs = () => {
+          try { obs.disconnect(); } catch {}
+          if (window.__aapClsState === state) state.observer = null;
+        };
+        window.addEventListener?.('pagehide', cleanupObs, { once: true });
+      }
+      window.__aapClsState = state;
+    } else if (typeof performance?.getEntriesByType === 'function') {
+      for (const e of performance.getEntriesByType('layout-shift') || []) pushDedupEntry(window.__aapClsState, e);
     }
+    const computed = computeSessionWindowCls(window.__aapClsState.entries);
+    window.__aapClsState.cls = computed.cls;
+    window.__aapClsState.shiftCount = computed.shiftCount;
+    layoutShift = computed;
   } catch {}
 
-  const allEls = [];
-  const collectAll = root => {
-    if (!root || allEls.length > 2500) return;
-    for (const el of root.querySelectorAll('*')) {
-      allEls.push(el);
-      if (el.shadowRoot) collectAll(el.shadowRoot);
-      if (allEls.length > 2500) break;
-    }
+  const cssEsc = val => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+    ? CSS.escape(String(val))
+    : String(val).replace(/[^a-zA-Z0-9_-]/g, ch => `\\${ch}`);
+  const shortSelSafe = el => {
+    if (el.id) return `#${cssEsc(el.id)}`;
+    const tag = el.tagName.toLowerCase();
+    const cls = typeof el.className === 'string'
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(cssEsc).join('.')
+      : '';
+    return cls ? `${tag}.${cls}` : tag;
   };
-  collectAll(document);
+
+  // 定向语义查询（穿透开放 Shadow DOM），避免大页面 2500 节点截断漏掉挂载在 <body> 尾部的 Portal 弹窗、alert 或门禁控件
+  const collectShadowRoots = (docRoot, maxRoots = 120) => {
+    const roots = [docRoot];
+    const queue = [docRoot];
+    while (queue.length > 0 && roots.length < maxRoots) {
+      const cur = queue.shift();
+      let hosts = [];
+      try { hosts = cur.querySelectorAll('*'); } catch {}
+      for (let i = 0; i < hosts.length && roots.length < maxRoots; i += 1) {
+        const sr = hosts[i].shadowRoot;
+        if (sr) {
+          roots.push(sr);
+          queue.push(sr);
+        }
+      }
+    }
+    return roots;
+  };
+  const activeRoots = collectShadowRoots(document);
+  const queryTargeted = sel => {
+    const out = [];
+    const seen = new Set();
+    for (const r of activeRoots) {
+      let list = [];
+      try { list = r.querySelectorAll(sel); } catch {}
+      for (let i = 0; i < list.length; i += 1) {
+        const el = list[i];
+        if (!seen.has(el)) {
+          seen.add(el);
+          out.push(el);
+        }
+      }
+    }
+    return out;
+  };
 
   const labelTextFor = input => {
     const parts = [];
     if (input.id) {
       const rootNode = input.getRootNode?.() || document;
-      const lbl = rootNode.querySelector?.(`label[for="${CSS.escape ? CSS.escape(input.id) : input.id}"]`);
+      const lbl = rootNode.querySelector?.(`label[for="${cssEsc(input.id)}"]`);
       if (lbl) parts.push(lbl.innerText || lbl.textContent || '');
     }
     const wrap = input.closest?.('label');
     if (wrap) parts.push(wrap.innerText || wrap.textContent || '');
     return parts.join(' ');
   };
-  const pwInputs = allEls.filter(el => el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'password' && isVis(el));
+  const pwInputs = queryTargeted('input[type="password"]').filter(isVis);
   const otpRe = /\b(?:mfa|2fa|otp|totp|two[- _]?factor|second[- _]?factor|verification[- _]?code|passcode|one[- _]?time)\b|动态口令|验证码|安全码|二次验证/i;
-  const otpInputs = allEls.filter(el => {
-    if (el.tagName !== 'INPUT' || !isVis(el)) return false;
-    const t = (el.type || 'text').toLowerCase();
-    if (['hidden', 'checkbox', 'radio', 'submit', 'button', 'password', 'file'].includes(t)) return false;
-    const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
-    if (ac === 'one-time-code') return true;
-    const hint = [el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('name'), el.id, labelTextFor(el)].filter(Boolean).join(' ');
-    return otpRe.test(hint);
-  });
-  const captchaIframe = allEls.find(el => {
-    if (el.tagName !== 'IFRAME' || !isVis(el)) return false;
+  const otpInputs = queryTargeted('input:not([type="hidden"]):not([type="checkbox"]):not([type="radio"]):not([type="submit"]):not([type="button"]):not([type="password"]):not([type="file"])')
+    .filter(el => {
+      if (!isVis(el)) return false;
+      const ac = (el.getAttribute('autocomplete') || '').toLowerCase();
+      if (ac === 'one-time-code') return true;
+      const hint = [el.getAttribute('placeholder'), el.getAttribute('aria-label'), el.getAttribute('name'), el.id, labelTextFor(el)].filter(Boolean).join(' ');
+      return otpRe.test(hint);
+    });
+  const captchaIframe = queryTargeted('iframe').find(el => {
+    if (!isVis(el)) return false;
     const src = (el.getAttribute('src') || '') + ' ' + (el.getAttribute('title') || '');
     return /recaptcha|hcaptcha|turnstile|captcha/i.test(src);
   });
+
+  // 收紧密码框门禁启发式：区分真正的登录/重新认证门禁与已登录态的改密/账户设置/系统密钥配置表单
+  const isPasswordSettingsForm = (anchorPw, scope) => {
+    const scopePws = scope ? Array.from(scope.querySelectorAll?.('input[type="password"]') || []).filter(isVis) : pwInputs;
+    const hasNewPwAutocomplete = scopePws.some(inp => (inp.getAttribute('autocomplete') || '').toLowerCase() === 'new-password');
+    const pwHints = scopePws.map(inp => [
+      inp.name, inp.id, inp.getAttribute('placeholder'), inp.getAttribute('aria-label'), labelTextFor(inp),
+    ].filter(Boolean).join(' ')).join(' ');
+    const scopeHeading = (scope?.querySelector?.('h1,h2,h3,[role="heading"]')?.innerText || document.title || '').replace(/\s+/g, ' ').trim();
+    const submitTexts = scope
+      ? Array.from(scope.querySelectorAll?.('button,input[type="submit"]') || []).map(b => (b.innerText || b.value || '').trim()).join(' ')
+      : '';
+    const loginCueRe = /\b(?:sign\s*in|log\s*in|login|signin|sso|authenticate|session\s*expired|re-?authenticate|unlock)\b|请登录|重新登录|登录账号|立即登录|账号登录|会话过期/i;
+    const settingsCueRe = /\b(?:change\s*password|update\s*password|reset\s*password|set\s*password|new\s*password|confirm\s*password|current\s*password|old\s*password|password\s*settings|security\s*settings|account\s*settings|profile\s*settings|create\s*user|add\s*user|database|smtp|webhook|api\s*key|secret\s*key)\b|修改密码|更改密码|设置密码|重设密码|当前密码|旧密码|新密码|确认密码|安全设置|账户设置|个人设置|新建用户|数据库配置/i;
+    const pathLooksAuth = /\/(?:login|signin|sign-in|auth|sso|oauth)\b/i.test(location.pathname || '');
+    const hasLoginCue = pathLooksAuth || loginCueRe.test(`${scopeHeading} ${submitTexts}`);
+    const hasSettingsCue = hasNewPwAutocomplete || scopePws.length >= 2 || settingsCueRe.test(`${scopeHeading} ${pwHints} ${submitTexts}`);
+    if (hasSettingsCue && !hasLoginCue) return true;
+    // 无登录语境且页面同时存在显著导航/侧栏（表明处于已登录应用内部配置页）
+    const hasAppNav = Boolean(document.querySelector('nav,[role="navigation"],aside')) && !anchorPw.closest?.('[role="dialog"],[role="alertdialog"],dialog');
+    if (hasAppNav && !hasLoginCue) return true;
+    return false;
+  };
+
   let accessGate = null;
-  if (pwInputs.length > 0 || otpInputs.length > 0 || captchaIframe) {
+  if (otpInputs.length > 0 || captchaIframe || pwInputs.length > 0) {
     const anchor = otpInputs[0] || pwInputs[0] || captchaIframe;
     const dialog = anchor.closest?.('[role="dialog"], [role="alertdialog"], dialog');
     const scope = dialog || anchor.closest?.('form') || document.body;
-    const heading = (scope?.querySelector?.('h1,h2,h3,[role="heading"]')?.innerText || document.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
-    const kind = captchaIframe && otpInputs.length === 0 && pwInputs.length === 0 ? 'captcha' : (otpInputs.length > 0 ? 'mfa' : 'login');
-    accessGate = {
-      kind,
-      inModal: Boolean(dialog),
-      hasPassword: pwInputs.length > 0,
-      hasOtp: otpInputs.length > 0,
-      ...(captchaIframe ? { hasCaptcha: true } : {}),
-      ...(heading ? { heading } : {}),
-    };
+    const onlyPassword = otpInputs.length === 0 && !captchaIframe;
+    if (!onlyPassword || !isPasswordSettingsForm(pwInputs[0], scope)) {
+      const heading = (scope?.querySelector?.('h1,h2,h3,[role="heading"]')?.innerText || document.title || '').replace(/\s+/g, ' ').trim().slice(0, 120);
+      const kind = captchaIframe && otpInputs.length === 0 && pwInputs.length === 0 ? 'captcha' : (otpInputs.length > 0 ? 'mfa' : 'login');
+      accessGate = {
+        kind,
+        inModal: Boolean(dialog),
+        hasPassword: pwInputs.length > 0,
+        hasOtp: otpInputs.length > 0,
+        ...(captchaIframe ? { hasCaptcha: true } : {}),
+        ...(heading ? { heading } : {}),
+      };
+    }
   }
 
   const alerts = [];
   const seenAlerts = new Set();
-  for (const el of allEls) {
-    const role = (el.getAttribute?.('role') || '').toLowerCase();
-    const live = (el.getAttribute?.('aria-live') || '').toLowerCase();
-    if (role !== 'alert' && role !== 'status' && live !== 'assertive' && live !== 'polite') continue;
+  for (const el of queryTargeted('[role="alert"],[role="status"],[aria-live="assertive"],[aria-live="polite"]')) {
     if (!isVis(el)) continue;
     const txt = normText(el, 160);
     if (!txt || seenAlerts.has(txt)) continue;
@@ -296,10 +385,8 @@ export function capturePageStateTelemetryInPage() {
 
   const dialogs = [];
   const seenDialogs = new Set();
-  for (const el of allEls) {
-    const role = (el.getAttribute?.('role') || '').toLowerCase();
-    const isDialog = role === 'dialog' || role === 'alertdialog' || (el.tagName === 'DIALOG' && el.open);
-    if (!isDialog || !isVis(el)) continue;
+  for (const el of queryTargeted('[role="dialog"],[role="alertdialog"],dialog[open]')) {
+    if (!isVis(el)) continue;
     const label = (el.getAttribute?.('aria-label') || el.querySelector?.('h1,h2,h3,[role="heading"]')?.innerText || normText(el, 80) || '').replace(/\s+/g, ' ').trim().slice(0, 120);
     if (!label || seenDialogs.has(label)) continue;
     seenDialogs.add(label);
@@ -308,9 +395,24 @@ export function capturePageStateTelemetryInPage() {
   }
 
   const scrollables = [];
-  for (const el of allEls) {
+  const scrollSeen = new Set();
+  const scrollCandidates = [
+    ...queryTargeted('[role="grid"],[role="table"],table,[aria-rowcount],[data-total-rows],[style*="overflow"],main,aside,section'),
+  ];
+  // 补充限量通用容器扫描以发现无语义 class 滚动区
+  let extraScanned = 0;
+  for (const el of document.querySelectorAll('div,ul,ol')) {
+    if (extraScanned >= 1200) break;
+    extraScanned += 1;
+    if ((el.scrollHeight || 0) > (el.clientHeight || 0) + 120 && (el.clientHeight || 0) >= 80) {
+      scrollCandidates.push(el);
+    }
+  }
+  for (const el of scrollCandidates) {
+    if (scrollSeen.has(el)) continue;
+    scrollSeen.add(el);
     if (el === document.documentElement || el === document.body) continue;
-    if (el.id === '__aap_coord_grid_overlay' || el.id === '__aap_annotate_overlay') continue;
+    if (el.id === '__aap_coord_grid_overlay' || el.id === '__aap_ui_annotations' || el.id === '__aap_live_guide_root') continue;
     if (!isVis(el)) continue;
     const ch = el.clientHeight || 0;
     const sh = el.scrollHeight || 0;
@@ -325,7 +427,7 @@ export function capturePageStateTelemetryInPage() {
     const rawTotalRows = Number(gridEl?.getAttribute?.('aria-rowcount') || gridEl?.getAttribute?.('data-total-rows') || 0);
     const visibleRows = gridEl ? gridEl.querySelectorAll?.('[role="row"], tbody tr').length || 0 : 0;
     scrollables.push({
-      selector: shortSel(el),
+      selector: shortSelSafe(el),
       scrollTop: top,
       scrollHeight: Math.round(sh),
       clientHeight: Math.round(ch),
@@ -339,8 +441,8 @@ export function capturePageStateTelemetryInPage() {
 
   const formErrors = [];
   const seenFormErrors = new Set();
-  for (const el of allEls) {
-    if (!['INPUT', 'SELECT', 'TEXTAREA'].includes(el.tagName) || !isVis(el)) continue;
+  for (const el of queryTargeted('input,select,textarea')) {
+    if (!isVis(el)) continue;
     const ariaInvalid = el.getAttribute?.('aria-invalid') === 'true';
     const nativeInvalid = Boolean(
       el.validity
@@ -366,10 +468,8 @@ export function capturePageStateTelemetryInPage() {
   }
 
   let hasBusyIndicator = false;
-  for (const el of allEls) {
-    const busy = el.getAttribute?.('aria-busy') === 'true'
-      || (el.getAttribute?.('role') || '').toLowerCase() === 'progressbar';
-    if (busy && isVis(el)) {
+  for (const el of queryTargeted('[aria-busy="true"],[role="progressbar"]')) {
+    if (isVis(el)) {
       hasBusyIndicator = true;
       break;
     }
@@ -458,16 +558,50 @@ export function runFrontendAuditInPage(options = {}) {
   const docEl = document.documentElement;
   const docOverflowPx = Math.max(0, Math.round((docEl?.scrollWidth || 0) - topVw));
 
+  const colorCache = new Map();
+  let colorCtx = null;
+  const parseModernColorWithCanvas = raw => {
+    if (colorCache.has(raw)) return colorCache.get(raw);
+    try {
+      if (!colorCtx && typeof document.createElement === 'function') {
+        const cvs = document.createElement('canvas');
+        cvs.width = 1;
+        cvs.height = 1;
+        colorCtx = cvs.getContext?.('2d', { willReadFrequently: true }) || null;
+      }
+      if (!colorCtx) { colorCache.set(raw, null); return null; }
+      colorCtx.clearRect(0, 0, 1, 1);
+      colorCtx.fillStyle = 'rgba(0, 0, 0, 0)';
+      colorCtx.fillStyle = raw;
+      colorCtx.fillRect(0, 0, 1, 1);
+      const data = colorCtx.getImageData(0, 0, 1, 1).data;
+      const parsed = { r: data[0], g: data[1], b: data[2], a: Math.round((data[3] / 255) * 1000) / 1000 };
+      colorCache.set(raw, parsed);
+      return parsed;
+    } catch {
+      colorCache.set(raw, null);
+      return null;
+    }
+  };
   const parseRgba = str => {
     if (typeof str !== 'string') return null;
-    const m = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(str.trim());
-    if (!m) return null;
-    let a = 1;
-    if (m[4] !== undefined) {
-      a = m[4].endsWith('%') ? Number(m[4].slice(0, -1)) / 100 : Number(m[4]);
-      a = Math.max(0, Math.min(1, Number.isFinite(a) ? a : 1));
+    const trimmed = str.trim();
+    if (!trimmed) return null;
+    if (trimmed === 'transparent') return { r: 0, g: 0, b: 0, a: 0 };
+    const m = /^rgba?\(\s*([\d.]+)\s*[,\s]\s*([\d.]+)\s*[,\s]\s*([\d.]+)(?:\s*[,/]\s*([\d.]+%?))?\s*\)$/i.exec(trimmed);
+    if (m) {
+      let a = 1;
+      if (m[4] !== undefined) {
+        a = m[4].endsWith('%') ? Number(m[4].slice(0, -1)) / 100 : Number(m[4]);
+        a = Math.max(0, Math.min(1, Number.isFinite(a) ? a : 1));
+      }
+      return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a };
     }
-    return { r: Number(m[1]), g: Number(m[2]), b: Number(m[3]), a };
+    // 1x1 Canvas 兜底解析现代 CSS 颜色空间：oklch() / oklab() / color(srgb ...) / color(display-p3 ...) / hsl()
+    if (/^(?:oklch|oklab|lab|lch|color|hsla?)\(/i.test(trimmed)) {
+      return parseModernColorWithCanvas(trimmed);
+    }
+    return null;
   };
   const composite = (fg, bg) => {
     const a = fg.a + bg.a * (1 - fg.a);
@@ -489,14 +623,20 @@ export function runFrontendAuditInPage(options = {}) {
     return Math.round(((Math.max(l1, l2) + 0.05) / (Math.min(l1, l2) + 0.05)) * 100) / 100;
   };
   const fmtRgb = c => `rgb(${c.r}, ${c.g}, ${c.b})`;
+  const cssEsc = val => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function')
+    ? CSS.escape(String(val))
+    : String(val).replace(/[^a-zA-Z0-9_-]/g, ch => `\\${ch}`);
+  const attrEsc = val => String(val).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
   const buildLocalSelector = el => {
     if (!el || el.nodeType !== 1) return '';
     const tag = el.tagName.toLowerCase();
-    if (el.id) return `#${el.id}`;
-    const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
-    if (testId) return `${tag}[data-testid="${testId}"]`;
+    if (el.id) return `#${cssEsc(el.id)}`;
+    const dataTestId = el.getAttribute('data-testid');
+    if (dataTestId) return `${tag}[data-testid="${attrEsc(dataTestId)}"]`;
+    const dataTest = el.getAttribute('data-test');
+    if (dataTest) return `${tag}[data-test="${attrEsc(dataTest)}"]`;
     const cls = typeof el.className === 'string'
-      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).join('.')
+      ? el.className.trim().split(/\s+/).filter(Boolean).slice(0, 2).map(cssEsc).join('.')
       : '';
     return cls ? `${tag}.${cls}` : tag;
   };
@@ -565,6 +705,7 @@ export function runFrontendAuditInPage(options = {}) {
   };
   let offGridSpacingCount = 0;
   const offGridSamples = [];
+  const observedPaddingSamples = [];
   const siblingGroups = new Map();
 
   const maxNodes = 900;
@@ -706,7 +847,18 @@ export function runFrontendAuditInPage(options = {}) {
         text: textSnippet,
       });
     }
-    if (rect.right > ctx.vw + 2 && overflowNodes.length < maxPerCategory && !overflowNodes.some(n => n.selector === sel && n.axis === 'viewport-right')) {
+    const isInsideHorizontalScroller = node => {
+      let cur = node.parentElement;
+      while (cur && cur !== ctx.doc.body && cur !== ctx.doc.documentElement) {
+        const cst = ctx.win.getComputedStyle(cur);
+        if (/(auto|scroll|overlay)/.test(cst.overflowX || '') && cur.scrollWidth > cur.clientWidth + 2) {
+          return true;
+        }
+        cur = cur.parentElement;
+      }
+      return false;
+    };
+    if (rect.right > ctx.vw + 2 && !isScrollableX && !isInsideHorizontalScroller(el) && overflowNodes.length < maxPerCategory && !overflowNodes.some(n => n.selector === sel && n.axis === 'viewport-right')) {
       overflowNodes.push({
         selector: sel,
         axis: 'viewport-right',
@@ -793,7 +945,25 @@ export function runFrontendAuditInPage(options = {}) {
       const cy = rect.top + rect.height / 2;
       const hitRoot = typeof ctx.rootNode?.elementFromPoint === 'function' ? ctx.rootNode : ctx.doc;
       const hitEl = typeof hitRoot?.elementFromPoint === 'function' ? hitRoot.elementFromPoint(cx, cy) : null;
-      if (hitEl && hitEl !== el && !el.contains?.(hitEl) && !hitEl.contains?.(el) && !isAapOverlay(hitEl)) {
+      const isComposedRelated = (a, b) => {
+        if (!a || !b) return false;
+        if (a === b || a.contains?.(b) || b.contains?.(a)) return true;
+        // Shadow DOM <slot> 投影归属与跨 Shadow Host 包含豁免（避免将同一 Web Component 内部投影节点误判为遮挡）
+        const aSlot = a.assignedSlot;
+        const bSlot = b.assignedSlot;
+        if (aSlot && (b === aSlot || b.contains?.(aSlot) || aSlot.contains?.(b))) return true;
+        if (bSlot && (a === bSlot || a.contains?.(bSlot) || bSlot.contains?.(a))) return true;
+        const climbsTo = (child, ancestor) => {
+          let cur = child;
+          for (let guard = 0; cur && guard < 24; guard += 1) {
+            if (cur === ancestor) return true;
+            cur = cur.assignedSlot || cur.parentElement || cur.getRootNode?.()?.host || null;
+          }
+          return false;
+        };
+        return climbsTo(a, b) || climbsTo(b, a);
+      };
+      if (hitEl && !isComposedRelated(el, hitEl) && !isAapOverlay(hitEl)) {
         const hitStyle = ctx.win.getComputedStyle(hitEl);
         const hitRect = hitEl.getBoundingClientRect();
         overlaps.push({
@@ -845,12 +1015,8 @@ export function runFrontendAuditInPage(options = {}) {
       if (padVals.some(v => v > 0)) {
         const padKey = `${padVals[0]}px ${padVals[1]}px ${padVals[2]}px ${padVals[3]}px`;
         bump(tokenCounters.paddings, padKey);
-        const badPad = padVals.find(v => v > 2 && v % 4 !== 0);
-        if (badPad !== undefined) {
-          offGridSpacingCount += 1;
-          if (offGridSamples.length < 10) {
-            offGridSamples.push({ selector: sel, padding: padKey, offGridPx: badPad });
-          }
+        if (observedPaddingSamples.length < 300) {
+          observedPaddingSamples.push({ selector: sel, padding: padKey, vals: padVals.filter(v => v > 2) });
         }
       }
       if (el.parentElement && rect.width >= 60 && rect.height >= 24) {
@@ -905,6 +1071,28 @@ export function runFrontendAuditInPage(options = {}) {
     }
   }
 
+  // 数据驱动的间距基数一致性检测：仅当页面绝大多数间距（>=80%，至少 6 组样本）明显遵循统一基数（4px 或 5px）时，
+  // 才把偏离该页面自身基数的离群 padding 标为 off-grid，避免对采用 5px/6px/10px 体系的设计硬套 4px 栅格误报。
+  if (includeDesignTokens && observedPaddingSamples.length >= 6) {
+    const allPos = observedPaddingSamples.flatMap(s => s.vals);
+    if (allPos.length >= 6) {
+      const ratio4 = allPos.filter(v => v % 4 === 0).length / allPos.length;
+      const ratio5 = allPos.filter(v => v % 5 === 0).length / allPos.length;
+      const inferredBase = ratio4 >= 0.8 ? 4 : (ratio5 >= 0.8 ? 5 : 0);
+      if (inferredBase > 0) {
+        for (const sample of observedPaddingSamples) {
+          const badPad = sample.vals.find(v => v % inferredBase !== 0);
+          if (badPad !== undefined) {
+            offGridSpacingCount += 1;
+            if (offGridSamples.length < 10) {
+              offGridSamples.push({ selector: sample.selector, padding: sample.padding, offGridPx: badPad, inferredGridPx: inferredBase });
+            }
+          }
+        }
+      }
+    }
+  }
+
   // 同级组件微对齐漂移检测（例如左边缘差 1..8px 或同行顶边缘差 1..6px）
   const alignmentDrifts = [];
   if (includeDesignTokens) {
@@ -933,18 +1121,39 @@ export function runFrontendAuditInPage(options = {}) {
   let clsScore = 0;
   let clsShiftCount = 0;
   try {
-    if (window.__aapClsState) {
-      clsScore = Number(window.__aapClsState.cls || 0);
-      clsShiftCount = Number(window.__aapClsState.shiftCount || 0);
-    } else if (typeof performance?.getEntriesByType === 'function') {
-      for (const e of performance.getEntriesByType('layout-shift') || []) {
-        if (!e.hadRecentInput && typeof e.value === 'number' && e.value > 0) {
-          clsScore += e.value;
-          clsShiftCount += 1;
-        }
-      }
-      clsScore = Math.round(clsScore * 10000) / 10000;
+    const shiftEntries = [];
+    const seenShiftKeys = new Set();
+    const addShift = e => {
+      if (!e || e.hadRecentInput || typeof e.value !== 'number' || !(e.value > 0)) return;
+      const key = `${Math.round(Number(e.startTime || 0) * 100)}:${Math.round(e.value * 1000000)}`;
+      if (seenShiftKeys.has(key)) return;
+      seenShiftKeys.add(key);
+      shiftEntries.push({ startTime: Number(e.startTime || 0), value: e.value });
+    };
+    if (Array.isArray(window.__aapClsState?.entries)) {
+      for (const e of window.__aapClsState.entries) addShift(e);
     }
+    if (typeof performance?.getEntriesByType === 'function') {
+      for (const e of performance.getEntriesByType('layout-shift') || []) addShift(e);
+    }
+    shiftEntries.sort((a, b) => a.startTime - b.startTime);
+    let maxWin = 0;
+    let curWin = 0;
+    let winStart = 0;
+    let prevT = 0;
+    for (const e of shiftEntries) {
+      if (curWin === 0 || (e.startTime - prevT <= 1000 && e.startTime - winStart <= 5000)) {
+        if (curWin === 0) winStart = e.startTime;
+        curWin += e.value;
+      } else {
+        curWin = e.value;
+        winStart = e.startTime;
+      }
+      prevT = e.startTime;
+      if (curWin > maxWin) maxWin = curWin;
+    }
+    clsScore = Math.round(maxWin * 10000) / 10000;
+    clsShiftCount = shiftEntries.length;
   } catch {}
 
   return {
@@ -1069,8 +1278,19 @@ export async function runMultiEnvFrontendAudit(page, {
         touchedMedia = false;
       }
 
-      // 等待两帧确保媒体查询与 CSS 布局完全重排稳定
-      await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))).catch(() => {});
+      // 强制重排并以 150ms 竞态兜底双帧 rAF，防止后台标签页 rAF 暂停导致 audit 矩阵挂死
+      await page.evaluate(() => new Promise(resolve => {
+        void document.documentElement?.offsetHeight;
+        let done = false;
+        const finish = () => { if (!done) { done = true; resolve(); } };
+        const timer = setTimeout(finish, 150);
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => requestAnimationFrame(() => { clearTimeout(timer); finish(); }));
+        } else {
+          clearTimeout(timer);
+          finish();
+        }
+      })).catch(() => {});
       const subReport = await page.evaluate(runFrontendAuditInPage, {
         ...baseOpts,
         includeDesignTokens: false,

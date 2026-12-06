@@ -19,16 +19,8 @@ export class CliUsageError extends Error {
 
 /** 全局布尔标志：即使后面紧跟位置参数，也不吞掉下一个 token。 */
 const BOOLEAN_FLAGS = new Set([
-  'help',
-  'h',
-  'json',
-  'all',
-  'fix',
-  'gc',
-  'dry-run',
-  'force',
-  'skip-build',
-  'by-version',
+  'help', 'h', 'json', 'all', 'fix', 'gc', 'dry-run', 'force', 'skip-build', 'by-version',
+  'tree', 'events', 'merge', 'reject', 'include-localhost',
 ]);
 
 export function parseArgv(argv: readonly string[]): ParsedArgs {
@@ -184,4 +176,12 @@ export function flagEnum<T extends string>(
     );
   }
   return value as T;
+}
+
+export function assertAllowedFlags(args: ParsedArgs, allowed: readonly string[], usageLabel: string): void {
+  const ok = new Set([...allowed, 'json', 'help', 'h']);
+  const bad = Object.keys(args.flags).filter(k => !ok.has(k));
+  if (bad.length > 0) {
+    throw new CliUsageError(`${usageLabel} 不支持的选项：${bad.map(f => `--${f}`).join(', ')}。`);
+  }
 }

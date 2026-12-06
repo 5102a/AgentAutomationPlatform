@@ -84,32 +84,145 @@ const HIGH_FIDELITY_INLINE_PREVIEW_BYTES = 1_100_000;
  * 它必须和 captureRawImage 处在同一个闭包里。
  */
 /**
- * 在页面内根据 XPath 提取唯一稳定 CSS 选择器与字段提示（供 Trace → Recipe 编译器生成确定性 browser_batch）。
+ * 自包含的跨界 XPath 解析与目标探测（支持主文档、同源 iframe 嵌套与 Open Shadow DOM `//`）。
+ * 供 extractStableCssSelectorByXPath、exportDownloadLinks、clickProbeRaw 与 upload 共用，避免多份实现漂移。
  */
-function extractStableCssSelectorByXPath(xp) {
+function resolveAndInspectXPathInPage({ xpath, mode }) {
+  const evalStep = (root, seg) => {
+    if (!root || !seg) return null;
+    const ownerDoc = root.nodeType === 9 ? root : (root.ownerDocument || document);
+    const isDoc = root.nodeType === 9;
+    const expr = isDoc ? seg : (seg.startsWith('./') || seg.startsWith('/') ? seg.replace(/^\/+/, './') : './' + seg);
+    try {
+      const node = ownerDoc.evaluate(expr, root, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+      if (node) return node;
+    } catch {}
+    let cur = root;
+    for (const part of seg.replace(/^\/+/, '').split('/').filter(Boolean)) {
+      if (part.startsWith('text()')) return cur;
+      const m = /^([a-zA-Z0-9_:-]+)(?:\[(\d+)\])?$/.exec(part);
+      if (!m) return null;
+      const tag = m[1].toLowerCase();
+      const idx = m[2] ? Number(m[2]) - 1 : 0;
+      const children = Array.from(cur.children ?? []).filter(c => String(c.tagName || '').toLowerCase() === tag);
+      cur = children[idx];
+      if (!cur) return null;
+    }
+    return cur;
+  };
+  const evalInDoc = (doc, rawPath) => {
+    if (!doc || !rawPath) return null;
+    const iframeMatch = /^(.*?\/iframe(?:\[\d+\])?)(\/html(?:\[\d+\])?\/.*)$/i.exec(rawPath);
+    if (iframeMatch) {
+      const iframeEl = evalInDoc(doc, iframeMatch[1]);
+      let childDoc = null;
+      try { childDoc = iframeEl?.contentDocument ?? null; } catch { childDoc = null; }
+      if (!childDoc) return null;
+      return evalInDoc(childDoc, iframeMatch[2]);
+    }
+    const shadowHopIdx = rawPath.indexOf('//', 1);
+    if (shadowHopIdx === -1) {
+      return evalStep(doc, rawPath);
+    }
+    const segments = [rawPath.slice(0, shadowHopIdx), ...rawPath.slice(shadowHopIdx + 2).split('//')];
+    let cur = evalStep(doc, segments[0]);
+    for (let i = 1; i < segments.length && cur; i += 1) {
+      const host = cur.nodeType === 3 ? cur.parentElement : cur;
+      if (!host?.shadowRoot) return null;
+      cur = evalStep(host.shadowRoot, segments[i]);
+    }
+    return cur;
+  };
   try {
-    const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
+    if (typeof xpath !== 'string' || !xpath) return null;
+    const rawNode = evalInDoc(document, xpath);
+    const el = rawNode?.nodeType === 3 ? rawNode.parentElement : rawNode;
     if (!el || el.nodeType !== 1) return null;
-    const tag = String(el.tagName || '').toLowerCase();
-    const esc = value => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
-      ? CSS.escape(value)
-      : String(value).replace(/["\\]/g, '\\$&'));
-    const isUnique = sel => {
-      try { return document.querySelectorAll(sel).length === 1; } catch { return false; }
-    };
-    const candidates = [];
-    const testId = el.getAttribute('data-testid') || el.getAttribute('data-test');
-    if (testId) candidates.push(`[data-testid="${esc(testId)}"]`, `[data-test="${esc(testId)}"]`);
-    if (el.id && !/^\d/.test(el.id) && el.id.length <= 80) candidates.push(`#${esc(el.id)}`);
-    const nameAttr = el.getAttribute('name');
-    if (nameAttr) candidates.push(`${tag}[name="${esc(nameAttr)}"]`);
-    const ariaLabel = el.getAttribute('aria-label');
-    if (ariaLabel && ariaLabel.length <= 60) candidates.push(`${tag}[aria-label="${esc(ariaLabel)}"]`);
-    const placeholder = el.getAttribute('placeholder');
-    if (placeholder && placeholder.length <= 60) candidates.push(`${tag}[placeholder="${esc(placeholder)}"]`);
-    const selector = candidates.find(isUnique) || null;
-    const fieldHint = nameAttr || testId || el.id || ariaLabel || placeholder || '';
-    return selector ? { selector, ...(fieldHint ? { fieldHint: fieldHint.slice(0, 60) } : {}) } : null;
+    if (mode === 'fileInput') {
+      if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file') return el;
+      return el.querySelector?.('input[type="file"]') || null;
+    }
+    if (mode === 'downloadLink') {
+      const anchor = el.closest?.('a[download][href]');
+      const ownerLoc = anchor?.ownerDocument?.defaultView?.location || location;
+      return Boolean(anchor && /^https?:$/.test(anchor.protocol) && anchor.origin === ownerLoc.origin
+        && anchor.href !== ownerLoc.href && !anchor.hash && !anchor.username && !anchor.password && !anchor.hasAttribute('onclick'));
+    }
+    if (mode === 'clickProbe') {
+      const isFileInput = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file';
+      const blankAnchor = el.closest?.('a[target="_blank"][href]') || null;
+      const anyAnchor = blankAnchor || el.closest?.('a[href]') || null;
+      let externalProtocol = null;
+      if (anyAnchor) {
+        const rawHref = (anyAnchor.getAttribute('href') || '').trim();
+        const protoMatch = /^([a-z][a-z0-9+.-]*):/i.exec(rawHref);
+        if (protoMatch) {
+          const proto = protoMatch[1].toLowerCase();
+          if (!['http', 'https', 'javascript', 'blob', 'data', 'about'].includes(proto)) {
+            externalProtocol = { protocol: `${proto}:`, href: rawHref.slice(0, 200) };
+          }
+        }
+      }
+      return {
+        blankHref: blankAnchor?.href || null,
+        isFileInput,
+        externalProtocol,
+      };
+    }
+    if (mode === 'stableCss') {
+      const esc = value => (typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+        ? CSS.escape(value)
+        : String(value).replace(/["\\]/g, '\\$&'));
+      const buildLocalSelector = (node, root) => {
+        const tag = String(node.tagName || '').toLowerCase();
+        const isUnique = sel => {
+          try { return root.querySelectorAll(sel).length === 1; } catch { return false; }
+        };
+        const candidates = [];
+        const testId = node.getAttribute?.('data-testid');
+        if (testId) candidates.push(`[data-testid="${esc(testId)}"]`);
+        const dataTest = node.getAttribute?.('data-test');
+        if (dataTest) candidates.push(`[data-test="${esc(dataTest)}"]`);
+        if (node.id && !/^\d/.test(node.id) && node.id.length <= 80) candidates.push(`#${esc(node.id)}`);
+        const nameAttr = node.getAttribute?.('name');
+        if (nameAttr) candidates.push(`${tag}[name="${esc(nameAttr)}"]`);
+        const ariaLabel = node.getAttribute?.('aria-label');
+        if (ariaLabel && ariaLabel.length <= 60) candidates.push(`${tag}[aria-label="${esc(ariaLabel)}"]`);
+        const placeholder = node.getAttribute?.('placeholder');
+        if (placeholder && placeholder.length <= 60) candidates.push(`${tag}[placeholder="${esc(placeholder)}"]`);
+        return {
+          selector: candidates.find(isUnique) || null,
+          fieldHint: nameAttr || testId || dataTest || node.id || ariaLabel || placeholder || '',
+        };
+      };
+      // 同源 iframe 内部选择器不能当作主文档选择器直接重放
+      if (el.ownerDocument && el.ownerDocument !== document) return null;
+      const rootNode = el.getRootNode?.() || document;
+      if (rootNode === document) {
+        const res = buildLocalSelector(el, document);
+        return res.selector ? { selector: res.selector, ...(res.fieldHint ? { fieldHint: res.fieldHint.slice(0, 60) } : {}) } : null;
+      }
+      // Open Shadow DOM 链路：构造 host >>> inner 稳定选择器
+      const parts = [];
+      let curNode = el;
+      let fieldHint = '';
+      while (curNode) {
+        const curRoot = curNode.getRootNode?.() || document;
+        const local = buildLocalSelector(curNode, curRoot);
+        if (!local.selector) return null;
+        if (!fieldHint && local.fieldHint) fieldHint = local.fieldHint;
+        parts.unshift(local.selector);
+        if (curRoot === document) break;
+        if (curRoot.nodeType === 11 && curRoot.host) {
+          curNode = curRoot.host;
+        } else {
+          return null;
+        }
+      }
+      const selector = parts.join(' >>> ');
+      return selector ? { selector, ...(fieldHint ? { fieldHint: fieldHint.slice(0, 60) } : {}) } : null;
+    }
+    return null;
   } catch {
     return null;
   }
@@ -138,6 +251,7 @@ export function createStagehandPairedBrowser(config, signal) {
   let seenFailedRequestCount = 0;
   let seenPageErrorCount = 0;
   let seenConsoleErrorCount = 0;
+  let seenLateReplyCount = 0;
   let narrateStepSeq = 0;
   const recording = createPairedRecordingController({ config, getActiveSession: () => activeSession });
 
@@ -335,11 +449,19 @@ export function createStagehandPairedBrowser(config, signal) {
     // 之前超时的命令可能在宿主放弃等待之后才真正落到页面上。必须让 Agent 知道，
     // 否则它会以为没生效而重做一遍 —— 重复点击/重复提交正是最难挽回的事故。
     if (Array.isArray(diag.lateReplies) && diag.lateReplies.length > 0) {
-      for (const late of diag.lateReplies) {
-        lines.push(late.ok
-          ? `[Late command completed after timeout: ${late.method ?? late.op}. The page may already reflect this action — re-read the page before retrying it.]`
-          : `[Late command failed after timeout: ${late.method ?? late.op} (${late.error ?? 'unknown'}). It is safe to retry.]`);
+      if (diag.lateReplies.length < seenLateReplyCount) {
+        seenLateReplyCount = 0;
       }
+      if (diag.lateReplies.length > seenLateReplyCount) {
+        for (const late of diag.lateReplies.slice(seenLateReplyCount)) {
+          lines.push(late.ok
+            ? `[Late command completed after timeout: ${late.method ?? late.op}. The page may already reflect this action — re-read the page before retrying it.]`
+            : `[Late command failed after timeout: ${late.method ?? late.op} (${late.error ?? 'unknown'}). It is safe to retry.]`);
+        }
+        seenLateReplyCount = diag.lateReplies.length;
+      }
+    } else if (seenLateReplyCount > 0) {
+      seenLateReplyCount = 0;
     }
     return lines.length ? lines.join('\n') + '\n' : '';
   }
@@ -903,6 +1025,10 @@ export function createStagehandPairedBrowser(config, signal) {
           marker: extraMarker,
           includeStates: false,
         }).catch(() => ({}));
+        if (!isSameDocumentUrl(await currentUrl(page), url)) {
+          latest = undefined;
+          throw new Error('SNAPSHOT_CHANGED: The page navigated while capturing targets. Take a fresh snapshot.');
+        }
         if (extra && typeof extra === 'object') Object.assign(identities, extra);
       }
     }
@@ -1148,6 +1274,9 @@ export function createStagehandPairedBrowser(config, signal) {
     const openedTabNotes = [];
     // "keys" 不针对任何元素，只往当前焦点派发按键，因此不需要快照 ID，先于 XPath 解析分流处理。
     if (actions.every(a => a.op === 'keys')) {
+      const hasTriggerKey = actions.some(a =>
+        Array.isArray(a.keys) && a.keys.some(k => /^(?:enter|return|space| )$/i.test(String(k || '').trim())),
+      );
       for (const action of actions) {
         if (action.op !== 'keys') continue;
         const pause = action.delayMs ?? 80;
@@ -1157,11 +1286,16 @@ export function createStagehandPairedBrowser(config, signal) {
           executed += 1;
         }
       }
-      if (wait !== undefined) await executeWaitCondition(page, wait);
+      if (wait !== undefined) {
+        await executeWaitCondition(page, wait);
+      } else if (hasTriggerKey) {
+        await waitForPostActionQuiescence();
+      }
       const snap = await takeSnapshot(page);
       setPostUrl(snap.url);
+      const sideEvents = await formatRecentSideEvents();
       toolTimings.push({ tool: 'run', mode: wait ? 'keys+wait' : 'keys', totalMs: Math.round(performance.now() - t0), snapshotMs: snap.ms });
-      return text(`${budgetWarningPrefix()}Pressed ${executed} key(s) on the focused element${wait ? ' (wait satisfied)' : ''}.\n\n${snap.formattedTree}`);
+      return text(`${budgetWarningPrefix()}${sideEvents}Pressed ${executed} key(s) on the focused element${wait ? ' (wait satisfied)' : ''}.\nURL: ${snap.url}\n\n${snap.formattedTree}`);
     }
     const resolvedXPaths = [];
     for (const action of actions) {
@@ -1193,14 +1327,10 @@ export function createStagehandPairedBrowser(config, signal) {
     if (config.exportDownloadLinks) {
       for (const [index, action] of actions.entries()) {
         if (action.op !== 'click' || !resolvedXPaths[index]) continue;
-        const eligible = await page.evaluate(xpath => {
-          try {
-            const anchor = document.evaluate(xpath, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue
-              ?.closest?.('a[download][href]');
-            return Boolean(anchor && /^https?:$/.test(anchor.protocol) && anchor.origin === location.origin
-              && anchor.href !== location.href && !anchor.hash && !anchor.username && !anchor.password && !anchor.hasAttribute('onclick'));
-          } catch { return false; }
-        }, resolvedXPaths[index].xpath);
+        const eligible = await page.evaluate(resolveAndInspectXPathInPage, {
+          xpath: resolvedXPaths[index].xpath,
+          mode: 'downloadLink',
+        });
         if (eligible) throw new Error('TARGET_UNAVAILABLE (0 actions dispatched): Save this same-origin link with run({download: observedLinkId}) to use the requested directory.');
       }
     }
@@ -1244,48 +1374,25 @@ export function createStagehandPairedBrowser(config, signal) {
           await access(f).catch(() => { throw new Error(`Upload file does not exist: ${f}`); });
         }
         const evalRes = await page.sendCDP('Runtime.evaluate', {
-          expression: `(() => {
-            const xp = ${JSON.stringify(xpath)};
-            const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-            if (!el || el.nodeType !== 1) return null;
-            if (el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file') return el;
-            const nested = el.querySelector?.('input[type="file"]');
-            return nested || null;
-          })()`,
+          expression: `(${resolveAndInspectXPathInPage.toString()})(${JSON.stringify({ xpath, mode: 'fileInput' })})`,
           returnByValue: false,
         });
         const objectId = evalRes?.result?.objectId;
         if (!objectId) throw new Error(`TARGET_UNAVAILABLE (${executed} actions dispatched): Target "${action.id}" is not a file input.`);
-        await page.sendCDP('DOM.setFileInputFiles', { files: action.files, objectId });
+        try {
+          await page.sendCDP('DOM.setFileInputFiles', { files: action.files, objectId });
+        } finally {
+          await page.sendCDP('Runtime.releaseObject', { objectId }).catch(() => {});
+        }
         executed += 1;
         continue;
       }
       const target = page.deepLocator('xpath=' + xpath);
       const expectLink = action.op === 'click' && isPageLink(link, startPageUrl, config.origins)
         && Boolean(await readCurrentPageLink(page, xpath).catch(() => null));
-      const clickProbeRaw = action.op === 'click' ? await page.evaluate(xp => {
-        const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-        if (!el || el.nodeType !== 1) return null;
-        const isFileInput = el.tagName === 'INPUT' && String(el.type || '').toLowerCase() === 'file';
-        const blankAnchor = el.closest('a[target="_blank"][href]');
-        const anyAnchor = blankAnchor || el.closest('a[href]');
-        let externalProtocol = null;
-        if (anyAnchor) {
-          const rawHref = (anyAnchor.getAttribute('href') || '').trim();
-          const protoMatch = /^([a-z][a-z0-9+.-]*):/i.exec(rawHref);
-          if (protoMatch) {
-            const proto = protoMatch[1].toLowerCase();
-            if (!['http', 'https', 'javascript', 'blob', 'data', 'about'].includes(proto)) {
-              externalProtocol = { protocol: `${proto}:`, href: rawHref.slice(0, 200) };
-            }
-          }
-        }
-        return {
-          blankHref: blankAnchor?.href || null,
-          isFileInput,
-          externalProtocol,
-        };
-      }, xpath).catch(() => null) : null;
+      const clickProbeRaw = action.op === 'click'
+        ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: 'clickProbe' }).catch(() => null)
+        : null;
       const blankHref = typeof clickProbeRaw === 'string' ? clickProbeRaw : (clickProbeRaw?.blankHref || null);
       if (clickProbeRaw && typeof clickProbeRaw === 'object') {
         if (clickProbeRaw.isFileInput) {
@@ -1316,7 +1423,7 @@ export function createStagehandPairedBrowser(config, signal) {
         await recording.captureKeyframe(page, 'pre', { op: action.op });
       }
       const replayableMeta = config.trace && ['click', 'fill', 'select'].includes(action.op)
-        ? await page.evaluate(extractStableCssSelectorByXPath, xpath).catch(() => null)
+        ? await page.evaluate(resolveAndInspectXPathInPage, { xpath, mode: 'stableCss' }).catch(() => null)
         : null;
       const outcome = await guardedSnapshotAction(page, browserTargetIdentity, { xpath, ...(targetXpath !== undefined ? { targetXpath } : {}), expected: identity }, action,
         randomUUID(), selector => page.deepLocator(selector));

@@ -65,14 +65,20 @@ namespace AapDesktopHelper
                         int duration = Math.Max(80, Math.Min(5000, GetInt(p, "durationMs", 250)));
                         MoveMouseAbsolute(x, y);
                         SendMouseButton(MOUSEEVENTF_LEFTDOWN);
-                        int steps = Math.Max(8, duration / 16);
-                        for (int i = 1; i <= steps; i++)
+                        try
                         {
-                            double t = (double)i / steps;
-                            MoveMouseAbsolute(x + (ex - x) * t, y + (ey - y) * t);
-                            Thread.Sleep(Math.Max(5, duration / steps));
+                            int steps = Math.Max(8, duration / 16);
+                            for (int i = 1; i <= steps; i++)
+                            {
+                                double t = (double)i / steps;
+                                MoveMouseAbsolute(x + (ex - x) * t, y + (ey - y) * t);
+                                Thread.Sleep(Math.Max(5, duration / steps));
+                            }
                         }
-                        SendMouseButton(MOUSEEVENTF_LEFTUP);
+                        finally
+                        {
+                            SendMouseButton(MOUSEEVENTF_LEFTUP);
+                        }
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
                         break;
                     }
@@ -84,8 +90,10 @@ namespace AapDesktopHelper
                         }
                         int dy = GetInt(p, "deltaY", 0);
                         int dx = GetInt(p, "deltaX", 0);
-                        if (dy != 0) SendMouseWheel(MOUSEEVENTF_WHEEL, dy * 120);
-                        if (dx != 0) SendMouseWheel(MOUSEEVENTF_HWHEEL, dx * 120);
+                        // 契约约定正 deltaY 向下滚动（像素），而 Win32 MOUSEEVENTF_WHEEL 负值向下、正值向上；
+                        // 水平滚轮 MOUSEEVENTF_HWHEEL 正值向右、负值向左。按 ~40px/格 规范换算并限幅防爆炸。
+                        if (dy != 0) SendMouseWheel(MOUSEEVENTF_WHEEL, NormalizeWheelDelta(dy, true));
+                        if (dx != 0) SendMouseWheel(MOUSEEVENTF_HWHEEL, NormalizeWheelDelta(dx, false));
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
                         break;
                     }
@@ -112,8 +120,19 @@ namespace AapDesktopHelper
                         var keys = GetStringList(p, "keys");
                         if (keys.Count == 0) throw new HelperException("INVALID_PARAMS", "hotkey requires non-empty keys array.");
                         var vks = keys.Select(MapVirtualKey).ToList();
-                        foreach (ushort vk in vks) SendKeyEvent(vk, false);
-                        for (int i = vks.Count - 1; i >= 0; i--) SendKeyEvent(vks[i], true);
+                        var pressed = new List<ushort>(vks.Count);
+                        try
+                        {
+                            foreach (ushort vk in vks)
+                            {
+                                SendKeyEvent(vk, false);
+                                pressed.Add(vk);
+                            }
+                        }
+                        finally
+                        {
+                            for (int i = pressed.Count - 1; i >= 0; i--) SendKeyEvent(pressed[i], true);
+                        }
                         break;
                     }
                 case "focus_app":
@@ -288,7 +307,7 @@ namespace AapDesktopHelper
                             type = INPUT_MOUSE,
                             U = new InputUnion { mi = new MOUSEINPUT { dx = dx, dy = dy, dwFlags = MOUSEEVENTF_MOVE } }
                         };
-                        SendInput(1, new[] { rel }, Marshal.SizeOf(typeof(INPUT)));
+                        DispatchSendInput(new[] { rel });
                         break;
                     }
                 case "drag_path":
@@ -539,8 +558,10 @@ namespace AapDesktopHelper
             if (!string.IsNullOrEmpty(appName))
             {
                 string needle = appName.Trim().ToLowerInvariant();
+                if (needle.EndsWith(".exe")) needle = needle.Substring(0, needle.Length - 4).Trim();
                 IntPtr exact = IntPtr.Zero;
                 IntPtr partial = IntPtr.Zero;
+                bool allowPartial = needle.Length >= 3 || needle.Any(c => c >= '\u4e00' && c <= '\u9fff');
                 EnumWindows((IntPtr hwnd, IntPtr lParam) =>
                 {
                     if (!IsWindowVisible(hwnd)) return true;
@@ -549,7 +570,7 @@ namespace AapDesktopHelper
                     string proc = GetProcessNameSafe((int)p).ToLowerInvariant();
                     string title = GetWindowTitle(hwnd).ToLowerInvariant();
                     if (proc == needle) { exact = hwnd; return false; }
-                    if (partial == IntPtr.Zero && (proc.Contains(needle) || title.Contains(needle))) { partial = hwnd; }
+                    if (partial == IntPtr.Zero && allowPartial && (proc.Contains(needle) || title.Contains(needle))) { partial = hwnd; }
                     return true;
                 }, IntPtr.Zero);
                 return exact != IntPtr.Zero ? exact : partial;
@@ -750,6 +771,14 @@ namespace AapDesktopHelper
             }
         }
 
+        private static int NormalizeWheelDelta(int pixelDelta, bool invertSign)
+        {
+            if (pixelDelta == 0) return 0;
+            int notches = Math.Max(1, Math.Min(50, (int)Math.Round(Math.Abs((double)pixelDelta) / 40.0)));
+            int sign = invertSign ? -Math.Sign(pixelDelta) : Math.Sign(pixelDelta);
+            return sign * notches * 120;
+        }
+
         private static void SendMouseWheel(uint flag, int delta)
         {
             var input = new INPUT
@@ -796,7 +825,6 @@ namespace AapDesktopHelper
             if (string.IsNullOrEmpty(text)) return;
             const int ChunkInputs = 128; // 64 chars * 2 events per chunk prevents SendInput queue overflow on long strings
             var inputs = new List<INPUT>(Math.Min(text.Length * 2, ChunkInputs));
-            int inputSize = Marshal.SizeOf(typeof(INPUT));
             foreach (char ch in text)
             {
                 if (ch == '\r') continue;
@@ -812,14 +840,14 @@ namespace AapDesktopHelper
                 }
                 if (inputs.Count >= ChunkInputs)
                 {
-                    SendInput((uint)inputs.Count, inputs.ToArray(), inputSize);
+                    DispatchSendInput(inputs.ToArray());
                     inputs.Clear();
                     Thread.Sleep(5);
                 }
             }
             if (inputs.Count > 0)
             {
-                SendInput((uint)inputs.Count, inputs.ToArray(), inputSize);
+                DispatchSendInput(inputs.ToArray());
             }
         }
 
@@ -834,12 +862,12 @@ namespace AapDesktopHelper
                 {
                     flags |= KEYEVENTF_SCANCODE;
                     var scInp = KeyInput(0, (ushort)(sc & 0xFF), flags);
-                    SendInput(1, new[] { scInp }, Marshal.SizeOf(typeof(INPUT)));
+                    DispatchSendInput(new[] { scInp });
                     return;
                 }
             }
             var inp = KeyInput(vk, 0, flags);
-            SendInput(1, new[] { inp }, Marshal.SizeOf(typeof(INPUT)));
+            DispatchSendInput(new[] { inp });
         }
 
         private static void SendKeyTap(ushort vk)

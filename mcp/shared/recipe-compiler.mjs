@@ -6,8 +6,9 @@
 import { createHash } from 'node:crypto';
 
 const PLACEHOLDER_RE = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g;
-const SENSITIVE_QUERY_KEY_RE = /^(?:token|access_token|refresh_token|id_token|api_?key|key|secret|password|passwd|pwd|auth|authorization|code|sig|signature|session|sid|cookie|jwt|ticket|credential)$/i;
-const DYNAMIC_CLASS_OR_ID_RE = /(?:^|[\s>+~.#])(?:css-[a-z0-9]{4,}|sc-[a-zA-Z0-9]{5,}|(?:ember|react|mui|ant|rc|el|radix|headlessui)[:_-]?\d{2,}|[a-f0-9]{8,})/i;
+const HAS_PLACEHOLDER_RE = /\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/;
+const SENSITIVE_QUERY_KEY_RE = /^(?:token|access_?token|refresh_?token|id_?token|auth_?token|csrf_?token|xsrf_?token|api_?key|key|secret|client_?secret|password|passwd|pwd|auth|authorization|code|sig|signature|session|session_?id|sid|cookie|jwt|ticket|credential)$/i;
+const DYNAMIC_CLASS_OR_ID_RE = /(?:^|[\s>+~.#_-])(?:(?:css|sc)-[a-z0-9]{4,}(?=$|[\s>+~.#:\[])|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|(?=[0-9a-f]*\d)(?=[0-9a-f]*[a-f])[0-9a-f]{8,}(?=$|[\s>+~.#:\[])|[a-z]+[:_-]\d{4,}(?=$|[\s>+~.#:\[]))/i;
 const UUID_SEGMENT_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const NUMERIC_OR_HEX_ID_RE = /^(?:\d{2,}|[0-9a-f]{12,})$/i;
 
@@ -22,7 +23,9 @@ export function normalizeRouteTemplate(rawUrl) {
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
     const segments = parsed.pathname.split('/').map(seg => {
       if (!seg) return '';
-      if (PLACEHOLDER_RE.test(seg)) { PLACEHOLDER_RE.lastIndex = 0; return ':param'; }
+      let decoded = seg;
+      try { decoded = decodeURIComponent(seg); } catch {}
+      if (HAS_PLACEHOLDER_RE.test(decoded)) return ':param';
       if (UUID_SEGMENT_RE.test(seg) || NUMERIC_OR_HEX_ID_RE.test(seg)) return ':id';
       return seg;
     });
@@ -300,9 +303,36 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
     for (const ev of rawDesktopSteps) {
       const action = ev.action;
       const step = { action };
+      const hasStartCoords = !ev.elementId && typeof ev.x === 'number' && typeof ev.y === 'number';
+      const hasEndCoords = typeof ev.endX === 'number' && typeof ev.endY === 'number';
       if (ev.elementId) {
         step.elementId = ev.elementId;
-      } else if (typeof ev.x === 'number' && typeof ev.y === 'number') {
+      }
+      if (hasStartCoords && hasEndCoords) {
+        if (ev.coordinateSpace === 'normalized') {
+          step.x = ev.x;
+          step.y = ev.y;
+          step.endX = ev.endX;
+          step.endY = ev.endY;
+          step.coordinateSpace = 'normalized';
+        } else {
+          const normalizedStart = normalizeCoordsToWindow(ev.x, ev.y, ev.windowBounds);
+          const normalizedEnd = normalizeCoordsToWindow(ev.endX, ev.endY, ev.windowBounds);
+          if (normalizedStart && normalizedEnd) {
+            step.x = normalizedStart.x;
+            step.y = normalizedStart.y;
+            step.endX = normalizedEnd.x;
+            step.endY = normalizedEnd.y;
+            step.coordinateSpace = 'normalized';
+          } else {
+            step.x = ev.x;
+            step.y = ev.y;
+            step.endX = ev.endX;
+            step.endY = ev.endY;
+            rawCoordSteps += 1;
+          }
+        }
+      } else if (hasStartCoords) {
         if (ev.coordinateSpace === 'normalized') {
           step.x = ev.x;
           step.y = ev.y;
@@ -319,8 +349,7 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
             rawCoordSteps += 1;
           }
         }
-      }
-      if (typeof ev.endX === 'number' && typeof ev.endY === 'number') {
+      } else if (hasEndCoords) {
         if (ev.coordinateSpace === 'normalized') {
           step.endX = ev.endX;
           step.endY = ev.endY;
@@ -334,6 +363,7 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
           } else {
             step.endX = ev.endX;
             step.endY = ev.endY;
+            rawCoordSteps += 1;
           }
         }
       }
@@ -386,10 +416,13 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
   let lastUrl = '';
   const usedParamCounts = new Map();
   let lastReadStepIndex = -1;
-  let lastReadText = '';
   let lastExtractStepIndex = -1;
   const BROWSER_REPLAYABLE_OPS = new Set([
     'click', 'fill', 'select', 'read', 'check', 'press', 'hover', 'scroll', 'extract', 'wait', 'drag', 'upload', 'dialog', 'tab', 'eval_action',
+    'pointer_click', 'pointer_drag', 'pointer_wheel',
+  ]);
+  const POINTER_NO_LOCATOR_OPS = new Set([
+    'press', 'scroll', 'wait', 'dialog', 'tab', 'eval_action', 'pointer_click', 'pointer_drag', 'pointer_wheel',
   ]);
 
   const sanitizeSemanticTarget = raw => {
@@ -430,22 +463,54 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
       ? ev.resolvedSelector.trim()
       : (typeof spec.selector === 'string' && spec.selector.trim() ? spec.selector.trim() : undefined);
     const target = sanitizeSemanticTarget(spec.target || ev.target);
-    const locatorRequired = !['press', 'scroll', 'wait', 'dialog', 'tab', 'eval_action'].includes(spec.op);
+    const locatorRequired = !POINTER_NO_LOCATOR_OPS.has(spec.op);
     if (locatorRequired && !preferredSelector && !target) return;
     if (spec.op === 'extract' && !preferredSelector) return;
 
-    if (startUrl && steps.length === 0) {
-      steps.push({ op: 'goto', url: startUrl });
-    }
     const step = { op: spec.op };
     if (typeof spec.frame === 'string' && spec.frame.trim()) step.frame = spec.frame.trim();
     if (preferredSelector) step.selector = preferredSelector;
     if (target) step.target = target;
+    if (spec.op === 'pointer_click') {
+      if (typeof spec.x !== 'number' || !Number.isFinite(spec.x) || typeof spec.y !== 'number' || !Number.isFinite(spec.y)) return;
+      step.x = spec.x;
+      step.y = spec.y;
+      if (spec.button === 'left' || spec.button === 'right' || spec.button === 'middle') step.button = spec.button;
+      if (Number.isInteger(spec.clickCount) && spec.clickCount >= 1 && spec.clickCount <= 3) step.clickCount = spec.clickCount;
+    }
+    if (spec.op === 'pointer_drag') {
+      if (
+        typeof spec.fromX !== 'number' || !Number.isFinite(spec.fromX)
+        || typeof spec.fromY !== 'number' || !Number.isFinite(spec.fromY)
+        || typeof spec.toX !== 'number' || !Number.isFinite(spec.toX)
+        || typeof spec.toY !== 'number' || !Number.isFinite(spec.toY)
+      ) return;
+      step.fromX = spec.fromX;
+      step.fromY = spec.fromY;
+      step.toX = spec.toX;
+      step.toY = spec.toY;
+      if (Number.isInteger(spec.steps) && spec.steps >= 2 && spec.steps <= 40) step.steps = spec.steps;
+      if (spec.button === 'left' || spec.button === 'right') step.button = spec.button;
+    }
+    if (spec.op === 'pointer_wheel') {
+      if (typeof spec.x !== 'number' || !Number.isFinite(spec.x) || typeof spec.y !== 'number' || !Number.isFinite(spec.y)) return;
+      step.x = spec.x;
+      step.y = spec.y;
+      if (typeof spec.deltaX === 'number' && Number.isFinite(spec.deltaX)) step.deltaX = spec.deltaX;
+      if (typeof spec.deltaY === 'number' && Number.isFinite(spec.deltaY)) step.deltaY = spec.deltaY;
+    }
     if (spec.op === 'drag') {
       if (typeof spec.targetSelector === 'string' && spec.targetSelector.trim()) step.targetSelector = spec.targetSelector.trim();
       const targetTarget = sanitizeSemanticTarget(spec.targetTarget);
       if (targetTarget) step.targetTarget = targetTarget;
       if (!step.targetSelector && !step.targetTarget) return;
+    }
+    if (spec.op === 'eval_action') {
+      if (typeof spec.code !== 'string' || !spec.code.trim()) return;
+      step.code = spec.code;
+    }
+    if (startUrl && steps.length === 0) {
+      steps.push({ op: 'goto', url: startUrl });
     }
     if (spec.op === 'upload') {
       const paramName = allocateUniqueParam('upload_file', usedParamCounts);
@@ -468,15 +533,11 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
       }
       if (Number.isInteger(spec.tabId)) step.tabId = spec.tabId;
     }
-    if (spec.op === 'eval_action') {
-      if (typeof spec.code !== 'string' || !spec.code.trim()) return;
-      step.code = spec.code;
-    }
     if ((spec.op === 'click' || spec.op === 'press') && spec.waitForNavigation) {
       step.waitForNavigation = true;
     }
     if (spec.op === 'fill' || spec.op === 'select') {
-      const existingTemplate = typeof spec.value === 'string' && PLACEHOLDER_RE.test(spec.value) ? spec.value : null;
+      const existingTemplate = typeof spec.value === 'string' && HAS_PLACEHOLDER_RE.test(spec.value) ? spec.value : null;
       if (existingTemplate) {
         step.value = existingTemplate;
       } else {
@@ -513,9 +574,6 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
       if (typeof spec.text === 'string' && spec.text.trim()) step.text = spec.text.trim();
       if (typeof spec.contains === 'string' && spec.contains.trim()) step.contains = spec.contains.trim();
       lastReadStepIndex = steps.length;
-      if (typeof ev.readText === 'string' && ev.readText.trim()) {
-        lastReadText = ev.readText.trim().slice(0, 120);
-      }
     }
     steps.push(step);
   };
@@ -570,28 +628,28 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
     if (lastExtractStepIndex >= 0) lastExtractStepIndex += 1;
   }
 
-  // 补齐最小断言
+  // 补齐最小断言：url_prefix 截取到路由模板首个动态参数段之前的公共安全前缀，stepIndex/min_steps 直接对齐编译输出的 steps
   if (lastUrl) {
-    try {
-      const u = new URL(lastUrl);
-      assertions.push({ type: 'url_prefix', value: `${u.origin}${u.pathname}` });
-    } catch {}
-  }
-  const executedBatchStepCount = steps[0]?.op === 'goto' ? steps.length - 1 : steps.length;
-  assertions.push({ type: 'min_steps', count: executedBatchStepCount });
-  if (lastReadStepIndex >= 0) {
-    const batchIdx = steps[0]?.op === 'goto' ? lastReadStepIndex - 1 : lastReadStepIndex;
-    if (batchIdx >= 0) {
-      assertions.push(lastReadText
-        ? { type: 'step_text_non_empty', stepIndex: batchIdx }
-        : { type: 'step_text_non_empty', stepIndex: batchIdx });
+    const route = normalizeRouteTemplate(lastUrl);
+    if (route) {
+      try {
+        const u = new URL(route);
+        const safeSegs = [];
+        for (const seg of u.pathname.split('/')) {
+          if (seg === ':id' || seg === ':param') break;
+          safeSegs.push(seg);
+        }
+        const prefixPath = safeSegs.join('/').replace(/\/+$/, '');
+        assertions.push({ type: 'url_prefix', value: prefixPath ? `${u.origin}${prefixPath}` : u.origin });
+      } catch {}
     }
+  }
+  assertions.push({ type: 'min_steps', count: steps.length });
+  if (lastReadStepIndex >= 0) {
+    assertions.push({ type: 'step_text_non_empty', stepIndex: lastReadStepIndex });
   }
   if (lastExtractStepIndex >= 0) {
-    const batchIdx = steps[0]?.op === 'goto' ? lastExtractStepIndex - 1 : lastExtractStepIndex;
-    if (batchIdx >= 0) {
-      assertions.push({ type: 'step_items_non_empty', stepIndex: batchIdx });
-    }
+    assertions.push({ type: 'step_items_non_empty', stepIndex: lastExtractStepIndex });
   }
 
   const { requiredParams, paramsSchema } = extractRecipePlaceholders(steps, {

@@ -35,6 +35,13 @@ function pruneInFlightNetworkRequests(map, now = Date.now()) {
   }
 }
 
+function pruneRequestTimings(map, now = Date.now(), ttlMs = 30_000) {
+  if (!map || map.size === 0) return;
+  for (const [reqId, entry] of map.entries()) {
+    if (!entry || now - entry.startedAt > ttlMs) map.delete(reqId);
+  }
+}
+
 const NATIVE_HOST_PROTOCOL_VERSION = 1;
 const [, , configFile, requestedProvider] = process.argv;
 const config = await readState(configFile);
@@ -539,9 +546,12 @@ function recordDiagnosticEvent(task, method, params) {
             lastAt: now,
           });
         }
-        if (task.networkStats.requestTimings.size < 200) {
-          task.networkStats.requestTimings.set(params.requestId, { method: reqMethod, url: cleanUrl, startedAt: now });
+        pruneRequestTimings(task.networkStats.requestTimings, now);
+        if (task.networkStats.requestTimings.size >= 200) {
+          const oldestKey = task.networkStats.requestTimings.keys().next().value;
+          if (oldestKey !== undefined) task.networkStats.requestTimings.delete(oldestKey);
         }
+        task.networkStats.requestTimings.set(params.requestId, { method: reqMethod, url: cleanUrl, startedAt: now });
       }
     }
     const classified = classifyNetworkSideEffect({
@@ -617,6 +627,13 @@ function recordDiagnosticEvent(task, method, params) {
     });
   } else if (method === 'AAP.dialogHandled') {
     pushBounded(diag.dialogs, { ...params, timestamp: Date.now() });
+  } else if (method === 'AAP.childTabOpened') {
+    task.unmonitoredChildTabs ??= new Set();
+    if (params.monitored !== true && params.tabId !== undefined) {
+      task.unmonitoredChildTabs.add(params.tabId);
+    }
+  } else if (method === 'AAP.childTabClosed') {
+    if (params.tabId !== undefined) task.unmonitoredChildTabs?.delete(params.tabId);
   } else if (method === 'AAP.mockRequestCaptured') {
     pushBounded(diag.capturedRequests, { ...params, timestamp: Date.now() });
   } else if (method === 'Page.downloadWillBegin') {
@@ -705,7 +722,12 @@ async function cdp(task, { method, params, sessionId }) {
     });
   }
   if (sessionId) {
-    return extension('command', task.id, { method, params, sessionId: sessionId === task.session ? undefined : sessionId });
+    const res = await extension('command', task.id, { method, params, sessionId: sessionId === task.session ? undefined : sessionId });
+    if (sessionId === task.session) {
+      if (method === 'Network.enable') task.networkEnabled = true;
+      else if (method === 'Network.disable' && !task.lane) task.networkEnabled = false;
+    }
+    return res;
   }
   switch (method) {
     case 'Browser.getVersion': return { protocolVersion: '1.3', product: 'Chrome/AAP-Stagehand' };
@@ -751,12 +773,17 @@ async function cdp(task, { method, params, sessionId }) {
  */
 async function recoverTaskTab(task) {
   return runTabRecovery(task, {
-    openTab: () => extension('open', task.id, {
-      background: !task.foreground,
-      foreground: Boolean(task.foreground),
-      ...(task.dialogPolicy && { dialogPolicy: task.dialogPolicy }),
-      ...(task.downloadDir && { downloadDir: task.downloadDir }),
-    }),
+    openTab: async () => {
+      const opened = await extension('open', task.id, {
+        background: !task.foreground,
+        foreground: Boolean(task.foreground),
+        ...(task.dialogPolicy && { dialogPolicy: task.dialogPolicy }),
+        ...(task.downloadDir && { downloadDir: task.downloadDir }),
+      });
+      task.networkEnabled = opened?.networkObserved === true;
+      task.unmonitoredChildTabs?.clear();
+      return opened;
+    },
     navigate: url => extension('command', task.id, { method: 'Page.navigate', params: { url } }).catch(() => {}),
     onState: async target => {
       task.target = target;
@@ -909,6 +936,8 @@ const server = createServer(async (req, res) => {
         key: randomBytes(32).toString('hex'),
         lane: Boolean(laneHeaders),
         foreground,
+        networkEnabled: false,
+        unmonitoredChildTabs: new Set(),
         ...(mockEvaluator ? { mockEvaluator } : {}),
         inFlightNetworkRequests: new Map(),
         lastNetworkActivityAt: 0,
@@ -920,7 +949,7 @@ const server = createServer(async (req, res) => {
         if (!res.writableFinished) void closeTask(task, false);
       });
       try {
-        const { targetInfo } = await extension('open', id, {
+        const { targetInfo, networkObserved } = await extension('open', id, {
           background: !foreground,
           foreground,
           ...(dialogPolicy && { dialogPolicy }),
@@ -931,6 +960,7 @@ const server = createServer(async (req, res) => {
         });
         if (task.finish || task.detached) throw new Error('The Stagehand task was closed before opening.');
         if (!targetInfo?.targetId || targetInfo.type !== 'page') throw new Error('Stagehand could not allocate a task tab.');
+        task.networkEnabled = networkObserved === true;
         task.target = { ...targetInfo, attached: true, url: 'about:blank' };
         task.timer = setTimeout(() => void closeTask(task, false), 20000);
         task.timer.unref();
@@ -946,7 +976,9 @@ const server = createServer(async (req, res) => {
       if (!task) return reply(res, 404, { error: 'Task not found.' });
       // 迟到应答随诊断一起上报：调用方在"超时后想重试一次"之前，先看看上一次其实有没有生效。
       const late = drainLateReplies(task.id);
-      pruneInFlightNetworkRequests(task.inFlightNetworkRequests);
+      const now = Date.now();
+      pruneInFlightNetworkRequests(task.inFlightNetworkRequests, now);
+      pruneRequestTimings(task.networkStats?.requestTimings, now);
       const repeatedEndpoints = [...(task.networkStats?.endpointCounts?.values() ?? [])]
         .filter(item => item.count >= 5)
         .sort((a, b) => b.count - a.count)
@@ -957,10 +989,12 @@ const server = createServer(async (req, res) => {
           count: item.count,
           spanMs: Math.max(0, item.lastAt - item.firstAt),
         }));
+      const networkObserved = Boolean(task.networkEnabled)
+        && (!task.unmonitoredChildTabs || task.unmonitoredChildTabs.size === 0);
       return reply(res, 200, {
         ...task.diagnostics,
         networkObservation: {
-          observed: true,
+          observed: networkObserved,
           inFlightFetchCount: task.inFlightNetworkRequests?.size ?? 0,
           mutatingRequestCount: Array.isArray(task.diagnostics.mutatingRequests) ? task.diagnostics.mutatingRequests.length : 0,
           lastNetworkActivityAt: task.lastNetworkActivityAt ?? 0,
@@ -986,6 +1020,12 @@ const server = createServer(async (req, res) => {
       if (!task) return reply(res, 404, { error: 'Task not found.' });
       const body = await readJsonBody(req);
       const result = await extension('switch_tab', task.id, { tabId: body.tabId });
+      if (result?.networkObserved === true && result?.tabId !== undefined) {
+        task.unmonitoredChildTabs?.delete(result.tabId);
+      } else if (result?.networkObserved === false && result?.tabId !== undefined) {
+        task.unmonitoredChildTabs ??= new Set();
+        task.unmonitoredChildTabs.add(result.tabId);
+      }
       return reply(res, 200, result);
     }
     const openTabMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/open-tab$/);
@@ -994,6 +1034,10 @@ const server = createServer(async (req, res) => {
       if (!task) return reply(res, 404, { error: 'Task not found.' });
       const body = await readJsonBody(req);
       const result = await extension('open_tab', task.id, { url: body.url });
+      if (result?.networkObserved !== true) {
+        task.unmonitoredChildTabs ??= new Set();
+        task.unmonitoredChildTabs.add(result?.tabId ?? `unmonitored-${Date.now()}-${Math.random()}`);
+      }
       return reply(res, 200, result);
     }
     const dialogMatch = req.url?.match(/^\/tasks\/([a-f0-9-]+)\/dialog$/);

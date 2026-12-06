@@ -488,6 +488,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
     // 验证 aap trace list / analyze --source browser --json 可读取统一 ts + elapsedMs + errorSummary 契约
     const browserTracesDir = join(browserConfigDir, 'browser-recovery', 'traces');
     await mkdir(browserTracesDir, { recursive: true });
+    const traceBaseMs = Date.now();
     await writeFile(join(browserTracesDir, 'index.jsonl'), [
       'null', '[]', '"invalid record"', '{',
       JSON.stringify({
@@ -495,7 +496,7 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
         tool: 'browser_task',
         ok: true,
         elapsedMs: 1200,
-        ts: new Date().toISOString(),
+        ts: new Date(traceBaseMs).toISOString(),
       }),
       JSON.stringify({
         traceId: 'tr_demo_002',
@@ -504,13 +505,13 @@ test('GitHub Releases 更新闭环：check -> apply -> 扩展自动重载 -> rol
         elapsedMs: 850,
         errorCode: 'BROWSER_EXTRACT_FAILED',
         errorSummary: 'Browser went outside the site registered for this session',
-        ts: new Date().toISOString(),
+        ts: new Date(traceBaseMs - 1000).toISOString(),
       }),
       JSON.stringify({
         traceId: 'tr_timeout', tool: 'browser_task', ok: false, elapsedMs: 150036,
         errorCode: 'TASK_TIMEOUT_OR_CANCELLED',
         errorSummary: 'Browser task cancelled or timed out (budget 150s, complexity=explicit)',
-        ts: new Date().toISOString(),
+        ts: new Date(traceBaseMs - 2000).toISOString(),
       }),
     ].join('\n') + '\n');
     const traceIo = capture();
@@ -744,6 +745,66 @@ test('pruneOldSnapshots keeps newest snapshots plus protected releases and ignor
     assert.deepEqual([...removed].sort(), ['v0.1.2', 'v0.1.3']);
     const remaining = (await readdir(snaps)).sort();
     assert.deepEqual(remaining, ['.staging-v0.1.6', 'v0.1.1', 'v0.1.4', 'v0.1.5']);
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('rollbackUpdate 拦截路径穿越版本名，且 --only 局部更新继承未选组件版本', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-update-sec-'));
+  const updateHome = join(workDir, 'updates');
+  const fakeRepo = join(workDir, 'repo');
+  const browserConfigFile = join(workDir, 'browser-local.json');
+  try {
+    for (const badTarget of ['../escape', '..\\escape', '..', '.', 'a/b', 'v1;rm']) {
+      await assert.rejects(
+        () => rollbackUpdate({ toRelease: badTarget, updateHome }),
+        /非法的回滚目标版本名/,
+      );
+    }
+
+    // 验证 --only extension 不会覆写已保存的 cli / mcp 版本，且不降级高版本 schemaVersion
+    await mkdir(join(fakeRepo, 'scripts'), { recursive: true });
+    await mkdir(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-extension'), { recursive: true });
+    await mkdir(join(fakeRepo, 'mcp', 'shared'), { recursive: true });
+    await writeFile(join(fakeRepo, 'scripts', 'aap-bundle.mjs'), await readFile(join(REPO_ROOT, 'scripts', 'aap-bundle.mjs'), 'utf8'), 'utf8');
+    await writeFile(join(fakeRepo, 'package.json'), JSON.stringify({ name: 'aap-test', version: '0.2.0' }), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'mcp.json'), JSON.stringify({ name: 'aap_browser_use', version: '1.9.9', entry: 'aap-browser.mjs', platforms: [process.platform] }), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'aap-browser.mjs'), '// ok\n', 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-native-host.mjs'), '// ok\n', 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-native-state.mjs'), await readFile(join(REPO_ROOT, 'mcp', 'browser_task', 'stagehand-native-state.mjs'), 'utf8'), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-extension', 'manifest.json'), await readFile(join(REPO_ROOT, 'mcp', 'browser_task', 'stagehand-extension', 'manifest.json'), 'utf8'), 'utf8');
+    await writeFile(join(fakeRepo, 'mcp', 'browser_task', 'stagehand-extension', 'worker.js'), '// ext\n', 'utf8');
+    await writeFile(browserConfigFile, JSON.stringify({ browserProviders: [] }), 'utf8');
+
+    // 预置一个 schemaVersion: 2（minReaderVersion: 1）的既有 state.json
+    await mkdir(updateHome, { recursive: true });
+    await writeFile(join(updateHome, 'state.json'), JSON.stringify({
+      schemaVersion: 2,
+      minReaderVersion: 1,
+      futureField: 'keep-me',
+      current: {
+        release: 'v0.1.50',
+        gitSha: '1'.repeat(40),
+        source: 'local',
+        updatedAt: new Date().toISOString(),
+        snapshotDir: join(updateHome, 'snapshots', 'v0.1.50'),
+        components: { cli: '0.1.50', mcp: { aap_browser_use: '1.1.0' }, extension: { stagehand: '0.1.0' }, skill: { aap: '0.1.0' }, nativeHostSha256: 'abc' },
+      },
+    }), 'utf8');
+
+    const env = { ...process.env, AAP_DATA_DIR: workDir, AAP_UPDATE_HOME: updateHome, AAP_BROWSER_TASK_CONFIG: browserConfigFile, AAP_SKIP_GLOBAL_BIN: '1' };
+    await applyUpdate({ source: 'local', only: ['extension'], repoRoot: fakeRepo, updateHome, env });
+    const nextState = JSON.parse(await readFile(join(updateHome, 'state.json'), 'utf8')) as {
+      schemaVersion: number;
+      futureField: string;
+      current: { components: { cli: string; mcp: Record<string, string>; nativeHostSha256: string } };
+    };
+    assert.equal(nextState.schemaVersion, 2);
+    assert.equal(nextState.futureField, 'keep-me');
+    assert.equal(nextState.current.components.cli, '0.1.50');
+    assert.equal(nextState.current.components.mcp.aap_browser_use, '1.1.0');
+    assert.equal(nextState.current.components.nativeHostSha256, 'abc');
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

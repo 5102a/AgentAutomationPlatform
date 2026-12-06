@@ -1,6 +1,41 @@
-import { evaluatePolicyGate, openStateKernel } from '../shared/state-kernel.mjs';
+import { computeActionFingerprint, evaluatePolicyGate, openStateKernel } from '../shared/state-kernel.mjs';
 
 export const HUMAN_INTERRUPT_THRESHOLD_PX = 40;
+
+function stripExeSuffix(name) {
+  return String(name ?? '').trim().replace(/\.exe$/i, '').trim();
+}
+
+function escapeRegExp(text) {
+  return text.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/**
+ * 严格匹配桌面应用名：支持大小写不敏感精确匹配、去 `.exe` 后缀匹配、词边界匹配，
+ * 避免 `'wt'` / `'cmd'` 等短子串误匹配任意应用名。
+ */
+export function matchesAppName(actualRaw, wantedRaw) {
+  const actualClean = stripExeSuffix(actualRaw);
+  const wantedClean = stripExeSuffix(wantedRaw);
+  const actual = actualClean.toLowerCase();
+  const wanted = wantedClean.toLowerCase();
+  if (!actual || !wanted) return false;
+  if (actual === wanted) return true;
+  const hasCjk = /[\u4e00-\u9fff]/.test(wanted);
+  if (wanted.length < (hasCjk ? 2 : 3)) return false;
+  const escaped = escapeRegExp(wanted);
+  const boundaryRe = new RegExp(`(?:^|[\\s._\\-/\\\\])${escaped}(?:$|[\\s._\\-/\\\\])`, 'i');
+  if (boundaryRe.test(actual)) return true;
+  if (wanted.length >= 4) {
+    const camelSplit = actualClean.replace(/([a-z0-9])([A-Z])/g, '$1 $2').toLowerCase();
+    if (boundaryRe.test(camelSplit)) return true;
+  }
+  return false;
+}
+
+export function computeDesktopActionFingerprint({ target = 'desktop', text = '', steps, goal = '' } = {}) {
+  return computeActionFingerprint({ domain: 'desktop', target, text, steps, goal });
+}
 
 /**
  * 基于单文件 SQLite 状态内核（state/aap.db）执行桌面高危写操作策略评估与重入式审批核销（统一委托 state-kernel.evaluatePolicyGate）。
@@ -29,7 +64,15 @@ export function evaluateDesktopPolicyGate({
 /**
  * 写入或更新桌面副作用操作账本（state/aap.db operations 表）。
  */
-export function upsertDesktopOperation({ operationId, target = 'desktop', state, effect, traceId = '', env = process.env } = {}) {
+export function upsertDesktopOperation({
+  operationId,
+  target = 'desktop',
+  bindingHash = '',
+  state,
+  effect,
+  traceId = '',
+  env = process.env,
+} = {}) {
   if (!operationId) return null;
   const kernel = openStateKernel({ env });
   try {
@@ -37,6 +80,7 @@ export function upsertDesktopOperation({ operationId, target = 'desktop', state,
       operationId,
       domain: 'desktop',
       target,
+      bindingHash,
       state,
       effect,
       traceId,
@@ -46,15 +90,49 @@ export function upsertDesktopOperation({ operationId, target = 'desktop', state,
   }
 }
 
-export function reserveDesktopOperation({ operationId, target = 'desktop', traceId = '', env = process.env } = {}) {
+export function reserveDesktopOperation({
+  operationId,
+  target = 'desktop',
+  bindingHash,
+  text,
+  steps,
+  goal,
+  traceId = '',
+  markDispatching = false,
+  env = process.env,
+} = {}) {
   if (!operationId) return { ok: true };
+  const effectiveBindingHash = bindingHash !== undefined
+    ? String(bindingHash || '')
+    : (text !== undefined || steps !== undefined || goal !== undefined
+        ? computeDesktopActionFingerprint({ target, text, steps, goal })
+        : '');
   const kernel = openStateKernel({ env });
   try {
-    const res = kernel.reserveOperation({ operationId, domain: 'desktop', target, traceId });
-    if (res.ok) {
+    const res = kernel.reserveOperation({
+      operationId,
+      domain: 'desktop',
+      target,
+      bindingHash: effectiveBindingHash,
+      traceId,
+    });
+    if (res.ok && markDispatching) {
       kernel.transitionOperation(operationId, { state: 'dispatching', effect: 'unknown', traceId });
     }
     return res;
+  } finally {
+    kernel.close();
+  }
+}
+
+/**
+ * 仅在拿到跨进程桌面锁并通过全部安全护栏后，于真正派发副作用前推进账本至 dispatching。
+ */
+export function markDesktopOperationDispatching({ operationId, traceId = '', env = process.env } = {}) {
+  if (!operationId) return null;
+  const kernel = openStateKernel({ env });
+  try {
+    return kernel.transitionOperation(operationId, { state: 'dispatching', effect: 'unknown', traceId });
   } finally {
     kernel.close();
   }
@@ -112,23 +190,26 @@ export function findOwnedForegroundWindow(snapshot, anchor) {
   return null;
 }
 
-/**
- * 校验当前前景窗口是否仍在允许的作用域内，并拦截敏感/密码弹窗。
- */
-export function checkWindowGuard(windowSnapshot, { targetApp, targetWindowId } = {}) {
-  const focused = windowSnapshot.windows?.find(w => w.focused)
-    ?? (windowSnapshot.focusedWindowId
-      ? windowSnapshot.windows?.find(w => w.windowId === windowSnapshot.focusedWindowId)
-      : null);
-
-  // Automation is refused when either the focused window or the explicitly
-  // targeted window is sensitive: a caller aiming at a password vault must be
-  // blocked even if it could not steal foreground focus (e.g. elevated owner).
-  const target = targetWindowId !== undefined
-    ? windowSnapshot.windows?.find(w => w.windowId === targetWindowId)
+function resolveFocusedAndTarget(windowSnapshot, targetWindowId) {
+  const windows = windowSnapshot?.windows ?? [];
+  const focused = windows.find(w => w.focused)
+    ?? (windowSnapshot?.focusedWindowId !== undefined && windowSnapshot?.focusedWindowId !== null
+      ? windows.find(w => w.windowId === windowSnapshot.focusedWindowId)
+      : null)
+    ?? null;
+  const target = targetWindowId !== undefined && targetWindowId !== null
+    ? (windows.find(w => w.windowId === targetWindowId) ?? null)
     : null;
-  const sensitiveWindow = focused?.sensitive ? focused : (target?.sensitive ? target : null);
+  return { focused, target };
+}
 
+/**
+ * 独立敏感窗口护栏（永不 bypass）：
+ * 同时检查当前前景焦点窗口与显式指定的目标 windowId，任一命中敏感/密码弹窗即阻断。
+ */
+export function checkSensitiveWindow(windowSnapshot, { targetWindowId } = {}) {
+  const { focused, target } = resolveFocusedAndTarget(windowSnapshot, targetWindowId);
+  const sensitiveWindow = focused?.sensitive ? focused : (target?.sensitive ? target : null);
   if (sensitiveWindow) {
     return {
       ok: false,
@@ -140,56 +221,83 @@ export function checkWindowGuard(windowSnapshot, { targetApp, targetWindowId } =
       },
     };
   }
+  return { ok: true, focused, target };
+}
 
-  if (targetWindowId !== undefined && focused && focused.windowId !== targetWindowId) {
-    // 同 PID 或同应用名的子窗口/弹窗/Sheet 切换（例如 macOS 保存框、模态弹窗、同应用多标签窗）
-    // 属于同一应用上下文内流转，不误杀为 TARGET_WINDOW_CHANGED；敏感弹窗已在上一步拦截。
-    const samePid = typeof target?.pid === 'number' && target.pid > 0 && focused.pid === target.pid;
-    const targetAppNorm = (target?.appName || '').trim().toLowerCase();
-    const focusedAppNorm = (focused.appName || '').trim().toLowerCase();
-    const sameAppName = Boolean(targetAppNorm && focusedAppNorm && targetAppNorm === focusedAppNorm);
-    let matchesAllowedApp = true;
-    if (targetApp) {
-      const allowedList = Array.isArray(targetApp) ? targetApp : [targetApp];
-      matchesAllowedApp = allowedList.some(item => {
-        const wanted = String(item || '').trim().toLowerCase();
-        return wanted && (focusedAppNorm === wanted || focusedAppNorm.includes(wanted));
-      });
-    }
-    if ((samePid || sameAppName) && matchesAllowedApp) {
-      return {
-        ok: true,
-        focused,
-        windowTransition: {
-          from: targetWindowId,
-          to: focused.windowId,
-          reason: samePid ? 'same_pid_window' : 'same_app_window',
-        },
-      };
-    }
-    return {
-      ok: false,
-      code: 'TARGET_WINDOW_CHANGED',
-      message: `Expected focused window ${targetWindowId}, but "${focused.appName}" (${focused.windowId}) is focused.`,
-      recovery: {
-        mode: 'agent',
-        action: 'Re-focus the target window or call desktop_windows to refresh window state.',
-      },
-    };
-  }
+/**
+ * 独立焦点作用域护栏（Fail-Closed）：
+ * 指定 targetWindowId 但无焦点窗口，或指定 targetApp 但无前景应用名时一律拒绝。
+ */
+export function checkFocusScope(windowSnapshot, { targetApp, targetWindowId } = {}) {
+  const { focused, target } = resolveFocusedAndTarget(windowSnapshot, targetWindowId);
+  const allowedList = (Array.isArray(targetApp) ? targetApp : (targetApp ? [targetApp] : []))
+    .map(item => String(item ?? '').trim())
+    .filter(Boolean);
 
-  if (targetApp) {
-    const allowedList = Array.isArray(targetApp) ? targetApp : [targetApp];
-    const actual = (focused?.appName || windowSnapshot.focusedApp || '').trim().toLowerCase();
-    const matched = allowedList.some(item => {
-      const wanted = String(item || '').trim().toLowerCase();
-      return wanted && (actual === wanted || actual.includes(wanted));
-    });
-    if (actual && !matched) {
+  if (targetWindowId !== undefined && targetWindowId !== null) {
+    if (!focused) {
       return {
         ok: false,
         code: 'TARGET_WINDOW_CHANGED',
-        message: `Expected focused app "${allowedList.join(' / ')}", but "${focused?.appName || windowSnapshot.focusedApp}" is focused.`,
+        message: `Expected focused window ${targetWindowId}, but no focused window was reported.`,
+        recovery: {
+          mode: 'agent',
+          action: 'Re-focus the target window or call desktop_windows to refresh window state.',
+        },
+      };
+    }
+    if (focused.windowId !== targetWindowId) {
+      // 同 PID 或同应用名的子窗口/弹窗/Sheet 切换属于同一应用上下文内流转，不误杀；敏感弹窗已由 checkSensitiveWindow 拦截。
+      const samePid = typeof target?.pid === 'number' && target.pid > 0 && focused.pid === target.pid;
+      const targetAppNorm = stripExeSuffix(target?.appName).toLowerCase();
+      const focusedAppRaw = String(focused.appName || windowSnapshot?.focusedApp || '').trim();
+      const focusedAppNorm = stripExeSuffix(focusedAppRaw).toLowerCase();
+      const sameAppName = Boolean(targetAppNorm && focusedAppNorm && targetAppNorm === focusedAppNorm);
+      const matchesAllowedApp = allowedList.length === 0
+        ? true
+        : (Boolean(focusedAppRaw) && allowedList.some(wanted => matchesAppName(focusedAppRaw, wanted)));
+      if ((samePid || sameAppName) && matchesAllowedApp) {
+        return {
+          ok: true,
+          focused,
+          windowTransition: {
+            from: targetWindowId,
+            to: focused.windowId,
+            reason: samePid ? 'same_pid_window' : 'same_app_window',
+          },
+        };
+      }
+      return {
+        ok: false,
+        code: 'TARGET_WINDOW_CHANGED',
+        message: `Expected focused window ${targetWindowId}, but "${focused.appName || 'unknown'}" (${focused.windowId}) is focused.`,
+        recovery: {
+          mode: 'agent',
+          action: 'Re-focus the target window or call desktop_windows to refresh window state.',
+        },
+      };
+    }
+  }
+
+  if (allowedList.length > 0) {
+    const actual = String(focused?.appName || windowSnapshot?.focusedApp || '').trim();
+    if (!actual) {
+      return {
+        ok: false,
+        code: 'TARGET_WINDOW_CHANGED',
+        message: `Expected focused app "${allowedList.join(' / ')}", but no focused app was reported.`,
+        recovery: {
+          mode: 'agent',
+          action: `Focus "${allowedList[0]}" before dispatching further input actions.`,
+        },
+      };
+    }
+    const matched = allowedList.some(wanted => matchesAppName(actual, wanted));
+    if (!matched) {
+      return {
+        ok: false,
+        code: 'TARGET_WINDOW_CHANGED',
+        message: `Expected focused app "${allowedList.join(' / ')}", but "${actual}" is focused.`,
         recovery: {
           mode: 'agent',
           action: `Focus "${allowedList[0]}" before dispatching further input actions.`,
@@ -199,6 +307,15 @@ export function checkWindowGuard(windowSnapshot, { targetApp, targetWindowId } =
   }
 
   return { ok: true, focused };
+}
+
+/**
+ * 校验当前前景窗口是否仍在允许的作用域内，并拦截敏感/密码弹窗。
+ */
+export function checkWindowGuard(windowSnapshot, { targetApp, targetWindowId } = {}) {
+  const sensitiveCheck = checkSensitiveWindow(windowSnapshot, { targetWindowId });
+  if (!sensitiveCheck.ok) return sensitiveCheck;
+  return checkFocusScope(windowSnapshot, { targetApp, targetWindowId });
 }
 
 /**

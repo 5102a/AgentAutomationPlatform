@@ -17,6 +17,7 @@ const RETRYABLE_ERROR_CODES = new Set([
   'UPSTREAM_HEADER_TIMEOUT',
   'UPSTREAM_FIRST_EVENT_TIMEOUT',
   'UPSTREAM_IDLE_TIMEOUT',
+  'UPSTREAM_STREAM_TRUNCATED',
 ]);
 
 function applyUsageFields(target, source) {
@@ -120,7 +121,14 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
         const jsonStr = inputJsonBuffers.get(idx).trim();
         inputJsonBuffers.delete(idx);
         if (jsonStr && blocks[idx]?.type === 'tool_use') {
-          try { blocks[idx].input = JSON.parse(jsonStr); } catch {}
+          try {
+            blocks[idx].input = JSON.parse(jsonStr);
+          } catch (parseErr) {
+            const err = new Error(`Malformed tool_use JSON in content_block_stop: ${parseErr.message}`);
+            err.code = 'UPSTREAM_STREAM_TRUNCATED';
+            err.retryable = true;
+            throw err;
+          }
         }
       }
     } else if (evt.type === 'message_delta') {
@@ -205,7 +213,11 @@ export async function callAnthropicMessages({
     stream,
   });
 
-  const isHttps = url.startsWith('https:');
+  const parsedUrl = new URL(url);
+  if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
+    throw new Error(`Unsupported messages gateway URL protocol: ${parsedUrl.protocol}`);
+  }
+  const isHttps = parsedUrl.protocol === 'https:';
   const reqFn = isHttps ? httpsRequest : httpRequest;
   const agent = getSharedAgent(isHttps);
 
@@ -256,13 +268,41 @@ export async function callAnthropicMessages({
 
       if (status < 200 || status >= 300) {
         const chunks = [];
-        res.on('data', c => chunks.push(c));
+        let ended = false;
+        const errBodyTimeoutMs = Math.min(10_000, Math.max(1_000, idleTimeoutMs));
+        const resetErrIdle = () => {
+          clearTimeout(idleTimer);
+          idleTimer = setTimeout(() => {
+            req.destroy(Object.assign(new Error(`Model gateway HTTP ${status} error body stalled after ${errBodyTimeoutMs}ms`), {
+              code: 'UPSTREAM_IDLE_TIMEOUT',
+              status,
+              retryable: RETRYABLE_STATUSES.has(status) || status >= 500,
+            }));
+          }, errBodyTimeoutMs);
+          idleTimer.unref?.();
+        };
+        resetErrIdle();
+        res.on('data', c => {
+          chunks.push(c);
+          resetErrIdle();
+        });
         res.on('end', () => {
+          ended = true;
           const text = Buffer.concat(chunks).toString('utf8');
           const err = new Error(`Model gateway HTTP ${status}: ${text.slice(0, 400)}`);
           err.status = status;
           if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
           finishErr(err);
+        });
+        res.on('close', () => {
+          if (!ended && !settled) {
+            const text = Buffer.concat(chunks).toString('utf8');
+            const err = new Error(`Model gateway HTTP ${status} connection closed prematurely${text ? `: ${text.slice(0, 400)}` : ''}`);
+            err.status = status;
+            err.code = 'ECONNRESET';
+            if (retryAfterMs !== null) err.retryAfterMs = retryAfterMs;
+            finishErr(err);
+          }
         });
         res.on('error', finishErr);
         return;
@@ -270,6 +310,7 @@ export async function callAnthropicMessages({
 
       if (!contentType.includes('event-stream')) {
         const chunks = [];
+        let ended = false;
         const resetIdle = () => {
           clearTimeout(idleTimer);
           idleTimer = setTimeout(() => req.destroy(Object.assign(new Error(`Model gateway response stalled after ${idleTimeoutMs}ms`), { code: 'UPSTREAM_IDLE_TIMEOUT' })), idleTimeoutMs);
@@ -282,6 +323,7 @@ export async function callAnthropicMessages({
           onProgress?.();
         });
         res.on('end', () => {
+          ended = true;
           const text = Buffer.concat(chunks).toString('utf8');
           try {
             const parsed = JSON.parse(text);
@@ -295,6 +337,11 @@ export async function callAnthropicMessages({
             finishErr(Object.assign(new Error(`Invalid JSON from model gateway: ${err.message}`), { retryable: true }));
           }
         });
+        res.on('close', () => {
+          if (!ended && !settled) {
+            finishErr(Object.assign(new Error('Model gateway JSON response closed prematurely.'), { code: 'ECONNRESET', retryable: true }));
+          }
+        });
         res.on('error', finishErr);
         return;
       }
@@ -306,6 +353,7 @@ export async function callAnthropicMessages({
         },
       });
       let buffer = '';
+      let ended = false;
       res.setEncoding('utf8');
 
       firstEventTimer = setTimeout(() => {
@@ -346,6 +394,7 @@ export async function callAnthropicMessages({
         }
       });
       res.on('end', () => {
+        ended = true;
         try {
           if (buffer.trim()) acc.processLine(buffer.trimEnd());
           const body = acc.finalize();
@@ -353,9 +402,21 @@ export async function callAnthropicMessages({
             finishErr(Object.assign(new Error('Model SSE stream ended without events.'), { retryable: true }));
             return;
           }
+          if (!body.complete) {
+            const err = new Error('Model SSE stream ended without message_stop or stop_reason.');
+            err.code = 'UPSTREAM_STREAM_TRUNCATED';
+            err.retryable = true;
+            finishErr(err);
+            return;
+          }
           finishOk({ status, body });
         } catch (err) {
           finishErr(err);
+        }
+      });
+      res.on('close', () => {
+        if (!ended && !settled) {
+          finishErr(Object.assign(new Error('Model SSE stream closed prematurely.'), { code: 'UPSTREAM_STREAM_TRUNCATED', retryable: true }));
         }
       });
       res.on('error', finishErr);

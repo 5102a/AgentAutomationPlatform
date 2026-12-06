@@ -53,8 +53,9 @@ const FORBIDDEN_EVAL_HARDCODE_PATTERNS = [
   { label: 'REAL Bench 靶场域名/站点标识', regex: /\bevals-(?:gomail|dashdish|staynb|opendining|marrisuite|topwork|networkin|gocalendar|udriver|omnizon|zilloft)\b/i },
   { label: 'REAL Bench v2 题目 ID', regex: /\bv2\.(?:gomail|dashdish|staynb|opendining|marrisuite|topwork|networkin|gocalendar|udriver|omnizon|zilloft)-\d+\b/i },
   { label: 'WebClone 评测适配器专属字段', regex: /\b(?:WebCloneEvaluator|webclones\/v2)\b/ },
-  { label: '前端专精题库单题编号特化', regex: /['"`](?:(?:F[EH]|FSP)(?:0[1-9]|[1-9]\d)|FW[23]\d{2})['"`]/ },
-  { label: '评测集文件直连耦合', regex: /\b(?:frontend-work-tasks|frontend-work-fixtures|frontend-qa-hard-tasks|frontend-qa-hard-fixtures|frontend-qa-spa-tasks|frontend-qa-spa-fixtures|frontend-qa-wave2-tasks|frontend-qa-wave2-fixtures|frontend-qa-wave3-tasks|frontend-qa-wave3-fixtures|suite-registry|real-bench-adapter|webarena-verified|trace-to-eval)\b/ },
+  { label: '前端专精题库单题编号特化', regex: /['"`](?:(?:F[EH]|FSP)(?:0[1-9]|[1-9]\d)|FW\d{3})['"`]/ },
+  { label: '评测集文件直连耦合', regex: /\b(?:frontend-work-tasks|frontend-work-fixtures|frontend-qa-hard-tasks|frontend-qa-hard-fixtures|frontend-qa-spa-tasks|frontend-qa-spa-fixtures|frontend-qa-wave\d+-(?:tasks|fixtures)|suite-registry|real-bench-adapter|webarena-verified|trace-to-eval)\b/ },
+  { label: 'Computer Use 评测靶场硬编码', regex: /\b(?:AapBenchmarkFixture|AAP-CLIP-9527|WorkflowFixture)\b/ },
 ];
 
 const REQUIRED_PRODUCT_SKILL_TOKENS = [
@@ -330,6 +331,46 @@ async function checkSkills(root, report) {
   return count;
 }
 
+function parseHubToolsBlock(hubSrc) {
+  const clean = stripComments(hubSrc);
+  const startMatch = /export\s+const\s+HUB_TOOLS\s*=\s*\[/.exec(clean);
+  if (!startMatch) return { block: '', toolCount: 0 };
+  const openIdx = startMatch.index + startMatch[0].length - 1;
+  let depthBracket = 0;
+  let depthBrace = 0;
+  let quote = null;
+  let toolCount = 0;
+  let endIdx = -1;
+  for (let i = openIdx; i < clean.length; i += 1) {
+    const ch = clean[i];
+    if (quote) {
+      if (ch === '\\') { i += 1; continue; }
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+      continue;
+    }
+    if (ch === '[') {
+      depthBracket += 1;
+    } else if (ch === ']') {
+      depthBracket -= 1;
+      if (depthBracket === 0) {
+        endIdx = i;
+        break;
+      }
+    } else if (ch === '{') {
+      if (depthBracket === 1 && depthBrace === 0) toolCount += 1;
+      depthBrace += 1;
+    } else if (ch === '}') {
+      depthBrace -= 1;
+    }
+  }
+  const block = endIdx > openIdx ? clean.slice(openIdx + 1, endIdx) : '';
+  return { block, toolCount };
+}
+
 async function checkExoskeletonRedlines(root, report) {
   let cliLines = 0;
 
@@ -374,30 +415,33 @@ async function checkExoskeletonRedlines(root, report) {
     report(`src/cli 总行数 ${cliLines} 超过薄 CLI 红线（<= ${MAX_CLI_LINES}）`);
   }
 
-  // 4. mcp/shared 零第三方依赖 + state-kernel 表数 <= 5
+  // 4. mcp/shared 零第三方依赖（递归扫描）+ state-kernel 表数 <= 5（剥离注释后统计全部 CREATE [TEMP] TABLE）
   const sharedDir = join(root, 'mcp', 'shared');
   if (await exists(sharedDir)) {
-    const sharedEntries = await readdir(sharedDir, { withFileTypes: true }).catch(() => []);
-    for (const entry of sharedEntries) {
-      if (!entry.isFile() || !entry.name.endsWith('.mjs') || entry.name.endsWith('.test.mjs')) continue;
-      const s = await readFile(join(sharedDir, entry.name), 'utf8');
+    const sharedFiles = await walk(
+      sharedDir,
+      name => /\.(?:m?js|cjs)$/i.test(name) && !/\.test\.(?:m?js|cjs)$/i.test(name),
+    );
+    for (const file of sharedFiles) {
+      const s = await readFile(file, 'utf8');
+      const shown = shownPath(root, file);
       for (const spec of specifiers(s)) {
         if (!spec.startsWith('node:') && !spec.startsWith('.')) {
-          report(`mcp/shared/${entry.name} 违规引入第三方依赖 "${spec}"（共享外挂底座只允许 node:* 与相对模块）`);
+          report(`${shown} 违规引入第三方依赖 "${spec}"（共享外挂底座只允许 node:* 与相对模块）`);
         }
       }
     }
     const kernelPath = join(sharedDir, 'state-kernel.mjs');
     if (await exists(kernelPath)) {
-      const kernelSrc = await readFile(kernelPath, 'utf8');
-      const tableMatches = kernelSrc.match(/CREATE TABLE IF NOT EXISTS\s+[a-zA-Z0-9_]+/gi) ?? [];
+      const kernelSrc = stripComments(await readFile(kernelPath, 'utf8'));
+      const tableMatches = kernelSrc.match(/\bCREATE\s+(?:TEMP(?:ORARY)?\s+)?TABLE\b/gi) ?? [];
       if (tableMatches.length > MAX_STATE_KERNEL_TABLES) {
         report(`mcp/shared/state-kernel.mjs 定义了 ${tableMatches.length} 张表，超过硬红线（<= ${MAX_STATE_KERNEL_TABLES}）`);
       }
     }
   }
 
-  // 5. 统一精简外骨骼 Hub 红线：单文件 <= 800 行、公开工具 <= 12、Schema 源码段 <= 8KB
+  // 5. 统一精简外骨骼 Hub 红线：单文件 <= 800 行、公开工具 <= 12、Schema 源码段 <= 8KB（不依赖缩进格式）
   const hubPath = join(root, 'mcp', 'hub.mjs');
   if (await exists(hubPath)) {
     const hubSrc = await readFile(hubPath, 'utf8');
@@ -405,10 +449,9 @@ async function checkExoskeletonRedlines(root, report) {
     if (hubLines > MAX_HUB_LINES) {
       report(`mcp/hub.mjs 行数 ${hubLines} 超过单文件红线（<= ${MAX_HUB_LINES}）`);
     }
-    const toolsBlock = /export const HUB_TOOLS = \[([\s\S]*?)\n\];/.exec(hubSrc)?.[1] ?? '';
-    const toolNames = toolsBlock.match(/^\s{4}name:\s*['"][a-z0-9_]+['"]/gm) ?? [];
-    if (toolNames.length === 0 || toolNames.length > MAX_HUB_TOOLS) {
-      report(`mcp/hub.mjs 公开工具数 ${toolNames.length} 不合法或超过外挂红线（1..${MAX_HUB_TOOLS}）`);
+    const { block: toolsBlock, toolCount } = parseHubToolsBlock(hubSrc);
+    if (toolCount === 0 || toolCount > MAX_HUB_TOOLS) {
+      report(`mcp/hub.mjs 公开工具数 ${toolCount} 不合法或超过外挂红线（1..${MAX_HUB_TOOLS}）`);
     }
     const blockBytes = Buffer.byteLength(toolsBlock, 'utf8');
     if (blockBytes > MAX_HUB_SCHEMA_SOURCE_BYTES) {
@@ -517,15 +560,22 @@ async function checkMcpAndProductSkillSync(root, report) {
 
 async function checkAntiEvalOverfittingRedlines(root, report) {
   const prodDirs = [
+    join(root, 'src', 'cli'),
     join(root, 'mcp', 'shared'),
     join(root, 'mcp', 'browser_task'),
     join(root, 'mcp', 'computer_use'),
   ];
   const prodFiles = [];
-  const hubFile = join(root, 'mcp', 'hub.mjs');
-  if (await exists(hubFile)) prodFiles.push(hubFile);
+  const mcpRoot = join(root, 'mcp');
+  const mcpTopEntries = await readdir(mcpRoot, { withFileTypes: true }).catch(() => []);
+  for (const entry of mcpTopEntries) {
+    if (entry.isFile() && /\.(?:m?js|cjs)$/i.test(entry.name) && !/\.test\.(?:m?js|cjs)$/i.test(entry.name)) {
+      prodFiles.push(join(mcpRoot, entry.name));
+    }
+  }
 
-  const shouldSkipDir = name => SKIP_DIRECTORIES.has(name) || name === 'benchmarks' || name === 'test' || name === 'tests';
+  const shouldSkipDir = name =>
+    SKIP_DIRECTORIES.has(name) || name === 'benchmarks' || name === 'test' || name === 'tests' || name === 'target' || name === 'bin' || name === 'obj';
   async function walkProd(dir) {
     let entries;
     try {
@@ -538,7 +588,7 @@ async function checkAntiEvalOverfittingRedlines(root, report) {
       const full = join(dir, entry.name);
       if (entry.isDirectory()) {
         await walkProd(full);
-      } else if (entry.isFile() && /\.(?:m?js|cjs|ts)$/i.test(entry.name) && !/\.test\.(?:m?js|cjs|ts)$/i.test(entry.name)) {
+      } else if (entry.isFile() && /\.(?:m?js|cjs|ts|cs|rs|m)$/i.test(entry.name) && !/\.test\.(?:m?js|cjs|ts)$/i.test(entry.name)) {
         prodFiles.push(full);
       }
     }

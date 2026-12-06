@@ -24,12 +24,14 @@ export function buildBaseEnv(sourceEnv = process.env, platform = process.platfor
     DISABLE_ERROR_REPORTING: '1',
   });
   if (platform === 'win32') {
+    const sysRoot = env.SystemRoot?.trim() || env.windir?.trim() || 'C:\\Windows';
+    const system32 = path.win32.join(sysRoot, 'System32');
     Object.assign(env, {
       PATHEXT: env.PATHEXT || '.COM;.EXE;.BAT;.CMD',
-      ComSpec: env.ComSpec || 'C:\\Windows\\System32\\cmd.exe',
+      ComSpec: env.ComSpec || path.win32.join(system32, 'cmd.exe'),
     });
     const pathKey = Object.keys(env).find(key => key.toLowerCase() === 'path') || 'Path';
-    env[pathKey] = ['C:\\Windows\\System32', env[pathKey]].filter(Boolean).join(';');
+    env[pathKey] = [system32, env[pathKey]].filter(Boolean).join(';');
   } else if (typeof env.TMPDIR === 'string' && env.TMPDIR.length > 48 && existsSync('/tmp')) {
     // Linux/macOS Unix Domain Socket 路径有 108 字节硬上限，过长 TMPDIR 会导致 Chromium SingletonSocket SIGABRT
     env.TMPDIR = '/tmp';
@@ -135,6 +137,33 @@ function resolvePlaywrightDarwinChromes(home, env = process.env, readDir = readd
   return candidates;
 }
 
+function resolvePlaywrightWin32Chromes(env = process.env, readDir = readdirSync) {
+  const localAppData = env.LOCALAPPDATA?.trim();
+  const roots = [
+    env.PLAYWRIGHT_BROWSERS_PATH?.trim(),
+    localAppData ? path.win32.join(localAppData, 'ms-playwright') : '',
+  ].filter(Boolean);
+  const candidates = [];
+  for (const root of roots) {
+    let entries;
+    try {
+      entries = readDir(root);
+    } catch {
+      continue;
+    }
+    const revs = entries
+      .filter(name => /^chromium-\d+$/.test(name))
+      .sort((a, b) => Number(b.slice('chromium-'.length)) - Number(a.slice('chromium-'.length)));
+    for (const rev of revs) {
+      candidates.push(
+        path.win32.join(root, rev, 'chrome-win64', 'chrome.exe'),
+        path.win32.join(root, rev, 'chrome-win', 'chrome.exe'),
+      );
+    }
+  }
+  return candidates;
+}
+
 /**
  * 探测各平台默认 Chrome / Chromium 可执行文件路径。
  */
@@ -146,6 +175,8 @@ export function resolveDefaultChrome(
   readDir = readdirSync,
 ) {
   const localAppData = env.LOCALAPPDATA?.trim();
+  const programFiles = env.ProgramFiles?.trim() || 'C:\\Program Files';
+  const programFilesX86 = env['ProgramFiles(x86)']?.trim() || 'C:\\Program Files (x86)';
   const candidates = platform === 'darwin'
     ? [
         '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
@@ -165,11 +196,12 @@ export function resolveDefaultChrome(
           '/snap/bin/chromium',
         ]
       : [
-          'C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe',
-          'C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe',
+          path.win32.join(programFiles, 'Google', 'Chrome', 'Application', 'chrome.exe'),
+          path.win32.join(programFilesX86, 'Google', 'Chrome', 'Application', 'chrome.exe'),
           ...(localAppData ? [path.win32.join(localAppData, 'Google', 'Chrome', 'Application', 'chrome.exe')] : []),
-          'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe',
-          'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe',
+          path.win32.join(programFilesX86, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          path.win32.join(programFiles, 'Microsoft', 'Edge', 'Application', 'msedge.exe'),
+          ...resolvePlaywrightWin32Chromes(env, readDir),
         ];
   return candidates.find(candidate => exists(candidate)) ?? null;
 }
@@ -337,28 +369,41 @@ export function compactSnapshot(formattedTree, { maxChars = 24_000 } = {}) {
     }
   }
 
-  // 2. 折叠纯布局嵌套 div/paragraph/generic 包装壳：若其直接子项不含裸 StaticText 且存在保留子孙，则直接透明折叠；
-  // 若其下方无任何保留子孙则剪枝；若直接包裹裸 StaticText（如 React 可点击 div>span）则保留该包装节点。
+  // 2. 折叠纯布局嵌套 div/paragraph/generic 包装壳：先确定最小直接子缩进（避免先遇深层孙节点后遇直接子节点导致误判），
+  // 若其直接子项包含裸 StaticText 或在无交互后代时直接包裹可点击图标 image，则保留该带 [id] 包装容器；无保留子孙则剪枝。
   for (let i = nodes.length - 1; i >= 0; i -= 1) {
     const n = nodes[i];
     if (!n.isEmptyContainer && !n.isPureIdWrapper) continue;
     let hasKeptDescendant = false;
-    let hasDirectStaticText = false;
+    let hasInteractiveDescendant = false;
     let firstChildIndent = null;
     for (let j = i + 1; j < nodes.length && nodes[j].indent > n.indent; j += 1) {
       const child = nodes[j];
       if (!child.keep) continue;
       hasKeptDescendant = true;
-      if (firstChildIndent === null || child.indent < firstChildIndent) firstChildIndent = child.indent;
-      if (child.indent === firstChildIndent && /^(?:\[\d+(?:-\d+)*\]\s*)?StaticText:/i.test(child.trimmed)) {
-        hasDirectStaticText = true;
+      if (child.isInteractive) hasInteractiveDescendant = true;
+      if (firstChildIndent === null || child.indent < firstChildIndent) {
+        firstChildIndent = child.indent;
+      }
+    }
+    let hasDirectStaticText = false;
+    let hasDirectLeafImage = false;
+    if (firstChildIndent !== null) {
+      for (let j = i + 1; j < nodes.length && nodes[j].indent > n.indent; j += 1) {
+        const child = nodes[j];
+        if (!child.keep || child.indent !== firstChildIndent) continue;
+        if (/^(?:\[\d+(?:-\d+)*\]\s*)?StaticText:/i.test(child.trimmed)) {
+          hasDirectStaticText = true;
+        } else if (/^(?:\[\d+(?:-\d+)*\]\s*)?image:/i.test(child.trimmed)) {
+          hasDirectLeafImage = true;
+        }
       }
     }
     if (n.isEmptyContainer) {
       n.keep = hasKeptDescendant;
     } else if (n.isPureIdWrapper) {
-      // 无任何保留子孙 -> 剪枝；仅包裹其他容器或已有交互控件 -> 折叠；直接包裹裸 StaticText -> 保留
-      n.keep = hasKeptDescendant && hasDirectStaticText;
+      // 无任何保留子孙 -> 剪枝；直接包裹裸 StaticText 或（在无更具体交互后代时）直接包裹 image -> 保留可点击容器；否则折叠
+      n.keep = hasKeptDescendant && (hasDirectStaticText || (hasDirectLeafImage && !hasInteractiveDescendant));
     }
   }
 
@@ -380,13 +425,13 @@ export function compactSnapshot(formattedTree, { maxChars = 24_000 } = {}) {
   return compacted.slice(0, lastNewline > cut * 0.6 ? lastNewline : cut) + suffix;
 }
 
-function extractFirstJsonObject(text) {
-  const start = text.indexOf('{');
-  if (start === -1) return null;
+function extractAllJsonObjects(text) {
+  const results = [];
   let depth = 0;
   let inString = false;
   let escaped = false;
-  for (let i = start; i < text.length; i++) {
+  let start = -1;
+  for (let i = 0; i < text.length; i += 1) {
     const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
@@ -394,14 +439,24 @@ function extractFirstJsonObject(text) {
       else if (ch === '"') inString = false;
       continue;
     }
-    if (ch === '"') inString = true;
-    else if (ch === '{') depth++;
-    else if (ch === '}') {
-      depth--;
-      if (depth === 0) return text.slice(start, i + 1);
+    if (ch === '"') {
+      inString = true;
+      continue;
+    }
+    if (ch === '{') {
+      if (depth === 0) start = i;
+      depth += 1;
+    } else if (ch === '}') {
+      if (depth > 0) {
+        depth -= 1;
+        if (depth === 0 && start !== -1) {
+          results.push(text.slice(start, i + 1));
+          start = -1;
+        }
+      }
     }
   }
-  return null;
+  return results;
 }
 
 function normalizeBlockedGate(rawBlocked, fallbackText = '') {
@@ -474,12 +529,7 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
     return out;
   };
 
-  const tryParseObject = text => {
-    if (typeof text !== 'string') return null;
-    const fenced = text.match(/`{3}(?:json)?\s*([\s\S]*?)`{3}/i);
-    const candidate = (fenced?.[1] ?? text).trim();
-    const jsonSlice = candidate.startsWith('{') ? (extractFirstJsonObject(candidate) ?? candidate) : extractFirstJsonObject(candidate);
-    if (!jsonSlice) return null;
+  const tryParseJsonSlice = jsonSlice => {
     try {
       const parsed = JSON.parse(jsonSlice);
       return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
@@ -493,6 +543,33 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
     }
   };
 
+  const isEnvelopeObj = obj => Boolean(obj && ('completed' in obj || 'answer' in obj || 'blocked' in obj || 'sources' in obj || 'findings' in obj));
+
+  const tryParseObject = text => {
+    if (typeof text !== 'string') return null;
+    const sourcesToScan = [];
+    for (const match of text.matchAll(/`{3}(?:json)?\s*([\s\S]*?)`{3}/gi)) {
+      if (match[1]?.trim()) sourcesToScan.push(match[1].trim());
+    }
+    sourcesToScan.push(text.trim());
+    let fallbackObj = null;
+    let bestEnvelope = null;
+    for (const src of sourcesToScan) {
+      const candidates = extractAllJsonObjects(src);
+      if (candidates.length === 0 && src.startsWith('{')) candidates.push(src);
+      for (const slice of candidates) {
+        const parsed = tryParseJsonSlice(slice);
+        if (!parsed) continue;
+        if (!fallbackObj) fallbackObj = parsed;
+        if (isEnvelopeObj(parsed)) {
+          bestEnvelope = parsed;
+        }
+      }
+      if (bestEnvelope) return bestEnvelope;
+    }
+    return fallbackObj;
+  };
+
   let data = tryParseObject(raw);
   if (!data) {
     // JSON 解析完全失败时，仅在文本明确出现顶层 blocked/USER_ACCESS_REQUIRED 协议信号时保留门禁语义
@@ -503,17 +580,23 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
     return explicitBlocked ? { ...fallback, completed: false, blocked: explicitBlocked } : fallback;
   }
 
-  // 若模型偶发把 JSON 再包进 answer 字符串，做一次安全解包
+  // 若模型偶发把 JSON 再包进 answer 字符串，做一次安全解包；保留内层更严格的 completed: false / blocked 信号
   if (typeof data.answer === 'string' && data.answer.trim().startsWith('{')) {
     const nested = tryParseObject(data.answer);
     if (nested && ('answer' in nested || 'findings' in nested || 'sources' in nested || 'blocked' in nested || 'completed' in nested)) {
+      const mergedBlocked = (data.blocked !== undefined && data.blocked !== false && data.blocked !== null)
+        ? data.blocked
+        : nested.blocked;
+      const mergedCompleted = (data.completed === false || nested.completed === false)
+        ? false
+        : (typeof data.completed === 'boolean' ? data.completed : nested.completed);
       data = {
         ...data,
         ...nested,
         sources: [...(Array.isArray(data.sources) ? data.sources : []), ...(Array.isArray(nested.sources) ? nested.sources : [])],
         findings: Array.isArray(nested.findings) ? nested.findings : data.findings,
-        ...(data.blocked !== undefined ? { blocked: data.blocked } : {}),
-        ...(typeof data.completed === 'boolean' ? { completed: data.completed } : {}),
+        ...(mergedBlocked !== undefined ? { blocked: mergedBlocked } : {}),
+        ...(typeof mergedCompleted === 'boolean' ? { completed: mergedCompleted } : {}),
       };
     }
   }
@@ -567,8 +650,10 @@ export function parseBrowserTaskOutput(raw, isValidUrl = () => true) {
     resolvedBlocked = normalizeBlockedGate(true, contextText);
   }
   if (!resolvedBlocked && data.completed === false) {
-    const incompleteGateSignal = /\b(?:mfa|2fa|otp|sso|captcha|user_access_required|human_intervention|sign[- _]?in|login)\b|动态口令|验证码|身份验证|人工接管|安全验证/i.test(contextText);
-    if (incompleteGateSignal) {
+    const strictGateCue = /\b(?:captcha|recaptcha|hcaptcha|turnstile|user_access_required|human_intervention)\b|动态口令|验证码|人工接管/i.test(contextText);
+    const authNounCue = /\b(?:mfa|2fa|otp|sso|sign[- _]?in|login|password|authentication)\b|登录|身份验证|安全验证/i.test(contextText);
+    const blockingVerbCue = /\b(?:require[ds]?|need(?:s|ed)?|blocked|prompt(?:ed|s|ing)?|wall|redirect(?:ed|s)?|expired|must|please|cannot proceed|enter|verify|human|manual)\b|需要|请|拦截|重定向|过期|要求|提示|输入|完成|无法继续|中止|停止/i.test(contextText);
+    if (strictGateCue || (authNounCue && blockingVerbCue)) {
       resolvedBlocked = normalizeBlockedGate(true, contextText);
     }
   }

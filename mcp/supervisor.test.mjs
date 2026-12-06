@@ -413,3 +413,184 @@ test('supervisor spins down idle worker and transparently wakes latest version o
     await rm(workDir, { recursive: true, force: true });
   }
 });
+
+test('MCP Supervisor P0/P1: elicitation response不污染clientInFlight、UTF-8中文分块解析、badFingerprints TTL与崩溃inFlightFailed统计', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-mcp-sup-p0p1-'));
+  const v1Dir = join(workDir, 'snap-v1');
+  const v2Dir = join(workDir, 'snap-v2');
+  const currentLink = join(workDir, 'current');
+  const generationFile = join(workDir, '.generation');
+  const dataDir = join(workDir, 'aap-data');
+  await mkdir(v1Dir, { recursive: true });
+  await mkdir(v2Dir, { recursive: true });
+
+  // Worker v1: supports elicitation/create round-trip + split UTF-8 Chinese response + intentional crash tool
+  await writeFile(join(v1Dir, 'worker.mjs'), `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+const waitingElicit = new Map();
+rl.on('line', line => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === undefined && msg.id && waitingElicit.has(msg.id)) {
+    const reqId = waitingElicit.get(msg.id);
+    waitingElicit.delete(msg.id);
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: reqId,
+      result: { content: [{ type: 'text', text: JSON.stringify({ version: 'v1', elicitResult: msg.result }) }] },
+    }) + '\\n');
+    return;
+  }
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'demo', version: 'v1' } },
+    }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'elicit' }, { name: 'utf8' }, { name: 'crash' }] } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    if (msg.params?.name === 'elicit') {
+      const elicitId = 'srv_elicit_1';
+      waitingElicit.set(elicitId, msg.id);
+      process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: elicitId, method: 'elicitation/create', params: { message: 'confirm?' } }) + '\\n');
+    } else if (msg.params?.name === 'utf8') {
+      const fullBuf = Buffer.from(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: '中文多字节不损坏测试' }] } }) + '\\n', 'utf8');
+      // Deliberately split in the middle of a 3-byte Chinese UTF-8 sequence
+      const splitAt = fullBuf.indexOf(Buffer.from('中', 'utf8')) + 1;
+      process.stdout.write(fullBuf.subarray(0, splitAt));
+      setTimeout(() => process.stdout.write(fullBuf.subarray(splitAt)), 15);
+    } else if (msg.params?.name === 'crash') {
+      setTimeout(() => process.exit(7), 20);
+    }
+  }
+});
+`);
+  await writeFile(join(v2Dir, 'worker.mjs'), makeMockWorkerScript('v2-reloaded', [{ name: 'ping', description: 'v2' }]));
+  await switchDirLink(v1Dir, currentLink);
+  await writeFile(generationFile, JSON.stringify({ release: 'v1', generation: 'p0-gen-1' }));
+
+  const child = spawn(process.execPath, [SUPERVISOR_PATH, 'elicit_demo', join(currentLink, 'worker.mjs')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: {
+      ...process.env,
+      AAP_DATA_DIR: dataDir,
+      AAP_MCP_GENERATION_FILE: generationFile,
+      AAP_MCP_BAD_FINGERPRINT_TTL_MS: '250',
+    },
+  });
+
+  try {
+    let seq = 0;
+    let buf = '';
+    const pending = new Map();
+    child.stdout.on('data', chunk => {
+      buf += chunk.toString('utf8');
+      let idx;
+      while ((idx = buf.indexOf('\n')) !== -1) {
+        const line = buf.slice(0, idx).replace(/\r$/, '');
+        buf = buf.slice(idx + 1);
+        if (!line.trim()) continue;
+        const msg = JSON.parse(line);
+        if (msg.method === 'elicitation/create' && msg.id) {
+          // Client sends JSON-RPC Response (no method, has id) back through supervisor
+          child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { action: 'accept', content: { confirm: true } } })}\n`);
+          continue;
+        }
+        if (Object.hasOwn(msg, 'id') && msg.id != null) {
+          const entry = pending.get(msg.id);
+          if (entry) {
+            pending.delete(msg.id);
+            if (msg.error) entry.reject(new Error(msg.error.message));
+            else entry.resolve(msg.result);
+          }
+        }
+      }
+    });
+    const req = (method, params) => new Promise((res, rej) => {
+      const id = ++seq;
+      const timer = setTimeout(() => { pending.delete(id); rej(new Error(`timeout ${method}`)); }, 8_000);
+      timer.unref?.();
+      pending.set(id, {
+        resolve: v => { clearTimeout(timer); res(v); },
+        reject: e => { clearTimeout(timer); rej(e); },
+      });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, params })}\n`);
+    });
+
+    await req('initialize', { protocolVersion: '2024-11-05', capabilities: { elicitation: {} }, clientInfo: { name: 't', version: '1' } });
+    child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' })}\n`);
+
+    // 1. Multi-byte UTF-8 Chinese split across stdout chunks stays intact
+    const utf8Res = await req('tools/call', { name: 'utf8', arguments: {} });
+    assert.equal(utf8Res.content[0].text, '中文多字节不损坏测试');
+
+    // 2. Elicitation round-trip does NOT leak client Response id into clientInFlight
+    const elicitRes = await req('tools/call', { name: 'elicit', arguments: {} });
+    const elicitPayload = JSON.parse(elicitRes.content[0].text);
+    assert.equal(elicitPayload.elicitResult.action, 'accept');
+
+    // 3. Worker crash mid-request logs inFlightFailed === 1 (not 0) in runtime events
+    await assert.rejects(() => req('tools/call', { name: 'crash', arguments: {} }), /exited \(code=7/);
+    await new Promise(r => setTimeout(r, 120));
+    const { readFile } = await import('node:fs/promises');
+    const rtRaw = await readFile(join(dataDir, 'traces', 'runtime', 'events.jsonl'), 'utf8');
+    const rtEvents = rtRaw.trim().split('\n').map(l => JSON.parse(l));
+    const exitEvt = rtEvents.find(e => e.kind === 'worker_exited' && e.code === 7);
+    assert.ok(exitEvt, `expected worker_exited event, got ${rtRaw}`);
+    assert.equal(exitEvt.inFlightFailed, 1);
+
+    // 4. Switch to v2 AFTER elicitation: since clientInFlight is empty, hot-reload triggers cleanly!
+    await switchDirLink(v2Dir, currentLink);
+    await writeFile(generationFile, JSON.stringify({ release: 'v2', generation: 'p0-gen-2' }));
+    const afterReload = await req('tools/call', { name: 'ping', arguments: {} });
+    assert.equal(JSON.parse(afterReload.content[0].text).version, 'v2-reloaded');
+
+    // 5. badFingerprints TTL: a transiently failing v3 fails once (rolled back to v2), then succeeds on SAME fingerprint after 250ms TTL!
+    const v3Dir = join(workDir, 'snap-v3');
+    const v3Marker = join(workDir, 'v3-attempts.txt');
+    await mkdir(v3Dir, { recursive: true });
+    await writeFile(join(v3Dir, 'worker.mjs'), `
+import fs from 'node:fs';
+import readline from 'node:readline';
+const marker = ${JSON.stringify(v3Marker)};
+const n = fs.existsSync(marker) ? Number(fs.readFileSync(marker, 'utf8')) + 1 : 1;
+fs.writeFileSync(marker, String(n));
+if (n === 1) throw new Error('TRANSIENT_V3_BOOT_FAIL');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  const t = line.trim();
+  if (!t) return;
+  const msg = JSON.parse(t);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'demo', version: 'v3-ttl-ok' } } }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'ping' }] } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text: JSON.stringify({ version: 'v3-ttl-ok' }) }] } }) + '\\n');
+  }
+});
+`);
+    await switchDirLink(v3Dir, currentLink);
+    await writeFile(generationFile, JSON.stringify({ release: 'v3', generation: 'p0-gen-3' }));
+    // Immediate call hits rollback to v2 because v3 failed boot #1 and was blacklisted
+    const rolledBack = await req('tools/call', { name: 'ping', arguments: {} });
+    assert.equal(JSON.parse(rolledBack.content[0].text).version, 'v2-reloaded');
+    // Wait for 250ms badFingerprints TTL to expire, then call again -> v3 is retried and succeeds!
+    await new Promise(r => setTimeout(r, 350));
+    const afterTtl = await req('tools/call', { name: 'ping', arguments: {} });
+    assert.equal(JSON.parse(afterTtl.content[0].text).version, 'v3-ttl-ok');
+  } finally {
+    try { child.stdin.end(); } catch {}
+    await new Promise(resolveExit => {
+      if (child.exitCode !== null) return resolveExit();
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolveExit(); }, 3000);
+      t.unref?.();
+      child.once('exit', () => { clearTimeout(t); resolveExit(); });
+    });
+    await rm(workDir, { recursive: true, force: true });
+  }
+});

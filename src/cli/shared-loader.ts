@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { resolveUpdateHome } from './aap-home.ts';
@@ -10,20 +11,16 @@ export async function loadSharedModule<T>(
   env: NodeJS.ProcessEnv = process.env,
 ): Promise<T> {
   const here = dirname(fileURLToPath(import.meta.url));
-  const candidates = [
-    resolve(here, '..', '..', 'mcp', 'shared', fileName),
-    join(resolveUpdateHome(env), 'current', 'mcp', 'shared', fileName),
-  ];
-  let lastError: unknown;
-  for (const file of candidates) {
-    try {
-      return await import(pathToFileURL(file).href) as T;
-    } catch (error) {
-      lastError = error;
-    }
+  const updateHome = resolveUpdateHome(env);
+  const currentShared = join(updateHome, 'current', 'mcp', 'shared', fileName);
+  const repoShared = resolve(here, '..', '..', 'mcp', 'shared', fileName);
+  const isInstalled = here.toLowerCase().startsWith(updateHome.toLowerCase())
+    || !existsSync(resolve(here, '..', '..', 'src', 'cli'));
+  const found = (isInstalled ? [currentShared, repoShared] : [repoShared, currentShared]).find(f => existsSync(f));
+  if (!found) {
+    throw new Error(`找不到 mcp/shared/${fileName}（请先运行 aap update 同步共享层）`);
   }
-  const detail = lastError instanceof Error ? lastError.message : String(lastError ?? '');
-  throw new Error(`找不到 mcp/shared/${fileName}（请先运行 aap update 同步共享层）：${detail}`);
+  return await import(pathToFileURL(found).href) as T;
 }
 
 export interface AtomicFsModule {
@@ -41,7 +38,7 @@ export interface AtomicFsModule {
   mergePreservingEnvelope<T extends Record<string, unknown>>(
     existing: Record<string, unknown> | null | undefined,
     updates: T,
-    opts?: { schemaVersion?: number; minReaderVersion?: number },
+    opts?: { currentSchemaVersion?: number; minReaderVersion?: number },
   ): T & { schemaVersion: number; minReaderVersion: number };
   readJsonlTolerant<T = Record<string, unknown>>(filePath: string): Promise<{ entries: T[]; corruptLines: number }>;
 }
@@ -110,6 +107,7 @@ export interface TraceEngineModule {
     windowDays?: number | null;
     compareFrom?: string;
     compareTo?: string;
+    includeLocalhost?: boolean;
   }): Record<string, unknown>;
 }
 
