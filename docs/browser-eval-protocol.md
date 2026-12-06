@@ -125,8 +125,7 @@ node mcp/browser_task/benchmarks/run.mjs --tasks ./suite.json --trials 3 --visua
 | **内轨 3：工程多页 SPA 前端 QA 竞技场（36 题）** | [frontend-qa-spa-tasks.json](../mcp/browser_task/benchmarks/frontend-qa-spa-tasks.json) + [frontend-qa-spa-fixtures.mjs](../mcp/browser_task/benchmarks/frontend-qa-spa-fixtures.mjs) | 乐观更新 409 回滚、240 行虚拟滚动表+跨路由持久化、三路由状态向导、三路由隐藏故障与 CLS/静默 422 契约、多组件 L3 实时重构、Shadow/Dialog MFA 与跨源 SSO 流程中安全门禁 |
 | **内轨 4：Wave-2 全新不同构前端盲测集（12 题）** | [frontend-qa-wave2-tasks.json](../mcp/browser_task/benchmarks/frontend-qa-wave2-tasks.json) + [frontend-qa-wave2-fixtures.mjs](../mcp/browser_task/benchmarks/frontend-qa-wave2-fixtures.mjs) | 表单约束校验+禁用态解禁、拖拽看板跨列持久化、嵌套可折叠权限树+180 行虚拟审计表、多断点暗黑计费页、Shadow+Iframe 混合盲审、异步审批流契约+CLS、高密度洁净页、复现标注、导览高亮、L3 审美重构、Modal MFA 与 confirm+503 草稿保真 |
 | **内轨 5：Wave-3 硬核深水区双层考场（24 题）** | [frontend-qa-wave3-tasks.json](../mcp/browser_task/benchmarks/frontend-qa-wave3-tasks.json) + [frontend-qa-wave3-fixtures.mjs](../mcp/browser_task/benchmarks/frontend-qa-wave3-fixtures.mjs) | 对称 12 `active-eval`（`FW301–FW312`）+ 12 封存 `holdout`（`FW313–FW324`），覆盖无文字纯 SVG 图标激活态、`contenteditable` 块级/Slash 富文本、多 Tab 协同回流、SVG Tooltip + 甘特条 / Canvas 精密交互、N+1 接口风暴性能盲审、异步契约+CLS、无内置编辑器真实页 L3 `devtools inject_css` 审美重构、SSO/Shadow MFA 门禁与 320ms 乐观 409 回滚 |
-| **外轨 1：REAL Bench 适配器（`agisdk`）** | [real-bench-adapter.mjs](../mcp/browser_task/benchmarks/adapters/real-bench-adapter.mjs) + [real_bench_aap_agent.py](../mcp/browser_task/benchmarks/adapters/real_bench_aap_agent.py) | 覆盖 11 个确定性 Web 应用克隆（`D1`），支持任务转换、Python `agisdk` 桥接运行及多试验结果回转标准协议报告 |
-| **外轨 2：WebArena-Verified 适配器（Hard 258）** | [webarena-verified-adapter.mjs](../mcp/browser_task/benchmarks/adapters/webarena-verified-adapter.mjs) | 覆盖权威 Hard 258 高难子集（`D1`），支持真实上游 `start_urls` 数组占位符替换、多试验 `agent_response.json` 导出与官方确定性判定回转合并 |
+| **外轨：REAL Bench 适配器（`agisdk`）** | [real-bench-adapter.mjs](../mcp/browser_task/benchmarks/adapters/real-bench-adapter.mjs) + [real_bench_aap_agent.py](../mcp/browser_task/benchmarks/adapters/real_bench_aap_agent.py) | 覆盖 11 个云端确定性 Web 应用克隆（`D1`），零本地 Docker，三端原生可跑，支持 Python `agisdk` 桥接运行及多试验结果回转标准协议报告 |
 | **Trace-to-Eval 脱敏反馈工具** | [trace-to-eval.mjs](../mcp/browser_task/benchmarks/trace-to-eval.mjs) | 读取线上失败 Trace，自动剥离真实域名/Query/邮箱/手机号/Token/密钥并归类通用原语，一键生成脱敏任务 JSON 草案与最小本地 HTML 固件骨架 |
 | **双轨报告聚合器** | [merge-reports.mjs](../mcp/browser_task/benchmarks/merge-reports.mjs) | 聚合内轨与外轨报告，重算统一五维分、可靠性与效率指标，并输出 JSON 与 Markdown 看板 |
 
@@ -139,7 +138,7 @@ node mcp/browser_task/benchmarks/run.mjs `
   --trials 3 --visual-fidelity high `
   --report .local/eval/frontend-work-k3.json
 
-# 2. 外轨 1：REAL Bench（需先 pip install agisdk && playwright install chromium）
+# 2. 外轨：REAL Bench（需先 pip install agisdk；云端托管靶场，零 Docker，Win/Mac/Linux 通用）
 python mcp/browser_task/benchmarks/adapters/real_bench_aap_agent.py --check
 python mcp/browser_task/benchmarks/adapters/real_bench_aap_agent.py `
   --suite-tier active-eval --trials 2 `
@@ -149,27 +148,14 @@ node mcp/browser_task/benchmarks/adapters/real-bench-adapter.mjs `
   --candidate deepseek-v4.1-flash --trials 2 `
   --out .local/eval/real-k2.json
 
-# 3. 外轨 2：WebArena-Verified（Hard 258）
-uvx webarena-verified subset-export --name webarena-verified-hard --output .local/eval/wa-hard.json
-node mcp/browser_task/benchmarks/adapters/webarena-verified-adapter.mjs `
-  --mode export-tasks --input .local/eval/wa-hard.json --site-map .local/eval/wa-sites.json `
-  --out .local/eval/wa-aap-tasks.json
-node mcp/browser_task/benchmarks/run.mjs `
-  --tasks .local/eval/wa-aap-tasks.json `
-  --trials 3 --report .local/eval/wa-aap-raw.json
-node mcp/browser_task/benchmarks/adapters/webarena-verified-adapter.mjs `
-  --mode export-responses --report .local/eval/wa-aap-raw.json --out-dir .local/eval/wa-logs
-# 对 wa-logs/trial_1..3 分别运行 uvx webarena-verified eval-tasks 后回转合并：
-node mcp/browser_task/benchmarks/adapters/webarena-verified-adapter.mjs `
-  --mode import-eval --eval .local/eval/wa-official-eval.json `
-  --report .local/eval/wa-aap-raw.json --out .local/eval/wa-k3.json
-
-# 4. 合并内轨 + 外轨生成最终双轨看板（JSON + Markdown）
+# 3. 合并内轨 + 外轨生成最终双轨看板（JSON + Markdown）
 node mcp/browser_task/benchmarks/merge-reports.mjs `
-  --inputs .local/eval/frontend-work-k3.json,.local/eval/real-k2.json,.local/eval/wa-k3.json `
+  --inputs .local/eval/frontend-work-k3.json,.local/eval/real-k2.json `
   --out .local/eval/leaderboard.json `
   --markdown .local/eval/leaderboard.md
 ```
+
+> 注：重型本地容器基准（如 33+ GB `linux/amd64`-only Docker 镜像的 WebArena-Verified）仅用于一次性专项压测与通用能力沉淀，已完成全量消费与底座升级并由轻量单测 + Core 65 / `frontendQa` 回归集承接守门，不再随仓保留重型题库与容器脚本。
 
 ---
 

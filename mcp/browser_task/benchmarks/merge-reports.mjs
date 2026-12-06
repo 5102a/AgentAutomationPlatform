@@ -2,15 +2,15 @@
 /**
  * AAP Browser Use 双轨总榜聚合器（Merge Reports）。
  *
- * 将不同题库产出的标准 AAP 评测报告 JSON（如内轨 frontend-work-bench、外轨 REAL Bench、
- * 外轨 WebArena-Verified Hard、及原有 65 题执行回归集）按 (candidate, driver) 聚合，
+ * 将不同题库产出的标准 AAP 评测报告 JSON（如内轨 frontend-work-bench / frontend-qa、外轨 REAL Bench、
+ * 及原有 65 题执行回归集）按 (candidate, driver) 聚合，
  * 重新按正式评测协议计算统一的五维能力分、三联可靠性（pass@1 / pass@k / pass^k / flakinessGap）、
  * 准入硬门禁（安全合规 + 洁净页误报）与双奖杯（Capability SOTA & Best Pareto），
  * 并可输出机器可读 JSON 与中文 Markdown 横评报告。
  *
  * 用法：
  *   node mcp/browser_task/benchmarks/merge-reports.mjs \
- *     --inputs .local/eval/fw.json,.local/eval/real.json,.local/eval/wa.json \
+ *     --inputs .local/eval/fw.json,.local/eval/real.json \
  *     --out .local/eval/merged-leaderboard.json \
  *     --markdown .local/eval/merged-leaderboard.md
  */

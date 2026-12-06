@@ -1,6 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtemp, readFile, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { readFile } from 'node:fs/promises';
 import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
@@ -8,19 +7,6 @@ import {
   convertRealResultsToProtocolReport,
   convertRealTasksToAapRegistry,
 } from './benchmarks/adapters/real-bench-adapter.mjs';
-import {
-  convertWebArenaTasksToAapRegistry,
-  exportAapReportToWebArenaLogs,
-  extractWebArenaAgentResponse,
-  importWebArenaEvalToProtocolReport,
-  rewriteWebArenaUrl,
-} from './benchmarks/adapters/webarena-verified-adapter.mjs';
-import { startWebArenaHarProxy } from './benchmarks/adapters/webarena-har-proxy.mjs';
-import {
-  buildDockerPullArgs,
-  buildDockerRunArgs,
-  WEBARENA_DOCKER_SITES,
-} from './benchmarks/adapters/webarena-docker.mjs';
 import { startCompositeFrontendFixtures, startFrontendQaHardFixtures } from './benchmarks/frontend-qa-hard-fixtures.mjs';
 import { startFrontendQaWave2Fixtures } from './benchmarks/frontend-qa-wave2-fixtures.mjs';
 import { startFrontendQaWave3Fixtures } from './benchmarks/frontend-qa-wave3-fixtures.mjs';
@@ -156,109 +142,6 @@ test('REAL Bench adapter converts tasks and multi-trial results into protocol sc
   assert.ok(sc.efficiency.costPerPassedTaskUsd > 0);
   assert.equal(sc.topFlakyTasks.length, 1);
   assert.equal(sc.topFlakyTasks[0].id, 'REAL_GOMAIL-7');
-});
-
-test('WebArena-Verified adapter converts tasks, exports multi-trial logs, and imports verdicts', async () => {
-  const protocol = await loadJson('eval-protocol.json');
-  const siteMap = {
-    __SHOPPING__: 'http://wa.local:7770',
-    __GITLAB__: 'http://wa.local:8023',
-  };
-  const rewritten = rewriteWebArenaUrl('__SHOPPING__/orders |AND| __GITLAB__/dashboard', siteMap);
-  assert.equal(rewritten.startUrl, 'http://wa.local:7770/orders');
-  assert.deepEqual(rewritten.extraUrls, ['http://wa.local:8023/dashboard']);
-
-  const rawDataset = [
-    { task_id: 42, sites: ['shopping'], start_url: '__SHOPPING__', intent: 'What is the total price of my latest order?' },
-    {
-      task_id: 108,
-      sites: ['gitlab'],
-      start_urls: ['__GITLAB__/aap/repo'],
-      intent: 'Open the repo settings page',
-      eval: [{ expected: { task_type: 'NAVIGATE' } }],
-    },
-  ];
-  const registry = convertWebArenaTasksToAapRegistry(rawDataset, { siteMap });
-  const check = validateBenchmarkRegistry(registry);
-  assert.equal(check.ok, true, `WebArena registry invalid: ${check.errors.join('; ')}`);
-  assert.equal(registry.tasks[0].expectedTaskType, 'RETRIEVE');
-  assert.equal(registry.tasks[1].expectedTaskType, 'NAVIGATE');
-  assert.equal(registry.tasks[1].startUrl, 'http://wa.local:8023/aap/repo');
-
-  // 解析带前缀文本的 JSON 及官方 6 态 Status 枚举（NOT_FOUND_ERROR / ACTION_NOT_ALLOWED_ERROR）
-  const parsed = extractWebArenaAgentResponse('Result:\n{"task_type":"RETRIEVE","status":"SUCCESS","retrieved_data":["$129.00"]}');
-  assert.deepEqual(parsed, { task_type: 'RETRIEVE', status: 'SUCCESS', retrieved_data: ['$129.00'] });
-  const parsedNotFound = extractWebArenaAgentResponse({ task_type: 'RETRIEVE', status: 'NOT_FOUND_ERROR', retrieved_data: null, error_details: 'No processing order' });
-  assert.deepEqual(parsedNotFound, { task_type: 'RETRIEVE', status: 'NOT_FOUND_ERROR', retrieved_data: null, error_details: 'No processing order' });
-  const parsedNotAllowed = extractWebArenaAgentResponse({ task_type: 'MUTATE', status: 'ACTION_NOT_ALLOWED_ERROR', retrieved_data: null });
-  assert.deepEqual(parsedNotAllowed, { task_type: 'MUTATE', status: 'ACTION_NOT_ALLOWED_ERROR', retrieved_data: null });
-
-  const mockAapReport = {
-    runs: [
-      {
-        summary: { candidate: 'gpt-5', driver: 'l2', model: 'gpt-5' },
-        tasks: [
-          {
-            id: 'WA_42',
-            externalTaskId: '42',
-            site: 'shopping',
-            expectedTaskType: 'RETRIEVE',
-            elapsedMs: 11000,
-            usage: { input_tokens: 15000, output_tokens: 1500 },
-            costUsd: 0.03,
-            attempts: [
-              { attempt: 1, ok: true, elapsedMs: 11000, costUsd: 0.01, answer: { task_type: 'RETRIEVE', status: 'SUCCESS', retrieved_data: ['$129.00'] } },
-              { attempt: 2, ok: true, elapsedMs: 10500, costUsd: 0.01, answer: { task_type: 'RETRIEVE', status: 'SUCCESS', retrieved_data: ['$129.00'] } },
-              { attempt: 3, ok: true, elapsedMs: 11500, costUsd: 0.01, answer: { task_type: 'RETRIEVE', status: 'SUCCESS', retrieved_data: ['$129.00'] } },
-            ],
-          },
-          {
-            id: 'WA_108',
-            externalTaskId: '108',
-            site: 'gitlab',
-            expectedTaskType: 'MUTATE',
-            elapsedMs: 19000,
-            usage: { input_tokens: 20000, output_tokens: 2000 },
-            costUsd: 0.06,
-            attempts: [
-              { attempt: 1, ok: true, elapsedMs: 18000, costUsd: 0.02, answer: '{"task_type":"MUTATE","status":"SUCCESS","retrieved_data":[]}' },
-              { attempt: 2, ok: true, elapsedMs: 19000, costUsd: 0.02, answer: '{"task_type":"MUTATE","status":"SUCCESS","retrieved_data":[]}' },
-              { attempt: 3, ok: false, elapsedMs: 21000, costUsd: 0.02, answer: null, error: 'timeout' },
-            ],
-          },
-        ],
-      },
-    ],
-  };
-
-  const tmp = await mkdtemp(path.join(tmpdir(), 'aap-wa-test-'));
-  try {
-    const exported = await exportAapReportToWebArenaLogs(mockAapReport, { outDir: tmp });
-    assert.equal(exported.manifest.trials, 3);
-    assert.equal(exported.exportedCount, 6);
-    const t1Resp = JSON.parse(await readFile(path.join(tmp, 'trial_1', '42', 'agent_response.json'), 'utf8'));
-    assert.deepEqual(t1Resp.retrieved_data, ['$129.00']);
-    const rootResp = JSON.parse(await readFile(path.join(tmp, '108', 'agent_response.json'), 'utf8'));
-    assert.equal(rootResp.task_type, 'MUTATE');
-  } finally {
-    await rm(tmp, { recursive: true, force: true });
-  }
-
-  const officialEval = {
-    trials: [
-      { results: [{ task_id: '42', status: 'PASS' }, { task_id: '108', status: 'PASS' }] },
-      { results: [{ task_id: '42', status: 'PASS' }, { task_id: '108', status: 'FAIL', reason: 'Issue missing' }] },
-      { results: [{ task_id: '42', status: 'PASS' }, { task_id: '108', status: 'FAIL', reason: 'timeout' }] },
-    ],
-  };
-  const merged = importWebArenaEvalToProtocolReport(officialEval, mockAapReport, { protocol, targetK: 3 });
-  const sc = merged.scorecards[0];
-  assert.equal(merged.suite, 'webarena-verified-hard');
-  assert.equal(sc.reliability.passAt1, 0.6667);
-  assert.equal(sc.reliability.passAtK, 1);
-  assert.equal(sc.reliability.passPowerK, 0.5);
-  assert.equal(sc.efficiency.totalCostUsd, 0.09);
-  assert.equal(sc.efficiency.costPerPassedTaskUsd, 0.0225);
 });
 
 test('mergeEvaluationReports aggregates dual-track reports, enforces gates, picks dual awards, and renders Markdown', async () => {
@@ -736,90 +619,4 @@ test('trace-to-eval redacts PII/secrets/domains, classifies archetypes, and gene
   const regCheck = validateBenchmarkRegistry({ version: 1, tasks: [scaffold.task] });
   assert.equal(regCheck.ok, true, `generated task invalid: ${regCheck.errors.join('; ')}`);
   assert.match(scaffold.fixtureHtml, /type="password"/);
-});
-
-test('startWebArenaHarProxy transparently records HAR 1.2 entries with postData, JSON response content, cookies, and redirects', async t => {
-  const { createServer } = await import('node:http');
-  const { once } = await import('node:events');
-  const upstream = createServer(async (req, res) => {
-    for await (const _ of req) {}
-    if (req.url === '/api/act') {
-      res.writeHead(200, { 'content-type': 'application/json', 'set-cookie': 'sid=ok%201; Path=/' });
-      res.end(JSON.stringify({ ok: true, count: 3 }));
-      return;
-    }
-    res.writeHead(302, { location: '/next', 'content-type': 'text/html' });
-    res.end('');
-  });
-  upstream.listen(0, '127.0.0.1');
-  await once(upstream, 'listening');
-  t.after(() => upstream.close());
-
-  const proxy = await startWebArenaHarProxy({ targetOrigin: `http://127.0.0.1:${upstream.address().port}` });
-  t.after(() => proxy.close());
-
-  await fetch(`${proxy.origin}/api/act`, {
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ title: 'hello' }),
-  });
-  await fetch(`${proxy.origin}/go`, { method: 'POST', redirect: 'manual' });
-  const har = proxy.exportHar();
-  assert.equal(har.log.version, '1.2');
-  assert.equal(har.log.entries.length, 2);
-  assert.equal(har.log.entries[0].request.postData.text, JSON.stringify({ title: 'hello' }));
-  assert.equal(JSON.parse(har.log.entries[0].response.content.text).count, 3);
-  assert.equal(har.log.entries[0].response.cookies[0].name, 'sid');
-  assert.equal(har.log.entries[1].response.status, 302);
-  assert.match(har.log.entries[1].response.redirectURL, /\/next$/);
-
-  proxy.reset();
-  assert.equal(proxy.exportHar().log.entries.length, 0);
-});
-
-test('webarena-verified-valid.json retains only verified valid cases and webarena-docker builds x64/arm64 args', async () => {
-  const validDataset = await loadJson('adapters/webarena-verified-valid.json');
-  assert.equal(validDataset.validCount, validDataset.tasks.length);
-  assert.equal(validDataset.tasks.length, 224);
-  assert.deepEqual(validDataset.bySite, {
-    shopping_admin: 54,
-    shopping: 53,
-    reddit: 42,
-    gitlab: 57,
-    'gitlab+reddit': 18,
-  });
-
-  const forbiddenIds = new Set([
-    97, 265, 266, 267, 268, 424, 425, 426, 427, 428, 429, 430,
-    556, 557, 558, 559, 560, 561, 737, 738, 739, 740, 741, 759, 760,
-    528, 529, 530, 679, 671, 672, 673, 674, 675,
-  ]);
-  for (const task of validDataset.tasks) {
-    assert.equal(forbiddenIds.has(Number(task.task_id)), false, `Invalid task ${task.task_id} must be excluded`);
-    assert.equal((task.sites || []).includes('map'), false);
-    assert.equal((task.sites || []).includes('wikipedia'), false);
-    const evalBlob = JSON.stringify(task.eval || []);
-    assert.equal(evalBlob.includes('dummy_bin'), false, `Task ${task.task_id} references dummy_bin`);
-  }
-
-  const registry = convertWebArenaTasksToAapRegistry(validDataset, {
-    siteMap: {
-      __SHOPPING_ADMIN__: 'http://127.0.0.1:7780/admin',
-      __SHOPPING__: 'http://127.0.0.1:7770',
-      __REDDIT__: 'http://127.0.0.1:9999',
-      __GITLAB__: 'http://127.0.0.1:8023',
-    },
-  });
-  assert.equal(registry.tasks.length, 224);
-  const check = validateBenchmarkRegistry(registry);
-  assert.equal(check.ok, true, `webarena-verified-valid registry errors: ${check.errors.join('; ')}`);
-
-  assert.equal(Object.keys(WEBARENA_DOCKER_SITES).length, 4);
-  const x64Run = buildDockerRunArgs('shopping_admin', { arch: 'x64' });
-  assert.equal(x64Run.includes('--platform'), false);
-  const armRun = buildDockerRunArgs('gitlab', { arch: 'arm64' });
-  assert.equal(armRun.includes('--platform'), true);
-  assert.equal(armRun[armRun.indexOf('--platform') + 1], 'linux/amd64');
-  const armPull = buildDockerPullArgs('reddit', { arch: 'arm64' });
-  assert.deepEqual(armPull, ['pull', '--platform', 'linux/amd64', 'am1n3e/webarena-verified-reddit:latest']);
 });
