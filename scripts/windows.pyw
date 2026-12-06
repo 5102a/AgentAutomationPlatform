@@ -243,7 +243,7 @@ if len(sys.argv) > 1 and sys.argv[1] == "tree-argv":
                     job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits),
                     ctypes.sizeof(limits)):
                 fail("tree-argv could not configure the job object")
-            stdin_device = open(os.devnull, "rb")
+            stdin_device = open(os.devnull, "r+b")
             os.set_inheritable(stdin_device.fileno(), True)
             startup = _StartupInfo()
             startup.cb = ctypes.sizeof(_StartupInfo)

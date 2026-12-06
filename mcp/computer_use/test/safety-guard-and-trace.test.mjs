@@ -1,10 +1,14 @@
 import assert from 'node:assert/strict';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { runDesktopAgentTask } from '../agent-loop.mjs';
 import { HelperClient } from '../helper-client.mjs';
 import { getDesktopPlatformCapabilities, loadComputerConfig, resolveHelperCommand } from '../platform.mjs';
+import { buildDesktopSystemPrompt } from '../tools-schema.mjs';
 import {
   checkFocusScope,
   checkSensitiveWindow,
@@ -277,5 +281,98 @@ setInterval(() => {}, 10_000);
     await closePromise;
   } finally {
     await client.close().catch(() => {});
+  }
+});
+
+test('Wave 3 corner-case audit: background=false auto-focuses targetApp before physical SendInput & macOS filters Windows-only tools', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-cu-wave3-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. Prompt omits Windows-only creative/game primitives on darwin
+  const macPrompt = buildDesktopSystemPrompt({ platform: 'darwin' });
+  const winPrompt = buildDesktopSystemPrompt({ platform: 'win32' });
+  assert.equal(macPrompt.includes('drag_path'), false);
+  assert.equal(winPrompt.includes('drag_path'), true);
+
+  // 2. background=false with targetApp open in background MUST focus targetApp before physical click (not inject into user foreground)
+  const seenToolNames = [];
+  let turn = 0;
+  const server = createServer((req, res) => {
+    const chunks = [];
+    req.on('data', c => chunks.push(c));
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
+      if (turn === 0) {
+        seenToolNames.push(...(body.tools || []).map(tool => tool.name));
+      }
+      turn += 1;
+      const content = turn === 1
+        ? [{ type: 'tool_use', id: 'tu_1', name: 'click', input: { x: 500, y: 500 } }]
+        : [{ type: 'tool_use', id: 'tu_2', name: 'finish', input: { completed: true, answer: 'clicked target' } }];
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ id: `m_${turn}`, type: 'message', role: 'assistant', content, stop_reason: 'tool_use', usage: { input_tokens: 10, output_tokens: 10 } }));
+    });
+  });
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => server.close());
+  const port = server.address().port;
+
+  let focusedApp = 'Terminal';
+  let focusedWindowId = 10;
+  const actions = [];
+  const fakeHelper = {
+    onEvent: () => () => {},
+    async call(method, params) {
+      if (method === 'list_windows') {
+        return {
+          platform: 'darwin',
+          displays: [{ id: 1, isMain: true, bounds: { x: 0, y: 0, width: 1280, height: 800 } }],
+          focusedApp,
+          focusedWindowId,
+          focusedPid: focusedWindowId === 10 ? 100 : 200,
+          cursor: { x: 100, y: 100 },
+          windows: [
+            { windowId: 10, pid: 100, appName: 'Terminal', title: 'zsh', bounds: { x: 0, y: 0, width: 800, height: 600 }, focused: focusedWindowId === 10, sensitive: false },
+            { windowId: 20, pid: 200, appName: 'Notes', title: 'Memo', bounds: { x: 100, y: 100, width: 600, height: 500 }, focused: focusedWindowId === 20, sensitive: false },
+          ],
+        };
+      }
+      if (method === 'capture') {
+        return { mode: 'window', imageWidth: 600, imageHeight: 500, logicalBounds: { x: 100, y: 100, width: 600, height: 500 }, base64: 'AA==', mimeType: 'image/jpeg', path: path.join(dir, 'cap.jpg') };
+      }
+      if (method === 'accessibility_tree') {
+        return { pid: 200, windowBounds: { x: 100, y: 100, width: 600, height: 500 }, elements: [] };
+      }
+      if (method === 'perform_action') {
+        actions.push(params.action);
+        if (params.action === 'focus_app') {
+          focusedApp = 'Notes';
+          focusedWindowId = 20;
+        }
+        return { ok: true, cursor: { x: 400, y: 350 } };
+      }
+      return {};
+    },
+  };
+
+  const trace = await createDesktopTrace(dir, { tool: 'desktop_task' });
+  const result = await runDesktopAgentTask({
+    helper: fakeHelper,
+    config: { gatewayUrl: `http://127.0.0.1:${port}`, model: 'test-model', screenshotRoot: dir, stateDir: dir },
+    authToken: 'test',
+    trace,
+    goal: 'Click center of Notes',
+    targetApp: 'Notes',
+    background: false,
+    showIndicator: false,
+    maxSteps: 4,
+    timeoutMs: 15_000,
+  });
+  assert.equal(result.completed, true);
+  assert.equal(actions[0], 'focus_app', 'physical click must focus background targetApp before SendInput/CGEvent');
+  assert.equal(actions[1], 'click');
+  for (const winOnly of ['drag_path', 'mouse_move_relative', 'key_hold', 'show_desktop']) {
+    assert.equal(seenToolNames.includes(winOnly), false, `macOS tool list must exclude Windows-only tool ${winOnly}`);
   }
 });

@@ -13,7 +13,7 @@ import {
   stripMockRoutesForExtension,
 } from './mock-routes.mjs';
 import { nativeFiles, readChromeProfileNames, readState, writeState } from './stagehand-native-state.mjs';
-import { recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
+import { planTabRecovery, recreatedTabError, runTabRecovery } from './stagehand-native-recovery.mjs';
 import { createHeavyCommandGate, resolveHeavyConcurrency } from './stagehand-heavy-gate.mjs';
 import { deliverDownloadedFile } from './stagehand-download-delivery.mjs';
 import { classifyNetworkSideEffect } from './web-dry-run.mjs';
@@ -491,7 +491,12 @@ async function handleNative(message) {
     task.detached = true;
     task.detachReason = typeof message.reason === 'string' ? message.reason : 'unknown';
     task.cleanupUnverified = message.cleanupUnverified === true;
-    sendCdp(task, { method: 'Target.detachedFromTarget', params: { targetId: task.target?.targetId, sessionId: task.session } });
+    // 若仍满足原地自愈条件，不提前向 Stagehand WebSocket 发 Target.detachedFromTarget 避免其永久删除 session；
+    // 仅当任务正在收尾或已达最大自愈次数时才立即通知对端摘除。
+    if (!planTabRecovery(task) && !task.notifiedDetached) {
+      task.notifiedDetached = true;
+      sendCdp(task, { method: 'Target.detachedFromTarget', params: { targetId: task.target?.targetId, sessionId: task.session } });
+    }
   }
 }
 
@@ -717,6 +722,10 @@ async function cdp(task, { method, params, sessionId }) {
   if (task.detached || task.finish) {
     const healed = await recoverTaskTab(task);
     if (healed) throw recreatedTabError('The task tab was recreated after it was detached; the previous page document is gone.');
+    if (!task.notifiedDetached) {
+      task.notifiedDetached = true;
+      sendCdp(task, { method: 'Target.detachedFromTarget', params: { targetId: task.target?.targetId, sessionId: task.session } });
+    }
     throw extensionError('The task tab is no longer connected.' + (task.detachReason ? ` (${task.detachReason})` : ''), {
       retryable: false, code: 'TASK_TAB_DETACHED', reason: task.detachReason,
     });
@@ -779,6 +788,9 @@ async function recoverTaskTab(task) {
         foreground: Boolean(task.foreground),
         ...(task.dialogPolicy && { dialogPolicy: task.dialogPolicy }),
         ...(task.downloadDir && { downloadDir: task.downloadDir }),
+        ...(task.laneHeaders && { laneHeaders: task.laneHeaders }),
+        ...(task.laneUrlPrefixes && { laneUrlPrefixes: task.laneUrlPrefixes }),
+        ...(task.extensionMockRoutes && { mockRoutes: task.extensionMockRoutes }),
       });
       task.networkEnabled = opened?.networkObserved === true;
       task.unmonitoredChildTabs?.clear();
@@ -788,8 +800,11 @@ async function recoverTaskTab(task) {
     onState: async target => {
       task.target = target;
       task.detached = false;
+      task.notifiedDetached = false;
       task.detachReason = undefined;
       task.cleanupUnverified = false;
+      await extension('command', task.id, { method: 'Runtime.disable' }).catch(() => {});
+      await extension('command', task.id, { method: 'Runtime.enable' }).catch(() => {});
       if (!task.timer) {
         task.timer = setTimeout(() => void closeTask(task, false), 20000);
         task.timer.unref();
@@ -935,6 +950,11 @@ const server = createServer(async (req, res) => {
         session: randomUUID(),
         key: randomBytes(32).toString('hex'),
         lane: Boolean(laneHeaders),
+        ...(laneHeaders ? { laneHeaders } : {}),
+        ...(laneUrlPrefixes ? { laneUrlPrefixes } : {}),
+        ...(extensionMockRoutes ? { extensionMockRoutes } : {}),
+        ...(dialogPolicy ? { dialogPolicy } : {}),
+        ...(downloadDir ? { downloadDir } : {}),
         foreground,
         networkEnabled: false,
         unmonitoredChildTabs: new Set(),

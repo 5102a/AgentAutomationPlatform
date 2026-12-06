@@ -6,7 +6,7 @@ import { createHash } from 'node:crypto';
 import { createReadStream } from 'node:fs';
 import { cp, lstat, mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import { extensionIdFromManifestKey } from '../mcp/browser_task/stagehand-native-state.mjs';
@@ -94,20 +94,22 @@ async function discoverMcpPackages(root) {
   return results.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function shouldIncludeMcpPath(src) {
-  const normalized = src.replaceAll('\\', '/');
-  if (/(?:^|\/)node_modules(?:\/|$)/.test(normalized)) return false;
-  if (/(?:^|\/)bin(?:\/|$)/.test(normalized)) return false;
-  if (/(?:^|\/)target(?:\/|$)/.test(normalized)) return false;
-  if (/(?:^|\/)test(?:\/|$)/.test(normalized)) return false;
-  if (/(?:^|\/)benchmarks(?:\/|$)/.test(normalized)) return false;
-  if (/\.test\.[cm]?js$/.test(normalized)) return false;
+function shouldIncludeMcpPath(src, rootDir = DEFAULT_ROOT) {
+  const rel = relative(rootDir, src).replaceAll('\\', '/');
+  if (!rel || rel === '.') return true;
+  if (/(?:^|\/)node_modules(?:\/|$)/.test(rel)) return false;
+  if (/(?:^|\/)bin(?:\/|$)/.test(rel)) return false;
+  if (/(?:^|\/)target(?:\/|$)/.test(rel)) return false;
+  if (/(?:^|\/)test(?:\/|$)/.test(rel)) return false;
+  if (/(?:^|\/)benchmarks(?:\/|$)/.test(rel)) return false;
+  if (/\.test\.[cm]?js$/.test(rel)) return false;
   return true;
 }
 
-function shouldIncludeExtensionPath(src) {
-  const normalized = src.replaceAll('\\', '/');
-  if (/\.test\.[cm]?js$/.test(normalized)) return false;
+function shouldIncludeExtensionPath(src, rootDir = DEFAULT_ROOT) {
+  const rel = relative(rootDir, src).replaceAll('\\', '/');
+  if (!rel || rel === '.') return true;
+  if (/\.test\.[cm]?js$/.test(rel)) return false;
   return true;
 }
 
@@ -132,6 +134,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
   const stageBase = await mkdtemp(join(tmpdir(), 'aap-bundle-'));
 
   try {
+    const mcpFilter = src => shouldIncludeMcpPath(src, resolvedRoot);
     // 1. 打包独立 CLI 平台包（含零依赖 mcp/shared 共享底座；显式 --only 排除 cli 时跳过以支持秒级热切）
     let platformAsset = '';
     let platformMeta = { bytes: 0, sha256: '' };
@@ -145,7 +148,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
         }
         const to = join(platformStage, rel);
         await mkdir(dirname(to), { recursive: true });
-        await cp(from, to, { recursive: true, dereference: false, filter: shouldIncludeMcpPath });
+        await cp(from, to, { recursive: true, dereference: false, filter: mcpFilter });
       }
       platformAsset = `aap-platform-${cliVersion}.tar.gz`;
       platformMeta = await createTarGz(platformStage, join(resolvedOut, platformAsset));
@@ -162,12 +165,12 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
         if (!await pathExists(from)) continue;
         const to = join(mcpStage, shared);
         await mkdir(dirname(to), { recursive: true });
-        await cp(from, to, { recursive: true, dereference: false, filter: shouldIncludeMcpPath });
+        await cp(from, to, { recursive: true, dereference: false, filter: mcpFilter });
       }
       await cp(
         join(resolvedRoot, 'mcp', item.dir),
         join(mcpStage, 'mcp', item.dir),
-        { recursive: true, dereference: false, filter: shouldIncludeMcpPath },
+        { recursive: true, dereference: false, filter: mcpFilter },
       );
       const asset = `aap-mcp-${item.name}-${item.version}.tar.gz`;
       const meta = await createTarGz(mcpStage, join(resolvedOut, asset));
@@ -191,7 +194,7 @@ export async function packBundle({ root = DEFAULT_ROOT, outDir, releaseTag, gitS
     const extensionId = extensionIdFromManifestKey(extManifest.key);
     const extStage = join(stageBase, 'extension-stagehand');
     await mkdir(extStage, { recursive: true });
-    await cp(extDir, extStage, { recursive: true, dereference: false, filter: shouldIncludeExtensionPath });
+    await cp(extDir, extStage, { recursive: true, dereference: false, filter: src => shouldIncludeExtensionPath(src, resolvedRoot) });
     const extAsset = `aap-extension-stagehand-${extVersion}.tar.gz`;
     const extMeta = await createTarGz(extStage, join(resolvedOut, extAsset));
 

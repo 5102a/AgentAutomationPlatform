@@ -207,7 +207,7 @@ export async function encodeFrameSequence({
   if ((targetFormat === 'mp4' || targetFormat === 'webm') && !ffmpeg) {
     targetFormat = 'html';
   }
-  const outPath = path.join(outDir, `${baseName}.${targetFormat}`);
+  let outPath = path.join(outDir, `${baseName}.${targetFormat}`);
   const vfrFlag = targetFormat === 'html' ? [] : await resolveVfrFlag(ffmpeg);
 
   try {
@@ -227,14 +227,14 @@ export async function encodeFrameSequence({
       await writeFile(listPath, concatLines.join('\n') + '\n', 'utf8');
 
       const buildArgs = flag => (targetFormat === 'webm'
-        ? ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libvpx-vp9', '-crf', crfVp9, '-b:v', '0', '-pix_fmt', 'yuv420p', outPath]
-        : ['-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', crfH264, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath]);
+        ? ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libvpx-vp9', '-crf', crfVp9, '-b:v', '0', '-pix_fmt', 'yuv420p', outPath]
+        : ['-hide_banner', '-loglevel', 'error', '-y', '-f', 'concat', '-safe', '0', '-i', listPath, '-vf', vfFilter, ...flag, '-c:v', 'libx264', '-preset', 'veryfast', '-crf', crfH264, '-pix_fmt', 'yuv420p', '-movflags', '+faststart', outPath]);
 
       const alternatives = vfrFlag[0] === '-fps_mode' ? [vfrFlag, ['-vsync', 'vfr']] : [vfrFlag, ['-fps_mode', 'vfr']];
       let encodeError = null;
       for (const flag of alternatives) {
         try {
-          await execFileAsync(ffmpeg, buildArgs(flag), { timeout: timeoutMs, windowsHide: true });
+          await execFileAsync(ffmpeg, buildArgs(flag), { timeout: timeoutMs, windowsHide: true, maxBuffer: 10 * 1024 * 1024 });
           encodeError = null;
           break;
         } catch (err) {
@@ -243,7 +243,16 @@ export async function encodeFrameSequence({
           if (!/Unrecognized option|Option not found|option .* not found/i.test(detail)) break;
         }
       }
-      if (encodeError) throw encodeError;
+      if (encodeError) {
+        await rm(outPath, { force: true }).catch(() => {});
+        if (format === 'auto') {
+          targetFormat = 'html';
+          outPath = path.join(outDir, `${baseName}.html`);
+          await writeHtmlReplay(timed, outPath, htmlTitle);
+        } else {
+          throw encodeError;
+        }
+      }
     }
     const info = await stat(outPath);
     return {

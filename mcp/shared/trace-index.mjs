@@ -42,27 +42,40 @@ export async function readTailJsonlEntries(filePath, {
   maxTailBytes = DEFAULT_MAX_TAIL_BYTES,
   filter = () => true,
 } = {}) {
-  let fileSize;
-  try {
-    const info = await stat(filePath);
-    fileSize = info.size;
-  } catch (err) {
-    if (err?.code === 'ENOENT') return { total: 0, entries: [] };
-    throw err;
-  }
-  if (fileSize === 0) return { total: 0, entries: [] };
+  let raw = '';
+  let startOffset = 0;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let fileSize;
+    try {
+      const info = await stat(filePath);
+      fileSize = info.size;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return { total: 0, entries: [] };
+      throw err;
+    }
+    if (fileSize === 0) return { total: 0, entries: [] };
 
-  const bytesToRead = Math.min(fileSize, maxTailBytes);
-  const startOffset = fileSize - bytesToRead;
-  const buf = Buffer.allocUnsafe(bytesToRead);
-  const handle = await open(filePath, 'r');
-  try {
-    await handle.read(buf, 0, bytesToRead, startOffset);
-  } finally {
-    await handle.close();
+    const bytesToRead = Math.min(fileSize, maxTailBytes);
+    startOffset = fileSize - bytesToRead;
+    const buf = Buffer.alloc(bytesToRead);
+    const handle = await open(filePath, 'r');
+    let totalRead = 0;
+    try {
+      while (totalRead < bytesToRead) {
+        const { bytesRead } = await handle.read(buf, totalRead, bytesToRead - totalRead, startOffset + totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+      }
+    } finally {
+      await handle.close();
+    }
+    // 文件在 stat 与 read 之间被并发轮转截断时重试一次，避免返回空结果或读取脏堆内存
+    if (totalRead === 0 && startOffset > 0 && attempt === 0) {
+      continue;
+    }
+    raw = buf.subarray(0, totalRead).toString('utf8');
+    break;
   }
-
-  let raw = buf.toString('utf8');
   // 若从文件中间开始读，丢弃首行可能截断的不完整 JSON 片段
   if (startOffset > 0) {
     const firstNl = raw.indexOf('\n');

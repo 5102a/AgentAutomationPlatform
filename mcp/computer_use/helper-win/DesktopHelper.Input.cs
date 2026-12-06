@@ -63,6 +63,7 @@ namespace AapDesktopHelper
                         double ex = RequireDouble(p, "endX");
                         double ey = RequireDouble(p, "endY");
                         int duration = Math.Max(80, Math.Min(5000, GetInt(p, "durationMs", 250)));
+                        ResetActionInterruptIfOpen();
                         MoveMouseAbsolute(x, y);
                         SendMouseButton(MOUSEEVENTF_LEFTDOWN);
                         try
@@ -70,14 +71,15 @@ namespace AapDesktopHelper
                             int steps = Math.Max(8, duration / 16);
                             for (int i = 1; i <= steps; i++)
                             {
+                                if (ActionInterrupt.IsSet) break;
                                 double t = (double)i / steps;
                                 MoveMouseAbsolute(x + (ex - x) * t, y + (ey - y) * t);
-                                Thread.Sleep(Math.Max(5, duration / steps));
+                                if (ActionInterrupt.Wait(Math.Max(5, duration / steps))) break;
                             }
                         }
                         finally
                         {
-                            SendMouseButton(MOUSEEVENTF_LEFTUP);
+                            try { SendMouseButton(MOUSEEVENTF_LEFTUP); } catch { }
                         }
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
                         break;
@@ -321,27 +323,30 @@ namespace AapDesktopHelper
                         int segCount = pts.Count - 1;
                         int segDuration = Math.Max(12, totalDuration / segCount);
 
+                        ResetActionInterruptIfOpen();
                         MoveMouseAbsolute(pts[0].X, pts[0].Y);
-                        Thread.Sleep(15);
+                        if (ActionInterrupt.Wait(15)) break;
                         SendMouseButton(downFlag);
                         try
                         {
-                            for (int s = 0; s < segCount; s++)
+                            bool aborted = false;
+                            for (int s = 0; s < segCount && !aborted; s++)
                             {
                                 var a = pts[s];
                                 var b = pts[s + 1];
                                 int subSteps = Math.Max(2, segDuration / 12);
                                 for (int i = 1; i <= subSteps; i++)
                                 {
+                                    if (ActionInterrupt.IsSet) { aborted = true; break; }
                                     double t = (double)i / subSteps;
                                     MoveMouseAbsolute(a.X + (b.X - a.X) * t, a.Y + (b.Y - a.Y) * t);
-                                    Thread.Sleep(Math.Max(4, segDuration / subSteps));
+                                    if (ActionInterrupt.Wait(Math.Max(4, segDuration / subSteps))) { aborted = true; break; }
                                 }
                             }
                         }
                         finally
                         {
-                            SendMouseButton(upFlag);
+                            try { SendMouseButton(upFlag); } catch { }
                         }
                         if (restoreCursor) MoveMouseAbsolute(prevCursor.X, prevCursor.Y);
                         note = "points:" + pts.Count;
@@ -369,19 +374,26 @@ namespace AapDesktopHelper
                         if (string.IsNullOrEmpty(key)) throw new HelperException("INVALID_PARAMS", "key_hold requires key.");
                         int holdMs = Math.Max(40, Math.Min(10000, GetInt(p, "durationMs", 500)));
                         bool scan = GetBool(p, "useScanCode", false);
+                        ResetActionInterruptIfOpen();
                         ushort vk = MapVirtualKey(key);
                         SendKeyEvent(vk, false, scan);
-                        try { Thread.Sleep(holdMs); }
-                        finally { SendKeyEvent(vk, true, scan); }
+                        try { ActionInterrupt.Wait(holdMs); }
+                        finally { try { SendKeyEvent(vk, true, scan); } catch { } }
                         note = "held:" + holdMs + "ms";
                         break;
                     }
                 case "show_desktop":
                     {
                         SendKeyEvent(0x5B, false, false); // LWIN
-                        SendKeyEvent(0x44, false, false); // D
-                        SendKeyEvent(0x44, true, false);
-                        SendKeyEvent(0x5B, true, false);
+                        try
+                        {
+                            SendKeyEvent(0x44, false, false); // D
+                        }
+                        finally
+                        {
+                            try { SendKeyEvent(0x44, true, false); } catch { }
+                            try { SendKeyEvent(0x5B, true, false); } catch { }
+                        }
                         Thread.Sleep(180);
                         note = "show_desktop";
                         break;
@@ -707,14 +719,24 @@ namespace AapDesktopHelper
 
         private static void DispatchSendInput(INPUT[] inputs)
         {
+            if (inputs == null || inputs.Length == 0) return;
             uint sent = SendInput((uint)inputs.Length, inputs, Marshal.SizeOf(typeof(INPUT)));
-            if (sent == 0)
+            if (sent < (uint)inputs.Length)
             {
                 int err = Marshal.GetLastWin32Error();
-                if (err == 5)
+                if (err == ERROR_ACCESS_DENIED)
                 {
                     throw new HelperException("FOREGROUND_LOCKED_BY_ELEVATED_WINDOW", "Windows UIPI blocked SendInput (ERROR_ACCESS_DENIED) because foreground is held by an elevated window.");
                 }
+                IntPtr curFg = GetForegroundWindow();
+                uint curFgPid = 0;
+                if (curFg != IntPtr.Zero) GetWindowThreadProcessId(curFg, out curFgPid);
+                if (curFgPid != 0 && IsProcessElevated(curFgPid))
+                {
+                    string procName = TryGetProcessName(curFgPid);
+                    throw new HelperException("FOREGROUND_LOCKED_BY_ELEVATED_WINDOW", "Windows UIPI blocked SendInput (" + sent + "/" + inputs.Length + ") while foreground is held by elevated process '" + procName + "'.");
+                }
+                throw new HelperException("SEND_INPUT_BLOCKED", "Windows SendInput injected only " + sent + " of " + inputs.Length + " event(s) (win32=" + err + ").");
             }
         }
 

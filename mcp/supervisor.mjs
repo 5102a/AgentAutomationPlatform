@@ -351,8 +351,14 @@ function attachWorkerHandlers(child) {
       const req = clientInFlight.get(msg.id);
       if (req) {
         clientInFlight.delete(msg.id);
-        if (req.method === 'initialize' && !msg.error && worker === child && workerTarget && !isFingerprintBad(workerTarget.fingerprint)) {
-          lastGoodTarget = workerTarget;
+        if (!msg.error && worker === child && workerTarget && !isFingerprintBad(workerTarget.fingerprint)) {
+          if (
+            (!lastGoodTarget && req.method === 'initialize')
+            || req.method === 'tools/call'
+            || (req.method !== 'initialize' && Date.now() - workerStartedAt >= 60_000)
+          ) {
+            lastGoodTarget = workerTarget;
+          }
         }
         if (req.method === 'tools/list' && msg.result) {
           lastToolsHash = hashTools(msg.result);
@@ -481,7 +487,7 @@ async function ensureWorkerStarted(replayHandshake) {
       workerTarget = target;
       workerStartedAt = Date.now();
       workerReady = true;
-      if (replayHandshake && savedInitializeParams && !isFingerprintBad(target.fingerprint)) {
+      if (!lastGoodTarget && replayHandshake && savedInitializeParams && !isFingerprintBad(target.fingerprint)) {
         lastGoodTarget = target;
       }
     } catch (err) {
@@ -540,7 +546,9 @@ async function triggerReload(reason) {
       workerTarget = target;
       workerStartedAt = Date.now();
       workerReady = true;
-      if (verifiedInit) lastGoodTarget = target;
+      if (!lastGoodTarget && verifiedInit && !isFingerprintBad(target.fingerprint)) {
+        lastGoodTarget = target;
+      }
       logInfo(`已热重载新版 worker（reason=${reason}，entry=${target.realEntry}）`);
       void appendRuntimeEvent({
         component: `supervisor:${serverName}`,
@@ -655,6 +663,15 @@ async function handleClientMessage(msg) {
     if (target.fingerprint !== workerFingerprint) {
       pendingReload = true;
     }
+  }
+
+  // 等待 computeTargetFingerprint 期间，在途请求可能恰好排空并触发了 triggerReload('drained')，此时必须重新入队或确保 worker 存活
+  if (reloadInProgress) {
+    queuedClientMessages.push(msg);
+    return;
+  }
+  if (!worker || !workerReady || worker.exitCode !== null) {
+    await ensureWorkerStarted(Boolean(savedInitializeParams));
   }
 
   if (isJsonRpcRequest(msg)) {

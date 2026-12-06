@@ -145,7 +145,26 @@ function quarantineCorruptDb(dbPath, reason = 'corrupt_sqlite') {
   if (!dbPath || dbPath === ':memory:') return null;
   const stamp = new Date().toISOString().replace(/[-:.]/g, '').slice(0, 15) + 'Z';
   const baseTarget = `${dbPath}.corrupt.${stamp}.${randomUUID().slice(0, 6)}`;
-  for (const suffix of ['', '-wal', '-shm']) {
+  let primaryMoved = false;
+  let lastPrimaryErr = null;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    try {
+      renameSync(dbPath, baseTarget);
+      primaryMoved = true;
+      break;
+    } catch (err) {
+      if (err?.code === 'ENOENT') {
+        primaryMoved = true;
+        break;
+      }
+      lastPrimaryErr = err;
+      if (attempt < 3) sleepSyncMs(30 * (attempt + 1));
+    }
+  }
+  if (!primaryMoved) {
+    throw lastPrimaryErr ?? new Error(`Failed to quarantine corrupt SQLite DB at ${dbPath}`);
+  }
+  for (const suffix of ['-wal', '-shm']) {
     try {
       renameSync(`${dbPath}${suffix}`, `${baseTarget}${suffix}`);
     } catch {}
@@ -215,9 +234,6 @@ function openSqliteSafely(dbPath) {
       }
     }
   }
-  db.exec(SCHEMA_SQL);
-  // 幂等无损扩展 recipes JIT 生命周期列（不增加表数，老版本 aap.db 自动升级且保持向下兼容）
-  const recipeCols = new Set(db.prepare('PRAGMA table_info(recipes)').all().map(c => c.name));
   const extraRecipeCols = [
     ['origin', "TEXT NOT NULL DEFAULT ''"],
     ['skeleton_hash', "TEXT NOT NULL DEFAULT ''"],
@@ -225,22 +241,46 @@ function openSqliteSafely(dbPath) {
     ['last_used_at', 'INTEGER NOT NULL DEFAULT 0'],
     ['archived', 'INTEGER NOT NULL DEFAULT 0'],
   ];
-  for (const [col, def] of extraRecipeCols) {
-    if (!recipeCols.has(col)) {
-      db.exec(`ALTER TABLE recipes ADD COLUMN ${col} ${def}`);
+  for (let migAttempt = 0; migAttempt < 4; migAttempt += 1) {
+    let inTx = false;
+    try {
+      db.exec('BEGIN IMMEDIATE');
+      inTx = true;
+      db.exec(SCHEMA_SQL);
+      // 幂等无损扩展 recipes JIT 生命周期列（不增加表数，老版本 aap.db 自动升级且保持向下兼容）
+      const recipeCols = new Set(db.prepare('PRAGMA table_info(recipes)').all().map(c => c.name));
+      for (const [col, def] of extraRecipeCols) {
+        if (!recipeCols.has(col)) {
+          try {
+            db.exec(`ALTER TABLE recipes ADD COLUMN ${col} ${def}`);
+          } catch (alterErr) {
+            if (!/duplicate column name/i.test(formatSqliteErrText(alterErr))) throw alterErr;
+          }
+        }
+      }
+      const now = Date.now();
+      const upsertMeta = db.prepare(
+        'INSERT INTO kv_meta(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING',
+      );
+      upsertMeta.run('schemaVersion', JSON.stringify(STATE_KERNEL_SCHEMA_VERSION), now);
+      upsertMeta.run('minReaderVersion', JSON.stringify(STATE_KERNEL_MIN_READER_VERSION), now);
+      const seedRule = db.prepare(
+        'INSERT OR IGNORE INTO policy_rules(rule_id, domain, match_pattern, action, risk_level, description, enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
+      );
+      for (const p of DEFAULT_POLICIES) {
+        seedRule.run(p.rule_id, p.domain, p.match_pattern, p.action, p.risk_level, p.description, now);
+      }
+      db.exec('COMMIT');
+      break;
+    } catch (migErr) {
+      if (inTx) { try { db.exec('ROLLBACK'); } catch {} }
+      if (BUSY_SQLITE_ERR_RE.test(formatSqliteErrText(migErr)) && migAttempt + 1 < 4) {
+        sleepSyncMs(50 * (2 ** migAttempt));
+        continue;
+      }
+      try { db.close(); } catch {}
+      throw migErr;
     }
-  }
-  const now = Date.now();
-  const upsertMeta = db.prepare(
-    'INSERT INTO kv_meta(key, value_json, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO NOTHING',
-  );
-  upsertMeta.run('schemaVersion', JSON.stringify(STATE_KERNEL_SCHEMA_VERSION), now);
-  upsertMeta.run('minReaderVersion', JSON.stringify(STATE_KERNEL_MIN_READER_VERSION), now);
-  const seedRule = db.prepare(
-    'INSERT OR IGNORE INTO policy_rules(rule_id, domain, match_pattern, action, risk_level, description, enabled, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?)',
-  );
-  for (const p of DEFAULT_POLICIES) {
-    seedRule.run(p.rule_id, p.domain, p.match_pattern, p.action, p.risk_level, p.description, now);
   }
   return { db, recoveredFromCorruption };
 }
@@ -468,6 +508,14 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     return row ? formatApproval(row) : null;
   }
 
+  function getLatestApprovalForOperation(operationId, kindPrefix = '') {
+    if (!operationId) return null;
+    const row = kindPrefix
+      ? db.prepare('SELECT * FROM approvals WHERE operation_id = ? AND kind LIKE ? ORDER BY created_at DESC LIMIT 1').get(operationId, `${kindPrefix}%`)
+      : db.prepare('SELECT * FROM approvals WHERE operation_id = ? ORDER BY created_at DESC LIMIT 1').get(operationId);
+    return row ? formatApproval(row) : null;
+  }
+
   function listApprovals({ status, limit = 30 } = {}) {
     const rows = status
       ? db.prepare('SELECT * FROM approvals WHERE status = ? ORDER BY created_at DESC LIMIT ?').all(status, limit)
@@ -561,6 +609,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
       disabled = 0,
       origin = excluded.origin,
       skeleton_hash = excluded.skeleton_hash,
+      recent_outcomes_json = '[]',
       last_used_at = excluded.last_used_at,
       archived = 0,
       updated_at = excluded.updated_at
@@ -980,6 +1029,7 @@ export function openStateKernel({ dbPath = resolveStateDbPath(), env } = {}) {
     setApprovalPolicyMode,
     issueApproval,
     getApproval,
+    getLatestApprovalForOperation,
     listApprovals,
     decideApproval,
     verifyAndConsumeApproval,
@@ -1032,6 +1082,68 @@ export function evaluatePolicyGate({
       };
     }
     if (policy.action === 'allow' || !policy.matchedRule) {
+      if (approvalId) {
+        const opIdForApproval = operationId || '';
+        const actionHash = computeActionFingerprint({ domain, target, goal, steps, text: policyText });
+        const verified = kernel.verifyAndConsumeApproval({
+          operationId: opIdForApproval,
+          approvalId,
+          expectedActionHash: actionHash,
+        });
+        if (!verified.ok) {
+          return {
+            allowed: false,
+            code: verified.code,
+            operationId: opIdForApproval || undefined,
+            approvalId,
+            actionHash,
+            message: verified.code === 'TARGET_SNAPSHOT_DRIFTED'
+              ? `Approval ${approvalId} does not match the current action payload (action fingerprint drifted). Request a fresh approval.`
+              : `Approval check failed for ${opIdForApproval || 'operation'} (${verified.code}).`,
+          };
+        }
+        return { allowed: true, operationId: opIdForApproval, approvalId, actionHash };
+      }
+      if (operationId && typeof kernel.getLatestApprovalForOperation === 'function') {
+        const priorDryRun = kernel.getLatestApprovalForOperation(operationId, 'dry_run_guard');
+        if (priorDryRun && priorDryRun.status !== 'consumed') {
+          const actionHash = priorDryRun.snapshotHash || computeActionFingerprint({ domain, target, goal, steps, text: policyText });
+          if (priorDryRun.status === 'rejected') {
+            return {
+              allowed: false,
+              code: 'APPROVAL_REJECTED_BY_USER',
+              operationId,
+              approvalId: priorDryRun.approvalId,
+              actionHash,
+              message: `Dry-run approval ${priorDryRun.approvalId} for operation ${operationId} was rejected by the user.`,
+            };
+          }
+          if (priorDryRun.status === 'expired' || Date.now() > priorDryRun.expiresAt) {
+            return {
+              allowed: false,
+              code: 'APPROVAL_EXPIRED',
+              operationId,
+              approvalId: priorDryRun.approvalId,
+              actionHash,
+              message: `Dry-run approval ${priorDryRun.approvalId} for operation ${operationId} has expired. Run dryRun again to obtain a fresh approval.`,
+            };
+          }
+          const requireHumanChannel = String(priorDryRun.kind || '').includes(':human')
+            || kernel.getApprovalPolicyMode(env) === 'strict';
+          return {
+            allowed: false,
+            approvalRequired: true,
+            operationId,
+            approvalId: priorDryRun.approvalId,
+            actionHash,
+            riskLevel: 'high',
+            requiresHumanChannel: requireHumanChannel,
+            message: priorDryRun.status === 'approved'
+              ? `Operation ${operationId} has an approved dry-run ticket (${priorDryRun.approvalId}). Pass approvalId ("${priorDryRun.approvalId}") to consume and execute it.`
+              : `Operation ${operationId} has a pending dry-run approval (${priorDryRun.approvalId}). Confirm and retry with both operationId ("${operationId}") and approvalId ("${priorDryRun.approvalId}").`,
+          };
+        }
+      }
       return { allowed: true };
     }
     if (policy.action !== 'require_approval' && policy.action !== 'require_human_approval') {

@@ -123,6 +123,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       }
     }
     const isUnlockedReadOnly = (args.mode === 'readonly' || args.guideMode === 'copilot') && !operation;
+    const isDryRunPreview = args.dryRun === true;
     if (!isUnlockedReadOnly && !args.dryRun && stateOptions.enforcePolicy) {
       const stateEnv = stateOptions.env ?? { AAP_DATA_DIR: root };
       const dbPath = stateOptions.dbPath ?? resolveStateDbPath(stateEnv);
@@ -170,7 +171,7 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       }
     }
     signal.throwIfAborted();
-    ledger = isUnlockedReadOnly
+    ledger = (isUnlockedReadOnly || isDryRunPreview)
       ? { last: () => undefined, set: async () => {}, close: async () => {} }
       : await openBrowserOperation(root, args, trace, stateOptions);
     const reconcile = async ({ allowRelease = true } = {}) => {
@@ -371,6 +372,9 @@ export async function runCheckedBrowserTask(root, run, args, signal, status = {}
       });
     }
     if (result.isError) return result;
+    if (isDryRunPreview || result.structuredContent?.status === 'approval_required') {
+      return result;
+    }
     if (operation && guard.dispatched()) {
       if (operation.statusUrl) {
         const opStatus = await reconcile();

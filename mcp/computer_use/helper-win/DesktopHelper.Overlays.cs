@@ -21,10 +21,15 @@ namespace AapDesktopHelper
         {
             private readonly System.Windows.Forms.Label _titleLbl;
             private readonly System.Windows.Forms.Label _detailLbl;
+            private readonly Font _titleFont;
+            private readonly Font _detailFont;
+            private readonly Font _btnFont;
             private readonly Action<string> _onAbort;
             private readonly Action<string> _onNext;
             private const int HOTKEY_ID = 9001;
             private const int HOTKEY_NEXT_ID = 9002;
+            public bool AbortHotkeyRegistered { get; private set; }
+            public bool NextHotkeyRegistered { get; private set; }
 
             protected override bool ShowWithoutActivation { get { return true; } }
 
@@ -59,11 +64,14 @@ namespace AapDesktopHelper
                     Location = new Point(12, 16),
                     Size = new Size(10, 10)
                 };
+                _titleFont = new Font("Segoe UI", 9.5f, FontStyle.Bold);
+                _detailFont = new Font("Segoe UI", 8f);
+                _btnFont = new Font("Segoe UI", 8.5f, FontStyle.Bold);
                 _titleLbl = new System.Windows.Forms.Label
                 {
                     Text = title ?? "AAP Computer Use 运行中",
                     ForeColor = Color.FromArgb(248, 250, 252),
-                    Font = new Font("Segoe UI", 9.5f, FontStyle.Bold),
+                    Font = _titleFont,
                     Location = new Point(28, 5),
                     Size = new Size(305, 18),
                     AutoEllipsis = true
@@ -72,7 +80,7 @@ namespace AapDesktopHelper
                 {
                     Text = detail ?? "按 Ctrl+Alt+F12 或点击右侧按钮随时退出",
                     ForeColor = Color.FromArgb(148, 163, 184),
-                    Font = new Font("Segoe UI", 8f),
+                    Font = _detailFont,
                     Location = new Point(28, 23),
                     Size = new Size(305, 16),
                     AutoEllipsis = true
@@ -83,7 +91,7 @@ namespace AapDesktopHelper
                     FlatStyle = System.Windows.Forms.FlatStyle.Flat,
                     BackColor = Color.FromArgb(220, 38, 38),
                     ForeColor = Color.White,
-                    Font = new Font("Segoe UI", 8.5f, FontStyle.Bold),
+                    Font = _btnFont,
                     Location = new Point(342, 8),
                     Size = new Size(106, 28),
                     Cursor = System.Windows.Forms.Cursors.Hand
@@ -110,8 +118,8 @@ namespace AapDesktopHelper
             protected override void OnHandleCreated(EventArgs e)
             {
                 base.OnHandleCreated(e);
-                try { RegisterHotKey(Handle, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_F12); } catch { }
-                try { RegisterHotKey(Handle, HOTKEY_NEXT_ID, MOD_CONTROL | MOD_ALT, VK_N); } catch { }
+                try { AbortHotkeyRegistered = RegisterHotKey(Handle, HOTKEY_ID, MOD_CONTROL | MOD_ALT, VK_F12); } catch { AbortHotkeyRegistered = false; }
+                try { NextHotkeyRegistered = RegisterHotKey(Handle, HOTKEY_NEXT_ID, MOD_CONTROL | MOD_ALT, VK_N); } catch { NextHotkeyRegistered = false; }
             }
 
             protected override void OnHandleDestroyed(EventArgs e)
@@ -119,6 +127,17 @@ namespace AapDesktopHelper
                 try { UnregisterHotKey(Handle, HOTKEY_ID); } catch { }
                 try { UnregisterHotKey(Handle, HOTKEY_NEXT_ID); } catch { }
                 base.OnHandleDestroyed(e);
+            }
+
+            protected override void Dispose(bool disposing)
+            {
+                if (disposing)
+                {
+                    try { _titleFont.Dispose(); } catch { }
+                    try { _detailFont.Dispose(); } catch { }
+                    try { _btnFont.Dispose(); } catch { }
+                }
+                base.Dispose(disposing);
             }
 
             protected override void WndProc(ref System.Windows.Forms.Message m)
@@ -147,6 +166,7 @@ namespace AapDesktopHelper
                 {
                     return new Dictionary<string, object> { { "shown", false }, { "reason", "desktop_unavailable" } };
                 }
+                ManualResetEventSlim ready;
                 lock (Sync)
                 {
                     _aborted = false;
@@ -154,9 +174,15 @@ namespace AapDesktopHelper
                     if (_form != null && !_form.IsDisposed && _form.IsHandleCreated)
                     {
                         try { _form.BeginInvoke(new Action(() => _form.SetTexts(title, detail))); } catch { }
-                        return new Dictionary<string, object> { { "shown", true }, { "hotkey", "Ctrl+Alt+F12" } };
+                        return new Dictionary<string, object>
+                        {
+                            { "shown", true },
+                            { "hotkey", "Ctrl+Alt+F12" },
+                            { "hotkeyRegistered", _form.AbortHotkeyRegistered },
+                            { "nextHotkeyRegistered", _form.NextHotkeyRegistered }
+                        };
                     }
-                    var ready = new ManualResetEventSlim(false);
+                    ready = new ManualResetEventSlim(false);
                     StatusOverlayForm ownForm = null;
                     _uiThread = new Thread(() =>
                     {
@@ -166,7 +192,7 @@ namespace AapDesktopHelper
                             {
                                 _aborted = true;
                                 _abortReason = reason;
-                                SignalVisualWaitInterrupt("abort:" + reason);
+                                SignalActionInterrupt("abort:" + reason);
                                 EmitEvent("user_abort", new Dictionary<string, object> { { "reason", reason } });
                                 try { if (_form != null && !_form.IsDisposed) _form.BeginInvoke(new Action(() => _form.Close())); } catch { }
                             }, reason =>
@@ -175,8 +201,11 @@ namespace AapDesktopHelper
                                 EmitEvent("user_next", new Dictionary<string, object> { { "reason", reason } });
                             });
                             frm.Shown += (s, e) => ready.Set();
-                            _form = frm;
-                            ownForm = frm;
+                            lock (Sync)
+                            {
+                                _form = frm;
+                                ownForm = frm;
+                            }
                             System.Windows.Forms.Application.Run(frm);
                         }
                         catch
@@ -193,9 +222,17 @@ namespace AapDesktopHelper
                     _uiThread.IsBackground = true;
                     _uiThread.SetApartmentState(ApartmentState.STA);
                     _uiThread.Start();
-                    ready.Wait(1500);
-                    return new Dictionary<string, object> { { "shown", _form != null }, { "hotkey", "Ctrl+Alt+F12" } };
                 }
+                ready.Wait(1500);
+                StatusOverlayForm curForm;
+                lock (Sync) { curForm = _form; }
+                return new Dictionary<string, object>
+                {
+                    { "shown", curForm != null && !curForm.IsDisposed },
+                    { "hotkey", "Ctrl+Alt+F12" },
+                    { "hotkeyRegistered", curForm != null && curForm.AbortHotkeyRegistered },
+                    { "nextHotkeyRegistered", curForm != null && curForm.NextHotkeyRegistered }
+                };
             }
 
             public static Dictionary<string, object> Update(string title, string detail)

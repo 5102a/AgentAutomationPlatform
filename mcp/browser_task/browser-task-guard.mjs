@@ -71,9 +71,13 @@ export function guardBrowserTools(trace, ledger, operation, signal, laneHeaders,
     taskSignal.throwIfAborted();
     const batch = name === 'batch' ? browserBatchSteps.safeParse(input.steps) : undefined;
     if (batch) {
-      const activations = batch.success ? batch.data.filter(step => step.op === 'click').map(step => step.selector) : [];
+      const activations = batch.success
+        ? batch.data
+            .filter(step => step.op === 'click')
+            .map(step => JSON.stringify([step.frame ?? '', step.selector ?? '', step.target ?? null]))
+        : [];
       if (!batch.success || operation || readOnlyMode || new Set(activations).size !== activations.length) {
-        return { isError: true, content: [{ type: 'text', text: 'PRE_DISPATCH_REJECTED (0 actions dispatched): Batch unavailable for this task or activates the same selector twice.' }] };
+        return { isError: true, content: [{ type: 'text', text: 'PRE_DISPATCH_REJECTED (0 actions dispatched): Batch unavailable for this task or activates the same target twice.' }] };
       }
     }
     const hasActions = name === 'run' && Object.hasOwn(input, 'actions');

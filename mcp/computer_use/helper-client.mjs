@@ -77,16 +77,24 @@ export class HelperClient {
       };
       child.once?.('exit', finish);
       child.once?.('close', finish);
-      try { child.stdin?.end(); } catch {}
-      try { child.kill('SIGTERM'); } catch {}
+      if (process.platform === 'win32') {
+        // Windows 上直接 kill('SIGTERM') 等同于 TerminateProcess 硬杀，会导致正在执行的 drag/key_hold 卡死键鼠；
+        // 先发 cancel 并关闭 stdin 让 Helper 触发 ActionInterrupt 进入 finally 释放键鼠并自然退出，超时后再 SIGKILL 兜底。
+        try { child.stdin?.write('{"id":"__cancel__","method":"cancel","params":{}}\n'); } catch {}
+        try { child.stdin?.end(); } catch {}
+      } else {
+        try { child.stdin?.end(); } catch {}
+        try { child.kill('SIGTERM'); } catch {}
+      }
+      const effectiveForceDelay = process.platform === 'win32' ? Math.max(250, Math.min(forceDelayMs, 600)) : forceDelayMs;
       forceTimer = setTimeout(() => {
         // Node.js 中调用 kill('SIGTERM') 后 child.killed 会立即变为 true；必须检查 exitCode 与 signalCode 确认仍存活
         if (child.exitCode === null && child.signalCode === null) {
           try { child.kill('SIGKILL'); } catch {}
         }
-      }, forceDelayMs);
+      }, effectiveForceDelay);
       forceTimer.unref?.();
-      safetyTimer = setTimeout(finish, forceDelayMs + 1000);
+      safetyTimer = setTimeout(finish, effectiveForceDelay + 1000);
       safetyTimer.unref?.();
     });
   }

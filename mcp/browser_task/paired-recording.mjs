@@ -1,4 +1,4 @@
-import { mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
@@ -57,11 +57,16 @@ export function createPairedRecordingController({ config, getActiveSession }) {
       if (rect) clip = normalizeClipRect(rect);
     }
     const framesDir = await mkdtemp(path.join(tmpdir(), 'aap-screencast-'));
+    try {
+      await activeSession.startRecording({
+        framesDir,
+        maxDurationMs,
+      });
+    } catch (err) {
+      await rm(framesDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
     recordingState = { framesDir, anchorFrames: [], markers: [], kfSeq: 0, startedAt: Date.now(), maxDurationMs, format, speed, showCursor, showActionHud, outDir, clip, viewport: vp };
-    await activeSession.startRecording({
-      framesDir,
-      maxDurationMs,
-    });
     await captureKeyframe(page, 'start');
   }
 

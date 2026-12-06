@@ -1443,3 +1443,100 @@ test('Group 6B: frontend-audit uses [data-test=...] accurately, exempts horizont
   assert.equal(overflowIssues.some(i => i.selector.includes('card-wide')), false, 'element inside horizontal scroller must be exempted from viewport-right');
   assert.equal(report.summary.offGridSpacingCount, 0, 'consistent 5px-grid page (10px/15px paddings) must not trigger false % 4 !== 0 spacing warnings');
 });
+
+test('Wave 2 corner-case audit: dryRun ledger isolation, probe WeakMap & getComputedStyle, eval_action ownerDocument guard, javascript: link, semantic batch clicks, readonly pool shield', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-wave2-audit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  // 1. browser_task dryRun:true + operation.id must NOT mark operation applied in SQLite ledger
+  const { runCheckedBrowserTask } = await import('./browser-task-execution.mjs');
+  const { openStateKernel } = await import('../shared/state-kernel.mjs');
+  const dbPath = path.join(dir, 'state', 'aap.db');
+  const dryRes = await runCheckedBrowserTask(
+    dir,
+    async () => {
+      const payload = { status: 'approval_required', dryRun: true, operationId: 'op-dry-iso-1', approvalId: 'apr_123' };
+      return { structuredContent: payload, content: [{ type: 'text', text: JSON.stringify(payload) }] };
+    },
+    { startUrl: 'https://example.test/checkout', goal: 'Submit order', dryRun: true, operation: { id: 'op-dry-iso-1' } },
+    AbortSignal.timeout(5000),
+    {},
+    { env: { ...process.env, AAP_DATA_DIR: dir }, dbPath },
+  );
+  assert.equal(dryRes.isError, undefined);
+  assert.equal(dryRes.structuredContent.status, 'approval_required');
+  const kernel = openStateKernel({ dbPath });
+  try {
+    assert.equal(kernel.getOperation('op-dry-iso-1'), null, 'dryRun must never pollute operations ledger');
+  } finally {
+    kernel.close();
+  }
+
+  // 2. readonly-probe blocks __aap_raw escape AND supports getComputedStyle(proxyEl)
+  const rawEl = {
+    nodeType: 1,
+    tagName: 'DIV',
+    innerText: 'hello',
+    textContent: 'hello',
+    setAttribute() { throw new Error('MUTATED'); },
+  };
+  const fakeDoc = {
+    title: 'Probe',
+    cookie: 'sid=secret',
+    location: { href: 'https://example.test/', origin: 'https://example.test', pathname: '/', search: '', hash: '' },
+    querySelector: () => rawEl,
+    querySelectorAll: () => [rawEl],
+    defaultView: {
+      getComputedStyle(el) {
+        if (el !== rawEl) throw new TypeError("parameter 1 is not of type 'Element'");
+        return { display: 'flex' };
+      },
+    },
+  };
+  rawEl.ownerDocument = fakeDoc;
+  const probeExpr = buildReadOnlyProbeExpression('() => { const el = document.querySelector("div"); return { raw: el.__aap_raw, display: getComputedStyle(el).display }; }');
+  const probeOut = await vm.runInNewContext(probeExpr, { document: fakeDoc, location: fakeDoc.location, getComputedStyle: fakeDoc.defaultView.getComputedStyle });
+  assert.equal(probeOut.raw, undefined, '__aap_raw must not expose underlying raw DOM node');
+  assert.equal(probeOut.display, 'flex', 'getComputedStyle(wrappedEl) must unwrap internally without TypeError');
+
+  // 3. browser-batch eval_action blocks ownerDocument.defaultView / ownerDocument.cookie escape
+  const { runBrowserBatch } = await import('./browser-batch.mjs');
+  const evalPage = {
+    url: () => 'https://example.test/',
+    sendCDP: async (method, params) => {
+      if (method === 'Runtime.evaluate') {
+        const value = await vm.runInNewContext(params.expression, { document: fakeDoc, location: fakeDoc.location, getComputedStyle: fakeDoc.defaultView.getComputedStyle });
+        return { result: { value } };
+      }
+      return {};
+    },
+    evaluate: async () => 'https://example.test/',
+  };
+  const batchEvalRes = await runBrowserBatch(
+    evalPage,
+    [{ op: 'eval_action', code: '() => { const el = document.querySelector("div"); return { len: el.ownerDocument.cookie.length, win: typeof el.ownerDocument.defaultView }; }' }],
+    'https://example.test/',
+    AbortSignal.timeout(5000),
+  );
+  assert.deepEqual(batchEvalRes.steps[0].result, { len: 0, win: 'undefined' });
+
+  // 4. browser-task-guard allows multiple batch clicks with distinct semantic targets (selector undefined)
+  const { guardBrowserTools } = await import('./browser-task-guard.mjs');
+  const fakeTrace = { record: async () => {} };
+  const fakeLedger = { last: () => undefined, set: async () => {} };
+  const guard = guardBrowserTools(fakeTrace, fakeLedger, undefined, AbortSignal.timeout(5000));
+  const resGuard = await guard.callTool(
+    'batch',
+    { steps: [{ op: 'click', target: { role: 'button', name: 'Save' } }, { op: 'click', target: { role: 'button', name: 'Confirm' } }] },
+    async () => ({ content: [{ type: 'text', text: 'ok' }] }),
+  );
+  assert.equal(resGuard.isError, undefined, 'distinct semantic click targets must not trigger duplicate-selector rejection');
+
+  // 5. ephemeral-tab-pool preserves shieldMode metadata
+  const pool = createEphemeralTabPool({ defaultTtlMs: 30_000, maxSessions: 4 });
+  t.after(() => pool.closeAll());
+  const reg = await pool.register({ session: { finish: async () => ({ status: 'closed' }) }, selected: { name: 'p1' }, shieldMode: 'readonly' });
+  const checked = pool.checkout(reg.sessionId);
+  assert.equal(checked.shieldMode, 'readonly');
+  await pool.release(reg.sessionId, { close: true });
+});

@@ -86,10 +86,26 @@ namespace AapDesktopHelper
 
         private static readonly string[] SensitiveTitleKeywords = new[]
         {
-            "user account control", "用户帐户控制", "windows security", "windows 安全",
-            "credential", "凭据", "enter password", "输入密码", "unlock vault", "解锁",
+            "user account control", "用户帐户控制", "用户账户控制", "windows security", "windows 安全",
+            "windows credential", "凭据", "enter password", "输入密码", "unlock vault", "解锁保管库", "解锁密码",
             "password manager", "1password", "bitwarden", "keepass", "master password"
         };
+
+        private static readonly ManualResetEventSlim ActionInterrupt = new ManualResetEventSlim(false);
+        private static readonly object StdinQueueLock = new object();
+        private static readonly Queue<string> StdinQueue = new Queue<string>();
+        private static volatile bool StdinClosed = false;
+
+        private static void SignalActionInterrupt(string reason)
+        {
+            ActionInterrupt.Set();
+            SignalVisualWaitInterrupt(reason);
+        }
+
+        private static void ResetActionInterruptIfOpen()
+        {
+            if (!StdinClosed) ActionInterrupt.Reset();
+        }
 
         [STAThread]
         private static int Main(string[] args)
@@ -98,11 +114,61 @@ namespace AapDesktopHelper
             Console.InputEncoding = new UTF8Encoding(false);
             Console.OutputEncoding = new UTF8Encoding(false);
 
-            string line;
-            while ((line = Console.ReadLine()) != null)
+            var readerThread = new Thread(() =>
             {
-                string trimmed = line.Trim();
-                if (trimmed.Length == 0) continue;
+                try
+                {
+                    string rawLine;
+                    while ((rawLine = Console.ReadLine()) != null)
+                    {
+                        string t = rawLine.Trim();
+                        if (t.Length == 0) continue;
+                        if (t.Contains("\"cancel\"") && t.Contains("\"method\""))
+                        {
+                            try
+                            {
+                                var cancelObj = Json.DeserializeObject(t) as Dictionary<string, object>;
+                                if (cancelObj != null && string.Equals(GetString(cancelObj, "method"), "cancel", StringComparison.Ordinal))
+                                {
+                                    SignalActionInterrupt("rpc_cancel");
+                                    continue;
+                                }
+                            }
+                            catch { }
+                        }
+                        lock (StdinQueueLock)
+                        {
+                            StdinQueue.Enqueue(t);
+                            Monitor.Pulse(StdinQueueLock);
+                        }
+                    }
+                }
+                catch { }
+                finally
+                {
+                    StdinClosed = true;
+                    SignalActionInterrupt("stdin_eof");
+                    lock (StdinQueueLock)
+                    {
+                        Monitor.PulseAll(StdinQueueLock);
+                    }
+                }
+            });
+            readerThread.IsBackground = true;
+            readerThread.Start();
+
+            while (true)
+            {
+                string trimmed;
+                lock (StdinQueueLock)
+                {
+                    while (StdinQueue.Count == 0 && !StdinClosed)
+                    {
+                        Monitor.Wait(StdinQueueLock);
+                    }
+                    if (StdinQueue.Count == 0 && StdinClosed) break;
+                    trimmed = StdinQueue.Dequeue();
+                }
 
                 Dictionary<string, object> response;
                 try

@@ -262,6 +262,8 @@ export function registerDirectBrowserTools({
     waitFor,
     timeoutMs = 25_000,
     writeLeaseOrigin = null,
+    shieldMode = null,
+    requiresUnshieldedWrites = false,
     traceStartFields = {},
     extraSignal,
     extraMeta,
@@ -304,6 +306,14 @@ export function registerDirectBrowserTools({
         }
         const checked = tabPool.checkout(activeSessionId);
         checkedOutFromPool = true;
+        if (requiresUnshieldedWrites && (checked.shieldMode === 'readonly' || checked.shieldMode === 'dryrun')) {
+          checkedOutFromPool = false;
+          await tabPool.release(activeSessionId, { close: false }).catch(() => {});
+          throw Object.assign(
+            new Error(`SESSION_REUSE_OPTION_CONFLICT: Session "${activeSessionId}" has an active ${checked.shieldMode} network write shield and cannot execute real mutating writes. Omit sessionId and pass startUrl to open a clean writable tab.`),
+            { code: 'SESSION_REUSE_OPTION_CONFLICT' },
+          );
+        }
         session = checked.session;
         selected = checked.selected;
         selectedProviderName = selected.name;
@@ -447,19 +457,19 @@ export function registerDirectBrowserTools({
 
       const waitMs = waitFor ? await runDirectWaitFor(session.page, waitFor, signal, session) : 0;
 
-      const closeSession = async (keepOpen = false) => {
+      const closeSession = async (keepOpen = false, { forceClose = false } = {}) => {
         const s = session;
         session = null;
         if (!s) return undefined;
         if (checkedOutFromPool && activeSessionId) {
           checkedOutFromPool = false;
-          if (keepSession) {
+          if (keepSession && !forceClose) {
             return await tabPool.release(activeSessionId, { close: false, ttlMs: sessionTtlMs });
           }
           return await tabPool.release(activeSessionId, { close: true });
         }
-        if (keepSession && !keepOpen) {
-          const reg = await tabPool.register({ session: s, selected, ttlMs: sessionTtlMs });
+        if (keepSession && !keepOpen && !forceClose) {
+          const reg = await tabPool.register({ session: s, selected, ttlMs: sessionTtlMs, shieldMode });
           activeSessionId = reg.sessionId;
           return { status: 'kept_alive', sessionId: reg.sessionId, idleTtlMs: reg.idleTtlMs, expiresAt: reg.expiresAt };
         }
@@ -718,6 +728,7 @@ export function registerDirectBrowserTools({
       laneHeaders,
       laneUrlPrefixes,
       mockRoutes: effectiveMockRoutes,
+      shieldMode: shieldEnabled ? 'readonly' : (Array.isArray(mockRoutes) && mockRoutes.length > 0 ? 'mock' : null),
       viewport,
       colorScheme,
       foreground,
@@ -866,7 +877,10 @@ export function registerDirectBrowserTools({
           snapshot = compactSnapshot((await session.page.snapshot({ includeIframes: Boolean(includeIframes) })).formattedTree);
           snapshotMs = Math.round(performance.now() - tSnap);
         }
-        if (session.page.url() !== extracted.url) throw new Error('The page navigated during extraction. Retry against the intended page.');
+        const liveExtractUrl = (typeof session.page.evaluate === 'function'
+          ? await session.page.evaluate(() => String(location.href || '')).catch(() => '')
+          : '') || session.page.url();
+        if (liveExtractUrl !== extracted.url) throw new Error('The page navigated during extraction. Retry against the intended page.');
 
         const rawDiagnostics = await session.getDiagnostics?.();
         const pageTelemetry = await session.page.evaluate(capturePageStateTelemetryInPage).catch(() => null);
@@ -1075,11 +1089,13 @@ export function registerDirectBrowserTools({
       errorCode: 'BROWSER_BATCH_FAILED',
       startUrl: targetUrl,
       sessionId,
-      keepSession,
+      keepSession: dryRun ? false : keepSession,
       sessionTtlMs,
       provider,
       clearOriginStorage,
       ...(dryRunRoutes ? { mockRoutes: dryRunRoutes } : {}),
+      shieldMode: dryRun ? 'dryrun' : null,
+      requiresUnshieldedWrites: hasMutatingSteps && !dryRun,
       ...(hasMutatingSteps && !dryRun ? { writeLeaseOrigin: startRoute } : {}),
       timeoutMs,
       extraSignal: extra.signal,
@@ -1103,7 +1119,7 @@ export function registerDirectBrowserTools({
         const issueBatchDryRunApproval = async ({ sideEffectSummary, resultPayload, diagnostics, pageTelemetry, runtimeContract, batchMs, batchError = null }) => {
           const interceptedRequests = sideEffectSummary.httpWrites;
           const tFinish = performance.now();
-          const tabCleanup = await closeSession();
+          const tabCleanup = await closeSession(false, { forceClose: true });
           const tabCleanupMs = Math.round(performance.now() - tFinish);
           const elapsedMs = Math.round(performance.now() - started);
           const timings = {

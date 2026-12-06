@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFile } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readdir, readFile, realpath, rm, utimes, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readdir, readFile, realpath, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { test } from 'node:test';
@@ -805,6 +805,105 @@ test('rollbackUpdate 拦截路径穿越版本名，且 --only 局部更新继承
     assert.equal(nextState.current.components.cli, '0.1.50');
     assert.equal(nextState.current.components.mcp.aap_browser_use, '1.1.0');
     assert.equal(nextState.current.components.nativeHostSha256, 'abc');
+  } finally {
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('Wave 4 corner-case audit: pruneOldSnapshots protects live pointers, doctor --fix --dry-run is read-only, packBundle works under /test/ path, clients.mjs TOML multiline & isolation', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-wave4-audit-'));
+  try {
+    // 1. pruneOldSnapshots must protect snapshot referenced by live current/platform even beyond keep
+    const uh = join(workDir, 'uh');
+    const snaps = join(uh, 'snapshots');
+    await mkdir(join(snaps, 'v0.1.0', 'platform'), { recursive: true });
+    await mkdir(join(snaps, 'v0.1.1'), { recursive: true });
+    await mkdir(join(snaps, 'v0.1.2'), { recursive: true });
+    await mkdir(join(uh, 'current'), { recursive: true });
+    const base = Date.now() - 20_000;
+    for (const [i, n] of ['v0.1.0', 'v0.1.1', 'v0.1.2'].entries()) {
+      const ts = new Date(base + i * 2000);
+      await utimes(join(snaps, n), ts, ts);
+    }
+    await symlink(join(snaps, 'v0.1.0', 'platform'), join(uh, 'current', 'platform'), process.platform === 'win32' ? 'junction' : 'dir');
+    const removed = await pruneOldSnapshots(uh, { keep: 1 });
+    assert.deepEqual([...removed], ['v0.1.1']);
+    assert.ok((await readdir(snaps)).includes('v0.1.0'), 'live current/platform target snapshot must never be pruned');
+
+    // 2. packBundle filters relative paths so a parent directory named "test" never empties tarballs
+    const nestedRepo = join(workDir, 'test', 'my-repo');
+    await mkdir(join(nestedRepo, 'dist', 'cli'), { recursive: true });
+    await mkdir(join(nestedRepo, 'mcp', 'shared'), { recursive: true });
+    await mkdir(join(nestedRepo, 'mcp', 'browser_task', 'stagehand-extension'), { recursive: true });
+    await mkdir(join(nestedRepo, 'scripts'), { recursive: true });
+    await writeFile(join(nestedRepo, 'package.json'), JSON.stringify({ name: 'aap-nested', version: '0.3.0' }), 'utf8');
+    await writeFile(join(nestedRepo, 'dist', 'cli', 'index.js'), '// cli\n', 'utf8');
+    await writeFile(join(nestedRepo, 'scripts', 'windows.pyw'), '# pyw\n', 'utf8');
+    await writeFile(join(nestedRepo, 'mcp', 'hub.mjs'), '// hub\n', 'utf8');
+    await writeFile(join(nestedRepo, 'mcp', 'shared', 'aap-paths.mjs'), '// shared\n', 'utf8');
+    await writeFile(join(nestedRepo, 'mcp', 'browser_task', 'mcp.json'), JSON.stringify({ name: 'aap_browser_use', version: '1.0.0', entry: 'aap-browser.mjs' }), 'utf8');
+    await writeFile(join(nestedRepo, 'mcp', 'browser_task', 'aap-browser.mjs'), '// mcp\n', 'utf8');
+    await writeFile(join(nestedRepo, 'mcp', 'browser_task', 'stagehand-native-host.mjs'), '// host\n', 'utf8');
+    await writeFile(join(nestedRepo, 'mcp', 'browser_task', 'stagehand-extension', 'manifest.json'), await readFile(join(REPO_ROOT, 'mcp', 'browser_task', 'stagehand-extension', 'manifest.json'), 'utf8'), 'utf8');
+    const bundleMod = await import(pathToFileURL(join(REPO_ROOT, 'scripts', 'aap-bundle.mjs')).href) as {
+      packBundle(opts: { root: string; outDir: string }): Promise<{ manifest: { components: { cli: { bytes: number }; mcp: Record<string, { bytes: number }> } } }>;
+    };
+    const packed = await bundleMod.packBundle({ root: nestedRepo, outDir: join(workDir, 'out') });
+    assert.ok(packed.manifest.components.cli.bytes > 100);
+    assert.ok(packed.manifest.components.mcp.aap_browser_use!.bytes > 100);
+
+    // 3. mcp/clients.mjs supports single-quoted TOML, inline comments, multiline args, and error isolation
+    const clientsMod = await import(pathToFileURL(join(REPO_ROOT, 'mcp', 'clients.mjs')).href) as {
+      renderClient(target: { client: string; file: string; format: string }, before: string | null, servers: unknown[]): string;
+      installClients(targets: Array<{ client: string; file: string; format: string }>, servers: unknown[], opts?: { isolateErrors?: boolean }): Promise<Array<{ client: string; status: string }>>;
+    };
+    const tomlBefore = [
+      "[mcp_servers.aap]",
+      "command = 'C:\\Python\\pythonw.exe' # inline comment",
+      "args = [",
+      "  'C:\\old\\mcp\\stdio.pyw',",
+      "  'C:\\old\\node.exe',",
+      "  'C:\\old\\mcp\\supervisor.mjs',",
+      "  'aap',",
+      "  'C:\\old\\mcp\\hub.mjs',",
+      "]",
+      "tool_timeout_sec = 130",
+      "",
+    ].join('\n');
+    const renderedToml = clientsMod.renderClient(
+      { client: 'codex', file: join(workDir, 'config.toml'), format: 'toml' },
+      tomlBefore,
+      [{ name: 'aap', entry: 'C:\\new\\mcp\\hub.mjs', spec: { command: 'C:\\Py\\pythonw.exe', args: ['C:\\new\\mcp\\stdio.pyw', 'C:\\new\\node.exe', 'C:\\new\\mcp\\supervisor.mjs', 'aap', 'C:\\new\\mcp\\hub.mjs'] } }],
+    );
+    assert.ok(renderedToml.includes('C:\\\\new\\\\mcp\\\\hub.mjs'));
+    assert.equal(renderedToml.includes('C:\\old\\mcp\\hub.mjs'), false, 'multiline args remainder must be cleanly replaced');
+    assert.ok(renderedToml.includes('tool_timeout_sec = 130'));
+
+    const brokenJson = join(workDir, 'broken.json');
+    const goodJson = join(workDir, 'good.json');
+    await writeFile(brokenJson, '{ invalid json', 'utf8');
+    await writeFile(goodJson, '{}', 'utf8');
+    const receipts = await clientsMod.installClients(
+      [
+        { client: 'pi', file: brokenJson, format: 'json' },
+        { client: 'claude', file: goodJson, format: 'json' },
+      ],
+      [{ name: 'aap', entry: '/mcp/hub.mjs', spec: { command: 'node', args: ['/mcp/supervisor.mjs', 'aap', '/mcp/hub.mjs'] } }],
+      { isolateErrors: true },
+    );
+    assert.equal(receipts.find(r => r.client === 'pi')?.status, 'error');
+    assert.equal(receipts.find(r => r.client === 'claude')?.status, 'installed');
+
+    // 4. aap doctor --fix --dry-run must NOT mutate files or run fixes
+    const docIo = capture();
+    const docCode = await runCli(['doctor', '--fix', '--dry-run', '--json'], {
+      stdout: docIo.stdout,
+      stderr: docIo.stderr,
+      env: { ...process.env, AAP_DATA_DIR: join(workDir, 'doc-data'), AAP_UPDATE_HOME: join(workDir, 'doc-uh') },
+    });
+    assert.equal(docCode, 0);
+    const docParsed = JSON.parse(docIo.out) as { fixed: string[] };
+    assert.equal(docParsed.fixed.length, 0);
   } finally {
     await rm(workDir, { recursive: true, force: true });
   }

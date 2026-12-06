@@ -78,7 +78,7 @@ export function computeRecipeSkeleton(domain, steps, { origin: explicitOrigin } 
     if (domain === 'browser') {
       const op = String(step.op || '');
       if (op === 'goto') {
-        return { op, route: normalizeRouteTemplate(String(step.url || '').replace(PLACEHOLDER_RE, '0')) || ':url' };
+        return { op, route: normalizeRouteTemplate(String(step.url || '').replace(PLACEHOLDER_RE, '00')) || ':url' };
       }
       return {
         op,
@@ -282,31 +282,56 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
   const paramDescriptions = {};
 
   if (domain === 'desktop') {
+    const DESKTOP_BATCH_ACTIONS = new Set([
+      'click', 'double_click', 'right_click', 'move', 'drag', 'scroll',
+      'type_text', 'hotkey', 'key_hold', 'ax_press', 'ax_set_value',
+      'focus_app', 'open_app', 'clipboard_read', 'clipboard_write',
+      'move_window', 'resize_window', 'wait', 'wait_for_settle',
+    ]);
+    const DESKTOP_AX_ACTIONS = new Set(['ax_press', 'ax_set_value']);
+    const DESKTOP_COORD_REQUIRED_ACTIONS = new Set(['click', 'double_click', 'right_click', 'move', 'drag']);
     const rawDesktopSteps = [];
     const seenApps = new Set();
+    const skippedUnsupportedActions = new Set();
     let typeCount = 0;
     let setValCount = 0;
+    let clipboardWriteCount = 0;
     let rawCoordSteps = 0;
 
     for (const ev of list) {
       if (ev?.event !== 'action' && ev?.event !== 'batch_step' && ev?.event !== 'atomic_action') continue;
       if (ev.ok === false) continue;
-      const action = ev.action;
-      if (!action || ['wait_for_visual'].includes(action)) continue;
-      if (action === 'type_text') typeCount += 1;
-      if (action === 'ax_set_value') setValCount += 1;
+      const rawAction = ev.action;
+      if (!rawAction || rawAction === 'wait_for_visual') continue;
+      if (rawAction === 'key_press' && typeof ev.key === 'string' && ev.key.trim()) {
+        rawDesktopSteps.push({ ...ev, action: 'hotkey', keys: [ev.key.trim()], key: undefined });
+        continue;
+      }
+      if (!DESKTOP_BATCH_ACTIONS.has(rawAction)) {
+        skippedUnsupportedActions.add(String(rawAction));
+        continue;
+      }
+      if (rawAction === 'type_text') typeCount += 1;
+      if (rawAction === 'ax_set_value') setValCount += 1;
+      if (rawAction === 'clipboard_write') clipboardWriteCount += 1;
       rawDesktopSteps.push(ev);
     }
 
     let typeSeq = 0;
     let setValSeq = 0;
+    let clipboardWriteSeq = 0;
     for (const ev of rawDesktopSteps) {
       const action = ev.action;
       const step = { action };
-      const hasStartCoords = !ev.elementId && typeof ev.x === 'number' && typeof ev.y === 'number';
-      const hasEndCoords = typeof ev.endX === 'number' && typeof ev.endY === 'number';
-      if (ev.elementId) {
+      const isAxAction = DESKTOP_AX_ACTIONS.has(action);
+      const hasStartCoords = !isAxAction && typeof ev.x === 'number' && typeof ev.y === 'number';
+      const hasEndCoords = !isAxAction && typeof ev.endX === 'number' && typeof ev.endY === 'number';
+      if (isAxAction && ev.elementId) {
         step.elementId = ev.elementId;
+      }
+      if (DESKTOP_COORD_REQUIRED_ACTIONS.has(action) && (!hasStartCoords || (action === 'drag' && !hasEndCoords))) {
+        warnings.push(`Skipped desktop ${action} step missing replayable screen/window coordinates.`);
+        continue;
       }
       if (hasStartCoords && hasEndCoords) {
         if (ev.coordinateSpace === 'normalized') {
@@ -367,10 +392,16 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
           }
         }
       }
-      if (Array.isArray(ev.keys)) step.keys = ev.keys;
-      if (ev.key) step.key = ev.key;
-      if (typeof ev.durationMs === 'number' && (action === 'key_hold' || action === 'wait')) step.durationMs = ev.durationMs;
-      if (ev.useScanCode === true) step.useScanCode = true;
+      if (action === 'resize_window') {
+        if (typeof ev.width === 'number' && Number.isFinite(ev.width) && ev.width > 0) step.width = Math.round(ev.width);
+        if (typeof ev.height === 'number' && Number.isFinite(ev.height) && ev.height > 0) step.height = Math.round(ev.height);
+      }
+      if (Array.isArray(ev.keys) && action === 'hotkey') step.keys = ev.keys;
+      if (ev.key && action === 'key_hold') step.key = ev.key;
+      if (typeof ev.durationMs === 'number' && Number.isFinite(ev.durationMs) && (action === 'key_hold' || action === 'wait' || action === 'wait_for_settle')) {
+        step.durationMs = Math.max(50, Math.min(15_000, Math.round(ev.durationMs)));
+      }
+      if (ev.useScanCode === true && (action === 'key_hold' || action === 'hotkey')) step.useScanCode = true;
       if (typeof ev.deltaY === 'number' && action === 'scroll') step.deltaY = ev.deltaY;
       if (ev.appName) {
         step.appName = ev.appName;
@@ -388,9 +419,18 @@ export function compileRecipeArtifactFromTraceEvents(events, { domain = 'desktop
         step.text = `{{${paramName}}}`;
         paramDescriptions[paramName] = ev.elementId ? `Value for control ${ev.elementId}` : `Desktop control value #${setValSeq}`;
       }
+      if (action === 'clipboard_write') {
+        clipboardWriteSeq += 1;
+        const paramName = clipboardWriteCount <= 1 ? 'clipboard_text' : `clipboard_text_${clipboardWriteSeq}`;
+        step.text = `{{${paramName}}}`;
+        paramDescriptions[paramName] = `Clipboard text #${clipboardWriteSeq}`;
+      }
       steps.push(step);
     }
 
+    if (skippedUnsupportedActions.size > 0) {
+      warnings.push(`Skipped desktop action(s) not supported by deterministic desktop_batch replay: ${[...skippedUnsupportedActions].join(', ')}.`);
+    }
     if (rawCoordSteps > 0) {
       warnings.push(`${rawCoordSteps} step(s) rely on raw screen coordinates without elementId or window bounds; replay may be sensitive to resolution changes.`);
     }

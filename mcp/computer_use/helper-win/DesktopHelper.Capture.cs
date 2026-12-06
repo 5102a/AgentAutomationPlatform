@@ -109,7 +109,7 @@ namespace AapDesktopHelper
                 bool isForeground = targetHwnd != IntPtr.Zero && targetHwnd == GetForegroundWindow();
                 if (mode == "window" && targetHwnd != IntPtr.Zero && region == null && !forceScreen && (!compositeWindow || !isForeground))
                 {
-                    rawBmp = CaptureWindowDirect(targetHwnd, capW, capH);
+                    rawBmp = CaptureWindowDirect(targetHwnd, capX, capY, capW, capH);
                 }
                 if (rawBmp == null)
                 {
@@ -226,34 +226,64 @@ namespace AapDesktopHelper
             }
         }
 
-        private static Bitmap CaptureWindowDirect(IntPtr hwnd, int width, int height)
+        private static Bitmap CaptureWindowDirect(IntPtr hwnd, int capX, int capY, int capW, int capH)
         {
+            Bitmap fullBmp = null;
             try
             {
-                var bmp = new Bitmap(width, height, PixelFormat.Format32bppArgb);
-                using (var g = Graphics.FromImage(bmp))
+                RECT winRect;
+                bool hasWinRect = GetWindowRect(hwnd, out winRect);
+                int fullW = hasWinRect ? Math.Max(1, winRect.Right - winRect.Left) : capW;
+                int fullH = hasWinRect ? Math.Max(1, winRect.Bottom - winRect.Top) : capH;
+                fullBmp = new Bitmap(fullW, fullH, PixelFormat.Format32bppArgb);
+                using (var g = Graphics.FromImage(fullBmp))
                 {
                     IntPtr hdc = g.GetHdc();
+                    bool hdcReleased = false;
                     try
                     {
                         bool ok = PrintWindow(hwnd, hdc, PW_RENDERFULLCONTENT);
                         if (!ok) ok = PrintWindow(hwnd, hdc, 0);
+                        g.ReleaseHdc(hdc);
+                        hdcReleased = true;
                         if (!ok)
                         {
-                            g.ReleaseHdc(hdc);
-                            bmp.Dispose();
+                            fullBmp.Dispose();
+                            fullBmp = null;
                             return null;
                         }
                     }
                     finally
                     {
-                        try { g.ReleaseHdc(hdc); } catch { }
+                        if (!hdcReleased)
+                        {
+                            try { g.ReleaseHdc(hdc); } catch { }
+                        }
                     }
                 }
-                return bmp;
+                if (!hasWinRect) return fullBmp;
+                int offX = Math.Max(0, Math.Min(fullW - 1, capX - winRect.Left));
+                int offY = Math.Max(0, Math.Min(fullH - 1, capY - winRect.Top));
+                int cropW = Math.Max(1, Math.Min(capW, fullW - offX));
+                int cropH = Math.Max(1, Math.Min(capH, fullH - offY));
+                if (offX == 0 && offY == 0 && cropW == fullW && cropH == fullH && cropW == capW && cropH == capH)
+                {
+                    var ret = fullBmp;
+                    fullBmp = null;
+                    return ret;
+                }
+                var cropped = new Bitmap(capW, capH, PixelFormat.Format32bppArgb);
+                using (var cg = Graphics.FromImage(cropped))
+                {
+                    cg.DrawImage(fullBmp, new Rectangle(0, 0, cropW, cropH), new Rectangle(offX, offY, cropW, cropH), GraphicsUnit.Pixel);
+                }
+                fullBmp.Dispose();
+                fullBmp = null;
+                return cropped;
             }
             catch
             {
+                if (fullBmp != null) { try { fullBmp.Dispose(); } catch { } }
                 return null;
             }
         }

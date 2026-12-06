@@ -483,6 +483,7 @@ function connect() {
   handshake = new Promise(resolve => {
     port.onMessage.addListener(message => {
       if (message.type === 'status') {
+        reconnectAttempt = 0;
         state = message;
         if (message.autoApproveProvider && !headlessAutoApproved && native === port) {
           headlessAutoApproved = true;
@@ -502,7 +503,6 @@ function connect() {
     port.onDisconnect.addListener(() => {
       if (native !== port) return;
       native = undefined;
-      reconnectAttempt = 0;
       clearPendingMockEvals('Native host disconnected.');
       state = { message: chrome.runtime.lastError?.message || '本机 AAP 已断开。' };
       for (const task of tabs.keys()) void closeTab(task).catch(() => {});
@@ -536,7 +536,8 @@ let reconnectAttempt = 0;
 let reconnectTimer = null;
 function scheduleReconnect() {
   if (reconnectTimer || typeof setTimeout !== 'function') return;
-  const delay = RECONNECT_DELAYS_MS[Math.min(reconnectAttempt, RECONNECT_DELAYS_MS.length - 1)];
+  if (reconnectAttempt >= RECONNECT_DELAYS_MS.length) return;
+  const delay = RECONNECT_DELAYS_MS[reconnectAttempt];
   reconnectAttempt += 1;
   reconnectTimer = setTimeout(() => {
     reconnectTimer = null;
@@ -546,7 +547,7 @@ function scheduleReconnect() {
     } catch {
       // connectNative 同步抛错时也要继续排下一次
     }
-    if (!native) scheduleReconnect();
+    if (!native && reconnectAttempt < RECONNECT_DELAYS_MS.length) scheduleReconnect();
   }, delay);
 }
 
@@ -611,7 +612,7 @@ const denied = new Set(['Page.setDownloadBehavior', 'Emulation.setUserAgentOverr
  * 只对捕获类命令生效，且必须逐字还原原参数——它改的是页面布局，泄漏出去会让后续操作看到
  * 错误的视口。还原失败也不阻断截图，因为截图本身已经拿到了。
  */
-async function nudgeFrameForCapture(target, method, params) {
+async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
   if (method !== 'Page.captureScreenshot') return null;
   const requested = params?.clip;
   // 有 clip/captureBeyondViewport 时视口尺寸已经被调用方显式覆盖，再动度量会改变结果，跳过。
@@ -619,16 +620,24 @@ async function nudgeFrameForCapture(target, method, params) {
   const origin = await chrome.debugger.sendCommand(target, 'Page.getLayoutMetrics').catch(() => null);
   const viewport = origin?.cssVisualViewport;
   if (!viewport || !(viewport.clientWidth > 0) || !(viewport.clientHeight > 0)) return null;
-  const restore = {
-    width: viewport.clientWidth,
-    height: viewport.clientHeight,
-    ...(typeof origin.cssDevicePixelRatio === 'number' ? { deviceScaleFactor: origin.cssDevicePixelRatio } : {}),
-  };
-  // 多 1px 再还原：合成器只要看到度量变化就会重绘一帧。
-  await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', { ...restore, width: restore.width + 1 })
+  const savedOverride = tab?.deviceMetricsOverrides?.get?.(targetTabId) || null;
+  const width = Math.max(1, Math.round(savedOverride?.width ?? viewport.clientWidth));
+  const height = Math.max(1, Math.round(savedOverride?.height ?? viewport.clientHeight));
+  const rawDpr = savedOverride?.deviceScaleFactor ?? origin.cssDevicePixelRatio;
+  const deviceScaleFactor = typeof rawDpr === 'number' && Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+  const mobile = Boolean(savedOverride?.mobile);
+  const baseMetrics = savedOverride
+    ? { ...savedOverride, width, height, deviceScaleFactor, mobile }
+    : { width, height, deviceScaleFactor, mobile };
+  // 多 1px 再还原：合成器只要看到度量变化就会重绘一帧；还原时若原本未设置自定义 override 则彻底 clear，避免锁死桌面视口。
+  await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', { ...baseMetrics, width: width + 1 })
     .catch(() => {});
   return async () => {
-    await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', restore).catch(() => {});
+    if (savedOverride) {
+      await chrome.debugger.sendCommand(target, 'Emulation.setDeviceMetricsOverride', savedOverride).catch(() => {});
+    } else {
+      await chrome.debugger.sendCommand(target, 'Emulation.clearDeviceMetricsOverride').catch(() => {});
+    }
   };
 }
 async function respond(port, { id, op, task, method, params, sessionId, keepOpen, laneHeaders, laneUrlPrefixes, mockRoutes, foreground, dialogPolicy, downloadDir, tabId: requestedTabId, url: requestedUrl, action, promptText }) {
@@ -641,6 +650,7 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
         children: new Map(),
         popups: new Set(),
         attachedTabs: new Set(),
+        deviceMetricsOverrides: new Map(),
         laneHeaders,
         laneUrlPrefixes,
         scopedInstalls: new Map(),
@@ -834,9 +844,14 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
           delete cmdParams.contextId;
         }
         try {
-          const restoreFrame = await nudgeFrameForCapture(sessionTarget(targetTabId, sessionId), method, cmdParams).catch(() => null);
+          const restoreFrame = await nudgeFrameForCapture(sessionTarget(targetTabId, sessionId), method, cmdParams, tab, targetTabId).catch(() => null);
           try {
             result = await chrome.debugger.sendCommand(sessionTarget(targetTabId, sessionId), method, cmdParams);
+            if (!sessionId && method === 'Emulation.setDeviceMetricsOverride' && cmdParams.width > 0 && cmdParams.height > 0) {
+              tab.deviceMetricsOverrides?.set(targetTabId, { ...cmdParams });
+            } else if (!sessionId && method === 'Emulation.clearDeviceMetricsOverride') {
+              tab.deviceMetricsOverrides?.delete(targetTabId);
+            }
           } finally {
             if (restoreFrame) await restoreFrame();
           }
@@ -865,11 +880,11 @@ async function respond(port, { id, op, task, method, params, sessionId, keepOpen
   }
 }
 
-function reportDetached(task) {
+function reportDetached(task, reason = 'unknown') {
   const port = native;
   void closeTab(task).then(
-    () => { if (native === port) send({ type: 'detached', task }); },
-    () => { if (native === port) send({ type: 'detached', task, cleanupUnverified: true }); },
+    () => { if (native === port) send({ type: 'detached', task, reason }); },
+    () => { if (native === port) send({ type: 'detached', task, reason, cleanupUnverified: true }); },
   );
 }
 
@@ -1235,15 +1250,34 @@ chrome.debugger.onEvent.addListener(({ tabId, sessionId }, method, params) => {
 });
 function disconnected(tabId, reason = 'unknown') {
   for (const [task, tab] of tabs) {
-    if (tab.id !== tabId) continue;
-    if (!tab.closing) {
-      if (tab.laneHeaders) reportDetached(task);
-      else {
-        void closeTab(task).catch(() => {});
-        send({ type: 'detached', task, reason });
+    if (tab.id === tabId) {
+      if (!tab.closing) {
+        // 统一先等待 closeTab(task) 把 tabs.delete(task) 与清理收口完毕，再发 detached，
+        // 防止原生宿主原地 recoverTaskTab 立即发 open(task.id) 时撞上 "Task tab already exists"。
+        reportDetached(task, reason);
+      }
+      break;
+    }
+    if (tab.attachedTabs?.has(tabId) || tab.activeTabId === tabId || tab.popups?.has(tabId)) {
+      tab.attachedTabs?.delete(tabId);
+      tab.networkEnabledTabs?.delete(tabId);
+      tab.deviceMetricsOverrides?.delete(tabId);
+      if (tab.activeTabId === tabId) {
+        tab.activeTabId = tab.id;
+        if (tab.id !== undefined && !tab.closing) {
+          void chrome.debugger.sendCommand({ tabId: tab.id }, 'Runtime.disable').catch(() => {})
+            .then(() => chrome.debugger.sendCommand({ tabId: tab.id }, 'Runtime.enable').catch(() => {}));
+          if (tab.recording && tab.recordingTabId === tabId) {
+            tab.recordingTabId = tab.id;
+            void chrome.debugger.sendCommand(
+              { tabId: tab.id },
+              'Page.startScreencast',
+              tab.recordingParams || { format: 'jpeg', quality: 75, maxWidth: 1280, maxHeight: 900, everyNthFrame: 1 },
+            ).catch(() => {});
+          }
+        }
       }
     }
-    break;
   }
 }
 chrome.tabs.onCreated.addListener(tab => {
@@ -1253,6 +1287,9 @@ chrome.tabs.onCreated.addListener(tab => {
     if (task.id === tab.openerTabId || task.popups.has(tab.openerTabId)) {
       task.popups.add(tab.id);
       if (tab.id !== undefined && tab.windowId !== undefined) void groupTaskTab(tab.id, tab.windowId);
+      if (tab.id !== undefined && task.laneUrlPrefixes) {
+        void installScopedLaneHeaders(task, tab.id).catch(() => {});
+      }
       send({
         type: 'event',
         task: taskId,
@@ -1265,7 +1302,9 @@ chrome.tabs.onCreated.addListener(tab => {
 chrome.tabs.onRemoved.addListener(tabId => {
   for (const [taskId, task] of tabs) {
     const hadPopup = task.popups.delete(tabId);
+    task.attachedTabs?.delete(tabId);
     task.networkEnabledTabs?.delete(tabId);
+    task.deviceMetricsOverrides?.delete(tabId);
     if (hadPopup) {
       send({ type: 'event', task: taskId, method: 'AAP.childTabClosed', params: { tabId } });
     }

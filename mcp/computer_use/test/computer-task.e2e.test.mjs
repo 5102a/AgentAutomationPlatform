@@ -198,6 +198,15 @@ rl.on('line', line => {
       result = { action: req.params.action, cursor: state.cursor, note: 'visual_changed=180ms diff=4.2' };
       process.stdout.write(JSON.stringify({ id: req.id, ok: true, result }) + '\\n');
       return;
+    } else if (req.params.action === 'focus_app' || req.params.action === 'focus_pid') {
+      const target = state.windows.find(w =>
+        (req.params.windowId !== undefined && w.windowId === req.params.windowId)
+        || (req.params.pid !== undefined && w.pid === req.params.pid)
+        || (req.params.appName && String(w.appName || '').toLowerCase() === String(req.params.appName).toLowerCase()),
+      );
+      if (target) {
+        for (const w of state.windows) w.focused = (w.windowId === target.windowId);
+      }
     } else if (req.params.action === 'key_press' && state.failKeyPress) {
       process.stdout.write(JSON.stringify({ id: req.id, ok: false, error: { code: 'KEY_FAILED', message: 'Simulated key failure' } }) + '\\n');
       return;

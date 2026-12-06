@@ -7,7 +7,7 @@
  */
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, mkdir, readdir, readFile } from 'node:fs/promises';
+import { access, mkdir, readdir, readFile, rename, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
@@ -101,6 +101,7 @@ export async function buildWindowsHelper({
     ...(hasWinrtOcr ? ocrWinmds : []),
   ];
 
+  const tmpExe = `${outExe}.tmp.${process.pid}`;
   const cscPlatform = arch === 'x64' ? 'x64' : arch === 'ia32' ? 'x86' : 'anycpu';
   const args = [
     '/nologo',
@@ -109,7 +110,7 @@ export async function buildWindowsHelper({
     '/optimize+',
     ...(hasWinrtOcr ? ['/define:HAS_WINRT_OCR'] : []),
     ...refs.map(ref => `/reference:${ref}`),
-    `/out:${outExe}`,
+    `/out:${tmpExe}`,
     ...csFiles,
   ];
 
@@ -124,8 +125,36 @@ export async function buildWindowsHelper({
       },
     });
   } catch (err) {
+    await rm(tmpExe, { force: true }).catch(() => {});
     const detail = [err.stdout, err.stderr].filter(Boolean).join('\n').trim();
     throw new Error(`Failed to compile Windows Desktop Helper: ${detail || err.message}`);
+  }
+
+  // Windows 允许将正在运行的 .exe 重命名为 .old.*，随后再原子落位新编译产物，彻底规避 CS0016 文件占用报错
+  const oldExe = `${outExe}.old.${process.pid}.${Date.now()}`;
+  let movedOld = false;
+  if (await fileExists(outExe)) {
+    try {
+      await rename(outExe, oldExe);
+      movedOld = true;
+    } catch (renameErr) {
+      await rm(tmpExe, { force: true }).catch(() => {});
+      throw new Error(`Failed to stage existing Windows Desktop Helper for atomic swap: ${renameErr.message}`);
+    }
+  }
+  try {
+    await rename(tmpExe, outExe);
+  } catch (swapErr) {
+    if (movedOld) await rename(oldExe, outExe).catch(() => {});
+    await rm(tmpExe, { force: true }).catch(() => {});
+    throw new Error(`Failed to activate compiled Windows Desktop Helper: ${swapErr.message}`);
+  }
+  // 顺手清理上次热替换遗留且已退出进程释放的 .old.* 垃圾文件
+  const entries = await readdir(outDir).catch(() => []);
+  for (const name of entries) {
+    if (name.startsWith('aap-desktop-helper.exe.old.') || name.startsWith('aap-desktop-helper.exe.tmp.')) {
+      await rm(path.join(outDir, name), { force: true }).catch(() => {});
+    }
   }
 
   await atomicWriteText(stampPath, `${digest}\n`);

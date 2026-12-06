@@ -91,7 +91,7 @@ export function createEphemeralTabPool({
       return entries.has(sessionId);
     },
 
-    async register({ session, selected, ttlMs }) {
+    async register({ session, selected, ttlMs, shieldMode = null }) {
       const task = registerLock.then(async () => {
         if (closed) {
           await session?.finish?.(false).catch(() => {});
@@ -115,6 +115,7 @@ export function createEphemeralTabPool({
           sessionId,
           session,
           selected,
+          shieldMode: shieldMode ?? null,
           busy: false,
           createdAt: Date.now(),
           lastUsedAt: Date.now(),
@@ -156,7 +157,7 @@ export function createEphemeralTabPool({
       clearTimer(entry);
       entry.busy = true;
       entry.lastUsedAt = Date.now();
-      return { session: entry.session, selected: entry.selected, idleTtlMs: entry.idleTtlMs };
+      return { session: entry.session, selected: entry.selected, idleTtlMs: entry.idleTtlMs, shieldMode: entry.shieldMode ?? null };
     },
 
     async release(sessionId, { close = false, ttlMs } = {}) {

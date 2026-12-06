@@ -148,7 +148,7 @@ test('MCP Supervisor：不断开 stdio 连接自动热切新版代码、推送 t
   const child = spawn(process.execPath, [SUPERVISOR_PATH, 'demo_mcp', join(currentServerDir, 'server.mjs')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    env: { ...process.env, AAP_MCP_GENERATION_FILE: generationFile },
+    env: { ...process.env, AAP_DATA_DIR: workDir, AAP_MCP_GENERATION_FILE: generationFile },
   });
 
   try {
@@ -226,7 +226,7 @@ test('MCP Supervisor 混沌测试：新版启动即崩溃时自动拉黑并回�
   const child = spawn(process.execPath, [SUPERVISOR_PATH, 'demo_mcp', join(currentServerDir, 'server.mjs')], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    env: { ...process.env, AAP_MCP_GENERATION_FILE: generationFile },
+    env: { ...process.env, AAP_DATA_DIR: workDir, AAP_MCP_GENERATION_FILE: generationFile },
   });
 
   try {
@@ -303,7 +303,7 @@ rl.on('line', line => {
   const child = spawn(process.execPath, [SUPERVISOR_PATH, 'aap', hubEntry], {
     stdio: ['pipe', 'pipe', 'pipe'],
     windowsHide: true,
-    env: { ...process.env },
+    env: { ...process.env, AAP_DATA_DIR: workDir },
   });
 
   try {
@@ -359,6 +359,7 @@ test('supervisor spins down idle worker and transparently wakes latest version o
     windowsHide: true,
     env: {
       ...process.env,
+      AAP_DATA_DIR: workDir,
       AAP_MCP_GENERATION_FILE: generationFile,
       AAP_MCP_IDLE_SHUTDOWN_MS: '250',
     },
@@ -583,6 +584,69 @@ rl.on('line', line => {
     await new Promise(r => setTimeout(r, 350));
     const afterTtl = await req('tools/call', { name: 'ping', arguments: {} });
     assert.equal(JSON.parse(afterTtl.content[0].text).version, 'v3-ttl-ok');
+  } finally {
+    try { child.stdin.end(); } catch {}
+    await new Promise(resolveExit => {
+      if (child.exitCode !== null) return resolveExit();
+      const t = setTimeout(() => { try { child.kill('SIGKILL'); } catch {} resolveExit(); }, 3000);
+      t.unref?.();
+      child.once('exit', () => { clearTimeout(t); resolveExit(); });
+    });
+    await rm(workDir, { recursive: true, force: true });
+  }
+});
+
+test('MCP Supervisor crash-loop rollback triggers even when bad version passes initialize handshake', async () => {
+  const workDir = await mkdtemp(join(tmpdir(), 'aap-sup-crashloop-'));
+  const v1Dir = join(workDir, 'snap-v1');
+  const v2BadDir = join(workDir, 'snap-v2-crash-on-call');
+  const currentLink = join(workDir, 'current');
+  const generationFile = join(workDir, '.generation');
+  await mkdir(v1Dir, { recursive: true });
+  await mkdir(v2BadDir, { recursive: true });
+
+  await writeFile(join(v1Dir, 'worker.mjs'), makeMockWorkerScript('v1-stable', [{ name: 'ping', description: 'v1' }]));
+  // v2 passes initialize & tools/list cleanly, then crashes on tools/call!
+  await writeFile(join(v2BadDir, 'worker.mjs'), `
+import readline from 'node:readline';
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', line => {
+  const trimmed = line.trim();
+  if (!trimmed) return;
+  const msg = JSON.parse(trimmed);
+  if (msg.method === 'initialize') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2024-11-05', capabilities: { tools: {} }, serverInfo: { name: 'demo', version: 'v2-crash' } } }) + '\\n');
+  } else if (msg.method === 'tools/list') {
+    process.stdout.write(JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { tools: [{ name: 'ping' }] } }) + '\\n');
+  } else if (msg.method === 'tools/call') {
+    process.exit(9);
+  }
+});
+`);
+  await switchDirLink(v1Dir, currentLink);
+  await writeFile(generationFile, JSON.stringify({ release: 'v1', generation: 'cl-gen-1' }));
+
+  const child = spawn(process.execPath, [SUPERVISOR_PATH, 'crashloop_demo', join(currentLink, 'worker.mjs')], {
+    stdio: ['pipe', 'pipe', 'pipe'],
+    windowsHide: true,
+    env: { ...process.env, AAP_DATA_DIR: workDir, AAP_MCP_GENERATION_FILE: generationFile },
+  });
+  try {
+    const rpc = createJsonRpcClient(child);
+    await rpc.request('initialize', { protocolVersion: '2024-11-05', capabilities: {}, clientInfo: { name: 't', version: '1' } });
+    rpc.notify('notifications/initialized');
+    const ok1 = await rpc.request('tools/call', { name: 'ping', arguments: {} });
+    assert.equal(JSON.parse(ok1.content[0].text).version, 'v1-stable');
+
+    // Reload into v2 (passes initialize handshake, crashes on every tools/call)
+    await switchDirLink(v2BadDir, currentLink);
+    await writeFile(generationFile, JSON.stringify({ release: 'v2-bad', generation: 'cl-gen-2' }));
+    for (let i = 0; i < 3; i += 1) {
+      await assert.rejects(() => rpc.request('tools/call', { name: 'ping', arguments: {} }), /exited \(code=9/);
+    }
+    // 4th call must automatically roll back to v1-stable because v2 was never promoted to lastGoodTarget!
+    const recovered = await rpc.request('tools/call', { name: 'ping', arguments: {} });
+    assert.equal(JSON.parse(recovered.content[0].text).version, 'v1-stable');
   } finally {
     try { child.stdin.end(); } catch {}
     await new Promise(resolveExit => {

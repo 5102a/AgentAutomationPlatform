@@ -4,6 +4,7 @@ import path from 'node:path';
 import { getDesktopPlatformCapabilities } from './platform.mjs';
 import {
   HUMAN_INTERRUPT_THRESHOLD_PX,
+  checkFocusScope,
   checkSensitiveWindow,
   checkWindowGuard,
   detectHumanTakeover,
@@ -287,7 +288,7 @@ export async function runDesktopAgentTask({
     try {
       const cap = await helper.call('capture', {
         mode: useWin ? 'window' : 'full',
-        ...(useWin ? { windowId: effectiveWindowId, compositeWindow: !background } : displayId !== undefined ? { displayId } : {}),
+        ...(useWin ? { windowId: effectiveWindowId, compositeWindow: !background } : effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
         ...(guideMode !== 'off' ? { forceScreen: true } : {}),
         maxDimension: recConfig.maxDimension || 1280,
         format: 'jpeg',
@@ -562,7 +563,39 @@ export async function runDesktopAgentTask({
       && !actInput.submit;
 
     const runWithMicroBorrow = async fn => {
-      if (!background) return await fn();
+      if (!background) {
+        if (targetApp || effectiveWindowId !== undefined) {
+          const snap = prefetchedWinSnap || latestWinSnap || await helper.call('list_windows', {}, { signal: deadline });
+          const scopeCheck = checkFocusScope(snap, {
+            targetApp: allowedApps.length ? allowedApps : undefined,
+            targetWindowId: effectiveWindowId,
+          });
+          if (!scopeCheck.ok) {
+            const matched = resolveMatchingWindow(snap);
+            if (matched && (matched.windowId !== undefined || matched.appName || matched.pid)) {
+              if (matched.windowId !== undefined || matched.appName) {
+                await helper.call('perform_action', {
+                  action: 'focus_app',
+                  ...(matched.windowId !== undefined ? { windowId: matched.windowId } : {}),
+                  ...(matched.appName ? { appName: matched.appName } : {}),
+                }, { signal: deadline });
+              } else if (matched.pid) {
+                await helper.call('perform_action', { action: 'focus_pid', pid: matched.pid }, { signal: deadline });
+              }
+              const refocusedSnap = await helper.call('list_windows', {}, { signal: deadline });
+              latestWinSnap = refocusedSnap;
+              const postGuard = checkWindowGuard(refocusedSnap, {
+                targetApp: allowedApps.length ? allowedApps : undefined,
+                targetWindowId: effectiveWindowId,
+              });
+              if (!postGuard.ok) {
+                throw Object.assign(new Error(postGuard.message), { code: postGuard.code });
+              }
+            }
+          }
+        }
+        return await fn();
+      }
       if (borrowCtx) {
         if (!borrowCtx.borrowed) {
           const snap = prefetchedWinSnap || await helper.call('list_windows', {}, { signal: deadline });
@@ -1007,8 +1040,10 @@ export async function runDesktopAgentTask({
   });
   const runtimePlatform = initialObs.winSnap?.platform || process.platform;
   platformCaps = getDesktopPlatformCapabilities(runtimePlatform).capabilities;
+  const WINDOWS_ONLY_TOOLS = new Set(['drag_path', 'mouse_move_relative', 'key_hold', 'show_desktop']);
   activeTools = activeTools
     .filter(t => {
+      if (runtimePlatform !== 'win32' && WINDOWS_ONLY_TOOLS.has(t.name)) return false;
       if (t.name === 'window_manage' && !platformCaps.windowManage) return false;
       if (t.name === 'annotate' && !platformCaps.imageAnnotations) return false;
       if (t.name === 'guide_step' && !platformCaps.liveGuideOverlay) return false;
@@ -1171,6 +1206,7 @@ export async function runDesktopAgentTask({
 
     const toolResults = [];
     for (const call of toolUses) {
+      if (deadline.aborted) break;
       onProgress?.({ kind: 'tool_start', tool: call.name, step: stepCount + 1 });
       const input = call.input ?? {};
       const localAnswer = toolUses.length === 1 && guideMode === 'off' && recConfig?.mode !== 'manual'
@@ -1644,6 +1680,14 @@ export async function runDesktopAgentTask({
           const items = Array.isArray(input.annotations) ? input.annotations : [];
           if (items.length === 0) throw new Error('annotate requires at least one annotation.');
           const winBounds = latestFullCaptureBounds || latestA11y?.windowBounds || latestCapture?.logicalBounds || { x: 0, y: 0, width: 1280, height: 720 };
+          const annRefBounds = input.region
+            ? {
+                x: winBounds.x + (input.region.x / 1000) * winBounds.width,
+                y: winBounds.y + (input.region.y / 1000) * winBounds.height,
+                width: Math.max(1, (input.region.width / 1000) * winBounds.width),
+                height: Math.max(1, (input.region.height / 1000) * winBounds.height),
+              }
+            : winBounds;
           const resolved = items.map(item => {
             if (item.box) {
               return { box: item.box, label: item.label, severity: item.severity || 'bug' };
@@ -1652,13 +1696,13 @@ export async function runDesktopAgentTask({
             if (!el?.bounds) {
               throw new Error(`Annotation target "${item.elementId}" not found in latest accessibility snapshot.`);
             }
-            return { box: boundsToNormalizedBox(el.bounds, winBounds, { minSize: 8 }), label: item.label, severity: item.severity || 'bug' };
+            return { box: boundsToNormalizedBox(el.bounds, annRefBounds, { minSize: 8 }), label: item.label, severity: item.severity || 'bug' };
           });
           const annPath = path.join(screenshotDir || config.screenshotRoot, `${trace.id}-annotated-${annotatedShots.length + 1}.png`);
           const useWin = effectiveWindowId !== undefined;
           const cap = await helper.call('capture', {
             mode: useWin ? 'window' : 'full',
-            ...(useWin ? { windowId: effectiveWindowId, compositeWindow: !background } : displayId !== undefined ? { displayId } : {}),
+            ...(useWin ? { windowId: effectiveWindowId, compositeWindow: !background } : effectiveDisplayId !== undefined ? { displayId: effectiveDisplayId } : {}),
             maxDimension: 1600,
             format: 'png',
             outputPath: annPath,
@@ -1771,7 +1815,25 @@ export async function runDesktopAgentTask({
                   .catch(() => ({ reason: 'visual_error', visualDone: true }));
                 const res = await Promise.race([nextPromise, visualP]);
                 advanceReason = res.reason;
-                if (!res.visualDone) visualAbort.abort();
+                if (!res.visualDone) {
+                  // Ctrl+Alt+N 在原生 Helper 中已同步触发 SignalVisualWaitInterrupt，等待 visualP 自然退出以避免误杀进程丢失浮层和热键
+                  const settled = await Promise.race([
+                    visualP.then(() => true),
+                    new Promise(r => {
+                      const t = setTimeout(() => r(false), 500);
+                      t.unref?.();
+                    }),
+                  ]);
+                  if (!settled) {
+                    visualAbort.abort();
+                    if (showIndicator && overlayShownByTask && platformCaps.overlayAnnotations) {
+                      void helper.call('overlay_show', {
+                        title: 'AAP Computer Use 运行中',
+                        detail: `${goal.slice(0, 42)} · Ctrl+Alt+F12 退出`,
+                      }, { signal: deadline }).catch(() => {});
+                    }
+                  }
+                }
               }
             } finally {
               if (manualTimer) clearTimeout(manualTimer);
@@ -1968,6 +2030,9 @@ export async function runDesktopAgentTask({
           ],
         });
       } catch (err) {
+        if (deadline.aborted || err?.code === 'ABORTED' || err?.name === 'AbortError') {
+          throw err;
+        }
         if (isElevatedFocusLockError(err)) {
           await trace.record('blocked', { code: 'FOREGROUND_LOCKED_BY_ELEVATED_WINDOW', step: stepCount, tool: call.name, message: err.message });
           return await finalizeResult({

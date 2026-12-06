@@ -453,3 +453,62 @@ test('profile-scoped Network cookie CDP commands are allowlisted on task tabs', 
     ['Network.enable', 'Network.getAllCookies', 'Network.clearBrowserCookies', 'Network.setCookies'],
   );
 });
+
+test('closing active child tab falls back activeTabId to main tab and primary detach awaits closeTab before signaling detached', async () => {
+  let onRemoved;
+  const sent = [];
+  const messages = [];
+  let nextTabId = 100;
+  let resolveSlowRemove;
+  const event = { addListener() {} };
+  const port = { postMessage: msg => messages.push(msg) };
+  const chrome = {
+    tabs: {
+      onCreated: event,
+      onRemoved: { addListener(fn) { onRemoved = fn; } },
+      create: async ({ url } = {}) => ({ id: ++nextTabId, windowId: 1, url: url || 'about:blank', title: 't' }),
+      get: async tabId => ({ id: tabId, windowId: 1, url: `https://example.test/tab/${tabId}`, title: `Tab ${tabId}` }),
+      remove: async tabId => {
+        if (tabId === 101) await new Promise(r => { resolveSlowRemove = r; });
+      },
+    },
+    debugger: {
+      onEvent: event,
+      onDetach: event,
+      attach: async () => {},
+      detach: async () => {},
+      sendCommand: async (target, method) => {
+        sent.push({ tabId: target.tabId, method });
+        if (method === 'Target.getTargetInfo') return { targetInfo: { targetId: `page-${target.tabId}`, type: 'page' } };
+        return {};
+      },
+    },
+    windows: { getLastFocused: async () => ({ id: 1 }) },
+    runtime: { onMessage: event, onInstalled: event, onStartup: event },
+    alarms: { onAlarm: event, create() {} },
+  };
+  const source = await readFile(new URL('./worker.js', import.meta.url), 'utf8');
+  const respond = runInNewContext(source + '\nnative = port; respond;', { chrome, port, setTimeout, clearTimeout });
+
+  await respond(port, { id: 1, task: 'multi', op: 'open' });
+  await respond(port, { id: 2, task: 'multi', op: 'open_tab', url: 'https://example.test/child' });
+  await respond(port, { id: 3, task: 'multi', op: 'switch_tab', tabId: 102 });
+
+  // Remove active child tab 102 -> activeTabId must fall back to primary tab 101
+  onRemoved(102);
+  await new Promise(r => setImmediate(r));
+  sent.length = 0;
+  await respond(port, { id: 4, task: 'multi', op: 'command', method: 'Runtime.evaluate', params: { expression: '1+1' } });
+  assert.ok(sent.some(s => s.tabId === 101 && s.method === 'Runtime.evaluate'), 'commands must route back to primary tab 101 after child tab closes');
+
+  // Remove primary tab 101 -> detached must wait until closeTab completes so immediate recovery open(task='multi') succeeds
+  onRemoved(101);
+  await new Promise(r => setImmediate(r));
+  assert.equal(messages.some(m => m.type === 'detached'), false, 'detached must not fire before closeTab finishes');
+  resolveSlowRemove();
+  await new Promise(r => setTimeout(r, 20));
+  assert.equal(messages.some(m => m.type === 'detached' && m.task === 'multi'), true);
+  // Immediate reopen for recovery with same task ID succeeds without "Task tab already exists"
+  await respond(port, { id: 5, task: 'multi', op: 'open' });
+  assert.equal(messages.find(m => m.id === 5)?.error, undefined);
+});

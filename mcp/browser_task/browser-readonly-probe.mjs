@@ -514,7 +514,8 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
     }
 
     const _proxyCache = new WeakMap();
-    const _unwrap = v => (v && typeof v === 'object' && v.__aap_raw ? v.__aap_raw : v);
+    const _rawMap = new WeakMap();
+    const _unwrap = v => (v && typeof v === 'object' ? (_rawMap.get(v) ?? v) : v);
     const _isNodeLike = v => Boolean(v && typeof v === 'object' && typeof v.nodeType === 'number');
     const _isDomCollection = v => {
       if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
@@ -530,7 +531,6 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
       if (_isNodeLike(val)) {
         const proxy = new Proxy(val, {
           get(target, prop) {
-            if (prop === '__aap_raw') return target;
             if (prop === 'ownerDocument') return safeDocument;
             if (prop === 'defaultView' || prop === 'contentWindow' || prop === 'contentDocument') return undefined;
             if (prop === 'submit' || prop === 'requestSubmit') return _blocked('form.' + String(prop));
@@ -545,12 +545,12 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
           },
         });
         _proxyCache.set(val, proxy);
+        _rawMap.set(proxy, val);
         return proxy;
       }
       if (_isDomCollection(val)) {
         const proxy = new Proxy(val, {
           get(target, prop) {
-            if (prop === '__aap_raw') return target;
             if (prop === Symbol.iterator) {
               return function* () {
                 for (let i = 0; i < target.length; i += 1) yield _wrapSafe(target[i]);
@@ -564,6 +564,7 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
           },
         });
         _proxyCache.set(val, proxy);
+        _rawMap.set(proxy, val);
         return proxy;
       }
       return val;
@@ -571,7 +572,6 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
 
     safeDocument = new Proxy(targetDoc, {
       get(target, prop) {
-        if (prop === '__aap_raw') return target;
         if (prop === 'cookie') return '';
         if (prop === 'defaultView') return undefined;
         if (prop === 'write' || prop === 'writeln' || prop === 'open' || prop === 'execCommand') {
@@ -741,9 +741,15 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
       }),
     });
 
+    const _safeGetComputedStyle = (el, pseudo) => {
+      const hostWin = targetDoc.defaultView || globalThis;
+      return hostWin.getComputedStyle(_unwrap(el), pseudo);
+    };
+    _rawMap.set(safeDocument, targetDoc);
+
     const __run = (async function(
       document, window, globalThis, self, top, parent, frames, navigator, location, Function,
-      fetch, XMLHttpRequest, WebSocket, EventSource, localStorage, sessionStorage, indexedDB, open,
+      fetch, XMLHttpRequest, WebSocket, EventSource, localStorage, sessionStorage, indexedDB, open, getComputedStyle,
     ) {
       'use strict';
       const __userRunner = ${compiled.wrapped};
@@ -769,6 +775,7 @@ export function buildReadOnlyProbeExpression(source, { frameSelector = '' } = {}
       undefined,
       undefined,
       _blocked('window.open'),
+      _safeGetComputedStyle,
     );
   })()`;
 }

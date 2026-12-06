@@ -510,6 +510,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const hasWriteSteps = steps.some(step => step.op !== 'read');
       try {
         const result = await runBrowserBatch(page, steps, preUrl, batchSignal, {
+          session: activeSession,
           onStep: async ({ stepIndex, step, ok, text: readText, error }) => {
             await config.trace?.record('batch_step', {
               step: stepIndex,
@@ -851,7 +852,7 @@ export function createStagehandPairedBrowser(config, signal) {
       keepOverlay: z.boolean().optional().describe('Keep the visual overlay on the page after capture (useful with keepOpen: true). Defaults to false.'),
       clearOnly: z.boolean().optional().describe('Remove any existing annotations without drawing new ones.'),
     },
-  }, handle(async (page, { items = [], capture = true, fullPage = false, spotlight = false, keepOverlay = false, clearOnly = false } = {}) => {
+  }, handle(async (page, { items = [], capture = true, fullPage = false, spotlight = false, keepOverlay = false, clearOnly = false } = {}, { preUrl }) => {
     if (clearOnly) {
       await page.evaluate(clearAnnotationsInPage, ANNOTATE_CONTAINER_ID);
       return text('Cleared page annotations.');
@@ -861,7 +862,7 @@ export function createStagehandPairedBrowser(config, signal) {
       const severity = item.severity ?? 'bug';
       if (item.id) {
         const id = normalizeSnapshotId(item.id);
-        const xpath = latest?.url === page.url() && Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
+        const xpath = latest?.url === preUrl && Object.hasOwn(latest.ids, id) ? latest.ids[id] : undefined;
         if (!xpath) throw new Error(`Snapshot ID "${item.id}" is missing or stale. Take a new snapshot first.`);
         return { xpath, label: item.label, severity };
       }
@@ -1240,7 +1241,7 @@ export function createStagehandPairedBrowser(config, signal) {
       return text(`${budgetWarningPrefix()}${sideEvents}History ${history}${wait ? ' + wait' : ''} -> ${snap.url}\n\n${snap.formattedTree}`);
     }
     if (follow !== undefined) {
-      url = await resolvePairedLink(page, latest, normalizeSnapshotId(follow), config.origins);
+      url = await resolvePairedLink(page, latest, normalizeSnapshotId(follow), config.origins, preUrl);
       if (!url) throw await staleSnapshotError(page, 'TARGET_IDENTITY_CHANGED (0 actions dispatched): That ID is not a current authorized page link.');
     }
     if (url) {

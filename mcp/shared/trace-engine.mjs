@@ -838,27 +838,40 @@ async function readBoundedIndexTail(filePath, {
   maxBytes = DEFAULT_INDEX_SCAN_MAX_BYTES,
   maxEntries = DEFAULT_INDEX_SCAN_MAX_ENTRIES,
 } = {}) {
-  let fileSize;
-  try {
-    const info = await stat(filePath);
-    fileSize = info.size;
-  } catch (err) {
-    if (err?.code === 'ENOENT') return [];
-    throw err;
-  }
-  if (fileSize === 0) return [];
   const capBytes = Math.max(4096, Number(maxBytes) || DEFAULT_INDEX_SCAN_MAX_BYTES);
   const capEntries = Math.max(1, Number(maxEntries) || DEFAULT_INDEX_SCAN_MAX_ENTRIES);
-  const bytesToRead = Math.min(fileSize, capBytes);
-  const startOffset = fileSize - bytesToRead;
-  const buf = Buffer.allocUnsafe(bytesToRead);
-  const fh = await open(filePath, 'r');
-  try {
-    await fh.read(buf, 0, bytesToRead, startOffset);
-  } finally {
-    await fh.close();
+  let raw = '';
+  let startOffset = 0;
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    let fileSize;
+    try {
+      const info = await stat(filePath);
+      fileSize = info.size;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return [];
+      throw err;
+    }
+    if (fileSize === 0) return [];
+    const bytesToRead = Math.min(fileSize, capBytes);
+    startOffset = fileSize - bytesToRead;
+    const buf = Buffer.alloc(bytesToRead);
+    const fh = await open(filePath, 'r');
+    let totalRead = 0;
+    try {
+      while (totalRead < bytesToRead) {
+        const { bytesRead } = await fh.read(buf, totalRead, bytesToRead - totalRead, startOffset + totalRead);
+        if (bytesRead <= 0) break;
+        totalRead += bytesRead;
+      }
+    } finally {
+      await fh.close();
+    }
+    if (totalRead === 0 && startOffset > 0 && attempt === 0) {
+      continue;
+    }
+    raw = buf.subarray(0, totalRead).toString('utf8');
+    break;
   }
-  let raw = buf.toString('utf8');
   if (startOffset > 0) {
     const firstNl = raw.indexOf('\n');
     raw = firstNl >= 0 ? raw.slice(firstNl + 1) : '';

@@ -41,9 +41,9 @@ test('screenshot nudges a compositor frame and restores the layout metrics after
   const h = harness({
     sendCommand: (method, params) => {
       if (method === 'Page.getLayoutMetrics') {
-        return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 }, cssDevicePixelRatio: 2 };
+        return { cssVisualViewport: { clientWidth: 1280.4, clientHeight: 720.2 }, cssDevicePixelRatio: 2 };
       }
-      if (method === 'Emulation.setDeviceMetricsOverride') return {};
+      if (method === 'Emulation.setDeviceMetricsOverride' || method === 'Emulation.clearDeviceMetricsOverride') return {};
       if (method === 'Page.captureScreenshot') return { data: 'ZnJhbWU=' };
       return {};
     },
@@ -54,12 +54,27 @@ test('screenshot nudges a compositor frame and restores the layout metrics after
 
   assert.equal(h.replies[1]?.error, undefined, 'screenshot must succeed');
   const overrides = h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride');
-  assert.equal(overrides.length, 2, 'expected one nudge and one restore');
-  assert.equal(overrides[0].params.width, 1281, 'nudge must change the width so the compositor redraws');
+  const clears = h.sent.filter(item => item.method === 'Emulation.clearDeviceMetricsOverride');
+  assert.equal(overrides.length, 1, 'un-emulated tab nudges once with integer metrics and clears override after');
+  assert.equal(overrides[0].params.width, 1281, 'nudge must use rounded integer width + 1 so CDP accepts it');
   assert.equal(overrides[0].params.height, 720);
   assert.equal(overrides[0].params.deviceScaleFactor, 2);
-  assert.equal(overrides[1].params.width, 1280, 'layout must be restored exactly');
-  assert.equal(overrides[1].params.height, 720);
+  assert.equal(overrides[0].params.mobile, false);
+  assert.equal(clears.length, 1, 'un-emulated tab must clearDeviceMetricsOverride instead of locking viewport');
+
+  // When an explicit viewport override IS active, restore must preserve that exact override
+  await respond(h.port, {
+    id: 3,
+    task: 'shot',
+    op: 'command',
+    method: 'Emulation.setDeviceMetricsOverride',
+    params: { width: 390, height: 844, deviceScaleFactor: 3, mobile: true },
+  });
+  await respond(h.port, { id: 4, task: 'shot', op: 'command', method: 'Page.captureScreenshot', params: { format: 'png' } });
+  const overridesAfter = h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride');
+  assert.equal(overridesAfter.at(-2).params.width, 391);
+  assert.equal(overridesAfter.at(-2).params.mobile, true);
+  assert.deepEqual({ ...overridesAfter.at(-1).params }, { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
 });
 
 test('a failed nudge never fails the screenshot itself', async () => {

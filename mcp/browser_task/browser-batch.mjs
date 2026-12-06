@@ -299,14 +299,80 @@ function buildEvalActionExpression(code, { frame = '' } = {}) {
       if (!frameDoc) throw new Error('BATCH_FRAME_CROSS_ORIGIN: Cannot access cross-origin iframe.');
       targetDoc = frameDoc;
     }
-    const safeDoc = new Proxy(targetDoc, {
+    const _proxyCache = new WeakMap();
+    const _rawMap = new WeakMap();
+    const _unwrap = v => (v && typeof v === 'object' ? (_rawMap.get(v) ?? v) : v);
+    const _isNodeLike = v => Boolean(v && typeof v === 'object' && typeof v.nodeType === 'number');
+    const _isDomCollection = v => {
+      if (!v || typeof v !== 'object' || Array.isArray(v)) return false;
+      const tag = Object.prototype.toString.call(v);
+      return tag === '[object NodeList]' || tag === '[object HTMLCollection]' || tag === '[object NamedNodeMap]';
+    };
+    let safeDoc;
+    const _wrapNode = val => {
+      if (!val || typeof val !== 'object') return val;
+      if (val === targetDoc) return safeDoc;
+      if (_proxyCache.has(val)) return _proxyCache.get(val);
+      if (_isNodeLike(val)) {
+        const proxy = new Proxy(val, {
+          get(target, prop) {
+            if (prop === 'ownerDocument') return safeDoc;
+            if (prop === 'defaultView' || prop === 'contentWindow' || prop === 'contentDocument') return undefined;
+            const inner = Reflect.get(target, prop, target);
+            if (typeof inner === 'function') {
+              return (...args) => _wrapNode(inner.apply(target, args.map(_unwrap)));
+            }
+            return _wrapNode(inner);
+          },
+          set(target, prop, value) {
+            return Reflect.set(target, prop, _unwrap(value), target);
+          },
+        });
+        _proxyCache.set(val, proxy);
+        _rawMap.set(proxy, val);
+        return proxy;
+      }
+      if (_isDomCollection(val)) {
+        const proxy = new Proxy(val, {
+          get(target, prop) {
+            if (prop === Symbol.iterator) {
+              return function* () {
+                for (let i = 0; i < target.length; i += 1) yield _wrapNode(target[i]);
+              };
+            }
+            const inner = Reflect.get(target, prop, target);
+            if (typeof inner === 'function') {
+              return (...args) => _wrapNode(inner.apply(target, args.map(_unwrap)));
+            }
+            return _wrapNode(inner);
+          },
+        });
+        _proxyCache.set(val, proxy);
+        _rawMap.set(proxy, val);
+        return proxy;
+      }
+      return val;
+    };
+    safeDoc = new Proxy(targetDoc, {
       get(target, prop) {
         if (prop === 'cookie') return '';
         if (prop === 'defaultView') return undefined;
         const val = Reflect.get(target, prop, target);
-        return typeof val === 'function' ? val.bind(target) : val;
+        if (typeof val === 'function') {
+          return (...args) => _wrapNode(val.apply(target, args.map(_unwrap)));
+        }
+        return _wrapNode(val);
+      },
+      set(target, prop, value) {
+        if (prop === 'cookie') return false;
+        return Reflect.set(target, prop, _unwrap(value), target);
       },
     });
+    _rawMap.set(safeDoc, targetDoc);
+    const _safeGetComputedStyle = (el, pseudo) => {
+      const hostWin = targetDoc.defaultView || globalThis;
+      return hostWin.getComputedStyle(_unwrap(el), pseudo);
+    };
     const _rawLoc = targetDoc.location || globalThis.location || {};
     const safeLocation = Object.freeze({
       href: String(_rawLoc.href || ''),
@@ -317,13 +383,16 @@ function buildEvalActionExpression(code, { frame = '' } = {}) {
     });
     const helpers = Object.freeze({
       doc: safeDoc,
-      queryDeep: sel => _queryAllInRoot(targetDoc, sel, 1)[0] ?? null,
-      queryAllDeep: (sel, limit = 100) => _queryAllInRoot(targetDoc, sel, Math.max(1, Math.min(200, Number(limit) || 100))),
-      text: el => String(el?.innerText ?? el?.textContent ?? '').replace(/\\s+/g, ' ').trim(),
+      queryDeep: sel => _wrapNode(_queryAllInRoot(targetDoc, sel, 1)[0] ?? null),
+      queryAllDeep: (sel, limit = 100) => _queryAllInRoot(targetDoc, sel, Math.max(1, Math.min(200, Number(limit) || 100))).map(_wrapNode),
+      text: el => {
+        const raw = _unwrap(el);
+        return String(raw?.innerText ?? raw?.textContent ?? '').replace(/\\s+/g, ' ').trim();
+      },
     });
     const __run = (async function(
       document, window, globalThis, self, top, parent, frames, location, Function,
-      localStorage, sessionStorage, indexedDB, open,
+      localStorage, sessionStorage, indexedDB, open, getComputedStyle,
     ) {
       'use strict';
       const __userRunner = ${compiled.wrapped};
@@ -344,6 +413,7 @@ function buildEvalActionExpression(code, { frame = '' } = {}) {
       undefined,
       undefined,
       () => { throw new Error('BATCH_EVAL_BLOCKED: window.open is forbidden.'); },
+      _safeGetComputedStyle,
     );
   })()`;
 }
@@ -830,7 +900,16 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
       || ((link || form) && targetDoc.querySelector('base[target]')?.target);
     const action = link?.href || (form && (submit.hasAttribute('formaction') ? submit.formAction : form.action));
     if ((targetAttr && targetAttr.toLowerCase() !== '_self') || link?.hasAttribute('download')) return { status: 'blocked' };
-    if (action && !originAllowed(action)) return { status: 'outside' };
+    if (action) {
+      let actionUrl = null;
+      try { actionUrl = new URL(action, location.href); } catch {}
+      if (!actionUrl) return { status: 'blocked' };
+      if (actionUrl.protocol === 'http:' || actionUrl.protocol === 'https:') {
+        if (!originAllowed(actionUrl.href)) return { status: 'outside' };
+      } else if (actionUrl.protocol !== 'javascript:') {
+        return { status: 'blocked' };
+      }
+    }
     if (probe) return { status: 'ok', ...fallbackMeta };
     el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const box = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
@@ -1050,6 +1129,16 @@ export async function runBrowserBatch(
   let mutated = false;
   let dispatchUncertain = false;
   let index = 0;
+  const readLivePageUrl = async () => {
+    if (typeof page.evaluate !== 'function') return page.url();
+    try {
+      const live = await withBatchDeadline(signal, () => page.evaluate(() => String(location.href || '')));
+      return typeof live === 'string' && live ? live : page.url();
+    } catch (err) {
+      if (signal.aborted) throw err;
+      return page.url();
+    }
+  };
 
   try {
     for (const step of steps) {
@@ -1136,7 +1225,7 @@ export async function runBrowserBatch(
           throw new Error(stepErrors.outside);
         }
         const switched = await withBatchDeadline(signal, () => session.switchTab(step.tabId));
-        const switchedUrl = switched?.url || page.url();
+        const switchedUrl = switched?.url || await readLivePageUrl();
         if (switchedUrl && switchedUrl !== 'about:blank' && !isOriginAllowed(switchedUrl, origin, allowCrossOrigin, allowedOrigins)) {
           throw new Error(stepErrors.outside);
         }
@@ -1202,7 +1291,7 @@ export async function runBrowserBatch(
           rawVal = await withBatchDeadline(signal, () => evaluateExpressionWithTimeout(page, expression, evalTimeout, 'BATCH_EVAL_TIMEOUT'));
         }
         const sanitized = sanitizeProbeOutput(rawVal, { maxBytes: 16_384 });
-        const landedUrl = page.url();
+        const landedUrl = await readLivePageUrl();
         if (landedUrl && landedUrl !== 'about:blank' && !isOriginAllowed(landedUrl, origin, allowCrossOrigin, allowedOrigins)) {
           throw new Error(stepErrors.outside);
         }
@@ -1235,7 +1324,7 @@ export async function runBrowserBatch(
         continue;
       }
 
-      const beforeUrl = page.url();
+      const beforeUrl = step.waitForNavigation ? await readLivePageUrl() : page.url();
       const stepSignal = step.op === 'wait' && step.timeoutMs
         ? AbortSignal.any([signal, AbortSignal.timeout(step.timeoutMs)])
         : signal;
@@ -1286,8 +1375,12 @@ export async function runBrowserBatch(
           }
           if (step.waitForNavigation) {
             dispatchUncertain = true;
-            while (page.url() === beforeUrl) await delay(20, undefined, { signal });
-            if (!isOriginAllowed(page.url(), origin, allowCrossOrigin, allowedOrigins)) {
+            let currentNavUrl = await readLivePageUrl();
+            while (currentNavUrl === beforeUrl) {
+              await delay(20, undefined, { signal });
+              currentNavUrl = await readLivePageUrl();
+            }
+            if (!isOriginAllowed(currentNavUrl, origin, allowCrossOrigin, allowedOrigins)) {
               throw new Error(stepErrors.outside);
             }
             dispatchUncertain = false;
@@ -1365,7 +1458,7 @@ export async function runBrowserBatch(
       }
     }
 
-    const url = page.url();
+    const url = await readLivePageUrl();
     if (!isOriginAllowed(url, origin, allowCrossOrigin, allowedOrigins)) throw new Error(stepErrors.outside);
     return {
       steps: output,

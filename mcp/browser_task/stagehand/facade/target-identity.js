@@ -516,7 +516,16 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         || ((link || form) && document.querySelector('base[target]')?.target);
       const action = link?.href || (form && (submit.hasAttribute('formaction') ? submit.formAction : form.action));
       if ((target && target.toLowerCase() !== '_self') || link?.hasAttribute('download')) return 'blocked';
-      if (action && new URL(action, location.href).origin !== origin) return 'outside';
+      if (action) {
+        let actionUrl = null;
+        try { actionUrl = new URL(action, location.href); } catch {}
+        if (!actionUrl) return 'blocked';
+        if (actionUrl.protocol === 'http:' || actionUrl.protocol === 'https:') {
+          if (actionUrl.origin !== origin) return 'outside';
+        } else if (actionUrl.protocol !== 'javascript:') {
+          return 'blocked';
+        }
+      }
     }
     element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
     const matchesHit = hit => {

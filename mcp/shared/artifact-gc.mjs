@@ -11,6 +11,7 @@ import {
   resolveRuntimeTracesDir,
 } from './aap-paths.mjs';
 import { atomicWriteText } from './atomic-fs.mjs';
+import { acquireCrossProcessLease } from './cross-process-lease.mjs';
 
 /**
  * 生成 Browser / Desktop 共用的默认滚动 GC 目标配置（单一权威来源，供 doctor 与两端 MCP 复用）。
@@ -236,36 +237,63 @@ export async function rotateJsonlIfOversized(filePath, {
   maxBytes = 10 * 1024 * 1024,
   keepLines = 5000,
   dryRun = false,
+  env = process.env,
 } = {}) {
-  const info = await lstat(filePath).catch(() => null);
-  if (!info || !info.isFile() || info.isSymbolicLink() || info.size <= maxBytes) {
-    return { rotated: false, beforeBytes: info?.size ?? 0, afterBytes: info?.size ?? 0 };
+  const preInfo = await lstat(filePath).catch(() => null);
+  if (!preInfo || !preInfo.isFile() || preInfo.isSymbolicLink() || preInfo.size <= maxBytes) {
+    return { rotated: false, beforeBytes: preInfo?.size ?? 0, afterBytes: preInfo?.size ?? 0 };
   }
-  const keepCount = Math.max(1, Number(keepLines) || 5000);
-  let totalLines;
-  let kept;
-  try {
-    ({ totalLines, kept } = await readJsonlTailLinesChunked(filePath, keepCount));
-  } catch (err) {
-    return {
-      rotated: false,
-      beforeBytes: info.size,
-      afterBytes: info.size,
-      error: String(err?.message || err),
-    };
-  }
-  if (info.size > 0 && kept.length === 0) {
-    return {
-      rotated: false,
-      beforeBytes: info.size,
-      afterBytes: info.size,
-      error: 'Refusing to truncate non-empty JSONL file with zero parsed lines.',
-    };
-  }
-  const nextText = `${kept.join('\n')}\n`;
-  const afterBytes = Buffer.byteLength(nextText, 'utf8');
+  let lease = null;
   if (!dryRun) {
-    await atomicWriteText(filePath, nextText, { backupLastGood: false });
+    try {
+      lease = await acquireCrossProcessLease({
+        scope: 'jsonl_rotate',
+        key: path.resolve(filePath),
+        purpose: 'rotate_oversized_jsonl',
+        ttlMs: 30_000,
+        waitTimeoutMs: 0,
+        env,
+      });
+    } catch (err) {
+      if (err?.code === 'RESOURCE_LEASE_BUSY') {
+        return { rotated: false, skipped: 'busy', beforeBytes: preInfo.size, afterBytes: preInfo.size };
+      }
+      throw err;
+    }
   }
-  return { rotated: true, beforeBytes: info.size, afterBytes, droppedLines: Math.max(0, totalLines - kept.length) };
+  try {
+    const info = await lstat(filePath).catch(() => null);
+    if (!info || !info.isFile() || info.isSymbolicLink() || info.size <= maxBytes) {
+      return { rotated: false, beforeBytes: info?.size ?? 0, afterBytes: info?.size ?? 0 };
+    }
+    const keepCount = Math.max(1, Number(keepLines) || 5000);
+    let totalLines;
+    let kept;
+    try {
+      ({ totalLines, kept } = await readJsonlTailLinesChunked(filePath, keepCount));
+    } catch (err) {
+      return {
+        rotated: false,
+        beforeBytes: info.size,
+        afterBytes: info.size,
+        error: String(err?.message || err),
+      };
+    }
+    if (info.size > 0 && kept.length === 0) {
+      return {
+        rotated: false,
+        beforeBytes: info.size,
+        afterBytes: info.size,
+        error: 'Refusing to truncate non-empty JSONL file with zero parsed lines.',
+      };
+    }
+    const nextText = `${kept.join('\n')}\n`;
+    const afterBytes = Buffer.byteLength(nextText, 'utf8');
+    if (!dryRun) {
+      await atomicWriteText(filePath, nextText, { backupLastGood: false });
+    }
+    return { rotated: true, beforeBytes: info.size, afterBytes, droppedLines: Math.max(0, totalLines - kept.length) };
+  } finally {
+    await lease?.release().catch(() => {});
+  }
 }

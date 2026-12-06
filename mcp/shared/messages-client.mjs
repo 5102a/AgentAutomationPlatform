@@ -103,6 +103,8 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
         inputJsonBuffers.set(idx, '');
       } else if (b.type === 'text') {
         blocks[idx] = { type: 'text', text: b.text || '' };
+      } else if (b.type === 'thinking') {
+        blocks[idx] = { type: 'thinking', thinking: b.thinking || '', ...(b.signature ? { signature: b.signature } : {}) };
       } else {
         blocks[idx] = b;
       }
@@ -112,6 +114,10 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
       if (!block) return;
       if (evt.delta?.type === 'text_delta' && typeof evt.delta.text === 'string') {
         block.text = (block.text || '') + evt.delta.text;
+      } else if (evt.delta?.type === 'thinking_delta' && typeof evt.delta.thinking === 'string') {
+        block.thinking = (block.thinking || '') + evt.delta.thinking;
+      } else if (evt.delta?.type === 'signature_delta' && typeof evt.delta.signature === 'string') {
+        block.signature = (block.signature || '') + evt.delta.signature;
       } else if (evt.delta?.type === 'input_json_delta' && typeof evt.delta.partial_json === 'string') {
         inputJsonBuffers.set(idx, (inputJsonBuffers.get(idx) || '') + evt.delta.partial_json);
       }
@@ -137,8 +143,12 @@ export function createAnthropicSseAccumulator({ onEvent } = {}) {
     } else if (evt.type === 'message_stop') {
       sawMessageStop = true;
     } else if (evt.type === 'error' && evt.error) {
-      const err = new Error(`Model stream error: ${evt.error.message || evt.error.type || 'unknown'}`);
-      err.code = evt.error.type || 'STREAM_ERROR';
+      const errType = String(evt.error.type || 'STREAM_ERROR');
+      const err = new Error(`Model stream error: ${evt.error.message || errType || 'unknown'}`);
+      err.code = errType;
+      if (['overloaded_error', 'rate_limit_error', 'api_error'].includes(errType.toLowerCase())) {
+        err.retryable = true;
+      }
       throw err;
     }
   }

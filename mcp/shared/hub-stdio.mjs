@@ -26,6 +26,11 @@ const UNSUPPORTED_BATCH_ADVANCED_KEYS = [
   'visualFidelity',
   'referenceImages',
   'guideMode',
+  'foreground',
+  'keepOpen',
+  'dialogPolicy',
+  'screenshotDir',
+  'parallel',
 ];
 const FALLBACK_ELIGIBLE_DRIFT_CODES = new Set([
   'BATCH_TARGET_MISSING',
@@ -44,6 +49,14 @@ const NON_FALLBACK_NON_PENALTY_CODES = new Set([
   'TASK_CANCELLED',
   'BATCH_TIMEOUT_OR_CANCELLED',
   'POLICY_DENIED',
+  'BROWSER_ORIGIN_BUSY',
+  'OPERATION_BUSY',
+  'RESOURCE_LEASE_BUSY',
+  'RECONCILIATION_REQUIRED',
+  'SENSITIVE_WINDOW_BLOCKED',
+  'DESKTOP_BUSY',
+  'FOREGROUND_LOCKED_BY_ELEVATED_WINDOW',
+  'HUMAN_TAKEOVER_DETECTED',
 ]);
 
 export const ADVANCED_TOPICS = {
@@ -61,7 +74,7 @@ export const ADVANCED_TOPICS = {
   },
   'browser.video': {
     summary: '在 browser_task / desktop_task 的 advanced.recordVideo 中开启录屏',
-    example: { recordVideo: { mode: 'auto', format: 'mp4', fps: 6, speed: 'auto' } },
+    example: { recordVideo: { mode: 'auto', format: 'mp4', speed: 'auto' } },
   },
   'browser.visual': {
     summary: '在 browser_task 的 advanced 中开启高保真视觉验收（visualFidelity: "high"）与设计稿参考图对照（referenceImages 本地绝对路径数组，最多 4 张）',
@@ -136,7 +149,7 @@ function forceKillChildTree(child) {
 }
 
 export function createStdioMcpChild(entryPath, {
-  hubVersion = '0.1.102',
+  hubVersion = '0.1.103',
   onExit,
   onNotification,
   env = process.env,
@@ -574,9 +587,10 @@ function isBrowserStepsReadOnly(steps) {
 
 function hasUnsupportedBatchAdvancedParams(adv) {
   if (!adv || typeof adv !== 'object') return false;
+  if (typeof adv.session === 'string' && adv.session.trim().toLowerCase() === 'isolated') return true;
   return UNSUPPORTED_BATCH_ADVANCED_KEYS.some(key => {
     const val = adv[key];
-    if (val === undefined || val === null) return false;
+    if (val === undefined || val === null || val === false) return false;
     if (Array.isArray(val)) return val.length > 0;
     if (typeof val === 'string') return val.trim().length > 0;
     return true;
@@ -665,7 +679,7 @@ export async function tryBrowserRecipeFastPath({
       if (!goalMatched) return false;
       const firstGoto = Array.isArray(r.steps) ? r.steps.find(s => s?.op === 'goto' && typeof s.url === 'string') : null;
       if (firstGoto && startRoute) {
-        const recRoute = normalizeRouteTemplate(firstGoto.url.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, '0'));
+        const recRoute = normalizeRouteTemplate(firstGoto.url.replace(/\{\{\s*[a-zA-Z0-9_.-]+\s*\}\}/g, '00'));
         if (recRoute && recRoute !== startRoute) return false;
       }
       return true;

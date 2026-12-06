@@ -1904,7 +1904,7 @@ impl DesktopBackend for MacosBackend {
                 let mut found_node: Option<AXUIElementRef> = None;
 
                 while let Some((node, depth)) = queue.pop_front() {
-                    if elem_idx >= 120 || visited >= 1440 {
+                    if elem_idx >= 150 || visited >= 1800 {
                         break;
                     }
                     visited += 1;
@@ -1953,7 +1953,7 @@ impl DesktopBackend for MacosBackend {
                         }
                     }
 
-                    if depth < 6 {
+                    if depth < 10 {
                         if let Some(children) = ax_copy_attr(node, "AXChildren") {
                             let count = unsafe { CFArrayGetCount(children.as_ptr()) };
                             let arr_ptr = children.as_ptr();

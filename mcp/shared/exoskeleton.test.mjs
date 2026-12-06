@@ -8,14 +8,15 @@ import path from 'node:path';
 import { createInterface } from 'node:readline';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { acquireCrossProcessLease, sweepStaleLeases } from './cross-process-lease.mjs';
+import { acquireCrossProcessLease, reclaimStaleLock, sweepStaleLeases } from './cross-process-lease.mjs';
 import { atomicWriteJson, mergePreservingEnvelope, readJsonlTolerant, readVersionedJson } from './atomic-fs.mjs';
 import { pruneExpiredArtifacts, rotateJsonlIfOversized } from './artifact-gc.mjs';
 import { isGatewayUnavailableError, probeL2Gateway } from './gateway-auth.mjs';
-import { callAnthropicMessages, destroySharedMessageAgents } from './messages-client.mjs';
+import { callAnthropicMessages, createAnthropicSseAccumulator, destroySharedMessageAgents } from './messages-client.mjs';
 import {
   compileRecipeArtifactFromTraceEvents,
   compileRecipeFromTraceEvents,
+  computeActionFingerprint,
   evaluatePolicyGate,
   evaluateRecipeAssertions,
   extractRecipePlaceholders,
@@ -1778,4 +1779,142 @@ test('hub & hub-stdio P0/P1: fast-path guards, query-aware goto remap, desktop_i
   const hungHandle = createStdioMcpChild(hungChild, { initTimeoutMs: 200, onExit: () => { exitCalled = true; } });
   await assert.rejects(() => hungHandle.callTool('ping', {}), /Downstream MCP timeout for initialize/);
   assert.equal(exitCalled, true);
+});
+
+test('Corner-case audit Wave 1: dry_run_guard enforcement, desktop compile_from_trace, saveRecipe health reset, fast-path isolation, lease TOCTOU, SSE thinking', async t => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'aap-wave1-audit-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const kernel = openStateKernel({ dbPath: ':memory:' });
+  t.after(() => kernel.close());
+
+  // 1. evaluatePolicyGate MUST verify & consume dry_run_guard approvals even when goal does not match static policy regexes
+  const goal = 'Update shipping address on order #42';
+  const target = 'https://shop.example.com/orders/42';
+  const hash = computeActionFingerprint({ domain: 'browser', target, goal });
+  const dryTicket = kernel.issueApproval({
+    operationId: 'op-dry-nonregex-1',
+    kind: 'dry_run_guard',
+    actionSummary: 'Dry-run intercepted POST /api/orders/42',
+    actionHash: hash,
+    riskLevel: 'high',
+  });
+  // Missing approvalId while pending dry-run ticket exists -> blocked
+  const blockedNoId = evaluatePolicyGate({ domain: 'browser', text: goal, goal, target, operationId: 'op-dry-nonregex-1', kernel });
+  assert.equal(blockedNoId.allowed, false);
+  assert.equal(blockedNoId.approvalRequired, true);
+  // Passing unapproved approvalId -> blocked
+  const blockedPending = evaluatePolicyGate({ domain: 'browser', text: goal, goal, target, operationId: 'op-dry-nonregex-1', approvalId: dryTicket.approvalId, kernel });
+  assert.equal(blockedPending.allowed, false);
+  assert.match(blockedPending.code, /APPROVAL_NOT_APPROVED/);
+  // Approve ticket, then tamper goal -> TARGET_SNAPSHOT_DRIFTED
+  assert.equal(kernel.decideApproval(dryTicket.approvalId, 'approve_once', { actor: 'human_cli' }).ok, true);
+  const tampered = evaluatePolicyGate({ domain: 'browser', text: 'Delete everything', goal: 'Delete everything', target, operationId: 'op-dry-nonregex-1', approvalId: dryTicket.approvalId, kernel });
+  assert.equal(tampered.allowed, false);
+  assert.equal(tampered.code, 'TARGET_SNAPSHOT_DRIFTED');
+  // Exact match succeeds and consumes the ticket once
+  const approved = evaluatePolicyGate({ domain: 'browser', text: goal, goal, target, operationId: 'op-dry-nonregex-1', approvalId: dryTicket.approvalId, kernel });
+  assert.equal(approved.allowed, true);
+  assert.equal(kernel.getApproval(dryTicket.approvalId).status, 'consumed');
+  // Replay of consumed ticket fails
+  const replayed = evaluatePolicyGate({ domain: 'browser', text: goal, goal, target, operationId: 'op-dry-nonregex-1', approvalId: dryTicket.approvalId, kernel });
+  assert.equal(replayed.allowed, false);
+
+  // Rejected dry-run ticket blocks subsequent execution without approvalId
+  const rejTicket = kernel.issueApproval({ operationId: 'op-dry-rej-1', kind: 'dry_run_guard', actionSummary: 'Dry-run', actionHash: hash });
+  assert.equal(kernel.decideApproval(rejTicket.approvalId, 'reject', { actor: 'human_cli' }).ok, true);
+  const blockedRej = evaluatePolicyGate({ domain: 'browser', text: goal, goal, target, operationId: 'op-dry-rej-1', kernel });
+  assert.equal(blockedRej.allowed, false);
+  assert.equal(blockedRej.code, 'APPROVAL_REJECTED_BY_USER');
+
+  // 2. Desktop compile_from_trace preserves coords for OCR/UIA fallback clicks, converts key_press->hotkey, filters unsupported actions, clamps durationMs, parameterizes clipboard_write
+  const compiledDesktop = compileRecipeArtifactFromTraceEvents([
+    { event: 'action', ok: true, action: 'click', elementId: 't3', x: 150, y: 200, windowBounds: { x: 100, y: 100, width: 500, height: 400 }, appName: 'Notepad' },
+    { event: 'action', ok: true, action: 'key_press', key: 'Return', appName: 'Notepad' },
+    { event: 'action', ok: true, action: 'wait', durationMs: 25, appName: 'Notepad' },
+    { event: 'action', ok: true, action: 'clipboard_write', text: 'secret', appName: 'Notepad' },
+    { event: 'action', ok: true, action: 'drag_path', points: [{ x: 1, y: 1 }, { x: 2, y: 2 }], appName: 'Notepad' },
+    { event: 'action', ok: true, action: 'ax_press', elementId: 'e5', appName: 'Notepad' },
+  ], { domain: 'desktop' });
+  assert.equal(compiledDesktop.steps.length, 5);
+  assert.equal(compiledDesktop.steps[0].action, 'click');
+  assert.equal(compiledDesktop.steps[0].elementId, undefined, 'click must strip OCR/UIA elementId so desktop_batch uses coords');
+  assert.equal(compiledDesktop.steps[0].coordinateSpace, 'normalized');
+  assert.equal(compiledDesktop.steps[0].x, 100);
+  assert.equal(compiledDesktop.steps[0].y, 250);
+  assert.deepEqual(compiledDesktop.steps[1], { action: 'hotkey', keys: ['Return'], appName: 'Notepad' });
+  assert.equal(compiledDesktop.steps[2].durationMs, 50);
+  assert.equal(compiledDesktop.steps[3].text, '{{clipboard_text}}');
+  assert.equal(compiledDesktop.steps[4].elementId, 'e5');
+  assert.ok(compiledDesktop.warnings.some(w => w.includes('drag_path')));
+
+  // 3. saveRecipe ON CONFLICT resets recent_outcomes_json so repaired recipe recovers healthScore to 100
+  kernel.saveRecipe({ name: 'heal-me', domain: 'browser', steps: [{ op: 'read', selector: '#a' }] });
+  kernel.recordRecipeOutcome('heal-me', false);
+  kernel.recordRecipeOutcome('heal-me', false);
+  assert.ok(kernel.getRecipe('heal-me').healthScore < 60);
+  kernel.saveRecipe({ name: 'heal-me', domain: 'browser', steps: [{ op: 'read', selector: '#b' }], assertions: [{ type: 'all_steps_ok' }] });
+  const healed = kernel.getRecipe('heal-me');
+  assert.deepEqual(healed.recentOutcomes, []);
+  assert.equal(healed.recentSuccessRate, 100);
+  assert.equal(healed.healthScore, 100);
+
+  // 4. Parameterized goto URL normalizes to :id matching concrete /orders/12345 AND isolated session skips browser recipe fast-path
+  const sk1 = computeRecipeSkeleton('browser', [{ op: 'goto', url: 'https://shop.example.com/orders/{{orderId}}' }, { op: 'read', selector: '#status' }]);
+  const sk2 = computeRecipeSkeleton('browser', [{ op: 'goto', url: 'https://shop.example.com/orders/12345' }, { op: 'read', selector: '#status' }]);
+  assert.equal(sk1.skeletonHash, sk2.skeletonHash);
+
+  const called = [];
+  kernel.saveRecipe({
+    name: 'order-status-iso',
+    domain: 'browser',
+    description: '查询订单状态',
+    steps: [{ op: 'goto', url: 'https://shop.example.com/orders/{{orderId}}' }, { op: 'read', selector: '#st' }],
+  });
+  const hubIso = createAapHub({
+    kernel,
+    env: { ...process.env, AAP_DATA_DIR: dir },
+    callDownstream: async (kind, tool, args) => {
+      called.push({ kind, tool, args });
+      return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }], structuredContent: { ok: true } };
+    },
+    probeGateway: async () => ({ available: true }),
+  });
+  t.after(() => hubIso.close());
+  await hubIso.callTool('browser_task', {
+    goal: '查询订单状态',
+    startUrl: 'https://shop.example.com/orders/12345',
+    advanced: { useRecipe: true, recipeParams: { orderId: '12345' }, session: 'isolated' },
+  });
+  assert.equal(called.at(-1).tool, 'browser_task', 'session=isolated must bypass real-browser recipe fast-path');
+
+  // 5. reclaimStaleLock refuses to delete a live lock even when expectedLeaseId matches (renewed same-leaseId TOCTOU)
+  const liveLease = await acquireCrossProcessLease({ dir, scope: 'audit', key: 'live-reclaim', ttlMs: 30_000 });
+  try {
+    const reclaimed = await reclaimStaleLock(liveLease.lockPath, liveLease.leaseId);
+    assert.equal(reclaimed, false, 'must NOT delete live lock even if expectedLeaseId matches');
+    const stillThere = JSON.parse(await readFile(liveLease.lockPath, 'utf8'));
+    assert.equal(stillThere.leaseId, liveLease.leaseId);
+  } finally {
+    await liveLease.release();
+  }
+  // Empty freshly-created lock file within INIT_GRACE_MS must also be preserved
+  const freshEmptyLock = path.join(dir, 'fresh-empty.lease.json');
+  await writeFile(freshEmptyLock, '', 'utf8');
+  assert.equal(await reclaimStaleLock(freshEmptyLock, null), false);
+  assert.equal(await readFile(freshEmptyLock, 'utf8'), '');
+
+  // 6. SSE accumulator retains thinking_delta + signature_delta and marks transient stream errors retryable
+  const acc = createAnthropicSseAccumulator();
+  acc.processLine('data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}');
+  acc.processLine('data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step 1"}}');
+  acc.processLine('data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"sig_abc"}}');
+  acc.processLine('data: {"type":"message_stop"}');
+  const finalMsg = acc.finalize();
+  assert.equal(finalMsg.content[0].thinking, 'step 1');
+  assert.equal(finalMsg.content[0].signature, 'sig_abc');
+  const errAcc = createAnthropicSseAccumulator();
+  assert.throws(
+    () => errAcc.processLine('data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}'),
+    err => err.retryable === true && err.code === 'overloaded_error',
+  );
 });

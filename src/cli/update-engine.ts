@@ -1,9 +1,9 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { createReadStream } from 'node:fs';
-import { chmod, cp, lstat, mkdir, open, readFile, readdir, readlink, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
+import { chmod, cp, lstat, mkdir, open, readFile, readdir, readlink, realpath, rename, rm, stat, symlink, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { dirname, join, relative, resolve } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { promisify } from 'node:util';
@@ -713,6 +713,20 @@ async function syncDirectoryAtomic(sourceDir: string, targetDir: string): Promis
   }
 }
 
+async function syncDirectoryFilesInPlace(sourceDir: string, targetDir: string, atomicFs: AtomicFsModule): Promise<void> {
+  await mkdir(targetDir, { recursive: true });
+  const srcEntries = await readdir(sourceDir, { withFileTypes: true });
+  const keepNames = new Set(srcEntries.map(e => e.name));
+  for (const entry of srcEntries) {
+    const from = join(sourceDir, entry.name), to = join(targetDir, entry.name);
+    if (entry.isDirectory()) await syncDirectoryFilesInPlace(from, to, atomicFs);
+    else if (entry.isFile()) await atomicFs.atomicWriteText(to, await readFile(from, 'utf8'), { backupLastGood: false });
+  }
+  for (const entry of await readdir(targetDir, { withFileTypes: true }).catch(() => [])) {
+    if (!keepNames.has(entry.name) && !entry.name.endsWith('.tmp')) await rm(join(targetDir, entry.name), { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 const MCP_SHARED_ROOT_FILES = ['catalog.mjs', 'clients.mjs', 'hub.mjs', 'stdio.pyw', 'supervisor.mjs'] as const;
 
 export async function syncCurrentMcpTree(
@@ -747,7 +761,8 @@ export async function syncCurrentMcpTree(
       }
       const srcSharedDir = join(pkgMcpRoot, 'shared');
       if (await pathExists(srcSharedDir)) {
-        await syncDirectoryAtomic(srcSharedDir, join(currentMcpDir, 'shared'));
+        // 原地逐文件原子同步 shared/，既避开 Windows fs.watch 目录句柄占用的 EPERM，也保留 macOS/Linux 目录 inode 避免监听器失效
+        await syncDirectoryFilesInPlace(srcSharedDir, join(currentMcpDir, 'shared'), atomicFs);
       }
       sharedSynced = true;
     }
@@ -924,7 +939,11 @@ export async function checkUpdate(options: {
     }
     targetManifest = loaded;
   } else {
-    // 直接对比当前仓库源码版本与已安装版本
+    // 直接对比当前仓库源码版本与已安装版本（从 repoRoot 读取真实目标版本与 HEAD，避免和已安装 state.json 自比）
+    const repoPkg = await readJsonOptional<{ version?: string }>(join(local.repoRoot, 'package.json'));
+    const targetCliVersion = repoPkg?.version ?? local.cli.version;
+    const headSha = await exec('git', ['rev-parse', 'HEAD'], { cwd: local.repoRoot, windowsHide: true, timeout: 5000 }).then(r => r.stdout.trim(), () => '');
+    const targetGitSha = headSha || local.cli.gitSha || '0'.repeat(40);
     const mcpEntries: Record<string, ReleaseAssetEntry> = {};
     for (const [name, info] of Object.entries(local.mcp)) {
       mcpEntries[name] = { version: info.version, dir: info.dir, entry: info.entry, asset: '', bytes: 0, sha256: '' };
@@ -938,12 +957,12 @@ export async function checkUpdate(options: {
     targetManifest = {
       schemaVersion: 1,
       minReaderVersion: 1,
-      release: `v${local.cli.version}`,
-      gitSha: local.cli.gitSha ?? '0'.repeat(40),
+      release: `v${targetCliVersion}`,
+      gitSha: targetGitSha,
       createdAt: new Date().toISOString(),
       node: '>=26.13.1 <27',
       components: {
-        cli: { version: local.cli.version, asset: '', bytes: 0, sha256: '' },
+        cli: { version: targetCliVersion, asset: '', bytes: 0, sha256: '' },
         mcp: mcpEntries,
         extension: {
           stagehand: {
@@ -1233,7 +1252,7 @@ export async function applyUpdate(options: {
           : launcherText.includes(expectedPrefix);
         const needsSwitch = await pathExists(currentNativeSetup) && !pinned;
         if (local.nativeHost.registered && (nativePlan?.action !== 'unchanged' || options.force || needsSwitch) && await pathExists(setupScript) && await pathExists(browserConfig)) {
-          await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env, windowsHide: true, timeout: 30000 });
+          await exec(process.execPath, [setupScript, '--all'], { cwd: dirname(setupScript), env: { ...env, AAP_BROWSER_TASK_CONFIG: browserConfig }, windowsHide: true, timeout: 30000 });
           applied.push(`native-host@${targetManifest.components.nativeHost.scriptSha256.slice(0, 12)}`);
           nativeHostUpdated = true;
         }
@@ -1426,7 +1445,7 @@ export async function rollbackUpdate(options: {
     const browserConfig = resolveBrowserConfigPath(env);
     let nativeHostSetupRan = false;
     if (await pathExists(currentNativeSetup) && await pathExists(browserConfig)) {
-      nativeHostSetupRan = await exec(process.execPath, [currentNativeSetup, '--all'], { cwd: dirname(currentNativeSetup), env, windowsHide: true, timeout: 30000 })
+      nativeHostSetupRan = await exec(process.execPath, [currentNativeSetup, '--all'], { cwd: dirname(currentNativeSetup), env: { ...env, AAP_BROWSER_TASK_CONFIG: browserConfig }, windowsHide: true, timeout: 30000 })
         .then(() => true, () => false);
     }
     if (extensionRolledBack || nativeHostSetupRan) {
@@ -1481,6 +1500,18 @@ export async function pruneOldSnapshots(
   const keep = Math.max(1, options.keep ?? 10);
   const protectedNames = new Set((options.preserve ?? []).filter(Boolean));
   const snapshotsDir = join(updateHome, 'snapshots');
+  const snapshotsReal = await realpath(snapshotsDir).catch(() => resolve(snapshotsDir));
+  const protectPointer = async (ptrPath: string): Promise<void> => {
+    const resolved = await realpath(ptrPath).catch(() => null);
+    const rel = resolved ? relative(snapshotsReal, resolved) : '';
+    const snapName = rel && !rel.startsWith('..') && !rel.includes(':') ? rel.split(/[\\/]/)[0] : '';
+    if (snapName) protectedNames.add(snapName);
+  };
+  await protectPointer(join(updateHome, 'current', 'platform'));
+  const currentMcpBase = join(updateHome, 'current', 'mcp');
+  for (const ent of await readdir(currentMcpBase, { withFileTypes: true }).catch(() => [])) {
+    if (ent.isSymbolicLink() || ent.isDirectory()) await protectPointer(join(currentMcpBase, ent.name));
+  }
   let entries;
   try {
     entries = await readdir(snapshotsDir, { withFileTypes: true });

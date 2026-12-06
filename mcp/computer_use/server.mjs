@@ -524,8 +524,16 @@ server.registerTool('desktop_inspect', {
 
     let resolvedAnnotations;
     if (Array.isArray(annotations) && annotations.length > 0) {
-      const refBounds = accessibility?.windowBounds
+      const baseRefBounds = accessibility?.windowBounds
         ?? resolveNormalizedBounds(list, { windowId: resolvedWindowId, targetApp, displayId });
+      const refBounds = region
+        ? {
+            x: baseRefBounds.x + (region.x / 1000) * baseRefBounds.width,
+            y: baseRefBounds.y + (region.y / 1000) * baseRefBounds.height,
+            width: Math.max(1, (region.width / 1000) * baseRefBounds.width),
+            height: Math.max(1, (region.height / 1000) * baseRefBounds.height),
+          }
+        : baseRefBounds;
       resolvedAnnotations = annotations.map(item => {
         if (item.box) {
           return { box: item.box, label: item.label, severity: item.severity || 'bug' };
@@ -693,125 +701,6 @@ server.registerTool('desktop_act', {
       if (!gate.ok) return gate.response;
     }
 
-    let winSnap = await helper.call('list_windows');
-    const reqCap = resolveActionRequiredCapability(input.action);
-    if (reqCap) {
-      const capCheck = checkPlatformCapability(winSnap.platform || process.platform, reqCap.capKey, reqCap.label);
-      if (!capCheck.ok) {
-        const elapsedMs = Math.round(performance.now() - started);
-        await trace.record('atomic_action_error', { code: capCheck.code, message: capCheck.message, effect: 'not_dispatched', elapsedMs }).catch(() => {});
-        await appendDesktopTraceIndex(config.traceRoot, {
-          traceId: trace.id,
-          ...traceCtx,
-          tool: 'desktop_act',
-          action: input.action,
-          ok: false,
-          elapsedMs,
-          ...(operationId ? { operationId } : {}),
-          ...(input.targetApp ? { targetApp: input.targetApp } : {}),
-          errorCode: capCheck.code,
-          errorSummary: capCheck.message.slice(0, 180),
-        }).catch(() => {});
-        if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
-        return errResult(capCheck.code, capCheck.message, { traceId: trace.id, effect: 'not_dispatched' });
-      }
-    }
-
-    // 敏感窗口护栏永不 bypass：所有 ax_* / clipboard_* / 窗管 / 物理动作均须先过敏感窗口检查
-    const sensitiveCheck = checkSensitiveWindow(winSnap, { targetWindowId: input.windowId ?? input.targetWindowId });
-    if (!sensitiveCheck.ok) {
-      const elapsedMs = Math.round(performance.now() - started);
-      await trace.record('guard_blocked', { code: sensitiveCheck.code, message: sensitiveCheck.message, elapsedMs }).catch(() => {});
-      await appendDesktopTraceIndex(config.traceRoot, {
-        traceId: trace.id,
-        ...traceCtx,
-        tool: 'desktop_act',
-        action: input.action,
-        ok: false,
-        elapsedMs,
-        ...(operationId ? { operationId } : {}),
-        ...(input.targetApp ? { targetApp: input.targetApp } : {}),
-        errorCode: sensitiveCheck.code,
-        errorSummary: sensitiveCheck.message.slice(0, 180),
-      }).catch(() => {});
-      if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
-      return errResult(sensitiveCheck.code, sensitiveCheck.message, { traceId: trace.id, recovery: sensitiveCheck.recovery, effect: 'not_dispatched' });
-    }
-
-    const bypassFocusGuard = BYPASS_FOCUS_GUARD_ACTIONS.has(input.action);
-    if (!bypassFocusGuard) {
-      let guard = checkFocusScope(winSnap, {
-        targetApp: input.targetApp,
-        targetWindowId: input.targetWindowId,
-      });
-      if (!guard.ok && guard.code === 'TARGET_WINDOW_CHANGED' && input.refocusIfNeeded === true) {
-        const targetWin = findMatchingWindow(winSnap.windows, {
-          windowId: input.targetWindowId,
-          targetApp: input.targetApp,
-        });
-        if (targetWin && (targetWin.windowId !== undefined || targetWin.appName)) {
-          await helper.call('perform_action', {
-            action: 'focus_app',
-            ...(targetWin.windowId !== undefined ? { windowId: targetWin.windowId } : {}),
-            ...(targetWin.appName ? { appName: targetWin.appName } : {}),
-          }).catch(() => {});
-          winSnap = await helper.call('list_windows');
-          guard = checkWindowGuard(winSnap, {
-            targetApp: input.targetApp,
-            targetWindowId: input.targetWindowId,
-          });
-        }
-      }
-      if (!guard.ok) {
-        const elapsedMs = Math.round(performance.now() - started);
-        await trace.record('guard_blocked', { code: guard.code, message: guard.message, elapsedMs }).catch(() => {});
-        await appendDesktopTraceIndex(config.traceRoot, {
-          traceId: trace.id,
-          ...traceCtx,
-          tool: 'desktop_act',
-          action: input.action,
-          ok: false,
-          elapsedMs,
-          ...(operationId ? { operationId } : {}),
-          ...(input.targetApp ? { targetApp: input.targetApp } : {}),
-          errorCode: guard.code,
-          errorSummary: guard.message.slice(0, 180),
-        }).catch(() => {});
-        if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
-        return errResult(guard.code, guard.message, { traceId: trace.id, recovery: guard.recovery, effect: 'not_dispatched' });
-      }
-    }
-
-    const params = { ...input };
-    delete params.coordinateSpace;
-    delete params.targetApp;
-    delete params.targetWindowId;
-    delete params.refocusIfNeeded;
-    delete params.operationId;
-    delete params.approvalId;
-
-    if (input.coordinateSpace === 'normalized') {
-      const refBounds = resolveNormalizedBounds(winSnap, {
-        windowId: input.windowId,
-        targetWindowId: input.targetWindowId,
-        targetApp: input.targetApp,
-        displayId: input.displayId,
-      });
-      if (typeof input.x === 'number' && typeof input.y === 'number') {
-        const pt = normalizedToLogical(input.x, input.y, refBounds);
-        params.x = pt.x;
-        params.y = pt.y;
-      }
-      if (typeof input.endX === 'number' && typeof input.endY === 'number') {
-        const end = normalizedToLogical(input.endX, input.endY, refBounds);
-        params.endX = end.x;
-        params.endY = end.y;
-      }
-      if (Array.isArray(input.points)) {
-        params.points = input.points.map(pt => normalizedToLogical(pt.x, pt.y, refBounds));
-      }
-    }
-
     const isClipboardWrite = input.action === 'clipboard_write';
     const isBackgroundAx = BACKGROUND_AX_ACTIONS.has(input.action);
     const axWinId = input.windowId ?? input.targetWindowId;
@@ -819,20 +708,145 @@ server.registerTool('desktop_act', {
     const rpcOpts = VISUAL_WAIT_ACTIONS.has(input.action)
       ? { timeoutMs: Math.max(20_000, (input.durationMs ?? 8_000) + 8_000) }
       : {};
-    const dispatchAct = () => {
+
+    // 将 list_windows / 敏感窗口检查 / 焦点校验 / 坐标换算与 perform_action 统一收口进排他租约临界区，消除并发 TOCTOU
+    const runAtomicInsideLease = async () => {
+      let winSnap = await helper.call('list_windows');
+      const reqCap = resolveActionRequiredCapability(input.action);
+      if (reqCap) {
+        const capCheck = checkPlatformCapability(winSnap.platform || process.platform, reqCap.capKey, reqCap.label);
+        if (!capCheck.ok) {
+          const elapsedMs = Math.round(performance.now() - started);
+          await trace.record('atomic_action_error', { code: capCheck.code, message: capCheck.message, effect: 'not_dispatched', elapsedMs }).catch(() => {});
+          await appendDesktopTraceIndex(config.traceRoot, {
+            traceId: trace.id,
+            ...traceCtx,
+            tool: 'desktop_act',
+            action: input.action,
+            ok: false,
+            elapsedMs,
+            ...(operationId ? { operationId } : {}),
+            ...(input.targetApp ? { targetApp: input.targetApp } : {}),
+            errorCode: capCheck.code,
+            errorSummary: capCheck.message.slice(0, 180),
+          }).catch(() => {});
+          if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+          return { earlyResponse: errResult(capCheck.code, capCheck.message, { traceId: trace.id, effect: 'not_dispatched' }) };
+        }
+      }
+
+      // 敏感窗口护栏永不 bypass：所有 ax_* / clipboard_* / 窗管 / 物理动作均须先过敏感窗口检查
+      const sensitiveCheck = checkSensitiveWindow(winSnap, { targetWindowId: input.windowId ?? input.targetWindowId });
+      if (!sensitiveCheck.ok) {
+        const elapsedMs = Math.round(performance.now() - started);
+        await trace.record('guard_blocked', { code: sensitiveCheck.code, message: sensitiveCheck.message, elapsedMs }).catch(() => {});
+        await appendDesktopTraceIndex(config.traceRoot, {
+          traceId: trace.id,
+          ...traceCtx,
+          tool: 'desktop_act',
+          action: input.action,
+          ok: false,
+          elapsedMs,
+          ...(operationId ? { operationId } : {}),
+          ...(input.targetApp ? { targetApp: input.targetApp } : {}),
+          errorCode: sensitiveCheck.code,
+          errorSummary: sensitiveCheck.message.slice(0, 180),
+        }).catch(() => {});
+        if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+        return { earlyResponse: errResult(sensitiveCheck.code, sensitiveCheck.message, { traceId: trace.id, recovery: sensitiveCheck.recovery, effect: 'not_dispatched' }) };
+      }
+
+      const bypassFocusGuard = BYPASS_FOCUS_GUARD_ACTIONS.has(input.action);
+      if (!bypassFocusGuard) {
+        let guard = checkFocusScope(winSnap, {
+          targetApp: input.targetApp,
+          targetWindowId: input.targetWindowId,
+        });
+        if (!guard.ok && guard.code === 'TARGET_WINDOW_CHANGED' && input.refocusIfNeeded === true) {
+          const targetWin = findMatchingWindow(winSnap.windows, {
+            windowId: input.targetWindowId,
+            targetApp: input.targetApp,
+          });
+          if (targetWin && (targetWin.windowId !== undefined || targetWin.appName)) {
+            await helper.call('perform_action', {
+              action: 'focus_app',
+              ...(targetWin.windowId !== undefined ? { windowId: targetWin.windowId } : {}),
+              ...(targetWin.appName ? { appName: targetWin.appName } : {}),
+            }).catch(() => {});
+            winSnap = await helper.call('list_windows');
+            guard = checkWindowGuard(winSnap, {
+              targetApp: input.targetApp,
+              targetWindowId: input.targetWindowId,
+            });
+          }
+        }
+        if (!guard.ok) {
+          const elapsedMs = Math.round(performance.now() - started);
+          await trace.record('guard_blocked', { code: guard.code, message: guard.message, elapsedMs }).catch(() => {});
+          await appendDesktopTraceIndex(config.traceRoot, {
+            traceId: trace.id,
+            ...traceCtx,
+            tool: 'desktop_act',
+            action: input.action,
+            ok: false,
+            elapsedMs,
+            ...(operationId ? { operationId } : {}),
+            ...(input.targetApp ? { targetApp: input.targetApp } : {}),
+            errorCode: guard.code,
+            errorSummary: guard.message.slice(0, 180),
+          }).catch(() => {});
+          if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'not_dispatched', effect: 'not_dispatched', traceId: trace.id });
+          return { earlyResponse: errResult(guard.code, guard.message, { traceId: trace.id, recovery: guard.recovery, effect: 'not_dispatched' }) };
+        }
+      }
+
+      const params = { ...input };
+      delete params.coordinateSpace;
+      delete params.targetApp;
+      delete params.targetWindowId;
+      delete params.refocusIfNeeded;
+      delete params.operationId;
+      delete params.approvalId;
+
+      if (input.coordinateSpace === 'normalized') {
+        const refBounds = resolveNormalizedBounds(winSnap, {
+          windowId: input.windowId,
+          targetWindowId: input.targetWindowId,
+          targetApp: input.targetApp,
+          displayId: input.displayId,
+        });
+        if (typeof input.x === 'number' && typeof input.y === 'number') {
+          const pt = normalizedToLogical(input.x, input.y, refBounds);
+          params.x = pt.x;
+          params.y = pt.y;
+        }
+        if (typeof input.endX === 'number' && typeof input.endY === 'number') {
+          const end = normalizedToLogical(input.endX, input.endY, refBounds);
+          params.endX = end.x;
+          params.endY = end.y;
+        }
+        if (Array.isArray(input.points)) {
+          params.points = input.points.map(pt => normalizedToLogical(pt.x, pt.y, refBounds));
+        }
+      }
+
       if (!isReadOnlyAct && operationId) {
         markDesktopOperationDispatching({ operationId, traceId: trace.id });
       }
       dispatched = true;
-      return helper.call('perform_action', params, rpcOpts);
+      const res = await helper.call('perform_action', params, rpcOpts);
+      return { res, params, winSnap };
     };
-    const res = await (isReadOnlyAct
-      ? dispatchAct()
+
+    const outcome = await (isReadOnlyAct
+      ? runAtomicInsideLease()
       : withDesktopExclusiveLease(
           `desktop_act:${input.action}`,
           { waitTimeoutMs: 15_000, lockKey: isClipboardWrite ? 'clipboard' : (isBackgroundAx ? axTargetKey : 'physical') },
-          dispatchAct,
+          runAtomicInsideLease,
         ));
+    if (outcome.earlyResponse) return outcome.earlyResponse;
+    const { res, params, winSnap } = outcome;
     const elapsedMs = Math.round(performance.now() - started);
     if (operationId) upsertDesktopOperation({ operationId, target: input.targetApp || input.action, state: 'applied', effect: 'applied', traceId: trace.id });
     await trace.record('atomic_action', {
@@ -891,6 +905,8 @@ const desktopBatchStepSchema = z.object({
   y: z.number().optional(),
   endX: z.number().optional(),
   endY: z.number().optional(),
+  width: z.number().optional(),
+  height: z.number().optional(),
   coordinateSpace: z.enum(['logical', 'normalized']).optional(),
   text: z.string().optional(),
   keys: z.array(z.string()).optional(),

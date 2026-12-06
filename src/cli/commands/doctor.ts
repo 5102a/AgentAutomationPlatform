@@ -91,10 +91,11 @@ export async function runDoctorChecks(
       const servers = (await catalog.list()).filter(s => s.supported && s.defaultInstall !== false);
       discoveredCount = servers.length;
       discoveredNames = servers.map(s => `${s.name}@${s.version}`);
-      if (fix && servers.length > 0) {
-        await catalog.install(servers, 'all', env).then(() => {
-          fixed.push('已刷新全部 AI 客户端 MCP 配置至 Supervisor 固定入口');
-        }).catch(() => {});
+      if (fix && !dryRun && servers.length > 0) {
+        await catalog.install(servers, 'all', env).then(
+          () => fixed.push('已刷新全部 AI 客户端 MCP 配置至 Supervisor 固定入口'),
+          err => checks.push({ id: 'mcp-client-fix', status: 'warn', summary: `刷新客户端 MCP 配置失败：${err instanceof Error ? err.message : String(err)}` }),
+        );
       }
     } catch {
       discoveredCount = 0;
@@ -161,7 +162,7 @@ export async function runDoctorChecks(
     }
   }
   const hasHeadlessProviders = nativeProviders.some(p => (p as { headless?: boolean }).headless === true);
-  if (fix && (onlineProviders.length > 0 || hasHeadlessProviders)) {
+  if (fix && !dryRun && (onlineProviders.length > 0 || hasHeadlessProviders)) {
     const reloaded = await triggerExtensionReloads(env).catch(() => []);
     const okReloads = reloaded.filter(r => r.reloaded).map(r => r.provider);
     if (okReloads.length > 0) fixed.push(`已触发扩展热重载/无头实例重启：${okReloads.join(', ')}`);

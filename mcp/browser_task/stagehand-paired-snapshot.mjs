@@ -202,12 +202,12 @@ export async function readCurrentPageLink(page, xpath) {
   }, xpath);
 }
 
-export async function resolvePairedLink(page, snapshot, id, origins) {
-  if (!snapshot || snapshot.url !== page.url() || !Object.hasOwn(snapshot.ids, id) || !Object.hasOwn(snapshot.links ?? {}, id)) return null;
+export async function resolvePairedLink(page, snapshot, id, origins, currentUrl = page.url()) {
+  if (!snapshot || snapshot.url !== currentUrl || !Object.hasOwn(snapshot.ids, id) || !Object.hasOwn(snapshot.links ?? {}, id)) return null;
   const observed = snapshot.links[id];
   if (!isPageLink(observed, snapshot.url, origins)) return null;
   const current = await readCurrentPageLink(page, snapshot.ids[id]);
-  return current === new URL(observed, snapshot.url).href && page.url() === snapshot.url ? current : null;
+  return current === new URL(observed, snapshot.url).href ? current : null;
 }
 
 export async function resolvePairedDownload(page, snapshot, id, currentUrl) {

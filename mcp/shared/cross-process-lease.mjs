@@ -107,23 +107,69 @@ async function restoreReclaimedLock(stalePath, lockPath) {
   }
 }
 
+const WINDOWS_RETRYABLE_FS_CODES = new Set(['EPERM', 'EACCES', 'EBUSY']);
+
+function isRetryableFsContention(err) {
+  const code = err?.code;
+  if (!code) return false;
+  if (code === 'EBUSY') return true;
+  return process.platform === 'win32' && WINDOWS_RETRYABLE_FS_CODES.has(code);
+}
+
+async function unlinkWithRetry(filePath, attempts = 5) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await unlink(filePath);
+      return true;
+    } catch (err) {
+      if (err?.code === 'ENOENT') return true;
+      lastErr = err;
+      if (!isRetryableFsContention(err) || i + 1 >= attempts) throw err;
+      await sleep(20 * (i + 1));
+    }
+  }
+  if (lastErr) throw lastErr;
+  return false;
+}
+
+async function renameWithRetry(fromPath, toPath, attempts = 4) {
+  let lastErr = null;
+  for (let i = 0; i < attempts; i += 1) {
+    try {
+      await rename(fromPath, toPath);
+      return;
+    } catch (err) {
+      lastErr = err;
+      if (!isRetryableFsContention(err) || i + 1 >= attempts) throw err;
+      await sleep(20 * (i + 1));
+    }
+  }
+  if (lastErr) throw lastErr;
+}
+
 export async function reclaimStaleLock(lockPath, expectedLeaseId = null) {
   const stalePath = `${lockPath}.stale.${process.pid}.${Date.now()}.${randomUUID().slice(0, 6)}`;
   try {
-    await rename(lockPath, stalePath);
+    await renameWithRetry(lockPath, stalePath);
   } catch {
     return false;
   }
   const moved = await readLeasePayload(stalePath);
-  const movedCheck = moved ? isLeaseStale(moved, Date.now()) : { stale: true, reason: 'corrupt' };
-  const stoleDifferentLiveLock = Boolean(
-    moved
-    && !movedCheck.stale
-    && (expectedLeaseId === null || moved.leaseId !== expectedLeaseId),
-  );
-  if (stoleDifferentLiveLock) {
-    await restoreReclaimedLock(stalePath, lockPath);
-    return false;
+  if (moved) {
+    const movedCheck = isLeaseStale(moved, Date.now());
+    // 无论 leaseId 是否与预读时一致，只要迁出的锁此刻仍是活锁（含原持有者刚刚续约），一律无条件还原，绝不误删活锁
+    if (!movedCheck.stale) {
+      await restoreReclaimedLock(stalePath, lockPath);
+      return false;
+    }
+  } else {
+    // 刚由 open('wx') 创建但尚未落盘 JSON 的空锁文件，处于初始化宽限期内不可回收，立即还原
+    const st = await stat(stalePath).catch(() => null);
+    if (st && (Date.now() - st.mtimeMs) < INIT_GRACE_MS) {
+      await restoreReclaimedLock(stalePath, lockPath);
+      return false;
+    }
   }
   await rm(stalePath, { force: true }).catch(() => {});
   return true;
@@ -185,8 +231,20 @@ export async function acquireCrossProcessLease({
       await handle.close();
       handle = null;
 
+      // 校验锁文件归属仍属于本次 leaseId，防止极窄初始化窗口被并发回收
+      const initialVerified = await readLeasePayload(lockPath);
+      if (!initialVerified || initialVerified.leaseId !== leaseId) {
+        createdByUs = false;
+        if (Date.now() < deadlineAt) {
+          await sleep(Math.max(10, Math.min(pollIntervalMs, deadlineAt - Date.now())));
+          continue;
+        }
+        throw Object.assign(new Error(`Resource lease lost during acquisition for ${scope}:${key}.`), { code: 'RESOURCE_LEASE_BUSY' });
+      }
+
       let released = false;
       let currentExpiresAt = initialExpiresAt;
+      let activeRenewPromise = null;
       const renewIntervalMs = Math.max(2_000, Math.floor(Math.max(5_000, ttlMs) / 3));
       const renewTimer = setInterval(() => {
         if (released) return;
@@ -196,30 +254,38 @@ export async function acquireCrossProcessLease({
 
       async function renew(extraTtlMs = ttlMs) {
         if (released || Date.now() >= currentExpiresAt) return false;
-        let fh = null;
+        if (activeRenewPromise) return activeRenewPromise;
+        activeRenewPromise = (async () => {
+          let fh = null;
+          try {
+            fh = await open(lockPath, 'r+');
+            const raw = await fh.readFile('utf8');
+            if (!raw.trim()) return false;
+            const cur = JSON.parse(raw);
+            if (!cur || cur.leaseId !== leaseId) return false;
+            const nowRenew = Date.now();
+            if (Number.isFinite(Number(cur.expiresAt)) && nowRenew >= Number(cur.expiresAt)) return false;
+            const nextExpiresAt = nowRenew + Math.max(5_000, extraTtlMs);
+            const updatedBuf = Buffer.from(JSON.stringify({ ...cur, expiresAt: nextExpiresAt }), 'utf8');
+            await fh.write(updatedBuf, 0, updatedBuf.length, 0);
+            await fh.truncate(updatedBuf.length);
+            await fh.sync().catch(() => {});
+            await fh.close();
+            fh = null;
+            const verified = await readLeasePayload(lockPath);
+            if (!verified || verified.leaseId !== leaseId) return false;
+            currentExpiresAt = nextExpiresAt;
+            return true;
+          } catch {
+            return false;
+          } finally {
+            if (fh) await fh.close().catch(() => {});
+          }
+        })();
         try {
-          fh = await open(lockPath, 'r+');
-          const raw = await fh.readFile('utf8');
-          if (!raw.trim()) return false;
-          const cur = JSON.parse(raw);
-          if (!cur || cur.leaseId !== leaseId) return false;
-          const nowRenew = Date.now();
-          if (Number.isFinite(Number(cur.expiresAt)) && nowRenew >= Number(cur.expiresAt)) return false;
-          const nextExpiresAt = nowRenew + Math.max(5_000, extraTtlMs);
-          const updatedBuf = Buffer.from(JSON.stringify({ ...cur, expiresAt: nextExpiresAt }), 'utf8');
-          await fh.write(updatedBuf, 0, updatedBuf.length, 0);
-          await fh.truncate(updatedBuf.length);
-          await fh.sync().catch(() => {});
-          await fh.close();
-          fh = null;
-          const verified = await readLeasePayload(lockPath);
-          if (!verified || verified.leaseId !== leaseId) return false;
-          currentExpiresAt = nextExpiresAt;
-          return true;
-        } catch {
-          return false;
+          return await activeRenewPromise;
         } finally {
-          if (fh) await fh.close().catch(() => {});
+          activeRenewPromise = null;
         }
       }
 
@@ -227,10 +293,13 @@ export async function acquireCrossProcessLease({
         if (released) return;
         released = true;
         clearInterval(renewTimer);
+        if (activeRenewPromise) {
+          await activeRenewPromise.catch(() => {});
+        }
         const cur = await readLeasePayload(lockPath);
         if (cur && cur.leaseId === leaseId) {
           try {
-            await unlink(lockPath);
+            await unlinkWithRetry(lockPath, 6);
           } catch (unlinkErr) {
             if (unlinkErr?.code !== 'ENOENT') {
               // 忽略已并发移除或无权删除的非致命释放异常
@@ -242,8 +311,19 @@ export async function acquireCrossProcessLease({
       return { leaseId, lockPath, waitedMs: Date.now() - startedAt, renew, release };
     } catch (err) {
       if (handle) await handle.close().catch(() => {});
-      if (createdByUs) await unlink(lockPath).catch(() => {});
-      if (err?.code !== 'EEXIST') throw err;
+      if (createdByUs) await unlinkWithRetry(lockPath, 3).catch(() => {});
+      const retryableContention = err?.code === 'EEXIST' || isRetryableFsContention(err);
+      if (!retryableContention) throw err;
+
+      if (err?.code !== 'EEXIST') {
+        if (Date.now() < deadlineAt) {
+          await sleep(Math.max(15, Math.min(pollIntervalMs, deadlineAt - Date.now())));
+          continue;
+        }
+        const busy = new Error(`Resource lease busy for ${scope}:${key} (filesystem contention: ${err.code}) after ${waitTimeoutMs}ms.`);
+        busy.code = 'RESOURCE_LEASE_BUSY';
+        throw busy;
+      }
 
       const existing = await readLeasePayload(lockPath);
       lastOwner = existing;

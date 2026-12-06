@@ -85,15 +85,154 @@ function approvedReplacement(previous, entry) {
   return false;
 }
 
+function stripInlineComment(raw) {
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < raw.length; i += 1) {
+    const ch = raw[i];
+    if (quote) {
+      if (quote === '"' && ch === '\\' && !escaped) {
+        escaped = true;
+        continue;
+      }
+      if (ch === quote && !escaped) quote = null;
+      escaped = false;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '#') return raw.slice(0, i).trim();
+  }
+  return raw.trim();
+}
+
+function parseConfigString(raw) {
+  const cleaned = stripInlineComment(raw);
+  if (!cleaned) return null;
+  if (cleaned.startsWith("'")) {
+    if (!cleaned.endsWith("'") || cleaned.length < 2) return null;
+    return cleaned.slice(1, -1).replace(/''/g, "'");
+  }
+  if (cleaned.startsWith('"')) {
+    return JSON.parse(cleaned);
+  }
+  return cleaned;
+}
+
+function findArgsSpan(block) {
+  const header = /^( *args\s*(?:=|:)\s*)/m.exec(block);
+  if (!header) return null;
+  const valueStart = header.index + header[0].length;
+  let idx = valueStart;
+  while (idx < block.length && (block[idx] === ' ' || block[idx] === '\t')) idx += 1;
+  if (block[idx] !== '[') {
+    const lineEnd = block.indexOf('\n', valueStart);
+    const end = lineEnd === -1 ? block.length : (block[lineEnd - 1] === '\r' ? lineEnd - 1 : lineEnd);
+    return { start: header.index, lead: header[1], valueStart, end, raw: block.slice(valueStart, end) };
+  }
+  let depth = 0;
+  let quote = null;
+  let escaped = false;
+  let inComment = false;
+  for (let i = idx; i < block.length; i += 1) {
+    const ch = block[i];
+    if (inComment) {
+      if (ch === '\n') inComment = false;
+      continue;
+    }
+    if (quote) {
+      if (quote === '"' && ch === '\\' && !escaped) {
+        escaped = true;
+        continue;
+      }
+      if (ch === quote && !escaped) quote = null;
+      escaped = false;
+      continue;
+    }
+    if (ch === '#') {
+      inComment = true;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      continue;
+    }
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) {
+        return { start: header.index, lead: header[1], valueStart, end: i + 1, raw: block.slice(idx, i + 1) };
+      }
+    }
+  }
+  return null;
+}
+
+function parseConfigArgs(rawArray) {
+  const trimmed = rawArray.trim();
+  if (!trimmed.startsWith('[') || !trimmed.endsWith(']')) return null;
+  const inner = trimmed.slice(1, -1);
+  const items = [];
+  let i = 0;
+  while (i < inner.length) {
+    while (i < inner.length && /[\s,]/.test(inner[i])) i += 1;
+    if (i >= inner.length) break;
+    if (inner[i] === '#') {
+      while (i < inner.length && inner[i] !== '\n') i += 1;
+      continue;
+    }
+    const ch = inner[i];
+    if (ch === '"') {
+      let j = i + 1;
+      let escaped = false;
+      while (j < inner.length) {
+        if (inner[j] === '\\' && !escaped) {
+          escaped = true;
+          j += 1;
+          continue;
+        }
+        if (inner[j] === '"' && !escaped) break;
+        escaped = false;
+        j += 1;
+      }
+      if (j >= inner.length) return null;
+      items.push(JSON.parse(inner.slice(i, j + 1)));
+      i = j + 1;
+    } else if (ch === "'") {
+      let j = i + 1;
+      while (j < inner.length && inner[j] !== "'") j += 1;
+      if (j >= inner.length) return null;
+      items.push(inner.slice(i + 1, j));
+      i = j + 1;
+    } else {
+      return null;
+    }
+  }
+  return items;
+}
+
 function readStdioBlock(block) {
-  const command = /^ *command\s*(?:=|:)\s*(.+)$/m.exec(block)?.[1];
-  const args = /^ *args\s*(?:=|:)\s*(.+)$/m.exec(block)?.[1];
-  return command && args ? { command: JSON.parse(command), args: JSON.parse(args) } : null;
+  try {
+    const commandRaw = /^ *command\s*(?:=|:)\s*(.+)$/m.exec(block)?.[1];
+    const argsSpan = findArgsSpan(block);
+    if (!commandRaw || !argsSpan) return null;
+    const command = parseConfigString(commandRaw);
+    const args = parseConfigArgs(argsSpan.raw);
+    return typeof command === 'string' && Array.isArray(args) ? { command, args } : null;
+  } catch {
+    return null;
+  }
 }
 
 function updateBlock(block, spec) {
-  return block.replace(/^( *command\s*(?:=|:)\s*).+$/m, (_, lead) => lead + JSON.stringify(spec.command))
-    .replace(/^( *args\s*(?:=|:)\s*).+$/m, (_, lead) => lead + JSON.stringify(spec.args));
+  let updated = block.replace(/^( *command\s*(?:=|:)\s*).+$/m, (_, lead) => lead + JSON.stringify(spec.command));
+  const argsSpan = findArgsSpan(updated);
+  if (argsSpan) {
+    updated = updated.slice(0, argsSpan.start) + argsSpan.lead + JSON.stringify(spec.args) + updated.slice(argsSpan.end);
+  }
+  return updated;
 }
 
 function isManagedLegacyEntry(name, previous) {
@@ -202,21 +341,35 @@ const readConfig = target => readFile(target, 'utf8').catch(error => {
   return null;
 });
 
-export async function installClients(targets, servers) {
-  const plans = await Promise.all(targets.map(async target => {
-    const before = await readConfig(target.file);
-    return { ...target, before, after: renderClient(target, before, servers) };
-  }));
+export async function installClients(targets, servers, { isolateErrors = false } = {}) {
+  const plans = [];
   const receipts = [];
-  for (const { client, file, before, after } of plans) {
-    if (before === after) {
-      receipts.push({ client, file, status: 'unchanged' });
-      continue;
+  for (const target of targets) {
+    try {
+      const before = await readConfig(target.file);
+      plans.push({ ...target, before, after: renderClient(target, before, servers) });
+    } catch (err) {
+      if (!isolateErrors) throw err;
+      receipts.push({ client: target.client, file: target.file, status: 'error', error: err instanceof Error ? err.message : String(err) });
     }
-    if (await readConfig(file) !== before) throw new Error(`客户端配置在安装期间发生变化，请重试：${file}`);
-    const backup = before !== null ? `${file}.last-good` : undefined;
-    await atomicWriteText(file, after, { backupLastGood: before !== null });
-    receipts.push({ client, file, status: 'installed', ...(backup && { backup }) });
+  }
+  for (const { client, file, before, after } of plans) {
+    try {
+      if (before === after) {
+        receipts.push({ client, file, status: 'unchanged' });
+        continue;
+      }
+      if (await readConfig(file) !== before) throw new Error(`客户端配置在安装期间发生变化，请重试：${file}`);
+      const backup = before !== null ? `${file}.last-good` : undefined;
+      await atomicWriteText(file, after, { backupLastGood: before !== null });
+      receipts.push({ client, file, status: 'installed', ...(backup && { backup }) });
+    } catch (err) {
+      if (!isolateErrors) throw err;
+      receipts.push({ client, file, status: 'error', error: err instanceof Error ? err.message : String(err) });
+    }
+  }
+  if (isolateErrors && targets.length > 0 && receipts.every(r => r.status === 'error')) {
+    throw new Error(`全部客户端 MCP 配置安装失败：${receipts.map(r => `${r.client}(${r.error})`).join('; ')}`);
   }
   return receipts;
 }
