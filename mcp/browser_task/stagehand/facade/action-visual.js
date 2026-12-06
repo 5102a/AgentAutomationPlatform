@@ -1,38 +1,12 @@
+import { resolveXPathGeometryInPage } from '../../safe-scroll.mjs';
+
 export async function showBrowserAction(page, target, op = 'click', xpath = null, options = {}) {
     const showCursor = options.showCursor !== false;
     const showActionHud = options.showActionHud !== false;
     if (!showCursor && !showActionHud) return;
     let point = null;
     if (xpath) {
-        point = await page.evaluate(xp => {
-            const evalStep = (root, seg) => {
-                if (!root || !seg) return null;
-                const doc = root.nodeType === 9 ? root : (root.ownerDocument || document);
-                const expr = root.nodeType === 9 ? seg : (seg.startsWith('/') ? '.' + seg : './' + seg);
-                try {
-                    const n = doc.evaluate(expr, root, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-                    if (n) return n;
-                } catch {}
-                return null;
-            };
-            let el = null;
-            if (!xp.includes('//')) el = evalStep(document, xp);
-            else {
-                const segs = xp.split('//');
-                el = evalStep(document, segs[0]);
-                for (let i = 1; i < segs.length && el; i++) {
-                    const host = el.nodeType === 3 ? el.parentElement : el;
-                    if (!host?.shadowRoot) { el = null; break; }
-                    el = evalStep(host.shadowRoot, segs[i]);
-                }
-            }
-            if (el?.nodeType === 3) el = el.parentElement;
-            if (!el || el.nodeType !== 1) return null;
-            el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-            const r = el.getBoundingClientRect();
-            if (r.width <= 0 || r.height <= 0) return null;
-            return { x: r.left + r.width / 2, y: r.top + r.height / 2 };
-        }, xpath).catch(() => null);
+        point = await page.evaluate(resolveXPathGeometryInPage, { xpath, mode: 'center' }).catch(() => null);
     }
     if (!point) {
         point = typeof target?.centroid === 'function' ? await target.centroid({ timeout: 600 }).catch(() => null) : target;

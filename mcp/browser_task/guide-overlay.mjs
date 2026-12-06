@@ -48,7 +48,45 @@ export function renderGuideInPage({ containerId, themes, markers, banner, intera
       try {
         const el = document.querySelector(m.selector);
         if (el) {
-          el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+          const r0 = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : null;
+          const vw = window.innerWidth || document.documentElement?.clientWidth || 0;
+          const vh = window.innerHeight || document.documentElement?.clientHeight || 0;
+          const inView = Boolean(
+            r0 && r0.width > 0 && r0.height > 0 && vw > 0 && vh > 0
+            && (r0.width <= vw ? (r0.left >= -1 && r0.right <= vw + 1) : (r0.left <= 1 && r0.right >= vw - 1))
+            && (r0.height <= vh ? (r0.top >= -1 && r0.bottom <= vh + 1) : (r0.top <= 1 && r0.bottom >= vh - 1)),
+          );
+          if (!inView && typeof el.scrollIntoView === 'function') {
+            const guards = [];
+            if (typeof window.getComputedStyle === 'function') {
+              const seen = new Set();
+              const addGuard = node => {
+                if (!node || node.nodeType !== 1 || seen.has(node)) return;
+                seen.add(node);
+                let cs = null;
+                try { cs = window.getComputedStyle(node); } catch {}
+                if (!cs) return;
+                const lockX = cs.overflowX === 'hidden';
+                const lockY = cs.overflowY === 'hidden';
+                if (lockX || lockY) guards.push({ node, lockX, lockY, left: Number(node.scrollLeft) || 0, top: Number(node.scrollTop) || 0 });
+              };
+              let cur = el.parentElement;
+              while (cur) { addGuard(cur); cur = cur.parentElement; }
+              addGuard(document.scrollingElement);
+              addGuard(document.documentElement);
+              addGuard(document.body);
+            }
+            try {
+              el.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' });
+            } finally {
+              for (const g of guards) {
+                try {
+                  if (g.lockX && (Number(g.node.scrollLeft) || 0) !== g.left) g.node.scrollLeft = g.left;
+                  if (g.lockY && (Number(g.node.scrollTop) || 0) !== g.top) g.node.scrollTop = g.top;
+                } catch {}
+              }
+            }
+          }
           const r = el.getBoundingClientRect();
           if (r.width > 0 && r.height > 0) {
             rect = { x: r.left, y: r.top, width: r.width, height: r.height };

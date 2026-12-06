@@ -8,16 +8,10 @@ import {
 } from './guide-overlay.mjs';
 import { normalizeSnapshotId } from './stagehand/facade/contract.js';
 import { targetXPath } from './stagehand/facade/target-identity.js';
+import { resolveXPathGeometryInPage } from './safe-scroll.mjs';
 
 export async function narratePairedAction(page, xpath, action, stepSeq) {
-  const rect = await page.evaluate(xp => {
-    const el = document.evaluate(xp, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-    const node = el?.nodeType === 3 ? el.parentElement : el;
-    if (!node || node.nodeType !== 1) return null;
-    node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    const r = node.getBoundingClientRect();
-    return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-  }, xpath).catch(() => null);
+  const rect = await page.evaluate(resolveXPathGeometryInPage, { xpath, mode: 'rect' }).catch(() => null);
   if (!rect) return;
   const stepTitle = `${action.op}${action.value ? `: ${String(action.value).slice(0, 24)}` : ''}`;
   await page.evaluate(renderGuideInPage, {
@@ -72,14 +66,7 @@ export function registerPairedGuideTool({
         const nid = normalizeSnapshotId(m.id);
         const xp = Object.hasOwn(latest.ids, nid) ? targetXPath(latest.ids[nid]) : null;
         if (xp) {
-          box = await page.evaluate(x => {
-            const el = document.evaluate(x, document, null, XPathResult.FIRST_ORDERED_NODE_TYPE, null).singleNodeValue;
-            const node = el?.nodeType === 3 ? el.parentElement : el;
-            if (!node || node.nodeType !== 1) return null;
-            node.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-            const r = node.getBoundingClientRect();
-            return r.width > 0 && r.height > 0 ? { x: r.left, y: r.top, width: r.width, height: r.height } : null;
-          }, xp).catch(() => null);
+          box = await page.evaluate(resolveXPathGeometryInPage, { xpath: xp, mode: 'rect' }).catch(() => null);
         }
       }
       resolved.push({

@@ -443,6 +443,117 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
   };
   if (!valid()) return 'stale';
   if (op === 'check') return 'ok';
+  const nextScrollAncestor = node => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    try {
+      const root = node.getRootNode?.();
+      if (root && root.nodeType === 11 && root.host) return root.host;
+    } catch {}
+    return null;
+  };
+  const captureHiddenScrollGuards = node => {
+    const guards = [];
+    if (!node || node.nodeType !== 1) return guards;
+    const seen = new Set();
+    const collectInDoc = (startNode, doc, win) => {
+      if (!doc || !win || typeof win.getComputedStyle !== 'function') return;
+      const recordNode = cur => {
+        if (!cur || cur.nodeType !== 1 || seen.has(cur)) return;
+        seen.add(cur);
+        let cs = null;
+        try { cs = win.getComputedStyle(cur); } catch {}
+        if (!cs) return;
+        let lockX = cs.overflowX === 'hidden';
+        let lockY = cs.overflowY === 'hidden';
+        if (cur === doc.scrollingElement && doc.body && cur !== doc.body) {
+          try {
+            const bcs = win.getComputedStyle(doc.body);
+            if (cs.overflowX === 'visible' && bcs?.overflowX === 'hidden') lockX = true;
+            if (cs.overflowY === 'visible' && bcs?.overflowY === 'hidden') lockY = true;
+          } catch {}
+        }
+        if (lockX || lockY) {
+          guards.push({ node: cur, lockX, lockY, left: Number(cur.scrollLeft) || 0, top: Number(cur.scrollTop) || 0 });
+        }
+      };
+      let cur = nextScrollAncestor(startNode);
+      while (cur) { recordNode(cur); cur = nextScrollAncestor(cur); }
+      if (doc.scrollingElement) recordNode(doc.scrollingElement);
+      if (doc.documentElement) recordNode(doc.documentElement);
+      if (doc.body) recordNode(doc.body);
+    };
+    const doc = node.ownerDocument || document;
+    const win = doc.defaultView || window;
+    collectInDoc(node, doc, win);
+    try {
+      let curWin = win;
+      while (curWin && curWin !== curWin.parent && curWin.frameElement) {
+        const fe = curWin.frameElement;
+        const pDoc = fe.ownerDocument;
+        const pWin = pDoc?.defaultView;
+        if (!pDoc || !pWin) break;
+        collectInDoc(fe, pDoc, pWin);
+        curWin = pWin;
+      }
+    } catch {}
+    return guards;
+  };
+  const restoreHiddenScrollGuards = guards => {
+    for (const g of guards) {
+      try {
+        if (g.lockX && (Number(g.node.scrollLeft) || 0) !== g.left) g.node.scrollLeft = g.left;
+        if (g.lockY && (Number(g.node.scrollTop) || 0) !== g.top) g.node.scrollTop = g.top;
+      } catch {}
+    }
+  };
+  const scrollIntoViewSafe = (node, block = 'center') => {
+    if (!node || typeof node.scrollIntoView !== 'function') return;
+    const doc = node.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const axisVisible = (start, end, size, boundStart, boundEnd) => (
+      size <= (boundEnd - boundStart)
+        ? (start >= boundStart - 1 && end <= boundEnd + 1)
+        : (start <= boundStart + 1 && end >= boundEnd - 1)
+    );
+    if (win && typeof node.getBoundingClientRect === 'function') {
+      const r = node.getBoundingClientRect();
+      const vw = win.innerWidth || doc.documentElement?.clientWidth || 0;
+      const vh = win.innerHeight || doc.documentElement?.clientHeight || 0;
+      if (r && r.width > 0 && r.height > 0 && vw > 0 && vh > 0
+          && axisVisible(r.left, r.right, r.width, 0, vw)
+          && axisVisible(r.top, r.bottom, r.height, 0, vh)) {
+        let clippedByScroller = false;
+        if (typeof win.getComputedStyle === 'function') {
+          let cur = nextScrollAncestor(node);
+          while (cur && cur !== doc.body && cur !== doc.documentElement) {
+            let cs = null;
+            try { cs = win.getComputedStyle(cur); } catch {}
+            if (cs) {
+              const canY = /(auto|scroll|overlay)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 1;
+              const canX = /(auto|scroll|overlay)/.test(cs.overflowX) && cur.scrollWidth > cur.clientWidth + 1;
+              if ((canY || canX) && typeof cur.getBoundingClientRect === 'function') {
+                const cr = cur.getBoundingClientRect();
+                if ((canY && !axisVisible(r.top, r.bottom, r.height, cr.top, cr.bottom))
+                    || (canX && !axisVisible(r.left, r.right, r.width, cr.left, cr.right))) {
+                  clippedByScroller = true;
+                  break;
+                }
+              }
+            }
+            cur = nextScrollAncestor(cur);
+          }
+        }
+        if (!clippedByScroller) return;
+      }
+    }
+    const guards = captureHiddenScrollGuards(node);
+    try {
+      node.scrollIntoView({ block, inline: 'nearest', behavior: 'instant' });
+    } finally {
+      restoreHiddenScrollGuards(guards);
+    }
+  };
   if (op === 'scroll') {
     if (element && element.nodeType === 1) {
       const ownerDoc = element.ownerDocument || document;
@@ -463,7 +574,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         if (nested.length === 1) scroller = nested[0];
       }
       if (scroller) {
-        scroller.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        scrollIntoViewSafe(scroller);
         const beforeTop = scroller.scrollTop;
         const beforeLeft = scroller.scrollLeft;
         scroller.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
@@ -471,7 +582,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
           scroller.dispatchEvent(new ownerWin.Event('scroll', { bubbles: false }));
         }
       } else {
-        element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+        scrollIntoViewSafe(element);
         ownerWin.scrollBy({ left: deltaX, top: deltaY, behavior: 'instant' });
       }
     } else {
@@ -484,8 +595,8 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     if (!element || element.nodeType !== 1 || !dest || dest.nodeType !== 1) return 'blocked';
     const ownerDoc = element.ownerDocument || document;
     const ownerWin = ownerDoc.defaultView || window;
-    element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    dest.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    scrollIntoViewSafe(element);
+    scrollIntoViewSafe(dest);
     if (!valid()) return 'stale';
     const DtCtor = ownerWin.DataTransfer || DataTransfer;
     const dt = new DtCtor();
@@ -527,7 +638,8 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
         }
       }
     }
-    element.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    const clickHiddenGuards = captureHiddenScrollGuards(element);
+    scrollIntoViewSafe(element);
     const matchesHit = hit => {
       if (!hit) return false;
       if (element.contains(hit) || hit.contains(element)) return true;
@@ -616,7 +728,11 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       }
     };
     if (!nativePointer) {
-      triggerSyntheticClick();
+      try {
+        triggerSyntheticClick();
+      } finally {
+        restoreHiddenScrollGuards(clickHiddenGuards);
+      }
       return 'ok';
     }
     // 使用真实 CDP Input.dispatchMouseEvent 派发受信任点击，同时挂载捕获期身份守卫防止 TOCTOU 劫持；
@@ -666,9 +782,14 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
       }
       delete globalThis[guardKey];
       if (!blocked && !invalidated && !delivered && runFallback && valid()) {
-        triggerSyntheticClick();
+        try {
+          triggerSyntheticClick();
+        } finally {
+          restoreHiddenScrollGuards(clickHiddenGuards);
+        }
         return 'ok';
       }
+      restoreHiddenScrollGuards(clickHiddenGuards);
       return blocked || (!delivered && (invalidated || !valid())) ? (delivered ? 'partial' : 'stale') : 'ok';
     };
     for (const ev of clickEvents) {
@@ -683,6 +804,8 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
 
   // Keep the business identity pinned until the native input actually reaches the document.
   globalThis[guardKey]?.finish();
+  const actionHiddenGuards = captureHiddenScrollGuards(element);
+  scrollIntoViewSafe(element);
   let invalidated = false;
   let blocked = false;
   let delivered = false;
@@ -741,6 +864,7 @@ export function browserTargetIdentity({ paths, xpath, targetXpath, expected, op,
     }
     if (element.getAttribute(attribute) === marker) element.removeAttribute(attribute);
     delete globalThis[guardKey];
+    restoreHiddenScrollGuards(actionHiddenGuards);
     return blocked || (!delivered && (invalidated || !valid())) ? (delivered ? 'partial' : 'stale') : 'ok';
   };
   const isDelivered = () => delivered;

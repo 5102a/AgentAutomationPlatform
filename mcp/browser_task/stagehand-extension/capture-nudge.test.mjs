@@ -125,3 +125,47 @@ test('task tabs keep focus emulation and an active lifecycle without stealing th
   assert.ok(methods.includes('Page.setWebLifecycleState'), 'active lifecycle prevents freezing');
   assert.ok(!methods.includes('Page.bringToFront'), 'the task must never steal focus from the user');
 });
+
+test('screenshot nudge passes deviceScaleFactor=0 when CDP omits cssDevicePixelRatio and compensates scrollbar width', async () => {
+  const h = harness({
+    sendCommand: (method) => {
+      if (method === 'Page.getLayoutMetrics') {
+        // Real Chromium Page.getLayoutMetrics does NOT include cssDevicePixelRatio
+        return { cssVisualViewport: { clientWidth: 1905, clientHeight: 889, zoom: 1 } };
+      }
+      if (method === 'Emulation.setDeviceMetricsOverride' || method === 'Emulation.clearDeviceMetricsOverride') return {};
+      if (method === 'Page.captureScreenshot') return { data: 'aGlkcGk=' };
+      return {};
+    },
+  });
+  h.chrome.tabs.get = async () => ({ id: 11, windowId: 2, active: false, width: 1920, height: 889 });
+  const respond = await boot(h);
+  await respond(h.port, { id: 1, task: 'hidpi', op: 'open' });
+  await respond(h.port, { id: 2, task: 'hidpi', op: 'command', method: 'Page.captureScreenshot', params: { format: 'png' } });
+
+  assert.equal(h.replies[1]?.error, undefined);
+  const overrides = h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride');
+  assert.equal(overrides.length, 1);
+  assert.equal(overrides[0].params.deviceScaleFactor, 0, '0 disables DPR override so HiDPI (200%/150%) native DPR is preserved');
+  assert.equal(overrides[0].params.width, 1921, '15px vertical scrollbar gap is compensated back to tab width before +1px nudge');
+});
+
+test('active visible foreground tab skips device metrics nudge to prevent flicker and +1px distortion', async () => {
+  const h = harness({
+    sendCommand: (method) => {
+      if (method === 'Page.getLayoutMetrics') {
+        return { cssVisualViewport: { clientWidth: 1920, clientHeight: 889, zoom: 1 } };
+      }
+      if (method === 'Page.captureScreenshot') return { data: 'Zmc=' };
+      return {};
+    },
+  });
+  h.chrome.tabs.get = async () => ({ id: 11, windowId: 2, active: true, width: 1920, height: 889 });
+  h.chrome.windows.get = async () => ({ id: 2, state: 'normal' });
+  const respond = await boot(h);
+  await respond(h.port, { id: 1, task: 'fg', op: 'open', foreground: true });
+  await respond(h.port, { id: 2, task: 'fg', op: 'command', method: 'Page.captureScreenshot', params: { format: 'png' } });
+
+  assert.equal(h.replies[1]?.error, undefined);
+  assert.equal(h.sent.filter(item => item.method === 'Emulation.setDeviceMetricsOverride').length, 0);
+});

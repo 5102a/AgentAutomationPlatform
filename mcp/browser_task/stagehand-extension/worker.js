@@ -617,14 +617,33 @@ async function nudgeFrameForCapture(target, method, params, tab, targetTabId) {
   const requested = params?.clip;
   // 有 clip/captureBeyondViewport 时视口尺寸已经被调用方显式覆盖，再动度量会改变结果，跳过。
   if (requested || params?.captureBeyondViewport) return null;
+  let tabInfo = null;
+  if (typeof chrome.tabs?.get === 'function' && Number.isInteger(targetTabId)) {
+    tabInfo = await chrome.tabs.get(targetTabId).catch(() => null);
+  }
+  // 前台可见标签页的合成器本就持续出帧，无需改设备度量触发重排（避免视觉闪烁与 1px 宽度畸变）。
+  if (tabInfo?.active === true) {
+    let win = null;
+    if (Number.isInteger(tabInfo.windowId) && typeof chrome.windows?.get === 'function') {
+      win = await chrome.windows.get(tabInfo.windowId).catch(() => null);
+    }
+    if (!win || win.state !== 'minimized') return null;
+  }
   const origin = await chrome.debugger.sendCommand(target, 'Page.getLayoutMetrics').catch(() => null);
   const viewport = origin?.cssVisualViewport;
   if (!viewport || !(viewport.clientWidth > 0) || !(viewport.clientHeight > 0)) return null;
   const savedOverride = tab?.deviceMetricsOverrides?.get?.(targetTabId) || null;
-  const width = Math.max(1, Math.round(savedOverride?.width ?? viewport.clientWidth));
-  const height = Math.max(1, Math.round(savedOverride?.height ?? viewport.clientHeight));
+  const unzoomed = !viewport.zoom || Math.abs(viewport.zoom - 1) < 0.01;
+  const scrollbarGapW = Number.isFinite(tabInfo?.width) ? tabInfo.width - viewport.clientWidth : 0;
+  const scrollbarGapH = Number.isFinite(tabInfo?.height) ? tabInfo.height - viewport.clientHeight : 0;
+  const naturalWidth = unzoomed && scrollbarGapW > 0 && scrollbarGapW <= 24 ? tabInfo.width : viewport.clientWidth;
+  const naturalHeight = unzoomed && scrollbarGapH > 0 && scrollbarGapH <= 24 ? tabInfo.height : viewport.clientHeight;
+  const width = Math.max(1, Math.round(savedOverride?.width ?? naturalWidth));
+  const height = Math.max(1, Math.round(savedOverride?.height ?? naturalHeight));
+  // CDP Page.getLayoutMetrics 不返回 devicePixelRatio；未显式覆写时传 0（CDP 约定 0 表示沿用宿主真实 DPR，
+  // 避免在 125%/150%/200% HiDPI 屏幕上把截图强行降级为 1x）。
   const rawDpr = savedOverride?.deviceScaleFactor ?? origin.cssDevicePixelRatio;
-  const deviceScaleFactor = typeof rawDpr === 'number' && Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 1;
+  const deviceScaleFactor = typeof rawDpr === 'number' && Number.isFinite(rawDpr) && rawDpr > 0 ? rawDpr : 0;
   const mobile = Boolean(savedOverride?.mobile);
   const baseMetrics = savedOverride
     ? { ...savedOverride, width, height, deviceScaleFactor, mobile }

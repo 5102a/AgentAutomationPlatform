@@ -76,6 +76,7 @@ const critical = [
   [path.join(DIR, 'browser-agent-loop.mjs'), 'browser-agent-loop.mjs', ['runInProcessBrowserAgent', 'compactBrowserMessages']],
   [path.join(DIR, 'frontend-audit.mjs'), 'frontend-audit.mjs', ['runFrontendAuditInPage', 'renderCoordinateGridInPage', 'wcagContrastRatio']],
   [path.join(DIR, 'pointer-actions.mjs'), 'pointer-actions.mjs', ['dispatchPointerAction', 'isCoordinatePointerOp']],
+  [path.join(DIR, 'safe-scroll.mjs'), 'safe-scroll.mjs', ['scrollElementIntoViewSafe', 'measureClipSelectorInPage', 'resolveXPathGeometryInPage']],
   [path.join(SHARED_DIR, 'messages-client.mjs'), 'shared/messages-client.mjs', ['callAnthropicMessages']],
 ];
 

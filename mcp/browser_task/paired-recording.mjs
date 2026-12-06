@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { z } from 'zod';
 import { encodeRecordingFrames, normalizeClipRect } from './screencast-recorder.mjs';
+import { measureClipSelectorInPage } from './safe-scroll.mjs';
 
 export function createPairedRecordingController({ config, getActiveSession }) {
   let recordingState = null;
@@ -47,13 +48,11 @@ export function createPairedRecordingController({ config, getActiveSession }) {
     let clip = overrides.clip ? normalizeClipRect(overrides.clip) : baseCfg.clip;
     const vp = await page.evaluate(() => ({ width: window.innerWidth, height: window.innerHeight })).catch(() => null);
     if (!clip && clipSelector) {
-      const rect = await page.evaluate(sel => {
-        const el = document.querySelector(sel);
-        if (!el) return null;
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        const r = el.getBoundingClientRect();
-        return r.width >= 16 && r.height >= 16 ? { x: Math.max(0, r.x), y: Math.max(0, r.y), width: r.width, height: r.height } : null;
-      }, clipSelector).catch(() => null);
+      const rect = await page.evaluate(measureClipSelectorInPage, {
+        selector: clipSelector,
+        includeScrollOffset: false,
+        minSize: 16,
+      }).catch(() => null);
       if (rect) clip = normalizeClipRect(rect);
     }
     const framesDir = await mkdtemp(path.join(tmpdir(), 'aap-screencast-'));

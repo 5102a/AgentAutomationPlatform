@@ -27,6 +27,7 @@ import { registerPairedDevtoolsTool } from './paired-devtools.mjs';
 import { narratePairedAction, registerPairedGuideTool } from './paired-guide.mjs';
 import { createPairedRecordingController, registerPairedRecordingTool } from './paired-recording.mjs';
 import { dispatchPointerAction, isCoordinatePointerOp } from './pointer-actions.mjs';
+import { measureClipSelectorInPage } from './safe-scroll.mjs';
 import { collectSnapshotVisibleIds, fetchPairedDownload, formatPairedSnapshot, isPageLink, readCurrentPageLink, resolvePairedDownload, resolvePairedLink, waitForPairedNavigation } from './stagehand-paired-snapshot.mjs';
 import { assertAllowedPage } from './session-routing.mjs';
 import { connectStagehandNative } from './stagehand-native-client.mjs';
@@ -266,15 +267,11 @@ export function createStagehandPairedBrowser(config, signal) {
       ...(fullPage ? { captureBeyondViewport: true } : {}),
     };
     if (clipSelector) {
-      const box = await page.evaluate(sel => {
-        const el = document.querySelector(sel);
-        if (!el) return null;
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        const r = el.getBoundingClientRect();
-        return r.width > 0 && r.height > 0
-          ? { x: Math.max(0, r.x + window.scrollX), y: Math.max(0, r.y + window.scrollY), width: r.width, height: r.height, scale: 1 }
-          : null;
-      }, clipSelector);
+      const box = await page.evaluate(measureClipSelectorInPage, {
+        selector: clipSelector,
+        includeScrollOffset: true,
+        minSize: 1,
+      });
       if (!box) throw new Error(`clipSelector "${clipSelector}" did not match a visible element.`);
       params.clip = box;
       params.captureBeyondViewport = true;

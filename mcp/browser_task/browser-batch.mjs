@@ -481,6 +481,128 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
 
   if (!originAllowed(location.href)) return { status: 'outside' };
 
+  const nextScrollAncestor = node => {
+    if (!node) return null;
+    if (node.parentElement) return node.parentElement;
+    try {
+      const root = node.getRootNode?.();
+      if (root && root.nodeType === 11 && root.host) return root.host;
+    } catch {}
+    return null;
+  };
+  const captureHiddenScrollGuards = node => {
+    const guards = [];
+    if (!node || node.nodeType !== 1) return guards;
+    const seen = new Set();
+    const collectInDoc = (startNode, doc, win) => {
+      if (!doc || !win || typeof win.getComputedStyle !== 'function') return;
+      const recordNode = cur => {
+        if (!cur || cur.nodeType !== 1 || seen.has(cur)) return;
+        seen.add(cur);
+        let cs = null;
+        try { cs = win.getComputedStyle(cur); } catch {}
+        if (!cs) return;
+        let lockX = cs.overflowX === 'hidden';
+        let lockY = cs.overflowY === 'hidden';
+        if (cur === doc.scrollingElement && doc.body && cur !== doc.body) {
+          try {
+            const bcs = win.getComputedStyle(doc.body);
+            if (cs.overflowX === 'visible' && bcs?.overflowX === 'hidden') lockX = true;
+            if (cs.overflowY === 'visible' && bcs?.overflowY === 'hidden') lockY = true;
+          } catch {}
+        }
+        if (lockX || lockY) {
+          guards.push({ node: cur, lockX, lockY, left: Number(cur.scrollLeft) || 0, top: Number(cur.scrollTop) || 0 });
+        }
+      };
+      let cur = nextScrollAncestor(startNode);
+      while (cur) { recordNode(cur); cur = nextScrollAncestor(cur); }
+      if (doc.scrollingElement) recordNode(doc.scrollingElement);
+      if (doc.documentElement) recordNode(doc.documentElement);
+      if (doc.body) recordNode(doc.body);
+    };
+    const doc = node.ownerDocument || document;
+    const win = doc.defaultView || window;
+    collectInDoc(node, doc, win);
+    try {
+      let curWin = win;
+      while (curWin && curWin !== curWin.parent && curWin.frameElement) {
+        const fe = curWin.frameElement;
+        const pDoc = fe.ownerDocument;
+        const pWin = pDoc?.defaultView;
+        if (!pDoc || !pWin) break;
+        collectInDoc(fe, pDoc, pWin);
+        curWin = pWin;
+      }
+    } catch {}
+    return guards;
+  };
+  const restoreHiddenScrollGuards = guards => {
+    for (const g of guards) {
+      try {
+        if (g.lockX && (Number(g.node.scrollLeft) || 0) !== g.left) g.node.scrollLeft = g.left;
+        if (g.lockY && (Number(g.node.scrollTop) || 0) !== g.top) g.node.scrollTop = g.top;
+      } catch {}
+    }
+  };
+  const focusSafe = node => {
+    if (!node || typeof node.focus !== 'function') return;
+    const guards = captureHiddenScrollGuards(node);
+    try {
+      try { node.focus({ preventScroll: true }); }
+      catch { node.focus(); }
+    } finally {
+      restoreHiddenScrollGuards(guards);
+    }
+  };
+  const scrollIntoViewSafe = (node, block = 'center') => {
+    if (!node || typeof node.scrollIntoView !== 'function') return;
+    const doc = node.ownerDocument || document;
+    const win = doc.defaultView || window;
+    const axisVisible = (start, end, size, boundStart, boundEnd) => (
+      size <= (boundEnd - boundStart)
+        ? (start >= boundStart - 1 && end <= boundEnd + 1)
+        : (start <= boundStart + 1 && end >= boundEnd - 1)
+    );
+    if (win && typeof node.getBoundingClientRect === 'function') {
+      const r = node.getBoundingClientRect();
+      const vw = win.innerWidth || doc.documentElement?.clientWidth || 0;
+      const vh = win.innerHeight || doc.documentElement?.clientHeight || 0;
+      if (r && r.width > 0 && r.height > 0 && vw > 0 && vh > 0
+          && axisVisible(r.left, r.right, r.width, 0, vw)
+          && axisVisible(r.top, r.bottom, r.height, 0, vh)) {
+        let clippedByScroller = false;
+        if (typeof win.getComputedStyle === 'function') {
+          let cur = nextScrollAncestor(node);
+          while (cur && cur !== doc.body && cur !== doc.documentElement) {
+            let cs = null;
+            try { cs = win.getComputedStyle(cur); } catch {}
+            if (cs) {
+              const canY = /(auto|scroll|overlay)/.test(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 1;
+              const canX = /(auto|scroll|overlay)/.test(cs.overflowX) && cur.scrollWidth > cur.clientWidth + 1;
+              if ((canY || canX) && typeof cur.getBoundingClientRect === 'function') {
+                const cr = cur.getBoundingClientRect();
+                if ((canY && !axisVisible(r.top, r.bottom, r.height, cr.top, cr.bottom))
+                    || (canX && !axisVisible(r.left, r.right, r.width, cr.left, cr.right))) {
+                  clippedByScroller = true;
+                  break;
+                }
+              }
+            }
+            cur = nextScrollAncestor(cur);
+          }
+        }
+        if (!clippedByScroller) return;
+      }
+    }
+    const guards = captureHiddenScrollGuards(node);
+    try {
+      node.scrollIntoView({ block, inline: 'nearest', behavior: 'instant' });
+    } finally {
+      restoreHiddenScrollGuards(guards);
+    }
+  };
+
   const splitDeep = sel => String(sel || '').split(/\s*>>>\s*/).map(s => s.trim()).filter(Boolean);
   const queryAllDeep = (root, sel, { pierceAlways = false } = {}) => {
     const parts = splitDeep(sel);
@@ -784,7 +906,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
       return { status: 'blocked' };
     }
     if (probe) return { status: 'ok' };
-    srcEl.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    scrollIntoViewSafe(srcEl);
     const sBox = srcEl.getBoundingClientRect();
     const sx = sBox.left + sBox.width / 2;
     const sy = sBox.top + sBox.height / 2;
@@ -804,7 +926,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     let dBox = dstEl.getBoundingClientRect();
     const inViewport = dBox.bottom > 0 && dBox.top < (targetWin.innerHeight || 800) && dBox.right > 0 && dBox.left < (targetWin.innerWidth || 1280);
     if (!inViewport) {
-      dstEl.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+      scrollIntoViewSafe(dstEl, 'nearest');
       dBox = dstEl.getBoundingClientRect();
     }
     const tx = dBox.left + dBox.width / 2;
@@ -851,7 +973,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
   // --- hover ---
   if (step.op === 'hover') {
     if (probe) return { status: 'ok', ...fallbackMeta };
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+    scrollIntoViewSafe(el);
     const box = el.getBoundingClientRect();
     const opts = { bubbles: true, cancelable: true, clientX: box.left + box.width / 2, clientY: box.top + box.height / 2 };
     const PointerEv = targetWin.PointerEvent || PointerEvent;
@@ -875,7 +997,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
   if (step.op === 'scroll') {
     if (probe) return { status: 'ok', ...fallbackMeta };
     if (step.intoView !== false) {
-      el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
+      scrollIntoViewSafe(el);
     }
     if (step.deltaX || step.deltaY) {
       el.scrollBy({ left: step.deltaX ?? 0, top: step.deltaY ?? 0, behavior: 'instant' });
@@ -911,28 +1033,33 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
       }
     }
     if (probe) return { status: 'ok', ...fallbackMeta };
-    el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-    const box = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
-    const cx = box.left + box.width / 2;
-    const cy = box.top + box.height / 2;
-    const downOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 1, clientX: cx, clientY: cy };
-    const upOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 0, clientX: cx, clientY: cy };
-    if (typeof targetWin.PointerEvent === 'function') {
-      el.dispatchEvent(new targetWin.PointerEvent('pointerdown', { ...downOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
-    }
-    if (typeof targetWin.MouseEvent === 'function') {
-      el.dispatchEvent(new targetWin.MouseEvent('mousedown', downOpts));
-    }
-    if (typeof targetWin.PointerEvent === 'function') {
-      el.dispatchEvent(new targetWin.PointerEvent('pointerup', { ...upOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
-    }
-    if (typeof targetWin.MouseEvent === 'function') {
-      el.dispatchEvent(new targetWin.MouseEvent('mouseup', upOpts));
-    }
-    if (typeof el.click === 'function') {
-      el.click();
-    } else if (typeof targetWin.MouseEvent === 'function') {
-      el.dispatchEvent(new targetWin.MouseEvent('click', upOpts));
+    const hiddenGuards = captureHiddenScrollGuards(el);
+    try {
+      scrollIntoViewSafe(el);
+      const box = typeof el.getBoundingClientRect === 'function' ? el.getBoundingClientRect() : { left: 0, top: 0, width: 0, height: 0 };
+      const cx = box.left + box.width / 2;
+      const cy = box.top + box.height / 2;
+      const downOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 1, clientX: cx, clientY: cy };
+      const upOpts = { bubbles: true, cancelable: true, composed: true, view: targetWin, button: 0, buttons: 0, clientX: cx, clientY: cy };
+      if (typeof targetWin.PointerEvent === 'function') {
+        el.dispatchEvent(new targetWin.PointerEvent('pointerdown', { ...downOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      if (typeof targetWin.MouseEvent === 'function') {
+        el.dispatchEvent(new targetWin.MouseEvent('mousedown', downOpts));
+      }
+      if (typeof targetWin.PointerEvent === 'function') {
+        el.dispatchEvent(new targetWin.PointerEvent('pointerup', { ...upOpts, pointerId: 1, pointerType: 'mouse', isPrimary: true }));
+      }
+      if (typeof targetWin.MouseEvent === 'function') {
+        el.dispatchEvent(new targetWin.MouseEvent('mouseup', upOpts));
+      }
+      if (typeof el.click === 'function') {
+        el.click();
+      } else if (typeof targetWin.MouseEvent === 'function') {
+        el.dispatchEvent(new targetWin.MouseEvent('click', upOpts));
+      }
+    } finally {
+      restoreHiddenScrollGuards(hiddenGuards);
     }
     return { status: 'ok', ...fallbackMeta };
   }
@@ -947,8 +1074,13 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
     if (el instanceof targetWin.HTMLInputElement && (el.type === 'checkbox' || el.type === 'radio')) {
       if (probe) return { status: 'ok', ...fallbackMeta };
       if (el.checked !== desired) {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        triggerCheckClick(el);
+        const hiddenGuards = captureHiddenScrollGuards(el);
+        try {
+          scrollIntoViewSafe(el);
+          triggerCheckClick(el);
+        } finally {
+          restoreHiddenScrollGuards(hiddenGuards);
+        }
       }
       return { status: 'ok', checked: Boolean(el.checked), ...fallbackMeta };
     }
@@ -957,8 +1089,13 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
       if (probe) return { status: 'ok', ...fallbackMeta };
       const cur = el.getAttribute('aria-checked') === 'true';
       if (cur !== desired) {
-        el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
-        triggerCheckClick(el);
+        const hiddenGuards = captureHiddenScrollGuards(el);
+        try {
+          scrollIntoViewSafe(el);
+          triggerCheckClick(el);
+        } finally {
+          restoreHiddenScrollGuards(hiddenGuards);
+        }
       }
       const next = el.getAttribute('aria-checked') === 'true';
       return { status: 'ok', checked: next, ...fallbackMeta };
@@ -969,7 +1106,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
   // --- press（支持空格 ' '、单键与组合修饰键，如 Control++ / Control+k / Meta+Shift+p） ---
   if (step.op === 'press') {
     if (probe) return { status: 'ok', ...fallbackMeta };
-    el.focus?.();
+    focusSafe(el);
     const rawKey = String(step.key || '');
     let ctrlKey = false;
     let metaKey = false;
@@ -1037,7 +1174,7 @@ function inspectOrSet({ step, origin, probe, allowCrossOrigin = false, allowedOr
   // --- fill（含现代 contenteditable 与扩展 input 类型） ---
   if (step.op === 'fill' && el.isContentEditable) {
     if (probe) return { status: 'ok', ...fallbackMeta };
-    el.focus?.();
+    focusSafe(el);
     const InputEv = targetWin.InputEvent || InputEvent;
     const Ev = targetWin.Event || Event;
     el.dispatchEvent(new InputEv('beforeinput', { bubbles: true, cancelable: true, data: step.value, inputType: 'insertReplacementText' }));
