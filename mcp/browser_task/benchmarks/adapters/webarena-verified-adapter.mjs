@@ -156,7 +156,7 @@ export function convertWebArenaTasksToAapRegistry(
     const { startUrl, extraUrls } = rewriteWebArenaUrl(raw?.start_urls ?? raw?.start_url ?? raw?.startUrl ?? '', resolvedMap);
     const taskType = inferWebArenaTaskType(raw);
     const intent = String(raw?.intent ?? raw?.goal ?? '').trim();
-    const extraHint = extraUrls.length > 0 ? ` Secondary reference URLs: ${extraUrls.join(', ')}.` : '';
+    const extraHint = extraUrls.length > 0 ? ` Additional open tab / reference URLs: ${extraUrls.join(', ')}.` : '';
     const goal = [
       intent,
       extraHint.trim(),

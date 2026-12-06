@@ -63,7 +63,7 @@ const SITE_DEFAULTS = {
 
 function parseArgs(argv) {
   const opts = {
-    input: path.resolve('.local/eval/m3-wa-hard-raw.json'),
+    input: path.resolve(__dirname, 'webarena-verified-valid.json'),
     site: 'shopping_admin',
     sites: null,
     ids: null,
@@ -190,19 +190,27 @@ async function performSiteLoginIfNeeded(client, site, origin, opts) {
 }
 
 async function runOfficialEvalTasks(configPath, outDir, taskIds) {
-  const args = [
-    'webarena-verified',
+  const evalArgs = [
     'eval-tasks',
     '--config', configPath,
     '--output-dir', outDir,
     '--task-ids', taskIds.join(','),
   ];
-  const { stdout, stderr } = await execFileAsync('uvx', args, {
+  const execOpts = {
     windowsHide: true,
     timeout: 120_000,
     maxBuffer: 10 * 1024 * 1024,
-  });
-  return { stdout, stderr };
+  };
+  try {
+    const { stdout, stderr } = await execFileAsync('uvx', ['webarena-verified', ...evalArgs], execOpts);
+    return { stdout, stderr };
+  } catch (err) {
+    if (err?.code === 'ENOENT') {
+      const { stdout, stderr } = await execFileAsync('webarena-verified', evalArgs, execOpts);
+      return { stdout, stderr };
+    }
+    throw err;
+  }
 }
 
 async function main() {
@@ -379,7 +387,11 @@ async function main() {
       }));
 
       if (task.expectedTaskType === 'MUTATE' && opts.resetAfterMutateCmd && idx < tasks.length - 1) {
-        await execFileAsync('powershell.exe', ['-NoProfile', '-Command', opts.resetAfterMutateCmd], {
+        const shellCmd = process.platform === 'win32' ? 'powershell.exe' : '/bin/sh';
+        const shellArgs = process.platform === 'win32'
+          ? ['-NoProfile', '-Command', opts.resetAfterMutateCmd]
+          : ['-c', opts.resetAfterMutateCmd];
+        await execFileAsync(shellCmd, shellArgs, {
           windowsHide: true,
           timeout: 180_000,
         }).catch(err => console.error(`[WARN] reset cmd failed after task ${taskId}:`, err?.message || err));

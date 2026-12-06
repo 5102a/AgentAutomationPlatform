@@ -16,6 +16,11 @@ import {
   rewriteWebArenaUrl,
 } from './benchmarks/adapters/webarena-verified-adapter.mjs';
 import { startWebArenaHarProxy } from './benchmarks/adapters/webarena-har-proxy.mjs';
+import {
+  buildDockerPullArgs,
+  buildDockerRunArgs,
+  WEBARENA_DOCKER_SITES,
+} from './benchmarks/adapters/webarena-docker.mjs';
 import { startCompositeFrontendFixtures, startFrontendQaHardFixtures } from './benchmarks/frontend-qa-hard-fixtures.mjs';
 import { startFrontendQaWave2Fixtures } from './benchmarks/frontend-qa-wave2-fixtures.mjs';
 import { startFrontendQaWave3Fixtures } from './benchmarks/frontend-qa-wave3-fixtures.mjs';
@@ -770,4 +775,51 @@ test('startWebArenaHarProxy transparently records HAR 1.2 entries with postData,
 
   proxy.reset();
   assert.equal(proxy.exportHar().log.entries.length, 0);
+});
+
+test('webarena-verified-valid.json retains only verified valid cases and webarena-docker builds x64/arm64 args', async () => {
+  const validDataset = await loadJson('adapters/webarena-verified-valid.json');
+  assert.equal(validDataset.validCount, validDataset.tasks.length);
+  assert.equal(validDataset.tasks.length, 224);
+  assert.deepEqual(validDataset.bySite, {
+    shopping_admin: 54,
+    shopping: 53,
+    reddit: 42,
+    gitlab: 57,
+    'gitlab+reddit': 18,
+  });
+
+  const forbiddenIds = new Set([
+    97, 265, 266, 267, 268, 424, 425, 426, 427, 428, 429, 430,
+    556, 557, 558, 559, 560, 561, 737, 738, 739, 740, 741, 759, 760,
+    528, 529, 530, 679, 671, 672, 673, 674, 675,
+  ]);
+  for (const task of validDataset.tasks) {
+    assert.equal(forbiddenIds.has(Number(task.task_id)), false, `Invalid task ${task.task_id} must be excluded`);
+    assert.equal((task.sites || []).includes('map'), false);
+    assert.equal((task.sites || []).includes('wikipedia'), false);
+    const evalBlob = JSON.stringify(task.eval || []);
+    assert.equal(evalBlob.includes('dummy_bin'), false, `Task ${task.task_id} references dummy_bin`);
+  }
+
+  const registry = convertWebArenaTasksToAapRegistry(validDataset, {
+    siteMap: {
+      __SHOPPING_ADMIN__: 'http://127.0.0.1:7780/admin',
+      __SHOPPING__: 'http://127.0.0.1:7770',
+      __REDDIT__: 'http://127.0.0.1:9999',
+      __GITLAB__: 'http://127.0.0.1:8023',
+    },
+  });
+  assert.equal(registry.tasks.length, 224);
+  const check = validateBenchmarkRegistry(registry);
+  assert.equal(check.ok, true, `webarena-verified-valid registry errors: ${check.errors.join('; ')}`);
+
+  assert.equal(Object.keys(WEBARENA_DOCKER_SITES).length, 4);
+  const x64Run = buildDockerRunArgs('shopping_admin', { arch: 'x64' });
+  assert.equal(x64Run.includes('--platform'), false);
+  const armRun = buildDockerRunArgs('gitlab', { arch: 'arm64' });
+  assert.equal(armRun.includes('--platform'), true);
+  assert.equal(armRun[armRun.indexOf('--platform') + 1], 'linux/amd64');
+  const armPull = buildDockerPullArgs('reddit', { arch: 'arm64' });
+  assert.deepEqual(armPull, ['pull', '--platform', 'linux/amd64', 'am1n3e/webarena-verified-reddit:latest']);
 });
